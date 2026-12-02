@@ -1127,11 +1127,11 @@ __device__ __forceinline__ void compute_attn_split(
     uint32_t& num_splits) {
     lo_tok = (win > 0u && seq_pos >= win) ? (seq_pos - win + 1u) : 0u;
     const uint32_t span = (seq_pos >= lo_tok) ? (seq_pos - lo_tok + 1u) : 1u;
-    if (span <= 1024u) sk_shift = 4u;
-    else if (span <= 2048u) sk_shift = 5u;
-    else if (span <= 4096u) sk_shift = 6u;
-    else if (span <= 8192u) sk_shift = 7u;
-    else sk_shift = 8u;
+    uint32_t sh = 4u;
+    while (sh < 14u && span > (64u << sh)) {
+        ++sh;
+    }
+    sk_shift = sh;
     const uint32_t sk_mask = (1u << sk_shift) - 1u;
     base_lo = lo_tok & ~sk_mask;
     num_splits = (seq_pos >= base_lo) ? (((seq_pos - base_lo) >> sk_shift) + 1u) : 1u;

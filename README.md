@@ -18,9 +18,11 @@ Bare-metal, zero-framework LLM/VLM inference engine for AMD RDNA2 (`gfx1030`, Ra
 - **Zero-Intermediate Decode & High-Throughput Prefill:** Persistent 72-CU megakernel spanning all 48 Inkling-2-Mini layer visits + inline DSpark tap capture and push-only P2P all-reduce; grouped `sdot4` A8 prefill with 3-pass worklists and dual-batch overlapped collectives.
 - **OS & Serving Integration:** Linux `7.1.7` eBPF KFD/reclaim watchdog (non-BTF kprobes/tracepoints) and `io_uring` (`IO_URING_ZCRX` / `IO_URING_BPF`) OpenAI/Anthropic HTTP/SSE server.
 
-## Documentation & ISA Tooling
+## Documentation, Contribution Contract & ISA Tooling
 
+- [CONTRIBUTING.md](CONTRIBUTING.md) — PR validation contract (adapted from `opengfx1030/vllm-rdna`: ABBA speed receipts, token-exact & noise-relative quality gates, `>= 100K` / `128K` mandatory context floor, zero-ROCm / ISA / KFD-eviction invariants), plus `vllm-rdna` TP=1/2/4 and `hix2` `1K–128K` reference baselines.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — full hardware utilization map, `TensorFold` prior-art synthesis, Dual HAL & `/dev/kfd` design, HI2 v4.1 ISA layout, 48-visit megakernel, TP=1/2/4 P2P protocol, eBPF/`io_uring` subsystem, and phased delivery roadmap.
+- [`tools/pr_receipt.py`](tools/pr_receipt.py) — zero-dependency PR contract checker & ABBA (`base, head, head, base`) verdict runner (`--mode check` / `--mode abba`).
 - [docs/RDNA2_ISA_QUICKREF.md](docs/RDNA2_ISA_QUICKREF.md) — RDNA2 (`gfx1030`) ISA quick reference generated from official AMD machine-readable XML (`1,153` instructions).
 - [specs/README.md](specs/README.md) — official AMD RDNA2 ISA PDF, machine-readable XML, and LLVM AMDGPU ABI doc download instructions & SHA256s.
 - [`tools/query_isa.py`](tools/query_isa.py) — zero-dependency CLI for querying `amdgpu_isa_rdna2.xml` encodings, operands, and modifiers.
@@ -154,6 +156,14 @@ Verified end-to-end on `par1-cs25` (`192.168.1.84`, V620 `gpu=3` / `renderD131`,
   - `KfdAql` (`--gpu 3`): `L=1024`: **`min=458.45 ms (2233.6 tok/s) p50=458.80 ms (2231.9 tok/s)`**; `L=16384`: **`min=8279.13 ms (1979.0 tok/s) p50=8337.23 ms (1965.2 tok/s)`**
   - `HipThin` (`--gpu 0 --allow-gpu0`): `L=1024`: `min=517.39 ms (1979.2 tok/s) p50=518.26 ms (1975.9 tok/s)`; `L=16384`: `min=9321.93 ms (1757.6 tok/s) p50=9384.82 ms (1745.8 tok/s)`
 
+## Long-Context (`>= 100K` / `128K`) Contract Baseline — Verified on `par1-cs25`
+
+Dynamic split-KV scaling (`sk_shift=4..14`, `num_splits <= 65` up to `1,048,576` tokens), `8.66 GiB` 48-visit VRAM arena sizing, and `131,072` (`128K`) contract gates (`--contract`) verified on `par1-cs25` (`--backend kfd --gpu 3`, `kfd_evicted_ms_delta=0 ms`):
+
+- **`128K` Split-KV Needle Parity (`pos=131,072`, `64 × 2048` splits, needle @ `65,536`):** `fp16` `needle_cos=1.000000`, `int8_per32` `needle_cos=0.999995` (`rel_l2=0.000e0` vs FP64 CPU oracle).
+- **`128K` 48-Visit Parity & Deterministic Replay (`ctx=131,072`, 4 steps):** `0 differing bytes` across `fp16`, `w8a16_fp16kv` (`cos_sim=0.999568`), `int8_per32` (`cos_sim=0.999765`), and `w8a16_i8kv` (`cos_sim=0.999210`).
+- **Multi-Context Decode ITL (`c=1`):** `w8a16_i8kv` `102.16 tok/s` (`1K`) -> `101.05` (`2K`) -> `87.63` (`16K`) -> `76.39` (`32K`) -> **`48.22 tok/s` (`20.74 ms`, `128K`)**; `w8a16_fp16kv` `101.38 tok/s` (`1K`) -> **`45.18 tok/s` (`22.13 ms`, `128K`)**. Full baseline & PR gate table in [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Build & Run
 
 ```bash
@@ -166,6 +176,12 @@ zig build -Doptimize=ReleaseFast isa-audit
 python3 tools/gen_layer0_ref.py --out zig-out/torch_layer0_ref.bin
 python3 tools/gen_phase2_ref.py --out zig-out/p2_ref.bin
 OMP_NUM_THREADS=4 python3 tools/gen_phase3_ref.py --out zig-out/p3_ref.bin
+
+# Phase 3 + Contract Validation + Long-Context Baseline (`1K..128K`, zero-ROCm KFD)
+python3 tools/pr_receipt.py --mode check --gpu 3 --prefill-len 32768,131072
+
+# Phase 2 + Long-Context (128K) Parity, Deterministic Repeat & Decode Sweep
+./zig-out/bin/hix2-smoke --backend kfd --gpu 3 --iters 10 --phase2 --contract
 
 # Phase 3 (Prefill + Seamless Decode Handoff + L=1024/16384 Bench): HipThin & KfdAql parity
 HIP_VISIBLE_DEVICES=3 ./zig-out/bin/hix2-smoke --backend hip --gpu 0 --allow-gpu0 --phase3 \

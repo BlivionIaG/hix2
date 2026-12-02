@@ -453,6 +453,7 @@ pub fn main(init: std.process.Init) !void {
     var compare_layer0_path: ?[]const u8 = null;
     var torch_ref_path: ?[]const u8 = null;
     var run_phase2 = false;
+    var run_contract = false;
     var dump_phase2_path: ?[]const u8 = null;
     var compare_phase2_path: ?[]const u8 = null;
     var torch_phase2_ref_path: ?[]const u8 = null;
@@ -505,6 +506,8 @@ pub fn main(init: std.process.Init) !void {
             torch_ref_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--phase2")) {
             run_phase2 = true;
+        } else if (std.mem.eql(u8, arg, "--contract")) {
+            run_contract = true;
         } else if (std.mem.eql(u8, arg, "--dump-phase2")) {
             dump_phase2_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--compare-phase2")) {
@@ -747,7 +750,7 @@ pub fn main(init: std.process.Init) !void {
     // -----------------------------------------------------------------------
     // Tests 5 & 6: Phase 1B & Phase 2 Inkling-2-Mini 48-Visit Decode Megakernel
     // -----------------------------------------------------------------------
-    if (run_phase1b or run_phase2 or run_phase3) {
+    if (run_phase1b or run_phase2 or run_phase3 or run_contract) {
         const glue_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_glue.hsaco", .{hsaco_dir});
         const glue_elf = try std.Io.Dir.cwd().readFileAlloc(io, glue_path, allocator, .limited(8 * 1024 * 1024));
         defer allocator.free(glue_elf);
@@ -798,7 +801,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        if (run_phase2) {
+        if (run_phase2 or run_contract) {
             const pa_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_paged_attn.hsaco", .{hsaco_dir});
             const pa_elf = try std.Io.Dir.cwd().readFileAlloc(io, pa_path, allocator, .limited(8 * 1024 * 1024));
             defer allocator.free(pa_elf);
@@ -827,21 +830,27 @@ pub fn main(init: std.process.Init) !void {
                 .moe_accum = p1b_k.moe_accum,
             };
 
-            var phase2_dump_acc = std.ArrayList(u8).empty;
-            defer phase2_dump_acc.deinit(allocator);
-            try decode.runPhase2Suite(allocator, io, device, q, &sig, p2_k, mem_kind, out, &phase2_dump_acc, torch_phase2_ref_path);
+            if (run_phase2) {
+                var phase2_dump_acc = std.ArrayList(u8).empty;
+                defer phase2_dump_acc.deinit(allocator);
+                try decode.runPhase2Suite(allocator, io, device, q, &sig, p2_k, mem_kind, out, &phase2_dump_acc, torch_phase2_ref_path);
 
-            if (dump_phase2_path) |dp2| {
-                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dp2, .data = phase2_dump_acc.items });
-            }
-            if (compare_phase2_path) |cp2| {
-                const other = try std.Io.Dir.cwd().readFileAlloc(io, cp2, allocator, .limited(64 * 1024 * 1024));
-                defer allocator.free(other);
-                if (!std.mem.eql(u8, other, phase2_dump_acc.items)) {
-                    try out.print("FAIL phase2 cross-backend bit-exact check against {s}\n", .{cp2});
-                    return error.VerificationFailed;
+                if (dump_phase2_path) |dp2| {
+                    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dp2, .data = phase2_dump_acc.items });
                 }
-                try out.print("[PASS] phase2 cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{cp2});
+                if (compare_phase2_path) |cp2| {
+                    const other = try std.Io.Dir.cwd().readFileAlloc(io, cp2, allocator, .limited(64 * 1024 * 1024));
+                    defer allocator.free(other);
+                    if (!std.mem.eql(u8, other, phase2_dump_acc.items)) {
+                        try out.print("FAIL phase2 cross-backend bit-exact check against {s}\n", .{cp2});
+                        return error.VerificationFailed;
+                    }
+                    try out.print("[PASS] phase2 cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{cp2});
+                }
+            }
+
+            if (run_contract) {
+                try decode.runContractSuite(allocator, io, device, q, &sig, p2_k, mem_kind, out);
             }
         }
 

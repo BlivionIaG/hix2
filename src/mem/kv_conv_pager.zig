@@ -333,3 +333,37 @@ test "KvConvPager INT8 144 B/head sizing, SWA ring wrap, and Full block reuse" {
     try std.testing.expectEqual(@as(usize, 128), pager.freeBlocksRemaining(0));
     try std.testing.expectEqual(@as(usize, 160), pager.freeBlocksRemaining(5));
 }
+
+test "KvConvPager 128K (131072) and 1M (1048576) long-context scaling invariants" {
+    // 128K = 131,072 tokens -> 8,192 blocks of 16 tokens on the 8 full-attention visits;
+    // the 40 SWA visits stay capped at 64 blocks (W=1024).
+    const ctx_128k: usize = 131_072;
+    const blks_128k: usize = ctx_128k / BLOCK_SIZE; // 8,192
+    var p128 = try KvConvPager.init(std.testing.allocator, null, null, .fp16, 1, blks_128k, ctx_128k);
+    defer p128.deinit();
+
+    try std.testing.expectEqual(@as(usize, 8192), p128.maxLogicalBlocksForVisit(5));
+    try std.testing.expectEqual(@as(usize, 64), p128.maxLogicalBlocksForVisit(0));
+    try std.testing.expectEqual(@as(usize, 64), p128.freeBlocksRemaining(0));
+    try std.testing.expectEqual(@as(usize, 8192), p128.freeBlocksRemaining(5));
+
+    // Map edge + midpoint tokens at 128K (start, depth 0.5, tail)
+    try std.testing.expectEqual(@as(u32, 0), try p128.ensureSlot(0, 5, 17));
+    try std.testing.expectEqual(@as(u32, 1), try p128.ensureSlot(0, 5, 65_536));
+    try std.testing.expectEqual(@as(u32, 2), try p128.ensureSlot(0, 5, 131_071));
+    try std.testing.expectEqual(@as(usize, 4096), KvConvPager.logicalBlockIndex(5, 65_536));
+    try std.testing.expectEqual(@as(usize, 8191), KvConvPager.logicalBlockIndex(5, 131_071));
+    try std.testing.expectEqual(@as(usize, 0), KvConvPager.logicalBlockIndex(0, 131_071 - 1024 + 16));
+    try std.testing.expectEqual(@as(usize, 1), KvConvPager.logicalBlockIndex(0, 131_072 - 1024 + 16));
+
+    // Verify 1M = 1,048,576 tokens metadata & block capacity budget (TP=2/4 target)
+    const ctx_1m: usize = 1_048_576;
+    const blks_1m: usize = ctx_1m / BLOCK_SIZE; // 65,536
+    var p1m = try KvConvPager.init(std.testing.allocator, null, null, .int8_per32, 1, blks_1m, ctx_1m);
+    defer p1m.deinit();
+
+    try std.testing.expectEqual(@as(usize, 65_536), p1m.maxLogicalBlocksForVisit(5));
+    try std.testing.expectEqual(@as(usize, 64), p1m.freeBlocksRemaining(0));
+    try std.testing.expectEqual(@as(usize, 65_536), p1m.freeBlocksRemaining(5));
+    try std.testing.expectEqual(@as(u32, 0), try p1m.ensureSlot(0, 5, 1_048_575));
+}

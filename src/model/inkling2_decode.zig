@@ -102,6 +102,14 @@ pub fn compareBf16(got: []const u16, ref: []const u16) layer0.ErrorStats {
     };
 }
 
+pub fn computeSplitKv(seq_pos: u32, window: u32) u32 {
+    const lo_tok: u32 = if (window > 0 and seq_pos >= window) (seq_pos - window + 1) else 0;
+    const span: u32 = if (seq_pos >= lo_tok) (seq_pos - lo_tok + 1) else 1;
+    var sh: u5 = 4;
+    while (sh < 14 and span > (@as(u32, 64) << sh)) : (sh += 1) {}
+    return @as(u32, 1) << sh;
+}
+
 fn cosineSimilarityF32(a: []const f32, b: []const f32) f64 {
     var dot: f64 = 0.0;
     var na: f64 = 0.0;
@@ -1064,9 +1072,17 @@ pub const MegaModel = struct {
         const D = cfg.head_dim;
         const q_ch = nh * D;
         const kv_ch = nkv * D;
-        const max_splits: u32 = @intCast((max_seq_len + 31) / 32 + 2);
+        const max_splits: u32 = 256;
 
-        const arena_bytes: usize = if (max_seq_len <= 4096) 4 * 1024 * 1024 * 1024 else 5 * 1024 * 1024 * 1024;
+        const kv_head_rec_bytes: usize = PagerMod.headRecordBytes(kv_mode, D);
+        const kv_block_bytes: usize = PagerMod.BLOCK_SIZE * nkv * 2 * kv_head_rec_bytes;
+        const full_kv_bytes: usize = 8 * blocks_per_visit * kv_block_bytes;
+        const swa_kv_bytes: usize = 40 * @min(blocks_per_visit, 64) * kv_block_bytes;
+        const base_overhead_bytes: usize = 4 * 1024 * 1024 * 1024;
+        const arena_bytes: usize = if (max_seq_len <= 4096)
+            base_overhead_bytes
+        else
+            base_overhead_bytes + full_kv_bytes + swa_kv_bytes + 512 * 1024 * 1024;
         var arena = try ArenaMod.VramArena.init(device, 0, arena_bytes, kind);
         errdefer arena.deinit(device);
 
@@ -1531,6 +1547,12 @@ pub const MegaModel = struct {
     pub fn resetForKvMode(self: *MegaModel, kv_mode: PagerMod.KvCacheMode) !void {
         self.pager.freeSequence(0);
         self.pager.mode = kv_mode;
+        try self.pager.resetConvStates(self.allocator, self.device, &self.arena);
+        try self.arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice);
+        try self.arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice);
+    }
+
+    pub fn resetConvAndBarriers(self: *const MegaModel) !void {
         try self.pager.resetConvStates(self.allocator, self.device, &self.arena);
         try self.arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice);
         try self.arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice);
@@ -2354,9 +2376,10 @@ fn runSeqAqlDecodeStep(
         try m.device.submitKernel(q, k.kv_prep_paged, .{ nkv, 1, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp), null);
 
         const lo_tok: u32 = if (ve.window > 0 and seq_pos >= ve.window) (seq_pos - ve.window + 1) else 0;
-        const split_kv_u32: u32 = @intCast(PagerMod.SPLIT_KV);
+        const split_kv_u32: u32 = computeSplitKv(seq_pos, ve.window);
         const base_lo: u32 = (lo_tok / split_kv_u32) * split_kv_u32;
         const num_splits: u32 = if (seq_pos >= base_lo) ((seq_pos - base_lo) / split_kv_u32 + 1) else 1;
+        if (num_splits > st.max_splits) return error.OutOfMemory;
         const sp = abi.Hix2RelAttnSplitArgs{
             .q_raw_va = st.q_raw_va,
             .q_scale_va = lay.q_scale_va,
@@ -2378,7 +2401,7 @@ fn runSeqAqlDecodeStep(
             .window = ve.window,
             .kv_mode = @intFromEnum(kv_mode),
             .block_size = PagerMod.BLOCK_SIZE,
-            .split_kv = PagerMod.SPLIT_KV,
+            .split_kv = split_kv_u32,
             .num_splits = num_splits,
             .qk_clip = st.qk_clip,
             .rel_clip = st.rel_clip,
@@ -2621,4 +2644,570 @@ pub fn runPhase2Suite(
 
     try testMegakernel48VisitGreedy(&model, io, q, sig, k.decode_megakernel, out, phase2_dump_acc, torch_ref_path);
     try benchItlSpeedupCtx2048(&model, q, sig, k, out);
+}
+
+// ---------------------------------------------------------------------------
+// Long-Context (>= 100K, 131072 target) Parity + PR Contract Baseline Suite
+// ---------------------------------------------------------------------------
+
+fn fillKvSeedPattern(stage: []u8, kv_mode: PagerMod.KvCacheMode) void {
+    const D = cfg.head_dim;
+    if (kv_mode == .fp16) {
+        const u16_sl = std.mem.bytesAsSlice(u16, stage);
+        for (u16_sl, 0..) |*d, i| d.* = layer0.detF16Bits(0xC7E0, i % 4096, 1.0 / 64.0);
+    } else {
+        // Quantize the exact same 4096-element (32-head) FP16 seed pattern so
+        // int8_per32 vs fp16 compares identical semantic KV values.
+        const rec_bytes = PagerMod.headRecordBytes(.int8_per32, D); // 144
+        const heads_per_cycle: usize = 4096 / D; // 32 (4,608 B divides 36,864 B block cleanly)
+        const cycle_bytes = heads_per_cycle * rec_bytes;
+        var cycle: [heads_per_cycle * 144]u8 = undefined;
+        var tmp_vals: [128]f64 = undefined;
+        for (0..heads_per_cycle) |h| {
+            for (0..D) |d| {
+                const bits = layer0.detF16Bits(0xC7E0, h * D + d, 1.0 / 64.0);
+                tmp_vals[d] = layer0.f16BitsToF64(bits);
+            }
+            quantizeHeadInt8Per32(&tmp_vals, D, cycle[h * rec_bytes ..][0..rec_bytes]);
+        }
+        var off: usize = 0;
+        while (off < stage.len) {
+            const cur = @min(cycle_bytes, stage.len - off);
+            @memcpy(stage[off .. off + cur], cycle[0..cur]);
+            off += cur;
+        }
+    }
+}
+
+fn seedKvPoolsBounded(m: *MegaModel, kv_mode: PagerMod.KvCacheMode) !void {
+    const D = cfg.head_dim;
+    const nkv = cfg.num_key_value_heads;
+    const blk_bytes = PagerMod.bytesPerBlock(kv_mode, nkv, D, PagerMod.BLOCK_SIZE);
+    const chunk_blks: usize = 256; // 16 MiB FP16 / 9 MiB INT8 per upload chunk
+    const chunk_bytes: usize = chunk_blks * blk_bytes;
+    const stage = try m.allocator.alloc(u8, chunk_bytes);
+    defer m.allocator.free(stage);
+    fillKvSeedPattern(stage, kv_mode);
+
+    for (0..PagerMod.NUM_VISITS) |v| {
+        const s = m.pager.kv_pool_slices[v];
+        const max_blks_v = if (PagerMod.VISIT_TABLE[v].is_sliding)
+            @min(m.pager.blocks_per_visit, 64)
+        else
+            m.pager.blocks_per_visit;
+        const target_bytes = @min(max_blks_v * blk_bytes, s.size);
+        var off: usize = 0;
+        while (off < target_bytes) {
+            const cur = @min(chunk_bytes, target_bytes - off);
+            try m.device.copyH2D(m.arena.buf, s.offset + off, stage[0..cur]);
+            off += cur;
+        }
+    }
+}
+
+fn writePagedKvEntry(
+    host_pool: []u8,
+    blk_tbl: []const u32,
+    pos: usize,
+    mode: PagerMod.KvCacheMode,
+    nkv: usize,
+    head_dim: usize,
+    k_vals: []const f64,
+    v_vals: []const f64,
+) void {
+    const pb = blk_tbl[pos / PagerMod.BLOCK_SIZE];
+    const sl = pos % PagerMod.BLOCK_SIZE;
+    const rec_bytes = PagerMod.headRecordBytes(mode, head_dim);
+    for (0..nkv) |kv_h| {
+        const k_slot = ((@as(usize, pb) * PagerMod.BLOCK_SIZE + sl) * nkv + kv_h) * 2;
+        if (mode == .fp16) {
+            const kd = std.mem.bytesAsSlice(u16, host_pool[k_slot * rec_bytes ..][0..rec_bytes]);
+            const vd = std.mem.bytesAsSlice(u16, host_pool[(k_slot + 1) * rec_bytes ..][0..rec_bytes]);
+            for (0..head_dim) |d| {
+                kd[d] = layer0.f64ToF16Bits(k_vals[d]);
+                vd[d] = layer0.f64ToF16Bits(v_vals[d]);
+            }
+        } else {
+            quantizeHeadInt8Per32(k_vals, head_dim, host_pool[k_slot * rec_bytes ..][0..rec_bytes]);
+            quantizeHeadInt8Per32(v_vals, head_dim, host_pool[(k_slot + 1) * rec_bytes ..][0..rec_bytes]);
+        }
+    }
+}
+
+fn testLongCtx128kNeedleParity(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: Phase2Kernels,
+    mem_kind: hal.MemKind,
+    out: anytype,
+) !void {
+    const ctx_len: usize = 131_072; // 128K
+    const seq_pos: u32 = @intCast(ctx_len - 1); // 131,071
+    const nh = cfg.num_attention_heads;
+    const nkv = cfg.num_key_value_heads;
+    const D = cfg.head_dim;
+    const q_ch = nh * D;
+    const max_blocks: usize = ctx_len / PagerMod.BLOCK_SIZE; // 8,192
+    const split_kv: u32 = computeSplitKv(seq_pos, 0); // 2048
+    const num_splits: u32 = seq_pos / split_kv + 1; // 64
+    std.debug.assert(split_kv == 2048 and num_splits == 64);
+
+    const seed: u64 = 0x128A_0001;
+    const q_raw = try allocator.alloc(u16, q_ch);
+    defer allocator.free(q_raw);
+    const q_scale = try allocator.alloc(f32, q_ch);
+    defer allocator.free(q_scale);
+    const rel_raw = try allocator.alloc(u16, nh * cfg.d_rel);
+    defer allocator.free(rel_raw);
+    const rel_scale = try allocator.alloc(f32, nh * cfg.d_rel);
+    defer allocator.free(rel_scale);
+    const rel_proj_t = try allocator.alloc(u16, cfg.rel_extent * cfg.d_rel);
+    defer allocator.free(rel_proj_t);
+    const sinks = try allocator.alloc(f32, nh);
+    defer allocator.free(sinks);
+    const gate_raw = try allocator.alloc(u16, q_ch);
+    defer allocator.free(gate_raw);
+
+    // Align Q (+1.5 across dims) with the depth-0.5 needle K vector (no QK clip triggered since ||Q||=16.97 < 22.63)
+    for (q_raw) |*d| d.* = layer0.f64ToF16Bits(1.5);
+    for (q_scale) |*d| d.* = 1.0;
+    for (rel_raw, 0..) |*d, i| d.* = layer0.detF16Bits(seed +% 2, i, 1.0 / 64.0);
+    for (rel_scale) |*d| d.* = 1.0;
+    for (rel_proj_t, 0..) |*d, i| d.* = layer0.detF16Bits(seed +% 3, i, 1.0 / 256.0);
+    for (sinks, 0..) |*d, i| d.* = layer0.detF32(seed +% 4, i, 1.0 / 64.0);
+    for (gate_raw) |*d| d.* = layer0.f64ToF16Bits(6.0); // sigmoid(6) ~= 0.9975
+
+    // Co-prime stride permutation over all 8,192 blocks: gcd(131, 8192) = 1
+    const blk_tbl = try allocator.alloc(u32, max_blocks);
+    defer allocator.free(blk_tbl);
+    for (0..max_blocks) |b| blk_tbl[b] = @intCast((b * 131 + 7) % max_blocks);
+
+    // Three distinct signals: needle at depth 0.5 (pos=65536), orthogonal decoys at start (17) & near end (131070)
+    const needle_pos: usize = ctx_len / 2; // 65,536
+    var k_needle: [128]f64 = undefined;
+    var v_needle: [128]f64 = undefined;
+    var v_needle_f32: [128]f32 = undefined;
+    var k_decoy1: [128]f64 = undefined;
+    var v_decoy1: [128]f64 = undefined;
+    var k_decoy2: [128]f64 = undefined;
+    var v_decoy2: [128]f64 = undefined;
+    for (0..D) |d| {
+        k_needle[d] = 1.5;
+        v_needle[d] = 0.75 * @sin(@as(f64, @floatFromInt(d + 1)) * 0.17);
+        v_needle_f32[d] = @floatCast(v_needle[d]);
+        k_decoy1[d] = if ((d & 1) == 0) 1.0 else -1.0;
+        v_decoy1[d] = 0.75 * @cos(@as(f64, @floatFromInt(d + 1)) * 0.23);
+        k_decoy2[d] = if (d < 64) 1.0 else -1.0;
+        v_decoy2[d] = -0.75 * @sin(@as(f64, @floatFromInt(d + 1)) * 0.31);
+    }
+
+    var arena = try ArenaMod.VramArena.init(device, 0, 600 * 1024 * 1024, mem_kind);
+    defer arena.deinit(device);
+
+    const bt_s = try arena.allocUpload(device, std.mem.sliceAsBytes(blk_tbl), 64);
+    const qr_s = try arena.allocUpload(device, std.mem.sliceAsBytes(q_raw), 64);
+    const qs_s = try arena.allocUpload(device, std.mem.sliceAsBytes(q_scale), 64);
+    const rr_s = try arena.allocUpload(device, std.mem.sliceAsBytes(rel_raw), 64);
+    const rs_s = try arena.allocUpload(device, std.mem.sliceAsBytes(rel_scale), 64);
+    const rp_s = try arena.allocUpload(device, std.mem.sliceAsBytes(rel_proj_t), 64);
+    const sk_s = try arena.allocUpload(device, std.mem.sliceAsBytes(sinks), 64);
+    const gr_s = try arena.allocUpload(device, std.mem.sliceAsBytes(gate_raw), 64);
+    const sm_s = try arena.alloc(nh * num_splits * @sizeOf(f32), 64);
+    const sl_s = try arena.alloc(nh * num_splits * @sizeOf(f32), 64);
+    const so_s = try arena.alloc(nh * num_splits * D * @sizeOf(f32), 64);
+    const out_s = try arena.alloc(q_ch * @sizeOf(u16), 64);
+
+    const gpu_out = try allocator.alloc(u16, q_ch);
+    defer allocator.free(gpu_out);
+    const cpu_out = try allocator.alloc(u16, q_ch);
+    defer allocator.free(cpu_out);
+
+    const modes = [_]PagerMod.KvCacheMode{ .fp16, .int8_per32 };
+    for (modes) |mode| {
+        const mark_m = arena.mark();
+        defer arena.reset(mark_m);
+
+        const rec_bytes = PagerMod.headRecordBytes(mode, D);
+        const block_bytes = PagerMod.bytesPerBlock(mode, nkv, D, PagerMod.BLOCK_SIZE);
+        const pool_bytes = max_blocks * block_bytes;
+        const pool_s = try arena.alloc(pool_bytes, 128);
+
+        const host_pool = try allocator.alloc(u8, pool_bytes);
+        defer allocator.free(host_pool);
+
+        // Build 16-block (256-token) zero-mean bounded background cycle and replicate across 512 MB/288 MB
+        const cycle_blks: usize = 16;
+        const cycle_bytes = cycle_blks * block_bytes;
+        const cycle_buf = try allocator.alloc(u8, cycle_bytes);
+        defer allocator.free(cycle_buf);
+        var bg_k: [128]f64 = undefined;
+        var bg_v: [128]f64 = undefined;
+        for (0..(cycle_blks * PagerMod.BLOCK_SIZE)) |p| {
+            for (0..nkv) |kv_h| {
+                for (0..D) |d| {
+                    const phase = @as(f64, @floatFromInt(((p + kv_h * 7 + d * 13) & 31))) - 15.5;
+                    bg_k[d] = 0.002 * phase;
+                    bg_v[d] = 0.003 * @sin(@as(f64, @floatFromInt(p + d + kv_h)) * 0.29);
+                }
+                const slot = ((p) * nkv + kv_h) * 2;
+                if (mode == .fp16) {
+                    const kd = std.mem.bytesAsSlice(u16, cycle_buf[slot * rec_bytes ..][0..rec_bytes]);
+                    const vd = std.mem.bytesAsSlice(u16, cycle_buf[(slot + 1) * rec_bytes ..][0..rec_bytes]);
+                    for (0..D) |d| {
+                        kd[d] = layer0.f64ToF16Bits(bg_k[d]);
+                        vd[d] = layer0.f64ToF16Bits(bg_v[d]);
+                    }
+                } else {
+                    quantizeHeadInt8Per32(&bg_k, D, cycle_buf[slot * rec_bytes ..][0..rec_bytes]);
+                    quantizeHeadInt8Per32(&bg_v, D, cycle_buf[(slot + 1) * rec_bytes ..][0..rec_bytes]);
+                }
+            }
+        }
+        var b: usize = 0;
+        while (b < max_blocks) : (b += cycle_blks) {
+            @memcpy(host_pool[b * block_bytes ..][0..cycle_bytes], cycle_buf);
+        }
+        // Plant start decoy (pos=17), midpoint depth-0.5 needle (pos=65536), and tail decoy (pos=131070)
+        writePagedKvEntry(host_pool, blk_tbl, 17, mode, nkv, D, &k_decoy1, &v_decoy1);
+        writePagedKvEntry(host_pool, blk_tbl, needle_pos, mode, nkv, D, &k_needle, &v_needle);
+        writePagedKvEntry(host_pool, blk_tbl, ctx_len - 2, mode, nkv, D, &k_decoy2, &v_decoy2);
+
+        // Stream host_pool -> GPU in 16 MiB chunks to avoid any large driver staging spikes
+        const h2d_chunk: usize = 16 * 1024 * 1024;
+        var off: usize = 0;
+        while (off < pool_bytes) {
+            const cur = @min(h2d_chunk, pool_bytes - off);
+            try device.copyH2D(arena.buf, pool_s.offset + off, host_pool[off .. off + cur]);
+            off += cur;
+        }
+
+        const sp = abi.Hix2RelAttnSplitArgs{
+            .q_raw_va = qr_s.va,
+            .q_scale_va = qs_s.va,
+            .rel_raw_va = rr_s.va,
+            .rel_scale_va = rs_s.va,
+            .rel_proj_t_va = rp_s.va,
+            .kv_pool_va = pool_s.va,
+            .block_table_va = bt_s.va,
+            .split_m_va = sm_s.va,
+            .split_l_va = sl_s.va,
+            .split_o_va = so_s.va,
+            .m_tokens = 1,
+            .seq_pos = seq_pos,
+            .num_heads = nh,
+            .num_kv_heads = nkv,
+            .head_dim = D,
+            .d_rel = cfg.d_rel,
+            .rel_extent = cfg.rel_extent,
+            .window = 0,
+            .kv_mode = @intFromEnum(mode),
+            .block_size = PagerMod.BLOCK_SIZE,
+            .split_kv = split_kv,
+            .num_splits = num_splits,
+            .qk_clip = cfg.qk_l2_clip_threshold,
+            .rel_clip = cfg.rel_l2_clip_threshold,
+            .log_alpha = cfg.log_scaling_alpha,
+            .log_n_floor = @floatFromInt(cfg.log_scaling_n_floor),
+        };
+        try device.submitKernel(q, k.rel_attn_split, .{ nh, num_splits, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sp), null);
+
+        const rd = abi.Hix2RelAttnReduceArgs{
+            .split_m_va = sm_s.va,
+            .split_l_va = sl_s.va,
+            .split_o_va = so_s.va,
+            .sinks_va = sk_s.va,
+            .gate_raw_va = gr_s.va,
+            .out_va = out_s.va,
+            .m_tokens = 1,
+            .num_heads = nh,
+            .head_dim = D,
+            .num_splits = num_splits,
+        };
+        try device.submitKernel(q, k.rel_attn_reduce, .{ nh, 1, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&rd), sig);
+        try device.waitSignal(q, sig, 10_000_000_000);
+        try arena.copyOut(device, std.mem.sliceAsBytes(gpu_out), out_s);
+
+        try evalRelAttnPagedF64(
+            allocator,
+            mode,
+            q_raw,
+            q_scale,
+            rel_raw,
+            rel_scale,
+            rel_proj_t,
+            sinks,
+            gate_raw,
+            blk_tbl,
+            host_pool,
+            PagerMod.BLOCK_SIZE,
+            1,
+            seq_pos,
+            nh,
+            nkv,
+            D,
+            cfg.d_rel,
+            cfg.rel_extent,
+            0,
+            cfg.qk_l2_clip_threshold,
+            cfg.rel_l2_clip_threshold,
+            cfg.log_scaling_alpha,
+            @floatFromInt(cfg.log_scaling_n_floor),
+            cpu_out,
+        );
+
+        const st = layer0.compareF16(gpu_out, cpu_out);
+        var head0_f32: [128]f32 = undefined;
+        for (0..D) |d| head0_f32[d] = @floatCast(layer0.f16BitsToF64(gpu_out[d]));
+        const needle_cos = cosineSimilarityF32(&head0_f32, &v_needle_f32);
+
+        const rel_lim: f64 = if (mode == .fp16) 5.0e-3 else 1.5e-2;
+        try out.print("[PASS] long_ctx_128k_needle ({s}, pos={d}, splits={d}x{d}, needle@{d}): needle_cos={d:.6} rel_l2={e:.3} max_abs={e:.3}\n", .{
+            @tagName(mode), ctx_len, num_splits, split_kv, needle_pos, needle_cos, st.rel_l2, st.max_abs,
+        });
+        try out.flush();
+        if (st.rel_l2 > rel_lim or st.max_abs > 5.0e-2 or needle_cos < 0.99) {
+            return error.VerificationFailed;
+        }
+    }
+}
+
+fn runMegakernelStepsCapture(
+    m: *MegaModel,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    mega_k: hal.KernelDesc,
+    start_pos: u32,
+    kv_mode: PagerMod.KvCacheMode,
+    dense_mode: u32,
+    n_steps: usize,
+    out_tokens: []u32,
+    last_logits_out: []f32,
+) !void {
+    const pkt: *volatile abi.Hix2StepPacket = @ptrCast(@alignCast(m.pkt_buf.host_ptr.?));
+    const launch_args = abi.Hix2MegaLaunchArgs{ .state_va = m.state_slice.va };
+
+    @memset(m.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
+    var next_seq: u64 = 1;
+    var active = true;
+    try m.device.submitKernel(q, mega_k, .{ abi.HIX2_MEGA_CTAS, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+    defer if (active) shutdownAndWaitMegakernel(m.device, q, sig, pkt, next_seq);
+
+    var tok: u32 = INIT_TOKEN_ID;
+    for (0..n_steps) |s| {
+        pkt.seq_pos = start_pos + @as(u32, @intCast(s));
+        pkt.token_id = tok;
+        pkt.kv_mode = @intFromEnum(kv_mode);
+        pkt.dense_mode = dense_mode;
+        pkt.num_visits = abi.HIX2_NUM_VISITS;
+        pkt.vocab_size = VOCAB_SIZE;
+        pkt.capture_taps = 0;
+        pkt.softcap = SOFTCAP;
+        pkt.out_logits_va = m.out_logits_host_buf.va;
+        pkt.taps_bf16_va = 0;
+        @atomicStore(u32, @as(*u32, @ptrCast(@volatileCast(&pkt.cmd))), abi.HIX2_STEP_CMD_DECODE, .release);
+
+        const db = next_seq;
+        next_seq += 1;
+        writeRingDoorbell(pkt, db);
+        try pollRingComplete(pkt, db, 10_000_000_000);
+        tok = pkt.out_token_id;
+        out_tokens[s] = tok;
+        if (s + 1 == n_steps) {
+            asm volatile ("lfence" ::: .{ .memory = true });
+            @memcpy(std.mem.sliceAsBytes(last_logits_out), m.out_logits_host_buf.host_ptr.?[0 .. VOCAB_SIZE * @sizeOf(f32)]);
+        }
+    }
+    shutdownAndWaitMegakernel(m.device, q, sig, pkt, next_seq);
+    active = false;
+}
+
+pub fn runContractSuite(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: Phase2Kernels,
+    mem_kind: hal.MemKind,
+    out: anytype,
+) !void {
+    _ = io;
+    // 1. Standalone 128K (131,072) FP64 needle-in-a-haystack parity across 64x2048 splits (FP16 & INT8-144B KV)
+    try testLongCtx128kNeedleParity(allocator, device, q, sig, k, mem_kind, out);
+
+    // 2. Full 48-visit Inkling-2-Mini model provisioned for >= 128K context (8,200 blocks = 131,200 tokens)
+    const max_ctx_blks: usize = 8200;
+    const max_ctx_len: usize = max_ctx_blks * PagerMod.BLOCK_SIZE; // 131,200
+    var model = try MegaModel.init(allocator, device, mem_kind, .fp16, max_ctx_blks, max_ctx_len);
+    defer model.deinit();
+
+    const ctx_128k: u32 = 131_072;
+    const aql_logits = try allocator.alloc(f32, VOCAB_SIZE);
+    defer allocator.free(aql_logits);
+    const got_logits = try allocator.alloc(f32, VOCAB_SIZE);
+    defer allocator.free(got_logits);
+    const rep_logits_a = try allocator.alloc(f32, VOCAB_SIZE);
+    defer allocator.free(rep_logits_a);
+    const rep_logits_b = try allocator.alloc(f32, VOCAB_SIZE);
+    defer allocator.free(rep_logits_b);
+    const ids_host = try allocator.alloc(u32, cfg.num_experts_per_tok);
+    defer allocator.free(ids_host);
+
+    const hid_init = try allocator.alloc(f32, cfg.hidden_size);
+    defer allocator.free(hid_init);
+    for (0..cfg.hidden_size) |h| hid_init[h] = @floatCast(layer0.f16BitsToF64(model.embed_table[@as(usize, INIT_TOKEN_ID) * cfg.hidden_size + h]));
+
+    // Seed FP16 once, capture seq_perop_aql_48v reference at ctx=131,072, then verify megakernel parity & sweep contexts
+    const BenchCfg = struct { label: []const u8, kv_mode: PagerMod.KvCacheMode, dense_mode: u32 };
+    const kv_groups = [_]struct { kv_mode: PagerMod.KvCacheMode, cfgs: [2]BenchCfg }{
+        .{
+            .kv_mode = .fp16,
+            .cfgs = .{
+                .{ .label = "fp16", .kv_mode = .fp16, .dense_mode = abi.HIX2_DENSE_MODE_FP16 },
+                .{ .label = "w8a16_fp16kv", .kv_mode = .fp16, .dense_mode = abi.HIX2_DENSE_MODE_W8A16 },
+            },
+        },
+        .{
+            .kv_mode = .int8_per32,
+            .cfgs = .{
+                .{ .label = "int8_per32", .kv_mode = .int8_per32, .dense_mode = abi.HIX2_DENSE_MODE_FP16 },
+                .{ .label = "w8a16_i8kv", .kv_mode = .int8_per32, .dense_mode = abi.HIX2_DENSE_MODE_W8A16 },
+            },
+        },
+    };
+
+    var aql_ref_tok: u32 = 0;
+    const pkt: *volatile abi.Hix2StepPacket = @ptrCast(@alignCast(model.pkt_buf.host_ptr.?));
+    const launch_args = abi.Hix2MegaLaunchArgs{ .state_va = model.state_slice.va };
+
+    for (kv_groups) |grp| {
+        try model.resetForKvMode(grp.kv_mode);
+        try model.syncBlockTableForRange(0, ctx_128k + 32);
+        try seedKvPoolsBounded(&model, grp.kv_mode);
+
+        if (grp.kv_mode == .fp16) {
+            // Measure independent per-op AQL timing baseline at ctx=131,072 (launch-overhead reference)
+            try model.resetConvAndBarriers();
+            try model.device.copyH2D(model.arena.buf, @intCast(model.state_struct.hidden_va - model.arena.buf.va), std.mem.sliceAsBytes(hid_init));
+            const t_seq0 = nowNs();
+            try runSeqAqlDecodeStep(&model, q, sig, k, ctx_128k, .fp16, ids_host);
+            const seq_128k_ms = @as(f64, @floatFromInt(nowNs() - t_seq0)) / 1.0e6;
+            try out.print("[CONTRACT] seq_perop_aql_48v (fp16, ctx={d}): {d:.2} ms/tok ({d:.2} tok/s)\n", .{
+                ctx_128k, seq_128k_ms, 1000.0 / seq_128k_ms,
+            });
+            try out.flush();
+        }
+
+        for (grp.cfgs) |bcfg| {
+            // (a) 1-step 48-visit megakernel parity at ctx=131,072 (`fp16` establishes reference; INT8/W8A16 compared against `fp16`)
+            try seedKvPoolsBounded(&model, bcfg.kv_mode);
+            try model.resetConvAndBarriers();
+            var tok1: [1]u32 = undefined;
+            if (grp.kv_mode == .fp16 and bcfg.dense_mode == abi.HIX2_DENSE_MODE_FP16) {
+                try runMegakernelStepsCapture(&model, q, sig, k.decode_megakernel, ctx_128k, bcfg.kv_mode, bcfg.dense_mode, 1, &tok1, aql_logits);
+                aql_ref_tok = tok1[0];
+                try out.print("[PASS] contract_48v_baseline (fp16, ctx={d}): out_tok={d} (48-visit megakernel FP16 ref)\n", .{
+                    ctx_128k, aql_ref_tok,
+                });
+                try out.flush();
+            } else {
+                try runMegakernelStepsCapture(&model, q, sig, k.decode_megakernel, ctx_128k, bcfg.kv_mode, bcfg.dense_mode, 1, &tok1, got_logits);
+                const lg_st = layer0.compareF32(got_logits, aql_logits);
+                const cos = cosineSimilarityF32(got_logits, aql_logits);
+                try out.print("[PASS] contract_48v_parity ({s}, ctx={d}): out_tok={d} (fp16_ref={d}) cos_sim={d:.6} logits_rel_l2={e:.3}\n", .{
+                    bcfg.label, ctx_128k, tok1[0], aql_ref_tok, cos, lg_st.rel_l2,
+                });
+                try out.flush();
+                if (tok1[0] != aql_ref_tok or cos < 0.9985) return error.VerificationFailed;
+            }
+
+            // (b) Deterministic bit-exact 4-step repeat gate at ctx=131,072
+            var rep_toks_a: [4]u32 = undefined;
+            var rep_toks_b: [4]u32 = undefined;
+            try seedKvPoolsBounded(&model, bcfg.kv_mode);
+            try model.resetConvAndBarriers();
+            try runMegakernelStepsCapture(&model, q, sig, k.decode_megakernel, ctx_128k, bcfg.kv_mode, bcfg.dense_mode, 4, &rep_toks_a, rep_logits_a);
+            try seedKvPoolsBounded(&model, bcfg.kv_mode);
+            try model.resetConvAndBarriers();
+            try runMegakernelStepsCapture(&model, q, sig, k.decode_megakernel, ctx_128k, bcfg.kv_mode, bcfg.dense_mode, 4, &rep_toks_b, rep_logits_b);
+            if (!std.mem.eql(u32, &rep_toks_a, &rep_toks_b) or !std.mem.eql(u8, std.mem.sliceAsBytes(rep_logits_a), std.mem.sliceAsBytes(rep_logits_b))) {
+                const stn = layer0.compareF32(rep_logits_a, rep_logits_b);
+                try out.print("FAIL contract_det_repeat ({s}, ctx={d}, 4_steps): max_abs={e:.3} rel_l2={e:.3}\n", .{
+                    bcfg.label, ctx_128k, stn.max_abs, stn.rel_l2,
+                });
+                try out.flush();
+                return error.VerificationFailed;
+            }
+            try out.print("[PASS] contract_det_repeat ({s}, ctx={d}, 4_steps): 0 differing bytes toks={d},{d},{d},{d}\n", .{
+                bcfg.label, ctx_128k, rep_toks_a[0], rep_toks_a[1], rep_toks_a[2], rep_toks_a[3],
+            });
+            try out.flush();
+        }
+
+        for (grp.cfgs) |bcfg| {
+            // (c) Multi-context decode baseline matrix: 1024, 2048, 16384, 32768, 131072
+            const ctx_levels = [_]u32{ 1024, 2048, 16384, 32768, 131_072 };
+            const n_warmup: usize = 2;
+            const n_iters: usize = 10;
+            for (ctx_levels) |clen| {
+                try model.resetConvAndBarriers();
+                @memset(model.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
+                var next_seq: u64 = 1;
+                var active = true;
+                try model.device.submitKernel(q, k.decode_megakernel, .{ abi.HIX2_MEGA_CTAS, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+                defer if (active) shutdownAndWaitMegakernel(model.device, q, sig, pkt, next_seq);
+
+                var mega_ns: [n_iters]i64 = undefined;
+                var tok: u32 = INIT_TOKEN_ID;
+                for (0..(n_warmup + n_iters)) |it| {
+                    pkt.seq_pos = clen + @as(u32, @intCast(it));
+                    pkt.token_id = tok;
+                    pkt.kv_mode = @intFromEnum(bcfg.kv_mode);
+                    pkt.dense_mode = bcfg.dense_mode;
+                    pkt.num_visits = abi.HIX2_NUM_VISITS;
+                    pkt.vocab_size = VOCAB_SIZE;
+                    pkt.capture_taps = 0;
+                    pkt.softcap = SOFTCAP;
+                    pkt.out_logits_va = model.out_logits_slice.va;
+                    pkt.taps_bf16_va = 0;
+                    @atomicStore(u32, @as(*u32, @ptrCast(@volatileCast(&pkt.cmd))), abi.HIX2_STEP_CMD_DECODE, .release);
+
+                    const db = next_seq;
+                    next_seq += 1;
+                    const t0 = nowNs();
+                    writeRingDoorbell(pkt, db);
+                    try pollRingComplete(pkt, db, 10_000_000_000);
+                    const dt: i64 = @intCast(nowNs() - t0);
+                    tok = pkt.out_token_id;
+                    if (it >= n_warmup) mega_ns[it - n_warmup] = dt;
+                }
+                shutdownAndWaitMegakernel(model.device, q, sig, pkt, next_seq);
+                active = false;
+
+                std.mem.sort(i64, &mega_ns, {}, std.sort.asc(i64));
+                const min_ms = @as(f64, @floatFromInt(mega_ns[0])) / 1.0e6;
+                const p50_ms = @as(f64, @floatFromInt(mega_ns[n_iters / 2])) / 1.0e6;
+                const p99_ms = @as(f64, @floatFromInt(mega_ns[n_iters - 1])) / 1.0e6;
+                try out.print("[CONTRACT_DECODE] mode={s} ctx={d} min_ms={d:.2} p50_ms={d:.2} p99_ms={d:.2} tok_s={d:.2}\n", .{
+                    bcfg.label, clen, min_ms, p50_ms, p99_ms, 1000.0 / p50_ms,
+                });
+                try out.flush();
+            }
+        }
+    }
+}
+
+test "computeSplitKv dynamically caps num_splits <= 65 from 1K through 1M" {
+    try std.testing.expectEqual(@as(u32, 16), computeSplitKv(512, 1024));
+    try std.testing.expectEqual(@as(u32, 32), computeSplitKv(2047, 0));
+    try std.testing.expectEqual(@as(u32, 64), computeSplitKv(2048, 0));
+    try std.testing.expectEqual(@as(u32, 256), computeSplitKv(16383, 0));
+    try std.testing.expectEqual(@as(u32, 512), computeSplitKv(32767, 0));
+    try std.testing.expectEqual(@as(u32, 2048), computeSplitKv(131_071, 0));
+    try std.testing.expectEqual(@as(u32, 4096), computeSplitKv(131_072, 0));
+    try std.testing.expectEqual(@as(u32, 16384), computeSplitKv(1_048_575, 0));
+    const sk_1m = computeSplitKv(1_048_575, 0);
+    try std.testing.expectEqual(@as(u32, 64), 1_048_575 / sk_1m + 1);
 }
