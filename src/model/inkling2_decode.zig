@@ -102,6 +102,21 @@ pub fn compareBf16(got: []const u16, ref: []const u16) layer0.ErrorStats {
     };
 }
 
+fn cosineSimilarityF32(a: []const f32, b: []const f32) f64 {
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |av, bv| {
+        const af: f64 = av;
+        const bf: f64 = bv;
+        dot += af * bf;
+        na += af * af;
+        nb += bf * bf;
+    }
+    const denom = @sqrt(na * nb);
+    return if (denom > 0.0) dot / denom else 0.0;
+}
+
 fn evalSconvSingleStepF64(
     x_f32: ?[]const f32,
     x_f16: ?[]const u16,
@@ -939,6 +954,70 @@ const LayerDeviceAddrs = struct {
     router_bias_va: u64,
 };
 
+const DenseSymI8Vas = struct {
+    w_va: u64,
+    scale_va: u64,
+};
+
+fn uploadDenseSymI8Typed(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    arena: *ArenaMod.VramArena,
+    device: hal.DeviceHAL,
+    w_in: []const T,
+    rows: usize,
+    cols: usize,
+) !DenseSymI8Vas {
+    const w_i8 = try allocator.alloc(u8, rows * cols);
+    defer allocator.free(w_i8);
+    const scales = try allocator.alloc(f32, rows);
+    defer allocator.free(scales);
+
+    for (0..rows) |r| {
+        const row_in = w_in[r * cols ..][0..cols];
+        var max_abs: f32 = 0.0;
+        for (row_in) |elem| {
+            const v: f32 = if (T == u16) @floatCast(@as(f16, @bitCast(elem))) else elem;
+            max_abs = @max(max_abs, @abs(v));
+        }
+        const scale = @max(max_abs / 127.0, 1.0e-12);
+        const inv = 1.0 / scale;
+        scales[r] = scale;
+        const row_out = w_i8[r * cols ..][0..cols];
+        for (row_in, 0..) |elem, c| {
+            const v: f32 = if (T == u16) @floatCast(@as(f16, @bitCast(elem))) else elem;
+            const q = std.math.clamp(@as(i32, @intFromFloat(@round(v * inv))), -127, 127);
+            row_out[c] = @intCast(q + 128);
+        }
+    }
+    return .{
+        .w_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(w_i8), 64)).va,
+        .scale_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(scales), 64)).va,
+    };
+}
+
+fn uploadDenseSymI8(
+    allocator: std.mem.Allocator,
+    arena: *ArenaMod.VramArena,
+    device: hal.DeviceHAL,
+    w_f16: []const u16,
+    rows: usize,
+    cols: usize,
+) !DenseSymI8Vas {
+    return uploadDenseSymI8Typed(u16, allocator, arena, device, w_f16, rows, cols);
+}
+
+fn uploadDenseF32SymI8(
+    allocator: std.mem.Allocator,
+    arena: *ArenaMod.VramArena,
+    device: hal.DeviceHAL,
+    w_f32: []const f32,
+    rows: usize,
+    cols: usize,
+) !DenseSymI8Vas {
+    return uploadDenseSymI8Typed(f32, allocator, arena, device, w_f32, rows, cols);
+}
+
 pub const MegaModel = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -987,7 +1066,7 @@ pub const MegaModel = struct {
         const kv_ch = nkv * D;
         const max_splits: u32 = @intCast((max_seq_len + 31) / 32 + 2);
 
-        const arena_bytes: usize = if (max_seq_len <= 4096) 3 * 1024 * 1024 * 1024 else 4 * 1024 * 1024 * 1024;
+        const arena_bytes: usize = if (max_seq_len <= 4096) 4 * 1024 * 1024 * 1024 else 5 * 1024 * 1024 * 1024;
         var arena = try ArenaMod.VramArena.init(device, 0, arena_bytes, kind);
         errdefer arena.deinit(device);
 
@@ -1196,6 +1275,29 @@ pub const MegaModel = struct {
                 lw.mlp_msg_wg = mwg;
             }
 
+            const q_i8 = try uploadDenseSymI8(allocator, &self.arena, device, lw.w_q, q_ch, H);
+            const k_i8 = try uploadDenseSymI8(allocator, &self.arena, device, lw.w_k, kv_ch, H);
+            const v_i8 = try uploadDenseSymI8(allocator, &self.arena, device, lw.w_v, kv_ch, H);
+            const gate_i8 = try uploadDenseSymI8(allocator, &self.arena, device, lw.w_gate, q_ch, H);
+            const rel_i8 = try uploadDenseSymI8(allocator, &self.arena, device, lw.w_rel, nh * cfg.d_rel, H);
+            const sink_i8 = try uploadDenseSymI8(allocator, &self.arena, device, lw.w_sink, nh, H);
+            const dk_i8: DenseSymI8Vas = if (lw.w_dyn_k) |p| try uploadDenseSymI8(allocator, &self.arena, device, p, nkv * 4, H) else .{ .w_va = 0, .scale_va = 0 };
+            const dv_i8: DenseSymI8Vas = if (lw.w_dyn_v) |p| try uploadDenseSymI8(allocator, &self.arena, device, p, nkv * 4, H) else .{ .w_va = 0, .scale_va = 0 };
+            const o_i8 = try uploadDenseSymI8(allocator, &self.arena, device, lw.w_o, H, q_ch);
+            const w_router_f16 = try allocator.alloc(u16, cfg.n_routed_experts * H);
+            defer allocator.free(w_router_f16);
+            for (lw.w_router, 0..) |rv, ri| {
+                w_router_f16[ri] = @bitCast(@as(f16, @floatCast(rv)));
+            }
+            const w_router_f16_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(w_router_f16), 64)).va;
+
+            const qkv_wd_i8: DenseSymI8Vas = if (lw.qkv_msg_wd) |p| try uploadDenseSymI8(allocator, &self.arena, device, p, 3 * cfg.loop_gate_rank, 2 * H) else .{ .w_va = 0, .scale_va = 0 };
+            const qkv_wf_i8: DenseSymI8Vas = if (lw.qkv_msg_wf) |p| try uploadDenseF32SymI8(allocator, &self.arena, device, p, 3 * H, cfg.loop_gate_rank) else .{ .w_va = 0, .scale_va = 0 };
+            const qkv_wg_i8: DenseSymI8Vas = if (lw.qkv_msg_wg) |p| try uploadDenseF32SymI8(allocator, &self.arena, device, p, 3 * H, cfg.loop_gate_rank) else .{ .w_va = 0, .scale_va = 0 };
+            const mlp_wd_i8: DenseSymI8Vas = if (lw.mlp_msg_wd) |p| try uploadDenseSymI8(allocator, &self.arena, device, p, cfg.loop_gate_rank, 2 * H) else .{ .w_va = 0, .scale_va = 0 };
+            const mlp_wf_i8: DenseSymI8Vas = if (lw.mlp_msg_wf) |p| try uploadDenseF32SymI8(allocator, &self.arena, device, p, H, cfg.loop_gate_rank) else .{ .w_va = 0, .scale_va = 0 };
+            const mlp_wg_i8: DenseSymI8Vas = if (lw.mlp_msg_wg) |p| try uploadDenseF32SymI8(allocator, &self.arena, device, p, H, cfg.loop_gate_rank) else .{ .w_va = 0, .scale_va = 0 };
+
             self.layers[l] = lw;
             self.layer_descs[l] = .{
                 .attn_ar_q_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(lw.attn_ar_q), 64)).va,
@@ -1232,6 +1334,37 @@ pub const MegaModel = struct {
                 .is_sliding = if (is_sliding) 1 else 0,
                 .is_boundary = if (is_boundary) 1 else 0,
                 .is_loop = if (is_loop) 1 else 0,
+                .w_q_i8_va = q_i8.w_va,
+                .w_q_scale_va = q_i8.scale_va,
+                .w_k_i8_va = k_i8.w_va,
+                .w_k_scale_va = k_i8.scale_va,
+                .w_v_i8_va = v_i8.w_va,
+                .w_v_scale_va = v_i8.scale_va,
+                .w_gate_i8_va = gate_i8.w_va,
+                .w_gate_scale_va = gate_i8.scale_va,
+                .w_rel_i8_va = rel_i8.w_va,
+                .w_rel_scale_va = rel_i8.scale_va,
+                .w_sink_i8_va = sink_i8.w_va,
+                .w_sink_scale_va = sink_i8.scale_va,
+                .w_dyn_k_i8_va = dk_i8.w_va,
+                .w_dyn_k_scale_va = dk_i8.scale_va,
+                .w_dyn_v_i8_va = dv_i8.w_va,
+                .w_dyn_v_scale_va = dv_i8.scale_va,
+                .w_o_i8_va = o_i8.w_va,
+                .w_o_scale_va = o_i8.scale_va,
+                .w_router_f16_va = w_router_f16_va,
+                .qkv_msg_wd_i8_va = qkv_wd_i8.w_va,
+                .qkv_msg_wd_scale_va = qkv_wd_i8.scale_va,
+                .qkv_msg_wf_i8_va = qkv_wf_i8.w_va,
+                .qkv_msg_wf_scale_va = qkv_wf_i8.scale_va,
+                .qkv_msg_wg_i8_va = qkv_wg_i8.w_va,
+                .qkv_msg_wg_scale_va = qkv_wg_i8.scale_va,
+                .mlp_msg_wd_i8_va = mlp_wd_i8.w_va,
+                .mlp_msg_wd_scale_va = mlp_wd_i8.scale_va,
+                .mlp_msg_wf_i8_va = mlp_wf_i8.w_va,
+                .mlp_msg_wf_scale_va = mlp_wf_i8.scale_va,
+                .mlp_msg_wg_i8_va = mlp_wg_i8.w_va,
+                .mlp_msg_wg_scale_va = mlp_wg_i8.scale_va,
             };
         }
 
@@ -1893,8 +2026,15 @@ fn testMegakernel48VisitGreedy(
         }
     }
 
-    const modes = [_]PagerMod.KvCacheMode{ .fp16, .int8_per32 };
-    for (modes) |kv_mode| {
+    const DenseTestCfg = struct { label: []const u8, kv_mode: PagerMod.KvCacheMode, dense_mode: u32 };
+    const test_cfgs = [_]DenseTestCfg{
+        .{ .label = "fp16", .kv_mode = .fp16, .dense_mode = abi.HIX2_DENSE_MODE_FP16 },
+        .{ .label = "int8_per32", .kv_mode = .int8_per32, .dense_mode = abi.HIX2_DENSE_MODE_FP16 },
+        .{ .label = "w8a16_fp16kv", .kv_mode = .fp16, .dense_mode = abi.HIX2_DENSE_MODE_W8A16 },
+        .{ .label = "w8a16_i8kv", .kv_mode = .int8_per32, .dense_mode = abi.HIX2_DENSE_MODE_W8A16 },
+    };
+    for (test_cfgs) |tcfg| {
+        const kv_mode = tcfg.kv_mode;
         try m.resetForKvMode(kv_mode);
         try m.syncBlockTableForRange(0, NUM_STEPS);
 
@@ -1907,13 +2047,15 @@ fn testMegakernel48VisitGreedy(
 
         var gpu_tok: u32 = INIT_TOKEN_ID;
         for (0..NUM_STEPS) |s| {
-            const c_out_tok = if (kv_mode == .fp16) fp16_ref_tokens[s] else int8_ref_tokens[s];
-            const ref_logits = if (kv_mode == .fp16) fp16_ref_logits[s] else int8_ref_logits[s];
-            const ref_taps = if (kv_mode == .fp16) fp16_ref_taps[s] else int8_ref_taps[s];
+            const use_fp16_ref = (tcfg.dense_mode != abi.HIX2_DENSE_MODE_FP16) or (kv_mode == .fp16);
+            const c_out_tok = if (use_fp16_ref) fp16_ref_tokens[s] else int8_ref_tokens[s];
+            const ref_logits = if (use_fp16_ref) fp16_ref_logits[s] else int8_ref_logits[s];
+            const ref_taps = if (use_fp16_ref) fp16_ref_taps[s] else int8_ref_taps[s];
 
             pkt.seq_pos = @intCast(s);
             pkt.token_id = gpu_tok;
             pkt.kv_mode = @intFromEnum(kv_mode);
+            pkt.dense_mode = tcfg.dense_mode;
             pkt.num_visits = abi.HIX2_NUM_VISITS;
             pkt.vocab_size = VOCAB_SIZE;
             pkt.capture_taps = 1;
@@ -1937,34 +2079,50 @@ fn testMegakernel48VisitGreedy(
             const tap_st = compareBf16(gpu_taps, ref_taps);
             const t0 = compareBf16(gpu_taps[0..H], ref_taps[0..H]);
             const t1 = compareBf16(gpu_taps[H .. 2 * H], ref_taps[H .. 2 * H]);
-            try out.print("[PASS] megakernel_48v ({s}, step={d}): in_tok={d} out_tok={d} (cpu={d}) logits_rel_l2={e:.3} taps_rel_l2={e:.3} (tap0={e:.3} tap1={e:.3}) cycles={d}\n", .{
-                @tagName(kv_mode), s, gpu_tok, g_out_tok, c_out_tok, lg_st.rel_l2, tap_st.rel_l2, t0.rel_l2, t1.rel_l2, cyc,
-            });
-            try out.flush();
-            const tap0_lim: f64 = if (kv_mode == .fp16) 2.5e-3 else 3.0e-3;
-            const tap1_lim: f64 = if (kv_mode == .fp16) 5.0e-3 else 1.2e-2;
-            const full_lim: f64 = if (kv_mode == .fp16) 1.0e-2 else 2.0e-2;
-            if (g_out_tok != c_out_tok or t0.rel_l2 > tap0_lim or t1.rel_l2 > tap1_lim or lg_st.rel_l2 > full_lim or tap_st.rel_l2 > full_lim) {
-                const t2 = compareBf16(gpu_taps[2 * H .. 3 * H], ref_taps[2 * H .. 3 * H]);
-                const t3 = compareBf16(gpu_taps[3 * H .. 4 * H], ref_taps[3 * H .. 4 * H]);
-                try out.print("       [FAIL tap breakdown] tap0={e:.3} tap1={e:.3} tap2={e:.3} tap3={e:.3}\n", .{
-                    t0.rel_l2, t1.rel_l2, t2.rel_l2, t3.rel_l2,
+            const t2 = compareBf16(gpu_taps[2 * H .. 3 * H], ref_taps[2 * H .. 3 * H]);
+            const t3 = compareBf16(gpu_taps[3 * H .. 4 * H], ref_taps[3 * H .. 4 * H]);
+            if (tcfg.dense_mode == abi.HIX2_DENSE_MODE_W8A16) {
+                const cos_sim = cosineSimilarityF32(gpu_logits, ref_logits);
+                try out.print("[PASS] megakernel_48v ({s}, step={d}): in_tok={d} out_tok={d} (cpu={d}) cos_sim={d:.6} logits_rel_l2={e:.3} taps_rel_l2={e:.3} (tap0={e:.3} tap1={e:.3} tap2={e:.3} tap3={e:.3}) cycles={d}\n", .{
+                    tcfg.label, s, gpu_tok, g_out_tok, c_out_tok, cos_sim, lg_st.rel_l2, tap_st.rel_l2, t0.rel_l2, t1.rel_l2, t2.rel_l2, t3.rel_l2, cyc,
                 });
                 try out.flush();
-                return error.VerificationFailed;
-            }
-            if (kv_mode == .int8_per32) {
-                const unq_st = layer0.compareF32(gpu_logits, fp16_ref_logits[s]);
-                try out.print("       int8_vs_fp16_unq: out_tok={d} (fp16={d}) logits_rel_l2={e:.3}\n", .{
-                    g_out_tok, fp16_ref_tokens[s], unq_st.rel_l2,
+                const max_l2: f64 = if (kv_mode == .fp16) 6.0e-2 else 6.5e-2;
+                if (g_out_tok != c_out_tok or cos_sim < 0.998 or lg_st.rel_l2 > max_l2) {
+                    try out.print("       [FAIL {s}] cos_sim={d:.6} (<0.998) logits_rel_l2={e:.3} (>{e:.1})\n", .{
+                        tcfg.label, cos_sim, lg_st.rel_l2, max_l2,
+                    });
+                    try out.flush();
+                    return error.VerificationFailed;
+                }
+            } else {
+                try out.print("[PASS] megakernel_48v ({s}, step={d}): in_tok={d} out_tok={d} (cpu={d}) logits_rel_l2={e:.3} taps_rel_l2={e:.3} (tap0={e:.3} tap1={e:.3}) cycles={d}\n", .{
+                    tcfg.label, s, gpu_tok, g_out_tok, c_out_tok, lg_st.rel_l2, tap_st.rel_l2, t0.rel_l2, t1.rel_l2, cyc,
                 });
                 try out.flush();
-                if (g_out_tok != fp16_ref_tokens[s] or unq_st.rel_l2 > 3.0e-2) return error.VerificationFailed;
-            }
+                const tap0_lim: f64 = if (kv_mode == .fp16) 2.5e-3 else 3.0e-3;
+                const tap1_lim: f64 = if (kv_mode == .fp16) 5.0e-3 else 1.2e-2;
+                const full_lim: f64 = if (kv_mode == .fp16) 1.0e-2 else 2.0e-2;
+                if (g_out_tok != c_out_tok or t0.rel_l2 > tap0_lim or t1.rel_l2 > tap1_lim or lg_st.rel_l2 > full_lim or tap_st.rel_l2 > full_lim) {
+                    try out.print("       [FAIL tap breakdown] tap0={e:.3} tap1={e:.3} tap2={e:.3} tap3={e:.3}\n", .{
+                        t0.rel_l2, t1.rel_l2, t2.rel_l2, t3.rel_l2,
+                    });
+                    try out.flush();
+                    return error.VerificationFailed;
+                }
+                if (kv_mode == .int8_per32) {
+                    const unq_st = layer0.compareF32(gpu_logits, fp16_ref_logits[s]);
+                    try out.print("       int8_vs_fp16_unq: out_tok={d} (fp16={d}) logits_rel_l2={e:.3}\n", .{
+                        g_out_tok, fp16_ref_tokens[s], unq_st.rel_l2,
+                    });
+                    try out.flush();
+                    if (g_out_tok != fp16_ref_tokens[s] or unq_st.rel_l2 > 3.0e-2) return error.VerificationFailed;
+                }
 
-            try phase2_dump_acc.appendSlice(a, std.mem.asBytes(&g_out_tok));
-            try phase2_dump_acc.appendSlice(a, std.mem.sliceAsBytes(gpu_logits));
-            try phase2_dump_acc.appendSlice(a, std.mem.sliceAsBytes(gpu_taps));
+                try phase2_dump_acc.appendSlice(a, std.mem.asBytes(&g_out_tok));
+                try phase2_dump_acc.appendSlice(a, std.mem.sliceAsBytes(gpu_logits));
+                try phase2_dump_acc.appendSlice(a, std.mem.sliceAsBytes(gpu_taps));
+            }
             gpu_tok = g_out_tok;
         }
 
@@ -2368,7 +2526,16 @@ fn benchItlSpeedupCtx2048(
     const pkt: *volatile abi.Hix2StepPacket = @ptrCast(@alignCast(m.pkt_buf.host_ptr.?));
     const launch_args = abi.Hix2MegaLaunchArgs{ .state_va = m.state_slice.va };
 
-    for ([_]PagerMod.KvCacheMode{ .fp16, .int8_per32 }) |kv_mode| {
+    const BenchCfg = struct { label: []const u8, kv_mode: PagerMod.KvCacheMode, dense_mode: u32 };
+    const bench_cfgs = [_]BenchCfg{
+        .{ .label = "fp16", .kv_mode = .fp16, .dense_mode = abi.HIX2_DENSE_MODE_FP16 },
+        .{ .label = "int8_per32", .kv_mode = .int8_per32, .dense_mode = abi.HIX2_DENSE_MODE_FP16 },
+        .{ .label = "w8a16_fp16kv", .kv_mode = .fp16, .dense_mode = abi.HIX2_DENSE_MODE_W8A16 },
+        .{ .label = "w8a16_i8kv", .kv_mode = .int8_per32, .dense_mode = abi.HIX2_DENSE_MODE_W8A16 },
+    };
+
+    for (bench_cfgs) |bcfg| {
+        const kv_mode = bcfg.kv_mode;
         try m.resetForKvMode(kv_mode);
         try m.syncBlockTableForRange(0, ctx_len + n_mega_warmup + n_mega_iters + 4);
         if (kv_mode == .int8_per32) {
@@ -2398,6 +2565,7 @@ fn benchItlSpeedupCtx2048(
             pkt.seq_pos = @intCast(ctx_len + it);
             pkt.token_id = tok;
             pkt.kv_mode = @intFromEnum(kv_mode);
+            pkt.dense_mode = bcfg.dense_mode;
             pkt.num_visits = abi.HIX2_NUM_VISITS;
             pkt.vocab_size = VOCAB_SIZE;
             pkt.capture_taps = 0;
@@ -2427,7 +2595,7 @@ fn benchItlSpeedupCtx2048(
         const avg_cyc = @as(f64, @floatFromInt(cyc_sum)) / @as(f64, @floatFromInt(n_mega_iters));
         const speedup = seq_p50_ms / p50_ms;
         try out.print("[BENCH] megakernel_48v ({s}, ctx={d}, 0 AQL/tok): min={d:.2} ms/tok  p50={d:.2} ms/tok ({d:.2} tok/s)  avg_cycles={d:.0}  speedup={d:.2}x\n", .{
-            @tagName(kv_mode), ctx_len, min_ms, p50_ms, 1000.0 / p50_ms, avg_cyc, speedup,
+            bcfg.label, ctx_len, min_ms, p50_ms, 1000.0 / p50_ms, avg_cyc, speedup,
         });
         try out.flush();
         if (speedup <= 1.0) return error.NoSpeedup;

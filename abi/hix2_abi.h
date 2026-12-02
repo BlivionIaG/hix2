@@ -216,6 +216,8 @@ struct Hix2MoeAccumArgs {
 #define HIX2_SPLIT_KV           256u
 #define HIX2_KV_MODE_FP16       0u
 #define HIX2_KV_MODE_INT8_PER32 1u
+#define HIX2_DENSE_MODE_FP16    0u
+#define HIX2_DENSE_MODE_W8A16   1u
 #define HIX2_KV_INT8_HEAD_BYTES 144u
 #define HIX2_NUM_VISITS         48u
 #define HIX2_NUM_LAYERS         24u
@@ -349,6 +351,37 @@ struct Hix2LayerDesc {
     uint32_t is_sliding;
     uint32_t is_boundary;
     uint32_t is_loop;
+    uint64_t w_q_i8_va;
+    uint64_t w_q_scale_va;
+    uint64_t w_k_i8_va;
+    uint64_t w_k_scale_va;
+    uint64_t w_v_i8_va;
+    uint64_t w_v_scale_va;
+    uint64_t w_gate_i8_va;
+    uint64_t w_gate_scale_va;
+    uint64_t w_rel_i8_va;
+    uint64_t w_rel_scale_va;
+    uint64_t w_sink_i8_va;
+    uint64_t w_sink_scale_va;
+    uint64_t w_dyn_k_i8_va;
+    uint64_t w_dyn_k_scale_va;
+    uint64_t w_dyn_v_i8_va;
+    uint64_t w_dyn_v_scale_va;
+    uint64_t w_o_i8_va;
+    uint64_t w_o_scale_va;
+    uint64_t w_router_f16_va;
+    uint64_t qkv_msg_wd_i8_va;
+    uint64_t qkv_msg_wd_scale_va;
+    uint64_t qkv_msg_wf_i8_va;
+    uint64_t qkv_msg_wf_scale_va;
+    uint64_t qkv_msg_wg_i8_va;
+    uint64_t qkv_msg_wg_scale_va;
+    uint64_t mlp_msg_wd_i8_va;
+    uint64_t mlp_msg_wd_scale_va;
+    uint64_t mlp_msg_wf_i8_va;
+    uint64_t mlp_msg_wf_scale_va;
+    uint64_t mlp_msg_wg_i8_va;
+    uint64_t mlp_msg_wg_scale_va;
 };
 
 struct Hix2VisitDesc {
@@ -382,7 +415,7 @@ struct Hix2StepPacket {
     uint32_t capture_taps;
     uint32_t out_token_id;
     float softcap;
-    uint32_t pad;
+    uint32_t dense_mode;
 };
 
 struct Hix2MegaState {

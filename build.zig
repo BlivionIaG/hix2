@@ -185,7 +185,7 @@ pub fn build(b: *std.Build) void {
     });
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/decode_megakernel.hip", "decode_megakernel", isa_audit_step, &.{
-        .{ .name = "hix2_decode_megakernel", .max_vgprs = "64", .require_insns = &.{ "v_dot2c_f32_f16|v_dot2_f32_f16", "v_dot4c_i32_i8|v_dot4_i32_i8", "v_perm_b32", "global_atomic_add|flat_atomic_add" } },
+        .{ .name = "hix2_decode_megakernel", .max_vgprs = "128", .require_insns = &.{ "v_dot2c_f32_f16|v_dot2_f32_f16", "v_dot4c_i32_i8|v_dot4_i32_i8", "v_perm_b32", "global_atomic_add|flat_atomic_add", "buffer_load_dwordx4" } },
     });
 
     // Phase 3 Prefill Modules

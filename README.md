@@ -119,9 +119,13 @@ Verified end-to-end on `par1-cs25` (`192.168.1.84`, V620 `gpu=3` / `renderD131`,
   - `int8_vs_fp16_unq` (`step=0..3`): `4/4` exact tokens, `logits_rel_l2=1.377e-2..2.474e-2`
   - `torch_phase2_ref` (`HIX2P2R1`, `step=0..3`): `4/4` exact tokens (`65, 3640, 101, 2045`), `logits_rel_l2=6.116e-3..7.529e-3`, `taps_rel_l2=6.192e-3..7.844e-3`
   - **Cross-backend bit-exact parity (`KfdAql` vs `HipThin`):** `0 differing bytes`, `kfd_evicted_ms_delta=0 ms`
-- **Test C (`ctx=2048` ITL Speedup, `0 AQL/tok` `StepPacket` doorbell ring vs per-op AQL baseline, Track A LDS+SLR+prefetch decode megakernel):**
-  - `KfdAql` (`--gpu 3`): `seq_perop_aql_48v` `p50=99.43 ms/tok (10.06 tok/s)` -> `megakernel_48v (fp16)` `min=18.43 ms/tok p50=18.44 ms/tok (54.24 tok/s, avg_cycles=1843698, speedup=5.39x)`, `(int8_per32)` `min=18.77 ms/tok p50=18.78 ms/tok (53.24 tok/s, avg_cycles=1878190, speedup=5.29x)`
-  - `HipThin`: `18.49 ms/tok (54.10 tok/s)` FP16, `18.84 ms/tok` INT8_PER32 (`4/4` greedy tokens `65, 3640, 101, 2045`)
+- **Test C (`ctx=2048` ITL Speedup, `0 AQL/tok` `StepPacket` doorbell ring vs per-op AQL baseline, persistent 48-visit decode megakernel `vgpr=100/128 sgpr=107 lds=13944B scratch=0B`, `41/41` ISA audits PASS, `12/12` host tests PASS):**
+  - `KfdAql` (`--gpu 3`, `seq_perop_aql_48v` `min=99.71 ms/tok p50=100.04 ms/tok (10.00 tok/s)`):
+    - `megakernel_48v (w8a16_fp16kv)`: **`min=9.74 ms/tok  p50=9.75 ms/tok (102.60 tok/s)`** (`avg_cycles=974284`, **`speedup=10.26x`**; `4/4` exact greedy tokens `65, 3640, 101, 2045`, `cos_sim=0.999534..0.999761`, `logits_rel_l2=2.184e-2..3.053e-2`)
+    - `megakernel_48v (w8a16_i8kv)`: **`min=9.83 ms/tok  p50=9.83 ms/tok (101.70 tok/s)`** (`avg_cycles=982874`, **`speedup=10.17x`**; `4/4` exact greedy tokens `65, 3640, 101, 2045`, `cos_sim=0.999289..0.999690`, `logits_rel_l2=2.491e-2..3.769e-2`)
+    - `megakernel_48v (fp16)`: `min=14.09 ms/tok  p50=14.09 ms/tok (70.95 tok/s)` (`avg_cycles=1409161`, `speedup=7.10x`; `4/4` exact greedy tokens, `logits_rel_l2=4.198e-3..6.228e-3`)
+    - `megakernel_48v (int8_per32)`: `min=14.00 ms/tok  p50=14.01 ms/tok (71.38 tok/s)` (`avg_cycles=1400553`, `speedup=7.14x`; `4/4` exact greedy tokens, `logits_rel_l2=1.023e-2..1.412e-2`)
+  - Initial Phase 2 Track A baseline (`vgpr=62/64`): `fp16` `18.44 ms/tok (54.24 tok/s, speedup=5.39x)`, `int8_per32` `18.78 ms/tok (53.24 tok/s)`, `HipThin` `18.49 ms/tok (54.10 tok/s)` (`0 differing bytes` vs `KfdAql`).
 
 ## Phase 3 Status — Verified on `par1-cs25` (Radeon PRO V620, `gfx1030`)
 
