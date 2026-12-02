@@ -82,7 +82,7 @@ flowchart TD
 | Subsystem | What `hix2` Adopts from `TensorFold` (`vulkan_tf`) | Where `hix2` Goes Closer to Metal on `gfx1030` |
 |---|---|---|
 | **Build & Dependency Discipline** | Zig 0.17 with `.dependencies = .{}` (zero third-party Zig packages), native tokenizer, native HTTP/SSE server, native safetensors reader. | Single `build.zig` directly invokes AMD `clang 23` + `llvm-mc` + `ld.lld` for `.s`/`.hip` -> `.hsaco` and `clang -target bpf`, plus automated VGPR/spill/ISA gates. |
-| **Memory & Hazard Management** | Monotonic mark/reset device `Arena` (`arena.zig`) + range-based read/write `Hazards` tracker (`hazard.zig`) eliminating blind global barriers. | Decode path collapses 48 visits into **one persistent megakernel** (internal register/LDS + on-chip `s_atomic_add` barriers); non-megakernel prefill/ViT uses `Hazards` + direct AQL barrier packets. |
+| **Memory & Hazard Management** | Monotonic mark/reset device `Arena` (`arena.zig`) + range-based read/write `Hazards` tracker (`hazard.zig`) eliminating blind global barriers. | Decode path collapses 48 visits into **one persistent megakernel** (internal register/LDS + on-chip `global_atomic_add(..., glc)` step-tagged chunk counters); non-megakernel prefill/ViT uses `Hazards` + direct AQL barrier packets. |
 | **Infinity Cache / MALL Streaming** | Non-temporal load hint (`OpLoad Nontemporal` -> `slc dlc`) on cold weight reads so weights do not evict KV/activations from LLC. | Explicit ISA-level `SLC`/`GLC`/`DLC` control per operand: `nt` (`slc=1 glc=1`) on cold MoE experts, cacheable (`slc=0`) on **looped layers 6..17 dense weights** (~65–90 MiB/GPU @ TP=4, 100% resident in 128 MiB LLC across all 3 passes). |
 | **MoE Dispatch** | 3-pass GPU parallel bucket builder + zero-empty-workgroup indirect dispatch (`vkCmdDispatchIndirect` equivalent). | **Homogeneous width-bucketed (`INT3`, `INT4`, `INT2`) slices** + `uint16` row scatter + AQL indirect/persistent packet dispatch + **`sdot4` (`v_dot4_i32_i8`)** prefill GEMM (unavailable in RDNA2 Vulkan where WMMA does not exist). |
 | **Attention (Inkling-2)** | Cooperative multi-query shared-KV decode (`rows=2..8` verify queries sharing 1 KV DRAM read across 3 GQA heads, cutting KV traffic up to 8x) + zero-LDS-softmax register-Q Flash-Rel-Attention. | Hand-scheduled AMDGCN Wave32 ISA with 128-bit Buffer SRD OOB clamping, `v_dot2_f32_f16`, and direct inline KV write -> split-KV inside the decode megakernel (no intermediate launch). |
@@ -99,9 +99,9 @@ Radeon PRO V620 (`gfx1030`) silicon parameters (verified against Navi21 ISA & `p
 
 | Hardware Unit / Resource | Physical Specification (`V620` / `gfx1030`) | `hix2` Exploitation Strategy |
 |---|---|---|
-| **Compute Units & Wavefronts** | 72 CUs (36 WGPs, 144 SIMD32), Wave32 native, 256 VGPRs/SIMD, 106 SGPRs/wave | Target **<= 64 VGPRs, 0 B scratch spill** (8–10 waves/SIMD) on memory-bound decode/attention/glue; up to 128 VGPRs (4 waves/SIMD) only when double-buffered `sdot4` prefill GEMM needs 2x4 accumulator tiles. |
-| **SIMD32 Vector ALU (VALU)** | ~40 TFLOPS FP16 (`v_dot2_f32_f16`), ~80 TOPS INT8 (`v_dot4_i32_i8` / `sdot4`), `v_perm_b32`, `v_permlane16_b32` / DPP | `v_dot2_f32_f16` for decode GEMV, attention QK/PV, ViT, DSpark; `v_dot4_i32_i8` for HI2 v4.1 A8 prefill MoE & dense prefill; `v_perm_b32` + `v_xor_b32` for zero-LDS INT3 decode; `v_permlane16_b32` + DPP for zero-LDS `FWHT-128`. |
-| **Scalar Unit (SALU + SMEM + SGPR)** | 1 Scalar ALU + Scalar D-cache per wave, dual-issued with VALU/VMEM | Hoist HI2 `row_scale`, `cb3_pack[4]` (8B LUT in 2 SGPRs), `code_off` strides, 48-visit `LayerDesc` pointers, and `s_atomic_add` megakernel grid barrier counters onto SALU/SMEM—zero VALU cycle waste on indexing. |
+| **Compute Units & Wavefronts** | 72 CUs (36 WGPs, 144 SIMD32), Wave32 native, 256 VGPRs/SIMD (allocated in multiples of 4), 106 SGPRs/wave | Target **<= 64 VGPRs (4 waves/SIMD, 8 waves/CU), <= 48 VGPRs (5 waves/SIMD, 10 waves/CU), <= 40 VGPRs (6 waves/SIMD, 12 waves/CU)**, and **0 B scratch spill** on memory-bound decode/attention/glue; up to 128 VGPRs (2 waves/SIMD = 8-wave WGP ping-pong) only for double-buffered `sdot4` prefill GEMM. |
+| **SIMD32 Vector ALU (VALU)** | ~40 TFLOPS FP16 (`v_dot2_f32_f16`), ~80 TOPS INT8 (`v_dot4_i32_i8` / `sdot4`), `v_perm_b32`, `v_permlane16_b32` / DPP | `v_dot2_f32_f16` for decode GEMV, attention QK/PV, ViT, DSpark; `v_dot4_i32_i8` for HI2 v4.1 A8 prefill MoE, dense prefill & optional INT8 KV; `v_perm_b32` + `v_xor_b32` for zero-LDS INT3 decode; `v_permlane16_b32` + DPP for zero-LDS `FWHT-128`. |
+| **Scalar Unit (SALU + SMEM + SGPR)** | 1 Scalar ALU + Scalar D-cache per wave, dual-issued with VALU/VMEM | Hoist HI2 `row_scale`, `cb3_pack[4]` (8B LUT in 2 SGPRs), `code_off` strides, and 48-visit `LayerDesc` pointers onto SALU/SMEM—zero VALU cycle waste on indexing. Cross-CU step-tagged chunk counters use `global_atomic_add(..., glc)` + `s_waitcnt_vscnt null, 0` (`s_atomic_*` does not exist on `gfx1030`). |
 | **Texture / Buffer Addressing Unit (TA/TD)** | 4 Texture Mapping Units / CU; 128-bit Buffer SRD (`V#`) & Image SRD (`T#`) | Use **`buffer_load_dwordx4` / `buffer_load_ushort` via 128-bit SRDs** for hardware OOB zero-return on unaligned `1152/TP` K-tiles (`576` @ TP=2, `288` @ TP=4), M-tails, and KV bounds—eliminates branch divergence and makes tile overreads structurally impossible. Optional `T#` bilinear/gather sampling for ViT image preprocessing. |
 | **Local Data Share (LDS)** | 64 KiB / CU (4.5 MiB chip-wide), 32 banks x 4 B | XOR-swizzled double-buffered `A`+`B` tiles (`ds_write_b128` / `ds_read_b128`) in prefill GEMM; 256-entry `lds_lut` for INT4/INT2 (0 LDS for INT3); intra-CTA reductions & softmax scratch when registers spill. |
 | **L0 / L1 / L2 / 128 MiB Infinity Cache (LLC)** | 16 KiB L0/CU, 128 KiB L1/array, 4 MiB L2, **128 MiB LLC (MALL)**, 512 GB/s GDDR6 | Explicit per-instruction `SLC`/`GLC`/`DLC` policy + Morton CTA tile swizzling (detailed in Section 3.1 below). |
@@ -263,15 +263,16 @@ sequenceDiagram
 ```
 
 **On-Chip Synchronization & Zero-Intermediate Guarantees:**
-- Cross-CTA synchronization inside a rank uses a tiny **L2-coherent `s_atomic_add` + `__threadfence()` grid barrier** (~1 us on 72 CUs) rather than ending the kernel.
-- `AttnRes`, `MessageGate`, `RMSNorm`, `Sconv`, `FWHT-128`, `SwiGLU`, and the output projections of `o_proj`/`down_proj` stay in **VGPRs or 64 KiB LDS** until the P2P push or next norm—eliminating ~250–350 intermediate global VRAM round-trips per token.
+- Cross-CTA synchronization inside a rank uses **step-tagged per-chunk readiness (`tag == step_id`)** and L2-coherent **`global_atomic_add(..., glc)` chunk counters** + `s_waitcnt_vscnt null, 0` / `buffer_gl0_inv` rather than stalling all 72 CUs on whole-grid barriers or resetting flags between steps.
+- Non-routed looped weights (`QKV`, `AttnRes`, `MessageGate`, router) issue early `buffer_load_dwordx4` prefetches ahead of upstream dependency polls, and `M <= 32` MoE expert routing uses a 512 B `uint32` bitmap compacted via `v_bcnt_u32_b32`.
+- `AttnRes`, `MessageGate`, `RMSNorm`, `Sconv`, `FWHT-128`, `SwiGLU`, and the output projections of `o_proj`/`down_proj` stay in **VGPRs or 64 KiB LDS** until the tile-level P2P push or next norm—eliminating ~250–350 intermediate global VRAM round-trips per token.
 
 ### 6.3 High-Throughput Prefill Engine (`M > 32`, Chunked Prefill)
 When `M > 32`, the scheduler pauses/interleaves the persistent decode loop or dispatches the **Prefill Pipeline** over the same `StepPacket` / AQL queue (with `Hazards`-tracked fine barriers):
-1. **Attention Prep & Flash-Rel-Attention Prefill:** `attn_prep_prefill` (QKV/gate/rel + Static/Dynamic `Sconv` across sequence chunk + QK L2-clip + V-norm + KV scatter) -> Wave32 tiled Flash-Rel-Attention (`BM=64, BN=16`, register-Q, zero-LDS softmax, exact `d_rel=16` additive bias on `rel_extent=1024`, SWA `W=1024` mask on sliding layers, log-scaling on full layers, sigmoid output gate).
-2. **3-Pass GPU MoE Worklist + Zero-Empty-WG Dispatch:** GPU histogram + prefix-sum sorts `(token, slot)` pairs into `(expert_id, width_bucket)` tiles (`INT3`, `INT4`, `INT2`), writing exact CTA counts so zero empty workgroups ever launch.
-3. **HI2 v4.1 A8 (`sdot4`) Grouped MoE GEMM:** Fuses online per-token symmetric INT8 quantization into `FWHT-128`, then runs double-buffered `sdot4` `gate_up` (`BM=32/64, BN=128/256, BK=128`), softcapped SwiGLU, `FWHT-128` (`col_off`/`act_offset` TP-aware) + INT8 quant, and `sdot4` `down_proj`.
-4. **Dual-Batch Overlapped TP All-Reduce:** Prefill chunks (`M >= 256`) split into two half-batches (`A` and `B`) so P2P All-Reduce for half `A` overlaps on PEX880xx links with MoE/Attention compute of half `B`.
+1. **Batch-Invariant Attention Prep & Flash-Rel-Attention Prefill:** Always scatter new K/V tokens into the paged KV cache **before** attention (`attn_prep_prefill`: QKV/gate/rel + Static/Dynamic `Sconv` across sequence chunk + QK L2-clip + V-norm + KV scatter) -> Wave32 tiled Flash-Rel-Attention (`BM=64, BN=16`, register-Q, zero-LDS softmax, fixed **`SPLIT_KV = 256`** chunk granularity so `B=1` decode and `B x 8` DSpark verify share bit-identical softmax trees, exact `d_rel=16` additive bias on `rel_extent=1024`, SWA `W=1024` mask on sliding layers, log-scaling on full layers, sigmoid output gate).
+2. **Single-Pass Decoupled Look-Back MoE Worklist + Zero-Empty-WG Dispatch:** Single-pass decoupled look-back scan (384 `(expert, width_bucket)` buckets fit in 1 CTA in LDS) sorts `(token, slot)` pairs into `(expert_id, width_bucket)` tiles (`INT3`, `INT4`, `INT2`), writing exact CTA counts so zero empty workgroups ever launch.
+3. **HI2 v4.1 A8 (`sdot4`) Grouped MoE GEMM:** Fuses online per-token symmetric INT8 quantization into `FWHT-128`, then runs double-buffered **8-wave WGP ping-pong (`s_setprio`)** `sdot4` `gate_up` (`BM=32/64, BN=128/256, BK=128`, offline `sdot4` lane pre-shuffling, `GROUP_SIZE_M=8/9` L2 swizzle), softcapped SwiGLU, `FWHT-128` (`col_off`/`act_offset` TP-aware) + INT8 quant, and `sdot4` `down_proj`.
+4. **Dual-Batch Overlapped TP All-Reduce:** Prefill chunks (`M >= 256`) split into two half-batches (`A` and `B`) or workgroup-specialized comm CUs so P2P All-Reduce for half `A` overlaps on PEX880xx links with MoE/Attention compute of half `B`.
 
 ### 6.4 Multimodal Vision Pipeline (VCN 3.0 + Async MEC Queue 1)
 1. **Media Decode:** Incoming JPEG/video streams decode via **VCN 3.0** (`/dev/dri/renderD*`) directly into a GPU VRAM image staging buffer (with Zig CPU fallback for PNG/WebP uploaded via `host_pinned` shader copy).
@@ -281,8 +282,8 @@ When `M > 32`, the scheduler pauses/interleaves the persistent decode loop or di
 ### 6.5 DSpark / MTP Speculative Decoding Engine
 1. **Inline Tap Capture:** Target decode megakernel emits the 4 taps (AttnRes partial block at entry of visits `5, 23, 41` + final norm) as bf16 bits (matching DSpark's training precision and avoiding fp16 overflow).
 2. **DFlare + 3-Layer Bidirectional Draft:** Runs on Queue 2 (or inline right after target step): mixes the 4 taps per draft layer, updates DSpark's own paged KV cache, and runs 3 bidirectional layers over the 8-position block (anchor + 7 masks).
-3. **Lockstep Markov Head & Hot-Vocab Fast Path:** 7 sequential Markov-GRU steps folded into `[V, 256]` FP16 LM head + FP32 bias, prioritized by a **`markov_w1`-ranked 32K/65K remapped hot-vocab table** (~0.5 ms) with exact full-vocab fallback on tail mass + dynamic lossless reach early-exit.
-4. **Lossless Verification:** Target megakernel verifies `min(7, k(batch_size)) + 1` tokens in one `B x 8` pass (cooperative shared-KV attention reads KV DRAM once for all 8 verify positions!) followed by exact Leviathan/Chen rejection sampling.
+3. **Single-Kernel 7-Step Markov Head & Exact *FlashSampling* Fast Path:** Fuses all 7 sequential Markov-GRU steps + **`markov_w1`-ranked 32K/65K remapped hot-vocab table** into one persistent kernel launch (~0.5 ms), with exact full-vocab fallback (`FlashSampling` Gumbel-max / `FlashInfer` Dual-Pivot rejection sampling reducing `[B, 201024]` TP P2P gather to `8 B/token`) + dynamic lossless reach early-exit.
+4. **Lossless Verification:** Target megakernel verifies `min(7, k_r(batch_size, ema_accept)) + 1` tokens in one `B x 8` pass (cooperative shared-KV attention with `M_tile=4..8` weight reuse and fixed `SPLIT_KV=256`!) followed by exact Leviathan/Chen rejection sampling.
 
 ---
 
@@ -290,19 +291,19 @@ When `M > 32`, the scheduler pauses/interleaves the persistent decode loop or di
 
 Grounded in verified `par1-cs25` PEX880xx measurements (13.6 GB/s P2P write, 5.7 GB/s P2P read, SDMA banned):
 
-- **Single-Process Ownership:** One `hix2` Zig process opens `/dev/kfd`, maps all `W in {1, 2, 4}` V620s (strictly within one PCIe switch slot where possible, e.g. `renderD` nodes for Slot A or Slot B—never W7800s), and cross-maps each rank's `device_uncached` staging buffer (`AMDKFD_IOC_MAP_MEMORY_TO_GPU`) into all `W` GPUVA tables.
+- **Single-Process Ownership:** One `hix2` Zig process opens `/dev/kfd`, maps all `W in {1, 2, 4}` V620s (strictly within one PCIe switch slot where possible, e.g. `renderD` nodes for Slot A or Slot B—never W7800s), and cross-maps each rank's symmetric `device_uncached` staging buffer (`AMDKFD_IOC_MAP_MEMORY_TO_GPU`) into all `W` GPUVA tables (hoisted as peer base pointers in SGPRs).
 - **Buffer Layout per Rank:**
   ```text
   Uncached VRAM allocation (per rank r):
     stage[(parity * W + src_rank) * max_elems + elem_idx]   // fp16/fp32 partials
     + 4096-byte aligned Flag Page appended at tail:
-      flag[parity * W + src_rank]                           // u32 seq counter
+      flag[parity * W + src_rank]                           // u32 step-tagged tile/rank seq
       own_flag[parity]                                      // written last by src
   ```
 - **Protocol (Zero PCIe Reads, Fixed Reduction Order):**
-  1. **Local Push:** Rank `r` finishes `o_proj` or `down_proj` -> performs **direct posted P2P `global_store`s** into every peer `j`'s `stage[(parity * W + r) * max_elems]` slot (and its own local slot).
-  2. **Posted Fence + Flag Announce:** `__threadfence_system()` / `buffer_wbinvl1` -> write `seq` into peer `j`'s `flag[parity * W + r]` (same uncached page tail ensures posted-write ordering on PCIe), then write own `own_flag`.
-  3. **Local-Only Poll + Deterministic Sum:** Rank `r` polls **only its own local uncached VRAM `flag` page** (zero PCIe read storms!). Once all `W` flags reach `seq`, reduce in strict deterministic **`rank 0 -> 1 -> ... -> W-1` FP32 order** so no rank ever diverges by an ULP across 48 visits.
+  1. **Tile-Level Epilogue Push:** Rank `r` finishes a tile of `o_proj` or `down_proj` (`H=2304` split into e.g. `9 x 256` tiles) -> performs **direct posted P2P `global_store_dwordx4 ... glc slc`** from VGPRs into every peer `j`'s `stage` slot (and its own local slot).
+  2. **RDNA2 Release Sequence + Flag Announce:** **`s_waitcnt_vscnt null, 0`** (drains posted stores without stalling concurrent `vmcnt` weight prefetches; note `buffer_wbinvl1` does not exist on `gfx1030`) -> `global_store_dword ... glc slc` writes `seq` into peer `j`'s `flag` (same uncached page tail preserves PCIe posted-write ordering), then writes own `own_flag`.
+  3. **Local-Only Poll + Deterministic Sum:** Rank `r` polls **only its own local uncached VRAM `flag` page** (`global_load_dword ... glc slc`, `s_waitcnt vmcnt(0)`), runs `buffer_gl0_inv` before reading ready peer tiles, and reduces in strict deterministic **`rank 0 -> 1 -> ... -> W-1` FP32 order** overlapping ready tiles with peer computation.
   4. **Sticky Abort & Live Heartbeat (`report[1]`):** Using `wall_clock64` (`RDNA_AR_SLOW_MS = 2000`, `RDNA_AR_PROBE_MS = 1000`, `RDNA_AR_LOST_MS = 10000`), only after slow threshold does block 0 probe peer `own_flag` to distinguish slow rank skew from a lost posted P2P write, setting a sticky abort record in host-mapped `report[1]` instead of hanging the GPU.
 - **One-Shot vs. Two-Shot Threshold:**
   - Decode (`M <= 32`, `2304 * 2 B * M <= 144 KiB`, `M=1` is 4.5 KiB): fused directly inside the decode megakernel (`one-shot`).
@@ -313,19 +314,19 @@ Grounded in verified `par1-cs25` PEX880xx measurements (13.6 GB/s P2P write, 5.7
 ## 8. Continuous Batching Scheduler, 48-Visit Paged KV/Conv Arena & Memory Map
 
 ### 8.1 Zero-Allocation Steady-State VRAM Arena (per V620, 32 GiB)
-At startup, `hix2` carves a single monotonic `Arena` per GPU (`~31 GiB` usable, leaving headroom for display/KFD VM):
+At startup, `hix2` carves a single monotonic `Arena` per GPU (`~31 GiB` usable, leaving headroom for display/KFD VM), using a **two-level Jenga LCM slab allocator** over the KV/state/DSpark pools to eliminate inter-pool fragmentation while maintaining zero steady-state allocations:
 1. **Static Weight Slab (`device_cached`):** `.hix2pack` HI2 experts + looped dense FP16 weights (grouped contiguously so layers `6..17` dense weights align nicely to LLC color/region) + Vision tower + DSpark weights + LM head + `32K/65K` hot-vocab table.
-2. **48-Visit KV Pool (`device_cached`):**
-   - **40 SWA Ring Visits** (`W = 1024`, 8 KV heads/TP, `head_dim = 128`, FP16/INT8): fixed maximum blocks per active sequence (blocks wrap modulo `1024`, immediately freeing physical capacity regardless of context length up to 1M!).
-   - **8 Full Attention Visits** (`layers 5, 11x3, 17x3, 23`): standard paged blocks (`block_size = 16` or `32`) managed by a **Radix Prefix Hash Tree** for instant system-prompt / multi-turn KV reuse.
+2. **48-Visit KV Pool (`device_cached`, FP16 or Packed Per-32-Channel INT8 + `half2(scale, zero)`):**
+   - **40 SWA Ring Visits** (`W = 1024`, 8 KV heads/TP, `head_dim = 128`, FP16 `512 B/head` or packed asymmetric per-32-ch INT8 `144 B/head` matching `int8_kv_layout_common.cuh` with native `sdot4` Q·K^T): fixed maximum blocks per active sequence (blocks wrap modulo `1024`, immediately freeing physical capacity regardless of context length up to 1M!).
+   - **8 Full Attention Visits** (`layers 5, 11x3, 17x3, 23`): standard paged blocks (`block_size = 16` or `32`, FP16 or packed INT8) managed by a **Radix Prefix Hash Tree** for instant system-prompt / multi-turn KV reuse.
 3. **48-Visit ShortConv State Pool (`device_cached`):** Flat slot-indexed ring buffer holding `k - 1 = 3` taps per visit across K/V (`StaticSconv` / `DynamicSconv`), post-attn `StaticSconv`, and post-MLP `StaticSconv` + per-visit `AttnRes` / `MessageGate` sequence states.
 4. **DSpark KV Pool & Vision Workspace (`device_cached`):** Dedicated 3-layer DSpark KV pool + bounded ViT activation arena (`<= 65,536` tokens/chunk).
 5. **Mark/Reset Prefill Scratch Arena (`device_cached`):** Dynamic prefill activations, sorted MoE token buffers, A8 quantized tiles—rewound to `mark(0)` after every step via `Hazards`-verified synchronization.
 6. **TP Uncached P2P Staging (`device_uncached`):** `2 * W * max_elems` + 4 KiB flag page + `report[2]` host-mapped abort mirror.
 
 ### 8.2 Scheduler Policy
-- **Decode-first + Chunked Prefill:** Configurable token budget (`max_batch_tokens = 2048/4096`). Active decode sequences + DSpark verification blocks (`B x 8`) pack first so decode ITL stays flat under concurrent 16k+ prefills; remaining budget pulls chunked prefill slices (aligning mixed steps cleanly above mamba/tile boundaries so prefill never falls into slow small-M regimes).
-- **Adaptive DSpark Schedule:** Lookup `k(batch_size)` disables/shortens speculative Markov steps automatically at high concurrency where the GPU becomes compute-bound rather than bandwidth-bound.
+- **Zero-Overhead 1-Step Overlap + Decode-First Chunked Prefill:** Immediately after flipping `seq_id = t`, the Zig host prepares `StepPacket[t+1]` in parallel with GPU execution ("future tokens" overlap) within `max_batch_tokens = 2048/4096`. Active decode sequences + DSpark verification blocks (`B x 8`) pack first so decode ITL stays flat under concurrent 16k+ prefills.
+- **Per-Request Adaptive DSpark Schedule:** Choose `k_r(batch_size, ema_accept) in {0..7}`, skipping speculative steps automatically on low-acceptance streams or compute-bound high-concurrency steps.
 
 ---
 
@@ -388,6 +389,6 @@ Every `.hsaco` compiled by `build.zig` automatically passes `check_isa.py` (via 
 |---|---|---|
 | **Phase 0: Substrate & Dual HAL** | Install Zig 0.17 on `par1-cs25`; implement `build.zig`, `abi/hix2_abi.h`, `DeviceHAL` (`KfdAql` + `HipThin`), `.hsaco` ELF loader, and a minimal `fwht128_dpp.s` + doorbell ping-pong kernel. | Both `KfdAql` and `HipThin` execute the same `.hsaco` on a V620 (`HIP != 0,5`), bit-exact `FWHT-128`, doorbell round-trip `< 2 us`, `0` KFD evictions. |
 | **Phase 1: HI2 v4.1 & Layer-0 Parity** | Safetensors reader + `.hix2pack` repacker (`width_off`, `INT3` SoA, `1152/TP` `col_off`), `hi2_gemv.s` (`v_perm_b32` + `v_dot2`), and Inkling-2-Mini single-layer forward pass (`TP=1`). | Bit-exact / `< 1e-3` fp16 tolerance parity across every op (AttnRes, MessageGate, Sconv, Rel-Attn, HI2 MoE) against `vllm-rocm-less` (`TP=1`). |
-| **Phase 2: 48-Visit Decode Megakernel** | Persistent 72-CU megakernel executing all 48 visits (`StepPacket` ring, `s_atomic_add` grid barriers, LLC `slc=1`/`slc=0` split, inline DSpark taps `5/23/41`), 48-visit SWA+Full KV/Conv pager. | Full Inkling-2-Mini greedy generation (`TP=1`) matching `vllm-rocm-less` tokens, `0 B` scratch spill, measurable ITL speedup & LLC hit improvement. |
+| **Phase 2: 48-Visit Decode Megakernel** | Persistent 72-CU megakernel executing all 48 visits (`StepPacket` ring, `global_atomic_add(..., glc)` step-tagged chunk counters, LLC `slc=1`/`slc=0` split, inline DSpark taps `5/23/41`), 48-visit SWA+Full KV/Conv pager (FP16 & packed INT8 KV). | Full Inkling-2-Mini greedy generation (`TP=1`) matching `vllm-rocm-less` tokens, `0 B` scratch spill, measurable ITL speedup & LLC hit improvement. |
 | **Phase 3: Prefill, Vision, DSpark, Server** | `sdot4` A8 MoE prefill GEMM + 3-pass worklist, Wave32 Flash-Rel-Attention prefill, VCN 3.0 + Queue 1 23-block ViT, DSpark 3-layer draft + 32K hot-vocab + Leviathan verification, `io_uring` OpenAI/Anthropic SSE server. | Multimodal + text + DSpark end-to-end serving passing greedy/PPL/vision accuracy gates and continuous-batching concurrency stress. |
 | **Phase 4: Single-Process `TP=2,4` & eBPF** | `AMDKFD_IOC_MAP_MEMORY_TO_GPU` cross-GPU BAR mapping, push-only P2P all-reduce (fused megakernel + overlapped dual-batch prefill), `kfd_watch.bpf.c` + `io_uring_bpf`, full benchmark receipt vs `vllm-rocm-less`. | `TP=1, 2, 4` deterministic rank-exact parity, `0` P2P wedges, `0 ms` KFD evictions, full TTFT/ITL/throughput scoreboard documented. |

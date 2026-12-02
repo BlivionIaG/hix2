@@ -62,6 +62,43 @@ Verified on `par1-cs25` (`192.168.1.84`), V620 GPU 1 (`gpu_id=5110`, `/dev/dri/r
   - `down_tp4_r3` (`M=1, R=2304, k_loc=288, col_off=768, act_off=96, k_pad=384`): `max_abs_err=2.441e-4`, `rel_l2=2.665e-4`
   - **Cross-backend bit-exact parity (`KfdAql` vs `HipThin`):** `0 differing bytes` (`fwht` and `hi2`), `zero_rocm_maps=true`, `kfd_evicted_ms_delta=0 ms`.
 
+## Phase 1B Status — Verified on par1-cs25 (Radeon PRO V620, gfx1030)
+
+Verified end-to-end on `par1-cs25` (`gpu=3` / `renderD131`, `gpu_id=46192`, zero ROCm userspace mappings `zero_rocm_maps=true`):
+
+- **Offline RDNA2 ISA Audit (`15/15` kernels, all `wave=32`, `scratch=0B`):**
+  - `hix2_doorbell_ping`: `vgpr=3/8 (16w/simd) sgpr=7 lds=0B`
+  - `hix2_fwht128_f16`: `vgpr=15/48 (16w/simd) sgpr=14 lds=0B`
+  - `hix2_fwht128_scale_f16`: `vgpr=15/48 (16w/simd) sgpr=14 lds=0B`
+  - `hix2_hi2_gemv_f16`: `vgpr=60/64 (4w/simd) sgpr=73 lds=2048B` (`M_tile=4` weight reuse + symmetric `1-v_perm_b32` fast path)
+  - `hix2_rms_norm_f32_to_f16`: `vgpr=10/48 (16w/simd) sgpr=21 lds=32B`
+  - `hix2_attn_res_f32`: `vgpr=33/64 (7w/simd) sgpr=42 lds=1312B`
+  - `hix2_msg_gate_down_f32`: `vgpr=21/48 (10w/simd) sgpr=22 lds=9248B`
+  - `hix2_msg_gate_mix_f32`: `vgpr=32/48 (8w/simd) sgpr=24 lds=512B`
+  - `hix2_sconv_f32`: `vgpr=42/48 (5w/simd) sgpr=22 lds=0B`
+  - `hix2_dense_gemv_f16`: `vgpr=12/48 (16w/simd) sgpr=22 lds=0B`
+  - `hix2_kv_prep_f16`: `vgpr=57/64 (4w/simd) sgpr=51 lds=16B`
+  - `hix2_rel_attn_decode_f16`: `vgpr=34/64 (7w/simd) sgpr=43 lds=32B`
+  - `hix2_moe_router_topk8_f32`: `vgpr=24/48 (10w/simd) sgpr=30 lds=1280B`
+  - `hix2_softcapped_swiglu_f16`: `vgpr=12/32 (16w/simd) sgpr=20 lds=0B`
+  - `hix2_moe_weighted_accum_f32`: `vgpr=12/32 (16w/simd) sgpr=18 lds=0B`
+- **Multi-M HI2 v4.1 GEMV Bench (`KfdAql` / `HipThin`):**
+  - `gate_up_m1` (`M=1, 200 iters`): `KfdAql min=52.59 us p50=54.14 us p99=57.67 us eff_bw=38.69 GB/s`; `HipThin min=51.61 us p50=52.44 us eff_bw=39.95 GB/s`
+  - `gate_up_m8` (`M=8, 50 iters`): `KfdAql min=101.07 us p50=102.79 us p99=107.72 us eff_bw=21.01 GB/s`; `HipThin min=98.35 us p50=99.66 us eff_bw=21.66 GB/s`
+- **Standalone Op GPU Parity vs FP64 CPU Oracle (`zig build test` `4/4` pass):**
+  - `rms_norm_add_f32`: `max_abs_err=2.384e-7`, `rel_l2=4.956e-8`
+  - `softcapped_swiglu_f16`: `max_abs_err=0.000e0`, `rel_l2=0.000e0`
+  - `attn_res_f32`: `max_abs_err=2.384e-7`, `rel_l2=7.074e-8`
+  - `msg_gate_f32`: `max_abs_err=3.025e-6`, `rel_l2=1.564e-7`
+  - `sconv_f32` (`static` / `dynamic`): `static_max=2.384e-7`, `dyn_max=2.384e-7`
+  - `dense_gemv_f16`: `max_abs_err=0.000e0`, `rel_l2=0.000e0`
+  - `kv_prep` + `rel_attn`: `kv_max=0.000e0`, `attn_max=3.052e-5`
+  - `router_topk8` + `moe_accum`: `ids_match=true`, `w_max=1.192e-7`, `acc_max=1.907e-6`
+- **End-to-End `TP=1` Full-Layer Parity (FP64 CPU Oracle & PyTorch `vllm-inkling2-qlinear`):**
+  - `inkling2_layer0` (`TP=1, M=2, pos=12`, sliding + `StaticSconv` + boundary + `HI2_MoE`): `max_abs_err=6.933e-3 rel_l2=5.841e-4 ref_max=1.220e1` vs FP64 oracle; `max_abs_err=9.745e-3 rel_l2=8.323e-4 ref_max=1.220e1` vs PyTorch
+  - `inkling2_layer11_p1` (`TP=1, M=1, pos=12000`, Full + `LogScale` + `AttnRes3` + `MsgGate` + `DynSconv` + `HI2_MoE`): `max_abs_err=7.923e-3 rel_l2=5.454e-4 ref_max=1.054e1` vs FP64 oracle; `max_abs_err=1.079e-2 rel_l2=8.331e-4 ref_max=1.055e1` vs PyTorch
+  - **Cross-backend bit-exact parity (`KfdAql` vs `HipThin`):** `0 differing bytes` across `fwht`, `hi2`, and `layer0`, `kfd_evicted_ms_delta=0 ms`.
+
 ## Build & Run
 
 ```bash
@@ -69,12 +106,16 @@ Verified on `par1-cs25` (`192.168.1.84`), V620 GPU 1 (`gpu_id=5110`, `/dev/dri/r
 zig build test
 zig build -Doptimize=ReleaseFast
 
-# Primary zero-ROCm /dev/kfd HAL (V620 GPU 1 on par1-cs25; GPU 0 reserved)
-./zig-out/bin/hix2-smoke --backend kfd --gpu 1 --iters 200 \
-  --safetensors /home/chenco_adm/models/Hy4-flash-HI2-v4.1-3.5bpw/model-00010-of-00025.safetensors \
-  --dump-out zig-out/kfd_fwht.bin --dump-hi2 zig-out/kfd_hi2.bin
+# Generate optional PyTorch Inkling-2-Mini Layer-0 / Layer-11 reference fixture
+python3 tools/gen_layer0_ref.py --out zig-out/torch_layer0_ref.bin
+
+# Primary zero-ROCm /dev/kfd HAL (Phase 0 + 1A + 1B; GPU 0 reserved)
+./zig-out/bin/hix2-smoke --backend kfd --gpu 3 --iters 200 --phase1b \
+  --dump-out zig-out/kfd_fwht.bin --dump-hi2 zig-out/kfd_hi2.bin \
+  --dump-layer0 zig-out/kfd_layer0.bin --torch-ref zig-out/torch_layer0_ref.bin
 
 # Optional libamdhip64.so parity check on identical .hsaco binaries
-HIP_VISIBLE_DEVICES=1 ./zig-out/bin/hix2-smoke --backend hip --gpu 0 --allow-gpu0 --iters 200 \
-  --compare zig-out/kfd_fwht.bin --compare-hi2 zig-out/kfd_hi2.bin
+HIP_VISIBLE_DEVICES=3 ./zig-out/bin/hix2-smoke --backend hip --gpu 0 --allow-gpu0 --iters 200 --phase1b \
+  --compare zig-out/kfd_fwht.bin --compare-hi2 zig-out/kfd_hi2.bin \
+  --compare-layer0 zig-out/kfd_layer0.bin --torch-ref zig-out/torch_layer0_ref.bin
 ```

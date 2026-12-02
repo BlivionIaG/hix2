@@ -7,6 +7,7 @@ const hip_thin = @import("hal/hip_thin.zig");
 const elf_hsaco = @import("hal/elf_hsaco.zig");
 const safetensors = @import("loader/safetensors.zig");
 const hi2 = @import("loader/hi2_repack.zig");
+const layer0 = @import("model/inkling2_layer0.zig");
 
 comptime {
     if (@sizeOf(abi.Hix2PingArgs) != 16) @compileError("Hix2PingArgs size mismatch");
@@ -364,8 +365,9 @@ fn runHi2GemvCase(
     const tiles2 = (rep.c2 + 63) / 64;
     const gemv_grid_x = tiles3 + tiles4 + tiles2;
 
+    const gemv_grid_y = (m_tokens + 3) / 4;
     try device.submitKernel(q, fwht_scale_k, .{ fwht_grid_x, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&fwht_args), null);
-    try device.submitKernel(q, gemv_k, .{ gemv_grid_x, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gemv_args), sig);
+    try device.submitKernel(q, gemv_k, .{ gemv_grid_x, gemv_grid_y, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gemv_args), sig);
     try device.waitSignal(q, sig, 10_000_000_000);
 
     const y_gpu = try allocator.alloc(u16, out_elems);
@@ -399,14 +401,14 @@ fn runHi2GemvCase(
     if (bench_iters > 0) {
         // Warmup
         for (0..5) |_| {
-            try device.submitKernel(q, gemv_k, .{ gemv_grid_x, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gemv_args), sig);
+            try device.submitKernel(q, gemv_k, .{ gemv_grid_x, gemv_grid_y, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gemv_args), sig);
             try device.waitSignal(q, sig, 10_000_000_000);
         }
         const lat_ns = try allocator.alloc(i64, bench_iters);
         defer allocator.free(lat_ns);
         for (0..bench_iters) |it| {
             const t0 = nowNs();
-            try device.submitKernel(q, gemv_k, .{ gemv_grid_x, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gemv_args), sig);
+            try device.submitKernel(q, gemv_k, .{ gemv_grid_x, gemv_grid_y, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gemv_args), sig);
             try device.waitSignal(q, sig, 10_000_000_000);
             const t1 = nowNs();
             lat_ns[it] = @intCast(t1 - t0);
@@ -442,6 +444,10 @@ pub fn main(init: std.process.Init) !void {
     var dump_hi2_path: ?[]const u8 = null;
     var compare_hi2_path: ?[]const u8 = null;
     var safetensors_path: ?[]const u8 = null;
+    var run_phase1b = false;
+    var dump_layer0_path: ?[]const u8 = null;
+    var compare_layer0_path: ?[]const u8 = null;
+    var torch_ref_path: ?[]const u8 = null;
 
     var arg_it = std.process.Args.iterate(init.minimal.args);
     _ = arg_it.next(); // argv[0]
@@ -475,6 +481,14 @@ pub fn main(init: std.process.Init) !void {
             compare_hi2_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--safetensors")) {
             safetensors_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--phase1b")) {
+            run_phase1b = true;
+        } else if (std.mem.eql(u8, arg, "--dump-layer0")) {
+            dump_layer0_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--compare-layer0")) {
+            compare_layer0_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--torch-ref")) {
+            torch_ref_path = arg_it.next() orelse return error.InvalidArgs;
         } else {
             try out.print("Unknown argument: {s}\n", .{arg});
             return error.InvalidArgs;
@@ -677,7 +691,7 @@ pub fn main(init: std.process.Init) !void {
     defer hi2_dump_acc.deinit(allocator);
 
     try runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "gate_up_m1", 2304, 1, 2304, 1, 0, iters, &hi2_dump_acc);
-    try runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "gate_up_m8", 2304, 8, 2304, 1, 0, 0, &hi2_dump_acc);
+    try runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "gate_up_m8", 2304, 8, 2304, 1, 0, @min(iters, 50), &hi2_dump_acc);
     try runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "down_tp2_r1", 2304, 1, 1152, 2, 1, 0, &hi2_dump_acc);
     try runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "down_tp4_r3", 2304, 1, 1152, 4, 3, 0, &hi2_dump_acc);
 
@@ -694,10 +708,67 @@ pub fn main(init: std.process.Init) !void {
         try out.print("[PASS] hi2 cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{ch});
     }
 
+    // -----------------------------------------------------------------------
+    // Test 5: Phase 1B Inkling-2-Mini Layer-0 / Looped Ops & Single-Layer Parity
+    // -----------------------------------------------------------------------
+    if (run_phase1b) {
+        const glue_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_glue.hsaco", .{hsaco_dir});
+        const glue_elf = try std.Io.Dir.cwd().readFileAlloc(io, glue_path, allocator, .limited(8 * 1024 * 1024));
+        defer allocator.free(glue_elf);
+        const glue_mod = try device.loadHsaco(0, glue_elf);
+
+        const attn_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_attn.hsaco", .{hsaco_dir});
+        const attn_elf = try std.Io.Dir.cwd().readFileAlloc(io, attn_path, allocator, .limited(8 * 1024 * 1024));
+        defer allocator.free(attn_elf);
+        const attn_mod = try device.loadHsaco(0, attn_elf);
+
+        const moe_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_moe_ops.hsaco", .{hsaco_dir});
+        const moe_elf = try std.Io.Dir.cwd().readFileAlloc(io, moe_path, allocator, .limited(8 * 1024 * 1024));
+        defer allocator.free(moe_elf);
+        const moe_mod = try device.loadHsaco(0, moe_elf);
+
+        const p1b_k = layer0.Phase1BKernels{
+            .fwht_scale = fwht_scale_k,
+            .hi2_gemv = gemv_k,
+            .rms_norm = try device.getKernel(glue_mod, "hix2_rms_norm_f32_to_f16"),
+            .attn_res = try device.getKernel(glue_mod, "hix2_attn_res_f32"),
+            .msg_gate_down = try device.getKernel(glue_mod, "hix2_msg_gate_down_f32"),
+            .msg_gate_mix = try device.getKernel(glue_mod, "hix2_msg_gate_mix_f32"),
+            .sconv = try device.getKernel(glue_mod, "hix2_sconv_f32"),
+            .dense_gemv = try device.getKernel(attn_mod, "hix2_dense_gemv_f16"),
+            .kv_prep = try device.getKernel(attn_mod, "hix2_kv_prep_f16"),
+            .rel_attn = try device.getKernel(attn_mod, "hix2_rel_attn_decode_f16"),
+            .router = try device.getKernel(moe_mod, "hix2_moe_router_topk8_f32"),
+            .swiglu = try device.getKernel(moe_mod, "hix2_softcapped_swiglu_f16"),
+            .moe_accum = try device.getKernel(moe_mod, "hix2_moe_weighted_accum_f32"),
+        };
+
+        var layer0_dump_acc = std.ArrayList(u8).empty;
+        defer layer0_dump_acc.deinit(allocator);
+        try layer0.runPhase1BSuite(allocator, io, device, q, &sig, p1b_k, mem_kind, out, &layer0_dump_acc, torch_ref_path);
+
+        if (dump_layer0_path) |dl| {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dl, .data = layer0_dump_acc.items });
+        }
+        if (compare_layer0_path) |cl| {
+            const other = try std.Io.Dir.cwd().readFileAlloc(io, cl, allocator, .limited(16 * 1024 * 1024));
+            defer allocator.free(other);
+            if (!std.mem.eql(u8, other, layer0_dump_acc.items)) {
+                try out.print("FAIL layer0 cross-backend bit-exact check against {s}\n", .{cl});
+                return error.VerificationFailed;
+            }
+            try out.print("[PASS] layer0 cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{cl});
+        }
+    }
+
     const ev_after = readEvictedMs(io, allocator);
     const ev_delta = ev_after -| ev_before;
-    try out.print("[PASS] kfd_evicted_ms_delta={d} ms\n", .{ev_delta});
-    if (ev_delta != 0) return error.KfdEvictionDetected;
+    if (backend_kind == .kfd_aql) {
+        try out.print("[{s}] kfd_evicted_ms_delta={d} ms\n", .{ if (ev_delta == 0) "PASS" else "FAIL", ev_delta });
+        if (ev_delta != 0) return error.KfdEvictionDetected;
+    } else {
+        try out.print("[INFO] hip_runtime kfd_evicted_ms_delta={d} ms (ROCm CLR/HSA internal)\n", .{ev_delta});
+    }
 
     _ = elf_hsaco;
 }
@@ -719,4 +790,8 @@ test "CPU FWHT-128 involution property" {
         e_out += b * b;
     }
     try std.testing.expectApproxEqAbs(e_in, e_out, 0.05);
+}
+
+test {
+    _ = layer0;
 }

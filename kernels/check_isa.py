@@ -82,13 +82,16 @@ def main() -> int:
     for pat in args.require_insn:
         if not re.search(pat, k_dis):
             raise AssertionError(f"{args.kernel}: required ISA pattern {pat!r} not found in:\n{k_dis}")
-    for pat in args.forbid_insn:
+    for pat in (*args.forbid_insn, r"\bs_atomic_", r"\bbuffer_wbinvl1\b"):
         if re.search(pat, k_dis):
             raise AssertionError(f"{args.kernel}: forbidden ISA pattern {pat!r} found in:\n{k_dis}")
 
+    # On gfx1030 (256 VGPRs/SIMD, Wave32 allocates in multiples of 4), compute true waves/SIMD.
+    vgpr_alloc = max(4, ((vgprs + 3) // 4) * 4)
+    waves_per_simd = min(16, 256 // vgpr_alloc)
     print(
         f"[ISA-AUDIT PASS] {args.kernel}: wave={wave_sz} vgpr={vgprs}/{args.max_vgprs} "
-        f"sgpr={sgprs} lds={lds_sz}B scratch={private_sz}B"
+        f"({waves_per_simd}w/simd) sgpr={sgprs} lds={lds_sz}B scratch={private_sz}B"
     )
     return 0
 

@@ -1,5 +1,84 @@
 const std = @import("std");
 
+const KernelAuditSpec = struct {
+    name: []const u8,
+    max_vgprs: []const u8,
+    require_insns: []const []const u8 = &.{},
+    forbid_insns: []const []const u8 = &.{},
+};
+
+fn buildHipHsacoModule(
+    b: *std.Build,
+    llvm_bin: []const u8,
+    rocm_path: []const u8,
+    src_rel: []const u8,
+    stem: []const u8,
+    isa_audit_step: *std.Build.Step,
+    audits: []const KernelAuditSpec,
+) std.Build.LazyPath {
+    const clang = b.fmt("{s}/clang", .{llvm_bin});
+    const llvm_mc = b.fmt("{s}/llvm-mc", .{llvm_bin});
+    const ld_lld = b.fmt("{s}/ld.lld", .{llvm_bin});
+
+    const s_cmd = b.addSystemCommand(&.{
+        clang,
+        "-x",
+        "hip",
+        "--cuda-device-only",
+        b.fmt("--rocm-path={s}", .{rocm_path}),
+        "-O3",
+        "--offload-arch=gfx1030",
+        "-S",
+    });
+    s_cmd.addArg("-I");
+    s_cmd.addDirectoryArg(b.path("abi"));
+    s_cmd.addFileArg(b.path(src_rel));
+    s_cmd.addArg("-o");
+    const s_file = s_cmd.addOutputFileArg(b.fmt("{s}.s", .{stem}));
+
+    const mc_cmd = b.addSystemCommand(&.{
+        llvm_mc,
+        "-triple",
+        "amdgcn-amd-amdhsa",
+        "-mcpu=gfx1030",
+        "-filetype=obj",
+    });
+    mc_cmd.addFileArg(s_file);
+    mc_cmd.addArg("-o");
+    const obj_file = mc_cmd.addOutputFileArg(b.fmt("{s}.o", .{stem}));
+
+    const ld_cmd = b.addSystemCommand(&.{ ld_lld, "-shared" });
+    ld_cmd.addFileArg(obj_file);
+    ld_cmd.addArg("-o");
+    const hsaco_file = ld_cmd.addOutputFileArg(b.fmt("{s}.hsaco", .{stem}));
+
+    const install_step = b.addInstallFileWithDir(hsaco_file, .{ .custom = "hsaco" }, b.fmt("{s}.hsaco", .{stem}));
+    for (audits) |aud| {
+        const audit_cmd = b.addSystemCommand(&.{
+            "python3",
+            "kernels/check_isa.py",
+            "--llvm-bin",
+            llvm_bin,
+            "--kernel",
+            aud.name,
+            "--max-vgprs",
+            aud.max_vgprs,
+        });
+        for (aud.require_insns) |pat| {
+            audit_cmd.addArgs(&.{ "--require-insn", pat });
+        }
+        for (aud.forbid_insns) |pat| {
+            audit_cmd.addArgs(&.{ "--forbid-insn", pat });
+        }
+        audit_cmd.addArg("--hsaco");
+        audit_cmd.addFileArg(hsaco_file);
+        isa_audit_step.dependOn(&audit_cmd.step);
+        install_step.step.dependOn(&audit_cmd.step);
+    }
+    b.getInstallStep().dependOn(&install_step.step);
+    return hsaco_file;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -9,7 +88,8 @@ pub fn build(b: *std.Build) void {
 
     const llvm_mc = b.fmt("{s}/llvm-mc", .{llvm_bin});
     const ld_lld = b.fmt("{s}/ld.lld", .{llvm_bin});
-    const clang = b.fmt("{s}/clang", .{llvm_bin});
+
+    const isa_audit_step = b.step("isa-audit", "Run ISA/VGPR/scratch audit gates on compiled .hsaco objects");
 
     // -----------------------------------------------------------------------
     // 1. Offline AMDGCN .s -> .hsaco (doorbell_ping.s)
@@ -46,146 +126,60 @@ pub fn build(b: *std.Build) void {
     });
     ping_audit.addArg("--hsaco");
     ping_audit.addFileArg(ping_hsaco);
-
-    // -----------------------------------------------------------------------
-    // 2. Offline minimal HIP-C++ -> .s -> .o -> .hsaco (fwht128_dpp.hip)
-    // -----------------------------------------------------------------------
-    const fwht_s_cmd = b.addSystemCommand(&.{
-        clang,
-        "-x",
-        "hip",
-        "--cuda-device-only",
-        b.fmt("--rocm-path={s}", .{rocm_path}),
-        "-O3",
-        "--offload-arch=gfx1030",
-        "-S",
-    });
-    fwht_s_cmd.addArg("-I");
-    fwht_s_cmd.addDirectoryArg(b.path("abi"));
-    fwht_s_cmd.addFileArg(b.path("kernels/hip/fwht128_dpp.hip"));
-    fwht_s_cmd.addArg("-o");
-    const fwht_s = fwht_s_cmd.addOutputFileArg("fwht128_dpp.s");
-
-    const fwht_mc = b.addSystemCommand(&.{
-        llvm_mc,
-        "-triple",
-        "amdgcn-amd-amdhsa",
-        "-mcpu=gfx1030",
-        "-filetype=obj",
-    });
-    fwht_mc.addFileArg(fwht_s);
-    fwht_mc.addArg("-o");
-    const fwht_obj = fwht_mc.addOutputFileArg("fwht128_dpp.o");
-
-    const fwht_ld = b.addSystemCommand(&.{ ld_lld, "-shared" });
-    fwht_ld.addFileArg(fwht_obj);
-    fwht_ld.addArg("-o");
-    const fwht_hsaco = fwht_ld.addOutputFileArg("fwht128_dpp.hsaco");
-
-    const fwht_audit = b.addSystemCommand(&.{
-        "python3",
-        "kernels/check_isa.py",
-        "--llvm-bin",
-        llvm_bin,
-        "--kernel",
-        "hix2_fwht128_f16",
-        "--max-vgprs",
-        "48",
-        "--require-insn",
-        "ds_bpermute_b32|v_permlanex16_b32|ds_swizzle_b32",
-        "--forbid-insn",
-        "ds_write|ds_read",
-    });
-    fwht_audit.addArg("--hsaco");
-    fwht_audit.addFileArg(fwht_hsaco);
-
-    const fwht_scale_audit = b.addSystemCommand(&.{
-        "python3",
-        "kernels/check_isa.py",
-        "--llvm-bin",
-        llvm_bin,
-        "--kernel",
-        "hix2_fwht128_scale_f16",
-        "--max-vgprs",
-        "48",
-        "--require-insn",
-        "ds_bpermute_b32|v_permlanex16_b32|ds_swizzle_b32",
-        "--forbid-insn",
-        "ds_write|ds_read",
-    });
-    fwht_scale_audit.addArg("--hsaco");
-    fwht_scale_audit.addFileArg(fwht_hsaco);
-
-    // -----------------------------------------------------------------------
-    // 3. Offline HI2 v4.1 RDNA2 GEMV kernel -> .s -> .o -> .hsaco
-    // -----------------------------------------------------------------------
-    const gemv_s_cmd = b.addSystemCommand(&.{
-        clang,
-        "-x",
-        "hip",
-        "--cuda-device-only",
-        b.fmt("--rocm-path={s}", .{rocm_path}),
-        "-O3",
-        "--offload-arch=gfx1030",
-        "-S",
-    });
-    gemv_s_cmd.addArg("-I");
-    gemv_s_cmd.addDirectoryArg(b.path("abi"));
-    gemv_s_cmd.addFileArg(b.path("kernels/hip/hi2_gemv_rdna2.hip"));
-    gemv_s_cmd.addArg("-o");
-    const gemv_s = gemv_s_cmd.addOutputFileArg("hi2_gemv_rdna2.s");
-
-    const gemv_mc = b.addSystemCommand(&.{
-        llvm_mc,
-        "-triple",
-        "amdgcn-amd-amdhsa",
-        "-mcpu=gfx1030",
-        "-filetype=obj",
-    });
-    gemv_mc.addFileArg(gemv_s);
-    gemv_mc.addArg("-o");
-    const gemv_obj = gemv_mc.addOutputFileArg("hi2_gemv_rdna2.o");
-
-    const gemv_ld = b.addSystemCommand(&.{ ld_lld, "-shared" });
-    gemv_ld.addFileArg(gemv_obj);
-    gemv_ld.addArg("-o");
-    const gemv_hsaco = gemv_ld.addOutputFileArg("hi2_gemv_rdna2.hsaco");
-
-    const gemv_audit = b.addSystemCommand(&.{
-        "python3",
-        "kernels/check_isa.py",
-        "--llvm-bin",
-        llvm_bin,
-        "--kernel",
-        "hix2_hi2_gemv_f16",
-        "--max-vgprs",
-        "64",
-        "--require-insn",
-        "v_perm_b32",
-        "--require-insn",
-        "v_dot2c_f32_f16|v_dot2_f32_f16",
-        "--require-insn",
-        "global_load_.*slc",
-    });
-    gemv_audit.addArg("--hsaco");
-    gemv_audit.addFileArg(gemv_hsaco);
-
-    const isa_audit_step = b.step("isa-audit", "Run ISA/VGPR/scratch audit gates on compiled .hsaco objects");
     isa_audit_step.dependOn(&ping_audit.step);
-    isa_audit_step.dependOn(&fwht_audit.step);
-    isa_audit_step.dependOn(&fwht_scale_audit.step);
-    isa_audit_step.dependOn(&gemv_audit.step);
 
     const install_ping = b.addInstallFileWithDir(ping_hsaco, .{ .custom = "hsaco" }, "doorbell_ping.hsaco");
-    const install_fwht = b.addInstallFileWithDir(fwht_hsaco, .{ .custom = "hsaco" }, "fwht128_dpp.hsaco");
-    const install_gemv = b.addInstallFileWithDir(gemv_hsaco, .{ .custom = "hsaco" }, "hi2_gemv_rdna2.hsaco");
     install_ping.step.dependOn(&ping_audit.step);
-    install_fwht.step.dependOn(&fwht_audit.step);
-    install_fwht.step.dependOn(&fwht_scale_audit.step);
-    install_gemv.step.dependOn(&gemv_audit.step);
+    b.getInstallStep().dependOn(&install_ping.step);
 
     // -----------------------------------------------------------------------
-    // 4. Shared C ABI module & Zig host executable (zero ROCm libs linked)
+    // 2. Offline minimal HIP-C++ -> .s -> .o -> .hsaco (Phase 0 + 1A + 1B)
+    // -----------------------------------------------------------------------
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/fwht128_dpp.hip", "fwht128_dpp", isa_audit_step, &.{
+        .{
+            .name = "hix2_fwht128_f16",
+            .max_vgprs = "48",
+            .require_insns = &.{"ds_bpermute_b32|v_permlanex16_b32|ds_swizzle_b32"},
+            .forbid_insns = &.{"ds_write|ds_read"},
+        },
+        .{
+            .name = "hix2_fwht128_scale_f16",
+            .max_vgprs = "48",
+            .require_insns = &.{"ds_bpermute_b32|v_permlanex16_b32|ds_swizzle_b32"},
+            .forbid_insns = &.{"ds_write|ds_read"},
+        },
+    });
+
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/hi2_gemv_rdna2.hip", "hi2_gemv_rdna2", isa_audit_step, &.{
+        .{
+            .name = "hix2_hi2_gemv_f16",
+            .max_vgprs = "64",
+            .require_insns = &.{ "v_perm_b32", "v_dot2c_f32_f16|v_dot2_f32_f16", "global_load_.*slc" },
+        },
+    });
+
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/inkling2_glue.hip", "inkling2_glue", isa_audit_step, &.{
+        .{ .name = "hix2_rms_norm_f32_to_f16", .max_vgprs = "48" },
+        .{ .name = "hix2_attn_res_f32", .max_vgprs = "64" },
+        .{ .name = "hix2_msg_gate_down_f32", .max_vgprs = "48", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"} },
+        .{ .name = "hix2_msg_gate_mix_f32", .max_vgprs = "48" },
+        .{ .name = "hix2_sconv_f32", .max_vgprs = "48" },
+    });
+
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/inkling2_attn.hip", "inkling2_attn", isa_audit_step, &.{
+        .{ .name = "hix2_dense_gemv_f16", .max_vgprs = "48", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"} },
+        .{ .name = "hix2_kv_prep_f16", .max_vgprs = "64" },
+        .{ .name = "hix2_rel_attn_decode_f16", .max_vgprs = "64", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"} },
+    });
+
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/inkling2_moe_ops.hip", "inkling2_moe_ops", isa_audit_step, &.{
+        .{ .name = "hix2_moe_router_topk8_f32", .max_vgprs = "48" },
+        .{ .name = "hix2_softcapped_swiglu_f16", .max_vgprs = "32" },
+        .{ .name = "hix2_moe_weighted_accum_f32", .max_vgprs = "32" },
+    });
+
+    // -----------------------------------------------------------------------
+    // 3. Shared C ABI module & Zig host executable (zero ROCm libs linked)
     // -----------------------------------------------------------------------
     const translate_abi = b.addTranslateC(.{
         .root_source_file = b.path("abi/hix2_abi.h"),
@@ -209,12 +203,9 @@ pub fn build(b: *std.Build) void {
         .root_module = exe_mod,
     });
     b.installArtifact(exe);
-    b.getInstallStep().dependOn(&install_ping.step);
-    b.getInstallStep().dependOn(&install_fwht.step);
-    b.getInstallStep().dependOn(&install_gemv.step);
 
     // -----------------------------------------------------------------------
-    // 5. Host unit tests (zig build test)
+    // 4. Host unit tests (zig build test)
     // -----------------------------------------------------------------------
     const test_step = b.step("test", "Run host unit tests");
     const main_tests = b.addTest(.{
