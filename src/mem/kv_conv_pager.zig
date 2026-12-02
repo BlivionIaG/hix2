@@ -164,18 +164,19 @@ pub const KvConvPager = struct {
         }
 
         for (0..NUM_VISITS) |v| {
-            self.free_counts[v] = blocks_per_visit;
-            self.free_stacks[v] = try allocator.alloc(u32, blocks_per_visit);
-            for (0..blocks_per_visit) |b| {
-                // Pop from tail so physical block 0 is allocated first.
-                self.free_stacks[v][b] = @intCast(blocks_per_visit - 1 - b);
-            }
             const max_l = if (VISIT_TABLE[v].is_sliding) max_swa else max_full;
+            const n_phys = if (VISIT_TABLE[v].is_sliding) @min(blocks_per_visit, num_seqs * max_swa) else blocks_per_visit;
+            self.free_counts[v] = n_phys;
+            self.free_stacks[v] = try allocator.alloc(u32, n_phys);
+            for (0..n_phys) |b| {
+                // Pop from tail so physical block 0 is allocated first.
+                self.free_stacks[v][b] = @intCast(n_phys - 1 - b);
+            }
             self.host_tables[v] = try allocator.alloc(u32, num_seqs * max_l);
             @memset(self.host_tables[v], TAP_NONE);
 
             if (arena) |ar| {
-                self.kv_pool_slices[v] = try ar.alloc(blocks_per_visit * blk_bytes, 128);
+                self.kv_pool_slices[v] = try ar.alloc(n_phys * blk_bytes, 128);
                 self.block_table_slices[v] = try ar.alloc(num_seqs * max_l * @sizeOf(u32), 64);
                 self.k_state_slices[v] = try ar.alloc(num_seqs * 3 * kv_ch * @sizeOf(f32), 64);
                 self.v_state_slices[v] = try ar.alloc(num_seqs * 3 * kv_ch * @sizeOf(f32), 64);
@@ -318,7 +319,7 @@ test "KvConvPager INT8 144 B/head sizing, SWA ring wrap, and Full block reuse" {
         const blk0 = try pager.ensureSlot(0, 0, p);
         try std.testing.expect(blk0 < 64);
     }
-    try std.testing.expectEqual(@as(usize, 160 - 64), pager.freeBlocksRemaining(0));
+    try std.testing.expectEqual(@as(usize, 128 - 64), pager.freeBlocksRemaining(0));
     // Verify wrap-around addresses match pos % 1024
     try std.testing.expectEqual(try pager.ensureSlot(0, 0, 12), try pager.ensureSlot(0, 0, 1024 + 12));
 
@@ -329,6 +330,6 @@ test "KvConvPager INT8 144 B/head sizing, SWA ring wrap, and Full block reuse" {
     try std.testing.expectEqual(@as(usize, 160 - 157), pager.freeBlocksRemaining(5));
 
     pager.freeSequence(0);
-    try std.testing.expectEqual(@as(usize, 160), pager.freeBlocksRemaining(0));
+    try std.testing.expectEqual(@as(usize, 128), pager.freeBlocksRemaining(0));
     try std.testing.expectEqual(@as(usize, 160), pager.freeBlocksRemaining(5));
 }

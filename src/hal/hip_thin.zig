@@ -335,8 +335,18 @@ pub const HipThin = struct {
         }
     }
 
-    fn submitBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {
-        // HIP stream execution is FIFO within the stream.
+    fn submitBarrier(ctx: *anyopaque, q: hal.QueueHandle, _: []const hal.Signal, signal: ?*hal.Signal) hal.Error!void {
+        // HIP stream execution is FIFO within the stream, but we must record the
+        // completion event when a signal is requested so waitSignal actually waits
+        // for prior kernels submitted with signal == null.
+        const self = fromCtx(ctx);
+        if (q.idx >= self.streams.items.len) return error.HipError;
+        if (signal) |sig| {
+            if (sig.hip_event) |ev| {
+                if (self.api.hipSetDevice(self.devs[q.dev_idx]) != hipSuccess) return error.HipError;
+                if (self.api.hipEventRecord(ev, self.streams.items[q.idx]) != hipSuccess) return error.HipError;
+            }
+        }
     }
 
     fn waitSignal(ctx: *anyopaque, q: hal.QueueHandle, sig: *hal.Signal, _: u64) hal.Error!void {

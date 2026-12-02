@@ -8,13 +8,13 @@ const PagerMod = @import("../mem/kv_conv_pager.zig");
 const cfg = @import("inkling2_config.zig").Inkling2Config;
 const layer0 = @import("inkling2_layer0.zig");
 
-const SEED_BASE: u64 = 0x5048_3200_0000_0000;
-const VOCAB_SIZE: usize = 4096;
-const EXPERT_MOD: usize = 16;
+pub const SEED_BASE: u64 = 0x5048_3200_0000_0000;
+pub const VOCAB_SIZE: usize = 4096;
+pub const EXPERT_MOD: usize = 16;
 const NUM_STEPS: usize = 4;
 const INIT_TOKEN_ID: u32 = 42;
-const SOFTCAP: f32 = 30.0;
-const NUM_TAPS: usize = 4;
+pub const SOFTCAP: f32 = 30.0;
+pub const NUM_TAPS: usize = 4;
 
 comptime {
     if (@sizeOf(abi.Hix2KvPrepPagedArgs) != 120) @compileError("Hix2KvPrepPagedArgs size mismatch");
@@ -47,7 +47,7 @@ pub const Phase2Kernels = struct {
     moe_accum: hal.KernelDesc,
 };
 
-fn nowNs() i128 {
+pub fn nowNs() i128 {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.MONOTONIC, &ts);
     return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
@@ -65,7 +65,7 @@ fn roundNearestEvenF64(x: f64) f64 {
     return r;
 }
 
-fn f32ToBf16RtneBits(v: f32) u16 {
+pub fn f32ToBf16RtneBits(v: f32) u16 {
     var bits: u32 = @bitCast(v);
     if ((bits & 0x7FFF_FFFF) > 0x7F80_0000) {
         return @truncate((bits >> 16) | 0x0040);
@@ -81,7 +81,7 @@ fn bf16BitsToF64(b: u16) f64 {
     return @floatCast(f);
 }
 
-fn compareBf16(got: []const u16, ref: []const u16) layer0.ErrorStats {
+pub fn compareBf16(got: []const u16, ref: []const u16) layer0.ErrorStats {
     var max_err: f64 = 0.0;
     var diff_sq: f64 = 0.0;
     var ref_sq: f64 = 0.0;
@@ -121,7 +121,7 @@ fn evalSconvSingleStepF64(
 // Packed Per-32-Channel INT8 (144 B/head) Paged KV + sdot4 Oracle
 // ---------------------------------------------------------------------------
 
-fn quantizeHeadInt8Per32(
+pub fn quantizeHeadInt8Per32(
     norm_vals: []const f64, // [head_dim = 128]
     head_dim: usize,
     rec_out: []u8, // [144]
@@ -247,7 +247,7 @@ fn evalKvPrepPagedF64(
     }
 }
 
-fn evalRelAttnPagedF64(
+pub fn evalRelAttnPagedF64(
     allocator: std.mem.Allocator,
     mode: PagerMod.KvCacheMode,
     q_raw: []const u16,
@@ -939,7 +939,7 @@ const LayerDeviceAddrs = struct {
     router_bias_va: u64,
 };
 
-const MegaModel = struct {
+pub const MegaModel = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
     arena: ArenaMod.VramArena,
@@ -978,17 +978,17 @@ const MegaModel = struct {
     visit_descs: [PagerMod.NUM_VISITS]abi.Hix2VisitDesc,
     layer_descs: [cfg.num_hidden_layers]abi.Hix2LayerDesc,
 
-    fn init(allocator: std.mem.Allocator, device: hal.DeviceHAL, kind: hal.MemKind, kv_mode: PagerMod.KvCacheMode, blocks_per_visit: usize, max_seq_len: usize) !MegaModel {
+    pub fn init(allocator: std.mem.Allocator, device: hal.DeviceHAL, kind: hal.MemKind, kv_mode: PagerMod.KvCacheMode, blocks_per_visit: usize, max_seq_len: usize) !MegaModel {
         const H = cfg.hidden_size;
         const nh = cfg.num_attention_heads;
         const nkv = cfg.num_key_value_heads;
         const D = cfg.head_dim;
         const q_ch = nh * D;
         const kv_ch = nkv * D;
-        const max_splits: u32 = @intCast((max_seq_len + PagerMod.SPLIT_KV - 1) / PagerMod.SPLIT_KV + 1);
+        const max_splits: u32 = @intCast((max_seq_len + 31) / 32 + 2);
 
-        // 3.5 GiB arena covers weights + 48-visit KV/Conv pool + scratch cleanly inside 32 GiB V620
-        var arena = try ArenaMod.VramArena.init(device, 0, 3 * 1024 * 1024 * 1024, kind);
+        const arena_bytes: usize = if (max_seq_len <= 4096) 3 * 1024 * 1024 * 1024 else 4 * 1024 * 1024 * 1024;
+        var arena = try ArenaMod.VramArena.init(device, 0, arena_bytes, kind);
         errdefer arena.deinit(device);
 
         var pager = try PagerMod.KvConvPager.init(allocator, device, &arena, kv_mode, 1, blocks_per_visit, max_seq_len);
@@ -1359,17 +1359,23 @@ const MegaModel = struct {
             .inv_col_scale_va = if (rep.inv_col_scale) |ics| (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(ics), 64)).va else 0,
             .cb2_va = (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(&rep.cb2), 64)).va,
             .cb4_va = (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(&rep.cb4), 64)).va,
+            .w_i3_i8_va = if (rep.w_i3_i8.len > 0) (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(rep.w_i3_i8), 64)).va else 0,
+            .w_i4_i8_va = if (rep.w_i4_i8.len > 0) (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(rep.w_i4_i8), 64)).va else 0,
+            .w_i2_i8_va = if (rep.w_i2_i8.len > 0) (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(rep.w_i2_i8), 64)).va else 0,
+            .row_scale_i8_va = (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(rep.row_scale_i8), 64)).va,
             .cb3_pack = rep.cb3_pack,
+            .cb2_i8 = rep.cb2_i8,
+            .cb3_i8 = rep.cb3_i8,
+            .cb4_i8 = rep.cb4_i8,
             .r_total = rep.r_total,
             .c3 = rep.c3,
             .c4 = rep.c4,
             .c2 = rep.c2,
             .k_pad = rep.k_pad,
-            .pad = 0,
         };
     }
 
-    fn deinit(self: *MegaModel) void {
+    pub fn deinit(self: *MegaModel) void {
         for (&self.layers) |*l| l.deinit();
         for (self.msg_queries) |mq| self.allocator.free(mq);
         for (&self.packed_experts) |*pe| {
@@ -1389,7 +1395,7 @@ const MegaModel = struct {
         self.arena.deinit(self.device);
     }
 
-    fn resetForKvMode(self: *MegaModel, kv_mode: PagerMod.KvCacheMode) !void {
+    pub fn resetForKvMode(self: *MegaModel, kv_mode: PagerMod.KvCacheMode) !void {
         self.pager.freeSequence(0);
         self.pager.mode = kv_mode;
         try self.pager.resetConvStates(self.allocator, self.device, &self.arena);
@@ -1397,7 +1403,7 @@ const MegaModel = struct {
         try self.arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice);
     }
 
-    fn syncBlockTableForRange(self: *MegaModel, start_pos: usize, count: usize) !void {
+    pub fn syncBlockTableForRange(self: *MegaModel, start_pos: usize, count: usize) !void {
         try self.pager.ensureRangeAllVisits(0, start_pos, count);
         try self.pager.syncTablesToDevice(self.device, &self.arena);
     }
@@ -1789,11 +1795,11 @@ fn loadPhase2TorchRef(
 // Test B: Persistent Megakernel 48-Visit 4-Step Autoregressive Greedy Parity
 // ---------------------------------------------------------------------------
 
-fn writeRingDoorbell(pkt: *volatile abi.Hix2StepPacket, seq: u64) void {
+pub fn writeRingDoorbell(pkt: *volatile abi.Hix2StepPacket, seq: u64) void {
     @atomicStore(u64, @as(*u64, @ptrCast(@volatileCast(&pkt.doorbell_seq))), seq, .release);
 }
 
-fn pollRingComplete(pkt: *const volatile abi.Hix2StepPacket, expected: u64, timeout_ns: i128) !void {
+pub fn pollRingComplete(pkt: *const volatile abi.Hix2StepPacket, expected: u64, timeout_ns: i128) !void {
     const t0 = nowNs();
     while (true) {
         const cur = @atomicLoad(u64, @as(*const u64, @ptrCast(@volatileCast(&pkt.complete_seq))), .acquire);
@@ -1802,7 +1808,7 @@ fn pollRingComplete(pkt: *const volatile abi.Hix2StepPacket, expected: u64, time
     }
 }
 
-fn shutdownAndWaitMegakernel(
+pub fn shutdownAndWaitMegakernel(
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
     sig: *hal.Signal,

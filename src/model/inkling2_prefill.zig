@@ -1,0 +1,1918 @@
+const std = @import("std");
+const abi = @import("abi");
+const hal = @import("../hal/hal.zig");
+const hi2 = @import("../loader/hi2_repack.zig");
+const ArenaMod = @import("../mem/arena.zig");
+const PagerMod = @import("../mem/kv_conv_pager.zig");
+const cfg = @import("inkling2_config.zig").Inkling2Config;
+const layer0 = @import("inkling2_layer0.zig");
+const decode = @import("inkling2_decode.zig");
+
+const SEED_BASE: u64 = decode.SEED_BASE;
+const VOCAB_SIZE: usize = decode.VOCAB_SIZE;
+const EXPERT_MOD: usize = decode.EXPERT_MOD;
+const SOFTCAP: f32 = decode.SOFTCAP;
+const NUM_TAPS: usize = decode.NUM_TAPS;
+
+comptime {
+    if (@sizeOf(abi.Hix2DenseGemmSeg) != 48) @compileError("Hix2DenseGemmSeg size mismatch");
+    if (@sizeOf(abi.Hix2DenseGemmArgs) != 304) @compileError("Hix2DenseGemmArgs size mismatch");
+    if (@sizeOf(abi.Hix2RouterPrefillArgs) != 64) @compileError("Hix2RouterPrefillArgs size mismatch");
+    if (@sizeOf(abi.Hix2MoeCtaInfo) != 16) @compileError("Hix2MoeCtaInfo size mismatch");
+    if (@sizeOf(abi.Hix2MoeSortTilesArgs) != 48) @compileError("Hix2MoeSortTilesArgs size mismatch");
+    if (@sizeOf(abi.Hix2MoeFwhtI8Args) != 72) @compileError("Hix2MoeFwhtI8Args size mismatch");
+    if (@sizeOf(abi.Hix2MoePrefillA8Args) != 72) @compileError("Hix2MoePrefillA8Args size mismatch");
+    if (@sizeOf(abi.Hix2PrefillKvPrepArgs) != 120) @compileError("Hix2PrefillKvPrepArgs size mismatch");
+    if (@sizeOf(abi.Hix2PrefillKvStateCommitArgs) != 48) @compileError("Hix2PrefillKvStateCommitArgs size mismatch");
+    if (@sizeOf(abi.Hix2PrefillAttnArgs) != 144) @compileError("Hix2PrefillAttnArgs size mismatch");
+    if (@sizeOf(abi.Hix2PrefillEmbedArgs) != 48) @compileError("Hix2PrefillEmbedArgs size mismatch");
+    if (@sizeOf(abi.Hix2PrefillAttnResArgs) != 80) @compileError("Hix2PrefillAttnResArgs size mismatch");
+    if (@sizeOf(abi.Hix2PrefillMsgPrepArgs) != 48) @compileError("Hix2PrefillMsgPrepArgs size mismatch");
+    if (@sizeOf(abi.Hix2PrefillMsgMixArgs) != 80) @compileError("Hix2PrefillMsgMixArgs size mismatch");
+    if (@sizeOf(abi.Hix2PrefillSconvResArgs) != 80) @compileError("Hix2PrefillSconvResArgs size mismatch");
+    if (@sizeOf(abi.Hix2PrefillMoeAccumArgs) != 64) @compileError("Hix2PrefillMoeAccumArgs size mismatch");
+    if (@sizeOf(abi.Hix2PrefillFinalNormArgs) != 48) @compileError("Hix2PrefillFinalNormArgs size mismatch");
+    if (@sizeOf(abi.Hix2SoftcapArgmaxArgs) != 24) @compileError("Hix2SoftcapArgmaxArgs size mismatch");
+}
+
+const SconvCommitArgs = extern struct {
+    src_f16_va: u64,
+    state_f32_va: u64,
+    m_tokens: u32,
+    hidden_size: u32,
+};
+
+const MoeCommitArgs = extern struct {
+    expert_outs_va: u64,
+    router_wts_va: u64,
+    mlp_state_va: u64,
+    m_tokens: u32,
+    hidden_size: u32,
+    top_k: u32,
+    pad: u32 = 0,
+};
+
+const CaptureTapArgs = extern struct {
+    src_f32_va: u64,
+    dst_bf16_va: u64,
+    hidden_size: u32,
+    pad: u32 = 0,
+};
+
+const CopyF32Args = extern struct {
+    src_va: u64,
+    dst_va: u64,
+    count: u32,
+    pad: u32 = 0,
+};
+
+pub const Phase3Kernels = struct {
+    dense_gemm_128x128: hal.KernelDesc,
+    dense_gemm_64x128: hal.KernelDesc,
+    moe_router_topk8_prefill: hal.KernelDesc,
+    moe_sort_tiles_prefill: hal.KernelDesc,
+    moe_fwht_i8_prefill: hal.KernelDesc,
+    moe_prefill_a8_v8: hal.KernelDesc,
+    kv_prep_paged: hal.KernelDesc,
+    kv_state_commit: hal.KernelDesc,
+    attn_tiled_fp16: hal.KernelDesc,
+    attn_tiled_i8: hal.KernelDesc,
+    embed_norm: hal.KernelDesc,
+    attn_res: hal.KernelDesc,
+    msg_gate_prep: hal.KernelDesc,
+    msg_gate_mix_norm: hal.KernelDesc,
+    sconv_residual: hal.KernelDesc,
+    sconv_state_commit_f16: hal.KernelDesc,
+    moe_accum: hal.KernelDesc,
+    moe_state_commit: hal.KernelDesc,
+    capture_tap_bf16: hal.KernelDesc,
+    copy_f32: hal.KernelDesc,
+    final_norm_tap: hal.KernelDesc,
+    softcap_argmax: hal.KernelDesc,
+    dense_gemv: hal.KernelDesc,
+    decode_megakernel: hal.KernelDesc,
+};
+
+const PrefillWorkspace = struct {
+    arena: ArenaMod.VramArena,
+    max_chunk: usize,
+    tokens_s: ArenaMod.VramSlice,
+    hidden_s: ArenaMod.VramSlice,
+    pre_hidden_s: ArenaMod.VramSlice,
+    prev_hidden_s: ArenaMod.VramSlice,
+    residual_s: ArenaMod.VramSlice,
+    block_states_s: ArenaMod.VramSlice,
+    prev_blocks_s: ArenaMod.VramSlice,
+    messages_s: ArenaMod.VramSlice,
+    ar_qkv_s: ArenaMod.VramSlice,
+    cat_s: ArenaMod.VramSlice,
+    msg_glow_s: ArenaMod.VramSlice,
+    hq_s: ArenaMod.VramSlice,
+    q_raw_s: ArenaMod.VramSlice,
+    k_raw_s: ArenaMod.VramSlice,
+    v_raw_s: ArenaMod.VramSlice,
+    gate_raw_s: ArenaMod.VramSlice,
+    rel_raw_s: ArenaMod.VramSlice,
+    sinks_s: ArenaMod.VramSlice,
+    dyn_k_s: ArenaMod.VramSlice,
+    dyn_v_s: ArenaMod.VramSlice,
+    attn_out_s: ArenaMod.VramSlice,
+    o_out_s: ArenaMod.VramSlice,
+    post_attn_s: ArenaMod.VramSlice,
+    ln2_s: ArenaMod.VramSlice,
+    router_ids_s: ArenaMod.VramSlice,
+    router_wts_s: ArenaMod.VramSlice,
+    sorted_ids_s: ArenaMod.VramSlice,
+    cta_info_s: ArenaMod.VramSlice,
+    num_ctas_s: ArenaMod.VramSlice,
+    x_i8_s: ArenaMod.VramSlice,
+    x_sc_s: ArenaMod.VramSlice,
+    gu_s: ArenaMod.VramSlice,
+    expert_outs_s: ArenaMod.VramSlice,
+    out_tok_s: ArenaMod.VramSlice,
+    max_tiles_w13: u32,
+    max_tiles_w2: u32,
+
+    fn init(device: hal.DeviceHAL, kind: hal.MemKind, max_chunk: usize, m: *const decode.MegaModel) !PrefillWorkspace {
+        const H = cfg.hidden_size;
+        const nh = cfg.num_attention_heads;
+        const nkv = cfg.num_key_value_heads;
+        const D = cfg.head_dim;
+        const q_ch = nh * D;
+        const kv_ch = nkv * D;
+        const inter = cfg.intermediate_size;
+        const top_k = cfg.num_experts_per_tok;
+        const pairs = max_chunk * top_k;
+        const max_ctas = (pairs + 31) / 32 + EXPERT_MOD;
+
+        var arena = try ArenaMod.VramArena.init(device, 0, 512 * 1024 * 1024, kind);
+        errdefer arena.deinit(device);
+
+        var mt_w13: u32 = 1;
+        var mt_w2: u32 = 1;
+        for (0..EXPERT_MOD) |e| {
+            const dw13 = m.packed_experts[e].desc_w13;
+            const tw13 = (dw13.c3 + 511) / 512 + (dw13.c4 + 511) / 512 + (dw13.c2 + 511) / 512;
+            if (tw13 > mt_w13) mt_w13 = tw13;
+            const dw2 = m.packed_experts[e].desc_w2;
+            const tw2 = (dw2.c3 + 511) / 512 + (dw2.c4 + 511) / 512 + (dw2.c2 + 511) / 512;
+            if (tw2 > mt_w2) mt_w2 = tw2;
+        }
+
+        return .{
+            .arena = arena,
+            .max_chunk = max_chunk,
+            .tokens_s = try arena.alloc(65536 * @sizeOf(u32), 64),
+            .hidden_s = try arena.alloc(max_chunk * H * @sizeOf(f32), 64),
+            .pre_hidden_s = try arena.alloc(max_chunk * H * @sizeOf(f32), 64),
+            .prev_hidden_s = try arena.alloc(max_chunk * H * @sizeOf(f32), 64),
+            .residual_s = try arena.alloc(max_chunk * H * @sizeOf(f32), 64),
+            .block_states_s = try arena.alloc(10 * max_chunk * H * @sizeOf(f32), 64),
+            .prev_blocks_s = try arena.alloc(10 * max_chunk * H * @sizeOf(f32), 64),
+            .messages_s = try arena.alloc(4 * max_chunk * H * @sizeOf(f32), 64),
+            .ar_qkv_s = try arena.alloc(3 * max_chunk * H * @sizeOf(f32), 64),
+            .cat_s = try arena.alloc(3 * max_chunk * 2 * H * @sizeOf(u16), 64),
+            .msg_glow_s = try arena.alloc(3 * max_chunk * cfg.loop_gate_rank * @sizeOf(f32), 64),
+            .hq_s = try arena.alloc(3 * max_chunk * H * @sizeOf(u16), 64),
+            .q_raw_s = try arena.alloc(max_chunk * q_ch * @sizeOf(u16), 64),
+            .k_raw_s = try arena.alloc(max_chunk * kv_ch * @sizeOf(u16), 64),
+            .v_raw_s = try arena.alloc(max_chunk * kv_ch * @sizeOf(u16), 64),
+            .gate_raw_s = try arena.alloc(max_chunk * q_ch * @sizeOf(u16), 64),
+            .rel_raw_s = try arena.alloc(max_chunk * nh * cfg.d_rel * @sizeOf(u16), 64),
+            .sinks_s = try arena.alloc(max_chunk * nh * @sizeOf(f32), 64),
+            .dyn_k_s = try arena.alloc(max_chunk * nkv * 4 * @sizeOf(f32), 64),
+            .dyn_v_s = try arena.alloc(max_chunk * nkv * 4 * @sizeOf(f32), 64),
+            .attn_out_s = try arena.alloc(max_chunk * q_ch * @sizeOf(u16), 64),
+            .o_out_s = try arena.alloc(max_chunk * H * @sizeOf(u16), 64),
+            .post_attn_s = try arena.alloc(max_chunk * H * @sizeOf(f32), 64),
+            .ln2_s = try arena.alloc(max_chunk * H * @sizeOf(u16), 64),
+            .router_ids_s = try arena.alloc(pairs * @sizeOf(u32), 64),
+            .router_wts_s = try arena.alloc(pairs * @sizeOf(f32), 64),
+            .sorted_ids_s = try arena.alloc(pairs * @sizeOf(i32), 64),
+            .cta_info_s = try arena.alloc(max_ctas * @sizeOf(abi.Hix2MoeCtaInfo), 64),
+            .num_ctas_s = try arena.alloc(@sizeOf(u32), 64),
+            .x_i8_s = try arena.alloc(pairs * H, 64),
+            .x_sc_s = try arena.alloc(pairs * @sizeOf(f32), 64),
+            .gu_s = try arena.alloc(pairs * 2 * inter * @sizeOf(u16), 64),
+            .expert_outs_s = try arena.alloc(pairs * H * @sizeOf(u16), 64),
+            .out_tok_s = try arena.alloc(@sizeOf(u32), 64),
+            .max_tiles_w13 = mt_w13,
+            .max_tiles_w2 = mt_w2,
+        };
+    }
+
+    fn deinit(self: *PrefillWorkspace, device: hal.DeviceHAL) void {
+        self.arena.deinit(device);
+    }
+};
+
+fn submitDenseGemm(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: Phase3Kernels,
+    m_tokens: u32,
+    k_cols: u32,
+    segs_in: []const abi.Hix2DenseGemmSeg,
+    force_64x128: bool,
+) !void {
+    const use_64 = force_64x128 or (m_tokens < 128);
+    const bm: u32 = if (use_64) 64 else 128;
+    const bn: u32 = 128;
+    const ntm: u32 = (m_tokens + bm - 1) / bm;
+
+    var args: abi.Hix2DenseGemmArgs = std.mem.zeroes(abi.Hix2DenseGemmArgs);
+    args.m_tokens = m_tokens;
+    args.k_cols = k_cols;
+    args.n_seg = @intCast(segs_in.len);
+
+    var g_cur: u32 = 0;
+    for (segs_in, 0..) |sg, i| {
+        const ntn: u32 = (sg.n_rows + bn - 1) / bn;
+        const tiles = ntm * ntn;
+        args.seg[i] = sg;
+        args.seg[i].g_begin = g_cur;
+        args.seg[i].g_end = g_cur + tiles;
+        g_cur += tiles;
+    }
+    if (g_cur == 0) return;
+
+    const kernel = if (use_64) k.dense_gemm_64x128 else k.dense_gemm_128x128;
+    try device.submitKernel(q, kernel, .{ g_cur, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null);
+}
+
+// ---------------------------------------------------------------------------
+// Standalone FP64 Oracle Unit Tests (Step 7)
+// ---------------------------------------------------------------------------
+
+fn testDenseGemm(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.QueueHandle, sig: *hal.Signal, k: Phase3Kernels, kind: hal.MemKind, out: anytype) !void {
+    var arena = try ArenaMod.VramArena.init(device, 0, 16 * 1024 * 1024, kind);
+    defer arena.deinit(device);
+
+    const M: usize = 128;
+    const K: usize = 256;
+    const N0: usize = 192;
+    const N1: usize = 64;
+
+    const x = try allocator.alloc(u16, M * K);
+    defer allocator.free(x);
+    const w0 = try allocator.alloc(u16, N0 * K);
+    defer allocator.free(w0);
+    const w1 = try allocator.alloc(u16, N1 * K);
+    defer allocator.free(w1);
+    for (x, 0..) |*v, i| v.* = layer0.detF16Bits(0x31001, i, 1.0 / 64.0);
+    for (w0, 0..) |*v, i| v.* = layer0.detF16Bits(0x31002, i, 1.0 / 64.0);
+    for (w1, 0..) |*v, i| v.* = layer0.detF16Bits(0x31003, i, 1.0 / 64.0);
+
+    const x_s = try arena.allocUpload(device, std.mem.sliceAsBytes(x), 64);
+    const w0_s = try arena.allocUpload(device, std.mem.sliceAsBytes(w0), 64);
+    const w1_s = try arena.allocUpload(device, std.mem.sliceAsBytes(w1), 64);
+    const c0_s = try arena.alloc(M * N0 * @sizeOf(u16), 64);
+    const c1_s = try arena.alloc(M * N1 * @sizeOf(f32), 64);
+
+    const segs = [_]abi.Hix2DenseGemmSeg{
+        .{ .x_va = x_s.va, .w_va = w0_s.va, .out_va = c0_s.va, .g_begin = 0, .g_end = 0, .n_rows = N0, .ldx = K, .ldo = N0, .out_f32 = 0 },
+        .{ .x_va = x_s.va, .w_va = w1_s.va, .out_va = c1_s.va, .g_begin = 0, .g_end = 0, .n_rows = N1, .ldx = K, .ldo = N1, .out_f32 = 1 },
+    };
+    try submitDenseGemm(device, q, k, M, K, &segs, false);
+    try device.submitBarrier(q, &.{}, sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+
+    const got0 = try allocator.alloc(u16, M * N0);
+    defer allocator.free(got0);
+    const got1 = try allocator.alloc(f32, M * N1);
+    defer allocator.free(got1);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got0), c0_s);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got1), c1_s);
+
+    const ref0 = try allocator.alloc(f32, M * N0);
+    defer allocator.free(ref0);
+    const got0_f = try allocator.alloc(f32, M * N0);
+    defer allocator.free(got0_f);
+    for (0..M) |m_i| {
+        for (0..N0) |n_i| {
+            var acc: f64 = 0.0;
+            for (0..K) |ki| {
+                acc += layer0.f16BitsToF64(x[m_i * K + ki]) * layer0.f16BitsToF64(w0[n_i * K + ki]);
+            }
+            ref0[m_i * N0 + n_i] = @floatCast(layer0.roundF16(acc));
+            got0_f[m_i * N0 + n_i] = @floatCast(layer0.f16BitsToF64(got0[m_i * N0 + n_i]));
+        }
+    }
+    const st0 = layer0.compareF32(got0_f, ref0);
+    if (st0.rel_l2 > 2.0e-3 or st0.max_abs > 5.0e-2) {
+        try out.print("FAIL dense_gemm_128x128 seg0: rel_l2={e:.3} max_abs={e:.3} got0=({e:.3},{e:.3},{e:.3},{e:.3}) ref0=({e:.3},{e:.3},{e:.3},{e:.3})\n", .{
+            st0.rel_l2, st0.max_abs, got0_f[0], got0_f[1], got0_f[2], got0_f[3], ref0[0], ref0[1], ref0[2], ref0[3],
+        });
+        try out.flush();
+        return error.VerificationFailed;
+    }
+
+    const ref1 = try allocator.alloc(f32, M * N1);
+    defer allocator.free(ref1);
+    for (0..M) |m_i| {
+        for (0..N1) |n_i| {
+            var acc: f64 = 0.0;
+            for (0..K) |ki| {
+                acc += layer0.f16BitsToF64(x[m_i * K + ki]) * layer0.f16BitsToF64(w1[n_i * K + ki]);
+            }
+            ref1[m_i * N1 + n_i] = @floatCast(acc);
+        }
+    }
+    const st1 = layer0.compareF32(got1, ref1);
+    if (st1.rel_l2 > 5.0e-4 or st1.max_abs > 1.0e-2) {
+        try out.print("FAIL dense_gemm_128x128 seg1: rel_l2={e:.3} max_abs={e:.3} got1=({e:.3},{e:.3}) ref1=({e:.3},{e:.3})\n", .{
+            st1.rel_l2, st1.max_abs, got1[0], got1[1], ref1[0], ref1[1],
+        });
+        try out.flush();
+        return error.VerificationFailed;
+    }
+    try out.print("[PASS] dense_gemm_128x128 (M={d}, K={d}, f16+f32 multi-seg): rel_l2=({e:.3}, {e:.3})\n", .{ M, K, st0.rel_l2, st1.rel_l2 });
+
+    // Also verify 64x128 path (M=64)
+    try submitDenseGemm(device, q, k, 64, K, &segs, true);
+    try device.submitBarrier(q, &.{}, sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got1[0 .. 64 * N1]), .{ .va = c1_s.va, .offset = c1_s.offset, .size = 64 * N1 * @sizeOf(f32) });
+    const st64 = layer0.compareF32(got1[0 .. 64 * N1], ref1[0 .. 64 * N1]);
+    if (st64.rel_l2 > 5.0e-4 or st64.max_abs > 1.0e-2) {
+        try out.print("FAIL dense_gemm_64x128: rel_l2={e:.3} max_abs={e:.3}\n", .{ st64.rel_l2, st64.max_abs });
+        try out.flush();
+        return error.VerificationFailed;
+    }
+    try out.print("[PASS] dense_gemm_64x128 (M=64, K={d}): rel_l2={e:.3}\n", .{ K, st64.rel_l2 });
+    try out.flush();
+}
+
+fn testHi2PrefillA8(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.QueueHandle, sig: *hal.Signal, k: Phase3Kernels, kind: hal.MemKind, out: anytype) !void {
+    var arena = try ArenaMod.VramArena.init(device, 0, 32 * 1024 * 1024, kind);
+    defer arena.deinit(device);
+
+    const M: usize = 64;
+    const K: usize = 512;
+    const R: usize = 512;
+    const top_k: usize = 1;
+    var exp_raw: layer0.ExpertRaw = undefined;
+    exp_raw.allocator = allocator;
+    exp_raw.cb2 = hi2.GAUSS_LM_2;
+    exp_raw.cb3 = hi2.GAUSS_LM_3;
+    exp_raw.cb4 = hi2.GAUSS_LM_4;
+    try layer0.buildSynthHi2Matrix(allocator, R, K, 0x9911, &exp_raw.w13_codes, &exp_raw.w13_off, &exp_raw.w13_rscale, &exp_raw.w13_nbits, &exp_raw.w13_cscale);
+    defer allocator.free(exp_raw.w13_codes);
+    defer allocator.free(exp_raw.w13_off);
+    defer allocator.free(exp_raw.w13_rscale);
+    defer allocator.free(exp_raw.w13_nbits);
+    defer allocator.free(exp_raw.w13_cscale);
+
+    const slice_in = hi2.RawHi2Tensor{
+        .r_total = R,
+        .k_pad = K,
+        .codes = exp_raw.w13_codes,
+        .code_off = exp_raw.w13_off,
+        .row_scale = exp_raw.w13_rscale,
+        .row_nbits = exp_raw.w13_nbits,
+        .col_scale = exp_raw.w13_cscale,
+        .cb2 = hi2.GAUSS_LM_2,
+        .cb3 = hi2.GAUSS_LM_3,
+        .cb4 = hi2.GAUSS_LM_4,
+    };
+    var rep = try hi2.repackHi2Slice(allocator, slice_in);
+    defer rep.deinit();
+
+    const desc = abi.Hix2Hi2ExpertDesc{
+        .w_i3_va = 0,
+        .w_i4_va = 0,
+        .w_i2_va = 0,
+        .row_scale_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(rep.row_scale_sorted), 64)).va,
+        .row_id_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(rep.row_id), 64)).va,
+        .inv_col_scale_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(rep.inv_col_scale.?), 64)).va,
+        .cb2_va = 0,
+        .cb4_va = 0,
+        .w_i3_i8_va = if (rep.w_i3_i8.len > 0) (try arena.allocUpload(device, std.mem.sliceAsBytes(rep.w_i3_i8), 64)).va else 0,
+        .w_i4_i8_va = if (rep.w_i4_i8.len > 0) (try arena.allocUpload(device, std.mem.sliceAsBytes(rep.w_i4_i8), 64)).va else 0,
+        .w_i2_i8_va = if (rep.w_i2_i8.len > 0) (try arena.allocUpload(device, std.mem.sliceAsBytes(rep.w_i2_i8), 64)).va else 0,
+        .row_scale_i8_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(rep.row_scale_i8), 64)).va,
+        .cb3_pack = rep.cb3_pack,
+        .cb2_i8 = rep.cb2_i8,
+        .cb3_i8 = rep.cb3_i8,
+        .cb4_i8 = rep.cb4_i8,
+        .r_total = rep.r_total,
+        .c3 = rep.c3,
+        .c4 = rep.c4,
+        .c2 = rep.c2,
+        .k_pad = rep.k_pad,
+    };
+    const desc_s = try arena.allocUpload(device, std.mem.asBytes(&desc), 64);
+
+    const x = try allocator.alloc(u16, M * K);
+    defer allocator.free(x);
+    for (x, 0..) |*v, i| v.* = layer0.detF16Bits(0x32001, i, 1.0 / 32.0);
+    const x_s = try arena.allocUpload(device, std.mem.sliceAsBytes(x), 64);
+
+    const rids = try allocator.alloc(u32, M * top_k);
+    defer allocator.free(rids);
+    @memset(rids, 0);
+    const rids_s = try arena.allocUpload(device, std.mem.sliceAsBytes(rids), 64);
+
+    const sorted_s = try arena.alloc(M * @sizeOf(i32), 64);
+    const cta_s = try arena.alloc(((M + 31) / 32 + 1) * @sizeOf(abi.Hix2MoeCtaInfo), 64);
+    const ncta_s = try arena.alloc(@sizeOf(u32), 64);
+    const xi8_s = try arena.alloc(M * K, 64);
+    const xsc_s = try arena.alloc(M * @sizeOf(f32), 64);
+    const out_s = try arena.alloc(M * R * @sizeOf(u16), 64);
+
+    const sort_args = abi.Hix2MoeSortTilesArgs{
+        .router_ids_va = rids_s.va,
+        .sorted_ids_va = sorted_s.va,
+        .cta_info_va = cta_s.va,
+        .num_ctas_va = ncta_s.va,
+        .m_tokens = M,
+        .top_k = top_k,
+        .expert_mod = 1,
+        .tile_bm = 32,
+    };
+    try device.submitKernel(q, k.moe_sort_tiles_prefill, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sort_args), null);
+
+    const fw_args = abi.Hix2MoeFwhtI8Args{
+        .x_va = x_s.va,
+        .experts_desc_va = desc_s.va,
+        .router_ids_va = rids_s.va,
+        .out_i8_va = xi8_s.va,
+        .out_sc_va = xsc_s.va,
+        .pairs = M,
+        .x_src_div = 1,
+        .expert_mod = 1,
+        .k_len = K,
+        .k_pad = K,
+        .use_swiglu = 0,
+        .gate_cap = 0.0,
+        .up_cap = 0.0,
+    };
+    try device.submitKernel(q, k.moe_fwht_i8_prefill, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw_args), null);
+
+    const nt = (desc.c3 + 511) / 512 + (desc.c4 + 511) / 512 + (desc.c2 + 511) / 512;
+    const mm_args = abi.Hix2MoePrefillA8Args{
+        .x_i8_va = xi8_s.va,
+        .x_sc_va = xsc_s.va,
+        .sorted_ids_va = sorted_s.va,
+        .cta_info_va = cta_s.va,
+        .num_ctas_va = ncta_s.va,
+        .experts_desc_va = desc_s.va,
+        .out_f16_va = out_s.va,
+        .pairs = M,
+        .x_src_div = 1,
+        .out_stride = R,
+        .expert_mod = 1,
+    };
+    try device.submitKernel(q, k.moe_prefill_a8_v8, .{ (M + 31) / 32 + 1, nt, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_args), sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+
+    const got = try allocator.alloc(u16, M * R);
+    defer allocator.free(got);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got), out_s);
+
+    const ref_u16 = try allocator.alloc(u16, M * R);
+    defer allocator.free(ref_u16);
+    try hi2.evalHi2GemvCpuF64(allocator, slice_in, x, M, K, 0, 0, abi.HIX2_SEED_COL, ref_u16);
+
+    const got_f = try allocator.alloc(f32, M * R);
+    defer allocator.free(got_f);
+    const ref_f = try allocator.alloc(f32, M * R);
+    defer allocator.free(ref_f);
+    for (0..M * R) |i| {
+        got_f[i] = @floatCast(layer0.f16BitsToF64(got[i]));
+        ref_f[i] = @floatCast(layer0.f16BitsToF64(ref_u16[i]));
+    }
+    const st = layer0.compareF32(got_f, ref_f);
+    if (st.rel_l2 > 3.5e-2) {
+        try out.print("FAIL hi2_prefill_a8_v8: rel_l2={e:.3} max_abs={e:.3}\n", .{ st.rel_l2, st.max_abs });
+        try out.flush();
+        return error.VerificationFailed;
+    }
+    try out.print("[PASS] hi2_prefill_a8_v8 (M={d}, R={d}, K={d}): rel_l2={e:.3} max_abs={e:.3}\n", .{ M, R, K, st.rel_l2, st.max_abs });
+
+    // Also test W2 path with use_swiglu=1, K=1152 (tiles=9 > 8), R=2304
+    {
+        const mark2 = arena.mark();
+        defer arena.reset(mark2);
+        const Mw: usize = 16;
+        const Kw: usize = 1152;
+        const Rw: usize = 2304;
+        var e2: layer0.ExpertRaw = undefined;
+        e2.allocator = allocator;
+        e2.cb2 = hi2.GAUSS_LM_2;
+        e2.cb3 = hi2.GAUSS_LM_3;
+        e2.cb4 = hi2.GAUSS_LM_4;
+        try layer0.buildSynthHi2Matrix(allocator, Rw, Kw, 0x9922, &e2.w2_codes, &e2.w2_off, &e2.w2_rscale, &e2.w2_nbits, &e2.w2_cscale);
+        defer allocator.free(e2.w2_codes);
+        defer allocator.free(e2.w2_off);
+        defer allocator.free(e2.w2_rscale);
+        defer allocator.free(e2.w2_nbits);
+        defer allocator.free(e2.w2_cscale);
+
+        const s2_in = hi2.RawHi2Tensor{
+            .r_total = Rw,
+            .k_pad = Kw,
+            .codes = e2.w2_codes,
+            .code_off = e2.w2_off,
+            .row_scale = e2.w2_rscale,
+            .row_nbits = e2.w2_nbits,
+            .col_scale = e2.w2_cscale,
+            .cb2 = hi2.GAUSS_LM_2,
+            .cb3 = hi2.GAUSS_LM_3,
+            .cb4 = hi2.GAUSS_LM_4,
+        };
+        var r2 = try hi2.repackHi2Slice(allocator, s2_in);
+        defer r2.deinit();
+
+        const d2 = abi.Hix2Hi2ExpertDesc{
+            .w_i3_va = 0,
+            .w_i4_va = 0,
+            .w_i2_va = 0,
+            .row_scale_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(r2.row_scale_sorted), 64)).va,
+            .row_id_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(r2.row_id), 64)).va,
+            .inv_col_scale_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(r2.inv_col_scale.?), 64)).va,
+            .cb2_va = 0,
+            .cb4_va = 0,
+            .w_i3_i8_va = if (r2.w_i3_i8.len > 0) (try arena.allocUpload(device, std.mem.sliceAsBytes(r2.w_i3_i8), 64)).va else 0,
+            .w_i4_i8_va = if (r2.w_i4_i8.len > 0) (try arena.allocUpload(device, std.mem.sliceAsBytes(r2.w_i4_i8), 64)).va else 0,
+            .w_i2_i8_va = if (r2.w_i2_i8.len > 0) (try arena.allocUpload(device, std.mem.sliceAsBytes(r2.w_i2_i8), 64)).va else 0,
+            .row_scale_i8_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(r2.row_scale_i8), 64)).va,
+            .cb3_pack = r2.cb3_pack,
+            .cb2_i8 = r2.cb2_i8,
+            .cb3_i8 = r2.cb3_i8,
+            .cb4_i8 = r2.cb4_i8,
+            .r_total = r2.r_total,
+            .c3 = r2.c3,
+            .c4 = r2.c4,
+            .c2 = r2.c2,
+            .k_pad = r2.k_pad,
+        };
+        const d2_s = try arena.allocUpload(device, std.mem.asBytes(&d2), 64);
+
+        const gu = try allocator.alloc(u16, Mw * 2 * Kw);
+        defer allocator.free(gu);
+        for (gu, 0..) |*v, i| v.* = layer0.detF16Bits(0x32099, i, 1.0 / 16.0);
+        const gu_s = try arena.allocUpload(device, std.mem.sliceAsBytes(gu), 64);
+
+        const swi_h = try allocator.alloc(u16, Mw * Kw);
+        defer allocator.free(swi_h);
+        for (0..Mw) |m_i| {
+            for (0..Kw) |c_i| {
+                const g = layer0.f16BitsToF64(gu[m_i * (2 * Kw) + c_i]);
+                const u = layer0.f16BitsToF64(gu[m_i * (2 * Kw) + Kw + c_i]);
+                const y = (std.math.tanh(g / cfg.mlp_gate_softcap) * cfg.mlp_gate_softcap) *
+                    (1.0 / (1.0 + @exp(-g))) *
+                    (std.math.tanh(u / cfg.mlp_up_softcap) * cfg.mlp_up_softcap);
+                swi_h[m_i * Kw + c_i] = layer0.f64ToF16Bits(y);
+            }
+        }
+
+        const rids2 = try allocator.alloc(u32, Mw);
+        defer allocator.free(rids2);
+        @memset(rids2, 0);
+        const rids2_s = try arena.allocUpload(device, std.mem.sliceAsBytes(rids2), 64);
+        const srt2_s = try arena.alloc(Mw * @sizeOf(i32), 64);
+        const cta2_s = try arena.alloc(2 * @sizeOf(abi.Hix2MoeCtaInfo), 64);
+        const ncta2_s = try arena.alloc(@sizeOf(u32), 64);
+        const xi8_2_s = try arena.alloc(Mw * Kw, 64);
+        const xsc_2_s = try arena.alloc(Mw * @sizeOf(f32), 64);
+        const out2_s = try arena.alloc(Mw * Rw * @sizeOf(u16), 64);
+
+        const sa2 = abi.Hix2MoeSortTilesArgs{ .router_ids_va = rids2_s.va, .sorted_ids_va = srt2_s.va, .cta_info_va = cta2_s.va, .num_ctas_va = ncta2_s.va, .m_tokens = Mw, .top_k = 1, .expert_mod = 1, .tile_bm = 32 };
+        try device.submitKernel(q, k.moe_sort_tiles_prefill, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa2), null);
+        const fw2_a = abi.Hix2MoeFwhtI8Args{ .x_va = gu_s.va, .experts_desc_va = d2_s.va, .router_ids_va = rids2_s.va, .out_i8_va = xi8_2_s.va, .out_sc_va = xsc_2_s.va, .pairs = Mw, .x_src_div = 1, .expert_mod = 1, .k_len = Kw, .k_pad = Kw, .use_swiglu = 1, .gate_cap = cfg.mlp_gate_softcap, .up_cap = cfg.mlp_up_softcap };
+        try device.submitKernel(q, k.moe_fwht_i8_prefill, .{ Mw, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2_a), null);
+        const nt2 = (d2.c3 + 511) / 512 + (d2.c4 + 511) / 512 + (d2.c2 + 511) / 512;
+        const mm2_a = abi.Hix2MoePrefillA8Args{ .x_i8_va = xi8_2_s.va, .x_sc_va = xsc_2_s.va, .sorted_ids_va = srt2_s.va, .cta_info_va = cta2_s.va, .num_ctas_va = ncta2_s.va, .experts_desc_va = d2_s.va, .out_f16_va = out2_s.va, .pairs = Mw, .x_src_div = 1, .out_stride = Rw, .expert_mod = 1 };
+        try device.submitKernel(q, k.moe_prefill_a8_v8, .{ 2, nt2, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2_a), sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+
+        const got2 = try allocator.alloc(u16, Mw * Rw);
+        defer allocator.free(got2);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got2), out2_s);
+        const ref2 = try allocator.alloc(u16, Mw * Rw);
+        defer allocator.free(ref2);
+        try hi2.evalHi2GemvCpuF64(allocator, s2_in, swi_h, Mw, Kw, 0, 0, abi.HIX2_SEED_COL, ref2);
+        const g2_f = try allocator.alloc(f32, Mw * Rw);
+        defer allocator.free(g2_f);
+        const r2_f = try allocator.alloc(f32, Mw * Rw);
+        defer allocator.free(r2_f);
+        for (0..Mw * Rw) |i| {
+            g2_f[i] = @floatCast(layer0.f16BitsToF64(got2[i]));
+            r2_f[i] = @floatCast(layer0.f16BitsToF64(ref2[i]));
+        }
+        const st2 = layer0.compareF32(g2_f, r2_f);
+        if (st2.rel_l2 > 3.5e-2) {
+            try out.print("FAIL hi2_prefill_a8_v8 w2+swiglu: rel_l2={e:.3} max_abs={e:.3}\n", .{ st2.rel_l2, st2.max_abs });
+            try out.flush();
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] hi2_prefill_a8_v8 w2+swiglu (M={d}, R={d}, K={d}): rel_l2={e:.3} max_abs={e:.3}\n", .{ Mw, Rw, Kw, st2.rel_l2, st2.max_abs });
+    }
+
+    // Routed multi-expert exact CPU-A8 oracle test (top_k=8, expert_mod=16, x_src_div=8)
+    {
+        const mark3 = arena.mark();
+        defer arena.reset(mark3);
+        const Mr: usize = 4;
+        const Tk: usize = 8;
+        const Em: usize = 16;
+        const Pr: usize = Mr * Tk;
+        const Kr: usize = 512;
+        const Rr: usize = 512;
+
+        var exp_codes: [Em][]u32 = undefined;
+        var exp_offs: [Em][]u32 = undefined;
+        var exp_rs: [Em][]u16 = undefined;
+        var exp_nb: [Em][]u8 = undefined;
+        var exp_cs: [Em][]u16 = undefined;
+        var exp_reps: [Em]hi2.RepackedSlice = undefined;
+        var exp_descs: [Em]abi.Hix2Hi2ExpertDesc = undefined;
+
+        for (0..Em) |ei| {
+            try layer0.buildSynthHi2Matrix(allocator, Rr, Kr, 0x9933 + ei * 37, &exp_codes[ei], &exp_offs[ei], &exp_rs[ei], &exp_nb[ei], &exp_cs[ei]);
+            const raw_e = hi2.RawHi2Tensor{
+                .r_total = Rr,
+                .k_pad = Kr,
+                .codes = exp_codes[ei],
+                .code_off = exp_offs[ei],
+                .row_scale = exp_rs[ei],
+                .row_nbits = exp_nb[ei],
+                .col_scale = exp_cs[ei],
+                .cb2 = hi2.GAUSS_LM_2,
+                .cb3 = hi2.GAUSS_LM_3,
+                .cb4 = hi2.GAUSS_LM_4,
+            };
+            exp_reps[ei] = try hi2.repackHi2Slice(allocator, raw_e);
+            const rep_e = &exp_reps[ei];
+            exp_descs[ei] = abi.Hix2Hi2ExpertDesc{
+                .w_i3_va = 0,
+                .w_i4_va = 0,
+                .w_i2_va = 0,
+                .row_scale_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(rep_e.row_scale_sorted), 64)).va,
+                .row_id_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(rep_e.row_id), 64)).va,
+                .inv_col_scale_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(rep_e.inv_col_scale.?), 64)).va,
+                .cb2_va = 0,
+                .cb4_va = 0,
+                .w_i3_i8_va = if (rep_e.w_i3_i8.len > 0) (try arena.allocUpload(device, std.mem.sliceAsBytes(rep_e.w_i3_i8), 64)).va else 0,
+                .w_i4_i8_va = if (rep_e.w_i4_i8.len > 0) (try arena.allocUpload(device, std.mem.sliceAsBytes(rep_e.w_i4_i8), 64)).va else 0,
+                .w_i2_i8_va = if (rep_e.w_i2_i8.len > 0) (try arena.allocUpload(device, std.mem.sliceAsBytes(rep_e.w_i2_i8), 64)).va else 0,
+                .row_scale_i8_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(rep_e.row_scale_i8), 64)).va,
+                .cb3_pack = rep_e.cb3_pack,
+                .cb2_i8 = rep_e.cb2_i8,
+                .cb3_i8 = rep_e.cb3_i8,
+                .cb4_i8 = rep_e.cb4_i8,
+                .r_total = rep_e.r_total,
+                .c3 = rep_e.c3,
+                .c4 = rep_e.c4,
+                .c2 = rep_e.c2,
+                .k_pad = rep_e.k_pad,
+            };
+        }
+        defer for (0..Em) |ei| {
+            exp_reps[ei].deinit();
+            allocator.free(exp_codes[ei]);
+            allocator.free(exp_offs[ei]);
+            allocator.free(exp_rs[ei]);
+            allocator.free(exp_nb[ei]);
+            allocator.free(exp_cs[ei]);
+        };
+
+        const descs_s = try arena.allocUpload(device, std.mem.sliceAsBytes(&exp_descs), 64);
+        const xr = try allocator.alloc(u16, Mr * Kr);
+        defer allocator.free(xr);
+        for (xr, 0..) |*v, i| v.* = layer0.detF16Bits(0x32101, i, 1.0 / 32.0);
+        const xr_s = try arena.allocUpload(device, std.mem.sliceAsBytes(xr), 64);
+
+        const ridsr = try allocator.alloc(u32, Pr);
+        defer allocator.free(ridsr);
+        for (ridsr, 0..) |*rid, p| rid.* = @intCast((p * 5 + 3) % 128);
+        const ridsr_s = try arena.allocUpload(device, std.mem.sliceAsBytes(ridsr), 64);
+
+        const srtr_s = try arena.alloc(Pr * @sizeOf(i32), 64);
+        const max_ctas_r: u32 = (Pr + 31) / 32 + Em;
+        const ctar_s = try arena.alloc(max_ctas_r * @sizeOf(abi.Hix2MoeCtaInfo), 64);
+        const nctar_s = try arena.alloc(@sizeOf(u32), 64);
+        const xi8r_s = try arena.alloc(Pr * Kr, 64);
+        const xscr_s = try arena.alloc(Pr * @sizeOf(f32), 64);
+        const outr_s = try arena.alloc(Pr * Rr * @sizeOf(u16), 64);
+
+        const sar = abi.Hix2MoeSortTilesArgs{ .router_ids_va = ridsr_s.va, .sorted_ids_va = srtr_s.va, .cta_info_va = ctar_s.va, .num_ctas_va = nctar_s.va, .m_tokens = Mr, .top_k = Tk, .expert_mod = Em, .tile_bm = 32 };
+        try device.submitKernel(q, k.moe_sort_tiles_prefill, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sar), null);
+        const fwr = abi.Hix2MoeFwhtI8Args{ .x_va = xr_s.va, .experts_desc_va = descs_s.va, .router_ids_va = ridsr_s.va, .out_i8_va = xi8r_s.va, .out_sc_va = xscr_s.va, .pairs = Pr, .x_src_div = Tk, .expert_mod = Em, .k_len = Kr, .k_pad = Kr, .use_swiglu = 0, .gate_cap = 0.0, .up_cap = 0.0 };
+        try device.submitKernel(q, k.moe_fwht_i8_prefill, .{ Pr, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fwr), null);
+        var max_nt: u32 = 0;
+        for (exp_descs) |ed| {
+            const nt_e = (ed.c3 + 511) / 512 + (ed.c4 + 511) / 512 + (ed.c2 + 511) / 512;
+            if (nt_e > max_nt) max_nt = nt_e;
+        }
+        const mmr = abi.Hix2MoePrefillA8Args{ .x_i8_va = xi8r_s.va, .x_sc_va = xscr_s.va, .sorted_ids_va = srtr_s.va, .cta_info_va = ctar_s.va, .num_ctas_va = nctar_s.va, .experts_desc_va = descs_s.va, .out_f16_va = outr_s.va, .pairs = Pr, .x_src_div = Tk, .out_stride = Rr, .expert_mod = Em };
+        try device.submitKernel(q, k.moe_prefill_a8_v8, .{ max_ctas_r, max_nt, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mmr), sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+
+        const gotr = try allocator.alloc(u16, Pr * Rr);
+        defer allocator.free(gotr);
+        try arena.copyOut(device, std.mem.sliceAsBytes(gotr), outr_s);
+
+        // Exact CPU A8 oracle matching inv_col_scale(f16) + FWHT128 + INT8 codebook/activation
+        const row_codes = try allocator.alloc(u8, Kr);
+        defer allocator.free(row_codes);
+        const rot_buf = try allocator.alloc(f64, Kr);
+        defer allocator.free(rot_buf);
+        const xq_buf = try allocator.alloc(i32, Kr);
+        defer allocator.free(xq_buf);
+        const gotr_f = try allocator.alloc(f32, Pr * Rr);
+        defer allocator.free(gotr_f);
+        const refr_f = try allocator.alloc(f32, Pr * Rr);
+        defer allocator.free(refr_f);
+
+        var cb_i8_vals: [3][16]i32 = undefined;
+        for ([_]usize{ 2, 3, 4 }, 0..) |nb_cnt, bi| {
+            const len: usize = @as(usize, 1) << @intCast(nb_cnt);
+            const cb_sl: []const u16 = switch (nb_cnt) {
+                2 => &hi2.GAUSS_LM_2,
+                3 => &hi2.GAUSS_LM_3,
+                4 => &hi2.GAUSS_LM_4,
+                else => unreachable,
+            };
+            var ma: f64 = 1.0e-8;
+            for (0..len) |ci| ma = @max(ma, @abs(layer0.f16BitsToF64(cb_sl[ci])));
+            for (0..len) |ci| {
+                const qv = std.math.clamp(@round((layer0.f16BitsToF64(cb_sl[ci]) / ma) * 127.0), -127.0, 127.0);
+                cb_i8_vals[bi][ci] = @intFromFloat(qv);
+            }
+        }
+
+        const inv_sqrt128: f64 = 1.0 / @sqrt(128.0);
+        for (0..Pr) |p| {
+            const xrow = p / Tk;
+            const eid = ridsr[p] % Em;
+            const ics = exp_reps[eid].inv_col_scale.?;
+            for (0..(Kr / 128)) |t| {
+                var tile: [128]f64 = undefined;
+                for (0..128) |j| {
+                    const c: u32 = @intCast(t * 128 + j);
+                    const h = (abi.HIX2_SEED_COL ^ c) *% abi.HIX2_HASH_MUL;
+                    const sgn: f64 = if ((h & 0x8000_0000) != 0) -1.0 else 1.0;
+                    tile[j] = layer0.f16BitsToF64(xr[xrow * Kr + c]) * layer0.f16BitsToF64(ics[c]) * sgn;
+                }
+                var step: usize = 1;
+                while (step < 128) : (step <<= 1) {
+                    var i_b: usize = 0;
+                    while (i_b < 128) : (i_b += step * 2) {
+                        for (0..step) |kj| {
+                            const va = tile[i_b + kj];
+                            const vb = tile[i_b + kj + step];
+                            tile[i_b + kj] = va + vb;
+                            tile[i_b + kj + step] = va - vb;
+                        }
+                    }
+                }
+                for (0..128) |j| rot_buf[t * 128 + j] = tile[j] * inv_sqrt128;
+            }
+            var am: f64 = 0.0;
+            for (rot_buf) |rv| am = @max(am, @abs(rv));
+            const inv_x: f64 = if (am > 0.0) 127.0 / am else 0.0;
+            const xsc: f64 = am / 127.0;
+            for (rot_buf, 0..) |rv, c| {
+                xq_buf[c] = @intFromFloat(std.math.clamp(@round(rv * inv_x), -127.0, 127.0));
+            }
+
+            const rep_e = &exp_reps[eid];
+            for (0..Rr) |sr| {
+                const orig_r = rep_e.row_id[sr];
+                const nb = exp_nb[eid][orig_r];
+                const bi: usize = @intCast(nb - 2);
+                const ws_o = exp_offs[eid][orig_r];
+                const we_o = exp_offs[eid][orig_r + 1];
+                try hi2.unpackCodesV4(exp_codes[eid][ws_o..we_o], nb, row_codes);
+                var acc: i32 = 0;
+                for (0..Kr) |c| acc += xq_buf[c] * cb_i8_vals[bi][row_codes[c]];
+                const out_v: f16 = @floatCast(@as(f64, @floatFromInt(acc)) * (@as(f64, rep_e.row_scale_i8[sr]) * xsc));
+                const idx = p * Rr + orig_r;
+                refr_f[idx] = @floatCast(out_v);
+                gotr_f[idx] = @floatCast(layer0.f16BitsToF64(gotr[idx]));
+            }
+        }
+        const st_r = layer0.compareF32(gotr_f, refr_f);
+        if (st_r.rel_l2 > 2.5e-3) {
+            try out.print("FAIL hi2_prefill_a8_v8 routed CPU-A8 (M={d}, top_k={d}, emod={d}): rel_l2={e:.3} max_abs={e:.3}\n", .{ Mr, Tk, Em, st_r.rel_l2, st_r.max_abs });
+            try out.flush();
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] hi2_prefill_a8_v8 routed CPU-A8 (M={d}, top_k={d}, emod={d}, R={d}, K={d}): rel_l2={e:.3} max_abs={e:.3}\n", .{ Mr, Tk, Em, Rr, Kr, st_r.rel_l2, st_r.max_abs });
+    }
+    try out.flush();
+}
+
+// ---------------------------------------------------------------------------
+// Chunked 48-Visit Prefill Execution Engine
+// ---------------------------------------------------------------------------
+
+pub fn runPrefill48Visit(
+    m: *decode.MegaModel,
+    ws: *PrefillWorkspace,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: Phase3Kernels,
+    kv_mode: PagerMod.KvCacheMode,
+    prompt_tokens: []const u32,
+    chunk_size: usize,
+    out_logits: ?[]f32,
+    out_taps_bf16: ?[]u16,
+    out_token: ?*u32,
+) !void {
+    const a = m.allocator;
+    const H = cfg.hidden_size;
+    const nh = cfg.num_attention_heads;
+    const nkv = cfg.num_key_value_heads;
+    const D = cfg.head_dim;
+    const q_ch = nh * D;
+    const kv_ch = nkv * D;
+    const inter = cfg.intermediate_size;
+    const top_k = cfg.num_experts_per_tok;
+
+    try m.resetForKvMode(kv_mode);
+    try m.syncBlockTableForRange(0, prompt_tokens.len + 4);
+    if (prompt_tokens.len > 65536) return error.OutOfMemory;
+    try m.device.copyH2D(ws.arena.buf, ws.tokens_s.offset, std.mem.sliceAsBytes(prompt_tokens));
+
+    var pos: usize = 0;
+    while (pos < prompt_tokens.len) {
+        const cur_m: usize = @min(chunk_size, prompt_tokens.len - pos);
+        const cur_m_u32: u32 = @intCast(cur_m);
+        const pos_u32: u32 = @intCast(pos);
+        const is_last_chunk = (pos + cur_m == prompt_tokens.len);
+
+        const emb_args = abi.Hix2PrefillEmbedArgs{
+            .tokens_va = ws.tokens_s.va + @as(u64, pos) * @sizeOf(u32),
+            .embed_table_va = m.embed_table_va,
+            .embed_norm_w_va = m.state_struct.embed_norm_w_va,
+            .out_hidden_va = ws.hidden_s.va,
+            .m_tokens = cur_m_u32,
+            .hidden_size = H,
+            .rms_eps = cfg.rms_norm_eps,
+            .pad = 0,
+        };
+        try m.device.submitKernel(q, k.embed_norm, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&emb_args), null);
+
+        var n_blocks: u32 = 0;
+        var n_pre: u32 = 0;
+        var n_prev: u32 = 0;
+        const bs_stride: u32 = @intCast(ws.max_chunk * H);
+        const h_grid: u32 = (H + 255) / 256;
+        const m32_grid: u32 = (cur_m_u32 + 31) / 32;
+
+        for (PagerMod.VISIT_TABLE, 0..) |ve, v| {
+            const lay = &m.layer_descs[ve.layer_idx];
+            const vis = &m.visit_descs[v];
+
+            if (v == cfg.loop_start) {
+                n_pre = n_blocks;
+                const cp = CopyF32Args{ .src_va = ws.hidden_s.va, .dst_va = ws.pre_hidden_s.va, .count = cur_m_u32 * H };
+                try m.device.submitKernel(q, k.copy_f32, .{ (cp.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp), null);
+            }
+            if (ve.has_msgs and ve.layer_idx == cfg.loop_start) {
+                n_prev = if (n_blocks > n_pre + 1) (n_blocks - n_pre - 1) else 0;
+                const cp_prev = CopyF32Args{ .src_va = ws.hidden_s.va, .dst_va = ws.prev_hidden_s.va, .count = cur_m_u32 * H };
+                try m.device.submitKernel(q, k.copy_f32, .{ (cp_prev.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_prev), null);
+
+                for (0..n_prev) |b| {
+                    const b_off = @as(u64, n_pre + 1 + @as(u32, @intCast(b))) * bs_stride * @sizeOf(f32);
+                    const d_off = @as(u64, b) * bs_stride * @sizeOf(f32);
+                    const cp_b = CopyF32Args{ .src_va = ws.block_states_s.va + b_off, .dst_va = ws.prev_blocks_s.va + d_off, .count = cur_m_u32 * H };
+                    try m.device.submitKernel(q, k.copy_f32, .{ (cp_b.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_b), null);
+                }
+
+                const cp_hid = CopyF32Args{ .src_va = ws.pre_hidden_s.va, .dst_va = ws.hidden_s.va, .count = cur_m_u32 * H };
+                try m.device.submitKernel(q, k.copy_f32, .{ (cp_hid.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_hid), null);
+                n_blocks = n_pre;
+            }
+
+            if (is_last_chunk and out_taps_bf16 != null and ve.tap_slot != abi.HIX2_TAP_NONE) {
+                const cap = CaptureTapArgs{
+                    .src_f32_va = ws.hidden_s.va + @as(u64, cur_m - 1) * H * @sizeOf(f32),
+                    .dst_bf16_va = m.taps_bf16_slice.va + @as(u64, ve.tap_slot) * H * @sizeOf(u16),
+                    .hidden_size = H,
+                };
+                try m.device.submitKernel(q, k.capture_tap_bf16, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cap), null);
+            }
+
+            if (ve.has_msgs) {
+                const mar = abi.Hix2PrefillAttnResArgs{
+                    .block_states_va = ws.prev_blocks_s.va,
+                    .partial_va = ws.prev_hidden_s.va,
+                    .query_va = vis.msg_query_va,
+                    .norm_w_va = 0,
+                    .out_f32_va = ws.messages_s.va,
+                    .out_f16_va = 0,
+                    .m_tokens = cur_m_u32,
+                    .n_blocks = n_prev,
+                    .num_queries = 4,
+                    .hidden_size = H,
+                    .block_stride_elems = bs_stride,
+                    .tok_stride_elems = H,
+                    .eps = cfg.rms_norm_eps,
+                    .pad = 0,
+                };
+                try m.device.submitKernel(q, k.attn_res, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mar), null);
+            }
+
+            // Stage A
+            if (ve.layer_idx == 0) {
+                const l0n = abi.Hix2PrefillFinalNormArgs{
+                    .in_f32_va = ws.hidden_s.va,
+                    .norm_w_va = lay.attn_norm_w_va,
+                    .out_f16_va = ws.hq_s.va,
+                    .tap_bf16_va = 0,
+                    .hidden_size = H,
+                    .write_tap = 0,
+                    .rms_eps = cfg.rms_norm_eps,
+                    .pad = 0,
+                };
+                try m.device.submitKernel(q, k.final_norm_tap, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&l0n), null);
+            } else {
+                const g_ar: u32 = if (lay.is_sliding != 0) 1 else 3;
+                const aar = abi.Hix2PrefillAttnResArgs{
+                    .block_states_va = ws.block_states_s.va,
+                    .partial_va = ws.hidden_s.va,
+                    .query_va = lay.attn_ar_q_va,
+                    .norm_w_va = if (ve.has_msgs) 0 else lay.attn_norm_w_va,
+                    .out_f32_va = ws.ar_qkv_s.va,
+                    .out_f16_va = if (ve.has_msgs) 0 else ws.hq_s.va,
+                    .m_tokens = cur_m_u32,
+                    .n_blocks = n_blocks,
+                    .num_queries = g_ar,
+                    .hidden_size = H,
+                    .block_stride_elems = bs_stride,
+                    .tok_stride_elems = H,
+                    .eps = cfg.rms_norm_eps,
+                    .pad = 0,
+                };
+                try m.device.submitKernel(q, k.attn_res, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&aar), null);
+
+                if (ve.has_msgs) {
+                    const prep = abi.Hix2PrefillMsgPrepArgs{
+                        .ar_qkv_va = ws.ar_qkv_s.va,
+                        .messages_va = ws.messages_s.va,
+                        .out_cat_va = ws.cat_s.va,
+                        .m_tokens = cur_m_u32,
+                        .hidden_size = H,
+                        .num_streams = 3,
+                        .is_sliding = lay.is_sliding,
+                        .rms_eps = cfg.rms_norm_eps,
+                        .pad = 0,
+                    };
+                    try m.device.submitKernel(q, k.msg_gate_prep, .{ cur_m_u32, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&prep), null);
+
+                    var wd_segs: [3]abi.Hix2DenseGemmSeg = undefined;
+                    for (0..3) |s_i| {
+                        wd_segs[s_i] = .{
+                            .x_va = ws.cat_s.va + @as(u64, s_i) * cur_m * (2 * H) * @sizeOf(u16),
+                            .w_va = lay.qkv_msg_wd_va + @as(u64, s_i) * cfg.loop_gate_rank * (2 * H) * @sizeOf(u16),
+                            .out_va = ws.msg_glow_s.va + @as(u64, s_i) * cur_m * cfg.loop_gate_rank * @sizeOf(f32),
+                            .g_begin = 0,
+                            .g_end = 0,
+                            .n_rows = cfg.loop_gate_rank,
+                            .ldx = 2 * H,
+                            .ldo = cfg.loop_gate_rank,
+                            .out_f32 = 1,
+                        };
+                    }
+                    try submitDenseGemm(m.device, q, k, cur_m_u32, 2 * H, &wd_segs, true);
+
+                    const mix = abi.Hix2PrefillMsgMixArgs{
+                        .ar_qkv_va = ws.ar_qkv_s.va,
+                        .messages_va = ws.messages_s.va,
+                        .g_low_va = ws.msg_glow_s.va,
+                        .w_forget_va = lay.qkv_msg_wf_va,
+                        .w_msg_va = lay.qkv_msg_wg_va,
+                        .norm_w_va = lay.attn_norm_w_va,
+                        .out_f16_va = ws.hq_s.va,
+                        .m_tokens = cur_m_u32,
+                        .hidden_size = H,
+                        .gate_rank = cfg.loop_gate_rank,
+                        .num_streams = 3,
+                        .is_sliding = lay.is_sliding,
+                        .rms_eps = cfg.rms_norm_eps,
+                    };
+                    try m.device.submitKernel(q, k.msg_gate_mix_norm, .{ cur_m_u32, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix), null);
+                }
+            }
+
+            // Stage B: Multi-Segment Dense FP16 Projections
+            const one_stream = (lay.is_sliding != 0) and !ve.has_msgs;
+            const hq_ptr = ws.hq_s.va;
+            const hk_ptr = if (one_stream) ws.hq_s.va else (ws.hq_s.va + @as(u64, cur_m) * H * @sizeOf(u16));
+            const hv_ptr = if (one_stream) ws.hq_s.va else (ws.hq_s.va + 2 * @as(u64, cur_m) * H * @sizeOf(u16));
+
+            const b_segs = [_]abi.Hix2DenseGemmSeg{
+                .{ .x_va = hq_ptr, .w_va = lay.w_q_va, .out_va = ws.q_raw_s.va, .g_begin = 0, .g_end = 0, .n_rows = q_ch, .ldx = H, .ldo = q_ch, .out_f32 = 0 },
+                .{ .x_va = hq_ptr, .w_va = lay.w_gate_va, .out_va = ws.gate_raw_s.va, .g_begin = 0, .g_end = 0, .n_rows = q_ch, .ldx = H, .ldo = q_ch, .out_f32 = 0 },
+                .{ .x_va = hq_ptr, .w_va = lay.w_rel_va, .out_va = ws.rel_raw_s.va, .g_begin = 0, .g_end = 0, .n_rows = nh * cfg.d_rel, .ldx = H, .ldo = nh * cfg.d_rel, .out_f32 = 0 },
+                .{ .x_va = hk_ptr, .w_va = lay.w_k_va, .out_va = ws.k_raw_s.va, .g_begin = 0, .g_end = 0, .n_rows = kv_ch, .ldx = H, .ldo = kv_ch, .out_f32 = 0 },
+                .{ .x_va = hv_ptr, .w_va = lay.w_v_va, .out_va = ws.v_raw_s.va, .g_begin = 0, .g_end = 0, .n_rows = kv_ch, .ldx = H, .ldo = kv_ch, .out_f32 = 0 },
+                .{ .x_va = hq_ptr, .w_va = lay.w_sink_va, .out_va = ws.sinks_s.va, .g_begin = 0, .g_end = 0, .n_rows = nh, .ldx = H, .ldo = nh, .out_f32 = 1 },
+            };
+            try submitDenseGemm(m.device, q, k, cur_m_u32, H, &b_segs, false);
+
+            if (lay.is_sliding == 0) {
+                const dyn_segs = [_]abi.Hix2DenseGemmSeg{
+                    .{ .x_va = hk_ptr, .w_va = lay.w_dyn_k_va, .out_va = ws.dyn_k_s.va, .g_begin = 0, .g_end = 0, .n_rows = nkv * 4, .ldx = H, .ldo = nkv * 4, .out_f32 = 1 },
+                    .{ .x_va = hv_ptr, .w_va = lay.w_dyn_v_va, .out_va = ws.dyn_v_s.va, .g_begin = 0, .g_end = 0, .n_rows = nkv * 4, .ldx = H, .ldo = nkv * 4, .out_f32 = 1 },
+                };
+                try submitDenseGemm(m.device, q, k, cur_m_u32, H, &dyn_segs, true);
+            }
+
+            // Stage C1: Paged KV Prep + State Commit
+            const kp = abi.Hix2PrefillKvPrepArgs{
+                .k_raw_va = ws.k_raw_s.va,
+                .v_raw_va = ws.v_raw_s.va,
+                .k_state_va = vis.k_state_va,
+                .v_state_va = vis.v_state_va,
+                .k_w_va = lay.k_conv_w_va,
+                .v_w_va = lay.v_conv_w_va,
+                .dyn_k_va = ws.dyn_k_s.va,
+                .dyn_v_va = ws.dyn_v_s.va,
+                .kv_pool_va = vis.kv_pool_va,
+                .block_table_va = vis.block_table_va,
+                .m_tokens = cur_m_u32,
+                .num_kv_heads = nkv,
+                .head_dim = D,
+                .is_dynamic = if (lay.is_sliding == 0) 1 else 0,
+                .seq_pos_start = pos_u32,
+                .window = ve.window,
+                .kv_mode = @intFromEnum(kv_mode),
+                .block_size = PagerMod.BLOCK_SIZE,
+                .qk_clip = cfg.qk_l2_clip_threshold,
+                .rms_eps = cfg.rms_norm_eps,
+            };
+            try m.device.submitKernel(q, k.kv_prep_paged, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp), null);
+
+            const kvc = abi.Hix2PrefillKvStateCommitArgs{
+                .k_raw_va = ws.k_raw_s.va,
+                .v_raw_va = ws.v_raw_s.va,
+                .k_state_va = vis.k_state_va,
+                .v_state_va = vis.v_state_va,
+                .m_tokens = cur_m_u32,
+                .num_kv_heads = nkv,
+                .head_dim = D,
+                .pad = 0,
+            };
+            try m.device.submitKernel(q, k.kv_state_commit, .{ nkv, 1, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kvc), null);
+
+            // Stage C2+C3: Tiled FlashAttention
+            const at_args = abi.Hix2PrefillAttnArgs{
+                .q_raw_va = ws.q_raw_s.va,
+                .q_scale_va = lay.q_scale_va,
+                .rel_raw_va = ws.rel_raw_s.va,
+                .rel_scale_va = lay.rel_scale_va,
+                .rel_proj_t_va = lay.rel_proj_t_va,
+                .sinks_va = ws.sinks_s.va,
+                .gate_raw_va = ws.gate_raw_s.va,
+                .kv_pool_va = vis.kv_pool_va,
+                .block_table_va = vis.block_table_va,
+                .out_va = ws.attn_out_s.va,
+                .m_tokens = cur_m_u32,
+                .seq_pos_start = pos_u32,
+                .num_heads = nh,
+                .num_kv_heads = nkv,
+                .head_dim = D,
+                .d_rel = cfg.d_rel,
+                .rel_extent = cfg.rel_extent,
+                .window = ve.window,
+                .kv_mode = @intFromEnum(kv_mode),
+                .block_size = PagerMod.BLOCK_SIZE,
+                .qk_clip = cfg.qk_l2_clip_threshold,
+                .rel_clip = cfg.rel_l2_clip_threshold,
+                .log_alpha = cfg.log_scaling_alpha,
+                .log_n_floor = @floatFromInt(cfg.log_scaling_n_floor),
+                .out_stride = q_ch,
+                .pad = 0,
+            };
+            const attn_k = if (kv_mode == .fp16) k.attn_tiled_fp16 else k.attn_tiled_i8;
+            try m.device.submitKernel(q, attn_k, .{ (cur_m_u32 + 15) / 16, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at_args), null);
+
+            // Stage D1: O_proj
+            const o_seg = [_]abi.Hix2DenseGemmSeg{
+                .{ .x_va = ws.attn_out_s.va, .w_va = lay.w_o_va, .out_va = ws.o_out_s.va, .g_begin = 0, .g_end = 0, .n_rows = H, .ldx = q_ch, .ldo = H, .out_f32 = 0 },
+            };
+            try submitDenseGemm(m.device, q, k, cur_m_u32, q_ch, &o_seg, false);
+
+            // Stage D2: post_attn_sconv + block boundary + residual
+            const scr = abi.Hix2PrefillSconvResArgs{
+                .o_out_va = ws.o_out_s.va,
+                .attn_state_va = vis.attn_state_va,
+                .conv_w_va = lay.post_attn_conv_w_va,
+                .post_attn_va = ws.post_attn_s.va,
+                .hidden_va = ws.hidden_s.va,
+                .residual_va = ws.residual_s.va,
+                .block_states_va = ws.block_states_s.va,
+                .m_tokens = cur_m_u32,
+                .hidden_size = H,
+                .seq_pos_start = pos_u32,
+                .is_boundary = lay.is_boundary,
+                .n_blocks = n_blocks,
+                .block_stride_elems = bs_stride,
+            };
+            try m.device.submitKernel(q, k.sconv_residual, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null);
+            const scom = SconvCommitArgs{ .src_f16_va = ws.o_out_s.va, .state_f32_va = vis.attn_state_va, .m_tokens = cur_m_u32, .hidden_size = H };
+            try m.device.submitKernel(q, k.sconv_state_commit_f16, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scom), null);
+
+            if (lay.is_boundary != 0) n_blocks += 1;
+            const partial_va = ws.residual_s.va;
+
+            // Stage D3
+            const mar_d3 = abi.Hix2PrefillAttnResArgs{
+                .block_states_va = ws.block_states_s.va,
+                .partial_va = partial_va,
+                .query_va = lay.mlp_ar_q_va,
+                .norm_w_va = if (ve.has_msgs) 0 else lay.post_attn_norm_w_va,
+                .out_f32_va = ws.ar_qkv_s.va,
+                .out_f16_va = if (ve.has_msgs) 0 else ws.ln2_s.va,
+                .m_tokens = cur_m_u32,
+                .n_blocks = n_blocks,
+                .num_queries = 1,
+                .hidden_size = H,
+                .block_stride_elems = bs_stride,
+                .tok_stride_elems = H,
+                .eps = cfg.rms_norm_eps,
+                .pad = 0,
+            };
+            try m.device.submitKernel(q, k.attn_res, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mar_d3), null);
+
+            if (ve.has_msgs) {
+                const m3_va = ws.messages_s.va + 3 * @as(u64, cur_m) * H * @sizeOf(f32);
+                const prep_m = abi.Hix2PrefillMsgPrepArgs{
+                    .ar_qkv_va = ws.ar_qkv_s.va,
+                    .messages_va = m3_va,
+                    .out_cat_va = ws.cat_s.va,
+                    .m_tokens = cur_m_u32,
+                    .hidden_size = H,
+                    .num_streams = 1,
+                    .is_sliding = 0,
+                    .rms_eps = cfg.rms_norm_eps,
+                    .pad = 0,
+                };
+                try m.device.submitKernel(q, k.msg_gate_prep, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&prep_m), null);
+
+                const mwd_seg = [_]abi.Hix2DenseGemmSeg{
+                    .{ .x_va = ws.cat_s.va, .w_va = lay.mlp_msg_wd_va, .out_va = ws.msg_glow_s.va, .g_begin = 0, .g_end = 0, .n_rows = cfg.loop_gate_rank, .ldx = 2 * H, .ldo = cfg.loop_gate_rank, .out_f32 = 1 },
+                };
+                try submitDenseGemm(m.device, q, k, cur_m_u32, 2 * H, &mwd_seg, true);
+
+                const mix_m = abi.Hix2PrefillMsgMixArgs{
+                    .ar_qkv_va = ws.ar_qkv_s.va,
+                    .messages_va = m3_va,
+                    .g_low_va = ws.msg_glow_s.va,
+                    .w_forget_va = lay.mlp_msg_wf_va,
+                    .w_msg_va = lay.mlp_msg_wg_va,
+                    .norm_w_va = lay.post_attn_norm_w_va,
+                    .out_f16_va = ws.ln2_s.va,
+                    .m_tokens = cur_m_u32,
+                    .hidden_size = H,
+                    .gate_rank = cfg.loop_gate_rank,
+                    .num_streams = 1,
+                    .is_sliding = 0,
+                    .rms_eps = cfg.rms_norm_eps,
+                };
+                try m.device.submitKernel(q, k.msg_gate_mix_norm, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix_m), null);
+            }
+
+            // Stage D4 + E + E5
+            const rtr = abi.Hix2RouterPrefillArgs{
+                .x_va = ws.ln2_s.va,
+                .w_router_va = lay.w_router_va,
+                .bias_va = lay.router_bias_va,
+                .out_ids_va = ws.router_ids_s.va,
+                .out_weights_va = ws.router_wts_s.va,
+                .m_tokens = cur_m_u32,
+                .hidden_size = H,
+                .num_experts = cfg.n_routed_experts,
+                .top_k = top_k,
+                .route_scale = cfg.route_scale,
+                .pad = 0,
+            };
+            try m.device.submitKernel(q, k.moe_router_topk8_prefill, .{ cur_m_u32, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rtr), null);
+
+            const pairs_u32: u32 = cur_m_u32 * top_k;
+            const max_ctas: u32 = (pairs_u32 + 31) / 32 + @as(u32, EXPERT_MOD);
+            const sort_a = abi.Hix2MoeSortTilesArgs{
+                .router_ids_va = ws.router_ids_s.va,
+                .sorted_ids_va = ws.sorted_ids_s.va,
+                .cta_info_va = ws.cta_info_s.va,
+                .num_ctas_va = ws.num_ctas_s.va,
+                .m_tokens = cur_m_u32,
+                .top_k = top_k,
+                .expert_mod = EXPERT_MOD,
+                .tile_bm = 32,
+            };
+            try m.device.submitKernel(q, k.moe_sort_tiles_prefill, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sort_a), null);
+
+            const fw1 = abi.Hix2MoeFwhtI8Args{
+                .x_va = ws.ln2_s.va,
+                .experts_desc_va = m.experts_w13_va,
+                .router_ids_va = ws.router_ids_s.va,
+                .out_i8_va = ws.x_i8_s.va,
+                .out_sc_va = ws.x_sc_s.va,
+                .pairs = pairs_u32,
+                .x_src_div = top_k,
+                .expert_mod = EXPERT_MOD,
+                .k_len = H,
+                .k_pad = H,
+                .use_swiglu = 0,
+                .gate_cap = cfg.mlp_gate_softcap,
+                .up_cap = cfg.mlp_up_softcap,
+            };
+            try m.device.submitKernel(q, k.moe_fwht_i8_prefill, .{ pairs_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw1), null);
+
+            const mm1 = abi.Hix2MoePrefillA8Args{
+                .x_i8_va = ws.x_i8_s.va,
+                .x_sc_va = ws.x_sc_s.va,
+                .sorted_ids_va = ws.sorted_ids_s.va,
+                .cta_info_va = ws.cta_info_s.va,
+                .num_ctas_va = ws.num_ctas_s.va,
+                .experts_desc_va = m.experts_w13_va,
+                .out_f16_va = ws.gu_s.va,
+                .pairs = pairs_u32,
+                .x_src_div = top_k,
+                .out_stride = 2 * inter,
+                .expert_mod = EXPERT_MOD,
+            };
+            try m.device.submitKernel(q, k.moe_prefill_a8_v8, .{ max_ctas, ws.max_tiles_w13, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1), null);
+
+            const fw2 = abi.Hix2MoeFwhtI8Args{
+                .x_va = ws.gu_s.va,
+                .experts_desc_va = m.experts_w2_va,
+                .router_ids_va = ws.router_ids_s.va,
+                .out_i8_va = ws.x_i8_s.va,
+                .out_sc_va = ws.x_sc_s.va,
+                .pairs = pairs_u32,
+                .x_src_div = 1,
+                .expert_mod = EXPERT_MOD,
+                .k_len = inter,
+                .k_pad = inter,
+                .use_swiglu = 1,
+                .gate_cap = cfg.mlp_gate_softcap,
+                .up_cap = cfg.mlp_up_softcap,
+            };
+            try m.device.submitKernel(q, k.moe_fwht_i8_prefill, .{ pairs_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null);
+
+            const mm2 = abi.Hix2MoePrefillA8Args{
+                .x_i8_va = ws.x_i8_s.va,
+                .x_sc_va = ws.x_sc_s.va,
+                .sorted_ids_va = ws.sorted_ids_s.va,
+                .cta_info_va = ws.cta_info_s.va,
+                .num_ctas_va = ws.num_ctas_s.va,
+                .experts_desc_va = m.experts_w2_va,
+                .out_f16_va = ws.expert_outs_s.va,
+                .pairs = pairs_u32,
+                .x_src_div = 1,
+                .out_stride = H,
+                .expert_mod = EXPERT_MOD,
+            };
+            try m.device.submitKernel(q, k.moe_prefill_a8_v8, .{ max_ctas, ws.max_tiles_w2, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2), null);
+
+            const acc_args = abi.Hix2PrefillMoeAccumArgs{
+                .expert_outs_va = ws.expert_outs_s.va,
+                .router_wts_va = ws.router_wts_s.va,
+                .mlp_state_va = vis.mlp_state_va,
+                .conv_w_va = lay.post_mlp_conv_w_va,
+                .residual_va = ws.residual_s.va,
+                .hidden_va = ws.hidden_s.va,
+                .m_tokens = cur_m_u32,
+                .hidden_size = H,
+                .top_k = top_k,
+                .seq_pos_start = pos_u32,
+            };
+            try m.device.submitKernel(q, k.moe_accum, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&acc_args), null);
+
+            const mcom = MoeCommitArgs{
+                .expert_outs_va = ws.expert_outs_s.va,
+                .router_wts_va = ws.router_wts_s.va,
+                .mlp_state_va = vis.mlp_state_va,
+                .m_tokens = cur_m_u32,
+                .hidden_size = H,
+                .top_k = top_k,
+            };
+            try m.device.submitKernel(q, k.moe_state_commit, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mcom), null);
+        }
+
+        if (is_last_chunk) {
+            const last_off = @as(u64, cur_m - 1) * H * @sizeOf(f32);
+            const far = abi.Hix2PrefillAttnResArgs{
+                .block_states_va = ws.block_states_s.va + last_off,
+                .partial_va = ws.hidden_s.va + last_off,
+                .query_va = m.final_ar_q_va,
+                .norm_w_va = 0,
+                .out_f32_va = m.state_struct.ar_qkv_va,
+                .out_f16_va = 0,
+                .m_tokens = 1,
+                .n_blocks = n_blocks,
+                .num_queries = 1,
+                .hidden_size = H,
+                .block_stride_elems = bs_stride,
+                .tok_stride_elems = 0,
+                .eps = cfg.rms_norm_eps,
+                .pad = 0,
+            };
+            try m.device.submitKernel(q, k.attn_res, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&far), null);
+
+            const fn_args = abi.Hix2PrefillFinalNormArgs{
+                .in_f32_va = m.state_struct.ar_qkv_va,
+                .norm_w_va = m.final_norm_w_va,
+                .out_f16_va = m.state_struct.hq_va,
+                .tap_bf16_va = if (out_taps_bf16 != null) (m.taps_bf16_slice.va + 3 * H * @sizeOf(u16)) else 0,
+                .hidden_size = H,
+                .write_tap = if (out_taps_bf16 != null) 1 else 0,
+                .rms_eps = cfg.rms_norm_eps,
+                .pad = 0,
+            };
+            try m.device.submitKernel(q, k.final_norm_tap, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fn_args), null);
+
+            const lm = abi.Hix2DenseGemvArgs{
+                .x_va = m.state_struct.hq_va,
+                .w_va = m.lm_head_w_va,
+                .out_f16_va = 0,
+                .out_f32_va = m.out_logits_slice.va,
+                .m_tokens = 1,
+                .n_rows = VOCAB_SIZE,
+                .k_cols = H,
+                .use_slc = 1,
+            };
+            try m.device.submitKernel(q, k.dense_gemv, .{ (VOCAB_SIZE + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&lm), null);
+
+            const sc_args = abi.Hix2SoftcapArgmaxArgs{
+                .logits_va = m.out_logits_slice.va,
+                .out_tok_va = ws.out_tok_s.va,
+                .vocab_size = VOCAB_SIZE,
+                .softcap = SOFTCAP,
+            };
+            try m.device.submitKernel(q, k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), sig);
+            try m.device.waitSignal(q, sig, 60_000_000_000);
+        }
+
+        pos += cur_m;
+    }
+
+    if (out_logits) |olg| {
+        try m.device.copyD2H(std.mem.sliceAsBytes(olg), m.arena.buf, m.out_logits_slice.offset);
+    }
+    if (out_taps_bf16) |ot| {
+        try m.device.copyD2H(std.mem.sliceAsBytes(ot), m.arena.buf, m.taps_bf16_slice.offset);
+    }
+    if (out_token) |otok| {
+        var tok_arr: [1]u32 = undefined;
+        try ws.arena.copyOut(m.device, std.mem.sliceAsBytes(&tok_arr), ws.out_tok_s);
+        otok.* = tok_arr[0];
+    }
+    _ = a;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3 Parity (L=64 Prefill + seq_pos=64 Decode Handoff vs HIX2P3R2)
+// ---------------------------------------------------------------------------
+
+const Phase3TorchRef = struct {
+    in_tok: [3]u32,
+    out_tok: [3]u32,
+    logits: [3][]f32,
+    taps: [3][]u16,
+
+    fn deinit(self: *Phase3TorchRef, allocator: std.mem.Allocator) void {
+        for (0..3) |i| {
+            allocator.free(self.logits[i]);
+            allocator.free(self.taps[i]);
+        }
+    }
+};
+
+fn loadPhase3TorchRef(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Phase3TorchRef {
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(32 * 1024 * 1024));
+    defer allocator.free(raw);
+    if (raw.len < 28 or !std.mem.eql(u8, raw[0..8], "HIX2P3R2")) return error.InvalidFixture;
+    const plen = std.mem.readInt(u32, raw[8..12], .little);
+    const vocab = std.mem.readInt(u32, raw[12..16], .little);
+    const hidden = std.mem.readInt(u32, raw[16..20], .little);
+    const ntaps = std.mem.readInt(u32, raw[20..24], .little);
+    const nrec = std.mem.readInt(u32, raw[24..28], .little);
+    if (plen != 64 or vocab != VOCAB_SIZE or hidden != cfg.hidden_size or ntaps != NUM_TAPS or nrec != 3) return error.InvalidFixture;
+
+    var res: Phase3TorchRef = undefined;
+    var off: usize = 28;
+    const lg_bytes = VOCAB_SIZE * @sizeOf(f32);
+    const tap_bytes = NUM_TAPS * cfg.hidden_size * @sizeOf(u16);
+    var inited: usize = 0;
+    errdefer {
+        for (0..inited) |i| {
+            allocator.free(res.logits[i]);
+            allocator.free(res.taps[i]);
+        }
+    }
+    for (0..3) |i| {
+        res.in_tok[i] = std.mem.readInt(u32, raw[off..][0..4], .little);
+        res.out_tok[i] = std.mem.readInt(u32, raw[off + 4 ..][0..4], .little);
+        off += 8;
+        res.logits[i] = try allocator.alloc(f32, VOCAB_SIZE);
+        res.taps[i] = try allocator.alloc(u16, NUM_TAPS * cfg.hidden_size);
+        inited = i + 1;
+        @memcpy(std.mem.sliceAsBytes(res.logits[i]), raw[off .. off + lg_bytes]);
+        off += lg_bytes;
+        @memcpy(std.mem.sliceAsBytes(res.taps[i]), raw[off .. off + tap_bytes]);
+        off += tap_bytes;
+    }
+    return res;
+}
+
+fn cosineSimilarityF32(a: []const f32, b: []const f32) f64 {
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |x, y| {
+        const fx: f64 = x;
+        const fy: f64 = y;
+        dot += fx * fy;
+        na += fx * fx;
+        nb += fy * fy;
+    }
+    const denom = @sqrt(na) * @sqrt(nb);
+    return if (denom > 0.0) (dot / denom) else 0.0;
+}
+
+fn cosineSimilarityBf16(a: []const u16, b: []const u16) f64 {
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |xb, yb| {
+        const fx: f64 = @as(f32, @bitCast(@as(u32, xb) << 16));
+        const fy: f64 = @as(f32, @bitCast(@as(u32, yb) << 16));
+        dot += fx * fy;
+        na += fx * fx;
+        nb += fy * fy;
+    }
+    const denom = @sqrt(na) * @sqrt(nb);
+    return if (denom > 0.0) (dot / denom) else 0.0;
+}
+
+fn rankInLogits(logits: []const f32, tok: u32) usize {
+    const val = logits[tok];
+    var rank: usize = 1;
+    for (logits) |v| {
+        if (v > val) rank += 1;
+    }
+    return rank;
+}
+
+fn testPrefillParityAndHandoff(
+    m: *decode.MegaModel,
+    ws: *PrefillWorkspace,
+    io: std.Io,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: Phase3Kernels,
+    out: anytype,
+    dump_acc: *std.ArrayList(u8),
+    torch_ref_path: ?[]const u8,
+) !void {
+    const a = m.allocator;
+    const H = cfg.hidden_size;
+    const L: usize = 64;
+    var prompt: [L]u32 = undefined;
+    for (0..L) |i| prompt[i] = @intCast(42 + (i * 7) % 1000);
+
+    var tref_opt: ?Phase3TorchRef = if (torch_ref_path) |rp| try loadPhase3TorchRef(a, io, rp) else null;
+    defer if (tref_opt) |*tr| tr.deinit(a);
+
+    const p_logits = try a.alloc(f32, VOCAB_SIZE);
+    defer a.free(p_logits);
+    const p_taps = try a.alloc(u16, NUM_TAPS * H);
+    defer a.free(p_taps);
+    var tok_64: u32 = 0;
+
+    try runPrefill48Visit(m, ws, q, sig, k, .fp16, &prompt, L, p_logits, p_taps, &tok_64);
+    try dump_acc.appendSlice(a, std.mem.asBytes(&tok_64));
+    try dump_acc.appendSlice(a, std.mem.sliceAsBytes(p_logits));
+    try dump_acc.appendSlice(a, std.mem.sliceAsBytes(p_taps));
+
+    // Seamless Decode Handoff at seq_pos = 64 using persistent KV + SConv state from L=64 prefill
+    const handoff_in_tok: u32 = if (tref_opt) |tr| tr.in_tok[1] else tok_64;
+    const pkt: *volatile abi.Hix2StepPacket = @ptrCast(@alignCast(m.pkt_buf.host_ptr.?));
+    const launch_args = abi.Hix2MegaLaunchArgs{ .state_va = m.state_slice.va };
+    @memset(m.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
+    var active = true;
+    try m.device.submitKernel(q, k.decode_megakernel, .{ abi.HIX2_MEGA_CTAS, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+    defer if (active) decode.shutdownAndWaitMegakernel(m.device, q, sig, pkt, 1);
+
+    pkt.seq_pos = 64;
+    pkt.token_id = handoff_in_tok;
+    pkt.kv_mode = @intFromEnum(PagerMod.KvCacheMode.fp16);
+    pkt.num_visits = abi.HIX2_NUM_VISITS;
+    pkt.vocab_size = VOCAB_SIZE;
+    pkt.capture_taps = 1;
+    pkt.softcap = SOFTCAP;
+    pkt.out_logits_va = m.out_logits_slice.va;
+    pkt.taps_bf16_va = m.taps_bf16_slice.va;
+    @atomicStore(u32, @as(*u32, @ptrCast(@volatileCast(&pkt.cmd))), abi.HIX2_STEP_CMD_DECODE, .release);
+    decode.writeRingDoorbell(pkt, 1);
+    try decode.pollRingComplete(pkt, 1, 10_000_000_000);
+    const tok_65 = pkt.out_token_id;
+    decode.shutdownAndWaitMegakernel(m.device, q, sig, pkt, 2);
+    active = false;
+
+    const d_logits = try a.alloc(f32, VOCAB_SIZE);
+    defer a.free(d_logits);
+    const d_taps = try a.alloc(u16, NUM_TAPS * H);
+    defer a.free(d_taps);
+    try m.device.copyD2H(std.mem.sliceAsBytes(d_logits), m.arena.buf, m.out_logits_slice.offset);
+    try m.device.copyD2H(std.mem.sliceAsBytes(d_taps), m.arena.buf, m.taps_bf16_slice.offset);
+    try dump_acc.appendSlice(a, std.mem.asBytes(&tok_65));
+    try dump_acc.appendSlice(a, std.mem.sliceAsBytes(d_logits));
+    try dump_acc.appendSlice(a, std.mem.sliceAsBytes(d_taps));
+
+    if (tref_opt) |tref| {
+        // 1. FP16 Ground-Truth Quality Gate (L=64 vs tref[2])
+        const st_fp16 = layer0.compareF32(p_logits, tref.logits[2]);
+        const cos_fp16 = cosineSimilarityF32(p_logits, tref.logits[2]);
+        const tp_cos_fp16 = cosineSimilarityBf16(p_taps, tref.taps[2]);
+        const fp16_best = tref.logits[2][tref.out_tok[2]];
+        const fp16_at_tok64 = tref.logits[2][tok_64];
+        const rank_fp16 = rankInLogits(tref.logits[2], tok_64);
+        if (cos_fp16 < 0.990 or st_fp16.rel_l2 > 0.15 or rank_fp16 > 5 or tp_cos_fp16 < 0.96) {
+            try out.print("FAIL prefill_48v FP16 quality gate: tok_64={d} (fp16_top1={d}, rank={d}, gap={d:.4}) cos_sim={d:.6} logits_rel_l2={e:.3} tap_cos={d:.6}\n", .{
+                tok_64, tref.out_tok[2], rank_fp16, fp16_best - fp16_at_tok64, cos_fp16, st_fp16.rel_l2, tp_cos_fp16,
+            });
+            try out.flush();
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] prefill_48v FP16 quality gate: tok_64={d} (fp16_top1={d}, rank={d}/5, gap={d:.4}) cos_sim={d:.6} logits_rel_l2={e:.3} tap_cos={d:.6}\n", .{
+            tok_64, tref.out_tok[2], rank_fp16, fp16_best - fp16_at_tok64, cos_fp16, st_fp16.rel_l2, tp_cos_fp16,
+        });
+
+        // 2. PyTorch A8 Distribution Parity (L=64 vs tref[0])
+        const st_p = layer0.compareF32(p_logits, tref.logits[0]);
+        const cos_p = cosineSimilarityF32(p_logits, tref.logits[0]);
+        const rank_p = rankInLogits(tref.logits[0], tok_64);
+        if (cos_p < 0.985 or st_p.rel_l2 > 0.16 or rank_p > 5) {
+            try out.print("FAIL prefill_48v L=64 A8 parity: tok_64={d} (torch_a8={d}, rank={d}) cos_sim={d:.6} logits_rel_l2={e:.3}\n", .{
+                tok_64, tref.out_tok[0], rank_p, cos_p, st_p.rel_l2,
+            });
+            try out.flush();
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] prefill_48v (L=64, A8 parity): tok_64={d} (torch_a8={d}, rank={d}/5) cos_sim={d:.6} logits_rel_l2={e:.3}\n", .{
+            tok_64, tref.out_tok[0], rank_p, cos_p, st_p.rel_l2,
+        });
+
+        // 3. Decode Handoff Parity (pos=64 over 64-token paged KV + SConv state vs tref[1])
+        const st_d = layer0.compareF32(d_logits, tref.logits[1]);
+        const cos_d = cosineSimilarityF32(d_logits, tref.logits[1]);
+        const tp_d_cos = cosineSimilarityBf16(d_taps, tref.taps[1]);
+        const rank_d = rankInLogits(tref.logits[1], tok_65);
+        if (cos_d < 0.990 or st_d.rel_l2 > 0.16 or tp_d_cos < 0.96 or rank_d > 5) {
+            try out.print("FAIL decode_handoff pos=64 parity (in={d}): got={d} (torch={d}, rank={d}) cos_sim={d:.6} logits_rel_l2={e:.3} tap_cos={d:.6}\n", .{
+                handoff_in_tok, tok_65, tref.out_tok[1], rank_d, cos_d, st_d.rel_l2, tp_d_cos,
+            });
+            try out.flush();
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] decode_handoff (pos=64 from prefill KV/conv, in={d}): tok_65={d} (torch={d}, rank={d}/5) cos_sim={d:.6} logits_rel_l2={e:.3} tap_cos={d:.6}\n", .{
+            handoff_in_tok, tok_65, tref.out_tok[1], rank_d, cos_d, st_d.rel_l2, tp_d_cos,
+        });
+    } else {
+        try out.print("[PASS] prefill_48v (L=64): tok_64={d}, decode_handoff tok_65={d}\n", .{ tok_64, tok_65 });
+    }
+    try out.flush();
+}
+
+fn benchPrefillThroughput(
+    m: *decode.MegaModel,
+    ws: *PrefillWorkspace,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: Phase3Kernels,
+    prompt_len: usize,
+    chunk_size: usize,
+    out: anytype,
+) !void {
+    const a = m.allocator;
+    const prompt = try a.alloc(u32, prompt_len);
+    defer a.free(prompt);
+    for (prompt, 0..) |*t, i| t.* = @intCast(42 + (i * 7) % 1000);
+
+    var out_tok: u32 = 0;
+    // 1 warmup run
+    try runPrefill48Visit(m, ws, q, sig, k, .fp16, prompt, chunk_size, null, null, &out_tok);
+
+    const n_iters: usize = 3;
+    var best_ns: i128 = std.math.maxInt(i128);
+    var times_ns: [n_iters]i128 = undefined;
+    for (0..n_iters) |it| {
+        const t0 = decode.nowNs();
+        try runPrefill48Visit(m, ws, q, sig, k, .fp16, prompt, chunk_size, null, null, &out_tok);
+        const dt = decode.nowNs() - t0;
+        times_ns[it] = dt;
+        if (dt < best_ns) best_ns = dt;
+    }
+    std.mem.sort(i128, &times_ns, {}, std.sort.asc(i128));
+    const p50_ms = @as(f64, @floatFromInt(times_ns[n_iters / 2])) / 1.0e6;
+    const min_ms = @as(f64, @floatFromInt(best_ns)) / 1.0e6;
+    const tok_s = @as(f64, @floatFromInt(prompt_len)) * 1000.0 / p50_ms;
+    const max_tok_s = @as(f64, @floatFromInt(prompt_len)) * 1000.0 / min_ms;
+    try out.print("[BENCH] prefill_48v (c=1, L={d}, chunk={d}, fp16): min={d:.2} ms ({d:.1} tok/s)  p50={d:.2} ms ({d:.1} tok/s)  tok={d}\n", .{
+        prompt_len, chunk_size, min_ms, max_tok_s, p50_ms, tok_s, out_tok,
+    });
+    try out.flush();
+    if (tok_s < 1500.0) {
+        try out.print("FAIL prefill throughput {d:.1} tok/s < 1500.0 tok/s floor for L={d}\n", .{ tok_s, prompt_len });
+        return error.ThroughputBelowFloor;
+    }
+}
+
+fn testPrefillAttnTiled(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: Phase3Kernels,
+    mem_kind: hal.MemKind,
+    out: anytype,
+) !void {
+    const M: usize = 32;
+    const seq_pos_start: usize = 1100;
+    const nh = cfg.num_attention_heads;
+    const nkv = cfg.num_key_value_heads;
+    const D = cfg.head_dim;
+    const q_ch = nh * D;
+    const kv_ch = nkv * D;
+    const max_seq: usize = 1280;
+    const max_blocks: usize = (max_seq + PagerMod.BLOCK_SIZE - 1) / PagerMod.BLOCK_SIZE;
+
+    const seed: u64 = 0xB319_0001;
+    const q_raw = try allocator.alloc(u16, M * q_ch);
+    defer allocator.free(q_raw);
+    const k_raw = try allocator.alloc(u16, M * kv_ch);
+    defer allocator.free(k_raw);
+    const v_raw = try allocator.alloc(u16, M * kv_ch);
+    defer allocator.free(v_raw);
+    const gate_raw = try allocator.alloc(u16, M * q_ch);
+    defer allocator.free(gate_raw);
+    const rel_raw = try allocator.alloc(u16, M * nh * cfg.d_rel);
+    defer allocator.free(rel_raw);
+    const sinks = try allocator.alloc(f32, M * nh);
+    defer allocator.free(sinks);
+    const dyn_k = try allocator.alloc(f32, M * nkv * 4);
+    defer allocator.free(dyn_k);
+    const dyn_v = try allocator.alloc(f32, M * nkv * 4);
+    defer allocator.free(dyn_v);
+    const q_scale = try allocator.alloc(f32, q_ch);
+    defer allocator.free(q_scale);
+    const rel_scale = try allocator.alloc(f32, nh * cfg.d_rel);
+    defer allocator.free(rel_scale);
+    const rel_proj_t = try allocator.alloc(u16, cfg.rel_extent * cfg.d_rel);
+    defer allocator.free(rel_proj_t);
+    const k_conv_w = try allocator.alloc(f32, 4 * kv_ch);
+    defer allocator.free(k_conv_w);
+    const v_conv_w = try allocator.alloc(f32, 4 * kv_ch);
+    defer allocator.free(v_conv_w);
+    const k_state_init = try allocator.alloc(f32, 3 * kv_ch);
+    defer allocator.free(k_state_init);
+    const v_state_init = try allocator.alloc(f32, 3 * kv_ch);
+    defer allocator.free(v_state_init);
+    const hist_f16 = try allocator.alloc(u16, seq_pos_start * nkv * 2 * D);
+    defer allocator.free(hist_f16);
+
+    for (q_raw, 0..) |*d, i| d.* = layer0.detF16Bits(seed +% 1, i, 1.0 / 64.0);
+    for (k_raw, 0..) |*d, i| d.* = layer0.detF16Bits(seed +% 2, i, 1.0 / 64.0);
+    for (v_raw, 0..) |*d, i| d.* = layer0.detF16Bits(seed +% 3, i, 1.0 / 64.0);
+    for (gate_raw, 0..) |*d, i| d.* = layer0.detF16Bits(seed +% 4, i, 1.0 / 64.0);
+    for (rel_raw, 0..) |*d, i| d.* = layer0.detF16Bits(seed +% 5, i, 1.0 / 64.0);
+    for (sinks, 0..) |*d, i| d.* = layer0.detF32(seed +% 6, i, 1.0 / 64.0);
+    for (dyn_k, 0..) |*d, i| d.* = layer0.detF32(seed +% 7, i, 1.0 / 128.0);
+    for (dyn_v, 0..) |*d, i| d.* = layer0.detF32(seed +% 8, i, 1.0 / 128.0);
+    for (q_scale, 0..) |*d, i| d.* = 1.0 + layer0.detF32(seed +% 9, i, 1.0 / 512.0);
+    for (rel_scale, 0..) |*d, i| d.* = 1.0 + layer0.detF32(seed +% 10, i, 1.0 / 512.0);
+    for (rel_proj_t, 0..) |*d, i| d.* = layer0.detF16Bits(seed +% 11, i, 1.0 / 512.0);
+    for (k_conv_w, 0..) |*d, i| d.* = layer0.detF32(seed +% 12, i, 1.0 / 256.0);
+    for (v_conv_w, 0..) |*d, i| d.* = layer0.detF32(seed +% 13, i, 1.0 / 256.0);
+    for (k_state_init, 0..) |*d, i| d.* = layer0.detF32(seed +% 14, i, 1.0 / 128.0);
+    for (v_state_init, 0..) |*d, i| d.* = layer0.detF32(seed +% 15, i, 1.0 / 128.0);
+    for (hist_f16, 0..) |*d, i| d.* = layer0.detF16Bits(seed +% 16, i, 1.0 / 64.0);
+
+    const blk_tbl = try allocator.alloc(u32, max_blocks);
+    defer allocator.free(blk_tbl);
+    for (0..max_blocks) |b| blk_tbl[b] = @intCast((b * 29 + 7) % max_blocks);
+
+    var arena = try ArenaMod.VramArena.init(device, 0, 16 * 1024 * 1024, mem_kind);
+    defer arena.deinit(device);
+
+    const qs_s = try arena.allocUpload(device, std.mem.sliceAsBytes(q_scale), 64);
+    const rs_s = try arena.allocUpload(device, std.mem.sliceAsBytes(rel_scale), 64);
+    const rp_s = try arena.allocUpload(device, std.mem.sliceAsBytes(rel_proj_t), 64);
+    const kcw_s = try arena.allocUpload(device, std.mem.sliceAsBytes(k_conv_w), 64);
+    const vcw_s = try arena.allocUpload(device, std.mem.sliceAsBytes(v_conv_w), 64);
+    const bt_s = try arena.allocUpload(device, std.mem.sliceAsBytes(blk_tbl), 64);
+    const q_raw_s = try arena.allocUpload(device, std.mem.sliceAsBytes(q_raw), 64);
+    const k_raw_s = try arena.allocUpload(device, std.mem.sliceAsBytes(k_raw), 64);
+    const v_raw_s = try arena.allocUpload(device, std.mem.sliceAsBytes(v_raw), 64);
+    const gate_raw_s = try arena.allocUpload(device, std.mem.sliceAsBytes(gate_raw), 64);
+    const rel_raw_s = try arena.allocUpload(device, std.mem.sliceAsBytes(rel_raw), 64);
+    const sinks_s = try arena.allocUpload(device, std.mem.sliceAsBytes(sinks), 64);
+    const dyn_k_s = try arena.allocUpload(device, std.mem.sliceAsBytes(dyn_k), 64);
+    const dyn_v_s = try arena.allocUpload(device, std.mem.sliceAsBytes(dyn_v), 64);
+    const k_st_s = try arena.alloc(3 * kv_ch * @sizeOf(f32), 64);
+    const v_st_s = try arena.alloc(3 * kv_ch * @sizeOf(f32), 64);
+    const out_s = try arena.alloc(M * q_ch * @sizeOf(u16), 64);
+
+    const gpu_out = try allocator.alloc(u16, M * q_ch);
+    defer allocator.free(gpu_out);
+    const ref_out = try allocator.alloc(u16, M * q_ch);
+    defer allocator.free(ref_out);
+
+    const windows = [_]u32{ cfg.sliding_window_size, 0 };
+    const modes = [_]PagerMod.KvCacheMode{ .fp16, .int8_per32 };
+
+    for (windows) |win| {
+        const is_dyn: u32 = if (win == 0) 1 else 0;
+        for (modes) |mode| {
+            const mark_mode = arena.mark();
+            defer arena.reset(mark_mode);
+
+            const rec_bytes = PagerMod.headRecordBytes(mode, D);
+            const pool_bytes = max_blocks * PagerMod.BLOCK_SIZE * nkv * 2 * rec_bytes;
+            const pool_s = try arena.alloc(pool_bytes, 128);
+            const host_pool = try allocator.alloc(u8, pool_bytes);
+            defer allocator.free(host_pool);
+            @memset(host_pool, 0);
+
+            var tmp_k: [128]f64 = undefined;
+            var tmp_v: [128]f64 = undefined;
+            for (0..seq_pos_start) |p| {
+                const eff_p = if (win > 0) (p & (win - 1)) else p;
+                const pb = blk_tbl[eff_p / PagerMod.BLOCK_SIZE];
+                const sl = eff_p % PagerMod.BLOCK_SIZE;
+                for (0..nkv) |kv_h| {
+                    const k_slot = ((@as(usize, pb) * PagerMod.BLOCK_SIZE + sl) * nkv + kv_h) * 2;
+                    const src_k = hist_f16[((p * nkv + kv_h) * 2 + 0) * D ..][0..D];
+                    const src_v = hist_f16[((p * nkv + kv_h) * 2 + 1) * D ..][0..D];
+                    if (mode == .fp16) {
+                        @memcpy(std.mem.bytesAsSlice(u16, host_pool[k_slot * rec_bytes ..][0..rec_bytes]), src_k);
+                        @memcpy(std.mem.bytesAsSlice(u16, host_pool[(k_slot + 1) * rec_bytes ..][0..rec_bytes]), src_v);
+                    } else {
+                        for (0..D) |d| {
+                            tmp_k[d] = layer0.f16BitsToF64(src_k[d]);
+                            tmp_v[d] = layer0.f16BitsToF64(src_v[d]);
+                        }
+                        decode.quantizeHeadInt8Per32(&tmp_k, D, host_pool[k_slot * rec_bytes ..][0..rec_bytes]);
+                        decode.quantizeHeadInt8Per32(&tmp_v, D, host_pool[(k_slot + 1) * rec_bytes ..][0..rec_bytes]);
+                    }
+                }
+            }
+
+            try arena.copyIn(device, pool_s, host_pool);
+            try arena.copyIn(device, k_st_s, std.mem.sliceAsBytes(k_state_init));
+            try arena.copyIn(device, v_st_s, std.mem.sliceAsBytes(v_state_init));
+
+            const kp = abi.Hix2PrefillKvPrepArgs{
+                .k_raw_va = k_raw_s.va,
+                .v_raw_va = v_raw_s.va,
+                .k_state_va = k_st_s.va,
+                .v_state_va = v_st_s.va,
+                .k_w_va = kcw_s.va,
+                .v_w_va = vcw_s.va,
+                .dyn_k_va = dyn_k_s.va,
+                .dyn_v_va = dyn_v_s.va,
+                .kv_pool_va = pool_s.va,
+                .block_table_va = bt_s.va,
+                .m_tokens = M,
+                .num_kv_heads = nkv,
+                .head_dim = D,
+                .is_dynamic = is_dyn,
+                .seq_pos_start = seq_pos_start,
+                .window = win,
+                .kv_mode = @intFromEnum(mode),
+                .block_size = PagerMod.BLOCK_SIZE,
+                .qk_clip = cfg.qk_l2_clip_threshold,
+                .rms_eps = cfg.rms_norm_eps,
+            };
+            try device.submitKernel(q, k.kv_prep_paged, .{ nkv, M, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp), null);
+
+            const at = abi.Hix2PrefillAttnArgs{
+                .q_raw_va = q_raw_s.va,
+                .q_scale_va = qs_s.va,
+                .rel_raw_va = rel_raw_s.va,
+                .rel_scale_va = rs_s.va,
+                .rel_proj_t_va = rp_s.va,
+                .sinks_va = sinks_s.va,
+                .gate_raw_va = gate_raw_s.va,
+                .kv_pool_va = pool_s.va,
+                .block_table_va = bt_s.va,
+                .out_va = out_s.va,
+                .m_tokens = M,
+                .seq_pos_start = seq_pos_start,
+                .num_heads = nh,
+                .num_kv_heads = nkv,
+                .head_dim = D,
+                .d_rel = cfg.d_rel,
+                .rel_extent = cfg.rel_extent,
+                .window = win,
+                .kv_mode = @intFromEnum(mode),
+                .block_size = PagerMod.BLOCK_SIZE,
+                .qk_clip = cfg.qk_l2_clip_threshold,
+                .rel_clip = cfg.rel_l2_clip_threshold,
+                .log_alpha = cfg.log_scaling_alpha,
+                .log_n_floor = @floatFromInt(cfg.log_scaling_n_floor),
+                .out_stride = q_ch,
+                .pad = 0,
+            };
+            const ak = if (mode == .fp16) k.attn_tiled_fp16 else k.attn_tiled_i8;
+            try device.submitKernel(q, ak, .{ (M + 15) / 16, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at), sig);
+            try device.waitSignal(q, sig, 10_000_000_000);
+
+            try arena.copyOut(device, host_pool, pool_s);
+            try arena.copyOut(device, std.mem.sliceAsBytes(gpu_out), out_s);
+
+            try decode.evalRelAttnPagedF64(
+                allocator,
+                mode,
+                q_raw,
+                q_scale,
+                rel_raw,
+                rel_scale,
+                rel_proj_t,
+                sinks,
+                gate_raw,
+                blk_tbl,
+                host_pool,
+                PagerMod.BLOCK_SIZE,
+                M,
+                seq_pos_start,
+                nh,
+                nkv,
+                D,
+                cfg.d_rel,
+                cfg.rel_extent,
+                win,
+                cfg.qk_l2_clip_threshold,
+                cfg.rel_l2_clip_threshold,
+                cfg.log_scaling_alpha,
+                @floatFromInt(cfg.log_scaling_n_floor),
+                ref_out,
+            );
+
+            const got_f = try allocator.alloc(f32, M * q_ch);
+            defer allocator.free(got_f);
+            const ref_f = try allocator.alloc(f32, M * q_ch);
+            defer allocator.free(ref_f);
+            for (0..M * q_ch) |i| {
+                got_f[i] = @floatCast(layer0.f16BitsToF64(gpu_out[i]));
+                ref_f[i] = @floatCast(layer0.f16BitsToF64(ref_out[i]));
+            }
+            const st = layer0.compareF32(got_f, ref_f);
+            const tol: f64 = if (mode == .fp16) 5.0e-3 else 1.5e-2;
+            if (st.rel_l2 > tol or st.max_abs > 5.0e-2) {
+                try out.print("FAIL prefill_attn_tiled (win={d}, {s}): rel_l2={e:.3} max_abs={e:.3}\n", .{
+                    win, @tagName(mode), st.rel_l2, st.max_abs,
+                });
+                return error.VerificationFailed;
+            }
+            try out.print("[PASS] prefill_attn_tiled (M={d}, win={d}, {s}): rel_l2={e:.3} max_abs={e:.3}\n", .{
+                M, win, @tagName(mode), st.rel_l2, st.max_abs,
+            });
+            try out.flush();
+        }
+    }
+}
+
+pub fn runPhase3Suite(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: Phase3Kernels,
+    mem_kind: hal.MemKind,
+    out: anytype,
+    phase3_dump_acc: *std.ArrayList(u8),
+    torch_ref_path: ?[]const u8,
+    prefill_len: usize,
+    chunk_size: usize,
+) !void {
+    try testDenseGemm(allocator, device, q, sig, k, mem_kind, out);
+    try testHi2PrefillA8(allocator, device, q, sig, k, mem_kind, out);
+    try testPrefillAttnTiled(allocator, device, q, sig, k, mem_kind, out);
+
+    const max_len: usize = @max(16512, prefill_len + 128);
+    const max_blks: usize = (max_len + 15) / 16 + 4;
+    var model = try decode.MegaModel.init(allocator, device, mem_kind, .fp16, max_blks, max_len);
+    defer model.deinit();
+
+    var ws = try PrefillWorkspace.init(device, mem_kind, chunk_size, &model);
+    defer ws.deinit(device);
+
+    try testPrefillParityAndHandoff(&model, &ws, io, q, sig, k, out, phase3_dump_acc, torch_ref_path);
+    try benchPrefillThroughput(&model, &ws, q, sig, k, 1024, chunk_size, out);
+    try benchPrefillThroughput(&model, &ws, q, sig, k, 16384, chunk_size, out);
+    if (prefill_len != 1024 and prefill_len != 16384) {
+        try benchPrefillThroughput(&model, &ws, q, sig, k, prefill_len, chunk_size, out);
+    }
+}

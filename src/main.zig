@@ -11,6 +11,7 @@ const arena = @import("mem/arena.zig");
 const kv_conv_pager = @import("mem/kv_conv_pager.zig");
 const layer0 = @import("model/inkling2_layer0.zig");
 const decode = @import("model/inkling2_decode.zig");
+const prefill = @import("model/inkling2_prefill.zig");
 
 comptime {
     if (@sizeOf(abi.Hix2PingArgs) != 16) @compileError("Hix2PingArgs size mismatch");
@@ -455,6 +456,12 @@ pub fn main(init: std.process.Init) !void {
     var dump_phase2_path: ?[]const u8 = null;
     var compare_phase2_path: ?[]const u8 = null;
     var torch_phase2_ref_path: ?[]const u8 = null;
+    var run_phase3 = false;
+    var dump_phase3_path: ?[]const u8 = null;
+    var compare_phase3_path: ?[]const u8 = null;
+    var torch_phase3_ref_path: ?[]const u8 = null;
+    var prefill_len: usize = 16384;
+    var prefill_chunk: usize = 512;
 
     var arg_it = std.process.Args.iterate(init.minimal.args);
     _ = arg_it.next(); // argv[0]
@@ -504,6 +511,20 @@ pub fn main(init: std.process.Init) !void {
             compare_phase2_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--torch-phase2-ref")) {
             torch_phase2_ref_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--phase3")) {
+            run_phase3 = true;
+        } else if (std.mem.eql(u8, arg, "--dump-phase3")) {
+            dump_phase3_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--compare-phase3")) {
+            compare_phase3_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--torch-phase3-ref")) {
+            torch_phase3_ref_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--prefill-len")) {
+            const v = arg_it.next() orelse return error.InvalidArgs;
+            prefill_len = try std.fmt.parseInt(usize, v, 10);
+        } else if (std.mem.eql(u8, arg, "--prefill-chunk")) {
+            const v = arg_it.next() orelse return error.InvalidArgs;
+            prefill_chunk = try std.fmt.parseInt(usize, v, 10);
         } else {
             try out.print("Unknown argument: {s}\n", .{arg});
             return error.InvalidArgs;
@@ -726,7 +747,7 @@ pub fn main(init: std.process.Init) !void {
     // -----------------------------------------------------------------------
     // Tests 5 & 6: Phase 1B & Phase 2 Inkling-2-Mini 48-Visit Decode Megakernel
     // -----------------------------------------------------------------------
-    if (run_phase1b or run_phase2) {
+    if (run_phase1b or run_phase2 or run_phase3) {
         const glue_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_glue.hsaco", .{hsaco_dir});
         const glue_elf = try std.Io.Dir.cwd().readFileAlloc(io, glue_path, allocator, .limited(8 * 1024 * 1024));
         defer allocator.free(glue_elf);
@@ -823,6 +844,90 @@ pub fn main(init: std.process.Init) !void {
                 try out.print("[PASS] phase2 cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{cp2});
             }
         }
+
+        if (run_phase3) {
+            const dgemm_path = try std.fmt.bufPrint(&path_buf, "{s}/dense_gemm_rdna2.hsaco", .{hsaco_dir});
+            const dgemm_elf = try std.Io.Dir.cwd().readFileAlloc(io, dgemm_path, allocator, .limited(16 * 1024 * 1024));
+            defer allocator.free(dgemm_elf);
+            const dgemm_mod = try device.loadHsaco(0, dgemm_elf);
+
+            const pa8_path = try std.fmt.bufPrint(&path_buf, "{s}/hi2_prefill_a8_rdna2.hsaco", .{hsaco_dir});
+            const pa8_elf = try std.Io.Dir.cwd().readFileAlloc(io, pa8_path, allocator, .limited(16 * 1024 * 1024));
+            defer allocator.free(pa8_elf);
+            const pa8_mod = try device.loadHsaco(0, pa8_elf);
+
+            const pattn_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_prefill_attn.hsaco", .{hsaco_dir});
+            const pattn_elf = try std.Io.Dir.cwd().readFileAlloc(io, pattn_path, allocator, .limited(16 * 1024 * 1024));
+            defer allocator.free(pattn_elf);
+            const pattn_mod = try device.loadHsaco(0, pattn_elf);
+
+            const pglue_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_prefill_glue.hsaco", .{hsaco_dir});
+            const pglue_elf = try std.Io.Dir.cwd().readFileAlloc(io, pglue_path, allocator, .limited(16 * 1024 * 1024));
+            defer allocator.free(pglue_elf);
+            const pglue_mod = try device.loadHsaco(0, pglue_elf);
+
+            const mega_p3_path = try std.fmt.bufPrint(&path_buf, "{s}/decode_megakernel.hsaco", .{hsaco_dir});
+            const mega_p3_elf = try std.Io.Dir.cwd().readFileAlloc(io, mega_p3_path, allocator, .limited(16 * 1024 * 1024));
+            defer allocator.free(mega_p3_elf);
+            const mega_p3_mod = try device.loadHsaco(0, mega_p3_elf);
+
+            const p3_k = prefill.Phase3Kernels{
+                .dense_gemm_128x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_128x128"),
+                .dense_gemm_64x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_64x128"),
+                .moe_router_topk8_prefill = try device.getKernel(pa8_mod, "hix2_moe_router_topk8_prefill"),
+                .moe_sort_tiles_prefill = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
+                .moe_fwht_i8_prefill = try device.getKernel(pa8_mod, "hix2_moe_fwht_i8_prefill"),
+                .moe_prefill_a8_v8 = try device.getKernel(pa8_mod, "hix2_moe_prefill_a8_v8"),
+                .kv_prep_paged = try device.getKernel(pattn_mod, "hix2_prefill_kv_prep_paged"),
+                .kv_state_commit = try device.getKernel(pattn_mod, "hix2_prefill_kv_state_commit"),
+                .attn_tiled_fp16 = try device.getKernel(pattn_mod, "hix2_prefill_attn_tiled_fp16"),
+                .attn_tiled_i8 = try device.getKernel(pattn_mod, "hix2_prefill_attn_tiled_i8"),
+                .embed_norm = try device.getKernel(pglue_mod, "hix2_embed_norm_prefill"),
+                .attn_res = try device.getKernel(pglue_mod, "hix2_attn_res_prefill"),
+                .msg_gate_prep = try device.getKernel(pglue_mod, "hix2_msg_gate_prep_prefill"),
+                .msg_gate_mix_norm = try device.getKernel(pglue_mod, "hix2_msg_gate_mix_norm_prefill"),
+                .sconv_residual = try device.getKernel(pglue_mod, "hix2_sconv_residual_prefill"),
+                .sconv_state_commit_f16 = try device.getKernel(pglue_mod, "hix2_sconv_state_commit_f16"),
+                .moe_accum = try device.getKernel(pglue_mod, "hix2_moe_accum_prefill"),
+                .moe_state_commit = try device.getKernel(pglue_mod, "hix2_moe_state_commit"),
+                .capture_tap_bf16 = try device.getKernel(pglue_mod, "hix2_capture_tap_bf16"),
+                .copy_f32 = try device.getKernel(pglue_mod, "hix2_copy_f32"),
+                .final_norm_tap = try device.getKernel(pglue_mod, "hix2_final_norm_tap_prefill"),
+                .softcap_argmax = try device.getKernel(pglue_mod, "hix2_softcap_argmax_f32"),
+                .dense_gemv = p1b_k.dense_gemv,
+                .decode_megakernel = try device.getKernel(mega_p3_mod, "hix2_decode_megakernel"),
+            };
+
+            var phase3_dump_acc = std.ArrayList(u8).empty;
+            defer phase3_dump_acc.deinit(allocator);
+            try prefill.runPhase3Suite(
+                allocator,
+                io,
+                device,
+                q,
+                &sig,
+                p3_k,
+                mem_kind,
+                out,
+                &phase3_dump_acc,
+                torch_phase3_ref_path,
+                prefill_len,
+                prefill_chunk,
+            );
+
+            if (dump_phase3_path) |dp3| {
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dp3, .data = phase3_dump_acc.items });
+            }
+            if (compare_phase3_path) |cp3| {
+                const other = try std.Io.Dir.cwd().readFileAlloc(io, cp3, allocator, .limited(64 * 1024 * 1024));
+                defer allocator.free(other);
+                if (!std.mem.eql(u8, other, phase3_dump_acc.items)) {
+                    try out.print("FAIL phase3 cross-backend bit-exact check against {s}\n", .{cp3});
+                    return error.VerificationFailed;
+                }
+                try out.print("[PASS] phase3 cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{cp3});
+            }
+        }
     }
 
     const ev_after = readEvictedMs(io, allocator);
@@ -861,4 +966,5 @@ test {
     _ = kv_conv_pager;
     _ = layer0;
     _ = decode;
+    _ = prefill;
 }

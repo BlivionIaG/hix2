@@ -10,9 +10,9 @@ const HSA_PACKET_HEADER_SCACQUIRE_SHIFT: u4 = 9;
 const HSA_PACKET_HEADER_SCRELEASE_SHIFT: u4 = 11;
 const HSA_FENCE_SCOPE_SYSTEM: u16 = 2;
 
-const QUEUE_PACKETS: u32 = 4096;
+const QUEUE_PACKETS: u32 = 65536;
 const RING_BYTES: usize = @as(usize, QUEUE_PACKETS) * 64;
-const KERNARG_RING_BYTES: usize = 16 * 1024 * 1024;
+const KERNARG_RING_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_CWSR_SIZE: u32 = 0x17ef000;
 const DEFAULT_CTL_STACK_SIZE: u32 = 0x7000;
 
@@ -945,6 +945,33 @@ pub const KfdAql = struct {
         }
     }
 
+    fn waitRingSpace(q: *const QueueCtx) hal.Error!void {
+        const rptr_ptr: *const volatile u64 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0x80));
+        if (q.write_idx -% rptr_ptr.* < QUEUE_PACKETS - 2) return;
+
+        var ts0: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &ts0);
+        const t0_ns: i128 = @as(i128, ts0.sec) * 1_000_000_000 + ts0.nsec;
+        var last_poke_ns: i128 = t0_ns;
+        while (q.write_idx -% rptr_ptr.* >= QUEUE_PACKETS - 2) {
+            var ts1: linux.timespec = undefined;
+            _ = linux.clock_gettime(.MONOTONIC, &ts1);
+            const t1_ns: i128 = @as(i128, ts1.sec) * 1_000_000_000 + ts1.nsec;
+            if (t1_ns - t0_ns >= 60_000_000_000) {
+                std.debug.print("KFD ring-full timeout: wptr={d} rptr={d} cap={d}\n", .{
+                    q.write_idx, rptr_ptr.*, QUEUE_PACKETS,
+                });
+                return error.Timeout;
+            }
+            if (t1_ns - last_poke_ns >= 1_000_000 and q.write_idx > 0) {
+                asm volatile ("mfence" ::: .{ .memory = true });
+                q.doorbell_ptr.* = q.write_idx - 1;
+                last_poke_ns = t1_ns;
+            }
+            std.atomic.spinLoopHint();
+        }
+    }
+
     fn submitKernel(
         ctx: *anyopaque,
         q_handle: hal.QueueHandle,
@@ -994,10 +1021,7 @@ pub const KfdAql = struct {
             }
         }
 
-        const rptr_ptr: *const volatile u64 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0x80));
-        while (q.write_idx -% rptr_ptr.* >= QUEUE_PACKETS) {
-            std.atomic.spinLoopHint();
-        }
+        try waitRingSpace(q);
 
         const idx = q.write_idx;
         q.write_idx += 1;
@@ -1049,10 +1073,7 @@ pub const KfdAql = struct {
         if (q_handle.idx >= self.queues.items.len) return error.InvalidGpu;
         const q = &(self.queues.items[q_handle.idx] orelse return error.InvalidGpu);
 
-        const rptr_ptr: *const volatile u64 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0x80));
-        while (q.write_idx -% rptr_ptr.* >= QUEUE_PACKETS) {
-            std.atomic.spinLoopHint();
-        }
+        try waitRingSpace(q);
 
         const idx = q.write_idx;
         q.write_idx += 1;

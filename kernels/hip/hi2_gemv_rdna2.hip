@@ -194,6 +194,9 @@ void hix2_hi2_gemv_f16(
     const uint32_t bx = static_cast<uint32_t>(blockIdx.x);
     const uint32_t tiles3 = (c3 + 63u) / 64u;
     const uint32_t tiles4 = (c4 + 63u) / 64u;
+    const uint32_t c3_p = (c3 + 3u) & ~3u;
+    const uint32_t c4_p = (c4 + 3u) & ~3u;
+    const uint32_t c2_p = (c2 + 3u) & ~3u;
 
     const uint4* __restrict__ x_v4 = reinterpret_cast<const uint4*>(
         x_rot + static_cast<uint64_t>(m_base) * k_pad);
@@ -215,9 +218,9 @@ void hix2_hi2_gemv_f16(
         if (n_m == 1u) {
             if (sym) {
                 for (uint32_t g = 0u; g < ng; ++g) {
-                    const uint32_t w0 = __builtin_nontemporal_load(w_i3 + static_cast<uint64_t>(g * 3u + 0u) * c3 + r);
-                    const uint32_t w1 = __builtin_nontemporal_load(w_i3 + static_cast<uint64_t>(g * 3u + 1u) * c3 + r);
-                    const uint32_t s32 = __builtin_nontemporal_load(w_i3 + static_cast<uint64_t>(g * 3u + 2u) * c3 + r);
+                    const uint32_t w0 = __builtin_nontemporal_load(w_i3 + static_cast<uint64_t>(g * 3u + 0u) * c3_p + r);
+                    const uint32_t w1 = __builtin_nontemporal_load(w_i3 + static_cast<uint64_t>(g * 3u + 1u) * c3_p + r);
+                    const uint32_t s32 = __builtin_nontemporal_load(w_i3 + static_cast<uint64_t>(g * 3u + 2u) * c3_p + r);
                     const uint4 xa = x_v4[g * 4u + 0u];
                     const uint4 xb = x_v4[g * 4u + 1u];
                     const uint4 xc = x_v4[g * 4u + 2u];
@@ -227,9 +230,9 @@ void hix2_hi2_gemv_f16(
                 }
             } else {
                 for (uint32_t g = 0u; g < ng; ++g) {
-                    const uint32_t w0 = __builtin_nontemporal_load(w_i3 + static_cast<uint64_t>(g * 3u + 0u) * c3 + r);
-                    const uint32_t w1 = __builtin_nontemporal_load(w_i3 + static_cast<uint64_t>(g * 3u + 1u) * c3 + r);
-                    const uint32_t s32 = __builtin_nontemporal_load(w_i3 + static_cast<uint64_t>(g * 3u + 2u) * c3 + r);
+                    const uint32_t w0 = __builtin_nontemporal_load(w_i3 + static_cast<uint64_t>(g * 3u + 0u) * c3_p + r);
+                    const uint32_t w1 = __builtin_nontemporal_load(w_i3 + static_cast<uint64_t>(g * 3u + 1u) * c3_p + r);
+                    const uint32_t s32 = __builtin_nontemporal_load(w_i3 + static_cast<uint64_t>(g * 3u + 2u) * c3_p + r);
                     const uint4 xa = x_v4[g * 4u + 0u];
                     const uint4 xb = x_v4[g * 4u + 1u];
                     const uint4 xc = x_v4[g * 4u + 2u];
@@ -240,9 +243,9 @@ void hix2_hi2_gemv_f16(
             }
         } else {
             for (uint32_t g = 0u; g < ng; ++g) {
-                const uint32_t w0 = __builtin_nontemporal_load(w_i3 + static_cast<uint64_t>(g * 3u + 0u) * c3 + r);
-                const uint32_t w1 = __builtin_nontemporal_load(w_i3 + static_cast<uint64_t>(g * 3u + 1u) * c3 + r);
-                const uint32_t s32 = __builtin_nontemporal_load(w_i3 + static_cast<uint64_t>(g * 3u + 2u) * c3 + r);
+                const uint32_t w0 = __builtin_nontemporal_load(w_i3 + static_cast<uint64_t>(g * 3u + 0u) * c3_p + r);
+                const uint32_t w1 = __builtin_nontemporal_load(w_i3 + static_cast<uint64_t>(g * 3u + 1u) * c3_p + r);
+                const uint32_t s32 = __builtin_nontemporal_load(w_i3 + static_cast<uint64_t>(g * 3u + 2u) * c3_p + r);
                 uint32_t d[8];
                 decode8_i3(w0, s32, sym, cb3_pos_lo, cb3_pos_hi, cb3_neg_lo, cb3_neg_hi, d);
                 acc0 = dot8_decoded(d, x_v4[0u * v4_stride + g * 4u + 0u], x_v4[0u * v4_stride + g * 4u + 1u], acc0);
@@ -274,7 +277,7 @@ void hix2_hi2_gemv_f16(
         const uint32_t nw = k_pad / 8u;
         if (n_m == 1u) {
             for (uint32_t wi = 0u; wi < nw; ++wi) {
-                const uint32_t w = __builtin_nontemporal_load(w_i4 + static_cast<uint64_t>(wi) * c4 + r);
+                const uint32_t w = __builtin_nontemporal_load(w_i4 + static_cast<uint64_t>(wi) * c4_p + r);
                 const uint4 x0 = x_v4[wi];
                 acc0 = __builtin_amdgcn_fdot2(as_v2h(lds.i4[w & 0xFFu]), as_v2h(x0.x), acc0, false);
                 acc0 = __builtin_amdgcn_fdot2(as_v2h(lds.i4[(w >> 8) & 0xFFu]), as_v2h(x0.y), acc0, false);
@@ -283,7 +286,7 @@ void hix2_hi2_gemv_f16(
             }
         } else {
             for (uint32_t wi = 0u; wi < nw; ++wi) {
-                const uint32_t w = __builtin_nontemporal_load(w_i4 + static_cast<uint64_t>(wi) * c4 + r);
+                const uint32_t w = __builtin_nontemporal_load(w_i4 + static_cast<uint64_t>(wi) * c4_p + r);
                 const v2h d0 = as_v2h(lds.i4[w & 0xFFu]);
                 const v2h d1 = as_v2h(lds.i4[(w >> 8) & 0xFFu]);
                 const v2h d2 = as_v2h(lds.i4[(w >> 16) & 0xFFu]);
@@ -335,7 +338,7 @@ void hix2_hi2_gemv_f16(
         const uint32_t nw = k_pad / 16u;
         if (n_m == 1u) {
             for (uint32_t wi = 0u; wi < nw; ++wi) {
-                const uint32_t w = __builtin_nontemporal_load(w_i2 + static_cast<uint64_t>(wi) * c2 + r);
+                const uint32_t w = __builtin_nontemporal_load(w_i2 + static_cast<uint64_t>(wi) * c2_p + r);
                 const uint4 x0_lo = x_v4[wi * 2u + 0u];
                 const uint4 x0_hi = x_v4[wi * 2u + 1u];
                 const uint2 d0 = lds.i2[w & 0xFFu];
@@ -353,7 +356,7 @@ void hix2_hi2_gemv_f16(
             }
         } else {
             for (uint32_t wi = 0u; wi < nw; ++wi) {
-                const uint32_t w = __builtin_nontemporal_load(w_i2 + static_cast<uint64_t>(wi) * c2 + r);
+                const uint32_t w = __builtin_nontemporal_load(w_i2 + static_cast<uint64_t>(wi) * c2_p + r);
                 const uint2 d0 = lds.i2[w & 0xFFu];
                 const uint2 d1 = lds.i2[(w >> 8) & 0xFFu];
                 const uint2 d2 = lds.i2[(w >> 16) & 0xFFu];

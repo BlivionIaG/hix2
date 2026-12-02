@@ -299,13 +299,19 @@ struct Hix2Hi2ExpertDesc {
     uint64_t inv_col_scale_va;
     uint64_t cb2_va;
     uint64_t cb4_va;
+    uint64_t w_i3_i8_va;
+    uint64_t w_i4_i8_va;
+    uint64_t w_i2_i8_va;
+    uint64_t row_scale_i8_va;
     uint32_t cb3_pack[4];
+    uint32_t cb2_i8;
+    uint32_t cb3_i8[2];
+    uint32_t cb4_i8[4];
     uint32_t r_total;
     uint32_t c3;
     uint32_t c4;
     uint32_t c2;
     uint32_t k_pad;
-    uint32_t pad;
 };
 
 struct Hix2LayerDesc {
@@ -461,6 +467,258 @@ struct Hix2MegaState {
 
 struct Hix2MegaLaunchArgs {
     uint64_t state_va;
+};
+
+/* ---------- Phase 3: High-Throughput Prefill Kernels (Step 4-7) ---------- */
+
+#define HIX2_PREFILL_MAX_GEMM_SEG 6u
+
+struct Hix2DenseGemmSeg {
+    uint64_t x_va;
+    uint64_t w_va;
+    uint64_t out_va;
+    uint32_t g_begin;
+    uint32_t g_end;
+    uint32_t n_rows;
+    uint32_t ldx;
+    uint32_t ldo;
+    uint32_t out_f32;
+};
+
+struct Hix2DenseGemmArgs {
+    struct Hix2DenseGemmSeg seg[HIX2_PREFILL_MAX_GEMM_SEG];
+    uint32_t m_tokens;
+    uint32_t k_cols;
+    uint32_t n_seg;
+    uint32_t pad;
+};
+
+struct Hix2RouterPrefillArgs {
+    uint64_t x_va;
+    uint64_t w_router_va;
+    uint64_t bias_va;
+    uint64_t out_ids_va;
+    uint64_t out_weights_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t num_experts;
+    uint32_t top_k;
+    float route_scale;
+    uint32_t pad;
+};
+
+struct Hix2MoeCtaInfo {
+    int32_t eid;
+    int32_t start;
+    int32_t count;
+    int32_t pad;
+};
+
+struct Hix2MoeSortTilesArgs {
+    uint64_t router_ids_va;
+    uint64_t sorted_ids_va;
+    uint64_t cta_info_va;
+    uint64_t num_ctas_va;
+    uint32_t m_tokens;
+    uint32_t top_k;
+    uint32_t expert_mod;
+    uint32_t tile_bm;
+};
+
+struct Hix2MoeFwhtI8Args {
+    uint64_t x_va;
+    uint64_t experts_desc_va;
+    uint64_t router_ids_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint32_t pairs;
+    uint32_t x_src_div;
+    uint32_t expert_mod;
+    uint32_t k_len;
+    uint32_t k_pad;
+    uint32_t use_swiglu;
+    float gate_cap;
+    float up_cap;
+};
+
+struct Hix2MoePrefillA8Args {
+    uint64_t x_i8_va;
+    uint64_t x_sc_va;
+    uint64_t sorted_ids_va;
+    uint64_t cta_info_va;
+    uint64_t num_ctas_va;
+    uint64_t experts_desc_va;
+    uint64_t out_f16_va;
+    uint32_t pairs;
+    uint32_t x_src_div;
+    uint32_t out_stride;
+    uint32_t expert_mod;
+};
+
+struct Hix2PrefillKvPrepArgs {
+    uint64_t k_raw_va;
+    uint64_t v_raw_va;
+    uint64_t k_state_va;
+    uint64_t v_state_va;
+    uint64_t k_w_va;
+    uint64_t v_w_va;
+    uint64_t dyn_k_va;
+    uint64_t dyn_v_va;
+    uint64_t kv_pool_va;
+    uint64_t block_table_va;
+    uint32_t m_tokens;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t is_dynamic;
+    uint32_t seq_pos_start;
+    uint32_t window;
+    uint32_t kv_mode;
+    uint32_t block_size;
+    float qk_clip;
+    float rms_eps;
+};
+
+struct Hix2PrefillKvStateCommitArgs {
+    uint64_t k_raw_va;
+    uint64_t v_raw_va;
+    uint64_t k_state_va;
+    uint64_t v_state_va;
+    uint32_t m_tokens;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t pad;
+};
+
+struct Hix2PrefillAttnArgs {
+    uint64_t q_raw_va;
+    uint64_t q_scale_va;
+    uint64_t rel_raw_va;
+    uint64_t rel_scale_va;
+    uint64_t rel_proj_t_va;
+    uint64_t sinks_va;
+    uint64_t gate_raw_va;
+    uint64_t kv_pool_va;
+    uint64_t block_table_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t seq_pos_start;
+    uint32_t num_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t d_rel;
+    uint32_t rel_extent;
+    uint32_t window;
+    uint32_t kv_mode;
+    uint32_t block_size;
+    float qk_clip;
+    float rel_clip;
+    float log_alpha;
+    float log_n_floor;
+    uint32_t out_stride;
+    uint32_t pad;
+};
+
+struct Hix2PrefillEmbedArgs {
+    uint64_t tokens_va;
+    uint64_t embed_table_va;
+    uint64_t embed_norm_w_va;
+    uint64_t out_hidden_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    float rms_eps;
+    uint32_t pad;
+};
+
+struct Hix2PrefillAttnResArgs {
+    uint64_t block_states_va;
+    uint64_t partial_va;
+    uint64_t query_va;
+    uint64_t norm_w_va;
+    uint64_t out_f32_va;
+    uint64_t out_f16_va;
+    uint32_t m_tokens;
+    uint32_t n_blocks;
+    uint32_t num_queries;
+    uint32_t hidden_size;
+    uint32_t block_stride_elems;
+    uint32_t tok_stride_elems;
+    float eps;
+    uint32_t pad;
+};
+
+struct Hix2PrefillMsgPrepArgs {
+    uint64_t ar_qkv_va;
+    uint64_t messages_va;
+    uint64_t out_cat_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t num_streams;
+    uint32_t is_sliding;
+    float rms_eps;
+    uint32_t pad;
+};
+
+struct Hix2PrefillMsgMixArgs {
+    uint64_t ar_qkv_va;
+    uint64_t messages_va;
+    uint64_t g_low_va;
+    uint64_t w_forget_va;
+    uint64_t w_msg_va;
+    uint64_t norm_w_va;
+    uint64_t out_f16_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t gate_rank;
+    uint32_t num_streams;
+    uint32_t is_sliding;
+    float rms_eps;
+};
+
+struct Hix2PrefillSconvResArgs {
+    uint64_t o_out_va;
+    uint64_t attn_state_va;
+    uint64_t conv_w_va;
+    uint64_t post_attn_va;
+    uint64_t hidden_va;
+    uint64_t residual_va;
+    uint64_t block_states_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t seq_pos_start;
+    uint32_t is_boundary;
+    uint32_t n_blocks;
+    uint32_t block_stride_elems;
+};
+
+struct Hix2PrefillMoeAccumArgs {
+    uint64_t expert_outs_va;
+    uint64_t router_wts_va;
+    uint64_t mlp_state_va;
+    uint64_t conv_w_va;
+    uint64_t residual_va;
+    uint64_t hidden_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t top_k;
+    uint32_t seq_pos_start;
+};
+
+struct Hix2PrefillFinalNormArgs {
+    uint64_t in_f32_va;
+    uint64_t norm_w_va;
+    uint64_t out_f16_va;
+    uint64_t tap_bf16_va;
+    uint32_t hidden_size;
+    uint32_t write_tap;
+    float rms_eps;
+    uint32_t pad;
+};
+
+struct Hix2SoftcapArgmaxArgs {
+    uint64_t logits_va;
+    uint64_t out_tok_va;
+    uint32_t vocab_size;
+    float softcap;
 };
 
 #ifdef __cplusplus

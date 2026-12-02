@@ -188,6 +188,41 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_decode_megakernel", .max_vgprs = "64", .require_insns = &.{ "v_dot2c_f32_f16|v_dot2_f32_f16", "v_dot4c_i32_i8|v_dot4_i32_i8", "v_perm_b32", "global_atomic_add|flat_atomic_add" } },
     });
 
+    // Phase 3 Prefill Modules
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/dense_gemm_rdna2.hip", "dense_gemm_rdna2", isa_audit_step, &.{
+        .{ .name = "hix2_dense_gemm_128x128", .max_vgprs = "256", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"} },
+        .{ .name = "hix2_dense_gemm_64x128", .max_vgprs = "256", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"} },
+    });
+
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/hi2_prefill_a8_rdna2.hip", "hi2_prefill_a8_rdna2", isa_audit_step, &.{
+        .{ .name = "hix2_moe_router_topk8_prefill", .max_vgprs = "48" },
+        .{ .name = "hix2_moe_sort_tiles_prefill", .max_vgprs = "48" },
+        .{ .name = "hix2_moe_fwht_i8_prefill", .max_vgprs = "64" },
+        .{ .name = "hix2_moe_prefill_a8_v8", .max_vgprs = "256", .require_insns = &.{ "v_dot4c_i32_i8|v_dot4_i32_i8", "v_perm_b32" } },
+    });
+
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/inkling2_prefill_attn.hip", "inkling2_prefill_attn", isa_audit_step, &.{
+        .{ .name = "hix2_prefill_kv_prep_paged", .max_vgprs = "64" },
+        .{ .name = "hix2_prefill_kv_state_commit", .max_vgprs = "32" },
+        .{ .name = "hix2_prefill_attn_tiled_fp16", .max_vgprs = "256", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"} },
+        .{ .name = "hix2_prefill_attn_tiled_i8", .max_vgprs = "256", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"} },
+    });
+
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/inkling2_prefill_glue.hip", "inkling2_prefill_glue", isa_audit_step, &.{
+        .{ .name = "hix2_embed_norm_prefill", .max_vgprs = "32" },
+        .{ .name = "hix2_attn_res_prefill", .max_vgprs = "64" },
+        .{ .name = "hix2_msg_gate_prep_prefill", .max_vgprs = "32" },
+        .{ .name = "hix2_msg_gate_mix_norm_prefill", .max_vgprs = "48" },
+        .{ .name = "hix2_sconv_residual_prefill", .max_vgprs = "48" },
+        .{ .name = "hix2_sconv_state_commit_f16", .max_vgprs = "32" },
+        .{ .name = "hix2_moe_accum_prefill", .max_vgprs = "48" },
+        .{ .name = "hix2_moe_state_commit", .max_vgprs = "32" },
+        .{ .name = "hix2_capture_tap_bf16", .max_vgprs = "16" },
+        .{ .name = "hix2_copy_f32", .max_vgprs = "16" },
+        .{ .name = "hix2_final_norm_tap_prefill", .max_vgprs = "32" },
+        .{ .name = "hix2_softcap_argmax_f32", .max_vgprs = "32" },
+    });
+
     // -----------------------------------------------------------------------
     // 3. Shared C ABI module & Zig host executable (zero ROCm libs linked)
     // -----------------------------------------------------------------------
