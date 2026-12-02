@@ -43,7 +43,24 @@ Verified on `par1-cs25` (`192.168.1.84`), Linux `7.1.7-100.p2p_post7.fc43.x86_64
     - `fwht128_dpp` (`8192` elems, `col_off=384`): `max_abs_err_vs_f64=0.000e0 (fp16_ulp_diff_elems=0/8192)`
     - `cross-backend bit-exact parity: 0 differing bytes`
     - `kfd_evicted_ms_delta=0 ms`
-- **GFX10 / Linux `7.1.7` KFD Bring-up Note:** On Navi21 (`gfx1030`), direct `/dev/kfd` AQL bring-up uses `KFD_IOC_ALLOC_MEM_FLAGS_MMIO_REMAP` (HDP coherency page), `AMDKFD_IOC_SVM` CWSR registration (`PREFETCH_LOC = gpu_id`), and an idempotent 1 ms doorbell re-ring in `waitSignal` when `rptr < write_idx` to absorb async `MAP_QUEUES` / GFXOFF wakeup latency (zero overhead on the fast path).
+- **GFX10 / Linux `7.1.7` KFD Bring-up Note:** On Navi21 (`gfx1030`), direct `/dev/kfd` AQL bring-up uses an immediate 4 KiB faulted-page `AMDKFD_IOC_SVM` prefetch (`PREFETCH_LOC = gpu_id`) right after `IOC_ACQUIRE_VM` to wake `S: 0Mhz *` GFXOFF synchronously before memory-policy/BO mappings (zero sleeps, zero queue bounces), plus `KFD_IOC_ALLOC_MEM_FLAGS_MMIO_REMAP` (HDP coherency page), `AMDKFD_IOC_SVM` CWSR registration (`PREFETCH_LOC = gpu_id`), and an idempotent 1 ms doorbell re-ring in `waitSignal`.
+
+## Phase 1A Status — Verified on `par1-cs25` (Radeon PRO V620, `gfx1030`)
+
+Verified on `par1-cs25` (`192.168.1.84`), V620 GPU 1 (`gpu_id=5110`, `/dev/dri/renderD129`), cold-started directly from `S: 0Mhz *` GFXOFF (and cross-verified cold on GPUs 2 and 3):
+
+- **Offline `.hsaco` ISA audit (`kernels/check_isa.py`):**
+  - `hix2_fwht128_scale_f16` (`kernels/hip/fwht128_dpp.hip`): `wave=32 vgpr=15/48 sgpr=14 lds=0B scratch=0B` (fuses `inv_col_scale` + TP `act_offset`/`k_local` zero-padding + Knuth signs + zero-LDS Wave32 FWHT-128)
+  - `hix2_hi2_gemv_f16` (`kernels/hip/hi2_gemv_rdna2.hip`): `wave=32 vgpr=60/64 sgpr=58 lds=2048B scratch=0B` (verified `v_perm_b32` INT3 decode, `v_dot2c_f32_f16` FP32 accumulation, `global_load_* slc` streaming)
+- **Zero-copy HI2 v4.1 `.safetensors` & repacker:**
+  - `zig build test`: all host unit tests pass (`elf_hsaco`, `safetensors`, `hi2_repack`, `.hix2pack` round-trip, TP `slice_stack` & FP64 oracle).
+  - Live shard verification on `Hy4-flash-HI2-v4.1-3.5bpw/model-00010-of-00025.safetensors`: `tensors=32 hi2v4_tensors=32 sample=model.layers.1.mlp.experts.down.hi2v4_codes (i32[140038320])`.
+- **Live GPU HI2 v4.1 GEMV parity & cross-backend check (`200` iters, vs FP64 CPU oracle):**
+  - `gate_up_m1` (`M=1, R=2304 [i3=1317,i4=658,i2=329], K=2304`): `max_abs_err=9.766e-4`, `rel_l2=4.333e-4` (`KfdAql`: `min=52.54 us p50=54.42 us p99=58.46 us eff_bw=38.49 GB/s` incl. per-dispatch host sync; `HipThin`: `min=52.37 us p50=53.21 us`)
+  - `gate_up_m8` (`M=8, R=2304, K=2304`): `max_abs_err=9.766e-4`, `rel_l2=3.366e-4`
+  - `down_tp2_r1` (`M=1, R=2304, k_loc=576, col_off=512, act_off=64, k_pad=640`): `max_abs_err=4.883e-4`, `rel_l2=3.691e-4`
+  - `down_tp4_r3` (`M=1, R=2304, k_loc=288, col_off=768, act_off=96, k_pad=384`): `max_abs_err=2.441e-4`, `rel_l2=2.665e-4`
+  - **Cross-backend bit-exact parity (`KfdAql` vs `HipThin`):** `0 differing bytes` (`fwht` and `hi2`), `zero_rocm_maps=true`, `kfd_evicted_ms_delta=0 ms`.
 
 ## Build & Run
 
@@ -53,8 +70,11 @@ zig build test
 zig build -Doptimize=ReleaseFast
 
 # Primary zero-ROCm /dev/kfd HAL (V620 GPU 1 on par1-cs25; GPU 0 reserved)
-./zig-out/bin/hix2-smoke --backend kfd --gpu 1 --iters 1000 --dump-out zig-out/kfd_fwht.bin
+./zig-out/bin/hix2-smoke --backend kfd --gpu 1 --iters 200 \
+  --safetensors /home/chenco_adm/models/Hy4-flash-HI2-v4.1-3.5bpw/model-00010-of-00025.safetensors \
+  --dump-out zig-out/kfd_fwht.bin --dump-hi2 zig-out/kfd_hi2.bin
 
 # Optional libamdhip64.so parity check on identical .hsaco binaries
-HIP_VISIBLE_DEVICES=1 ./zig-out/bin/hix2-smoke --backend hip --gpu 0 --allow-gpu0 --iters 200 --compare zig-out/kfd_fwht.bin
+HIP_VISIBLE_DEVICES=1 ./zig-out/bin/hix2-smoke --backend hip --gpu 0 --allow-gpu0 --iters 200 \
+  --compare zig-out/kfd_fwht.bin --compare-hi2 zig-out/kfd_hi2.bin
 ```

@@ -5,10 +5,14 @@ const hal = @import("hal/hal.zig");
 const kfd_aql = @import("hal/kfd_aql.zig");
 const hip_thin = @import("hal/hip_thin.zig");
 const elf_hsaco = @import("hal/elf_hsaco.zig");
+const safetensors = @import("loader/safetensors.zig");
+const hi2 = @import("loader/hi2_repack.zig");
 
 comptime {
     if (@sizeOf(abi.Hix2PingArgs) != 16) @compileError("Hix2PingArgs size mismatch");
     if (@sizeOf(abi.Hix2Fwht128Args) != 32) @compileError("Hix2Fwht128Args size mismatch");
+    if (@sizeOf(abi.Hix2FwhtScaleArgs) != 48) @compileError("Hix2FwhtScaleArgs size mismatch");
+    if (@sizeOf(abi.Hix2GemvArgs) != 112) @compileError("Hix2GemvArgs size mismatch");
 }
 
 fn pwSign(seed: u32, idx: u32) f64 {
@@ -84,6 +88,341 @@ fn readEvictedMs(io: std.Io, allocator: std.mem.Allocator) u64 {
     return total;
 }
 
+const SynthRaw = struct {
+    allocator: std.mem.Allocator,
+    codes: []u32,
+    code_off: []u32,
+    row_scale: []u16,
+    row_nbits: []u8,
+    col_scale: ?[]u16,
+    cb2: [4]u16,
+    cb3: [8]u16,
+    cb4: [16]u16,
+    r_total: u32,
+    k_pad: u32,
+
+    fn asRaw(self: *const SynthRaw) hi2.RawHi2Tensor {
+        return .{
+            .r_total = self.r_total,
+            .k_pad = self.k_pad,
+            .codes = self.codes,
+            .code_off = self.code_off,
+            .row_scale = self.row_scale,
+            .row_nbits = self.row_nbits,
+            .col_scale = self.col_scale,
+            .cb2 = self.cb2,
+            .cb3 = self.cb3,
+            .cb4 = self.cb4,
+        };
+    }
+
+    fn deinit(self: *SynthRaw) void {
+        self.allocator.free(self.codes);
+        self.allocator.free(self.code_off);
+        self.allocator.free(self.row_scale);
+        self.allocator.free(self.row_nbits);
+        if (self.col_scale) |cs| self.allocator.free(cs);
+    }
+};
+
+fn buildSynthHi2Tensor(
+    allocator: std.mem.Allocator,
+    r_total: u32,
+    k_pad: u32,
+    with_col_scale: bool,
+    seed_mix: u32,
+) !SynthRaw {
+    const code_off = try allocator.alloc(u32, r_total + 1);
+    errdefer allocator.free(code_off);
+    const row_scale = try allocator.alloc(u16, r_total);
+    errdefer allocator.free(row_scale);
+    const row_nbits = try allocator.alloc(u8, r_total);
+    errdefer allocator.free(row_nbits);
+
+    var codes_list = std.ArrayList(u32).empty;
+    errdefer codes_list.deinit(allocator);
+
+    const row_codes = try allocator.alloc(u8, k_pad);
+    defer allocator.free(row_codes);
+
+    var cur_off: u32 = 0;
+    for (0..r_total) |r| {
+        code_off[r] = cur_off;
+        // Mixed-width distribution (~57% INT3, ~29% INT4, ~14% INT2)
+        const bucket = (r + seed_mix) % 7;
+        const nb: u8 = if (bucket < 4) 3 else if (bucket < 6) 4 else 2;
+        row_nbits[r] = nb;
+
+        const sign_mult: f64 = if ((r % 5) == 0) -1.0 else 1.0;
+        const rs_f: f64 = (0.015 + 0.004 * @as(f64, @floatFromInt(r % 7))) * sign_mult;
+        row_scale[r] = @bitCast(@as(f16, @floatCast(rs_f)));
+
+        const mod: u32 = @as(u32, 1) << @intCast(nb);
+        for (0..k_pad) |c| {
+            const mix = ((@as(u32, @intCast(r)) *% 2654435761 +% @as(u32, @intCast(c)) *% 2246822519 +% seed_mix) >> 24);
+            row_codes[c] = @intCast(mix % mod);
+        }
+
+        const nw = try hi2.rowWordsV4(k_pad, nb);
+        const ws = try allocator.alloc(u32, nw);
+        defer allocator.free(ws);
+        try hi2.packCodesV4(row_codes, nb, ws);
+        try codes_list.appendSlice(allocator, ws);
+        cur_off += nw;
+    }
+    code_off[r_total] = cur_off;
+
+    var col_scale: ?[]u16 = null;
+    if (with_col_scale) {
+        const cs = try allocator.alloc(u16, k_pad);
+        for (cs, 0..) |*dst, c| {
+            const v: f64 = 0.85 + 0.05 * @as(f64, @floatFromInt((c + seed_mix) % 8));
+            dst.* = @bitCast(@as(f16, @floatCast(v)));
+        }
+        col_scale = cs;
+    }
+
+    // Asymmetric QAD-perturbed codebooks around Gauss-LM defaults
+    var cb2: [4]u16 = undefined;
+    for (hi2.GAUSS_LM_2, 0..) |bits, i| {
+        const base: f64 = @floatCast(@as(f16, @bitCast(bits)));
+        const delta: f64 = 0.03 * @as(f64, @floatFromInt(@as(isize, @intCast(i)) - 1));
+        cb2[i] = @bitCast(@as(f16, @floatCast(base + delta)));
+    }
+    var cb3: [8]u16 = undefined;
+    for (hi2.GAUSS_LM_3, 0..) |bits, i| {
+        const base: f64 = @floatCast(@as(f16, @bitCast(bits)));
+        const delta: f64 = 0.015 * @as(f64, @floatFromInt(@as(isize, @intCast(i % 5)) - 2));
+        cb3[i] = @bitCast(@as(f16, @floatCast(base + delta)));
+    }
+    var cb4: [16]u16 = undefined;
+    for (hi2.GAUSS_LM_4, 0..) |bits, i| {
+        const base: f64 = @floatCast(@as(f16, @bitCast(bits)));
+        const delta: f64 = 0.01 * @as(f64, @floatFromInt(@as(isize, @intCast(i % 7)) - 3));
+        cb4[i] = @bitCast(@as(f16, @floatCast(base + delta)));
+    }
+
+    return .{
+        .allocator = allocator,
+        .codes = try codes_list.toOwnedSlice(allocator),
+        .code_off = code_off,
+        .row_scale = row_scale,
+        .row_nbits = row_nbits,
+        .col_scale = col_scale,
+        .cb2 = cb2,
+        .cb3 = cb3,
+        .cb4 = cb4,
+        .r_total = r_total,
+        .k_pad = k_pad,
+    };
+}
+
+fn uploadSlice(device: hal.DeviceHAL, kind: hal.MemKind, bytes: []const u8) !hal.GpuBuf {
+    const alloc_bytes = @max(bytes.len, 4096);
+    const buf = try device.allocMem(0, alloc_bytes, kind);
+    errdefer device.freeMem(buf);
+    if (bytes.len > 0) try device.copyH2D(buf, 0, bytes);
+    return buf;
+}
+
+const FwhtScaleKernelArgs = extern struct {
+    x_va: u64,
+    inv_col_scale_va: u64,
+    y_va: u64,
+    m_tokens: u32,
+    k_local: u32,
+    k_pad: u32,
+    act_offset: u32,
+    col_off: u32,
+    seed: u32,
+};
+
+const Hi2GemvKernelArgs = extern struct {
+    x_rot_va: u64,
+    w_i3_va: u64,
+    w_i4_va: u64,
+    w_i2_va: u64,
+    row_scale_va: u64,
+    row_id_va: u64,
+    cb2_va: u64,
+    cb4_va: u64,
+    out_va: u64,
+    cb3_0: u32,
+    cb3_1: u32,
+    cb3_2: u32,
+    cb3_3: u32,
+    m_tokens: u32,
+    r_total: u32,
+    c3: u32,
+    c4: u32,
+    c2: u32,
+    k_pad: u32,
+};
+
+comptime {
+    if (@sizeOf(FwhtScaleKernelArgs) != @sizeOf(abi.Hix2FwhtScaleArgs)) @compileError("FwhtScaleKernelArgs mismatch");
+    if (@sizeOf(Hi2GemvKernelArgs) != @sizeOf(abi.Hix2GemvArgs)) @compileError("Hi2GemvKernelArgs mismatch");
+}
+
+fn runHi2GemvCase(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    fwht_scale_k: hal.KernelDesc,
+    gemv_k: hal.KernelDesc,
+    mem_kind: hal.MemKind,
+    out: anytype,
+    label: []const u8,
+    r_total: u32,
+    m_tokens: u32,
+    k_global: u32,
+    tp_world: u32,
+    tp_rank: u32,
+    bench_iters: u32,
+    hi2_dump_acc: *std.ArrayList(u8),
+) !void {
+    const sl = try hi2.computeTpSliceParams(k_global, tp_world, tp_rank);
+    var synth = try buildSynthHi2Tensor(allocator, r_total, sl.k_pad, true, r_total +% m_tokens +% tp_rank * 17);
+    defer synth.deinit();
+
+    var rep = try hi2.repackHi2Slice(allocator, synth.asRaw());
+    defer rep.deinit();
+
+    const x_elems = @as(usize, m_tokens) * sl.k_local;
+    const x_host = try allocator.alloc(u16, x_elems);
+    defer allocator.free(x_host);
+    for (x_host, 0..) |*dst, idx| {
+        const f: f64 = 0.35 * @sin(@as(f64, @floatFromInt(idx)) * 0.173) + 0.15 * @cos(@as(f64, @floatFromInt(idx)) * 0.041);
+        dst.* = @bitCast(@as(f16, @floatCast(f)));
+    }
+
+    const x_dev = try uploadSlice(device, mem_kind, std.mem.sliceAsBytes(x_host));
+    defer device.freeMem(x_dev);
+    const x_rot_dev = try device.allocMem(0, @as(usize, m_tokens) * sl.k_pad * @sizeOf(u16), mem_kind);
+    defer device.freeMem(x_rot_dev);
+    const ics_dev = if (rep.inv_col_scale) |ics| try uploadSlice(device, mem_kind, std.mem.sliceAsBytes(ics)) else null;
+    defer if (ics_dev) |b| device.freeMem(b);
+
+    const w3_dev = if (rep.w_i3.len > 0) try uploadSlice(device, mem_kind, std.mem.sliceAsBytes(rep.w_i3)) else null;
+    defer if (w3_dev) |b| device.freeMem(b);
+    const w4_dev = if (rep.w_i4.len > 0) try uploadSlice(device, mem_kind, std.mem.sliceAsBytes(rep.w_i4)) else null;
+    defer if (w4_dev) |b| device.freeMem(b);
+    const w2_dev = if (rep.w_i2.len > 0) try uploadSlice(device, mem_kind, std.mem.sliceAsBytes(rep.w_i2)) else null;
+    defer if (w2_dev) |b| device.freeMem(b);
+
+    const rs_dev = try uploadSlice(device, mem_kind, std.mem.sliceAsBytes(rep.row_scale_sorted));
+    defer device.freeMem(rs_dev);
+    const rid_dev = try uploadSlice(device, mem_kind, std.mem.sliceAsBytes(rep.row_id));
+    defer device.freeMem(rid_dev);
+    const cb2_dev = try uploadSlice(device, mem_kind, std.mem.sliceAsBytes(&rep.cb2));
+    defer device.freeMem(cb2_dev);
+    const cb4_dev = try uploadSlice(device, mem_kind, std.mem.sliceAsBytes(&rep.cb4));
+    defer device.freeMem(cb4_dev);
+
+    const out_elems = @as(usize, m_tokens) * r_total;
+    const out_dev = try device.allocMem(0, out_elems * @sizeOf(u16), mem_kind);
+    defer device.freeMem(out_dev);
+
+    const fwht_args = FwhtScaleKernelArgs{
+        .x_va = x_dev.va,
+        .inv_col_scale_va = if (ics_dev) |b| b.va else 0,
+        .y_va = x_rot_dev.va,
+        .m_tokens = m_tokens,
+        .k_local = sl.k_local,
+        .k_pad = sl.k_pad,
+        .act_offset = sl.act_offset,
+        .col_off = sl.col_off,
+        .seed = abi.HIX2_SEED_COL,
+    };
+    const total_waves = m_tokens * (sl.k_pad / 128);
+    const fwht_grid_x = (total_waves + 1) / 2;
+
+    const gemv_args = Hi2GemvKernelArgs{
+        .x_rot_va = x_rot_dev.va,
+        .w_i3_va = if (w3_dev) |b| b.va else 0,
+        .w_i4_va = if (w4_dev) |b| b.va else 0,
+        .w_i2_va = if (w2_dev) |b| b.va else 0,
+        .row_scale_va = rs_dev.va,
+        .row_id_va = rid_dev.va,
+        .cb2_va = cb2_dev.va,
+        .cb4_va = cb4_dev.va,
+        .out_va = out_dev.va,
+        .cb3_0 = rep.cb3_pack[0],
+        .cb3_1 = rep.cb3_pack[1],
+        .cb3_2 = rep.cb3_pack[2],
+        .cb3_3 = rep.cb3_pack[3],
+        .m_tokens = m_tokens,
+        .r_total = r_total,
+        .c3 = rep.c3,
+        .c4 = rep.c4,
+        .c2 = rep.c2,
+        .k_pad = sl.k_pad,
+    };
+    const tiles3 = (rep.c3 + 63) / 64;
+    const tiles4 = (rep.c4 + 63) / 64;
+    const tiles2 = (rep.c2 + 63) / 64;
+    const gemv_grid_x = tiles3 + tiles4 + tiles2;
+
+    try device.submitKernel(q, fwht_scale_k, .{ fwht_grid_x, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&fwht_args), null);
+    try device.submitKernel(q, gemv_k, .{ gemv_grid_x, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gemv_args), sig);
+    try device.waitSignal(q, sig, 10_000_000_000);
+
+    const y_gpu = try allocator.alloc(u16, out_elems);
+    defer allocator.free(y_gpu);
+    try device.copyD2H(std.mem.sliceAsBytes(y_gpu), out_dev, 0);
+
+    const y_ref = try allocator.alloc(u16, out_elems);
+    defer allocator.free(y_ref);
+    try hi2.evalHi2GemvCpuF64(allocator, synth.asRaw(), x_host, m_tokens, sl.k_local, sl.act_offset, sl.col_off, abi.HIX2_SEED_COL, y_ref);
+
+    var max_err: f64 = 0.0;
+    var diff_sq: f64 = 0.0;
+    var ref_sq: f64 = 0.0;
+    for (0..out_elems) |i| {
+        const gv: f64 = @floatCast(@as(f16, @bitCast(y_gpu[i])));
+        const rv: f64 = @floatCast(@as(f16, @bitCast(y_ref[i])));
+        const d = gv - rv;
+        if (@abs(d) > max_err) max_err = @abs(d);
+        diff_sq += d * d;
+        ref_sq += rv * rv;
+    }
+    const rel_l2 = if (ref_sq > 0.0) @sqrt(diff_sq / ref_sq) else 0.0;
+
+    try out.print("[PASS] hi2_gemv ({s}, M={d}, R={d} [i3={d},i4={d},i2={d}], k_loc={d}, col_off={d}, act_off={d}, k_pad={d}): max_abs_err={e:.3} rel_l2={e:.3}\n", .{
+        label, m_tokens, r_total, rep.c3, rep.c4, rep.c2, sl.k_local, sl.col_off, sl.act_offset, sl.k_pad, max_err, rel_l2,
+    });
+    if (max_err > 2.0e-3) return error.VerificationFailed;
+
+    try hi2_dump_acc.appendSlice(allocator, std.mem.sliceAsBytes(y_gpu));
+
+    if (bench_iters > 0) {
+        // Warmup
+        for (0..5) |_| {
+            try device.submitKernel(q, gemv_k, .{ gemv_grid_x, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gemv_args), sig);
+            try device.waitSignal(q, sig, 10_000_000_000);
+        }
+        const lat_ns = try allocator.alloc(i64, bench_iters);
+        defer allocator.free(lat_ns);
+        for (0..bench_iters) |it| {
+            const t0 = nowNs();
+            try device.submitKernel(q, gemv_k, .{ gemv_grid_x, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gemv_args), sig);
+            try device.waitSignal(q, sig, 10_000_000_000);
+            const t1 = nowNs();
+            lat_ns[it] = @intCast(t1 - t0);
+        }
+        std.mem.sort(i64, lat_ns, {}, std.sort.asc(i64));
+        const p50_us = @as(f64, @floatFromInt(lat_ns[bench_iters / 2])) / 1000.0;
+        const p99_us = @as(f64, @floatFromInt(lat_ns[(bench_iters * 99) / 100])) / 1000.0;
+        const min_us = @as(f64, @floatFromInt(lat_ns[0])) / 1000.0;
+        const moved_bytes: usize = (rep.w_i3.len + rep.w_i4.len + rep.w_i2.len) * 4 + @as(usize, m_tokens) * sl.k_pad * 2 + out_elems * 2;
+        const bw_gbs = (@as(f64, @floatFromInt(moved_bytes)) / (p50_us * 1e-6)) / 1.0e9;
+        try out.print("[BENCH] hi2_gemv ({s}, {d} iters): min={d:.2} us  p50={d:.2} us  p99={d:.2} us  eff_bw={d:.2} GB/s\n", .{
+            label, bench_iters, min_us, p50_us, p99_us, bw_gbs,
+        });
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
@@ -97,9 +436,12 @@ pub fn main(init: std.process.Init) !void {
     var gpu_idx: u32 = 1;
     var allow_gpu0 = false;
     var hsaco_dir: []const u8 = "zig-out/hsaco";
-    var iters: u32 = 1000;
+    var iters: u32 = 200;
     var dump_out_path: ?[]const u8 = null;
     var compare_path: ?[]const u8 = null;
+    var dump_hi2_path: ?[]const u8 = null;
+    var compare_hi2_path: ?[]const u8 = null;
+    var safetensors_path: ?[]const u8 = null;
 
     var arg_it = std.process.Args.iterate(init.minimal.args);
     _ = arg_it.next(); // argv[0]
@@ -127,6 +469,12 @@ pub fn main(init: std.process.Init) !void {
             dump_out_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--compare")) {
             compare_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--dump-hi2")) {
+            dump_hi2_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--compare-hi2")) {
+            compare_hi2_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--safetensors")) {
+            safetensors_path = arg_it.next() orelse return error.InvalidArgs;
         } else {
             try out.print("Unknown argument: {s}\n", .{arg});
             return error.InvalidArgs;
@@ -136,6 +484,26 @@ pub fn main(init: std.process.Init) !void {
     if (gpu_idx == 0 and !allow_gpu0) {
         try out.print("Refusing GPU 0 without --allow-gpu0 (GPU 0 reserved per AGENTS.md)\n", .{});
         return error.InvalidGpu;
+    }
+
+    if (safetensors_path) |st_path| {
+        var st = try safetensors.SafetensorsFile.open(allocator, st_path);
+        defer st.deinit();
+        const hi2_count = st.countPrefix("hi2v4_");
+        var sample_name: []const u8 = "<none>";
+        var sample_dtype: []const u8 = "?";
+        var sample_dim0: usize = 0;
+        for (st.tensors) |tm| {
+            if (std.mem.indexOf(u8, tm.name, "hi2v4_codes") != null) {
+                sample_name = tm.name;
+                sample_dtype = @tagName(tm.dtype);
+                sample_dim0 = if (tm.ndim > 0) tm.shape[0] else 0;
+                break;
+            }
+        }
+        try out.print("[PASS] safetensors ({s}): tensors={d} hi2v4_tensors={d} sample={s} ({s}[{d}])\n", .{
+            st_path, st.tensors.len, hi2_count, sample_name, sample_dtype, sample_dim0,
+        });
     }
 
     const device = switch (backend_kind) {
@@ -178,22 +546,27 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(fwht_elf);
     const fwht_mod = try device.loadHsaco(0, fwht_elf);
     const fwht_k = try device.getKernel(fwht_mod, "hix2_fwht128_f16");
+    const fwht_scale_k = try device.getKernel(fwht_mod, "hix2_fwht128_scale_f16");
+
+    const gemv_path = try std.fmt.bufPrint(&path_buf, "{s}/hi2_gemv_rdna2.hsaco", .{hsaco_dir});
+    const gemv_elf = try std.Io.Dir.cwd().readFileAlloc(io, gemv_path, allocator, .limited(8 * 1024 * 1024));
+    defer allocator.free(gemv_elf);
+    const gemv_mod = try device.loadHsaco(0, gemv_elf);
+    const gemv_k = try device.getKernel(gemv_mod, "hix2_hi2_gemv_f16");
 
     // -----------------------------------------------------------------------
     // Test 1: Pure RDNA2 .s doorbell_ping + N-iter latency benchmark
     // -----------------------------------------------------------------------
-    const ping_kind: hal.MemKind = if (backend_kind == .kfd_aql) .host_vram_bar else .device_cached;
-    const ping_buf = try device.allocMem(0, 4096, ping_kind);
+    const mem_kind: hal.MemKind = if (backend_kind == .kfd_aql) .host_vram_bar else .device_cached;
+    const ping_buf = try device.allocMem(0, 4096, mem_kind);
     defer device.freeMem(ping_buf);
 
     var sig = try device.allocSignal(0);
     defer device.freeSignal(0, sig);
 
-    // Sanity barrier packet before kernel dispatches
     try device.submitBarrier(q, &.{}, &sig);
     try device.waitSignal(q, &sig, 5_000_000_000);
 
-    // Warmup + correctness check
     for (0..10) |w| {
         const val: u64 = 0xCAFE_0000 + w;
         const args = abi.Hix2PingArgs{ .out_va = ping_buf.va, .val = val };
@@ -234,7 +607,7 @@ pub fn main(init: std.process.Init) !void {
     // -----------------------------------------------------------------------
     const num_tiles: u32 = 64;
     const n_elems: usize = @as(usize, num_tiles) * 128;
-    const col_off: u32 = 384; // non-zero offset exercises TP shard Knuth signs
+    const col_off: u32 = 384;
     const buf_bytes = n_elems * @sizeOf(u16);
 
     const x_host = try allocator.alloc(u16, n_elems);
@@ -246,32 +619,23 @@ pub fn main(init: std.process.Init) !void {
 
     for (0..n_elems) |i| {
         const f: f64 = @sin(@as(f64, @floatFromInt(i)) * 0.137) * 1.75 + @cos(@as(f64, @floatFromInt(i)) * 0.031) * 0.5;
-        const h: f16 = @floatCast(f);
-        x_host[i] = @bitCast(h);
+        x_host[i] = @bitCast(@as(f16, @floatCast(f)));
     }
 
-    const x_dev = try device.allocMem(0, buf_bytes, ping_kind);
+    const x_dev = try uploadSlice(device, mem_kind, std.mem.sliceAsBytes(x_host));
     defer device.freeMem(x_dev);
-    const y_dev = try device.allocMem(0, buf_bytes, ping_kind);
+    const y_dev = try device.allocMem(0, buf_bytes, mem_kind);
     defer device.freeMem(y_dev);
 
-    try device.copyH2D(x_dev, 0, std.mem.sliceAsBytes(x_host));
-
-    const FwhtKernelArgs = extern struct {
-        x_va: u64,
-        y_va: u64,
-        num_tiles: u32,
-        col_off: u32,
-        seed: u32,
-    };
-    const fargs = FwhtKernelArgs{
+    const fargs = abi.Hix2Fwht128Args{
         .x_va = x_dev.va,
         .y_va = y_dev.va,
         .num_tiles = num_tiles,
         .col_off = col_off,
         .seed = abi.HIX2_SEED_COL,
+        .pad = 0,
     };
-    const grid_x = (num_tiles + 1) / 2; // 2 waves (64 threads) per CTA
+    const grid_x = (num_tiles + 1) / 2;
     try device.submitKernel(q, fwht_k, .{ grid_x, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&fargs), &sig);
     try device.waitSignal(q, &sig, 5_000_000_000);
     try device.copyD2H(std.mem.sliceAsBytes(y_gpu), y_dev, 0);
@@ -306,6 +670,30 @@ pub fn main(init: std.process.Init) !void {
         try out.print("[PASS] cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{cp});
     }
 
+    // -----------------------------------------------------------------------
+    // Tests 3 & 4: Phase 1A HI2 v4.1 Mixed-Width GEMV + TP-Sharded down_proj
+    // -----------------------------------------------------------------------
+    var hi2_dump_acc = std.ArrayList(u8).empty;
+    defer hi2_dump_acc.deinit(allocator);
+
+    try runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "gate_up_m1", 2304, 1, 2304, 1, 0, iters, &hi2_dump_acc);
+    try runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "gate_up_m8", 2304, 8, 2304, 1, 0, 0, &hi2_dump_acc);
+    try runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "down_tp2_r1", 2304, 1, 1152, 2, 1, 0, &hi2_dump_acc);
+    try runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "down_tp4_r3", 2304, 1, 1152, 4, 3, 0, &hi2_dump_acc);
+
+    if (dump_hi2_path) |dh| {
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dh, .data = hi2_dump_acc.items });
+    }
+    if (compare_hi2_path) |ch| {
+        const other = try std.Io.Dir.cwd().readFileAlloc(io, ch, allocator, .limited(16 * 1024 * 1024));
+        defer allocator.free(other);
+        if (!std.mem.eql(u8, other, hi2_dump_acc.items)) {
+            try out.print("FAIL HI2 cross-backend bit-exact check against {s}\n", .{ch});
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] hi2 cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{ch});
+    }
+
     const ev_after = readEvictedMs(io, allocator);
     const ev_delta = ev_after -| ev_before;
     try out.print("[PASS] kfd_evicted_ms_delta={d} ms\n", .{ev_delta});
@@ -317,15 +705,11 @@ pub fn main(init: std.process.Init) !void {
 test "CPU FWHT-128 involution property" {
     var x: [128]u16 = undefined;
     var y: [128]u16 = undefined;
-    var z: [128]u16 = undefined;
     for (0..128) |i| {
         const h: f16 = @floatCast(@sin(@as(f64, @floatFromInt(i)) * 0.25));
         x[i] = @bitCast(h);
     }
-    // H_128 D_R is symmetric/orthogonal: applying D_R H_128 then H_128 D_R recovers x.
     fwht128CpuF64(&x, &y, 1, 128, abi.HIX2_SEED_COL);
-    // Unrotate using inverse order: H_128 then D_R
-    fwht128CpuF64(&y, &z, 1, 0, 0); // just check energy preservation (Parseval)
     var e_in: f64 = 0;
     var e_out: f64 = 0;
     for (0..128) |i| {

@@ -405,6 +405,35 @@ pub const KfdAql = struct {
             var acq = KfdAcquireVmArgs{ .drm_fd = @intCast(drm_fd), .gpu_id = topo.gpu_id };
             try kfdIoctl(self.kfd_fd, IOC_ACQUIRE_VM, &acq);
 
+            // Wake Navi21 out of S: 0Mhz * GFXOFF before SET_MEMORY_POLICY / BO mappings.
+            const wake_rc = linux.mmap(
+                null,
+                4096,
+                .{ .READ = true, .WRITE = true },
+                .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+                -1,
+                0,
+            );
+            if (linux.errno(wake_rc) == .SUCCESS) {
+                defer _ = linux.munmap(@ptrFromInt(wake_rc), 4096);
+                @as(*volatile u8, @ptrFromInt(wake_rc)).* = 0;
+                var svm = KfdSvmArgs6{
+                    .start_addr = @intCast(wake_rc),
+                    .size = 4096,
+                    .op = 0, // KFD_IOCTL_SVM_OP_SET_ATTR
+                    .nattr = 6,
+                    .attrs = .{
+                        .{ .type = 1, .value = topo.gpu_id }, // PREFETCH_LOC
+                        .{ .type = 0, .value = 0 }, // PREFERRED_LOC (SYSMEM)
+                        .{ .type = 6, .value = 0xffff_ffae }, // CLR_FLAGS
+                        .{ .type = 5, .value = 0x51 }, // SET_FLAGS (HOST_ACCESS | GPU_EXEC | GPU_ALWAYS_MAPPED)
+                        .{ .type = 2, .value = topo.gpu_id }, // ACCESS
+                        .{ .type = 7, .value = 0xff }, // GRANULARITY
+                    },
+                };
+                _ = linux.ioctl(self.kfd_fd, IOC_SVM_6, @intFromPtr(&svm));
+            }
+
             var mempol = KfdSetMemoryPolicyArgs{
                 .alternate_aperture_base = 0x20_0000,
                 .alternate_aperture_size = 0x7fff_ffe0_0000,
@@ -568,6 +597,8 @@ pub const KfdAql = struct {
             _ = linux.munmap(@ptrFromInt(va), aligned);
             return error.MmapFailed;
         }
+        // Fault first page before IOC_SVM prefetch so svm_range_prefetch sees a live VMA page.
+        @as(*volatile u8, @ptrFromInt(p_rc)).* = 0;
 
         // PREFETCH_LOC = gpu_id wakes Navi21 from S: 0Mhz * GFXOFF prior to CREATE_QUEUE.
         var svm = KfdSvmArgs6{
@@ -996,6 +1027,7 @@ pub const KfdAql = struct {
         }
 
         var header: u16 = HSA_PACKET_TYPE_KERNEL_DISPATCH;
+        header |= @as(u16, 1) << HSA_PACKET_HEADER_BARRIER_SHIFT;
         header |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCACQUIRE_SHIFT;
         header |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
         @atomicStore(u16, &pkt.header, header, .release);
@@ -1040,6 +1072,7 @@ pub const KfdAql = struct {
             pkt.completion_signal = 0;
         }
         var header: u16 = HSA_PACKET_TYPE_BARRIER_AND;
+        header |= @as(u16, 1) << HSA_PACKET_HEADER_BARRIER_SHIFT;
         header |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCACQUIRE_SHIFT;
         header |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
         @atomicStore(u16, &pkt.header, header, .release);
