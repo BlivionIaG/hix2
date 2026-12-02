@@ -39,16 +39,16 @@ pub fn detF16Bits(seed: u64, idx: usize, step: f32) u16 {
     return @bitCast(@as(f16, @floatCast(detF32(seed, idx, step))));
 }
 
-fn f16BitsToF64(b: u16) f64 {
+pub fn f16BitsToF64(b: u16) f64 {
     return @floatCast(@as(f16, @bitCast(b)));
 }
 
-fn roundF16(v: f64) f64 {
+pub fn roundF16(v: f64) f64 {
     const h: f16 = @floatCast(v);
     return @floatCast(h);
 }
 
-fn f64ToF16Bits(v: f64) u16 {
+pub fn f64ToF16Bits(v: f64) u16 {
     return @bitCast(@as(f16, @floatCast(v)));
 }
 
@@ -558,7 +558,7 @@ pub fn evalMoeWeightedAccumF64(
 // Synthetic Layer Builder (Layer-0 Sliding/Boundary + Layer-11 Pass-1 Full)
 // ---------------------------------------------------------------------------
 
-const ExpertRaw = struct {
+pub const ExpertRaw = struct {
     allocator: std.mem.Allocator,
     w13_codes: []u32,
     w13_off: []u32,
@@ -574,7 +574,7 @@ const ExpertRaw = struct {
     cb3: [8]u16,
     cb4: [16]u16,
 
-    fn deinit(self: *ExpertRaw) void {
+    pub fn deinit(self: *ExpertRaw) void {
         self.allocator.free(self.w13_codes);
         self.allocator.free(self.w13_off);
         self.allocator.free(self.w13_rscale);
@@ -587,7 +587,7 @@ const ExpertRaw = struct {
         self.allocator.free(self.w2_cscale);
     }
 
-    fn asW13(self: *const ExpertRaw) hi2.RawHi2Tensor {
+    pub fn asW13(self: *const ExpertRaw) hi2.RawHi2Tensor {
         return .{
             .r_total = 2 * cfg.intermediate_size,
             .k_pad = cfg.hidden_size,
@@ -602,7 +602,7 @@ const ExpertRaw = struct {
         };
     }
 
-    fn asW2(self: *const ExpertRaw) hi2.RawHi2Tensor {
+    pub fn asW2(self: *const ExpertRaw) hi2.RawHi2Tensor {
         return .{
             .r_total = cfg.hidden_size,
             .k_pad = cfg.intermediate_size,
@@ -618,7 +618,7 @@ const ExpertRaw = struct {
     }
 };
 
-fn buildSynthHi2Matrix(
+pub fn buildSynthHi2Matrix(
     allocator: std.mem.Allocator,
     rows: u32,
     cols: u32,
@@ -1166,13 +1166,13 @@ fn uploadBytes(device: hal.DeviceHAL, kind: hal.MemKind, bytes: []const u8) !hal
     return buf;
 }
 
-const ErrorStats = struct {
+pub const ErrorStats = struct {
     max_abs: f64,
     rel_l2: f64,
     ref_max_abs: f64,
 };
 
-fn compareF32(got: []const f32, ref: []const f32) ErrorStats {
+pub fn compareF32(got: []const f32, ref: []const f32) ErrorStats {
     var max_err: f64 = 0.0;
     var diff_sq: f64 = 0.0;
     var ref_sq: f64 = 0.0;
@@ -1189,7 +1189,7 @@ fn compareF32(got: []const f32, ref: []const f32) ErrorStats {
     return .{ .max_abs = max_err, .rel_l2 = if (ref_sq > 0.0) @sqrt(diff_sq / ref_sq) else 0.0, .ref_max_abs = ref_max };
 }
 
-fn compareF16(got: []const u16, ref: []const u16) ErrorStats {
+pub fn compareF16(got: []const u16, ref: []const u16) ErrorStats {
     var max_err: f64 = 0.0;
     var diff_sq: f64 = 0.0;
     var ref_sq: f64 = 0.0;

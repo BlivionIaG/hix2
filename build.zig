@@ -178,6 +178,16 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_moe_weighted_accum_f32", .max_vgprs = "32" },
     });
 
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/inkling2_paged_attn.hip", "inkling2_paged_attn", isa_audit_step, &.{
+        .{ .name = "hix2_kv_prep_paged_f16", .max_vgprs = "64" },
+        .{ .name = "hix2_rel_attn_split_paged", .max_vgprs = "64", .require_insns = &.{ "v_dot2c_f32_f16|v_dot2_f32_f16", "v_dot4c_i32_i8|v_dot4_i32_i8" } },
+        .{ .name = "hix2_rel_attn_split_reduce", .max_vgprs = "32" },
+    });
+
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/decode_megakernel.hip", "decode_megakernel", isa_audit_step, &.{
+        .{ .name = "hix2_decode_megakernel", .max_vgprs = "64", .require_insns = &.{ "v_dot2c_f32_f16|v_dot2_f32_f16", "v_dot4c_i32_i8|v_dot4_i32_i8", "v_perm_b32", "global_atomic_add|flat_atomic_add" } },
+    });
+
     // -----------------------------------------------------------------------
     // 3. Shared C ABI module & Zig host executable (zero ROCm libs linked)
     // -----------------------------------------------------------------------

@@ -210,6 +210,259 @@ struct Hix2MoeAccumArgs {
     uint32_t pad;
 };
 
+/* ---- Phase 2: Paged KV (FP16 + INT8 per-32), Split-KV Attention, Persistent 72-CU Decode Megakernel ---- */
+
+#define HIX2_KV_BLOCK_SIZE      16u
+#define HIX2_SPLIT_KV           256u
+#define HIX2_KV_MODE_FP16       0u
+#define HIX2_KV_MODE_INT8_PER32 1u
+#define HIX2_KV_INT8_HEAD_BYTES 144u
+#define HIX2_NUM_VISITS         48u
+#define HIX2_NUM_LAYERS         24u
+#define HIX2_MEGA_CTAS          72u
+#define HIX2_STEP_CMD_NONE      0u
+#define HIX2_STEP_CMD_DECODE    1u
+#define HIX2_STEP_CMD_SHUTDOWN  2u
+#define HIX2_TAP_NONE           0xFFFFFFFFu
+
+struct Hix2KvPrepPagedArgs {
+    uint64_t k_raw_va;
+    uint64_t v_raw_va;
+    uint64_t k_state_va;
+    uint64_t v_state_va;
+    uint64_t k_w_va;
+    uint64_t v_w_va;
+    uint64_t dyn_k_va;
+    uint64_t dyn_v_va;
+    uint64_t kv_pool_va;
+    uint64_t block_table_va;
+    uint32_t m_tokens;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t is_dynamic;
+    uint32_t seq_pos;
+    uint32_t window;
+    uint32_t kv_mode;
+    uint32_t block_size;
+    float qk_clip;
+    float rms_eps;
+};
+
+struct Hix2RelAttnSplitArgs {
+    uint64_t q_raw_va;
+    uint64_t q_scale_va;
+    uint64_t rel_raw_va;
+    uint64_t rel_scale_va;
+    uint64_t rel_proj_t_va;
+    uint64_t kv_pool_va;
+    uint64_t block_table_va;
+    uint64_t split_m_va;
+    uint64_t split_l_va;
+    uint64_t split_o_va;
+    uint32_t m_tokens;
+    uint32_t seq_pos;
+    uint32_t num_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t d_rel;
+    uint32_t rel_extent;
+    uint32_t window;
+    uint32_t kv_mode;
+    uint32_t block_size;
+    uint32_t split_kv;
+    uint32_t num_splits;
+    float qk_clip;
+    float rel_clip;
+    float log_alpha;
+    float log_n_floor;
+};
+
+struct Hix2RelAttnReduceArgs {
+    uint64_t split_m_va;
+    uint64_t split_l_va;
+    uint64_t split_o_va;
+    uint64_t sinks_va;
+    uint64_t gate_raw_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t num_heads;
+    uint32_t head_dim;
+    uint32_t num_splits;
+};
+
+struct Hix2Hi2ExpertDesc {
+    uint64_t w_i3_va;
+    uint64_t w_i4_va;
+    uint64_t w_i2_va;
+    uint64_t row_scale_va;
+    uint64_t row_id_va;
+    uint64_t inv_col_scale_va;
+    uint64_t cb2_va;
+    uint64_t cb4_va;
+    uint32_t cb3_pack[4];
+    uint32_t r_total;
+    uint32_t c3;
+    uint32_t c4;
+    uint32_t c2;
+    uint32_t k_pad;
+    uint32_t pad;
+};
+
+struct Hix2LayerDesc {
+    uint64_t attn_ar_q_va;
+    uint64_t mlp_ar_q_va;
+    uint64_t qkv_msg_wd_va;
+    uint64_t qkv_msg_wf_va;
+    uint64_t qkv_msg_wg_va;
+    uint64_t mlp_msg_wd_va;
+    uint64_t mlp_msg_wf_va;
+    uint64_t mlp_msg_wg_va;
+    uint64_t attn_norm_w_va;
+    uint64_t post_attn_norm_w_va;
+    uint64_t w_q_va;
+    uint64_t w_k_va;
+    uint64_t w_v_va;
+    uint64_t w_gate_va;
+    uint64_t w_rel_va;
+    uint64_t w_sink_va;
+    uint64_t w_o_va;
+    uint64_t w_dyn_k_va;
+    uint64_t w_dyn_v_va;
+    uint64_t q_scale_va;
+    uint64_t rel_scale_va;
+    uint64_t rel_proj_t_va;
+    uint64_t k_conv_w_va;
+    uint64_t v_conv_w_va;
+    uint64_t post_attn_conv_w_va;
+    uint64_t post_mlp_conv_w_va;
+    uint64_t w_router_va;
+    uint64_t router_bias_va;
+    uint64_t experts_w13_va;
+    uint64_t experts_w2_va;
+    uint32_t expert_mod;
+    uint32_t is_sliding;
+    uint32_t is_boundary;
+    uint32_t is_loop;
+};
+
+struct Hix2VisitDesc {
+    uint64_t kv_pool_va;
+    uint64_t block_table_va;
+    uint64_t k_state_va;
+    uint64_t v_state_va;
+    uint64_t attn_state_va;
+    uint64_t mlp_state_va;
+    uint64_t msg_query_va;
+    uint32_t layer_idx;
+    uint32_t pass_idx;
+    uint32_t has_msgs;
+    uint32_t tap_slot;
+    uint32_t window;
+    uint32_t pad;
+};
+
+struct Hix2StepPacket {
+    uint64_t doorbell_seq;
+    uint64_t complete_seq;
+    uint64_t out_logits_va;
+    uint64_t taps_bf16_va;
+    uint64_t step_cycles;
+    uint32_t cmd;
+    uint32_t seq_pos;
+    uint32_t token_id;
+    uint32_t kv_mode;
+    uint32_t num_visits;
+    uint32_t vocab_size;
+    uint32_t capture_taps;
+    uint32_t out_token_id;
+    float softcap;
+    uint32_t pad;
+};
+
+struct Hix2MegaState {
+    uint64_t step_pkt_va;
+    uint64_t layers_va;
+    uint64_t visits_va;
+    uint64_t embed_table_va;
+    uint64_t embed_norm_w_va;
+    uint64_t final_ar_q_va;
+    uint64_t final_norm_w_va;
+    uint64_t lm_head_w_va;
+    uint64_t barrier_ctr_va;
+    uint64_t barrier_gen_va;
+    /* Pre-allocated device scratch buffers */
+    uint64_t hidden_va;
+    uint64_t pre_hidden_va;
+    uint64_t prev_hidden_va;
+    uint64_t residual_va;
+    uint64_t block_states_va;
+    uint64_t prev_blocks_va;
+    uint64_t messages_va;
+    uint64_t ar_qkv_va;
+    uint64_t msg_glow_va;
+    uint64_t gated_va;
+    uint64_t hq_va;
+    uint64_t hk_va;
+    uint64_t hv_va;
+    uint64_t q_raw_va;
+    uint64_t k_raw_va;
+    uint64_t v_raw_va;
+    uint64_t gate_raw_va;
+    uint64_t rel_raw_va;
+    uint64_t sinks_va;
+    uint64_t dyn_k_va;
+    uint64_t dyn_v_va;
+    uint64_t split_m_va;
+    uint64_t split_l_va;
+    uint64_t split_o_va;
+    uint64_t attn_out_va;
+    uint64_t o_out_va;
+    uint64_t post_attn_va;
+    uint64_t ln2_va;
+    uint64_t router_ids_va;
+    uint64_t router_wts_va;
+    uint64_t x_rot_va;
+    uint64_t gu_va;
+    uint64_t swi_va;
+    uint64_t expert_outs_va;
+    uint64_t moe_acc_va;
+    uint64_t post_mlp_va;
+    uint64_t logits_va;
+    uint64_t argmax_val_va;
+    uint64_t argmax_idx_va;
+    /* Dimensions & hyperparameters */
+    uint32_t hidden_size;
+    uint32_t intermediate_size;
+    uint32_t num_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t d_rel;
+    uint32_t rel_extent;
+    uint32_t gate_rank;
+    uint32_t num_experts;
+    uint32_t top_k;
+    uint32_t loop_start;
+    uint32_t loop_end;
+    uint32_t loop_passes;
+    uint32_t num_layers;
+    uint32_t block_size;
+    uint32_t split_kv;
+    uint32_t max_splits;
+    float rms_eps;
+    float qk_clip;
+    float rel_clip;
+    float log_alpha;
+    float log_n_floor;
+    float route_scale;
+    float gate_cap;
+    float up_cap;
+    uint32_t pad;
+};
+
+struct Hix2MegaLaunchArgs {
+    uint64_t state_va;
+};
+
 #ifdef __cplusplus
 }
 #endif

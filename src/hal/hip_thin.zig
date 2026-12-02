@@ -202,7 +202,7 @@ pub const HipThin = struct {
         const sz = @max(bytes, 64);
         var ptr: ?*anyopaque = null;
         if (kind == .host_pinned) {
-            if (self.api.hipHostMalloc(&ptr, sz, 0) != hipSuccess) return error.OutOfMemory;
+            if (self.api.hipHostMalloc(&ptr, sz, 0x40000002) != hipSuccess) return error.OutOfMemory;
         } else {
             if (self.api.hipMalloc(&ptr, sz) != hipSuccess) return error.OutOfMemory;
         }

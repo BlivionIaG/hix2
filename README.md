@@ -99,15 +99,46 @@ Verified end-to-end on `par1-cs25` (`gpu=3` / `renderD131`, `gpu_id=46192`, zero
   - `inkling2_layer11_p1` (`TP=1, M=1, pos=12000`, Full + `LogScale` + `AttnRes3` + `MsgGate` + `DynSconv` + `HI2_MoE`): `max_abs_err=7.923e-3 rel_l2=5.454e-4 ref_max=1.054e1` vs FP64 oracle; `max_abs_err=1.079e-2 rel_l2=8.331e-4 ref_max=1.055e1` vs PyTorch
   - **Cross-backend bit-exact parity (`KfdAql` vs `HipThin`):** `0 differing bytes` across `fwht`, `hi2`, and `layer0`, `kfd_evicted_ms_delta=0 ms`.
 
+## Phase 2 Status — Verified on `par1-cs25` (Radeon PRO V620, `gfx1030`)
+
+Verified end-to-end on `par1-cs25` (`192.168.1.84`, V620 `gpu=3` / `renderD131`, `gpu_id=46192`), with zero ROCm libraries linked (`ldd zig-out/bin/hix2-smoke`), `zero_rocm_maps=true`, and `7/7` host tests passing (`zig build test --summary all`):
+
+- **Offline RDNA2 ISA Audit (`19/19` kernels PASS, all `wave=32`, `scratch=0B`):**
+  - `hix2_kv_prep_paged_f16`: `vgpr=61/64 (4w/simd) sgpr=67 lds=16B`
+  - `hix2_rel_attn_split_paged`: `vgpr=35/64 (7w/simd) sgpr=56 lds=32B`
+  - `hix2_rel_attn_split_reduce`: `vgpr=17/32 (12w/simd) sgpr=22 lds=0B`
+  - `hix2_decode_megakernel`: `vgpr=62/64 (4w/simd) sgpr=82 lds=1128B` (`72` CTAs × `256` threads = `576` resident waves)
+- **Test A (`paged_split_kv`, `SPLIT_KV=256`, `pos=1199..1200`, `splits=5`):**
+  - `fp16` vs FP64 oracle: `max_abs=1.526e-5 rel_l2=1.239e-5`
+  - `batch_invariance` (`M=1` vs `M=2` at `pos=1200`): `0 differing bytes`
+  - `int8_per32` (`144 B/head`, `sdot4`) vs FP64 oracle: `max_abs=3.052e-5 rel_l2=1.781e-5`
+  - `int8_144B vs fp16_unquantized`: `rel_l2=4.989e-3 max_abs=5.131e-4`
+- **Test B (`megakernel_48v`, persistent 48-visit Inkling-2-Mini decode, 4 autoregressive greedy steps `42 -> 65 -> 3640 -> 101 -> 2045`):**
+  - `fp16` vs Zig FP64 oracle (`step=0..3`): `4/4` exact tokens (`65, 3640, 101, 2045`), `logits_rel_l2=4.147e-3..6.234e-3`, `taps_rel_l2=4.888e-3..5.695e-3` (`tap0=1.642e-3..2.069e-3`, `tap1=3.613e-3..4.095e-3`)
+  - `int8_per32` vs Zig FP64 INT8 oracle (`step=0..3`): `4/4` exact tokens (`65, 3640, 101, 2045`), `logits_rel_l2=8.751e-3..1.213e-2`, `taps_rel_l2=9.697e-3..1.213e-2`
+  - `int8_vs_fp16_unq` (`step=0..3`): `4/4` exact tokens, `logits_rel_l2=1.377e-2..2.474e-2`
+  - `torch_phase2_ref` (`HIX2P2R1`, `step=0..3`): `4/4` exact tokens (`65, 3640, 101, 2045`), `logits_rel_l2=6.116e-3..7.529e-3`, `taps_rel_l2=6.192e-3..7.844e-3`
+  - **Cross-backend bit-exact parity (`KfdAql` vs `HipThin`):** `0 differing bytes`, `kfd_evicted_ms_delta=0 ms`
+- **Test C (`ctx=2048` ITL Speedup, `0 AQL/tok` `StepPacket` doorbell ring vs per-op AQL baseline):**
+  - `KfdAql` (`--gpu 3`): `seq_perop_aql_48v` `p50=100.01 ms/tok (10.00 tok/s)` -> `megakernel_48v (fp16)` `p50=85.01 ms/tok (11.76 tok/s, avg_cycles=8500633, speedup=1.18x)`, `(int8_per32)` `p50=84.48 ms/tok (11.84 tok/s, avg_cycles=8444841, speedup=1.18x)`
+  - `HipThin`: `seq_perop_aql_48v` `p50=93.76 ms/tok (10.67 tok/s)` -> `megakernel_48v (fp16)` `p50=83.37 ms/tok (11.99 tok/s, avg_cycles=8325448, speedup=1.12x)`, `(int8_per32)` `p50=84.01 ms/tok (11.90 tok/s, avg_cycles=8401470, speedup=1.12x)`
+
 ## Build & Run
 
 ```bash
 # Host tests + offline RDNA2 .hsaco build & ISA audit
-zig build test
+zig build test --summary all
 zig build -Doptimize=ReleaseFast
 
-# Generate optional PyTorch Inkling-2-Mini Layer-0 / Layer-11 reference fixture
+# Generate optional PyTorch Inkling-2-Mini reference fixtures
 python3 tools/gen_layer0_ref.py --out zig-out/torch_layer0_ref.bin
+python3 tools/gen_phase2_ref.py zig-out/torch_phase2_ref.bin
+
+# Phase 2: Primary zero-ROCm /dev/kfd HAL + HipThin cross-backend parity (GPU 0 reserved)
+./zig-out/bin/hix2-smoke --backend kfd --gpu 3 --phase2 \
+  --torch-phase2-ref zig-out/torch_phase2_ref.bin --dump-phase2 zig-out/kfd_p2.bin
+HIP_VISIBLE_DEVICES=3 ./zig-out/bin/hix2-smoke --backend hip --gpu 0 --allow-gpu0 --phase2 \
+  --torch-phase2-ref zig-out/torch_phase2_ref.bin --compare-phase2 zig-out/kfd_p2.bin
 
 # Primary zero-ROCm /dev/kfd HAL (Phase 0 + 1A + 1B; GPU 0 reserved)
 ./zig-out/bin/hix2-smoke --backend kfd --gpu 3 --iters 200 --phase1b \

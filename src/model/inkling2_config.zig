@@ -27,6 +27,7 @@ pub const Inkling2Config = struct {
     pub const qk_l2_clip_threshold: f32 = 22.627416997969522;
     pub const rel_l2_clip_threshold: f32 = 8.0;
     pub const n_layers_per_attn_res_block: u32 = 6;
+    pub const aux_hidden_state_layers: [3]u32 = .{ 5, 23, 41 };
 
     pub const mlp_gate_softcap: f32 = 4.0;
     pub const mlp_up_softcap: f32 = 25.0;

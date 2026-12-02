@@ -7,7 +7,10 @@ const hip_thin = @import("hal/hip_thin.zig");
 const elf_hsaco = @import("hal/elf_hsaco.zig");
 const safetensors = @import("loader/safetensors.zig");
 const hi2 = @import("loader/hi2_repack.zig");
+const arena = @import("mem/arena.zig");
+const kv_conv_pager = @import("mem/kv_conv_pager.zig");
 const layer0 = @import("model/inkling2_layer0.zig");
+const decode = @import("model/inkling2_decode.zig");
 
 comptime {
     if (@sizeOf(abi.Hix2PingArgs) != 16) @compileError("Hix2PingArgs size mismatch");
@@ -448,6 +451,10 @@ pub fn main(init: std.process.Init) !void {
     var dump_layer0_path: ?[]const u8 = null;
     var compare_layer0_path: ?[]const u8 = null;
     var torch_ref_path: ?[]const u8 = null;
+    var run_phase2 = false;
+    var dump_phase2_path: ?[]const u8 = null;
+    var compare_phase2_path: ?[]const u8 = null;
+    var torch_phase2_ref_path: ?[]const u8 = null;
 
     var arg_it = std.process.Args.iterate(init.minimal.args);
     _ = arg_it.next(); // argv[0]
@@ -489,6 +496,14 @@ pub fn main(init: std.process.Init) !void {
             compare_layer0_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--torch-ref")) {
             torch_ref_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--phase2")) {
+            run_phase2 = true;
+        } else if (std.mem.eql(u8, arg, "--dump-phase2")) {
+            dump_phase2_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--compare-phase2")) {
+            compare_phase2_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--torch-phase2-ref")) {
+            torch_phase2_ref_path = arg_it.next() orelse return error.InvalidArgs;
         } else {
             try out.print("Unknown argument: {s}\n", .{arg});
             return error.InvalidArgs;
@@ -709,9 +724,9 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // -----------------------------------------------------------------------
-    // Test 5: Phase 1B Inkling-2-Mini Layer-0 / Looped Ops & Single-Layer Parity
+    // Tests 5 & 6: Phase 1B & Phase 2 Inkling-2-Mini 48-Visit Decode Megakernel
     // -----------------------------------------------------------------------
-    if (run_phase1b) {
+    if (run_phase1b or run_phase2) {
         const glue_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_glue.hsaco", .{hsaco_dir});
         const glue_elf = try std.Io.Dir.cwd().readFileAlloc(io, glue_path, allocator, .limited(8 * 1024 * 1024));
         defer allocator.free(glue_elf);
@@ -743,21 +758,70 @@ pub fn main(init: std.process.Init) !void {
             .moe_accum = try device.getKernel(moe_mod, "hix2_moe_weighted_accum_f32"),
         };
 
-        var layer0_dump_acc = std.ArrayList(u8).empty;
-        defer layer0_dump_acc.deinit(allocator);
-        try layer0.runPhase1BSuite(allocator, io, device, q, &sig, p1b_k, mem_kind, out, &layer0_dump_acc, torch_ref_path);
+        if (run_phase1b) {
+            var layer0_dump_acc = std.ArrayList(u8).empty;
+            defer layer0_dump_acc.deinit(allocator);
+            try layer0.runPhase1BSuite(allocator, io, device, q, &sig, p1b_k, mem_kind, out, &layer0_dump_acc, torch_ref_path);
 
-        if (dump_layer0_path) |dl| {
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dl, .data = layer0_dump_acc.items });
-        }
-        if (compare_layer0_path) |cl| {
-            const other = try std.Io.Dir.cwd().readFileAlloc(io, cl, allocator, .limited(16 * 1024 * 1024));
-            defer allocator.free(other);
-            if (!std.mem.eql(u8, other, layer0_dump_acc.items)) {
-                try out.print("FAIL layer0 cross-backend bit-exact check against {s}\n", .{cl});
-                return error.VerificationFailed;
+            if (dump_layer0_path) |dl| {
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dl, .data = layer0_dump_acc.items });
             }
-            try out.print("[PASS] layer0 cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{cl});
+            if (compare_layer0_path) |cl| {
+                const other = try std.Io.Dir.cwd().readFileAlloc(io, cl, allocator, .limited(16 * 1024 * 1024));
+                defer allocator.free(other);
+                if (!std.mem.eql(u8, other, layer0_dump_acc.items)) {
+                    try out.print("FAIL layer0 cross-backend bit-exact check against {s}\n", .{cl});
+                    return error.VerificationFailed;
+                }
+                try out.print("[PASS] layer0 cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{cl});
+            }
+        }
+
+        if (run_phase2) {
+            const pa_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_paged_attn.hsaco", .{hsaco_dir});
+            const pa_elf = try std.Io.Dir.cwd().readFileAlloc(io, pa_path, allocator, .limited(8 * 1024 * 1024));
+            defer allocator.free(pa_elf);
+            const pa_mod = try device.loadHsaco(0, pa_elf);
+
+            const mega_path = try std.fmt.bufPrint(&path_buf, "{s}/decode_megakernel.hsaco", .{hsaco_dir});
+            const mega_elf = try std.Io.Dir.cwd().readFileAlloc(io, mega_path, allocator, .limited(16 * 1024 * 1024));
+            defer allocator.free(mega_elf);
+            const mega_mod = try device.loadHsaco(0, mega_elf);
+
+            const p2_k = decode.Phase2Kernels{
+                .kv_prep_paged = try device.getKernel(pa_mod, "hix2_kv_prep_paged_f16"),
+                .rel_attn_split = try device.getKernel(pa_mod, "hix2_rel_attn_split_paged"),
+                .rel_attn_reduce = try device.getKernel(pa_mod, "hix2_rel_attn_split_reduce"),
+                .decode_megakernel = try device.getKernel(mega_mod, "hix2_decode_megakernel"),
+                .fwht_scale = p1b_k.fwht_scale,
+                .hi2_gemv = p1b_k.hi2_gemv,
+                .rms_norm = p1b_k.rms_norm,
+                .attn_res = p1b_k.attn_res,
+                .msg_gate_down = p1b_k.msg_gate_down,
+                .msg_gate_mix = p1b_k.msg_gate_mix,
+                .sconv = p1b_k.sconv,
+                .dense_gemv = p1b_k.dense_gemv,
+                .router = p1b_k.router,
+                .swiglu = p1b_k.swiglu,
+                .moe_accum = p1b_k.moe_accum,
+            };
+
+            var phase2_dump_acc = std.ArrayList(u8).empty;
+            defer phase2_dump_acc.deinit(allocator);
+            try decode.runPhase2Suite(allocator, io, device, q, &sig, p2_k, mem_kind, out, &phase2_dump_acc, torch_phase2_ref_path);
+
+            if (dump_phase2_path) |dp2| {
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dp2, .data = phase2_dump_acc.items });
+            }
+            if (compare_phase2_path) |cp2| {
+                const other = try std.Io.Dir.cwd().readFileAlloc(io, cp2, allocator, .limited(64 * 1024 * 1024));
+                defer allocator.free(other);
+                if (!std.mem.eql(u8, other, phase2_dump_acc.items)) {
+                    try out.print("FAIL phase2 cross-backend bit-exact check against {s}\n", .{cp2});
+                    return error.VerificationFailed;
+                }
+                try out.print("[PASS] phase2 cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{cp2});
+            }
         }
     }
 
@@ -793,5 +857,8 @@ test "CPU FWHT-128 involution property" {
 }
 
 test {
+    _ = arena;
+    _ = kv_conv_pager;
     _ = layer0;
+    _ = decode;
 }
