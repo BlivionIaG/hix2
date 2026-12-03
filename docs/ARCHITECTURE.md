@@ -1,9 +1,9 @@
-# `hix2` Architecture RFC: Bare-Metal RDNA2 (`gfx1030`) Inference Engine
+# `hix2` Architecture Reference: Bare-Metal RDNA2 (`gfx1030`) Inference Engine
 
-- **Status:** Phase 0–4 Verified on `par1-cs25` (`gfx1030`, `TP=1, 2, 4`, Zero-ROCm Distroless)
+- **Status:** Verified on `par1-cs25` (`gfx1030`, `TP=1, 2, 4`, VCN 3.0 zero-copy media, Zero-ROCm Distroless)
 - **Target Hardware:** AMD Radeon PRO V620 (`gfx1030`, Navi21 / RDNA2), `TP = 1, 2, 4` on `par1-cs25` (`192.168.1.84`)
 - **Target Model & Quantization:** `thinkingmachines/Inkling-2-Mini` (`inkling2_loop`, full multimodal Vision + Text + DSpark/MTP) quantized with `BlivionIaG/hi2` v4.0/v4.1 (`hi2v4_*`)
-- **Host Stack:** Zig 0.17 (`.dependencies = .{}`) + AMD `clang 23` / `llvm-mc` / `ld.lld` (`.s` ISA + minimal HIP-C++ -> `.hsaco`) + C eBPF probes
+- **Host Stack:** Zig `0.17.1` (`.dependencies = .{}`) + AMD `clang 23` / `llvm-mc` / `ld.lld` (`.s` ISA + minimal HIP-C++ -> `.hsaco`) + C eBPF probes
 
 ---
 
@@ -48,10 +48,10 @@
 ```mermaid
 flowchart TD
     Clients["Clients (OpenAI / Anthropic HTTP + SSE + Multimodal)"]
-    IoUring["io_uring + io_uring_zcrx + io_uring_bpf Ingress"]
-    Control["Zig 0.17 Control Plane (Tokenizer, Continuous Batcher, 48-Visit KV/Conv Pager, DSpark State)"]
+    IoUring["Linux io_uring HTTP/1.1 + SSE Ingress (64 MiB RX, Double-Buffered TX, EPOLLRDHUP Cancel)"]
+    Control["Zig 0.17.1 Control Plane (Tokenizer, Continuous Batcher, 48-Visit KV/Conv Pager, DSpark State)"]
     Ebpf["Linux 7.1.7 eBPF Watchdog (KFD Eviction / kcompactd / vmscan Ringbuf)"]
-    Hal["12-Function DeviceHAL"]
+    Hal["17-Method DeviceHAL (incl. importDmabuf)"]
     Kfd["Primary HAL: Direct /dev/kfd AQL Rings + 64-bit Doorbell MMIO + Peer BAR Map"]
     Hip["Bring-up HAL: dlopen libamdhip64.so (Parity Toggle)"]
     GpuCompute["Navi21 CUs: Queue 0 (Decode Megakernel / A8 Prefill) + Queue 1 (ViT) + Queue 2 (DSpark)"]
@@ -142,7 +142,7 @@ All host-GPU structures (`AqlDispatchPacket`, `StepPacket`, `LayerDesc`, `Hi2Sli
 - Zig imports `abi/hix2_abi.h` via `@cImport` (`comptime` assertions verify `@sizeOf` and `@offsetOf`).
 - Assembly `.s` files receive generated `.equ` struct offsets emitted at build time from a tiny host-only offset probe.
 
-### 4.3 The 12-Function `DeviceHAL` Interface
+### 4.3 The 17-Method `DeviceHAL` Interface
 
 Both backends execute the **identical `.hsaco` code objects** behind a thin vtable (`src/hal/hal.zig`):
 
@@ -158,19 +158,24 @@ pub const DeviceHAL = struct {
     // 1. Lifecycle & topology
     initDevices: fn (gpu_indices: []const u32) Error!TopologyInfo,
     deinit: fn () void,
-    // 2. Memory & P2P BAR mapping (all GPUs inside one process)
+    // 2. Memory, PRIME dma-buf import, and P2P BAR mapping (all GPUs inside one process)
     allocMem: fn (dev: u32, bytes: usize, kind: MemKind) Error!GpuBuf,
+    importDmabuf: fn (dev: u32, dmabuf_fd: i32, size: usize) Error!GpuBuf, // AMDKFD_IOC_IMPORT_DMABUF + MAP
     freeMem: fn (buf: GpuBuf) void,
     enablePeerAccess: fn (src_dev: u32, dst_dev: u32, buf: GpuBuf) Error!u64, // returns peer GPUVA
     // 3. Code object & kernel symbols
     loadHsaco: fn (dev: u32, elf_bytes: []const u8) Error!ModuleHandle,
     getKernel: fn (mod: ModuleHandle, symbol: [:0]const u8) Error!KernelDesc,
-    // 4. Hardware queues & AQL/doorbell submission
+    // 4. Hardware queues, AQL/doorbell submission, and host<->device staging
     createQueue: fn (dev: u32, priority: QueuePriority) Error!QueueHandle,
     destroyQueue: fn (q: QueueHandle) void,
-    submitKernel: fn (q: QueueHandle, k: KernelDesc, grid: [3]u32, block: [3]u32, lds_bytes: u32, args_gpuva: u64, signal: ?*Signal) Error!void,
+    submitKernel: fn (q: QueueHandle, k: KernelDesc, grid: [3]u32, block: [3]u32, lds_bytes: u32, kernarg_bytes: []const u8, signal: ?*Signal) Error!void,
     submitBarrier: fn (q: QueueHandle, deps: []const Signal, signal: ?*Signal) Error!void,
-    waitSignal: fn (sig: *Signal, timeout_ns: u64) Error!void,
+    waitSignal: fn (q: QueueHandle, sig: *Signal, timeout_ns: u64) Error!void,
+    copyH2D: fn (buf: GpuBuf, offset: usize, src: []const u8) Error!void,
+    copyD2H: fn (dst: []u8, buf: GpuBuf, offset: usize) Error!void,
+    allocSignal: fn (dev: u32) Error!Signal,
+    freeSignal: fn (dev: u32, sig: Signal) void,
 };
 ```
 
@@ -207,17 +212,18 @@ On first load of a `safetensors` checkpoint, `hix2` performs load-time transform
 4. **Pre-inverted `inv_col_scale` (`1.0 / col_scale`)** stored as `fp16` to eliminate inner-loop divisions.
 5. **Pre-packed `cb3_pack[4]`** (`u32[4]` holding the 4 positive `fp16` magnitudes for `v_perm_b32`) and **A8 prefill `kfirst` / `blane` layout** for `sdot4` prefill GEMM.
 
-### 5.3 Hand-Tuned RDNA2 ISA Inner Loops (`kernels/asm/*.s`)
-- **Zero-LDS Wave32 `1D FWHT-128` (`fwht128_dpp.s`):**
+### 5.3 Offline RDNA2 ISA Kernels (`kernels/hip/*.hip` & `kernels/asm/doorbell_ping.s`)
+- **Zero-LDS Wave32 `1D FWHT-128` (`kernels/hip/fwht128_dpp.hip`):**
   - Each of 32 lanes holds 4 elements (`v0..v3`) in VGPRs -> local 4-point butterfly -> 5 cross-lane butterfly stages (`bit = 1, 2, 4, 8, 16`) using **`v_permlane16_b32` / `v_permlanex16_b32` / DPP** (`row_shr`/`quad_perm`) rather than generic LDS or expensive fallback shuffles -> multiply by `1/sqrt(128)` -> either pack directly to `fp16x2` (`v_cvt_pkrtz_f16_f32`) or fuse directly into per-token symmetric INT8 quantization (`pack_i8x4`) for A8 prefill.
   - Knuth Rademacher sign XOR uses branchless integer multiply in SALU/VALU + `v_xor_b32` on the IEEE sign bit.
-- **Zero-LDS `INT3` `v_perm_b32` Decode (`hi2_int3_decode.s`):**
+- **Zero-LDS `INT3` `v_perm_b32` Decode (`kernels/hip/hi2_gemv_rdna2.hip`):**
   - Host/load-time packs the 4 positive `fp16` magnitudes `[m0, m1, m2, m3]` into 2 SGPRs (`s_cb_lo`, `s_cb_hi`, 8 bytes total).
   - Decoding 2 weights from a 4-bit pair of 2-bit magnitudes + 2 sign bits executes a single `v_perm_b32` byte-permute selector + `v_xor_b32` (`0x8000` / `0x80008000` from plane `s`) -> feeds directly into `v_dot2_f32_f16` (or `v_dot4_i32_i8` after INT8 codebook table). **Zero LDS reads, zero `__syncthreads()`, zero bank conflicts.**
 - **`INT4` / `INT2` Minimal LDS LUT:** Single-barrier 256-entry `lds_lut` loaded directly by the wave into LDS (`ds_read_u32` indexed by packed nibbles/crumbs) for arbitrary QAD-trained `cb4`/`cb2`, keeping VGPR count `<= 64`.
 - **Dual Compute Paths:**
-  - **Decode GEMV (`M = 1..32`, `hi2_gemv_rdna2.s`):** `v_dot2_f32_f16`, software weight prefetch (`prefetch = 2`), `global_load_dwordx4 ... slc glc` (`nt`), Split-K `BN = 128` where needed, `<= 64` VGPRs, `0 B` scratch.
-  - **Prefill A8 GEMM (`M > 32`, `hi2_a8_gemm_rdna2.s`):** `v_dot4_i32_i8` (`sdot4`, 2x peak throughput), `BM = 32/64, BN = 128/256, BK = 128`, XOR-swizzled LDS double buffer (`ds_write_b128` / `ds_read_b128`), `0 B` scratch.
+  - **Decode GEMV (`M = 1..32`, `kernels/hip/hi2_gemv_rdna2.hip` & `kernels/hip/decode_megakernel.hip`):** `v_dot2_f32_f16`, software weight prefetch (`prefetch = 2`), `global_load_dwordx4 ... slc glc` (`nt`), Split-K `BN = 128` where needed, zero scratch spill.
+  - **Prefill A8 GEMM (`M > 32`, `kernels/hip/hi2_prefill_a8_rdna2.hip`):** `v_dot4_i32_i8` (`sdot4`, 2x peak throughput), `BM = 32/64, BN = 128/256, BK = 128`, XOR-swizzled LDS double buffer (`ds_write_b128` / `ds_read_b128`), `0 B` scratch.
+  - **Doorbell Bring-up Probe (`kernels/asm/doorbell_ping.s`):** Minimal hand-written `.s` assembly kernel validating raw AQL submission and 64-bit doorbell MMIO latency.
 
 ---
 
@@ -340,57 +346,74 @@ Verified live kernel config on `par1-cs25` (`7.1.7-100.p2p_post7.fc43.x86_64`):
   - **Consequence 1:** eBPF probes are compiled with `clang -target bpf` against `/lib/modules/$(uname -r)/build` headers (raw tracepoints / kprobes, no `vmlinux.h` CO-RE dependency) and loaded via `libbpf` / `bpf()` syscall.
   - **Consequence 2:** Instead of `sched_ext`, deterministic host thread latency uses `sched_setaffinity` (isolated CPU core for the doorbell feeder), optional `SCHED_FIFO`, and `mlockall(MCL_CURRENT | MCL_FUTURE)` (paired with `par1-cs25`'s persisted `RLIMIT_MEMLOCK=unlimited` and `vm.compact_unevictable_allowed=0`).
 
-### Three Concrete eBPF / `io_uring` Components
-1. **Zero-Overhead KFD Eviction & Reclaim Watchdog (`ebpf/kfd_watch.bpf.c`):**
-   - Attaches to `mm_vmscan_direct_reclaim_begin`, `mm_compaction_begin`, and `amdgpu_amdkfd` eviction/restore kprobes, pushing nanosecond timestamps and PID/node IDs through a `BPF_MAP_TYPE_RINGBUF` directly into the Zig engine.
-   - Replaces slow sysfs polling of `/sys/class/kfd/kfd/proc/<pid>/stats_*/evicted_ms`, immediately flagging any benchmark window tainted by reclaim or triggering proactive pre-eviction admission throttling.
-2. **Kernel-Bypass `io_uring` + `IO_URING_ZCRX` / `IO_URING_BPF` Serving & NVMe Loader:**
-   - Uses Zig `std.Io` / `io_uring` SQPOLL for both zero-copy NVMe `.hix2pack` loading at boot and high-concurrency OpenAI (`/v1/chat/completions`, `/v1/completions`) + Anthropic (`/v1/messages`) SSE token streaming.
-   - Optional `BPF_STREAM_PARSER` / `IO_URING_BPF` filter routes/parses incoming request framing and SSE heartbeat/cancellation straight in-ring without extra syscall wakeups.
-3. **Host Pinned-Memory Integrity Guard:** Startup self-check verifies `RLIMIT_MEMLOCK`, `vm.compact_unevictable_allowed == 0`, and `mlock()` coverage of all `host_pinned` AQL rings and `StepPacket` buffers so no neighbour boot can trigger the 7–126 s KFD eviction storms documented on `par1-cs25`.
+### Implemented Components & Reserved Kernel Capabilities
+1. **Zero-Overhead KFD Eviction & Reclaim Watchdog (`ebpf/kfd_watch.bpf.c` + `src/sched/ebpf_monitor.zig`):**
+   - Attaches to `mm_vmscan_direct_reclaim_begin`, `mm_compaction_begin`, and `amdgpu_amdkfd` eviction/restore probes (`4` probes, `34` ELF sections), pushing nanosecond events through a `BPF_MAP_TYPE_RINGBUF`.
+   - Paired with host `/proc/vmstat` delta tracking and KFD `evicted_ms` telemetry, flagging any benchmark or serving window tainted by reclaim.
+2. **Non-Blocking Linux `io_uring` Server (`src/server/io_uring_http.zig`):**
+   - Raw `io_uring` SQE/CQE server handling `/health`, `/metrics`, `/v1/models`, `/v1/completions`, `/v1/chat/completions` (`image_url` + `video_url`), and `/v1/messages` SSE streaming, with growable RX buffers (up to `64 MiB`), double-buffered TX, `EPOLLRDHUP` client disconnect -> `cancelRequest`, and structured `400`/`413`/`422`/`500` responses. *(Host kernel flags `CONFIG_IO_URING_ZCRX` / `CONFIG_IO_URING_BPF` / `CONFIG_BPF_STREAM_PARSER` are available on `par1-cs25` as optional future extensions and are not yet enabled in `io_uring_http.zig`.)*
+3. **Host Pinned-Memory Integrity Guard:** Startup check in `src/sched/ebpf_monitor.zig` verifies `RLIMIT_MEMLOCK=unlimited`, `vm.compact_unevictable_allowed == 0`, and `mlock()` pinning of all `host_pinned` AQL rings and `StepPacket` buffers so neighbour workloads do not trigger KFD eviction storms.
 
 ---
 
-## 10. Repository Layout, Build Graph & Phased Roadmap
+## 10. Repository Layout, Build Graph & Verification Modes
 
 ### 10.1 Directory Layout (`./hix2/`)
 ```text
 hix2/
-├── build.zig                  # Single build graph: Zig host + clang-23/llvm-mc (.hsaco) + clang-bpf (.bpf.o) + ISA/VGPR audit
+├── build.zig                  # Zig build graph: host binaries + offline .hsaco + ISA/VGPR audit + eBPF
 ├── build.zig.zon              # .dependencies = .{} (zero third-party Zig dependencies)
+├── Dockerfile                 # Builder + gcr.io/distroless/static-debian12:nonroot runtime (prebuilt/runtime)
 ├── README.md
+├── AGENTS.md                  # Agent & maintainer operational verification checklist
+├── CONTRIBUTING.md            # PR numerical gates, linkage rules, and ABBA workflow
+├── LICENSE                    # Apache-2.0 (+ GPL-2.0-only notice for ebpf/kfd_watch.bpf.c)
 ├── docs/
-│   └── ARCHITECTURE.md        # This RFC
+│   ├── ARCHITECTURE.md        # Architecture reference (this document)
+│   ├── BENCHMARKS.md          # Hardware performance matrices & receipts
+│   └── RDNA2_ISA_QUICKREF.md  # Generated RDNA2 ISA quick reference
 ├── abi/
-│   └── hix2_abi.h             # Single-source-of-truth structs (StepPacket, LayerDesc, AQL, VisionPlan, ArBlock)
+│   └── hix2_abi.h             # Single-source-of-truth ABI structs shared by Zig host and HIP kernels
+├── specs/
+│   └── README.md              # Local AMD RDNA2 ISA XML/PDF & AMDGPUUsage specification notes
+├── tools/
+│   ├── pr_receipt.py          # PR receipt & ABBA benchmark harness
+│   ├── query_isa.py           # RDNA2 XML ISA query & quickref generator
+│   └── gen_layer0_ref.py      # / gen_phase2_ref.py / gen_phase3_ref.py (FP64/PyTorch parity fixtures)
 ├── kernels/
-│   ├── asm/                   # Hand-tuned RDNA2 .s ISA (fwht128_dpp.s, hi2_gemv.s, hi2_a8_gemm.s, ar_p2p.s)
-│   ├── hip/                   # Minimal device C++ -> .hsaco (decode_megakernel.hip, inkling2_attn.hip, vit.hip, dspark.hip)
-│   └── check_isa.py           # Build-time ELF audit: asserts VGPR <= budget, scratch_size == 0, expected ISA mnemonics
+│   ├── asm/doorbell_ping.s    # Bare-metal AQL doorbell bring-up kernel
+│   ├── hip/                   # Offline Wave32 .hsaco kernels (decode_megakernel, fwht128_dpp, hi2_gemv_rdna2,
+│   │                          #   hi2_prefill_a8_rdna2, dense_gemm_rdna2, inkling2_{attn,paged_attn,
+│   │                          #   batched_decode,prefill_attn,prefill_glue,glue,moe_ops,vit,dspark}, p2p_allreduce)
+│   └── check_isa.py           # Build-time ELF audit: asserts VGPR <= budget, scratch_size == 0, forbidden insns
 ├── ebpf/
-│   └── kfd_watch.bpf.c        # Non-BTF tracepoint/kprobe watchdog compiled against kernel build headers
+│   └── kfd_watch.bpf.c        # GPL-2.0-only non-BTF tracepoint/kprobe watchdog
 └── src/
-    ├── main.zig               # CLI & server entrypoint
-    ├── hal/                   # hal.zig (12-fn interface), kfd_aql.zig, hip_thin.zig, elf_hsaco.zig, vcn.zig
-    ├── mem/                   # arena.zig (mark/reset), hazards.zig (range tracker), kv_conv_pager.zig, radix_tree.zig
+    ├── main.zig               # CLI, packer, validation suites, and HTTP/SSE server entrypoint
+    ├── hal/                   # hal.zig (17-method interface), kfd_aql.zig, hip_thin.zig, elf_hsaco.zig, vcn.zig
+    ├── mem/                   # arena.zig, hazards.zig, kv_conv_pager.zig, radix_tree.zig
     ├── loader/                # safetensors.zig, hix2pack.zig, hi2_repack.zig, tokenizer.zig
-    ├── model/                 # inkling2_config.zig, inkling2_plan.zig, vision_host.zig, dspark_host.zig
+    ├── model/                 # inkling2_{config,layer0,decode,batched_decode,prefill,dspark}.zig, vision_host.zig
     ├── sched/                 # continuous_batch.zig, p2p_tp.zig, ebpf_monitor.zig
     └── server/                # io_uring_http.zig, openai_anthropic.zig, multimodal_decode.zig
 ```
 
 ### 10.2 Build-Time ISA & Quality Gates (`zig build`)
-Every `.hsaco` compiled by `build.zig` automatically passes `check_isa.py` (via `llvm-objdump --mcpu=gfx1030 -d` + `llvm-readelf`):
-- **Hard failure** if decode/attention/glue kernels exceed `64 VGPRs` or emit **any** `scratch_segment_size > 0` (`SCRATCH` spills destroy V620 bandwidth).
-- **Instruction presence audit** verifying expected RDNA2 ISA idioms (`v_dot2_f32_f16`, `v_dot4_i32_i8`, `v_perm_b32`, `v_permlane16_b32`, `global_load_* ... slc`).
-- **KFD eviction telemetry gate** on every GPU qualification run (`evicted_ms == 0` required).
+Every `.hsaco` compiled by `build.zig` automatically passes `check_isa.py` (`llvm-objdump --mcpu=gfx1030 -d` + `llvm-readelf`):
+- **Budget & spill check:** Enforces per-kernel VGPR caps (e.g., `<= 128` on `hix2_decode_megakernel`, `<= 48` on glue/ViT packing) and hard-fails on any `scratch_segment_size > 0`.
+- **Forbidden-instruction audit:** Fails if `flat_load_` appears in prefill attention, L3 combine, L3 multi-query decode, P2P collective kernels, or ViT cell-packing kernels (`hix2_vit_rgb_to_cells`, `hix2_vit_nv12_to_cells`).
+- **KFD eviction telemetry gate:** Every GPU verification run checks `kfd_evicted_ms_delta=0 ms`.
 
-### 10.3 Phased Delivery Roadmap
+### 10.3 Verification Suites & Runtime Modes
 
-| Phase | Scope & Concrete Deliverables | Exit Gate (Measurable) |
+| Mode / Flag | Scope | Key Pass Criteria |
 |---|---|---|
-| **Phase 0: Substrate & Dual HAL** | Install Zig 0.17 on `par1-cs25`; implement `build.zig`, `abi/hix2_abi.h`, `DeviceHAL` (`KfdAql` + `HipThin`), `.hsaco` ELF loader, and a minimal `fwht128_dpp.s` + doorbell ping-pong kernel. | Both `KfdAql` and `HipThin` execute the same `.hsaco` on a V620 (`HIP != 0,5`), bit-exact `FWHT-128`, doorbell round-trip `< 2 us`, `0` KFD evictions. |
-| **Phase 1: HI2 v4.1 & Layer-0 Parity** | Safetensors reader + `.hix2pack` repacker (`width_off`, `INT3` SoA, `1152/TP` `col_off`), `hi2_gemv.s` (`v_perm_b32` + `v_dot2`), and Inkling-2-Mini single-layer forward pass (`TP=1`). | Bit-exact / `< 1e-3` fp16 tolerance parity across every op (AttnRes, MessageGate, Sconv, Rel-Attn, HI2 MoE) against `vllm-rocm-less` (`TP=1`). |
-| **Phase 2: 48-Visit Decode Megakernel** | Persistent 72-CU megakernel executing all 48 visits (`StepPacket` ring, `global_atomic_add(..., glc)` step-tagged chunk counters, LLC `slc=1`/`slc=0` split, inline DSpark taps `5/23/41`), 48-visit SWA+Full KV/Conv pager (FP16 & packed INT8 KV). | Full Inkling-2-Mini greedy generation (`TP=1`) matching `vllm-rocm-less` tokens, `0 B` scratch spill, measurable ITL speedup & LLC hit improvement. |
-| **Phase 3: Prefill, Vision, DSpark, Server** *(Complete — verified on `par1-cs25` GPUs 2, 4, 6)* | `sdot4` A8 MoE prefill GEMM + 3-pass worklist, Wave32 Flash-Rel-Attention prefill, VCN 3.0 probe + Queue 1 23-block ViT, streaming `.hix2pack` + `tokenizer.json`, DSpark 3-layer draft + 32K hot-vocab + Leviathan verification, `HazardTracker` + `RadixTree` + VRAM prefix snapshots (`P>1024`), `io_uring` OpenAI/Anthropic SSE server, GPU `hix2_sample_logits_f32`, real Inkling-2-Mini HI2 v4.1 (`split w1/w3`). | All Phase 3 gates (`35/35` host tests, `ldd` glibc-only, `128K` L3 prefill/decode, DSpark `7/7` & `16/16`, Vision `6.290e-4`/`7.897e-4`, `24/24` radix sched, `5/5` loopback SSE) and real Inkling-2-Mini HI2 v4.1 E2E (`24.25 GiB` pack, `cos_sim=0.999357`, 8-tok `202.19 ms`, 23L ViT `4.196e-4`, lossless DSpark, `P=1280` VRAM snap) pass with `0` KV leaks & `kfd_evicted_ms_delta=0 ms`. |
-| **Phase 4: Single-Process `TP=2,4`, eBPF & Distroless Release** *(Complete — verified on `par1-cs25` GPUs 2..7)* | `AMDKFD_IOC_MAP_MEMORY_TO_GPU` cross-GPU BAR mapping (`p2p_tp.zig`), push-only P2P all-reduce (`p2p_allreduce.hip`) & FP32 Stage E5 MoE reduction, 8-byte argmax, single-process `TP=1,2,4` `--serve` & `--test-server` wiring (`continuous_batch.zig`) + cleaned CLI (`--help`, `--smoke`, `--ref`, `--max-seq-len`, `--kv-cache`, `--speculator`, `--test-spec`), `ebpf/kfd_watch.bpf.c` + `ebpf_monitor.zig`, static `x86_64-linux-musl` + distroless `Dockerfile` (`25.7MB` / `4.68MB`) + `.github/workflows/release.yml` (`v*` tag release). | Real Inkling-2-Mini `TP=2` (`prefill_cos=0.999858`, `dec0_cos=0.999602`, `12/12`, `itl_2k=19.20 ms`) & `TP=4` (`prefill_cos=0.999430`, `dec0_cos=0.999354`, `12/12`, `itl_2k=17.29 ms`), `TP=2` & `TP=1` `--test-server` (`5/5` E2E, `kv_leaks=0`), `0` P2P rank diff / aborts, `0 ms` KFD evictions, live distroless GPU runs pass, `38/38` host tests pass. |
+| `--serve` | OpenAI + Anthropic `io_uring` HTTP/SSE server (`TP=1,2,4`) | `zero_rocm_maps=true`, VCN 3.0 zero-copy JPEG/MJPEG when available, Prometheus `/metrics` |
+| `--pack-model` / `--test-loader` | Safetensors -> `128B`-aligned `.hix2pack` + BPE tokenizer | SHA-256 checksum match, `split_w13`, `hot_draft=32768`, `io_uring` mmap reload |
+| `--smoke` / `--phase1b` | KFD AQL vs HIP parity, `FWHT-128`, Layer-0 forward pass | `0` differing bytes `kfd` vs `hip`, FP64 parity tolerances, `kfd_evicted_ms_delta=0 ms` |
+| `--phase2 --contract` | 48-visit megakernel `1K..128K`, split-KV needle, `det_repeat` | `M=1` vs `M=2` `0` differing bytes, `128K` needle cosine/L2, `0 ms` eviction |
+| `--concurrency` / `--bench-attn` / `--bench-decode-l3` | `c=1..8` batched decode, isolated `128K` L3 prefill/MQ decode | `0` differing logit bytes vs solo, `L3 MQ` speedup & FP64 parity |
+| `--phase3` / `--vision` | `sdot4` chunked prefill + VCN 3.0 JPEG -> PRIME `dma-buf` -> ViT | Prefill parity, 23-block ViT `p50`, bit-exact `rgb_to_cells`, exact VCN3 `nv12_to_cells` quadrants & `-1.0` OOB pad |
+| `--test-spec dspark` / `--test-p2p` / `--test-tp` | Lossless DSpark speculative decode, push-only P2P & `TP=2,4` | `16/16` closed-loop exact tokens, `rank_diff=0`, `aborts=0`, `12/12` TP greedy match |
+| `--bench-sched` / `--test-server` / `--test-ebpf` | Radix prefix tree + VRAM snapshots, `10/10` HTTP/SSE loopback, eBPF watchdog | `kv_leaks=0`, `48/48` TP parity, `vcn_decodes=2`, `cancelled=1`, `0` evictions |
+| `--test-real-inkling2` | Full Inkling-2-Mini HI2 v4.1 real-weight E2E (`TP=1,2,4`) | Step0/8-tok parity, real 23L ViT, lossless DSpark, `P=1280` VRAM snap |

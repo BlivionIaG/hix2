@@ -35,7 +35,7 @@ zig build test --summary all
 ldd ./zig-out/bin/hix2-smoke   # no libamdhip64 / libhsa-runtime64 / librocblas / librccl
 ```
 
-All host unit tests (`39/39`) and offline ISA audits (`wave=32`, `scratch=0B`, zero `flat_load_` on prefill attention, L3 combine, L3 multi-query decode, and P2P collective kernels) must pass. Static `x86_64-linux-musl` builds (`zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl`) must produce a statically linked `hix2` binary and `hix2:distroless` container (`Dockerfile`) with zero ROCm libraries. Note: `--backend hip` is strictly for profiler (`rocprofv3`/`rocprof`) and debugger (`rocgdb`) compatibility until a native `hix2` profiler/debugger exists, and is disabled in static `musl`/distroless builds.
+All host unit tests (`46/46`) and offline ISA audits (`wave=32`, `scratch=0B`, zero `flat_load_` on prefill attention, L3 combine, L3 multi-query decode, P2P collective kernels, `hix2_vit_rgb_to_cells`, and `hix2_vit_nv12_to_cells`) must pass. Static `x86_64-linux-musl` builds (`zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl`) must produce a statically linked `hix2` binary and `hix2:distroless` container (`Dockerfile`) with zero ROCm libraries. Note: `--backend hip` is strictly for profiler (`rocprofv3`/`rocprof`) and debugger (`rocgdb`) compatibility until a native `hix2` profiler/debugger exists, and is disabled in static `musl`/distroless builds.
 
 ### 2. Token-Exact Deterministic Gate (when numerics are expected unchanged)
 
@@ -62,7 +62,7 @@ Every performance PR reports the full matrix (`1K / 16K / 32K / 128K`, greedy `t
 
 ### 5. Concurrency & Server E2E Gate
 
-- Continuous-batched concurrency (`--bench-sched`, `c=4, 8`) must show `0` KV leaks and exact parity vs solo prefill/decode; `--test-server` (`TP=1` & `TP=2`) must pass `5/5` E2E loopback checks with `kv_leaks=0`.
+- Continuous-batched concurrency (`--bench-sched` at `TP=1, 2, 4`, `c=4, 8`) must show `0` KV leaks and exact parity vs solo prefill/decode; `--test-server` (`TP=1` & `TP=2`) must pass `10/10` E2E loopback checks (`health+models+large_rx+img_sse+video_sse+anthropic_sse+400+413+422+cancel_metrics`, `vision_calls=2`, `vcn_decodes=2`, `cancelled=1`, `kv_leaks=0`).
 - For concurrent decode + chunked prefill overlap (`c=4, 8` and injected `4096`/`16384` prefills), active decoders must make forward progress with aggregate `tok/s > c=1`.
 
 ---

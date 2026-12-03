@@ -8,13 +8,13 @@ Zero-ROCm, bare-metal Zig `0.17.1` inference engine for AMD RDNA2 (`gfx1030`) GP
 flowchart LR
     C["OpenAI / Anthropic Client"] -->|"HTTP/1.1 + SSE"| H["io_uring Server"]
     H -->|"enqueue / deltas"| S["Continuous Batch Scheduler + RadixTree"]
-    S -->|"Queue 1 Async"| V["23-Block ViT"]
-    S -->|"TP=1 Draft"| D["DSpark Speculator"]
+    S -->|"VCN 3.0 + Queue 1"| V["23-Block ViT"]
+    S -->|"TP=1,2,4 Draft"| D["DSpark Speculator"]
     S -->|"Single-Process /dev/kfd AQL + Peer BAR"| K["gfx1030 Wave32 Kernels (.hsaco)"]
     H -->|"Optional Host Telemetry"| E["eBPF / KFD Watchdog"]
 ```
 
-- **Zero-ROCm Production Runtime:** Pure Zig `0.17.1` host (`zero_rocm_maps=true`) talking directly to `/dev/kfd` usermode AQL queues and 64-bit PCIe doorbells — shipped as a native glibc binary, a static `x86_64-linux-musl` binary, and a `25.7MB` distroless container (`4.68MB` content).
+- **Zero-ROCm Production Runtime:** Pure Zig `0.17.1` host (`zero_rocm_maps=true`) talking directly to `/dev/kfd` usermode AQL queues and 64-bit PCIe doorbells — shipped as a native glibc binary, a `17MB` static `x86_64-linux-musl` binary, and a `28MB` distroless container (`gcr.io/distroless/static-debian12:nonroot`).
 - **Offline Wave32 RDNA2 Kernels:** Compiled offline to static `.hsaco` objects (`0B` register scratch, `v_dot2_f32_f16`, `sdot4`, `v_perm_b32`, zero-LDS `FWHT-128`, Infinity Cache L3 Split-KV up to `128K`+ context).
 - **Zero-Intermediate Decode & Chunked Prefill:** Persistent 72-CU megakernel spanning all 48 visits with inline P2P push/reduce (`TP=1, 2, 4`), plus `sdot4` A8 prefill with async Queue 1 ViT embed injection.
 - **Zero-Copy VCN 3.0 Hardware Media & Native APIs:** Bare-metal `/dev/dri/renderD*` VCN 3.0 JPEG/MJPEG decode -> PRIME `dma-buf` -> `AMDKFD_IOC_IMPORT_DMABUF` -> Wave32 `nv12_to_cells`/`rgb_to_cells` -> ViT, served by a hardened Linux `io_uring` server (`/health`, `/metrics`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`, `/v1/messages`) with disconnect cancellation and structured `400`/`413`/`422`/`500` errors.
@@ -34,9 +34,13 @@ flowchart LR
 # Inspect CLI options
 docker run --rm ghcr.io/blivioniag/hix2:latest --help
 
-# Serve a packed model over OpenAI / Anthropic HTTP+SSE (pass seccomp=unconfined for io_uring_setup)
+# Serve a packed model over OpenAI / Anthropic HTTP+SSE
+# Pass seccomp=unconfined for io_uring_setup and video/render GIDs for nonroot /dev/kfd + /dev/dri access
 docker run --rm -p 8000:8000 \
-  --device=/dev/kfd --device=/dev/dri --ulimit memlock=-1:-1 \
+  --device=/dev/kfd --device=/dev/dri \
+  --group-add "$(getent group video | cut -d: -f3)" \
+  --group-add "$(getent group render | cut -d: -f3)" \
+  --ulimit memlock=-1:-1 \
   --security-opt seccomp=unconfined \
   -v /path/to/models:/models:ro \
   ghcr.io/blivioniag/hix2:latest \
@@ -99,7 +103,7 @@ All runs verified zero ROCm userspace libraries (`zero_rocm_maps=true`), `wave=3
 | **`128K` L3 Split-KV Prefill / Decode** | `1×` V620 (`131,072` tokens) | `1,193.4 tok/s` prefill / `65.99 tok/s` (`c=8` shared decode) | `128K` needle `cos=1.000000` (`fp16`) |
 | **DSpark Speculative Draft** | `32,768` hot vocab (`K=2..7`) | `2.76 ms`–`3.17 ms` (`2K`) / `8.60 ms`–`9.04 ms` (`128K`) | `16/16` closed-loop lossless greedy |
 | **23-Block ViT & VCN 3.0 Media (`Queue 1`)** | `16×16` cells (`1,025` ViT tokens) + `64×64` VCN3 JPEG | `52.04 ms` device `p50` + VCN3 PRIME `dma-buf` -> KFD | `rel_l2=4.196e-4` real ViT parity; `nv12_to_cells` quadrants exact |
-| **Distroless Image (`hix2:distroless`)** | `gcr.io/distroless/static-debian12:nonroot` | **`25.7MB`** disk (`4.68MB` content) | Live GPU `--vision` (Gate V3), `--test-server` (`10/10`, `vcn_decodes=2`), `--test-tp`, `--test-spec dspark` pass |
+| **Distroless Image (`hix2:distroless`)** | `gcr.io/distroless/static-debian12:nonroot` | **`28MB`** image (`17MB` static musl binary) | Live GPU `--vision` (Gate V3), `--test-server` (`10/10`, `vcn_decodes=2`), `--test-tp`, `--test-spec dspark` pass |
 
 Full hardware receipts, ABBA measurements, and per-kernel ISA tables are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 

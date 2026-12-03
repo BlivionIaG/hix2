@@ -83,7 +83,10 @@ jobs:
 
             ### Run Distroless Container (no ROCm inside container)
             ```bash
-            docker run --rm --device=/dev/kfd --device=/dev/dri --ulimit memlock=-1:-1 \
+            docker run --rm --device=/dev/kfd --device=/dev/dri \
+              --group-add "$(getent group video | cut -d: -f3)" \
+              --group-add "$(getent group render | cut -d: -f3)" \
+              --ulimit memlock=-1:-1 --security-opt seccomp=unconfined \
               -p 8000:8000 -v /path/to/model:/models:ro \
               ghcr.io/${{ github.repository }}:${{ github.ref_name }} \
               --gpu 1 --serve --pack-file /models/model.hix2pack --host 0.0.0.0 --port 8000

@@ -14,7 +14,7 @@ Operational rules for agents and contributors modifying, building, and qualifyin
    - **Policy on `--backend hip` (`HipThin`):** Kept **strictly for profiler (`rocprofv3`/`rocprof`) and debugger (`rocgdb`) compatibility** until a native `hix2` profiler/debugger exists; it is not a production target and is disabled in static `musl` / distroless builds.
 3. **RDNA2 (`gfx1030`) ISA Rules (`kernels/check_isa.py`):**
    - Every offline `.hsaco` kernel must pass `wave=32` and `scratch=0B`.
-   - Zero `flat_load_` in prefill attention, L3 combine, L3 multi-query decode, and P2P kernels.
+   - Zero `flat_load_` in prefill attention, L3 combine, L3 multi-query decode, P2P kernels, and ViT cell-packing kernels (`hix2_vit_rgb_to_cells`, `hix2_vit_nv12_to_cells`).
    - Keep `hix2_decode_megakernel` at `vgpr <= 128` (`>= 2` waves/SIMD).
 4. **Honest Telemetry & Eviction Gate:**
    - Every GPU verification run must pass `kfd_evicted_ms_delta=0 ms`.
@@ -46,6 +46,7 @@ ldd ./zig-out/bin/hix2-smoke
 ./zig-out/bin/hix2 --help
 ./zig-out/bin/hix2 --gpu 4 --smoke
 ./zig-out/bin/hix2 --gpu 4 --test-ebpf
+./zig-out/bin/hix2 --gpu 2 --vision
 ./zig-out/bin/hix2 --gpu 2 --bench-sched
 ./zig-out/bin/hix2 --gpu 2 --test-server
 ./zig-out/bin/hix2 --gpu 4 --test-spec dspark
@@ -53,6 +54,8 @@ ldd ./zig-out/bin/hix2-smoke
 ./zig-out/bin/hix2 --tp 4 --gpus 4,5,6,7 --test-p2p
 ./zig-out/bin/hix2 --tp 2 --gpus 4,5 --test-tp
 ./zig-out/bin/hix2 --tp 4 --gpus 4,5,6,7 --test-tp
+./zig-out/bin/hix2 --tp 2 --gpus 4,5 --bench-sched
+./zig-out/bin/hix2 --tp 4 --gpus 4,5,6,7 --bench-sched
 ./zig-out/bin/hix2 --tp 2 --gpus 4,5 --test-server
 python3 tools/pr_receipt.py --mode check --gpu 3 --prefill-len 32768,131072
 
@@ -62,9 +65,11 @@ zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl
 file ./zig-out/bin/hix2
 docker build --target prebuilt -t hix2:distroless .
 docker run --rm hix2:distroless --help
-docker run --rm --device=/dev/kfd --device=/dev/dri --ulimit memlock=-1:-1 hix2:distroless --gpu 4 --test-spec dspark
-docker run --rm --device=/dev/kfd --device=/dev/dri --ulimit memlock=-1:-1 hix2:distroless --tp 2 --gpus 4,5 --test-tp
-docker run --rm --device=/dev/kfd --device=/dev/dri --ulimit memlock=-1:-1 --security-opt seccomp=unconfined hix2:distroless --tp 2 --gpus 4,5 --test-server
+VID_GID=$(getent group video | cut -d: -f3); REN_GID=$(getent group render | cut -d: -f3)
+docker run --rm --device=/dev/kfd --device=/dev/dri --group-add "$VID_GID" --group-add "$REN_GID" --ulimit memlock=-1:-1 hix2:distroless --gpu 4 --test-spec dspark
+docker run --rm --device=/dev/kfd --device=/dev/dri --group-add "$VID_GID" --group-add "$REN_GID" --ulimit memlock=-1:-1 hix2:distroless --gpu 2 --vision
+docker run --rm --device=/dev/kfd --device=/dev/dri --group-add "$VID_GID" --group-add "$REN_GID" --ulimit memlock=-1:-1 hix2:distroless --tp 2 --gpus 4,5 --test-tp
+docker run --rm --device=/dev/kfd --device=/dev/dri --group-add "$VID_GID" --group-add "$REN_GID" --ulimit memlock=-1:-1 --security-opt seccomp=unconfined hix2:distroless --tp 2 --gpus 4,5 --test-server
 ```
 
 Restore native glibc binaries in `zig-out/` (`zig build -Doptimize=ReleaseFast`) if continuing native dev runs after a `musl` build.

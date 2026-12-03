@@ -99,7 +99,7 @@ Standalone `128K` split-KV needle (`pos=131,072`, `64 × 2048`, needle @ `65,536
   - `--test-tp` (`TP=4`, `gpus=4,5,6,7`, synthetic): `vram_per_gpu=766 MiB`, `rank_diff=0`, `aborts=0`, `prefill_cos=0.987156`, `dec0_cos=0.989760`, `greedy_match=12/12`, `kfd_evicted_ms_delta=0 ms`.
   - `--test-ebpf`: `zig-out/ebpf/kfd_watch.bpf.o` (`em_bpf=true sections=34 maps=true probes=4`), `memlock_unlimited=true`, `compact_unevictable=0`, `allocstall_delta=0`, `compact_stall_delta=0`.
 - **Zero-ROCm Distroless Container (`hix2:distroless`):**
-  - Base image: `gcr.io/distroless/static-debian12:nonroot`, **`25.7MB` disk usage** (**`4.68MB` content size**), static `x86_64-linux-musl` binary, zero ROCm libraries.
+  - Base image: `gcr.io/distroless/static-debian12:nonroot`, **`28MB` image** (**`17MB` static `x86_64-linux-musl` binary**), zero ROCm libraries.
   - Verified live on V620s: `--gpu 2 --vision` (Gates V0–V3 + VCN3 PRIME `dma-buf`), `--tp 2 --gpus 4,5 --test-server` (`10/10`, `vcn_decodes=2`), `--test-spec dspark`, and `--tp 2 --gpus 4,5 --test-tp` (`--security-opt seccomp=unconfined`).
 
 ---
