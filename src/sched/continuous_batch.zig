@@ -19,6 +19,28 @@ const p2p_tp = @import("p2p_tp.zig");
 pub const MAX_ACTIVE_SEQS: usize = 8;
 pub const MAX_SNAPSHOTS: usize = 16;
 
+pub const SpeculatorKind = enum {
+    dspark,
+};
+
+pub const SpeculatorMode = enum {
+    auto,
+    none,
+    dspark,
+};
+
+pub fn parseSpeculatorMode(s: []const u8) !SpeculatorMode {
+    if (std.mem.eql(u8, s, "auto")) return .auto;
+    if (std.mem.eql(u8, s, "none")) return .none;
+    if (std.mem.eql(u8, s, "dspark")) return .dspark;
+    return error.InvalidArgs;
+}
+
+pub fn parseSpeculatorKind(s: []const u8) !SpeculatorKind {
+    if (std.mem.eql(u8, s, "dspark")) return .dspark;
+    return error.InvalidArgs;
+}
+
 pub const TpRuntime = struct {
     world: u32,
     group: p2p_tp.TpGroup,
@@ -1385,4 +1407,14 @@ pub fn runSchedulerBenchSuite(
 
 test "ContinuousBatchEngine basic state sizes" {
     try std.testing.expectEqual(@as(usize, 8), MAX_ACTIVE_SEQS);
+}
+
+test "Speculator CLI parsing handles auto, none, dspark and invalid args" {
+    try std.testing.expectEqual(SpeculatorMode.auto, try parseSpeculatorMode("auto"));
+    try std.testing.expectEqual(SpeculatorMode.none, try parseSpeculatorMode("none"));
+    try std.testing.expectEqual(SpeculatorMode.dspark, try parseSpeculatorMode("dspark"));
+    try std.testing.expectError(error.InvalidArgs, parseSpeculatorMode("eagle3"));
+
+    try std.testing.expectEqual(SpeculatorKind.dspark, try parseSpeculatorKind("dspark"));
+    try std.testing.expectError(error.InvalidArgs, parseSpeculatorKind("bogus"));
 }

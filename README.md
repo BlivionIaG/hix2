@@ -183,7 +183,7 @@ Verified on `par1-cs25` (`175W` V620 power cap, `58/58` ISA audits `wave=32 scra
   - Parity: `batched_solo_vs_c4` / `c8` **`0` differing tokens & `0` differing logit bytes** (`fp16`, `w8a16_fp16kv`, `w8a16_i8kv`); `batched_vs_megakernel` (`pos=1024`, 4 steps) **`4/4` exact token match** (`min_cos=0.999989 / 0.999936 / 0.999908`).
   - `w8a16_fp16kv` / `w8a16_i8kv` scaling (`gpu=4`, `ctx=2,048`): `c=1 mega=99.82 / 100.35`, `c=8=119.96 / 120.09 agg tok/s`; `ctx=16,384`: `c=8=99.43 / 98.28 agg tok/s` (`DMESG_CLEAN`).
   - Standalone `--phase2` at `175W` (`gpu=4`, `ctx=2,048`): `w8a16_fp16kv` **`101.24 tok/s`**, `w8a16_i8kv` **`100.41 tok/s`**, `fp16` `70.54 tok/s`, `int8_per32` `70.73 tok/s`.
-- **Phase 3B — Zero-ROCm DSpark / MTP Speculative Decoding (`--dspark`, `gpu=4`, `175W`):**
+- **Phase 3B — Zero-ROCm DSpark / MTP Speculative Decoding (`--test-spec dspark`, `gpu=4`, `175W`):**
   - `11` Wave32 HIP kernels in `kernels/hip/inkling2_dspark.hip` (`69/69` ISA audits `wave=32 scratch=0B`, zero `flat_load_`), `16/16` host tests, lossless Leviathan/Chen verification + target conv/KV snapshot rollback (`ConvStateSnapshot`, `runVerifyRange48Visit`).
   - Gate 1 (CPU FP64 parity, `K=7`): `full V=4096` `bb_rel_l2=1.234e-3`, `logits_rel_l2=2.164e-3`, **`7/7` tok match**; `hot V=1024` `logits_rel_l2=2.165e-3`, **`7/7` tok match**.
   - Gate 2 (Closed-loop `48v target + DSpark K=4` lossless greedy): **`16/16` exact tokens (`0` divergence)**.
@@ -202,7 +202,7 @@ Verified on `par1-cs25` (`175W` V620 power cap, `58/58` ISA audits `wave=32 scra
   - Numerical & generation parity vs PyTorch `Inkling2LoopForConditionalGeneration`: `real_step0_logits` **`first_tok=19 (ref=19)`**, **`cos_sim=0.999357`**, `rel_l2=3.942e-2`; `real_gen_megakernel` 8 tokens in **`202.19 ms`** (`"4\n\nI’m trying to get"`); `real_c1_megakernel_vs_batched` **`cos_sim=0.999782`**, `rel_l2=2.107e-2` (`mk=202.19 ms` vs `batched=418.06 ms`).
   - Vision 23L ViT (`real_vit_23L`, 2×2 cells=4): **`rel_l2=4.196e-4`**, `max_abs=1.953e-3`; `real_vit_inject_embeds`: `logit_delta_rel_l2=2.259e-1`.
   - Lossless DSpark spec (`real_dspark_spec`): `lossless=bit_exact` (`2/12` accepted in 5 steps); VRAM prefix snapshot (`P=1280 > 1024`): `radix_hits=1`, `saved_toks=1280`, `bit_exact_toks={ 266, 68014, 1592, 149882 }`; GPU `hix2_sample_logits_f32` (`greedy_k1`, `topk16_u0`, `topp09_u0`): `tok=19 rank=1`; `zero_rocm_maps=true`, `kfd_evicted_ms_delta=0 ms`.
-  - Post-edit regression checks (`--bench-decode-l3` on `--gpu 2`: `128K c=8` `w8a16_fp16kv` `65.88 tok/s` `1.47×`, `w8a16_i8kv` `54.36 tok/s` `1.22×`; `--vision`, `--dspark`, `--bench-sched`, `--test-server` on `--gpu 6`; `--test-loader` on `publish-Inkling-2-Mini-HI2-3.5bpw` `shards=2 keys=1505 hi2_experts=48`, `tokenizer.json` `vocab=200058 merges=424413 roundtrip=exact`) all pass with `kfd_evicted_ms_delta=0 ms`.
+  - Post-edit regression checks (`--bench-decode-l3` on `--gpu 2`: `128K c=8` `w8a16_fp16kv` `65.88 tok/s` `1.47×`, `w8a16_i8kv` `54.36 tok/s` `1.22×`; `--vision`, `--test-spec dspark`, `--bench-sched`, `--test-server` on `--gpu 6`; `--test-loader` on `publish-Inkling-2-Mini-HI2-3.5bpw` `shards=2 keys=1505 hi2_experts=48`, `tokenizer.json` `vocab=200058 merges=424413 roundtrip=exact`) all pass with `kfd_evicted_ms_delta=0 ms`.
 
 ## Phase 4 Status — Single-Process `TP=2,4` Bare-Metal P2P, eBPF & Zero-ROCm Distroless Release
 
@@ -235,7 +235,7 @@ Verified on `par1-cs25` (`192.168.1.84`, V620 GPUs `2, 3, 4, 5, 6, 7` — GPU 0 
   - `--gpu 2 --bench-sched`: `exact_parity=24/24`, `radix_hits=4`, `saved_tok=1024`, `wall=597.20 ms`, `kv_leaks=0`, `hazards_avoided=14`.
   - `--gpu 2 --test-server` & `--tp 2 --gpus 4,5 --test-server` (native and `hix2:distroless`): `5/5` loopback E2E checks PASS (`vision_calls=1`, `kv_leaks=0`, `kfd_evicted_ms_delta=0 ms`).
   - `--gpu 3 --vision`: `clip_bf16 rel_l2=6.290e-4`, `exact rel_l2=7.897e-4`, `vision_vit_23L` `dev_p50=52.76 ms e2e_p50=52.92 ms parity=exact`.
-  - `--gpu 3 --dspark`: `dspark_cpu_parity` `7/7`, `closed_loop` `16/16`, `ctx=2K` `2.920 / 3.076 / 3.338 ms`, `ctx=128K` `8.730 / 9.281 ms`.
+  - `--gpu 3 --test-spec dspark`: `dspark_cpu_parity` `7/7`, `closed_loop` `16/16`, `ctx=2K` `2.920 / 3.076 / 3.338 ms`, `ctx=128K` `8.730 / 9.281 ms`.
 
 ## Build & Run
 
@@ -280,8 +280,8 @@ python3 tools/pr_receipt.py --mode check --gpu 3 --prefill-len 32768,131072
 # Multi-query Infinity Cache L3 Split-KV decode attention (shared-prefix c=4..8 & DSpark K=2..4, 16K..128K)
 ./zig-out/bin/hix2 --backend kfd --gpu 4 --bench-decode-l3
 
-# Phase 3B — Zero-ROCm DSpark / MTP speculative parity & Inkling-2-Mini latency benchmark
-./zig-out/bin/hix2 --backend kfd --gpu 4 --dspark --draft-vocab /home/chenco_adm/.cache/rdna/inkling2-mini-draft-vocab-32768.npy
+# Phase 3B — Zero-ROCm Speculative parity & Inkling-2-Mini latency benchmark (currently `dspark`)
+./zig-out/bin/hix2 --backend kfd --gpu 4 --test-spec dspark --draft-vocab /home/chenco_adm/.cache/rdna/inkling2-mini-draft-vocab-32768.npy
 
 # Phase 3C — .hix2pack (io_uring), multi-shard SafetensorsDir & pure-Zig BPE tokenizer parity check
 ./zig-out/bin/hix2 --test-loader --model-dir /home/chenco_adm/models/Hy4-flash-HI2-v4.1-3.5bpw \

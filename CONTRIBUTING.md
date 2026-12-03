@@ -182,7 +182,7 @@ Measured with Infinity Cache L3 Split-KV FlashAttention active (`kTileThreads=12
 | **48-Visit E2E `w8a16_fp16kv` (`c=4` / `c=8`)** | `1.05×` (`72.41`) / `1.03×` (`106.27`) | — | `81.51 ms` (`49.07 tok/s`, **`1.52×`**) / `123.59 ms` (**`64.73 tok/s`**, **`1.58×`**) |
 | **48-Visit E2E `w8a16_i8kv` (`c=4` / `c=8`)** | `1.01×` (`69.88`) / `1.00×` (`101.86`) | — | `94.93 ms` (`42.13 tok/s`, **`1.34×`**) / `151.03 ms` (`52.97 tok/s`, **`1.32×`**) |
 
-#### 7. Zero-ROCm Inkling-2-Mini DSpark / MTP Speculative Engine (`--dspark --draft-vocab`, `175W` V620 `--gpu 4`, `kfd_evicted_ms_delta=0 ms`)
+#### 7. Zero-ROCm Inkling-2-Mini DSpark / MTP Speculative Engine (`--test-spec dspark --draft-vocab`, `175W` V620 `--gpu 4`, `kfd_evicted_ms_delta=0 ms`)
 
 - **Build & ISA Audit:** `11` Wave32 HIP kernels in `kernels/hip/inkling2_dspark.hip` (`69/69` ISA audits `wave=32 scratch=0B`, zero `flat_load_`; `hix2_dspark_linear`: `vgpr=26/96` `9w/simd` via `global_load_* slc` + `v_dot2`; `hix2_dspark_attn_split`: `vgpr=112/128` `2w/simd`, `lds=8192B`), `16/16` host tests, `zero_rocm_maps=true`.
 - **Gate 1 — CPU FP64 Parity (`K=7`):** Full vocab (`V=4096`): `bb_rel_l2=1.234e-3`, `logits_rel_l2=2.164e-3`, `tok_match=7/7`. Hot vocab (`V=1024`): `logits_rel_l2=2.165e-3`, `tok_match=7/7`.
@@ -212,7 +212,7 @@ Measured with Infinity Cache L3 Split-KV FlashAttention active (`kTileThreads=12
 #### 10. Phase 3D — `HazardTracker`, Block `RadixTree`, Continuous Batching & `io_uring` OpenAI/Anthropic SSE Server (`175W` V620 `--gpu 4`)
 
 - **Continuous-Batching Scheduler (`--bench-sched`, `continuous_batch.zig`, `hazards.zig`, `radix_tree.zig`):** Decode-first chunked prefill (`max_seqs=8`) + block-granular (`16`-token) `RadixTree` prefix cache with `SeqPrefixSnapshot` SWA/conv restore over `KvConvPager`: 4× concurrent shared-prefix requests (`P=256->272`, `gen=6`) achieved **`24/24` exact greedy token parity** vs cold uncached prefill, `radix_hits=4`, `saved_tok=1024`, `wall=647.76 ms`, **`kv_leaks=0`**, `hazards_avoided=24`.
-- **`io_uring` HTTP/1.1 + SSE Server (`--test-server`, `--serve`, `io_uring_http.zig`, `openai_anthropic.zig`):** Direct Linux `IoUring` non-blocking reactor supporting single-process `TP=1, 2, 4` (`--tp <1|2|4> --gpus <csv> --max-seq-len <n> --kv-cache <fp16|int8> --no-dspark`) and passing **`5/5` live loopback E2E checks** (`GET /health`, `GET /v1/models`, `POST /v1/completions`, multimodal base64 PPM `POST /v1/chat/completions` streaming SSE via Queue 1 ViT, `POST /v1/messages` Anthropic SSE streaming) on both `TP=1` and `TP=2` with **`kv_leaks=0`**, `kfd_evicted_ms_delta=0 ms`.
+- **`io_uring` HTTP/1.1 + SSE Server (`--test-server`, `--serve`, `io_uring_http.zig`, `openai_anthropic.zig`):** Direct Linux `IoUring` non-blocking reactor supporting single-process `TP=1, 2, 4` (`--tp <1|2|4> --gpus <csv> --max-seq-len <n> --kv-cache <fp16|int8> --speculator <auto|none|dspark>`) and passing **`5/5` live loopback E2E checks** (`GET /health`, `GET /v1/models`, `POST /v1/completions`, multimodal base64 PPM `POST /v1/chat/completions` streaming SSE via Queue 1 ViT, `POST /v1/messages` Anthropic SSE streaming) on both `TP=1` and `TP=2` with **`kv_leaks=0`**, `kfd_evicted_ms_delta=0 ms`.
 
 #### 11. Real Inkling-2-Mini HI2 v4.1 3.5bpw End-to-End Qualification (`--pack-model`, `--test-real-inkling2`, `par1-cs25 --gpu 4`)
 
@@ -227,7 +227,7 @@ Measured with Infinity Cache L3 Split-KV FlashAttention active (`kTileThreads=12
   - `real_gpu_sample_logits` (`greedy_k1`, `topk16_u0`, `topp09_u0`): `tok=19 rank=1 (argmax=19)`.
 - **Post-Edit Phase 3 Regressions:**
   - `--gpu 2 --bench-decode-l3`: `128K c=8` `w8a16_fp16kv` **`65.88 tok/s` (`1.47×`)**, `w8a16_i8kv` **`54.36 tok/s` (`1.22×`)**, `kfd_evicted_ms_delta=0 ms`.
-  - `--gpu 6 --vision`, `--dspark`, `--bench-sched` (`24/24` exact parity, `wall=589.03 ms`, `kv_leaks=0`), `--test-server` (`5/5` E2E, `kv_leaks=0`), and `--test-loader` (`publish-Inkling-2-Mini-HI2-3.5bpw`: `shards=2 keys=1505 hi2_experts=48`; `tokenizer.json`: `vocab=200058 merges=424413 roundtrip=exact`): all pass with `kfd_evicted_ms_delta=0 ms`.
+  - `--gpu 6 --vision`, `--test-spec dspark`, `--bench-sched` (`24/24` exact parity, `wall=589.03 ms`, `kv_leaks=0`), `--test-server` (`5/5` E2E, `kv_leaks=0`), and `--test-loader` (`publish-Inkling-2-Mini-HI2-3.5bpw`: `shards=2 keys=1505 hi2_experts=48`; `tokenizer.json`: `vocab=200058 merges=424413 roundtrip=exact`): all pass with `kfd_evicted_ms_delta=0 ms`.
 
 #### 12. Phase 4 — Single-Process `TP=2,4` Bare-Metal P2P, eBPF Watchdog & Distroless Baseline (`par1-cs25`, `192.168.1.84`)
 
@@ -239,4 +239,4 @@ Measured with Infinity Cache L3 Split-KV FlashAttention active (`kTileThreads=12
 - **Inkling-2-Mini `TP=1, 2, 4` (`--test-tp`, FP32 Stage E5):**
   - **Real HI2 v4.1:** `TP=1` `24670 MiB`, `itl_2k=22.65 ms (44.2 tok/s)`, `itl_16k=24.01 ms (41.6 tok/s)` -> **`TP=2`** `13278 MiB`, `prefill_cos=0.999858`, `dec0_cos=0.999602`, `12/12` match, `ttft=78.82 ms`, `itl_2k=19.20 ms (52.1 tok/s)`, `itl_16k=20.53 ms (48.7 tok/s)` -> **`TP=4`** `7583 MiB`, `prefill_cos=0.999430`, `dec0_cos=0.999354`, `12/12` match, `ttft=77.82 ms`, `itl_2k=17.29 ms (57.8 tok/s)`, `itl_16k=18.72 ms (53.4 tok/s)`.
   - **Synthetic:** `TP=1` `2525 MiB`, `itl_2k=10.22 ms (97.9 tok/s)` -> `TP=2` `1352 MiB`, `prefill_cos=0.987888`, `dec0_cos=0.986661`, `12/12` match, `itl_2k=9.77 ms (102.3 tok/s)`, `itl_16k=11.17 ms (89.6 tok/s)` -> `TP=4` `766 MiB`, `prefill_cos=0.987156`, `dec0_cos=0.989760`, `12/12` match, `itl_2k=8.54 ms (117.1 tok/s)`, `itl_16k=10.10 ms (99.0 tok/s)`.
-- **Post-Final-Edit Phase 3 Regressions:** `--gpu 4 --phase3` (`L=1024` `1964.1 tok/s`, `L=16384` `1762.9 tok/s`), `--gpu 2 --bench-decode-l3` (`128K c=8` `65.99 tok/s`), `--gpu 2 --bench-sched` (`24/24`, `581.05 ms`, `kv_leaks=0`), `--gpu 2 --test-server` (`5/5`, `kv_leaks=0`), `--gpu 3 --vision` (`dev_p50=52.76 ms`), `--gpu 3 --dspark` (`7/7`, `16/16`, `ctx=2K K=2..7` `2.920..3.338 ms`).
+- **Post-Final-Edit Phase 3 Regressions:** `--gpu 4 --phase3` (`L=1024` `1964.1 tok/s`, `L=16384` `1762.9 tok/s`), `--gpu 2 --bench-decode-l3` (`128K c=8` `65.99 tok/s`), `--gpu 2 --bench-sched` (`24/24`, `581.05 ms`, `kv_leaks=0`), `--gpu 2 --test-server` (`5/5`, `kv_leaks=0`), `--gpu 3 --vision` (`dev_p50=52.76 ms`), `--gpu 3 --test-spec dspark` (`7/7`, `16/16`, `ctx=2K K=2..7` `2.920..3.338 ms`).

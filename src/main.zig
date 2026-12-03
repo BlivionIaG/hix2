@@ -459,8 +459,8 @@ fn printUsage(out: anytype) !void {
         \\  --gpus <csv>            Comma-separated KFD GPU indices (e.g. 4,5 or 4,5,6,7)
         \\  --gpu <n>               Single GPU index (default: 0)
         \\  --max-seq-len <n>       Maximum KV context length (default: 4096)
-        \\  --kv-cache <fp16|int8>  KV cache precision (default: int8)
-        \\  --no-dspark             Disable DSpark speculative decoding in --serve
+        \\  --kv-cache <fp16|int8>            KV cache precision (default: int8)
+        \\  --speculator <auto|none|dspark>   Speculative decoder mode (default: auto)
         \\  --hsaco-dir <dir>       Override offline .hsaco kernel directory
         \\  --pack-model <dir>      Repack safetensors directory into .hix2pack
         \\  --pack-out <path>       Output .hix2pack path (default: /tmp/inkling2-mini-hi2v41.hix2pack)
@@ -469,7 +469,7 @@ fn printUsage(out: anytype) !void {
         \\  --smoke                 Run Phase 0/1A doorbell + FWHT-128 + HI2 GEMV smoke checks
         \\  --phase1b | --phase2 | --contract | --concurrency | --phase3
         \\  --prefill-len <n>       --prefill-chunk <n>   --iters <n>
-        \\  --bench-attn | --bench-decode-l3 | --dspark | --vision | --bench-sched
+        \\  --bench-attn | --bench-decode-l3 | --test-spec [dspark] | --vision | --bench-sched
         \\  --test-loader --model-dir <dir> | --test-real-inkling2
         \\  --test-server | --test-p2p | --test-tp | --test-ebpf
         \\  --ref <path>            Reference binary fixture for parity suites
@@ -477,6 +477,32 @@ fn printUsage(out: anytype) !void {
         \\  -h, --help              Show this help message
         \\
     , .{});
+}
+
+fn loadDsparkKernels(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    hsaco_dir: []const u8,
+) !dspark.DsparkKernels {
+    var path_buf: [512]u8 = undefined;
+    const ds_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_dspark.hsaco", .{hsaco_dir});
+    const ds_elf = try std.Io.Dir.cwd().readFileAlloc(io, ds_path, allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(ds_elf);
+    const ds_mod = try device.loadHsaco(0, ds_elf);
+    return .{
+        .mix_rms = try device.getKernel(ds_mod, "hix2_dspark_mix_rms"),
+        .embed_block = try device.getKernel(ds_mod, "hix2_dspark_embed_block"),
+        .add_rmsnorm = try device.getKernel(ds_mod, "hix2_dspark_add_rmsnorm"),
+        .silu_mul = try device.getKernel(ds_mod, "hix2_dspark_silu_mul"),
+        .linear = try device.getKernel(ds_mod, "hix2_dspark_linear"),
+        .qkv_prep = try device.getKernel(ds_mod, "hix2_dspark_qkv_prep"),
+        .attn_split = try device.getKernel(ds_mod, "hix2_dspark_attn_split"),
+        .attn_combine = try device.getKernel(ds_mod, "hix2_dspark_attn_combine"),
+        .markov_step = try device.getKernel(ds_mod, "hix2_dspark_markov_step"),
+        .head_logits = try device.getKernel(ds_mod, "hix2_dspark_head_logits"),
+        .argmax = try device.getKernel(ds_mod, "hix2_dspark_argmax"),
+    };
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -501,7 +527,7 @@ pub fn main(init: std.process.Init) !void {
     var run_bench_attn = false;
     var run_bench_decode_l3 = false;
     var run_phase3 = false;
-    var run_dspark = false;
+    var test_spec: ?continuous_batch.SpeculatorKind = null;
     var run_vision = false;
     var draft_vocab_path: ?[]const u8 = null;
     var prefill_len: usize = 16384;
@@ -520,7 +546,7 @@ pub fn main(init: std.process.Init) !void {
     var serve_port: u16 = 8000;
     var max_seq_len: usize = 4096;
     var kv_cache_mode: kv_conv_pager.KvCacheMode = .int8_per32;
-    var no_dspark = false;
+    var speculator_mode: continuous_batch.SpeculatorMode = .auto;
     var tp_world: u32 = 1;
     var gpus_csv: ?[]const u8 = null;
     var run_test_p2p = false;
@@ -568,8 +594,19 @@ pub fn main(init: std.process.Init) !void {
             run_bench_decode_l3 = true;
         } else if (std.mem.eql(u8, arg, "--phase3")) {
             run_phase3 = true;
-        } else if (std.mem.eql(u8, arg, "--dspark")) {
-            run_dspark = true;
+        } else if (std.mem.eql(u8, arg, "--test-spec")) {
+            var look = arg_it;
+            if (look.next()) |peek| {
+                if (!std.mem.startsWith(u8, peek, "-")) {
+                    _ = arg_it.next();
+                    test_spec = continuous_batch.parseSpeculatorKind(peek) catch {
+                        try out.print("Error: unknown --test-spec '{s}' (supported: dspark)\n", .{peek});
+                        return error.InvalidArgs;
+                    };
+                    continue;
+                }
+            }
+            test_spec = .dspark;
         } else if (std.mem.eql(u8, arg, "--vision")) {
             run_vision = true;
         } else if (std.mem.eql(u8, arg, "--draft-vocab")) {
@@ -618,8 +655,12 @@ pub fn main(init: std.process.Init) !void {
             } else {
                 return error.InvalidArgs;
             }
-        } else if (std.mem.eql(u8, arg, "--no-dspark")) {
-            no_dspark = true;
+        } else if (std.mem.eql(u8, arg, "--speculator")) {
+            const sv = arg_it.next() orelse return error.InvalidArgs;
+            speculator_mode = continuous_batch.parseSpeculatorMode(sv) catch {
+                try out.print("Error: unknown --speculator '{s}' (expected auto, none, or dspark)\n", .{sv});
+                return error.InvalidArgs;
+            };
         } else if (std.mem.eql(u8, arg, "--tp")) {
             const tv = arg_it.next() orelse return error.InvalidArgs;
             tp_world = try std.fmt.parseInt(u32, tv, 10);
@@ -637,7 +678,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const run_smoke = explicit_smoke or (!run_phase1b and !run_phase2 and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_phase3 and !run_dspark and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_loader and pack_model_dir == null);
+    const run_smoke = explicit_smoke or (!run_phase1b and !run_phase2 and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_phase3 and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_loader and pack_model_dir == null);
 
     if (pack_model_dir) |pmd| {
         const pout = pack_out_path orelse "/tmp/inkling2-mini-hi2v41.hix2pack";
@@ -646,7 +687,7 @@ pub fn main(init: std.process.Init) !void {
             pmd, pout, hdr.num_entries, hdr.payload_bytes, hdr.meta.flags,
         });
         try out.flush();
-        if (!run_smoke and !run_test_loader and !run_phase1b and !run_phase2 and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_phase3 and !run_dspark and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf) {
+        if (!run_smoke and !run_test_loader and !run_phase1b and !run_phase2 and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_phase3 and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf) {
             return;
         }
         if (pack_file_path == null) pack_file_path = pout;
@@ -657,7 +698,7 @@ pub fn main(init: std.process.Init) !void {
         if (tokenizer_path) |tp| {
             try tokenizer.runTokenizerSelfTest(allocator, tp, out);
         }
-        if (!run_smoke and !run_phase1b and !run_phase2 and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_phase3 and !run_dspark and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf) {
+        if (!run_smoke and !run_phase1b and !run_phase2 and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_phase3 and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf) {
             return;
         }
     }
@@ -745,7 +786,7 @@ pub fn main(init: std.process.Init) !void {
     var fwht_scale_k_opt: ?hal.KernelDesc = null;
     var gemv_k_opt: ?hal.KernelDesc = null;
 
-    const need_p1b_or_later = run_phase1b or run_phase2 or run_phase3 or run_contract or run_concurrency or run_bench_decode_l3 or run_dspark or run_bench_sched or run_test_server or run_serve or run_test_real_inkling2;
+    const need_p1b_or_later = run_phase1b or run_phase2 or run_phase3 or run_contract or run_concurrency or run_bench_decode_l3 or (test_spec != null) or run_bench_sched or run_test_server or run_serve or run_test_real_inkling2;
     if (run_smoke or need_p1b_or_later) {
         const fwht_path = try std.fmt.bufPrint(&path_buf, "{s}/fwht128_dpp.hsaco", .{hsaco_dir});
         const fwht_elf = try std.Io.Dir.cwd().readFileAlloc(io, fwht_path, allocator, .limited(8 * 1024 * 1024));
@@ -953,7 +994,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        if (run_phase3 or run_dspark or run_bench_sched or run_test_server or run_serve or run_test_real_inkling2) {
+        if (run_phase3 or test_spec != null or run_bench_sched or run_test_server or run_serve or run_test_real_inkling2) {
             var p3_k = try prefill.loadPhase3KernelsForDev(allocator, io, device, hsaco_dir, 0, false);
 
             if (run_phase3) {
@@ -975,26 +1016,13 @@ pub fn main(init: std.process.Init) !void {
                 );
             }
 
-            if (run_dspark) {
-                const ds_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_dspark.hsaco", .{hsaco_dir});
-                const ds_elf = try std.Io.Dir.cwd().readFileAlloc(io, ds_path, allocator, .limited(16 * 1024 * 1024));
-                defer allocator.free(ds_elf);
-                const ds_mod = try device.loadHsaco(0, ds_elf);
-
-                const dk = dspark.DsparkKernels{
-                    .mix_rms = try device.getKernel(ds_mod, "hix2_dspark_mix_rms"),
-                    .embed_block = try device.getKernel(ds_mod, "hix2_dspark_embed_block"),
-                    .add_rmsnorm = try device.getKernel(ds_mod, "hix2_dspark_add_rmsnorm"),
-                    .silu_mul = try device.getKernel(ds_mod, "hix2_dspark_silu_mul"),
-                    .linear = try device.getKernel(ds_mod, "hix2_dspark_linear"),
-                    .qkv_prep = try device.getKernel(ds_mod, "hix2_dspark_qkv_prep"),
-                    .attn_split = try device.getKernel(ds_mod, "hix2_dspark_attn_split"),
-                    .attn_combine = try device.getKernel(ds_mod, "hix2_dspark_attn_combine"),
-                    .markov_step = try device.getKernel(ds_mod, "hix2_dspark_markov_step"),
-                    .head_logits = try device.getKernel(ds_mod, "hix2_dspark_head_logits"),
-                    .argmax = try device.getKernel(ds_mod, "hix2_dspark_argmax"),
-                };
-                try dspark.runDsparkSuite(allocator, io, device, q, &sig, dk, p3_k, mem_kind, draft_vocab_path, out);
+            if (test_spec) |kind| {
+                switch (kind) {
+                    .dspark => {
+                        const dk = try loadDsparkKernels(io, allocator, device, hsaco_dir);
+                        try dspark.runDsparkSuite(allocator, io, device, q, &sig, dk, p3_k, mem_kind, draft_vocab_path, out);
+                    },
+                }
             }
 
             if (run_bench_sched or run_test_server or run_serve or run_test_real_inkling2) {
@@ -1046,23 +1074,7 @@ pub fn main(init: std.process.Init) !void {
                 };
                 p3_k.vis_inject = vk_s.inject_embeds;
 
-                const ds_s_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_dspark.hsaco", .{hsaco_dir});
-                const ds_s_elf = try std.Io.Dir.cwd().readFileAlloc(io, ds_s_path, allocator, .limited(16 * 1024 * 1024));
-                defer allocator.free(ds_s_elf);
-                const ds_s_mod = try device.loadHsaco(0, ds_s_elf);
-                const dk_s = dspark.DsparkKernels{
-                    .mix_rms = try device.getKernel(ds_s_mod, "hix2_dspark_mix_rms"),
-                    .embed_block = try device.getKernel(ds_s_mod, "hix2_dspark_embed_block"),
-                    .add_rmsnorm = try device.getKernel(ds_s_mod, "hix2_dspark_add_rmsnorm"),
-                    .silu_mul = try device.getKernel(ds_s_mod, "hix2_dspark_silu_mul"),
-                    .linear = try device.getKernel(ds_s_mod, "hix2_dspark_linear"),
-                    .qkv_prep = try device.getKernel(ds_s_mod, "hix2_dspark_qkv_prep"),
-                    .attn_split = try device.getKernel(ds_s_mod, "hix2_dspark_attn_split"),
-                    .attn_combine = try device.getKernel(ds_s_mod, "hix2_dspark_attn_combine"),
-                    .markov_step = try device.getKernel(ds_s_mod, "hix2_dspark_markov_step"),
-                    .head_logits = try device.getKernel(ds_s_mod, "hix2_dspark_head_logits"),
-                    .argmax = try device.getKernel(ds_s_mod, "hix2_dspark_argmax"),
-                };
+                const dk_s = try loadDsparkKernels(io, allocator, device, hsaco_dir);
 
                 if (run_bench_sched) {
                     try continuous_batch.runSchedulerBenchSuite(allocator, device, q, p3_k, bk_s, vk_s, mem_kind, out);
@@ -1075,6 +1087,10 @@ pub fn main(init: std.process.Init) !void {
                     try runRealInkling2Suite(allocator, io, device, q, &sig, mem_kind, pfp, ref_path, draft_vocab_path, tokenizer_path, p3_k, bk_s, vk_s, dk_s, out);
                 }
                 if (run_test_server or run_serve) {
+                    if (speculator_mode == .dspark and tp_world > 1) {
+                        try out.print("Error: --speculator dspark is currently supported on TP=1 only\n", .{});
+                        return error.InvalidArgs;
+                    }
                     const blocks_per_visit: usize = @max(512, (max_seq_len + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE + 16);
                     var eng = if (tp_world > 1)
                         try continuous_batch.ContinuousBatchEngine.initTp(
@@ -1095,11 +1111,15 @@ pub fn main(init: std.process.Init) !void {
                             max_seq_len,
                         )
                     else if (pack_file_path) |pfp|
-                        try continuous_batch.ContinuousBatchEngine.initFromPack(allocator, io, device, q, mem_kind, pfp, draft_vocab_path, kv_cache_mode, p3_k, bk_s, vk_s, dk_s, blocks_per_visit, max_seq_len)
+                        try continuous_batch.ContinuousBatchEngine.initFromPack(allocator, io, device, q, mem_kind, pfp, draft_vocab_path, kv_cache_mode, p3_k, bk_s, vk_s, if (speculator_mode == .none) null else dk_s, blocks_per_visit, max_seq_len)
                     else
                         try continuous_batch.ContinuousBatchEngine.init(allocator, device, q, mem_kind, kv_cache_mode, p3_k, bk_s, vk_s);
                     defer eng.deinit();
-                    if (no_dspark or tp_world > 1) eng.enable_dspark = false;
+                    if (speculator_mode == .none or tp_world > 1) eng.enable_dspark = false;
+                    if (speculator_mode == .dspark and eng.dm == null) {
+                        try out.print("Error: --speculator dspark requested, but no DSpark weights were loaded (requires --pack-file with DSpark weights)\n", .{});
+                        return error.InvalidArgs;
+                    }
 
                     var opt_tok: ?tokenizer.BpeTokenizer = if (tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(allocator, tp) else null;
                     defer if (opt_tok) |*t| t.deinit();
@@ -1111,11 +1131,12 @@ pub fn main(init: std.process.Init) !void {
                     if (run_serve) {
                         const integ = ebpf_monitor.checkHostIntegrity(null, false);
                         const vm_t = ebpf_monitor.snapshotTelemetry(io, allocator);
-                        try out.print("[hix2-serve] tp={d} max_seq_len={d} kv={s} dspark={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n", .{
+                        const active_spec: []const u8 = if (eng.enable_dspark and eng.dm != null) "dspark" else "none";
+                        try out.print("[hix2-serve] tp={d} max_seq_len={d} kv={s} speculator={s} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n", .{
                             tp_world,
                             max_seq_len,
                             @tagName(kv_cache_mode),
-                            eng.enable_dspark and eng.dm != null,
+                            active_spec,
                             integ.memlock_unlimited,
                             integ.compact_unevictable_allowed,
                             vm_t.evicted_ms,
