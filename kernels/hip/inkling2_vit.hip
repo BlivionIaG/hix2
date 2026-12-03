@@ -763,6 +763,10 @@ void hix2_vit_inject_embeds(Hix2VitInjectArgs args) {
 #endif
 }
 
+__device__ __forceinline__ uint16_t vit_f16_bits(_Float16 v) {
+    return __builtin_bit_cast(uint16_t, v);
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void hix2_vit_rgb_to_cells(Hix2VitRgbToCellsArgs args) {
 #if defined(HIX2_RDNA2)
@@ -773,25 +777,42 @@ void hix2_vit_rgb_to_cells(Hix2VitRgbToCellsArgs args) {
     const uint32_t cr = cell_idx / args.cols;
     const uint32_t cc = cell_idx - cr * args.cols;
     const auto rgb = reinterpret_cast<G_CPTR(uint8_t)>(args.rgb_va);
-    const auto dst = reinterpret_cast<G_PTR(_Float16)>(args.cells_va) +
-                     static_cast<size_t>(args.cell_base + cell_idx) * kCellElems;
-    const _Float16 neg1 = static_cast<_Float16>(-1.0f);
+    const auto dst_u32 = reinterpret_cast<G_PTR(uint32_t)>(
+        reinterpret_cast<G_PTR(_Float16)>(args.cells_va) +
+        static_cast<size_t>(args.cell_base + cell_idx) * kCellElems);
+    const uint16_t neg1_u = vit_f16_bits(static_cast<_Float16>(-1.0f));
+    const uint32_t neg1_pair = static_cast<uint32_t>(neg1_u) | (static_cast<uint32_t>(neg1_u) << 16);
 
-    for (uint32_t pix = threadIdx.x; pix < static_cast<uint32_t>(kCellPixels * kCellPixels); pix += blockDim.x) {
-        const uint32_t ly = pix / static_cast<uint32_t>(kCellPixels);
-        const uint32_t lx = pix - ly * static_cast<uint32_t>(kCellPixels);
+    constexpr uint32_t kPairsPerRow = kCellPixels / 2u;
+    constexpr uint32_t kPairsPerCell = kCellPixels * kPairsPerRow;
+
+    for (uint32_t pair = threadIdx.x; pair < kPairsPerCell; pair += blockDim.x) {
+        const uint32_t ly = pair / kPairsPerRow;
+        const uint32_t lx0 = (pair - ly * kPairsPerRow) << 1u;
         const uint32_t py = cr * static_cast<uint32_t>(kCellPixels) + ly;
-        const uint32_t px = cc * static_cast<uint32_t>(kCellPixels) + lx;
-        const size_t d_off = static_cast<size_t>(pix) * 3u;
-        if (px < args.width && py < args.height) {
-            const size_t s_off = (static_cast<size_t>(py) * args.stride_px + px) * 3u;
-            dst[d_off + 0u] = static_cast<_Float16>(static_cast<float>(rgb[s_off + 0u]));
-            dst[d_off + 1u] = static_cast<_Float16>(static_cast<float>(rgb[s_off + 1u]));
-            dst[d_off + 2u] = static_cast<_Float16>(static_cast<float>(rgb[s_off + 2u]));
+        const uint32_t px0 = cc * static_cast<uint32_t>(kCellPixels) + lx0;
+
+        uint16_t r0 = neg1_u, g0 = neg1_u, b0 = neg1_u;
+        uint16_t r1 = neg1_u, g1 = neg1_u, b1 = neg1_u;
+        if (py < args.height && px0 < args.width) {
+            const size_t s0 = (static_cast<size_t>(py) * args.stride_px + px0) * 3u;
+            r0 = vit_f16_bits(static_cast<_Float16>(static_cast<float>(rgb[s0 + 0u])));
+            g0 = vit_f16_bits(static_cast<_Float16>(static_cast<float>(rgb[s0 + 1u])));
+            b0 = vit_f16_bits(static_cast<_Float16>(static_cast<float>(rgb[s0 + 2u])));
+            if (px0 + 1u < args.width) {
+                r1 = vit_f16_bits(static_cast<_Float16>(static_cast<float>(rgb[s0 + 3u])));
+                g1 = vit_f16_bits(static_cast<_Float16>(static_cast<float>(rgb[s0 + 4u])));
+                b1 = vit_f16_bits(static_cast<_Float16>(static_cast<float>(rgb[s0 + 5u])));
+            }
+            const size_t d3 = static_cast<size_t>(pair) * 3u;
+            dst_u32[d3 + 0u] = static_cast<uint32_t>(r0) | (static_cast<uint32_t>(g0) << 16);
+            dst_u32[d3 + 1u] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(r1) << 16);
+            dst_u32[d3 + 2u] = static_cast<uint32_t>(g1) | (static_cast<uint32_t>(b1) << 16);
         } else {
-            dst[d_off + 0u] = neg1;
-            dst[d_off + 1u] = neg1;
-            dst[d_off + 2u] = neg1;
+            const size_t d3 = static_cast<size_t>(pair) * 3u;
+            dst_u32[d3 + 0u] = neg1_pair;
+            dst_u32[d3 + 1u] = neg1_pair;
+            dst_u32[d3 + 2u] = neg1_pair;
         }
     }
 #endif
@@ -808,39 +829,76 @@ void hix2_vit_nv12_to_cells(Hix2VitNv12ToCellsArgs args) {
     const uint32_t cc = cell_idx - cr * args.cols;
     const auto y_ptr = reinterpret_cast<G_CPTR(uint8_t)>(args.y_va);
     const auto uv_ptr = reinterpret_cast<G_CPTR(uint8_t)>(args.uv_va);
-    const auto dst = reinterpret_cast<G_PTR(_Float16)>(args.cells_va) +
-                     static_cast<size_t>(args.cell_base + cell_idx) * kCellElems;
-    const _Float16 neg1 = static_cast<_Float16>(-1.0f);
+    const auto dst_u32 = reinterpret_cast<G_PTR(uint32_t)>(
+        reinterpret_cast<G_PTR(_Float16)>(args.cells_va) +
+        static_cast<size_t>(args.cell_base + cell_idx) * kCellElems);
+    const uint16_t neg1_u = vit_f16_bits(static_cast<_Float16>(-1.0f));
+    const uint32_t neg1_pair = static_cast<uint32_t>(neg1_u) | (static_cast<uint32_t>(neg1_u) << 16);
 
-    for (uint32_t pix = threadIdx.x; pix < static_cast<uint32_t>(kCellPixels * kCellPixels); pix += blockDim.x) {
-        const uint32_t ly = pix / static_cast<uint32_t>(kCellPixels);
-        const uint32_t lx = pix - ly * static_cast<uint32_t>(kCellPixels);
+    constexpr uint32_t kPairsPerRow = kCellPixels / 2u;
+    constexpr uint32_t kPairsPerCell = kCellPixels * kPairsPerRow;
+
+    for (uint32_t pair = threadIdx.x; pair < kPairsPerCell; pair += blockDim.x) {
+        const uint32_t ly = pair / kPairsPerRow;
+        const uint32_t lx0 = (pair - ly * kPairsPerRow) << 1u;
         const uint32_t py = cr * static_cast<uint32_t>(kCellPixels) + ly;
-        const uint32_t px = cc * static_cast<uint32_t>(kCellPixels) + lx;
-        const size_t d_off = static_cast<size_t>(pix) * 3u;
-        if (px < args.width && py < args.height) {
-            const float yv = static_cast<float>(y_ptr[static_cast<size_t>(py) * args.y_pitch + px]);
-            if (args.is_gray != 0u) {
-                const _Float16 g = static_cast<_Float16>(yv);
-                dst[d_off + 0u] = g;
-                dst[d_off + 1u] = g;
-                dst[d_off + 2u] = g;
-            } else {
-                const size_t uv_idx = static_cast<size_t>(py >> 1) * args.uv_pitch + (px & ~1u);
-                const float cb = static_cast<float>(uv_ptr[uv_idx + 0u]) - 128.0f;
-                const float cr_f = static_cast<float>(uv_ptr[uv_idx + 1u]) - 128.0f;
-                const float rf = rintf(fminf(fmaxf(yv + 1.40200f * cr_f, 0.0f), 255.0f));
-                const float gf = rintf(fminf(fmaxf(yv - 0.344136f * cb - 0.714136f * cr_f, 0.0f), 255.0f));
-                const float bf = rintf(fminf(fmaxf(yv + 1.77200f * cb, 0.0f), 255.0f));
-                dst[d_off + 0u] = static_cast<_Float16>(rf);
-                dst[d_off + 1u] = static_cast<_Float16>(gf);
-                dst[d_off + 2u] = static_cast<_Float16>(bf);
+        const uint32_t px0 = cc * static_cast<uint32_t>(kCellPixels) + lx0;
+        const size_t d3 = static_cast<size_t>(pair) * 3u;
+
+        if (py >= args.height || px0 >= args.width) {
+            dst_u32[d3 + 0u] = neg1_pair;
+            dst_u32[d3 + 1u] = neg1_pair;
+            dst_u32[d3 + 2u] = neg1_pair;
+            continue;
+        }
+
+        const bool has_p1 = (px0 + 1u) < args.width;
+        const size_t y_off = static_cast<size_t>(py) * args.y_pitch + px0;
+        float y0 = 0.0f;
+        float y1 = 0.0f;
+        if (has_p1) {
+            const uint16_t y_pair = *reinterpret_cast<G_CPTR(uint16_t)>(y_ptr + y_off);
+            y0 = static_cast<float>(y_pair & 0xFFu);
+            y1 = static_cast<float>(y_pair >> 8);
+        } else {
+            y0 = static_cast<float>(y_ptr[y_off]);
+        }
+
+        uint16_t r0 = 0, g0 = 0, b0 = 0;
+        uint16_t r1 = neg1_u, g1 = neg1_u, b1 = neg1_u;
+        if (args.is_gray != 0u) {
+            const uint16_t g0_u = vit_f16_bits(static_cast<_Float16>(y0));
+            r0 = g0_u;
+            g0 = g0_u;
+            b0 = g0_u;
+            if (has_p1) {
+                const uint16_t g1_u = vit_f16_bits(static_cast<_Float16>(y1));
+                r1 = g1_u;
+                g1 = g1_u;
+                b1 = g1_u;
             }
         } else {
-            dst[d_off + 0u] = neg1;
-            dst[d_off + 1u] = neg1;
-            dst[d_off + 2u] = neg1;
+            const size_t uv_idx = static_cast<size_t>(py >> 1) * args.uv_pitch + px0;
+            const uint16_t uv_pair = *reinterpret_cast<G_CPTR(uint16_t)>(uv_ptr + uv_idx);
+            const float cb = static_cast<float>(uv_pair & 0xFFu) - 128.0f;
+            const float cr_f = static_cast<float>(uv_pair >> 8) - 128.0f;
+            const float r_c = 1.40200f * cr_f;
+            const float g_c = -0.344136f * cb - 0.714136f * cr_f;
+            const float b_c = 1.77200f * cb;
+
+            r0 = vit_f16_bits(static_cast<_Float16>(rintf(fminf(fmaxf(y0 + r_c, 0.0f), 255.0f))));
+            g0 = vit_f16_bits(static_cast<_Float16>(rintf(fminf(fmaxf(y0 + g_c, 0.0f), 255.0f))));
+            b0 = vit_f16_bits(static_cast<_Float16>(rintf(fminf(fmaxf(y0 + b_c, 0.0f), 255.0f))));
+            if (has_p1) {
+                r1 = vit_f16_bits(static_cast<_Float16>(rintf(fminf(fmaxf(y1 + r_c, 0.0f), 255.0f))));
+                g1 = vit_f16_bits(static_cast<_Float16>(rintf(fminf(fmaxf(y1 + g_c, 0.0f), 255.0f))));
+                b1 = vit_f16_bits(static_cast<_Float16>(rintf(fminf(fmaxf(y1 + b_c, 0.0f), 255.0f))));
+            }
         }
+
+        dst_u32[d3 + 0u] = static_cast<uint32_t>(r0) | (static_cast<uint32_t>(g0) << 16);
+        dst_u32[d3 + 1u] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(r1) << 16);
+        dst_u32[d3 + 2u] = static_cast<uint32_t>(g1) | (static_cast<uint32_t>(b1) << 16);
     }
 #endif
 }

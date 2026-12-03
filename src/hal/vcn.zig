@@ -453,6 +453,36 @@ fn alignUpU64(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
 }
 
+const VaRange = struct {
+    va: u64,
+    size: usize,
+};
+
+pub const VcnSlot = struct {
+    bs_bo: DrmBo = .{ .handle = 0, .va = 0, .size = 0 },
+    bs_cpu: ?[]u8 = null,
+    ib_bo: DrmBo = .{ .handle = 0, .va = 0, .size = 0 },
+    ib_cpu: ?[]u8 = null,
+    dst_bo: DrmBo = .{ .handle = 0, .va = 0, .size = 0 },
+    dmabuf_fd: i32 = -1,
+    bo_list_handle: u32 = 0,
+    pending_cs: u64 = 0,
+    has_pending_cs: bool = false,
+    dst_generation: u64 = 0,
+};
+
+pub const DecodedFrameView = struct {
+    dmabuf_fd: i32,
+    bo_size: usize,
+    dst_generation: u64,
+    width: u32,
+    height: u32,
+    y_pitch: u32,
+    uv_offset: u32,
+    uv_pitch: u32,
+    is_gray: bool,
+};
+
 pub const VcnContext = struct {
     probe: VcnProbeInfo,
     fd: ?linux.fd_t,
@@ -461,6 +491,8 @@ pub const VcnContext = struct {
     va_max: u64 = 0,
     va_align: u64 = 65536,
     jpeg_ib_size_align: u32 = 16,
+    free_vas: [32]VaRange = undefined,
+    free_va_count: usize = 0,
 
     pub fn openForRenderMinor(allocator: std.mem.Allocator, drm_render_minor: u32) !VcnContext {
         if (drm_render_minor == 0) {
@@ -553,9 +585,24 @@ pub const VcnContext = struct {
 
     fn allocDrmBo(self: *VcnContext, fd: linux.fd_t, raw_size: usize, domain: u64, flags: u64) !DrmBo {
         const bo_size = alignUp(@max(raw_size, 4096), 4096);
-        const va = alignUpU64(self.va_cursor, self.va_align);
-        if (self.va_max != 0 and va + bo_size > self.va_max) return error.OutOfMemory;
-        self.va_cursor = va + alignUpU64(bo_size, self.va_align);
+        var va: u64 = 0;
+        var reused = false;
+        for (0..self.free_va_count) |fi| {
+            if (self.free_vas[fi].size == bo_size) {
+                va = self.free_vas[fi].va;
+                self.free_va_count -= 1;
+                if (fi < self.free_va_count) {
+                    self.free_vas[fi] = self.free_vas[self.free_va_count];
+                }
+                reused = true;
+                break;
+            }
+        }
+        if (!reused) {
+            va = alignUpU64(self.va_cursor, self.va_align);
+            if (self.va_max != 0 and va + bo_size > self.va_max) return error.OutOfMemory;
+            self.va_cursor = va + alignUpU64(bo_size, self.va_align);
+        }
 
         var gc = DrmAmdgpuGemCreate{
             .in = .{
@@ -583,7 +630,7 @@ pub const VcnContext = struct {
         return .{ .handle = handle, .va = va, .size = bo_size };
     }
 
-    fn freeDrmBo(_: *VcnContext, fd: linux.fd_t, bo: DrmBo) void {
+    fn freeDrmBo(self: *VcnContext, fd: linux.fd_t, bo: DrmBo) void {
         var gva = DrmAmdgpuGemVa{
             .handle = bo.handle,
             .operation = AMDGPU_VA_OP_UNMAP,
@@ -594,6 +641,13 @@ pub const VcnContext = struct {
         _ = linux.ioctl(fd, DRM_IOCTL_AMDGPU_GEM_VA, @intFromPtr(&gva));
         var cl = DrmGemClose{ .handle = bo.handle };
         _ = linux.ioctl(fd, DRM_IOCTL_GEM_CLOSE, @intFromPtr(&cl));
+
+        if (bo.va + alignUpU64(bo.size, self.va_align) == self.va_cursor) {
+            self.va_cursor = bo.va;
+        } else if (self.free_va_count < self.free_vas.len) {
+            self.free_vas[self.free_va_count] = .{ .va = bo.va, .size = bo.size };
+            self.free_va_count += 1;
+        }
     }
 
     fn mapCpuBo(_: *VcnContext, fd: linux.fd_t, bo: DrmBo) ![]u8 {
@@ -610,6 +664,306 @@ pub const VcnContext = struct {
         if (linux.errno(m_rc) != .SUCCESS) return error.MmapFailed;
         const ptr: [*]u8 = @ptrFromInt(m_rc);
         return ptr[0..bo.size];
+    }
+
+    fn emitJpegIb(
+        ib_u32: [*]u32,
+        bs_va: u64,
+        bsd_size: u32,
+        dst_va: u64,
+        y_pitch_u: usize,
+        uv_off_u: usize,
+        ib_size_align: u32,
+    ) usize {
+        var n: usize = 0;
+        const emit = struct {
+            inline fn reg(dst: [*]u32, idx: *usize, r: u32, cond: u32, tp: u32, val: u32) void {
+                dst[idx.*] = packetJ(r, cond, tp);
+                dst[idx.* + 1] = val;
+                idx.* += 2;
+            }
+        }.reg;
+
+        // Bitstream direct command sequence (VCN 3.0 / JPEG v3.0)
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_DEC_SOFT_RST, 0, 0, 1);
+        emit(ib_u32, &n, VCNIP_UVD_JRBC_IB_COND_RD_TIMER, 0, 0, 0x01400200);
+        emit(ib_u32, &n, VCNIP_UVD_JRBC_IB_REF_DATA, 0, 0, 1 << 16);
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_DEC_SOFT_RST, 3, 3, 1 << 16);
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_DEC_SOFT_RST, 0, 0, 0);
+        emit(ib_u32, &n, VCNIP_UVD_JRBC_IB_REF_DATA, 0, 0, 0);
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_DEC_SOFT_RST, 3, 3, 1 << 16);
+
+        emit(ib_u32, &n, VCNIP_UVD_LMI_JPEG_READ_64BIT_BAR_HIGH, 0, 0, @intCast(bs_va >> 32));
+        emit(ib_u32, &n, VCNIP_UVD_LMI_JPEG_READ_64BIT_BAR_LOW, 0, 0, @truncate(bs_va));
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_RB_BASE, 0, 0, 0);
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_RB_SIZE, 0, 0, 0xFFFFFFF0);
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_RB_WPTR, 0, 0, bsd_size >> 2);
+
+        // Target direct command sequence (linear NV12/Y8 VRAM surface)
+        const y_pitch_q: u32 = @intCast(y_pitch_u >> 4);
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_PITCH, 0, 0, y_pitch_q);
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_UV_PITCH, 0, 0, y_pitch_q);
+        emit(ib_u32, &n, VCNIP_JPEG_DEC_ADDR_MODE, 0, 0, 0);
+        emit(ib_u32, &n, VCNIP_JPEG_DEC_Y_GFX10_TILING_SURFACE, 0, 0, 0);
+        emit(ib_u32, &n, VCNIP_JPEG_DEC_UV_GFX10_TILING_SURFACE, 0, 0, 0);
+
+        emit(ib_u32, &n, VCNIP_UVD_LMI_JPEG_WRITE_64BIT_BAR_HIGH, 0, 0, @intCast(dst_va >> 32));
+        emit(ib_u32, &n, VCNIP_UVD_LMI_JPEG_WRITE_64BIT_BAR_LOW, 0, 0, @truncate(dst_va));
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_INDEX, 0, 0, 0);
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_DATA, 0, 0, 0);
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_INDEX, 0, 0, 1);
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_DATA, 0, 0, @intCast(uv_off_u));
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_TIER_CNTL2, 0, 0, 0);
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_OUTBUF_RPTR, 0, 0, 0);
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_OUTBUF_CNTL, 0, 0, 0x000014c7);
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_INT_EN, 0, 0, 0xFFFFFFFE);
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_CNTL, 0, 0, 0x6);
+
+        // Wait for JBSI fetch done & outbuf idle, then stop engine
+        emit(ib_u32, &n, VCNIP_UVD_JRBC_IB_REF_DATA, 0, 0, bsd_size >> 2);
+        emit(ib_u32, &n, VCNIP_UVD_JRBC_IB_COND_RD_TIMER, 0, 0, 0x01400200);
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_RB_RPTR, 3, 3, 0xFFFFFFFF);
+        emit(ib_u32, &n, VCNIP_UVD_JRBC_IB_REF_DATA, 0, 0, 0xFFFFFFFF);
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_OUTBUF_WPTR, 3, 3, 0x00000001);
+        emit(ib_u32, &n, VCNIP_UVD_JPEG_CNTL, 0, 0, 0x4);
+
+        const dw_align: usize = @max(@as(usize, ib_size_align), 16);
+        while ((n % dw_align) != 0) {
+            emit(ib_u32, &n, 0, 0, 6, 0); // TYPE6 NOP pair
+        }
+        asm volatile ("sfence" ::: .{ .memory = true });
+        return n;
+    }
+
+    pub fn deinitSlot(self: *VcnContext, slot: *VcnSlot) void {
+        if (slot.has_pending_cs) {
+            self.waitSlot(slot) catch {};
+            slot.has_pending_cs = false;
+        }
+        if (slot.bo_list_handle != 0) {
+            if (self.fd) |fd| {
+                var bl_free = DrmAmdgpuBoList{
+                    .in = .{
+                        .operation = AMDGPU_BO_LIST_OP_DESTROY,
+                        .list_handle = slot.bo_list_handle,
+                        .bo_number = 0,
+                        .bo_info_size = 0,
+                        .bo_info_ptr = 0,
+                    },
+                };
+                _ = linux.ioctl(fd, DRM_IOCTL_AMDGPU_BO_LIST, @intFromPtr(&bl_free));
+            }
+            slot.bo_list_handle = 0;
+        }
+        if (slot.dmabuf_fd >= 0) {
+            _ = linux.close(slot.dmabuf_fd);
+            slot.dmabuf_fd = -1;
+        }
+        if (slot.bs_cpu) |cpu| {
+            _ = linux.munmap(cpu.ptr, cpu.len);
+            slot.bs_cpu = null;
+        }
+        if (slot.ib_cpu) |cpu| {
+            _ = linux.munmap(cpu.ptr, cpu.len);
+            slot.ib_cpu = null;
+        }
+        if (self.fd) |fd| {
+            if (slot.ib_bo.handle != 0) self.freeDrmBo(fd, slot.ib_bo);
+            if (slot.bs_bo.handle != 0) self.freeDrmBo(fd, slot.bs_bo);
+            if (slot.dst_bo.handle != 0) self.freeDrmBo(fd, slot.dst_bo);
+        }
+        slot.* = .{};
+    }
+
+    fn ensureSlotCapacity(
+        self: *VcnContext,
+        fd: linux.fd_t,
+        slot: *VcnSlot,
+        bsd_size: usize,
+        dst_bytes: usize,
+    ) !void {
+        var list_dirty = (slot.bo_list_handle == 0);
+        const destroyBoList = struct {
+            fn f(dev_fd: linux.fd_t, s: *VcnSlot) void {
+                if (s.bo_list_handle != 0) {
+                    var bl_free = DrmAmdgpuBoList{
+                        .in = .{
+                            .operation = AMDGPU_BO_LIST_OP_DESTROY,
+                            .list_handle = s.bo_list_handle,
+                            .bo_number = 0,
+                            .bo_info_size = 0,
+                            .bo_info_ptr = 0,
+                        },
+                    };
+                    _ = linux.ioctl(dev_fd, DRM_IOCTL_AMDGPU_BO_LIST, @intFromPtr(&bl_free));
+                    s.bo_list_handle = 0;
+                }
+            }
+        }.f;
+
+        if (slot.ib_bo.handle == 0) {
+            slot.ib_bo = try self.allocDrmBo(fd, 4096, AMDGPU_GEM_DOMAIN_GTT, AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED);
+            slot.ib_cpu = try self.mapCpuBo(fd, slot.ib_bo);
+            list_dirty = true;
+        }
+
+        if (slot.bs_bo.size < bsd_size) {
+            destroyBoList(fd, slot);
+            const old_bs_sz = slot.bs_bo.size;
+            if (slot.bs_cpu) |cpu| {
+                _ = linux.munmap(cpu.ptr, cpu.len);
+                slot.bs_cpu = null;
+            }
+            if (slot.bs_bo.handle != 0) {
+                self.freeDrmBo(fd, slot.bs_bo);
+                slot.bs_bo = .{ .handle = 0, .va = 0, .size = 0 };
+            }
+            const new_bs_sz = alignUp(@max(bsd_size, @max(old_bs_sz * 2, 256 * 1024)), 4096);
+            slot.bs_bo = try self.allocDrmBo(fd, new_bs_sz, AMDGPU_GEM_DOMAIN_GTT, AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED);
+            slot.bs_cpu = try self.mapCpuBo(fd, slot.bs_bo);
+            list_dirty = true;
+        }
+
+        if (slot.dst_bo.size < dst_bytes) {
+            destroyBoList(fd, slot);
+            const old_dst_sz = slot.dst_bo.size;
+            if (slot.dmabuf_fd >= 0) {
+                _ = linux.close(slot.dmabuf_fd);
+                slot.dmabuf_fd = -1;
+            }
+            if (slot.dst_bo.handle != 0) {
+                self.freeDrmBo(fd, slot.dst_bo);
+                slot.dst_bo = .{ .handle = 0, .va = 0, .size = 0 };
+            }
+            const new_dst_sz = alignUp(@max(dst_bytes, @max(old_dst_sz * 2, 4 * 1024 * 1024)), 65536);
+            slot.dst_bo = try self.allocDrmBo(fd, new_dst_sz, AMDGPU_GEM_DOMAIN_VRAM, AMDGPU_GEM_CREATE_VRAM_CLEARED);
+            var prime_req = DrmPrimeHandle{
+                .handle = slot.dst_bo.handle,
+                .flags = 0x80002, // DRM_CLOEXEC | DRM_RDWR
+                .fd = -1,
+            };
+            try drmIoctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime_req);
+            if (prime_req.fd < 0) return error.IoctlFailed;
+            slot.dmabuf_fd = prime_req.fd;
+            slot.dst_generation += 1;
+            list_dirty = true;
+        }
+
+        if (list_dirty) {
+            destroyBoList(fd, slot);
+            const entries = [_]DrmAmdgpuBoListEntry{
+                .{ .bo_handle = slot.ib_bo.handle },
+                .{ .bo_handle = slot.bs_bo.handle },
+                .{ .bo_handle = slot.dst_bo.handle },
+            };
+            var bo_list_req = DrmAmdgpuBoList{
+                .in = .{
+                    .operation = AMDGPU_BO_LIST_OP_CREATE,
+                    .bo_number = entries.len,
+                    .bo_info_size = @sizeOf(DrmAmdgpuBoListEntry),
+                    .bo_info_ptr = @intFromPtr(&entries),
+                },
+            };
+            try drmIoctl(fd, DRM_IOCTL_AMDGPU_BO_LIST, &bo_list_req);
+            slot.bo_list_handle = bo_list_req.out.list_handle;
+        }
+    }
+
+    pub fn submitJpegToSlot(self: *VcnContext, slot: *VcnSlot, jpeg_bytes: []const u8) !DecodedFrameView {
+        const fd = self.fd orelse return error.Unsupported;
+        if (self.probe.vcn_jpeg_rings == 0 or self.ctx_id == 0) return error.Unsupported;
+        if (slot.has_pending_cs) {
+            try self.waitSlot(slot);
+        }
+
+        const info = try parseJpegHeader(jpeg_bytes);
+        if (!info.is_baseline_yuv420 and !info.is_baseline_gray) return error.UnsupportedJpeg;
+
+        const y_pitch_u: usize = alignUp(info.width, 256);
+        const aligned_h: usize = alignUp(info.height, 16);
+        const uv_off_u: usize = y_pitch_u * aligned_h;
+        const uv_bytes: usize = if (info.is_baseline_gray) 0 else y_pitch_u * (aligned_h / 2);
+        const dst_bytes: usize = alignUp(@max(uv_off_u + uv_bytes, 4096), 4096);
+        const bsd_size: u32 = @intCast(alignUp(jpeg_bytes.len, 128));
+
+        try self.ensureSlotCapacity(fd, slot, @max(@as(usize, bsd_size), 4096), dst_bytes);
+
+        const bs_cpu = slot.bs_cpu orelse return error.MmapFailed;
+        @memcpy(bs_cpu[0..jpeg_bytes.len], jpeg_bytes);
+        if (bsd_size > jpeg_bytes.len) @memset(bs_cpu[jpeg_bytes.len..bsd_size], 0);
+
+        const ib_cpu = slot.ib_cpu orelse return error.MmapFailed;
+        const ib_u32: [*]u32 = @ptrCast(@alignCast(ib_cpu.ptr));
+        const ib_dwords = emitJpegIb(
+            ib_u32,
+            slot.bs_bo.va,
+            bsd_size,
+            slot.dst_bo.va,
+            y_pitch_u,
+            uv_off_u,
+            self.jpeg_ib_size_align,
+        );
+
+        var ib_chunk = DrmAmdgpuCsChunkIb{
+            .va_start = slot.ib_bo.va,
+            .ib_bytes = @intCast(ib_dwords * @sizeOf(u32)),
+            .ip_type = AMDGPU_HW_IP_VCN_JPEG,
+            .ip_instance = 0,
+            .ring = 0,
+        };
+        const chunk = DrmAmdgpuCsChunk{
+            .chunk_id = AMDGPU_CHUNK_ID_IB,
+            .length_dw = @sizeOf(DrmAmdgpuCsChunkIb) / @sizeOf(u32),
+            .chunk_data = @intFromPtr(&ib_chunk),
+        };
+        var chunk_ptrs = [_]u64{@intFromPtr(&chunk)};
+        var cs_req = DrmAmdgpuCs{
+            .in = .{
+                .ctx_id = self.ctx_id,
+                .bo_list_handle = slot.bo_list_handle,
+                .num_chunks = 1,
+                .chunks = @intFromPtr(&chunk_ptrs),
+            },
+        };
+        try drmIoctl(fd, DRM_IOCTL_AMDGPU_CS, &cs_req);
+        slot.pending_cs = cs_req.out.handle;
+        slot.has_pending_cs = true;
+
+        return .{
+            .dmabuf_fd = slot.dmabuf_fd,
+            .bo_size = slot.dst_bo.size,
+            .dst_generation = slot.dst_generation,
+            .width = info.width,
+            .height = info.height,
+            .y_pitch = @intCast(y_pitch_u),
+            .uv_offset = @intCast(uv_off_u),
+            .uv_pitch = @intCast(y_pitch_u),
+            .is_gray = info.is_baseline_gray,
+        };
+    }
+
+    pub fn waitSlot(self: *VcnContext, slot: *VcnSlot) !void {
+        if (!slot.has_pending_cs) return;
+        const fd = self.fd orelse {
+            slot.has_pending_cs = false;
+            return error.Unsupported;
+        };
+        var now_ts: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &now_ts);
+        const now_ns: u64 = @intCast(@as(i128, now_ts.sec) * 1_000_000_000 + now_ts.nsec);
+        var wait_req = DrmAmdgpuWaitCs{
+            .in = .{
+                .handle = slot.pending_cs,
+                .timeout = now_ns + 5_000_000_000,
+                .ip_type = AMDGPU_HW_IP_VCN_JPEG,
+                .ip_instance = 0,
+                .ring = 0,
+                .ctx_id = self.ctx_id,
+            },
+        };
+        try drmIoctl(fd, DRM_IOCTL_AMDGPU_WAIT_CS, &wait_req);
+        slot.has_pending_cs = false;
+        if (wait_req.out.status != 0) return error.Timeout;
     }
 
     pub fn decodeJpegToDmabuf(self: *VcnContext, jpeg_bytes: []const u8) !DecodedDmabuf {
@@ -646,64 +1000,15 @@ pub const VcnContext = struct {
             const ib_cpu = try self.mapCpuBo(fd, ib_bo);
             defer _ = linux.munmap(ib_cpu.ptr, ib_cpu.len);
             const ib_u32: [*]u32 = @ptrCast(@alignCast(ib_cpu.ptr));
-            var n: usize = 0;
-            const emit = struct {
-                inline fn reg(dst: [*]u32, idx: *usize, r: u32, cond: u32, tp: u32, val: u32) void {
-                    dst[idx.*] = packetJ(r, cond, tp);
-                    dst[idx.* + 1] = val;
-                    idx.* += 2;
-                }
-            }.reg;
-
-            // Bitstream direct command sequence (VCN 3.0 / JPEG v3.0)
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_DEC_SOFT_RST, 0, 0, 1);
-            emit(ib_u32, &n, VCNIP_UVD_JRBC_IB_COND_RD_TIMER, 0, 0, 0x01400200);
-            emit(ib_u32, &n, VCNIP_UVD_JRBC_IB_REF_DATA, 0, 0, 1 << 16);
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_DEC_SOFT_RST, 3, 3, 1 << 16);
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_DEC_SOFT_RST, 0, 0, 0);
-            emit(ib_u32, &n, VCNIP_UVD_JRBC_IB_REF_DATA, 0, 0, 0);
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_DEC_SOFT_RST, 3, 3, 1 << 16);
-
-            emit(ib_u32, &n, VCNIP_UVD_LMI_JPEG_READ_64BIT_BAR_HIGH, 0, 0, @intCast(bs_bo.va >> 32));
-            emit(ib_u32, &n, VCNIP_UVD_LMI_JPEG_READ_64BIT_BAR_LOW, 0, 0, @truncate(bs_bo.va));
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_RB_BASE, 0, 0, 0);
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_RB_SIZE, 0, 0, 0xFFFFFFF0);
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_RB_WPTR, 0, 0, bsd_size >> 2);
-
-            // Target direct command sequence (linear NV12/Y8 VRAM surface)
-            const y_pitch_q: u32 = @intCast(y_pitch_u >> 4);
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_PITCH, 0, 0, y_pitch_q);
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_UV_PITCH, 0, 0, y_pitch_q);
-            emit(ib_u32, &n, VCNIP_JPEG_DEC_ADDR_MODE, 0, 0, 0);
-            emit(ib_u32, &n, VCNIP_JPEG_DEC_Y_GFX10_TILING_SURFACE, 0, 0, 0);
-            emit(ib_u32, &n, VCNIP_JPEG_DEC_UV_GFX10_TILING_SURFACE, 0, 0, 0);
-
-            emit(ib_u32, &n, VCNIP_UVD_LMI_JPEG_WRITE_64BIT_BAR_HIGH, 0, 0, @intCast(dst_bo.va >> 32));
-            emit(ib_u32, &n, VCNIP_UVD_LMI_JPEG_WRITE_64BIT_BAR_LOW, 0, 0, @truncate(dst_bo.va));
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_INDEX, 0, 0, 0);
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_DATA, 0, 0, 0);
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_INDEX, 0, 0, 1);
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_DATA, 0, 0, @intCast(uv_off_u));
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_TIER_CNTL2, 0, 0, 0);
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_OUTBUF_RPTR, 0, 0, 0);
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_OUTBUF_CNTL, 0, 0, 0x000014c7);
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_INT_EN, 0, 0, 0xFFFFFFFE);
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_CNTL, 0, 0, 0x6);
-
-            // Wait for JBSI fetch done & outbuf idle, then stop engine
-            emit(ib_u32, &n, VCNIP_UVD_JRBC_IB_REF_DATA, 0, 0, bsd_size >> 2);
-            emit(ib_u32, &n, VCNIP_UVD_JRBC_IB_COND_RD_TIMER, 0, 0, 0x01400200);
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_RB_RPTR, 3, 3, 0xFFFFFFFF);
-            emit(ib_u32, &n, VCNIP_UVD_JRBC_IB_REF_DATA, 0, 0, 0xFFFFFFFF);
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_OUTBUF_WPTR, 3, 3, 0x00000001);
-            emit(ib_u32, &n, VCNIP_UVD_JPEG_CNTL, 0, 0, 0x4);
-
-            const dw_align: usize = @max(@as(usize, self.jpeg_ib_size_align), 16);
-            while ((n % dw_align) != 0) {
-                emit(ib_u32, &n, 0, 0, 6, 0); // TYPE6 NOP pair
-            }
-            ib_dwords = n;
-            asm volatile ("sfence" ::: .{ .memory = true });
+            ib_dwords = emitJpegIb(
+                ib_u32,
+                bs_bo.va,
+                bsd_size,
+                dst_bo.va,
+                y_pitch_u,
+                uv_off_u,
+                self.jpeg_ib_size_align,
+            );
         }
 
         const entries = [_]DrmAmdgpuBoListEntry{
@@ -847,7 +1152,159 @@ pub const TEST_JPEG_64X64 = [_]u8{
     0xd9,
 };
 
-test "DRM AMDGPU VCN ioctl struct sizes, JPEG parser, MJPEG splitter, and PACKETJ" {
+const JpegBitWriter = struct {
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    bit_buf: u64 = 0,
+    bit_len: u6 = 0,
+
+    fn writeBits(self: *JpegBitWriter, code: u32, len: u5) !void {
+        if (len == 0) return;
+        self.bit_buf = (self.bit_buf << len) | @as(u64, code & ((@as(u32, 1) << len) - 1));
+        self.bit_len += len;
+        while (self.bit_len >= 8) {
+            self.bit_len -= 8;
+            const byte: u8 = @intCast((self.bit_buf >> self.bit_len) & 0xFF);
+            try self.buf.append(self.allocator, byte);
+            if (byte == 0xFF) try self.buf.append(self.allocator, 0x00);
+        }
+    }
+
+    fn flush(self: *JpegBitWriter) !void {
+        if (self.bit_len > 0) {
+            const pad: u5 = @intCast(8 - @as(u8, self.bit_len));
+            try self.writeBits((@as(u32, 1) << pad) - 1, pad);
+        }
+    }
+};
+
+fn encodeJpegDcDiff(bw: *JpegBitWriter, diff: i32, is_chroma: bool) !void {
+    const dc_l_codes = [_]u32{ 0b0, 0b10, 0b11, 0b100, 0b101, 0b110, 0b1110, 0b11110, 0b111110, 0b1111110, 0b11111110, 0b111111110 };
+    const dc_l_lens = [_]u5{ 2, 3, 3, 3, 3, 3, 4, 5, 6, 7, 8, 9 };
+    const dc_c_codes = [_]u32{ 0b0, 0b1, 0b10, 0b110, 0b1110, 0b11110, 0b111110, 0b1111110, 0b11111110, 0b111111110, 0b1111111110, 0b11111111110 };
+    const dc_c_lens = [_]u5{ 2, 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+
+    const abs_v: u32 = @abs(diff);
+    const cat: u5 = if (abs_v == 0) 0 else @intCast(32 - @clz(abs_v));
+    if (cat >= 12) return error.InvalidJpeg;
+    if (is_chroma) {
+        try bw.writeBits(dc_c_codes[cat], dc_c_lens[cat]);
+    } else {
+        try bw.writeBits(dc_l_codes[cat], dc_l_lens[cat]);
+    }
+    if (cat > 0) {
+        const extra: u32 = if (diff > 0) @intCast(diff) else @intCast(diff + (@as(i32, 1) << cat) - 1);
+        try bw.writeBits(extra, cat);
+    }
+}
+
+pub const QuadrantPaletteEntry = struct {
+    rgb: [3]u8,
+    dc_y: i32,
+    dc_cb: i32,
+    dc_cr: i32,
+};
+
+pub const QUADRANT_PALETTE = [4]QuadrantPaletteEntry{
+    .{ .rgb = .{ 255, 0, 0 }, .dc_y = -208, .dc_cb = -172, .dc_cr = 508 }, // Red
+    .{ .rgb = .{ 0, 255, 0 }, .dc_y = 88, .dc_cb = -336, .dc_cr = -428 }, // Green
+    .{ .rgb = .{ 0, 0, 255 }, .dc_y = -396, .dc_cb = 508, .dc_cr = -84 }, // Blue
+    .{ .rgb = .{ 255, 255, 255 }, .dc_y = 508, .dc_cb = 0, .dc_cr = 0 }, // White
+};
+
+pub fn quadrantColorIndex(variant: u8, right: bool, bottom: bool) usize {
+    const q: u8 = (@as(u8, @intFromBool(bottom)) << 1) | @intFromBool(right);
+    return (variant + q) & 3;
+}
+
+/// Generates a compliant baseline 4:2:0 JFIF JPEG of any dimension >= 16x16 with
+/// deterministic Red/Green/Blue/White quadrant permutations keyed by `variant`.
+pub fn generateTestJpeg420(allocator: std.mem.Allocator, width: u32, height: u32, variant: u8) ![]u8 {
+    if (width == 0 or height == 0 or width > 65535 or height > 65535) return error.InvalidArgs;
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+
+    // Reuse verified SOI + APP0 + DQT0(q0=2) + DQT1(q0=2) header bytes from TEST_JPEG_64X64[0..158]
+    try out.appendSlice(allocator, TEST_JPEG_64X64[0..158]);
+    // Emit SOF0 for baseline YCbCr 4:2:0 at requested dimensions
+    const sof0 = [_]u8{
+        0xFF, 0xC0, 0x00, 0x11, 0x08,
+        @intCast((height >> 8) & 0xFF), @intCast(height & 0xFF),
+        @intCast((width >> 8) & 0xFF),  @intCast(width & 0xFF),
+        0x03,
+        0x01, 0x22, 0x00,
+        0x02, 0x11, 0x01,
+        0x03, 0x11, 0x01,
+    };
+    try out.appendSlice(allocator, &sof0);
+    // Reuse verified 4 DHT segments + SOS header from TEST_JPEG_64X64[177..623]
+    try out.appendSlice(allocator, TEST_JPEG_64X64[177..623]);
+
+    var bw = JpegBitWriter{ .allocator = allocator, .buf = &out };
+    const mcu_cols = (width + 15) / 16;
+    const mcu_rows = (height + 15) / 16;
+    const half_w = width / 2;
+    const half_h = height / 2;
+
+    var prev_y: i32 = 0;
+    var prev_cb: i32 = 0;
+    var prev_cr: i32 = 0;
+
+    for (0..mcu_rows) |my| {
+        const y_base = @as(u32, @intCast(my)) * 16;
+        const mcu_bot = (y_base + 8) >= half_h;
+        for (0..mcu_cols) |mx| {
+            const x_base = @as(u32, @intCast(mx)) * 16;
+            const mcu_right = (x_base + 8) >= half_w;
+
+            // 4 Y 8x8 blocks (raster: TL, TR, BL, BR inside 16x16 MCU)
+            for (0..2) |sy| {
+                const sb_bot = (y_base + @as(u32, @intCast(sy)) * 8 + 4) >= half_h;
+                for (0..2) |sx| {
+                    const sb_right = (x_base + @as(u32, @intCast(sx)) * 8 + 4) >= half_w;
+                    const p = QUADRANT_PALETTE[quadrantColorIndex(variant, sb_right, sb_bot)];
+                    try encodeJpegDcDiff(&bw, p.dc_y - prev_y, false);
+                    prev_y = p.dc_y;
+                    try bw.writeBits(0b1010, 4); // AC_L EOB (0x00)
+                }
+            }
+
+            // Cb + Cr 8x8 blocks for this 16x16 MCU
+            const mc = QUADRANT_PALETTE[quadrantColorIndex(variant, mcu_right, mcu_bot)];
+            try encodeJpegDcDiff(&bw, mc.dc_cb - prev_cb, true);
+            prev_cb = mc.dc_cb;
+            try bw.writeBits(0b00, 2); // AC_C EOB (0x00)
+
+            try encodeJpegDcDiff(&bw, mc.dc_cr - prev_cr, true);
+            prev_cr = mc.dc_cr;
+            try bw.writeBits(0b00, 2); // AC_C EOB (0x00)
+        }
+    }
+    try bw.flush();
+    try out.appendSlice(allocator, &.{ 0xFF, 0xD9 });
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Generates matching RGB24 buffer for `generateTestJpeg420` quadrants.
+pub fn generateTestRgbQuadrants(allocator: std.mem.Allocator, width: u32, height: u32, variant: u8) ![]u8 {
+    const rgb = try allocator.alloc(u8, @as(usize, width) * height * 3);
+    const half_w = width / 2;
+    const half_h = height / 2;
+    for (0..height) |py| {
+        const bot = py >= half_h;
+        for (0..width) |px| {
+            const right = px >= half_w;
+            const c = QUADRANT_PALETTE[quadrantColorIndex(variant, right, bot)].rgb;
+            const off = (py * width + px) * 3;
+            rgb[off + 0] = c[0];
+            rgb[off + 1] = c[1];
+            rgb[off + 2] = c[2];
+        }
+    }
+    return rgb;
+}
+
+test "DRM AMDGPU VCN ioctl struct sizes, JPEG parser, MJPEG splitter, PACKETJ, and JPEG generator" {
     const allocator = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(DrmAmdgpuInfo));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(DrmAmdgpuInfoHwIp));
@@ -869,4 +1326,23 @@ test "DRM AMDGPU VCN ioctl struct sizes, JPEG parser, MJPEG splitter, and PACKET
     try std.testing.expectEqual(@as(usize, 2), frames.len);
     try std.testing.expectEqual(TEST_JPEG_64X64.len, frames[0].len);
     try std.testing.expectEqual(@as(u32, 0x30004000), packetJ(VCNIP_UVD_JPEG_CNTL, 0, 3));
+
+    // Multi-resolution baseline JPEG generator (640x640 and 1920x1080)
+    const j640 = try generateTestJpeg420(allocator, 640, 640, 1);
+    defer allocator.free(j640);
+    const info640 = try parseJpegHeader(j640);
+    try std.testing.expectEqual(@as(u32, 640), info640.width);
+    try std.testing.expectEqual(@as(u32, 640), info640.height);
+    try std.testing.expect(info640.is_baseline_yuv420);
+
+    const j1080 = try generateTestJpeg420(allocator, 1920, 1080, 2);
+    defer allocator.free(j1080);
+    const info1080 = try parseJpegHeader(j1080);
+    try std.testing.expectEqual(@as(u32, 1920), info1080.width);
+    try std.testing.expectEqual(@as(u32, 1080), info1080.height);
+    try std.testing.expect(info1080.is_baseline_yuv420);
+
+    const rgb64 = try generateTestRgbQuadrants(allocator, 64, 64, 0);
+    defer allocator.free(rgb64);
+    try std.testing.expectEqual(@as(usize, 64 * 64 * 3), rgb64.len);
 }

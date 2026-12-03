@@ -265,7 +265,7 @@ fn decodePng(allocator: std.mem.Allocator, data: []const u8) !DecodedImage {
     if (raw_scan.len < stride * @as(usize, h)) return error.InvalidPng;
 
     const recon = try allocator.alloc(u8, row_bytes * @as(usize, h));
-    defer allocator.free(recon);
+    errdefer allocator.free(recon);
 
     for (0..h) |y| {
         const ftype = raw_scan[y * stride];
@@ -273,26 +273,64 @@ fn decodePng(allocator: std.mem.Allocator, data: []const u8) !DecodedImage {
         const dst = recon[y * row_bytes ..][0..row_bytes];
         const prev = if (y > 0) recon[(y - 1) * row_bytes ..][0..row_bytes] else dst;
 
-        for (0..row_bytes) |x| {
-            const a: u8 = if (x >= channels) dst[x - channels] else 0;
-            const b: u8 = if (y > 0) prev[x] else 0;
-            const c: u8 = if (y > 0 and x >= channels) prev[x - channels] else 0;
-            dst[x] = switch (ftype) {
-                0 => src[x],
-                1 => src[x] +% a,
-                2 => src[x] +% b,
-                3 => src[x] +% @as(u8, @intCast((@as(u16, a) + @as(u16, b)) >> 1)),
-                4 => src[x] +% paethPredictor(a, b, c),
-                else => return error.UnsupportedPng,
-            };
+        switch (ftype) {
+            0 => @memcpy(dst, src),
+            1 => {
+                const c0 = @min(channels, row_bytes);
+                @memcpy(dst[0..c0], src[0..c0]);
+                for (c0..row_bytes) |x| {
+                    dst[x] = src[x] +% dst[x - channels];
+                }
+            },
+            2 => {
+                if (y == 0) {
+                    @memcpy(dst, src);
+                } else {
+                    for (0..row_bytes) |x| dst[x] = src[x] +% prev[x];
+                }
+            },
+            3 => {
+                const c0 = @min(channels, row_bytes);
+                if (y == 0) {
+                    @memcpy(dst[0..c0], src[0..c0]);
+                    for (c0..row_bytes) |x| {
+                        dst[x] = src[x] +% (dst[x - channels] >> 1);
+                    }
+                } else {
+                    for (0..c0) |x| {
+                        dst[x] = src[x] +% (prev[x] >> 1);
+                    }
+                    for (c0..row_bytes) |x| {
+                        dst[x] = src[x] +% @as(u8, @intCast((@as(u16, dst[x - channels]) + @as(u16, prev[x])) >> 1));
+                    }
+                }
+            },
+            4 => {
+                const c0 = @min(channels, row_bytes);
+                if (y == 0) {
+                    @memcpy(dst[0..c0], src[0..c0]);
+                    for (c0..row_bytes) |x| {
+                        dst[x] = src[x] +% dst[x - channels];
+                    }
+                } else {
+                    for (0..c0) |x| {
+                        dst[x] = src[x] +% prev[x];
+                    }
+                    for (c0..row_bytes) |x| {
+                        dst[x] = src[x] +% paethPredictor(dst[x - channels], prev[x], prev[x - channels]);
+                    }
+                }
+            },
+            else => return error.UnsupportedPng,
         }
     }
 
     const pixels = @as(usize, w) * @as(usize, h);
     if (color_type == 2) {
-        return .{ .allocator = allocator, .width = w, .height = h, .rgb = try allocator.dupe(u8, recon) };
+        return .{ .allocator = allocator, .width = w, .height = h, .rgb = recon };
     }
     if (color_type == 0) {
+        defer allocator.free(recon);
         const rgb = try allocator.alloc(u8, pixels * 3);
         for (0..pixels) |i| {
             rgb[i * 3 + 0] = recon[i];
@@ -302,6 +340,7 @@ fn decodePng(allocator: std.mem.Allocator, data: []const u8) !DecodedImage {
         return .{ .allocator = allocator, .width = w, .height = h, .rgb = rgb };
     }
     if (color_type == 6) {
+        defer allocator.free(recon);
         return .{
             .allocator = allocator,
             .width = w,
@@ -311,6 +350,7 @@ fn decodePng(allocator: std.mem.Allocator, data: []const u8) !DecodedImage {
     }
 
     // Color types 3 (palette) or 4 (gray+alpha) -> expand to RGBA and checkerboard composite if alpha present
+    defer allocator.free(recon);
     const rgba = try allocator.alloc(u8, pixels * 4);
     defer allocator.free(rgba);
     if (color_type == 4) {
@@ -393,6 +433,88 @@ pub fn preprocessImages(allocator: std.mem.Allocator, images: []const DecodedIma
     };
 }
 
+fn writePngChunk(out: *std.ArrayList(u8), allocator: std.mem.Allocator, tag: *const [4]u8, body: []const u8) !void {
+    var len_be: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_be, @intCast(body.len), .big);
+    try out.appendSlice(allocator, &len_be);
+    const crc_start = out.items.len;
+    try out.appendSlice(allocator, tag);
+    try out.appendSlice(allocator, body);
+    var crc = std.hash.Crc32.init();
+    crc.update(out.items[crc_start..]);
+    var crc_be: [4]u8 = undefined;
+    std.mem.writeInt(u32, &crc_be, crc.final(), .big);
+    try out.appendSlice(allocator, &crc_be);
+}
+
+/// Encodes an RGB24 buffer as a standard compliant 8-bit PNG (zlib stored blocks).
+pub fn encodeStoredRgbPng(allocator: std.mem.Allocator, rgb: []const u8, width: u32, height: u32) ![]u8 {
+    if (width == 0 or height == 0) return error.InvalidImageDimensions;
+    const row_bytes = @as(usize, width) * 3;
+    if (rgb.len != row_bytes * @as(usize, height)) return error.InvalidImageDimensions;
+
+    const stride = 1 + row_bytes;
+    const raw = try allocator.alloc(u8, stride * @as(usize, height));
+    defer allocator.free(raw);
+    for (0..height) |y| {
+        raw[y * stride] = 0;
+        @memcpy(raw[y * stride + 1 ..][0..row_bytes], rgb[y * row_bytes ..][0..row_bytes]);
+    }
+
+    var s1: u32 = 1;
+    var s2: u32 = 0;
+    var ai: usize = 0;
+    while (ai < raw.len) {
+        const chunk_end = @min(raw.len, ai + 5552);
+        for (raw[ai..chunk_end]) |b| {
+            s1 += b;
+            s2 += s1;
+        }
+        s1 %= 65521;
+        s2 %= 65521;
+        ai = chunk_end;
+    }
+    const adler = (s2 << 16) | s1;
+
+    const num_blocks = @max((raw.len + 65534) / 65535, 1);
+    const idat_len = 2 + raw.len + num_blocks * 5 + 4;
+    const idat = try allocator.alloc(u8, idat_len);
+    defer allocator.free(idat);
+    idat[0] = 0x78;
+    idat[1] = 0x01;
+    var pos: usize = 2;
+    var off: usize = 0;
+    while (off < raw.len or pos == 2) {
+        const rem = raw.len - off;
+        const blk_len: u16 = @intCast(@min(rem, 65535));
+        const is_final: u8 = if (off + blk_len >= raw.len) 1 else 0;
+        idat[pos] = is_final;
+        std.mem.writeInt(u16, idat[pos + 1 ..][0..2], blk_len, .little);
+        std.mem.writeInt(u16, idat[pos + 3 ..][0..2], ~blk_len, .little);
+        pos += 5;
+        if (blk_len > 0) {
+            @memcpy(idat[pos..][0..blk_len], raw[off..][0..blk_len]);
+            pos += blk_len;
+            off += blk_len;
+        } else break;
+    }
+    std.mem.writeInt(u32, idat[pos..][0..4], adler, .big);
+
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "\x89PNG\r\n\x1a\n");
+
+    var ihdr: [13]u8 = @splat(0);
+    std.mem.writeInt(u32, ihdr[0..4], width, .big);
+    std.mem.writeInt(u32, ihdr[4..8], height, .big);
+    ihdr[8] = 8;
+    ihdr[9] = 2; // RGB24
+    try writePngChunk(&out, allocator, "IHDR", &ihdr);
+    try writePngChunk(&out, allocator, "IDAT", idat);
+    try writePngChunk(&out, allocator, "IEND", &.{});
+    return try out.toOwnedSlice(allocator);
+}
+
 test "base64, checkerboard alpha, PPM decode, and 40x40 -1 cell padding" {
     const allocator = std.testing.allocator;
     const dec = try parseDataUri(allocator, "data:image/png;base64,SGVsbG8=");
@@ -423,4 +545,15 @@ test "base64, checkerboard alpha, PPM decode, and 40x40 -1 cell padding" {
     try std.testing.expectEqual(@as(u32, 64), jimg.height);
     try std.testing.expectEqual(@as(usize, 4), jimg.cellCount());
     try std.testing.expect(jimg.jpeg_bytes != null);
+
+    // Multi-block PNG round-trip (RGB24 -> stored PNG -> decodeImageBytes)
+    const src_rgb = try vcn.generateTestRgbQuadrants(allocator, 320, 240, 2);
+    defer allocator.free(src_rgb);
+    const png = try encodeStoredRgbPng(allocator, src_rgb, 320, 240);
+    defer allocator.free(png);
+    var pimg = try decodeImageBytes(allocator, png);
+    defer pimg.deinit();
+    try std.testing.expectEqual(@as(u32, 320), pimg.width);
+    try std.testing.expectEqual(@as(u32, 240), pimg.height);
+    try std.testing.expectEqualSlices(u8, src_rgb, pimg.rgb);
 }

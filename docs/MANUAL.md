@@ -169,9 +169,9 @@ docker run --rm -p 8000:8000 \
 ### Multimodal Image & Video Inputs
 
 - **JPEG / MJPEG Zero-Copy Path (`--vcn auto`, default):**
-  - Baseline YCbCr 4:2:0 or grayscale JPEG (`image_url`) and MJPEG (`data:video/x-motion-jpeg;base64,...` or `data:video/mjpeg;base64,...` in `video_url` / `video`) skip CPU pixel decode (`vcn.parseJpegHeader` / `vcn.splitMjpegFrames`), decode via `/dev/dri/renderD*` (`AMDGPU_HW_IP_VCN_JPEG`), export via `DRM_IOCTL_PRIME_HANDLE_TO_FD`, import into KFD GPUVM (`AMDKFD_IOC_IMPORT_DMABUF`), and run `hix2_vit_nv12_to_cells` -> 23-block ViT on async Queue 1.
-- **Uncompressed / Frame-List Fallback (`--vcn off` or non-JPEG media):**
-  - PPM (`image/x-portable-pixmap`), BMP, PNG (and JPEG when `--vcn off` falls back or fails non-baseline checks) upload via `host_pinned` staging and pack on GPU with `hix2_vit_rgb_to_cells`; `video_url.frames` / `video.frames` accept arrays of frame data URIs.
+  - Baseline YCbCr 4:2:0 or grayscale JPEG (`image_url`) and MJPEG (`data:video/x-motion-jpeg;base64,...` or `data:video/mjpeg;base64,...` in `video_url` / `video`) skip CPU pixel decode (`vcn.parseJpegHeader` / `vcn.splitMjpegFrames`) and stream through a double-buffered `VcnVisionPool` (2 reusable DRM bitstream/IB/VRAM BO slots with cached `AMDKFD_IOC_IMPORT_DMABUF` mappings and pipelined `VCN_JPEG` + Queue 1 `hix2_vit_nv12_to_cells` dispatch into the 23-block ViT).
+- **Non-JPEG / Frame-List Path (`--vcn off` or PNG/BMP/PPM):**
+  - PNG, BMP, and PPM images (and `video_url.frames` / `video.frames` arrays of non-JPEG frame data URIs) decode on host, upload via a reusable `host_pinned` staging buffer, and pack on GPU with the Wave32 `hix2_vit_rgb_to_cells` kernel. With `--vcn off`, baseline JPEG/MJPEG inputs return `Unsupported` (no CPU software JPEG decoder is shipped).
 
 ### Structured HTTP Errors & Disconnect Cancellation
 
@@ -202,7 +202,7 @@ Run any diagnostic target directly with `./zig-out/bin/hix2 --gpu <N> ...`:
 | `--concurrency` | `c=1..8` batched decode parity vs solo + L3 prefix reuse | `--gpu` |
 | `--bench-attn` | Isolated L3 split-KV Flash-Rel-Attention prefill benchmark | `--gpu`, `--prefill-len`, `--iters` |
 | `--bench-decode-l3` | Isolated `128K` L3 multi-query shared-prefix & DSpark verify benchmark | `--gpu` |
-| `--vision` | VCN 3.0 probe, ViT parity, 23L Queue 1 bench, `rgb_to_cells`, `vcn_jpeg_dmabuf_vit` | `--gpu` |
+| `--vision` | VCN 3.0 probe, ViT parity, 23L Queue 1 bench, `rgb_to_cells`, `vcn_jpeg_dmabuf_vit`, Gate V4 VCN vs CPU ingest | `--gpu` |
 | `--test-spec [dspark]` | CPU FP64, closed-loop lossless verify (`16/16`), draft latency sweep | `--gpu`, `--draft-vocab` |
 | `--bench-sched` | Continuous batcher + RadixTree + VRAM prefix snapshots (`TP=1,2,4`) | `--gpu` or `--tp <2\|4> --gpus <csv>` |
 | `--test-server` | End-to-end `io_uring` HTTP/SSE loopback test (`10/10` checks, KV leak check) | `--gpu` / `--tp` + all server/engine flags |

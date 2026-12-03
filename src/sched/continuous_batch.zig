@@ -200,6 +200,7 @@ pub const ContinuousBatchEngine = struct {
     q1: ?hal.QueueHandle = null,
     q1_sig: ?hal.Signal = null,
     vcn_ctx: ?vcn.VcnContext = null,
+    vcn_pool: ?vision.VcnVisionPool = null,
     dk: ?dspark.DsparkKernels = null,
     dm: ?dspark.DsparkModel = null,
 
@@ -300,7 +301,9 @@ pub const ContinuousBatchEngine = struct {
         var q1_opt: ?hal.QueueHandle = null;
         var q1_sig_opt: ?hal.Signal = null;
         var vm_opt: ?vision.VisionModel = null;
+        var vcn_pool_opt: ?vision.VcnVisionPool = null;
         errdefer {
+            if (vcn_pool_opt) |*vp| vp.deinit(null, q1_opt);
             if (vm_opt) |*vv| vv.deinit();
             if (q1_sig_opt) |qs| device.freeSignal(0, qs);
             if (q1_opt) |qh| device.destroyQueue(qh);
@@ -315,6 +318,7 @@ pub const ContinuousBatchEngine = struct {
                 .out_dim = 256,
                 .num_layers = 2,
             }, @intCast(ec.vision_max_cells orelse 128), @intCast(ec.vision_max_images orelse 16));
+            vcn_pool_opt = try vision.VcnVisionPool.init(device, 0);
         }
 
         return .{
@@ -334,6 +338,7 @@ pub const ContinuousBatchEngine = struct {
             .vm = vm_opt,
             .q1 = q1_opt,
             .q1_sig = q1_sig_opt,
+            .vcn_pool = vcn_pool_opt,
             .radix = RadixMod.RadixTree.init(allocator),
             .hazards = HazardsMod.HazardTracker.init(),
             .snaps = sl.snaps,
@@ -407,9 +412,11 @@ pub const ContinuousBatchEngine = struct {
         var q1_opt: ?hal.QueueHandle = null;
         var q1_sig_opt: ?hal.Signal = null;
         var vm_opt: ?vision.VisionModel = null;
+        var vcn_pool_opt: ?vision.VcnVisionPool = null;
         var dm_opt: ?dspark.DsparkModel = null;
         errdefer {
             if (dm_opt) |*dv| dv.deinit();
+            if (vcn_pool_opt) |*vp| vp.deinit(null, q1_opt);
             if (vm_opt) |*vv| vv.deinit();
             if (q1_sig_opt) |qs| device.freeSignal(0, qs);
             if (q1_opt) |qh| device.destroyQueue(qh);
@@ -423,6 +430,7 @@ pub const ContinuousBatchEngine = struct {
                 q1_opt = try device.createQueue(0, .normal);
                 q1_sig_opt = try device.allocSignal(0);
                 vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, @intCast(ec.vision_max_cells orelse 1024), @intCast(ec.vision_max_images orelse 32));
+                vcn_pool_opt = try vision.VcnVisionPool.init(device, 0);
             }
             if (dk_opt != null and ec.speculator_mode != .none and (flags & 2) != 0) {
                 var hot_ids: ?[]u32 = null;
@@ -462,6 +470,7 @@ pub const ContinuousBatchEngine = struct {
             .vm = vm_opt,
             .q1 = q1_opt,
             .q1_sig = q1_sig_opt,
+            .vcn_pool = vcn_pool_opt,
             .dk = dk_opt,
             .dm = dm_opt,
             .radix = RadixMod.RadixTree.init(allocator),
@@ -598,9 +607,11 @@ pub const ContinuousBatchEngine = struct {
         var q1_opt: ?hal.QueueHandle = null;
         var q1_sig_opt: ?hal.Signal = null;
         var vm_opt: ?vision.VisionModel = null;
+        var vcn_pool_opt: ?vision.VcnVisionPool = null;
         var dm_opt: ?dspark.DsparkModel = null;
         errdefer {
             if (dm_opt) |*dv| dv.deinit();
+            if (vcn_pool_opt) |*vp| vp.deinit(null, q1_opt);
             if (vm_opt) |*vv| vv.deinit();
             if (q1_sig_opt) |qs| device.freeSignal(0, qs);
             if (q1_opt) |qh| device.destroyQueue(qh);
@@ -614,6 +625,7 @@ pub const ContinuousBatchEngine = struct {
                     q1_opt = try device.createQueue(0, .normal);
                     q1_sig_opt = try device.allocSignal(0);
                     vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, @intCast(ec.vision_max_cells orelse 1024), @intCast(ec.vision_max_images orelse 32));
+                    vcn_pool_opt = try vision.VcnVisionPool.init(device, 0);
                 }
                 if (dk_opt != null and ec.speculator_mode != .none and (flags & 2) != 0) {
                     var hot_ids: ?[]u32 = null;
@@ -644,6 +656,7 @@ pub const ContinuousBatchEngine = struct {
                     .out_dim = 256,
                     .num_layers = 2,
                 }, @intCast(ec.vision_max_cells orelse 128), @intCast(ec.vision_max_images orelse 16));
+                vcn_pool_opt = try vision.VcnVisionPool.init(device, 0);
             }
         }
 
@@ -664,6 +677,7 @@ pub const ContinuousBatchEngine = struct {
             .vm = vm_opt,
             .q1 = q1_opt,
             .q1_sig = q1_sig_opt,
+            .vcn_pool = vcn_pool_opt,
             .dk = dk_opt,
             .dm = dm_opt,
             .radix = RadixMod.RadixTree.init(allocator),
@@ -716,6 +730,10 @@ pub const ContinuousBatchEngine = struct {
         self.deltas.deinit(self.allocator);
         self.radix.deinit();
         if (self.dm) |*d| d.deinit();
+        if (self.vcn_pool) |*vp| {
+            vp.deinit(if (self.vcn_ctx) |*vc| vc else null, self.q1);
+            self.vcn_pool = null;
+        }
         if (self.vm) |*v| v.deinit();
         if (self.vcn_ctx) |*vc| vc.deinit();
         if (self.q1_sig) |qs| self.device.freeSignal(0, qs);
@@ -1037,43 +1055,9 @@ pub const ContinuousBatchEngine = struct {
 
         if (vk.rgb_to_cells != null and vk.nv12_to_cells != null) {
             try vm.uploadPlanTables(&plan);
-            var cell_base: u32 = 0;
-            for (item.images, 0..) |img, gi| {
-                const rows = grids[gi][0];
-                const cols = grids[gi][1];
-                if (img.jpeg_bytes) |jb| {
-                    var vctx = &(self.vcn_ctx orelse return error.Unsupported);
-                    if (vctx.probe.vcn_jpeg_rings == 0) return error.Unsupported;
-                    var dbuf = try vctx.decodeJpegToDmabuf(jb);
-                    defer dbuf.deinit(vctx);
-                    const kfd_buf = try self.device.importDmabuf(0, dbuf.dmabuf_fd, dbuf.bo_size);
-                    defer self.device.freeMem(kfd_buf);
-                    try vm.packNv12ToCellsAsync(
-                        q1,
-                        vk,
-                        kfd_buf.va,
-                        kfd_buf.va + dbuf.uv_offset,
-                        dbuf.width,
-                        dbuf.height,
-                        dbuf.y_pitch,
-                        dbuf.uv_pitch,
-                        dbuf.is_gray,
-                        cell_base,
-                        rows,
-                        cols,
-                        q1_sig,
-                    );
-                    try self.device.waitSignal(q1, q1_sig, 5_000_000_000);
-                    self.total_vcn_decodes += 1;
-                } else if (img.rgb.len > 0) {
-                    const stage = try self.device.allocMem(0, img.rgb.len, .host_pinned);
-                    defer self.device.freeMem(stage);
-                    try self.device.copyH2D(stage, 0, img.rgb);
-                    try vm.packRgbToCellsAsync(q1, vk, stage.va, img.width, img.height, img.width, cell_base, rows, cols, q1_sig);
-                    try self.device.waitSignal(q1, q1_sig, 5_000_000_000);
-                }
-                cell_base += rows * cols;
-            }
+            var pool = &(self.vcn_pool orelse return error.Unsupported);
+            const vctx_ptr: ?*vcn.VcnContext = if (self.vcn_ctx) |*vc| vc else null;
+            self.total_vcn_decodes += try pool.ingestImagesAsync(vctx_ptr, vm, q1, vk, item.images, grids);
             try vm.encodeDeviceAsync(q1, vk, &plan, q1_sig);
         } else {
             var prep = try mm.preprocessImages(self.allocator, item.images);

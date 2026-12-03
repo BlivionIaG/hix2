@@ -6,6 +6,7 @@ const vcn = @import("../hal/vcn.zig");
 const ArenaMod = @import("../mem/arena.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const layer0 = @import("inkling2_layer0.zig");
+const mm = @import("../server/multimodal_decode.zig");
 
 comptime {
     if (@sizeOf(abi.Hix2VitGatherArgs) != 32) @compileError("Hix2VitGatherArgs size mismatch");
@@ -1121,6 +1122,182 @@ fn fillSyntheticCells(cells_f16: []u16, num_cells: usize) void {
     }
 }
 
+pub const VcnVisionPool = struct {
+    pub const NUM_SLOTS: usize = 2;
+
+    device: hal.DeviceHAL,
+    dev_idx: u32,
+    vcn_slots: [NUM_SLOTS]vcn.VcnSlot = .{ .{}, .{} },
+    kfd_bufs: [NUM_SLOTS]?hal.GpuBuf = .{ null, null },
+    kfd_gens: [NUM_SLOTS]u64 = .{ 0, 0 },
+    q1_sigs: [NUM_SLOTS]hal.Signal,
+    q1_pending: [NUM_SLOTS]bool = .{ false, false },
+    rgb_stage: ?hal.GpuBuf = null,
+    rgb_sig: hal.Signal,
+    rgb_pending: bool = false,
+
+    pub fn init(device: hal.DeviceHAL, dev_idx: u32) !VcnVisionPool {
+        const sig0 = try device.allocSignal(dev_idx);
+        errdefer device.freeSignal(dev_idx, sig0);
+        const sig1 = try device.allocSignal(dev_idx);
+        errdefer device.freeSignal(dev_idx, sig1);
+        const rsig = try device.allocSignal(dev_idx);
+        return .{
+            .device = device,
+            .dev_idx = dev_idx,
+            .q1_sigs = .{ sig0, sig1 },
+            .rgb_sig = rsig,
+        };
+    }
+
+    pub fn waitPending(self: *VcnVisionPool, q1: hal.QueueHandle) !void {
+        for (0..NUM_SLOTS) |s| {
+            if (self.q1_pending[s]) {
+                try self.device.waitSignal(q1, &self.q1_sigs[s], 5_000_000_000);
+                self.q1_pending[s] = false;
+            }
+        }
+        if (self.rgb_pending) {
+            try self.device.waitSignal(q1, &self.rgb_sig, 5_000_000_000);
+            self.rgb_pending = false;
+        }
+    }
+
+    pub fn deinit(self: *VcnVisionPool, vctx: ?*vcn.VcnContext, q1: ?hal.QueueHandle) void {
+        if (q1) |queue| {
+            self.waitPending(queue) catch {};
+        }
+        for (0..NUM_SLOTS) |s| {
+            if (self.kfd_bufs[s]) |buf| {
+                self.device.freeMem(buf);
+                self.kfd_bufs[s] = null;
+            }
+            if (vctx) |vc| {
+                vc.deinitSlot(&self.vcn_slots[s]);
+            }
+            self.device.freeSignal(self.dev_idx, self.q1_sigs[s]);
+        }
+        if (self.rgb_stage) |st| {
+            self.device.freeMem(st);
+            self.rgb_stage = null;
+        }
+        self.device.freeSignal(self.dev_idx, self.rgb_sig);
+    }
+
+    fn ensureKfdImport(self: *VcnVisionPool, s: usize, view: vcn.DecodedFrameView) !hal.GpuBuf {
+        if (self.kfd_bufs[s]) |buf| {
+            if (self.kfd_gens[s] == view.dst_generation) return buf;
+            self.device.freeMem(buf);
+            self.kfd_bufs[s] = null;
+        }
+        const imported = try self.device.importDmabuf(self.dev_idx, view.dmabuf_fd, view.bo_size);
+        self.kfd_bufs[s] = imported;
+        self.kfd_gens[s] = view.dst_generation;
+        return imported;
+    }
+
+    fn ensureRgbStage(self: *VcnVisionPool, need: usize) !hal.GpuBuf {
+        if (self.rgb_stage) |st| {
+            if (st.size >= need) return st;
+            self.device.freeMem(st);
+            self.rgb_stage = null;
+        }
+        const alloc_sz = @max(need, 4 * 1024 * 1024);
+        const st = try self.device.allocMem(self.dev_idx, alloc_sz, .host_pinned);
+        self.rgb_stage = st;
+        return st;
+    }
+
+    /// Double-buffered VCN JPEG -> PRIME dma-buf -> KFD NV12 cell packing + pooled RGB ingest.
+    /// Leaves final Queue 1 dispatches asynchronous so callers can chain `vm.encodeDeviceAsync`.
+    pub fn ingestImagesAsync(
+        self: *VcnVisionPool,
+        vctx_opt: ?*vcn.VcnContext,
+        vm: *const VisionModel,
+        q1: hal.QueueHandle,
+        vk: VisionKernels,
+        images: []const mm.DecodedImage,
+        grids: []const [2]u32,
+    ) !usize {
+        var cell_base: u32 = 0;
+        var vcn_count: usize = 0;
+        var i: usize = 0;
+        while (i < images.len) {
+            if (images[i].jpeg_bytes != null) {
+                const vctx = vctx_opt orelse return error.Unsupported;
+                if (vctx.probe.vcn_jpeg_rings == 0) return error.Unsupported;
+
+                var run_end: usize = i + 1;
+                while (run_end < images.len and images[run_end].jpeg_bytes != null) : (run_end += 1) {}
+                const run_len = run_end - i;
+
+                if (self.q1_pending[0]) {
+                    try self.device.waitSignal(q1, &self.q1_sigs[0], 5_000_000_000);
+                    self.q1_pending[0] = false;
+                }
+                var cur_view = try vctx.submitJpegToSlot(&self.vcn_slots[0], images[i].jpeg_bytes.?);
+
+                for (0..run_len) |k| {
+                    const cur = k & 1;
+                    const img_idx = i + k;
+                    const rows = grids[img_idx][0];
+                    const cols = grids[img_idx][1];
+
+                    var next_view: vcn.DecodedFrameView = undefined;
+                    if (k + 1 < run_len) {
+                        const nxt = (k + 1) & 1;
+                        if (self.q1_pending[nxt]) {
+                            try self.device.waitSignal(q1, &self.q1_sigs[nxt], 5_000_000_000);
+                            self.q1_pending[nxt] = false;
+                        }
+                        next_view = try vctx.submitJpegToSlot(&self.vcn_slots[nxt], images[img_idx + 1].jpeg_bytes.?);
+                    }
+
+                    try vctx.waitSlot(&self.vcn_slots[cur]);
+                    const kfd_buf = try self.ensureKfdImport(cur, cur_view);
+                    try vm.packNv12ToCellsAsync(
+                        q1,
+                        vk,
+                        kfd_buf.va,
+                        kfd_buf.va + cur_view.uv_offset,
+                        cur_view.width,
+                        cur_view.height,
+                        cur_view.y_pitch,
+                        cur_view.uv_pitch,
+                        cur_view.is_gray,
+                        cell_base,
+                        rows,
+                        cols,
+                        &self.q1_sigs[cur],
+                    );
+                    self.q1_pending[cur] = true;
+                    vcn_count += 1;
+                    cell_base += rows * cols;
+                    if (k + 1 < run_len) cur_view = next_view;
+                }
+                i = run_end;
+            } else {
+                const img = images[i];
+                const rows = grids[i][0];
+                const cols = grids[i][1];
+                if (img.rgb.len > 0) {
+                    if (self.rgb_pending) {
+                        try self.device.waitSignal(q1, &self.rgb_sig, 5_000_000_000);
+                        self.rgb_pending = false;
+                    }
+                    const stage = try self.ensureRgbStage(img.rgb.len);
+                    try self.device.copyH2D(stage, 0, img.rgb);
+                    try vm.packRgbToCellsAsync(q1, vk, stage.va, img.width, img.height, img.width, cell_base, rows, cols, &self.rgb_sig);
+                    self.rgb_pending = true;
+                }
+                cell_base += rows * cols;
+                i += 1;
+            }
+        }
+        return vcn_count;
+    }
+};
+
 pub fn runVisionSuite(
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -1411,6 +1588,384 @@ pub fn runVisionSuite(
         try out.print("[PASS] vcn_jpeg_dmabuf_vit (64x64 4:2:0 VCN3 -> PRIME dmabuf fd={d} -> KFD VA=0x{x} -> nv12_to_cells -> ViT q1->q0): quadrants=exact oob_pad=-1.0\n", .{
             dbuf.dmabuf_fd, kfd_buf.va,
         });
+    }
+
+    // Gate V4: VCN Pooled Double-Buffered Parity & Head-to-Head VCN vs CPU Vision Ingest Benchmarks
+    if (vctx.probe.vcn_jpeg_rings != 0 and vk.nv12_to_cells != null and vk.rgb_to_cells != null) {
+        const Timer = struct {
+            fn nowNs() i128 {
+                var ts: linux.timespec = undefined;
+                _ = linux.clock_gettime(.MONOTONIC, &ts);
+                return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+            }
+            fn sortP50Ms(ns: *[5]i64) f64 {
+                std.mem.sort(i64, ns, {}, std.sort.asc(i64));
+                return @as(f64, @floatFromInt(ns[2])) / 1.0e6;
+            }
+        };
+        const readPxF = struct {
+            fn f(cs: []const u16, px: usize, py: usize, col_count: usize) [3]f32 {
+                const cr = py / abi.HIX2_VIT_CELL;
+                const cc = px / abi.HIX2_VIT_CELL;
+                const ly = py % abi.HIX2_VIT_CELL;
+                const lx = px % abi.HIX2_VIT_CELL;
+                const base = (((cr * col_count + cc) * abi.HIX2_VIT_CELL + ly) * abi.HIX2_VIT_CELL + lx) * 3;
+                return .{
+                    @floatCast(@as(f16, @bitCast(cs[base + 0]))),
+                    @floatCast(@as(f16, @bitCast(cs[base + 1]))),
+                    @floatCast(@as(f16, @bitCast(cs[base + 2]))),
+                };
+            }
+            fn matches(px: [3]f32, exp: [3]u8) bool {
+                for (0..3) |c| {
+                    if (exp[c] > 128) {
+                        if (!(px[c] > 235.0)) return false;
+                    } else {
+                        if (!(px[c] < 20.0)) return false;
+                    }
+                }
+                return true;
+            }
+        };
+
+        // Gate V4a: 4-frame slot-reuse cache coherency across 2 double-buffered VCN+KFD slots (624x624 -> 16x16 cells + OOB pad)
+        {
+            const w: u32 = 624;
+            const h: u32 = 624;
+            const rows: u32 = (h + 39) / 40;
+            const cols: u32 = (w + 39) / 40;
+            const cells_per_f: usize = rows * cols;
+            var jpegs: [4][]u8 = undefined;
+            var imgs: [4]mm.DecodedImage = undefined;
+            var grids: [4][2]u32 = undefined;
+            for (0..4) |f| {
+                jpegs[f] = try vcn.generateTestJpeg420(allocator, w, h, @intCast(f));
+                imgs[f] = .{ .allocator = allocator, .width = w, .height = h, .rgb = &.{}, .jpeg_bytes = jpegs[f] };
+                grids[f] = .{ rows, cols };
+            }
+            defer for (0..4) |f| allocator.free(jpegs[f]);
+
+            var vm_a = try VisionModel.initSynthetic(allocator, device, mem_kind, .{
+                .dim = 64,
+                .mlp_dim = 128,
+                .proj_dim = 128,
+                .out_dim = 128,
+                .num_layers = 1,
+            }, @intCast(cells_per_f * 4), 4);
+            defer vm_a.deinit();
+
+            var pool_a = try VcnVisionPool.init(device, 0);
+            defer pool_a.deinit(&vctx, q1);
+
+            const n_dec = try pool_a.ingestImagesAsync(&vctx, &vm_a, q1, vk, &imgs, &grids);
+            try pool_a.waitPending(q1);
+            if (n_dec != 4) return error.VerificationFailed;
+
+            const cell_elems = abi.HIX2_VIT_CELL * abi.HIX2_VIT_CELL * 3;
+            const all_cells = try allocator.alloc(u16, cells_per_f * 4 * cell_elems);
+            defer allocator.free(all_cells);
+            try vm_a.downloadSliceAt(std.mem.sliceAsBytes(all_cells), vm_a.cells_va);
+
+            for (0..4) |f| {
+                const fc = all_cells[f * cells_per_f * cell_elems ..][0 .. cells_per_f * cell_elems];
+                const v_idx: u8 = @intCast(f);
+                const tl = readPxF.f(fc, 8, 8, cols);
+                const tr = readPxF.f(fc, w - 8, 8, cols);
+                const bl = readPxF.f(fc, 8, h - 8, cols);
+                const br = readPxF.f(fc, w - 8, h - 8, cols);
+                const oob = readPxF.f(fc, w, 0, cols);
+                const e_tl = vcn.QUADRANT_PALETTE[vcn.quadrantColorIndex(v_idx, false, false)].rgb;
+                const e_tr = vcn.QUADRANT_PALETTE[vcn.quadrantColorIndex(v_idx, true, false)].rgb;
+                const e_bl = vcn.QUADRANT_PALETTE[vcn.quadrantColorIndex(v_idx, false, true)].rgb;
+                const e_br = vcn.QUADRANT_PALETTE[vcn.quadrantColorIndex(v_idx, true, true)].rgb;
+                if (!readPxF.matches(tl, e_tl) or !readPxF.matches(tr, e_tr) or !readPxF.matches(bl, e_bl) or !readPxF.matches(br, e_br) or
+                    oob[0] != -1.0 or oob[1] != -1.0 or oob[2] != -1.0)
+                {
+                    try out.print("FAIL vcn_pool_slot_reuse_4f frame={d}: tl={any} tr={any} bl={any} br={any} oob={any}\n", .{ f, tl, tr, bl, br, oob });
+                    return error.VerificationFailed;
+                }
+            }
+            try out.print("[PASS] vcn_pool_slot_reuse_4f (4x624x624 variants=0..3 across 2 VCN+KFD slots): quadrants=exact oob_pad=-1.0\n", .{});
+        }
+
+        // Gate V4b: Head-to-head VCN vs CPU ingest benchmarks (640x640, 1080p, 16x640x640 MJPEG, 8x1080p MJPEG) + 23L E2E
+        {
+            const jpg_640 = try vcn.generateTestJpeg420(allocator, 640, 640, 0);
+            defer allocator.free(jpg_640);
+            const rgb_640 = try vcn.generateTestRgbQuadrants(allocator, 640, 640, 0);
+            defer allocator.free(rgb_640);
+            const png_640 = try mm.encodeStoredRgbPng(allocator, rgb_640, 640, 640);
+            defer allocator.free(png_640);
+
+            const jpg_1080 = try vcn.generateTestJpeg420(allocator, 1920, 1080, 1);
+            defer allocator.free(jpg_1080);
+            const rgb_1080 = try vcn.generateTestRgbQuadrants(allocator, 1920, 1080, 1);
+            defer allocator.free(rgb_1080);
+            const png_1080 = try mm.encodeStoredRgbPng(allocator, rgb_1080, 1920, 1080);
+            defer allocator.free(png_1080);
+
+            // Concatenated MJPEG streams (16 frames @ 640x640, 8 frames @ 1920x1080)
+            var mjpeg_640_list = std.ArrayList(u8).empty;
+            defer mjpeg_640_list.deinit(allocator);
+            for (0..16) |k| {
+                const jf = try vcn.generateTestJpeg420(allocator, 640, 640, @intCast(k & 3));
+                defer allocator.free(jf);
+                try mjpeg_640_list.appendSlice(allocator, jf);
+            }
+            const mjpeg_640_16f = mjpeg_640_list.items;
+
+            var mjpeg_1080_list = std.ArrayList(u8).empty;
+            defer mjpeg_1080_list.deinit(allocator);
+            for (0..8) |k| {
+                const jf = try vcn.generateTestJpeg420(allocator, 1920, 1080, @intCast(k & 3));
+                defer allocator.free(jf);
+                try mjpeg_1080_list.appendSlice(allocator, jf);
+            }
+            const mjpeg_1080_8f = mjpeg_1080_list.items;
+
+            var vm_b = try VisionModel.initSynthetic(allocator, device, mem_kind, .{
+                .dim = 64,
+                .mlp_dim = 128,
+                .proj_dim = 128,
+                .out_dim = 128,
+                .num_layers = 1,
+            }, 10368, 16);
+            defer vm_b.deinit();
+
+            var pool_b = try VcnVisionPool.init(device, 0);
+            defer pool_b.deinit(&vctx, q1);
+
+            const RunCase = struct {
+                fn cpuPngMulti(
+                    alloc: std.mem.Allocator,
+                    dev: hal.DeviceHAL,
+                    queue: hal.QueueHandle,
+                    sig: *hal.Signal,
+                    vm: *const VisionModel,
+                    kernels: VisionKernels,
+                    png_bytes: []const u8,
+                    frames: usize,
+                    rows: u32,
+                    cols: u32,
+                ) !f64 {
+                    var times: [5]i64 = undefined;
+                    for (0..6) |it| {
+                        const t0 = Timer.nowNs();
+                        var cb: u32 = 0;
+                        for (0..frames) |_| {
+                            var img = try mm.decodeImageBytes(alloc, png_bytes);
+                            defer img.deinit();
+                            const st = try dev.allocMem(0, img.rgb.len, .host_pinned);
+                            defer dev.freeMem(st);
+                            try dev.copyH2D(st, 0, img.rgb);
+                            try vm.packRgbToCellsAsync(queue, kernels, st.va, img.width, img.height, img.width, cb, rows, cols, sig);
+                            try dev.waitSignal(queue, sig, 5_000_000_000);
+                            cb += rows * cols;
+                        }
+                        const t1 = Timer.nowNs();
+                        if (it > 0) times[it - 1] = @intCast(t1 - t0);
+                    }
+                    return Timer.sortP50Ms(&times);
+                }
+
+                fn cpuRgbPoolMulti(
+                    pool: *VcnVisionPool,
+                    queue: hal.QueueHandle,
+                    vm: *const VisionModel,
+                    kernels: VisionKernels,
+                    rgb_bytes: []u8,
+                    w: u32,
+                    h: u32,
+                    frames: usize,
+                    rows: u32,
+                    cols: u32,
+                    alloc: std.mem.Allocator,
+                ) !f64 {
+                    var imgs: [16]mm.DecodedImage = undefined;
+                    var grids: [16][2]u32 = undefined;
+                    for (0..frames) |f| {
+                        imgs[f] = .{ .allocator = alloc, .width = w, .height = h, .rgb = rgb_bytes };
+                        grids[f] = .{ rows, cols };
+                    }
+                    var times: [5]i64 = undefined;
+                    for (0..6) |it| {
+                        const t0 = Timer.nowNs();
+                        _ = try pool.ingestImagesAsync(null, vm, queue, kernels, imgs[0..frames], grids[0..frames]);
+                        try pool.waitPending(queue);
+                        const t1 = Timer.nowNs();
+                        if (it > 0) times[it - 1] = @intCast(t1 - t0);
+                    }
+                    return Timer.sortP50Ms(&times);
+                }
+
+                fn vcnUnpoolMulti(
+                    alloc: std.mem.Allocator,
+                    vc: *vcn.VcnContext,
+                    dev: hal.DeviceHAL,
+                    queue: hal.QueueHandle,
+                    sig: *hal.Signal,
+                    vm: *const VisionModel,
+                    kernels: VisionKernels,
+                    stream_or_jpg: []const u8,
+                    is_mjpeg: bool,
+                    frames_expected: usize,
+                    rows: u32,
+                    cols: u32,
+                ) !f64 {
+                    var times: [5]i64 = undefined;
+                    for (0..6) |it| {
+                        const t0 = Timer.nowNs();
+                        if (is_mjpeg) {
+                            const frms = try vcn.splitMjpegFrames(alloc, stream_or_jpg, frames_expected);
+                            defer alloc.free(frms);
+                            var cb: u32 = 0;
+                            for (frms) |jb| {
+                                var db = try vc.decodeJpegToDmabuf(jb);
+                                defer db.deinit(vc);
+                                const kb = try dev.importDmabuf(0, db.dmabuf_fd, db.bo_size);
+                                defer dev.freeMem(kb);
+                                try vm.packNv12ToCellsAsync(queue, kernels, kb.va, kb.va + db.uv_offset, db.width, db.height, db.y_pitch, db.uv_pitch, db.is_gray, cb, rows, cols, sig);
+                                try dev.waitSignal(queue, sig, 5_000_000_000);
+                                cb += rows * cols;
+                            }
+                        } else {
+                            var db = try vc.decodeJpegToDmabuf(stream_or_jpg);
+                            defer db.deinit(vc);
+                            const kb = try dev.importDmabuf(0, db.dmabuf_fd, db.bo_size);
+                            defer dev.freeMem(kb);
+                            try vm.packNv12ToCellsAsync(queue, kernels, kb.va, kb.va + db.uv_offset, db.width, db.height, db.y_pitch, db.uv_pitch, db.is_gray, 0, rows, cols, sig);
+                            try dev.waitSignal(queue, sig, 5_000_000_000);
+                        }
+                        const t1 = Timer.nowNs();
+                        if (it > 0) times[it - 1] = @intCast(t1 - t0);
+                    }
+                    return Timer.sortP50Ms(&times);
+                }
+
+                fn vcnPoolMulti(
+                    alloc: std.mem.Allocator,
+                    vc: *vcn.VcnContext,
+                    pool: *VcnVisionPool,
+                    queue: hal.QueueHandle,
+                    vm: *const VisionModel,
+                    kernels: VisionKernels,
+                    stream_or_jpg: []const u8,
+                    is_mjpeg: bool,
+                    frames_expected: usize,
+                ) !f64 {
+                    var times: [5]i64 = undefined;
+                    for (0..6) |it| {
+                        const t0 = Timer.nowNs();
+                        if (is_mjpeg) {
+                            const frms = try vcn.splitMjpegFrames(alloc, stream_or_jpg, frames_expected);
+                            defer alloc.free(frms);
+                            var imgs: [16]mm.DecodedImage = undefined;
+                            var grids: [16][2]u32 = undefined;
+                            for (frms, 0..) |jb, idx| {
+                                const ji = try vcn.parseJpegHeader(jb);
+                                imgs[idx] = .{ .allocator = alloc, .width = ji.width, .height = ji.height, .rgb = &.{}, .jpeg_bytes = @constCast(jb) };
+                                grids[idx] = .{ (ji.height + 39) / 40, (ji.width + 39) / 40 };
+                            }
+                            _ = try pool.ingestImagesAsync(vc, vm, queue, kernels, imgs[0..frms.len], grids[0..frms.len]);
+                            try pool.waitPending(queue);
+                        } else {
+                            const ji = try vcn.parseJpegHeader(stream_or_jpg);
+                            const img = mm.DecodedImage{ .allocator = alloc, .width = ji.width, .height = ji.height, .rgb = &.{}, .jpeg_bytes = @constCast(stream_or_jpg) };
+                            _ = try pool.ingestImagesAsync(vc, vm, queue, kernels, &.{img}, &.{.{ (ji.height + 39) / 40, (ji.width + 39) / 40 }});
+                            try pool.waitPending(queue);
+                        }
+                        const t1 = Timer.nowNs();
+                        if (it > 0) times[it - 1] = @intCast(t1 - t0);
+                    }
+                    return Timer.sortP50Ms(&times);
+                }
+            };
+
+            const s640_png = try RunCase.cpuPngMulti(allocator, device, q1, &vit_sig, &vm_b, vk, png_640, 1, 16, 16);
+            const s640_rgb_p = try RunCase.cpuRgbPoolMulti(&pool_b, q1, &vm_b, vk, rgb_640, 640, 640, 1, 16, 16, allocator);
+            const s640_vcn_u = try RunCase.vcnUnpoolMulti(allocator, &vctx, device, q1, &vit_sig, &vm_b, vk, jpg_640, false, 1, 16, 16);
+            const s640_vcn_p = try RunCase.vcnPoolMulti(allocator, &vctx, &pool_b, q1, &vm_b, vk, jpg_640, false, 1);
+            try out.print("[BENCH] vision_ingest_640x640 (256 cells): cpu_png={d:.2} ms cpu_rgb_pool={d:.2} ms vcn_unpool={d:.2} ms vcn_pool={d:.2} ms (vs_png={d:.2}x vs_unpool={d:.2}x)\n", .{
+                s640_png, s640_rgb_p, s640_vcn_u, s640_vcn_p, s640_png / s640_vcn_p, s640_vcn_u / s640_vcn_p,
+            });
+
+            const s1080_png = try RunCase.cpuPngMulti(allocator, device, q1, &vit_sig, &vm_b, vk, png_1080, 1, 27, 48);
+            const s1080_rgb_p = try RunCase.cpuRgbPoolMulti(&pool_b, q1, &vm_b, vk, rgb_1080, 1920, 1080, 1, 27, 48, allocator);
+            const s1080_vcn_u = try RunCase.vcnUnpoolMulti(allocator, &vctx, device, q1, &vit_sig, &vm_b, vk, jpg_1080, false, 1, 27, 48);
+            const s1080_vcn_p = try RunCase.vcnPoolMulti(allocator, &vctx, &pool_b, q1, &vm_b, vk, jpg_1080, false, 1);
+            try out.print("[BENCH] vision_ingest_1080p (1296 cells): cpu_png={d:.2} ms cpu_rgb_pool={d:.2} ms vcn_unpool={d:.2} ms vcn_pool={d:.2} ms (vs_png={d:.2}x vs_unpool={d:.2}x)\n", .{
+                s1080_png, s1080_rgb_p, s1080_vcn_u, s1080_vcn_p, s1080_png / s1080_vcn_p, s1080_vcn_u / s1080_vcn_p,
+            });
+
+            const m640_png = try RunCase.cpuPngMulti(allocator, device, q1, &vit_sig, &vm_b, vk, png_640, 16, 16, 16);
+            const m640_rgb_p = try RunCase.cpuRgbPoolMulti(&pool_b, q1, &vm_b, vk, rgb_640, 640, 640, 16, 16, 16, allocator);
+            const m640_vcn_u = try RunCase.vcnUnpoolMulti(allocator, &vctx, device, q1, &vit_sig, &vm_b, vk, mjpeg_640_16f, true, 16, 16, 16);
+            const m640_vcn_p = try RunCase.vcnPoolMulti(allocator, &vctx, &pool_b, q1, &vm_b, vk, mjpeg_640_16f, true, 16);
+            try out.print("[BENCH] vision_mjpeg_640x640_16f (4096 cells): cpu_png={d:.2} ms cpu_rgb_pool={d:.2} ms vcn_unpool={d:.2} ms vcn_pipe={d:.2} ms (vs_png={d:.2}x vs_unpool={d:.2}x)\n", .{
+                m640_png, m640_rgb_p, m640_vcn_u, m640_vcn_p, m640_png / m640_vcn_p, m640_vcn_u / m640_vcn_p,
+            });
+
+            const m1080_png = try RunCase.cpuPngMulti(allocator, device, q1, &vit_sig, &vm_b, vk, png_1080, 8, 27, 48);
+            const m1080_rgb_p = try RunCase.cpuRgbPoolMulti(&pool_b, q1, &vm_b, vk, rgb_1080, 1920, 1080, 8, 27, 48, allocator);
+            const m1080_vcn_u = try RunCase.vcnUnpoolMulti(allocator, &vctx, device, q1, &vit_sig, &vm_b, vk, mjpeg_1080_8f, true, 8, 27, 48);
+            const m1080_vcn_p = try RunCase.vcnPoolMulti(allocator, &vctx, &pool_b, q1, &vm_b, vk, mjpeg_1080_8f, true, 8);
+            try out.print("[BENCH] vision_mjpeg_1080p_8f (10368 cells): cpu_png={d:.2} ms cpu_rgb_pool={d:.2} ms vcn_unpool={d:.2} ms vcn_pipe={d:.2} ms (vs_png={d:.2}x vs_unpool={d:.2}x)\n", .{
+                m1080_png, m1080_rgb_p, m1080_vcn_u, m1080_vcn_p, m1080_png / m1080_vcn_p, m1080_vcn_u / m1080_vcn_p,
+            });
+        }
+
+        // Full 23-block ViT 640x640 E2E: CPU PNG unpooled vs VCN pooled
+        {
+            const jpg_640 = try vcn.generateTestJpeg420(allocator, 640, 640, 0);
+            defer allocator.free(jpg_640);
+            const rgb_640 = try vcn.generateTestRgbQuadrants(allocator, 640, 640, 0);
+            defer allocator.free(rgb_640);
+            const png_640 = try mm.encodeStoredRgbPng(allocator, rgb_640, 640, 640);
+            defer allocator.free(png_640);
+
+            var plan = try VisionPlan.build(allocator, &.{.{ 16, 16 }});
+            defer plan.deinit();
+            var vm_e2e = try VisionModel.initSynthetic(allocator, device, mem_kind, .{}, plan.num_cells, 1);
+            defer vm_e2e.deinit();
+            try vm_e2e.uploadPlanTables(&plan);
+
+            var pool_e2e = try VcnVisionPool.init(device, 0);
+            defer pool_e2e.deinit(&vctx, q1);
+
+            var png_ns: [5]i64 = undefined;
+            for (0..6) |it| {
+                const t0 = Timer.nowNs();
+                var img = try mm.decodeImageBytes(allocator, png_640);
+                defer img.deinit();
+                const st = try device.allocMem(0, img.rgb.len, .host_pinned);
+                defer device.freeMem(st);
+                try device.copyH2D(st, 0, img.rgb);
+                try vm_e2e.packRgbToCellsAsync(q1, vk, st.va, img.width, img.height, img.width, 0, 16, 16, null);
+                try vm_e2e.encodeDeviceAsync(q1, vk, &plan, &vit_sig);
+                try device.submitBarrier(q0, &.{vit_sig}, &q0_sig);
+                try device.waitSignal(q0, &q0_sig, 10_000_000_000);
+                const t1 = Timer.nowNs();
+                if (it > 0) png_ns[it - 1] = @intCast(t1 - t0);
+            }
+            const e2e_png = Timer.sortP50Ms(&png_ns);
+
+            var vcn_ns: [5]i64 = undefined;
+            for (0..6) |it| {
+                const t0 = Timer.nowNs();
+                const ji = try vcn.parseJpegHeader(jpg_640);
+                const img = mm.DecodedImage{ .allocator = allocator, .width = ji.width, .height = ji.height, .rgb = &.{}, .jpeg_bytes = jpg_640 };
+                _ = try pool_e2e.ingestImagesAsync(&vctx, &vm_e2e, q1, vk, &.{img}, &.{.{ 16, 16 }});
+                try vm_e2e.encodeDeviceAsync(q1, vk, &plan, &vit_sig);
+                try device.submitBarrier(q0, &.{vit_sig}, &q0_sig);
+                try device.waitSignal(q0, &q0_sig, 10_000_000_000);
+                const t1 = Timer.nowNs();
+                if (it > 0) vcn_ns[it - 1] = @intCast(t1 - t0);
+            }
+            const e2e_vcn = Timer.sortP50Ms(&vcn_ns);
+            try out.print("[BENCH] vision_e2e_640x640 (ingest+23L_vit, 1025 tok): cpu_png={d:.2} ms vcn_pool={d:.2} ms (speedup={d:.2}x)\n", .{
+                e2e_png, e2e_vcn, e2e_png / e2e_vcn,
+            });
+        }
     }
 }
 
