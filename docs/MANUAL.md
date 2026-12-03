@@ -11,18 +11,17 @@ Zero-ROCm inference engine for **Inkling-2-Mini** (`inkling2_loop`, Vision + Tex
 Run directly on Linux x86_64 with `/dev/kfd` and `/dev/dri` access (`gcr.io/distroless/static-debian13:nonroot`, `28.9MB` image; builder stage uses `rocm/dev-ubuntu-24.04:7.2.4` at compile time only — zero ROCm runtime libs ship in the final image; tagged `v*` releases auto-publish to `ghcr.io/blivioniag/hix2` via `.github/workflows/release.yml`):
 
 ```bash
-VID_GID=$(getent group video | cut -d: -f3)
-REN_GID=$(getent group render | cut -d: -f3)
+KFD_GID=$(stat -c '%g' /dev/kfd)
+DRI_GID=$(stat -c '%g' /dev/dri/renderD128)
 
 docker run --rm -p 8000:8000 \
   --device=/dev/kfd --device=/dev/dri \
-  --group-add "$VID_GID" --group-add "$REN_GID" \
+  --group-add "$KFD_GID" --group-add "$DRI_GID" \
   --ulimit memlock=-1:-1 \
   --security-opt seccomp=unconfined \
-  -v /path/to/models:/models:ro \
+  -v /path/to/cache:/cache \
   ghcr.io/blivioniag/hix2:latest \
-  --serve --pack-file /models/inkling2-mini-hi2v41.hix2pack \
-  --tokenizer /models/tokenizer.json \
+  --serve BlivionIaG/Inkling-2-Mini-HI2-3.5bpw --prune-safetensors \
   --tp 2 --gpus 0,1 --kv-cache int8
 ```
 
@@ -81,21 +80,19 @@ Both prefill activation paths read that same single weight copy — switchable a
 
 ### Serve with Auto-Fitted Model Context (`1,048,576` Max)
 
-When `--pack-file` is provided and `--max-seq-len` is omitted, `hix2` targets the model's native context length (`1,048,576` tokens) and automatically clamps `max_seq_len` and `blocks_per_visit` to `--gpu-memory-utilization` (default `0.90`) of rank-0 VRAM discovered from KFD topology sysfs:
+When serving an HF repo (`--serve <org/repo>`), local HF directory (`--serve /path/to/dir`), or `--pack-file`, `hix2` reads `config.json` / `generation_config.json` (or embedded `meta.config_json` in `.hix2pack`) for native `max_position_embeddings`, KV heads, sliding-window/full visit counts, `eos_token_id`, `image_token_id`, and automatically clamps `max_seq_len` and `blocks_per_visit` to `--gpu-memory-utilization` (default `0.90`) of rank-0 VRAM discovered from KFD topology sysfs. Packing embeds the top-32K `mtp.draft_vocab_ids` table inside `model.hix2pack`, so `--draft-vocab` is only needed to override (`.npy` path) or disable (`full` / `none`) hot-vocab folding:
 
 ```bash
-# TP=2 across two V620s (auto-fits up to 1,048,576 tokens)
+# Direct HuggingFace Hub launch (auto-download, auto-pack, embedded DSpark 32K vocab, safe prune)
 ./zig-out/bin/hix2 \
-  --serve --pack-file /models/inkling2-mini-hi2v41.hix2pack \
-  --tokenizer /models/tokenizer.json \
-  --draft-vocab /models/inkling2-mini-draft-vocab-32768.npy \
-  --tp 2 --gpus 0,1
-
-# TP=1 on a single V620 (auto-clamps max_seq_len + KV blocks inside 90% VRAM budget)
-./zig-out/bin/hix2 \
-  --serve --pack-file /models/inkling2-mini-hi2v41.hix2pack \
-  --tokenizer /models/tokenizer.json \
+  --serve BlivionIaG/Inkling-2-Mini-HI2-3.5bpw \
+  --prune-safetensors \
   --tp 1 --gpu 0
+
+# TP=2 across two V620s from pre-packed checkpoint
+./zig-out/bin/hix2 \
+  --serve --pack-file /models/inkling2-mini-hi2v41.hix2pack \
+  --tp 2 --gpus 0,1
 ```
 
 ### Environment-Variable-Driven Container / Systemd Launch
@@ -103,12 +100,14 @@ When `--pack-file` is provided and `--max-seq-len` is omitted, `hix2` targets th
 Every serving setting can be supplied via `HIX2_*` environment variables with `--serve`:
 
 ```bash
+KFD_GID="$(stat -c '%g' /dev/kfd)"
+DRI_GID="$(stat -c '%g' /dev/dri/renderD128)"
 docker run --rm -p 8000:8000 \
   --device=/dev/kfd --device=/dev/dri \
-  --group-add "$VID_GID" --group-add "$REN_GID" \
+  --group-add "$KFD_GID" --group-add "$DRI_GID" \
   --ulimit memlock=-1:-1 --security-opt seccomp=unconfined \
-  -e HIX2_PACK_FILE=/models/inkling2-mini-hi2v41.hix2pack \
-  -e HIX2_TOKENIZER=/models/tokenizer.json \
+  -e HIX2_MODEL=BlivionIaG/Inkling-2-Mini-HI2-3.5bpw \
+  -e HIX2_PRUNE_SAFETENSORS=1 \
   -e HIX2_TP=2 \
   -e HIX2_GPUS=0,1 \
   -e HIX2_KV_CACHE=int8 \
@@ -117,7 +116,7 @@ docker run --rm -p 8000:8000 \
   -e HIX2_VCN=auto \
   -e HIX2_MAX_ACTIVE_SEQS=16 \
   -e HIX2_MAX_CONNS=64 \
-  -v /path/to/models:/models:ro \
+  -v /path/to/cache:/cache \
   ghcr.io/blivioniag/hix2:latest --serve
 ```
 
@@ -131,12 +130,20 @@ docker run --rm -p 8000:8000 \
 
 | CLI Flag | Env Var | Default | Valid Values / Range | Purpose |
 |---|---|---:|---|---|
-| `--serve` | — | `false` | flag | Start OpenAI + Anthropic `io_uring` HTTP/SSE server |
+| `--serve [<model>]` | — | `false` | optional model arg | Start OpenAI + Anthropic `io_uring` HTTP/SSE server |
+| `--model <spec>` | `HIX2_MODEL` | `null` | `org/repo` \| dir \| `.hix2pack` | Unified model source (`hf://org/repo[@rev]` supported) |
+| `--revision <rev>` | `HIX2_REVISION` | `main` | branch / tag / commit SHA | HuggingFace revision to resolve |
+| `--cache-dir <dir>` | `HIX2_CACHE_DIR` | `/cache` or `~/.cache/hix2` | dir path | Cache root for HF snapshots and auto-packed `.hix2pack` |
+| `--hf-token <tok>` | `HF_TOKEN` | `null` | token string | HF Hub auth token (stripped on CDN redirects) |
+| `--offline` | `HF_HUB_OFFLINE` | `false` | flag | Resolve only cached `refs/<rev>` snapshot without network |
+| `--prune-safetensors` | `HIX2_PRUNE_SAFETENSORS` | `false` | flag | Delete top-level `*.safetensors` only after `.hix2pack` verifies |
+| `--served-model-name <id>` | `HIX2_SERVED_MODEL_NAME` | auto | string | Override model ID reported by `/v1/models` and completions |
+| `--test-hf <org/repo>` | — | `null` | `org/repo[@rev]` | Verify HF Hub HTTPS resolution + `config.json` validation |
 | `--host <ip>` | `HIX2_HOST` | `0.0.0.0` | IPv4 string | HTTP listener bind IP |
 | `--port <port>` | `HIX2_PORT` | `8000` | `0..65535` | HTTP listener port |
-| `--pack-file <path>` | `HIX2_PACK_FILE` | `null` | file path | Load `.hix2pack` checkpoint |
-| `--tokenizer <path>` | `HIX2_TOKENIZER` | `null` | file path | Load HuggingFace `tokenizer.json` |
-| `--draft-vocab <path>` | `HIX2_DRAFT_VOCAB` | `null` | `.npy` path | Load DSpark remapped hot-vocab IDs (`<i4`) |
+| `--pack-file <path>` | `HIX2_PACK_FILE` | `null` | file path | Load `.hix2pack` checkpoint (overrides auto-resolved pack) |
+| `--tokenizer <path>` | `HIX2_TOKENIZER` | `null` | file path | Load HuggingFace `tokenizer.json` (else auto-loaded from dir) |
+| `--draft-vocab <spec>` | `HIX2_DRAFT_VOCAB` | embedded | `.npy` \| `full` \| `none` | Override or disable embedded DSpark 32K hot-vocab table |
 | `--tp <n>` | `HIX2_TP` | `1` | `1`, `2`, `4` | Tensor-parallel world size (single-process P2P) |
 | `--gpu <n>` | `HIX2_GPU` | `0` | KFD `gfx1030` index | Primary GPU index when `--gpus` is not set |
 | `--gpus <csv>` | `HIX2_GPUS` | `null` | e.g. `4,5` or `4,5,6,7` | Explicit comma-separated GPU indices (infers `--tp` if `--tp=1`) |
@@ -171,7 +178,7 @@ docker run --rm -p 8000:8000 \
 
 - `GET /health`: returns runtime health JSON (`zero_rocm`, `backend`, `tp_world`, `max_active_seqs`, etc.).
 - `GET /metrics`: exports Prometheus counters and gauges (`text/plain; version=0.0.4`).
-- `GET /v1/models`: OpenAI-compatible model listing (`inkling-2-mini`).
+- `GET /v1/models`: OpenAI-compatible model listing (dynamically returns the resolved HF repo ID, directory/pack name, or `--served-model-name`).
 - `POST /v1/completions`: OpenAI text completions (`stream: false | true` SSE).
 - `POST /v1/chat/completions`: OpenAI chat completions (`stream: false | true` SSE, multimodal `image_url`, `video_url`, `video`).
 - `POST /v1/messages`: Anthropic Messages API (`system`, text + base64 `image` blocks, `stream: false | true` SSE).
@@ -220,7 +227,8 @@ Run any diagnostic target directly with `./zig-out/bin/hix2 --gpu <N> ...`:
 | `--test-tp` | Multi-GPU `TP=2,4` synthetic/real decode parity & latency | `--tp <2\|4> --gpus <csv>`, `--pack-file` |
 | `--test-ebpf` | Verify `kfd_watch.bpf.o` ELF, `MEMLOCK`, `vm.compact_unevictable_allowed`, `vmstat` | `--gpu` |
 | `--test-loader` | Safetensors + `.hix2pack` + BPE tokenizer self-tests | `--model-dir`, `--tokenizer` |
-| `--test-real-inkling2` | Full Inkling-2-Mini HI2 v4.1 real-weight acceptance suite | `--gpu`, `--pack-file`, `--tokenizer`, `--draft-vocab`, `--ref` |
+| `--test-hf <org/repo>` | Verify pure-Zig HF Hub TLS resolution + `config.json` validation without weight downloads | `--revision`, `--cache-dir`, `--hf-token` |
+| `--test-real-inkling2` | Full Inkling-2-Mini HI2 v4.1 real-weight acceptance suite | `--gpu`, `--model` / `--pack-file`, `--tokenizer`, `--draft-vocab`, `--ref` |
 
 ---
 
@@ -228,6 +236,6 @@ Run any diagnostic target directly with `./zig-out/bin/hix2 --gpu <N> ...`:
 
 - **Zero KFD Evictions (`kfd_evicted_ms_delta=0 ms`):** Configure `RLIMIT_MEMLOCK=unlimited` (e.g. `/etc/security/limits.d/`) and `sysctl -w vm.compact_unevictable_allowed=0`.
 - **`io_uring` in Docker (`Operation not permitted` / `ENOSYS`):** Pass `--security-opt seccomp=unconfined` (or a custom seccomp policy permitting `io_uring_setup` / `io_uring_enter`).
-- **`/dev/kfd` or `/dev/dri/renderD*` permission denied in container:** Pass `--group-add` for the host `video` and `render` GIDs (`getent group video render`).
+- **`/dev/kfd` or `/dev/dri/renderD*` permission denied in container:** Distroless images do not populate `/etc/group` with `video`/`render` names; pass numeric GIDs from the host (`--group-add "$(stat -c '%g' /dev/kfd)" --group-add "$(stat -c '%g' /dev/dri/renderD128)"`).
 - **Profiling with `rocprofv3` / `rocgdb`:** Use a native glibc build (`zig build -Doptimize=ReleaseFast`) with `--backend hip` (excluded from static `musl` / distroless builds).
 - **Multi-GPU host topology:** Select only matching `gfx1030` V620 indices explicitly via `--gpus` (KFD discovery in [kfd_aql.zig](../src/hal/kfd_aql.zig) filters strictly to `gfx_target_version == 100300`).

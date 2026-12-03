@@ -34,19 +34,19 @@ flowchart LR
 # Inspect CLI options
 docker run --rm ghcr.io/blivioniag/hix2:latest --help
 
-# Serve a packed model over OpenAI / Anthropic HTTP+SSE
-# Pass seccomp=unconfined for io_uring_setup and video/render GIDs for nonroot /dev/kfd + /dev/dri access
+# Serve directly from HuggingFace Hub (auto-download, auto-pack, embedded DSpark 32K vocab)
+# Use numeric KFD/DRI GIDs for distroless nonroot /dev/kfd + /dev/dri access and seccomp=unconfined for io_uring
+KFD_GID="$(stat -c '%g' /dev/kfd)"
+DRI_GID="$(stat -c '%g' /dev/dri/renderD128)"
 docker run --rm -p 8000:8000 \
   --device=/dev/kfd --device=/dev/dri \
-  --group-add "$(getent group video | cut -d: -f3)" \
-  --group-add "$(getent group render | cut -d: -f3)" \
+  --group-add "$KFD_GID" --group-add "$DRI_GID" \
   --ulimit memlock=-1:-1 \
   --security-opt seccomp=unconfined \
-  -v /path/to/models:/models:ro \
+  -v /path/to/cache:/cache \
   ghcr.io/blivioniag/hix2:latest \
-  --serve --pack-file /models/inkling2-mini-hi2v41.hix2pack \
-  --tokenizer /models/tokenizer.json \
-  --tp 2 --gpus 0,1 --max-seq-len 32768 --kv-cache int8
+  --serve BlivionIaG/Inkling-2-Mini-HI2-3.5bpw --prune-safetensors \
+  --tp 2 --gpus 0,1 --kv-cache int8
 ```
 
 ### 2. Build from Source
@@ -63,29 +63,31 @@ zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3
 docker build --target prebuilt -t hix2:distroless .
 ```
 
-### 3. Pack Weights & Start the Server
+### 3. Direct Serve (HF Hub, Local Dir, or `.hix2pack`)
 
 ```bash
-# Stream-repack Inkling-2-Mini HI2 v4.1 safetensors into 128 B-aligned .hix2pack
+# Serve directly from HuggingFace Hub (zero-dep Zig TLS, resumable shards, auto-pack,
+# embedded 32K DSpark hot vocab, config-driven dims/EOS/image_token_id)
+./zig-out/bin/hix2 --serve BlivionIaG/Inkling-2-Mini-HI2-3.5bpw --prune-safetensors --gpu 0
+
+# Or pre-pack manually and serve from explicit paths
 ./zig-out/bin/hix2 \
   --pack-model /path/to/Inkling-2-Mini-HI2-3.5bpw \
-  --pack-out /tmp/inkling2-mini-hi2v41.hix2pack
+  --pack-out /tmp/inkling2-mini-hi2v41.hix2pack \
+  --prune-safetensors
 
-# Serve on TP=1 or TP=2/4 (--max-seq-len defaults to model max 1,048,576 auto-clamped to VRAM)
 ./zig-out/bin/hix2 \
   --serve --pack-file /tmp/inkling2-mini-hi2v41.hix2pack \
-  --tokenizer /path/to/Inkling-2-Mini-HI2-3.5bpw/tokenizer.json \
-  --draft-vocab /path/to/inkling2-mini-draft-vocab-32768.npy \
   --tp 1 --gpu 0 --kv-cache int8 --speculator auto \
   --host 0.0.0.0 --port 8000
 ```
 
-Query the running server:
+Query the running server (`/v1/models` dynamically reports the served repo/model ID):
 
 ```bash
 curl -s http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model":"inkling-2-mini","max_tokens":64,"messages":[{"role":"user","content":"Hello hix2"}]}'
+  -d '{"model":"BlivionIaG/Inkling-2-Mini-HI2-3.5bpw","max_tokens":64,"messages":[{"role":"user","content":"Hello hix2"}]}'
 ```
 
 ## Configuration

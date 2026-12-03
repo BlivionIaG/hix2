@@ -457,6 +457,7 @@ const ServingSizingInput = struct {
     has_pack: bool,
     pack_payload_bytes: u64 = 0,
     pack_hi2_bytes: u64 = 0,
+    pack_dense_i8_bytes: u64 = 0,
     pack_has_dspark: bool = false,
     pack_is_single_copy: bool = false,
     tp_world: u32 = 1,
@@ -504,21 +505,26 @@ fn resolveServingSeqAndKvBlocks(in: ServingSizingInput) ServingSizingResult {
         0;
     const effective_pack = in.pack_payload_bytes -| saved_hi2;
     const pack_per_rank: u64 = (effective_pack + w - 1) / w;
+    const dense_i8_est: u64 = if (in.pack_dense_i8_bytes > 0)
+        in.pack_dense_i8_bytes
+    else
+        ((2_000 * @as(u64, 1024 * 1024)) / w + 200 * @as(u64, 1024 * 1024));
     const vis_cells: u64 = @intCast(in.vision_max_cells orelse 1024);
     const swa_blk_bytes = kv_conv_pager.bytesPerBlock(in.kv_mode, nkv_local, mc.head_dim, kv_conv_pager.BLOCK_SIZE);
     const swa_per_seq = ((mc.sliding_window_size + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE) * swa_visits * swa_blk_bytes;
     const conv_and_ws_per_seq: usize = 6 * 1024 * 1024;
     const runtime_headroom: u64 =
-        450 * @as(u64, 1024 * 1024) +
+        1024 * @as(u64, 1024 * 1024) +
         vis_cells * 128 * 1024 +
         @as(u64, @intCast(in.max_active_seqs * (swa_per_seq + conv_and_ws_per_seq)));
-    const static_est = pack_per_rank + runtime_headroom;
+    const static_est = pack_per_rank + dense_i8_est + runtime_headroom;
     const avail_kv_bytes: u64 = if (budget_bytes > static_est) budget_bytes - static_est else 256 * @as(u64, 1024 * 1024);
 
     const use_dspark = in.pack_has_dspark and (in.speculator_mode != .none);
     const mtp_nkv_local: usize = @max(@as(usize, 1), @as(usize, mc.mtp_num_key_value_heads));
+    const dspark_reqs: u64 = @intCast(@min(in.max_active_seqs, 8));
     const dspark_blk_bytes: u64 = if (use_dspark)
-        @as(u64, 2) * @as(u64, mtp_nkv_local) * 2 * kv_conv_pager.BLOCK_SIZE * @as(u64, mc.mtp_head_dim) * @sizeOf(u16)
+        dspark_reqs * @as(u64, mtp_nkv_local) * 2 * kv_conv_pager.BLOCK_SIZE * @as(u64, mc.mtp_head_dim) * @sizeOf(u16)
     else
         0;
 
@@ -1502,6 +1508,7 @@ pub fn main(init: std.process.Init) !void {
                 if (run_test_server or run_serve) {
                     var pack_payload_bytes: u64 = 0;
                     var pack_hi2_bytes: u64 = 0;
+                    var pack_dense_i8_bytes: u64 = 0;
                     var pack_has_dspark = false;
                     var pack_is_single_copy = false;
                     if (pack_file_path) |pfp| {
@@ -1513,6 +1520,32 @@ pub fn main(init: std.process.Init) !void {
                         for (stream.entries) |ent| {
                             if (std.mem.endsWith(u8, ent.name, ".hi2blob")) {
                                 pack_hi2_bytes += ent.byte_len;
+                            } else if (!std.mem.startsWith(u8, ent.name, "vis.") and !std.mem.startsWith(u8, ent.name, "mtp.")) {
+                                const is_sharded_dense =
+                                    std.mem.endsWith(u8, ent.name, ".w_q") or
+                                    std.mem.endsWith(u8, ent.name, ".w_k") or
+                                    std.mem.endsWith(u8, ent.name, ".w_v") or
+                                    std.mem.endsWith(u8, ent.name, ".w_gate") or
+                                    std.mem.endsWith(u8, ent.name, ".w_rel") or
+                                    std.mem.endsWith(u8, ent.name, ".w_sink") or
+                                    std.mem.endsWith(u8, ent.name, ".w_o") or
+                                    std.mem.endsWith(u8, ent.name, ".w_dyn_k") or
+                                    std.mem.endsWith(u8, ent.name, ".w_dyn_v");
+                                const is_msg_dense =
+                                    std.mem.endsWith(u8, ent.name, "_msg_wd") or
+                                    std.mem.endsWith(u8, ent.name, "_msg_wf") or
+                                    std.mem.endsWith(u8, ent.name, "_msg_wg");
+                                if (is_sharded_dense or is_msg_dense) {
+                                    const rows: u64 = if (ent.ndim >= 2)
+                                        (if (ent.ndim == 3) ent.shape[0] * ent.shape[1] else ent.shape[0])
+                                    else
+                                        1;
+                                    const cols: u64 = if (ent.ndim >= 2) ent.shape[ent.ndim - 1] else 1;
+                                    const tot_i8 = std.mem.alignForward(u64, rows * cols, 64) + std.mem.alignForward(u64, rows * @sizeOf(f32), 64) + 128;
+                                    pack_dense_i8_bytes += if (is_sharded_dense) ((tot_i8 + tp_world - 1) / tp_world + 4096) else tot_i8;
+                                } else if (std.mem.endsWith(u8, ent.name, ".w_router")) {
+                                    pack_dense_i8_bytes += std.mem.alignForward(u64, ent.byte_len / 2, 64) + 64;
+                                }
                             }
                         }
                     }
@@ -1520,6 +1553,7 @@ pub fn main(init: std.process.Init) !void {
                         .has_pack = (pack_file_path != null),
                         .pack_payload_bytes = pack_payload_bytes,
                         .pack_hi2_bytes = pack_hi2_bytes,
+                        .pack_dense_i8_bytes = pack_dense_i8_bytes,
                         .pack_has_dspark = pack_has_dspark,
                         .pack_is_single_copy = pack_is_single_copy,
                         .tp_world = tp_world,
@@ -2623,10 +2657,20 @@ test "resolveServingSeqAndKvBlocks auto-fits model max to VRAM budget" {
         .pack_payload_bytes = 26_041_279_360,
         .pack_has_dspark = true,
         .tp_world = 2,
+        .max_active_seqs = 2,
         .rank0_vram_bytes = 32_195_477_504,
     });
     try std.testing.expectEqual(cfg.max_position_embeddings, tp2.max_seq_len);
     try std.testing.expect(tp2.blocks_per_visit >= cfg.max_position_embeddings / kv_conv_pager.BLOCK_SIZE);
+
+    const tp2_b8 = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 26_041_279_360,
+        .pack_has_dspark = true,
+        .tp_world = 2,
+        .rank0_vram_bytes = 32_195_477_504,
+    });
+    try std.testing.expect(tp2_b8.max_seq_len >= 262_144 and tp2_b8.max_seq_len <= cfg.max_position_embeddings);
 
     const tp1 = resolveServingSeqAndKvBlocks(.{
         .has_pack = true,
