@@ -184,10 +184,14 @@ __device__ __forceinline__ bool p2p_exchange_barrier(
         const uint64_t ticks_per_ms = (ps->ticks_per_ms != 0ull) ? ps->ticks_per_ms : 100000ull;
 
         if (b == 0u) {
-            const uint64_t t0 = p2p_ticks_ms();
+            uint32_t bar_iter = 0u;
+            uint64_t t0 = 0ull;
             while (__atomic_load_n(&arrive_p[p], __ATOMIC_ACQUIRE) < n_blocks) {
-                __builtin_amdgcn_s_sleep(8);
-                const uint64_t dt = p2p_ticks_ms() - t0;
+                __builtin_amdgcn_s_sleep(1);
+                if ((++bar_iter & 255u) != 0u) continue;
+                const uint64_t now = p2p_ticks_ms();
+                if (t0 == 0ull) t0 = now;
+                const uint64_t dt = now - t0;
                 if (dt > wait_ticks) {
                     p2p_abort_ms(timeout_p, report_p, 1u, rank, seq, dt / ticks_per_ms, 0u);
                     s_abort = 1u;
@@ -207,15 +211,19 @@ __device__ __forceinline__ bool p2p_exchange_barrier(
             const uint64_t slow_ticks = HIX2_AR_SLOW_MS * ticks_per_ms;
             for (uint32_t j = 0u; j < world && s_abort == 0u; ++j) {
                 if (j == rank) continue;
-                const uint64_t t0 = p2p_ticks_ms();
+                uint32_t poll_iter = 0u;
+                uint64_t t0 = 0ull;
                 uint64_t dt = 0ull;
                 uint64_t next_probe = slow_ticks;
                 int64_t seen_dt = -1;
                 uint32_t bits = 0u;
                 bool live = false;
                 while (p2p_before(g_atomic_load_sys_u32(&myflags[j]), seq)) {
-                    __builtin_amdgcn_s_sleep(8);
-                    dt = p2p_ticks_ms() - t0;
+                    __builtin_amdgcn_s_sleep(1);
+                    if ((++poll_iter & 255u) != 0u) continue;
+                    const uint64_t now = p2p_ticks_ms();
+                    if (t0 == 0ull) t0 = now;
+                    dt = now - t0;
                     if (dt < next_probe && dt <= wait_ticks) continue;
                     next_probe = dt + HIX2_AR_PROBE_MS * ticks_per_ms;
                     if (seen_dt < 0 && p2p_peer_announced(ps, j, seq)) {

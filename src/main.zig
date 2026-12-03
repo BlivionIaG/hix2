@@ -2003,7 +2003,7 @@ fn runTpSuite(
     for (0..n_gen) |step| {
         var doorbells: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         for (0..w) |r| {
-            doorbells[r] = try models[r].submitRingDecodeStep(0, pos, cur_tok, kv_mode, dense_mode, false, decode.SOFTCAP);
+            doorbells[r] = try models[r].submitRingDecodeStepOpt(0, pos, cur_tok, kv_mode, dense_mode, false, decode.SOFTCAP, step == 0);
         }
         var tok0: u32 = 0;
         for (0..w) |r| {
@@ -2044,13 +2044,13 @@ fn runTpSuite(
     // Warmup + timed steady-state ITL at ctx=2048 & ctx=16384
     for (0..8) |wi| {
         var db: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        for (0..w) |r| db[r] = try models[r].submitRingDecodeStep(0, 2040 + @as(u32, @intCast(wi)), cur_tok, kv_mode, dense_mode, false, decode.SOFTCAP);
+        for (0..w) |r| db[r] = try models[r].submitRingDecodeStepOpt(0, 2040 + @as(u32, @intCast(wi)), cur_tok, kv_mode, dense_mode, false, decode.SOFTCAP, false);
         for (0..w) |r| _ = try models[r].waitRingDecodeStep(db[r]);
     }
     const t2k_0 = nowNs();
     for (0..32) |si| {
         var db: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        for (0..w) |r| db[r] = try models[r].submitRingDecodeStep(0, 2048 + @as(u32, @intCast(si)), cur_tok, kv_mode, dense_mode, false, decode.SOFTCAP);
+        for (0..w) |r| db[r] = try models[r].submitRingDecodeStepOpt(0, 2048 + @as(u32, @intCast(si)), cur_tok, kv_mode, dense_mode, false, decode.SOFTCAP, false);
         for (0..w) |r| {
             const d = try models[r].waitRingDecodeStep(db[r]);
             if (r == 0) cur_tok = d.token_id;
@@ -2062,7 +2062,7 @@ fn runTpSuite(
     const t16k_0 = nowNs();
     for (0..32) |si| {
         var db: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        for (0..w) |r| db[r] = try models[r].submitRingDecodeStep(0, 16384 + @as(u32, @intCast(si)), cur_tok, kv_mode, dense_mode, false, decode.SOFTCAP);
+        for (0..w) |r| db[r] = try models[r].submitRingDecodeStepOpt(0, 16384 + @as(u32, @intCast(si)), cur_tok, kv_mode, dense_mode, false, decode.SOFTCAP, false);
         for (0..w) |r| {
             const d = try models[r].waitRingDecodeStep(db[r]);
             if (r == 0) cur_tok = d.token_id;

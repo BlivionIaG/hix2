@@ -829,10 +829,11 @@ pub const ContinuousBatchEngine = struct {
                     try tp.models[r].startPersistentWorker(tp.queues[r], &tp.sigs[r], tp.kernels[r].decode_megakernel);
                 }
 
+                const need_w_logits = (solo_sl.sampling.temperature > 0.0);
                 var doorbells: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-                doorbells[0] = try self.m.submitRingDecodeStep(0, solo_sl.seq_pos, solo_sl.last_tok, self.kv_mode, self.dense_mode, false, decode.SOFTCAP);
+                doorbells[0] = try self.m.submitRingDecodeStepOpt(0, solo_sl.seq_pos, solo_sl.last_tok, self.kv_mode, self.dense_mode, false, decode.SOFTCAP, need_w_logits);
                 for (1..w) |r| {
-                    doorbells[r] = try tp.models[r].submitRingDecodeStep(0, solo_sl.seq_pos, solo_sl.last_tok, self.kv_mode, self.dense_mode, false, decode.SOFTCAP);
+                    doorbells[r] = try tp.models[r].submitRingDecodeStepOpt(0, solo_sl.seq_pos, solo_sl.last_tok, self.kv_mode, self.dense_mode, false, decode.SOFTCAP, need_w_logits);
                 }
 
                 var tok0: u32 = 0;
@@ -1015,7 +1016,7 @@ pub const ContinuousBatchEngine = struct {
                 } else if (n_dec == 1 and self.enable_megakernel and (solo_sl.sampling.temperature == 0.0) and (self.m.is_real_weights or !need_logits)) {
                     try self.m.bindPersistentSeq(solo_slot_idx);
                     try self.m.startPersistentWorker(self.q, &self.sig, self.bk.decode_megakernel);
-                    const m_out = try self.m.ringDecodeStep(
+                    const m_db = try self.m.submitRingDecodeStepOpt(
                         solo_slot_idx,
                         solo_sl.seq_pos,
                         solo_sl.last_tok,
@@ -1023,7 +1024,9 @@ pub const ContinuousBatchEngine = struct {
                         self.dense_mode,
                         false,
                         decode.SOFTCAP,
+                        false,
                     );
+                    const m_out = try self.m.waitRingDecodeStep(m_db);
                     self.total_megakernel_steps += 1;
                     self.total_decode_steps += 1;
                     if (solo_sl.in_use) {
