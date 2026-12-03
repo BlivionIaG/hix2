@@ -259,6 +259,18 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_dspark_argmax", .max_vgprs = "32" },
     });
 
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/inkling2_vit.hip", "inkling2_vit", isa_audit_step, &.{
+        .{ .name = "hix2_vit_gather_patches", .max_vgprs = "48", .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_vit_gemm", .max_vgprs = "256", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"}, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_vit_embed", .max_vgprs = "128", .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_vit_layernorm", .max_vgprs = "128", .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_vit_rope_tables", .max_vgprs = "48", .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_vit_rope_qk", .max_vgprs = "48", .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_vit_pool", .max_vgprs = "48", .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_vit_attention", .max_vgprs = "256", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"}, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_vit_inject_embeds", .max_vgprs = "32", .forbid_insns = &.{"flat_load_"} },
+    });
+
     // -----------------------------------------------------------------------
     // 3. Shared C ABI module & Zig host executable (zero ROCm libs linked)
     // -----------------------------------------------------------------------

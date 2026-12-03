@@ -188,6 +188,15 @@ Verified on `par1-cs25` (`175W` V620 power cap, `58/58` ISA audits `wave=32 scra
   - Gate 1 (CPU FP64 parity, `K=7`): `full V=4096` `bb_rel_l2=1.234e-3`, `logits_rel_l2=2.164e-3`, **`7/7` tok match**; `hot V=1024` `logits_rel_l2=2.165e-3`, **`7/7` tok match**.
   - Gate 2 (Closed-loop `48v target + DSpark K=4` lossless greedy): **`16/16` exact tokens (`0` divergence)**.
   - Gate 3 (Inkling-2-Mini `H=2304`, `inter=9216`, `3` layers): with `--draft-vocab` `32,768` (`inkling2-mini-draft-vocab-32768.npy`), `ctx=2K` **`2.762 ms`** (`K=2`) / **`3.172 ms`** (`K=7`, vs `6.740 ms` `full_200058`); `ctx=16K` `3.298 ms` (`K=2`) / `3.737 ms` (`K=7`); **`ctx=128K` `8.603 ms` (`K=2`) / `9.039 ms` (`K=7`)**, `kfd_evicted_ms_delta=0 ms`, `DMESG_CLEAN`.
+- **Phase 3C — `.hix2pack` Warm-Pack (`io_uring`), Multi-Shard Safetensors & Pure-Zig BPE Tokenizer (`--test-loader`, `33/33` host tests):**
+  - 128 B-aligned `.hix2pack` writer/reader with SHA256 verification and `std.os.linux.IoUring` payload reads (`io_uring=true`), canonical `model.llm.*` key map, and `HI2 v4.1` `repackHi2Slice`.
+  - Validated `SafetensorsDir` on `Hy4-flash-HI2-v4.1-3.5bpw` (`25` shards, `2,530` keys, `82` HI2 expert groups) and `tokenizer.zig` on `tokenizer.json` (`120,832` vocab, `119,744` merges, exact token-ID match vs Python HF `tokenizers` + streaming UTF-8 `StreamDecoder`).
+- **Phase 3E — Zero-ROCm Vision Pipeline: VCN 3.0 Probe & Queue 1 23-Block ViT (`--vision`, `gpu=4`, `175W`):**
+  - `9` Wave32 HIP kernels (`inkling2_vit.hip`, `78/78` total ISA audits `wave=32 scratch=0B`, zero `flat_load_`), zero-ROCm `/dev/dri/renderD132` DRM probe (`vcn_dec=3.0 rings=0x1 vcn_jpeg=3.0 rings=0x1`), pure-Zig PNG/BMP/PPM/base64 + 8×8 checkerboard alpha preprocessor.
+  - CPU FP64 parity (2-img, 2-layer `Queue 1 -> Queue 0` barrier): `clip_bf16` **`rel_l2=6.290e-4`**, `exact` **`rel_l2=7.897e-4`**. Full **23-block Inkling-2-Mini ViT** (`16×16` cells = `1,025` ViT tokens) + O(1) `inject_embeds`: **`dev_p50=52.04 ms`**, **`e2e_p50=52.26 ms`**, `parity=exact`, `DMESG_CLEAN`.
+- **Phase 3D — `HazardTracker`, Block `RadixTree`, Continuous Batching & `io_uring` Server (`--bench-sched`, `--test-server`, `gpu=4`, `175W`):**
+  - Decode-first continuous-batching scheduler (`MAX_SEQS=8`) with `HazardTracker` VA barriers and 16-token `RadixTree` prefix cache + `SeqPrefixSnapshot`: 4× shared-prefix concurrent requests achieved **`24/24` exact parity** vs cold prefill (`radix_hits=4`, `saved_tok=1024`, `wall=647.76 ms`, `kv_leaks=0`).
+  - Pure-Zig `IoUring` HTTP/1.1 + OpenAI/Anthropic SSE server (`--test-server` / `--serve`): **`5/5` loopback E2E checks PASS** (`/health`, `/v1/models`, `/v1/completions`, multimodal base64 `/v1/chat/completions` SSE via Queue 1 ViT, Anthropic `/v1/messages` SSE), `kv_leaks=0`, `kfd_evicted_ms_delta=0 ms`, `DMESG_CLEAN`.
 
 ## Build & Run
 
@@ -216,6 +225,18 @@ python3 tools/pr_receipt.py --mode check --gpu 3 --prefill-len 32768,131072
 
 # Phase 3B — Zero-ROCm DSpark / MTP speculative parity & Inkling-2-Mini latency benchmark
 ./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --dspark --draft-vocab /home/chenco_adm/.cache/rdna/inkling2-mini-draft-vocab-32768.npy
+
+# Phase 3C — .hix2pack (io_uring), multi-shard SafetensorsDir & pure-Zig BPE tokenizer parity check
+./zig-out/bin/hix2-smoke --test-loader --model-dir /home/chenco_adm/models/Hy4-flash-HI2-v4.1-3.5bpw \
+  --tokenizer /home/chenco_adm/models/Hy4-flash-HI2-v4.1-3.5bpw/tokenizer.json
+
+# Phase 3E — Zero-ROCm VCN 3.0 DRM probe & async Queue 1 23-block ViT parity + inject_embeds
+./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --vision
+
+# Phase 3D — Continuous-batching scheduler (RadixTree + Hazards), loopback E2E server check, or production SSE server
+./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --bench-sched
+./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --test-server --tokenizer /home/chenco_adm/models/Hy4-flash-HI2-v4.1-3.5bpw/tokenizer.json
+./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --serve --host 0.0.0.0 --port 8000 --tokenizer /home/chenco_adm/models/Hy4-flash-HI2-v4.1-3.5bpw/tokenizer.json
 
 # Phase 2 + Long-Context (128K) Parity, Deterministic Repeat & Decode Sweep
 ./zig-out/bin/hix2-smoke --backend kfd --gpu 3 --iters 10 --phase2 --contract

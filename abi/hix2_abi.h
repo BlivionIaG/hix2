@@ -1183,6 +1183,129 @@ struct Hix2DsparkArgmaxArgs {
     uint32_t pad;
 };
 
+// ---------------------------------------------------------------------------
+// Phase 3E: Inkling-2-Mini Vision (ViT) Constants & Kernel Args
+// ---------------------------------------------------------------------------
+
+#define HIX2_VIT_CELL              40u
+#define HIX2_VIT_PATCH_PIXELS      20u
+#define HIX2_VIT_PATCH_K           1200u
+#define HIX2_VIT_PATCH_K_PAD       1216u
+#define HIX2_VIT_WIDTH             1024u
+#define HIX2_VIT_HEADS             16u
+#define HIX2_VIT_HEAD_DIM          64u
+#define HIX2_VIT_MLP_DIM           4096u
+#define HIX2_VIT_PROJ_DIM          4096u
+#define HIX2_VIT_LAYERS            23u
+#define HIX2_VIT_POS_GRID          24u
+#define HIX2_VIT_MAX_CHUNK_TOKENS  65536u
+#define HIX2_VIT_PIXEL_EXACT       0u
+#define HIX2_VIT_PIXEL_CLIP_BF16   1u
+#define HIX2_VIT_EPI_F16           0u
+#define HIX2_VIT_EPI_F16_BIAS      1u
+#define HIX2_VIT_EPI_F16_BIAS_GELU 2u
+#define HIX2_VIT_EPI_F16_GELU      3u
+#define HIX2_VIT_EPI_F32           4u
+#define HIX2_VIT_EPI_RESIDUAL      5u
+
+struct Hix2VitGatherArgs {
+    uint64_t raw_va;
+    uint64_t out_va;
+    uint64_t n_vec;
+    uint32_t kpad;
+    uint32_t mode;
+};
+
+struct Hix2VitGemmArgs {
+    uint64_t a_va;
+    uint64_t w_va;
+    uint64_t c_va;
+    uint64_t bias_va;
+    uint64_t gamma_va;
+    uint64_t res_va;
+    uint32_t m;
+    uint32_t n;
+    uint32_t k;
+    uint32_t lda;
+    uint32_t ldw;
+    uint32_t ldc;
+    uint32_t epilogue;
+    uint32_t pad;
+};
+
+struct Hix2VitEmbedArgs {
+    uint64_t emb_va;
+    uint64_t pos_va;
+    uint64_t cls_va;
+    uint64_t ln_w_va;
+    uint64_t ln_b_va;
+    uint64_t meta_va;
+    uint64_t h_va;
+    uint32_t n_img;
+    uint32_t t_tokens;
+    uint32_t dim;
+    uint32_t grid;
+    float eps;
+    uint32_t pad;
+};
+
+struct Hix2VitLayerNormArgs {
+    uint64_t h_va;
+    uint64_t w_va;
+    uint64_t b_va;
+    uint64_t out_va;
+    uint32_t rows;
+    uint32_t dim;
+    float eps;
+    uint32_t pad;
+};
+
+struct Hix2VitRopeTablesArgs {
+    uint64_t meta_va;
+    uint64_t inv_freq_va;
+    uint64_t cs_va;
+    uint32_t n_img;
+    uint32_t t_tokens;
+};
+
+struct Hix2VitRopeQkArgs {
+    uint64_t qkv_va;
+    uint64_t cs_va;
+    uint32_t t_tokens;
+    uint32_t dim;
+};
+
+struct Hix2VitAttnArgs {
+    uint64_t qkv_va;
+    uint64_t out_va;
+    uint64_t meta_va;
+    uint64_t blk_prefix_va;
+    uint32_t n_img;
+    uint32_t nq_total;
+    uint32_t dim;
+    float scale;
+};
+
+struct Hix2VitPoolArgs {
+    uint64_t h_va;
+    uint64_t meta_va;
+    uint64_t out_va;
+    uint32_t n_img;
+    uint32_t t_tokens;
+    uint32_t dim;
+    uint32_t pad;
+};
+
+struct Hix2VitInjectArgs {
+    uint64_t vis_pos_va;
+    uint64_t text_emb_va;
+    uint64_t vis_emb_va;
+    uint32_t num_vis_tokens;
+    uint32_t hidden_dim;
+    uint32_t seq_len;
+    uint32_t pad;
+};
+
 #ifdef __cplusplus
 }
 #endif

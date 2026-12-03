@@ -1,0 +1,1072 @@
+const std = @import("std");
+const linux = std.os.linux;
+const abi = @import("abi");
+const hal = @import("../hal/hal.zig");
+const vcn = @import("../hal/vcn.zig");
+const ArenaMod = @import("../mem/arena.zig");
+const layer0 = @import("inkling2_layer0.zig");
+
+comptime {
+    if (@sizeOf(abi.Hix2VitGatherArgs) != 32) @compileError("Hix2VitGatherArgs size mismatch");
+    if (@sizeOf(abi.Hix2VitGemmArgs) != 80) @compileError("Hix2VitGemmArgs size mismatch");
+    if (@sizeOf(abi.Hix2VitEmbedArgs) != 80) @compileError("Hix2VitEmbedArgs size mismatch");
+    if (@sizeOf(abi.Hix2VitLayerNormArgs) != 48) @compileError("Hix2VitLayerNormArgs size mismatch");
+    if (@sizeOf(abi.Hix2VitRopeTablesArgs) != 32) @compileError("Hix2VitRopeTablesArgs size mismatch");
+    if (@sizeOf(abi.Hix2VitRopeQkArgs) != 24) @compileError("Hix2VitRopeQkArgs size mismatch");
+    if (@sizeOf(abi.Hix2VitAttnArgs) != 48) @compileError("Hix2VitAttnArgs size mismatch");
+    if (@sizeOf(abi.Hix2VitPoolArgs) != 40) @compileError("Hix2VitPoolArgs size mismatch");
+    if (@sizeOf(abi.Hix2VitInjectArgs) != 40) @compileError("Hix2VitInjectArgs size mismatch");
+}
+
+pub const VisionKernels = struct {
+    gather_patches: hal.KernelDesc,
+    gemm: hal.KernelDesc,
+    embed: hal.KernelDesc,
+    layernorm: hal.KernelDesc,
+    rope_tables: hal.KernelDesc,
+    rope_qk: hal.KernelDesc,
+    pool: hal.KernelDesc,
+    attention: hal.KernelDesc,
+    inject_embeds: hal.KernelDesc,
+};
+
+pub const VisionConfig = struct {
+    dim: u32 = abi.HIX2_VIT_WIDTH,
+    mlp_dim: u32 = abi.HIX2_VIT_MLP_DIM,
+    proj_dim: u32 = abi.HIX2_VIT_PROJ_DIM,
+    out_dim: u32 = 2304,
+    num_layers: u32 = abi.HIX2_VIT_LAYERS,
+    pos_grid: u32 = abi.HIX2_VIT_POS_GRID,
+    eps: f32 = 1.0e-6,
+    pixel_norm: u32 = abi.HIX2_VIT_PIXEL_CLIP_BF16,
+};
+
+pub const VisionPlan = struct {
+    allocator: std.mem.Allocator,
+    meta: [][4]i32,
+    blk_prefix: []i32,
+    num_tokens: u32,
+    num_patches: u32,
+    num_cells: u32,
+
+    pub fn build(allocator: std.mem.Allocator, grids: []const [2]u32) !VisionPlan {
+        const meta = try allocator.alloc([4]i32, grids.len);
+        errdefer allocator.free(meta);
+        const blk = try allocator.alloc(i32, grids.len + 1);
+        errdefer allocator.free(blk);
+        blk[0] = 0;
+
+        var tok: u32 = 0;
+        var patch: u32 = 0;
+        for (grids, 0..) |g, i| {
+            const rows = g[0];
+            const cols = g[1];
+            if (rows == 0 or cols == 0) return error.InvalidVisionGrid;
+            meta[i] = .{ @intCast(rows), @intCast(cols), @intCast(tok), @intCast(patch) };
+            const n_tok = 4 * rows * cols + 1;
+            blk[i + 1] = blk[i] + @as(i32, @intCast((n_tok + 63) / 64));
+            tok += n_tok;
+            patch += 4 * rows * cols;
+        }
+        return .{
+            .allocator = allocator,
+            .meta = meta,
+            .blk_prefix = blk,
+            .num_tokens = tok,
+            .num_patches = patch,
+            .num_cells = patch / 4,
+        };
+    }
+
+    pub fn deinit(self: *VisionPlan) void {
+        self.allocator.free(self.meta);
+        self.allocator.free(self.blk_prefix);
+    }
+};
+
+const VitLayerHost = struct {
+    ln1_w: []f32,
+    ln1_b: []f32,
+    qkv_w: []u16,
+    qkv_b: []f32,
+    o_w: []u16,
+    o_b: []f32,
+    ls1_gamma: []f32,
+    ln2_w: []f32,
+    ln2_b: []f32,
+    fc_w: []u16,
+    fc_b: []f32,
+    proj_w: []u16,
+    proj_b: []f32,
+    ls2_gamma: []f32,
+};
+
+const VitLayerDevice = struct {
+    ln1_w: u64,
+    ln1_b: u64,
+    qkv_w: u64,
+    qkv_b: u64,
+    o_w: u64,
+    o_b: u64,
+    ls1_gamma: u64,
+    ln2_w: u64,
+    ln2_b: u64,
+    fc_w: u64,
+    fc_b: u64,
+    proj_w: u64,
+    proj_b: u64,
+    ls2_gamma: u64,
+};
+
+pub const VisionModel = struct {
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    cfg: VisionConfig,
+    arena: ArenaMod.VramArena,
+    layers_host: []VitLayerHost,
+    layers_dev: []VitLayerDevice,
+
+    patch_w_host: []u16,
+    pos_emb_host: []f32,
+    cls_host: []f32,
+    ln_pre_w_host: []f32,
+    ln_pre_b_host: []f32,
+    proj_in_w_host: []u16,
+    proj_out_w_host: []u16,
+    inv_freq_host: [16]f32,
+
+    patch_w_va: u64,
+    pos_emb_va: u64,
+    cls_va: u64,
+    ln_pre_w_va: u64,
+    ln_pre_b_va: u64,
+    proj_in_w_va: u64,
+    proj_out_w_va: u64,
+    inv_freq_va: u64,
+
+    // Scratch workspace resized for max_tokens
+    max_tokens: u32,
+    cells_va: u64,
+    patches_va: u64,
+    emb_va: u64,
+    h_va: u64,
+    cs_va: u64,
+    a_va: u64,
+    qkv_va: u64,
+    pooled_va: u64,
+    z_va: u64,
+    out_va: u64,
+    meta_va: u64,
+    blk_va: u64,
+
+    pub fn initSynthetic(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        mem_kind: hal.MemKind,
+        vcfg: VisionConfig,
+        max_cells: u32,
+        max_images: u32,
+    ) !VisionModel {
+        const d: usize = vcfg.dim;
+        const m: usize = vcfg.mlp_dim;
+        const pr: usize = vcfg.proj_dim;
+        const od: usize = vcfg.out_dim;
+        const g: usize = vcfg.pos_grid;
+        const max_patches: usize = 4 * @as(usize, max_cells);
+        const max_tok: usize = max_patches + max_images;
+
+        const w_bytes: usize = d * abi.HIX2_VIT_PATCH_K_PAD * 2 +
+            g * g * d * 4 + d * 4 * 3 +
+            vcfg.num_layers * (3 * d * d * 2 + d * d * 2 + m * d * 2 * 2 + (7 * d + 3 * d + m) * 4) +
+            pr * (4 * d) * 2 + od * pr * 2 + 128 * 1024;
+        const act_bytes: usize =
+            @as(usize, max_cells) * abi.HIX2_VIT_CELL * abi.HIX2_VIT_CELL * 3 * 2 +
+            max_patches * abi.HIX2_VIT_PATCH_K_PAD * 2 +
+            max_patches * d * 4 +
+            max_tok * d * 4 +
+            max_tok * 32 * 2 * 4 +
+            max_tok * d * 2 +
+            max_tok * @max(m, 3 * d) * 2 +
+            max_patches * d * 2 +
+            @as(usize, max_cells) * pr * 2 +
+            @as(usize, max_cells) * od * 2 +
+            16 * 1024 * 1024;
+
+        var arena = try ArenaMod.VramArena.init(device, 0, w_bytes + act_bytes, mem_kind);
+        errdefer arena.deinit(device);
+
+        const patch_w_host = try allocator.alloc(u16, d * abi.HIX2_VIT_PATCH_K_PAD);
+        errdefer allocator.free(patch_w_host);
+        @memset(patch_w_host, 0);
+        for (0..d) |r| {
+            for (0..abi.HIX2_VIT_PATCH_K) |k| {
+                const v = @sin(@as(f64, @floatFromInt(r * 13 + k * 7)) * 0.017) * 0.03;
+                patch_w_host[r * abi.HIX2_VIT_PATCH_K_PAD + k] = layer0.f64ToF16Bits(v);
+            }
+        }
+        const pos_emb_host = try allocator.alloc(f32, g * g * d);
+        errdefer allocator.free(pos_emb_host);
+        for (pos_emb_host, 0..) |*dst, idx| dst.* = @floatCast(@cos(@as(f64, @floatFromInt(idx)) * 0.011) * 0.05);
+
+        const cls_host = try allocator.alloc(f32, d);
+        errdefer allocator.free(cls_host);
+        const ln_pre_w_host = try allocator.alloc(f32, d);
+        errdefer allocator.free(ln_pre_w_host);
+        const ln_pre_b_host = try allocator.alloc(f32, d);
+        errdefer allocator.free(ln_pre_b_host);
+        for (0..d) |i| {
+            cls_host[i] = @floatCast(@sin(@as(f64, @floatFromInt(i)) * 0.13) * 0.05);
+            ln_pre_w_host[i] = 1.0 + @as(f32, @floatCast(@sin(@as(f64, @floatFromInt(i)) * 0.07) * 0.04));
+            ln_pre_b_host[i] = @floatCast(@cos(@as(f64, @floatFromInt(i)) * 0.09) * 0.01);
+        }
+
+        const proj_in_w_host = try allocator.alloc(u16, pr * (4 * d));
+        errdefer allocator.free(proj_in_w_host);
+        for (proj_in_w_host, 0..) |*dst, i| dst.* = layer0.f64ToF16Bits(@sin(@as(f64, @floatFromInt(i % 4099)) * 0.013) * 0.025);
+
+        const proj_out_w_host = try allocator.alloc(u16, od * pr);
+        errdefer allocator.free(proj_out_w_host);
+        for (proj_out_w_host, 0..) |*dst, i| dst.* = layer0.f64ToF16Bits(@cos(@as(f64, @floatFromInt(i % 4099)) * 0.017) * 0.025);
+
+        var inv_freq_host: [16]f32 = undefined;
+        for (0..16) |q| {
+            inv_freq_host[q] = @floatCast(std.math.pow(f64, 10000.0, -@as(f64, @floatFromInt(q)) / 16.0));
+        }
+
+        const patch_w_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(patch_w_host), 128);
+        const pos_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(pos_emb_host), 128);
+        const cls_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(cls_host), 128);
+        const lnp_w_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(ln_pre_w_host), 128);
+        const lnp_b_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(ln_pre_b_host), 128);
+        const pin_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(proj_in_w_host), 128);
+        const pout_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(proj_out_w_host), 128);
+        const inv_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(&inv_freq_host), 128);
+
+        const layers_host = try allocator.alloc(VitLayerHost, vcfg.num_layers);
+        errdefer allocator.free(layers_host);
+        const layers_dev = try allocator.alloc(VitLayerDevice, vcfg.num_layers);
+        errdefer allocator.free(layers_dev);
+
+        for (0..vcfg.num_layers) |l| {
+            const mix = @as(f64, @floatFromInt(l + 1)) * 0.031;
+            const lh = VitLayerHost{
+                .ln1_w = try allocator.alloc(f32, d),
+                .ln1_b = try allocator.alloc(f32, d),
+                .qkv_w = try allocator.alloc(u16, 3 * d * d),
+                .qkv_b = try allocator.alloc(f32, 3 * d),
+                .o_w = try allocator.alloc(u16, d * d),
+                .o_b = try allocator.alloc(f32, d),
+                .ls1_gamma = try allocator.alloc(f32, d),
+                .ln2_w = try allocator.alloc(f32, d),
+                .ln2_b = try allocator.alloc(f32, d),
+                .fc_w = try allocator.alloc(u16, m * d),
+                .fc_b = try allocator.alloc(f32, m),
+                .proj_w = try allocator.alloc(u16, d * m),
+                .proj_b = try allocator.alloc(f32, d),
+                .ls2_gamma = try allocator.alloc(f32, d),
+            };
+            for (0..d) |i| {
+                const fi: f64 = @floatFromInt(i);
+                lh.ln1_w[i] = 1.0 + @as(f32, @floatCast(@sin(fi * 0.03 + mix) * 0.03));
+                lh.ln1_b[i] = @floatCast(@cos(fi * 0.05 + mix) * 0.01);
+                lh.o_b[i] = @floatCast(@sin(fi * 0.07 + mix) * 0.01);
+                lh.ls1_gamma[i] = 0.2;
+                lh.ln2_w[i] = 1.0 + @as(f32, @floatCast(@cos(fi * 0.04 + mix) * 0.03));
+                lh.ln2_b[i] = @floatCast(@sin(fi * 0.06 + mix) * 0.01);
+                lh.proj_b[i] = @floatCast(@cos(fi * 0.08 + mix) * 0.01);
+                lh.ls2_gamma[i] = 0.2;
+            }
+            for (lh.qkv_b, 0..) |*dst, i| dst.* = @floatCast(@sin(@as(f64, @floatFromInt(i)) * 0.02 + mix) * 0.01);
+            for (lh.fc_b, 0..) |*dst, i| dst.* = @floatCast(@cos(@as(f64, @floatFromInt(i)) * 0.02 + mix) * 0.01);
+            for (lh.qkv_w, 0..) |*dst, i| dst.* = layer0.f64ToF16Bits(@sin(@as(f64, @floatFromInt(i % 2049)) * 0.019 + mix) * 0.03);
+            for (lh.o_w, 0..) |*dst, i| dst.* = layer0.f64ToF16Bits(@cos(@as(f64, @floatFromInt(i % 2049)) * 0.023 + mix) * 0.03);
+            for (lh.fc_w, 0..) |*dst, i| dst.* = layer0.f64ToF16Bits(@sin(@as(f64, @floatFromInt(i % 3071)) * 0.017 + mix) * 0.025);
+            for (lh.proj_w, 0..) |*dst, i| dst.* = layer0.f64ToF16Bits(@cos(@as(f64, @floatFromInt(i % 3071)) * 0.021 + mix) * 0.025);
+
+            layers_host[l] = lh;
+            layers_dev[l] = .{
+                .ln1_w = (try arena.allocUpload(device, std.mem.sliceAsBytes(lh.ln1_w), 128)).va,
+                .ln1_b = (try arena.allocUpload(device, std.mem.sliceAsBytes(lh.ln1_b), 128)).va,
+                .qkv_w = (try arena.allocUpload(device, std.mem.sliceAsBytes(lh.qkv_w), 128)).va,
+                .qkv_b = (try arena.allocUpload(device, std.mem.sliceAsBytes(lh.qkv_b), 128)).va,
+                .o_w = (try arena.allocUpload(device, std.mem.sliceAsBytes(lh.o_w), 128)).va,
+                .o_b = (try arena.allocUpload(device, std.mem.sliceAsBytes(lh.o_b), 128)).va,
+                .ls1_gamma = (try arena.allocUpload(device, std.mem.sliceAsBytes(lh.ls1_gamma), 128)).va,
+                .ln2_w = (try arena.allocUpload(device, std.mem.sliceAsBytes(lh.ln2_w), 128)).va,
+                .ln2_b = (try arena.allocUpload(device, std.mem.sliceAsBytes(lh.ln2_b), 128)).va,
+                .fc_w = (try arena.allocUpload(device, std.mem.sliceAsBytes(lh.fc_w), 128)).va,
+                .fc_b = (try arena.allocUpload(device, std.mem.sliceAsBytes(lh.fc_b), 128)).va,
+                .proj_w = (try arena.allocUpload(device, std.mem.sliceAsBytes(lh.proj_w), 128)).va,
+                .proj_b = (try arena.allocUpload(device, std.mem.sliceAsBytes(lh.proj_b), 128)).va,
+                .ls2_gamma = (try arena.allocUpload(device, std.mem.sliceAsBytes(lh.ls2_gamma), 128)).va,
+            };
+        }
+
+        const cells_sl = try arena.alloc(@as(usize, max_cells) * abi.HIX2_VIT_CELL * abi.HIX2_VIT_CELL * 3 * 2, 128);
+        const patches_sl = try arena.alloc(max_patches * abi.HIX2_VIT_PATCH_K_PAD * 2, 128);
+        const emb_sl = try arena.alloc(max_patches * d * 4, 128);
+        const h_sl = try arena.alloc(max_tok * d * 4, 128);
+        const cs_sl = try arena.alloc(max_tok * 32 * 2 * 4, 128);
+        const a_sl = try arena.alloc(max_tok * d * 2, 128);
+        const qkv_sl = try arena.alloc(max_tok * @max(m, 3 * d) * 2, 128);
+        const pooled_sl = try arena.alloc(max_patches * d * 2, 128);
+        const z_sl = try arena.alloc(@as(usize, max_cells) * pr * 2, 128);
+        const out_sl = try arena.alloc(@as(usize, max_cells) * od * 2, 128);
+        const meta_sl = try arena.alloc(@as(usize, max_images) * 4 * 4, 128);
+        const blk_sl = try arena.alloc((@as(usize, max_images) + 1) * 4, 128);
+
+        return .{
+            .allocator = allocator,
+            .device = device,
+            .cfg = vcfg,
+            .arena = arena,
+            .layers_host = layers_host,
+            .layers_dev = layers_dev,
+            .patch_w_host = patch_w_host,
+            .pos_emb_host = pos_emb_host,
+            .cls_host = cls_host,
+            .ln_pre_w_host = ln_pre_w_host,
+            .ln_pre_b_host = ln_pre_b_host,
+            .proj_in_w_host = proj_in_w_host,
+            .proj_out_w_host = proj_out_w_host,
+            .inv_freq_host = inv_freq_host,
+            .patch_w_va = patch_w_sl.va,
+            .pos_emb_va = pos_sl.va,
+            .cls_va = cls_sl.va,
+            .ln_pre_w_va = lnp_w_sl.va,
+            .ln_pre_b_va = lnp_b_sl.va,
+            .proj_in_w_va = pin_sl.va,
+            .proj_out_w_va = pout_sl.va,
+            .inv_freq_va = inv_sl.va,
+            .max_tokens = @intCast(max_tok),
+            .cells_va = cells_sl.va,
+            .patches_va = patches_sl.va,
+            .emb_va = emb_sl.va,
+            .h_va = h_sl.va,
+            .cs_va = cs_sl.va,
+            .a_va = a_sl.va,
+            .qkv_va = qkv_sl.va,
+            .pooled_va = pooled_sl.va,
+            .z_va = z_sl.va,
+            .out_va = out_sl.va,
+            .meta_va = meta_sl.va,
+            .blk_va = blk_sl.va,
+        };
+    }
+
+    pub fn deinit(self: *VisionModel) void {
+        for (self.layers_host) |lh| {
+            self.allocator.free(lh.ln1_w);
+            self.allocator.free(lh.ln1_b);
+            self.allocator.free(lh.qkv_w);
+            self.allocator.free(lh.qkv_b);
+            self.allocator.free(lh.o_w);
+            self.allocator.free(lh.o_b);
+            self.allocator.free(lh.ls1_gamma);
+            self.allocator.free(lh.ln2_w);
+            self.allocator.free(lh.ln2_b);
+            self.allocator.free(lh.fc_w);
+            self.allocator.free(lh.fc_b);
+            self.allocator.free(lh.proj_w);
+            self.allocator.free(lh.proj_b);
+            self.allocator.free(lh.ls2_gamma);
+        }
+        self.allocator.free(self.layers_host);
+        self.allocator.free(self.layers_dev);
+        self.allocator.free(self.patch_w_host);
+        self.allocator.free(self.pos_emb_host);
+        self.allocator.free(self.cls_host);
+        self.allocator.free(self.ln_pre_w_host);
+        self.allocator.free(self.ln_pre_b_host);
+        self.allocator.free(self.proj_in_w_host);
+        self.allocator.free(self.proj_out_w_host);
+        self.arena.deinit(self.device);
+    }
+
+    pub fn uploadSliceAt(self: *const VisionModel, va: u64, bytes: []const u8) !void {
+        const off: usize = @intCast(va - self.arena.buf.va);
+        try self.device.copyH2D(self.arena.buf, off, bytes);
+    }
+
+    pub fn downloadSliceAt(self: *const VisionModel, dst: []u8, va: u64) !void {
+        const off: usize = @intCast(va - self.arena.buf.va);
+        try self.device.copyD2H(dst, self.arena.buf, off);
+    }
+
+    fn launchGemm(
+        self: *const VisionModel,
+        q: hal.QueueHandle,
+        k: hal.KernelDesc,
+        a_va: u64,
+        w_va: u64,
+        c_va: u64,
+        bias_va: u64,
+        gamma_va: u64,
+        res_va: u64,
+        m_rows: u32,
+        n_cols: u32,
+        k_cols: u32,
+        epi: u32,
+    ) !void {
+        const ntm = (m_rows + 63) / 64;
+        const ntn = (n_cols + 127) / 128;
+        const args = abi.Hix2VitGemmArgs{
+            .a_va = a_va,
+            .w_va = w_va,
+            .c_va = c_va,
+            .bias_va = bias_va,
+            .gamma_va = gamma_va,
+            .res_va = res_va,
+            .m = m_rows,
+            .n = n_cols,
+            .k = k_cols,
+            .lda = k_cols,
+            .ldw = k_cols,
+            .ldc = n_cols,
+            .epilogue = epi,
+            .pad = 0,
+        };
+        try self.device.submitKernel(q, k, .{ ntm * ntn, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null);
+    }
+
+    pub fn uploadInputs(
+        self: *const VisionModel,
+        pixels_f16: []const u16,
+        plan: *const VisionPlan,
+    ) !void {
+        try self.uploadSliceAt(self.cells_va, std.mem.sliceAsBytes(pixels_f16));
+        try self.uploadSliceAt(self.meta_va, std.mem.sliceAsBytes(plan.meta));
+        try self.uploadSliceAt(self.blk_va, std.mem.sliceAsBytes(plan.blk_prefix));
+    }
+
+    /// Launches the entire 23-block ViT pipeline on `vit_q` (Async MEC Queue 1),
+    /// assuming inputs were already uploaded via `uploadInputs`.
+    pub fn encodeDeviceAsync(
+        self: *const VisionModel,
+        vit_q: hal.QueueHandle,
+        k: VisionKernels,
+        plan: *const VisionPlan,
+        done_sig: ?*hal.Signal,
+    ) !void {
+
+        const t_tok = plan.num_tokens;
+        const p_patches = plan.num_patches;
+        const c_cells = plan.num_cells;
+        const d = self.cfg.dim;
+        const heads = d / abi.HIX2_VIT_HEAD_DIM;
+        const kLog2e: f32 = 1.4426950408889634;
+        const attn_scale: f32 = kLog2e / 8.0;
+
+        // 1. Gather patches
+        const n_vec: u64 = @as(u64, p_patches) * (abi.HIX2_VIT_PATCH_K_PAD / 4);
+        const g_args = abi.Hix2VitGatherArgs{
+            .raw_va = self.cells_va,
+            .out_va = self.patches_va,
+            .n_vec = n_vec,
+            .kpad = abi.HIX2_VIT_PATCH_K_PAD,
+            .mode = self.cfg.pixel_norm,
+        };
+        try self.device.submitKernel(vit_q, k.gather_patches, .{ @intCast((n_vec + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&g_args), null);
+
+        // 2. Patch embedding GEMM (EP=F32)
+        try self.launchGemm(vit_q, k.gemm, self.patches_va, self.patch_w_va, self.emb_va, 0, 0, 0, p_patches, d, abi.HIX2_VIT_PATCH_K_PAD, abi.HIX2_VIT_EPI_F32);
+
+        // 3. Bilinear pos emb + CLS + ln_pre
+        const e_args = abi.Hix2VitEmbedArgs{
+            .emb_va = self.emb_va,
+            .pos_va = self.pos_emb_va,
+            .cls_va = self.cls_va,
+            .ln_w_va = self.ln_pre_w_va,
+            .ln_b_va = self.ln_pre_b_va,
+            .meta_va = self.meta_va,
+            .h_va = self.h_va,
+            .n_img = @intCast(plan.meta.len),
+            .t_tokens = t_tok,
+            .dim = d,
+            .grid = self.cfg.pos_grid,
+            .eps = self.cfg.eps,
+            .pad = 0,
+        };
+        try self.device.submitKernel(vit_q, k.embed, .{ (t_tok + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&e_args), null);
+
+        // 4. Axial 2-D RoPE tables
+        const r_args = abi.Hix2VitRopeTablesArgs{
+            .meta_va = self.meta_va,
+            .inv_freq_va = self.inv_freq_va,
+            .cs_va = self.cs_va,
+            .n_img = @intCast(plan.meta.len),
+            .t_tokens = t_tok,
+        };
+        try self.device.submitKernel(vit_q, k.rope_tables, .{ (t_tok * 32 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&r_args), null);
+
+        const nq_total: u32 = @intCast(plan.blk_prefix[plan.meta.len]);
+        const rope_pairs: u32 = t_tok * (d / 2);
+
+        // 5. Transformer blocks
+        for (self.layers_dev) |ld| {
+            const ln1_args = abi.Hix2VitLayerNormArgs{
+                .h_va = self.h_va,
+                .w_va = ld.ln1_w,
+                .b_va = ld.ln1_b,
+                .out_va = self.a_va,
+                .rows = t_tok,
+                .dim = d,
+                .eps = self.cfg.eps,
+                .pad = 0,
+            };
+            try self.device.submitKernel(vit_q, k.layernorm, .{ (t_tok + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ln1_args), null);
+
+            try self.launchGemm(vit_q, k.gemm, self.a_va, ld.qkv_w, self.qkv_va, ld.qkv_b, 0, 0, t_tok, 3 * d, d, abi.HIX2_VIT_EPI_F16_BIAS);
+
+            const rq_args = abi.Hix2VitRopeQkArgs{
+                .qkv_va = self.qkv_va,
+                .cs_va = self.cs_va,
+                .t_tokens = t_tok,
+                .dim = d,
+            };
+            try self.device.submitKernel(vit_q, k.rope_qk, .{ (rope_pairs + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rq_args), null);
+
+            const attn_args = abi.Hix2VitAttnArgs{
+                .qkv_va = self.qkv_va,
+                .out_va = self.a_va,
+                .meta_va = self.meta_va,
+                .blk_prefix_va = self.blk_va,
+                .n_img = @intCast(plan.meta.len),
+                .nq_total = nq_total,
+                .dim = d,
+                .scale = attn_scale,
+            };
+            try self.device.submitKernel(vit_q, k.attention, .{ heads * nq_total, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&attn_args), null);
+
+            try self.launchGemm(vit_q, k.gemm, self.a_va, ld.o_w, self.h_va, ld.o_b, ld.ls1_gamma, self.h_va, t_tok, d, d, abi.HIX2_VIT_EPI_RESIDUAL);
+
+            const ln2_args = abi.Hix2VitLayerNormArgs{
+                .h_va = self.h_va,
+                .w_va = ld.ln2_w,
+                .b_va = ld.ln2_b,
+                .out_va = self.a_va,
+                .rows = t_tok,
+                .dim = d,
+                .eps = self.cfg.eps,
+                .pad = 0,
+            };
+            try self.device.submitKernel(vit_q, k.layernorm, .{ (t_tok + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ln2_args), null);
+
+            try self.launchGemm(vit_q, k.gemm, self.a_va, ld.fc_w, self.qkv_va, ld.fc_b, 0, 0, t_tok, self.cfg.mlp_dim, d, abi.HIX2_VIT_EPI_F16_BIAS_GELU);
+            try self.launchGemm(vit_q, k.gemm, self.qkv_va, ld.proj_w, self.h_va, ld.proj_b, ld.ls2_gamma, self.h_va, t_tok, d, self.cfg.mlp_dim, abi.HIX2_VIT_EPI_RESIDUAL);
+        }
+
+        // 6. Pool (strip CLS) -> 2x2 merger -> projector
+        const p_args = abi.Hix2VitPoolArgs{
+            .h_va = self.h_va,
+            .meta_va = self.meta_va,
+            .out_va = self.pooled_va,
+            .n_img = @intCast(plan.meta.len),
+            .t_tokens = t_tok,
+            .dim = d,
+            .pad = 0,
+        };
+        try self.device.submitKernel(vit_q, k.pool, .{ (t_tok + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&p_args), null);
+
+        try self.launchGemm(vit_q, k.gemm, self.pooled_va, self.proj_in_w_va, self.z_va, 0, 0, 0, c_cells, self.cfg.proj_dim, 4 * d, abi.HIX2_VIT_EPI_F16_GELU);
+
+        // Final kernel signals done_sig on vit_q!
+        const ntm = (c_cells + 63) / 64;
+        const ntn = (self.cfg.out_dim + 127) / 128;
+        const final_args = abi.Hix2VitGemmArgs{
+            .a_va = self.z_va,
+            .w_va = self.proj_out_w_va,
+            .c_va = self.out_va,
+            .bias_va = 0,
+            .gamma_va = 0,
+            .res_va = 0,
+            .m = c_cells,
+            .n = self.cfg.out_dim,
+            .k = self.cfg.proj_dim,
+            .lda = self.cfg.proj_dim,
+            .ldw = self.cfg.proj_dim,
+            .ldc = self.cfg.out_dim,
+            .epilogue = abi.HIX2_VIT_EPI_F16,
+            .pad = 0,
+        };
+        try self.device.submitKernel(vit_q, k.gemm, .{ ntm * ntn, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&final_args), done_sig);
+    }
+
+    pub fn encodeAsync(
+        self: *const VisionModel,
+        vit_q: hal.QueueHandle,
+        k: VisionKernels,
+        pixels_f16: []const u16,
+        plan: *const VisionPlan,
+        done_sig: ?*hal.Signal,
+    ) !void {
+        try self.uploadInputs(pixels_f16, plan);
+        try self.encodeDeviceAsync(vit_q, k, plan, done_sig);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// CPU FP64 Reference Oracle (exact pixel norms + ViT blocks + merger + projector)
+// ---------------------------------------------------------------------------
+
+fn roundBf16F64(x_in: f32) f64 {
+    var u: u32 = @bitCast(x_in);
+    u +%= 0x7fff +% ((u >> 16) & 1);
+    const f: f32 = @bitCast(u & 0xffff_0000);
+    return @floatCast(f);
+}
+
+fn evalLayerNormF64(row: []const f64, w: []const f32, b: []const f32, eps: f64, out: []f64) void {
+    var sum: f64 = 0.0;
+    for (row) |v| sum += v;
+    const mean = sum / @as(f64, @floatFromInt(row.len));
+    var var_sum: f64 = 0.0;
+    for (row) |v| {
+        const d = v - mean;
+        var_sum += d * d;
+    }
+    const rstd = 1.0 / @sqrt(var_sum / @as(f64, @floatFromInt(row.len)) + eps);
+    for (0..row.len) |i| {
+        out[i] = (row[i] - mean) * rstd * @as(f64, w[i]) + @as(f64, b[i]);
+    }
+}
+
+fn evalGemmF64(a: []const f64, w_f16: []const u16, bias: ?[]const f32, m_rows: usize, n_cols: usize, k_cols: usize, out: []f64) void {
+    for (0..m_rows) |r| {
+        for (0..n_cols) |c| {
+            var acc: f64 = if (bias) |b| b[c] else 0.0;
+            for (0..k_cols) |k| {
+                const wv: f64 = @floatCast(@as(f16, @bitCast(w_f16[c * k_cols + k])));
+                acc += a[r * k_cols + k] * wv;
+            }
+            out[r * n_cols + c] = acc;
+        }
+    }
+}
+
+fn geluF64(x: f64) f64 {
+    return 0.5 * x * (1.0 + std.math.tanh(@sqrt(2.0 / std.math.pi) * (x + 0.044715 * x * x * x)));
+}
+
+fn erfApproxF64(x_in: f64) f64 {
+    // Abramowitz & Stegun 7.1.26 (< 1.5e-7 max error)
+    const sign: f64 = if (x_in < 0) -1.0 else 1.0;
+    const x = @abs(x_in);
+    const t = 1.0 / (1.0 + 0.3275911 * x);
+    const poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    return sign * (1.0 - poly * @exp(-x * x));
+}
+
+fn geluErfF64(x: f64) f64 {
+    _ = geluF64(0.0);
+    return 0.5 * x * (1.0 + erfApproxF64(x * 0.70710678118654752440));
+}
+
+pub fn evalVisionCpuF64(
+    allocator: std.mem.Allocator,
+    vm: *const VisionModel,
+    pixels_f16: []const u16,
+    plan: *const VisionPlan,
+    out_f16: []u16,
+) !void {
+    const d: usize = vm.cfg.dim;
+    const m: usize = vm.cfg.mlp_dim;
+    const pr: usize = vm.cfg.proj_dim;
+    const od: usize = vm.cfg.out_dim;
+    const g: usize = vm.cfg.pos_grid;
+    const p_patches: usize = plan.num_patches;
+    const t_tok: usize = plan.num_tokens;
+    const c_cells: usize = plan.num_cells;
+    const heads = d / abi.HIX2_VIT_HEAD_DIM;
+
+    const mean_tbl = [3]f32{ 0.48145466, 0.4578275, 0.40821073 };
+    const std_tbl = [3]f32{ 0.26862954, 0.26130258, 0.27577711 };
+
+    const patches = try allocator.alloc(f64, p_patches * abi.HIX2_VIT_PATCH_K_PAD);
+    defer allocator.free(patches);
+    @memset(patches, 0.0);
+
+    for (0..p_patches) |row| {
+        const cell = row >> 2;
+        const sub = row & 3;
+        for (0..abi.HIX2_VIT_PATCH_K) |k| {
+            const r = k / 60;
+            const kk = k - r * 60;
+            const py = (sub >> 1) * 20 + r;
+            const px_base = (sub & 1) * 20;
+            const px = px_base + kk / 3;
+            const ch = kk % 3;
+            const raw: f32 = @floatCast(@as(f16, @bitCast(pixels_f16[(cell * 40 + py) * 120 + px * 3 + ch])));
+            const val: f64 = if (vm.cfg.pixel_norm == abi.HIX2_VIT_PIXEL_EXACT)
+                @as(f64, @as(f16, @floatCast((2.0 * raw - 255.0) / 255.0)))
+            else blk: {
+                const clip = roundBf16F64((raw / 255.0 - mean_tbl[ch]) / std_tbl[ch]);
+                const pe = @as(f32, @floatCast(2.0 * (clip * @as(f64, std_tbl[ch]) + @as(f64, mean_tbl[ch])) - 1.0));
+                break :blk roundBf16F64(pe);
+            };
+            patches[row * abi.HIX2_VIT_PATCH_K_PAD + k] = val;
+        }
+    }
+
+    const emb = try allocator.alloc(f64, p_patches * d);
+    defer allocator.free(emb);
+    evalGemmF64(patches, vm.patch_w_host, null, p_patches, d, abi.HIX2_VIT_PATCH_K_PAD, emb);
+
+    const h = try allocator.alloc(f64, t_tok * d);
+    defer allocator.free(h);
+    const tmp_row = try allocator.alloc(f64, d);
+    defer allocator.free(tmp_row);
+
+    for (plan.meta) |meta_img| {
+        const rows: usize = @intCast(meta_img[0]);
+        const cols: usize = @intCast(meta_img[1]);
+        const tok0: usize = @intCast(meta_img[2]);
+        const patch0: usize = @intCast(meta_img[3]);
+        const l_img = 4 * rows * cols + 1;
+        for (0..l_img) |j| {
+            if (j == 0) {
+                for (0..d) |c| tmp_row[c] = vm.cls_host[c];
+            } else {
+                const jp = j - 1;
+                const cell = jp >> 2;
+                const sub = jp & 3;
+                const py = 2 * (cell / cols) + (sub >> 1);
+                const px = 2 * (cell % cols) + (sub & 1);
+                const sy = @max((@as(f64, @floatFromInt(py)) + 0.5) * (@as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(2 * rows))) - 0.5, 0.0);
+                const sx = @max((@as(f64, @floatFromInt(px)) + 0.5) * (@as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(2 * cols))) - 0.5, 0.0);
+                const y0 = @min(@as(usize, @intFromFloat(@floor(sy))), g - 1);
+                const x0 = @min(@as(usize, @intFromFloat(@floor(sx))), g - 1);
+                const y1 = @min(y0 + 1, g - 1);
+                const x1 = @min(x0 + 1, g - 1);
+                const ly = sy - @as(f64, @floatFromInt(y0));
+                const lx = sx - @as(f64, @floatFromInt(x0));
+                const hy = 1.0 - ly;
+                const hx = 1.0 - lx;
+                for (0..d) |c| {
+                    const p00 = vm.pos_emb_host[(y0 * g + x0) * d + c];
+                    const p01 = vm.pos_emb_host[(y0 * g + x1) * d + c];
+                    const p10 = vm.pos_emb_host[(y1 * g + x0) * d + c];
+                    const p11 = vm.pos_emb_host[(y1 * g + x1) * d + c];
+                    tmp_row[c] = emb[(patch0 + jp) * d + c] + (hy * (hx * p00 + lx * p01) + ly * (hx * p10 + lx * p11));
+                }
+            }
+            evalLayerNormF64(tmp_row, vm.ln_pre_w_host, vm.ln_pre_b_host, vm.cfg.eps, h[(tok0 + j) * d ..][0..d]);
+        }
+    }
+
+    const a = try allocator.alloc(f64, t_tok * d);
+    defer allocator.free(a);
+    const qkv = try allocator.alloc(f64, t_tok * @max(m, 3 * d));
+    defer allocator.free(qkv);
+    const attn_tmp = try allocator.alloc(f64, t_tok * d);
+    defer allocator.free(attn_tmp);
+    const cos_tbl = try allocator.alloc(f64, t_tok * 32);
+    defer allocator.free(cos_tbl);
+    const sin_tbl = try allocator.alloc(f64, t_tok * 32);
+    defer allocator.free(sin_tbl);
+
+    for (plan.meta) |meta_img| {
+        const rows: usize = @intCast(meta_img[0]);
+        const cols: usize = @intCast(meta_img[1]);
+        const tok0: usize = @intCast(meta_img[2]);
+        const l_img = 4 * rows * cols + 1;
+        for (0..l_img) |j| {
+            var yv: f64 = 0.0;
+            var xv: f64 = 0.0;
+            if (j > 0) {
+                const jp = j - 1;
+                const cell = jp >> 2;
+                const sub = jp & 3;
+                yv = @floatFromInt(2 * (cell / cols) + (sub >> 1) + 1);
+                xv = @floatFromInt(2 * (cell % cols) + (sub & 1) + 1);
+            }
+            for (0..32) |p| {
+                const ang = (if (p < 16) xv else yv) * @as(f64, vm.inv_freq_host[p & 15]);
+                cos_tbl[(tok0 + j) * 32 + p] = @cos(ang);
+                sin_tbl[(tok0 + j) * 32 + p] = @sin(ang);
+            }
+        }
+    }
+
+    for (vm.layers_host) |lh| {
+        for (0..t_tok) |t| {
+            evalLayerNormF64(h[t * d ..][0..d], lh.ln1_w, lh.ln1_b, vm.cfg.eps, a[t * d ..][0..d]);
+        }
+        evalGemmF64(a, lh.qkv_w, lh.qkv_b, t_tok, 3 * d, d, qkv);
+        // Apply axial RoPE
+        for (0..t_tok) |t| {
+            for (0..heads) |hd| {
+                for (0..32) |p| {
+                    const c = cos_tbl[t * 32 + p];
+                    const s = sin_tbl[t * 32 + p];
+                    const q_off = t * 3 * d + hd * 64 + 2 * p;
+                    const k_off = t * 3 * d + d + hd * 64 + 2 * p;
+                    const qe = qkv[q_off];
+                    const qo = qkv[q_off + 1];
+                    const ke = qkv[k_off];
+                    const ko = qkv[k_off + 1];
+                    qkv[q_off] = qe * c - qo * s;
+                    qkv[q_off + 1] = qo * c + qe * s;
+                    qkv[k_off] = ke * c - ko * s;
+                    qkv[k_off + 1] = ko * c + ke * s;
+                }
+            }
+        }
+        // Bidirectional image-wise attention
+        for (plan.meta) |meta_img| {
+            const rows: usize = @intCast(meta_img[0]);
+            const cols: usize = @intCast(meta_img[1]);
+            const tok0: usize = @intCast(meta_img[2]);
+            const l_img = 4 * rows * cols + 1;
+            const scores = try allocator.alloc(f64, l_img);
+            defer allocator.free(scores);
+
+            for (0..heads) |hd| {
+                for (0..l_img) |qi| {
+                    var mx: f64 = -std.math.inf(f64);
+                    for (0..l_img) |ki| {
+                        var dot: f64 = 0.0;
+                        for (0..64) |e| {
+                            dot += qkv[(tok0 + qi) * 3 * d + hd * 64 + e] * qkv[(tok0 + ki) * 3 * d + d + hd * 64 + e];
+                        }
+                        scores[ki] = dot * 0.125;
+                        if (scores[ki] > mx) mx = scores[ki];
+                    }
+                    var denom: f64 = 0.0;
+                    for (0..l_img) |ki| {
+                        scores[ki] = @exp(scores[ki] - mx);
+                        denom += scores[ki];
+                    }
+                    for (0..64) |e| {
+                        var acc: f64 = 0.0;
+                        for (0..l_img) |ki| {
+                            acc += scores[ki] * qkv[(tok0 + ki) * 3 * d + 2 * d + hd * 64 + e];
+                        }
+                        a[(tok0 + qi) * d + hd * 64 + e] = acc / denom;
+                    }
+                }
+            }
+        }
+        evalGemmF64(a, lh.o_w, lh.o_b, t_tok, d, d, attn_tmp);
+        for (0..t_tok) |t| {
+            for (0..d) |c| h[t * d + c] += @as(f64, lh.ls1_gamma[c]) * attn_tmp[t * d + c];
+        }
+
+        for (0..t_tok) |t| {
+            evalLayerNormF64(h[t * d ..][0..d], lh.ln2_w, lh.ln2_b, vm.cfg.eps, a[t * d ..][0..d]);
+        }
+        evalGemmF64(a, lh.fc_w, lh.fc_b, t_tok, m, d, qkv);
+        for (0..(t_tok * m)) |i| qkv[i] = geluErfF64(qkv[i]);
+        evalGemmF64(qkv[0 .. t_tok * m], lh.proj_w, lh.proj_b, t_tok, d, m, attn_tmp);
+        for (0..t_tok) |t| {
+            for (0..d) |c| h[t * d + c] += @as(f64, lh.ls2_gamma[c]) * attn_tmp[t * d + c];
+        }
+    }
+
+    const pooled = try allocator.alloc(f64, p_patches * d);
+    defer allocator.free(pooled);
+    var p_idx: usize = 0;
+    for (plan.meta) |meta_img| {
+        const rows: usize = @intCast(meta_img[0]);
+        const cols: usize = @intCast(meta_img[1]);
+        const tok0: usize = @intCast(meta_img[2]);
+        const l_img = 4 * rows * cols + 1;
+        for (1..l_img) |j| {
+            @memcpy(pooled[p_idx * d ..][0..d], h[(tok0 + j) * d ..][0..d]);
+            p_idx += 1;
+        }
+    }
+
+    const z = try allocator.alloc(f64, c_cells * pr);
+    defer allocator.free(z);
+    evalGemmF64(pooled, vm.proj_in_w_host, null, c_cells, pr, 4 * d, z);
+    for (z) |*v| v.* = geluErfF64(v.*);
+
+    const final_f64 = try allocator.alloc(f64, c_cells * od);
+    defer allocator.free(final_f64);
+    evalGemmF64(z, vm.proj_out_w_host, null, c_cells, od, pr, final_f64);
+    for (0..(c_cells * od)) |i| {
+        out_f16[i] = layer0.f64ToF16Bits(final_f64[i]);
+    }
+}
+
+fn fillSyntheticCells(cells_f16: []u16, num_cells: usize) void {
+    const cell_elems = abi.HIX2_VIT_CELL * abi.HIX2_VIT_CELL * 3;
+    for (0..num_cells) |c| {
+        for (0..cell_elems) |e| {
+            const raw: i32 = if (e > cell_elems - 60 and (c & 1) == 1) -1 else @intCast((c * 37 + e * 13) % 256);
+            cells_f16[c * cell_elems + e] = @bitCast(@as(f16, @floatFromInt(raw)));
+        }
+    }
+}
+
+pub fn runVisionSuite(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q0: hal.QueueHandle,
+    topo: hal.TopologyInfo,
+    vk: VisionKernels,
+    mem_kind: hal.MemKind,
+    out: anytype,
+) !void {
+    // Gate V0: Zero-ROCm DRM /dev/dri/renderD* VCN 3.0 Probe
+    var vctx = try vcn.VcnContext.openForRenderMinor(allocator, topo.gpus[0].drm_render_minor);
+    defer vctx.deinit();
+    try out.print("[PASS] vcn_drm_probe (/dev/dri/renderD{d}): vcn_dec={d}.{d} rings=0x{x} vcn_jpeg={d}.{d} rings=0x{x}\n", .{
+        vctx.probe.drm_render_minor,
+        vctx.probe.vcn_dec_major,
+        vctx.probe.vcn_dec_minor,
+        vctx.probe.vcn_dec_rings,
+        vctx.probe.vcn_jpeg_major,
+        vctx.probe.vcn_jpeg_minor,
+        vctx.probe.vcn_jpeg_rings,
+    });
+
+    // Dedicated Async MEC Queue 1 for concurrent ViT execution
+    const q1 = try device.createQueue(0, .normal);
+    defer device.destroyQueue(q1);
+    var vit_sig = try device.allocSignal(0);
+    defer device.freeSignal(0, vit_sig);
+    var q0_sig = try device.allocSignal(0);
+    defer device.freeSignal(0, q0_sig);
+
+    // Gate V1: CPU FP64 Parity for both clip_bf16 and exact pixel norms (2 images, 2 layers)
+    {
+        const grids = [_][2]u32{ .{ 2, 2 }, .{ 1, 3 } };
+        var plan = try VisionPlan.build(allocator, &grids);
+        defer plan.deinit();
+
+        const cells_f16 = try allocator.alloc(u16, plan.num_cells * abi.HIX2_VIT_CELL * abi.HIX2_VIT_CELL * 3);
+        defer allocator.free(cells_f16);
+        fillSyntheticCells(cells_f16, plan.num_cells);
+
+        for ([_]struct { name: []const u8, norm: u32 }{
+            .{ .name = "clip_bf16", .norm = abi.HIX2_VIT_PIXEL_CLIP_BF16 },
+            .{ .name = "exact", .norm = abi.HIX2_VIT_PIXEL_EXACT },
+        }) |mode_case| {
+            const vcfg = VisionConfig{
+                .dim = 128,
+                .mlp_dim = 256,
+                .proj_dim = 256,
+                .out_dim = 256,
+                .num_layers = 2,
+                .pixel_norm = mode_case.norm,
+            };
+            var vm = try VisionModel.initSynthetic(allocator, device, mem_kind, vcfg, plan.num_cells, 2);
+            defer vm.deinit();
+
+            try vm.encodeAsync(q1, vk, cells_f16, &plan, &vit_sig);
+            try device.submitBarrier(q0, &.{vit_sig}, &q0_sig);
+            try device.waitSignal(q0, &q0_sig, 10_000_000_000);
+
+            const got = try allocator.alloc(u16, plan.num_cells * vcfg.out_dim);
+            defer allocator.free(got);
+            try vm.downloadSliceAt(std.mem.sliceAsBytes(got), vm.out_va);
+
+            const ref = try allocator.alloc(u16, plan.num_cells * vcfg.out_dim);
+            defer allocator.free(ref);
+            try evalVisionCpuF64(allocator, &vm, cells_f16, &plan, ref);
+
+            const st = layer0.compareF16(got, ref);
+            const ok = st.rel_l2 <= 5.0e-3;
+            try out.print("[{s}] vision_cpu_parity ({s}, 2-img 2-layer q1->q0): rel_l2={e:.3} max_abs={e:.3}\n", .{
+                if (ok) "PASS" else "FAIL", mode_case.name, st.rel_l2, st.max_abs,
+            });
+            if (!ok) return error.VerificationFailed;
+        }
+    }
+
+    // Gate V2: Full 23-block Inkling-2-Mini ViT (1024w, 4096 mlp/proj, 2304 out) + inject_embeds
+    {
+        const grids = [_][2]u32{.{ 16, 16 }}; // 256 cells -> 1025 ViT tokens (640x640 image)
+        var plan = try VisionPlan.build(allocator, &grids);
+        defer plan.deinit();
+
+        const cells_f16 = try allocator.alloc(u16, plan.num_cells * abi.HIX2_VIT_CELL * abi.HIX2_VIT_CELL * 3);
+        defer allocator.free(cells_f16);
+        fillSyntheticCells(cells_f16, plan.num_cells);
+
+        const full_cfg = VisionConfig{};
+        var vm = try VisionModel.initSynthetic(allocator, device, mem_kind, full_cfg, plan.num_cells, 1);
+        defer vm.deinit();
+
+        // Warmup + Queue 1 device-only & E2E benchmark + Queue 0 barrier + O(1) inject_embeds
+        try vm.encodeAsync(q1, vk, cells_f16, &plan, &vit_sig);
+        try device.waitSignal(q1, &vit_sig, 10_000_000_000);
+
+        var e2e_ns: [5]i64 = undefined;
+        var dev_ns: [5]i64 = undefined;
+        for (0..5) |it| {
+            var ts0: linux.timespec = undefined;
+            _ = linux.clock_gettime(.MONOTONIC, &ts0);
+            try vm.encodeAsync(q1, vk, cells_f16, &plan, &vit_sig);
+            try device.submitBarrier(q0, &.{vit_sig}, &q0_sig);
+            try device.waitSignal(q0, &q0_sig, 10_000_000_000);
+            var ts1: linux.timespec = undefined;
+            _ = linux.clock_gettime(.MONOTONIC, &ts1);
+            e2e_ns[it] = @intCast((@as(i128, ts1.sec) * 1_000_000_000 + ts1.nsec) - (@as(i128, ts0.sec) * 1_000_000_000 + ts0.nsec));
+
+            var ds0: linux.timespec = undefined;
+            _ = linux.clock_gettime(.MONOTONIC, &ds0);
+            try vm.encodeDeviceAsync(q1, vk, &plan, &vit_sig);
+            try device.submitBarrier(q0, &.{vit_sig}, &q0_sig);
+            try device.waitSignal(q0, &q0_sig, 10_000_000_000);
+            var ds1: linux.timespec = undefined;
+            _ = linux.clock_gettime(.MONOTONIC, &ds1);
+            dev_ns[it] = @intCast((@as(i128, ds1.sec) * 1_000_000_000 + ds1.nsec) - (@as(i128, ds0.sec) * 1_000_000_000 + ds0.nsec));
+        }
+        std.mem.sort(i64, &e2e_ns, {}, std.sort.asc(i64));
+        std.mem.sort(i64, &dev_ns, {}, std.sort.asc(i64));
+        const e2e_p50_ms = @as(f64, @floatFromInt(e2e_ns[2])) / 1.0e6;
+        const dev_p50_ms = @as(f64, @floatFromInt(dev_ns[2])) / 1.0e6;
+
+        // Verify O(1) vectorized hix2_vit_inject_embeds replaces image token slots cleanly
+        const seq_len: u32 = plan.num_cells + 8;
+        const vis_pos = try allocator.alloc(u32, plan.num_cells);
+        defer allocator.free(vis_pos);
+        for (0..plan.num_cells) |i| vis_pos[i] = @intCast(4 + i);
+        const text_emb = try allocator.alloc(u16, seq_len * full_cfg.out_dim);
+        defer allocator.free(text_emb);
+        @memset(text_emb, @bitCast(@as(f16, 1.0)));
+
+        const pos_sl = try vm.arena.allocUpload(device, std.mem.sliceAsBytes(vis_pos), 128);
+        const text_sl = try vm.arena.allocUpload(device, std.mem.sliceAsBytes(text_emb), 128);
+
+        const inj_args = abi.Hix2VitInjectArgs{
+            .vis_pos_va = pos_sl.va,
+            .text_emb_va = text_sl.va,
+            .vis_emb_va = vm.out_va,
+            .num_vis_tokens = plan.num_cells,
+            .hidden_dim = full_cfg.out_dim,
+            .seq_len = seq_len,
+            .pad = 0,
+        };
+        try device.submitKernel(q0, vk.inject_embeds, .{ plan.num_cells, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&inj_args), &q0_sig);
+        try device.waitSignal(q0, &q0_sig, 10_000_000_000);
+
+        const vis_out = try allocator.alloc(u16, plan.num_cells * full_cfg.out_dim);
+        defer allocator.free(vis_out);
+        try vm.downloadSliceAt(std.mem.sliceAsBytes(vis_out), vm.out_va);
+
+        const inj_out = try allocator.alloc(u16, seq_len * full_cfg.out_dim);
+        defer allocator.free(inj_out);
+        try vm.downloadSliceAt(std.mem.sliceAsBytes(inj_out), text_sl.va);
+
+        const slice_vis = inj_out[4 * full_cfg.out_dim ..][0 .. plan.num_cells * full_cfg.out_dim];
+        if (!std.mem.eql(u16, slice_vis, vis_out)) return error.VerificationFailed;
+        if (inj_out[0] != @as(u16, @bitCast(@as(f16, 1.0)))) return error.VerificationFailed;
+
+        try out.print("[PASS] vision_vit_23L (cells=16x16 tok=1025 q1->q0_barrier + inject_embeds): dev_p50={d:.2} ms e2e_p50={d:.2} ms parity=exact\n", .{ dev_p50_ms, e2e_p50_ms });
+    }
+}
+
+test "VisionPlan geometry calculation" {
+    const allocator = std.testing.allocator;
+    var plan = try VisionPlan.build(allocator, &.{ .{ 2, 2 }, .{ 1, 3 } });
+    defer plan.deinit();
+    try std.testing.expectEqual(@as(u32, 7), plan.num_cells);
+    try std.testing.expectEqual(@as(u32, 28), plan.num_patches);
+    try std.testing.expectEqual(@as(u32, 30), plan.num_tokens);
+    try std.testing.expectEqual([4]i32{ 1, 3, 17, 16 }, plan.meta[1]);
+    try std.testing.expectEqualSlices(i32, &.{ 0, 1, 2 }, plan.blk_prefix);
+}

@@ -195,3 +195,21 @@ Measured with Infinity Cache L3 Split-KV FlashAttention active (`kTileThreads=12
 | **`npy_32768`** (`inkling2-mini-draft-vocab-32768.npy`) | `ctx=16,384` | **`3.298 ms`** (`2.641` / `0.629`) | — | **`3.737 ms`** (`2.651` / `1.053`) |
 | **`npy_32768`** (`inkling2-mini-draft-vocab-32768.npy`) | `ctx=131,072` (`128K`) | **`8.603 ms`** (`7.953` / `0.628`) | — | **`9.039 ms`** (`7.976` / `1.041`) |
 | **`full_200058`** (unmapped full vocab) | `ctx=2,048` | `5.157 ms` (`2.105` / `3.026`) | — | `6.740 ms` (`2.097` / `4.615`) |
+
+#### 8. Phase 3C — Warm-Pack `.hix2pack` (`io_uring`), Multi-Shard Safetensors & Pure-Zig BPE Tokenizer (`--test-loader`, `33/33` host tests)
+
+- **Warm-Pack Container (`hix2pack.zig`):** 128-byte payload-aligned binary format with SHA256 verification (`ChecksumMismatch` on corruption) and asynchronous Linux `IoUring` payload reads (`io_uring=true`), canonical `model.llm.*` Inkling-2-Mini key mapping, `bf16 -> f16/f32` conversion, and `HI2 v4.1` `repackHi2Slice` integration.
+- **Multi-Shard `SafetensorsDir` (`--model-dir /home/chenco_adm/models/Hy4-flash-HI2-v4.1-3.5bpw`):** Zero-copy index lookup across **`25` shards, `2,530` keys, `82` HI2 expert groups** (`sample=model.layers.13.mlp.experts.gate_up.hi2v4_codes (i32, 1096300416B)`).
+- **Pure-Zig HuggingFace `tokenizer.json` BPE (`tokenizer.zig`):** Validated against `/home/chenco_adm/models/Hy4-flash-HI2-v4.1-3.5bpw/tokenizer.json` (**`120,832` vocab, `119,744` merges, `832` added special tokens**) with **exact token-ID match vs Python HF `tokenizers`**, exact decode round-trip, and partial multi-byte UTF-8 `StreamDecoder` buffering.
+
+#### 9. Phase 3E — Zero-ROCm Vision Pipeline: VCN 3.0 DRM Probe, Image Decode & Async Queue 1 23-Block ViT (`--vision`, `175W` V620 `--gpu 4`)
+
+- **Build & ISA Audit:** `9` Wave32 HIP kernels in `kernels/hip/inkling2_vit.hip` (`78/78` total ISA audits `wave=32 scratch=0B`, zero `flat_load_`; `hix2_vit_gemm`: `vgpr=105/256` `2w/simd`, `lds=24576B` (`KPAD=0`); `hix2_vit_attention`: `vgpr=188/256`; `hix2_vit_layernorm`: `vgpr=57/128` `4w/simd`; `hix2_vit_inject_embeds`: `vgpr=10/32` `16w/simd` O(1) `u32x4` copy).
+- **Gate V0 (VCN 3.0 DRM Probe on `/dev/dri/renderD132` via `vcn.zig`):** `vcn_dec=3.0 rings=0x1`, `vcn_jpeg=3.0 rings=0x1` + pure-Zig PNG/BMP/PPM/base64 + 8×8 checkerboard alpha decoder (`multimodal_decode.zig`).
+- **Gate V1 (CPU FP64 Parity, 2-image 2-layer `Queue 1 -> Queue 0` barrier):** `clip_bf16` `rel_l2=6.290e-4`, `exact` `rel_l2=7.897e-4` (`max_abs=2.441e-4`).
+- **Gate V2 (23-block Inkling-2-Mini ViT, `16×16` cells = `1,025` ViT tokens, `width=1024`, `mlp/proj=4096`, `out=2304`):** Async MEC `Queue 1` execution + `submitBarrier` handoff to `Queue 0` + `inject_embeds` (`parity=exact`): **`dev_p50=52.04 ms`**, **`e2e_p50=52.26 ms`**, `kfd_evicted_ms_delta=0 ms`, `DMESG_CLEAN`.
+
+#### 10. Phase 3D — `HazardTracker`, Block `RadixTree`, Continuous Batching & `io_uring` OpenAI/Anthropic SSE Server (`175W` V620 `--gpu 4`)
+
+- **Continuous-Batching Scheduler (`--bench-sched`, `continuous_batch.zig`, `hazards.zig`, `radix_tree.zig`):** Decode-first chunked prefill (`max_seqs=8`) + block-granular (`16`-token) `RadixTree` prefix cache with `SeqPrefixSnapshot` SWA/conv restore over `KvConvPager`: 4× concurrent shared-prefix requests (`P=256->272`, `gen=6`) achieved **`24/24` exact greedy token parity** vs cold uncached prefill, `radix_hits=4`, `saved_tok=1024`, `wall=647.76 ms`, **`kv_leaks=0`**, `hazards_avoided=24`.
+- **`io_uring` HTTP/1.1 + SSE Server (`--test-server`, `--serve`, `io_uring_http.zig`, `openai_anthropic.zig`):** Direct Linux `IoUring` non-blocking reactor passing **`5/5` live loopback E2E checks** (`GET /health`, `GET /v1/models`, `POST /v1/completions`, multimodal base64 PPM `POST /v1/chat/completions` streaming SSE via Queue 1 ViT, `POST /v1/messages` Anthropic SSE streaming) with **`kv_leaks=0`**, `kfd_evicted_ms_delta=0 ms`, `DMESG_CLEAN`.

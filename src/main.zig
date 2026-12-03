@@ -7,13 +7,23 @@ const hip_thin = @import("hal/hip_thin.zig");
 const elf_hsaco = @import("hal/elf_hsaco.zig");
 const safetensors = @import("loader/safetensors.zig");
 const hi2 = @import("loader/hi2_repack.zig");
+const hix2pack = @import("loader/hix2pack.zig");
+const tokenizer = @import("loader/tokenizer.zig");
 const arena = @import("mem/arena.zig");
+const hazards = @import("mem/hazards.zig");
 const kv_conv_pager = @import("mem/kv_conv_pager.zig");
+const radix_tree = @import("mem/radix_tree.zig");
 const layer0 = @import("model/inkling2_layer0.zig");
 const decode = @import("model/inkling2_decode.zig");
 const prefill = @import("model/inkling2_prefill.zig");
 const batched_decode = @import("model/inkling2_batched_decode.zig");
 const dspark = @import("model/inkling2_dspark.zig");
+const multimodal_decode = @import("server/multimodal_decode.zig");
+const openai_anthropic = @import("server/openai_anthropic.zig");
+const io_uring_http = @import("server/io_uring_http.zig");
+const continuous_batch = @import("sched/continuous_batch.zig");
+const vcn = @import("hal/vcn.zig");
+const vision = @import("model/vision_host.zig");
 
 comptime {
     if (@sizeOf(abi.Hix2PingArgs) != 16) @compileError("Hix2PingArgs size mismatch");
@@ -464,12 +474,21 @@ pub fn main(init: std.process.Init) !void {
     var torch_phase2_ref_path: ?[]const u8 = null;
     var run_phase3 = false;
     var run_dspark = false;
+    var run_vision = false;
     var draft_vocab_path: ?[]const u8 = null;
     var dump_phase3_path: ?[]const u8 = null;
     var compare_phase3_path: ?[]const u8 = null;
     var torch_phase3_ref_path: ?[]const u8 = null;
     var prefill_len: usize = 16384;
     var prefill_chunk: usize = 512;
+    var run_test_loader = false;
+    var model_dir_path: ?[]const u8 = null;
+    var tokenizer_path: ?[]const u8 = null;
+    var run_bench_sched = false;
+    var run_test_server = false;
+    var run_serve = false;
+    var serve_host: []const u8 = "0.0.0.0";
+    var serve_port: u16 = 8000;
 
     var arg_it = std.process.Args.iterate(init.minimal.args);
     _ = arg_it.next(); // argv[0]
@@ -531,6 +550,8 @@ pub fn main(init: std.process.Init) !void {
             run_phase3 = true;
         } else if (std.mem.eql(u8, arg, "--dspark")) {
             run_dspark = true;
+        } else if (std.mem.eql(u8, arg, "--vision")) {
+            run_vision = true;
         } else if (std.mem.eql(u8, arg, "--draft-vocab")) {
             draft_vocab_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--dump-phase3")) {
@@ -545,9 +566,36 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--prefill-chunk")) {
             const v = arg_it.next() orelse return error.InvalidArgs;
             prefill_chunk = try std.fmt.parseInt(usize, v, 10);
+        } else if (std.mem.eql(u8, arg, "--test-loader")) {
+            run_test_loader = true;
+        } else if (std.mem.eql(u8, arg, "--model-dir")) {
+            model_dir_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--tokenizer")) {
+            tokenizer_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--bench-sched")) {
+            run_bench_sched = true;
+        } else if (std.mem.eql(u8, arg, "--test-server")) {
+            run_test_server = true;
+        } else if (std.mem.eql(u8, arg, "--serve")) {
+            run_serve = true;
+        } else if (std.mem.eql(u8, arg, "--host")) {
+            serve_host = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--port")) {
+            const pv = arg_it.next() orelse return error.InvalidArgs;
+            serve_port = try std.fmt.parseInt(u16, pv, 10);
         } else {
             try out.print("Unknown argument: {s}\n", .{arg});
             return error.InvalidArgs;
+        }
+    }
+
+    if (run_test_loader) {
+        try hix2pack.runLoaderSelfTest(allocator, model_dir_path, out);
+        if (tokenizer_path) |tp| {
+            try tokenizer.runTokenizerSelfTest(allocator, tp, out);
+        }
+        if (!run_phase1b and !run_phase2 and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_phase3 and !run_dspark and !run_vision and !run_bench_sched and !run_test_server and !run_serve) {
+            return;
         }
     }
 
@@ -767,7 +815,7 @@ pub fn main(init: std.process.Init) !void {
     // -----------------------------------------------------------------------
     // Tests 5 & 6: Phase 1B & Phase 2 Inkling-2-Mini 48-Visit Decode Megakernel
     // -----------------------------------------------------------------------
-    if (run_phase1b or run_phase2 or run_phase3 or run_contract or run_concurrency or run_bench_decode_l3 or run_dspark) {
+    if (run_phase1b or run_phase2 or run_phase3 or run_contract or run_concurrency or run_bench_decode_l3 or run_dspark or run_bench_sched or run_test_server or run_serve) {
         const glue_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_glue.hsaco", .{hsaco_dir});
         const glue_elf = try std.Io.Dir.cwd().readFileAlloc(io, glue_path, allocator, .limited(8 * 1024 * 1024));
         defer allocator.free(glue_elf);
@@ -871,7 +919,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        if (run_phase3 or run_dspark) {
+        if (run_phase3 or run_dspark or run_bench_sched or run_test_server or run_serve) {
             const dgemm_path = try std.fmt.bufPrint(&path_buf, "{s}/dense_gemm_rdna2.hsaco", .{hsaco_dir});
             const dgemm_elf = try std.Io.Dir.cwd().readFileAlloc(io, dgemm_path, allocator, .limited(16 * 1024 * 1024));
             defer allocator.free(dgemm_elf);
@@ -980,6 +1028,84 @@ pub fn main(init: std.process.Init) !void {
                 };
                 try dspark.runDsparkSuite(allocator, io, device, q, &sig, dk, p3_k, mem_kind, draft_vocab_path, out);
             }
+
+            if (run_bench_sched or run_test_server or run_serve) {
+                const bat_s_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_batched_decode.hsaco", .{hsaco_dir});
+                const bat_s_elf = try std.Io.Dir.cwd().readFileAlloc(io, bat_s_path, allocator, .limited(8 * 1024 * 1024));
+                defer allocator.free(bat_s_elf);
+                const bat_s_mod = try device.loadHsaco(0, bat_s_elf);
+
+                const bk_s = batched_decode.BatchedDecodeKernels{
+                    .dense_multi = try device.getKernel(bat_s_mod, "hix2_batched_dense_multi"),
+                    .kv_prep_paged = try device.getKernel(bat_s_mod, "hix2_batched_kv_prep_paged"),
+                    .rel_attn_split = try device.getKernel(bat_s_mod, "hix2_batched_rel_attn_split"),
+                    .rel_attn_reduce = try device.getKernel(bat_s_mod, "hix2_batched_rel_attn_reduce"),
+                    .decode_l3_mq4_fp16 = try device.getKernel(bat_s_mod, "hix2_decode_l3_mq4_fp16"),
+                    .decode_l3_mq4_i8 = try device.getKernel(bat_s_mod, "hix2_decode_l3_mq4_i8"),
+                    .decode_l3_mq8_fp16 = try device.getKernel(bat_s_mod, "hix2_decode_l3_mq8_fp16"),
+                    .decode_l3_mq8_i8 = try device.getKernel(bat_s_mod, "hix2_decode_l3_mq8_i8"),
+                    .sconv_res = try device.getKernel(bat_s_mod, "hix2_batched_sconv_res"),
+                    .moe_group = try device.getKernel(bat_s_mod, "hix2_batched_moe_group"),
+                    .moe_fwht_scale = try device.getKernel(bat_s_mod, "hix2_batched_moe_fwht_scale"),
+                    .hi2_moe = try device.getKernel(bat_s_mod, "hix2_batched_hi2_moe"),
+                    .moe_accum_sconv_res = try device.getKernel(bat_s_mod, "hix2_batched_moe_accum_sconv_res"),
+                    .softcap_argmax = try device.getKernel(bat_s_mod, "hix2_batched_softcap_argmax"),
+                    .embed_norm = p3_k.embed_norm,
+                    .attn_res = p3_k.attn_res,
+                    .msg_gate_prep = p3_k.msg_gate_prep,
+                    .msg_gate_mix_norm = p3_k.msg_gate_mix_norm,
+                    .final_norm_tap = p3_k.final_norm_tap,
+                    .copy_f32 = p3_k.copy_f32,
+                    .moe_router_topk8_prefill = p3_k.moe_router_topk8_prefill,
+                    .decode_megakernel = p3_k.decode_megakernel,
+                };
+
+                const vit_s_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_vit.hsaco", .{hsaco_dir});
+                const vit_s_elf = try std.Io.Dir.cwd().readFileAlloc(io, vit_s_path, allocator, .limited(16 * 1024 * 1024));
+                defer allocator.free(vit_s_elf);
+                const vit_s_mod = try device.loadHsaco(0, vit_s_elf);
+                const vk_s = vision.VisionKernels{
+                    .gather_patches = try device.getKernel(vit_s_mod, "hix2_vit_gather_patches"),
+                    .gemm = try device.getKernel(vit_s_mod, "hix2_vit_gemm"),
+                    .embed = try device.getKernel(vit_s_mod, "hix2_vit_embed"),
+                    .layernorm = try device.getKernel(vit_s_mod, "hix2_vit_layernorm"),
+                    .rope_tables = try device.getKernel(vit_s_mod, "hix2_vit_rope_tables"),
+                    .rope_qk = try device.getKernel(vit_s_mod, "hix2_vit_rope_qk"),
+                    .pool = try device.getKernel(vit_s_mod, "hix2_vit_pool"),
+                    .attention = try device.getKernel(vit_s_mod, "hix2_vit_attention"),
+                    .inject_embeds = try device.getKernel(vit_s_mod, "hix2_vit_inject_embeds"),
+                };
+
+                if (run_bench_sched) {
+                    try continuous_batch.runSchedulerBenchSuite(allocator, device, q, p3_k, bk_s, vk_s, mem_kind, out);
+                }
+                if (run_test_server or run_serve) {
+                    var eng = try continuous_batch.ContinuousBatchEngine.init(allocator, device, q, mem_kind, .int8_per32, p3_k, bk_s, vk_s);
+                    defer eng.deinit();
+
+                    var opt_tok: ?tokenizer.BpeTokenizer = if (tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(allocator, tp) else null;
+                    defer if (opt_tok) |*t| t.deinit();
+                    const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
+
+                    if (run_test_server) {
+                        try io_uring_http.runServerLoopbackSelfTest(allocator, &eng, tok_ptr, out);
+                    }
+                    if (run_serve) {
+                        var ip_bytes = [4]u8{ 0, 0, 0, 0 };
+                        var it_ip = std.mem.splitScalar(u8, serve_host, '.');
+                        var oct: usize = 0;
+                        while (it_ip.next()) |seg| : (oct += 1) {
+                            if (oct < 4) ip_bytes[oct] = std.fmt.parseInt(u8, seg, 10) catch 0;
+                        }
+                        var srv = try io_uring_http.IoUringHttpServer.init(allocator, ip_bytes, serve_port, &eng, tok_ptr);
+                        defer srv.deinit();
+                        try out.print("[hix2-serve] OpenAI + Anthropic io_uring HTTP/SSE listening on {s}:{d}\n", .{ serve_host, srv.bound_port });
+                        try out.flush();
+                        var stop_flag = std.atomic.Value(bool).init(false);
+                        try srv.run(&stop_flag);
+                    }
+                }
+            }
         }
 
         if (run_concurrency or run_bench_decode_l3) {
@@ -1051,6 +1177,25 @@ pub fn main(init: std.process.Init) !void {
         try prefill.benchFlashAttnL3Suite(allocator, device, q, &sig, abk, mem_kind, out);
     }
 
+    if (run_vision) {
+        const vit_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_vit.hsaco", .{hsaco_dir});
+        const vit_elf = try std.Io.Dir.cwd().readFileAlloc(io, vit_path, allocator, .limited(16 * 1024 * 1024));
+        defer allocator.free(vit_elf);
+        const vit_mod = try device.loadHsaco(0, vit_elf);
+        const vk = vision.VisionKernels{
+            .gather_patches = try device.getKernel(vit_mod, "hix2_vit_gather_patches"),
+            .gemm = try device.getKernel(vit_mod, "hix2_vit_gemm"),
+            .embed = try device.getKernel(vit_mod, "hix2_vit_embed"),
+            .layernorm = try device.getKernel(vit_mod, "hix2_vit_layernorm"),
+            .rope_tables = try device.getKernel(vit_mod, "hix2_vit_rope_tables"),
+            .rope_qk = try device.getKernel(vit_mod, "hix2_vit_rope_qk"),
+            .pool = try device.getKernel(vit_mod, "hix2_vit_pool"),
+            .attention = try device.getKernel(vit_mod, "hix2_vit_attention"),
+            .inject_embeds = try device.getKernel(vit_mod, "hix2_vit_inject_embeds"),
+        };
+        try vision.runVisionSuite(allocator, device, q, topo, vk, mem_kind, out);
+    }
+
     const ev_after = readEvictedMs(io, allocator);
     const ev_delta = ev_after -| ev_before;
     if (backend_kind == .kfd_aql) {
@@ -1084,10 +1229,22 @@ test "CPU FWHT-128 involution property" {
 
 test {
     _ = arena;
+    _ = hazards;
     _ = kv_conv_pager;
+    _ = radix_tree;
+    _ = safetensors;
+    _ = hi2;
+    _ = hix2pack;
+    _ = tokenizer;
     _ = layer0;
     _ = decode;
     _ = prefill;
     _ = dspark;
     _ = batched_decode;
+    _ = vcn;
+    _ = multimodal_decode;
+    _ = openai_anthropic;
+    _ = io_uring_http;
+    _ = continuous_batch;
+    _ = vision;
 }

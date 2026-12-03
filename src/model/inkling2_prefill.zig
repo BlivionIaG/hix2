@@ -904,6 +904,40 @@ fn runPrefillChunkCore(
     verify_all_logits: bool,
     verify_all_taps: bool,
 ) !void {
+    return runPrefillChunkCoreForSeq(
+        m,
+        ws,
+        q,
+        sig,
+        k,
+        kv_mode,
+        0,
+        tok_va,
+        pos,
+        cur_m,
+        capture_last,
+        want_last_taps,
+        verify_all_logits,
+        verify_all_taps,
+    );
+}
+
+fn runPrefillChunkCoreForSeq(
+    m: *decode.MegaModel,
+    ws: *PrefillWorkspace,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: Phase3Kernels,
+    kv_mode: PagerMod.KvCacheMode,
+    seq_idx: usize,
+    tok_va: u64,
+    pos: usize,
+    cur_m: usize,
+    capture_last: bool,
+    want_last_taps: bool,
+    verify_all_logits: bool,
+    verify_all_taps: bool,
+) !void {
     const H = cfg.hidden_size;
     const nh = cfg.num_attention_heads;
     const nkv = cfg.num_key_value_heads;
@@ -937,7 +971,15 @@ fn runPrefillChunkCore(
 
     for (PagerMod.VISIT_TABLE, 0..) |ve, v| {
         const lay = &m.layer_descs[ve.layer_idx];
-        const vis = &m.visit_descs[v];
+        var vis = m.visit_descs[v];
+        if (seq_idx != 0) {
+            const max_l = m.pager.maxLogicalBlocksForVisit(v);
+            vis.block_table_va += @as(u64, seq_idx) * max_l * @sizeOf(u32);
+            vis.k_state_va += @as(u64, seq_idx) * 3 * kv_ch * @sizeOf(f32);
+            vis.v_state_va += @as(u64, seq_idx) * 3 * kv_ch * @sizeOf(f32);
+            vis.attn_state_va += @as(u64, seq_idx) * 3 * H * @sizeOf(f32);
+            vis.mlp_state_va += @as(u64, seq_idx) * 3 * H * @sizeOf(f32);
+        }
 
         if (v == cfg.loop_start) {
             n_pre = n_blocks;
@@ -1655,6 +1697,169 @@ pub fn runPrefill48Visit(
         otok.* = tok_arr[0];
     }
     _ = a;
+}
+
+/// Captures a single sequence's 48-visit ShortConv states + SWA KV ring blocks
+/// so a subsequent sequence hitting a RadixTree prefix can restore exact SWA+conv state
+/// without recomputing `[0 .. prefix_len)`.
+pub const SeqPrefixSnapshot = struct {
+    prefix_tokens: usize,
+    k_states: [PagerMod.NUM_VISITS][]u8,
+    v_states: [PagerMod.NUM_VISITS][]u8,
+    attn_states: [PagerMod.NUM_VISITS][]u8,
+    mlp_states: [PagerMod.NUM_VISITS][]u8,
+    swa_blocks: [PagerMod.NUM_VISITS][]u8,
+    swa_num_blocks: usize,
+
+    pub fn init(allocator: std.mem.Allocator, m: *const decode.MegaModel, prefix_tokens: usize) !SeqPrefixSnapshot {
+        const H = cfg.hidden_size;
+        const kv_ch = cfg.num_key_value_heads * cfg.head_dim;
+        const k_bytes = 3 * kv_ch * @sizeOf(f32);
+        const h_bytes = 3 * H * @sizeOf(f32);
+        const swa_blks = @min((prefix_tokens + PagerMod.BLOCK_SIZE - 1) / PagerMod.BLOCK_SIZE, cfg.sliding_window_size / PagerMod.BLOCK_SIZE);
+
+        var snap = SeqPrefixSnapshot{
+            .prefix_tokens = prefix_tokens,
+            .k_states = undefined,
+            .v_states = undefined,
+            .attn_states = undefined,
+            .mlp_states = undefined,
+            .swa_blocks = undefined,
+            .swa_num_blocks = swa_blks,
+        };
+        var inited: usize = 0;
+        errdefer {
+            for (0..inited) |v| {
+                allocator.free(snap.k_states[v]);
+                allocator.free(snap.v_states[v]);
+                allocator.free(snap.attn_states[v]);
+                allocator.free(snap.mlp_states[v]);
+                allocator.free(snap.swa_blocks[v]);
+            }
+        }
+        for (0..PagerMod.NUM_VISITS) |v| {
+            snap.k_states[v] = try allocator.alloc(u8, k_bytes);
+            snap.v_states[v] = try allocator.alloc(u8, k_bytes);
+            snap.attn_states[v] = try allocator.alloc(u8, h_bytes);
+            snap.mlp_states[v] = try allocator.alloc(u8, h_bytes);
+            const swa_bytes = if (PagerMod.VISIT_TABLE[v].is_sliding) swa_blks * m.pager.block_bytes else 0;
+            snap.swa_blocks[v] = try allocator.alloc(u8, swa_bytes);
+            inited = v + 1;
+        }
+        return snap;
+    }
+
+    pub fn deinit(self: *SeqPrefixSnapshot, allocator: std.mem.Allocator) void {
+        for (0..PagerMod.NUM_VISITS) |v| {
+            allocator.free(self.k_states[v]);
+            allocator.free(self.v_states[v]);
+            allocator.free(self.attn_states[v]);
+            allocator.free(self.mlp_states[v]);
+            allocator.free(self.swa_blocks[v]);
+        }
+    }
+
+    pub fn saveFromSeq(self: *SeqPrefixSnapshot, m: *const decode.MegaModel, seq_idx: usize) !void {
+        const H = cfg.hidden_size;
+        const kv_ch = cfg.num_key_value_heads * cfg.head_dim;
+        const k_bytes = 3 * kv_ch * @sizeOf(f32);
+        const h_bytes = 3 * H * @sizeOf(f32);
+        const blk_bytes = m.pager.block_bytes;
+
+        for (0..PagerMod.NUM_VISITS) |v| {
+            try m.device.copyD2H(self.k_states[v], m.arena.buf, m.pager.k_state_slices[v].offset + seq_idx * k_bytes);
+            try m.device.copyD2H(self.v_states[v], m.arena.buf, m.pager.v_state_slices[v].offset + seq_idx * k_bytes);
+            try m.device.copyD2H(self.attn_states[v], m.arena.buf, m.pager.attn_state_slices[v].offset + seq_idx * h_bytes);
+            try m.device.copyD2H(self.mlp_states[v], m.arena.buf, m.pager.mlp_state_slices[v].offset + seq_idx * h_bytes);
+            if (PagerMod.VISIT_TABLE[v].is_sliding and self.swa_num_blocks > 0) {
+                const max_l = m.pager.maxLogicalBlocksForVisit(v);
+                for (0..self.swa_num_blocks) |lb| {
+                    const phys = m.pager.host_tables[v][seq_idx * max_l + lb];
+                    try m.device.copyD2H(self.swa_blocks[v][lb * blk_bytes ..][0..blk_bytes], m.arena.buf, m.pager.kv_pool_slices[v].offset + @as(usize, phys) * blk_bytes);
+                }
+            }
+        }
+    }
+
+    pub fn restoreToSeq(self: *const SeqPrefixSnapshot, m: *decode.MegaModel, seq_idx: usize) !void {
+        const H = cfg.hidden_size;
+        const kv_ch = cfg.num_key_value_heads * cfg.head_dim;
+        const k_bytes = 3 * kv_ch * @sizeOf(f32);
+        const h_bytes = 3 * H * @sizeOf(f32);
+        const blk_bytes = m.pager.block_bytes;
+
+        if (self.prefix_tokens > 0) {
+            for (0..PagerMod.NUM_VISITS) |v| {
+                if (PagerMod.VISIT_TABLE[v].is_sliding) {
+                    const n_t = @min(self.prefix_tokens, cfg.sliding_window_size);
+                    for (0..n_t) |p| _ = try m.pager.ensureSlot(seq_idx, v, p);
+                }
+            }
+            try m.pager.syncTablesToDevice(m.device, &m.arena);
+        }
+
+        for (0..PagerMod.NUM_VISITS) |v| {
+            try m.device.copyH2D(m.arena.buf, m.pager.k_state_slices[v].offset + seq_idx * k_bytes, self.k_states[v]);
+            try m.device.copyH2D(m.arena.buf, m.pager.v_state_slices[v].offset + seq_idx * k_bytes, self.v_states[v]);
+            try m.device.copyH2D(m.arena.buf, m.pager.attn_state_slices[v].offset + seq_idx * h_bytes, self.attn_states[v]);
+            try m.device.copyH2D(m.arena.buf, m.pager.mlp_state_slices[v].offset + seq_idx * h_bytes, self.mlp_states[v]);
+            if (PagerMod.VISIT_TABLE[v].is_sliding and self.swa_num_blocks > 0) {
+                const max_l = m.pager.maxLogicalBlocksForVisit(v);
+                for (0..self.swa_num_blocks) |lb| {
+                    const phys = m.pager.host_tables[v][seq_idx * max_l + lb];
+                    try m.device.copyH2D(m.arena.buf, m.pager.kv_pool_slices[v].offset + @as(usize, phys) * blk_bytes, self.swa_blocks[v][lb * blk_bytes ..][0..blk_bytes]);
+                }
+            }
+        }
+    }
+};
+
+/// Prefills `tokens` starting at `start_pos` for an arbitrary `seq_idx` in `MegaModel`
+/// without resetting other sequences in the multi-seq pool.
+pub fn runPrefillSeqRange48Visit(
+    m: *decode.MegaModel,
+    ws: *PrefillWorkspace,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: Phase3Kernels,
+    kv_mode: PagerMod.KvCacheMode,
+    seq_idx: usize,
+    start_pos: usize,
+    tokens: []const u32,
+    capture_last: bool,
+    out_logits: ?[]f32,
+    out_token: ?*u32,
+) !void {
+    if (tokens.len == 0 or tokens.len > ws.max_chunk) return error.InvalidArgs;
+    try m.pager.ensureRangeAllVisits(seq_idx, start_pos, tokens.len + 2);
+    try m.pager.syncTablesToDevice(m.device, &m.arena);
+    try m.device.copyH2D(ws.arena.buf, ws.tokens_s.offset, std.mem.sliceAsBytes(tokens));
+
+    try runPrefillChunkCoreForSeq(
+        m,
+        ws,
+        q,
+        sig,
+        k,
+        kv_mode,
+        seq_idx,
+        ws.tokens_s.va,
+        start_pos,
+        tokens.len,
+        capture_last,
+        false,
+        false,
+        false,
+    );
+
+    if (out_logits) |olg| {
+        try m.device.copyD2H(std.mem.sliceAsBytes(olg), m.arena.buf, m.out_logits_slice.offset);
+    }
+    if (out_token) |otok| {
+        var tok_arr: [1]u32 = undefined;
+        try ws.arena.copyOut(m.device, std.mem.sliceAsBytes(&tok_arr), ws.out_tok_s);
+        otok.* = tok_arr[0];
+    }
 }
 
 // ---------------------------------------------------------------------------
