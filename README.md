@@ -316,3 +316,7 @@ python3 tools/pr_receipt.py --mode check --gpu 3 --prefill-len 32768,131072
 # Optional `--backend hip` profiler/debugger compatibility path (`rocprof`/`rocgdb`, native glibc build only)
 HIP_VISIBLE_DEVICES=3 ./zig-out/bin/hix2 --backend hip --gpu 0 --iters 200 --smoke --phase1b
 ```
+
+## License
+
+`hix2` is licensed under the [Apache License 2.0](LICENSE), except for [`ebpf/kfd_watch.bpf.c`](ebpf/kfd_watch.bpf.c) which is licensed under `GPL-2.0-only` as required by the Linux kernel BPF verifier for GPL-only tracepoint/kprobe/ringbuf helpers.
