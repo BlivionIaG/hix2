@@ -457,6 +457,7 @@ pub fn main(init: std.process.Init) !void {
     var run_contract = false;
     var run_concurrency = false;
     var run_bench_attn = false;
+    var run_bench_decode_l3 = false;
     var dump_phase2_path: ?[]const u8 = null;
     var compare_phase2_path: ?[]const u8 = null;
     var torch_phase2_ref_path: ?[]const u8 = null;
@@ -515,6 +516,8 @@ pub fn main(init: std.process.Init) !void {
             run_concurrency = true;
         } else if (std.mem.eql(u8, arg, "--bench-attn")) {
             run_bench_attn = true;
+        } else if (std.mem.eql(u8, arg, "--bench-decode-l3")) {
+            run_bench_decode_l3 = true;
         } else if (std.mem.eql(u8, arg, "--dump-phase2")) {
             dump_phase2_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--compare-phase2")) {
@@ -757,7 +760,7 @@ pub fn main(init: std.process.Init) !void {
     // -----------------------------------------------------------------------
     // Tests 5 & 6: Phase 1B & Phase 2 Inkling-2-Mini 48-Visit Decode Megakernel
     // -----------------------------------------------------------------------
-    if (run_phase1b or run_phase2 or run_phase3 or run_contract or run_concurrency) {
+    if (run_phase1b or run_phase2 or run_phase3 or run_contract or run_concurrency or run_bench_decode_l3) {
         const glue_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_glue.hsaco", .{hsaco_dir});
         const glue_elf = try std.Io.Dir.cwd().readFileAlloc(io, glue_path, allocator, .limited(8 * 1024 * 1024));
         defer allocator.free(glue_elf);
@@ -948,7 +951,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        if (run_concurrency) {
+        if (run_concurrency or run_bench_decode_l3) {
             const bat_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_batched_decode.hsaco", .{hsaco_dir});
             const bat_elf = try std.Io.Dir.cwd().readFileAlloc(io, bat_path, allocator, .limited(8 * 1024 * 1024));
             defer allocator.free(bat_elf);
@@ -974,6 +977,10 @@ pub fn main(init: std.process.Init) !void {
                 .kv_prep_paged = try device.getKernel(bat_mod, "hix2_batched_kv_prep_paged"),
                 .rel_attn_split = try device.getKernel(bat_mod, "hix2_batched_rel_attn_split"),
                 .rel_attn_reduce = try device.getKernel(bat_mod, "hix2_batched_rel_attn_reduce"),
+                .decode_l3_mq4_fp16 = try device.getKernel(bat_mod, "hix2_decode_l3_mq4_fp16"),
+                .decode_l3_mq4_i8 = try device.getKernel(bat_mod, "hix2_decode_l3_mq4_i8"),
+                .decode_l3_mq8_fp16 = try device.getKernel(bat_mod, "hix2_decode_l3_mq8_fp16"),
+                .decode_l3_mq8_i8 = try device.getKernel(bat_mod, "hix2_decode_l3_mq8_i8"),
                 .sconv_res = try device.getKernel(bat_mod, "hix2_batched_sconv_res"),
                 .moe_group = try device.getKernel(bat_mod, "hix2_batched_moe_group"),
                 .moe_fwht_scale = try device.getKernel(bat_mod, "hix2_batched_moe_fwht_scale"),
@@ -989,7 +996,12 @@ pub fn main(init: std.process.Init) !void {
                 .moe_router_topk8_prefill = try device.getKernel(pa8_c_mod, "hix2_moe_router_topk8_prefill"),
                 .decode_megakernel = try device.getKernel(mega_c_mod, "hix2_decode_megakernel"),
             };
-            try batched_decode.runConcurrencySuite(allocator, io, device, q, &sig, bk, mem_kind, out);
+            if (run_concurrency) {
+                try batched_decode.runConcurrencySuite(allocator, io, device, q, &sig, bk, mem_kind, out);
+            }
+            if (run_bench_decode_l3) {
+                try batched_decode.benchDecodeL3MultiQuerySuite(allocator, device, q, &sig, bk, mem_kind, out);
+            }
         }
     }
 

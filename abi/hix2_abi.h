@@ -885,6 +885,41 @@ struct Hix2BatchedAttnSplitArgs {
     float log_n_floor;
 };
 
+struct Hix2DecodeL3MqSplitArgs {
+    uint64_t q_raw_va;
+    uint64_t q_scale_va;
+    uint64_t rel_raw_va;
+    uint64_t rel_scale_va;
+    uint64_t rel_proj_t_va;
+    uint64_t kv_pool_va;
+    uint64_t block_table_va;
+    uint64_t seq_pos_va;
+    uint64_t seq_ids_va;
+    uint64_t split_m_va;
+    uint64_t split_l_va;
+    uint64_t split_o_va;
+    uint32_t m_queries;
+    uint32_t num_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t d_rel;
+    uint32_t rel_extent;
+    uint32_t window;
+    uint32_t kv_mode;
+    uint32_t block_size;
+    uint32_t max_l_blocks;
+    uint32_t max_splits;
+    uint32_t num_splits;
+    uint32_t split_kv;
+    uint32_t base_lo;
+    uint32_t shared_prefix_tokens;
+    uint32_t pad;
+    float qk_clip;
+    float rel_clip;
+    float log_alpha;
+    float log_n_floor;
+};
+
 struct Hix2BatchedAttnReduceArgs {
     uint64_t split_m_va;
     uint64_t split_l_va;
@@ -898,7 +933,7 @@ struct Hix2BatchedAttnReduceArgs {
     uint32_t head_dim;
     uint32_t window;
     uint32_t max_splits;
-    uint32_t pad;
+    uint32_t override_num_splits;
 };
 
 struct Hix2BatchedSconvResArgs {

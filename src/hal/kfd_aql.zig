@@ -41,6 +41,15 @@ fn kfdIow(comptime nr: u8, comptime T: type) u32 {
 fn kfdIowr(comptime nr: u8, comptime T: type) u32 {
     return kfdIoc(3, nr, T);
 }
+fn drmIoc(comptime dir: u32, comptime nr: u8, comptime T: type) u32 {
+    return (dir << 30) | (@as(u32, @sizeOf(T)) << 16) | (@as(u32, 'd') << 8) | nr;
+}
+fn drmIow(comptime nr: u8, comptime T: type) u32 {
+    return drmIoc(1, nr, T);
+}
+fn drmIowr(comptime nr: u8, comptime T: type) u32 {
+    return drmIoc(3, nr, T);
+}
 
 const KfdGetVersionArgs = extern struct {
     major_version: u32 = 0,
@@ -136,10 +145,59 @@ const KfdSvmArgs6 = extern struct {
     attrs: [6]KfdSvmAttr,
 };
 
+const KfdSetScratchBackingVaArgs = extern struct {
+    va_addr: u64,
+    gpu_id: u32,
+    pad: u32 = 0,
+};
+
+const KfdSetTrapHandlerArgs = extern struct {
+    tba_addr: u64,
+    tma_addr: u64,
+    gpu_id: u32,
+    pad: u32 = 0,
+};
+
+const DrmAmdgpuGemCreateIn = extern struct {
+    bo_size: u64,
+    alignment: u64,
+    domains: u64,
+    domain_flags: u64,
+};
+
+const DrmAmdgpuGemCreateOut = extern struct {
+    handle: u32,
+    pad: u32 = 0,
+};
+
+const DrmAmdgpuGemCreate = extern union {
+    in: DrmAmdgpuGemCreateIn,
+    out: DrmAmdgpuGemCreateOut,
+};
+
+const DrmAmdgpuGemWaitIdle = extern struct {
+    handle: u32,
+    flags: u32,
+    timeout: u64,
+};
+
+const DrmGemClose = extern struct {
+    handle: u32,
+    pad: u32 = 0,
+};
+
+const AMDGPU_GEM_DOMAIN_VRAM: u64 = 0x4;
+const AMDGPU_GEM_CREATE_VRAM_CLEARED: u64 = 0x8;
+const DRM_IOCTL_AMDGPU_GEM_CREATE = drmIowr(0x40 + 0x00, DrmAmdgpuGemCreate);
+const DRM_IOCTL_AMDGPU_GEM_WAIT_IDLE = drmIowr(0x40 + 0x07, DrmAmdgpuGemWaitIdle);
+const DRM_IOCTL_GEM_CLOSE = drmIow(0x09, DrmGemClose);
+
 const IOC_GET_VERSION = kfdIor(0x01, KfdGetVersionArgs);
 const IOC_CREATE_QUEUE = kfdIowr(0x02, KfdCreateQueueArgs);
 const IOC_DESTROY_QUEUE = kfdIowr(0x03, KfdDestroyQueueArgs);
 const IOC_SET_MEMORY_POLICY = kfdIow(0x04, KfdSetMemoryPolicyArgs);
+const IOC_SET_SCRATCH_BACKING_VA = kfdIowr(0x11, KfdSetScratchBackingVaArgs);
+const IOC_SET_TRAP_HANDLER = kfdIow(0x13, KfdSetTrapHandlerArgs);
 const IOC_GET_PROCESS_APERTURES_NEW = kfdIowr(0x14, KfdGetProcessAperturesNewArgs);
 const IOC_ACQUIRE_VM = kfdIow(0x15, KfdAcquireVmArgs);
 const IOC_ALLOC_MEMORY_OF_GPU = kfdIowr(0x16, KfdAllocMemoryOfGpuArgs);
@@ -192,6 +250,38 @@ comptime {
     if (@sizeOf(AqlBarrierPacket) != 64) @compileError("AqlBarrierPacket must be 64 bytes");
     if (@sizeOf(AmdSignal) != 64) @compileError("AmdSignal must be 64 bytes");
     if (@sizeOf(KfdSvmArgs6) != 72) @compileError("KfdSvmArgs6 must be 72 bytes");
+    if (@sizeOf(KfdSetScratchBackingVaArgs) != 16) @compileError("KfdSetScratchBackingVaArgs must be 16 bytes");
+    if (@sizeOf(KfdSetTrapHandlerArgs) != 24) @compileError("KfdSetTrapHandlerArgs must be 24 bytes");
+    if (@sizeOf(DrmAmdgpuGemCreate) != 32) @compileError("DrmAmdgpuGemCreate must be 32 bytes");
+    if (@sizeOf(DrmAmdgpuGemWaitIdle) != 16) @compileError("DrmAmdgpuGemWaitIdle must be 16 bytes");
+    if (@sizeOf(DrmGemClose) != 8) @compileError("DrmGemClose must be 8 bytes");
+}
+
+fn drainVmInitSdma(drm_fd: i32) void {
+    var gc = DrmAmdgpuGemCreate{
+        .in = .{
+            .bo_size = 4096,
+            .alignment = 4096,
+            .domains = AMDGPU_GEM_DOMAIN_VRAM,
+            .domain_flags = AMDGPU_GEM_CREATE_VRAM_CLEARED,
+        },
+    };
+    if (kfdIoctl(drm_fd, DRM_IOCTL_AMDGPU_GEM_CREATE, &gc)) |_| {
+        const handle = gc.out.handle;
+        var wi = DrmAmdgpuGemWaitIdle{
+            .handle = handle,
+            .flags = 0,
+            .timeout = 5_000_000_000,
+        };
+        kfdIoctl(drm_fd, DRM_IOCTL_AMDGPU_GEM_WAIT_IDLE, &wi) catch {};
+        var cl = DrmGemClose{ .handle = handle };
+        kfdIoctl(drm_fd, DRM_IOCTL_GEM_CLOSE, &cl) catch {};
+    } else |_| {}
+
+    // Drain any in-flight VM root/PD SDMA clear jobs across Navi21 SDMA rings
+    // before AMDKFD_IOC_ACQUIRE_VM switches the VM to CPU updates and maps CWSR TBA.
+    const req = linux.timespec{ .sec = 0, .nsec = 5_000_000 };
+    _ = linux.nanosleep(&req, null);
 }
 
 fn kfdIoctl(fd: i32, req: u32, arg: anytype) hal.Error!void {
@@ -288,6 +378,7 @@ const DeviceCtx = struct {
     drm_fd: i32,
     ap: KfdProcessDeviceApertures,
     hdp_buf: ?hal.GpuBuf = null,
+    trap_buf: ?hal.GpuBuf = null,
     sig_pool_buf: hal.GpuBuf,
     sig_next: usize = 0,
 };
@@ -401,6 +492,7 @@ pub const KfdAql = struct {
             const drm_rc = linux.open(drm_path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
             if (linux.errno(drm_rc) != .SUCCESS) return error.OpenFailed;
             const drm_fd: i32 = @intCast(drm_rc);
+            drainVmInitSdma(drm_fd);
 
             var acq = KfdAcquireVmArgs{ .drm_fd = @intCast(drm_fd), .gpu_id = topo.gpu_id };
             try kfdIoctl(self.kfd_fd, IOC_ACQUIRE_VM, &acq);
@@ -458,6 +550,7 @@ pub const KfdAql = struct {
                 .drm_fd = drm_fd,
                 .ap = ap,
                 .hdp_buf = null,
+                .trap_buf = null,
                 .sig_pool_buf = undefined,
             };
             self.num_devs = @intCast(i + 1);
@@ -504,6 +597,24 @@ pub const KfdAql = struct {
 
             self.devs[i].sig_pool_buf = try self.allocMemInternal(@intCast(i), 4096, .host_pinned);
 
+            var sb_args = KfdSetScratchBackingVaArgs{
+                .va_addr = ap.scratch_base,
+                .gpu_id = topo.gpu_id,
+            };
+            kfdIoctl(self.kfd_fd, IOC_SET_SCRATCH_BACKING_VA, &sb_args) catch {};
+
+            const trap_buf = try self.allocMemInternal(@intCast(i), 4096, .host_pinned);
+            const trap_words: [*]u32 = @ptrCast(@alignCast(trap_buf.host_ptr.?));
+            trap_words[0] = 0xbf81_0000; // s_endpgm (RDNA2 2nd-level trap handler fallback)
+            asm volatile ("mfence" ::: .{ .memory = true });
+            self.devs[i].trap_buf = trap_buf;
+            var th_args = KfdSetTrapHandlerArgs{
+                .tba_addr = trap_buf.va,
+                .tma_addr = trap_buf.va + 2048,
+                .gpu_id = topo.gpu_id,
+            };
+            try kfdIoctl(self.kfd_fd, IOC_SET_TRAP_HANDLER, &th_args);
+
             info.gpus[i] = .{
                 .dev_idx = @intCast(i),
                 .gpu_id = topo.gpu_id,
@@ -531,6 +642,7 @@ pub const KfdAql = struct {
         self.modules.deinit(self.allocator);
         for (self.devs[0..self.num_devs]) |d| {
             self.freeMemInternal(d.sig_pool_buf);
+            if (d.trap_buf) |tb| self.freeMemInternal(tb);
             if (d.hdp_buf) |hb| self.freeMemInternal(hb);
             _ = linux.close(d.drm_fd);
         }
@@ -597,8 +709,11 @@ pub const KfdAql = struct {
             _ = linux.munmap(@ptrFromInt(va), aligned);
             return error.MmapFailed;
         }
-        // Fault first page before IOC_SVM prefetch so svm_range_prefetch sees a live VMA page.
-        @as(*volatile u8, @ptrFromInt(p_rc)).* = 0;
+        // Fault all CWSR pages before IOC_SVM prefetch so svm_range_prefetch maps the full save area.
+        var p_off: usize = 0;
+        while (p_off < aligned) : (p_off += 4096) {
+            @as(*volatile u8, @ptrFromInt(p_rc + p_off)).* = 0;
+        }
 
         // PREFETCH_LOC = gpu_id wakes Navi21 from S: 0Mhz * GFXOFF prior to CREATE_QUEUE.
         var svm = KfdSvmArgs6{

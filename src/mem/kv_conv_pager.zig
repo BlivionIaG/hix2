@@ -113,6 +113,7 @@ pub const KvConvPager = struct {
     free_stacks: [NUM_VISITS][]u32,
     free_counts: [NUM_VISITS]usize,
     host_tables: [NUM_VISITS][]u32,
+    ref_counts: [NUM_VISITS][]u32,
 
     pub fn maxLogicalBlocksForVisit(self: *const KvConvPager, visit_idx: usize) usize {
         return if (VISIT_TABLE[visit_idx].is_sliding) self.max_swa_blocks_per_seq else self.max_full_blocks_per_seq;
@@ -153,6 +154,7 @@ pub const KvConvPager = struct {
             .free_stacks = undefined,
             .free_counts = undefined,
             .host_tables = undefined,
+            .ref_counts = undefined,
         };
 
         var inited_visits: usize = 0;
@@ -160,6 +162,7 @@ pub const KvConvPager = struct {
             for (0..inited_visits) |v| {
                 allocator.free(self.free_stacks[v]);
                 allocator.free(self.host_tables[v]);
+                allocator.free(self.ref_counts[v]);
             }
         }
 
@@ -168,12 +171,16 @@ pub const KvConvPager = struct {
             const n_phys = if (VISIT_TABLE[v].is_sliding) @min(blocks_per_visit, num_seqs * max_swa) else blocks_per_visit;
             self.free_counts[v] = n_phys;
             self.free_stacks[v] = try allocator.alloc(u32, n_phys);
+            errdefer allocator.free(self.free_stacks[v]);
             for (0..n_phys) |b| {
                 // Pop from tail so physical block 0 is allocated first.
                 self.free_stacks[v][b] = @intCast(n_phys - 1 - b);
             }
             self.host_tables[v] = try allocator.alloc(u32, num_seqs * max_l);
+            errdefer allocator.free(self.host_tables[v]);
             @memset(self.host_tables[v], TAP_NONE);
+            self.ref_counts[v] = try allocator.alloc(u32, n_phys);
+            @memset(self.ref_counts[v], 0);
 
             if (arena) |ar| {
                 self.kv_pool_slices[v] = try ar.alloc(n_phys * blk_bytes, 128);
@@ -208,6 +215,7 @@ pub const KvConvPager = struct {
         for (0..NUM_VISITS) |v| {
             self.allocator.free(self.free_stacks[v]);
             self.allocator.free(self.host_tables[v]);
+            self.allocator.free(self.ref_counts[v]);
         }
     }
 
@@ -233,8 +241,40 @@ pub const KvConvPager = struct {
             const phys = self.free_stacks[visit_idx][fc - 1];
             self.free_counts[visit_idx] = fc - 1;
             self.host_tables[visit_idx][tbl_idx] = phys;
+            self.ref_counts[visit_idx][phys] = 1;
         }
         return self.host_tables[visit_idx][tbl_idx];
+    }
+
+    /// Share [0..prefix_tokens) full-attention KV blocks from `src_seq` to `dst_seq`
+    /// with reference counting so freeing individual sequences retains shared prefix blocks.
+    pub fn sharePrefixBlocks(self: *KvConvPager, src_seq: usize, dst_seq: usize, prefix_tokens: usize) !void {
+        if (src_seq >= self.num_seqs or dst_seq >= self.num_seqs or src_seq == dst_seq) return error.InvalidArgs;
+        const n_blks: usize = prefix_tokens / BLOCK_SIZE;
+        if (n_blks == 0) return;
+        for (0..NUM_VISITS) |v| {
+            if (VISIT_TABLE[v].is_sliding) continue;
+            const max_l = self.maxLogicalBlocksForVisit(v);
+            if (n_blks > max_l) return error.OutOfMemory;
+            const src_row = self.host_tables[v][src_seq * max_l ..][0..max_l];
+            const dst_row = self.host_tables[v][dst_seq * max_l ..][0..max_l];
+            for (0..n_blks) |lb| {
+                const phys = src_row[lb];
+                if (phys == TAP_NONE) return error.InvalidArgs;
+                const cur = dst_row[lb];
+                if (cur == phys) continue;
+                if (cur != TAP_NONE) {
+                    if (self.ref_counts[v][cur] > 0) self.ref_counts[v][cur] -= 1;
+                    if (self.ref_counts[v][cur] == 0) {
+                        const fc = self.free_counts[v];
+                        self.free_stacks[v][fc] = cur;
+                        self.free_counts[v] = fc + 1;
+                    }
+                }
+                dst_row[lb] = phys;
+                self.ref_counts[v][phys] += 1;
+            }
+        }
     }
 
     pub fn ensureRangeAllVisits(self: *KvConvPager, seq_idx: usize, start_pos: usize, count: usize) !void {
@@ -258,9 +298,15 @@ pub const KvConvPager = struct {
             const row = self.host_tables[v][seq_idx * max_l ..][0..max_l];
             for (row) |*entry| {
                 if (entry.* != TAP_NONE) {
-                    const fc = self.free_counts[v];
-                    self.free_stacks[v][fc] = entry.*;
-                    self.free_counts[v] = fc + 1;
+                    const phys = entry.*;
+                    if (self.ref_counts[v][phys] > 0) {
+                        self.ref_counts[v][phys] -= 1;
+                    }
+                    if (self.ref_counts[v][phys] == 0) {
+                        const fc = self.free_counts[v];
+                        self.free_stacks[v][fc] = phys;
+                        self.free_counts[v] = fc + 1;
+                    }
                     entry.* = TAP_NONE;
                 }
             }
@@ -366,4 +412,44 @@ test "KvConvPager 128K (131072) and 1M (1048576) long-context scaling invariants
     try std.testing.expectEqual(@as(usize, 64), p1m.freeBlocksRemaining(0));
     try std.testing.expectEqual(@as(usize, 65_536), p1m.freeBlocksRemaining(5));
     try std.testing.expectEqual(@as(u32, 0), try p1m.ensureSlot(0, 5, 1_048_575));
+}
+
+test "kv_conv_pager shared prefix refcounts" {
+    const prefix_len: usize = 131_072; // 128K -> 8192 blocks
+    const tail_tokens: usize = 32; // +2 private blocks per seq
+    const blocks_per_visit: usize = 8192 + 4 * 4;
+    var pager = try KvConvPager.init(std.testing.allocator, null, null, .int8_per32, 4, blocks_per_visit, prefix_len + tail_tokens);
+    defer pager.deinit();
+
+    // Seq 0 allocates the 128K prefix across all full-attention visits, then shares it with seqs 1..3.
+    var pos: usize = 0;
+    while (pos < prefix_len) : (pos += BLOCK_SIZE) {
+        for (0..NUM_VISITS) |v| {
+            if (!VISIT_TABLE[v].is_sliding) {
+                _ = try pager.ensureSlot(0, v, pos);
+            }
+        }
+    }
+    try pager.sharePrefixBlocks(0, 1, prefix_len);
+    try pager.sharePrefixBlocks(0, 2, prefix_len);
+    try pager.sharePrefixBlocks(0, 3, prefix_len);
+
+    // Each sequence allocates a private tail past the shared prefix.
+    for (0..4) |s| {
+        for (0..tail_tokens) |t| {
+            _ = try pager.ensureSlot(s, 5, prefix_len + t);
+        }
+    }
+    // 8192 shared + 4 * 2 private = 8200 blocks used.
+    try std.testing.expectEqual(@as(usize, blocks_per_visit - 8200), pager.freeBlocksRemaining(5));
+
+    // Freeing seqs 1..3 returns their 2*3=6 private blocks while keeping all 8192 shared blocks intact.
+    pager.freeSequence(1);
+    pager.freeSequence(2);
+    pager.freeSequence(3);
+    try std.testing.expectEqual(@as(usize, blocks_per_visit - 8194), pager.freeBlocksRemaining(5));
+
+    // Freeing seq 0 drops shared refcounts to 0 and restores the full pool.
+    pager.freeSequence(0);
+    try std.testing.expectEqual(@as(usize, blocks_per_visit), pager.freeBlocksRemaining(5));
 }

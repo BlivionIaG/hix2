@@ -164,18 +164,25 @@ Dynamic split-KV scaling (`sk_shift=4..14`, `num_splits <= 65` up to `1,048,576`
 - **`128K` 48-Visit Parity & Deterministic Replay (`ctx=131,072`, 4 steps):** `0 differing bytes` across `fp16`, `w8a16_fp16kv` (`cos_sim=0.999568`), `int8_per32` (`cos_sim=0.999765`), and `w8a16_i8kv` (`cos_sim=0.999210`).
 - **Multi-Context Decode ITL (`c=1`):** `w8a16_i8kv` `102.16 tok/s` (`1K`) -> `101.05` (`2K`) -> `87.63` (`16K`) -> `76.39` (`32K`) -> **`48.22 tok/s` (`20.74 ms`, `128K`)**; `w8a16_fp16kv` `101.38 tok/s` (`1K`) -> **`45.18 tok/s` (`22.13 ms`, `128K`)**. Full baseline & PR gate table in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Infinity Cache L3 FlashAttention, Batched Decode & `175W` Qualification
+## Infinity Cache L3 FlashAttention, Batched Decode, CWSR Fix & `175W` Qualification
 
-Verified on `par1-cs25` (`175W` V620 power cap, `54/54` ISA audits `wave=32 scratch=0B`, `10/10` host tests, `zero_rocm_maps=true`, `kfd_evicted_ms_delta=0 ms`):
+Verified on `par1-cs25` (`175W` V620 power cap, `58/58` ISA audits `wave=32 scratch=0B`, `11/11` host tests, `zero_rocm_maps=true`, `kfd_evicted_ms_delta=0 ms`, `DMESG_CLEAN`):
 
+- **Zero-ROCm KFD CWSR Trap-Handler + CVE-2026-99981 SDMA-Drain Fix (`kfd_aql.zig`):** Drains VM page-table init SDMA work before `IOC_ACQUIRE_VM`, registers `IOC_SET_SCRATCH_BACKING_VA` and `IOC_SET_TRAP_HANDLER` (`s_endpgm`), and pre-faults the full 24 MiB CWSR buffer. Passed overlapping 2-process CWSR preemption stress on `175W` `--gpu 4` (`rc=0/0`, `kfd_evicted_ms_delta=0 ms`, `DMESG_CLEAN`).
 - **Infinity Cache (128 MiB L3) Split-KV Prefill FlashAttention (`--bench-attn`, `gpu=2`):** `kTileThreads=128` (`RPT=6`, `hix2_prefill_attn_l3_split_fp16` `vgpr=234/256`, `hix2_prefill_attn_l3_combine` `vgpr=34/48`, `v_exp_f32` HW `exp2`, scalar `bva[4]` paging, nontemporal partial O/m/l stores). Parity vs `S=1`: all `<= 5.0e-4` **PASS**.
   - `fp16 M=512`: `L=16K` `S=4: 4.204 ms` (**`24.14 TF`**, `1.09×`); `L=32K` `S=8: 9.967 ms` (**`20.52 TF`**, `1.11×`); `L=128K` `S=8: 39.300 ms` (**`20.94 TF`**, `1.16×` over `S=1`).
   - `int8_per32 M=512`: `L=16K` `S=4: 4.744 ms` (**`21.39 TF`**, `1.03×`); `L=128K` `S=8: 43.219 ms` (**`19.04 TF`**, `1.12×`).
-- **48-Visit Chunked Prefill at `175W` (`--phase3`, `chunk=512`, `fp16`, `gpu=0 --allow-gpu0`):** `L=1,024`: `553.85 ms` (**`1,848.9 tok/s`**); `L=16,384` (`S=4`): `9,848.44 ms` (**`1,663.6 tok/s`**); `L=32,768` (`S=8`): `21,254.89 ms` (**`1,541.7 tok/s`**). *(Full-model `L=131,072` `175W` re-run is deferred pending the `kfd_aql.zig` CWSR trap-handler fix so external preemption cannot fault `SQC (inst)`.)*
-- **Multi-Sequence Batched Decode (`--concurrency`, `gpu=0 --allow-gpu0`, `175W`):**
+- **48-Visit Chunked Prefill at `175W` (`--phase3`, `fp16`):**
+  - `gpu=0`, `chunk=512`: `L=1,024`: `553.85 ms` (`1,848.9 tok/s`); `L=16,384` (`S=4`): `9,848.44 ms` (`1,663.6 tok/s`); `L=32,768` (`S=8`): `21,254.89 ms` (`1,541.7 tok/s`).
+  - `gpu=4` (post-CWSR fix): `chunk=512` `L=1,024`: `530.02 ms` (`1,932.0 tok/s`), `L=16,384`: `9,445.51 ms` (`1,734.6 tok/s`), **`L=131,072` (`128K`): `114,766.70 ms` (`1,142.1 tok/s`)**; `chunk=1024` `L=1,024`: `494.36 ms` (**`2,071.4 tok/s`**), `L=16,384`: `8,845.79 ms` (**`1,852.2 tok/s`**), **`L=131,072` (`128K`): `109,835.16 ms` (`1,193.4 tok/s`)**, `DMESG_CLEAN`.
+- **Multi-Query Infinity Cache L3 Split-KV Decode Attention (`--bench-decode-l3`, `gpu=4`, `175W`):** Ref-counted prefix-sharing pager (`KvConvPager.sharePrefixBlocks`) + cooperative 3-wave CTAs (`hix2_decode_l3_mq{4,8}_{fp16,i8}`, `scratch=0B`, zero `flat_load_`) loading each 16-token KV block once into LDS across shared-prefix concurrent streams (`c=4..8`) and DSpark verification drafts (`K=2..4`).
+  - Parity (`fp16` & `int8_per32`): Gate A (`shared_pure` `c=4, 8`, `shared_mix32` `c=8`) and Gate B (`dspark` `K=2..4`) at `16K/128K` all pass **`rel_l2 <= 7.298e-6`**; 48-visit E2E **`parity=exact`**.
+  - Isolated `128K` speedups: `fp16` `shared_pure` `c=4` **`2.25×`**, `c=8` **`2.35×`**, `dspark` `K=2` **`2.01×`** (`218.4 GB/s`), `K=4` **`2.36×`**; `int8_per32` `shared_pure` `c=4` **`2.15×`**, `c=8` **`1.70×`**, `dspark` `K=4` **`1.77×`**.
+  - 48-visit E2E `128K` shared-prefix (`w8a16_fp16kv` / `w8a16_i8kv`): `c=4` `49.07 tok/s` (**`1.52×`**) / `42.13 tok/s` (**`1.34×`**); `c=8` **`64.73 tok/s` (`1.58×`)** / `52.97 tok/s` (**`1.32×`**).
+- **Multi-Sequence Batched Decode (`--concurrency`, `175W`):**
   - Parity: `batched_solo_vs_c4` / `c8` **`0` differing tokens & `0` differing logit bytes** (`fp16`, `w8a16_fp16kv`, `w8a16_i8kv`); `batched_vs_megakernel` (`pos=1024`, 4 steps) **`4/4` exact token match** (`min_cos=0.999989 / 0.999936 / 0.999908`).
-  - `w8a16_fp16kv` scaling (`ctx=2,048`): `c=1 mega=97.23`, `c=2=43.72`, `c=4=76.27`, **`c=8=115.26 agg tok/s`** (`14.41/seq`); `ctx=16,384`: **`c=8=96.03 agg tok/s`**.
-  - Standalone `--phase2` at `175W` (`ctx=2,048`): `w8a16_fp16kv` **`98.48 tok/s`**, `w8a16_i8kv` **`97.52 tok/s`**, `fp16` `69.11 tok/s`, `int8_per32` `69.23 tok/s`.
+  - `w8a16_fp16kv` / `w8a16_i8kv` scaling (`gpu=4`, `ctx=2,048`): `c=1 mega=99.82 / 100.35`, `c=8=119.96 / 120.09 agg tok/s`; `ctx=16,384`: `c=8=99.43 / 98.28 agg tok/s` (`DMESG_CLEAN`).
+  - Standalone `--phase2` at `175W` (`gpu=4`, `ctx=2,048`): `w8a16_fp16kv` **`101.24 tok/s`**, `w8a16_i8kv` **`100.41 tok/s`**, `fp16` `70.54 tok/s`, `int8_per32` `70.73 tok/s`.
 
 ## Build & Run
 
@@ -197,7 +204,10 @@ python3 tools/pr_receipt.py --mode check --gpu 3 --prefill-len 32768,131072
 ./zig-out/bin/hix2-smoke --backend kfd --gpu 2 --bench-attn
 
 # Multi-sequence batched decode parity (`solo == c4/c8`, `batched_vs_megakernel`) & concurrency sweep (`c=1..8`)
-./zig-out/bin/hix2-smoke --backend kfd --gpu 2 --iters 10 --concurrency
+./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --iters 10 --concurrency
+
+# Multi-query Infinity Cache L3 Split-KV decode attention (shared-prefix c=4..8 & DSpark K=2..4, 16K..128K)
+./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --bench-decode-l3
 
 # Phase 2 + Long-Context (128K) Parity, Deterministic Repeat & Decode Sweep
 ./zig-out/bin/hix2-smoke --backend kfd --gpu 3 --iters 10 --phase2 --contract

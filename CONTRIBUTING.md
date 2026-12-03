@@ -39,7 +39,7 @@ zig build -Doptimize=ReleaseFast
 ldd zig-out/bin/hix2-smoke   # no libamdhip64 / libhsa-runtime64 / librocblas / librccl
 ```
 
-All host tests (`elf_hsaco`, `safetensors`, `hi2_repack`, `arena`, `kv_conv_pager` 128K/1M invariants, `computeSplitKv` `1K..1M`) and all `54/54` ISA audits (`wave=32`, `scratch=0B`, zero `flat_load_` on prefill attention & L3 combine) must pass.
+All `11/11` host tests (`elf_hsaco`, `safetensors`, `hi2_repack`, `arena`, `kv_conv_pager` 128K/1M invariants & shared-prefix refcounts, `computeSplitKv` `1K..1M`, batched decode ABI sizes) and all `58/58` ISA audits (`wave=32`, `scratch=0B`, zero `flat_load_` on prefill attention, L3 combine, and L3 multi-query decode kernels) must pass.
 
 ### 2. Token-Exact Deterministic Gate (when numerics are expected unchanged)
 
@@ -124,16 +124,16 @@ Measured directly on `par1-cs25` (`--backend kfd --gpu 3`, `hix2_decode_megakern
 
 *Note:* On standalone `--phase2` (`ctx=2048` 4 GiB arena), `gpu=3` reached `w8a16_fp16kv` `9.75 ms/tok` (`102.60 tok/s`) and `w8a16_i8kv` `9.83 ms/tok` (`101.70 tok/s`); re-verified cleanly at **`175W`** on `--gpu 0 --allow-gpu0` (`kfd_evicted_ms_delta=0 ms`, `54/54` ISA audits): `w8a16_fp16kv` **`98.48 tok/s`** (`10.15 ms/tok`, `9.19×`), `w8a16_i8kv` **`97.52 tok/s`** (`10.25 ms/tok`, `9.10×`), `fp16` `69.11 tok/s` (`14.47 ms/tok`), `int8_per32` `69.23 tok/s` (`14.44 ms/tok`). Inside `--contract` (`8.66 GiB` 128K arena) after extended sweeps, `ctx=2048` measures `9.90–9.96 ms/tok` (`100.4–101.1 tok/s`).
 
-#### 2. Chunked 48-Visit Prefill Baseline (`c=1`, `chunk=512`, `fp16`, `175W` V620 `--gpu 0`, `kfd_evicted_ms_delta=0 ms`)
+#### 2. Chunked 48-Visit Prefill Baseline (`c=1`, `chunk=512` & `chunk=1024`, `fp16`, `175W` V620, `kfd_evicted_ms_delta=0 ms`)
 
-Measured with Infinity Cache L3 Split-KV FlashAttention active (`kTileThreads=128`, `S=4` for `t1 <= 256` / `L=16K`, `S=8` for `t1 > 256` / `L >= 32K`):
+Measured with Infinity Cache L3 Split-KV FlashAttention active (`kTileThreads=128`, `S=4` for `t1 <= 256` / `L=16K`, `S=8` for `t1 > 256` / `L >= 32K`) and the `kfd_aql.zig` CWSR trap-handler + CVE-2026-99981 SDMA-drain fix active (verified clean under overlapping 2-process CWSR preemption stress on `gpu=4`, `DMESG_CLEAN`):
 
-| Prompt Length | `min` (ms) | `max tok/s` | `p50` (ms) | **`p50 tok/s`** | Parity / Floor Notes |
-|---|---:|---:|---:|---:|---|
-| **`L=1,024`** | `553.62 ms` | `1,849.6 tok/s` | `553.85 ms` | **`1,848.9 tok/s`** | `175W` clean (`S=1`); passes `>= 1,500 tok/s` floor (`250W` `gpu=3` prior: `2,231.9 tok/s`) |
-| **`L=16,384`** (`S=4` L3 split) | `9,816.59 ms` | `1,669.0 tok/s` | `9,848.44 ms` | **`1,663.6 tok/s`** | `175W` clean; passes `>= 1,500 tok/s` floor (`250W` `gpu=3` prior: `1,965.2 tok/s`) |
-| **`L=32,768`** (`S=8` L3 split) | `21,224.02 ms` | `1,543.9 tok/s` | `21,254.89 ms` | **`1,541.7 tok/s`** | `175W` clean; stays above `1,500 tok/s` at 32K |
-| **`L=131,072`** (`S=8` L3 split) | *Deferred* | *Deferred* | *Deferred* | *Deferred* | Deferred pending `kfd_aql.zig` CWSR trap-handler fix (isolated `--bench-attn` verified at `20.94 TF` / `1.16×` @ `175W`) |
+| Prompt Length | `gpu=0 chunk=512` (`p50`) | `gpu=4 chunk=512` (`p50`) | `gpu=4 chunk=1024` (`p50`) | Parity / Floor Notes |
+|---|---:|---:|---:|---|
+| **`L=1,024`** | `553.85 ms` (`1,848.9 tok/s`) | `530.02 ms` (**`1,932.0 tok/s`**) | `494.36 ms` (**`2,071.4 tok/s`**) | `175W` clean (`S=1`); passes `>= 1,500 tok/s` floor (`250W` `gpu=3` prior: `2,231.9 tok/s`) |
+| **`L=16,384`** (`S=4` L3 split) | `9,848.44 ms` (`1,663.6 tok/s`) | `9,445.51 ms` (**`1,734.6 tok/s`**) | `8,845.79 ms` (**`1,852.2 tok/s`**) | `175W` clean; passes `>= 1,500 tok/s` floor (`250W` `gpu=3` prior: `1,965.2 tok/s`) |
+| **`L=32,768`** (`S=8` L3 split) | `21,254.89 ms` (**`1,541.7 tok/s`**) | — | — | `175W` clean; stays above `1,500 tok/s` at 32K |
+| **`L=131,072`** (`S=8` L3 split) | — | `114,766.70 ms` (**`1,142.1 tok/s`**) | `109,835.16 ms` (**`1,193.4 tok/s`**) | `175W` `gpu=4` clean (`DMESG_CLEAN`, `kfd_evicted_ms_delta=0 ms`) after CWSR fix |
 
 #### 3. Standalone Long-Context (`128K` = `131,072`) Split-KV Needle Parity (`pos=131,072`, `64 × 2048` splits, needle @ `65,536`)
 
@@ -166,3 +166,18 @@ Measured with Infinity Cache L3 Split-KV FlashAttention active (`kTileThreads=12
 | **`w8a16_i8kv`** | `ctx=16,384` | `84.23 tok/s` (`11.87 ms`) | `20.89 tok/s` | `39.04 tok/s` (`19.52`) | `64.97 tok/s` (`16.24`) | **`95.09 tok/s`** (`11.89`) |
 | **`fp16`** | `ctx=2,048` | `69.49 tok/s` (`14.39 ms`) | `21.16 tok/s` | `39.99 tok/s` (`20.00`) | `70.78 tok/s` (`17.70`) | **`112.14 tok/s`** (`14.02`) |
 | **`fp16`** | `ctx=16,384` | `62.45 tok/s` (`16.01 ms`) | `19.28 tok/s` | `36.20 tok/s` (`18.10`) | `61.53 tok/s` (`15.38`) | **`93.83 tok/s`** (`11.73`) |
+
+#### 6. Multi-Query Infinity Cache L3 Split-KV Decode Attention (`--bench-decode-l3`, `175W` V620 `--gpu 4`, `kfd_evicted_ms_delta=0 ms`)
+
+- **Pager & Kernels:** Ref-counted shared full-attention prefix blocks (`KvConvPager.sharePrefixBlocks` + ref-counted `freeSequence`) paired with `hix2_decode_l3_mq4_fp16` (`vgpr=65/96`, `lds=8608B`), `hix2_decode_l3_mq4_i8` (`vgpr=72/96`, `lds=5024B`), `hix2_decode_l3_mq8_fp16` (`vgpr=96/128`, `lds=9024B`), and `hix2_decode_l3_mq8_i8` (`vgpr=106/128`, `lds=5440B`) — all `wave=32`, `scratch=0B`, zero `flat_load_`, `v_exp_f32` + nontemporal split-accumulator stores.
+- **Parity Gates A & B (vs `hix2_batched_rel_attn_split`):** `shared_pure` (`c=4, 8`), `shared_mix32` (`c=8`), and `dspark` (`K=2, 3, 4`) across `fp16` and `int8_per32` at `16K` and `128K` all pass with **`rel_l2 <= 7.298e-6`** (`max_abs <= 2.441e-4`), and all 48-visit end-to-end runs achieve **`parity=exact`**.
+
+| Workload / Mode | `L=16,384` `base -> l3` (`speedup`) | `L=32,768` `base -> l3` (`speedup`) | **`L=131,072` (`128K`)** `base -> l3` (`speedup`, `kv_eff_bw`) |
+|---|---|---|---|
+| **Isolated `fp16` Shared-Prefix `c=4`** | `0.811 -> 0.559 ms` (**`1.45×`**) | `1.804 -> 1.120 ms` (**`1.61×`**) | `8.546 -> 3.791 ms` (**`2.25×`**, `141.6 GB/s`) |
+| **Isolated `fp16` Shared-Prefix `c=8`** | `1.450 -> 1.021 ms` (**`1.42×`**) | `3.630 -> 2.014 ms` (**`1.80×`**) | `16.510 -> 7.025 ms` (**`2.35×`**, `76.4 GB/s`) |
+| **Isolated `fp16` DSpark `K=2` / `K=4`** | `1.42×` (`K=2`) / `1.40×` (`K=4`) | `1.50×` (`K=2`) / `1.51×` (`K=4`) | `2.01×` (`2.458 ms`, `218.4 GB/s`) / **`2.36×`** (`4.062 ms`, `132.2 GB/s`) |
+| **Isolated `int8_per32` Shared-Prefix `c=4` / `c=8`** | `1.55×` / `1.14×` (`mix32: 1.22×`) | `1.68×` / `1.42×` | `2.15×` (`4.222 ms`) / `1.70×` (`10.299 ms`) |
+| **Isolated `int8_per32` DSpark `K=2` / `K=4`** | `1.22×` / `1.18×` (`K=3: 1.17×`) | `1.28×` / `1.28×` | `1.58×` (`3.379 ms`) / `1.77×` (`5.706 ms`) |
+| **48-Visit E2E `w8a16_fp16kv` (`c=4` / `c=8`)** | `1.05×` (`72.41`) / `1.03×` (`106.27`) | — | `81.51 ms` (`49.07 tok/s`, **`1.52×`**) / `123.59 ms` (**`64.73 tok/s`**, **`1.58×`**) |
+| **48-Visit E2E `w8a16_i8kv` (`c=4` / `c=8`)** | `1.01×` (`69.88`) / `1.00×` (`101.86`) | — | `94.93 ms` (`42.13 tok/s`, **`1.34×`**) / `151.03 ms` (`52.97 tok/s`, **`1.32×`**) |

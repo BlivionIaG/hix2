@@ -1581,6 +1581,11 @@ pub const MegaModel = struct {
         try self.pager.ensureRangeAllVisits(seq_idx, start_pos, count);
         try self.pager.syncTablesToDevice(self.device, &self.arena);
     }
+
+    pub fn sharePrefixBlocksForSeqs(self: *MegaModel, src_seq: usize, dst_seq: usize, prefix_tokens: usize) !void {
+        try self.pager.sharePrefixBlocks(src_seq, dst_seq, prefix_tokens);
+        try self.pager.syncTablesToDevice(self.device, &self.arena);
+    }
 };
 
 const CpuState = struct {

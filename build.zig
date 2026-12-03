@@ -238,6 +238,10 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_batched_hi2_moe", .max_vgprs = "128", .require_insns = &.{ "v_perm_b32", "v_dot2c_f32_f16|v_dot2_f32_f16" } },
         .{ .name = "hix2_batched_moe_accum_sconv_res", .max_vgprs = "48" },
         .{ .name = "hix2_batched_softcap_argmax", .max_vgprs = "32" },
+        .{ .name = "hix2_decode_l3_mq4_fp16", .max_vgprs = "96", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"}, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_decode_l3_mq4_i8", .max_vgprs = "96", .require_insns = &.{"v_dot4c_i32_i8|v_dot4_i32_i8"}, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_decode_l3_mq8_fp16", .max_vgprs = "128", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"}, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_decode_l3_mq8_i8", .max_vgprs = "128", .require_insns = &.{"v_dot4c_i32_i8|v_dot4_i32_i8"}, .forbid_insns = &.{"flat_load_"} },
     });
 
     // -----------------------------------------------------------------------
