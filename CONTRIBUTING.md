@@ -181,3 +181,17 @@ Measured with Infinity Cache L3 Split-KV FlashAttention active (`kTileThreads=12
 | **Isolated `int8_per32` DSpark `K=2` / `K=4`** | `1.22×` / `1.18×` (`K=3: 1.17×`) | `1.28×` / `1.28×` | `1.58×` (`3.379 ms`) / `1.77×` (`5.706 ms`) |
 | **48-Visit E2E `w8a16_fp16kv` (`c=4` / `c=8`)** | `1.05×` (`72.41`) / `1.03×` (`106.27`) | — | `81.51 ms` (`49.07 tok/s`, **`1.52×`**) / `123.59 ms` (**`64.73 tok/s`**, **`1.58×`**) |
 | **48-Visit E2E `w8a16_i8kv` (`c=4` / `c=8`)** | `1.01×` (`69.88`) / `1.00×` (`101.86`) | — | `94.93 ms` (`42.13 tok/s`, **`1.34×`**) / `151.03 ms` (`52.97 tok/s`, **`1.32×`**) |
+
+#### 7. Zero-ROCm Inkling-2-Mini DSpark / MTP Speculative Engine (`--dspark --draft-vocab`, `175W` V620 `--gpu 4`, `kfd_evicted_ms_delta=0 ms`)
+
+- **Build & ISA Audit:** `11` Wave32 HIP kernels in `kernels/hip/inkling2_dspark.hip` (`69/69` ISA audits `wave=32 scratch=0B`, zero `flat_load_`; `hix2_dspark_linear`: `vgpr=26/96` `9w/simd` via `global_load_* slc` + `v_dot2`; `hix2_dspark_attn_split`: `vgpr=112/128` `2w/simd`, `lds=8192B`), `16/16` host tests, `zero_rocm_maps=true`, `DMESG_CLEAN`.
+- **Gate 1 — CPU FP64 Parity (`K=7`):** Full vocab (`V=4096`): `bb_rel_l2=1.234e-3`, `logits_rel_l2=2.164e-3`, `tok_match=7/7`. Hot vocab (`V=1024`): `logits_rel_l2=2.165e-3`, `tok_match=7/7`.
+- **Gate 2 — Lossless Closed-Loop Parity (`48v target + DSpark K=4`):** Exact Leviathan/Chen greedy & stochastic verification with target conv/KV rollback — **`16/16 exact tokens (0 divergence)`**.
+- **Gate 3 — Inkling-2-Mini Shape Draft Latency (`H=2304`, `inter=9216`, `3` layers, `175.0 W` `--gpu 4`):**
+
+| Draft Vocab | Context | `K=2` `p50` (`backbone` / `head`) | `K=4` `p50` (`backbone` / `head`) | `K=7` `p50` (`backbone` / `head`) |
+|---|---|---|---|---|
+| **`npy_32768`** (`inkling2-mini-draft-vocab-32768.npy`) | `ctx=2,048` | **`2.762 ms`** (`2.101` / `0.633`) | **`2.926 ms`** (`2.103` / `0.798`) | **`3.172 ms`** (`2.095` / `1.051`) |
+| **`npy_32768`** (`inkling2-mini-draft-vocab-32768.npy`) | `ctx=16,384` | **`3.298 ms`** (`2.641` / `0.629`) | — | **`3.737 ms`** (`2.651` / `1.053`) |
+| **`npy_32768`** (`inkling2-mini-draft-vocab-32768.npy`) | `ctx=131,072` (`128K`) | **`8.603 ms`** (`7.953` / `0.628`) | — | **`9.039 ms`** (`7.976` / `1.041`) |
+| **`full_200058`** (unmapped full vocab) | `ctx=2,048` | `5.157 ms` (`2.105` / `3.026`) | — | `6.740 ms` (`2.097` / `4.615`) |

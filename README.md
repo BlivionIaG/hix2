@@ -13,7 +13,7 @@ Bare-metal, zero-framework LLM/VLM inference engine for AMD RDNA2 (`gfx1030`, Ra
 
 ## Design Summary
 
-- **Zero-ROCm Target Runtime:** Single-process **Zig 0.17.1** host (`.dependencies = .{}`, zero third-party Zig dependencies) talking directly to `/dev/kfd` AQL usermode queues + 64-bit PCIe doorbell MMIO (`KfdAql`), plus an optional thin `dlopen("libamdhip64.so")` parity backend (`HipThin`) executing identical `.hsaco` binaries.
+- **Zero-ROCm Target Runtime:** Single-process **Zig 0.17.1** host (`.dependencies = .{}`, zero third-party Zig dependencies) talking directly to `/dev/kfd` AQL usermode queues + 64-bit PCIe doorbell MMIO (`KfdAql`), plus an optional thin `dlopen("libamdhip64.so")` diagnostic backend (`HipThin`) kept **only for profiler (`rocprof`) and debugger (`rocgdb`) compatibility** (until we build our own bare-metal profiler and debugger later) executing identical `.hsaco` binaries.
 - **Offline RDNA2 ISA Kernels:** Static `.hsaco` objects compiled offline via AMD `clang 23` / `llvm-mc` / `ld.lld`—exploiting `v_dot2_f32_f16`, `v_dot4_i32_i8` (`sdot4`), `v_perm_b32` INT3 decode, DPP/permlane zero-LDS `FWHT-128`, 128-bit Buffer SRD OOB clamping, explicit `slc`/`glc` **128 MiB Infinity Cache** partitioning, MEC async compute queues, and **VCN 3.0** hardware media decode (with SDMA hard-banned).
 - **Zero-Intermediate Decode & High-Throughput Prefill:** Persistent 72-CU megakernel spanning all 48 Inkling-2-Mini layer visits + inline DSpark tap capture and push-only P2P all-reduce; grouped `sdot4` A8 prefill with 3-pass worklists and dual-batch overlapped collectives.
 - **OS & Serving Integration:** Linux `7.1.7` eBPF KFD/reclaim watchdog (non-BTF kprobes/tracepoints) and `io_uring` (`IO_URING_ZCRX` / `IO_URING_BPF`) OpenAI/Anthropic HTTP/SSE server.
@@ -183,6 +183,11 @@ Verified on `par1-cs25` (`175W` V620 power cap, `58/58` ISA audits `wave=32 scra
   - Parity: `batched_solo_vs_c4` / `c8` **`0` differing tokens & `0` differing logit bytes** (`fp16`, `w8a16_fp16kv`, `w8a16_i8kv`); `batched_vs_megakernel` (`pos=1024`, 4 steps) **`4/4` exact token match** (`min_cos=0.999989 / 0.999936 / 0.999908`).
   - `w8a16_fp16kv` / `w8a16_i8kv` scaling (`gpu=4`, `ctx=2,048`): `c=1 mega=99.82 / 100.35`, `c=8=119.96 / 120.09 agg tok/s`; `ctx=16,384`: `c=8=99.43 / 98.28 agg tok/s` (`DMESG_CLEAN`).
   - Standalone `--phase2` at `175W` (`gpu=4`, `ctx=2,048`): `w8a16_fp16kv` **`101.24 tok/s`**, `w8a16_i8kv` **`100.41 tok/s`**, `fp16` `70.54 tok/s`, `int8_per32` `70.73 tok/s`.
+- **Phase 3B — Zero-ROCm DSpark / MTP Speculative Decoding (`--dspark`, `gpu=4`, `175W`):**
+  - `11` Wave32 HIP kernels in `kernels/hip/inkling2_dspark.hip` (`69/69` ISA audits `wave=32 scratch=0B`, zero `flat_load_`), `16/16` host tests, lossless Leviathan/Chen verification + target conv/KV snapshot rollback (`ConvStateSnapshot`, `runVerifyRange48Visit`).
+  - Gate 1 (CPU FP64 parity, `K=7`): `full V=4096` `bb_rel_l2=1.234e-3`, `logits_rel_l2=2.164e-3`, **`7/7` tok match**; `hot V=1024` `logits_rel_l2=2.165e-3`, **`7/7` tok match**.
+  - Gate 2 (Closed-loop `48v target + DSpark K=4` lossless greedy): **`16/16` exact tokens (`0` divergence)**.
+  - Gate 3 (Inkling-2-Mini `H=2304`, `inter=9216`, `3` layers): with `--draft-vocab` `32,768` (`inkling2-mini-draft-vocab-32768.npy`), `ctx=2K` **`2.762 ms`** (`K=2`) / **`3.172 ms`** (`K=7`, vs `6.740 ms` `full_200058`); `ctx=16K` `3.298 ms` (`K=2`) / `3.737 ms` (`K=7`); **`ctx=128K` `8.603 ms` (`K=2`) / `9.039 ms` (`K=7`)**, `kfd_evicted_ms_delta=0 ms`, `DMESG_CLEAN`.
 
 ## Build & Run
 
@@ -209,6 +214,9 @@ python3 tools/pr_receipt.py --mode check --gpu 3 --prefill-len 32768,131072
 # Multi-query Infinity Cache L3 Split-KV decode attention (shared-prefix c=4..8 & DSpark K=2..4, 16K..128K)
 ./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --bench-decode-l3
 
+# Phase 3B — Zero-ROCm DSpark / MTP speculative parity & Inkling-2-Mini latency benchmark
+./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --dspark --draft-vocab /home/chenco_adm/.cache/rdna/inkling2-mini-draft-vocab-32768.npy
+
 # Phase 2 + Long-Context (128K) Parity, Deterministic Repeat & Decode Sweep
 ./zig-out/bin/hix2-smoke --backend kfd --gpu 3 --iters 10 --phase2 --contract
 
@@ -229,7 +237,7 @@ HIP_VISIBLE_DEVICES=3 ./zig-out/bin/hix2-smoke --backend hip --gpu 0 --allow-gpu
   --dump-out zig-out/kfd_fwht.bin --dump-hi2 zig-out/kfd_hi2.bin \
   --dump-layer0 zig-out/kfd_layer0.bin --torch-ref zig-out/torch_layer0_ref.bin
 
-# Optional libamdhip64.so parity check on identical .hsaco binaries
+# Optional `--backend hip` parity/diagnostic path (strictly for rocprof/rocgdb profiler & debugger compatibility until a native hix2 profiler/debugger is built)
 HIP_VISIBLE_DEVICES=3 ./zig-out/bin/hix2-smoke --backend hip --gpu 0 --allow-gpu0 --iters 200 --phase1b \
   --compare zig-out/kfd_fwht.bin --compare-hi2 zig-out/kfd_hi2.bin \
   --compare-layer0 zig-out/kfd_layer0.bin --torch-ref zig-out/torch_layer0_ref.bin

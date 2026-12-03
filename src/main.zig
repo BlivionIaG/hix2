@@ -13,6 +13,7 @@ const layer0 = @import("model/inkling2_layer0.zig");
 const decode = @import("model/inkling2_decode.zig");
 const prefill = @import("model/inkling2_prefill.zig");
 const batched_decode = @import("model/inkling2_batched_decode.zig");
+const dspark = @import("model/inkling2_dspark.zig");
 
 comptime {
     if (@sizeOf(abi.Hix2PingArgs) != 16) @compileError("Hix2PingArgs size mismatch");
@@ -462,6 +463,8 @@ pub fn main(init: std.process.Init) !void {
     var compare_phase2_path: ?[]const u8 = null;
     var torch_phase2_ref_path: ?[]const u8 = null;
     var run_phase3 = false;
+    var run_dspark = false;
+    var draft_vocab_path: ?[]const u8 = null;
     var dump_phase3_path: ?[]const u8 = null;
     var compare_phase3_path: ?[]const u8 = null;
     var torch_phase3_ref_path: ?[]const u8 = null;
@@ -526,6 +529,10 @@ pub fn main(init: std.process.Init) !void {
             torch_phase2_ref_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--phase3")) {
             run_phase3 = true;
+        } else if (std.mem.eql(u8, arg, "--dspark")) {
+            run_dspark = true;
+        } else if (std.mem.eql(u8, arg, "--draft-vocab")) {
+            draft_vocab_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--dump-phase3")) {
             dump_phase3_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--compare-phase3")) {
@@ -760,7 +767,7 @@ pub fn main(init: std.process.Init) !void {
     // -----------------------------------------------------------------------
     // Tests 5 & 6: Phase 1B & Phase 2 Inkling-2-Mini 48-Visit Decode Megakernel
     // -----------------------------------------------------------------------
-    if (run_phase1b or run_phase2 or run_phase3 or run_contract or run_concurrency or run_bench_decode_l3) {
+    if (run_phase1b or run_phase2 or run_phase3 or run_contract or run_concurrency or run_bench_decode_l3 or run_dspark) {
         const glue_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_glue.hsaco", .{hsaco_dir});
         const glue_elf = try std.Io.Dir.cwd().readFileAlloc(io, glue_path, allocator, .limited(8 * 1024 * 1024));
         defer allocator.free(glue_elf);
@@ -864,7 +871,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        if (run_phase3) {
+        if (run_phase3 or run_dspark) {
             const dgemm_path = try std.fmt.bufPrint(&path_buf, "{s}/dense_gemm_rdna2.hsaco", .{hsaco_dir});
             const dgemm_elf = try std.Io.Dir.cwd().readFileAlloc(io, dgemm_path, allocator, .limited(16 * 1024 * 1024));
             defer allocator.free(dgemm_elf);
@@ -920,34 +927,58 @@ pub fn main(init: std.process.Init) !void {
                 .decode_megakernel = try device.getKernel(mega_p3_mod, "hix2_decode_megakernel"),
             };
 
-            var phase3_dump_acc = std.ArrayList(u8).empty;
-            defer phase3_dump_acc.deinit(allocator);
-            try prefill.runPhase3Suite(
-                allocator,
-                io,
-                device,
-                q,
-                &sig,
-                p3_k,
-                mem_kind,
-                out,
-                &phase3_dump_acc,
-                torch_phase3_ref_path,
-                prefill_len,
-                prefill_chunk,
-            );
+            if (run_phase3) {
+                var phase3_dump_acc = std.ArrayList(u8).empty;
+                defer phase3_dump_acc.deinit(allocator);
+                try prefill.runPhase3Suite(
+                    allocator,
+                    io,
+                    device,
+                    q,
+                    &sig,
+                    p3_k,
+                    mem_kind,
+                    out,
+                    &phase3_dump_acc,
+                    torch_phase3_ref_path,
+                    prefill_len,
+                    prefill_chunk,
+                );
 
-            if (dump_phase3_path) |dp3| {
-                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dp3, .data = phase3_dump_acc.items });
-            }
-            if (compare_phase3_path) |cp3| {
-                const other = try std.Io.Dir.cwd().readFileAlloc(io, cp3, allocator, .limited(64 * 1024 * 1024));
-                defer allocator.free(other);
-                if (!std.mem.eql(u8, other, phase3_dump_acc.items)) {
-                    try out.print("FAIL phase3 cross-backend bit-exact check against {s}\n", .{cp3});
-                    return error.VerificationFailed;
+                if (dump_phase3_path) |dp3| {
+                    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dp3, .data = phase3_dump_acc.items });
                 }
-                try out.print("[PASS] phase3 cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{cp3});
+                if (compare_phase3_path) |cp3| {
+                    const other = try std.Io.Dir.cwd().readFileAlloc(io, cp3, allocator, .limited(64 * 1024 * 1024));
+                    defer allocator.free(other);
+                    if (!std.mem.eql(u8, other, phase3_dump_acc.items)) {
+                        try out.print("FAIL phase3 cross-backend bit-exact check against {s}\n", .{cp3});
+                        return error.VerificationFailed;
+                    }
+                    try out.print("[PASS] phase3 cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{cp3});
+                }
+            }
+
+            if (run_dspark) {
+                const ds_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_dspark.hsaco", .{hsaco_dir});
+                const ds_elf = try std.Io.Dir.cwd().readFileAlloc(io, ds_path, allocator, .limited(16 * 1024 * 1024));
+                defer allocator.free(ds_elf);
+                const ds_mod = try device.loadHsaco(0, ds_elf);
+
+                const dk = dspark.DsparkKernels{
+                    .mix_rms = try device.getKernel(ds_mod, "hix2_dspark_mix_rms"),
+                    .embed_block = try device.getKernel(ds_mod, "hix2_dspark_embed_block"),
+                    .add_rmsnorm = try device.getKernel(ds_mod, "hix2_dspark_add_rmsnorm"),
+                    .silu_mul = try device.getKernel(ds_mod, "hix2_dspark_silu_mul"),
+                    .linear = try device.getKernel(ds_mod, "hix2_dspark_linear"),
+                    .qkv_prep = try device.getKernel(ds_mod, "hix2_dspark_qkv_prep"),
+                    .attn_split = try device.getKernel(ds_mod, "hix2_dspark_attn_split"),
+                    .attn_combine = try device.getKernel(ds_mod, "hix2_dspark_attn_combine"),
+                    .markov_step = try device.getKernel(ds_mod, "hix2_dspark_markov_step"),
+                    .head_logits = try device.getKernel(ds_mod, "hix2_dspark_head_logits"),
+                    .argmax = try device.getKernel(ds_mod, "hix2_dspark_argmax"),
+                };
+                try dspark.runDsparkSuite(allocator, io, device, q, &sig, dk, p3_k, mem_kind, draft_vocab_path, out);
             }
         }
 
@@ -1057,5 +1088,6 @@ test {
     _ = layer0;
     _ = decode;
     _ = prefill;
+    _ = dspark;
     _ = batched_decode;
 }

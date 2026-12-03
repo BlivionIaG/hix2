@@ -174,11 +174,13 @@ pub const DeviceHAL = struct {
 };
 ```
 
-### 4.4 Backend A (`KfdAql` — Zero-ROCm Primary) vs. Backend B (`HipThin` — Bring-up)
+### 4.4 Backend A (`KfdAql` — Zero-ROCm Primary) vs. Backend B (`HipThin` — Profiler/Debugger Compatibility Only)
+
+> **Policy:** `HipThin` (`--backend hip`) is not a production runtime target. It is kept **only for profiler (`rocprof`) and debugger (`rocgdb`) compatibility** (plus HAL bring-up isolation) until `hix2` implements its own bare-metal profiler and debugger.
 
 | Operation | `KfdAql` (`src/hal/kfd_aql.zig`) | `HipThin` (`src/hal/hip_thin.zig`) |
 |---|---|---|
-| **Runtime Libraries** | **Zero ROCm libs.** Only `libc` + Linux `/dev/kfd` & `/dev/dri/renderD*`. | `dlopen("libamdhip64.so")` (~250 LOC). Zero PyTorch/rocBLAS/RCCL. |
+| **Runtime Libraries** | **Zero ROCm libs.** Only `libc` + Linux `/dev/kfd` & `/dev/dri/renderD*`. | `dlopen("libamdhip64.so")` (~400 LOC). Diagnostic use only (`rocprof`/`rocgdb` hooks). Zero PyTorch/rocBLAS/RCCL. |
 | **Device Open & VM** | `open("/dev/kfd")`, `AMDKFD_IOC_GET_VERSION`, enumerate sysfs KFD topology nodes (`/sys/class/kfd/kfd/topology/nodes/*`, filtering strictly to `gfx1030` V620s—never touching W7800s), `open("/dev/dri/renderD*")`, `AMDKFD_IOC_ACQUIRE_VM`. | `hipSetDevice` on pre-filtered V620 PCI BDFs (`HIP_VISIBLE_DEVICES`). |
 | **Memory Allocation** | Reserve aligned GPUVA range, `AMDKFD_IOC_ALLOC_MEMORY_OF_GPU` with `KFD_IOC_ALLOC_MEM_FLAGS_VRAM` (+ `COHERENT`/`UNCACHED` for P2P staging/flags, or `GTT` + `USERPTR` over `mlock()`ed pages for rings), then `AMDKFD_IOC_MAP_MEMORY_TO_GPU`. | `hipMalloc` / `hipDeviceMallocUncached` / `hipHostMalloc`. |
 | **Multi-GPU P2P (TP=2,4)** | Single-process `AMDKFD_IOC_MAP_MEMORY_TO_GPU` maps GPU `i`'s `device_uncached` staging buffer directly into the `device_ids_array` of all peer GPUs `[0..W-1]`. Zero IPC handles, zero sockets. | `hipDeviceEnablePeerAccess` (single-process `fork`/threads or IPC handle). |

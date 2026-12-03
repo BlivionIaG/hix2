@@ -1018,6 +1018,171 @@ struct Hix2BatchedSoftcapArgmaxArgs {
     uint32_t pad;
 };
 
+/* -------------------------------------------------------------------------
+ * Phase 3B: Zero-ROCm Inkling-2-Mini DSpark / MTP Speculative Drafter ABI
+ * ------------------------------------------------------------------------- */
+enum {
+    HIX2_DSPARK_BLOCK = 8u,
+    HIX2_DSPARK_LAYERS = 3u,
+    HIX2_DSPARK_TAPS = 4u,
+    HIX2_DSPARK_MARKOV_RANK = 256u,
+    HIX2_DSPARK_INTER = 9216u,
+    HIX2_DSPARK_KV_BLOCK_SIZE = 16u,
+};
+
+struct Hix2DsparkMixRmsArgs {
+    uint64_t taps_bf16_va;
+    uint64_t fuse_weight_va;
+    uint64_t norm_w_va;
+    uint64_t out_va;
+    uint32_t alpha_row0;
+    uint32_t num_layers;
+    uint32_t num_rows;
+    uint32_t hidden_size;
+    float eps;
+    uint32_t pad;
+};
+
+struct Hix2DsparkEmbedBlockArgs {
+    uint64_t ids_va;
+    uint64_t embed_va;
+    uint64_t embed_norm_w_va;
+    uint64_t mask_embed_va;
+    uint64_t in_norm_w_va;
+    uint64_t resid_va;
+    uint64_t xn_va;
+    uint32_t vocab_rows;
+    uint32_t rows;
+    uint32_t block_size;
+    uint32_t hidden_size;
+    float eps;
+    uint32_t pad;
+};
+
+struct Hix2DsparkAddRmsNormArgs {
+    uint64_t resid_va;
+    uint64_t delta_va;
+    uint64_t norm_w_va;
+    uint64_t out_va;
+    uint32_t rows;
+    uint32_t hidden_size;
+    float eps;
+    uint32_t pad;
+};
+
+struct Hix2DsparkSiluMulArgs {
+    uint64_t gu_va;
+    uint64_t out_va;
+    uint32_t total_quads;
+    uint32_t pad;
+};
+
+struct Hix2DsparkLinearArgs {
+    uint64_t x_va;
+    uint64_t w_va;
+    uint64_t w_row_ids_va;
+    uint64_t out_va;
+    uint32_t rows_m;
+    uint32_t out_n;
+    uint32_t k_cols;
+    uint32_t ldx;
+    uint32_t ldo;
+    uint32_t out_f32;
+};
+
+struct Hix2DsparkQkvPrepArgs {
+    uint64_t qkv_va;
+    uint64_t positions_va;
+    uint64_t slots_va;
+    uint64_t q_norm_w_va;
+    uint64_t k_norm_w_va;
+    uint64_t inv_freq_va;
+    uint64_t q_out_va;
+    uint64_t kv_cache_va;
+    uint32_t rows;
+    uint32_t q_heads;
+    uint32_t kv_heads;
+    uint32_t block_size;
+    float eps;
+    uint32_t pad;
+};
+
+struct Hix2DsparkAttnSplitArgs {
+    uint64_t q_va;
+    uint64_t kv_cache_va;
+    uint64_t block_table_va;
+    uint64_t seq_lens_va;
+    uint64_t part_m_va;
+    uint64_t part_l_va;
+    uint64_t part_o_va;
+    uint32_t num_reqs;
+    uint32_t num_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t block_size;
+    uint32_t max_l_blocks;
+    uint32_t window;
+    uint32_t splits;
+    uint32_t max_splits;
+    uint32_t pad;
+};
+
+struct Hix2DsparkAttnCombineArgs {
+    uint64_t part_m_va;
+    uint64_t part_l_va;
+    uint64_t part_o_va;
+    uint64_t out_va;
+    uint32_t num_reqs;
+    uint32_t num_heads;
+    uint32_t head_dim;
+    uint32_t splits;
+    uint32_t max_splits;
+    uint32_t pad;
+};
+
+struct Hix2DsparkMarkovStepArgs {
+    uint64_t prev_tok_va;
+    uint64_t state_va;
+    uint64_t w1_va;
+    uint64_t rnn_wt_va;
+    uint64_t rnn_bias_va;
+    uint64_t ctx_h_va;
+    uint64_t ctx_f_va;
+    uint64_t latent_va;
+    uint32_t w1_rows;
+    uint32_t prev_stride;
+    uint32_t step;
+    uint32_t nsteps;
+    uint32_t first;
+    uint32_t pad;
+};
+
+struct Hix2DsparkHeadLogitsArgs {
+    uint64_t base_va;
+    uint64_t latent_va;
+    uint64_t fold_w_va;
+    uint64_t fold_b_va;
+    uint64_t logits_va;
+    uint32_t ld_base;
+    uint32_t ld_logits;
+    uint32_t step;
+    uint32_t nsteps;
+    uint32_t num_reqs;
+    uint32_t vocab_size;
+    float softcap;
+    uint32_t pad;
+};
+
+struct Hix2DsparkArgmaxArgs {
+    uint64_t logits_va;
+    uint64_t vocab_ids_va;
+    uint64_t out_tok_va;
+    uint32_t ld_logits;
+    uint32_t vocab_size;
+    uint32_t num_reqs;
+    uint32_t pad;
+};
+
 #ifdef __cplusplus
 }
 #endif

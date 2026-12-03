@@ -244,6 +244,21 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_decode_l3_mq8_i8", .max_vgprs = "128", .require_insns = &.{"v_dot4c_i32_i8|v_dot4_i32_i8"}, .forbid_insns = &.{"flat_load_"} },
     });
 
+    // Phase 3B DSpark / MTP Speculative Drafter Module
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/inkling2_dspark.hip", "inkling2_dspark", isa_audit_step, &.{
+        .{ .name = "hix2_dspark_mix_rms", .max_vgprs = "64" },
+        .{ .name = "hix2_dspark_embed_block", .max_vgprs = "64" },
+        .{ .name = "hix2_dspark_add_rmsnorm", .max_vgprs = "64" },
+        .{ .name = "hix2_dspark_silu_mul", .max_vgprs = "48" },
+        .{ .name = "hix2_dspark_linear", .max_vgprs = "96", .require_insns = &.{ "v_dot2c_f32_f16|v_dot2_f32_f16", "global_load_.*slc" } },
+        .{ .name = "hix2_dspark_qkv_prep", .max_vgprs = "64" },
+        .{ .name = "hix2_dspark_attn_split", .max_vgprs = "128", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"}, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_dspark_attn_combine", .max_vgprs = "48" },
+        .{ .name = "hix2_dspark_markov_step", .max_vgprs = "64" },
+        .{ .name = "hix2_dspark_head_logits", .max_vgprs = "64", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"} },
+        .{ .name = "hix2_dspark_argmax", .max_vgprs = "32" },
+    });
+
     // -----------------------------------------------------------------------
     // 3. Shared C ABI module & Zig host executable (zero ROCm libs linked)
     // -----------------------------------------------------------------------
