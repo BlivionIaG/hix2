@@ -587,8 +587,11 @@ void hix2_dspark_attn_split(Hix2DsparkAttnSplitArgs args) {
         G_CPTR(uint32_t) blk_tbl_r = blk_tbl_base + static_cast<uint64_t>(req) * args.max_l_blocks;
         const uint64_t blk_kv_elems = static_cast<uint64_t>(blk_sz) * kHeadDim; // 2048 u16s per K or V plane
 
+        uint32_t lb_idx = (args.window > 0u) ? (readfirst_u32(sb_lo) % readfirst_u32(args.max_l_blocks)) : readfirst_u32(sb_lo);
         for (uint32_t lb = sb_lo; lb < sb_hi; ++lb) {
-            const uint32_t phys_blk = readfirst_u32(blk_tbl_r[lb]);
+            const uint32_t phys_blk = readfirst_u32(blk_tbl_r[lb_idx]);
+            ++lb_idx;
+            if (args.window > 0u && lb_idx == args.max_l_blocks) lb_idx = 0u;
             const uint64_t base_k_va = kv_cache_va +
                 (((static_cast<uint64_t>(phys_blk) * args.num_kv_heads + kv_h) * 2u + 0u) * blk_kv_elems) * sizeof(uint16_t);
             const uint64_t base_v_va = kv_cache_va +

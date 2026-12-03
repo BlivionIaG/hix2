@@ -924,30 +924,112 @@ pub const DsparkModel = struct {
             const lm_compact: ?[]u16 = if (target_lm_head_va == 0) try allocator.alloc(u16, active_vocab * H) else null;
             defer if (lm_compact) |lc| allocator.free(lc);
 
-            const hob_f64 = try allocator.alloc(f64, H);
-            defer allocator.free(hob_f64);
-            const how_f64 = try allocator.alloc(f64, H * R);
-            defer allocator.free(how_f64);
-            for (0..H) |k_i| hob_f64[k_i] = @floatCast(hob_f32[k_i]);
-            for (0..(H * R)) |i| how_f64[i] = layer0.f16BitsToF64(how_f16[i]);
+            if (draft_vocab_ids) |ids| {
+                for (ids) |id| {
+                    if (@as(usize, id) >= vocab_rows) return error.InvalidTokenId;
+                }
+            } else if (active_vocab > vocab_rows) {
+                return error.InvalidTokenId;
+            }
 
-            for (0..active_vocab) |row_idx| {
-                const v_row: usize = if (draft_vocab_ids) |ids| ids[row_idx] else row_idx;
-                if (v_row >= vocab_rows) return error.InvalidTokenId;
-                const lm_r = lm_f16[v_row * H ..][0..H];
-                if (lm_compact) |lc| {
-                    @memcpy(lc[row_idx * H ..][0..H], lm_r);
-                }
-                var b_acc: f64 = 0.0;
-                for (0..H) |h_i| b_acc += layer0.f16BitsToF64(lm_r[h_i]) * hob_f64[h_i];
-                fb[row_idx] = @floatCast(b_acc);
-                for (0..R) |r_i| {
-                    var w_acc: f64 = 0.0;
-                    for (0..H) |h_i| {
-                        w_acc += layer0.f16BitsToF64(lm_r[h_i]) * how_f64[h_i * R + r_i];
+            const how_f32 = try allocator.alloc(f32, H * R);
+            defer allocator.free(how_f32);
+            for (0..(H * R)) |i| {
+                how_f32[i] = @floatCast(@as(f16, @bitCast(how_f16[i])));
+            }
+
+            const FoldCtx = struct {
+                H: usize,
+                R: usize,
+                lm_f16: []const u16,
+                how_f32: []const f32,
+                hob_f32: []const f32,
+                draft_vocab_ids: ?[]const u32,
+                lm_compact: ?[]u16,
+                fw: []u16,
+                fb: []f32,
+            };
+            const foldRange = struct {
+                fn run(ctx: FoldCtx, row_start: usize, row_end: usize) void {
+                    const V8 = @Vector(8, f32);
+                    for (row_start..row_end) |row_idx| {
+                        const v_row: usize = if (ctx.draft_vocab_ids) |ids| ids[row_idx] else row_idx;
+                        const lm_r = ctx.lm_f16[v_row * ctx.H ..][0..ctx.H];
+                        if (ctx.lm_compact) |lc| {
+                            @memcpy(lc[row_idx * ctx.H ..][0..ctx.H], lm_r);
+                        }
+                        if (ctx.R == 256) {
+                            var b_acc: f32 = 0.0;
+                            var acc: [32]V8 = @splat(@as(V8, @splat(0.0)));
+                            for (0..ctx.H) |h_i| {
+                                const lm_val: f32 = @floatCast(@as(f16, @bitCast(lm_r[h_i])));
+                                b_acc = @mulAdd(f32, lm_val, ctx.hob_f32[h_i], b_acc);
+                                const xv: V8 = @splat(lm_val);
+                                const how_row = ctx.how_f32[h_i * 256 ..][0..256];
+                                inline for (0..32) |v| {
+                                    const wv: V8 = how_row[v * 8 ..][0..8].*;
+                                    acc[v] = @mulAdd(V8, xv, wv, acc[v]);
+                                }
+                            }
+                            ctx.fb[row_idx] = b_acc;
+                            const fw_row = ctx.fw[row_idx * 256 ..][0..256];
+                            inline for (0..32) |v| {
+                                inline for (0..8) |j| {
+                                    fw_row[v * 8 + j] = @bitCast(@as(f16, @floatCast(acc[v][j])));
+                                }
+                            }
+                        } else {
+                            var b_acc: f32 = 0.0;
+                            for (0..ctx.H) |h_i| {
+                                const lm_val: f32 = @floatCast(@as(f16, @bitCast(lm_r[h_i])));
+                                b_acc = @mulAdd(f32, lm_val, ctx.hob_f32[h_i], b_acc);
+                            }
+                            ctx.fb[row_idx] = b_acc;
+                            for (0..ctx.R) |r_i| {
+                                var w_acc: f32 = 0.0;
+                                for (0..ctx.H) |h_i| {
+                                    const lm_val: f32 = @floatCast(@as(f16, @bitCast(lm_r[h_i])));
+                                    w_acc = @mulAdd(f32, lm_val, ctx.how_f32[h_i * ctx.R + r_i], w_acc);
+                                }
+                                ctx.fw[row_idx * ctx.R + r_i] = @bitCast(@as(f16, @floatCast(w_acc)));
+                            }
+                        }
                     }
-                    fw[row_idx * R + r_i] = layer0.f64ToF16Bits(w_acc);
                 }
+            }.run;
+
+            const fold_ctx = FoldCtx{
+                .H = H,
+                .R = R,
+                .lm_f16 = lm_f16,
+                .how_f32 = how_f32,
+                .hob_f32 = hob_f32,
+                .draft_vocab_ids = draft_vocab_ids,
+                .lm_compact = lm_compact,
+                .fw = fw,
+                .fb = fb,
+            };
+            const cpu_n = std.Thread.getCpuCount() catch 1;
+            const n_threads: usize = if (active_vocab < 256) 1 else @min(@min(cpu_n, 16), active_vocab);
+            if (n_threads <= 1) {
+                foldRange(fold_ctx, 0, active_vocab);
+            } else {
+                var threads: [15]std.Thread = undefined;
+                var spawned: usize = 0;
+                errdefer for (threads[0..spawned]) |t| t.join();
+                const chunk = (active_vocab + n_threads - 1) / n_threads;
+                for (0..(n_threads - 1)) |ti| {
+                    const s = ti * chunk;
+                    const e = @min(s + chunk, active_vocab);
+                    if (s >= e) break;
+                    threads[spawned] = try std.Thread.spawn(.{}, foldRange, .{ fold_ctx, s, e });
+                    spawned += 1;
+                }
+                const tail_s = (n_threads - 1) * chunk;
+                if (tail_s < active_vocab) {
+                    foldRange(fold_ctx, tail_s, active_vocab);
+                }
+                for (threads[0..spawned]) |t| t.join();
             }
 
             if (lm_compact) |lc| {

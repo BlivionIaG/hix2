@@ -2915,6 +2915,7 @@ pub const SeqPrefixSnapshot = struct {
                 const max_l = m.pager.maxLogicalBlocksForVisit(v);
                 for (0..self.swa_num_blocks) |lb| {
                     const phys = m.pager.host_tables[v][seq_idx * max_l + lb];
+                    if (phys == PagerMod.TAP_NONE) continue;
                     try m.device.copyD2H(self.swa_blocks[v][lb * blk_bytes ..][0..blk_bytes], m.arena.buf, m.pager.kv_pool_slices[v].offset + @as(usize, phys) * blk_bytes);
                 }
             }
@@ -2947,6 +2948,7 @@ pub const SeqPrefixSnapshot = struct {
                 const max_l = m.pager.maxLogicalBlocksForVisit(v);
                 for (0..self.swa_num_blocks) |lb| {
                     const phys = m.pager.host_tables[v][seq_idx * max_l + lb];
+                    if (phys == PagerMod.TAP_NONE) continue;
                     try m.device.copyH2D(m.arena.buf, m.pager.kv_pool_slices[v].offset + @as(usize, phys) * blk_bytes, self.swa_blocks[v][lb * blk_bytes ..][0..blk_bytes]);
                 }
             }
@@ -2964,12 +2966,16 @@ pub const VramSeqSnapshot = struct {
     attn_off: [PagerMod.NUM_VISITS]usize,
     mlp_off: [PagerMod.NUM_VISITS]usize,
     swa_off: [PagerMod.NUM_VISITS]usize,
+    saved_swa_mask: [PagerMod.NUM_VISITS]u64 = @splat(0),
     k_bytes: usize,
     h_bytes: usize,
     blk_bytes: usize,
     swa_num_blocks: usize,
 
     pub fn init(device: hal.DeviceHAL, m: *const decode.MegaModel, prefix_tokens: usize) !VramSeqSnapshot {
+        comptime {
+            std.debug.assert(cfg.sliding_window_size / PagerMod.BLOCK_SIZE <= 64);
+        }
         const H = cfg.hidden_size;
         const kv_ch = @as(usize, m.num_kv_heads) * cfg.head_dim;
         const k_bytes = 3 * kv_ch * @sizeOf(f32);
@@ -2985,6 +2991,7 @@ pub const VramSeqSnapshot = struct {
             .attn_off = undefined,
             .mlp_off = undefined,
             .swa_off = undefined,
+            .saved_swa_mask = @splat(0),
             .k_bytes = k_bytes,
             .h_bytes = h_bytes,
             .blk_bytes = blk_bytes,
@@ -3014,7 +3021,7 @@ pub const VramSeqSnapshot = struct {
     }
 
     pub fn saveFromSeq(
-        self: *const VramSeqSnapshot,
+        self: *VramSeqSnapshot,
         m: *const decode.MegaModel,
         q: hal.QueueHandle,
         sig: *hal.Signal,
@@ -3033,18 +3040,21 @@ pub const VramSeqSnapshot = struct {
         for (0..PagerMod.NUM_VISITS) |v| {
             const is_last_v = (v + 1 == PagerMod.NUM_VISITS);
             const has_swa = PagerMod.VISIT_TABLE[v].is_sliding and self.swa_num_blocks > 0;
-            try submitCopy(m.device, q, copy_k, m.pager.kStateVaForSeq(v, seq_idx), self.buf.va + self.k_off[v], self.k_bytes, null);
-            try submitCopy(m.device, q, copy_k, m.pager.vStateVaForSeq(v, seq_idx), self.buf.va + self.v_off[v], self.k_bytes, null);
-            try submitCopy(m.device, q, copy_k, m.pager.attnStateVaForSeq(v, seq_idx), self.buf.va + self.attn_off[v], self.h_bytes, null);
-            try submitCopy(m.device, q, copy_k, m.pager.mlpStateVaForSeq(v, seq_idx), self.buf.va + self.mlp_off[v], self.h_bytes, if (is_last_v and !has_swa) sig else null);
+            var mask: u64 = 0;
             if (has_swa) {
                 const max_l = m.pager.maxLogicalBlocksForVisit(v);
                 for (0..self.swa_num_blocks) |lb| {
                     const phys = m.pager.host_tables[v][seq_idx * max_l + lb];
-                    const end_sig: ?*hal.Signal = if (is_last_v and (lb + 1 == self.swa_num_blocks)) sig else null;
-                    try submitCopy(m.device, q, copy_k, m.pager.kv_pool_slices[v].va + @as(u64, phys) * self.blk_bytes, self.buf.va + self.swa_off[v] + lb * self.blk_bytes, self.blk_bytes, end_sig);
+                    if (phys == PagerMod.TAP_NONE) continue;
+                    mask |= (@as(u64, 1) << @as(u6, @intCast(lb)));
+                    try submitCopy(m.device, q, copy_k, m.pager.kv_pool_slices[v].va + @as(u64, phys) * self.blk_bytes, self.buf.va + self.swa_off[v] + lb * self.blk_bytes, self.blk_bytes, null);
                 }
             }
+            self.saved_swa_mask[v] = mask;
+            try submitCopy(m.device, q, copy_k, m.pager.kStateVaForSeq(v, seq_idx), self.buf.va + self.k_off[v], self.k_bytes, null);
+            try submitCopy(m.device, q, copy_k, m.pager.vStateVaForSeq(v, seq_idx), self.buf.va + self.v_off[v], self.k_bytes, null);
+            try submitCopy(m.device, q, copy_k, m.pager.attnStateVaForSeq(v, seq_idx), self.buf.va + self.attn_off[v], self.h_bytes, null);
+            try submitCopy(m.device, q, copy_k, m.pager.mlpStateVaForSeq(v, seq_idx), self.buf.va + self.mlp_off[v], self.h_bytes, if (is_last_v) sig else null);
         }
         try m.device.waitSignal(q, sig, 60_000_000_000);
     }
@@ -3057,13 +3067,18 @@ pub const VramSeqSnapshot = struct {
         copy_k: hal.KernelDesc,
         seq_idx: usize,
     ) !void {
-        if (self.prefix_tokens > 0) {
-            for (0..PagerMod.NUM_VISITS) |v| {
-                if (PagerMod.VISIT_TABLE[v].is_sliding) {
-                    const n_t = @min(self.prefix_tokens, cfg.sliding_window_size);
-                    for (0..n_t) |p| _ = try m.pager.ensureSlot(seq_idx, v, p);
+        var ensured_any = false;
+        for (0..PagerMod.NUM_VISITS) |v| {
+            if (PagerMod.VISIT_TABLE[v].is_sliding and self.saved_swa_mask[v] != 0) {
+                for (0..self.swa_num_blocks) |lb| {
+                    if ((self.saved_swa_mask[v] & (@as(u64, 1) << @as(u6, @intCast(lb)))) != 0) {
+                        _ = try m.pager.ensureSlot(seq_idx, v, lb * PagerMod.BLOCK_SIZE);
+                        ensured_any = true;
+                    }
                 }
             }
+        }
+        if (ensured_any) {
             try m.pager.syncTablesToDevice(m.device, &m.arena);
         }
         const submitCopy = struct {
@@ -3078,18 +3093,19 @@ pub const VramSeqSnapshot = struct {
         for (0..PagerMod.NUM_VISITS) |v| {
             const is_last_v = (v + 1 == PagerMod.NUM_VISITS);
             const has_swa = PagerMod.VISIT_TABLE[v].is_sliding and self.swa_num_blocks > 0;
+            if (has_swa and self.saved_swa_mask[v] != 0) {
+                const max_l = m.pager.maxLogicalBlocksForVisit(v);
+                for (0..self.swa_num_blocks) |lb| {
+                    if ((self.saved_swa_mask[v] & (@as(u64, 1) << @as(u6, @intCast(lb)))) == 0) continue;
+                    const phys = m.pager.host_tables[v][seq_idx * max_l + lb];
+                    if (phys == PagerMod.TAP_NONE) continue;
+                    try submitCopy(m.device, q, copy_k, self.buf.va + self.swa_off[v] + lb * self.blk_bytes, m.pager.kv_pool_slices[v].va + @as(u64, phys) * self.blk_bytes, self.blk_bytes, null);
+                }
+            }
             try submitCopy(m.device, q, copy_k, self.buf.va + self.k_off[v], m.pager.kStateVaForSeq(v, seq_idx), self.k_bytes, null);
             try submitCopy(m.device, q, copy_k, self.buf.va + self.v_off[v], m.pager.vStateVaForSeq(v, seq_idx), self.k_bytes, null);
             try submitCopy(m.device, q, copy_k, self.buf.va + self.attn_off[v], m.pager.attnStateVaForSeq(v, seq_idx), self.h_bytes, null);
-            try submitCopy(m.device, q, copy_k, self.buf.va + self.mlp_off[v], m.pager.mlpStateVaForSeq(v, seq_idx), self.h_bytes, if (is_last_v and !has_swa) sig else null);
-            if (has_swa) {
-                const max_l = m.pager.maxLogicalBlocksForVisit(v);
-                for (0..self.swa_num_blocks) |lb| {
-                    const phys = m.pager.host_tables[v][seq_idx * max_l + lb];
-                    const end_sig: ?*hal.Signal = if (is_last_v and (lb + 1 == self.swa_num_blocks)) sig else null;
-                    try submitCopy(m.device, q, copy_k, self.buf.va + self.swa_off[v] + lb * self.blk_bytes, m.pager.kv_pool_slices[v].va + @as(u64, phys) * self.blk_bytes, self.blk_bytes, end_sig);
-                }
-            }
+            try submitCopy(m.device, q, copy_k, self.buf.va + self.mlp_off[v], m.pager.mlpStateVaForSeq(v, seq_idx), self.h_bytes, if (is_last_v) sig else null);
         }
         try m.device.waitSignal(q, sig, 60_000_000_000);
     }
