@@ -3,6 +3,7 @@ const linux = std.os.linux;
 const abi = @import("abi");
 const st = @import("safetensors.zig");
 const hi2 = @import("hi2_repack.zig");
+const model_config = @import("model_config.zig");
 
 pub const PACK_MAGIC: [8]u8 = "HIX2PACK".*;
 pub const PACK_VERSION: u32 = 1;
@@ -1943,28 +1944,171 @@ fn getTensorReq(dir: *SafetensorsDir, name: []const u8) !SafetensorsDir.LookupRe
 
 /// Streams a complete Inkling-2-Mini HI2 v4.1 checkpoint (LLM + 24x128 split gate/up+down HI2 blobs + 23L ViT + 3L DSpark)
 /// into an aligned SHA256-verified `.hix2pack` file using `< 400 MiB` peak host RAM.
+pub const DEFAULT_DRAFT_VOCAB_SIZE: usize = 32_768;
+
+fn loadTensorAsF16U16(allocator: std.mem.Allocator, dir: *SafetensorsDir, name: []const u8) ![]u16 {
+    const res = (try dir.getTensor(name)) orelse return error.MissingRequiredTensor;
+    return switch (res.meta.dtype) {
+        .f16 => blk: {
+            if (res.bytes.len % 2 != 0) return error.InvalidTensorSize;
+            const out = try allocator.alloc(u16, res.bytes.len / 2);
+            @memcpy(std.mem.sliceAsBytes(out), res.bytes);
+            break :blk out;
+        },
+        .bf16 => try bf16BytesToF16(allocator, res.bytes),
+        else => error.UnsupportedDType,
+    };
+}
+
+/// Ranks `0..min(vocab_size, rows)` tokens by row L2 norm of `mtp.w1` (`markov_w1`)
+/// and returns up to `max_hot` unique token IDs sorted ascending.
+pub fn computeHotVocabIdsFromMarkovW1(
+    allocator: std.mem.Allocator,
+    w1_f16: []const u16,
+    cols: usize,
+    vocab_size: u32,
+    max_hot: usize,
+) ![]u32 {
+    if (cols == 0 or max_hot == 0) return error.InvalidArgument;
+    const total_rows = w1_f16.len / cols;
+    const n_rows = @min(total_rows, @as(usize, vocab_size));
+    if (n_rows == 0) return error.InvalidArgument;
+    const keep_n = @min(n_rows, max_hot);
+
+    const ScoreIdx = struct {
+        score: f64,
+        tok: u32,
+    };
+    const scores = try allocator.alloc(ScoreIdx, n_rows);
+    defer allocator.free(scores);
+
+    for (0..n_rows) |r| {
+        const row = w1_f16[r * cols ..][0..cols];
+        var sum_sq: f64 = 0.0;
+        for (row) |bits| {
+            const fv: f32 = @floatCast(@as(f16, @bitCast(bits)));
+            const fd: f64 = @floatCast(fv);
+            sum_sq += fd * fd;
+        }
+        scores[r] = .{ .score = sum_sq, .tok = @intCast(r) };
+    }
+
+    std.mem.sort(ScoreIdx, scores, {}, struct {
+        fn lessThan(_: void, a: ScoreIdx, b: ScoreIdx) bool {
+            if (a.score != b.score) return a.score > b.score;
+            return a.tok < b.tok;
+        }
+    }.lessThan);
+
+    const out = try allocator.alloc(u32, keep_n);
+    errdefer allocator.free(out);
+    for (0..keep_n) |i| {
+        out[i] = scores[i].tok;
+    }
+    std.mem.sort(u32, out, {}, std.sort.asc(u32));
+    return out;
+}
+
+/// Locks `{out_pack_path}.lock`, packs into `{out_pack_path}.tmp.{pid}`, and
+/// atomically renames onto `out_pack_path` so concurrent launches never see half-written packs.
+pub fn packInkling2CheckpointAtomic(
+    allocator: std.mem.Allocator,
+    model_dir: []const u8,
+    out_pack_path: []const u8,
+    out: anytype,
+) !Hix2PackHeader {
+    const lock_path_z = try std.fmt.allocPrintSentinel(allocator, "{s}.lock", .{out_pack_path}, 0);
+    defer allocator.free(lock_path_z);
+
+    const lock_rc = linux.open(lock_path_z.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o644);
+    if (linux.errno(lock_rc) != .SUCCESS) return error.OpenFailed;
+    const lock_fd: linux.fd_t = @intCast(lock_rc);
+    defer _ = linux.close(lock_fd);
+
+    const LOCK_EX: usize = 2;
+    const LOCK_UN: usize = 8;
+    while (true) {
+        const frc = linux.syscall2(.flock, @as(usize, @bitCast(@as(isize, lock_fd))), LOCK_EX);
+        const ferr = linux.errno(frc);
+        if (ferr == .SUCCESS) break;
+        if (ferr == .INTR) continue;
+        return error.LockFailed;
+    }
+    defer _ = linux.syscall2(.flock, @as(usize, @bitCast(@as(isize, lock_fd))), LOCK_UN);
+
+    if (Hix2PackStream.open(allocator, out_pack_path, false, false)) |existing_const| {
+        var existing = existing_const;
+        const hdr = existing.header;
+        existing.deinit();
+        return hdr;
+    } else |_| {}
+
+    const pid = linux.getpid();
+    const tmp_path_z = try std.fmt.allocPrintSentinel(allocator, "{s}.tmp.{d}", .{ out_pack_path, pid }, 0);
+    defer allocator.free(tmp_path_z);
+    errdefer _ = linux.unlink(tmp_path_z.ptr);
+
+    const out_path_z = try allocator.allocSentinel(u8, out_pack_path.len, 0);
+    defer allocator.free(out_path_z);
+    @memcpy(out_path_z, out_pack_path);
+
+    const hdr = try packInkling2Checkpoint(allocator, model_dir, tmp_path_z, out);
+    const rrc = linux.rename(tmp_path_z.ptr, out_path_z.ptr);
+    if (linux.errno(rrc) != .SUCCESS) return error.RenameFailed;
+    return hdr;
+}
+
+/// Reads `meta.config_json` (and optional `meta.generation_config_json`) embedded inside `.hix2pack`.
+pub fn loadModelConfigFromPack(allocator: std.mem.Allocator, pack: *const Hix2PackStream) !?model_config.ModelConfig {
+    const cfg_bytes = (try pack.readEntryOptAlloc(allocator, "meta.config_json")) orelse return null;
+    defer allocator.free(cfg_bytes);
+    var mc = try model_config.parseConfigJson(allocator, cfg_bytes);
+    if (try pack.readEntryOptAlloc(allocator, "meta.generation_config_json")) |gen_bytes| {
+        defer allocator.free(gen_bytes);
+        mc.applyGenerationConfigJson(allocator, gen_bytes);
+    }
+    return mc;
+}
+
 pub fn packInkling2Checkpoint(
     allocator: std.mem.Allocator,
     model_dir: []const u8,
     out_pack_path: []const u8,
     out: anytype,
 ) !Hix2PackHeader {
+    const cfg_json_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir});
+    defer allocator.free(cfg_json_path);
+    const cfg_json_bytes = try model_config.readSmallFilePosix(allocator, cfg_json_path, 4 * 1024 * 1024);
+    defer if (cfg_json_bytes) |b| allocator.free(b);
+
+    const gen_json_path = try std.fmt.allocPrint(allocator, "{s}/generation_config.json", .{model_dir});
+    defer allocator.free(gen_json_path);
+    const gen_json_bytes = try model_config.readSmallFilePosix(allocator, gen_json_path, 1024 * 1024);
+    defer if (gen_json_bytes) |b| allocator.free(b);
+
+    var mc: model_config.ModelConfig = if (cfg_json_bytes) |b| try model_config.parseConfigJson(allocator, b) else .{};
+    if (gen_json_bytes) |gb| mc.applyGenerationConfigJson(allocator, gb);
+    try mc.validateKernelSupport();
+
     var dir = try SafetensorsDir.open(allocator, model_dir);
     defer dir.deinit();
 
-    const H: usize = 2304;
-    const nh: usize = 24;
-    const nkv: usize = 8;
-    const D: usize = 128;
-    const d_rel: usize = 16;
-    const rel_extent: usize = 1024;
-    const q_ch: usize = nh * D; // 3072
-    const kv_ch: usize = nkv * D; // 1024
-    const inter: usize = 1152;
-    const n_exp: usize = 128;
-    const gate_rank: usize = 64;
-    const padded_vocab: usize = 201_024;
-    const vocab_size: usize = 200_058;
+    const H: usize = @intCast(mc.hidden_size);
+    const nh: usize = @intCast(mc.num_attention_heads);
+    const nkv: usize = @intCast(mc.num_key_value_heads);
+    const D: usize = @intCast(mc.head_dim);
+    const d_rel: usize = @intCast(mc.d_rel);
+    const rel_extent: usize = @intCast(mc.rel_extent);
+    const q_ch: usize = nh * D;
+    const kv_ch: usize = nkv * D;
+    const inter: usize = @intCast(mc.intermediate_size);
+    const n_exp: usize = @intCast(mc.n_routed_experts);
+    const gate_rank: usize = @intCast(mc.loop_gate_rank);
+    const num_layers: usize = @intCast(mc.num_hidden_layers);
+    const msg_span: usize = @intCast(mc.loop_end - mc.loop_start);
+    const sconv_k: usize = @intCast(mc.sconv_kernel_size);
+    const padded_vocab: usize = @intCast(mc.padded_vocab_size);
+    const vocab_size: usize = @intCast(mc.vocab_size);
 
     const PlanSpec = struct {
         name: []u8,
@@ -1991,6 +2135,7 @@ pub fn packInkling2Checkpoint(
                 .f16 => 2,
                 .f32 => 4,
                 .u8 => 1,
+                .u32 => 4,
                 else => return error.UnsupportedDType,
             };
             try list.append(al, .{
@@ -2008,15 +2153,15 @@ pub fn packInkling2Checkpoint(
     try addPlan(allocator, &specs, "embed_norm.weight", .f32, &.{H});
     try addPlan(allocator, &specs, "norm.weight", .f32, &.{H});
     try addPlan(allocator, &specs, "final_ar_q", .f32, &.{H});
-    try addPlan(allocator, &specs, "msg_queries", .f32, &.{ 12, 4, H });
+    try addPlan(allocator, &specs, "msg_queries", .f32, &.{ msg_span, 4, H });
     try addPlan(allocator, &specs, "lm_head.weight", .f16, &.{ vocab_size, H });
 
     var nbuf: [256]u8 = undefined;
     var kbuf: [256]u8 = undefined;
-    for (0..24) |l| {
-        const is_sliding = ((l + 1) % 6) != 0;
+    for (0..num_layers) |l| {
+        const is_sliding = mc.isSlidingLayer(@intCast(l));
         const g_ar: usize = if (is_sliding) 1 else 3;
-        const is_loop = (l >= 6 and l < 18);
+        const is_loop = mc.isLoopLayer(@intCast(l));
 
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.attn_ar_q", .{l}), .f32, &.{ g_ar, H });
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.mlp_ar_q", .{l}), .f32, &.{H});
@@ -2044,37 +2189,42 @@ pub fn packInkling2Checkpoint(
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.q_scale", .{l}), .f32, &.{q_ch});
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.rel_scale", .{l}), .f32, &.{nh * d_rel});
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.rel_proj_t", .{l}), .f16, &.{ rel_extent, d_rel });
-        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.k_conv_w", .{l}), .f32, &.{4 * kv_ch});
-        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.v_conv_w", .{l}), .f32, &.{4 * kv_ch});
-        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.post_attn_conv_w", .{l}), .f32, &.{4 * H});
-        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.post_mlp_conv_w", .{l}), .f32, &.{4 * H});
+        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.k_conv_w", .{l}), .f32, &.{sconv_k * kv_ch});
+        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.v_conv_w", .{l}), .f32, &.{sconv_k * kv_ch});
+        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.post_attn_conv_w", .{l}), .f32, &.{sconv_k * H});
+        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.post_mlp_conv_w", .{l}), .f32, &.{sconv_k * H});
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.w_router", .{l}), .f32, &.{ n_exp, H });
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.router_bias", .{l}), .f32, &.{n_exp});
 
         const gu_pref = try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.experts.gate_up", .{l});
-        const w1_b = try measureStackedHi2BlobBytes(&dir, gu_pref, n_exp, 2, 0, H);
-        const w3_b = try measureStackedHi2BlobBytes(&dir, gu_pref, n_exp, 2, 1, H);
+        const w1_b = try measureStackedHi2BlobBytes(&dir, gu_pref, mc.n_routed_experts, 2, 0, mc.hidden_size);
+        const w3_b = try measureStackedHi2BlobBytes(&dir, gu_pref, mc.n_routed_experts, 2, 1, mc.hidden_size);
         const dn_pref = try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.experts.down", .{l});
-        const w2_b = try measureStackedHi2BlobBytes(&dir, dn_pref, n_exp, 1, 0, inter);
+        const w2_b = try measureStackedHi2BlobBytes(&dir, dn_pref, mc.n_routed_experts, 1, 0, mc.intermediate_size);
 
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.w1.hi2blob", .{l}), .u8, &.{@intCast(w1_b)});
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.w3.hi2blob", .{l}), .u8, &.{@intCast(w3_b)});
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.w2.hi2blob", .{l}), .u8, &.{@intCast(w2_b)});
     }
 
-    // 2. ViT 23-layer plan
+    // 2. ViT encoder plan
+    const vd: usize = @intCast(mc.vis_hidden_size);
+    const vm: usize = @intCast(mc.vis_projection_hidden_dim);
+    const vis_layers: usize = @intCast(mc.vis_num_hidden_layers);
+    const vis_pos_len: usize = @as(usize, mc.vis_posemb_grid_size) * @as(usize, mc.vis_posemb_grid_size);
+    const vis_merge_sq: usize = @as(usize, mc.vis_adapter_merge_size) * @as(usize, mc.vis_adapter_merge_size);
+    const vis_patch_raw: usize = 3 * @as(usize, mc.vis_native_patch_size) * @as(usize, mc.vis_native_patch_size);
+    const vis_patch_cols: usize = ((vis_patch_raw + 63) / 64) * 64;
     const has_vis = (try dir.getTensor("model.visual.backbone.embeddings.patch_embedding.weight")) != null;
     if (has_vis) {
-        const vd: usize = 1024;
-        const vm: usize = 4096;
-        try addPlan(allocator, &specs, "vis.patch_w", .f16, &.{ vd, 1216 });
-        try addPlan(allocator, &specs, "vis.pos_emb", .f32, &.{ 1024, vd });
+        try addPlan(allocator, &specs, "vis.patch_w", .f16, &.{ vd, vis_patch_cols });
+        try addPlan(allocator, &specs, "vis.pos_emb", .f32, &.{ vis_pos_len, vd });
         try addPlan(allocator, &specs, "vis.cls", .f32, &.{vd});
         try addPlan(allocator, &specs, "vis.ln_pre_w", .f32, &.{vd});
         try addPlan(allocator, &specs, "vis.ln_pre_b", .f32, &.{vd});
-        try addPlan(allocator, &specs, "vis.proj_in_w", .f16, &.{ vm, 4 * vd });
+        try addPlan(allocator, &specs, "vis.proj_in_w", .f16, &.{ vm, vis_merge_sq * vd });
         try addPlan(allocator, &specs, "vis.proj_out_w", .f16, &.{ H, vm });
-        for (0..23) |vl| {
+        for (0..vis_layers) |vl| {
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "vis.L{d}.ln1_w", .{vl}), .f32, &.{vd});
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "vis.L{d}.ln1_b", .{vl}), .f32, &.{vd});
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "vis.L{d}.qkv_w", .{vl}), .f16, &.{ 3 * vd, vd });
@@ -2092,36 +2242,46 @@ pub fn packInkling2Checkpoint(
         }
     }
 
-    // 3. DSpark 3-layer plan
+    // 3. DSpark plan
+    const mr: usize = @intCast(mc.mtp_markov_rank);
+    const mi: usize = @intCast(mc.mtp_intermediate_size);
+    const mtp_layers: usize = @intCast(mc.mtp_num_hidden_layers);
+    const mtp_d: usize = @intCast(mc.mtp_head_dim);
+    const mtp_q_ch: usize = @as(usize, mc.mtp_num_attention_heads) * mtp_d;
+    const mtp_kv_ch: usize = @as(usize, mc.mtp_num_key_value_heads) * mtp_d;
+    const mtp_h: usize = @intCast(mc.mtp_hidden_size);
     const has_mtp = (dir.mtp_file != null);
     if (has_mtp) {
-        const mr: usize = 256;
-        const mi: usize = 9216;
         try addPlan(allocator, &specs, "mtp.fuse_weight", .f32, &.{ 4, 4 });
-        try addPlan(allocator, &specs, "mtp.dflare_backbone_w", .f16, &.{ 3, H });
-        try addPlan(allocator, &specs, "mtp.dflare_markov_w", .f16, &.{H});
-        try addPlan(allocator, &specs, "mtp.mask_embed", .f16, &.{H});
-        try addPlan(allocator, &specs, "mtp.norm_w", .f16, &.{H});
+        try addPlan(allocator, &specs, "mtp.dflare_backbone_w", .f16, &.{ mtp_layers, mtp_h });
+        try addPlan(allocator, &specs, "mtp.dflare_markov_w", .f16, &.{mtp_h});
+        try addPlan(allocator, &specs, "mtp.mask_embed", .f16, &.{mtp_h});
+        try addPlan(allocator, &specs, "mtp.norm_w", .f16, &.{mtp_h});
         try addPlan(allocator, &specs, "mtp.w1", .f16, &.{ padded_vocab, mr });
+        const draft_k: usize = @min(vocab_size, DEFAULT_DRAFT_VOCAB_SIZE);
+        try addPlan(allocator, &specs, "mtp.draft_vocab_ids", .u32, &.{draft_k});
         try addPlan(allocator, &specs, "mtp.rnn_wt", .f16, &.{ 2 * mr, 3 * mr });
-        try addPlan(allocator, &specs, "mtp.rnn_wh", .f16, &.{ 3 * mr, H });
-        try addPlan(allocator, &specs, "mtp.rnn_wf", .f16, &.{ 3 * mr, H });
+        try addPlan(allocator, &specs, "mtp.rnn_wh", .f16, &.{ 3 * mr, mtp_h });
+        try addPlan(allocator, &specs, "mtp.rnn_wf", .f16, &.{ 3 * mr, mtp_h });
         try addPlan(allocator, &specs, "mtp.rnn_bias", .f32, &.{3 * mr});
-        try addPlan(allocator, &specs, "mtp.hidden_out_w", .f16, &.{ H, mr });
-        try addPlan(allocator, &specs, "mtp.hidden_out_b", .f32, &.{H});
-        for (0..3) |dl| {
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.input_ln_w", .{dl}), .f16, &.{H});
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.post_ln_w", .{dl}), .f16, &.{H});
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.qkv_w", .{dl}), .f16, &.{ q_ch + 2 * kv_ch, H });
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.kvctx_w", .{dl}), .f16, &.{ 2 * kv_ch, H });
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.o_w", .{dl}), .f16, &.{ H, q_ch });
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.q_norm_w", .{dl}), .f16, &.{D});
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.k_norm_w", .{dl}), .f16, &.{D});
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.kctx_norm_w", .{dl}), .f16, &.{D});
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.gate_up_w", .{dl}), .f16, &.{ 2 * mi, H });
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.down_w", .{dl}), .f16, &.{ H, mi });
+        try addPlan(allocator, &specs, "mtp.hidden_out_w", .f16, &.{ mtp_h, mr });
+        try addPlan(allocator, &specs, "mtp.hidden_out_b", .f32, &.{mtp_h});
+        for (0..mtp_layers) |dl| {
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.input_ln_w", .{dl}), .f16, &.{mtp_h});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.post_ln_w", .{dl}), .f16, &.{mtp_h});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.qkv_w", .{dl}), .f16, &.{ mtp_q_ch + 2 * mtp_kv_ch, mtp_h });
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.kvctx_w", .{dl}), .f16, &.{ 2 * mtp_kv_ch, mtp_h });
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.o_w", .{dl}), .f16, &.{ mtp_h, mtp_q_ch });
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.q_norm_w", .{dl}), .f16, &.{mtp_d});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.k_norm_w", .{dl}), .f16, &.{mtp_d});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.kctx_norm_w", .{dl}), .f16, &.{mtp_d});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.gate_up_w", .{dl}), .f16, &.{ 2 * mi, mtp_h });
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "mtp.L{d}.down_w", .{dl}), .f16, &.{ mtp_h, mi });
         }
     }
+
+    if (cfg_json_bytes) |b| try addPlan(allocator, &specs, "meta.config_json", .u8, &.{b.len});
+    if (gen_json_bytes) |gb| try addPlan(allocator, &specs, "meta.generation_config_json", .u8, &.{gb.len});
 
     // Build PackPlanItem slice with exact byte lengths for PackStreamWriter.begin.
     var plan_items = try allocator.alloc(PackPlanItem, specs.items.len);
@@ -2138,11 +2298,11 @@ pub fn packInkling2Checkpoint(
     const meta = ModelMeta{
         .tp_world = 1,
         .tp_rank = 0,
-        .hidden_size = H,
-        .num_layers = 24,
-        .vocab_size = vocab_size,
-        .n_experts = n_exp,
-        .intermediate_size = inter,
+        .hidden_size = @intCast(H),
+        .num_layers = @intCast(num_layers),
+        .vocab_size = @intCast(vocab_size),
+        .n_experts = @intCast(n_exp),
+        .intermediate_size = @intCast(inter),
         .flags = (@as(u32, if (has_vis) 1 else 0)) | (@as(u32, if (has_mtp) 2 else 0)) | 4 | PACK_FLAG_SINGLE_COPY_MOE, // bit2=split_w13, bit3=single_copy_moe
     };
 
@@ -2195,9 +2355,9 @@ pub fn packInkling2Checkpoint(
     var sbuf0: [256]u8 = undefined;
     var sbuf1: [256]u8 = undefined;
     var sbuf2: [256]u8 = undefined;
-    for (0..24) |l| {
-        const is_sliding = ((l + 1) % 6) != 0;
-        const is_loop = (l >= 6 and l < 18);
+    for (0..num_layers) |l| {
+        const is_sliding = mc.isSlidingLayer(@intCast(l));
+        const is_loop = mc.isLoopLayer(@intCast(l));
 
         if (l == 0) {
             const z = try allocator.alloc(u8, H * 4);
@@ -2308,36 +2468,35 @@ pub fn packInkling2Checkpoint(
 
         const gu_pref = try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.experts.gate_up", .{l});
         {
-            const b1 = try buildStackedHi2Blob(allocator, &dir, gu_pref, n_exp, 2, 0, H, 0);
+            const b1 = try buildStackedHi2Blob(allocator, &dir, gu_pref, mc.n_routed_experts, 2, 0, mc.hidden_size, 0);
             defer allocator.free(b1);
             try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L{d}.w1.hi2blob", .{l}), b1);
         }
         {
-            const b3 = try buildStackedHi2Blob(allocator, &dir, gu_pref, n_exp, 2, 1, H, inter);
+            const b3 = try buildStackedHi2Blob(allocator, &dir, gu_pref, mc.n_routed_experts, 2, 1, mc.hidden_size, @intCast(mc.intermediate_size));
             defer allocator.free(b3);
             try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L{d}.w3.hi2blob", .{l}), b3);
         }
         const dn_pref = try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.experts.down", .{l});
         {
-            const b2 = try buildStackedHi2Blob(allocator, &dir, dn_pref, n_exp, 1, 0, inter, 0);
+            const b2 = try buildStackedHi2Blob(allocator, &dir, dn_pref, mc.n_routed_experts, 1, 0, mc.intermediate_size, 0);
             defer allocator.free(b2);
             try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L{d}.w2.hi2blob", .{l}), b2);
         }
-        try out.print("[pack] layer {d}/24 done\n", .{l + 1});
+        try out.print("[pack] layer {d}/{d} done\n", .{ l + 1, num_layers });
         try out.flush();
     }
 
     if (has_vis) {
-        const vd: usize = 1024;
         {
             const pw_raw = try tensorBytesConverted(allocator, try getTensorReq(&dir, "model.visual.backbone.embeddings.patch_embedding.weight"), .f16);
             defer allocator.free(pw_raw);
             const pw_src = std.mem.bytesAsSlice(u16, pw_raw);
-            const pw_pad = try allocator.alloc(u16, vd * 1216);
+            const pw_pad = try allocator.alloc(u16, vd * vis_patch_cols);
             defer allocator.free(pw_pad);
             @memset(pw_pad, 0);
             for (0..vd) |r_i| {
-                @memcpy(pw_pad[r_i * 1216 ..][0..1200], pw_src[r_i * 1200 ..][0..1200]);
+                @memcpy(pw_pad[r_i * vis_patch_cols ..][0..vis_patch_raw], pw_src[r_i * vis_patch_raw ..][0..vis_patch_raw]);
             }
             try sw.writeNextEntry("vis.patch_w", std.mem.sliceAsBytes(pw_pad));
         }
@@ -2358,7 +2517,7 @@ pub fn packInkling2Checkpoint(
         try writeConv(allocator, &sw, &dir, "model.visual.backbone.ln_pre.bias", "vis.ln_pre_b", .f32);
         try writeConv(allocator, &sw, &dir, "model.visual.proj_in.weight", "vis.proj_in_w", .f16);
         try writeConv(allocator, &sw, &dir, "model.visual.proj_out.weight", "vis.proj_out_w", .f16);
-        for (0..23) |vl| {
+        for (0..vis_layers) |vl| {
             try writeConv(allocator, &sw, &dir, try std.fmt.bufPrint(&sbuf0, "model.visual.backbone.layers.{d}.ln_1.weight", .{vl}), try std.fmt.bufPrint(&nbuf, "vis.L{d}.ln1_w", .{vl}), .f32);
             try writeConv(allocator, &sw, &dir, try std.fmt.bufPrint(&sbuf0, "model.visual.backbone.layers.{d}.ln_1.bias", .{vl}), try std.fmt.bufPrint(&nbuf, "vis.L{d}.ln1_b", .{vl}), .f32);
             {
@@ -2388,33 +2547,52 @@ pub fn packInkling2Checkpoint(
             try writeConv(allocator, &sw, &dir, try std.fmt.bufPrint(&sbuf0, "model.visual.backbone.layers.{d}.mlp.c_proj.bias", .{vl}), try std.fmt.bufPrint(&nbuf, "vis.L{d}.proj_b", .{vl}), .f32);
             try writeConv(allocator, &sw, &dir, try std.fmt.bufPrint(&sbuf0, "model.visual.backbone.layers.{d}.ls_2.gamma", .{vl}), try std.fmt.bufPrint(&nbuf, "vis.L{d}.ls2_gamma", .{vl}), .f32);
         }
-        try out.print("[pack] ViT 23L done\n", .{});
+        try out.print("[pack] ViT {d}L done\n", .{vis_layers});
         try out.flush();
     }
 
     if (has_mtp) {
-        const mr: usize = 256;
-        const mi: usize = 9216;
         try writeConv(allocator, &sw, &dir, "fuse_weight", "mtp.fuse_weight", .f32);
         {
-            const ks = [_][]const u8{
-                "layers.0.dflare_norm.weight",
-                "layers.1.dflare_norm.weight",
-                "layers.2.dflare_norm.weight",
-            };
-            try writeStacked(allocator, &sw, &dir, &ks, "mtp.dflare_backbone_w", .f16);
+            var dks = try allocator.alloc([]const u8, mtp_layers);
+            defer allocator.free(dks);
+            var dks_buf = try allocator.alloc([]u8, mtp_layers);
+            defer {
+                for (dks_buf) |b| allocator.free(b);
+                allocator.free(dks_buf);
+            }
+            for (0..mtp_layers) |dl| {
+                dks_buf[dl] = try std.fmt.allocPrint(allocator, "layers.{d}.dflare_norm.weight", .{dl});
+                dks[dl] = dks_buf[dl];
+            }
+            try writeStacked(allocator, &sw, &dir, dks, "mtp.dflare_backbone_w", .f16);
         }
         try writeConv(allocator, &sw, &dir, "markov_head.dflare_norm.weight", "mtp.dflare_markov_w", .f16);
         try writeConv(allocator, &sw, &dir, "mask_embed", "mtp.mask_embed", .f16);
         try writeConv(allocator, &sw, &dir, "norm.weight", "mtp.norm_w", .f16);
-        try writeConv(allocator, &sw, &dir, "markov_head.markov_w1.weight", "mtp.w1", .f16);
+        {
+            const w1_u16 = try loadTensorAsF16U16(allocator, &dir, "markov_head.markov_w1.weight");
+            defer allocator.free(w1_u16);
+            try sw.writeNextEntry("mtp.w1", std.mem.sliceAsBytes(w1_u16));
+            const w1_res = (try dir.getTensor("markov_head.markov_w1.weight")).?;
+            const w1_cols: usize = if (w1_res.meta.ndim >= 2) @intCast(w1_res.meta.shape[1]) else 256;
+            const draft_ids = try computeHotVocabIdsFromMarkovW1(
+                allocator,
+                w1_u16,
+                w1_cols,
+                @intCast(vocab_size),
+                DEFAULT_DRAFT_VOCAB_SIZE,
+            );
+            defer allocator.free(draft_ids);
+            try sw.writeNextEntry("mtp.draft_vocab_ids", std.mem.sliceAsBytes(draft_ids));
+        }
 
-        // Split markov_head.rnn_proj.weight [3R=768, 2R+2H=5120] -> rnn_wt [2R, 3R], rnn_wh [3R, H], rnn_wf [3R, H]
+        // Split markov_head.rnn_proj.weight [3R, 2R+2H] -> rnn_wt [2R, 3R], rnn_wh [3R, H], rnn_wf [3R, H]
         {
             const rp_raw = try tensorBytesConverted(allocator, try getTensorReq(&dir, "markov_head.rnn_proj.weight"), .f16);
             defer allocator.free(rp_raw);
             const rp = std.mem.bytesAsSlice(u16, rp_raw);
-            const cols_tot = 2 * mr + 2 * H;
+            const cols_tot = 2 * mr + 2 * mtp_h;
 
             const wt = try allocator.alloc(u16, (2 * mr) * (3 * mr));
             defer allocator.free(wt);
@@ -2425,13 +2603,13 @@ pub fn packInkling2Checkpoint(
             }
             try sw.writeNextEntry("mtp.rnn_wt", std.mem.sliceAsBytes(wt));
 
-            const wh = try allocator.alloc(u16, (3 * mr) * H);
+            const wh = try allocator.alloc(u16, (3 * mr) * mtp_h);
             defer allocator.free(wh);
-            const wf = try allocator.alloc(u16, (3 * mr) * H);
+            const wf = try allocator.alloc(u16, (3 * mr) * mtp_h);
             defer allocator.free(wf);
             for (0..(3 * mr)) |r_i| {
-                @memcpy(wh[r_i * H ..][0..H], rp[r_i * cols_tot + 2 * mr ..][0..H]);
-                @memcpy(wf[r_i * H ..][0..H], rp[r_i * cols_tot + 2 * mr + H ..][0..H]);
+                @memcpy(wh[r_i * mtp_h ..][0..mtp_h], rp[r_i * cols_tot + 2 * mr ..][0..mtp_h]);
+                @memcpy(wf[r_i * mtp_h ..][0..mtp_h], rp[r_i * cols_tot + 2 * mr + mtp_h ..][0..mtp_h]);
             }
             try sw.writeNextEntry("mtp.rnn_wh", std.mem.sliceAsBytes(wh));
             try sw.writeNextEntry("mtp.rnn_wf", std.mem.sliceAsBytes(wf));
@@ -2441,7 +2619,7 @@ pub fn packInkling2Checkpoint(
         try writeConv(allocator, &sw, &dir, "markov_head.hidden_out.weight", "mtp.hidden_out_w", .f16);
         try writeConv(allocator, &sw, &dir, "markov_head.hidden_out.bias", "mtp.hidden_out_b", .f32);
 
-        for (0..3) |dl| {
+        for (0..mtp_layers) |dl| {
             try writeConv(allocator, &sw, &dir, try std.fmt.bufPrint(&sbuf0, "layers.{d}.input_layernorm.weight", .{dl}), try std.fmt.bufPrint(&nbuf, "mtp.L{d}.input_ln_w", .{dl}), .f16);
             try writeConv(allocator, &sw, &dir, try std.fmt.bufPrint(&sbuf0, "layers.{d}.post_attention_layernorm.weight", .{dl}), try std.fmt.bufPrint(&nbuf, "mtp.L{d}.post_ln_w", .{dl}), .f16);
             {
@@ -2472,19 +2650,22 @@ pub fn packInkling2Checkpoint(
                 defer allocator.free(u_raw);
                 const g16 = std.mem.bytesAsSlice(u16, g_raw);
                 const u16s = std.mem.bytesAsSlice(u16, u_raw);
-                const gu = try allocator.alloc(u16, 2 * mi * H);
+                const gu = try allocator.alloc(u16, 2 * mi * mtp_h);
                 defer allocator.free(gu);
                 for (0..mi) |r_i| {
-                    @memcpy(gu[(2 * r_i) * H ..][0..H], g16[r_i * H ..][0..H]);
-                    @memcpy(gu[(2 * r_i + 1) * H ..][0..H], u16s[r_i * H ..][0..H]);
+                    @memcpy(gu[(2 * r_i) * mtp_h ..][0..mtp_h], g16[r_i * mtp_h ..][0..mtp_h]);
+                    @memcpy(gu[(2 * r_i + 1) * mtp_h ..][0..mtp_h], u16s[r_i * mtp_h ..][0..mtp_h]);
                 }
                 try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "mtp.L{d}.gate_up_w", .{dl}), std.mem.sliceAsBytes(gu));
             }
             try writeConv(allocator, &sw, &dir, try std.fmt.bufPrint(&sbuf0, "layers.{d}.mlp.down_proj.weight", .{dl}), try std.fmt.bufPrint(&nbuf, "mtp.L{d}.down_w", .{dl}), .f16);
         }
-        try out.print("[pack] DSpark 3L done\n", .{});
+        try out.print("[pack] DSpark {d}L done\n", .{mtp_layers});
         try out.flush();
     }
+
+    if (cfg_json_bytes) |b| try sw.writeNextEntry("meta.config_json", b);
+    if (gen_json_bytes) |gb| try sw.writeNextEntry("meta.generation_config_json", gb);
 
     const hdr = try sw.finish();
     try out.print("[PASS] pack_inkling2_checkpoint ({s}): entries={d} payload={d:.2} GiB sha256_ok=true\n", .{
@@ -3067,4 +3248,24 @@ test "sliceRowShardedHi2Blob and sliceKShardedHi2Blob preserve K-first layout an
     try fillExpertDescsFromBlob(k_single, 0x4000_0000, &rs_descs, null, null);
     try std.testing.expectEqual(@as(u64, 0), rs_descs[0].w_i4_i8_va);
     try std.testing.expect(rs_descs[0].row_scale_i8_va != 0);
+}
+
+test "computeHotVocabIdsFromMarkovW1 ranks rows within vocab_size and excludes padding" {
+    const allocator = std.testing.allocator;
+    // 6 total rows (padded=6, vocab_size=5), cols=2.
+    // Row 5 (padding) has huge weights and MUST be ignored; top-3 in 0..5 are {1, 3, 4} -> sorted ascending.
+    const vals = [_]f16{
+        0.1, 0.1, // row 0: 0.02
+        2.0, 1.0, // row 1: 5.0
+        0.2, 0.2, // row 2: 0.08
+        1.5, 1.5, // row 3: 4.5
+        3.0, 0.0, // row 4: 9.0
+        99.0, 99.0, // row 5: padding >= vocab_size
+    };
+    var bits: [vals.len]u16 = undefined;
+    for (vals, 0..) |v, i| bits[i] = @bitCast(v);
+
+    const hot = try computeHotVocabIdsFromMarkovW1(allocator, &bits, 2, 5, 3);
+    defer allocator.free(hot);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 3, 4 }, hot);
 }

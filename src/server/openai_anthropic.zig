@@ -252,8 +252,18 @@ fn appendContentValue(
 }
 
 pub fn parseApiRequest(allocator: std.mem.Allocator, method: []const u8, target: []const u8, body: []const u8) !ParsedApiRequest {
+    return parseApiRequestWithDefault(allocator, method, target, body, "inkling-2-mini");
+}
+
+pub fn parseApiRequestWithDefault(
+    allocator: std.mem.Allocator,
+    method: []const u8,
+    target: []const u8,
+    body: []const u8,
+    default_model_name: []const u8,
+) !ParsedApiRequest {
     const route = matchRoute(method, target);
-    var model_name: []u8 = try allocator.dupe(u8, "inkling-2-mini");
+    var model_name: []u8 = try allocator.dupe(u8, default_model_name);
     errdefer allocator.free(model_name);
 
     var prompt = std.ArrayList(u8).empty;
@@ -413,11 +423,36 @@ pub fn formatHealthJson(allocator: std.mem.Allocator) ![]u8 {
     return try allocator.dupe(u8, "{\"status\":\"ok\",\"engine\":\"hix2\",\"backend\":\"kfd_aql\",\"zero_rocm\":true}\n");
 }
 
-pub fn formatModelsJson(allocator: std.mem.Allocator) ![]u8 {
-    return try allocator.dupe(
-        u8,
-        "{\"object\":\"list\",\"data\":[{\"id\":\"inkling-2-mini\",\"object\":\"model\",\"owned_by\":\"hix2\"}]}\n",
-    );
+fn appendJsonEscapedString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    try out.append(allocator, '"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            else => {
+                if (c < 0x20) {
+                    var esc: [6]u8 = undefined;
+                    _ = try std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{c});
+                    try out.appendSlice(allocator, &esc);
+                } else {
+                    try out.append(allocator, c);
+                }
+            },
+        }
+    }
+    try out.append(allocator, '"');
+}
+
+pub fn formatModelsJson(allocator: std.mem.Allocator, model_id: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"object\":\"list\",\"data\":[{\"id\":");
+    try appendJsonEscapedString(allocator, &out, model_id);
+    try out.appendSlice(allocator, ",\"object\":\"model\",\"owned_by\":\"hix2\"}]}\n");
+    return try out.toOwnedSlice(allocator);
 }
 
 pub fn formatApiErrorJson(allocator: std.mem.Allocator, err_type: []const u8, message: []const u8) ![]u8 {
@@ -757,4 +792,16 @@ test "Prometheus /metrics, error JSON formatting, and video_url frame-list parsi
     // Raw video container URI cleanly returns error.UnsupportedMediaType (mapped to HTTP 422)
     const raw_vid_body = "{\"model\":\"inkling-2-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,AAAA\"}}]}]}";
     try std.testing.expectError(error.UnsupportedMediaType, parseApiRequest(allocator, "POST", "/v1/chat/completions", raw_vid_body));
+}
+
+test "formatModelsJson escapes custom served model ids and parseApiRequestWithDefault uses default" {
+    const allocator = std.testing.allocator;
+    const j = try formatModelsJson(allocator, "BlivionIaG/Inkling-2-Mini-HI2-3.5bpw");
+    defer allocator.free(j);
+    try std.testing.expect(std.mem.indexOf(u8, j, "\"id\":\"BlivionIaG/Inkling-2-Mini-HI2-3.5bpw\"") != null);
+
+    const no_model = "{\"prompt\":\"hello\"}";
+    var req = try parseApiRequestWithDefault(allocator, "POST", "/v1/completions", no_model, "custom/model-1");
+    defer req.deinit();
+    try std.testing.expectEqualStrings("custom/model-1", req.model_name);
 }
