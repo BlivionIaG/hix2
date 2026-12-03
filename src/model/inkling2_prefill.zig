@@ -25,6 +25,8 @@ comptime {
     if (@sizeOf(abi.Hix2PrefillKvPrepArgs) != 120) @compileError("Hix2PrefillKvPrepArgs size mismatch");
     if (@sizeOf(abi.Hix2PrefillKvStateCommitArgs) != 48) @compileError("Hix2PrefillKvStateCommitArgs size mismatch");
     if (@sizeOf(abi.Hix2PrefillAttnArgs) != 144) @compileError("Hix2PrefillAttnArgs size mismatch");
+    if (@sizeOf(abi.Hix2PrefillAttnSplitArgs) != 176) @compileError("Hix2PrefillAttnSplitArgs size mismatch");
+    if (@sizeOf(abi.Hix2PrefillAttnCombineArgs) != 72) @compileError("Hix2PrefillAttnCombineArgs size mismatch");
     if (@sizeOf(abi.Hix2PrefillEmbedArgs) != 48) @compileError("Hix2PrefillEmbedArgs size mismatch");
     if (@sizeOf(abi.Hix2PrefillAttnResArgs) != 80) @compileError("Hix2PrefillAttnResArgs size mismatch");
     if (@sizeOf(abi.Hix2PrefillMsgPrepArgs) != 48) @compileError("Hix2PrefillMsgPrepArgs size mismatch");
@@ -77,6 +79,9 @@ pub const Phase3Kernels = struct {
     kv_state_commit: hal.KernelDesc,
     attn_tiled_fp16: hal.KernelDesc,
     attn_tiled_i8: hal.KernelDesc,
+    attn_l3_split_fp16: hal.KernelDesc,
+    attn_l3_split_i8: hal.KernelDesc,
+    attn_l3_combine: hal.KernelDesc,
     embed_norm: hal.KernelDesc,
     attn_res: hal.KernelDesc,
     msg_gate_prep: hal.KernelDesc,
@@ -117,6 +122,9 @@ const PrefillWorkspace = struct {
     dyn_k_s: ArenaMod.VramSlice,
     dyn_v_s: ArenaMod.VramSlice,
     attn_out_s: ArenaMod.VramSlice,
+    split_o_s: ArenaMod.VramSlice,
+    split_m_s: ArenaMod.VramSlice,
+    split_l_s: ArenaMod.VramSlice,
     o_out_s: ArenaMod.VramSlice,
     post_attn_s: ArenaMod.VramSlice,
     ln2_s: ArenaMod.VramSlice,
@@ -145,7 +153,8 @@ const PrefillWorkspace = struct {
         const pairs = max_chunk * top_k;
         const max_ctas = (pairs + 31) / 32 + EXPERT_MOD;
 
-        var arena = try ArenaMod.VramArena.init(device, 0, 512 * 1024 * 1024, kind);
+        const arena_bytes: usize = if (max_chunk <= 512) 640 * 1024 * 1024 else 1024 * 1024 * 1024;
+        var arena = try ArenaMod.VramArena.init(device, 0, arena_bytes, kind);
         errdefer arena.deinit(device);
 
         var mt_w13: u32 = 1;
@@ -183,6 +192,9 @@ const PrefillWorkspace = struct {
             .dyn_k_s = try arena.alloc(max_chunk * nkv * 4 * @sizeOf(f32), 64),
             .dyn_v_s = try arena.alloc(max_chunk * nkv * 4 * @sizeOf(f32), 64),
             .attn_out_s = try arena.alloc(max_chunk * q_ch * @sizeOf(u16), 64),
+            .split_o_s = try arena.alloc(abi.HIX2_PREFILL_MAX_SPLITS * max_chunk * nh * D * @sizeOf(f32), 64),
+            .split_m_s = try arena.alloc(abi.HIX2_PREFILL_MAX_SPLITS * max_chunk * nh * @sizeOf(f32), 64),
+            .split_l_s = try arena.alloc(abi.HIX2_PREFILL_MAX_SPLITS * max_chunk * nh * @sizeOf(f32), 64),
             .o_out_s = try arena.alloc(max_chunk * H * @sizeOf(u16), 64),
             .post_attn_s = try arena.alloc(max_chunk * H * @sizeOf(f32), 64),
             .ln2_s = try arena.alloc(max_chunk * H * @sizeOf(u16), 64),
@@ -205,6 +217,15 @@ const PrefillWorkspace = struct {
         self.arena.deinit(device);
     }
 };
+
+fn computePrefillL3Splits(pos_start: u32, cur_m: u32, window: u32) struct { num_splits: u32, tiles_per_split: u32 } {
+    if (window > 0) return .{ .num_splits = 1, .tiles_per_split = 0 };
+    const t1: u32 = (pos_start + cur_m + 63) / 64;
+    if (t1 <= 32) return .{ .num_splits = 1, .tiles_per_split = 0 };
+    const num_splits: u32 = if (t1 <= 256) 4 else 8;
+    const tps: u32 = (t1 + num_splits - 1) / num_splits;
+    return .{ .num_splits = num_splits, .tiles_per_split = tps };
+}
 
 fn submitDenseGemm(
     device: hal.DeviceHAL,
@@ -838,7 +859,8 @@ pub fn runPrefill48Visit(
     try m.device.copyH2D(ws.arena.buf, ws.tokens_s.offset, std.mem.sliceAsBytes(prompt_tokens));
 
     var pos: usize = 0;
-    while (pos < prompt_tokens.len) {
+    var chunk_idx: usize = 0;
+    while (pos < prompt_tokens.len) : (chunk_idx += 1) {
         const cur_m: usize = @min(chunk_size, prompt_tokens.len - pos);
         const cur_m_u32: u32 = @intCast(cur_m);
         const pos_u32: u32 = @intCast(pos);
@@ -1061,37 +1083,93 @@ pub fn runPrefill48Visit(
             };
             try m.device.submitKernel(q, k.kv_state_commit, .{ nkv, 1, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kvc), null);
 
-            // Stage C2+C3: Tiled FlashAttention
-            const at_args = abi.Hix2PrefillAttnArgs{
-                .q_raw_va = ws.q_raw_s.va,
-                .q_scale_va = lay.q_scale_va,
-                .rel_raw_va = ws.rel_raw_s.va,
-                .rel_scale_va = lay.rel_scale_va,
-                .rel_proj_t_va = lay.rel_proj_t_va,
-                .sinks_va = ws.sinks_s.va,
-                .gate_raw_va = ws.gate_raw_s.va,
-                .kv_pool_va = vis.kv_pool_va,
-                .block_table_va = vis.block_table_va,
-                .out_va = ws.attn_out_s.va,
-                .m_tokens = cur_m_u32,
-                .seq_pos_start = pos_u32,
-                .num_heads = nh,
-                .num_kv_heads = nkv,
-                .head_dim = D,
-                .d_rel = cfg.d_rel,
-                .rel_extent = cfg.rel_extent,
-                .window = ve.window,
-                .kv_mode = @intFromEnum(kv_mode),
-                .block_size = PagerMod.BLOCK_SIZE,
-                .qk_clip = cfg.qk_l2_clip_threshold,
-                .rel_clip = cfg.rel_l2_clip_threshold,
-                .log_alpha = cfg.log_scaling_alpha,
-                .log_n_floor = @floatFromInt(cfg.log_scaling_n_floor),
-                .out_stride = q_ch,
-                .pad = 0,
-            };
-            const attn_k = if (kv_mode == .fp16) k.attn_tiled_fp16 else k.attn_tiled_i8;
-            try m.device.submitKernel(q, attn_k, .{ (cur_m_u32 + 15) / 16, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at_args), null);
+            // Stage C2+C3: Tiled FlashAttention (Infinity Cache L3 Split-KV for long full-attention contexts)
+            const q_tiles: u32 = (cur_m_u32 + 15) / 16;
+            const l3_cfg = computePrefillL3Splits(pos_u32, cur_m_u32, ve.window);
+            if (l3_cfg.num_splits == 1) {
+                const at_args = abi.Hix2PrefillAttnArgs{
+                    .q_raw_va = ws.q_raw_s.va,
+                    .q_scale_va = lay.q_scale_va,
+                    .rel_raw_va = ws.rel_raw_s.va,
+                    .rel_scale_va = lay.rel_scale_va,
+                    .rel_proj_t_va = lay.rel_proj_t_va,
+                    .sinks_va = ws.sinks_s.va,
+                    .gate_raw_va = ws.gate_raw_s.va,
+                    .kv_pool_va = vis.kv_pool_va,
+                    .block_table_va = vis.block_table_va,
+                    .out_va = ws.attn_out_s.va,
+                    .m_tokens = cur_m_u32,
+                    .seq_pos_start = pos_u32,
+                    .num_heads = nh,
+                    .num_kv_heads = nkv,
+                    .head_dim = D,
+                    .d_rel = cfg.d_rel,
+                    .rel_extent = cfg.rel_extent,
+                    .window = ve.window,
+                    .kv_mode = @intFromEnum(kv_mode),
+                    .block_size = PagerMod.BLOCK_SIZE,
+                    .qk_clip = cfg.qk_l2_clip_threshold,
+                    .rel_clip = cfg.rel_l2_clip_threshold,
+                    .log_alpha = cfg.log_scaling_alpha,
+                    .log_n_floor = @floatFromInt(cfg.log_scaling_n_floor),
+                    .out_stride = q_ch,
+                    .pad = 0,
+                };
+                const attn_k = if (kv_mode == .fp16) k.attn_tiled_fp16 else k.attn_tiled_i8;
+                try m.device.submitKernel(q, attn_k, .{ q_tiles, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at_args), null);
+            } else {
+                const sp_args = abi.Hix2PrefillAttnSplitArgs{
+                    .q_raw_va = ws.q_raw_s.va,
+                    .q_scale_va = lay.q_scale_va,
+                    .rel_raw_va = ws.rel_raw_s.va,
+                    .rel_scale_va = lay.rel_scale_va,
+                    .rel_proj_t_va = lay.rel_proj_t_va,
+                    .sinks_va = ws.sinks_s.va,
+                    .gate_raw_va = ws.gate_raw_s.va,
+                    .kv_pool_va = vis.kv_pool_va,
+                    .block_table_va = vis.block_table_va,
+                    .out_va = ws.attn_out_s.va,
+                    .split_o_va = ws.split_o_s.va,
+                    .split_m_va = ws.split_m_s.va,
+                    .split_l_va = ws.split_l_s.va,
+                    .m_tokens = cur_m_u32,
+                    .seq_pos_start = pos_u32,
+                    .num_heads = nh,
+                    .num_kv_heads = nkv,
+                    .head_dim = D,
+                    .d_rel = cfg.d_rel,
+                    .rel_extent = cfg.rel_extent,
+                    .window = ve.window,
+                    .kv_mode = @intFromEnum(kv_mode),
+                    .block_size = PagerMod.BLOCK_SIZE,
+                    .qk_clip = cfg.qk_l2_clip_threshold,
+                    .rel_clip = cfg.rel_l2_clip_threshold,
+                    .log_alpha = cfg.log_scaling_alpha,
+                    .log_n_floor = @floatFromInt(cfg.log_scaling_n_floor),
+                    .out_stride = q_ch,
+                    .num_splits = l3_cfg.num_splits,
+                    .tiles_per_split = l3_cfg.tiles_per_split,
+                    .pad = 0,
+                };
+                const split_k = if (kv_mode == .fp16) k.attn_l3_split_fp16 else k.attn_l3_split_i8;
+                try m.device.submitKernel(q, split_k, .{ q_tiles, nkv, l3_cfg.num_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_args), null);
+
+                const cb_args = abi.Hix2PrefillAttnCombineArgs{
+                    .split_o_va = ws.split_o_s.va,
+                    .split_m_va = ws.split_m_s.va,
+                    .split_l_va = ws.split_l_s.va,
+                    .sinks_va = ws.sinks_s.va,
+                    .gate_raw_va = ws.gate_raw_s.va,
+                    .out_va = ws.attn_out_s.va,
+                    .m_tokens = cur_m_u32,
+                    .num_heads = nh,
+                    .head_dim = D,
+                    .num_splits = l3_cfg.num_splits,
+                    .out_stride = q_ch,
+                    .pad = 0,
+                };
+                try m.device.submitKernel(q, k.attn_l3_combine, .{ cur_m_u32, nh, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&cb_args), null);
+            }
 
             // Stage D1: O_proj
             const o_seg = [_]abi.Hix2DenseGemmSeg{
@@ -1349,6 +1427,9 @@ pub fn runPrefill48Visit(
                 .softcap = SOFTCAP,
             };
             try m.device.submitKernel(q, k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), sig);
+            try m.device.waitSignal(q, sig, 60_000_000_000);
+        } else if ((chunk_idx + 1) % 16 == 0) {
+            try m.device.submitBarrier(q, &.{}, sig);
             try m.device.waitSignal(q, sig, 60_000_000_000);
         }
 
@@ -1880,6 +1961,90 @@ fn testPrefillAttnTiled(
                 M, win, @tagName(mode), st.rel_l2, st.max_abs,
             });
             try out.flush();
+
+            // Verify Infinity Cache L3 split-KV + combine parity vs BOTH CPU FP64 and single-pass GPU output
+            const split_out_s = try arena.alloc(M * q_ch * @sizeOf(u16), 64);
+            const split_o_s = try arena.alloc(8 * M * nh * D * @sizeOf(f32), 64);
+            const split_m_s = try arena.alloc(8 * M * nh * @sizeOf(f32), 64);
+            const split_l_s = try arena.alloc(8 * M * nh * @sizeOf(f32), 64);
+            const gpu_split_out = try allocator.alloc(u16, M * q_ch);
+            defer allocator.free(gpu_split_out);
+            const got_sp_f = try allocator.alloc(f32, M * q_ch);
+            defer allocator.free(got_sp_f);
+
+            const split_tests = [_]struct { ns: u32, tps: u32 }{
+                .{ .ns = 4, .tps = 5 },
+                .{ .ns = 8, .tps = 3 },
+            };
+            const sk = if (mode == .fp16) k.attn_l3_split_fp16 else k.attn_l3_split_i8;
+            for (split_tests) |st_cfg| {
+                const sp_a = abi.Hix2PrefillAttnSplitArgs{
+                    .q_raw_va = q_raw_s.va,
+                    .q_scale_va = qs_s.va,
+                    .rel_raw_va = rel_raw_s.va,
+                    .rel_scale_va = rs_s.va,
+                    .rel_proj_t_va = rp_s.va,
+                    .sinks_va = sinks_s.va,
+                    .gate_raw_va = gate_raw_s.va,
+                    .kv_pool_va = pool_s.va,
+                    .block_table_va = bt_s.va,
+                    .out_va = split_out_s.va,
+                    .split_o_va = split_o_s.va,
+                    .split_m_va = split_m_s.va,
+                    .split_l_va = split_l_s.va,
+                    .m_tokens = M,
+                    .seq_pos_start = seq_pos_start,
+                    .num_heads = nh,
+                    .num_kv_heads = nkv,
+                    .head_dim = D,
+                    .d_rel = cfg.d_rel,
+                    .rel_extent = cfg.rel_extent,
+                    .window = win,
+                    .kv_mode = @intFromEnum(mode),
+                    .block_size = PagerMod.BLOCK_SIZE,
+                    .qk_clip = cfg.qk_l2_clip_threshold,
+                    .rel_clip = cfg.rel_l2_clip_threshold,
+                    .log_alpha = cfg.log_scaling_alpha,
+                    .log_n_floor = @floatFromInt(cfg.log_scaling_n_floor),
+                    .out_stride = q_ch,
+                    .num_splits = st_cfg.ns,
+                    .tiles_per_split = st_cfg.tps,
+                    .pad = 0,
+                };
+                try device.submitKernel(q, sk, .{ (M + 15) / 16, nkv, st_cfg.ns }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_a), null);
+
+                const cb_a = abi.Hix2PrefillAttnCombineArgs{
+                    .split_o_va = split_o_s.va,
+                    .split_m_va = split_m_s.va,
+                    .split_l_va = split_l_s.va,
+                    .sinks_va = sinks_s.va,
+                    .gate_raw_va = gate_raw_s.va,
+                    .out_va = split_out_s.va,
+                    .m_tokens = M,
+                    .num_heads = nh,
+                    .head_dim = D,
+                    .num_splits = st_cfg.ns,
+                    .out_stride = q_ch,
+                    .pad = 0,
+                };
+                try device.submitKernel(q, k.attn_l3_combine, .{ M, nh, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&cb_a), sig);
+                try device.waitSignal(q, sig, 10_000_000_000);
+                try arena.copyOut(device, std.mem.sliceAsBytes(gpu_split_out), split_out_s);
+                for (0..M * q_ch) |i| got_sp_f[i] = @floatCast(layer0.f16BitsToF64(gpu_split_out[i]));
+
+                const st_cpu = layer0.compareF32(got_sp_f, ref_f);
+                const st_gpu = layer0.compareF32(got_sp_f, got_f);
+                if (st_cpu.rel_l2 > tol or st_cpu.max_abs > 5.0e-2 or st_gpu.rel_l2 > 5.0e-4) {
+                    try out.print("FAIL prefill_attn_l3_split (win={d}, {s}, splits={d}): vs_cpu rel_l2={e:.3} vs_1pass rel_l2={e:.3}\n", .{
+                        win, @tagName(mode), st_cfg.ns, st_cpu.rel_l2, st_gpu.rel_l2,
+                    });
+                    return error.VerificationFailed;
+                }
+                try out.print("[PASS] prefill_attn_l3_split (M={d}, win={d}, {s}, splits={d}x{d}): vs_cpu_rel_l2={e:.3} vs_1pass_rel_l2={e:.3}\n", .{
+                    M, win, @tagName(mode), st_cfg.ns, st_cfg.tps, st_cpu.rel_l2, st_gpu.rel_l2,
+                });
+                try out.flush();
+            }
         }
     }
 }
@@ -1915,5 +2080,367 @@ pub fn runPhase3Suite(
     try benchPrefillThroughput(&model, &ws, q, sig, k, 16384, chunk_size, out);
     if (prefill_len != 1024 and prefill_len != 16384) {
         try benchPrefillThroughput(&model, &ws, q, sig, k, prefill_len, chunk_size, out);
+    }
+}
+
+pub const AttnBenchKernels = struct {
+    attn_tiled_fp16: hal.KernelDesc,
+    attn_tiled_i8: hal.KernelDesc,
+    attn_l3_split_fp16: hal.KernelDesc,
+    attn_l3_split_i8: hal.KernelDesc,
+    attn_l3_combine: hal.KernelDesc,
+};
+
+pub fn benchFlashAttnL3Suite(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: AttnBenchKernels,
+    mem_kind: hal.MemKind,
+    out: anytype,
+) !void {
+    const nh = cfg.num_attention_heads;
+    const nkv = cfg.num_key_value_heads;
+    const D = cfg.head_dim;
+    const q_ch = nh * D;
+    const M_max: usize = 1024;
+    const L_max: usize = 131072;
+    const S_max: usize = abi.HIX2_PREFILL_MAX_SPLITS;
+    const max_blocks: usize = L_max / PagerMod.BLOCK_SIZE;
+
+    var arena = try ArenaMod.VramArena.init(device, 0, 1024 * 1024 * 1024, mem_kind);
+    defer arena.deinit(device);
+
+    const blk_tbl = try allocator.alloc(u32, max_blocks);
+    defer allocator.free(blk_tbl);
+    for (0..max_blocks) |b| blk_tbl[b] = @intCast((b * 257 + 19) % max_blocks);
+    const bt_s = try arena.allocUpload(device, std.mem.sliceAsBytes(blk_tbl), 64);
+
+    const q_scale = try allocator.alloc(f32, q_ch);
+    defer allocator.free(q_scale);
+    for (q_scale, 0..) |*d, i| d.* = 1.0 + layer0.detF32(0xA110, i, 1.0 / 512.0);
+    const qs_s = try arena.allocUpload(device, std.mem.sliceAsBytes(q_scale), 64);
+
+    const rel_scale = try allocator.alloc(f32, nh * cfg.d_rel);
+    defer allocator.free(rel_scale);
+    for (rel_scale, 0..) |*d, i| d.* = 1.0 + layer0.detF32(0xA111, i, 1.0 / 512.0);
+    const rs_s = try arena.allocUpload(device, std.mem.sliceAsBytes(rel_scale), 64);
+
+    const rel_proj_t = try allocator.alloc(u16, cfg.rel_extent * cfg.d_rel);
+    defer allocator.free(rel_proj_t);
+    for (rel_proj_t, 0..) |*d, i| d.* = layer0.detF16Bits(0xA112, i, 1.0 / 512.0);
+    const rp_s = try arena.allocUpload(device, std.mem.sliceAsBytes(rel_proj_t), 64);
+
+    const q_raw = try allocator.alloc(u16, M_max * q_ch);
+    defer allocator.free(q_raw);
+    for (q_raw, 0..) |*d, i| d.* = layer0.detF16Bits(0xA113, i, 1.0 / 64.0);
+    const q_raw_s = try arena.allocUpload(device, std.mem.sliceAsBytes(q_raw), 64);
+
+    const rel_raw = try allocator.alloc(u16, M_max * nh * cfg.d_rel);
+    defer allocator.free(rel_raw);
+    for (rel_raw, 0..) |*d, i| d.* = layer0.detF16Bits(0xA114, i, 1.0 / 64.0);
+    const rel_raw_s = try arena.allocUpload(device, std.mem.sliceAsBytes(rel_raw), 64);
+
+    const gate_raw = try allocator.alloc(u16, M_max * q_ch);
+    defer allocator.free(gate_raw);
+    for (gate_raw, 0..) |*d, i| d.* = layer0.detF16Bits(0xA115, i, 1.0 / 64.0);
+    const gate_raw_s = try arena.allocUpload(device, std.mem.sliceAsBytes(gate_raw), 64);
+
+    const sinks = try allocator.alloc(f32, M_max * nh);
+    defer allocator.free(sinks);
+    for (sinks, 0..) |*d, i| d.* = layer0.detF32(0xA116, i, 1.0 / 64.0);
+    const sinks_s = try arena.allocUpload(device, std.mem.sliceAsBytes(sinks), 64);
+
+    const out_1p_s = try arena.alloc(M_max * q_ch * @sizeOf(u16), 64);
+    const out_sp_s = try arena.alloc(M_max * q_ch * @sizeOf(u16), 64);
+    const split_o_s = try arena.alloc(S_max * M_max * nh * D * @sizeOf(f32), 64);
+    const split_m_s = try arena.alloc(S_max * M_max * nh * @sizeOf(f32), 64);
+    const split_l_s = try arena.alloc(S_max * M_max * nh * @sizeOf(f32), 64);
+
+    const modes = [_]PagerMod.KvCacheMode{ .fp16, .int8_per32 };
+    const m_list = [_]usize{ 512, 1024 };
+    const l_list = [_]usize{ 16384, 32768, 131072 };
+    const s_list = [_]u32{ 1, 4, 8, 16, 32 };
+
+    const stage_bytes: usize = 16 * 1024 * 1024;
+    const stage_raw = try allocator.alloc(u8, stage_bytes);
+    defer allocator.free(stage_raw);
+    for (std.mem.bytesAsSlice(u16, stage_raw), 0..) |*d, i| d.* = layer0.detF16Bits(0xA117, i % 4096, 1.0 / 64.0);
+
+    const stage_i8 = try allocator.alloc(u8, 9 * 1024 * 1024);
+    defer allocator.free(stage_i8);
+    {
+        const rec_b = PagerMod.headRecordBytes(.int8_per32, D);
+        const hpc: usize = 32;
+        var cycle: [hpc * 144]u8 = undefined;
+        var tmp_v: [128]f64 = undefined;
+        for (0..hpc) |h| {
+            for (0..D) |d| tmp_v[d] = layer0.f16BitsToF64(layer0.detF16Bits(0xA117, h * D + d, 1.0 / 64.0));
+            decode.quantizeHeadInt8Per32(&tmp_v, D, cycle[h * rec_b ..][0..rec_b]);
+        }
+        var off: usize = 0;
+        while (off < stage_i8.len) {
+            const cur = @min(cycle.len, stage_i8.len - off);
+            @memcpy(stage_i8[off .. off + cur], cycle[0..cur]);
+            off += cur;
+        }
+    }
+
+    const got_1p = try allocator.alloc(u16, 512 * q_ch);
+    defer allocator.free(got_1p);
+    const got_sp = try allocator.alloc(u16, 512 * q_ch);
+    defer allocator.free(got_sp);
+    const f_1p = try allocator.alloc(f32, 512 * q_ch);
+    defer allocator.free(f_1p);
+    const f_sp = try allocator.alloc(f32, 512 * q_ch);
+    defer allocator.free(f_sp);
+
+    for (modes) |mode| {
+        const mark_m = arena.mark();
+        defer arena.reset(mark_m);
+
+        const rec_bytes = PagerMod.headRecordBytes(mode, D);
+        const pool_bytes = max_blocks * PagerMod.BLOCK_SIZE * nkv * 2 * rec_bytes;
+        const pool_s = try arena.alloc(pool_bytes, 128);
+        const src_chunk = if (mode == .fp16) stage_raw else stage_i8;
+        var off: usize = 0;
+        while (off < pool_bytes) {
+            const cur = @min(src_chunk.len, pool_bytes - off);
+            try device.copyH2D(arena.buf, pool_s.offset + off, src_chunk[0..cur]);
+            off += cur;
+        }
+
+        // Verify S=4,8,16,32 vs S=1 at M=512, L=16384 before timing
+        {
+            const Mp: u32 = 512;
+            const Lp: u32 = 16384;
+            const pos_p: u32 = Lp - Mp;
+            const at1 = abi.Hix2PrefillAttnArgs{
+                .q_raw_va = q_raw_s.va,
+                .q_scale_va = qs_s.va,
+                .rel_raw_va = rel_raw_s.va,
+                .rel_scale_va = rs_s.va,
+                .rel_proj_t_va = rp_s.va,
+                .sinks_va = sinks_s.va,
+                .gate_raw_va = gate_raw_s.va,
+                .kv_pool_va = pool_s.va,
+                .block_table_va = bt_s.va,
+                .out_va = out_1p_s.va,
+                .m_tokens = Mp,
+                .seq_pos_start = pos_p,
+                .num_heads = nh,
+                .num_kv_heads = nkv,
+                .head_dim = D,
+                .d_rel = cfg.d_rel,
+                .rel_extent = cfg.rel_extent,
+                .window = 0,
+                .kv_mode = @intFromEnum(mode),
+                .block_size = PagerMod.BLOCK_SIZE,
+                .qk_clip = cfg.qk_l2_clip_threshold,
+                .rel_clip = cfg.rel_l2_clip_threshold,
+                .log_alpha = cfg.log_scaling_alpha,
+                .log_n_floor = @floatFromInt(cfg.log_scaling_n_floor),
+                .out_stride = q_ch,
+                .pad = 0,
+            };
+            const ak1 = if (mode == .fp16) k.attn_tiled_fp16 else k.attn_tiled_i8;
+            try device.submitKernel(q, ak1, .{ (Mp + 15) / 16, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at1), sig);
+            try device.waitSignal(q, sig, 10_000_000_000);
+            try arena.copyOut(device, std.mem.sliceAsBytes(got_1p), .{ .va = out_1p_s.va, .offset = out_1p_s.offset, .size = Mp * q_ch * @sizeOf(u16) });
+            for (0..Mp * q_ch) |i| f_1p[i] = @floatCast(layer0.f16BitsToF64(got_1p[i]));
+
+            const t1p: u32 = Lp / 64;
+            const skp = if (mode == .fp16) k.attn_l3_split_fp16 else k.attn_l3_split_i8;
+            for ([_]u32{ 4, 8, 16, 32 }) |ns| {
+                const tps: u32 = (t1p + ns - 1) / ns;
+                const sp_a = abi.Hix2PrefillAttnSplitArgs{
+                    .q_raw_va = q_raw_s.va,
+                    .q_scale_va = qs_s.va,
+                    .rel_raw_va = rel_raw_s.va,
+                    .rel_scale_va = rs_s.va,
+                    .rel_proj_t_va = rp_s.va,
+                    .sinks_va = sinks_s.va,
+                    .gate_raw_va = gate_raw_s.va,
+                    .kv_pool_va = pool_s.va,
+                    .block_table_va = bt_s.va,
+                    .out_va = out_sp_s.va,
+                    .split_o_va = split_o_s.va,
+                    .split_m_va = split_m_s.va,
+                    .split_l_va = split_l_s.va,
+                    .m_tokens = Mp,
+                    .seq_pos_start = pos_p,
+                    .num_heads = nh,
+                    .num_kv_heads = nkv,
+                    .head_dim = D,
+                    .d_rel = cfg.d_rel,
+                    .rel_extent = cfg.rel_extent,
+                    .window = 0,
+                    .kv_mode = @intFromEnum(mode),
+                    .block_size = PagerMod.BLOCK_SIZE,
+                    .qk_clip = cfg.qk_l2_clip_threshold,
+                    .rel_clip = cfg.rel_l2_clip_threshold,
+                    .log_alpha = cfg.log_scaling_alpha,
+                    .log_n_floor = @floatFromInt(cfg.log_scaling_n_floor),
+                    .out_stride = q_ch,
+                    .num_splits = ns,
+                    .tiles_per_split = tps,
+                    .pad = 0,
+                };
+                try device.submitKernel(q, skp, .{ (Mp + 15) / 16, nkv, ns }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_a), null);
+                const cb_a = abi.Hix2PrefillAttnCombineArgs{
+                    .split_o_va = split_o_s.va,
+                    .split_m_va = split_m_s.va,
+                    .split_l_va = split_l_s.va,
+                    .sinks_va = sinks_s.va,
+                    .gate_raw_va = gate_raw_s.va,
+                    .out_va = out_sp_s.va,
+                    .m_tokens = Mp,
+                    .num_heads = nh,
+                    .head_dim = D,
+                    .num_splits = ns,
+                    .out_stride = q_ch,
+                    .pad = 0,
+                };
+                try device.submitKernel(q, k.attn_l3_combine, .{ Mp, nh, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&cb_a), sig);
+                try device.waitSignal(q, sig, 10_000_000_000);
+                try arena.copyOut(device, std.mem.sliceAsBytes(got_sp), .{ .va = out_sp_s.va, .offset = out_sp_s.offset, .size = Mp * q_ch * @sizeOf(u16) });
+                for (0..Mp * q_ch) |i| f_sp[i] = @floatCast(layer0.f16BitsToF64(got_sp[i]));
+                const cmp = layer0.compareF32(f_sp, f_1p);
+                if (cmp.rel_l2 > 5.0e-4) {
+                    try out.print("FAIL attn_l3_bench parity ({s}, M=512, L=16384, S={d}): vs_1pass rel_l2={e:.3}\n", .{ @tagName(mode), ns, cmp.rel_l2 });
+                    return error.VerificationFailed;
+                }
+            }
+            try out.print("[PASS] attn_l3_bench parity ({s}, M=512, L=16384, S=4/8/16/32 vs S=1): all <= 5.0e-4\n", .{@tagName(mode)});
+            try out.flush();
+        }
+
+        for (m_list) |M_val| {
+            const Mu: u32 = @intCast(M_val);
+            const q_tiles: u32 = (Mu + 15) / 16;
+            for (l_list) |L_val| {
+                const Lu: u32 = @intCast(L_val);
+                const pos_start: u32 = Lu - Mu;
+                const t1: u32 = Lu / 64;
+                const flops: f64 = 4.0 * @as(f64, @floatFromInt(M_val)) * @as(f64, @floatFromInt(nh)) *
+                    (@as(f64, @floatFromInt(L_val)) - @as(f64, @floatFromInt(M_val)) * 0.5) * @as(f64, @floatFromInt(D));
+                var base_p50_ms: f64 = 0.0;
+
+                for (s_list) |S_val| {
+                    const n_warm: usize = 1;
+                    const n_it: usize = 5;
+                    var times: [n_it]i128 = undefined;
+                    var best_ns: i128 = std.math.maxInt(i128);
+                    const total_runs = n_warm + n_it;
+
+                    for (0..total_runs) |ri| {
+                        const t_start = decode.nowNs();
+                        if (S_val == 1) {
+                            const at1 = abi.Hix2PrefillAttnArgs{
+                                .q_raw_va = q_raw_s.va,
+                                .q_scale_va = qs_s.va,
+                                .rel_raw_va = rel_raw_s.va,
+                                .rel_scale_va = rs_s.va,
+                                .rel_proj_t_va = rp_s.va,
+                                .sinks_va = sinks_s.va,
+                                .gate_raw_va = gate_raw_s.va,
+                                .kv_pool_va = pool_s.va,
+                                .block_table_va = bt_s.va,
+                                .out_va = out_1p_s.va,
+                                .m_tokens = Mu,
+                                .seq_pos_start = pos_start,
+                                .num_heads = nh,
+                                .num_kv_heads = nkv,
+                                .head_dim = D,
+                                .d_rel = cfg.d_rel,
+                                .rel_extent = cfg.rel_extent,
+                                .window = 0,
+                                .kv_mode = @intFromEnum(mode),
+                                .block_size = PagerMod.BLOCK_SIZE,
+                                .qk_clip = cfg.qk_l2_clip_threshold,
+                                .rel_clip = cfg.rel_l2_clip_threshold,
+                                .log_alpha = cfg.log_scaling_alpha,
+                                .log_n_floor = @floatFromInt(cfg.log_scaling_n_floor),
+                                .out_stride = q_ch,
+                                .pad = 0,
+                            };
+                            const ak = if (mode == .fp16) k.attn_tiled_fp16 else k.attn_tiled_i8;
+                            try device.submitKernel(q, ak, .{ q_tiles, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at1), sig);
+                        } else {
+                            const tps: u32 = (t1 + S_val - 1) / S_val;
+                            const sp_a = abi.Hix2PrefillAttnSplitArgs{
+                                .q_raw_va = q_raw_s.va,
+                                .q_scale_va = qs_s.va,
+                                .rel_raw_va = rel_raw_s.va,
+                                .rel_scale_va = rs_s.va,
+                                .rel_proj_t_va = rp_s.va,
+                                .sinks_va = sinks_s.va,
+                                .gate_raw_va = gate_raw_s.va,
+                                .kv_pool_va = pool_s.va,
+                                .block_table_va = bt_s.va,
+                                .out_va = out_sp_s.va,
+                                .split_o_va = split_o_s.va,
+                                .split_m_va = split_m_s.va,
+                                .split_l_va = split_l_s.va,
+                                .m_tokens = Mu,
+                                .seq_pos_start = pos_start,
+                                .num_heads = nh,
+                                .num_kv_heads = nkv,
+                                .head_dim = D,
+                                .d_rel = cfg.d_rel,
+                                .rel_extent = cfg.rel_extent,
+                                .window = 0,
+                                .kv_mode = @intFromEnum(mode),
+                                .block_size = PagerMod.BLOCK_SIZE,
+                                .qk_clip = cfg.qk_l2_clip_threshold,
+                                .rel_clip = cfg.rel_l2_clip_threshold,
+                                .log_alpha = cfg.log_scaling_alpha,
+                                .log_n_floor = @floatFromInt(cfg.log_scaling_n_floor),
+                                .out_stride = q_ch,
+                                .num_splits = S_val,
+                                .tiles_per_split = tps,
+                                .pad = 0,
+                            };
+                            const sk = if (mode == .fp16) k.attn_l3_split_fp16 else k.attn_l3_split_i8;
+                            try device.submitKernel(q, sk, .{ q_tiles, nkv, S_val }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_a), null);
+                            const cb_a = abi.Hix2PrefillAttnCombineArgs{
+                                .split_o_va = split_o_s.va,
+                                .split_m_va = split_m_s.va,
+                                .split_l_va = split_l_s.va,
+                                .sinks_va = sinks_s.va,
+                                .gate_raw_va = gate_raw_s.va,
+                                .out_va = out_sp_s.va,
+                                .m_tokens = Mu,
+                                .num_heads = nh,
+                                .head_dim = D,
+                                .num_splits = S_val,
+                                .out_stride = q_ch,
+                                .pad = 0,
+                            };
+                            try device.submitKernel(q, k.attn_l3_combine, .{ Mu, nh, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&cb_a), sig);
+                        }
+                        try device.waitSignal(q, sig, 10_000_000_000);
+                        const dt = decode.nowNs() - t_start;
+                        if (ri >= n_warm) {
+                            const idx_it = ri - n_warm;
+                            times[idx_it] = dt;
+                            if (dt < best_ns) best_ns = dt;
+                        }
+                    }
+
+                    std.mem.sort(i128, &times, {}, std.sort.asc(i128));
+                    const min_ms = @as(f64, @floatFromInt(best_ns)) / 1.0e6;
+                    const p50_ms = @as(f64, @floatFromInt(times[n_it / 2])) / 1.0e6;
+                    if (S_val == 1) base_p50_ms = p50_ms;
+                    const tflops = flops / (p50_ms * 1.0e9);
+                    const speedup = base_p50_ms / p50_ms;
+                    try out.print("[ATTN_L3_BENCH] mode={s} M={d} L={d} splits={d} min_ms={d:.3} p50_ms={d:.3} tflops={d:.2} speedup={d:.2}x\n", .{
+                        @tagName(mode), M_val, L_val, S_val, min_ms, p50_ms, tflops, speedup,
+                    });
+                    try out.flush();
+                }
+            }
+        }
     }
 }

@@ -44,6 +44,9 @@ PREFILL_RE = re.compile(
 MEGA_BENCH_RE = re.compile(
     r"\[BENCH\]\s+megakernel_48v\s+\((\S+),\s+ctx=(\d+),\s+0 AQL/tok\):\s+min=([\d.]+)\s+ms/tok\s+p50=([\d.]+)\s+ms/tok\s+\(([\d.]+)\s+tok/s\)\s+avg_cycles=([\d.]+)\s+speedup=([\d.]+)x"
 )
+CONC_RE = re.compile(
+    r"\[CONTRACT_CONC\]\s+mode=(\S+)\s+ctx=(\d+)\s+c=(\d+)\s+path=(\S+)\s+min_ms=([\d.]+)\s+p50_ms=([\d.]+)\s+p99_ms=([\d.]+)\s+agg_tok_s=([\d.]+)\s+per_seq_tok_s=([\d.]+)"
+)
 ISA_MEGA_RE = re.compile(
     r"hix2_decode_megakernel.*?wave=(\d+)\s+vgpr=(\d+)/(\d+).*?lds=(\d+)B\s+scratch=(\d+)B"
 )
@@ -56,6 +59,7 @@ def run_cmd(cmd: List[str], cwd: Path, check: bool = True) -> Tuple[int, str]:
     env = os.environ.copy()
     home = Path.home()
     extra_bins = [
+        str(home / ".local/zig-0.17.0"),
         str(home / "Apps/zig/0.17.1"),
         str(home / "Apps/zig/0.17.1/bin"),
         "/opt/rocm/core-7.14/bin",
@@ -108,6 +112,17 @@ def parse_smoke_output(text: str) -> Dict[str, object]:
             "speedup": float(speedup),
         }
 
+    conc_rows: Dict[Tuple[str, int, int, str], Dict[str, float]] = {}
+    for m in CONC_RE.finditer(text):
+        mode, ctx, c_val, path_kind, min_ms, p50_ms, p99_ms, agg_tok_s, per_seq_tok_s = m.groups()
+        conc_rows[(mode, int(ctx), int(c_val), path_kind)] = {
+            "min_ms": float(min_ms),
+            "p50_ms": float(p50_ms),
+            "p99_ms": float(p99_ms),
+            "agg_tok_s": float(agg_tok_s),
+            "per_seq_tok_s": float(per_seq_tok_s),
+        }
+
     evict_m = list(EVICT_RE.finditer(text))
     evict_delta = int(evict_m[-1].group(2)) if evict_m else None
     zr_m = list(ZERO_ROCM_RE.finditer(text))
@@ -117,6 +132,7 @@ def parse_smoke_output(text: str) -> Dict[str, object]:
         "decode": decode_rows,
         "prefill": prefill_rows,
         "mega": mega_rows,
+        "conc": conc_rows,
         "evict_delta": evict_delta,
         "zero_rocm": zero_rocm,
         "passes": PASS_LINE_RE.findall(text),
@@ -212,6 +228,19 @@ def run_check(args: argparse.Namespace, repo_root: Path) -> int:
             parsed["prefill"].update(p3_parsed["prefill"])  # type: ignore[union-attr]
             prefill_out_all += p3_out
 
+    conc_out = ""
+    if args.concurrency:
+        _, conc_out = run_cmd(
+            [str(bin_path), "--backend", "kfd", "--gpu", str(args.gpu), "--iters", "10", "--concurrency"],
+            cwd=repo_root,
+        )
+        c_parsed = parse_smoke_output(conc_out)
+        if c_parsed["zero_rocm"] is not True:
+            raise SystemExit(f"Concurrency zero_rocm_maps gate failed: {c_parsed['zero_rocm']}")
+        if c_parsed["evict_delta"] != 0:
+            raise SystemExit(f"Concurrency KFD eviction gate failed: {c_parsed['evict_delta']} ms")
+        parsed["conc"].update(c_parsed["conc"])  # type: ignore[union-attr]
+
     print("\n## hix2 PR Validation Receipt\n")
     print(f"- **GPU**: `--backend kfd --gpu {args.gpu}` (zero_rocm_maps=`{parsed['zero_rocm']}`, ldd clean=`{ldd_ok}`)")
     print(f"- **KFD eviction delta**: `{parsed['evict_delta']} ms` (required: `0 ms`)")
@@ -236,8 +265,21 @@ def run_check(args: argparse.Namespace, repo_root: Path) -> int:
             r = prefill_rows[plen]
             print(f"| `{plen}` | `{int(r['chunk'])}` | {r['min_ms']:.2f} | {r['max_tok_s']:.1f} | {r['p50_ms']:.2f} | **{r['tok_s']:.1f}** |")
 
+    conc_rows: Dict[Tuple[str, int, int, str], Dict[str, float]] = parsed["conc"]  # type: ignore[assignment]
+    if conc_rows:
+        print("\n### Batched Decode Concurrency Scaling (`c=1..8`)\n")
+        print("| Mode | Context | Concurrency | Path | p50 ITL (ms) | Per-Seq (tok/s) | Aggregate (tok/s) |")
+        print("|---|---:|---:|---|---:|---:|---:|")
+        for (mode, ctx, c_val, path_kind) in sorted(conc_rows.keys(), key=lambda x: (x[0], x[1], x[2], x[3])):
+            r = conc_rows[(mode, ctx, c_val, path_kind)]
+            print(f"| `{mode}` | `{ctx}` | `c={c_val}` | `{path_kind}` | {r['p50_ms']:.2f} | {r['per_seq_tok_s']:.2f} | **{r['agg_tok_s']:.2f}** |")
+
     if args.output_md:
-        Path(args.output_md).write_text(p2_contract_out + ("\n" + prefill_out_all if prefill_out_all else ""))
+        Path(args.output_md).write_text(
+            p2_contract_out
+            + ("\n" + prefill_out_all if prefill_out_all else "")
+            + ("\n" + conc_out if conc_out else "")
+        )
     return 0
 
 
@@ -281,6 +323,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--gpu", type=int, default=3)
     parser.add_argument("--prefill-128k", action="store_true", help="Also run Phase 3 prefill at 131,072 tokens")
     parser.add_argument("--prefill-len", type=str, default="", help="Comma-separated Phase 3 prefill lengths to measure")
+    parser.add_argument("--concurrency", action="store_true", help="Also run Phase 4 batched decode parity & concurrency scaling")
     parser.add_argument("--base-bin", type=str, default="", help="Base binary path for ABBA mode")
     parser.add_argument("--head-bin", type=str, default="", help="Head binary path for ABBA mode")
     parser.add_argument("--output-md", type=str, default="", help="Optional raw log output path")

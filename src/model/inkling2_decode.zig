@@ -110,7 +110,7 @@ pub fn computeSplitKv(seq_pos: u32, window: u32) u32 {
     return @as(u32, 1) << sh;
 }
 
-fn cosineSimilarityF32(a: []const f32, b: []const f32) f64 {
+pub fn cosineSimilarityF32(a: []const f32, b: []const f32) f64 {
     var dot: f64 = 0.0;
     var na: f64 = 0.0;
     var nb: f64 = 0.0;
@@ -1066,6 +1066,10 @@ pub const MegaModel = struct {
     layer_descs: [cfg.num_hidden_layers]abi.Hix2LayerDesc,
 
     pub fn init(allocator: std.mem.Allocator, device: hal.DeviceHAL, kind: hal.MemKind, kv_mode: PagerMod.KvCacheMode, blocks_per_visit: usize, max_seq_len: usize) !MegaModel {
+        return initMultiSeq(allocator, device, kind, kv_mode, 1, blocks_per_visit, max_seq_len);
+    }
+
+    pub fn initMultiSeq(allocator: std.mem.Allocator, device: hal.DeviceHAL, kind: hal.MemKind, kv_mode: PagerMod.KvCacheMode, num_seqs: usize, blocks_per_visit: usize, max_seq_len: usize) !MegaModel {
         const H = cfg.hidden_size;
         const nh = cfg.num_attention_heads;
         const nkv = cfg.num_key_value_heads;
@@ -1077,16 +1081,16 @@ pub const MegaModel = struct {
         const kv_head_rec_bytes: usize = PagerMod.headRecordBytes(kv_mode, D);
         const kv_block_bytes: usize = PagerMod.BLOCK_SIZE * nkv * 2 * kv_head_rec_bytes;
         const full_kv_bytes: usize = 8 * blocks_per_visit * kv_block_bytes;
-        const swa_kv_bytes: usize = 40 * @min(blocks_per_visit, 64) * kv_block_bytes;
+        const swa_kv_bytes: usize = 40 * @min(blocks_per_visit, num_seqs * 64) * kv_block_bytes;
         const base_overhead_bytes: usize = 4 * 1024 * 1024 * 1024;
-        const arena_bytes: usize = if (max_seq_len <= 4096)
+        const arena_bytes: usize = if (num_seqs == 1 and max_seq_len <= 4096)
             base_overhead_bytes
         else
             base_overhead_bytes + full_kv_bytes + swa_kv_bytes + 512 * 1024 * 1024;
         var arena = try ArenaMod.VramArena.init(device, 0, arena_bytes, kind);
         errdefer arena.deinit(device);
 
-        var pager = try PagerMod.KvConvPager.init(allocator, device, &arena, kv_mode, 1, blocks_per_visit, max_seq_len);
+        var pager = try PagerMod.KvConvPager.init(allocator, device, &arena, kv_mode, num_seqs, blocks_per_visit, max_seq_len);
         errdefer pager.deinit();
 
         const pkt_buf = try device.allocMem(0, @max(@sizeOf(abi.Hix2StepPacket), 4096), .host_pinned);
@@ -1552,6 +1556,16 @@ pub const MegaModel = struct {
         try self.arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice);
     }
 
+    pub fn resetAllSeqsForKvMode(self: *MegaModel, kv_mode: PagerMod.KvCacheMode) !void {
+        for (0..self.pager.num_seqs) |s| {
+            self.pager.freeSequence(s);
+        }
+        self.pager.mode = kv_mode;
+        try self.pager.resetConvStates(self.allocator, self.device, &self.arena);
+        try self.arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice);
+        try self.arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice);
+    }
+
     pub fn resetConvAndBarriers(self: *const MegaModel) !void {
         try self.pager.resetConvStates(self.allocator, self.device, &self.arena);
         try self.arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice);
@@ -1560,6 +1574,11 @@ pub const MegaModel = struct {
 
     pub fn syncBlockTableForRange(self: *MegaModel, start_pos: usize, count: usize) !void {
         try self.pager.ensureRangeAllVisits(0, start_pos, count);
+        try self.pager.syncTablesToDevice(self.device, &self.arena);
+    }
+
+    pub fn syncBlockTableForSeqRange(self: *MegaModel, seq_idx: usize, start_pos: usize, count: usize) !void {
+        try self.pager.ensureRangeAllVisits(seq_idx, start_pos, count);
         try self.pager.syncTablesToDevice(self.device, &self.arena);
     }
 };
@@ -2679,7 +2698,7 @@ fn fillKvSeedPattern(stage: []u8, kv_mode: PagerMod.KvCacheMode) void {
     }
 }
 
-fn seedKvPoolsBounded(m: *MegaModel, kv_mode: PagerMod.KvCacheMode) !void {
+pub fn seedKvPoolsBounded(m: *MegaModel, kv_mode: PagerMod.KvCacheMode) !void {
     const D = cfg.head_dim;
     const nkv = cfg.num_key_value_heads;
     const blk_bytes = PagerMod.bytesPerBlock(kv_mode, nkv, D, PagerMod.BLOCK_SIZE);
@@ -2692,7 +2711,7 @@ fn seedKvPoolsBounded(m: *MegaModel, kv_mode: PagerMod.KvCacheMode) !void {
     for (0..PagerMod.NUM_VISITS) |v| {
         const s = m.pager.kv_pool_slices[v];
         const max_blks_v = if (PagerMod.VISIT_TABLE[v].is_sliding)
-            @min(m.pager.blocks_per_visit, 64)
+            @min(m.pager.blocks_per_visit, m.pager.num_seqs * 64)
         else
             m.pager.blocks_per_visit;
         const target_bytes = @min(max_blks_v * blk_bytes, s.size);

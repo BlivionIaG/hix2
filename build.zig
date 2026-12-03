@@ -204,8 +204,11 @@ pub fn build(b: *std.Build) void {
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/inkling2_prefill_attn.hip", "inkling2_prefill_attn", isa_audit_step, &.{
         .{ .name = "hix2_prefill_kv_prep_paged", .max_vgprs = "64" },
         .{ .name = "hix2_prefill_kv_state_commit", .max_vgprs = "32" },
-        .{ .name = "hix2_prefill_attn_tiled_fp16", .max_vgprs = "256", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"} },
-        .{ .name = "hix2_prefill_attn_tiled_i8", .max_vgprs = "256", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"} },
+        .{ .name = "hix2_prefill_attn_tiled_fp16", .max_vgprs = "256", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"}, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_prefill_attn_tiled_i8", .max_vgprs = "256", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"}, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_prefill_attn_l3_split_fp16", .max_vgprs = "256", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"}, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_prefill_attn_l3_split_i8", .max_vgprs = "256", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"}, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_prefill_attn_l3_combine", .max_vgprs = "48", .require_insns = &.{"global_load_dwordx4"}, .forbid_insns = &.{"flat_load_"} },
     });
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/inkling2_prefill_glue.hip", "inkling2_prefill_glue", isa_audit_step, &.{
@@ -221,6 +224,20 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_copy_f32", .max_vgprs = "16" },
         .{ .name = "hix2_final_norm_tap_prefill", .max_vgprs = "32" },
         .{ .name = "hix2_softcap_argmax_f32", .max_vgprs = "32" },
+    });
+
+    // Phase 4 Batched Multi-Sequence Decode Module
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/inkling2_batched_decode.hip", "inkling2_batched_decode", isa_audit_step, &.{
+        .{ .name = "hix2_batched_dense_multi", .max_vgprs = "96", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"} },
+        .{ .name = "hix2_batched_kv_prep_paged", .max_vgprs = "64" },
+        .{ .name = "hix2_batched_rel_attn_split", .max_vgprs = "64", .require_insns = &.{ "v_dot2c_f32_f16|v_dot2_f32_f16", "v_dot4c_i32_i8|v_dot4_i32_i8" } },
+        .{ .name = "hix2_batched_rel_attn_reduce", .max_vgprs = "32" },
+        .{ .name = "hix2_batched_sconv_res", .max_vgprs = "48" },
+        .{ .name = "hix2_batched_moe_group", .max_vgprs = "48" },
+        .{ .name = "hix2_batched_moe_fwht_scale", .max_vgprs = "64", .require_insns = &.{"ds_bpermute_b32|v_permlanex16_b32|ds_swizzle_b32"} },
+        .{ .name = "hix2_batched_hi2_moe", .max_vgprs = "128", .require_insns = &.{ "v_perm_b32", "v_dot2c_f32_f16|v_dot2_f32_f16" } },
+        .{ .name = "hix2_batched_moe_accum_sconv_res", .max_vgprs = "48" },
+        .{ .name = "hix2_batched_softcap_argmax", .max_vgprs = "32" },
     });
 
     // -----------------------------------------------------------------------

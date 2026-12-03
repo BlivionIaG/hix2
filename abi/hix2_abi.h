@@ -651,6 +651,57 @@ struct Hix2PrefillAttnArgs {
     uint32_t pad;
 };
 
+#define HIX2_PREFILL_MAX_SPLITS 32u
+
+struct Hix2PrefillAttnSplitArgs {
+    uint64_t q_raw_va;
+    uint64_t q_scale_va;
+    uint64_t rel_raw_va;
+    uint64_t rel_scale_va;
+    uint64_t rel_proj_t_va;
+    uint64_t sinks_va;
+    uint64_t gate_raw_va;
+    uint64_t kv_pool_va;
+    uint64_t block_table_va;
+    uint64_t out_va;
+    uint64_t split_o_va;
+    uint64_t split_m_va;
+    uint64_t split_l_va;
+    uint32_t m_tokens;
+    uint32_t seq_pos_start;
+    uint32_t num_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t d_rel;
+    uint32_t rel_extent;
+    uint32_t window;
+    uint32_t kv_mode;
+    uint32_t block_size;
+    float qk_clip;
+    float rel_clip;
+    float log_alpha;
+    float log_n_floor;
+    uint32_t out_stride;
+    uint32_t num_splits;
+    uint32_t tiles_per_split;
+    uint32_t pad;
+};
+
+struct Hix2PrefillAttnCombineArgs {
+    uint64_t split_o_va;
+    uint64_t split_m_va;
+    uint64_t split_l_va;
+    uint64_t sinks_va;
+    uint64_t gate_raw_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t num_heads;
+    uint32_t head_dim;
+    uint32_t num_splits;
+    uint32_t out_stride;
+    uint32_t pad;
+};
+
 struct Hix2PrefillEmbedArgs {
     uint64_t tokens_va;
     uint64_t embed_table_va;
@@ -752,6 +803,184 @@ struct Hix2SoftcapArgmaxArgs {
     uint64_t out_tok_va;
     uint32_t vocab_size;
     float softcap;
+};
+
+/* ---------- Phase 4: Multi-Sequence Batched Decode (c = 1..8) ---------- */
+
+#define HIX2_MAX_BATCH_DECODE 8u
+#define HIX2_BATCHED_DENSE_MAX_SEGS 8u
+
+struct Hix2BatchedDenseSeg {
+    uint64_t x_va;
+    uint64_t w_va;
+    uint64_t w_scale_va; /* 0 = FP16 weights; non-zero = W8A16 u8-biased-128 + FP32 row scale */
+    uint64_t out_va;
+    uint32_t n_rows;
+    uint32_t ldx;
+    uint32_t ldo;
+    uint32_t out_f32;
+};
+
+struct Hix2BatchedDenseMultiArgs {
+    struct Hix2BatchedDenseSeg segs[HIX2_BATCHED_DENSE_MAX_SEGS];
+    uint32_t num_segs;
+    uint32_t m_batch;
+    uint32_t k_cols;
+    uint32_t use_slc;
+};
+
+struct Hix2BatchedKvPrepArgs {
+    uint64_t k_raw_va;
+    uint64_t v_raw_va;
+    uint64_t k_state_va;
+    uint64_t v_state_va;
+    uint64_t k_w_va;
+    uint64_t v_w_va;
+    uint64_t dyn_k_va;
+    uint64_t dyn_v_va;
+    uint64_t kv_pool_va;
+    uint64_t block_table_va;
+    uint64_t seq_pos_va;
+    uint64_t seq_ids_va;
+    uint32_t m_batch;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t is_dynamic;
+    uint32_t window;
+    uint32_t kv_mode;
+    uint32_t block_size;
+    uint32_t max_l_blocks;
+    float qk_clip;
+    float rms_eps;
+};
+
+struct Hix2BatchedAttnSplitArgs {
+    uint64_t q_raw_va;
+    uint64_t q_scale_va;
+    uint64_t rel_raw_va;
+    uint64_t rel_scale_va;
+    uint64_t rel_proj_t_va;
+    uint64_t kv_pool_va;
+    uint64_t block_table_va;
+    uint64_t seq_pos_va;
+    uint64_t seq_ids_va;
+    uint64_t split_m_va;
+    uint64_t split_l_va;
+    uint64_t split_o_va;
+    uint32_t m_batch;
+    uint32_t num_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t d_rel;
+    uint32_t rel_extent;
+    uint32_t window;
+    uint32_t kv_mode;
+    uint32_t block_size;
+    uint32_t max_l_blocks;
+    uint32_t max_splits;
+    uint32_t pad;
+    float qk_clip;
+    float rel_clip;
+    float log_alpha;
+    float log_n_floor;
+};
+
+struct Hix2BatchedAttnReduceArgs {
+    uint64_t split_m_va;
+    uint64_t split_l_va;
+    uint64_t split_o_va;
+    uint64_t sinks_va;
+    uint64_t gate_raw_va;
+    uint64_t seq_pos_va;
+    uint64_t out_va;
+    uint32_t m_batch;
+    uint32_t num_heads;
+    uint32_t head_dim;
+    uint32_t window;
+    uint32_t max_splits;
+    uint32_t pad;
+};
+
+struct Hix2BatchedSconvResArgs {
+    uint64_t o_out_va;
+    uint64_t attn_state_va;
+    uint64_t conv_w_va;
+    uint64_t hidden_va;
+    uint64_t residual_va;
+    uint64_t block_states_va;
+    uint64_t seq_pos_va;
+    uint64_t seq_ids_va;
+    uint32_t m_batch;
+    uint32_t hidden_size;
+    uint32_t is_boundary;
+    uint32_t n_blocks;
+    uint32_t block_stride_elems;
+    uint32_t pad;
+};
+
+struct Hix2BatchedMoeGroupArgs {
+    uint64_t router_ids_va;
+    uint64_t active_experts_va;
+    uint64_t expert_offsets_va;
+    uint64_t expert_pairs_va;
+    uint64_t num_active_va;
+    uint32_t m_batch;
+    uint32_t top_k;
+    uint32_t expert_mod;
+    uint32_t pad;
+};
+
+struct Hix2BatchedMoeFwhtArgs {
+    uint64_t x_va;
+    uint64_t experts_desc_va;
+    uint64_t router_ids_va;
+    uint64_t y_rot_va;
+    uint32_t pairs;
+    uint32_t x_src_div;
+    uint32_t expert_mod;
+    uint32_t k_len;
+    uint32_t k_pad;
+    uint32_t use_swiglu;
+    float gate_cap;
+    float up_cap;
+};
+
+struct Hix2BatchedHi2MoeArgs {
+    uint64_t x_rot_va;
+    uint64_t experts_desc_va;
+    uint64_t active_experts_va;
+    uint64_t expert_offsets_va;
+    uint64_t expert_pairs_va;
+    uint64_t num_active_va;
+    uint64_t out_f16_va;
+    uint32_t out_stride;
+    uint32_t max_row_tiles;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
+struct Hix2BatchedMoeAccumSconvResArgs {
+    uint64_t expert_outs_va;
+    uint64_t router_wts_va;
+    uint64_t mlp_state_va;
+    uint64_t conv_w_va;
+    uint64_t residual_va;
+    uint64_t hidden_va;
+    uint64_t seq_pos_va;
+    uint64_t seq_ids_va;
+    uint32_t m_batch;
+    uint32_t hidden_size;
+    uint32_t top_k;
+    uint32_t pad;
+};
+
+struct Hix2BatchedSoftcapArgmaxArgs {
+    uint64_t logits_va;
+    uint64_t out_tok_va;
+    uint32_t m_batch;
+    uint32_t vocab_size;
+    float softcap;
+    uint32_t pad;
 };
 
 #ifdef __cplusplus

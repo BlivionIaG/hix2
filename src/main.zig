@@ -12,6 +12,7 @@ const kv_conv_pager = @import("mem/kv_conv_pager.zig");
 const layer0 = @import("model/inkling2_layer0.zig");
 const decode = @import("model/inkling2_decode.zig");
 const prefill = @import("model/inkling2_prefill.zig");
+const batched_decode = @import("model/inkling2_batched_decode.zig");
 
 comptime {
     if (@sizeOf(abi.Hix2PingArgs) != 16) @compileError("Hix2PingArgs size mismatch");
@@ -454,6 +455,8 @@ pub fn main(init: std.process.Init) !void {
     var torch_ref_path: ?[]const u8 = null;
     var run_phase2 = false;
     var run_contract = false;
+    var run_concurrency = false;
+    var run_bench_attn = false;
     var dump_phase2_path: ?[]const u8 = null;
     var compare_phase2_path: ?[]const u8 = null;
     var torch_phase2_ref_path: ?[]const u8 = null;
@@ -508,6 +511,10 @@ pub fn main(init: std.process.Init) !void {
             run_phase2 = true;
         } else if (std.mem.eql(u8, arg, "--contract")) {
             run_contract = true;
+        } else if (std.mem.eql(u8, arg, "--concurrency")) {
+            run_concurrency = true;
+        } else if (std.mem.eql(u8, arg, "--bench-attn")) {
+            run_bench_attn = true;
         } else if (std.mem.eql(u8, arg, "--dump-phase2")) {
             dump_phase2_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--compare-phase2")) {
@@ -750,7 +757,7 @@ pub fn main(init: std.process.Init) !void {
     // -----------------------------------------------------------------------
     // Tests 5 & 6: Phase 1B & Phase 2 Inkling-2-Mini 48-Visit Decode Megakernel
     // -----------------------------------------------------------------------
-    if (run_phase1b or run_phase2 or run_phase3 or run_contract) {
+    if (run_phase1b or run_phase2 or run_phase3 or run_contract or run_concurrency) {
         const glue_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_glue.hsaco", .{hsaco_dir});
         const glue_elf = try std.Io.Dir.cwd().readFileAlloc(io, glue_path, allocator, .limited(8 * 1024 * 1024));
         defer allocator.free(glue_elf);
@@ -891,6 +898,9 @@ pub fn main(init: std.process.Init) !void {
                 .kv_state_commit = try device.getKernel(pattn_mod, "hix2_prefill_kv_state_commit"),
                 .attn_tiled_fp16 = try device.getKernel(pattn_mod, "hix2_prefill_attn_tiled_fp16"),
                 .attn_tiled_i8 = try device.getKernel(pattn_mod, "hix2_prefill_attn_tiled_i8"),
+                .attn_l3_split_fp16 = try device.getKernel(pattn_mod, "hix2_prefill_attn_l3_split_fp16"),
+                .attn_l3_split_i8 = try device.getKernel(pattn_mod, "hix2_prefill_attn_l3_split_i8"),
+                .attn_l3_combine = try device.getKernel(pattn_mod, "hix2_prefill_attn_l3_combine"),
                 .embed_norm = try device.getKernel(pglue_mod, "hix2_embed_norm_prefill"),
                 .attn_res = try device.getKernel(pglue_mod, "hix2_attn_res_prefill"),
                 .msg_gate_prep = try device.getKernel(pglue_mod, "hix2_msg_gate_prep_prefill"),
@@ -937,6 +947,65 @@ pub fn main(init: std.process.Init) !void {
                 try out.print("[PASS] phase3 cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{cp3});
             }
         }
+
+        if (run_concurrency) {
+            const bat_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_batched_decode.hsaco", .{hsaco_dir});
+            const bat_elf = try std.Io.Dir.cwd().readFileAlloc(io, bat_path, allocator, .limited(8 * 1024 * 1024));
+            defer allocator.free(bat_elf);
+            const bat_mod = try device.loadHsaco(0, bat_elf);
+
+            const pglue_c_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_prefill_glue.hsaco", .{hsaco_dir});
+            const pglue_c_elf = try std.Io.Dir.cwd().readFileAlloc(io, pglue_c_path, allocator, .limited(16 * 1024 * 1024));
+            defer allocator.free(pglue_c_elf);
+            const pglue_c_mod = try device.loadHsaco(0, pglue_c_elf);
+
+            const pa8_c_path = try std.fmt.bufPrint(&path_buf, "{s}/hi2_prefill_a8_rdna2.hsaco", .{hsaco_dir});
+            const pa8_c_elf = try std.Io.Dir.cwd().readFileAlloc(io, pa8_c_path, allocator, .limited(16 * 1024 * 1024));
+            defer allocator.free(pa8_c_elf);
+            const pa8_c_mod = try device.loadHsaco(0, pa8_c_elf);
+
+            const mega_c_path = try std.fmt.bufPrint(&path_buf, "{s}/decode_megakernel.hsaco", .{hsaco_dir});
+            const mega_c_elf = try std.Io.Dir.cwd().readFileAlloc(io, mega_c_path, allocator, .limited(16 * 1024 * 1024));
+            defer allocator.free(mega_c_elf);
+            const mega_c_mod = try device.loadHsaco(0, mega_c_elf);
+
+            const bk = batched_decode.BatchedDecodeKernels{
+                .dense_multi = try device.getKernel(bat_mod, "hix2_batched_dense_multi"),
+                .kv_prep_paged = try device.getKernel(bat_mod, "hix2_batched_kv_prep_paged"),
+                .rel_attn_split = try device.getKernel(bat_mod, "hix2_batched_rel_attn_split"),
+                .rel_attn_reduce = try device.getKernel(bat_mod, "hix2_batched_rel_attn_reduce"),
+                .sconv_res = try device.getKernel(bat_mod, "hix2_batched_sconv_res"),
+                .moe_group = try device.getKernel(bat_mod, "hix2_batched_moe_group"),
+                .moe_fwht_scale = try device.getKernel(bat_mod, "hix2_batched_moe_fwht_scale"),
+                .hi2_moe = try device.getKernel(bat_mod, "hix2_batched_hi2_moe"),
+                .moe_accum_sconv_res = try device.getKernel(bat_mod, "hix2_batched_moe_accum_sconv_res"),
+                .softcap_argmax = try device.getKernel(bat_mod, "hix2_batched_softcap_argmax"),
+                .embed_norm = try device.getKernel(pglue_c_mod, "hix2_embed_norm_prefill"),
+                .attn_res = try device.getKernel(pglue_c_mod, "hix2_attn_res_prefill"),
+                .msg_gate_prep = try device.getKernel(pglue_c_mod, "hix2_msg_gate_prep_prefill"),
+                .msg_gate_mix_norm = try device.getKernel(pglue_c_mod, "hix2_msg_gate_mix_norm_prefill"),
+                .final_norm_tap = try device.getKernel(pglue_c_mod, "hix2_final_norm_tap_prefill"),
+                .copy_f32 = try device.getKernel(pglue_c_mod, "hix2_copy_f32"),
+                .moe_router_topk8_prefill = try device.getKernel(pa8_c_mod, "hix2_moe_router_topk8_prefill"),
+                .decode_megakernel = try device.getKernel(mega_c_mod, "hix2_decode_megakernel"),
+            };
+            try batched_decode.runConcurrencySuite(allocator, io, device, q, &sig, bk, mem_kind, out);
+        }
+    }
+
+    if (run_bench_attn) {
+        const pattn_b_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_prefill_attn.hsaco", .{hsaco_dir});
+        const pattn_b_elf = try std.Io.Dir.cwd().readFileAlloc(io, pattn_b_path, allocator, .limited(16 * 1024 * 1024));
+        defer allocator.free(pattn_b_elf);
+        const pattn_b_mod = try device.loadHsaco(0, pattn_b_elf);
+        const abk = prefill.AttnBenchKernels{
+            .attn_tiled_fp16 = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_tiled_fp16"),
+            .attn_tiled_i8 = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_tiled_i8"),
+            .attn_l3_split_fp16 = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_l3_split_fp16"),
+            .attn_l3_split_i8 = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_l3_split_i8"),
+            .attn_l3_combine = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_l3_combine"),
+        };
+        try prefill.benchFlashAttnL3Suite(allocator, device, q, &sig, abk, mem_kind, out);
     }
 
     const ev_after = readEvictedMs(io, allocator);
@@ -976,4 +1045,5 @@ test {
     _ = layer0;
     _ = decode;
     _ = prefill;
+    _ = batched_decode;
 }

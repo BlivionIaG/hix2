@@ -39,7 +39,7 @@ zig build -Doptimize=ReleaseFast
 ldd zig-out/bin/hix2-smoke   # no libamdhip64 / libhsa-runtime64 / librocblas / librccl
 ```
 
-All host tests (`elf_hsaco`, `safetensors`, `hi2_repack`, `arena`, `kv_conv_pager` 128K/1M invariants, `computeSplitKv` `1K..1M`) and all `41/41` ISA audits (`wave=32`, `scratch=0B`) must pass.
+All host tests (`elf_hsaco`, `safetensors`, `hi2_repack`, `arena`, `kv_conv_pager` 128K/1M invariants, `computeSplitKv` `1K..1M`) and all `54/54` ISA audits (`wave=32`, `scratch=0B`, zero `flat_load_` on prefill attention & L3 combine) must pass.
 
 ### 2. Token-Exact Deterministic Gate (when numerics are expected unchanged)
 
@@ -68,9 +68,10 @@ All host tests (`elf_hsaco`, `safetensors`, `hi2_repack`, `arena`, `kv_conv_page
 
 Every PR changing kernels, scheduling, KV paging, or runtime dispatch reports the full multi-context matrix at **`1K / 16K / 32K / 128K`** (`131,072` minimum max context, greedy `temp=0`, `--ignore-eos`, fresh state, `kfd_evicted_ms_delta=0 ms`):
 
-- **Current automated matrix (`tools/pr_receipt.py --mode check --gpu 3 --prefill-len 32768,131072`):**
+- **Current automated matrix (`tools/pr_receipt.py --mode check --gpu <N> --prefill-len 32768,131072` + `--bench-attn` + `--concurrency`):**
   - Decode (`c=1`): `ctx = 1024, 2048, 16384, 32768, 131072` across `fp16`, `w8a16_fp16kv`, `int8_per32`, `w8a16_i8kv` (`min`, `p50`, `p99` ms/tok & `tok/s`).
-  - Prefill (`c=1`): `L = 1024, 16384` (strict `>= 1,500 tok/s` floor on V620 TP=1) + long-context `L = 32768, 131072`.
+  - Batched Decode (`c=1, 2, 4, 8`): `ctx = 2048, 16384` across `w8a16_i8kv`, `w8a16_fp16kv`, `fp16` (`solo == c4/c8` `0 differing logit bytes` + `batched_vs_megakernel` parity).
+  - Prefill (`c=1`): `L = 1024, 16384` (strict `>= 1,500 tok/s` floor on V620 TP=1) + long-context `L = 32768, 131072` + isolated L3 Split-KV FlashAttention (`--bench-attn`).
 - **Target serving matrix (once Phase 4 continuous batching lands, matching `vllm-rdna` `DEFAULT_CELLS` + `>= 100K` cell):**
   - `1024:512:1`, `1024:512:4`, `1024:512:8`
   - `16384:1024:1`, `16384:1024:4`, `16384:1024:8`
@@ -121,17 +122,47 @@ Measured directly on `par1-cs25` (`--backend kfd --gpu 3`, `hix2_decode_megakern
 | **`fp16`** (FP16 dense + FP16 KV) | `14.44 ms` (`69.23 tok/s`) | `14.56 ms` (`68.69 tok/s`) | `16.14 ms` (`61.95 tok/s`) | `17.66 ms` (`56.63 tok/s`) | `26.52 ms` (`37.70 tok/s`) | FP16 reference, `4/4` det-exact |
 | *Sequential per-op AQL reference (`fp16`)* | — | `100.04 ms` (`10.00 tok/s`, `--phase2`) / `89.2 ms` (`--phase2`) | — | — | `119.68 ms` (`8.36 tok/s`) | Launch-overhead baseline (`4.5–10.3×` slower) |
 
-*Note:* On standalone `--phase2` (`ctx=2048` 4 GiB arena), `w8a16_fp16kv` reaches **`9.75 ms/tok` (`102.60 tok/s`)** and `w8a16_i8kv` reaches **`9.83 ms/tok` (`101.70 tok/s`)**; inside `--contract` (`8.66 GiB` 128K arena) after extended sweeps, `ctx=2048` measures `9.90–9.96 ms/tok` (`100.4–101.1 tok/s`).
+*Note:* On standalone `--phase2` (`ctx=2048` 4 GiB arena), `gpu=3` reached `w8a16_fp16kv` `9.75 ms/tok` (`102.60 tok/s`) and `w8a16_i8kv` `9.83 ms/tok` (`101.70 tok/s`); re-verified cleanly at **`175W`** on `--gpu 0 --allow-gpu0` (`kfd_evicted_ms_delta=0 ms`, `54/54` ISA audits): `w8a16_fp16kv` **`98.48 tok/s`** (`10.15 ms/tok`, `9.19×`), `w8a16_i8kv` **`97.52 tok/s`** (`10.25 ms/tok`, `9.10×`), `fp16` `69.11 tok/s` (`14.47 ms/tok`), `int8_per32` `69.23 tok/s` (`14.44 ms/tok`). Inside `--contract` (`8.66 GiB` 128K arena) after extended sweeps, `ctx=2048` measures `9.90–9.96 ms/tok` (`100.4–101.1 tok/s`).
 
-#### 2. Chunked 48-Visit Prefill Baseline (`c=1`, `chunk=512`, `fp16`)
+#### 2. Chunked 48-Visit Prefill Baseline (`c=1`, `chunk=512`, `fp16`, `175W` V620 `--gpu 0`, `kfd_evicted_ms_delta=0 ms`)
+
+Measured with Infinity Cache L3 Split-KV FlashAttention active (`kTileThreads=128`, `S=4` for `t1 <= 256` / `L=16K`, `S=8` for `t1 > 256` / `L >= 32K`):
 
 | Prompt Length | `min` (ms) | `max tok/s` | `p50` (ms) | **`p50 tok/s`** | Parity / Floor Notes |
 |---|---:|---:|---:|---:|---|
-| **`L=1,024`** | `458.45 ms` | `2,233.6 tok/s` | `458.80 ms` | **`2,231.9 tok/s`** | `a360cc4` (`2,233.3 tok/s`); passes `>= 1,500 tok/s` floor |
-| **`L=16,384`** | `8,279.13 ms` | `1,979.0 tok/s` | `8,337.23 ms` | **`1,965.2 tok/s`** | `a360cc4` (`1,961.4 tok/s`); passes `>= 1,500 tok/s` floor |
-| **`L=32,768`** / **`L=131,072`** | *Pending quiet GPU* | *Pending* | *Pending* | *Pending* | Command ready: `./zig-out/bin/hix2-smoke --backend kfd --gpu 3 --phase3 --prefill-len 131072` |
+| **`L=1,024`** | `553.62 ms` | `1,849.6 tok/s` | `553.85 ms` | **`1,848.9 tok/s`** | `175W` clean (`S=1`); passes `>= 1,500 tok/s` floor (`250W` `gpu=3` prior: `2,231.9 tok/s`) |
+| **`L=16,384`** (`S=4` L3 split) | `9,816.59 ms` | `1,669.0 tok/s` | `9,848.44 ms` | **`1,663.6 tok/s`** | `175W` clean; passes `>= 1,500 tok/s` floor (`250W` `gpu=3` prior: `1,965.2 tok/s`) |
+| **`L=32,768`** (`S=8` L3 split) | `21,224.02 ms` | `1,543.9 tok/s` | `21,254.89 ms` | **`1,541.7 tok/s`** | `175W` clean; stays above `1,500 tok/s` at 32K |
+| **`L=131,072`** (`S=8` L3 split) | *Deferred* | *Deferred* | *Deferred* | *Deferred* | Deferred pending `kfd_aql.zig` CWSR trap-handler fix (isolated `--bench-attn` verified at `20.94 TF` / `1.16×` @ `175W`) |
 
 #### 3. Standalone Long-Context (`128K` = `131,072`) Split-KV Needle Parity (`pos=131,072`, `64 × 2048` splits, needle @ `65,536`)
 
 - **`fp16`**: `needle_cos=1.000000`, `rel_l2=0.000e0`, `max_abs=0.000e0` — **PASS**
 - **`int8_per32`** (`144 B/head`): `needle_cos=0.999995`, `rel_l2=0.000e0`, `max_abs=0.000e0` — **PASS**
+
+#### 4. Isolated Infinity Cache L3 Split-KV FlashAttention (`--bench-attn`, `175W` V620 `--gpu 2`, `kfd_evicted_ms_delta=0 ms`)
+
+- **Parity (`fp16` & `int8_per32`, `M=512, L=16384, S=4/8/16/32 vs S=1`):** all `<= 5.0e-4` **PASS**.
+- **Kernel specs:** `kTileThreads=128`, `RPT=6`, `hix2_prefill_attn_l3_split_fp16` (`vgpr=234/256`, `lds=32032B`, `scratch=0B`), `hix2_prefill_attn_l3_split_i8` (`vgpr=238/256`, `lds=32032B`, `scratch=0B`), 1-wave `hix2_prefill_attn_l3_combine` (`vgpr=34/48`, `lds=0B`, `scratch=0B`).
+- **Empirical production schedule (`computePrefillL3Splits`):** `t1 <= 32 => S=1`, `t1 <= 256 => S=4` (`<= 16K`), `t1 > 256 => S=8` (`32K..128K`). (`kTileThreads=256`, `RPT=3` was tested and rejected: halved LDS reuse and dropped `128K S=8` from `20.94 TF` to `16.65 TF`).
+
+| Mode / Query Chunk | `L=16,384` `S=1` -> Best Split | `L=32,768` `S=1` -> Best Split | **`L=131,072` (`128K`)** `S=1` -> Best Split |
+|---|---|---|---|
+| **`fp16` (`M=512`)** | `4.587 ms (22.12 TF)` -> **`S=4: 4.204 ms (24.14 TF, 1.09×)`** | `11.021 ms (18.56 TF)` -> **`S=8: 9.967 ms (20.52 TF, 1.11×)`** | `45.679 ms (18.02 TF)` -> **`S=8: 39.300 ms (20.94 TF, 1.16×)`** |
+| **`fp16` (`M=1,024`)** | `10.252 ms (19.48 TF)` -> **`S=4: 9.777 ms (20.43 TF, 1.05×)`** | `20.827 ms (19.49 TF)` -> **`S=4: 19.651 ms (20.65 TF, 1.06×)`** | `85.917 ms (19.12 TF)` -> **`S=8: 78.532 ms (20.92 TF, 1.09×)`** |
+| **`int8_per32` (`M=512`)** | `4.898 ms (20.72 TF)` -> **`S=4: 4.744 ms (21.39 TF, 1.03×)`** | `11.874 ms (17.23 TF)` -> **`S=8: 10.888 ms (18.79 TF, 1.09×)`** | `48.332 ms (17.03 TF)` -> **`S=8: 43.219 ms (19.04 TF, 1.12×)`** |
+
+#### 5. Multi-Sequence Batched Decode Concurrency (`--concurrency`, `175W` V620 `--gpu 0`, `kfd_evicted_ms_delta=0 ms`)
+
+- **Parity Contract Gates (all PASS):**
+  - `batched_solo_vs_c4` & `batched_solo_vs_c8` (`8 seqs × 4 steps`, `fp16`, `w8a16_fp16kv`, `w8a16_i8kv`): **`0 differing tokens`, `0 differing logit bytes`**.
+  - `batched_vs_megakernel` (`pos=1024`, 4 steps): **`4/4` exact token match**; `min_cos=0.999989` (`fp16`), `0.999936` (`w8a16_fp16kv`), `0.999908` (`w8a16_i8kv`).
+
+| Mode | Context | `c=1` Megakernel | `c=1` Batched | `c=2` Agg (`per-seq`) | `c=4` Agg (`per-seq`) | **`c=8` Agg (`per-seq`)** |
+|---|---|---:|---:|---:|---:|---:|
+| **`w8a16_fp16kv`** | `ctx=2,048` | `97.23 tok/s` (`10.29 ms`) | `23.19 tok/s` | `43.72 tok/s` (`21.86`) | `76.27 tok/s` (`19.07`) | **`115.26 tok/s`** (`14.41`) |
+| **`w8a16_fp16kv`** | `ctx=16,384` | `84.12 tok/s` (`11.89 ms`) | `20.90 tok/s` | `39.02 tok/s` (`19.51`) | `65.11 tok/s` (`16.28`) | **`96.03 tok/s`** (`12.00`) |
+| **`w8a16_i8kv`** | `ctx=2,048` | `97.31 tok/s` (`10.28 ms`) | `23.20 tok/s` | `43.75 tok/s` (`21.87`) | `76.32 tok/s` (`19.08`) | **`115.18 tok/s`** (`14.40`) |
+| **`w8a16_i8kv`** | `ctx=16,384` | `84.23 tok/s` (`11.87 ms`) | `20.89 tok/s` | `39.04 tok/s` (`19.52`) | `64.97 tok/s` (`16.24`) | **`95.09 tok/s`** (`11.89`) |
+| **`fp16`** | `ctx=2,048` | `69.49 tok/s` (`14.39 ms`) | `21.16 tok/s` | `39.99 tok/s` (`20.00`) | `70.78 tok/s` (`17.70`) | **`112.14 tok/s`** (`14.02`) |
+| **`fp16`** | `ctx=16,384` | `62.45 tok/s` (`16.01 ms`) | `19.28 tok/s` | `36.20 tok/s` (`18.10`) | `61.53 tok/s` (`15.38`) | **`93.83 tok/s`** (`11.73`) |
