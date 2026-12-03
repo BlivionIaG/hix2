@@ -155,6 +155,7 @@ pub const RadixTree = struct {
                     }
                     pager.host_tables[fv][tbl_idx] = phys;
                     pager.ref_counts[fv][phys] += 1;
+                    pager.markDirty(fv, seq_idx, lb);
                 }
             }
             parent = nid;
@@ -236,9 +237,25 @@ pub const RadixTree = struct {
         return true;
     }
 
+    pub fn detachSnapshotSlot(self: *RadixTree, ss: u32) void {
+        for (self.nodes.items) |*node| {
+            if (node.alive) {
+                if (node.pinned_snapshot_slot) |ps| {
+                    if (ps == ss) node.pinned_snapshot_slot = null;
+                }
+            }
+        }
+    }
+
     /// Evicts oldest unpinned leaf blocks via LRU until `freed_blocks >= target_blocks`
-    /// (or no evictable leaves remain). Returns number of cached blocks freed.
-    pub fn evictLru(self: *RadixTree, pager: *PagerMod.KvConvPager, target_blocks: usize) usize {
+    /// (or no evictable leaves remain), collecting any released snapshot slot IDs.
+    pub fn evictLruWithSnaps(
+        self: *RadixTree,
+        pager: *PagerMod.KvConvPager,
+        target_blocks: usize,
+        freed_snaps: ?*std.ArrayList(u32),
+        snap_alloc: ?std.mem.Allocator,
+    ) usize {
         var freed: usize = 0;
         while (freed < target_blocks) {
             var best_id: ?u32 = null;
@@ -252,8 +269,15 @@ pub const RadixTree = struct {
             }
             const ev_id = best_id orelse break;
             const node = &self.nodes.items[ev_id];
+            if (node.pinned_snapshot_slot) |ss| {
+                if (freed_snaps) |fs| {
+                    if (snap_alloc) |sa| {
+                        fs.append(sa, ss) catch {};
+                    }
+                }
+                node.pinned_snapshot_slot = null;
+            }
             node.alive = false;
-            node.pinned_snapshot_slot = null;
             if (node.parent) |pid| {
                 if (self.nodes.items[pid].child_count > 0) {
                     self.nodes.items[pid].child_count -= 1;
@@ -272,6 +296,12 @@ pub const RadixTree = struct {
             freed += 1;
         }
         return freed;
+    }
+
+    /// Evicts oldest unpinned leaf blocks via LRU until `freed_blocks >= target_blocks`
+    /// (or no evictable leaves remain). Returns number of cached blocks freed.
+    pub fn evictLru(self: *RadixTree, pager: *PagerMod.KvConvPager, target_blocks: usize) usize {
+        return self.evictLruWithSnaps(pager, target_blocks, null, null);
     }
 
     pub fn clearAll(self: *RadixTree, pager: *PagerMod.KvConvPager) usize {
@@ -318,4 +348,36 @@ test "RadixTree prefix match, branching, collision-free verification, and zero-l
     const freed2 = tree.clearAll(&pager);
     try std.testing.expectEqual(@as(usize, 2), freed2);
     try std.testing.expectEqual(start_free, pager.freeBlocksRemaining(5));
+}
+
+test "RadixTree evictLruWithSnaps collects released snapshot slots and detachSnapshotSlot clears without evicting KV" {
+    const allocator = std.testing.allocator;
+    var pager = try PagerMod.KvConvPager.init(allocator, null, null, .int8_per32, 2, 64, 512);
+    defer pager.deinit();
+
+    var tree = RadixTree.init(allocator);
+    defer tree.deinit();
+
+    var prompt: [32]u32 = undefined;
+    for (0..32) |i| prompt[i] = @intCast(1000 + i);
+    try pager.ensureRangeAllVisits(0, 0, 32);
+    _ = try tree.insertFromSeq(&pager, 0, &prompt, 3);
+    pager.freeSequence(0);
+
+    // Detach slot 3 keeps KV blocks pinned (2 blocks remain)
+    tree.detachSnapshotSlot(3);
+    try std.testing.expectEqual(@as(usize, 2), tree.cached_blocks);
+    try std.testing.expectEqual(@as(?u32, null), tree.matchPrefix(&prompt).snapshot_slot);
+
+    // Re-pin slot 5 on leaf node and test evictLruWithSnaps collection
+    _ = try tree.insertFromSeq(&pager, 0, &.{}, null); // no-op safety check
+    const leaf_id = tree.matchPrefix(&prompt).last_node_id.?;
+    tree.nodes.items[leaf_id].pinned_snapshot_slot = 5;
+
+    var released = std.ArrayList(u32).empty;
+    defer released.deinit(allocator);
+    const ev = tree.evictLruWithSnaps(&pager, 1, &released, allocator);
+    try std.testing.expectEqual(@as(usize, 1), ev);
+    try std.testing.expectEqualSlices(u32, &.{5}, released.items);
+    _ = tree.clearAll(&pager);
 }

@@ -114,6 +114,10 @@ pub const KvConvPager = struct {
     free_counts: [NUM_VISITS]usize,
     host_tables: [NUM_VISITS][]u32,
     ref_counts: [NUM_VISITS][]u32,
+    dirty_min: [NUM_VISITS][]u32,
+    dirty_max: [NUM_VISITS][]u32,
+    sync_bytes_uploaded: u64 = 0,
+    sync_calls: u64 = 0,
 
     pub fn maxLogicalBlocksForVisit(self: *const KvConvPager, visit_idx: usize) usize {
         return if (VISIT_TABLE[visit_idx].is_sliding) self.max_swa_blocks_per_seq else self.max_full_blocks_per_seq;
@@ -221,6 +225,8 @@ pub const KvConvPager = struct {
             .free_counts = undefined,
             .host_tables = undefined,
             .ref_counts = undefined,
+            .dirty_min = undefined,
+            .dirty_max = undefined,
         };
 
         var inited_visits: usize = 0;
@@ -229,6 +235,8 @@ pub const KvConvPager = struct {
                 allocator.free(self.free_stacks[v]);
                 allocator.free(self.host_tables[v]);
                 allocator.free(self.ref_counts[v]);
+                allocator.free(self.dirty_min[v]);
+                allocator.free(self.dirty_max[v]);
             }
         }
 
@@ -246,7 +254,14 @@ pub const KvConvPager = struct {
             errdefer allocator.free(self.host_tables[v]);
             @memset(self.host_tables[v], TAP_NONE);
             self.ref_counts[v] = try allocator.alloc(u32, n_phys);
+            errdefer allocator.free(self.ref_counts[v]);
             @memset(self.ref_counts[v], 0);
+            self.dirty_min[v] = try allocator.alloc(u32, num_seqs);
+            errdefer allocator.free(self.dirty_min[v]);
+            @memset(self.dirty_min[v], @intCast(max_l));
+            self.dirty_max[v] = try allocator.alloc(u32, num_seqs);
+            errdefer allocator.free(self.dirty_max[v]);
+            @memset(self.dirty_max[v], 0);
 
             if (arena) |ar| {
                 self.kv_pool_slices[v] = try ar.alloc(n_phys * blk_bytes, 128);
@@ -282,7 +297,15 @@ pub const KvConvPager = struct {
             self.allocator.free(self.free_stacks[v]);
             self.allocator.free(self.host_tables[v]);
             self.allocator.free(self.ref_counts[v]);
+            self.allocator.free(self.dirty_min[v]);
+            self.allocator.free(self.dirty_max[v]);
         }
+    }
+
+    pub fn markDirty(self: *KvConvPager, visit_idx: usize, seq_idx: usize, lb: usize) void {
+        const lb32: u32 = @intCast(lb);
+        if (lb32 < self.dirty_min[visit_idx][seq_idx]) self.dirty_min[visit_idx][seq_idx] = lb32;
+        if (lb32 + 1 > self.dirty_max[visit_idx][seq_idx]) self.dirty_max[visit_idx][seq_idx] = lb32 + 1;
     }
 
     pub fn freeBlocksRemaining(self: *const KvConvPager, visit_idx: usize) usize {
@@ -308,6 +331,7 @@ pub const KvConvPager = struct {
             self.free_counts[visit_idx] = fc - 1;
             self.host_tables[visit_idx][tbl_idx] = phys;
             self.ref_counts[visit_idx][phys] = 1;
+            self.markDirty(visit_idx, seq_idx, lb);
         }
         return self.host_tables[visit_idx][tbl_idx];
     }
@@ -339,6 +363,7 @@ pub const KvConvPager = struct {
                 }
                 dst_row[lb] = phys;
                 self.ref_counts[v][phys] += 1;
+                self.markDirty(v, dst_seq, lb);
             }
         }
     }
@@ -351,9 +376,27 @@ pub const KvConvPager = struct {
         }
     }
 
-    pub fn syncTablesToDevice(self: *const KvConvPager, device: hal.DeviceHAL, arena: *const ArenaMod.VramArena) hal.Error!void {
+    pub fn syncTablesToDevice(self: *KvConvPager, device: hal.DeviceHAL, arena: *const ArenaMod.VramArena) hal.Error!void {
         for (0..NUM_VISITS) |v| {
-            try arena.copyIn(device, self.block_table_slices[v], std.mem.sliceAsBytes(self.host_tables[v]));
+            const max_l = self.maxLogicalBlocksForVisit(v);
+            const base = self.block_table_slices[v];
+            for (0..self.num_seqs) |s| {
+                const lo: usize = self.dirty_min[v][s];
+                const hi: usize = self.dirty_max[v][s];
+                if (lo < hi) {
+                    const byte_off = (s * max_l + lo) * @sizeOf(u32);
+                    const byte_len = (hi - lo) * @sizeOf(u32);
+                    try arena.copyIn(
+                        device,
+                        .{ .va = base.va + byte_off, .offset = base.offset + byte_off, .size = byte_len },
+                        std.mem.sliceAsBytes(self.host_tables[v][s * max_l + lo .. s * max_l + hi]),
+                    );
+                    self.sync_bytes_uploaded += byte_len;
+                    self.sync_calls += 1;
+                    self.dirty_min[v][s] = @intCast(max_l);
+                    self.dirty_max[v][s] = 0;
+                }
+            }
         }
     }
 
@@ -362,7 +405,7 @@ pub const KvConvPager = struct {
         for (0..NUM_VISITS) |v| {
             const max_l = self.maxLogicalBlocksForVisit(v);
             const row = self.host_tables[v][seq_idx * max_l ..][0..max_l];
-            for (row) |*entry| {
+            for (row, 0..) |*entry, lb| {
                 if (entry.* != TAP_NONE) {
                     const phys = entry.*;
                     if (self.ref_counts[v][phys] > 0) {
@@ -374,6 +417,7 @@ pub const KvConvPager = struct {
                         self.free_counts[v] = fc + 1;
                     }
                     entry.* = TAP_NONE;
+                    self.markDirty(v, seq_idx, lb);
                 }
             }
         }
@@ -389,7 +433,7 @@ pub const KvConvPager = struct {
             const max_l = self.maxLogicalBlocksForVisit(v);
             if (keep_blks >= max_l) continue;
             const row = self.host_tables[v][seq_idx * max_l ..][0..max_l];
-            for (row[keep_blks..]) |*entry| {
+            for (row[keep_blks..], keep_blks..) |*entry, lb| {
                 if (entry.* != TAP_NONE) {
                     const phys = entry.*;
                     if (self.ref_counts[v][phys] > 0) {
@@ -401,6 +445,7 @@ pub const KvConvPager = struct {
                         self.free_counts[v] = fc + 1;
                     }
                     entry.* = TAP_NONE;
+                    self.markDirty(v, seq_idx, lb);
                 }
             }
         }
@@ -551,4 +596,41 @@ test "kv_conv_pager shared prefix refcounts" {
     // Freeing seq 0 drops shared refcounts to 0 and restores the full pool.
     pager.freeSequence(0);
     try std.testing.expectEqual(@as(usize, blocks_per_visit), pager.freeBlocksRemaining(5));
+}
+
+test "KvConvPager dirty-slot tracking records exact mutated logical block spans" {
+    var pager = try KvConvPager.init(std.testing.allocator, null, null, .int8_per32, 3, 64, 512);
+    defer pager.deinit();
+
+    // Clean at init
+    try std.testing.expectEqual(@as(u32, 32), pager.dirty_min[5][0]);
+    try std.testing.expectEqual(@as(u32, 0), pager.dirty_max[5][0]);
+
+    // Allocate blocks 1 and 2 on seq 0 (pos 16 and 32)
+    _ = try pager.ensureSlot(0, 5, 16);
+    _ = try pager.ensureSlot(0, 5, 32);
+    try std.testing.expectEqual(@as(u32, 1), pager.dirty_min[5][0]);
+    try std.testing.expectEqual(@as(u32, 3), pager.dirty_max[5][0]);
+    try std.testing.expectEqual(@as(u32, 32), pager.dirty_min[5][1]);
+    try std.testing.expectEqual(@as(u32, 0), pager.dirty_max[5][1]);
+
+    // Share 1 block (needs block 0 on all full-attention visits first) -> marks seq 1 lb=0
+    try pager.ensureRangeAllVisits(0, 0, BLOCK_SIZE);
+    try pager.sharePrefixBlocks(0, 1, BLOCK_SIZE);
+    try std.testing.expectEqual(@as(u32, 0), pager.dirty_min[5][1]);
+    try std.testing.expectEqual(@as(u32, 1), pager.dirty_max[5][1]);
+
+    // Reset dirty markers manually, then verify truncateSequence marks only truncated span [1..3)
+    pager.dirty_min[5][0] = 32;
+    pager.dirty_max[5][0] = 0;
+    pager.truncateSequence(0, BLOCK_SIZE);
+    try std.testing.expectEqual(@as(u32, 1), pager.dirty_min[5][0]);
+    try std.testing.expectEqual(@as(u32, 3), pager.dirty_max[5][0]);
+
+    // freeSequence on seq 0 clears lb=0 and marks [0..1) when reset
+    pager.dirty_min[5][0] = 32;
+    pager.dirty_max[5][0] = 0;
+    pager.freeSequence(0);
+    try std.testing.expectEqual(@as(u32, 0), pager.dirty_min[5][0]);
+    try std.testing.expectEqual(@as(u32, 1), pager.dirty_max[5][0]);
 }

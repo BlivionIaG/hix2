@@ -216,8 +216,10 @@ void hix2_batched_dense_multi(Hix2BatchedDenseMultiArgs args) {
 #if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ uint4 x_lds[HIX2_MAX_BATCH_DECODE][64];
 
-    const uint32_t B = args.m_batch;
-    if (B == 0u || B > HIX2_MAX_BATCH_DECODE) return;
+    const uint32_t b_base = static_cast<uint32_t>(blockIdx.y) * HIX2_MAX_BATCH_DECODE;
+    if (args.m_batch == 0u || b_base >= args.m_batch) return;
+    const uint32_t B_rem = args.m_batch - b_base;
+    const uint32_t B = (B_rem > HIX2_MAX_BATCH_DECODE) ? HIX2_MAX_BATCH_DECODE : B_rem;
 
     uint32_t tile_idx = static_cast<uint32_t>(blockIdx.x);
     uint32_t seg_i = 0u;
@@ -243,7 +245,7 @@ void hix2_batched_dense_multi(Hix2BatchedDenseMultiArgs args) {
     if (seg.w_scale_va == 0u) {
         // FP16 path: 256 cols per iteration (32 uint4 per batch row)
         const uint32_t n_v4_tot = (k_cols + 7u) >> 3;
-        const uint16_t* x_base = reinterpret_cast<const uint16_t*>(seg.x_va);
+        const uint16_t* x_base = reinterpret_cast<const uint16_t*>(seg.x_va) + static_cast<uint64_t>(b_base) * seg.ldx;
         const uint4* w_row = reinterpret_cast<const uint4*>(
             reinterpret_cast<const uint16_t*>(seg.w_va) + static_cast<uint64_t>(row) * k_cols);
 
@@ -279,13 +281,13 @@ void hix2_batched_dense_multi(Hix2BatchedDenseMultiArgs args) {
 
         if (row_valid) {
             if (seg.out_f32 != 0u) {
-                float* out_f = reinterpret_cast<float*>(seg.out_va);
+                float* out_f = reinterpret_cast<float*>(seg.out_va) + static_cast<uint64_t>(b_base) * seg.ldo;
                 for (uint32_t b = 0u; b < B; ++b) {
                     const float tot = wave_sum(acc[b]);
                     if (lane == 0u) out_f[static_cast<uint64_t>(b) * seg.ldo + row] = tot;
                 }
             } else {
-                uint16_t* out_h = reinterpret_cast<uint16_t*>(seg.out_va);
+                uint16_t* out_h = reinterpret_cast<uint16_t*>(seg.out_va) + static_cast<uint64_t>(b_base) * seg.ldo;
                 for (uint32_t b = 0u; b < B; ++b) {
                     const float tot = wave_sum(acc[b]);
                     if (lane == 0u) out_h[static_cast<uint64_t>(b) * seg.ldo + row] = f2h_bits(tot);
@@ -296,7 +298,7 @@ void hix2_batched_dense_multi(Hix2BatchedDenseMultiArgs args) {
         // W8A16 path: 512 cols per iteration (32 u8-uint4 weight = 64 f16-uint4 x per batch row)
         const uint32_t n_v4_w = (k_cols + 15u) >> 4;
         const uint32_t n_v4_x = (k_cols + 7u) >> 3;
-        const uint16_t* x_base = reinterpret_cast<const uint16_t*>(seg.x_va);
+        const uint16_t* x_base = reinterpret_cast<const uint16_t*>(seg.x_va) + static_cast<uint64_t>(b_base) * seg.ldx;
         const uint4* w_row = reinterpret_cast<const uint4*>(
             reinterpret_cast<const uint8_t*>(seg.w_va) + static_cast<uint64_t>(row) * k_cols);
 
@@ -362,13 +364,13 @@ void hix2_batched_dense_multi(Hix2BatchedDenseMultiArgs args) {
         if (row_valid) {
             const float row_sc = reinterpret_cast<const float*>(seg.w_scale_va)[row];
             if (seg.out_f32 != 0u) {
-                float* out_f = reinterpret_cast<float*>(seg.out_va);
+                float* out_f = reinterpret_cast<float*>(seg.out_va) + static_cast<uint64_t>(b_base) * seg.ldo;
                 for (uint32_t b = 0u; b < B; ++b) {
                     const float tot = wave_sum(acc[b]) * row_sc;
                     if (lane == 0u) out_f[static_cast<uint64_t>(b) * seg.ldo + row] = tot;
                 }
             } else {
-                uint16_t* out_h = reinterpret_cast<uint16_t*>(seg.out_va);
+                uint16_t* out_h = reinterpret_cast<uint16_t*>(seg.out_va) + static_cast<uint64_t>(b_base) * seg.ldo;
                 for (uint32_t b = 0u; b < B; ++b) {
                     const float tot = wave_sum(acc[b]) * row_sc;
                     if (lane == 0u) out_h[static_cast<uint64_t>(b) * seg.ldo + row] = f2h_bits(tot);

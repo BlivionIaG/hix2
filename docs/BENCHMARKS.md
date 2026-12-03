@@ -58,10 +58,11 @@ Standalone `128K` split-KV needle (`pos=131,072`, `64 × 2048`, needle @ `65,536
 
 ### 48-Visit Chunked Prefill & Isolated L3 Split-KV FlashAttention (`--test-prefill`, `--bench-attn`)
 
-- **48-visit prefill (`gpu=4`, `175W`, `fp16`):**
-  - `chunk=512`: `L=1,024` `530.02 ms (1,932.0 tok/s)`, `L=16,384` `9,445.51 ms (1,734.6 tok/s)`, `L=131,072` (`128K`) `114,766.70 ms (1,142.1 tok/s)`.
-  - `chunk=1024`: `L=1,024` `494.36 ms (2,071.4 tok/s)`, `L=16,384` `8,845.79 ms (1,852.2 tok/s)`, `L=131,072` (`128K`) `109,835.16 ms (1,193.4 tok/s)`.
-  - Latest `--test-prefill` regression (`gpu=3`, `chunk=512`): `L=1,024` `p50=522.14 ms (1,961.2 tok/s)`, `L=16,384` `p50=9,352.40 ms (1,751.8 tok/s)`.
+- **Single-Copy HI2 Prefill & 48-Visit Chunked Prefill (`--test-prefill`, `gpu=2`):**
+  - `hix2_moe_prefill_a8_v8 routed CPU-A8` (single-copy `w_i3`/`w_i4`/`w_i2` via 1 KiB LDS LUT + `sdot4`, `M=4, top_k=8`): **`rel_l2=0.000e0 max_abs=0.000e0`** (bit-exact vs CPU-A8 reference; `cos_sim=0.999357` vs FP16 reference).
+  - `prefill_48v` (`c=1`, `chunk=512`, `fp16`): `L=64` exact handoff (`tok_64=749, tok_65=2755`), `L=1,024` `min=532.77 ms` (**`1,922.0 tok/s`**), `L=16,384` `min=9,505.14 ms` (**`1,723.7 tok/s`**), `kfd_evicted_ms_delta=0 ms`.
+- **48-Visit Peak Decode Matrix (`gpu=4`, `175W`, `--test-decode --contract`, above table):**
+  - Re-verified on busy-host `gpu=2` (`kfd_evicted_ms_delta=0 ms`): `w8a16_i8kv` `100.37 tok/s` (`ctx=1K`), `46.41 tok/s` (`ctx=128K`); `w8a16_fp16kv` `99.78 tok/s` (`ctx=1K`), `44.33 tok/s` (`ctx=128K`); `int8_per32` `cos=0.999765`, `w8a16_fp16kv` `cos=0.999568`, `w8a16_i8kv` `cos=0.999333` (`4/4` exact vs FP16 at `128K`, `0` differing bytes on repeat).
 - **Isolated L3 Split-KV FlashAttention (`M=512`, `S=1 -> best`, all parity `<= 5.0e-4`):**
   - `fp16`: `L=16K` `4.204 ms` (**`24.14 TF`**, `1.09×`), `L=32K` `9.967 ms` (**`20.52 TF`**, `1.11×`), `L=128K` `39.300 ms` (**`20.94 TF`**, `1.16×`).
   - `int8_per32`: `L=16K` `4.744 ms` (**`21.39 TF`**, `1.03×`), `L=128K` `43.219 ms` (**`19.04 TF`**, `1.12×`).
@@ -74,6 +75,8 @@ Standalone `128K` split-KV needle (`pos=131,072`, `64 × 2048`, needle @ `65,536
 | **`w8a16_i8kv` (`ctx=2,048`)** | `23.20 tok/s` | `43.75 tok/s` | `76.32 tok/s` | **`115.18 tok/s`** (`14.40`) | `0` differing logit bytes vs solo |
 | **`w8a16_fp16kv` (`ctx=16,384`)** | `20.90 tok/s` | `39.02 tok/s` | `65.11 tok/s` | **`96.03 tok/s`** (`12.00`) | `0` differing logit bytes vs solo |
 
+- **Batched Decode Scaling & Wide `B=12` Single-Pass (`--concurrency`, `gpu=2`):**
+  - Latest `gpu=2`: `w8a16_i8kv` (`ctx=2,048`) `c=4` `82.54 tok/s`, `c=8` **`126.19 tok/s`**; `w8a16_fp16kv` (`ctx=2,048`) `c=8` **`126.10 tok/s`** (`ctx=16,384` **`101.48 tok/s`**); `fp16` (`ctx=2,048`) `c=8` **`120.79 tok/s`**; **`batched_wide_c12`** (`w8a16_fp16kv`, `c=12` single pass): **`0 differing tokens, 0 differing logit bytes`** (`kfd_evicted_ms_delta=0 ms`).
 - **L3 Multi-Query Shared-Prefix Decode (`--bench-decode-l3`, `128K`):**
   - Isolated `fp16`: `shared_pure` `c=4` **`2.25×`**, `c=8` **`2.35×`**; DSpark `K=2` **`2.01×`** (`218.4 GB/s`), `K=4` **`2.36×`** (all parity `rel_l2 <= 7.298e-6`).
   - 48-visit E2E `128K`: `w8a16_fp16kv` `c=4` `49.07 tok/s` (`1.52×`), `c=8` **`65.99 tok/s`** (`1.46–1.58×`); `w8a16_i8kv` `c=8` **`54.45 tok/s`** (`1.22–1.32×`), `parity=exact`.
@@ -92,16 +95,20 @@ Standalone `128K` split-KV needle (`pos=131,072`, `64 × 2048`, needle @ `65,536
   - Gate V2 23-block ViT (`16×16` cells = `1,025` ViT tokens, async Queue 1 -> Queue 0): **`dev_p50=52.48 ms`**, **`e2e_p50=52.67 ms`**, `parity=exact`.
   - Gate V3 GPU Cell Packing & VCN 3.0 Zero-Copy E2E: `vision_rgb_to_cells_gpu` (`53×47` -> 4 cells, `-1.0f16` OOB pad) `parity=bit_exact`; `vcn_jpeg_dmabuf_vit` (`64×64` 4:2:0 VCN 3.0 `AMDGPU_HW_IP_VCN_JPEG` -> PRIME `dma-buf` -> `AMDKFD_IOC_IMPORT_DMABUF` -> `hix2_vit_nv12_to_cells` -> ViT) **`quadrants=exact`**, **`oob_pad=-1.0`** (`kfd_evicted_ms_delta=0 ms`).
   - Gate V4 Double-Buffered Pooled VCN vs CPU PNG/RGB Ingest (`--gpu 2`): `vcn_pool_slot_reuse_4f` (`4×624×624` across 2 VCN+KFD slots) **`quadrants=exact`**, **`oob_pad=-1.0`**; **`640×640`** (`256` cells): `cpu_png=1.79 ms`, `vcn_unpool=0.89 ms`, **`vcn_pool=0.64 ms`** (`2.79×` vs PNG, `1.39×` vs unpooled VCN); **`1920×1080`** (`1,296` cells): `cpu_png=11.27 ms`, `vcn_unpool=2.93 ms`, **`vcn_pool=2.66 ms`** (`4.23×` vs PNG); **`16× 640×640` MJPEG** (`4,096` cells): `cpu_png=28.46 ms`, `vcn_unpool=14.27 ms`, **`vcn_pipe=8.30 ms`** (`3.43×` vs PNG, `1.72×` vs unpooled VCN); **`8× 1920×1080` MJPEG** (`10,368` cells): `cpu_png=90.09 ms`, `vcn_unpool=23.83 ms`, **`vcn_pipe=20.41 ms`** (`4.41×` vs PNG, `1.17×` vs unpooled VCN); **`640×640` E2E (`ingest + 23L ViT`)**: `cpu_png=53.49 ms` vs `vcn_pool=54.33 ms` (ViT dominates single-frame latency).
-- **Scheduler, `io_uring` Server & eBPF (`--bench-sched`, `--test-server`, `--test-ebpf`):**
-  - `--bench-sched` (`TP=1`, `gpu=2`): `4×` concurrent shared-prefix `P=256->272 gen=6`: **`24/24` exact parity**, `radix_hits=4`, `saved_tok=1024`, `wall=582.24 ms`, `kv_leaks=0`, `hazards_avoided=14`.
-  - `--bench-sched` (`TP=2`, `gpus=4,5`): `8×` concurrent shared-prefix `P=256->272 gen=6` with mirrored per-rank `RadixTree` + VRAM prefix snapshots + L3 MQ: **`48/48` exact parity**, `radix_hits=8`, `saved_tok=2048`, `wall=4537.22 ms`, `kv_leaks=0`, `kfd_evicted_ms_delta=0 ms`.
-  - `--bench-sched` (`TP=4`, `gpus=4,5,6,7`): `8×` concurrent shared-prefix `P=256->272 gen=6` with mirrored per-rank `RadixTree` + VRAM prefix snapshots + L3 MQ: **`48/48` exact parity**, `radix_hits=8`, `saved_tok=2048`, `wall=4561.90 ms`, `kv_leaks=0`, `kfd_evicted_ms_delta=0 ms`.
-  - `--test-server`: passes `10/10` E2E loopback checks (`health+models+large_rx(>620KiB)+img_sse+video_sse(MJPEG 2-frame)+anthropic_sse+400+413+422+cancel_metrics`, `vision_calls=2`, `vcn_decodes=2`, `cancelled=1`, `kv_leaks=0`, `kfd_evicted_ms_delta=0 ms`) on `TP=1` (`gpu=2`), `TP=2` (`gpus=4,5`), and live inside `hix2:distroless` (`--security-opt seccomp=unconfined`).
+- **Scheduler, Ragged Fusion, Preemption, `io_uring` Server & eBPF (`--bench-sched`, `--test-server`, `--test-ebpf`):**
+  - `--bench-sched` (`TP=1`, `gpu=2`, default single-copy `int8` prefill): `4×` concurrent shared-prefix `P=256->272 gen=6`: **`24/24` exact parity**, `radix_hits=4`, `saved_tok=1024`, **`wall=513.65 ms`** (`508.50 ms` inside `hix2:distroless`), `kv_leaks=0`, `hazards_avoided=12`.
+  - **Gate S1 (`ragged_fusion_parity`, `D=2+P=128`):** `ragged_steps=4`, **`exact_parity=6/6`**, `kv_leaks=0`.
+  - **Gate S2 (`partial_prefix_multiturn_lru`, `max_snaps=2`):** `saved_tok=128`, **`exact_parity=4/4`**, `kv_leaks=0`.
+  - **Gate S3 (`kv_oom_preemption_requeue`, `bpv=32` 4-req oversubscription):** `radix_evicted=82`, `preemptions=3`, **`exact_parity=32/32`**, `kv_leaks=0`.
+  - **Gate S4 (`moe_prefill_fp16`, `--moe-prefill-act fp16` on single-copy HI2 VRAM):** `i8_copy_va=0`, **`exact_parity=4/4`**, `kv_leaks=0`.
+  - `--bench-sched` (`TP=2`, `gpus=2,3`): `8×` concurrent shared-prefix `P=256->272 gen=6` with mirrored per-rank `RadixTree` + VRAM prefix snapshots + L3 MQ: **`48/48` exact parity**, `radix_hits=8`, `saved_tok=2048`, **`wall=981.34 ms`**, `kv_leaks=0`, `kfd_evicted_ms_delta=0 ms`.
+  - `--bench-sched` (`TP=4`, `gpus=4,5,6,7`): `8×` concurrent shared-prefix `P=256->272 gen=6`: **`48/48` exact parity**, `radix_hits=8`, `saved_tok=2048`, `wall=4561.90 ms`, `kv_leaks=0`, `kfd_evicted_ms_delta=0 ms`.
+  - `--test-server`: passes `10/10` E2E loopback checks (`health+models+large_rx(>620KiB)+img_sse+video_sse(MJPEG 2-frame)+anthropic_sse+400+413+422+cancel_metrics`, `vision_calls=2`, `vcn_decodes=2`, `cancelled=1`, `kv_leaks=0`, `kfd_evicted_ms_delta=0 ms`) on `TP=1` (`gpu=2`), `TP=2` (`gpus=2,3` & `4,5`), and live inside `hix2:distroless` (`TP=2`, `gpus=2,3`, `--security-opt seccomp=unconfined`).
   - `--test-tp` (`TP=4`, `gpus=4,5,6,7`, synthetic): `vram_per_gpu=766 MiB`, `rank_diff=0`, `aborts=0`, `prefill_cos=0.987156`, `dec0_cos=0.989760`, `greedy_match=12/12`, `kfd_evicted_ms_delta=0 ms`.
   - `--test-ebpf`: `zig-out/ebpf/kfd_watch.bpf.o` (`em_bpf=true sections=34 maps=true probes=4`), `memlock_unlimited=true`, `compact_unevictable=0`, `allocstall_delta=0`, `compact_stall_delta=0`.
 - **Zero-ROCm Distroless Container (`hix2:distroless`):**
-  - Base image: `gcr.io/distroless/static-debian12:nonroot`, **`28MB` image** (**`17MB` static `x86_64-linux-musl` binary**), zero ROCm libraries.
-  - Verified live on V620s: `--gpu 2 --vision` (Gates V0–V3 + VCN3 PRIME `dma-buf`), `--tp 2 --gpus 4,5 --test-server` (`10/10`, `vcn_decodes=2`), `--test-spec dspark`, and `--tp 2 --gpus 4,5 --test-tp` (`--security-opt seccomp=unconfined`).
+  - Base image: `gcr.io/distroless/static-debian13:nonroot` (builder `rocm/dev-ubuntu-24.04:7.2.4`), **`28.9MB` image** (**`17MB` static `x86_64-linux-musl` / `x86_64_v3` binary**), zero ROCm libraries.
+  - Verified live on V620s: `--gpu 2 --bench-sched` (`24/24` + Gates S1–S4, `wall=508.50 ms`), `--tp 2 --gpus 2,3 --test-server` (`10/10`, `vcn_decodes=2`, `--security-opt seccomp=unconfined`), `--gpu 2 --smoke`, `--gpu 2 --vision` (Gates V0–V3 + VCN3 PRIME `dma-buf`), `--test-spec dspark`, and `--tp 2 --test-tp`.
 
 ---
 

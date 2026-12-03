@@ -1093,9 +1093,6 @@ fn repackedToSingleBlob(allocator: std.mem.Allocator, rep: *const hi2.RepackedSl
         if (rep.inv_col_scale) |ics| std.mem.sliceAsBytes(ics).len else 0,
         std.mem.sliceAsBytes(&rep.cb2).len,
         std.mem.sliceAsBytes(&rep.cb4).len,
-        std.mem.sliceAsBytes(rep.w_i3_i8).len,
-        std.mem.sliceAsBytes(rep.w_i4_i8).len,
-        std.mem.sliceAsBytes(rep.w_i2_i8).len,
         std.mem.sliceAsBytes(rep.row_scale_i8).len,
     };
     var tot: u64 = hdr_total;
@@ -1127,9 +1124,9 @@ fn repackedToSingleBlob(allocator: std.mem.Allocator, rep: *const hi2.RepackedSl
         .inv_col_scale_off = if (rep.inv_col_scale) |ics| put(blob, &cur, std.mem.sliceAsBytes(ics)) else 0,
         .cb2_off = put(blob, &cur, std.mem.sliceAsBytes(&rep.cb2)),
         .cb4_off = put(blob, &cur, std.mem.sliceAsBytes(&rep.cb4)),
-        .w_i3_i8_off = put(blob, &cur, std.mem.sliceAsBytes(rep.w_i3_i8)),
-        .w_i4_i8_off = put(blob, &cur, std.mem.sliceAsBytes(rep.w_i4_i8)),
-        .w_i2_i8_off = put(blob, &cur, std.mem.sliceAsBytes(rep.w_i2_i8)),
+        .w_i3_i8_off = 0,
+        .w_i4_i8_off = 0,
+        .w_i2_i8_off = 0,
         .row_scale_i8_off = put(blob, &cur, std.mem.sliceAsBytes(rep.row_scale_i8)),
         .cb3_pack = rep.cb3_pack,
         .cb2_i8 = rep.cb2_i8,
@@ -1174,6 +1171,7 @@ pub const MegaModel = struct {
     is_real_weights: bool = false,
     has_host_weights: bool = true,
     has_split_w13: bool = false,
+    moe_prefill_fp16: bool = false,
     vocab_size: u32 = VOCAB_SIZE,
     padded_vocab_size: u32 = VOCAB_SIZE,
     expert_mod: u32 = EXPERT_MOD,
@@ -1217,7 +1215,11 @@ pub const MegaModel = struct {
     }
 
     pub fn initMultiSeq(allocator: std.mem.Allocator, device: hal.DeviceHAL, kind: hal.MemKind, kv_mode: PagerMod.KvCacheMode, num_seqs: usize, blocks_per_visit: usize, max_seq_len: usize) !MegaModel {
-        return initSharded(allocator, device, 0, kind, kv_mode, num_seqs, blocks_per_visit, max_seq_len, 1, 0, 0);
+        return initShardedEx(allocator, device, 0, kind, kv_mode, num_seqs, blocks_per_visit, max_seq_len, 1, 0, 0, false);
+    }
+
+    pub fn initMultiSeqEx(allocator: std.mem.Allocator, device: hal.DeviceHAL, kind: hal.MemKind, kv_mode: PagerMod.KvCacheMode, num_seqs: usize, blocks_per_visit: usize, max_seq_len: usize, moe_prefill_fp16: bool) !MegaModel {
+        return initShardedEx(allocator, device, 0, kind, kv_mode, num_seqs, blocks_per_visit, max_seq_len, 1, 0, 0, moe_prefill_fp16);
     }
 
     pub fn initSharded(
@@ -1232,6 +1234,23 @@ pub const MegaModel = struct {
         tp_world: u32,
         tp_rank: u32,
         p2p_state_va: u64,
+    ) !MegaModel {
+        return initShardedEx(allocator, device, dev_idx, kind, kv_mode, num_seqs, blocks_per_visit, max_seq_len, tp_world, tp_rank, p2p_state_va, false);
+    }
+
+    pub fn initShardedEx(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        kind: hal.MemKind,
+        kv_mode: PagerMod.KvCacheMode,
+        num_seqs: usize,
+        blocks_per_visit: usize,
+        max_seq_len: usize,
+        tp_world: u32,
+        tp_rank: u32,
+        p2p_state_va: u64,
+        moe_prefill_fp16: bool,
     ) !MegaModel {
         if ((tp_world != 1 and tp_world != 2 and tp_world != 4) or tp_rank >= tp_world) {
             return error.InvalidTpGeometry;
@@ -1308,6 +1327,7 @@ pub const MegaModel = struct {
             .experts_w13_va = 0,
             .experts_w2_va = 0,
             .has_split_w13 = (tp_world > 1),
+            .moe_prefill_fp16 = moe_prefill_fp16,
             .dev_idx = dev_idx,
             .tp_world = tp_world,
             .tp_rank = tp_rank,
@@ -1402,9 +1422,8 @@ pub const MegaModel = struct {
                 const w1_hi: u16 = @intCast((tp_rank + 1) * inter);
                 const b1_sl = try hix2pack.sliceRowShardedHi2Blob(allocator, b13_full, w1_lo, w1_hi, 0);
                 defer allocator.free(b1_sl);
-                const sl1 = try self.arena.allocUpload(device, b1_sl, 64);
                 var one_desc: [1]abi.Hix2Hi2ExpertDesc = undefined;
-                try hix2pack.fillExpertDescsFromBlob(b1_sl, sl1.va, &one_desc, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
+                try self.uploadHi2Blob(allocator, b1_sl, &one_desc, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
                 desc_w13_arr[e] = one_desc[0];
                 self.packed_experts[e].desc_w13 = one_desc[0];
 
@@ -1412,16 +1431,14 @@ pub const MegaModel = struct {
                 const w3_hi: u16 = @intCast(inter_glob + (tp_rank + 1) * inter);
                 const b3_sl = try hix2pack.sliceRowShardedHi2Blob(allocator, b13_full, w3_lo, w3_hi, @intCast(inter));
                 defer allocator.free(b3_sl);
-                const sl3 = try self.arena.allocUpload(device, b3_sl, 64);
-                try hix2pack.fillExpertDescsFromBlob(b3_sl, sl3.va, &one_desc, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
+                try self.uploadHi2Blob(allocator, b3_sl, &one_desc, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
                 desc_w3_arr[e] = one_desc[0];
 
                 const b2_full = try repackedToSingleBlob(allocator, &self.packed_experts[e].rep_w2);
                 defer allocator.free(b2_full);
                 const b2_sl = try hix2pack.sliceKShardedHi2Blob(allocator, b2_full, inter_glob, tp_world, tp_rank);
                 defer allocator.free(b2_sl);
-                const sl2 = try self.arena.allocUpload(device, b2_sl, 64);
-                try hix2pack.fillExpertDescsFromBlob(b2_sl, sl2.va, &one_desc, &self.max_tiles_dec_w2, &self.max_tiles_a8_w2);
+                try self.uploadHi2Blob(allocator, b2_sl, &one_desc, &self.max_tiles_dec_w2, &self.max_tiles_a8_w2);
                 desc_w2_arr[e] = one_desc[0];
                 self.packed_experts[e].desc_w2 = one_desc[0];
             }
@@ -1899,6 +1916,7 @@ pub const MegaModel = struct {
         tp_k_pad: u32,
         vocab_local: u32,
         nkv_loc: usize,
+        strip_legacy_i8: bool,
     ) usize {
         _ = vocab_size;
         var static_bytes: usize = 0;
@@ -1924,9 +1942,11 @@ pub const MegaModel = struct {
             if (std.mem.eql(u8, e.name, "lm_head.weight")) {
                 static_bytes += std.mem.alignForward(usize, @as(usize, vocab_local) * cfg.hidden_size * @sizeOf(u16), 64) + 128;
             } else if (std.mem.endsWith(u8, e.name, ".w1.hi2blob") or std.mem.endsWith(u8, e.name, ".w3.hi2blob")) {
-                static_bytes += std.mem.alignForward(usize, raw_len / tp_world + 256 * 1024, 64);
+                const eff_len = if (strip_legacy_i8) (raw_len * 9) / 16 else raw_len;
+                static_bytes += std.mem.alignForward(usize, eff_len / tp_world + 256 * 1024, 64);
             } else if (std.mem.endsWith(u8, e.name, ".w2.hi2blob")) {
-                const scaled = (raw_len * @as(usize, tp_k_pad)) / cfg.intermediate_size + 256 * 1024;
+                const eff_len = if (strip_legacy_i8) (raw_len * 9) / 16 else raw_len;
+                const scaled = (eff_len * @as(usize, tp_k_pad)) / cfg.intermediate_size + 256 * 1024;
                 static_bytes += std.mem.alignForward(usize, scaled, 64);
             } else if (is_sharded_dense or std.mem.endsWith(u8, e.name, ".q_scale") or std.mem.endsWith(u8, e.name, ".rel_scale") or std.mem.endsWith(u8, e.name, ".k_conv_w") or std.mem.endsWith(u8, e.name, ".v_conv_w")) {
                 static_bytes += std.mem.alignForward(usize, (raw_len + tp_world - 1) / tp_world + 8192, 64);
@@ -1963,7 +1983,22 @@ pub const MegaModel = struct {
         max_seq_len: usize,
         verify_sha256: bool,
     ) !MegaModel {
-        return initFromPackSharded(allocator, device, 0, kind, pack_path, kv_mode, num_seqs, blocks_per_visit, max_seq_len, verify_sha256, 1, 0, 0);
+        return initFromPackShardedEx(allocator, device, 0, kind, pack_path, kv_mode, num_seqs, blocks_per_visit, max_seq_len, verify_sha256, 1, 0, 0, false);
+    }
+
+    pub fn initFromPackEx(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        kind: hal.MemKind,
+        pack_path: []const u8,
+        kv_mode: PagerMod.KvCacheMode,
+        num_seqs: usize,
+        blocks_per_visit: usize,
+        max_seq_len: usize,
+        verify_sha256: bool,
+        moe_prefill_fp16: bool,
+    ) !MegaModel {
+        return initFromPackShardedEx(allocator, device, 0, kind, pack_path, kv_mode, num_seqs, blocks_per_visit, max_seq_len, verify_sha256, 1, 0, 0, moe_prefill_fp16);
     }
 
     /// Streaming zero-copy VRAM loader from an aligned `.hix2pack` file produced by `--pack-model`,
@@ -1982,6 +2017,25 @@ pub const MegaModel = struct {
         tp_world: u32,
         tp_rank: u32,
         p2p_state_va: u64,
+    ) !MegaModel {
+        return initFromPackShardedEx(allocator, device, dev_idx, kind, pack_path, kv_mode, num_seqs, blocks_per_visit, max_seq_len, verify_sha256, tp_world, tp_rank, p2p_state_va, false);
+    }
+
+    pub fn initFromPackShardedEx(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        kind: hal.MemKind,
+        pack_path: []const u8,
+        kv_mode: PagerMod.KvCacheMode,
+        num_seqs: usize,
+        blocks_per_visit: usize,
+        max_seq_len: usize,
+        verify_sha256: bool,
+        tp_world: u32,
+        tp_rank: u32,
+        p2p_state_va: u64,
+        moe_prefill_fp16: bool,
     ) !MegaModel {
         if ((tp_world != 1 and tp_world != 2 and tp_world != 4) or tp_rank >= tp_world) {
             return error.InvalidTpGeometry;
@@ -2009,13 +2063,14 @@ pub const MegaModel = struct {
         const padded_vocab: u32 = @intCast(emb_entry.shape[0]);
         const n_exp: usize = if (meta.n_experts > 0) meta.n_experts else cfg.n_routed_experts;
         const has_split_w13: bool = (meta.flags & 4) != 0;
+        const pack_single_copy: bool = (meta.flags & hix2pack.PACK_FLAG_SINGLE_COPY_MOE) != 0;
 
         const tp_p = try hi2.computeTpSliceParams(@intCast(inter_glob), tp_world, tp_rank);
         const vocab_chunk: u32 = ((vocab_size + tp_world - 1) / tp_world + 3) & ~@as(u32, 3);
         const vocab_start: u32 = @min(vocab_size, tp_rank * vocab_chunk);
         const vocab_local: u32 = @min(vocab_chunk, vocab_size - vocab_start);
 
-        const arena_bytes = computePackLlmArenaBytes(&stream, kv_mode, num_seqs, blocks_per_visit, max_seq_len, vocab_size, tp_world, tp_p.k_pad, vocab_local, nkv);
+        const arena_bytes = computePackLlmArenaBytes(&stream, kv_mode, num_seqs, blocks_per_visit, max_seq_len, vocab_size, tp_world, tp_p.k_pad, vocab_local, nkv, !pack_single_copy);
         var arena = try ArenaMod.VramArena.init(device, dev_idx, arena_bytes, kind);
         errdefer arena.deinit(device);
 
@@ -2060,6 +2115,7 @@ pub const MegaModel = struct {
             .is_real_weights = true,
             .has_host_weights = false,
             .has_split_w13 = has_split_w13,
+            .moe_prefill_fp16 = moe_prefill_fp16,
             .vocab_size = vocab_size,
             .padded_vocab_size = padded_vocab,
             .expert_mod = @intCast(n_exp),
@@ -2212,13 +2268,11 @@ pub const MegaModel = struct {
                 const b1 = try stream.readEntryAlloc(allocator, try std.fmt.bufPrint(&kbuf, "L{d}.w1.hi2blob", .{l}));
                 defer allocator.free(b1);
                 if (tp_world == 1) {
-                    const sl1 = try self.arena.allocUpload(device, b1, 64);
-                    try hix2pack.fillExpertDescsFromBlob(b1, sl1.va, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
+                    try self.uploadHi2Blob(allocator, b1, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
                 } else {
                     const b1_sl = try hix2pack.sliceRowShardedHi2Blob(allocator, b1, @intCast(tp_rank * inter), @intCast((tp_rank + 1) * inter), 0);
                     defer allocator.free(b1_sl);
-                    const sl1 = try self.arena.allocUpload(device, b1_sl, 64);
-                    try hix2pack.fillExpertDescsFromBlob(b1_sl, sl1.va, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
+                    try self.uploadHi2Blob(allocator, b1_sl, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
                 }
                 w1_descs_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(desc_buf), 64)).va;
             }
@@ -2226,13 +2280,11 @@ pub const MegaModel = struct {
                 const b3 = try stream.readEntryAlloc(allocator, try std.fmt.bufPrint(&kbuf, "L{d}.w3.hi2blob", .{l}));
                 defer allocator.free(b3);
                 if (tp_world == 1) {
-                    const sl3 = try self.arena.allocUpload(device, b3, 64);
-                    try hix2pack.fillExpertDescsFromBlob(b3, sl3.va, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
+                    try self.uploadHi2Blob(allocator, b3, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
                 } else {
                     const b3_sl = try hix2pack.sliceRowShardedHi2Blob(allocator, b3, @intCast(inter_glob + tp_rank * inter), @intCast(inter_glob + (tp_rank + 1) * inter), @intCast(inter));
                     defer allocator.free(b3_sl);
-                    const sl3 = try self.arena.allocUpload(device, b3_sl, 64);
-                    try hix2pack.fillExpertDescsFromBlob(b3_sl, sl3.va, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
+                    try self.uploadHi2Blob(allocator, b3_sl, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
                 }
                 w3_descs_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(desc_buf), 64)).va;
             }
@@ -2240,13 +2292,11 @@ pub const MegaModel = struct {
                 const b2 = try stream.readEntryAlloc(allocator, try std.fmt.bufPrint(&kbuf, "L{d}.w2.hi2blob", .{l}));
                 defer allocator.free(b2);
                 if (tp_world == 1) {
-                    const sl2 = try self.arena.allocUpload(device, b2, 64);
-                    try hix2pack.fillExpertDescsFromBlob(b2, sl2.va, desc_buf, &self.max_tiles_dec_w2, &self.max_tiles_a8_w2);
+                    try self.uploadHi2Blob(allocator, b2, desc_buf, &self.max_tiles_dec_w2, &self.max_tiles_a8_w2);
                 } else {
                     const b2_sl = try hix2pack.sliceKShardedHi2Blob(allocator, b2, @intCast(inter_glob), tp_world, tp_rank);
                     defer allocator.free(b2_sl);
-                    const sl2 = try self.arena.allocUpload(device, b2_sl, 64);
-                    try hix2pack.fillExpertDescsFromBlob(b2_sl, sl2.va, desc_buf, &self.max_tiles_dec_w2, &self.max_tiles_a8_w2);
+                    try self.uploadHi2Blob(allocator, b2_sl, desc_buf, &self.max_tiles_dec_w2, &self.max_tiles_a8_w2);
                 }
                 w2_descs_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(desc_buf), 64)).va;
             }
@@ -2598,6 +2648,25 @@ pub const MegaModel = struct {
         self.worker_active = false;
     }
 
+    fn uploadHi2Blob(
+        self: *MegaModel,
+        allocator: std.mem.Allocator,
+        blob_bytes: []const u8,
+        out_descs: []abi.Hix2Hi2ExpertDesc,
+        max_tiles_dec_out: ?*u32,
+        max_tiles_a8_out: ?*u32,
+    ) !void {
+        if (hix2pack.hi2BlobHasI8(blob_bytes)) {
+            const stripped = try hix2pack.stripI8FromHi2Blob(allocator, blob_bytes);
+            defer allocator.free(stripped);
+            const sl = try self.arena.allocUpload(self.device, stripped, 64);
+            try hix2pack.fillExpertDescsFromBlob(stripped, sl.va, out_descs, max_tiles_dec_out, max_tiles_a8_out);
+        } else {
+            const sl = try self.arena.allocUpload(self.device, blob_bytes, 64);
+            try hix2pack.fillExpertDescsFromBlob(blob_bytes, sl.va, out_descs, max_tiles_dec_out, max_tiles_a8_out);
+        }
+    }
+
     fn uploadPackedExpert(self: *MegaModel, rep: *const hi2.RepackedSlice) !abi.Hix2Hi2ExpertDesc {
         return .{
             .w_i3_va = if (rep.w_i3.len > 0) (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(rep.w_i3), 64)).va else 0,
@@ -2608,9 +2677,9 @@ pub const MegaModel = struct {
             .inv_col_scale_va = if (rep.inv_col_scale) |ics| (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(ics), 64)).va else 0,
             .cb2_va = (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(&rep.cb2), 64)).va,
             .cb4_va = (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(&rep.cb4), 64)).va,
-            .w_i3_i8_va = if (rep.w_i3_i8.len > 0) (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(rep.w_i3_i8), 64)).va else 0,
-            .w_i4_i8_va = if (rep.w_i4_i8.len > 0) (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(rep.w_i4_i8), 64)).va else 0,
-            .w_i2_i8_va = if (rep.w_i2_i8.len > 0) (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(rep.w_i2_i8), 64)).va else 0,
+            .w_i3_i8_va = 0,
+            .w_i4_i8_va = 0,
+            .w_i2_i8_va = 0,
             .row_scale_i8_va = (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(rep.row_scale_i8), 64)).va,
             .cb3_pack = rep.cb3_pack,
             .cb2_i8 = rep.cb2_i8,

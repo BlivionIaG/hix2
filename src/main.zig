@@ -453,7 +453,9 @@ fn parseBoolToggle(s: []const u8) !bool {
 const ServingSizingInput = struct {
     has_pack: bool,
     pack_payload_bytes: u64 = 0,
+    pack_hi2_bytes: u64 = 0,
     pack_has_dspark: bool = false,
+    pack_is_single_copy: bool = false,
     tp_world: u32 = 1,
     rank0_vram_bytes: u64 = 0,
     gpu_mem_utilization: f64 = 0.90,
@@ -489,7 +491,12 @@ fn resolveServingSeqAndKvBlocks(in: ServingSizingInput) ServingSizingResult {
         };
     }
 
-    const pack_per_rank: u64 = (in.pack_payload_bytes + w - 1) / w;
+    const saved_hi2: u64 = if (!in.pack_is_single_copy)
+        (if (in.pack_hi2_bytes > 0) (in.pack_hi2_bytes * 46) / 100 else (in.pack_payload_bytes * 38) / 100)
+    else
+        0;
+    const effective_pack = in.pack_payload_bytes -| saved_hi2;
+    const pack_per_rank: u64 = (effective_pack + w - 1) / w;
     const vis_cells: u64 = @intCast(in.vision_max_cells orelse 1024);
     const swa_blk_bytes = kv_conv_pager.bytesPerBlock(in.kv_mode, nkv_local, cfg.head_dim, kv_conv_pager.BLOCK_SIZE);
     const swa_per_seq = ((cfg.sliding_window_size + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE) * 40 * swa_blk_bytes;
@@ -555,6 +562,7 @@ fn printUsage(out: anytype) !void {
         \\  --kv-blocks <n>                 Physical KV blocks per visit (env: HIX2_KV_BLOCKS, default: auto)
         \\  --gpu-memory-utilization <f>    Fraction of GPU VRAM budget for auto-sizing (env: HIX2_GPU_MEMORY_UTILIZATION, default: 0.90)
         \\  --dense-mode <auto|fp16|w8a16>  Decode dense projection precision (env: HIX2_DENSE_MODE, default: auto)
+        \\  --moe-prefill-act <int8|fp16>   MoE prefill activation mode on single-copy HI2 weights (env: HIX2_MOE_PREFILL_ACT, default: int8)
         \\  --speculator <auto|none|dspark> Speculative decoder mode (env: HIX2_SPECULATOR, default: auto)
         \\  --spec-steps <1..7>             Initial DSpark speculative draft tokens (env: HIX2_SPEC_STEPS, default: 3)
         \\  --vcn <auto|off>                VCN 3.0 hardware JPEG/MJPEG decode (env: HIX2_VCN, default: auto)
@@ -656,6 +664,7 @@ pub fn main(init: std.process.Init) !void {
     var gpu_mem_util: f64 = 0.90;
     var kv_cache_mode: kv_conv_pager.KvCacheMode = .int8_per32;
     var dense_mode: continuous_batch.DenseMode = .auto;
+    var moe_prefill_act: continuous_batch.MoePrefillAct = .int8;
     var speculator_mode: continuous_batch.SpeculatorMode = .auto;
     var spec_steps: u32 = 3;
     var vcn_mode: continuous_batch.VcnMode = .auto;
@@ -733,6 +742,9 @@ pub fn main(init: std.process.Init) !void {
     };
     if (em.get("HIX2_DENSE_MODE")) |v| if (v.len > 0) {
         dense_mode = try continuous_batch.parseDenseMode(v);
+    };
+    if (em.get("HIX2_MOE_PREFILL_ACT")) |v| if (v.len > 0) {
+        moe_prefill_act = try continuous_batch.parseMoePrefillAct(v);
     };
     if (em.get("HIX2_SPECULATOR")) |v| if (v.len > 0) {
         speculator_mode = try continuous_batch.parseSpeculatorMode(v);
@@ -910,6 +922,12 @@ pub fn main(init: std.process.Init) !void {
                 try out.print("Error: unknown --dense-mode '{s}' (expected auto, fp16, or w8a16)\n", .{dv});
                 return error.InvalidArgs;
             };
+        } else if (std.mem.eql(u8, arg, "--moe-prefill-act")) {
+            const mv = arg_it.next() orelse return error.InvalidArgs;
+            moe_prefill_act = continuous_batch.parseMoePrefillAct(mv) catch {
+                try out.print("Error: unknown --moe-prefill-act '{s}' (expected int8 or fp16)\n", .{mv});
+                return error.InvalidArgs;
+            };
         } else if (std.mem.eql(u8, arg, "--speculator")) {
             const sv = arg_it.next() orelse return error.InvalidArgs;
             speculator_mode = continuous_batch.parseSpeculatorMode(sv) catch {
@@ -987,7 +1005,7 @@ pub fn main(init: std.process.Init) !void {
     if (pack_model_dir) |pmd| {
         const pout = pack_out_path orelse "/tmp/inkling2-mini-hi2v41.hix2pack";
         const hdr = try hix2pack.packInkling2Checkpoint(allocator, pmd, pout, out);
-        try out.print("[PASS] pack_model ({s} -> {s}): entries={d} payload_bytes={d} flags=0x{x}\n", .{
+        try out.print("[PASS] pack_model ({s} -> {s}): entries={d} payload_bytes={d} flags=0x{x} layout=single-copy\n", .{
             pmd, pout, hdr.num_entries, hdr.payload_bytes, hdr.meta.flags,
         });
         try out.flush();
@@ -1369,17 +1387,27 @@ pub fn main(init: std.process.Init) !void {
                 }
                 if (run_test_server or run_serve) {
                     var pack_payload_bytes: u64 = 0;
+                    var pack_hi2_bytes: u64 = 0;
                     var pack_has_dspark = false;
+                    var pack_is_single_copy = false;
                     if (pack_file_path) |pfp| {
                         var stream = try hix2pack.Hix2PackStream.open(allocator, pfp, true, false);
                         defer stream.deinit();
                         pack_payload_bytes = stream.header.payload_bytes;
                         pack_has_dspark = (stream.header.meta.flags & 2) != 0;
+                        pack_is_single_copy = (stream.header.meta.flags & hix2pack.PACK_FLAG_SINGLE_COPY_MOE) != 0;
+                        for (stream.entries) |ent| {
+                            if (std.mem.endsWith(u8, ent.name, ".hi2blob")) {
+                                pack_hi2_bytes += ent.byte_len;
+                            }
+                        }
                     }
                     const sizing = resolveServingSeqAndKvBlocks(.{
                         .has_pack = (pack_file_path != null),
                         .pack_payload_bytes = pack_payload_bytes,
+                        .pack_hi2_bytes = pack_hi2_bytes,
                         .pack_has_dspark = pack_has_dspark,
+                        .pack_is_single_copy = pack_is_single_copy,
                         .tp_world = tp_world,
                         .rank0_vram_bytes = topo.gpus[0].vram_bytes,
                         .gpu_mem_utilization = gpu_mem_util,
@@ -1394,6 +1422,7 @@ pub fn main(init: std.process.Init) !void {
                     const eng_cfg = continuous_batch.EngineConfig{
                         .kv_mode = kv_cache_mode,
                         .dense_mode = dense_mode,
+                        .moe_prefill_act = moe_prefill_act,
                         .speculator_mode = speculator_mode,
                         .spec_k_r = spec_steps,
                         .vcn_mode = vcn_mode,
@@ -1470,15 +1499,17 @@ pub fn main(init: std.process.Init) !void {
                         const vm_t = ebpf_monitor.snapshotTelemetry(io, allocator);
                         const active_spec: []const u8 = if (eng.enable_dspark and eng.dm != null) "dspark" else "none";
                         const active_dense: []const u8 = if (eng.dense_mode == abi.HIX2_DENSE_MODE_FP16) "fp16" else "w8a16";
+                        const active_prefill_act: []const u8 = if (eng.m.moe_prefill_fp16) "fp16" else "int8";
                         const vcn_active = if (eng.vcn_ctx) |vc| vc.probe.vcn_jpeg_rings != 0 else false;
                         try out.print(
-                            "[hix2-serve] tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} max_seqs={d} chunk={d} megakernel={} speculator={s} vcn={} max_conns={d} max_body_mb={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
+                            "[hix2-serve] tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} moe_prefill_act={s} max_seqs={d} chunk={d} megakernel={} speculator={s} vcn={} max_conns={d} max_body_mb={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
                             .{
                                 tp_world,
                                 sizing.max_seq_len,
                                 sizing.blocks_per_visit,
                                 @tagName(kv_cache_mode),
                                 active_dense,
+                                active_prefill_act,
                                 max_active_seqs,
                                 serve_chunk,
                                 enable_megakernel,
@@ -2503,6 +2534,47 @@ test "resolveServingSeqAndKvBlocks auto-fits model max to VRAM budget" {
     });
     try std.testing.expectEqual(@as(usize, 65536), exp.max_seq_len);
     try std.testing.expectEqual(@as(usize, 8192), exp.blocks_per_visit);
+
+    // Legacy dual-copy pack (~26 GB) strips duplicate _i8 weights on load (~9.2-9.9 GB reclaimed),
+    // unlocking much larger KV capacity than an unstripped 26 GB layout.
+    const tp1_legacy_with_hi2 = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 26_041_279_360,
+        .pack_hi2_bytes = 20_000_000_000,
+        .pack_has_dspark = true,
+        .tp_world = 1,
+        .rank0_vram_bytes = 32_195_477_504,
+    });
+    const tp1_unstripped_26g = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 26_041_279_360,
+        .pack_is_single_copy = true,
+        .pack_has_dspark = true,
+        .tp_world = 1,
+        .rank0_vram_bytes = 32_195_477_504,
+    });
+    try std.testing.expect(tp1_legacy_with_hi2.blocks_per_visit > tp1_unstripped_26g.blocks_per_visit);
+    try std.testing.expect(tp1_legacy_with_hi2.max_seq_len >= tp1_unstripped_26g.max_seq_len);
+
+    // Pre-packed single-copy .hix2pack already stores ~15.5 GB instead of ~26 GB: must not double-subtract.
+    const tp1_prepacked_no_hi2 = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 15_500_000_000,
+        .pack_is_single_copy = true,
+        .pack_has_dspark = true,
+        .tp_world = 1,
+        .rank0_vram_bytes = 32_195_477_504,
+    });
+    const tp1_prepacked_with_hi2 = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 15_500_000_000,
+        .pack_hi2_bytes = 10_000_000_000,
+        .pack_is_single_copy = true,
+        .pack_has_dspark = true,
+        .tp_world = 1,
+        .rank0_vram_bytes = 32_195_477_504,
+    });
+    try std.testing.expectEqual(tp1_prepacked_no_hi2.blocks_per_visit, tp1_prepacked_with_hi2.blocks_per_visit);
 }
 
 test {

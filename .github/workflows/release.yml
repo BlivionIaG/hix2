@@ -5,6 +5,16 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      push:
+        description: "Push image to ghcr.io (tags always push)"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: write
@@ -14,6 +24,12 @@ jobs:
   release:
     runs-on: ubuntu-24.04
     steps:
+      - name: Free runner disk space for ROCm builder stage
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          docker system prune -af || true
+          df -h
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -33,27 +49,34 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
             type=ref,event=tag
-            type=ref,event=branch
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
 
-      - name: Build and push zero-ROCm distroless image
+      - name: Build and push zero-ROCm Debian 13 distroless image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
           target: runtime
-          push: ${{ github.event_name == 'push' }}
-          load: ${{ github.event_name != 'push' }}
+          platforms: linux/amd64
+          push: ${{ github.event_name == 'push' || inputs.push == true }}
+          load: ${{ !(github.event_name == 'push' || inputs.push == true) }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
       - name: Export and verify standalone static binary + HSACO tarball
         run: |
           IMAGE_TAG="$(printf '%s\n' '${{ steps.meta.outputs.tags }}' | head -n 1)"
-          if [ "${{ github.event_name }}" = "push" ]; then
+          IMAGE_REPO="ghcr.io/$(printf '%s' '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
+          echo "IMAGE_REPO=${IMAGE_REPO}" >> "$GITHUB_ENV"
+          if [ "${{ github.event_name == 'push' || inputs.push == true }}" = "true" ]; then
             docker pull "${IMAGE_TAG}"
           fi
+          docker run --rm "${IMAGE_TAG}" --help | head -n 5
           CONTAINER_ID="$(docker create "${IMAGE_TAG}")"
           mkdir -p dist/hix2
           docker cp "${CONTAINER_ID}:/opt/hix2/." dist/hix2/
@@ -79,7 +102,7 @@ jobs:
           body: |
             ## hix2 ${{ github.ref_name }} (gfx1030 Bare-Metal KFD/AQL Engine)
 
-            Zero-ROCm inference engine + offline-compiled gfx1030 Wave32 HSACO kernels + eBPF KFD/vmscan watchdog.
+            Zero-ROCm inference engine (`gcr.io/distroless/static-debian13:nonroot`) + offline-compiled gfx1030 Wave32 HSACO kernels + eBPF KFD/vmscan watchdog.
 
             ### Run Distroless Container (no ROCm inside container)
             ```bash
@@ -88,7 +111,7 @@ jobs:
               --group-add "$(getent group render | cut -d: -f3)" \
               --ulimit memlock=-1:-1 --security-opt seccomp=unconfined \
               -p 8000:8000 -v /path/to/model:/models:ro \
-              ghcr.io/${{ github.repository }}:${{ github.ref_name }} \
+              ${{ env.IMAGE_REPO }}:${{ github.ref_name }} \
               --gpu 1 --serve --pack-file /models/model.hix2pack --host 0.0.0.0 --port 8000
             ```
 

@@ -178,7 +178,12 @@ pub const BatchedDecodeWorkspace = struct {
     logits_s: ArenaMod.VramSlice,
 
     pub fn init(device: hal.DeviceHAL, kind: hal.MemKind, m: *const decode.MegaModel) !BatchedDecodeWorkspace {
-        const B: usize = abi.HIX2_MAX_BATCH_DECODE;
+        return initWithMaxBatch(device, kind, m, abi.HIX2_MAX_BATCH_DECODE);
+    }
+
+    pub fn initWithMaxBatch(device: hal.DeviceHAL, kind: hal.MemKind, m: *const decode.MegaModel, max_batch_in: usize) !BatchedDecodeWorkspace {
+        const B: usize = @max(max_batch_in, 1);
+        const lm_B: usize = B + 1;
         const max_splits: usize = 256;
         const H = cfg.hidden_size;
         const nh: usize = m.num_heads;
@@ -195,22 +200,22 @@ pub const BatchedDecodeWorkspace = struct {
         const max_rot_cols: usize = @max(H, @as(usize, m.tp_k_pad));
 
         const exact_bytes: usize =
-            B * @sizeOf(u32) * 4 +
+            lm_B * @sizeOf(u32) * 4 +
             B * H * @sizeOf(f32) * 4 +
             16 * B * H * @sizeOf(f32) * 2 +
             4 * B * H * @sizeOf(f32) +
             3 * B * H * @sizeOf(f32) +
             3 * B * 2 * H * @sizeOf(u16) +
             3 * B * cfg.loop_gate_rank * @sizeOf(f32) +
-            3 * B * H * @sizeOf(u16) +
+            3 * lm_B * H * @sizeOf(u16) +
             B * (2 * q_ch + 2 * kv_ch + nh * cfg.d_rel + 2 * H) * @sizeOf(u16) +
             B * (nh_sink_pad + 2 * nkv * 4) * @sizeOf(f32) +
             B * nh * max_splits * (2 + D) * @sizeOf(f32) +
             max_pairs * (@sizeOf(u32) * 2 + @sizeOf(f32) + max_rot_cols * 2 + 2 * inter * 2 + H * 2) +
             B * H * @sizeOf(f32) +
-            B * (@sizeOf(f32) + @sizeOf(u32)) +
+            lm_B * (@sizeOf(f32) + @sizeOf(u32)) +
             (emod * 2 + 16) * @sizeOf(u32) +
-            B * v_size * @sizeOf(f32) +
+            lm_B * v_size * @sizeOf(f32) +
             4 * 1024 * 1024;
         var arena = try ArenaMod.VramArena.init(device, m.dev_idx, exact_bytes, kind);
         errdefer arena.deinit(device);
@@ -237,7 +242,7 @@ pub const BatchedDecodeWorkspace = struct {
             .tokens_s = try arena.alloc(B * @sizeOf(u32), 64),
             .seq_pos_s = try arena.alloc(B * @sizeOf(u32), 64),
             .seq_ids_s = try arena.alloc(B * @sizeOf(u32), 64),
-            .out_tok_s = try arena.alloc(B * @sizeOf(u32), 64),
+            .out_tok_s = try arena.alloc(lm_B * @sizeOf(u32), 64),
             .hidden_s = try arena.alloc(B * H * @sizeOf(f32), 64),
             .pre_hidden_s = try arena.alloc(B * H * @sizeOf(f32), 64),
             .prev_hidden_s = try arena.alloc(B * H * @sizeOf(f32), 64),
@@ -248,7 +253,7 @@ pub const BatchedDecodeWorkspace = struct {
             .ar_qkv_s = try arena.alloc(3 * B * H * @sizeOf(f32), 64),
             .cat_s = try arena.alloc(3 * B * 2 * H * @sizeOf(u16), 64),
             .msg_glow_s = try arena.alloc(3 * B * cfg.loop_gate_rank * @sizeOf(f32), 64),
-            .hq_s = try arena.alloc(3 * B * H * @sizeOf(u16), 64),
+            .hq_s = try arena.alloc(3 * lm_B * H * @sizeOf(u16), 64),
             .q_raw_s = try arena.alloc(B * q_ch * @sizeOf(u16), 64),
             .k_raw_s = try arena.alloc(B * kv_ch * @sizeOf(u16), 64),
             .v_raw_s = try arena.alloc(B * kv_ch * @sizeOf(u16), 64),
@@ -273,16 +278,59 @@ pub const BatchedDecodeWorkspace = struct {
             .gu_s = try arena.alloc(max_pairs * 2 * inter * @sizeOf(u16), 64),
             .expert_outs_s = try arena.alloc(max_pairs * H * @sizeOf(u16), 64),
             .moe_sum_s = try arena.alloc(B * H * @sizeOf(f32), 64),
-            .argmax_val_s = try arena.alloc(B * @sizeOf(f32), 64),
-            .argmax_idx_s = try arena.alloc(B * @sizeOf(u32), 64),
-            .logits_s = try arena.alloc(B * v_size * @sizeOf(f32), 64),
+            .argmax_val_s = try arena.alloc(lm_B * @sizeOf(f32), 64),
+            .argmax_idx_s = try arena.alloc(lm_B * @sizeOf(u32), 64),
+            .logits_s = try arena.alloc(lm_B * v_size * @sizeOf(f32), 64),
         };
     }
 
     pub fn deinit(self: *BatchedDecodeWorkspace, device: hal.DeviceHAL) void {
         self.arena.deinit(device);
     }
+
+    pub fn asRaggedScratch(self: *const BatchedDecodeWorkspace) prefill.RaggedDecodeScratch {
+        return .{
+            .buf = self.arena.buf,
+            .max_batch = self.max_batch,
+            .max_splits = self.max_splits,
+            .max_tiles_w13 = self.max_tiles_w13,
+            .max_tiles_w2 = self.max_tiles_w2,
+            .seq_pos_va = self.seq_pos_s.va,
+            .seq_pos_off = self.seq_pos_s.offset,
+            .seq_ids_va = self.seq_ids_s.va,
+            .seq_ids_off = self.seq_ids_s.offset,
+            .split_m_va = self.split_m_s.va,
+            .split_l_va = self.split_l_s.va,
+            .split_o_va = self.split_o_s.va,
+            .active_experts_va = self.active_experts_s.va,
+            .expert_offsets_va = self.expert_offsets_s.va,
+            .expert_pairs_va = self.expert_pairs_s.va,
+            .num_active_va = self.num_active_s.va,
+            .x_rot_va = self.x_rot_s.va,
+            .gu_va = self.gu_s.va,
+            .hq_va = self.hq_s.va,
+            .logits_va = self.logits_s.va,
+            .logits_off = self.logits_s.offset,
+            .argmax_val_va = self.argmax_val_s.va,
+            .argmax_idx_va = self.argmax_idx_s.va,
+            .out_tok_va = self.out_tok_s.va,
+            .out_tok_off = self.out_tok_s.offset,
+        };
+    }
 };
+
+pub fn asRaggedKernels(k: BatchedDecodeKernels) !prefill.RaggedDecodeKernels {
+    return .{
+        .kv_prep_paged = k.kv_prep_paged,
+        .rel_attn_split = k.rel_attn_split,
+        .rel_attn_reduce = k.rel_attn_reduce,
+        .sconv_res = k.sconv_res,
+        .sconv_res_f32 = k.sconv_res_f32 orelse return error.KernelNotLoaded,
+        .moe_group = k.moe_group,
+        .moe_fwht_scale = k.moe_fwht_scale,
+        .hi2_moe = k.hi2_moe,
+    };
+}
 
 fn submitBatchedDenseMulti(
     device: hal.DeviceHAL,
@@ -306,7 +354,8 @@ fn submitBatchedDenseMulti(
         total_tiles += (sg.n_rows + 3) / 4;
     }
     if (total_tiles == 0) return;
-    try device.submitKernel(q, k.dense_multi, .{ total_tiles, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), sig);
+    const batch_tiles = (m_batch + abi.HIX2_MAX_BATCH_DECODE - 1) / abi.HIX2_MAX_BATCH_DECODE;
+    try device.submitKernel(q, k.dense_multi, .{ total_tiles, batch_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), sig);
 }
 
 pub fn runBatchedDecodeStep(
@@ -1747,14 +1796,60 @@ pub fn runConcurrencySuite(
     out: anytype,
 ) !void {
     _ = io;
-    var model = try decode.MegaModel.initMultiSeq(allocator, device, mem_kind, .fp16, 8, 8 * 1032, 16512);
-    defer model.deinit();
+    {
+        var model = try decode.MegaModel.initMultiSeq(allocator, device, mem_kind, .fp16, 8, 8 * 1032, 16512);
+        defer model.deinit();
 
-    var ws = try BatchedDecodeWorkspace.init(device, mem_kind, &model);
-    defer ws.deinit(device);
+        var ws = try BatchedDecodeWorkspace.init(device, mem_kind, &model);
+        defer ws.deinit(device);
 
-    try testBatchedSoloVsConcurrentParity(&model, &ws, q, sig, k, out);
-    try benchConcurrencyScaling(&model, &ws, q, sig, k, out);
+        try testBatchedSoloVsConcurrentParity(&model, &ws, q, sig, k, out);
+        try benchConcurrencyScaling(&model, &ws, q, sig, k, out);
+    }
+
+    // Verify 2D-tiled wide-batch (`c=12` in a single pass, exceeding native 8-seq tile width)
+    {
+        const N: usize = 12;
+        var model12 = try decode.MegaModel.initMultiSeq(allocator, device, mem_kind, .fp16, N, N * 16, 256);
+        defer model12.deinit();
+        var ws12 = try BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &model12, N);
+        defer ws12.deinit(device);
+
+        var pos0: [N]u32 = undefined;
+        var toks: [N]u32 = undefined;
+        var sids: [N]u32 = undefined;
+        for (0..N) |i| {
+            pos0[i] = @intCast(64 + i * 8);
+            toks[i] = @intCast(100 + i * 13);
+            sids[i] = @intCast(i);
+        }
+        try seedAndPrepareMultiSeq(&model12, .fp16, &pos0);
+        const solo_lg = try allocator.alloc(f32, N * VOCAB_SIZE);
+        defer allocator.free(solo_lg);
+        var solo_t: [N]u32 = undefined;
+        for (0..N) |i| {
+            var out1 = [_]u32{0};
+            try runBatchedDecodeStep(&model12, &ws12, q, sig, k, .fp16, abi.HIX2_DENSE_MODE_W8A16, toks[i .. i + 1], pos0[i .. i + 1], sids[i .. i + 1], &out1, solo_lg[i * VOCAB_SIZE ..][0..VOCAB_SIZE]);
+            solo_t[i] = out1[0];
+        }
+
+        try seedAndPrepareMultiSeq(&model12, .fp16, &pos0);
+        const bat_lg = try allocator.alloc(f32, N * VOCAB_SIZE);
+        defer allocator.free(bat_lg);
+        var bat_t: [N]u32 = undefined;
+        try runBatchedDecodeStep(&model12, &ws12, q, sig, k, .fp16, abi.HIX2_DENSE_MODE_W8A16, &toks, &pos0, &sids, &bat_t, bat_lg);
+        for (0..N) |i| {
+            const ref = solo_lg[i * VOCAB_SIZE ..][0..VOCAB_SIZE];
+            const got = bat_lg[i * VOCAB_SIZE ..][0..VOCAB_SIZE];
+            if (bat_t[i] != solo_t[i] or !std.mem.eql(u8, std.mem.sliceAsBytes(got), std.mem.sliceAsBytes(ref))) {
+                const cmp = layer0.compareF32(got, ref);
+                try out.print("FAIL batched_wide_c12 (sid={d}): got={d} solo={d} rel_l2={e:.3}\n", .{ i, bat_t[i], solo_t[i], cmp.rel_l2 });
+                return error.VerificationFailed;
+            }
+        }
+        try out.print("[PASS] batched_wide_c12 (w8a16_fp16kv, c=12 single pass): 0 differing tokens, 0 differing logit bytes\n", .{});
+        try out.flush();
+    }
 }
 
 fn setupSharedPrefix128kPager(

@@ -29,6 +29,9 @@ pub const EngineMetricsSnapshot = struct {
     total_spec_accepted: u64 = 0,
     total_vision_calls: u64 = 0,
     total_vcn_decodes: u64 = 0,
+    total_preemptions: u64 = 0,
+    total_radix_evictions: u64 = 0,
+    total_ragged_steps: u64 = 0,
     total_requests_completed: u64 = 0,
     total_requests_cancelled: u64 = 0,
 };
@@ -473,6 +476,12 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
         \\hix2_vision_calls_total {d}
         \\# TYPE hix2_vcn_decodes_total counter
         \\hix2_vcn_decodes_total {d}
+        \\# TYPE hix2_requests_preempted_total counter
+        \\hix2_requests_preempted_total {d}
+        \\# TYPE hix2_radix_blocks_evicted_total counter
+        \\hix2_radix_blocks_evicted_total {d}
+        \\# TYPE hix2_ragged_steps_total counter
+        \\hix2_ragged_steps_total {d}
         \\
     ,
         .{
@@ -498,6 +507,9 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
             e.total_spec_accepted,
             e.total_vision_calls,
             e.total_vcn_decodes,
+            e.total_preemptions,
+            e.total_radix_evictions,
+            e.total_ragged_steps,
         },
     );
 }

@@ -189,6 +189,58 @@ fn sampleCategorical(probs: []const f64, rng_state: *u64) u32 {
     return @intCast(probs.len - 1);
 }
 
+fn applyTopKTopP(probs: []f64, top_k: u32, top_p: f64, tmp_idx: []usize) void {
+    const V = probs.len;
+    if ((top_k == 0 or top_k >= V) and top_p >= 1.0) return;
+
+    const k_lim: usize = if (top_k > 0 and top_k < V) @intCast(top_k) else V;
+    for (0..V) |i| tmp_idx[i] = i;
+
+    if (top_p < 1.0 or k_lim < V) {
+        // Partial selection if top_k is small and top_p == 1.0, else sort indices descending by prob
+        if (top_p >= 1.0 and k_lim <= 128) {
+            for (0..k_lim) |i| {
+                var best = i;
+                var best_p = probs[tmp_idx[i]];
+                for (i + 1..V) |j| {
+                    const pj = probs[tmp_idx[j]];
+                    if (pj > best_p) {
+                        best_p = pj;
+                        best = j;
+                    }
+                }
+                const sw = tmp_idx[i];
+                tmp_idx[i] = tmp_idx[best];
+                tmp_idx[best] = sw;
+            }
+        } else {
+            const Ctx = struct { p: []const f64 };
+            std.mem.sort(usize, tmp_idx, Ctx{ .p = probs }, struct {
+                fn lessThan(ctx: Ctx, a: usize, b: usize) bool {
+                    return ctx.p[a] > ctx.p[b];
+                }
+            }.lessThan);
+        }
+    }
+
+    var keep: usize = 0;
+    var cum: f64 = 0.0;
+    while (keep < k_lim) {
+        cum += probs[tmp_idx[keep]];
+        keep += 1;
+        if (top_p < 1.0 and cum >= top_p) break;
+    }
+    if (keep == 0) keep = 1;
+
+    for (keep..V) |i| probs[tmp_idx[i]] = 0.0;
+    var sum: f64 = 0.0;
+    for (0..keep) |i| sum += probs[tmp_idx[i]];
+    if (sum > 0.0) {
+        const inv = 1.0 / sum;
+        for (0..keep) |i| probs[tmp_idx[i]] *= inv;
+    }
+}
+
 pub fn verifyStochastic(
     allocator: std.mem.Allocator,
     draft_tokens: []const u32,
@@ -213,10 +265,8 @@ pub fn verifyStochastic(
         const pv = p[dt];
         const qv = q[dt];
         const r = nextRandU01(rng_state);
-        if (qv > 0.0 and r * qv < pv) {
-            continue;
-        }
-        // Rejection: sample from exact residual norm(max(0, p - q))
+        if (qv > 0.0 and r * qv < pv) continue;
+
         var res_sum: f64 = 0.0;
         for (0..vocab_size) |v| {
             const d = @max(0.0, p[v] - q[v]);
@@ -228,11 +278,101 @@ pub fn verifyStochastic(
             for (p) |*pv_ref| pv_ref.* *= inv;
             return .{ .n_accepted = i, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
         }
-        // Numerically degenerate p == q on dt -> fallback resample from target p
         softmaxTempF64(target_logits_rows[i * vocab_size ..][0..vocab_size], temp, p);
         return .{ .n_accepted = i, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
     }
     softmaxTempF64(target_logits_rows[k * vocab_size ..][0..vocab_size], temp, p);
+    return .{ .n_accepted = k, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
+}
+
+/// Lossless stochastic speculative verification with hot-vocab draft expansion,
+/// target softcap alignment, and exact top-k/top-p target filtering.
+pub fn verifyStochasticFiltered(
+    allocator: std.mem.Allocator,
+    draft_tokens: []const u32,
+    draft_logits_f16: []const u16,
+    hot_ids: ?[]const u32,
+    target_logits_f32: []const f32,
+    vocab_size: usize,
+    softcap: f32,
+    temp: f64,
+    top_k: u32,
+    top_p: f64,
+    rng_state: *u64,
+) !struct { n_accepted: usize, bonus_or_fix_tok: u32 } {
+    const k = draft_tokens.len;
+    const d_vocab = if (hot_ids) |h| h.len else vocab_size;
+    std.debug.assert(draft_logits_f16.len == k * d_vocab);
+    std.debug.assert(target_logits_f32.len == (k + 1) * vocab_size);
+
+    const p = try allocator.alloc(f64, vocab_size);
+    defer allocator.free(p);
+    const q = try allocator.alloc(f64, vocab_size);
+    defer allocator.free(q);
+    const t_row = try allocator.alloc(f32, vocab_size);
+    defer allocator.free(t_row);
+    const d_row = try allocator.alloc(f32, vocab_size);
+    defer allocator.free(d_row);
+    const tmp_idx = try allocator.alloc(usize, vocab_size);
+    defer allocator.free(tmp_idx);
+
+    const fillTargetRow = struct {
+        fn go(raw_row: []const f32, out_sc: []f32, sc: f32) void {
+            if (sc > 0.0) {
+                const sc_d: f64 = @floatCast(sc);
+                for (raw_row, 0..) |rv, vi| {
+                    out_sc[vi] = @floatCast(sc_d * std.math.tanh(@as(f64, rv) / sc_d));
+                }
+            } else {
+                @memcpy(out_sc, raw_row);
+            }
+        }
+    }.go;
+
+    for (0..k) |i| {
+        fillTargetRow(target_logits_f32[i * vocab_size ..][0..vocab_size], t_row, softcap);
+        softmaxTempF64(t_row, temp, p);
+        applyTopKTopP(p, top_k, top_p, tmp_idx);
+
+        const src_d = draft_logits_f16[i * d_vocab ..][0..d_vocab];
+        if (hot_ids) |hids| {
+            @memset(d_row, -1.0e30);
+            for (hids, 0..) |gid, li| {
+                d_row[gid] = @floatCast(@as(f16, @bitCast(src_d[li])));
+            }
+        } else {
+            for (src_d, 0..) |hv, vi| {
+                d_row[vi] = @floatCast(@as(f16, @bitCast(hv)));
+            }
+        }
+        softmaxTempF64(d_row, temp, q);
+        applyTopKTopP(q, top_k, top_p, tmp_idx);
+
+        const dt = draft_tokens[i];
+        const pv = p[dt];
+        const qv = q[dt];
+        const r = nextRandU01(rng_state);
+        if (qv > 0.0 and r * qv < pv) continue;
+
+        var res_sum: f64 = 0.0;
+        for (0..vocab_size) |v| {
+            const d = @max(0.0, p[v] - q[v]);
+            tmp_idx[0] = v;
+            res_sum += d;
+        }
+        if (res_sum > 0.0) {
+            for (0..vocab_size) |v| p[v] = @max(0.0, p[v] - q[v]) / res_sum;
+            return .{ .n_accepted = i, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
+        }
+        fillTargetRow(target_logits_f32[i * vocab_size ..][0..vocab_size], t_row, softcap);
+        softmaxTempF64(t_row, temp, p);
+        applyTopKTopP(p, top_k, top_p, tmp_idx);
+        return .{ .n_accepted = i, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
+    }
+
+    fillTargetRow(target_logits_f32[k * vocab_size ..][0..vocab_size], t_row, softcap);
+    softmaxTempF64(t_row, temp, p);
+    applyTopKTopP(p, top_k, top_p, tmp_idx);
     return .{ .n_accepted = k, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
 }
 
@@ -378,6 +518,7 @@ pub const DsparkModel = struct {
     hot_ids_va: u64 = 0,
     hot_fold_w_va: u64 = 0,
     hot_fold_b_va: u64 = 0,
+    hot_ids_host: ?[]u32 = null,
     hot_ids_s: ?ArenaMod.VramSlice = null,
     hot_fold_w_s: ?ArenaMod.VramSlice = null,
     hot_fold_b_s: ?ArenaMod.VramSlice = null,
@@ -828,6 +969,12 @@ pub const DsparkModel = struct {
             }
         }
 
+        var hot_ids_host: ?[]u32 = null;
+        errdefer if (hot_ids_host) |hih| allocator.free(hih);
+        if (draft_vocab_ids) |ids| {
+            hot_ids_host = try allocator.dupe(u32, ids);
+        }
+
         var self = DsparkModel{
             .allocator = allocator,
             .device = device,
@@ -875,6 +1022,7 @@ pub const DsparkModel = struct {
             .hot_ids_va = hot_ids_va,
             .hot_fold_w_va = if (hot_vocab_len > 0) fold_w_va else 0,
             .hot_fold_b_va = if (hot_vocab_len > 0) fold_b_va else 0,
+            .hot_ids_host = hot_ids_host,
             .hot_ids_s = hot_ids_s,
             .hot_fold_w_s = hot_fw_s,
             .hot_fold_b_s = hot_fb_s,
@@ -1022,6 +1170,7 @@ pub const DsparkModel = struct {
         if (self.dflare_markov_w.len > 0) a.free(self.dflare_markov_w);
         if (self.dflare_backbone_w.len > 0) a.free(self.dflare_backbone_w);
         if (self.fuse_weight.len > 0) a.free(self.fuse_weight);
+        if (self.hot_ids_host) |hih| a.free(hih);
         self.arena.deinit(self.device);
     }
 
@@ -1044,11 +1193,14 @@ pub const DsparkModel = struct {
         try self.arena.copyIn(self.device, fw_s, std.mem.sliceAsBytes(fw_sub));
         const fb_s = try self.arena.alloc(n * @sizeOf(f32), 64);
         try self.arena.copyIn(self.device, fb_s, std.mem.sliceAsBytes(fb_sub));
+        const ids_copy = try self.allocator.dupe(u32, ids);
+        if (self.hot_ids_host) |old| self.allocator.free(old);
 
         self.hot_vocab_len = @intCast(n);
         self.hot_ids_va = ids_s.va;
         self.hot_fold_w_va = fw_s.va;
         self.hot_fold_b_va = fb_s.va;
+        self.hot_ids_host = ids_copy;
         self.hot_ids_s = ids_s;
         self.hot_fold_w_s = fw_s;
         self.hot_fold_b_s = fb_s;
@@ -1218,6 +1370,84 @@ pub const DsparkModel = struct {
         last_tap_va_override: u64,
         n_steps: u32,
         use_hot_vocab: bool,
+        out_draft_toks: []u32,
+        out_backbone_f16: ?[]u16,
+        out_step_logits_f16: ?[]u16,
+        out_backbone_ns: ?*i64,
+        out_head_ns: ?*i64,
+    ) !void {
+        return self.runDraftStepForReqEx(
+            q,
+            sig,
+            k,
+            req,
+            anchor_tok,
+            anchor_pos,
+            last_tap_bf16,
+            last_tap_va_override,
+            n_steps,
+            use_hot_vocab,
+            null,
+            null,
+            out_draft_toks,
+            out_backbone_f16,
+            out_step_logits_f16,
+            out_backbone_ns,
+            out_head_ns,
+        );
+    }
+
+    pub fn runDraftStepForReqSampled(
+        self: *DsparkModel,
+        q: hal.QueueHandle,
+        sig: *hal.Signal,
+        k: DsparkKernels,
+        req: usize,
+        anchor_tok: u32,
+        anchor_pos: u32,
+        last_tap_bf16: ?[]const u16,
+        n_steps: u32,
+        use_hot_vocab: bool,
+        sampling: prefill.SamplingParams,
+        rng_state: *u64,
+        out_draft_toks: []u32,
+        out_step_logits_f16: []u16,
+    ) !void {
+        return self.runDraftStepForReqEx(
+            q,
+            sig,
+            k,
+            req,
+            anchor_tok,
+            anchor_pos,
+            last_tap_bf16,
+            0,
+            n_steps,
+            use_hot_vocab,
+            sampling,
+            rng_state,
+            out_draft_toks,
+            null,
+            out_step_logits_f16,
+            null,
+            null,
+        );
+    }
+
+    fn runDraftStepForReqEx(
+        self: *DsparkModel,
+        q: hal.QueueHandle,
+        sig: *hal.Signal,
+        k: DsparkKernels,
+        req: usize,
+        anchor_tok: u32,
+        anchor_pos: u32,
+        last_tap_bf16: ?[]const u16,
+        last_tap_va_override: u64,
+        n_steps: u32,
+        use_hot_vocab: bool,
+        sampling: ?prefill.SamplingParams,
+        rng_state: ?*u64,
         out_draft_toks: []u32,
         out_backbone_f16: ?[]u16,
         out_step_logits_f16: ?[]u16,
@@ -1508,68 +1738,140 @@ pub const DsparkModel = struct {
 
         try self.arena.copyIn(self.device, .{ .va = self.prev_tok_s.va, .offset = self.prev_tok_s.offset, .size = @sizeOf(u32) }, std.mem.asBytes(&anchor_tok));
 
-        for (0..n_steps) |si| {
-            const si_u32: u32 = @intCast(si);
-            const prev_va: u64 = if (si == 0)
-                self.prev_tok_s.va
-            else
-                (self.out_tok_s.va + @as(u64, si - 1) * @sizeOf(u32));
+        const stochastic = if (sampling) |sp| (sp.temperature > 0.0 and rng_state != null and out_step_logits_f16 != null) else false;
+        if (stochastic) {
+            const sp = sampling.?;
+            const rng = rng_state.?;
+            const osl = out_step_logits_f16.?;
+            const q_f32 = try self.allocator.alloc(f32, active_vocab);
+            defer self.allocator.free(q_f32);
+            const q_probs = try self.allocator.alloc(f64, active_vocab);
+            defer self.allocator.free(q_probs);
+            const tmp_idx = try self.allocator.alloc(usize, active_vocab);
+            defer self.allocator.free(tmp_idx);
 
-            const mstep = abi.Hix2DsparkMarkovStepArgs{
-                .prev_tok_va = prev_va,
-                .state_va = self.markov_state_s.va,
-                .w1_va = self.w1_va,
-                .rnn_wt_va = self.rnn_wt_va,
-                .rnn_bias_va = self.rnn_bias_va,
-                .ctx_h_va = self.ctx_h_s.va,
-                .ctx_f_va = self.ctx_f_s.va,
-                .latent_va = self.latent_s.va,
-                .w1_rows = self.cfg_m.vocab_rows,
-                .prev_stride = 1,
-                .step = si_u32,
-                .nsteps = n_steps,
-                .first = if (si == 0) 1 else 0,
-                .pad = 0,
-            };
-            try self.device.submitKernel(q, k.markov_step, .{ 1, 1, 1 }, .{ R, 1, 1 }, 0, std.mem.asBytes(&mstep), null);
+            for (0..n_steps) |si| {
+                const si_u32: u32 = @intCast(si);
+                const mstep = abi.Hix2DsparkMarkovStepArgs{
+                    .prev_tok_va = self.prev_tok_s.va,
+                    .state_va = self.markov_state_s.va,
+                    .w1_va = self.w1_va,
+                    .rnn_wt_va = self.rnn_wt_va,
+                    .rnn_bias_va = self.rnn_bias_va,
+                    .ctx_h_va = self.ctx_h_s.va,
+                    .ctx_f_va = self.ctx_f_s.va,
+                    .latent_va = self.latent_s.va,
+                    .w1_rows = self.cfg_m.vocab_rows,
+                    .prev_stride = 1,
+                    .step = si_u32,
+                    .nsteps = n_steps,
+                    .first = if (si == 0) 1 else 0,
+                    .pad = 0,
+                };
+                try self.device.submitKernel(q, k.markov_step, .{ 1, 1, 1 }, .{ R, 1, 1 }, 0, std.mem.asBytes(&mstep), null);
 
-            const logits_out_va = self.step_logits_s.va + (if (out_step_logits_f16 != null) @as(u64, si) * active_vocab * @sizeOf(u16) else 0);
-            const hlog = abi.Hix2DsparkHeadLogitsArgs{
-                .base_va = self.base_logits_s.va,
-                .latent_va = self.latent_s.va,
-                .fold_w_va = fw_va,
-                .fold_b_va = fb_va,
-                .logits_va = logits_out_va,
-                .ld_base = active_vocab,
-                .ld_logits = active_vocab,
-                .step = si_u32,
-                .nsteps = n_steps,
-                .num_reqs = 1,
-                .vocab_size = active_vocab,
-                .softcap = self.cfg_m.softcap,
-                .pad = 0,
-            };
-            try self.device.submitKernel(q, k.head_logits, .{ (active_vocab + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&hlog), null);
+                const step_off = @as(u64, si) * active_vocab * @sizeOf(u16);
+                const logits_out_va = self.step_logits_s.va + step_off;
+                const hlog = abi.Hix2DsparkHeadLogitsArgs{
+                    .base_va = self.base_logits_s.va,
+                    .latent_va = self.latent_s.va,
+                    .fold_w_va = fw_va,
+                    .fold_b_va = fb_va,
+                    .logits_va = logits_out_va,
+                    .ld_base = active_vocab,
+                    .ld_logits = active_vocab,
+                    .step = si_u32,
+                    .nsteps = n_steps,
+                    .num_reqs = 1,
+                    .vocab_size = active_vocab,
+                    .softcap = self.cfg_m.softcap,
+                    .pad = 0,
+                };
+                try self.device.submitKernel(q, k.head_logits, .{ (active_vocab + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&hlog), sig);
+                try self.device.waitSignal(q, sig, 10_000_000_000);
 
-            const amax = abi.Hix2DsparkArgmaxArgs{
-                .logits_va = logits_out_va,
-                .vocab_ids_va = w_ids_va,
-                .out_tok_va = self.out_tok_s.va + @as(u64, si) * @sizeOf(u32),
-                .ld_logits = active_vocab,
-                .vocab_size = active_vocab,
-                .num_reqs = 1,
-                .pad = 0,
-            };
-            const end_sig: ?*hal.Signal = if (si + 1 == n_steps) sig else null;
-            try self.device.submitKernel(q, k.argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&amax), end_sig);
-        }
-        try self.device.waitSignal(q, sig, 10_000_000_000);
-        const th1 = decode.nowNs();
-        if (out_head_ns) |ohn| ohn.* = @intCast(th1 - th0);
+                const row_f16 = osl[si * active_vocab ..][0..active_vocab];
+                try self.arena.copyOut(self.device, std.mem.sliceAsBytes(row_f16), .{
+                    .va = logits_out_va,
+                    .offset = self.step_logits_s.offset + @as(usize, @intCast(step_off)),
+                    .size = active_vocab * @sizeOf(u16),
+                });
+                for (row_f16, 0..) |hv, vi| q_f32[vi] = @floatCast(@as(f16, @bitCast(hv)));
+                softmaxTempF64(q_f32, @floatCast(sp.temperature), q_probs);
+                applyTopKTopP(q_probs, sp.top_k, @floatCast(sp.top_p), tmp_idx);
+                const li = sampleCategorical(q_probs, rng);
+                const tok: u32 = if (use_hot_vocab and self.hot_ids_host != null) self.hot_ids_host.?[li] else @intCast(li);
+                out_draft_toks[si] = tok;
+                if (si + 1 < n_steps) {
+                    try self.arena.copyIn(self.device, .{ .va = self.prev_tok_s.va, .offset = self.prev_tok_s.offset, .size = @sizeOf(u32) }, std.mem.asBytes(&tok));
+                }
+            }
+            const th1 = decode.nowNs();
+            if (out_head_ns) |ohn| ohn.* = @intCast(th1 - th0);
+        } else {
+            for (0..n_steps) |si| {
+                const si_u32: u32 = @intCast(si);
+                const prev_va: u64 = if (si == 0)
+                    self.prev_tok_s.va
+                else
+                    (self.out_tok_s.va + @as(u64, si - 1) * @sizeOf(u32));
 
-        try self.arena.copyOut(self.device, std.mem.sliceAsBytes(out_draft_toks), .{ .va = self.out_tok_s.va, .offset = self.out_tok_s.offset, .size = n_steps * @sizeOf(u32) });
-        if (out_step_logits_f16) |osl| {
-            try self.arena.copyOut(self.device, std.mem.sliceAsBytes(osl), .{ .va = self.step_logits_s.va, .offset = self.step_logits_s.offset, .size = n_steps * active_vocab * @sizeOf(u16) });
+                const mstep = abi.Hix2DsparkMarkovStepArgs{
+                    .prev_tok_va = prev_va,
+                    .state_va = self.markov_state_s.va,
+                    .w1_va = self.w1_va,
+                    .rnn_wt_va = self.rnn_wt_va,
+                    .rnn_bias_va = self.rnn_bias_va,
+                    .ctx_h_va = self.ctx_h_s.va,
+                    .ctx_f_va = self.ctx_f_s.va,
+                    .latent_va = self.latent_s.va,
+                    .w1_rows = self.cfg_m.vocab_rows,
+                    .prev_stride = 1,
+                    .step = si_u32,
+                    .nsteps = n_steps,
+                    .first = if (si == 0) 1 else 0,
+                    .pad = 0,
+                };
+                try self.device.submitKernel(q, k.markov_step, .{ 1, 1, 1 }, .{ R, 1, 1 }, 0, std.mem.asBytes(&mstep), null);
+
+                const logits_out_va = self.step_logits_s.va + (if (out_step_logits_f16 != null) @as(u64, si) * active_vocab * @sizeOf(u16) else 0);
+                const hlog = abi.Hix2DsparkHeadLogitsArgs{
+                    .base_va = self.base_logits_s.va,
+                    .latent_va = self.latent_s.va,
+                    .fold_w_va = fw_va,
+                    .fold_b_va = fb_va,
+                    .logits_va = logits_out_va,
+                    .ld_base = active_vocab,
+                    .ld_logits = active_vocab,
+                    .step = si_u32,
+                    .nsteps = n_steps,
+                    .num_reqs = 1,
+                    .vocab_size = active_vocab,
+                    .softcap = self.cfg_m.softcap,
+                    .pad = 0,
+                };
+                try self.device.submitKernel(q, k.head_logits, .{ (active_vocab + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&hlog), null);
+
+                const amax = abi.Hix2DsparkArgmaxArgs{
+                    .logits_va = logits_out_va,
+                    .vocab_ids_va = w_ids_va,
+                    .out_tok_va = self.out_tok_s.va + @as(u64, si) * @sizeOf(u32),
+                    .ld_logits = active_vocab,
+                    .vocab_size = active_vocab,
+                    .num_reqs = 1,
+                    .pad = 0,
+                };
+                const end_sig: ?*hal.Signal = if (si + 1 == n_steps) sig else null;
+                try self.device.submitKernel(q, k.argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&amax), end_sig);
+            }
+            try self.device.waitSignal(q, sig, 10_000_000_000);
+            const th1 = decode.nowNs();
+            if (out_head_ns) |ohn| ohn.* = @intCast(th1 - th0);
+
+            try self.arena.copyOut(self.device, std.mem.sliceAsBytes(out_draft_toks), .{ .va = self.out_tok_s.va, .offset = self.out_tok_s.offset, .size = n_steps * @sizeOf(u32) });
+            if (out_step_logits_f16) |osl| {
+                try self.arena.copyOut(self.device, std.mem.sliceAsBytes(osl), .{ .va = self.step_logits_s.va, .offset = self.step_logits_s.offset, .size = n_steps * active_vocab * @sizeOf(u16) });
+            }
         }
     }
 };
@@ -2365,4 +2667,36 @@ test "dspark AdaptiveDsparkSchedule policy" {
     try std.testing.expectEqual(@as(u32, 7), sched.selectK(1));
     for (0..30) |_| sched.observe(0, 4);
     try std.testing.expectEqual(@as(u32, 0), sched.selectK(1));
+}
+
+test "dspark verifyStochasticFiltered with hot-vocab expansion, softcap, and top-k/top-p" {
+    const V: usize = 8;
+    const hot_ids = [_]u32{ 1, 3, 5, 7 };
+    const draft_raw_f32 = [_]f32{ 3.0, 2.0, 1.0, -0.5 };
+    var draft_f16: [4]u16 = undefined;
+    for (draft_raw_f32, 0..) |v, i| draft_f16[i] = @bitCast(@as(f16, @floatCast(v)));
+
+    // Target raw logits before softcap: token 3 highest, token 1 close
+    const target_raw = [_]f32{ -4.0, 2.8, -5.0, 3.2, -3.0, 1.1, -6.0, -0.4 };
+    var target_2rows: [2 * V]f32 = undefined;
+    @memcpy(target_2rows[0..V], &target_raw);
+    @memcpy(target_2rows[V .. 2 * V], &target_raw);
+
+    var rng: u64 = 0xCAFE_BABE_1234_5678;
+    const draft = [_]u32{3};
+    const res = try verifyStochasticFiltered(
+        std.testing.allocator,
+        &draft,
+        &draft_f16,
+        &hot_ids,
+        &target_2rows,
+        V,
+        SOFTCAP,
+        0.7,
+        3,
+        0.9,
+        &rng,
+    );
+    try std.testing.expect(res.n_accepted <= 1);
+    try std.testing.expect(res.bonus_or_fix_tok < V);
 }

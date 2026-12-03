@@ -1344,11 +1344,30 @@ pub const KfdAql = struct {
                         const rp: *const volatile u64 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0x80));
                         const wp: *const volatile u64 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0x38));
                         const hdp_ok = self.devs[q.dev_idx].hdp_buf != null;
-                        std.debug.print("KFD waitSignal timeout: wptr={d} rptr={d} sig={d} hdp={} lds_hi=0x{x} scr_hi=0x{x}\n", .{
-                            wp.*, rp.*, @atomicLoad(i64, val_ptr, .monotonic), hdp_ok,
-                            self.devs[q.dev_idx].ap.lds_base >> 32,
-                            self.devs[q.dev_idx].ap.scratch_base >> 32,
-                        });
+                        const rptr_val = rp.*;
+                        const slot: usize = @intCast(rptr_val & (QUEUE_PACKETS - 1));
+                        const ring_pkts: [*]const AqlDispatchPacket = @ptrCast(@alignCast(q.ring_buf.host_ptr.?));
+                        const pkt = ring_pkts[slot];
+                        std.debug.print(
+                            "KFD waitSignal timeout: wptr={d} rptr={d} sig={d} hdp={} lds_hi=0x{x} scr_hi=0x{x} pkt(hdr=0x{x} wg=({d},{d},{d}) grid=({d},{d},{d}) kobj=0x{x} ka=0x{x})\n",
+                            .{
+                                wp.*,
+                                rptr_val,
+                                @atomicLoad(i64, val_ptr, .monotonic),
+                                hdp_ok,
+                                self.devs[q.dev_idx].ap.lds_base >> 32,
+                                self.devs[q.dev_idx].ap.scratch_base >> 32,
+                                pkt.header,
+                                pkt.workgroup_size_x,
+                                pkt.workgroup_size_y,
+                                pkt.workgroup_size_z,
+                                pkt.grid_size_x,
+                                pkt.grid_size_y,
+                                pkt.grid_size_z,
+                                pkt.kernel_object,
+                                pkt.kernarg_address,
+                            },
+                        );
                     }
                 }
                 return error.Timeout;

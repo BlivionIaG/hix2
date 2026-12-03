@@ -222,9 +222,6 @@ pub const RepackedSlice = struct {
     w_i3: []u32, // [k_pad / 32 * 3, c3_p] K-first SoA
     w_i4: []u32, // [k_pad / 8, c4_p] K-first
     w_i2: []u32, // [k_pad / 16, c2_p] K-first
-    w_i3_i8: []u32, // [k_pad / 32 * 3, c3_p] A8 byte-lane K-first
-    w_i4_i8: []u32, // [k_pad / 8, c4_p] A8 byte-lane K-first
-    w_i2_i8: []u32, // [k_pad / 16, c2_p] A8 byte-lane K-first
 
     pub fn deinit(self: *RepackedSlice) void {
         self.allocator.free(self.row_id);
@@ -234,9 +231,6 @@ pub const RepackedSlice = struct {
         self.allocator.free(self.w_i3);
         self.allocator.free(self.w_i4);
         self.allocator.free(self.w_i2);
-        self.allocator.free(self.w_i3_i8);
-        self.allocator.free(self.w_i4_i8);
-        self.allocator.free(self.w_i2_i8);
     }
 };
 
@@ -261,9 +255,9 @@ fn quantizeCodebookToI8(comptime N: usize, cb: [N]u16, words_out: *[N / 4]u32) f
     return max_abs;
 }
 
-/// Performs homogeneous width bucketing `[INT3 | INT4 | INT2]`, 4-row-aligned K-first SoA
-/// and A8 byte-lane weight repacking, `cb3_pack[4]` pre-packing, `cb*_i8` / `row_scale_i8`
-/// quantization, and `1.0 / col_scale` pre-inversion.
+/// Performs homogeneous width bucketing `[INT3 | INT4 | INT2]`, 4-row-aligned single-copy K-first SoA
+/// weight repacking, `cb3_pack[4]` pre-packing, `cb*_i8` / `row_scale_i8` quantization,
+/// and `1.0 / col_scale` pre-inversion.
 pub fn repackHi2Slice(allocator: std.mem.Allocator, raw: RawHi2Tensor) !RepackedSlice {
     if ((raw.k_pad % abi.HIX2_TILE) != 0) return error.InvalidKAlignment;
     if (raw.row_scale.len != raw.r_total or raw.row_nbits.len != raw.r_total) return error.LengthMismatch;
@@ -308,16 +302,6 @@ pub fn repackHi2Slice(allocator: std.mem.Allocator, raw: RawHi2Tensor) !Repacked
     @memset(w_i4, 0);
     @memset(w_i2, 0);
 
-    const w_i3_i8 = try allocator.alloc(u32, @as(usize, nw3) * c3_p);
-    errdefer allocator.free(w_i3_i8);
-    const w_i4_i8 = try allocator.alloc(u32, @as(usize, nw4) * c4_p);
-    errdefer allocator.free(w_i4_i8);
-    const w_i2_i8 = try allocator.alloc(u32, @as(usize, nw2) * c2_p);
-    errdefer allocator.free(w_i2_i8);
-    @memset(w_i3_i8, 0);
-    @memset(w_i4_i8, 0);
-    @memset(w_i2_i8, 0);
-
     const cb2 = raw.cb2 orelse GAUSS_LM_2;
     const cb3 = raw.cb3 orelse GAUSS_LM_3;
     const cb4 = raw.cb4 orelse GAUSS_LM_4;
@@ -328,9 +312,6 @@ pub fn repackHi2Slice(allocator: std.mem.Allocator, raw: RawHi2Tensor) !Repacked
     const m2 = quantizeCodebookToI8(4, cb2, &cb2_i8_arr) / 127.0;
     const m3 = quantizeCodebookToI8(8, cb3, &cb3_i8) / 127.0;
     const m4 = quantizeCodebookToI8(16, cb4, &cb4_i8) / 127.0;
-
-    const tmp_codes = try allocator.alloc(u8, raw.k_pad);
-    defer allocator.free(tmp_codes);
 
     var idx3: usize = 0;
     var idx4: usize = 0;
@@ -343,7 +324,6 @@ pub fn repackHi2Slice(allocator: std.mem.Allocator, raw: RawHi2Tensor) !Repacked
         const expected = try rowWordsV4(raw.k_pad, nb);
         if (w_end - w_start != expected or w_end > raw.codes.len) return error.LengthMismatch;
         const row_words = raw.codes[w_start..w_end];
-        try unpackCodesV4(row_words, nb, tmp_codes);
         const rs_f64: f64 = @floatCast(@as(f16, @bitCast(raw.row_scale[orig_r])));
 
         switch (nb) {
@@ -356,32 +336,6 @@ pub fn repackHi2Slice(allocator: std.mem.Allocator, raw: RawHi2Tensor) !Repacked
                 for (0..nw3) |wi| {
                     w_i3[wi * c3_p + pos] = row_words[wi];
                 }
-                for (0..ng3) |g| {
-                    const base = g * 32;
-                    var w0: u32 = 0;
-                    var w1: u32 = 0;
-                    var w2: u32 = 0;
-                    for (0..4) |b| {
-                        const l0: u32 = tmp_codes[base + 0 * 4 + b];
-                        const l1: u32 = tmp_codes[base + 1 * 4 + b];
-                        const l2: u32 = tmp_codes[base + 2 * 4 + b];
-                        const l3: u32 = tmp_codes[base + 3 * 4 + b];
-                        const l4: u32 = tmp_codes[base + 4 * 4 + b];
-                        const l5: u32 = tmp_codes[base + 5 * 4 + b];
-                        const l6: u32 = tmp_codes[base + 6 * 4 + b];
-                        const l7: u32 = tmp_codes[base + 7 * 4 + b];
-                        const b0 = l0 | (l1 << 3) | ((l2 & 3) << 6);
-                        const b1 = (l2 >> 2) | (l3 << 1) | (l4 << 4) | ((l5 & 1) << 7);
-                        const b2 = (l5 >> 1) | (l6 << 2) | (l7 << 5);
-                        const sh: u5 = @intCast(b * 8);
-                        w0 |= b0 << sh;
-                        w1 |= b1 << sh;
-                        w2 |= b2 << sh;
-                    }
-                    w_i3_i8[(g * 3 + 0) * c3_p + pos] = w0;
-                    w_i3_i8[(g * 3 + 1) * c3_p + pos] = w1;
-                    w_i3_i8[(g * 3 + 2) * c3_p + pos] = w2;
-                }
             },
             4 => {
                 const pos = @as(usize, c3) + idx4;
@@ -390,13 +344,6 @@ pub fn repackHi2Slice(allocator: std.mem.Allocator, raw: RawHi2Tensor) !Repacked
                 row_scale_i8[pos] = @floatCast(rs_f64 * m4);
                 for (0..nw4) |wi| {
                     w_i4[wi * c4_p + idx4] = row_words[wi];
-                    const base = wi * 8;
-                    var w: u32 = 0;
-                    for (0..4) |b| {
-                        const byte_val: u32 = @as(u32, tmp_codes[base + b]) | (@as(u32, tmp_codes[base + b + 4]) << 4);
-                        w |= byte_val << @intCast(b * 8);
-                    }
-                    w_i4_i8[wi * c4_p + idx4] = w;
                 }
                 idx4 += 1;
             },
@@ -407,17 +354,6 @@ pub fn repackHi2Slice(allocator: std.mem.Allocator, raw: RawHi2Tensor) !Repacked
                 row_scale_i8[pos] = @floatCast(rs_f64 * m2);
                 for (0..nw2) |wi| {
                     w_i2[wi * c2_p + idx2] = row_words[wi];
-                    const base = wi * 16;
-                    var w: u32 = 0;
-                    for (0..4) |b| {
-                        const l0: u32 = tmp_codes[base + 0 * 4 + b];
-                        const l1: u32 = tmp_codes[base + 1 * 4 + b];
-                        const l2: u32 = tmp_codes[base + 2 * 4 + b];
-                        const l3: u32 = tmp_codes[base + 3 * 4 + b];
-                        const byte_val = l0 | (l1 << 2) | (l2 << 4) | (l3 << 6);
-                        w |= byte_val << @intCast(b * 8);
-                    }
-                    w_i2_i8[wi * c2_p + idx2] = w;
                 }
                 idx2 += 1;
             },
@@ -461,9 +397,6 @@ pub fn repackHi2Slice(allocator: std.mem.Allocator, raw: RawHi2Tensor) !Repacked
         .w_i3 = w_i3,
         .w_i4 = w_i4,
         .w_i2 = w_i2,
-        .w_i3_i8 = w_i3_i8,
-        .w_i4_i8 = w_i4_i8,
-        .w_i2_i8 = w_i2_i8,
     };
 }
 
@@ -515,9 +448,6 @@ pub fn writeHix2Pack(allocator: std.mem.Allocator, s: *const RepackedSlice, tp_w
     const w3_bytes: u64 = @intCast(s.w_i3.len * @sizeOf(u32));
     const w4_bytes: u64 = @intCast(s.w_i4.len * @sizeOf(u32));
     const w2_bytes: u64 = @intCast(s.w_i2.len * @sizeOf(u32));
-    const w3_i8_bytes: u64 = @intCast(s.w_i3_i8.len * @sizeOf(u32));
-    const w4_i8_bytes: u64 = @intCast(s.w_i4_i8.len * @sizeOf(u32));
-    const w2_i8_bytes: u64 = @intCast(s.w_i2_i8.len * @sizeOf(u32));
     const rid_bytes: u64 = @intCast(s.row_id.len * @sizeOf(u16));
     const rs_bytes: u64 = @intCast(s.row_scale_sorted.len * @sizeOf(u16));
     const rsi8_bytes: u64 = @intCast(s.row_scale_i8.len * @sizeOf(f32));
@@ -530,12 +460,6 @@ pub fn writeHix2Pack(allocator: std.mem.Allocator, s: *const RepackedSlice, tp_w
     cur = alignUp128(cur + w4_bytes);
     const w_i2_off = cur;
     cur = alignUp128(cur + w2_bytes);
-    const w_i3_i8_off = cur;
-    cur = alignUp128(cur + w3_i8_bytes);
-    const w_i4_i8_off = cur;
-    cur = alignUp128(cur + w4_i8_bytes);
-    const w_i2_i8_off = cur;
-    cur = alignUp128(cur + w2_i8_bytes);
     const row_id_off = cur;
     cur = alignUp128(cur + rid_bytes);
     const row_scale_off = cur;
@@ -569,9 +493,9 @@ pub fn writeHix2Pack(allocator: std.mem.Allocator, s: *const RepackedSlice, tp_w
         .w_i3_off = w_i3_off,
         .w_i4_off = w_i4_off,
         .w_i2_off = w_i2_off,
-        .w_i3_i8_off = w_i3_i8_off,
-        .w_i4_i8_off = w_i4_i8_off,
-        .w_i2_i8_off = w_i2_i8_off,
+        .w_i3_i8_off = 0,
+        .w_i4_i8_off = 0,
+        .w_i2_i8_off = 0,
         .row_id_off = row_id_off,
         .row_scale_off = row_scale_off,
         .row_scale_i8_off = row_scale_i8_off,
@@ -582,9 +506,6 @@ pub fn writeHix2Pack(allocator: std.mem.Allocator, s: *const RepackedSlice, tp_w
     if (w3_bytes > 0) @memcpy(out[@intCast(w_i3_off)..][0..@intCast(w3_bytes)], std.mem.sliceAsBytes(s.w_i3));
     if (w4_bytes > 0) @memcpy(out[@intCast(w_i4_off)..][0..@intCast(w4_bytes)], std.mem.sliceAsBytes(s.w_i4));
     if (w2_bytes > 0) @memcpy(out[@intCast(w_i2_off)..][0..@intCast(w2_bytes)], std.mem.sliceAsBytes(s.w_i2));
-    if (w3_i8_bytes > 0) @memcpy(out[@intCast(w_i3_i8_off)..][0..@intCast(w3_i8_bytes)], std.mem.sliceAsBytes(s.w_i3_i8));
-    if (w4_i8_bytes > 0) @memcpy(out[@intCast(w_i4_i8_off)..][0..@intCast(w4_i8_bytes)], std.mem.sliceAsBytes(s.w_i4_i8));
-    if (w2_i8_bytes > 0) @memcpy(out[@intCast(w_i2_i8_off)..][0..@intCast(w2_i8_bytes)], std.mem.sliceAsBytes(s.w_i2_i8));
     @memcpy(out[@intCast(row_id_off)..][0..@intCast(rid_bytes)], std.mem.sliceAsBytes(s.row_id));
     @memcpy(out[@intCast(row_scale_off)..][0..@intCast(rs_bytes)], std.mem.sliceAsBytes(s.row_scale_sorted));
     @memcpy(out[@intCast(row_scale_i8_off)..][0..@intCast(rsi8_bytes)], std.mem.sliceAsBytes(s.row_scale_i8));
@@ -612,12 +533,6 @@ pub fn readHix2Pack(allocator: std.mem.Allocator, blob: []const u8, expected_tp_
     errdefer allocator.free(w_i4);
     const w_i2 = try allocator.alloc(u32, @as(usize, nw2) * hdr.c2_p);
     errdefer allocator.free(w_i2);
-    const w_i3_i8 = try allocator.alloc(u32, @as(usize, nw3) * hdr.c3_p);
-    errdefer allocator.free(w_i3_i8);
-    const w_i4_i8 = try allocator.alloc(u32, @as(usize, nw4) * hdr.c4_p);
-    errdefer allocator.free(w_i4_i8);
-    const w_i2_i8 = try allocator.alloc(u32, @as(usize, nw2) * hdr.c2_p);
-    errdefer allocator.free(w_i2_i8);
     const row_id = try allocator.alloc(u16, hdr.r_total);
     errdefer allocator.free(row_id);
     const row_scale_sorted = try allocator.alloc(u16, hdr.r_total);
@@ -628,9 +543,6 @@ pub fn readHix2Pack(allocator: std.mem.Allocator, blob: []const u8, expected_tp_
     if (w_i3.len > 0) @memcpy(std.mem.sliceAsBytes(w_i3), blob[@intCast(hdr.w_i3_off)..][0 .. w_i3.len * 4]);
     if (w_i4.len > 0) @memcpy(std.mem.sliceAsBytes(w_i4), blob[@intCast(hdr.w_i4_off)..][0 .. w_i4.len * 4]);
     if (w_i2.len > 0) @memcpy(std.mem.sliceAsBytes(w_i2), blob[@intCast(hdr.w_i2_off)..][0 .. w_i2.len * 4]);
-    if (w_i3_i8.len > 0) @memcpy(std.mem.sliceAsBytes(w_i3_i8), blob[@intCast(hdr.w_i3_i8_off)..][0 .. w_i3_i8.len * 4]);
-    if (w_i4_i8.len > 0) @memcpy(std.mem.sliceAsBytes(w_i4_i8), blob[@intCast(hdr.w_i4_i8_off)..][0 .. w_i4_i8.len * 4]);
-    if (w_i2_i8.len > 0) @memcpy(std.mem.sliceAsBytes(w_i2_i8), blob[@intCast(hdr.w_i2_i8_off)..][0 .. w_i2_i8.len * 4]);
     @memcpy(std.mem.sliceAsBytes(row_id), blob[@intCast(hdr.row_id_off)..][0 .. row_id.len * 2]);
     @memcpy(std.mem.sliceAsBytes(row_scale_sorted), blob[@intCast(hdr.row_scale_off)..][0 .. row_scale_sorted.len * 2]);
     @memcpy(std.mem.sliceAsBytes(row_scale_i8), blob[@intCast(hdr.row_scale_i8_off)..][0 .. row_scale_i8.len * 4]);
@@ -666,9 +578,6 @@ pub fn readHix2Pack(allocator: std.mem.Allocator, blob: []const u8, expected_tp_
         .w_i3 = w_i3,
         .w_i4 = w_i4,
         .w_i2 = w_i2,
-        .w_i3_i8 = w_i3_i8,
-        .w_i4_i8 = w_i4_i8,
-        .w_i2_i8 = w_i2_i8,
     };
 }
 
@@ -939,9 +848,6 @@ test "repackHi2Slice and .hix2pack serialize/deserialize round-trip" {
     try std.testing.expectEqualSlices(u32, rep.w_i3, rep2.w_i3);
     try std.testing.expectEqualSlices(u32, rep.w_i4, rep2.w_i4);
     try std.testing.expectEqualSlices(u32, rep.w_i2, rep2.w_i2);
-    try std.testing.expectEqualSlices(u32, rep.w_i3_i8, rep2.w_i3_i8);
-    try std.testing.expectEqualSlices(u32, rep.w_i4_i8, rep2.w_i4_i8);
-    try std.testing.expectEqualSlices(u32, rep.w_i2_i8, rep2.w_i2_i8);
     try std.testing.expectEqualSlices(u16, rep.inv_col_scale.?, rep2.inv_col_scale.?);
     try std.testing.expectEqualSlices(u32, &rep.cb3_pack, &rep2.cb3_pack);
     try std.testing.expectEqual(rep.cb2_i8, rep2.cb2_i8);
@@ -966,7 +872,7 @@ fn swPermB32(src0: u32, src1: u32, sel: u32) u32 {
     return out;
 }
 
-test "A8 byte-lane repack and unpack matches FP64 reference weights" {
+test "Single-copy HI2 v4 A8 LUT unpack matches FP64 reference weights" {
     const allocator = std.testing.allocator;
     const r_total: u32 = 12;
     const k_pad: u32 = 256;
@@ -1031,7 +937,24 @@ test "A8 byte-lane repack and unpack matches FP64 reference weights" {
         }
     }
 
-    // Reconstruct A8 weights using the exact v_perm_b32 decode semantics from hi2_rdna2.cu
+    // Reconstruct A8 weights directly from single-copy w_i3/w_i4/w_i2 using the exact
+    // LDS LUT + v_perm_b32 decode semantics from hix2_moe_prefill_a8_v8
+    var i3_m8: [256]u32 = undefined;
+    var i4_pair: [256]u16 = undefined;
+    var i2_quad: [256]u32 = undefined;
+    for (0..256) |t| {
+        const u: u32 = @intCast(t);
+        i3_m8[t] = (u & 3) | (((u >> 2) & 3) << 8) | (((u >> 4) & 3) << 16) | ((u >> 6) << 24);
+        const c0 = u & 0xF;
+        const c1 = u >> 4;
+        const b0 = (rep.cb4_i8[c0 >> 2] >> @intCast((c0 & 3) * 8)) & 0xFF;
+        const b1 = (rep.cb4_i8[c1 >> 2] >> @intCast((c1 & 3) * 8)) & 0xFF;
+        i4_pair[t] = @intCast(b0 | (b1 << 8));
+        i2_quad[t] = swPermB32(rep.cb2_i8, rep.cb2_i8, i3_m8[t]);
+    }
+    const cb3_pos = rep.cb3_i8[1];
+    const cb3_neg = swPermB32(rep.cb3_i8[0], rep.cb3_i8[0], 0x00010203);
+
     const ng3 = k_pad / 32;
     const nw4 = k_pad / 8;
     const nw2 = k_pad / 16;
@@ -1042,18 +965,18 @@ test "A8 byte-lane repack and unpack matches FP64 reference weights" {
         if (sr < rep.c3) {
             const p = sr;
             for (0..ng3) |g| {
-                const w0 = rep.w_i3_i8[(g * 3 + 0) * rep.c3_p + p];
-                const w1 = rep.w_i3_i8[(g * 3 + 1) * rep.c3_p + p];
-                const w2 = rep.w_i3_i8[(g * 3 + 2) * rep.c3_p + p];
+                const w0 = rep.w_i3[(g * 3 + 0) * rep.c3_p + p];
+                const w1 = rep.w_i3[(g * 3 + 1) * rep.c3_p + p];
+                const w2 = rep.w_i3[(g * 3 + 2) * rep.c3_p + p];
                 const q = [8]u32{
-                    swPermB32(rep.cb3_i8[1], rep.cb3_i8[0], w0 & 0x07070707),
-                    swPermB32(rep.cb3_i8[1], rep.cb3_i8[0], (w0 >> 3) & 0x07070707),
-                    swPermB32(rep.cb3_i8[1], rep.cb3_i8[0], ((w0 >> 6) & 0x03030303) | ((w1 << 2) & 0x04040404)),
-                    swPermB32(rep.cb3_i8[1], rep.cb3_i8[0], (w1 >> 1) & 0x07070707),
-                    swPermB32(rep.cb3_i8[1], rep.cb3_i8[0], (w1 >> 4) & 0x07070707),
-                    swPermB32(rep.cb3_i8[1], rep.cb3_i8[0], ((w1 >> 7) & 0x01010101) | ((w2 << 1) & 0x06060606)),
-                    swPermB32(rep.cb3_i8[1], rep.cb3_i8[0], (w2 >> 2) & 0x07070707),
-                    swPermB32(rep.cb3_i8[1], rep.cb3_i8[0], (w2 >> 5) & 0x07070707),
+                    swPermB32(cb3_neg, cb3_pos, i3_m8[w0 & 0xFF] | (((w2 & 0xF) *% 0x00810204) & 0x04040404)),
+                    swPermB32(cb3_neg, cb3_pos, i3_m8[(w0 >> 8) & 0xFF] | ((((w2 >> 4) & 0xF) *% 0x00810204) & 0x04040404)),
+                    swPermB32(cb3_neg, cb3_pos, i3_m8[(w0 >> 16) & 0xFF] | ((((w2 >> 8) & 0xF) *% 0x00810204) & 0x04040404)),
+                    swPermB32(cb3_neg, cb3_pos, i3_m8[w0 >> 24] | ((((w2 >> 12) & 0xF) *% 0x00810204) & 0x04040404)),
+                    swPermB32(cb3_neg, cb3_pos, i3_m8[w1 & 0xFF] | ((((w2 >> 16) & 0xF) *% 0x00810204) & 0x04040404)),
+                    swPermB32(cb3_neg, cb3_pos, i3_m8[(w1 >> 8) & 0xFF] | ((((w2 >> 20) & 0xF) *% 0x00810204) & 0x04040404)),
+                    swPermB32(cb3_neg, cb3_pos, i3_m8[(w1 >> 16) & 0xFF] | ((((w2 >> 24) & 0xF) *% 0x00810204) & 0x04040404)),
+                    swPermB32(cb3_neg, cb3_pos, i3_m8[w1 >> 24] | (((w2 >> 28) *% 0x00810204) & 0x04040404)),
                 };
                 for (0..8) |qi| {
                     for (0..4) |bi| {
@@ -1066,31 +989,31 @@ test "A8 byte-lane repack and unpack matches FP64 reference weights" {
         } else if (sr < rep.c3 + rep.c4) {
             const p = sr - rep.c3;
             for (0..nw4) |wi| {
-                const w = rep.w_i4_i8[wi * rep.c4_p + p];
-                inline for ([_]u5{ 0, 4 }, 0..) |sh, half_idx| {
-                    const z = w >> sh;
-                    const idx = z & 0x07070707;
-                    const lo = swPermB32(rep.cb4_i8[1], rep.cb4_i8[0], idx);
-                    const hi = swPermB32(rep.cb4_i8[3], rep.cb4_i8[2], idx);
-                    const sel = ((z >> 1) & 0x04040404) | 0x03020100;
-                    const q = swPermB32(hi, lo, sel);
-                    for (0..4) |bi| {
-                        const qb: u8 = @intCast((q >> @intCast(bi * 8)) & 0xFF);
-                        const qs: i8 = @bitCast(qb);
-                        a8_w[phys_r * k_pad + wi * 8 + half_idx * 4 + bi] = @as(f64, @floatFromInt(qs)) * sc_i8;
-                    }
+                const w = rep.w_i4[wi * rep.c4_p + p];
+                const q_lo: u32 = @as(u32, i4_pair[w & 0xFF]) | (@as(u32, i4_pair[(w >> 8) & 0xFF]) << 16);
+                const q_hi: u32 = @as(u32, i4_pair[(w >> 16) & 0xFF]) | (@as(u32, i4_pair[w >> 24]) << 16);
+                for (0..4) |bi| {
+                    const qb0: u8 = @intCast((q_lo >> @intCast(bi * 8)) & 0xFF);
+                    const qb1: u8 = @intCast((q_hi >> @intCast(bi * 8)) & 0xFF);
+                    a8_w[phys_r * k_pad + wi * 8 + bi] = @as(f64, @floatFromInt(@as(i8, @bitCast(qb0)))) * sc_i8;
+                    a8_w[phys_r * k_pad + wi * 8 + 4 + bi] = @as(f64, @floatFromInt(@as(i8, @bitCast(qb1)))) * sc_i8;
                 }
             }
         } else {
             const p = sr - rep.c3 - rep.c4;
             for (0..nw2) |wi| {
-                const w = rep.w_i2_i8[wi * rep.c2_p + p];
-                inline for ([_]u5{ 0, 2, 4, 6 }, 0..) |sh, q_idx| {
-                    const q = swPermB32(rep.cb2_i8, rep.cb2_i8, (w >> sh) & 0x03030303);
+                const w = rep.w_i2[wi * rep.c2_p + p];
+                const qs = [4]u32{
+                    i2_quad[w & 0xFF],
+                    i2_quad[(w >> 8) & 0xFF],
+                    i2_quad[(w >> 16) & 0xFF],
+                    i2_quad[w >> 24],
+                };
+                for (0..4) |q_idx| {
                     for (0..4) |bi| {
-                        const qb: u8 = @intCast((q >> @intCast(bi * 8)) & 0xFF);
-                        const qs: i8 = @bitCast(qb);
-                        a8_w[phys_r * k_pad + wi * 16 + q_idx * 4 + bi] = @as(f64, @floatFromInt(qs)) * sc_i8;
+                        const qb: u8 = @intCast((qs[q_idx] >> @intCast(bi * 8)) & 0xFF);
+                        const qs_i8: i8 = @bitCast(qb);
+                        a8_w[phys_r * k_pad + wi * 16 + q_idx * 4 + bi] = @as(f64, @floatFromInt(qs_i8)) * sc_i8;
                     }
                 }
             }

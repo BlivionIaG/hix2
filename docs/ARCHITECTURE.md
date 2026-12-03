@@ -210,7 +210,7 @@ On first load of a `safetensors` checkpoint, `hix2` performs load-time transform
    - `gate_up` (`w13`): output-channel sharded (`N = 2304 / TP`, `K = H = 2304`, `K % 128 == 0`, `col_off = 0`).
    - `down` (`w2`): input-channel sharded (`N = 2304`, `K_local = 1152 / TP` -> `1152` @ TP=1, **`576` @ TP=2**, **`288` @ TP=4**). Since `576` and `288` are **not multiples of `TILE = 128`**, we apply the exact `hi2.slice_stack` rule: `tile_lo = (lo / 128) * 128`, `col_off = tile_lo`, `act_offset = lo - tile_lo`, `k_pad = ceil((act_offset + K_local) / 128) * 128`, zero-padding unused lanes before `FWHT-128`. Buffer SRDs enforce free hardware zero-clamping on unpadded reads.
 4. **Pre-inverted `inv_col_scale` (`1.0 / col_scale`)** stored as `fp16` to eliminate inner-loop divisions.
-5. **Pre-packed `cb3_pack[4]`** (`u32[4]` holding the 4 positive `fp16` magnitudes for `v_perm_b32`) and **A8 prefill `kfirst` / `blane` layout** for `sdot4` prefill GEMM.
+5. **Single-Copy HI2 Storage (`PACK_FLAG_SINGLE_COPY_MOE = 0x8`) & Pre-Packed Metadata:** `.hi2blob` stores only **one** K-first SoA weight copy (`w_i3`, `w_i4`, `w_i2`), plus `cb3_pack[4]` (`u32[4]` positive `fp16` magnitudes for `v_perm_b32`), quantized `cb*_i8` header words, and per-row `row_scale_i8` (`4 B/row`). Legacy dual-copy `.hix2pack` files with `w_i*_i8` slabs are automatically stripped on load (`stripI8FromHi2Blob` / TP slicing) while preserving `row_scale_i8`, reclaiming ~10+ GiB of VRAM unconditionally.
 
 ### 5.3 Offline RDNA2 ISA Kernels (`kernels/hip/*.hip` & `kernels/asm/doorbell_ping.s`)
 - **Zero-LDS Wave32 `1D FWHT-128` (`kernels/hip/fwht128_dpp.hip`):**
@@ -222,7 +222,7 @@ On first load of a `safetensors` checkpoint, `hix2` performs load-time transform
 - **`INT4` / `INT2` Minimal LDS LUT:** Single-barrier 256-entry `lds_lut` loaded directly by the wave into LDS (`ds_read_u32` indexed by packed nibbles/crumbs) for arbitrary QAD-trained `cb4`/`cb2`, keeping VGPR count `<= 64`.
 - **Dual Compute Paths:**
   - **Decode GEMV (`M = 1..32`, `kernels/hip/hi2_gemv_rdna2.hip` & `kernels/hip/decode_megakernel.hip`):** `v_dot2_f32_f16`, software weight prefetch (`prefetch = 2`), `global_load_dwordx4 ... slc glc` (`nt`), Split-K `BN = 128` where needed, zero scratch spill.
-  - **Prefill A8 GEMM (`M > 32`, `kernels/hip/hi2_prefill_a8_rdna2.hip`):** `v_dot4_i32_i8` (`sdot4`, 2x peak throughput), `BM = 32/64, BN = 128/256, BK = 128`, XOR-swizzled LDS double buffer (`ds_write_b128` / `ds_read_b128`), `0 B` scratch.
+  - **Prefill MoE GEMM (`kernels/hip/hi2_prefill_a8_rdna2.hip` & `hix2_batched_hi2_moe`):** Default `--moe-prefill-act int8` runs `hix2_moe_prefill_a8_v8` (`v_dot4_i32_i8`, `BM=32, BN=512, BK=128`, `5,504 B` LDS, `0 B` scratch), unpacking directly from the single `w_i3`/`w_i4`/`w_i2` copy via a 1 KiB shared-memory LUT union (`i3_m8[256]`, `i4_pair[256]`, `i2_quad[256]`) and `v_perm_b32`. Optional `--moe-prefill-act fp16` routes prefill through `hix2_batched_hi2_moe` (`v_dot2_f32_f16`, exact W3.5A16 parity on the exact same weight slab).
   - **Doorbell Bring-up Probe (`kernels/asm/doorbell_ping.s`):** Minimal hand-written `.s` assembly kernel validating raw AQL submission and 64-bit doorbell MMIO latency.
 
 ---
@@ -285,7 +285,7 @@ When `M > 32`, the scheduler pauses/interleaves the persistent decode loop or di
 ### 6.4 Multimodal Vision Pipeline (VCN 3.0 Zero-Copy + Async MEC Queue 1)
 1. **Media Decode (`AMDGPU_HW_IP_VCN_JPEG` -> PRIME `dma-buf` -> KFD):** Baseline JPEG and MJPEG (`data:video/x-motion-jpeg` / `data:video/mjpeg`) frames submit direct-mode register IBs (`DRM_IOCTL_AMDGPU_CS` on `/dev/dri/renderD*`), export the decoded linear NV12/Y8 VRAM surface via `DRM_IOCTL_PRIME_HANDLE_TO_FD`, and zero-copy map it into `/dev/kfd` GPUVM (`AMDKFD_IOC_IMPORT_DMABUF` + `IOC_MAP_MEMORY_TO_GPU`) with zero host pixel copies. Non-JPEG formats (PPM/BMP/PNG) stage via `host_pinned` upload.
 2. **GPU Cell Packing & Pixel Norm:** Wave32 kernels `hix2_vit_nv12_to_cells` (BT.601 full-range YUV->RGB) and `hix2_vit_rgb_to_cells` unpack directly into `[sum(rows*cols), 40, 40, 3]` `-1.0f16`-padded cells before `hix2_vit_gather_patches` normalizes into `PATCH_K=1200` (padded `1216`) FP16 patches (`clip_bf16` or `exact`).
-3. **23-Block ViT on Async Queue 1:** Runs on MEC Queue 1 (independent hardware pipe, concurrent with text decode on Queue 0): 23 blocks (`width=1024`, 16x64 heads, 2D axial RoPE, LayerScale) -> 2x2 merger -> 2-layer projector -> `[sum_cells, 2304]` FP16 embeddings written directly into prefill input buffer at `image_token_id = 200054` positions.
+3. **23-Block ViT on Async Queue 1 (`VIS_OUT_SLOTS = 4`):** Runs on MEC Queue 1 (independent hardware pipe, concurrent with text decode on Queue 0) with 4 concurrent vision output slots (`VIS_OUT_SLOTS=4`) for multi-request multimodal batching: 23 blocks (`width=1024`, 16x64 heads, 2D axial RoPE, LayerScale) -> 2x2 merger -> 2-layer projector -> `[sum_cells, 2304]` FP16 embeddings written directly into prefill input buffer at `image_token_id = 200054` positions.
 
 ### 6.5 DSpark / MTP Speculative Decoding Engine
 1. **Inline Tap Capture:** Target decode megakernel emits the 4 taps (AttnRes partial block at entry of visits `5, 23, 41` + final norm) as bf16 bits (matching DSpark's training precision and avoiding fp16 overflow).
@@ -333,8 +333,9 @@ At startup, `hix2` carves a single monotonic `Arena` per GPU (`~31 GiB` usable, 
 6. **TP Uncached P2P Staging (`device_uncached`):** `2 * W * max_elems` + 4 KiB flag page + `report[2]` host-mapped abort mirror.
 
 ### 8.2 Scheduler Policy
-- **Zero-Overhead 1-Step Overlap + Decode-First Chunked Prefill:** Immediately after flipping `seq_id = t`, the Zig host prepares `StepPacket[t+1]` in parallel with GPU execution ("future tokens" overlap) within `max_batch_tokens = 2048/4096`. Active decode sequences + DSpark verification blocks (`B x 8`) pack first so decode ITL stays flat under concurrent 16k+ prefills.
-- **Per-Request Adaptive DSpark Schedule:** Choose `k_r(batch_size, ema_accept) in {0..7}`, skipping speculative steps automatically on low-acceptance streams or compute-bound high-concurrency steps.
+- **Ragged Prefill+Decode Fusion & Single-Pass Wide Batched Decode (`B=1..64`):** Active decode sequences (`B=1` via persistent megakernel or `B=2..64` in a single wide batched pass) pack with chunked prefill tokens in ragged steps (`hix2_ragged_steps_total`) so active decoders maintain flat ITL under concurrent long prefills. `KvConvPager` tracks dirty slots to skip redundant SWA/ShortConv zeroing on clean slots.
+- **Radix LRU Eviction, Partial-Prefix Resume & KV OOM Preemption/Requeue:** Automatic LRU radix block eviction (`hix2_radix_blocks_evicted_total`) and LRU VRAM snapshot recycling (`max_snapshots`) support partial-prefix resume and multi-turn intermediate checkpoints. Under KV pool oversubscription, the scheduler preempts active slots cleanly (`hix2_requests_preempted_total`), frees their KV blocks immediately, and requeues them for exact recomputation once capacity returns (host-RAM KV offloading is intentionally deferred).
+- **Per-Request Multi-Seq / Multi-Temp DSpark Schedule:** Choose `k_r(batch_size, ema_accept) in {0..7}` per sequence with per-request temperature sampling, skipping speculative steps automatically on low-acceptance streams or compute-bound high-concurrency steps.
 
 ---
 
@@ -363,7 +364,8 @@ Verified live kernel config on `par1-cs25` (`7.1.7-100.p2p_post7.fc43.x86_64`):
 hix2/
 ├── build.zig                  # Zig build graph: host binaries + offline .hsaco + ISA/VGPR audit + eBPF
 ├── build.zig.zon              # .dependencies = .{} (zero third-party Zig dependencies)
-├── Dockerfile                 # Builder + gcr.io/distroless/static-debian12:nonroot runtime (prebuilt/runtime)
+├── Dockerfile                 # rocm/dev-ubuntu-24.04:7.2.4 builder + gcr.io/distroless/static-debian13:nonroot runtime (prebuilt/runtime)
+├── .github/workflows/         # release.yml: automated GHCR container builds & SemVer tag publishing
 ├── README.md
 ├── AGENTS.md                  # Agent & maintainer operational verification checklist
 ├── CONTRIBUTING.md            # PR numerical gates, linkage rules, and ABBA workflow

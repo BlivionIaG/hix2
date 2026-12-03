@@ -8,7 +8,7 @@ Zero-ROCm inference engine for **Inkling-2-Mini** (`inkling2_loop`, Vision + Tex
 
 ### Distroless Container (Zero Host ROCm Dependencies)
 
-Run directly on Linux x86_64 with `/dev/kfd` and `/dev/dri` access (`gcr.io/distroless/static-debian12:nonroot`, `28MB` image):
+Run directly on Linux x86_64 with `/dev/kfd` and `/dev/dri` access (`gcr.io/distroless/static-debian13:nonroot`, `28.9MB` image; builder stage uses `rocm/dev-ubuntu-24.04:7.2.4` at compile time only — zero ROCm runtime libs ship in the final image; tagged `v*` releases auto-publish to `ghcr.io/blivioniag/hix2` via `.github/workflows/release.yml`):
 
 ```bash
 VID_GID=$(getent group video | cut -d: -f3)
@@ -48,9 +48,9 @@ zig build -Doptimize=ReleaseFast \
   -Drocm-path=/opt/rocm/core-7.14 \
   -Dbpf-clang=/usr/bin/clang
 
-# 3. eBPF watchdog + static x86_64-linux-musl binary + distroless image
+# 3. eBPF watchdog + static x86_64-linux-musl (x86_64_v3) binary + distroless image
 zig build ebpf
-zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl
+zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3
 docker build --target prebuilt -t hix2:distroless .
 ```
 
@@ -60,15 +60,24 @@ Static `musl` / distroless builds omit `dlopen("libamdhip64.so")` (`--backend hi
 
 ## 2. Packing & Serving Recipes
 
-### Repack Safetensors to `.hix2pack`
+### Repack Safetensors to `.hix2pack` (Single-Copy HI2 Layout)
 
-Stream-repack a checkpoint once into a `128 B`-aligned `.hix2pack` file (`split_w13`, SoA INT3 planes, pre-inverted `inv_col_scale`):
+Stream-repack a checkpoint once into a `128 B`-aligned single-copy `.hix2pack` file (`split_w13`, `PACK_FLAG_SINGLE_COPY_MOE = 0x8`, single K-first SoA `w_i3`/`w_i4`/`w_i2` planes + `row_scale_i8`, pre-inverted `inv_col_scale`):
 
 ```bash
 ./zig-out/bin/hix2 \
   --pack-model /path/to/Inkling-2-Mini-HI2-3.5bpw \
   --pack-out /tmp/inkling2-mini-hi2v41.hix2pack
 ```
+
+### Single-Copy HI2 Weights & MoE Prefill Activation Mode (`--moe-prefill-act`)
+
+`hix2` always stores **one** quantized HI2 weight copy (`w_i3`, `w_i4`, `w_i2` in K-first SoA layout) on disk and in VRAM, reclaiming ~10+ GiB compared to maintaining a separate byte-lane-shuffled copy for INT8 prefill. Older dual-copy `.hix2pack` files already on disk remain supported: the loader automatically strips legacy `w_i*_i8` slabs on load (and during TP slicing) while preserving `row_scale_i8` (`4 B/row`).
+
+Both prefill activation paths read that same single weight copy — switchable at `--serve` time with `--moe-prefill-act <int8|fp16>` (`HIX2_MOE_PREFILL_ACT`) and zero repacking or VRAM overhead:
+
+- **`int8` (default):** `hix2_moe_prefill_a8_v8` unpacks `w_i3`/`w_i4`/`w_i2` directly through a 1 KiB shared-memory LUT union (`lds_lut`) into INT8 codebook values and runs fast `v_dot4_i32_i8` (`sdot4`) prefill (`rel_l2=0.000e0` bit-exact to CPU-A8 reference; `cos_sim=0.999357` vs FP16 reference). Decode (`B=1` megakernel and `B=2..64` batched decode) always runs exact FP16 `v_dot2_f32_f16` on the same weights.
+- **`fp16`:** Dispatches `hix2_batched_hi2_moe` (W3.5A16 FP16 `v_dot2_f32_f16`) during prefill as well. Eliminates INT8 activation/codebook quantization error during prefill for exact prefill/decode numerical parity at lower prefill throughput and identical VRAM footprint.
 
 ### Serve with Auto-Fitted Model Context (`1,048,576` Max)
 
@@ -136,12 +145,13 @@ docker run --rm -p 8000:8000 \
 | `--gpu-memory-utilization <f>` | `HIX2_GPU_MEMORY_UTILIZATION` | `0.90` | `0.10..0.98` | Fraction of GPU VRAM budget used by auto-sizing |
 | `--kv-cache <mode>` | `HIX2_KV_CACHE` | `int8` | `fp16` \| `int8` | KV cache precision (`int8` = per-32 asymmetric `int8_per32`) |
 | `--dense-mode <mode>` | `HIX2_DENSE_MODE` | `auto` | `auto` \| `fp16` \| `w8a16` | Decode dense projections (`auto` = `fp16` for `.hix2pack`, `w8a16` synthetic) |
+| `--moe-prefill-act <mode>` | `HIX2_MOE_PREFILL_ACT` | `int8` | `int8` \| `fp16` | MoE prefill activation precision on single-copy HI2 weights (`int8` = fast `sdot4`, `fp16` = exact W3.5A16) |
 | `--speculator <mode>` | `HIX2_SPECULATOR` | `auto` | `auto` \| `none` \| `dspark` | Speculative decoder (`auto` enables DSpark if pack carries MTP weights) |
 | `--spec-steps <n>` | `HIX2_SPEC_STEPS` | `3` | `1..7` | Initial adaptive DSpark draft length |
 | `--vcn <mode>` | `HIX2_VCN` | `auto` | `auto` \| `off` | VCN 3.0 hardware JPEG/MJPEG decode -> PRIME `dma-buf` -> KFD import |
 | `--megakernel <toggle>` | `HIX2_MEGAKERNEL` | `on` | `on`/`true`/`1` \| `off`/`false`/`0` | Use persistent 48-visit megakernel for `B=1` greedy decode |
-| `--max-active-seqs <n>` | `HIX2_MAX_ACTIVE_SEQS` | `8` | `1..64` | Max active scheduler request slots (micro-batched in chunks of `<= 8`) |
-| `--max-snapshots <n>` | `HIX2_MAX_SNAPSHOTS` | `16` | `0..128` | Max cached RadixTree prefix snapshot slots (`0` disables snapshots) |
+| `--max-active-seqs <n>` | `HIX2_MAX_ACTIVE_SEQS` | `8` | `1..64` | Max active scheduler request slots (single-pass wide batched decode `B=1..64`) |
+| `--max-snapshots <n>` | `HIX2_MAX_SNAPSHOTS` | `16` | `0..128` | Max cached RadixTree prefix snapshot slots (`0` disables snapshots; automatic LRU eviction/recycling) |
 | `--prefill-chunk <n>` | `HIX2_PREFILL_CHUNK` | `256` serve / `512` bench | `32..2048` | Max tokens processed per chunked prefill pass |
 | `--vision-max-cells <n>` | `HIX2_VISION_MAX_CELLS` | `1024` pack / `128` synth | `16..16384` | Preallocated ViT `40x40` cell capacity per request |
 | `--vision-max-images <n>` | `HIX2_VISION_MAX_IMAGES` | `32` pack / `16` synth | `1..256` | Max image/video frames encoded per multimodal request |
@@ -184,7 +194,7 @@ docker run --rm -p 8000:8000 \
 ### Prometheus Metrics (`GET /metrics`)
 
 - Gauges: `hix2_requests_active`, `hix2_requests_waiting`, `hix2_connections_active`, `hix2_tp_world_size`, `hix2_kv_blocks_free`, `hix2_kv_blocks_total`.
-- Counters: `hix2_requests_completed_total`, `hix2_requests_cancelled_total`, `hix2_http_errors_total{code="400|413|422|500"}`, `hix2_radix_hits_total`, `hix2_prefill_tokens_saved_total`, `hix2_prefill_tokens_computed_total`, `hix2_decode_steps_total`, `hix2_megakernel_steps_total`, `hix2_spec_steps_total`, `hix2_spec_proposed_total`, `hix2_spec_accepted_total`, `hix2_vision_calls_total`, `hix2_vcn_decodes_total`.
+- Counters: `hix2_requests_completed_total`, `hix2_requests_cancelled_total`, `hix2_requests_preempted_total`, `hix2_http_errors_total{code="400|413|422|500"}`, `hix2_radix_hits_total`, `hix2_radix_blocks_evicted_total`, `hix2_prefill_tokens_saved_total`, `hix2_prefill_tokens_computed_total`, `hix2_ragged_steps_total`, `hix2_decode_steps_total`, `hix2_megakernel_steps_total`, `hix2_spec_steps_total`, `hix2_spec_proposed_total`, `hix2_spec_accepted_total`, `hix2_vision_calls_total`, `hix2_vcn_decodes_total`.
 
 ---
 

@@ -35,7 +35,7 @@ zig build test --summary all
 ldd ./zig-out/bin/hix2-smoke   # no libamdhip64 / libhsa-runtime64 / librocblas / librccl
 ```
 
-All host unit tests (`48/48`) and offline ISA audits (`wave=32`, `scratch=0B`, zero `flat_load_` on prefill attention, L3 combine, L3 multi-query decode, P2P collective kernels, `hix2_vit_rgb_to_cells`, and `hix2_vit_nv12_to_cells`) must pass. Static `x86_64-linux-musl` builds (`zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl`) must produce a statically linked `hix2` binary and `hix2:distroless` container (`Dockerfile`) with zero ROCm libraries. Note: `--backend hip` is strictly for profiler (`rocprofv3`/`rocprof`) and debugger (`rocgdb`) compatibility until a native `hix2` profiler/debugger exists, and is disabled in static `musl`/distroless builds.
+All host unit tests (`51/51`) and offline ISA audits (`92` kernels: `wave=32`, `scratch=0B`, zero `flat_load_` on prefill attention, L3 combine, L3 multi-query decode, P2P collective kernels, `hix2_vit_rgb_to_cells`, and `hix2_vit_nv12_to_cells`) must pass. Static `x86_64-linux-musl` builds (`zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3`) must produce a statically linked `hix2` binary and `hix2:distroless` container (`Dockerfile`, `gcr.io/distroless/static-debian13:nonroot`; published to GHCR on `v*` tag releases via `.github/workflows/release.yml`) with zero ROCm libraries. Note: `--backend hip` is strictly for profiler (`rocprofv3`/`rocprof`) and debugger (`rocgdb`) compatibility until a native `hix2` profiler/debugger exists, and is disabled in static `musl`/distroless builds.
 
 ### 2. Token-Exact Deterministic Gate (when numerics are expected unchanged)
 
