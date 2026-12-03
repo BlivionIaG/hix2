@@ -192,7 +192,7 @@ def run_check(args: argparse.Namespace, repo_root: Path) -> int:
         raise SystemExit(f"ROCm dynamic linkage detected in {bin_path}: {ldd_leaks}")
 
     _, p2_contract_out = run_cmd(
-        [str(bin_path), "--backend", "kfd", "--gpu", str(args.gpu), "--iters", "10", "--phase2", "--contract"],
+        [str(bin_path), "--backend", "kfd", "--gpu", str(args.gpu), "--iters", "10", "--test-decode", "--contract"],
         cwd=repo_root,
     )
     parsed = parse_smoke_output(p2_contract_out)
@@ -216,7 +216,7 @@ def run_check(args: argparse.Namespace, repo_root: Path) -> int:
                     str(args.gpu),
                     "--iters",
                     "10",
-                    "--phase3",
+                    "--test-prefill",
                     "--prefill-len",
                     str(plen),
                 ],

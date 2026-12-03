@@ -328,6 +328,19 @@ fn parsePropU32(props: []const u8, key: []const u8) ?u32 {
     return null;
 }
 
+fn parsePropU64(props: []const u8, key: []const u8) ?u64 {
+    var it = std.mem.tokenizeAny(u8, props, "\n");
+    while (it.next()) |line| {
+        var cols = std.mem.tokenizeAny(u8, line, " \t");
+        const k = cols.next() orelse continue;
+        if (std.mem.eql(u8, k, key)) {
+            const v = cols.next() orelse return null;
+            return std.fmt.parseInt(u64, v, 10) catch null;
+        }
+    }
+    return null;
+}
+
 const TopoGpu = struct {
     gpu_id: u32,
     drm_render_minor: u32,
@@ -336,6 +349,7 @@ const TopoGpu = struct {
     cwsr_size: u32,
     ctl_stack_size: u32,
     location_id: u32,
+    vram_bytes: u64 = 0,
 };
 
 fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
@@ -367,6 +381,11 @@ fn discoverRdna2Gpus(out: *[16]TopoGpu) usize {
         const cwsr = parsePropU32(props, "cwsr_size") orelse DEFAULT_CWSR_SIZE;
         const ctl = parsePropU32(props, "ctl_stack_size") orelse DEFAULT_CTL_STACK_SIZE;
         const loc = parsePropU32(props, "location_id") orelse 0;
+        const mb_path = bufPrintZ(&path_buf, "/sys/class/kfd/kfd/topology/nodes/{d}/mem_banks/0/properties", .{node}) catch null;
+        const vram_bytes: u64 = if (mb_path) |mp| blk_v: {
+            const mb_props = readSmallSysfs(mp.ptr, &text_buf) orelse break :blk_v 0;
+            break :blk_v parsePropU64(mb_props, "size_in_bytes") orelse 0;
+        } else 0;
 
         if (count < out.len) {
             out[count] = .{
@@ -377,6 +396,7 @@ fn discoverRdna2Gpus(out: *[16]TopoGpu) usize {
                 .cwsr_size = cwsr,
                 .ctl_stack_size = ctl,
                 .location_id = loc,
+                .vram_bytes = vram_bytes,
             };
             count += 1;
         }
@@ -636,6 +656,7 @@ pub const KfdAql = struct {
                 .simd_count = topo.simd_count,
                 .gfx_target = topo.gfx_target,
                 .location_id = topo.location_id,
+                .vram_bytes = topo.vram_bytes,
             };
         }
         return info;

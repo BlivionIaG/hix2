@@ -58,6 +58,7 @@ pub const GpuInfo = struct {
     simd_count: u32,
     gfx_target: u32,
     location_id: u32 = 0,
+    vram_bytes: u64 = 0,
 };
 
 pub const TopologyInfo = struct {

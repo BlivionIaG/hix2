@@ -369,6 +369,7 @@ hix2/
 ├── CONTRIBUTING.md            # PR numerical gates, linkage rules, and ABBA workflow
 ├── LICENSE                    # Apache-2.0 (+ GPL-2.0-only notice for ebpf/kfd_watch.bpf.c)
 ├── docs/
+│   ├── MANUAL.md              # Operator manual (deployment, CLI/env reference, API/metrics, troubleshooting)
 │   ├── ARCHITECTURE.md        # Architecture reference (this document)
 │   ├── BENCHMARKS.md          # Hardware performance matrices & receipts
 │   └── RDNA2_ISA_QUICKREF.md  # Generated RDNA2 ISA quick reference
@@ -410,10 +411,10 @@ Every `.hsaco` compiled by `build.zig` automatically passes `check_isa.py` (`llv
 |---|---|---|
 | `--serve` | OpenAI + Anthropic `io_uring` HTTP/SSE server (`TP=1,2,4`) | `zero_rocm_maps=true`, VCN 3.0 zero-copy JPEG/MJPEG when available, Prometheus `/metrics` |
 | `--pack-model` / `--test-loader` | Safetensors -> `128B`-aligned `.hix2pack` + BPE tokenizer | SHA-256 checksum match, `split_w13`, `hot_draft=32768`, `io_uring` mmap reload |
-| `--smoke` / `--phase1b` | KFD AQL vs HIP parity, `FWHT-128`, Layer-0 forward pass | `0` differing bytes `kfd` vs `hip`, FP64 parity tolerances, `kfd_evicted_ms_delta=0 ms` |
-| `--phase2 --contract` | 48-visit megakernel `1K..128K`, split-KV needle, `det_repeat` | `M=1` vs `M=2` `0` differing bytes, `128K` needle cosine/L2, `0 ms` eviction |
+| `--smoke` / `--test-layer0` | KFD AQL vs HIP parity, `FWHT-128`, Layer-0 forward pass | `0` differing bytes `kfd` vs `hip`, FP64 parity tolerances, `kfd_evicted_ms_delta=0 ms` |
+| `--test-decode --contract` | 48-visit megakernel `1K..128K`, split-KV needle, `det_repeat` | `M=1` vs `M=2` `0` differing bytes, `128K` needle cosine/L2, `0 ms` eviction |
 | `--concurrency` / `--bench-attn` / `--bench-decode-l3` | `c=1..8` batched decode, isolated `128K` L3 prefill/MQ decode | `0` differing logit bytes vs solo, `L3 MQ` speedup & FP64 parity |
-| `--phase3` / `--vision` | `sdot4` chunked prefill + VCN 3.0 JPEG -> PRIME `dma-buf` -> ViT | Prefill parity, 23-block ViT `p50`, bit-exact `rgb_to_cells`, exact VCN3 `nv12_to_cells` quadrants & `-1.0` OOB pad |
+| `--test-prefill` / `--vision` | `sdot4` chunked prefill + VCN 3.0 JPEG -> PRIME `dma-buf` -> ViT | Prefill parity, 23-block ViT `p50`, bit-exact `rgb_to_cells`, exact VCN3 `nv12_to_cells` quadrants & `-1.0` OOB pad |
 | `--test-spec dspark` / `--test-p2p` / `--test-tp` | Lossless DSpark speculative decode, push-only P2P & `TP=2,4` | `16/16` closed-loop exact tokens, `rank_diff=0`, `aborts=0`, `12/12` TP greedy match |
 | `--bench-sched` / `--test-server` / `--test-ebpf` | Radix prefix tree + VRAM snapshots, `10/10` HTTP/SSE loopback, eBPF watchdog | `kv_leaks=0`, `48/48` TP parity, `vcn_decodes=2`, `cancelled=1`, `0` evictions |
 | `--test-real-inkling2` | Full Inkling-2-Mini HI2 v4.1 real-weight E2E (`TP=1,2,4`) | Step0/8-tok parity, real 23L ViT, lossless DSpark, `P=1280` VRAM snap |

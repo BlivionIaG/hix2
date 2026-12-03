@@ -44,7 +44,7 @@ Additional single-GPU real-weight gates (`--test-real-inkling2`, `gpu=4`):
 
 ## 3. Single-GPU Decode, Batched Concurrency & Infinity Cache L3 Split-KV (`1K–128K`)
 
-### Multi-Context Decode Sweep (`c=1`, Persistent 72-CU Megakernel `0 AQL/tok`, `--phase2 --contract`)
+### Multi-Context Decode Sweep (`c=1`, Persistent 72-CU Megakernel `0 AQL/tok`, `--test-decode --contract`)
 
 | Mode | `ctx=1,024` | `ctx=2,048` | `ctx=16,384` | `ctx=32,768` | **`ctx=131,072` (`128K`)** | `128K` Parity vs `fp16` |
 |---|---|---|---|---|---|---|
@@ -56,12 +56,12 @@ Additional single-GPU real-weight gates (`--test-real-inkling2`, `gpu=4`):
 
 Standalone `128K` split-KV needle (`pos=131,072`, `64 × 2048`, needle @ `65,536`): `fp16` `needle_cos=1.000000`, `int8_per32` `needle_cos=0.999995` (`rel_l2=0.000e0`).
 
-### 48-Visit Chunked Prefill & Isolated L3 Split-KV FlashAttention (`--phase3`, `--bench-attn`)
+### 48-Visit Chunked Prefill & Isolated L3 Split-KV FlashAttention (`--test-prefill`, `--bench-attn`)
 
 - **48-visit prefill (`gpu=4`, `175W`, `fp16`):**
   - `chunk=512`: `L=1,024` `530.02 ms (1,932.0 tok/s)`, `L=16,384` `9,445.51 ms (1,734.6 tok/s)`, `L=131,072` (`128K`) `114,766.70 ms (1,142.1 tok/s)`.
   - `chunk=1024`: `L=1,024` `494.36 ms (2,071.4 tok/s)`, `L=16,384` `8,845.79 ms (1,852.2 tok/s)`, `L=131,072` (`128K`) `109,835.16 ms (1,193.4 tok/s)`.
-  - Latest `--phase3` regression (`gpu=3`, `chunk=512`): `L=1,024` `p50=522.14 ms (1,961.2 tok/s)`, `L=16,384` `p50=9,352.40 ms (1,751.8 tok/s)`.
+  - Latest `--test-prefill` regression (`gpu=3`, `chunk=512`): `L=1,024` `p50=522.14 ms (1,961.2 tok/s)`, `L=16,384` `p50=9,352.40 ms (1,751.8 tok/s)`.
 - **Isolated L3 Split-KV FlashAttention (`M=512`, `S=1 -> best`, all parity `<= 5.0e-4`):**
   - `fp16`: `L=16K` `4.204 ms` (**`24.14 TF`**, `1.09×`), `L=32K` `9.967 ms` (**`20.52 TF`**, `1.11×`), `L=128K` `39.300 ms` (**`20.94 TF`**, `1.16×`).
   - `int8_per32`: `L=16K` `4.744 ms` (**`21.39 TF`**, `1.03×`), `L=128K` `43.219 ms` (**`19.04 TF`**, `1.12×`).

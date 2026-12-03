@@ -1,6 +1,7 @@
 pub const Inkling2Config = struct {
     pub const vocab_size: u32 = 200_058;
     pub const padded_vocab_size: u32 = 201_024;
+    pub const max_position_embeddings: usize = 1_048_576;
     pub const hidden_size: u32 = 2304;
     pub const num_hidden_layers: u32 = 24;
     pub const loop_start: u32 = 6;

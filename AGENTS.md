@@ -46,9 +46,12 @@ ldd ./zig-out/bin/hix2-smoke
 ./zig-out/bin/hix2 --help
 ./zig-out/bin/hix2 --gpu 4 --smoke
 ./zig-out/bin/hix2 --gpu 4 --test-ebpf
+./zig-out/bin/hix2 --gpu 2 --test-decode --contract
+./zig-out/bin/hix2 --gpu 2 --test-prefill
 ./zig-out/bin/hix2 --gpu 2 --vision
 ./zig-out/bin/hix2 --gpu 2 --bench-sched
 ./zig-out/bin/hix2 --gpu 2 --test-server
+./zig-out/bin/hix2 --gpu 2 --max-active-seqs 12 --dense-mode fp16 --prefill-chunk 512 --max-conns 64 --max-body-mb 32 --test-server
 ./zig-out/bin/hix2 --gpu 4 --test-spec dspark
 ./zig-out/bin/hix2 --tp 2 --gpus 4,5 --test-p2p
 ./zig-out/bin/hix2 --tp 4 --gpus 4,5,6,7 --test-p2p

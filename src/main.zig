@@ -444,39 +444,146 @@ fn runHi2GemvCase(
     }
 }
 
+fn parseBoolToggle(s: []const u8) !bool {
+    if (std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "true") or std.mem.eql(u8, s, "1")) return true;
+    if (std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false") or std.mem.eql(u8, s, "0")) return false;
+    return error.InvalidArgs;
+}
+
+const ServingSizingInput = struct {
+    has_pack: bool,
+    pack_payload_bytes: u64 = 0,
+    pack_has_dspark: bool = false,
+    tp_world: u32 = 1,
+    rank0_vram_bytes: u64 = 0,
+    gpu_mem_utilization: f64 = 0.90,
+    kv_mode: kv_conv_pager.KvCacheMode = .int8_per32,
+    speculator_mode: continuous_batch.SpeculatorMode = .auto,
+    max_active_seqs: usize = continuous_batch.DEFAULT_MAX_ACTIVE_SEQS,
+    vision_max_cells: ?usize = null,
+    explicit_max_seq_len: ?usize = null,
+    explicit_kv_blocks: ?usize = null,
+};
+
+const ServingSizingResult = struct {
+    max_seq_len: usize,
+    blocks_per_visit: usize,
+};
+
+fn resolveServingSeqAndKvBlocks(in: ServingSizingInput) ServingSizingResult {
+    const fallback_vram: u64 = 32 * @as(u64, 1024 * 1024 * 1024);
+    const vram_bytes: u64 = if (in.rank0_vram_bytes > 0) in.rank0_vram_bytes else fallback_vram;
+    const util = std.math.clamp(in.gpu_mem_utilization, 0.10, 0.98);
+    const budget_bytes: u64 = @intFromFloat(@as(f64, @floatFromInt(vram_bytes)) * util);
+
+    const w: u64 = @max(@as(u64, 1), in.tp_world);
+    const nkv_local: usize = @max(@as(usize, 1), @as(usize, cfg.num_key_value_heads) / @as(usize, @intCast(w)));
+    const full_blk_bytes_total: u64 = @intCast(8 * kv_conv_pager.bytesPerBlock(in.kv_mode, nkv_local, cfg.head_dim, kv_conv_pager.BLOCK_SIZE));
+
+    if (!in.has_pack) {
+        const seq_len = in.explicit_max_seq_len orelse 4096;
+        const default_blks = @max(@as(usize, 512), (seq_len + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE + 16);
+        return .{
+            .max_seq_len = seq_len,
+            .blocks_per_visit = in.explicit_kv_blocks orelse default_blks,
+        };
+    }
+
+    const pack_per_rank: u64 = (in.pack_payload_bytes + w - 1) / w;
+    const vis_cells: u64 = @intCast(in.vision_max_cells orelse 1024);
+    const swa_blk_bytes = kv_conv_pager.bytesPerBlock(in.kv_mode, nkv_local, cfg.head_dim, kv_conv_pager.BLOCK_SIZE);
+    const swa_per_seq = ((cfg.sliding_window_size + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE) * 40 * swa_blk_bytes;
+    const conv_and_ws_per_seq: usize = 6 * 1024 * 1024;
+    const runtime_headroom: u64 =
+        450 * @as(u64, 1024 * 1024) +
+        vis_cells * 128 * 1024 +
+        @as(u64, @intCast(in.max_active_seqs * (swa_per_seq + conv_and_ws_per_seq)));
+    const static_est = pack_per_rank + runtime_headroom;
+    const avail_kv_bytes: u64 = if (budget_bytes > static_est) budget_bytes - static_est else 256 * @as(u64, 1024 * 1024);
+
+    const use_dspark = in.pack_has_dspark and (in.speculator_mode != .none);
+    // DSpark allocates 1 full layer x max_reqs(2) x 8 heads x 2(KV) x 16 tok x 128 dim x 2B = 65536 B/blk
+    const dspark_blk_bytes: u64 = if (use_dspark) 65536 else 0;
+
+    if (in.explicit_max_seq_len) |exp_seq| {
+        const needed_seq_blks = (exp_seq + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE + 16;
+        if (in.explicit_kv_blocks) |exp_blks| {
+            return .{ .max_seq_len = exp_seq, .blocks_per_visit = exp_blks };
+        }
+        const dspark_reserve: u64 = @as(u64, @intCast(needed_seq_blks)) * dspark_blk_bytes;
+        const kv_pool_avail: u64 = if (avail_kv_bytes > dspark_reserve) avail_kv_bytes - dspark_reserve else 0;
+        const max_fit_blks: usize = @intCast(kv_pool_avail / @max(@as(u64, 1), full_blk_bytes_total));
+        const blocks = @max(needed_seq_blks, @min(max_fit_blks, needed_seq_blks * in.max_active_seqs));
+        return .{ .max_seq_len = exp_seq, .blocks_per_visit = blocks };
+    }
+
+    const per_seq_blk_total: u64 = full_blk_bytes_total + dspark_blk_bytes;
+    const fit_blks_u64: u64 = avail_kv_bytes / @max(@as(u64, 1), per_seq_blk_total);
+    const model_max_blks: u64 = (cfg.max_position_embeddings + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE;
+    const clamped_blks: usize = @intCast(std.math.clamp(fit_blks_u64, 32, model_max_blks + 16));
+    const max_pos_fit: usize = @min(cfg.max_position_embeddings, (clamped_blks -| 16) * kv_conv_pager.BLOCK_SIZE);
+    const aligned_seq_len = @max(@as(usize, 128), (max_pos_fit / kv_conv_pager.BLOCK_SIZE) * kv_conv_pager.BLOCK_SIZE);
+
+    if (in.explicit_kv_blocks) |exp_blks| {
+        return .{ .max_seq_len = aligned_seq_len, .blocks_per_visit = exp_blks };
+    }
+    const dspark_reserve: u64 = @as(u64, @intCast(aligned_seq_len / kv_conv_pager.BLOCK_SIZE + 16)) * dspark_blk_bytes;
+    const kv_pool_avail: u64 = if (avail_kv_bytes > dspark_reserve) avail_kv_bytes - dspark_reserve else 0;
+    const pool_blks: usize = @intCast(@max(@as(u64, clamped_blks), kv_pool_avail / @max(@as(u64, 1), full_blk_bytes_total)));
+    return .{
+        .max_seq_len = aligned_seq_len,
+        .blocks_per_visit = @min(pool_blks, (aligned_seq_len / kv_conv_pager.BLOCK_SIZE + 16) * in.max_active_seqs),
+    };
+}
+
 fn printUsage(out: anytype) !void {
     try out.print(
         \\hix2 — Zero-ROCm Bare-Metal RDNA2 (gfx1030) Inference Engine
         \\
-        \\Serve / Pack:
-        \\  --serve                 Start OpenAI + Anthropic io_uring HTTP/SSE server
-        \\  --host <ip>             Listen IP (default: 0.0.0.0)
-        \\  --port <port>           Listen port (default: 8000)
-        \\  --pack-file <path>      Load 128 B-aligned .hix2pack model file
-        \\  --tokenizer <path>      Load HuggingFace tokenizer.json
-        \\  --draft-vocab <path>    Load DSpark remapped draft vocab (.npy)
-        \\  --tp <1|2|4>            Tensor-parallel world size (default: 1)
-        \\  --gpus <csv>            Comma-separated KFD GPU indices (e.g. 4,5 or 4,5,6,7)
-        \\  --gpu <n>               Single GPU index (default: 0)
-        \\  --max-seq-len <n>       Maximum KV context length (default: 4096)
-        \\  --kv-cache <fp16|int8>            KV cache precision (default: int8)
-        \\  --speculator <auto|none|dspark>   Speculative decoder mode (default: auto)
-        \\  --hsaco-dir <dir>       Override offline .hsaco kernel directory
-        \\  --pack-model <dir>      Repack safetensors directory into .hix2pack
-        \\  --pack-out <path>       Output .hix2pack path (default: /tmp/inkling2-mini-hi2v41.hix2pack)
+        \\Serve / Pack (CLI flags override HIX2_* environment variables):
+        \\  --serve                         Start OpenAI + Anthropic io_uring HTTP/SSE server
+        \\  --host <ip>                     Listen IP (env: HIX2_HOST, default: 0.0.0.0)
+        \\  --port <port>                   Listen port (env: HIX2_PORT, default: 8000)
+        \\  --pack-file <path>              Load 128 B-aligned .hix2pack model file (env: HIX2_PACK_FILE)
+        \\  --tokenizer <path>              Load HuggingFace tokenizer.json (env: HIX2_TOKENIZER)
+        \\  --draft-vocab <path>            Load DSpark remapped draft vocab .npy (env: HIX2_DRAFT_VOCAB)
+        \\  --tp <1|2|4>                    Tensor-parallel world size (env: HIX2_TP, default: 1)
+        \\  --gpus <csv>                    Comma-separated KFD GPU indices (env: HIX2_GPUS)
+        \\  --gpu <n>                       Single GPU index (env: HIX2_GPU, default: 0)
+        \\  --max-seq-len <n>               Max KV context (env: HIX2_MAX_SEQ_LEN; default: model max {d} auto-fit to VRAM)
+        \\  --kv-cache <fp16|int8>          KV cache precision (env: HIX2_KV_CACHE, default: int8)
+        \\  --kv-blocks <n>                 Physical KV blocks per visit (env: HIX2_KV_BLOCKS, default: auto)
+        \\  --gpu-memory-utilization <f>    Fraction of GPU VRAM budget for auto-sizing (env: HIX2_GPU_MEMORY_UTILIZATION, default: 0.90)
+        \\  --dense-mode <auto|fp16|w8a16>  Decode dense projection precision (env: HIX2_DENSE_MODE, default: auto)
+        \\  --speculator <auto|none|dspark> Speculative decoder mode (env: HIX2_SPECULATOR, default: auto)
+        \\  --spec-steps <1..7>             Initial DSpark speculative draft tokens (env: HIX2_SPEC_STEPS, default: 3)
+        \\  --vcn <auto|off>                VCN 3.0 hardware JPEG/MJPEG decode (env: HIX2_VCN, default: auto)
+        \\  --megakernel <on|off>           Persistent 48-visit decode megakernel (env: HIX2_MEGAKERNEL, default: on)
+        \\  --max-active-seqs <1..64>       Max concurrent scheduler slots (env: HIX2_MAX_ACTIVE_SEQS, default: 8)
+        \\  --max-snapshots <0..128>        Radix prefix snapshot cache slots (env: HIX2_MAX_SNAPSHOTS, default: 16)
+        \\  --prefill-chunk <32..2048>      Chunked prefill token budget (env: HIX2_PREFILL_CHUNK, default: 256 serve / 512 bench)
+        \\  --vision-max-cells <16..16384>  ViT cell capacity per request (env: HIX2_VISION_MAX_CELLS)
+        \\  --vision-max-images <1..256>    ViT image/frame capacity per request (env: HIX2_VISION_MAX_IMAGES)
+        \\  --max-conns <1..1024>           Max HTTP concurrent sockets (env: HIX2_MAX_CONNS, default: 32)
+        \\  --max-body-mb <1..512>          Max HTTP request body size in MiB (env: HIX2_MAX_BODY_MB, default: 64)
+        \\  --max-header-kb <4..1024>       Max HTTP header size in KiB (env: HIX2_MAX_HEADER_KB, default: 64)
+        \\  --hsaco-dir <dir>               Override offline .hsaco kernel directory (env: HIX2_HSACO_DIR)
+        \\  --backend <kfd|hip>             HAL backend (env: HIX2_BACKEND, default: kfd; hip native-only for rocprof/rocgdb)
+        \\  --pack-model <dir>              Repack safetensors directory into .hix2pack
+        \\  --pack-out <path>               Output .hix2pack path (default: /tmp/inkling2-mini-hi2v41.hix2pack)
         \\
         \\Diagnostics / Validation:
-        \\  --smoke                 Run Phase 0/1A doorbell + FWHT-128 + HI2 GEMV smoke checks
-        \\  --phase1b | --phase2 | --contract | --concurrency | --phase3
-        \\  --prefill-len <n>       --prefill-chunk <n>   --iters <n>
-        \\  --bench-attn | --bench-decode-l3 | --test-spec [dspark] | --vision | --bench-sched
-        \\  --test-loader --model-dir <dir> | --test-real-inkling2
+        \\  --smoke                         Run KFD doorbell + FWHT-128 + HI2 GEMV smoke checks
+        \\  --test-layer0                   Run single-layer Inkling-2-Mini FP64/PyTorch parity suite
+        \\  --test-decode | --contract      Run 48-visit decode megakernel & determinism contract suite
+        \\  --test-prefill                  Run sdot4 chunked prefill parity & latency suite
+        \\  --concurrency | --bench-attn | --bench-decode-l3 | --vision | --bench-sched
+        \\  --test-spec [dspark] | --test-loader --model-dir <dir> | --test-real-inkling2
         \\  --test-server | --test-p2p | --test-tp | --test-ebpf
-        \\  --ref <path>            Reference binary fixture for parity suites
-        \\  --backend <kfd|hip>     HAL backend (`kfd` default; `hip` native-only for rocprof/rocgdb)
-        \\  -h, --help              Show this help message
+        \\  --prefill-len <n> | --iters <n> | --ref <path>
+        \\  -h, --help                      Show this help message
         \\
-    , .{});
+    , .{cfg.max_position_embeddings});
 }
 
 fn loadDsparkKernels(
@@ -520,18 +627,18 @@ pub fn main(init: std.process.Init) !void {
     var iters: u32 = 200;
     var explicit_smoke = false;
     var ref_path: ?[]const u8 = null;
-    var run_phase1b = false;
-    var run_phase2 = false;
+    var run_test_layer0 = false;
+    var run_test_decode = false;
     var run_contract = false;
     var run_concurrency = false;
     var run_bench_attn = false;
     var run_bench_decode_l3 = false;
-    var run_phase3 = false;
+    var run_test_prefill = false;
     var test_spec: ?continuous_batch.SpeculatorKind = null;
     var run_vision = false;
     var draft_vocab_path: ?[]const u8 = null;
     var prefill_len: usize = 16384;
-    var prefill_chunk: usize = 512;
+    var prefill_chunk_opt: ?usize = null;
     var run_test_loader = false;
     var model_dir_path: ?[]const u8 = null;
     var tokenizer_path: ?[]const u8 = null;
@@ -544,14 +651,143 @@ pub fn main(init: std.process.Init) !void {
     var pack_file_path: ?[]const u8 = null;
     var serve_host: []const u8 = "0.0.0.0";
     var serve_port: u16 = 8000;
-    var max_seq_len: usize = 4096;
+    var max_seq_len_opt: ?usize = null;
+    var kv_blocks_opt: ?usize = null;
+    var gpu_mem_util: f64 = 0.90;
     var kv_cache_mode: kv_conv_pager.KvCacheMode = .int8_per32;
+    var dense_mode: continuous_batch.DenseMode = .auto;
     var speculator_mode: continuous_batch.SpeculatorMode = .auto;
+    var spec_steps: u32 = 3;
+    var vcn_mode: continuous_batch.VcnMode = .auto;
+    var enable_megakernel: bool = true;
+    var max_active_seqs: usize = continuous_batch.DEFAULT_MAX_ACTIVE_SEQS;
+    var max_snapshots: usize = continuous_batch.DEFAULT_MAX_SNAPSHOTS;
+    var vision_max_cells_opt: ?usize = null;
+    var vision_max_images_opt: ?usize = null;
+    var max_conns: usize = io_uring_http.MAX_CONNS;
+    var max_body_mb: usize = io_uring_http.MAX_BODY_BYTES / (1024 * 1024);
+    var max_header_kb: usize = io_uring_http.MAX_HEADER_BYTES / 1024;
     var tp_world: u32 = 1;
     var gpus_csv: ?[]const u8 = null;
     var run_test_p2p = false;
     var run_test_tp = false;
     var run_test_ebpf = false;
+
+    // Populate defaults from HIX2_* environment variables (CLI flags override these).
+    const em = init.environ_map;
+    if (em.get("HIX2_HOST")) |v| if (v.len > 0) {
+        serve_host = v;
+    };
+    if (em.get("HIX2_PORT")) |v| if (v.len > 0) {
+        serve_port = std.fmt.parseInt(u16, v, 10) catch return error.InvalidArgs;
+    };
+    if (em.get("HIX2_PACK_FILE")) |v| if (v.len > 0) {
+        pack_file_path = v;
+    };
+    if (em.get("HIX2_TOKENIZER")) |v| if (v.len > 0) {
+        tokenizer_path = v;
+    };
+    if (em.get("HIX2_DRAFT_VOCAB")) |v| if (v.len > 0) {
+        draft_vocab_path = v;
+    };
+    if (em.get("HIX2_HSACO_DIR")) |v| if (v.len > 0) {
+        hsaco_dir_opt = v;
+    };
+    if (em.get("HIX2_BACKEND")) |v| if (v.len > 0) {
+        if (std.mem.eql(u8, v, "kfd")) {
+            backend_kind = .kfd_aql;
+        } else if (std.mem.eql(u8, v, "hip")) {
+            backend_kind = .hip_thin;
+        } else return error.InvalidArgs;
+    };
+    if (em.get("HIX2_TP")) |v| if (v.len > 0) {
+        tp_world = std.fmt.parseInt(u32, v, 10) catch return error.InvalidArgs;
+    };
+    if (em.get("HIX2_GPU")) |v| if (v.len > 0) {
+        gpu_idx = std.fmt.parseInt(u32, v, 10) catch return error.InvalidArgs;
+    };
+    if (em.get("HIX2_GPUS")) |v| if (v.len > 0) {
+        gpus_csv = v;
+    };
+    if (em.get("HIX2_MAX_SEQ_LEN")) |v| if (v.len > 0) {
+        const parsed = std.fmt.parseInt(usize, v, 10) catch return error.InvalidArgs;
+        if (parsed < 128 or parsed > cfg.max_position_embeddings) return error.InvalidArgs;
+        max_seq_len_opt = parsed;
+    };
+    if (em.get("HIX2_KV_CACHE")) |v| if (v.len > 0) {
+        if (std.mem.eql(u8, v, "fp16")) {
+            kv_cache_mode = .fp16;
+        } else if (std.mem.eql(u8, v, "int8")) {
+            kv_cache_mode = .int8_per32;
+        } else return error.InvalidArgs;
+    };
+    if (em.get("HIX2_KV_BLOCKS")) |v| if (v.len > 0) {
+        const parsed = std.fmt.parseInt(usize, v, 10) catch return error.InvalidArgs;
+        if (parsed < 16) return error.InvalidArgs;
+        kv_blocks_opt = parsed;
+    };
+    if (em.get("HIX2_GPU_MEMORY_UTILIZATION")) |v| if (v.len > 0) {
+        const parsed = std.fmt.parseFloat(f64, v) catch return error.InvalidArgs;
+        if (parsed < 0.10 or parsed > 0.98) return error.InvalidArgs;
+        gpu_mem_util = parsed;
+    };
+    if (em.get("HIX2_DENSE_MODE")) |v| if (v.len > 0) {
+        dense_mode = try continuous_batch.parseDenseMode(v);
+    };
+    if (em.get("HIX2_SPECULATOR")) |v| if (v.len > 0) {
+        speculator_mode = try continuous_batch.parseSpeculatorMode(v);
+    };
+    if (em.get("HIX2_SPEC_STEPS")) |v| if (v.len > 0) {
+        const parsed = std.fmt.parseInt(u32, v, 10) catch return error.InvalidArgs;
+        if (parsed == 0 or parsed > 7) return error.InvalidArgs;
+        spec_steps = parsed;
+    };
+    if (em.get("HIX2_VCN")) |v| if (v.len > 0) {
+        vcn_mode = try continuous_batch.parseVcnMode(v);
+    };
+    if (em.get("HIX2_MEGAKERNEL")) |v| if (v.len > 0) {
+        enable_megakernel = try parseBoolToggle(v);
+    };
+    if (em.get("HIX2_MAX_ACTIVE_SEQS")) |v| if (v.len > 0) {
+        const parsed = std.fmt.parseInt(usize, v, 10) catch return error.InvalidArgs;
+        if (parsed == 0 or parsed > continuous_batch.MAX_ACTIVE_SEQS_LIMIT) return error.InvalidArgs;
+        max_active_seqs = parsed;
+    };
+    if (em.get("HIX2_MAX_SNAPSHOTS")) |v| if (v.len > 0) {
+        const parsed = std.fmt.parseInt(usize, v, 10) catch return error.InvalidArgs;
+        if (parsed > continuous_batch.MAX_SNAPSHOTS_LIMIT) return error.InvalidArgs;
+        max_snapshots = parsed;
+    };
+    if (em.get("HIX2_PREFILL_CHUNK")) |v| if (v.len > 0) {
+        const parsed = std.fmt.parseInt(usize, v, 10) catch return error.InvalidArgs;
+        if (parsed < 32 or parsed > 2048) return error.InvalidArgs;
+        prefill_chunk_opt = parsed;
+    };
+    if (em.get("HIX2_VISION_MAX_CELLS")) |v| if (v.len > 0) {
+        const parsed = std.fmt.parseInt(usize, v, 10) catch return error.InvalidArgs;
+        if (parsed < 16 or parsed > 16384) return error.InvalidArgs;
+        vision_max_cells_opt = parsed;
+    };
+    if (em.get("HIX2_VISION_MAX_IMAGES")) |v| if (v.len > 0) {
+        const parsed = std.fmt.parseInt(usize, v, 10) catch return error.InvalidArgs;
+        if (parsed == 0 or parsed > 256) return error.InvalidArgs;
+        vision_max_images_opt = parsed;
+    };
+    if (em.get("HIX2_MAX_CONNS")) |v| if (v.len > 0) {
+        const parsed = std.fmt.parseInt(usize, v, 10) catch return error.InvalidArgs;
+        if (parsed == 0 or parsed > 1024) return error.InvalidArgs;
+        max_conns = parsed;
+    };
+    if (em.get("HIX2_MAX_BODY_MB")) |v| if (v.len > 0) {
+        const parsed = std.fmt.parseInt(usize, v, 10) catch return error.InvalidArgs;
+        if (parsed == 0 or parsed > 512) return error.InvalidArgs;
+        max_body_mb = parsed;
+    };
+    if (em.get("HIX2_MAX_HEADER_KB")) |v| if (v.len > 0) {
+        const parsed = std.fmt.parseInt(usize, v, 10) catch return error.InvalidArgs;
+        if (parsed < 4 or parsed > 1024) return error.InvalidArgs;
+        max_header_kb = parsed;
+    };
 
     var arg_it = std.process.Args.iterate(init.minimal.args);
     _ = arg_it.next(); // argv[0]
@@ -580,10 +816,10 @@ pub fn main(init: std.process.Init) !void {
             explicit_smoke = true;
         } else if (std.mem.eql(u8, arg, "--ref")) {
             ref_path = arg_it.next() orelse return error.InvalidArgs;
-        } else if (std.mem.eql(u8, arg, "--phase1b")) {
-            run_phase1b = true;
-        } else if (std.mem.eql(u8, arg, "--phase2")) {
-            run_phase2 = true;
+        } else if (std.mem.eql(u8, arg, "--test-layer0")) {
+            run_test_layer0 = true;
+        } else if (std.mem.eql(u8, arg, "--test-decode")) {
+            run_test_decode = true;
         } else if (std.mem.eql(u8, arg, "--contract")) {
             run_contract = true;
         } else if (std.mem.eql(u8, arg, "--concurrency")) {
@@ -592,8 +828,8 @@ pub fn main(init: std.process.Init) !void {
             run_bench_attn = true;
         } else if (std.mem.eql(u8, arg, "--bench-decode-l3")) {
             run_bench_decode_l3 = true;
-        } else if (std.mem.eql(u8, arg, "--phase3")) {
-            run_phase3 = true;
+        } else if (std.mem.eql(u8, arg, "--test-prefill")) {
+            run_test_prefill = true;
         } else if (std.mem.eql(u8, arg, "--test-spec")) {
             var look = arg_it;
             if (look.next()) |peek| {
@@ -616,7 +852,9 @@ pub fn main(init: std.process.Init) !void {
             prefill_len = try std.fmt.parseInt(usize, v, 10);
         } else if (std.mem.eql(u8, arg, "--prefill-chunk")) {
             const v = arg_it.next() orelse return error.InvalidArgs;
-            prefill_chunk = try std.fmt.parseInt(usize, v, 10);
+            const parsed = try std.fmt.parseInt(usize, v, 10);
+            if (parsed < 32 or parsed > 2048) return error.InvalidArgs;
+            prefill_chunk_opt = parsed;
         } else if (std.mem.eql(u8, arg, "--test-loader")) {
             run_test_loader = true;
         } else if (std.mem.eql(u8, arg, "--model-dir")) {
@@ -644,8 +882,19 @@ pub fn main(init: std.process.Init) !void {
             serve_port = try std.fmt.parseInt(u16, pv, 10);
         } else if (std.mem.eql(u8, arg, "--max-seq-len")) {
             const msv = arg_it.next() orelse return error.InvalidArgs;
-            max_seq_len = try std.fmt.parseInt(usize, msv, 10);
-            if (max_seq_len < 128) return error.InvalidArgs;
+            const parsed = try std.fmt.parseInt(usize, msv, 10);
+            if (parsed < 128 or parsed > cfg.max_position_embeddings) return error.InvalidArgs;
+            max_seq_len_opt = parsed;
+        } else if (std.mem.eql(u8, arg, "--kv-blocks")) {
+            const kvbv = arg_it.next() orelse return error.InvalidArgs;
+            const parsed = try std.fmt.parseInt(usize, kvbv, 10);
+            if (parsed < 16) return error.InvalidArgs;
+            kv_blocks_opt = parsed;
+        } else if (std.mem.eql(u8, arg, "--gpu-memory-utilization")) {
+            const gmuv = arg_it.next() orelse return error.InvalidArgs;
+            const parsed = try std.fmt.parseFloat(f64, gmuv);
+            if (parsed < 0.10 or parsed > 0.98) return error.InvalidArgs;
+            gpu_mem_util = parsed;
         } else if (std.mem.eql(u8, arg, "--kv-cache")) {
             const kvv = arg_it.next() orelse return error.InvalidArgs;
             if (std.mem.eql(u8, kvv, "fp16")) {
@@ -655,12 +904,67 @@ pub fn main(init: std.process.Init) !void {
             } else {
                 return error.InvalidArgs;
             }
+        } else if (std.mem.eql(u8, arg, "--dense-mode")) {
+            const dv = arg_it.next() orelse return error.InvalidArgs;
+            dense_mode = continuous_batch.parseDenseMode(dv) catch {
+                try out.print("Error: unknown --dense-mode '{s}' (expected auto, fp16, or w8a16)\n", .{dv});
+                return error.InvalidArgs;
+            };
         } else if (std.mem.eql(u8, arg, "--speculator")) {
             const sv = arg_it.next() orelse return error.InvalidArgs;
             speculator_mode = continuous_batch.parseSpeculatorMode(sv) catch {
                 try out.print("Error: unknown --speculator '{s}' (expected auto, none, or dspark)\n", .{sv});
                 return error.InvalidArgs;
             };
+        } else if (std.mem.eql(u8, arg, "--spec-steps")) {
+            const ssv = arg_it.next() orelse return error.InvalidArgs;
+            const parsed = try std.fmt.parseInt(u32, ssv, 10);
+            if (parsed == 0 or parsed > 7) return error.InvalidArgs;
+            spec_steps = parsed;
+        } else if (std.mem.eql(u8, arg, "--vcn")) {
+            const vv = arg_it.next() orelse return error.InvalidArgs;
+            vcn_mode = continuous_batch.parseVcnMode(vv) catch {
+                try out.print("Error: unknown --vcn '{s}' (expected auto or off)\n", .{vv});
+                return error.InvalidArgs;
+            };
+        } else if (std.mem.eql(u8, arg, "--megakernel")) {
+            const mv = arg_it.next() orelse return error.InvalidArgs;
+            enable_megakernel = try parseBoolToggle(mv);
+        } else if (std.mem.eql(u8, arg, "--max-active-seqs")) {
+            const masv = arg_it.next() orelse return error.InvalidArgs;
+            const parsed = try std.fmt.parseInt(usize, masv, 10);
+            if (parsed == 0 or parsed > continuous_batch.MAX_ACTIVE_SEQS_LIMIT) return error.InvalidArgs;
+            max_active_seqs = parsed;
+        } else if (std.mem.eql(u8, arg, "--max-snapshots")) {
+            const msnv = arg_it.next() orelse return error.InvalidArgs;
+            const parsed = try std.fmt.parseInt(usize, msnv, 10);
+            if (parsed > continuous_batch.MAX_SNAPSHOTS_LIMIT) return error.InvalidArgs;
+            max_snapshots = parsed;
+        } else if (std.mem.eql(u8, arg, "--vision-max-cells")) {
+            const vmcv = arg_it.next() orelse return error.InvalidArgs;
+            const parsed = try std.fmt.parseInt(usize, vmcv, 10);
+            if (parsed < 16 or parsed > 16384) return error.InvalidArgs;
+            vision_max_cells_opt = parsed;
+        } else if (std.mem.eql(u8, arg, "--vision-max-images")) {
+            const vmiv = arg_it.next() orelse return error.InvalidArgs;
+            const parsed = try std.fmt.parseInt(usize, vmiv, 10);
+            if (parsed == 0 or parsed > 256) return error.InvalidArgs;
+            vision_max_images_opt = parsed;
+        } else if (std.mem.eql(u8, arg, "--max-conns")) {
+            const mcv = arg_it.next() orelse return error.InvalidArgs;
+            const parsed = try std.fmt.parseInt(usize, mcv, 10);
+            if (parsed == 0 or parsed > 1024) return error.InvalidArgs;
+            max_conns = parsed;
+        } else if (std.mem.eql(u8, arg, "--max-body-mb")) {
+            const mbv = arg_it.next() orelse return error.InvalidArgs;
+            const parsed = try std.fmt.parseInt(usize, mbv, 10);
+            if (parsed == 0 or parsed > 512) return error.InvalidArgs;
+            max_body_mb = parsed;
+        } else if (std.mem.eql(u8, arg, "--max-header-kb")) {
+            const mhv = arg_it.next() orelse return error.InvalidArgs;
+            const parsed = try std.fmt.parseInt(usize, mhv, 10);
+            if (parsed < 4 or parsed > 1024) return error.InvalidArgs;
+            max_header_kb = parsed;
         } else if (std.mem.eql(u8, arg, "--tp")) {
             const tv = arg_it.next() orelse return error.InvalidArgs;
             tp_world = try std.fmt.parseInt(u32, tv, 10);
@@ -678,7 +982,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const run_smoke = explicit_smoke or (!run_phase1b and !run_phase2 and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_phase3 and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_loader and pack_model_dir == null);
+    const run_smoke = explicit_smoke or (!run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_loader and pack_model_dir == null);
 
     if (pack_model_dir) |pmd| {
         const pout = pack_out_path orelse "/tmp/inkling2-mini-hi2v41.hix2pack";
@@ -687,7 +991,7 @@ pub fn main(init: std.process.Init) !void {
             pmd, pout, hdr.num_entries, hdr.payload_bytes, hdr.meta.flags,
         });
         try out.flush();
-        if (!run_smoke and !run_test_loader and !run_phase1b and !run_phase2 and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_phase3 and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf) {
+        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf) {
             return;
         }
         if (pack_file_path == null) pack_file_path = pout;
@@ -698,7 +1002,7 @@ pub fn main(init: std.process.Init) !void {
         if (tokenizer_path) |tp| {
             try tokenizer.runTokenizerSelfTest(allocator, tp, out);
         }
-        if (!run_smoke and !run_phase1b and !run_phase2 and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_phase3 and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf) {
+        if (!run_smoke and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf) {
             return;
         }
     }
@@ -786,7 +1090,7 @@ pub fn main(init: std.process.Init) !void {
     var fwht_scale_k_opt: ?hal.KernelDesc = null;
     var gemv_k_opt: ?hal.KernelDesc = null;
 
-    const need_p1b_or_later = run_phase1b or run_phase2 or run_phase3 or run_contract or run_concurrency or run_bench_decode_l3 or (test_spec != null) or run_bench_sched or run_test_server or run_serve or run_test_real_inkling2;
+    const need_p1b_or_later = run_test_layer0 or run_test_decode or run_test_prefill or run_contract or run_concurrency or run_bench_decode_l3 or (test_spec != null) or run_bench_sched or run_test_server or run_serve or run_test_real_inkling2;
     if (run_smoke or need_p1b_or_later) {
         const fwht_path = try std.fmt.bufPrint(&path_buf, "{s}/fwht128_dpp.hsaco", .{hsaco_dir});
         const fwht_elf = try std.Io.Dir.cwd().readFileAlloc(io, fwht_path, allocator, .limited(8 * 1024 * 1024));
@@ -948,13 +1252,13 @@ pub fn main(init: std.process.Init) !void {
             .moe_accum = try device.getKernel(moe_mod, "hix2_moe_weighted_accum_f32"),
         };
 
-        if (run_phase1b) {
+        if (run_test_layer0) {
             var layer0_dump_acc = std.ArrayList(u8).empty;
             defer layer0_dump_acc.deinit(allocator);
             try layer0.runPhase1BSuite(allocator, io, device, q, &sig, p1b_k, mem_kind, out, &layer0_dump_acc, ref_path);
         }
 
-        if (run_phase2 or run_contract) {
+        if (run_test_decode or run_contract) {
             const pa_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_paged_attn.hsaco", .{hsaco_dir});
             const pa_elf = try std.Io.Dir.cwd().readFileAlloc(io, pa_path, allocator, .limited(8 * 1024 * 1024));
             defer allocator.free(pa_elf);
@@ -983,7 +1287,7 @@ pub fn main(init: std.process.Init) !void {
                 .moe_accum = p1b_k.moe_accum,
             };
 
-            if (run_phase2) {
+            if (run_test_decode) {
                 var phase2_dump_acc = std.ArrayList(u8).empty;
                 defer phase2_dump_acc.deinit(allocator);
                 try decode.runPhase2Suite(allocator, io, device, q, &sig, p2_k, mem_kind, out, &phase2_dump_acc, ref_path);
@@ -994,10 +1298,10 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        if (run_phase3 or test_spec != null or run_bench_sched or run_test_server or run_serve or run_test_real_inkling2) {
+        if (run_test_prefill or test_spec != null or run_bench_sched or run_test_server or run_serve or run_test_real_inkling2) {
             var p3_k = try prefill.loadPhase3KernelsForDev(allocator, io, device, hsaco_dir, 0, false);
 
-            if (run_phase3) {
+            if (run_test_prefill) {
                 var phase3_dump_acc = std.ArrayList(u8).empty;
                 defer phase3_dump_acc.deinit(allocator);
                 try prefill.runPhase3Suite(
@@ -1012,7 +1316,7 @@ pub fn main(init: std.process.Init) !void {
                     &phase3_dump_acc,
                     ref_path,
                     prefill_len,
-                    prefill_chunk,
+                    prefill_chunk_opt orelse 512,
                 );
             }
 
@@ -1064,9 +1368,46 @@ pub fn main(init: std.process.Init) !void {
                     try runRealInkling2Suite(allocator, io, device, q, &sig, mem_kind, pfp, ref_path, draft_vocab_path, tokenizer_path, p3_k, bk_s, vk_s, dk_s, out);
                 }
                 if (run_test_server or run_serve) {
-                    const blocks_per_visit: usize = @max(512, (max_seq_len + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE + 16);
+                    var pack_payload_bytes: u64 = 0;
+                    var pack_has_dspark = false;
+                    if (pack_file_path) |pfp| {
+                        var stream = try hix2pack.Hix2PackStream.open(allocator, pfp, true, false);
+                        defer stream.deinit();
+                        pack_payload_bytes = stream.header.payload_bytes;
+                        pack_has_dspark = (stream.header.meta.flags & 2) != 0;
+                    }
+                    const sizing = resolveServingSeqAndKvBlocks(.{
+                        .has_pack = (pack_file_path != null),
+                        .pack_payload_bytes = pack_payload_bytes,
+                        .pack_has_dspark = pack_has_dspark,
+                        .tp_world = tp_world,
+                        .rank0_vram_bytes = topo.gpus[0].vram_bytes,
+                        .gpu_mem_utilization = gpu_mem_util,
+                        .kv_mode = kv_cache_mode,
+                        .speculator_mode = speculator_mode,
+                        .max_active_seqs = max_active_seqs,
+                        .vision_max_cells = vision_max_cells_opt,
+                        .explicit_max_seq_len = max_seq_len_opt,
+                        .explicit_kv_blocks = kv_blocks_opt,
+                    });
+                    const serve_chunk = prefill_chunk_opt orelse 256;
+                    const eng_cfg = continuous_batch.EngineConfig{
+                        .kv_mode = kv_cache_mode,
+                        .dense_mode = dense_mode,
+                        .speculator_mode = speculator_mode,
+                        .spec_k_r = spec_steps,
+                        .vcn_mode = vcn_mode,
+                        .enable_megakernel = enable_megakernel,
+                        .max_active_seqs = max_active_seqs,
+                        .max_snapshots = max_snapshots,
+                        .prefill_chunk = serve_chunk,
+                        .vision_max_cells = vision_max_cells_opt,
+                        .vision_max_images = vision_max_images_opt,
+                        .blocks_per_visit = sizing.blocks_per_visit,
+                        .max_seq_len = sizing.max_seq_len,
+                    };
                     var eng = if (tp_world > 1)
-                        try continuous_batch.ContinuousBatchEngine.initTp(
+                        try continuous_batch.ContinuousBatchEngine.initTpWithConfig(
                             allocator,
                             io,
                             device,
@@ -1076,51 +1417,80 @@ pub fn main(init: std.process.Init) !void {
                             mem_kind,
                             pack_file_path,
                             draft_vocab_path,
-                            kv_cache_mode,
+                            eng_cfg,
                             gpu_list.items,
                             p3_k,
                             bk_s,
                             vk_s,
                             if (speculator_mode == .none) null else dk_s,
-                            blocks_per_visit,
-                            max_seq_len,
                         )
                     else if (pack_file_path) |pfp|
-                        try continuous_batch.ContinuousBatchEngine.initFromPack(allocator, io, device, q, mem_kind, pfp, draft_vocab_path, kv_cache_mode, p3_k, bk_s, vk_s, if (speculator_mode == .none) null else dk_s, blocks_per_visit, max_seq_len)
+                        try continuous_batch.ContinuousBatchEngine.initFromPackWithConfig(
+                            allocator,
+                            io,
+                            device,
+                            q,
+                            mem_kind,
+                            pfp,
+                            draft_vocab_path,
+                            eng_cfg,
+                            p3_k,
+                            bk_s,
+                            vk_s,
+                            if (speculator_mode == .none) null else dk_s,
+                        )
                     else
-                        try continuous_batch.ContinuousBatchEngine.init(allocator, device, q, mem_kind, kv_cache_mode, p3_k, bk_s, vk_s);
+                        try continuous_batch.ContinuousBatchEngine.initWithConfig(allocator, device, q, mem_kind, eng_cfg, p3_k, bk_s, vk_s);
                     defer eng.deinit();
-                    if (backend_kind == .kfd_aql and topo.gpus[0].drm_render_minor != 0) {
+                    if (vcn_mode == .auto and backend_kind == .kfd_aql and topo.gpus[0].drm_render_minor != 0) {
                         eng.attachVcn(topo.gpus[0].drm_render_minor) catch |err| {
                             try out.print("[WARN] VCN attach failed on renderD{d}: {s}\n", .{ topo.gpus[0].drm_render_minor, @errorName(err) });
                         };
                     }
-                    if (speculator_mode == .none) eng.enable_dspark = false;
                     if (speculator_mode == .dspark and eng.dm == null) {
                         try out.print("Error: --speculator dspark requested, but no DSpark weights were loaded (requires --pack-file with DSpark weights)\n", .{});
                         return error.InvalidArgs;
                     }
+
+                    const srv_cfg = io_uring_http.ServerConfig{
+                        .max_conns = max_conns,
+                        .max_header_bytes = max_header_kb * 1024,
+                        .max_body_bytes = max_body_mb * 1024 * 1024,
+                    };
 
                     var opt_tok: ?tokenizer.BpeTokenizer = if (tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(allocator, tp) else null;
                     defer if (opt_tok) |*t| t.deinit();
                     const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
 
                     if (run_test_server) {
-                        try io_uring_http.runServerLoopbackSelfTest(allocator, &eng, tok_ptr, out);
+                        try io_uring_http.runServerLoopbackSelfTest(allocator, &eng, tok_ptr, srv_cfg, out);
                     }
                     if (run_serve) {
                         const integ = ebpf_monitor.checkHostIntegrity(null, false);
                         const vm_t = ebpf_monitor.snapshotTelemetry(io, allocator);
                         const active_spec: []const u8 = if (eng.enable_dspark and eng.dm != null) "dspark" else "none";
-                        try out.print("[hix2-serve] tp={d} max_seq_len={d} kv={s} speculator={s} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n", .{
-                            tp_world,
-                            max_seq_len,
-                            @tagName(kv_cache_mode),
-                            active_spec,
-                            integ.memlock_unlimited,
-                            integ.compact_unevictable_allowed,
-                            vm_t.evicted_ms,
-                        });
+                        const active_dense: []const u8 = if (eng.dense_mode == abi.HIX2_DENSE_MODE_FP16) "fp16" else "w8a16";
+                        const vcn_active = if (eng.vcn_ctx) |vc| vc.probe.vcn_jpeg_rings != 0 else false;
+                        try out.print(
+                            "[hix2-serve] tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} max_seqs={d} chunk={d} megakernel={} speculator={s} vcn={} max_conns={d} max_body_mb={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
+                            .{
+                                tp_world,
+                                sizing.max_seq_len,
+                                sizing.blocks_per_visit,
+                                @tagName(kv_cache_mode),
+                                active_dense,
+                                max_active_seqs,
+                                serve_chunk,
+                                enable_megakernel,
+                                active_spec,
+                                vcn_active,
+                                max_conns,
+                                max_body_mb,
+                                integ.memlock_unlimited,
+                                integ.compact_unevictable_allowed,
+                                vm_t.evicted_ms,
+                            },
+                        );
                         if (!integ.memlock_unlimited or integ.compact_unevictable_allowed != 0) {
                             try out.print("[WARN] host KFD memory integrity suboptimal (memlock_unlimited={} compact_unevictable={})\n", .{
                                 integ.memlock_unlimited, integ.compact_unevictable_allowed,
@@ -1133,7 +1503,7 @@ pub fn main(init: std.process.Init) !void {
                         while (it_ip.next()) |seg| : (oct += 1) {
                             if (oct < 4) ip_bytes[oct] = std.fmt.parseInt(u8, seg, 10) catch 0;
                         }
-                        var srv = try io_uring_http.IoUringHttpServer.init(allocator, ip_bytes, serve_port, &eng, tok_ptr);
+                        var srv = try io_uring_http.IoUringHttpServer.initWithConfig(allocator, ip_bytes, serve_port, &eng, tok_ptr, srv_cfg);
                         defer srv.deinit();
                         try out.print("[hix2-serve] OpenAI + Anthropic io_uring HTTP/SSE listening on {s}:{d}\n", .{ serve_host, srv.bound_port });
                         try out.flush();
@@ -2088,6 +2458,51 @@ test "CPU FWHT-128 involution property" {
         e_out += b * b;
     }
     try std.testing.expectApproxEqAbs(e_in, e_out, 0.05);
+}
+
+test "resolveServingSeqAndKvBlocks auto-fits model max to VRAM budget" {
+    const no_pack = resolveServingSeqAndKvBlocks(.{ .has_pack = false });
+    try std.testing.expectEqual(@as(usize, 4096), no_pack.max_seq_len);
+    try std.testing.expectEqual(@as(usize, 512), no_pack.blocks_per_visit);
+
+    const tp2 = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 26_041_279_360,
+        .pack_has_dspark = true,
+        .tp_world = 2,
+        .rank0_vram_bytes = 32_195_477_504,
+    });
+    try std.testing.expectEqual(cfg.max_position_embeddings, tp2.max_seq_len);
+    try std.testing.expect(tp2.blocks_per_visit >= cfg.max_position_embeddings / kv_conv_pager.BLOCK_SIZE);
+
+    const tp1 = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 26_041_279_360,
+        .pack_has_dspark = true,
+        .tp_world = 1,
+        .rank0_vram_bytes = 32_195_477_504,
+    });
+    try std.testing.expect(tp1.max_seq_len >= 65_536 and tp1.max_seq_len < cfg.max_position_embeddings);
+
+    const tp1_solo = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 26_041_279_360,
+        .pack_has_dspark = true,
+        .tp_world = 1,
+        .rank0_vram_bytes = 32_195_477_504,
+        .max_active_seqs = 1,
+        .gpu_mem_utilization = 0.95,
+    });
+    try std.testing.expect(tp1_solo.max_seq_len >= 131_072 and tp1_solo.max_seq_len < cfg.max_position_embeddings);
+
+    const exp = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 26_041_279_360,
+        .explicit_max_seq_len = 65536,
+        .explicit_kv_blocks = 8192,
+    });
+    try std.testing.expectEqual(@as(usize, 65536), exp.max_seq_len);
+    try std.testing.expectEqual(@as(usize, 8192), exp.blocks_per_visit);
 }
 
 test {

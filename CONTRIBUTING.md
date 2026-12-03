@@ -35,11 +35,11 @@ zig build test --summary all
 ldd ./zig-out/bin/hix2-smoke   # no libamdhip64 / libhsa-runtime64 / librocblas / librccl
 ```
 
-All host unit tests (`46/46`) and offline ISA audits (`wave=32`, `scratch=0B`, zero `flat_load_` on prefill attention, L3 combine, L3 multi-query decode, P2P collective kernels, `hix2_vit_rgb_to_cells`, and `hix2_vit_nv12_to_cells`) must pass. Static `x86_64-linux-musl` builds (`zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl`) must produce a statically linked `hix2` binary and `hix2:distroless` container (`Dockerfile`) with zero ROCm libraries. Note: `--backend hip` is strictly for profiler (`rocprofv3`/`rocprof`) and debugger (`rocgdb`) compatibility until a native `hix2` profiler/debugger exists, and is disabled in static `musl`/distroless builds.
+All host unit tests (`48/48`) and offline ISA audits (`wave=32`, `scratch=0B`, zero `flat_load_` on prefill attention, L3 combine, L3 multi-query decode, P2P collective kernels, `hix2_vit_rgb_to_cells`, and `hix2_vit_nv12_to_cells`) must pass. Static `x86_64-linux-musl` builds (`zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl`) must produce a statically linked `hix2` binary and `hix2:distroless` container (`Dockerfile`) with zero ROCm libraries. Note: `--backend hip` is strictly for profiler (`rocprofv3`/`rocprof`) and debugger (`rocgdb`) compatibility until a native `hix2` profiler/debugger exists, and is disabled in static `musl`/distroless builds.
 
 ### 2. Token-Exact Deterministic Gate (when numerics are expected unchanged)
 
-1. `./zig-out/bin/hix2 --backend kfd --gpu <N> --phase2 --contract` must pass with **0 differing bytes** on:
+1. `./zig-out/bin/hix2 --backend kfd --gpu <N> --test-decode --contract` must pass with **0 differing bytes** on:
    - `paged_split_kv batch_invariance` (`M=1` vs `M=2` at `pos=1200`)
    - `contract_det_repeat` (two independent persistent megakernel runs × 4 greedy steps at `ctx = 131,072` across `fp16`, `w8a16_fp16kv`, `int8_per32`, `w8a16_i8kv`)
    - `KfdAql` vs `HipThin` cross-backend parity (`0 differing bytes`)
@@ -49,7 +49,7 @@ All host unit tests (`46/46`) and offline ISA audits (`wave=32`, `scratch=0B`, z
 
 1. **Noise-relative (`topk_kl`):** Measure log-prob KL divergence of `head` vs `base` and keep it within the `base`-vs-`base` bootstrap noise floor.
 2. **Fixed bounds & Long-Context Needle:**
-   - **Kernel / 48-visit parity (`--phase2 --contract`):** `long_ctx_128k_needle` (`pos=131,072`, `needle_cos >= 0.99`, `rel_l2 <= 5.0e-3` `fp16` / `1.5e-2` `int8_per32`); `contract_48v_parity` (`ctx=131,072`, exact greedy match + `cos_sim >= 0.9985`); `megakernel_48v` (`ctx=2048`, exact greedy match + `cos_sim >= 0.998`).
+   - **Kernel / 48-visit parity (`--test-decode --contract`):** `long_ctx_128k_needle` (`pos=131,072`, `needle_cos >= 0.99`, `rel_l2 <= 5.0e-3` `fp16` / `1.5e-2` `int8_per32`); `contract_48v_parity` (`ctx=131,072`, exact greedy match + `cos_sim >= 0.9985`); `megakernel_48v` (`ctx=2048`, exact greedy match + `cos_sim >= 0.998`).
    - **Full-model serving gate (Inkling-2-Mini real weights):** perplexity rise `<= 2%`, teacher-forced NLL `mean |dlogp| <= 0.1027`, Needle-In-A-Haystack `FOUND` at `32K, 64K, 128K` and `162K` (TP=1) / `1M` (TP=2,4).
 
 ### 4. Speed Receipt Matrix & ABBA Rule

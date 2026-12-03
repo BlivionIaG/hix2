@@ -15,6 +15,23 @@ pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 pub const MAX_RX_BYTES: usize = MAX_HEADER_BYTES + MAX_BODY_BYTES;
 
+pub const ServerConfig = struct {
+    max_conns: usize = MAX_CONNS,
+    max_header_bytes: usize = MAX_HEADER_BYTES,
+    max_body_bytes: usize = MAX_BODY_BYTES,
+
+    pub fn validate(self: ServerConfig) !ServerConfig {
+        if (self.max_conns == 0 or self.max_conns > 1024) return error.InvalidArgs;
+        if (self.max_header_bytes < 4096 or self.max_header_bytes > 1024 * 1024) return error.InvalidArgs;
+        if (self.max_body_bytes < 1024 * 1024 or self.max_body_bytes > 512 * 1024 * 1024) return error.InvalidArgs;
+        return self;
+    }
+
+    pub fn maxRxBytes(self: ServerConfig) usize {
+        return self.max_header_bytes + self.max_body_bytes;
+    }
+};
+
 const SOCK_TAG_ACCEPT: u64 = 1;
 const SOCK_TAG_TIMEOUT: u64 = 2;
 const SOCK_TAG_CANCEL_IGNORE: u64 = 3;
@@ -67,11 +84,15 @@ pub const HttpParseResult = struct {
 };
 
 pub fn parseHttpRequest(buf: []const u8) !HttpParseResult {
+    return parseHttpRequestWithLimits(buf, MAX_HEADER_BYTES, MAX_BODY_BYTES);
+}
+
+pub fn parseHttpRequestWithLimits(buf: []const u8, max_header_bytes: usize, max_body_bytes: usize) !HttpParseResult {
     const hdr_end = std.mem.indexOf(u8, buf, "\r\n\r\n") orelse {
-        if (buf.len > MAX_HEADER_BYTES) return error.HeadersTooLarge;
+        if (buf.len > max_header_bytes) return error.HeadersTooLarge;
         return .{ .complete = false };
     };
-    if (hdr_end > MAX_HEADER_BYTES) return error.HeadersTooLarge;
+    if (hdr_end > max_header_bytes) return error.HeadersTooLarge;
 
     const hdr = buf[0..hdr_end];
     const first_eol = std.mem.indexOf(u8, hdr, "\r\n") orelse hdr.len;
@@ -92,7 +113,7 @@ pub fn parseHttpRequest(buf: []const u8) !HttpParseResult {
         if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
             const val = std.mem.trim(u8, line["content-length:".len..], " \t");
             const parsed_cl = std.fmt.parseInt(usize, val, 10) catch return error.MalformedHttp;
-            if (parsed_cl > MAX_BODY_BYTES) return error.PayloadTooLarge;
+            if (parsed_cl > max_body_bytes) return error.PayloadTooLarge;
             content_len = parsed_cl;
         } else if (std.ascii.startsWithIgnoreCase(line, "connection:")) {
             const val = std.mem.trim(u8, line["connection:".len..], " \t");
@@ -159,7 +180,9 @@ pub const IoUringHttpServer = struct {
     listen_fd: linux.fd_t,
     bound_port: u16,
     ring: linux.IoUring,
-    conns: [MAX_CONNS]ConnState = @splat(.{}),
+    conns: []ConnState,
+    max_header_bytes: usize = MAX_HEADER_BYTES,
+    max_body_bytes: usize = MAX_BODY_BYTES,
     engine: *sched.ContinuousBatchEngine,
     tok: ?*const tok_mod.BpeTokenizer,
     accept_armed: bool = false,
@@ -177,6 +200,22 @@ pub const IoUringHttpServer = struct {
         engine: *sched.ContinuousBatchEngine,
         tok: ?*const tok_mod.BpeTokenizer,
     ) !IoUringHttpServer {
+        return initWithConfig(allocator, bind_ip, port, engine, tok, .{});
+    }
+
+    pub fn initWithConfig(
+        allocator: std.mem.Allocator,
+        bind_ip: [4]u8,
+        port: u16,
+        engine: *sched.ContinuousBatchEngine,
+        tok: ?*const tok_mod.BpeTokenizer,
+        srv_cfg_in: ServerConfig,
+    ) !IoUringHttpServer {
+        const sc = try srv_cfg_in.validate();
+        const conns = try allocator.alloc(ConnState, sc.max_conns);
+        errdefer allocator.free(conns);
+        @memset(conns, ConnState{});
+
         const sa_pipe = linux.Sigaction{
             .handler = .{ .handler = linux.SIG.IGN },
             .mask = linux.sigemptyset(),
@@ -200,7 +239,8 @@ pub const IoUringHttpServer = struct {
         const b_rc = linux.bind(lfd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in));
         if (linux.errno(b_rc) != .SUCCESS) return error.BindFailed;
 
-        const l_rc = linux.listen(lfd, 64);
+        const backlog: u32 = @intCast(@max(@as(usize, 64), sc.max_conns * 2));
+        const l_rc = linux.listen(lfd, backlog);
         if (linux.errno(l_rc) != .SUCCESS) return error.ListenFailed;
 
         var bound_sa = std.mem.zeroes(linux.sockaddr.in);
@@ -209,20 +249,25 @@ pub const IoUringHttpServer = struct {
         if (linux.errno(g_rc) != .SUCCESS) return error.GetsocknameFailed;
         const actual_port = std.mem.bigToNative(u16, bound_sa.port);
 
-        const ring = try linux.IoUring.init(256, 0);
+        const raw_entries = @min(@as(usize, 4096), @max(@as(usize, 256), sc.max_conns * 4));
+        const ring_entries: u16 = @intCast(try std.math.ceilPowerOfTwo(usize, raw_entries));
+        const ring = try linux.IoUring.init(ring_entries, 0);
 
         return .{
             .allocator = allocator,
             .listen_fd = lfd,
             .bound_port = actual_port,
             .ring = ring,
+            .conns = conns,
+            .max_header_bytes = sc.max_header_bytes,
+            .max_body_bytes = sc.max_body_bytes,
             .engine = engine,
             .tok = tok,
         };
     }
 
     pub fn deinit(self: *IoUringHttpServer) void {
-        for (0..MAX_CONNS) |ci| {
+        for (0..self.conns.len) |ci| {
             self.beginCloseConn(ci);
         }
         _ = self.ring.submit() catch {};
@@ -247,9 +292,10 @@ pub const IoUringHttpServer = struct {
                 self.handleClosingCqe(cqe.user_data);
             }
         }
-        for (0..MAX_CONNS) |ci| {
+        for (0..self.conns.len) |ci| {
             self.forceFreeConn(ci);
         }
+        self.allocator.free(self.conns);
         self.ring.deinit();
         _ = linux.close(self.listen_fd);
     }
@@ -307,7 +353,7 @@ pub const IoUringHttpServer = struct {
         const op: u8 = @intCast((tag >> 48) & 0xFF);
         const gen: u32 = @intCast((tag >> 16) & 0xFFFF_FFFF);
         const idx: usize = @intCast(tag & 0xFFFF);
-        if (idx >= MAX_CONNS) return;
+        if (idx >= self.conns.len) return;
         var c = &self.conns[idx];
         if (!c.in_use or c.gen != gen) return;
         switch (op) {
@@ -321,14 +367,15 @@ pub const IoUringHttpServer = struct {
 
     fn ensureRxCapacity(self: *IoUringHttpServer, c: *ConnState) !void {
         std.debug.assert(!c.recv_armed);
+        const max_rx = self.max_header_bytes + self.max_body_bytes;
         const desired = @max(c.rx_expected_total, c.rx_len + RX_GROW_STEP);
         if (desired <= c.rx_buf.len) return;
-        if (c.rx_len >= MAX_RX_BYTES) return error.PayloadTooLarge;
-        const capped_desired = @min(desired, MAX_RX_BYTES);
+        if (c.rx_len >= max_rx) return error.PayloadTooLarge;
+        const capped_desired = @min(desired, max_rx);
         var new_cap = @max(c.rx_buf.len, RX_INIT_CAP);
         while (new_cap < capped_desired) {
             const doubled = new_cap * 2;
-            new_cap = if (doubled > MAX_RX_BYTES) MAX_RX_BYTES else doubled;
+            new_cap = if (doubled > max_rx) max_rx else doubled;
         }
         if (new_cap > c.rx_buf.len) {
             c.rx_buf = try self.allocator.realloc(c.rx_buf, new_cap);
@@ -766,7 +813,7 @@ pub const IoUringHttpServer = struct {
                     const op: u8 = @intCast((tag >> 48) & 0xFF);
                     const gen: u32 = @intCast((tag >> 16) & 0xFFFF_FFFF);
                     const ci: usize = @intCast(tag & 0xFFFF);
-                    if (ci >= MAX_CONNS) continue;
+                    if (ci >= self.conns.len) continue;
                     var c = &self.conns[ci];
                     if (!c.in_use or c.gen != gen) continue;
 
@@ -784,15 +831,15 @@ pub const IoUringHttpServer = struct {
                             c.rx_len += @intCast(cqe.res);
 
                             while (c.in_use and !c.closing and c.rx_len > 0) {
-                                const pr = parseHttpRequest(c.rx_buf[0..c.rx_len]) catch |err| {
+                                const pr = parseHttpRequestWithLimits(c.rx_buf[0..c.rx_len], self.max_header_bytes, self.max_body_bytes) catch |err| {
                                     switch (err) {
                                         error.PayloadTooLarge => {
                                             self.http_err_413 += 1;
-                                            self.sendErrorResponse(ci, "413 Content Too Large", "payload_too_large", "request body exceeds 64 MiB limit");
+                                            self.sendErrorResponse(ci, "413 Content Too Large", "payload_too_large", "request body exceeds configured limit");
                                         },
                                         error.HeadersTooLarge => {
                                             self.http_err_400 += 1;
-                                            self.sendErrorResponse(ci, "400 Bad Request", "invalid_request_error", "HTTP headers exceed 64 KiB limit");
+                                            self.sendErrorResponse(ci, "400 Bad Request", "invalid_request_error", "HTTP headers exceed configured limit");
                                         },
                                         error.MalformedHttp => {
                                             self.http_err_400 += 1;
@@ -881,6 +928,7 @@ const ClientTestCtx = struct {
     port: u16,
     stop_flag: *std.atomic.Value(bool),
     has_vcn: bool = false,
+    max_body_bytes: usize = MAX_BODY_BYTES,
     err_flag: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     passed_checks: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 };
@@ -1078,7 +1126,11 @@ fn clientTestThreadFn(ctx: *ClientTestCtx) void {
     _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
 
     // 8. Oversized Content-Length -> HTTP 413
-    const too_big = "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\n{}";
+    const too_big = std.fmt.allocPrint(alloc, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{{}}", .{ctx.max_body_bytes + 1024}) catch {
+        ctx.err_flag.store(14, .release);
+        return;
+    };
+    defer alloc.free(too_big);
     const r8 = tcpExchange(alloc, ctx.port, too_big, "HTTP/1.1 413 Content Too Large") catch {
         ctx.err_flag.store(14, .release);
         return;
@@ -1134,10 +1186,11 @@ pub fn runServerLoopbackSelfTest(
     allocator: std.mem.Allocator,
     engine: *sched.ContinuousBatchEngine,
     tok: ?*const tok_mod.BpeTokenizer,
+    srv_cfg: ServerConfig,
     out: anytype,
 ) !void {
     const free_before = engine.m.pager.freeBlocksRemaining(5);
-    var srv = try IoUringHttpServer.init(allocator, .{ 127, 0, 0, 1 }, 0, engine, tok);
+    var srv = try IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, engine, tok, srv_cfg);
     defer srv.deinit();
 
     var stop_flag = std.atomic.Value(bool).init(false);
@@ -1146,6 +1199,7 @@ pub fn runServerLoopbackSelfTest(
         .port = srv.bound_port,
         .stop_flag = &stop_flag,
         .has_vcn = has_vcn,
+        .max_body_bytes = srv.max_body_bytes,
     };
     const thr = try std.Thread.spawn(.{}, clientTestThreadFn, .{&ctx});
     try srv.run(&stop_flag);
@@ -1195,4 +1249,10 @@ test "HTTP/1.1 parser handles partial, complete, and hardened error Content-Leng
 
     const huge_hdr: [MAX_HEADER_BYTES + 1]u8 = @splat('A');
     try std.testing.expectError(error.HeadersTooLarge, parseHttpRequest(&huge_hdr));
+
+    try std.testing.expectError(error.HeadersTooLarge, parseHttpRequestWithLimits("GET /health HTTP/1.1\r\nX-Pad: 12345\r\n\r\n", 16, 1024));
+    try std.testing.expectError(error.PayloadTooLarge, parseHttpRequestWithLimits("POST /v1/completions HTTP/1.1\r\nContent-Length: 2048\r\n\r\n{}", 4096, 1024));
+    const sc = try (ServerConfig{ .max_conns = 64, .max_header_bytes = 8192, .max_body_bytes = 4 * 1024 * 1024 }).validate();
+    try std.testing.expectEqual(@as(usize, 8192 + 4 * 1024 * 1024), sc.maxRxBytes());
+    try std.testing.expectError(error.InvalidArgs, (ServerConfig{ .max_conns = 0 }).validate());
 }

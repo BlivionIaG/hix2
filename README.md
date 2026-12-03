@@ -71,12 +71,12 @@ docker build --target prebuilt -t hix2:distroless .
   --pack-model /path/to/Inkling-2-Mini-HI2-3.5bpw \
   --pack-out /tmp/inkling2-mini-hi2v41.hix2pack
 
-# Serve on TP=1 or TP=2/4
+# Serve on TP=1 or TP=2/4 (--max-seq-len defaults to model max 1,048,576 auto-clamped to VRAM)
 ./zig-out/bin/hix2 \
   --serve --pack-file /tmp/inkling2-mini-hi2v41.hix2pack \
   --tokenizer /path/to/Inkling-2-Mini-HI2-3.5bpw/tokenizer.json \
   --draft-vocab /path/to/inkling2-mini-draft-vocab-32768.npy \
-  --tp 1 --gpu 0 --max-seq-len 32768 --kv-cache int8 --speculator auto \
+  --tp 1 --gpu 0 --kv-cache int8 --speculator auto \
   --host 0.0.0.0 --port 8000
 ```
 
@@ -88,7 +88,9 @@ curl -s http://localhost:8000/v1/chat/completions \
   -d '{"model":"inkling-2-mini","max_tokens":64,"messages":[{"role":"user","content":"Hello hix2"}]}'
 ```
 
-See `./zig-out/bin/hix2 --help` for full serving, diagnostics, and hardware test options.
+## Configuration
+
+Every serving, scheduler, memory, media, and HTTP limit can be configured via CLI flags or `HIX2_*` environment variables (**CLI flags override `HIX2_*`**). With `--pack-file`, `--max-seq-len` defaults to the model's `1,048,576` context automatically clamped to available GPU VRAM via `--gpu-memory-utilization`. See **[docs/MANUAL.md](docs/MANUAL.md)** for all flags, environment variables, API endpoints, Prometheus metrics, and deployment recipes.
 
 ## Measured Performance (Radeon PRO V620, `gfx1030`)
 
@@ -109,6 +111,7 @@ Full hardware receipts, ABBA measurements, and per-kernel ISA tables are in [doc
 
 ## Documentation
 
+- [docs/MANUAL.md](docs/MANUAL.md) — Operator manual: deployment, CLI flags, `HIX2_*` env vars, API/media reference, diagnostics, and troubleshooting
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Hardware utilization, HAL & `/dev/kfd` design, HI2 v4.1 ISA layout, 48-visit megakernel, P2P TP, and server internals
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Complete verified performance matrices and parity receipts
 - [docs/RDNA2_ISA_QUICKREF.md](docs/RDNA2_ISA_QUICKREF.md) — Official RDNA2 (`gfx1030`) ISA quick reference (`specs/README.md`)

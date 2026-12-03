@@ -17,8 +17,22 @@ const RadixMod = @import("../mem/radix_tree.zig");
 const HazardsMod = @import("../mem/hazards.zig");
 const p2p_tp = @import("p2p_tp.zig");
 
-pub const MAX_ACTIVE_SEQS: usize = 8;
-pub const MAX_SNAPSHOTS: usize = 16;
+pub const DEFAULT_MAX_ACTIVE_SEQS: usize = 8;
+pub const MAX_ACTIVE_SEQS: usize = DEFAULT_MAX_ACTIVE_SEQS;
+pub const MAX_ACTIVE_SEQS_LIMIT: usize = 64;
+pub const DEFAULT_MAX_SNAPSHOTS: usize = 16;
+pub const MAX_SNAPSHOTS_LIMIT: usize = 128;
+
+pub const DenseMode = enum {
+    auto,
+    fp16,
+    w8a16,
+};
+
+pub const VcnMode = enum {
+    auto,
+    off,
+};
 
 pub const SpeculatorKind = enum {
     dspark,
@@ -28,6 +42,22 @@ pub const SpeculatorMode = enum {
     auto,
     none,
     dspark,
+};
+
+pub const EngineConfig = struct {
+    kv_mode: PagerMod.KvCacheMode = .int8_per32,
+    dense_mode: DenseMode = .auto,
+    speculator_mode: SpeculatorMode = .auto,
+    spec_k_r: u32 = 3,
+    vcn_mode: VcnMode = .auto,
+    enable_megakernel: bool = true,
+    max_active_seqs: usize = DEFAULT_MAX_ACTIVE_SEQS,
+    max_snapshots: usize = DEFAULT_MAX_SNAPSHOTS,
+    prefill_chunk: usize = 256,
+    vision_max_cells: ?usize = null,
+    vision_max_images: ?usize = null,
+    blocks_per_visit: usize = 512,
+    max_seq_len: usize = 4096,
 };
 
 pub fn parseSpeculatorMode(s: []const u8) !SpeculatorMode {
@@ -40,6 +70,43 @@ pub fn parseSpeculatorMode(s: []const u8) !SpeculatorMode {
 pub fn parseSpeculatorKind(s: []const u8) !SpeculatorKind {
     if (std.mem.eql(u8, s, "dspark")) return .dspark;
     return error.InvalidArgs;
+}
+
+pub fn parseDenseMode(s: []const u8) !DenseMode {
+    if (std.mem.eql(u8, s, "auto")) return .auto;
+    if (std.mem.eql(u8, s, "fp16")) return .fp16;
+    if (std.mem.eql(u8, s, "w8a16")) return .w8a16;
+    return error.InvalidArgs;
+}
+
+pub fn parseVcnMode(s: []const u8) !VcnMode {
+    if (std.mem.eql(u8, s, "auto")) return .auto;
+    if (std.mem.eql(u8, s, "off")) return .off;
+    return error.InvalidArgs;
+}
+
+pub fn resolveDenseMode(mode: DenseMode, is_real_weights: bool) u32 {
+    return switch (mode) {
+        .auto => if (is_real_weights) abi.HIX2_DENSE_MODE_FP16 else abi.HIX2_DENSE_MODE_W8A16,
+        .fp16 => abi.HIX2_DENSE_MODE_FP16,
+        .w8a16 => abi.HIX2_DENSE_MODE_W8A16,
+    };
+}
+
+pub fn validateEngineConfig(c: EngineConfig) !EngineConfig {
+    if (c.max_active_seqs == 0 or c.max_active_seqs > MAX_ACTIVE_SEQS_LIMIT) return error.InvalidArgs;
+    if (c.max_snapshots > MAX_SNAPSHOTS_LIMIT) return error.InvalidArgs;
+    if (c.prefill_chunk < 32 or c.prefill_chunk > 2048) return error.InvalidArgs;
+    if (c.spec_k_r == 0 or c.spec_k_r > 7) return error.InvalidArgs;
+    if (c.max_seq_len < 128 or c.max_seq_len > cfg.max_position_embeddings) return error.InvalidArgs;
+    if (c.blocks_per_visit < 16) return error.InvalidArgs;
+    if (c.vision_max_cells) |vc| {
+        if (vc < 16 or vc > 16384) return error.InvalidArgs;
+    }
+    if (c.vision_max_images) |vi| {
+        if (vi == 0 or vi > 256) return error.InvalidArgs;
+    }
+    return c;
 }
 
 pub const TpRuntime = struct {
@@ -138,11 +205,11 @@ pub const ContinuousBatchEngine = struct {
 
     radix: RadixMod.RadixTree,
     hazards: HazardsMod.HazardTracker,
-    snaps: [MAX_SNAPSHOTS]SnapSlot = @splat(.{}),
-    vram_snaps: [MAX_SNAPSHOTS]VramSnapSlot = @splat(.{}),
+    snaps: []SnapSlot,
+    vram_snaps: []VramSnapSlot,
     spec_snaps: [abi.HIX2_TP_MAX_WORLD]?prefill.VramSeqSnapshot = @splat(null),
     vis_owner_slot: ?usize = null,
-    slots: [MAX_ACTIVE_SEQS]ActiveRequest = @splat(.{}),
+    slots: []ActiveRequest,
     waiting: std.ArrayList(PendingQueueItem),
     deltas: std.ArrayList(TokenDelta),
 
@@ -166,6 +233,24 @@ pub const ContinuousBatchEngine = struct {
     prng_state: u64 = 0x9E37_79B9_7F4A_7C15,
     tp: ?TpRuntime = null,
 
+    fn allocEngineSlices(allocator: std.mem.Allocator, max_active_seqs: usize, max_snapshots: usize) !struct {
+        slots: []ActiveRequest,
+        snaps: []SnapSlot,
+        vram_snaps: []VramSnapSlot,
+    } {
+        const slots = try allocator.alloc(ActiveRequest, max_active_seqs);
+        errdefer allocator.free(slots);
+        @memset(slots, ActiveRequest{});
+
+        const snaps = try allocator.alloc(SnapSlot, max_snapshots);
+        errdefer allocator.free(snaps);
+        @memset(snaps, SnapSlot{});
+
+        const vram_snaps = try allocator.alloc(VramSnapSlot, max_snapshots);
+        @memset(vram_snaps, VramSnapSlot{});
+        return .{ .slots = slots, .snaps = snaps, .vram_snaps = vram_snaps };
+    }
+
     pub fn init(
         allocator: std.mem.Allocator,
         device: hal.DeviceHAL,
@@ -176,13 +261,37 @@ pub const ContinuousBatchEngine = struct {
         bk: batched_decode.BatchedDecodeKernels,
         vk_opt: ?vision.VisionKernels,
     ) !ContinuousBatchEngine {
+        return initWithConfig(allocator, device, q, mem_kind, .{
+            .kv_mode = kv_mode,
+            .prefill_chunk = 512,
+        }, p3_k, bk, vk_opt);
+    }
+
+    pub fn initWithConfig(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        mem_kind: hal.MemKind,
+        eng_cfg_in: EngineConfig,
+        p3_k: prefill.Phase3Kernels,
+        bk: batched_decode.BatchedDecodeKernels,
+        vk_opt: ?vision.VisionKernels,
+    ) !ContinuousBatchEngine {
+        const ec = try validateEngineConfig(eng_cfg_in);
+        const sl = try allocEngineSlices(allocator, ec.max_active_seqs, ec.max_snapshots);
+        errdefer {
+            allocator.free(sl.vram_snaps);
+            allocator.free(sl.snaps);
+            allocator.free(sl.slots);
+        }
+
         const sig = try device.allocSignal(0);
         errdefer device.freeSignal(0, sig);
 
-        var m = try decode.MegaModel.initMultiSeq(allocator, device, mem_kind, kv_mode, MAX_ACTIVE_SEQS, 256, 2048);
+        var m = try decode.MegaModel.initMultiSeq(allocator, device, mem_kind, ec.kv_mode, ec.max_active_seqs, 256, 2048);
         errdefer m.deinit();
 
-        var p_ws = try prefill.PrefillWorkspace.init(device, mem_kind, 512, &m);
+        var p_ws = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m);
         errdefer p_ws.deinit(device);
 
         var b_ws = try batched_decode.BatchedDecodeWorkspace.init(device, mem_kind, &m);
@@ -191,29 +300,31 @@ pub const ContinuousBatchEngine = struct {
         var q1_opt: ?hal.QueueHandle = null;
         var q1_sig_opt: ?hal.Signal = null;
         var vm_opt: ?vision.VisionModel = null;
+        errdefer {
+            if (vm_opt) |*vv| vv.deinit();
+            if (q1_sig_opt) |qs| device.freeSignal(0, qs);
+            if (q1_opt) |qh| device.destroyQueue(qh);
+        }
         if (vk_opt != null) {
             q1_opt = try device.createQueue(0, .normal);
-            errdefer if (q1_opt) |qh| device.destroyQueue(qh);
             q1_sig_opt = try device.allocSignal(0);
-            errdefer if (q1_sig_opt) |qs| device.freeSignal(0, qs);
             vm_opt = try vision.VisionModel.initSynthetic(allocator, device, mem_kind, .{
                 .dim = 128,
                 .mlp_dim = 256,
                 .proj_dim = 256,
                 .out_dim = 256,
                 .num_layers = 2,
-            }, 128, 16);
+            }, @intCast(ec.vision_max_cells orelse 128), @intCast(ec.vision_max_images orelse 16));
         }
 
-        _ = &sig;
         return .{
             .allocator = allocator,
             .device = device,
             .q = q,
             .sig = sig,
-            .kv_mode = kv_mode,
-            .dense_mode = abi.HIX2_DENSE_MODE_W8A16,
-            .prefill_chunk = 512,
+            .kv_mode = ec.kv_mode,
+            .dense_mode = resolveDenseMode(ec.dense_mode, false),
+            .prefill_chunk = ec.prefill_chunk,
             .m = m,
             .p_ws = p_ws,
             .b_ws = b_ws,
@@ -225,8 +336,14 @@ pub const ContinuousBatchEngine = struct {
             .q1_sig = q1_sig_opt,
             .radix = RadixMod.RadixTree.init(allocator),
             .hazards = HazardsMod.HazardTracker.init(),
+            .snaps = sl.snaps,
+            .vram_snaps = sl.vram_snaps,
+            .slots = sl.slots,
             .waiting = std.ArrayList(PendingQueueItem).empty,
             .deltas = std.ArrayList(TokenDelta).empty,
+            .spec_k_r = ec.spec_k_r,
+            .enable_dspark = (ec.speculator_mode != .none),
+            .enable_megakernel = ec.enable_megakernel,
         };
     }
 
@@ -246,13 +363,42 @@ pub const ContinuousBatchEngine = struct {
         blocks_per_visit: usize,
         max_seq_len: usize,
     ) !ContinuousBatchEngine {
+        return initFromPackWithConfig(allocator, io, device, q, mem_kind, pack_path, draft_vocab_path, .{
+            .kv_mode = kv_mode,
+            .blocks_per_visit = blocks_per_visit,
+            .max_seq_len = max_seq_len,
+        }, p3_k, bk, vk_opt, dk_opt);
+    }
+
+    pub fn initFromPackWithConfig(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        mem_kind: hal.MemKind,
+        pack_path: []const u8,
+        draft_vocab_path: ?[]const u8,
+        eng_cfg_in: EngineConfig,
+        p3_k: prefill.Phase3Kernels,
+        bk: batched_decode.BatchedDecodeKernels,
+        vk_opt: ?vision.VisionKernels,
+        dk_opt: ?dspark.DsparkKernels,
+    ) !ContinuousBatchEngine {
+        const ec = try validateEngineConfig(eng_cfg_in);
+        const sl = try allocEngineSlices(allocator, ec.max_active_seqs, ec.max_snapshots);
+        errdefer {
+            allocator.free(sl.vram_snaps);
+            allocator.free(sl.snaps);
+            allocator.free(sl.slots);
+        }
+
         const sig = try device.allocSignal(0);
         errdefer device.freeSignal(0, sig);
 
-        var m = try decode.MegaModel.initFromPack(allocator, device, mem_kind, pack_path, kv_mode, MAX_ACTIVE_SEQS, blocks_per_visit, max_seq_len, false);
+        var m = try decode.MegaModel.initFromPack(allocator, device, mem_kind, pack_path, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, false);
         errdefer m.deinit();
 
-        var p_ws = try prefill.PrefillWorkspace.init(device, mem_kind, 256, &m);
+        var p_ws = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m);
         errdefer p_ws.deinit(device);
 
         var b_ws = try batched_decode.BatchedDecodeWorkspace.init(device, mem_kind, &m);
@@ -269,16 +415,16 @@ pub const ContinuousBatchEngine = struct {
             if (q1_opt) |qh| device.destroyQueue(qh);
         }
 
-        if (vk_opt != null or dk_opt != null) {
+        if (vk_opt != null or (dk_opt != null and ec.speculator_mode != .none)) {
             var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, true, false);
             defer stream.deinit();
             const flags = stream.header.meta.flags;
             if (vk_opt != null and (flags & 1) != 0) {
                 q1_opt = try device.createQueue(0, .normal);
                 q1_sig_opt = try device.allocSignal(0);
-                vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, 1024, 32);
+                vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, @intCast(ec.vision_max_cells orelse 1024), @intCast(ec.vision_max_images orelse 32));
             }
-            if (dk_opt != null and (flags & 2) != 0) {
+            if (dk_opt != null and ec.speculator_mode != .none and (flags & 2) != 0) {
                 var hot_ids: ?[]u32 = null;
                 defer if (hot_ids) |hi| allocator.free(hi);
                 if (draft_vocab_path) |dvp| {
@@ -294,7 +440,7 @@ pub const ContinuousBatchEngine = struct {
                     m.lm_head_w_va,
                     hot_ids,
                     2,
-                    max_seq_len,
+                    ec.max_seq_len,
                 );
             }
         }
@@ -304,9 +450,9 @@ pub const ContinuousBatchEngine = struct {
             .device = device,
             .q = q,
             .sig = sig,
-            .kv_mode = kv_mode,
-            .dense_mode = abi.HIX2_DENSE_MODE_W8A16,
-            .prefill_chunk = 256,
+            .kv_mode = ec.kv_mode,
+            .dense_mode = resolveDenseMode(ec.dense_mode, true),
+            .prefill_chunk = ec.prefill_chunk,
             .m = m,
             .p_ws = p_ws,
             .b_ws = b_ws,
@@ -320,8 +466,14 @@ pub const ContinuousBatchEngine = struct {
             .dm = dm_opt,
             .radix = RadixMod.RadixTree.init(allocator),
             .hazards = HazardsMod.HazardTracker.init(),
+            .snaps = sl.snaps,
+            .vram_snaps = sl.vram_snaps,
+            .slots = sl.slots,
             .waiting = std.ArrayList(PendingQueueItem).empty,
             .deltas = std.ArrayList(TokenDelta).empty,
+            .spec_k_r = ec.spec_k_r,
+            .enable_dspark = (dm_opt != null and ec.speculator_mode != .none),
+            .enable_megakernel = ec.enable_megakernel,
         };
     }
 
@@ -344,8 +496,39 @@ pub const ContinuousBatchEngine = struct {
         blocks_per_visit: usize,
         max_seq_len: usize,
     ) !ContinuousBatchEngine {
+        return initTpWithConfig(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_path, draft_vocab_path, .{
+            .kv_mode = kv_mode,
+            .blocks_per_visit = blocks_per_visit,
+            .max_seq_len = max_seq_len,
+        }, gpu_list, p3_k, bk, vk_opt, dk_opt);
+    }
+
+    pub fn initTpWithConfig(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        hsaco_dir: []const u8,
+        topo: hal.TopologyInfo,
+        mem_kind: hal.MemKind,
+        pack_path: ?[]const u8,
+        draft_vocab_path: ?[]const u8,
+        eng_cfg_in: EngineConfig,
+        gpu_list: []const u32,
+        p3_k: prefill.Phase3Kernels,
+        bk: batched_decode.BatchedDecodeKernels,
+        vk_opt: ?vision.VisionKernels,
+        dk_opt: ?dspark.DsparkKernels,
+    ) !ContinuousBatchEngine {
         const w = gpu_list.len;
         if (w < 2 or w > abi.HIX2_TP_MAX_WORLD) return error.InvalidArgs;
+        const ec = try validateEngineConfig(eng_cfg_in);
+        const sl = try allocEngineSlices(allocator, ec.max_active_seqs, ec.max_snapshots);
+        errdefer {
+            allocator.free(sl.vram_snaps);
+            allocator.free(sl.snaps);
+            allocator.free(sl.slots);
+        }
 
         var tp_grp = try p2p_tp.TpGroup.init(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list, 8 * 1024 * 1024);
         errdefer tp_grp.deinit();
@@ -354,13 +537,13 @@ pub const ContinuousBatchEngine = struct {
         errdefer device.freeSignal(0, sig);
 
         var m0 = if (pack_path) |pfp|
-            try decode.MegaModel.initFromPackSharded(allocator, device, 0, mem_kind, pfp, kv_mode, MAX_ACTIVE_SEQS, blocks_per_visit, max_seq_len, false, @intCast(w), 0, tp_grp.state_vas[0])
+            try decode.MegaModel.initFromPackSharded(allocator, device, 0, mem_kind, pfp, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, false, @intCast(w), 0, tp_grp.state_vas[0])
         else
-            try decode.MegaModel.initSharded(allocator, device, 0, mem_kind, kv_mode, MAX_ACTIVE_SEQS, blocks_per_visit, max_seq_len, @intCast(w), 0, tp_grp.state_vas[0]);
+            try decode.MegaModel.initSharded(allocator, device, 0, mem_kind, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, @intCast(w), 0, tp_grp.state_vas[0]);
         errdefer m0.deinit();
-        try m0.resetAllSeqsForKvMode(kv_mode);
+        try m0.resetAllSeqsForKvMode(ec.kv_mode);
 
-        var p_ws0 = try prefill.PrefillWorkspace.init(device, mem_kind, 256, &m0);
+        var p_ws0 = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m0);
         errdefer p_ws0.deinit(device);
 
         var b_ws0 = try batched_decode.BatchedDecodeWorkspace.init(device, mem_kind, &m0);
@@ -396,13 +579,13 @@ pub const ContinuousBatchEngine = struct {
             try device.waitSignal(tp.queues[r], &tp.sigs[r], 5_000_000_000);
 
             tp.models[r] = if (pack_path) |pfp|
-                try decode.MegaModel.initFromPackSharded(allocator, device, @intCast(r), mem_kind, pfp, kv_mode, MAX_ACTIVE_SEQS, blocks_per_visit, max_seq_len, false, @intCast(w), @intCast(r), tp_grp.state_vas[r])
+                try decode.MegaModel.initFromPackSharded(allocator, device, @intCast(r), mem_kind, pfp, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, false, @intCast(w), @intCast(r), tp_grp.state_vas[r])
             else
-                try decode.MegaModel.initSharded(allocator, device, @intCast(r), mem_kind, kv_mode, MAX_ACTIVE_SEQS, blocks_per_visit, max_seq_len, @intCast(w), @intCast(r), tp_grp.state_vas[r]);
+                try decode.MegaModel.initSharded(allocator, device, @intCast(r), mem_kind, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, @intCast(w), @intCast(r), tp_grp.state_vas[r]);
             m_init = r + 1;
-            try tp.models[r].resetAllSeqsForKvMode(kv_mode);
+            try tp.models[r].resetAllSeqsForKvMode(ec.kv_mode);
 
-            tp.workspaces[r] = try prefill.PrefillWorkspace.init(device, mem_kind, 256, &tp.models[r]);
+            tp.workspaces[r] = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &tp.models[r]);
             ws_init = r + 1;
 
             tp.b_workspaces[r] = try batched_decode.BatchedDecodeWorkspace.init(device, mem_kind, &tp.models[r]);
@@ -422,7 +605,7 @@ pub const ContinuousBatchEngine = struct {
             if (q1_sig_opt) |qs| device.freeSignal(0, qs);
             if (q1_opt) |qh| device.destroyQueue(qh);
         }
-        if (vk_opt != null or dk_opt != null) {
+        if (vk_opt != null or (dk_opt != null and ec.speculator_mode != .none)) {
             if (pack_path) |pfp| {
                 var stream = try hix2pack.Hix2PackStream.open(allocator, pfp, true, false);
                 defer stream.deinit();
@@ -430,9 +613,9 @@ pub const ContinuousBatchEngine = struct {
                 if (vk_opt != null and (flags & 1) != 0) {
                     q1_opt = try device.createQueue(0, .normal);
                     q1_sig_opt = try device.allocSignal(0);
-                    vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, 1024, 32);
+                    vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, @intCast(ec.vision_max_cells orelse 1024), @intCast(ec.vision_max_images orelse 32));
                 }
-                if (dk_opt != null and (flags & 2) != 0) {
+                if (dk_opt != null and ec.speculator_mode != .none and (flags & 2) != 0) {
                     var hot_ids: ?[]u32 = null;
                     defer if (hot_ids) |hi| allocator.free(hi);
                     if (draft_vocab_path) |dvp| {
@@ -448,7 +631,7 @@ pub const ContinuousBatchEngine = struct {
                         0,
                         hot_ids,
                         2,
-                        max_seq_len,
+                        ec.max_seq_len,
                     );
                 }
             } else if (vk_opt != null) {
@@ -460,7 +643,7 @@ pub const ContinuousBatchEngine = struct {
                     .proj_dim = 256,
                     .out_dim = 256,
                     .num_layers = 2,
-                }, 128, 16);
+                }, @intCast(ec.vision_max_cells orelse 128), @intCast(ec.vision_max_images orelse 16));
             }
         }
 
@@ -469,9 +652,9 @@ pub const ContinuousBatchEngine = struct {
             .device = device,
             .q = q,
             .sig = sig,
-            .kv_mode = kv_mode,
-            .dense_mode = if (pack_path != null) abi.HIX2_DENSE_MODE_FP16 else abi.HIX2_DENSE_MODE_W8A16,
-            .prefill_chunk = 256,
+            .kv_mode = ec.kv_mode,
+            .dense_mode = resolveDenseMode(ec.dense_mode, pack_path != null),
+            .prefill_chunk = ec.prefill_chunk,
             .m = m0,
             .p_ws = p_ws0,
             .b_ws = b_ws0,
@@ -485,9 +668,14 @@ pub const ContinuousBatchEngine = struct {
             .dm = dm_opt,
             .radix = RadixMod.RadixTree.init(allocator),
             .hazards = HazardsMod.HazardTracker.init(),
+            .snaps = sl.snaps,
+            .vram_snaps = sl.vram_snaps,
+            .slots = sl.slots,
             .waiting = std.ArrayList(PendingQueueItem).empty,
             .deltas = std.ArrayList(TokenDelta).empty,
-            .enable_dspark = (dm_opt != null),
+            .spec_k_r = ec.spec_k_r,
+            .enable_dspark = (dm_opt != null and ec.speculator_mode != .none),
+            .enable_megakernel = ec.enable_megakernel,
             .tp = tp,
         };
     }
@@ -511,7 +699,7 @@ pub const ContinuousBatchEngine = struct {
                 sp_opt.* = null;
             }
         }
-        for (&self.slots) |*sl| {
+        for (self.slots) |*sl| {
             if (sl.in_use) {
                 self.allocator.free(sl.prompt_tokens);
                 if (sl.last_taps_bf16.len > 0) self.allocator.free(sl.last_taps_bf16);
@@ -545,6 +733,9 @@ pub const ContinuousBatchEngine = struct {
             tp.group.deinit();
             self.tp = null;
         }
+        self.allocator.free(self.vram_snaps);
+        self.allocator.free(self.snaps);
+        self.allocator.free(self.slots);
         self.b_ws.deinit(self.device);
         self.p_ws.deinit(self.device);
         self.m.deinit();
@@ -559,7 +750,7 @@ pub const ContinuousBatchEngine = struct {
                 _ = tp.radices[r].clearAll(&tp.models[r].pager);
             }
         }
-        for (&self.snaps) |*ss| {
+        for (self.snaps) |*ss| {
             if (ss.used) {
                 for (0..ss.world) |r| {
                     ss.snaps[r].deinit(self.allocator);
@@ -567,7 +758,7 @@ pub const ContinuousBatchEngine = struct {
                 ss.used = false;
             }
         }
-        for (&self.vram_snaps) |*vs| {
+        for (self.vram_snaps) |*vs| {
             if (vs.used) {
                 for (0..vs.world) |r| {
                     vs.snaps[r].deinit(self.device);
@@ -636,7 +827,7 @@ pub const ContinuousBatchEngine = struct {
                 return true;
             }
         }
-        for (&self.slots, 0..) |*sl, si| {
+        for (self.slots, 0..) |*sl, si| {
             if (sl.in_use and sl.req_id == req_id) {
                 self.stopAllPersistentWorkers();
                 self.m.pager.freeSequence(si);
@@ -671,7 +862,7 @@ pub const ContinuousBatchEngine = struct {
         return .{
             .active_requests = active,
             .waiting_requests = self.waiting.items.len,
-            .max_active_seqs = MAX_ACTIVE_SEQS,
+            .max_active_seqs = self.slots.len,
             .tp_world = if (self.tp) |tp| tp.world else 1,
             .kv_blocks_free = self.m.pager.freeBlocksRemaining(5),
             .kv_blocks_total = self.m.pager.blocks_per_visit,
@@ -723,12 +914,12 @@ pub const ContinuousBatchEngine = struct {
 
     fn allocSnapSlot(self: *ContinuousBatchEngine) ?u32 {
         if (self.useVramSnaps()) {
-            for (&self.vram_snaps, 0..) |*vs, idx| {
+            for (self.vram_snaps, 0..) |*vs, idx| {
                 if (!vs.used) return @intCast(idx);
             }
             return null;
         }
-        for (&self.snaps, 0..) |*ss, idx| {
+        for (self.snaps, 0..) |*ss, idx| {
             if (!ss.used) return @intCast(idx);
         }
         return null;
@@ -737,6 +928,7 @@ pub const ContinuousBatchEngine = struct {
     fn savePrefixSnapToSlot(self: *ContinuousBatchEngine, seq_idx: usize, prefix_len: usize, ss_idx: u32) !void {
         const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
         if (self.useVramSnaps()) {
+            if (ss_idx >= self.vram_snaps.len) return;
             var vs = VramSnapSlot{ .used = true, .world = @intCast(w) };
             var inited: usize = 0;
             errdefer {
@@ -753,6 +945,7 @@ pub const ContinuousBatchEngine = struct {
             }
             self.vram_snaps[ss_idx] = vs;
         } else {
+            if (ss_idx >= self.snaps.len) return;
             var cs = SnapSlot{ .used = true, .world = @intCast(w) };
             var inited: usize = 0;
             errdefer {
@@ -769,9 +962,9 @@ pub const ContinuousBatchEngine = struct {
     }
 
     fn restorePrefixSnapToSeq(self: *ContinuousBatchEngine, ss_idx: u32, matched_tokens: usize, seq_idx: usize) !bool {
-        if (ss_idx >= MAX_SNAPSHOTS) return false;
         const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
         if (self.useVramSnaps()) {
+            if (ss_idx >= self.vram_snaps.len) return false;
             const vs = &self.vram_snaps[ss_idx];
             if (!vs.used or vs.world != w) return false;
             self.stopAllPersistentWorkers();
@@ -784,6 +977,7 @@ pub const ContinuousBatchEngine = struct {
             }
             return true;
         } else {
+            if (ss_idx >= self.snaps.len) return false;
             const cs = &self.snaps[ss_idx];
             if (!cs.used or cs.world != w or matched_tokens > cfg.sliding_window_size) return false;
             for (0..w) |r| {
@@ -1060,11 +1254,11 @@ pub const ContinuousBatchEngine = struct {
         if (!self.hasActiveWork()) return false;
 
         // 1. Decode-first: collect all currently decoding slots
-        var dec_slots: [MAX_ACTIVE_SEQS]usize = undefined;
-        var dec_tokens: [MAX_ACTIVE_SEQS]u32 = undefined;
-        var dec_pos: [MAX_ACTIVE_SEQS]u32 = undefined;
-        var dec_seq_ids: [MAX_ACTIVE_SEQS]u32 = undefined;
-        var dec_out: [MAX_ACTIVE_SEQS]u32 = undefined;
+        var dec_slots: [MAX_ACTIVE_SEQS_LIMIT]usize = undefined;
+        var dec_tokens: [MAX_ACTIVE_SEQS_LIMIT]u32 = undefined;
+        var dec_pos: [MAX_ACTIVE_SEQS_LIMIT]u32 = undefined;
+        var dec_seq_ids: [MAX_ACTIVE_SEQS_LIMIT]u32 = undefined;
+        var dec_out: [MAX_ACTIVE_SEQS_LIMIT]u32 = undefined;
         var need_logits = false;
         var min_shared: u32 = std.math.maxInt(u32);
         var n_dec: usize = 0;
@@ -1319,7 +1513,7 @@ pub const ContinuousBatchEngine = struct {
                         b_kernels[r] = tp.b_kernels[r];
                     }
 
-                    var samp_arr: [MAX_ACTIVE_SEQS]prefill.SamplingParams = undefined;
+                    var samp_arr: [MAX_ACTIVE_SEQS_LIMIT]prefill.SamplingParams = undefined;
                     if (need_logits) {
                         for (0..n_dec) |di| {
                             const sp = self.slots[dec_slots[di]].sampling;
@@ -1333,26 +1527,32 @@ pub const ContinuousBatchEngine = struct {
                     }
 
                     const l3_prefix: u32 = if (n_dec >= 4 and min_shared >= 256 and min_shared != std.math.maxInt(u32)) min_shared else 0;
-                    _ = self.hazards.recordWrite(self.b_ws.logits_s.va, @intCast(n_dec * @as(usize, self.m.vocab_local) * 4));
-                    try batched_decode.runBatchedDecodeStepTp(
-                        m_ptrs[0..w],
-                        b_ws_ptrs[0..w],
-                        queues[0..w],
-                        sigs[0..w],
-                        b_kernels[0..w],
-                        &tp.group,
-                        self.kv_mode,
-                        self.dense_mode,
-                        dec_tokens[0..n_dec],
-                        dec_pos[0..n_dec],
-                        dec_seq_ids[0..n_dec],
-                        l3_prefix,
-                        if (need_logits) samp_arr[0..n_dec] else null,
-                        dec_out[0..n_dec],
-                        null,
-                    );
-                    self.hazards.flushBarrier();
-                    try tp.group.checkAbort();
+                    var off: usize = 0;
+                    while (off < n_dec) {
+                        const chunk = @min(n_dec - off, abi.HIX2_MAX_BATCH_DECODE);
+                        const end = off + chunk;
+                        _ = self.hazards.recordWrite(self.b_ws.logits_s.va, @intCast(chunk * @as(usize, self.m.vocab_local) * 4));
+                        try batched_decode.runBatchedDecodeStepTp(
+                            m_ptrs[0..w],
+                            b_ws_ptrs[0..w],
+                            queues[0..w],
+                            sigs[0..w],
+                            b_kernels[0..w],
+                            &tp.group,
+                            self.kv_mode,
+                            self.dense_mode,
+                            dec_tokens[off..end],
+                            dec_pos[off..end],
+                            dec_seq_ids[off..end],
+                            l3_prefix,
+                            if (need_logits) samp_arr[off..end] else null,
+                            dec_out[off..end],
+                            null,
+                        );
+                        self.hazards.flushBarrier();
+                        try tp.group.checkAbort();
+                        off = end;
+                    }
                     self.sig = sigs[0];
                     for (1..w) |r| tp.sigs[r] = sigs[r];
                     self.total_decode_steps += 1;
@@ -1535,7 +1735,7 @@ pub const ContinuousBatchEngine = struct {
                 } else {
                     self.m.stopPersistentWorker();
                     const use_gpu_sampling = need_logits and self.bk.sample_logits != null;
-                    var samp_arr: [MAX_ACTIVE_SEQS]prefill.SamplingParams = undefined;
+                    var samp_arr: [MAX_ACTIVE_SEQS_LIMIT]prefill.SamplingParams = undefined;
                     if (use_gpu_sampling) {
                         for (0..n_dec) |di| {
                             const sp = self.slots[dec_slots[di]].sampling;
@@ -1547,49 +1747,58 @@ pub const ContinuousBatchEngine = struct {
                             };
                         }
                     }
-                    const logits_buf = if (need_logits and !use_gpu_sampling) try self.allocator.alloc(f32, n_dec * @as(usize, self.m.vocab_size)) else null;
+                    const max_chunk = @min(n_dec, abi.HIX2_MAX_BATCH_DECODE);
+                    const logits_buf = if (need_logits and !use_gpu_sampling) try self.allocator.alloc(f32, max_chunk * @as(usize, self.m.vocab_size)) else null;
                     defer if (logits_buf) |lb| self.allocator.free(lb);
 
                     const l3_prefix: u32 = if (n_dec >= 4 and min_shared >= 256 and min_shared != std.math.maxInt(u32)) min_shared else 0;
-                    _ = self.hazards.recordWrite(self.b_ws.logits_s.va, @intCast(n_dec * @as(usize, self.m.vocab_size) * 4));
-                    try batched_decode.runBatchedDecodeStepWithSampling(
-                        &self.m,
-                        &self.b_ws,
-                        self.q,
-                        &self.sig,
-                        self.bk,
-                        self.kv_mode,
-                        self.dense_mode,
-                        dec_tokens[0..n_dec],
-                        dec_pos[0..n_dec],
-                        dec_seq_ids[0..n_dec],
-                        l3_prefix,
-                        if (use_gpu_sampling) samp_arr[0..n_dec] else null,
-                        dec_out[0..n_dec],
-                        logits_buf,
-                    );
-                    self.hazards.flushBarrier();
-                    self.total_decode_steps += 1;
+                    var off: usize = 0;
+                    while (off < n_dec) {
+                        const chunk = @min(n_dec - off, abi.HIX2_MAX_BATCH_DECODE);
+                        const end = off + chunk;
+                        const lb_chunk: ?[]f32 = if (logits_buf) |lb| lb[0 .. chunk * @as(usize, self.m.vocab_size)] else null;
+                        _ = self.hazards.recordWrite(self.b_ws.logits_s.va, @intCast(chunk * @as(usize, self.m.vocab_size) * 4));
+                        try batched_decode.runBatchedDecodeStepWithSampling(
+                            &self.m,
+                            &self.b_ws,
+                            self.q,
+                            &self.sig,
+                            self.bk,
+                            self.kv_mode,
+                            self.dense_mode,
+                            dec_tokens[off..end],
+                            dec_pos[off..end],
+                            dec_seq_ids[off..end],
+                            l3_prefix,
+                            if (use_gpu_sampling) samp_arr[off..end] else null,
+                            dec_out[off..end],
+                            lb_chunk,
+                        );
+                        self.hazards.flushBarrier();
 
-                    for (0..n_dec) |di| {
-                        const si = dec_slots[di];
-                        const tok = if (logits_buf) |lb|
-                            try self.sampleFromLogits(lb[di * @as(usize, self.m.vocab_size) ..][0..self.m.vocab_size], self.slots[si].sampling, false)
-                        else
-                            dec_out[di];
+                        for (0..chunk) |ci| {
+                            const di = off + ci;
+                            const si = dec_slots[di];
+                            const tok = if (lb_chunk) |lb|
+                                try self.sampleFromLogits(lb[ci * @as(usize, self.m.vocab_size) ..][0..self.m.vocab_size], self.slots[si].sampling, false)
+                            else
+                                dec_out[di];
 
-                        if (self.slots[si].in_use) {
-                            self.slots[si].seq_pos += 1;
-                            self.slots[si].last_tok = tok;
-                            try self.recordCompletedRequest(si, tok);
+                            if (self.slots[si].in_use) {
+                                self.slots[si].seq_pos += 1;
+                                self.slots[si].last_tok = tok;
+                                try self.recordCompletedRequest(si, tok);
+                            }
                         }
+                        off = end;
                     }
+                    self.total_decode_steps += 1;
                 }
             }
         }
 
         // 2. Chunked prefill for the first waiting `.needs_prefill` request
-        for (&self.slots, 0..) |*sl, si| {
+        for (self.slots, 0..) |*sl, si| {
             if (sl.in_use and sl.phase == .needs_prefill) {
                 self.m.stopPersistentWorker();
                 const target_end: usize = if (sl.prefix_snap_target > sl.prefill_cursor)
@@ -2064,7 +2273,7 @@ test "ContinuousBatchEngine basic state sizes" {
     try std.testing.expectEqual(@as(usize, 8), MAX_ACTIVE_SEQS);
 }
 
-test "Speculator CLI parsing handles auto, none, dspark and invalid args" {
+test "Speculator, DenseMode, VcnMode, and EngineConfig parsing/validation" {
     try std.testing.expectEqual(SpeculatorMode.auto, try parseSpeculatorMode("auto"));
     try std.testing.expectEqual(SpeculatorMode.none, try parseSpeculatorMode("none"));
     try std.testing.expectEqual(SpeculatorMode.dspark, try parseSpeculatorMode("dspark"));
@@ -2072,4 +2281,23 @@ test "Speculator CLI parsing handles auto, none, dspark and invalid args" {
 
     try std.testing.expectEqual(SpeculatorKind.dspark, try parseSpeculatorKind("dspark"));
     try std.testing.expectError(error.InvalidArgs, parseSpeculatorKind("bogus"));
+
+    try std.testing.expectEqual(DenseMode.auto, try parseDenseMode("auto"));
+    try std.testing.expectEqual(DenseMode.fp16, try parseDenseMode("fp16"));
+    try std.testing.expectEqual(DenseMode.w8a16, try parseDenseMode("w8a16"));
+    try std.testing.expectError(error.InvalidArgs, parseDenseMode("int4"));
+    try std.testing.expectEqual(abi.HIX2_DENSE_MODE_FP16, resolveDenseMode(.auto, true));
+    try std.testing.expectEqual(abi.HIX2_DENSE_MODE_W8A16, resolveDenseMode(.auto, false));
+    try std.testing.expectEqual(abi.HIX2_DENSE_MODE_W8A16, resolveDenseMode(.w8a16, true));
+
+    try std.testing.expectEqual(VcnMode.auto, try parseVcnMode("auto"));
+    try std.testing.expectEqual(VcnMode.off, try parseVcnMode("off"));
+    try std.testing.expectError(error.InvalidArgs, parseVcnMode("on"));
+
+    const valid = try validateEngineConfig(.{ .max_active_seqs = 16, .max_snapshots = 0, .prefill_chunk = 512, .spec_k_r = 5 });
+    try std.testing.expectEqual(@as(usize, 16), valid.max_active_seqs);
+    try std.testing.expectEqual(@as(usize, 0), valid.max_snapshots);
+    try std.testing.expectError(error.InvalidArgs, validateEngineConfig(.{ .max_active_seqs = 0 }));
+    try std.testing.expectError(error.InvalidArgs, validateEngineConfig(.{ .max_active_seqs = 65 }));
+    try std.testing.expectError(error.InvalidArgs, validateEngineConfig(.{ .max_snapshots = 200 }));
 }
