@@ -4,10 +4,40 @@ const mm = @import("multimodal_decode.zig");
 pub const RouteKind = enum {
     health,
     models,
+    metrics,
     completions,
     chat_completions,
     anthropic_messages,
     not_found,
+};
+
+pub const EngineMetricsSnapshot = struct {
+    active_requests: usize = 0,
+    waiting_requests: usize = 0,
+    max_active_seqs: usize = 8,
+    tp_world: u32 = 1,
+    kv_blocks_free: usize = 0,
+    kv_blocks_total: usize = 0,
+    total_radix_hits: u64 = 0,
+    total_prefill_tokens_saved: u64 = 0,
+    total_prefill_tokens_computed: u64 = 0,
+    total_decode_steps: u64 = 0,
+    total_megakernel_steps: u64 = 0,
+    total_spec_steps: u64 = 0,
+    total_spec_proposed: u64 = 0,
+    total_spec_accepted: u64 = 0,
+    total_vision_calls: u64 = 0,
+    total_requests_completed: u64 = 0,
+    total_requests_cancelled: u64 = 0,
+};
+
+pub const ServerMetricsSnapshot = struct {
+    engine: EngineMetricsSnapshot = .{},
+    active_connections: usize = 0,
+    http_err_400: u64 = 0,
+    http_err_413: u64 = 0,
+    http_err_422: u64 = 0,
+    http_err_500: u64 = 0,
 };
 
 pub const SamplingParams = struct {
@@ -40,6 +70,7 @@ pub fn matchRoute(method: []const u8, target: []const u8) RouteKind {
     const path = target[0..q];
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/health")) return .health;
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/models")) return .models;
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/metrics")) return .metrics;
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/completions")) return .completions;
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/chat/completions")) return .chat_completions;
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/messages")) return .anthropic_messages;
@@ -52,6 +83,50 @@ fn jsonFloat(v: std.json.Value) ?f32 {
         .integer => |i| @floatFromInt(i),
         else => null,
     };
+}
+
+fn appendImageDataUri(
+    allocator: std.mem.Allocator,
+    uri: []const u8,
+    prompt_out: *std.ArrayList(u8),
+    imgs_out: *std.ArrayList(mm.DecodedImage),
+) !void {
+    if (uri.len == 0) return;
+    if (std.mem.startsWith(u8, uri, "data:video/")) return error.UnsupportedMediaType;
+    const raw = mm.parseDataUri(allocator, uri) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidMediaPayload,
+    };
+    defer allocator.free(raw);
+    const img = mm.decodeImageBytes(allocator, raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnsupportedImageFormat,
+        error.UnsupportedPpm,
+        error.UnsupportedBmp,
+        error.UnsupportedPng,
+        => return error.InvalidMediaPayload,
+        else => return error.InvalidMediaPayload,
+    };
+    try imgs_out.append(allocator, img);
+    try prompt_out.appendSlice(allocator, "<|content_image|>");
+}
+
+fn appendMediaFramesFromArray(
+    allocator: std.mem.Allocator,
+    items: []const std.json.Value,
+    prompt_out: *std.ArrayList(u8),
+    imgs_out: *std.ArrayList(mm.DecodedImage),
+) !void {
+    for (items) |fv| {
+        const uri: []const u8 = switch (fv) {
+            .string => |s| s,
+            .object => |fo| if (fo.get("url")) |uv| (if (uv == .string) uv.string else "") else "",
+            else => "",
+        };
+        if (uri.len > 0) {
+            try appendImageDataUri(allocator, uri, prompt_out, imgs_out);
+        }
+    }
 }
 
 fn appendContentValue(
@@ -84,12 +159,43 @@ fn appendContentValue(
                             .string => |s| s,
                             else => "",
                         };
-                        if (url.len > 0) {
-                            const raw = try mm.parseDataUri(allocator, url);
-                            defer allocator.free(raw);
-                            const img = try mm.decodeImageBytes(allocator, raw);
-                            try imgs_out.append(allocator, img);
-                            try prompt_out.appendSlice(allocator, "<|content_image|>");
+                        try appendImageDataUri(allocator, url, prompt_out, imgs_out);
+                    }
+                } else if (std.mem.eql(u8, ptype, "video_url")) {
+                    if (obj.get("video_url")) |vu| {
+                        switch (vu) {
+                            .string => |s| try appendImageDataUri(allocator, s, prompt_out, imgs_out),
+                            .object => |vo| {
+                                if (vo.get("frames")) |fv| {
+                                    if (fv == .array) {
+                                        try appendMediaFramesFromArray(allocator, fv.array.items, prompt_out, imgs_out);
+                                    }
+                                } else if (vo.get("url")) |uv| {
+                                    if (uv == .string) try appendImageDataUri(allocator, uv.string, prompt_out, imgs_out);
+                                }
+                            },
+                            else => {},
+                        }
+                    } else if (obj.get("frames")) |fv| {
+                        if (fv == .array) try appendMediaFramesFromArray(allocator, fv.array.items, prompt_out, imgs_out);
+                    }
+                } else if (std.mem.eql(u8, ptype, "video")) {
+                    if (obj.get("frames")) |fv| {
+                        if (fv == .array) try appendMediaFramesFromArray(allocator, fv.array.items, prompt_out, imgs_out);
+                    } else if (obj.get("video")) |vv| {
+                        switch (vv) {
+                            .string => |s| try appendImageDataUri(allocator, s, prompt_out, imgs_out),
+                            .array => |va| try appendMediaFramesFromArray(allocator, va.items, prompt_out, imgs_out),
+                            .object => |vo| {
+                                if (vo.get("frames")) |fv| {
+                                    if (fv == .array) {
+                                        try appendMediaFramesFromArray(allocator, fv.array.items, prompt_out, imgs_out);
+                                    }
+                                } else if (vo.get("url")) |uv| {
+                                    if (uv == .string) try appendImageDataUri(allocator, uv.string, prompt_out, imgs_out);
+                                }
+                            },
+                            else => {},
                         }
                     }
                 } else if (std.mem.eql(u8, ptype, "image")) {
@@ -100,9 +206,15 @@ fn appendContentValue(
                         };
                         if (src_obj.get("data")) |dv| {
                             if (dv == .string) {
-                                const raw = try mm.decodeBase64(allocator, dv.string);
+                                const raw = mm.decodeBase64(allocator, dv.string) catch |err| switch (err) {
+                                    error.OutOfMemory => return error.OutOfMemory,
+                                    else => return error.InvalidMediaPayload,
+                                };
                                 defer allocator.free(raw);
-                                const img = try mm.decodeImageBytes(allocator, raw);
+                                const img = mm.decodeImageBytes(allocator, raw) catch |err| switch (err) {
+                                    error.OutOfMemory => return error.OutOfMemory,
+                                    else => return error.InvalidMediaPayload,
+                                };
                                 try imgs_out.append(allocator, img);
                                 try prompt_out.appendSlice(allocator, "<|content_image|>");
                             }
@@ -129,7 +241,7 @@ pub fn parseApiRequest(allocator: std.mem.Allocator, method: []const u8, target:
     }
 
     var sampling = SamplingParams{};
-    if (route == .health or route == .models or route == .not_found or body.len == 0) {
+    if (route == .health or route == .models or route == .metrics or route == .not_found or body.len == 0) {
         return .{
             .allocator = allocator,
             .route = route,
@@ -142,7 +254,10 @@ pub fn parseApiRequest(allocator: std.mem.Allocator, method: []const u8, target:
 
     var parse_arena = std.heap.ArenaAllocator.init(allocator);
     defer parse_arena.deinit();
-    const parsed = try std.json.parseFromSlice(std.json.Value, parse_arena.allocator(), body, .{});
+    const parsed = std.json.parseFromSlice(std.json.Value, parse_arena.allocator(), body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidJsonBody,
+    };
     const root = switch (parsed.value) {
         .object => |o| o,
         else => return error.InvalidJsonBody,
@@ -278,6 +393,88 @@ pub fn formatModelsJson(allocator: std.mem.Allocator) ![]u8 {
     return try allocator.dupe(
         u8,
         "{\"object\":\"list\",\"data\":[{\"id\":\"inkling-2-mini\",\"object\":\"model\",\"owned_by\":\"hix2\"}]}\n",
+    );
+}
+
+pub fn formatApiErrorJson(allocator: std.mem.Allocator, err_type: []const u8, message: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"error\":{\"type\":");
+    try appendJsonEscaped(allocator, &out, err_type);
+    try out.appendSlice(allocator, ",\"message\":");
+    try appendJsonEscaped(allocator, &out, message);
+    try out.appendSlice(allocator, "}}\n");
+    return try out.toOwnedSlice(allocator);
+}
+
+pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSnapshot) ![]u8 {
+    const e = m.engine;
+    return try std.fmt.allocPrint(
+        allocator,
+        \\# TYPE hix2_requests_active gauge
+        \\hix2_requests_active {d}
+        \\# TYPE hix2_requests_waiting gauge
+        \\hix2_requests_waiting {d}
+        \\# TYPE hix2_connections_active gauge
+        \\hix2_connections_active {d}
+        \\# TYPE hix2_tp_world_size gauge
+        \\hix2_tp_world_size {d}
+        \\# TYPE hix2_kv_blocks_free gauge
+        \\hix2_kv_blocks_free {d}
+        \\# TYPE hix2_kv_blocks_total gauge
+        \\hix2_kv_blocks_total {d}
+        \\# TYPE hix2_requests_completed_total counter
+        \\hix2_requests_completed_total {d}
+        \\# TYPE hix2_requests_cancelled_total counter
+        \\hix2_requests_cancelled_total {d}
+        \\# TYPE hix2_http_errors_total counter
+        \\hix2_http_errors_total{{code="400"}} {d}
+        \\hix2_http_errors_total{{code="413"}} {d}
+        \\hix2_http_errors_total{{code="422"}} {d}
+        \\hix2_http_errors_total{{code="500"}} {d}
+        \\# TYPE hix2_radix_hits_total counter
+        \\hix2_radix_hits_total {d}
+        \\# TYPE hix2_prefill_tokens_saved_total counter
+        \\hix2_prefill_tokens_saved_total {d}
+        \\# TYPE hix2_prefill_tokens_computed_total counter
+        \\hix2_prefill_tokens_computed_total {d}
+        \\# TYPE hix2_decode_steps_total counter
+        \\hix2_decode_steps_total {d}
+        \\# TYPE hix2_megakernel_steps_total counter
+        \\hix2_megakernel_steps_total {d}
+        \\# TYPE hix2_spec_steps_total counter
+        \\hix2_spec_steps_total {d}
+        \\# TYPE hix2_spec_proposed_total counter
+        \\hix2_spec_proposed_total {d}
+        \\# TYPE hix2_spec_accepted_total counter
+        \\hix2_spec_accepted_total {d}
+        \\# TYPE hix2_vision_calls_total counter
+        \\hix2_vision_calls_total {d}
+        \\
+    ,
+        .{
+            e.active_requests,
+            e.waiting_requests,
+            m.active_connections,
+            e.tp_world,
+            e.kv_blocks_free,
+            e.kv_blocks_total,
+            e.total_requests_completed,
+            e.total_requests_cancelled,
+            m.http_err_400,
+            m.http_err_413,
+            m.http_err_422,
+            m.http_err_500,
+            e.total_radix_hits,
+            e.total_prefill_tokens_saved,
+            e.total_prefill_tokens_computed,
+            e.total_decode_steps,
+            e.total_megakernel_steps,
+            e.total_spec_steps,
+            e.total_spec_proposed,
+            e.total_spec_accepted,
+            e.total_vision_calls,
+        },
     );
 }
 
@@ -466,4 +663,62 @@ test "OpenAI chat/completions + multimodal + Anthropic messages parsing & SSE fo
     const ant_delta = try formatAnthropicSseDelta(allocator, "ok");
     defer allocator.free(ant_delta);
     try std.testing.expect(std.mem.indexOf(u8, ant_delta, "event: content_block_delta") != null);
+}
+
+test "Prometheus /metrics, error JSON formatting, and video_url frame-list parsing" {
+    const allocator = std.testing.allocator;
+
+    try std.testing.expectEqual(RouteKind.metrics, matchRoute("GET", "/metrics"));
+    try std.testing.expectEqual(RouteKind.metrics, matchRoute("GET", "/metrics?format=prom"));
+
+    const prom = try formatPrometheusMetrics(allocator, .{
+        .engine = .{
+            .active_requests = 2,
+            .waiting_requests = 1,
+            .tp_world = 4,
+            .kv_blocks_free = 100,
+            .kv_blocks_total = 128,
+            .total_requests_completed = 7,
+            .total_requests_cancelled = 1,
+            .total_vision_calls = 3,
+        },
+        .active_connections = 3,
+        .http_err_400 = 1,
+        .http_err_413 = 2,
+        .http_err_422 = 3,
+        .http_err_500 = 0,
+    });
+    defer allocator.free(prom);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_requests_active 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_http_errors_total{code=\"413\"} 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_requests_cancelled_total 1") != null);
+
+    const err_json = try formatApiErrorJson(allocator, "invalid_request_error", "bad \"json\"\nline");
+    defer allocator.free(err_json);
+    try std.testing.expect(std.mem.indexOf(u8, err_json, "\"type\":\"invalid_request_error\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_json, "\"message\":\"bad \\\"json\\\"\\nline\"") != null);
+
+    // 2-frame video_url list
+    const ppm_raw = "P6\n1 1\n255\n\x10\x20\x30";
+    const b64_len = std.base64.standard.Encoder.calcSize(ppm_raw.len);
+    const b64 = try allocator.alloc(u8, b64_len);
+    defer allocator.free(b64);
+    _ = std.base64.standard.Encoder.encode(b64, ppm_raw);
+
+    const vid_body = try std.fmt.allocPrint(
+        allocator,
+        "{{\"model\":\"inkling-2-mini\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"video_url\",\"video_url\":{{\"frames\":[\"data:image/x-portable-pixmap;base64,{s}\",\"data:image/x-portable-pixmap;base64,{s}\"]}}}},{{\"type\":\"text\",\"text\":\"Describe clip\"}}]}}]}}",
+        .{ b64, b64 },
+    );
+    defer allocator.free(vid_body);
+
+    var vid_req = try parseApiRequest(allocator, "POST", "/v1/chat/completions", vid_body);
+    defer vid_req.deinit();
+    try std.testing.expectEqual(@as(usize, 2), vid_req.images.len);
+    const first_m = std.mem.indexOf(u8, vid_req.prompt_text, "<|content_image|>") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOfPos(u8, vid_req.prompt_text, first_m + "<|content_image|>".len, "<|content_image|>") != null);
+
+    // Raw video container URI cleanly returns error.UnsupportedMediaType (mapped to HTTP 422)
+    const raw_vid_body = "{\"model\":\"inkling-2-mini\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,AAAA\"}}]}]}";
+    try std.testing.expectError(error.UnsupportedMediaType, parseApiRequest(allocator, "POST", "/v1/chat/completions", raw_vid_body));
 }

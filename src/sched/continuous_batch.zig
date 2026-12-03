@@ -154,6 +154,8 @@ pub const ContinuousBatchEngine = struct {
     total_spec_accepted: u64 = 0,
     total_spec_proposed: u64 = 0,
     total_vision_calls: u64 = 0,
+    total_requests_completed: u64 = 0,
+    total_requests_cancelled: u64 = 0,
     spec_k_r: u32 = 3,
     spec_ema: f32 = 0.6,
     enable_dspark: bool = true,
@@ -607,6 +609,76 @@ pub const ContinuousBatchEngine = struct {
         return res;
     }
 
+    fn purgeDeltasForReq(self: *ContinuousBatchEngine, req_id: u64) void {
+        var di: usize = self.deltas.items.len;
+        while (di > 0) {
+            di -= 1;
+            if (self.deltas.items[di].req_id == req_id) {
+                _ = self.deltas.orderedRemove(di);
+            }
+        }
+    }
+
+    pub fn cancelRequest(self: *ContinuousBatchEngine, req_id: u64) bool {
+        if (req_id == 0) return false;
+        for (self.waiting.items, 0..) |wi, idx| {
+            if (wi.req_id == req_id) {
+                const removed = self.waiting.orderedRemove(idx);
+                self.allocator.free(removed.prompt_tokens);
+                for (removed.images) |*im| im.deinit();
+                self.allocator.free(removed.images);
+                self.purgeDeltasForReq(req_id);
+                self.total_requests_cancelled += 1;
+                return true;
+            }
+        }
+        for (&self.slots, 0..) |*sl, si| {
+            if (sl.in_use and sl.req_id == req_id) {
+                self.stopAllPersistentWorkers();
+                self.m.pager.freeSequence(si);
+                if (self.tp) |*tp| {
+                    const w: usize = @intCast(tp.world);
+                    for (1..w) |r| tp.models[r].pager.freeSequence(si);
+                }
+                self.allocator.free(sl.prompt_tokens);
+                if (sl.last_taps_bf16.len > 0) self.allocator.free(sl.last_taps_bf16);
+                sl.generated.deinit(self.allocator);
+                if (self.vis_owner_slot == si) self.vis_owner_slot = null;
+                sl.* = .{};
+                self.purgeDeltasForReq(req_id);
+                self.total_requests_cancelled += 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn snapshotMetrics(self: *const ContinuousBatchEngine) api.EngineMetricsSnapshot {
+        var active: usize = 0;
+        for (self.slots) |sl| {
+            if (sl.in_use) active += 1;
+        }
+        return .{
+            .active_requests = active,
+            .waiting_requests = self.waiting.items.len,
+            .max_active_seqs = MAX_ACTIVE_SEQS,
+            .tp_world = if (self.tp) |tp| tp.world else 1,
+            .kv_blocks_free = self.m.pager.freeBlocksRemaining(5),
+            .kv_blocks_total = self.m.pager.blocks_per_visit,
+            .total_radix_hits = self.total_radix_hits,
+            .total_prefill_tokens_saved = self.total_prefill_tokens_saved,
+            .total_prefill_tokens_computed = self.total_prefill_tokens_computed,
+            .total_decode_steps = self.total_decode_steps,
+            .total_megakernel_steps = self.total_megakernel_steps,
+            .total_spec_steps = self.total_spec_steps,
+            .total_spec_proposed = self.total_spec_proposed,
+            .total_spec_accepted = self.total_spec_accepted,
+            .total_vision_calls = self.total_vision_calls,
+            .total_requests_completed = self.total_requests_completed,
+            .total_requests_cancelled = self.total_requests_cancelled,
+        };
+    }
+
     fn zeroSeqConvStatesForModel(self: *const ContinuousBatchEngine, m: *const decode.MegaModel, seq_idx: usize) !void {
         const H = cfg.hidden_size;
         const kv_ch = @as(usize, m.num_kv_heads) * cfg.head_dim;
@@ -920,6 +992,7 @@ pub const ContinuousBatchEngine = struct {
             if (self.vis_owner_slot == slot_idx) self.vis_owner_slot = null;
             sl.generated.deinit(self.allocator);
             sl.in_use = false;
+            self.total_requests_completed += 1;
         }
     }
 

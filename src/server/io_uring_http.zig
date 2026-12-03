@@ -7,24 +7,43 @@ const decode = @import("../model/inkling2_decode.zig");
 const cfg = @import("../model/inkling2_config.zig").Inkling2Config;
 const mm = @import("multimodal_decode.zig");
 
-const MAX_CONNS: usize = 32;
-const RX_BUF_CAP: usize = 512 * 1024;
+pub const MAX_CONNS: usize = 32;
+pub const RX_INIT_CAP: usize = 64 * 1024;
+pub const RX_GROW_STEP: usize = 64 * 1024;
+pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
+pub const MAX_RX_BYTES: usize = MAX_HEADER_BYTES + MAX_BODY_BYTES;
+
 const SOCK_TAG_ACCEPT: u64 = 1;
 const SOCK_TAG_TIMEOUT: u64 = 2;
-const SOCK_TAG_RECV_BASE: u64 = 0x1000;
-const SOCK_TAG_SEND_BASE: u64 = 0x2000;
+const SOCK_TAG_CANCEL_IGNORE: u64 = 3;
+
+const OP_RECV: u8 = 1;
+const OP_SEND: u8 = 2;
+const OP_POLL: u8 = 3;
+
+fn connTag(op: u8, gen: u32, idx: usize) u64 {
+    return (@as(u64, op) << 48) | (@as(u64, gen) << 16) | @as(u64, @intCast(idx));
+}
 
 const ConnState = struct {
     in_use: bool = false,
+    closing: bool = false,
+    gen: u32 = 1,
     fd: linux.fd_t = -1,
     rx_buf: []u8 = &.{},
     rx_len: usize = 0,
+    rx_expected_total: usize = 0,
     recv_armed: bool = false,
 
-    tx_queue: std.ArrayList(u8) = std.ArrayList(u8).empty,
+    // Double-buffered TX: `tx_sending` stays immutable while `send_armed == true`.
+    tx_sending: std.ArrayList(u8) = std.ArrayList(u8).empty,
+    tx_pending: std.ArrayList(u8) = std.ArrayList(u8).empty,
     tx_off: usize = 0,
     send_armed: bool = false,
+    poll_armed: bool = false,
     close_after_send: bool = false,
+    keep_alive: bool = true,
 
     // Active generation metadata
     req_id: u64 = 0,
@@ -42,11 +61,17 @@ pub const HttpParseResult = struct {
     target: []const u8 = "",
     body: []const u8 = "",
     total_consumed: usize = 0,
+    expected_total_bytes: usize = 0,
     keep_alive: bool = true,
 };
 
 pub fn parseHttpRequest(buf: []const u8) !HttpParseResult {
-    const hdr_end = std.mem.indexOf(u8, buf, "\r\n\r\n") orelse return .{ .complete = false };
+    const hdr_end = std.mem.indexOf(u8, buf, "\r\n\r\n") orelse {
+        if (buf.len > MAX_HEADER_BYTES) return error.HeadersTooLarge;
+        return .{ .complete = false };
+    };
+    if (hdr_end > MAX_HEADER_BYTES) return error.HeadersTooLarge;
+
     const hdr = buf[0..hdr_end];
     const first_eol = std.mem.indexOf(u8, hdr, "\r\n") orelse hdr.len;
     const req_line = hdr[0..first_eol];
@@ -56,6 +81,7 @@ pub fn parseHttpRequest(buf: []const u8) !HttpParseResult {
     const rest = req_line[sp1 + 1 ..];
     const sp2 = std.mem.indexOfScalar(u8, rest, ' ') orelse return error.MalformedHttp;
     const target = rest[0..sp2];
+    if (method.len == 0 or target.len == 0) return error.MalformedHttp;
 
     var content_len: usize = 0;
     var keep_alive = true;
@@ -64,7 +90,9 @@ pub fn parseHttpRequest(buf: []const u8) !HttpParseResult {
         if (line.len == 0) continue;
         if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
             const val = std.mem.trim(u8, line["content-length:".len..], " \t");
-            content_len = std.fmt.parseInt(usize, val, 10) catch 0;
+            const parsed_cl = std.fmt.parseInt(usize, val, 10) catch return error.MalformedHttp;
+            if (parsed_cl > MAX_BODY_BYTES) return error.PayloadTooLarge;
+            content_len = parsed_cl;
         } else if (std.ascii.startsWithIgnoreCase(line, "connection:")) {
             const val = std.mem.trim(u8, line["connection:".len..], " \t");
             if (std.ascii.eqlIgnoreCase(val, "close")) keep_alive = false;
@@ -72,24 +100,41 @@ pub fn parseHttpRequest(buf: []const u8) !HttpParseResult {
     }
 
     const body_start = hdr_end + 4;
-    if (buf.len < body_start + content_len) return .{ .complete = false };
+    const expected_total = body_start + content_len;
+    if (buf.len < expected_total) {
+        return .{
+            .complete = false,
+            .expected_total_bytes = expected_total,
+        };
+    }
 
     return .{
         .complete = true,
         .method = method,
         .target = target,
         .body = buf[body_start..][0..content_len],
-        .total_consumed = body_start + content_len,
+        .total_consumed = expected_total,
+        .expected_total_bytes = expected_total,
         .keep_alive = keep_alive,
     };
 }
 
-fn formatHttpJsonResponse(allocator: std.mem.Allocator, status_line: []const u8, body: []const u8, keep_alive: bool) ![]u8 {
+fn formatHttpResponse(
+    allocator: std.mem.Allocator,
+    status_line: []const u8,
+    content_type: []const u8,
+    body: []const u8,
+    keep_alive: bool,
+) ![]u8 {
     return try std.fmt.allocPrint(
         allocator,
-        "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: {s}\r\n\r\n{s}",
-        .{ status_line, body.len, if (keep_alive) "keep-alive" else "close", body },
+        "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: {s}\r\n\r\n{s}",
+        .{ status_line, content_type, body.len, if (keep_alive) "keep-alive" else "close", body },
     );
+}
+
+fn formatHttpJsonResponse(allocator: std.mem.Allocator, status_line: []const u8, body: []const u8, keep_alive: bool) ![]u8 {
+    return formatHttpResponse(allocator, status_line, "application/json", body, keep_alive);
 }
 
 fn formatHttpSseHeader(allocator: std.mem.Allocator) ![]u8 {
@@ -118,6 +163,11 @@ pub const IoUringHttpServer = struct {
     tok: ?*const tok_mod.BpeTokenizer,
     accept_armed: bool = false,
     timeout_armed: bool = false,
+    next_gen: u32 = 1,
+    http_err_400: u64 = 0,
+    http_err_413: u64 = 0,
+    http_err_422: u64 = 0,
+    http_err_500: u64 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -126,6 +176,13 @@ pub const IoUringHttpServer = struct {
         engine: *sched.ContinuousBatchEngine,
         tok: ?*const tok_mod.BpeTokenizer,
     ) !IoUringHttpServer {
+        const sa_pipe = linux.Sigaction{
+            .handler = .{ .handler = linux.SIG.IGN },
+            .mask = linux.sigemptyset(),
+            .flags = 0,
+        };
+        _ = linux.sigaction(.PIPE, &sa_pipe, null);
+
         const s_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, linux.IPPROTO.TCP);
         if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
         const lfd: linux.fd_t = @intCast(s_rc);
@@ -164,19 +221,117 @@ pub const IoUringHttpServer = struct {
     }
 
     pub fn deinit(self: *IoUringHttpServer) void {
-        for (&self.conns) |*c| self.closeConn(c);
+        for (0..MAX_CONNS) |ci| {
+            self.beginCloseConn(ci);
+        }
+        _ = self.ring.submit() catch {};
+        var drain_cqes: [64]linux.io_uring_cqe = undefined;
+        var tries: usize = 0;
+        while (tries < 4) : (tries += 1) {
+            var any_busy = false;
+            for (self.conns) |c| {
+                if (c.in_use) {
+                    any_busy = true;
+                    break;
+                }
+            }
+            if (!any_busy) break;
+            const n = self.ring.copy_cqes(&drain_cqes, 0) catch break;
+            if (n == 0) {
+                const req = linux.timespec{ .sec = 0, .nsec = 1_000_000 };
+                _ = linux.nanosleep(&req, null);
+                continue;
+            }
+            for (drain_cqes[0..n]) |cqe| {
+                self.handleClosingCqe(cqe.user_data);
+            }
+        }
+        for (0..MAX_CONNS) |ci| {
+            self.forceFreeConn(ci);
+        }
         self.ring.deinit();
         _ = linux.close(self.listen_fd);
     }
 
-    fn closeConn(self: *IoUringHttpServer, c: *ConnState) void {
+    fn forceFreeConn(self: *IoUringHttpServer, idx: usize) void {
+        var c = &self.conns[idx];
         if (!c.in_use) return;
-        _ = linux.close(c.fd);
+        if (c.req_id != 0) {
+            _ = self.engine.cancelRequest(c.req_id);
+            c.req_id = 0;
+        }
+        if (c.fd >= 0) _ = linux.close(c.fd);
         if (c.rx_buf.len > 0) self.allocator.free(c.rx_buf);
-        c.tx_queue.deinit(self.allocator);
+        c.tx_sending.deinit(self.allocator);
+        c.tx_pending.deinit(self.allocator);
         if (c.model_name.len > 0) self.allocator.free(c.model_name);
         c.stream_text_acc.deinit(self.allocator);
         c.* = .{};
+    }
+
+    fn tryFinalizeClose(self: *IoUringHttpServer, idx: usize) void {
+        const c = &self.conns[idx];
+        if (!c.in_use or !c.closing) return;
+        if (c.recv_armed or c.send_armed or c.poll_armed) return;
+        self.forceFreeConn(idx);
+    }
+
+    fn beginCloseConn(self: *IoUringHttpServer, idx: usize) void {
+        var c = &self.conns[idx];
+        if (!c.in_use) return;
+        if (c.req_id != 0) {
+            _ = self.engine.cancelRequest(c.req_id);
+            c.req_id = 0;
+        }
+        if (!c.closing) {
+            c.closing = true;
+            if (c.fd >= 0) {
+                _ = linux.shutdown(c.fd, linux.SHUT.RDWR);
+            }
+            if (c.recv_armed) {
+                _ = self.ring.cancel(SOCK_TAG_CANCEL_IGNORE, connTag(OP_RECV, c.gen, idx), 0) catch {};
+            }
+            if (c.send_armed) {
+                _ = self.ring.cancel(SOCK_TAG_CANCEL_IGNORE, connTag(OP_SEND, c.gen, idx), 0) catch {};
+            }
+            if (c.poll_armed) {
+                _ = self.ring.cancel(SOCK_TAG_CANCEL_IGNORE, connTag(OP_POLL, c.gen, idx), 0) catch {};
+            }
+        }
+        self.tryFinalizeClose(idx);
+    }
+
+    fn handleClosingCqe(self: *IoUringHttpServer, tag: u64) void {
+        if (tag < (@as(u64, 1) << 48)) return;
+        const op: u8 = @intCast((tag >> 48) & 0xFF);
+        const gen: u32 = @intCast((tag >> 16) & 0xFFFF_FFFF);
+        const idx: usize = @intCast(tag & 0xFFFF);
+        if (idx >= MAX_CONNS) return;
+        var c = &self.conns[idx];
+        if (!c.in_use or c.gen != gen) return;
+        switch (op) {
+            OP_RECV => c.recv_armed = false,
+            OP_SEND => c.send_armed = false,
+            OP_POLL => c.poll_armed = false,
+            else => {},
+        }
+        self.tryFinalizeClose(idx);
+    }
+
+    fn ensureRxCapacity(self: *IoUringHttpServer, c: *ConnState) !void {
+        std.debug.assert(!c.recv_armed);
+        const desired = @max(c.rx_expected_total, c.rx_len + RX_GROW_STEP);
+        if (desired <= c.rx_buf.len) return;
+        if (c.rx_len >= MAX_RX_BYTES) return error.PayloadTooLarge;
+        const capped_desired = @min(desired, MAX_RX_BYTES);
+        var new_cap = @max(c.rx_buf.len, RX_INIT_CAP);
+        while (new_cap < capped_desired) {
+            const doubled = new_cap * 2;
+            new_cap = if (doubled > MAX_RX_BYTES) MAX_RX_BYTES else doubled;
+        }
+        if (new_cap > c.rx_buf.len) {
+            c.rx_buf = try self.allocator.realloc(c.rx_buf, new_cap);
+        }
     }
 
     fn armAccept(self: *IoUringHttpServer) !void {
@@ -187,24 +342,108 @@ pub const IoUringHttpServer = struct {
 
     fn armRecv(self: *IoUringHttpServer, idx: usize) !void {
         var c = &self.conns[idx];
-        if (!c.in_use or c.recv_armed or c.rx_len >= c.rx_buf.len) return;
-        _ = try self.ring.recv(SOCK_TAG_RECV_BASE + idx, c.fd, .{ .buffer = c.rx_buf[c.rx_len..] }, 0);
+        if (!c.in_use or c.closing or c.recv_armed) return;
+        try self.ensureRxCapacity(c);
+        if (c.rx_len >= c.rx_buf.len) return error.PayloadTooLarge;
+        _ = try self.ring.recv(connTag(OP_RECV, c.gen, idx), c.fd, .{ .buffer = c.rx_buf[c.rx_len..] }, 0);
         c.recv_armed = true;
     }
 
     fn armSend(self: *IoUringHttpServer, idx: usize) !void {
         var c = &self.conns[idx];
-        if (!c.in_use or c.send_armed) return;
-        if (c.tx_off >= c.tx_queue.items.len) {
-            c.tx_queue.clearRetainingCapacity();
+        if (!c.in_use or c.closing or c.send_armed) return;
+        if (c.tx_off >= c.tx_sending.items.len) {
+            c.tx_sending.clearRetainingCapacity();
             c.tx_off = 0;
-            if (c.close_after_send) {
-                self.closeConn(c);
+            if (c.tx_pending.items.len == 0) {
+                if (c.close_after_send) {
+                    self.beginCloseConn(idx);
+                }
+                return;
             }
+            std.mem.swap(std.ArrayList(u8), &c.tx_sending, &c.tx_pending);
+        }
+        _ = try self.ring.send(connTag(OP_SEND, c.gen, idx), c.fd, c.tx_sending.items[c.tx_off..], linux.MSG.NOSIGNAL);
+        c.send_armed = true;
+    }
+
+    fn armDisconnectPoll(self: *IoUringHttpServer, idx: usize) !void {
+        var c = &self.conns[idx];
+        if (!c.in_use or c.closing or c.poll_armed) return;
+        const poll_mask: u32 = linux.EPOLL.RDHUP | linux.POLL.HUP | linux.POLL.ERR;
+        _ = try self.ring.poll_add(connTag(OP_POLL, c.gen, idx), c.fd, poll_mask);
+        c.poll_armed = true;
+    }
+
+    fn cancelDisconnectPoll(self: *IoUringHttpServer, idx: usize) void {
+        const c = &self.conns[idx];
+        if (!c.in_use or !c.poll_armed) return;
+        _ = self.ring.cancel(SOCK_TAG_CANCEL_IGNORE, connTag(OP_POLL, c.gen, idx), 0) catch {};
+    }
+
+    fn activeConnectionsCount(self: *const IoUringHttpServer) usize {
+        var n: usize = 0;
+        for (self.conns) |c| {
+            if (c.in_use and !c.closing) n += 1;
+        }
+        return n;
+    }
+
+    fn sendErrorResponse(
+        self: *IoUringHttpServer,
+        idx: usize,
+        status_line: []const u8,
+        err_type: []const u8,
+        message: []const u8,
+    ) void {
+        var c = &self.conns[idx];
+        if (!c.in_use or c.closing) return;
+        if (c.req_id != 0) {
+            _ = self.engine.cancelRequest(c.req_id);
+            c.req_id = 0;
+        }
+        cancel_err: {
+            const body = api.formatApiErrorJson(self.allocator, err_type, message) catch break :cancel_err;
+            defer self.allocator.free(body);
+            const resp = formatHttpJsonResponse(self.allocator, status_line, body, false) catch break :cancel_err;
+            defer self.allocator.free(resp);
+            c.tx_pending.appendSlice(self.allocator, resp) catch break :cancel_err;
+            c.close_after_send = true;
+            self.armSend(idx) catch {
+                self.beginCloseConn(idx);
+            };
             return;
         }
-        _ = try self.ring.send(SOCK_TAG_SEND_BASE + idx, c.fd, c.tx_queue.items[c.tx_off..], 0);
-        c.send_armed = true;
+        self.beginCloseConn(idx);
+    }
+
+    fn handleApiError(self: *IoUringHttpServer, idx: usize, err: anyerror) void {
+        switch (err) {
+            error.InvalidJsonBody, error.InvalidPrompt, error.InvalidArgs => {
+                self.http_err_400 += 1;
+                self.sendErrorResponse(idx, "400 Bad Request", "invalid_request_error", "invalid request JSON or prompt");
+            },
+            error.UnsupportedMediaType,
+            error.InvalidDataUri,
+            error.UnsupportedImageFormat,
+            error.UnsupportedPpm,
+            error.TruncatedImage,
+            error.InvalidPpmHeader,
+            error.InvalidBmp,
+            error.UnsupportedBmp,
+            error.InvalidPng,
+            error.UnsupportedPng,
+            error.InvalidImageDimensions,
+            error.InvalidMediaPayload,
+            => {
+                self.http_err_422 += 1;
+                self.sendErrorResponse(idx, "422 Unprocessable Entity", "invalid_media_error", "unsupported or malformed media payload");
+            },
+            else => {
+                self.http_err_500 += 1;
+                self.sendErrorResponse(idx, "500 Internal Server Error", "internal_error", @errorName(err));
+            },
+        }
     }
 
     fn encodePromptTokens(self: *IoUringHttpServer, prompt: []const u8, images: []const mm.DecodedImage) ![]u32 {
@@ -258,7 +497,6 @@ pub const IoUringHttpServer = struct {
         if (c.stream_dec) |*sd| {
             return try sd.pushToken(token_id);
         }
-        // Synthetic ASCII piece when no tokenizer loaded
         const ch: u8 = @intCast('a' + (token_id % 26));
         return try std.fmt.allocPrint(self.allocator, "{c}", .{ch});
     }
@@ -274,7 +512,7 @@ pub const IoUringHttpServer = struct {
                 defer self.allocator.free(body);
                 const resp = try formatHttpJsonResponse(self.allocator, "200 OK", body, parsed.keep_alive);
                 defer self.allocator.free(resp);
-                try c.tx_queue.appendSlice(self.allocator, resp);
+                try c.tx_pending.appendSlice(self.allocator, resp);
                 c.close_after_send = !parsed.keep_alive;
                 req.deinit();
                 try self.armSend(idx);
@@ -284,15 +522,41 @@ pub const IoUringHttpServer = struct {
                 defer self.allocator.free(body);
                 const resp = try formatHttpJsonResponse(self.allocator, "200 OK", body, parsed.keep_alive);
                 defer self.allocator.free(resp);
-                try c.tx_queue.appendSlice(self.allocator, resp);
+                try c.tx_pending.appendSlice(self.allocator, resp);
+                c.close_after_send = !parsed.keep_alive;
+                req.deinit();
+                try self.armSend(idx);
+            },
+            .metrics => {
+                const snap = api.ServerMetricsSnapshot{
+                    .engine = self.engine.snapshotMetrics(),
+                    .active_connections = self.activeConnectionsCount(),
+                    .http_err_400 = self.http_err_400,
+                    .http_err_413 = self.http_err_413,
+                    .http_err_422 = self.http_err_422,
+                    .http_err_500 = self.http_err_500,
+                };
+                const body = try api.formatPrometheusMetrics(self.allocator, snap);
+                defer self.allocator.free(body);
+                const resp = try formatHttpResponse(
+                    self.allocator,
+                    "200 OK",
+                    "text/plain; version=0.0.4; charset=utf-8",
+                    body,
+                    parsed.keep_alive,
+                );
+                defer self.allocator.free(resp);
+                try c.tx_pending.appendSlice(self.allocator, resp);
                 c.close_after_send = !parsed.keep_alive;
                 req.deinit();
                 try self.armSend(idx);
             },
             .not_found => {
-                const resp = try formatHttpJsonResponse(self.allocator, "404 Not Found", "{\"error\":\"not_found\"}\n", false);
+                const body = try api.formatApiErrorJson(self.allocator, "not_found_error", "unknown endpoint");
+                defer self.allocator.free(body);
+                const resp = try formatHttpJsonResponse(self.allocator, "404 Not Found", body, false);
                 defer self.allocator.free(resp);
-                try c.tx_queue.appendSlice(self.allocator, resp);
+                try c.tx_pending.appendSlice(self.allocator, resp);
                 c.close_after_send = true;
                 req.deinit();
                 try self.armSend(idx);
@@ -305,11 +569,16 @@ pub const IoUringHttpServer = struct {
                 // Ownership of `req.images` transfers cleanly to `enqueue`
                 const imgs = req.images;
                 req.images = &.{};
-                const rid = try self.engine.enqueue(prompt_ids, imgs, req.sampling, eos_id);
+                const rid = self.engine.enqueue(prompt_ids, imgs, req.sampling, eos_id) catch |err| {
+                    for (imgs) |*im| im.deinit();
+                    self.allocator.free(imgs);
+                    return err;
+                };
 
                 c.req_id = rid;
                 c.route = req.route;
                 c.stream = req.sampling.stream;
+                c.keep_alive = parsed.keep_alive;
                 if (c.model_name.len > 0) self.allocator.free(c.model_name);
                 c.model_name = req.model_name;
                 req.model_name = &.{};
@@ -317,14 +586,16 @@ pub const IoUringHttpServer = struct {
                 c.stream_text_acc.clearRetainingCapacity();
                 c.stream_dec = if (self.tok) |t| tok_mod.BpeTokenizer.StreamDecoder.init(t, self.allocator, true) else null;
 
+                try self.armDisconnectPoll(idx);
+
                 if (c.stream) {
                     const hdr = try formatHttpSseHeader(self.allocator);
                     defer self.allocator.free(hdr);
-                    try c.tx_queue.appendSlice(self.allocator, hdr);
+                    try c.tx_pending.appendSlice(self.allocator, hdr);
                     if (c.route == .anthropic_messages) {
                         const st_ev = try api.formatAnthropicSseStart(self.allocator, rid, c.model_name, c.prompt_tokens_n);
                         defer self.allocator.free(st_ev);
-                        try appendHttpChunk(self.allocator, &c.tx_queue, st_ev);
+                        try appendHttpChunk(self.allocator, &c.tx_pending, st_ev);
                     }
                     try self.armSend(idx);
                 }
@@ -340,7 +611,7 @@ pub const IoUringHttpServer = struct {
         for (deltas) |d| {
             var target_idx: ?usize = null;
             for (self.conns, 0..) |c, ci| {
-                if (c.in_use and c.req_id == d.req_id) {
+                if (c.in_use and !c.closing and c.req_id == d.req_id) {
                     target_idx = ci;
                     break;
                 }
@@ -356,7 +627,7 @@ pub const IoUringHttpServer = struct {
                         if (piece.len > 0) {
                             const sse = try api.formatOpenAiSseDelta(self.allocator, c.route == .chat_completions, c.req_id, c.model_name, piece, null);
                             defer self.allocator.free(sse);
-                            try appendHttpChunk(self.allocator, &c.tx_queue, sse);
+                            try appendHttpChunk(self.allocator, &c.tx_pending, sse);
                         }
                         if (d.finished) {
                             if (c.stream_dec) |*sd| {
@@ -365,36 +636,38 @@ pub const IoUringHttpServer = struct {
                                 if (rem.len > 0) {
                                     const sse_rem = try api.formatOpenAiSseDelta(self.allocator, c.route == .chat_completions, c.req_id, c.model_name, rem, null);
                                     defer self.allocator.free(sse_rem);
-                                    try appendHttpChunk(self.allocator, &c.tx_queue, sse_rem);
+                                    try appendHttpChunk(self.allocator, &c.tx_pending, sse_rem);
                                 }
                             }
                             const end_ev = try api.formatOpenAiSseDelta(self.allocator, c.route == .chat_completions, c.req_id, c.model_name, "", d.finish_reason);
                             defer self.allocator.free(end_ev);
-                            try appendHttpChunk(self.allocator, &c.tx_queue, end_ev);
-                            try appendHttpChunk(self.allocator, &c.tx_queue, "data: [DONE]\n\n");
-                            try c.tx_queue.appendSlice(self.allocator, "0\r\n\r\n");
+                            try appendHttpChunk(self.allocator, &c.tx_pending, end_ev);
+                            try appendHttpChunk(self.allocator, &c.tx_pending, "data: [DONE]\n\n");
+                            try c.tx_pending.appendSlice(self.allocator, "0\r\n\r\n");
                             c.close_after_send = true;
                             c.req_id = 0;
+                            self.cancelDisconnectPoll(ci);
                         }
                     },
                     .anthropic_messages => {
                         if (piece.len > 0) {
                             const sse = try api.formatAnthropicSseDelta(self.allocator, piece);
                             defer self.allocator.free(sse);
-                            try appendHttpChunk(self.allocator, &c.tx_queue, sse);
+                            try appendHttpChunk(self.allocator, &c.tx_pending, sse);
                         }
                         if (d.finished) {
                             const stop_ev = try api.formatAnthropicSseStop(self.allocator, d.completion_tokens, if (std.mem.eql(u8, d.finish_reason, "stop")) "end_turn" else "max_tokens");
                             defer self.allocator.free(stop_ev);
-                            try appendHttpChunk(self.allocator, &c.tx_queue, stop_ev);
-                            try c.tx_queue.appendSlice(self.allocator, "0\r\n\r\n");
+                            try appendHttpChunk(self.allocator, &c.tx_pending, stop_ev);
+                            try c.tx_pending.appendSlice(self.allocator, "0\r\n\r\n");
                             c.close_after_send = true;
                             c.req_id = 0;
+                            self.cancelDisconnectPoll(ci);
                         }
                     },
                     else => {},
                 }
-                try self.armSend(ci);
+                self.armSend(ci) catch self.beginCloseConn(ci);
             } else {
                 try c.stream_text_acc.appendSlice(self.allocator, piece);
                 if (d.finished) {
@@ -410,11 +683,16 @@ pub const IoUringHttpServer = struct {
                         else => return,
                     };
                     defer self.allocator.free(json_body);
-                    const http_resp = try formatHttpJsonResponse(self.allocator, "200 OK", json_body, true);
+                    const http_resp = try formatHttpJsonResponse(self.allocator, "200 OK", json_body, c.keep_alive);
                     defer self.allocator.free(http_resp);
-                    try c.tx_queue.appendSlice(self.allocator, http_resp);
+                    try c.tx_pending.appendSlice(self.allocator, http_resp);
+                    c.close_after_send = !c.keep_alive;
                     c.req_id = 0;
-                    try self.armSend(ci);
+                    self.cancelDisconnectPoll(ci);
+                    self.armSend(ci) catch self.beginCloseConn(ci);
+                    if (c.in_use and !c.closing and !c.close_after_send) {
+                        self.armRecv(ci) catch self.beginCloseConn(ci);
+                    }
                 }
             }
         }
@@ -427,18 +705,26 @@ pub const IoUringHttpServer = struct {
 
         while (!stop_flag.load(.acquire)) {
             if (!self.engine.hasActiveWork() and !self.timeout_armed) {
-                _ = try self.ring.timeout(SOCK_TAG_TIMEOUT, &idle_ts, 0, 0);
+                _ = self.ring.timeout(SOCK_TAG_TIMEOUT, &idle_ts, 0, 0) catch {};
                 self.timeout_armed = true;
             }
-            _ = try self.ring.submit();
+            _ = self.ring.submit() catch |err| switch (err) {
+                error.SignalInterrupt => 0,
+                else => return err,
+            };
 
             const wait_n: u32 = if (self.engine.hasActiveWork()) 0 else 1;
-            const n_cqe = try self.ring.copy_cqes(&cqes, wait_n);
+            const n_cqe = self.ring.copy_cqes(&cqes, wait_n) catch |err| switch (err) {
+                error.SignalInterrupt => 0,
+                else => return err,
+            };
 
             for (cqes[0..n_cqe]) |cqe| {
                 const tag = cqe.user_data;
                 if (tag == SOCK_TAG_TIMEOUT) {
                     self.timeout_armed = false;
+                    continue;
+                } else if (tag == SOCK_TAG_CANCEL_IGNORE) {
                     continue;
                 } else if (tag == SOCK_TAG_ACCEPT) {
                     self.accept_armed = false;
@@ -455,54 +741,127 @@ pub const IoUringHttpServer = struct {
                             }
                         }
                         if (slot_opt) |ci| {
-                            self.conns[ci] = .{
-                                .in_use = true,
-                                .fd = cfd,
-                                .rx_buf = try self.allocator.alloc(u8, RX_BUF_CAP),
-                            };
-                            try self.armRecv(ci);
+                            const rx_mem = self.allocator.alloc(u8, RX_INIT_CAP) catch null;
+                            if (rx_mem) |buf| {
+                                const gen = self.next_gen;
+                                self.next_gen +%= 1;
+                                if (self.next_gen == 0) self.next_gen = 1;
+                                self.conns[ci] = .{
+                                    .in_use = true,
+                                    .gen = gen,
+                                    .fd = cfd,
+                                    .rx_buf = buf,
+                                };
+                                self.armRecv(ci) catch self.beginCloseConn(ci);
+                            } else {
+                                _ = linux.close(cfd);
+                            }
                         } else {
                             _ = linux.close(cfd);
                         }
                     }
                     try self.armAccept();
-                } else if (tag >= SOCK_TAG_RECV_BASE and tag < SOCK_TAG_SEND_BASE) {
-                    const ci: usize = @intCast(tag - SOCK_TAG_RECV_BASE);
+                } else if (tag >= (@as(u64, 1) << 48)) {
+                    const op: u8 = @intCast((tag >> 48) & 0xFF);
+                    const gen: u32 = @intCast((tag >> 16) & 0xFFFF_FFFF);
+                    const ci: usize = @intCast(tag & 0xFFFF);
+                    if (ci >= MAX_CONNS) continue;
                     var c = &self.conns[ci];
-                    if (!c.in_use) continue;
-                    c.recv_armed = false;
-                    if (cqe.res <= 0) {
-                        self.closeConn(c);
-                        continue;
-                    }
-                    c.rx_len += @intCast(cqe.res);
+                    if (!c.in_use or c.gen != gen) continue;
 
-                    while (c.in_use and c.rx_len > 0) {
-                        const pr = try parseHttpRequest(c.rx_buf[0..c.rx_len]);
-                        if (!pr.complete) break;
-                        try self.handleCompleteRequest(ci, pr);
-                        if (pr.total_consumed < c.rx_len) {
-                            const rem = c.rx_len - pr.total_consumed;
-                            std.mem.copyForwards(u8, c.rx_buf[0..rem], c.rx_buf[pr.total_consumed..c.rx_len]);
-                            c.rx_len = rem;
-                        } else {
-                            c.rx_len = 0;
-                        }
+                    switch (op) {
+                        OP_RECV => {
+                            c.recv_armed = false;
+                            if (c.closing) {
+                                self.tryFinalizeClose(ci);
+                                continue;
+                            }
+                            if (cqe.res <= 0) {
+                                self.beginCloseConn(ci);
+                                continue;
+                            }
+                            c.rx_len += @intCast(cqe.res);
+
+                            while (c.in_use and !c.closing and c.rx_len > 0) {
+                                const pr = parseHttpRequest(c.rx_buf[0..c.rx_len]) catch |err| {
+                                    switch (err) {
+                                        error.PayloadTooLarge => {
+                                            self.http_err_413 += 1;
+                                            self.sendErrorResponse(ci, "413 Content Too Large", "payload_too_large", "request body exceeds 64 MiB limit");
+                                        },
+                                        error.HeadersTooLarge => {
+                                            self.http_err_400 += 1;
+                                            self.sendErrorResponse(ci, "400 Bad Request", "invalid_request_error", "HTTP headers exceed 64 KiB limit");
+                                        },
+                                        error.MalformedHttp => {
+                                            self.http_err_400 += 1;
+                                            self.sendErrorResponse(ci, "400 Bad Request", "invalid_request_error", "malformed HTTP request");
+                                        },
+                                    }
+                                    c.rx_len = 0;
+                                    c.rx_expected_total = 0;
+                                    break;
+                                };
+                                if (!pr.complete) {
+                                    c.rx_expected_total = pr.expected_total_bytes;
+                                    break;
+                                }
+                                c.rx_expected_total = 0;
+
+                                var handle_failed = false;
+                                self.handleCompleteRequest(ci, pr) catch |err| {
+                                    handle_failed = true;
+                                    self.handleApiError(ci, err);
+                                };
+                                if (handle_failed) {
+                                    c.rx_len = 0;
+                                    break;
+                                }
+                                if (pr.total_consumed < c.rx_len) {
+                                    const rem = c.rx_len - pr.total_consumed;
+                                    std.mem.copyForwards(u8, c.rx_buf[0..rem], c.rx_buf[pr.total_consumed..c.rx_len]);
+                                    c.rx_len = rem;
+                                } else {
+                                    c.rx_len = 0;
+                                }
+                            }
+                            if (c.in_use and !c.closing and !c.close_after_send and c.req_id == 0) {
+                                self.armRecv(ci) catch |err| {
+                                    if (err == error.PayloadTooLarge) {
+                                        self.http_err_413 += 1;
+                                        self.sendErrorResponse(ci, "413 Content Too Large", "payload_too_large", "request exceeds receive buffer limit");
+                                    } else {
+                                        self.beginCloseConn(ci);
+                                    }
+                                };
+                            }
+                        },
+                        OP_SEND => {
+                            c.send_armed = false;
+                            if (c.closing) {
+                                self.tryFinalizeClose(ci);
+                                continue;
+                            }
+                            if (cqe.res <= 0) {
+                                self.beginCloseConn(ci);
+                                continue;
+                            }
+                            c.tx_off += @intCast(cqe.res);
+                            self.armSend(ci) catch self.beginCloseConn(ci);
+                        },
+                        OP_POLL => {
+                            c.poll_armed = false;
+                            if (c.closing) {
+                                self.tryFinalizeClose(ci);
+                                continue;
+                            }
+                            const ecanceled: i32 = -@as(i32, @intFromEnum(linux.E.CANCELED));
+                            if (cqe.res != ecanceled) {
+                                self.beginCloseConn(ci);
+                            }
+                        },
+                        else => {},
                     }
-                    if (c.in_use and !c.close_after_send and c.req_id == 0) {
-                        try self.armRecv(ci);
-                    }
-                } else if (tag >= SOCK_TAG_SEND_BASE) {
-                    const ci: usize = @intCast(tag - SOCK_TAG_SEND_BASE);
-                    var c = &self.conns[ci];
-                    if (!c.in_use) continue;
-                    c.send_armed = false;
-                    if (cqe.res <= 0) {
-                        self.closeConn(c);
-                        continue;
-                    }
-                    c.tx_off += @intCast(cqe.res);
-                    try self.armSend(ci);
                 }
             }
 
@@ -524,11 +883,11 @@ const ClientTestCtx = struct {
     passed_checks: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 };
 
-fn tcpExchange(allocator: std.mem.Allocator, port: u16, req_bytes: []const u8, expect_substr: []const u8) ![]u8 {
+fn connectLoopback(port: u16) !linux.fd_t {
     const s_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, linux.IPPROTO.TCP);
     if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
     const fd: linux.fd_t = @intCast(s_rc);
-    defer _ = linux.close(fd);
+    errdefer _ = linux.close(fd);
 
     const sa = linux.sockaddr.in{
         .family = linux.AF.INET,
@@ -536,41 +895,64 @@ fn tcpExchange(allocator: std.mem.Allocator, port: u16, req_bytes: []const u8, e
         .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
     };
     if (linux.errno(linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return error.ConnectFailed;
+    return fd;
+}
 
+fn writeAllFd(fd: linux.fd_t, data: []const u8) !void {
     var woff: usize = 0;
-    while (woff < req_bytes.len) {
-        const wrc = linux.write(fd, req_bytes[woff..].ptr, req_bytes.len - woff);
+    while (woff < data.len) {
+        const wrc = linux.write(fd, data[woff..].ptr, data.len - woff);
         if (linux.errno(wrc) != .SUCCESS) return error.WriteFailed;
         woff += wrc;
     }
+}
+
+fn tcpExchange(allocator: std.mem.Allocator, port: u16, req_bytes: []const u8, expect_substr: []const u8) ![]u8 {
+    const fd = try connectLoopback(port);
+    defer _ = linux.close(fd);
+
+    try writeAllFd(fd, req_bytes);
 
     var resp = std.ArrayList(u8).empty;
     errdefer resp.deinit(allocator);
     var tmp: [4096]u8 = undefined;
     var tries: usize = 0;
-    while (tries < 2000) : (tries += 1) {
+    while (tries < 4000) : (tries += 1) {
         const rrc = linux.read(fd, &tmp, tmp.len);
         const er = linux.errno(rrc);
         if (er != .SUCCESS) return error.ReadFailed;
         if (rrc == 0) break;
         try resp.appendSlice(allocator, tmp[0..rrc]);
-        if (std.mem.indexOf(u8, resp.items, expect_substr) != null) {
-            if (std.mem.indexOf(u8, req_bytes, "/health") != null or std.mem.indexOf(u8, req_bytes, "/v1/models") != null or std.mem.indexOf(u8, resp.items, "\n\r\n") != null or std.mem.indexOf(u8, resp.items, "}\n") != null) {
-                if (std.mem.indexOf(u8, req_bytes, "\"stream\":true") == null or std.mem.indexOf(u8, resp.items, "0\r\n\r\n") != null) {
-                    break;
-                }
-            }
-        }
     }
     if (std.mem.indexOf(u8, resp.items, expect_substr) == null) return error.AssertionFailed;
     return try resp.toOwnedSlice(allocator);
+}
+
+fn clientDisconnectMidStream(allocator: std.mem.Allocator, port: u16) !void {
+    const fd = try connectLoopback(port);
+    const body = "{\"model\":\"inkling-2-mini\",\"prompt\":\"Stream cancel check\",\"max_tokens\":64,\"temperature\":0,\"stream\":true}";
+    const req = try std.fmt.allocPrint(allocator, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+    defer allocator.free(req);
+    try writeAllFd(fd, req);
+
+    var hdr_buf = std.ArrayList(u8).empty;
+    defer hdr_buf.deinit(allocator);
+    var tmp: [1024]u8 = undefined;
+    while (hdr_buf.items.len < 4096) {
+        const rrc = linux.read(fd, &tmp, tmp.len);
+        if (linux.errno(rrc) != .SUCCESS or rrc == 0) break;
+        try hdr_buf.appendSlice(allocator, tmp[0..rrc]);
+        if (std.mem.indexOf(u8, hdr_buf.items, "HTTP/1.1 200 OK") != null) break;
+    }
+    _ = linux.close(fd);
+    if (std.mem.indexOf(u8, hdr_buf.items, "HTTP/1.1 200 OK") == null) return error.AssertionFailed;
 }
 
 fn clientTestThreadFn(ctx: *ClientTestCtx) void {
     defer ctx.stop_flag.store(true, .release);
     const alloc = std.heap.page_allocator;
 
-    // 1. GET /health & GET /v1/models
+    // 1. GET /health
     const r1 = tcpExchange(alloc, ctx.port, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "\"zero_rocm\":true") catch {
         ctx.err_flag.store(1, .release);
         return;
@@ -578,6 +960,7 @@ fn clientTestThreadFn(ctx: *ClientTestCtx) void {
     alloc.free(r1);
     _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
 
+    // 2. GET /v1/models
     const r2 = tcpExchange(alloc, ctx.port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "inkling-2-mini") catch {
         ctx.err_flag.store(2, .release);
         return;
@@ -585,8 +968,16 @@ fn clientTestThreadFn(ctx: *ClientTestCtx) void {
     alloc.free(r2);
     _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
 
-    // 2. POST /v1/completions (non-streaming)
-    const c_body = "{\"model\":\"inkling-2-mini\",\"prompt\":\"Hello HIX2\",\"max_tokens\":4,\"temperature\":0,\"stream\":false}";
+    // 3. POST /v1/completions with >600 KiB body (exercises growable RX buffer past 512 KiB)
+    const pad_len: usize = 620 * 1024;
+    const c_core = "{\"model\":\"inkling-2-mini\",\"prompt\":\"Hello HIX2\",\"max_tokens\":4,\"temperature\":0,\"stream\":false}";
+    const c_body = alloc.alloc(u8, pad_len + c_core.len) catch {
+        ctx.err_flag.store(3, .release);
+        return;
+    };
+    defer alloc.free(c_body);
+    @memset(c_body[0..pad_len], ' ');
+    @memcpy(c_body[pad_len..], c_core);
     const c_req = std.fmt.allocPrint(alloc, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ c_body.len, c_body }) catch {
         ctx.err_flag.store(3, .release);
         return;
@@ -599,7 +990,7 @@ fn clientTestThreadFn(ctx: *ClientTestCtx) void {
     alloc.free(r3);
     _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
 
-    // 3. POST /v1/chat/completions (streaming SSE + multimodal base64 PPM image -> Queue 1 ViT!)
+    // 4. POST /v1/chat/completions (streaming SSE + multimodal image_url -> Queue 1 ViT)
     const ppm_raw = "P6\n1 1\n255\n\x40\x80\xC0";
     var b64_buf: [64]u8 = undefined;
     const b64 = std.base64.standard.Encoder.encode(&b64_buf, ppm_raw);
@@ -620,18 +1011,100 @@ fn clientTestThreadFn(ctx: *ClientTestCtx) void {
     alloc.free(r4);
     _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
 
-    // 4. POST /v1/messages (Anthropic SSE stream)
-    const a_body = "{\"model\":\"inkling-2-mini\",\"stream\":true,\"max_tokens\":4,\"system\":\"Be brief\",\"messages\":[{\"role\":\"user\",\"content\":\"Ping\"}]}";
-    const a_req = std.fmt.allocPrint(alloc, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ a_body.len, a_body }) catch {
+    // 5. POST /v1/chat/completions (streaming SSE + video_url 2-frame list -> Queue 1 ViT)
+    const vid_body = std.fmt.allocPrint(
+        alloc,
+        "{{\"model\":\"inkling-2-mini\",\"stream\":true,\"max_tokens\":4,\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"video_url\",\"video_url\":{{\"frames\":[\"data:image/x-portable-pixmap;base64,{s}\",\"data:image/x-portable-pixmap;base64,{s}\"]}}}},{{\"type\":\"text\",\"text\":\"Clip\"}}]}}]}}",
+        .{ b64, b64 },
+    ) catch {
         ctx.err_flag.store(8, .release);
         return;
     };
-    defer alloc.free(a_req);
-    const r5 = tcpExchange(alloc, ctx.port, a_req, "event: message_stop") catch {
+    defer alloc.free(vid_body);
+    const vid_req = std.fmt.allocPrint(alloc, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ vid_body.len, vid_body }) catch {
         ctx.err_flag.store(9, .release);
         return;
     };
+    defer alloc.free(vid_req);
+    const r5 = tcpExchange(alloc, ctx.port, vid_req, "data: [DONE]") catch {
+        ctx.err_flag.store(10, .release);
+        return;
+    };
     alloc.free(r5);
+    _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
+
+    // 6. POST /v1/messages (Anthropic SSE stream)
+    const a_body = "{\"model\":\"inkling-2-mini\",\"stream\":true,\"max_tokens\":4,\"system\":\"Be brief\",\"messages\":[{\"role\":\"user\",\"content\":\"Ping\"}]}";
+    const a_req = std.fmt.allocPrint(alloc, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ a_body.len, a_body }) catch {
+        ctx.err_flag.store(11, .release);
+        return;
+    };
+    defer alloc.free(a_req);
+    const r6 = tcpExchange(alloc, ctx.port, a_req, "event: message_stop") catch {
+        ctx.err_flag.store(12, .release);
+        return;
+    };
+    alloc.free(r6);
+    _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
+
+    // 7. Malformed JSON -> HTTP 400
+    const bad_json = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{not-json";
+    const r7 = tcpExchange(alloc, ctx.port, bad_json, "HTTP/1.1 400 Bad Request") catch {
+        ctx.err_flag.store(13, .release);
+        return;
+    };
+    alloc.free(r7);
+    _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
+
+    // 8. Oversized Content-Length -> HTTP 413
+    const too_big = "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\n{}";
+    const r8 = tcpExchange(alloc, ctx.port, too_big, "HTTP/1.1 413 Content Too Large") catch {
+        ctx.err_flag.store(14, .release);
+        return;
+    };
+    alloc.free(r8);
+    _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
+
+    // 9. Corrupt base64/image -> HTTP 422
+    const bad_img_body = "{\"model\":\"inkling-2-mini\",\"max_tokens\":4,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAAA\"}}]}]}";
+    const bad_img_req = std.fmt.allocPrint(alloc, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ bad_img_body.len, bad_img_body }) catch {
+        ctx.err_flag.store(15, .release);
+        return;
+    };
+    defer alloc.free(bad_img_req);
+    const r9 = tcpExchange(alloc, ctx.port, bad_img_req, "HTTP/1.1 422 Unprocessable Entity") catch {
+        ctx.err_flag.store(16, .release);
+        return;
+    };
+    alloc.free(r9);
+    _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
+
+    // 10. Mid-stream client disconnect cancellation + Prometheus GET /metrics check
+    clientDisconnectMidStream(alloc, ctx.port) catch {
+        ctx.err_flag.store(17, .release);
+        return;
+    };
+    var cancelled_ok = false;
+    var poll_i: usize = 0;
+    while (poll_i < 25) : (poll_i += 1) {
+        const req_ts = linux.timespec{ .sec = 0, .nsec = 25_000_000 };
+        _ = linux.nanosleep(&req_ts, null);
+        const rm = tcpExchange(alloc, ctx.port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "hix2_requests_cancelled_total") catch continue;
+        defer alloc.free(rm);
+        const has_cancel = std.mem.indexOf(u8, rm, "hix2_requests_cancelled_total 1") != null;
+        const has_400 = std.mem.indexOf(u8, rm, "hix2_http_errors_total{code=\"400\"} 1") != null;
+        const has_413 = std.mem.indexOf(u8, rm, "hix2_http_errors_total{code=\"413\"} 1") != null;
+        const has_422 = std.mem.indexOf(u8, rm, "hix2_http_errors_total{code=\"422\"} 1") != null;
+        const has_vis = std.mem.indexOf(u8, rm, "hix2_vision_calls_total 2") != null;
+        if (has_cancel and has_400 and has_413 and has_422 and has_vis) {
+            cancelled_ok = true;
+            break;
+        }
+    }
+    if (!cancelled_ok) {
+        ctx.err_flag.store(18, .release);
+        return;
+    }
     _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
 }
 
@@ -656,32 +1129,46 @@ pub fn runServerLoopbackSelfTest(
 
     const err_code = ctx.err_flag.load(.acquire);
     const checks = ctx.passed_checks.load(.acquire);
-    if (err_code != 0 or checks != 5) {
-        try out.print("FAIL io_uring_server loopback: err={d} checks={d}/5\n", .{ err_code, checks });
+    if (err_code != 0 or checks != 10) {
+        try out.print("FAIL io_uring_server loopback: err={d} checks={d}/10\n", .{ err_code, checks });
         return error.VerificationFailed;
     }
     engine.clearRadixCache();
     const free_after = engine.m.pager.freeBlocksRemaining(5);
-    if (free_before != free_after) return error.VerificationFailed;
+    if (free_before != free_after) {
+        try out.print("FAIL io_uring_server KV leak rank 0: before={d} after={d}\n", .{ free_before, free_after });
+        return error.VerificationFailed;
+    }
     if (engine.tp) |*tp| {
         for (1..tp.world) |r| {
-            if (tp.models[r].pager.freeBlocksRemaining(5) != free_before) return error.VerificationFailed;
+            const rf = tp.models[r].pager.freeBlocksRemaining(5);
+            if (rf != free_before) {
+                try out.print("FAIL io_uring_server KV leak rank {d}: before={d} after={d}\n", .{ r, free_before, rf });
+                return error.VerificationFailed;
+            }
         }
     }
 
     try out.print(
-        "[PASS] io_uring_server_e2e (port={d} checks=5/5 health+models+completions+chat_multimodal_sse+anthropic_sse): vision_calls={d} kv_leaks=0\n",
-        .{ srv.bound_port, engine.total_vision_calls },
+        "[PASS] io_uring_server_e2e (port={d} checks=10/10 health+models+large_rx+img_sse+video_sse+anthropic_sse+400+413+422+cancel_metrics): vision_calls={d} cancelled={d} kv_leaks=0\n",
+        .{ srv.bound_port, engine.total_vision_calls, engine.total_requests_cancelled },
     );
 }
 
-test "HTTP/1.1 parser handles partial & complete Content-Length frames" {
+test "HTTP/1.1 parser handles partial, complete, and hardened error Content-Length frames" {
     const partial = try parseHttpRequest("POST /v1/completions HTTP/1.1\r\nContent-Length: 5\r\n\r\nabc");
     try std.testing.expect(!partial.complete);
+    try std.testing.expectEqual(@as(usize, 57), partial.expected_total_bytes);
 
     const full = try parseHttpRequest("POST /v1/completions HTTP/1.1\r\nContent-Length: 5\r\n\r\nhelloextra");
     try std.testing.expect(full.complete);
     try std.testing.expectEqualStrings("POST", full.method);
     try std.testing.expectEqualStrings("/v1/completions", full.target);
     try std.testing.expectEqualStrings("hello", full.body);
+
+    try std.testing.expectError(error.PayloadTooLarge, parseHttpRequest("POST /v1/completions HTTP/1.1\r\nContent-Length: 999999999\r\n\r\n{}"));
+    try std.testing.expectError(error.MalformedHttp, parseHttpRequest("POST /v1/completions HTTP/1.1\r\nContent-Length: nope\r\n\r\n{}"));
+
+    const huge_hdr: [MAX_HEADER_BYTES + 1]u8 = @splat('A');
+    try std.testing.expectError(error.HeadersTooLarge, parseHttpRequest(&huge_hdr));
 }

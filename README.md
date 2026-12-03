@@ -17,7 +17,7 @@ flowchart LR
 - **Zero-ROCm Production Runtime:** Pure Zig `0.17.1` host (`zero_rocm_maps=true`) talking directly to `/dev/kfd` usermode AQL queues and 64-bit PCIe doorbells — shipped as a native glibc binary, a static `x86_64-linux-musl` binary, and a `25.7MB` distroless container (`4.68MB` content).
 - **Offline Wave32 RDNA2 Kernels:** Compiled offline to static `.hsaco` objects (`0B` register scratch, `v_dot2_f32_f16`, `sdot4`, `v_perm_b32`, zero-LDS `FWHT-128`, Infinity Cache L3 Split-KV up to `128K`+ context).
 - **Zero-Intermediate Decode & Chunked Prefill:** Persistent 72-CU megakernel spanning all 48 visits with inline P2P push/reduce (`TP=1, 2, 4`), plus `sdot4` A8 prefill with VCN 3.0 probe and async ViT embed injection.
-- **Native OpenAI & Anthropic APIs:** Non-blocking Linux `io_uring` server supporting `/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions` (multimodal SSE), and `/v1/messages` (Anthropic SSE).
+- **Native OpenAI & Anthropic APIs:** Non-blocking Linux `io_uring` server supporting `/health`, `/metrics` (Prometheus), `/v1/models`, `/v1/completions`, `/v1/chat/completions` (`image_url` + `video_url` SSE), and `/v1/messages` (Anthropic SSE), with mid-stream disconnect cancellation and structured `400`/`413`/`422`/`500` errors.
 
 > **Note:** An optional `--backend hip` (`dlopen("libamdhip64.so")`) path exists in native glibc builds strictly for profiler (`rocprofv3`/`rocprof`) and debugger (`rocgdb`) compatibility and is disabled in static `musl`/distroless builds.
 
