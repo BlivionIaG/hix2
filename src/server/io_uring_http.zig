@@ -19,6 +19,9 @@ pub const ServerConfig = struct {
     max_conns: usize = MAX_CONNS,
     max_header_bytes: usize = MAX_HEADER_BYTES,
     max_body_bytes: usize = MAX_BODY_BYTES,
+    served_model_name: []const u8 = "inkling-2-mini",
+    default_eos_id: ?u32 = null,
+    image_token_id: u32 = cfg.image_token_id,
 
     pub fn validate(self: ServerConfig) !ServerConfig {
         if (self.max_conns == 0 or self.max_conns > 1024) return error.InvalidArgs;
@@ -183,6 +186,9 @@ pub const IoUringHttpServer = struct {
     conns: []ConnState,
     max_header_bytes: usize = MAX_HEADER_BYTES,
     max_body_bytes: usize = MAX_BODY_BYTES,
+    served_model_name: []const u8 = "inkling-2-mini",
+    default_eos_id: ?u32 = null,
+    image_token_id: u32 = cfg.image_token_id,
     engine: *sched.ContinuousBatchEngine,
     tok: ?*const tok_mod.BpeTokenizer,
     accept_armed: bool = false,
@@ -261,6 +267,9 @@ pub const IoUringHttpServer = struct {
             .conns = conns,
             .max_header_bytes = sc.max_header_bytes,
             .max_body_bytes = sc.max_body_bytes,
+            .served_model_name = sc.served_model_name,
+            .default_eos_id = sc.default_eos_id,
+            .image_token_id = sc.image_token_id,
             .engine = engine,
             .tok = tok,
         };
@@ -514,7 +523,7 @@ pub const IoUringHttpServer = struct {
                     if (next_pos < prompt.len) {
                         const n_cells: usize = if (img_idx < images.len) images[img_idx].cellCount() else 1;
                         img_idx += 1;
-                        for (0..n_cells) |_| try ids.append(self.allocator, cfg.image_token_id);
+                        for (0..n_cells) |_| try ids.append(self.allocator, self.image_token_id);
                         cursor = next_pos + marker.len;
                     } else {
                         break;
@@ -551,7 +560,7 @@ pub const IoUringHttpServer = struct {
 
     fn handleCompleteRequest(self: *IoUringHttpServer, idx: usize, parsed: HttpParseResult) !void {
         var c = &self.conns[idx];
-        var req = try api.parseApiRequest(self.allocator, parsed.method, parsed.target, parsed.body);
+        var req = try api.parseApiRequestWithDefault(self.allocator, parsed.method, parsed.target, parsed.body, self.served_model_name);
         errdefer req.deinit();
 
         switch (req.route) {
@@ -566,7 +575,7 @@ pub const IoUringHttpServer = struct {
                 try self.armSend(idx);
             },
             .models => {
-                const body = try api.formatModelsJson(self.allocator);
+                const body = try api.formatModelsJson(self.allocator, self.served_model_name);
                 defer self.allocator.free(body);
                 const resp = try formatHttpJsonResponse(self.allocator, "200 OK", body, parsed.keep_alive);
                 defer self.allocator.free(resp);
@@ -612,7 +621,7 @@ pub const IoUringHttpServer = struct {
             .completions, .chat_completions, .anthropic_messages => {
                 const prompt_ids = try self.encodePromptTokens(req.prompt_text, req.images);
                 defer self.allocator.free(prompt_ids);
-                const eos_id = if (self.tok) |t| t.eos_id else null;
+                const eos_id = (if (self.tok) |t| t.eos_id else null) orelse self.default_eos_id;
 
                 // Ownership of `req.images` transfers cleanly to `enqueue`
                 const imgs = req.images;
@@ -929,6 +938,9 @@ const ClientTestCtx = struct {
     stop_flag: *std.atomic.Value(bool),
     has_vcn: bool = false,
     max_body_bytes: usize = MAX_BODY_BYTES,
+    served_model_name: []const u8 = "inkling-2-mini",
+    default_eos_id: ?u32 = null,
+    image_token_id: u32 = cfg.image_token_id,
     err_flag: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     passed_checks: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 };
@@ -1011,7 +1023,7 @@ fn clientTestThreadFn(ctx: *ClientTestCtx) void {
     _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
 
     // 2. GET /v1/models
-    const r2 = tcpExchange(alloc, ctx.port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "inkling-2-mini") catch {
+    const r2 = tcpExchange(alloc, ctx.port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", ctx.served_model_name) catch {
         ctx.err_flag.store(2, .release);
         return;
     };
@@ -1200,6 +1212,7 @@ pub fn runServerLoopbackSelfTest(
         .stop_flag = &stop_flag,
         .has_vcn = has_vcn,
         .max_body_bytes = srv.max_body_bytes,
+        .served_model_name = srv_cfg.served_model_name,
     };
     const thr = try std.Thread.spawn(.{}, clientTestThreadFn, .{&ctx});
     try srv.run(&stop_flag);

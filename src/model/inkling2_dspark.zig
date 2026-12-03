@@ -2700,3 +2700,125 @@ test "dspark verifyStochasticFiltered with hot-vocab expansion, softcap, and top
     try std.testing.expect(res.n_accepted <= 1);
     try std.testing.expect(res.bonus_or_fix_tok < V);
 }
+
+pub const DraftVocabSource = enum {
+    none,
+    npy_file,
+    embedded_pack,
+    computed_from_markov_w1,
+
+    pub fn label(self: DraftVocabSource) []const u8 {
+        return switch (self) {
+            .none => "full",
+            .npy_file => "npy",
+            .embedded_pack => "embedded",
+            .computed_from_markov_w1 => "auto-w1",
+        };
+    }
+};
+
+pub const DraftVocabResolution = struct {
+    ids: ?[]u32,
+    source: DraftVocabSource,
+};
+
+/// Resolves the DSpark hot-vocab token subset in priority order:
+/// 1) explicit `--draft-vocab full|none` -> disabled (`null`),
+/// 2) explicit `--draft-vocab path.npy`,
+/// 3) embedded `mtp.draft_vocab_ids` in `.hix2pack`,
+/// 4) automatic ranking from `mtp.w1` in legacy `.hix2pack` files.
+pub fn resolveDraftVocabIds(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    pack: *const hix2pack.Hix2PackStream,
+    draft_vocab_path: ?[]const u8,
+    vocab_size: u32,
+) !DraftVocabResolution {
+    if (draft_vocab_path) |dvp| {
+        if (std.ascii.eqlIgnoreCase(dvp, "full") or std.ascii.eqlIgnoreCase(dvp, "none")) {
+            return .{ .ids = null, .source = .none };
+        }
+        return .{
+            .ids = try loadNpyInt32File(allocator, io, dvp),
+            .source = .npy_file,
+        };
+    }
+
+    if (pack.getEntry("mtp.draft_vocab_ids")) |e| {
+        if (e.dtype == .u32 and e.byte_len >= 4 and (e.byte_len % 4) == 0) {
+            const ids = try allocator.alloc(u32, @intCast(e.byte_len / 4));
+            errdefer allocator.free(ids);
+            try pack.readEntryInto(e, std.mem.sliceAsBytes(ids));
+            return .{ .ids = ids, .source = .embedded_pack };
+        }
+    }
+
+    if (pack.getEntry("mtp.w1")) |e| {
+        if (e.dtype == .f16 and e.ndim >= 2 and e.shape[1] > 0 and (e.byte_len % 2) == 0) {
+            const w1_u16 = try allocator.alloc(u16, @intCast(e.byte_len / 2));
+            defer allocator.free(w1_u16);
+            try pack.readEntryInto(e, std.mem.sliceAsBytes(w1_u16));
+            const eff_vocab: u32 = if (vocab_size > 0) vocab_size else @intCast(e.shape[0]);
+            const ids = try hix2pack.computeHotVocabIdsFromMarkovW1(
+                allocator,
+                w1_u16,
+                @intCast(e.shape[1]),
+                eff_vocab,
+                hix2pack.DEFAULT_DRAFT_VOCAB_SIZE,
+            );
+            return .{ .ids = ids, .source = .computed_from_markov_w1 };
+        }
+    }
+
+    return .{ .ids = null, .source = .none };
+}
+
+test "resolveDraftVocabIds prefers embedded entry then w1 fallback then explicit full" {
+    const allocator = std.testing.allocator;
+    const path = "/tmp/hix2_test_resolve_draft_vocab.hix2pack";
+    defer _ = std.os.linux.unlink(path);
+
+    const w1_vals = [_]f16{
+        0.1, 0.1, // 0
+        2.0, 0.0, // 1
+        0.2, 0.0, // 2
+        3.0, 0.0, // 3
+    };
+    var w1_bits: [w1_vals.len]u16 = undefined;
+    for (w1_vals, 0..) |v, i| w1_bits[i] = @bitCast(v);
+    const emb_ids = [_]u32{ 0, 2 };
+
+    const meta = hix2pack.ModelMeta{ .vocab_size = 4 };
+    const items = [_]hix2pack.PackWriteItem{
+        .{ .name = "mtp.w1", .dtype = .f16, .shape = &.{ 4, 2 }, .data = std.mem.sliceAsBytes(&w1_bits) },
+        .{ .name = "mtp.draft_vocab_ids", .dtype = .u32, .shape = &.{2}, .data = std.mem.sliceAsBytes(&emb_ids) },
+    };
+    _ = try hix2pack.writePackFile(allocator, path, meta, &items);
+
+    var stream = try hix2pack.Hix2PackStream.open(allocator, path, false, false);
+    defer stream.deinit();
+
+    const r1 = try resolveDraftVocabIds(allocator, std.testing.io, &stream, null, 4);
+    defer if (r1.ids) |x| allocator.free(x);
+    try std.testing.expectEqual(DraftVocabSource.embedded_pack, r1.source);
+    try std.testing.expectEqualSlices(u32, &emb_ids, r1.ids.?);
+
+    const r2 = try resolveDraftVocabIds(allocator, std.testing.io, &stream, "full", 4);
+    try std.testing.expectEqual(DraftVocabSource.none, r2.source);
+    try std.testing.expect(r2.ids == null);
+
+    // Legacy pack fallback: mtp.w1 only (no embedded mtp.draft_vocab_ids).
+    const legacy_path = "/tmp/hix2_test_resolve_draft_vocab_legacy.hix2pack";
+    defer _ = std.os.linux.unlink(legacy_path);
+    const legacy_items = [_]hix2pack.PackWriteItem{
+        .{ .name = "mtp.w1", .dtype = .f16, .shape = &.{ 4, 2 }, .data = std.mem.sliceAsBytes(&w1_bits) },
+    };
+    _ = try hix2pack.writePackFile(allocator, legacy_path, meta, &legacy_items);
+    var legacy_stream = try hix2pack.Hix2PackStream.open(allocator, legacy_path, false, false);
+    defer legacy_stream.deinit();
+
+    const r3 = try resolveDraftVocabIds(allocator, std.testing.io, &legacy_stream, null, 4);
+    defer if (r3.ids) |x| allocator.free(x);
+    try std.testing.expectEqual(DraftVocabSource.computed_from_markov_w1, r3.source);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3 }, r3.ids.?);
+}

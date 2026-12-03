@@ -8,6 +8,9 @@ const elf_hsaco = @import("hal/elf_hsaco.zig");
 const safetensors = @import("loader/safetensors.zig");
 const hi2 = @import("loader/hi2_repack.zig");
 const hix2pack = @import("loader/hix2pack.zig");
+const hf_hub = @import("loader/hf_hub.zig");
+const model_config = @import("loader/model_config.zig");
+const model_resolver = @import("loader/model_resolver.zig");
 const tokenizer = @import("loader/tokenizer.zig");
 const arena = @import("mem/arena.zig");
 const hazards = @import("mem/hazards.zig");
@@ -454,6 +457,7 @@ const ServingSizingInput = struct {
     has_pack: bool,
     pack_payload_bytes: u64 = 0,
     pack_hi2_bytes: u64 = 0,
+    pack_dense_i8_bytes: u64 = 0,
     pack_has_dspark: bool = false,
     pack_is_single_copy: bool = false,
     tp_world: u32 = 1,
@@ -465,6 +469,7 @@ const ServingSizingInput = struct {
     vision_max_cells: ?usize = null,
     explicit_max_seq_len: ?usize = null,
     explicit_kv_blocks: ?usize = null,
+    model_cfg: model_config.ModelConfig = .{},
 };
 
 const ServingSizingResult = struct {
@@ -479,8 +484,11 @@ fn resolveServingSeqAndKvBlocks(in: ServingSizingInput) ServingSizingResult {
     const budget_bytes: u64 = @intFromFloat(@as(f64, @floatFromInt(vram_bytes)) * util);
 
     const w: u64 = @max(@as(u64, 1), in.tp_world);
-    const nkv_local: usize = @max(@as(usize, 1), @as(usize, cfg.num_key_value_heads) / @as(usize, @intCast(w)));
-    const full_blk_bytes_total: u64 = @intCast(8 * kv_conv_pager.bytesPerBlock(in.kv_mode, nkv_local, cfg.head_dim, kv_conv_pager.BLOCK_SIZE));
+    const mc = in.model_cfg;
+    const nkv_local: usize = @max(@as(usize, 1), @as(usize, mc.num_key_value_heads) / @as(usize, @intCast(w)));
+    const full_visits: usize = @max(@as(usize, 1), @as(usize, mc.fullAttnVisits()));
+    const swa_visits: usize = @intCast(mc.swaVisits());
+    const full_blk_bytes_total: u64 = @intCast(full_visits * kv_conv_pager.bytesPerBlock(in.kv_mode, nkv_local, mc.head_dim, kv_conv_pager.BLOCK_SIZE));
 
     if (!in.has_pack) {
         const seq_len = in.explicit_max_seq_len orelse 4096;
@@ -497,20 +505,28 @@ fn resolveServingSeqAndKvBlocks(in: ServingSizingInput) ServingSizingResult {
         0;
     const effective_pack = in.pack_payload_bytes -| saved_hi2;
     const pack_per_rank: u64 = (effective_pack + w - 1) / w;
+    const dense_i8_est: u64 = if (in.pack_dense_i8_bytes > 0)
+        in.pack_dense_i8_bytes
+    else
+        ((2_000 * @as(u64, 1024 * 1024)) / w + 200 * @as(u64, 1024 * 1024));
     const vis_cells: u64 = @intCast(in.vision_max_cells orelse 1024);
-    const swa_blk_bytes = kv_conv_pager.bytesPerBlock(in.kv_mode, nkv_local, cfg.head_dim, kv_conv_pager.BLOCK_SIZE);
-    const swa_per_seq = ((cfg.sliding_window_size + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE) * 40 * swa_blk_bytes;
+    const swa_blk_bytes = kv_conv_pager.bytesPerBlock(in.kv_mode, nkv_local, mc.head_dim, kv_conv_pager.BLOCK_SIZE);
+    const swa_per_seq = ((mc.sliding_window_size + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE) * swa_visits * swa_blk_bytes;
     const conv_and_ws_per_seq: usize = 6 * 1024 * 1024;
     const runtime_headroom: u64 =
-        450 * @as(u64, 1024 * 1024) +
+        1024 * @as(u64, 1024 * 1024) +
         vis_cells * 128 * 1024 +
         @as(u64, @intCast(in.max_active_seqs * (swa_per_seq + conv_and_ws_per_seq)));
-    const static_est = pack_per_rank + runtime_headroom;
+    const static_est = pack_per_rank + dense_i8_est + runtime_headroom;
     const avail_kv_bytes: u64 = if (budget_bytes > static_est) budget_bytes - static_est else 256 * @as(u64, 1024 * 1024);
 
     const use_dspark = in.pack_has_dspark and (in.speculator_mode != .none);
-    // DSpark allocates 1 full layer x max_reqs(2) x 8 heads x 2(KV) x 16 tok x 128 dim x 2B = 65536 B/blk
-    const dspark_blk_bytes: u64 = if (use_dspark) 65536 else 0;
+    const mtp_nkv_local: usize = @max(@as(usize, 1), @as(usize, mc.mtp_num_key_value_heads));
+    const dspark_reqs: u64 = @intCast(@min(in.max_active_seqs, 8));
+    const dspark_blk_bytes: u64 = if (use_dspark)
+        dspark_reqs * @as(u64, mtp_nkv_local) * 2 * kv_conv_pager.BLOCK_SIZE * @as(u64, mc.mtp_head_dim) * @sizeOf(u16)
+    else
+        0;
 
     if (in.explicit_max_seq_len) |exp_seq| {
         const needed_seq_blks = (exp_seq + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE + 16;
@@ -526,9 +542,9 @@ fn resolveServingSeqAndKvBlocks(in: ServingSizingInput) ServingSizingResult {
 
     const per_seq_blk_total: u64 = full_blk_bytes_total + dspark_blk_bytes;
     const fit_blks_u64: u64 = avail_kv_bytes / @max(@as(u64, 1), per_seq_blk_total);
-    const model_max_blks: u64 = (cfg.max_position_embeddings + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE;
+    const model_max_blks: u64 = (mc.max_position_embeddings + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE;
     const clamped_blks: usize = @intCast(std.math.clamp(fit_blks_u64, 32, model_max_blks + 16));
-    const max_pos_fit: usize = @min(cfg.max_position_embeddings, (clamped_blks -| 16) * kv_conv_pager.BLOCK_SIZE);
+    const max_pos_fit: usize = @min(mc.max_position_embeddings, (clamped_blks -| 16) * kv_conv_pager.BLOCK_SIZE);
     const aligned_seq_len = @max(@as(usize, 128), (max_pos_fit / kv_conv_pager.BLOCK_SIZE) * kv_conv_pager.BLOCK_SIZE);
 
     if (in.explicit_kv_blocks) |exp_blks| {
@@ -548,12 +564,20 @@ fn printUsage(out: anytype) !void {
         \\hix2 — Zero-ROCm Bare-Metal RDNA2 (gfx1030) Inference Engine
         \\
         \\Serve / Pack (CLI flags override HIX2_* environment variables):
-        \\  --serve                         Start OpenAI + Anthropic io_uring HTTP/SSE server
+        \\  --serve [<model>]               Start OpenAI + Anthropic io_uring HTTP/SSE server
+        \\  --model <org/repo|dir|pack>     HF repo, local HF dir, or .hix2pack (env: HIX2_MODEL)
+        \\  --revision <rev>                HF branch/tag/commit (env: HIX2_REVISION, default: main)
+        \\  --cache-dir <dir>               HF cache root (env: HIX2_CACHE_DIR / HF_HOME, default: ~/.cache/huggingface)
+        \\  --hf-token <token>              HF auth token (env: HF_TOKEN / HUGGING_FACE_HUB_TOKEN)
+        \\  --offline                       Use only locally cached HF snapshot (env: HF_HUB_OFFLINE=1)
+        \\  --prune-safetensors             Delete *.safetensors after verified pack (env: HIX2_PRUNE_SAFETENSORS=1)
+        \\  --served-model-name <name>      Override model id in /v1/models (env: HIX2_SERVED_MODEL_NAME)
+        \\  --test-hf <org/repo>            Verify HF Hub HTTPS + config.json without downloading weights
         \\  --host <ip>                     Listen IP (env: HIX2_HOST, default: 0.0.0.0)
         \\  --port <port>                   Listen port (env: HIX2_PORT, default: 8000)
         \\  --pack-file <path>              Load 128 B-aligned .hix2pack model file (env: HIX2_PACK_FILE)
         \\  --tokenizer <path>              Load HuggingFace tokenizer.json (env: HIX2_TOKENIZER)
-        \\  --draft-vocab <path>            Load DSpark remapped draft vocab .npy (env: HIX2_DRAFT_VOCAB)
+        \\  --draft-vocab <path|full|none>  Override embedded DSpark 32K hot vocab (env: HIX2_DRAFT_VOCAB)
         \\  --tp <1|2|4>                    Tensor-parallel world size (env: HIX2_TP, default: 1)
         \\  --gpus <csv>                    Comma-separated KFD GPU indices (env: HIX2_GPUS)
         \\  --gpu <n>                       Single GPU index (env: HIX2_GPU, default: 0)
@@ -657,6 +681,14 @@ pub fn main(init: std.process.Init) !void {
     var pack_model_dir: ?[]const u8 = null;
     var pack_out_path: ?[]const u8 = null;
     var pack_file_path: ?[]const u8 = null;
+    var model_spec: ?[]const u8 = null;
+    var revision_opt: ?[]const u8 = null;
+    var cache_dir_opt: ?[]const u8 = null;
+    var hf_token_opt: ?[]const u8 = null;
+    var offline_mode: bool = false;
+    var prune_safetensors: bool = false;
+    var served_model_name_opt: ?[]const u8 = null;
+    var test_hf_repo: ?[]const u8 = null;
     var serve_host: []const u8 = "0.0.0.0";
     var serve_port: u16 = 8000;
     var max_seq_len_opt: ?usize = null;
@@ -693,6 +725,24 @@ pub fn main(init: std.process.Init) !void {
     if (em.get("HIX2_PACK_FILE")) |v| if (v.len > 0) {
         pack_file_path = v;
     };
+    if (em.get("HIX2_MODEL")) |v| if (v.len > 0) {
+        model_spec = v;
+    };
+    if (em.get("HIX2_REVISION")) |v| if (v.len > 0) {
+        revision_opt = v;
+    };
+    if (em.get("HIX2_SERVED_MODEL_NAME")) |v| if (v.len > 0) {
+        served_model_name_opt = v;
+    };
+    if (em.get("HF_HUB_OFFLINE")) |v| if (std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true")) {
+        offline_mode = true;
+    };
+    if (em.get("HIX2_OFFLINE")) |v| if (std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true")) {
+        offline_mode = true;
+    };
+    if (em.get("HIX2_PRUNE_SAFETENSORS")) |v| if (std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true")) {
+        prune_safetensors = true;
+    };
     if (em.get("HIX2_TOKENIZER")) |v| if (v.len > 0) {
         tokenizer_path = v;
     };
@@ -720,7 +770,7 @@ pub fn main(init: std.process.Init) !void {
     };
     if (em.get("HIX2_MAX_SEQ_LEN")) |v| if (v.len > 0) {
         const parsed = std.fmt.parseInt(usize, v, 10) catch return error.InvalidArgs;
-        if (parsed < 128 or parsed > cfg.max_position_embeddings) return error.InvalidArgs;
+        if (parsed < 128) return error.InvalidArgs;
         max_seq_len_opt = parsed;
     };
     if (em.get("HIX2_KV_CACHE")) |v| if (v.len > 0) {
@@ -879,6 +929,22 @@ pub fn main(init: std.process.Init) !void {
             pack_out_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--pack-file")) {
             pack_file_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--model")) {
+            model_spec = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--revision")) {
+            revision_opt = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--cache-dir")) {
+            cache_dir_opt = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--hf-token")) {
+            hf_token_opt = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--offline")) {
+            offline_mode = true;
+        } else if (std.mem.eql(u8, arg, "--prune-safetensors")) {
+            prune_safetensors = true;
+        } else if (std.mem.eql(u8, arg, "--served-model-name")) {
+            served_model_name_opt = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--test-hf")) {
+            test_hf_repo = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--test-real-inkling2")) {
             run_test_real_inkling2 = true;
         } else if (std.mem.eql(u8, arg, "--bench-sched")) {
@@ -887,6 +953,13 @@ pub fn main(init: std.process.Init) !void {
             run_test_server = true;
         } else if (std.mem.eql(u8, arg, "--serve")) {
             run_serve = true;
+            var look = arg_it;
+            if (look.next()) |peek| {
+                if (!std.mem.startsWith(u8, peek, "-")) {
+                    _ = arg_it.next();
+                    model_spec = peek;
+                }
+            }
         } else if (std.mem.eql(u8, arg, "--host")) {
             serve_host = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--port")) {
@@ -895,7 +968,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--max-seq-len")) {
             const msv = arg_it.next() orelse return error.InvalidArgs;
             const parsed = try std.fmt.parseInt(usize, msv, 10);
-            if (parsed < 128 or parsed > cfg.max_position_embeddings) return error.InvalidArgs;
+            if (parsed < 128) return error.InvalidArgs;
             max_seq_len_opt = parsed;
         } else if (std.mem.eql(u8, arg, "--kv-blocks")) {
             const kvbv = arg_it.next() orelse return error.InvalidArgs;
@@ -1000,14 +1073,25 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const run_smoke = explicit_smoke or (!run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_loader and pack_model_dir == null);
+    const run_smoke = explicit_smoke or (!run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_loader and pack_model_dir == null and test_hf_repo == null);
+
+    if (test_hf_repo) |hf_repo| {
+        try model_resolver.runHfSelfTest(allocator, io, em, hf_repo, revision_opt, hf_token_opt, cache_dir_opt, out);
+        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and pack_model_dir == null) {
+            return;
+        }
+    }
 
     if (pack_model_dir) |pmd| {
         const pout = pack_out_path orelse "/tmp/inkling2-mini-hi2v41.hix2pack";
-        const hdr = try hix2pack.packInkling2Checkpoint(allocator, pmd, pout, out);
+        const hdr = try hix2pack.packInkling2CheckpointAtomic(allocator, pmd, pout, out);
         try out.print("[PASS] pack_model ({s} -> {s}): entries={d} payload_bytes={d} flags=0x{x} layout=single-copy\n", .{
             pmd, pout, hdr.num_entries, hdr.payload_bytes, hdr.meta.flags,
         });
+        if (prune_safetensors) {
+            const st = try model_resolver.pruneSafetensorsInDir(allocator, io, pmd, pout);
+            try out.print("[prune] removed {d} safetensors file(s), freed {d} MiB\n", .{ st.files_removed, st.bytes_freed / (1024 * 1024) });
+        }
         try out.flush();
         if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf) {
             return;
@@ -1378,6 +1462,42 @@ pub fn main(init: std.process.Init) !void {
                         try continuous_batch.runSchedulerBenchSuite(allocator, device, q, p3_k, bk_s, vk_s, mem_kind, out);
                     }
                 }
+                var resolved_model_opt: ?model_resolver.ResolvedModel = null;
+                defer if (resolved_model_opt) |*rm| rm.deinit();
+                var served_model_name: []const u8 = served_model_name_opt orelse "inkling-2-mini";
+                var active_model_cfg: model_config.ModelConfig = .{};
+
+                if (model_spec != null or pack_file_path != null or model_dir_path != null) {
+                    if (run_test_real_inkling2 or run_test_server or run_serve) {
+                        resolved_model_opt = try model_resolver.resolveAndPrepareModel(
+                            allocator,
+                            io,
+                            em,
+                            .{
+                                .model_spec = model_spec,
+                                .pack_file_override = pack_file_path,
+                                .model_dir_override = model_dir_path,
+                                .tokenizer_override = tokenizer_path,
+                                .served_model_name_override = served_model_name_opt,
+                                .revision = revision_opt,
+                                .cache_dir = cache_dir_opt,
+                                .hf_token = hf_token_opt,
+                                .offline = offline_mode,
+                                .prune_safetensors = prune_safetensors,
+                            },
+                            out,
+                        );
+                        const rm = &resolved_model_opt.?;
+                        pack_file_path = rm.pack_path;
+                        if (tokenizer_path == null) tokenizer_path = rm.tokenizer_path;
+                        served_model_name = rm.served_model_name;
+                        active_model_cfg = rm.config;
+                    }
+                }
+                if (max_seq_len_opt) |ms| {
+                    if (ms > active_model_cfg.max_position_embeddings) return error.InvalidArgs;
+                }
+                const default_eos_id: ?u32 = active_model_cfg.eos_token_id;
                 if (run_test_real_inkling2) {
                     const pfp = pack_file_path orelse {
                         try out.print("Error: --test-real-inkling2 requires --pack-file <path>\n", .{});
@@ -1388,6 +1508,7 @@ pub fn main(init: std.process.Init) !void {
                 if (run_test_server or run_serve) {
                     var pack_payload_bytes: u64 = 0;
                     var pack_hi2_bytes: u64 = 0;
+                    var pack_dense_i8_bytes: u64 = 0;
                     var pack_has_dspark = false;
                     var pack_is_single_copy = false;
                     if (pack_file_path) |pfp| {
@@ -1399,6 +1520,32 @@ pub fn main(init: std.process.Init) !void {
                         for (stream.entries) |ent| {
                             if (std.mem.endsWith(u8, ent.name, ".hi2blob")) {
                                 pack_hi2_bytes += ent.byte_len;
+                            } else if (!std.mem.startsWith(u8, ent.name, "vis.") and !std.mem.startsWith(u8, ent.name, "mtp.")) {
+                                const is_sharded_dense =
+                                    std.mem.endsWith(u8, ent.name, ".w_q") or
+                                    std.mem.endsWith(u8, ent.name, ".w_k") or
+                                    std.mem.endsWith(u8, ent.name, ".w_v") or
+                                    std.mem.endsWith(u8, ent.name, ".w_gate") or
+                                    std.mem.endsWith(u8, ent.name, ".w_rel") or
+                                    std.mem.endsWith(u8, ent.name, ".w_sink") or
+                                    std.mem.endsWith(u8, ent.name, ".w_o") or
+                                    std.mem.endsWith(u8, ent.name, ".w_dyn_k") or
+                                    std.mem.endsWith(u8, ent.name, ".w_dyn_v");
+                                const is_msg_dense =
+                                    std.mem.endsWith(u8, ent.name, "_msg_wd") or
+                                    std.mem.endsWith(u8, ent.name, "_msg_wf") or
+                                    std.mem.endsWith(u8, ent.name, "_msg_wg");
+                                if (is_sharded_dense or is_msg_dense) {
+                                    const rows: u64 = if (ent.ndim >= 2)
+                                        (if (ent.ndim == 3) ent.shape[0] * ent.shape[1] else ent.shape[0])
+                                    else
+                                        1;
+                                    const cols: u64 = if (ent.ndim >= 2) ent.shape[ent.ndim - 1] else 1;
+                                    const tot_i8 = std.mem.alignForward(u64, rows * cols, 64) + std.mem.alignForward(u64, rows * @sizeOf(f32), 64) + 128;
+                                    pack_dense_i8_bytes += if (is_sharded_dense) ((tot_i8 + tp_world - 1) / tp_world + 4096) else tot_i8;
+                                } else if (std.mem.endsWith(u8, ent.name, ".w_router")) {
+                                    pack_dense_i8_bytes += std.mem.alignForward(u64, ent.byte_len / 2, 64) + 64;
+                                }
                             }
                         }
                     }
@@ -1406,6 +1553,7 @@ pub fn main(init: std.process.Init) !void {
                         .has_pack = (pack_file_path != null),
                         .pack_payload_bytes = pack_payload_bytes,
                         .pack_hi2_bytes = pack_hi2_bytes,
+                        .pack_dense_i8_bytes = pack_dense_i8_bytes,
                         .pack_has_dspark = pack_has_dspark,
                         .pack_is_single_copy = pack_is_single_copy,
                         .tp_world = tp_world,
@@ -1417,6 +1565,7 @@ pub fn main(init: std.process.Init) !void {
                         .vision_max_cells = vision_max_cells_opt,
                         .explicit_max_seq_len = max_seq_len_opt,
                         .explicit_kv_blocks = kv_blocks_opt,
+                        .model_cfg = active_model_cfg,
                     });
                     const serve_chunk = prefill_chunk_opt orelse 256;
                     const eng_cfg = continuous_batch.EngineConfig{
@@ -1481,15 +1630,19 @@ pub fn main(init: std.process.Init) !void {
                         return error.InvalidArgs;
                     }
 
+                    var opt_tok: ?tokenizer.BpeTokenizer = if (tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(allocator, tp) else null;
+                    defer if (opt_tok) |*t| t.deinit();
+                    const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
+                    const resolved_image_tok_id: u32 = (if (tok_ptr) |t| t.image_token_id else null) orelse active_model_cfg.image_token_id orelse cfg.image_token_id;
+
                     const srv_cfg = io_uring_http.ServerConfig{
                         .max_conns = max_conns,
                         .max_header_bytes = max_header_kb * 1024,
                         .max_body_bytes = max_body_mb * 1024 * 1024,
+                        .served_model_name = served_model_name,
+                        .default_eos_id = default_eos_id,
+                        .image_token_id = resolved_image_tok_id,
                     };
-
-                    var opt_tok: ?tokenizer.BpeTokenizer = if (tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(allocator, tp) else null;
-                    defer if (opt_tok) |*t| t.deinit();
-                    const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
 
                     if (run_test_server) {
                         try io_uring_http.runServerLoopbackSelfTest(allocator, &eng, tok_ptr, srv_cfg, out);
@@ -1498,12 +1651,14 @@ pub fn main(init: std.process.Init) !void {
                         const integ = ebpf_monitor.checkHostIntegrity(null, false);
                         const vm_t = ebpf_monitor.snapshotTelemetry(io, allocator);
                         const active_spec: []const u8 = if (eng.enable_dspark and eng.dm != null) "dspark" else "none";
+                        const active_draft_vocab: usize = if (eng.dm) |*dm| (if (dm.hot_vocab_len > 0) dm.hot_vocab_len else eng.m.vocab_size) else 0;
                         const active_dense: []const u8 = if (eng.dense_mode == abi.HIX2_DENSE_MODE_FP16) "fp16" else "w8a16";
                         const active_prefill_act: []const u8 = if (eng.m.moe_prefill_fp16) "fp16" else "int8";
                         const vcn_active = if (eng.vcn_ctx) |vc| vc.probe.vcn_jpeg_rings != 0 else false;
                         try out.print(
-                            "[hix2-serve] tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} moe_prefill_act={s} max_seqs={d} chunk={d} megakernel={} speculator={s} vcn={} max_conns={d} max_body_mb={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
+                            "[hix2-serve] model={s} tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} moe_prefill_act={s} max_seqs={d} chunk={d} megakernel={} speculator={s} draft_vocab={d} vcn={} max_conns={d} max_body_mb={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
                             .{
+                                served_model_name,
                                 tp_world,
                                 sizing.max_seq_len,
                                 sizing.blocks_per_visit,
@@ -1514,6 +1669,7 @@ pub fn main(init: std.process.Init) !void {
                                 serve_chunk,
                                 enable_megakernel,
                                 active_spec,
+                                active_draft_vocab,
                                 vcn_active,
                                 max_conns,
                                 max_body_mb,
@@ -2501,10 +2657,20 @@ test "resolveServingSeqAndKvBlocks auto-fits model max to VRAM budget" {
         .pack_payload_bytes = 26_041_279_360,
         .pack_has_dspark = true,
         .tp_world = 2,
+        .max_active_seqs = 2,
         .rank0_vram_bytes = 32_195_477_504,
     });
     try std.testing.expectEqual(cfg.max_position_embeddings, tp2.max_seq_len);
     try std.testing.expect(tp2.blocks_per_visit >= cfg.max_position_embeddings / kv_conv_pager.BLOCK_SIZE);
+
+    const tp2_b8 = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 26_041_279_360,
+        .pack_has_dspark = true,
+        .tp_world = 2,
+        .rank0_vram_bytes = 32_195_477_504,
+    });
+    try std.testing.expect(tp2_b8.max_seq_len >= 262_144 and tp2_b8.max_seq_len <= cfg.max_position_embeddings);
 
     const tp1 = resolveServingSeqAndKvBlocks(.{
         .has_pack = true,
@@ -2585,6 +2751,9 @@ test {
     _ = safetensors;
     _ = hi2;
     _ = hix2pack;
+    _ = hf_hub;
+    _ = model_config;
+    _ = model_resolver;
     _ = tokenizer;
     _ = layer0;
     _ = decode;

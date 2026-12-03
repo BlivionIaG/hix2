@@ -23,6 +23,7 @@ pub const BpeTokenizer = struct {
     byte_to_id: [256]?u32,
     bos_id: ?u32,
     eos_id: ?u32,
+    image_token_id: ?u32 = null,
 
     // Precomputed ByteLevel bijection
     byte_to_utf8: [256][4]u8,
@@ -69,6 +70,7 @@ pub const BpeTokenizer = struct {
             .byte_to_id = @splat(null),
             .bos_id = null,
             .eos_id = null,
+            .image_token_id = null,
             .byte_to_utf8 = undefined,
             .byte_to_utf8_len = undefined,
             .cp_to_byte = @splat(-1),
@@ -181,6 +183,9 @@ pub const BpeTokenizer = struct {
                 }
                 if (std.mem.eql(u8, c_dup, "<｜hy_pad:opensource｜>") or std.mem.eql(u8, c_dup, "<|end_of_text|>") or std.mem.eql(u8, c_dup, "<|endoftext|>") or std.mem.eql(u8, c_dup, "</s>")) {
                     if (self.eos_id == null) self.eos_id = id_u;
+                }
+                if (std.mem.eql(u8, c_dup, "<|content_image|>") or std.mem.eql(u8, c_dup, "<image>")) {
+                    if (self.image_token_id == null) self.image_token_id = id_u;
                 }
             }
             for (&self.added_buckets) |*b| {

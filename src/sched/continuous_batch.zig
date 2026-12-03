@@ -497,11 +497,9 @@ pub const ContinuousBatchEngine = struct {
                 vis_pool = try initVisOutPool(device, mem_kind, vm_opt);
             }
             if (dk_opt != null and ec.speculator_mode != .none and (flags & 2) != 0) {
-                var hot_ids: ?[]u32 = null;
+                const hot_res = try dspark.resolveDraftVocabIds(allocator, io, &stream, draft_vocab_path, @intCast(stream.header.meta.vocab_size));
+                const hot_ids: ?[]u32 = hot_res.ids;
                 defer if (hot_ids) |hi| allocator.free(hi);
-                if (draft_vocab_path) |dvp| {
-                    hot_ids = try dspark.loadNpyInt32File(allocator, io, dvp);
-                }
                 dm_opt = try dspark.DsparkModel.initFromPack(
                     allocator,
                     device,
@@ -698,11 +696,9 @@ pub const ContinuousBatchEngine = struct {
                     vis_pool = try initVisOutPool(device, mem_kind, vm_opt);
                 }
                 if (dk_opt != null and ec.speculator_mode != .none and (flags & 2) != 0) {
-                    var hot_ids: ?[]u32 = null;
+                    const hot_res = try dspark.resolveDraftVocabIds(allocator, io, &stream, draft_vocab_path, @intCast(stream.header.meta.vocab_size));
+                    const hot_ids: ?[]u32 = hot_res.ids;
                     defer if (hot_ids) |hi| allocator.free(hi);
-                    if (draft_vocab_path) |dvp| {
-                        hot_ids = try dspark.loadNpyInt32File(allocator, io, dvp);
-                    }
                     dm_opt = try dspark.DsparkModel.initFromPack(
                         allocator,
                         device,

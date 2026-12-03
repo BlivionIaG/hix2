@@ -131,7 +131,7 @@ Inkling-2-Mini's **looped transformer** (`layers 6..17` executed **3 times** per
 ## 4. Host Stack, Language Choice & Dual `DeviceHAL`
 
 ### 4.1 Why Zig 0.17 + Offline AMD `clang 23`/`llvm-mc` + C eBPF
-1. **Zero-dependency single binary:** Following `TensorFold` (`.dependencies = .{}`), Zig 0.17 compiles the entire host runtime—`/dev/kfd` HAL, `.hsaco` ELF parser, `.hix2pack` loader, BPE tokenizer, continuous batcher, DSpark controller, `io_uring` HTTP/SSE server, and eBPF consumer—with zero external Zig packages.
+1. **Zero-dependency single binary:** Following `TensorFold` (`.dependencies = .{}`), Zig 0.17 compiles the entire host runtime—`/dev/kfd` HAL, `.hsaco` ELF parser, pure-Zig TLS HuggingFace Hub client (`std.http.Client` with redirect-stripped Bearer auth and resumable `Range` transfers), `config.json` + `.hix2pack` loader, BPE tokenizer, continuous batcher, DSpark controller, `io_uring` HTTP/SSE server, and eBPF consumer—with zero external Zig packages.
 2. **Compile-time enforcement of zero-alloc hot paths:** The decode/scheduler step takes a fixed-buffer/arena `std.mem.Allocator` directly; accidental heap allocations in the critical loop fail loudly.
 3. **Zero FFI / `bindgen` seam:** `@cImport` directly parses `<linux/kfd_ioctl.h>`, `<drm/amdgpu_drm.h>`, `<bpf/libbpf.h>`, and our own single-source-of-truth **`abi/hix2_abi.h`** shared with the GPU kernels. `packed struct(u64)` models AQL packets, HI2 headers, and hardware bitfields bit-for-bit.
 4. **Why GPU kernels are NOT compiled with Zig's `amdgcn` target:** Zig's LLVM backend lacks ergonomic RDNA2 intrinsics (`__builtin_amdgcn_sdot4`, `v_perm_b32`, DPP, explicit LDS address spaces, `__launch_bounds__`) and trails AMD's patched `clang 23` already installed on `par1-cs25` (`/opt/rocm/core-7.14/llvm/bin/clang`). Instead, `build.zig` invokes AMD `clang 23` + `llvm-mc` + `ld.lld` offline to emit static `.hsaco` ELFs containing both hand-written `.s` ISA routines and minimal HIP-C++ glue.
@@ -203,7 +203,7 @@ Per `docs/format-spec-v4.md` and `vllm/models/inkling2_loop/amd/hi2.py`:
 - **Widths & `2+1` Split INT3:** `row_nbits[r] in {2, 3, 4}`. `INT2` = 16 codes/word, `INT4` = 8 codes/word, `INT3` = 3 words (`w0, w1, w2`) per 32 weights (`w0` = 2-bit mags `0..15`, `w1` = 2-bit mags `16..31`, `w2` = 32 IEEE-754 sign bits).
 
 ### 5.2 Load-Time Transforms & `.hix2pack` Warm Cache
-On first load of a `safetensors` checkpoint, `hix2` performs load-time transformations once (or reloads pre-transformed slabs at NVMe speed via `io_uring` from `.hix2pack` keyed by checkpoint SHA256 + `TP` + `rank`):
+On first load of a `safetensors` checkpoint (either local or fetched from HuggingFace Hub into `<cache>/hub/models--<org>--<repo>/snapshots/<sha>`), `hix2` acquires a file lock (`model.hix2pack.lock`), packs into `model.hix2pack.tmp.<pid>`, embeds `meta.config_json` / `meta.generation_config_json` and the top-32K DSpark hot-vocab table (`mtp.draft_vocab_ids` computed from `mtp.w1`), atomically renames to `model.hix2pack`, and optionally prunes `*.safetensors` (`--prune-safetensors`) only after the `.hix2pack` header verifies cleanly:
 1. **Homogeneous Width-Bucketing:** Reorder rows within each `(expert, part)` slice into contiguous `INT3`, `INT4`, and `INT2` buckets with `width_off[4] = [0, c3, c3+c4, rows_per_part]` and a `uint16` `row_id` scatter table. Every CTA/wave executes 100% pure single-width code with zero runtime width divergence.
 2. **Plane-Major INT3 SoA Repack:** Convert interleaved `(w0, w1, s)` triplets into `[w0[0..ng-1], w1[0..ng-1], s[0..ng-1]]` aligned to 128 bytes for coalesced Wave32 `dwordx4` loads.
 3. **TP = 1, 2, 4 Sharding (`intermediate_size = 1152` alignment):**
@@ -395,7 +395,7 @@ hix2/
     ├── main.zig               # CLI, packer, validation suites, and HTTP/SSE server entrypoint
     ├── hal/                   # hal.zig (17-method interface), kfd_aql.zig, hip_thin.zig, elf_hsaco.zig, vcn.zig
     ├── mem/                   # arena.zig, hazards.zig, kv_conv_pager.zig, radix_tree.zig
-    ├── loader/                # safetensors.zig, hix2pack.zig, hi2_repack.zig, tokenizer.zig
+    ├── loader/                # safetensors.zig, model_config.zig, hf_hub.zig, model_resolver.zig, hix2pack.zig, hi2_repack.zig, tokenizer.zig
     ├── model/                 # inkling2_{config,layer0,decode,batched_decode,prefill,dspark}.zig, vision_host.zig
     ├── sched/                 # continuous_batch.zig, p2p_tp.zig, ebpf_monitor.zig
     └── server/                # io_uring_http.zig, openai_anthropic.zig, multimodal_decode.zig
