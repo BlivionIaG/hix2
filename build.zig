@@ -85,6 +85,7 @@ pub fn build(b: *std.Build) void {
 
     const llvm_bin = b.option([]const u8, "llvm-bin", "Path to ROCm LLVM bin dir") orelse "/opt/rocm/core-7.14/llvm/bin";
     const rocm_path = b.option([]const u8, "rocm-path", "Path to ROCm root for HIP headers") orelse "/opt/rocm/core-7.14";
+    const bpf_clang = b.option([]const u8, "bpf-clang", "Host clang binary for eBPF compilation") orelse "/usr/bin/clang";
 
     const llvm_mc = b.fmt("{s}/llvm-mc", .{llvm_bin});
     const ld_lld = b.fmt("{s}/ld.lld", .{llvm_bin});
@@ -217,13 +218,18 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_msg_gate_prep_prefill", .max_vgprs = "32" },
         .{ .name = "hix2_msg_gate_mix_norm_prefill", .max_vgprs = "48" },
         .{ .name = "hix2_sconv_residual_prefill", .max_vgprs = "48" },
+        .{ .name = "hix2_sconv_residual_f32_prefill", .max_vgprs = "48" },
         .{ .name = "hix2_sconv_state_commit_f16", .max_vgprs = "32" },
+        .{ .name = "hix2_sconv_state_commit_f32", .max_vgprs = "32" },
         .{ .name = "hix2_moe_accum_prefill", .max_vgprs = "48" },
         .{ .name = "hix2_moe_state_commit", .max_vgprs = "32" },
         .{ .name = "hix2_capture_tap_bf16", .max_vgprs = "16" },
         .{ .name = "hix2_copy_f32", .max_vgprs = "16" },
         .{ .name = "hix2_final_norm_tap_prefill", .max_vgprs = "32" },
         .{ .name = "hix2_softcap_argmax_f32", .max_vgprs = "32" },
+        .{ .name = "hix2_softcap_argmax_val_f32", .max_vgprs = "32" },
+        .{ .name = "hix2_moe_weighted_sum_f16", .max_vgprs = "32" },
+        .{ .name = "hix2_moe_weighted_sum_f32", .max_vgprs = "32" },
         .{ .name = "hix2_copy_bytes_u32", .max_vgprs = "24" },
         .{ .name = "hix2_sample_logits_f32", .max_vgprs = "64" },
     });
@@ -273,6 +279,32 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_vit_inject_embeds", .max_vgprs = "32", .forbid_insns = &.{"flat_load_"} },
     });
 
+    // Phase 4 Push-Only P2P Collective Module
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/p2p_allreduce.hip", "p2p_allreduce", isa_audit_step, &.{
+        .{ .name = "hix2_p2p_allreduce_f16", .max_vgprs = "64", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep", "global_store_dwordx4" }, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_p2p_allreduce_f32", .max_vgprs = "64", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep", "global_store_dwordx4" }, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_p2p_argmax_f32", .max_vgprs = "64", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep" }, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_p2p_zero_u32", .max_vgprs = "16", .forbid_insns = &.{"flat_load_"} },
+    });
+
+    // Phase 4 Non-BTF eBPF Watchdog Object (ebpf/kfd_watch.bpf.c -> zig-out/ebpf/kfd_watch.bpf.o)
+    const ebpf_step = b.step("ebpf", "Compile non-BTF eBPF KFD eviction/reclaim watchdog (.bpf.o)");
+    const bpf_cc = b.addSystemCommand(&.{
+        bpf_clang,
+        "-O2",
+        "-g",
+        "-target",
+        "bpf",
+        "-D__TARGET_ARCH_x86",
+        "-c",
+    });
+    bpf_cc.addFileArg(b.path("ebpf/kfd_watch.bpf.c"));
+    bpf_cc.addArg("-o");
+    const bpf_obj = bpf_cc.addOutputFileArg("kfd_watch.bpf.o");
+    const install_bpf = b.addInstallFileWithDir(bpf_obj, .{ .custom = "ebpf" }, "kfd_watch.bpf.o");
+    ebpf_step.dependOn(&install_bpf.step);
+    b.getInstallStep().dependOn(&install_bpf.step);
+
     // -----------------------------------------------------------------------
     // 3. Shared C ABI module & Zig host executable (zero ROCm libs linked)
     // -----------------------------------------------------------------------
@@ -298,6 +330,8 @@ pub fn build(b: *std.Build) void {
         .root_module = exe_mod,
     });
     b.installArtifact(exe);
+    const install_engine = b.addInstallBinFile(exe.getEmittedBin(), "hix2");
+    b.getInstallStep().dependOn(&install_engine.step);
 
     // -----------------------------------------------------------------------
     // 4. Host unit tests (zig build test)

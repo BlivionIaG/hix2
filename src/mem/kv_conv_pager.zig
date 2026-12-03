@@ -119,12 +119,22 @@ pub const KvConvPager = struct {
         return if (VISIT_TABLE[visit_idx].is_sliding) self.max_swa_blocks_per_seq else self.max_full_blocks_per_seq;
     }
 
-    /// Exact device arena bytes needed by `KvConvPager.init` for the given configuration (with 64-byte alignment slack).
+    /// Exact device arena bytes needed by `KvConvPager.initWithHeads` for the given configuration (with 64-byte alignment slack).
     pub fn requiredArenaBytes(mode: KvCacheMode, num_seqs: usize, blocks_per_visit: usize, max_seq_len: usize) usize {
-        const blk_bytes = bytesPerBlock(mode, cfg.num_key_value_heads, cfg.head_dim, BLOCK_SIZE);
+        return requiredArenaBytesWithHeads(mode, num_seqs, blocks_per_visit, max_seq_len, cfg.num_key_value_heads);
+    }
+
+    pub fn requiredArenaBytesWithHeads(
+        mode: KvCacheMode,
+        num_seqs: usize,
+        blocks_per_visit: usize,
+        max_seq_len: usize,
+        num_kv_heads: usize,
+    ) usize {
+        const blk_bytes = bytesPerBlock(mode, num_kv_heads, cfg.head_dim, BLOCK_SIZE);
         const max_swa = (cfg.sliding_window_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
         const max_full = (max_seq_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        const kv_ch = cfg.num_key_value_heads * cfg.head_dim;
+        const kv_ch = num_kv_heads * cfg.head_dim;
         const conv_bytes_per_visit =
             num_seqs * 2 * (3 * kv_ch * @sizeOf(f32)) +
             num_seqs * 2 * (3 * cfg.hidden_size * @sizeOf(f32));
@@ -171,15 +181,28 @@ pub const KvConvPager = struct {
         blocks_per_visit: usize,
         max_seq_len: usize,
     ) !KvConvPager {
-        const blk_bytes = bytesPerBlock(mode, cfg.num_key_value_heads, cfg.head_dim, BLOCK_SIZE);
+        return initWithHeads(allocator, device, arena, mode, num_seqs, blocks_per_visit, max_seq_len, cfg.num_key_value_heads);
+    }
+
+    pub fn initWithHeads(
+        allocator: std.mem.Allocator,
+        device: ?hal.DeviceHAL,
+        arena: ?*ArenaMod.VramArena,
+        mode: KvCacheMode,
+        num_seqs: usize,
+        blocks_per_visit: usize,
+        max_seq_len: usize,
+        num_kv_heads: usize,
+    ) !KvConvPager {
+        const blk_bytes = bytesPerBlock(mode, num_kv_heads, cfg.head_dim, BLOCK_SIZE);
         const max_swa = (cfg.sliding_window_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
         const max_full = (max_seq_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        const kv_ch = cfg.num_key_value_heads * cfg.head_dim;
+        const kv_ch = num_kv_heads * cfg.head_dim;
 
         var self = KvConvPager{
             .allocator = allocator,
             .mode = mode,
-            .num_kv_heads = cfg.num_key_value_heads,
+            .num_kv_heads = num_kv_heads,
             .head_dim = cfg.head_dim,
             .block_size = BLOCK_SIZE,
             .block_bytes = blk_bytes,

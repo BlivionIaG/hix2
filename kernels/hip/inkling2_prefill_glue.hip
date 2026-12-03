@@ -292,41 +292,54 @@ void hix2_msg_gate_mix_norm_prefill(Hix2PrefillMsgMixArgs args) {
 }
 
 // 5. Batched post_attn SConv + block_states save + residual: grid=((H+255)/256, ceil(M/32))
-extern "C" __global__ __launch_bounds__(256)
-void hix2_sconv_residual_prefill(Hix2PrefillSconvResArgs args) {
+template <typename SrcT>
+__device__ __forceinline__ float load_sconv_src(const SrcT* p, uint64_t idx);
+
+template <>
+__device__ __forceinline__ float load_sconv_src<uint16_t>(const uint16_t* p, uint64_t idx) {
+    return h_bits2f(p[idx]);
+}
+
+template <>
+__device__ __forceinline__ float load_sconv_src<float>(const float* p, uint64_t idx) {
+    return p[idx];
+}
+
+template <typename SrcT>
+__device__ __forceinline__ void sconv_residual_prefill_impl(Hix2PrefillSconvResArgs args) {
     const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
     const uint32_t m_base = static_cast<uint32_t>(blockIdx.y) * 32u;
     const uint32_t H = args.hidden_size;
     if (c >= H || m_base >= args.m_tokens) return;
 
     const uint32_t m_end = ((m_base + 32u) < args.m_tokens) ? (m_base + 32u) : args.m_tokens;
-    const uint16_t* o_out = reinterpret_cast<const uint16_t*>(args.o_out_va);
+    const SrcT* o_out = reinterpret_cast<const SrcT*>(args.o_out_va);
     const float* ast = reinterpret_cast<const float*>(args.attn_state_va);
     const float* cw = reinterpret_cast<const float*>(args.conv_w_va) + static_cast<uint64_t>(c) * 4u;
     const float w0 = cw[3], w1 = cw[2], w2 = cw[1], w3 = cw[0];
     const float inv_r5 = rsqrtf(5.0f);
 
-    float* pa_ptr = reinterpret_cast<float*>(args.post_attn_va);
+    float* pa_ptr = (args.post_attn_va != 0ull) ? reinterpret_cast<float*>(args.post_attn_va) : nullptr;
     const float* hid = reinterpret_cast<const float*>(args.hidden_va);
     float* res = reinterpret_cast<float*>(args.residual_va);
     float* bs = reinterpret_cast<float*>(args.block_states_va) + static_cast<uint64_t>(args.n_blocks) * args.block_stride_elems;
 
     for (uint32_t m = m_base; m < m_end; ++m) {
         const uint32_t seq_pos = args.seq_pos_start + m;
-        const float x0 = h_bits2f(o_out[static_cast<uint64_t>(m) * H + c]);
+        const float x0 = load_sconv_src(o_out, static_cast<uint64_t>(m) * H + c);
         const float h1 = (seq_pos >= 1u)
-            ? ((m >= 1u) ? h_bits2f(o_out[static_cast<uint64_t>(m - 1u) * H + c]) : ast[0u * H + c])
+            ? ((m >= 1u) ? load_sconv_src(o_out, static_cast<uint64_t>(m - 1u) * H + c) : ast[0u * H + c])
             : 0.0f;
         const float h2 = (seq_pos >= 2u)
-            ? ((m >= 2u) ? h_bits2f(o_out[static_cast<uint64_t>(m - 2u) * H + c]) : ast[static_cast<uint64_t>(1u - m) * H + c])
+            ? ((m >= 2u) ? load_sconv_src(o_out, static_cast<uint64_t>(m - 2u) * H + c) : ast[static_cast<uint64_t>(1u - m) * H + c])
             : 0.0f;
         const float h3 = (seq_pos >= 3u)
-            ? ((m >= 3u) ? h_bits2f(o_out[static_cast<uint64_t>(m - 3u) * H + c]) : ast[static_cast<uint64_t>(2u - m) * H + c])
+            ? ((m >= 3u) ? load_sconv_src(o_out, static_cast<uint64_t>(m - 3u) * H + c) : ast[static_cast<uint64_t>(2u - m) * H + c])
             : 0.0f;
 
         const float pa = (x0 * w0 + h1 * w1 + h2 * w2 + h3 * w3 + x0) * inv_r5;
         const uint64_t idx = static_cast<uint64_t>(m) * H + c;
-        pa_ptr[idx] = pa;
+        if (pa_ptr != nullptr) pa_ptr[idx] = pa;
         const float hv = hid[idx];
         if (args.is_boundary != 0u) {
             bs[idx] = hv;
@@ -337,21 +350,41 @@ void hix2_sconv_residual_prefill(Hix2PrefillSconvResArgs args) {
     }
 }
 
-// 5b/6b. Shared state commit for 4-tap F16 history -> 3-slot F32 state: grid=((H+255)/256)
 extern "C" __global__ __launch_bounds__(256)
-void hix2_sconv_state_commit_f16(uint64_t src_f16_va, uint64_t state_f32_va, uint32_t m_tokens, uint32_t hidden_size) {
+void hix2_sconv_residual_prefill(Hix2PrefillSconvResArgs args) {
+    sconv_residual_prefill_impl<uint16_t>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_sconv_residual_f32_prefill(Hix2PrefillSconvResArgs args) {
+    sconv_residual_prefill_impl<float>(args);
+}
+
+template <typename SrcT>
+__device__ __forceinline__ void sconv_state_commit_impl(uint64_t src_va, uint64_t state_f32_va, uint32_t m_tokens, uint32_t hidden_size) {
     const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
     if (c >= hidden_size || m_tokens == 0u) return;
-    const uint16_t* src = reinterpret_cast<const uint16_t*>(src_f16_va);
+    const SrcT* src = reinterpret_cast<const SrcT*>(src_va);
     float* st = reinterpret_cast<float*>(state_f32_va);
-    const float n0 = h_bits2f(src[static_cast<uint64_t>(m_tokens - 1u) * hidden_size + c]);
-    const float n1 = (m_tokens >= 2u) ? h_bits2f(src[static_cast<uint64_t>(m_tokens - 2u) * hidden_size + c]) : st[0u * hidden_size + c];
+    const float n0 = load_sconv_src(src, static_cast<uint64_t>(m_tokens - 1u) * hidden_size + c);
+    const float n1 = (m_tokens >= 2u) ? load_sconv_src(src, static_cast<uint64_t>(m_tokens - 2u) * hidden_size + c) : st[0u * hidden_size + c];
     const float n2 = (m_tokens >= 3u)
-        ? h_bits2f(src[static_cast<uint64_t>(m_tokens - 3u) * hidden_size + c])
+        ? load_sconv_src(src, static_cast<uint64_t>(m_tokens - 3u) * hidden_size + c)
         : ((m_tokens == 2u) ? st[0u * hidden_size + c] : st[1u * hidden_size + c]);
     st[0u * hidden_size + c] = n0;
     st[1u * hidden_size + c] = n1;
     st[2u * hidden_size + c] = n2;
+}
+
+// 5b/6b. Shared state commit for 4-tap F16 history -> 3-slot F32 state: grid=((H+255)/256)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_sconv_state_commit_f16(uint64_t src_f16_va, uint64_t state_f32_va, uint32_t m_tokens, uint32_t hidden_size) {
+    sconv_state_commit_impl<uint16_t>(src_f16_va, state_f32_va, m_tokens, hidden_size);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_sconv_state_commit_f32(uint64_t src_f32_va, uint64_t state_f32_va, uint32_t m_tokens, uint32_t hidden_size) {
+    sconv_state_commit_impl<float>(src_f32_va, state_f32_va, m_tokens, hidden_size);
 }
 
 // 6. Batched TopK-8 MoE Weighted Sum + post_mlp SConv + residual update
@@ -717,3 +750,109 @@ void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
         *reinterpret_cast<uint32_t*>(args.out_tok_va) = picked;
     }
 }
+
+template <typename DstT>
+__device__ __forceinline__ void store_moe_dst(DstT* dst, uint64_t idx, float s);
+
+template <>
+__device__ __forceinline__ void store_moe_dst<uint16_t>(uint16_t* dst, uint64_t idx, float s) {
+    dst[idx] = f2h_bits(s);
+}
+
+template <>
+__device__ __forceinline__ void store_moe_dst<float>(float* dst, uint64_t idx, float s) {
+    dst[idx] = s;
+}
+
+template <typename DstT>
+__device__ __forceinline__ void moe_weighted_sum_impl(
+    uint64_t expert_outs_va,
+    uint64_t router_wts_va,
+    uint64_t out_va,
+    uint32_t m_tokens,
+    uint32_t hidden_size,
+    uint32_t top_k) {
+    const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    const uint32_t m_base = static_cast<uint32_t>(blockIdx.y) * 32u;
+    if (c >= hidden_size || m_base >= m_tokens) return;
+    const uint32_t m_end = ((m_base + 32u) < m_tokens) ? (m_base + 32u) : m_tokens;
+    const uint16_t* eo = reinterpret_cast<const uint16_t*>(expert_outs_va);
+    const float* wts = reinterpret_cast<const float*>(router_wts_va);
+    DstT* dst = reinterpret_cast<DstT*>(out_va);
+    for (uint32_t m = m_base; m < m_end; ++m) {
+        const uint64_t p_base = static_cast<uint64_t>(m) * top_k;
+        float s = 0.0f;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            s += wts[p_base + k] * h_bits2f(eo[(p_base + k) * hidden_size + c]);
+        }
+        store_moe_dst(dst, static_cast<uint64_t>(m) * hidden_size + c, s);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_moe_weighted_sum_f16(
+    uint64_t expert_outs_va,
+    uint64_t router_wts_va,
+    uint64_t out_f16_va,
+    uint32_t m_tokens,
+    uint32_t hidden_size,
+    uint32_t top_k) {
+    moe_weighted_sum_impl<uint16_t>(expert_outs_va, router_wts_va, out_f16_va, m_tokens, hidden_size, top_k);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_moe_weighted_sum_f32(
+    uint64_t expert_outs_va,
+    uint64_t router_wts_va,
+    uint64_t out_f32_va,
+    uint32_t m_tokens,
+    uint32_t hidden_size,
+    uint32_t top_k) {
+    moe_weighted_sum_impl<float>(expert_outs_va, router_wts_va, out_f32_va, m_tokens, hidden_size, top_k);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_softcap_argmax_val_f32(
+    uint64_t logits_va,
+    uint64_t out_val_va,
+    uint64_t out_idx_va,
+    uint32_t vocab_size,
+    float softcap) {
+    __shared__ float s_val[256];
+    __shared__ uint32_t s_idx[256];
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t n = vocab_size;
+    float* logits = reinterpret_cast<float*>(logits_va);
+    float bv = -1.0e30f;
+    uint32_t bi = 0xFFFFFFFFu;
+    for (uint32_t i = tid; i < n; i += 256u) {
+        float v = logits[i];
+        if (softcap > 0.0f) {
+            v = tanhf(v / softcap) * softcap;
+            logits[i] = v;
+        }
+        if (v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    s_val[tid] = bv;
+    s_idx[tid] = bi;
+    __syncthreads();
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            const float ov = s_val[tid + stride];
+            const uint32_t oi = s_idx[tid + stride];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        *reinterpret_cast<float*>(out_val_va) = s_val[0];
+        *reinterpret_cast<uint32_t*>(out_idx_va) = s_idx[0];
+    }
+}
+

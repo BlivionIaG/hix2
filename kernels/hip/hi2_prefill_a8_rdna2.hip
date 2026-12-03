@@ -389,22 +389,21 @@ void hix2_moe_fwht_i8_prefill(Hix2MoeFwhtI8Args args) {
         } else {
             const uint16_t* gp = reinterpret_cast<const uint16_t*>(args.x_va) + static_cast<uint64_t>(xrow) * (2u * k_len);
             const uint16_t* up = gp + k_len;
-            const uint2 gv = *reinterpret_cast<const uint2*>(gp + base_c);
-            const uint2 uv = *reinterpret_cast<const uint2*>(up + base_c);
-            const uint16_t* gh = reinterpret_cast<const uint16_t*>(&gv);
-            const uint16_t* uh = reinterpret_cast<const uint16_t*>(&uv);
+            const uint32_t act_off = args.act_off;
+            const uint32_t col_off = args.col_off;
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const uint32_t c = base_c + static_cast<uint32_t>(i);
+                const uint32_t c_pad = base_c + static_cast<uint32_t>(i);
                 float v = 0.0f;
-                if (c < k_len) {
-                    const float g = h_bits2f(gh[i]);
-                    const float u = h_bits2f(uh[i]);
+                if (c_pad >= act_off && c_pad < act_off + k_len) {
+                    const uint32_t c_loc = c_pad - act_off;
+                    const float g = h_bits2f(gp[c_loc]);
+                    const float u = h_bits2f(up[c_loc]);
                     v = round_f16_f((tanhf(g / args.gate_cap) * args.gate_cap) *
                                     (1.0f / (1.0f + expf(-g))) *
                                     (tanhf(u / args.up_cap) * args.up_cap));
-                    if (ics != nullptr) v *= h_bits2f(ics[c]);
-                    v *= rademacher_sign(c);
+                    if (ics != nullptr) v *= h_bits2f(ics[c_pad]);
+                    v *= rademacher_sign(col_off + c_pad);
                 }
                 a[i] = v;
             }

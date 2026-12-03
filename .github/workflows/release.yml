@@ -1,0 +1,93 @@
+name: Release Engine & Distroless Container
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=tag
+            type=ref,event=branch
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push zero-ROCm distroless image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: runtime
+          push: ${{ github.event_name == 'push' }}
+          load: ${{ github.event_name != 'push' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Export and verify standalone static binary + HSACO tarball
+        run: |
+          IMAGE_TAG="$(printf '%s\n' '${{ steps.meta.outputs.tags }}' | head -n 1)"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            docker pull "${IMAGE_TAG}"
+          fi
+          CONTAINER_ID="$(docker create "${IMAGE_TAG}")"
+          mkdir -p dist/hix2
+          docker cp "${CONTAINER_ID}:/opt/hix2/." dist/hix2/
+          docker rm "${CONTAINER_ID}"
+
+          file dist/hix2/bin/hix2
+          ! ldd dist/hix2/bin/hix2 2>&1 | grep -qE 'amdhip|hsa-runtime|rocblas|rocm'
+          ls -lh dist/hix2/bin/hix2 dist/hix2/ebpf/kfd_watch.bpf.o
+          ls dist/hix2/hsaco/*.hsaco | wc -l
+
+          TAR_NAME="hix2-${{ github.ref_name }}-linux-x86_64-gfx1030.tar.gz"
+          tar -C dist -czf "${TAR_NAME}" hix2
+          sha256sum "${TAR_NAME}" dist/hix2/bin/hix2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            hix2-${{ github.ref_name }}-linux-x86_64-gfx1030.tar.gz
+            SHA256SUMS.txt
+          body: |
+            ## hix2 ${{ github.ref_name }} (gfx1030 Bare-Metal KFD/AQL Engine)
+
+            Zero-ROCm inference engine + offline-compiled gfx1030 Wave32 HSACO kernels + eBPF KFD/vmscan watchdog.
+
+            ### Run Distroless Container (no ROCm inside container)
+            ```bash
+            docker run --rm --device=/dev/kfd --device=/dev/dri --ulimit memlock=-1:-1 \
+              -p 8000:8000 -v /path/to/model:/models:ro \
+              ghcr.io/${{ github.repository }}:${{ github.ref_name }} \
+              --gpu 1 --serve --pack-file /models/model.hix2pack --host 0.0.0.0 --port 8000
+            ```
+
+            ### Standalone Static Tarball
+            Extract `hix2-${{ github.ref_name }}-linux-x86_64-gfx1030.tar.gz` and run `./hix2/bin/hix2 --hsaco-dir ./hix2/hsaco ...` on any Linux x86_64 host with `/dev/kfd`.

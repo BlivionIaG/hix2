@@ -23,6 +23,8 @@ const multimodal_decode = @import("server/multimodal_decode.zig");
 const openai_anthropic = @import("server/openai_anthropic.zig");
 const io_uring_http = @import("server/io_uring_http.zig");
 const continuous_batch = @import("sched/continuous_batch.zig");
+const p2p_tp = @import("sched/p2p_tp.zig");
+const ebpf_monitor = @import("sched/ebpf_monitor.zig");
 const vcn = @import("hal/vcn.zig");
 const vision = @import("model/vision_host.zig");
 
@@ -454,7 +456,7 @@ pub fn main(init: std.process.Init) !void {
     var backend_kind: hal.BackendKind = .kfd_aql;
     var gpu_idx: u32 = 1;
     var allow_gpu0 = false;
-    var hsaco_dir: []const u8 = "zig-out/hsaco";
+    var hsaco_dir_opt: ?[]const u8 = null;
     var iters: u32 = 200;
     var dump_out_path: ?[]const u8 = null;
     var compare_path: ?[]const u8 = null;
@@ -495,6 +497,11 @@ pub fn main(init: std.process.Init) !void {
     var ref_bin_path: ?[]const u8 = null;
     var serve_host: []const u8 = "0.0.0.0";
     var serve_port: u16 = 8000;
+    var tp_world: u32 = 1;
+    var gpus_csv: ?[]const u8 = null;
+    var run_test_p2p = false;
+    var run_test_tp = false;
+    var run_test_ebpf = false;
 
     var arg_it = std.process.Args.iterate(init.minimal.args);
     _ = arg_it.next(); // argv[0]
@@ -514,7 +521,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--allow-gpu0")) {
             allow_gpu0 = true;
         } else if (std.mem.eql(u8, arg, "--hsaco-dir")) {
-            hsaco_dir = arg_it.next() orelse return error.InvalidArgs;
+            hsaco_dir_opt = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--iters")) {
             const v = arg_it.next() orelse return error.InvalidArgs;
             iters = try std.fmt.parseInt(u32, v, 10);
@@ -599,6 +606,17 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--port")) {
             const pv = arg_it.next() orelse return error.InvalidArgs;
             serve_port = try std.fmt.parseInt(u16, pv, 10);
+        } else if (std.mem.eql(u8, arg, "--tp")) {
+            const tv = arg_it.next() orelse return error.InvalidArgs;
+            tp_world = try std.fmt.parseInt(u32, tv, 10);
+        } else if (std.mem.eql(u8, arg, "--gpus")) {
+            gpus_csv = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--test-p2p")) {
+            run_test_p2p = true;
+        } else if (std.mem.eql(u8, arg, "--test-tp")) {
+            run_test_tp = true;
+        } else if (std.mem.eql(u8, arg, "--test-ebpf")) {
+            run_test_ebpf = true;
         } else {
             try out.print("Unknown argument: {s}\n", .{arg});
             return error.InvalidArgs;
@@ -628,9 +646,45 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    if (gpu_idx == 0 and !allow_gpu0) {
-        try out.print("Refusing GPU 0 without --allow-gpu0 (GPU 0 reserved per AGENTS.md)\n", .{});
-        return error.InvalidGpu;
+    const hsaco_dir: []const u8 = hsaco_dir_opt orelse blk: {
+        if (std.Io.Dir.cwd().statFile(io, "zig-out/hsaco/doorbell_ping.hsaco", .{})) |_| {
+            break :blk "zig-out/hsaco";
+        } else |_| {}
+        if (std.Io.Dir.cwd().statFile(io, "/opt/hix2/hsaco/doorbell_ping.hsaco", .{})) |_| {
+            break :blk "/opt/hix2/hsaco";
+        } else |_| {}
+        break :blk "zig-out/hsaco";
+    };
+
+    var gpu_list = std.ArrayList(u32).empty;
+    defer gpu_list.deinit(allocator);
+    if (gpus_csv) |csv| {
+        var it_g = std.mem.splitScalar(u8, csv, ',');
+        while (it_g.next()) |tok| {
+            const trimmed = std.mem.trim(u8, tok, " \t");
+            if (trimmed.len == 0) continue;
+            try gpu_list.append(allocator, try std.fmt.parseInt(u32, trimmed, 10));
+        }
+        if (gpu_list.items.len == 0) return error.InvalidArgs;
+        if (tp_world == 1 and gpu_list.items.len > 1) {
+            tp_world = @intCast(gpu_list.items.len);
+        } else if (tp_world > 1 and gpu_list.items.len != tp_world) {
+            try out.print("Error: --tp {d} does not match --gpus count {d}\n", .{ tp_world, gpu_list.items.len });
+            return error.InvalidArgs;
+        }
+        gpu_idx = gpu_list.items[0];
+    } else {
+        if (tp_world == 0 or tp_world > 8) return error.InvalidArgs;
+        for (0..tp_world) |r| {
+            try gpu_list.append(allocator, gpu_idx + @as(u32, @intCast(r)));
+        }
+    }
+
+    for (gpu_list.items) |gi| {
+        if (gi == 0 and !allow_gpu0) {
+            try out.print("Refusing GPU 0 without --allow-gpu0 (GPU 0 reserved per AGENTS.md)\n", .{});
+            return error.InvalidGpu;
+        }
     }
 
     if (safetensors_path) |st_path| {
@@ -659,15 +713,26 @@ pub fn main(init: std.process.Init) !void {
     };
     defer device.deinit();
 
-    const gpus = [_]u32{gpu_idx};
-    const topo = try device.initDevices(&gpus);
-    try out.print("[hix2-smoke] backend={s} gpu={d} gpu_id={d} drm=renderD{d} simd={d}\n", .{
-        @tagName(backend_kind),
-        gpu_idx,
-        topo.gpus[0].gpu_id,
-        topo.gpus[0].drm_render_minor,
-        topo.gpus[0].simd_count,
-    });
+    const topo = try device.initDevices(gpu_list.items);
+    if (topo.num_gpus == 1) {
+        try out.print("[hix2-smoke] backend={s} gpu={d} gpu_id={d} drm=renderD{d} simd={d}\n", .{
+            @tagName(backend_kind),
+            gpu_idx,
+            topo.gpus[0].gpu_id,
+            topo.gpus[0].drm_render_minor,
+            topo.gpus[0].simd_count,
+        });
+    } else {
+        try out.print("[hix2-smoke] backend={s} tp={d} gpus=", .{ @tagName(backend_kind), topo.num_gpus });
+        for (0..topo.num_gpus) |r| {
+            try out.print("{d}(id={d},bus=0x{x}){s}", .{
+                gpu_list.items[r],
+                topo.gpus[r].gpu_id,
+                (topo.gpus[r].location_id >> 8) & 0xFF,
+                if (r + 1 < topo.num_gpus) "," else "\n",
+            });
+        }
+    }
 
     if (backend_kind == .kfd_aql) {
         const zero_rocm = try checkNoRocmLoaded(io, allocator);
@@ -1257,6 +1322,22 @@ pub fn main(init: std.process.Init) !void {
         try vision.runVisionSuite(allocator, device, q, topo, vk, mem_kind, out);
     }
 
+    if (run_test_p2p) {
+        try p2p_tp.runP2pSelfTest(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list.items, out);
+    }
+    if (run_test_tp) {
+        try runTpSuite(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list.items, pack_file_path, out);
+    }
+    if (run_test_ebpf) {
+        const bpf_path: []const u8 = if (std.Io.Dir.cwd().statFile(io, "zig-out/ebpf/kfd_watch.bpf.o", .{})) |_|
+            "zig-out/ebpf/kfd_watch.bpf.o"
+        else |_| if (std.Io.Dir.cwd().statFile(io, "/opt/hix2/ebpf/kfd_watch.bpf.o", .{})) |_|
+            "/opt/hix2/ebpf/kfd_watch.bpf.o"
+        else |_|
+            "zig-out/ebpf/kfd_watch.bpf.o";
+        try ebpf_monitor.runEbpfWatchdogTest(allocator, io, bpf_path, out);
+    }
+
     const ev_after = readEvictedMs(io, allocator);
     const ev_delta = ev_after -| ev_before;
     if (backend_kind == .kfd_aql) {
@@ -1684,6 +1765,471 @@ fn runRealInkling2Suite(
     try out.flush();
 }
 
+fn loadPhase3KernelsForDev(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    hsaco_dir: []const u8,
+    dev_idx: u32,
+) !prefill.Phase3Kernels {
+    var path_buf: [512]u8 = undefined;
+
+    const dgemm_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/dense_gemm_rdna2.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(dgemm_elf);
+    const dgemm_mod = try device.loadHsaco(dev_idx, dgemm_elf);
+
+    const pa8_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/hi2_prefill_a8_rdna2.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(pa8_elf);
+    const pa8_mod = try device.loadHsaco(dev_idx, pa8_elf);
+
+    const pattn_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/inkling2_prefill_attn.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(pattn_elf);
+    const pattn_mod = try device.loadHsaco(dev_idx, pattn_elf);
+
+    const pglue_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/inkling2_prefill_glue.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(pglue_elf);
+    const pglue_mod = try device.loadHsaco(dev_idx, pglue_elf);
+
+    const attn_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/inkling2_attn.hsaco", .{hsaco_dir}), allocator, .limited(8 * 1024 * 1024));
+    defer allocator.free(attn_elf);
+    const attn_mod = try device.loadHsaco(dev_idx, attn_elf);
+
+    const mega_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/decode_megakernel.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(mega_elf);
+    const mega_mod = try device.loadHsaco(dev_idx, mega_elf);
+
+    return .{
+        .dense_gemm_128x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_128x128"),
+        .dense_gemm_64x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_64x128"),
+        .moe_router_topk8_prefill = try device.getKernel(pa8_mod, "hix2_moe_router_topk8_prefill"),
+        .moe_sort_tiles_prefill = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
+        .moe_fwht_i8_prefill = try device.getKernel(pa8_mod, "hix2_moe_fwht_i8_prefill"),
+        .moe_prefill_a8_v8 = try device.getKernel(pa8_mod, "hix2_moe_prefill_a8_v8"),
+        .kv_prep_paged = try device.getKernel(pattn_mod, "hix2_prefill_kv_prep_paged"),
+        .kv_state_commit = try device.getKernel(pattn_mod, "hix2_prefill_kv_state_commit"),
+        .attn_tiled_fp16 = try device.getKernel(pattn_mod, "hix2_prefill_attn_tiled_fp16"),
+        .attn_tiled_i8 = try device.getKernel(pattn_mod, "hix2_prefill_attn_tiled_i8"),
+        .attn_l3_split_fp16 = try device.getKernel(pattn_mod, "hix2_prefill_attn_l3_split_fp16"),
+        .attn_l3_split_i8 = try device.getKernel(pattn_mod, "hix2_prefill_attn_l3_split_i8"),
+        .attn_l3_combine = try device.getKernel(pattn_mod, "hix2_prefill_attn_l3_combine"),
+        .embed_norm = try device.getKernel(pglue_mod, "hix2_embed_norm_prefill"),
+        .attn_res = try device.getKernel(pglue_mod, "hix2_attn_res_prefill"),
+        .msg_gate_prep = try device.getKernel(pglue_mod, "hix2_msg_gate_prep_prefill"),
+        .msg_gate_mix_norm = try device.getKernel(pglue_mod, "hix2_msg_gate_mix_norm_prefill"),
+        .sconv_residual = try device.getKernel(pglue_mod, "hix2_sconv_residual_prefill"),
+        .sconv_state_commit_f16 = try device.getKernel(pglue_mod, "hix2_sconv_state_commit_f16"),
+        .moe_accum = try device.getKernel(pglue_mod, "hix2_moe_accum_prefill"),
+        .moe_state_commit = try device.getKernel(pglue_mod, "hix2_moe_state_commit"),
+        .capture_tap_bf16 = try device.getKernel(pglue_mod, "hix2_capture_tap_bf16"),
+        .copy_f32 = try device.getKernel(pglue_mod, "hix2_copy_f32"),
+        .final_norm_tap = try device.getKernel(pglue_mod, "hix2_final_norm_tap_prefill"),
+        .softcap_argmax = try device.getKernel(pglue_mod, "hix2_softcap_argmax_f32"),
+        .dense_gemv = try device.getKernel(attn_mod, "hix2_dense_gemv_f16"),
+        .decode_megakernel = try device.getKernel(mega_mod, "hix2_decode_megakernel"),
+        .copy_bytes_u32 = try device.getKernel(pglue_mod, "hix2_copy_bytes_u32"),
+        .sample_logits = try device.getKernel(pglue_mod, "hix2_sample_logits_f32"),
+        .moe_weighted_sum_f16 = try device.getKernel(pglue_mod, "hix2_moe_weighted_sum_f16"),
+        .moe_weighted_sum_f32 = try device.getKernel(pglue_mod, "hix2_moe_weighted_sum_f32"),
+        .sconv_residual_f32 = try device.getKernel(pglue_mod, "hix2_sconv_residual_f32_prefill"),
+        .sconv_state_commit_f32 = try device.getKernel(pglue_mod, "hix2_sconv_state_commit_f32"),
+        .softcap_argmax_val = try device.getKernel(pglue_mod, "hix2_softcap_argmax_val_f32"),
+    };
+}
+
+fn cosineSimF32(a: []const f32, b: []const f32) f64 {
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |x, y| {
+        const fx: f64 = @floatCast(x);
+        const fy: f64 = @floatCast(y);
+        dot += fx * fy;
+        na += fx * fx;
+        nb += fy * fy;
+    }
+    if (na <= 0.0 or nb <= 0.0) return 0.0;
+    return dot / (@sqrt(na) * @sqrt(nb));
+}
+
+fn rankInLogits(logits: []const f32, tok: u32) usize {
+    if (tok >= logits.len) return logits.len + 1;
+    const tv = logits[tok];
+    var rank: usize = 1;
+    for (logits) |v| {
+        if (v > tv) rank += 1;
+    }
+    return rank;
+}
+
+fn runTpSuite(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    hsaco_dir: []const u8,
+    topo: hal.TopologyInfo,
+    mem_kind: hal.MemKind,
+    gpu_ids: []const u32,
+    pack_file_path: ?[]const u8,
+    out: anytype,
+) !void {
+    const w: usize = gpu_ids.len;
+    if (w != 1 and w != 2 and w != 4) return error.InvalidArgs;
+    const mode_tag: []const u8 = if (pack_file_path != null) "real_hi2" else "synthetic";
+    const kv_mode: kv_conv_pager.KvCacheMode = .int8_per32;
+    const blocks_per_visit: usize = 1040;
+    const max_seq_len: usize = 16640;
+    const synth_prompt = [_]u32{ 42, 49, 56, 63, 70, 77, 84, 91, 98, 105, 112, 119, 126, 133, 140, 147 };
+    const real_prompt = [_]u32{ 1, 9906, 11, 220, 16, 10, 16, 28, 220, 17, 11, 220, 18, 10, 19, 28 };
+    const prompt_tokens: []const u32 = if (pack_file_path != null) &real_prompt else &synth_prompt;
+    const n_gen: usize = 12;
+
+    var ref_prefill_tok: u32 = 0;
+    var ref_prefill_logits: []f32 = &.{};
+    defer if (ref_prefill_logits.len > 0) allocator.free(ref_prefill_logits);
+    var ref_decode_toks: [n_gen]u32 = @splat(0);
+    var ref_dec0_logits: []f32 = &.{};
+    defer if (ref_dec0_logits.len > 0) allocator.free(ref_dec0_logits);
+
+    // -----------------------------------------------------------------------
+    // 1. Run TP=1 baseline on dev_idx=0 (GPU gpu_ids[0]) first & release VRAM
+    // -----------------------------------------------------------------------
+    {
+        const k0 = try loadPhase3KernelsForDev(allocator, io, device, hsaco_dir, 0);
+        const q0 = try device.createQueue(0, .high);
+        defer device.destroyQueue(q0);
+        var s0 = try device.allocSignal(0);
+        defer device.freeSignal(0, s0);
+        try device.submitBarrier(q0, &.{}, &s0);
+        try device.waitSignal(q0, &s0, 5_000_000_000);
+
+        var m1 = if (pack_file_path) |pfp|
+            try decode.MegaModel.initFromPack(allocator, device, mem_kind, pfp, kv_mode, 1, blocks_per_visit, max_seq_len, false)
+        else
+            try decode.MegaModel.initMultiSeq(allocator, device, mem_kind, kv_mode, 1, blocks_per_visit, max_seq_len);
+        defer m1.deinit();
+
+        var ws1 = try prefill.PrefillWorkspace.init(device, mem_kind, 64, &m1);
+        defer ws1.deinit(device);
+
+        const vram_mb = (m1.arena.usedBytes() + ws1.arena.usedBytes()) / (1024 * 1024);
+
+        try m1.resetForKvMode(kv_mode);
+        try m1.syncBlockTableForRange(0, max_seq_len - 16);
+        ref_prefill_logits = try allocator.alloc(f32, m1.vocab_size);
+
+        const tp0 = nowNs();
+        try prefill.runPrefillSeqRange48Visit(
+            &m1,
+            &ws1,
+            q0,
+            &s0,
+            k0,
+            kv_mode,
+            0,
+            0,
+            prompt_tokens,
+            true,
+            ref_prefill_logits,
+            &ref_prefill_tok,
+        );
+        const tp1 = nowNs();
+        const ttft_ms = @as(f64, @floatFromInt(tp1 - tp0)) / 1.0e6;
+
+        ref_dec0_logits = try allocator.alloc(f32, m1.vocab_size);
+
+        try m1.startPersistentWorker(q0, &s0, k0.decode_megakernel);
+        var cur_tok = ref_prefill_tok;
+        var pos: u32 = @intCast(prompt_tokens.len);
+        const dense_mode: u32 = if (pack_file_path != null) 0 else 1;
+        for (0..n_gen) |step| {
+            const dec = try m1.ringDecodeStep(0, pos, cur_tok, kv_mode, dense_mode, false, decode.SOFTCAP);
+            ref_decode_toks[step] = dec.token_id;
+            if (step == 0) {
+                const raw_l = @as([*]const f32, @ptrCast(@alignCast(m1.out_logits_host_buf.host_ptr.?)))[0..m1.vocab_size];
+                @memcpy(ref_dec0_logits, raw_l);
+            }
+            cur_tok = dec.token_id;
+            pos += 1;
+        }
+
+        // Timed steady-state ITL at ctx=2048 and ctx=16384
+        for (0..8) |wi| {
+            _ = try m1.ringDecodeStep(0, 2040 + @as(u32, @intCast(wi)), cur_tok, kv_mode, dense_mode, false, decode.SOFTCAP);
+        }
+        const t2k_0 = nowNs();
+        for (0..32) |si| {
+            const d = try m1.ringDecodeStep(0, 2048 + @as(u32, @intCast(si)), cur_tok, kv_mode, dense_mode, false, decode.SOFTCAP);
+            cur_tok = d.token_id;
+        }
+        const t2k_1 = nowNs();
+        const itl_2k_ms = @as(f64, @floatFromInt(t2k_1 - t2k_0)) / (32.0 * 1.0e6);
+
+        const t16k_0 = nowNs();
+        for (0..32) |si| {
+            const d = try m1.ringDecodeStep(0, 16384 + @as(u32, @intCast(si)), cur_tok, kv_mode, dense_mode, false, decode.SOFTCAP);
+            cur_tok = d.token_id;
+        }
+        const t16k_1 = nowNs();
+        const itl_16k_ms = @as(f64, @floatFromInt(t16k_1 - t16k_0)) / (32.0 * 1.0e6);
+
+        m1.stopPersistentWorker();
+
+        try out.print("[TP=1 BASELINE] ({s}) gpu={d} vram={d} MiB prefill_16tok={d:.2} ms prefill_tok={d} itl_2k={d:.2} ms ({d:.1} tok/s) itl_16k={d:.2} ms ({d:.1} tok/s)\n", .{
+            mode_tag,
+            gpu_ids[0],
+            vram_mb,
+            ttft_ms,
+            ref_prefill_tok,
+            itl_2k_ms,
+            1000.0 / itl_2k_ms,
+            itl_16k_ms,
+            1000.0 / itl_16k_ms,
+        });
+        try out.flush();
+    }
+
+    if (w == 1) {
+        try out.print("[PASS] tp_suite ({s}, tp=1): baseline ok, first_tok={d}\n", .{ mode_tag, ref_prefill_tok });
+        try out.flush();
+        return;
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Multi-GPU TP=W Single-Process Bare-Metal Run + Verification vs TP=1
+    // -----------------------------------------------------------------------
+    var tp_grp = try p2p_tp.TpGroup.init(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_ids, 4 * 1024 * 1024);
+    defer tp_grp.deinit();
+
+    var kernels: [abi.HIX2_TP_MAX_WORLD]prefill.Phase3Kernels = undefined;
+    var queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
+    var sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined;
+    var models: [abi.HIX2_TP_MAX_WORLD]decode.MegaModel = undefined;
+    var workspaces: [abi.HIX2_TP_MAX_WORLD]prefill.PrefillWorkspace = undefined;
+    var m_ptrs: [abi.HIX2_TP_MAX_WORLD]*decode.MegaModel = undefined;
+    var ws_ptrs: [abi.HIX2_TP_MAX_WORLD]*prefill.PrefillWorkspace = undefined;
+
+    var q_init: usize = 0;
+    var s_init: usize = 0;
+    var m_init: usize = 0;
+    var ws_init: usize = 0;
+    defer {
+        for (0..ws_init) |r| workspaces[r].deinit(device);
+        for (0..m_init) |r| models[r].deinit();
+        for (0..s_init) |r| device.freeSignal(@intCast(r), sigs[r]);
+        for (0..q_init) |r| device.destroyQueue(queues[r]);
+    }
+
+    for (0..w) |r| {
+        kernels[r] = try loadPhase3KernelsForDev(allocator, io, device, hsaco_dir, @intCast(r));
+        queues[r] = try device.createQueue(@intCast(r), .high);
+        q_init = r + 1;
+        sigs[r] = try device.allocSignal(@intCast(r));
+        s_init = r + 1;
+        try device.submitBarrier(queues[r], &.{}, &sigs[r]);
+        try device.waitSignal(queues[r], &sigs[r], 5_000_000_000);
+        models[r] = if (pack_file_path) |pfp|
+            try decode.MegaModel.initFromPackSharded(
+                allocator,
+                device,
+                @intCast(r),
+                mem_kind,
+                pfp,
+                kv_mode,
+                1,
+                blocks_per_visit,
+                max_seq_len,
+                false,
+                @intCast(w),
+                @intCast(r),
+                tp_grp.state_vas[r],
+            )
+        else
+            try decode.MegaModel.initSharded(
+                allocator,
+                device,
+                @intCast(r),
+                mem_kind,
+                kv_mode,
+                1,
+                blocks_per_visit,
+                max_seq_len,
+                @intCast(w),
+                @intCast(r),
+                tp_grp.state_vas[r],
+            );
+        m_init = r + 1;
+        workspaces[r] = try prefill.PrefillWorkspace.init(device, mem_kind, 64, &models[r]);
+        ws_init = r + 1;
+        m_ptrs[r] = &models[r];
+        ws_ptrs[r] = &workspaces[r];
+        try models[r].resetForKvMode(kv_mode);
+        try models[r].syncBlockTableForRange(0, max_seq_len - 16);
+    }
+
+    const vram_per_gpu_mb = (models[0].arena.usedBytes() + workspaces[0].arena.usedBytes()) / (1024 * 1024);
+
+    // Prefill TP=W
+    const tp_p0 = nowNs();
+    try prefill.runPrefillChunkTp(
+        m_ptrs[0..w],
+        ws_ptrs[0..w],
+        queues[0..w],
+        sigs[0..w],
+        kernels[0..w],
+        &tp_grp,
+        kv_mode,
+        prompt_tokens,
+        0,
+        true,
+    );
+    const tp_p1 = nowNs();
+    const tp_ttft_ms = @as(f64, @floatFromInt(tp_p1 - tp_p0)) / 1.0e6;
+    try tp_grp.checkAbort();
+
+    // Verify prefill rank-exactness + gather sharded logits -> cos_sim vs TP=1
+    var prefill_rank_tok0: u32 = 0;
+    const tp_prefill_logits = try allocator.alloc(f32, ref_prefill_logits.len);
+    defer allocator.free(tp_prefill_logits);
+    @memset(tp_prefill_logits, 0.0);
+
+    for (0..w) |r| {
+        var rtok: [1]u32 = undefined;
+        try workspaces[r].arena.copyOut(device, std.mem.sliceAsBytes(&rtok), workspaces[r].out_tok_s);
+        if (r == 0) {
+            prefill_rank_tok0 = rtok[0];
+        } else if (rtok[0] != prefill_rank_tok0) {
+            try out.print("FAIL tp prefill rank mismatch: rank 0 tok={d} rank {d} tok={d}\n", .{ prefill_rank_tok0, r, rtok[0] });
+            return error.VerificationFailed;
+        }
+        const v_start = models[r].vocab_start;
+        const v_loc = models[r].vocab_local;
+        const seg = try allocator.alloc(f32, v_loc);
+        defer allocator.free(seg);
+        try models[r].arena.copyOut(device, std.mem.sliceAsBytes(seg), models[r].out_logits_slice);
+        // Apply softcap so scale matches decode/eval logits
+        for (seg, 0..) |sv, vi| {
+            tp_prefill_logits[v_start + vi] = sv;
+        }
+    }
+    const p_cos = cosineSimF32(tp_prefill_logits, ref_prefill_logits);
+    const is_real = pack_file_path != null;
+    if (is_real) {
+        if (prefill_rank_tok0 != ref_prefill_tok or p_cos < 0.998) {
+            try out.print("FAIL tp prefill parity: tok={d} (ref={d}), cos_sim={d:.6}\n", .{ prefill_rank_tok0, ref_prefill_tok, p_cos });
+            return error.VerificationFailed;
+        }
+    } else {
+        const p_rank = rankInLogits(ref_prefill_logits, prefill_rank_tok0);
+        if (p_cos < 0.985 or p_rank > 5) {
+            try out.print("FAIL tp synthetic prefill parity: tok={d} (ref={d}, rank={d}), cos_sim={d:.6}\n", .{ prefill_rank_tok0, ref_prefill_tok, p_rank, p_cos });
+            return error.VerificationFailed;
+        }
+    }
+
+    // Start persistent megakernels on all W GPUs
+    for (0..w) |r| {
+        try models[r].startPersistentWorker(queues[r], &sigs[r], kernels[r].decode_megakernel);
+    }
+
+    const tp_dec0_logits = try allocator.alloc(f32, ref_dec0_logits.len);
+    defer allocator.free(tp_dec0_logits);
+    @memset(tp_dec0_logits, 0.0);
+
+    var cur_tok = if (is_real) prefill_rank_tok0 else ref_prefill_tok;
+    var dec0_tok: u32 = 0;
+    var pos: u32 = @intCast(prompt_tokens.len);
+    const dense_mode: u32 = if (is_real) 0 else 1;
+    var greedy_matches: usize = 0;
+
+    for (0..n_gen) |step| {
+        var doorbells: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        for (0..w) |r| {
+            doorbells[r] = try models[r].submitRingDecodeStep(0, pos, cur_tok, kv_mode, dense_mode, false, decode.SOFTCAP);
+        }
+        var tok0: u32 = 0;
+        for (0..w) |r| {
+            const dec = try models[r].waitRingDecodeStep(doorbells[r]);
+            if (r == 0) {
+                tok0 = dec.token_id;
+            } else if (dec.token_id != tok0) {
+                try out.print("FAIL tp decode rank mismatch step={d}: rank 0={d} rank {d}={d}\n", .{ step, tok0, r, dec.token_id });
+                return error.VerificationFailed;
+            }
+            if (step == 0) {
+                const v_start = models[r].vocab_start;
+                const v_loc = models[r].vocab_local;
+                const raw_l = @as([*]const f32, @ptrCast(@alignCast(models[r].out_logits_host_buf.host_ptr.?)))[0..v_loc];
+                @memcpy(tp_dec0_logits[v_start .. v_start + v_loc], raw_l);
+            }
+        }
+        if (step == 0) dec0_tok = tok0;
+        if (tok0 == ref_decode_toks[step]) greedy_matches += 1;
+        cur_tok = tok0;
+        pos += 1;
+    }
+    try tp_grp.checkAbort();
+    const d_cos = cosineSimF32(tp_dec0_logits, ref_dec0_logits);
+    if (is_real) {
+        if (d_cos < 0.998 or greedy_matches != n_gen) {
+            try out.print("FAIL tp decode parity: greedy_match={d}/{d}, dec0_cos_sim={d:.6}\n", .{ greedy_matches, n_gen, d_cos });
+            return error.VerificationFailed;
+        }
+    } else {
+        const d0_rank = rankInLogits(ref_dec0_logits, dec0_tok);
+        if (d_cos < 0.985 or d0_rank > 5) {
+            try out.print("FAIL tp synthetic decode parity: dec0_tok={d} (rank={d}), greedy_match={d}/{d}, dec0_cos_sim={d:.6}\n", .{ dec0_tok, d0_rank, greedy_matches, n_gen, d_cos });
+            return error.VerificationFailed;
+        }
+    }
+
+    // Warmup + timed steady-state ITL at ctx=2048 & ctx=16384
+    for (0..8) |wi| {
+        var db: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        for (0..w) |r| db[r] = try models[r].submitRingDecodeStep(0, 2040 + @as(u32, @intCast(wi)), cur_tok, kv_mode, dense_mode, false, decode.SOFTCAP);
+        for (0..w) |r| _ = try models[r].waitRingDecodeStep(db[r]);
+    }
+    const t2k_0 = nowNs();
+    for (0..32) |si| {
+        var db: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        for (0..w) |r| db[r] = try models[r].submitRingDecodeStep(0, 2048 + @as(u32, @intCast(si)), cur_tok, kv_mode, dense_mode, false, decode.SOFTCAP);
+        for (0..w) |r| {
+            const d = try models[r].waitRingDecodeStep(db[r]);
+            if (r == 0) cur_tok = d.token_id;
+        }
+    }
+    const t2k_1 = nowNs();
+    const tp_itl_2k_ms = @as(f64, @floatFromInt(t2k_1 - t2k_0)) / (32.0 * 1.0e6);
+
+    const t16k_0 = nowNs();
+    for (0..32) |si| {
+        var db: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        for (0..w) |r| db[r] = try models[r].submitRingDecodeStep(0, 16384 + @as(u32, @intCast(si)), cur_tok, kv_mode, dense_mode, false, decode.SOFTCAP);
+        for (0..w) |r| {
+            const d = try models[r].waitRingDecodeStep(db[r]);
+            if (r == 0) cur_tok = d.token_id;
+        }
+    }
+    const t16k_1 = nowNs();
+    const tp_itl_16k_ms = @as(f64, @floatFromInt(t16k_1 - t16k_0)) / (32.0 * 1.0e6);
+    try tp_grp.checkAbort();
+
+    for (0..w) |r| models[r].stopPersistentWorker();
+
+    try out.print("[PASS] tp_suite ({s}, tp={d}): vram_per_gpu={d} MiB rank_diff=0 aborts=0 prefill_cos={d:.6} dec0_cos={d:.6} greedy_match={d}/{d}\n", .{
+        mode_tag, w, vram_per_gpu_mb, p_cos, d_cos, greedy_matches, n_gen,
+    });
+    try out.print("[BENCH] tp={d} ({s}): ttft_16tok={d:.2} ms  itl_2k={d:.2} ms ({d:.1} tok/s)  itl_16k={d:.2} ms ({d:.1} tok/s)\n", .{
+        w,
+        mode_tag,
+        tp_ttft_ms,
+        tp_itl_2k_ms,
+        1000.0 / tp_itl_2k_ms,
+        tp_itl_16k_ms,
+        1000.0 / tp_itl_16k_ms,
+    });
+    try out.flush();
+}
+
 test "CPU FWHT-128 involution property" {
     var x: [128]u16 = undefined;
     var y: [128]u16 = undefined;
@@ -1722,5 +2268,7 @@ test {
     _ = openai_anthropic;
     _ = io_uring_http;
     _ = continuous_batch;
+    _ = p2p_tp;
+    _ = ebpf_monitor;
     _ = vision;
 }

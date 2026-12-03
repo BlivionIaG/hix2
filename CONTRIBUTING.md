@@ -39,7 +39,7 @@ zig build -Doptimize=ReleaseFast
 ldd zig-out/bin/hix2-smoke   # no libamdhip64 / libhsa-runtime64 / librocblas / librccl
 ```
 
-All `11/11` host tests (`elf_hsaco`, `safetensors`, `hi2_repack`, `arena`, `kv_conv_pager` 128K/1M invariants & shared-prefix refcounts, `computeSplitKv` `1K..1M`, batched decode ABI sizes) and all `58/58` ISA audits (`wave=32`, `scratch=0B`, zero `flat_load_` on prefill attention, L3 combine, and L3 multi-query decode kernels) must pass.
+All **`38/38` host tests (`10/10` steps)** (`elf_hsaco`, `safetensors`, `hi2_repack`, `arena`, `kv_conv_pager` 128K/1M invariants & shared-prefix refcounts, `computeSplitKv` `1K..1M`, `hix2pack` TP slice helpers, batched decode ABI sizes) and all offline ISA audits (`wave=32`, `scratch=0B`, zero `flat_load_` on prefill attention, L3 combine, L3 multi-query decode, and P2P collective kernels) must pass. Static `x86_64-linux-musl` builds (`zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl`) must produce a statically linked `hix2` binary and distroless container (`Dockerfile`) with zero ROCm libraries. Note: `--backend hip` is strictly for profiler (`rocprofv3`/`rocprof`) and debugger (`rocgdb`) compatibility until a native `hix2` profiler/debugger exists, and is disabled in static `musl`/distroless builds.
 
 ### 2. Token-Exact Deterministic Gate (when numerics are expected unchanged)
 
@@ -228,3 +228,15 @@ Measured with Infinity Cache L3 Split-KV FlashAttention active (`kTileThreads=12
 - **Post-Edit Phase 3 Regressions:**
   - `--gpu 2 --bench-decode-l3`: `128K c=8` `w8a16_fp16kv` **`65.88 tok/s` (`1.47×`)**, `w8a16_i8kv` **`54.36 tok/s` (`1.22×`)**, `kfd_evicted_ms_delta=0 ms`.
   - `--gpu 6 --vision`, `--dspark`, `--bench-sched` (`24/24` exact parity, `wall=589.03 ms`, `kv_leaks=0`), `--test-server` (`5/5` E2E, `kv_leaks=0`), and `--test-loader` (`publish-Inkling-2-Mini-HI2-3.5bpw`: `shards=2 keys=1505 hi2_experts=48`; `tokenizer.json`: `vocab=200058 merges=424413 roundtrip=exact`): all pass with `kfd_evicted_ms_delta=0 ms`.
+
+#### 12. Phase 4 — Single-Process `TP=2,4` Bare-Metal P2P, eBPF Watchdog & Distroless Baseline (`par1-cs25`, `192.168.1.84`)
+
+- **Host Tests, Linkage & Distroless Image:** `38/38` unit tests (`10/10` steps), all ISA audits (`wave=32`, `scratch=0B`), native `ldd ./zig-out/bin/hix2-smoke` strictly glibc-only, static `x86_64-linux-musl` `hix2` (`statically linked`) + `hix2:distroless` (`25.3MB` disk / `4.71MB` content, verified live via `docker run --rm --device=/dev/kfd --device=/dev/dri --ulimit memlock=-1:-1` on `--test-ebpf`, `--tp 2 --test-p2p`, `--tp 2 --test-tp`).
+- **P2P All-Reduce & Argmax (`--test-p2p`, `same_pex_switch=true`):**
+  - `TP=2` (`gpus 4,5`): `max_abs=0.000e0 rank_diff_bytes=0` (`4608B..2MiB`), `ar_4608B_f16 p50=27.81 us`, `ar_9216B_f32 p50=28.24 us`, `ar_64KB_f16 p50=30.25 us`, `stress_1000x_f32 p50=26.72 us aborts=0`, `kfd_evicted_ms_delta=0 ms`.
+  - `TP=4` (`gpus 4,5,6,7`): `max_abs=0.000e0 rank_diff_bytes=0` (`4608B..2MiB`), `ar_4608B_f16 p50=32.43 us`, `ar_9216B_f32 p50=35.39 us`, `ar_64KB_f16 p50=48.45 us`, `stress_1000x_f32 p50=33.38 us aborts=0`, `kfd_evicted_ms_delta=0 ms`.
+- **eBPF Watchdog (`--gpu 4 --test-ebpf`):** `kfd_watch.bpf.o` (`em_bpf=true sections=34 maps=true probes=4`), `memlock_unlimited=true`, `compact_unevictable=0`, `allocstall_delta=0`, `compact_stall_delta=0`, `kfd_evicted_ms_delta=0 ms`.
+- **Inkling-2-Mini `TP=1, 2, 4` (`--test-tp`, FP32 Stage E5):**
+  - **Real HI2 v4.1:** `TP=1` `24670 MiB`, `itl_2k=22.65 ms (44.2 tok/s)`, `itl_16k=24.01 ms (41.6 tok/s)` -> **`TP=2`** `13278 MiB`, `prefill_cos=0.999858`, `dec0_cos=0.999602`, `12/12` match, `ttft=78.82 ms`, `itl_2k=19.20 ms (52.1 tok/s)`, `itl_16k=20.53 ms (48.7 tok/s)` -> **`TP=4`** `7583 MiB`, `prefill_cos=0.999430`, `dec0_cos=0.999354`, `12/12` match, `ttft=77.82 ms`, `itl_2k=17.29 ms (57.8 tok/s)`, `itl_16k=18.72 ms (53.4 tok/s)`.
+  - **Synthetic:** `TP=1` `2525 MiB`, `itl_2k=10.22 ms (97.9 tok/s)` -> `TP=2` `1352 MiB`, `prefill_cos=0.987888`, `dec0_cos=0.986661`, `12/12` match, `itl_2k=9.77 ms (102.3 tok/s)`, `itl_16k=11.17 ms (89.6 tok/s)` -> `TP=4` `766 MiB`, `prefill_cos=0.987156`, `dec0_cos=0.989760`, `12/12` match, `itl_2k=8.54 ms (117.1 tok/s)`, `itl_16k=10.10 ms (99.0 tok/s)`.
+- **Post-Final-Edit Phase 3 Regressions:** `--gpu 4 --phase3` (`L=1024` `1964.1 tok/s`, `L=16384` `1762.9 tok/s`), `--gpu 2 --bench-decode-l3` (`128K c=8` `65.99 tok/s`), `--gpu 2 --bench-sched` (`24/24`, `581.05 ms`, `kv_leaks=0`), `--gpu 2 --test-server` (`5/5`, `kv_leaks=0`), `--gpu 3 --vision` (`dev_p50=52.76 ms`), `--gpu 3 --dspark` (`7/7`, `16/16`, `ctx=2K K=2..7` `2.920..3.338 ms`).

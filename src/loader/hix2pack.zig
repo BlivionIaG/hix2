@@ -1436,6 +1436,340 @@ pub fn fillExpertDescsFromBlob(
     if (max_tiles_a8_out) |p| p.* = @max(p.*, max_t_a8);
 }
 
+fn appendBlobAligned64(dst_blob: []u8, cur: *u64, bytes: []const u8) u64 {
+    if (bytes.len == 0) return 0;
+    const off = cur.*;
+    @memcpy(dst_blob[@intCast(off)..][0..bytes.len], bytes);
+    cur.* += alignUpU64(@intCast(bytes.len), 64);
+    return off;
+}
+
+fn allocBlobAligned64(dst_blob: []u8, cur: *u64, byte_len: usize) ?u64 {
+    if (byte_len == 0) return null;
+    const off = cur.*;
+    @memset(dst_blob[@intCast(off)..][0..byte_len], 0);
+    cur.* += alignUpU64(@intCast(byte_len), 64);
+    return off;
+}
+
+/// Slices a packed multi-expert `.hi2blob` along its output-row dimension (e.g. `w1`, `w3`, `w13`)
+/// keeping rows where `src_row_lo <= orig_r < src_row_hi` and rebasing `row_id` to
+/// `dst_row_base + (orig_r - src_row_lo)` directly in K-first layout without unpack/repack.
+pub fn sliceRowShardedHi2Blob(
+    allocator: std.mem.Allocator,
+    blob_bytes: []const u8,
+    src_row_lo: u16,
+    src_row_hi: u16,
+    dst_row_base: u16,
+) ![]align(64) u8 {
+    if (blob_bytes.len < @sizeOf(Hi2BlobHeader)) return error.InvalidBlob;
+    const hdr: *const Hi2BlobHeader = @ptrCast(@alignCast(blob_bytes.ptr));
+    if (!std.mem.eql(u8, &hdr.magic, &HI2_BLOB_MAGIC)) return error.InvalidBlobMagic;
+    const num_experts: usize = @intCast(hdr.num_experts);
+    const hdr_total = alignUp(@sizeOf(Hi2BlobHeader) + num_experts * @sizeOf(Hi2BlobExpertRecord), 128);
+    if (blob_bytes.len < hdr_total) return error.InvalidBlob;
+    const src_recs: [*]const Hi2BlobExpertRecord = @ptrCast(@alignCast(blob_bytes.ptr + @sizeOf(Hi2BlobHeader)));
+
+    var total_bytes: u64 = hdr_total;
+    for (0..num_experts) |e| {
+        const sr = src_recs[e];
+        const src_rid: [*]const u16 = @ptrCast(@alignCast(blob_bytes.ptr + @as(usize, @intCast(sr.row_id_off))));
+        var dc3: u32 = 0;
+        var dc4: u32 = 0;
+        var dc2: u32 = 0;
+        for (0..sr.c3) |j| {
+            const rid = src_rid[j];
+            if (rid >= src_row_lo and rid < src_row_hi) dc3 += 1;
+        }
+        for (0..sr.c4) |j| {
+            const rid = src_rid[sr.c3 + j];
+            if (rid >= src_row_lo and rid < src_row_hi) dc4 += 1;
+        }
+        for (0..sr.c2) |j| {
+            const rid = src_rid[sr.c3 + sr.c4 + j];
+            if (rid >= src_row_lo and rid < src_row_hi) dc2 += 1;
+        }
+        const dr: u32 = dc3 + dc4 + dc2;
+        const c3_p: u64 = (dc3 + 3) & ~@as(u32, 3);
+        const c4_p: u64 = (dc4 + 3) & ~@as(u32, 3);
+        const c2_p: u64 = (dc2 + 3) & ~@as(u32, 3);
+        const nw3: u64 = (sr.k_pad / 32) * 3;
+        const nw4: u64 = sr.k_pad / 8;
+        const nw2: u64 = sr.k_pad / 16;
+        const w3_b = nw3 * c3_p * 4;
+        const w4_b = nw4 * c4_p * 4;
+        const w2_b = nw2 * c2_p * 4;
+        const rs_b: u64 = @as(u64, dr) * 2;
+        const rid_b: u64 = @as(u64, dr) * 2;
+        const ics_b: u64 = if (sr.has_inv_col_scale != 0) @as(u64, sr.k_pad) * 2 else 0;
+        const rsi8_b: u64 = @as(u64, dr) * 4;
+        inline for (.{ w3_b, w4_b, w2_b, rs_b, rid_b, ics_b, @as(u64, 8), @as(u64, 32), w3_b, w4_b, w2_b, rsi8_b }) |sz| {
+            if (sz > 0) total_bytes += alignUpU64(sz, 64);
+        }
+    }
+    total_bytes = alignUpU64(total_bytes, 128);
+
+    const out = try allocator.alignedAlloc(u8, .fromByteUnits(64), @intCast(total_bytes));
+    errdefer allocator.free(out);
+    @memset(out, 0);
+
+    const out_hdr: *Hi2BlobHeader = @ptrCast(out.ptr);
+    out_hdr.* = .{ .magic = HI2_BLOB_MAGIC, .num_experts = hdr.num_experts, .pad0 = 0 };
+    const dst_recs: [*]Hi2BlobExpertRecord = @ptrCast(@alignCast(out.ptr + @sizeOf(Hi2BlobHeader)));
+    var cursor: u64 = hdr_total;
+
+    var kept_c3 = std.ArrayList(u32).empty;
+    defer kept_c3.deinit(allocator);
+    var kept_c4 = std.ArrayList(u32).empty;
+    defer kept_c4.deinit(allocator);
+    var kept_c2 = std.ArrayList(u32).empty;
+    defer kept_c2.deinit(allocator);
+
+    for (0..num_experts) |e| {
+        const sr = src_recs[e];
+        const src_rid: [*]const u16 = @ptrCast(@alignCast(blob_bytes.ptr + @as(usize, @intCast(sr.row_id_off))));
+        const src_rs: [*]const u16 = @ptrCast(@alignCast(blob_bytes.ptr + @as(usize, @intCast(sr.row_scale_off))));
+        const src_rsi8: [*]const f32 = @ptrCast(@alignCast(blob_bytes.ptr + @as(usize, @intCast(sr.row_scale_i8_off))));
+
+        kept_c3.clearRetainingCapacity();
+        kept_c4.clearRetainingCapacity();
+        kept_c2.clearRetainingCapacity();
+        for (0..sr.c3) |j| {
+            const rid = src_rid[j];
+            if (rid >= src_row_lo and rid < src_row_hi) try kept_c3.append(allocator, @intCast(j));
+        }
+        for (0..sr.c4) |j| {
+            const rid = src_rid[sr.c3 + j];
+            if (rid >= src_row_lo and rid < src_row_hi) try kept_c4.append(allocator, @intCast(j));
+        }
+        for (0..sr.c2) |j| {
+            const rid = src_rid[sr.c3 + sr.c4 + j];
+            if (rid >= src_row_lo and rid < src_row_hi) try kept_c2.append(allocator, @intCast(j));
+        }
+
+        const dc3: u32 = @intCast(kept_c3.items.len);
+        const dc4: u32 = @intCast(kept_c4.items.len);
+        const dc2: u32 = @intCast(kept_c2.items.len);
+        const dr: u32 = dc3 + dc4 + dc2;
+        const sc3_p: usize = @intCast((sr.c3 + 3) & ~@as(u32, 3));
+        const sc4_p: usize = @intCast((sr.c4 + 3) & ~@as(u32, 3));
+        const sc2_p: usize = @intCast((sr.c2 + 3) & ~@as(u32, 3));
+        const dc3_p: usize = @intCast((dc3 + 3) & ~@as(u32, 3));
+        const dc4_p: usize = @intCast((dc4 + 3) & ~@as(u32, 3));
+        const dc2_p: usize = @intCast((dc2 + 3) & ~@as(u32, 3));
+        const nw3: usize = @intCast((sr.k_pad / 32) * 3);
+        const nw4: usize = @intCast(sr.k_pad / 8);
+        const nw2: usize = @intCast(sr.k_pad / 16);
+
+        const copyBucket = struct {
+            fn copy(dst_blob: []u8, dst_off_opt: ?u64, src_bytes: []const u8, src_off: u64, nw: usize, sp: usize, dp: usize, kept: []const u32) void {
+                const dst_off = dst_off_opt orelse return;
+                if (src_off == 0) return;
+                const s: [*]const u32 = @ptrCast(@alignCast(src_bytes.ptr + @as(usize, @intCast(src_off))));
+                const d: [*]u32 = @ptrCast(@alignCast(dst_blob.ptr + @as(usize, @intCast(dst_off))));
+                for (0..nw) |wi| {
+                    const s_row = s + wi * sp;
+                    const d_row = d + wi * dp;
+                    for (kept, 0..) |src_col, dj| {
+                        d_row[dj] = s_row[src_col];
+                    }
+                }
+            }
+        }.copy;
+
+        const w3_off = allocBlobAligned64(out, &cursor, nw3 * dc3_p * 4) orelse 0;
+        copyBucket(out, if (w3_off != 0) w3_off else null, blob_bytes, sr.w_i3_off, nw3, sc3_p, dc3_p, kept_c3.items);
+        const w4_off = allocBlobAligned64(out, &cursor, nw4 * dc4_p * 4) orelse 0;
+        copyBucket(out, if (w4_off != 0) w4_off else null, blob_bytes, sr.w_i4_off, nw4, sc4_p, dc4_p, kept_c4.items);
+        const w2_off = allocBlobAligned64(out, &cursor, nw2 * dc2_p * 4) orelse 0;
+        copyBucket(out, if (w2_off != 0) w2_off else null, blob_bytes, sr.w_i2_off, nw2, sc2_p, dc2_p, kept_c2.items);
+
+        const rs_off = allocBlobAligned64(out, &cursor, @as(usize, dr) * 2) orelse 0;
+        const rid_off = allocBlobAligned64(out, &cursor, @as(usize, dr) * 2) orelse 0;
+        const ics_off = if (sr.has_inv_col_scale != 0 and sr.inv_col_scale_off != 0)
+            appendBlobAligned64(out, &cursor, blob_bytes[@intCast(sr.inv_col_scale_off)..][0 .. @as(usize, sr.k_pad) * 2])
+        else
+            0;
+        const cb2_off = appendBlobAligned64(out, &cursor, blob_bytes[@intCast(sr.cb2_off)..][0..8]);
+        const cb4_off = appendBlobAligned64(out, &cursor, blob_bytes[@intCast(sr.cb4_off)..][0..32]);
+
+        const w3_i8_off = allocBlobAligned64(out, &cursor, nw3 * dc3_p * 4) orelse 0;
+        copyBucket(out, if (w3_i8_off != 0) w3_i8_off else null, blob_bytes, sr.w_i3_i8_off, nw3, sc3_p, dc3_p, kept_c3.items);
+        const w4_i8_off = allocBlobAligned64(out, &cursor, nw4 * dc4_p * 4) orelse 0;
+        copyBucket(out, if (w4_i8_off != 0) w4_i8_off else null, blob_bytes, sr.w_i4_i8_off, nw4, sc4_p, dc4_p, kept_c4.items);
+        const w2_i8_off = allocBlobAligned64(out, &cursor, nw2 * dc2_p * 4) orelse 0;
+        copyBucket(out, if (w2_i8_off != 0) w2_i8_off else null, blob_bytes, sr.w_i2_i8_off, nw2, sc2_p, dc2_p, kept_c2.items);
+        const rsi8_off = allocBlobAligned64(out, &cursor, @as(usize, dr) * 4) orelse 0;
+
+        if (dr > 0) {
+            const d_rs: [*]u16 = @ptrCast(@alignCast(out.ptr + @as(usize, @intCast(rs_off))));
+            const d_rid: [*]u16 = @ptrCast(@alignCast(out.ptr + @as(usize, @intCast(rid_off))));
+            const d_rsi8: [*]f32 = @ptrCast(@alignCast(out.ptr + @as(usize, @intCast(rsi8_off))));
+            var pos: usize = 0;
+            for (kept_c3.items) |j| {
+                d_rs[pos] = src_rs[j];
+                d_rid[pos] = dst_row_base + (src_rid[j] - src_row_lo);
+                d_rsi8[pos] = src_rsi8[j];
+                pos += 1;
+            }
+            for (kept_c4.items) |j| {
+                const idx = @as(usize, sr.c3) + j;
+                d_rs[pos] = src_rs[idx];
+                d_rid[pos] = dst_row_base + (src_rid[idx] - src_row_lo);
+                d_rsi8[pos] = src_rsi8[idx];
+                pos += 1;
+            }
+            for (kept_c2.items) |j| {
+                const idx = @as(usize, sr.c3) + sr.c4 + j;
+                d_rs[pos] = src_rs[idx];
+                d_rid[pos] = dst_row_base + (src_rid[idx] - src_row_lo);
+                d_rsi8[pos] = src_rsi8[idx];
+                pos += 1;
+            }
+        }
+
+        dst_recs[e] = .{
+            .w_i3_off = w3_off,
+            .w_i4_off = w4_off,
+            .w_i2_off = w2_off,
+            .row_scale_off = rs_off,
+            .row_id_off = rid_off,
+            .inv_col_scale_off = ics_off,
+            .cb2_off = cb2_off,
+            .cb4_off = cb4_off,
+            .w_i3_i8_off = w3_i8_off,
+            .w_i4_i8_off = w4_i8_off,
+            .w_i2_i8_off = w2_i8_off,
+            .row_scale_i8_off = rsi8_off,
+            .cb3_pack = sr.cb3_pack,
+            .cb2_i8 = sr.cb2_i8,
+            .cb3_i8 = sr.cb3_i8,
+            .cb4_i8 = sr.cb4_i8,
+            .r_total = dr,
+            .c3 = dc3,
+            .c4 = dc4,
+            .c2 = dc2,
+            .k_pad = sr.k_pad,
+            .has_inv_col_scale = sr.has_inv_col_scale,
+        };
+    }
+    return out;
+}
+
+/// Slices a K-sharded `.hi2blob` (e.g. `w2` / `down_proj`) using `computeTpSliceParams`,
+/// copying contiguous K-word bands `[tile_lo .. tile_lo + k_pad)` in K-first layout without unpack/repack.
+pub fn sliceKShardedHi2Blob(
+    allocator: std.mem.Allocator,
+    blob_bytes: []const u8,
+    k_global: u32,
+    tp_world: u32,
+    tp_rank: u32,
+) ![]align(64) u8 {
+    if (blob_bytes.len < @sizeOf(Hi2BlobHeader)) return error.InvalidBlob;
+    const hdr: *const Hi2BlobHeader = @ptrCast(@alignCast(blob_bytes.ptr));
+    if (!std.mem.eql(u8, &hdr.magic, &HI2_BLOB_MAGIC)) return error.InvalidBlobMagic;
+    const tp = try hi2.computeTpSliceParams(k_global, tp_world, tp_rank);
+    const num_experts: usize = @intCast(hdr.num_experts);
+    const hdr_total = alignUp(@sizeOf(Hi2BlobHeader) + num_experts * @sizeOf(Hi2BlobExpertRecord), 128);
+    if (blob_bytes.len < hdr_total) return error.InvalidBlob;
+    const src_recs: [*]const Hi2BlobExpertRecord = @ptrCast(@alignCast(blob_bytes.ptr + @sizeOf(Hi2BlobHeader)));
+
+    const nw3_new: u64 = (tp.k_pad / 32) * 3;
+    const nw4_new: u64 = tp.k_pad / 8;
+    const nw2_new: u64 = tp.k_pad / 16;
+
+    var total_bytes: u64 = hdr_total;
+    for (0..num_experts) |e| {
+        const sr = src_recs[e];
+        if (sr.k_pad < tp.tile_hi) return error.InvalidBlob;
+        const c3_p: u64 = (sr.c3 + 3) & ~@as(u32, 3);
+        const c4_p: u64 = (sr.c4 + 3) & ~@as(u32, 3);
+        const c2_p: u64 = (sr.c2 + 3) & ~@as(u32, 3);
+        const w3_b = nw3_new * c3_p * 4;
+        const w4_b = nw4_new * c4_p * 4;
+        const w2_b = nw2_new * c2_p * 4;
+        const rs_b: u64 = @as(u64, sr.r_total) * 2;
+        const rid_b: u64 = @as(u64, sr.r_total) * 2;
+        const ics_b: u64 = if (sr.has_inv_col_scale != 0) @as(u64, tp.k_pad) * 2 else 0;
+        const rsi8_b: u64 = @as(u64, sr.r_total) * 4;
+        inline for (.{ w3_b, w4_b, w2_b, rs_b, rid_b, ics_b, @as(u64, 8), @as(u64, 32), w3_b, w4_b, w2_b, rsi8_b }) |sz| {
+            if (sz > 0) total_bytes += alignUpU64(sz, 64);
+        }
+    }
+    total_bytes = alignUpU64(total_bytes, 128);
+
+    const out = try allocator.alignedAlloc(u8, .fromByteUnits(64), @intCast(total_bytes));
+    errdefer allocator.free(out);
+    @memset(out, 0);
+
+    const out_hdr: *Hi2BlobHeader = @ptrCast(out.ptr);
+    out_hdr.* = .{ .magic = HI2_BLOB_MAGIC, .num_experts = hdr.num_experts, .pad0 = 0 };
+    const dst_recs: [*]Hi2BlobExpertRecord = @ptrCast(@alignCast(out.ptr + @sizeOf(Hi2BlobHeader)));
+    var cursor: u64 = hdr_total;
+
+    const wi3_lo: usize = @intCast((tp.tile_lo / 32) * 3);
+    const wi4_lo: usize = @intCast(tp.tile_lo / 8);
+    const wi2_lo: usize = @intCast(tp.tile_lo / 16);
+
+    for (0..num_experts) |e| {
+        const sr = src_recs[e];
+        const c3_p: usize = @intCast((sr.c3 + 3) & ~@as(u32, 3));
+        const c4_p: usize = @intCast((sr.c4 + 3) & ~@as(u32, 3));
+        const c2_p: usize = @intCast((sr.c2 + 3) & ~@as(u32, 3));
+
+        const sliceBand = struct {
+            fn cp(dst_blob: []u8, cur: *u64, src_bytes: []const u8, src_off: u64, wi_lo: usize, nw_new: usize, c_p: usize) u64 {
+                const nbytes = nw_new * c_p * 4;
+                if (nbytes == 0 or src_off == 0) return 0;
+                const byte_off: usize = @intCast(src_off + wi_lo * c_p * 4);
+                return appendBlobAligned64(dst_blob, cur, src_bytes[byte_off..][0..nbytes]);
+            }
+        }.cp;
+
+        const w3_off = sliceBand(out, &cursor, blob_bytes, sr.w_i3_off, wi3_lo, @intCast(nw3_new), c3_p);
+        const w4_off = sliceBand(out, &cursor, blob_bytes, sr.w_i4_off, wi4_lo, @intCast(nw4_new), c4_p);
+        const w2_off = sliceBand(out, &cursor, blob_bytes, sr.w_i2_off, wi2_lo, @intCast(nw2_new), c2_p);
+        const rs_off = appendBlobAligned64(out, &cursor, blob_bytes[@intCast(sr.row_scale_off)..][0 .. @as(usize, sr.r_total) * 2]);
+        const rid_off = appendBlobAligned64(out, &cursor, blob_bytes[@intCast(sr.row_id_off)..][0 .. @as(usize, sr.r_total) * 2]);
+        const ics_off = if (sr.has_inv_col_scale != 0 and sr.inv_col_scale_off != 0)
+            appendBlobAligned64(out, &cursor, blob_bytes[@intCast(sr.inv_col_scale_off + @as(u64, tp.tile_lo) * 2)..][0 .. @as(usize, tp.k_pad) * 2])
+        else
+            0;
+        const cb2_off = appendBlobAligned64(out, &cursor, blob_bytes[@intCast(sr.cb2_off)..][0..8]);
+        const cb4_off = appendBlobAligned64(out, &cursor, blob_bytes[@intCast(sr.cb4_off)..][0..32]);
+        const w3_i8_off = sliceBand(out, &cursor, blob_bytes, sr.w_i3_i8_off, wi3_lo, @intCast(nw3_new), c3_p);
+        const w4_i8_off = sliceBand(out, &cursor, blob_bytes, sr.w_i4_i8_off, wi4_lo, @intCast(nw4_new), c4_p);
+        const w2_i8_off = sliceBand(out, &cursor, blob_bytes, sr.w_i2_i8_off, wi2_lo, @intCast(nw2_new), c2_p);
+        const rsi8_off = appendBlobAligned64(out, &cursor, blob_bytes[@intCast(sr.row_scale_i8_off)..][0 .. @as(usize, sr.r_total) * 4]);
+
+        dst_recs[e] = .{
+            .w_i3_off = w3_off,
+            .w_i4_off = w4_off,
+            .w_i2_off = w2_off,
+            .row_scale_off = rs_off,
+            .row_id_off = rid_off,
+            .inv_col_scale_off = ics_off,
+            .cb2_off = cb2_off,
+            .cb4_off = cb4_off,
+            .w_i3_i8_off = w3_i8_off,
+            .w_i4_i8_off = w4_i8_off,
+            .w_i2_i8_off = w2_i8_off,
+            .row_scale_i8_off = rsi8_off,
+            .cb3_pack = sr.cb3_pack,
+            .cb2_i8 = sr.cb2_i8,
+            .cb3_i8 = sr.cb3_i8,
+            .cb4_i8 = sr.cb4_i8,
+            .r_total = sr.r_total,
+            .c3 = sr.c3,
+            .c4 = sr.c4,
+            .c2 = sr.c2,
+            .k_pad = tp.k_pad,
+            .has_inv_col_scale = sr.has_inv_col_scale,
+        };
+    }
+    return out;
+}
+
 fn tensorBytesConverted(
     allocator: std.mem.Allocator,
     res: SafetensorsDir.LookupResult,
@@ -2451,4 +2785,114 @@ test "fillExpertDescsFromBlob populates aligned VA offsets" {
     try std.testing.expectEqual(@as(u64, 0x1000_0000 + 128), descs[0].w_i3_va);
     try std.testing.expectEqual(@as(u64, 0x1000_0000 + 832), descs[0].w_i3_i8_va);
     try std.testing.expectEqual(@as(u64, 0x1000_0000 + 640), descs[0].inv_col_scale_va);
+}
+
+test "sliceRowShardedHi2Blob and sliceKShardedHi2Blob preserve K-first layout and TP geometry" {
+    const allocator = std.testing.allocator;
+    const r_total: u32 = 8;
+    const k_pad: u32 = 1152;
+    const row_nbits = [_]u8{ 3, 4, 2, 3, 4, 2, 3, 4 };
+    var row_scales: [r_total]u16 = undefined;
+    var col_scales: [k_pad]u16 = undefined;
+    for (0..r_total) |r| {
+        const rs_f: f16 = @floatFromInt(r + 1);
+        row_scales[r] = @bitCast(rs_f);
+    }
+    for (0..k_pad) |k| {
+        const cs_f: f16 = 1.0;
+        col_scales[k] = @bitCast(cs_f);
+    }
+    var co: [r_total + 1]u32 = @splat(0);
+    var total_words: usize = 0;
+    for (row_nbits, 0..) |nb, r| {
+        co[r] = @intCast(total_words);
+        total_words += (k_pad * nb) / 32;
+    }
+    co[r_total] = @intCast(total_words);
+    const codes = try allocator.alloc(u32, total_words);
+    defer allocator.free(codes);
+    for (codes, 0..) |*w, i| w.* = @as(u32, @truncate(i *% 0x0101_0001 +% 0x1234_5678));
+
+    var rep = try hi2.repackHi2Slice(allocator, .{
+        .r_total = r_total,
+        .k_pad = k_pad,
+        .codes = codes,
+        .code_off = &co,
+        .row_scale = &row_scales,
+        .row_nbits = &row_nbits,
+        .col_scale = &col_scales,
+        .row_id_offset = 1152,
+    });
+    defer rep.deinit();
+
+    const sz = try computeBlobExpertSizes(r_total, k_pad, &row_nbits, true);
+    const hdr_total = alignUp(@sizeOf(Hi2BlobHeader) + @sizeOf(Hi2BlobExpertRecord), 128);
+    const blob = try allocator.alignedAlloc(u8, .fromByteUnits(64), @intCast(hdr_total + sz.total_aligned_bytes));
+    defer allocator.free(blob);
+    @memset(blob, 0);
+    const hp: *Hi2BlobHeader = @ptrCast(blob.ptr);
+    hp.* = .{ .num_experts = 1 };
+    const rp: *Hi2BlobExpertRecord = @ptrCast(@alignCast(blob.ptr + @sizeOf(Hi2BlobHeader)));
+    var cur: u64 = hdr_total;
+    rp.* = .{
+        .w_i3_off = appendBlobAligned64(blob, &cur, std.mem.sliceAsBytes(rep.w_i3)),
+        .w_i4_off = appendBlobAligned64(blob, &cur, std.mem.sliceAsBytes(rep.w_i4)),
+        .w_i2_off = appendBlobAligned64(blob, &cur, std.mem.sliceAsBytes(rep.w_i2)),
+        .row_scale_off = appendBlobAligned64(blob, &cur, std.mem.sliceAsBytes(rep.row_scale_sorted)),
+        .row_id_off = appendBlobAligned64(blob, &cur, std.mem.sliceAsBytes(rep.row_id)),
+        .inv_col_scale_off = appendBlobAligned64(blob, &cur, std.mem.sliceAsBytes(rep.inv_col_scale.?)),
+        .cb2_off = appendBlobAligned64(blob, &cur, std.mem.sliceAsBytes(&rep.cb2)),
+        .cb4_off = appendBlobAligned64(blob, &cur, std.mem.sliceAsBytes(&rep.cb4)),
+        .w_i3_i8_off = appendBlobAligned64(blob, &cur, std.mem.sliceAsBytes(rep.w_i3_i8)),
+        .w_i4_i8_off = appendBlobAligned64(blob, &cur, std.mem.sliceAsBytes(rep.w_i4_i8)),
+        .w_i2_i8_off = appendBlobAligned64(blob, &cur, std.mem.sliceAsBytes(rep.w_i2_i8)),
+        .row_scale_i8_off = appendBlobAligned64(blob, &cur, std.mem.sliceAsBytes(rep.row_scale_i8)),
+        .cb3_pack = rep.cb3_pack,
+        .cb2_i8 = rep.cb2_i8,
+        .cb3_i8 = rep.cb3_i8,
+        .cb4_i8 = rep.cb4_i8,
+        .r_total = rep.r_total,
+        .c3 = rep.c3,
+        .c4 = rep.c4,
+        .c2 = rep.c2,
+        .k_pad = rep.k_pad,
+        .has_inv_col_scale = 1,
+    };
+
+    // Row-sharded check (TP=2 upper half of w3: src_row_lo=1156, dst_row_base=4)
+    const row_sl = try sliceRowShardedHi2Blob(allocator, blob, 1156, 1160, 4);
+    defer allocator.free(row_sl);
+    const row_rec: *const Hi2BlobExpertRecord = @ptrCast(@alignCast(row_sl.ptr + @sizeOf(Hi2BlobHeader)));
+    try std.testing.expectEqual(@as(u32, 4), row_rec.r_total);
+    try std.testing.expectEqual(@as(u32, 1), row_rec.c3); // row 6
+    try std.testing.expectEqual(@as(u32, 2), row_rec.c4); // rows 4, 7
+    try std.testing.expectEqual(@as(u32, 1), row_rec.c2); // row 5
+    const rids: [*]const u16 = @ptrCast(@alignCast(row_sl.ptr + @as(usize, @intCast(row_rec.row_id_off))));
+    try std.testing.expectEqual(@as(u16, 6), rids[0]);
+    try std.testing.expectEqual(@as(u16, 4), rids[1]);
+    try std.testing.expectEqual(@as(u16, 7), rids[2]);
+    try std.testing.expectEqual(@as(u16, 5), rids[3]);
+    // Verify K-first word copy for bucket i4 row 7 (which was original col 2 in sr's c4 bucket, now col 1 in dst's c4 bucket)
+    const sc4_p: usize = (rep.c4 + 3) & ~@as(u32, 3);
+    const dc4_p: usize = (row_rec.c4 + 3) & ~@as(u32, 3);
+    const sw4: [*]const u32 = @ptrCast(@alignCast(blob.ptr + @as(usize, @intCast(rp.w_i4_off))));
+    const dw4: [*]const u32 = @ptrCast(@alignCast(row_sl.ptr + @as(usize, @intCast(row_rec.w_i4_off))));
+    const nw4: usize = k_pad / 8;
+    for (0..nw4) |wi| {
+        try std.testing.expectEqual(sw4[wi * sc4_p + 2], dw4[wi * dc4_p + 1]);
+    }
+
+    // K-sharded check (TP=4 rank 3 -> k_pad=384, tile_lo=768)
+    const k_sl = try sliceKShardedHi2Blob(allocator, blob, 1152, 4, 3);
+    defer allocator.free(k_sl);
+    const k_rec: *const Hi2BlobExpertRecord = @ptrCast(@alignCast(k_sl.ptr + @sizeOf(Hi2BlobHeader)));
+    try std.testing.expectEqual(@as(u32, 384), k_rec.k_pad);
+    try std.testing.expectEqual(rep.r_total, k_rec.r_total);
+    const kw4: [*]const u32 = @ptrCast(@alignCast(k_sl.ptr + @as(usize, @intCast(k_rec.w_i4_off))));
+    const wi4_lo = 768 / 8;
+    for (0..384 / 8) |wi| {
+        for (0..rep.c4) |j| {
+            try std.testing.expectEqual(sw4[(wi4_lo + wi) * sc4_p + j], kw4[wi * sc4_p + j]);
+        }
+    }
 }

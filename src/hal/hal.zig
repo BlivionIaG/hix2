@@ -57,6 +57,7 @@ pub const GpuInfo = struct {
     drm_render_minor: u32,
     simd_count: u32,
     gfx_target: u32,
+    location_id: u32 = 0,
 };
 
 pub const TopologyInfo = struct {

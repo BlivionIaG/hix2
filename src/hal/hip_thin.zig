@@ -89,6 +89,9 @@ pub const HipThin = struct {
     streams: std.ArrayList(HipStream) = .empty,
 
     pub fn create(allocator: std.mem.Allocator) hal.Error!*HipThin {
+        if (comptime @import("builtin").abi == .musl) {
+            return error.DynLibFailed;
+        }
         var lib = std.DynLib.open("/opt/rocm/core-7.14/lib/libamdhip64.so") catch
             std.DynLib.open("libamdhip64.so") catch return error.DynLibFailed;
         errdefer lib.close();
@@ -174,6 +177,7 @@ pub const HipThin = struct {
                 .drm_render_minor = 0,
                 .simd_count = 144,
                 .gfx_target = 100300,
+                .location_id = 0,
             };
         }
         self.num_devs = @intCast(gpu_indices.len);

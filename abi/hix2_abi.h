@@ -497,6 +497,15 @@ struct Hix2MegaState {
     float gate_cap;
     float up_cap;
     uint32_t pad;
+    uint64_t p2p_state_va;
+    uint32_t tp_rank;
+    uint32_t tp_world;
+    uint32_t tp_col_off;
+    uint32_t tp_act_off;
+    uint32_t tp_k_pad;
+    uint32_t vocab_start;
+    uint32_t vocab_local;
+    uint32_t pad_tp;
 };
 
 struct Hix2MegaLaunchArgs {
@@ -573,6 +582,8 @@ struct Hix2MoeFwhtI8Args {
     uint32_t use_swiglu;
     float gate_cap;
     float up_cap;
+    uint32_t col_off;
+    uint32_t act_off;
 };
 
 struct Hix2MoePrefillA8Args {
@@ -997,6 +1008,8 @@ struct Hix2BatchedMoeFwhtArgs {
     uint32_t use_swiglu;
     float gate_cap;
     float up_cap;
+    uint32_t col_off;
+    uint32_t act_off;
 };
 
 struct Hix2BatchedHi2MoeArgs {
@@ -1323,6 +1336,58 @@ struct Hix2VitInjectArgs {
     uint32_t hidden_dim;
     uint32_t seq_len;
     uint32_t dst_is_f32;
+};
+
+/* -------------------------------------------------------------------------
+ * Phase 4: Bare-Metal Single-Process TP=2,4 Push-Only P2P Collective ABI
+ * ------------------------------------------------------------------------- */
+enum {
+    HIX2_TP_MAX_WORLD = 8u,
+    HIX2_AR_FLAG_PAGE = 4096u,
+    HIX2_AR_REC_LIVE  = 2u,
+    HIX2_AR_REC_SEEN  = 4u,
+};
+
+#define HIX2_AR_SLOW_MS  2000ull
+#define HIX2_AR_PROBE_MS 1000ull
+#define HIX2_AR_LOST_MS  10000ull
+#define HIX2_AR_WAIT_MS  60000ull
+
+struct Hix2P2pState {
+    uint64_t peer_stage_va[HIX2_TP_MAX_WORLD];
+    uint64_t peer_flags_va[HIX2_TP_MAX_WORLD];
+    uint64_t arrive_va;
+    uint64_t seq_va;
+    uint64_t timeout_va;
+    uint64_t report_va;
+    uint64_t max_bytes;
+    uint64_t wait_ticks;
+    uint64_t ticks_per_ms;
+    uint32_t rank;
+    uint32_t world;
+    uint32_t pace;
+    uint32_t pad;
+};
+
+struct Hix2P2pAllReduceArgs {
+    uint64_t p2p_state_va;
+    uint64_t in_va;
+    uint64_t out_va;
+    uint32_t n_elems;
+    uint32_t n_blocks;
+    uint32_t dtype; /* 0 = fp16, 1 = fp32 */
+    uint32_t pad;
+};
+
+struct Hix2P2pArgmaxArgs {
+    uint64_t p2p_state_va;
+    uint64_t in_val_va;
+    uint64_t in_idx_va;
+    uint64_t out_idx_va;
+    uint32_t n_rows;
+    uint32_t n_blocks;
+    uint32_t vocab_offset;
+    uint32_t pad;
 };
 
 #ifdef __cplusplus

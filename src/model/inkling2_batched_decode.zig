@@ -21,7 +21,7 @@ comptime {
     if (@sizeOf(abi.Hix2BatchedAttnReduceArgs) != 80) @compileError("Hix2BatchedAttnReduceArgs size mismatch");
     if (@sizeOf(abi.Hix2BatchedSconvResArgs) != 88) @compileError("Hix2BatchedSconvResArgs size mismatch");
     if (@sizeOf(abi.Hix2BatchedMoeGroupArgs) != 56) @compileError("Hix2BatchedMoeGroupArgs size mismatch");
-    if (@sizeOf(abi.Hix2BatchedMoeFwhtArgs) != 64) @compileError("Hix2BatchedMoeFwhtArgs size mismatch");
+    if (@sizeOf(abi.Hix2BatchedMoeFwhtArgs) != 72) @compileError("Hix2BatchedMoeFwhtArgs size mismatch");
     if (@sizeOf(abi.Hix2BatchedHi2MoeArgs) != 72) @compileError("Hix2BatchedHi2MoeArgs size mismatch");
     if (@sizeOf(abi.Hix2BatchedMoeAccumSconvResArgs) != 80) @compileError("Hix2BatchedMoeAccumSconvResArgs size mismatch");
     if (@sizeOf(abi.Hix2BatchedSoftcapArgmaxArgs) != 32) @compileError("Hix2BatchedSoftcapArgmaxArgs size mismatch");
@@ -755,6 +755,8 @@ pub fn runBatchedDecodeStepWithSampling(
             .use_swiglu = 0,
             .gate_cap = cfg.mlp_gate_softcap,
             .up_cap = cfg.mlp_up_softcap,
+            .col_off = 0,
+            .act_off = 0,
         };
         try m.device.submitKernel(q, k.moe_fwht_scale, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw1), null);
 
@@ -791,6 +793,8 @@ pub fn runBatchedDecodeStepWithSampling(
             .use_swiglu = 1,
             .gate_cap = cfg.mlp_gate_softcap,
             .up_cap = cfg.mlp_up_softcap,
+            .col_off = m.tp_col_off,
+            .act_off = m.tp_act_off,
         };
         try m.device.submitKernel(q, k.moe_fwht_scale, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null);
 

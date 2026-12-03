@@ -861,21 +861,24 @@ void hix2_batched_moe_fwht_scale(Hix2BatchedMoeFwhtArgs args) {
         #pragma unroll
         for (uint32_t j = 0u; j < 4u; ++j) {
             const uint32_t c = tile_col + j;
-            if (c < args.k_len) {
-                float fv;
-                if (args.use_swiglu != 0u) {
+            if (args.use_swiglu != 0u) {
+                if (c >= args.act_off && c < args.act_off + args.k_len) {
+                    const uint32_t c_loc = c - args.act_off;
                     const uint64_t base = static_cast<uint64_t>(p) * (2u * args.k_len);
-                    const float g = h_bits2f(x_ptr[base + c]);
-                    const float u = h_bits2f(x_ptr[base + args.k_len + c]);
+                    const float g = h_bits2f(x_ptr[base + c_loc]);
+                    const float u = h_bits2f(x_ptr[base + args.k_len + c_loc]);
                     const float gc = tanhf(g / args.gate_cap) * args.gate_cap;
                     const float uc = tanhf(u / args.up_cap) * args.up_cap;
-                    fv = round_f16_f(gc * (1.0f / (1.0f + expf(-g))) * uc);
+                    float fv = round_f16_f(gc * (1.0f / (1.0f + expf(-g))) * uc);
+                    if (inv_cs != nullptr) fv *= h_bits2f(inv_cs[c]);
+                    const uint32_t sbit = ((kSeedCol ^ (args.col_off + c)) * kHashMul) & 0x80000000u;
+                    v[j] = __uint_as_float(__float_as_uint(fv) ^ sbit);
                 } else {
-                    fv = h_bits2f(x_ptr[static_cast<uint64_t>(src_tok) * args.k_len + c]);
+                    v[j] = 0.0f;
                 }
-                if (inv_cs != nullptr) {
-                    fv *= h_bits2f(inv_cs[c]);
-                }
+            } else if (c < args.k_len) {
+                float fv = h_bits2f(x_ptr[static_cast<uint64_t>(src_tok) * args.k_len + c]);
+                if (inv_cs != nullptr) fv *= h_bits2f(inv_cs[c]);
                 const uint32_t sbit = ((kSeedCol ^ c) * kHashMul) & 0x80000000u;
                 v[j] = __uint_as_float(__float_as_uint(fv) ^ sbit);
             } else {

@@ -326,6 +326,7 @@ const TopoGpu = struct {
     gfx_target: u32,
     cwsr_size: u32,
     ctl_stack_size: u32,
+    location_id: u32,
 };
 
 fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
@@ -356,6 +357,7 @@ fn discoverRdna2Gpus(out: *[16]TopoGpu) usize {
         const simd = parsePropU32(props, "simd_count") orelse 144;
         const cwsr = parsePropU32(props, "cwsr_size") orelse DEFAULT_CWSR_SIZE;
         const ctl = parsePropU32(props, "ctl_stack_size") orelse DEFAULT_CTL_STACK_SIZE;
+        const loc = parsePropU32(props, "location_id") orelse 0;
 
         if (count < out.len) {
             out[count] = .{
@@ -365,6 +367,7 @@ fn discoverRdna2Gpus(out: *[16]TopoGpu) usize {
                 .gfx_target = gfx,
                 .cwsr_size = cwsr,
                 .ctl_stack_size = ctl,
+                .location_id = loc,
             };
             count += 1;
         }
@@ -411,6 +414,7 @@ pub const KfdAql = struct {
     queues: std.ArrayList(?QueueCtx) = .empty,
     modules: std.ArrayList(LoadedModule) = .empty,
     kernels: std.ArrayList(hal.KernelDesc) = .empty,
+    peer_maps: std.AutoHashMapUnmanaged(u64, u8) = .empty,
 
     pub fn create(allocator: std.mem.Allocator) hal.Error!*KfdAql {
         const self = allocator.create(KfdAql) catch return error.OutOfMemory;
@@ -621,6 +625,7 @@ pub const KfdAql = struct {
                 .drm_render_minor = topo.drm_render_minor,
                 .simd_count = topo.simd_count,
                 .gfx_target = topo.gfx_target,
+                .location_id = topo.location_id,
             };
         }
         return info;
@@ -646,6 +651,7 @@ pub const KfdAql = struct {
             if (d.hdp_buf) |hb| self.freeMemInternal(hb);
             _ = linux.close(d.drm_fd);
         }
+        self.peer_maps.deinit(self.allocator);
         if (self.kfd_fd >= 0) _ = linux.close(self.kfd_fd);
         self.allocator.destroy(self);
     }
@@ -870,6 +876,22 @@ pub const KfdAql = struct {
 
     fn freeMemInternal(self: *KfdAql, buf: hal.GpuBuf) void {
         if (buf.dev_idx >= self.num_devs) return;
+        if (self.peer_maps.fetchRemove(buf.handle)) |kv| {
+            const peer_mask = kv.value;
+            for (0..self.num_devs) |pidx| {
+                const bit = @as(u8, 1) << @intCast(pidx);
+                if ((peer_mask & bit) != 0 and pidx != buf.dev_idx) {
+                    const pgid = self.devs[pidx].topo.gpu_id;
+                    var p_ids = [_]u32{pgid};
+                    var p_unmap = KfdMapMemoryToGpuArgs{
+                        .handle = buf.handle,
+                        .device_ids_array_ptr = @intFromPtr(&p_ids),
+                        .n_devices = 1,
+                    };
+                    _ = linux.ioctl(self.kfd_fd, IOC_UNMAP_MEMORY_FROM_GPU, @intFromPtr(&p_unmap));
+                }
+            }
+        }
         const gid = self.devs[buf.dev_idx].topo.gpu_id;
         var dev_ids = [_]u32{gid};
         var unmap = KfdMapMemoryToGpuArgs{
@@ -887,13 +909,22 @@ pub const KfdAql = struct {
         const self = fromCtx(ctx);
         if (src_dev >= self.num_devs or dst_dev >= self.num_devs) return error.InvalidGpu;
         if (src_dev != dst_dev) {
-            var dev_ids = [_]u32{self.devs[dst_dev].topo.gpu_id};
-            var map_args = KfdMapMemoryToGpuArgs{
-                .handle = buf.handle,
-                .device_ids_array_ptr = @intFromPtr(&dev_ids),
-                .n_devices = 1,
-            };
-            try kfdIoctl(self.kfd_fd, IOC_MAP_MEMORY_TO_GPU, &map_args);
+            const bit = @as(u8, 1) << @intCast(dst_dev);
+            const cur_mask = self.peer_maps.get(buf.handle) orelse 0;
+            if ((cur_mask & bit) == 0) {
+                const dst_ap = self.devs[dst_dev].ap;
+                if (buf.va < dst_ap.gpuvm_base or buf.va + buf.size > dst_ap.gpuvm_limit) {
+                    return error.OutOfMemory;
+                }
+                var dev_ids = [_]u32{self.devs[dst_dev].topo.gpu_id};
+                var map_args = KfdMapMemoryToGpuArgs{
+                    .handle = buf.handle,
+                    .device_ids_array_ptr = @intFromPtr(&dev_ids),
+                    .n_devices = 1,
+                };
+                try kfdIoctl(self.kfd_fd, IOC_MAP_MEMORY_TO_GPU, &map_args);
+                self.peer_maps.put(self.allocator, buf.handle, cur_mask | bit) catch return error.OutOfMemory;
+            }
         }
         return buf.va;
     }
