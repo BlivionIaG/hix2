@@ -10,6 +10,13 @@ pub const DecodedImage = struct {
     pub fn deinit(self: *DecodedImage) void {
         self.allocator.free(self.rgb);
     }
+
+    pub fn cellCount(self: *const DecodedImage) usize {
+        const cell_sz: usize = abi.HIX2_VIT_CELL;
+        const rows: usize = (self.height + cell_sz - 1) / cell_sz;
+        const cols: usize = (self.width + cell_sz - 1) / cell_sz;
+        return rows * cols;
+    }
 };
 
 pub const PreprocessedVision = struct {

@@ -4,6 +4,7 @@ const api = @import("openai_anthropic.zig");
 const tok_mod = @import("../loader/tokenizer.zig");
 const sched = @import("../sched/continuous_batch.zig");
 const decode = @import("../model/inkling2_decode.zig");
+const cfg = @import("../model/inkling2_config.zig").Inkling2Config;
 const mm = @import("multimodal_decode.zig");
 
 const MAX_CONNS: usize = 32;
@@ -206,13 +207,40 @@ pub const IoUringHttpServer = struct {
         c.send_armed = true;
     }
 
-    fn encodePromptTokens(self: *IoUringHttpServer, prompt: []const u8) ![]u32 {
+    fn encodePromptTokens(self: *IoUringHttpServer, prompt: []const u8, images: []const mm.DecodedImage) ![]u32 {
+        const is_real = self.engine.m.is_real_weights;
         const vocab_mod: u32 = @intCast(decode.VOCAB_SIZE - 8);
         if (self.tok) |t| {
+            if (is_real and images.len > 0) {
+                const marker = "<|content_image|>";
+                var ids = std.ArrayList(u32).empty;
+                errdefer ids.deinit(self.allocator);
+                var cursor: usize = 0;
+                var img_idx: usize = 0;
+                while (cursor < prompt.len) {
+                    const next_pos = std.mem.indexOfPos(u8, prompt, cursor, marker) orelse prompt.len;
+                    if (next_pos > cursor) {
+                        const seg_ids = try t.encode(self.allocator, prompt[cursor..next_pos], false);
+                        defer self.allocator.free(seg_ids);
+                        try ids.appendSlice(self.allocator, seg_ids);
+                    }
+                    if (next_pos < prompt.len) {
+                        const n_cells: usize = if (img_idx < images.len) images[img_idx].cellCount() else 1;
+                        img_idx += 1;
+                        for (0..n_cells) |_| try ids.append(self.allocator, cfg.image_token_id);
+                        cursor = next_pos + marker.len;
+                    } else {
+                        break;
+                    }
+                }
+                if (ids.items.len > 0) return try ids.toOwnedSlice(self.allocator);
+                ids.deinit(self.allocator);
+            }
             const raw_ids = try t.encode(self.allocator, prompt, false);
             if (raw_ids.len > 0) {
-                // Clamp/map safely when running synthetic 4096-vocab MegaModel
-                for (raw_ids) |*id| id.* = (id.* % vocab_mod) + 4;
+                if (!is_real) {
+                    for (raw_ids) |*id| id.* = (id.* % vocab_mod) + 4;
+                }
                 return raw_ids;
             }
             self.allocator.free(raw_ids);
@@ -270,7 +298,7 @@ pub const IoUringHttpServer = struct {
                 try self.armSend(idx);
             },
             .completions, .chat_completions, .anthropic_messages => {
-                const prompt_ids = try self.encodePromptTokens(req.prompt_text);
+                const prompt_ids = try self.encodePromptTokens(req.prompt_text, req.images);
                 defer self.allocator.free(prompt_ids);
                 const eos_id = if (self.tok) |t| t.eos_id else null;
 

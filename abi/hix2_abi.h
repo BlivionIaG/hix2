@@ -346,6 +346,7 @@ struct Hix2LayerDesc {
     uint64_t w_router_va;
     uint64_t router_bias_va;
     uint64_t experts_w13_va;
+    uint64_t experts_w3_va; /* 0 = merged gate_up in experts_w13_va; non-zero = split per-part QAD up_proj */
     uint64_t experts_w2_va;
     uint32_t expert_mod;
     uint32_t is_sliding;
@@ -803,6 +804,24 @@ struct Hix2SoftcapArgmaxArgs {
     uint64_t out_tok_va;
     uint32_t vocab_size;
     float softcap;
+};
+
+struct Hix2CopyBytesU32Args {
+    uint64_t src_va;
+    uint64_t dst_va;
+    uint32_t count_u32;
+    uint32_t pad;
+};
+
+struct Hix2SampleLogitsArgs {
+    uint64_t logits_va;
+    uint64_t out_tok_va;
+    uint32_t vocab_size;
+    uint32_t top_k;
+    float softcap;
+    float temperature;
+    float top_p;
+    float rand_u01;
 };
 
 /* ---------- Phase 4: Multi-Sequence Batched Decode (c = 1..8) ---------- */
@@ -1303,7 +1322,7 @@ struct Hix2VitInjectArgs {
     uint32_t num_vis_tokens;
     uint32_t hidden_dim;
     uint32_t seq_len;
-    uint32_t pad;
+    uint32_t dst_is_f32;
 };
 
 #ifdef __cplusplus

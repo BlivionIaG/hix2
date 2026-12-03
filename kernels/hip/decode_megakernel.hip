@@ -2831,6 +2831,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                     if (ek < top_k) {
                         uint32_t eid = uniform_u32(s_loop.router_ids[ek]);
                         eid = uniform_u32((emod != 0u) ? (eid % emod) : 0u);
+                        const uint32_t has_w3 = (moe_part == 0u && lay->experts_w3_va != 0ull) ? 2u : 1u;
                         const Hix2Hi2ExpertDesc* desc = reinterpret_cast<const Hix2Hi2ExpertDesc*>(lds_uniform_u64(
                             reinterpret_cast<uint64_t>((moe_part == 0u)
                                 ? &reinterpret_cast<const Hix2Hi2ExpertDesc*>(lay->experts_w13_va)[eid]
@@ -2917,20 +2918,27 @@ void hix2_decode_megakernel(uint64_t state_va) {
                             }
                         }
 
-                        G_CPTR(uint16_t) cb4_g = reinterpret_cast<G_CPTR(uint16_t)>(desc->cb4_va);
-                        smem.hi2_sk.cb4[tid] = static_cast<uint32_t>(cb4_g[tid & 15u]) |
-                                               (static_cast<uint32_t>(cb4_g[(tid >> 4) & 15u]) << 16);
-                        if (tid < 64u) {
-                            smem.hi2_sk.cb3[tid] = decode_i3_pair(
-                                tid & 15u, tid >> 4,
-                                desc->cb3_pack[0], desc->cb3_pack[1], desc->cb3_pack[2], desc->cb3_pack[3]);
-                        }
-                        if (tid < 16u) {
-                            G_CPTR(uint16_t) cb2_g = reinterpret_cast<G_CPTR(uint16_t)>(desc->cb2_va);
-                            smem.hi2_sk.cb2[tid] = static_cast<uint32_t>(cb2_g[tid & 3u]) |
-                                                   (static_cast<uint32_t>(cb2_g[(tid >> 2) & 3u]) << 16);
-                        }
-                        __syncthreads();
+                        #pragma nounroll
+                        for (uint32_t w_sub = 0u; w_sub < has_w3; w_sub = uniform_u32(w_sub + 1u)) {
+                            if (w_sub != 0u) {
+                                __syncthreads();
+                                desc = reinterpret_cast<const Hix2Hi2ExpertDesc*>(lds_uniform_u64(
+                                    reinterpret_cast<uint64_t>(&reinterpret_cast<const Hix2Hi2ExpertDesc*>(lay->experts_w3_va)[eid])));
+                            }
+                            G_CPTR(uint16_t) cb4_g = reinterpret_cast<G_CPTR(uint16_t)>(desc->cb4_va);
+                            smem.hi2_sk.cb4[tid] = static_cast<uint32_t>(cb4_g[tid & 15u]) |
+                                                   (static_cast<uint32_t>(cb4_g[(tid >> 4) & 15u]) << 16);
+                            if (tid < 64u) {
+                                smem.hi2_sk.cb3[tid] = decode_i3_pair(
+                                    tid & 15u, tid >> 4,
+                                    desc->cb3_pack[0], desc->cb3_pack[1], desc->cb3_pack[2], desc->cb3_pack[3]);
+                            }
+                            if (tid < 16u) {
+                                G_CPTR(uint16_t) cb2_g = reinterpret_cast<G_CPTR(uint16_t)>(desc->cb2_va);
+                                smem.hi2_sk.cb2[tid] = static_cast<uint32_t>(cb2_g[tid & 3u]) |
+                                                       (static_cast<uint32_t>(cb2_g[(tid >> 2) & 3u]) << 16);
+                            }
+                            __syncthreads();
 
                         const uint32_t col = lane;
                         const uint32_t t3 = uniform_u32((desc->c3 + 127u) >> 7);
@@ -3150,6 +3158,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                             }
                             if (max_rounds > 1u) __syncthreads();
                         }
+                        } // end w_sub
                     }
                     mega_grid_sync(state_va, &s_loop.step_gen);
                 }

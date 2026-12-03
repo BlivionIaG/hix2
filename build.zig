@@ -224,6 +224,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_copy_f32", .max_vgprs = "16" },
         .{ .name = "hix2_final_norm_tap_prefill", .max_vgprs = "32" },
         .{ .name = "hix2_softcap_argmax_f32", .max_vgprs = "32" },
+        .{ .name = "hix2_copy_bytes_u32", .max_vgprs = "24" },
+        .{ .name = "hix2_sample_logits_f32", .max_vgprs = "64" },
     });
 
     // Phase 4 Batched Multi-Sequence Decode Module
@@ -267,7 +269,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_vit_rope_tables", .max_vgprs = "48", .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_vit_rope_qk", .max_vgprs = "48", .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_vit_pool", .max_vgprs = "48", .forbid_insns = &.{"flat_load_"} },
-        .{ .name = "hix2_vit_attention", .max_vgprs = "256", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"}, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_vit_attention", .max_vgprs = "128", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"}, .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_vit_inject_embeds", .max_vgprs = "32", .forbid_insns = &.{"flat_load_"} },
     });
 

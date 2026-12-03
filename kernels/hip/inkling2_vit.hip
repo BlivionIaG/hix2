@@ -523,17 +523,18 @@ void hix2_vit_pool(Hix2VitPoolArgs args) {
 }
 
 namespace vit_attn {
-static constexpr int BQ = 64, BKV = 64, THREADS = 128;
-static constexpr int QP = 40, KP = 34, PP = 40, VP = 64;
+static constexpr int BQ = 64, BKV = 32, THREADS = 128;
+static constexpr int QP = 34, KP = 34, PP = 18, VP = 64;
 } // namespace vit_attn
 
 extern "C" __global__ __launch_bounds__(128)
+__attribute__((amdgpu_waves_per_eu(2, 4)))
 void hix2_vit_attention(Hix2VitAttnArgs args) {
 #if defined(HIX2_RDNA2)
     using namespace vit_attn;
     __shared__ __attribute__((aligned(16))) unsigned sQ[BQ * QP];
     __shared__ __attribute__((aligned(16))) unsigned sK[BKV * KP];
-    __shared__ __attribute__((aligned(16))) unsigned sV[32 * VP];
+    __shared__ __attribute__((aligned(16))) unsigned sV[16 * VP];
     __shared__ __attribute__((aligned(16))) unsigned sP[BQ * PP];
 
     const auto qkv = reinterpret_cast<G_CPTR(_Float16)>(args.qkv_va);
@@ -571,37 +572,35 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
             reinterpret_cast<uint64_t>(qbase) + (static_cast<size_t>(src) * ld + cc * 8) * 2);
     }
 
-    u32x4 kr[4], va[2], vb[2];
+    u32x4 kr[2], va, vb;
     auto gload = [&](int jt) {
 #pragma unroll
-        for (int v = 0; v < 4; ++v) {
+        for (int v = 0; v < 2; ++v) {
             const int c = tid + v * THREADS, row = c >> 3, cc = c & 7;
             const int src = min(jt * BKV + row, L - 1);
             kr[v] = *reinterpret_cast<G_CPTR(u32x4)>(
                 reinterpret_cast<uint64_t>(kbase) + (static_cast<size_t>(src) * ld + cc * 8) * 2);
         }
-#pragma unroll
-        for (int v = 0; v < 2; ++v) {
-            const int item = tid + v * THREADS, tp = item >> 3, cc = item & 7;
+        {
+            const int tp = tid >> 3, cc = tid & 7;
             const int k0 = min(jt * BKV + 2 * tp, L - 1), k1 = min(jt * BKV + 2 * tp + 1, L - 1);
-            va[v] = *reinterpret_cast<G_CPTR(u32x4)>(
+            va = *reinterpret_cast<G_CPTR(u32x4)>(
                 reinterpret_cast<uint64_t>(vbase) + (static_cast<size_t>(k0) * ld + cc * 8) * 2);
-            vb[v] = *reinterpret_cast<G_CPTR(u32x4)>(
+            vb = *reinterpret_cast<G_CPTR(u32x4)>(
                 reinterpret_cast<uint64_t>(vbase) + (static_cast<size_t>(k1) * ld + cc * 8) * 2);
         }
     };
     auto lstore = [&]() {
 #pragma unroll
-        for (int v = 0; v < 4; ++v) {
+        for (int v = 0; v < 2; ++v) {
             const int c = tid + v * THREADS, row = c >> 3, cc = c & 7;
             const u32x4 x = kr[v];
             *reinterpret_cast<u32x2*>(&sK[row * KP + cc * 4]) = u32x2{x[0], x[1]};
             *reinterpret_cast<u32x2*>(&sK[row * KP + cc * 4 + 2]) = u32x2{x[2], x[3]};
         }
-#pragma unroll
-        for (int v = 0; v < 2; ++v) {
-            const int item = tid + v * THREADS, tp = item >> 3, cc = item & 7;
-            const u32x4 a = va[v], b = vb[v];
+        {
+            const int tp = tid >> 3, cc = tid & 7;
+            const u32x4 a = va, b = vb;
             const u32x4 lo4 = {__builtin_amdgcn_perm(b[0], a[0], 0x05040100u),
                                __builtin_amdgcn_perm(b[0], a[0], 0x07060302u),
                                __builtin_amdgcn_perm(b[1], a[1], 0x05040100u),
@@ -632,25 +631,25 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
         if (jt + 1 < ntiles) gload(jt + 1);
         __syncthreads();
 
-        float s[4][8];
+        float s[4][4];
 #pragma unroll
         for (int i = 0; i < 4; ++i)
 #pragma unroll
-            for (int j = 0; j < 8; ++j) s[i][j] = 0.0f;
-#pragma unroll 2
+            for (int j = 0; j < 4; ++j) s[i][j] = 0.0f;
+#pragma unroll 1
         for (int kk = 0; kk < 16; ++kk) {
-            u32x2 qa[4], kb[8];
+            u32x2 qa[4], kb[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i)
                 qa[i] = *reinterpret_cast<const u32x2*>(&sQ[(ty + 16 * i) * QP + 2 * kk]);
 #pragma unroll
-            for (int j = 0; j < 8; ++j)
+            for (int j = 0; j < 4; ++j)
                 kb[j] = *reinterpret_cast<const u32x2*>(
                     &sK[(2 * tx + 16 * (j >> 1) + (j & 1)) * KP + 2 * kk]);
 #pragma unroll
             for (int i = 0; i < 4; ++i)
 #pragma unroll
-                for (int j = 0; j < 8; ++j)
+                for (int j = 0; j < 4; ++j)
                     s[i][j] = dot2u(qa[i][1], kb[j][1], dot2u(qa[i][0], kb[j][0], s[i][j]));
         }
 
@@ -659,7 +658,7 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
         for (int i = 0; i < 4; ++i) {
             float mx = -INFINITY;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
+            for (int j = 0; j < 4; ++j) {
                 const bool valid = kcol0 + 16 * (j >> 1) + (j & 1) < L;
                 s[i][j] = valid ? s[i][j] * cs : -INFINITY;
                 mx = fmaxf(mx, s[i][j]);
@@ -671,7 +670,7 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
             const float alpha = __builtin_amdgcn_exp2f(m[i] - m_new);
             float rs = 0.0f;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
+            for (int j = 0; j < 4; ++j) {
                 s[i][j] = __builtin_amdgcn_exp2f(s[i][j] - m_new);
                 rs += s[i][j];
             }
@@ -680,13 +679,13 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
 #pragma unroll
             for (int j = 0; j < 8; ++j) o[i][j] *= alpha;
 #pragma unroll
-            for (int u = 0; u < 4; ++u)
+            for (int u = 0; u < 2; ++u)
                 sP[(ty + 16 * i) * PP + tx + 8 * u] = pack_h2(s[i][2 * u], s[i][2 * u + 1]);
         }
         asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 
-#pragma unroll 2
-        for (int t2 = 0; t2 < 16; ++t2) {
+#pragma unroll 1
+        for (int t2 = 0; t2 < 8; ++t2) {
             u32x2 pa[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i)
@@ -735,9 +734,20 @@ void hix2_vit_inject_embeds(Hix2VitInjectArgs args) {
     const uint32_t tok_idx = vis_pos[v_idx];
     if (tok_idx >= args.seq_len) return;
 
+    const uint32_t H = args.hidden_dim;
+    if (args.dst_is_f32 != 0u) {
+        const auto text_f32 = reinterpret_cast<G_PTR(float)>(args.text_emb_va);
+        const auto vis_f16 = reinterpret_cast<G_CPTR(_Float16)>(args.vis_emb_va);
+        const size_t dst_base = static_cast<size_t>(tok_idx) * H;
+        const size_t src_base = static_cast<size_t>(v_idx) * H;
+        for (uint32_t c = threadIdx.x; c < H; c += blockDim.x) {
+            text_f32[dst_base + c] = static_cast<float>(vis_f16[src_base + c]);
+        }
+        return;
+    }
+
     const auto text_emb = reinterpret_cast<G_PTR(_Float16)>(args.text_emb_va);
     const auto vis_emb = reinterpret_cast<G_CPTR(_Float16)>(args.vis_emb_va);
-    const uint32_t H = args.hidden_dim;
     const uint32_t h_vec = H >> 3;
     const auto src_vec = reinterpret_cast<G_CPTR(u32x4)>(
         reinterpret_cast<uint64_t>(vis_emb) + static_cast<size_t>(v_idx) * H * 2);

@@ -68,6 +68,23 @@ const CopyF32Args = extern struct {
     pad: u32 = 0,
 };
 
+pub const SamplingParams = struct {
+    temperature: f32 = 0.0,
+    top_k: u32 = 0,
+    top_p: f32 = 1.0,
+    seed: u64 = 0,
+};
+
+pub fn randU01FromSeed(seed: u64, step: u64) f32 {
+    var z: u64 = seed ^ (step *% 0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
+    z = z ^ (z >> 31);
+    const mant: u32 = @truncate((z >> 40) & 0x00FF_FFFF);
+    const u = (@as(f32, @floatFromInt(mant)) + 0.5) / 16777216.0;
+    return @min(0.9999999, @max(1.0e-7, u));
+}
+
 pub const Phase3Kernels = struct {
     dense_gemm_128x128: hal.KernelDesc,
     dense_gemm_64x128: hal.KernelDesc,
@@ -96,12 +113,16 @@ pub const Phase3Kernels = struct {
     softcap_argmax: hal.KernelDesc,
     dense_gemv: hal.KernelDesc,
     decode_megakernel: hal.KernelDesc,
+    vis_inject: ?hal.KernelDesc = null,
+    copy_bytes_u32: ?hal.KernelDesc = null,
+    sample_logits: ?hal.KernelDesc = null,
 };
 
 pub const PrefillWorkspace = struct {
     arena: ArenaMod.VramArena,
     max_chunk: usize,
     tokens_s: ArenaMod.VramSlice,
+    vis_pos_s: ArenaMod.VramSlice,
     hidden_s: ArenaMod.VramSlice,
     pre_hidden_s: ArenaMod.VramSlice,
     prev_hidden_s: ArenaMod.VramSlice,
@@ -138,6 +159,7 @@ pub const PrefillWorkspace = struct {
     gu_s: ArenaMod.VramSlice,
     expert_outs_s: ArenaMod.VramSlice,
     out_tok_s: ArenaMod.VramSlice,
+    verify_out_toks_s: ArenaMod.VramSlice,
     verify_logits_s: ArenaMod.VramSlice,
     verify_taps_s: ArenaMod.VramSlice,
     max_tiles_w13: u32,
@@ -153,27 +175,51 @@ pub const PrefillWorkspace = struct {
         const inter = cfg.intermediate_size;
         const top_k = cfg.num_experts_per_tok;
         const pairs = max_chunk * top_k;
-        const max_ctas = (pairs + 31) / 32 + EXPERT_MOD;
+        const emod: usize = m.expert_mod;
+        const max_ctas = (pairs + 31) / 32 + emod;
+        const v_size: usize = m.vocab_size;
 
-        const arena_bytes: usize = if (max_chunk <= 512) 640 * 1024 * 1024 else 1024 * 1024 * 1024;
-        var arena = try ArenaMod.VramArena.init(device, 0, arena_bytes, kind);
+        const exact_bytes: usize =
+            1_048_576 * @sizeOf(u32) +
+            max_chunk * @sizeOf(u32) +
+            max_chunk * H * @sizeOf(f32) * 4 +
+            10 * max_chunk * H * @sizeOf(f32) * 2 +
+            4 * max_chunk * H * @sizeOf(f32) +
+            3 * max_chunk * H * @sizeOf(f32) +
+            3 * max_chunk * 2 * H * @sizeOf(u16) +
+            3 * max_chunk * cfg.loop_gate_rank * @sizeOf(f32) +
+            3 * max_chunk * H * @sizeOf(u16) +
+            max_chunk * (2 * q_ch + 2 * kv_ch + nh * cfg.d_rel + 2 * H) * @sizeOf(u16) +
+            max_chunk * (nh + 2 * nkv * 4 + H) * @sizeOf(f32) +
+            abi.HIX2_PREFILL_MAX_SPLITS * max_chunk * nh * (2 + D) * @sizeOf(f32) +
+            pairs * (@sizeOf(u32) + @sizeOf(f32) + @sizeOf(i32) + H + @sizeOf(f32) + 2 * inter * 2 + H * 2) +
+            max_ctas * @sizeOf(abi.Hix2MoeCtaInfo) +
+            8 * v_size * @sizeOf(f32) +
+            8 * NUM_TAPS * H * @sizeOf(u16) +
+            32 * 1024 * 1024;
+        var arena = try ArenaMod.VramArena.init(device, 0, exact_bytes, kind);
         errdefer arena.deinit(device);
 
-        var mt_w13: u32 = 1;
-        var mt_w2: u32 = 1;
-        for (0..EXPERT_MOD) |e| {
-            const dw13 = m.packed_experts[e].desc_w13;
-            const tw13 = (dw13.c3 + 511) / 512 + (dw13.c4 + 511) / 512 + (dw13.c2 + 511) / 512;
-            if (tw13 > mt_w13) mt_w13 = tw13;
-            const dw2 = m.packed_experts[e].desc_w2;
-            const tw2 = (dw2.c3 + 511) / 512 + (dw2.c4 + 511) / 512 + (dw2.c2 + 511) / 512;
-            if (tw2 > mt_w2) mt_w2 = tw2;
+        var mt_w13: u32 = m.max_tiles_a8_w1;
+        var mt_w2: u32 = m.max_tiles_a8_w2;
+        if (m.has_host_weights) {
+            mt_w13 = 1;
+            mt_w2 = 1;
+            for (0..emod) |e| {
+                const dw13 = m.packed_experts[e].desc_w13;
+                const tw13 = (dw13.c3 + 511) / 512 + (dw13.c4 + 511) / 512 + (dw13.c2 + 511) / 512;
+                if (tw13 > mt_w13) mt_w13 = tw13;
+                const dw2 = m.packed_experts[e].desc_w2;
+                const tw2 = (dw2.c3 + 511) / 512 + (dw2.c4 + 511) / 512 + (dw2.c2 + 511) / 512;
+                if (tw2 > mt_w2) mt_w2 = tw2;
+            }
         }
 
         return .{
             .arena = arena,
             .max_chunk = max_chunk,
             .tokens_s = try arena.alloc(1_048_576 * @sizeOf(u32), 64),
+            .vis_pos_s = try arena.alloc(max_chunk * @sizeOf(u32), 64),
             .hidden_s = try arena.alloc(max_chunk * H * @sizeOf(f32), 64),
             .pre_hidden_s = try arena.alloc(max_chunk * H * @sizeOf(f32), 64),
             .prev_hidden_s = try arena.alloc(max_chunk * H * @sizeOf(f32), 64),
@@ -210,7 +256,8 @@ pub const PrefillWorkspace = struct {
             .gu_s = try arena.alloc(pairs * 2 * inter * @sizeOf(u16), 64),
             .expert_outs_s = try arena.alloc(pairs * H * @sizeOf(u16), 64),
             .out_tok_s = try arena.alloc(@sizeOf(u32), 64),
-            .verify_logits_s = try arena.alloc(8 * VOCAB_SIZE * @sizeOf(f32), 64),
+            .verify_out_toks_s = try arena.alloc(8 * @sizeOf(u32), 64),
+            .verify_logits_s = try arena.alloc(8 * v_size * @sizeOf(f32), 64),
             .verify_taps_s = try arena.alloc(8 * NUM_TAPS * H * @sizeOf(u16), 64),
             .max_tiles_w13 = mt_w13,
             .max_tiles_w2 = mt_w2,
@@ -919,6 +966,11 @@ fn runPrefillChunkCore(
         want_last_taps,
         verify_all_logits,
         verify_all_taps,
+        0,
+        0,
+        0,
+        .{},
+        pos,
     );
 }
 
@@ -937,6 +989,11 @@ fn runPrefillChunkCoreForSeq(
     want_last_taps: bool,
     verify_all_logits: bool,
     verify_all_taps: bool,
+    vis_embeds_va: u64,
+    vis_pos_va: u64,
+    vis_count: u32,
+    sampling: SamplingParams,
+    sample_step: usize,
 ) !void {
     const H = cfg.hidden_size;
     const nh = cfg.num_attention_heads;
@@ -961,6 +1018,19 @@ fn runPrefillChunkCoreForSeq(
         .pad = 0,
     };
     try m.device.submitKernel(q, k.embed_norm, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&emb_args), null);
+    if (vis_count > 0) {
+        const inj_k = k.vis_inject orelse return error.KernelNotLoaded;
+        const inj_args = abi.Hix2VitInjectArgs{
+            .vis_pos_va = vis_pos_va,
+            .text_emb_va = ws.hidden_s.va,
+            .vis_emb_va = vis_embeds_va,
+            .num_vis_tokens = vis_count,
+            .hidden_dim = H,
+            .seq_len = cur_m_u32,
+            .dst_is_f32 = 1,
+        };
+        try m.device.submitKernel(q, inj_k, .{ vis_count, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&inj_args), null);
+    }
 
     var n_blocks: u32 = 0;
     var n_pre: u32 = 0;
@@ -1361,6 +1431,7 @@ fn runPrefillChunkCoreForSeq(
         }
 
         // Stage D4 + E + E5
+        const emod = lay.expert_mod;
         const rtr = abi.Hix2RouterPrefillArgs{
             .x_va = ws.ln2_s.va,
             .w_router_va = lay.w_router_va,
@@ -1377,7 +1448,7 @@ fn runPrefillChunkCoreForSeq(
         try m.device.submitKernel(q, k.moe_router_topk8_prefill, .{ cur_m_u32, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rtr), null);
 
         const pairs_u32: u32 = cur_m_u32 * top_k;
-        const max_ctas: u32 = (pairs_u32 + 31) / 32 + @as(u32, EXPERT_MOD);
+        const max_ctas: u32 = (pairs_u32 + 31) / 32 + emod;
         const sort_a = abi.Hix2MoeSortTilesArgs{
             .router_ids_va = ws.router_ids_s.va,
             .sorted_ids_va = ws.sorted_ids_s.va,
@@ -1385,20 +1456,20 @@ fn runPrefillChunkCoreForSeq(
             .num_ctas_va = ws.num_ctas_s.va,
             .m_tokens = cur_m_u32,
             .top_k = top_k,
-            .expert_mod = EXPERT_MOD,
+            .expert_mod = emod,
             .tile_bm = 32,
         };
         try m.device.submitKernel(q, k.moe_sort_tiles_prefill, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sort_a), null);
 
         const fw1 = abi.Hix2MoeFwhtI8Args{
             .x_va = ws.ln2_s.va,
-            .experts_desc_va = m.experts_w13_va,
+            .experts_desc_va = lay.experts_w13_va,
             .router_ids_va = ws.router_ids_s.va,
             .out_i8_va = ws.x_i8_s.va,
             .out_sc_va = ws.x_sc_s.va,
             .pairs = pairs_u32,
             .x_src_div = top_k,
-            .expert_mod = EXPERT_MOD,
+            .expert_mod = emod,
             .k_len = H,
             .k_pad = H,
             .use_swiglu = 0,
@@ -1413,24 +1484,29 @@ fn runPrefillChunkCoreForSeq(
             .sorted_ids_va = ws.sorted_ids_s.va,
             .cta_info_va = ws.cta_info_s.va,
             .num_ctas_va = ws.num_ctas_s.va,
-            .experts_desc_va = m.experts_w13_va,
+            .experts_desc_va = lay.experts_w13_va,
             .out_f16_va = ws.gu_s.va,
             .pairs = pairs_u32,
             .x_src_div = top_k,
             .out_stride = 2 * inter,
-            .expert_mod = EXPERT_MOD,
+            .expert_mod = emod,
         };
         try m.device.submitKernel(q, k.moe_prefill_a8_v8, .{ max_ctas, ws.max_tiles_w13, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1), null);
+        if (lay.experts_w3_va != 0) {
+            var mm1_w3 = mm1;
+            mm1_w3.experts_desc_va = lay.experts_w3_va;
+            try m.device.submitKernel(q, k.moe_prefill_a8_v8, .{ max_ctas, ws.max_tiles_w13, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1_w3), null);
+        }
 
         const fw2 = abi.Hix2MoeFwhtI8Args{
             .x_va = ws.gu_s.va,
-            .experts_desc_va = m.experts_w2_va,
+            .experts_desc_va = lay.experts_w2_va,
             .router_ids_va = ws.router_ids_s.va,
             .out_i8_va = ws.x_i8_s.va,
             .out_sc_va = ws.x_sc_s.va,
             .pairs = pairs_u32,
             .x_src_div = 1,
-            .expert_mod = EXPERT_MOD,
+            .expert_mod = emod,
             .k_len = inter,
             .k_pad = inter,
             .use_swiglu = 1,
@@ -1445,12 +1521,12 @@ fn runPrefillChunkCoreForSeq(
             .sorted_ids_va = ws.sorted_ids_s.va,
             .cta_info_va = ws.cta_info_s.va,
             .num_ctas_va = ws.num_ctas_s.va,
-            .experts_desc_va = m.experts_w2_va,
+            .experts_desc_va = lay.experts_w2_va,
             .out_f16_va = ws.expert_outs_s.va,
             .pairs = pairs_u32,
             .x_src_div = 1,
             .out_stride = H,
-            .expert_mod = EXPERT_MOD,
+            .expert_mod = emod,
         };
         try m.device.submitKernel(q, k.moe_prefill_a8_v8, .{ max_ctas, ws.max_tiles_w2, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2), null);
 
@@ -1479,6 +1555,7 @@ fn runPrefillChunkCoreForSeq(
         try m.device.submitKernel(q, k.moe_state_commit, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mcom), null);
     }
 
+    const v_size: u32 = m.vocab_size;
     if (verify_all_logits) {
         const far = abi.Hix2PrefillAttnResArgs{
             .block_states_va = ws.block_states_s.va,
@@ -1514,19 +1591,36 @@ fn runPrefillChunkCoreForSeq(
         }
 
         const lm_seg = [_]abi.Hix2DenseGemmSeg{
-            .{ .x_va = ws.hq_s.va, .w_va = m.lm_head_w_va, .out_va = ws.verify_logits_s.va, .g_begin = 0, .g_end = 0, .n_rows = VOCAB_SIZE, .ldx = H, .ldo = VOCAB_SIZE, .out_f32 = 1 },
+            .{ .x_va = ws.hq_s.va, .w_va = m.lm_head_w_va, .out_va = ws.verify_logits_s.va, .g_begin = 0, .g_end = 0, .n_rows = v_size, .ldx = H, .ldo = v_size, .out_f32 = 1 },
         };
         try submitDenseGemm(m.device, q, k, cur_m_u32, H, &lm_seg, true);
 
         for (0..cur_m) |ti| {
-            const sc_args = abi.Hix2SoftcapArgmaxArgs{
-                .logits_va = ws.verify_logits_s.va + @as(u64, ti) * VOCAB_SIZE * @sizeOf(f32),
-                .out_tok_va = ws.out_tok_s.va,
-                .vocab_size = VOCAB_SIZE,
-                .softcap = SOFTCAP,
-            };
+            const l_va = ws.verify_logits_s.va + @as(u64, ti) * v_size * @sizeOf(f32);
+            const o_va = ws.verify_out_toks_s.va + @as(u64, ti) * @sizeOf(u32);
             const end_sig: ?*hal.Signal = if (ti + 1 == cur_m) sig else null;
-            try m.device.submitKernel(q, k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), end_sig);
+            if (sampling.temperature > 0.0) {
+                const sm_k = k.sample_logits orelse return error.KernelNotLoaded;
+                const s_args = abi.Hix2SampleLogitsArgs{
+                    .logits_va = l_va,
+                    .out_tok_va = o_va,
+                    .vocab_size = v_size,
+                    .top_k = sampling.top_k,
+                    .softcap = SOFTCAP,
+                    .temperature = sampling.temperature,
+                    .top_p = sampling.top_p,
+                    .rand_u01 = randU01FromSeed(sampling.seed, sample_step + ti),
+                };
+                try m.device.submitKernel(q, sm_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&s_args), end_sig);
+            } else {
+                const sc_args = abi.Hix2SoftcapArgmaxArgs{
+                    .logits_va = l_va,
+                    .out_tok_va = o_va,
+                    .vocab_size = v_size,
+                    .softcap = SOFTCAP,
+                };
+                try m.device.submitKernel(q, k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), end_sig);
+            }
         }
         try m.device.waitSignal(q, sig, 60_000_000_000);
     } else if (capture_last) {
@@ -1567,19 +1661,34 @@ fn runPrefillChunkCoreForSeq(
             .out_f16_va = 0,
             .out_f32_va = m.out_logits_slice.va,
             .m_tokens = 1,
-            .n_rows = VOCAB_SIZE,
+            .n_rows = v_size,
             .k_cols = H,
             .use_slc = 1,
         };
-        try m.device.submitKernel(q, k.dense_gemv, .{ (VOCAB_SIZE + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&lm), null);
+        try m.device.submitKernel(q, k.dense_gemv, .{ (v_size + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&lm), null);
 
-        const sc_args = abi.Hix2SoftcapArgmaxArgs{
-            .logits_va = m.out_logits_slice.va,
-            .out_tok_va = ws.out_tok_s.va,
-            .vocab_size = VOCAB_SIZE,
-            .softcap = SOFTCAP,
-        };
-        try m.device.submitKernel(q, k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), sig);
+        if (sampling.temperature > 0.0) {
+            const sm_k = k.sample_logits orelse return error.KernelNotLoaded;
+            const s_args = abi.Hix2SampleLogitsArgs{
+                .logits_va = m.out_logits_slice.va,
+                .out_tok_va = ws.out_tok_s.va,
+                .vocab_size = v_size,
+                .top_k = sampling.top_k,
+                .softcap = SOFTCAP,
+                .temperature = sampling.temperature,
+                .top_p = sampling.top_p,
+                .rand_u01 = randU01FromSeed(sampling.seed, sample_step),
+            };
+            try m.device.submitKernel(q, sm_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&s_args), sig);
+        } else {
+            const sc_args = abi.Hix2SoftcapArgmaxArgs{
+                .logits_va = m.out_logits_slice.va,
+                .out_tok_va = ws.out_tok_s.va,
+                .vocab_size = v_size,
+                .softcap = SOFTCAP,
+            };
+            try m.device.submitKernel(q, k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), sig);
+        }
         try m.device.waitSignal(q, sig, 60_000_000_000);
     }
 }
@@ -1598,7 +1707,7 @@ pub fn runVerifyRange48Visit(
 ) !void {
     const H = cfg.hidden_size;
     if (tokens.len == 0 or tokens.len > 8 or tokens.len > ws.max_chunk) return error.InvalidArgs;
-    if (out_all_logits.len != tokens.len * VOCAB_SIZE) return error.InvalidArgs;
+    if (out_all_logits.len != tokens.len * @as(usize, m.vocab_size)) return error.InvalidArgs;
     if (out_all_taps_bf16) |ot| {
         if (ot.len != tokens.len * NUM_TAPS * H) return error.InvalidArgs;
     }
@@ -1626,6 +1735,66 @@ pub fn runVerifyRange48Visit(
         std.mem.sliceAsBytes(out_all_logits),
         ws.arena.buf,
         ws.verify_logits_s.offset,
+    );
+    if (out_all_taps_bf16) |ot| {
+        try m.device.copyD2H(
+            std.mem.sliceAsBytes(ot),
+            ws.arena.buf,
+            ws.verify_taps_s.offset,
+        );
+    }
+}
+
+pub fn runVerifySeqRange48Visit(
+    m: *decode.MegaModel,
+    ws: *PrefillWorkspace,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: Phase3Kernels,
+    kv_mode: PagerMod.KvCacheMode,
+    seq_idx: usize,
+    start_pos: usize,
+    tokens: []const u32,
+    sampling: SamplingParams,
+    out_tokens: []u32,
+    out_all_taps_bf16: ?[]u16,
+) !void {
+    const H = cfg.hidden_size;
+    if (tokens.len == 0 or tokens.len > 8 or tokens.len > ws.max_chunk) return error.InvalidArgs;
+    if (out_tokens.len != tokens.len) return error.InvalidArgs;
+    if (out_all_taps_bf16) |ot| {
+        if (ot.len != tokens.len * NUM_TAPS * H) return error.InvalidArgs;
+    }
+    try m.pager.ensureRangeAllVisits(seq_idx, start_pos, tokens.len + 2);
+    try m.pager.syncTablesToDevice(m.device, &m.arena);
+    try m.device.copyH2D(ws.arena.buf, ws.tokens_s.offset, std.mem.sliceAsBytes(tokens));
+
+    try runPrefillChunkCoreForSeq(
+        m,
+        ws,
+        q,
+        sig,
+        k,
+        kv_mode,
+        seq_idx,
+        ws.tokens_s.va,
+        start_pos,
+        tokens.len,
+        false,
+        false,
+        true,
+        out_all_taps_bf16 != null,
+        0,
+        0,
+        0,
+        sampling,
+        start_pos,
+    );
+
+    try m.device.copyD2H(
+        std.mem.sliceAsBytes(out_tokens),
+        ws.arena.buf,
+        ws.verify_out_toks_s.offset,
     );
     if (out_all_taps_bf16) |ot| {
         try m.device.copyD2H(
@@ -1814,6 +1983,147 @@ pub const SeqPrefixSnapshot = struct {
     }
 };
 
+/// Zero-PCIe GPU-only snapshot of 48-visit ShortConv states + SWA KV ring blocks
+/// copied directly in VRAM via `hix2_copy_bytes_u32`. Supports arbitrary `prefix_tokens > 1024`.
+pub const VramSeqSnapshot = struct {
+    prefix_tokens: usize,
+    buf: hal.GpuBuf,
+    k_off: [PagerMod.NUM_VISITS]usize,
+    v_off: [PagerMod.NUM_VISITS]usize,
+    attn_off: [PagerMod.NUM_VISITS]usize,
+    mlp_off: [PagerMod.NUM_VISITS]usize,
+    swa_off: [PagerMod.NUM_VISITS]usize,
+    k_bytes: usize,
+    h_bytes: usize,
+    blk_bytes: usize,
+    swa_num_blocks: usize,
+
+    pub fn init(device: hal.DeviceHAL, m: *const decode.MegaModel, prefix_tokens: usize) !VramSeqSnapshot {
+        const H = cfg.hidden_size;
+        const kv_ch = cfg.num_key_value_heads * cfg.head_dim;
+        const k_bytes = 3 * kv_ch * @sizeOf(f32);
+        const h_bytes = 3 * H * @sizeOf(f32);
+        const blk_bytes = m.pager.block_bytes;
+        const swa_blks = @min((prefix_tokens + PagerMod.BLOCK_SIZE - 1) / PagerMod.BLOCK_SIZE, cfg.sliding_window_size / PagerMod.BLOCK_SIZE);
+
+        var snap = VramSeqSnapshot{
+            .prefix_tokens = prefix_tokens,
+            .buf = undefined,
+            .k_off = undefined,
+            .v_off = undefined,
+            .attn_off = undefined,
+            .mlp_off = undefined,
+            .swa_off = undefined,
+            .k_bytes = k_bytes,
+            .h_bytes = h_bytes,
+            .blk_bytes = blk_bytes,
+            .swa_num_blocks = swa_blks,
+        };
+        var cursor: usize = 0;
+        for (0..PagerMod.NUM_VISITS) |v| {
+            snap.k_off[v] = cursor;
+            cursor += k_bytes;
+            snap.v_off[v] = cursor;
+            cursor += k_bytes;
+            snap.attn_off[v] = cursor;
+            cursor += h_bytes;
+            snap.mlp_off[v] = cursor;
+            cursor += h_bytes;
+            snap.swa_off[v] = cursor;
+            if (PagerMod.VISIT_TABLE[v].is_sliding) {
+                cursor += swa_blks * blk_bytes;
+            }
+        }
+        snap.buf = try device.allocMem(0, std.mem.alignForward(usize, cursor, 4096), m.arena.buf.kind);
+        return snap;
+    }
+
+    pub fn deinit(self: *VramSeqSnapshot, device: hal.DeviceHAL) void {
+        device.freeMem(self.buf);
+    }
+
+    pub fn saveFromSeq(
+        self: *const VramSeqSnapshot,
+        m: *const decode.MegaModel,
+        q: hal.QueueHandle,
+        sig: *hal.Signal,
+        copy_k: hal.KernelDesc,
+        seq_idx: usize,
+    ) !void {
+        const submitCopy = struct {
+            fn go(dev: hal.DeviceHAL, qh: hal.QueueHandle, ck: hal.KernelDesc, src_va: u64, dst_va: u64, bytes: usize, end_sig: ?*hal.Signal) !void {
+                const n_u32: u32 = @intCast(bytes / 4);
+                const blocks: u32 = @max(@as(u32, 1), (n_u32 + 255) / 256);
+                const args = abi.Hix2CopyBytesU32Args{ .src_va = src_va, .dst_va = dst_va, .count_u32 = n_u32, .pad = 0 };
+                try dev.submitKernel(qh, ck, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), end_sig);
+            }
+        }.go;
+
+        for (0..PagerMod.NUM_VISITS) |v| {
+            const is_last_v = (v + 1 == PagerMod.NUM_VISITS);
+            const has_swa = PagerMod.VISIT_TABLE[v].is_sliding and self.swa_num_blocks > 0;
+            try submitCopy(m.device, q, copy_k, m.pager.kStateVaForSeq(v, seq_idx), self.buf.va + self.k_off[v], self.k_bytes, null);
+            try submitCopy(m.device, q, copy_k, m.pager.vStateVaForSeq(v, seq_idx), self.buf.va + self.v_off[v], self.k_bytes, null);
+            try submitCopy(m.device, q, copy_k, m.pager.attnStateVaForSeq(v, seq_idx), self.buf.va + self.attn_off[v], self.h_bytes, null);
+            try submitCopy(m.device, q, copy_k, m.pager.mlpStateVaForSeq(v, seq_idx), self.buf.va + self.mlp_off[v], self.h_bytes, if (is_last_v and !has_swa) sig else null);
+            if (has_swa) {
+                const max_l = m.pager.maxLogicalBlocksForVisit(v);
+                for (0..self.swa_num_blocks) |lb| {
+                    const phys = m.pager.host_tables[v][seq_idx * max_l + lb];
+                    const end_sig: ?*hal.Signal = if (is_last_v and (lb + 1 == self.swa_num_blocks)) sig else null;
+                    try submitCopy(m.device, q, copy_k, m.pager.kv_pool_slices[v].va + @as(u64, phys) * self.blk_bytes, self.buf.va + self.swa_off[v] + lb * self.blk_bytes, self.blk_bytes, end_sig);
+                }
+            }
+        }
+        try m.device.waitSignal(q, sig, 60_000_000_000);
+    }
+
+    pub fn restoreToSeq(
+        self: *const VramSeqSnapshot,
+        m: *decode.MegaModel,
+        q: hal.QueueHandle,
+        sig: *hal.Signal,
+        copy_k: hal.KernelDesc,
+        seq_idx: usize,
+    ) !void {
+        if (self.prefix_tokens > 0) {
+            for (0..PagerMod.NUM_VISITS) |v| {
+                if (PagerMod.VISIT_TABLE[v].is_sliding) {
+                    const n_t = @min(self.prefix_tokens, cfg.sliding_window_size);
+                    for (0..n_t) |p| _ = try m.pager.ensureSlot(seq_idx, v, p);
+                }
+            }
+            try m.pager.syncTablesToDevice(m.device, &m.arena);
+        }
+        const submitCopy = struct {
+            fn go(dev: hal.DeviceHAL, qh: hal.QueueHandle, ck: hal.KernelDesc, src_va: u64, dst_va: u64, bytes: usize, end_sig: ?*hal.Signal) !void {
+                const n_u32: u32 = @intCast(bytes / 4);
+                const blocks: u32 = @max(@as(u32, 1), (n_u32 + 255) / 256);
+                const args = abi.Hix2CopyBytesU32Args{ .src_va = src_va, .dst_va = dst_va, .count_u32 = n_u32, .pad = 0 };
+                try dev.submitKernel(qh, ck, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), end_sig);
+            }
+        }.go;
+
+        for (0..PagerMod.NUM_VISITS) |v| {
+            const is_last_v = (v + 1 == PagerMod.NUM_VISITS);
+            const has_swa = PagerMod.VISIT_TABLE[v].is_sliding and self.swa_num_blocks > 0;
+            try submitCopy(m.device, q, copy_k, self.buf.va + self.k_off[v], m.pager.kStateVaForSeq(v, seq_idx), self.k_bytes, null);
+            try submitCopy(m.device, q, copy_k, self.buf.va + self.v_off[v], m.pager.vStateVaForSeq(v, seq_idx), self.k_bytes, null);
+            try submitCopy(m.device, q, copy_k, self.buf.va + self.attn_off[v], m.pager.attnStateVaForSeq(v, seq_idx), self.h_bytes, null);
+            try submitCopy(m.device, q, copy_k, self.buf.va + self.mlp_off[v], m.pager.mlpStateVaForSeq(v, seq_idx), self.h_bytes, if (is_last_v and !has_swa) sig else null);
+            if (has_swa) {
+                const max_l = m.pager.maxLogicalBlocksForVisit(v);
+                for (0..self.swa_num_blocks) |lb| {
+                    const phys = m.pager.host_tables[v][seq_idx * max_l + lb];
+                    const end_sig: ?*hal.Signal = if (is_last_v and (lb + 1 == self.swa_num_blocks)) sig else null;
+                    try submitCopy(m.device, q, copy_k, self.buf.va + self.swa_off[v] + lb * self.blk_bytes, m.pager.kv_pool_slices[v].va + @as(u64, phys) * self.blk_bytes, self.blk_bytes, end_sig);
+                }
+            }
+        }
+        try m.device.waitSignal(q, sig, 60_000_000_000);
+    }
+};
+
 /// Prefills `tokens` starting at `start_pos` for an arbitrary `seq_idx` in `MegaModel`
 /// without resetting other sequences in the multi-seq pool.
 pub fn runPrefillSeqRange48Visit(
@@ -1830,10 +2140,44 @@ pub fn runPrefillSeqRange48Visit(
     out_logits: ?[]f32,
     out_token: ?*u32,
 ) !void {
+    return runPrefillSeqRange48VisitEx(m, ws, q, sig, k, kv_mode, seq_idx, start_pos, tokens, capture_last, null, null, .{}, out_logits, null, out_token);
+}
+
+pub fn runPrefillSeqRange48VisitEx(
+    m: *decode.MegaModel,
+    ws: *PrefillWorkspace,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: Phase3Kernels,
+    kv_mode: PagerMod.KvCacheMode,
+    seq_idx: usize,
+    start_pos: usize,
+    tokens: []const u32,
+    capture_last: bool,
+    vis_embeds_va: ?u64,
+    vis_positions: ?[]const u32,
+    sampling: SamplingParams,
+    out_logits: ?[]f32,
+    out_taps_bf16: ?[]u16,
+    out_token: ?*u32,
+) !void {
     if (tokens.len == 0 or tokens.len > ws.max_chunk) return error.InvalidArgs;
     try m.pager.ensureRangeAllVisits(seq_idx, start_pos, tokens.len + 2);
     try m.pager.syncTablesToDevice(m.device, &m.arena);
     try m.device.copyH2D(ws.arena.buf, ws.tokens_s.offset, std.mem.sliceAsBytes(tokens));
+
+    var vis_va: u64 = 0;
+    var vis_pos_va: u64 = 0;
+    var vis_cnt: u32 = 0;
+    if (vis_positions) |vp| {
+        if (vp.len > 0) {
+            vis_va = vis_embeds_va orelse return error.InvalidArgs;
+            if (vp.len > ws.max_chunk) return error.InvalidArgs;
+            try m.device.copyH2D(ws.arena.buf, ws.vis_pos_s.offset, std.mem.sliceAsBytes(vp));
+            vis_pos_va = ws.vis_pos_s.va;
+            vis_cnt = @intCast(vp.len);
+        }
+    }
 
     try runPrefillChunkCoreForSeq(
         m,
@@ -1847,13 +2191,21 @@ pub fn runPrefillSeqRange48Visit(
         start_pos,
         tokens.len,
         capture_last,
+        out_taps_bf16 != null,
         false,
         false,
-        false,
+        vis_va,
+        vis_pos_va,
+        vis_cnt,
+        sampling,
+        start_pos + tokens.len,
     );
 
     if (out_logits) |olg| {
         try m.device.copyD2H(std.mem.sliceAsBytes(olg), m.arena.buf, m.out_logits_slice.offset);
+    }
+    if (out_taps_bf16) |ot| {
+        try m.device.copyD2H(std.mem.sliceAsBytes(ot), m.arena.buf, m.taps_bf16_slice.offset);
     }
     if (out_token) |otok| {
         var tok_arr: [1]u32 = undefined;

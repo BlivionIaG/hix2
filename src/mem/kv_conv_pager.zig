@@ -119,6 +119,49 @@ pub const KvConvPager = struct {
         return if (VISIT_TABLE[visit_idx].is_sliding) self.max_swa_blocks_per_seq else self.max_full_blocks_per_seq;
     }
 
+    /// Exact device arena bytes needed by `KvConvPager.init` for the given configuration (with 64-byte alignment slack).
+    pub fn requiredArenaBytes(mode: KvCacheMode, num_seqs: usize, blocks_per_visit: usize, max_seq_len: usize) usize {
+        const blk_bytes = bytesPerBlock(mode, cfg.num_key_value_heads, cfg.head_dim, BLOCK_SIZE);
+        const max_swa = (cfg.sliding_window_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        const max_full = (max_seq_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        const kv_ch = cfg.num_key_value_heads * cfg.head_dim;
+        const conv_bytes_per_visit =
+            num_seqs * 2 * (3 * kv_ch * @sizeOf(f32)) +
+            num_seqs * 2 * (3 * cfg.hidden_size * @sizeOf(f32));
+        var total: usize = 0;
+        for (0..NUM_VISITS) |v| {
+            const max_l = if (VISIT_TABLE[v].is_sliding) max_swa else max_full;
+            const n_phys = if (VISIT_TABLE[v].is_sliding) @min(blocks_per_visit, num_seqs * max_swa) else blocks_per_visit;
+            total += n_phys * blk_bytes + 256;
+            total += num_seqs * max_l * @sizeOf(u32) + 128;
+            total += conv_bytes_per_visit + 512;
+        }
+        return total;
+    }
+
+    pub fn blockTableVaForSeq(self: *const KvConvPager, visit_idx: usize, seq_idx: usize) u64 {
+        const max_l = self.maxLogicalBlocksForVisit(visit_idx);
+        return self.block_table_slices[visit_idx].va + @as(u64, seq_idx * max_l * @sizeOf(u32));
+    }
+
+    pub fn kStateVaForSeq(self: *const KvConvPager, visit_idx: usize, seq_idx: usize) u64 {
+        const kv_ch = self.num_kv_heads * self.head_dim;
+        return self.k_state_slices[visit_idx].va + @as(u64, seq_idx * 3 * kv_ch * @sizeOf(f32));
+    }
+
+    pub fn vStateVaForSeq(self: *const KvConvPager, visit_idx: usize, seq_idx: usize) u64 {
+        const kv_ch = self.num_kv_heads * self.head_dim;
+        return self.v_state_slices[visit_idx].va + @as(u64, seq_idx * 3 * kv_ch * @sizeOf(f32));
+    }
+
+    pub fn attnStateVaForSeq(self: *const KvConvPager, visit_idx: usize, seq_idx: usize) u64 {
+        return self.attn_state_slices[visit_idx].va + @as(u64, seq_idx * 3 * cfg.hidden_size * @sizeOf(f32));
+    }
+
+    pub fn mlpStateVaForSeq(self: *const KvConvPager, visit_idx: usize, seq_idx: usize) u64 {
+        return self.mlp_state_slices[visit_idx].va + @as(u64, seq_idx * 3 * cfg.hidden_size * @sizeOf(f32));
+    }
+
     pub fn init(
         allocator: std.mem.Allocator,
         device: ?hal.DeviceHAL,
@@ -313,6 +356,33 @@ pub const KvConvPager = struct {
         }
     }
 
+    /// Free any full-attention logical blocks at index `>= (new_len + BLOCK_SIZE - 1) / BLOCK_SIZE`
+    /// for `seq_idx`, respecting reference counts. SWA ring blocks stay allocated unless sequence is freed.
+    pub fn truncateSequence(self: *KvConvPager, seq_idx: usize, new_len: usize) void {
+        std.debug.assert(seq_idx < self.num_seqs);
+        const keep_blks: usize = (new_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        for (0..NUM_VISITS) |v| {
+            if (VISIT_TABLE[v].is_sliding) continue;
+            const max_l = self.maxLogicalBlocksForVisit(v);
+            if (keep_blks >= max_l) continue;
+            const row = self.host_tables[v][seq_idx * max_l ..][0..max_l];
+            for (row[keep_blks..]) |*entry| {
+                if (entry.* != TAP_NONE) {
+                    const phys = entry.*;
+                    if (self.ref_counts[v][phys] > 0) {
+                        self.ref_counts[v][phys] -= 1;
+                    }
+                    if (self.ref_counts[v][phys] == 0) {
+                        const fc = self.free_counts[v];
+                        self.free_stacks[v][fc] = phys;
+                        self.free_counts[v] = fc + 1;
+                    }
+                    entry.* = TAP_NONE;
+                }
+            }
+        }
+    }
+
     pub fn resetConvStates(self: *const KvConvPager, allocator: std.mem.Allocator, device: hal.DeviceHAL, arena: *const ArenaMod.VramArena) !void {
         for (0..NUM_VISITS) |v| {
             try arena.zeroSlice(allocator, device, self.k_state_slices[v]);
@@ -378,6 +448,12 @@ test "KvConvPager INT8 144 B/head sizing, SWA ring wrap, and Full block reuse" {
     pager.freeSequence(0);
     try std.testing.expectEqual(@as(usize, 128), pager.freeBlocksRemaining(0));
     try std.testing.expectEqual(@as(usize, 160), pager.freeBlocksRemaining(5));
+
+    // Verify truncateSequence reclaims full-attention blocks beyond new_len.
+    try pager.ensureRangeAllVisits(0, 0, 48); // 3 full blocks
+    try std.testing.expectEqual(@as(usize, 160 - 3), pager.freeBlocksRemaining(5));
+    pager.truncateSequence(0, 20); // keeps 2 blocks (0..31), frees block 2
+    try std.testing.expectEqual(@as(usize, 160 - 2), pager.freeBlocksRemaining(5));
 }
 
 test "KvConvPager 128K (131072) and 1M (1048576) long-context scaling invariants" {

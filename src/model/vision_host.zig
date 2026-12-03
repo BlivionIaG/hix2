@@ -4,6 +4,7 @@ const abi = @import("abi");
 const hal = @import("../hal/hal.zig");
 const vcn = @import("../hal/vcn.zig");
 const ArenaMod = @import("../mem/arena.zig");
+const hix2pack = @import("../loader/hix2pack.zig");
 const layer0 = @import("inkling2_layer0.zig");
 
 comptime {
@@ -354,6 +355,151 @@ pub const VisionModel = struct {
         };
     }
 
+    /// Loads real 23-layer Inkling-2-Mini ViT weights from `.hix2pack` (`pos_grid = 32`, `eps = 1e-5`)
+    /// and frees host staging buffers immediately after upload.
+    pub fn initFromPack(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        mem_kind: hal.MemKind,
+        stream: *hix2pack.Hix2PackStream,
+        max_cells: u32,
+        max_images: u32,
+    ) !VisionModel {
+        const vcfg = VisionConfig{
+            .dim = 1024,
+            .mlp_dim = 4096,
+            .proj_dim = 4096,
+            .out_dim = 2304,
+            .num_layers = 23,
+            .pos_grid = 32,
+            .eps = 1.0e-5,
+            .pixel_norm = abi.HIX2_VIT_PIXEL_EXACT,
+        };
+        const d: usize = vcfg.dim;
+        const m: usize = vcfg.mlp_dim;
+        const pr: usize = vcfg.proj_dim;
+        const od: usize = vcfg.out_dim;
+        const max_patches: usize = 4 * @as(usize, max_cells);
+        const max_tok: usize = max_patches + max_images;
+
+        var w_bytes: usize = 128 * 1024;
+        for (stream.entries) |e| {
+            if (std.mem.startsWith(u8, e.name, "vis.")) {
+                w_bytes += std.mem.alignForward(usize, @intCast(e.byte_len), 128) + 256;
+            }
+        }
+        const act_bytes: usize =
+            @as(usize, max_cells) * abi.HIX2_VIT_CELL * abi.HIX2_VIT_CELL * 3 * 2 +
+            max_patches * abi.HIX2_VIT_PATCH_K_PAD * 2 +
+            max_patches * d * 4 +
+            max_tok * d * 4 +
+            max_tok * 32 * 2 * 4 +
+            max_tok * d * 2 +
+            max_tok * @max(m, 3 * d) * 2 +
+            max_patches * d * 2 +
+            @as(usize, max_cells) * pr * 2 +
+            @as(usize, max_cells) * od * 2 +
+            16 * 1024 * 1024;
+
+        var arena = try ArenaMod.VramArena.init(device, 0, w_bytes + act_bytes, mem_kind);
+        errdefer arena.deinit(device);
+
+        const uploadVisEntry = struct {
+            fn go(al: std.mem.Allocator, dev: hal.DeviceHAL, ar: *ArenaMod.VramArena, strm: *hix2pack.Hix2PackStream, name: []const u8) !u64 {
+                const b = try strm.readEntryAlloc(al, name);
+                defer al.free(b);
+                return (try ar.allocUpload(dev, b, 128)).va;
+            }
+        }.go;
+
+        var inv_freq_host: [16]f32 = undefined;
+        for (0..16) |q| {
+            inv_freq_host[q] = @floatCast(std.math.pow(f64, 10000.0, -@as(f64, @floatFromInt(q)) / 16.0));
+        }
+
+        const patch_w_va = try uploadVisEntry(allocator, device, &arena, stream, "vis.patch_w");
+        const pos_emb_va = try uploadVisEntry(allocator, device, &arena, stream, "vis.pos_emb");
+        const cls_va = try uploadVisEntry(allocator, device, &arena, stream, "vis.cls");
+        const ln_pre_w_va = try uploadVisEntry(allocator, device, &arena, stream, "vis.ln_pre_w");
+        const ln_pre_b_va = try uploadVisEntry(allocator, device, &arena, stream, "vis.ln_pre_b");
+        const proj_in_w_va = try uploadVisEntry(allocator, device, &arena, stream, "vis.proj_in_w");
+        const proj_out_w_va = try uploadVisEntry(allocator, device, &arena, stream, "vis.proj_out_w");
+        const inv_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(&inv_freq_host), 128);
+
+        const layers_dev = try allocator.alloc(VitLayerDevice, vcfg.num_layers);
+        errdefer allocator.free(layers_dev);
+        var kbuf: [96]u8 = undefined;
+        for (0..vcfg.num_layers) |l| {
+            layers_dev[l] = .{
+                .ln1_w = try uploadVisEntry(allocator, device, &arena, stream, try std.fmt.bufPrint(&kbuf, "vis.L{d}.ln1_w", .{l})),
+                .ln1_b = try uploadVisEntry(allocator, device, &arena, stream, try std.fmt.bufPrint(&kbuf, "vis.L{d}.ln1_b", .{l})),
+                .qkv_w = try uploadVisEntry(allocator, device, &arena, stream, try std.fmt.bufPrint(&kbuf, "vis.L{d}.qkv_w", .{l})),
+                .qkv_b = try uploadVisEntry(allocator, device, &arena, stream, try std.fmt.bufPrint(&kbuf, "vis.L{d}.qkv_b", .{l})),
+                .o_w = try uploadVisEntry(allocator, device, &arena, stream, try std.fmt.bufPrint(&kbuf, "vis.L{d}.o_w", .{l})),
+                .o_b = try uploadVisEntry(allocator, device, &arena, stream, try std.fmt.bufPrint(&kbuf, "vis.L{d}.o_b", .{l})),
+                .ls1_gamma = try uploadVisEntry(allocator, device, &arena, stream, try std.fmt.bufPrint(&kbuf, "vis.L{d}.ls1_gamma", .{l})),
+                .ln2_w = try uploadVisEntry(allocator, device, &arena, stream, try std.fmt.bufPrint(&kbuf, "vis.L{d}.ln2_w", .{l})),
+                .ln2_b = try uploadVisEntry(allocator, device, &arena, stream, try std.fmt.bufPrint(&kbuf, "vis.L{d}.ln2_b", .{l})),
+                .fc_w = try uploadVisEntry(allocator, device, &arena, stream, try std.fmt.bufPrint(&kbuf, "vis.L{d}.fc_w", .{l})),
+                .fc_b = try uploadVisEntry(allocator, device, &arena, stream, try std.fmt.bufPrint(&kbuf, "vis.L{d}.fc_b", .{l})),
+                .proj_w = try uploadVisEntry(allocator, device, &arena, stream, try std.fmt.bufPrint(&kbuf, "vis.L{d}.proj_w", .{l})),
+                .proj_b = try uploadVisEntry(allocator, device, &arena, stream, try std.fmt.bufPrint(&kbuf, "vis.L{d}.proj_b", .{l})),
+                .ls2_gamma = try uploadVisEntry(allocator, device, &arena, stream, try std.fmt.bufPrint(&kbuf, "vis.L{d}.ls2_gamma", .{l})),
+            };
+        }
+
+        const cells_sl = try arena.alloc(@as(usize, max_cells) * abi.HIX2_VIT_CELL * abi.HIX2_VIT_CELL * 3 * 2, 128);
+        const patches_sl = try arena.alloc(max_patches * abi.HIX2_VIT_PATCH_K_PAD * 2, 128);
+        const emb_sl = try arena.alloc(max_patches * d * 4, 128);
+        const h_sl = try arena.alloc(max_tok * d * 4, 128);
+        const cs_sl = try arena.alloc(max_tok * 32 * 2 * 4, 128);
+        const a_sl = try arena.alloc(max_tok * d * 2, 128);
+        const qkv_sl = try arena.alloc(max_tok * @max(m, 3 * d) * 2, 128);
+        const pooled_sl = try arena.alloc(max_patches * d * 2, 128);
+        const z_sl = try arena.alloc(@as(usize, max_cells) * pr * 2, 128);
+        const out_sl = try arena.alloc(@as(usize, max_cells) * od * 2, 128);
+        const meta_sl = try arena.alloc(@as(usize, max_images) * 4 * 4, 128);
+        const blk_sl = try arena.alloc((@as(usize, max_images) + 1) * 4, 128);
+
+        return .{
+            .allocator = allocator,
+            .device = device,
+            .cfg = vcfg,
+            .arena = arena,
+            .layers_host = &.{},
+            .layers_dev = layers_dev,
+            .patch_w_host = &.{},
+            .pos_emb_host = &.{},
+            .cls_host = &.{},
+            .ln_pre_w_host = &.{},
+            .ln_pre_b_host = &.{},
+            .proj_in_w_host = &.{},
+            .proj_out_w_host = &.{},
+            .inv_freq_host = inv_freq_host,
+            .patch_w_va = patch_w_va,
+            .pos_emb_va = pos_emb_va,
+            .cls_va = cls_va,
+            .ln_pre_w_va = ln_pre_w_va,
+            .ln_pre_b_va = ln_pre_b_va,
+            .proj_in_w_va = proj_in_w_va,
+            .proj_out_w_va = proj_out_w_va,
+            .inv_freq_va = inv_sl.va,
+            .max_tokens = @intCast(max_tok),
+            .cells_va = cells_sl.va,
+            .patches_va = patches_sl.va,
+            .emb_va = emb_sl.va,
+            .h_va = h_sl.va,
+            .cs_va = cs_sl.va,
+            .a_va = a_sl.va,
+            .qkv_va = qkv_sl.va,
+            .pooled_va = pooled_sl.va,
+            .z_va = z_sl.va,
+            .out_va = out_sl.va,
+            .meta_va = meta_sl.va,
+            .blk_va = blk_sl.va,
+        };
+    }
+
     pub fn deinit(self: *VisionModel) void {
         for (self.layers_host) |lh| {
             self.allocator.free(lh.ln1_w);
@@ -371,15 +517,15 @@ pub const VisionModel = struct {
             self.allocator.free(lh.proj_b);
             self.allocator.free(lh.ls2_gamma);
         }
-        self.allocator.free(self.layers_host);
-        self.allocator.free(self.layers_dev);
-        self.allocator.free(self.patch_w_host);
-        self.allocator.free(self.pos_emb_host);
-        self.allocator.free(self.cls_host);
-        self.allocator.free(self.ln_pre_w_host);
-        self.allocator.free(self.ln_pre_b_host);
-        self.allocator.free(self.proj_in_w_host);
-        self.allocator.free(self.proj_out_w_host);
+        if (self.layers_host.len > 0) self.allocator.free(self.layers_host);
+        if (self.layers_dev.len > 0) self.allocator.free(self.layers_dev);
+        if (self.patch_w_host.len > 0) self.allocator.free(self.patch_w_host);
+        if (self.pos_emb_host.len > 0) self.allocator.free(self.pos_emb_host);
+        if (self.cls_host.len > 0) self.allocator.free(self.cls_host);
+        if (self.ln_pre_w_host.len > 0) self.allocator.free(self.ln_pre_w_host);
+        if (self.ln_pre_b_host.len > 0) self.allocator.free(self.ln_pre_b_host);
+        if (self.proj_in_w_host.len > 0) self.allocator.free(self.proj_in_w_host);
+        if (self.proj_out_w_host.len > 0) self.allocator.free(self.proj_out_w_host);
         self.arena.deinit(self.device);
     }
 
@@ -1039,7 +1185,7 @@ pub fn runVisionSuite(
             .num_vis_tokens = plan.num_cells,
             .hidden_dim = full_cfg.out_dim,
             .seq_len = seq_len,
-            .pad = 0,
+            .dst_is_f32 = 0,
         };
         try device.submitKernel(q0, vk.inject_embeds, .{ plan.num_cells, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&inj_args), &q0_sig);
         try device.waitSignal(q0, &q0_sig, 10_000_000_000);

@@ -14,6 +14,7 @@ const hazards = @import("mem/hazards.zig");
 const kv_conv_pager = @import("mem/kv_conv_pager.zig");
 const radix_tree = @import("mem/radix_tree.zig");
 const layer0 = @import("model/inkling2_layer0.zig");
+const cfg = @import("model/inkling2_config.zig").Inkling2Config;
 const decode = @import("model/inkling2_decode.zig");
 const prefill = @import("model/inkling2_prefill.zig");
 const batched_decode = @import("model/inkling2_batched_decode.zig");
@@ -487,6 +488,11 @@ pub fn main(init: std.process.Init) !void {
     var run_bench_sched = false;
     var run_test_server = false;
     var run_serve = false;
+    var run_test_real_inkling2 = false;
+    var pack_model_dir: ?[]const u8 = null;
+    var pack_out_path: ?[]const u8 = null;
+    var pack_file_path: ?[]const u8 = null;
+    var ref_bin_path: ?[]const u8 = null;
     var serve_host: []const u8 = "0.0.0.0";
     var serve_port: u16 = 8000;
 
@@ -572,6 +578,16 @@ pub fn main(init: std.process.Init) !void {
             model_dir_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--tokenizer")) {
             tokenizer_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--pack-model")) {
+            pack_model_dir = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--pack-out")) {
+            pack_out_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--pack-file")) {
+            pack_file_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--ref-bin")) {
+            ref_bin_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--test-real-inkling2")) {
+            run_test_real_inkling2 = true;
         } else if (std.mem.eql(u8, arg, "--bench-sched")) {
             run_bench_sched = true;
         } else if (std.mem.eql(u8, arg, "--test-server")) {
@@ -589,12 +605,25 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    if (pack_model_dir) |pmd| {
+        const pout = pack_out_path orelse "/tmp/inkling2-mini-hi2v41.hix2pack";
+        const hdr = try hix2pack.packInkling2Checkpoint(allocator, pmd, pout, out);
+        try out.print("[PASS] pack_model ({s} -> {s}): entries={d} payload_bytes={d} flags=0x{x}\n", .{
+            pmd, pout, hdr.num_entries, hdr.payload_bytes, hdr.meta.flags,
+        });
+        try out.flush();
+        if (!run_test_loader and !run_phase1b and !run_phase2 and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_phase3 and !run_dspark and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2) {
+            return;
+        }
+        if (pack_file_path == null) pack_file_path = pout;
+    }
+
     if (run_test_loader) {
         try hix2pack.runLoaderSelfTest(allocator, model_dir_path, out);
         if (tokenizer_path) |tp| {
             try tokenizer.runTokenizerSelfTest(allocator, tp, out);
         }
-        if (!run_phase1b and !run_phase2 and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_phase3 and !run_dspark and !run_vision and !run_bench_sched and !run_test_server and !run_serve) {
+        if (!run_phase1b and !run_phase2 and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_phase3 and !run_dspark and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2) {
             return;
         }
     }
@@ -815,7 +844,7 @@ pub fn main(init: std.process.Init) !void {
     // -----------------------------------------------------------------------
     // Tests 5 & 6: Phase 1B & Phase 2 Inkling-2-Mini 48-Visit Decode Megakernel
     // -----------------------------------------------------------------------
-    if (run_phase1b or run_phase2 or run_phase3 or run_contract or run_concurrency or run_bench_decode_l3 or run_dspark or run_bench_sched or run_test_server or run_serve) {
+    if (run_phase1b or run_phase2 or run_phase3 or run_contract or run_concurrency or run_bench_decode_l3 or run_dspark or run_bench_sched or run_test_server or run_test_real_inkling2 or run_serve) {
         const glue_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_glue.hsaco", .{hsaco_dir});
         const glue_elf = try std.Io.Dir.cwd().readFileAlloc(io, glue_path, allocator, .limited(8 * 1024 * 1024));
         defer allocator.free(glue_elf);
@@ -919,7 +948,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        if (run_phase3 or run_dspark or run_bench_sched or run_test_server or run_serve) {
+        if (run_phase3 or run_dspark or run_bench_sched or run_test_server or run_serve or run_test_real_inkling2) {
             const dgemm_path = try std.fmt.bufPrint(&path_buf, "{s}/dense_gemm_rdna2.hsaco", .{hsaco_dir});
             const dgemm_elf = try std.Io.Dir.cwd().readFileAlloc(io, dgemm_path, allocator, .limited(16 * 1024 * 1024));
             defer allocator.free(dgemm_elf);
@@ -945,7 +974,7 @@ pub fn main(init: std.process.Init) !void {
             defer allocator.free(mega_p3_elf);
             const mega_p3_mod = try device.loadHsaco(0, mega_p3_elf);
 
-            const p3_k = prefill.Phase3Kernels{
+            var p3_k = prefill.Phase3Kernels{
                 .dense_gemm_128x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_128x128"),
                 .dense_gemm_64x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_64x128"),
                 .moe_router_topk8_prefill = try device.getKernel(pa8_mod, "hix2_moe_router_topk8_prefill"),
@@ -973,6 +1002,8 @@ pub fn main(init: std.process.Init) !void {
                 .softcap_argmax = try device.getKernel(pglue_mod, "hix2_softcap_argmax_f32"),
                 .dense_gemv = p1b_k.dense_gemv,
                 .decode_megakernel = try device.getKernel(mega_p3_mod, "hix2_decode_megakernel"),
+                .copy_bytes_u32 = try device.getKernel(pglue_mod, "hix2_copy_bytes_u32"),
+                .sample_logits = try device.getKernel(pglue_mod, "hix2_sample_logits_f32"),
             };
 
             if (run_phase3) {
@@ -1029,7 +1060,7 @@ pub fn main(init: std.process.Init) !void {
                 try dspark.runDsparkSuite(allocator, io, device, q, &sig, dk, p3_k, mem_kind, draft_vocab_path, out);
             }
 
-            if (run_bench_sched or run_test_server or run_serve) {
+            if (run_bench_sched or run_test_server or run_serve or run_test_real_inkling2) {
                 const bat_s_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_batched_decode.hsaco", .{hsaco_dir});
                 const bat_s_elf = try std.Io.Dir.cwd().readFileAlloc(io, bat_s_path, allocator, .limited(8 * 1024 * 1024));
                 defer allocator.free(bat_s_elf);
@@ -1058,6 +1089,7 @@ pub fn main(init: std.process.Init) !void {
                     .copy_f32 = p3_k.copy_f32,
                     .moe_router_topk8_prefill = p3_k.moe_router_topk8_prefill,
                     .decode_megakernel = p3_k.decode_megakernel,
+                    .sample_logits = p3_k.sample_logits,
                 };
 
                 const vit_s_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_vit.hsaco", .{hsaco_dir});
@@ -1075,12 +1107,41 @@ pub fn main(init: std.process.Init) !void {
                     .attention = try device.getKernel(vit_s_mod, "hix2_vit_attention"),
                     .inject_embeds = try device.getKernel(vit_s_mod, "hix2_vit_inject_embeds"),
                 };
+                p3_k.vis_inject = vk_s.inject_embeds;
+
+                const ds_s_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_dspark.hsaco", .{hsaco_dir});
+                const ds_s_elf = try std.Io.Dir.cwd().readFileAlloc(io, ds_s_path, allocator, .limited(16 * 1024 * 1024));
+                defer allocator.free(ds_s_elf);
+                const ds_s_mod = try device.loadHsaco(0, ds_s_elf);
+                const dk_s = dspark.DsparkKernels{
+                    .mix_rms = try device.getKernel(ds_s_mod, "hix2_dspark_mix_rms"),
+                    .embed_block = try device.getKernel(ds_s_mod, "hix2_dspark_embed_block"),
+                    .add_rmsnorm = try device.getKernel(ds_s_mod, "hix2_dspark_add_rmsnorm"),
+                    .silu_mul = try device.getKernel(ds_s_mod, "hix2_dspark_silu_mul"),
+                    .linear = try device.getKernel(ds_s_mod, "hix2_dspark_linear"),
+                    .qkv_prep = try device.getKernel(ds_s_mod, "hix2_dspark_qkv_prep"),
+                    .attn_split = try device.getKernel(ds_s_mod, "hix2_dspark_attn_split"),
+                    .attn_combine = try device.getKernel(ds_s_mod, "hix2_dspark_attn_combine"),
+                    .markov_step = try device.getKernel(ds_s_mod, "hix2_dspark_markov_step"),
+                    .head_logits = try device.getKernel(ds_s_mod, "hix2_dspark_head_logits"),
+                    .argmax = try device.getKernel(ds_s_mod, "hix2_dspark_argmax"),
+                };
 
                 if (run_bench_sched) {
                     try continuous_batch.runSchedulerBenchSuite(allocator, device, q, p3_k, bk_s, vk_s, mem_kind, out);
                 }
+                if (run_test_real_inkling2) {
+                    const pfp = pack_file_path orelse {
+                        try out.print("Error: --test-real-inkling2 requires --pack-file <path>\n", .{});
+                        return error.InvalidArgs;
+                    };
+                    try runRealInkling2Suite(allocator, io, device, q, &sig, mem_kind, pfp, ref_bin_path, draft_vocab_path, tokenizer_path, p3_k, bk_s, vk_s, dk_s, out);
+                }
                 if (run_test_server or run_serve) {
-                    var eng = try continuous_batch.ContinuousBatchEngine.init(allocator, device, q, mem_kind, .int8_per32, p3_k, bk_s, vk_s);
+                    var eng = if (pack_file_path) |pfp|
+                        try continuous_batch.ContinuousBatchEngine.initFromPack(allocator, io, device, q, mem_kind, pfp, draft_vocab_path, .int8_per32, p3_k, bk_s, vk_s, dk_s, 512, 4096)
+                    else
+                        try continuous_batch.ContinuousBatchEngine.init(allocator, device, q, mem_kind, .int8_per32, p3_k, bk_s, vk_s);
                     defer eng.deinit();
 
                     var opt_tok: ?tokenizer.BpeTokenizer = if (tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(allocator, tp) else null;
@@ -1206,6 +1267,421 @@ pub fn main(init: std.process.Init) !void {
     }
 
     _ = elf_hsaco;
+}
+
+fn runRealInkling2Suite(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    mem_kind: hal.MemKind,
+    pack_path: []const u8,
+    ref_bin_path: ?[]const u8,
+    draft_vocab_path: ?[]const u8,
+    tokenizer_path: ?[]const u8,
+    p3_k: prefill.Phase3Kernels,
+    bk: batched_decode.BatchedDecodeKernels,
+    vk: vision.VisionKernels,
+    dk: dspark.DsparkKernels,
+    out: anytype,
+) !void {
+    const H: usize = 2304;
+    var eng = try continuous_batch.ContinuousBatchEngine.initFromPack(
+        allocator,
+        io,
+        device,
+        q,
+        mem_kind,
+        pack_path,
+        draft_vocab_path,
+        .int8_per32,
+        p3_k,
+        bk,
+        vk,
+        dk,
+        384,
+        4096,
+    );
+    defer eng.deinit();
+
+    var used_mb: u64 = (eng.m.arena.offset + eng.p_ws.arena.offset + eng.b_ws.arena.offset) / (1024 * 1024);
+    if (eng.vm) |*v| used_mb += v.arena.offset / (1024 * 1024);
+    if (eng.dm) |*d| used_mb += d.arena.offset / (1024 * 1024);
+    try out.print("[REAL] Inkling-2-Mini loaded: vocab={d} experts={d} split_w13={} hot_draft={d} total_vram={d} MiB\n", .{
+        eng.m.vocab_size,
+        eng.m.expert_mod,
+        eng.m.has_split_w13,
+        if (eng.dm) |*d| d.hot_vocab_len else 0,
+        used_mb,
+    });
+    try out.flush();
+
+    var opt_tok: ?tokenizer.BpeTokenizer = if (tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(allocator, tp) else null;
+    defer if (opt_tok) |*t| t.deinit();
+
+    var default_prompt = [_]u32{ 1, 9906, 11, 220, 16, 10, 16, 28, 220 };
+    var prompt_tokens: []u32 = &default_prompt;
+    var owned_prompt: ?[]u32 = null;
+    defer if (owned_prompt) |op| allocator.free(op);
+
+    var gen_steps: usize = 8;
+    var ref_gen_tokens: ?[]u32 = null;
+    defer if (ref_gen_tokens) |rg| allocator.free(rg);
+    var ref_step0_logits: ?[]f32 = null;
+    defer if (ref_step0_logits) |rl| allocator.free(rl);
+    var vis_rows: u32 = 0;
+    var vis_cols: u32 = 0;
+    var vis_pixels_f16: ?[]u16 = null;
+    defer if (vis_pixels_f16) |vp| allocator.free(vp);
+    var ref_vis_out_f16: ?[]u16 = null;
+    defer if (ref_vis_out_f16) |rv| allocator.free(rv);
+
+    if (ref_bin_path) |rbp| {
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, rbp, allocator, .limited(128 * 1024 * 1024));
+        defer allocator.free(raw);
+        if (raw.len < 32 or !std.mem.eql(u8, raw[0..8], "INK2REF1")) return error.InvalidReferenceFile;
+        const p_len = std.mem.readInt(u32, raw[8..12], .little);
+        const g_len = std.mem.readInt(u32, raw[12..16], .little);
+        const r_vocab = std.mem.readInt(u32, raw[16..20], .little);
+        const v_cells = std.mem.readInt(u32, raw[20..24], .little);
+        vis_rows = std.mem.readInt(u32, raw[24..28], .little);
+        vis_cols = std.mem.readInt(u32, raw[28..32], .little);
+        if (r_vocab != eng.m.vocab_size) return error.VocabMismatch;
+        var off: usize = 32;
+        const op = try allocator.alloc(u32, p_len);
+        @memcpy(std.mem.sliceAsBytes(op), raw[off .. off + p_len * 4]);
+        off += p_len * 4;
+        owned_prompt = op;
+        prompt_tokens = op;
+
+        const rg = try allocator.alloc(u32, g_len);
+        @memcpy(std.mem.sliceAsBytes(rg), raw[off .. off + g_len * 4]);
+        off += g_len * 4;
+        ref_gen_tokens = rg;
+        gen_steps = g_len;
+
+        const rl = try allocator.alloc(f32, r_vocab);
+        @memcpy(std.mem.sliceAsBytes(rl), raw[off .. off + r_vocab * 4]);
+        off += r_vocab * 4;
+        ref_step0_logits = rl;
+
+        if (v_cells > 0) {
+            const px_n = @as(usize, v_cells) * abi.HIX2_VIT_CELL * abi.HIX2_VIT_CELL * 3;
+            const vo_n = @as(usize, v_cells) * H;
+            const vp = try allocator.alloc(u16, px_n);
+            @memcpy(std.mem.sliceAsBytes(vp), raw[off .. off + px_n * 2]);
+            off += px_n * 2;
+            vis_pixels_f16 = vp;
+
+            const rv = try allocator.alloc(u16, vo_n);
+            @memcpy(std.mem.sliceAsBytes(rv), raw[off .. off + vo_n * 2]);
+            off += vo_n * 2;
+            ref_vis_out_f16 = rv;
+        }
+    }
+
+    // R1: Step-0 logit parity vs Python reference + c=1 megakernel vs batched decode parity
+    const step0_logits = try allocator.alloc(f32, eng.m.vocab_size);
+    defer allocator.free(step0_logits);
+    var first_tok: u32 = 0;
+    try eng.m.resetAllSeqsForKvMode(eng.kv_mode);
+    try prefill.runPrefillSeqRange48VisitEx(&eng.m, &eng.p_ws, q, sig, p3_k, eng.kv_mode, 0, 0, prompt_tokens, true, null, null, .{}, step0_logits, null, &first_tok);
+
+    if (ref_step0_logits) |rl| {
+        const st0 = layer0.compareF32(step0_logits, rl);
+        const cos0 = decode.cosineSimilarityF32(step0_logits, rl);
+        const rg = ref_gen_tokens.?;
+        try out.print("[PASS] real_step0_logits: first_tok={d} (ref={d}) cos_sim={d:.6} rel_l2={e:.3}\n", .{
+            first_tok, rg[0], cos0, st0.rel_l2,
+        });
+        try out.flush();
+        if (first_tok != rg[0] or cos0 < 0.998) return error.VerificationFailed;
+    }
+
+    // Generate with persistent megakernel (DSpark off)
+    eng.clearRadixCache();
+    eng.enable_dspark = false;
+    eng.enable_megakernel = true;
+    var gen_mk = std.ArrayList(u32).empty;
+    defer gen_mk.deinit(allocator);
+    const t_mk0 = nowNs();
+    {
+        const rid = try eng.enqueue(prompt_tokens, &.{}, .{ .max_tokens = @intCast(gen_steps), .temperature = 0.0 }, null);
+        while (try eng.step()) {
+            const ds = try eng.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| if (d.req_id == rid) try gen_mk.append(allocator, d.token_id);
+        }
+    }
+    const t_mk1 = nowNs();
+    const mk_ms: f64 = @as(f64, @floatFromInt(t_mk1 - t_mk0)) / 1.0e6;
+    if (ref_gen_tokens) |rg| {
+        if (!std.mem.eql(u32, gen_mk.items, rg)) {
+            try out.print("[FAIL] real_gen_mk mismatch: got={any} ref={any}\n", .{ gen_mk.items, rg });
+            return error.VerificationFailed;
+        }
+    }
+    if (opt_tok) |t| {
+        var sd = tokenizer.BpeTokenizer.StreamDecoder.init(&t, allocator, false);
+        var dec_txt = std.ArrayList(u8).empty;
+        defer dec_txt.deinit(allocator);
+        for (gen_mk.items) |gid| {
+            const piece = try sd.pushToken(gid);
+            defer allocator.free(piece);
+            try dec_txt.appendSlice(allocator, piece);
+        }
+        try out.print("[PASS] real_gen_megakernel ({d} tok, {d:.2} ms total, c=1 mk_steps={d}): \"{s}\"\n", .{
+            gen_mk.items.len, mk_ms, eng.total_megakernel_steps, dec_txt.items,
+        });
+    } else {
+        try out.print("[PASS] real_gen_megakernel ({d} tok, {d:.2} ms, mk_steps={d}): {any}\n", .{
+            gen_mk.items.len, mk_ms, eng.total_megakernel_steps, gen_mk.items,
+        });
+    }
+
+    // Compare c=1 persistent megakernel vs batched decode on real weights (step-1 logits + 8-token roll)
+    eng.clearRadixCache();
+    eng.enable_dspark = false;
+    eng.enable_megakernel = false;
+    var gen_bat = std.ArrayList(u32).empty;
+    defer gen_bat.deinit(allocator);
+    const t_bat0 = nowNs();
+    {
+        const rid = try eng.enqueue(prompt_tokens, &.{}, .{ .max_tokens = @intCast(gen_steps), .temperature = 0.0 }, null);
+        while (try eng.step()) {
+            const ds = try eng.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| if (d.req_id == rid) try gen_bat.append(allocator, d.token_id);
+        }
+    }
+    const t_bat1 = nowNs();
+    const bat_ms: f64 = @as(f64, @floatFromInt(t_bat1 - t_bat0)) / 1.0e6;
+
+    // Direct single-step c=1 logit parity between batched_decode and persistent megakernel at pos=prompt.len
+    const mk_lg1 = try allocator.alloc(f32, eng.m.vocab_size);
+    defer allocator.free(mk_lg1);
+    const bat_lg1 = try allocator.alloc(f32, eng.m.vocab_size);
+    defer allocator.free(bat_lg1);
+    var dummy_tok0: u32 = 0;
+    try eng.m.resetAllSeqsForKvMode(eng.kv_mode);
+    try prefill.runPrefillSeqRange48VisitEx(&eng.m, &eng.p_ws, q, sig, p3_k, eng.kv_mode, 0, 0, prompt_tokens, true, null, null, .{}, null, null, &dummy_tok0);
+    try eng.m.bindPersistentSeq(0);
+    try eng.m.startPersistentWorker(q, sig, bk.decode_megakernel);
+    const mk_step1 = try eng.m.ringDecodeStep(0, @intCast(prompt_tokens.len), first_tok, eng.kv_mode, eng.dense_mode, false, decode.SOFTCAP);
+    @memcpy(std.mem.sliceAsBytes(mk_lg1), eng.m.out_logits_host_buf.host_ptr.?[0 .. @as(usize, eng.m.vocab_size) * @sizeOf(f32)]);
+    eng.m.stopPersistentWorker();
+
+    try eng.m.resetAllSeqsForKvMode(eng.kv_mode);
+    try prefill.runPrefillSeqRange48VisitEx(&eng.m, &eng.p_ws, q, sig, p3_k, eng.kv_mode, 0, 0, prompt_tokens, true, null, null, .{}, null, null, &dummy_tok0);
+    var bat_tok1_arr = [_]u32{0};
+    try batched_decode.runBatchedDecodeStepWithSampling(
+        &eng.m,
+        &eng.b_ws,
+        q,
+        sig,
+        bk,
+        eng.kv_mode,
+        eng.dense_mode,
+        &[_]u32{first_tok},
+        &[_]u32{@intCast(prompt_tokens.len)},
+        &[_]u32{0},
+        0,
+        null,
+        &bat_tok1_arr,
+        bat_lg1,
+    );
+    const cos_bat_mk = decode.cosineSimilarityF32(bat_lg1, mk_lg1);
+    const st_bat_mk = layer0.compareF32(bat_lg1, mk_lg1);
+    if (cos_bat_mk < 0.998) {
+        try out.print(
+            "[FAIL] real_c1_megakernel_vs_batched: cos_sim={d:.6} < 0.998 rel_l2={e:.3} bat={any} mk={any}\n",
+            .{ cos_bat_mk, st_bat_mk.rel_l2, gen_bat.items, gen_mk.items },
+        );
+        return error.VerificationFailed;
+    }
+    const tok_exact = std.mem.eql(u32, gen_bat.items, gen_mk.items);
+    try out.print("[PASS] real_c1_megakernel_vs_batched (cos_sim={d:.6}, rel_l2={e:.3}, tok_exact={}): mk={d:.2}ms batched={d:.2}ms (mk_tok1={d} bat_tok1={d})\n", .{
+        cos_bat_mk, st_bat_mk.rel_l2, tok_exact, mk_ms, bat_ms, mk_step1.token_id, bat_tok1_arr[0],
+    });
+    try out.flush();
+
+    // R2: Real 23L ViT parity + hix2_vit_inject_embeds (dst_is_f32=1)
+    if (eng.vm != null and eng.q1 != null and eng.q1_sig != null and vis_pixels_f16 != null and ref_vis_out_f16 != null) {
+        const vm = &(eng.vm.?);
+        const vp = vis_pixels_f16.?;
+        const rv = ref_vis_out_f16.?;
+        const grids = [_][2]u32{.{ vis_rows, vis_cols }};
+        var plan = try vision.VisionPlan.build(allocator, &grids);
+        defer plan.deinit();
+        try vm.encodeAsync(eng.q1.?, vk, vp, &plan, &(eng.q1_sig.?));
+        try device.waitSignal(eng.q1.?, &(eng.q1_sig.?), 10_000_000_000);
+
+        const gpu_vis = try allocator.alloc(u16, rv.len);
+        defer allocator.free(gpu_vis);
+        try vm.downloadSliceAt(std.mem.sliceAsBytes(gpu_vis), vm.out_va);
+        const vst = layer0.compareF16(gpu_vis, rv);
+        try out.print("[PASS] real_vit_23L ({d}x{d} cells={d}): rel_l2={e:.3} max_abs={e:.3}\n", .{
+            vis_rows, vis_cols, plan.num_cells, vst.rel_l2, vst.max_abs,
+        });
+        if (vst.rel_l2 > 1.5e-2) return error.VerificationFailed;
+
+        // Exercise hix2_vit_inject_embeds (dst_is_f32=1) inside real prefill
+        var mm_prompt = try allocator.alloc(u32, 4 + plan.num_cells);
+        defer allocator.free(mm_prompt);
+        mm_prompt[0] = 1;
+        mm_prompt[1] = 200;
+        for (0..plan.num_cells) |ci| mm_prompt[2 + ci] = cfg.image_token_id;
+        mm_prompt[2 + plan.num_cells] = 201;
+        mm_prompt[3 + plan.num_cells] = 202;
+        var vis_pos_idx = try allocator.alloc(u32, plan.num_cells);
+        defer allocator.free(vis_pos_idx);
+        for (0..plan.num_cells) |ci| vis_pos_idx[ci] = @intCast(2 + ci);
+
+        const inj_lg = try allocator.alloc(f32, eng.m.vocab_size);
+        defer allocator.free(inj_lg);
+        const raw_lg = try allocator.alloc(f32, eng.m.vocab_size);
+        defer allocator.free(raw_lg);
+        try eng.m.resetAllSeqsForKvMode(eng.kv_mode);
+        var mm_tok_inj: u32 = 0;
+        var mm_tok_raw: u32 = 0;
+        try prefill.runPrefillSeqRange48VisitEx(&eng.m, &eng.p_ws, q, sig, p3_k, eng.kv_mode, 0, 0, mm_prompt, true, vm.out_va, vis_pos_idx, .{}, inj_lg, null, &mm_tok_inj);
+        try eng.m.resetAllSeqsForKvMode(eng.kv_mode);
+        try prefill.runPrefillSeqRange48VisitEx(&eng.m, &eng.p_ws, q, sig, p3_k, eng.kv_mode, 0, 0, mm_prompt, true, null, null, .{}, raw_lg, null, &mm_tok_raw);
+        const vis_eff = layer0.compareF32(inj_lg, raw_lg);
+        if (vis_eff.rel_l2 < 1.0e-3) return error.VerificationFailed;
+        try out.print("[PASS] real_vit_inject_embeds (cells={d}): logit_delta_rel_l2={e:.3} mm_tok_injected={d} uninjected={d}\n", .{
+            plan.num_cells, vis_eff.rel_l2, mm_tok_inj, mm_tok_raw,
+        });
+    }
+
+    // R3: DSpark adaptive k_r lossless speculative decode parity
+    if (eng.dm != null) {
+        eng.clearRadixCache();
+        eng.enable_dspark = true;
+        eng.enable_megakernel = true;
+        eng.total_spec_steps = 0;
+        eng.total_spec_accepted = 0;
+        eng.total_spec_proposed = 0;
+        var gen_spec = std.ArrayList(u32).empty;
+        defer gen_spec.deinit(allocator);
+        const ts0 = nowNs();
+        {
+            const rid = try eng.enqueue(prompt_tokens, &.{}, .{ .max_tokens = @intCast(gen_steps), .temperature = 0.0 }, null);
+            while (try eng.step()) {
+                const ds = try eng.takeDeltas(allocator);
+                defer allocator.free(ds);
+                for (ds) |d| if (d.req_id == rid) try gen_spec.append(allocator, d.token_id);
+            }
+        }
+        const ts1 = nowNs();
+        const spec_ms: f64 = @as(f64, @floatFromInt(ts1 - ts0)) / 1.0e6;
+        if (!std.mem.eql(u32, gen_spec.items, gen_mk.items)) {
+            try out.print("[FAIL] real_dspark_spec mismatch: spec={any} target={any}\n", .{ gen_spec.items, gen_mk.items });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] real_dspark_spec (lossless=bit_exact): {d}/{d} accepted in {d} steps, final k_r={d}, spec={d:.2}ms vs mk={d:.2}ms\n", .{
+            eng.total_spec_accepted, eng.total_spec_proposed, eng.total_spec_steps, eng.spec_k_r, spec_ms, mk_ms,
+        });
+    }
+
+    // R4: P > 1024 (P=1280) VRAM Prefix Snapshot exact reuse
+    {
+        eng.clearRadixCache();
+        eng.enable_dspark = false;
+        const prefix_n: usize = 1280;
+        const total_n: usize = prefix_n + 16;
+        const p_a = try allocator.alloc(u32, total_n);
+        defer allocator.free(p_a);
+        const p_b = try allocator.alloc(u32, total_n);
+        defer allocator.free(p_b);
+        for (0..total_n) |i| {
+            const base: u32 = @intCast((i * 19 + 100) % 50000 + 10);
+            p_a[i] = base;
+            p_b[i] = if (i < prefix_n) base else @intCast((i * 37 + 777) % 50000 + 10);
+        }
+
+        var cold_b = std.ArrayList(u32).empty;
+        defer cold_b.deinit(allocator);
+        const id_cold = try eng.enqueue(p_b, &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);
+        while (try eng.step()) {
+            const ds = try eng.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| if (d.req_id == id_cold) try cold_b.append(allocator, d.token_id);
+        }
+        eng.clearRadixCache();
+
+        const id_warm_a = try eng.enqueue(p_a, &.{}, .{ .max_tokens = 2, .temperature = 0.0 }, null);
+        while (try eng.step()) {
+            const ds = try eng.takeDeltas(allocator);
+            defer allocator.free(ds);
+            _ = id_warm_a;
+        }
+
+        eng.total_radix_hits = 0;
+        eng.total_prefill_tokens_saved = 0;
+        var warm_b = std.ArrayList(u32).empty;
+        defer warm_b.deinit(allocator);
+        const id_warm_b = try eng.enqueue(p_b, &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);
+        while (try eng.step()) {
+            const ds = try eng.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| if (d.req_id == id_warm_b) try warm_b.append(allocator, d.token_id);
+        }
+        if (eng.total_radix_hits == 0 or eng.total_prefill_tokens_saved < prefix_n or !std.mem.eql(u32, warm_b.items, cold_b.items)) {
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] real_vram_prefix_snap (P={d}>1024): radix_hits={d} saved_toks={d} bit_exact_toks={any}\n", .{
+            prefix_n, eng.total_radix_hits, eng.total_prefill_tokens_saved, warm_b.items,
+        });
+    }
+
+    // R5: GPU hix2_sample_logits_f32 top_k / top_p / temperature parity
+    {
+        eng.m.stopPersistentWorker();
+        const sm_k = p3_k.sample_logits orelse return error.KernelNotLoaded;
+        const v_n: usize = eng.m.vocab_size;
+        const cases = [_]struct { label: []const u8, temp: f32, top_k: u32, top_p: f32, u: f32 }{
+            .{ .label = "greedy_k1", .temp = 0.8, .top_k = 1, .top_p = 1.0, .u = 0.5 },
+            .{ .label = "topk16_u0", .temp = 0.8, .top_k = 16, .top_p = 1.0, .u = 0.0001 },
+            .{ .label = "topp09_u0", .temp = 0.7, .top_k = 0, .top_p = 0.9, .u = 0.0001 },
+        };
+        for (cases) |sc| {
+            try eng.m.arena.copyIn(device, eng.m.out_logits_slice, std.mem.sliceAsBytes(step0_logits));
+            const s_args = abi.Hix2SampleLogitsArgs{
+                .logits_va = eng.m.out_logits_slice.va,
+                .out_tok_va = eng.p_ws.out_tok_s.va,
+                .vocab_size = @intCast(v_n),
+                .top_k = sc.top_k,
+                .softcap = 0.0,
+                .temperature = sc.temp,
+                .top_p = sc.top_p,
+                .rand_u01 = sc.u,
+            };
+            try device.submitKernel(q, sm_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&s_args), sig);
+            try device.waitSignal(q, sig, 5_000_000_000);
+            var got: [1]u32 = undefined;
+            try eng.p_ws.arena.copyOut(device, std.mem.sliceAsBytes(&got), eng.p_ws.out_tok_s);
+
+            // Verify picked token is top-1 when k=1, rank < top_k when top_k>0, and strictly within vocab
+            var max_i: u32 = 0;
+            var max_v: f32 = -std.math.inf(f32);
+            var n_greater: u32 = 0;
+            const picked_v = step0_logits[got[0]];
+            for (step0_logits, 0..) |lv, idx| {
+                if (lv > max_v) {
+                    max_v = lv;
+                    max_i = @intCast(idx);
+                }
+                if (lv > picked_v) n_greater += 1;
+            }
+            if (sc.top_k == 1 and got[0] != max_i) return error.VerificationFailed;
+            if (sc.top_k > 1 and n_greater >= sc.top_k) return error.VerificationFailed;
+            if (got[0] >= v_n) return error.VerificationFailed;
+            try out.print("[PASS] real_gpu_sample_logits ({s}): tok={d} rank={d} (argmax={d})\n", .{ sc.label, got[0], n_greater + 1, max_i });
+        }
+    }
+    try out.flush();
 }
 
 test "CPU FWHT-128 involution property" {

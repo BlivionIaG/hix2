@@ -194,9 +194,15 @@ Verified on `par1-cs25` (`175W` V620 power cap, `58/58` ISA audits `wave=32 scra
 - **Phase 3E — Zero-ROCm Vision Pipeline: VCN 3.0 Probe & Queue 1 23-Block ViT (`--vision`, `gpu=4`, `175W`):**
   - `9` Wave32 HIP kernels (`inkling2_vit.hip`, `78/78` total ISA audits `wave=32 scratch=0B`, zero `flat_load_`), zero-ROCm `/dev/dri/renderD132` DRM probe (`vcn_dec=3.0 rings=0x1 vcn_jpeg=3.0 rings=0x1`), pure-Zig PNG/BMP/PPM/base64 + 8×8 checkerboard alpha preprocessor.
   - CPU FP64 parity (2-img, 2-layer `Queue 1 -> Queue 0` barrier): `clip_bf16` **`rel_l2=6.290e-4`**, `exact` **`rel_l2=7.897e-4`**. Full **23-block Inkling-2-Mini ViT** (`16×16` cells = `1,025` ViT tokens) + O(1) `inject_embeds`: **`dev_p50=52.04 ms`**, **`e2e_p50=52.26 ms`**, `parity=exact`, `DMESG_CLEAN`.
-- **Phase 3D — `HazardTracker`, Block `RadixTree`, Continuous Batching & `io_uring` Server (`--bench-sched`, `--test-server`, `gpu=4`, `175W`):**
-  - Decode-first continuous-batching scheduler (`MAX_SEQS=8`) with `HazardTracker` VA barriers and 16-token `RadixTree` prefix cache + `SeqPrefixSnapshot`: 4× shared-prefix concurrent requests achieved **`24/24` exact parity** vs cold prefill (`radix_hits=4`, `saved_tok=1024`, `wall=647.76 ms`, `kv_leaks=0`).
-  - Pure-Zig `IoUring` HTTP/1.1 + OpenAI/Anthropic SSE server (`--test-server` / `--serve`): **`5/5` loopback E2E checks PASS** (`/health`, `/v1/models`, `/v1/completions`, multimodal base64 `/v1/chat/completions` SSE via Queue 1 ViT, Anthropic `/v1/messages` SSE), `kv_leaks=0`, `kfd_evicted_ms_delta=0 ms`, `DMESG_CLEAN`.
+- **Phase 3D — `HazardTracker`, Block `RadixTree`, Continuous Batching & `io_uring` Server (`--bench-sched`, `--test-server`, `gpu=4`/`gpu=6`):**
+  - Decode-first continuous-batching scheduler (`MAX_SEQS=8`) with `HazardTracker` VA barriers and 16-token `RadixTree` prefix cache + `SeqPrefixSnapshot`: 4× shared-prefix concurrent requests achieved **`24/24` exact parity** vs cold prefill (`radix_hits=4`, `saved_tok=1024`, `wall=589.03 ms` on `--gpu 6` / `647.76 ms` on `--gpu 4`, `kv_leaks=0`).
+  - Pure-Zig `IoUring` HTTP/1.1 + OpenAI/Anthropic SSE server (`--test-server` / `--serve`): **`5/5` loopback E2E checks PASS** (`/health`, `/v1/models`, `/v1/completions`, multimodal base64 `/v1/chat/completions` SSE via Queue 1 ViT, Anthropic `/v1/messages` SSE), `kv_leaks=0`, `kfd_evicted_ms_delta=0 ms`.
+- **Real Inkling-2-Mini HI2 v4.1 3.5bpw End-to-End Qualification (`--pack-model` + `--test-real-inkling2`, `par1-cs25 --gpu 4`, `35/35` host tests, `ldd` glibc-only):**
+  - `.hix2pack` streaming pack: **`1,009` entries, `24.25 GiB` payload** (`26,041,279,360` B, `flags=0x7`, `sha256_ok=true`), loaded on 1× V620 (`vocab=200058`, `experts=128`, `split_w13=true`, `hot_draft=32768`, `total_vram=26298 MiB`).
+  - Numerical & generation parity vs PyTorch `Inkling2LoopForConditionalGeneration`: `real_step0_logits` **`first_tok=19 (ref=19)`**, **`cos_sim=0.999357`**, `rel_l2=3.942e-2`; `real_gen_megakernel` 8 tokens in **`202.19 ms`** (`"4\n\nI’m trying to get"`); `real_c1_megakernel_vs_batched` **`cos_sim=0.999782`**, `rel_l2=2.107e-2` (`mk=202.19 ms` vs `batched=418.06 ms`).
+  - Vision 23L ViT (`real_vit_23L`, 2×2 cells=4): **`rel_l2=4.196e-4`**, `max_abs=1.953e-3`; `real_vit_inject_embeds`: `logit_delta_rel_l2=2.259e-1`.
+  - Lossless DSpark spec (`real_dspark_spec`): `lossless=bit_exact` (`2/12` accepted in 5 steps); VRAM prefix snapshot (`P=1280 > 1024`): `radix_hits=1`, `saved_toks=1280`, `bit_exact_toks={ 266, 68014, 1592, 149882 }`; GPU `hix2_sample_logits_f32` (`greedy_k1`, `topk16_u0`, `topp09_u0`): `tok=19 rank=1`; `zero_rocm_maps=true`, `kfd_evicted_ms_delta=0 ms`.
+  - Post-edit regression checks (`--bench-decode-l3` on `--gpu 2`: `128K c=8` `w8a16_fp16kv` `65.88 tok/s` `1.47×`, `w8a16_i8kv` `54.36 tok/s` `1.22×`; `--vision`, `--dspark`, `--bench-sched`, `--test-server` on `--gpu 6`; `--test-loader` on `publish-Inkling-2-Mini-HI2-3.5bpw` `shards=2 keys=1505 hi2_experts=48`, `tokenizer.json` `vocab=200058 merges=424413 roundtrip=exact`) all pass with `kfd_evicted_ms_delta=0 ms`.
 
 ## Build & Run
 
@@ -230,13 +236,22 @@ python3 tools/pr_receipt.py --mode check --gpu 3 --prefill-len 32768,131072
 ./zig-out/bin/hix2-smoke --test-loader --model-dir /home/chenco_adm/models/Hy4-flash-HI2-v4.1-3.5bpw \
   --tokenizer /home/chenco_adm/models/Hy4-flash-HI2-v4.1-3.5bpw/tokenizer.json
 
+# Streaming repack of Inkling-2-Mini HI2 v4.1 safetensors into 128 B-aligned .hix2pack + end-to-end real-weights qualification
+./zig-out/bin/hix2-smoke --pack-model /path/to/publish-Inkling-2-Mini-HI2-3.5bpw --pack-out /tmp/inkling2-mini-hi2v41.hix2pack
+./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --test-real-inkling2 \
+  --pack-file /tmp/inkling2-mini-hi2v41.hix2pack --ref-bin /tmp/inkling2_ref.bin \
+  --draft-vocab /home/chenco_adm/.cache/rdna/inkling2-mini-draft-vocab-32768.npy \
+  --tokenizer /path/to/publish-Inkling-2-Mini-HI2-3.5bpw/tokenizer.json
+
 # Phase 3E — Zero-ROCm VCN 3.0 DRM probe & async Queue 1 23-block ViT parity + inject_embeds
 ./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --vision
 
 # Phase 3D — Continuous-batching scheduler (RadixTree + Hazards), loopback E2E server check, or production SSE server
 ./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --bench-sched
 ./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --test-server --tokenizer /home/chenco_adm/models/Hy4-flash-HI2-v4.1-3.5bpw/tokenizer.json
-./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --serve --host 0.0.0.0 --port 8000 --tokenizer /home/chenco_adm/models/Hy4-flash-HI2-v4.1-3.5bpw/tokenizer.json
+./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --serve --pack-file /tmp/inkling2-mini-hi2v41.hix2pack \
+  --draft-vocab /home/chenco_adm/.cache/rdna/inkling2-mini-draft-vocab-32768.npy \
+  --tokenizer /path/to/publish-Inkling-2-Mini-HI2-3.5bpw/tokenizer.json --host 0.0.0.0 --port 8000
 
 # Phase 2 + Long-Context (128K) Parity, Deterministic Repeat & Decode Sweep
 ./zig-out/bin/hix2-smoke --backend kfd --gpu 3 --iters 10 --phase2 --contract

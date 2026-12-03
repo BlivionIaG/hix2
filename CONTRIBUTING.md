@@ -213,3 +213,18 @@ Measured with Infinity Cache L3 Split-KV FlashAttention active (`kTileThreads=12
 
 - **Continuous-Batching Scheduler (`--bench-sched`, `continuous_batch.zig`, `hazards.zig`, `radix_tree.zig`):** Decode-first chunked prefill (`max_seqs=8`) + block-granular (`16`-token) `RadixTree` prefix cache with `SeqPrefixSnapshot` SWA/conv restore over `KvConvPager`: 4× concurrent shared-prefix requests (`P=256->272`, `gen=6`) achieved **`24/24` exact greedy token parity** vs cold uncached prefill, `radix_hits=4`, `saved_tok=1024`, `wall=647.76 ms`, **`kv_leaks=0`**, `hazards_avoided=24`.
 - **`io_uring` HTTP/1.1 + SSE Server (`--test-server`, `--serve`, `io_uring_http.zig`, `openai_anthropic.zig`):** Direct Linux `IoUring` non-blocking reactor passing **`5/5` live loopback E2E checks** (`GET /health`, `GET /v1/models`, `POST /v1/completions`, multimodal base64 PPM `POST /v1/chat/completions` streaming SSE via Queue 1 ViT, `POST /v1/messages` Anthropic SSE streaming) with **`kv_leaks=0`**, `kfd_evicted_ms_delta=0 ms`, `DMESG_CLEAN`.
+
+#### 11. Real Inkling-2-Mini HI2 v4.1 3.5bpw End-to-End Qualification (`--pack-model`, `--test-real-inkling2`, `par1-cs25 --gpu 4`)
+
+- **Host Tests, Build & Zero-ROCm Linkage:** `zig build test --summary all` passes **`35/35` unit tests (`10/10` steps)**; `zig build -Doptimize=ReleaseFast` passes all kernel ISA audits (`wave=32`, `scratch=0B`); `ldd ./zig-out/bin/hix2-smoke` links only `linux-vdso.so.1`, `libc.so.6`, and `/lib64/ld-linux-x86-64.so.2`; runtime reports `zero_rocm_maps=true`, `kfd_evicted_ms_delta=0 ms`.
+- **Streaming `.hix2pack` & GPU Load (`--pack-model`):** `1,009` entries, `24.25 GiB` payload (`26,041,279,360` B, `flags=0x7`, `sha256_ok=true`) loaded onto 1× V620 (`vocab=200058`, `experts=128`, `split_w13=true`, `hot_draft=32768`, `total_vram=26298 MiB`).
+- **Real-Weights Numerical & Generation Gates (vs PyTorch `Inkling2LoopForConditionalGeneration`):**
+  - `real_step0_logits`: `first_tok=19 (ref=19)`, **`cos_sim=0.999357`**, `rel_l2=3.942e-2`.
+  - `real_gen_megakernel` (`c=1`, 8 tok): **`202.19 ms`** (`"4\n\nI’m trying to get"`).
+  - `real_c1_megakernel_vs_batched`: **`cos_sim=0.999782`**, `rel_l2=2.107e-2` (`mk=202.19 ms` vs `batched=418.06 ms`).
+  - `real_vit_23L` (2×2 cells=4): **`rel_l2=4.196e-4`**, `max_abs=1.953e-3`; `real_vit_inject_embeds`: `logit_delta_rel_l2=2.259e-1`.
+  - `real_dspark_spec`: `lossless=bit_exact` (`2/12` accepted in 5 steps); `real_vram_prefix_snap` (`P=1280 > 1024`): `radix_hits=1`, `saved_toks=1280`, `bit_exact_toks={ 266, 68014, 1592, 149882 }`.
+  - `real_gpu_sample_logits` (`greedy_k1`, `topk16_u0`, `topp09_u0`): `tok=19 rank=1 (argmax=19)`.
+- **Post-Edit Phase 3 Regressions:**
+  - `--gpu 2 --bench-decode-l3`: `128K c=8` `w8a16_fp16kv` **`65.88 tok/s` (`1.47×`)**, `w8a16_i8kv` **`54.36 tok/s` (`1.22×`)**, `kfd_evicted_ms_delta=0 ms`.
+  - `--gpu 6 --vision`, `--dspark`, `--bench-sched` (`24/24` exact parity, `wall=589.03 ms`, `kv_leaks=0`), `--test-server` (`5/5` E2E, `kv_leaks=0`), and `--test-loader` (`publish-Inkling-2-Mini-HI2-3.5bpw`: `shards=2 keys=1505 hi2_experts=48`; `tokenizer.json`: `vocab=200058 merges=424413 roundtrip=exact`): all pass with `kfd_evicted_ms_delta=0 ms`.

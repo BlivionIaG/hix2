@@ -7,6 +7,7 @@ const ArenaMod = @import("../mem/arena.zig");
 const PagerMod = @import("../mem/kv_conv_pager.zig");
 const cfg = @import("inkling2_config.zig").Inkling2Config;
 const layer0 = @import("inkling2_layer0.zig");
+const hix2pack = @import("../loader/hix2pack.zig");
 
 pub const SEED_BASE: u64 = 0x5048_3200_0000_0000;
 pub const VOCAB_SIZE: usize = 4096;
@@ -1048,8 +1049,25 @@ pub const MegaModel = struct {
     // Device state slices
     layers_va: u64,
     visits_va: u64,
+    visits_slice: ArenaMod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
     experts_w13_va: u64,
     experts_w2_va: u64,
+    embed_norm_w_va: u64 = 0,
+    is_real_weights: bool = false,
+    has_host_weights: bool = true,
+    has_split_w13: bool = false,
+    vocab_size: u32 = VOCAB_SIZE,
+    padded_vocab_size: u32 = VOCAB_SIZE,
+    expert_mod: u32 = EXPERT_MOD,
+    max_tiles_dec_w1: u32 = 38,
+    max_tiles_dec_w2: u32 = 20,
+    max_tiles_a8_w1: u32 = 6,
+    max_tiles_a8_w2: u32 = 4,
+    worker_q: ?hal.QueueHandle = null,
+    worker_sig: ?*hal.Signal = null,
+    worker_active: bool = false,
+    worker_next_seq: u64 = 1,
+    worker_bound_seq: usize = 0,
     state_slice: ArenaMod.VramSlice,
     barrier_ctr_slice: ArenaMod.VramSlice,
     barrier_gen_slice: ArenaMod.VramSlice,
@@ -1154,6 +1172,7 @@ pub const MegaModel = struct {
         const fnw_s = try self.arena.allocUpload(device, std.mem.sliceAsBytes(self.final_norm_w), 64);
         const lmh_s = try self.arena.allocUpload(device, std.mem.sliceAsBytes(self.lm_head_w), 64);
         self.embed_table_va = emb_s.va;
+        self.embed_norm_w_va = enw_s.va;
         self.final_ar_q_va = farq_s.va;
         self.final_norm_w_va = fnw_s.va;
         self.lm_head_w_va = lmh_s.va;
@@ -1349,6 +1368,7 @@ pub const MegaModel = struct {
                 .w_router_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(lw.w_router), 64)).va,
                 .router_bias_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(lw.router_bias), 64)).va,
                 .experts_w13_va = self.experts_w13_va,
+                .experts_w3_va = 0,
                 .experts_w2_va = self.experts_w2_va,
                 .expert_mod = EXPERT_MOD,
                 .is_sliding = if (is_sliding) 1 else 0,
@@ -1410,6 +1430,7 @@ pub const MegaModel = struct {
         const visits_s = try self.arena.allocUpload(device, std.mem.sliceAsBytes(&self.visit_descs), 64);
         self.layers_va = layers_s.va;
         self.visits_va = visits_s.va;
+        self.visits_slice = visits_s;
 
         self.barrier_ctr_slice = try self.arena.alloc(64, 64);
         self.barrier_gen_slice = try self.arena.alloc(64, 64);
@@ -1502,6 +1523,624 @@ pub const MegaModel = struct {
         return self;
     }
 
+    fn uploadStreamEntry(
+        self: *MegaModel,
+        stream: *hix2pack.Hix2PackStream,
+        name: []const u8,
+    ) !u64 {
+        const bytes = try stream.readEntryAlloc(self.allocator, name);
+        defer self.allocator.free(bytes);
+        return (try self.arena.allocUpload(self.device, bytes, 64)).va;
+    }
+
+    fn uploadStreamDenseSymI8F16(
+        self: *MegaModel,
+        stream: *hix2pack.Hix2PackStream,
+        name: []const u8,
+        rows: usize,
+        cols: usize,
+    ) !struct { fp16_va: u64, i8s: DenseSymI8Vas } {
+        const bytes = try stream.readEntryAlloc(self.allocator, name);
+        defer self.allocator.free(bytes);
+        const sl = std.mem.bytesAsSlice(u16, bytes);
+        if (sl.len != rows * cols) return error.ShapeMismatch;
+        const fp16_va = (try self.arena.allocUpload(self.device, bytes, 64)).va;
+        const i8s = try uploadDenseSymI8(self.allocator, &self.arena, self.device, sl, rows, cols);
+        return .{ .fp16_va = fp16_va, .i8s = i8s };
+    }
+
+    fn uploadStreamDenseSymI8F32(
+        self: *MegaModel,
+        stream: *hix2pack.Hix2PackStream,
+        name: []const u8,
+        rows: usize,
+        cols: usize,
+    ) !struct { f32_va: u64, i8s: DenseSymI8Vas } {
+        const bytes = try stream.readEntryAlloc(self.allocator, name);
+        defer self.allocator.free(bytes);
+        const sl = std.mem.bytesAsSlice(f32, bytes);
+        if (sl.len != rows * cols) return error.ShapeMismatch;
+        const f32_va = (try self.arena.allocUpload(self.device, bytes, 64)).va;
+        const i8s = try uploadDenseF32SymI8(self.allocator, &self.arena, self.device, sl, rows, cols);
+        return .{ .f32_va = f32_va, .i8s = i8s };
+    }
+
+    fn computePackLlmArenaBytes(
+        stream: *const hix2pack.Hix2PackStream,
+        kv_mode: PagerMod.KvCacheMode,
+        num_seqs: usize,
+        blocks_per_visit: usize,
+        max_seq_len: usize,
+        vocab_size: u32,
+    ) usize {
+        var static_bytes: usize = 0;
+        var dense_i8_bytes: usize = 0;
+        for (stream.entries) |e| {
+            if (std.mem.startsWith(u8, e.name, "vis.") or std.mem.startsWith(u8, e.name, "mtp.")) continue;
+            static_bytes += std.mem.alignForward(usize, @intCast(e.byte_len), 64) + 128;
+            if (std.mem.endsWith(u8, e.name, ".w_q") or
+                std.mem.endsWith(u8, e.name, ".w_k") or
+                std.mem.endsWith(u8, e.name, ".w_v") or
+                std.mem.endsWith(u8, e.name, ".w_gate") or
+                std.mem.endsWith(u8, e.name, ".w_rel") or
+                std.mem.endsWith(u8, e.name, ".w_sink") or
+                std.mem.endsWith(u8, e.name, ".w_o") or
+                std.mem.endsWith(u8, e.name, ".w_dyn_k") or
+                std.mem.endsWith(u8, e.name, ".w_dyn_v") or
+                std.mem.endsWith(u8, e.name, "_msg_wd") or
+                std.mem.endsWith(u8, e.name, "_msg_wf") or
+                std.mem.endsWith(u8, e.name, "_msg_wg"))
+            {
+                const rows: usize = if (e.ndim >= 2)
+                    (if (e.ndim == 3) @intCast(e.shape[0] * e.shape[1]) else @intCast(e.shape[0]))
+                else
+                    1;
+                const cols: usize = if (e.ndim >= 2) @intCast(e.shape[e.ndim - 1]) else 1;
+                dense_i8_bytes += std.mem.alignForward(usize, rows * cols, 64) + std.mem.alignForward(usize, rows * @sizeOf(f32), 64) + 128;
+            } else if (std.mem.endsWith(u8, e.name, ".w_router")) {
+                dense_i8_bytes += std.mem.alignForward(usize, @intCast(e.byte_len / 2), 64) + 64;
+            }
+        }
+        const pager_bytes = PagerMod.KvConvPager.requiredArenaBytes(kv_mode, num_seqs, blocks_per_visit, max_seq_len);
+        const expert_desc_bytes: usize = cfg.num_hidden_layers * 3 * cfg.n_routed_experts * @sizeOf(abi.Hix2Hi2ExpertDesc) + 64 * 1024;
+        const scratch_bytes: usize = @as(usize, vocab_size) * @sizeOf(f32) * 2 + 32 * 1024 * 1024;
+        return static_bytes + dense_i8_bytes + pager_bytes + expert_desc_bytes + scratch_bytes;
+    }
+
+    /// Streaming zero-copy VRAM loader from an aligned `.hix2pack` file produced by `--pack-model`.
+    /// Frees every host staging buffer immediately after `arena.allocUpload` to stay well inside host/VRAM limits.
+    pub fn initFromPack(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        kind: hal.MemKind,
+        pack_path: []const u8,
+        kv_mode: PagerMod.KvCacheMode,
+        num_seqs: usize,
+        blocks_per_visit: usize,
+        max_seq_len: usize,
+        verify_sha256: bool,
+    ) !MegaModel {
+        var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, true, verify_sha256);
+        defer stream.deinit();
+
+        const meta = stream.header.meta;
+        const H = cfg.hidden_size;
+        const nh = cfg.num_attention_heads;
+        const nkv = cfg.num_key_value_heads;
+        const D = cfg.head_dim;
+        const q_ch = nh * D;
+        const kv_ch = nkv * D;
+        const max_splits: u32 = 256;
+        const vocab_size: u32 = if (meta.vocab_size > 0) meta.vocab_size else cfg.vocab_size;
+        const emb_entry = stream.getEntry("embed_tokens.weight") orelse return error.MissingEntry;
+        const padded_vocab: u32 = @intCast(emb_entry.shape[0]);
+        const n_exp: usize = if (meta.n_experts > 0) meta.n_experts else cfg.n_routed_experts;
+        const has_split_w13: bool = (meta.flags & 4) != 0;
+
+        const arena_bytes = computePackLlmArenaBytes(&stream, kv_mode, num_seqs, blocks_per_visit, max_seq_len, vocab_size);
+        var arena = try ArenaMod.VramArena.init(device, 0, arena_bytes, kind);
+        errdefer arena.deinit(device);
+
+        var pager = try PagerMod.KvConvPager.init(allocator, device, &arena, kv_mode, num_seqs, blocks_per_visit, max_seq_len);
+        errdefer pager.deinit();
+
+        const pkt_buf = try device.allocMem(0, @sizeOf(abi.Hix2StepPacket), .host_pinned);
+        errdefer device.freeMem(pkt_buf);
+        @memset(pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
+
+        const out_logits_host_buf = try device.allocMem(0, @as(usize, vocab_size) * @sizeOf(f32), .host_pinned);
+        errdefer device.freeMem(out_logits_host_buf);
+        @memset(out_logits_host_buf.host_ptr.?[0 .. @as(usize, vocab_size) * @sizeOf(f32)], 0);
+
+        const taps_bf16_host_buf = try device.allocMem(0, NUM_TAPS * H * @sizeOf(u16), .host_pinned);
+        errdefer device.freeMem(taps_bf16_host_buf);
+        @memset(taps_bf16_host_buf.host_ptr.?[0 .. NUM_TAPS * H * @sizeOf(u16)], 0);
+
+        var self = MegaModel{
+            .allocator = allocator,
+            .device = device,
+            .arena = arena,
+            .pager = pager,
+            .pkt_buf = pkt_buf,
+            .out_logits_host_buf = out_logits_host_buf,
+            .taps_bf16_host_buf = taps_bf16_host_buf,
+            .embed_table = &.{},
+            .embed_norm_w = &.{},
+            .final_ar_q = &.{},
+            .final_norm_w = &.{},
+            .lm_head_w = &.{},
+            .experts = undefined,
+            .packed_experts = undefined,
+            .msg_queries = @splat(@as([]f32, &.{})),
+            .layers = undefined,
+            .layers_va = 0,
+            .visits_va = 0,
+            .visits_slice = .{ .va = 0, .offset = 0, .size = 0 },
+            .experts_w13_va = 0,
+            .experts_w2_va = 0,
+            .embed_norm_w_va = 0,
+            .is_real_weights = true,
+            .has_host_weights = false,
+            .has_split_w13 = has_split_w13,
+            .vocab_size = vocab_size,
+            .padded_vocab_size = padded_vocab,
+            .expert_mod = @intCast(n_exp),
+            .max_tiles_dec_w1 = 1,
+            .max_tiles_dec_w2 = 1,
+            .max_tiles_a8_w1 = 1,
+            .max_tiles_a8_w2 = 1,
+            .state_slice = undefined,
+            .barrier_ctr_slice = undefined,
+            .barrier_gen_slice = undefined,
+            .out_logits_slice = undefined,
+            .taps_bf16_slice = undefined,
+            .layer_vas = undefined,
+            .embed_table_va = 0,
+            .final_ar_q_va = 0,
+            .final_norm_w_va = 0,
+            .lm_head_w_va = 0,
+            .msg_query_vas = undefined,
+            .state_struct = undefined,
+            .visit_descs = undefined,
+            .layer_descs = undefined,
+        };
+
+        self.embed_table_va = try self.uploadStreamEntry(&stream, "embed_tokens.weight");
+        self.embed_norm_w_va = try self.uploadStreamEntry(&stream, "embed_norm.weight");
+        self.final_norm_w_va = try self.uploadStreamEntry(&stream, "norm.weight");
+        self.final_ar_q_va = try self.uploadStreamEntry(&stream, "final_ar_q");
+        self.lm_head_w_va = try self.uploadStreamEntry(&stream, "lm_head.weight");
+
+        {
+            const mq_bytes = try stream.readEntryAlloc(allocator, "msg_queries");
+            defer allocator.free(mq_bytes);
+            const per_mq = 4 * H * @sizeOf(f32);
+            if (mq_bytes.len != (cfg.loop_end - cfg.loop_start) * per_mq) return error.ShapeMismatch;
+            for (0..(cfg.loop_end - cfg.loop_start)) |i| {
+                self.msg_query_vas[i] = (try self.arena.allocUpload(device, mq_bytes[i * per_mq ..][0..per_mq], 64)).va;
+            }
+        }
+
+        const desc_buf = try allocator.alloc(abi.Hix2Hi2ExpertDesc, n_exp);
+        defer allocator.free(desc_buf);
+        var kbuf: [128]u8 = undefined;
+
+        for (0..cfg.num_hidden_layers) |l| {
+            const is_sliding = cfg.isSlidingLayer(@intCast(l));
+            const is_boundary = cfg.isBlockBoundary(@intCast(l));
+            const is_loop = cfg.isLoopLayer(@intCast(l));
+            const g_ar: usize = if (is_sliding) 1 else 3;
+
+            const attn_ar_q_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.attn_ar_q", .{l}));
+            const mlp_ar_q_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_ar_q", .{l}));
+            const attn_norm_w_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.attn_norm_w", .{l}));
+            const post_attn_norm_w_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.post_attn_norm_w", .{l}));
+
+            var qkv_wd_va: u64 = 0;
+            var qkv_wf_va: u64 = 0;
+            var qkv_wg_va: u64 = 0;
+            var mlp_wd_va: u64 = 0;
+            var mlp_wf_va: u64 = 0;
+            var mlp_wg_va: u64 = 0;
+            var qkv_wd_i8: DenseSymI8Vas = .{ .w_va = 0, .scale_va = 0 };
+            var qkv_wf_i8: DenseSymI8Vas = .{ .w_va = 0, .scale_va = 0 };
+            var qkv_wg_i8: DenseSymI8Vas = .{ .w_va = 0, .scale_va = 0 };
+            var mlp_wd_i8: DenseSymI8Vas = .{ .w_va = 0, .scale_va = 0 };
+            var mlp_wf_i8: DenseSymI8Vas = .{ .w_va = 0, .scale_va = 0 };
+            var mlp_wg_i8: DenseSymI8Vas = .{ .w_va = 0, .scale_va = 0 };
+            if (is_loop) {
+                const r1 = try self.uploadStreamDenseSymI8F16(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wd", .{l}), 3 * cfg.loop_gate_rank, 2 * H);
+                qkv_wd_va = r1.fp16_va;
+                qkv_wd_i8 = r1.i8s;
+                const r2 = try self.uploadStreamDenseSymI8F32(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wf", .{l}), 3 * H, cfg.loop_gate_rank);
+                qkv_wf_va = r2.f32_va;
+                qkv_wf_i8 = r2.i8s;
+                const r3 = try self.uploadStreamDenseSymI8F32(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wg", .{l}), 3 * H, cfg.loop_gate_rank);
+                qkv_wg_va = r3.f32_va;
+                qkv_wg_i8 = r3.i8s;
+                const r4 = try self.uploadStreamDenseSymI8F16(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wd", .{l}), cfg.loop_gate_rank, 2 * H);
+                mlp_wd_va = r4.fp16_va;
+                mlp_wd_i8 = r4.i8s;
+                const r5 = try self.uploadStreamDenseSymI8F32(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wf", .{l}), H, cfg.loop_gate_rank);
+                mlp_wf_va = r5.f32_va;
+                mlp_wf_i8 = r5.i8s;
+                const r6 = try self.uploadStreamDenseSymI8F32(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wg", .{l}), H, cfg.loop_gate_rank);
+                mlp_wg_va = r6.f32_va;
+                mlp_wg_i8 = r6.i8s;
+            }
+            _ = g_ar;
+
+            const q_up = try self.uploadStreamDenseSymI8F16(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_q", .{l}), q_ch, H);
+            const k_up = try self.uploadStreamDenseSymI8F16(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_k", .{l}), kv_ch, H);
+            const v_up = try self.uploadStreamDenseSymI8F16(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_v", .{l}), kv_ch, H);
+            const gate_up = try self.uploadStreamDenseSymI8F16(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_gate", .{l}), q_ch, H);
+            const rel_up = try self.uploadStreamDenseSymI8F16(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_rel", .{l}), nh * cfg.d_rel, H);
+            const sink_up = try self.uploadStreamDenseSymI8F16(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_sink", .{l}), nh, H);
+            const o_up = try self.uploadStreamDenseSymI8F16(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_o", .{l}), H, q_ch);
+
+            var dk_va: u64 = 0;
+            var dv_va: u64 = 0;
+            var dk_i8: DenseSymI8Vas = .{ .w_va = 0, .scale_va = 0 };
+            var dv_i8: DenseSymI8Vas = .{ .w_va = 0, .scale_va = 0 };
+            if (!is_sliding) {
+                const dk_up = try self.uploadStreamDenseSymI8F16(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_dyn_k", .{l}), nkv * 4, H);
+                dk_va = dk_up.fp16_va;
+                dk_i8 = dk_up.i8s;
+                const dv_up = try self.uploadStreamDenseSymI8F16(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_dyn_v", .{l}), nkv * 4, H);
+                dv_va = dv_up.fp16_va;
+                dv_i8 = dv_up.i8s;
+            }
+
+            const q_scale_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.q_scale", .{l}));
+            const rel_scale_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.rel_scale", .{l}));
+            const rel_proj_t_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.rel_proj_t", .{l}));
+            const k_conv_w_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.k_conv_w", .{l}));
+            const v_conv_w_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.v_conv_w", .{l}));
+            const post_attn_conv_w_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.post_attn_conv_w", .{l}));
+            const post_mlp_conv_w_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.post_mlp_conv_w", .{l}));
+
+            const w_router_bytes = try stream.readEntryAlloc(allocator, try std.fmt.bufPrint(&kbuf, "L{d}.w_router", .{l}));
+            defer allocator.free(w_router_bytes);
+            const w_router_f32 = std.mem.bytesAsSlice(f32, w_router_bytes);
+            if (w_router_f32.len != n_exp * H) return error.ShapeMismatch;
+            const w_router_va = (try self.arena.allocUpload(device, w_router_bytes, 64)).va;
+            const w_router_f16 = try allocator.alloc(u16, n_exp * H);
+            defer allocator.free(w_router_f16);
+            for (w_router_f32, 0..) |rv, ri| {
+                w_router_f16[ri] = @bitCast(@as(f16, @floatCast(rv)));
+            }
+            const w_router_f16_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(w_router_f16), 64)).va;
+            const router_bias_va = try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.router_bias", .{l}));
+
+            var w1_descs_va: u64 = 0;
+            var w3_descs_va: u64 = 0;
+            var w2_descs_va: u64 = 0;
+            {
+                const b1 = try stream.readEntryAlloc(allocator, try std.fmt.bufPrint(&kbuf, "L{d}.w1.hi2blob", .{l}));
+                defer allocator.free(b1);
+                const sl1 = try self.arena.allocUpload(device, b1, 64);
+                try hix2pack.fillExpertDescsFromBlob(b1, sl1.va, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
+                w1_descs_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(desc_buf), 64)).va;
+            }
+            {
+                const b3 = try stream.readEntryAlloc(allocator, try std.fmt.bufPrint(&kbuf, "L{d}.w3.hi2blob", .{l}));
+                defer allocator.free(b3);
+                const sl3 = try self.arena.allocUpload(device, b3, 64);
+                try hix2pack.fillExpertDescsFromBlob(b3, sl3.va, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
+                w3_descs_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(desc_buf), 64)).va;
+            }
+            {
+                const b2 = try stream.readEntryAlloc(allocator, try std.fmt.bufPrint(&kbuf, "L{d}.w2.hi2blob", .{l}));
+                defer allocator.free(b2);
+                const sl2 = try self.arena.allocUpload(device, b2, 64);
+                try hix2pack.fillExpertDescsFromBlob(b2, sl2.va, desc_buf, &self.max_tiles_dec_w2, &self.max_tiles_a8_w2);
+                w2_descs_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(desc_buf), 64)).va;
+            }
+            if (l == 0) {
+                self.experts_w13_va = w1_descs_va;
+                self.experts_w2_va = w2_descs_va;
+            }
+
+            self.layer_vas[l] = .{
+                .attn_ar_q_va = attn_ar_q_va,
+                .mlp_ar_q_va = mlp_ar_q_va,
+                .qkv_msg_wd_va = qkv_wd_va,
+                .qkv_msg_wf_va = qkv_wf_va,
+                .qkv_msg_wg_va = qkv_wg_va,
+                .mlp_msg_wd_va = mlp_wd_va,
+                .mlp_msg_wf_va = mlp_wf_va,
+                .mlp_msg_wg_va = mlp_wg_va,
+                .attn_norm_w_va = attn_norm_w_va,
+                .post_attn_norm_w_va = post_attn_norm_w_va,
+                .w_q_va = q_up.fp16_va,
+                .w_k_va = k_up.fp16_va,
+                .w_v_va = v_up.fp16_va,
+                .w_gate_va = gate_up.fp16_va,
+                .w_rel_va = rel_up.fp16_va,
+                .w_sink_va = sink_up.fp16_va,
+                .w_o_va = o_up.fp16_va,
+                .w_dyn_k_va = dk_va,
+                .w_dyn_v_va = dv_va,
+                .q_scale_va = q_scale_va,
+                .rel_scale_va = rel_scale_va,
+                .rel_proj_t_va = rel_proj_t_va,
+                .k_conv_w_va = k_conv_w_va,
+                .v_conv_w_va = v_conv_w_va,
+                .post_attn_conv_w_va = post_attn_conv_w_va,
+                .post_mlp_conv_w_va = post_mlp_conv_w_va,
+                .w_router_va = w_router_va,
+                .router_bias_va = router_bias_va,
+            };
+
+            self.layer_descs[l] = .{
+                .attn_ar_q_va = attn_ar_q_va,
+                .mlp_ar_q_va = mlp_ar_q_va,
+                .qkv_msg_wd_va = qkv_wd_va,
+                .qkv_msg_wf_va = qkv_wf_va,
+                .qkv_msg_wg_va = qkv_wg_va,
+                .mlp_msg_wd_va = mlp_wd_va,
+                .mlp_msg_wf_va = mlp_wf_va,
+                .mlp_msg_wg_va = mlp_wg_va,
+                .attn_norm_w_va = attn_norm_w_va,
+                .post_attn_norm_w_va = post_attn_norm_w_va,
+                .w_q_va = q_up.fp16_va,
+                .w_k_va = k_up.fp16_va,
+                .w_v_va = v_up.fp16_va,
+                .w_gate_va = gate_up.fp16_va,
+                .w_rel_va = rel_up.fp16_va,
+                .w_sink_va = sink_up.fp16_va,
+                .w_o_va = o_up.fp16_va,
+                .w_dyn_k_va = dk_va,
+                .w_dyn_v_va = dv_va,
+                .q_scale_va = q_scale_va,
+                .rel_scale_va = rel_scale_va,
+                .rel_proj_t_va = rel_proj_t_va,
+                .k_conv_w_va = k_conv_w_va,
+                .v_conv_w_va = v_conv_w_va,
+                .post_attn_conv_w_va = post_attn_conv_w_va,
+                .post_mlp_conv_w_va = post_mlp_conv_w_va,
+                .w_router_va = w_router_va,
+                .router_bias_va = router_bias_va,
+                .experts_w13_va = w1_descs_va,
+                .experts_w3_va = w3_descs_va,
+                .experts_w2_va = w2_descs_va,
+                .expert_mod = @intCast(n_exp),
+                .is_sliding = if (is_sliding) 1 else 0,
+                .is_boundary = if (is_boundary) 1 else 0,
+                .is_loop = if (is_loop) 1 else 0,
+                .w_q_i8_va = q_up.i8s.w_va,
+                .w_q_scale_va = q_up.i8s.scale_va,
+                .w_k_i8_va = k_up.i8s.w_va,
+                .w_k_scale_va = k_up.i8s.scale_va,
+                .w_v_i8_va = v_up.i8s.w_va,
+                .w_v_scale_va = v_up.i8s.scale_va,
+                .w_gate_i8_va = gate_up.i8s.w_va,
+                .w_gate_scale_va = gate_up.i8s.scale_va,
+                .w_rel_i8_va = rel_up.i8s.w_va,
+                .w_rel_scale_va = rel_up.i8s.scale_va,
+                .w_sink_i8_va = sink_up.i8s.w_va,
+                .w_sink_scale_va = sink_up.i8s.scale_va,
+                .w_dyn_k_i8_va = dk_i8.w_va,
+                .w_dyn_k_scale_va = dk_i8.scale_va,
+                .w_dyn_v_i8_va = dv_i8.w_va,
+                .w_dyn_v_scale_va = dv_i8.scale_va,
+                .w_o_i8_va = o_up.i8s.w_va,
+                .w_o_scale_va = o_up.i8s.scale_va,
+                .w_router_f16_va = w_router_f16_va,
+                .qkv_msg_wd_i8_va = qkv_wd_i8.w_va,
+                .qkv_msg_wd_scale_va = qkv_wd_i8.scale_va,
+                .qkv_msg_wf_i8_va = qkv_wf_i8.w_va,
+                .qkv_msg_wf_scale_va = qkv_wf_i8.scale_va,
+                .qkv_msg_wg_i8_va = qkv_wg_i8.w_va,
+                .qkv_msg_wg_scale_va = qkv_wg_i8.scale_va,
+                .mlp_msg_wd_i8_va = mlp_wd_i8.w_va,
+                .mlp_msg_wd_scale_va = mlp_wd_i8.scale_va,
+                .mlp_msg_wf_i8_va = mlp_wf_i8.w_va,
+                .mlp_msg_wf_scale_va = mlp_wf_i8.scale_va,
+                .mlp_msg_wg_i8_va = mlp_wg_i8.w_va,
+                .mlp_msg_wg_scale_va = mlp_wg_i8.scale_va,
+            };
+        }
+
+        for (PagerMod.VISIT_TABLE, 0..) |ve, v| {
+            self.visit_descs[v] = .{
+                .kv_pool_va = self.pager.kv_pool_slices[v].va,
+                .block_table_va = self.pager.block_table_slices[v].va,
+                .k_state_va = self.pager.k_state_slices[v].va,
+                .v_state_va = self.pager.v_state_slices[v].va,
+                .attn_state_va = self.pager.attn_state_slices[v].va,
+                .mlp_state_va = self.pager.mlp_state_slices[v].va,
+                .msg_query_va = if (ve.has_msgs) self.msg_query_vas[ve.layer_idx - cfg.loop_start] else 0,
+                .layer_idx = ve.layer_idx,
+                .pass_idx = ve.pass_idx,
+                .has_msgs = if (ve.has_msgs) 1 else 0,
+                .tap_slot = ve.tap_slot,
+                .window = ve.window,
+                .pad = 0,
+            };
+        }
+
+        const layers_s = try self.arena.allocUpload(device, std.mem.sliceAsBytes(&self.layer_descs), 64);
+        const visits_s = try self.arena.allocUpload(device, std.mem.sliceAsBytes(&self.visit_descs), 64);
+        self.layers_va = layers_s.va;
+        self.visits_va = visits_s.va;
+        self.visits_slice = visits_s;
+
+        self.barrier_ctr_slice = try self.arena.alloc(64, 64);
+        self.barrier_gen_slice = try self.arena.alloc(64, 64);
+        try self.arena.zeroSlice(allocator, device, self.barrier_ctr_slice);
+        try self.arena.zeroSlice(allocator, device, self.barrier_gen_slice);
+
+        self.out_logits_slice = try self.arena.alloc(@as(usize, vocab_size) * @sizeOf(f32), 64);
+        self.taps_bf16_slice = try self.arena.alloc(NUM_TAPS * H * @sizeOf(u16), 64);
+
+        self.state_struct = .{
+            .step_pkt_va = self.pkt_buf.va,
+            .layers_va = self.layers_va,
+            .visits_va = self.visits_va,
+            .embed_table_va = self.embed_table_va,
+            .embed_norm_w_va = self.embed_norm_w_va,
+            .final_ar_q_va = self.final_ar_q_va,
+            .final_norm_w_va = self.final_norm_w_va,
+            .lm_head_w_va = self.lm_head_w_va,
+            .barrier_ctr_va = self.barrier_ctr_slice.va,
+            .barrier_gen_va = self.barrier_gen_slice.va,
+            .hidden_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
+            .pre_hidden_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
+            .prev_hidden_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
+            .residual_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
+            .block_states_va = (try self.arena.alloc(16 * H * @sizeOf(f32), 64)).va,
+            .prev_blocks_va = (try self.arena.alloc(16 * H * @sizeOf(f32), 64)).va,
+            .messages_va = (try self.arena.alloc(4 * H * @sizeOf(f32), 64)).va,
+            .ar_qkv_va = (try self.arena.alloc(4 * H * @sizeOf(f32), 64)).va,
+            .msg_glow_va = (try self.arena.alloc(3 * cfg.loop_gate_rank * @sizeOf(f32), 64)).va,
+            .gated_va = (try self.arena.alloc(3 * 2 * H * @sizeOf(f32), 64)).va,
+            .hq_va = (try self.arena.alloc(3 * H * @sizeOf(u16), 64)).va,
+            .hk_va = (try self.arena.alloc(H * @sizeOf(u16), 64)).va,
+            .hv_va = (try self.arena.alloc(H * @sizeOf(u16), 64)).va,
+            .q_raw_va = (try self.arena.alloc(q_ch * @sizeOf(u16), 64)).va,
+            .k_raw_va = (try self.arena.alloc(kv_ch * @sizeOf(u16), 64)).va,
+            .v_raw_va = (try self.arena.alloc(kv_ch * @sizeOf(u16), 64)).va,
+            .gate_raw_va = (try self.arena.alloc(q_ch * @sizeOf(u16), 64)).va,
+            .rel_raw_va = (try self.arena.alloc(nh * cfg.d_rel * @sizeOf(u16), 64)).va,
+            .sinks_va = (try self.arena.alloc(nh * @sizeOf(f32), 64)).va,
+            .dyn_k_va = (try self.arena.alloc(nkv * 4 * @sizeOf(f32), 64)).va,
+            .dyn_v_va = (try self.arena.alloc(nkv * 4 * @sizeOf(f32), 64)).va,
+            .split_m_va = (try self.arena.alloc(nh * max_splits * @sizeOf(f32), 64)).va,
+            .split_l_va = (try self.arena.alloc(nh * max_splits * @sizeOf(f32), 64)).va,
+            .split_o_va = (try self.arena.alloc(nh * max_splits * D * @sizeOf(f32), 64)).va,
+            .attn_out_va = (try self.arena.alloc(q_ch * @sizeOf(u16), 64)).va,
+            .o_out_va = (try self.arena.alloc(H * @sizeOf(u16), 64)).va,
+            .post_attn_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
+            .ln2_va = (try self.arena.alloc(H * @sizeOf(u16), 64)).va,
+            .router_ids_va = (try self.arena.alloc(cfg.num_experts_per_tok * @sizeOf(u32), 64)).va,
+            .router_wts_va = (try self.arena.alloc(cfg.num_experts_per_tok * @sizeOf(f32), 64)).va,
+            .x_rot_va = (try self.arena.alloc(cfg.num_experts_per_tok * H * @sizeOf(u16), 64)).va,
+            .gu_va = (try self.arena.alloc(cfg.num_experts_per_tok * 2 * cfg.intermediate_size * @sizeOf(u16), 64)).va,
+            .swi_va = (try self.arena.alloc(cfg.intermediate_size * @sizeOf(u16), 64)).va,
+            .expert_outs_va = (try self.arena.alloc(cfg.num_experts_per_tok * H * @sizeOf(u16), 64)).va,
+            .moe_acc_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
+            .post_mlp_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
+            .logits_va = (try self.arena.alloc(@as(usize, vocab_size) * @sizeOf(f32), 64)).va,
+            .argmax_val_va = (try self.arena.alloc(abi.HIX2_MEGA_CTAS * @sizeOf(f32), 64)).va,
+            .argmax_idx_va = (try self.arena.alloc(abi.HIX2_MEGA_CTAS * @sizeOf(u32), 64)).va,
+            .hidden_size = H,
+            .intermediate_size = cfg.intermediate_size,
+            .num_heads = nh,
+            .num_kv_heads = nkv,
+            .head_dim = D,
+            .d_rel = cfg.d_rel,
+            .rel_extent = cfg.rel_extent,
+            .gate_rank = cfg.loop_gate_rank,
+            .num_experts = @intCast(n_exp),
+            .top_k = cfg.num_experts_per_tok,
+            .loop_start = cfg.loop_start,
+            .loop_end = cfg.loop_end,
+            .loop_passes = cfg.loop_num_passes,
+            .num_layers = cfg.num_hidden_layers,
+            .block_size = PagerMod.BLOCK_SIZE,
+            .split_kv = PagerMod.SPLIT_KV,
+            .max_splits = max_splits,
+            .rms_eps = cfg.rms_norm_eps,
+            .qk_clip = cfg.qk_l2_clip_threshold,
+            .rel_clip = cfg.rel_l2_clip_threshold,
+            .log_alpha = cfg.log_scaling_alpha,
+            .log_n_floor = @floatFromInt(cfg.log_scaling_n_floor),
+            .route_scale = cfg.route_scale,
+            .gate_cap = cfg.mlp_gate_softcap,
+            .up_cap = cfg.mlp_up_softcap,
+            .pad = 0,
+        };
+        self.state_slice = try self.arena.allocUpload(device, std.mem.asBytes(&self.state_struct), 64);
+
+        return self;
+    }
+
+    pub fn bindPersistentSeq(self: *MegaModel, seq_idx: usize) !void {
+        if (self.worker_bound_seq == seq_idx) return;
+        for (0..PagerMod.NUM_VISITS) |v| {
+            self.visit_descs[v].block_table_va = self.pager.blockTableVaForSeq(v, seq_idx);
+            self.visit_descs[v].k_state_va = self.pager.kStateVaForSeq(v, seq_idx);
+            self.visit_descs[v].v_state_va = self.pager.vStateVaForSeq(v, seq_idx);
+            self.visit_descs[v].attn_state_va = self.pager.attnStateVaForSeq(v, seq_idx);
+            self.visit_descs[v].mlp_state_va = self.pager.mlpStateVaForSeq(v, seq_idx);
+        }
+        try self.arena.copyIn(self.device, self.visits_slice, std.mem.sliceAsBytes(&self.visit_descs));
+        self.worker_bound_seq = seq_idx;
+    }
+
+    pub fn startPersistentWorker(
+        self: *MegaModel,
+        q: hal.QueueHandle,
+        sig: *hal.Signal,
+        mega_k: hal.KernelDesc,
+    ) !void {
+        if (self.worker_active) return;
+        @memset(self.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
+        try self.arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice);
+        try self.arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice);
+        self.worker_q = q;
+        self.worker_sig = sig;
+        self.worker_next_seq = 1;
+        const launch_args = abi.Hix2MegaLaunchArgs{ .state_va = self.state_slice.va };
+        try self.device.submitKernel(q, mega_k, .{ abi.HIX2_MEGA_CTAS, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+        self.worker_active = true;
+    }
+
+    pub const PersistentDecodeOut = struct {
+        token_id: u32,
+        cycles: u64,
+    };
+
+    pub fn ringDecodeStep(
+        self: *MegaModel,
+        seq_idx: usize,
+        seq_pos: u32,
+        token_id: u32,
+        kv_mode: PagerMod.KvCacheMode,
+        dense_mode: u32,
+        capture_taps: bool,
+        softcap: f32,
+    ) !PersistentDecodeOut {
+        if (!self.worker_active) return error.WorkerNotStarted;
+        if (self.worker_bound_seq != seq_idx) {
+            try self.bindPersistentSeq(seq_idx);
+        }
+        const pkt: *volatile abi.Hix2StepPacket = @ptrCast(@alignCast(self.pkt_buf.host_ptr.?));
+        pkt.seq_pos = seq_pos;
+        pkt.token_id = token_id;
+        pkt.kv_mode = @intFromEnum(kv_mode);
+        pkt.dense_mode = dense_mode;
+        pkt.num_visits = abi.HIX2_NUM_VISITS;
+        pkt.vocab_size = self.vocab_size;
+        pkt.capture_taps = if (capture_taps) 1 else 0;
+        pkt.softcap = softcap;
+        pkt.out_logits_va = self.out_logits_host_buf.va;
+        pkt.taps_bf16_va = self.taps_bf16_host_buf.va;
+        @atomicStore(u32, @as(*u32, @ptrCast(@volatileCast(&pkt.cmd))), abi.HIX2_STEP_CMD_DECODE, .release);
+
+        const doorbell_id = self.worker_next_seq;
+        self.worker_next_seq += 1;
+        writeRingDoorbell(pkt, doorbell_id);
+        try pollRingComplete(pkt, doorbell_id, 10_000_000_000);
+        asm volatile ("lfence" ::: .{ .memory = true });
+        return .{
+            .token_id = pkt.out_token_id,
+            .cycles = pkt.step_cycles,
+        };
+    }
+
+    pub fn stopPersistentWorker(self: *MegaModel) void {
+        if (!self.worker_active) return;
+        const pkt: *volatile abi.Hix2StepPacket = @ptrCast(@alignCast(self.pkt_buf.host_ptr.?));
+        if (self.worker_q) |q| {
+            if (self.worker_sig) |sig| {
+                shutdownAndWaitMegakernel(self.device, q, sig, pkt, self.worker_next_seq);
+            }
+        }
+        self.worker_active = false;
+    }
+
     fn uploadPackedExpert(self: *MegaModel, rep: *const hi2.RepackedSlice) !abi.Hix2Hi2ExpertDesc {
         return .{
             .w_i3_va = if (rep.w_i3.len > 0) (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(rep.w_i3), 64)).va else 0,
@@ -1529,18 +2168,21 @@ pub const MegaModel = struct {
     }
 
     pub fn deinit(self: *MegaModel) void {
-        for (&self.layers) |*l| l.deinit();
-        for (self.msg_queries) |mq| self.allocator.free(mq);
-        for (&self.packed_experts) |*pe| {
-            pe.rep_w13.deinit();
-            pe.rep_w2.deinit();
+        self.stopPersistentWorker();
+        if (self.has_host_weights) {
+            for (&self.layers) |*l| l.deinit();
+            for (self.msg_queries) |mq| if (mq.len > 0) self.allocator.free(mq);
+            for (&self.packed_experts) |*pe| {
+                pe.rep_w13.deinit();
+                pe.rep_w2.deinit();
+            }
+            for (&self.experts) |*e| e.deinit();
         }
-        for (&self.experts) |*e| e.deinit();
-        self.allocator.free(self.lm_head_w);
-        self.allocator.free(self.final_norm_w);
-        self.allocator.free(self.final_ar_q);
-        self.allocator.free(self.embed_norm_w);
-        self.allocator.free(self.embed_table);
+        if (self.lm_head_w.len > 0) self.allocator.free(self.lm_head_w);
+        if (self.final_norm_w.len > 0) self.allocator.free(self.final_norm_w);
+        if (self.final_ar_q.len > 0) self.allocator.free(self.final_ar_q);
+        if (self.embed_norm_w.len > 0) self.allocator.free(self.embed_norm_w);
+        if (self.embed_table.len > 0) self.allocator.free(self.embed_table);
         self.device.freeMem(self.taps_bf16_host_buf);
         self.device.freeMem(self.out_logits_host_buf);
         self.device.freeMem(self.pkt_buf);

@@ -195,6 +195,7 @@ pub const RawHi2Tensor = struct {
     cb2: ?[4]u16 = null,
     cb3: ?[8]u16 = null,
     cb4: ?[16]u16 = null,
+    row_id_offset: u16 = 0,
 };
 
 pub const RepackedSlice = struct {
@@ -349,7 +350,7 @@ pub fn repackHi2Slice(allocator: std.mem.Allocator, raw: RawHi2Tensor) !Repacked
             3 => {
                 const pos = idx3;
                 idx3 += 1;
-                row_id[pos] = @intCast(orig_r);
+                row_id[pos] = raw.row_id_offset + @as(u16, @intCast(orig_r));
                 row_scale_sorted[pos] = raw.row_scale[orig_r];
                 row_scale_i8[pos] = @floatCast(rs_f64 * m3);
                 for (0..nw3) |wi| {
@@ -384,7 +385,7 @@ pub fn repackHi2Slice(allocator: std.mem.Allocator, raw: RawHi2Tensor) !Repacked
             },
             4 => {
                 const pos = @as(usize, c3) + idx4;
-                row_id[pos] = @intCast(orig_r);
+                row_id[pos] = raw.row_id_offset + @as(u16, @intCast(orig_r));
                 row_scale_sorted[pos] = raw.row_scale[orig_r];
                 row_scale_i8[pos] = @floatCast(rs_f64 * m4);
                 for (0..nw4) |wi| {
@@ -401,7 +402,7 @@ pub fn repackHi2Slice(allocator: std.mem.Allocator, raw: RawHi2Tensor) !Repacked
             },
             2 => {
                 const pos = @as(usize, c3 + c4) + idx2;
-                row_id[pos] = @intCast(orig_r);
+                row_id[pos] = raw.row_id_offset + @as(u16, @intCast(orig_r));
                 row_scale_sorted[pos] = raw.row_scale[orig_r];
                 row_scale_i8[pos] = @floatCast(rs_f64 * m2);
                 for (0..nw2) |wi| {

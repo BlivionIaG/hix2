@@ -513,3 +513,207 @@ void hix2_softcap_argmax_f32(Hix2SoftcapArgmaxArgs args) {
     }
     if (tid == 0u) *reinterpret_cast<uint32_t*>(args.out_tok_va) = s_idx[0];
 }
+
+// 10. Vectorized Device-to-Device Bulk Copy (16B uint4 + u32 tail): grid=((n_u32/4 + 255)/256), block=(256)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_copy_bytes_u32(Hix2CopyBytesU32Args args) {
+    const uint32_t tid_g = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    const uint32_t stride_g = static_cast<uint32_t>(gridDim.x) * 256u;
+    const uint32_t count = args.count_u32;
+    const uint32_t vec_cnt = count >> 2;
+    const uint4* src4 = reinterpret_cast<const uint4*>(args.src_va);
+    uint4* dst4 = reinterpret_cast<uint4*>(args.dst_va);
+    for (uint32_t i = tid_g; i < vec_cnt; i += stride_g) {
+        dst4[i] = src4[i];
+    }
+    const uint32_t tail_base = vec_cnt << 2;
+    const uint32_t* src1 = reinterpret_cast<const uint32_t*>(args.src_va);
+    uint32_t* dst1 = reinterpret_cast<uint32_t*>(args.dst_va);
+    for (uint32_t i = tail_base + tid_g; i < count; i += stride_g) {
+        dst1[i] = src1[i];
+    }
+}
+
+// 11. GPU Softcap + Temp + Top-K + Top-P + Seeded Categorical Sampler: grid=(1), block=(256)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
+    __shared__ float s_val[256];
+    __shared__ uint32_t s_cnt[256];
+    __shared__ uint32_t s_win_tid;
+    __shared__ float s_thr;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t n = args.vocab_size;
+    if (n == 0u) return;
+    const float sc = args.softcap;
+    float* logits = reinterpret_cast<float*>(args.logits_va);
+
+    // Pass 1: apply optional softcap + find global min, max, argmax
+    float bv = -1.0e30f;
+    float mv = 1.0e30f;
+    uint32_t bi = 0xFFFFFFFFu;
+    for (uint32_t i = tid; i < n; i += 256u) {
+        float v = logits[i];
+        if (isnan(v)) v = -1.0e30f;
+        if (sc > 0.0f) {
+            v = tanhf(v / sc) * sc;
+            logits[i] = v;
+        }
+        if (v < mv) mv = v;
+        if (v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    s_val[tid] = bv;
+    s_cnt[tid] = bi;
+    __syncthreads();
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            const float ov = s_val[tid + stride];
+            const uint32_t oi = s_cnt[tid + stride];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_cnt[tid])) {
+                s_val[tid] = ov;
+                s_cnt[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    const float g_max = s_val[0];
+    const uint32_t argmax_i = s_cnt[0];
+    if (args.temperature <= 0.0f || args.top_k == 1u) {
+        if (tid == 0u) *reinterpret_cast<uint32_t*>(args.out_tok_va) = argmax_i;
+        return;
+    }
+
+    s_val[tid] = mv;
+    __syncthreads();
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            if (s_val[tid + stride] < s_val[tid]) s_val[tid] = s_val[tid + stride];
+        }
+        __syncthreads();
+    }
+    const float g_min = s_val[0];
+
+    float l_thr = g_min - 1.0f;
+    if (args.top_k > 0u && args.top_k < n) {
+        float lo = g_min;
+        float hi = g_max;
+        for (int it = 0; it < 24; ++it) {
+            const float mid = 0.5f * (lo + hi);
+            uint32_t ge = 0u;
+            for (uint32_t i = tid; i < n; i += 256u) {
+                if (logits[i] >= mid) ++ge;
+            }
+            s_cnt[tid] = ge;
+            __syncthreads();
+            for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+                if (tid < stride) s_cnt[tid] += s_cnt[tid + stride];
+                __syncthreads();
+            }
+            if (s_cnt[0] >= args.top_k) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        l_thr = lo;
+    }
+
+    const float inv_t = 1.0f / args.temperature;
+    // Pass 2: sum exp over l_thr and refine threshold if top_p < 1.0
+    float sum_k = 0.0f;
+    for (uint32_t i = tid; i < n; i += 256u) {
+        const float v = logits[i];
+        if (v >= l_thr) {
+            sum_k += expf((v - g_max) * inv_t);
+        }
+    }
+    s_val[tid] = sum_k;
+    __syncthreads();
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) s_val[tid] += s_val[tid + stride];
+        __syncthreads();
+    }
+    const float tot_k = s_val[0];
+
+    if (args.top_p > 0.0f && args.top_p < 1.0f && tot_k > 0.0f) {
+        // Since exp((v - g_max) * inv_t) is monotone in v, binary-search logit cutoff >= l_thr
+        float lo = l_thr;
+        float hi = g_max;
+        const float target_sum = args.top_p * tot_k;
+        for (int it = 0; it < 24; ++it) {
+            const float mid = 0.5f * (lo + hi);
+            float partial = 0.0f;
+            for (uint32_t i = tid; i < n; i += 256u) {
+                const float v = logits[i];
+                if (v >= mid) partial += expf((v - g_max) * inv_t);
+            }
+            s_val[tid] = partial;
+            __syncthreads();
+            for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+                if (tid < stride) s_val[tid] += s_val[tid + stride];
+                __syncthreads();
+            }
+            if (s_val[0] >= target_sum) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        l_thr = lo;
+    }
+    if (tid == 0u) s_thr = l_thr;
+    __syncthreads();
+    const float final_thr = s_thr;
+
+    // Pass 3: thread prefix sums -> find single winning thread -> linear scan inside winning thread
+    float my_w = 0.0f;
+    for (uint32_t i = tid; i < n; i += 256u) {
+        const float v = logits[i];
+        if (v >= final_thr) my_w += expf((v - g_max) * inv_t);
+    }
+    s_val[tid] = my_w;
+    __syncthreads();
+    if (tid == 0u) {
+        float acc = 0.0f;
+        for (uint32_t t = 0u; t < 256u; ++t) {
+            acc += s_val[t];
+            s_val[t] = acc;
+        }
+        const float tot_f = acc;
+        const float u = (args.rand_u01 < 0.0f) ? 0.0f : ((args.rand_u01 >= 1.0f) ? 0.99999994f : args.rand_u01);
+        const float tgt = u * tot_f;
+        uint32_t wtid = 255u;
+        for (uint32_t t = 0u; t < 256u; ++t) {
+            if (s_val[t] >= tgt && (s_val[t] > (t == 0u ? 0.0f : s_val[t - 1u]))) {
+                wtid = t;
+                break;
+            }
+        }
+        s_win_tid = wtid;
+    }
+    __syncthreads();
+
+    if (tid == s_win_tid) {
+        const float tot_f = s_val[255];
+        if (!(tot_f > 0.0f)) {
+            *reinterpret_cast<uint32_t*>(args.out_tok_va) = argmax_i;
+            return;
+        }
+        const float u = (args.rand_u01 < 0.0f) ? 0.0f : ((args.rand_u01 >= 1.0f) ? 0.99999994f : args.rand_u01);
+        const float tgt = u * tot_f;
+        float cdf = (tid == 0u) ? 0.0f : s_val[tid - 1u];
+        uint32_t picked = argmax_i;
+        for (uint32_t i = tid; i < n; i += 256u) {
+            const float v = logits[i];
+            if (v >= final_thr) {
+                cdf += expf((v - g_max) * inv_t);
+                picked = i;
+                if (cdf >= tgt) break;
+            }
+        }
+        *reinterpret_cast<uint32_t*>(args.out_tok_va) = picked;
+    }
+}

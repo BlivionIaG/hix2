@@ -1,6 +1,7 @@
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../hal/hal.zig");
+const hix2pack = @import("../loader/hix2pack.zig");
 const ArenaMod = @import("../mem/arena.zig");
 const PagerMod = @import("../mem/kv_conv_pager.zig");
 const cfg = @import("inkling2_config.zig").Inkling2Config;
@@ -80,24 +81,34 @@ pub fn parseNpyInt32Bytes(allocator: std.mem.Allocator, raw: []const u8) ![]u32 
     const data_off = hdr_off + hdr_len;
     if (data_off > raw.len) return error.InvalidFormat;
     const hdr = raw[hdr_off..data_off];
-    if (std.mem.indexOf(u8, hdr, "'<i4'") == null and std.mem.indexOf(u8, hdr, "\"<i4\"") == null and
-        std.mem.indexOf(u8, hdr, "'i4'") == null and std.mem.indexOf(u8, hdr, "'<u4'") == null)
-    {
-        return error.UnsupportedDtype;
-    }
+    const is_i4 = std.mem.indexOf(u8, hdr, "'<i4'") != null or std.mem.indexOf(u8, hdr, "\"<i4\"") != null or
+        std.mem.indexOf(u8, hdr, "'i4'") != null or std.mem.indexOf(u8, hdr, "'<u4'") != null or
+        std.mem.indexOf(u8, hdr, "\"<u4\"") != null;
+    const is_i8 = std.mem.indexOf(u8, hdr, "'<i8'") != null or std.mem.indexOf(u8, hdr, "\"<i8\"") != null or
+        std.mem.indexOf(u8, hdr, "'i8'") != null or std.mem.indexOf(u8, hdr, "'<u8'") != null or
+        std.mem.indexOf(u8, hdr, "\"<u8\"") != null;
+    if (!is_i4 and !is_i8) return error.UnsupportedDtype;
+
     const shape_kw = std.mem.indexOf(u8, hdr, "'shape':") orelse std.mem.indexOf(u8, hdr, "\"shape\":") orelse return error.InvalidFormat;
     const paren_l = std.mem.indexOfScalarPos(u8, hdr, shape_kw, '(') orelse return error.InvalidFormat;
     const paren_r = std.mem.indexOfScalarPos(u8, hdr, paren_l, ')') orelse return error.InvalidFormat;
     const shape_inner = std.mem.trim(u8, hdr[paren_l + 1 .. paren_r], " ,");
     const n_elems = try std.fmt.parseInt(usize, shape_inner, 10);
-    if (data_off + n_elems * 4 > raw.len) return error.UnexpectedEof;
+    const elem_bytes: usize = if (is_i8) 8 else 4;
+    if (data_off + n_elems * elem_bytes > raw.len) return error.UnexpectedEof;
 
     const out = try allocator.alloc(u32, n_elems);
     errdefer allocator.free(out);
     for (0..n_elems) |i| {
-        const v = std.mem.readInt(i32, raw[data_off + i * 4 ..][0..4], .little);
-        if (v < 0) return error.InvalidTokenId;
-        out[i] = @intCast(v);
+        if (is_i8) {
+            const v = std.mem.readInt(i64, raw[data_off + i * 8 ..][0..8], .little);
+            if (v < 0 or v > std.math.maxInt(u32)) return error.InvalidTokenId;
+            out[i] = @intCast(v);
+        } else {
+            const v = std.mem.readInt(i32, raw[data_off + i * 4 ..][0..4], .little);
+            if (v < 0) return error.InvalidTokenId;
+            out[i] = @intCast(v);
+        }
     }
     return out;
 }
@@ -338,6 +349,7 @@ pub const DsparkModel = struct {
     embed_norm_w_host: []f32, // borrowed or owned
     lm_head_w_host: []u16, // borrowed or owned
     owns_shared_target: bool,
+    has_host_weights: bool = true,
     layers: [LAYERS]DraftLayerHost,
     block_tables: [LAYERS][]u32,
 
@@ -664,19 +676,315 @@ pub const DsparkModel = struct {
         return self;
     }
 
+    /// Loads real DSpark-3L weights from `.hix2pack` sharing `embed_table`, `embed_norm_w`, and `lm_head_w`
+    /// already resident in `MegaModel` VRAM. Folds only `draft_vocab_ids` (hot subset) if provided.
+    pub fn initFromPack(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        kind: hal.MemKind,
+        stream: *hix2pack.Hix2PackStream,
+        target_embed_va: u64,
+        target_embed_norm_va: u64,
+        target_lm_head_va: u64,
+        draft_vocab_ids: ?[]const u32,
+        max_reqs: usize,
+        max_seq_len: usize,
+    ) !DsparkModel {
+        const meta = stream.header.meta;
+        const vocab_rows: usize = if (meta.vocab_size > 0) meta.vocab_size else cfg.vocab_size;
+        const m_cfg = DsparkModelConfig{
+            .vocab_rows = @intCast(vocab_rows),
+            .max_seq_len = max_seq_len,
+            .max_reqs = max_reqs,
+        };
+        const H = m_cfg.hidden_size;
+        const inter = m_cfg.intermediate_size;
+        const nh = m_cfg.num_heads;
+        const nkv = m_cfg.num_kv_heads;
+        const D = m_cfg.head_dim;
+        const R = m_cfg.markov_rank;
+        const q_ch = nh * D;
+        const kv_ch = nkv * D;
+        const max_rows: usize = m_cfg.max_reqs * BLOCK;
+        const max_ctx_chunk: usize = 64;
+        const max_splits: usize = 128;
+        const active_vocab: usize = if (draft_vocab_ids) |ids| ids.len else vocab_rows;
+
+        var w_bytes: usize = 256 * 1024 + active_vocab * (R * 2 + 4 + 4) + D * @sizeOf(f64);
+        for (stream.entries) |e| {
+            if (std.mem.startsWith(u8, e.name, "mtp.")) {
+                w_bytes += std.mem.alignForward(usize, @intCast(e.byte_len), 64) + 128;
+            }
+        }
+        var kv_bytes: usize = 0;
+        for (0..LAYERS) |li| {
+            const win: u32 = if (li < 2) m_cfg.sliding_window else 0;
+            const max_span: usize = if (win > 0) (win + BLOCK + 32) else (m_cfg.max_seq_len + BLOCK + 32);
+            const max_l_blks: usize = (max_span + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+            const n_phys = m_cfg.max_reqs * max_l_blks;
+            kv_bytes += n_phys * nkv * 2 * KV_BLOCK_SIZE * D * 2 + m_cfg.max_reqs * max_l_blks * 4 + 4096;
+        }
+        const scratch_bytes: usize =
+            max_ctx_chunk * NUM_TAPS * H * 2 +
+            LAYERS * max_ctx_chunk * H * 2 +
+            max_ctx_chunk * (2 * kv_ch) * 2 +
+            max_rows * (q_ch + 2 * kv_ch + 2 * inter) * 2 +
+            max_rows * nh * max_splits * D * 4 +
+            m_cfg.max_reqs * (BLOCK - 1) * active_vocab * 4 +
+            8 * 1024 * 1024;
+
+        var arena = try ArenaMod.VramArena.init(device, 0, w_bytes + kv_bytes + scratch_bytes, kind);
+        errdefer arena.deinit(device);
+
+        const uploadMtp = struct {
+            fn go(al: std.mem.Allocator, dev: hal.DeviceHAL, ar: *ArenaMod.VramArena, strm: *hix2pack.Hix2PackStream, name: []const u8) !u64 {
+                const b = try strm.readEntryAlloc(al, name);
+                defer al.free(b);
+                return (try ar.allocUpload(dev, b, 64)).va;
+            }
+        }.go;
+
+        const inv_freq = try allocator.alloc(f64, D / 2);
+        errdefer allocator.free(inv_freq);
+        for (0..(D / 2)) |i| {
+            const exp_val = @as(f64, @floatFromInt(2 * i)) / @as(f64, @floatFromInt(D));
+            inv_freq[i] = 1.0 / std.math.pow(f64, m_cfg.rope_theta, exp_val);
+        }
+
+        // Fold lm_head[rows] @ hidden_out_{w,b} in FP32 and discard host staging arrays immediately.
+        var fold_w_va: u64 = 0;
+        var fold_b_va: u64 = 0;
+        var hot_ids_va: u64 = 0;
+        var hot_ids_s: ?ArenaMod.VramSlice = null;
+        var hot_fw_s: ?ArenaMod.VramSlice = null;
+        var hot_fb_s: ?ArenaMod.VramSlice = null;
+        var hot_vocab_len: u32 = 0;
+        {
+            const lm_bytes = try stream.readEntryAlloc(allocator, "lm_head.weight");
+            defer allocator.free(lm_bytes);
+            const lm_f16 = std.mem.bytesAsSlice(u16, lm_bytes);
+            const how_bytes = try stream.readEntryAlloc(allocator, "mtp.hidden_out_w");
+            defer allocator.free(how_bytes);
+            const how_f16 = std.mem.bytesAsSlice(u16, how_bytes);
+            const hob_bytes = try stream.readEntryAlloc(allocator, "mtp.hidden_out_b");
+            defer allocator.free(hob_bytes);
+            const hob_f32 = std.mem.bytesAsSlice(f32, hob_bytes);
+
+            const fw = try allocator.alloc(u16, active_vocab * R);
+            defer allocator.free(fw);
+            const fb = try allocator.alloc(f32, active_vocab);
+            defer allocator.free(fb);
+
+            const hob_f64 = try allocator.alloc(f64, H);
+            defer allocator.free(hob_f64);
+            const how_f64 = try allocator.alloc(f64, H * R);
+            defer allocator.free(how_f64);
+            for (0..H) |k_i| hob_f64[k_i] = @floatCast(hob_f32[k_i]);
+            for (0..(H * R)) |i| how_f64[i] = layer0.f16BitsToF64(how_f16[i]);
+
+            for (0..active_vocab) |row_idx| {
+                const v_row: usize = if (draft_vocab_ids) |ids| ids[row_idx] else row_idx;
+                if (v_row >= vocab_rows) return error.InvalidTokenId;
+                const lm_r = lm_f16[v_row * H ..][0..H];
+                var b_acc: f64 = 0.0;
+                for (0..H) |h_i| b_acc += layer0.f16BitsToF64(lm_r[h_i]) * hob_f64[h_i];
+                fb[row_idx] = @floatCast(b_acc);
+                for (0..R) |r_i| {
+                    var w_acc: f64 = 0.0;
+                    for (0..H) |h_i| {
+                        w_acc += layer0.f16BitsToF64(lm_r[h_i]) * how_f64[h_i * R + r_i];
+                    }
+                    fw[row_idx * R + r_i] = layer0.f64ToF16Bits(w_acc);
+                }
+            }
+
+            const fw_s = try arena.allocUpload(device, std.mem.sliceAsBytes(fw), 64);
+            const fb_s = try arena.allocUpload(device, std.mem.sliceAsBytes(fb), 64);
+            fold_w_va = fw_s.va;
+            fold_b_va = fb_s.va;
+            if (draft_vocab_ids) |ids| {
+                const ids_s = try arena.allocUpload(device, std.mem.sliceAsBytes(ids), 64);
+                hot_ids_s = ids_s;
+                hot_fw_s = fw_s;
+                hot_fb_s = fb_s;
+                hot_vocab_len = @intCast(ids.len);
+                hot_ids_va = ids_s.va;
+            }
+        }
+
+        var self = DsparkModel{
+            .allocator = allocator,
+            .device = device,
+            .cfg_m = m_cfg,
+            .arena = arena,
+            .fuse_weight = &.{},
+            .dflare_backbone_w = &.{},
+            .dflare_markov_w = &.{},
+            .mask_embed = &.{},
+            .norm_w = &.{},
+            .inv_freq = inv_freq,
+            .w1 = &.{},
+            .rnn_wt = &.{},
+            .rnn_wh = &.{},
+            .rnn_wf = &.{},
+            .rnn_bias = &.{},
+            .fold_w = &.{},
+            .fold_b = &.{},
+            .embed_table_host = &.{},
+            .embed_norm_w_host = &.{},
+            .lm_head_w_host = &.{},
+            .owns_shared_target = false,
+            .has_host_weights = false,
+            .layers = undefined,
+            .block_tables = undefined,
+            .fuse_weight_va = try uploadMtp(allocator, device, &arena, stream, "mtp.fuse_weight"),
+            .dflare_backbone_w_va = try uploadMtp(allocator, device, &arena, stream, "mtp.dflare_backbone_w"),
+            .dflare_markov_w_va = try uploadMtp(allocator, device, &arena, stream, "mtp.dflare_markov_w"),
+            .mask_embed_va = try uploadMtp(allocator, device, &arena, stream, "mtp.mask_embed"),
+            .norm_w_va = try uploadMtp(allocator, device, &arena, stream, "mtp.norm_w"),
+            .inv_freq_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(inv_freq), 64)).va,
+            .w1_va = try uploadMtp(allocator, device, &arena, stream, "mtp.w1"),
+            .rnn_wt_va = try uploadMtp(allocator, device, &arena, stream, "mtp.rnn_wt"),
+            .rnn_wh_va = try uploadMtp(allocator, device, &arena, stream, "mtp.rnn_wh"),
+            .rnn_wf_va = try uploadMtp(allocator, device, &arena, stream, "mtp.rnn_wf"),
+            .rnn_bias_va = try uploadMtp(allocator, device, &arena, stream, "mtp.rnn_bias"),
+            .fold_w_va = fold_w_va,
+            .fold_b_va = fold_b_va,
+            .embed_table_va = target_embed_va,
+            .embed_norm_w_va = target_embed_norm_va,
+            .lm_head_w_va = target_lm_head_va,
+            .layer_vas = undefined,
+            .hot_vocab_len = hot_vocab_len,
+            .hot_ids_va = hot_ids_va,
+            .hot_fold_w_va = if (hot_vocab_len > 0) fold_w_va else 0,
+            .hot_fold_b_va = if (hot_vocab_len > 0) fold_b_va else 0,
+            .hot_ids_s = hot_ids_s,
+            .hot_fold_w_s = hot_fw_s,
+            .hot_fold_b_s = hot_fb_s,
+            .layer_slices = undefined,
+            .ctx_taps_s = undefined,
+            .ctx_mix_s = undefined,
+            .ctx_kv_s = undefined,
+            .ctx_pos_s = undefined,
+            .ctx_slot_s = undefined,
+            .block_ids_s = undefined,
+            .block_pos_s = undefined,
+            .block_slots_s = undefined,
+            .seq_lens_s = undefined,
+            .resid_s = undefined,
+            .xn_s = undefined,
+            .qkv_s = undefined,
+            .q_s = undefined,
+            .attn_out_s = undefined,
+            .delta_s = undefined,
+            .gu_s = undefined,
+            .act_s = undefined,
+            .backbone_out_s = undefined,
+            .part_m_s = undefined,
+            .part_l_s = undefined,
+            .part_o_s = undefined,
+            .f_rnn_s = undefined,
+            .ctx_h_s = undefined,
+            .ctx_f_s = undefined,
+            .markov_state_s = undefined,
+            .latent_s = undefined,
+            .base_logits_s = undefined,
+            .step_logits_s = undefined,
+            .prev_tok_s = undefined,
+            .out_tok_s = undefined,
+        };
+        self.arena = arena;
+
+        var kbuf: [96]u8 = undefined;
+        var inited_bt: usize = 0;
+        errdefer {
+            for (0..inited_bt) |i| allocator.free(self.block_tables[i]);
+        }
+        for (0..LAYERS) |li| {
+            const win: u32 = if (li < 2) m_cfg.sliding_window else 0;
+            const max_span: usize = if (win > 0) (win + BLOCK + 32) else (m_cfg.max_seq_len + BLOCK + 32);
+            const max_l_blks: usize = (max_span + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+            const n_phys: usize = m_cfg.max_reqs * max_l_blks;
+            const blk_bytes: usize = @as(usize, nkv) * 2 * KV_BLOCK_SIZE * D * @sizeOf(u16);
+
+            self.block_tables[li] = try allocator.alloc(u32, m_cfg.max_reqs * max_l_blks);
+            inited_bt = li + 1;
+            for (0..m_cfg.max_reqs) |r| {
+                for (0..max_l_blks) |lb| {
+                    self.block_tables[li][r * max_l_blks + lb] = @intCast(r * max_l_blks + lb);
+                }
+            }
+            const kv_s = try self.arena.alloc(n_phys * blk_bytes, 128);
+            const bt_s = try self.arena.alloc(m_cfg.max_reqs * max_l_blks * @sizeOf(u32), 64);
+            try self.arena.copyIn(device, bt_s, std.mem.sliceAsBytes(self.block_tables[li]));
+            self.layer_slices[li] = .{ .kv = kv_s, .bt = bt_s };
+
+            self.layer_vas[li] = .{
+                .input_ln_w_va = try uploadMtp(allocator, device, &self.arena, stream, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.input_ln_w", .{li})),
+                .post_ln_w_va = try uploadMtp(allocator, device, &self.arena, stream, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.post_ln_w", .{li})),
+                .qkv_w_va = try uploadMtp(allocator, device, &self.arena, stream, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.qkv_w", .{li})),
+                .kvctx_w_va = try uploadMtp(allocator, device, &self.arena, stream, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.kvctx_w", .{li})),
+                .o_w_va = try uploadMtp(allocator, device, &self.arena, stream, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.o_w", .{li})),
+                .q_norm_w_va = try uploadMtp(allocator, device, &self.arena, stream, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.q_norm_w", .{li})),
+                .k_norm_w_va = try uploadMtp(allocator, device, &self.arena, stream, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.k_norm_w", .{li})),
+                .kctx_norm_w_va = try uploadMtp(allocator, device, &self.arena, stream, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.kctx_norm_w", .{li})),
+                .gate_up_w_va = try uploadMtp(allocator, device, &self.arena, stream, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.gate_up_w", .{li})),
+                .down_w_va = try uploadMtp(allocator, device, &self.arena, stream, try std.fmt.bufPrint(&kbuf, "mtp.L{d}.down_w", .{li})),
+                .kv_cache_va = kv_s.va,
+                .block_table_va = bt_s.va,
+                .max_l_blocks = @intCast(max_l_blks),
+                .window = win,
+            };
+        }
+
+        self.ctx_taps_s = try self.arena.alloc(max_ctx_chunk * NUM_TAPS * H * @sizeOf(u16), 64);
+        self.ctx_mix_s = try self.arena.alloc(LAYERS * max_ctx_chunk * H * @sizeOf(u16), 64);
+        self.ctx_kv_s = try self.arena.alloc(max_ctx_chunk * (2 * kv_ch) * @sizeOf(u16), 64);
+        self.ctx_pos_s = try self.arena.alloc(max_ctx_chunk * @sizeOf(u32), 64);
+        self.ctx_slot_s = try self.arena.alloc(max_ctx_chunk * @sizeOf(i32), 64);
+        self.block_ids_s = try self.arena.alloc(max_rows * @sizeOf(u32), 64);
+        self.block_pos_s = try self.arena.alloc(max_rows * @sizeOf(u32), 64);
+        self.block_slots_s = try self.arena.alloc(max_rows * @sizeOf(i32), 64);
+        self.seq_lens_s = try self.arena.alloc(m_cfg.max_reqs * @sizeOf(u32), 64);
+        self.resid_s = try self.arena.alloc(max_rows * H * @sizeOf(f32), 64);
+        self.xn_s = try self.arena.alloc(max_rows * H * @sizeOf(u16), 64);
+        self.qkv_s = try self.arena.alloc(max_rows * (q_ch + 2 * kv_ch) * @sizeOf(u16), 64);
+        self.q_s = try self.arena.alloc(max_rows * q_ch * @sizeOf(u16), 64);
+        self.attn_out_s = try self.arena.alloc(max_rows * q_ch * @sizeOf(u16), 64);
+        self.delta_s = try self.arena.alloc(max_rows * H * @sizeOf(u16), 64);
+        self.gu_s = try self.arena.alloc(max_rows * 2 * inter * @sizeOf(u16), 64);
+        self.act_s = try self.arena.alloc(max_rows * inter * @sizeOf(u16), 64);
+        self.backbone_out_s = try self.arena.alloc(max_rows * H * @sizeOf(u16), 64);
+        self.part_m_s = try self.arena.alloc(max_rows * nh * max_splits * @sizeOf(f32), 64);
+        self.part_l_s = try self.arena.alloc(max_rows * nh * max_splits * @sizeOf(f32), 64);
+        self.part_o_s = try self.arena.alloc(max_rows * nh * max_splits * D * @sizeOf(f32), 64);
+        self.f_rnn_s = try self.arena.alloc(m_cfg.max_reqs * H * @sizeOf(u16), 64);
+        self.ctx_h_s = try self.arena.alloc(m_cfg.max_reqs * (BLOCK - 1) * (3 * R) * @sizeOf(f32), 64);
+        self.ctx_f_s = try self.arena.alloc(m_cfg.max_reqs * (3 * R) * @sizeOf(f32), 64);
+        self.markov_state_s = try self.arena.alloc(m_cfg.max_reqs * R * @sizeOf(f32), 64);
+        self.latent_s = try self.arena.alloc(m_cfg.max_reqs * R * @sizeOf(u16), 64);
+        self.base_logits_s = try self.arena.alloc(m_cfg.max_reqs * (BLOCK - 1) * active_vocab * @sizeOf(u16), 64);
+        self.step_logits_s = try self.arena.alloc(m_cfg.max_reqs * (BLOCK - 1) * active_vocab * @sizeOf(u16), 64);
+        self.prev_tok_s = try self.arena.alloc(m_cfg.max_reqs * BLOCK * @sizeOf(u32), 64);
+        self.out_tok_s = try self.arena.alloc(m_cfg.max_reqs * BLOCK * @sizeOf(u32), 64);
+        return self;
+    }
+
     pub fn deinit(self: *DsparkModel) void {
         const a = self.allocator;
         for (0..LAYERS) |li| {
-            a.free(self.layers[li].input_ln_w);
-            a.free(self.layers[li].post_ln_w);
-            a.free(self.layers[li].qkv_w);
-            a.free(self.layers[li].kvctx_w);
-            a.free(self.layers[li].o_w);
-            a.free(self.layers[li].q_norm_w);
-            a.free(self.layers[li].k_norm_w);
-            a.free(self.layers[li].kctx_norm_w);
-            a.free(self.layers[li].gate_up_w);
-            a.free(self.layers[li].down_w);
+            if (self.has_host_weights) {
+                a.free(self.layers[li].input_ln_w);
+                a.free(self.layers[li].post_ln_w);
+                a.free(self.layers[li].qkv_w);
+                a.free(self.layers[li].kvctx_w);
+                a.free(self.layers[li].o_w);
+                a.free(self.layers[li].q_norm_w);
+                a.free(self.layers[li].k_norm_w);
+                a.free(self.layers[li].kctx_norm_w);
+                a.free(self.layers[li].gate_up_w);
+                a.free(self.layers[li].down_w);
+            }
             a.free(self.block_tables[li]);
         }
         if (self.owns_shared_target) {
@@ -684,19 +992,19 @@ pub const DsparkModel = struct {
             a.free(self.embed_norm_w_host);
             a.free(self.lm_head_w_host);
         }
-        a.free(self.fold_b);
-        a.free(self.fold_w);
-        a.free(self.rnn_bias);
-        a.free(self.rnn_wf);
-        a.free(self.rnn_wh);
-        a.free(self.rnn_wt);
-        a.free(self.w1);
-        a.free(self.inv_freq);
-        a.free(self.norm_w);
-        a.free(self.mask_embed);
-        a.free(self.dflare_markov_w);
-        a.free(self.dflare_backbone_w);
-        a.free(self.fuse_weight);
+        if (self.fold_b.len > 0) a.free(self.fold_b);
+        if (self.fold_w.len > 0) a.free(self.fold_w);
+        if (self.rnn_bias.len > 0) a.free(self.rnn_bias);
+        if (self.rnn_wf.len > 0) a.free(self.rnn_wf);
+        if (self.rnn_wh.len > 0) a.free(self.rnn_wh);
+        if (self.rnn_wt.len > 0) a.free(self.rnn_wt);
+        if (self.w1.len > 0) a.free(self.w1);
+        if (self.inv_freq.len > 0) a.free(self.inv_freq);
+        if (self.norm_w.len > 0) a.free(self.norm_w);
+        if (self.mask_embed.len > 0) a.free(self.mask_embed);
+        if (self.dflare_markov_w.len > 0) a.free(self.dflare_markov_w);
+        if (self.dflare_backbone_w.len > 0) a.free(self.dflare_backbone_w);
+        if (self.fuse_weight.len > 0) a.free(self.fuse_weight);
         self.arena.deinit(self.device);
     }
 
@@ -751,17 +1059,46 @@ pub const DsparkModel = struct {
         req: usize,
     ) !void {
         const H = self.cfg_m.hidden_size;
-        const kv_ch = self.cfg_m.num_kv_heads * self.cfg_m.head_dim;
         const n = positions.len;
         if (n == 0 or n > 64) return error.InvalidArgs;
         if (taps_bf16.len != n * NUM_TAPS * H) return error.InvalidArgs;
-
         try self.arena.copyIn(self.device, .{ .va = self.ctx_taps_s.va, .offset = self.ctx_taps_s.offset, .size = n * NUM_TAPS * H * @sizeOf(u16) }, std.mem.sliceAsBytes(taps_bf16));
+        try self.precomputeContextKvAtVa(q, sig, k, self.ctx_taps_s.va, positions, req);
+    }
+
+    pub fn precomputeContextKvDevice(
+        self: *DsparkModel,
+        q: hal.QueueHandle,
+        sig: ?*hal.Signal,
+        k: DsparkKernels,
+        taps_bf16_va: u64,
+        positions: []const u32,
+        req: usize,
+    ) !void {
+        const n = positions.len;
+        if (n == 0 or n > 64) return error.InvalidArgs;
+        try self.precomputeContextKvAtVa(q, sig, k, taps_bf16_va, positions, req);
+    }
+
+    fn precomputeContextKvAtVa(
+        self: *DsparkModel,
+        q: hal.QueueHandle,
+        sig: ?*hal.Signal,
+        k: DsparkKernels,
+        taps_bf16_va: u64,
+        positions: []const u32,
+        req: usize,
+    ) !void {
+        const H = self.cfg_m.hidden_size;
+        const kv_ch = self.cfg_m.num_kv_heads * self.cfg_m.head_dim;
+        const n = positions.len;
+        if (n == 0 or n > 64) return error.InvalidArgs;
+
         try self.arena.copyIn(self.device, .{ .va = self.ctx_pos_s.va, .offset = self.ctx_pos_s.offset, .size = n * @sizeOf(u32) }, std.mem.sliceAsBytes(positions));
 
         const n_u32: u32 = @intCast(n);
         const mix_args = abi.Hix2DsparkMixRmsArgs{
-            .taps_bf16_va = self.ctx_taps_s.va,
+            .taps_bf16_va = taps_bf16_va,
             .fuse_weight_va = self.fuse_weight_va,
             .norm_w_va = self.dflare_backbone_w_va,
             .out_va = self.ctx_mix_s.va,
@@ -833,6 +1170,43 @@ pub const DsparkModel = struct {
         out_backbone_ns: ?*i64,
         out_head_ns: ?*i64,
     ) !void {
+        return self.runDraftStepForReq(
+            q,
+            sig,
+            k,
+            0,
+            anchor_tok,
+            anchor_pos,
+            last_tap_bf16,
+            0,
+            n_steps,
+            use_hot_vocab,
+            out_draft_toks,
+            out_backbone_f16,
+            out_step_logits_f16,
+            out_backbone_ns,
+            out_head_ns,
+        );
+    }
+
+    pub fn runDraftStepForReq(
+        self: *DsparkModel,
+        q: hal.QueueHandle,
+        sig: *hal.Signal,
+        k: DsparkKernels,
+        req: usize,
+        anchor_tok: u32,
+        anchor_pos: u32,
+        last_tap_bf16: ?[]const u16,
+        last_tap_va_override: u64,
+        n_steps: u32,
+        use_hot_vocab: bool,
+        out_draft_toks: []u32,
+        out_backbone_f16: ?[]u16,
+        out_step_logits_f16: ?[]u16,
+        out_backbone_ns: ?*i64,
+        out_head_ns: ?*i64,
+    ) !void {
         const H = self.cfg_m.hidden_size;
         const inter = self.cfg_m.intermediate_size;
         const nh = self.cfg_m.num_heads;
@@ -844,8 +1218,12 @@ pub const DsparkModel = struct {
         const rows_u32: u32 = BLOCK;
         const seq_len: u32 = anchor_pos + @as(u32, BLOCK);
 
+        if (req >= self.cfg_m.max_reqs) return error.InvalidArgs;
         if (n_steps == 0 or n_steps >= BLOCK or out_draft_toks.len != n_steps) return error.InvalidArgs;
-        if (last_tap_bf16.len != NUM_TAPS * H) return error.InvalidArgs;
+        if (last_tap_va_override == 0) {
+            const tap = last_tap_bf16 orelse return error.InvalidArgs;
+            if (tap.len != NUM_TAPS * H) return error.InvalidArgs;
+        }
 
         // Upload anchor block inputs + last tap row
         var block_ids: [BLOCK]u32 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -857,7 +1235,9 @@ pub const DsparkModel = struct {
         try self.arena.copyIn(self.device, .{ .va = self.block_ids_s.va, .offset = self.block_ids_s.offset, .size = BLOCK * @sizeOf(u32) }, std.mem.sliceAsBytes(&block_ids));
         try self.arena.copyIn(self.device, .{ .va = self.block_pos_s.va, .offset = self.block_pos_s.offset, .size = BLOCK * @sizeOf(u32) }, std.mem.sliceAsBytes(&block_pos));
         try self.arena.copyIn(self.device, .{ .va = self.seq_lens_s.va, .offset = self.seq_lens_s.offset, .size = @sizeOf(u32) }, std.mem.sliceAsBytes(&seq_lens));
-        try self.arena.copyIn(self.device, .{ .va = self.ctx_taps_s.va, .offset = self.ctx_taps_s.offset, .size = NUM_TAPS * H * @sizeOf(u16) }, std.mem.sliceAsBytes(last_tap_bf16));
+        if (last_tap_va_override == 0) {
+            try self.arena.copyIn(self.device, .{ .va = self.ctx_taps_s.va, .offset = self.ctx_taps_s.offset, .size = NUM_TAPS * H * @sizeOf(u16) }, std.mem.sliceAsBytes(last_tap_bf16.?));
+        }
 
         const t0 = decode.nowNs();
         // 1. Backbone: embed_block + 3 bidirectional layers
@@ -881,7 +1261,7 @@ pub const DsparkModel = struct {
         var slots: [BLOCK]i32 = undefined;
         for (0..LAYERS) |li| {
             const lv = &self.layer_vas[li];
-            self.computeContextSlots(li, 0, &block_pos, &slots);
+            self.computeContextSlots(li, req, &block_pos, &slots);
             try self.arena.copyIn(self.device, .{ .va = self.block_slots_s.va, .offset = self.block_slots_s.offset, .size = BLOCK * @sizeOf(i32) }, std.mem.sliceAsBytes(&slots));
 
             const qkv_lin = abi.Hix2DsparkLinearArgs{
@@ -925,7 +1305,7 @@ pub const DsparkModel = struct {
             const sp = abi.Hix2DsparkAttnSplitArgs{
                 .q_va = self.q_s.va,
                 .kv_cache_va = lv.kv_cache_va,
-                .block_table_va = lv.block_table_va,
+                .block_table_va = lv.block_table_va + @as(u64, req) * lv.max_l_blocks * @sizeOf(u32),
                 .seq_lens_va = self.seq_lens_s.va,
                 .part_m_va = self.part_m_s.va,
                 .part_l_va = self.part_l_s.va,
@@ -1053,7 +1433,7 @@ pub const DsparkModel = struct {
 
         // f_rnn from last committed target taps (row = LAYERS in fuse_weight)
         const mix_f = abi.Hix2DsparkMixRmsArgs{
-            .taps_bf16_va = self.ctx_taps_s.va,
+            .taps_bf16_va = if (last_tap_va_override != 0) last_tap_va_override else self.ctx_taps_s.va,
             .fuse_weight_va = self.fuse_weight_va,
             .norm_w_va = self.dflare_markov_w_va,
             .out_va = self.f_rnn_s.va,

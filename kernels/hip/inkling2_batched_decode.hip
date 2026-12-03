@@ -767,8 +767,8 @@ void hix2_batched_sconv_res(Hix2BatchedSconvResArgs args) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256)
 void hix2_batched_moe_group(Hix2BatchedMoeGroupArgs args) {
-    __shared__ uint32_t counts[32];
-    __shared__ uint32_t cursors[32];
+    __shared__ uint32_t counts[128];
+    __shared__ uint32_t cursors[128];
     if (threadIdx.x != 0u) return;
     const uint32_t pairs = args.m_batch * args.top_k;
     const uint32_t emod = args.expert_mod;

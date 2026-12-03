@@ -6,6 +6,7 @@ const PagerMod = @import("../mem/kv_conv_pager.zig");
 const cfg = @import("inkling2_config.zig").Inkling2Config;
 const layer0 = @import("inkling2_layer0.zig");
 const decode = @import("inkling2_decode.zig");
+const prefill = @import("inkling2_prefill.zig");
 
 const VOCAB_SIZE: usize = decode.VOCAB_SIZE;
 const EXPERT_MOD: usize = decode.EXPERT_MOD;
@@ -56,6 +57,7 @@ pub const BatchedDecodeKernels = struct {
     copy_f32: hal.KernelDesc,
     moe_router_topk8_prefill: hal.KernelDesc,
     decode_megakernel: hal.KernelDesc,
+    sample_logits: ?hal.KernelDesc = null,
 };
 
 pub const BatchedDecodeWorkspace = struct {
@@ -116,19 +118,41 @@ pub const BatchedDecodeWorkspace = struct {
         const inter = cfg.intermediate_size;
         const top_k = cfg.num_experts_per_tok;
         const max_pairs = B * top_k;
+        const emod: usize = m.expert_mod;
+        const v_size: usize = m.vocab_size;
 
-        var arena = try ArenaMod.VramArena.init(device, 0, 64 * 1024 * 1024, kind);
+        const exact_bytes: usize =
+            B * @sizeOf(u32) * 4 +
+            B * H * @sizeOf(f32) * 4 +
+            16 * B * H * @sizeOf(f32) * 2 +
+            4 * B * H * @sizeOf(f32) +
+            3 * B * H * @sizeOf(f32) +
+            3 * B * 2 * H * @sizeOf(u16) +
+            3 * B * cfg.loop_gate_rank * @sizeOf(f32) +
+            3 * B * H * @sizeOf(u16) +
+            B * (2 * q_ch + 2 * kv_ch + nh * cfg.d_rel + 2 * H) * @sizeOf(u16) +
+            B * (nh + 2 * nkv * 4) * @sizeOf(f32) +
+            B * nh * max_splits * (2 + D) * @sizeOf(f32) +
+            max_pairs * (@sizeOf(u32) * 2 + @sizeOf(f32) + H * 2 + 2 * inter * 2 + H * 2) +
+            (emod * 2 + 16) * @sizeOf(u32) +
+            B * v_size * @sizeOf(f32) +
+            4 * 1024 * 1024;
+        var arena = try ArenaMod.VramArena.init(device, 0, exact_bytes, kind);
         errdefer arena.deinit(device);
 
-        var mt_w13: u32 = 1;
-        var mt_w2: u32 = 1;
-        for (0..EXPERT_MOD) |e| {
-            const dw13 = m.packed_experts[e].desc_w13;
-            const tw13 = (dw13.c3 + 63) / 64 + (dw13.c4 + 63) / 64 + (dw13.c2 + 63) / 64;
-            if (tw13 > mt_w13) mt_w13 = tw13;
-            const dw2 = m.packed_experts[e].desc_w2;
-            const tw2 = (dw2.c3 + 63) / 64 + (dw2.c4 + 63) / 64 + (dw2.c2 + 63) / 64;
-            if (tw2 > mt_w2) mt_w2 = tw2;
+        var mt_w13: u32 = m.max_tiles_dec_w1;
+        var mt_w2: u32 = m.max_tiles_dec_w2;
+        if (m.has_host_weights) {
+            mt_w13 = 1;
+            mt_w2 = 1;
+            for (0..emod) |e| {
+                const dw13 = m.packed_experts[e].desc_w13;
+                const tw13 = (dw13.c3 + 63) / 64 + (dw13.c4 + 63) / 64 + (dw13.c2 + 63) / 64;
+                if (tw13 > mt_w13) mt_w13 = tw13;
+                const dw2 = m.packed_experts[e].desc_w2;
+                const tw2 = (dw2.c3 + 63) / 64 + (dw2.c4 + 63) / 64 + (dw2.c2 + 63) / 64;
+                if (tw2 > mt_w2) mt_w2 = tw2;
+            }
         }
 
         return .{
@@ -168,14 +192,14 @@ pub const BatchedDecodeWorkspace = struct {
             .ln2_s = try arena.alloc(B * H * @sizeOf(u16), 64),
             .router_ids_s = try arena.alloc(max_pairs * @sizeOf(u32), 64),
             .router_wts_s = try arena.alloc(max_pairs * @sizeOf(f32), 64),
-            .active_experts_s = try arena.alloc((EXPERT_MOD + 1) * @sizeOf(u32), 64),
-            .expert_offsets_s = try arena.alloc((EXPERT_MOD + 2) * @sizeOf(u32), 64),
+            .active_experts_s = try arena.alloc((emod + 1) * @sizeOf(u32), 64),
+            .expert_offsets_s = try arena.alloc((emod + 2) * @sizeOf(u32), 64),
             .expert_pairs_s = try arena.alloc(max_pairs * @sizeOf(u32), 64),
             .num_active_s = try arena.alloc(@sizeOf(u32), 64),
             .x_rot_s = try arena.alloc(max_pairs * H * @sizeOf(u16), 64),
             .gu_s = try arena.alloc(max_pairs * 2 * inter * @sizeOf(u16), 64),
             .expert_outs_s = try arena.alloc(max_pairs * H * @sizeOf(u16), 64),
-            .logits_s = try arena.alloc(B * VOCAB_SIZE * @sizeOf(f32), 64),
+            .logits_s = try arena.alloc(B * v_size * @sizeOf(f32), 64),
         };
     }
 
@@ -237,6 +261,25 @@ pub fn runBatchedDecodeStepWithPrefix(
     seq_pos: []const u32,
     seq_ids: []const u32,
     shared_prefix_tokens: u32,
+    out_tokens: []u32,
+    out_logits: ?[]f32,
+) !void {
+    return runBatchedDecodeStepWithSampling(m, ws, q, sig, k, kv_mode, dense_mode, tokens, seq_pos, seq_ids, shared_prefix_tokens, null, out_tokens, out_logits);
+}
+
+pub fn runBatchedDecodeStepWithSampling(
+    m: *const decode.MegaModel,
+    ws: *BatchedDecodeWorkspace,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: BatchedDecodeKernels,
+    kv_mode: PagerMod.KvCacheMode,
+    dense_mode: u32,
+    tokens: []const u32,
+    seq_pos: []const u32,
+    seq_ids: []const u32,
+    shared_prefix_tokens: u32,
+    sampling_per_slot: ?[]const prefill.SamplingParams,
     out_tokens: []u32,
     out_logits: ?[]f32,
 ) !void {
@@ -669,6 +712,7 @@ pub fn runBatchedDecodeStepWithPrefix(
         }
 
         // Stage D4 + E + E5: Router + Zero-Sync Grouped HI2 MoE + Fused Accum/SConv/Residual
+        const emod = lay.expert_mod;
         const rtr = abi.Hix2RouterPrefillArgs{
             .x_va = ws.ln2_s.va,
             .w_router_va = lay.w_router_va,
@@ -693,19 +737,19 @@ pub fn runBatchedDecodeStepWithPrefix(
             .num_active_va = ws.num_active_s.va,
             .m_batch = B,
             .top_k = top_k,
-            .expert_mod = EXPERT_MOD,
+            .expert_mod = emod,
             .pad = 0,
         };
         try m.device.submitKernel(q, k.moe_group, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&grp_a), null);
 
         const fw1 = abi.Hix2BatchedMoeFwhtArgs{
             .x_va = ws.ln2_s.va,
-            .experts_desc_va = m.experts_w13_va,
+            .experts_desc_va = lay.experts_w13_va,
             .router_ids_va = ws.router_ids_s.va,
             .y_rot_va = ws.x_rot_s.va,
             .pairs = pairs,
             .x_src_div = top_k,
-            .expert_mod = EXPERT_MOD,
+            .expert_mod = emod,
             .k_len = H,
             .k_pad = H,
             .use_swiglu = 0,
@@ -716,7 +760,7 @@ pub fn runBatchedDecodeStepWithPrefix(
 
         const hm1 = abi.Hix2BatchedHi2MoeArgs{
             .x_rot_va = ws.x_rot_s.va,
-            .experts_desc_va = m.experts_w13_va,
+            .experts_desc_va = lay.experts_w13_va,
             .active_experts_va = ws.active_experts_s.va,
             .expert_offsets_va = ws.expert_offsets_s.va,
             .expert_pairs_va = ws.expert_pairs_s.va,
@@ -727,16 +771,21 @@ pub fn runBatchedDecodeStepWithPrefix(
             .pad0 = 0,
             .pad1 = 0,
         };
-        try m.device.submitKernel(q, k.hi2_moe, .{ ws.max_tiles_w13, EXPERT_MOD, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1), null);
+        try m.device.submitKernel(q, k.hi2_moe, .{ ws.max_tiles_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1), null);
+        if (lay.experts_w3_va != 0) {
+            var hm1_w3 = hm1;
+            hm1_w3.experts_desc_va = lay.experts_w3_va;
+            try m.device.submitKernel(q, k.hi2_moe, .{ ws.max_tiles_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1_w3), null);
+        }
 
         const fw2 = abi.Hix2BatchedMoeFwhtArgs{
             .x_va = ws.gu_s.va,
-            .experts_desc_va = m.experts_w2_va,
+            .experts_desc_va = lay.experts_w2_va,
             .router_ids_va = ws.router_ids_s.va,
             .y_rot_va = ws.x_rot_s.va,
             .pairs = pairs,
             .x_src_div = 1,
-            .expert_mod = EXPERT_MOD,
+            .expert_mod = emod,
             .k_len = inter,
             .k_pad = inter,
             .use_swiglu = 1,
@@ -747,7 +796,7 @@ pub fn runBatchedDecodeStepWithPrefix(
 
         const hm2 = abi.Hix2BatchedHi2MoeArgs{
             .x_rot_va = ws.x_rot_s.va,
-            .experts_desc_va = m.experts_w2_va,
+            .experts_desc_va = lay.experts_w2_va,
             .active_experts_va = ws.active_experts_s.va,
             .expert_offsets_va = ws.expert_offsets_s.va,
             .expert_pairs_va = ws.expert_pairs_s.va,
@@ -758,7 +807,7 @@ pub fn runBatchedDecodeStepWithPrefix(
             .pad0 = 0,
             .pad1 = 0,
         };
-        try m.device.submitKernel(q, k.hi2_moe, .{ ws.max_tiles_w2, EXPERT_MOD, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm2), null);
+        try m.device.submitKernel(q, k.hi2_moe, .{ ws.max_tiles_w2, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm2), null);
 
         const macc = abi.Hix2BatchedMoeAccumSconvResArgs{
             .expert_outs_va = ws.expert_outs_s.va,
@@ -808,25 +857,68 @@ pub fn runBatchedDecodeStepWithPrefix(
     };
     try m.device.submitKernel(q, k.final_norm_tap, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fn_args), null);
 
+    const v_size: u32 = m.vocab_size;
     const lm_seg = [_]abi.Hix2BatchedDenseSeg{
-        .{ .x_va = ws.hq_s.va, .w_va = m.lm_head_w_va, .w_scale_va = 0, .out_va = ws.logits_s.va, .n_rows = VOCAB_SIZE, .ldx = H, .ldo = VOCAB_SIZE, .out_f32 = 1 },
+        .{ .x_va = ws.hq_s.va, .w_va = m.lm_head_w_va, .w_scale_va = 0, .out_va = ws.logits_s.va, .n_rows = v_size, .ldx = H, .ldo = v_size, .out_f32 = 1 },
     };
     try submitBatchedDenseMulti(m.device, q, k, B, H, 1, &lm_seg);
 
-    const sc_args = abi.Hix2BatchedSoftcapArgmaxArgs{
-        .logits_va = ws.logits_s.va,
-        .out_tok_va = ws.out_tok_s.va,
-        .m_batch = B,
-        .vocab_size = VOCAB_SIZE,
-        .softcap = SOFTCAP,
-        .pad = 0,
-    };
-    try m.device.submitKernel(q, k.softcap_argmax, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), sig);
+    var any_stochastic = false;
+    if (sampling_per_slot) |sps| {
+        for (sps) |sp| {
+            if (sp.temperature > 0.0) {
+                any_stochastic = true;
+                break;
+            }
+        }
+    }
+    if (!any_stochastic) {
+        const sc_args = abi.Hix2BatchedSoftcapArgmaxArgs{
+            .logits_va = ws.logits_s.va,
+            .out_tok_va = ws.out_tok_s.va,
+            .m_batch = B,
+            .vocab_size = v_size,
+            .softcap = SOFTCAP,
+            .pad = 0,
+        };
+        try m.device.submitKernel(q, k.softcap_argmax, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), sig);
+    } else {
+        const sps = sampling_per_slot.?;
+        const sm_k = k.sample_logits orelse return error.KernelNotLoaded;
+        for (sps, 0..) |sp, bi| {
+            const end_sig: ?*hal.Signal = if (bi + 1 == B_usize) sig else null;
+            const l_va = ws.logits_s.va + @as(u64, bi) * v_size * @sizeOf(f32);
+            const o_va = ws.out_tok_s.va + @as(u64, bi) * @sizeOf(u32);
+            if (sp.temperature > 0.0) {
+                const s_args = abi.Hix2SampleLogitsArgs{
+                    .logits_va = l_va,
+                    .out_tok_va = o_va,
+                    .vocab_size = v_size,
+                    .top_k = sp.top_k,
+                    .softcap = SOFTCAP,
+                    .temperature = sp.temperature,
+                    .top_p = sp.top_p,
+                    .rand_u01 = prefill.randU01FromSeed(sp.seed, seq_pos[bi]),
+                };
+                try m.device.submitKernel(q, sm_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&s_args), end_sig);
+            } else {
+                const sc_args = abi.Hix2BatchedSoftcapArgmaxArgs{
+                    .logits_va = l_va,
+                    .out_tok_va = o_va,
+                    .m_batch = 1,
+                    .vocab_size = v_size,
+                    .softcap = SOFTCAP,
+                    .pad = 0,
+                };
+                try m.device.submitKernel(q, k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), end_sig);
+            }
+        }
+    }
     try m.device.waitSignal(q, sig, 10_000_000_000);
 
     try m.device.copyD2H(std.mem.sliceAsBytes(out_tokens), ws.arena.buf, ws.out_tok_s.offset);
     if (out_logits) |olg| {
-        std.debug.assert(olg.len == B_usize * VOCAB_SIZE);
+        std.debug.assert(olg.len == B_usize * @as(usize, v_size));
         try m.device.copyD2H(std.mem.sliceAsBytes(olg), ws.arena.buf, ws.logits_s.offset);
     }
 }
