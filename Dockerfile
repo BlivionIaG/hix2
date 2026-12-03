@@ -54,7 +54,7 @@ LABEL org.opencontainers.image.title="hix2" \
       org.opencontainers.image.description="Zero-ROCm bare-metal KFD/AQL gfx1030 LLM inference engine" \
       org.opencontainers.image.source="https://github.com/BlivionIaG/hix2"
 
-ENV HIX2_CACHE_DIR=/cache
+ENV HF_HOME=/cache/huggingface
 
 EXPOSE 8000
 ENTRYPOINT ["/opt/hix2/bin/hix2"]
@@ -74,7 +74,7 @@ LABEL org.opencontainers.image.title="hix2" \
       org.opencontainers.image.description="Zero-ROCm bare-metal KFD/AQL gfx1030 LLM inference engine" \
       org.opencontainers.image.source="https://github.com/BlivionIaG/hix2"
 
-ENV HIX2_CACHE_DIR=/cache
+ENV HF_HOME=/cache/huggingface
 
 EXPOSE 8000
 ENTRYPOINT ["/opt/hix2/bin/hix2"]

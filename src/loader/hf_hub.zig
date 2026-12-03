@@ -144,9 +144,10 @@ pub fn ensureDirPath(io: std.Io, path: []const u8) !void {
     try std.Io.Dir.cwd().createDirPath(io, path);
 }
 
-/// Resolves the cache root directory:
-/// `--cache-dir` -> writable `HIX2_CACHE_DIR` -> `HF_HOME/hix2` -> `/cache` (if writable)
-/// -> `$HOME/.cache/hix2` -> `/tmp/hix2-cache`.
+/// Resolves the cache root directory matching the classic HuggingFace cache layout:
+/// `--cache-dir` -> `HIX2_CACHE_DIR` -> `HF_HOME` (falling through if `/cache/huggingface` is
+/// unmounted/unwritable) -> `/cache/huggingface` (if writable) -> `/cache` (if writable)
+/// -> `$HOME/.cache/huggingface` -> `/tmp/hix2-cache`.
 pub fn resolveCacheDir(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -161,33 +162,34 @@ pub fn resolveCacheDir(
     }
     if (environ.get("HIX2_CACHE_DIR")) |env_dir| {
         if (env_dir.len > 0) {
-            if (ensureDirPath(io, env_dir)) {
-                if (dirIsWritable(allocator, io, env_dir)) {
-                    return try allocator.dupe(u8, env_dir);
-                }
-            } else |_| {}
-            // In containers with `ENV HIX2_CACHE_DIR=/cache` and no `-v /cache` mount,
-            // fall through cleanly to HOME/tmp instead of crashing with AccessDenied.
-            if (!std.mem.eql(u8, env_dir, "/cache")) {
-                try ensureDirPath(io, env_dir);
-                return try allocator.dupe(u8, env_dir);
-            }
+            try ensureDirPath(io, env_dir);
+            return try allocator.dupe(u8, env_dir);
         }
     }
     if (environ.get("HF_HOME")) |hf_home| {
         if (hf_home.len > 0) {
-            const p = try std.fmt.allocPrint(allocator, "{s}/hix2", .{hf_home});
-            errdefer allocator.free(p);
-            try ensureDirPath(io, p);
-            return p;
+            if (ensureDirPath(io, hf_home)) {
+                if (dirIsWritable(allocator, io, hf_home)) {
+                    return try allocator.dupe(u8, hf_home);
+                }
+            } else |_| {}
+            // In containers with `ENV HF_HOME=/cache/huggingface` and no `-v ...:/cache/huggingface` mount,
+            // fall through cleanly instead of failing with AccessDenied.
+            if (!std.mem.eql(u8, hf_home, "/cache/huggingface")) {
+                try ensureDirPath(io, hf_home);
+                return try allocator.dupe(u8, hf_home);
+            }
         }
+    }
+    if (dirIsWritable(allocator, io, "/cache/huggingface")) {
+        return try allocator.dupe(u8, "/cache/huggingface");
     }
     if (dirIsWritable(allocator, io, "/cache")) {
         return try allocator.dupe(u8, "/cache");
     }
     if (environ.get("HOME")) |home| {
         if (home.len > 0) {
-            const p = try std.fmt.allocPrint(allocator, "{s}/.cache/hix2", .{home});
+            const p = try std.fmt.allocPrint(allocator, "{s}/.cache/huggingface", .{home});
             errdefer allocator.free(p);
             try ensureDirPath(io, p);
             return p;

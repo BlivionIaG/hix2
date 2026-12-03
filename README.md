@@ -34,16 +34,17 @@ flowchart LR
 # Inspect CLI options
 docker run --rm ghcr.io/blivioniag/hix2:latest --help
 
-# Serve directly from HuggingFace Hub (auto-download, auto-pack, embedded DSpark 32K vocab)
-# Use numeric KFD/DRI GIDs for distroless nonroot /dev/kfd + /dev/dri access and seccomp=unconfined for io_uring
+# Serve directly from HuggingFace Hub sharing your classic ~/.cache/huggingface cache
+# Use host UID/GID + numeric KFD/DRI GIDs for distroless /dev/kfd + /dev/dri + cache write access
 KFD_GID="$(stat -c '%g' /dev/kfd)"
 DRI_GID="$(stat -c '%g' /dev/dri/renderD128)"
 docker run --rm -p 8000:8000 \
+  --user "$(id -u):$(id -g)" \
   --device=/dev/kfd --device=/dev/dri \
   --group-add "$KFD_GID" --group-add "$DRI_GID" \
   --ulimit memlock=-1:-1 \
   --security-opt seccomp=unconfined \
-  -v /path/to/cache:/cache \
+  -v "$HOME/.cache/huggingface:/cache/huggingface" \
   ghcr.io/blivioniag/hix2:latest \
   --serve BlivionIaG/Inkling-2-Mini-HI2-3.5bpw --prune-safetensors \
   --tp 2 --gpus 0,1 --kv-cache int8

@@ -15,11 +15,12 @@ KFD_GID=$(stat -c '%g' /dev/kfd)
 DRI_GID=$(stat -c '%g' /dev/dri/renderD128)
 
 docker run --rm -p 8000:8000 \
+  --user "$(id -u):$(id -g)" \
   --device=/dev/kfd --device=/dev/dri \
   --group-add "$KFD_GID" --group-add "$DRI_GID" \
   --ulimit memlock=-1:-1 \
   --security-opt seccomp=unconfined \
-  -v /path/to/cache:/cache \
+  -v "$HOME/.cache/huggingface:/cache/huggingface" \
   ghcr.io/blivioniag/hix2:latest \
   --serve BlivionIaG/Inkling-2-Mini-HI2-3.5bpw --prune-safetensors \
   --tp 2 --gpus 0,1 --kv-cache int8
@@ -103,6 +104,7 @@ Every serving setting can be supplied via `HIX2_*` environment variables with `-
 KFD_GID="$(stat -c '%g' /dev/kfd)"
 DRI_GID="$(stat -c '%g' /dev/dri/renderD128)"
 docker run --rm -p 8000:8000 \
+  --user "$(id -u):$(id -g)" \
   --device=/dev/kfd --device=/dev/dri \
   --group-add "$KFD_GID" --group-add "$DRI_GID" \
   --ulimit memlock=-1:-1 --security-opt seccomp=unconfined \
@@ -116,7 +118,7 @@ docker run --rm -p 8000:8000 \
   -e HIX2_VCN=auto \
   -e HIX2_MAX_ACTIVE_SEQS=16 \
   -e HIX2_MAX_CONNS=64 \
-  -v /path/to/cache:/cache \
+  -v "$HOME/.cache/huggingface:/cache/huggingface" \
   ghcr.io/blivioniag/hix2:latest --serve
 ```
 
@@ -133,7 +135,7 @@ docker run --rm -p 8000:8000 \
 | `--serve [<model>]` | — | `false` | optional model arg | Start OpenAI + Anthropic `io_uring` HTTP/SSE server |
 | `--model <spec>` | `HIX2_MODEL` | `null` | `org/repo` \| dir \| `.hix2pack` | Unified model source (`hf://org/repo[@rev]` supported) |
 | `--revision <rev>` | `HIX2_REVISION` | `main` | branch / tag / commit SHA | HuggingFace revision to resolve |
-| `--cache-dir <dir>` | `HIX2_CACHE_DIR` | `/cache` or `~/.cache/hix2` | dir path | Cache root for HF snapshots and auto-packed `.hix2pack` |
+| `--cache-dir <dir>` | `HIX2_CACHE_DIR` / `HF_HOME` | `~/.cache/huggingface` | dir path | Cache root (`/cache/huggingface` in container) for HF snapshots and `.hix2pack` |
 | `--hf-token <tok>` | `HF_TOKEN` | `null` | token string | HF Hub auth token (stripped on CDN redirects) |
 | `--offline` | `HF_HUB_OFFLINE` | `false` | flag | Resolve only cached `refs/<rev>` snapshot without network |
 | `--prune-safetensors` | `HIX2_PRUNE_SAFETENSORS` | `false` | flag | Delete top-level `*.safetensors` only after `.hix2pack` verifies |

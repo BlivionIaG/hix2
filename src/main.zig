@@ -567,7 +567,7 @@ fn printUsage(out: anytype) !void {
         \\  --serve [<model>]               Start OpenAI + Anthropic io_uring HTTP/SSE server
         \\  --model <org/repo|dir|pack>     HF repo, local HF dir, or .hix2pack (env: HIX2_MODEL)
         \\  --revision <rev>                HF branch/tag/commit (env: HIX2_REVISION, default: main)
-        \\  --cache-dir <dir>               HF cache root (env: HIX2_CACHE_DIR, /cache or ~/.cache/hix2)
+        \\  --cache-dir <dir>               HF cache root (env: HIX2_CACHE_DIR / HF_HOME, default: ~/.cache/huggingface)
         \\  --hf-token <token>              HF auth token (env: HF_TOKEN / HUGGING_FACE_HUB_TOKEN)
         \\  --offline                       Use only locally cached HF snapshot (env: HF_HUB_OFFLINE=1)
         \\  --prune-safetensors             Delete *.safetensors after verified pack (env: HIX2_PRUNE_SAFETENSORS=1)
