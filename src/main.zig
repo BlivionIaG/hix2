@@ -1026,36 +1026,7 @@ pub fn main(init: std.process.Init) !void {
             }
 
             if (run_bench_sched or run_test_server or run_serve or run_test_real_inkling2) {
-                const bat_s_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_batched_decode.hsaco", .{hsaco_dir});
-                const bat_s_elf = try std.Io.Dir.cwd().readFileAlloc(io, bat_s_path, allocator, .limited(8 * 1024 * 1024));
-                defer allocator.free(bat_s_elf);
-                const bat_s_mod = try device.loadHsaco(0, bat_s_elf);
-
-                const bk_s = batched_decode.BatchedDecodeKernels{
-                    .dense_multi = try device.getKernel(bat_s_mod, "hix2_batched_dense_multi"),
-                    .kv_prep_paged = try device.getKernel(bat_s_mod, "hix2_batched_kv_prep_paged"),
-                    .rel_attn_split = try device.getKernel(bat_s_mod, "hix2_batched_rel_attn_split"),
-                    .rel_attn_reduce = try device.getKernel(bat_s_mod, "hix2_batched_rel_attn_reduce"),
-                    .decode_l3_mq4_fp16 = try device.getKernel(bat_s_mod, "hix2_decode_l3_mq4_fp16"),
-                    .decode_l3_mq4_i8 = try device.getKernel(bat_s_mod, "hix2_decode_l3_mq4_i8"),
-                    .decode_l3_mq8_fp16 = try device.getKernel(bat_s_mod, "hix2_decode_l3_mq8_fp16"),
-                    .decode_l3_mq8_i8 = try device.getKernel(bat_s_mod, "hix2_decode_l3_mq8_i8"),
-                    .sconv_res = try device.getKernel(bat_s_mod, "hix2_batched_sconv_res"),
-                    .moe_group = try device.getKernel(bat_s_mod, "hix2_batched_moe_group"),
-                    .moe_fwht_scale = try device.getKernel(bat_s_mod, "hix2_batched_moe_fwht_scale"),
-                    .hi2_moe = try device.getKernel(bat_s_mod, "hix2_batched_hi2_moe"),
-                    .moe_accum_sconv_res = try device.getKernel(bat_s_mod, "hix2_batched_moe_accum_sconv_res"),
-                    .softcap_argmax = try device.getKernel(bat_s_mod, "hix2_batched_softcap_argmax"),
-                    .embed_norm = p3_k.embed_norm,
-                    .attn_res = p3_k.attn_res,
-                    .msg_gate_prep = p3_k.msg_gate_prep,
-                    .msg_gate_mix_norm = p3_k.msg_gate_mix_norm,
-                    .final_norm_tap = p3_k.final_norm_tap,
-                    .copy_f32 = p3_k.copy_f32,
-                    .moe_router_topk8_prefill = p3_k.moe_router_topk8_prefill,
-                    .decode_megakernel = p3_k.decode_megakernel,
-                    .sample_logits = p3_k.sample_logits,
-                };
+                const bk_s = try batched_decode.loadBatchedDecodeKernelsForDev(allocator, io, device, hsaco_dir, 0, p3_k);
 
                 const vit_s_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_vit.hsaco", .{hsaco_dir});
                 const vit_s_elf = try std.Io.Dir.cwd().readFileAlloc(io, vit_s_path, allocator, .limited(16 * 1024 * 1024));
@@ -1077,7 +1048,11 @@ pub fn main(init: std.process.Init) !void {
                 const dk_s = try loadDsparkKernels(io, allocator, device, hsaco_dir);
 
                 if (run_bench_sched) {
-                    try continuous_batch.runSchedulerBenchSuite(allocator, device, q, p3_k, bk_s, vk_s, mem_kind, out);
+                    if (tp_world > 1) {
+                        try continuous_batch.runSchedulerBenchSuiteTp(allocator, io, device, q, hsaco_dir, topo, gpu_list.items, p3_k, bk_s, vk_s, mem_kind, out);
+                    } else {
+                        try continuous_batch.runSchedulerBenchSuite(allocator, device, q, p3_k, bk_s, vk_s, mem_kind, out);
+                    }
                 }
                 if (run_test_real_inkling2) {
                     const pfp = pack_file_path orelse {
@@ -1087,10 +1062,6 @@ pub fn main(init: std.process.Init) !void {
                     try runRealInkling2Suite(allocator, io, device, q, &sig, mem_kind, pfp, ref_path, draft_vocab_path, tokenizer_path, p3_k, bk_s, vk_s, dk_s, out);
                 }
                 if (run_test_server or run_serve) {
-                    if (speculator_mode == .dspark and tp_world > 1) {
-                        try out.print("Error: --speculator dspark is currently supported on TP=1 only\n", .{});
-                        return error.InvalidArgs;
-                    }
                     const blocks_per_visit: usize = @max(512, (max_seq_len + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE + 16);
                     var eng = if (tp_world > 1)
                         try continuous_batch.ContinuousBatchEngine.initTp(
@@ -1102,11 +1073,13 @@ pub fn main(init: std.process.Init) !void {
                             topo,
                             mem_kind,
                             pack_file_path,
+                            draft_vocab_path,
                             kv_cache_mode,
                             gpu_list.items,
                             p3_k,
                             bk_s,
                             vk_s,
+                            if (speculator_mode == .none) null else dk_s,
                             blocks_per_visit,
                             max_seq_len,
                         )
@@ -1115,7 +1088,7 @@ pub fn main(init: std.process.Init) !void {
                     else
                         try continuous_batch.ContinuousBatchEngine.init(allocator, device, q, mem_kind, kv_cache_mode, p3_k, bk_s, vk_s);
                     defer eng.deinit();
-                    if (speculator_mode == .none or tp_world > 1) eng.enable_dspark = false;
+                    if (speculator_mode == .none) eng.enable_dspark = false;
                     if (speculator_mode == .dspark and eng.dm == null) {
                         try out.print("Error: --speculator dspark requested, but no DSpark weights were loaded (requires --pack-file with DSpark weights)\n", .{});
                         return error.InvalidArgs;

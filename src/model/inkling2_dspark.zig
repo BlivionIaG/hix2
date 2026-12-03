@@ -370,6 +370,7 @@ pub const DsparkModel = struct {
     embed_table_va: u64,
     embed_norm_w_va: u64,
     lm_head_w_va: u64,
+    lm_head_compacted: bool = false,
     layer_vas: [LAYERS]DraftLayerVas,
 
     // Optional hot-vocab remap table
@@ -711,6 +712,9 @@ pub const DsparkModel = struct {
         const active_vocab: usize = if (draft_vocab_ids) |ids| ids.len else vocab_rows;
 
         var w_bytes: usize = 256 * 1024 + active_vocab * (R * 2 + 4 + 4) + D * @sizeOf(f64);
+        if (target_lm_head_va == 0) {
+            w_bytes += active_vocab * H * @sizeOf(u16) + 4096;
+        }
         for (stream.entries) |e| {
             if (std.mem.startsWith(u8, e.name, "mtp.")) {
                 w_bytes += std.mem.alignForward(usize, @intCast(e.byte_len), 64) + 128;
@@ -759,6 +763,8 @@ pub const DsparkModel = struct {
         var hot_fw_s: ?ArenaMod.VramSlice = null;
         var hot_fb_s: ?ArenaMod.VramSlice = null;
         var hot_vocab_len: u32 = 0;
+        var resolved_lm_head_va: u64 = target_lm_head_va;
+        var lm_head_compacted: bool = false;
         {
             const lm_bytes = try stream.readEntryAlloc(allocator, "lm_head.weight");
             defer allocator.free(lm_bytes);
@@ -774,6 +780,8 @@ pub const DsparkModel = struct {
             defer allocator.free(fw);
             const fb = try allocator.alloc(f32, active_vocab);
             defer allocator.free(fb);
+            const lm_compact: ?[]u16 = if (target_lm_head_va == 0) try allocator.alloc(u16, active_vocab * H) else null;
+            defer if (lm_compact) |lc| allocator.free(lc);
 
             const hob_f64 = try allocator.alloc(f64, H);
             defer allocator.free(hob_f64);
@@ -786,6 +794,9 @@ pub const DsparkModel = struct {
                 const v_row: usize = if (draft_vocab_ids) |ids| ids[row_idx] else row_idx;
                 if (v_row >= vocab_rows) return error.InvalidTokenId;
                 const lm_r = lm_f16[v_row * H ..][0..H];
+                if (lm_compact) |lc| {
+                    @memcpy(lc[row_idx * H ..][0..H], lm_r);
+                }
                 var b_acc: f64 = 0.0;
                 for (0..H) |h_i| b_acc += layer0.f16BitsToF64(lm_r[h_i]) * hob_f64[h_i];
                 fb[row_idx] = @floatCast(b_acc);
@@ -798,6 +809,11 @@ pub const DsparkModel = struct {
                 }
             }
 
+            if (lm_compact) |lc| {
+                const lm_s = try arena.allocUpload(device, std.mem.sliceAsBytes(lc), 64);
+                resolved_lm_head_va = lm_s.va;
+                lm_head_compacted = true;
+            }
             const fw_s = try arena.allocUpload(device, std.mem.sliceAsBytes(fw), 64);
             const fb_s = try arena.allocUpload(device, std.mem.sliceAsBytes(fb), 64);
             fold_w_va = fw_s.va;
@@ -852,7 +868,8 @@ pub const DsparkModel = struct {
             .fold_b_va = fold_b_va,
             .embed_table_va = target_embed_va,
             .embed_norm_w_va = target_embed_norm_va,
-            .lm_head_w_va = target_lm_head_va,
+            .lm_head_w_va = resolved_lm_head_va,
+            .lm_head_compacted = lm_head_compacted,
             .layer_vas = undefined,
             .hot_vocab_len = hot_vocab_len,
             .hot_ids_va = hot_ids_va,
@@ -1450,7 +1467,7 @@ pub const DsparkModel = struct {
         const base_lin = abi.Hix2DsparkLinearArgs{
             .x_va = mask_rows_va,
             .w_va = self.lm_head_w_va,
-            .w_row_ids_va = w_ids_va,
+            .w_row_ids_va = if (self.lm_head_compacted) 0 else w_ids_va,
             .out_va = self.base_logits_s.va,
             .rows_m = n_steps,
             .out_n = active_vocab,

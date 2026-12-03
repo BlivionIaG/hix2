@@ -19,9 +19,6 @@ static constexpr uint32_t kHashMul = HIX2_HASH_MUL;
 static constexpr uint32_t kHeadDim = 128u;
 static constexpr uint32_t kDRel = 16u;
 static constexpr uint32_t kRecBytesI8 = HIX2_KV_INT8_HEAD_BYTES;
-static constexpr float kAttnScale128 = 0.08838834764831845f;
-static constexpr float kLog2E = 1.4426950408889634f;
-static constexpr float kLn2 = 0.6931471805599453f;
 
 using v2h = __fp16 __attribute__((ext_vector_type(2)));
 using v4u32 = uint32_t __attribute__((ext_vector_type(4)));
@@ -611,9 +608,8 @@ void hix2_batched_rel_attn_split(Hix2BatchedAttnSplitArgs args) {
             g_dot += __shfl_xor(g_dot, 4, kWave);
             g_dot += __shfl_xor(g_dot, 2, kWave);
             g_dot += __shfl_xor(g_dot, 1, kWave);
-            const float g_val = (sub_lane == 0u)
-                ? ((q_sc_g * k_sc) * static_cast<float>(g_dot) + k_zp * q_fsum_g)
-                : 0.0f;
+            const float g_prod = (q_sc_g * k_sc) * static_cast<float>(g_dot);
+            const float g_val = (sub_lane == 0u) ? fmaf(k_zp, q_fsum_g, g_prod) : 0.0f;
             dot_qk = wave_sum(g_val);
         }
 
@@ -641,10 +637,10 @@ void hix2_batched_rel_attn_split(Hix2BatchedAttnSplitArgs args) {
             const uint32_t* v_u32 = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint16_t*>(kv_pool) + (k_head_slot + 1u) * args.head_dim);
             const uint32_t vp0 = v_u32[lane * 2u + 0u];
             const uint32_t vp1 = v_u32[lane * 2u + 1u];
-            o0 = o0 * alpha + pv * h_bits2f(static_cast<uint16_t>(vp0 & 0xFFFFu));
-            o1 = o1 * alpha + pv * h_bits2f(static_cast<uint16_t>(vp0 >> 16));
-            o2 = o2 * alpha + pv * h_bits2f(static_cast<uint16_t>(vp1 & 0xFFFFu));
-            o3 = o3 * alpha + pv * h_bits2f(static_cast<uint16_t>(vp1 >> 16));
+            o0 = fmaf(o0, alpha, pv * h_bits2f(static_cast<uint16_t>(vp0 & 0xFFFFu)));
+            o1 = fmaf(o1, alpha, pv * h_bits2f(static_cast<uint16_t>(vp0 >> 16)));
+            o2 = fmaf(o2, alpha, pv * h_bits2f(static_cast<uint16_t>(vp1 & 0xFFFFu)));
+            o3 = fmaf(o3, alpha, pv * h_bits2f(static_cast<uint16_t>(vp1 >> 16)));
         } else {
             const uint8_t* v_rec = kv_pool + (k_head_slot + 1u) * rec_bytes_i8;
             const uint32_t v_i8x4 = reinterpret_cast<const uint32_t*>(v_rec)[lane];
@@ -655,10 +651,10 @@ void hix2_batched_rel_attn_split(Hix2BatchedAttnSplitArgs args) {
             const float vv1 = static_cast<float>(static_cast<int8_t>((v_i8x4 >> 8) & 0xFFu)) * v_sc + v_zp;
             const float vv2 = static_cast<float>(static_cast<int8_t>((v_i8x4 >> 16) & 0xFFu)) * v_sc + v_zp;
             const float vv3 = static_cast<float>(static_cast<int8_t>((v_i8x4 >> 24) & 0xFFu)) * v_sc + v_zp;
-            o0 = o0 * alpha + pv * vv0;
-            o1 = o1 * alpha + pv * vv1;
-            o2 = o2 * alpha + pv * vv2;
-            o3 = o3 * alpha + pv * vv3;
+            o0 = fmaf(o0, alpha, pv * vv0);
+            o1 = fmaf(o1, alpha, pv * vv1);
+            o2 = fmaf(o2, alpha, pv * vv2);
+            o3 = fmaf(o3, alpha, pv * vv3);
         }
         m_max = new_m;
     }
@@ -760,6 +756,71 @@ void hix2_batched_sconv_res(Hix2BatchedSconvResArgs args) {
     } else {
         res[idx] = hv + pa;
     }
+}
+
+// ---------------------------------------------------------------------------
+// 5a-f32. Batched post_attn SConv + state commit + boundary block save + residual
+//         FP32 o_out input (reduced across TP ranks, rounded to FP16 before SConv)
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256)
+void hix2_batched_sconv_res_attn_f32(Hix2BatchedSconvResArgs args) {
+    const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    const uint32_t b = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t H = args.hidden_size;
+    if (c >= H || b >= args.m_batch) return;
+
+    const uint32_t pos = reinterpret_cast<const uint32_t*>(args.seq_pos_va)[b];
+    const uint32_t sid = reinterpret_cast<const uint32_t*>(args.seq_ids_va)[b];
+    const float x0 = round_f16_f(reinterpret_cast<const float*>(args.o_out_va)[static_cast<uint64_t>(b) * H + c]);
+    float* ast = reinterpret_cast<float*>(args.attn_state_va) + static_cast<uint64_t>(sid) * 3u * H;
+    const float* cw = reinterpret_cast<const float*>(args.conv_w_va) + static_cast<uint64_t>(c) * 4u;
+    const float h1 = (pos >= 1u) ? ast[0u * H + c] : 0.0f;
+    const float h2 = (pos >= 2u) ? ast[1u * H + c] : 0.0f;
+    const float h3 = (pos >= 3u) ? ast[2u * H + c] : 0.0f;
+
+    const float pa = (x0 * cw[3] + h1 * cw[2] + h2 * cw[1] + h3 * cw[0] + x0) * rsqrtf(5.0f);
+    ast[0u * H + c] = x0;
+    ast[1u * H + c] = h1;
+    ast[2u * H + c] = h2;
+
+    const uint64_t idx = static_cast<uint64_t>(b) * H + c;
+    const float hv = reinterpret_cast<const float*>(args.hidden_va)[idx];
+    float* res = reinterpret_cast<float*>(args.residual_va);
+    if (args.is_boundary != 0u) {
+        float* bs = reinterpret_cast<float*>(args.block_states_va) + static_cast<uint64_t>(args.n_blocks) * args.block_stride_elems;
+        bs[idx] = hv;
+        res[idx] = pa;
+    } else {
+        res[idx] = hv + pa;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5b. Batched post_mlp SConv + state commit + residual (FP32 input after TP AR): grid=((H+255)/256, m_batch)
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256)
+void hix2_batched_sconv_res_f32(Hix2BatchedSconvResArgs args) {
+    const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    const uint32_t b = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t H = args.hidden_size;
+    if (c >= H || b >= args.m_batch) return;
+
+    const uint32_t pos = reinterpret_cast<const uint32_t*>(args.seq_pos_va)[b];
+    const uint32_t sid = reinterpret_cast<const uint32_t*>(args.seq_ids_va)[b];
+    const float x0 = reinterpret_cast<const float*>(args.o_out_va)[static_cast<uint64_t>(b) * H + c];
+    float* mst = reinterpret_cast<float*>(args.attn_state_va) + static_cast<uint64_t>(sid) * 3u * H;
+    const float* cw = reinterpret_cast<const float*>(args.conv_w_va) + static_cast<uint64_t>(c) * 4u;
+    const float h1 = (pos >= 1u) ? mst[0u * H + c] : 0.0f;
+    const float h2 = (pos >= 2u) ? mst[1u * H + c] : 0.0f;
+    const float h3 = (pos >= 3u) ? mst[2u * H + c] : 0.0f;
+    const float pm = (x0 * cw[3] + h1 * cw[2] + h2 * cw[1] + h3 * cw[0] + x0) * rsqrtf(5.0f);
+    mst[0u * H + c] = x0;
+    mst[1u * H + c] = h1;
+    mst[2u * H + c] = h2;
+
+    const uint64_t idx = static_cast<uint64_t>(b) * H + c;
+    const float hv = reinterpret_cast<const float*>(args.residual_va)[idx];
+    reinterpret_cast<float*>(args.hidden_va)[idx] = hv + pm;
 }
 
 // ---------------------------------------------------------------------------
@@ -1328,6 +1389,7 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
     const uint64_t blk_stride = static_cast<uint64_t>(blk_sz) * slot_stride;
     const uint32_t g_idx = lane >> 3;
     const uint32_t sub_lane = lane & 7u;
+    const float attn_scale = rsqrtf(static_cast<float>(args.head_dim));
 
     const uint32_t shared_end_raw = (args.shared_prefix_tokens < (max_pos + 1u)) ? args.shared_prefix_tokens : (max_pos + 1u);
     const uint32_t shared_end = (shared_end_raw < chunk_hi) ? shared_end_raw : chunk_hi;
@@ -1407,12 +1469,11 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
                             g_dot += __shfl_xor(g_dot, 4, kWave);
                             g_dot += __shfl_xor(g_dot, 2, kWave);
                             g_dot += __shfl_xor(g_dot, 1, kWave);
-                            const float g_val = (sub_lane == 0u)
-                                ? ((q_sc_g[b] * k_sc) * static_cast<float>(g_dot) + k_zp * q_fsum_g[b])
-                                : 0.0f;
+                            const float g_prod = (q_sc_g[b] * k_sc) * static_cast<float>(g_dot);
+                            const float g_val = (sub_lane == 0u) ? fmaf(k_zp, q_fsum_g[b], g_prod) : 0.0f;
                             dot_qk = wave_sum(g_val);
                         }
-                        float score = dot_qk * kAttnScale128;
+                        float score = dot_qk * attn_scale;
                         const uint32_t dist = pos_b - p;
                         if (dist < args.rel_extent) {
                             float rb_part = 0.0f;
@@ -1426,15 +1487,14 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
                             rb_part += shfl_xor_f32<4>(rb_part);
                             score += __shfl(rb_part, 0, kWave);
                         }
-                        const float score_l2 = score * kLog2E;
-                        const float new_m = fmaxf(m_max[b], score_l2);
-                        const float alpha = (l_sum[b] > 0.0f) ? hw_exp2_f32(m_max[b] - new_m) : 0.0f;
-                        const float pv = hw_exp2_f32(score_l2 - new_m);
+                        const float new_m = fmaxf(m_max[b], score);
+                        const float alpha = (l_sum[b] > 0.0f) ? expf(m_max[b] - new_m) : 0.0f;
+                        const float pv = expf(score - new_m);
                         l_sum[b] = l_sum[b] * alpha + pv;
-                        o0[b] = o0[b] * alpha + pv * vf0;
-                        o1[b] = o1[b] * alpha + pv * vf1;
-                        o2[b] = o2[b] * alpha + pv * vf2;
-                        o3[b] = o3[b] * alpha + pv * vf3;
+                        o0[b] = fmaf(o0[b], alpha, pv * vf0);
+                        o1[b] = fmaf(o1[b], alpha, pv * vf1);
+                        o2[b] = fmaf(o2[b], alpha, pv * vf2);
+                        o3[b] = fmaf(o3[b], alpha, pv * vf3);
                         m_max[b] = new_m;
                     }
                 }
@@ -1485,9 +1545,8 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
                     g_dot += __shfl_xor(g_dot, 4, kWave);
                     g_dot += __shfl_xor(g_dot, 2, kWave);
                     g_dot += __shfl_xor(g_dot, 1, kWave);
-                    const float g_val = (sub_lane == 0u)
-                        ? ((q_sc_g[b] * k_sc) * static_cast<float>(g_dot) + k_zp * q_fsum_g[b])
-                        : 0.0f;
+                    const float g_prod = (q_sc_g[b] * k_sc) * static_cast<float>(g_dot);
+                    const float g_val = (sub_lane == 0u) ? fmaf(k_zp, q_fsum_g[b], g_prod) : 0.0f;
                     dot_qk = wave_sum(g_val);
                     const uint32_t v_i8x4 = *reinterpret_cast<G_CPTR(uint32_t)>(vp_ptr + lane * 4u);
                     float v_sc, v_zp;
@@ -1498,7 +1557,7 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
                     vf3 = static_cast<float>(static_cast<int8_t>((v_i8x4 >> 24) & 0xFFu)) * v_sc + v_zp;
                 }
 
-                float score = dot_qk * kAttnScale128;
+                float score = dot_qk * attn_scale;
                 const uint32_t dist = pos_b - p;
                 if (dist < args.rel_extent) {
                     float rb_part = 0.0f;
@@ -1512,15 +1571,14 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
                     rb_part += shfl_xor_f32<4>(rb_part);
                     score += __shfl(rb_part, 0, kWave);
                 }
-                const float score_l2 = score * kLog2E;
-                const float new_m = fmaxf(m_max[b], score_l2);
-                const float alpha = (l_sum[b] > 0.0f) ? hw_exp2_f32(m_max[b] - new_m) : 0.0f;
-                const float pv = hw_exp2_f32(score_l2 - new_m);
+                const float new_m = fmaxf(m_max[b], score);
+                const float alpha = (l_sum[b] > 0.0f) ? expf(m_max[b] - new_m) : 0.0f;
+                const float pv = expf(score - new_m);
                 l_sum[b] = l_sum[b] * alpha + pv;
-                o0[b] = o0[b] * alpha + pv * vf0;
-                o1[b] = o1[b] * alpha + pv * vf1;
-                o2[b] = o2[b] * alpha + pv * vf2;
-                o3[b] = o3[b] * alpha + pv * vf3;
+                o0[b] = fmaf(o0[b], alpha, pv * vf0);
+                o1[b] = fmaf(o1[b], alpha, pv * vf1);
+                o2[b] = fmaf(o2[b], alpha, pv * vf2);
+                o3[b] = fmaf(o3[b], alpha, pv * vf3);
                 m_max[b] = new_m;
             }
         }
@@ -1536,7 +1594,7 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
             if (static_cast<uint32_t>(b) >= mq) break;
             const uint64_t split_slot = (static_cast<uint64_t>(b) * args.num_heads + q_h) * args.max_splits + s_idx;
             if (lane == 0u) {
-                store_nt_f32(split_m + split_slot, (l_sum[b] > 0.0f) ? (m_max[b] * kLn2) : -1.0e30f);
+                store_nt_f32(split_m + split_slot, (l_sum[b] > 0.0f) ? m_max[b] : -1.0e30f);
                 store_nt_f32(split_l + split_slot, l_sum[b]);
             }
             store_nt_f4(split_o + split_slot * kHeadDim + lane * 4u, o0[b], o1[b], o2[b], o3[b]);

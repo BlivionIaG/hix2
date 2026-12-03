@@ -91,8 +91,11 @@ Standalone `128K` split-KV needle (`pos=131,072`, `64 × 2048`, needle @ `65,536
   - Gate V1 CPU FP64 parity: `clip_bf16 rel_l2=6.290e-4`, `exact rel_l2=7.897e-4`.
   - 23-block ViT (`16×16` cells = `1,025` ViT tokens, async Queue 1 -> Queue 0): **`dev_p50=52.04 ms`**, **`e2e_p50=52.26 ms`**, `parity=exact`.
 - **Scheduler, `io_uring` Server & eBPF (`--bench-sched`, `--test-server`, `--test-ebpf`):**
-  - `--bench-sched`: `4×` concurrent shared-prefix `P=256->272 gen=6`: **`24/24` exact parity**, `radix_hits=4`, `saved_tok=1024`, `wall=597.20 ms`, `kv_leaks=0`, `hazards_avoided=14`.
-  - `--test-server`: passes `5/5` E2E loopback checks (`health+models+completions+chat_multimodal_sse+anthropic_sse`, `vision_calls=1`, `kv_leaks=0`) on `TP=1`, `TP=2`, `--speculator none`, and inside `hix2:distroless` (`--security-opt seccomp=unconfined`).
+  - `--bench-sched` (`TP=1`, `gpu=2`): `4×` concurrent shared-prefix `P=256->272 gen=6`: **`24/24` exact parity**, `radix_hits=4`, `saved_tok=1024`, `wall=582.24 ms`, `kv_leaks=0`, `hazards_avoided=14`.
+  - `--bench-sched` (`TP=2`, `gpus=4,5`): `8×` concurrent shared-prefix `P=256->272 gen=6` with mirrored per-rank `RadixTree` + VRAM prefix snapshots + L3 MQ: **`48/48` exact parity**, `radix_hits=8`, `saved_tok=2048`, `wall=4537.22 ms`, `kv_leaks=0`, `kfd_evicted_ms_delta=0 ms`.
+  - `--bench-sched` (`TP=4`, `gpus=4,5,6,7`): `8×` concurrent shared-prefix `P=256->272 gen=6` with mirrored per-rank `RadixTree` + VRAM prefix snapshots + L3 MQ: **`48/48` exact parity**, `radix_hits=8`, `saved_tok=2048`, `wall=4561.90 ms`, `kv_leaks=0`, `kfd_evicted_ms_delta=0 ms`.
+  - `--test-server`: passes `5/5` E2E loopback checks (`health+models+completions+chat_multimodal_sse+anthropic_sse`, `vision_calls=1`, `kv_leaks=0`, `kfd_evicted_ms_delta=0 ms`) on `TP=1` (`gpu=2`), `TP=2` (`gpus=4,5`), `--speculator none`, and inside `hix2:distroless` (`--security-opt seccomp=unconfined`).
+  - `--test-tp` (`TP=4`, `gpus=4,5,6,7`, synthetic): `vram_per_gpu=766 MiB`, `rank_diff=0`, `aborts=0`, `prefill_cos=0.987156`, `dec0_cos=0.989760`, `greedy_match=12/12`, `kfd_evicted_ms_delta=0 ms`.
   - `--test-ebpf`: `zig-out/ebpf/kfd_watch.bpf.o` (`em_bpf=true sections=34 maps=true probes=4`), `memlock_unlimited=true`, `compact_unevictable=0`, `allocstall_delta=0`, `compact_stall_delta=0`.
 - **Zero-ROCm Distroless Container (`hix2:distroless`):**
   - Base image: `gcr.io/distroless/static-debian12:nonroot`, **`25.7MB` disk usage** (**`4.68MB` content size**), static `x86_64-linux-musl` binary, zero ROCm libraries.

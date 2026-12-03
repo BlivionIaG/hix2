@@ -2481,6 +2481,7 @@ pub const MegaModel = struct {
 
     pub fn bindPersistentSeq(self: *MegaModel, seq_idx: usize) !void {
         if (self.worker_bound_seq == seq_idx) return;
+        if (self.worker_active) self.stopPersistentWorker();
         for (0..PagerMod.NUM_VISITS) |v| {
             self.visit_descs[v].block_table_va = self.pager.blockTableVaForSeq(v, seq_idx);
             self.visit_descs[v].k_state_va = self.pager.kStateVaForSeq(v, seq_idx);

@@ -301,6 +301,7 @@ pub const PrefillWorkspace = struct {
             pairs * (@sizeOf(u32) + @sizeOf(f32) + @sizeOf(i32) + H + @sizeOf(f32) + 2 * inter * 2 + H * 2) +
             max_ctas * @sizeOf(abi.Hix2MoeCtaInfo) +
             8 * v_size * @sizeOf(f32) +
+            8 * (@sizeOf(f32) + @sizeOf(u32)) +
             8 * NUM_TAPS * H * @sizeOf(u16) +
             32 * 1024 * 1024;
         var arena = try ArenaMod.VramArena.init(device, m.dev_idx, exact_bytes, kind);
@@ -360,8 +361,8 @@ pub const PrefillWorkspace = struct {
             .gu_s = try arena.alloc(pairs * 2 * inter * @sizeOf(u16), 64),
             .expert_outs_s = try arena.alloc(pairs * H * @sizeOf(u16), 64),
             .out_tok_s = try arena.alloc(@sizeOf(u32), 64),
-            .argmax_val_s = try arena.alloc(@sizeOf(f32), 64),
-            .argmax_idx_s = try arena.alloc(@sizeOf(u32), 64),
+            .argmax_val_s = try arena.alloc(8 * @sizeOf(f32), 64),
+            .argmax_idx_s = try arena.alloc(8 * @sizeOf(u32), 64),
             .verify_out_toks_s = try arena.alloc(8 * @sizeOf(u32), 64),
             .verify_logits_s = try arena.alloc(8 * v_size * @sizeOf(f32), 64),
             .verify_taps_s = try arena.alloc(8 * NUM_TAPS * H * @sizeOf(u16), 64),
@@ -1087,16 +1088,13 @@ const PrefillLoopState = struct {
 };
 
 fn adjustedVisitDesc(m: *const decode.MegaModel, v: usize, seq_idx: usize, kv_ch: usize) abi.Hix2VisitDesc {
-    const H = cfg.hidden_size;
+    _ = kv_ch;
     var vis = m.visit_descs[v];
-    if (seq_idx != 0) {
-        const max_l = m.pager.maxLogicalBlocksForVisit(v);
-        vis.block_table_va += @as(u64, seq_idx) * max_l * @sizeOf(u32);
-        vis.k_state_va += @as(u64, seq_idx) * 3 * kv_ch * @sizeOf(f32);
-        vis.v_state_va += @as(u64, seq_idx) * 3 * kv_ch * @sizeOf(f32);
-        vis.attn_state_va += @as(u64, seq_idx) * 3 * H * @sizeOf(f32);
-        vis.mlp_state_va += @as(u64, seq_idx) * 3 * H * @sizeOf(f32);
-    }
+    vis.block_table_va = m.pager.blockTableVaForSeq(v, seq_idx);
+    vis.k_state_va = m.pager.kStateVaForSeq(v, seq_idx);
+    vis.v_state_va = m.pager.vStateVaForSeq(v, seq_idx);
+    vis.attn_state_va = m.pager.attnStateVaForSeq(v, seq_idx);
+    vis.mlp_state_va = m.pager.mlpStateVaForSeq(v, seq_idx);
     return vis;
 }
 
@@ -1866,7 +1864,7 @@ fn runPrefillChunkCoreForSeq(
     }
 }
 
-pub fn runPrefillChunkTpEx(
+fn runPrefillChunkTpCore(
     models: []const *decode.MegaModel,
     workspaces: []const *PrefillWorkspace,
     queues: []const hal.QueueHandle,
@@ -1874,9 +1872,13 @@ pub fn runPrefillChunkTpEx(
     kernels: []const Phase3Kernels,
     tp_group: *p2p_tp.TpGroup,
     kv_mode: PagerMod.KvCacheMode,
+    seq_idx: usize,
     tokens: []const u32,
     pos: usize,
     capture_last: bool,
+    want_last_taps: bool,
+    verify_all_logits: bool,
+    verify_all_taps: bool,
     vis_embeds_vas: ?[]const u64,
     vis_pos_vas: ?[]const u64,
     vis_count: u32,
@@ -1887,6 +1889,7 @@ pub fn runPrefillChunkTpEx(
     if (vis_count > 0 and (vis_embeds_vas == null or vis_pos_vas == null)) return error.InvalidArgs;
     const cur_m = tokens.len;
     if (cur_m == 0 or cur_m > workspaces[0].max_chunk) return error.InvalidArgs;
+    if (verify_all_logits and cur_m > 8) return error.InvalidArgs;
 
     const H = cfg.hidden_size;
     const top_k = cfg.num_experts_per_tok;
@@ -1900,6 +1903,7 @@ pub fn runPrefillChunkTpEx(
     var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var out_tok_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+    var verify_out_tok_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var vocab_offsets: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
     var lst: [abi.HIX2_TP_MAX_WORLD]PrefillLoopState = @splat(PrefillLoopState{});
 
@@ -1907,13 +1911,14 @@ pub fn runPrefillChunkTpEx(
         const m = models[r];
         const ws = workspaces[r];
         try ws.arena.copyIn(m.device, ws.tokens_s, std.mem.sliceAsBytes(tokens));
-        try m.syncBlockTableForRange(pos, cur_m);
+        try m.syncBlockTableForSeqRange(seq_idx, pos, cur_m);
 
         o_out_vas[r] = ws.o_out_s.va;
         post_attn_vas[r] = ws.post_attn_s.va;
         val_vas[r] = ws.argmax_val_s.va;
         idx_vas[r] = ws.argmax_idx_s.va;
         out_tok_vas[r] = ws.out_tok_s.va;
+        verify_out_tok_vas[r] = ws.verify_out_toks_s.va;
         vocab_offsets[r] = m.vocab_start;
 
         const emb_args = abi.Hix2PrefillEmbedArgs{
@@ -1944,7 +1949,7 @@ pub fn runPrefillChunkTpEx(
 
     for (0..PagerMod.NUM_VISITS) |v| {
         for (0..w) |r| {
-            try submitVisitPreD1(models[r], workspaces[r], queues[r], kernels[r], kv_mode, 0, v, pos_u32, cur_m, capture_last, false, false, &lst[r]);
+            try submitVisitPreD1(models[r], workspaces[r], queues[r], kernels[r], kv_mode, seq_idx, v, pos_u32, cur_m, capture_last, (r == 0) and want_last_taps, (r == 0) and verify_all_taps, &lst[r]);
         }
         if (w > 1) {
             try tp_group.allReduceF16(o_out_vas[0..w], o_out_vas[0..w], cur_m * H, queues[0..w], sigs[0..w]);
@@ -1953,7 +1958,7 @@ pub fn runPrefillChunkTpEx(
             const m = models[r];
             const ws = workspaces[r];
             const k = kernels[r];
-            try submitVisitD2ToE(m, ws, queues[r], k, 0, v, pos_u32, cur_m, &lst[r]);
+            try submitVisitD2ToE(m, ws, queues[r], k, seq_idx, v, pos_u32, cur_m, &lst[r]);
             const mws_k = k.moe_weighted_sum_f32 orelse return error.KernelNotLoaded;
             const mw = MoeWeightedSumF16Args{
                 .expert_outs_va = ws.expert_outs_s.va,
@@ -1974,7 +1979,7 @@ pub fn runPrefillChunkTpEx(
             const ws = workspaces[r];
             const k = kernels[r];
             const lay = &m.layer_descs[ve.layer_idx];
-            const vis = m.visit_descs[v];
+            const vis = adjustedVisitDesc(m, v, seq_idx, @as(usize, m.num_kv_heads) * cfg.head_dim);
             const bs_stride: u32 = @intCast(ws.max_chunk * H);
             const scr_k = k.sconv_residual_f32 orelse return error.KernelNotLoaded;
             const scr = abi.Hix2PrefillSconvResArgs{
@@ -2001,12 +2006,75 @@ pub fn runPrefillChunkTpEx(
                 .m_tokens = cur_m_u32,
                 .hidden_size = H,
             };
-            const wait_this_visit = (!capture_last) and (v + 1 == PagerMod.NUM_VISITS);
+            const wait_this_visit = (!capture_last and !verify_all_logits) and (v + 1 == PagerMod.NUM_VISITS);
             try m.device.submitKernel(queues[r], scom_k, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scom), if (wait_this_visit) &sigs[r] else null);
         }
     }
 
-    if (capture_last) {
+    if (verify_all_logits) {
+        for (0..w) |r| {
+            const m = models[r];
+            const ws = workspaces[r];
+            const k = kernels[r];
+            const bs_stride: u32 = @intCast(ws.max_chunk * H);
+            const v_loc: u32 = m.vocab_local;
+
+            const far = abi.Hix2PrefillAttnResArgs{
+                .block_states_va = ws.block_states_s.va,
+                .partial_va = ws.hidden_s.va,
+                .query_va = m.final_ar_q_va,
+                .norm_w_va = 0,
+                .out_f32_va = ws.ar_qkv_s.va,
+                .out_f16_va = 0,
+                .m_tokens = cur_m_u32,
+                .n_blocks = lst[r].n_blocks,
+                .num_queries = 1,
+                .hidden_size = H,
+                .block_stride_elems = bs_stride,
+                .tok_stride_elems = H,
+                .eps = cfg.rms_norm_eps,
+                .pad = 0,
+            };
+            try m.device.submitKernel(queues[r], k.attn_res, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&far), null);
+
+            for (0..cur_m) |ti| {
+                const tap_va = if (r == 0 and verify_all_taps) (ws.verify_taps_s.va + (@as(u64, ti) * NUM_TAPS + 3) * H * @sizeOf(u16)) else 0;
+                const fn_args = abi.Hix2PrefillFinalNormArgs{
+                    .in_f32_va = ws.ar_qkv_s.va + @as(u64, ti) * H * @sizeOf(f32),
+                    .norm_w_va = m.final_norm_w_va,
+                    .out_f16_va = ws.hq_s.va + @as(u64, ti) * H * @sizeOf(u16),
+                    .tap_bf16_va = tap_va,
+                    .hidden_size = H,
+                    .write_tap = if (r == 0 and verify_all_taps) 1 else 0,
+                    .rms_eps = cfg.rms_norm_eps,
+                    .pad = 0,
+                };
+                try m.device.submitKernel(queues[r], k.final_norm_tap, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fn_args), null);
+            }
+
+            const lm_seg = [_]abi.Hix2DenseGemmSeg{
+                .{ .x_va = ws.hq_s.va, .w_va = m.lm_head_w_va, .out_va = ws.verify_logits_s.va, .g_begin = 0, .g_end = 0, .n_rows = v_loc, .ldx = H, .ldo = v_loc, .out_f32 = 1 },
+            };
+            try submitDenseGemm(m.device, queues[r], k, cur_m_u32, H, &lm_seg, true);
+
+            const sav_k = k.softcap_argmax_val orelse return error.KernelNotLoaded;
+            for (0..cur_m) |ti| {
+                const sav = SoftcapArgmaxValArgs{
+                    .logits_va = ws.verify_logits_s.va + @as(u64, ti) * v_loc * @sizeOf(f32),
+                    .out_val_va = ws.argmax_val_s.va + @as(u64, ti) * @sizeOf(f32),
+                    .out_idx_va = (if (w == 1) ws.verify_out_toks_s.va else ws.argmax_idx_s.va) + @as(u64, ti) * @sizeOf(u32),
+                    .vocab_size = v_loc,
+                    .softcap = SOFTCAP,
+                };
+                try m.device.submitKernel(queues[r], sav_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sav), if (w == 1 and ti + 1 == cur_m) &sigs[r] else null);
+            }
+        }
+        if (w > 1) {
+            try tp_group.argmaxF32(val_vas[0..w], idx_vas[0..w], verify_out_tok_vas[0..w], vocab_offsets[0..w], cur_m, queues[0..w], sigs[0..w]);
+        } else {
+            try models[0].device.waitSignal(queues[0], &sigs[0], 60_000_000_000);
+        }
+    } else if (capture_last) {
         const last_off = @as(u64, cur_m - 1) * H * @sizeOf(f32);
         for (0..w) |r| {
             const m = models[r];
@@ -2037,9 +2105,9 @@ pub fn runPrefillChunkTpEx(
                 .in_f32_va = m.state_struct.ar_qkv_va,
                 .norm_w_va = m.final_norm_w_va,
                 .out_f16_va = m.state_struct.hq_va,
-                .tap_bf16_va = 0,
+                .tap_bf16_va = if (r == 0 and want_last_taps) (m.taps_bf16_slice.va + 3 * H * @sizeOf(u16)) else 0,
                 .hidden_size = H,
-                .write_tap = 0,
+                .write_tap = if (r == 0 and want_last_taps) 1 else 0,
                 .rms_eps = cfg.rms_norm_eps,
                 .pad = 0,
             };
@@ -2079,6 +2147,42 @@ pub fn runPrefillChunkTpEx(
     }
 }
 
+pub fn runPrefillChunkTpEx(
+    models: []const *decode.MegaModel,
+    workspaces: []const *PrefillWorkspace,
+    queues: []const hal.QueueHandle,
+    sigs: []hal.Signal,
+    kernels: []const Phase3Kernels,
+    tp_group: *p2p_tp.TpGroup,
+    kv_mode: PagerMod.KvCacheMode,
+    tokens: []const u32,
+    pos: usize,
+    capture_last: bool,
+    vis_embeds_vas: ?[]const u64,
+    vis_pos_vas: ?[]const u64,
+    vis_count: u32,
+) !void {
+    return runPrefillChunkTpCore(
+        models,
+        workspaces,
+        queues,
+        sigs,
+        kernels,
+        tp_group,
+        kv_mode,
+        0,
+        tokens,
+        pos,
+        capture_last,
+        false,
+        false,
+        false,
+        vis_embeds_vas,
+        vis_pos_vas,
+        vis_count,
+    );
+}
+
 pub fn runPrefillChunkTp(
     models: []const *decode.MegaModel,
     workspaces: []const *PrefillWorkspace,
@@ -2092,6 +2196,107 @@ pub fn runPrefillChunkTp(
     capture_last: bool,
 ) !void {
     return runPrefillChunkTpEx(models, workspaces, queues, sigs, kernels, tp_group, kv_mode, tokens, pos, capture_last, null, null, 0);
+}
+
+pub fn runPrefillSeqRange48VisitTpEx(
+    models: []const *decode.MegaModel,
+    workspaces: []const *PrefillWorkspace,
+    queues: []const hal.QueueHandle,
+    sigs: []hal.Signal,
+    kernels: []const Phase3Kernels,
+    tp_group: *p2p_tp.TpGroup,
+    kv_mode: PagerMod.KvCacheMode,
+    seq_idx: usize,
+    start_pos: usize,
+    tokens: []const u32,
+    capture_last: bool,
+    vis_embeds_vas: ?[]const u64,
+    vis_pos_vas: ?[]const u64,
+    vis_count: u32,
+    out_taps_bf16: ?[]u16,
+    out_token: ?*u32,
+) !void {
+    const w: usize = @intCast(tp_group.world);
+    if (tokens.len == 0 or tokens.len > workspaces[0].max_chunk) return error.InvalidArgs;
+    for (0..w) |r| {
+        try models[r].syncBlockTableForSeqRange(seq_idx, start_pos, tokens.len + 2);
+    }
+    try runPrefillChunkTpCore(
+        models,
+        workspaces,
+        queues,
+        sigs,
+        kernels,
+        tp_group,
+        kv_mode,
+        seq_idx,
+        tokens,
+        start_pos,
+        capture_last,
+        out_taps_bf16 != null,
+        false,
+        false,
+        vis_embeds_vas,
+        vis_pos_vas,
+        vis_count,
+    );
+    if (out_taps_bf16) |ot| {
+        try models[0].device.copyD2H(std.mem.sliceAsBytes(ot), models[0].arena.buf, models[0].taps_bf16_slice.offset);
+    }
+    if (out_token) |otok| {
+        var tok_arr: [1]u32 = undefined;
+        try workspaces[0].arena.copyOut(models[0].device, std.mem.sliceAsBytes(&tok_arr), workspaces[0].out_tok_s);
+        otok.* = tok_arr[0];
+    }
+}
+
+pub fn runVerifySeqRange48VisitTp(
+    models: []const *decode.MegaModel,
+    workspaces: []const *PrefillWorkspace,
+    queues: []const hal.QueueHandle,
+    sigs: []hal.Signal,
+    kernels: []const Phase3Kernels,
+    tp_group: *p2p_tp.TpGroup,
+    kv_mode: PagerMod.KvCacheMode,
+    seq_idx: usize,
+    start_pos: usize,
+    tokens: []const u32,
+    out_tokens: []u32,
+    out_all_taps_bf16: ?[]u16,
+) !void {
+    const H = cfg.hidden_size;
+    const w: usize = @intCast(tp_group.world);
+    if (tokens.len == 0 or tokens.len > 8 or tokens.len > workspaces[0].max_chunk) return error.InvalidArgs;
+    if (out_tokens.len != tokens.len) return error.InvalidArgs;
+    if (out_all_taps_bf16) |ot| {
+        if (ot.len != tokens.len * NUM_TAPS * H) return error.InvalidArgs;
+    }
+    for (0..w) |r| {
+        try models[r].syncBlockTableForSeqRange(seq_idx, start_pos, tokens.len + 2);
+    }
+    try runPrefillChunkTpCore(
+        models,
+        workspaces,
+        queues,
+        sigs,
+        kernels,
+        tp_group,
+        kv_mode,
+        seq_idx,
+        tokens,
+        start_pos,
+        false,
+        false,
+        true,
+        out_all_taps_bf16 != null,
+        null,
+        null,
+        0,
+    );
+    try models[0].device.copyD2H(std.mem.sliceAsBytes(out_tokens), workspaces[0].arena.buf, workspaces[0].verify_out_toks_s.offset);
+    if (out_all_taps_bf16) |ot| {
+        try models[0].device.copyD2H(std.mem.sliceAsBytes(ot), workspaces[0].arena.buf, workspaces[0].verify_taps_s.offset);
+    }
 }
 
 pub fn runVerifyRange48Visit(
@@ -2283,7 +2488,7 @@ pub const SeqPrefixSnapshot = struct {
 
     pub fn init(allocator: std.mem.Allocator, m: *const decode.MegaModel, prefix_tokens: usize) !SeqPrefixSnapshot {
         const H = cfg.hidden_size;
-        const kv_ch = cfg.num_key_value_heads * cfg.head_dim;
+        const kv_ch = @as(usize, m.num_kv_heads) * cfg.head_dim;
         const k_bytes = 3 * kv_ch * @sizeOf(f32);
         const h_bytes = 3 * H * @sizeOf(f32);
         const swa_blks = @min((prefix_tokens + PagerMod.BLOCK_SIZE - 1) / PagerMod.BLOCK_SIZE, cfg.sliding_window_size / PagerMod.BLOCK_SIZE);
@@ -2331,7 +2536,7 @@ pub const SeqPrefixSnapshot = struct {
 
     pub fn saveFromSeq(self: *SeqPrefixSnapshot, m: *const decode.MegaModel, seq_idx: usize) !void {
         const H = cfg.hidden_size;
-        const kv_ch = cfg.num_key_value_heads * cfg.head_dim;
+        const kv_ch = @as(usize, m.num_kv_heads) * cfg.head_dim;
         const k_bytes = 3 * kv_ch * @sizeOf(f32);
         const h_bytes = 3 * H * @sizeOf(f32);
         const blk_bytes = m.pager.block_bytes;
@@ -2353,7 +2558,7 @@ pub const SeqPrefixSnapshot = struct {
 
     pub fn restoreToSeq(self: *const SeqPrefixSnapshot, m: *decode.MegaModel, seq_idx: usize) !void {
         const H = cfg.hidden_size;
-        const kv_ch = cfg.num_key_value_heads * cfg.head_dim;
+        const kv_ch = @as(usize, m.num_kv_heads) * cfg.head_dim;
         const k_bytes = 3 * kv_ch * @sizeOf(f32);
         const h_bytes = 3 * H * @sizeOf(f32);
         const blk_bytes = m.pager.block_bytes;
@@ -2401,7 +2606,7 @@ pub const VramSeqSnapshot = struct {
 
     pub fn init(device: hal.DeviceHAL, m: *const decode.MegaModel, prefix_tokens: usize) !VramSeqSnapshot {
         const H = cfg.hidden_size;
-        const kv_ch = cfg.num_key_value_heads * cfg.head_dim;
+        const kv_ch = @as(usize, m.num_kv_heads) * cfg.head_dim;
         const k_bytes = 3 * kv_ch * @sizeOf(f32);
         const h_bytes = 3 * H * @sizeOf(f32);
         const blk_bytes = m.pager.block_bytes;
@@ -2435,7 +2640,7 @@ pub const VramSeqSnapshot = struct {
                 cursor += swa_blks * blk_bytes;
             }
         }
-        snap.buf = try device.allocMem(0, std.mem.alignForward(usize, cursor, 4096), m.arena.buf.kind);
+        snap.buf = try device.allocMem(m.dev_idx, std.mem.alignForward(usize, cursor, 4096), m.arena.buf.kind);
         return snap;
     }
 

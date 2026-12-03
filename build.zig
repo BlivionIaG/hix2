@@ -240,6 +240,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_batched_rel_attn_split", .max_vgprs = "64", .require_insns = &.{ "v_dot2c_f32_f16|v_dot2_f32_f16", "v_dot4c_i32_i8|v_dot4_i32_i8" } },
         .{ .name = "hix2_batched_rel_attn_reduce", .max_vgprs = "32" },
         .{ .name = "hix2_batched_sconv_res", .max_vgprs = "48" },
+        .{ .name = "hix2_batched_sconv_res_attn_f32", .max_vgprs = "48" },
+        .{ .name = "hix2_batched_sconv_res_f32", .max_vgprs = "48" },
         .{ .name = "hix2_batched_moe_group", .max_vgprs = "48" },
         .{ .name = "hix2_batched_moe_fwht_scale", .max_vgprs = "64", .require_insns = &.{"ds_bpermute_b32|v_permlanex16_b32|ds_swizzle_b32"} },
         .{ .name = "hix2_batched_hi2_moe", .max_vgprs = "128", .require_insns = &.{ "v_perm_b32", "v_dot2c_f32_f16|v_dot2_f32_f16" } },

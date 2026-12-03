@@ -46,9 +46,12 @@ pub const TpRuntime = struct {
     group: p2p_tp.TpGroup,
     models: [abi.HIX2_TP_MAX_WORLD]decode.MegaModel = undefined,
     workspaces: [abi.HIX2_TP_MAX_WORLD]prefill.PrefillWorkspace = undefined,
+    b_workspaces: [abi.HIX2_TP_MAX_WORLD]batched_decode.BatchedDecodeWorkspace = undefined,
     queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
     sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined,
     kernels: [abi.HIX2_TP_MAX_WORLD]prefill.Phase3Kernels = undefined,
+    b_kernels: [abi.HIX2_TP_MAX_WORLD]batched_decode.BatchedDecodeKernels = undefined,
+    radices: [abi.HIX2_TP_MAX_WORLD]RadixMod.RadixTree = undefined,
 };
 
 pub const ActiveRequest = struct {
@@ -91,12 +94,14 @@ pub const TokenDelta = struct {
 
 const SnapSlot = struct {
     used: bool = false,
-    snap: prefill.SeqPrefixSnapshot = undefined,
+    world: u32 = 1,
+    snaps: [abi.HIX2_TP_MAX_WORLD]prefill.SeqPrefixSnapshot = undefined,
 };
 
 const VramSnapSlot = struct {
     used: bool = false,
-    snap: prefill.VramSeqSnapshot = undefined,
+    world: u32 = 1,
+    snaps: [abi.HIX2_TP_MAX_WORLD]prefill.VramSeqSnapshot = undefined,
 };
 
 pub const PendingQueueItem = struct {
@@ -133,7 +138,7 @@ pub const ContinuousBatchEngine = struct {
     hazards: HazardsMod.HazardTracker,
     snaps: [MAX_SNAPSHOTS]SnapSlot = @splat(.{}),
     vram_snaps: [MAX_SNAPSHOTS]VramSnapSlot = @splat(.{}),
-    spec_snap: ?prefill.VramSeqSnapshot = null,
+    spec_snaps: [abi.HIX2_TP_MAX_WORLD]?prefill.VramSeqSnapshot = @splat(null),
     vis_owner_slot: ?usize = null,
     slots: [MAX_ACTIVE_SEQS]ActiveRequest = @splat(.{}),
     waiting: std.ArrayList(PendingQueueItem),
@@ -324,11 +329,13 @@ pub const ContinuousBatchEngine = struct {
         topo: hal.TopologyInfo,
         mem_kind: hal.MemKind,
         pack_path: ?[]const u8,
+        draft_vocab_path: ?[]const u8,
         kv_mode: PagerMod.KvCacheMode,
         gpu_list: []const u32,
         p3_k: prefill.Phase3Kernels,
         bk: batched_decode.BatchedDecodeKernels,
         vk_opt: ?vision.VisionKernels,
+        dk_opt: ?dspark.DsparkKernels,
         blocks_per_visit: usize,
         max_seq_len: usize,
     ) !ContinuousBatchEngine {
@@ -342,11 +349,11 @@ pub const ContinuousBatchEngine = struct {
         errdefer device.freeSignal(0, sig);
 
         var m0 = if (pack_path) |pfp|
-            try decode.MegaModel.initFromPackSharded(allocator, device, 0, mem_kind, pfp, kv_mode, 1, blocks_per_visit, max_seq_len, false, @intCast(w), 0, tp_grp.state_vas[0])
+            try decode.MegaModel.initFromPackSharded(allocator, device, 0, mem_kind, pfp, kv_mode, MAX_ACTIVE_SEQS, blocks_per_visit, max_seq_len, false, @intCast(w), 0, tp_grp.state_vas[0])
         else
-            try decode.MegaModel.initSharded(allocator, device, 0, mem_kind, kv_mode, 1, blocks_per_visit, max_seq_len, @intCast(w), 0, tp_grp.state_vas[0]);
+            try decode.MegaModel.initSharded(allocator, device, 0, mem_kind, kv_mode, MAX_ACTIVE_SEQS, blocks_per_visit, max_seq_len, @intCast(w), 0, tp_grp.state_vas[0]);
         errdefer m0.deinit();
-        try m0.resetForKvMode(kv_mode);
+        try m0.resetAllSeqsForKvMode(kv_mode);
 
         var p_ws0 = try prefill.PrefillWorkspace.init(device, mem_kind, 256, &m0);
         errdefer p_ws0.deinit(device);
@@ -362,7 +369,11 @@ pub const ContinuousBatchEngine = struct {
         var s_init: usize = 1;
         var m_init: usize = 1;
         var ws_init: usize = 1;
+        var bws_init: usize = 1;
+        var rad_init: usize = 1;
         errdefer {
+            for (1..rad_init) |r| tp.radices[r].deinit();
+            for (1..bws_init) |r| tp.b_workspaces[r].deinit(device);
             for (1..ws_init) |r| tp.workspaces[r].deinit(device);
             for (1..m_init) |r| tp.models[r].deinit();
             for (1..s_init) |r| device.freeSignal(@intCast(r), tp.sigs[r]);
@@ -371,6 +382,7 @@ pub const ContinuousBatchEngine = struct {
 
         for (1..w) |r| {
             tp.kernels[r] = try prefill.loadPhase3KernelsForDev(allocator, io, device, hsaco_dir, @intCast(r), vk_opt != null);
+            tp.b_kernels[r] = try batched_decode.loadBatchedDecodeKernelsForDev(allocator, io, device, hsaco_dir, @intCast(r), tp.kernels[r]);
             tp.queues[r] = try device.createQueue(@intCast(r), .high);
             q_init = r + 1;
             tp.sigs[r] = try device.allocSignal(@intCast(r));
@@ -379,34 +391,62 @@ pub const ContinuousBatchEngine = struct {
             try device.waitSignal(tp.queues[r], &tp.sigs[r], 5_000_000_000);
 
             tp.models[r] = if (pack_path) |pfp|
-                try decode.MegaModel.initFromPackSharded(allocator, device, @intCast(r), mem_kind, pfp, kv_mode, 1, blocks_per_visit, max_seq_len, false, @intCast(w), @intCast(r), tp_grp.state_vas[r])
+                try decode.MegaModel.initFromPackSharded(allocator, device, @intCast(r), mem_kind, pfp, kv_mode, MAX_ACTIVE_SEQS, blocks_per_visit, max_seq_len, false, @intCast(w), @intCast(r), tp_grp.state_vas[r])
             else
-                try decode.MegaModel.initSharded(allocator, device, @intCast(r), mem_kind, kv_mode, 1, blocks_per_visit, max_seq_len, @intCast(w), @intCast(r), tp_grp.state_vas[r]);
+                try decode.MegaModel.initSharded(allocator, device, @intCast(r), mem_kind, kv_mode, MAX_ACTIVE_SEQS, blocks_per_visit, max_seq_len, @intCast(w), @intCast(r), tp_grp.state_vas[r]);
             m_init = r + 1;
-            try tp.models[r].resetForKvMode(kv_mode);
+            try tp.models[r].resetAllSeqsForKvMode(kv_mode);
 
             tp.workspaces[r] = try prefill.PrefillWorkspace.init(device, mem_kind, 256, &tp.models[r]);
             ws_init = r + 1;
+
+            tp.b_workspaces[r] = try batched_decode.BatchedDecodeWorkspace.init(device, mem_kind, &tp.models[r]);
+            bws_init = r + 1;
+
+            tp.radices[r] = RadixMod.RadixTree.init(allocator);
+            rad_init = r + 1;
         }
 
         var q1_opt: ?hal.QueueHandle = null;
         var q1_sig_opt: ?hal.Signal = null;
         var vm_opt: ?vision.VisionModel = null;
+        var dm_opt: ?dspark.DsparkModel = null;
         errdefer {
+            if (dm_opt) |*dv| dv.deinit();
             if (vm_opt) |*vv| vv.deinit();
             if (q1_sig_opt) |qs| device.freeSignal(0, qs);
             if (q1_opt) |qh| device.destroyQueue(qh);
         }
-        if (vk_opt != null) {
+        if (vk_opt != null or dk_opt != null) {
             if (pack_path) |pfp| {
                 var stream = try hix2pack.Hix2PackStream.open(allocator, pfp, true, false);
                 defer stream.deinit();
-                if ((stream.header.meta.flags & 1) != 0) {
+                const flags = stream.header.meta.flags;
+                if (vk_opt != null and (flags & 1) != 0) {
                     q1_opt = try device.createQueue(0, .normal);
                     q1_sig_opt = try device.allocSignal(0);
                     vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, 256, 4);
                 }
-            } else {
+                if (dk_opt != null and (flags & 2) != 0) {
+                    var hot_ids: ?[]u32 = null;
+                    defer if (hot_ids) |hi| allocator.free(hi);
+                    if (draft_vocab_path) |dvp| {
+                        hot_ids = try dspark.loadNpyInt32File(allocator, io, dvp);
+                    }
+                    dm_opt = try dspark.DsparkModel.initFromPack(
+                        allocator,
+                        device,
+                        mem_kind,
+                        &stream,
+                        m0.embed_table_va,
+                        m0.embed_norm_w_va,
+                        0,
+                        hot_ids,
+                        2,
+                        max_seq_len,
+                    );
+                }
+            } else if (vk_opt != null) {
                 q1_opt = try device.createQueue(0, .normal);
                 q1_sig_opt = try device.allocSignal(0);
                 vm_opt = try vision.VisionModel.initSynthetic(allocator, device, mem_kind, .{
@@ -436,16 +476,18 @@ pub const ContinuousBatchEngine = struct {
             .vm = vm_opt,
             .q1 = q1_opt,
             .q1_sig = q1_sig_opt,
+            .dk = dk_opt,
+            .dm = dm_opt,
             .radix = RadixMod.RadixTree.init(allocator),
             .hazards = HazardsMod.HazardTracker.init(),
             .waiting = std.ArrayList(PendingQueueItem).empty,
             .deltas = std.ArrayList(TokenDelta).empty,
-            .enable_dspark = false,
+            .enable_dspark = (dm_opt != null),
             .tp = tp,
         };
     }
 
-    pub fn deinit(self: *ContinuousBatchEngine) void {
+    fn stopAllPersistentWorkers(self: *ContinuousBatchEngine) void {
         if (self.tp) |*tp| {
             const w: usize = @intCast(tp.world);
             for (1..w) |r| {
@@ -453,10 +495,16 @@ pub const ContinuousBatchEngine = struct {
             }
         }
         self.m.stopPersistentWorker();
+    }
+
+    pub fn deinit(self: *ContinuousBatchEngine) void {
+        self.stopAllPersistentWorkers();
         self.clearRadixCache();
-        if (self.spec_snap) |*sp| {
-            sp.deinit(self.device);
-            self.spec_snap = null;
+        for (&self.spec_snaps) |*sp_opt| {
+            if (sp_opt.*) |*sp| {
+                sp.deinit(self.device);
+                sp_opt.* = null;
+            }
         }
         for (&self.slots) |*sl| {
             if (sl.in_use) {
@@ -481,6 +529,8 @@ pub const ContinuousBatchEngine = struct {
         if (self.tp) |*tp| {
             const w: usize = @intCast(tp.world);
             for (1..w) |r| {
+                tp.radices[r].deinit();
+                tp.b_workspaces[r].deinit(self.device);
                 tp.workspaces[r].deinit(self.device);
                 tp.models[r].deinit();
                 self.device.freeSignal(@intCast(r), tp.sigs[r]);
@@ -497,15 +547,25 @@ pub const ContinuousBatchEngine = struct {
 
     pub fn clearRadixCache(self: *ContinuousBatchEngine) void {
         _ = self.radix.clearAll(&self.m.pager);
+        if (self.tp) |*tp| {
+            const w: usize = @intCast(tp.world);
+            for (1..w) |r| {
+                _ = tp.radices[r].clearAll(&tp.models[r].pager);
+            }
+        }
         for (&self.snaps) |*ss| {
             if (ss.used) {
-                ss.snap.deinit(self.allocator);
+                for (0..ss.world) |r| {
+                    ss.snaps[r].deinit(self.allocator);
+                }
                 ss.used = false;
             }
         }
         for (&self.vram_snaps) |*vs| {
             if (vs.used) {
-                vs.snap.deinit(self.device);
+                for (0..vs.world) |r| {
+                    vs.snaps[r].deinit(self.device);
+                }
                 vs.used = false;
             }
         }
@@ -575,7 +635,7 @@ pub const ContinuousBatchEngine = struct {
     }
 
     fn useVramSnaps(self: *const ContinuousBatchEngine) bool {
-        return self.p3_k.copy_bytes_u32 != null and self.m.is_real_weights;
+        return self.p3_k.copy_bytes_u32 != null and (self.m.is_real_weights or self.tp != null);
     }
 
     fn allocSnapSlot(self: *ContinuousBatchEngine) ?u32 {
@@ -589,6 +649,93 @@ pub const ContinuousBatchEngine = struct {
             if (!ss.used) return @intCast(idx);
         }
         return null;
+    }
+
+    fn savePrefixSnapToSlot(self: *ContinuousBatchEngine, seq_idx: usize, prefix_len: usize, ss_idx: u32) !void {
+        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        if (self.useVramSnaps()) {
+            var vs = VramSnapSlot{ .used = true, .world = @intCast(w) };
+            var inited: usize = 0;
+            errdefer {
+                for (0..inited) |r| vs.snaps[r].deinit(self.device);
+            }
+            for (0..w) |r| {
+                const m: *const decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
+                const q = if (r == 0) self.q else self.tp.?.queues[r];
+                const sig = if (r == 0) &self.sig else &self.tp.?.sigs[r];
+                const copy_k = if (r == 0) self.p3_k.copy_bytes_u32.? else self.tp.?.kernels[r].copy_bytes_u32.?;
+                vs.snaps[r] = try prefill.VramSeqSnapshot.init(self.device, m, prefix_len);
+                inited = r + 1;
+                try vs.snaps[r].saveFromSeq(m, q, sig, copy_k, seq_idx);
+            }
+            self.vram_snaps[ss_idx] = vs;
+        } else {
+            var cs = SnapSlot{ .used = true, .world = @intCast(w) };
+            var inited: usize = 0;
+            errdefer {
+                for (0..inited) |r| cs.snaps[r].deinit(self.allocator);
+            }
+            for (0..w) |r| {
+                const m: *const decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
+                cs.snaps[r] = try prefill.SeqPrefixSnapshot.init(self.allocator, m, prefix_len);
+                inited = r + 1;
+                try cs.snaps[r].saveFromSeq(m, seq_idx);
+            }
+            self.snaps[ss_idx] = cs;
+        }
+    }
+
+    fn restorePrefixSnapToSeq(self: *ContinuousBatchEngine, ss_idx: u32, matched_tokens: usize, seq_idx: usize) !bool {
+        if (ss_idx >= MAX_SNAPSHOTS) return false;
+        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        if (self.useVramSnaps()) {
+            const vs = &self.vram_snaps[ss_idx];
+            if (!vs.used or vs.world != w) return false;
+            self.stopAllPersistentWorkers();
+            for (0..w) |r| {
+                const m: *decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
+                const q = if (r == 0) self.q else self.tp.?.queues[r];
+                const sig = if (r == 0) &self.sig else &self.tp.?.sigs[r];
+                const copy_k = if (r == 0) self.p3_k.copy_bytes_u32.? else self.tp.?.kernels[r].copy_bytes_u32.?;
+                try vs.snaps[r].restoreToSeq(m, q, sig, copy_k, seq_idx);
+            }
+            return true;
+        } else {
+            const cs = &self.snaps[ss_idx];
+            if (!cs.used or cs.world != w or matched_tokens > cfg.sliding_window_size) return false;
+            for (0..w) |r| {
+                const m: *decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
+                try cs.snaps[r].restoreToSeq(m, seq_idx);
+            }
+            return true;
+        }
+    }
+
+    fn saveSpecSnaps(self: *ContinuousBatchEngine, seq_idx: usize) !void {
+        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        for (0..w) |r| {
+            const m: *const decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
+            const q = if (r == 0) self.q else self.tp.?.queues[r];
+            const sig = if (r == 0) &self.sig else &self.tp.?.sigs[r];
+            const copy_k = if (r == 0) self.p3_k.copy_bytes_u32.? else self.tp.?.kernels[r].copy_bytes_u32.?;
+            if (self.spec_snaps[r] == null or self.spec_snaps[r].?.prefix_tokens < cfg.sliding_window_size) {
+                if (self.spec_snaps[r]) |*sp| sp.deinit(self.device);
+                self.spec_snaps[r] = try prefill.VramSeqSnapshot.init(self.device, m, cfg.sliding_window_size);
+            }
+            try self.spec_snaps[r].?.saveFromSeq(m, q, sig, copy_k, seq_idx);
+        }
+    }
+
+    fn restoreSpecSnapsAndTruncate(self: *ContinuousBatchEngine, seq_idx: usize, pos_before: usize) !void {
+        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        for (0..w) |r| {
+            const m: *decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
+            const q = if (r == 0) self.q else self.tp.?.queues[r];
+            const sig = if (r == 0) &self.sig else &self.tp.?.sigs[r];
+            const copy_k = if (r == 0) self.p3_k.copy_bytes_u32.? else self.tp.?.kernels[r].copy_bytes_u32.?;
+            try self.spec_snaps[r].?.restoreToSeq(m, q, sig, copy_k, seq_idx);
+            m.pager.truncateSequence(seq_idx, pos_before);
+        }
     }
 
     fn runAsyncVisionIfNeeded(self: *ContinuousBatchEngine, item: *PendingQueueItem) !u32 {
@@ -611,7 +758,7 @@ pub const ContinuousBatchEngine = struct {
 
         const max_allowed_cells: u32 = if (vm.cfg.dim == 1024) 256 else 32;
         if (plan.num_cells > max_allowed_cells or prep.grid_thw.len > 4) return 0;
-        self.m.stopPersistentWorker();
+        self.stopAllPersistentWorkers();
         try vm.encodeAsync(q1, vk, prep.pixels_f16, &plan, q1_sig);
         try self.device.submitBarrier(self.q, &.{q1_sig.*}, null);
         self.total_vision_calls += 1;
@@ -622,14 +769,10 @@ pub const ContinuousBatchEngine = struct {
         while (self.waiting.items.len > 0) {
             if (self.waiting.items[0].images.len > 0 and self.vis_owner_slot != null) break;
             var free_slot: ?usize = null;
-            if (self.tp != null) {
-                if (!self.slots[0].in_use) free_slot = 0;
-            } else {
-                for (self.slots, 0..) |sl, i| {
-                    if (!sl.in_use) {
-                        free_slot = i;
-                        break;
-                    }
+            for (self.slots, 0..) |sl, i| {
+                if (!sl.in_use) {
+                    free_slot = i;
+                    break;
                 }
             }
             const s_idx = free_slot orelse break;
@@ -645,34 +788,34 @@ pub const ContinuousBatchEngine = struct {
 
             var start_pos: usize = 0;
             var snap_target: usize = 0;
-            if (self.tp == null) {
-                const match = try self.radix.bindPrefixToSeq(&self.m.pager, s_idx, item.prompt_tokens);
-                if (match.matched_tokens > 0 and match.matched_tokens < item.prompt_tokens.len) {
-                    if (match.snapshot_slot) |ss| {
-                        if (self.useVramSnaps()) {
-                            if (ss < MAX_SNAPSHOTS and self.vram_snaps[ss].used and match.snapshot_tokens == match.matched_tokens) {
-                                self.m.stopPersistentWorker();
-                                try self.vram_snaps[ss].snap.restoreToSeq(&self.m, self.q, &self.sig, self.p3_k.copy_bytes_u32.?, s_idx);
-                                start_pos = match.matched_tokens;
-                                self.total_radix_hits += 1;
-                                self.total_prefill_tokens_saved += start_pos;
-                            }
-                        } else if (ss < MAX_SNAPSHOTS and self.snaps[ss].used and match.snapshot_tokens == match.matched_tokens and match.matched_tokens <= cfg.sliding_window_size) {
-                            try self.snaps[ss].snap.restoreToSeq(&self.m, s_idx);
-                            start_pos = match.matched_tokens;
-                            self.total_radix_hits += 1;
-                            self.total_prefill_tokens_saved += start_pos;
-                        }
+            const match = try self.radix.bindPrefixToSeq(&self.m.pager, s_idx, item.prompt_tokens);
+            if (self.tp) |*tp| {
+                const w: usize = @intCast(tp.world);
+                for (1..w) |r| {
+                    const m_r = try tp.radices[r].bindPrefixToSeq(&tp.models[r].pager, s_idx, item.prompt_tokens);
+                    std.debug.assert(m_r.matched_tokens == match.matched_tokens and m_r.snapshot_slot == match.snapshot_slot);
+                }
+            }
+            if (match.matched_tokens > 0 and match.matched_tokens < item.prompt_tokens.len) {
+                if (match.snapshot_slot) |ss| {
+                    if (match.snapshot_tokens == match.matched_tokens and try self.restorePrefixSnapToSeq(ss, match.matched_tokens, s_idx)) {
+                        start_pos = match.matched_tokens;
+                        self.total_radix_hits += 1;
+                        self.total_prefill_tokens_saved += start_pos;
                     }
                 }
-                if (start_pos == 0 and match.matched_tokens > 0) {
-                    self.m.pager.freeSequence(s_idx);
+            }
+            if (start_pos == 0 and match.matched_tokens > 0) {
+                self.m.pager.freeSequence(s_idx);
+                if (self.tp) |*tp| {
+                    const w: usize = @intCast(tp.world);
+                    for (1..w) |r| tp.models[r].pager.freeSequence(s_idx);
                 }
-                const max_blk_prefix = ((item.prompt_tokens.len - 1) / RadixMod.BLOCK_SIZE) * RadixMod.BLOCK_SIZE;
-                const snap_cap: usize = if (self.useVramSnaps()) item.prompt_tokens.len else cfg.sliding_window_size;
-                if (start_pos == 0 and max_blk_prefix >= RadixMod.BLOCK_SIZE and max_blk_prefix <= snap_cap) {
-                    snap_target = max_blk_prefix;
-                }
+            }
+            const max_blk_prefix = ((item.prompt_tokens.len - 1) / RadixMod.BLOCK_SIZE) * RadixMod.BLOCK_SIZE;
+            const snap_cap: usize = if (self.useVramSnaps()) item.prompt_tokens.len else cfg.sliding_window_size;
+            if (start_pos == 0 and max_blk_prefix >= RadixMod.BLOCK_SIZE and max_blk_prefix <= snap_cap) {
+                snap_target = max_blk_prefix;
             }
 
             if (n_vis_cells > 0) self.vis_owner_slot = s_idx;
@@ -808,6 +951,12 @@ pub const ContinuousBatchEngine = struct {
                 if (sl.sampling.temperature > 0.0) need_logits = true;
                 min_shared = @min(min_shared, @as(u32, @intCast(sl.shared_prefix_len)));
                 try self.m.pager.ensureRangeAllVisits(si, sl.seq_pos, 2);
+                if (self.tp) |*tp| {
+                    const w: usize = @intCast(tp.world);
+                    for (1..w) |r| {
+                        try tp.models[r].pager.ensureRangeAllVisits(si, sl.seq_pos, 2);
+                    }
+                }
                 n_dec += 1;
             }
         }
@@ -815,53 +964,281 @@ pub const ContinuousBatchEngine = struct {
         if (n_dec > 0) {
             if (self.tp) |*tp| {
                 const w: usize = @intCast(tp.world);
+                const H = cfg.hidden_size;
+                try self.m.pager.syncTablesToDevice(self.device, &self.m.arena);
+                for (1..w) |r| {
+                    try tp.models[r].pager.syncTablesToDevice(self.device, &tp.models[r].arena);
+                }
+
                 const solo_slot_idx = dec_slots[0];
                 const solo_sl = &self.slots[solo_slot_idx];
-                for (1..w) |r| {
-                    try tp.models[r].syncBlockTableForRange(solo_sl.seq_pos, 2);
-                }
-                try self.m.syncBlockTableForRange(solo_sl.seq_pos, 2);
+                const can_spec = (n_dec == 1) and
+                    self.enable_dspark and
+                    (self.dm != null) and
+                    (self.dk != null) and
+                    (self.p3_k.copy_bytes_u32 != null) and
+                    (solo_slot_idx < self.dm.?.cfg_m.max_reqs) and
+                    (solo_sl.sampling.temperature == 0.0) and
+                    (solo_sl.last_taps_bf16.len == decode.NUM_TAPS * H) and
+                    (solo_sl.generated.items.len + 1 < solo_sl.max_new_tokens) and
+                    (@as(usize, solo_sl.seq_pos) + self.spec_k_r + 2 < self.m.pager.max_seq_len) and
+                    (self.m.pager.freeBlocksRemaining(5) > 4);
 
-                try self.m.bindPersistentSeq(0);
-                try self.m.startPersistentWorker(self.q, &self.sig, self.bk.decode_megakernel);
-                for (1..w) |r| {
-                    try tp.models[r].bindPersistentSeq(0);
-                    try tp.models[r].startPersistentWorker(tp.queues[r], &tp.sigs[r], tp.kernels[r].decode_megakernel);
-                }
-
-                const need_w_logits = (solo_sl.sampling.temperature > 0.0);
-                var doorbells: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-                doorbells[0] = try self.m.submitRingDecodeStepOpt(0, solo_sl.seq_pos, solo_sl.last_tok, self.kv_mode, self.dense_mode, false, decode.SOFTCAP, need_w_logits);
-                for (1..w) |r| {
-                    doorbells[r] = try tp.models[r].submitRingDecodeStepOpt(0, solo_sl.seq_pos, solo_sl.last_tok, self.kv_mode, self.dense_mode, false, decode.SOFTCAP, need_w_logits);
-                }
-
-                var tok0: u32 = 0;
-                for (0..w) |r| {
-                    const mr: *decode.MegaModel = if (r == 0) &self.m else &tp.models[r];
-                    const dec = try mr.waitRingDecodeStep(doorbells[r]);
-                    if (r == 0) tok0 = dec.token_id else if (dec.token_id != tok0) return error.VerificationFailed;
-                }
-                try tp.group.checkAbort();
-
-                var final_tok = tok0;
-                if (solo_sl.sampling.temperature > 0.0) {
-                    const full_lg = try self.allocator.alloc(f32, self.m.vocab_size);
-                    defer self.allocator.free(full_lg);
-                    for (0..w) |r| {
-                        const mr: *const decode.MegaModel = if (r == 0) &self.m else &tp.models[r];
-                        const raw_l = @as([*]const f32, @ptrCast(@alignCast(mr.out_logits_host_buf.host_ptr.?)))[0..mr.vocab_local];
-                        @memcpy(full_lg[mr.vocab_start .. mr.vocab_start + mr.vocab_local], raw_l);
+                if (can_spec) {
+                    self.stopAllPersistentWorkers();
+                    var m_ptrs: [abi.HIX2_TP_MAX_WORLD]*decode.MegaModel = undefined;
+                    var p_ws_ptrs: [abi.HIX2_TP_MAX_WORLD]*prefill.PrefillWorkspace = undefined;
+                    var queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
+                    var sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined;
+                    var kernels: [abi.HIX2_TP_MAX_WORLD]prefill.Phase3Kernels = undefined;
+                    m_ptrs[0] = &self.m;
+                    p_ws_ptrs[0] = &self.p_ws;
+                    queues[0] = self.q;
+                    sigs[0] = self.sig;
+                    kernels[0] = self.p3_k;
+                    for (1..w) |r| {
+                        m_ptrs[r] = &tp.models[r];
+                        p_ws_ptrs[r] = &tp.workspaces[r];
+                        queues[r] = tp.queues[r];
+                        sigs[r] = tp.sigs[r];
+                        kernels[r] = tp.kernels[r];
                     }
-                    final_tok = try self.sampleFromLogits(full_lg, solo_sl.sampling, true);
-                }
 
-                self.total_megakernel_steps += 1;
-                self.total_decode_steps += 1;
-                if (solo_sl.in_use) {
-                    solo_sl.seq_pos += 1;
-                    solo_sl.last_tok = final_tok;
-                    try self.recordCompletedRequest(solo_slot_idx, final_tok);
+                    var dm = &(self.dm.?);
+                    const dk = self.dk.?;
+                    const k_r: u32 = @min(self.spec_k_r, @min(@as(u32, @intCast(solo_sl.max_new_tokens - solo_sl.generated.items.len - 1)), 6));
+                    const pos_before: usize = solo_sl.seq_pos;
+                    const use_hot = (dm.hot_vocab_len > 0);
+
+                    try self.saveSpecSnaps(solo_slot_idx);
+
+                    var draft_toks: [6]u32 = undefined;
+                    try dm.runDraftStepForReq(
+                        self.q,
+                        &self.sig,
+                        dk,
+                        solo_slot_idx,
+                        solo_sl.last_tok,
+                        solo_sl.seq_pos,
+                        solo_sl.last_taps_bf16,
+                        0,
+                        k_r,
+                        use_hot,
+                        draft_toks[0..k_r],
+                        null,
+                        null,
+                        null,
+                        null,
+                    );
+
+                    var ver_in: [7]u32 = undefined;
+                    ver_in[0] = solo_sl.last_tok;
+                    for (0..k_r) |i| ver_in[1 + i] = draft_toks[i];
+                    const ver_n: usize = @as(usize, k_r) + 1;
+                    var ver_out: [7]u32 = undefined;
+                    const ver_taps = try self.allocator.alloc(u16, ver_n * decode.NUM_TAPS * H);
+                    defer self.allocator.free(ver_taps);
+
+                    try prefill.runVerifySeqRange48VisitTp(
+                        m_ptrs[0..w],
+                        p_ws_ptrs[0..w],
+                        queues[0..w],
+                        sigs[0..w],
+                        kernels[0..w],
+                        &tp.group,
+                        self.kv_mode,
+                        solo_slot_idx,
+                        pos_before,
+                        ver_in[0..ver_n],
+                        ver_out[0..ver_n],
+                        ver_taps,
+                    );
+                    try tp.group.checkAbort();
+                    self.sig = sigs[0];
+                    for (1..w) |r| tp.sigs[r] = sigs[r];
+
+                    var accepted: usize = 0;
+                    while (accepted < k_r) : (accepted += 1) {
+                        if (ver_out[accepted] != draft_toks[accepted]) break;
+                    }
+
+                    var commit_n: usize = 0;
+                    var finished_in_spec = false;
+                    for (0..(accepted + 1)) |ci| {
+                        const ctok = ver_out[ci];
+                        commit_n += 1;
+                        const hit_eos = if (solo_sl.eos_token_id) |eid| ctok == eid else false;
+                        const hit_len = (solo_sl.generated.items.len + commit_n >= solo_sl.max_new_tokens);
+                        if (hit_eos or hit_len) {
+                            finished_in_spec = true;
+                            break;
+                        }
+                    }
+
+                    self.total_spec_steps += 1;
+                    self.total_spec_proposed += k_r;
+                    self.total_spec_accepted += accepted;
+                    const step_acc_rate = @as(f32, @floatFromInt(accepted)) / @as(f32, @floatFromInt(k_r));
+                    self.spec_ema = 0.8 * self.spec_ema + 0.2 * step_acc_rate;
+                    if (self.spec_ema > 0.70 and self.spec_k_r < 6) {
+                        self.spec_k_r += 1;
+                    } else if (self.spec_ema < 0.35 and self.spec_k_r > 1) {
+                        self.spec_k_r -= 1;
+                    }
+
+                    if (!finished_in_spec and commit_n < ver_n) {
+                        try self.restoreSpecSnapsAndTruncate(solo_slot_idx, pos_before);
+                        try prefill.runPrefillSeqRange48VisitTpEx(
+                            m_ptrs[0..w],
+                            p_ws_ptrs[0..w],
+                            queues[0..w],
+                            sigs[0..w],
+                            kernels[0..w],
+                            &tp.group,
+                            self.kv_mode,
+                            solo_slot_idx,
+                            pos_before,
+                            ver_in[0..commit_n],
+                            false,
+                            null,
+                            null,
+                            0,
+                            null,
+                            null,
+                        );
+                        try tp.group.checkAbort();
+                        self.sig = sigs[0];
+                        for (1..w) |r| tp.sigs[r] = sigs[r];
+                    }
+
+                    if (!finished_in_spec and commit_n > 0) {
+                        var ctx_pos: [7]u32 = undefined;
+                        for (0..commit_n) |ci| ctx_pos[ci] = @intCast(pos_before + ci);
+                        const tap_elems = commit_n * decode.NUM_TAPS * H;
+                        try dm.precomputeContextKv(self.q, &self.sig, dk, ver_taps[0..tap_elems], ctx_pos[0..commit_n], solo_slot_idx);
+                        const last_tap_src = ver_taps[(commit_n - 1) * decode.NUM_TAPS * H ..][0 .. decode.NUM_TAPS * H];
+                        @memcpy(solo_sl.last_taps_bf16, last_tap_src);
+                    }
+
+                    const next_pos: u32 = @intCast(pos_before + commit_n);
+                    const last_committed = ver_out[commit_n - 1];
+                    for (0..commit_n) |ci| {
+                        if (solo_sl.in_use) {
+                            solo_sl.seq_pos = next_pos;
+                            solo_sl.last_tok = last_committed;
+                            try self.recordCompletedRequest(solo_slot_idx, ver_out[ci]);
+                        }
+                    }
+                    self.total_decode_steps += commit_n;
+                } else if (n_dec == 1 and self.enable_megakernel and (self.m.is_real_weights or !need_logits or solo_sl.sampling.temperature > 0.0)) {
+                    try self.m.bindPersistentSeq(solo_slot_idx);
+                    try self.m.startPersistentWorker(self.q, &self.sig, self.bk.decode_megakernel);
+                    for (1..w) |r| {
+                        try tp.models[r].bindPersistentSeq(solo_slot_idx);
+                        try tp.models[r].startPersistentWorker(tp.queues[r], &tp.sigs[r], tp.kernels[r].decode_megakernel);
+                    }
+
+                    const need_w_logits = (solo_sl.sampling.temperature > 0.0);
+                    var doorbells: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                    doorbells[0] = try self.m.submitRingDecodeStepOpt(solo_slot_idx, solo_sl.seq_pos, solo_sl.last_tok, self.kv_mode, self.dense_mode, false, decode.SOFTCAP, need_w_logits);
+                    for (1..w) |r| {
+                        doorbells[r] = try tp.models[r].submitRingDecodeStepOpt(solo_slot_idx, solo_sl.seq_pos, solo_sl.last_tok, self.kv_mode, self.dense_mode, false, decode.SOFTCAP, need_w_logits);
+                    }
+
+                    var tok0: u32 = 0;
+                    for (0..w) |r| {
+                        const mr: *decode.MegaModel = if (r == 0) &self.m else &tp.models[r];
+                        const dec = try mr.waitRingDecodeStep(doorbells[r]);
+                        if (r == 0) tok0 = dec.token_id else if (dec.token_id != tok0) return error.VerificationFailed;
+                    }
+                    try tp.group.checkAbort();
+
+                    var final_tok = tok0;
+                    if (solo_sl.sampling.temperature > 0.0) {
+                        const full_lg = try self.allocator.alloc(f32, self.m.vocab_size);
+                        defer self.allocator.free(full_lg);
+                        for (0..w) |r| {
+                            const mr: *const decode.MegaModel = if (r == 0) &self.m else &tp.models[r];
+                            const raw_l = @as([*]const f32, @ptrCast(@alignCast(mr.out_logits_host_buf.host_ptr.?)))[0..mr.vocab_local];
+                            @memcpy(full_lg[mr.vocab_start .. mr.vocab_start + mr.vocab_local], raw_l);
+                        }
+                        final_tok = try self.sampleFromLogits(full_lg, solo_sl.sampling, true);
+                    }
+
+                    self.total_megakernel_steps += 1;
+                    self.total_decode_steps += 1;
+                    if (solo_sl.in_use) {
+                        solo_sl.seq_pos += 1;
+                        solo_sl.last_tok = final_tok;
+                        try self.recordCompletedRequest(solo_slot_idx, final_tok);
+                    }
+                } else {
+                    self.stopAllPersistentWorkers();
+                    var m_ptrs: [abi.HIX2_TP_MAX_WORLD]*decode.MegaModel = undefined;
+                    var b_ws_ptrs: [abi.HIX2_TP_MAX_WORLD]*batched_decode.BatchedDecodeWorkspace = undefined;
+                    var queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
+                    var sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined;
+                    var b_kernels: [abi.HIX2_TP_MAX_WORLD]batched_decode.BatchedDecodeKernels = undefined;
+                    m_ptrs[0] = &self.m;
+                    b_ws_ptrs[0] = &self.b_ws;
+                    queues[0] = self.q;
+                    sigs[0] = self.sig;
+                    b_kernels[0] = self.bk;
+                    for (1..w) |r| {
+                        m_ptrs[r] = &tp.models[r];
+                        b_ws_ptrs[r] = &tp.b_workspaces[r];
+                        queues[r] = tp.queues[r];
+                        sigs[r] = tp.sigs[r];
+                        b_kernels[r] = tp.b_kernels[r];
+                    }
+
+                    var samp_arr: [MAX_ACTIVE_SEQS]prefill.SamplingParams = undefined;
+                    if (need_logits) {
+                        for (0..n_dec) |di| {
+                            const sp = self.slots[dec_slots[di]].sampling;
+                            samp_arr[di] = .{
+                                .temperature = sp.temperature,
+                                .top_k = sp.top_k,
+                                .top_p = sp.top_p,
+                                .seed = sp.seed,
+                            };
+                        }
+                    }
+
+                    const l3_prefix: u32 = if (n_dec >= 4 and min_shared >= 256 and min_shared != std.math.maxInt(u32)) min_shared else 0;
+                    _ = self.hazards.recordWrite(self.b_ws.logits_s.va, @intCast(n_dec * @as(usize, self.m.vocab_local) * 4));
+                    try batched_decode.runBatchedDecodeStepTp(
+                        m_ptrs[0..w],
+                        b_ws_ptrs[0..w],
+                        queues[0..w],
+                        sigs[0..w],
+                        b_kernels[0..w],
+                        &tp.group,
+                        self.kv_mode,
+                        self.dense_mode,
+                        dec_tokens[0..n_dec],
+                        dec_pos[0..n_dec],
+                        dec_seq_ids[0..n_dec],
+                        l3_prefix,
+                        if (need_logits) samp_arr[0..n_dec] else null,
+                        dec_out[0..n_dec],
+                        null,
+                    );
+                    self.hazards.flushBarrier();
+                    try tp.group.checkAbort();
+                    self.sig = sigs[0];
+                    for (1..w) |r| tp.sigs[r] = sigs[r];
+                    self.total_decode_steps += 1;
+
+                    for (0..n_dec) |di| {
+                        const si = dec_slots[di];
+                        const tok = dec_out[di];
+                        if (self.slots[si].in_use) {
+                            self.slots[si].seq_pos += 1;
+                            self.slots[si].last_tok = tok;
+                            try self.recordCompletedRequest(si, tok);
+                        }
+                    }
                 }
             } else {
                 try self.m.pager.syncTablesToDevice(self.device, &self.m.arena);
@@ -874,6 +1251,7 @@ pub const ContinuousBatchEngine = struct {
                     (self.dm != null) and
                     (self.dk != null) and
                     (self.p3_k.copy_bytes_u32 != null) and
+                    (solo_slot_idx < self.dm.?.cfg_m.max_reqs) and
                     (solo_sl.sampling.temperature == 0.0) and
                     (solo_sl.last_taps_bf16.len == decode.NUM_TAPS * H) and
                     (solo_sl.generated.items.len + 1 < solo_sl.max_new_tokens) and
@@ -881,20 +1259,14 @@ pub const ContinuousBatchEngine = struct {
                     (self.m.pager.freeBlocksRemaining(5) > 4);
 
                 if (can_spec) {
-                    self.m.stopPersistentWorker();
+                    self.stopAllPersistentWorkers();
                     var dm = &(self.dm.?);
                     const dk = self.dk.?;
-                    const copy_k = self.p3_k.copy_bytes_u32.?;
                     const k_r: u32 = @min(self.spec_k_r, @min(@as(u32, @intCast(solo_sl.max_new_tokens - solo_sl.generated.items.len - 1)), 6));
                     const pos_before: usize = solo_sl.seq_pos;
                     const use_hot = (dm.hot_vocab_len > 0);
 
-                    if (self.spec_snap == null or self.spec_snap.?.prefix_tokens < cfg.sliding_window_size) {
-                        if (self.spec_snap) |*sp| sp.deinit(self.device);
-                        self.spec_snap = try prefill.VramSeqSnapshot.init(self.device, &self.m, cfg.sliding_window_size);
-                    }
-                    const spec_sp = &(self.spec_snap.?);
-                    try spec_sp.saveFromSeq(&self.m, self.q, &self.sig, copy_k, solo_slot_idx);
+                    try self.saveSpecSnaps(solo_slot_idx);
 
                     var draft_toks: [6]u32 = undefined;
                     try dm.runDraftStepForReq(
@@ -968,8 +1340,7 @@ pub const ContinuousBatchEngine = struct {
                     }
 
                     if (!finished_in_spec and commit_n < ver_n) {
-                        try spec_sp.restoreToSeq(&self.m, self.q, &self.sig, copy_k, solo_slot_idx);
-                        self.m.pager.truncateSequence(solo_slot_idx, pos_before);
+                        try self.restoreSpecSnapsAndTruncate(solo_slot_idx, pos_before);
                         try prefill.runPrefillSeqRange48Visit(
                             &self.m,
                             &self.p_ws,
@@ -1125,7 +1496,7 @@ pub const ContinuousBatchEngine = struct {
                 var first_tok: u32 = 0;
                 if (self.tp) |*tp| {
                     const w: usize = @intCast(tp.world);
-                    for (1..w) |r| tp.models[r].stopPersistentWorker();
+                    self.stopAllPersistentWorkers();
 
                     var m_ptrs: [abi.HIX2_TP_MAX_WORLD]*decode.MegaModel = undefined;
                     var ws_ptrs: [abi.HIX2_TP_MAX_WORLD]*prefill.PrefillWorkspace = undefined;
@@ -1163,7 +1534,13 @@ pub const ContinuousBatchEngine = struct {
                         }
                     }
 
-                    try prefill.runPrefillChunkTpEx(
+                    const want_taps = is_prompt_end and self.dm != null and (si < self.dm.?.cfg_m.max_reqs);
+                    if (want_taps and sl.last_taps_bf16.len == 0) {
+                        sl.last_taps_bf16 = try self.allocator.alloc(u16, decode.NUM_TAPS * cfg.hidden_size);
+                    }
+
+                    _ = self.hazards.recordWrite(self.p_ws.hidden_s.va, cur_m * cfg.hidden_size * 4);
+                    try prefill.runPrefillSeqRange48VisitTpEx(
                         m_ptrs[0..w],
                         ws_ptrs[0..w],
                         queues[0..w],
@@ -1171,13 +1548,17 @@ pub const ContinuousBatchEngine = struct {
                         kernels[0..w],
                         &tp.group,
                         self.kv_mode,
-                        sl.prompt_tokens[sl.prefill_cursor..][0..cur_m],
+                        si,
                         sl.prefill_cursor,
+                        sl.prompt_tokens[sl.prefill_cursor..][0..cur_m],
                         is_prompt_end,
                         if (v_cnt > 0) vis_e_vas[0..w] else null,
                         if (v_cnt > 0) vis_p_vas[0..w] else null,
                         v_cnt,
+                        if (want_taps) sl.last_taps_bf16 else null,
+                        if (is_prompt_end) &first_tok else null,
                     );
+                    self.hazards.flushBarrier();
                     try tp.group.checkAbort();
                     self.sig = sigs[0];
                     for (1..w) |r| tp.sigs[r] = sigs[r];
@@ -1186,8 +1567,33 @@ pub const ContinuousBatchEngine = struct {
                     sl.prefill_cursor += cur_m;
                     sl.seq_pos = @intCast(sl.prefill_cursor);
 
+                    // Checkpoint prefix snapshot + insert into mirrored RadixTrees when reaching snap_target
+                    if (sl.prefix_snap_target > 0 and sl.prefill_cursor == sl.prefix_snap_target) {
+                        if (self.allocSnapSlot()) |ss_idx| {
+                            try self.savePrefixSnapToSlot(si, sl.prefix_snap_target, ss_idx);
+                            _ = try self.radix.insertFromSeq(&self.m.pager, si, sl.prompt_tokens[0..sl.prefix_snap_target], ss_idx);
+                            for (1..w) |r| {
+                                _ = try tp.radices[r].insertFromSeq(&tp.models[r].pager, si, sl.prompt_tokens[0..sl.prefix_snap_target], ss_idx);
+                            }
+                        } else {
+                            _ = try self.radix.insertFromSeq(&self.m.pager, si, sl.prompt_tokens[0..sl.prefix_snap_target], null);
+                            for (1..w) |r| {
+                                _ = try tp.radices[r].insertFromSeq(&tp.models[r].pager, si, sl.prompt_tokens[0..sl.prefix_snap_target], null);
+                            }
+                        }
+                        sl.shared_prefix_len = sl.prefix_snap_target;
+                        sl.prefix_snap_target = 0;
+                    }
+
                     if (is_prompt_end) {
                         if (self.vis_owner_slot == si) self.vis_owner_slot = null;
+                        if (want_taps) {
+                            var dm = &(self.dm.?);
+                            if (self.dk) |dk| {
+                                const last_p = [1]u32{@intCast(sl.seq_pos - 1)};
+                                try dm.precomputeContextKv(self.q, &self.sig, dk, sl.last_taps_bf16, &last_p, si);
+                            }
+                        }
                         if (sl.sampling.temperature > 0.0) {
                             const full_lg = try self.allocator.alloc(f32, self.m.vocab_size);
                             defer self.allocator.free(full_lg);
@@ -1199,10 +1605,6 @@ pub const ContinuousBatchEngine = struct {
                                 @memcpy(full_lg[mr.vocab_start .. mr.vocab_start + mr.vocab_local], seg);
                             }
                             first_tok = try self.sampleFromLogits(full_lg, sl.sampling, true);
-                        } else {
-                            var tok_arr: [1]u32 = undefined;
-                            try self.p_ws.arena.copyOut(self.device, std.mem.sliceAsBytes(&tok_arr), self.p_ws.out_tok_s);
-                            first_tok = tok_arr[0];
                         }
                         sl.last_tok = first_tok;
                         sl.phase = .decoding;
@@ -1254,19 +1656,8 @@ pub const ContinuousBatchEngine = struct {
                 // Checkpoint prefix snapshot + insert into RadixTree when reaching snap_target
                 if (sl.prefix_snap_target > 0 and sl.prefill_cursor == sl.prefix_snap_target) {
                     if (self.allocSnapSlot()) |ss_idx| {
-                        if (self.useVramSnaps()) {
-                            var vsnap = try prefill.VramSeqSnapshot.init(self.device, &self.m, sl.prefix_snap_target);
-                            errdefer vsnap.deinit(self.device);
-                            try vsnap.saveFromSeq(&self.m, self.q, &self.sig, self.p3_k.copy_bytes_u32.?, si);
-                            self.vram_snaps[ss_idx] = .{ .used = true, .snap = vsnap };
-                            _ = try self.radix.insertFromSeq(&self.m.pager, si, sl.prompt_tokens[0..sl.prefix_snap_target], ss_idx);
-                        } else {
-                            var snap = try prefill.SeqPrefixSnapshot.init(self.allocator, &self.m, sl.prefix_snap_target);
-                            errdefer snap.deinit(self.allocator);
-                            try snap.saveFromSeq(&self.m, si);
-                            self.snaps[ss_idx] = .{ .used = true, .snap = snap };
-                            _ = try self.radix.insertFromSeq(&self.m.pager, si, sl.prompt_tokens[0..sl.prefix_snap_target], ss_idx);
-                        }
+                        try self.savePrefixSnapToSlot(si, sl.prefix_snap_target, ss_idx);
+                        _ = try self.radix.insertFromSeq(&self.m.pager, si, sl.prompt_tokens[0..sl.prefix_snap_target], ss_idx);
                     } else {
                         _ = try self.radix.insertFromSeq(&self.m.pager, si, sl.prompt_tokens[0..sl.prefix_snap_target], null);
                     }
@@ -1405,6 +1796,140 @@ pub fn runSchedulerBenchSuite(
     try out.print(
         "[PASS] continuous_batch_sched (4x concurrent radix-hit P=256->272 gen=6): exact_parity=24/24 radix_hits={d} saved_tok={d} wall={d:.2} ms kv_leaks=0 hazards_avoided={d}\n",
         .{ hits_after - hits_before, eng.total_prefill_tokens_saved, ms, eng.hazards.hazards_avoided },
+    );
+}
+
+pub fn runSchedulerBenchSuiteTp(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    hsaco_dir: []const u8,
+    topo: hal.TopologyInfo,
+    gpu_list: []const u32,
+    p3_k: prefill.Phase3Kernels,
+    bk: batched_decode.BatchedDecodeKernels,
+    vk: vision.VisionKernels,
+    mem_kind: hal.MemKind,
+    out: anytype,
+) !void {
+    const w = gpu_list.len;
+    var eng = try ContinuousBatchEngine.initTp(
+        allocator,
+        io,
+        device,
+        q,
+        hsaco_dir,
+        topo,
+        mem_kind,
+        null,
+        null,
+        .int8_per32,
+        gpu_list,
+        p3_k,
+        bk,
+        vk,
+        null,
+        512,
+        2048,
+    );
+    defer eng.deinit();
+
+    var free_at_start: [abi.HIX2_TP_MAX_WORLD]usize = undefined;
+    free_at_start[0] = eng.m.pager.freeBlocksRemaining(5);
+    for (1..w) |r| free_at_start[r] = eng.tp.?.models[r].pager.freeBlocksRemaining(5);
+
+    const prefix_len: usize = 256;
+    const total_len: usize = 272;
+    var prompt_a: [total_len]u32 = undefined;
+    var prompt_b: [total_len]u32 = undefined;
+    for (0..total_len) |i| {
+        const base: u32 = @intCast((i * 17 + 42) % (decode.VOCAB_SIZE - 16) + 8);
+        prompt_a[i] = base;
+        prompt_b[i] = if (i < prefix_len) base else @intCast((i * 31 + 199) % (decode.VOCAB_SIZE - 16) + 8);
+    }
+
+    // 1. Cold solo reference for prompt_b
+    var cold_b = std.ArrayList(u32).empty;
+    defer cold_b.deinit(allocator);
+    {
+        const id_b = try eng.enqueue(&prompt_b, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
+        while (try eng.step()) {
+            const ds = try eng.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| {
+                if (d.req_id == id_b) try cold_b.append(allocator, d.token_id);
+            }
+        }
+        eng.clearRadixCache();
+    }
+    try std.testing.expectEqual(@as(usize, 6), cold_b.items.len);
+
+    // 2. Warm prompt_a to populate mirrored RadixTrees + per-rank VRAM snapshots
+    {
+        var warm_a = std.ArrayList(u32).empty;
+        defer warm_a.deinit(allocator);
+        const id_a = try eng.enqueue(&prompt_a, &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);
+        while (try eng.step()) {
+            const ds = try eng.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| {
+                if (d.req_id == id_a) try warm_a.append(allocator, d.token_id);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 4), warm_a.items.len);
+    }
+
+    // 3. Fire MAX_ACTIVE_SEQS (8) concurrent prompt_b clones concurrently on TP
+    var ts0: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts0);
+
+    const hits_before = eng.total_radix_hits;
+    var batch_ids: [MAX_ACTIVE_SEQS]u64 = undefined;
+    var batch_toks: [MAX_ACTIVE_SEQS]std.ArrayList(u32) = @splat(std.ArrayList(u32).empty);
+    defer for (&batch_toks) |*bt| bt.deinit(allocator);
+
+    for (0..MAX_ACTIVE_SEQS) |bi| {
+        batch_ids[bi] = try eng.enqueue(&prompt_b, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
+    }
+    while (try eng.step()) {
+        const ds = try eng.takeDeltas(allocator);
+        defer allocator.free(ds);
+        for (ds) |d| {
+            for (0..MAX_ACTIVE_SEQS) |bi| {
+                if (d.req_id == batch_ids[bi]) try batch_toks[bi].append(allocator, d.token_id);
+            }
+        }
+    }
+    var ts1: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts1);
+    const ms = @as(f64, @floatFromInt((@as(i128, ts1.sec) * 1_000_000_000 + ts1.nsec) - (@as(i128, ts0.sec) * 1_000_000_000 + ts0.nsec))) / 1.0e6;
+
+    const hits_after = eng.total_radix_hits;
+    if (hits_after < hits_before + MAX_ACTIVE_SEQS) return error.VerificationFailed;
+    var any_fail = false;
+    for (0..MAX_ACTIVE_SEQS) |bi| {
+        if (!std.mem.eql(u32, batch_toks[bi].items, cold_b.items)) {
+            any_fail = true;
+            try out.print("FAIL sched_tp_radix_parity stream {d}: cold={any} batch={any}\n", .{
+                bi, cold_b.items, batch_toks[bi].items,
+            });
+        }
+    }
+    if (any_fail) return error.VerificationFailed;
+
+    eng.clearRadixCache();
+    for (0..w) |r| {
+        const free_end = if (r == 0) eng.m.pager.freeBlocksRemaining(5) else eng.tp.?.models[r].pager.freeBlocksRemaining(5);
+        if (free_end != free_at_start[r]) {
+            try out.print("FAIL sched_tp KV block leak rank {d}: start={d} end={d}\n", .{ r, free_at_start[r], free_end });
+            return error.VerificationFailed;
+        }
+    }
+
+    try out.print(
+        "[PASS] continuous_batch_sched_tp (tp={d} {d}x concurrent radix-hit P=256->272 gen=6): exact_parity={d}/{d} radix_hits={d} saved_tok={d} wall={d:.2} ms kv_leaks=0\n",
+        .{ w, MAX_ACTIVE_SEQS, MAX_ACTIVE_SEQS * 6, MAX_ACTIVE_SEQS * 6, hits_after - hits_before, eng.total_prefill_tokens_saved, ms },
     );
 }
 
