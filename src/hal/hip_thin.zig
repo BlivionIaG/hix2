@@ -137,6 +137,7 @@ pub const HipThin = struct {
         .initDevices = initDevices,
         .deinit = deinit,
         .allocMem = allocMem,
+        .importDmabuf = importDmabuf,
         .freeMem = freeMem,
         .enablePeerAccess = enablePeerAccess,
         .loadHsaco = loadHsaco,
@@ -219,6 +220,10 @@ pub const HipThin = struct {
             .kind = kind,
             .dev_idx = dev,
         };
+    }
+
+    fn importDmabuf(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+        return error.Unsupported;
     }
 
     fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {

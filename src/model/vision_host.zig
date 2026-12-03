@@ -17,6 +17,8 @@ comptime {
     if (@sizeOf(abi.Hix2VitAttnArgs) != 48) @compileError("Hix2VitAttnArgs size mismatch");
     if (@sizeOf(abi.Hix2VitPoolArgs) != 40) @compileError("Hix2VitPoolArgs size mismatch");
     if (@sizeOf(abi.Hix2VitInjectArgs) != 40) @compileError("Hix2VitInjectArgs size mismatch");
+    if (@sizeOf(abi.Hix2VitRgbToCellsArgs) != 40) @compileError("Hix2VitRgbToCellsArgs size mismatch");
+    if (@sizeOf(abi.Hix2VitNv12ToCellsArgs) != 64) @compileError("Hix2VitNv12ToCellsArgs size mismatch");
 }
 
 pub const VisionKernels = struct {
@@ -29,6 +31,8 @@ pub const VisionKernels = struct {
     pool: hal.KernelDesc,
     attention: hal.KernelDesc,
     inject_embeds: hal.KernelDesc,
+    rgb_to_cells: ?hal.KernelDesc = null,
+    nv12_to_cells: ?hal.KernelDesc = null,
 };
 
 pub const VisionConfig = struct {
@@ -146,6 +150,8 @@ pub const VisionModel = struct {
     inv_freq_va: u64,
 
     // Scratch workspace resized for max_tokens
+    max_cells: u32,
+    max_images: u32,
     max_tokens: u32,
     cells_va: u64,
     patches_va: u64,
@@ -339,6 +345,8 @@ pub const VisionModel = struct {
             .proj_in_w_va = pin_sl.va,
             .proj_out_w_va = pout_sl.va,
             .inv_freq_va = inv_sl.va,
+            .max_cells = max_cells,
+            .max_images = max_images,
             .max_tokens = @intCast(max_tok),
             .cells_va = cells_sl.va,
             .patches_va = patches_sl.va,
@@ -484,6 +492,8 @@ pub const VisionModel = struct {
             .proj_in_w_va = proj_in_w_va,
             .proj_out_w_va = proj_out_w_va,
             .inv_freq_va = inv_sl.va,
+            .max_cells = max_cells,
+            .max_images = max_images,
             .max_tokens = @intCast(max_tok),
             .cells_va = cells_sl.va,
             .patches_va = patches_sl.va,
@@ -575,14 +585,79 @@ pub const VisionModel = struct {
         try self.device.submitKernel(q, k, .{ ntm * ntn, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null);
     }
 
+    pub fn uploadPlanTables(self: *const VisionModel, plan: *const VisionPlan) !void {
+        try self.uploadSliceAt(self.meta_va, std.mem.sliceAsBytes(plan.meta));
+        try self.uploadSliceAt(self.blk_va, std.mem.sliceAsBytes(plan.blk_prefix));
+    }
+
     pub fn uploadInputs(
         self: *const VisionModel,
         pixels_f16: []const u16,
         plan: *const VisionPlan,
     ) !void {
         try self.uploadSliceAt(self.cells_va, std.mem.sliceAsBytes(pixels_f16));
-        try self.uploadSliceAt(self.meta_va, std.mem.sliceAsBytes(plan.meta));
-        try self.uploadSliceAt(self.blk_va, std.mem.sliceAsBytes(plan.blk_prefix));
+        try self.uploadPlanTables(plan);
+    }
+
+    pub fn packRgbToCellsAsync(
+        self: *const VisionModel,
+        vit_q: hal.QueueHandle,
+        k: VisionKernels,
+        rgb_va: u64,
+        width: u32,
+        height: u32,
+        stride_px: u32,
+        cell_base: u32,
+        rows: u32,
+        cols: u32,
+        done_sig: ?*hal.Signal,
+    ) !void {
+        const kern = k.rgb_to_cells orelse return error.KernelNotFound;
+        const args = abi.Hix2VitRgbToCellsArgs{
+            .rgb_va = rgb_va,
+            .cells_va = self.cells_va,
+            .width = width,
+            .height = height,
+            .stride_px = stride_px,
+            .cell_base = cell_base,
+            .rows = rows,
+            .cols = cols,
+        };
+        try self.device.submitKernel(vit_q, kern, .{ rows * cols, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), done_sig);
+    }
+
+    pub fn packNv12ToCellsAsync(
+        self: *const VisionModel,
+        vit_q: hal.QueueHandle,
+        k: VisionKernels,
+        y_va: u64,
+        uv_va: u64,
+        width: u32,
+        height: u32,
+        y_pitch: u32,
+        uv_pitch: u32,
+        is_gray: bool,
+        cell_base: u32,
+        rows: u32,
+        cols: u32,
+        done_sig: ?*hal.Signal,
+    ) !void {
+        const kern = k.nv12_to_cells orelse return error.KernelNotFound;
+        const args = abi.Hix2VitNv12ToCellsArgs{
+            .y_va = y_va,
+            .uv_va = uv_va,
+            .cells_va = self.cells_va,
+            .width = width,
+            .height = height,
+            .y_pitch = y_pitch,
+            .uv_pitch = uv_pitch,
+            .cell_base = cell_base,
+            .rows = rows,
+            .cols = cols,
+            .is_gray = if (is_gray) 1 else 0,
+            .pad = 0,
+        };
+        try self.device.submitKernel(vit_q, kern, .{ rows * cols, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), done_sig);
     }
 
     /// Launches the entire 23-block ViT pipeline on `vit_q` (Async MEC Queue 1),
@@ -1203,6 +1278,139 @@ pub fn runVisionSuite(
         if (inj_out[0] != @as(u16, @bitCast(@as(f16, 1.0)))) return error.VerificationFailed;
 
         try out.print("[PASS] vision_vit_23L (cells=16x16 tok=1025 q1->q0_barrier + inject_embeds): dev_p50={d:.2} ms e2e_p50={d:.2} ms parity=exact\n", .{ dev_p50_ms, e2e_p50_ms });
+    }
+
+    // Gate V3: Wave32 RGB->Cells bit-exact parity + Zero-Copy VCN 3.0 JPEG -> PRIME dma-buf -> KFD VA -> nv12_to_cells -> ViT
+    if (vk.rgb_to_cells != null) {
+        const w: u32 = 53;
+        const h: u32 = 47;
+        const rows: u32 = (h + 39) / 40;
+        const cols: u32 = (w + 39) / 40;
+        const rgb = try allocator.alloc(u8, @as(usize, w) * h * 3);
+        defer allocator.free(rgb);
+        for (rgb, 0..) |*dst, i| dst.* = @intCast((i * 73 + 19) % 256);
+
+        var vm = try VisionModel.initSynthetic(allocator, device, mem_kind, .{
+            .dim = 128,
+            .mlp_dim = 256,
+            .proj_dim = 256,
+            .out_dim = 256,
+            .num_layers = 2,
+        }, rows * cols, 1);
+        defer vm.deinit();
+
+        const stage = try device.allocMem(0, rgb.len, .host_pinned);
+        defer device.freeMem(stage);
+        try device.copyH2D(stage, 0, rgb);
+
+        try vm.packRgbToCellsAsync(q1, vk, stage.va, w, h, w, 0, rows, cols, &vit_sig);
+        try device.waitSignal(q1, &vit_sig, 5_000_000_000);
+
+        const cell_elems = abi.HIX2_VIT_CELL * abi.HIX2_VIT_CELL * 3;
+        const gpu_cells = try allocator.alloc(u16, @as(usize, rows * cols) * cell_elems);
+        defer allocator.free(gpu_cells);
+        try vm.downloadSliceAt(std.mem.sliceAsBytes(gpu_cells), vm.cells_va);
+
+        const cpu_cells = try allocator.alloc(u16, @as(usize, rows * cols) * cell_elems);
+        defer allocator.free(cpu_cells);
+        const neg_one_f16: u16 = @bitCast(@as(f16, -1.0));
+        @memset(cpu_cells, neg_one_f16);
+        for (0..h) |py| {
+            const cr = py / abi.HIX2_VIT_CELL;
+            const ly = py % abi.HIX2_VIT_CELL;
+            for (0..w) |px| {
+                const cc = px / abi.HIX2_VIT_CELL;
+                const lx = px % abi.HIX2_VIT_CELL;
+                const dst = (((cr * cols + cc) * abi.HIX2_VIT_CELL + ly) * abi.HIX2_VIT_CELL + lx) * 3;
+                const src = (py * w + px) * 3;
+                cpu_cells[dst + 0] = @bitCast(@as(f16, @floatFromInt(rgb[src + 0])));
+                cpu_cells[dst + 1] = @bitCast(@as(f16, @floatFromInt(rgb[src + 1])));
+                cpu_cells[dst + 2] = @bitCast(@as(f16, @floatFromInt(rgb[src + 2])));
+            }
+        }
+        if (!std.mem.eql(u16, gpu_cells, cpu_cells)) return error.VerificationFailed;
+        try out.print("[PASS] vision_rgb_to_cells_gpu ({d}x{d} -> {d} cells, -1.0f16 OOB pad): parity=bit_exact\n", .{ w, h, rows * cols });
+    }
+
+    if (vctx.probe.vcn_jpeg_rings != 0 and vk.nv12_to_cells != null) {
+        var dbuf = try vctx.decodeJpegToDmabuf(&vcn.TEST_JPEG_64X64);
+        defer dbuf.deinit(&vctx);
+
+        const kfd_buf = try device.importDmabuf(0, dbuf.dmabuf_fd, dbuf.bo_size);
+        defer device.freeMem(kfd_buf);
+
+        const rows: u32 = (dbuf.height + 39) / 40;
+        const cols: u32 = (dbuf.width + 39) / 40;
+        var plan = try VisionPlan.build(allocator, &.{.{ rows, cols }});
+        defer plan.deinit();
+
+        var vm = try VisionModel.initSynthetic(allocator, device, mem_kind, .{
+            .dim = 128,
+            .mlp_dim = 256,
+            .proj_dim = 256,
+            .out_dim = 256,
+            .num_layers = 2,
+        }, plan.num_cells, 1);
+        defer vm.deinit();
+
+        try vm.uploadPlanTables(&plan);
+        try vm.packNv12ToCellsAsync(
+            q1,
+            vk,
+            kfd_buf.va,
+            kfd_buf.va + dbuf.uv_offset,
+            dbuf.width,
+            dbuf.height,
+            dbuf.y_pitch,
+            dbuf.uv_pitch,
+            dbuf.is_gray,
+            0,
+            rows,
+            cols,
+            null,
+        );
+        try vm.encodeDeviceAsync(q1, vk, &plan, &vit_sig);
+        try device.submitBarrier(q0, &.{vit_sig}, &q0_sig);
+        try device.waitSignal(q0, &q0_sig, 5_000_000_000);
+
+        const cell_elems = abi.HIX2_VIT_CELL * abi.HIX2_VIT_CELL * 3;
+        const cells = try allocator.alloc(u16, @as(usize, plan.num_cells) * cell_elems);
+        defer allocator.free(cells);
+        try vm.downloadSliceAt(std.mem.sliceAsBytes(cells), vm.cells_va);
+
+        const readPx = struct {
+            fn f(cs: []const u16, px: usize, py: usize, col_count: usize) [3]f32 {
+                const cr = py / abi.HIX2_VIT_CELL;
+                const cc = px / abi.HIX2_VIT_CELL;
+                const ly = py % abi.HIX2_VIT_CELL;
+                const lx = px % abi.HIX2_VIT_CELL;
+                const base = (((cr * col_count + cc) * abi.HIX2_VIT_CELL + ly) * abi.HIX2_VIT_CELL + lx) * 3;
+                return .{
+                    @floatCast(@as(f16, @bitCast(cs[base + 0]))),
+                    @floatCast(@as(f16, @bitCast(cs[base + 1]))),
+                    @floatCast(@as(f16, @bitCast(cs[base + 2]))),
+                };
+            }
+        }.f;
+
+        const q_tl = readPx(cells, 8, 8, cols); // Red (255, 0, 0)
+        const q_tr = readPx(cells, 48, 8, cols); // Green (0, 255, 0)
+        const q_bl = readPx(cells, 8, 48, cols); // Blue (0, 0, 255)
+        const q_br = readPx(cells, 48, 48, cols); // White (255, 255, 255)
+        const q_oob = readPx(cells, 64, 0, cols); // OOB pad (-1, -1, -1)
+
+        const ok = (q_tl[0] > 235 and q_tl[1] < 20 and q_tl[2] < 20) and
+            (q_tr[0] < 20 and q_tr[1] > 235 and q_tr[2] < 20) and
+            (q_bl[0] < 20 and q_bl[1] < 20 and q_bl[2] > 235) and
+            (q_br[0] > 235 and q_br[1] > 235 and q_br[2] > 235) and
+            (q_oob[0] == -1.0 and q_oob[1] == -1.0 and q_oob[2] == -1.0);
+        if (!ok) {
+            try out.print("FAIL vcn_jpeg_dmabuf_vit: tl={any} tr={any} bl={any} br={any} oob={any}\n", .{ q_tl, q_tr, q_bl, q_br, q_oob });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] vcn_jpeg_dmabuf_vit (64x64 4:2:0 VCN3 -> PRIME dmabuf fd={d} -> KFD VA=0x{x} -> nv12_to_cells -> ViT q1->q0): quadrants=exact oob_pad=-1.0\n", .{
+            dbuf.dmabuf_fd, kfd_buf.va,
+        });
     }
 }
 

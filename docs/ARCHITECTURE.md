@@ -276,9 +276,9 @@ When `M > 32`, the scheduler pauses/interleaves the persistent decode loop or di
 3. **HI2 v4.1 A8 (`sdot4`) Grouped MoE GEMM:** Fuses online per-token symmetric INT8 quantization into `FWHT-128`, then runs double-buffered **8-wave WGP ping-pong (`s_setprio`)** `sdot4` `gate_up` (`BM=32/64, BN=128/256, BK=128`, offline `sdot4` lane pre-shuffling, `GROUP_SIZE_M=8/9` L2 swizzle), softcapped SwiGLU, `FWHT-128` (`col_off`/`act_offset` TP-aware) + INT8 quant, and `sdot4` `down_proj`.
 4. **Dual-Batch Overlapped TP All-Reduce:** Prefill chunks (`M >= 256`) split into two half-batches (`A` and `B`) or workgroup-specialized comm CUs so P2P All-Reduce for half `A` overlaps on PEX880xx links with MoE/Attention compute of half `B`.
 
-### 6.4 Multimodal Vision Pipeline (VCN 3.0 + Async MEC Queue 1)
-1. **Media Decode:** Incoming JPEG/video streams decode via **VCN 3.0** (`/dev/dri/renderD*`) directly into a GPU VRAM image staging buffer (with Zig CPU fallback for PNG/WebP uploaded via `host_pinned` shader copy).
-2. **Patch Gather & Pixel Norm:** A compute/texture kernel samples/packs `[sum(rows*cols), 40, 40, 3]` cells into `PATCH_K=1200` (padded `1216`) FP16 patches using `clip_bf16` or `exact` normalization.
+### 6.4 Multimodal Vision Pipeline (VCN 3.0 Zero-Copy + Async MEC Queue 1)
+1. **Media Decode (`AMDGPU_HW_IP_VCN_JPEG` -> PRIME `dma-buf` -> KFD):** Baseline JPEG and MJPEG (`data:video/x-motion-jpeg` / `data:video/mjpeg`) frames submit direct-mode register IBs (`DRM_IOCTL_AMDGPU_CS` on `/dev/dri/renderD*`), export the decoded linear NV12/Y8 VRAM surface via `DRM_IOCTL_PRIME_HANDLE_TO_FD`, and zero-copy map it into `/dev/kfd` GPUVM (`AMDKFD_IOC_IMPORT_DMABUF` + `IOC_MAP_MEMORY_TO_GPU`) with zero host pixel copies. Non-JPEG formats (PPM/BMP/PNG) stage via `host_pinned` upload.
+2. **GPU Cell Packing & Pixel Norm:** Wave32 kernels `hix2_vit_nv12_to_cells` (BT.601 full-range YUV->RGB) and `hix2_vit_rgb_to_cells` unpack directly into `[sum(rows*cols), 40, 40, 3]` `-1.0f16`-padded cells before `hix2_vit_gather_patches` normalizes into `PATCH_K=1200` (padded `1216`) FP16 patches (`clip_bf16` or `exact`).
 3. **23-Block ViT on Async Queue 1:** Runs on MEC Queue 1 (independent hardware pipe, concurrent with text decode on Queue 0): 23 blocks (`width=1024`, 16x64 heads, 2D axial RoPE, LayerScale) -> 2x2 merger -> 2-layer projector -> `[sum_cells, 2304]` FP16 embeddings written directly into prefill input buffer at `image_token_id = 200054` positions.
 
 ### 6.5 DSpark / MTP Speculative Decoding Engine

@@ -86,20 +86,21 @@ Standalone `128K` split-KV needle (`pos=131,072`, `64 × 2048`, needle @ `65,536
   - CPU FP64 parity (`K=7`): `7/7` tok match (`full V=4096` `bb_rel_l2=1.234e-3 logits_rel_l2=2.164e-3`; `hot V=1024` `logits_rel_l2=2.165e-3`).
   - Closed-loop lossless Leviathan/Chen verification (`48v target + DSpark K=4`): **`16/16` exact tokens (`0` divergence)**.
   - Inkling-2-Mini draft latency (`synthetic_32768` hot vocab): `ctx=2,048`: **`2.774 ms`** (`K=2`), **`2.946 ms`** (`K=4`), **`3.199 ms`** (`K=7`); `ctx=16,384`: **`3.324 ms`** (`K=2`), **`3.737 ms`** (`K=7`); **`ctx=131,072`**: **`8.621 ms`** (`K=2`), **`9.028 ms`** (`K=7`).
-- **23-Block ViT & DRM VCN 3.0 Probe (`--vision`):**
-  - `/dev/dri/renderD132` DRM probe: `vcn_dec=3.0 rings=0x1 vcn_jpeg=3.0 rings=0x1`.
+- **23-Block ViT & Zero-Copy VCN 3.0 Hardware Media (`--vision`):**
+  - `/dev/dri/renderD130` & `renderD132` DRM probe: `vcn_dec=3.0 rings=0x1 vcn_jpeg=3.0 rings=0x1`.
   - Gate V1 CPU FP64 parity: `clip_bf16 rel_l2=6.290e-4`, `exact rel_l2=7.897e-4`.
-  - 23-block ViT (`16×16` cells = `1,025` ViT tokens, async Queue 1 -> Queue 0): **`dev_p50=52.04 ms`**, **`e2e_p50=52.26 ms`**, `parity=exact`.
+  - Gate V2 23-block ViT (`16×16` cells = `1,025` ViT tokens, async Queue 1 -> Queue 0): **`dev_p50=52.04–52.60 ms`**, **`e2e_p50=52.26–52.77 ms`**, `parity=exact`.
+  - Gate V3 GPU Cell Packing & VCN 3.0 Zero-Copy E2E: `vision_rgb_to_cells_gpu` (`53×47` -> 4 cells, `-1.0f16` OOB pad) `parity=bit_exact`; `vcn_jpeg_dmabuf_vit` (`64×64` 4:2:0 VCN 3.0 `AMDGPU_HW_IP_VCN_JPEG` -> PRIME `dma-buf` -> `AMDKFD_IOC_IMPORT_DMABUF` -> `hix2_vit_nv12_to_cells` -> ViT) **`quadrants=exact`**, **`oob_pad=-1.0`** (`kfd_evicted_ms_delta=0 ms`).
 - **Scheduler, `io_uring` Server & eBPF (`--bench-sched`, `--test-server`, `--test-ebpf`):**
   - `--bench-sched` (`TP=1`, `gpu=2`): `4×` concurrent shared-prefix `P=256->272 gen=6`: **`24/24` exact parity**, `radix_hits=4`, `saved_tok=1024`, `wall=582.24 ms`, `kv_leaks=0`, `hazards_avoided=14`.
   - `--bench-sched` (`TP=2`, `gpus=4,5`): `8×` concurrent shared-prefix `P=256->272 gen=6` with mirrored per-rank `RadixTree` + VRAM prefix snapshots + L3 MQ: **`48/48` exact parity**, `radix_hits=8`, `saved_tok=2048`, `wall=4537.22 ms`, `kv_leaks=0`, `kfd_evicted_ms_delta=0 ms`.
   - `--bench-sched` (`TP=4`, `gpus=4,5,6,7`): `8×` concurrent shared-prefix `P=256->272 gen=6` with mirrored per-rank `RadixTree` + VRAM prefix snapshots + L3 MQ: **`48/48` exact parity**, `radix_hits=8`, `saved_tok=2048`, `wall=4561.90 ms`, `kv_leaks=0`, `kfd_evicted_ms_delta=0 ms`.
-  - `--test-server`: passes `10/10` E2E loopback checks (`health+models+large_rx(>620KiB)+img_sse+video_sse(2-frame)+anthropic_sse+400+413+422+cancel_metrics`, `vision_calls=2`, `cancelled=1`, `kv_leaks=0`, `kfd_evicted_ms_delta=0 ms`) on both `TP=1` (`gpu=2`) and `TP=2` (`gpus=4,5`), plus `5/5` legacy check inside `hix2:distroless` (`--security-opt seccomp=unconfined`).
+  - `--test-server`: passes `10/10` E2E loopback checks (`health+models+large_rx(>620KiB)+img_sse+video_sse(MJPEG 2-frame)+anthropic_sse+400+413+422+cancel_metrics`, `vision_calls=2`, `vcn_decodes=2`, `cancelled=1`, `kv_leaks=0`, `kfd_evicted_ms_delta=0 ms`) on `TP=1` (`gpu=2`), `TP=2` (`gpus=4,5`), and live inside `hix2:distroless` (`--security-opt seccomp=unconfined`).
   - `--test-tp` (`TP=4`, `gpus=4,5,6,7`, synthetic): `vram_per_gpu=766 MiB`, `rank_diff=0`, `aborts=0`, `prefill_cos=0.987156`, `dec0_cos=0.989760`, `greedy_match=12/12`, `kfd_evicted_ms_delta=0 ms`.
   - `--test-ebpf`: `zig-out/ebpf/kfd_watch.bpf.o` (`em_bpf=true sections=34 maps=true probes=4`), `memlock_unlimited=true`, `compact_unevictable=0`, `allocstall_delta=0`, `compact_stall_delta=0`.
 - **Zero-ROCm Distroless Container (`hix2:distroless`):**
   - Base image: `gcr.io/distroless/static-debian12:nonroot`, **`25.7MB` disk usage** (**`4.68MB` content size**), static `x86_64-linux-musl` binary, zero ROCm libraries.
-  - Verified live on V620s: `--test-spec dspark`, `--tp 2 --gpus 4,5 --test-tp`, and `--tp 2 --gpus 4,5 --test-server` (`--security-opt seccomp=unconfined`).
+  - Verified live on V620s: `--gpu 2 --vision` (Gates V0–V3 + VCN3 PRIME `dma-buf`), `--tp 2 --gpus 4,5 --test-server` (`10/10`, `vcn_decodes=2`), `--test-spec dspark`, and `--tp 2 --gpus 4,5 --test-tp` (`--security-opt seccomp=unconfined`).
 
 ---
 

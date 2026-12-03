@@ -1338,6 +1338,32 @@ struct Hix2VitInjectArgs {
     uint32_t dst_is_f32;
 };
 
+struct Hix2VitRgbToCellsArgs {
+    uint64_t rgb_va;
+    uint64_t cells_va;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride_px;
+    uint32_t cell_base;
+    uint32_t rows;
+    uint32_t cols;
+};
+
+struct Hix2VitNv12ToCellsArgs {
+    uint64_t y_va;
+    uint64_t uv_va;
+    uint64_t cells_va;
+    uint32_t width;
+    uint32_t height;
+    uint32_t y_pitch;
+    uint32_t uv_pitch;
+    uint32_t cell_base;
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t is_gray;
+    uint32_t pad;
+};
+
 /* -------------------------------------------------------------------------
  * Phase 4: Bare-Metal Single-Process TP=2,4 Push-Only P2P Collective ABI
  * ------------------------------------------------------------------------- */

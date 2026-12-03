@@ -89,6 +89,7 @@ pub const DeviceHAL = struct {
         initDevices: *const fn (ctx: *anyopaque, gpu_indices: []const u32) Error!TopologyInfo,
         deinit: *const fn (ctx: *anyopaque) void,
         allocMem: *const fn (ctx: *anyopaque, dev: u32, bytes: usize, kind: MemKind) Error!GpuBuf,
+        importDmabuf: *const fn (ctx: *anyopaque, dev: u32, dmabuf_fd: i32, size: usize) Error!GpuBuf,
         freeMem: *const fn (ctx: *anyopaque, buf: GpuBuf) void,
         enablePeerAccess: *const fn (ctx: *anyopaque, src_dev: u32, dst_dev: u32, buf: GpuBuf) Error!u64,
         loadHsaco: *const fn (ctx: *anyopaque, dev: u32, elf_bytes: []const u8) Error!ModuleHandle,
@@ -121,6 +122,9 @@ pub const DeviceHAL = struct {
     }
     pub fn allocMem(self: DeviceHAL, dev: u32, bytes: usize, kind: MemKind) Error!GpuBuf {
         return self.vtable.allocMem(self.ctx, dev, bytes, kind);
+    }
+    pub fn importDmabuf(self: DeviceHAL, dev: u32, dmabuf_fd: i32, size: usize) Error!GpuBuf {
+        return self.vtable.importDmabuf(self.ctx, dev, dmabuf_fd, size);
     }
     pub fn freeMem(self: DeviceHAL, buf: GpuBuf) void {
         self.vtable.freeMem(self.ctx, buf);

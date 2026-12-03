@@ -278,6 +278,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_vit_pool", .max_vgprs = "48", .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_vit_attention", .max_vgprs = "128", .require_insns = &.{"v_dot2c_f32_f16|v_dot2_f32_f16"}, .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_vit_inject_embeds", .max_vgprs = "32", .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_vit_rgb_to_cells", .max_vgprs = "48", .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_vit_nv12_to_cells", .max_vgprs = "48", .forbid_insns = &.{"flat_load_"} },
     });
 
     // Phase 4 Push-Only P2P Collective Module

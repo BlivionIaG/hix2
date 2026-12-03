@@ -16,8 +16,8 @@ flowchart LR
 
 - **Zero-ROCm Production Runtime:** Pure Zig `0.17.1` host (`zero_rocm_maps=true`) talking directly to `/dev/kfd` usermode AQL queues and 64-bit PCIe doorbells — shipped as a native glibc binary, a static `x86_64-linux-musl` binary, and a `25.7MB` distroless container (`4.68MB` content).
 - **Offline Wave32 RDNA2 Kernels:** Compiled offline to static `.hsaco` objects (`0B` register scratch, `v_dot2_f32_f16`, `sdot4`, `v_perm_b32`, zero-LDS `FWHT-128`, Infinity Cache L3 Split-KV up to `128K`+ context).
-- **Zero-Intermediate Decode & Chunked Prefill:** Persistent 72-CU megakernel spanning all 48 visits with inline P2P push/reduce (`TP=1, 2, 4`), plus `sdot4` A8 prefill with VCN 3.0 probe and async ViT embed injection.
-- **Native OpenAI & Anthropic APIs:** Non-blocking Linux `io_uring` server supporting `/health`, `/metrics` (Prometheus), `/v1/models`, `/v1/completions`, `/v1/chat/completions` (`image_url` + `video_url` SSE), and `/v1/messages` (Anthropic SSE), with mid-stream disconnect cancellation and structured `400`/`413`/`422`/`500` errors.
+- **Zero-Intermediate Decode & Chunked Prefill:** Persistent 72-CU megakernel spanning all 48 visits with inline P2P push/reduce (`TP=1, 2, 4`), plus `sdot4` A8 prefill with async Queue 1 ViT embed injection.
+- **Zero-Copy VCN 3.0 Hardware Media & Native APIs:** Bare-metal `/dev/dri/renderD*` VCN 3.0 JPEG/MJPEG decode -> PRIME `dma-buf` -> `AMDKFD_IOC_IMPORT_DMABUF` -> Wave32 `nv12_to_cells`/`rgb_to_cells` -> ViT, served by a hardened Linux `io_uring` server (`/health`, `/metrics`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`, `/v1/messages`) with disconnect cancellation and structured `400`/`413`/`422`/`500` errors.
 
 > **Note:** An optional `--backend hip` (`dlopen("libamdhip64.so")`) path exists in native glibc builds strictly for profiler (`rocprofv3`/`rocprof`) and debugger (`rocgdb`) compatibility and is disabled in static `musl`/distroless builds.
 
@@ -98,8 +98,8 @@ All runs verified zero ROCm userspace libraries (`zero_rocm_maps=true`), `wave=3
 | **TP Decode After P2P/W1+W3 Fusion** | Synthetic `TP=2` / `TP=4` (`ctx=2K`) | **`116.2 tok/s`** (`8.60 ms`) / **`125.5 tok/s`** (`7.97 ms`) | `+13.7%` / `+7.2%` vs pre-fusion (`rank_diff=0`) |
 | **`128K` L3 Split-KV Prefill / Decode** | `1×` V620 (`131,072` tokens) | `1,193.4 tok/s` prefill / `65.99 tok/s` (`c=8` shared decode) | `128K` needle `cos=1.000000` (`fp16`) |
 | **DSpark Speculative Draft** | `32,768` hot vocab (`K=2..7`) | `2.76 ms`–`3.17 ms` (`2K`) / `8.60 ms`–`9.04 ms` (`128K`) | `16/16` closed-loop lossless greedy |
-| **23-Block ViT (`Async Queue 1`)** | `16×16` cells (`1,025` ViT tokens) | `52.04 ms` device `p50` | `rel_l2=4.196e-4` real ViT parity |
-| **Distroless Image (`hix2:distroless`)** | `gcr.io/distroless/static-debian12:nonroot` | **`25.7MB`** disk (`4.68MB` content) | Live GPU `--test-tp`, `--test-server`, `--test-spec dspark` pass |
+| **23-Block ViT & VCN 3.0 Media (`Queue 1`)** | `16×16` cells (`1,025` ViT tokens) + `64×64` VCN3 JPEG | `52.04 ms` device `p50` + VCN3 PRIME `dma-buf` -> KFD | `rel_l2=4.196e-4` real ViT parity; `nv12_to_cells` quadrants exact |
+| **Distroless Image (`hix2:distroless`)** | `gcr.io/distroless/static-debian12:nonroot` | **`25.7MB`** disk (`4.68MB` content) | Live GPU `--vision` (Gate V3), `--test-server` (`10/10`, `vcn_decodes=2`), `--test-tp`, `--test-spec dspark` pass |
 
 Full hardware receipts, ABBA measurements, and per-kernel ISA tables are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 

@@ -6,6 +6,7 @@ const sched = @import("../sched/continuous_batch.zig");
 const decode = @import("../model/inkling2_decode.zig");
 const cfg = @import("../model/inkling2_config.zig").Inkling2Config;
 const mm = @import("multimodal_decode.zig");
+const vcn = @import("../hal/vcn.zig");
 
 pub const MAX_CONNS: usize = 32;
 pub const RX_INIT_CAP: usize = 64 * 1024;
@@ -879,6 +880,7 @@ pub const IoUringHttpServer = struct {
 const ClientTestCtx = struct {
     port: u16,
     stop_flag: *std.atomic.Value(bool),
+    has_vcn: bool = false,
     err_flag: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     passed_checks: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 };
@@ -1011,8 +1013,27 @@ fn clientTestThreadFn(ctx: *ClientTestCtx) void {
     alloc.free(r4);
     _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
 
-    // 5. POST /v1/chat/completions (streaming SSE + video_url 2-frame list -> Queue 1 ViT)
-    const vid_body = std.fmt.allocPrint(
+    // 5. POST /v1/chat/completions (streaming SSE + video_url 2-frame MJPEG/PPM -> VCN + Queue 1 ViT)
+    const vid_body = if (ctx.has_vcn) blk_v: {
+        var mjpeg_raw: [vcn.TEST_JPEG_64X64.len * 2]u8 = undefined;
+        @memcpy(mjpeg_raw[0..vcn.TEST_JPEG_64X64.len], &vcn.TEST_JPEG_64X64);
+        @memcpy(mjpeg_raw[vcn.TEST_JPEG_64X64.len..], &vcn.TEST_JPEG_64X64);
+        const enc_len = std.base64.standard.Encoder.calcSize(mjpeg_raw.len);
+        const mjpeg_b64 = alloc.alloc(u8, enc_len) catch {
+            ctx.err_flag.store(8, .release);
+            return;
+        };
+        defer alloc.free(mjpeg_b64);
+        _ = std.base64.standard.Encoder.encode(mjpeg_b64, &mjpeg_raw);
+        break :blk_v std.fmt.allocPrint(
+            alloc,
+            "{{\"model\":\"inkling-2-mini\",\"stream\":true,\"max_tokens\":4,\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"video_url\",\"video_url\":{{\"url\":\"data:video/x-motion-jpeg;base64,{s}\"}}}},{{\"type\":\"text\",\"text\":\"Clip\"}}]}}]}}",
+            .{mjpeg_b64},
+        ) catch {
+            ctx.err_flag.store(8, .release);
+            return;
+        };
+    } else std.fmt.allocPrint(
         alloc,
         "{{\"model\":\"inkling-2-mini\",\"stream\":true,\"max_tokens\":4,\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"video_url\",\"video_url\":{{\"frames\":[\"data:image/x-portable-pixmap;base64,{s}\",\"data:image/x-portable-pixmap;base64,{s}\"]}}}},{{\"type\":\"text\",\"text\":\"Clip\"}}]}}]}}",
         .{ b64, b64 },
@@ -1096,7 +1117,8 @@ fn clientTestThreadFn(ctx: *ClientTestCtx) void {
         const has_413 = std.mem.indexOf(u8, rm, "hix2_http_errors_total{code=\"413\"} 1") != null;
         const has_422 = std.mem.indexOf(u8, rm, "hix2_http_errors_total{code=\"422\"} 1") != null;
         const has_vis = std.mem.indexOf(u8, rm, "hix2_vision_calls_total 2") != null;
-        if (has_cancel and has_400 and has_413 and has_422 and has_vis) {
+        const has_vcn_dec = !ctx.has_vcn or std.mem.indexOf(u8, rm, "hix2_vcn_decodes_total 2") != null;
+        if (has_cancel and has_400 and has_413 and has_422 and has_vis and has_vcn_dec) {
             cancelled_ok = true;
             break;
         }
@@ -1119,9 +1141,11 @@ pub fn runServerLoopbackSelfTest(
     defer srv.deinit();
 
     var stop_flag = std.atomic.Value(bool).init(false);
+    const has_vcn = if (engine.vcn_ctx) |vc| vc.probe.vcn_jpeg_rings != 0 else false;
     var ctx = ClientTestCtx{
         .port = srv.bound_port,
         .stop_flag = &stop_flag,
+        .has_vcn = has_vcn,
     };
     const thr = try std.Thread.spawn(.{}, clientTestThreadFn, .{&ctx});
     try srv.run(&stop_flag);
@@ -1150,8 +1174,8 @@ pub fn runServerLoopbackSelfTest(
     }
 
     try out.print(
-        "[PASS] io_uring_server_e2e (port={d} checks=10/10 health+models+large_rx+img_sse+video_sse+anthropic_sse+400+413+422+cancel_metrics): vision_calls={d} cancelled={d} kv_leaks=0\n",
-        .{ srv.bound_port, engine.total_vision_calls, engine.total_requests_cancelled },
+        "[PASS] io_uring_server_e2e (port={d} checks=10/10 health+models+large_rx+img_sse+video_sse+anthropic_sse+400+413+422+cancel_metrics): vision_calls={d} vcn_decodes={d} cancelled={d} kv_leaks=0\n",
+        .{ srv.bound_port, engine.total_vision_calls, engine.total_vcn_decodes, engine.total_requests_cancelled },
     );
 }
 

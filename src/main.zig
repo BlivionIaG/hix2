@@ -1042,6 +1042,8 @@ pub fn main(init: std.process.Init) !void {
                     .pool = try device.getKernel(vit_s_mod, "hix2_vit_pool"),
                     .attention = try device.getKernel(vit_s_mod, "hix2_vit_attention"),
                     .inject_embeds = try device.getKernel(vit_s_mod, "hix2_vit_inject_embeds"),
+                    .rgb_to_cells = try device.getKernel(vit_s_mod, "hix2_vit_rgb_to_cells"),
+                    .nv12_to_cells = try device.getKernel(vit_s_mod, "hix2_vit_nv12_to_cells"),
                 };
                 p3_k.vis_inject = vk_s.inject_embeds;
 
@@ -1088,6 +1090,11 @@ pub fn main(init: std.process.Init) !void {
                     else
                         try continuous_batch.ContinuousBatchEngine.init(allocator, device, q, mem_kind, kv_cache_mode, p3_k, bk_s, vk_s);
                     defer eng.deinit();
+                    if (backend_kind == .kfd_aql and topo.gpus[0].drm_render_minor != 0) {
+                        eng.attachVcn(topo.gpus[0].drm_render_minor) catch |err| {
+                            try out.print("[WARN] VCN attach failed on renderD{d}: {s}\n", .{ topo.gpus[0].drm_render_minor, @errorName(err) });
+                        };
+                    }
                     if (speculator_mode == .none) eng.enable_dspark = false;
                     if (speculator_mode == .dspark and eng.dm == null) {
                         try out.print("Error: --speculator dspark requested, but no DSpark weights were loaded (requires --pack-file with DSpark weights)\n", .{});
@@ -1221,6 +1228,8 @@ pub fn main(init: std.process.Init) !void {
             .pool = try device.getKernel(vit_mod, "hix2_vit_pool"),
             .attention = try device.getKernel(vit_mod, "hix2_vit_attention"),
             .inject_embeds = try device.getKernel(vit_mod, "hix2_vit_inject_embeds"),
+            .rgb_to_cells = try device.getKernel(vit_mod, "hix2_vit_rgb_to_cells"),
+            .nv12_to_cells = try device.getKernel(vit_mod, "hix2_vit_nv12_to_cells"),
         };
         try vision.runVisionSuite(allocator, device, q, topo, vk, mem_kind, out);
     }

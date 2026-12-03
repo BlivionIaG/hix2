@@ -1,14 +1,17 @@
 const std = @import("std");
 const abi = @import("abi");
+const vcn = @import("../hal/vcn.zig");
 
 pub const DecodedImage = struct {
     allocator: std.mem.Allocator,
     width: u32,
     height: u32,
-    rgb: []u8, // [height * width * 3]
+    rgb: []u8, // [height * width * 3], empty when `jpeg_bytes != null` (decoded on VCN hardware)
+    jpeg_bytes: ?[]u8 = null,
 
     pub fn deinit(self: *DecodedImage) void {
-        self.allocator.free(self.rgb);
+        if (self.rgb.len > 0) self.allocator.free(self.rgb);
+        if (self.jpeg_bytes) |jb| self.allocator.free(jb);
     }
 
     pub fn cellCount(self: *const DecodedImage) usize {
@@ -78,6 +81,17 @@ pub fn compositeRgbaCheckerboard(allocator: std.mem.Allocator, rgba: []const u8,
 }
 
 pub fn decodeImageBytes(allocator: std.mem.Allocator, data: []const u8) !DecodedImage {
+    if (data.len >= 4 and data[0] == 0xFF and data[1] == 0xD8) {
+        const jinfo = try vcn.parseJpegHeader(data);
+        if (!jinfo.is_baseline_yuv420 and !jinfo.is_baseline_gray) return error.UnsupportedJpeg;
+        return .{
+            .allocator = allocator,
+            .width = jinfo.width,
+            .height = jinfo.height,
+            .rgb = &.{},
+            .jpeg_bytes = try allocator.dupe(u8, data),
+        };
+    }
     if (data.len >= 8 and std.mem.eql(u8, data[0..8], "\x89PNG\r\n\x1a\n")) {
         return try decodePng(allocator, data);
     }
@@ -351,6 +365,10 @@ pub fn preprocessImages(allocator: std.mem.Allocator, images: []const DecodedIma
     for (images, 0..) |img, i| {
         const rows: usize = @intCast(grid_thw[i][1]);
         const cols: usize = @intCast(grid_thw[i][2]);
+        if (img.rgb.len == 0) {
+            cell_base += rows * cols;
+            continue;
+        }
         for (0..img.height) |py| {
             const cr = py / cell_sz;
             const ly = py % cell_sz;
@@ -397,4 +415,12 @@ test "base64, checkerboard alpha, PPM decode, and 40x40 -1 cell padding" {
     try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, 10.0))), prep.pixels_f16[0]);
     try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, 60.0))), prep.pixels_f16[5]);
     try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, -1.0))), prep.pixels_f16[6]);
+
+    // Hardware-deferred baseline JPEG detection
+    var jimg = try decodeImageBytes(allocator, &vcn.TEST_JPEG_64X64);
+    defer jimg.deinit();
+    try std.testing.expectEqual(@as(u32, 64), jimg.width);
+    try std.testing.expectEqual(@as(u32, 64), jimg.height);
+    try std.testing.expectEqual(@as(usize, 4), jimg.cellCount());
+    try std.testing.expect(jimg.jpeg_bytes != null);
 }

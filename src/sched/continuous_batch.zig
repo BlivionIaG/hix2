@@ -2,6 +2,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const abi = @import("abi");
 const hal = @import("../hal/hal.zig");
+const vcn = @import("../hal/vcn.zig");
 const cfg = @import("../model/inkling2_config.zig").Inkling2Config;
 const decode = @import("../model/inkling2_decode.zig");
 const prefill = @import("../model/inkling2_prefill.zig");
@@ -131,6 +132,7 @@ pub const ContinuousBatchEngine = struct {
     vm: ?vision.VisionModel = null,
     q1: ?hal.QueueHandle = null,
     q1_sig: ?hal.Signal = null,
+    vcn_ctx: ?vcn.VcnContext = null,
     dk: ?dspark.DsparkKernels = null,
     dm: ?dspark.DsparkModel = null,
 
@@ -154,6 +156,7 @@ pub const ContinuousBatchEngine = struct {
     total_spec_accepted: u64 = 0,
     total_spec_proposed: u64 = 0,
     total_vision_calls: u64 = 0,
+    total_vcn_decodes: u64 = 0,
     total_requests_completed: u64 = 0,
     total_requests_cancelled: u64 = 0,
     spec_k_r: u32 = 3,
@@ -199,7 +202,7 @@ pub const ContinuousBatchEngine = struct {
                 .proj_dim = 256,
                 .out_dim = 256,
                 .num_layers = 2,
-            }, 32, 4);
+            }, 128, 16);
         }
 
         _ = &sig;
@@ -273,7 +276,7 @@ pub const ContinuousBatchEngine = struct {
             if (vk_opt != null and (flags & 1) != 0) {
                 q1_opt = try device.createQueue(0, .normal);
                 q1_sig_opt = try device.allocSignal(0);
-                vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, 256, 4);
+                vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, 1024, 32);
             }
             if (dk_opt != null and (flags & 2) != 0) {
                 var hot_ids: ?[]u32 = null;
@@ -427,7 +430,7 @@ pub const ContinuousBatchEngine = struct {
                 if (vk_opt != null and (flags & 1) != 0) {
                     q1_opt = try device.createQueue(0, .normal);
                     q1_sig_opt = try device.allocSignal(0);
-                    vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, 256, 4);
+                    vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, 1024, 32);
                 }
                 if (dk_opt != null and (flags & 2) != 0) {
                     var hot_ids: ?[]u32 = null;
@@ -457,7 +460,7 @@ pub const ContinuousBatchEngine = struct {
                     .proj_dim = 256,
                     .out_dim = 256,
                     .num_layers = 2,
-                }, 32, 4);
+                }, 128, 16);
             }
         }
 
@@ -526,6 +529,7 @@ pub const ContinuousBatchEngine = struct {
         self.radix.deinit();
         if (self.dm) |*d| d.deinit();
         if (self.vm) |*v| v.deinit();
+        if (self.vcn_ctx) |*vc| vc.deinit();
         if (self.q1_sig) |qs| self.device.freeSignal(0, qs);
         if (self.q1) |qh| self.device.destroyQueue(qh);
         if (self.tp) |*tp| {
@@ -653,6 +657,12 @@ pub const ContinuousBatchEngine = struct {
         return false;
     }
 
+    pub fn attachVcn(self: *ContinuousBatchEngine, drm_render_minor: u32) !void {
+        if (drm_render_minor == 0) return;
+        if (self.vcn_ctx) |*vc| vc.deinit();
+        self.vcn_ctx = try vcn.VcnContext.openForRenderMinor(self.allocator, drm_render_minor);
+    }
+
     pub fn snapshotMetrics(self: *const ContinuousBatchEngine) api.EngineMetricsSnapshot {
         var active: usize = 0;
         for (self.slots) |sl| {
@@ -674,6 +684,7 @@ pub const ContinuousBatchEngine = struct {
             .total_spec_proposed = self.total_spec_proposed,
             .total_spec_accepted = self.total_spec_accepted,
             .total_vision_calls = self.total_vision_calls,
+            .total_vcn_decodes = self.total_vcn_decodes,
             .total_requests_completed = self.total_requests_completed,
             .total_requests_cancelled = self.total_requests_cancelled,
         };
@@ -817,21 +828,64 @@ pub const ContinuousBatchEngine = struct {
         const q1 = self.q1 orelse return 0;
         const q1_sig = &(self.q1_sig orelse return 0);
 
-        var prep = try mm.preprocessImages(self.allocator, item.images);
-        defer prep.deinit();
-
-        const grids = try self.allocator.alloc([2]u32, prep.grid_thw.len);
+        const grids = try self.allocator.alloc([2]u32, item.images.len);
         defer self.allocator.free(grids);
-        for (prep.grid_thw, 0..) |gt, i| {
-            grids[i] = .{ @intCast(gt[1]), @intCast(gt[2]) };
+        for (item.images, 0..) |img, i| {
+            const rows: u32 = (img.height + abi.HIX2_VIT_CELL - 1) / abi.HIX2_VIT_CELL;
+            const cols: u32 = (img.width + abi.HIX2_VIT_CELL - 1) / abi.HIX2_VIT_CELL;
+            grids[i] = .{ rows, cols };
         }
         var plan = try vision.VisionPlan.build(self.allocator, grids);
         defer plan.deinit();
 
-        const max_allowed_cells: u32 = if (vm.cfg.dim == 1024) 256 else 32;
-        if (plan.num_cells > max_allowed_cells or prep.grid_thw.len > 4) return 0;
+        if (plan.num_cells > vm.max_cells or grids.len > vm.max_images) return 0;
         self.stopAllPersistentWorkers();
-        try vm.encodeAsync(q1, vk, prep.pixels_f16, &plan, q1_sig);
+
+        if (vk.rgb_to_cells != null and vk.nv12_to_cells != null) {
+            try vm.uploadPlanTables(&plan);
+            var cell_base: u32 = 0;
+            for (item.images, 0..) |img, gi| {
+                const rows = grids[gi][0];
+                const cols = grids[gi][1];
+                if (img.jpeg_bytes) |jb| {
+                    var vctx = &(self.vcn_ctx orelse return error.Unsupported);
+                    if (vctx.probe.vcn_jpeg_rings == 0) return error.Unsupported;
+                    var dbuf = try vctx.decodeJpegToDmabuf(jb);
+                    defer dbuf.deinit(vctx);
+                    const kfd_buf = try self.device.importDmabuf(0, dbuf.dmabuf_fd, dbuf.bo_size);
+                    defer self.device.freeMem(kfd_buf);
+                    try vm.packNv12ToCellsAsync(
+                        q1,
+                        vk,
+                        kfd_buf.va,
+                        kfd_buf.va + dbuf.uv_offset,
+                        dbuf.width,
+                        dbuf.height,
+                        dbuf.y_pitch,
+                        dbuf.uv_pitch,
+                        dbuf.is_gray,
+                        cell_base,
+                        rows,
+                        cols,
+                        q1_sig,
+                    );
+                    try self.device.waitSignal(q1, q1_sig, 5_000_000_000);
+                    self.total_vcn_decodes += 1;
+                } else if (img.rgb.len > 0) {
+                    const stage = try self.device.allocMem(0, img.rgb.len, .host_pinned);
+                    defer self.device.freeMem(stage);
+                    try self.device.copyH2D(stage, 0, img.rgb);
+                    try vm.packRgbToCellsAsync(q1, vk, stage.va, img.width, img.height, img.width, cell_base, rows, cols, q1_sig);
+                    try self.device.waitSignal(q1, q1_sig, 5_000_000_000);
+                }
+                cell_base += rows * cols;
+            }
+            try vm.encodeDeviceAsync(q1, vk, &plan, q1_sig);
+        } else {
+            var prep = try mm.preprocessImages(self.allocator, item.images);
+            defer prep.deinit();
+            try vm.encodeAsync(q1, vk, prep.pixels_f16, &plan, q1_sig);
+        }
         try self.device.submitBarrier(self.q, &.{q1_sig.*}, null);
         self.total_vision_calls += 1;
         return plan.num_cells;

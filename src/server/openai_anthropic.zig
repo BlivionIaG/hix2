@@ -1,5 +1,6 @@
 const std = @import("std");
 const mm = @import("multimodal_decode.zig");
+const vcn = @import("../hal/vcn.zig");
 
 pub const RouteKind = enum {
     health,
@@ -27,6 +28,7 @@ pub const EngineMetricsSnapshot = struct {
     total_spec_proposed: u64 = 0,
     total_spec_accepted: u64 = 0,
     total_vision_calls: u64 = 0,
+    total_vcn_decodes: u64 = 0,
     total_requests_completed: u64 = 0,
     total_requests_cancelled: u64 = 0,
 };
@@ -92,6 +94,25 @@ fn appendImageDataUri(
     imgs_out: *std.ArrayList(mm.DecodedImage),
 ) !void {
     if (uri.len == 0) return;
+    if (std.mem.startsWith(u8, uri, "data:video/x-motion-jpeg") or std.mem.startsWith(u8, uri, "data:video/mjpeg")) {
+        const raw = mm.parseDataUri(allocator, uri) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidMediaPayload,
+        };
+        defer allocator.free(raw);
+        const frames = try vcn.splitMjpegFrames(allocator, raw, 32);
+        defer allocator.free(frames);
+        if (frames.len == 0) return error.InvalidMediaPayload;
+        for (frames) |frame| {
+            const img = mm.decodeImageBytes(allocator, frame) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidMediaPayload,
+            };
+            try imgs_out.append(allocator, img);
+            try prompt_out.appendSlice(allocator, "<|content_image|>");
+        }
+        return;
+    }
     if (std.mem.startsWith(u8, uri, "data:video/")) return error.UnsupportedMediaType;
     const raw = mm.parseDataUri(allocator, uri) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -450,6 +471,8 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
         \\hix2_spec_accepted_total {d}
         \\# TYPE hix2_vision_calls_total counter
         \\hix2_vision_calls_total {d}
+        \\# TYPE hix2_vcn_decodes_total counter
+        \\hix2_vcn_decodes_total {d}
         \\
     ,
         .{
@@ -474,6 +497,7 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
             e.total_spec_proposed,
             e.total_spec_accepted,
             e.total_vision_calls,
+            e.total_vcn_decodes,
         },
     );
 }

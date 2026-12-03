@@ -132,6 +132,13 @@ const KfdMapMemoryToGpuArgs = extern struct {
     n_success: u32 = 0,
 };
 
+const KfdImportDmabufArgs = extern struct {
+    va_addr: u64,
+    handle: u64 = 0,
+    gpu_id: u32,
+    dmabuf_fd: u32,
+};
+
 const KfdSvmAttr = extern struct {
     type: u32,
     value: u32,
@@ -204,6 +211,7 @@ const IOC_ALLOC_MEMORY_OF_GPU = kfdIowr(0x16, KfdAllocMemoryOfGpuArgs);
 const IOC_FREE_MEMORY_OF_GPU = kfdIow(0x17, KfdFreeMemoryOfGpuArgs);
 const IOC_MAP_MEMORY_TO_GPU = kfdIowr(0x18, KfdMapMemoryToGpuArgs);
 const IOC_UNMAP_MEMORY_FROM_GPU = kfdIowr(0x19, KfdMapMemoryToGpuArgs);
+const IOC_IMPORT_DMABUF = kfdIowr(0x1D, KfdImportDmabufArgs);
 const IOC_SVM_6 = kfdIowr(0x20, KfdSvmArgs6); // 0xc048_4b20
 
 pub const AqlDispatchPacket = extern struct {
@@ -252,6 +260,7 @@ comptime {
     if (@sizeOf(KfdSvmArgs6) != 72) @compileError("KfdSvmArgs6 must be 72 bytes");
     if (@sizeOf(KfdSetScratchBackingVaArgs) != 16) @compileError("KfdSetScratchBackingVaArgs must be 16 bytes");
     if (@sizeOf(KfdSetTrapHandlerArgs) != 24) @compileError("KfdSetTrapHandlerArgs must be 24 bytes");
+    if (@sizeOf(KfdImportDmabufArgs) != 24) @compileError("KfdImportDmabufArgs must be 24 bytes");
     if (@sizeOf(DrmAmdgpuGemCreate) != 32) @compileError("DrmAmdgpuGemCreate must be 32 bytes");
     if (@sizeOf(DrmAmdgpuGemWaitIdle) != 16) @compileError("DrmAmdgpuGemWaitIdle must be 16 bytes");
     if (@sizeOf(DrmGemClose) != 8) @compileError("DrmGemClose must be 8 bytes");
@@ -430,6 +439,7 @@ pub const KfdAql = struct {
         .initDevices = initDevices,
         .deinit = deinit,
         .allocMem = allocMem,
+        .importDmabuf = importDmabuf,
         .freeMem = freeMem,
         .enablePeerAccess = enablePeerAccess,
         .loadHsaco = loadHsaco,
@@ -753,6 +763,50 @@ pub const KfdAql = struct {
 
     fn allocMem(ctx: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
         return fromCtx(ctx).allocMemInternal(dev, bytes, kind);
+    }
+
+    fn importDmabuf(ctx: *anyopaque, dev: u32, dmabuf_fd: i32, size: usize) hal.Error!hal.GpuBuf {
+        return fromCtx(ctx).importDmabufInternal(dev, dmabuf_fd, size);
+    }
+
+    fn importDmabufInternal(self: *KfdAql, dev: u32, dmabuf_fd: i32, size: usize) hal.Error!hal.GpuBuf {
+        if (dev >= self.num_devs) return error.InvalidGpu;
+        if (dmabuf_fd < 0) return error.IoctlFailed;
+        const d = self.devs[dev];
+        const aligned = (@max(size, 4096) + 0xfff) & ~@as(usize, 0xfff);
+        const va = try reserveVa(d.ap, aligned);
+
+        var args = KfdImportDmabufArgs{
+            .va_addr = va,
+            .gpu_id = d.topo.gpu_id,
+            .dmabuf_fd = @intCast(dmabuf_fd),
+        };
+        kfdIoctl(self.kfd_fd, IOC_IMPORT_DMABUF, &args) catch |err| {
+            _ = linux.munmap(@ptrFromInt(va), aligned);
+            return err;
+        };
+
+        var dev_ids = [_]u32{d.topo.gpu_id};
+        var map_args = KfdMapMemoryToGpuArgs{
+            .handle = args.handle,
+            .device_ids_array_ptr = @intFromPtr(&dev_ids),
+            .n_devices = 1,
+        };
+        kfdIoctl(self.kfd_fd, IOC_MAP_MEMORY_TO_GPU, &map_args) catch |err| {
+            var free_args = KfdFreeMemoryOfGpuArgs{ .handle = args.handle };
+            _ = linux.ioctl(self.kfd_fd, IOC_FREE_MEMORY_OF_GPU, @intFromPtr(&free_args));
+            _ = linux.munmap(@ptrFromInt(va), aligned);
+            return err;
+        };
+
+        return .{
+            .va = va,
+            .size = aligned,
+            .handle = args.handle,
+            .host_ptr = null,
+            .kind = .device_cached,
+            .dev_idx = dev,
+        };
     }
 
     fn allocMemInternal(self: *KfdAql, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
