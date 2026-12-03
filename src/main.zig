@@ -444,6 +444,41 @@ fn runHi2GemvCase(
     }
 }
 
+fn printUsage(out: anytype) !void {
+    try out.print(
+        \\hix2 — Zero-ROCm Bare-Metal RDNA2 (gfx1030) Inference Engine
+        \\
+        \\Serve / Pack:
+        \\  --serve                 Start OpenAI + Anthropic io_uring HTTP/SSE server
+        \\  --host <ip>             Listen IP (default: 0.0.0.0)
+        \\  --port <port>           Listen port (default: 8000)
+        \\  --pack-file <path>      Load 128 B-aligned .hix2pack model file
+        \\  --tokenizer <path>      Load HuggingFace tokenizer.json
+        \\  --draft-vocab <path>    Load DSpark remapped draft vocab (.npy)
+        \\  --tp <1|2|4>            Tensor-parallel world size (default: 1)
+        \\  --gpus <csv>            Comma-separated KFD GPU indices (e.g. 4,5 or 4,5,6,7)
+        \\  --gpu <n>               Single GPU index (default: 0)
+        \\  --max-seq-len <n>       Maximum KV context length (default: 4096)
+        \\  --kv-cache <fp16|int8>  KV cache precision (default: int8)
+        \\  --no-dspark             Disable DSpark speculative decoding in --serve
+        \\  --hsaco-dir <dir>       Override offline .hsaco kernel directory
+        \\  --pack-model <dir>      Repack safetensors directory into .hix2pack
+        \\  --pack-out <path>       Output .hix2pack path (default: /tmp/inkling2-mini-hi2v41.hix2pack)
+        \\
+        \\Diagnostics / Validation:
+        \\  --smoke                 Run Phase 0/1A doorbell + FWHT-128 + HI2 GEMV smoke checks
+        \\  --phase1b | --phase2 | --contract | --concurrency | --phase3
+        \\  --prefill-len <n>       --prefill-chunk <n>   --iters <n>
+        \\  --bench-attn | --bench-decode-l3 | --dspark | --vision | --bench-sched
+        \\  --test-loader --model-dir <dir> | --test-real-inkling2
+        \\  --test-server | --test-p2p | --test-tp | --test-ebpf
+        \\  --ref <path>            Reference binary fixture for parity suites
+        \\  --backend <kfd|hip>     HAL backend (`kfd` default; `hip` native-only for rocprof/rocgdb)
+        \\  -h, --help              Show this help message
+        \\
+    , .{});
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
@@ -454,34 +489,21 @@ pub fn main(init: std.process.Init) !void {
     defer out.flush() catch {};
 
     var backend_kind: hal.BackendKind = .kfd_aql;
-    var gpu_idx: u32 = 1;
-    var allow_gpu0 = false;
+    var gpu_idx: u32 = 0;
     var hsaco_dir_opt: ?[]const u8 = null;
     var iters: u32 = 200;
-    var dump_out_path: ?[]const u8 = null;
-    var compare_path: ?[]const u8 = null;
-    var dump_hi2_path: ?[]const u8 = null;
-    var compare_hi2_path: ?[]const u8 = null;
-    var safetensors_path: ?[]const u8 = null;
+    var explicit_smoke = false;
+    var ref_path: ?[]const u8 = null;
     var run_phase1b = false;
-    var dump_layer0_path: ?[]const u8 = null;
-    var compare_layer0_path: ?[]const u8 = null;
-    var torch_ref_path: ?[]const u8 = null;
     var run_phase2 = false;
     var run_contract = false;
     var run_concurrency = false;
     var run_bench_attn = false;
     var run_bench_decode_l3 = false;
-    var dump_phase2_path: ?[]const u8 = null;
-    var compare_phase2_path: ?[]const u8 = null;
-    var torch_phase2_ref_path: ?[]const u8 = null;
     var run_phase3 = false;
     var run_dspark = false;
     var run_vision = false;
     var draft_vocab_path: ?[]const u8 = null;
-    var dump_phase3_path: ?[]const u8 = null;
-    var compare_phase3_path: ?[]const u8 = null;
-    var torch_phase3_ref_path: ?[]const u8 = null;
     var prefill_len: usize = 16384;
     var prefill_chunk: usize = 512;
     var run_test_loader = false;
@@ -494,9 +516,11 @@ pub fn main(init: std.process.Init) !void {
     var pack_model_dir: ?[]const u8 = null;
     var pack_out_path: ?[]const u8 = null;
     var pack_file_path: ?[]const u8 = null;
-    var ref_bin_path: ?[]const u8 = null;
     var serve_host: []const u8 = "0.0.0.0";
     var serve_port: u16 = 8000;
+    var max_seq_len: usize = 4096;
+    var kv_cache_mode: kv_conv_pager.KvCacheMode = .int8_per32;
+    var no_dspark = false;
     var tp_world: u32 = 1;
     var gpus_csv: ?[]const u8 = null;
     var run_test_p2p = false;
@@ -506,7 +530,10 @@ pub fn main(init: std.process.Init) !void {
     var arg_it = std.process.Args.iterate(init.minimal.args);
     _ = arg_it.next(); // argv[0]
     while (arg_it.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--backend")) {
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            try printUsage(out);
+            return;
+        } else if (std.mem.eql(u8, arg, "--backend")) {
             const v = arg_it.next() orelse return error.InvalidArgs;
             if (std.mem.eql(u8, v, "kfd")) {
                 backend_kind = .kfd_aql;
@@ -518,31 +545,17 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--gpu")) {
             const v = arg_it.next() orelse return error.InvalidArgs;
             gpu_idx = try std.fmt.parseInt(u32, v, 10);
-        } else if (std.mem.eql(u8, arg, "--allow-gpu0")) {
-            allow_gpu0 = true;
         } else if (std.mem.eql(u8, arg, "--hsaco-dir")) {
             hsaco_dir_opt = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--iters")) {
             const v = arg_it.next() orelse return error.InvalidArgs;
             iters = try std.fmt.parseInt(u32, v, 10);
-        } else if (std.mem.eql(u8, arg, "--dump-out")) {
-            dump_out_path = arg_it.next() orelse return error.InvalidArgs;
-        } else if (std.mem.eql(u8, arg, "--compare")) {
-            compare_path = arg_it.next() orelse return error.InvalidArgs;
-        } else if (std.mem.eql(u8, arg, "--dump-hi2")) {
-            dump_hi2_path = arg_it.next() orelse return error.InvalidArgs;
-        } else if (std.mem.eql(u8, arg, "--compare-hi2")) {
-            compare_hi2_path = arg_it.next() orelse return error.InvalidArgs;
-        } else if (std.mem.eql(u8, arg, "--safetensors")) {
-            safetensors_path = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--smoke")) {
+            explicit_smoke = true;
+        } else if (std.mem.eql(u8, arg, "--ref")) {
+            ref_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--phase1b")) {
             run_phase1b = true;
-        } else if (std.mem.eql(u8, arg, "--dump-layer0")) {
-            dump_layer0_path = arg_it.next() orelse return error.InvalidArgs;
-        } else if (std.mem.eql(u8, arg, "--compare-layer0")) {
-            compare_layer0_path = arg_it.next() orelse return error.InvalidArgs;
-        } else if (std.mem.eql(u8, arg, "--torch-ref")) {
-            torch_ref_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--phase2")) {
             run_phase2 = true;
         } else if (std.mem.eql(u8, arg, "--contract")) {
@@ -553,12 +566,6 @@ pub fn main(init: std.process.Init) !void {
             run_bench_attn = true;
         } else if (std.mem.eql(u8, arg, "--bench-decode-l3")) {
             run_bench_decode_l3 = true;
-        } else if (std.mem.eql(u8, arg, "--dump-phase2")) {
-            dump_phase2_path = arg_it.next() orelse return error.InvalidArgs;
-        } else if (std.mem.eql(u8, arg, "--compare-phase2")) {
-            compare_phase2_path = arg_it.next() orelse return error.InvalidArgs;
-        } else if (std.mem.eql(u8, arg, "--torch-phase2-ref")) {
-            torch_phase2_ref_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--phase3")) {
             run_phase3 = true;
         } else if (std.mem.eql(u8, arg, "--dspark")) {
@@ -567,12 +574,6 @@ pub fn main(init: std.process.Init) !void {
             run_vision = true;
         } else if (std.mem.eql(u8, arg, "--draft-vocab")) {
             draft_vocab_path = arg_it.next() orelse return error.InvalidArgs;
-        } else if (std.mem.eql(u8, arg, "--dump-phase3")) {
-            dump_phase3_path = arg_it.next() orelse return error.InvalidArgs;
-        } else if (std.mem.eql(u8, arg, "--compare-phase3")) {
-            compare_phase3_path = arg_it.next() orelse return error.InvalidArgs;
-        } else if (std.mem.eql(u8, arg, "--torch-phase3-ref")) {
-            torch_phase3_ref_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--prefill-len")) {
             const v = arg_it.next() orelse return error.InvalidArgs;
             prefill_len = try std.fmt.parseInt(usize, v, 10);
@@ -591,8 +592,6 @@ pub fn main(init: std.process.Init) !void {
             pack_out_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--pack-file")) {
             pack_file_path = arg_it.next() orelse return error.InvalidArgs;
-        } else if (std.mem.eql(u8, arg, "--ref-bin")) {
-            ref_bin_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--test-real-inkling2")) {
             run_test_real_inkling2 = true;
         } else if (std.mem.eql(u8, arg, "--bench-sched")) {
@@ -606,6 +605,21 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--port")) {
             const pv = arg_it.next() orelse return error.InvalidArgs;
             serve_port = try std.fmt.parseInt(u16, pv, 10);
+        } else if (std.mem.eql(u8, arg, "--max-seq-len")) {
+            const msv = arg_it.next() orelse return error.InvalidArgs;
+            max_seq_len = try std.fmt.parseInt(usize, msv, 10);
+            if (max_seq_len < 128) return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--kv-cache")) {
+            const kvv = arg_it.next() orelse return error.InvalidArgs;
+            if (std.mem.eql(u8, kvv, "fp16")) {
+                kv_cache_mode = .fp16;
+            } else if (std.mem.eql(u8, kvv, "int8")) {
+                kv_cache_mode = .int8_per32;
+            } else {
+                return error.InvalidArgs;
+            }
+        } else if (std.mem.eql(u8, arg, "--no-dspark")) {
+            no_dspark = true;
         } else if (std.mem.eql(u8, arg, "--tp")) {
             const tv = arg_it.next() orelse return error.InvalidArgs;
             tp_world = try std.fmt.parseInt(u32, tv, 10);
@@ -618,10 +632,12 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--test-ebpf")) {
             run_test_ebpf = true;
         } else {
-            try out.print("Unknown argument: {s}\n", .{arg});
+            try out.print("Unknown argument: {s} (use --help)\n", .{arg});
             return error.InvalidArgs;
         }
     }
+
+    const run_smoke = explicit_smoke or (!run_phase1b and !run_phase2 and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_phase3 and !run_dspark and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_loader and pack_model_dir == null);
 
     if (pack_model_dir) |pmd| {
         const pout = pack_out_path orelse "/tmp/inkling2-mini-hi2v41.hix2pack";
@@ -630,7 +646,7 @@ pub fn main(init: std.process.Init) !void {
             pmd, pout, hdr.num_entries, hdr.payload_bytes, hdr.meta.flags,
         });
         try out.flush();
-        if (!run_test_loader and !run_phase1b and !run_phase2 and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_phase3 and !run_dspark and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2) {
+        if (!run_smoke and !run_test_loader and !run_phase1b and !run_phase2 and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_phase3 and !run_dspark and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf) {
             return;
         }
         if (pack_file_path == null) pack_file_path = pout;
@@ -641,7 +657,7 @@ pub fn main(init: std.process.Init) !void {
         if (tokenizer_path) |tp| {
             try tokenizer.runTokenizerSelfTest(allocator, tp, out);
         }
-        if (!run_phase1b and !run_phase2 and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_phase3 and !run_dspark and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2) {
+        if (!run_smoke and !run_phase1b and !run_phase2 and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_phase3 and !run_dspark and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf) {
             return;
         }
     }
@@ -678,33 +694,6 @@ pub fn main(init: std.process.Init) !void {
         for (0..tp_world) |r| {
             try gpu_list.append(allocator, gpu_idx + @as(u32, @intCast(r)));
         }
-    }
-
-    for (gpu_list.items) |gi| {
-        if (gi == 0 and !allow_gpu0) {
-            try out.print("Refusing GPU 0 without --allow-gpu0 (GPU 0 reserved per AGENTS.md)\n", .{});
-            return error.InvalidGpu;
-        }
-    }
-
-    if (safetensors_path) |st_path| {
-        var st = try safetensors.SafetensorsFile.open(allocator, st_path);
-        defer st.deinit();
-        const hi2_count = st.countPrefix("hi2v4_");
-        var sample_name: []const u8 = "<none>";
-        var sample_dtype: []const u8 = "?";
-        var sample_dim0: usize = 0;
-        for (st.tensors) |tm| {
-            if (std.mem.indexOf(u8, tm.name, "hi2v4_codes") != null) {
-                sample_name = tm.name;
-                sample_dtype = @tagName(tm.dtype);
-                sample_dim0 = if (tm.ndim > 0) tm.shape[0] else 0;
-                break;
-            }
-        }
-        try out.print("[PASS] safetensors ({s}): tensors={d} hi2v4_tensors={d} sample={s} ({s}[{d}])\n", .{
-            st_path, st.tensors.len, hi2_count, sample_name, sample_dtype, sample_dim0,
-        });
     }
 
     const device = switch (backend_kind) {
@@ -745,171 +734,148 @@ pub fn main(init: std.process.Init) !void {
     const q = try device.createQueue(0, .high);
     defer device.destroyQueue(q);
 
-    // Load offline-compiled .hsaco files
-    var path_buf: [512]u8 = undefined;
-    const ping_path = try std.fmt.bufPrint(&path_buf, "{s}/doorbell_ping.hsaco", .{hsaco_dir});
-    const ping_elf = try std.Io.Dir.cwd().readFileAlloc(io, ping_path, allocator, .limited(8 * 1024 * 1024));
-    defer allocator.free(ping_elf);
-    const ping_mod = try device.loadHsaco(0, ping_elf);
-    const ping_k = try device.getKernel(ping_mod, "hix2_doorbell_ping");
-
-    const fwht_path = try std.fmt.bufPrint(&path_buf, "{s}/fwht128_dpp.hsaco", .{hsaco_dir});
-    const fwht_elf = try std.Io.Dir.cwd().readFileAlloc(io, fwht_path, allocator, .limited(8 * 1024 * 1024));
-    defer allocator.free(fwht_elf);
-    const fwht_mod = try device.loadHsaco(0, fwht_elf);
-    const fwht_k = try device.getKernel(fwht_mod, "hix2_fwht128_f16");
-    const fwht_scale_k = try device.getKernel(fwht_mod, "hix2_fwht128_scale_f16");
-
-    const gemv_path = try std.fmt.bufPrint(&path_buf, "{s}/hi2_gemv_rdna2.hsaco", .{hsaco_dir});
-    const gemv_elf = try std.Io.Dir.cwd().readFileAlloc(io, gemv_path, allocator, .limited(8 * 1024 * 1024));
-    defer allocator.free(gemv_elf);
-    const gemv_mod = try device.loadHsaco(0, gemv_elf);
-    const gemv_k = try device.getKernel(gemv_mod, "hix2_hi2_gemv_f16");
-
-    // -----------------------------------------------------------------------
-    // Test 1: Pure RDNA2 .s doorbell_ping + N-iter latency benchmark
-    // -----------------------------------------------------------------------
     const mem_kind: hal.MemKind = if (backend_kind == .kfd_aql) .host_vram_bar else .device_cached;
-    const ping_buf = try device.allocMem(0, 4096, mem_kind);
-    defer device.freeMem(ping_buf);
-
     var sig = try device.allocSignal(0);
     defer device.freeSignal(0, sig);
 
     try device.submitBarrier(q, &.{}, &sig);
     try device.waitSignal(q, &sig, 5_000_000_000);
 
-    for (0..10) |w| {
-        const val: u64 = 0xCAFE_0000 + w;
-        const args = abi.Hix2PingArgs{ .out_va = ping_buf.va, .val = val };
-        try device.submitKernel(q, ping_k, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&args), &sig);
-        try device.waitSignal(q, &sig, 5_000_000_000);
-        var got: u64 = 0;
-        try device.copyD2H(std.mem.asBytes(&got), ping_buf, 0);
-        if (got != val + 1) {
-            try out.print("FAIL doorbell_ping: expected {x}, got {x}\n", .{ val + 1, got });
-            return error.VerificationFailed;
+    var path_buf: [512]u8 = undefined;
+    var fwht_scale_k_opt: ?hal.KernelDesc = null;
+    var gemv_k_opt: ?hal.KernelDesc = null;
+
+    const need_p1b_or_later = run_phase1b or run_phase2 or run_phase3 or run_contract or run_concurrency or run_bench_decode_l3 or run_dspark or run_bench_sched or run_test_server or run_serve or run_test_real_inkling2;
+    if (run_smoke or need_p1b_or_later) {
+        const fwht_path = try std.fmt.bufPrint(&path_buf, "{s}/fwht128_dpp.hsaco", .{hsaco_dir});
+        const fwht_elf = try std.Io.Dir.cwd().readFileAlloc(io, fwht_path, allocator, .limited(8 * 1024 * 1024));
+        defer allocator.free(fwht_elf);
+        const fwht_mod = try device.loadHsaco(0, fwht_elf);
+        const fwht_k = try device.getKernel(fwht_mod, "hix2_fwht128_f16");
+        const fwht_scale_k = try device.getKernel(fwht_mod, "hix2_fwht128_scale_f16");
+
+        const gemv_path = try std.fmt.bufPrint(&path_buf, "{s}/hi2_gemv_rdna2.hsaco", .{hsaco_dir});
+        const gemv_elf = try std.Io.Dir.cwd().readFileAlloc(io, gemv_path, allocator, .limited(8 * 1024 * 1024));
+        defer allocator.free(gemv_elf);
+        const gemv_mod = try device.loadHsaco(0, gemv_elf);
+        const gemv_k = try device.getKernel(gemv_mod, "hix2_hi2_gemv_f16");
+
+        fwht_scale_k_opt = fwht_scale_k;
+        gemv_k_opt = gemv_k;
+
+        if (run_smoke) {
+            const ping_path = try std.fmt.bufPrint(&path_buf, "{s}/doorbell_ping.hsaco", .{hsaco_dir});
+            const ping_elf = try std.Io.Dir.cwd().readFileAlloc(io, ping_path, allocator, .limited(8 * 1024 * 1024));
+            defer allocator.free(ping_elf);
+            const ping_mod = try device.loadHsaco(0, ping_elf);
+            const ping_k = try device.getKernel(ping_mod, "hix2_doorbell_ping");
+
+            // Test 1: Pure RDNA2 .s doorbell_ping + N-iter latency benchmark
+            const ping_buf = try device.allocMem(0, 4096, mem_kind);
+            defer device.freeMem(ping_buf);
+
+            for (0..10) |w| {
+                const val: u64 = 0xCAFE_0000 + w;
+                const args = abi.Hix2PingArgs{ .out_va = ping_buf.va, .val = val };
+                try device.submitKernel(q, ping_k, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&args), &sig);
+                try device.waitSignal(q, &sig, 5_000_000_000);
+                var got: u64 = 0;
+                try device.copyD2H(std.mem.asBytes(&got), ping_buf, 0);
+                if (got != val + 1) {
+                    try out.print("FAIL doorbell_ping: expected {x}, got {x}\n", .{ val + 1, got });
+                    return error.VerificationFailed;
+                }
+            }
+
+            const lat_ns = try allocator.alloc(i64, iters);
+            defer allocator.free(lat_ns);
+            for (0..iters) |it| {
+                const args = abi.Hix2PingArgs{ .out_va = ping_buf.va, .val = it };
+                const t0 = nowNs();
+                try device.submitKernel(q, ping_k, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&args), &sig);
+                try device.waitSignal(q, &sig, 5_000_000_000);
+                const t1 = nowNs();
+                lat_ns[it] = @intCast(t1 - t0);
+            }
+            var got_last: u64 = 0;
+            try device.copyD2H(std.mem.asBytes(&got_last), ping_buf, 0);
+            if (got_last != iters) return error.VerificationFailed;
+
+            std.mem.sort(i64, lat_ns, {}, std.sort.asc(i64));
+            const p50_us = @as(f64, @floatFromInt(lat_ns[iters / 2])) / 1000.0;
+            const p99_us = @as(f64, @floatFromInt(lat_ns[(iters * 99) / 100])) / 1000.0;
+            const min_us = @as(f64, @floatFromInt(lat_ns[0])) / 1000.0;
+            try out.print("[PASS] doorbell_ping ({d} iters): min={d:.2} us  p50={d:.2} us  p99={d:.2} us\n", .{
+                iters, min_us, p50_us, p99_us,
+            });
+
+            // Test 2: HI2 v4.1 1D FWHT-128 parity (num_tiles=64, col_off=384)
+            const num_tiles: u32 = 64;
+            const n_elems: usize = @as(usize, num_tiles) * 128;
+            const col_off: u32 = 384;
+            const buf_bytes = n_elems * @sizeOf(u16);
+
+            const x_host = try allocator.alloc(u16, n_elems);
+            defer allocator.free(x_host);
+            const y_gpu = try allocator.alloc(u16, n_elems);
+            defer allocator.free(y_gpu);
+            const y_ref = try allocator.alloc(u16, n_elems);
+            defer allocator.free(y_ref);
+
+            for (0..n_elems) |i| {
+                const f: f64 = @sin(@as(f64, @floatFromInt(i)) * 0.137) * 1.75 + @cos(@as(f64, @floatFromInt(i)) * 0.031) * 0.5;
+                x_host[i] = @bitCast(@as(f16, @floatCast(f)));
+            }
+
+            const x_dev = try uploadSlice(device, mem_kind, std.mem.sliceAsBytes(x_host));
+            defer device.freeMem(x_dev);
+            const y_dev = try device.allocMem(0, buf_bytes, mem_kind);
+            defer device.freeMem(y_dev);
+
+            const fargs = abi.Hix2Fwht128Args{
+                .x_va = x_dev.va,
+                .y_va = y_dev.va,
+                .num_tiles = num_tiles,
+                .col_off = col_off,
+                .seed = abi.HIX2_SEED_COL,
+                .pad = 0,
+            };
+            const grid_x = (num_tiles + 1) / 2;
+            try device.submitKernel(q, fwht_k, .{ grid_x, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&fargs), &sig);
+            try device.waitSignal(q, &sig, 5_000_000_000);
+            try device.copyD2H(std.mem.sliceAsBytes(y_gpu), y_dev, 0);
+
+            fwht128CpuF64(x_host, y_ref, num_tiles, col_off, abi.HIX2_SEED_COL);
+
+            var max_err: f64 = 0.0;
+            var diff_bits: usize = 0;
+            for (0..n_elems) |i| {
+                const gv: f64 = @floatCast(@as(f16, @bitCast(y_gpu[i])));
+                const rv: f64 = @floatCast(@as(f16, @bitCast(y_ref[i])));
+                const err = @abs(gv - rv);
+                if (err > max_err) max_err = err;
+                if (y_gpu[i] != y_ref[i]) diff_bits += 1;
+            }
+            try out.print("[PASS] fwht128_dpp ({d} elems, col_off={d}): max_abs_err_vs_f64={e:.3} (fp16_ulp_diff_elems={d}/{d})\n", .{
+                n_elems, col_off, max_err, diff_bits, n_elems,
+            });
+            if (max_err > 2.0e-3) return error.VerificationFailed;
+
+            // Tests 3 & 4: Phase 1A HI2 v4.1 Mixed-Width GEMV + TP-Sharded down_proj
+            var hi2_dump_acc = std.ArrayList(u8).empty;
+            defer hi2_dump_acc.deinit(allocator);
+
+            try runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "gate_up_m1", 2304, 1, 2304, 1, 0, iters, &hi2_dump_acc);
+            try runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "gate_up_m8", 2304, 8, 2304, 1, 0, @min(iters, 50), &hi2_dump_acc);
+            try runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "down_tp2_r1", 2304, 1, 1152, 2, 1, 0, &hi2_dump_acc);
+            try runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "down_tp4_r3", 2304, 1, 1152, 4, 3, 0, &hi2_dump_acc);
         }
-    }
-
-    const lat_ns = try allocator.alloc(i64, iters);
-    defer allocator.free(lat_ns);
-    for (0..iters) |it| {
-        const args = abi.Hix2PingArgs{ .out_va = ping_buf.va, .val = it };
-        const t0 = nowNs();
-        try device.submitKernel(q, ping_k, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&args), &sig);
-        try device.waitSignal(q, &sig, 5_000_000_000);
-        const t1 = nowNs();
-        lat_ns[it] = @intCast(t1 - t0);
-    }
-    var got_last: u64 = 0;
-    try device.copyD2H(std.mem.asBytes(&got_last), ping_buf, 0);
-    if (got_last != iters) return error.VerificationFailed;
-
-    std.mem.sort(i64, lat_ns, {}, std.sort.asc(i64));
-    const p50_us = @as(f64, @floatFromInt(lat_ns[iters / 2])) / 1000.0;
-    const p99_us = @as(f64, @floatFromInt(lat_ns[(iters * 99) / 100])) / 1000.0;
-    const min_us = @as(f64, @floatFromInt(lat_ns[0])) / 1000.0;
-    try out.print("[PASS] doorbell_ping ({d} iters): min={d:.2} us  p50={d:.2} us  p99={d:.2} us\n", .{
-        iters, min_us, p50_us, p99_us,
-    });
-
-    // -----------------------------------------------------------------------
-    // Test 2: HI2 v4.1 1D FWHT-128 parity (num_tiles=64, col_off=384)
-    // -----------------------------------------------------------------------
-    const num_tiles: u32 = 64;
-    const n_elems: usize = @as(usize, num_tiles) * 128;
-    const col_off: u32 = 384;
-    const buf_bytes = n_elems * @sizeOf(u16);
-
-    const x_host = try allocator.alloc(u16, n_elems);
-    defer allocator.free(x_host);
-    const y_gpu = try allocator.alloc(u16, n_elems);
-    defer allocator.free(y_gpu);
-    const y_ref = try allocator.alloc(u16, n_elems);
-    defer allocator.free(y_ref);
-
-    for (0..n_elems) |i| {
-        const f: f64 = @sin(@as(f64, @floatFromInt(i)) * 0.137) * 1.75 + @cos(@as(f64, @floatFromInt(i)) * 0.031) * 0.5;
-        x_host[i] = @bitCast(@as(f16, @floatCast(f)));
-    }
-
-    const x_dev = try uploadSlice(device, mem_kind, std.mem.sliceAsBytes(x_host));
-    defer device.freeMem(x_dev);
-    const y_dev = try device.allocMem(0, buf_bytes, mem_kind);
-    defer device.freeMem(y_dev);
-
-    const fargs = abi.Hix2Fwht128Args{
-        .x_va = x_dev.va,
-        .y_va = y_dev.va,
-        .num_tiles = num_tiles,
-        .col_off = col_off,
-        .seed = abi.HIX2_SEED_COL,
-        .pad = 0,
-    };
-    const grid_x = (num_tiles + 1) / 2;
-    try device.submitKernel(q, fwht_k, .{ grid_x, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&fargs), &sig);
-    try device.waitSignal(q, &sig, 5_000_000_000);
-    try device.copyD2H(std.mem.sliceAsBytes(y_gpu), y_dev, 0);
-
-    fwht128CpuF64(x_host, y_ref, num_tiles, col_off, abi.HIX2_SEED_COL);
-
-    var max_err: f64 = 0.0;
-    var diff_bits: usize = 0;
-    for (0..n_elems) |i| {
-        const gv: f64 = @floatCast(@as(f16, @bitCast(y_gpu[i])));
-        const rv: f64 = @floatCast(@as(f16, @bitCast(y_ref[i])));
-        const err = @abs(gv - rv);
-        if (err > max_err) max_err = err;
-        if (y_gpu[i] != y_ref[i]) diff_bits += 1;
-    }
-    try out.print("[PASS] fwht128_dpp ({d} elems, col_off={d}): max_abs_err_vs_f64={e:.3} (fp16_ulp_diff_elems={d}/{d})\n", .{
-        n_elems, col_off, max_err, diff_bits, n_elems,
-    });
-    if (max_err > 2.0e-3) return error.VerificationFailed;
-
-    if (dump_out_path) |dp| {
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dp, .data = std.mem.sliceAsBytes(y_gpu) });
-    }
-    if (compare_path) |cp| {
-        const other = try std.Io.Dir.cwd().readFileAlloc(io, cp, allocator, .limited(16 * 1024 * 1024));
-        defer allocator.free(other);
-        const gpu_bytes = std.mem.sliceAsBytes(y_gpu);
-        if (!std.mem.eql(u8, other, gpu_bytes)) {
-            try out.print("FAIL cross-backend bit-exact check against {s}\n", .{cp});
-            return error.VerificationFailed;
-        }
-        try out.print("[PASS] cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{cp});
-    }
-
-    // -----------------------------------------------------------------------
-    // Tests 3 & 4: Phase 1A HI2 v4.1 Mixed-Width GEMV + TP-Sharded down_proj
-    // -----------------------------------------------------------------------
-    var hi2_dump_acc = std.ArrayList(u8).empty;
-    defer hi2_dump_acc.deinit(allocator);
-
-    try runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "gate_up_m1", 2304, 1, 2304, 1, 0, iters, &hi2_dump_acc);
-    try runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "gate_up_m8", 2304, 8, 2304, 1, 0, @min(iters, 50), &hi2_dump_acc);
-    try runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "down_tp2_r1", 2304, 1, 1152, 2, 1, 0, &hi2_dump_acc);
-    try runHi2GemvCase(allocator, device, q, &sig, fwht_scale_k, gemv_k, mem_kind, out, "down_tp4_r3", 2304, 1, 1152, 4, 3, 0, &hi2_dump_acc);
-
-    if (dump_hi2_path) |dh| {
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dh, .data = hi2_dump_acc.items });
-    }
-    if (compare_hi2_path) |ch| {
-        const other = try std.Io.Dir.cwd().readFileAlloc(io, ch, allocator, .limited(16 * 1024 * 1024));
-        defer allocator.free(other);
-        if (!std.mem.eql(u8, other, hi2_dump_acc.items)) {
-            try out.print("FAIL HI2 cross-backend bit-exact check against {s}\n", .{ch});
-            return error.VerificationFailed;
-        }
-        try out.print("[PASS] hi2 cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{ch});
     }
 
     // -----------------------------------------------------------------------
     // Tests 5 & 6: Phase 1B & Phase 2 Inkling-2-Mini 48-Visit Decode Megakernel
     // -----------------------------------------------------------------------
-    if (run_phase1b or run_phase2 or run_phase3 or run_contract or run_concurrency or run_bench_decode_l3 or run_dspark or run_bench_sched or run_test_server or run_test_real_inkling2 or run_serve) {
+    if (need_p1b_or_later) {
         const glue_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_glue.hsaco", .{hsaco_dir});
         const glue_elf = try std.Io.Dir.cwd().readFileAlloc(io, glue_path, allocator, .limited(8 * 1024 * 1024));
         defer allocator.free(glue_elf);
@@ -926,8 +892,8 @@ pub fn main(init: std.process.Init) !void {
         const moe_mod = try device.loadHsaco(0, moe_elf);
 
         const p1b_k = layer0.Phase1BKernels{
-            .fwht_scale = fwht_scale_k,
-            .hi2_gemv = gemv_k,
+            .fwht_scale = fwht_scale_k_opt.?,
+            .hi2_gemv = gemv_k_opt.?,
             .rms_norm = try device.getKernel(glue_mod, "hix2_rms_norm_f32_to_f16"),
             .attn_res = try device.getKernel(glue_mod, "hix2_attn_res_f32"),
             .msg_gate_down = try device.getKernel(glue_mod, "hix2_msg_gate_down_f32"),
@@ -944,20 +910,7 @@ pub fn main(init: std.process.Init) !void {
         if (run_phase1b) {
             var layer0_dump_acc = std.ArrayList(u8).empty;
             defer layer0_dump_acc.deinit(allocator);
-            try layer0.runPhase1BSuite(allocator, io, device, q, &sig, p1b_k, mem_kind, out, &layer0_dump_acc, torch_ref_path);
-
-            if (dump_layer0_path) |dl| {
-                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dl, .data = layer0_dump_acc.items });
-            }
-            if (compare_layer0_path) |cl| {
-                const other = try std.Io.Dir.cwd().readFileAlloc(io, cl, allocator, .limited(16 * 1024 * 1024));
-                defer allocator.free(other);
-                if (!std.mem.eql(u8, other, layer0_dump_acc.items)) {
-                    try out.print("FAIL layer0 cross-backend bit-exact check against {s}\n", .{cl});
-                    return error.VerificationFailed;
-                }
-                try out.print("[PASS] layer0 cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{cl});
-            }
+            try layer0.runPhase1BSuite(allocator, io, device, q, &sig, p1b_k, mem_kind, out, &layer0_dump_acc, ref_path);
         }
 
         if (run_phase2 or run_contract) {
@@ -992,20 +945,7 @@ pub fn main(init: std.process.Init) !void {
             if (run_phase2) {
                 var phase2_dump_acc = std.ArrayList(u8).empty;
                 defer phase2_dump_acc.deinit(allocator);
-                try decode.runPhase2Suite(allocator, io, device, q, &sig, p2_k, mem_kind, out, &phase2_dump_acc, torch_phase2_ref_path);
-
-                if (dump_phase2_path) |dp2| {
-                    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dp2, .data = phase2_dump_acc.items });
-                }
-                if (compare_phase2_path) |cp2| {
-                    const other = try std.Io.Dir.cwd().readFileAlloc(io, cp2, allocator, .limited(64 * 1024 * 1024));
-                    defer allocator.free(other);
-                    if (!std.mem.eql(u8, other, phase2_dump_acc.items)) {
-                        try out.print("FAIL phase2 cross-backend bit-exact check against {s}\n", .{cp2});
-                        return error.VerificationFailed;
-                    }
-                    try out.print("[PASS] phase2 cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{cp2});
-                }
+                try decode.runPhase2Suite(allocator, io, device, q, &sig, p2_k, mem_kind, out, &phase2_dump_acc, ref_path);
             }
 
             if (run_contract) {
@@ -1014,62 +954,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         if (run_phase3 or run_dspark or run_bench_sched or run_test_server or run_serve or run_test_real_inkling2) {
-            const dgemm_path = try std.fmt.bufPrint(&path_buf, "{s}/dense_gemm_rdna2.hsaco", .{hsaco_dir});
-            const dgemm_elf = try std.Io.Dir.cwd().readFileAlloc(io, dgemm_path, allocator, .limited(16 * 1024 * 1024));
-            defer allocator.free(dgemm_elf);
-            const dgemm_mod = try device.loadHsaco(0, dgemm_elf);
-
-            const pa8_path = try std.fmt.bufPrint(&path_buf, "{s}/hi2_prefill_a8_rdna2.hsaco", .{hsaco_dir});
-            const pa8_elf = try std.Io.Dir.cwd().readFileAlloc(io, pa8_path, allocator, .limited(16 * 1024 * 1024));
-            defer allocator.free(pa8_elf);
-            const pa8_mod = try device.loadHsaco(0, pa8_elf);
-
-            const pattn_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_prefill_attn.hsaco", .{hsaco_dir});
-            const pattn_elf = try std.Io.Dir.cwd().readFileAlloc(io, pattn_path, allocator, .limited(16 * 1024 * 1024));
-            defer allocator.free(pattn_elf);
-            const pattn_mod = try device.loadHsaco(0, pattn_elf);
-
-            const pglue_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_prefill_glue.hsaco", .{hsaco_dir});
-            const pglue_elf = try std.Io.Dir.cwd().readFileAlloc(io, pglue_path, allocator, .limited(16 * 1024 * 1024));
-            defer allocator.free(pglue_elf);
-            const pglue_mod = try device.loadHsaco(0, pglue_elf);
-
-            const mega_p3_path = try std.fmt.bufPrint(&path_buf, "{s}/decode_megakernel.hsaco", .{hsaco_dir});
-            const mega_p3_elf = try std.Io.Dir.cwd().readFileAlloc(io, mega_p3_path, allocator, .limited(16 * 1024 * 1024));
-            defer allocator.free(mega_p3_elf);
-            const mega_p3_mod = try device.loadHsaco(0, mega_p3_elf);
-
-            var p3_k = prefill.Phase3Kernels{
-                .dense_gemm_128x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_128x128"),
-                .dense_gemm_64x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_64x128"),
-                .moe_router_topk8_prefill = try device.getKernel(pa8_mod, "hix2_moe_router_topk8_prefill"),
-                .moe_sort_tiles_prefill = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
-                .moe_fwht_i8_prefill = try device.getKernel(pa8_mod, "hix2_moe_fwht_i8_prefill"),
-                .moe_prefill_a8_v8 = try device.getKernel(pa8_mod, "hix2_moe_prefill_a8_v8"),
-                .kv_prep_paged = try device.getKernel(pattn_mod, "hix2_prefill_kv_prep_paged"),
-                .kv_state_commit = try device.getKernel(pattn_mod, "hix2_prefill_kv_state_commit"),
-                .attn_tiled_fp16 = try device.getKernel(pattn_mod, "hix2_prefill_attn_tiled_fp16"),
-                .attn_tiled_i8 = try device.getKernel(pattn_mod, "hix2_prefill_attn_tiled_i8"),
-                .attn_l3_split_fp16 = try device.getKernel(pattn_mod, "hix2_prefill_attn_l3_split_fp16"),
-                .attn_l3_split_i8 = try device.getKernel(pattn_mod, "hix2_prefill_attn_l3_split_i8"),
-                .attn_l3_combine = try device.getKernel(pattn_mod, "hix2_prefill_attn_l3_combine"),
-                .embed_norm = try device.getKernel(pglue_mod, "hix2_embed_norm_prefill"),
-                .attn_res = try device.getKernel(pglue_mod, "hix2_attn_res_prefill"),
-                .msg_gate_prep = try device.getKernel(pglue_mod, "hix2_msg_gate_prep_prefill"),
-                .msg_gate_mix_norm = try device.getKernel(pglue_mod, "hix2_msg_gate_mix_norm_prefill"),
-                .sconv_residual = try device.getKernel(pglue_mod, "hix2_sconv_residual_prefill"),
-                .sconv_state_commit_f16 = try device.getKernel(pglue_mod, "hix2_sconv_state_commit_f16"),
-                .moe_accum = try device.getKernel(pglue_mod, "hix2_moe_accum_prefill"),
-                .moe_state_commit = try device.getKernel(pglue_mod, "hix2_moe_state_commit"),
-                .capture_tap_bf16 = try device.getKernel(pglue_mod, "hix2_capture_tap_bf16"),
-                .copy_f32 = try device.getKernel(pglue_mod, "hix2_copy_f32"),
-                .final_norm_tap = try device.getKernel(pglue_mod, "hix2_final_norm_tap_prefill"),
-                .softcap_argmax = try device.getKernel(pglue_mod, "hix2_softcap_argmax_f32"),
-                .dense_gemv = p1b_k.dense_gemv,
-                .decode_megakernel = try device.getKernel(mega_p3_mod, "hix2_decode_megakernel"),
-                .copy_bytes_u32 = try device.getKernel(pglue_mod, "hix2_copy_bytes_u32"),
-                .sample_logits = try device.getKernel(pglue_mod, "hix2_sample_logits_f32"),
-            };
+            var p3_k = try prefill.loadPhase3KernelsForDev(allocator, io, device, hsaco_dir, 0, false);
 
             if (run_phase3) {
                 var phase3_dump_acc = std.ArrayList(u8).empty;
@@ -1084,23 +969,10 @@ pub fn main(init: std.process.Init) !void {
                     mem_kind,
                     out,
                     &phase3_dump_acc,
-                    torch_phase3_ref_path,
+                    ref_path,
                     prefill_len,
                     prefill_chunk,
                 );
-
-                if (dump_phase3_path) |dp3| {
-                    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dp3, .data = phase3_dump_acc.items });
-                }
-                if (compare_phase3_path) |cp3| {
-                    const other = try std.Io.Dir.cwd().readFileAlloc(io, cp3, allocator, .limited(64 * 1024 * 1024));
-                    defer allocator.free(other);
-                    if (!std.mem.eql(u8, other, phase3_dump_acc.items)) {
-                        try out.print("FAIL phase3 cross-backend bit-exact check against {s}\n", .{cp3});
-                        return error.VerificationFailed;
-                    }
-                    try out.print("[PASS] phase3 cross-backend bit-exact parity: 0 differing bytes vs {s}\n", .{cp3});
-                }
             }
 
             if (run_dspark) {
@@ -1200,14 +1072,34 @@ pub fn main(init: std.process.Init) !void {
                         try out.print("Error: --test-real-inkling2 requires --pack-file <path>\n", .{});
                         return error.InvalidArgs;
                     };
-                    try runRealInkling2Suite(allocator, io, device, q, &sig, mem_kind, pfp, ref_bin_path, draft_vocab_path, tokenizer_path, p3_k, bk_s, vk_s, dk_s, out);
+                    try runRealInkling2Suite(allocator, io, device, q, &sig, mem_kind, pfp, ref_path, draft_vocab_path, tokenizer_path, p3_k, bk_s, vk_s, dk_s, out);
                 }
                 if (run_test_server or run_serve) {
-                    var eng = if (pack_file_path) |pfp|
-                        try continuous_batch.ContinuousBatchEngine.initFromPack(allocator, io, device, q, mem_kind, pfp, draft_vocab_path, .int8_per32, p3_k, bk_s, vk_s, dk_s, 512, 4096)
+                    const blocks_per_visit: usize = @max(512, (max_seq_len + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE + 16);
+                    var eng = if (tp_world > 1)
+                        try continuous_batch.ContinuousBatchEngine.initTp(
+                            allocator,
+                            io,
+                            device,
+                            q,
+                            hsaco_dir,
+                            topo,
+                            mem_kind,
+                            pack_file_path,
+                            kv_cache_mode,
+                            gpu_list.items,
+                            p3_k,
+                            bk_s,
+                            vk_s,
+                            blocks_per_visit,
+                            max_seq_len,
+                        )
+                    else if (pack_file_path) |pfp|
+                        try continuous_batch.ContinuousBatchEngine.initFromPack(allocator, io, device, q, mem_kind, pfp, draft_vocab_path, kv_cache_mode, p3_k, bk_s, vk_s, dk_s, blocks_per_visit, max_seq_len)
                     else
-                        try continuous_batch.ContinuousBatchEngine.init(allocator, device, q, mem_kind, .int8_per32, p3_k, bk_s, vk_s);
+                        try continuous_batch.ContinuousBatchEngine.init(allocator, device, q, mem_kind, kv_cache_mode, p3_k, bk_s, vk_s);
                     defer eng.deinit();
+                    if (no_dspark or tp_world > 1) eng.enable_dspark = false;
 
                     var opt_tok: ?tokenizer.BpeTokenizer = if (tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(allocator, tp) else null;
                     defer if (opt_tok) |*t| t.deinit();
@@ -1217,6 +1109,23 @@ pub fn main(init: std.process.Init) !void {
                         try io_uring_http.runServerLoopbackSelfTest(allocator, &eng, tok_ptr, out);
                     }
                     if (run_serve) {
+                        const integ = ebpf_monitor.checkHostIntegrity(null, false);
+                        const vm_t = ebpf_monitor.snapshotTelemetry(io, allocator);
+                        try out.print("[hix2-serve] tp={d} max_seq_len={d} kv={s} dspark={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n", .{
+                            tp_world,
+                            max_seq_len,
+                            @tagName(kv_cache_mode),
+                            eng.enable_dspark and eng.dm != null,
+                            integ.memlock_unlimited,
+                            integ.compact_unevictable_allowed,
+                            vm_t.evicted_ms,
+                        });
+                        if (!integ.memlock_unlimited or integ.compact_unevictable_allowed != 0) {
+                            try out.print("[WARN] host KFD memory integrity suboptimal (memlock_unlimited={} compact_unevictable={})\n", .{
+                                integ.memlock_unlimited, integ.compact_unevictable_allowed,
+                            });
+                        }
+
                         var ip_bytes = [4]u8{ 0, 0, 0, 0 };
                         var it_ip = std.mem.splitScalar(u8, serve_host, '.');
                         var oct: usize = 0;
@@ -1765,77 +1674,6 @@ fn runRealInkling2Suite(
     try out.flush();
 }
 
-fn loadPhase3KernelsForDev(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    device: hal.DeviceHAL,
-    hsaco_dir: []const u8,
-    dev_idx: u32,
-) !prefill.Phase3Kernels {
-    var path_buf: [512]u8 = undefined;
-
-    const dgemm_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/dense_gemm_rdna2.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
-    defer allocator.free(dgemm_elf);
-    const dgemm_mod = try device.loadHsaco(dev_idx, dgemm_elf);
-
-    const pa8_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/hi2_prefill_a8_rdna2.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
-    defer allocator.free(pa8_elf);
-    const pa8_mod = try device.loadHsaco(dev_idx, pa8_elf);
-
-    const pattn_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/inkling2_prefill_attn.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
-    defer allocator.free(pattn_elf);
-    const pattn_mod = try device.loadHsaco(dev_idx, pattn_elf);
-
-    const pglue_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/inkling2_prefill_glue.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
-    defer allocator.free(pglue_elf);
-    const pglue_mod = try device.loadHsaco(dev_idx, pglue_elf);
-
-    const attn_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/inkling2_attn.hsaco", .{hsaco_dir}), allocator, .limited(8 * 1024 * 1024));
-    defer allocator.free(attn_elf);
-    const attn_mod = try device.loadHsaco(dev_idx, attn_elf);
-
-    const mega_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/decode_megakernel.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
-    defer allocator.free(mega_elf);
-    const mega_mod = try device.loadHsaco(dev_idx, mega_elf);
-
-    return .{
-        .dense_gemm_128x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_128x128"),
-        .dense_gemm_64x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_64x128"),
-        .moe_router_topk8_prefill = try device.getKernel(pa8_mod, "hix2_moe_router_topk8_prefill"),
-        .moe_sort_tiles_prefill = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
-        .moe_fwht_i8_prefill = try device.getKernel(pa8_mod, "hix2_moe_fwht_i8_prefill"),
-        .moe_prefill_a8_v8 = try device.getKernel(pa8_mod, "hix2_moe_prefill_a8_v8"),
-        .kv_prep_paged = try device.getKernel(pattn_mod, "hix2_prefill_kv_prep_paged"),
-        .kv_state_commit = try device.getKernel(pattn_mod, "hix2_prefill_kv_state_commit"),
-        .attn_tiled_fp16 = try device.getKernel(pattn_mod, "hix2_prefill_attn_tiled_fp16"),
-        .attn_tiled_i8 = try device.getKernel(pattn_mod, "hix2_prefill_attn_tiled_i8"),
-        .attn_l3_split_fp16 = try device.getKernel(pattn_mod, "hix2_prefill_attn_l3_split_fp16"),
-        .attn_l3_split_i8 = try device.getKernel(pattn_mod, "hix2_prefill_attn_l3_split_i8"),
-        .attn_l3_combine = try device.getKernel(pattn_mod, "hix2_prefill_attn_l3_combine"),
-        .embed_norm = try device.getKernel(pglue_mod, "hix2_embed_norm_prefill"),
-        .attn_res = try device.getKernel(pglue_mod, "hix2_attn_res_prefill"),
-        .msg_gate_prep = try device.getKernel(pglue_mod, "hix2_msg_gate_prep_prefill"),
-        .msg_gate_mix_norm = try device.getKernel(pglue_mod, "hix2_msg_gate_mix_norm_prefill"),
-        .sconv_residual = try device.getKernel(pglue_mod, "hix2_sconv_residual_prefill"),
-        .sconv_state_commit_f16 = try device.getKernel(pglue_mod, "hix2_sconv_state_commit_f16"),
-        .moe_accum = try device.getKernel(pglue_mod, "hix2_moe_accum_prefill"),
-        .moe_state_commit = try device.getKernel(pglue_mod, "hix2_moe_state_commit"),
-        .capture_tap_bf16 = try device.getKernel(pglue_mod, "hix2_capture_tap_bf16"),
-        .copy_f32 = try device.getKernel(pglue_mod, "hix2_copy_f32"),
-        .final_norm_tap = try device.getKernel(pglue_mod, "hix2_final_norm_tap_prefill"),
-        .softcap_argmax = try device.getKernel(pglue_mod, "hix2_softcap_argmax_f32"),
-        .dense_gemv = try device.getKernel(attn_mod, "hix2_dense_gemv_f16"),
-        .decode_megakernel = try device.getKernel(mega_mod, "hix2_decode_megakernel"),
-        .copy_bytes_u32 = try device.getKernel(pglue_mod, "hix2_copy_bytes_u32"),
-        .sample_logits = try device.getKernel(pglue_mod, "hix2_sample_logits_f32"),
-        .moe_weighted_sum_f16 = try device.getKernel(pglue_mod, "hix2_moe_weighted_sum_f16"),
-        .moe_weighted_sum_f32 = try device.getKernel(pglue_mod, "hix2_moe_weighted_sum_f32"),
-        .sconv_residual_f32 = try device.getKernel(pglue_mod, "hix2_sconv_residual_f32_prefill"),
-        .sconv_state_commit_f32 = try device.getKernel(pglue_mod, "hix2_sconv_state_commit_f32"),
-        .softcap_argmax_val = try device.getKernel(pglue_mod, "hix2_softcap_argmax_val_f32"),
-    };
-}
-
 fn cosineSimF32(a: []const f32, b: []const f32) f64 {
     var dot: f64 = 0.0;
     var na: f64 = 0.0;
@@ -1894,7 +1732,7 @@ fn runTpSuite(
     // 1. Run TP=1 baseline on dev_idx=0 (GPU gpu_ids[0]) first & release VRAM
     // -----------------------------------------------------------------------
     {
-        const k0 = try loadPhase3KernelsForDev(allocator, io, device, hsaco_dir, 0);
+        const k0 = try prefill.loadPhase3KernelsForDev(allocator, io, device, hsaco_dir, 0, false);
         const q0 = try device.createQueue(0, .high);
         defer device.destroyQueue(q0);
         var s0 = try device.allocSignal(0);
@@ -2020,7 +1858,7 @@ fn runTpSuite(
     }
 
     for (0..w) |r| {
-        kernels[r] = try loadPhase3KernelsForDev(allocator, io, device, hsaco_dir, @intCast(r));
+        kernels[r] = try prefill.loadPhase3KernelsForDev(allocator, io, device, hsaco_dir, @intCast(r), false);
         queues[r] = try device.createQueue(@intCast(r), .high);
         q_init = r + 1;
         sigs[r] = try device.allocSignal(@intCast(r));

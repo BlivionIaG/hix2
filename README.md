@@ -13,7 +13,7 @@ Bare-metal, zero-framework LLM/VLM inference engine for AMD RDNA2 (`gfx1030`, Ra
 
 ## Design Summary
 
-- **Zero-ROCm Target Runtime:** Single-process **Zig 0.17.1** host (`.dependencies = .{}`, zero third-party Zig dependencies) talking directly to `/dev/kfd` AQL usermode queues + 64-bit PCIe doorbell MMIO (`KfdAql`). We also ship a static `x86_64-linux-musl` engine binary (`zig-out/bin/hix2`) and a **zero-ROCm distroless container** (`gcr.io/distroless/static-debian12:nonroot`, `25.3MB` disk / `4.71MB` content). An optional dynamic `dlopen("libamdhip64.so")` backend (`HipThin`, `--backend hip`) is kept **strictly for profiler (`rocprofv3`/`rocprof`) and debugger (`rocgdb`) compatibility** (until we build our own native profiler and debugger) and is disabled in static `musl`/distroless builds.
+- **Zero-ROCm Target Runtime:** Single-process **Zig 0.17.1** host (`.dependencies = .{}`, zero third-party Zig dependencies) talking directly to `/dev/kfd` AQL usermode queues + 64-bit PCIe doorbell MMIO (`KfdAql`). We also ship a static `x86_64-linux-musl` engine binary (`zig-out/bin/hix2`) and a **zero-ROCm distroless container** (`gcr.io/distroless/static-debian12:nonroot`, `25.7MB` disk / `4.68MB` content). An optional dynamic `dlopen("libamdhip64.so")` backend (`HipThin`, `--backend hip`) is kept **strictly for profiler (`rocprofv3`/`rocprof`) and debugger (`rocgdb`) compatibility** (until we build our own native profiler and debugger) and is disabled in static `musl`/distroless builds.
 - **Offline RDNA2 ISA Kernels:** Static `.hsaco` objects compiled offline via AMD `clang 23` / `llvm-mc` / `ld.lld`—exploiting `v_dot2_f32_f16`, `v_dot4_i32_i8` (`sdot4`), `v_perm_b32` INT3 decode, DPP/permlane zero-LDS `FWHT-128`, 128-bit Buffer SRD OOB clamping, explicit `slc`/`glc` **128 MiB Infinity Cache** partitioning, MEC async compute queues, and **VCN 3.0** hardware media decode (with SDMA hard-banned).
 - **Zero-Intermediate Decode & High-Throughput Prefill:** Persistent 72-CU megakernel spanning all 48 Inkling-2-Mini layer visits + inline DSpark tap capture and push-only P2P all-reduce; grouped `sdot4` A8 prefill with 3-pass worklists and dual-batch overlapped collectives.
 - **OS & Serving Integration:** Linux `7.1.7` eBPF KFD/reclaim watchdog (non-BTF kprobes/tracepoints) and `io_uring` (`IO_URING_ZCRX` / `IO_URING_BPF`) OpenAI/Anthropic HTTP/SSE server.
@@ -40,7 +40,7 @@ Verified on `par1-cs25` (`192.168.1.84`), Linux `7.1.7-100.p2p_post7.fc43.x86_64
     - `doorbell_ping`: `min=11.60 us  p50=12.40 us  p99=32.94 us`
     - `fwht128_dpp` (`8192` elems, `col_off=384`): `max_abs_err_vs_f64=0.000e0 (fp16_ulp_diff_elems=0/8192)`
     - `kfd_evicted_ms_delta=0 ms`
-  - `HipThin` (`HIP_VISIBLE_DEVICES=1 ... --backend hip --gpu 0 --allow-gpu0 --iters 200`):
+  - `HipThin` (`HIP_VISIBLE_DEVICES=1 ... --backend hip --smoke --gpu 0 --iters 200`):
     - `doorbell_ping`: `min=17.35 us  p50=17.65 us  p99=24.08 us`
     - `fwht128_dpp` (`8192` elems, `col_off=384`): `max_abs_err_vs_f64=0.000e0 (fp16_ulp_diff_elems=0/8192)`
     - `cross-backend bit-exact parity: 0 differing bytes`
@@ -154,7 +154,7 @@ Verified end-to-end on `par1-cs25` (`192.168.1.84`, V620 `gpu=3` / `renderD131`,
   - **Cross-backend bit-exact parity (`KfdAql` vs `HipThin`):** `0 differing bytes`, `kfd_evicted_ms_delta=0 ms`
 - **Track B Prefill Throughput (`c=1, chunk=512, fp16`, target `>= 1,500 tok/s`):**
   - `KfdAql` (`--gpu 3`): `L=1024`: **`min=458.45 ms (2233.6 tok/s) p50=458.80 ms (2231.9 tok/s)`**; `L=16384`: **`min=8279.13 ms (1979.0 tok/s) p50=8337.23 ms (1965.2 tok/s)`**
-  - `HipThin` (`--gpu 0 --allow-gpu0`): `L=1024`: `min=517.39 ms (1979.2 tok/s) p50=518.26 ms (1975.9 tok/s)`; `L=16384`: `min=9321.93 ms (1757.6 tok/s) p50=9384.82 ms (1745.8 tok/s)`
+  - `HipThin` (`--gpu 0`): `L=1024`: `min=517.39 ms (1979.2 tok/s) p50=518.26 ms (1975.9 tok/s)`; `L=16384`: `min=9321.93 ms (1757.6 tok/s) p50=9384.82 ms (1745.8 tok/s)`
 
 ## Long-Context (`>= 100K` / `128K`) Contract Baseline — Verified on `par1-cs25`
 
@@ -226,40 +226,42 @@ Verified on `par1-cs25` (`192.168.1.84`, V620 GPUs `2, 3, 4, 5, 6, 7` — GPU 0 
     - `TP=2`: `vram_per_gpu=1352 MiB`, `rank_diff=0`, `aborts=0`, `prefill_cos=0.987888`, `dec0_cos=0.986661`, `greedy_match=12/12`, `ttft_16tok=73.04 ms`, `itl_2k=9.77 ms` (**`102.3 tok/s`**), `itl_16k=11.17 ms` (**`89.6 tok/s`**), `kfd_evicted_ms_delta=0 ms`
     - `TP=4`: `vram_per_gpu=766 MiB`, `rank_diff=0`, `aborts=0`, `prefill_cos=0.987156`, `dec0_cos=0.989760`, `greedy_match=12/12`, `ttft_16tok=73.45 ms`, `itl_2k=8.54 ms` (**`117.1 tok/s`**), `itl_16k=10.10 ms` (**`99.0 tok/s`**), `kfd_evicted_ms_delta=0 ms`
 - **Zero-ROCm Static `musl` Engine, Distroless Container & Release Automation:**
-  - `zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl` produces a standalone **`statically linked`** engine (`zig-out/bin/hix2`); `Dockerfile` packages `bin/hix2`, `.hsaco` objects, and `ebpf/kfd_watch.bpf.o` into **`gcr.io/distroless/static-debian12:nonroot`** (`hix2:distroless`, **`25.3MB` disk / `4.71MB` content**, zero ROCm libraries).
-  - Verified live inside `hix2:distroless` with no ROCm mounted (`--device=/dev/kfd --device=/dev/dri --ulimit memlock=-1:-1`): `--gpu 4 --test-ebpf` PASS, `--tp 2 --gpus 4,5 --test-p2p` PASS, and `--tp 2 --gpus 4,5 --test-tp` PASS (`zero_rocm_maps=true`, `kfd_evicted_ms_delta=0 ms`).
+  - `zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl` produces a standalone **`statically linked`** engine (`zig-out/bin/hix2`); `Dockerfile` packages `bin/hix2`, `.hsaco` objects, and `ebpf/kfd_watch.bpf.o` into **`gcr.io/distroless/static-debian12:nonroot`** (`hix2:distroless`, **`25.7MB` disk / `4.68MB` content**, zero ROCm libraries).
+  - Verified live inside `hix2:distroless` with no ROCm mounted (`--device=/dev/kfd --device=/dev/dri --ulimit memlock=-1:-1`; add `--security-opt seccomp=unconfined` for `io_uring` HTTP serving): `--gpu 4 --test-ebpf` PASS, `--tp 2 --gpus 4,5 --test-p2p` PASS, `--tp 2 --gpus 4,5 --test-tp` PASS, and `--tp 2 --gpus 4,5 --test-server` PASS (`5/5` E2E, `kv_leaks=0`, `zero_rocm_maps=true`, `kfd_evicted_ms_delta=0 ms`).
   - Release-tag CI/CD (`.github/workflows/release.yml`) automatically builds and publishes the GHCR distroless container + `hix2-<tag>-linux-x86_64-gfx1030.tar.gz` + `SHA256SUMS.txt` on every `v*` tag push.
-- **Post-Final-Edit Phase 3 Regressions:**
-  - `--gpu 4 --phase3`: `L=1024` `521.37 ms (1964.1 tok/s)`, `L=16384` `9293.82 ms (1762.9 tok/s)`, `prefill_48v (L=64)` `tok_64=749, tok_65=2755`.
+- **Post-Final-Edit Phase 3 & `TP=1,2` Server Regressions:**
+  - `--gpu 3 --phase3`: `L=1024` `522.14 ms (1961.2 tok/s)`, `L=16384` `9352.40 ms (1751.8 tok/s)`, `prefill_48v (L=64)` `tok_64=749, tok_65=2755`.
   - `--gpu 2 --bench-decode-l3`: `128K c=8` `w8a16_fp16kv` **`65.99 tok/s` (`1.46×`)**, `w8a16_i8kv` **`54.45 tok/s` (`1.22×`)**.
-  - `--gpu 2 --bench-sched`: `exact_parity=24/24`, `radix_hits=4`, `saved_tok=1024`, `wall=581.05 ms`, `kv_leaks=0`, `hazards_avoided=14`.
-  - `--gpu 2 --test-server`: `5/5` loopback E2E checks PASS (`kv_leaks=0`).
+  - `--gpu 2 --bench-sched`: `exact_parity=24/24`, `radix_hits=4`, `saved_tok=1024`, `wall=597.20 ms`, `kv_leaks=0`, `hazards_avoided=14`.
+  - `--gpu 2 --test-server` & `--tp 2 --gpus 4,5 --test-server` (native and `hix2:distroless`): `5/5` loopback E2E checks PASS (`vision_calls=1`, `kv_leaks=0`, `kfd_evicted_ms_delta=0 ms`).
   - `--gpu 3 --vision`: `clip_bf16 rel_l2=6.290e-4`, `exact rel_l2=7.897e-4`, `vision_vit_23L` `dev_p50=52.76 ms e2e_p50=52.92 ms parity=exact`.
   - `--gpu 3 --dspark`: `dspark_cpu_parity` `7/7`, `closed_loop` `16/16`, `ctx=2K` `2.920 / 3.076 / 3.338 ms`, `ctx=128K` `8.730 / 9.281 ms`.
 
 ## Build & Run
 
 ```bash
-# Host tests + offline RDNA2 .hsaco + eBPF build & ISA audit
+# CLI usage & host tests + offline RDNA2 .hsaco + eBPF build & ISA audit
 zig build test --summary all
 zig build -Doptimize=ReleaseFast
 zig build -Doptimize=ReleaseFast isa-audit
 zig build ebpf
+./zig-out/bin/hix2 --help
 
-# Zero-ROCm standalone static engine (`x86_64-linux-musl`) & distroless container (25.3MB disk / 4.71MB content)
+# Zero-ROCm standalone static engine (`x86_64-linux-musl`) & distroless container (25.7MB disk / 4.68MB content)
 zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl
 file ./zig-out/bin/hix2
 docker build --target prebuilt -t hix2:distroless .
-docker run --rm --device=/dev/kfd --device=/dev/dri --ulimit memlock=-1:-1 hix2:distroless --gpu 4 --test-ebpf
-docker run --rm --device=/dev/kfd --device=/dev/dri --ulimit memlock=-1:-1 hix2:distroless --tp 2 --gpus 4,5 --test-p2p
+docker run --rm hix2:distroless --help
 docker run --rm --device=/dev/kfd --device=/dev/dri --ulimit memlock=-1:-1 hix2:distroless --tp 2 --gpus 4,5 --test-tp
+# Note: Docker's default seccomp blocks io_uring_setup; pass `--security-opt seccomp=unconfined` for `--test-server` / `--serve`
+docker run --rm --device=/dev/kfd --device=/dev/dri --ulimit memlock=-1:-1 --security-opt seccomp=unconfined hix2:distroless --tp 2 --gpus 4,5 --test-server
 
 # Phase 4 — Single-process P2P collective (`TP=2,4`), eBPF watchdog, and sharded TP parity + bench
-./zig-out/bin/hix2-smoke --tp 2 --gpus 4,5 --test-p2p
-./zig-out/bin/hix2-smoke --tp 4 --gpus 4,5,6,7 --test-p2p
-./zig-out/bin/hix2-smoke --gpu 4 --test-ebpf
-./zig-out/bin/hix2-smoke --tp 2 --gpus 4,5 --test-tp [--pack-file /path/to/inkling2-mini-hi2v41.hix2pack]
-./zig-out/bin/hix2-smoke --tp 4 --gpus 4,5,6,7 --test-tp [--pack-file /path/to/inkling2-mini-hi2v41.hix2pack]
+./zig-out/bin/hix2 --tp 2 --gpus 4,5 --test-p2p
+./zig-out/bin/hix2 --tp 4 --gpus 4,5,6,7 --test-p2p
+./zig-out/bin/hix2 --gpu 4 --test-ebpf
+./zig-out/bin/hix2 --tp 2 --gpus 4,5 --test-tp [--pack-file /path/to/inkling2-mini-hi2v41.hix2pack]
+./zig-out/bin/hix2 --tp 4 --gpus 4,5,6,7 --test-tp [--pack-file /path/to/inkling2-mini-hi2v41.hix2pack]
 
 # Generate optional PyTorch Inkling-2-Mini reference fixtures
 python3 tools/gen_layer0_ref.py --out zig-out/torch_layer0_ref.bin
@@ -270,60 +272,47 @@ OMP_NUM_THREADS=4 python3 tools/gen_phase3_ref.py --out zig-out/p3_ref.bin
 python3 tools/pr_receipt.py --mode check --gpu 3 --prefill-len 32768,131072
 
 # Isolated Infinity Cache L3 Split-KV FlashAttention micro-benchmark (`16K/32K/128K`, `S=1/4/8/16/32`)
-./zig-out/bin/hix2-smoke --backend kfd --gpu 2 --bench-attn
+./zig-out/bin/hix2 --backend kfd --gpu 2 --bench-attn
 
 # Multi-sequence batched decode parity (`solo == c4/c8`, `batched_vs_megakernel`) & concurrency sweep (`c=1..8`)
-./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --iters 10 --concurrency
+./zig-out/bin/hix2 --backend kfd --gpu 4 --iters 10 --concurrency
 
 # Multi-query Infinity Cache L3 Split-KV decode attention (shared-prefix c=4..8 & DSpark K=2..4, 16K..128K)
-./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --bench-decode-l3
+./zig-out/bin/hix2 --backend kfd --gpu 4 --bench-decode-l3
 
 # Phase 3B — Zero-ROCm DSpark / MTP speculative parity & Inkling-2-Mini latency benchmark
-./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --dspark --draft-vocab /home/chenco_adm/.cache/rdna/inkling2-mini-draft-vocab-32768.npy
+./zig-out/bin/hix2 --backend kfd --gpu 4 --dspark --draft-vocab /home/chenco_adm/.cache/rdna/inkling2-mini-draft-vocab-32768.npy
 
 # Phase 3C — .hix2pack (io_uring), multi-shard SafetensorsDir & pure-Zig BPE tokenizer parity check
-./zig-out/bin/hix2-smoke --test-loader --model-dir /home/chenco_adm/models/Hy4-flash-HI2-v4.1-3.5bpw \
+./zig-out/bin/hix2 --test-loader --model-dir /home/chenco_adm/models/Hy4-flash-HI2-v4.1-3.5bpw \
   --tokenizer /home/chenco_adm/models/Hy4-flash-HI2-v4.1-3.5bpw/tokenizer.json
 
 # Streaming repack of Inkling-2-Mini HI2 v4.1 safetensors into 128 B-aligned .hix2pack + end-to-end real-weights qualification
-./zig-out/bin/hix2-smoke --pack-model /path/to/publish-Inkling-2-Mini-HI2-3.5bpw --pack-out /tmp/inkling2-mini-hi2v41.hix2pack
-./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --test-real-inkling2 \
-  --pack-file /tmp/inkling2-mini-hi2v41.hix2pack --ref-bin /tmp/inkling2_ref.bin \
+./zig-out/bin/hix2 --pack-model /path/to/publish-Inkling-2-Mini-HI2-3.5bpw --pack-out /tmp/inkling2-mini-hi2v41.hix2pack
+./zig-out/bin/hix2 --backend kfd --gpu 4 --test-real-inkling2 \
+  --pack-file /tmp/inkling2-mini-hi2v41.hix2pack --ref /tmp/inkling2_ref.bin \
   --draft-vocab /home/chenco_adm/.cache/rdna/inkling2-mini-draft-vocab-32768.npy \
   --tokenizer /path/to/publish-Inkling-2-Mini-HI2-3.5bpw/tokenizer.json
 
 # Phase 3E — Zero-ROCm VCN 3.0 DRM probe & async Queue 1 23-block ViT parity + inject_embeds
-./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --vision
+./zig-out/bin/hix2 --backend kfd --gpu 4 --vision
 
-# Phase 3D — Continuous-batching scheduler (RadixTree + Hazards), loopback E2E server check, or production SSE server
-./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --bench-sched
-./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --test-server --tokenizer /home/chenco_adm/models/Hy4-flash-HI2-v4.1-3.5bpw/tokenizer.json
-./zig-out/bin/hix2-smoke --backend kfd --gpu 4 --serve --pack-file /tmp/inkling2-mini-hi2v41.hix2pack \
+# Phase 3D — Continuous-batching scheduler (RadixTree + Hazards), loopback E2E server check, or production TP=1/2/4 SSE server
+./zig-out/bin/hix2 --backend kfd --gpu 4 --bench-sched
+./zig-out/bin/hix2 --backend kfd --tp 2 --gpus 4,5 --test-server --tokenizer /home/chenco_adm/models/Hy4-flash-HI2-v4.1-3.5bpw/tokenizer.json
+./zig-out/bin/hix2 --backend kfd --tp 2 --gpus 4,5 --serve --pack-file /tmp/inkling2-mini-hi2v41.hix2pack \
   --draft-vocab /home/chenco_adm/.cache/rdna/inkling2-mini-draft-vocab-32768.npy \
-  --tokenizer /path/to/publish-Inkling-2-Mini-HI2-3.5bpw/tokenizer.json --host 0.0.0.0 --port 8000
+  --tokenizer /path/to/publish-Inkling-2-Mini-HI2-3.5bpw/tokenizer.json \
+  --max-seq-len 32768 --kv-cache int8 --host 0.0.0.0 --port 8000
 
 # Phase 2 + Long-Context (128K) Parity, Deterministic Repeat & Decode Sweep
-./zig-out/bin/hix2-smoke --backend kfd --gpu 3 --iters 10 --phase2 --contract
+./zig-out/bin/hix2 --backend kfd --gpu 3 --iters 10 --phase2 --contract
 
-# Phase 3 (Prefill + Seamless Decode Handoff + L=1024/16384 Bench): HipThin & KfdAql parity
-HIP_VISIBLE_DEVICES=3 ./zig-out/bin/hix2-smoke --backend hip --gpu 0 --allow-gpu0 --phase3 \
-  --torch-phase3-ref zig-out/p3_ref.bin --dump-phase3 zig-out/p3_hip.bin
-./zig-out/bin/hix2-smoke --backend kfd --gpu 3 --phase3 \
-  --torch-phase3-ref zig-out/p3_ref.bin --compare-phase3 zig-out/p3_hip.bin
+# Phase 3 / Phase 2 / Phase 1B parity suites with optional `--ref <path>` PyTorch fixture
+./zig-out/bin/hix2 --backend kfd --gpu 3 --phase3 --ref zig-out/p3_ref.bin
+./zig-out/bin/hix2 --backend kfd --gpu 3 --phase2 --ref zig-out/p2_ref.bin
+./zig-out/bin/hix2 --backend kfd --gpu 3 --iters 200 --smoke --phase1b --ref zig-out/torch_layer0_ref.bin
 
-# Phase 2 (Persistent 48-Visit Decode Megakernel): Primary /dev/kfd HAL + HipThin parity (GPU 0 reserved)
-./zig-out/bin/hix2-smoke --backend kfd --gpu 3 --phase2 \
-  --torch-phase2-ref zig-out/p2_ref.bin --dump-phase2 zig-out/kfd_p2.bin
-HIP_VISIBLE_DEVICES=3 ./zig-out/bin/hix2-smoke --backend hip --gpu 0 --allow-gpu0 --phase2 \
-  --torch-phase2-ref zig-out/p2_ref.bin --compare-phase2 zig-out/kfd_p2.bin
-
-# Primary zero-ROCm /dev/kfd HAL (Phase 0 + 1A + 1B; GPU 0 reserved)
-./zig-out/bin/hix2-smoke --backend kfd --gpu 3 --iters 200 --phase1b \
-  --dump-out zig-out/kfd_fwht.bin --dump-hi2 zig-out/kfd_hi2.bin \
-  --dump-layer0 zig-out/kfd_layer0.bin --torch-ref zig-out/torch_layer0_ref.bin
-
-# Optional `--backend hip` parity/diagnostic path (strictly for rocprof/rocgdb profiler & debugger compatibility until a native hix2 profiler/debugger is built)
-HIP_VISIBLE_DEVICES=3 ./zig-out/bin/hix2-smoke --backend hip --gpu 0 --allow-gpu0 --iters 200 --phase1b \
-  --compare zig-out/kfd_fwht.bin --compare-hi2 zig-out/kfd_hi2.bin \
-  --compare-layer0 zig-out/kfd_layer0.bin --torch-ref zig-out/torch_layer0_ref.bin
+# Optional `--backend hip` profiler/debugger compatibility path (`rocprof`/`rocgdb`, native glibc build only)
+HIP_VISIBLE_DEVICES=3 ./zig-out/bin/hix2 --backend hip --gpu 0 --iters 200 --smoke --phase1b
 ```

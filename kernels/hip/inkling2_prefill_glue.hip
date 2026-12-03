@@ -751,24 +751,11 @@ void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
     }
 }
 
-template <typename DstT>
-__device__ __forceinline__ void store_moe_dst(DstT* dst, uint64_t idx, float s);
-
-template <>
-__device__ __forceinline__ void store_moe_dst<uint16_t>(uint16_t* dst, uint64_t idx, float s) {
-    dst[idx] = f2h_bits(s);
-}
-
-template <>
-__device__ __forceinline__ void store_moe_dst<float>(float* dst, uint64_t idx, float s) {
-    dst[idx] = s;
-}
-
-template <typename DstT>
-__device__ __forceinline__ void moe_weighted_sum_impl(
+extern "C" __global__ __launch_bounds__(256)
+void hix2_moe_weighted_sum_f32(
     uint64_t expert_outs_va,
     uint64_t router_wts_va,
-    uint64_t out_va,
+    uint64_t out_f32_va,
     uint32_t m_tokens,
     uint32_t hidden_size,
     uint32_t top_k) {
@@ -778,37 +765,15 @@ __device__ __forceinline__ void moe_weighted_sum_impl(
     const uint32_t m_end = ((m_base + 32u) < m_tokens) ? (m_base + 32u) : m_tokens;
     const uint16_t* eo = reinterpret_cast<const uint16_t*>(expert_outs_va);
     const float* wts = reinterpret_cast<const float*>(router_wts_va);
-    DstT* dst = reinterpret_cast<DstT*>(out_va);
+    float* dst = reinterpret_cast<float*>(out_f32_va);
     for (uint32_t m = m_base; m < m_end; ++m) {
         const uint64_t p_base = static_cast<uint64_t>(m) * top_k;
         float s = 0.0f;
         for (uint32_t k = 0u; k < top_k; ++k) {
             s += wts[p_base + k] * h_bits2f(eo[(p_base + k) * hidden_size + c]);
         }
-        store_moe_dst(dst, static_cast<uint64_t>(m) * hidden_size + c, s);
+        dst[static_cast<uint64_t>(m) * hidden_size + c] = s;
     }
-}
-
-extern "C" __global__ __launch_bounds__(256)
-void hix2_moe_weighted_sum_f16(
-    uint64_t expert_outs_va,
-    uint64_t router_wts_va,
-    uint64_t out_f16_va,
-    uint32_t m_tokens,
-    uint32_t hidden_size,
-    uint32_t top_k) {
-    moe_weighted_sum_impl<uint16_t>(expert_outs_va, router_wts_va, out_f16_va, m_tokens, hidden_size, top_k);
-}
-
-extern "C" __global__ __launch_bounds__(256)
-void hix2_moe_weighted_sum_f32(
-    uint64_t expert_outs_va,
-    uint64_t router_wts_va,
-    uint64_t out_f32_va,
-    uint32_t m_tokens,
-    uint32_t hidden_size,
-    uint32_t top_k) {
-    moe_weighted_sum_impl<float>(expert_outs_va, router_wts_va, out_f32_va, m_tokens, hidden_size, top_k);
 }
 
 extern "C" __global__ __launch_bounds__(256)

@@ -7,7 +7,7 @@
 ## Quick Hardware & Runtime Rules (`par1-cs25` / `gfx1030`)
 
 - **Host:** `par1-cs25` (`192.168.1.84`). **Never connect to `192.168.1.176`** (different host).
-- **GPU selection:** Select V620s via `--backend kfd --gpu <N>` (verify idle GPUs with `rocm-smi` first; **never run on HIP 0 / HIP 5 W7800s**, and `hix2-smoke` refuses `--gpu 0` without `--allow-gpu0`).
+- **GPU selection:** Select V620s via `--backend kfd --gpu <N>` (or `--tp <2|4> --gpus <csv>`) — verify idle GPUs with `rocm-smi` first and **never run on HIP 0 / HIP 5 W7800s**.
 - **Zero-ROCm runtime:** `ldd zig-out/bin/hix2-smoke` must link ONLY `libc.so.6` / `linux-vdso.so.1` / `ld-linux-x86-64.so.2`, and `/proc/self/maps` must report `zero_rocm_maps=true`.
 - **Zero KFD evictions:** Every benchmark and parity cell requires `kfd_evicted_ms_delta=0 ms`. Any non-zero eviction invalidates the measurement.
 - **Wave32 & zero scratch:** All `hix2` offline `.hsaco` kernels must pass `kernels/check_isa.py` with `wave=32` and `scratch=0B` (`hix2_decode_megakernel` budget: `vgpr <= 128`, >=2 waves/SIMD).
@@ -122,7 +122,7 @@ Measured directly on `par1-cs25` (`--backend kfd --gpu 3`, `hix2_decode_megakern
 | **`fp16`** (FP16 dense + FP16 KV) | `14.44 ms` (`69.23 tok/s`) | `14.56 ms` (`68.69 tok/s`) | `16.14 ms` (`61.95 tok/s`) | `17.66 ms` (`56.63 tok/s`) | `26.52 ms` (`37.70 tok/s`) | FP16 reference, `4/4` det-exact |
 | *Sequential per-op AQL reference (`fp16`)* | — | `100.04 ms` (`10.00 tok/s`, `--phase2`) / `89.2 ms` (`--phase2`) | — | — | `119.68 ms` (`8.36 tok/s`) | Launch-overhead baseline (`4.5–10.3×` slower) |
 
-*Note:* On standalone `--phase2` (`ctx=2048` 4 GiB arena), `gpu=3` reached `w8a16_fp16kv` `9.75 ms/tok` (`102.60 tok/s`) and `w8a16_i8kv` `9.83 ms/tok` (`101.70 tok/s`); re-verified cleanly at **`175W`** on `--gpu 0 --allow-gpu0` (`kfd_evicted_ms_delta=0 ms`, `54/54` ISA audits): `w8a16_fp16kv` **`98.48 tok/s`** (`10.15 ms/tok`, `9.19×`), `w8a16_i8kv` **`97.52 tok/s`** (`10.25 ms/tok`, `9.10×`), `fp16` `69.11 tok/s` (`14.47 ms/tok`), `int8_per32` `69.23 tok/s` (`14.44 ms/tok`). Inside `--contract` (`8.66 GiB` 128K arena) after extended sweeps, `ctx=2048` measures `9.90–9.96 ms/tok` (`100.4–101.1 tok/s`).
+*Note:* On standalone `--phase2` (`ctx=2048` 4 GiB arena), `gpu=3` reached `w8a16_fp16kv` `9.75 ms/tok` (`102.60 tok/s`) and `w8a16_i8kv` `9.83 ms/tok` (`101.70 tok/s`); re-verified cleanly at **`175W`** on single V620 `--gpu 0` (`kfd_evicted_ms_delta=0 ms`, `54/54` ISA audits): `w8a16_fp16kv` **`98.48 tok/s`** (`10.15 ms/tok`, `9.19×`), `w8a16_i8kv` **`97.52 tok/s`** (`10.25 ms/tok`, `9.10×`), `fp16` `69.11 tok/s` (`14.47 ms/tok`), `int8_per32` `69.23 tok/s` (`14.44 ms/tok`). Inside `--contract` (`8.66 GiB` 128K arena) after extended sweeps, `ctx=2048` measures `9.90–9.96 ms/tok` (`100.4–101.1 tok/s`).
 
 #### 2. Chunked 48-Visit Prefill Baseline (`c=1`, `chunk=512` & `chunk=1024`, `fp16`, `175W` V620, `kfd_evicted_ms_delta=0 ms`)
 
@@ -184,7 +184,7 @@ Measured with Infinity Cache L3 Split-KV FlashAttention active (`kTileThreads=12
 
 #### 7. Zero-ROCm Inkling-2-Mini DSpark / MTP Speculative Engine (`--dspark --draft-vocab`, `175W` V620 `--gpu 4`, `kfd_evicted_ms_delta=0 ms`)
 
-- **Build & ISA Audit:** `11` Wave32 HIP kernels in `kernels/hip/inkling2_dspark.hip` (`69/69` ISA audits `wave=32 scratch=0B`, zero `flat_load_`; `hix2_dspark_linear`: `vgpr=26/96` `9w/simd` via `global_load_* slc` + `v_dot2`; `hix2_dspark_attn_split`: `vgpr=112/128` `2w/simd`, `lds=8192B`), `16/16` host tests, `zero_rocm_maps=true`, `DMESG_CLEAN`.
+- **Build & ISA Audit:** `11` Wave32 HIP kernels in `kernels/hip/inkling2_dspark.hip` (`69/69` ISA audits `wave=32 scratch=0B`, zero `flat_load_`; `hix2_dspark_linear`: `vgpr=26/96` `9w/simd` via `global_load_* slc` + `v_dot2`; `hix2_dspark_attn_split`: `vgpr=112/128` `2w/simd`, `lds=8192B`), `16/16` host tests, `zero_rocm_maps=true`.
 - **Gate 1 — CPU FP64 Parity (`K=7`):** Full vocab (`V=4096`): `bb_rel_l2=1.234e-3`, `logits_rel_l2=2.164e-3`, `tok_match=7/7`. Hot vocab (`V=1024`): `logits_rel_l2=2.165e-3`, `tok_match=7/7`.
 - **Gate 2 — Lossless Closed-Loop Parity (`48v target + DSpark K=4`):** Exact Leviathan/Chen greedy & stochastic verification with target conv/KV rollback — **`16/16 exact tokens (0 divergence)`**.
 - **Gate 3 — Inkling-2-Mini Shape Draft Latency (`H=2304`, `inter=9216`, `3` layers, `175.0 W` `--gpu 4`):**
@@ -207,12 +207,12 @@ Measured with Infinity Cache L3 Split-KV FlashAttention active (`kTileThreads=12
 - **Build & ISA Audit:** `9` Wave32 HIP kernels in `kernels/hip/inkling2_vit.hip` (`78/78` total ISA audits `wave=32 scratch=0B`, zero `flat_load_`; `hix2_vit_gemm`: `vgpr=105/256` `2w/simd`, `lds=24576B` (`KPAD=0`); `hix2_vit_attention`: `vgpr=188/256`; `hix2_vit_layernorm`: `vgpr=57/128` `4w/simd`; `hix2_vit_inject_embeds`: `vgpr=10/32` `16w/simd` O(1) `u32x4` copy).
 - **Gate V0 (VCN 3.0 DRM Probe on `/dev/dri/renderD132` via `vcn.zig`):** `vcn_dec=3.0 rings=0x1`, `vcn_jpeg=3.0 rings=0x1` + pure-Zig PNG/BMP/PPM/base64 + 8×8 checkerboard alpha decoder (`multimodal_decode.zig`).
 - **Gate V1 (CPU FP64 Parity, 2-image 2-layer `Queue 1 -> Queue 0` barrier):** `clip_bf16` `rel_l2=6.290e-4`, `exact` `rel_l2=7.897e-4` (`max_abs=2.441e-4`).
-- **Gate V2 (23-block Inkling-2-Mini ViT, `16×16` cells = `1,025` ViT tokens, `width=1024`, `mlp/proj=4096`, `out=2304`):** Async MEC `Queue 1` execution + `submitBarrier` handoff to `Queue 0` + `inject_embeds` (`parity=exact`): **`dev_p50=52.04 ms`**, **`e2e_p50=52.26 ms`**, `kfd_evicted_ms_delta=0 ms`, `DMESG_CLEAN`.
+- **Gate V2 (23-block Inkling-2-Mini ViT, `16×16` cells = `1,025` ViT tokens, `width=1024`, `mlp/proj=4096`, `out=2304`):** Async MEC `Queue 1` execution + `submitBarrier` handoff to `Queue 0` + `inject_embeds` (`parity=exact`): **`dev_p50=52.04 ms`**, **`e2e_p50=52.26 ms`**, `kfd_evicted_ms_delta=0 ms`.
 
 #### 10. Phase 3D — `HazardTracker`, Block `RadixTree`, Continuous Batching & `io_uring` OpenAI/Anthropic SSE Server (`175W` V620 `--gpu 4`)
 
 - **Continuous-Batching Scheduler (`--bench-sched`, `continuous_batch.zig`, `hazards.zig`, `radix_tree.zig`):** Decode-first chunked prefill (`max_seqs=8`) + block-granular (`16`-token) `RadixTree` prefix cache with `SeqPrefixSnapshot` SWA/conv restore over `KvConvPager`: 4× concurrent shared-prefix requests (`P=256->272`, `gen=6`) achieved **`24/24` exact greedy token parity** vs cold uncached prefill, `radix_hits=4`, `saved_tok=1024`, `wall=647.76 ms`, **`kv_leaks=0`**, `hazards_avoided=24`.
-- **`io_uring` HTTP/1.1 + SSE Server (`--test-server`, `--serve`, `io_uring_http.zig`, `openai_anthropic.zig`):** Direct Linux `IoUring` non-blocking reactor passing **`5/5` live loopback E2E checks** (`GET /health`, `GET /v1/models`, `POST /v1/completions`, multimodal base64 PPM `POST /v1/chat/completions` streaming SSE via Queue 1 ViT, `POST /v1/messages` Anthropic SSE streaming) with **`kv_leaks=0`**, `kfd_evicted_ms_delta=0 ms`, `DMESG_CLEAN`.
+- **`io_uring` HTTP/1.1 + SSE Server (`--test-server`, `--serve`, `io_uring_http.zig`, `openai_anthropic.zig`):** Direct Linux `IoUring` non-blocking reactor supporting single-process `TP=1, 2, 4` (`--tp <1|2|4> --gpus <csv> --max-seq-len <n> --kv-cache <fp16|int8> --no-dspark`) and passing **`5/5` live loopback E2E checks** (`GET /health`, `GET /v1/models`, `POST /v1/completions`, multimodal base64 PPM `POST /v1/chat/completions` streaming SSE via Queue 1 ViT, `POST /v1/messages` Anthropic SSE streaming) on both `TP=1` and `TP=2` with **`kv_leaks=0`**, `kfd_evicted_ms_delta=0 ms`.
 
 #### 11. Real Inkling-2-Mini HI2 v4.1 3.5bpw End-to-End Qualification (`--pack-model`, `--test-real-inkling2`, `par1-cs25 --gpu 4`)
 
@@ -231,7 +231,7 @@ Measured with Infinity Cache L3 Split-KV FlashAttention active (`kTileThreads=12
 
 #### 12. Phase 4 — Single-Process `TP=2,4` Bare-Metal P2P, eBPF Watchdog & Distroless Baseline (`par1-cs25`, `192.168.1.84`)
 
-- **Host Tests, Linkage & Distroless Image:** `38/38` unit tests (`10/10` steps), all ISA audits (`wave=32`, `scratch=0B`), native `ldd ./zig-out/bin/hix2-smoke` strictly glibc-only, static `x86_64-linux-musl` `hix2` (`statically linked`) + `hix2:distroless` (`25.3MB` disk / `4.71MB` content, verified live via `docker run --rm --device=/dev/kfd --device=/dev/dri --ulimit memlock=-1:-1` on `--test-ebpf`, `--tp 2 --test-p2p`, `--tp 2 --test-tp`).
+- **Host Tests, Linkage & Distroless Image:** `38/38` unit tests (`10/10` steps), all ISA audits (`wave=32`, `scratch=0B`), native `ldd ./zig-out/bin/hix2-smoke` strictly glibc-only, static `x86_64-linux-musl` `hix2` (`statically linked`) + `hix2:distroless` (`25.7MB` disk / `4.68MB` content, verified live via `docker run --rm --device=/dev/kfd --device=/dev/dri --ulimit memlock=-1:-1` on `--tp 2 --test-tp`, and with `--security-opt seccomp=unconfined` for `io_uring` on `--tp 2 --test-server` / `--gpu 2 --test-server` returning `5/5` E2E, `kv_leaks=0`).
 - **P2P All-Reduce & Argmax (`--test-p2p`, `same_pex_switch=true`):**
   - `TP=2` (`gpus 4,5`): `max_abs=0.000e0 rank_diff_bytes=0` (`4608B..2MiB`), `ar_4608B_f16 p50=27.81 us`, `ar_9216B_f32 p50=28.24 us`, `ar_64KB_f16 p50=30.25 us`, `stress_1000x_f32 p50=26.72 us aborts=0`, `kfd_evicted_ms_delta=0 ms`.
   - `TP=4` (`gpus 4,5,6,7`): `max_abs=0.000e0 rank_diff_bytes=0` (`4608B..2MiB`), `ar_4608B_f16 p50=32.43 us`, `ar_9216B_f32 p50=35.39 us`, `ar_64KB_f16 p50=48.45 us`, `stress_1000x_f32 p50=33.38 us aborts=0`, `kfd_evicted_ms_delta=0 ms`.

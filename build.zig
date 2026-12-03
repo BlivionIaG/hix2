@@ -228,7 +228,6 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_final_norm_tap_prefill", .max_vgprs = "32" },
         .{ .name = "hix2_softcap_argmax_f32", .max_vgprs = "32" },
         .{ .name = "hix2_softcap_argmax_val_f32", .max_vgprs = "32" },
-        .{ .name = "hix2_moe_weighted_sum_f16", .max_vgprs = "32" },
         .{ .name = "hix2_moe_weighted_sum_f32", .max_vgprs = "32" },
         .{ .name = "hix2_copy_bytes_u32", .max_vgprs = "24" },
         .{ .name = "hix2_sample_logits_f32", .max_vgprs = "64" },

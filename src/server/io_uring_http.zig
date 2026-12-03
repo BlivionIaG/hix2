@@ -663,6 +663,11 @@ pub fn runServerLoopbackSelfTest(
     engine.clearRadixCache();
     const free_after = engine.m.pager.freeBlocksRemaining(5);
     if (free_before != free_after) return error.VerificationFailed;
+    if (engine.tp) |*tp| {
+        for (1..tp.world) |r| {
+            if (tp.models[r].pager.freeBlocksRemaining(5) != free_before) return error.VerificationFailed;
+        }
+    }
 
     try out.print(
         "[PASS] io_uring_server_e2e (port={d} checks=5/5 health+models+completions+chat_multimodal_sse+anthropic_sse): vision_calls={d} kv_leaks=0\n",

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate PyTorch eager reference outputs for hix2 Phase 2 (--torch-phase2-ref).
+"""Generate PyTorch eager reference outputs for hix2 Phase 2 (--ref).
 
 Matches the exact 48-visit Inkling-2-Mini (inkling2_loop) architecture from
 vllm/models/inkling2_loop/amd/model.py and the exact SplitMix64 deterministic PRNG

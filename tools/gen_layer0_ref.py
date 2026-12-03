@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate PyTorch/NumPy eager reference outputs for hix2 Phase 1B (--torch-ref).
+"""Generate PyTorch/NumPy eager reference outputs for hix2 Phase 1B (--ref).
 
 Uses the exact same SplitMix64 integer-fraction generator as src/model/inkling2_layer0.zig
 and the normative Inkling-2-Mini math from vllm/models/inkling2_loop/amd/{blocks,attention,moe,model}.py.

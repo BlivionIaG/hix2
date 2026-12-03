@@ -135,12 +135,91 @@ pub const Phase3Kernels = struct {
     vis_inject: ?hal.KernelDesc = null,
     copy_bytes_u32: ?hal.KernelDesc = null,
     sample_logits: ?hal.KernelDesc = null,
-    moe_weighted_sum_f16: ?hal.KernelDesc = null,
     moe_weighted_sum_f32: ?hal.KernelDesc = null,
     sconv_residual_f32: ?hal.KernelDesc = null,
     sconv_state_commit_f32: ?hal.KernelDesc = null,
     softcap_argmax_val: ?hal.KernelDesc = null,
 };
+
+pub fn loadPhase3KernelsForDev(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    hsaco_dir: []const u8,
+    dev_idx: u32,
+    load_vit_inject: bool,
+) !Phase3Kernels {
+    var path_buf: [512]u8 = undefined;
+
+    const dgemm_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/dense_gemm_rdna2.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(dgemm_elf);
+    const dgemm_mod = try device.loadHsaco(dev_idx, dgemm_elf);
+
+    const pa8_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/hi2_prefill_a8_rdna2.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(pa8_elf);
+    const pa8_mod = try device.loadHsaco(dev_idx, pa8_elf);
+
+    const pattn_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/inkling2_prefill_attn.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(pattn_elf);
+    const pattn_mod = try device.loadHsaco(dev_idx, pattn_elf);
+
+    const pglue_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/inkling2_prefill_glue.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(pglue_elf);
+    const pglue_mod = try device.loadHsaco(dev_idx, pglue_elf);
+
+    const attn_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/inkling2_attn.hsaco", .{hsaco_dir}), allocator, .limited(8 * 1024 * 1024));
+    defer allocator.free(attn_elf);
+    const attn_mod = try device.loadHsaco(dev_idx, attn_elf);
+
+    const mega_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/decode_megakernel.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(mega_elf);
+    const mega_mod = try device.loadHsaco(dev_idx, mega_elf);
+
+    var vis_inject_k: ?hal.KernelDesc = null;
+    if (load_vit_inject) {
+        const vit_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/inkling2_vit.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
+        defer allocator.free(vit_elf);
+        const vit_mod = try device.loadHsaco(dev_idx, vit_elf);
+        vis_inject_k = try device.getKernel(vit_mod, "hix2_vit_inject_embeds");
+    }
+
+    return .{
+        .dense_gemm_128x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_128x128"),
+        .dense_gemm_64x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_64x128"),
+        .moe_router_topk8_prefill = try device.getKernel(pa8_mod, "hix2_moe_router_topk8_prefill"),
+        .moe_sort_tiles_prefill = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
+        .moe_fwht_i8_prefill = try device.getKernel(pa8_mod, "hix2_moe_fwht_i8_prefill"),
+        .moe_prefill_a8_v8 = try device.getKernel(pa8_mod, "hix2_moe_prefill_a8_v8"),
+        .kv_prep_paged = try device.getKernel(pattn_mod, "hix2_prefill_kv_prep_paged"),
+        .kv_state_commit = try device.getKernel(pattn_mod, "hix2_prefill_kv_state_commit"),
+        .attn_tiled_fp16 = try device.getKernel(pattn_mod, "hix2_prefill_attn_tiled_fp16"),
+        .attn_tiled_i8 = try device.getKernel(pattn_mod, "hix2_prefill_attn_tiled_i8"),
+        .attn_l3_split_fp16 = try device.getKernel(pattn_mod, "hix2_prefill_attn_l3_split_fp16"),
+        .attn_l3_split_i8 = try device.getKernel(pattn_mod, "hix2_prefill_attn_l3_split_i8"),
+        .attn_l3_combine = try device.getKernel(pattn_mod, "hix2_prefill_attn_l3_combine"),
+        .embed_norm = try device.getKernel(pglue_mod, "hix2_embed_norm_prefill"),
+        .attn_res = try device.getKernel(pglue_mod, "hix2_attn_res_prefill"),
+        .msg_gate_prep = try device.getKernel(pglue_mod, "hix2_msg_gate_prep_prefill"),
+        .msg_gate_mix_norm = try device.getKernel(pglue_mod, "hix2_msg_gate_mix_norm_prefill"),
+        .sconv_residual = try device.getKernel(pglue_mod, "hix2_sconv_residual_prefill"),
+        .sconv_state_commit_f16 = try device.getKernel(pglue_mod, "hix2_sconv_state_commit_f16"),
+        .moe_accum = try device.getKernel(pglue_mod, "hix2_moe_accum_prefill"),
+        .moe_state_commit = try device.getKernel(pglue_mod, "hix2_moe_state_commit"),
+        .capture_tap_bf16 = try device.getKernel(pglue_mod, "hix2_capture_tap_bf16"),
+        .copy_f32 = try device.getKernel(pglue_mod, "hix2_copy_f32"),
+        .final_norm_tap = try device.getKernel(pglue_mod, "hix2_final_norm_tap_prefill"),
+        .softcap_argmax = try device.getKernel(pglue_mod, "hix2_softcap_argmax_f32"),
+        .dense_gemv = try device.getKernel(attn_mod, "hix2_dense_gemv_f16"),
+        .decode_megakernel = try device.getKernel(mega_mod, "hix2_decode_megakernel"),
+        .vis_inject = vis_inject_k,
+        .copy_bytes_u32 = try device.getKernel(pglue_mod, "hix2_copy_bytes_u32"),
+        .sample_logits = try device.getKernel(pglue_mod, "hix2_sample_logits_f32"),
+        .moe_weighted_sum_f32 = try device.getKernel(pglue_mod, "hix2_moe_weighted_sum_f32"),
+        .sconv_residual_f32 = try device.getKernel(pglue_mod, "hix2_sconv_residual_f32_prefill"),
+        .sconv_state_commit_f32 = try device.getKernel(pglue_mod, "hix2_sconv_state_commit_f32"),
+        .softcap_argmax_val = try device.getKernel(pglue_mod, "hix2_softcap_argmax_val_f32"),
+    };
+}
 
 pub const PrefillWorkspace = struct {
     arena: ArenaMod.VramArena,
@@ -1787,7 +1866,7 @@ fn runPrefillChunkCoreForSeq(
     }
 }
 
-pub fn runPrefillChunkTp(
+pub fn runPrefillChunkTpEx(
     models: []const *decode.MegaModel,
     workspaces: []const *PrefillWorkspace,
     queues: []const hal.QueueHandle,
@@ -1798,10 +1877,14 @@ pub fn runPrefillChunkTp(
     tokens: []const u32,
     pos: usize,
     capture_last: bool,
+    vis_embeds_vas: ?[]const u64,
+    vis_pos_vas: ?[]const u64,
+    vis_count: u32,
 ) !void {
     const w: usize = @intCast(tp_group.world);
     if (w == 0 or w > abi.HIX2_TP_MAX_WORLD) return error.InvalidArgs;
     if (models.len < w or workspaces.len < w or queues.len < w or sigs.len < w or kernels.len < w) return error.InvalidArgs;
+    if (vis_count > 0 and (vis_embeds_vas == null or vis_pos_vas == null)) return error.InvalidArgs;
     const cur_m = tokens.len;
     if (cur_m == 0 or cur_m > workspaces[0].max_chunk) return error.InvalidArgs;
 
@@ -1844,6 +1927,19 @@ pub fn runPrefillChunkTp(
             .pad = 0,
         };
         try m.device.submitKernel(queues[r], kernels[r].embed_norm, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&emb_args), null);
+        if (vis_count > 0) {
+            const inj_k = kernels[r].vis_inject orelse return error.KernelNotLoaded;
+            const inj_args = abi.Hix2VitInjectArgs{
+                .vis_pos_va = vis_pos_vas.?[r],
+                .text_emb_va = ws.hidden_s.va,
+                .vis_emb_va = vis_embeds_vas.?[r],
+                .num_vis_tokens = vis_count,
+                .hidden_dim = H,
+                .seq_len = cur_m_u32,
+                .dst_is_f32 = 1,
+            };
+            try m.device.submitKernel(queues[r], inj_k, .{ vis_count, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&inj_args), null);
+        }
     }
 
     for (0..PagerMod.NUM_VISITS) |v| {
@@ -1981,6 +2077,21 @@ pub fn runPrefillChunkTp(
             try models[r].device.waitSignal(queues[r], &sigs[r], 60_000_000_000);
         }
     }
+}
+
+pub fn runPrefillChunkTp(
+    models: []const *decode.MegaModel,
+    workspaces: []const *PrefillWorkspace,
+    queues: []const hal.QueueHandle,
+    sigs: []hal.Signal,
+    kernels: []const Phase3Kernels,
+    tp_group: *p2p_tp.TpGroup,
+    kv_mode: PagerMod.KvCacheMode,
+    tokens: []const u32,
+    pos: usize,
+    capture_last: bool,
+) !void {
+    return runPrefillChunkTpEx(models, workspaces, queues, sigs, kernels, tp_group, kv_mode, tokens, pos, capture_last, null, null, 0);
 }
 
 pub fn runVerifyRange48Visit(
