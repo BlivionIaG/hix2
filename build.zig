@@ -299,6 +299,8 @@ pub fn build(b: *std.Build) void {
         "-target",
         "bpf",
         "-D__TARGET_ARCH_x86",
+        "-idirafter",
+        "/usr/include/x86_64-linux-gnu",
         "-c",
     });
     bpf_cc.addFileArg(b.path("ebpf/kfd_watch.bpf.c"));
