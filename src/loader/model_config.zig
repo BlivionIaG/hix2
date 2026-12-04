@@ -28,6 +28,8 @@ pub const ModelConfig = struct {
     arch: ModelArch = .inkling2_loop,
     quant_format: QuantFormat = .hi2_v4_1,
     quant_version: u32 = 4,
+    hi2_rot_in: u16 = 128,
+    hi2_rot_out: u16 = 1,
     chat_template: ChatTemplateKind = .inkling2,
 
     // Text backbone
@@ -372,6 +374,8 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
 
     var quant_format: QuantFormat = .none;
     var quant_version: u32 = 0;
+    var hi2_rot_in: u16 = 128;
+    var hi2_rot_out: u16 = 1;
     if (obj.get("quantization_config")) |qc| {
         if (qc == .object) {
             if (qc.object.get("quant_method")) |qm| {
@@ -382,6 +386,16 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                 quant_format = hv.fmt;
                 quant_version = hv.ver;
             }
+            if (qc.object.get("rot_in")) |rv| {
+                if (jsonIntU32(rv)) |r_u| {
+                    if (r_u == 128 or r_u == 256 or r_u == 512) hi2_rot_in = @intCast(r_u);
+                }
+            }
+            if (qc.object.get("rot_out")) |rv| {
+                if (jsonIntU32(rv)) |r_u| {
+                    if (r_u == 1 or r_u == 128) hi2_rot_out = @intCast(r_u);
+                }
+            }
         }
     }
 
@@ -389,6 +403,8 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     mc.arch = arch;
     mc.quant_format = quant_format;
     mc.quant_version = quant_version;
+    mc.hi2_rot_in = hi2_rot_in;
+    mc.hi2_rot_out = hi2_rot_out;
     if (arch == .qwen4_moe) {
         mc.chat_template = .chatml;
         mc.final_logit_softcapping = 0.0;
@@ -724,7 +740,7 @@ test "parseConfigJson extracts Qwen4-35B-A3B geometry, multi-EOS, and HI2 v5.0 c
         \\  "video_token_id": 248057,
         \\  "vision_start_token_id": 248053,
         \\  "vision_end_token_id": 248054,
-        \\  "quantization_config": {"quant_method": "hi2", "format_version": 5},
+        \\  "quantization_config": {"quant_method": "hi2", "format_version": 5, "rot_in": 256, "rot_out": 128},
         \\  "text_config": {
         \\    "hidden_size": 2048,
         \\    "num_hidden_layers": 40,
@@ -784,6 +800,8 @@ test "parseConfigJson extracts Qwen4-35B-A3B geometry, multi-EOS, and HI2 v5.0 c
     try std.testing.expectEqual(ModelArch.qwen4_moe, mc.arch);
     try std.testing.expectEqual(QuantFormat.hi2_v5_0, mc.quant_format);
     try std.testing.expectEqual(@as(u32, 5), mc.quant_version);
+    try std.testing.expectEqual(@as(u16, 256), mc.hi2_rot_in);
+    try std.testing.expectEqual(@as(u16, 128), mc.hi2_rot_out);
     try std.testing.expectEqual(ChatTemplateKind.chatml, mc.chat_template);
     try std.testing.expectEqual(@as(u32, 10), @popCount(mc.full_attn_layer_mask));
     try std.testing.expectEqual(@as(u32, 256), mc.n_routed_experts);

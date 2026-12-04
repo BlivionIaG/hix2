@@ -7,6 +7,7 @@ const hi2 = @import("hi2_repack.zig");
 pub const hi2_v5 = @import("hi2_v5.zig");
 const model_config = @import("model_config.zig");
 const pack_inkling2 = @import("pack_inkling2.zig");
+const pack_qwen4 = @import("pack_qwen4.zig");
 
 pub const PACK_MAGIC: [8]u8 = "HIX2PACK".*;
 pub const PACK_VERSION: u32 = 1;
@@ -704,6 +705,29 @@ pub const Hix2PackStream = struct {
         try self.readEntryInto(e, buf);
         return buf;
     }
+
+    pub fn mmapReadOnly(self: *const Hix2PackStream) ![]align(4096) const u8 {
+        const sz_rc = linux.lseek(self.fd, 0, linux.SEEK.END);
+        if (linux.errno(sz_rc) != .SUCCESS) return error.SeekFailed;
+        const file_size: usize = @intCast(sz_rc);
+        if (file_size == 0) return error.InvalidPackLayout;
+        const map_rc = linux.mmap(
+            null,
+            file_size,
+            .{ .READ = true },
+            .{ .TYPE = .SHARED },
+            self.fd,
+            0,
+        );
+        if (linux.errno(map_rc) != .SUCCESS) return error.MmapFailed;
+        const ptr: [*]align(4096) const u8 = @ptrFromInt(map_rc);
+        return ptr[0..file_size];
+    }
+
+    pub fn munmapReadOnly(buf: []align(4096) const u8) void {
+        if (buf.len == 0) return;
+        _ = linux.munmap(@constCast(buf.ptr), buf.len);
+    }
 };
 
 fn readPayloadViaIoUring(fd: linux.fd_t, dst: []u8, base_offset: u64) !bool {
@@ -1022,21 +1046,26 @@ pub fn repackHi2ExpertFromSafetensors(
     });
 }
 
-fn readV5RowScale(allocator: std.mem.Allocator, res: st.TensorSlice, r0: usize, r_len: usize) ![]f32 {
+fn readV5RowScale(allocator: std.mem.Allocator, res: SafetensorsDir.LookupResult, r0: usize, r_len: usize) ![]f32 {
     const out = try allocator.alloc(f32, r_len);
-    if (res.meta.dtype == .F32) {
+    if (res.meta.dtype == .f32) {
         for (0..r_len) |i| {
             const u = std.mem.readInt(u32, res.bytes[(r0 + i) * 4 ..][0..4], .little);
             out[i] = @bitCast(u);
         }
-    } else if (res.meta.dtype == .F16) {
+    } else if (res.meta.dtype == .f16) {
         for (0..r_len) |i| {
             const b = std.mem.readInt(u16, res.bytes[(r0 + i) * 2 ..][0..2], .little);
             out[i] = util.common.f16BitsToF32(b);
         }
+    } else if (res.meta.dtype == .bf16) {
+        for (0..r_len) |i| {
+            const b = std.mem.readInt(u16, res.bytes[(r0 + i) * 2 ..][0..2], .little);
+            out[i] = bf16BitsToF32(b);
+        }
     } else {
         allocator.free(out);
-        return error.UnsupportedDtype;
+        return error.UnsupportedDType;
     }
     return out;
 }
@@ -1191,6 +1220,190 @@ pub fn packStackedHi2V5BlobFromDir(
         if (cb4_res) |r4| {
             const off = idx * 16;
             if (r4.bytes.len >= off + 16) cb4_opt = @as(*const [16]i8, @ptrCast(r4.bytes.ptr + off)).*;
+        }
+
+        slices[e] = try hi2_v5.repackHi2V5Slice(allocator, .{
+            .r_total = @intCast(r1 - r0),
+            .k_cols = k_cols,
+            .rot_in = rot_in,
+            .rot_out = rot_out,
+            .codes = exp_codes,
+            .block_off = exp_bo,
+            .block_nbits = bnb_res.bytes[b0..b1],
+            .row_scale = exp_rs,
+            .col_scale = col_scale_buf,
+            .cb2_i8 = cb2_opt,
+            .cb3_i8 = cb3_opt,
+            .cb4_i8 = cb4_opt,
+        });
+        init_cnt += 1;
+    }
+
+    return try hi2_v5.packHi2V5BlobFromSlices(allocator, slices);
+}
+
+pub fn measureSingleHi2V5BlobBytes(
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+) !u64 {
+    var name_buf: [256]u8 = undefined;
+    const bo_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_block_off", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const bnb_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_block_nbits", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const rs_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_row_scale", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const has_cs = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_col_scale", .{prefix}))) != null;
+
+    const r_total: u32 = @intCast(rs_res.meta.numel());
+    const g_r = (r_total + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP;
+    if (bnb_res.meta.numel() != g_r or bo_res.meta.numel() != g_r + 1) return error.LengthMismatch;
+    const br0: u32 = @min(hi2_v5.ROW_GROUP, r_total);
+    const w0: u32 = @intCast(std.mem.readInt(i32, bo_res.bytes[0..4], .little));
+    const w1: u32 = @intCast(std.mem.readInt(i32, bo_res.bytes[4..8], .little));
+    const w_blk0 = w1 - w0;
+    if ((w_blk0 % br0) != 0) return error.LengthMismatch;
+    const k_cols: u32 = ((w_blk0 / br0) * 32) / bnb_res.bytes[0];
+
+    return hi2_v5.measureHi2V5BlobHeaderBytes(1) + try hi2_v5.measureHi2V5SliceBytes(r_total, k_cols, bnb_res.bytes, has_cs);
+}
+
+pub fn packSingleHi2V5BlobFromDir(
+    allocator: std.mem.Allocator,
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+    rot_in: u16,
+    rot_out: u16,
+) ![]u8 {
+    var sl = try loadSingleHi2V5FromDir(allocator, dir, prefix, rot_in, rot_out);
+    defer sl.deinit();
+    return try hi2_v5.packHi2V5BlobFromSlices(allocator, &.{sl});
+}
+
+pub fn measureStackedHi2V5MergedPartsBytes(
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+    num_experts: usize,
+    num_parts: usize,
+    k_cols: u32,
+) !u64 {
+    if (num_experts == 0 or num_parts == 0) return error.LengthMismatch;
+    var name_buf: [256]u8 = undefined;
+    const bnb_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_block_nbits", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const po_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_part_off", .{prefix}))) orelse return error.MissingHi2Tensor;
+    if (po_res.meta.numel() != num_experts * num_parts + 1) return error.LengthMismatch;
+    const has_cs = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_col_scale", .{prefix}))) != null;
+
+    var total: u64 = hi2_v5.measureHi2V5BlobHeaderBytes(num_experts);
+    for (0..num_experts) |e| {
+        const idx0 = e * num_parts;
+        const idx1 = (e + 1) * num_parts;
+        const r0: usize = @intCast(std.mem.readInt(i32, po_res.bytes[idx0 * 4 ..][0..4], .little));
+        const r1: usize = @intCast(std.mem.readInt(i32, po_res.bytes[idx1 * 4 ..][0..4], .little));
+        if ((r0 % hi2_v5.ROW_GROUP) != 0 or (r1 % hi2_v5.ROW_GROUP) != 0 or r1 <= r0) return error.InvalidRowSlice;
+        const b0 = r0 / hi2_v5.ROW_GROUP;
+        const b1 = r1 / hi2_v5.ROW_GROUP;
+        total += try hi2_v5.measureHi2V5SliceBytes(@intCast(r1 - r0), k_cols, bnb_res.bytes[b0..b1], has_cs);
+    }
+    return total;
+}
+
+pub fn packStackedHi2V5MergedPartsFromDir(
+    allocator: std.mem.Allocator,
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+    num_experts: usize,
+    num_parts: usize,
+    k_cols: u32,
+    rot_in: u16,
+    rot_out: u16,
+) ![]u8 {
+    if (num_experts == 0 or num_parts == 0) return error.LengthMismatch;
+    var name_buf: [256]u8 = undefined;
+    const codes_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_codes", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const bo_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_block_off", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const bnb_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_block_nbits", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const rs_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_row_scale", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const po_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_part_off", .{prefix}))) orelse return error.MissingHi2Tensor;
+    if (po_res.meta.numel() != num_experts * num_parts + 1) return error.LengthMismatch;
+
+    const cs_opt = try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_col_scale", .{prefix}));
+    const cb2_res = try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_cb2_i8", .{prefix}));
+    const cb3_res = try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_cb3_i8", .{prefix}));
+    const cb4_res = try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_cb4_i8", .{prefix}));
+
+    const slices = try allocator.alloc(hi2_v5.RepackedV5Slice, num_experts);
+    var init_cnt: usize = 0;
+    defer {
+        for (slices[0..init_cnt]) |*sl| sl.deinit();
+        allocator.free(slices);
+    }
+
+    for (0..num_experts) |e| {
+        const idx0 = e * num_parts;
+        const idx1 = (e + 1) * num_parts;
+        const r0: usize = @intCast(std.mem.readInt(i32, po_res.bytes[idx0 * 4 ..][0..4], .little));
+        const r1: usize = @intCast(std.mem.readInt(i32, po_res.bytes[idx1 * 4 ..][0..4], .little));
+        if ((r0 % hi2_v5.ROW_GROUP) != 0 or (r1 % hi2_v5.ROW_GROUP) != 0 or r1 <= r0) return error.InvalidRowSlice;
+        const b0 = r0 / hi2_v5.ROW_GROUP;
+        const b1 = r1 / hi2_v5.ROW_GROUP;
+        const w0: usize = @intCast(std.mem.readInt(i32, bo_res.bytes[b0 * 4 ..][0..4], .little));
+        const w1: usize = @intCast(std.mem.readInt(i32, bo_res.bytes[b1 * 4 ..][0..4], .little));
+
+        const exp_codes = try allocator.alloc(u32, w1 - w0);
+        defer allocator.free(exp_codes);
+        for (0..exp_codes.len) |wi| exp_codes[wi] = std.mem.readInt(u32, codes_res.bytes[(w0 + wi) * 4 ..][0..4], .little);
+
+        const exp_bo = try allocator.alloc(u32, (b1 - b0) + 1);
+        defer allocator.free(exp_bo);
+        for (0..exp_bo.len) |bi| {
+            const raw_w: usize = @intCast(std.mem.readInt(i32, bo_res.bytes[(b0 + bi) * 4 ..][0..4], .little));
+            exp_bo[bi] = @intCast(raw_w - w0);
+        }
+
+        const exp_rs = try readV5RowScale(allocator, rs_res, r0, r1 - r0);
+        defer allocator.free(exp_rs);
+
+        var col_scale_buf: ?[]u16 = null;
+        defer if (col_scale_buf) |cs| allocator.free(cs);
+        if (cs_opt) |csr| {
+            const cs = try allocator.alloc(u16, k_cols);
+            for (0..k_cols) |ki| cs[ki] = std.mem.readInt(u16, csr.bytes[(e * k_cols + ki) * 2 ..][0..2], .little);
+            col_scale_buf = cs;
+        }
+
+        var cb2_opt: ?[4]i8 = null;
+        if (cb2_res) |r2| {
+            const off0 = idx0 * 4;
+            if (r2.bytes.len >= (idx0 + num_parts) * 4) {
+                cb2_opt = @as(*const [4]i8, @ptrCast(r2.bytes.ptr + off0)).*;
+                for (1..num_parts) |p| {
+                    if (!std.mem.eql(u8, r2.bytes[off0..][0..4], r2.bytes[(idx0 + p) * 4 ..][0..4])) {
+                        return error.IncompatibleMergedCodebooks;
+                    }
+                }
+            }
+        }
+        var cb3_opt: ?[8]i8 = null;
+        if (cb3_res) |r3| {
+            const off0 = idx0 * 8;
+            if (r3.bytes.len >= (idx0 + num_parts) * 8) {
+                cb3_opt = @as(*const [8]i8, @ptrCast(r3.bytes.ptr + off0)).*;
+                for (1..num_parts) |p| {
+                    if (!std.mem.eql(u8, r3.bytes[off0..][0..8], r3.bytes[(idx0 + p) * 8 ..][0..8])) {
+                        return error.IncompatibleMergedCodebooks;
+                    }
+                }
+            }
+        }
+        var cb4_opt: ?[16]i8 = null;
+        if (cb4_res) |r4| {
+            const off0 = idx0 * 16;
+            if (r4.bytes.len >= (idx0 + num_parts) * 16) {
+                cb4_opt = @as(*const [16]i8, @ptrCast(r4.bytes.ptr + off0)).*;
+                for (1..num_parts) |p| {
+                    if (!std.mem.eql(u8, r4.bytes[off0..][0..16], r4.bytes[(idx0 + p) * 16 ..][0..16])) {
+                        return error.IncompatibleMergedCodebooks;
+                    }
+                }
+            }
         }
 
         slices[e] = try hi2_v5.repackHi2V5Slice(allocator, .{
@@ -2071,6 +2284,17 @@ pub fn tensorBytesConverted(
         }
         return out;
     }
+    if (res.meta.dtype == .f32 and want_dtype == .f16) {
+        const n = res.meta.numel();
+        const out = try allocator.alignedAlloc(u8, .fromByteUnits(64), n * 2);
+        for (0..n) |i| {
+            const u = std.mem.readInt(u32, res.bytes[i * 4 ..][0..4], .little);
+            const f: f32 = @bitCast(u);
+            const h: f16 = @floatCast(f);
+            std.mem.writeInt(u16, out[i * 2 ..][0..2], @bitCast(h), .little);
+        }
+        return out;
+    }
     return error.UnsupportedDTypeConversion;
 }
 
@@ -2122,7 +2346,7 @@ pub fn packCheckpointAtomic(
     const mc: model_config.ModelConfig = if (cfg_json_bytes) |b| try model_config.parseConfigJson(allocator, b) else .{};
     return switch (mc.arch) {
         .inkling2_loop => pack_inkling2.packInkling2CheckpointAtomic(allocator, model_dir, out_pack_path, out),
-        .qwen4_moe => error.UnsupportedModelArchitecture,
+        .qwen4_moe => pack_qwen4.packQwen4CheckpointAtomic(allocator, model_dir, out_pack_path, out),
     };
 }
 

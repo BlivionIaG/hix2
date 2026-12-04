@@ -217,6 +217,12 @@ fn prepareDirPack(
             tok_path = cand;
         } else {
             allocator.free(cand);
+            const compat = try std.fmt.allocPrint(allocator, "{s}/tokenizer-compat/tokenizer.json", .{dir_path});
+            if (pathExists(io, compat)) {
+                tok_path = compat;
+            } else {
+                allocator.free(compat);
+            }
         }
     }
     errdefer if (tok_path) |tp| allocator.free(tp);

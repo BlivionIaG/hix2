@@ -81,9 +81,12 @@ pub fn computeNgramOffsets(allocator: std.mem.Allocator, sizes: []const i64) !st
 }
 
 /// Computes `total_heads = (ngram_size - 1) * heads_per_ngram` row IDs per token
-/// into `out_row_ids` (`[tokens.len * total_heads]`), matching Qwen4Exp exact hash & EOS rules.
-pub fn computeTokenNgramRowIds(
-    tokens: []const u32,
+/// for `history[start_pos .. start_pos + count]` into `out_row_ids` (`[count * total_heads]`),
+/// matching Qwen4Exp exact hash & EOS rules across chunk boundaries.
+pub fn computeNgramRowIdsFromHistory(
+    history: []const u32,
+    start_pos: usize,
+    count: usize,
     eos_token_id: u32,
     ngram_size: u32,
     heads_per_ngram: u32,
@@ -92,31 +95,34 @@ pub fn computeTokenNgramRowIds(
     head_offsets: []const i64,
     out_row_ids: []u64,
 ) !void {
+    if (ngram_size < 2 or heads_per_ngram == 0) return error.UnsupportedDimensions;
+    if (start_pos > history.len or count > history.len - start_pos) return error.OutOfBounds;
     const total_heads: usize = @as(usize, ngram_size - 1) * @as(usize, heads_per_ngram);
     if (multipliers.len != ngram_size or head_vocab_sizes.len != total_heads or head_offsets.len != total_heads) {
         return error.LengthMismatch;
     }
-    if (out_row_ids.len != tokens.len * total_heads) return error.LengthMismatch;
+    if (out_row_ids.len != count * total_heads) return error.LengthMismatch;
 
     var ctx_toks: [16]i64 = undefined;
     if (ngram_size > ctx_toks.len) return error.UnsupportedDimensions;
 
-    for (tokens, 0..) |tok_0_u, t| {
-        ctx_toks[0] = @intCast(tok_0_u);
+    for (0..count) |rel_t| {
+        const abs_t = start_pos + rel_t;
+        ctx_toks[0] = @intCast(history[abs_t]);
         var crossed = false;
         var shift: usize = 1;
         while (shift < ngram_size) : (shift += 1) {
-            if (crossed or t < shift) {
+            if (crossed or abs_t < shift) {
                 ctx_toks[shift] = @intCast(eos_token_id);
-                if (t < shift) crossed = true;
+                if (abs_t < shift) crossed = true;
             } else {
-                const prev_tok = tokens[t - shift];
+                const prev_tok = history[abs_t - shift];
                 if (prev_tok == eos_token_id) crossed = true;
                 ctx_toks[shift] = @intCast(prev_tok);
             }
         }
 
-        const base = t * total_heads;
+        const base = rel_t * total_heads;
         for (0..total_heads) |g| {
             const order: usize = (g / @as(usize, heads_per_ngram)) + 2;
             var mixed: i64 = ctx_toks[0] *% multipliers[0];
@@ -130,6 +136,32 @@ pub fn computeTokenNgramRowIds(
             out_row_ids[base + g] = @intCast(rem + head_offsets[g]);
         }
     }
+}
+
+/// Computes `total_heads = (ngram_size - 1) * heads_per_ngram` row IDs per token
+/// into `out_row_ids` (`[tokens.len * total_heads]`), matching Qwen4Exp exact hash & EOS rules.
+pub fn computeTokenNgramRowIds(
+    tokens: []const u32,
+    eos_token_id: u32,
+    ngram_size: u32,
+    heads_per_ngram: u32,
+    multipliers: []const i64,
+    head_vocab_sizes: []const i64,
+    head_offsets: []const i64,
+    out_row_ids: []u64,
+) !void {
+    return computeNgramRowIdsFromHistory(
+        tokens,
+        0,
+        tokens.len,
+        eos_token_id,
+        ngram_size,
+        heads_per_ngram,
+        multipliers,
+        head_vocab_sizes,
+        head_offsets,
+        out_row_ids,
+    );
 }
 
 pub fn shardIndexAndLocalRow(row_id: u64, shard_rows: u64) struct { shard_idx: usize, local_row: usize } {
@@ -222,6 +254,16 @@ test "splitmix64 multipliers, prime sizes, EOS masking, and int8row gather" {
     try computeTokenNgramRowIds(&seq_a, eos, 3, 8, mults, sizes, off_res.offsets, &ids_a);
     try computeTokenNgramRowIds(&seq_b, eos, 3, 8, mults, sizes, off_res.offsets, &ids_b);
     try std.testing.expectEqualSlices(u64, ids_a[32..48], ids_b[32..48]);
+
+    // Incremental history lookup [0..2], [2..3], [3..4] must match full [0..4] across EOS.
+    const seq_full = [_]u32{ 100, eos, 200, 300 };
+    var ids_full: [4 * 16]u64 = undefined;
+    try computeTokenNgramRowIds(&seq_full, eos, 3, 8, mults, sizes, off_res.offsets, &ids_full);
+    var ids_chunked: [4 * 16]u64 = undefined;
+    try computeNgramRowIdsFromHistory(&seq_full, 0, 2, eos, 3, 8, mults, sizes, off_res.offsets, ids_chunked[0 .. 2 * 16]);
+    try computeNgramRowIdsFromHistory(&seq_full, 2, 1, eos, 3, 8, mults, sizes, off_res.offsets, ids_chunked[2 * 16 .. 3 * 16]);
+    try computeNgramRowIdsFromHistory(&seq_full, 3, 1, eos, 3, 8, mults, sizes, off_res.offsets, ids_chunked[3 * 16 .. 4 * 16]);
+    try std.testing.expectEqualSlices(u64, &ids_full, &ids_chunked);
 
     // Check synthetic int8row shard lookup
     const tiny_sizes = [_]i64{ 7, 11 };
