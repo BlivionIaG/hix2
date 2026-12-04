@@ -30,6 +30,7 @@ pub const ParsedElf = struct {
     kernels: []ParsedKernel,
 
     pub fn deinit(self: *ParsedElf, allocator: std.mem.Allocator) void {
+        for (self.kernels) |k| allocator.free(k.name);
         allocator.free(self.segments);
         allocator.free(self.kernels);
     }
@@ -243,7 +244,7 @@ fn mpDecode(alloc: std.mem.Allocator, b: []const u8, pos: *usize) anyerror!MpVal
     };
 }
 
-/// Parses an ELF64 AMDGCN `.hsaco` byte slice. Returned slices borrow `elf_bytes` for strings.
+/// Parses an ELF64 AMDGCN `.hsaco` byte slice; owns kernel name strings freed by `deinit`.
 pub fn parseHsaco(allocator: std.mem.Allocator, elf_bytes: []const u8) !ParsedElf {
     if (elf_bytes.len < 64) return error.InvalidElf;
     if (!std.mem.eql(u8, elf_bytes[0..4], "\x7fELF") or elf_bytes[4] != 2) {
@@ -343,7 +344,10 @@ pub fn parseHsaco(allocator: std.mem.Allocator, elf_bytes: []const u8) !ParsedEl
     }
 
     var kernels = std.ArrayList(ParsedKernel).empty;
-    errdefer kernels.deinit(allocator);
+    errdefer {
+        for (kernels.items) |k| allocator.free(k.name);
+        kernels.deinit(allocator);
+    }
 
     if (meta_bytes) |mb| {
         var mp_arena = std.heap.ArenaAllocator.init(allocator);
@@ -381,8 +385,10 @@ pub fn parseHsaco(allocator: std.mem.Allocator, elf_bytes: []const u8) !ParsedEl
                             }
                         }
 
+                        const owned_name = try allocator.dupe(u8, kname);
+                        errdefer allocator.free(owned_name);
                         try kernels.append(allocator, .{
-                            .name = kname,
+                            .name = owned_name,
                             .symbol_off = sym_off,
                             .kernarg_segment_size = ka_sz,
                             .group_segment_fixed_size = grp_sz,

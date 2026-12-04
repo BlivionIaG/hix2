@@ -18,6 +18,11 @@ pub const ChatTemplateKind = enum {
     chatml,
 };
 
+pub const OutputGateKind = enum(u32) {
+    sigmoid = 0,
+    silu = 1,
+};
+
 pub const ModelConfig = struct {
     // Architecture & quantization dispatch
     arch: ModelArch = .inkling2_loop,
@@ -73,6 +78,9 @@ pub const ModelConfig = struct {
     ngram_vocab_size_base: u32 = 0,
     heads_per_ngram: u32 = 0,
     split_ngram_parts: u32 = 0,
+    make_ngram_vocab_size_divisible_by: u32 = 512,
+    output_gate_type: OutputGateKind = .sigmoid,
+    norm_topk_prob: bool = true,
     rope_theta: f32 = 10_000_000.0,
     partial_rotary_factor: f32 = 1.0,
     mrope_interleaved: bool = false,
@@ -204,6 +212,23 @@ pub const ModelConfig = struct {
 
     pub fn fullAttnVisits(self: *const ModelConfig) u32 {
         return self.totalVisits() -| self.swaVisits();
+    }
+
+    pub fn isPleLayer(self: *const ModelConfig, layer_idx: u32) bool {
+        if (self.ple_layer_id) |pid| {
+            return (layer_idx + 1) == pid;
+        }
+        return false;
+    }
+
+    pub fn isFullAttnLayer(self: *const ModelConfig, layer_idx: u32) bool {
+        if (self.arch == .qwen4_moe) {
+            if (layer_idx < 64) {
+                return (self.full_attn_layer_mask & (@as(u64, 1) << @intCast(layer_idx))) != 0;
+            }
+            return ((layer_idx + 1) % @max(@as(u32, 1), self.full_attention_interval)) == 0;
+        }
+        return !self.isSlidingLayer(layer_idx);
     }
 
     pub fn validateKernelSupport(self: *const ModelConfig) !void {
@@ -369,6 +394,7 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
         mc.final_logit_softcapping = 0.0;
         mc.mlp_gate_softcap = 0.0;
         mc.mlp_up_softcap = 0.0;
+        mc.route_scale = 1.0;
         mc.loop_start = 0;
         mc.loop_end = 0;
         mc.loop_num_passes = 1;
@@ -423,6 +449,15 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     if (text_obj.get("ngram_vocab_size_base")) |v| if (jsonIntU32(v)) |x| { mc.ngram_vocab_size_base = x; };
     if (text_obj.get("heads_per_ngram")) |v| if (jsonIntU32(v)) |x| { mc.heads_per_ngram = x; };
     if (text_obj.get("split_ngram_parts")) |v| if (jsonIntU32(v)) |x| { mc.split_ngram_parts = x; };
+    if (text_obj.get("make_ngram_vocab_size_divisible_by")) |v| if (jsonIntU32(v)) |x| { mc.make_ngram_vocab_size_divisible_by = @max(@as(u32, 1), x); };
+    if (text_obj.get("norm_topk_prob")) |v| if (v == .bool) { mc.norm_topk_prob = v.bool; };
+    if (text_obj.get("output_gate_type")) |v| if (v == .string) {
+        if (std.mem.eql(u8, v.string, "silu") or std.mem.eql(u8, v.string, "swish")) {
+            mc.output_gate_type = .silu;
+        } else {
+            mc.output_gate_type = .sigmoid;
+        }
+    };
 
     if (text_obj.get("ple_layer_ids")) |plv| {
         if (plv == .array and plv.array.items.len > 0) {
@@ -719,6 +754,8 @@ test "parseConfigJson extracts Qwen4-35B-A3B geometry, multi-EOS, and HI2 v5.0 c
         \\    "ngram_vocab_size_base": 10000000,
         \\    "heads_per_ngram": 8,
         \\    "split_ngram_parts": 128,
+        \\    "make_ngram_vocab_size_divisible_by": 512,
+        \\    "output_gate_type": "sigmoid",
         \\    "vocab_size": 248320,
         \\    "max_position_embeddings": 1048576,
         \\    "bos_token_id": 248044,
@@ -753,6 +790,14 @@ test "parseConfigJson extracts Qwen4-35B-A3B geometry, multi-EOS, and HI2 v5.0 c
     try std.testing.expectEqual(@as(u32, 512), mc.intermediate_size);
     try std.testing.expectEqual(@as(u32, 256), mc.head_dim);
     try std.testing.expectEqual(@as(?u32, 2), mc.ple_layer_id);
+    try std.testing.expect(mc.isPleLayer(1));
+    try std.testing.expect(!mc.isPleLayer(2));
+    try std.testing.expect(!mc.isFullAttnLayer(0));
+    try std.testing.expect(mc.isFullAttnLayer(3));
+    try std.testing.expectEqual(OutputGateKind.sigmoid, mc.output_gate_type);
+    try std.testing.expectEqual(@as(u32, 512), mc.make_ngram_vocab_size_divisible_by);
+    try std.testing.expect(mc.norm_topk_prob);
+    try std.testing.expectEqual(@as(f32, 1.0), mc.route_scale);
     try std.testing.expectEqual(@as(u32, 128), mc.split_ngram_parts);
     try std.testing.expectEqual(@as(f32, 0.25), mc.partial_rotary_factor);
     try std.testing.expect(mc.mrope_interleaved);
