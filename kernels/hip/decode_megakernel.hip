@@ -2019,7 +2019,8 @@ void hix2_decode_megakernel(uint64_t state_va) {
                 }
 
                 if (vis->has_msgs != 0u) {
-                    if (cta == 1u) {
+                    const uint32_t msg_cta = (s_loop.mega_ctas > 1u) ? 1u : 0u;
+                    if (cta == msg_cta) {
                         compute_attn_res_cta0(
                             reinterpret_cast<const float*>(st->prev_blocks_va),
                             s_loop.n_prev,
@@ -2034,6 +2035,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                             smem.ar.lds2,
                             smem.ar.lds_inv,
                             smem.ar.lds_w);
+                        if (msg_cta == 0u) __syncthreads();
                     }
                 }
             }

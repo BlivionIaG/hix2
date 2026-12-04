@@ -1504,11 +1504,15 @@ pub const KfdAql = struct {
         try submitKernel(self, q, k, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig_ptr);
         waitSignal(self, q, sig_ptr, 30_000_000_000) catch |err| {
             d.blit_poisoned = true;
+            self.destroyQueueInternal(q.idx);
+            d.blit_queue = null;
             return err;
         };
     }
 
     fn blitTransfer(self: *KfdAql, buf: hal.GpuBuf, offset: usize, src: ?[]const u8, dst: ?[]u8) hal.Error!void {
+        if (buf.dev_idx >= self.num_devs) return error.InvalidGpu;
+        if (self.devs[buf.dev_idx].blit_poisoned) return error.Timeout;
         const len = if (src) |s| s.len else dst.?.len;
         try self.ensureBlitReady(buf.dev_idx);
         const stage = self.devs[buf.dev_idx].blit_stage orelse return error.OutOfMemory;
