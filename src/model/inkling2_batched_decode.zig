@@ -1,5 +1,6 @@
 const std = @import("std");
 const abi = @import("abi");
+const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const ArenaMod = @import("../mem/arena.zig");
 const PagerMod = @import("../mem/kv_conv_pager.zig");
@@ -26,32 +27,14 @@ comptime {
     if (@sizeOf(abi.Hix2BatchedHi2MoeArgs) != 72) @compileError("Hix2BatchedHi2MoeArgs size mismatch");
     if (@sizeOf(abi.Hix2BatchedMoeAccumSconvResArgs) != 80) @compileError("Hix2BatchedMoeAccumSconvResArgs size mismatch");
     if (@sizeOf(abi.Hix2BatchedSoftcapArgmaxArgs) != 32) @compileError("Hix2BatchedSoftcapArgmaxArgs size mismatch");
+    if (@sizeOf(abi.Hix2CopyF32Args) != 24) @compileError("Hix2CopyF32Args size mismatch");
+    if (@sizeOf(abi.Hix2MoeWeightedSumF32Args) != 40) @compileError("Hix2MoeWeightedSumF32Args size mismatch");
+    if (@sizeOf(abi.Hix2SoftcapArgmaxValArgs) != 32) @compileError("Hix2SoftcapArgmaxValArgs size mismatch");
 }
 
-const CopyF32Args = extern struct {
-    src_va: u64,
-    dst_va: u64,
-    count: u32,
-    pad: u32 = 0,
-};
-
-const MoeWeightedSumF32Args = extern struct {
-    expert_outs_va: u64,
-    router_wts_va: u64,
-    out_f32_va: u64,
-    m_tokens: u32,
-    hidden_size: u32,
-    top_k: u32,
-    pad: u32 = 0,
-};
-
-const SoftcapArgmaxValArgs = extern struct {
-    logits_va: u64,
-    out_val_va: u64,
-    out_idx_va: u64,
-    vocab_size: u32,
-    softcap: f32,
-};
+const CopyF32Args = abi.Hix2CopyF32Args;
+const MoeWeightedSumF32Args = abi.Hix2MoeWeightedSumF32Args;
+const SoftcapArgmaxValArgs = abi.Hix2SoftcapArgmaxValArgs;
 
 pub const BatchedDecodeKernels = struct {
     dense_multi: hal.KernelDesc,
@@ -98,7 +81,7 @@ pub fn loadBatchedDecodeKernelsForDev(
     const bat_mod = try device.loadHsaco(dev_idx, bat_elf);
 
     return .{
-        .dense_multi = try device.getKernel(bat_mod, "hix2_batched_dense_multi"),
+        .dense_multi = p3_k.batched_dense_multi.?,
         .kv_prep_paged = try device.getKernel(bat_mod, "hix2_batched_kv_prep_paged"),
         .rel_attn_split = try device.getKernel(bat_mod, "hix2_batched_rel_attn_split"),
         .rel_attn_reduce = try device.getKernel(bat_mod, "hix2_batched_rel_attn_reduce"),
@@ -111,7 +94,7 @@ pub fn loadBatchedDecodeKernelsForDev(
         .moe_fwht_scale = try device.getKernel(bat_mod, "hix2_batched_moe_fwht_scale"),
         .hi2_moe = try device.getKernel(bat_mod, "hix2_batched_hi2_moe"),
         .moe_accum_sconv_res = try device.getKernel(bat_mod, "hix2_batched_moe_accum_sconv_res"),
-        .softcap_argmax = try device.getKernel(bat_mod, "hix2_batched_softcap_argmax"),
+        .softcap_argmax = p3_k.batched_softcap_argmax.?,
         .embed_norm = p3_k.embed_norm,
         .attn_res = p3_k.attn_res,
         .msg_gate_prep = p3_k.msg_gate_prep,
@@ -425,22 +408,22 @@ fn submitVisitPreD1(
 
     if (v == cfg.loop_start) {
         n_pre.* = n_blocks.*;
-        const cp = CopyF32Args{ .src_va = ws.hidden_s.va, .dst_va = ws.pre_hidden_s.va, .count = B * H };
+        const cp = CopyF32Args{ .src_va = ws.hidden_s.va, .dst_va = ws.pre_hidden_s.va, .count = B * H, .pad = 0 };
         try m.device.submitKernel(q, k.copy_f32, .{ (cp.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp), null);
     }
     if (ve.has_msgs and ve.layer_idx == cfg.loop_start) {
         n_prev.* = if (n_blocks.* > n_pre.* + 1) (n_blocks.* - n_pre.* - 1) else 0;
-        const cp_prev = CopyF32Args{ .src_va = ws.hidden_s.va, .dst_va = ws.prev_hidden_s.va, .count = B * H };
+        const cp_prev = CopyF32Args{ .src_va = ws.hidden_s.va, .dst_va = ws.prev_hidden_s.va, .count = B * H, .pad = 0 };
         try m.device.submitKernel(q, k.copy_f32, .{ (cp_prev.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_prev), null);
 
         for (0..n_prev.*) |b_i| {
             const b_off = @as(u64, n_pre.* + 1 + @as(u32, @intCast(b_i))) * bs_stride * @sizeOf(f32);
             const d_off = @as(u64, b_i) * bs_stride * @sizeOf(f32);
-            const cp_b = CopyF32Args{ .src_va = ws.block_states_s.va + b_off, .dst_va = ws.prev_blocks_s.va + d_off, .count = B * H };
+            const cp_b = CopyF32Args{ .src_va = ws.block_states_s.va + b_off, .dst_va = ws.prev_blocks_s.va + d_off, .count = B * H, .pad = 0 };
             try m.device.submitKernel(q, k.copy_f32, .{ (cp_b.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_b), null);
         }
 
-        const cp_hid = CopyF32Args{ .src_va = ws.pre_hidden_s.va, .dst_va = ws.hidden_s.va, .count = B * H };
+        const cp_hid = CopyF32Args{ .src_va = ws.pre_hidden_s.va, .dst_va = ws.hidden_s.va, .count = B * H, .pad = 0 };
         try m.device.submitKernel(q, k.copy_f32, .{ (cp_hid.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_hid), null);
         n_blocks.* = n_pre.*;
     }
@@ -944,101 +927,6 @@ fn submitVisitD2ToMoE(
     try m.device.submitKernel(q, k.hi2_moe, .{ ws.max_tiles_w2, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm2), null);
 }
 
-fn softcapVal(raw: f32) f32 {
-    if (SOFTCAP <= 0.0) return raw;
-    return @floatCast(std.math.tanh(@as(f64, raw) / @as(f64, SOFTCAP)) * @as(f64, SOFTCAP));
-}
-
-fn sampleLogitsHostRow(logits: []const f32, sp: prefill.SamplingParams, step_pos: u32) u32 {
-    const n = logits.len;
-    var g_max: f32 = -1.0e30;
-    var g_min: f32 = 1.0e30;
-    var argmax_i: u32 = 0;
-    for (logits, 0..) |raw, idx| {
-        const v = softcapVal(raw);
-        if (v > g_max) {
-            g_max = v;
-            argmax_i = @intCast(idx);
-        }
-        if (v < g_min) g_min = v;
-    }
-    if (sp.temperature <= 0.0) return argmax_i;
-
-    var l_thr: f32 = g_min;
-    if (sp.top_k > 0 and sp.top_k < n) {
-        var lo: f32 = g_min;
-        var hi: f32 = g_max;
-        for (0..24) |_| {
-            const mid = 0.5 * (lo + hi);
-            var cnt: usize = 0;
-            for (logits) |raw| {
-                if (softcapVal(raw) >= mid) cnt += 1;
-            }
-            if (cnt >= sp.top_k) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        l_thr = lo;
-    }
-
-    const inv_t: f64 = 1.0 / @as(f64, sp.temperature);
-    const g_max_64: f64 = g_max;
-    var tot_k: f64 = 0.0;
-    for (logits) |raw| {
-        const v = softcapVal(raw);
-        if (v >= l_thr) {
-            tot_k += @exp((@as(f64, v) - g_max_64) * inv_t);
-        }
-    }
-
-    if (sp.top_p > 0.0 and sp.top_p < 1.0 and tot_k > 0.0) {
-        var lo: f32 = l_thr;
-        var hi: f32 = g_max;
-        const target_sum: f64 = @as(f64, sp.top_p) * tot_k;
-        for (0..24) |_| {
-            const mid = 0.5 * (lo + hi);
-            var partial: f64 = 0.0;
-            for (logits) |raw| {
-                const v = softcapVal(raw);
-                if (v >= mid) {
-                    partial += @exp((@as(f64, v) - g_max_64) * inv_t);
-                }
-            }
-            if (partial >= target_sum) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        l_thr = lo;
-    }
-
-    var tot_f: f64 = 0.0;
-    for (logits) |raw| {
-        const v = softcapVal(raw);
-        if (v >= l_thr) {
-            tot_f += @exp((@as(f64, v) - g_max_64) * inv_t);
-        }
-    }
-    if (!(tot_f > 0.0)) return argmax_i;
-
-    const u: f64 = prefill.randU01FromSeed(sp.seed, step_pos);
-    const tgt: f64 = u * tot_f;
-    var cdf: f64 = 0.0;
-    var picked: u32 = argmax_i;
-    for (logits, 0..) |raw, idx| {
-        const v = softcapVal(raw);
-        if (v >= l_thr) {
-            cdf += @exp((@as(f64, v) - g_max_64) * inv_t);
-            picked = @intCast(idx);
-            if (cdf >= tgt) break;
-        }
-    }
-    return picked;
-}
-
 pub fn runBatchedDecodeStepWithSampling(
     m: *const decode.MegaModel,
     ws: *BatchedDecodeWorkspace,
@@ -1333,6 +1221,7 @@ pub fn runBatchedDecodeStepTp(
                 .m_tokens = B,
                 .hidden_size = H,
                 .top_k = top_k,
+                .pad = 0,
             };
             try m.device.submitKernel(queues[r], mws_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mw), null);
         }
@@ -1475,8 +1364,13 @@ pub fn runBatchedDecodeStepTp(
             }
         }
         for (0..B_usize) |bi| {
-            const sp = if (sampling_per_slot) |sps| sps[bi] else prefill.SamplingParams{};
-            out_tokens[bi] = sampleLogitsHostRow(full_logits[bi * VOCAB_SIZE ..][0..VOCAB_SIZE], sp, seq_pos[bi]);
+            const sp = if (sampling_per_slot) |sps| sps[bi] else util.sampling.SamplingParams{};
+            out_tokens[bi] = util.sampling.sampleFromLogits(
+                full_logits[bi * VOCAB_SIZE ..][0..VOCAB_SIZE],
+                sp,
+                SOFTCAP,
+                @as(f64, util.sampling.randU01FromSeed(sp.seed, seq_pos[bi])),
+            );
         }
     }
 }

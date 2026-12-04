@@ -1,6 +1,9 @@
 const std = @import("std");
+const util = @import("util");
 const mm = @import("multimodal_decode.zig");
 const vcn = @import("../hal/vcn.zig");
+
+pub const SamplingParams = util.sampling.SamplingParams;
 
 pub const RouteKind = enum {
     health,
@@ -43,15 +46,6 @@ pub const ServerMetricsSnapshot = struct {
     http_err_413: u64 = 0,
     http_err_422: u64 = 0,
     http_err_500: u64 = 0,
-};
-
-pub const SamplingParams = struct {
-    max_tokens: u32 = 32,
-    temperature: f32 = 0.0,
-    top_p: f32 = 1.0,
-    top_k: u32 = 0,
-    seed: u64 = 0x1234_5678_9ABC_DEF0,
-    stream: bool = false,
 };
 
 pub const ParsedApiRequest = struct {
@@ -274,7 +268,7 @@ pub fn parseApiRequestWithDefault(
         images.deinit(allocator);
     }
 
-    var sampling = SamplingParams{};
+    var sampling = SamplingParams{ .seed = 0x1234_5678_9ABC_DEF0 };
     if (route == .health or route == .models or route == .metrics or route == .not_found or body.len == 0) {
         return .{
             .allocator = allocator,

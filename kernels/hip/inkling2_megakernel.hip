@@ -1,10 +1,6 @@
 #include "hix2_abi.h"
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-#include <math.h>
-#include <stdint.h>
-
-#include "hix2_rdna.h"
+#include "hix2_fwht.h"
+#include "hix2_hi2_v4.h"
 
 static constexpr int kWave = 32;
 static constexpr int kMegaThreads = 256;
@@ -20,42 +16,25 @@ static constexpr float kAttnScale128 = 0.08838834764831845f;
 static_assert(HIX2_KV_BLOCK_SIZE == 16u, "power-of-2 KV block size assumption");
 static_assert(kRecBytesI8 == kHeadDim + 4u * (kHeadDim >> 5), "INT8 per-32 head record bytes");
 
-using v2h = __fp16 __attribute__((ext_vector_type(2)));
-using v4u32 = uint32_t __attribute__((ext_vector_type(4)));
+#define as_v2h hix2_as_v2h
+#define f2h_bits hix2_f2h_bits
+#define h_bits2f hix2_h_bits2f
+#define round_f16_f hix2_round_f16_f
+#define pack_h2_bits hix2_pack_h2_bits
+#define unpack_h2_word hix2_unpack_h2_word
+#define f2bf16_rtne_bits hix2_f2bf16_rtne_bits
+#define shfl_xor_f32 hix2_shfl_xor_f32
+#define shfl_xor_i32 hix2_shfl_xor_i32
+#define shfl_xor_u32 hix2_shfl_xor_u32
+#define wave_sum hix2_wave_sum_f32
+#define wave_max hix2_wave_max_f32
+#define cta64_sum hix2_block_sum_256_f32
+#define v_perm_u32 hix2_v_perm_u32
+#define decode_i3_pair hix2_decode_i3_pair
+#define fwht128_wave32_regs hix2_fwht128_wave32_regs
 
-__device__ __forceinline__ v2h as_v2h(uint32_t x) {
-    return __builtin_bit_cast(v2h, x);
-}
-
-__device__ __forceinline__ uint16_t f2h_bits(float v) {
-    return __builtin_bit_cast(uint16_t, __float2half_rn(v));
-}
-
-__device__ __forceinline__ float h_bits2f(uint16_t b) {
-    return __half2float(__builtin_bit_cast(__half, b));
-}
-
-__device__ __forceinline__ float round_f16_f(float v) {
-    return h_bits2f(f2h_bits(v));
-}
-
-__device__ __forceinline__ uint32_t pack_h2_bits(float lo, float hi) {
-    return static_cast<uint32_t>(f2h_bits(lo)) | (static_cast<uint32_t>(f2h_bits(hi)) << 16);
-}
-
-__device__ __forceinline__ void unpack_h2_word(uint32_t word, float& lo, float& hi) {
-    lo = h_bits2f(static_cast<uint16_t>(word & 0xFFFFu));
-    hi = h_bits2f(static_cast<uint16_t>(word >> 16));
-}
-
-__device__ __forceinline__ uint16_t f2bf16_rtne_bits(float v) {
-    uint32_t bits = __builtin_bit_cast(uint32_t, v);
-    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
-        return static_cast<uint16_t>((bits >> 16) | 0x0040u);
-    }
-    const uint32_t lsb = (bits >> 16) & 1u;
-    bits += 0x7FFFu + lsb;
-    return static_cast<uint16_t>(bits >> 16);
+__device__ __forceinline__ float rademacher_sign(uint32_t col_idx) {
+    return hix2_rademacher_sign(kSeedCol, col_idx);
 }
 
 __device__ __forceinline__ void store_slc_u16(uint16_t* p, uint16_t v) {
@@ -119,42 +98,6 @@ __device__ __forceinline__ uint4 load_uint4(const uint4* __restrict__ p) {
     }
 }
 
-template <int Mask>
-__device__ __forceinline__ float shfl_xor_f32(float v) {
-#if defined(HIX2_RDNA)
-    return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), (Mask << 10) | 0x1F));
-#else
-    return __shfl_xor(v, Mask, kWave);
-#endif
-}
-
-template <int Mask>
-__device__ __forceinline__ int shfl_xor_i32(int v) {
-#if defined(HIX2_RDNA)
-    return __builtin_amdgcn_ds_swizzle(v, (Mask << 10) | 0x1F);
-#else
-    return __shfl_xor(v, Mask, kWave);
-#endif
-}
-
-template <int Mask>
-__device__ __forceinline__ uint32_t shfl_xor_u32(uint32_t v) {
-#if defined(HIX2_RDNA)
-    return static_cast<uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(v), (Mask << 10) | 0x1F));
-#else
-    return static_cast<uint32_t>(__shfl_xor(static_cast<int>(v), Mask, kWave));
-#endif
-}
-
-__device__ __forceinline__ float wave_sum(float v) {
-    v += shfl_xor_f32<16>(v);
-    v += shfl_xor_f32<8>(v);
-    v += shfl_xor_f32<4>(v);
-    v += shfl_xor_f32<2>(v);
-    v += shfl_xor_f32<1>(v);
-    return v;
-}
-
 __device__ __forceinline__ void wave_sum4(float& a0, float& a1, float& a2, float& a3) {
     float t0, t1, t2, t3;
     t0 = shfl_xor_f32<16>(a0); t1 = shfl_xor_f32<16>(a1); t2 = shfl_xor_f32<16>(a2); t3 = shfl_xor_f32<16>(a3);
@@ -176,61 +119,6 @@ __device__ __forceinline__ void wave_sum2(float& a0, float& a1) {
     t0 = shfl_xor_f32<4>(a0);  t1 = shfl_xor_f32<4>(a1);  a0 += t0; a1 += t1;
     t0 = shfl_xor_f32<2>(a0);  t1 = shfl_xor_f32<2>(a1);  a0 += t0; a1 += t1;
     t0 = shfl_xor_f32<1>(a0);  t1 = shfl_xor_f32<1>(a1);  a0 += t0; a1 += t1;
-}
-
-__device__ __forceinline__ float wave_max(float v) {
-    v = fmaxf(v, shfl_xor_f32<16>(v));
-    v = fmaxf(v, shfl_xor_f32<8>(v));
-    v = fmaxf(v, shfl_xor_f32<4>(v));
-    v = fmaxf(v, shfl_xor_f32<2>(v));
-    v = fmaxf(v, shfl_xor_f32<1>(v));
-    return v;
-}
-
-__device__ __forceinline__ float cta64_sum(float v, float* lds_w) {
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t wave = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    const float w = wave_sum(v);
-    __syncthreads();
-    if (lane == 0u) {
-        lds_w[wave] = w;
-    }
-    __syncthreads();
-    float tot = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < kMegaWaves; ++i) {
-        tot += lds_w[i];
-    }
-    return tot;
-}
-
-__device__ __forceinline__ uint32_t v_perm_u32(uint32_t src0, uint32_t src1, uint32_t sel) {
-#if defined(HIX2_RDNA)
-    return __builtin_amdgcn_perm(src0, src1, sel);
-#else
-    uint32_t out = 0u;
-    for (int b = 0; b < 4; ++b) {
-        const uint32_t idx = (sel >> (b * 8)) & 0xFFu;
-        uint32_t byte_val = 0u;
-        if (idx < 4u) {
-            byte_val = (src1 >> (idx * 8u)) & 0xFFu;
-        } else if (idx < 8u) {
-            byte_val = (src0 >> ((idx - 4u) * 8u)) & 0xFFu;
-        } else if (idx == 0x0Cu) {
-            byte_val = 0x00u;
-        } else if (idx >= 0x0Du) {
-            byte_val = 0xFFu;
-        }
-        out |= (byte_val << (b * 8));
-    }
-    return out;
-#endif
-}
-
-__device__ __forceinline__ float rademacher_sign(uint32_t col_idx) {
-    const uint32_t h = (kSeedCol ^ col_idx) * kHashMul;
-    return __builtin_bit_cast(float, 0x3F800000u | (h & 0x80000000u));
 }
 
 __device__ __forceinline__ void stage_x_v4(
@@ -679,43 +567,15 @@ __device__ __forceinline__ float dot2_w8a16_lds_r1_splitk(
     return wave_sum(acc);
 }
 
-template <int Mask>
-__device__ __forceinline__ void fwht_bfly_step(float (&a)[4], uint32_t lane) {
-    const bool hi = (lane & static_cast<uint32_t>(Mask)) != 0u;
-    const float p0 = shfl_xor_f32<Mask>(a[0]);
-    const float p1 = shfl_xor_f32<Mask>(a[1]);
-    const float p2 = shfl_xor_f32<Mask>(a[2]);
-    const float p3 = shfl_xor_f32<Mask>(a[3]);
-    a[0] = hi ? (p0 - a[0]) : (a[0] + p0);
-    a[1] = hi ? (p1 - a[1]) : (a[1] + p1);
-    a[2] = hi ? (p2 - a[2]) : (a[2] + p2);
-    a[3] = hi ? (p3 - a[3]) : (a[3] + p3);
-}
-
 __device__ __forceinline__ void fwht128_butterfly_store(
     float (&a)[4],
     uint16_t* __restrict__ y,
     uint32_t base_c,
     uint32_t lane) {
-    const float x0 = a[0] + a[1];
-    const float x1 = a[0] - a[1];
-    const float x2 = a[2] + a[3];
-    const float x3 = a[2] - a[3];
-    a[0] = x0 + x2;
-    a[1] = x1 + x3;
-    a[2] = x0 - x2;
-    a[3] = x1 - x3;
-
-    fwht_bfly_step<1>(a, lane);
-    fwht_bfly_step<2>(a, lane);
-    fwht_bfly_step<4>(a, lane);
-    fwht_bfly_step<8>(a, lane);
-    fwht_bfly_step<16>(a, lane);
-
-    const float inv_sqrt128 = 0.08838834764831845f;
+    fwht128_wave32_regs(a, lane);
     *reinterpret_cast<uint2*>(&y[base_c]) = make_uint2(
-        pack_h2_bits(a[0] * inv_sqrt128, a[1] * inv_sqrt128),
-        pack_h2_bits(a[2] * inv_sqrt128, a[3] * inv_sqrt128));
+        pack_h2_bits(a[0], a[1]),
+        pack_h2_bits(a[2], a[3]));
 }
 
 __device__ __forceinline__ void fwht128_wave(
@@ -1323,23 +1183,6 @@ __device__ __forceinline__ void compute_attn_res_cta0(
             }
         }
     }
-}
-
-__device__ __forceinline__ uint32_t decode_i3_pair(
-    uint32_t m2,
-    uint32_t s2,
-    uint32_t pos_lo,
-    uint32_t pos_hi,
-    uint32_t neg_lo,
-    uint32_t neg_hi) {
-    const uint32_t m0 = m2 & 3u;
-    const uint32_t m1 = (m2 >> 2) & 3u;
-    const uint32_t m_sel = m0 | ((m0 + 4u) << 8) | (m1 << 16) | ((m1 + 4u) << 24);
-    const uint32_t p = v_perm_u32(pos_hi, pos_lo, m_sel);
-    const uint32_t n = v_perm_u32(neg_hi, neg_lo, m_sel);
-    const uint32_t s_sel = 0x03020100u | ((s2 & 1u) * 0x0404u) |
-                           ((s2 & 2u) << 17) | ((s2 & 2u) << 25);
-    return v_perm_u32(n, p, s_sel);
 }
 
 __device__ __forceinline__ float dot4_i3_lds(

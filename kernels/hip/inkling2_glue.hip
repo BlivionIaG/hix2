@@ -1,110 +1,17 @@
 #include "hix2_abi.h"
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-#include <math.h>
-#include <stdint.h>
-
-#include "hix2_rdna.h"
+#include "hix2_common.h"
 
 static constexpr int kWave = 32;
 static constexpr int kGlueThreads = 256;
 static constexpr int kGlueWaves = kGlueThreads / kWave;
 static constexpr int kMaxBlocks = 64;
 
-using v2h = __fp16 __attribute__((ext_vector_type(2)));
-
-__device__ __forceinline__ v2h as_v2h(uint32_t x) {
-    return __builtin_bit_cast(v2h, x);
-}
-
-__device__ __forceinline__ uint16_t f2h_bits(float v) {
-    return __builtin_bit_cast(uint16_t, __float2half_rn(v));
-}
-
-__device__ __forceinline__ float h_bits2f(uint16_t b) {
-    return __half2float(__builtin_bit_cast(__half, b));
-}
-
-__device__ __forceinline__ uint32_t pack_h2_bits(float lo, float hi) {
-    return static_cast<uint32_t>(f2h_bits(lo)) | (static_cast<uint32_t>(f2h_bits(hi)) << 16);
-}
-
-__device__ __forceinline__ float wave_sum(float v) {
-    #pragma unroll
-    for (int o = kWave / 2; o > 0; o >>= 1) {
-        v += __shfl_xor(v, o, kWave);
-    }
-    return v;
-}
-
-__device__ __forceinline__ float block_sum_256(float v, float* lds_red) {
-    v = wave_sum(v);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int lane = tid & (kWave - 1);
-    const int wave = tid >> 5;
-    __syncthreads();
-    if (lane == 0) {
-        lds_red[wave] = v;
-    }
-    __syncthreads();
-    float acc = 0.0f;
-    #pragma unroll
-    for (int w = 0; w < kGlueWaves; ++w) {
-        acc += lds_red[w];
-    }
-    return acc;
-}
-
-extern "C" __global__ __launch_bounds__(kGlueThreads)
-void hix2_rms_norm_f32_to_f16(
-    const float* __restrict__ x0,
-    const float* __restrict__ x1,
-    const float* __restrict__ weight,
-    uint16_t* __restrict__ out_f16,
-    float* __restrict__ out_f32,
-    uint32_t m_tokens,
-    uint32_t hidden_size,
-    float eps,
-    uint32_t pad) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
-    (void)pad;
-    __shared__ float lds_red[kGlueWaves];
-    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
-    if (t >= m_tokens) {
-        return;
-    }
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint64_t off = static_cast<uint64_t>(t) * hidden_size;
-
-    float sq = 0.0f;
-    for (uint32_t h = tid; h < hidden_size; h += kGlueThreads) {
-        float v = x0[off + h];
-        if (x1 != nullptr) {
-            v += x1[off + h];
-        }
-        sq += v * v;
-    }
-    const float mean_sq = block_sum_256(sq, lds_red) / static_cast<float>(hidden_size);
-    const float inv_rms = rsqrtf(mean_sq + eps);
-
-    for (uint32_t h = tid; h < hidden_size; h += kGlueThreads) {
-        float v = x0[off + h];
-        if (x1 != nullptr) {
-            v += x1[off + h];
-        }
-        float y = v * inv_rms;
-        if (weight != nullptr) {
-            y *= weight[h];
-        }
-        if (out_f32 != nullptr) {
-            out_f32[off + h] = y;
-        }
-        if (out_f16 != nullptr) {
-            out_f16[off + h] = f2h_bits(y);
-        }
-    }
-#endif
-}
+#define as_v2h hix2_as_v2h
+#define f2h_bits hix2_f2h_bits
+#define h_bits2f hix2_h_bits2f
+#define pack_h2_bits hix2_pack_h2_bits
+#define wave_sum hix2_wave_sum_f32
+#define block_sum_256 hix2_block_sum_256_f32
 
 extern "C" __global__ __launch_bounds__(kGlueThreads)
 void hix2_attn_res_f32(

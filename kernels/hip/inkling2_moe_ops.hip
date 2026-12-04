@@ -1,31 +1,14 @@
 #include "hix2_abi.h"
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-#include <math.h>
-#include <stdint.h>
-
-#include "hix2_rdna.h"
+#include "hix2_common.h"
 
 static constexpr int kWave = 32;
 static constexpr int kRouterThreads = 128;
 static constexpr int kRouterWaves = kRouterThreads / kWave;
 static constexpr int kSwiGluThreads = 256;
 
-__device__ __forceinline__ uint16_t f2h_bits(float v) {
-    return __builtin_bit_cast(uint16_t, __float2half_rn(v));
-}
-
-__device__ __forceinline__ float h_bits2f(uint16_t b) {
-    return __half2float(__builtin_bit_cast(__half, b));
-}
-
-__device__ __forceinline__ float wave_sum(float v) {
-    #pragma unroll
-    for (int o = kWave / 2; o > 0; o >>= 1) {
-        v += __shfl_xor(v, o, kWave);
-    }
-    return v;
-}
+#define f2h_bits hix2_f2h_bits
+#define h_bits2f hix2_h_bits2f
+#define wave_sum hix2_wave_sum_f32
 
 extern "C" __global__ __launch_bounds__(kRouterThreads)
 void hix2_moe_router_topk8_f32(
@@ -124,33 +107,5 @@ void hix2_softcapped_swiglu_f16(
     const float u = h_bits2f(gate_up[row * (2u * inter_size) + inter_size + col]);
     const float y = (tanhf(g / gate_cap) * gate_cap) * (1.0f / (1.0f + expf(-g))) * (tanhf(u / up_cap) * up_cap);
     out[idx] = f2h_bits(y);
-#endif
-}
-
-extern "C" __global__ __launch_bounds__(kSwiGluThreads)
-void hix2_moe_weighted_accum_f32(
-    const uint16_t* __restrict__ expert_outs,
-    const float* __restrict__ topk_weights,
-    float* __restrict__ out_f32,
-    uint32_t m_tokens,
-    uint32_t hidden_size,
-    uint32_t top_k,
-    uint32_t pad) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
-    (void)pad;
-    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * kSwiGluThreads + static_cast<uint64_t>(threadIdx.x);
-    const uint64_t total = static_cast<uint64_t>(m_tokens) * hidden_size;
-    if (idx >= total) {
-        return;
-    }
-    const uint64_t t = idx / hidden_size;
-    const uint64_t h = idx - t * hidden_size;
-    float acc = 0.0f;
-    for (uint32_t k = 0u; k < top_k; ++k) {
-        const float w = topk_weights[t * top_k + k];
-        const float v = h_bits2f(expert_outs[(t * top_k + k) * hidden_size + h]);
-        acc += w * v;
-    }
-    out_f32[idx] = acc;
 #endif
 }

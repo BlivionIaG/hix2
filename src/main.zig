@@ -1,6 +1,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const abi = @import("abi");
+const util_mod = @import("util");
 const hal = @import("hal/hal.zig");
 const kfd_aql = @import("hal/kfd_aql.zig");
 const hip_thin = @import("hal/hip_thin.zig");
@@ -73,11 +74,7 @@ fn fwht128CpuF64(x_f16: []const u16, y_f16: []u16, num_tiles: u32, col_off: u32,
     }
 }
 
-fn nowNs() i128 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
-}
+const nowNs = util_mod.common.nowNs;
 
 fn checkNoRocmLoaded(io: std.Io, allocator: std.mem.Allocator) !bool {
     const maps = std.Io.Dir.cwd().readFileAlloc(io, "/proc/self/maps", allocator, .limited(4 * 1024 * 1024)) catch return true;
@@ -248,44 +245,8 @@ fn uploadSlice(device: hal.DeviceHAL, kind: hal.MemKind, bytes: []const u8) !hal
     return buf;
 }
 
-const FwhtScaleKernelArgs = extern struct {
-    x_va: u64,
-    inv_col_scale_va: u64,
-    y_va: u64,
-    m_tokens: u32,
-    k_local: u32,
-    k_pad: u32,
-    act_offset: u32,
-    col_off: u32,
-    seed: u32,
-};
-
-const Hi2GemvKernelArgs = extern struct {
-    x_rot_va: u64,
-    w_i3_va: u64,
-    w_i4_va: u64,
-    w_i2_va: u64,
-    row_scale_va: u64,
-    row_id_va: u64,
-    cb2_va: u64,
-    cb4_va: u64,
-    out_va: u64,
-    cb3_0: u32,
-    cb3_1: u32,
-    cb3_2: u32,
-    cb3_3: u32,
-    m_tokens: u32,
-    r_total: u32,
-    c3: u32,
-    c4: u32,
-    c2: u32,
-    k_pad: u32,
-};
-
-comptime {
-    if (@sizeOf(FwhtScaleKernelArgs) != @sizeOf(abi.Hix2FwhtScaleArgs)) @compileError("FwhtScaleKernelArgs mismatch");
-    if (@sizeOf(Hi2GemvKernelArgs) != @sizeOf(abi.Hix2GemvArgs)) @compileError("Hi2GemvKernelArgs mismatch");
-}
+const FwhtScaleKernelArgs = abi.Hix2FwhtScaleArgs;
+const Hi2GemvKernelArgs = abi.Hix2GemvArgs;
 
 fn runHi2GemvCase(
     allocator: std.mem.Allocator,
@@ -371,10 +332,7 @@ fn runHi2GemvCase(
         .cb2_va = cb2_dev.va,
         .cb4_va = cb4_dev.va,
         .out_va = out_dev.va,
-        .cb3_0 = rep.cb3_pack[0],
-        .cb3_1 = rep.cb3_pack[1],
-        .cb3_2 = rep.cb3_pack[2],
-        .cb3_3 = rep.cb3_pack[3],
+        .cb3_pack = rep.cb3_pack,
         .m_tokens = m_tokens,
         .r_total = r_total,
         .c3 = rep.c3,
@@ -1201,7 +1159,7 @@ pub fn main(init: std.process.Init) !void {
         const fwht_k = try device.getKernel(fwht_mod, "hix2_fwht128_f16");
         const fwht_scale_k = try device.getKernel(fwht_mod, "hix2_fwht128_scale_f16");
 
-        const gemv_path = try std.fmt.bufPrint(&path_buf, "{s}/hi2_gemv_rdna2.hsaco", .{hsaco_dir});
+        const gemv_path = try std.fmt.bufPrint(&path_buf, "{s}/hi2_gemv.hsaco", .{hsaco_dir});
         const gemv_elf = try std.Io.Dir.cwd().readFileAlloc(io, gemv_path, allocator, .limited(8 * 1024 * 1024));
         defer allocator.free(gemv_elf);
         const gemv_mod = try device.loadHsaco(0, gemv_elf);
@@ -1323,6 +1281,11 @@ pub fn main(init: std.process.Init) !void {
     // Tests 5 & 6: Phase 1B & Phase 2 Inkling-2-Mini 48-Visit Decode Megakernel
     // -----------------------------------------------------------------------
     if (need_p1b_or_later) {
+        const common_path = try std.fmt.bufPrint(&path_buf, "{s}/common_ops.hsaco", .{hsaco_dir});
+        const common_elf = try std.Io.Dir.cwd().readFileAlloc(io, common_path, allocator, .limited(8 * 1024 * 1024));
+        defer allocator.free(common_elf);
+        const common_mod = try device.loadHsaco(0, common_elf);
+
         const glue_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_glue.hsaco", .{hsaco_dir});
         const glue_elf = try std.Io.Dir.cwd().readFileAlloc(io, glue_path, allocator, .limited(8 * 1024 * 1024));
         defer allocator.free(glue_elf);
@@ -1341,17 +1304,17 @@ pub fn main(init: std.process.Init) !void {
         const p1b_k = layer0.Phase1BKernels{
             .fwht_scale = fwht_scale_k_opt.?,
             .hi2_gemv = gemv_k_opt.?,
-            .rms_norm = try device.getKernel(glue_mod, "hix2_rms_norm_f32_to_f16"),
+            .rms_norm = try device.getKernel(common_mod, "hix2_rms_norm_f32_to_f16"),
             .attn_res = try device.getKernel(glue_mod, "hix2_attn_res_f32"),
             .msg_gate_down = try device.getKernel(glue_mod, "hix2_msg_gate_down_f32"),
             .msg_gate_mix = try device.getKernel(glue_mod, "hix2_msg_gate_mix_f32"),
             .sconv = try device.getKernel(glue_mod, "hix2_sconv_f32"),
-            .dense_gemv = try device.getKernel(attn_mod, "hix2_dense_gemv_f16"),
+            .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
             .kv_prep = try device.getKernel(attn_mod, "hix2_kv_prep_f16"),
             .rel_attn = try device.getKernel(attn_mod, "hix2_rel_attn_decode_f16"),
             .router = try device.getKernel(moe_mod, "hix2_moe_router_topk8_f32"),
             .swiglu = try device.getKernel(moe_mod, "hix2_softcapped_swiglu_f16"),
-            .moe_accum = try device.getKernel(moe_mod, "hix2_moe_weighted_accum_f32"),
+            .moe_accum = try device.getKernel(common_mod, "hix2_moe_weighted_accum_f32"),
         };
 
         if (run_test_layer0) {
@@ -1366,7 +1329,7 @@ pub fn main(init: std.process.Init) !void {
             defer allocator.free(pa_elf);
             const pa_mod = try device.loadHsaco(0, pa_elf);
 
-            const mega_path = try std.fmt.bufPrint(&path_buf, "{s}/decode_megakernel.hsaco", .{hsaco_dir});
+            const mega_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_megakernel.hsaco", .{hsaco_dir});
             const mega_elf = try std.Io.Dir.cwd().readFileAlloc(io, mega_path, allocator, .limited(16 * 1024 * 1024));
             defer allocator.free(mega_elf);
             const mega_mod = try device.loadHsaco(0, mega_elf);
@@ -1703,6 +1666,11 @@ pub fn main(init: std.process.Init) !void {
         }
 
         if (run_concurrency or run_bench_decode_l3) {
+            const common_c_path = try std.fmt.bufPrint(&path_buf, "{s}/common_ops.hsaco", .{hsaco_dir});
+            const common_c_elf = try std.Io.Dir.cwd().readFileAlloc(io, common_c_path, allocator, .limited(8 * 1024 * 1024));
+            defer allocator.free(common_c_elf);
+            const common_c_mod = try device.loadHsaco(0, common_c_elf);
+
             const bat_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_batched_decode.hsaco", .{hsaco_dir});
             const bat_elf = try std.Io.Dir.cwd().readFileAlloc(io, bat_path, allocator, .limited(8 * 1024 * 1024));
             defer allocator.free(bat_elf);
@@ -1713,18 +1681,18 @@ pub fn main(init: std.process.Init) !void {
             defer allocator.free(pglue_c_elf);
             const pglue_c_mod = try device.loadHsaco(0, pglue_c_elf);
 
-            const pa8_c_path = try std.fmt.bufPrint(&path_buf, "{s}/hi2_prefill_a8_rdna2.hsaco", .{hsaco_dir});
+            const pa8_c_path = try std.fmt.bufPrint(&path_buf, "{s}/hi2_prefill_a8.hsaco", .{hsaco_dir});
             const pa8_c_elf = try std.Io.Dir.cwd().readFileAlloc(io, pa8_c_path, allocator, .limited(16 * 1024 * 1024));
             defer allocator.free(pa8_c_elf);
             const pa8_c_mod = try device.loadHsaco(0, pa8_c_elf);
 
-            const mega_c_path = try std.fmt.bufPrint(&path_buf, "{s}/decode_megakernel.hsaco", .{hsaco_dir});
+            const mega_c_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_megakernel.hsaco", .{hsaco_dir});
             const mega_c_elf = try std.Io.Dir.cwd().readFileAlloc(io, mega_c_path, allocator, .limited(16 * 1024 * 1024));
             defer allocator.free(mega_c_elf);
             const mega_c_mod = try device.loadHsaco(0, mega_c_elf);
 
             const bk = batched_decode.BatchedDecodeKernels{
-                .dense_multi = try device.getKernel(bat_mod, "hix2_batched_dense_multi"),
+                .dense_multi = try device.getKernel(common_c_mod, "hix2_batched_dense_multi"),
                 .kv_prep_paged = try device.getKernel(bat_mod, "hix2_batched_kv_prep_paged"),
                 .rel_attn_split = try device.getKernel(bat_mod, "hix2_batched_rel_attn_split"),
                 .rel_attn_reduce = try device.getKernel(bat_mod, "hix2_batched_rel_attn_reduce"),
@@ -1737,13 +1705,13 @@ pub fn main(init: std.process.Init) !void {
                 .moe_fwht_scale = try device.getKernel(bat_mod, "hix2_batched_moe_fwht_scale"),
                 .hi2_moe = try device.getKernel(bat_mod, "hix2_batched_hi2_moe"),
                 .moe_accum_sconv_res = try device.getKernel(bat_mod, "hix2_batched_moe_accum_sconv_res"),
-                .softcap_argmax = try device.getKernel(bat_mod, "hix2_batched_softcap_argmax"),
+                .softcap_argmax = try device.getKernel(common_c_mod, "hix2_batched_softcap_argmax"),
                 .embed_norm = try device.getKernel(pglue_c_mod, "hix2_embed_norm_prefill"),
                 .attn_res = try device.getKernel(pglue_c_mod, "hix2_attn_res_prefill"),
                 .msg_gate_prep = try device.getKernel(pglue_c_mod, "hix2_msg_gate_prep_prefill"),
                 .msg_gate_mix_norm = try device.getKernel(pglue_c_mod, "hix2_msg_gate_mix_norm_prefill"),
                 .final_norm_tap = try device.getKernel(pglue_c_mod, "hix2_final_norm_tap_prefill"),
-                .copy_f32 = try device.getKernel(pglue_c_mod, "hix2_copy_f32"),
+                .copy_f32 = try device.getKernel(common_c_mod, "hix2_copy_f32"),
                 .moe_router_topk8_prefill = try device.getKernel(pa8_c_mod, "hix2_moe_router_topk8_prefill"),
                 .decode_megakernel = try device.getKernel(mega_c_mod, "hix2_decode_megakernel"),
             };
@@ -2235,30 +2203,8 @@ fn runRealInkling2Suite(
     try out.flush();
 }
 
-fn cosineSimF32(a: []const f32, b: []const f32) f64 {
-    var dot: f64 = 0.0;
-    var na: f64 = 0.0;
-    var nb: f64 = 0.0;
-    for (a, b) |x, y| {
-        const fx: f64 = @floatCast(x);
-        const fy: f64 = @floatCast(y);
-        dot += fx * fy;
-        na += fx * fx;
-        nb += fy * fy;
-    }
-    if (na <= 0.0 or nb <= 0.0) return 0.0;
-    return dot / (@sqrt(na) * @sqrt(nb));
-}
-
-fn rankInLogits(logits: []const f32, tok: u32) usize {
-    if (tok >= logits.len) return logits.len + 1;
-    const tv = logits[tok];
-    var rank: usize = 1;
-    for (logits) |v| {
-        if (v > tv) rank += 1;
-    }
-    return rank;
-}
+const cosineSimF32 = util_mod.common.cosineSimilarityF32;
+const rankInLogits = util_mod.common.rankInLogits;
 
 fn runTpSuite(
     allocator: std.mem.Allocator,

@@ -1,10 +1,5 @@
 #include "hix2_abi.h"
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-#include <math.h>
-#include <stdint.h>
-
-#include "hix2_rdna.h"
+#include "hix2_fwht.h"
 
 static constexpr int kWave = 32;
 static constexpr int kPrefillA8BM = 32;
@@ -12,119 +7,19 @@ static constexpr int kPrefillA8BN = 512;
 static constexpr int kPrefillA8BK = 128;
 static constexpr int kPrefillA8NT = 128;
 
-using v2h = __fp16 __attribute__((ext_vector_type(2)));
-
-__device__ __forceinline__ v2h as_v2h(uint32_t x) {
-    return __builtin_bit_cast(v2h, x);
-}
-
-__device__ __forceinline__ uint16_t f2h_bits(float v) {
-    return __builtin_bit_cast(uint16_t, __float2half_rn(v));
-}
-
-__device__ __forceinline__ float h_bits2f(uint16_t b) {
-    return __half2float(__builtin_bit_cast(__half, b));
-}
-
-__device__ __forceinline__ float round_f16_f(float v) {
-    return h_bits2f(f2h_bits(v));
-}
-
-template <int Mask>
-__device__ __forceinline__ float shfl_xor_f32(float v) {
-#if defined(HIX2_RDNA)
-    return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), (Mask << 10) | 0x1F));
-#else
-    return __shfl_xor(v, Mask, kWave);
-#endif
-}
-
-template <int Mask>
-__device__ __forceinline__ uint32_t shfl_xor_u32(uint32_t v) {
-#if defined(HIX2_RDNA)
-    return static_cast<uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(v), (Mask << 10) | 0x1F));
-#else
-    return static_cast<uint32_t>(__shfl_xor(static_cast<int>(v), Mask, kWave));
-#endif
-}
-
-__device__ __forceinline__ float wave_sum(float v) {
-    v += shfl_xor_f32<16>(v);
-    v += shfl_xor_f32<8>(v);
-    v += shfl_xor_f32<4>(v);
-    v += shfl_xor_f32<2>(v);
-    v += shfl_xor_f32<1>(v);
-    return v;
-}
-
-__device__ __forceinline__ float wave_max(float v) {
-    v = fmaxf(v, shfl_xor_f32<16>(v));
-    v = fmaxf(v, shfl_xor_f32<8>(v));
-    v = fmaxf(v, shfl_xor_f32<4>(v));
-    v = fmaxf(v, shfl_xor_f32<2>(v));
-    v = fmaxf(v, shfl_xor_f32<1>(v));
-    return v;
-}
-
-__device__ __forceinline__ uint32_t v_perm_u32(uint32_t src0, uint32_t src1, uint32_t sel) {
-#if defined(HIX2_RDNA)
-    return __builtin_amdgcn_perm(src0, src1, sel);
-#else
-    uint32_t out = 0u;
-    for (int b = 0; b < 4; ++b) {
-        const uint32_t idx = (sel >> (b * 8)) & 0xFFu;
-        uint32_t byte_val = 0u;
-        if (idx < 4u) {
-            byte_val = (src1 >> (idx * 8u)) & 0xFFu;
-        } else if (idx < 8u) {
-            byte_val = (src0 >> ((idx - 4u) * 8u)) & 0xFFu;
-        } else if (idx == 0x0Cu) {
-            byte_val = 0x00u;
-        } else if (idx >= 0x0Du) {
-            byte_val = 0xFFu;
-        }
-        out |= (byte_val << (b * 8));
-    }
-    return out;
-#endif
-}
+#define as_v2h hix2_as_v2h
+#define f2h_bits hix2_f2h_bits
+#define h_bits2f hix2_h_bits2f
+#define round_f16_f hix2_round_f16_f
+#define shfl_xor_f32 hix2_shfl_xor_f32
+#define shfl_xor_u32 hix2_shfl_xor_u32
+#define wave_sum hix2_wave_sum_f32
+#define wave_max hix2_wave_max_f32
+#define v_perm_u32 hix2_v_perm_u32
+#define fwht128_wave32_regs hix2_fwht128_wave32_regs
 
 __device__ __forceinline__ float rademacher_sign(uint32_t col_idx) {
-    const uint32_t h = (HIX2_SEED_COL ^ col_idx) * HIX2_HASH_MUL;
-    return __builtin_bit_cast(float, 0x3F800000u | (h & 0x80000000u));
-}
-
-template <int Mask>
-__device__ __forceinline__ void fwht_bfly_step(float (&a)[4], uint32_t lane) {
-    const bool hi = (lane & static_cast<uint32_t>(Mask)) != 0u;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float peer = shfl_xor_f32<Mask>(a[i]);
-        a[i] = hi ? (peer - a[i]) : (a[i] + peer);
-    }
-}
-
-__device__ __forceinline__ void fwht128_wave32_regs(float (&a)[4], uint32_t lane) {
-    const float x0 = a[0] + a[1];
-    const float x1 = a[0] - a[1];
-    const float x2 = a[2] + a[3];
-    const float x3 = a[2] - a[3];
-    a[0] = x0 + x2;
-    a[1] = x1 + x3;
-    a[2] = x0 - x2;
-    a[3] = x1 - x3;
-
-    fwht_bfly_step<1>(a, lane);
-    fwht_bfly_step<2>(a, lane);
-    fwht_bfly_step<4>(a, lane);
-    fwht_bfly_step<8>(a, lane);
-    fwht_bfly_step<16>(a, lane);
-
-    const float inv_sqrt128 = 0.08838834764831845f;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        a[i] *= inv_sqrt128;
-    }
+    return hix2_rademacher_sign(HIX2_SEED_COL, col_idx);
 }
 
 __device__ __forceinline__ uint32_t pack_i8x4_from_f(float v0, float v1, float v2, float v3, float inv) {

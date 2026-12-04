@@ -1,53 +1,14 @@
 #include "hix2_abi.h"
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-#include <stdint.h>
-
-#include "hix2_rdna.h"
+#include "hix2_fwht.h"
 
 static constexpr int kWave = 32;
 static constexpr int kXformWaves = 2;
 static constexpr int kXformThreads = kXformWaves * kWave;
 
-__device__ __forceinline__ uint32_t pw_sbit(uint32_t seed, uint32_t idx) {
-    return ((seed ^ idx) * HIX2_HASH_MUL) & 0x80000000u;
-}
-
-__device__ __forceinline__ float xor_sign(float v, uint32_t sbit) {
-    return __uint_as_float(__float_as_uint(v) ^ sbit);
-}
-
-__device__ __forceinline__ float half_bits_to_float(uint16_t bits) {
-    return __half2float(__builtin_bit_cast(__half, bits));
-}
-
-__device__ __forceinline__ void fwht128_wave32(
-    float v0, float v1, float v2, float v3, int lane,
-    float& r0, float& r1, float& r2, float& r3) {
-    const float a0 = v0 + v1;
-    const float a1 = v0 - v1;
-    const float a2 = v2 + v3;
-    const float a3 = v2 - v3;
-    float b0 = a0 + a2;
-    float b1 = a1 + a3;
-    float b2 = a0 - a2;
-    float b3 = a1 - a3;
-
-    #pragma unroll
-    for (int bit = 1; bit < kWave; bit <<= 1) {
-        const float sgn = (lane & bit) ? -1.0f : 1.0f;
-        b0 = sgn * b0 + __shfl_xor(b0, bit, kWave);
-        b1 = sgn * b1 + __shfl_xor(b1, bit, kWave);
-        b2 = sgn * b2 + __shfl_xor(b2, bit, kWave);
-        b3 = sgn * b3 + __shfl_xor(b3, bit, kWave);
-    }
-
-    constexpr float inv_sqrt128 = 0.08838834764831844f;
-    r0 = b0 * inv_sqrt128;
-    r1 = b1 * inv_sqrt128;
-    r2 = b2 * inv_sqrt128;
-    r3 = b3 * inv_sqrt128;
-}
+#define pw_sbit hix2_pw_sbit
+#define xor_sign hix2_xor_sign
+#define half_bits_to_float hix2_h_bits2f
+#define fwht128_wave32 hix2_fwht128_wave32
 
 extern "C" __global__ __launch_bounds__(kXformThreads)
 void hix2_fwht128_f16(

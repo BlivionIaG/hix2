@@ -1,5 +1,8 @@
 const std = @import("std");
 const linux = std.os.linux;
+const util = @import("util");
+
+const writeAllFd = util.common.writeAllFd;
 
 pub const DEFAULT_HF_ENDPOINT = "https://huggingface.co";
 pub const DEFAULT_REVISION = "main";
@@ -332,16 +335,6 @@ pub fn writeCachedRevisionSha(
 
     const rrc = linux.rename(tmp_z.ptr, ref_z.ptr);
     if (linux.errno(rrc) != .SUCCESS) return error.RenameFailed;
-}
-
-fn writeAllFd(fd: linux.fd_t, data: []const u8) !void {
-    var off: usize = 0;
-    while (off < data.len) {
-        const w = linux.write(fd, data[off..].ptr, data.len - off);
-        if (linux.errno(w) != .SUCCESS) return error.WriteFailed;
-        if (w == 0) return error.WriteFailed;
-        off += w;
-    }
 }
 
 pub fn parseRepoMetaJson(allocator: std.mem.Allocator, repo_id: []const u8, body: []const u8) !RepoMeta {

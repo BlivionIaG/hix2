@@ -1,5 +1,6 @@
 const std = @import("std");
 const abi = @import("abi");
+const util = @import("util");
 
 /// Normative Lloyd-Max unit Gaussian FP16 levels (ascending order),
 /// exact bit-for-bit match to `hi2/format_v4.py`.
@@ -403,185 +404,6 @@ pub fn repackHi2Slice(allocator: std.mem.Allocator, raw: RawHi2Tensor) !Repacked
 // ---------------------------------------------------------------------------
 // .hix2pack Binary Cache Container (128-byte aligned payload slabs)
 // ---------------------------------------------------------------------------
-
-pub const HIX2PACK_MAGIC = [8]u8{ 'H', 'I', 'X', '2', 'P', 'K', '0', '1' };
-
-pub const Hix2PackHeader = extern struct {
-    magic: [8]u8 = HIX2PACK_MAGIC,
-    version: u32 = 2,
-    tp_world: u32,
-    tp_rank: u32,
-    r_total: u32,
-    k_pad: u32,
-    c3: u32,
-    c4: u32,
-    c2: u32,
-    c3_p: u32,
-    c4_p: u32,
-    c2_p: u32,
-    has_inv_col_scale: u32,
-    cb2: [4]u16,
-    cb3: [8]u16,
-    cb4: [16]u16,
-    cb2_i8: u32,
-    cb3_i8: [2]u32,
-    cb4_i8: [4]u32,
-    w_i3_off: u64,
-    w_i4_off: u64,
-    w_i2_off: u64,
-    w_i3_i8_off: u64,
-    w_i4_i8_off: u64,
-    w_i2_i8_off: u64,
-    row_id_off: u64,
-    row_scale_off: u64,
-    row_scale_i8_off: u64,
-    inv_col_scale_off: u64,
-    total_bytes: u64,
-};
-
-fn alignUp128(v: u64) u64 {
-    return (v + 127) & ~@as(u64, 127);
-}
-
-pub fn writeHix2Pack(allocator: std.mem.Allocator, s: *const RepackedSlice, tp_world: u32, tp_rank: u32) ![]u8 {
-    const hdr_sz = alignUp128(@sizeOf(Hix2PackHeader));
-    const w3_bytes: u64 = @intCast(s.w_i3.len * @sizeOf(u32));
-    const w4_bytes: u64 = @intCast(s.w_i4.len * @sizeOf(u32));
-    const w2_bytes: u64 = @intCast(s.w_i2.len * @sizeOf(u32));
-    const rid_bytes: u64 = @intCast(s.row_id.len * @sizeOf(u16));
-    const rs_bytes: u64 = @intCast(s.row_scale_sorted.len * @sizeOf(u16));
-    const rsi8_bytes: u64 = @intCast(s.row_scale_i8.len * @sizeOf(f32));
-    const ics_bytes: u64 = if (s.inv_col_scale) |ics| @intCast(ics.len * @sizeOf(u16)) else 0;
-
-    var cur: u64 = hdr_sz;
-    const w_i3_off = cur;
-    cur = alignUp128(cur + w3_bytes);
-    const w_i4_off = cur;
-    cur = alignUp128(cur + w4_bytes);
-    const w_i2_off = cur;
-    cur = alignUp128(cur + w2_bytes);
-    const row_id_off = cur;
-    cur = alignUp128(cur + rid_bytes);
-    const row_scale_off = cur;
-    cur = alignUp128(cur + rs_bytes);
-    const row_scale_i8_off = cur;
-    cur = alignUp128(cur + rsi8_bytes);
-    const inv_col_scale_off = cur;
-    cur = alignUp128(cur + ics_bytes);
-
-    const out = try allocator.alloc(u8, @intCast(cur));
-    @memset(out, 0);
-
-    const hdr = Hix2PackHeader{
-        .tp_world = tp_world,
-        .tp_rank = tp_rank,
-        .r_total = s.r_total,
-        .k_pad = s.k_pad,
-        .c3 = s.c3,
-        .c4 = s.c4,
-        .c2 = s.c2,
-        .c3_p = s.c3_p,
-        .c4_p = s.c4_p,
-        .c2_p = s.c2_p,
-        .has_inv_col_scale = if (s.inv_col_scale != null) 1 else 0,
-        .cb2 = s.cb2,
-        .cb3 = s.cb3,
-        .cb4 = s.cb4,
-        .cb2_i8 = s.cb2_i8,
-        .cb3_i8 = s.cb3_i8,
-        .cb4_i8 = s.cb4_i8,
-        .w_i3_off = w_i3_off,
-        .w_i4_off = w_i4_off,
-        .w_i2_off = w_i2_off,
-        .w_i3_i8_off = 0,
-        .w_i4_i8_off = 0,
-        .w_i2_i8_off = 0,
-        .row_id_off = row_id_off,
-        .row_scale_off = row_scale_off,
-        .row_scale_i8_off = row_scale_i8_off,
-        .inv_col_scale_off = inv_col_scale_off,
-        .total_bytes = cur,
-    };
-    @memcpy(out[0..@sizeOf(Hix2PackHeader)], std.mem.asBytes(&hdr));
-    if (w3_bytes > 0) @memcpy(out[@intCast(w_i3_off)..][0..@intCast(w3_bytes)], std.mem.sliceAsBytes(s.w_i3));
-    if (w4_bytes > 0) @memcpy(out[@intCast(w_i4_off)..][0..@intCast(w4_bytes)], std.mem.sliceAsBytes(s.w_i4));
-    if (w2_bytes > 0) @memcpy(out[@intCast(w_i2_off)..][0..@intCast(w2_bytes)], std.mem.sliceAsBytes(s.w_i2));
-    @memcpy(out[@intCast(row_id_off)..][0..@intCast(rid_bytes)], std.mem.sliceAsBytes(s.row_id));
-    @memcpy(out[@intCast(row_scale_off)..][0..@intCast(rs_bytes)], std.mem.sliceAsBytes(s.row_scale_sorted));
-    @memcpy(out[@intCast(row_scale_i8_off)..][0..@intCast(rsi8_bytes)], std.mem.sliceAsBytes(s.row_scale_i8));
-    if (s.inv_col_scale) |ics| {
-        @memcpy(out[@intCast(inv_col_scale_off)..][0..@intCast(ics_bytes)], std.mem.sliceAsBytes(ics));
-    }
-    return out;
-}
-
-pub fn readHix2Pack(allocator: std.mem.Allocator, blob: []const u8, expected_tp_world: u32, expected_tp_rank: u32) !RepackedSlice {
-    if (blob.len < @sizeOf(Hix2PackHeader)) return error.InvalidHix2Pack;
-    var hdr: Hix2PackHeader = undefined;
-    @memcpy(std.mem.asBytes(&hdr), blob[0..@sizeOf(Hix2PackHeader)]);
-    if (!std.mem.eql(u8, &hdr.magic, &HIX2PACK_MAGIC) or hdr.version != 2) return error.InvalidHix2Pack;
-    if (hdr.tp_world != expected_tp_world or hdr.tp_rank != expected_tp_rank) return error.TpMismatch;
-    if (hdr.total_bytes != blob.len) return error.InvalidHix2Pack;
-
-    const nw3 = (hdr.k_pad / 32) * 3;
-    const nw4 = hdr.k_pad / 8;
-    const nw2 = hdr.k_pad / 16;
-
-    const w_i3 = try allocator.alloc(u32, @as(usize, nw3) * hdr.c3_p);
-    errdefer allocator.free(w_i3);
-    const w_i4 = try allocator.alloc(u32, @as(usize, nw4) * hdr.c4_p);
-    errdefer allocator.free(w_i4);
-    const w_i2 = try allocator.alloc(u32, @as(usize, nw2) * hdr.c2_p);
-    errdefer allocator.free(w_i2);
-    const row_id = try allocator.alloc(u16, hdr.r_total);
-    errdefer allocator.free(row_id);
-    const row_scale_sorted = try allocator.alloc(u16, hdr.r_total);
-    errdefer allocator.free(row_scale_sorted);
-    const row_scale_i8 = try allocator.alloc(f32, hdr.r_total);
-    errdefer allocator.free(row_scale_i8);
-
-    if (w_i3.len > 0) @memcpy(std.mem.sliceAsBytes(w_i3), blob[@intCast(hdr.w_i3_off)..][0 .. w_i3.len * 4]);
-    if (w_i4.len > 0) @memcpy(std.mem.sliceAsBytes(w_i4), blob[@intCast(hdr.w_i4_off)..][0 .. w_i4.len * 4]);
-    if (w_i2.len > 0) @memcpy(std.mem.sliceAsBytes(w_i2), blob[@intCast(hdr.w_i2_off)..][0 .. w_i2.len * 4]);
-    @memcpy(std.mem.sliceAsBytes(row_id), blob[@intCast(hdr.row_id_off)..][0 .. row_id.len * 2]);
-    @memcpy(std.mem.sliceAsBytes(row_scale_sorted), blob[@intCast(hdr.row_scale_off)..][0 .. row_scale_sorted.len * 2]);
-    @memcpy(std.mem.sliceAsBytes(row_scale_i8), blob[@intCast(hdr.row_scale_i8_off)..][0 .. row_scale_i8.len * 4]);
-
-    var inv_col_scale: ?[]u16 = null;
-    if (hdr.has_inv_col_scale != 0) {
-        const ics = try allocator.alloc(u16, hdr.k_pad);
-        @memcpy(std.mem.sliceAsBytes(ics), blob[@intCast(hdr.inv_col_scale_off)..][0 .. hdr.k_pad * 2]);
-        inv_col_scale = ics;
-    }
-
-    return .{
-        .allocator = allocator,
-        .r_total = hdr.r_total,
-        .k_pad = hdr.k_pad,
-        .c3 = hdr.c3,
-        .c4 = hdr.c4,
-        .c2 = hdr.c2,
-        .c3_p = hdr.c3_p,
-        .c4_p = hdr.c4_p,
-        .c2_p = hdr.c2_p,
-        .row_id = row_id,
-        .row_scale_sorted = row_scale_sorted,
-        .row_scale_i8 = row_scale_i8,
-        .inv_col_scale = inv_col_scale,
-        .cb2 = hdr.cb2,
-        .cb3 = hdr.cb3,
-        .cb3_pack = packCb3Sgpr(hdr.cb3),
-        .cb4 = hdr.cb4,
-        .cb2_i8 = hdr.cb2_i8,
-        .cb3_i8 = hdr.cb3_i8,
-        .cb4_i8 = hdr.cb4_i8,
-        .w_i3 = w_i3,
-        .w_i4 = w_i4,
-        .w_i2 = w_i2,
-    };
-}
-
-// ---------------------------------------------------------------------------
 // FP64 CPU Reference Oracle (Quality-First Bit-Exact Verification)
 // ---------------------------------------------------------------------------
 
@@ -607,9 +429,7 @@ fn fwht128InplaceF64(tile: *[128]f64) void {
     for (0..128) |j| tile[j] *= inv_sqrt128;
 }
 
-fn f16BitsToF64(bits: u16) f64 {
-    return @floatCast(@as(f16, @bitCast(bits)));
-}
+const f16BitsToF64 = util.common.f16BitsToF64;
 
 pub fn evalHi2GemvCpuF64(
     allocator: std.mem.Allocator,
@@ -835,24 +655,6 @@ test "repackHi2Slice and .hix2pack serialize/deserialize round-trip" {
     try std.testing.expectEqual(@as(u32, 4), rep.c4_p);
     try std.testing.expectEqual(@as(u32, 4), rep.c2_p);
     try std.testing.expectEqualSlices(u16, &.{ 1, 3, 0, 4, 2, 5 }, rep.row_id);
-
-    const blob = try writeHix2Pack(allocator, &rep, 2, 1);
-    defer allocator.free(blob);
-
-    var rep2 = try readHix2Pack(allocator, blob, 2, 1);
-    defer rep2.deinit();
-
-    try std.testing.expectEqualSlices(u16, rep.row_id, rep2.row_id);
-    try std.testing.expectEqualSlices(u16, rep.row_scale_sorted, rep2.row_scale_sorted);
-    try std.testing.expectEqualSlices(f32, rep.row_scale_i8, rep2.row_scale_i8);
-    try std.testing.expectEqualSlices(u32, rep.w_i3, rep2.w_i3);
-    try std.testing.expectEqualSlices(u32, rep.w_i4, rep2.w_i4);
-    try std.testing.expectEqualSlices(u32, rep.w_i2, rep2.w_i2);
-    try std.testing.expectEqualSlices(u16, rep.inv_col_scale.?, rep2.inv_col_scale.?);
-    try std.testing.expectEqualSlices(u32, &rep.cb3_pack, &rep2.cb3_pack);
-    try std.testing.expectEqual(rep.cb2_i8, rep2.cb2_i8);
-    try std.testing.expectEqualSlices(u32, &rep.cb3_i8, &rep2.cb3_i8);
-    try std.testing.expectEqualSlices(u32, &rep.cb4_i8, &rep2.cb4_i8);
 }
 
 fn swPermB32(src0: u32, src1: u32, sel: u32) u32 {

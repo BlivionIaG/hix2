@@ -1,6 +1,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const abi = @import("abi");
+const util = @import("util");
 const st = @import("safetensors.zig");
 const hi2 = @import("hi2_repack.zig");
 const model_config = @import("model_config.zig");
@@ -127,16 +128,7 @@ fn u8ToDtype(v: u8) !st.DType {
     };
 }
 
-fn writeAllFd(fd: linux.fd_t, buf: []const u8) !void {
-    var off: usize = 0;
-    while (off < buf.len) {
-        const rc = linux.write(fd, buf[off..].ptr, buf.len - off);
-        if (linux.errno(rc) != .SUCCESS) return error.WriteFailed;
-        const wrote: usize = rc;
-        if (wrote == 0) return error.WriteFailed;
-        off += wrote;
-    }
-}
+const writeAllFd = util.common.writeAllFd;
 
 fn preadExactFd(fd: linux.fd_t, dst: []u8, offset: u64) !void {
     var off: usize = 0;
@@ -984,37 +976,10 @@ pub fn canonicalizeInklingKey(ckpt_name: []const u8, out_buf: []u8) ![]const u8 
     return ckpt_name;
 }
 
-pub fn bf16BitsToF32(b: u16) f32 {
-    return @bitCast(@as(u32, b) << 16);
-}
-
-pub fn bf16BitsToF16Bits(b: u16) u16 {
-    const f: f32 = bf16BitsToF32(b);
-    const h: f16 = @floatCast(f);
-    return @bitCast(h);
-}
-
-pub fn bf16BytesToF16(allocator: std.mem.Allocator, src_bytes: []const u8) ![]u16 {
-    if ((src_bytes.len % 2) != 0) return error.LengthMismatch;
-    const n = src_bytes.len / 2;
-    const out = try allocator.alloc(u16, n);
-    for (0..n) |i| {
-        const b = std.mem.readInt(u16, src_bytes[i * 2 ..][0..2], .little);
-        out[i] = bf16BitsToF16Bits(b);
-    }
-    return out;
-}
-
-pub fn bf16BytesToF32(allocator: std.mem.Allocator, src_bytes: []const u8) ![]f32 {
-    if ((src_bytes.len % 2) != 0) return error.LengthMismatch;
-    const n = src_bytes.len / 2;
-    const out = try allocator.alloc(f32, n);
-    for (0..n) |i| {
-        const b = std.mem.readInt(u16, src_bytes[i * 2 ..][0..2], .little);
-        out[i] = bf16BitsToF32(b);
-    }
-    return out;
-}
+pub const bf16BitsToF32 = util.common.bf16BitsToF32;
+pub const bf16BitsToF16Bits = util.common.bf16BitsToF16Bits;
+pub const bf16BytesToF16 = util.common.bf16BytesToF16;
+pub const bf16BytesToF32 = util.common.bf16BytesToF32;
 
 /// Reads an HI2 v4.1 tensor group (`<prefix>.hi2v4_*`) from a SafetensorsDir and
 /// runs `hi2_repack.repackHi2Slice` for direct GPU consumption.
@@ -1246,6 +1211,70 @@ fn measureStackedHi2BlobBytes(
     return alignUpU64(cursor, 128);
 }
 
+fn appendBlobBytes(dst_blob: []u8, cur: *u64, bytes: []const u8) u64 {
+    if (bytes.len == 0) return 0;
+    const off = cur.*;
+    @memcpy(dst_blob[@intCast(off)..][0..bytes.len], bytes);
+    cur.* += alignUpU64(@intCast(bytes.len), 64);
+    return off;
+}
+
+fn writeRepackedRecordToBlob(blob: []u8, cursor: *u64, rep: *const hi2.RepackedSlice) Hi2BlobExpertRecord {
+    return .{
+        .w_i3_off = appendBlobBytes(blob, cursor, std.mem.sliceAsBytes(rep.w_i3)),
+        .w_i4_off = appendBlobBytes(blob, cursor, std.mem.sliceAsBytes(rep.w_i4)),
+        .w_i2_off = appendBlobBytes(blob, cursor, std.mem.sliceAsBytes(rep.w_i2)),
+        .row_scale_off = appendBlobBytes(blob, cursor, std.mem.sliceAsBytes(rep.row_scale_sorted)),
+        .row_id_off = appendBlobBytes(blob, cursor, std.mem.sliceAsBytes(rep.row_id)),
+        .inv_col_scale_off = if (rep.inv_col_scale) |ics| appendBlobBytes(blob, cursor, std.mem.sliceAsBytes(ics)) else 0,
+        .cb2_off = appendBlobBytes(blob, cursor, std.mem.sliceAsBytes(&rep.cb2)),
+        .cb4_off = appendBlobBytes(blob, cursor, std.mem.sliceAsBytes(&rep.cb4)),
+        .w_i3_i8_off = 0,
+        .w_i4_i8_off = 0,
+        .w_i2_i8_off = 0,
+        .row_scale_i8_off = appendBlobBytes(blob, cursor, std.mem.sliceAsBytes(rep.row_scale_i8)),
+        .cb3_pack = rep.cb3_pack,
+        .cb2_i8 = rep.cb2_i8,
+        .cb3_i8 = rep.cb3_i8,
+        .cb4_i8 = rep.cb4_i8,
+        .r_total = rep.r_total,
+        .c3 = rep.c3,
+        .c4 = rep.c4,
+        .c2 = rep.c2,
+        .k_pad = rep.k_pad,
+        .has_inv_col_scale = if (rep.inv_col_scale != null) 1 else 0,
+    };
+}
+
+pub fn buildSingleExpertHi2Blob(allocator: std.mem.Allocator, rep: *const hi2.RepackedSlice) ![]align(64) u8 {
+    const hdr_total: u64 = alignUpU64(@sizeOf(Hi2BlobHeader) + @sizeOf(Hi2BlobExpertRecord), 128);
+    const lens = [_]usize{
+        std.mem.sliceAsBytes(rep.w_i3).len,
+        std.mem.sliceAsBytes(rep.w_i4).len,
+        std.mem.sliceAsBytes(rep.w_i2).len,
+        std.mem.sliceAsBytes(rep.row_scale_sorted).len,
+        std.mem.sliceAsBytes(rep.row_id).len,
+        if (rep.inv_col_scale) |ics| std.mem.sliceAsBytes(ics).len else 0,
+        std.mem.sliceAsBytes(&rep.cb2).len,
+        std.mem.sliceAsBytes(&rep.cb4).len,
+        std.mem.sliceAsBytes(rep.row_scale_i8).len,
+    };
+    var tot: u64 = hdr_total;
+    for (lens) |ln| {
+        if (ln > 0) tot += alignUpU64(@intCast(ln), 64);
+    }
+    tot = alignUpU64(tot, 128);
+    const blob = try allocator.alignedAlloc(u8, .fromByteUnits(64), @intCast(tot));
+    errdefer allocator.free(blob);
+    @memset(blob, 0);
+    const hdr: *Hi2BlobHeader = @ptrCast(blob.ptr);
+    hdr.* = .{ .num_experts = 1 };
+    const rec: *Hi2BlobExpertRecord = @ptrCast(@alignCast(blob.ptr + @sizeOf(Hi2BlobHeader)));
+    var cursor: u64 = hdr_total;
+    rec.* = writeRepackedRecordToBlob(blob, &cursor, rep);
+    return blob;
+}
+
 fn buildStackedHi2Blob(
     allocator: std.mem.Allocator,
     dir: *SafetensorsDir,
@@ -1276,16 +1305,6 @@ fn buildStackedHi2Blob(
     hdr_ptr.* = .{ .magic = HI2_BLOB_MAGIC, .num_experts = @intCast(num_experts), .pad0 = 0 };
     const recs: [*]Hi2BlobExpertRecord = @ptrCast(@alignCast(blob.ptr + @sizeOf(Hi2BlobHeader)));
     var cursor: u64 = alignUpU64(@sizeOf(Hi2BlobHeader) + num_experts * @sizeOf(Hi2BlobExpertRecord), 128);
-
-    const appendAligned = struct {
-        fn put(dst_blob: []u8, cur: *u64, bytes: []const u8) u64 {
-            if (bytes.len == 0) return 0;
-            const off = cur.*;
-            @memcpy(dst_blob[@intCast(off)..][0..bytes.len], bytes);
-            cur.* += alignUpU64(@intCast(bytes.len), 64);
-            return off;
-        }
-    }.put;
 
     var tmp_codes = std.ArrayList(u32).empty;
     defer tmp_codes.deinit(allocator);
@@ -1365,30 +1384,7 @@ fn buildStackedHi2Blob(
         });
         defer rep.deinit();
 
-        recs[e] = .{
-            .w_i3_off = appendAligned(blob, &cursor, std.mem.sliceAsBytes(rep.w_i3)),
-            .w_i4_off = appendAligned(blob, &cursor, std.mem.sliceAsBytes(rep.w_i4)),
-            .w_i2_off = appendAligned(blob, &cursor, std.mem.sliceAsBytes(rep.w_i2)),
-            .row_scale_off = appendAligned(blob, &cursor, std.mem.sliceAsBytes(rep.row_scale_sorted)),
-            .row_id_off = appendAligned(blob, &cursor, std.mem.sliceAsBytes(rep.row_id)),
-            .inv_col_scale_off = if (rep.inv_col_scale) |ics| appendAligned(blob, &cursor, std.mem.sliceAsBytes(ics)) else 0,
-            .cb2_off = appendAligned(blob, &cursor, std.mem.sliceAsBytes(&rep.cb2)),
-            .cb4_off = appendAligned(blob, &cursor, std.mem.sliceAsBytes(&rep.cb4)),
-            .w_i3_i8_off = 0,
-            .w_i4_i8_off = 0,
-            .w_i2_i8_off = 0,
-            .row_scale_i8_off = appendAligned(blob, &cursor, std.mem.sliceAsBytes(rep.row_scale_i8)),
-            .cb3_pack = rep.cb3_pack,
-            .cb2_i8 = rep.cb2_i8,
-            .cb3_i8 = rep.cb3_i8,
-            .cb4_i8 = rep.cb4_i8,
-            .r_total = rep.r_total,
-            .c3 = rep.c3,
-            .c4 = rep.c4,
-            .c2 = rep.c2,
-            .k_pad = rep.k_pad,
-            .has_inv_col_scale = if (rep.inv_col_scale != null) 1 else 0,
-        };
+        recs[e] = writeRepackedRecordToBlob(blob, &cursor, &rep);
     }
     return blob;
 }

@@ -1,6 +1,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const abi = @import("abi");
+const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const vcn = @import("../hal/vcn.zig");
 const cfg = @import("../model/inkling2_config.zig").Inkling2Config;
@@ -1566,53 +1567,10 @@ pub const ContinuousBatchEngine = struct {
         }
     }
 
-    fn sampleFromLogits(self: *ContinuousBatchEngine, logits_in: []const f32, p: api.SamplingParams, already_softcapped: bool) !u32 {
-        const V = logits_in.len;
-        if (p.temperature <= 0.0) {
-            var best_idx: usize = 0;
-            var best_v: f32 = logits_in[0];
-            for (1..V) |i| {
-                if (logits_in[i] > best_v) {
-                    best_v = logits_in[i];
-                    best_idx = i;
-                }
-            }
-            return @intCast(best_idx);
-        }
-
-        const inv_t = 1.0 / p.temperature;
-        var max_s: f64 = -std.math.inf(f64);
-        for (0..V) |i| {
-            const raw: f64 = @floatCast(logits_in[i]);
-            const soft: f64 = if (already_softcapped) raw else (@as(f64, decode.SOFTCAP) * std.math.tanh(raw / @as(f64, decode.SOFTCAP)));
-            const s = soft * inv_t;
-            if (s > max_s) max_s = s;
-        }
-        const probs = try self.allocator.alloc(f64, V);
-        defer self.allocator.free(probs);
-        var sum_p: f64 = 0.0;
-        for (0..V) |i| {
-            const raw: f64 = @floatCast(logits_in[i]);
-            const soft: f64 = if (already_softcapped) raw else (@as(f64, decode.SOFTCAP) * std.math.tanh(raw / @as(f64, decode.SOFTCAP)));
-            const ep = @exp(soft * inv_t - max_s);
-            probs[i] = ep;
-            sum_p += ep;
-        }
-        // Deterministic xorshift64* PRNG seeded with req_seed if given
-        var x = if (p.seed != 0) p.seed ^ self.prng_state else self.prng_state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.prng_state = x *% 0x2545F4914F6CDD1D;
-        const u = @as(f64, @floatFromInt(self.prng_state >> 11)) / @as(f64, 1 << 53);
-
-        const target = u * sum_p;
-        var cdf: f64 = 0.0;
-        for (0..V) |i| {
-            cdf += probs[i];
-            if (cdf >= target) return @intCast(i);
-        }
-        return @intCast(V - 1);
+    fn sampleFromLogits(self: *ContinuousBatchEngine, logits_in: []const f32, p: api.SamplingParams, already_softcapped: bool) u32 {
+        const softcap: f32 = if (already_softcapped) 0.0 else decode.SOFTCAP;
+        const u: f64 = if (p.temperature <= 0.0) 0.0 else util.sampling.nextPrngU01(&self.prng_state, p.seed);
+        return util.sampling.sampleFromLogits(logits_in, p, softcap, u);
     }
 
     fn recordCompletedRequest(self: *ContinuousBatchEngine, slot_idx: usize, tok: u32) !void {
@@ -2162,19 +2120,14 @@ pub const ContinuousBatchEngine = struct {
                     var vis_p_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
                     const v_cnt = try self.preparePrefillVisChunk(psl, cur_m, &vis_positions, &vis_e_vas, &vis_p_vas);
 
-                    var dec_samp: [MAX_ACTIVE_SEQS_LIMIT]prefill.SamplingParams = undefined;
+                    var dec_samp: [MAX_ACTIVE_SEQS_LIMIT]api.SamplingParams = undefined;
                     var any_stoch_rag = (is_prompt_end and psl.sampling.temperature > 0.0);
                     for (0..n_dec) |di| {
                         const sp = self.slots[dec_slots[di]].sampling;
                         if (sp.temperature > 0.0) any_stoch_rag = true;
-                        dec_samp[di] = .{ .temperature = sp.temperature, .top_k = sp.top_k, .top_p = sp.top_p, .seed = sp.seed };
+                        dec_samp[di] = sp;
                     }
-                    const pref_samp = prefill.SamplingParams{
-                        .temperature = psl.sampling.temperature,
-                        .top_k = psl.sampling.top_k,
-                        .top_p = psl.sampling.top_p,
-                        .seed = psl.sampling.seed,
-                    };
+                    const pref_samp = psl.sampling;
                     const lm_m: usize = n_dec + @as(usize, if (is_prompt_end) 1 else 0);
                     const need_host_logits = any_stoch_rag and (h.w > 1 or self.p3_k.sample_logits == null);
                     const lm_lg_buf = if (need_host_logits) try self.allocator.alloc(f32, lm_m * @as(usize, self.m.vocab_size)) else null;
@@ -2223,7 +2176,7 @@ pub const ContinuousBatchEngine = struct {
                         var d_tok = dec_out[di];
                         if (lm_lg_buf) |lb| {
                             if (self.slots[si].sampling.temperature > 0.0) {
-                                d_tok = try self.sampleFromLogits(lb[di * V ..][0..V], self.slots[si].sampling, false);
+                                d_tok = self.sampleFromLogits(lb[di * V ..][0..V], self.slots[si].sampling, false);
                             }
                         }
                         if (self.slots[si].in_use) {
@@ -2234,7 +2187,7 @@ pub const ContinuousBatchEngine = struct {
                     }
 
                     if (is_prompt_end and lm_lg_buf != null and psl.sampling.temperature > 0.0) {
-                        first_tok = try self.sampleFromLogits(lm_lg_buf.?[n_dec * V ..][0..V], psl.sampling, false);
+                        first_tok = self.sampleFromLogits(lm_lg_buf.?[n_dec * V ..][0..V], psl.sampling, false);
                     }
                     psl.prefill_cursor += cur_m;
                     psl.seq_pos = @intCast(psl.prefill_cursor);
@@ -2324,7 +2277,7 @@ pub const ContinuousBatchEngine = struct {
                         const raw_l = @as([*]const f32, @ptrCast(@alignCast(mr.out_logits_host_buf.host_ptr.?)))[0..mr.vocab_local];
                         @memcpy(full_lg[mr.vocab_start .. mr.vocab_start + mr.vocab_local], raw_l);
                     }
-                    final_tok = try self.sampleFromLogits(full_lg, solo_sl.sampling, true);
+                    final_tok = self.sampleFromLogits(full_lg, solo_sl.sampling, true);
                 }
                 self.total_megakernel_steps += 1;
                 self.total_decode_steps += 1;
@@ -2349,11 +2302,10 @@ pub const ContinuousBatchEngine = struct {
                 }
             } else if (n_dec > 0) {
                 self.stopAllPersistentWorkers();
-                var samp_arr: [MAX_ACTIVE_SEQS_LIMIT]prefill.SamplingParams = undefined;
+                var samp_arr: [MAX_ACTIVE_SEQS_LIMIT]api.SamplingParams = undefined;
                 if (need_logits) {
                     for (0..n_dec) |di| {
-                        const sp = self.slots[dec_slots[di]].sampling;
-                        samp_arr[di] = .{ .temperature = sp.temperature, .top_k = sp.top_k, .top_p = sp.top_p, .seed = sp.seed };
+                        samp_arr[di] = self.slots[dec_slots[di]].sampling;
                     }
                 }
                 const l3_prefix: u32 = if (n_dec >= 4 and min_shared >= 256 and min_shared != std.math.maxInt(u32)) min_shared else 0;
@@ -2413,7 +2365,7 @@ pub const ContinuousBatchEngine = struct {
                     for (0..n_dec) |di| {
                         const si = dec_slots[di];
                         const tok = if (logits_buf) |lb|
-                            try self.sampleFromLogits(lb[di * @as(usize, self.m.vocab_size) ..][0..self.m.vocab_size], self.slots[si].sampling, false)
+                            self.sampleFromLogits(lb[di * @as(usize, self.m.vocab_size) ..][0..self.m.vocab_size], self.slots[si].sampling, false)
                         else
                             dec_out[di];
                         if (self.slots[si].in_use) {
@@ -2487,20 +2439,13 @@ pub const ContinuousBatchEngine = struct {
                         try mr.arena.copyOut(self.device, std.mem.sliceAsBytes(seg), mr.out_logits_slice);
                         @memcpy(full_lg[mr.vocab_start .. mr.vocab_start + mr.vocab_local], seg);
                     }
-                    first_tok = try self.sampleFromLogits(full_lg, sl.sampling, true);
+                    first_tok = self.sampleFromLogits(full_lg, sl.sampling, true);
                 }
             } else {
                 const use_gpu_sampling = is_prompt_end and (sl.sampling.temperature > 0.0) and (self.p3_k.sample_logits != null);
                 const need_prefill_logits = is_prompt_end and (sl.sampling.temperature > 0.0) and !use_gpu_sampling;
                 const lg_buf = if (need_prefill_logits) try self.allocator.alloc(f32, self.m.vocab_size) else null;
                 defer if (lg_buf) |lb| self.allocator.free(lb);
-
-                const pre_samp = prefill.SamplingParams{
-                    .temperature = sl.sampling.temperature,
-                    .top_k = sl.sampling.top_k,
-                    .top_p = sl.sampling.top_p,
-                    .seed = sl.sampling.seed,
-                };
 
                 _ = self.hazards.recordWrite(self.p_ws.hidden_s.va, cur_m * cfg.hidden_size * 4);
                 try prefill.runPrefillSeqRange48VisitEx(
@@ -2516,14 +2461,14 @@ pub const ContinuousBatchEngine = struct {
                     is_prompt_end,
                     if (v_cnt > 0) vis_e_vas[0] else null,
                     if (v_cnt > 0) vis_positions.items else null,
-                    if (use_gpu_sampling) pre_samp else .{},
+                    if (use_gpu_sampling) sl.sampling else .{},
                     lg_buf,
                     if (want_taps) sl.last_taps_bf16 else null,
                     if (is_prompt_end) &first_tok else null,
                 );
                 self.hazards.flushBarrier();
                 if (lg_buf) |lb| {
-                    first_tok = try self.sampleFromLogits(lb, sl.sampling, false);
+                    first_tok = self.sampleFromLogits(lb, sl.sampling, false);
                 }
             }
 

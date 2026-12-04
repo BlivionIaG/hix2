@@ -216,13 +216,13 @@ On first load of a `safetensors` checkpoint (either local or fetched from Huggin
 - **Zero-LDS Wave32 `1D FWHT-128` (`kernels/hip/fwht128_dpp.hip`):**
   - Each of 32 lanes holds 4 elements (`v0..v3`) in VGPRs -> local 4-point butterfly -> 5 cross-lane butterfly stages (`bit = 1, 2, 4, 8, 16`) using **`v_permlane16_b32` / `v_permlanex16_b32` / DPP** (`row_shr`/`quad_perm`) rather than generic LDS or expensive fallback shuffles -> multiply by `1/sqrt(128)` -> either pack directly to `fp16x2` (`v_cvt_pkrtz_f16_f32`) or fuse directly into per-token symmetric INT8 quantization (`pack_i8x4`) for A8 prefill.
   - Knuth Rademacher sign XOR uses branchless integer multiply in SALU/VALU + `v_xor_b32` on the IEEE sign bit.
-- **Zero-LDS `INT3` `v_perm_b32` Decode (`kernels/hip/hi2_gemv_rdna2.hip`):**
+- **Zero-LDS `INT3` `v_perm_b32` Decode (`kernels/hip/hi2_gemv.hip`):**
   - Host/load-time packs the 4 positive `fp16` magnitudes `[m0, m1, m2, m3]` into 2 SGPRs (`s_cb_lo`, `s_cb_hi`, 8 bytes total).
   - Decoding 2 weights from a 4-bit pair of 2-bit magnitudes + 2 sign bits executes a single `v_perm_b32` byte-permute selector + `v_xor_b32` (`0x8000` / `0x80008000` from plane `s`) -> feeds directly into `v_dot2_f32_f16` (or `v_dot4_i32_i8` after INT8 codebook table). **Zero LDS reads, zero `__syncthreads()`, zero bank conflicts.**
 - **`INT4` / `INT2` Minimal LDS LUT:** Single-barrier 256-entry `lds_lut` loaded directly by the wave into LDS (`ds_read_u32` indexed by packed nibbles/crumbs) for arbitrary QAD-trained `cb4`/`cb2`, keeping VGPR count `<= 64`.
 - **Dual Compute Paths:**
-  - **Decode GEMV (`M = 1..32`, `kernels/hip/hi2_gemv_rdna2.hip` & `kernels/hip/decode_megakernel.hip`):** `v_dot2_f32_f16`, software weight prefetch (`prefetch = 2`), `global_load_dwordx4 ... slc glc` (`nt`), Split-K `BN = 128` where needed, zero scratch spill.
-  - **Prefill MoE GEMM (`kernels/hip/hi2_prefill_a8_rdna2.hip` & `hix2_batched_hi2_moe`):** Default `--moe-prefill-act int8` runs `hix2_moe_prefill_a8_v8` (`v_dot4_i32_i8`, `BM=32, BN=512, BK=128`, `5,504 B` LDS, `0 B` scratch), unpacking directly from the single `w_i3`/`w_i4`/`w_i2` copy via a 1 KiB shared-memory LUT union (`i3_m8[256]`, `i4_pair[256]`, `i2_quad[256]`) and `v_perm_b32`. Optional `--moe-prefill-act fp16` routes prefill through `hix2_batched_hi2_moe` (`v_dot2_f32_f16`, exact W3.5A16 parity on the exact same weight slab).
+  - **Decode GEMV (`M = 1..32`, `kernels/hip/hi2_gemv.hip` & `kernels/hip/inkling2_megakernel.hip`):** `v_dot2_f32_f16`, software weight prefetch (`prefetch = 2`), `global_load_dwordx4 ... slc glc` (`nt`), Split-K `BN = 128` where needed, zero scratch spill.
+  - **Prefill MoE GEMM (`kernels/hip/hi2_prefill_a8.hip` & `hix2_batched_hi2_moe`):** Default `--moe-prefill-act int8` runs `hix2_moe_prefill_a8_v8` (`v_dot4_i32_i8`, `BM=32, BN=512, BK=128`, `5,504 B` LDS, `0 B` scratch), unpacking directly from the single `w_i3`/`w_i4`/`w_i2` copy via a 1 KiB shared-memory LUT union (`i3_m8[256]`, `i4_pair[256]`, `i2_quad[256]`) and `v_perm_b32`. Optional `--moe-prefill-act fp16` routes prefill through `hix2_batched_hi2_moe` (`v_dot2_f32_f16`, exact W3.5A16 parity on the exact same weight slab).
   - **Doorbell Bring-up Probe (`kernels/hip/doorbell_ping.hip`):** Minimal unified HIP kernel with RDNA 2 / RDNA 3 `global_store_* ... glc slc` inline asm validating raw AQL submission and 64-bit doorbell MMIO latency.
 
 ---
@@ -385,9 +385,9 @@ hix2/
 │   ├── query_isa.py           # Multi-arch RDNA2/RDNA3 XML ISA query & quickref generator
 │   └── gen_layer0_ref.py      # / gen_phase2_ref.py / gen_phase3_ref.py (FP64/PyTorch parity fixtures)
 ├── kernels/
-│   ├── hip/                   # Offline Wave32 .hsaco kernels (hix2_rdna.h, decode_megakernel, fwht128_dpp,
-│   │                          #   hi2_gemv_rdna2, hi2_prefill_a8_rdna2, dense_gemm_rdna2, inkling2_{attn,paged_attn,
-│   │                          #   batched_decode,prefill_attn,prefill_glue,glue,moe_ops,vit,dspark}, p2p_allreduce)
+│   ├── hip/                   # Offline Wave32 .hsaco kernels (hix2_{rdna,common,fwht,hi2_v4}.h, common_ops,
+│   │                          #   inkling2_megakernel, fwht128_dpp, hi2_gemv, hi2_prefill_a8, dense_gemm,
+│   │                          #   inkling2_{attn,paged_attn,batched_decode,prefill_attn,prefill_glue,glue,moe_ops,vit,dspark}, p2p_allreduce)
 │   ├── check_isa.py           # Build-time ELF audit (--arch): asserts VGPR/occupancy, scratch_size == 0, forbidden insns
 │   └── test_check_isa.py      # Live LLVM VGPR/occupancy probe suite across all 11 RDNA2 & RDNA3 targets
 ├── ebpf/

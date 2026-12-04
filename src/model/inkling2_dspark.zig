@@ -1,5 +1,6 @@
 const std = @import("std");
 const abi = @import("abi");
+const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const ArenaMod = @import("../mem/arena.zig");
@@ -1960,9 +1961,7 @@ pub const DsparkModel = struct {
 // Exact CPU FP64 Reference Oracle for DSpark (Gate 1)
 // ---------------------------------------------------------------------------
 
-fn bf16ToF64(b: u16) f64 {
-    return @floatCast(@as(f32, @bitCast(@as(u32, b) << 16)));
-}
+const bf16ToF64 = util.common.bf16BitsToF64;
 
 fn evalMixRmsCpuF64(
     taps_bf16: []const u16,
