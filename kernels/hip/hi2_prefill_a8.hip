@@ -380,12 +380,11 @@ void hix2_moe_prefill_a8_v8(Hix2MoePrefillA8Args args) {
     if (tid < kPrefillA8BM) {
         const int32_t pid = (tid < ci.count) ? sorted_ids[ci.start + tid] : -1;
         const bool ok = (pid >= 0 && static_cast<uint32_t>(pid) < args.pairs);
-        const int32_t xrow = ok
-            ? static_cast<int32_t>((args.x_src_div > 1u) ? (static_cast<uint32_t>(pid) / args.x_src_div) : static_cast<uint32_t>(pid))
-            : -1;
+        // HI2 v4 prefill FWHT always outputs [pairs, k_pad] rows indexed by pid
+        // (per-expert inv_col_scale). Keep xrow == pid regardless of args.x_src_div.
         sh_id[tid] = ok ? pid : -1;
-        sh_xrow[tid] = xrow;
-        sh_xsc[tid] = ok ? x_sc[xrow] : 0.0f;
+        sh_xrow[tid] = ok ? pid : -1;
+        sh_xsc[tid] = ok ? x_sc[pid] : 0.0f;
     }
 
     uint32_t cb0 = 0u, cb1 = 0u;
