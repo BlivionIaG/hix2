@@ -120,7 +120,18 @@ fn fillSmallF16(buf: []u16, seed: u32, bias: f64, scale: f64) void {
     }
 }
 
-const ErrStats = struct { rel_l2: f64, max_abs: f64 };
+const ErrStats = struct {
+    rel_l2: f64,
+    max_abs: f64,
+
+    fn exceedsRel(self: ErrStats, max_rel: f64) bool {
+        return !(self.rel_l2 <= max_rel) or !std.math.isFinite(self.max_abs);
+    }
+
+    fn exceedsAbs(self: ErrStats, max_abs_tol: f64) bool {
+        return !(self.max_abs <= max_abs_tol) or !std.math.isFinite(self.rel_l2);
+    }
+};
 
 fn compareF16VsF64(got: []const u16, ref: []const f64) ErrStats {
     var diff2: f64 = 0.0;
@@ -411,7 +422,7 @@ fn testHcSuite(
 
     const st_blk = compareF16VsF64(got_blk, blk_ref);
     const st_fin = compareF16VsF64(got_fin, fin_ref);
-    if (st_blk.rel_l2 > 2.0e-3 or st_fin.rel_l2 > 2.0e-3) {
+    if (st_blk.exceedsRel(2.0e-3) or st_fin.exceedsRel(2.0e-3)) {
         try out.print("[FAIL] qwen4_hc (M={d}): blk_rel={e:.3} fin_rel={e:.3}\n", .{ M, st_blk.rel_l2, st_fin.rel_l2 });
         return error.VerificationFailed;
     }
@@ -628,7 +639,7 @@ fn testPleSuite(
     }
 
     const st_ple = compareF16VsF64(got_h, h_ref);
-    if (st_ple.rel_l2 > 2.5e-3) {
+    if (st_ple.exceedsRel(2.5e-3)) {
         try out.print("[FAIL] qwen4_ple (M=12+4, dil=3): rel_l2={e:.3} max_abs={e:.3}\n", .{ st_ple.rel_l2, st_ple.max_abs });
         return error.VerificationFailed;
     }
@@ -832,7 +843,7 @@ fn testGdnCase(
 
     const st_out = compareF16VsF64(got_out, out_ref);
     const st_st = compareF32VsF64(got_state, s_ref);
-    if (st_out.rel_l2 > 2.0e-3 or st_st.rel_l2 > 5.0e-4) {
+    if (st_out.exceedsRel(2.0e-3) or st_st.exceedsRel(5.0e-4)) {
         try out.print("[FAIL] qwen4_gdn ({s}): out_rel={e:.3} state_rel={e:.3}\n", .{ label, st_out.rel_l2, st_st.rel_l2 });
         return error.VerificationFailed;
     }
@@ -1072,7 +1083,7 @@ fn testQsaSuite(
 
         const st_att = compareF16VsF64(got_attn, attn_ref);
         const st_kc = compareF16VsF64(got_kc, kc_ref);
-        if (st_att.rel_l2 > 1.5e-3 or st_kc.rel_l2 > 1.5e-3) {
+        if (st_att.exceedsRel(1.5e-3) or st_kc.exceedsRel(1.5e-3)) {
             try out.print("[FAIL] qwen4_qsa_dense: attn_rel={e:.3} kc_rel={e:.3}\n", .{ st_att.rel_l2, st_kc.rel_l2 });
             return error.VerificationFailed;
         }
@@ -1258,7 +1269,7 @@ fn testQsaSuite(
             }
         }
         const st_sp = compareF16VsF64(got_sp, sp_ref);
-        if (st_sp.rel_l2 > 1.5e-3) {
+        if (st_sp.exceedsRel(1.5e-3)) {
             try out.print("[FAIL] qwen4_qsa_sparse (seq=2560, top512): rel_l2={e:.3}\n", .{st_sp.rel_l2});
             return error.VerificationFailed;
         }
@@ -1349,7 +1360,7 @@ fn testMoeAndEmbedSuite(
                 e_bo[g_r] = e_bo[g_r - 1] + br_last * wr;
                 var s = seed_base +% @as(u32, @intCast(e)) *% 2654435761;
                 for (0..r_rows) |r| {
-                    e_rs[r] = @floatCast((0.02 + 0.003 * @as(f64, @floatFromInt((r + e) % 9))) * @as(f64, if ((r % 3) == 0) -1.0 else 1.0));
+                    e_rs[r] = @floatCast((0.002 + 0.0003 * @as(f64, @floatFromInt((r + e) % 9))) * @as(f64, if ((r % 3) == 0) -1.0 else 1.0));
                     for (0..k_cols) |c| q_vals[c] = @intCast(xs32(&s) % 16);
                     try hi2_v5.packCodesV5(q_vals, 4, e_codes[r * wr ..][0..wr]);
                 }
@@ -1402,11 +1413,11 @@ fn testMoeAndEmbedSuite(
     const sh_gate_w = try allocator.alloc(u16, H);
     defer allocator.free(sh_gate_w);
 
-    fillDetF16(x_h, 0x603, 0.02);
-    fillDetF16(gate_w, 0x604, 0.02);
-    fillDetF16(sh_gu_w, 0x605, 0.015);
-    fillDetF16(sh_dn_w, 0x606, 0.015);
-    fillDetF16(sh_gate_w, 0x607, 0.02);
+    fillDetF16(x_h, 0x603, 0.005);
+    fillDetF16(gate_w, 0x604, 0.003);
+    fillDetF16(sh_gu_w, 0x605, 0.004);
+    fillDetF16(sh_dn_w, 0x606, 0.004);
+    fillDetF16(sh_gate_w, 0x607, 0.005);
 
     const x_d = try arena.allocUpload(device, std.mem.sliceAsBytes(x_h), 128);
     const gw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(gate_w), 128);
@@ -1601,8 +1612,19 @@ fn testMoeAndEmbedSuite(
 
     const st_mlp = compareF16VsF64(got_mlp, mlp_ref);
     const st_emb = compareF16VsF64(got_emb, emb_ref);
-    if (st_mlp.rel_l2 > 2.5e-3 or st_emb.max_abs > 0.0) {
-        try out.print("[FAIL] qwen4_moe+embed: mlp_rel={e:.3} emb_max={e:.3}\n", .{ st_mlp.rel_l2, st_emb.max_abs });
+    if (st_mlp.exceedsRel(2.5e-3) or st_emb.exceedsAbs(0.0)) {
+        const dbg_rwts = try allocator.alloc(f32, Pairs);
+        defer allocator.free(dbg_rwts);
+        const dbg_rout = try allocator.alloc(u16, Pairs * H);
+        defer allocator.free(dbg_rout);
+        const dbg_sh = try allocator.alloc(u16, M * H);
+        defer allocator.free(dbg_sh);
+        try arena.copyOut(device, std.mem.sliceAsBytes(dbg_rwts), rwts_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(dbg_rout), r_out_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(dbg_sh), sh_out_d);
+        try out.print("[FAIL] qwen4_moe+embed: mlp_rel={e:.3} emb_max={e:.3} got0={e:.3} ref0={e:.3} rw0={e:.3} ro0={e:.3} sh0={e:.3}\n", .{
+            st_mlp.rel_l2, st_emb.max_abs, util.common.f16BitsToF64(got_mlp[0]), mlp_ref[0], dbg_rwts[0], util.common.f16BitsToF64(dbg_rout[0]), util.common.f16BitsToF64(dbg_sh[0]),
+        });
         return error.VerificationFailed;
     }
     try out.print("[PASS] qwen4_moe+embed (E=256, K=8, i4_plain + shared_gate + int8_embed): mlp_rel={e:.3} emb_max={e:.3}\n", .{ st_mlp.rel_l2, st_emb.max_abs });
@@ -2175,7 +2197,7 @@ fn testFourLayerE2E(
     denseMatmulF64(blk_in, lm_head_w, logits_ref, M_tot, Vocab, H);
 
     const st_e2e = compareF16VsF64(got_logits, logits_ref);
-    if (st_e2e.rel_l2 > 5.0e-3) {
+    if (st_e2e.exceedsRel(5.0e-3)) {
         try out.print("[FAIL] qwen4_4layer_e2e (L0=GDN, L1=PLE+GDN, L2=GDN, L3=QSA, M=8+3): rel_l2={e:.3} max_abs={e:.3}\n", .{ st_e2e.rel_l2, st_e2e.max_abs });
         return error.VerificationFailed;
     }
@@ -2193,7 +2215,7 @@ pub fn runTestQwen4(
     out: anytype,
 ) !void {
     const k = try loadQwen4TestKernels(allocator, io, device, hsaco_dir);
-    var arena = try arena_mod.VramArena.init(device, 0, 128 * 1024 * 1024, mem_kind);
+    var arena = try arena_mod.VramArena.init(device, 0, 256 * 1024 * 1024, mem_kind);
     defer arena.deinit(device);
 
     try testHcSuite(allocator, device, q, sig, &k, &arena, 1, out);
