@@ -6,10 +6,11 @@ const api = @import("openai_anthropic.zig");
 const writeAllFd = util.common.writeAllFd;
 const tok_mod = @import("../loader/tokenizer.zig");
 const sched = @import("../sched/continuous_batch.zig");
-const decode = @import("../model/inkling2_decode.zig");
-const cfg = @import("../model/inkling2_config.zig").Inkling2Config;
+const backend_mod = @import("../model/backend.zig");
 const mm = @import("multimodal_decode.zig");
 const vcn = @import("../hal/vcn.zig");
+
+pub const DEFAULT_IMAGE_TOKEN_ID: u32 = 200_054;
 
 pub const MAX_CONNS: usize = 32;
 pub const RX_INIT_CAP: usize = 64 * 1024;
@@ -23,8 +24,9 @@ pub const ServerConfig = struct {
     max_header_bytes: usize = MAX_HEADER_BYTES,
     max_body_bytes: usize = MAX_BODY_BYTES,
     served_model_name: []const u8 = "inkling-2-mini",
+    chat_template: api.ChatTemplate = .inkling2,
     default_eos_id: ?u32 = null,
-    image_token_id: u32 = cfg.image_token_id,
+    image_token_id: u32 = DEFAULT_IMAGE_TOKEN_ID,
 
     pub fn validate(self: ServerConfig) !ServerConfig {
         if (self.max_conns == 0 or self.max_conns > 1024) return error.InvalidArgs;
@@ -190,9 +192,10 @@ pub const IoUringHttpServer = struct {
     max_header_bytes: usize = MAX_HEADER_BYTES,
     max_body_bytes: usize = MAX_BODY_BYTES,
     served_model_name: []const u8 = "inkling-2-mini",
+    chat_template: api.ChatTemplate = .inkling2,
     default_eos_id: ?u32 = null,
-    image_token_id: u32 = cfg.image_token_id,
-    engine: *sched.ContinuousBatchEngine,
+    image_token_id: u32 = DEFAULT_IMAGE_TOKEN_ID,
+    engine: backend_mod.EngineBackend,
     tok: ?*const tok_mod.BpeTokenizer,
     accept_armed: bool = false,
     timeout_armed: bool = false,
@@ -206,7 +209,7 @@ pub const IoUringHttpServer = struct {
         allocator: std.mem.Allocator,
         bind_ip: [4]u8,
         port: u16,
-        engine: *sched.ContinuousBatchEngine,
+        engine: backend_mod.EngineBackend,
         tok: ?*const tok_mod.BpeTokenizer,
     ) !IoUringHttpServer {
         return initWithConfig(allocator, bind_ip, port, engine, tok, .{});
@@ -216,7 +219,7 @@ pub const IoUringHttpServer = struct {
         allocator: std.mem.Allocator,
         bind_ip: [4]u8,
         port: u16,
-        engine: *sched.ContinuousBatchEngine,
+        engine: backend_mod.EngineBackend,
         tok: ?*const tok_mod.BpeTokenizer,
         srv_cfg_in: ServerConfig,
     ) !IoUringHttpServer {
@@ -271,6 +274,7 @@ pub const IoUringHttpServer = struct {
             .max_header_bytes = sc.max_header_bytes,
             .max_body_bytes = sc.max_body_bytes,
             .served_model_name = sc.served_model_name,
+            .chat_template = sc.chat_template,
             .default_eos_id = sc.default_eos_id,
             .image_token_id = sc.image_token_id,
             .engine = engine,
@@ -507,8 +511,9 @@ pub const IoUringHttpServer = struct {
     }
 
     fn encodePromptTokens(self: *IoUringHttpServer, prompt: []const u8, images: []const mm.DecodedImage) ![]u32 {
-        const is_real = self.engine.m.is_real_weights;
-        const vocab_mod: u32 = @intCast(decode.VOCAB_SIZE - 8);
+        const minfo = self.engine.modelInfo();
+        const is_real = minfo.is_real_weights;
+        const vocab_mod: u32 = if (minfo.vocab_size > 16) minfo.vocab_size - 8 else minfo.vocab_size;
         if (self.tok) |t| {
             if (is_real and images.len > 0) {
                 const marker = "<|content_image|>";
@@ -563,7 +568,7 @@ pub const IoUringHttpServer = struct {
 
     fn handleCompleteRequest(self: *IoUringHttpServer, idx: usize, parsed: HttpParseResult) !void {
         var c = &self.conns[idx];
-        var req = try api.parseApiRequestWithDefault(self.allocator, parsed.method, parsed.target, parsed.body, self.served_model_name);
+        var req = try api.parseApiRequestWithTemplate(self.allocator, parsed.method, parsed.target, parsed.body, self.served_model_name, self.chat_template);
         errdefer req.deinit();
 
         switch (req.route) {
@@ -943,7 +948,7 @@ const ClientTestCtx = struct {
     max_body_bytes: usize = MAX_BODY_BYTES,
     served_model_name: []const u8 = "inkling-2-mini",
     default_eos_id: ?u32 = null,
-    image_token_id: u32 = cfg.image_token_id,
+    image_token_id: u32 = DEFAULT_IMAGE_TOKEN_ID,
     err_flag: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     passed_checks: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 };
@@ -1196,7 +1201,7 @@ pub fn runServerLoopbackSelfTest(
     out: anytype,
 ) !void {
     const free_before = engine.m.pager.freeBlocksRemaining(5);
-    var srv = try IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, engine, tok, srv_cfg);
+    var srv = try IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, engine.backend(), tok, srv_cfg);
     defer srv.deinit();
 
     var stop_flag = std.atomic.Value(bool).init(false);

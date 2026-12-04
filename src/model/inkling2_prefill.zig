@@ -2880,9 +2880,9 @@ pub const SeqPrefixSnapshot = struct {
             if (PagerMod.VISIT_TABLE[v].is_sliding and self.swa_num_blocks > 0) {
                 const max_l = m.pager.maxLogicalBlocksForVisit(v);
                 for (0..self.swa_num_blocks) |lb| {
-                    const phys = m.pager.host_tables[v][seq_idx * max_l + lb];
+                    const phys = m.pager.kv.host_tables[v][seq_idx * max_l + lb];
                     if (phys == PagerMod.TAP_NONE) continue;
-                    try m.device.copyD2H(self.swa_blocks[v][lb * blk_bytes ..][0..blk_bytes], m.arena.buf, m.pager.kv_pool_slices[v].offset + @as(usize, phys) * blk_bytes);
+                    try m.device.copyD2H(self.swa_blocks[v][lb * blk_bytes ..][0..blk_bytes], m.arena.buf, m.pager.kv.kv_pool_slices[v].offset + @as(usize, phys) * blk_bytes);
                 }
             }
         }
@@ -2913,9 +2913,9 @@ pub const SeqPrefixSnapshot = struct {
             if (PagerMod.VISIT_TABLE[v].is_sliding and self.swa_num_blocks > 0) {
                 const max_l = m.pager.maxLogicalBlocksForVisit(v);
                 for (0..self.swa_num_blocks) |lb| {
-                    const phys = m.pager.host_tables[v][seq_idx * max_l + lb];
+                    const phys = m.pager.kv.host_tables[v][seq_idx * max_l + lb];
                     if (phys == PagerMod.TAP_NONE) continue;
-                    try m.device.copyH2D(m.arena.buf, m.pager.kv_pool_slices[v].offset + @as(usize, phys) * blk_bytes, self.swa_blocks[v][lb * blk_bytes ..][0..blk_bytes]);
+                    try m.device.copyH2D(m.arena.buf, m.pager.kv.kv_pool_slices[v].offset + @as(usize, phys) * blk_bytes, self.swa_blocks[v][lb * blk_bytes ..][0..blk_bytes]);
                 }
             }
         }
@@ -3011,10 +3011,10 @@ pub const VramSeqSnapshot = struct {
                 for (0..self.swa_num_blocks) |lb| {
                     const bit = @as(u64, 1) << @as(u6, @intCast(lb));
                     if (!is_save and (self.saved_swa_mask[v] & bit) == 0) continue;
-                    const phys = m.pager.host_tables[v][seq_idx * max_l + lb];
+                    const phys = m.pager.kv.host_tables[v][seq_idx * max_l + lb];
                     if (phys == PagerMod.TAP_NONE) continue;
                     if (is_save) mask |= bit;
-                    const kv_va = m.pager.kv_pool_slices[v].va + @as(u64, phys) * self.blk_bytes;
+                    const kv_va = m.pager.kv.kv_pool_slices[v].va + @as(u64, phys) * self.blk_bytes;
                     const snap_va = self.buf.va + self.swa_off[v] + lb * self.blk_bytes;
                     try submitCopy(m.device, q, copy_k, if (is_save) kv_va else snap_va, if (is_save) snap_va else kv_va, self.blk_bytes, null);
                 }

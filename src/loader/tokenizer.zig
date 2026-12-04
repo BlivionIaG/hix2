@@ -23,12 +23,37 @@ pub const BpeTokenizer = struct {
     byte_to_id: [256]?u32,
     bos_id: ?u32,
     eos_id: ?u32,
+    eos_ids: [4]u32 = .{ 0, 0, 0, 0 },
+    eos_count: u8 = 0,
     image_token_id: ?u32 = null,
 
     // Precomputed ByteLevel bijection
     byte_to_utf8: [256][4]u8,
     byte_to_utf8_len: [256]u8,
     cp_to_byte: [324]i16,
+
+    pub fn addEosId(self: *BpeTokenizer, id: u32) void {
+        if (self.eos_id == null) self.eos_id = id;
+        for (self.eos_ids[0..self.eos_count]) |ex| {
+            if (ex == id) return;
+        }
+        if (self.eos_count < self.eos_ids.len) {
+            self.eos_ids[self.eos_count] = id;
+            self.eos_count += 1;
+        }
+    }
+
+    pub fn eosSlice(self: *const BpeTokenizer) []const u32 {
+        return self.eos_ids[0..self.eos_count];
+    }
+
+    pub fn isEos(self: *const BpeTokenizer, id: u32) bool {
+        for (self.eos_ids[0..self.eos_count]) |eid| {
+            if (eid == id) return true;
+        }
+        if (self.eos_id) |eid| return id == eid;
+        return false;
+    }
 
     pub fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !BpeTokenizer {
         const path_z = try allocator.allocSentinel(u8, path.len, 0);
@@ -181,10 +206,18 @@ pub const BpeTokenizer = struct {
                 if (std.mem.eql(u8, c_dup, "<｜hy_start:opensource｜>") or std.mem.eql(u8, c_dup, "<|begin_of_text|>") or std.mem.eql(u8, c_dup, "<s>")) {
                     if (self.bos_id == null) self.bos_id = id_u;
                 }
-                if (std.mem.eql(u8, c_dup, "<｜hy_pad:opensource｜>") or std.mem.eql(u8, c_dup, "<|end_of_text|>") or std.mem.eql(u8, c_dup, "<|endoftext|>") or std.mem.eql(u8, c_dup, "</s>")) {
-                    if (self.eos_id == null) self.eos_id = id_u;
+                if (std.mem.eql(u8, c_dup, "<｜hy_pad:opensource｜>") or
+                    std.mem.eql(u8, c_dup, "<|end_of_text|>") or
+                    std.mem.eql(u8, c_dup, "<|endoftext|>") or
+                    std.mem.eql(u8, c_dup, "<|im_end|>") or
+                    std.mem.eql(u8, c_dup, "</s>"))
+                {
+                    self.addEosId(id_u);
                 }
-                if (std.mem.eql(u8, c_dup, "<|content_image|>") or std.mem.eql(u8, c_dup, "<image>")) {
+                if (std.mem.eql(u8, c_dup, "<|content_image|>") or
+                    std.mem.eql(u8, c_dup, "<image>") or
+                    std.mem.eql(u8, c_dup, "<|image_pad|>"))
+                {
                     if (self.image_token_id == null) self.image_token_id = id_u;
                 }
             }
@@ -788,4 +821,31 @@ test "bytelevel BPE encode, decode, special tokens, and streaming UTF-8" {
     const tail = try sd.flush();
     defer allocator.free(tail);
     try std.testing.expectEqualSlices(u8, &.{ 0xE4, 0xBD }, tail);
+}
+
+test "BpeTokenizer recognizes ChatML multi-EOS and Qwen4 image_pad special tokens" {
+    const allocator = std.testing.allocator;
+    const sample_json =
+        \\{
+        \\  "added_tokens": [
+        \\    {"id": 248044, "content": "<|endoftext|>", "special": true},
+        \\    {"id": 248046, "content": "<|im_end|>", "special": true},
+        \\    {"id": 248056, "content": "<|image_pad|>", "special": true}
+        \\  ],
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {"h": 0, "i": 1},
+        \\    "merges": []
+        \\  }
+        \\}
+    ;
+    var tok = try BpeTokenizer.loadFromSlice(allocator, sample_json);
+    defer tok.deinit();
+
+    try std.testing.expectEqual(@as(?u32, 248044), tok.eos_id);
+    try std.testing.expectEqual(@as(usize, 2), tok.eosSlice().len);
+    try std.testing.expect(tok.isEos(248044));
+    try std.testing.expect(tok.isEos(248046));
+    try std.testing.expect(!tok.isEos(0));
+    try std.testing.expectEqual(@as(?u32, 248056), tok.image_token_id);
 }

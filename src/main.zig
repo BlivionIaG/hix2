@@ -1042,7 +1042,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (pack_model_dir) |pmd| {
         const pout = pack_out_path orelse "/tmp/inkling2-mini-hi2v41.hix2pack";
-        const hdr = try hix2pack.packInkling2CheckpointAtomic(allocator, pmd, pout, out);
+        const hdr = try hix2pack.packCheckpointAtomic(allocator, pmd, pout, out);
         try out.print("[PASS] pack_model ({s} -> {s}): entries={d} payload_bytes={d} flags=0x{x} layout=single-copy\n", .{
             pmd, pout, hdr.num_entries, hdr.payload_bytes, hdr.meta.flags,
         });
@@ -1597,12 +1597,20 @@ pub fn main(init: std.process.Init) !void {
                     defer if (opt_tok) |*t| t.deinit();
                     const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
                     const resolved_image_tok_id: u32 = (if (tok_ptr) |t| t.image_token_id else null) orelse active_model_cfg.image_token_id orelse cfg.image_token_id;
+                    if (active_model_cfg.eosTokenSlice().len > 0) {
+                        eng.setEosTokens(active_model_cfg.eosTokenSlice());
+                    } else if (tok_ptr) |t| {
+                        eng.setEosTokens(t.eosSlice());
+                    } else if (default_eos_id) |deid| {
+                        eng.setEosTokens(&.{deid});
+                    }
 
                     const srv_cfg = io_uring_http.ServerConfig{
                         .max_conns = max_conns,
                         .max_header_bytes = max_header_kb * 1024,
                         .max_body_bytes = max_body_mb * 1024 * 1024,
                         .served_model_name = served_model_name,
+                        .chat_template = active_model_cfg.chat_template,
                         .default_eos_id = default_eos_id,
                         .image_token_id = resolved_image_tok_id,
                     };
@@ -1654,7 +1662,7 @@ pub fn main(init: std.process.Init) !void {
                         while (it_ip.next()) |seg| : (oct += 1) {
                             if (oct < 4) ip_bytes[oct] = std.fmt.parseInt(u8, seg, 10) catch 0;
                         }
-                        var srv = try io_uring_http.IoUringHttpServer.initWithConfig(allocator, ip_bytes, serve_port, &eng, tok_ptr, srv_cfg);
+                        var srv = try io_uring_http.IoUringHttpServer.initWithConfig(allocator, ip_bytes, serve_port, eng.backend(), tok_ptr, srv_cfg);
                         defer srv.deinit();
                         try out.print("[hix2-serve] OpenAI + Anthropic io_uring HTTP/SSE listening on {s}:{d}\n", .{ serve_host, srv.bound_port });
                         try out.flush();

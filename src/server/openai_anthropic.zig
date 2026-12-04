@@ -1,9 +1,11 @@
 const std = @import("std");
 const util = @import("util");
+const model_config = @import("../loader/model_config.zig");
 const mm = @import("multimodal_decode.zig");
 const vcn = @import("../hal/vcn.zig");
 
 pub const SamplingParams = util.sampling.SamplingParams;
+pub const ChatTemplate = model_config.ChatTemplateKind;
 
 pub const RouteKind = enum {
     health,
@@ -245,8 +247,40 @@ fn appendContentValue(
     }
 }
 
+fn appendChatTurn(
+    allocator: std.mem.Allocator,
+    prompt: *std.ArrayList(u8),
+    role: []const u8,
+    content_val: ?std.json.Value,
+    images: *std.ArrayList(mm.DecodedImage),
+    template: ChatTemplate,
+) !void {
+    const start_tag = switch (template) {
+        .inkling2 => "<|start|>",
+        .chatml => "<|im_start|>",
+    };
+    const end_tag = switch (template) {
+        .inkling2 => "<|end|>\n",
+        .chatml => "<|im_end|>\n",
+    };
+    try prompt.appendSlice(allocator, start_tag);
+    try prompt.appendSlice(allocator, role);
+    try prompt.append(allocator, '\n');
+    if (content_val) |cv| {
+        try appendContentValue(allocator, cv, prompt, images);
+    }
+    try prompt.appendSlice(allocator, end_tag);
+}
+
+fn appendChatAssistantPrefix(allocator: std.mem.Allocator, prompt: *std.ArrayList(u8), template: ChatTemplate) !void {
+    try prompt.appendSlice(allocator, switch (template) {
+        .inkling2 => "<|start|>assistant\n",
+        .chatml => "<|im_start|>assistant\n",
+    });
+}
+
 pub fn parseApiRequest(allocator: std.mem.Allocator, method: []const u8, target: []const u8, body: []const u8) !ParsedApiRequest {
-    return parseApiRequestWithDefault(allocator, method, target, body, "inkling-2-mini");
+    return parseApiRequestWithTemplate(allocator, method, target, body, "inkling-2-mini", .inkling2);
 }
 
 pub fn parseApiRequestWithDefault(
@@ -255,6 +289,17 @@ pub fn parseApiRequestWithDefault(
     target: []const u8,
     body: []const u8,
     default_model_name: []const u8,
+) !ParsedApiRequest {
+    return parseApiRequestWithTemplate(allocator, method, target, body, default_model_name, .inkling2);
+}
+
+pub fn parseApiRequestWithTemplate(
+    allocator: std.mem.Allocator,
+    method: []const u8,
+    target: []const u8,
+    body: []const u8,
+    default_model_name: []const u8,
+    template: ChatTemplate,
 ) !ParsedApiRequest {
     const route = matchRoute(method, target);
     var model_name: []u8 = try allocator.dupe(u8, default_model_name);
@@ -337,23 +382,15 @@ pub fn parseApiRequestWithDefault(
                             else => continue,
                         };
                         const role = if (m_obj.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
-                        try prompt.appendSlice(allocator, "<|start|>");
-                        try prompt.appendSlice(allocator, role);
-                        try prompt.append(allocator, '\n');
-                        if (m_obj.get("content")) |cv| {
-                            try appendContentValue(allocator, cv, &prompt, &images);
-                        }
-                        try prompt.appendSlice(allocator, "<|end|>\n");
+                        try appendChatTurn(allocator, &prompt, role, m_obj.get("content"), &images, template);
                     }
-                    try prompt.appendSlice(allocator, "<|start|>assistant\n");
+                    try appendChatAssistantPrefix(allocator, &prompt, template);
                 }
             }
         },
         .anthropic_messages => {
             if (root.get("system")) |sys_v| {
-                try prompt.appendSlice(allocator, "<|start|>system\n");
-                try appendContentValue(allocator, sys_v, &prompt, &images);
-                try prompt.appendSlice(allocator, "<|end|>\n");
+                try appendChatTurn(allocator, &prompt, "system", sys_v, &images, template);
             }
             if (root.get("messages")) |msgs_v| {
                 if (msgs_v == .array) {
@@ -363,15 +400,9 @@ pub fn parseApiRequestWithDefault(
                             else => continue,
                         };
                         const role = if (m_obj.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
-                        try prompt.appendSlice(allocator, "<|start|>");
-                        try prompt.appendSlice(allocator, role);
-                        try prompt.append(allocator, '\n');
-                        if (m_obj.get("content")) |cv| {
-                            try appendContentValue(allocator, cv, &prompt, &images);
-                        }
-                        try prompt.appendSlice(allocator, "<|end|>\n");
+                        try appendChatTurn(allocator, &prompt, role, m_obj.get("content"), &images, template);
                     }
-                    try prompt.appendSlice(allocator, "<|start|>assistant\n");
+                    try appendChatAssistantPrefix(allocator, &prompt, template);
                 }
             }
         },
@@ -417,34 +448,11 @@ pub fn formatHealthJson(allocator: std.mem.Allocator) ![]u8 {
     return try allocator.dupe(u8, "{\"status\":\"ok\",\"engine\":\"hix2\",\"backend\":\"kfd_aql\",\"zero_rocm\":true}\n");
 }
 
-fn appendJsonEscapedString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
-    try out.append(allocator, '"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try out.appendSlice(allocator, "\\\""),
-            '\\' => try out.appendSlice(allocator, "\\\\"),
-            '\n' => try out.appendSlice(allocator, "\\n"),
-            '\r' => try out.appendSlice(allocator, "\\r"),
-            '\t' => try out.appendSlice(allocator, "\\t"),
-            else => {
-                if (c < 0x20) {
-                    var esc: [6]u8 = undefined;
-                    _ = try std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{c});
-                    try out.appendSlice(allocator, &esc);
-                } else {
-                    try out.append(allocator, c);
-                }
-            },
-        }
-    }
-    try out.append(allocator, '"');
-}
-
 pub fn formatModelsJson(allocator: std.mem.Allocator, model_id: []const u8) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"object\":\"list\",\"data\":[{\"id\":");
-    try appendJsonEscapedString(allocator, &out, model_id);
+    try appendJsonEscaped(allocator, &out, model_id);
     try out.appendSlice(allocator, ",\"object\":\"model\",\"owned_by\":\"hix2\"}]}\n");
     return try out.toOwnedSlice(allocator);
 }
@@ -798,4 +806,23 @@ test "formatModelsJson escapes custom served model ids and parseApiRequestWithDe
     var req = try parseApiRequestWithDefault(allocator, "POST", "/v1/completions", no_model, "custom/model-1");
     defer req.deinit();
     try std.testing.expectEqualStrings("custom/model-1", req.model_name);
+}
+
+test "parseApiRequestWithTemplate formats ChatML for OpenAI and Anthropic routes" {
+    const allocator = std.testing.allocator;
+    const oai_body = "{\"model\":\"qwen4-35b\",\"messages\":[{\"role\":\"system\",\"content\":\"Be concise.\"},{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    var oai_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", oai_body, "qwen4-35b", .chatml);
+    defer oai_req.deinit();
+    try std.testing.expectEqualStrings(
+        "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n",
+        oai_req.prompt_text,
+    );
+
+    const ant_body = "{\"model\":\"qwen4-35b\",\"system\":\"Sys\",\"messages\":[{\"role\":\"user\",\"content\":\"Ping\"}]}";
+    var ant_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/messages", ant_body, "qwen4-35b", .chatml);
+    defer ant_req.deinit();
+    try std.testing.expectEqualStrings(
+        "<|im_start|>system\nSys<|im_end|>\n<|im_start|>user\nPing<|im_end|>\n<|im_start|>assistant\n",
+        ant_req.prompt_text,
+    );
 }

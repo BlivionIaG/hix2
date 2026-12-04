@@ -2,7 +2,29 @@ const std = @import("std");
 const linux = std.os.linux;
 const cfg = @import("../model/inkling2_config.zig").Inkling2Config;
 
+pub const ModelArch = enum {
+    inkling2_loop,
+    qwen4_moe,
+};
+
+pub const QuantFormat = enum {
+    none,
+    hi2_v4_1,
+    hi2_v5_0,
+};
+
+pub const ChatTemplateKind = enum {
+    inkling2,
+    chatml,
+};
+
 pub const ModelConfig = struct {
+    // Architecture & quantization dispatch
+    arch: ModelArch = .inkling2_loop,
+    quant_format: QuantFormat = .hi2_v4_1,
+    quant_version: u32 = 4,
+    chat_template: ChatTemplateKind = .inkling2,
+
     // Text backbone
     vocab_size: u32 = cfg.vocab_size,
     padded_vocab_size: u32 = cfg.padded_vocab_size,
@@ -27,6 +49,34 @@ pub const ModelConfig = struct {
     loop_end: u32 = cfg.loop_end,
     loop_num_passes: u32 = cfg.loop_num_passes,
     loop_gate_rank: u32 = cfg.loop_gate_rank,
+
+    // Qwen4 hybrid GDN / sparse attention / HC / PLE / MRoPE fields
+    full_attention_interval: u32 = 4,
+    full_attn_layer_mask: u64 = 0,
+    shared_expert_intermediate_size: u32 = 0,
+    hc_count: u32 = 1,
+    hc_lowrank: u32 = 0,
+    linear_conv_kernel_dim: u32 = 0,
+    linear_key_head_dim: u32 = 0,
+    linear_num_key_heads: u32 = 0,
+    linear_num_value_heads: u32 = 0,
+    linear_value_head_dim: u32 = 0,
+    indexer_budget: u32 = 0,
+    indexer_compress_ratio: u32 = 0,
+    indexer_head_dim: u32 = 0,
+    indexer_kv_heads: u32 = 0,
+    indexer_n_heads: u32 = 0,
+    ple_layer_id: ?u32 = null,
+    ple_embed_dim: u32 = 0,
+    ple_conv_kernel_size: u32 = 0,
+    ngram_size: u32 = 0,
+    ngram_vocab_size_base: u32 = 0,
+    heads_per_ngram: u32 = 0,
+    split_ngram_parts: u32 = 0,
+    rope_theta: f32 = 10_000_000.0,
+    partial_rotary_factor: f32 = 1.0,
+    mrope_interleaved: bool = false,
+    mrope_section: [3]u32 = .{ 0, 0, 0 },
 
     // Scaling & softcaps
     final_logit_softcapping: f32 = cfg.final_logit_softcapping,
@@ -64,10 +114,54 @@ pub const ModelConfig = struct {
 
     // Special tokens & sampling defaults
     eos_token_id: ?u32 = null,
+    eos_token_ids: [4]u32 = .{ 0, 0, 0, 0 },
+    eos_token_count: u8 = 0,
     pad_token_id: ?u32 = null,
     bos_token_id: ?u32 = null,
     image_token_id: ?u32 = cfg.image_token_id,
+    video_token_id: ?u32 = null,
+    vision_start_token_id: ?u32 = null,
+    vision_end_token_id: ?u32 = null,
     default_temperature: ?f32 = null,
+
+    pub fn addEosTokenId(self: *ModelConfig, id: u32) void {
+        if (self.eos_token_id == null) self.eos_token_id = id;
+        for (self.eos_token_ids[0..self.eos_token_count]) |existing| {
+            if (existing == id) return;
+        }
+        if (self.eos_token_count < self.eos_token_ids.len) {
+            self.eos_token_ids[self.eos_token_count] = id;
+            self.eos_token_count += 1;
+        }
+    }
+
+    pub fn eosTokenSlice(self: *const ModelConfig) []const u32 {
+        return self.eos_token_ids[0..self.eos_token_count];
+    }
+
+    pub fn isEosToken(self: *const ModelConfig, tok: u32) bool {
+        for (self.eos_token_ids[0..self.eos_token_count]) |eid| {
+            if (eid == tok) return true;
+        }
+        if (self.eos_token_id) |eid| return tok == eid;
+        return false;
+    }
+
+    fn addEosTokenIdsFromJson(self: *ModelConfig, val: std.json.Value) void {
+        switch (val) {
+            .integer => |i| {
+                if (i >= 0 and i <= std.math.maxInt(u32)) self.addEosTokenId(@intCast(i));
+            },
+            .array => |arr| {
+                for (arr.items) |it| {
+                    if (it == .integer and it.integer >= 0 and it.integer <= std.math.maxInt(u32)) {
+                        self.addEosTokenId(@intCast(it.integer));
+                    }
+                }
+            },
+            else => {},
+        }
+    }
 
     pub fn defaultLocalLayerMask() u64 {
         var mask: u64 = 0;
@@ -113,15 +207,31 @@ pub const ModelConfig = struct {
     }
 
     pub fn validateKernelSupport(self: *const ModelConfig) !void {
-        if (self.hidden_size != cfg.hidden_size or
-            self.num_hidden_layers != cfg.num_hidden_layers or
-            self.n_routed_experts != cfg.n_routed_experts or
-            self.intermediate_size != cfg.intermediate_size or
-            self.num_attention_heads != cfg.num_attention_heads or
-            self.num_key_value_heads != cfg.num_key_value_heads or
-            self.head_dim != cfg.head_dim)
-        {
-            return error.UnsupportedModelDimensions;
+        switch (self.arch) {
+            .inkling2_loop => {
+                if (self.hidden_size != cfg.hidden_size or
+                    self.num_hidden_layers != cfg.num_hidden_layers or
+                    self.n_routed_experts != cfg.n_routed_experts or
+                    self.intermediate_size != cfg.intermediate_size or
+                    self.num_attention_heads != cfg.num_attention_heads or
+                    self.num_key_value_heads != cfg.num_key_value_heads or
+                    self.head_dim != cfg.head_dim)
+                {
+                    return error.UnsupportedModelDimensions;
+                }
+            },
+            .qwen4_moe => {
+                if (self.hidden_size != 2048 or
+                    self.num_hidden_layers != 40 or
+                    self.n_routed_experts != 256 or
+                    self.intermediate_size != 512 or
+                    self.num_attention_heads != 16 or
+                    self.num_key_value_heads != 2 or
+                    self.head_dim != 256)
+                {
+                    return error.UnsupportedModelDimensions;
+                }
+            },
         }
     }
 
@@ -130,9 +240,7 @@ pub const ModelConfig = struct {
         defer parsed.deinit();
         if (parsed.value != .object) return;
         const obj = parsed.value.object;
-        if (self.eos_token_id == null) {
-            if (obj.get("eos_token_id")) |ev| self.eos_token_id = extractFirstTokenId(ev);
-        }
+        if (obj.get("eos_token_id")) |ev| self.addEosTokenIdsFromJson(ev);
         if (self.pad_token_id == null) {
             if (obj.get("pad_token_id")) |pv| self.pad_token_id = extractFirstTokenId(pv);
         }
@@ -182,47 +290,98 @@ fn extractFirstTokenId(val: std.json.Value) ?u32 {
     };
 }
 
+fn parseHi2QuantVersion(qobj: std.json.ObjectMap) struct { fmt: QuantFormat, ver: u32 } {
+    const v_val = qobj.get("format_version") orelse qobj.get("version");
+    if (v_val) |vv| {
+        switch (vv) {
+            .integer => |i| {
+                if (i >= 5) return .{ .fmt = .hi2_v5_0, .ver = @intCast(i) };
+            },
+            .float => |f| {
+                if (f >= 5.0) return .{ .fmt = .hi2_v5_0, .ver = 5 };
+            },
+            .string => |s| {
+                if (std.mem.startsWith(u8, s, "5") or std.mem.startsWith(u8, s, "hi2v5") or std.mem.startsWith(u8, s, "v5")) {
+                    return .{ .fmt = .hi2_v5_0, .ver = 5 };
+                }
+            },
+            else => {},
+        }
+    }
+    return .{ .fmt = .hi2_v4_1, .ver = 4 };
+}
+
 pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !ModelConfig {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidConfigJson;
     const obj = parsed.value.object;
 
-    var is_inkling2 = false;
+    var detected_arch: ?ModelArch = null;
     if (obj.get("model_type")) |mt| {
-        if (mt == .string and std.mem.eql(u8, mt.string, "inkling2_loop")) {
-            is_inkling2 = true;
+        if (mt == .string) {
+            if (std.mem.eql(u8, mt.string, "inkling2_loop")) {
+                detected_arch = .inkling2_loop;
+            } else if (std.mem.eql(u8, mt.string, "qwen4_moe") or std.mem.eql(u8, mt.string, "qwen4_moe_text")) {
+                detected_arch = .qwen4_moe;
+            }
         }
     }
-    if (!is_inkling2) {
+    if (detected_arch == null) {
         if (obj.get("architectures")) |ar| {
             if (ar == .array) {
                 for (ar.array.items) |a| {
-                    if (a == .string and std.mem.eql(u8, a.string, "Inkling2LoopForConditionalGeneration")) {
-                        is_inkling2 = true;
+                    if (a != .string) continue;
+                    if (std.mem.eql(u8, a.string, "Inkling2LoopForConditionalGeneration")) {
+                        detected_arch = .inkling2_loop;
+                        break;
+                    } else if (std.mem.eql(u8, a.string, "Qwen4MoeForConditionalGeneration")) {
+                        detected_arch = .qwen4_moe;
                         break;
                     }
                 }
             }
         }
     }
-    if (!is_inkling2) return error.UnsupportedModelArchitecture;
+    const arch = detected_arch orelse return error.UnsupportedModelArchitecture;
 
+    var quant_format: QuantFormat = .none;
+    var quant_version: u32 = 0;
     if (obj.get("quantization_config")) |qc| {
         if (qc == .object) {
             if (qc.object.get("quant_method")) |qm| {
                 if (qm != .string or !std.mem.eql(u8, qm.string, "hi2")) {
                     return error.UnsupportedQuantMethod;
                 }
+                const hv = parseHi2QuantVersion(qc.object);
+                quant_format = hv.fmt;
+                quant_version = hv.ver;
             }
         }
     }
 
     var mc: ModelConfig = .{};
-    if (obj.get("eos_token_id")) |ev| mc.eos_token_id = extractFirstTokenId(ev);
+    mc.arch = arch;
+    mc.quant_format = quant_format;
+    mc.quant_version = quant_version;
+    if (arch == .qwen4_moe) {
+        mc.chat_template = .chatml;
+        mc.final_logit_softcapping = 0.0;
+        mc.mlp_gate_softcap = 0.0;
+        mc.mlp_up_softcap = 0.0;
+        mc.loop_start = 0;
+        mc.loop_end = 0;
+        mc.loop_num_passes = 1;
+        mc.local_layer_mask = 0;
+    }
+
+    if (obj.get("eos_token_id")) |ev| mc.addEosTokenIdsFromJson(ev);
     if (obj.get("pad_token_id")) |pv| mc.pad_token_id = extractFirstTokenId(pv);
     if (obj.get("bos_token_id")) |bv| mc.bos_token_id = extractFirstTokenId(bv);
     if (obj.get("image_token_id")) |iv| mc.image_token_id = extractFirstTokenId(iv);
+    if (obj.get("video_token_id")) |vv| mc.video_token_id = extractFirstTokenId(vv);
+    if (obj.get("vision_start_token_id")) |vs| mc.vision_start_token_id = extractFirstTokenId(vs);
+    if (obj.get("vision_end_token_id")) |ve| mc.vision_end_token_id = extractFirstTokenId(ve);
 
     const text_obj: std.json.ObjectMap = if (obj.get("text_config")) |tc| blk: {
         if (tc == .object) break :blk tc.object;
@@ -232,8 +391,11 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     if (text_obj.get("hidden_size")) |v| if (jsonIntU32(v)) |x| { mc.hidden_size = x; };
     if (text_obj.get("num_hidden_layers")) |v| if (jsonIntU32(v)) |x| { mc.num_hidden_layers = x; };
     if (text_obj.get("intermediate_size")) |v| if (jsonIntU32(v)) |x| { mc.intermediate_size = x; };
+    if (text_obj.get("moe_intermediate_size")) |v| if (jsonIntU32(v)) |x| { mc.intermediate_size = x; };
     if (text_obj.get("n_routed_experts")) |v| if (jsonIntU32(v)) |x| { mc.n_routed_experts = x; };
+    if (text_obj.get("num_experts")) |v| if (jsonIntU32(v)) |x| { mc.n_routed_experts = x; };
     if (text_obj.get("num_experts_per_tok")) |v| if (jsonIntU32(v)) |x| { mc.num_experts_per_tok = x; };
+    if (text_obj.get("shared_expert_intermediate_size")) |v| if (jsonIntU32(v)) |x| { mc.shared_expert_intermediate_size = x; };
     if (text_obj.get("num_attention_heads")) |v| if (jsonIntU32(v)) |x| { mc.num_attention_heads = x; };
     if (text_obj.get("num_key_value_heads")) |v| if (jsonIntU32(v)) |x| { mc.num_key_value_heads = x; };
     if (text_obj.get("head_dim")) |v| if (jsonIntU32(v)) |x| { mc.head_dim = x; };
@@ -242,6 +404,31 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     if (text_obj.get("sliding_window_size")) |v| if (jsonIntU32(v)) |x| { mc.sliding_window_size = x; };
     if (text_obj.get("sconv_kernel_size")) |v| if (jsonIntU32(v)) |x| { mc.sconv_kernel_size = x; };
     if (text_obj.get("n_layers_per_attn_res_block")) |v| if (jsonIntU32(v)) |x| { mc.n_layers_per_attn_res_block = @max(@as(u32, 1), x); };
+    if (text_obj.get("full_attention_interval")) |v| if (jsonIntU32(v)) |x| { mc.full_attention_interval = @max(@as(u32, 1), x); };
+    if (text_obj.get("hc_count")) |v| if (jsonIntU32(v)) |x| { mc.hc_count = x; };
+    if (text_obj.get("hc_lowrank")) |v| if (jsonIntU32(v)) |x| { mc.hc_lowrank = x; };
+    if (text_obj.get("linear_conv_kernel_dim")) |v| if (jsonIntU32(v)) |x| { mc.linear_conv_kernel_dim = x; };
+    if (text_obj.get("linear_key_head_dim")) |v| if (jsonIntU32(v)) |x| { mc.linear_key_head_dim = x; };
+    if (text_obj.get("linear_num_key_heads")) |v| if (jsonIntU32(v)) |x| { mc.linear_num_key_heads = x; };
+    if (text_obj.get("linear_num_value_heads")) |v| if (jsonIntU32(v)) |x| { mc.linear_num_value_heads = x; };
+    if (text_obj.get("linear_value_head_dim")) |v| if (jsonIntU32(v)) |x| { mc.linear_value_head_dim = x; };
+    if (text_obj.get("indexer_budget")) |v| if (jsonIntU32(v)) |x| { mc.indexer_budget = x; };
+    if (text_obj.get("indexer_compress_ratio")) |v| if (jsonIntU32(v)) |x| { mc.indexer_compress_ratio = x; };
+    if (text_obj.get("indexer_head_dim")) |v| if (jsonIntU32(v)) |x| { mc.indexer_head_dim = x; };
+    if (text_obj.get("indexer_kv_heads")) |v| if (jsonIntU32(v)) |x| { mc.indexer_kv_heads = x; };
+    if (text_obj.get("indexer_n_heads")) |v| if (jsonIntU32(v)) |x| { mc.indexer_n_heads = x; };
+    if (text_obj.get("ple_embed_dim")) |v| if (jsonIntU32(v)) |x| { mc.ple_embed_dim = x; };
+    if (text_obj.get("ple_conv_kernel_size")) |v| if (jsonIntU32(v)) |x| { mc.ple_conv_kernel_size = x; };
+    if (text_obj.get("ngram_size")) |v| if (jsonIntU32(v)) |x| { mc.ngram_size = x; };
+    if (text_obj.get("ngram_vocab_size_base")) |v| if (jsonIntU32(v)) |x| { mc.ngram_vocab_size_base = x; };
+    if (text_obj.get("heads_per_ngram")) |v| if (jsonIntU32(v)) |x| { mc.heads_per_ngram = x; };
+    if (text_obj.get("split_ngram_parts")) |v| if (jsonIntU32(v)) |x| { mc.split_ngram_parts = x; };
+
+    if (text_obj.get("ple_layer_ids")) |plv| {
+        if (plv == .array and plv.array.items.len > 0) {
+            if (jsonIntU32(plv.array.items[0])) |x| mc.ple_layer_id = x;
+        }
+    }
 
     if (text_obj.get("vocab_size")) |v| if (jsonIntU32(v)) |x| {
         mc.padded_vocab_size = x;
@@ -258,6 +445,47 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
         mc.max_position_embeddings = x;
     };
 
+    if (text_obj.get("layer_types")) |ltv| {
+        if (ltv == .array) {
+            var full_mask: u64 = 0;
+            for (ltv.array.items, 0..) |it, idx| {
+                if (idx < 64 and it == .string and std.mem.eql(u8, it.string, "full_attention")) {
+                    full_mask |= (@as(u64, 1) << @intCast(idx));
+                }
+            }
+            mc.full_attn_layer_mask = full_mask;
+        }
+    } else if (arch == .qwen4_moe) {
+        var full_mask: u64 = 0;
+        var l: u32 = 0;
+        const limit = @min(@as(u32, 64), mc.num_hidden_layers);
+        while (l < limit) : (l += 1) {
+            if (((l + 1) % mc.full_attention_interval) == 0) {
+                full_mask |= (@as(u64, 1) << @intCast(l));
+            }
+        }
+        mc.full_attn_layer_mask = full_mask;
+    }
+
+    if (text_obj.get("rope_parameters")) |rpv| {
+        if (rpv == .object) {
+            const rpo = rpv.object;
+            if (rpo.get("rope_theta")) |v| if (jsonFloatF32(v)) |x| { mc.rope_theta = x; };
+            if (rpo.get("partial_rotary_factor")) |v| if (jsonFloatF32(v)) |x| { mc.partial_rotary_factor = x; };
+            if (rpo.get("mrope_interleaved")) |v| if (v == .bool) { mc.mrope_interleaved = v.bool; };
+            if (rpo.get("mrope_section")) |msv| {
+                if (msv == .array) {
+                    for (0..@min(msv.array.items.len, 3)) |si| {
+                        if (jsonIntU32(msv.array.items[si])) |x| mc.mrope_section[si] = x;
+                    }
+                }
+            }
+        }
+    } else if (text_obj.get("rope_theta")) |v| {
+        if (jsonFloatF32(v)) |x| mc.rope_theta = x;
+    }
+    if (text_obj.get("partial_rotary_factor")) |v| if (jsonFloatF32(v)) |x| { mc.partial_rotary_factor = x; };
+
     if (text_obj.get("local_layer_ids")) |llv| {
         if (llv == .array) {
             var mask: u64 = 0;
@@ -268,7 +496,7 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
             }
             mc.local_layer_mask = mask;
         }
-    } else {
+    } else if (arch == .inkling2_loop) {
         var mask: u64 = 0;
         var l: u32 = 0;
         const limit = @min(@as(u32, 64), mc.num_hidden_layers);
@@ -298,8 +526,12 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     if (text_obj.get("rel_l2_clip_threshold")) |v| if (jsonFloatF32(v)) |x| { mc.rel_l2_clip_threshold = x; };
     if (text_obj.get("log_scaling_alpha")) |v| if (jsonFloatF32(v)) |x| { mc.log_scaling_alpha = x; };
     if (text_obj.get("log_scaling_n_floor")) |v| if (jsonIntU32(v)) |x| { mc.log_scaling_n_floor = x; };
-    if (mc.eos_token_id == null) {
-        if (text_obj.get("eos_token_id")) |ev| mc.eos_token_id = extractFirstTokenId(ev);
+    if (text_obj.get("eos_token_id")) |ev| mc.addEosTokenIdsFromJson(ev);
+    if (mc.pad_token_id == null) {
+        if (text_obj.get("pad_token_id")) |pv| mc.pad_token_id = extractFirstTokenId(pv);
+    }
+    if (mc.bos_token_id == null) {
+        if (text_obj.get("bos_token_id")) |bv| mc.bos_token_id = extractFirstTokenId(bv);
     }
 
     if (obj.get("mtp_config")) |mv| {
@@ -446,4 +678,92 @@ test "parseConfigJson extracts Inkling-2-Mini text, mtp, vision, and generation 
 
     const bad_quant = "{\"model_type\":\"inkling2_loop\",\"quantization_config\":{\"quant_method\":\"gptq\"}}";
     try std.testing.expectError(error.UnsupportedQuantMethod, parseConfigJson(std.testing.allocator, bad_quant));
+}
+
+test "parseConfigJson extracts Qwen4-35B-A3B geometry, multi-EOS, and HI2 v5.0 config" {
+    const qwen4_sample =
+        \\{
+        \\  "architectures": ["Qwen4MoeForConditionalGeneration"],
+        \\  "model_type": "qwen4_moe",
+        \\  "image_token_id": 248056,
+        \\  "video_token_id": 248057,
+        \\  "vision_start_token_id": 248053,
+        \\  "vision_end_token_id": 248054,
+        \\  "quantization_config": {"quant_method": "hi2", "format_version": 5},
+        \\  "text_config": {
+        \\    "hidden_size": 2048,
+        \\    "num_hidden_layers": 40,
+        \\    "num_attention_heads": 16,
+        \\    "num_key_value_heads": 2,
+        \\    "head_dim": 256,
+        \\    "num_experts": 256,
+        \\    "num_experts_per_tok": 8,
+        \\    "moe_intermediate_size": 512,
+        \\    "shared_expert_intermediate_size": 512,
+        \\    "hc_count": 4,
+        \\    "hc_lowrank": 256,
+        \\    "linear_conv_kernel_dim": 4,
+        \\    "linear_key_head_dim": 128,
+        \\    "linear_num_key_heads": 16,
+        \\    "linear_num_value_heads": 32,
+        \\    "linear_value_head_dim": 128,
+        \\    "indexer_budget": 2048,
+        \\    "indexer_compress_ratio": 4,
+        \\    "indexer_head_dim": 128,
+        \\    "indexer_kv_heads": 1,
+        \\    "indexer_n_heads": 4,
+        \\    "ple_embed_dim": 2048,
+        \\    "ple_conv_kernel_size": 4,
+        \\    "ple_layer_ids": [2],
+        \\    "ngram_size": 3,
+        \\    "ngram_vocab_size_base": 10000000,
+        \\    "heads_per_ngram": 8,
+        \\    "split_ngram_parts": 128,
+        \\    "vocab_size": 248320,
+        \\    "max_position_embeddings": 1048576,
+        \\    "bos_token_id": 248044,
+        \\    "eos_token_id": 248044,
+        \\    "full_attention_interval": 4,
+        \\    "layer_types": [
+        \\      "linear_attention", "linear_attention", "linear_attention", "full_attention",
+        \\      "linear_attention", "linear_attention", "linear_attention", "full_attention",
+        \\      "linear_attention", "linear_attention", "linear_attention", "full_attention",
+        \\      "linear_attention", "linear_attention", "linear_attention", "full_attention",
+        \\      "linear_attention", "linear_attention", "linear_attention", "full_attention",
+        \\      "linear_attention", "linear_attention", "linear_attention", "full_attention",
+        \\      "linear_attention", "linear_attention", "linear_attention", "full_attention",
+        \\      "linear_attention", "linear_attention", "linear_attention", "full_attention",
+        \\      "linear_attention", "linear_attention", "linear_attention", "full_attention",
+        \\      "linear_attention", "linear_attention", "linear_attention", "full_attention"
+        \\    ],
+        \\    "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25, "mrope_interleaved": true, "mrope_section": [11, 11, 10]}
+        \\  }
+        \\}
+    ;
+    var mc = try parseConfigJson(std.testing.allocator, qwen4_sample);
+    mc.applyGenerationConfigJson(std.testing.allocator, "{\"eos_token_id\":[248046,248044],\"pad_token_id\":248044,\"temperature\":1.0}");
+
+    try mc.validateKernelSupport();
+    try std.testing.expectEqual(ModelArch.qwen4_moe, mc.arch);
+    try std.testing.expectEqual(QuantFormat.hi2_v5_0, mc.quant_format);
+    try std.testing.expectEqual(@as(u32, 5), mc.quant_version);
+    try std.testing.expectEqual(ChatTemplateKind.chatml, mc.chat_template);
+    try std.testing.expectEqual(@as(u32, 10), @popCount(mc.full_attn_layer_mask));
+    try std.testing.expectEqual(@as(u32, 256), mc.n_routed_experts);
+    try std.testing.expectEqual(@as(u32, 512), mc.intermediate_size);
+    try std.testing.expectEqual(@as(u32, 256), mc.head_dim);
+    try std.testing.expectEqual(@as(?u32, 2), mc.ple_layer_id);
+    try std.testing.expectEqual(@as(u32, 128), mc.split_ngram_parts);
+    try std.testing.expectEqual(@as(f32, 0.25), mc.partial_rotary_factor);
+    try std.testing.expect(mc.mrope_interleaved);
+    try std.testing.expectEqualSlices(u32, &.{ 11, 11, 10 }, &mc.mrope_section);
+    try std.testing.expectEqual(@as(usize, 2), mc.eosTokenSlice().len);
+    try std.testing.expect(mc.isEosToken(248046));
+    try std.testing.expect(mc.isEosToken(248044));
+    try std.testing.expect(!mc.isEosToken(1));
+
+    const unquant = "{\"architectures\":[\"Qwen4MoeForConditionalGeneration\"],\"model_type\":\"qwen4_moe\",\"text_config\":{\"hidden_size\":2048,\"num_hidden_layers\":40,\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"num_experts\":256,\"moe_intermediate_size\":512}}";
+    const mc_unq = try parseConfigJson(std.testing.allocator, unquant);
+    try std.testing.expectEqual(QuantFormat.none, mc_unq.quant_format);
+    try std.testing.expectEqual(@as(u32, 0), mc_unq.quant_version);
 }
