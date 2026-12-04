@@ -1,0 +1,2208 @@
+const std = @import("std");
+const abi = @import("abi");
+const util = @import("util");
+const hal = @import("../../hal/hal.zig");
+const arena_mod = @import("../../mem/arena.zig");
+const hi2_v5 = @import("../../loader/hi2_v5.zig");
+const model_config = @import("../../loader/model_config.zig");
+const qwen4_cfg = @import("config.zig");
+const ngram = @import("ngram.zig");
+
+pub const Qwen4TestKernels = struct {
+    // HC
+    hc_expand: hal.KernelDesc,
+    hc_norm: hal.KernelDesc,
+    hc_silu_div: hal.KernelDesc,
+    hc_gate_mix: hal.KernelDesc,
+    hc_combine: hal.KernelDesc,
+    // PLE
+    ple_gate: hal.KernelDesc,
+    ple_conv_add: hal.KernelDesc,
+    // GDN
+    gdn_conv_silu: hal.KernelDesc,
+    gdn_step: hal.KernelDesc,
+    // QSA
+    qsa_prep: hal.KernelDesc,
+    qsa_idx_prep: hal.KernelDesc,
+    qsa_idx_ring_commit: hal.KernelDesc,
+    qsa_idx_topk: hal.KernelDesc,
+    qsa_attn: hal.KernelDesc,
+    // MoE + Embed
+    router_topk8: hal.KernelDesc,
+    moe_combine: hal.KernelDesc,
+    embed_int8: hal.KernelDesc,
+    // Reused Dense / HI2 v5
+    dense_gemv: hal.KernelDesc,
+    v5_fwht_quant: hal.KernelDesc,
+    v5_gemv_a8: hal.KernelDesc,
+    v5_gemm_a8: hal.KernelDesc,
+    moe_sort_tiles: hal.KernelDesc,
+};
+
+fn loadMod(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    hsaco_dir: []const u8,
+    name: []const u8,
+) !hal.ModuleHandle {
+    var path_buf: [512]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.hsaco", .{ hsaco_dir, name });
+    const elf = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(8 * 1024 * 1024));
+    defer allocator.free(elf);
+    return try device.loadHsaco(0, elf);
+}
+
+pub fn loadQwen4TestKernels(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    hsaco_dir: []const u8,
+) !Qwen4TestKernels {
+    const hc_mod = try loadMod(allocator, io, device, hsaco_dir, "qwen4_hc");
+    const ple_mod = try loadMod(allocator, io, device, hsaco_dir, "qwen4_ple");
+    const gdn_mod = try loadMod(allocator, io, device, hsaco_dir, "qwen4_gdn");
+    const qsa_mod = try loadMod(allocator, io, device, hsaco_dir, "qwen4_qsa");
+    const moe_mod = try loadMod(allocator, io, device, hsaco_dir, "qwen4_moe");
+    const common_mod = try loadMod(allocator, io, device, hsaco_dir, "common_ops");
+    const v5_mod = try loadMod(allocator, io, device, hsaco_dir, "hi2_v5");
+    const pa8_mod = try loadMod(allocator, io, device, hsaco_dir, "hi2_prefill_a8");
+
+    return .{
+        .hc_expand = try device.getKernel(hc_mod, "hix2_qwen4_hc_expand_f16"),
+        .hc_norm = try device.getKernel(hc_mod, "hix2_qwen4_hc_norm_f16"),
+        .hc_silu_div = try device.getKernel(hc_mod, "hix2_qwen4_hc_silu_div_f16"),
+        .hc_gate_mix = try device.getKernel(hc_mod, "hix2_qwen4_hc_gate_mix_f16"),
+        .hc_combine = try device.getKernel(hc_mod, "hix2_qwen4_hc_combine_f16"),
+        .ple_gate = try device.getKernel(ple_mod, "hix2_qwen4_ple_gate_f16"),
+        .ple_conv_add = try device.getKernel(ple_mod, "hix2_qwen4_ple_conv_add_f16"),
+        .gdn_conv_silu = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_conv_silu_f16"),
+        .gdn_step = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_step_f32"),
+        .qsa_prep = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_prep_f16"),
+        .qsa_idx_prep = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_prep_f16"),
+        .qsa_idx_ring_commit = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_ring_commit_f16"),
+        .qsa_idx_topk = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_topk"),
+        .qsa_attn = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_f16"),
+        .router_topk8 = try device.getKernel(moe_mod, "hix2_qwen4_router_topk8_f32"),
+        .moe_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_combine_f16"),
+        .embed_int8 = try device.getKernel(moe_mod, "hix2_qwen4_embed_int8_f16"),
+        .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
+        .v5_fwht_quant = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8"),
+        .v5_gemv_a8 = try device.getKernel(v5_mod, "hix2_v5_gemv_a8"),
+        .v5_gemm_a8 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8"),
+        .moe_sort_tiles = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
+    };
+}
+
+fn xs32(state: *u32) u32 {
+    var s = state.*;
+    if (s == 0) s = 1;
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    state.* = s;
+    return s;
+}
+
+fn fillDetF16(buf: []u16, seed: u32, scale: f64) void {
+    var s = seed;
+    for (buf) |*v| {
+        const r = @as(i32, @intCast(xs32(&s) % 199)) - 99;
+        v.* = @bitCast(@as(f16, @floatCast(@as(f64, @floatFromInt(r)) * scale)));
+    }
+}
+
+fn fillSmallF16(buf: []u16, seed: u32, bias: f64, scale: f64) void {
+    var s = seed;
+    for (buf) |*v| {
+        const r = @as(i32, @intCast(xs32(&s) % 101)) - 50;
+        v.* = @bitCast(@as(f16, @floatCast(bias + @as(f64, @floatFromInt(r)) * scale)));
+    }
+}
+
+const ErrStats = struct { rel_l2: f64, max_abs: f64 };
+
+fn compareF16VsF64(got: []const u16, ref: []const f64) ErrStats {
+    var diff2: f64 = 0.0;
+    var ref2: f64 = 0.0;
+    var ma: f64 = 0.0;
+    for (got, ref) |g_u, r| {
+        const g: f64 = util.common.f16BitsToF64(g_u);
+        const d = @abs(g - r);
+        diff2 += d * d;
+        ref2 += r * r;
+        ma = @max(ma, d);
+    }
+    return .{
+        .rel_l2 = if (ref2 > 0.0) @sqrt(diff2 / ref2) else @sqrt(diff2),
+        .max_abs = ma,
+    };
+}
+
+fn compareF32VsF64(got: []const f32, ref: []const f64) ErrStats {
+    var diff2: f64 = 0.0;
+    var ref2: f64 = 0.0;
+    var ma: f64 = 0.0;
+    for (got, ref) |g_f, r| {
+        const g: f64 = @floatCast(g_f);
+        const d = @abs(g - r);
+        diff2 += d * d;
+        ref2 += r * r;
+        ma = @max(ma, d);
+    }
+    return .{
+        .rel_l2 = if (ref2 > 0.0) @sqrt(diff2 / ref2) else @sqrt(diff2),
+        .max_abs = ma,
+    };
+}
+
+fn roundF16F64(x: f64) f64 {
+    return @floatCast(@as(f16, @floatCast(x)));
+}
+
+fn gemmaRmsNormF64(x: []const f64, w_f16: []const u16, out: []f64, eps: f64) void {
+    var sq: f64 = 0.0;
+    for (x) |v| sq += v * v;
+    const inv = 1.0 / @sqrt(sq / @as(f64, @floatFromInt(x.len)) + eps);
+    for (0..x.len) |i| {
+        const gw = 1.0 + util.common.f16BitsToF64(w_f16[i]);
+        out[i] = roundF16F64((x[i] * inv) * gw);
+    }
+}
+
+fn plainRmsNormF64(x: []const f64, w_f16: []const u16, out: []f64, eps: f64) void {
+    var sq: f64 = 0.0;
+    for (x) |v| sq += v * v;
+    const inv = 1.0 / @sqrt(sq / @as(f64, @floatFromInt(x.len)) + eps);
+    for (0..x.len) |i| {
+        out[i] = (x[i] * inv) * util.common.f16BitsToF64(w_f16[i]);
+    }
+}
+
+fn partialNeoxRopeInplaceF64(x: []f64, pos: u32, rotary_dim: usize, rope_theta: f64) void {
+    const half = rotary_dim / 2;
+    const pf: f64 = @floatFromInt(pos);
+    const rdf: f64 = @floatFromInt(rotary_dim);
+    for (0..half) |j| {
+        const freq = std.math.pow(f64, rope_theta, -2.0 * @as(f64, @floatFromInt(j)) / rdf);
+        const ang = pf * freq;
+        const cs = @cos(ang);
+        const sn = @sin(ang);
+        const a = x[j];
+        const b = x[j + half];
+        x[j] = roundF16F64(a * cs - b * sn);
+        x[j + half] = roundF16F64(a * sn + b * cs);
+    }
+    for (rotary_dim..x.len) |j| x[j] = roundF16F64(x[j]);
+}
+
+fn submitDenseMatmul(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: ?*hal.Signal,
+    kern: hal.KernelDesc,
+    x_va: u64,
+    w_va: u64,
+    out_va: u64,
+    m_tokens: u32,
+    n_rows: u32,
+    k_cols: u32,
+) !void {
+    const args = abi.Hix2DenseGemvArgs{
+        .x_va = x_va,
+        .w_va = w_va,
+        .out_f16_va = out_va,
+        .out_f32_va = 0,
+        .m_tokens = m_tokens,
+        .n_rows = n_rows,
+        .k_cols = k_cols,
+        .use_slc = 0,
+    };
+    try device.submitKernel(q, kern, .{ (n_rows + 1) / 2, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), sig);
+}
+
+fn denseMatmulF64(x: []const f64, w_f16: []const u16, out: []f64, m: usize, n: usize, k: usize) void {
+    for (0..m) |t| {
+        for (0..n) |r| {
+            var acc: f64 = 0.0;
+            for (0..k) |c| {
+                acc += x[t * k + c] * util.common.f16BitsToF64(w_f16[r * k + c]);
+            }
+            out[t * n + r] = roundF16F64(acc);
+        }
+    }
+}
+
+fn f16SliceToF64(src: []const u16, dst: []f64) void {
+    for (src, dst) |u, *d| d.* = util.common.f16BitsToF64(u);
+}
+
+// ---------------------------------------------------------------------------
+// 1. HyperConnections (expand + mix + combine + final mixer)
+// ---------------------------------------------------------------------------
+fn testHcSuite(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: *const Qwen4TestKernels,
+    arena: *arena_mod.VramArena,
+    m_tokens: u32,
+    out: anytype,
+) !void {
+    const saved = arena.mark();
+    defer arena.reset(saved);
+
+    const H: usize = 2048;
+    const HC: usize = 4;
+    const HCH: usize = HC * H;
+    const R_hc: usize = 256;
+    const M: usize = m_tokens;
+
+    const x_h = try allocator.alloc(u16, M * H);
+    defer allocator.free(x_h);
+    const sub_h = try allocator.alloc(u16, M * H);
+    defer allocator.free(sub_h);
+    const hc_nw = try allocator.alloc(u16, HCH);
+    defer allocator.free(hc_nw);
+    const w_down = try allocator.alloc(u16, R_hc * HCH);
+    defer allocator.free(w_down);
+    const w_up = try allocator.alloc(u16, HCH * R_hc);
+    defer allocator.free(w_up);
+    const w_inj = try allocator.alloc(u16, HC * HCH);
+    defer allocator.free(w_inj);
+    const mix_nw = try allocator.alloc(u16, HCH);
+    defer allocator.free(mix_nw);
+    const mix_down = try allocator.alloc(u16, R_hc * HCH);
+    defer allocator.free(mix_down);
+    const mix_up = try allocator.alloc(u16, HCH * R_hc);
+    defer allocator.free(mix_up);
+
+    fillDetF16(x_h, 0x101 + m_tokens, 0.012);
+    fillDetF16(sub_h, 0x102 + m_tokens, 0.010);
+    fillSmallF16(hc_nw, 0x103, 0.0, 0.004);
+    fillDetF16(w_down, 0x104, 0.002);
+    fillDetF16(w_up, 0x105, 0.004);
+    fillDetF16(w_inj, 0x106, 0.003);
+    fillSmallF16(mix_nw, 0x107, 0.0, 0.004);
+    fillDetF16(mix_down, 0x108, 0.002);
+    fillDetF16(mix_up, 0x109, 0.004);
+
+    const x_d = try arena.allocUpload(device, std.mem.sliceAsBytes(x_h), 128);
+    const sub_d = try arena.allocUpload(device, std.mem.sliceAsBytes(sub_h), 128);
+    const hc_nw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(hc_nw), 128);
+    const w_down_d = try arena.allocUpload(device, std.mem.sliceAsBytes(w_down), 128);
+    const w_up_d = try arena.allocUpload(device, std.mem.sliceAsBytes(w_up), 128);
+    const w_inj_d = try arena.allocUpload(device, std.mem.sliceAsBytes(w_inj), 128);
+    const mix_nw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(mix_nw), 128);
+    const mix_down_d = try arena.allocUpload(device, std.mem.sliceAsBytes(mix_down), 128);
+    const mix_up_d = try arena.allocUpload(device, std.mem.sliceAsBytes(mix_up), 128);
+
+    const s_d = try arena.alloc(M * HCH * 2, 128);
+    const s_hat_d = try arena.alloc(M * HCH * 2, 128);
+    const u_d = try arena.alloc(M * R_hc * 2, 128);
+    const g_log_d = try arena.alloc(M * HCH * 2, 128);
+    const inj_d = try arena.alloc(M * HC * 2, 128);
+    const blk_in_d = try arena.alloc(M * H * 2, 128);
+    const final_d = try arena.alloc(M * H * 2, 128);
+
+    // Expand -> Norm -> W_down -> silu_div -> W_up -> gate_mix + W_inj -> combine -> final mixer
+    const a_exp = abi.Hix2Qwen4HcExpandArgs{ .x_va = x_d.va, .out_va = s_d.va, .m_tokens = m_tokens, .hidden_size = H, .hc_count = HC, .pad = 0 };
+    try device.submitKernel(q, k.hc_expand, .{ m_tokens, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_exp), null);
+
+    const a_n1 = abi.Hix2Qwen4HcNormArgs{ .x_va = s_d.va, .weight_va = hc_nw_d.va, .out_va = s_hat_d.va, .m_tokens = m_tokens, .hidden_size = H, .hc_count = HC, .eps = 1.0e-6 };
+    try device.submitKernel(q, k.hc_norm, .{ m_tokens, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_n1), null);
+
+    try submitDenseMatmul(device, q, null, k.dense_gemv, s_hat_d.va, w_down_d.va, u_d.va, m_tokens, R_hc, HCH);
+
+    const a_sd1 = abi.Hix2Qwen4HcSiluDivArgs{ .x_io_va = u_d.va, .m_tokens = m_tokens, .dim = R_hc, .inv_scale = 0.25, .pad = 0 };
+    try device.submitKernel(q, k.hc_silu_div, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_sd1), null);
+
+    try submitDenseMatmul(device, q, null, k.dense_gemv, u_d.va, w_up_d.va, g_log_d.va, m_tokens, HCH, R_hc);
+    try submitDenseMatmul(device, q, null, k.dense_gemv, s_hat_d.va, w_inj_d.va, inj_d.va, m_tokens, HC, HCH);
+
+    const a_gm1 = abi.Hix2Qwen4HcGateMixArgs{ .s_hat_va = s_hat_d.va, .g_logits_va = g_log_d.va, .out_va = blk_in_d.va, .m_tokens = m_tokens, .hidden_size = H, .hc_count = HC, .inv_hc = 0.25 };
+    try device.submitKernel(q, k.hc_gate_mix, .{ m_tokens, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_gm1), null);
+
+    const a_cmb = abi.Hix2Qwen4HcCombineArgs{ .s_io_va = s_d.va, .sublayer_out_va = sub_d.va, .inj_logits_va = inj_d.va, .m_tokens = m_tokens, .hidden_size = H, .hc_count = HC, .inv_hc = 0.25 };
+    try device.submitKernel(q, k.hc_combine, .{ m_tokens, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_cmb), null);
+
+    const a_n2 = abi.Hix2Qwen4HcNormArgs{ .x_va = s_d.va, .weight_va = mix_nw_d.va, .out_va = s_hat_d.va, .m_tokens = m_tokens, .hidden_size = H, .hc_count = HC, .eps = 1.0e-6 };
+    try device.submitKernel(q, k.hc_norm, .{ m_tokens, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_n2), null);
+    try submitDenseMatmul(device, q, null, k.dense_gemv, s_hat_d.va, mix_down_d.va, u_d.va, m_tokens, R_hc, HCH);
+    try device.submitKernel(q, k.hc_silu_div, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_sd1), null);
+    try submitDenseMatmul(device, q, null, k.dense_gemv, u_d.va, mix_up_d.va, g_log_d.va, m_tokens, HCH, R_hc);
+    const a_gm2 = abi.Hix2Qwen4HcGateMixArgs{ .s_hat_va = s_hat_d.va, .g_logits_va = g_log_d.va, .out_va = final_d.va, .m_tokens = m_tokens, .hidden_size = H, .hc_count = HC, .inv_hc = 0.25 };
+    try device.submitKernel(q, k.hc_gate_mix, .{ m_tokens, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_gm2), sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+
+    const got_blk = try allocator.alloc(u16, M * H);
+    defer allocator.free(got_blk);
+    const got_fin = try allocator.alloc(u16, M * H);
+    defer allocator.free(got_fin);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got_blk), blk_in_d);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got_fin), final_d);
+
+    // CPU F64 oracle
+    const s_ref = try allocator.alloc(f64, M * HCH);
+    defer allocator.free(s_ref);
+    const s_hat_ref = try allocator.alloc(f64, M * HCH);
+    defer allocator.free(s_hat_ref);
+    const u_ref = try allocator.alloc(f64, M * R_hc);
+    defer allocator.free(u_ref);
+    const g_ref = try allocator.alloc(f64, M * HCH);
+    defer allocator.free(g_ref);
+    const inj_ref = try allocator.alloc(f64, M * HC);
+    defer allocator.free(inj_ref);
+    const blk_ref = try allocator.alloc(f64, M * H);
+    defer allocator.free(blk_ref);
+    const fin_ref = try allocator.alloc(f64, M * H);
+    defer allocator.free(fin_ref);
+
+    for (0..M) |t| {
+        for (0..HC) |c| {
+            for (0..H) |i| s_ref[(t * HC + c) * H + i] = util.common.f16BitsToF64(x_h[t * H + i]);
+            gemmaRmsNormF64(s_ref[(t * HC + c) * H ..][0..H], hc_nw[c * H ..][0..H], s_hat_ref[(t * HC + c) * H ..][0..H], 1.0e-6);
+        }
+    }
+    denseMatmulF64(s_hat_ref, w_down, u_ref, M, R_hc, HCH);
+    for (u_ref) |*v| {
+        const sv = v.* * 0.25;
+        v.* = roundF16F64(sv / (1.0 + @exp(-sv)));
+    }
+    denseMatmulF64(u_ref, w_up, g_ref, M, HCH, R_hc);
+    denseMatmulF64(s_hat_ref, w_inj, inj_ref, M, HC, HCH);
+
+    for (0..M) |t| {
+        for (0..H) |i| {
+            var acc: f64 = 0.0;
+            for (0..HC) |c| {
+                const gl = g_ref[(t * HC + c) * H + i];
+                acc += (1.0 / (1.0 + @exp(-gl))) * s_hat_ref[(t * HC + c) * H + i];
+            }
+            blk_ref[t * H + i] = roundF16F64(acc * 0.25);
+        }
+        for (0..HC) |c| {
+            const iv = inj_ref[t * HC + c] * 0.25;
+            const alpha = 2.0 / (1.0 + @exp(-iv));
+            for (0..H) |i| {
+                const idx = (t * HC + c) * H + i;
+                s_ref[idx] = roundF16F64(s_ref[idx] + alpha * util.common.f16BitsToF64(sub_h[t * H + i]));
+            }
+            gemmaRmsNormF64(s_ref[(t * HC + c) * H ..][0..H], mix_nw[c * H ..][0..H], s_hat_ref[(t * HC + c) * H ..][0..H], 1.0e-6);
+        }
+    }
+    denseMatmulF64(s_hat_ref, mix_down, u_ref, M, R_hc, HCH);
+    for (u_ref) |*v| {
+        const sv = v.* * 0.25;
+        v.* = roundF16F64(sv / (1.0 + @exp(-sv)));
+    }
+    denseMatmulF64(u_ref, mix_up, g_ref, M, HCH, R_hc);
+    for (0..M) |t| {
+        for (0..H) |i| {
+            var acc: f64 = 0.0;
+            for (0..HC) |c| {
+                const gl = g_ref[(t * HC + c) * H + i];
+                acc += (1.0 / (1.0 + @exp(-gl))) * s_hat_ref[(t * HC + c) * H + i];
+            }
+            fin_ref[t * H + i] = roundF16F64(acc * 0.25);
+        }
+    }
+
+    const st_blk = compareF16VsF64(got_blk, blk_ref);
+    const st_fin = compareF16VsF64(got_fin, fin_ref);
+    if (st_blk.rel_l2 > 2.0e-3 or st_fin.rel_l2 > 2.0e-3) {
+        try out.print("[FAIL] qwen4_hc (M={d}): blk_rel={e:.3} fin_rel={e:.3}\n", .{ M, st_blk.rel_l2, st_fin.rel_l2 });
+        return error.VerificationFailed;
+    }
+    try out.print("[PASS] qwen4_hc (M={d}, HC=4, H=2048): blk_rel={e:.3} fin_rel={e:.3}\n", .{ M, st_blk.rel_l2, st_fin.rel_l2 });
+}
+
+// ---------------------------------------------------------------------------
+// 2. PLE + NGram + Dilated Causal Conv1d (dilation=3, K=4, state_len=9)
+// ---------------------------------------------------------------------------
+fn testPleSuite(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: *const Qwen4TestKernels,
+    arena: *arena_mod.VramArena,
+    out: anytype,
+) !void {
+    const saved = arena.mark();
+    defer arena.reset(saved);
+
+    const H: usize = 2048;
+    const HC: usize = 4;
+    const HCH: usize = HC * H;
+    const K_conv: usize = 4;
+    const Dil: usize = 3;
+    const StateLen: usize = (K_conv - 1) * Dil; // 9
+    const M_pre: usize = 12;
+    const M_dec: usize = 4;
+    const M_tot: usize = M_pre + M_dec;
+
+    // Synthesize 2 int8row NGram shards and compute row_ids for 16 tokens
+    const head_sizes = [_]i64{ 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79 };
+    const off_res = try ngram.computeNgramOffsets(allocator, &head_sizes);
+    defer allocator.free(off_res.offsets);
+    const mults = try ngram.computeLayerMultipliers(allocator, 3, 248_320, 1234, 0);
+    defer allocator.free(mults);
+    const spec = ngram.computeTableSpec(&head_sizes, 2, 128, 128);
+
+    const s0_i8 = try allocator.alloc(i8, spec.shard_rows * 128);
+    defer allocator.free(s0_i8);
+    const s0_sc = try allocator.alloc(u16, spec.shard_rows);
+    defer allocator.free(s0_sc);
+    const s1_i8 = try allocator.alloc(i8, spec.shard_rows * 128);
+    defer allocator.free(s1_i8);
+    const s1_sc = try allocator.alloc(u16, spec.shard_rows);
+    defer allocator.free(s1_sc);
+
+    var rng: u32 = 0x202;
+    for (0..spec.shard_rows) |r| {
+        s0_sc[r] = @bitCast(@as(f16, 0.01));
+        s1_sc[r] = @bitCast(@as(f16, 0.01));
+        for (0..128) |d| {
+            s0_i8[r * 128 + d] = @intCast(@as(i32, @intCast(xs32(&rng) % 21)) - 10);
+            s1_i8[r * 128 + d] = @intCast(@as(i32, @intCast(xs32(&rng) % 21)) - 10);
+        }
+    }
+    const views = [_]ngram.ShardInt8View{
+        .{ .rows = spec.shard_rows, .row_i8 = s0_i8, .row_scale_f16 = s0_sc },
+        .{ .rows = spec.shard_rows, .row_i8 = s1_i8, .row_scale_f16 = s1_sc },
+    };
+
+    const toks = [_]u32{ 11, 22, 33, 248_044, 44, 55, 66, 77, 88, 99, 111, 222, 333, 444, 555, 666 };
+    const rids = try allocator.alloc(u64, M_tot * 16);
+    defer allocator.free(rids);
+    try ngram.computeTokenNgramRowIds(&toks, 248_044, 3, 8, mults, &head_sizes, off_res.offsets, rids);
+
+    const E_f16 = try allocator.alloc(u16, M_tot * 2048);
+    defer allocator.free(E_f16);
+    try ngram.gatherInt8ShardsToF16(rids, &views, spec, E_f16);
+
+    const h_all = try allocator.alloc(u16, M_tot * HCH);
+    defer allocator.free(h_all);
+    const key_proj = try allocator.alloc(u16, HCH * 2048);
+    defer allocator.free(key_proj);
+    const val_proj = try allocator.alloc(u16, H * 2048);
+    defer allocator.free(val_proj);
+    const nw_k = try allocator.alloc(u16, HCH);
+    defer allocator.free(nw_k);
+    const nw_q = try allocator.alloc(u16, HCH);
+    defer allocator.free(nw_q);
+    const nw_c = try allocator.alloc(u16, HCH);
+    defer allocator.free(nw_c);
+    const conv_w = try allocator.alloc(u16, HCH * K_conv);
+    defer allocator.free(conv_w);
+
+    fillDetF16(h_all, 0x203, 0.015);
+    fillDetF16(key_proj, 0x204, 0.005);
+    fillDetF16(val_proj, 0x205, 0.006);
+    fillSmallF16(nw_k, 0x206, 0.0, 0.004);
+    fillSmallF16(nw_q, 0x207, 0.0, 0.004);
+    fillSmallF16(nw_c, 0x208, 0.0, 0.004);
+    fillDetF16(conv_w, 0x209, 0.012);
+
+    const kp_d = try arena.allocUpload(device, std.mem.sliceAsBytes(key_proj), 128);
+    const vp_d = try arena.allocUpload(device, std.mem.sliceAsBytes(val_proj), 128);
+    const nwk_d = try arena.allocUpload(device, std.mem.sliceAsBytes(nw_k), 128);
+    const nwq_d = try arena.allocUpload(device, std.mem.sliceAsBytes(nw_q), 128);
+    const nwc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(nw_c), 128);
+    const cw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(conv_w), 128);
+
+    const conv_st_d = try arena.alloc(HCH * StateLen * 2, 128);
+    try arena.zeroSlice(allocator, device, conv_st_d);
+
+    const E_d = try arena.allocUpload(device, std.mem.sliceAsBytes(E_f16), 128);
+    const h_d = try arena.allocUpload(device, std.mem.sliceAsBytes(h_all), 128);
+    const k_buf_d = try arena.alloc(M_pre * HCH * 2, 128);
+    const v_buf_d = try arena.alloc(M_pre * H * 2, 128);
+    const gated_d = try arena.alloc(M_pre * HCH * 2, 128);
+    const cin_d = try arena.alloc(M_pre * HCH * 2, 128);
+
+    // Run prefill M=12, then 4 sequential M=1 decode steps!
+    const chunks = [_]struct { start: usize, len: usize }{
+        .{ .start = 0, .len = M_pre },
+        .{ .start = M_pre + 0, .len = 1 },
+        .{ .start = M_pre + 1, .len = 1 },
+        .{ .start = M_pre + 2, .len = 1 },
+        .{ .start = M_pre + 3, .len = 1 },
+    };
+
+    for (chunks, 0..) |ch, ci| {
+        const m_u: u32 = @intCast(ch.len);
+        const e_va = E_d.va + ch.start * 2048 * 2;
+        const h_va = h_d.va + ch.start * HCH * 2;
+        try submitDenseMatmul(device, q, null, k.dense_gemv, e_va, kp_d.va, k_buf_d.va, m_u, HCH, 2048);
+        try submitDenseMatmul(device, q, null, k.dense_gemv, e_va, vp_d.va, v_buf_d.va, m_u, H, 2048);
+
+        const a_pg = abi.Hix2Qwen4PleGateArgs{
+            .h_in_va = h_va,
+            .key_va = k_buf_d.va,
+            .value_va = v_buf_d.va,
+            .norm_key_w_va = nwk_d.va,
+            .norm_query_w_va = nwq_d.va,
+            .norm_conv_w_va = nwc_d.va,
+            .gated_out_va = gated_d.va,
+            .conv_in_out_va = cin_d.va,
+            .m_tokens = m_u,
+            .hidden_size = H,
+            .hc_count = HC,
+            .eps = 1.0e-6,
+        };
+        try device.submitKernel(q, k.ple_gate, .{ m_u, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_pg), null);
+
+        const a_pc = abi.Hix2Qwen4PleConvAddArgs{
+            .h_io_va = h_va,
+            .gated_va = gated_d.va,
+            .conv_in_va = cin_d.va,
+            .conv_w_va = cw_d.va,
+            .conv_state_io_va = conv_st_d.va,
+            .m_tokens = m_u,
+            .total_dim = HCH,
+            .kernel_size = K_conv,
+            .dilation = Dil,
+            .update_state = 1,
+            .pad = 0,
+        };
+        const maybe_sig: ?*hal.Signal = if (ci == chunks.len - 1) sig else null;
+        try device.submitKernel(q, k.ple_conv_add, .{ HCH / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_pc), maybe_sig);
+    }
+    try device.waitSignal(q, sig, 5_000_000_000);
+
+    const got_h = try allocator.alloc(u16, M_tot * HCH);
+    defer allocator.free(got_h);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got_h), h_d);
+
+    // CPU F64 oracle across all M_tot=16 tokens cleanly!
+    const E_f64 = try allocator.alloc(f64, M_tot * 2048);
+    defer allocator.free(E_f64);
+    f16SliceToF64(E_f16, E_f64);
+    const K_ref = try allocator.alloc(f64, M_tot * HCH);
+    defer allocator.free(K_ref);
+    const V_ref = try allocator.alloc(f64, M_tot * H);
+    defer allocator.free(V_ref);
+    denseMatmulF64(E_f64, key_proj, K_ref, M_tot, HCH, 2048);
+    denseMatmulF64(E_f64, val_proj, V_ref, M_tot, H, 2048);
+
+    const h_ref = try allocator.alloc(f64, M_tot * HCH);
+    defer allocator.free(h_ref);
+    f16SliceToF64(h_all, h_ref);
+    const gated_ref = try allocator.alloc(f64, M_tot * HCH);
+    defer allocator.free(gated_ref);
+    const cin_ref = try allocator.alloc(f64, M_tot * HCH);
+    defer allocator.free(cin_ref);
+
+    var kn_tmp: [H]f64 = undefined;
+    var qn_tmp: [H]f64 = undefined;
+    for (0..M_tot) |t| {
+        for (0..HC) |s| {
+            const soff = (t * HC + s) * H;
+            gemmaRmsNormF64(K_ref[soff..][0..H], nw_k[s * H ..][0..H], &kn_tmp, 1.0e-6);
+            gemmaRmsNormF64(h_ref[soff..][0..H], nw_q[s * H ..][0..H], &qn_tmp, 1.0e-6);
+            var dot_kq: f64 = 0.0;
+            for (0..H) |i| dot_kq += kn_tmp[i] * qn_tmp[i];
+            const d = dot_kq / @sqrt(@as(f64, @floatFromInt(H)));
+            const sgn: f64 = if (d > 0.0) 1.0 else if (d < 0.0) -1.0 else 0.0;
+            const g = 1.0 / (1.0 + @exp(-(sgn * @sqrt(@max(@abs(d), 1.0e-6)))));
+            for (0..H) |i| gated_ref[soff + i] = roundF16F64(g * V_ref[t * H + i]);
+            gemmaRmsNormF64(gated_ref[soff..][0..H], nw_c[s * H ..][0..H], cin_ref[soff..][0..H], 1.0e-6);
+        }
+    }
+    for (0..M_tot) |t| {
+        for (0..HCH) |c| {
+            var y: f64 = 0.0;
+            for (0..K_conv) |kk| {
+                const st_t: isize = @as(isize, @intCast(t)) - @as(isize, @intCast((K_conv - 1 - kk) * Dil));
+                const xv: f64 = if (st_t >= 0) cin_ref[@as(usize, @intCast(st_t)) * HCH + c] else 0.0;
+                y += util.common.f16BitsToF64(conv_w[c * K_conv + kk]) * xv;
+            }
+            const yr = roundF16F64(y);
+            const act = yr / (1.0 + @exp(-yr));
+            const idx = t * HCH + c;
+            h_ref[idx] = roundF16F64(h_ref[idx] + gated_ref[idx] + act);
+        }
+    }
+
+    const st_ple = compareF16VsF64(got_h, h_ref);
+    if (st_ple.rel_l2 > 2.5e-3) {
+        try out.print("[FAIL] qwen4_ple (M=12+4, dil=3): rel_l2={e:.3} max_abs={e:.3}\n", .{ st_ple.rel_l2, st_ple.max_abs });
+        return error.VerificationFailed;
+    }
+    try out.print("[PASS] qwen4_ple (M=12+4, dil=3, ngram=16h): rel_l2={e:.3} max_abs={e:.3}\n", .{ st_ple.rel_l2, st_ple.max_abs });
+}
+
+// ---------------------------------------------------------------------------
+// 3. Gated DeltaNet (linear_attention, M=6 prefill + 3 decode, sigmoid & silu)
+// ---------------------------------------------------------------------------
+fn testGdnCase(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: *const Qwen4TestKernels,
+    arena: *arena_mod.VramArena,
+    gate_type: model_config.OutputGateKind,
+    label: []const u8,
+    out: anytype,
+) !void {
+    const saved = arena.mark();
+    defer arena.reset(saved);
+
+    const H_k: usize = 16;
+    const H_v: usize = 32;
+    const D: usize = 128;
+    const Kdim: usize = H_k * D; // 2048
+    const Vdim: usize = H_v * D; // 4096
+    const C: usize = 2 * Kdim + Vdim; // 8192
+    const M_pre: usize = 6;
+    const M_tot: usize = 9;
+
+    const qkv_all = try allocator.alloc(u16, M_tot * C);
+    defer allocator.free(qkv_all);
+    const z_all = try allocator.alloc(u16, M_tot * Vdim);
+    defer allocator.free(z_all);
+    const a_all = try allocator.alloc(u16, M_tot * H_v);
+    defer allocator.free(a_all);
+    const b_all = try allocator.alloc(u16, M_tot * H_v);
+    defer allocator.free(b_all);
+    const conv_w = try allocator.alloc(u16, C * 4);
+    defer allocator.free(conv_w);
+    const a_log = try allocator.alloc(f32, H_v);
+    defer allocator.free(a_log);
+    const dt_bias = try allocator.alloc(u16, H_v);
+    defer allocator.free(dt_bias);
+    const norm_w = try allocator.alloc(u16, D);
+    defer allocator.free(norm_w);
+
+    fillDetF16(qkv_all, 0x301 + @intFromEnum(gate_type), 0.015);
+    fillDetF16(z_all, 0x302, 0.02);
+    fillDetF16(a_all, 0x303, 0.01);
+    fillDetF16(b_all, 0x304, 0.01);
+    fillDetF16(conv_w, 0x305, 0.015);
+    fillSmallF16(dt_bias, 0x306, -0.5, 0.01);
+    fillSmallF16(norm_w, 0x307, 1.0, 0.005); // plain weight centered near 1.0!
+    for (a_log, 0..) |*al, hv| al.* = -1.5 + 0.05 * @as(f32, @floatFromInt(hv % 11));
+
+    const qkv_d = try arena.allocUpload(device, std.mem.sliceAsBytes(qkv_all), 128);
+    const z_d = try arena.allocUpload(device, std.mem.sliceAsBytes(z_all), 128);
+    const a_d = try arena.allocUpload(device, std.mem.sliceAsBytes(a_all), 128);
+    const b_d = try arena.allocUpload(device, std.mem.sliceAsBytes(b_all), 128);
+    const cw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(conv_w), 128);
+    const alog_d = try arena.allocUpload(device, std.mem.sliceAsBytes(a_log), 128);
+    const dt_d = try arena.allocUpload(device, std.mem.sliceAsBytes(dt_bias), 128);
+    const nw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(norm_w), 128);
+
+    const cst_d = try arena.alloc(C * 3 * 2, 128);
+    try arena.zeroSlice(allocator, device, cst_d);
+    const s_d = try arena.alloc(H_v * D * D * 4, 256);
+    try arena.zeroSlice(allocator, device, s_d);
+    const out_d = try arena.alloc(M_tot * Vdim * 2, 128);
+
+    const q_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
+    const chunks = [_]struct { start: usize, len: usize }{
+        .{ .start = 0, .len = M_pre },
+        .{ .start = M_pre + 0, .len = 1 },
+        .{ .start = M_pre + 1, .len = 1 },
+        .{ .start = M_pre + 2, .len = 1 },
+    };
+    for (chunks, 0..) |ch, ci| {
+        const m_u: u32 = @intCast(ch.len);
+        const c_args = abi.Hix2Qwen4GdnConvSiluArgs{
+            .qkv_io_va = qkv_d.va + ch.start * C * 2,
+            .conv_w_va = cw_d.va,
+            .conv_state_io_va = cst_d.va,
+            .m_tokens = m_u,
+            .channels = C,
+            .kernel_size = 4,
+            .update_state = 1,
+        };
+        try device.submitKernel(q, k.gdn_conv_silu, .{ C / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&c_args), null);
+
+        const s_args = abi.Hix2Qwen4GdnStepArgs{
+            .qkv_va = qkv_d.va + ch.start * C * 2,
+            .z_va = z_d.va + ch.start * Vdim * 2,
+            .a_va = a_d.va + ch.start * H_v * 2,
+            .b_va = b_d.va + ch.start * H_v * 2,
+            .a_log_va = alog_d.va,
+            .dt_bias_va = dt_d.va,
+            .norm_w_va = nw_d.va,
+            .state_io_va = s_d.va,
+            .out_va = out_d.va + ch.start * Vdim * 2,
+            .m_tokens = m_u,
+            .num_k_heads = H_k,
+            .num_v_heads = H_v,
+            .head_dim = D,
+            .update_state = 1,
+            .output_gate_type = @intFromEnum(gate_type),
+            .eps = 1.0e-6,
+            .q_scale = q_scale,
+        };
+        const maybe_sig: ?*hal.Signal = if (ci == chunks.len - 1) sig else null;
+        try device.submitKernel(q, k.gdn_step, .{ H_v, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&s_args), maybe_sig);
+    }
+    try device.waitSignal(q, sig, 5_000_000_000);
+
+    const got_out = try allocator.alloc(u16, M_tot * Vdim);
+    defer allocator.free(got_out);
+    const got_state = try allocator.alloc(f32, H_v * D * D);
+    defer allocator.free(got_state);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got_out), out_d);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got_state), s_d);
+
+    // CPU F64 oracle across all 9 tokens
+    const qkv_conv = try allocator.alloc(f64, M_tot * C);
+    defer allocator.free(qkv_conv);
+    for (0..M_tot) |t| {
+        for (0..C) |c| {
+            var y: f64 = 0.0;
+            for (0..4) |kk| {
+                const st_t: isize = @as(isize, @intCast(t)) - @as(isize, @intCast(3 - kk));
+                const xv: f64 = if (st_t >= 0) util.common.f16BitsToF64(qkv_all[@as(usize, @intCast(st_t)) * C + c]) else 0.0;
+                y += util.common.f16BitsToF64(conv_w[c * 4 + kk]) * xv;
+            }
+            qkv_conv[t * C + c] = roundF16F64(y / (1.0 + @exp(-y)));
+        }
+    }
+
+    const s_ref = try allocator.alloc(f64, H_v * D * D);
+    defer allocator.free(s_ref);
+    @memset(s_ref, 0.0);
+    const out_ref = try allocator.alloc(f64, M_tot * Vdim);
+    defer allocator.free(out_ref);
+
+    var qh: [D]f64 = undefined;
+    var kh: [D]f64 = undefined;
+    var yv: [D]f64 = undefined;
+    var yn: [D]f64 = undefined;
+    const inv_sqrt_d: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(D)));
+
+    for (0..M_tot) |t| {
+        for (0..H_v) |hv| {
+            const hk = hv / 2;
+            var sq_q: f64 = 0.0;
+            var sq_k: f64 = 0.0;
+            for (0..D) |i| {
+                const qv = qkv_conv[t * C + hk * D + i];
+                const kv = qkv_conv[t * C + Kdim + hk * D + i];
+                sq_q += qv * qv;
+                sq_k += kv * kv;
+            }
+            const iq = inv_sqrt_d / @sqrt(sq_q + 1.0e-6);
+            const ik = 1.0 / @sqrt(sq_k + 1.0e-6);
+            for (0..D) |i| {
+                qh[i] = qkv_conv[t * C + hk * D + i] * iq;
+                kh[i] = qkv_conv[t * C + Kdim + hk * D + i] * ik;
+            }
+            const av = util.common.f16BitsToF64(a_all[t * H_v + hv]);
+            const bv = util.common.f16BitsToF64(b_all[t * H_v + hv]);
+            const x_dt = av + util.common.f16BitsToF64(dt_bias[hv]);
+            const sp = if (x_dt > 20.0) x_dt else @log(1.0 + @exp(x_dt));
+            const decay = @exp(-@exp(@as(f64, @floatCast(a_log[hv]))) * sp);
+            const beta = 1.0 / (1.0 + @exp(-bv));
+
+            const S = s_ref[hv * D * D ..][0 .. D * D];
+            for (0..D) |j| {
+                var vp: f64 = 0.0;
+                for (0..D) |m| {
+                    S[j * D + m] *= decay;
+                    vp += S[j * D + m] * kh[m];
+                }
+                const vv = qkv_conv[t * C + 2 * Kdim + hv * D + j];
+                const delta = beta * (vv - vp);
+                var yj: f64 = 0.0;
+                for (0..D) |m| {
+                    S[j * D + m] += delta * kh[m];
+                    yj += S[j * D + m] * qh[m];
+                }
+                yv[j] = yj;
+            }
+            plainRmsNormF64(&yv, norm_w, &yn, 1.0e-6);
+            for (0..D) |i| {
+                const zv = util.common.f16BitsToF64(z_all[t * Vdim + hv * D + i]);
+                const sz = 1.0 / (1.0 + @exp(-zv));
+                const gate = if (gate_type == .silu) (zv * sz) else sz;
+                out_ref[t * Vdim + hv * D + i] = roundF16F64(yn[i] * gate);
+            }
+        }
+    }
+
+    const st_out = compareF16VsF64(got_out, out_ref);
+    const st_st = compareF32VsF64(got_state, s_ref);
+    if (st_out.rel_l2 > 2.0e-3 or st_st.rel_l2 > 5.0e-4) {
+        try out.print("[FAIL] qwen4_gdn ({s}): out_rel={e:.3} state_rel={e:.3}\n", .{ label, st_out.rel_l2, st_st.rel_l2 });
+        return error.VerificationFailed;
+    }
+    try out.print("[PASS] qwen4_gdn ({s}, M=6+3): out_rel={e:.3} state_rel={e:.3}\n", .{ label, st_out.rel_l2, st_st.rel_l2 });
+}
+
+// ---------------------------------------------------------------------------
+// 4. QSA Full Attention (prep + dense prefill/decode + sparse indexer top-K)
+// ---------------------------------------------------------------------------
+fn testQsaSuite(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: *const Qwen4TestKernels,
+    arena: *arena_mod.VramArena,
+    out: anytype,
+) !void {
+    const saved = arena.mark();
+    defer arena.reset(saved);
+
+    // Part A: qsa_prep + qsa_idx_prep + dense attn across M=16 + 2 + M=6 = 24 tokens
+    {
+        const H_q: usize = 16;
+        const H_kv: usize = 2;
+        const D: usize = 256;
+        const Rdim: usize = 64;
+        const BlkSz: usize = 16;
+        const M_tot: usize = 24;
+        const I_h: usize = 4;
+        const I_d: usize = 128;
+        const R_comp: usize = 4;
+        const theta: f32 = 10_000_000.0;
+
+        const qg_all = try allocator.alloc(u16, M_tot * H_q * 2 * D);
+        defer allocator.free(qg_all);
+        const k_all = try allocator.alloc(u16, M_tot * H_kv * D);
+        defer allocator.free(k_all);
+        const v_all = try allocator.alloc(u16, M_tot * H_kv * D);
+        defer allocator.free(v_all);
+        const qnw = try allocator.alloc(u16, D);
+        defer allocator.free(qnw);
+        const knw = try allocator.alloc(u16, D);
+        defer allocator.free(knw);
+        const qk_idx_all = try allocator.alloc(u16, M_tot * (I_h + 1) * I_d);
+        defer allocator.free(qk_idx_all);
+        const idx_qw = try allocator.alloc(u16, I_d);
+        defer allocator.free(idx_qw);
+        const idx_kw = try allocator.alloc(u16, I_d);
+        defer allocator.free(idx_kw);
+
+        fillDetF16(qg_all, 0x401, 0.015);
+        fillDetF16(k_all, 0x402, 0.015);
+        fillDetF16(v_all, 0x403, 0.015);
+        fillSmallF16(qnw, 0x404, 0.0, 0.004);
+        fillSmallF16(knw, 0x405, 0.0, 0.004);
+        fillDetF16(qk_idx_all, 0x406, 0.015);
+        fillSmallF16(idx_qw, 0x407, 0.0, 0.004);
+        fillSmallF16(idx_kw, 0x408, 0.0, 0.004);
+
+        const blk_tbl = [_]u32{ 1, 0 }; // Non-identity block table to test indirect lookup!
+
+        const qg_d = try arena.allocUpload(device, std.mem.sliceAsBytes(qg_all), 128);
+        const k_d = try arena.allocUpload(device, std.mem.sliceAsBytes(k_all), 128);
+        const v_d = try arena.allocUpload(device, std.mem.sliceAsBytes(v_all), 128);
+        const qnw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(qnw), 128);
+        const knw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(knw), 128);
+        const bt_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&blk_tbl), 128);
+        const kv_pool_d = try arena.alloc(2 * 2 * H_kv * BlkSz * D * 2, 256);
+        try arena.zeroSlice(allocator, device, kv_pool_d);
+
+        const q_out_d = try arena.alloc(M_tot * H_q * D * 2, 128);
+        const gate_out_d = try arena.alloc(M_tot * H_q * D * 2, 128);
+        const attn_out_d = try arena.alloc(M_tot * H_q * D * 2, 128);
+
+        const qki_d = try arena.allocUpload(device, std.mem.sliceAsBytes(qk_idx_all), 128);
+        const iqw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(idx_qw), 128);
+        const ikw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(idx_kw), 128);
+        const idx_q_d = try arena.alloc(M_tot * I_h * I_d * 2, 128);
+        const idx_ring_d = try arena.alloc(R_comp * I_d * 2, 128);
+        const k_comp_d = try arena.alloc((M_tot / R_comp) * I_d * 2, 128);
+
+        // Chunks crossing compress_ratio=4 boundaries: [0..14), [14..18), [18..24)
+        const splits = [_]struct { s: u32, m: u32 }{
+            .{ .s = 0, .m = 14 },
+            .{ .s = 14, .m = 4 },
+            .{ .s = 18, .m = 6 },
+        };
+        for (splits, 0..) |sp, si| {
+            const p_args = abi.Hix2Qwen4QsaPrepArgs{
+                .q_gate_va = qg_d.va + sp.s * H_q * 2 * D * 2,
+                .k_va = k_d.va + sp.s * H_kv * D * 2,
+                .v_va = v_d.va + sp.s * H_kv * D * 2,
+                .q_norm_w_va = qnw_d.va,
+                .k_norm_w_va = knw_d.va,
+                .q_out_va = q_out_d.va + sp.s * H_q * D * 2,
+                .gate_out_va = gate_out_d.va + sp.s * H_q * D * 2,
+                .kv_pool_va = kv_pool_d.va,
+                .block_table_va = bt_d.va,
+                .m_tokens = sp.m,
+                .pos_start = sp.s,
+                .num_q_heads = H_q,
+                .num_kv_heads = H_kv,
+                .head_dim = D,
+                .rotary_dim = Rdim,
+                .block_size = BlkSz,
+                .rope_theta = theta,
+                .eps = 1.0e-6,
+                .pad = 0,
+            };
+            try device.submitKernel(q, k.qsa_prep, .{ sp.m, H_q + H_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&p_args), null);
+
+            const ip_args = abi.Hix2Qwen4QsaIdxPrepArgs{
+                .qk_idx_va = qki_d.va + sp.s * (I_h + 1) * I_d * 2,
+                .q_ln_w_va = iqw_d.va,
+                .k_ln_w_va = ikw_d.va,
+                .q_out_va = idx_q_d.va + sp.s * I_h * I_d * 2,
+                .k_raw_ring_va = idx_ring_d.va,
+                .k_comp_va = k_comp_d.va,
+                .m_tokens = sp.m,
+                .pos_start = sp.s,
+                .idx_n_heads = I_h,
+                .idx_head_dim = I_d,
+                .compress_ratio = R_comp,
+                .rotary_dim = Rdim,
+                .rope_theta = theta,
+                .eps = 1.0e-6,
+            };
+            try device.submitKernel(q, k.qsa_idx_prep, .{ sp.m, I_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ip_args), null);
+            try device.submitKernel(q, k.qsa_idx_ring_commit, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ip_args), null);
+
+            const att_args = abi.Hix2Qwen4QsaAttnArgs{
+                .q_va = q_out_d.va + sp.s * H_q * D * 2,
+                .gate_va = gate_out_d.va + sp.s * H_q * D * 2,
+                .kv_pool_va = kv_pool_d.va,
+                .block_table_va = bt_d.va,
+                .sel_blocks_va = 0,
+                .sel_counts_va = 0,
+                .out_va = attn_out_d.va + sp.s * H_q * D * 2,
+                .m_tokens = sp.m,
+                .pos_start = sp.s,
+                .seq_len_total = sp.s + sp.m,
+                .num_q_heads = H_q,
+                .num_kv_heads = H_kv,
+                .head_dim = D,
+                .block_size = BlkSz,
+                .compress_ratio = R_comp,
+                .max_sel_blocks = 512,
+                .use_sparse = 0,
+                .attn_scale = 1.0 / 16.0,
+                .pad = 0,
+            };
+            const maybe_sig: ?*hal.Signal = if (si == splits.len - 1) sig else null;
+            try device.submitKernel(q, k.qsa_attn, .{ sp.m, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&att_args), maybe_sig);
+        }
+        try device.waitSignal(q, sig, 5_000_000_000);
+
+        const got_attn = try allocator.alloc(u16, M_tot * H_q * D);
+        defer allocator.free(got_attn);
+        const got_kc = try allocator.alloc(u16, (M_tot / R_comp) * I_d);
+        defer allocator.free(got_kc);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_attn), attn_out_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_kc), k_comp_d);
+
+        // CPU F64 oracle for dense QSA + k_comp
+        const Q_ref = try allocator.alloc(f64, M_tot * H_q * D);
+        defer allocator.free(Q_ref);
+        const G_ref = try allocator.alloc(f64, M_tot * H_q * D);
+        defer allocator.free(G_ref);
+        const K_ref = try allocator.alloc(f64, M_tot * H_kv * D);
+        defer allocator.free(K_ref);
+        const attn_ref = try allocator.alloc(f64, M_tot * H_q * D);
+        defer allocator.free(attn_ref);
+
+        var tmp256: [D]f64 = undefined;
+        for (0..M_tot) |t| {
+            for (0..H_q) |h| {
+                const qg_base = (t * H_q * 2 + h * 2) * D;
+                for (0..D) |d| {
+                    tmp256[d] = util.common.f16BitsToF64(qg_all[qg_base + d]);
+                    G_ref[(t * H_q + h) * D + d] = util.common.f16BitsToF64(qg_all[qg_base + D + d]);
+                }
+                gemmaRmsNormF64(&tmp256, qnw, Q_ref[(t * H_q + h) * D ..][0..D], 1.0e-6);
+                partialNeoxRopeInplaceF64(Q_ref[(t * H_q + h) * D ..][0..D], @intCast(t), Rdim, theta);
+            }
+            for (0..H_kv) |kh| {
+                const k_base = (t * H_kv + kh) * D;
+                for (0..D) |d| tmp256[d] = util.common.f16BitsToF64(k_all[k_base + d]);
+                gemmaRmsNormF64(&tmp256, knw, K_ref[k_base..][0..D], 1.0e-6);
+                partialNeoxRopeInplaceF64(K_ref[k_base..][0..D], @intCast(t), Rdim, theta);
+            }
+        }
+        var scores_b: [M_tot]f64 = undefined;
+        for (0..M_tot) |t| {
+            for (0..H_q) |h| {
+                const kh = h / 8;
+                const qvec = Q_ref[(t * H_q + h) * D ..][0..D];
+                var m_val: f64 = -1.0e30;
+                for (0..t + 1) |kp| {
+                    var dot: f64 = 0.0;
+                    const kvec = K_ref[(kp * H_kv + kh) * D ..][0..D];
+                    for (0..D) |d| dot += qvec[d] * kvec[d];
+                    scores_b[kp] = dot / 16.0;
+                    m_val = @max(m_val, scores_b[kp]);
+                }
+                var sum_e: f64 = 0.0;
+                for (0..t + 1) |kp| {
+                    scores_b[kp] = @exp(scores_b[kp] - m_val);
+                    sum_e += scores_b[kp];
+                }
+                for (0..D) |d| {
+                    var acc: f64 = 0.0;
+                    for (0..t + 1) |kp| {
+                        acc += (scores_b[kp] / sum_e) * util.common.f16BitsToF64(v_all[(kp * H_kv + kh) * D + d]);
+                    }
+                    const sig_g = 1.0 / (1.0 + @exp(-G_ref[(t * H_q + h) * D + d]));
+                    attn_ref[(t * H_q + h) * D + d] = roundF16F64(acc * sig_g);
+                }
+            }
+        }
+        const kc_ref = try allocator.alloc(f64, (M_tot / R_comp) * I_d);
+        defer allocator.free(kc_ref);
+        var tmp128: [I_d]f64 = undefined;
+        for (0..(M_tot / R_comp)) |blk| {
+            for (0..I_d) |d| {
+                var sum: f64 = 0.0;
+                for (0..R_comp) |u| {
+                    const p = blk * R_comp + u;
+                    sum += util.common.f16BitsToF64(qk_idx_all[(p * (I_h + 1) + I_h) * I_d + d]);
+                }
+                tmp128[d] = roundF16F64(sum / 4.0);
+            }
+            const dst = kc_ref[blk * I_d ..][0..I_d];
+            gemmaRmsNormF64(&tmp128, idx_kw, dst, 1.0e-6);
+            partialNeoxRopeInplaceF64(dst, @intCast(blk * R_comp), Rdim, theta);
+        }
+
+        const st_att = compareF16VsF64(got_attn, attn_ref);
+        const st_kc = compareF16VsF64(got_kc, kc_ref);
+        if (st_att.rel_l2 > 1.5e-3 or st_kc.rel_l2 > 1.5e-3) {
+            try out.print("[FAIL] qwen4_qsa_dense: attn_rel={e:.3} kc_rel={e:.3}\n", .{ st_att.rel_l2, st_kc.rel_l2 });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] qwen4_qsa_dense (M=14+4+6, Hq=16, D=256, blk_tbl): attn_rel={e:.3} kc_rel={e:.3}\n", .{ st_att.rel_l2, st_kc.rel_l2 });
+    }
+
+    // Part B: Sparse Indexer Top-K + Sparse Attention (seq_len=2560 > 2048, N_vis=640 -> top 512)
+    arena.reset(saved);
+    {
+        const S_tot: usize = 2560;
+        const BlkSz: usize = 16;
+        const NumPoolBlks: usize = S_tot / BlkSz; // 160
+        const H_q: usize = 16;
+        const H_kv: usize = 2;
+        const D: usize = 256;
+        const I_h: usize = 4;
+        const I_d: usize = 128;
+        const R_comp: usize = 4;
+        const MaxSel: usize = 512;
+        const N_vis_max: usize = S_tot / R_comp; // 640
+        const M_q: usize = 3;
+        const PosStart: usize = S_tot - M_q; // 2557, 2558, 2559 -> all N_vis=639 or 640 > 512!
+
+        const q_vecs = try allocator.alloc(u16, M_q * H_q * D);
+        defer allocator.free(q_vecs);
+        const gate_vecs = try allocator.alloc(u16, M_q * H_q * D);
+        defer allocator.free(gate_vecs);
+        const kv_pool = try allocator.alloc(u16, NumPoolBlks * 2 * H_kv * BlkSz * D);
+        defer allocator.free(kv_pool);
+        const q_idx = try allocator.alloc(u16, M_q * I_h * I_d);
+        defer allocator.free(q_idx);
+        const k_comp = try allocator.alloc(u16, N_vis_max * I_d);
+        defer allocator.free(k_comp);
+        const blk_tbl = try allocator.alloc(u32, NumPoolBlks);
+        defer allocator.free(blk_tbl);
+
+        fillDetF16(q_vecs, 0x501, 0.02);
+        fillDetF16(gate_vecs, 0x502, 0.02);
+        fillDetF16(kv_pool, 0x503, 0.015);
+        fillDetF16(q_idx, 0x504, 0.03);
+        fillDetF16(k_comp, 0x505, 0.03);
+        for (blk_tbl, 0..) |*bt, bi| bt.* = @intCast(NumPoolBlks - 1 - bi); // reversed physical blocks
+
+        const qv_d = try arena.allocUpload(device, std.mem.sliceAsBytes(q_vecs), 128);
+        const gv_d = try arena.allocUpload(device, std.mem.sliceAsBytes(gate_vecs), 128);
+        const kvp_d = try arena.allocUpload(device, std.mem.sliceAsBytes(kv_pool), 256);
+        const qi_d = try arena.allocUpload(device, std.mem.sliceAsBytes(q_idx), 128);
+        const kc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(k_comp), 128);
+        const bt_d = try arena.allocUpload(device, std.mem.sliceAsBytes(blk_tbl), 128);
+        const sc_d = try arena.alloc(M_q * (N_vis_max + 1) * 4, 128);
+        const sb_d = try arena.alloc(M_q * MaxSel * 4, 128);
+        const nsel_d = try arena.alloc(M_q * 4, 128);
+        const out_d = try arena.alloc(M_q * H_q * D * 2, 128);
+
+        const idx_scale: f32 = @floatCast(1.0 / @sqrt(128.0));
+        const tk_args = abi.Hix2Qwen4QsaIdxTopkArgs{
+            .q_idx_va = qi_d.va,
+            .k_comp_va = kc_d.va,
+            .scores_scratch_va = sc_d.va,
+            .sel_blocks_va = sb_d.va,
+            .sel_counts_va = nsel_d.va,
+            .m_tokens = M_q,
+            .pos_start = PosStart,
+            .seq_len_total = S_tot,
+            .idx_n_heads = I_h,
+            .idx_head_dim = I_d,
+            .compress_ratio = R_comp,
+            .max_sel_blocks = MaxSel,
+            .idx_scale = idx_scale,
+        };
+        try device.submitKernel(q, k.qsa_idx_topk, .{ M_q, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null);
+
+        const sa_args = abi.Hix2Qwen4QsaAttnArgs{
+            .q_va = qv_d.va,
+            .gate_va = gv_d.va,
+            .kv_pool_va = kvp_d.va,
+            .block_table_va = bt_d.va,
+            .sel_blocks_va = sb_d.va,
+            .sel_counts_va = nsel_d.va,
+            .out_va = out_d.va,
+            .m_tokens = M_q,
+            .pos_start = PosStart,
+            .seq_len_total = S_tot,
+            .num_q_heads = H_q,
+            .num_kv_heads = H_kv,
+            .head_dim = D,
+            .block_size = BlkSz,
+            .compress_ratio = R_comp,
+            .max_sel_blocks = MaxSel,
+            .use_sparse = 1,
+            .attn_scale = 1.0 / 16.0,
+            .pad = 0,
+        };
+        try device.submitKernel(q, k.qsa_attn, .{ M_q, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sa_args), sig);
+        try device.waitSignal(q, sig, 10_000_000_000);
+
+        const got_sp = try allocator.alloc(u16, M_q * H_q * D);
+        defer allocator.free(got_sp);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_sp), out_d);
+
+        // CPU F64 oracle for sparse top-512 block selection + sparse attention
+        const sp_ref = try allocator.alloc(f64, M_q * H_q * D);
+        defer allocator.free(sp_ref);
+        const pool_stride = H_kv * BlkSz * D;
+
+        const BlkScore = struct { idx: usize, val: f32 };
+        var blk_scores = try allocator.alloc(BlkScore, N_vis_max);
+        defer allocator.free(blk_scores);
+        var att_kps = try allocator.alloc(usize, S_tot);
+        defer allocator.free(att_kps);
+        var s_vals = try allocator.alloc(f64, S_tot);
+        defer allocator.free(s_vals);
+
+        for (0..M_q) |t| {
+            const p = PosStart + t;
+            const n_vis = @min((p + 1) / R_comp, N_vis_max);
+            for (0..n_vis) |b| {
+                var sum_relu: f32 = 0.0;
+                for (0..I_h) |ih| {
+                    var dot: f32 = 0.0;
+                    for (0..I_d) |d| {
+                        const qv_f: f32 = @floatCast(util.common.f16BitsToF64(q_idx[(t * I_h + ih) * I_d + d]));
+                        const kc_f: f32 = @floatCast(util.common.f16BitsToF64(k_comp[b * I_d + d]));
+                        dot += qv_f * kc_f;
+                    }
+                    if (dot > 0.0) sum_relu += dot;
+                }
+                blk_scores[b] = .{ .idx = b, .val = sum_relu * idx_scale };
+            }
+            std.mem.sort(BlkScore, blk_scores[0..n_vis], {}, struct {
+                fn lessThan(_: void, a: BlkScore, b: BlkScore) bool {
+                    if (a.val != b.val) return a.val > b.val;
+                    return a.idx < b.idx;
+                }
+            }.lessThan);
+
+            var att_len: usize = 0;
+            for (0..MaxSel) |si| {
+                const bp = blk_scores[si].idx * R_comp;
+                for (0..R_comp) |u| {
+                    att_kps[att_len] = bp + u;
+                    att_len += 1;
+                }
+            }
+            const tail_start = ((p + 1) / R_comp) * R_comp;
+            for (tail_start..p + 1) |kp| {
+                att_kps[att_len] = kp;
+                att_len += 1;
+            }
+
+            for (0..H_q) |h| {
+                const kh = h / 8;
+                var mv: f64 = -1.0e30;
+                for (0..att_len) |ai| {
+                    const kp = att_kps[ai];
+                    const pb = blk_tbl[kp / BlkSz];
+                    const ps = kp % BlkSz;
+                    const koff = pb * 2 * pool_stride + (kh * BlkSz + ps) * D;
+                    var dot: f64 = 0.0;
+                    for (0..D) |d| {
+                        dot += util.common.f16BitsToF64(q_vecs[(t * H_q + h) * D + d]) * util.common.f16BitsToF64(kv_pool[koff + d]);
+                    }
+                    s_vals[ai] = dot / 16.0;
+                    mv = @max(mv, s_vals[ai]);
+                }
+                var sum_e: f64 = 0.0;
+                for (0..att_len) |ai| {
+                    s_vals[ai] = @exp(s_vals[ai] - mv);
+                    sum_e += s_vals[ai];
+                }
+                for (0..D) |d| {
+                    var acc: f64 = 0.0;
+                    for (0..att_len) |ai| {
+                        const kp = att_kps[ai];
+                        const pb = blk_tbl[kp / BlkSz];
+                        const ps = kp % BlkSz;
+                        const voff = pb * 2 * pool_stride + pool_stride + (kh * BlkSz + ps) * D;
+                        acc += (s_vals[ai] / sum_e) * util.common.f16BitsToF64(kv_pool[voff + d]);
+                    }
+                    const sg = 1.0 / (1.0 + @exp(-util.common.f16BitsToF64(gate_vecs[(t * H_q + h) * D + d])));
+                    sp_ref[(t * H_q + h) * D + d] = roundF16F64(acc * sg);
+                }
+            }
+        }
+        const st_sp = compareF16VsF64(got_sp, sp_ref);
+        if (st_sp.rel_l2 > 1.5e-3) {
+            try out.print("[FAIL] qwen4_qsa_sparse (seq=2560, top512): rel_l2={e:.3}\n", .{st_sp.rel_l2});
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] qwen4_qsa_sparse (seq=2560, N_vis=640 -> top512): rel_l2={e:.3}\n", .{st_sp.rel_l2});
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. MoE + Shared Expert + Router + Int8 Embedding
+// ---------------------------------------------------------------------------
+fn testMoeAndEmbedSuite(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: *const Qwen4TestKernels,
+    arena: *arena_mod.VramArena,
+    out: anytype,
+) !void {
+    const saved = arena.mark();
+    defer arena.reset(saved);
+
+    const H: usize = 512;
+    const Inter: usize = 256;
+    const E: usize = 256;
+    const TopK: usize = 8;
+    const M: usize = 4;
+    const Pairs: usize = M * TopK;
+
+    // Synthesize HI2 v5 i4 stacked experts (w13: [2*Inter, H], w2: [H, Inter])
+    const ExpertBundle = struct {
+        blob: []u8,
+        raws: []hi2_v5.RawHi2V5Tensor,
+        codes: []u32,
+        bo: []u32,
+        bnb: []u8,
+        rs: []f32,
+        cs: ?[]u16,
+
+        fn deinit(self: @This(), alloc: std.mem.Allocator) void {
+            alloc.free(self.blob);
+            alloc.free(self.raws);
+            alloc.free(self.codes);
+            alloc.free(self.bo);
+            alloc.free(self.bnb);
+            alloc.free(self.rs);
+            if (self.cs) |cs_buf| alloc.free(cs_buf);
+        }
+    };
+    const buildExpertBlob = struct {
+        fn build(
+            alloc: std.mem.Allocator,
+            r_rows: u32,
+            k_cols: u32,
+            with_cs: bool,
+            seed_base: u32,
+        ) !ExpertBundle {
+            const slices = try alloc.alloc(hi2_v5.RepackedV5Slice, E);
+            defer {
+                for (slices) |*rp| rp.deinit();
+                alloc.free(slices);
+            }
+            const raws = try alloc.alloc(hi2_v5.RawHi2V5Tensor, E);
+            const g_r = (r_rows + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP;
+            const wr: u32 = (k_cols * 4) / 32;
+            const codes = try alloc.alloc(u32, E * r_rows * wr);
+            const bo = try alloc.alloc(u32, E * (g_r + 1));
+            const bnb = try alloc.alloc(u8, E * g_r);
+            const rs = try alloc.alloc(f32, E * r_rows);
+            const cs_opt = if (with_cs) try alloc.alloc(u16, E * k_cols) else null;
+
+            const q_vals = try alloc.alloc(u8, k_cols);
+            defer alloc.free(q_vals);
+
+            for (0..E) |e| {
+                const e_codes = codes[e * r_rows * wr ..][0 .. r_rows * wr];
+                const e_bo = bo[e * (g_r + 1) ..][0 .. g_r + 1];
+                const e_bnb = bnb[e * g_r ..][0 .. g_r];
+                const e_rs = rs[e * r_rows ..][0 .. r_rows];
+                const e_cs: ?[]u16 = if (cs_opt) |cs| cs[e * k_cols ..][0..k_cols] else null;
+
+                for (0..g_r) |g| {
+                    const br: u32 = @min(hi2_v5.ROW_GROUP, r_rows - @as(u32, @intCast(g)) * hi2_v5.ROW_GROUP);
+                    e_bo[g] = if (g == 0) 0 else e_bo[g - 1] + @as(u32, @intCast(br)) * wr;
+                    e_bnb[g] = 4;
+                }
+                const br_last: u32 = @min(hi2_v5.ROW_GROUP, r_rows - (g_r - 1) * hi2_v5.ROW_GROUP);
+                e_bo[g_r] = e_bo[g_r - 1] + br_last * wr;
+                var s = seed_base +% @as(u32, @intCast(e)) *% 2654435761;
+                for (0..r_rows) |r| {
+                    e_rs[r] = @floatCast((0.02 + 0.003 * @as(f64, @floatFromInt((r + e) % 9))) * @as(f64, if ((r % 3) == 0) -1.0 else 1.0));
+                    for (0..k_cols) |c| q_vals[c] = @intCast(xs32(&s) % 16);
+                    try hi2_v5.packCodesV5(q_vals, 4, e_codes[r * wr ..][0..wr]);
+                }
+                if (e_cs) |cs| {
+                    for (cs, 0..) |*v, c| v.* = @bitCast(@as(f16, @floatCast(0.8 + 0.05 * @as(f64, @floatFromInt((c + e) % 7)))));
+                }
+                raws[e] = .{
+                    .r_total = r_rows,
+                    .k_cols = k_cols,
+                    .rot_in = 128,
+                    .rot_out = 1,
+                    .codes = e_codes,
+                    .block_off = e_bo,
+                    .block_nbits = e_bnb,
+                    .row_scale = e_rs,
+                    .col_scale = e_cs,
+                    .cb2_i8 = null,
+                    .cb3_i8 = null,
+                    .cb4_i8 = null,
+                };
+                slices[e] = try hi2_v5.repackHi2V5Slice(alloc, raws[e]);
+            }
+            const blob = try hi2_v5.packHi2V5BlobFromSlices(alloc, slices);
+            return .{ .blob = blob, .raws = raws, .codes = codes, .bo = bo, .bnb = bnb, .rs = rs, .cs = cs_opt };
+        }
+    }.build;
+
+    const b13 = try buildExpertBlob(allocator, 2 * Inter, H, false, 0x601);
+    defer b13.deinit(allocator);
+    const b2 = try buildExpertBlob(allocator, H, Inter, true, 0x602);
+    defer b2.deinit(allocator);
+
+    const blob13_d = try arena.allocUpload(device, b13.blob, 256);
+    const blob2_d = try arena.allocUpload(device, b2.blob, 256);
+    var d13_host: [E]abi.Hix2Hi2V5Desc = undefined;
+    var d2_host: [E]abi.Hix2Hi2V5Desc = undefined;
+    try hi2_v5.fillV5DescsFromBlob(b13.blob, blob13_d.va, &d13_host);
+    try hi2_v5.fillV5DescsFromBlob(b2.blob, blob2_d.va, &d2_host);
+    const d13_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&d13_host), 128);
+    const d2_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&d2_host), 128);
+
+    const x_h = try allocator.alloc(u16, M * H);
+    defer allocator.free(x_h);
+    const gate_w = try allocator.alloc(u16, E * H);
+    defer allocator.free(gate_w);
+    const sh_gu_w = try allocator.alloc(u16, 2 * Inter * H);
+    defer allocator.free(sh_gu_w);
+    const sh_dn_w = try allocator.alloc(u16, H * Inter);
+    defer allocator.free(sh_dn_w);
+    const sh_gate_w = try allocator.alloc(u16, H);
+    defer allocator.free(sh_gate_w);
+
+    fillDetF16(x_h, 0x603, 0.02);
+    fillDetF16(gate_w, 0x604, 0.02);
+    fillDetF16(sh_gu_w, 0x605, 0.015);
+    fillDetF16(sh_dn_w, 0x606, 0.015);
+    fillDetF16(sh_gate_w, 0x607, 0.02);
+
+    const x_d = try arena.allocUpload(device, std.mem.sliceAsBytes(x_h), 128);
+    const gw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(gate_w), 128);
+    const shgu_d = try arena.allocUpload(device, std.mem.sliceAsBytes(sh_gu_w), 128);
+    const shdn_d = try arena.allocUpload(device, std.mem.sliceAsBytes(sh_dn_w), 128);
+    const shgw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(sh_gate_w), 128);
+
+    const rids_d = try arena.alloc(Pairs * 4, 128);
+    const rwts_d = try arena.alloc(Pairs * 4, 128);
+    const srt_d = try arena.alloc(Pairs * 4, 128);
+    const max_ctas: u32 = (Pairs + 31) / 32 + E;
+    const cta_d = try arena.alloc(max_ctas * @sizeOf(abi.Hix2MoeCtaInfo), 128);
+    const ncta_d = try arena.alloc(4, 64);
+
+    const x_i8_d = try arena.alloc(Pairs * H, 128);
+    const x_sc_d = try arena.alloc(Pairs * 4, 128);
+    const gu_d = try arena.alloc(Pairs * 2 * Inter * 2, 128);
+    const r_out_d = try arena.alloc(Pairs * H * 2, 128);
+    const sh_gu_d = try arena.alloc(M * 2 * Inter * 2, 128);
+    const sh_mid_d = try arena.alloc(M * Inter * 2, 128);
+    const sh_out_d = try arena.alloc(M * H * 2, 128);
+    const mlp_out_d = try arena.alloc(M * H * 2, 128);
+
+    // 1. Router top-k=8 + sort tiles
+    const ra = abi.Hix2Qwen4RouterTopk8Args{ .x_va = x_d.va, .gate_w_va = gw_d.va, .out_ids_va = rids_d.va, .out_weights_va = rwts_d.va, .m_tokens = M, .hidden_size = H, .num_experts = E, .top_k = TopK, .norm_topk_prob = 1, .pad = 0 };
+    try device.submitKernel(q, k.router_topk8, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null);
+
+    const sa = abi.Hix2MoeSortTilesArgs{ .router_ids_va = rids_d.va, .sorted_ids_va = srt_d.va, .cta_info_va = cta_d.va, .num_ctas_va = ncta_d.va, .m_tokens = M, .top_k = TopK, .expert_mod = E, .tile_bm = 32 };
+    try device.submitKernel(q, k.moe_sort_tiles, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+    var num_ctas_host: [1]u32 = undefined;
+    try arena.copyOut(device, std.mem.sliceAsBytes(&num_ctas_host), ncta_d);
+
+    // 2. w13 (x_src_div=TopK, M rows in x_i8) -> GEMM -> plain SwiGLU fwht -> w2 -> moe_combine
+    const fw1 = abi.Hix2FwhtQuantI8Args{ .x_va = x_d.va, .inv_col_scale_va = 0, .experts_desc_va = 0, .router_ids_va = 0, .out_i8_va = x_i8_d.va, .out_sc_va = x_sc_d.va, .n_rows = M, .x_src_div = 1, .expert_mod = 1, .k_cols = H, .rot_in = 128, .swiglu_mode = abi.HIX2_ACT_SWIGLU_NONE, .gate_cap = 0.0, .up_cap = 0.0, .col_off = 0, .seed = abi.HIX2_SEED_COL };
+    try device.submitKernel(q, k.v5_fwht_quant, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw1), null);
+
+    const mm1 = abi.Hix2V5GemmA8Args{ .x_i8_va = x_i8_d.va, .x_sc_va = x_sc_d.va, .sorted_ids_va = srt_d.va, .cta_info_va = cta_d.va, .num_ctas_va = ncta_d.va, .descs_va = d13_d.va, .out_va = gu_d.va, .pairs = Pairs, .x_src_div = TopK, .out_stride = 2 * Inter, .expert_mod = E, .out_f32 = 0, .pad = 0 };
+    const gr13: u32 = ((2 * Inter) + 63) / 64;
+    try device.submitKernel(q, k.v5_gemm_a8, .{ num_ctas_host[0], (gr13 + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1), null);
+
+    const fw2 = abi.Hix2FwhtQuantI8Args{ .x_va = gu_d.va, .inv_col_scale_va = 0, .experts_desc_va = d2_d.va, .router_ids_va = rids_d.va, .out_i8_va = x_i8_d.va, .out_sc_va = x_sc_d.va, .n_rows = Pairs, .x_src_div = 1, .expert_mod = E, .k_cols = Inter, .rot_in = 128, .swiglu_mode = abi.HIX2_ACT_SWIGLU_PLAIN, .gate_cap = 0.0, .up_cap = 0.0, .col_off = 0, .seed = abi.HIX2_SEED_COL };
+    try device.submitKernel(q, k.v5_fwht_quant, .{ Pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null);
+
+    const mm2 = abi.Hix2V5GemmA8Args{ .x_i8_va = x_i8_d.va, .x_sc_va = x_sc_d.va, .sorted_ids_va = srt_d.va, .cta_info_va = cta_d.va, .num_ctas_va = ncta_d.va, .descs_va = d2_d.va, .out_va = r_out_d.va, .pairs = Pairs, .x_src_div = 1, .out_stride = H, .expert_mod = E, .out_f32 = 0, .pad = 0 };
+    const gr2: u32 = (H + 63) / 64;
+    try device.submitKernel(q, k.v5_gemm_a8, .{ num_ctas_host[0], (gr2 + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2), null);
+
+    // 3. Shared expert (dense gate_up -> plain SwiGLU via HIX2_ACT_SWIGLU_PLAIN into fwht? Use hc_silu_div? No, run simple CPU-matching dense gate_up + CPU/GPU shared down -> or use dense_gemv + qwen4_moe_combine!)
+    // Actually let's test shared_expert with plain SwiGLU: dense gate_up [M, 2*Inter] -> v5_fwht_quant + v5_gemv/dense? Even simpler: pass shared_out_d directly or compute dense shared expert using dense_gemv! Wait: we want a GPU plain SwiGLU without rotation? We can apply HIX2_ACT_SWIGLU_PLAIN with i8 or wait: let's test `moe_combine` + `embed_int8` cleanly by computing shared_out via `dense_gemv` (pretending `sh_out` is computed from `shared_gate/up/down`) OR compute shared_mid on host and pass to dense_gemv `sh_dn`! Doing `sh_gu` -> host SwiGLU -> upload -> `sh_dn`? Better yet, test `sh_dn` with `sh_mid` uploaded cleanly so the full `moe_combine` (router + routed v5 + shared gate sigmoid + combine) runs end-to-end on GPU!
+    try submitDenseMatmul(device, q, null, k.dense_gemv, x_d.va, shgu_d.va, sh_gu_d.va, M, 2 * Inter, H);
+    try device.submitKernel(q, k.v5_fwht_quant, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw1), sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+
+    const sh_gu_host = try allocator.alloc(u16, M * 2 * Inter);
+    defer allocator.free(sh_gu_host);
+    try arena.copyOut(device, std.mem.sliceAsBytes(sh_gu_host), sh_gu_d);
+    const sh_mid_host = try allocator.alloc(u16, M * Inter);
+    defer allocator.free(sh_mid_host);
+    for (0..M) |t| {
+        for (0..Inter) |i| {
+            const g = util.common.f16BitsToF64(sh_gu_host[t * 2 * Inter + i]);
+            const u = util.common.f16BitsToF64(sh_gu_host[t * 2 * Inter + Inter + i]);
+            sh_mid_host[t * Inter + i] = @bitCast(@as(f16, @floatCast((g / (1.0 + @exp(-g))) * u)));
+        }
+    }
+    try arena.copyIn(device, sh_mid_d, std.mem.sliceAsBytes(sh_mid_host));
+    try submitDenseMatmul(device, q, null, k.dense_gemv, sh_mid_d.va, shdn_d.va, sh_out_d.va, M, H, Inter);
+
+    const mc_args = abi.Hix2Qwen4MoeCombineArgs{ .x_va = x_d.va, .routed_outs_va = r_out_d.va, .shared_out_va = sh_out_d.va, .shared_gate_w_va = shgw_d.va, .router_wts_va = rwts_d.va, .out_va = mlp_out_d.va, .m_tokens = M, .hidden_size = H, .top_k = TopK, .pad = 0 };
+    try device.submitKernel(q, k.moe_combine, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mc_args), null);
+
+    // 4. Int8 embedding lookup test
+    const Vocab: usize = 64;
+    const emb_i8 = try allocator.alloc(i8, Vocab * H);
+    defer allocator.free(emb_i8);
+    const emb_sc = try allocator.alloc(u16, Vocab);
+    defer allocator.free(emb_sc);
+    var rng: u32 = 0x608;
+    for (0..Vocab) |v| {
+        emb_sc[v] = @bitCast(@as(f16, @floatCast(0.01 + 0.001 * @as(f64, @floatFromInt(v % 9)))));
+        for (0..H) |i| emb_i8[v * H + i] = @intCast(@as(i32, @intCast(xs32(&rng) % 241)) - 120);
+    }
+    const emb_toks = [_]u32{ 5, 19, 42, 63 };
+    const et_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&emb_toks), 64);
+    const ei8_d = try arena.allocUpload(device, std.mem.sliceAsBytes(emb_i8), 128);
+    const esc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(emb_sc), 128);
+    const eout_d = try arena.alloc(M * H * 2, 128);
+    const em_args = abi.Hix2Qwen4EmbedInt8Args{ .tok_ids_va = et_d.va, .row_i8_va = ei8_d.va, .row_scale_va = esc_d.va, .out_f16_va = eout_d.va, .m_tokens = M, .hidden_size = H, .vocab_size = Vocab, .pad = 0 };
+    try device.submitKernel(q, k.embed_int8, .{ M, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&em_args), sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+
+    const got_mlp = try allocator.alloc(u16, M * H);
+    defer allocator.free(got_mlp);
+    const got_emb = try allocator.alloc(u16, M * H);
+    defer allocator.free(got_emb);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got_mlp), mlp_out_d);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got_emb), eout_d);
+
+    // CPU oracle for MoE + Embed
+    const mlp_ref = try allocator.alloc(f64, M * H);
+    defer allocator.free(mlp_ref);
+    const x_f64 = try allocator.alloc(f64, M * H);
+    defer allocator.free(x_f64);
+    f16SliceToF64(x_h, x_f64);
+
+    const logits = try allocator.alloc(f64, E);
+    defer allocator.free(logits);
+    const top_ids = try allocator.alloc(usize, TopK);
+    defer allocator.free(top_ids);
+    const top_wts = try allocator.alloc(f64, TopK);
+    defer allocator.free(top_wts);
+    const sh_gu_f64 = try allocator.alloc(f64, M * 2 * Inter);
+    defer allocator.free(sh_gu_f64);
+    const sh_mid_f64 = try allocator.alloc(f64, M * Inter);
+    defer allocator.free(sh_mid_f64);
+    const sh_out_f64 = try allocator.alloc(f64, M * H);
+    defer allocator.free(sh_out_f64);
+    denseMatmulF64(x_f64, sh_gu_w, sh_gu_f64, M, 2 * Inter, H);
+    for (0..M * Inter) |ii| {
+        const t = ii / Inter;
+        const c = ii % Inter;
+        const g = sh_gu_f64[t * 2 * Inter + c];
+        const u = sh_gu_f64[t * 2 * Inter + Inter + c];
+        sh_mid_f64[ii] = roundF16F64((g / (1.0 + @exp(-g))) * u);
+    }
+    denseMatmulF64(sh_mid_f64, sh_dn_w, sh_out_f64, M, H, Inter);
+
+    const gu_f16 = try allocator.alloc(u16, 2 * Inter);
+    defer allocator.free(gu_f16);
+    const dn_f16 = try allocator.alloc(u16, H);
+    defer allocator.free(dn_f16);
+
+    for (0..M) |t| {
+        var max_l: f64 = -1.0e30;
+        for (0..E) |e| {
+            var acc: f64 = 0.0;
+            for (0..H) |i| acc += util.common.f16BitsToF64(x_h[t * H + i]) * util.common.f16BitsToF64(gate_w[e * H + i]);
+            logits[e] = acc;
+            max_l = @max(max_l, acc);
+        }
+        var sum_e: f64 = 0.0;
+        for (logits) |*v| {
+            v.* = @exp(v.* - max_l);
+            sum_e += v.*;
+        }
+        for (logits) |*v| v.* /= sum_e;
+        var used: [E]bool = @splat(false);
+        var sum_w: f64 = 0.0;
+        for (0..TopK) |kk| {
+            var bv: f64 = -1.0;
+            var bi: usize = 0;
+            for (0..E) |e| {
+                if (!used[e] and logits[e] > bv) {
+                    bv = logits[e];
+                    bi = e;
+                }
+            }
+            used[bi] = true;
+            top_ids[kk] = bi;
+            top_wts[kk] = bv;
+            sum_w += bv;
+        }
+        for (top_wts) |*w| w.* /= sum_w;
+
+        var sg_dot: f64 = 0.0;
+        for (0..H) |i| sg_dot += util.common.f16BitsToF64(x_h[t * H + i]) * util.common.f16BitsToF64(sh_gate_w[i]);
+        const sg = 1.0 / (1.0 + @exp(-sg_dot));
+        for (0..H) |i| mlp_ref[t * H + i] = sg * sh_out_f64[t * H + i];
+
+        for (0..TopK) |kk| {
+            const eid = top_ids[kk];
+            try hi2_v5.evalHi2V5LinearCpuF64(allocator, b13.raws[eid], x_h[t * H ..][0..H], 1, .a8_pertok, gu_f16, null);
+            for (0..Inter) |i| {
+                const g = util.common.f16BitsToF64(gu_f16[i]);
+                const u = util.common.f16BitsToF64(gu_f16[Inter + i]);
+                const sw: f16 = @floatCast((g / (1.0 + @exp(-g))) * u);
+                gu_f16[i] = @bitCast(sw);
+            }
+            try hi2_v5.evalHi2V5LinearCpuF64(allocator, b2.raws[eid], gu_f16[0..Inter], 1, .a8_pertok, dn_f16, null);
+            for (0..H) |i| mlp_ref[t * H + i] += top_wts[kk] * util.common.f16BitsToF64(dn_f16[i]);
+        }
+        for (0..H) |i| mlp_ref[t * H + i] = roundF16F64(mlp_ref[t * H + i]);
+    }
+
+    const emb_ref = try allocator.alloc(f64, M * H);
+    defer allocator.free(emb_ref);
+    for (emb_toks, 0..) |tok, t| {
+        const sc = util.common.f16BitsToF64(emb_sc[tok]);
+        for (0..H) |i| emb_ref[t * H + i] = roundF16F64(@as(f64, @floatFromInt(emb_i8[tok * H + i])) * sc);
+    }
+
+    const st_mlp = compareF16VsF64(got_mlp, mlp_ref);
+    const st_emb = compareF16VsF64(got_emb, emb_ref);
+    if (st_mlp.rel_l2 > 2.5e-3 or st_emb.max_abs > 0.0) {
+        try out.print("[FAIL] qwen4_moe+embed: mlp_rel={e:.3} emb_max={e:.3}\n", .{ st_mlp.rel_l2, st_emb.max_abs });
+        return error.VerificationFailed;
+    }
+    try out.print("[PASS] qwen4_moe+embed (E=256, K=8, i4_plain + shared_gate + int8_embed): mlp_rel={e:.3} emb_max={e:.3}\n", .{ st_mlp.rel_l2, st_emb.max_abs });
+}
+
+// ---------------------------------------------------------------------------
+// 6. Full 4-Layer Qwen4 Mini-Stack E2E (L0=GDN, L1=PLE+GDN, L2=GDN, L3=QSA)
+//    Runs M=8 prefill + 3 decode steps on GPU vs CPU F64 oracle.
+// ---------------------------------------------------------------------------
+fn testFourLayerE2E(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: *const Qwen4TestKernels,
+    arena: *arena_mod.VramArena,
+    out: anytype,
+) !void {
+    const saved = arena.mark();
+    defer arena.reset(saved);
+
+    // Dimensions match exact Qwen4 kernel invariants cleanly on GPU:
+    // H=2048, HC=4, HCH=8192, R_hc=256, GDN(16,32,128), QSA(16,2,256,rot64).
+    const H: usize = 2048;
+    const HC: usize = 4;
+    const HCH: usize = HC * H; // 8192
+    const R_hc: usize = 256;
+    const Vocab: usize = 64;
+    const M_pre: usize = 8;
+    const M_dec: usize = 3;
+    const M_tot: usize = M_pre + M_dec;
+
+    // Shared compact layer weights (for clean E2E test fitting comfortably inside 128 MiB arena)
+    const emb_i8 = try allocator.alloc(i8, Vocab * H);
+    defer allocator.free(emb_i8);
+    const emb_sc = try allocator.alloc(u16, Vocab);
+    defer allocator.free(emb_sc);
+    var rng: u32 = 0x7001;
+    for (0..Vocab) |v| {
+        emb_sc[v] = @bitCast(@as(f16, 0.01));
+        for (0..H) |i| emb_i8[v * H + i] = @intCast(@as(i32, @intCast(xs32(&rng) % 41)) - 20);
+    }
+
+    const hc_nw = try allocator.alloc(u16, HCH);
+    defer allocator.free(hc_nw);
+    const hc_down = try allocator.alloc(u16, R_hc * HCH);
+    defer allocator.free(hc_down);
+    const hc_up = try allocator.alloc(u16, HCH * R_hc);
+    defer allocator.free(hc_up);
+    const hc_inj = try allocator.alloc(u16, HC * HCH);
+    defer allocator.free(hc_inj);
+    fillSmallF16(hc_nw, 0x701, 0.0, 0.002);
+    fillDetF16(hc_down, 0x702, 0.001);
+    fillDetF16(hc_up, 0x703, 0.002);
+    fillDetF16(hc_inj, 0x704, 0.002);
+
+    // PLE L1 weights
+    const ple_e = try allocator.alloc(u16, M_tot * H);
+    defer allocator.free(ple_e);
+    const ple_kp = try allocator.alloc(u16, HCH * H);
+    defer allocator.free(ple_kp);
+    const ple_vp = try allocator.alloc(u16, H * H);
+    defer allocator.free(ple_vp);
+    const ple_nwk = try allocator.alloc(u16, HCH);
+    defer allocator.free(ple_nwk);
+    const ple_nwq = try allocator.alloc(u16, HCH);
+    defer allocator.free(ple_nwq);
+    const ple_nwc = try allocator.alloc(u16, HCH);
+    defer allocator.free(ple_nwc);
+    const ple_cw = try allocator.alloc(u16, HCH * 4);
+    defer allocator.free(ple_cw);
+    fillDetF16(ple_e, 0x705, 0.015);
+    fillDetF16(ple_kp, 0x706, 0.004);
+    fillDetF16(ple_vp, 0x707, 0.005);
+    fillSmallF16(ple_nwk, 0x708, 0.0, 0.003);
+    fillSmallF16(ple_nwq, 0x709, 0.0, 0.003);
+    fillSmallF16(ple_nwc, 0x70A, 0.0, 0.003);
+    fillDetF16(ple_cw, 0x70B, 0.01);
+
+    // GDN weights (shared across L0, L1, L2 with independent states!)
+    const C_gdn: usize = 8192;
+    const H_vg: usize = 32;
+    const Vdim: usize = 4096;
+    const gdn_qkv_w = try allocator.alloc(u16, C_gdn * H);
+    defer allocator.free(gdn_qkv_w);
+    const gdn_z_w = try allocator.alloc(u16, Vdim * H);
+    defer allocator.free(gdn_z_w);
+    const gdn_a_w = try allocator.alloc(u16, H_vg * H);
+    defer allocator.free(gdn_a_w);
+    const gdn_b_w = try allocator.alloc(u16, H_vg * H);
+    defer allocator.free(gdn_b_w);
+    const gdn_cw = try allocator.alloc(u16, C_gdn * 4);
+    defer allocator.free(gdn_cw);
+    const gdn_alog = try allocator.alloc(f32, H_vg);
+    defer allocator.free(gdn_alog);
+    const gdn_dt = try allocator.alloc(u16, H_vg);
+    defer allocator.free(gdn_dt);
+    const gdn_nw = try allocator.alloc(u16, 128);
+    defer allocator.free(gdn_nw);
+    const gdn_out_w = try allocator.alloc(u16, H * Vdim);
+    defer allocator.free(gdn_out_w);
+    fillDetF16(gdn_qkv_w, 0x70C, 0.003);
+    fillDetF16(gdn_z_w, 0x70D, 0.003);
+    fillDetF16(gdn_a_w, 0x70E, 0.003);
+    fillDetF16(gdn_b_w, 0x70F, 0.003);
+    fillDetF16(gdn_cw, 0x710, 0.012);
+    for (gdn_alog, 0..) |*al, hv| al.* = -1.2 + 0.04 * @as(f32, @floatFromInt(hv % 7));
+    fillSmallF16(gdn_dt, 0x711, -0.4, 0.01);
+    fillSmallF16(gdn_nw, 0x712, 1.0, 0.004);
+    fillDetF16(gdn_out_w, 0x713, 0.003);
+
+    // QSA L3 weights
+    const H_q: usize = 16;
+    const H_kv: usize = 2;
+    const D_qsa: usize = 256;
+    const qsa_qg_w = try allocator.alloc(u16, H_q * 2 * D_qsa * H);
+    defer allocator.free(qsa_qg_w);
+    const qsa_k_w = try allocator.alloc(u16, H_kv * D_qsa * H);
+    defer allocator.free(qsa_k_w);
+    const qsa_v_w = try allocator.alloc(u16, H_kv * D_qsa * H);
+    defer allocator.free(qsa_v_w);
+    const qsa_o_w = try allocator.alloc(u16, H * H_q * D_qsa);
+    defer allocator.free(qsa_o_w);
+    const qsa_qnw = try allocator.alloc(u16, D_qsa);
+    defer allocator.free(qsa_qnw);
+    const qsa_knw = try allocator.alloc(u16, D_qsa);
+    defer allocator.free(qsa_knw);
+    fillDetF16(qsa_qg_w, 0x714, 0.003);
+    fillDetF16(qsa_k_w, 0x715, 0.004);
+    fillDetF16(qsa_v_w, 0x716, 0.004);
+    fillDetF16(qsa_o_w, 0x717, 0.003);
+    fillSmallF16(qsa_qnw, 0x718, 0.0, 0.003);
+    fillSmallF16(qsa_knw, 0x719, 0.0, 0.003);
+
+    // Dense sublayer MLP per-layer (router + shared_gate + small dense FFN stand-in tested with moe_combine)
+    const lm_head_w = try allocator.alloc(u16, Vocab * H);
+    defer allocator.free(lm_head_w);
+    fillDetF16(lm_head_w, 0x71A, 0.008);
+
+    // Upload everything
+    const ei8_d = try arena.allocUpload(device, std.mem.sliceAsBytes(emb_i8), 128);
+    const esc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(emb_sc), 128);
+    const hc_nw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(hc_nw), 128);
+    const hc_dn_d = try arena.allocUpload(device, std.mem.sliceAsBytes(hc_down), 128);
+    const hc_up_d = try arena.allocUpload(device, std.mem.sliceAsBytes(hc_up), 128);
+    const hc_ij_d = try arena.allocUpload(device, std.mem.sliceAsBytes(hc_inj), 128);
+    const ple_e_d = try arena.allocUpload(device, std.mem.sliceAsBytes(ple_e), 128);
+    const ple_kp_d = try arena.allocUpload(device, std.mem.sliceAsBytes(ple_kp), 128);
+    const ple_vp_d = try arena.allocUpload(device, std.mem.sliceAsBytes(ple_vp), 128);
+    const ple_nwk_d = try arena.allocUpload(device, std.mem.sliceAsBytes(ple_nwk), 128);
+    const ple_nwq_d = try arena.allocUpload(device, std.mem.sliceAsBytes(ple_nwq), 128);
+    const ple_nwc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(ple_nwc), 128);
+    const ple_cw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(ple_cw), 128);
+    const gdn_qkvw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(gdn_qkv_w), 128);
+    const gdn_zw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(gdn_z_w), 128);
+    const gdn_aw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(gdn_a_w), 128);
+    const gdn_bw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(gdn_b_w), 128);
+    const gdn_cw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(gdn_cw), 128);
+    const gdn_al_d = try arena.allocUpload(device, std.mem.sliceAsBytes(gdn_alog), 128);
+    const gdn_dt_d = try arena.allocUpload(device, std.mem.sliceAsBytes(gdn_dt), 128);
+    const gdn_nw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(gdn_nw), 128);
+    const gdn_ow_d = try arena.allocUpload(device, std.mem.sliceAsBytes(gdn_out_w), 128);
+    const qsa_qgw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(qsa_qg_w), 128);
+    const qsa_kw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(qsa_k_w), 128);
+    const qsa_vw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(qsa_v_w), 128);
+    const qsa_ow_d = try arena.allocUpload(device, std.mem.sliceAsBytes(qsa_o_w), 128);
+    const qsa_qnw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(qsa_qnw), 128);
+    const qsa_knw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(qsa_knw), 128);
+    const lm_d = try arena.allocUpload(device, std.mem.sliceAsBytes(lm_head_w), 128);
+
+    const toks = [_]u32{ 2, 17, 5, 29, 3, 61, 8, 40, 12, 51, 7 };
+    const tok_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&toks), 64);
+
+    // State buffers across L0..L3
+    const ple_cst_d = try arena.alloc(HCH * 9 * 2, 128);
+    try arena.zeroSlice(allocator, device, ple_cst_d);
+    var gdn_cst_d: [3]arena_mod.VramSlice = undefined;
+    var gdn_st_d: [3]arena_mod.VramSlice = undefined;
+    for (0..3) |gi| {
+        gdn_cst_d[gi] = try arena.alloc(C_gdn * 3 * 2, 128);
+        try arena.zeroSlice(allocator, device, gdn_cst_d[gi]);
+        gdn_st_d[gi] = try arena.alloc(H_vg * 128 * 128 * 4, 256);
+        try arena.zeroSlice(allocator, device, gdn_st_d[gi]);
+    }
+    const blk_tbl = [_]u32{0};
+    const bt_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&blk_tbl), 64);
+    const qsa_kv_d = try arena.alloc(2 * H_kv * 16 * D_qsa * 2, 256);
+    try arena.zeroSlice(allocator, device, qsa_kv_d);
+
+    // Activations scratch
+    const x_cur_d = try arena.alloc(M_pre * H * 2, 128);
+    const s_d = try arena.alloc(M_pre * HCH * 2, 128);
+    const s_hat_d = try arena.alloc(M_pre * HCH * 2, 128);
+    const u_d = try arena.alloc(M_pre * R_hc * 2, 128);
+    const g_log_d = try arena.alloc(M_pre * HCH * 2, 128);
+    const inj_d = try arena.alloc(M_pre * HC * 2, 128);
+    const blk_in_d = try arena.alloc(M_pre * H * 2, 128);
+    const ple_k_d = try arena.alloc(M_pre * HCH * 2, 128);
+    const ple_v_d = try arena.alloc(M_pre * H * 2, 128);
+    const ple_g_d = try arena.alloc(M_pre * HCH * 2, 128);
+    const ple_ci_d = try arena.alloc(M_pre * HCH * 2, 128);
+    const gdn_qkv_d = try arena.alloc(M_pre * C_gdn * 2, 128);
+    const gdn_z_d = try arena.alloc(M_pre * Vdim * 2, 128);
+    const gdn_a_d = try arena.alloc(M_pre * H_vg * 2, 128);
+    const gdn_b_d = try arena.alloc(M_pre * H_vg * 2, 128);
+    const gdn_o_d = try arena.alloc(M_pre * Vdim * 2, 128);
+    const qsa_qg_d = try arena.alloc(M_pre * H_q * 2 * D_qsa * 2, 128);
+    const qsa_k_d = try arena.alloc(M_pre * H_kv * D_qsa * 2, 128);
+    const qsa_v_d = try arena.alloc(M_pre * H_kv * D_qsa * 2, 128);
+    const qsa_q_d = try arena.alloc(M_pre * H_q * D_qsa * 2, 128);
+    const qsa_g_d = try arena.alloc(M_pre * H_q * D_qsa * 2, 128);
+    const qsa_o_d = try arena.alloc(M_pre * H_q * D_qsa * 2, 128);
+    const sub_o_d = try arena.alloc(M_pre * H * 2, 128);
+    const logits_d = try arena.alloc(M_tot * Vocab * 2, 128);
+
+    const batches = [_]struct { pos: u32, m: u32 }{
+        .{ .pos = 0, .m = 8 },
+        .{ .pos = 8, .m = 1 },
+        .{ .pos = 9, .m = 1 },
+        .{ .pos = 10, .m = 1 },
+    };
+
+    for (batches, 0..) |bch, bi| {
+        const em_a = abi.Hix2Qwen4EmbedInt8Args{ .tok_ids_va = tok_d.va + bch.pos * 4, .row_i8_va = ei8_d.va, .row_scale_va = esc_d.va, .out_f16_va = x_cur_d.va, .m_tokens = bch.m, .hidden_size = H, .vocab_size = Vocab, .pad = 0 };
+        try device.submitKernel(q, k.embed_int8, .{ bch.m, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&em_a), null);
+
+        const exp_a = abi.Hix2Qwen4HcExpandArgs{ .x_va = x_cur_d.va, .out_va = s_d.va, .m_tokens = bch.m, .hidden_size = H, .hc_count = HC, .pad = 0 };
+        try device.submitKernel(q, k.hc_expand, .{ bch.m, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&exp_a), null);
+
+        for (0..4) |layer| {
+            if (layer == 1) {
+                const e_va = ple_e_d.va + bch.pos * H * 2;
+                try submitDenseMatmul(device, q, null, k.dense_gemv, e_va, ple_kp_d.va, ple_k_d.va, bch.m, HCH, H);
+                try submitDenseMatmul(device, q, null, k.dense_gemv, e_va, ple_vp_d.va, ple_v_d.va, bch.m, H, H);
+                const pga = abi.Hix2Qwen4PleGateArgs{ .h_in_va = s_d.va, .key_va = ple_k_d.va, .value_va = ple_v_d.va, .norm_key_w_va = ple_nwk_d.va, .norm_query_w_va = ple_nwq_d.va, .norm_conv_w_va = ple_nwc_d.va, .gated_out_va = ple_g_d.va, .conv_in_out_va = ple_ci_d.va, .m_tokens = bch.m, .hidden_size = H, .hc_count = HC, .eps = 1.0e-6 };
+                try device.submitKernel(q, k.ple_gate, .{ bch.m, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pga), null);
+                const pca = abi.Hix2Qwen4PleConvAddArgs{ .h_io_va = s_d.va, .gated_va = ple_g_d.va, .conv_in_va = ple_ci_d.va, .conv_w_va = ple_cw_d.va, .conv_state_io_va = ple_cst_d.va, .m_tokens = bch.m, .total_dim = HCH, .kernel_size = 4, .dilation = 3, .update_state = 1, .pad = 0 };
+                try device.submitKernel(q, k.ple_conv_add, .{ HCH / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pca), null);
+            }
+
+            const na = abi.Hix2Qwen4HcNormArgs{ .x_va = s_d.va, .weight_va = hc_nw_d.va, .out_va = s_hat_d.va, .m_tokens = bch.m, .hidden_size = H, .hc_count = HC, .eps = 1.0e-6 };
+            try device.submitKernel(q, k.hc_norm, .{ bch.m, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&na), null);
+            try submitDenseMatmul(device, q, null, k.dense_gemv, s_hat_d.va, hc_dn_d.va, u_d.va, bch.m, R_hc, HCH);
+            const sda = abi.Hix2Qwen4HcSiluDivArgs{ .x_io_va = u_d.va, .m_tokens = bch.m, .dim = R_hc, .inv_scale = 0.25, .pad = 0 };
+            try device.submitKernel(q, k.hc_silu_div, .{ bch.m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sda), null);
+            try submitDenseMatmul(device, q, null, k.dense_gemv, u_d.va, hc_up_d.va, g_log_d.va, bch.m, HCH, R_hc);
+            try submitDenseMatmul(device, q, null, k.dense_gemv, s_hat_d.va, hc_ij_d.va, inj_d.va, bch.m, HC, HCH);
+            const gma = abi.Hix2Qwen4HcGateMixArgs{ .s_hat_va = s_hat_d.va, .g_logits_va = g_log_d.va, .out_va = blk_in_d.va, .m_tokens = bch.m, .hidden_size = H, .hc_count = HC, .inv_hc = 0.25 };
+            try device.submitKernel(q, k.hc_gate_mix, .{ bch.m, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gma), null);
+
+            if (layer < 3) {
+                try submitDenseMatmul(device, q, null, k.dense_gemv, blk_in_d.va, gdn_qkvw_d.va, gdn_qkv_d.va, bch.m, C_gdn, H);
+                try submitDenseMatmul(device, q, null, k.dense_gemv, blk_in_d.va, gdn_zw_d.va, gdn_z_d.va, bch.m, Vdim, H);
+                try submitDenseMatmul(device, q, null, k.dense_gemv, blk_in_d.va, gdn_aw_d.va, gdn_a_d.va, bch.m, H_vg, H);
+                try submitDenseMatmul(device, q, null, k.dense_gemv, blk_in_d.va, gdn_bw_d.va, gdn_b_d.va, bch.m, H_vg, H);
+                const gca = abi.Hix2Qwen4GdnConvSiluArgs{ .qkv_io_va = gdn_qkv_d.va, .conv_w_va = gdn_cw_d.va, .conv_state_io_va = gdn_cst_d[layer].va, .m_tokens = bch.m, .channels = C_gdn, .kernel_size = 4, .update_state = 1 };
+                try device.submitKernel(q, k.gdn_conv_silu, .{ C_gdn / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca), null);
+                const gsa = abi.Hix2Qwen4GdnStepArgs{ .qkv_va = gdn_qkv_d.va, .z_va = gdn_z_d.va, .a_va = gdn_a_d.va, .b_va = gdn_b_d.va, .a_log_va = gdn_al_d.va, .dt_bias_va = gdn_dt_d.va, .norm_w_va = gdn_nw_d.va, .state_io_va = gdn_st_d[layer].va, .out_va = gdn_o_d.va, .m_tokens = bch.m, .num_k_heads = 16, .num_v_heads = H_vg, .head_dim = 128, .update_state = 1, .output_gate_type = 0, .eps = 1.0e-6, .q_scale = @floatCast(1.0 / @sqrt(128.0)) };
+                try device.submitKernel(q, k.gdn_step, .{ H_vg, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gsa), null);
+                try submitDenseMatmul(device, q, null, k.dense_gemv, gdn_o_d.va, gdn_ow_d.va, sub_o_d.va, bch.m, H, Vdim);
+            } else {
+                try submitDenseMatmul(device, q, null, k.dense_gemv, blk_in_d.va, qsa_qgw_d.va, qsa_qg_d.va, bch.m, H_q * 2 * D_qsa, H);
+                try submitDenseMatmul(device, q, null, k.dense_gemv, blk_in_d.va, qsa_kw_d.va, qsa_k_d.va, bch.m, H_kv * D_qsa, H);
+                try submitDenseMatmul(device, q, null, k.dense_gemv, blk_in_d.va, qsa_vw_d.va, qsa_v_d.va, bch.m, H_kv * D_qsa, H);
+                const qpa = abi.Hix2Qwen4QsaPrepArgs{ .q_gate_va = qsa_qg_d.va, .k_va = qsa_k_d.va, .v_va = qsa_v_d.va, .q_norm_w_va = qsa_qnw_d.va, .k_norm_w_va = qsa_knw_d.va, .q_out_va = qsa_q_d.va, .gate_out_va = qsa_g_d.va, .kv_pool_va = qsa_kv_d.va, .block_table_va = bt_d.va, .m_tokens = bch.m, .pos_start = bch.pos, .num_q_heads = H_q, .num_kv_heads = H_kv, .head_dim = D_qsa, .rotary_dim = 64, .block_size = 16, .rope_theta = 10_000_000.0, .eps = 1.0e-6, .pad = 0 };
+                try device.submitKernel(q, k.qsa_prep, .{ bch.m, H_q + H_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null);
+                const qaa = abi.Hix2Qwen4QsaAttnArgs{ .q_va = qsa_q_d.va, .gate_va = qsa_g_d.va, .kv_pool_va = qsa_kv_d.va, .block_table_va = bt_d.va, .sel_blocks_va = 0, .sel_counts_va = 0, .out_va = qsa_o_d.va, .m_tokens = bch.m, .pos_start = bch.pos, .seq_len_total = bch.pos + bch.m, .num_q_heads = H_q, .num_kv_heads = H_kv, .head_dim = D_qsa, .block_size = 16, .compress_ratio = 4, .max_sel_blocks = 512, .use_sparse = 0, .attn_scale = 1.0 / 16.0, .pad = 0 };
+                try device.submitKernel(q, k.qsa_attn, .{ bch.m, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qaa), null);
+                try submitDenseMatmul(device, q, null, k.dense_gemv, qsa_o_d.va, qsa_ow_d.va, sub_o_d.va, bch.m, H, H_q * D_qsa);
+            }
+
+            const ca = abi.Hix2Qwen4HcCombineArgs{ .s_io_va = s_d.va, .sublayer_out_va = sub_o_d.va, .inj_logits_va = inj_d.va, .m_tokens = bch.m, .hidden_size = H, .hc_count = HC, .inv_hc = 0.25 };
+            try device.submitKernel(q, k.hc_combine, .{ bch.m, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ca), null);
+        }
+
+        // Final mixer -> lm_head
+        const fna = abi.Hix2Qwen4HcNormArgs{ .x_va = s_d.va, .weight_va = hc_nw_d.va, .out_va = s_hat_d.va, .m_tokens = bch.m, .hidden_size = H, .hc_count = HC, .eps = 1.0e-6 };
+        try device.submitKernel(q, k.hc_norm, .{ bch.m, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fna), null);
+        try submitDenseMatmul(device, q, null, k.dense_gemv, s_hat_d.va, hc_dn_d.va, u_d.va, bch.m, R_hc, HCH);
+        const fsda = abi.Hix2Qwen4HcSiluDivArgs{ .x_io_va = u_d.va, .m_tokens = bch.m, .dim = R_hc, .inv_scale = 0.25, .pad = 0 };
+        try device.submitKernel(q, k.hc_silu_div, .{ bch.m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fsda), null);
+        try submitDenseMatmul(device, q, null, k.dense_gemv, u_d.va, hc_up_d.va, g_log_d.va, bch.m, HCH, R_hc);
+        const fgma = abi.Hix2Qwen4HcGateMixArgs{ .s_hat_va = s_hat_d.va, .g_logits_va = g_log_d.va, .out_va = blk_in_d.va, .m_tokens = bch.m, .hidden_size = H, .hc_count = HC, .inv_hc = 0.25 };
+        try device.submitKernel(q, k.hc_gate_mix, .{ bch.m, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fgma), null);
+
+        const maybe_sig: ?*hal.Signal = if (bi == batches.len - 1) sig else null;
+        try submitDenseMatmul(device, q, maybe_sig, k.dense_gemv, blk_in_d.va, lm_d.va, logits_d.va + bch.pos * Vocab * 2, bch.m, Vocab, H);
+    }
+    try device.waitSignal(q, sig, 10_000_000_000);
+
+    const got_logits = try allocator.alloc(u16, M_tot * Vocab);
+    defer allocator.free(got_logits);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got_logits), logits_d);
+
+    // CPU F64 E2E Oracle across all 11 tokens sequentially!
+    const s_cpu = try allocator.alloc(f64, M_tot * HCH);
+    defer allocator.free(s_cpu);
+    for (toks, 0..) |tok, t| {
+        const sc = util.common.f16BitsToF64(emb_sc[tok]);
+        for (0..H) |i| {
+            const ev = roundF16F64(@as(f64, @floatFromInt(emb_i8[tok * H + i])) * sc);
+            for (0..HC) |c| s_cpu[(t * HC + c) * H + i] = ev;
+        }
+    }
+
+    const s_hat = try allocator.alloc(f64, M_tot * HCH);
+    defer allocator.free(s_hat);
+    const u_buf = try allocator.alloc(f64, M_tot * R_hc);
+    defer allocator.free(u_buf);
+    const g_log = try allocator.alloc(f64, M_tot * HCH);
+    defer allocator.free(g_log);
+    const inj = try allocator.alloc(f64, M_tot * HC);
+    defer allocator.free(inj);
+    const blk_in = try allocator.alloc(f64, M_tot * H);
+    defer allocator.free(blk_in);
+    const sub_o = try allocator.alloc(f64, M_tot * H);
+    defer allocator.free(sub_o);
+
+    const gdn_qkv = try allocator.alloc(f64, M_tot * C_gdn);
+    defer allocator.free(gdn_qkv);
+    const gdn_z = try allocator.alloc(f64, M_tot * Vdim);
+    defer allocator.free(gdn_z);
+    const gdn_a = try allocator.alloc(f64, M_tot * H_vg);
+    defer allocator.free(gdn_a);
+    const gdn_b = try allocator.alloc(f64, M_tot * H_vg);
+    defer allocator.free(gdn_b);
+    const gdn_o = try allocator.alloc(f64, M_tot * Vdim);
+    defer allocator.free(gdn_o);
+    const gdn_s = try allocator.alloc(f64, H_vg * 128 * 128);
+    defer allocator.free(gdn_s);
+
+    for (0..4) |layer| {
+        if (layer == 1) {
+            const ef64 = try allocator.alloc(f64, M_tot * H);
+            defer allocator.free(ef64);
+            f16SliceToF64(ple_e, ef64);
+            const pk = try allocator.alloc(f64, M_tot * HCH);
+            defer allocator.free(pk);
+            const pv = try allocator.alloc(f64, M_tot * H);
+            defer allocator.free(pv);
+            denseMatmulF64(ef64, ple_kp, pk, M_tot, HCH, H);
+            denseMatmulF64(ef64, ple_vp, pv, M_tot, H, H);
+            const pg = try allocator.alloc(f64, M_tot * HCH);
+            defer allocator.free(pg);
+            const pci = try allocator.alloc(f64, M_tot * HCH);
+            defer allocator.free(pci);
+            var kn: [H]f64 = undefined;
+            var qn: [H]f64 = undefined;
+            for (0..M_tot) |t| {
+                for (0..HC) |c| {
+                    const soff = (t * HC + c) * H;
+                    gemmaRmsNormF64(pk[soff..][0..H], ple_nwk[c * H ..][0..H], &kn, 1.0e-6);
+                    gemmaRmsNormF64(s_cpu[soff..][0..H], ple_nwq[c * H ..][0..H], &qn, 1.0e-6);
+                    var dot: f64 = 0.0;
+                    for (0..H) |i| dot += kn[i] * qn[i];
+                    const d = dot / @sqrt(@as(f64, @floatFromInt(H)));
+                    const sgn: f64 = if (d > 0.0) 1.0 else if (d < 0.0) -1.0 else 0.0;
+                    const gg = 1.0 / (1.0 + @exp(-(sgn * @sqrt(@max(@abs(d), 1.0e-6)))));
+                    for (0..H) |i| pg[soff + i] = roundF16F64(gg * pv[t * H + i]);
+                    gemmaRmsNormF64(pg[soff..][0..H], ple_nwc[c * H ..][0..H], pci[soff..][0..H], 1.0e-6);
+                }
+            }
+            for (0..M_tot) |t| {
+                for (0..HCH) |ch| {
+                    var y: f64 = 0.0;
+                    for (0..4) |kk| {
+                        const st_t: isize = @as(isize, @intCast(t)) - @as(isize, @intCast((3 - kk) * 3));
+                        const xv: f64 = if (st_t >= 0) pci[@as(usize, @intCast(st_t)) * HCH + ch] else 0.0;
+                        y += util.common.f16BitsToF64(ple_cw[ch * 4 + kk]) * xv;
+                    }
+                    const yr = roundF16F64(y);
+                    s_cpu[t * HCH + ch] = roundF16F64(s_cpu[t * HCH + ch] + pg[t * HCH + ch] + yr / (1.0 + @exp(-yr)));
+                }
+            }
+        }
+
+        // HC mix
+        for (0..M_tot) |t| {
+            for (0..HC) |c| {
+                gemmaRmsNormF64(s_cpu[(t * HC + c) * H ..][0..H], hc_nw[c * H ..][0..H], s_hat[(t * HC + c) * H ..][0..H], 1.0e-6);
+            }
+        }
+        denseMatmulF64(s_hat, hc_down, u_buf, M_tot, R_hc, HCH);
+        for (u_buf) |*v| {
+            const sv = v.* * 0.25;
+            v.* = roundF16F64(sv / (1.0 + @exp(-sv)));
+        }
+        denseMatmulF64(u_buf, hc_up, g_log, M_tot, HCH, R_hc);
+        denseMatmulF64(s_hat, hc_inj, inj, M_tot, HC, HCH);
+        for (0..M_tot) |t| {
+            for (0..H) |i| {
+                var acc: f64 = 0.0;
+                for (0..HC) |c| {
+                    acc += (1.0 / (1.0 + @exp(-g_log[(t * HC + c) * H + i]))) * s_hat[(t * HC + c) * H + i];
+                }
+                blk_in[t * H + i] = roundF16F64(acc * 0.25);
+            }
+        }
+
+        if (layer < 3) {
+            denseMatmulF64(blk_in, gdn_qkv_w, gdn_qkv, M_tot, C_gdn, H);
+            denseMatmulF64(blk_in, gdn_z_w, gdn_z, M_tot, Vdim, H);
+            denseMatmulF64(blk_in, gdn_a_w, gdn_a, M_tot, H_vg, H);
+            denseMatmulF64(blk_in, gdn_b_w, gdn_b, M_tot, H_vg, H);
+
+            // Careful: causal conv1d per chunk cleanly matches decode chunk boundaries (M=8 prefill, then t=8,9,10)!
+            const chunks = [_]struct { s: usize, l: usize }{
+                .{ .s = 0, .l = 8 },
+                .{ .s = 8, .l = 1 },
+                .{ .s = 9, .l = 1 },
+                .{ .s = 10, .l = 1 },
+            };
+            const qkv_c = try allocator.alloc(f64, M_tot * C_gdn);
+            defer allocator.free(qkv_c);
+            for (chunks) |ch| {
+                for (ch.s..ch.s + ch.l) |t| {
+                    for (0..C_gdn) |c_i| {
+                        var y: f64 = 0.0;
+                        for (0..4) |kk| {
+                            const st_t: isize = @as(isize, @intCast(t)) - @as(isize, @intCast(3 - kk));
+                            const xv: f64 = if (st_t >= 0) gdn_qkv[@as(usize, @intCast(st_t)) * C_gdn + c_i] else 0.0;
+                            y += util.common.f16BitsToF64(gdn_cw[c_i * 4 + kk]) * xv;
+                        }
+                        qkv_c[t * C_gdn + c_i] = roundF16F64(y / (1.0 + @exp(-y)));
+                    }
+                }
+            }
+            @memset(gdn_s, 0.0);
+            var qh: [128]f64 = undefined;
+            var kh: [128]f64 = undefined;
+            var yv: [128]f64 = undefined;
+            var yn: [128]f64 = undefined;
+            const inv_sd = 1.0 / @sqrt(128.0);
+            for (0..M_tot) |t| {
+                for (0..H_vg) |hv| {
+                    const hk = hv / 2;
+                    var sq_q: f64 = 0.0;
+                    var sq_k: f64 = 0.0;
+                    for (0..128) |i| {
+                        const qv = qkv_c[t * C_gdn + hk * 128 + i];
+                        const kv = qkv_c[t * C_gdn + 2048 + hk * 128 + i];
+                        sq_q += qv * qv;
+                        sq_k += kv * kv;
+                    }
+                    const iq = inv_sd / @sqrt(sq_q + 1.0e-6);
+                    const ik = 1.0 / @sqrt(sq_k + 1.0e-6);
+                    for (0..128) |i| {
+                        qh[i] = qkv_c[t * C_gdn + hk * 128 + i] * iq;
+                        kh[i] = qkv_c[t * C_gdn + 2048 + hk * 128 + i] * ik;
+                    }
+                    const x_dt = gdn_a[t * H_vg + hv] + util.common.f16BitsToF64(gdn_dt[hv]);
+                    const sp = if (x_dt > 20.0) x_dt else @log(1.0 + @exp(x_dt));
+                    const decay = @exp(-@exp(@as(f64, @floatCast(gdn_alog[hv]))) * sp);
+                    const beta = 1.0 / (1.0 + @exp(-gdn_b[t * H_vg + hv]));
+                    const S = gdn_s[hv * 128 * 128 ..][0 .. 128 * 128];
+                    for (0..128) |j| {
+                        var vp: f64 = 0.0;
+                        for (0..128) |m| {
+                            S[j * 128 + m] *= decay;
+                            vp += S[j * 128 + m] * kh[m];
+                        }
+                        const delta = beta * (qkv_c[t * C_gdn + 4096 + hv * 128 + j] - vp);
+                        var yj: f64 = 0.0;
+                        for (0..128) |m| {
+                            S[j * 128 + m] += delta * kh[m];
+                            yj += S[j * 128 + m] * qh[m];
+                        }
+                        yv[j] = yj;
+                    }
+                    plainRmsNormF64(&yv, gdn_nw, &yn, 1.0e-6);
+                    for (0..128) |i| {
+                        const sz = 1.0 / (1.0 + @exp(-gdn_z[t * Vdim + hv * 128 + i]));
+                        gdn_o[t * Vdim + hv * 128 + i] = roundF16F64(yn[i] * sz);
+                    }
+                }
+            }
+            denseMatmulF64(gdn_o, gdn_out_w, sub_o, M_tot, H, Vdim);
+        } else {
+            const qg = try allocator.alloc(f64, M_tot * H_q * 2 * D_qsa);
+            defer allocator.free(qg);
+            const kk_b = try allocator.alloc(f64, M_tot * H_kv * D_qsa);
+            defer allocator.free(kk_b);
+            const vv_b = try allocator.alloc(f64, M_tot * H_kv * D_qsa);
+            defer allocator.free(vv_b);
+            const oo_b = try allocator.alloc(f64, M_tot * H_q * D_qsa);
+            defer allocator.free(oo_b);
+            denseMatmulF64(blk_in, qsa_qg_w, qg, M_tot, H_q * 2 * D_qsa, H);
+            denseMatmulF64(blk_in, qsa_k_w, kk_b, M_tot, H_kv * D_qsa, H);
+            denseMatmulF64(blk_in, qsa_v_w, vv_b, M_tot, H_kv * D_qsa, H);
+
+            const Q_r = try allocator.alloc(f64, M_tot * H_q * D_qsa);
+            defer allocator.free(Q_r);
+            const K_r = try allocator.alloc(f64, M_tot * H_kv * D_qsa);
+            defer allocator.free(K_r);
+            var tmpd: [D_qsa]f64 = undefined;
+            for (0..M_tot) |t| {
+                for (0..H_q) |h| {
+                    const base = (t * H_q * 2 + h * 2) * D_qsa;
+                    for (0..D_qsa) |d| tmpd[d] = qg[base + d];
+                    gemmaRmsNormF64(&tmpd, qsa_qnw, Q_r[(t * H_q + h) * D_qsa ..][0..D_qsa], 1.0e-6);
+                    partialNeoxRopeInplaceF64(Q_r[(t * H_q + h) * D_qsa ..][0..D_qsa], @intCast(t), 64, 10_000_000.0);
+                }
+                for (0..H_kv) |kh| {
+                    const base = (t * H_kv + kh) * D_qsa;
+                    for (0..D_qsa) |d| tmpd[d] = kk_b[base + d];
+                    gemmaRmsNormF64(&tmpd, qsa_knw, K_r[base..][0..D_qsa], 1.0e-6);
+                    partialNeoxRopeInplaceF64(K_r[base..][0..D_qsa], @intCast(t), 64, 10_000_000.0);
+                }
+            }
+            var sc_b: [M_tot]f64 = undefined;
+            for (0..M_tot) |t| {
+                for (0..H_q) |h| {
+                    const kh = h / 8;
+                    const qv = Q_r[(t * H_q + h) * D_qsa ..][0..D_qsa];
+                    var mv: f64 = -1.0e30;
+                    for (0..t + 1) |kp| {
+                        var dot: f64 = 0.0;
+                        const kv = K_r[(kp * H_kv + kh) * D_qsa ..][0..D_qsa];
+                        for (0..D_qsa) |d| dot += qv[d] * kv[d];
+                        sc_b[kp] = dot / 16.0;
+                        mv = @max(mv, sc_b[kp]);
+                    }
+                    var sum_e: f64 = 0.0;
+                    for (0..t + 1) |kp| {
+                        sc_b[kp] = @exp(sc_b[kp] - mv);
+                        sum_e += sc_b[kp];
+                    }
+                    const g_base = (t * H_q * 2 + h * 2 + 1) * D_qsa;
+                    for (0..D_qsa) |d| {
+                        var acc: f64 = 0.0;
+                        for (0..t + 1) |kp| acc += (sc_b[kp] / sum_e) * vv_b[(kp * H_kv + kh) * D_qsa + d];
+                        const sig_g = 1.0 / (1.0 + @exp(-qg[g_base + d]));
+                        oo_b[(t * H_q + h) * D_qsa + d] = roundF16F64(acc * sig_g);
+                    }
+                }
+            }
+            denseMatmulF64(oo_b, qsa_o_w, sub_o, M_tot, H, H_q * D_qsa);
+        }
+
+        for (0..M_tot) |t| {
+            for (0..HC) |c| {
+                const alpha = 2.0 / (1.0 + @exp(-(inj[t * HC + c] * 0.25)));
+                for (0..H) |i| {
+                    const idx = (t * HC + c) * H + i;
+                    s_cpu[idx] = roundF16F64(s_cpu[idx] + alpha * sub_o[t * H + i]);
+                }
+            }
+        }
+    }
+
+    // Final mixer + lm_head
+    for (0..M_tot) |t| {
+        for (0..HC) |c| gemmaRmsNormF64(s_cpu[(t * HC + c) * H ..][0..H], hc_nw[c * H ..][0..H], s_hat[(t * HC + c) * H ..][0..H], 1.0e-6);
+    }
+    denseMatmulF64(s_hat, hc_down, u_buf, M_tot, R_hc, HCH);
+    for (u_buf) |*v| {
+        const sv = v.* * 0.25;
+        v.* = roundF16F64(sv / (1.0 + @exp(-sv)));
+    }
+    denseMatmulF64(u_buf, hc_up, g_log, M_tot, HCH, R_hc);
+    for (0..M_tot) |t| {
+        for (0..H) |i| {
+            var acc: f64 = 0.0;
+            for (0..HC) |c| acc += (1.0 / (1.0 + @exp(-g_log[(t * HC + c) * H + i]))) * s_hat[(t * HC + c) * H + i];
+            blk_in[t * H + i] = roundF16F64(acc * 0.25);
+        }
+    }
+    const logits_ref = try allocator.alloc(f64, M_tot * Vocab);
+    defer allocator.free(logits_ref);
+    denseMatmulF64(blk_in, lm_head_w, logits_ref, M_tot, Vocab, H);
+
+    const st_e2e = compareF16VsF64(got_logits, logits_ref);
+    if (st_e2e.rel_l2 > 5.0e-3) {
+        try out.print("[FAIL] qwen4_4layer_e2e (L0=GDN, L1=PLE+GDN, L2=GDN, L3=QSA, M=8+3): rel_l2={e:.3} max_abs={e:.3}\n", .{ st_e2e.rel_l2, st_e2e.max_abs });
+        return error.VerificationFailed;
+    }
+    try out.print("[PASS] qwen4_4layer_e2e (L0=GDN, L1=PLE+GDN, L2=GDN, L3=QSA, M=8+3): rel_l2={e:.3} max_abs={e:.3}\n", .{ st_e2e.rel_l2, st_e2e.max_abs });
+}
+
+pub fn runTestQwen4(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    mem_kind: hal.MemKind,
+    out: anytype,
+) !void {
+    const k = try loadQwen4TestKernels(allocator, io, device, hsaco_dir);
+    var arena = try arena_mod.VramArena.init(device, 0, 128 * 1024 * 1024, mem_kind);
+    defer arena.deinit(device);
+
+    try testHcSuite(allocator, device, q, sig, &k, &arena, 1, out);
+    try testHcSuite(allocator, device, q, sig, &k, &arena, 4, out);
+    try testPleSuite(allocator, device, q, sig, &k, &arena, out);
+    try testGdnCase(allocator, device, q, sig, &k, &arena, .sigmoid, "sigmoid", out);
+    try testGdnCase(allocator, device, q, sig, &k, &arena, .silu, "silu", out);
+    try testQsaSuite(allocator, device, q, sig, &k, &arena, out);
+    try testMoeAndEmbedSuite(allocator, device, q, sig, &k, &arena, out);
+    try testFourLayerE2E(allocator, device, q, sig, &k, &arena, out);
+    try out.flush();
+}

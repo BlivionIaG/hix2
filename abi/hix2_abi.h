@@ -4,5 +4,6 @@
 #include "hix2_common_abi.h"
 #include "hix2_quant_abi.h"
 #include "hix2_inkling2_abi.h"
+#include "hix2_qwen4_abi.h"
 
 #endif /* HIX2_ABI_H */
