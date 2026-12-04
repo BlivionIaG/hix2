@@ -1225,7 +1225,7 @@ pub const VcnVisionPool = struct {
         while (i < images.len) {
             if (images[i].jpeg_bytes != null) {
                 const vctx = vctx_opt orelse return error.Unsupported;
-                if (vctx.probe.vcn_jpeg_rings == 0) return error.Unsupported;
+                if (!vctx.probe.hasHardwareJpeg()) return error.Unsupported;
 
                 var run_end: usize = i + 1;
                 while (run_end < images.len and images[run_end].jpeg_bytes != null) : (run_end += 1) {}
@@ -1307,17 +1307,22 @@ pub fn runVisionSuite(
     mem_kind: hal.MemKind,
     out: anytype,
 ) !void {
-    // Gate V0: Zero-ROCm DRM /dev/dri/renderD* VCN 3.0 Probe
+    // Gate V0: Zero-ROCm DRM /dev/dri/renderD* VCN 3.0 / 4.0 Probe
     var vctx = try vcn.VcnContext.openForRenderMinor(allocator, topo.gpus[0].drm_render_minor);
     defer vctx.deinit();
-    try out.print("[PASS] vcn_drm_probe (/dev/dri/renderD{d}): vcn_dec={d}.{d} rings=0x{x} vcn_jpeg={d}.{d} rings=0x{x}\n", .{
+    try out.print("[PASS] vcn_drm_probe (/dev/dri/renderD{d}): vcn_dec={d}.{d} rings=0x{x} vcn_enc={d}.{d} rings=0x{x} unified={} vcn_jpeg={d}.{d} rings=0x{x} inst={d}\n", .{
         vctx.probe.drm_render_minor,
         vctx.probe.vcn_dec_major,
         vctx.probe.vcn_dec_minor,
         vctx.probe.vcn_dec_rings,
+        vctx.probe.vcn_enc_major,
+        vctx.probe.vcn_enc_minor,
+        vctx.probe.vcn_enc_rings,
+        vctx.probe.isUnifiedQueue(),
         vctx.probe.vcn_jpeg_major,
         vctx.probe.vcn_jpeg_minor,
         vctx.probe.vcn_jpeg_rings,
+        vctx.probe.vcn_jpeg_instances,
     });
 
     // Dedicated Async MEC Queue 1 for concurrent ViT execution
@@ -1457,7 +1462,7 @@ pub fn runVisionSuite(
         try out.print("[PASS] vision_vit_23L (cells=16x16 tok=1025 q1->q0_barrier + inject_embeds): dev_p50={d:.2} ms e2e_p50={d:.2} ms parity=exact\n", .{ dev_p50_ms, e2e_p50_ms });
     }
 
-    // Gate V3: Wave32 RGB->Cells bit-exact parity + Zero-Copy VCN 3.0 JPEG -> PRIME dma-buf -> KFD VA -> nv12_to_cells -> ViT
+    // Gate V3: Wave32 RGB->Cells bit-exact parity + Zero-Copy VCN JPEG -> PRIME dma-buf -> KFD VA -> nv12_to_cells -> ViT
     if (vk.rgb_to_cells != null) {
         const w: u32 = 53;
         const h: u32 = 47;
@@ -1509,7 +1514,7 @@ pub fn runVisionSuite(
         try out.print("[PASS] vision_rgb_to_cells_gpu ({d}x{d} -> {d} cells, -1.0f16 OOB pad): parity=bit_exact\n", .{ w, h, rows * cols });
     }
 
-    if (vctx.probe.vcn_jpeg_rings != 0 and vk.nv12_to_cells != null) {
+    if (vctx.probe.hasHardwareJpeg() and vk.nv12_to_cells != null) {
         var dbuf = try vctx.decodeJpegToDmabuf(&vcn.TEST_JPEG_64X64);
         defer dbuf.deinit(&vctx);
 
@@ -1585,13 +1590,13 @@ pub fn runVisionSuite(
             try out.print("FAIL vcn_jpeg_dmabuf_vit: tl={any} tr={any} bl={any} br={any} oob={any}\n", .{ q_tl, q_tr, q_bl, q_br, q_oob });
             return error.VerificationFailed;
         }
-        try out.print("[PASS] vcn_jpeg_dmabuf_vit (64x64 4:2:0 VCN3 -> PRIME dmabuf fd={d} -> KFD VA=0x{x} -> nv12_to_cells -> ViT q1->q0): quadrants=exact oob_pad=-1.0\n", .{
-            dbuf.dmabuf_fd, kfd_buf.va,
+        try out.print("[PASS] vcn_jpeg_dmabuf_vit (64x64 4:2:0 VCN{d}.{d} -> PRIME dmabuf fd={d} -> KFD VA=0x{x} -> nv12_to_cells -> ViT q1->q0): quadrants=exact oob_pad=-1.0\n", .{
+            vctx.probe.vcn_jpeg_major, vctx.probe.vcn_jpeg_minor, dbuf.dmabuf_fd, kfd_buf.va,
         });
     }
 
     // Gate V4: VCN Pooled Double-Buffered Parity & Head-to-Head VCN vs CPU Vision Ingest Benchmarks
-    if (vctx.probe.vcn_jpeg_rings != 0 and vk.nv12_to_cells != null and vk.rgb_to_cells != null) {
+    if (vctx.probe.hasHardwareJpeg() and vk.nv12_to_cells != null and vk.rgb_to_cells != null) {
         const Timer = struct {
             fn nowNs() i128 {
                 var ts: linux.timespec = undefined;

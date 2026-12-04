@@ -6,6 +6,7 @@ pub const DRM_COMMAND_BASE: u32 = 0x40;
 pub const DRM_AMDGPU_INFO: u32 = 0x05;
 
 pub const AMDGPU_INFO_HW_IP_INFO: u32 = 0x02;
+pub const AMDGPU_INFO_HW_IP_COUNT: u32 = 0x03;
 pub const AMDGPU_INFO_DEV_INFO: u32 = 0x16;
 pub const AMDGPU_HW_IP_VCN_DEC: u32 = 6;
 pub const AMDGPU_HW_IP_VCN_ENC: u32 = 7;
@@ -248,7 +249,7 @@ const DRM_IOCTL_AMDGPU_WAIT_CS = drmIowr(0x40 + 0x09, DrmAmdgpuWaitCs);
 const DRM_IOCTL_PRIME_HANDLE_TO_FD = drmIowr(0x2d, DrmPrimeHandle);
 const DRM_IOCTL_GEM_CLOSE = drmIow(0x09, DrmGemClose);
 
-// VCN 3.0 Direct-Mode JPEG Engine Register Offsets (Mesa vcnip / UVD_BASE_INST0_SEG1)
+// VCN 3.0 / 4.0 Direct-Mode JPEG Engine Register Offsets (identical internal 0x4000..0x40e3 table)
 const VCNIP_UVD_JPEG_CNTL: u32 = 0x4000;
 const VCNIP_UVD_JPEG_RB_BASE: u32 = 0x4001;
 const VCNIP_UVD_JPEG_RB_WPTR: u32 = 0x4002;
@@ -356,19 +357,54 @@ pub fn splitMjpegFrames(allocator: std.mem.Allocator, data: []const u8, max_fram
 }
 
 pub const VcnProbeInfo = struct {
-    drm_render_minor: u32,
-    vcn_dec_major: u32,
-    vcn_dec_minor: u32,
-    vcn_dec_rings: u32,
-    vcn_jpeg_major: u32,
-    vcn_jpeg_minor: u32,
-    vcn_jpeg_rings: u32,
-    ip_discovery_version: u32,
+    drm_render_minor: u32 = 0,
+    vcn_dec_major: u32 = 0,
+    vcn_dec_minor: u32 = 0,
+    vcn_dec_rings: u32 = 0,
+    vcn_enc_major: u32 = 0,
+    vcn_enc_minor: u32 = 0,
+    vcn_enc_rings: u32 = 0,
+    vcn_jpeg_major: u32 = 0,
+    vcn_jpeg_minor: u32 = 0,
+    vcn_jpeg_rings: u32 = 0,
+    vcn_instances: u32 = 0,
+    vcn_jpeg_instances: u32 = 0,
+    ip_discovery_version: u32 = 0,
+
+    /// VCN 4.0+ (RDNA 3) deprecates separate VCN_DEC rings and routes video decode
+    /// through the unified VCN_ENC queue.
+    pub fn isUnifiedQueue(self: *const VcnProbeInfo) bool {
+        return self.vcn_dec_rings == 0 and self.vcn_enc_rings != 0;
+    }
+
+    /// Direct PACKETJ register offsets (0x4000..0x40e3) match across VCN 3.x (RDNA 2)
+    /// and VCN 4.x (RDNA 3).
+    pub fn hasHardwareJpeg(self: *const VcnProbeInfo) bool {
+        return self.vcn_jpeg_rings != 0 and self.vcn_jpeg_major >= 3 and self.vcn_jpeg_major <= 4;
+    }
+
+    pub fn hasHardwareVideoDecode(self: *const VcnProbeInfo) bool {
+        return self.vcn_dec_rings != 0 or self.isUnifiedQueue();
+    }
 
     pub fn hasHardwareMedia(self: *const VcnProbeInfo) bool {
-        return self.vcn_dec_rings != 0 or self.vcn_jpeg_rings != 0;
+        return self.hasHardwareJpeg() or self.hasHardwareVideoDecode();
     }
 };
+
+fn queryHwIpCount(fd: linux.fd_t, ip_type: u32) !u32 {
+    var count: u32 = 0;
+    var req = std.mem.zeroes(DrmAmdgpuInfo);
+    req.return_pointer = @intFromPtr(&count);
+    req.return_size = @sizeOf(u32);
+    req.query = AMDGPU_INFO_HW_IP_COUNT;
+    req.u.query_hw_ip = .{
+        .type = ip_type,
+        .ip_instance = 0,
+    };
+    try drmIoctl(fd, DRM_IOCTL_AMDGPU_INFO, &req);
+    return count;
+}
 
 fn drmIoctl(fd: linux.fd_t, req: u32, arg_ptr: anytype) !void {
     const rc = linux.ioctl(fd, req, @intFromPtr(arg_ptr));
@@ -458,6 +494,49 @@ const VaRange = struct {
     size: usize,
 };
 
+const JpegSurfaceLayout = struct {
+    width: u32,
+    height: u32,
+    y_pitch: usize,
+    uv_offset: usize,
+    dst_bytes: usize,
+    bsd_size: u32,
+    is_gray: bool,
+
+    fn fromInfo(info: JpegInfo, jpeg_len: usize) !JpegSurfaceLayout {
+        if (!info.is_baseline_yuv420 and !info.is_baseline_gray) return error.UnsupportedJpeg;
+        const y_pitch: usize = alignUp(info.width, 256);
+        const aligned_h: usize = alignUp(info.height, 16);
+        const uv_offset: usize = y_pitch * aligned_h;
+        const uv_bytes: usize = if (info.is_baseline_gray) 0 else y_pitch * (aligned_h / 2);
+        const dst_bytes: usize = alignUp(@max(uv_offset + uv_bytes, 4096), 4096);
+        const bsd_size: u32 = @intCast(alignUp(jpeg_len, 128));
+        return .{
+            .width = info.width,
+            .height = info.height,
+            .y_pitch = y_pitch,
+            .uv_offset = uv_offset,
+            .dst_bytes = dst_bytes,
+            .bsd_size = bsd_size,
+            .is_gray = info.is_baseline_gray,
+        };
+    }
+};
+
+pub fn selectJpegRing(ring_mask: u32, seq: u32) u32 {
+    if (ring_mask == 0) return 0;
+    const active: u32 = @popCount(ring_mask);
+    var target: u32 = seq % active;
+    var rem: u32 = ring_mask;
+    while (rem != 0) {
+        const bit: u32 = @ctz(rem);
+        if (target == 0) return bit;
+        target -= 1;
+        rem &= rem - 1;
+    }
+    return 0;
+}
+
 pub const VcnSlot = struct {
     bs_bo: DrmBo = .{ .handle = 0, .va = 0, .size = 0 },
     bs_cpu: ?[]u8 = null,
@@ -467,6 +546,7 @@ pub const VcnSlot = struct {
     dmabuf_fd: i32 = -1,
     bo_list_handle: u32 = 0,
     pending_cs: u64 = 0,
+    pending_ring: u32 = 0,
     has_pending_cs: bool = false,
     dst_generation: u64 = 0,
 };
@@ -491,55 +571,59 @@ pub const VcnContext = struct {
     va_max: u64 = 0,
     va_align: u64 = 65536,
     jpeg_ib_size_align: u32 = 16,
+    next_jpeg_ring_seq: u32 = 0,
     free_vas: [32]VaRange = undefined,
     free_va_count: usize = 0,
 
     pub fn openForRenderMinor(allocator: std.mem.Allocator, drm_render_minor: u32) !VcnContext {
         if (drm_render_minor == 0) {
-            return .{
-                .probe = .{
-                    .drm_render_minor = 0,
-                    .vcn_dec_major = 0,
-                    .vcn_dec_minor = 0,
-                    .vcn_dec_rings = 0,
-                    .vcn_jpeg_major = 0,
-                    .vcn_jpeg_minor = 0,
-                    .vcn_jpeg_rings = 0,
-                    .ip_discovery_version = 0,
-                },
-                .fd = null,
-            };
+            return .{ .probe = .{}, .fd = null };
         }
         const path = try std.fmt.allocPrintSentinel(allocator, "/dev/dri/renderD{d}", .{drm_render_minor}, 0);
         defer allocator.free(path);
 
         const open_rc = linux.open(path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
         if (linux.errno(open_rc) != .SUCCESS) {
-            return .{
-                .probe = .{
-                    .drm_render_minor = drm_render_minor,
-                    .vcn_dec_major = 0,
-                    .vcn_dec_minor = 0,
-                    .vcn_dec_rings = 0,
-                    .vcn_jpeg_major = 0,
-                    .vcn_jpeg_minor = 0,
-                    .vcn_jpeg_rings = 0,
-                    .ip_discovery_version = 0,
-                },
-                .fd = null,
-            };
+            return .{ .probe = .{ .drm_render_minor = drm_render_minor }, .fd = null };
         }
         const fd: linux.fd_t = @intCast(open_rc);
         errdefer _ = linux.close(fd);
 
         const dec_ip = queryHwIp(fd, AMDGPU_HW_IP_VCN_DEC) catch std.mem.zeroes(DrmAmdgpuInfoHwIp);
+        const enc_ip = queryHwIp(fd, AMDGPU_HW_IP_VCN_ENC) catch std.mem.zeroes(DrmAmdgpuInfoHwIp);
         const jpeg_ip = queryHwIp(fd, AMDGPU_HW_IP_VCN_JPEG) catch std.mem.zeroes(DrmAmdgpuInfoHwIp);
+        const dec_cnt = queryHwIpCount(fd, AMDGPU_HW_IP_VCN_DEC) catch 0;
+        const enc_cnt = queryHwIpCount(fd, AMDGPU_HW_IP_VCN_ENC) catch 0;
+        const jpeg_cnt = queryHwIpCount(fd, AMDGPU_HW_IP_VCN_JPEG) catch 0;
+
+        const ip_disc = if (dec_ip.ip_discovery_version != 0)
+            dec_ip.ip_discovery_version
+        else if (enc_ip.ip_discovery_version != 0)
+            enc_ip.ip_discovery_version
+        else
+            jpeg_ip.ip_discovery_version;
+
+        const probe = VcnProbeInfo{
+            .drm_render_minor = drm_render_minor,
+            .vcn_dec_major = dec_ip.hw_ip_version_major,
+            .vcn_dec_minor = dec_ip.hw_ip_version_minor,
+            .vcn_dec_rings = dec_ip.available_rings,
+            .vcn_enc_major = enc_ip.hw_ip_version_major,
+            .vcn_enc_minor = enc_ip.hw_ip_version_minor,
+            .vcn_enc_rings = enc_ip.available_rings,
+            .vcn_jpeg_major = jpeg_ip.hw_ip_version_major,
+            .vcn_jpeg_minor = jpeg_ip.hw_ip_version_minor,
+            .vcn_jpeg_rings = jpeg_ip.available_rings,
+            .vcn_instances = @max(dec_cnt, enc_cnt),
+            .vcn_jpeg_instances = jpeg_cnt,
+            .ip_discovery_version = ip_disc,
+        };
 
         var ctx_id: u32 = 0;
         var va_cursor: u64 = 0;
         var va_max: u64 = 0;
         var va_align: u64 = 65536;
-        if (jpeg_ip.available_rings != 0) {
+        if (probe.hasHardwareJpeg()) {
             var c_req = DrmAmdgpuCtx{ .in = .{ .op = AMDGPU_CTX_OP_ALLOC_CTX } };
             if (drmIoctl(fd, DRM_IOCTL_AMDGPU_CTX, &c_req)) |_| {
                 ctx_id = c_req.out.alloc.ctx_id;
@@ -552,16 +636,7 @@ pub const VcnContext = struct {
         }
 
         return .{
-            .probe = .{
-                .drm_render_minor = drm_render_minor,
-                .vcn_dec_major = dec_ip.hw_ip_version_major,
-                .vcn_dec_minor = dec_ip.hw_ip_version_minor,
-                .vcn_dec_rings = dec_ip.available_rings,
-                .vcn_jpeg_major = jpeg_ip.hw_ip_version_major,
-                .vcn_jpeg_minor = jpeg_ip.hw_ip_version_minor,
-                .vcn_jpeg_rings = jpeg_ip.available_rings,
-                .ip_discovery_version = if (dec_ip.ip_discovery_version != 0) dec_ip.ip_discovery_version else jpeg_ip.ip_discovery_version,
-            },
+            .probe = probe,
             .fd = fd,
             .ctx_id = ctx_id,
             .va_cursor = va_cursor,
@@ -666,6 +741,52 @@ pub const VcnContext = struct {
         return ptr[0..bo.size];
     }
 
+    fn createBoList(fd: linux.fd_t, handles: []const u32) !u32 {
+        std.debug.assert(handles.len <= 8);
+        var entries: [8]DrmAmdgpuBoListEntry = undefined;
+        for (handles, 0..) |h, i| entries[i] = .{ .bo_handle = h };
+        var bo_list_req = DrmAmdgpuBoList{
+            .in = .{
+                .operation = AMDGPU_BO_LIST_OP_CREATE,
+                .bo_number = @intCast(handles.len),
+                .bo_info_size = @sizeOf(DrmAmdgpuBoListEntry),
+                .bo_info_ptr = @intFromPtr(&entries),
+            },
+        };
+        try drmIoctl(fd, DRM_IOCTL_AMDGPU_BO_LIST, &bo_list_req);
+        return bo_list_req.out.list_handle;
+    }
+
+    fn destroyBoListHandle(fd: linux.fd_t, list_handle: u32) void {
+        if (list_handle == 0) return;
+        var bl_free = DrmAmdgpuBoList{
+            .in = .{
+                .operation = AMDGPU_BO_LIST_OP_DESTROY,
+                .list_handle = list_handle,
+                .bo_number = 0,
+                .bo_info_size = 0,
+                .bo_info_ptr = 0,
+            },
+        };
+        _ = linux.ioctl(fd, DRM_IOCTL_AMDGPU_BO_LIST, @intFromPtr(&bl_free));
+    }
+
+    fn exportPrimeDmabuf(fd: linux.fd_t, bo_handle: u32) !i32 {
+        var prime_req = DrmPrimeHandle{
+            .handle = bo_handle,
+            .flags = 0x80002, // DRM_CLOEXEC | DRM_RDWR
+            .fd = -1,
+        };
+        try drmIoctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime_req);
+        if (prime_req.fd < 0) return error.IoctlFailed;
+        return prime_req.fd;
+    }
+
+    fn stageBitstream(bs_cpu: []u8, jpeg_bytes: []const u8, bsd_size: u32) void {
+        @memcpy(bs_cpu[0..jpeg_bytes.len], jpeg_bytes);
+        if (bsd_size > jpeg_bytes.len) @memset(bs_cpu[jpeg_bytes.len..bsd_size], 0);
+    }
+
     fn emitJpegIb(
         ib_u32: [*]u32,
         bs_va: u64,
@@ -684,7 +805,7 @@ pub const VcnContext = struct {
             }
         }.reg;
 
-        // Bitstream direct command sequence (VCN 3.0 / JPEG v3.0)
+        // Bitstream direct command sequence (VCN 3.0 / 4.0 PACKETJ)
         emit(ib_u32, &n, VCNIP_UVD_JPEG_DEC_SOFT_RST, 0, 0, 1);
         emit(ib_u32, &n, VCNIP_UVD_JRBC_IB_COND_RD_TIMER, 0, 0, 0x01400200);
         emit(ib_u32, &n, VCNIP_UVD_JRBC_IB_REF_DATA, 0, 0, 1 << 16);
@@ -727,12 +848,71 @@ pub const VcnContext = struct {
         emit(ib_u32, &n, VCNIP_UVD_JPEG_OUTBUF_WPTR, 3, 3, 0x00000001);
         emit(ib_u32, &n, VCNIP_UVD_JPEG_CNTL, 0, 0, 0x4);
 
-        const dw_align: usize = @max(@as(usize, ib_size_align), 16);
+        // Each reg() emits 2 dwords, so round dw_align up to a multiple of 2.
+        const dw_align: usize = alignUp(@max(@as(usize, ib_size_align), 16), 2);
         while ((n % dw_align) != 0) {
             emit(ib_u32, &n, 0, 0, 6, 0); // TYPE6 NOP pair
         }
+        std.debug.assert(n <= 1024);
         asm volatile ("sfence" ::: .{ .memory = true });
         return n;
+    }
+
+    fn nextJpegRing(self: *VcnContext) u32 {
+        const ring = selectJpegRing(self.probe.vcn_jpeg_rings, self.next_jpeg_ring_seq);
+        self.next_jpeg_ring_seq +%= 1;
+        return ring;
+    }
+
+    fn submitJpegCs(
+        self: *const VcnContext,
+        fd: linux.fd_t,
+        bo_list_handle: u32,
+        ib_va: u64,
+        ib_dwords: usize,
+        ring: u32,
+    ) !u64 {
+        var ib_chunk = DrmAmdgpuCsChunkIb{
+            .va_start = ib_va,
+            .ib_bytes = @intCast(ib_dwords * @sizeOf(u32)),
+            .ip_type = AMDGPU_HW_IP_VCN_JPEG,
+            .ip_instance = 0,
+            .ring = ring,
+        };
+        const chunk = DrmAmdgpuCsChunk{
+            .chunk_id = AMDGPU_CHUNK_ID_IB,
+            .length_dw = @sizeOf(DrmAmdgpuCsChunkIb) / @sizeOf(u32),
+            .chunk_data = @intFromPtr(&ib_chunk),
+        };
+        var chunk_ptrs = [_]u64{@intFromPtr(&chunk)};
+        var cs_req = DrmAmdgpuCs{
+            .in = .{
+                .ctx_id = self.ctx_id,
+                .bo_list_handle = bo_list_handle,
+                .num_chunks = 1,
+                .chunks = @intFromPtr(&chunk_ptrs),
+            },
+        };
+        try drmIoctl(fd, DRM_IOCTL_AMDGPU_CS, &cs_req);
+        return cs_req.out.handle;
+    }
+
+    fn waitJpegCs(self: *const VcnContext, fd: linux.fd_t, cs_handle: u64, ring: u32) !void {
+        var now_ts: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &now_ts);
+        const now_ns: u64 = @intCast(@as(i128, now_ts.sec) * 1_000_000_000 + now_ts.nsec);
+        var wait_req = DrmAmdgpuWaitCs{
+            .in = .{
+                .handle = cs_handle,
+                .timeout = now_ns + 5_000_000_000,
+                .ip_type = AMDGPU_HW_IP_VCN_JPEG,
+                .ip_instance = 0,
+                .ring = ring,
+                .ctx_id = self.ctx_id,
+            },
+        };
+        try drmIoctl(fd, DRM_IOCTL_AMDGPU_WAIT_CS, &wait_req);
+        if (wait_req.out.status != 0) return error.Timeout;
     }
 
     pub fn deinitSlot(self: *VcnContext, slot: *VcnSlot) void {
@@ -740,21 +920,10 @@ pub const VcnContext = struct {
             self.waitSlot(slot) catch {};
             slot.has_pending_cs = false;
         }
-        if (slot.bo_list_handle != 0) {
-            if (self.fd) |fd| {
-                var bl_free = DrmAmdgpuBoList{
-                    .in = .{
-                        .operation = AMDGPU_BO_LIST_OP_DESTROY,
-                        .list_handle = slot.bo_list_handle,
-                        .bo_number = 0,
-                        .bo_info_size = 0,
-                        .bo_info_ptr = 0,
-                    },
-                };
-                _ = linux.ioctl(fd, DRM_IOCTL_AMDGPU_BO_LIST, @intFromPtr(&bl_free));
-            }
-            slot.bo_list_handle = 0;
+        if (self.fd) |fd| {
+            destroyBoListHandle(fd, slot.bo_list_handle);
         }
+        slot.bo_list_handle = 0;
         if (slot.dmabuf_fd >= 0) {
             _ = linux.close(slot.dmabuf_fd);
             slot.dmabuf_fd = -1;
@@ -783,32 +952,18 @@ pub const VcnContext = struct {
         dst_bytes: usize,
     ) !void {
         var list_dirty = (slot.bo_list_handle == 0);
-        const destroyBoList = struct {
-            fn f(dev_fd: linux.fd_t, s: *VcnSlot) void {
-                if (s.bo_list_handle != 0) {
-                    var bl_free = DrmAmdgpuBoList{
-                        .in = .{
-                            .operation = AMDGPU_BO_LIST_OP_DESTROY,
-                            .list_handle = s.bo_list_handle,
-                            .bo_number = 0,
-                            .bo_info_size = 0,
-                            .bo_info_ptr = 0,
-                        },
-                    };
-                    _ = linux.ioctl(dev_fd, DRM_IOCTL_AMDGPU_BO_LIST, @intFromPtr(&bl_free));
-                    s.bo_list_handle = 0;
-                }
-            }
-        }.f;
 
         if (slot.ib_bo.handle == 0) {
-            slot.ib_bo = try self.allocDrmBo(fd, 4096, AMDGPU_GEM_DOMAIN_GTT, AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED);
-            slot.ib_cpu = try self.mapCpuBo(fd, slot.ib_bo);
+            const ib_bo = try self.allocDrmBo(fd, 4096, AMDGPU_GEM_DOMAIN_GTT, AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED);
+            errdefer self.freeDrmBo(fd, ib_bo);
+            slot.ib_cpu = try self.mapCpuBo(fd, ib_bo);
+            slot.ib_bo = ib_bo;
             list_dirty = true;
         }
 
         if (slot.bs_bo.size < bsd_size) {
-            destroyBoList(fd, slot);
+            destroyBoListHandle(fd, slot.bo_list_handle);
+            slot.bo_list_handle = 0;
             const old_bs_sz = slot.bs_bo.size;
             if (slot.bs_cpu) |cpu| {
                 _ = linux.munmap(cpu.ptr, cpu.len);
@@ -819,13 +974,16 @@ pub const VcnContext = struct {
                 slot.bs_bo = .{ .handle = 0, .va = 0, .size = 0 };
             }
             const new_bs_sz = alignUp(@max(bsd_size, @max(old_bs_sz * 2, 256 * 1024)), 4096);
-            slot.bs_bo = try self.allocDrmBo(fd, new_bs_sz, AMDGPU_GEM_DOMAIN_GTT, AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED);
-            slot.bs_cpu = try self.mapCpuBo(fd, slot.bs_bo);
+            const bs_bo = try self.allocDrmBo(fd, new_bs_sz, AMDGPU_GEM_DOMAIN_GTT, AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED);
+            errdefer self.freeDrmBo(fd, bs_bo);
+            slot.bs_cpu = try self.mapCpuBo(fd, bs_bo);
+            slot.bs_bo = bs_bo;
             list_dirty = true;
         }
 
         if (slot.dst_bo.size < dst_bytes) {
-            destroyBoList(fd, slot);
+            destroyBoListHandle(fd, slot.bo_list_handle);
+            slot.bo_list_handle = 0;
             const old_dst_sz = slot.dst_bo.size;
             if (slot.dmabuf_fd >= 0) {
                 _ = linux.close(slot.dmabuf_fd);
@@ -836,109 +994,67 @@ pub const VcnContext = struct {
                 slot.dst_bo = .{ .handle = 0, .va = 0, .size = 0 };
             }
             const new_dst_sz = alignUp(@max(dst_bytes, @max(old_dst_sz * 2, 4 * 1024 * 1024)), 65536);
-            slot.dst_bo = try self.allocDrmBo(fd, new_dst_sz, AMDGPU_GEM_DOMAIN_VRAM, AMDGPU_GEM_CREATE_VRAM_CLEARED);
-            var prime_req = DrmPrimeHandle{
-                .handle = slot.dst_bo.handle,
-                .flags = 0x80002, // DRM_CLOEXEC | DRM_RDWR
-                .fd = -1,
-            };
-            try drmIoctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime_req);
-            if (prime_req.fd < 0) return error.IoctlFailed;
-            slot.dmabuf_fd = prime_req.fd;
+            const dst_bo = try self.allocDrmBo(fd, new_dst_sz, AMDGPU_GEM_DOMAIN_VRAM, AMDGPU_GEM_CREATE_VRAM_CLEARED);
+            errdefer self.freeDrmBo(fd, dst_bo);
+            slot.dmabuf_fd = try exportPrimeDmabuf(fd, dst_bo.handle);
+            slot.dst_bo = dst_bo;
             slot.dst_generation += 1;
             list_dirty = true;
         }
 
         if (list_dirty) {
-            destroyBoList(fd, slot);
-            const entries = [_]DrmAmdgpuBoListEntry{
-                .{ .bo_handle = slot.ib_bo.handle },
-                .{ .bo_handle = slot.bs_bo.handle },
-                .{ .bo_handle = slot.dst_bo.handle },
-            };
-            var bo_list_req = DrmAmdgpuBoList{
-                .in = .{
-                    .operation = AMDGPU_BO_LIST_OP_CREATE,
-                    .bo_number = entries.len,
-                    .bo_info_size = @sizeOf(DrmAmdgpuBoListEntry),
-                    .bo_info_ptr = @intFromPtr(&entries),
-                },
-            };
-            try drmIoctl(fd, DRM_IOCTL_AMDGPU_BO_LIST, &bo_list_req);
-            slot.bo_list_handle = bo_list_req.out.list_handle;
+            destroyBoListHandle(fd, slot.bo_list_handle);
+            slot.bo_list_handle = 0;
+            slot.bo_list_handle = try createBoList(fd, &.{
+                slot.ib_bo.handle,
+                slot.bs_bo.handle,
+                slot.dst_bo.handle,
+            });
         }
     }
 
     pub fn submitJpegToSlot(self: *VcnContext, slot: *VcnSlot, jpeg_bytes: []const u8) !DecodedFrameView {
         const fd = self.fd orelse return error.Unsupported;
-        if (self.probe.vcn_jpeg_rings == 0 or self.ctx_id == 0) return error.Unsupported;
+        if (!self.probe.hasHardwareJpeg() or self.ctx_id == 0) return error.Unsupported;
         if (slot.has_pending_cs) {
             try self.waitSlot(slot);
         }
 
         const info = try parseJpegHeader(jpeg_bytes);
-        if (!info.is_baseline_yuv420 and !info.is_baseline_gray) return error.UnsupportedJpeg;
+        const lay = try JpegSurfaceLayout.fromInfo(info, jpeg_bytes.len);
 
-        const y_pitch_u: usize = alignUp(info.width, 256);
-        const aligned_h: usize = alignUp(info.height, 16);
-        const uv_off_u: usize = y_pitch_u * aligned_h;
-        const uv_bytes: usize = if (info.is_baseline_gray) 0 else y_pitch_u * (aligned_h / 2);
-        const dst_bytes: usize = alignUp(@max(uv_off_u + uv_bytes, 4096), 4096);
-        const bsd_size: u32 = @intCast(alignUp(jpeg_bytes.len, 128));
-
-        try self.ensureSlotCapacity(fd, slot, @max(@as(usize, bsd_size), 4096), dst_bytes);
+        try self.ensureSlotCapacity(fd, slot, @max(@as(usize, lay.bsd_size), 4096), lay.dst_bytes);
 
         const bs_cpu = slot.bs_cpu orelse return error.MmapFailed;
-        @memcpy(bs_cpu[0..jpeg_bytes.len], jpeg_bytes);
-        if (bsd_size > jpeg_bytes.len) @memset(bs_cpu[jpeg_bytes.len..bsd_size], 0);
+        stageBitstream(bs_cpu, jpeg_bytes, lay.bsd_size);
 
         const ib_cpu = slot.ib_cpu orelse return error.MmapFailed;
         const ib_u32: [*]u32 = @ptrCast(@alignCast(ib_cpu.ptr));
         const ib_dwords = emitJpegIb(
             ib_u32,
             slot.bs_bo.va,
-            bsd_size,
+            lay.bsd_size,
             slot.dst_bo.va,
-            y_pitch_u,
-            uv_off_u,
+            lay.y_pitch,
+            lay.uv_offset,
             self.jpeg_ib_size_align,
         );
 
-        var ib_chunk = DrmAmdgpuCsChunkIb{
-            .va_start = slot.ib_bo.va,
-            .ib_bytes = @intCast(ib_dwords * @sizeOf(u32)),
-            .ip_type = AMDGPU_HW_IP_VCN_JPEG,
-            .ip_instance = 0,
-            .ring = 0,
-        };
-        const chunk = DrmAmdgpuCsChunk{
-            .chunk_id = AMDGPU_CHUNK_ID_IB,
-            .length_dw = @sizeOf(DrmAmdgpuCsChunkIb) / @sizeOf(u32),
-            .chunk_data = @intFromPtr(&ib_chunk),
-        };
-        var chunk_ptrs = [_]u64{@intFromPtr(&chunk)};
-        var cs_req = DrmAmdgpuCs{
-            .in = .{
-                .ctx_id = self.ctx_id,
-                .bo_list_handle = slot.bo_list_handle,
-                .num_chunks = 1,
-                .chunks = @intFromPtr(&chunk_ptrs),
-            },
-        };
-        try drmIoctl(fd, DRM_IOCTL_AMDGPU_CS, &cs_req);
-        slot.pending_cs = cs_req.out.handle;
+        const ring = self.nextJpegRing();
+        slot.pending_cs = try self.submitJpegCs(fd, slot.bo_list_handle, slot.ib_bo.va, ib_dwords, ring);
+        slot.pending_ring = ring;
         slot.has_pending_cs = true;
 
         return .{
             .dmabuf_fd = slot.dmabuf_fd,
             .bo_size = slot.dst_bo.size,
             .dst_generation = slot.dst_generation,
-            .width = info.width,
-            .height = info.height,
-            .y_pitch = @intCast(y_pitch_u),
-            .uv_offset = @intCast(uv_off_u),
-            .uv_pitch = @intCast(y_pitch_u),
-            .is_gray = info.is_baseline_gray,
+            .width = lay.width,
+            .height = lay.height,
+            .y_pitch = @intCast(lay.y_pitch),
+            .uv_offset = @intCast(lay.uv_offset),
+            .uv_pitch = @intCast(lay.y_pitch),
+            .is_gray = lay.is_gray,
         };
     }
 
@@ -948,48 +1064,26 @@ pub const VcnContext = struct {
             slot.has_pending_cs = false;
             return error.Unsupported;
         };
-        var now_ts: linux.timespec = undefined;
-        _ = linux.clock_gettime(.MONOTONIC, &now_ts);
-        const now_ns: u64 = @intCast(@as(i128, now_ts.sec) * 1_000_000_000 + now_ts.nsec);
-        var wait_req = DrmAmdgpuWaitCs{
-            .in = .{
-                .handle = slot.pending_cs,
-                .timeout = now_ns + 5_000_000_000,
-                .ip_type = AMDGPU_HW_IP_VCN_JPEG,
-                .ip_instance = 0,
-                .ring = 0,
-                .ctx_id = self.ctx_id,
-            },
-        };
-        try drmIoctl(fd, DRM_IOCTL_AMDGPU_WAIT_CS, &wait_req);
-        slot.has_pending_cs = false;
-        if (wait_req.out.status != 0) return error.Timeout;
+        defer slot.has_pending_cs = false;
+        try self.waitJpegCs(fd, slot.pending_cs, slot.pending_ring);
     }
 
     pub fn decodeJpegToDmabuf(self: *VcnContext, jpeg_bytes: []const u8) !DecodedDmabuf {
         const fd = self.fd orelse return error.Unsupported;
-        if (self.probe.vcn_jpeg_rings == 0 or self.ctx_id == 0) return error.Unsupported;
+        if (!self.probe.hasHardwareJpeg() or self.ctx_id == 0) return error.Unsupported;
 
         const info = try parseJpegHeader(jpeg_bytes);
-        if (!info.is_baseline_yuv420 and !info.is_baseline_gray) return error.UnsupportedJpeg;
+        const lay = try JpegSurfaceLayout.fromInfo(info, jpeg_bytes.len);
 
-        const y_pitch_u: usize = alignUp(info.width, 256);
-        const aligned_h: usize = alignUp(info.height, 16);
-        const uv_off_u: usize = y_pitch_u * aligned_h;
-        const uv_bytes: usize = if (info.is_baseline_gray) 0 else y_pitch_u * (aligned_h / 2);
-        const dst_bytes: usize = alignUp(@max(uv_off_u + uv_bytes, 4096), 4096);
-        const bsd_size: u32 = @intCast(alignUp(jpeg_bytes.len, 128));
-
-        const bs_bo = try self.allocDrmBo(fd, @max(@as(usize, bsd_size), 4096), AMDGPU_GEM_DOMAIN_GTT, AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED);
+        const bs_bo = try self.allocDrmBo(fd, @max(@as(usize, lay.bsd_size), 4096), AMDGPU_GEM_DOMAIN_GTT, AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED);
         defer self.freeDrmBo(fd, bs_bo);
         {
             const bs_cpu = try self.mapCpuBo(fd, bs_bo);
             defer _ = linux.munmap(bs_cpu.ptr, bs_cpu.len);
-            @memcpy(bs_cpu[0..jpeg_bytes.len], jpeg_bytes);
-            if (bsd_size > jpeg_bytes.len) @memset(bs_cpu[jpeg_bytes.len..bsd_size], 0);
+            stageBitstream(bs_cpu, jpeg_bytes, lay.bsd_size);
         }
 
-        const dst_bo = try self.allocDrmBo(fd, dst_bytes, AMDGPU_GEM_DOMAIN_VRAM, AMDGPU_GEM_CREATE_VRAM_CLEARED);
+        const dst_bo = try self.allocDrmBo(fd, lay.dst_bytes, AMDGPU_GEM_DOMAIN_VRAM, AMDGPU_GEM_CREATE_VRAM_CLEARED);
         errdefer self.freeDrmBo(fd, dst_bo);
 
         const ib_bo = try self.allocDrmBo(fd, 4096, AMDGPU_GEM_DOMAIN_GTT, AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED);
@@ -1003,100 +1097,34 @@ pub const VcnContext = struct {
             ib_dwords = emitJpegIb(
                 ib_u32,
                 bs_bo.va,
-                bsd_size,
+                lay.bsd_size,
                 dst_bo.va,
-                y_pitch_u,
-                uv_off_u,
+                lay.y_pitch,
+                lay.uv_offset,
                 self.jpeg_ib_size_align,
             );
         }
 
-        const entries = [_]DrmAmdgpuBoListEntry{
-            .{ .bo_handle = ib_bo.handle },
-            .{ .bo_handle = bs_bo.handle },
-            .{ .bo_handle = dst_bo.handle },
-        };
-        var bo_list_req = DrmAmdgpuBoList{
-            .in = .{
-                .operation = AMDGPU_BO_LIST_OP_CREATE,
-                .bo_number = entries.len,
-                .bo_info_size = @sizeOf(DrmAmdgpuBoListEntry),
-                .bo_info_ptr = @intFromPtr(&entries),
-            },
-        };
-        try drmIoctl(fd, DRM_IOCTL_AMDGPU_BO_LIST, &bo_list_req);
-        const list_handle = bo_list_req.out.list_handle;
-        defer {
-            var bl_free = DrmAmdgpuBoList{
-                .in = .{
-                    .operation = AMDGPU_BO_LIST_OP_DESTROY,
-                    .list_handle = list_handle,
-                    .bo_number = 0,
-                    .bo_info_size = 0,
-                    .bo_info_ptr = 0,
-                },
-            };
-            _ = linux.ioctl(fd, DRM_IOCTL_AMDGPU_BO_LIST, @intFromPtr(&bl_free));
-        }
+        const list_handle = try createBoList(fd, &.{ ib_bo.handle, bs_bo.handle, dst_bo.handle });
+        defer destroyBoListHandle(fd, list_handle);
 
-        var ib_chunk = DrmAmdgpuCsChunkIb{
-            .va_start = ib_bo.va,
-            .ib_bytes = @intCast(ib_dwords * @sizeOf(u32)),
-            .ip_type = AMDGPU_HW_IP_VCN_JPEG,
-            .ip_instance = 0,
-            .ring = 0,
-        };
-        const chunk = DrmAmdgpuCsChunk{
-            .chunk_id = AMDGPU_CHUNK_ID_IB,
-            .length_dw = @sizeOf(DrmAmdgpuCsChunkIb) / @sizeOf(u32),
-            .chunk_data = @intFromPtr(&ib_chunk),
-        };
-        var chunk_ptrs = [_]u64{@intFromPtr(&chunk)};
-        var cs_req = DrmAmdgpuCs{
-            .in = .{
-                .ctx_id = self.ctx_id,
-                .bo_list_handle = list_handle,
-                .num_chunks = 1,
-                .chunks = @intFromPtr(&chunk_ptrs),
-            },
-        };
-        try drmIoctl(fd, DRM_IOCTL_AMDGPU_CS, &cs_req);
+        const ring = self.nextJpegRing();
+        const cs_handle = try self.submitJpegCs(fd, list_handle, ib_bo.va, ib_dwords, ring);
+        try self.waitJpegCs(fd, cs_handle, ring);
 
-        var now_ts: linux.timespec = undefined;
-        _ = linux.clock_gettime(.MONOTONIC, &now_ts);
-        const now_ns: u64 = @intCast(@as(i128, now_ts.sec) * 1_000_000_000 + now_ts.nsec);
-        var wait_req = DrmAmdgpuWaitCs{
-            .in = .{
-                .handle = cs_req.out.handle,
-                .timeout = now_ns + 5_000_000_000,
-                .ip_type = AMDGPU_HW_IP_VCN_JPEG,
-                .ip_instance = 0,
-                .ring = 0,
-                .ctx_id = self.ctx_id,
-            },
-        };
-        try drmIoctl(fd, DRM_IOCTL_AMDGPU_WAIT_CS, &wait_req);
-        if (wait_req.out.status != 0) return error.Timeout;
-
-        var prime_req = DrmPrimeHandle{
-            .handle = dst_bo.handle,
-            .flags = 0x80002, // DRM_CLOEXEC | DRM_RDWR
-            .fd = -1,
-        };
-        try drmIoctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime_req);
-        if (prime_req.fd < 0) return error.IoctlFailed;
+        const dmabuf_fd = try exportPrimeDmabuf(fd, dst_bo.handle);
 
         return .{
-            .dmabuf_fd = prime_req.fd,
+            .dmabuf_fd = dmabuf_fd,
             .drm_handle = dst_bo.handle,
             .drm_va = dst_bo.va,
             .bo_size = dst_bo.size,
-            .width = info.width,
-            .height = info.height,
-            .y_pitch = @intCast(y_pitch_u),
-            .uv_offset = @intCast(uv_off_u),
-            .uv_pitch = @intCast(y_pitch_u),
-            .is_gray = info.is_baseline_gray,
+            .width = lay.width,
+            .height = lay.height,
+            .y_pitch = @intCast(lay.y_pitch),
+            .uv_offset = @intCast(lay.uv_offset),
+            .uv_pitch = @intCast(lay.y_pitch),
+            .is_gray = lay.is_gray,
         };
     }
 };
@@ -1345,4 +1373,70 @@ test "DRM AMDGPU VCN ioctl struct sizes, JPEG parser, MJPEG splitter, PACKETJ, a
     const rgb64 = try generateTestRgbQuadrants(allocator, 64, 64, 0);
     defer allocator.free(rgb64);
     try std.testing.expectEqual(@as(usize, 64 * 64 * 3), rgb64.len);
+
+    // VCN 3.0 (gfx1030 separate dec/enc + jpeg) vs VCN 4.0 (gfx1100 unified enc queue + jpeg)
+    const vcn3 = VcnProbeInfo{
+        .drm_render_minor = 128,
+        .vcn_dec_major = 3,
+        .vcn_dec_rings = 0x1,
+        .vcn_enc_major = 3,
+        .vcn_enc_rings = 0x3,
+        .vcn_jpeg_major = 3,
+        .vcn_jpeg_rings = 0x1,
+        .vcn_instances = 2,
+        .vcn_jpeg_instances = 1,
+    };
+    try std.testing.expect(!vcn3.isUnifiedQueue());
+    try std.testing.expect(vcn3.hasHardwareJpeg());
+    try std.testing.expect(vcn3.hasHardwareVideoDecode());
+    try std.testing.expect(vcn3.hasHardwareMedia());
+
+    const vcn4 = VcnProbeInfo{
+        .drm_render_minor = 128,
+        .vcn_dec_major = 4,
+        .vcn_dec_rings = 0x0,
+        .vcn_enc_major = 4,
+        .vcn_enc_rings = 0x1,
+        .vcn_jpeg_major = 4,
+        .vcn_jpeg_rings = 0x1,
+        .vcn_instances = 2,
+        .vcn_jpeg_instances = 1,
+    };
+    try std.testing.expect(vcn4.isUnifiedQueue());
+    try std.testing.expect(vcn4.hasHardwareJpeg());
+    try std.testing.expect(vcn4.hasHardwareVideoDecode());
+    try std.testing.expect(vcn4.hasHardwareMedia());
+
+    const vcn_future = VcnProbeInfo{ .vcn_jpeg_major = 5, .vcn_jpeg_rings = 0x1 };
+    try std.testing.expect(!vcn_future.hasHardwareJpeg());
+    try std.testing.expect(!(VcnProbeInfo{}).hasHardwareMedia());
+
+    // JPEG ring selection across masks
+    try std.testing.expectEqual(@as(u32, 0), selectJpegRing(0x1, 0));
+    try std.testing.expectEqual(@as(u32, 0), selectJpegRing(0x1, 5));
+    try std.testing.expectEqual(@as(u32, 2), selectJpegRing(0x4, 3));
+    try std.testing.expectEqual(@as(u32, 0), selectJpegRing(0x5, 0));
+    try std.testing.expectEqual(@as(u32, 2), selectJpegRing(0x5, 1));
+    try std.testing.expectEqual(@as(u32, 0), selectJpegRing(0x5, 2));
+
+    // IB alignment for VCN 3.0 (16 dw -> 80) and VCN 4.0 (64 dw -> 128) and defensive odd alignment
+    var ib_buf: [1024]u32 = undefined;
+    try std.testing.expectEqual(@as(usize, 80), VcnContext.emitJpegIb(&ib_buf, 0x1000_0000, 1024, 0x2000_0000, 256, 256 * 64, 16));
+    try std.testing.expectEqual(@as(usize, 128), VcnContext.emitJpegIb(&ib_buf, 0x1000_0000, 1024, 0x2000_0000, 256, 256 * 64, 64));
+    try std.testing.expectEqual(@as(usize, 80), VcnContext.emitJpegIb(&ib_buf, 0x1000_0000, 1024, 0x2000_0000, 256, 256 * 64, 15));
+
+    // Surface layout sizing
+    const lay420 = try JpegSurfaceLayout.fromInfo(info1080, 12345);
+    try std.testing.expectEqual(@as(usize, 2048), lay420.y_pitch);
+    try std.testing.expectEqual(@as(usize, 2048 * 1088), lay420.uv_offset);
+    try std.testing.expect(!lay420.is_gray);
+    const lay_gray = try JpegSurfaceLayout.fromInfo(.{
+        .width = 64,
+        .height = 64,
+        .num_components = 1,
+        .is_baseline_yuv420 = false,
+        .is_baseline_gray = true,
+    }, 512);
+    try std.testing.expect(lay_gray.is_gray);
+    try std.testing.expectEqual(@as(usize, 256 * 64), lay_gray.dst_bytes);
 }
