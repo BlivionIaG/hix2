@@ -40,13 +40,14 @@ void hix2_moe_router_topk8_prefill(Hix2RouterPrefillArgs args) {
     if (tok >= args.m_tokens) return;
 
     __shared__ uint16_t sx[4096];
-    __shared__ float s_sc[128];
+    __shared__ float s_sc[512];
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t H = args.hidden_size;
     const uint32_t ne = args.num_experts;
+    if (ne > 512u) return;
 
     const uint16_t* x_tok = reinterpret_cast<const uint16_t*>(args.x_va) + static_cast<uint64_t>(tok) * H;
     for (uint32_t h = tid; h < H; h += 128u) {
@@ -76,32 +77,21 @@ void hix2_moe_router_topk8_prefill(Hix2RouterPrefillArgs args) {
         uint32_t* out_ids = reinterpret_cast<uint32_t*>(args.out_ids_va) + static_cast<uint64_t>(tok) * args.top_k;
         float* out_wts = reinterpret_cast<float*>(args.out_weights_va) + static_cast<uint64_t>(tok) * args.top_k;
 
-        float sc[4], sb[4];
-        bool used[4];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint32_t e = static_cast<uint32_t>(j) * 32u + lane;
-            if (e < ne) {
-                sc[j] = s_sc[e];
-                sb[j] = sc[j] + bias[e];
-                used[j] = false;
-            } else {
-                sc[j] = 0.0f;
-                sb[j] = -1.0e30f;
-                used[j] = true;
-            }
-        }
+        uint32_t used_mask = 0u;
         float sum_w = 0.0f;
         const uint32_t tk = args.top_k;
+        const uint32_t n_chunks = (ne + 31u) >> 5;
         for (uint32_t k = 0u; k < tk; ++k) {
             float bv = -1.0e30f;
             uint32_t be = 0xFFFFFFFFu;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t e = static_cast<uint32_t>(j) * 32u + lane;
-                if (!used[j] && (sb[j] > bv || (sb[j] == bv && e < be))) {
-                    bv = sb[j];
-                    be = e;
+            for (uint32_t j = 0u; j < n_chunks; ++j) {
+                const uint32_t e = j * 32u + lane;
+                if (e < ne && ((used_mask >> j) & 1u) == 0u) {
+                    const float sb = s_sc[e] + bias[e];
+                    if (sb > bv || (sb == bv && e < be)) {
+                        bv = sb;
+                        be = e;
+                    }
                 }
             }
             #pragma unroll
@@ -113,19 +103,14 @@ void hix2_moe_router_topk8_prefill(Hix2RouterPrefillArgs args) {
                     be = oe;
                 }
             }
-            if (lane == 0u) out_ids[k] = be;
-            float chosen_sc = 0.0f;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                if (static_cast<uint32_t>(j) * 32u + lane == be) {
-                    used[j] = true;
-                    chosen_sc = sc[j];
-                }
+            if ((be & 31u) == lane && (be >> 5) < 16u) {
+                used_mask |= (1u << (be >> 5));
             }
-            chosen_sc = wave_sum(chosen_sc);
             if (lane == 0u) {
-                out_wts[k] = chosen_sc;
-                sum_w += chosen_sc;
+                out_ids[k] = be;
+                const float csc = s_sc[be];
+                out_wts[k] = csc;
+                sum_w += csc;
             }
         }
         if (lane == 0u) {
@@ -145,21 +130,21 @@ void hix2_moe_sort_tiles_prefill(Hix2MoeSortTilesArgs args) {
     const uint32_t lane = tid & 31u;
     const uint32_t pairs = args.m_tokens * args.top_k;
     const uint32_t emod = args.expert_mod;
+    if (emod == 0u || emod > 512u) return;
     const uint32_t bm = args.tile_bm;
     const uint32_t* rids = reinterpret_cast<const uint32_t*>(args.router_ids_va);
     int32_t* sorted_ids = reinterpret_cast<int32_t*>(args.sorted_ids_va);
     Hix2MoeCtaInfo* cta_info = reinterpret_cast<Hix2MoeCtaInfo*>(args.cta_info_va);
 
-    __shared__ uint32_t w_cnt[8][128];
-    __shared__ uint32_t w_off[8][128];
-    __shared__ uint32_t s_cnt[128];
-    __shared__ uint32_t s_off[128];
-    __shared__ uint32_t s_cta_off[128];
+    __shared__ uint32_t w_buf[8][512];
+    __shared__ uint32_t s_cnt[512];
+    __shared__ uint32_t s_off[512];
+    __shared__ uint32_t s_cta_off[512];
 
     for (uint32_t i = tid; i < 8u * emod; i += 256u) {
         const uint32_t w = i / emod;
         const uint32_t e = i - w * emod;
-        w_cnt[w][e] = 0u;
+        w_buf[w][e] = 0u;
     }
     __syncthreads();
 
@@ -170,11 +155,15 @@ void hix2_moe_sort_tiles_prefill(Hix2MoeSortTilesArgs args) {
     for (uint32_t p_base = p_lo; p_base < p_hi; p_base += 32u) {
         const uint32_t p = p_base + lane;
         const uint32_t eid = (p < p_hi) ? (rids[p] % emod) : 0xFFFFFFFFu;
-        for (uint32_t e = 0u; e < emod; ++e) {
-            const uint32_t mask = static_cast<uint32_t>(__ballot(eid == e));
-            if (lane == 0u && mask != 0u) {
-                w_cnt[wave][e] += static_cast<uint32_t>(__popc(mask));
+        uint32_t rem = static_cast<uint32_t>(__ballot(p < p_hi));
+        while (rem != 0u) {
+            const int leader = __ffs(static_cast<int>(rem)) - 1;
+            const uint32_t target_e = static_cast<uint32_t>(__shfl(static_cast<int>(eid), leader, 32));
+            const uint32_t mask = static_cast<uint32_t>(__ballot(p < p_hi && eid == target_e));
+            if (lane == 0u) {
+                w_buf[wave][target_e] += static_cast<uint32_t>(__popc(mask));
             }
+            rem &= ~mask;
         }
     }
     __syncthreads();
@@ -187,8 +176,9 @@ void hix2_moe_sort_tiles_prefill(Hix2MoeSortTilesArgs args) {
             s_cta_off[e] = tot_ctas;
             uint32_t ecnt = 0u;
             for (uint32_t w = 0u; w < 8u; ++w) {
-                w_off[w][e] = acc + ecnt;
-                ecnt += w_cnt[w][e];
+                const uint32_t c = w_buf[w][e];
+                w_buf[w][e] = acc + ecnt;
+                ecnt += c;
             }
             s_cnt[e] = ecnt;
             acc += ecnt;
@@ -198,8 +188,7 @@ void hix2_moe_sort_tiles_prefill(Hix2MoeSortTilesArgs args) {
     }
     __syncthreads();
 
-    if (tid < emod) {
-        const uint32_t e = tid;
+    for (uint32_t e = tid; e < emod; e += 256u) {
         const uint32_t cnt = s_cnt[e];
         const uint32_t base_off = s_off[e];
         const uint32_t base_cta = s_cta_off[e];
@@ -216,16 +205,20 @@ void hix2_moe_sort_tiles_prefill(Hix2MoeSortTilesArgs args) {
     for (uint32_t p_base = p_lo; p_base < p_hi; p_base += 32u) {
         const uint32_t p = p_base + lane;
         const uint32_t eid = (p < p_hi) ? (rids[p] % emod) : 0xFFFFFFFFu;
-        for (uint32_t e = 0u; e < emod; ++e) {
-            const uint32_t mask = static_cast<uint32_t>(__ballot(eid == e));
-            if (mask != 0u) {
-                const uint32_t base_w = w_off[wave][e];
-                if (eid == e) {
-                    const uint32_t rank = static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
-                    sorted_ids[base_w + rank] = static_cast<int32_t>(p);
-                }
-                if (lane == 0u) w_off[wave][e] = base_w + static_cast<uint32_t>(__popc(mask));
+        uint32_t rem = static_cast<uint32_t>(__ballot(p < p_hi));
+        while (rem != 0u) {
+            const int leader = __ffs(static_cast<int>(rem)) - 1;
+            const uint32_t target_e = static_cast<uint32_t>(__shfl(static_cast<int>(eid), leader, 32));
+            const uint32_t mask = static_cast<uint32_t>(__ballot(p < p_hi && eid == target_e));
+            const uint32_t base_w = w_buf[wave][target_e];
+            if (p < p_hi && eid == target_e) {
+                const uint32_t rank = static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
+                sorted_ids[base_w + rank] = static_cast<int32_t>(p);
             }
+            if (lane == 0u) {
+                w_buf[wave][target_e] = base_w + static_cast<uint32_t>(__popc(mask));
+            }
+            rem &= ~mask;
         }
     }
 }
@@ -387,8 +380,10 @@ void hix2_moe_prefill_a8_v8(Hix2MoePrefillA8Args args) {
     if (tid < kPrefillA8BM) {
         const int32_t pid = (tid < ci.count) ? sorted_ids[ci.start + tid] : -1;
         const bool ok = (pid >= 0 && static_cast<uint32_t>(pid) < args.pairs);
+        // HI2 v4 prefill FWHT always outputs [pairs, k_pad] rows indexed by pid
+        // (per-expert inv_col_scale). Keep xrow == pid regardless of args.x_src_div.
         sh_id[tid] = ok ? pid : -1;
-        sh_xrow[tid] = pid;
+        sh_xrow[tid] = ok ? pid : -1;
         sh_xsc[tid] = ok ? x_sc[pid] : 0.0f;
     }
 

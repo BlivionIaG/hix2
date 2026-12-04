@@ -4,6 +4,7 @@ const abi = @import("abi");
 const util = @import("util");
 const st = @import("safetensors.zig");
 const hi2 = @import("hi2_repack.zig");
+pub const hi2_v5 = @import("hi2_v5.zig");
 const model_config = @import("model_config.zig");
 const pack_inkling2 = @import("pack_inkling2.zig");
 
@@ -1019,6 +1020,197 @@ pub fn repackHi2ExpertFromSafetensors(
         .cb3 = cb3_opt,
         .cb4 = cb4_opt,
     });
+}
+
+fn readV5RowScale(allocator: std.mem.Allocator, res: st.TensorSlice, r0: usize, r_len: usize) ![]f32 {
+    const out = try allocator.alloc(f32, r_len);
+    if (res.meta.dtype == .F32) {
+        for (0..r_len) |i| {
+            const u = std.mem.readInt(u32, res.bytes[(r0 + i) * 4 ..][0..4], .little);
+            out[i] = @bitCast(u);
+        }
+    } else if (res.meta.dtype == .F16) {
+        for (0..r_len) |i| {
+            const b = std.mem.readInt(u16, res.bytes[(r0 + i) * 2 ..][0..2], .little);
+            out[i] = util.common.f16BitsToF32(b);
+        }
+    } else {
+        allocator.free(out);
+        return error.UnsupportedDtype;
+    }
+    return out;
+}
+
+/// Loads and repacks a single HI2 v5.0 linear matrix (`<prefix>.hi2v5_*`) from `SafetensorsDir`.
+pub fn loadSingleHi2V5FromDir(
+    allocator: std.mem.Allocator,
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+    rot_in: u16,
+    rot_out: u16,
+) !hi2_v5.RepackedV5Slice {
+    var name_buf: [256]u8 = undefined;
+    const codes_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_codes", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const bo_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_block_off", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const bnb_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_block_nbits", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const rs_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_row_scale", .{prefix}))) orelse return error.MissingHi2Tensor;
+
+    const r_total: u32 = @intCast(rs_res.meta.numel());
+    const g_r = (r_total + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP;
+    if (bnb_res.meta.numel() != g_r or bo_res.meta.numel() != g_r + 1) return error.LengthMismatch;
+
+    const codes = try allocator.alloc(u32, codes_res.meta.numel());
+    defer allocator.free(codes);
+    for (0..codes.len) |i| codes[i] = std.mem.readInt(u32, codes_res.bytes[i * 4 ..][0..4], .little);
+
+    const block_off = try allocator.alloc(u32, bo_res.meta.numel());
+    defer allocator.free(block_off);
+    for (0..block_off.len) |i| block_off[i] = std.mem.readInt(u32, bo_res.bytes[i * 4 ..][0..4], .little);
+
+    const br0: u32 = @min(hi2_v5.ROW_GROUP, r_total);
+    const w_blk0 = block_off[1] - block_off[0];
+    if ((w_blk0 % br0) != 0) return error.LengthMismatch;
+    const k_cols: u32 = ((w_blk0 / br0) * 32) / bnb_res.bytes[0];
+
+    const row_scale = try readV5RowScale(allocator, rs_res, 0, r_total);
+    defer allocator.free(row_scale);
+
+    var col_scale_opt: ?[]u16 = null;
+    defer if (col_scale_opt) |cs| allocator.free(cs);
+    if (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_col_scale", .{prefix}))) |cs_res| {
+        const cs = try allocator.alloc(u16, cs_res.meta.numel());
+        for (0..cs.len) |i| cs[i] = std.mem.readInt(u16, cs_res.bytes[i * 2 ..][0..2], .little);
+        col_scale_opt = cs;
+    }
+
+    var cb2_opt: ?[4]i8 = null;
+    if (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_cb2_i8", .{prefix}))) |r2| {
+        if (r2.bytes.len >= 4) cb2_opt = @as(*const [4]i8, @ptrCast(r2.bytes.ptr)).*;
+    }
+    var cb3_opt: ?[8]i8 = null;
+    if (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_cb3_i8", .{prefix}))) |r3| {
+        if (r3.bytes.len >= 8) cb3_opt = @as(*const [8]i8, @ptrCast(r3.bytes.ptr)).*;
+    }
+    var cb4_opt: ?[16]i8 = null;
+    if (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_cb4_i8", .{prefix}))) |r4| {
+        if (r4.bytes.len >= 16) cb4_opt = @as(*const [16]i8, @ptrCast(r4.bytes.ptr)).*;
+    }
+
+    return try hi2_v5.repackHi2V5Slice(allocator, .{
+        .r_total = r_total,
+        .k_cols = k_cols,
+        .rot_in = rot_in,
+        .rot_out = rot_out,
+        .codes = codes,
+        .block_off = block_off,
+        .block_nbits = bnb_res.bytes,
+        .row_scale = row_scale,
+        .col_scale = col_scale_opt,
+        .cb2_i8 = cb2_opt,
+        .cb3_i8 = cb3_opt,
+        .cb4_i8 = cb4_opt,
+    });
+}
+
+/// Reads a stacked HI2 v5.0 MoE tensor group (`<prefix>.hi2v5_*` + `part_off`) and packs
+/// the selected `part_idx` across all experts into an `HI2BLOB2` container.
+pub fn packStackedHi2V5BlobFromDir(
+    allocator: std.mem.Allocator,
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+    num_experts: usize,
+    num_parts: usize,
+    part_idx: usize,
+    k_cols: u32,
+    rot_in: u16,
+    rot_out: u16,
+) ![]u8 {
+    var name_buf: [256]u8 = undefined;
+    const codes_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_codes", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const bo_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_block_off", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const bnb_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_block_nbits", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const rs_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_row_scale", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const po_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_part_off", .{prefix}))) orelse return error.MissingHi2Tensor;
+    if (po_res.meta.numel() != num_experts * num_parts + 1) return error.LengthMismatch;
+
+    const cs_opt = try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_col_scale", .{prefix}));
+    const cb2_res = try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_cb2_i8", .{prefix}));
+    const cb3_res = try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_cb3_i8", .{prefix}));
+    const cb4_res = try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_cb4_i8", .{prefix}));
+
+    const slices = try allocator.alloc(hi2_v5.RepackedV5Slice, num_experts);
+    var init_cnt: usize = 0;
+    defer {
+        for (slices[0..init_cnt]) |*sl| sl.deinit();
+        allocator.free(slices);
+    }
+
+    for (0..num_experts) |e| {
+        const idx = e * num_parts + part_idx;
+        const r0: usize = @intCast(std.mem.readInt(i32, po_res.bytes[idx * 4 ..][0..4], .little));
+        const r1: usize = @intCast(std.mem.readInt(i32, po_res.bytes[(idx + 1) * 4 ..][0..4], .little));
+        if ((r0 % hi2_v5.ROW_GROUP) != 0 or (r1 % hi2_v5.ROW_GROUP) != 0 or r1 <= r0) return error.InvalidRowSlice;
+        const b0 = r0 / hi2_v5.ROW_GROUP;
+        const b1 = r1 / hi2_v5.ROW_GROUP;
+        const w0: usize = @intCast(std.mem.readInt(i32, bo_res.bytes[b0 * 4 ..][0..4], .little));
+        const w1: usize = @intCast(std.mem.readInt(i32, bo_res.bytes[b1 * 4 ..][0..4], .little));
+
+        const exp_codes = try allocator.alloc(u32, w1 - w0);
+        defer allocator.free(exp_codes);
+        for (0..exp_codes.len) |wi| exp_codes[wi] = std.mem.readInt(u32, codes_res.bytes[(w0 + wi) * 4 ..][0..4], .little);
+
+        const exp_bo = try allocator.alloc(u32, (b1 - b0) + 1);
+        defer allocator.free(exp_bo);
+        for (0..exp_bo.len) |bi| {
+            const raw_w: usize = @intCast(std.mem.readInt(i32, bo_res.bytes[(b0 + bi) * 4 ..][0..4], .little));
+            exp_bo[bi] = @intCast(raw_w - w0);
+        }
+
+        const exp_rs = try readV5RowScale(allocator, rs_res, r0, r1 - r0);
+        defer allocator.free(exp_rs);
+
+        var col_scale_buf: ?[]u16 = null;
+        defer if (col_scale_buf) |cs| allocator.free(cs);
+        if (cs_opt) |csr| {
+            const cs = try allocator.alloc(u16, k_cols);
+            for (0..k_cols) |ki| cs[ki] = std.mem.readInt(u16, csr.bytes[(e * k_cols + ki) * 2 ..][0..2], .little);
+            col_scale_buf = cs;
+        }
+
+        var cb2_opt: ?[4]i8 = null;
+        if (cb2_res) |r2| {
+            const off = idx * 4;
+            if (r2.bytes.len >= off + 4) cb2_opt = @as(*const [4]i8, @ptrCast(r2.bytes.ptr + off)).*;
+        }
+        var cb3_opt: ?[8]i8 = null;
+        if (cb3_res) |r3| {
+            const off = idx * 8;
+            if (r3.bytes.len >= off + 8) cb3_opt = @as(*const [8]i8, @ptrCast(r3.bytes.ptr + off)).*;
+        }
+        var cb4_opt: ?[16]i8 = null;
+        if (cb4_res) |r4| {
+            const off = idx * 16;
+            if (r4.bytes.len >= off + 16) cb4_opt = @as(*const [16]i8, @ptrCast(r4.bytes.ptr + off)).*;
+        }
+
+        slices[e] = try hi2_v5.repackHi2V5Slice(allocator, .{
+            .r_total = @intCast(r1 - r0),
+            .k_cols = k_cols,
+            .rot_in = rot_in,
+            .rot_out = rot_out,
+            .codes = exp_codes,
+            .block_off = exp_bo,
+            .block_nbits = bnb_res.bytes[b0..b1],
+            .row_scale = exp_rs,
+            .col_scale = col_scale_buf,
+            .cb2_i8 = cb2_opt,
+            .cb3_i8 = cb3_opt,
+            .cb4_i8 = cb4_opt,
+        });
+        init_cnt += 1;
+    }
+
+    return try hi2_v5.packHi2V5BlobFromSlices(allocator, slices);
 }
 
 // ---------------------------------------------------------------------------
@@ -2212,5 +2404,6 @@ test "sliceRowShardedHi2Blob and sliceKShardedHi2Blob preserve K-first layout an
 
 
 test {
+    _ = hi2_v5;
     _ = pack_inkling2;
 }

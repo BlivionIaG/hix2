@@ -187,6 +187,32 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/hi2_v5.hip", "hi2_v5", isa_audit_step, &.{
+        .{
+            .name = "hix2_v5_fwht_quant_i8",
+            .max_vgprs = "64",
+            .require_insns = &.{"ds_bpermute_b32|v_permlanex16_b32|ds_swizzle_b32"},
+        },
+        .{
+            .name = "hix2_v5_unrot_out_128",
+            .max_vgprs = "48",
+            .require_insns = &.{"ds_bpermute_b32|v_permlanex16_b32|ds_swizzle_b32"},
+            .forbid_insns = &.{"ds_write|ds_read"},
+        },
+        .{
+            .name = "hix2_v5_gemv_a8",
+            .max_vgprs = if (is_rdna3) "96" else "80",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8, "global_load_.*slc" },
+            .forbid_insns = &.{"ds_write|ds_read"},
+        },
+        .{
+            .name = "hix2_v5_gemm_a8",
+            .max_vgprs = "192",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"flat_load_"},
+        },
+    });
+
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/inkling2_glue.hip", "inkling2_glue", isa_audit_step, &.{
         .{ .name = "hix2_attn_res_f32", .max_vgprs = "64" },
         .{ .name = "hix2_msg_gate_down_f32", .max_vgprs = "48", .require_insns = &.{DOT2_F16} },
@@ -418,6 +444,19 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const hi2_v5_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/loader/hi2_v5.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi_mod },
+                .{ .name = "build_options", .module = build_options_mod },
+                .{ .name = "util", .module = util_mod },
+            },
+        }),
+    });
     const util_tests = b.addTest(.{
         .root_module = util_mod,
     });
@@ -425,5 +464,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(elf_tests).step);
     test_step.dependOn(&b.addRunArtifact(st_tests).step);
     test_step.dependOn(&b.addRunArtifact(hi2_tests).step);
+    test_step.dependOn(&b.addRunArtifact(hi2_v5_tests).step);
     test_step.dependOn(&b.addRunArtifact(util_tests).step);
 }
