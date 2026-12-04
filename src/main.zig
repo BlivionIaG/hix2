@@ -18,6 +18,7 @@ const hazards = @import("mem/hazards.zig");
 const kv_conv_pager = @import("mem/kv_conv_pager.zig");
 const radix_tree = @import("mem/radix_tree.zig");
 const layer0 = @import("model/inkling2_layer0.zig");
+const hi2_v5_test = @import("model/hi2_v5_test.zig");
 const cfg = @import("model/inkling2_config.zig").Inkling2Config;
 const decode = @import("model/inkling2_decode.zig");
 const prefill = @import("model/inkling2_prefill.zig");
@@ -569,7 +570,7 @@ fn printUsage(out: anytype) !void {
         \\  --test-prefill                  Run sdot4 chunked prefill parity & latency suite
         \\  --concurrency | --bench-attn | --bench-decode-l3 | --vision | --bench-sched
         \\  --test-spec [dspark] | --test-loader --model-dir <dir> | --test-real-inkling2
-        \\  --test-server | --test-p2p | --test-tp | --test-ebpf
+        \\  --test-server | --test-p2p | --test-tp | --test-ebpf | --test-hi2v5
         \\  --prefill-len <n> | --iters <n> | --ref <path>
         \\  -h, --help                      Show this help message
         \\
@@ -671,6 +672,7 @@ pub fn main(init: std.process.Init) !void {
     var run_test_p2p = false;
     var run_test_tp = false;
     var run_test_ebpf = false;
+    var run_test_hi2v5 = false;
 
     // Populate defaults from HIX2_* environment variables (CLI flags override these).
     const em = init.environ_map;
@@ -1025,17 +1027,19 @@ pub fn main(init: std.process.Init) !void {
             run_test_tp = true;
         } else if (std.mem.eql(u8, arg, "--test-ebpf")) {
             run_test_ebpf = true;
+        } else if (std.mem.eql(u8, arg, "--test-hi2v5")) {
+            run_test_hi2v5 = true;
         } else {
             try out.print("Unknown argument: {s} (use --help)\n", .{arg});
             return error.InvalidArgs;
         }
     }
 
-    const run_smoke = explicit_smoke or (!run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_loader and pack_model_dir == null and test_hf_repo == null);
+    const run_smoke = explicit_smoke or (!run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5 and !run_test_loader and pack_model_dir == null and test_hf_repo == null);
 
     if (test_hf_repo) |hf_repo| {
         try model_resolver.runHfSelfTest(allocator, io, em, hf_repo, revision_opt, hf_token_opt, cache_dir_opt, out);
-        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and pack_model_dir == null) {
+        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5 and pack_model_dir == null) {
             return;
         }
     }
@@ -1051,7 +1055,7 @@ pub fn main(init: std.process.Init) !void {
             try out.print("[prune] removed {d} safetensors file(s), freed {d} MiB\n", .{ st.files_removed, st.bytes_freed / (1024 * 1024) });
         }
         try out.flush();
-        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf) {
+        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5) {
             return;
         }
         if (pack_file_path == null) pack_file_path = pout;
@@ -1062,7 +1066,7 @@ pub fn main(init: std.process.Init) !void {
         if (tokenizer_path) |tp| {
             try tokenizer.runTokenizerSelfTest(allocator, tp, out);
         }
-        if (!run_smoke and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf) {
+        if (!run_smoke and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5) {
             return;
         }
     }
@@ -1774,6 +1778,10 @@ pub fn main(init: std.process.Init) !void {
     if (run_test_tp) {
         try runTpSuite(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list.items, pack_file_path, out);
     }
+    if (run_test_hi2v5) {
+        try hi2_v5_test.runTestHi2V5(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+    }
+
     if (run_test_ebpf) {
         const bpf_path: []const u8 = if (std.Io.Dir.cwd().statFile(io, "zig-out/ebpf/kfd_watch.bpf.o", .{})) |_|
             "zig-out/ebpf/kfd_watch.bpf.o"
