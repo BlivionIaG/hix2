@@ -5,7 +5,8 @@ extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_router_topk8_f32(Hix2Qwen4RouterTopk8Args args) {
 #if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
-    if (t >= args.m_tokens || args.num_experts == 0u || args.num_experts > 512u) return;
+    if (t >= args.m_tokens || args.num_experts == 0u || args.num_experts > 512u ||
+        args.top_k == 0u || args.top_k > args.num_experts) return;
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;

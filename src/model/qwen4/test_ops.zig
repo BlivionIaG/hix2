@@ -1005,8 +1005,11 @@ fn testQsaSuite(
         defer allocator.free(got_attn);
         const got_kc = try allocator.alloc(u16, (M_tot / R_comp) * I_d);
         defer allocator.free(got_kc);
+        const got_iq = try allocator.alloc(u16, M_tot * I_h * I_d);
+        defer allocator.free(got_iq);
         try arena.copyOut(device, std.mem.sliceAsBytes(got_attn), attn_out_d);
         try arena.copyOut(device, std.mem.sliceAsBytes(got_kc), k_comp_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_iq), idx_q_d);
 
         // CPU F64 oracle for dense QSA + k_comp
         const Q_ref = try allocator.alloc(f64, M_tot * H_q * D);
@@ -1081,13 +1084,27 @@ fn testQsaSuite(
             partialNeoxRopeInplaceF64(dst, @intCast(blk * R_comp), Rdim, theta);
         }
 
+        const iq_ref = try allocator.alloc(f64, M_tot * I_h * I_d);
+        defer allocator.free(iq_ref);
+        var tmp128_q: [I_d]f64 = undefined;
+        for (0..M_tot) |t| {
+            for (0..I_h) |ih| {
+                const src_q = qk_idx_all[(t * (I_h + 1) + ih) * I_d ..][0..I_d];
+                for (0..I_d) |d| tmp128_q[d] = util.common.f16BitsToF64(src_q[d]);
+                const dst_iq = iq_ref[(t * I_h + ih) * I_d ..][0..I_d];
+                gemmaRmsNormF64(&tmp128_q, idx_qw, dst_iq, 1.0e-6);
+                partialNeoxRopeInplaceF64(dst_iq, @intCast(t), Rdim, theta);
+            }
+        }
+
         const st_att = compareF16VsF64(got_attn, attn_ref);
         const st_kc = compareF16VsF64(got_kc, kc_ref);
-        if (st_att.exceedsRel(1.5e-3) or st_kc.exceedsRel(1.5e-3)) {
-            try out.print("[FAIL] qwen4_qsa_dense: attn_rel={e:.3} kc_rel={e:.3}\n", .{ st_att.rel_l2, st_kc.rel_l2 });
+        const st_iq = compareF16VsF64(got_iq, iq_ref);
+        if (st_att.exceedsRel(1.5e-3) or st_kc.exceedsRel(1.5e-3) or st_iq.exceedsRel(1.5e-3)) {
+            try out.print("[FAIL] qwen4_qsa_dense: attn_rel={e:.3} kc_rel={e:.3} iq_rel={e:.3}\n", .{ st_att.rel_l2, st_kc.rel_l2, st_iq.rel_l2 });
             return error.VerificationFailed;
         }
-        try out.print("[PASS] qwen4_qsa_dense (M=14+4+6, Hq=16, D=256, blk_tbl): attn_rel={e:.3} kc_rel={e:.3}\n", .{ st_att.rel_l2, st_kc.rel_l2 });
+        try out.print("[PASS] qwen4_qsa_dense (M=14+4+6, Hq=16, D=256, blk_tbl): attn_rel={e:.3} kc_rel={e:.3} iq_rel={e:.3}\n", .{ st_att.rel_l2, st_kc.rel_l2, st_iq.rel_l2 });
     }
 
     // Part B: Sparse Indexer Top-K + Sparse Attention (seq_len=2560 > 2048, N_vis=640 -> top 512)
@@ -1328,18 +1345,25 @@ fn testMoeAndEmbedSuite(
             seed_base: u32,
         ) !ExpertBundle {
             const slices = try alloc.alloc(hi2_v5.RepackedV5Slice, E);
+            var built_slices: usize = 0;
             defer {
-                for (slices) |*rp| rp.deinit();
+                for (slices[0..built_slices]) |*rp| rp.deinit();
                 alloc.free(slices);
             }
             const raws = try alloc.alloc(hi2_v5.RawHi2V5Tensor, E);
+            errdefer alloc.free(raws);
             const g_r = (r_rows + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP;
             const wr: u32 = (k_cols * 4) / 32;
             const codes = try alloc.alloc(u32, E * r_rows * wr);
+            errdefer alloc.free(codes);
             const bo = try alloc.alloc(u32, E * (g_r + 1));
+            errdefer alloc.free(bo);
             const bnb = try alloc.alloc(u8, E * g_r);
+            errdefer alloc.free(bnb);
             const rs = try alloc.alloc(f32, E * r_rows);
+            errdefer alloc.free(rs);
             const cs_opt = if (with_cs) try alloc.alloc(u16, E * k_cols) else null;
+            errdefer if (cs_opt) |cs| alloc.free(cs);
 
             const q_vals = try alloc.alloc(u8, k_cols);
             defer alloc.free(q_vals);
@@ -1382,6 +1406,7 @@ fn testMoeAndEmbedSuite(
                     .cb4_i8 = null,
                 };
                 slices[e] = try hi2_v5.repackHi2V5Slice(alloc, raws[e]);
+                built_slices = e + 1;
             }
             const blob = try hi2_v5.packHi2V5BlobFromSlices(alloc, slices);
             return .{ .blob = blob, .raws = raws, .codes = codes, .bo = bo, .bnb = bnb, .rs = rs, .cs = cs_opt };
@@ -2217,6 +2242,11 @@ pub fn runTestQwen4(
     const k = try loadQwen4TestKernels(allocator, io, device, hsaco_dir);
     var arena = try arena_mod.VramArena.init(device, 0, 256 * 1024 * 1024, mem_kind);
     defer arena.deinit(device);
+    errdefer {
+        if (device.submitBarrier(q, &.{}, sig)) |_| {
+            _ = device.waitSignal(q, sig, 5_000_000_000) catch {};
+        } else |_| {}
+    }
 
     try testHcSuite(allocator, device, q, sig, &k, &arena, 1, out);
     try testHcSuite(allocator, device, q, sig, &k, &arena, 4, out);

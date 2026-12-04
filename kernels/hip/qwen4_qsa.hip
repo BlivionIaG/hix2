@@ -7,7 +7,9 @@ __device__ __forceinline__ float block_sum_128(float v, int wave, int lane, floa
     v = hix2_wave_sum_f32(v);
     if (lane == 0) s_red[wave] = v;
     __syncthreads();
-    return s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    const float sum = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    __syncthreads();
+    return sum;
 }
 
 __device__ __forceinline__ void apply_partial_neox_rope_128(
@@ -56,7 +58,8 @@ void hix2_qwen4_qsa_prep_f16(Hix2Qwen4QsaPrepArgs args) {
 #if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     const uint32_t by = static_cast<uint32_t>(blockIdx.y);
-    if (t >= args.m_tokens || by >= (args.num_q_heads + args.num_kv_heads) || args.head_dim != 256u) return;
+    if (t >= args.m_tokens || by >= (args.num_q_heads + args.num_kv_heads) || args.head_dim != 256u ||
+        args.rotary_dim > 128u || (args.rotary_dim & 1u) != 0u) return;
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const int wave = static_cast<int>(tid >> 5);
@@ -131,7 +134,8 @@ void hix2_qwen4_qsa_idx_prep_f16(Hix2Qwen4QsaIdxPrepArgs args) {
 #if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     const uint32_t by = static_cast<uint32_t>(blockIdx.y);
-    if (t >= args.m_tokens || by > args.idx_n_heads || args.idx_head_dim != 128u) return;
+    if (t >= args.m_tokens || by > args.idx_n_heads || args.idx_head_dim != 128u ||
+        args.rotary_dim > 128u || (args.rotary_dim & 1u) != 0u) return;
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const int wave = static_cast<int>(tid >> 5);

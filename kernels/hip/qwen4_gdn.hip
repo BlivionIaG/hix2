@@ -7,7 +7,9 @@ __device__ __forceinline__ float block_sum_128(float v, int wave, int lane, floa
     v = hix2_wave_sum_f32(v);
     if (lane == 0) s_red[wave] = v;
     __syncthreads();
-    return s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    const float sum = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    __syncthreads();
+    return sum;
 }
 
 } // namespace
