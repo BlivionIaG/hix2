@@ -209,7 +209,7 @@ fn evalKvPrepPagedF64(
         const eff_pos = if (win > 0) (pos & (@as(usize, win) - 1)) else pos;
         const lb = eff_pos / pager.block_size;
         const slot = eff_pos % pager.block_size;
-        const phys_blk = pager.host_tables[visit_idx][seq_idx * max_l + lb];
+        const phys_blk = pager.kv.host_tables[visit_idx][seq_idx * max_l + lb];
         std.debug.assert(phys_blk != PagerMod.TAP_NONE);
 
         for (0..num_kv_heads) |kv_h| {
@@ -679,7 +679,7 @@ fn testPagedKvAndSplitKv(
         // Compute exact CPU oracle (using a scratch pager backed by blk_tbl) for M=2 (`seq_pos = 1199..1200`)
         var dummy_pager = try PagerMod.KvConvPager.init(allocator, null, null, mode, 1, max_blocks, max_seq);
         defer dummy_pager.deinit();
-        @memcpy(dummy_pager.host_tables[5][0..max_blocks], blk_tbl); // visit 5 is full attention (`window = 0`)
+        @memcpy(dummy_pager.kv.host_tables[5][0..max_blocks], blk_tbl); // visit 5 is full attention (`window = 0`)
         const k_st_cpu = try allocator.dupe(f32, k_state_init);
         defer allocator.free(k_st_cpu);
         const v_st_cpu = try allocator.dupe(f32, v_state_init);
@@ -1616,8 +1616,8 @@ pub const MegaModel = struct {
 
         for (PagerMod.VISIT_TABLE, 0..) |ve, v| {
             self.visit_descs[v] = .{
-                .kv_pool_va = self.pager.kv_pool_slices[v].va,
-                .block_table_va = self.pager.block_table_slices[v].va,
+                .kv_pool_va = self.pager.kv.kv_pool_slices[v].va,
+                .block_table_va = self.pager.kv.block_table_slices[v].va,
                 .k_state_va = self.pager.k_state_slices[v].va,
                 .v_state_va = self.pager.v_state_slices[v].va,
                 .attn_state_va = self.pager.attn_state_slices[v].va,
@@ -2361,8 +2361,8 @@ pub const MegaModel = struct {
 
         for (PagerMod.VISIT_TABLE, 0..) |ve, v| {
             self.visit_descs[v] = .{
-                .kv_pool_va = self.pager.kv_pool_slices[v].va,
-                .block_table_va = self.pager.block_table_slices[v].va,
+                .kv_pool_va = self.pager.kv.kv_pool_slices[v].va,
+                .block_table_va = self.pager.kv.block_table_slices[v].va,
                 .k_state_va = self.pager.k_state_slices[v].va,
                 .v_state_va = self.pager.v_state_slices[v].va,
                 .attn_state_va = self.pager.attn_state_slices[v].va,
@@ -2973,7 +2973,7 @@ fn runCpu48VisitStepF64(
             lay.rel_proj_t,
             sinks,
             gate_raw,
-            st.pager.host_tables[v][0..max_l],
+            st.pager.kv.host_tables[v][0..max_l],
             st.kv_pools[v],
             PagerMod.BLOCK_SIZE,
             1,
@@ -3663,7 +3663,7 @@ fn benchItlSpeedupCtx2048(
     const init_u16 = std.mem.bytesAsSlice(u16, init_blk);
     for (init_u16, 0..) |*d, i| d.* = layer0.detF16Bits(0xC7E0, i % 4096, 1.0 / 64.0);
     for (0..PagerMod.NUM_VISITS) |v| {
-        const s = m.pager.kv_pool_slices[v];
+        const s = m.pager.kv.kv_pool_slices[v];
         const len = @min(zero_blk_bytes, s.size);
         try m.device.copyH2D(m.arena.buf, s.offset, init_blk[0..len]);
     }
@@ -3713,7 +3713,7 @@ fn benchItlSpeedupCtx2048(
             for (0..128) |d| tmp_vals[d] = 0.05 * @as(f64, @floatFromInt(@as(isize, @intCast(d % 7)) - 3));
             quantizeHeadInt8Per32(&tmp_vals, 128, &tmp_rec);
             for (0..PagerMod.NUM_VISITS) |v| {
-                const s = m.pager.kv_pool_slices[v];
+                const s = m.pager.kv.kv_pool_slices[v];
                 const n_rec = @min(zero_blk_bytes, s.size) / 144;
                 for (0..n_rec) |r| @memcpy(init_blk[r * 144 ..][0..144], &tmp_rec);
                 try m.device.copyH2D(m.arena.buf, s.offset, init_blk[0 .. n_rec * 144]);
@@ -3836,7 +3836,7 @@ pub fn seedKvPoolsBounded(m: *MegaModel, kv_mode: PagerMod.KvCacheMode) !void {
     fillKvSeedPattern(stage, kv_mode);
 
     for (0..PagerMod.NUM_VISITS) |v| {
-        const s = m.pager.kv_pool_slices[v];
+        const s = m.pager.kv.kv_pool_slices[v];
         const max_blks_v = if (PagerMod.VISIT_TABLE[v].is_sliding)
             @min(m.pager.blocks_per_visit, m.pager.num_seqs * 64)
         else

@@ -12,6 +12,7 @@ const dspark = @import("../model/inkling2_dspark.zig");
 const vision = @import("../model/vision_host.zig");
 const mm = @import("../server/multimodal_decode.zig");
 const api = @import("../server/openai_anthropic.zig");
+const backend_mod = @import("../model/backend.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const PagerMod = @import("../mem/kv_conv_pager.zig");
 const ArenaMod = @import("../mem/arena.zig");
@@ -24,6 +25,8 @@ pub const MAX_ACTIVE_SEQS: usize = DEFAULT_MAX_ACTIVE_SEQS;
 pub const MAX_ACTIVE_SEQS_LIMIT: usize = 64;
 pub const DEFAULT_MAX_SNAPSHOTS: usize = 16;
 pub const MAX_SNAPSHOTS_LIMIT: usize = 128;
+pub const MAX_SEQ_LEN_LIMIT: usize = 1_048_576;
+pub const TokenDelta = backend_mod.TokenDelta;
 pub const VIS_OUT_SLOTS: usize = 4;
 
 pub const DenseMode = enum {
@@ -113,7 +116,7 @@ pub fn validateEngineConfig(c: EngineConfig) !EngineConfig {
     if (c.max_snapshots > MAX_SNAPSHOTS_LIMIT) return error.InvalidArgs;
     if (c.prefill_chunk < 32 or c.prefill_chunk > 2048) return error.InvalidArgs;
     if (c.spec_k_r == 0 or c.spec_k_r > 7) return error.InvalidArgs;
-    if (c.max_seq_len < 128 or c.max_seq_len > cfg.max_position_embeddings) return error.InvalidArgs;
+    if (c.max_seq_len < 128 or c.max_seq_len > MAX_SEQ_LEN_LIMIT) return error.InvalidArgs;
     if (c.blocks_per_visit < 16) return error.InvalidArgs;
     if (c.vision_max_cells) |vc| {
         if (vc < 16 or vc > 16384) return error.InvalidArgs;
@@ -173,15 +176,6 @@ pub const CompletedOutput = struct {
     prompt_tokens: usize,
     shared_prefix_matched: usize,
     finish_reason: []const u8,
-};
-
-pub const TokenDelta = struct {
-    req_id: u64,
-    token_id: u32,
-    finished: bool,
-    finish_reason: []const u8,
-    prompt_tokens: usize,
-    completion_tokens: usize,
 };
 
 const SnapSlot = struct {
@@ -267,6 +261,8 @@ pub const ContinuousBatchEngine = struct {
     enable_dspark: bool = true,
     enable_megakernel: bool = true,
     prng_state: u64 = 0x9E37_79B9_7F4A_7C15,
+    default_eos_ids: [4]u32 = .{ 0, 0, 0, 0 },
+    default_eos_count: u8 = 0,
     tp: ?TpRuntime = null,
 
     fn allocEngineSlices(allocator: std.mem.Allocator, max_active_seqs: usize, max_snapshots: usize) !struct {
@@ -835,11 +831,11 @@ pub const ContinuousBatchEngine = struct {
     }
 
     pub fn clearRadixCache(self: *ContinuousBatchEngine) void {
-        _ = self.radix.clearAll(&self.m.pager);
+        _ = self.radix.clearAll(self.m.pager.kvPager());
         if (self.tp) |*tp| {
             const w: usize = @intCast(tp.world);
             for (1..w) |r| {
-                _ = tp.radices[r].clearAll(&tp.models[r].pager);
+                _ = tp.radices[r].clearAll(tp.models[r].pager.kvPager());
             }
         }
         for (self.snaps) |*ss| {
@@ -861,6 +857,108 @@ pub const ContinuousBatchEngine = struct {
             vs.last_used_seq = 0;
         }
         self.snap_lru_clock = 0;
+    }
+
+    pub fn setEosTokens(self: *ContinuousBatchEngine, ids: []const u32) void {
+        self.default_eos_count = 0;
+        for (ids) |id| {
+            var dup = false;
+            for (self.default_eos_ids[0..self.default_eos_count]) |ex| {
+                if (ex == id) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup and self.default_eos_count < self.default_eos_ids.len) {
+                self.default_eos_ids[self.default_eos_count] = id;
+                self.default_eos_count += 1;
+            }
+        }
+    }
+
+    pub fn isEosToken(self: *const ContinuousBatchEngine, sl: *const ActiveRequest, tok: u32) bool {
+        if (sl.eos_token_id) |eid| {
+            if (tok == eid) return true;
+        }
+        for (self.default_eos_ids[0..self.default_eos_count]) |eid| {
+            if (tok == eid) return true;
+        }
+        return false;
+    }
+
+    pub fn modelInfo(self: *const ContinuousBatchEngine) backend_mod.ModelInfo {
+        return .{
+            .arch = .inkling2_loop,
+            .quant_format = .hi2_v4_1,
+            .chat_template = .inkling2,
+            .vocab_size = self.m.vocab_size,
+            .max_seq_len = self.m.pager.max_seq_len,
+            .is_real_weights = self.m.is_real_weights,
+            .eos_token_ids = self.default_eos_ids,
+            .eos_token_count = self.default_eos_count,
+            .image_token_id = cfg.image_token_id,
+        };
+    }
+
+    fn vtableEnqueue(
+        ptr: *anyopaque,
+        prompt_tokens: []const u32,
+        images: []mm.DecodedImage,
+        sampling: api.SamplingParams,
+        eos_token_id: ?u32,
+    ) anyerror!u64 {
+        const self: *ContinuousBatchEngine = @ptrCast(@alignCast(ptr));
+        return self.enqueue(prompt_tokens, images, sampling, eos_token_id);
+    }
+
+    fn vtableCancelRequest(ptr: *anyopaque, req_id: u64) bool {
+        const self: *ContinuousBatchEngine = @ptrCast(@alignCast(ptr));
+        return self.cancelRequest(req_id);
+    }
+
+    fn vtableStep(ptr: *anyopaque) anyerror!bool {
+        const self: *ContinuousBatchEngine = @ptrCast(@alignCast(ptr));
+        return self.step();
+    }
+
+    fn vtableTakeDeltas(ptr: *anyopaque, allocator: std.mem.Allocator) anyerror![]TokenDelta {
+        const self: *ContinuousBatchEngine = @ptrCast(@alignCast(ptr));
+        return self.takeDeltas(allocator);
+    }
+
+    fn vtableHasActiveWork(ptr: *const anyopaque) bool {
+        const self: *const ContinuousBatchEngine = @ptrCast(@alignCast(ptr));
+        return self.hasActiveWork();
+    }
+
+    fn vtableSnapshotMetrics(ptr: *const anyopaque) api.EngineMetricsSnapshot {
+        const self: *const ContinuousBatchEngine = @ptrCast(@alignCast(ptr));
+        return self.snapshotMetrics();
+    }
+
+    fn vtableModelInfo(ptr: *const anyopaque) backend_mod.ModelInfo {
+        const self: *const ContinuousBatchEngine = @ptrCast(@alignCast(ptr));
+        return self.modelInfo();
+    }
+
+    fn vtableClearRadixCache(ptr: *anyopaque) void {
+        const self: *ContinuousBatchEngine = @ptrCast(@alignCast(ptr));
+        self.clearRadixCache();
+    }
+
+    const BACKEND_VTABLE = backend_mod.EngineBackend.VTable{
+        .enqueue = vtableEnqueue,
+        .cancelRequest = vtableCancelRequest,
+        .step = vtableStep,
+        .takeDeltas = vtableTakeDeltas,
+        .hasActiveWork = vtableHasActiveWork,
+        .snapshotMetrics = vtableSnapshotMetrics,
+        .modelInfo = vtableModelInfo,
+        .clearRadixCache = vtableClearRadixCache,
+    };
+
+    pub fn backend(self: *ContinuousBatchEngine) backend_mod.EngineBackend {
+        return .{ .ptr = self, .vtable = &BACKEND_VTABLE };
     }
 
     pub fn hasActiveWork(self: *const ContinuousBatchEngine) bool {
@@ -1056,12 +1154,12 @@ pub const ContinuousBatchEngine = struct {
         if (min_blocks_needed == 0) return 0;
         var rel_snaps = std.ArrayList(u32).empty;
         defer rel_snaps.deinit(self.allocator);
-        const freed_blocks = self.radix.evictLruWithSnaps(&self.m.pager, min_blocks_needed, &rel_snaps, self.allocator);
+        const freed_blocks = self.radix.evictLruWithSnaps(self.m.pager.kvPager(), min_blocks_needed, &rel_snaps, self.allocator);
         if (freed_blocks > 0) {
             if (self.tp) |*tp| {
                 const w: usize = @intCast(tp.world);
                 for (1..w) |r| {
-                    _ = tp.radices[r].evictLru(&tp.models[r].pager, freed_blocks);
+                    _ = tp.radices[r].evictLru(tp.models[r].pager.kvPager(), freed_blocks);
                 }
             }
             for (rel_snaps.items) |ss_idx| {
@@ -1314,11 +1412,11 @@ pub const ContinuousBatchEngine = struct {
         try self.zeroSeqConvStates(s_idx);
 
         var start_pos: usize = 0;
-        const match = try self.radix.bindPrefixToSeq(&self.m.pager, s_idx, item.prompt_tokens);
+        const match = try self.radix.bindPrefixToSeq(self.m.pager.kvPager(), s_idx, item.prompt_tokens);
         if (self.tp) |*tp| {
             const w: usize = @intCast(tp.world);
             for (1..w) |r| {
-                const m_r = try tp.radices[r].bindPrefixToSeq(&tp.models[r].pager, s_idx, item.prompt_tokens);
+                const m_r = try tp.radices[r].bindPrefixToSeq(tp.models[r].pager.kvPager(), s_idx, item.prompt_tokens);
                 std.debug.assert(m_r.matched_tokens == match.matched_tokens and m_r.snapshot_slot == match.snapshot_slot);
             }
         }
@@ -1576,7 +1674,7 @@ pub const ContinuousBatchEngine = struct {
     fn recordCompletedRequest(self: *ContinuousBatchEngine, slot_idx: usize, tok: u32) !void {
         var sl = &self.slots[slot_idx];
         try sl.generated.append(self.allocator, tok);
-        const hit_eos = if (sl.eos_token_id) |eid| tok == eid else false;
+        const hit_eos = self.isEosToken(sl, tok);
         const done = hit_eos or (sl.generated.items.len >= sl.max_new_tokens);
         const fr: []const u8 = if (hit_eos) "stop" else if (done) "length" else "";
 
@@ -1708,11 +1806,11 @@ pub const ContinuousBatchEngine = struct {
         if (ss_opt) |ss_idx| {
             try self.savePrefixSnapToSlot(si, cp_len, ss_idx);
         }
-        _ = try self.radix.insertFromSeq(&self.m.pager, si, sl.prompt_tokens[0..cp_len], ss_opt);
+        _ = try self.radix.insertFromSeq(self.m.pager.kvPager(), si, sl.prompt_tokens[0..cp_len], ss_opt);
         if (self.tp) |*tp| {
             const w: usize = @intCast(tp.world);
             for (1..w) |r| {
-                _ = try tp.radices[r].insertFromSeq(&tp.models[r].pager, si, sl.prompt_tokens[0..cp_len], ss_opt);
+                _ = try tp.radices[r].insertFromSeq(tp.models[r].pager.kvPager(), si, sl.prompt_tokens[0..cp_len], ss_opt);
             }
         }
         sl.shared_prefix_len = cp_len;

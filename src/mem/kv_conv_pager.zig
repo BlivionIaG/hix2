@@ -3,16 +3,18 @@ const abi = @import("abi");
 const hal = @import("../hal/hal.zig");
 const cfg = @import("../model/inkling2_config.zig").Inkling2Config;
 const ArenaMod = @import("arena.zig");
+pub const kv_pager = @import("kv_pager.zig");
 
 pub const NUM_VISITS: usize = abi.HIX2_NUM_VISITS;
-pub const BLOCK_SIZE: usize = abi.HIX2_KV_BLOCK_SIZE;
-pub const SPLIT_KV: usize = abi.HIX2_SPLIT_KV;
-pub const TAP_NONE: u32 = abi.HIX2_TAP_NONE;
+pub const BLOCK_SIZE: usize = kv_pager.BLOCK_SIZE;
+pub const SPLIT_KV: usize = kv_pager.SPLIT_KV;
+pub const TAP_NONE: u32 = kv_pager.TAP_NONE;
 
-pub const KvCacheMode = enum(u32) {
-    fp16 = abi.HIX2_KV_MODE_FP16,
-    int8_per32 = abi.HIX2_KV_MODE_INT8_PER32,
-};
+pub const KvCacheMode = kv_pager.KvCacheMode;
+pub const KvLayerSpec = kv_pager.KvLayerSpec;
+pub const KvPager = kv_pager.KvPager;
+pub const headRecordBytes = kv_pager.headRecordBytes;
+pub const bytesPerBlock = kv_pager.bytesPerBlock;
 
 pub const VisitScheduleEntry = struct {
     visit_idx: u8,
@@ -77,16 +79,13 @@ fn makeVisitEntry(visit_idx: usize, layer_idx: usize, pass_idx: usize, has_msgs:
     };
 }
 
-pub fn headRecordBytes(mode: KvCacheMode, head_dim: usize) usize {
-    return switch (mode) {
-        .fp16 => head_dim * 2,
-        .int8_per32 => head_dim + 4 * (head_dim / 32),
-    };
-}
-
-pub fn bytesPerBlock(mode: KvCacheMode, num_kv_heads: usize, head_dim: usize, block_size: usize) usize {
-    return block_size * num_kv_heads * 2 * headRecordBytes(mode, head_dim);
-}
+pub const INKLING2_LAYER_SPECS: [NUM_VISITS]KvLayerSpec = blk: {
+    var specs: [NUM_VISITS]KvLayerSpec = undefined;
+    for (VISIT_TABLE, 0..) |e, i| {
+        specs[i] = .{ .window = e.window };
+    }
+    break :blk specs;
+};
 
 pub const KvConvPager = struct {
     allocator: std.mem.Allocator,
@@ -101,26 +100,25 @@ pub const KvConvPager = struct {
     blocks_per_visit: usize,
     num_seqs: usize,
 
-    // Device slabs allocated inside a VramArena (zero steady-state HAL allocs)
-    kv_pool_slices: [NUM_VISITS]ArenaMod.VramSlice,
-    block_table_slices: [NUM_VISITS]ArenaMod.VramSlice,
+    // Generic paged KV pool + page tables
+    kv: KvPager,
+
+    // Inkling-2-Mini ShortConv / AttnRes residual states
     k_state_slices: [NUM_VISITS]ArenaMod.VramSlice,
     v_state_slices: [NUM_VISITS]ArenaMod.VramSlice,
     attn_state_slices: [NUM_VISITS]ArenaMod.VramSlice,
     mlp_state_slices: [NUM_VISITS]ArenaMod.VramSlice,
 
-    // Per-visit physical block free list + sequence logical->physical mappings
-    free_stacks: [NUM_VISITS][]u32,
-    free_counts: [NUM_VISITS]usize,
-    host_tables: [NUM_VISITS][]u32,
-    ref_counts: [NUM_VISITS][]u32,
-    dirty_min: [NUM_VISITS][]u32,
-    dirty_max: [NUM_VISITS][]u32,
-    sync_bytes_uploaded: u64 = 0,
-    sync_calls: u64 = 0,
+    pub fn kvPager(self: *KvConvPager) *KvPager {
+        return &self.kv;
+    }
+
+    pub fn kvPagerConst(self: *const KvConvPager) *const KvPager {
+        return &self.kv;
+    }
 
     pub fn maxLogicalBlocksForVisit(self: *const KvConvPager, visit_idx: usize) usize {
-        return if (VISIT_TABLE[visit_idx].is_sliding) self.max_swa_blocks_per_seq else self.max_full_blocks_per_seq;
+        return self.kv.maxLogicalBlocksForLayer(visit_idx);
     }
 
     /// Exact device arena bytes needed by `KvConvPager.initWithHeads` for the given configuration (with 64-byte alignment slack).
@@ -135,27 +133,16 @@ pub const KvConvPager = struct {
         max_seq_len: usize,
         num_kv_heads: usize,
     ) usize {
-        const blk_bytes = bytesPerBlock(mode, num_kv_heads, cfg.head_dim, BLOCK_SIZE);
-        const max_swa = (cfg.sliding_window_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        const max_full = (max_seq_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        const kv_bytes = KvPager.requiredArenaBytes(mode, &INKLING2_LAYER_SPECS, num_seqs, blocks_per_visit, max_seq_len, num_kv_heads, cfg.head_dim);
         const kv_ch = num_kv_heads * cfg.head_dim;
         const conv_bytes_per_visit =
             num_seqs * 2 * (3 * kv_ch * @sizeOf(f32)) +
-            num_seqs * 2 * (3 * cfg.hidden_size * @sizeOf(f32));
-        var total: usize = 0;
-        for (0..NUM_VISITS) |v| {
-            const max_l = if (VISIT_TABLE[v].is_sliding) max_swa else max_full;
-            const n_phys = if (VISIT_TABLE[v].is_sliding) @min(blocks_per_visit, num_seqs * max_swa) else blocks_per_visit;
-            total += n_phys * blk_bytes + 256;
-            total += num_seqs * max_l * @sizeOf(u32) + 128;
-            total += conv_bytes_per_visit + 512;
-        }
-        return total;
+            num_seqs * 2 * (3 * cfg.hidden_size * @sizeOf(f32)) + 512;
+        return kv_bytes + NUM_VISITS * conv_bytes_per_visit;
     }
 
     pub fn blockTableVaForSeq(self: *const KvConvPager, visit_idx: usize, seq_idx: usize) u64 {
-        const max_l = self.maxLogicalBlocksForVisit(visit_idx);
-        return self.block_table_slices[visit_idx].va + @as(u64, seq_idx * max_l * @sizeOf(u32));
+        return self.kv.blockTableVaForSeq(visit_idx, seq_idx);
     }
 
     pub fn kStateVaForSeq(self: *const KvConvPager, visit_idx: usize, seq_idx: usize) u64 {
@@ -198,10 +185,11 @@ pub const KvConvPager = struct {
         max_seq_len: usize,
         num_kv_heads: usize,
     ) !KvConvPager {
-        const blk_bytes = bytesPerBlock(mode, num_kv_heads, cfg.head_dim, BLOCK_SIZE);
-        const max_swa = (cfg.sliding_window_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        const max_full = (max_seq_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        var kv = try KvPager.init(allocator, device, arena, mode, &INKLING2_LAYER_SPECS, num_seqs, blocks_per_visit, max_seq_len, num_kv_heads, cfg.head_dim);
+        errdefer kv.deinit();
+
         const kv_ch = num_kv_heads * cfg.head_dim;
+        const max_swa = (cfg.sliding_window_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
         var self = KvConvPager{
             .allocator = allocator,
@@ -209,70 +197,27 @@ pub const KvConvPager = struct {
             .num_kv_heads = num_kv_heads,
             .head_dim = cfg.head_dim,
             .block_size = BLOCK_SIZE,
-            .block_bytes = blk_bytes,
+            .block_bytes = kv.block_bytes,
             .max_seq_len = max_seq_len,
-            .max_full_blocks_per_seq = max_full,
+            .max_full_blocks_per_seq = kv.max_full_blocks_per_seq,
             .max_swa_blocks_per_seq = max_swa,
             .blocks_per_visit = blocks_per_visit,
             .num_seqs = num_seqs,
-            .kv_pool_slices = undefined,
-            .block_table_slices = undefined,
+            .kv = kv,
             .k_state_slices = undefined,
             .v_state_slices = undefined,
             .attn_state_slices = undefined,
             .mlp_state_slices = undefined,
-            .free_stacks = undefined,
-            .free_counts = undefined,
-            .host_tables = undefined,
-            .ref_counts = undefined,
-            .dirty_min = undefined,
-            .dirty_max = undefined,
         };
 
-        var inited_visits: usize = 0;
-        errdefer {
-            for (0..inited_visits) |v| {
-                allocator.free(self.free_stacks[v]);
-                allocator.free(self.host_tables[v]);
-                allocator.free(self.ref_counts[v]);
-                allocator.free(self.dirty_min[v]);
-                allocator.free(self.dirty_max[v]);
-            }
-        }
-
         for (0..NUM_VISITS) |v| {
-            const max_l = if (VISIT_TABLE[v].is_sliding) max_swa else max_full;
-            const n_phys = if (VISIT_TABLE[v].is_sliding) @min(blocks_per_visit, num_seqs * max_swa) else blocks_per_visit;
-            self.free_counts[v] = n_phys;
-            self.free_stacks[v] = try allocator.alloc(u32, n_phys);
-            errdefer allocator.free(self.free_stacks[v]);
-            for (0..n_phys) |b| {
-                // Pop from tail so physical block 0 is allocated first.
-                self.free_stacks[v][b] = @intCast(n_phys - 1 - b);
-            }
-            self.host_tables[v] = try allocator.alloc(u32, num_seqs * max_l);
-            errdefer allocator.free(self.host_tables[v]);
-            @memset(self.host_tables[v], TAP_NONE);
-            self.ref_counts[v] = try allocator.alloc(u32, n_phys);
-            errdefer allocator.free(self.ref_counts[v]);
-            @memset(self.ref_counts[v], 0);
-            self.dirty_min[v] = try allocator.alloc(u32, num_seqs);
-            errdefer allocator.free(self.dirty_min[v]);
-            @memset(self.dirty_min[v], @intCast(max_l));
-            self.dirty_max[v] = try allocator.alloc(u32, num_seqs);
-            errdefer allocator.free(self.dirty_max[v]);
-            @memset(self.dirty_max[v], 0);
-
             if (arena) |ar| {
-                self.kv_pool_slices[v] = try ar.alloc(n_phys * blk_bytes, 128);
-                self.block_table_slices[v] = try ar.alloc(num_seqs * max_l * @sizeOf(u32), 64);
                 self.k_state_slices[v] = try ar.alloc(num_seqs * 3 * kv_ch * @sizeOf(f32), 64);
                 self.v_state_slices[v] = try ar.alloc(num_seqs * 3 * kv_ch * @sizeOf(f32), 64);
                 self.attn_state_slices[v] = try ar.alloc(num_seqs * 3 * cfg.hidden_size * @sizeOf(f32), 64);
                 self.mlp_state_slices[v] = try ar.alloc(num_seqs * 3 * cfg.hidden_size * @sizeOf(f32), 64);
 
                 if (device) |dev| {
-                    try ar.copyIn(dev, self.block_table_slices[v], std.mem.sliceAsBytes(self.host_tables[v]));
                     try ar.zeroSlice(allocator, dev, self.k_state_slices[v]);
                     try ar.zeroSlice(allocator, dev, self.v_state_slices[v]);
                     try ar.zeroSlice(allocator, dev, self.attn_state_slices[v]);
@@ -280,36 +225,25 @@ pub const KvConvPager = struct {
                 }
             } else {
                 const dummy = ArenaMod.VramSlice{ .va = 0, .offset = 0, .size = 0 };
-                self.kv_pool_slices[v] = dummy;
-                self.block_table_slices[v] = dummy;
                 self.k_state_slices[v] = dummy;
                 self.v_state_slices[v] = dummy;
                 self.attn_state_slices[v] = dummy;
                 self.mlp_state_slices[v] = dummy;
             }
-            inited_visits = v + 1;
         }
         return self;
     }
 
     pub fn deinit(self: *KvConvPager) void {
-        for (0..NUM_VISITS) |v| {
-            self.allocator.free(self.free_stacks[v]);
-            self.allocator.free(self.host_tables[v]);
-            self.allocator.free(self.ref_counts[v]);
-            self.allocator.free(self.dirty_min[v]);
-            self.allocator.free(self.dirty_max[v]);
-        }
+        self.kv.deinit();
     }
 
     pub fn markDirty(self: *KvConvPager, visit_idx: usize, seq_idx: usize, lb: usize) void {
-        const lb32: u32 = @intCast(lb);
-        if (lb32 < self.dirty_min[visit_idx][seq_idx]) self.dirty_min[visit_idx][seq_idx] = lb32;
-        if (lb32 + 1 > self.dirty_max[visit_idx][seq_idx]) self.dirty_max[visit_idx][seq_idx] = lb32 + 1;
+        self.kv.markDirty(visit_idx, seq_idx, lb);
     }
 
     pub fn freeBlocksRemaining(self: *const KvConvPager, visit_idx: usize) usize {
-        return self.free_counts[visit_idx];
+        return self.kv.freeBlocksRemaining(visit_idx);
     }
 
     pub fn logicalBlockIndex(visit_idx: usize, seq_pos: usize) usize {
@@ -319,136 +253,27 @@ pub const KvConvPager = struct {
     }
 
     pub fn ensureSlot(self: *KvConvPager, seq_idx: usize, visit_idx: usize, seq_pos: usize) !u32 {
-        std.debug.assert(seq_idx < self.num_seqs);
-        const max_l = self.maxLogicalBlocksForVisit(visit_idx);
-        const lb = logicalBlockIndex(visit_idx, seq_pos);
-        if (lb >= max_l) return error.OutOfMemory;
-        const tbl_idx = seq_idx * max_l + lb;
-        if (self.host_tables[visit_idx][tbl_idx] == TAP_NONE) {
-            const fc = self.free_counts[visit_idx];
-            if (fc == 0) return error.OutOfMemory;
-            const phys = self.free_stacks[visit_idx][fc - 1];
-            self.free_counts[visit_idx] = fc - 1;
-            self.host_tables[visit_idx][tbl_idx] = phys;
-            self.ref_counts[visit_idx][phys] = 1;
-            self.markDirty(visit_idx, seq_idx, lb);
-        }
-        return self.host_tables[visit_idx][tbl_idx];
+        return self.kv.ensureSlot(seq_idx, visit_idx, seq_pos);
     }
 
-    /// Share [0..prefix_tokens) full-attention KV blocks from `src_seq` to `dst_seq`
-    /// with reference counting so freeing individual sequences retains shared prefix blocks.
     pub fn sharePrefixBlocks(self: *KvConvPager, src_seq: usize, dst_seq: usize, prefix_tokens: usize) !void {
-        if (src_seq >= self.num_seqs or dst_seq >= self.num_seqs or src_seq == dst_seq) return error.InvalidArgs;
-        const n_blks: usize = prefix_tokens / BLOCK_SIZE;
-        if (n_blks == 0) return;
-        for (0..NUM_VISITS) |v| {
-            if (VISIT_TABLE[v].is_sliding) continue;
-            const max_l = self.maxLogicalBlocksForVisit(v);
-            if (n_blks > max_l) return error.OutOfMemory;
-            const src_row = self.host_tables[v][src_seq * max_l ..][0..max_l];
-            const dst_row = self.host_tables[v][dst_seq * max_l ..][0..max_l];
-            for (0..n_blks) |lb| {
-                const phys = src_row[lb];
-                if (phys == TAP_NONE) return error.InvalidArgs;
-                const cur = dst_row[lb];
-                if (cur == phys) continue;
-                if (cur != TAP_NONE) {
-                    if (self.ref_counts[v][cur] > 0) self.ref_counts[v][cur] -= 1;
-                    if (self.ref_counts[v][cur] == 0) {
-                        const fc = self.free_counts[v];
-                        self.free_stacks[v][fc] = cur;
-                        self.free_counts[v] = fc + 1;
-                    }
-                }
-                dst_row[lb] = phys;
-                self.ref_counts[v][phys] += 1;
-                self.markDirty(v, dst_seq, lb);
-            }
-        }
+        return self.kv.sharePrefixBlocks(src_seq, dst_seq, prefix_tokens);
     }
 
     pub fn ensureRangeAllVisits(self: *KvConvPager, seq_idx: usize, start_pos: usize, count: usize) !void {
-        for (0..NUM_VISITS) |v| {
-            for (0..count) |i| {
-                _ = try self.ensureSlot(seq_idx, v, start_pos + i);
-            }
-        }
+        return self.kv.ensureRangeAllLayers(seq_idx, start_pos, count);
     }
 
     pub fn syncTablesToDevice(self: *KvConvPager, device: hal.DeviceHAL, arena: *const ArenaMod.VramArena) hal.Error!void {
-        for (0..NUM_VISITS) |v| {
-            const max_l = self.maxLogicalBlocksForVisit(v);
-            const base = self.block_table_slices[v];
-            for (0..self.num_seqs) |s| {
-                const lo: usize = self.dirty_min[v][s];
-                const hi: usize = self.dirty_max[v][s];
-                if (lo < hi) {
-                    const byte_off = (s * max_l + lo) * @sizeOf(u32);
-                    const byte_len = (hi - lo) * @sizeOf(u32);
-                    try arena.copyIn(
-                        device,
-                        .{ .va = base.va + byte_off, .offset = base.offset + byte_off, .size = byte_len },
-                        std.mem.sliceAsBytes(self.host_tables[v][s * max_l + lo .. s * max_l + hi]),
-                    );
-                    self.sync_bytes_uploaded += byte_len;
-                    self.sync_calls += 1;
-                    self.dirty_min[v][s] = @intCast(max_l);
-                    self.dirty_max[v][s] = 0;
-                }
-            }
-        }
+        return self.kv.syncTablesToDevice(device, arena);
     }
 
     pub fn freeSequence(self: *KvConvPager, seq_idx: usize) void {
-        std.debug.assert(seq_idx < self.num_seqs);
-        for (0..NUM_VISITS) |v| {
-            const max_l = self.maxLogicalBlocksForVisit(v);
-            const row = self.host_tables[v][seq_idx * max_l ..][0..max_l];
-            for (row, 0..) |*entry, lb| {
-                if (entry.* != TAP_NONE) {
-                    const phys = entry.*;
-                    if (self.ref_counts[v][phys] > 0) {
-                        self.ref_counts[v][phys] -= 1;
-                    }
-                    if (self.ref_counts[v][phys] == 0) {
-                        const fc = self.free_counts[v];
-                        self.free_stacks[v][fc] = phys;
-                        self.free_counts[v] = fc + 1;
-                    }
-                    entry.* = TAP_NONE;
-                    self.markDirty(v, seq_idx, lb);
-                }
-            }
-        }
+        self.kv.freeSequence(seq_idx);
     }
 
-    /// Free any full-attention logical blocks at index `>= (new_len + BLOCK_SIZE - 1) / BLOCK_SIZE`
-    /// for `seq_idx`, respecting reference counts. SWA ring blocks stay allocated unless sequence is freed.
     pub fn truncateSequence(self: *KvConvPager, seq_idx: usize, new_len: usize) void {
-        std.debug.assert(seq_idx < self.num_seqs);
-        const keep_blks: usize = (new_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        for (0..NUM_VISITS) |v| {
-            if (VISIT_TABLE[v].is_sliding) continue;
-            const max_l = self.maxLogicalBlocksForVisit(v);
-            if (keep_blks >= max_l) continue;
-            const row = self.host_tables[v][seq_idx * max_l ..][0..max_l];
-            for (row[keep_blks..], keep_blks..) |*entry, lb| {
-                if (entry.* != TAP_NONE) {
-                    const phys = entry.*;
-                    if (self.ref_counts[v][phys] > 0) {
-                        self.ref_counts[v][phys] -= 1;
-                    }
-                    if (self.ref_counts[v][phys] == 0) {
-                        const fc = self.free_counts[v];
-                        self.free_stacks[v][fc] = phys;
-                        self.free_counts[v] = fc + 1;
-                    }
-                    entry.* = TAP_NONE;
-                    self.markDirty(v, seq_idx, lb);
-                }
-            }
-        }
+        self.kv.truncateSequence(seq_idx, new_len);
     }
 
     pub fn resetConvStates(self: *const KvConvPager, allocator: std.mem.Allocator, device: hal.DeviceHAL, arena: *const ArenaMod.VramArena) !void {
@@ -460,6 +285,10 @@ pub const KvConvPager = struct {
         }
     }
 };
+
+test {
+    _ = kv_pager;
+}
 
 test "48-visit schedule has 40 SWA + 8 Full visits and exact tap slots" {
     var swa_count: usize = 0;
@@ -603,34 +432,34 @@ test "KvConvPager dirty-slot tracking records exact mutated logical block spans"
     defer pager.deinit();
 
     // Clean at init
-    try std.testing.expectEqual(@as(u32, 32), pager.dirty_min[5][0]);
-    try std.testing.expectEqual(@as(u32, 0), pager.dirty_max[5][0]);
+    try std.testing.expectEqual(@as(u32, 32), pager.kv.dirty_min[5][0]);
+    try std.testing.expectEqual(@as(u32, 0), pager.kv.dirty_max[5][0]);
 
     // Allocate blocks 1 and 2 on seq 0 (pos 16 and 32)
     _ = try pager.ensureSlot(0, 5, 16);
     _ = try pager.ensureSlot(0, 5, 32);
-    try std.testing.expectEqual(@as(u32, 1), pager.dirty_min[5][0]);
-    try std.testing.expectEqual(@as(u32, 3), pager.dirty_max[5][0]);
-    try std.testing.expectEqual(@as(u32, 32), pager.dirty_min[5][1]);
-    try std.testing.expectEqual(@as(u32, 0), pager.dirty_max[5][1]);
+    try std.testing.expectEqual(@as(u32, 1), pager.kv.dirty_min[5][0]);
+    try std.testing.expectEqual(@as(u32, 3), pager.kv.dirty_max[5][0]);
+    try std.testing.expectEqual(@as(u32, 32), pager.kv.dirty_min[5][1]);
+    try std.testing.expectEqual(@as(u32, 0), pager.kv.dirty_max[5][1]);
 
     // Share 1 block (needs block 0 on all full-attention visits first) -> marks seq 1 lb=0
     try pager.ensureRangeAllVisits(0, 0, BLOCK_SIZE);
     try pager.sharePrefixBlocks(0, 1, BLOCK_SIZE);
-    try std.testing.expectEqual(@as(u32, 0), pager.dirty_min[5][1]);
-    try std.testing.expectEqual(@as(u32, 1), pager.dirty_max[5][1]);
+    try std.testing.expectEqual(@as(u32, 0), pager.kv.dirty_min[5][1]);
+    try std.testing.expectEqual(@as(u32, 1), pager.kv.dirty_max[5][1]);
 
     // Reset dirty markers manually, then verify truncateSequence marks only truncated span [1..3)
-    pager.dirty_min[5][0] = 32;
-    pager.dirty_max[5][0] = 0;
+    pager.kv.dirty_min[5][0] = 32;
+    pager.kv.dirty_max[5][0] = 0;
     pager.truncateSequence(0, BLOCK_SIZE);
-    try std.testing.expectEqual(@as(u32, 1), pager.dirty_min[5][0]);
-    try std.testing.expectEqual(@as(u32, 3), pager.dirty_max[5][0]);
+    try std.testing.expectEqual(@as(u32, 1), pager.kv.dirty_min[5][0]);
+    try std.testing.expectEqual(@as(u32, 3), pager.kv.dirty_max[5][0]);
 
     // freeSequence on seq 0 clears lb=0 and marks [0..1) when reset
-    pager.dirty_min[5][0] = 32;
-    pager.dirty_max[5][0] = 0;
+    pager.kv.dirty_min[5][0] = 32;
+    pager.kv.dirty_max[5][0] = 0;
     pager.freeSequence(0);
-    try std.testing.expectEqual(@as(u32, 0), pager.dirty_min[5][0]);
-    try std.testing.expectEqual(@as(u32, 1), pager.dirty_max[5][0]);
+    try std.testing.expectEqual(@as(u32, 0), pager.kv.dirty_min[5][0]);
+    try std.testing.expectEqual(@as(u32, 1), pager.kv.dirty_max[5][0]);
 }

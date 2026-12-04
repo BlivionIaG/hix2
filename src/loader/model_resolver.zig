@@ -191,7 +191,7 @@ fn prepareDirPack(
         }
         try out.print("[pack] packing HF checkpoint '{s}' -> '{s}' (embed DSpark 32K hot vocab)...\n", .{ dir_path, pack_path });
         try out.flush();
-        _ = try hix2pack.packInkling2CheckpointAtomic(allocator, dir_path, pack_path, out);
+        _ = try hix2pack.packCheckpointAtomic(allocator, dir_path, pack_path, out);
         packed_now = true;
         if (loadConfigFromPackPath(allocator, pack_path)) |mc_pack| cfg_info = mc_pack;
     }
