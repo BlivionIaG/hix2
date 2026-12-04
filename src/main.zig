@@ -589,7 +589,7 @@ fn printUsage(out: anytype) !void {
         \\  --moe-prefill-act <int8|fp16>   MoE prefill activation mode on single-copy HI2 weights (env: HIX2_MOE_PREFILL_ACT, default: int8)
         \\  --speculator <auto|none|dspark> Speculative decoder mode (env: HIX2_SPECULATOR, default: auto)
         \\  --spec-steps <1..7>             Initial DSpark speculative draft tokens (env: HIX2_SPEC_STEPS, default: 3)
-        \\  --vcn <auto|off>                VCN 3.0 hardware JPEG/MJPEG decode (env: HIX2_VCN, default: auto)
+        \\  --vcn <auto|off>                VCN 3.0/4.0 hardware JPEG/MJPEG decode (env: HIX2_VCN, default: auto)
         \\  --megakernel <on|off>           Persistent 48-visit decode megakernel (env: HIX2_MEGAKERNEL, default: on)
         \\  --max-active-seqs <1..64>       Max concurrent scheduler slots (env: HIX2_MAX_ACTIVE_SEQS, default: 8)
         \\  --max-snapshots <0..128>        Radix prefix snapshot cache slots (env: HIX2_MAX_SNAPSHOTS, default: 16)
@@ -1654,7 +1654,7 @@ pub fn main(init: std.process.Init) !void {
                         const active_draft_vocab: usize = if (eng.dm) |*dm| (if (dm.hot_vocab_len > 0) dm.hot_vocab_len else eng.m.vocab_size) else 0;
                         const active_dense: []const u8 = if (eng.dense_mode == abi.HIX2_DENSE_MODE_FP16) "fp16" else "w8a16";
                         const active_prefill_act: []const u8 = if (eng.m.moe_prefill_fp16) "fp16" else "int8";
-                        const vcn_active = if (eng.vcn_ctx) |vc| vc.probe.vcn_jpeg_rings != 0 else false;
+                        const vcn_active = if (eng.vcn_ctx) |vc| vc.probe.hasHardwareJpeg() else false;
                         try out.print(
                             "[hix2-serve] model={s} tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} moe_prefill_act={s} max_seqs={d} chunk={d} megakernel={} mega_ctas={d} speculator={s} draft_vocab={d} vcn={} max_conns={d} max_body_mb={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
                             .{

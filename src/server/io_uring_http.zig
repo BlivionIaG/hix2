@@ -1206,7 +1206,7 @@ pub fn runServerLoopbackSelfTest(
     defer srv.deinit();
 
     var stop_flag = std.atomic.Value(bool).init(false);
-    const has_vcn = if (engine.vcn_ctx) |vc| vc.probe.vcn_jpeg_rings != 0 else false;
+    const has_vcn = if (engine.vcn_ctx) |vc| vc.probe.hasHardwareJpeg() else false;
     var ctx = ClientTestCtx{
         .port = srv.bound_port,
         .stop_flag = &stop_flag,

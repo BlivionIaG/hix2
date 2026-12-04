@@ -27,7 +27,7 @@ docker run --rm -p 8000:8000 \
 ```
 
 Why the container flags are needed:
-- `--device=/dev/kfd --device=/dev/dri`: KFD usermode AQL queues and VCN 3.0 `/dev/dri/renderD*` hardware JPEG decode on RDNA2 (RDNA3 uses host CPU image decode until VCN 4.0 support is added).
+- `--device=/dev/kfd --device=/dev/dri`: KFD usermode AQL queues and VCN 3.0 (RDNA2) / VCN 4.0 (RDNA3) `/dev/dri/renderD*` hardware JPEG/MJPEG decode.
 - `--group-add` (`video`, `render`): grants the distroless `nonroot` user (`uid=65532`) read/write permissions on `/dev/kfd` and `/dev/dri/renderD*`.
 - `--ulimit memlock=-1:-1`: lets `hix2` lock (`mlock`) coherent AQL ring buffers and `StepPacket` rings with `0 ms` KFD evictions.
 - `--security-opt seccomp=unconfined`: allows `io_uring_setup` inside containers whose default seccomp profile blocks `io_uring`.
@@ -161,7 +161,7 @@ docker run --rm -p 8000:8000 \
 | `--moe-prefill-act <mode>` | `HIX2_MOE_PREFILL_ACT` | `int8` | `int8` \| `fp16` | MoE prefill activation precision on single-copy HI2 weights (`int8` = fast `sdot4`, `fp16` = exact W3.5A16) |
 | `--speculator <mode>` | `HIX2_SPECULATOR` | `auto` | `auto` \| `none` \| `dspark` | Speculative decoder (`auto` enables DSpark if pack carries MTP weights) |
 | `--spec-steps <n>` | `HIX2_SPEC_STEPS` | `3` | `1..7` | Initial adaptive DSpark draft length |
-| `--vcn <mode>` | `HIX2_VCN` | `auto` | `auto` \| `off` | VCN 3.0 (RDNA2) hardware JPEG/MJPEG decode -> PRIME `dma-buf` -> KFD import (CPU fallback on RDNA3) |
+| `--vcn <mode>` | `HIX2_VCN` | `auto` | `auto` \| `off` | VCN 3.0 (RDNA2) / VCN 4.0 (RDNA3) hardware JPEG/MJPEG decode -> PRIME `dma-buf` -> KFD import |
 | `--megakernel <toggle>` | `HIX2_MEGAKERNEL` | `on` | `on`/`true`/`1` \| `off`/`false`/`0` | Use persistent 48-visit megakernel for `B=1` greedy decode |
 | *(env only)* | `HIX2_MEGA_CTAS` | auto (`simd_count / 2`) | `1..cu_count` | Override persistent megakernel CTA grid size (clamped to detected CU count) |
 | `--max-active-seqs <n>` | `HIX2_MAX_ACTIVE_SEQS` | `8` | `1..64` | Max active scheduler request slots (single-pass wide batched decode `B=1..64`) |

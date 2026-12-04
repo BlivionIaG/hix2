@@ -1,6 +1,6 @@
 # `hix2` Architecture Reference: Bare-Metal RDNA2 / RDNA3 Inference Engine
 
-- **Status:** RDNA2 qualified on `par1-cs25` (`gfx1030`, `TP=1, 2, 4`, VCN 3.0 zero-copy media, Zero-ROCm Distroless); RDNA3 experimental (`gfx1100`–`gfx1103`, compute/decode/prefill/DSpark verified on RX 7900 XTX `gfx1100`, VCN 4.0 pending)
+- **Status:** RDNA2 qualified on `par1-cs25` (`gfx1030`, `TP=1, 2, 4`, VCN 3.0 zero-copy media, Zero-ROCm Distroless); RDNA3 experimental (`gfx1100`–`gfx1103`, compute/decode/prefill/DSpark and VCN 4.0 zero-copy media verified on RX 7900 XTX `gfx1100`)
 - **Target Hardware:** AMD RDNA2 (`gfx1030`–`gfx1036`, e.g., Radeon PRO V620 on `par1-cs25`, `TP = 1, 2, 4`) and RDNA3 (`gfx1100`–`gfx1103`, e.g., RX 7900 XTX)
 - **Target Model & Quantization:** `thinkingmachines/Inkling-2-Mini` (`inkling2_loop`, full multimodal Vision + Text + DSpark/MTP) quantized with `BlivionIaG/hi2` v4.0/v4.1 (`hi2v4_*`)
 - **Host Stack:** Zig `0.17.1` (`.dependencies = .{}`) + AMD `clang 23` / `llvm-mc` / `ld.lld` (`.s` ISA + minimal HIP-C++ -> `.hsaco`) + C eBPF probes
