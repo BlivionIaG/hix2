@@ -424,6 +424,7 @@ const DeviceCtx = struct {
     sig_pool_buf: hal.GpuBuf,
     sig_next: usize = 0,
     small_bar: bool = false,
+    blit_poisoned: bool = false,
     blit_queue: ?hal.QueueHandle = null,
     blit_sig: ?hal.Signal = null,
     blit_stage: ?hal.GpuBuf = null,
@@ -892,11 +893,6 @@ pub const KfdAql = struct {
         };
         kfdIoctl(self.kfd_fd, IOC_ALLOC_MEMORY_OF_GPU, &args) catch |err| {
             if (allow_small_bar_fallback and err == error.IoctlFailed) {
-                self.devs[dev].small_bar = true;
-                std.debug.print(
-                    "[hix2] WARN: GPU {d} (gpu_id={d}) has a small PCIe BAR (Resizable BAR disabled); falling back to GPU blit staging for H2D/D2H. Enable Above 4G Decoding + Resizable BAR in BIOS for direct BAR VRAM access and multi-GPU P2P.\n",
-                    .{ dev, d.topo.gpu_id },
-                );
                 do_mmap = false;
                 args = KfdAllocMemoryOfGpuArgs{
                     .va_addr = va,
@@ -906,6 +902,13 @@ pub const KfdAql = struct {
                     .flags = flags_in & ~KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC,
                 };
                 try kfdIoctl(self.kfd_fd, IOC_ALLOC_MEMORY_OF_GPU, &args);
+                if (!self.devs[dev].small_bar) {
+                    self.devs[dev].small_bar = true;
+                    std.debug.print(
+                        "[hix2] WARN: GPU {d} (gpu_id={d}) has a small PCIe BAR (Resizable BAR disabled); falling back to GPU blit staging for H2D/D2H. Enable Above 4G Decoding + Resizable BAR in BIOS for direct BAR VRAM access and multi-GPU P2P.\n",
+                        .{ dev, d.topo.gpu_id },
+                    );
+                }
             } else {
                 return err;
             }
@@ -1487,6 +1490,7 @@ pub const KfdAql = struct {
     fn runBlit(self: *KfdAql, dev: u32, dst_va: u64, src_va: u64, nbytes: usize) hal.Error!void {
         if (nbytes == 0) return;
         const d = &self.devs[dev];
+        if (d.blit_poisoned) return error.Timeout;
         const q = d.blit_queue orelse return error.InvalidGpu;
         const k = d.blit_kernel orelse return error.KernelNotFound;
         const sig_ptr = &(d.blit_sig orelse return error.InvalidGpu);
@@ -1498,7 +1502,10 @@ pub const KfdAql = struct {
         const n_work: usize = if (((dst_va | src_va) & 15) == 0) (nbytes + 15) / 16 else nbytes;
         const blocks: u32 = @intCast(@min(@max((n_work + 255) / 256, 1), 1024));
         try submitKernel(self, q, k, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig_ptr);
-        try waitSignal(self, q, sig_ptr, 30_000_000_000);
+        waitSignal(self, q, sig_ptr, 30_000_000_000) catch |err| {
+            d.blit_poisoned = true;
+            return err;
+        };
     }
 
     fn blitTransfer(self: *KfdAql, buf: hal.GpuBuf, offset: usize, src: ?[]const u8, dst: ?[]u8) hal.Error!void {

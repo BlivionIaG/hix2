@@ -2746,6 +2746,7 @@ test "resolveServingSeqAndKvBlocks auto-fits model max to VRAM budget" {
 
 test {
     _ = hal;
+    _ = hip_thin;
     _ = arena;
     _ = hazards;
     _ = kv_conv_pager;

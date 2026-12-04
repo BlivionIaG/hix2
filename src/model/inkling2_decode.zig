@@ -1145,13 +1145,13 @@ fn repackedToSingleBlob(allocator: std.mem.Allocator, rep: *const hi2.RepackedSl
 var warned_mega_ctas_clamp = std.atomic.Value(bool).init(false);
 
 pub fn resolveMegaCtasFrom(simd_count: u32, env_override: ?[]const u8) u32 {
-    const cu_count: u32 = if (simd_count >= 16) simd_count / 2 else abi.HIX2_MEGA_CTAS;
+    const cu_count: u32 = if (simd_count > 0) @max(@as(u32, 1), simd_count / 2) else abi.HIX2_MEGA_CTAS;
     const max_ctas: u32 = @min(cu_count, abi.HIX2_MEGA_MAX_CTAS);
     if (env_override) |raw| {
         const trimmed = std.mem.trim(u8, raw, " \t\r\n");
         if (trimmed.len > 0) {
             if (std.fmt.parseInt(u32, trimmed, 10)) |v| {
-                if (v > 0) return std.math.clamp(v, @as(u32, 8), max_ctas);
+                if (v > 0) return std.math.clamp(v, @as(u32, 1), max_ctas);
             } else |_| {}
         }
     }
@@ -1167,7 +1167,7 @@ pub fn resolveMegaCtas(simd_count: u32) u32 {
         if (trimmed.len > 0) {
             if (std.fmt.parseInt(u32, trimmed, 10)) |v| {
                 if (v > 0 and v != resolved and !warned_mega_ctas_clamp.swap(true, .acq_rel)) {
-                    const cu_count: u32 = if (simd_count >= 16) simd_count / 2 else abi.HIX2_MEGA_CTAS;
+                    const cu_count: u32 = if (simd_count > 0) @max(@as(u32, 1), simd_count / 2) else abi.HIX2_MEGA_CTAS;
                     std.debug.print("[hix2-mega] HIX2_MEGA_CTAS={d} clamped to {d} (gpu CUs={d}, max={d})\n", .{
                         v, resolved, cu_count, abi.HIX2_MEGA_MAX_CTAS,
                     });
@@ -4434,6 +4434,9 @@ pub fn runContractSuite(
 }
 
 test "resolveMegaCtasFrom auto-detects CU count and clamps optional override" {
+    try std.testing.expectEqual(@as(u32, 1), resolveMegaCtasFrom(2, null));
+    try std.testing.expectEqual(@as(u32, 2), resolveMegaCtasFrom(4, null));
+    try std.testing.expectEqual(@as(u32, 6), resolveMegaCtasFrom(12, null));
     try std.testing.expectEqual(@as(u32, 60), resolveMegaCtasFrom(120, null));
     try std.testing.expectEqual(@as(u32, 72), resolveMegaCtasFrom(144, null));
     try std.testing.expectEqual(@as(u32, 80), resolveMegaCtasFrom(160, null));
@@ -4443,7 +4446,9 @@ test "resolveMegaCtasFrom auto-detects CU count and clamps optional override" {
     try std.testing.expectEqual(@as(u32, 60), resolveMegaCtasFrom(192, "60"));
     try std.testing.expectEqual(@as(u32, 72), resolveMegaCtasFrom(192, " 72 "));
     try std.testing.expectEqual(@as(u32, 96), resolveMegaCtasFrom(192, "128"));
-    try std.testing.expectEqual(@as(u32, 8), resolveMegaCtasFrom(192, "4"));
+    try std.testing.expectEqual(@as(u32, 4), resolveMegaCtasFrom(192, "4"));
+    try std.testing.expectEqual(@as(u32, 2), resolveMegaCtasFrom(4, "8"));
+    try std.testing.expectEqual(@as(u32, 1), resolveMegaCtasFrom(2, "8"));
     try std.testing.expectEqual(@as(u32, 96), resolveMegaCtasFrom(192, ""));
     try std.testing.expectEqual(@as(u32, 96), resolveMegaCtasFrom(192, "0"));
     try std.testing.expectEqual(@as(u32, 96), resolveMegaCtasFrom(192, "abc"));

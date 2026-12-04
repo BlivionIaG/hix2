@@ -5,7 +5,7 @@
 
 #if defined(__HIPCC__) && ( \
     defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
-    defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__))
+    defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__))
 #define HIX2_RDNA2 1
 #define HIX2_RDNA 1
 #elif defined(__HIPCC__) && ( \

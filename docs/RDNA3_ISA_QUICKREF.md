@@ -270,7 +270,7 @@ Generated directly from AMD's official `specs/amdgpu_isa_rdna3.xml` (`Architectu
 | `NEG_HI` | 8 | 3 | If NEG_HI[N] set, take the floating-point negation of the N'th input HIGH OPERATION. See OPF_NONEG for a list of instructions that do not support negation. |
 | `OP` | 16 | 7 | Opcode. |
 | `OP_SEL` | 11 | 3 | OP_SEL[N] determines if lower [15:0] or upper [31:16] bits are selected for the N'th source for the LOW OPERATION. 0 selects the lower order bits and 1 selects the higher order bits. |
-| `OP_SEL_HI` | 59 | 2 | OP_SEL_HI[N] determines if lower [15:0] or upper [31:16] bits are selected for the N'th source for the HIGH OPERATION. 0 selects the lower order bits and 1 selects the higher order bits. |
+| `OP_SEL_HI` | 59, 14 | 2, 1 | OP_SEL_HI[N] determines if lower [15:0] or upper [31:16] bits are selected for the N'th source for the HIGH OPERATION. 0 selects the lower order bits and 1 selects the higher order bits. |
 | `SRC0` | 32 | 9 | First source operand for instruction. |
 | `SRC1` | 41 | 9 | Second source operand for instruction. |
 | `SRC2` | 50 | 9 | Third source operand for instruction. |
@@ -344,7 +344,7 @@ Generated directly from AMD's official `specs/amdgpu_isa_rdna3.xml` (`Architectu
 
 | Area | RDNA 2 (`gfx103x`) | RDNA 3 (`gfx110x`) | Impact in `hix2` |
 | --- | --- | --- | --- |
-| VGPR file & granularity | 256 VGPRs/SIMD, alloc gran 4 (`<= 128` for 2 waves/SIMD) | 384 VGPRs/SIMD, alloc gran 8 (`<= 128` for 3w, `<= 192` for 2w/SIMD) | Updated occupancy calc in `kernels/check_isa.py`; adjusted 2 Wave32 audit caps in `build.zig` (`hix2_hi2_gemv_f16`: 96, `hix2_dspark_mix_rms`: 72) |
+| VGPR file & granularity | 1024 VGPRs/SIMD, Wave32 alloc gran 16 (`<= 128` for 8w, `<= 256` for 4w/simd) | `gfx1100`/`1101`: 1536 VGPRs/SIMD, Wave32 alloc gran 24 (`<= 192` for 8w, `<= 216` for 7w, `<= 240` for 6w/simd); `gfx1102`/`1103`: 1024 VGPRs/SIMD, gran 16 | Exact pool/granularity occupancy & `.kd` hardware VGPR check in `kernels/check_isa.py`; adjusted RDNA3 caps in `build.zig` (`hix2_prefill_attn_*`: 216, `hix2_hi2_gemv_f16`: 96, `hix2_dspark_mix_rms`: 72) |
 | INT8 4-way dot product | `V_DOT4_I32_I8` (`__builtin_amdgcn_sdot4`) | `V_DOT4_I32_IU8` (`__builtin_amdgcn_sudot4`) | Unified via `sdot4_i8()` in `kernels/hip/hix2_rdna.h` |
 | Transcendental (`v_exp_f32`) hazard | No `VA_VDST` hazard | `VALUTransUseHazard`: inline-asm TRANS opaque to LLVM scheduler | Emit `s_waitcnt_depctr depctr_va_vdst(0)` inside `hw_exp2_f32()` in `kernels/hip/hix2_rdna.h` |
 | Global/LDS memory mnemonics | `global_{load,store}_dword*`, `ds_{read,write}_b128` | Renamed `global_{load,store}_b*`, `ds_{load,store}_b128` | Inline asm in `mega_grid_sync` (`decode_megakernel.hip`) & `doorbell_ping.hip` guarded by `HIX2_RDNA3` |

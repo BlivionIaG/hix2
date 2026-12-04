@@ -20,10 +20,11 @@ static constexpr int kTileBC = 64;
 static constexpr int kTileThreads = 128;
 
 #if defined(HIX2_RDNA3)
-// RDNA 3 (384 VGPRs/SIMD, 8-VGPR gran): <= 192 VGPRs unlocks 2 waves/SIMD (2 CTAs/WGP).
-#define HIX2_PREFILL_ATTN_BOUNDS __attribute__((amdgpu_flat_work_group_size(kTileThreads, kTileThreads), amdgpu_waves_per_eu(2, 2)))
+// RDNA 3 (gfx1100/1101: 1536 VGPRs/SIMD gran 24; gfx1102/1103: 1024 gran 16).
+// Avoid amdgpu_waves_per_eu(2, 2): setting max=2 inflates .amdhsa_next_free_vgpr to 241.
+#define HIX2_PREFILL_ATTN_BOUNDS __launch_bounds__(kTileThreads, 1)
 #else
-// RDNA 2 (256 VGPRs/SIMD, 4-VGPR gran): 1 wave/SIMD uses up to 256 VGPRs for in-wave prefetching.
+// RDNA 2 (1024 VGPRs/SIMD, Wave32 gran 16): 1 wave/SIMD uses up to 256 VGPRs for in-wave prefetching.
 #define HIX2_PREFILL_ATTN_BOUNDS __launch_bounds__(kTileThreads, 1)
 #endif
 

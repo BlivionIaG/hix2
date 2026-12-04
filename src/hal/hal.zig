@@ -199,6 +199,10 @@ test "parseGfxTarget" {
     try std.testing.expectEqual(@as(u32, 100300), parseGfxTarget("gfx1030"));
     try std.testing.expectEqual(@as(u32, 100301), parseGfxTarget("gfx1031"));
     try std.testing.expectEqual(@as(u32, 100302), parseGfxTarget("gfx1032"));
+    try std.testing.expectEqual(@as(u32, 100303), parseGfxTarget("gfx1033"));
+    try std.testing.expectEqual(@as(u32, 100304), parseGfxTarget("gfx1034"));
+    try std.testing.expectEqual(@as(u32, 100305), parseGfxTarget("gfx1035"));
+    try std.testing.expectEqual(@as(u32, 100306), parseGfxTarget("gfx1036"));
     try std.testing.expectEqual(@as(u32, 110000), parseGfxTarget("gfx1100"));
     try std.testing.expectEqual(@as(u32, 110001), parseGfxTarget("gfx1101"));
     try std.testing.expectEqual(@as(u32, 110002), parseGfxTarget("gfx1102"));

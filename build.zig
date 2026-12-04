@@ -9,7 +9,7 @@ const KernelAuditSpec = struct {
 
 fn isSupportedRdnaArch(arch: []const u8) bool {
     const supported = [_][]const u8{
-        "gfx1030", "gfx1031", "gfx1032", "gfx1034", "gfx1035", "gfx1036",
+        "gfx1030", "gfx1031", "gfx1032", "gfx1033", "gfx1034", "gfx1035", "gfx1036",
         "gfx1100", "gfx1101", "gfx1102", "gfx1103",
     };
     for (supported) |s| {
@@ -219,10 +219,10 @@ pub fn build(b: *std.Build) void {
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/inkling2_prefill_attn.hip", "inkling2_prefill_attn", isa_audit_step, &.{
         .{ .name = "hix2_prefill_kv_prep_paged", .max_vgprs = "64" },
         .{ .name = "hix2_prefill_kv_state_commit", .max_vgprs = "32" },
-        .{ .name = "hix2_prefill_attn_tiled_fp16", .max_vgprs = if (is_rdna3) "192" else "256", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_"} },
-        .{ .name = "hix2_prefill_attn_tiled_i8", .max_vgprs = if (is_rdna3) "192" else "256", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_"} },
-        .{ .name = "hix2_prefill_attn_l3_split_fp16", .max_vgprs = if (is_rdna3) "192" else "256", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_"} },
-        .{ .name = "hix2_prefill_attn_l3_split_i8", .max_vgprs = if (is_rdna3) "192" else "256", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_prefill_attn_tiled_fp16", .max_vgprs = if (is_rdna3) "216" else "256", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_prefill_attn_tiled_i8", .max_vgprs = if (is_rdna3) "216" else "256", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_prefill_attn_l3_split_fp16", .max_vgprs = if (is_rdna3) "216" else "256", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_prefill_attn_l3_split_i8", .max_vgprs = if (is_rdna3) "216" else "256", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_prefill_attn_l3_combine", .max_vgprs = "48", .require_insns = &.{"global_load_dwordx4|global_load_b128"}, .forbid_insns = &.{"flat_load_"} },
     });
 

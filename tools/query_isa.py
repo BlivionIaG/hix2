@@ -116,8 +116,13 @@ def enc_fields(enc: ET.Element) -> list[tuple[str, str, str, str]]:
     out = []
     for f in enc.findall(".//Field"):
         fname = f.findtext("FieldName") or ""
-        off = f.findtext("BitLayout/Range/BitOffset") or "?"
-        cnt = f.findtext("BitLayout/Range/BitCount") or "?"
+        ranges = f.findall("BitLayout/Range")
+        if ranges:
+            off = ", ".join((r.findtext("BitOffset") or "?") for r in ranges)
+            cnt = ", ".join((r.findtext("BitCount") or "?") for r in ranges)
+        else:
+            off = "?"
+            cnt = "?"
         desc = " ".join((f.findtext("Description") or "").split())
         out.append((fname, off, cnt, desc))
     return out
@@ -256,7 +261,7 @@ def cmd_emit_quickref(root: ET.Element, isa: ET.Element, arch: str, out_path: Pa
             "",
             "| Area | RDNA 2 (`gfx103x`) | RDNA 3 (`gfx110x`) | Impact in `hix2` |",
             "| --- | --- | --- | --- |",
-            "| VGPR file & granularity | 256 VGPRs/SIMD, alloc gran 4 (`<= 128` for 2 waves/SIMD) | 384 VGPRs/SIMD, alloc gran 8 (`<= 128` for 3w, `<= 192` for 2w/SIMD) | Updated occupancy calc in `kernels/check_isa.py`; adjusted 2 Wave32 audit caps in `build.zig` (`hix2_hi2_gemv_f16`: 96, `hix2_dspark_mix_rms`: 72) |",
+            "| VGPR file & granularity | 1024 VGPRs/SIMD, Wave32 alloc gran 16 (`<= 128` for 8w, `<= 256` for 4w/simd) | `gfx1100`/`1101`: 1536 VGPRs/SIMD, Wave32 alloc gran 24 (`<= 192` for 8w, `<= 216` for 7w, `<= 240` for 6w/simd); `gfx1102`/`1103`: 1024 VGPRs/SIMD, gran 16 | Exact pool/granularity occupancy & `.kd` hardware VGPR check in `kernels/check_isa.py`; adjusted RDNA3 caps in `build.zig` (`hix2_prefill_attn_*`: 216, `hix2_hi2_gemv_f16`: 96, `hix2_dspark_mix_rms`: 72) |",
             "| INT8 4-way dot product | `V_DOT4_I32_I8` (`__builtin_amdgcn_sdot4`) | `V_DOT4_I32_IU8` (`__builtin_amdgcn_sudot4`) | Unified via `sdot4_i8()` in `kernels/hip/hix2_rdna.h` |",
             "| Transcendental (`v_exp_f32`) hazard | No `VA_VDST` hazard | `VALUTransUseHazard`: inline-asm TRANS opaque to LLVM scheduler | Emit `s_waitcnt_depctr depctr_va_vdst(0)` inside `hw_exp2_f32()` in `kernels/hip/hix2_rdna.h` |",
             "| Global/LDS memory mnemonics | `global_{load,store}_dword*`, `ds_{read,write}_b128` | Renamed `global_{load,store}_b*`, `ds_{load,store}_b128` | Inline asm in `mega_grid_sync` (`decode_megakernel.hip`) & `doorbell_ping.hip` guarded by `HIX2_RDNA3` |",
