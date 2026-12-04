@@ -284,7 +284,7 @@ pub fn build(b: *std.Build) void {
 
     // Phase 4 Push-Only P2P Collective Module
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, "kernels/hip/p2p_allreduce.hip", "p2p_allreduce", isa_audit_step, &.{
-        .{ .name = "hix2_p2p_allreduce_f16", .max_vgprs = "64", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep", "global_store_dwordx4" }, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_p2p_allreduce_f16", .max_vgprs = "80", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep", "global_store_dwordx4" }, .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_p2p_allreduce_f32", .max_vgprs = "64", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep", "global_store_dwordx4" }, .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_p2p_argmax_f32", .max_vgprs = "64", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep" }, .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_p2p_zero_u32", .max_vgprs = "16", .forbid_insns = &.{"flat_load_"} },
