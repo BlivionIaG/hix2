@@ -19,6 +19,14 @@ static constexpr int kTileBR = 16;
 static constexpr int kTileBC = 64;
 static constexpr int kTileThreads = 128;
 
+#if defined(HIX2_RDNA3)
+// RDNA 3 (384 VGPRs/SIMD, 8-VGPR gran): <= 192 VGPRs unlocks 2 waves/SIMD (2 CTAs/WGP).
+#define HIX2_PREFILL_ATTN_BOUNDS __attribute__((amdgpu_flat_work_group_size(kTileThreads, kTileThreads), amdgpu_waves_per_eu(2, 2)))
+#else
+// RDNA 2 (256 VGPRs/SIMD, 4-VGPR gran): 1 wave/SIMD uses up to 256 VGPRs for in-wave prefetching.
+#define HIX2_PREFILL_ATTN_BOUNDS __launch_bounds__(kTileThreads, 1)
+#endif
+
 using v2h = __fp16 __attribute__((ext_vector_type(2)));
 using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
 using f32x4 = float __attribute__((ext_vector_type(4)));
@@ -505,7 +513,11 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
             k_head_base + static_cast<uint64_t>(readfirst_u32(blks[3])) * blk_stride,
         };
         if (n0 >= lo_all && (n0 + static_cast<uint32_t>(kTileBC)) <= hi_all) {
+#if defined(HIX2_RDNA3)
+            #pragma unroll 2
+#else
             #pragma unroll
+#endif
             for (int u = 0; u < NKR; ++u) {
                 G_CPTR(uint8_t) bp = reinterpret_cast<G_CPTR(uint8_t)>(bva[u >> 1]);
                 const uint32_t vd = ((u & 1) != 0) ? voff_hi : voff_lo;
@@ -513,7 +525,11 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
                 kreg[u] = load_kv_blk_16B<IsFp16>(bp, vd, vm);
             }
         } else {
+#if defined(HIX2_RDNA3)
+            #pragma unroll 2
+#else
             #pragma unroll
+#endif
             for (int u = 0; u < NKR; ++u) {
                 const uint32_t key = static_cast<uint32_t>(tid >> 4) + static_cast<uint32_t>(RGS * u);
                 const uint32_t n = n0 + key;
@@ -549,7 +565,11 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
             for (int u = 0; u < 4; ++u) sacc[ri][u] = 0.0f;
         }
 
+#if defined(HIX2_RDNA3)
+        #pragma nounroll
+#else
         #pragma unroll 2
+#endif
         for (int dch = 0; dch < 16; ++dch) {
             uint4 kc[4];
             #pragma unroll
@@ -571,6 +591,50 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
             }
         }
 
+#if defined(HIX2_RDNA3)
+        if (tile + 1u < t_hi) fetch_blks(tile + 1u);
+        __syncthreads();
+        {
+            const uint32_t* blks = s_blk[tile & 1u];
+            const uint64_t v_head_base = kv_pool_va + head_off_b + rec_bytes;
+            const uint64_t bva[4] = {
+                v_head_base + static_cast<uint64_t>(readfirst_u32(blks[0])) * blk_stride,
+                v_head_base + static_cast<uint64_t>(readfirst_u32(blks[1])) * blk_stride,
+                v_head_base + static_cast<uint64_t>(readfirst_u32(blks[2])) * blk_stride,
+                v_head_base + static_cast<uint64_t>(readfirst_u32(blks[3])) * blk_stride,
+            };
+            const bool full_tile = (n0 >= lo_all && (n0 + static_cast<uint32_t>(kTileBC)) <= hi_all);
+            #pragma unroll 2
+            for (int u = 0; u < NVR; ++u) {
+                const int mp = (tid >> 4) + RGS * u;
+                const uint32_t vd = ((u & 1) != 0) ? voff_hi : voff_lo;
+                const uint32_t vm = ((u & 1) != 0) ? voff_meta_hi : voff_meta_lo;
+                u32x4 va = u32x4{0u, 0u, 0u, 0u}, vb = u32x4{0u, 0u, 0u, 0u};
+                if (full_tile) {
+                    va = load_kv_blk_16B<IsFp16>(reinterpret_cast<G_CPTR(uint8_t)>(bva[u >> 1]), vd, vm);
+                    vb = load_kv_blk_16B<IsFp16>(reinterpret_cast<G_CPTR(uint8_t)>(bva[(u >> 1) + 2]), vd, vm);
+                } else {
+                    const uint32_t na = n0 + static_cast<uint32_t>(mp);
+                    const uint32_t nb = na + 32u;
+                    if (na >= lo_all && na < hi_all)
+                        va = load_kv_blk_16B<IsFp16>(reinterpret_cast<G_CPTR(uint8_t)>(bva[u >> 1]), vd, vm);
+                    if (nb >= lo_all && nb < hi_all)
+                        vb = load_kv_blk_16B<IsFp16>(reinterpret_cast<G_CPTR(uint8_t)>(bva[(u >> 1) + 2]), vd, vm);
+                }
+                uint4 lo4, hi4;
+                lo4.x = (va[0] & 0xFFFFu) | (vb[0] << 16);
+                lo4.y = (va[0] >> 16) | (vb[0] & 0xFFFF0000u);
+                lo4.z = (va[1] & 0xFFFFu) | (vb[1] << 16);
+                lo4.w = (va[1] >> 16) | (vb[1] & 0xFFFF0000u);
+                hi4.x = (va[2] & 0xFFFFu) | (vb[2] << 16);
+                hi4.y = (va[2] >> 16) | (vb[2] & 0xFFFF0000u);
+                hi4.z = (va[3] & 0xFFFFu) | (vb[3] << 16);
+                hi4.w = (va[3] >> 16) | (vb[3] & 0xFFFF0000u);
+                *reinterpret_cast<uint4*>(sV + mp * kHeadDim + cc * 4) = lo4;
+                *reinterpret_cast<uint4*>(sV + mp * kHeadDim + kHeadDim / 2 + cc * 4) = hi4;
+            }
+        }
+#else
         // Prefetch V[tile] using scalar block bases so DRAM latency overlaps rel_bias + softmax ALU.
         u32x4 vra[NVR], vrb[NVR];
         {
@@ -617,6 +681,7 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
 
         if (tile + 1u < t_hi) fetch_blks(tile + 1u);
 
+#endif
         if (p_first >= (n0 + static_cast<uint32_t>(kTileBC) - 1u + args.rel_extent)) {
             #pragma unroll
             for (int ri = 0; ri < RPT; ++ri) {
@@ -724,6 +789,7 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
             }
         }
 
+#if !defined(HIX2_RDNA3)
         __syncthreads();
 
         #pragma unroll
@@ -742,6 +808,7 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
             *reinterpret_cast<uint4*>(sV + mp * kHeadDim + cc * 4) = lo4;
             *reinterpret_cast<uint4*>(sV + mp * kHeadDim + kHeadDim / 2 + cc * 4) = hi4;
         }
+#endif
         if (tile + 1u < t_hi) {
             load_k(tile + 1u);
         }
@@ -898,22 +965,22 @@ __device__ __forceinline__ Hix2PrefillAttnSplitArgs wrap_single_pass_args(const 
     return sa;
 }
 
-extern "C" __global__ __launch_bounds__(kTileThreads, 1)
+extern "C" __global__ HIX2_PREFILL_ATTN_BOUNDS
 void hix2_prefill_attn_tiled_fp16(Hix2PrefillAttnArgs args) {
     prefill_attn_tiled_impl<true, false>(wrap_single_pass_args(args));
 }
 
-extern "C" __global__ __launch_bounds__(kTileThreads, 1)
+extern "C" __global__ HIX2_PREFILL_ATTN_BOUNDS
 void hix2_prefill_attn_tiled_i8(Hix2PrefillAttnArgs args) {
     prefill_attn_tiled_impl<false, false>(wrap_single_pass_args(args));
 }
 
-extern "C" __global__ __launch_bounds__(kTileThreads, 1)
+extern "C" __global__ HIX2_PREFILL_ATTN_BOUNDS
 void hix2_prefill_attn_l3_split_fp16(Hix2PrefillAttnSplitArgs args) {
     prefill_attn_tiled_impl<true, true>(args);
 }
 
-extern "C" __global__ __launch_bounds__(kTileThreads, 1)
+extern "C" __global__ HIX2_PREFILL_ATTN_BOUNDS
 void hix2_prefill_attn_l3_split_i8(Hix2PrefillAttnSplitArgs args) {
     prefill_attn_tiled_impl<false, true>(args);
 }

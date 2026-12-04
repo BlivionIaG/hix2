@@ -409,11 +409,17 @@ pub const PrefillWorkspace = struct {
     }
 };
 
-fn computePrefillL3Splits(pos_start: u32, cur_m: u32, window: u32) struct { num_splits: u32, tiles_per_split: u32 } {
+fn computePrefillL3Splits(pos_start: u32, cur_m: u32, window: u32, nkv: u32, cu_count: u32) struct { num_splits: u32, tiles_per_split: u32 } {
     if (window > 0) return .{ .num_splits = 1, .tiles_per_split = 0 };
     const t1: u32 = (pos_start + cur_m + 63) / 64;
     if (t1 <= 32) return .{ .num_splits = 1, .tiles_per_split = 0 };
-    const num_splits: u32 = if (t1 <= 256) 4 else 8;
+    const l3_min: u32 = if (t1 <= 256) 4 else 8;
+    const q_tiles: u32 = (cur_m + 15) / 16;
+    const base_ctas: u32 = @max(@as(u32, 1), q_tiles * @max(@as(u32, 1), nkv));
+    const cu_target: u32 = if (cu_count > 0) cu_count else 72;
+    const cu_splits: u32 = (cu_target + base_ctas - 1) / base_ctas;
+    const max_useful: u32 = @max(@as(u32, 1), t1 / 8);
+    const num_splits: u32 = @min(abi.HIX2_PREFILL_MAX_SPLITS, @min(max_useful, @max(l3_min, cu_splits)));
     const tps: u32 = (t1 + num_splits - 1) / num_splits;
     return .{ .num_splits = num_splits, .tiles_per_split = tps };
 }
@@ -1392,7 +1398,7 @@ fn submitVisitPreD1(
 
     // Stage C2+C3: Tiled FlashAttention (Infinity Cache L3 Split-KV for long full-attention contexts)
     const q_tiles: u32 = (cur_m_u32 + 15) / 16;
-    const l3_cfg = computePrefillL3Splits(pos_u32, cur_m_u32, ve.window);
+    const l3_cfg = computePrefillL3Splits(pos_u32, cur_m_u32, ve.window, nkv, m.mega_ctas);
     if (l3_cfg.num_splits == 1) {
         const at_args = abi.Hix2PrefillAttnArgs{
             .q_raw_va = ws.q_raw_s.va,
@@ -3346,7 +3352,7 @@ pub fn runRaggedStep48VisitTp(
     const want_pref_taps = (out_pref_taps_bf16 != null) and pref_capture_last;
     for (0..PagerMod.NUM_VISITS) |v| {
         const ve = PagerMod.VISIT_TABLE[v];
-        const l3_cfg = computePrefillL3Splits(pref_pos_u32, P_u32, ve.window);
+        const l3_cfg = computePrefillL3Splits(pref_pos_u32, P_u32, ve.window, nkv, models[0].mega_ctas);
         const q_tiles: u32 = (P_u32 + 15) / 16;
 
         for (0..w) |r| {
@@ -5012,4 +5018,22 @@ pub fn benchFlashAttnL3Suite(
             }
         }
     }
+}
+
+
+test "computePrefillL3Splits CU scaling" {
+    try std.testing.expectEqual(@as(u32, 1), computePrefillL3Splits(65536, 256, 512, 8, 96).num_splits);
+    try std.testing.expectEqual(@as(u32, 1), computePrefillL3Splits(0, 1024, 0, 8, 96).num_splits);
+
+    try std.testing.expectEqual(@as(u32, 8), computePrefillL3Splits(16384, 256, 0, 8, 60).num_splits);
+    try std.testing.expectEqual(@as(u32, 8), computePrefillL3Splits(16384, 256, 0, 8, 72).num_splits);
+    try std.testing.expectEqual(@as(u32, 8), computePrefillL3Splits(16384, 256, 0, 8, 96).num_splits);
+
+    try std.testing.expectEqual(@as(u32, 8), computePrefillL3Splits(131072, 16, 0, 8, 60).num_splits);
+    try std.testing.expectEqual(@as(u32, 9), computePrefillL3Splits(131072, 16, 0, 8, 72).num_splits);
+    try std.testing.expectEqual(@as(u32, 12), computePrefillL3Splits(131072, 16, 0, 8, 96).num_splits);
+
+    try std.testing.expectEqual(@as(u32, 24), computePrefillL3Splits(131072, 16, 0, 4, 96).num_splits);
+    try std.testing.expectEqual(@as(u32, 8), computePrefillL3Splits(4096, 16, 0, 8, 96).num_splits);
+    try std.testing.expectEqual(abi.HIX2_PREFILL_MAX_SPLITS, computePrefillL3Splits(131072, 16, 0, 2, 96).num_splits);
 }
