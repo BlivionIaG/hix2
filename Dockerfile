@@ -48,7 +48,7 @@ FROM gcr.io/distroless/static-debian13:nonroot AS prebuilt
 WORKDIR /opt/hix2
 COPY --chmod=0755 zig-out/bin/hix2 /opt/hix2/bin/hix2
 COPY --chmod=0755 zig-out/hsaco/ /opt/hix2/hsaco/
-COPY --chmod=0644 zig-out/ebpf/kfd_watch.bpf.o /opt/hix2/ebpf/kfd_watch.bpf.o
+COPY --chmod=0755 zig-out/ebpf/ /opt/hix2/ebpf/
 
 LABEL org.opencontainers.image.title="hix2" \
       org.opencontainers.image.description="Zero-ROCm bare-metal KFD/AQL gfx1030 LLM inference engine" \
@@ -66,9 +66,7 @@ CMD ["--serve", "--host", "0.0.0.0", "--port", "8000"]
 FROM gcr.io/distroless/static-debian13:nonroot AS runtime
 
 WORKDIR /opt/hix2
-COPY --from=builder --chmod=0755 /opt/hix2/bin/hix2 /opt/hix2/bin/hix2
-COPY --from=builder --chmod=0755 /opt/hix2/hsaco/ /opt/hix2/hsaco/
-COPY --from=builder --chmod=0644 /opt/hix2/ebpf/kfd_watch.bpf.o /opt/hix2/ebpf/kfd_watch.bpf.o
+COPY --from=builder /opt/hix2/ /opt/hix2/
 
 LABEL org.opencontainers.image.title="hix2" \
       org.opencontainers.image.description="Zero-ROCm bare-metal KFD/AQL gfx1030 LLM inference engine" \
