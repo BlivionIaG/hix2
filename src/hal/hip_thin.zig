@@ -43,6 +43,8 @@ const FnHipEventDestroy = *const fn (event: HipEvent) callconv(.c) hipError_t;
 const FnHipEventRecord = *const fn (event: HipEvent, stream: HipStream) callconv(.c) hipError_t;
 const FnHipEventSynchronize = *const fn (event: HipEvent) callconv(.c) hipError_t;
 const FnHipDeviceEnablePeerAccess = *const fn (peerDevice: c_int, flags: c_uint) callconv(.c) hipError_t;
+const FnHipDeviceGetAttribute = *const fn (pi: *c_int, attr: c_int, deviceId: c_int) callconv(.c) hipError_t;
+const hipDeviceAttributeMultiprocessorCount: c_int = 63;
 
 const hipMemcpyHostToDevice: c_int = 1;
 const hipMemcpyDeviceToHost: c_int = 2;
@@ -74,6 +76,7 @@ const HipApi = struct {
     hipEventRecord: FnHipEventRecord,
     hipEventSynchronize: FnHipEventSynchronize,
     hipDeviceEnablePeerAccess: FnHipDeviceEnablePeerAccess,
+    hipDeviceGetAttribute: ?FnHipDeviceGetAttribute,
 };
 
 fn loadSym(comptime T: type, lib: *std.DynLib, name: [:0]const u8) hal.Error!T {
@@ -84,6 +87,7 @@ pub const HipThin = struct {
     allocator: std.mem.Allocator,
     api: HipApi,
     devs: [8]c_int = @splat(0),
+    simd_counts: [8]u32 = @splat(144),
     num_devs: u32 = 0,
     modules: std.ArrayList(HipModule) = .empty,
     functions: std.ArrayList(HipFunction) = .empty,
@@ -120,6 +124,7 @@ pub const HipThin = struct {
             .hipEventRecord = try loadSym(FnHipEventRecord, &lib, "hipEventRecord"),
             .hipEventSynchronize = try loadSym(FnHipEventSynchronize, &lib, "hipEventSynchronize"),
             .hipDeviceEnablePeerAccess = try loadSym(FnHipDeviceEnablePeerAccess, &lib, "hipDeviceEnablePeerAccess"),
+            .hipDeviceGetAttribute = lib.lookup(FnHipDeviceGetAttribute, "hipDeviceGetAttribute"),
         };
 
         const self = allocator.create(HipThin) catch return error.OutOfMemory;
@@ -152,7 +157,14 @@ pub const HipThin = struct {
         .copyD2H = copyD2H,
         .allocSignal = allocSignal,
         .freeSignal = freeSignal,
+        .simdCount = simdCount,
     };
+
+    fn simdCount(ctx: *anyopaque, dev: u32) u32 {
+        const self = fromCtx(ctx);
+        if (dev >= self.num_devs) return 0;
+        return self.simd_counts[dev];
+    }
 
     fn fromCtx(ctx: *anyopaque) *HipThin {
         return @ptrCast(@alignCast(ctx));
@@ -173,11 +185,19 @@ pub const HipThin = struct {
         for (gpu_indices, 0..) |idx, i| {
             if (idx >= @as(u32, @intCast(count))) return error.InvalidGpu;
             self.devs[i] = @intCast(idx);
+            var cu_count: c_int = 0;
+            const simd: u32 = if (self.api.hipDeviceGetAttribute) |getAttr| blk_cu: {
+                if (getAttr(&cu_count, hipDeviceAttributeMultiprocessorCount, @intCast(idx)) == hipSuccess and cu_count > 0) {
+                    break :blk_cu @intCast(cu_count * 2);
+                }
+                break :blk_cu 144;
+            } else 144;
+            self.simd_counts[i] = simd;
             info.gpus[i] = .{
                 .dev_idx = @intCast(i),
                 .gpu_id = idx,
                 .drm_render_minor = 0,
-                .simd_count = 144,
+                .simd_count = simd,
                 .gfx_target = hal.parseGfxTarget(build_options.gpu_arch),
                 .location_id = 0,
             };

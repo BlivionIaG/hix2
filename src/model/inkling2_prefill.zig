@@ -4150,7 +4150,7 @@ fn testPrefillParityAndHandoff(
     const launch_args = abi.Hix2MegaLaunchArgs{ .state_va = m.state_slice.va };
     @memset(m.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
     var active = true;
-    try m.device.submitKernel(q, k.decode_megakernel, .{ abi.HIX2_MEGA_CTAS, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+    try m.device.submitKernel(q, k.decode_megakernel, .{ m.mega_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
     defer if (active) decode.shutdownAndWaitMegakernel(m.device, q, sig, pkt, 1);
 
     pkt.seq_pos = 64;

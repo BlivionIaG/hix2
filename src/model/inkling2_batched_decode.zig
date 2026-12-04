@@ -1604,7 +1604,7 @@ fn testBatchedSoloVsConcurrentParity(
         @memset(m.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
         var next_seq: u64 = 1;
         var active = true;
-        try m.device.submitKernel(q, k.decode_megakernel, .{ abi.HIX2_MEGA_CTAS, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+        try m.device.submitKernel(q, k.decode_megakernel, .{ m.mega_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
         defer if (active) decode.shutdownAndWaitMegakernel(m.device, q, sig, pkt, next_seq);
 
         var m_tok: u32 = tok0[0];
@@ -1683,7 +1683,7 @@ fn benchConcurrencyScaling(
             @memset(m.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
             var next_seq: u64 = 1;
             var active = true;
-            try m.device.submitKernel(q, k.decode_megakernel, .{ abi.HIX2_MEGA_CTAS, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+            try m.device.submitKernel(q, k.decode_megakernel, .{ m.mega_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
             defer if (active) decode.shutdownAndWaitMegakernel(m.device, q, sig, pkt, next_seq);
 
             var mega_ns: [n_iters]i64 = undefined;

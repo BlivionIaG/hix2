@@ -1656,7 +1656,7 @@ pub fn main(init: std.process.Init) !void {
                         const active_prefill_act: []const u8 = if (eng.m.moe_prefill_fp16) "fp16" else "int8";
                         const vcn_active = if (eng.vcn_ctx) |vc| vc.probe.vcn_jpeg_rings != 0 else false;
                         try out.print(
-                            "[hix2-serve] model={s} tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} moe_prefill_act={s} max_seqs={d} chunk={d} megakernel={} speculator={s} draft_vocab={d} vcn={} max_conns={d} max_body_mb={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
+                            "[hix2-serve] model={s} tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} moe_prefill_act={s} max_seqs={d} chunk={d} megakernel={} mega_ctas={d} speculator={s} draft_vocab={d} vcn={} max_conns={d} max_body_mb={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
                             .{
                                 served_model_name,
                                 tp_world,
@@ -1668,6 +1668,7 @@ pub fn main(init: std.process.Init) !void {
                                 max_active_seqs,
                                 serve_chunk,
                                 enable_megakernel,
+                                eng.m.mega_ctas,
                                 active_spec,
                                 active_draft_vocab,
                                 vcn_active,

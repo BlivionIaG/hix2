@@ -488,7 +488,14 @@ pub const KfdAql = struct {
         .copyD2H = copyD2H,
         .allocSignal = allocSignal,
         .freeSignal = freeSignal,
+        .simdCount = simdCount,
     };
+
+    fn simdCount(ctx: *anyopaque, dev: u32) u32 {
+        const self = fromCtx(ctx);
+        if (dev >= self.num_devs) return 0;
+        return self.devs[dev].topo.simd_count;
+    }
 
     fn fromCtx(ctx: *anyopaque) *KfdAql {
         return @ptrCast(@alignCast(ctx));

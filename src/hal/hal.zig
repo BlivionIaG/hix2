@@ -113,6 +113,7 @@ pub const DeviceHAL = struct {
         copyD2H: *const fn (ctx: *anyopaque, dst: []u8, buf: GpuBuf, offset: usize) Error!void,
         allocSignal: *const fn (ctx: *anyopaque, dev: u32) Error!Signal,
         freeSignal: *const fn (ctx: *anyopaque, dev: u32, sig: Signal) void,
+        simdCount: *const fn (ctx: *anyopaque, dev: u32) u32,
     };
 
     pub fn initDevices(self: DeviceHAL, gpu_indices: []const u32) Error!TopologyInfo {
@@ -174,6 +175,9 @@ pub const DeviceHAL = struct {
     }
     pub fn freeSignal(self: DeviceHAL, dev: u32, sig: Signal) void {
         self.vtable.freeSignal(self.ctx, dev, sig);
+    }
+    pub fn simdCount(self: DeviceHAL, dev: u32) u32 {
+        return self.vtable.simdCount(self.ctx, dev);
     }
 };
 

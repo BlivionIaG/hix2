@@ -1142,6 +1142,42 @@ fn repackedToSingleBlob(allocator: std.mem.Allocator, rep: *const hi2.RepackedSl
     return blob;
 }
 
+var warned_mega_ctas_clamp = std.atomic.Value(bool).init(false);
+
+pub fn resolveMegaCtasFrom(simd_count: u32, env_override: ?[]const u8) u32 {
+    const cu_count: u32 = if (simd_count >= 16) simd_count / 2 else abi.HIX2_MEGA_CTAS;
+    const max_ctas: u32 = @min(cu_count, abi.HIX2_MEGA_MAX_CTAS);
+    if (env_override) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) {
+            if (std.fmt.parseInt(u32, trimmed, 10)) |v| {
+                if (v > 0) return std.math.clamp(v, @as(u32, 8), max_ctas);
+            } else |_| {}
+        }
+    }
+    return max_ctas;
+}
+
+pub fn resolveMegaCtas(simd_count: u32) u32 {
+    const env_z = std.c.getenv("HIX2_MEGA_CTAS");
+    const raw: ?[]const u8 = if (env_z) |ep| std.mem.sliceTo(ep, 0) else null;
+    const resolved = resolveMegaCtasFrom(simd_count, raw);
+    if (raw) |r| {
+        const trimmed = std.mem.trim(u8, r, " \t\r\n");
+        if (trimmed.len > 0) {
+            if (std.fmt.parseInt(u32, trimmed, 10)) |v| {
+                if (v > 0 and v != resolved and !warned_mega_ctas_clamp.swap(true, .acq_rel)) {
+                    const cu_count: u32 = if (simd_count >= 16) simd_count / 2 else abi.HIX2_MEGA_CTAS;
+                    std.debug.print("[hix2-mega] HIX2_MEGA_CTAS={d} clamped to {d} (gpu CUs={d}, max={d})\n", .{
+                        v, resolved, cu_count, abi.HIX2_MEGA_MAX_CTAS,
+                    });
+                }
+            } else |_| {}
+        }
+    }
+    return resolved;
+}
+
 pub const MegaModel = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -1176,6 +1212,7 @@ pub const MegaModel = struct {
     padded_vocab_size: u32 = VOCAB_SIZE,
     expert_mod: u32 = EXPERT_MOD,
     dev_idx: u32 = 0,
+    mega_ctas: u32 = abi.HIX2_MEGA_CTAS,
     tp_world: u32 = 1,
     tp_rank: u32 = 0,
     num_heads: u32 = cfg.num_attention_heads,
@@ -1329,6 +1366,7 @@ pub const MegaModel = struct {
             .has_split_w13 = (tp_world > 1),
             .moe_prefill_fp16 = moe_prefill_fp16,
             .dev_idx = dev_idx,
+            .mega_ctas = resolveMegaCtas(device.simdCount(dev_idx)),
             .tp_world = tp_world,
             .tp_rank = tp_rank,
             .num_heads = nh,
@@ -1743,8 +1781,8 @@ pub const MegaModel = struct {
             .moe_acc_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
             .post_mlp_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
             .logits_va = (try self.arena.alloc(@as(usize, vocab_local) * @sizeOf(f32), 64)).va,
-            .argmax_val_va = (try self.arena.alloc(abi.HIX2_MEGA_CTAS * @sizeOf(f32), 64)).va,
-            .argmax_idx_va = (try self.arena.alloc(abi.HIX2_MEGA_CTAS * @sizeOf(u32), 64)).va,
+            .argmax_val_va = (try self.arena.alloc(self.mega_ctas * @sizeOf(f32), 64)).va,
+            .argmax_idx_va = (try self.arena.alloc(self.mega_ctas * @sizeOf(u32), 64)).va,
             .hidden_size = H,
             .intermediate_size = inter,
             .num_heads = nh,
@@ -1770,7 +1808,7 @@ pub const MegaModel = struct {
             .route_scale = cfg.route_scale,
             .gate_cap = cfg.mlp_gate_softcap,
             .up_cap = cfg.mlp_up_softcap,
-            .pad = 0,
+            .mega_ctas = self.mega_ctas,
             .p2p_state_va = p2p_state_va,
             .tp_rank = tp_rank,
             .tp_world = tp_world,
@@ -2120,6 +2158,7 @@ pub const MegaModel = struct {
             .padded_vocab_size = padded_vocab,
             .expert_mod = @intCast(n_exp),
             .dev_idx = dev_idx,
+            .mega_ctas = resolveMegaCtas(device.simdCount(dev_idx)),
             .tp_world = tp_world,
             .tp_rank = tp_rank,
             .num_heads = nh,
@@ -2486,8 +2525,8 @@ pub const MegaModel = struct {
             .moe_acc_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
             .post_mlp_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
             .logits_va = (try self.arena.alloc(@as(usize, vocab_local) * @sizeOf(f32), 64)).va,
-            .argmax_val_va = (try self.arena.alloc(abi.HIX2_MEGA_CTAS * @sizeOf(f32), 64)).va,
-            .argmax_idx_va = (try self.arena.alloc(abi.HIX2_MEGA_CTAS * @sizeOf(u32), 64)).va,
+            .argmax_val_va = (try self.arena.alloc(self.mega_ctas * @sizeOf(f32), 64)).va,
+            .argmax_idx_va = (try self.arena.alloc(self.mega_ctas * @sizeOf(u32), 64)).va,
             .hidden_size = H,
             .intermediate_size = @intCast(inter),
             .num_heads = nh,
@@ -2513,7 +2552,7 @@ pub const MegaModel = struct {
             .route_scale = cfg.route_scale,
             .gate_cap = cfg.mlp_gate_softcap,
             .up_cap = cfg.mlp_up_softcap,
-            .pad = 0,
+            .mega_ctas = self.mega_ctas,
             .p2p_state_va = p2p_state_va,
             .tp_rank = tp_rank,
             .tp_world = tp_world,
@@ -2557,7 +2596,7 @@ pub const MegaModel = struct {
         self.worker_sig = sig;
         self.worker_next_seq = 1;
         const launch_args = abi.Hix2MegaLaunchArgs{ .state_va = self.state_slice.va };
-        try self.device.submitKernel(q, mega_k, .{ abi.HIX2_MEGA_CTAS, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+        try self.device.submitKernel(q, mega_k, .{ self.mega_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
         self.worker_active = true;
     }
 
@@ -3256,7 +3295,7 @@ fn testMegakernel48VisitGreedy(
         @memset(m.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
         var next_seq: u64 = 1;
         var active = true;
-        try m.device.submitKernel(q, mega_k, .{ abi.HIX2_MEGA_CTAS, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+        try m.device.submitKernel(q, mega_k, .{ m.mega_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
         defer if (active) shutdownAndWaitMegakernel(m.device, q, sig, pkt, next_seq);
 
         var gpu_tok: u32 = INIT_TOKEN_ID;
@@ -3770,7 +3809,7 @@ fn benchItlSpeedupCtx2048(
         @memset(m.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
         var next_seq: u64 = 1;
         var active = true;
-        try m.device.submitKernel(q, k.decode_megakernel, .{ abi.HIX2_MEGA_CTAS, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+        try m.device.submitKernel(q, k.decode_megakernel, .{ m.mega_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
         defer if (active) shutdownAndWaitMegakernel(m.device, q, sig, pkt, next_seq);
 
         var mega_ns: [n_mega_iters]i64 = undefined;
@@ -4184,7 +4223,7 @@ fn runMegakernelStepsCapture(
     @memset(m.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
     var next_seq: u64 = 1;
     var active = true;
-    try m.device.submitKernel(q, mega_k, .{ abi.HIX2_MEGA_CTAS, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+    try m.device.submitKernel(q, mega_k, .{ m.mega_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
     defer if (active) shutdownAndWaitMegakernel(m.device, q, sig, pkt, next_seq);
 
     var tok: u32 = INIT_TOKEN_ID;
@@ -4350,7 +4389,7 @@ pub fn runContractSuite(
                 @memset(model.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
                 var next_seq: u64 = 1;
                 var active = true;
-                try model.device.submitKernel(q, k.decode_megakernel, .{ abi.HIX2_MEGA_CTAS, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+                try model.device.submitKernel(q, k.decode_megakernel, .{ model.mega_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
                 defer if (active) shutdownAndWaitMegakernel(model.device, q, sig, pkt, next_seq);
 
                 var mega_ns: [n_iters]i64 = undefined;
@@ -4392,6 +4431,22 @@ pub fn runContractSuite(
             }
         }
     }
+}
+
+test "resolveMegaCtasFrom auto-detects CU count and clamps optional override" {
+    try std.testing.expectEqual(@as(u32, 60), resolveMegaCtasFrom(120, null));
+    try std.testing.expectEqual(@as(u32, 72), resolveMegaCtasFrom(144, null));
+    try std.testing.expectEqual(@as(u32, 80), resolveMegaCtasFrom(160, null));
+    try std.testing.expectEqual(@as(u32, 84), resolveMegaCtasFrom(168, null));
+    try std.testing.expectEqual(@as(u32, 96), resolveMegaCtasFrom(192, null));
+    try std.testing.expectEqual(abi.HIX2_MEGA_CTAS, resolveMegaCtasFrom(0, null));
+    try std.testing.expectEqual(@as(u32, 60), resolveMegaCtasFrom(192, "60"));
+    try std.testing.expectEqual(@as(u32, 72), resolveMegaCtasFrom(192, " 72 "));
+    try std.testing.expectEqual(@as(u32, 96), resolveMegaCtasFrom(192, "128"));
+    try std.testing.expectEqual(@as(u32, 8), resolveMegaCtasFrom(192, "4"));
+    try std.testing.expectEqual(@as(u32, 96), resolveMegaCtasFrom(192, ""));
+    try std.testing.expectEqual(@as(u32, 96), resolveMegaCtasFrom(192, "0"));
+    try std.testing.expectEqual(@as(u32, 96), resolveMegaCtasFrom(192, "abc"));
 }
 
 test "computeSplitKv dynamically caps num_splits <= 65 from 1K through 1M" {
