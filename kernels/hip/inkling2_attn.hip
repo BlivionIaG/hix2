@@ -4,9 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#if defined(__HIPCC__) && defined(__gfx1030__)
-#define HIX2_RDNA2 1
-#endif
+#include "hix2_rdna.h"
 
 static constexpr int kWave = 32;
 static constexpr int kDenseThreads = 64;
@@ -52,7 +50,7 @@ void hix2_dense_gemv_f16(
     uint32_t n_rows,
     uint32_t k_cols,
     uint32_t use_slc) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t t = static_cast<uint32_t>(blockIdx.y);
     if (t >= m_tokens) {
         return;
@@ -112,7 +110,7 @@ void hix2_kv_prep_f16(
     float qk_clip,
     float rms_eps,
     uint32_t pad) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     (void)pad;
     __shared__ float lds_sq[4];
 
@@ -200,7 +198,7 @@ void hix2_rel_attn_decode_f16(
     float rel_clip,
     float log_alpha,
     float log_n_floor) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ uint32_t rel_lds[8];
 
     const uint32_t q_h = static_cast<uint32_t>(blockIdx.x);

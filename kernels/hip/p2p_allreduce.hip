@@ -4,25 +4,12 @@
 #include <math.h>
 #include <stdint.h>
 
-#if defined(__HIPCC__) && defined(__gfx1030__)
-#define HIX2_RDNA2 1
-#define G_PTR(T) T __attribute__((address_space(1))) *
-#define G_CPTR(T) const T __attribute__((address_space(1))) *
-#else
-#define G_PTR(T) T*
-#define G_CPTR(T) const T*
-#endif
+#include "hix2_rdna.h"
 
 static constexpr uint32_t kP2pThreads = 256u;
 
 __device__ __forceinline__ uint64_t p2p_ticks_ms() {
-#if defined(HIX2_RDNA2)
-    uint64_t clk;
-    asm volatile("s_memrealtime %0\n\ts_waitcnt lgkmcnt(0)" : "=s"(clk));
-    return clk;
-#else
-    return 0ull;
-#endif
+    return gpu_wall_clock64();
 }
 
 __device__ __forceinline__ uint16_t f2h_bits(float v) {
@@ -173,7 +160,7 @@ __device__ __forceinline__ bool p2p_exchange_barrier(
     __syncthreads();
 
     if (t == 0u) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
         asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
 #else
         __threadfence_system();

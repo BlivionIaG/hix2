@@ -3,9 +3,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
-#if defined(__HIPCC__) && defined(__gfx1030__)
-#define HIX2_RDNA2 1
-#endif
+#include "hix2_rdna.h"
 
 using v2h = __fp16 __attribute__((ext_vector_type(2)));
 using u32x2 = uint32_t __attribute__((ext_vector_type(2)));
@@ -20,7 +18,7 @@ __device__ __forceinline__ uint16_t f2h_bits(float v) {
 }
 
 __device__ __forceinline__ float dot2u(uint32_t a, uint32_t b, float acc) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_amdgcn_fdot2(as_v2h(a), as_v2h(b), acc, false);
 #else
     const __half2 ha = __builtin_bit_cast(__half2, a);
@@ -74,7 +72,7 @@ using D64x128  = GemmDesign<64, 128, 64, 8, 8, 2, 0, 0, true, 0>;
 
 template <class P>
 __device__ __forceinline__ void dense_gemm_impl(const Hix2DenseGemmArgs& p) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     constexpr int BM = P::BM;
     constexpr int BN = P::BN;
     constexpr int BK = P::BK;

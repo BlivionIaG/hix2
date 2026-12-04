@@ -113,6 +113,7 @@ pub const DeviceHAL = struct {
         copyD2H: *const fn (ctx: *anyopaque, dst: []u8, buf: GpuBuf, offset: usize) Error!void,
         allocSignal: *const fn (ctx: *anyopaque, dev: u32) Error!Signal,
         freeSignal: *const fn (ctx: *anyopaque, dev: u32, sig: Signal) void,
+        simdCount: *const fn (ctx: *anyopaque, dev: u32) u32,
     };
 
     pub fn initDevices(self: DeviceHAL, gpu_indices: []const u32) Error!TopologyInfo {
@@ -175,4 +176,36 @@ pub const DeviceHAL = struct {
     pub fn freeSignal(self: DeviceHAL, dev: u32, sig: Signal) void {
         self.vtable.freeSignal(self.ctx, dev, sig);
     }
+    pub fn simdCount(self: DeviceHAL, dev: u32) u32 {
+        return self.vtable.simdCount(self.ctx, dev);
+    }
 };
+
+/// Convert an AMDGCN architecture name (`gfx<major><minor_hex><step_hex>`,
+/// e.g. `"gfx1030"` -> `100300`, `"gfx1101"` -> `110001`) into the decimal
+/// `gfx_target_version` exposed by KFD sysfs topology. Falls back to `100300`
+/// on malformed input.
+pub fn parseGfxTarget(arch: []const u8) u32 {
+    if (!std.mem.startsWith(u8, arch, "gfx")) return 100300;
+    const rest = arch[3..];
+    if (rest.len < 3 or rest.len > 5) return 100300;
+    const step = std.fmt.parseInt(u32, rest[rest.len - 1 ..], 16) catch return 100300;
+    const minor = std.fmt.parseInt(u32, rest[rest.len - 2 .. rest.len - 1], 16) catch return 100300;
+    const major = std.fmt.parseInt(u32, rest[0 .. rest.len - 2], 10) catch return 100300;
+    return major * 10000 + minor * 100 + step;
+}
+
+test "parseGfxTarget" {
+    try std.testing.expectEqual(@as(u32, 100300), parseGfxTarget("gfx1030"));
+    try std.testing.expectEqual(@as(u32, 100301), parseGfxTarget("gfx1031"));
+    try std.testing.expectEqual(@as(u32, 100302), parseGfxTarget("gfx1032"));
+    try std.testing.expectEqual(@as(u32, 100303), parseGfxTarget("gfx1033"));
+    try std.testing.expectEqual(@as(u32, 100304), parseGfxTarget("gfx1034"));
+    try std.testing.expectEqual(@as(u32, 100305), parseGfxTarget("gfx1035"));
+    try std.testing.expectEqual(@as(u32, 100306), parseGfxTarget("gfx1036"));
+    try std.testing.expectEqual(@as(u32, 110000), parseGfxTarget("gfx1100"));
+    try std.testing.expectEqual(@as(u32, 110001), parseGfxTarget("gfx1101"));
+    try std.testing.expectEqual(@as(u32, 110002), parseGfxTarget("gfx1102"));
+    try std.testing.expectEqual(@as(u32, 110003), parseGfxTarget("gfx1103"));
+    try std.testing.expectEqual(@as(u32, 100300), parseGfxTarget("invalid"));
+}

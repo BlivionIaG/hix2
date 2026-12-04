@@ -222,6 +222,7 @@ struct Hix2MoeAccumArgs {
 #define HIX2_NUM_VISITS         48u
 #define HIX2_NUM_LAYERS         24u
 #define HIX2_MEGA_CTAS          72u
+#define HIX2_MEGA_MAX_CTAS      256u
 #define HIX2_STEP_CMD_NONE      0u
 #define HIX2_STEP_CMD_DECODE    1u
 #define HIX2_STEP_CMD_SHUTDOWN  2u
@@ -496,7 +497,7 @@ struct Hix2MegaState {
     float route_scale;
     float gate_cap;
     float up_cap;
-    uint32_t pad;
+    uint32_t mega_ctas;
     uint64_t p2p_state_va;
     uint32_t tp_rank;
     uint32_t tp_world;

@@ -3,9 +3,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
-#if defined(__HIPCC__) && defined(__gfx1030__)
-#define HIX2_RDNA2 1
-#endif
+#include "hix2_rdna.h"
 
 static constexpr int kDecodeThreads = 64;
 using v2h = __fp16 __attribute__((ext_vector_type(2)));
@@ -175,7 +173,7 @@ void hix2_hi2_gemv_f16(
     uint32_t c4,
     uint32_t c2,
     uint32_t k_pad) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ union {
         uint32_t i4[256];
         uint2 i2[256];

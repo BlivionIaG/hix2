@@ -1,0 +1,97 @@
+name: CI (VGPR Probes, Host Tests, Multi-Arch ISA Audit)
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ROCM_BUILDER_IMAGE: rocm/dev-ubuntu-24.04:7.2.4
+  ZIG_VERSION: "0.17.1"
+
+jobs:
+  vgpr-and-host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          docker system prune -af || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Pull ROCm builder image
+        run: docker pull "${{ env.ROCM_BUILDER_IMAGE }}"
+
+      - name: Verify VGPR/occupancy calculations across all RDNA 2 & RDNA 3 GPUs
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src "${{ env.ROCM_BUILDER_IMAGE }}" \
+            python3 kernels/test_check_isa.py --llvm-bin /opt/rocm/llvm/bin --rocm-path /opt/rocm
+
+      - name: Run Zig host unit tests
+        run: |
+          docker run --rm -e ZIG_VERSION="${{ env.ZIG_VERSION }}" -v "$PWD:/src" -w /src "${{ env.ROCM_BUILDER_IMAGE }}" bash -c '
+            set -e
+            curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+              | tar -xJ -C /usr/local
+            /usr/local/zig-x86_64-linux-${ZIG_VERSION}/zig build test --summary all
+          '
+
+  isa-audit-matrix:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu_arch:
+          - gfx1030
+          - gfx1033
+          - gfx1100
+          - gfx1102
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          docker system prune -af || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run offline ISA audit & static binary build (${{ matrix.gpu_arch }})
+        run: |
+          docker run --rm \
+            -e GPU_ARCH="${{ matrix.gpu_arch }}" \
+            -e ZIG_VERSION="${{ env.ZIG_VERSION }}" \
+            -v "$PWD:/src" -w /src \
+            "${{ env.ROCM_BUILDER_IMAGE }}" bash -c '
+              set -e
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update && apt-get install -y --no-install-recommends \
+                ca-certificates clang curl libbpf-dev linux-libc-dev python3 xz-utils
+              curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+                | tar -xJ -C /usr/local
+              ln -sf "/usr/local/zig-x86_64-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig
+              zig build isa-audit \
+                -Dgpu-arch="${GPU_ARCH}" \
+                -Drocm-path=/opt/rocm \
+                -Dllvm-bin=/opt/rocm/llvm/bin
+              if [ "${GPU_ARCH}" = "gfx1030" ] || [ "${GPU_ARCH}" = "gfx1100" ]; then
+                zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3 \
+                  -Dgpu-arch="${GPU_ARCH}" \
+                  -Drocm-path=/opt/rocm \
+                  -Dllvm-bin=/opt/rocm/llvm/bin \
+                  -Dbpf-clang=/usr/bin/clang
+                /opt/rocm/llvm/bin/llvm-readelf -h zig-out/bin/hix2 | grep -E "Class:|Machine:|Type:"
+                ! ldd zig-out/bin/hix2 2>&1 | grep -qE "amdhip|hsa-runtime|rocblas|rocm"
+              fi
+            '

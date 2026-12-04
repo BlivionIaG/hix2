@@ -1,5 +1,13 @@
 const std = @import("std");
 const linux = std.os.linux;
+const build_options = @import("build_options");
+const BLIT_COPY_HSACO: []const u8 = @embedFile("blit_copy_hsaco");
+const BLIT_STAGE_BYTES: usize = 16 * 1024 * 1024;
+const BlitCopyArgs = extern struct {
+    dst_va: u64,
+    src_va: u64,
+    nbytes: u64,
+};
 const hal = @import("hal.zig");
 const elf_hsaco = @import("elf_hsaco.zig");
 
@@ -20,6 +28,7 @@ const KFD_IOC_QUEUE_TYPE_COMPUTE_AQL: u32 = 0x2;
 const KFD_MAX_QUEUE_PERCENTAGE: u32 = 100;
 
 const KFD_IOC_ALLOC_MEM_FLAGS_VRAM: u32 = 1 << 0;
+const KFD_IOC_ALLOC_MEM_FLAGS_GTT: u32 = 1 << 1;
 const KFD_IOC_ALLOC_MEM_FLAGS_USERPTR: u32 = 1 << 2;
 const KFD_IOC_ALLOC_MEM_FLAGS_MMIO_REMAP: u32 = 1 << 4;
 const KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE: u32 = 1 << 31;
@@ -358,7 +367,7 @@ fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
     return buf[0..s.len :0];
 }
 
-fn discoverRdna2Gpus(out: *[16]TopoGpu) usize {
+fn discoverRdnaGpus(out: *[16]TopoGpu) usize {
     var count: usize = 0;
     var path_buf: [128]u8 = undefined;
     var text_buf: [4096]u8 = undefined;
@@ -373,8 +382,9 @@ fn discoverRdna2Gpus(out: *[16]TopoGpu) usize {
 
         const prop_path = bufPrintZ(&path_buf, "/sys/class/kfd/kfd/topology/nodes/{d}/properties", .{node}) catch continue;
         const props = readSmallSysfs(prop_path.ptr, &text_buf) orelse continue;
+        const expected_gfx: u32 = hal.parseGfxTarget(build_options.gpu_arch);
         const gfx = parsePropU32(props, "gfx_target_version") orelse continue;
-        if (gfx != 100300) continue; // Strict gfx1030 filter (never touch W7800/other arches)
+        if (gfx != expected_gfx) continue;
 
         const drm = parsePropU32(props, "drm_render_minor") orelse continue;
         const simd = parsePropU32(props, "simd_count") orelse 144;
@@ -413,6 +423,12 @@ const DeviceCtx = struct {
     trap_buf: ?hal.GpuBuf = null,
     sig_pool_buf: hal.GpuBuf,
     sig_next: usize = 0,
+    small_bar: bool = false,
+    blit_poisoned: bool = false,
+    blit_queue: ?hal.QueueHandle = null,
+    blit_sig: ?hal.Signal = null,
+    blit_stage: ?hal.GpuBuf = null,
+    blit_kernel: ?hal.KernelDesc = null,
 };
 
 const QueueCtx = struct {
@@ -473,7 +489,14 @@ pub const KfdAql = struct {
         .copyD2H = copyD2H,
         .allocSignal = allocSignal,
         .freeSignal = freeSignal,
+        .simdCount = simdCount,
     };
+
+    fn simdCount(ctx: *anyopaque, dev: u32) u32 {
+        const self = fromCtx(ctx);
+        if (dev >= self.num_devs) return 0;
+        return self.devs[dev].topo.simd_count;
+    }
 
     fn fromCtx(ctx: *anyopaque) *KfdAql {
         return @ptrCast(@alignCast(ctx));
@@ -484,7 +507,7 @@ pub const KfdAql = struct {
         if (gpu_indices.len == 0 or gpu_indices.len > 8) return error.InvalidGpu;
 
         var discovered: [16]TopoGpu = undefined;
-        const n_found = discoverRdna2Gpus(&discovered);
+        const n_found = discoverRdnaGpus(&discovered);
         if (n_found == 0) return error.InvalidGpu;
 
         const kfd_rc = linux.open("/dev/kfd", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
@@ -639,7 +662,7 @@ pub const KfdAql = struct {
 
             const trap_buf = try self.allocMemInternal(@intCast(i), 4096, .host_pinned);
             const trap_words: [*]u32 = @ptrCast(@alignCast(trap_buf.host_ptr.?));
-            trap_words[0] = 0xbf81_0000; // s_endpgm (RDNA2 2nd-level trap handler fallback)
+            trap_words[0] = if (topo.gfx_target >= 110000) 0xbfb0_0000 else 0xbf81_0000; // s_endpgm
             asm volatile ("mfence" ::: .{ .memory = true });
             self.devs[i].trap_buf = trap_buf;
             var th_args = KfdSetTrapHandlerArgs{
@@ -677,6 +700,7 @@ pub const KfdAql = struct {
         }
         self.modules.deinit(self.allocator);
         for (self.devs[0..self.num_devs]) |d| {
+            if (d.blit_stage) |bs| self.freeMemInternal(bs);
             self.freeMemInternal(d.sig_pool_buf);
             if (d.trap_buf) |tb| self.freeMemInternal(tb);
             if (d.hdp_buf) |hb| self.freeMemInternal(hb);
@@ -830,6 +854,115 @@ pub const KfdAql = struct {
         };
     }
 
+    fn freeKfdHandle(kfd_fd: linux.fd_t, handle: u64, gpu_id: u32, do_unmap: bool) void {
+        if (do_unmap) {
+            var dev_ids = [_]u32{gpu_id};
+            var unmap = KfdMapMemoryToGpuArgs{
+                .handle = handle,
+                .device_ids_array_ptr = @intFromPtr(&dev_ids),
+                .n_devices = 1,
+            };
+            _ = linux.ioctl(kfd_fd, IOC_UNMAP_MEMORY_FROM_GPU, @intFromPtr(&unmap));
+        }
+        var free_args = KfdFreeMemoryOfGpuArgs{ .handle = handle };
+        _ = linux.ioctl(kfd_fd, IOC_FREE_MEMORY_OF_GPU, @intFromPtr(&free_args));
+    }
+
+    fn allocKfdGpuBuf(
+        self: *KfdAql,
+        dev: u32,
+        va: u64,
+        aligned: usize,
+        flags_in: u32,
+        mmap_off_in: u64,
+        map_drm: bool,
+        zero_host: bool,
+        kind: hal.MemKind,
+        allow_small_bar_fallback: bool,
+    ) hal.Error!hal.GpuBuf {
+        const d = self.devs[dev];
+        var do_mmap = map_drm;
+        errdefer _ = linux.munmap(@ptrFromInt(va), aligned);
+
+        var args = KfdAllocMemoryOfGpuArgs{
+            .va_addr = va,
+            .size = aligned,
+            .mmap_offset = mmap_off_in,
+            .gpu_id = d.topo.gpu_id,
+            .flags = flags_in,
+        };
+        kfdIoctl(self.kfd_fd, IOC_ALLOC_MEMORY_OF_GPU, &args) catch |err| {
+            if (allow_small_bar_fallback and err == error.IoctlFailed) {
+                do_mmap = false;
+                args = KfdAllocMemoryOfGpuArgs{
+                    .va_addr = va,
+                    .size = aligned,
+                    .mmap_offset = mmap_off_in,
+                    .gpu_id = d.topo.gpu_id,
+                    .flags = flags_in & ~KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC,
+                };
+                try kfdIoctl(self.kfd_fd, IOC_ALLOC_MEMORY_OF_GPU, &args);
+                if (!self.devs[dev].small_bar) {
+                    self.devs[dev].small_bar = true;
+                    std.debug.print(
+                        "[hix2] WARN: GPU {d} (gpu_id={d}) has a small PCIe BAR (Resizable BAR disabled); falling back to GPU blit staging for H2D/D2H. Enable Above 4G Decoding + Resizable BAR in BIOS for direct BAR VRAM access and multi-GPU P2P.\n",
+                        .{ dev, d.topo.gpu_id },
+                    );
+                }
+            } else {
+                return err;
+            }
+        };
+        var mapped = false;
+        errdefer freeKfdHandle(self.kfd_fd, args.handle, d.topo.gpu_id, mapped);
+
+        var dev_ids = [_]u32{d.topo.gpu_id};
+        var map_args = KfdMapMemoryToGpuArgs{
+            .handle = args.handle,
+            .device_ids_array_ptr = @intFromPtr(&dev_ids),
+            .n_devices = 1,
+        };
+        try kfdIoctl(self.kfd_fd, IOC_MAP_MEMORY_TO_GPU, &map_args);
+        mapped = true;
+
+        var host_ptr: ?[*]u8 = if (mmap_off_in != 0) @ptrFromInt(va) else null;
+        if (do_mmap) {
+            const m_rc = linux.mmap(
+                @ptrFromInt(va),
+                aligned,
+                .{ .READ = true, .WRITE = true },
+                .{ .TYPE = .SHARED, .FIXED = true },
+                d.drm_fd,
+                @bitCast(args.mmap_offset),
+            );
+            if (linux.errno(m_rc) != .SUCCESS) return error.MmapFailed;
+            host_ptr = @ptrFromInt(m_rc);
+            if (zero_host) @memset(host_ptr.?[0..aligned], 0);
+        }
+
+        return .{
+            .va = va,
+            .size = aligned,
+            .handle = args.handle,
+            .host_ptr = host_ptr,
+            .kind = kind,
+            .dev_idx = dev,
+        };
+    }
+
+    fn allocGttBuf(self: *KfdAql, dev: u32, bytes: usize) hal.Error!hal.GpuBuf {
+        if (dev >= self.num_devs) return error.InvalidGpu;
+        const aligned = (@max(bytes, 4096) + 0xfff) & ~@as(usize, 0xfff);
+        const va = try reserveAlignedVa2M(self.devs[dev].ap, aligned);
+        const flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT |
+            KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
+            KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE |
+            KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE |
+            KFD_IOC_ALLOC_MEM_FLAGS_COHERENT |
+            KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED;
+        return self.allocKfdGpuBuf(dev, va, aligned, flags, 0, true, true, .host_pinned, false);
+    }
+
     fn allocMemInternal(self: *KfdAql, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
         if (dev >= self.num_devs) return error.InvalidGpu;
         const d = self.devs[dev];
@@ -837,7 +970,6 @@ pub const KfdAql = struct {
 
         if (kind == .host_pinned) {
             const va = try reserveAlignedVa2M(d.ap, aligned);
-
             const p_rc = linux.mmap(
                 @ptrFromInt(va),
                 aligned,
@@ -852,42 +984,13 @@ pub const KfdAql = struct {
             }
             const host_ptr: [*]u8 = @ptrFromInt(p_rc);
             @memset(host_ptr[0..aligned], 0);
-
             const flags = KFD_IOC_ALLOC_MEM_FLAGS_USERPTR |
                 KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
                 KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE |
                 KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE |
                 KFD_IOC_ALLOC_MEM_FLAGS_COHERENT |
                 KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED;
-
-            var args = KfdAllocMemoryOfGpuArgs{
-                .va_addr = va,
-                .size = aligned,
-                .mmap_offset = va,
-                .gpu_id = d.topo.gpu_id,
-                .flags = flags,
-            };
-            kfdIoctl(self.kfd_fd, IOC_ALLOC_MEMORY_OF_GPU, &args) catch |err| {
-                _ = linux.munmap(@ptrFromInt(va), aligned);
-                return err;
-            };
-
-            var dev_ids = [_]u32{d.topo.gpu_id};
-            var map_args = KfdMapMemoryToGpuArgs{
-                .handle = args.handle,
-                .device_ids_array_ptr = @intFromPtr(&dev_ids),
-                .n_devices = 1,
-            };
-            try kfdIoctl(self.kfd_fd, IOC_MAP_MEMORY_TO_GPU, &map_args);
-
-            return .{
-                .va = va,
-                .size = aligned,
-                .handle = args.handle,
-                .host_ptr = host_ptr,
-                .kind = kind,
-                .dev_idx = dev,
-            };
+            return self.allocKfdGpuBuf(dev, va, aligned, flags, va, false, false, kind, false);
         }
 
         // VRAM allocation (device_cached, device_uncached, or host_vram_bar)
@@ -896,53 +999,14 @@ pub const KfdAql = struct {
             KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
             KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE |
             KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE;
+        var want_bar = false;
         if (kind == .device_uncached) {
             flags |= KFD_IOC_ALLOC_MEM_FLAGS_COHERENT | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED;
-        } else if (kind == .host_vram_bar) {
+        } else if (kind == .host_vram_bar and !d.small_bar) {
             flags |= KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC;
+            want_bar = true;
         }
-
-        var args = KfdAllocMemoryOfGpuArgs{
-            .va_addr = va,
-            .size = aligned,
-            .gpu_id = d.topo.gpu_id,
-            .flags = flags,
-        };
-        kfdIoctl(self.kfd_fd, IOC_ALLOC_MEMORY_OF_GPU, &args) catch |err| {
-            _ = linux.munmap(@ptrFromInt(va), aligned);
-            return err;
-        };
-
-        var dev_ids = [_]u32{d.topo.gpu_id};
-        var map_args = KfdMapMemoryToGpuArgs{
-            .handle = args.handle,
-            .device_ids_array_ptr = @intFromPtr(&dev_ids),
-            .n_devices = 1,
-        };
-        try kfdIoctl(self.kfd_fd, IOC_MAP_MEMORY_TO_GPU, &map_args);
-
-        var host_ptr: ?[*]u8 = null;
-        if (kind == .host_vram_bar) {
-            const m_rc = linux.mmap(
-                @ptrFromInt(va),
-                aligned,
-                .{ .READ = true, .WRITE = true },
-                .{ .TYPE = .SHARED, .FIXED = true },
-                d.drm_fd,
-                @bitCast(args.mmap_offset),
-            );
-            if (linux.errno(m_rc) != .SUCCESS) return error.MmapFailed;
-            host_ptr = @ptrFromInt(m_rc);
-        }
-
-        return .{
-            .va = va,
-            .size = aligned,
-            .handle = args.handle,
-            .host_ptr = host_ptr,
-            .kind = kind,
-            .dev_idx = dev,
-        };
+        return self.allocKfdGpuBuf(dev, va, aligned, flags, 0, want_bar, false, kind, want_bar);
     }
 
     fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
@@ -967,16 +1031,7 @@ pub const KfdAql = struct {
                 }
             }
         }
-        const gid = self.devs[buf.dev_idx].topo.gpu_id;
-        var dev_ids = [_]u32{gid};
-        var unmap = KfdMapMemoryToGpuArgs{
-            .handle = buf.handle,
-            .device_ids_array_ptr = @intFromPtr(&dev_ids),
-            .n_devices = 1,
-        };
-        _ = linux.ioctl(self.kfd_fd, IOC_UNMAP_MEMORY_FROM_GPU, @intFromPtr(&unmap));
-        var free_args = KfdFreeMemoryOfGpuArgs{ .handle = buf.handle };
-        _ = linux.ioctl(self.kfd_fd, IOC_FREE_MEMORY_OF_GPU, @intFromPtr(&free_args));
+        freeKfdHandle(self.kfd_fd, buf.handle, self.devs[buf.dev_idx].topo.gpu_id, true);
         _ = linux.munmap(@ptrFromInt(buf.va), buf.size);
     }
 
@@ -1004,32 +1059,51 @@ pub const KfdAql = struct {
         return buf.va;
     }
 
-    fn loadHsaco(ctx: *anyopaque, dev: u32, elf_bytes: []const u8) hal.Error!hal.ModuleHandle {
-        const self = fromCtx(ctx);
-        if (dev >= self.num_devs) return error.InvalidGpu;
-        var parsed = elf_hsaco.parseHsaco(self.allocator, elf_bytes) catch return error.InvalidElf;
-        errdefer parsed.deinit(self.allocator);
-
-        const vram_buf = try self.allocMemInternal(dev, @intCast(parsed.total_size), .host_vram_bar);
-        errdefer self.freeMemInternal(vram_buf);
-
-        const dst = vram_buf.host_ptr.?;
-        @memset(dst[0..vram_buf.size], 0);
+    fn copyElfSegments(dst: []u8, parsed: elf_hsaco.ParsedElf, elf_bytes: []const u8) void {
+        @memset(dst, 0);
         for (parsed.segments) |seg| {
             const dst_off: usize = @intCast(seg.vaddr - parsed.min_vaddr);
             @memcpy(dst[dst_off .. dst_off + seg.filesz], elf_bytes[seg.file_off .. seg.file_off + seg.filesz]);
         }
-        asm volatile ("sfence" ::: .{ .memory = true });
-        const flush_probe: *const volatile u8 = @ptrCast(dst);
-        _ = flush_probe.*;
+    }
+
+    fn loadModuleInternal(self: *KfdAql, dev: u32, elf_bytes: []const u8, host_code: bool) hal.Error!hal.ModuleHandle {
+        if (dev >= self.num_devs) return error.InvalidGpu;
+        var parsed = elf_hsaco.parseHsaco(self.allocator, elf_bytes) catch return error.InvalidElf;
+        errdefer parsed.deinit(self.allocator);
+
+        const code_buf = if (host_code)
+            if (self.devs[dev].topo.gfx_target >= 110000)
+                try self.allocGttBuf(dev, @intCast(parsed.total_size))
+            else
+                try self.allocMemInternal(dev, @intCast(parsed.total_size), .host_pinned)
+        else
+            try self.allocMemInternal(dev, @intCast(parsed.total_size), .host_vram_bar);
+        errdefer self.freeMemInternal(code_buf);
+
+        if (code_buf.host_ptr) |dst| {
+            copyElfSegments(dst[0..code_buf.size], parsed, elf_bytes);
+            asm volatile ("sfence" ::: .{ .memory = true });
+            const flush_probe: *const volatile u8 = @ptrCast(dst);
+            _ = flush_probe.*;
+        } else {
+            const flat = self.allocator.alloc(u8, @intCast(code_buf.size)) catch return error.OutOfMemory;
+            defer self.allocator.free(flat);
+            copyElfSegments(flat, parsed, elf_bytes);
+            try self.copyH2DInternal(code_buf, 0, flat);
+        }
 
         const mod_idx = self.modules.items.len;
         self.modules.append(self.allocator, .{
             .dev_idx = dev,
-            .vram_buf = vram_buf,
+            .vram_buf = code_buf,
             .parsed = parsed,
         }) catch return error.OutOfMemory;
         return .{ .dev_idx = dev, .idx = mod_idx };
+    }
+
+    fn loadHsaco(ctx: *anyopaque, dev: u32, elf_bytes: []const u8) hal.Error!hal.ModuleHandle {
+        return fromCtx(ctx).loadModuleInternal(dev, elf_bytes, false);
     }
 
     fn getKernel(ctx: *anyopaque, mod: hal.ModuleHandle, symbol: [:0]const u8) hal.Error!hal.KernelDesc {
@@ -1058,11 +1132,15 @@ pub const KfdAql = struct {
 
         const ring_buf = try self.allocMemInternal(dev, RING_BYTES, .host_pinned);
         errdefer self.freeMemInternal(ring_buf);
-        const ctrl_buf = try self.allocMemInternal(dev, 4096, .host_pinned);
+        const ctrl_buf = if (d.topo.gfx_target >= 110000)
+            try self.allocGttBuf(dev, 4096)
+        else
+            try self.allocMemInternal(dev, 4096, .host_pinned);
         errdefer self.freeMemInternal(ctrl_buf);
         const eop_buf = try self.allocMemInternal(dev, 4096, .device_cached);
         errdefer self.freeMemInternal(eop_buf);
-        const cwsr_alloc_sz: usize = 0x1801000;
+        const cwsr_needed = std.mem.alignForward(usize, @as(usize, d.topo.cwsr_size) + @as(usize, d.topo.ctl_stack_size) + 0x12000, 4096);
+        const cwsr_alloc_sz: usize = @max(@as(usize, 0x1801000), cwsr_needed);
         const cwsr_buf = try self.allocSvmCwsr(dev, cwsr_alloc_sz);
         errdefer _ = linux.munmap(@ptrFromInt(cwsr_buf.va), cwsr_buf.size);
         const kernarg_buf = try self.allocMemInternal(dev, KERNARG_RING_BYTES, .host_pinned);
@@ -1091,7 +1169,8 @@ pub const KfdAql = struct {
         writeU64(base, 0x38, 0); // write_dispatch_id
         writeU32(base, 0x40, @intCast(d.ap.lds_base >> 32));
         writeU32(base, 0x44, @intCast(d.ap.scratch_base >> 32));
-        writeU32(base, 0x48, 71); // max_cu_id (72 CUs)
+        const cu_count: u32 = @max(@as(u32, 1), d.topo.simd_count / 2);
+        writeU32(base, 0x48, cu_count - 1); // max_cu_id
         writeU32(base, 0x4c, 31); // max_wave_id
         writeU64(base, 0x80, 0); // read_dispatch_id
         writeU32(base, 0x88, 0x80); // read_dispatch_id_field_base_byte_offset
@@ -1389,22 +1468,98 @@ pub const KfdAql = struct {
         }
     }
 
-    fn copyH2D(_: *anyopaque, buf: hal.GpuBuf, offset: usize, src: []const u8) hal.Error!void {
-        if (offset + src.len > buf.size) return error.OutOfMemory;
-        const hp = buf.host_ptr orelse return error.Unsupported;
-        @memcpy(hp[offset .. offset + src.len], src);
-        asm volatile ("sfence" ::: .{ .memory = true });
-        if (src.len > 0) {
-            const p: *const volatile u8 = @ptrCast(hp + offset);
-            _ = p.*;
+    fn ensureBlitReady(self: *KfdAql, dev: u32) hal.Error!void {
+        if (dev >= self.num_devs) return error.InvalidGpu;
+        if (self.devs[dev].blit_kernel != null) return;
+        if (BLIT_COPY_HSACO.len == 0) return error.Unsupported;
+
+        const stage = try self.allocMemInternal(dev, BLIT_STAGE_BYTES, .host_pinned);
+        errdefer self.freeMemInternal(stage);
+        const q = try createQueue(self, dev, .normal);
+        errdefer self.destroyQueueInternal(q.idx);
+        const sig = try allocSignal(self, dev);
+        const mod = try self.loadModuleInternal(dev, BLIT_COPY_HSACO, true);
+        const kernel = try getKernel(self, mod, "hix2_blit_copy");
+
+        self.devs[dev].blit_kernel = kernel;
+        self.devs[dev].blit_stage = stage;
+        self.devs[dev].blit_queue = q;
+        self.devs[dev].blit_sig = sig;
+    }
+
+    fn runBlit(self: *KfdAql, dev: u32, dst_va: u64, src_va: u64, nbytes: usize) hal.Error!void {
+        if (nbytes == 0) return;
+        const d = &self.devs[dev];
+        if (d.blit_poisoned) return error.Timeout;
+        const q = d.blit_queue orelse return error.InvalidGpu;
+        const k = d.blit_kernel orelse return error.KernelNotFound;
+        const sig_ptr = &(d.blit_sig orelse return error.InvalidGpu);
+        const args = BlitCopyArgs{
+            .dst_va = dst_va,
+            .src_va = src_va,
+            .nbytes = @intCast(nbytes),
+        };
+        const n_work: usize = if (((dst_va | src_va) & 15) == 0) (nbytes + 15) / 16 else nbytes;
+        const blocks: u32 = @intCast(@min(@max((n_work + 255) / 256, 1), 1024));
+        try submitKernel(self, q, k, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig_ptr);
+        waitSignal(self, q, sig_ptr, 30_000_000_000) catch |err| {
+            d.blit_poisoned = true;
+            self.destroyQueueInternal(q.idx);
+            d.blit_queue = null;
+            return err;
+        };
+    }
+
+    fn blitTransfer(self: *KfdAql, buf: hal.GpuBuf, offset: usize, src: ?[]const u8, dst: ?[]u8) hal.Error!void {
+        if (buf.dev_idx >= self.num_devs) return error.InvalidGpu;
+        if (self.devs[buf.dev_idx].blit_poisoned) return error.Timeout;
+        const len = if (src) |s| s.len else dst.?.len;
+        try self.ensureBlitReady(buf.dev_idx);
+        const stage = self.devs[buf.dev_idx].blit_stage orelse return error.OutOfMemory;
+        const stage_ptr = stage.host_ptr orelse return error.Unsupported;
+        var pos: usize = 0;
+        while (pos < len) {
+            const chunk = @min(len - pos, BLIT_STAGE_BYTES);
+            if (src) |s| {
+                @memcpy(stage_ptr[0..chunk], s[pos .. pos + chunk]);
+                asm volatile ("mfence" ::: .{ .memory = true });
+                try self.runBlit(buf.dev_idx, buf.va + offset + pos, stage.va, chunk);
+            } else {
+                try self.runBlit(buf.dev_idx, stage.va, buf.va + offset + pos, chunk);
+                asm volatile ("lfence" ::: .{ .memory = true });
+                @memcpy(dst.?[pos .. pos + chunk], stage_ptr[0..chunk]);
+            }
+            pos += chunk;
         }
     }
 
-    fn copyD2H(_: *anyopaque, dst: []u8, buf: hal.GpuBuf, offset: usize) hal.Error!void {
+    fn copyH2DInternal(self: *KfdAql, buf: hal.GpuBuf, offset: usize, src: []const u8) hal.Error!void {
+        if (offset + src.len > buf.size) return error.OutOfMemory;
+        if (src.len == 0) return;
+        if (buf.host_ptr) |hp| {
+            @memcpy(hp[offset .. offset + src.len], src);
+            asm volatile ("sfence" ::: .{ .memory = true });
+            const p: *const volatile u8 = @ptrCast(hp + offset);
+            _ = p.*;
+            return;
+        }
+        return self.blitTransfer(buf, offset, src, null);
+    }
+
+    fn copyH2D(ctx: *anyopaque, buf: hal.GpuBuf, offset: usize, src: []const u8) hal.Error!void {
+        return fromCtx(ctx).copyH2DInternal(buf, offset, src);
+    }
+
+    fn copyD2H(ctx: *anyopaque, dst: []u8, buf: hal.GpuBuf, offset: usize) hal.Error!void {
+        const self = fromCtx(ctx);
         if (offset + dst.len > buf.size) return error.OutOfMemory;
-        const hp = buf.host_ptr orelse return error.Unsupported;
-        asm volatile ("lfence" ::: .{ .memory = true });
-        @memcpy(dst, hp[offset .. offset + dst.len]);
+        if (dst.len == 0) return;
+        if (buf.host_ptr) |hp| {
+            asm volatile ("lfence" ::: .{ .memory = true });
+            @memcpy(dst, hp[offset .. offset + dst.len]);
+            return;
+        }
+        return self.blitTransfer(buf, offset, null, dst);
     }
 
     fn allocSignal(ctx: *anyopaque, dev: u32) hal.Error!hal.Signal {

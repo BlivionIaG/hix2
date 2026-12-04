@@ -409,11 +409,17 @@ pub const PrefillWorkspace = struct {
     }
 };
 
-fn computePrefillL3Splits(pos_start: u32, cur_m: u32, window: u32) struct { num_splits: u32, tiles_per_split: u32 } {
+fn computePrefillL3Splits(pos_start: u32, cur_m: u32, window: u32, nkv: u32, cu_count: u32) struct { num_splits: u32, tiles_per_split: u32 } {
     if (window > 0) return .{ .num_splits = 1, .tiles_per_split = 0 };
     const t1: u32 = (pos_start + cur_m + 63) / 64;
     if (t1 <= 32) return .{ .num_splits = 1, .tiles_per_split = 0 };
-    const num_splits: u32 = if (t1 <= 256) 4 else 8;
+    const l3_min: u32 = if (t1 <= 256) 4 else 8;
+    const q_tiles: u32 = (cur_m + 15) / 16;
+    const base_ctas: u32 = @max(@as(u32, 1), q_tiles * @max(@as(u32, 1), nkv));
+    const cu_target: u32 = if (cu_count > 0) cu_count else 72;
+    const cu_splits: u32 = (cu_target + base_ctas - 1) / base_ctas;
+    const max_useful: u32 = @max(@as(u32, 1), t1 / 8);
+    const num_splits: u32 = @min(abi.HIX2_PREFILL_MAX_SPLITS, @min(max_useful, @max(l3_min, cu_splits)));
     const tps: u32 = (t1 + num_splits - 1) / num_splits;
     return .{ .num_splits = num_splits, .tiles_per_split = tps };
 }
@@ -1392,7 +1398,7 @@ fn submitVisitPreD1(
 
     // Stage C2+C3: Tiled FlashAttention (Infinity Cache L3 Split-KV for long full-attention contexts)
     const q_tiles: u32 = (cur_m_u32 + 15) / 16;
-    const l3_cfg = computePrefillL3Splits(pos_u32, cur_m_u32, ve.window);
+    const l3_cfg = computePrefillL3Splits(pos_u32, cur_m_u32, ve.window, nkv, m.mega_ctas);
     if (l3_cfg.num_splits == 1) {
         const at_args = abi.Hix2PrefillAttnArgs{
             .q_raw_va = ws.q_raw_s.va,
@@ -2915,6 +2921,7 @@ pub const SeqPrefixSnapshot = struct {
                 const max_l = m.pager.maxLogicalBlocksForVisit(v);
                 for (0..self.swa_num_blocks) |lb| {
                     const phys = m.pager.host_tables[v][seq_idx * max_l + lb];
+                    if (phys == PagerMod.TAP_NONE) continue;
                     try m.device.copyD2H(self.swa_blocks[v][lb * blk_bytes ..][0..blk_bytes], m.arena.buf, m.pager.kv_pool_slices[v].offset + @as(usize, phys) * blk_bytes);
                 }
             }
@@ -2947,6 +2954,7 @@ pub const SeqPrefixSnapshot = struct {
                 const max_l = m.pager.maxLogicalBlocksForVisit(v);
                 for (0..self.swa_num_blocks) |lb| {
                     const phys = m.pager.host_tables[v][seq_idx * max_l + lb];
+                    if (phys == PagerMod.TAP_NONE) continue;
                     try m.device.copyH2D(m.arena.buf, m.pager.kv_pool_slices[v].offset + @as(usize, phys) * blk_bytes, self.swa_blocks[v][lb * blk_bytes ..][0..blk_bytes]);
                 }
             }
@@ -2964,12 +2972,16 @@ pub const VramSeqSnapshot = struct {
     attn_off: [PagerMod.NUM_VISITS]usize,
     mlp_off: [PagerMod.NUM_VISITS]usize,
     swa_off: [PagerMod.NUM_VISITS]usize,
+    saved_swa_mask: [PagerMod.NUM_VISITS]u64 = @splat(0),
     k_bytes: usize,
     h_bytes: usize,
     blk_bytes: usize,
     swa_num_blocks: usize,
 
     pub fn init(device: hal.DeviceHAL, m: *const decode.MegaModel, prefix_tokens: usize) !VramSeqSnapshot {
+        comptime {
+            std.debug.assert(cfg.sliding_window_size / PagerMod.BLOCK_SIZE <= 64);
+        }
         const H = cfg.hidden_size;
         const kv_ch = @as(usize, m.num_kv_heads) * cfg.head_dim;
         const k_bytes = 3 * kv_ch * @sizeOf(f32);
@@ -2985,6 +2997,7 @@ pub const VramSeqSnapshot = struct {
             .attn_off = undefined,
             .mlp_off = undefined,
             .swa_off = undefined,
+            .saved_swa_mask = @splat(0),
             .k_bytes = k_bytes,
             .h_bytes = h_bytes,
             .blk_bytes = blk_bytes,
@@ -3013,85 +3026,75 @@ pub const VramSeqSnapshot = struct {
         device.freeMem(self.buf);
     }
 
-    pub fn saveFromSeq(
-        self: *const VramSeqSnapshot,
+    fn submitCopy(dev: hal.DeviceHAL, qh: hal.QueueHandle, ck: hal.KernelDesc, src_va: u64, dst_va: u64, bytes: usize, end_sig: ?*hal.Signal) !void {
+        const n_u32: u32 = @intCast(bytes / 4);
+        const blocks: u32 = @max(@as(u32, 1), (n_u32 + 255) / 256);
+        const args = abi.Hix2CopyBytesU32Args{ .src_va = src_va, .dst_va = dst_va, .count_u32 = n_u32, .pad = 0 };
+        try dev.submitKernel(qh, ck, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), end_sig);
+    }
+
+    fn transferSeq(
+        self: anytype,
         m: *const decode.MegaModel,
         q: hal.QueueHandle,
         sig: *hal.Signal,
         copy_k: hal.KernelDesc,
         seq_idx: usize,
+        comptime is_save: bool,
     ) !void {
-        const submitCopy = struct {
-            fn go(dev: hal.DeviceHAL, qh: hal.QueueHandle, ck: hal.KernelDesc, src_va: u64, dst_va: u64, bytes: usize, end_sig: ?*hal.Signal) !void {
-                const n_u32: u32 = @intCast(bytes / 4);
-                const blocks: u32 = @max(@as(u32, 1), (n_u32 + 255) / 256);
-                const args = abi.Hix2CopyBytesU32Args{ .src_va = src_va, .dst_va = dst_va, .count_u32 = n_u32, .pad = 0 };
-                try dev.submitKernel(qh, ck, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), end_sig);
-            }
-        }.go;
-
         for (0..PagerMod.NUM_VISITS) |v| {
             const is_last_v = (v + 1 == PagerMod.NUM_VISITS);
             const has_swa = PagerMod.VISIT_TABLE[v].is_sliding and self.swa_num_blocks > 0;
-            try submitCopy(m.device, q, copy_k, m.pager.kStateVaForSeq(v, seq_idx), self.buf.va + self.k_off[v], self.k_bytes, null);
-            try submitCopy(m.device, q, copy_k, m.pager.vStateVaForSeq(v, seq_idx), self.buf.va + self.v_off[v], self.k_bytes, null);
-            try submitCopy(m.device, q, copy_k, m.pager.attnStateVaForSeq(v, seq_idx), self.buf.va + self.attn_off[v], self.h_bytes, null);
-            try submitCopy(m.device, q, copy_k, m.pager.mlpStateVaForSeq(v, seq_idx), self.buf.va + self.mlp_off[v], self.h_bytes, if (is_last_v and !has_swa) sig else null);
-            if (has_swa) {
+            var mask: u64 = 0;
+            if (has_swa and (is_save or self.saved_swa_mask[v] != 0)) {
                 const max_l = m.pager.maxLogicalBlocksForVisit(v);
                 for (0..self.swa_num_blocks) |lb| {
+                    const bit = @as(u64, 1) << @as(u6, @intCast(lb));
+                    if (!is_save and (self.saved_swa_mask[v] & bit) == 0) continue;
                     const phys = m.pager.host_tables[v][seq_idx * max_l + lb];
-                    const end_sig: ?*hal.Signal = if (is_last_v and (lb + 1 == self.swa_num_blocks)) sig else null;
-                    try submitCopy(m.device, q, copy_k, m.pager.kv_pool_slices[v].va + @as(u64, phys) * self.blk_bytes, self.buf.va + self.swa_off[v] + lb * self.blk_bytes, self.blk_bytes, end_sig);
+                    if (phys == PagerMod.TAP_NONE) continue;
+                    if (is_save) mask |= bit;
+                    const kv_va = m.pager.kv_pool_slices[v].va + @as(u64, phys) * self.blk_bytes;
+                    const snap_va = self.buf.va + self.swa_off[v] + lb * self.blk_bytes;
+                    try submitCopy(m.device, q, copy_k, if (is_save) kv_va else snap_va, if (is_save) snap_va else kv_va, self.blk_bytes, null);
                 }
+            }
+            if (is_save) self.saved_swa_mask[v] = mask;
+            const pairs = [_][2]u64{
+                .{ m.pager.kStateVaForSeq(v, seq_idx), self.buf.va + self.k_off[v] },
+                .{ m.pager.vStateVaForSeq(v, seq_idx), self.buf.va + self.v_off[v] },
+                .{ m.pager.attnStateVaForSeq(v, seq_idx), self.buf.va + self.attn_off[v] },
+                .{ m.pager.mlpStateVaForSeq(v, seq_idx), self.buf.va + self.mlp_off[v] },
+            };
+            const sizes = [_]usize{ self.k_bytes, self.k_bytes, self.h_bytes, self.h_bytes };
+            inline for (0..4) |pi| {
+                const esig: ?*hal.Signal = if (is_last_v and pi == 3) sig else null;
+                try submitCopy(m.device, q, copy_k, pairs[pi][if (is_save) 0 else 1], pairs[pi][if (is_save) 1 else 0], sizes[pi], esig);
             }
         }
         try m.device.waitSignal(q, sig, 60_000_000_000);
     }
 
-    pub fn restoreToSeq(
-        self: *const VramSeqSnapshot,
-        m: *decode.MegaModel,
-        q: hal.QueueHandle,
-        sig: *hal.Signal,
-        copy_k: hal.KernelDesc,
-        seq_idx: usize,
-    ) !void {
-        if (self.prefix_tokens > 0) {
-            for (0..PagerMod.NUM_VISITS) |v| {
-                if (PagerMod.VISIT_TABLE[v].is_sliding) {
-                    const n_t = @min(self.prefix_tokens, cfg.sliding_window_size);
-                    for (0..n_t) |p| _ = try m.pager.ensureSlot(seq_idx, v, p);
+    pub fn saveFromSeq(self: *VramSeqSnapshot, m: *const decode.MegaModel, q: hal.QueueHandle, sig: *hal.Signal, copy_k: hal.KernelDesc, seq_idx: usize) !void {
+        return self.transferSeq(m, q, sig, copy_k, seq_idx, true);
+    }
+
+    pub fn restoreToSeq(self: *const VramSeqSnapshot, m: *decode.MegaModel, q: hal.QueueHandle, sig: *hal.Signal, copy_k: hal.KernelDesc, seq_idx: usize) !void {
+        var ensured_any = false;
+        for (0..PagerMod.NUM_VISITS) |v| {
+            if (PagerMod.VISIT_TABLE[v].is_sliding and self.saved_swa_mask[v] != 0) {
+                for (0..self.swa_num_blocks) |lb| {
+                    if ((self.saved_swa_mask[v] & (@as(u64, 1) << @as(u6, @intCast(lb)))) != 0) {
+                        _ = try m.pager.ensureSlot(seq_idx, v, lb * PagerMod.BLOCK_SIZE);
+                        ensured_any = true;
+                    }
                 }
             }
+        }
+        if (ensured_any) {
             try m.pager.syncTablesToDevice(m.device, &m.arena);
         }
-        const submitCopy = struct {
-            fn go(dev: hal.DeviceHAL, qh: hal.QueueHandle, ck: hal.KernelDesc, src_va: u64, dst_va: u64, bytes: usize, end_sig: ?*hal.Signal) !void {
-                const n_u32: u32 = @intCast(bytes / 4);
-                const blocks: u32 = @max(@as(u32, 1), (n_u32 + 255) / 256);
-                const args = abi.Hix2CopyBytesU32Args{ .src_va = src_va, .dst_va = dst_va, .count_u32 = n_u32, .pad = 0 };
-                try dev.submitKernel(qh, ck, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), end_sig);
-            }
-        }.go;
-
-        for (0..PagerMod.NUM_VISITS) |v| {
-            const is_last_v = (v + 1 == PagerMod.NUM_VISITS);
-            const has_swa = PagerMod.VISIT_TABLE[v].is_sliding and self.swa_num_blocks > 0;
-            try submitCopy(m.device, q, copy_k, self.buf.va + self.k_off[v], m.pager.kStateVaForSeq(v, seq_idx), self.k_bytes, null);
-            try submitCopy(m.device, q, copy_k, self.buf.va + self.v_off[v], m.pager.vStateVaForSeq(v, seq_idx), self.k_bytes, null);
-            try submitCopy(m.device, q, copy_k, self.buf.va + self.attn_off[v], m.pager.attnStateVaForSeq(v, seq_idx), self.h_bytes, null);
-            try submitCopy(m.device, q, copy_k, self.buf.va + self.mlp_off[v], m.pager.mlpStateVaForSeq(v, seq_idx), self.h_bytes, if (is_last_v and !has_swa) sig else null);
-            if (has_swa) {
-                const max_l = m.pager.maxLogicalBlocksForVisit(v);
-                for (0..self.swa_num_blocks) |lb| {
-                    const phys = m.pager.host_tables[v][seq_idx * max_l + lb];
-                    const end_sig: ?*hal.Signal = if (is_last_v and (lb + 1 == self.swa_num_blocks)) sig else null;
-                    try submitCopy(m.device, q, copy_k, self.buf.va + self.swa_off[v] + lb * self.blk_bytes, m.pager.kv_pool_slices[v].va + @as(u64, phys) * self.blk_bytes, self.blk_bytes, end_sig);
-                }
-            }
-        }
-        try m.device.waitSignal(q, sig, 60_000_000_000);
+        return self.transferSeq(m, q, sig, copy_k, seq_idx, false);
     }
 };
 
@@ -3349,7 +3352,7 @@ pub fn runRaggedStep48VisitTp(
     const want_pref_taps = (out_pref_taps_bf16 != null) and pref_capture_last;
     for (0..PagerMod.NUM_VISITS) |v| {
         const ve = PagerMod.VISIT_TABLE[v];
-        const l3_cfg = computePrefillL3Splits(pref_pos_u32, P_u32, ve.window);
+        const l3_cfg = computePrefillL3Splits(pref_pos_u32, P_u32, ve.window, nkv, models[0].mega_ctas);
         const q_tiles: u32 = (P_u32 + 15) / 16;
 
         for (0..w) |r| {
@@ -4153,7 +4156,7 @@ fn testPrefillParityAndHandoff(
     const launch_args = abi.Hix2MegaLaunchArgs{ .state_va = m.state_slice.va };
     @memset(m.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
     var active = true;
-    try m.device.submitKernel(q, k.decode_megakernel, .{ abi.HIX2_MEGA_CTAS, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+    try m.device.submitKernel(q, k.decode_megakernel, .{ m.mega_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
     defer if (active) decode.shutdownAndWaitMegakernel(m.device, q, sig, pkt, 1);
 
     pkt.seq_pos = 64;
@@ -5015,4 +5018,22 @@ pub fn benchFlashAttnL3Suite(
             }
         }
     }
+}
+
+
+test "computePrefillL3Splits CU scaling" {
+    try std.testing.expectEqual(@as(u32, 1), computePrefillL3Splits(65536, 256, 512, 8, 96).num_splits);
+    try std.testing.expectEqual(@as(u32, 1), computePrefillL3Splits(0, 1024, 0, 8, 96).num_splits);
+
+    try std.testing.expectEqual(@as(u32, 8), computePrefillL3Splits(16384, 256, 0, 8, 60).num_splits);
+    try std.testing.expectEqual(@as(u32, 8), computePrefillL3Splits(16384, 256, 0, 8, 72).num_splits);
+    try std.testing.expectEqual(@as(u32, 8), computePrefillL3Splits(16384, 256, 0, 8, 96).num_splits);
+
+    try std.testing.expectEqual(@as(u32, 8), computePrefillL3Splits(131072, 16, 0, 8, 60).num_splits);
+    try std.testing.expectEqual(@as(u32, 9), computePrefillL3Splits(131072, 16, 0, 8, 72).num_splits);
+    try std.testing.expectEqual(@as(u32, 12), computePrefillL3Splits(131072, 16, 0, 8, 96).num_splits);
+
+    try std.testing.expectEqual(@as(u32, 24), computePrefillL3Splits(131072, 16, 0, 4, 96).num_splits);
+    try std.testing.expectEqual(@as(u32, 8), computePrefillL3Splits(4096, 16, 0, 8, 96).num_splits);
+    try std.testing.expectEqual(abi.HIX2_PREFILL_MAX_SPLITS, computePrefillL3Splits(131072, 16, 0, 2, 96).num_splits);
 }

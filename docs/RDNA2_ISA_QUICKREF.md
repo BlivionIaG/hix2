@@ -144,7 +144,7 @@ Generated directly from AMD's official `specs/amdgpu_isa_rdna2.xml` (`Architectu
 | `LDS` | 16 | 1 | If set, data is read from/written to LDS memory. If unset, data is read from/written to a VGPR. |
 | `OFFEN` | 12 | 1 | If set, send VADDR as an offset. If unset, send the instruction offset stored in OFFSET. Only one of these offsets may be sent. |
 | `OFFSET` | 0 | 12 | Unsigned byte offset |
-| `OP` | 18 | 7 | Opcode. |
+| `OP` | 18, 25 | 7, 1 | Opcode. |
 | `SLC` | 54 | 1 | System Level Coherent. |
 | `SOFFSET` | 56 | 8 | Scalar or constant GPR containing the base offset. |
 | `SRSRC` | 48 | 5 | Scalar GPR that specifies the resource constant, in units of 4 SGPRs. |

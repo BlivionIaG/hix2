@@ -1,6 +1,7 @@
 ARG ROCM_BUILDER_IMAGE=rocm/dev-ubuntu-24.04:7.2.4
 ARG ZIG_VERSION=0.17.1
 ARG ROCM_PATH=/opt/rocm
+ARG GPU_ARCH=gfx1030
 
 # -----------------------------------------------------------------------------
 # Stage 1: Full offline HIP->HSACO + eBPF + static musl Zig compiler stage
@@ -10,6 +11,7 @@ FROM ${ROCM_BUILDER_IMAGE} AS builder
 
 ARG ZIG_VERSION
 ARG ROCM_PATH
+ARG GPU_ARCH
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -29,6 +31,7 @@ COPY . .
 
 RUN zig build test --summary all \
  && zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3 \
+      -Dgpu-arch="${GPU_ARCH}" \
       -Drocm-path="${ROCM_PATH}" \
       -Dllvm-bin="${ROCM_PATH}/llvm/bin" \
       -Dbpf-clang=/usr/bin/clang \

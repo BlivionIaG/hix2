@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const hal = @import("hal.zig");
 
 const hipError_t = c_int;
@@ -42,6 +43,17 @@ const FnHipEventDestroy = *const fn (event: HipEvent) callconv(.c) hipError_t;
 const FnHipEventRecord = *const fn (event: HipEvent, stream: HipStream) callconv(.c) hipError_t;
 const FnHipEventSynchronize = *const fn (event: HipEvent) callconv(.c) hipError_t;
 const FnHipDeviceEnablePeerAccess = *const fn (peerDevice: c_int, flags: c_uint) callconv(.c) hipError_t;
+const FnHipDeviceGetAttribute = *const fn (pi: *c_int, attr: c_int, deviceId: c_int) callconv(.c) hipError_t;
+const hipDeviceAttributeMaxThreadsPerMultiProcessor: c_int = 57;
+const hipDeviceAttributeMultiprocessorCount: c_int = 63;
+
+pub fn simdsFromHipAttrs(mp_count: c_int, max_threads_per_mp: c_int) u32 {
+    if (mp_count <= 0) return 144;
+    // RDNA in WGP mode exposes WGPs as MPs (4 SIMD32s, 2048 max threads/MP @ 16 waves/SIMD);
+    // CU mode exposes single CUs (2 SIMD32s, 1024 max threads/MP).
+    const simds_per_mp: u32 = if (max_threads_per_mp >= 2048) 4 else 2;
+    return @as(u32, @intCast(mp_count)) * simds_per_mp;
+}
 
 const hipMemcpyHostToDevice: c_int = 1;
 const hipMemcpyDeviceToHost: c_int = 2;
@@ -73,6 +85,7 @@ const HipApi = struct {
     hipEventRecord: FnHipEventRecord,
     hipEventSynchronize: FnHipEventSynchronize,
     hipDeviceEnablePeerAccess: FnHipDeviceEnablePeerAccess,
+    hipDeviceGetAttribute: ?FnHipDeviceGetAttribute,
 };
 
 fn loadSym(comptime T: type, lib: *std.DynLib, name: [:0]const u8) hal.Error!T {
@@ -83,6 +96,7 @@ pub const HipThin = struct {
     allocator: std.mem.Allocator,
     api: HipApi,
     devs: [8]c_int = @splat(0),
+    simd_counts: [8]u32 = @splat(144),
     num_devs: u32 = 0,
     modules: std.ArrayList(HipModule) = .empty,
     functions: std.ArrayList(HipFunction) = .empty,
@@ -119,6 +133,7 @@ pub const HipThin = struct {
             .hipEventRecord = try loadSym(FnHipEventRecord, &lib, "hipEventRecord"),
             .hipEventSynchronize = try loadSym(FnHipEventSynchronize, &lib, "hipEventSynchronize"),
             .hipDeviceEnablePeerAccess = try loadSym(FnHipDeviceEnablePeerAccess, &lib, "hipDeviceEnablePeerAccess"),
+            .hipDeviceGetAttribute = lib.lookup(FnHipDeviceGetAttribute, "hipDeviceGetAttribute"),
         };
 
         const self = allocator.create(HipThin) catch return error.OutOfMemory;
@@ -151,7 +166,14 @@ pub const HipThin = struct {
         .copyD2H = copyD2H,
         .allocSignal = allocSignal,
         .freeSignal = freeSignal,
+        .simdCount = simdCount,
     };
+
+    fn simdCount(ctx: *anyopaque, dev: u32) u32 {
+        const self = fromCtx(ctx);
+        if (dev >= self.num_devs) return 0;
+        return self.simd_counts[dev];
+    }
 
     fn fromCtx(ctx: *anyopaque) *HipThin {
         return @ptrCast(@alignCast(ctx));
@@ -172,12 +194,24 @@ pub const HipThin = struct {
         for (gpu_indices, 0..) |idx, i| {
             if (idx >= @as(u32, @intCast(count))) return error.InvalidGpu;
             self.devs[i] = @intCast(idx);
+            var mp_count: c_int = 0;
+            const simd: u32 = if (self.api.hipDeviceGetAttribute) |getAttr| blk_cu: {
+                if (getAttr(&mp_count, hipDeviceAttributeMultiprocessorCount, @intCast(idx)) == hipSuccess and mp_count > 0) {
+                    var max_threads: c_int = 2048;
+                    if (getAttr(&max_threads, hipDeviceAttributeMaxThreadsPerMultiProcessor, @intCast(idx)) != hipSuccess or max_threads <= 0) {
+                        max_threads = 2048;
+                    }
+                    break :blk_cu simdsFromHipAttrs(mp_count, max_threads);
+                }
+                break :blk_cu 144;
+            } else 144;
+            self.simd_counts[i] = simd;
             info.gpus[i] = .{
                 .dev_idx = @intCast(i),
                 .gpu_id = idx,
                 .drm_render_minor = 0,
-                .simd_count = 144,
-                .gfx_target = 100300,
+                .simd_count = simd,
+                .gfx_target = hal.parseGfxTarget(build_options.gpu_arch),
                 .location_id = 0,
             };
         }
@@ -404,3 +438,11 @@ pub const HipThin = struct {
         }
     }
 };
+
+test "simdsFromHipAttrs handles WGP and CU modes" {
+    try std.testing.expectEqual(@as(u32, 144), simdsFromHipAttrs(36, 2048));
+    try std.testing.expectEqual(@as(u32, 192), simdsFromHipAttrs(48, 2048));
+    try std.testing.expectEqual(@as(u32, 144), simdsFromHipAttrs(72, 1024));
+    try std.testing.expectEqual(@as(u32, 192), simdsFromHipAttrs(96, 1024));
+    try std.testing.expectEqual(@as(u32, 144), simdsFromHipAttrs(0, 2048));
+}

@@ -4,14 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#if defined(__HIPCC__) && defined(__gfx1030__)
-#define HIX2_RDNA2 1
-#define G_PTR(T) T __attribute__((address_space(1))) *
-#define G_CPTR(T) const T __attribute__((address_space(1))) *
-#else
-#define G_PTR(T) T*
-#define G_CPTR(T) const T*
-#endif
+#include "hix2_rdna.h"
 
 static constexpr int kWave = 32;
 static constexpr uint32_t kHeadDim = 128u;
@@ -26,25 +19,15 @@ using v4u32 = uint32_t __attribute__((ext_vector_type(4)));
 using f32x4 = float __attribute__((ext_vector_type(4)));
 
 __device__ __forceinline__ uint32_t readfirst_u32(uint32_t v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_amdgcn_readfirstlane(v);
 #else
     return v;
 #endif
 }
 
-__device__ __forceinline__ float hw_exp2_f32(float x) {
-#if defined(HIX2_RDNA2)
-    float r;
-    asm("v_exp_f32 %0, %1" : "=v"(r) : "v"(x));
-    return r;
-#else
-    return exp2f(x);
-#endif
-}
-
 __device__ __forceinline__ void store_nt_f32(float* p, float v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     __builtin_nontemporal_store(v, reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>(p)));
 #else
     *p = v;
@@ -53,7 +36,7 @@ __device__ __forceinline__ void store_nt_f32(float* p, float v) {
 
 __device__ __forceinline__ void store_nt_f4(float* p, float a, float b, float c, float d) {
     const f32x4 v = f32x4{a, b, c, d};
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     __builtin_nontemporal_store(v, reinterpret_cast<G_PTR(f32x4)>(reinterpret_cast<uint64_t>(p)));
 #else
     *reinterpret_cast<f32x4*>(p) = v;
@@ -61,7 +44,7 @@ __device__ __forceinline__ void store_nt_f4(float* p, float a, float b, float c,
 }
 
 __device__ __forceinline__ uint4 load_u4_slc(const uint4* __restrict__ p) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v4u32)>(reinterpret_cast<uint64_t>(p)));
     return make_uint4(v[0], v[1], v[2], v[3]);
 #else
@@ -114,7 +97,7 @@ __device__ __forceinline__ uint4 pack8_f16_sat(const float (&f)[8]) {
 
 template <int Mask>
 __device__ __forceinline__ float shfl_xor_f32(float v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), (Mask << 10) | 0x1F));
 #else
     return __shfl_xor(v, Mask, kWave);
@@ -131,7 +114,7 @@ __device__ __forceinline__ float wave_sum(float v) {
 }
 
 __device__ __forceinline__ float dot2_u32(uint32_t a, uint32_t b, float acc) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_amdgcn_fdot2(as_v2h(a), as_v2h(b), acc, false);
 #else
     float a0, a1, b0, b1;
@@ -370,7 +353,7 @@ void hix2_dspark_silu_mul(Hix2DsparkSiluMulArgs args) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(128)
 void hix2_dspark_linear(Hix2DsparkLinearArgs args) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -531,7 +514,7 @@ void hix2_dspark_qkv_prep(Hix2DsparkQkvPrepArgs args) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(96, 2)
 void hix2_dspark_attn_split(Hix2DsparkAttnSplitArgs args) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ __attribute__((aligned(16))) uint32_t sK[16u * 64u];
     __shared__ __attribute__((aligned(16))) uint32_t sV[16u * 64u];
 
@@ -587,8 +570,11 @@ void hix2_dspark_attn_split(Hix2DsparkAttnSplitArgs args) {
         G_CPTR(uint32_t) blk_tbl_r = blk_tbl_base + static_cast<uint64_t>(req) * args.max_l_blocks;
         const uint64_t blk_kv_elems = static_cast<uint64_t>(blk_sz) * kHeadDim; // 2048 u16s per K or V plane
 
+        uint32_t lb_idx = (args.window > 0u) ? (readfirst_u32(sb_lo) % readfirst_u32(args.max_l_blocks)) : readfirst_u32(sb_lo);
         for (uint32_t lb = sb_lo; lb < sb_hi; ++lb) {
-            const uint32_t phys_blk = readfirst_u32(blk_tbl_r[lb]);
+            const uint32_t phys_blk = readfirst_u32(blk_tbl_r[lb_idx]);
+            ++lb_idx;
+            if (args.window > 0u && lb_idx == args.max_l_blocks) lb_idx = 0u;
             const uint64_t base_k_va = kv_cache_va +
                 (((static_cast<uint64_t>(phys_blk) * args.num_kv_heads + kv_h) * 2u + 0u) * blk_kv_elems) * sizeof(uint16_t);
             const uint64_t base_v_va = kv_cache_va +
@@ -744,7 +730,7 @@ void hix2_dspark_markov_step(Hix2DsparkMarkovStepArgs args) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256)
 void hix2_dspark_head_logits(Hix2DsparkHeadLogitsArgs args) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ uint32_t s_lat[128]; // 256 fp16s = 128 u32s
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
