@@ -1,0 +1,637 @@
+#include "hix2_abi.h"
+#include "hix2_common.h"
+
+namespace {
+
+__device__ __forceinline__ void softcap_argmax_impl(
+    float* __restrict__ logits,
+    uint32_t n,
+    float softcap,
+    float* __restrict__ out_val,
+    uint32_t* __restrict__ out_idx) {
+    __shared__ float s_val[256];
+    __shared__ uint32_t s_idx[256];
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    float bv = -1.0e30f;
+    uint32_t bi = 0xFFFFFFFFu;
+    for (uint32_t i = tid; i < n; i += 256u) {
+        float v = logits[i];
+        if (softcap > 0.0f) {
+            v = tanhf(v / softcap) * softcap;
+            logits[i] = v;
+        }
+        if (v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    s_val[tid] = bv;
+    s_idx[tid] = bi;
+    __syncthreads();
+
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            const float ov = s_val[tid + stride];
+            const uint32_t oi = s_idx[tid + stride];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        if (out_val != nullptr) *out_val = s_val[0];
+        if (out_idx != nullptr) *out_idx = s_idx[0];
+    }
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// 1. RMSNorm (FP32 -> FP16 / optional FP32): grid=(m_tokens), block=(256)
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256)
+void hix2_rms_norm_f32_to_f16(
+    const float* __restrict__ x0,
+    const float* __restrict__ x1,
+    const float* __restrict__ weight,
+    uint16_t* __restrict__ out_f16,
+    float* __restrict__ out_f32,
+    uint32_t m_tokens,
+    uint32_t hidden_size,
+    float eps,
+    uint32_t pad) {
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
+    (void)pad;
+    __shared__ float lds_red[8];
+    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
+    if (t >= m_tokens) {
+        return;
+    }
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint64_t off = static_cast<uint64_t>(t) * hidden_size;
+
+    float sq = 0.0f;
+    for (uint32_t h = tid; h < hidden_size; h += 256u) {
+        float v = x0[off + h];
+        if (x1 != nullptr) {
+            v += x1[off + h];
+        }
+        sq += v * v;
+    }
+    const float mean_sq = hix2_block_sum_256_f32(sq, lds_red) / static_cast<float>(hidden_size);
+    const float inv_rms = rsqrtf(mean_sq + eps);
+
+    for (uint32_t h = tid; h < hidden_size; h += 256u) {
+        float v = x0[off + h];
+        if (x1 != nullptr) {
+            v += x1[off + h];
+        }
+        float y = v * inv_rms;
+        if (weight != nullptr) {
+            y *= weight[h];
+        }
+        if (out_f32 != nullptr) {
+            out_f32[off + h] = y;
+        }
+        if (out_f16 != nullptr) {
+            out_f16[off + h] = hix2_f2h_bits(y);
+        }
+    }
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// 2. Dense FP16 GEMV: grid=((n_rows + 1)/2, m_tokens), block=(64)
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(64)
+void hix2_dense_gemv_f16(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ w,
+    uint16_t* __restrict__ out_f16,
+    float* __restrict__ out_f32,
+    uint32_t m_tokens,
+    uint32_t n_rows,
+    uint32_t k_cols,
+    uint32_t use_slc) {
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t t = static_cast<uint32_t>(blockIdx.y);
+    if (t >= m_tokens) {
+        return;
+    }
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & (HIX2_WAVE_SIZE - 1u);
+    const uint32_t row = static_cast<uint32_t>(blockIdx.x) * 2u + wave;
+    if (row >= n_rows) {
+        return;
+    }
+
+    const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(x + static_cast<uint64_t>(t) * k_cols);
+    const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(w + static_cast<uint64_t>(row) * k_cols);
+    const uint32_t n_pairs = k_cols / 2u;
+
+    float acc = 0.0f;
+    if (use_slc != 0u) {
+        for (uint32_t p = lane; p < n_pairs; p += HIX2_WAVE_SIZE) {
+            const uint32_t wv = __builtin_nontemporal_load(w_u32 + p);
+            acc = __builtin_amdgcn_fdot2(hix2_as_v2h(x_u32[p]), hix2_as_v2h(wv), acc, false);
+        }
+    } else {
+        for (uint32_t p = lane; p < n_pairs; p += HIX2_WAVE_SIZE) {
+            acc = __builtin_amdgcn_fdot2(hix2_as_v2h(x_u32[p]), hix2_as_v2h(w_u32[p]), acc, false);
+        }
+    }
+    acc = hix2_wave_sum_f32(acc);
+    if (lane == 0u) {
+        const uint64_t out_idx = static_cast<uint64_t>(t) * n_rows + row;
+        if (out_f32 != nullptr) {
+            out_f32[out_idx] = acc;
+        }
+        if (out_f16 != nullptr) {
+            out_f16[out_idx] = hix2_f2h_bits(acc);
+        }
+    }
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// 3. Batched Multi-Segment Dense GEMV (FP16 & W8A16 shared weights)
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(128)
+void hix2_batched_dense_multi(Hix2BatchedDenseMultiArgs args) {
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
+    __shared__ uint4 x_lds[HIX2_MAX_BATCH_DECODE][64];
+
+    const uint32_t b_base = static_cast<uint32_t>(blockIdx.y) * HIX2_MAX_BATCH_DECODE;
+    if (args.m_batch == 0u || b_base >= args.m_batch) return;
+    const uint32_t B_rem = args.m_batch - b_base;
+    const uint32_t B = (B_rem > HIX2_MAX_BATCH_DECODE) ? HIX2_MAX_BATCH_DECODE : B_rem;
+
+    uint32_t tile_idx = static_cast<uint32_t>(blockIdx.x);
+    uint32_t seg_i = 0u;
+    for (; seg_i < args.num_segs; ++seg_i) {
+        const uint32_t seg_tiles = (args.segs[seg_i].n_rows + 3u) >> 2;
+        if (tile_idx < seg_tiles) break;
+        tile_idx -= seg_tiles;
+    }
+    if (seg_i >= args.num_segs) return;
+
+    const Hix2BatchedDenseSeg seg = args.segs[seg_i];
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row = tile_idx * 4u + wave;
+    const bool row_valid = (row < seg.n_rows);
+    const uint32_t k_cols = args.k_cols;
+
+    float acc[HIX2_MAX_BATCH_DECODE];
+    #pragma unroll
+    for (uint32_t b = 0u; b < HIX2_MAX_BATCH_DECODE; ++b) acc[b] = 0.0f;
+
+    if (seg.w_scale_va == 0u) {
+        // FP16 path: 256 cols per iteration (32 uint4 per batch row)
+        const uint32_t n_v4_tot = (k_cols + 7u) >> 3;
+        const uint16_t* x_base = reinterpret_cast<const uint16_t*>(seg.x_va) + static_cast<uint64_t>(b_base) * seg.ldx;
+        const uint4* w_row = reinterpret_cast<const uint4*>(
+            reinterpret_cast<const uint16_t*>(seg.w_va) + static_cast<uint64_t>(row) * k_cols);
+
+        for (uint32_t k_v4_base = 0u; k_v4_base < n_v4_tot; k_v4_base += 32u) {
+            const uint32_t total_items = B * 32u;
+            for (uint32_t idx = tid; idx < total_items; idx += 128u) {
+                const uint32_t b = idx >> 5;
+                const uint32_t lv4 = idx & 31u;
+                const uint32_t gv4 = k_v4_base + lv4;
+                x_lds[b][lv4] = (gv4 < n_v4_tot)
+                    ? reinterpret_cast<const uint4*>(x_base + static_cast<uint64_t>(b) * seg.ldx)[gv4]
+                    : make_uint4(0u, 0u, 0u, 0u);
+            }
+            __syncthreads();
+
+            const uint32_t gv4 = k_v4_base + lane;
+            const bool active_k = row_valid && (gv4 < n_v4_tot);
+            const uint4 w4 = active_k ? hix2_load_uint4_slc(w_row + gv4, args.use_slc) : make_uint4(0u, 0u, 0u, 0u);
+
+            if (active_k) {
+                for (uint32_t b = 0u; b < B; ++b) {
+                    const uint4 xv = x_lds[b][lane];
+                    float s = acc[b];
+                    s = hix2_dot2_u32(xv.x, w4.x, s);
+                    s = hix2_dot2_u32(xv.y, w4.y, s);
+                    s = hix2_dot2_u32(xv.z, w4.z, s);
+                    s = hix2_dot2_u32(xv.w, w4.w, s);
+                    acc[b] = s;
+                }
+            }
+            __syncthreads();
+        }
+
+        if (row_valid) {
+            if (seg.out_f32 != 0u) {
+                float* out_f = reinterpret_cast<float*>(seg.out_va) + static_cast<uint64_t>(b_base) * seg.ldo;
+                for (uint32_t b = 0u; b < B; ++b) {
+                    const float tot = hix2_wave_sum_f32(acc[b]);
+                    if (lane == 0u) out_f[static_cast<uint64_t>(b) * seg.ldo + row] = tot;
+                }
+            } else {
+                uint16_t* out_h = reinterpret_cast<uint16_t*>(seg.out_va) + static_cast<uint64_t>(b_base) * seg.ldo;
+                for (uint32_t b = 0u; b < B; ++b) {
+                    const float tot = hix2_wave_sum_f32(acc[b]);
+                    if (lane == 0u) out_h[static_cast<uint64_t>(b) * seg.ldo + row] = hix2_f2h_bits(tot);
+                }
+            }
+        }
+    } else {
+        // W8A16 path: 512 cols per iteration (32 u8-uint4 weight = 64 f16-uint4 x per batch row)
+        const uint32_t n_v4_w = (k_cols + 15u) >> 4;
+        const uint32_t n_v4_x = (k_cols + 7u) >> 3;
+        const uint16_t* x_base = reinterpret_cast<const uint16_t*>(seg.x_va) + static_cast<uint64_t>(b_base) * seg.ldx;
+        const uint4* w_row = reinterpret_cast<const uint4*>(
+            reinterpret_cast<const uint8_t*>(seg.w_va) + static_cast<uint64_t>(row) * k_cols);
+
+        for (uint32_t k_v4_base = 0u; k_v4_base < n_v4_w; k_v4_base += 32u) {
+            const uint32_t x_v4_base = k_v4_base * 2u;
+            const uint32_t total_items = B * 64u;
+            for (uint32_t idx = tid; idx < total_items; idx += 128u) {
+                const uint32_t b = idx >> 6;
+                const uint32_t lv4 = idx & 63u;
+                const uint32_t gxv4 = x_v4_base + lv4;
+                x_lds[b][lv4] = (gxv4 < n_v4_x)
+                    ? reinterpret_cast<const uint4*>(x_base + static_cast<uint64_t>(b) * seg.ldx)[gxv4]
+                    : make_uint4(0u, 0u, 0u, 0u);
+            }
+            __syncthreads();
+
+            const uint32_t gv4_w = k_v4_base + lane;
+            const bool active_k = row_valid && (gv4_w < n_v4_w);
+            if (active_k) {
+                const uint4 w4 = hix2_load_uint4_slc(w_row + gv4_w, args.use_slc);
+                const uint32_t neg1152 = 0xE480E480u;
+                auto dec_pair = [&](uint32_t w_u8_4, uint32_t sel) -> uint32_t {
+#if defined(HIX2_RDNA)
+                    const __half2 h = __hadd2(
+                        __builtin_bit_cast(__half2, hix2_v_perm_u32(0x64646464u, w_u8_4, sel)),
+                        __builtin_bit_cast(__half2, neg1152));
+                    return __builtin_bit_cast(uint32_t, h);
+#else
+                    const uint32_t i0 = sel & 0xFFu;
+                    const uint32_t i1 = (sel >> 16) & 0xFFu;
+                    const float v0 = static_cast<float>(static_cast<int32_t>((w_u8_4 >> (i0 * 8u)) & 0xFFu) - 128);
+                    const float v1 = static_cast<float>(static_cast<int32_t>((w_u8_4 >> (i1 * 8u)) & 0xFFu) - 128);
+                    return hix2_pack_h2_bits(v0, v1);
+#endif
+                };
+                const uint32_t d0 = dec_pair(w4.x, 0x04010400u);
+                const uint32_t d1 = dec_pair(w4.x, 0x04030402u);
+                const uint32_t d2 = dec_pair(w4.y, 0x04010400u);
+                const uint32_t d3 = dec_pair(w4.y, 0x04030402u);
+                const uint32_t d4 = dec_pair(w4.z, 0x04010400u);
+                const uint32_t d5 = dec_pair(w4.z, 0x04030402u);
+                const uint32_t d6 = dec_pair(w4.w, 0x04010400u);
+                const uint32_t d7 = dec_pair(w4.w, 0x04030402u);
+
+                for (uint32_t b = 0u; b < B; ++b) {
+                    const uint4 xa = x_lds[b][lane * 2u + 0u];
+                    const uint4 xb = x_lds[b][lane * 2u + 1u];
+                    float s = acc[b];
+                    s = hix2_dot2_u32(xa.x, d0, s);
+                    s = hix2_dot2_u32(xa.y, d1, s);
+                    s = hix2_dot2_u32(xa.z, d2, s);
+                    s = hix2_dot2_u32(xa.w, d3, s);
+                    s = hix2_dot2_u32(xb.x, d4, s);
+                    s = hix2_dot2_u32(xb.y, d5, s);
+                    s = hix2_dot2_u32(xb.z, d6, s);
+                    s = hix2_dot2_u32(xb.w, d7, s);
+                    acc[b] = s;
+                }
+            }
+            __syncthreads();
+        }
+
+        if (row_valid) {
+            const float row_sc = reinterpret_cast<const float*>(seg.w_scale_va)[row];
+            if (seg.out_f32 != 0u) {
+                float* out_f = reinterpret_cast<float*>(seg.out_va) + static_cast<uint64_t>(b_base) * seg.ldo;
+                for (uint32_t b = 0u; b < B; ++b) {
+                    const float tot = hix2_wave_sum_f32(acc[b]) * row_sc;
+                    if (lane == 0u) out_f[static_cast<uint64_t>(b) * seg.ldo + row] = tot;
+                }
+            } else {
+                uint16_t* out_h = reinterpret_cast<uint16_t*>(seg.out_va) + static_cast<uint64_t>(b_base) * seg.ldo;
+                for (uint32_t b = 0u; b < B; ++b) {
+                    const float tot = hix2_wave_sum_f32(acc[b]) * row_sc;
+                    if (lane == 0u) out_h[static_cast<uint64_t>(b) * seg.ldo + row] = hix2_f2h_bits(tot);
+                }
+            }
+        }
+    }
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// 4. MoE Weighted Accumulation Helpers
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256)
+void hix2_moe_weighted_accum_f32(
+    const uint16_t* __restrict__ expert_outs,
+    const float* __restrict__ topk_weights,
+    float* __restrict__ out_f32,
+    uint32_t m_tokens,
+    uint32_t hidden_size,
+    uint32_t top_k,
+    uint32_t pad) {
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
+    (void)pad;
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * 256u + static_cast<uint64_t>(threadIdx.x);
+    const uint64_t total = static_cast<uint64_t>(m_tokens) * hidden_size;
+    if (idx >= total) {
+        return;
+    }
+    const uint64_t t = idx / hidden_size;
+    const uint64_t h = idx - t * hidden_size;
+    float acc = 0.0f;
+    for (uint32_t k = 0u; k < top_k; ++k) {
+        const float w = topk_weights[t * top_k + k];
+        const float v = hix2_h_bits2f(expert_outs[(t * top_k + k) * hidden_size + h]);
+        acc += w * v;
+    }
+    out_f32[idx] = acc;
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_moe_weighted_sum_f32(
+    uint64_t expert_outs_va,
+    uint64_t router_wts_va,
+    uint64_t out_f32_va,
+    uint32_t m_tokens,
+    uint32_t hidden_size,
+    uint32_t top_k) {
+    const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    const uint32_t m_base = static_cast<uint32_t>(blockIdx.y) * 32u;
+    if (c >= hidden_size || m_base >= m_tokens) return;
+    const uint32_t m_end = ((m_base + 32u) < m_tokens) ? (m_base + 32u) : m_tokens;
+    const uint16_t* eo = reinterpret_cast<const uint16_t*>(expert_outs_va);
+    const float* wts = reinterpret_cast<const float*>(router_wts_va);
+    float* dst = reinterpret_cast<float*>(out_f32_va);
+    for (uint32_t m = m_base; m < m_end; ++m) {
+        const uint64_t p_base = static_cast<uint64_t>(m) * top_k;
+        float s = 0.0f;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            s += wts[p_base + k] * hix2_h_bits2f(eo[(p_base + k) * hidden_size + c]);
+        }
+        dst[static_cast<uint64_t>(m) * hidden_size + c] = s;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Device Copy Helpers
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256)
+void hix2_copy_f32(uint64_t src_va, uint64_t dst_va, uint32_t count) {
+    const uint32_t i = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    if (i < count) {
+        reinterpret_cast<float*>(dst_va)[i] = reinterpret_cast<const float*>(src_va)[i];
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_copy_bytes_u32(Hix2CopyBytesU32Args args) {
+    const uint32_t tid_g = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    const uint32_t stride_g = static_cast<uint32_t>(gridDim.x) * 256u;
+    const uint32_t count = args.count_u32;
+    const uint32_t vec_cnt = count >> 2;
+    const uint4* src4 = reinterpret_cast<const uint4*>(args.src_va);
+    uint4* dst4 = reinterpret_cast<uint4*>(args.dst_va);
+    for (uint32_t i = tid_g; i < vec_cnt; i += stride_g) {
+        dst4[i] = src4[i];
+    }
+    const uint32_t tail_base = vec_cnt << 2;
+    const uint32_t* src1 = reinterpret_cast<const uint32_t*>(args.src_va);
+    uint32_t* dst1 = reinterpret_cast<uint32_t*>(args.dst_va);
+    for (uint32_t i = tail_base + tid_g; i < count; i += stride_g) {
+        dst1[i] = src1[i];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Softcap + Deterministic Argmax & Seeded Top-K/Top-P Logit Samplers
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256)
+void hix2_softcap_argmax_f32(Hix2SoftcapArgmaxArgs args) {
+    softcap_argmax_impl(
+        reinterpret_cast<float*>(args.logits_va),
+        args.vocab_size,
+        args.softcap,
+        nullptr,
+        reinterpret_cast<uint32_t*>(args.out_tok_va));
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_softcap_argmax_val_f32(
+    uint64_t logits_va,
+    uint64_t out_val_va,
+    uint64_t out_idx_va,
+    uint32_t vocab_size,
+    float softcap) {
+    softcap_argmax_impl(
+        reinterpret_cast<float*>(logits_va),
+        vocab_size,
+        softcap,
+        reinterpret_cast<float*>(out_val_va),
+        reinterpret_cast<uint32_t*>(out_idx_va));
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_batched_softcap_argmax(Hix2BatchedSoftcapArgmaxArgs args) {
+    const uint32_t b = static_cast<uint32_t>(blockIdx.x);
+    if (b >= args.m_batch) return;
+    float* logits = reinterpret_cast<float*>(args.logits_va) + static_cast<uint64_t>(b) * args.vocab_size;
+    uint32_t* out_tok = reinterpret_cast<uint32_t*>(args.out_tok_va) + b;
+    softcap_argmax_impl(logits, args.vocab_size, args.softcap, nullptr, out_tok);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
+    __shared__ float s_val[256];
+    __shared__ uint32_t s_cnt[256];
+    __shared__ uint32_t s_win_tid;
+    __shared__ float s_thr;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t n = args.vocab_size;
+    if (n == 0u) return;
+    const float sc = args.softcap;
+    float* logits = reinterpret_cast<float*>(args.logits_va);
+
+    // Pass 1: apply optional softcap + find global min, max, argmax
+    float bv = -1.0e30f;
+    float mv = 1.0e30f;
+    uint32_t bi = 0xFFFFFFFFu;
+    for (uint32_t i = tid; i < n; i += 256u) {
+        float v = logits[i];
+        if (isnan(v)) v = -1.0e30f;
+        if (sc > 0.0f) {
+            v = tanhf(v / sc) * sc;
+            logits[i] = v;
+        }
+        if (v < mv) mv = v;
+        if (v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    s_val[tid] = bv;
+    s_cnt[tid] = bi;
+    __syncthreads();
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            const float ov = s_val[tid + stride];
+            const uint32_t oi = s_cnt[tid + stride];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_cnt[tid])) {
+                s_val[tid] = ov;
+                s_cnt[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    const float g_max = s_val[0];
+    const uint32_t argmax_i = s_cnt[0];
+    if (args.temperature <= 0.0f || args.top_k == 1u) {
+        if (tid == 0u) *reinterpret_cast<uint32_t*>(args.out_tok_va) = argmax_i;
+        return;
+    }
+
+    s_val[tid] = mv;
+    __syncthreads();
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            if (s_val[tid + stride] < s_val[tid]) s_val[tid] = s_val[tid + stride];
+        }
+        __syncthreads();
+    }
+    const float g_min = s_val[0];
+
+    float l_thr = g_min - 1.0f;
+    if (args.top_k > 0u && args.top_k < n) {
+        float lo = g_min;
+        float hi = g_max;
+        for (int it = 0; it < 24; ++it) {
+            const float mid = 0.5f * (lo + hi);
+            uint32_t ge = 0u;
+            for (uint32_t i = tid; i < n; i += 256u) {
+                if (logits[i] >= mid) ++ge;
+            }
+            s_cnt[tid] = ge;
+            __syncthreads();
+            for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+                if (tid < stride) s_cnt[tid] += s_cnt[tid + stride];
+                __syncthreads();
+            }
+            if (s_cnt[0] >= args.top_k) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        l_thr = lo;
+    }
+
+    const float inv_t = 1.0f / args.temperature;
+    // Pass 2: sum exp over l_thr and refine threshold if top_p < 1.0
+    float sum_k = 0.0f;
+    for (uint32_t i = tid; i < n; i += 256u) {
+        const float v = logits[i];
+        if (v >= l_thr) {
+            sum_k += expf((v - g_max) * inv_t);
+        }
+    }
+    s_val[tid] = sum_k;
+    __syncthreads();
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) s_val[tid] += s_val[tid + stride];
+        __syncthreads();
+    }
+    const float tot_k = s_val[0];
+
+    if (args.top_p > 0.0f && args.top_p < 1.0f && tot_k > 0.0f) {
+        // Since exp((v - g_max) * inv_t) is monotone in v, binary-search logit cutoff >= l_thr
+        float lo = l_thr;
+        float hi = g_max;
+        const float target_sum = args.top_p * tot_k;
+        for (int it = 0; it < 24; ++it) {
+            const float mid = 0.5f * (lo + hi);
+            float partial = 0.0f;
+            for (uint32_t i = tid; i < n; i += 256u) {
+                const float v = logits[i];
+                if (v >= mid) partial += expf((v - g_max) * inv_t);
+            }
+            s_val[tid] = partial;
+            __syncthreads();
+            for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+                if (tid < stride) s_val[tid] += s_val[tid + stride];
+                __syncthreads();
+            }
+            if (s_val[0] >= target_sum) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        l_thr = lo;
+    }
+    if (tid == 0u) s_thr = l_thr;
+    __syncthreads();
+    const float final_thr = s_thr;
+
+    // Pass 3: thread prefix sums -> find single winning thread -> linear scan inside winning thread
+    float my_w = 0.0f;
+    for (uint32_t i = tid; i < n; i += 256u) {
+        const float v = logits[i];
+        if (v >= final_thr) my_w += expf((v - g_max) * inv_t);
+    }
+    s_val[tid] = my_w;
+    __syncthreads();
+    if (tid == 0u) {
+        float acc = 0.0f;
+        for (uint32_t t = 0u; t < 256u; ++t) {
+            acc += s_val[t];
+            s_val[t] = acc;
+        }
+        const float tot_f = acc;
+        const float u = (args.rand_u01 < 0.0f) ? 0.0f : ((args.rand_u01 >= 1.0f) ? 0.99999994f : args.rand_u01);
+        const float tgt = u * tot_f;
+        uint32_t wtid = 255u;
+        for (uint32_t t = 0u; t < 256u; ++t) {
+            if (s_val[t] >= tgt && (s_val[t] > (t == 0u ? 0.0f : s_val[t - 1u]))) {
+                wtid = t;
+                break;
+            }
+        }
+        s_win_tid = wtid;
+    }
+    __syncthreads();
+
+    if (tid == s_win_tid) {
+        const float tot_f = s_val[255];
+        if (!(tot_f > 0.0f)) {
+            *reinterpret_cast<uint32_t*>(args.out_tok_va) = argmax_i;
+            return;
+        }
+        const float u = (args.rand_u01 < 0.0f) ? 0.0f : ((args.rand_u01 >= 1.0f) ? 0.99999994f : args.rand_u01);
+        const float tgt = u * tot_f;
+        float cdf = (tid == 0u) ? 0.0f : s_val[tid - 1u];
+        uint32_t picked = argmax_i;
+        for (uint32_t i = tid; i < n; i += 256u) {
+            const float v = logits[i];
+            if (v >= final_thr) {
+                cdf += expf((v - g_max) * inv_t);
+                picked = i;
+                if (cdf >= tgt) break;
+            }
+        }
+        *reinterpret_cast<uint32_t*>(args.out_tok_va) = picked;
+    }
+}

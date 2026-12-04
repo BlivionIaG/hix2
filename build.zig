@@ -165,7 +165,21 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/hi2_gemv_rdna2.hip", "hi2_gemv_rdna2", isa_audit_step, &.{
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/common_ops.hip", "common_ops", isa_audit_step, &.{
+        .{ .name = "hix2_rms_norm_f32_to_f16", .max_vgprs = "48" },
+        .{ .name = "hix2_dense_gemv_f16", .max_vgprs = "48", .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_batched_dense_multi", .max_vgprs = "96", .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_moe_weighted_accum_f32", .max_vgprs = "32" },
+        .{ .name = "hix2_moe_weighted_sum_f32", .max_vgprs = "32" },
+        .{ .name = "hix2_copy_f32", .max_vgprs = "16" },
+        .{ .name = "hix2_copy_bytes_u32", .max_vgprs = "24" },
+        .{ .name = "hix2_softcap_argmax_f32", .max_vgprs = "32" },
+        .{ .name = "hix2_softcap_argmax_val_f32", .max_vgprs = "32" },
+        .{ .name = "hix2_batched_softcap_argmax", .max_vgprs = "32" },
+        .{ .name = "hix2_sample_logits_f32", .max_vgprs = "64" },
+    });
+
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/hi2_gemv.hip", "hi2_gemv", isa_audit_step, &.{
         .{
             .name = "hix2_hi2_gemv_f16",
             .max_vgprs = if (is_rdna3) "96" else "64",
@@ -174,7 +188,6 @@ pub fn build(b: *std.Build) void {
     });
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/inkling2_glue.hip", "inkling2_glue", isa_audit_step, &.{
-        .{ .name = "hix2_rms_norm_f32_to_f16", .max_vgprs = "48" },
         .{ .name = "hix2_attn_res_f32", .max_vgprs = "64" },
         .{ .name = "hix2_msg_gate_down_f32", .max_vgprs = "48", .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_msg_gate_mix_f32", .max_vgprs = "48" },
@@ -182,7 +195,6 @@ pub fn build(b: *std.Build) void {
     });
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/inkling2_attn.hip", "inkling2_attn", isa_audit_step, &.{
-        .{ .name = "hix2_dense_gemv_f16", .max_vgprs = "48", .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_kv_prep_f16", .max_vgprs = "64" },
         .{ .name = "hix2_rel_attn_decode_f16", .max_vgprs = "64", .require_insns = &.{DOT2_F16} },
     });
@@ -190,7 +202,6 @@ pub fn build(b: *std.Build) void {
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/inkling2_moe_ops.hip", "inkling2_moe_ops", isa_audit_step, &.{
         .{ .name = "hix2_moe_router_topk8_f32", .max_vgprs = "48" },
         .{ .name = "hix2_softcapped_swiglu_f16", .max_vgprs = "32" },
-        .{ .name = "hix2_moe_weighted_accum_f32", .max_vgprs = "32" },
     });
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/inkling2_paged_attn.hip", "inkling2_paged_attn", isa_audit_step, &.{
@@ -199,17 +210,17 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_rel_attn_split_reduce", .max_vgprs = "32" },
     });
 
-    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/decode_megakernel.hip", "decode_megakernel", isa_audit_step, &.{
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/inkling2_megakernel.hip", "inkling2_megakernel", isa_audit_step, &.{
         .{ .name = "hix2_decode_megakernel", .max_vgprs = "128", .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add", "buffer_load_dwordx4|buffer_load_b128" } },
     });
 
     // Phase 3 Prefill Modules
-    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/dense_gemm_rdna2.hip", "dense_gemm_rdna2", isa_audit_step, &.{
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/dense_gemm.hip", "dense_gemm", isa_audit_step, &.{
         .{ .name = "hix2_dense_gemm_128x128", .max_vgprs = "256", .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_dense_gemm_64x128", .max_vgprs = "256", .require_insns = &.{DOT2_F16} },
     });
 
-    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/hi2_prefill_a8_rdna2.hip", "hi2_prefill_a8_rdna2", isa_audit_step, &.{
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/hi2_prefill_a8.hip", "hi2_prefill_a8", isa_audit_step, &.{
         .{ .name = "hix2_moe_router_topk8_prefill", .max_vgprs = "48" },
         .{ .name = "hix2_moe_sort_tiles_prefill", .max_vgprs = "48" },
         .{ .name = "hix2_moe_fwht_i8_prefill", .max_vgprs = "64" },
@@ -238,18 +249,11 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_moe_accum_prefill", .max_vgprs = "48" },
         .{ .name = "hix2_moe_state_commit", .max_vgprs = "32" },
         .{ .name = "hix2_capture_tap_bf16", .max_vgprs = "16" },
-        .{ .name = "hix2_copy_f32", .max_vgprs = "16" },
         .{ .name = "hix2_final_norm_tap_prefill", .max_vgprs = "32" },
-        .{ .name = "hix2_softcap_argmax_f32", .max_vgprs = "32" },
-        .{ .name = "hix2_softcap_argmax_val_f32", .max_vgprs = "32" },
-        .{ .name = "hix2_moe_weighted_sum_f32", .max_vgprs = "32" },
-        .{ .name = "hix2_copy_bytes_u32", .max_vgprs = "24" },
-        .{ .name = "hix2_sample_logits_f32", .max_vgprs = "64" },
     });
 
     // Phase 4 Batched Multi-Sequence Decode Module
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/inkling2_batched_decode.hip", "inkling2_batched_decode", isa_audit_step, &.{
-        .{ .name = "hix2_batched_dense_multi", .max_vgprs = "96", .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_batched_kv_prep_paged", .max_vgprs = "64" },
         .{ .name = "hix2_batched_rel_attn_split", .max_vgprs = "64", .require_insns = &.{ DOT2_F16, DOT4_I8 } },
         .{ .name = "hix2_batched_rel_attn_reduce", .max_vgprs = "32" },
@@ -260,7 +264,6 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_batched_moe_fwht_scale", .max_vgprs = "64", .require_insns = &.{"ds_bpermute_b32|v_permlanex16_b32|ds_swizzle_b32"} },
         .{ .name = "hix2_batched_hi2_moe", .max_vgprs = "128", .require_insns = &.{ "v_perm_b32", DOT2_F16 } },
         .{ .name = "hix2_batched_moe_accum_sconv_res", .max_vgprs = "48" },
-        .{ .name = "hix2_batched_softcap_argmax", .max_vgprs = "32" },
         .{ .name = "hix2_decode_l3_mq4_fp16", .max_vgprs = "96", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_decode_l3_mq4_i8", .max_vgprs = "96", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_decode_l3_mq8_fp16", .max_vgprs = "128", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_"} },
@@ -339,6 +342,12 @@ pub fn build(b: *std.Build) void {
     });
     const abi_mod = translate_abi.createModule();
 
+    const util_mod = b.createModule(.{
+        .root_source_file = b.path("src/util/util.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -347,6 +356,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "abi", .module = abi_mod },
             .{ .name = "build_options", .module = build_options_mod },
+            .{ .name = "util", .module = util_mod },
         },
     });
 
@@ -375,6 +385,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "abi", .module = abi_mod },
                 .{ .name = "build_options", .module = build_options_mod },
+                .{ .name = "util", .module = util_mod },
             },
         }),
     });
@@ -402,12 +413,17 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{
                 .{ .name = "abi", .module = abi_mod },
-            .{ .name = "build_options", .module = build_options_mod },
+                .{ .name = "build_options", .module = build_options_mod },
+                .{ .name = "util", .module = util_mod },
             },
         }),
+    });
+    const util_tests = b.addTest(.{
+        .root_module = util_mod,
     });
     test_step.dependOn(&b.addRunArtifact(main_tests).step);
     test_step.dependOn(&b.addRunArtifact(elf_tests).step);
     test_step.dependOn(&b.addRunArtifact(st_tests).step);
     test_step.dependOn(&b.addRunArtifact(hi2_tests).step);
+    test_step.dependOn(&b.addRunArtifact(util_tests).step);
 }

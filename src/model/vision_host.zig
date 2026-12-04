@@ -1,6 +1,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const abi = @import("abi");
+const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const vcn = @import("../hal/vcn.zig");
 const ArenaMod = @import("../mem/arena.zig");
@@ -1598,11 +1599,7 @@ pub fn runVisionSuite(
     // Gate V4: VCN Pooled Double-Buffered Parity & Head-to-Head VCN vs CPU Vision Ingest Benchmarks
     if (vctx.probe.hasHardwareJpeg() and vk.nv12_to_cells != null and vk.rgb_to_cells != null) {
         const Timer = struct {
-            fn nowNs() i128 {
-                var ts: linux.timespec = undefined;
-                _ = linux.clock_gettime(.MONOTONIC, &ts);
-                return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
-            }
+            const nowNs = util.common.nowNs;
             fn sortP50Ms(ns: *[5]i64) f64 {
                 std.mem.sort(i64, ns, {}, std.sort.asc(i64));
                 return @as(f64, @floatFromInt(ns[2])) / 1.0e6;

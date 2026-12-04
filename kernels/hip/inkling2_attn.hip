@@ -1,95 +1,15 @@
 #include "hix2_abi.h"
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-#include <math.h>
-#include <stdint.h>
-
-#include "hix2_rdna.h"
+#include "hix2_common.h"
 
 static constexpr int kWave = 32;
-static constexpr int kDenseThreads = 64;
 static constexpr int kKvPrepThreads = 128;
 
-using v2h = __fp16 __attribute__((ext_vector_type(2)));
-
-__device__ __forceinline__ v2h as_v2h(uint32_t x) {
-    return __builtin_bit_cast(v2h, x);
-}
-
-__device__ __forceinline__ uint16_t f2h_bits(float v) {
-    return __builtin_bit_cast(uint16_t, __float2half_rn(v));
-}
-
-__device__ __forceinline__ float h_bits2f(uint16_t b) {
-    return __half2float(__builtin_bit_cast(__half, b));
-}
-
-__device__ __forceinline__ float round_f16_f(float v) {
-    return h_bits2f(f2h_bits(v));
-}
-
-__device__ __forceinline__ uint32_t pack_h2_bits(float lo, float hi) {
-    return static_cast<uint32_t>(f2h_bits(lo)) | (static_cast<uint32_t>(f2h_bits(hi)) << 16);
-}
-
-__device__ __forceinline__ float wave_sum(float v) {
-    #pragma unroll
-    for (int o = kWave / 2; o > 0; o >>= 1) {
-        v += __shfl_xor(v, o, kWave);
-    }
-    return v;
-}
-
-extern "C" __global__ __launch_bounds__(kDenseThreads)
-void hix2_dense_gemv_f16(
-    const uint16_t* __restrict__ x,
-    const uint16_t* __restrict__ w,
-    uint16_t* __restrict__ out_f16,
-    float* __restrict__ out_f32,
-    uint32_t m_tokens,
-    uint32_t n_rows,
-    uint32_t k_cols,
-    uint32_t use_slc) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
-    const uint32_t t = static_cast<uint32_t>(blockIdx.y);
-    if (t >= m_tokens) {
-        return;
-    }
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t wave = tid >> 5;
-    const uint32_t lane = tid & (kWave - 1u);
-    const uint32_t row = static_cast<uint32_t>(blockIdx.x) * 2u + wave;
-    if (row >= n_rows) {
-        return;
-    }
-
-    const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(x + static_cast<uint64_t>(t) * k_cols);
-    const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(w + static_cast<uint64_t>(row) * k_cols);
-    const uint32_t n_pairs = k_cols / 2u;
-
-    float acc = 0.0f;
-    if (use_slc != 0u) {
-        for (uint32_t p = lane; p < n_pairs; p += kWave) {
-            const uint32_t wv = __builtin_nontemporal_load(w_u32 + p);
-            acc = __builtin_amdgcn_fdot2(as_v2h(x_u32[p]), as_v2h(wv), acc, false);
-        }
-    } else {
-        for (uint32_t p = lane; p < n_pairs; p += kWave) {
-            acc = __builtin_amdgcn_fdot2(as_v2h(x_u32[p]), as_v2h(w_u32[p]), acc, false);
-        }
-    }
-    acc = wave_sum(acc);
-    if (lane == 0u) {
-        const uint64_t out_idx = static_cast<uint64_t>(t) * n_rows + row;
-        if (out_f32 != nullptr) {
-            out_f32[out_idx] = acc;
-        }
-        if (out_f16 != nullptr) {
-            out_f16[out_idx] = f2h_bits(acc);
-        }
-    }
-#endif
-}
+#define as_v2h hix2_as_v2h
+#define f2h_bits hix2_f2h_bits
+#define h_bits2f hix2_h_bits2f
+#define round_f16_f hix2_round_f16_f
+#define pack_h2_bits hix2_pack_h2_bits
+#define wave_sum hix2_wave_sum_f32
 
 extern "C" __global__ __launch_bounds__(kKvPrepThreads)
 void hix2_kv_prep_f16(

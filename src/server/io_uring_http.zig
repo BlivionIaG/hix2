@@ -1,6 +1,9 @@
 const std = @import("std");
 const linux = std.os.linux;
+const util = @import("util");
 const api = @import("openai_anthropic.zig");
+
+const writeAllFd = util.common.writeAllFd;
 const tok_mod = @import("../loader/tokenizer.zig");
 const sched = @import("../sched/continuous_batch.zig");
 const decode = @import("../model/inkling2_decode.zig");
@@ -958,15 +961,6 @@ fn connectLoopback(port: u16) !linux.fd_t {
     };
     if (linux.errno(linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return error.ConnectFailed;
     return fd;
-}
-
-fn writeAllFd(fd: linux.fd_t, data: []const u8) !void {
-    var woff: usize = 0;
-    while (woff < data.len) {
-        const wrc = linux.write(fd, data[woff..].ptr, data.len - woff);
-        if (linux.errno(wrc) != .SUCCESS) return error.WriteFailed;
-        woff += wrc;
-    }
 }
 
 fn tcpExchange(allocator: std.mem.Allocator, port: u16, req_bytes: []const u8, expect_substr: []const u8) ![]u8 {

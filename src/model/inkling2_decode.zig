@@ -1,6 +1,6 @@
 const std = @import("std");
-const linux = std.os.linux;
 const abi = @import("abi");
+const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const hi2 = @import("../loader/hi2_repack.zig");
 const ArenaMod = @import("../mem/arena.zig");
@@ -48,11 +48,7 @@ pub const Phase2Kernels = struct {
     moe_accum: hal.KernelDesc,
 };
 
-pub fn nowNs() i128 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
-}
+pub const nowNs = util.common.nowNs;
 
 fn roundNearestEvenF64(x: f64) f64 {
     const r = @round(x);
@@ -76,11 +72,7 @@ pub fn f32ToBf16RtneBits(v: f32) u16 {
     return @truncate(bits >> 16);
 }
 
-fn bf16BitsToF64(b: u16) f64 {
-    const bits: u32 = @as(u32, b) << 16;
-    const f: f32 = @bitCast(bits);
-    return @floatCast(f);
-}
+const bf16BitsToF64 = util.common.bf16BitsToF64;
 
 pub fn compareBf16(got: []const u16, ref: []const u16) layer0.ErrorStats {
     var max_err: f64 = 0.0;
@@ -111,20 +103,7 @@ pub fn computeSplitKv(seq_pos: u32, window: u32) u32 {
     return @as(u32, 1) << sh;
 }
 
-pub fn cosineSimilarityF32(a: []const f32, b: []const f32) f64 {
-    var dot: f64 = 0.0;
-    var na: f64 = 0.0;
-    var nb: f64 = 0.0;
-    for (a, b) |av, bv| {
-        const af: f64 = av;
-        const bf: f64 = bv;
-        dot += af * bf;
-        na += af * af;
-        nb += bf * bf;
-    }
-    const denom = @sqrt(na * nb);
-    return if (denom > 0.0) dot / denom else 0.0;
-}
+pub const cosineSimilarityF32 = util.common.cosineSimilarityF32;
 
 fn evalSconvSingleStepF64(
     x_f32: ?[]const f32,
@@ -1077,71 +1056,6 @@ fn sliceHeadConvF32Alloc(
     return out;
 }
 
-fn repackedToSingleBlob(allocator: std.mem.Allocator, rep: *const hi2.RepackedSlice) ![]align(64) u8 {
-    const align64 = struct {
-        fn up(v: u64) u64 {
-            return (v + 63) & ~@as(u64, 63);
-        }
-    }.up;
-    const hdr_total: u64 = ((@sizeOf(hix2pack.Hi2BlobHeader) + @sizeOf(hix2pack.Hi2BlobExpertRecord)) + 127) & ~@as(usize, 127);
-    const lens = [_]usize{
-        std.mem.sliceAsBytes(rep.w_i3).len,
-        std.mem.sliceAsBytes(rep.w_i4).len,
-        std.mem.sliceAsBytes(rep.w_i2).len,
-        std.mem.sliceAsBytes(rep.row_scale_sorted).len,
-        std.mem.sliceAsBytes(rep.row_id).len,
-        if (rep.inv_col_scale) |ics| std.mem.sliceAsBytes(ics).len else 0,
-        std.mem.sliceAsBytes(&rep.cb2).len,
-        std.mem.sliceAsBytes(&rep.cb4).len,
-        std.mem.sliceAsBytes(rep.row_scale_i8).len,
-    };
-    var tot: u64 = hdr_total;
-    for (lens) |ln| {
-        if (ln > 0) tot += align64(@intCast(ln));
-    }
-    tot = (tot + 127) & ~@as(u64, 127);
-    const blob = try allocator.alignedAlloc(u8, .fromByteUnits(64), @intCast(tot));
-    @memset(blob, 0);
-    const hdr: *hix2pack.Hi2BlobHeader = @ptrCast(blob.ptr);
-    hdr.* = .{ .num_experts = 1 };
-    const rec: *hix2pack.Hi2BlobExpertRecord = @ptrCast(@alignCast(blob.ptr + @sizeOf(hix2pack.Hi2BlobHeader)));
-    var cur: u64 = hdr_total;
-    const put = struct {
-        fn p(dst: []u8, c: *u64, src: []const u8) u64 {
-            if (src.len == 0) return 0;
-            const off = c.*;
-            @memcpy(dst[@intCast(off)..][0..src.len], src);
-            c.* += (@as(u64, @intCast(src.len)) + 63) & ~@as(u64, 63);
-            return off;
-        }
-    }.p;
-    rec.* = .{
-        .w_i3_off = put(blob, &cur, std.mem.sliceAsBytes(rep.w_i3)),
-        .w_i4_off = put(blob, &cur, std.mem.sliceAsBytes(rep.w_i4)),
-        .w_i2_off = put(blob, &cur, std.mem.sliceAsBytes(rep.w_i2)),
-        .row_scale_off = put(blob, &cur, std.mem.sliceAsBytes(rep.row_scale_sorted)),
-        .row_id_off = put(blob, &cur, std.mem.sliceAsBytes(rep.row_id)),
-        .inv_col_scale_off = if (rep.inv_col_scale) |ics| put(blob, &cur, std.mem.sliceAsBytes(ics)) else 0,
-        .cb2_off = put(blob, &cur, std.mem.sliceAsBytes(&rep.cb2)),
-        .cb4_off = put(blob, &cur, std.mem.sliceAsBytes(&rep.cb4)),
-        .w_i3_i8_off = 0,
-        .w_i4_i8_off = 0,
-        .w_i2_i8_off = 0,
-        .row_scale_i8_off = put(blob, &cur, std.mem.sliceAsBytes(rep.row_scale_i8)),
-        .cb3_pack = rep.cb3_pack,
-        .cb2_i8 = rep.cb2_i8,
-        .cb3_i8 = rep.cb3_i8,
-        .cb4_i8 = rep.cb4_i8,
-        .r_total = rep.r_total,
-        .c3 = rep.c3,
-        .c4 = rep.c4,
-        .c2 = rep.c2,
-        .k_pad = rep.k_pad,
-        .has_inv_col_scale = if (rep.inv_col_scale != null) 1 else 0,
-    };
-    return blob;
-}
-
 var warned_mega_ctas_clamp = std.atomic.Value(bool).init(false);
 
 pub fn resolveMegaCtasFrom(simd_count: u32, env_override: ?[]const u8) u32 {
@@ -1454,7 +1368,7 @@ pub const MegaModel = struct {
                 desc_w13_arr[e] = self.packed_experts[e].desc_w13;
                 desc_w2_arr[e] = self.packed_experts[e].desc_w2;
             } else {
-                const b13_full = try repackedToSingleBlob(allocator, &self.packed_experts[e].rep_w13);
+                const b13_full = try hix2pack.buildSingleExpertHi2Blob(allocator, &self.packed_experts[e].rep_w13);
                 defer allocator.free(b13_full);
                 const w1_lo: u16 = @intCast(tp_rank * inter);
                 const w1_hi: u16 = @intCast((tp_rank + 1) * inter);
@@ -1472,7 +1386,7 @@ pub const MegaModel = struct {
                 try self.uploadHi2Blob(allocator, b3_sl, &one_desc, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
                 desc_w3_arr[e] = one_desc[0];
 
-                const b2_full = try repackedToSingleBlob(allocator, &self.packed_experts[e].rep_w2);
+                const b2_full = try hix2pack.buildSingleExpertHi2Blob(allocator, &self.packed_experts[e].rep_w2);
                 defer allocator.free(b2_full);
                 const b2_sl = try hix2pack.sliceKShardedHi2Blob(allocator, b2_full, inter_glob, tp_world, tp_rank);
                 defer allocator.free(b2_sl);

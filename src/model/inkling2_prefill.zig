@@ -1,5 +1,6 @@
 const std = @import("std");
 const abi = @import("abi");
+const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const hi2 = @import("../loader/hi2_repack.zig");
 const ArenaMod = @import("../mem/arena.zig");
@@ -36,73 +37,23 @@ comptime {
     if (@sizeOf(abi.Hix2PrefillMoeAccumArgs) != 64) @compileError("Hix2PrefillMoeAccumArgs size mismatch");
     if (@sizeOf(abi.Hix2PrefillFinalNormArgs) != 48) @compileError("Hix2PrefillFinalNormArgs size mismatch");
     if (@sizeOf(abi.Hix2SoftcapArgmaxArgs) != 24) @compileError("Hix2SoftcapArgmaxArgs size mismatch");
+    if (@sizeOf(abi.Hix2SconvCommitArgs) != 24) @compileError("Hix2SconvCommitArgs size mismatch");
+    if (@sizeOf(abi.Hix2MoeCommitArgs) != 40) @compileError("Hix2MoeCommitArgs size mismatch");
+    if (@sizeOf(abi.Hix2CaptureTapArgs) != 24) @compileError("Hix2CaptureTapArgs size mismatch");
+    if (@sizeOf(abi.Hix2CopyF32Args) != 24) @compileError("Hix2CopyF32Args size mismatch");
+    if (@sizeOf(abi.Hix2MoeWeightedSumF32Args) != 40) @compileError("Hix2MoeWeightedSumF32Args size mismatch");
+    if (@sizeOf(abi.Hix2SoftcapArgmaxValArgs) != 32) @compileError("Hix2SoftcapArgmaxValArgs size mismatch");
 }
 
-const SconvCommitArgs = extern struct {
-    src_f16_va: u64,
-    state_f32_va: u64,
-    m_tokens: u32,
-    hidden_size: u32,
-};
+const SconvCommitArgs = abi.Hix2SconvCommitArgs;
+const MoeCommitArgs = abi.Hix2MoeCommitArgs;
+const CaptureTapArgs = abi.Hix2CaptureTapArgs;
+const CopyF32Args = abi.Hix2CopyF32Args;
+const MoeWeightedSumF32Args = abi.Hix2MoeWeightedSumF32Args;
+const SoftcapArgmaxValArgs = abi.Hix2SoftcapArgmaxValArgs;
 
-const MoeCommitArgs = extern struct {
-    expert_outs_va: u64,
-    router_wts_va: u64,
-    mlp_state_va: u64,
-    m_tokens: u32,
-    hidden_size: u32,
-    top_k: u32,
-    pad: u32 = 0,
-};
-
-const CaptureTapArgs = extern struct {
-    src_f32_va: u64,
-    dst_bf16_va: u64,
-    hidden_size: u32,
-    pad: u32 = 0,
-};
-
-const CopyF32Args = extern struct {
-    src_va: u64,
-    dst_va: u64,
-    count: u32,
-    pad: u32 = 0,
-};
-
-const MoeWeightedSumF16Args = extern struct {
-    expert_outs_va: u64,
-    router_wts_va: u64,
-    out_f16_va: u64,
-    m_tokens: u32,
-    hidden_size: u32,
-    top_k: u32,
-    pad: u32 = 0,
-};
-
-const SoftcapArgmaxValArgs = extern struct {
-    logits_va: u64,
-    out_val_va: u64,
-    out_idx_va: u64,
-    vocab_size: u32,
-    softcap: f32,
-};
-
-pub const SamplingParams = struct {
-    temperature: f32 = 0.0,
-    top_k: u32 = 0,
-    top_p: f32 = 1.0,
-    seed: u64 = 0,
-};
-
-pub fn randU01FromSeed(seed: u64, step: u64) f32 {
-    var z: u64 = seed ^ (step *% 0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
-    z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
-    z = z ^ (z >> 31);
-    const mant: u32 = @truncate((z >> 40) & 0x00FF_FFFF);
-    const u = (@as(f32, @floatFromInt(mant)) + 0.5) / 16777216.0;
-    return @min(0.9999999, @max(1.0e-7, u));
-}
+pub const SamplingParams = util.sampling.SamplingParams;
+pub const randU01FromSeed = util.sampling.randU01FromSeed;
 
 pub const Phase3Kernels = struct {
     dense_gemm_128x128: hal.KernelDesc,
@@ -142,6 +93,8 @@ pub const Phase3Kernels = struct {
     moe_group: ?hal.KernelDesc = null,
     moe_fwht_scale: ?hal.KernelDesc = null,
     hi2_moe: ?hal.KernelDesc = null,
+    batched_dense_multi: ?hal.KernelDesc = null,
+    batched_softcap_argmax: ?hal.KernelDesc = null,
 };
 
 pub fn loadPhase3KernelsForDev(
@@ -154,11 +107,15 @@ pub fn loadPhase3KernelsForDev(
 ) !Phase3Kernels {
     var path_buf: [512]u8 = undefined;
 
-    const dgemm_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/dense_gemm_rdna2.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
+    const common_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/common_ops.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(common_elf);
+    const common_mod = try device.loadHsaco(dev_idx, common_elf);
+
+    const dgemm_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/dense_gemm.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
     defer allocator.free(dgemm_elf);
     const dgemm_mod = try device.loadHsaco(dev_idx, dgemm_elf);
 
-    const pa8_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/hi2_prefill_a8_rdna2.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
+    const pa8_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/hi2_prefill_a8.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
     defer allocator.free(pa8_elf);
     const pa8_mod = try device.loadHsaco(dev_idx, pa8_elf);
 
@@ -170,11 +127,7 @@ pub fn loadPhase3KernelsForDev(
     defer allocator.free(pglue_elf);
     const pglue_mod = try device.loadHsaco(dev_idx, pglue_elf);
 
-    const attn_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/inkling2_attn.hsaco", .{hsaco_dir}), allocator, .limited(8 * 1024 * 1024));
-    defer allocator.free(attn_elf);
-    const attn_mod = try device.loadHsaco(dev_idx, attn_elf);
-
-    const mega_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/decode_megakernel.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
+    const mega_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/inkling2_megakernel.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
     defer allocator.free(mega_elf);
     const mega_mod = try device.loadHsaco(dev_idx, mega_elf);
 
@@ -213,21 +166,23 @@ pub fn loadPhase3KernelsForDev(
         .moe_accum = try device.getKernel(pglue_mod, "hix2_moe_accum_prefill"),
         .moe_state_commit = try device.getKernel(pglue_mod, "hix2_moe_state_commit"),
         .capture_tap_bf16 = try device.getKernel(pglue_mod, "hix2_capture_tap_bf16"),
-        .copy_f32 = try device.getKernel(pglue_mod, "hix2_copy_f32"),
+        .copy_f32 = try device.getKernel(common_mod, "hix2_copy_f32"),
         .final_norm_tap = try device.getKernel(pglue_mod, "hix2_final_norm_tap_prefill"),
-        .softcap_argmax = try device.getKernel(pglue_mod, "hix2_softcap_argmax_f32"),
-        .dense_gemv = try device.getKernel(attn_mod, "hix2_dense_gemv_f16"),
+        .softcap_argmax = try device.getKernel(common_mod, "hix2_softcap_argmax_f32"),
+        .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
         .decode_megakernel = try device.getKernel(mega_mod, "hix2_decode_megakernel"),
         .vis_inject = vis_inject_k,
-        .copy_bytes_u32 = try device.getKernel(pglue_mod, "hix2_copy_bytes_u32"),
-        .sample_logits = try device.getKernel(pglue_mod, "hix2_sample_logits_f32"),
-        .moe_weighted_sum_f32 = try device.getKernel(pglue_mod, "hix2_moe_weighted_sum_f32"),
+        .copy_bytes_u32 = try device.getKernel(common_mod, "hix2_copy_bytes_u32"),
+        .sample_logits = try device.getKernel(common_mod, "hix2_sample_logits_f32"),
+        .moe_weighted_sum_f32 = try device.getKernel(common_mod, "hix2_moe_weighted_sum_f32"),
         .sconv_residual_f32 = try device.getKernel(pglue_mod, "hix2_sconv_residual_f32_prefill"),
         .sconv_state_commit_f32 = try device.getKernel(pglue_mod, "hix2_sconv_state_commit_f32"),
-        .softcap_argmax_val = try device.getKernel(pglue_mod, "hix2_softcap_argmax_val_f32"),
+        .softcap_argmax_val = try device.getKernel(common_mod, "hix2_softcap_argmax_val_f32"),
         .moe_group = try device.getKernel(bdec_mod, "hix2_batched_moe_group"),
         .moe_fwht_scale = try device.getKernel(bdec_mod, "hix2_batched_moe_fwht_scale"),
         .hi2_moe = try device.getKernel(bdec_mod, "hix2_batched_hi2_moe"),
+        .batched_dense_multi = try device.getKernel(common_mod, "hix2_batched_dense_multi"),
+        .batched_softcap_argmax = try device.getKernel(common_mod, "hix2_batched_softcap_argmax"),
     };
 }
 
@@ -1164,22 +1119,22 @@ fn submitVisitStageAandB(
 
     if (v == cfg.loop_start) {
         lst.n_pre = lst.n_blocks;
-        const cp = CopyF32Args{ .src_va = ws.hidden_s.va, .dst_va = ws.pre_hidden_s.va, .count = cur_m_u32 * H };
+        const cp = CopyF32Args{ .src_va = ws.hidden_s.va, .dst_va = ws.pre_hidden_s.va, .count = cur_m_u32 * H, .pad = 0 };
         try m.device.submitKernel(q, k.copy_f32, .{ (cp.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp), null);
     }
     if (ve.has_msgs and ve.layer_idx == cfg.loop_start) {
         lst.n_prev = if (lst.n_blocks > lst.n_pre + 1) (lst.n_blocks - lst.n_pre - 1) else 0;
-        const cp_prev = CopyF32Args{ .src_va = ws.hidden_s.va, .dst_va = ws.prev_hidden_s.va, .count = cur_m_u32 * H };
+        const cp_prev = CopyF32Args{ .src_va = ws.hidden_s.va, .dst_va = ws.prev_hidden_s.va, .count = cur_m_u32 * H, .pad = 0 };
         try m.device.submitKernel(q, k.copy_f32, .{ (cp_prev.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_prev), null);
 
         for (0..lst.n_prev) |b| {
             const b_off = @as(u64, lst.n_pre + 1 + @as(u32, @intCast(b))) * bs_stride * @sizeOf(f32);
             const d_off = @as(u64, b) * bs_stride * @sizeOf(f32);
-            const cp_b = CopyF32Args{ .src_va = ws.block_states_s.va + b_off, .dst_va = ws.prev_blocks_s.va + d_off, .count = cur_m_u32 * H };
+            const cp_b = CopyF32Args{ .src_va = ws.block_states_s.va + b_off, .dst_va = ws.prev_blocks_s.va + d_off, .count = cur_m_u32 * H, .pad = 0 };
             try m.device.submitKernel(q, k.copy_f32, .{ (cp_b.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_b), null);
         }
 
-        const cp_hid = CopyF32Args{ .src_va = ws.pre_hidden_s.va, .dst_va = ws.hidden_s.va, .count = cur_m_u32 * H };
+        const cp_hid = CopyF32Args{ .src_va = ws.pre_hidden_s.va, .dst_va = ws.hidden_s.va, .count = cur_m_u32 * H, .pad = 0 };
         try m.device.submitKernel(q, k.copy_f32, .{ (cp_hid.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_hid), null);
         lst.n_blocks = lst.n_pre;
     }
@@ -1191,6 +1146,7 @@ fn submitVisitStageAandB(
                     .src_f32_va = ws.hidden_s.va + @as(u64, ti) * H * @sizeOf(f32),
                     .dst_bf16_va = ws.verify_taps_s.va + (@as(u64, ti) * NUM_TAPS + ve.tap_slot) * H * @sizeOf(u16),
                     .hidden_size = H,
+                    .pad = 0,
                 };
                 try m.device.submitKernel(q, k.capture_tap_bf16, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cap), null);
             }
@@ -1199,6 +1155,7 @@ fn submitVisitStageAandB(
                 .src_f32_va = ws.hidden_s.va + @as(u64, cur_m - 1) * H * @sizeOf(f32),
                 .dst_bf16_va = m.taps_bf16_slice.va + @as(u64, ve.tap_slot) * H * @sizeOf(u16),
                 .hidden_size = H,
+                .pad = 0,
             };
             try m.device.submitKernel(q, k.capture_tap_bf16, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cap), null);
         }
@@ -1529,7 +1486,7 @@ fn submitVisitD2ToE(
         .block_stride_elems = bs_stride,
     };
     try m.device.submitKernel(q, k.sconv_residual, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null);
-    const scom = SconvCommitArgs{ .src_f16_va = ws.o_out_s.va, .state_f32_va = vis.attn_state_va, .m_tokens = cur_m_u32, .hidden_size = H };
+    const scom = SconvCommitArgs{ .src_va = ws.o_out_s.va, .state_f32_va = vis.attn_state_va, .m_tokens = cur_m_u32, .hidden_size = H };
     try m.device.submitKernel(q, k.sconv_state_commit_f16, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scom), null);
 
     if (lay.is_boundary != 0) lst.n_blocks += 1;
@@ -1907,13 +1864,14 @@ fn runPrefillChunkCoreForSeq(
         try submitVisitD2ToE(m, ws, q, k, seq_idx, v, pos_u32, cur_m, &lst);
 
         if (k.moe_weighted_sum_f32 != null and k.sconv_residual_f32 != null and k.sconv_state_commit_f32 != null) {
-            const mw = MoeWeightedSumF16Args{
+            const mw = MoeWeightedSumF32Args{
                 .expert_outs_va = ws.expert_outs_s.va,
                 .router_wts_va = ws.router_wts_s.va,
-                .out_f16_va = ws.post_attn_s.va,
+                .out_f32_va = ws.post_attn_s.va,
                 .m_tokens = cur_m_u32,
                 .hidden_size = H,
                 .top_k = top_k,
+                .pad = 0,
             };
             try m.device.submitKernel(q, k.moe_weighted_sum_f32.?, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mw), null);
 
@@ -1935,7 +1893,7 @@ fn runPrefillChunkCoreForSeq(
             try m.device.submitKernel(q, k.sconv_residual_f32.?, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pmlp), null);
 
             const pscom = SconvCommitArgs{
-                .src_f16_va = ws.post_attn_s.va,
+                .src_va = ws.post_attn_s.va,
                 .state_f32_va = vis.mlp_state_va,
                 .m_tokens = cur_m_u32,
                 .hidden_size = H,
@@ -1963,6 +1921,7 @@ fn runPrefillChunkCoreForSeq(
                 .m_tokens = cur_m_u32,
                 .hidden_size = H,
                 .top_k = top_k,
+                .pad = 0,
             };
             try m.device.submitKernel(q, k.moe_state_commit, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mcom), null);
         }
@@ -2206,13 +2165,14 @@ fn runPrefillChunkTpCore(
             const k = kernels[r];
             try submitVisitD2ToE(m, ws, queues[r], k, seq_idx, v, pos_u32, cur_m, &lst[r]);
             const mws_k = k.moe_weighted_sum_f32 orelse return error.KernelNotLoaded;
-            const mw = MoeWeightedSumF16Args{
+            const mw = MoeWeightedSumF32Args{
                 .expert_outs_va = ws.expert_outs_s.va,
                 .router_wts_va = ws.router_wts_s.va,
-                .out_f16_va = ws.post_attn_s.va,
+                .out_f32_va = ws.post_attn_s.va,
                 .m_tokens = cur_m_u32,
                 .hidden_size = H,
                 .top_k = top_k,
+                .pad = 0,
             };
             try m.device.submitKernel(queues[r], mws_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mw), null);
         }
@@ -2247,7 +2207,7 @@ fn runPrefillChunkTpCore(
 
             const scom_k = k.sconv_state_commit_f32 orelse return error.KernelNotLoaded;
             const scom = SconvCommitArgs{
-                .src_f16_va = ws.post_attn_s.va,
+                .src_va = ws.post_attn_s.va,
                 .state_f32_va = vis.mlp_state_va,
                 .m_tokens = cur_m_u32,
                 .hidden_size = H,
@@ -3636,7 +3596,7 @@ pub fn runRaggedStep48VisitTp(
             };
             try m.device.submitKernel(queues[r], k.sconv_residual, .{ h_grid, p32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pscr), null);
             const pscom = SconvCommitArgs{
-                .src_f16_va = ws.o_out_s.va + pref_h_off_u16,
+                .src_va = ws.o_out_s.va + pref_h_off_u16,
                 .state_f32_va = pvis.attn_state_va,
                 .m_tokens = P_u32,
                 .hidden_size = H,
@@ -3739,13 +3699,14 @@ pub fn runRaggedStep48VisitTp(
             try submitVisitMoEA8Prefill(m, ws, queues[r], k, v, D_len, P_len);
 
             const mws_k = k.moe_weighted_sum_f32 orelse return error.KernelNotLoaded;
-            const mw = MoeWeightedSumF16Args{
+            const mw = MoeWeightedSumF32Args{
                 .expert_outs_va = ws.expert_outs_s.va,
                 .router_wts_va = ws.router_wts_s.va,
-                .out_f16_va = ws.post_attn_s.va,
+                .out_f32_va = ws.post_attn_s.va,
                 .m_tokens = M_u32,
                 .hidden_size = H,
                 .top_k = top_k,
+                .pad = 0,
             };
             try m.device.submitKernel(queues[r], mws_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mw), null);
         }
@@ -3804,7 +3765,7 @@ pub fn runRaggedStep48VisitTp(
 
             const scom_k = k.sconv_state_commit_f32 orelse return error.KernelNotLoaded;
             const pscom_f32 = SconvCommitArgs{
-                .src_f16_va = ws.post_attn_s.va + pref_h_off_f32,
+                .src_va = ws.post_attn_s.va + pref_h_off_f32,
                 .state_f32_va = pvis.mlp_state_va,
                 .m_tokens = P_u32,
                 .hidden_size = H,
@@ -4080,44 +4041,9 @@ fn loadPhase3TorchRef(allocator: std.mem.Allocator, io: std.Io, path: []const u8
     return res;
 }
 
-fn cosineSimilarityF32(a: []const f32, b: []const f32) f64 {
-    var dot: f64 = 0.0;
-    var na: f64 = 0.0;
-    var nb: f64 = 0.0;
-    for (a, b) |x, y| {
-        const fx: f64 = x;
-        const fy: f64 = y;
-        dot += fx * fy;
-        na += fx * fx;
-        nb += fy * fy;
-    }
-    const denom = @sqrt(na) * @sqrt(nb);
-    return if (denom > 0.0) (dot / denom) else 0.0;
-}
-
-fn cosineSimilarityBf16(a: []const u16, b: []const u16) f64 {
-    var dot: f64 = 0.0;
-    var na: f64 = 0.0;
-    var nb: f64 = 0.0;
-    for (a, b) |xb, yb| {
-        const fx: f64 = @as(f32, @bitCast(@as(u32, xb) << 16));
-        const fy: f64 = @as(f32, @bitCast(@as(u32, yb) << 16));
-        dot += fx * fy;
-        na += fx * fx;
-        nb += fy * fy;
-    }
-    const denom = @sqrt(na) * @sqrt(nb);
-    return if (denom > 0.0) (dot / denom) else 0.0;
-}
-
-fn rankInLogits(logits: []const f32, tok: u32) usize {
-    const val = logits[tok];
-    var rank: usize = 1;
-    for (logits) |v| {
-        if (v > val) rank += 1;
-    }
-    return rank;
-}
+const cosineSimilarityF32 = util.common.cosineSimilarityF32;
+const cosineSimilarityBf16 = util.common.cosineSimilarityBf16;
+const rankInLogits = util.common.rankInLogits;
 
 fn testPrefillParityAndHandoff(
     m: *decode.MegaModel,

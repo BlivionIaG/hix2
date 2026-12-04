@@ -1,18 +1,15 @@
 const std = @import("std");
 const linux = std.os.linux;
 const abi = @import("abi");
+const util = @import("util");
 const hal = @import("../hal/hal.zig");
+
+const nowNs = util.common.nowNs;
 
 comptime {
     if (@sizeOf(abi.Hix2P2pState) != 200) @compileError("Hix2P2pState size mismatch");
     if (@sizeOf(abi.Hix2P2pAllReduceArgs) != 40) @compileError("Hix2P2pAllReduceArgs size mismatch");
     if (@sizeOf(abi.Hix2P2pArgmaxArgs) != 48) @compileError("Hix2P2pArgmaxArgs size mismatch");
-}
-
-fn nowNs() i128 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
 }
 
 pub fn pickBlocks(staged_bytes: usize, world: u32) u32 {
@@ -94,7 +91,6 @@ pub const TpGroup = struct {
             self.gpu_indices[r] = gi;
         }
 
-        const ZeroArgs = extern struct { va: u64, n_words: u32, pad: u32 = 0 };
         const uncached_kind: hal.MemKind = if (topo.backend == .kfd_aql) .device_uncached else .device_cached;
         const stage_bytes = 2 * @as(usize, w) * max_bytes;
         const total_stage_bytes = stage_bytes + abi.HIX2_AR_FLAG_PAGE;
@@ -160,9 +156,10 @@ pub const TpGroup = struct {
             };
             try device.copyH2D(self.state_bufs[r], 0, std.mem.asBytes(&st));
 
-            const z_flag = ZeroArgs{
+            const z_flag = abi.Hix2ZeroU32Args{
                 .va = self.stage_bufs[r].va + stage_bytes,
                 .n_words = abi.HIX2_AR_FLAG_PAGE / 4,
+                .pad = 0,
             };
             try device.submitKernel(self.queues[r], self.zero_u32[r], .{ 4, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&z_flag), &self.sigs[r]);
         }

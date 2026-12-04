@@ -1,10 +1,6 @@
 #include "hix2_abi.h"
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-#include <math.h>
-#include <stdint.h>
-
-#include "hix2_rdna.h"
+#include "hix2_fwht.h"
+#include "hix2_hi2_v4.h"
 
 static constexpr int kWave = 32;
 static constexpr uint32_t kSeedCol = HIX2_SEED_COL;
@@ -13,122 +9,23 @@ static constexpr uint32_t kHeadDim = 128u;
 static constexpr uint32_t kDRel = 16u;
 static constexpr uint32_t kRecBytesI8 = HIX2_KV_INT8_HEAD_BYTES;
 
-using v2h = __fp16 __attribute__((ext_vector_type(2)));
-using v4u32 = uint32_t __attribute__((ext_vector_type(4)));
-using f32x4 = float __attribute__((ext_vector_type(4)));
-
-__device__ __forceinline__ uint32_t readfirst_u32(uint32_t v) {
-#if defined(HIX2_RDNA)
-    return __builtin_amdgcn_readfirstlane(v);
-#else
-    return v;
-#endif
-}
-
-__device__ __forceinline__ void store_nt_f32(float* p, float v) {
-#if defined(HIX2_RDNA)
-    __builtin_nontemporal_store(v, reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>(p)));
-#else
-    *p = v;
-#endif
-}
-
-__device__ __forceinline__ void store_nt_f4(float* p, float a, float b, float c, float d) {
-    const f32x4 v = f32x4{a, b, c, d};
-#if defined(HIX2_RDNA)
-    __builtin_nontemporal_store(v, reinterpret_cast<G_PTR(f32x4)>(reinterpret_cast<uint64_t>(p)));
-#else
-    *reinterpret_cast<f32x4*>(p) = v;
-#endif
-}
-
-__device__ __forceinline__ v2h as_v2h(uint32_t x) {
-    return __builtin_bit_cast(v2h, x);
-}
-
-__device__ __forceinline__ uint16_t f2h_bits(float v) {
-    return __builtin_bit_cast(uint16_t, __float2half_rn(v));
-}
-
-__device__ __forceinline__ float h_bits2f(uint16_t b) {
-    return __half2float(__builtin_bit_cast(__half, b));
-}
-
-__device__ __forceinline__ float round_f16_f(float v) {
-    return h_bits2f(f2h_bits(v));
-}
-
-__device__ __forceinline__ uint32_t pack_h2_bits(float lo, float hi) {
-    return static_cast<uint32_t>(f2h_bits(lo)) | (static_cast<uint32_t>(f2h_bits(hi)) << 16);
-}
-
-__device__ __forceinline__ void unpack_h2_word(uint32_t word, float& lo, float& hi) {
-    lo = h_bits2f(static_cast<uint16_t>(word & 0xFFFFu));
-    hi = h_bits2f(static_cast<uint16_t>(word >> 16));
-}
-
-template <int Mask>
-__device__ __forceinline__ float shfl_xor_f32(float v) {
-#if defined(HIX2_RDNA)
-    return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), (Mask << 10) | 0x1F));
-#else
-    return __shfl_xor(v, Mask, kWave);
-#endif
-}
-
-__device__ __forceinline__ float wave_sum(float v) {
-    v += shfl_xor_f32<16>(v);
-    v += shfl_xor_f32<8>(v);
-    v += shfl_xor_f32<4>(v);
-    v += shfl_xor_f32<2>(v);
-    v += shfl_xor_f32<1>(v);
-    return v;
-}
-
-__device__ __forceinline__ uint32_t v_perm_u32(uint32_t src0, uint32_t src1, uint32_t sel) {
-#if defined(HIX2_RDNA)
-    return __builtin_amdgcn_perm(src0, src1, sel);
-#else
-    uint32_t out = 0u;
-    for (int b = 0; b < 4; ++b) {
-        const uint32_t idx = (sel >> (b * 8)) & 0xFFu;
-        uint32_t byte_val = 0u;
-        if (idx < 4u) {
-            byte_val = (src1 >> (idx * 8u)) & 0xFFu;
-        } else if (idx < 8u) {
-            byte_val = (src0 >> ((idx - 4u) * 8u)) & 0xFFu;
-        } else if (idx == 0x0Cu) {
-            byte_val = 0x00u;
-        } else if (idx >= 0x0Du) {
-            byte_val = 0xFFu;
-        }
-        out |= (byte_val << (b * 8));
-    }
-    return out;
-#endif
-}
-
-__device__ __forceinline__ float dot2_u32(uint32_t a, uint32_t b, float acc) {
-#if defined(HIX2_RDNA)
-    return __builtin_amdgcn_fdot2(as_v2h(a), as_v2h(b), acc, false);
-#else
-    float a0, a1, b0, b1;
-    unpack_h2_word(a, a0, a1);
-    unpack_h2_word(b, b0, b1);
-    return acc + a0 * b0 + a1 * b1;
-#endif
-}
-
-__device__ __forceinline__ uint4 load_uint4_slc(const uint4* __restrict__ p, uint32_t use_slc) {
-#if defined(HIX2_RDNA)
-    if (use_slc != 0u) {
-        const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(p));
-        return make_uint4(v[0], v[1], v[2], v[3]);
-    }
-#endif
-    (void)use_slc;
-    return *p;
-}
+#define readfirst_u32 hix2_readfirst_u32
+#define store_nt_f32 hix2_store_nt_f32
+#define store_nt_f4 hix2_store_nt_f4
+#define as_v2h hix2_as_v2h
+#define f2h_bits hix2_f2h_bits
+#define h_bits2f hix2_h_bits2f
+#define round_f16_f hix2_round_f16_f
+#define pack_h2_bits hix2_pack_h2_bits
+#define unpack_h2_word hix2_unpack_h2_word
+#define shfl_xor_f32 hix2_shfl_xor_f32
+#define wave_sum hix2_wave_sum_f32
+#define v_perm_u32 hix2_v_perm_u32
+#define dot2_u32 hix2_dot2_u32
+#define load_uint4_slc hix2_load_uint4_slc
+#define fwht128_wave32 hix2_fwht128_wave32
+#define hi2_decode8_i3 hix2_decode8_i3
+#define hi2_dot8_decoded hix2_dot8_decoded
 
 __device__ __forceinline__ uint32_t load_u32_slc(const uint32_t* __restrict__ p) {
 #if defined(HIX2_RDNA)
@@ -173,179 +70,6 @@ __device__ __forceinline__ int32_t quant_pack_q4(float v0, float v1, float v2, f
     };
     const uint32_t p = q1(v0) | (q1(v1) << 8) | (q1(v2) << 16) | (q1(v3) << 24);
     return static_cast<int32_t>(p);
-}
-
-// ---------------------------------------------------------------------------
-// 1. Batched Multi-Segment Dense GEMV (FP16 & W8A16 shared weights, batch-invariant)
-// ---------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(128)
-void hix2_batched_dense_multi(Hix2BatchedDenseMultiArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
-    __shared__ uint4 x_lds[HIX2_MAX_BATCH_DECODE][64];
-
-    const uint32_t b_base = static_cast<uint32_t>(blockIdx.y) * HIX2_MAX_BATCH_DECODE;
-    if (args.m_batch == 0u || b_base >= args.m_batch) return;
-    const uint32_t B_rem = args.m_batch - b_base;
-    const uint32_t B = (B_rem > HIX2_MAX_BATCH_DECODE) ? HIX2_MAX_BATCH_DECODE : B_rem;
-
-    uint32_t tile_idx = static_cast<uint32_t>(blockIdx.x);
-    uint32_t seg_i = 0u;
-    for (; seg_i < args.num_segs; ++seg_i) {
-        const uint32_t seg_tiles = (args.segs[seg_i].n_rows + 3u) >> 2;
-        if (tile_idx < seg_tiles) break;
-        tile_idx -= seg_tiles;
-    }
-    if (seg_i >= args.num_segs) return;
-
-    const Hix2BatchedDenseSeg seg = args.segs[seg_i];
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t wave = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    const uint32_t row = tile_idx * 4u + wave;
-    const bool row_valid = (row < seg.n_rows);
-    const uint32_t k_cols = args.k_cols;
-
-    float acc[HIX2_MAX_BATCH_DECODE];
-    #pragma unroll
-    for (uint32_t b = 0u; b < HIX2_MAX_BATCH_DECODE; ++b) acc[b] = 0.0f;
-
-    if (seg.w_scale_va == 0u) {
-        // FP16 path: 256 cols per iteration (32 uint4 per batch row)
-        const uint32_t n_v4_tot = (k_cols + 7u) >> 3;
-        const uint16_t* x_base = reinterpret_cast<const uint16_t*>(seg.x_va) + static_cast<uint64_t>(b_base) * seg.ldx;
-        const uint4* w_row = reinterpret_cast<const uint4*>(
-            reinterpret_cast<const uint16_t*>(seg.w_va) + static_cast<uint64_t>(row) * k_cols);
-
-        for (uint32_t k_v4_base = 0u; k_v4_base < n_v4_tot; k_v4_base += 32u) {
-            const uint32_t total_items = B * 32u;
-            for (uint32_t idx = tid; idx < total_items; idx += 128u) {
-                const uint32_t b = idx >> 5;
-                const uint32_t lv4 = idx & 31u;
-                const uint32_t gv4 = k_v4_base + lv4;
-                x_lds[b][lv4] = (gv4 < n_v4_tot)
-                    ? reinterpret_cast<const uint4*>(x_base + static_cast<uint64_t>(b) * seg.ldx)[gv4]
-                    : make_uint4(0u, 0u, 0u, 0u);
-            }
-            __syncthreads();
-
-            const uint32_t gv4 = k_v4_base + lane;
-            const bool active_k = row_valid && (gv4 < n_v4_tot);
-            const uint4 w4 = active_k ? load_uint4_slc(w_row + gv4, args.use_slc) : make_uint4(0u, 0u, 0u, 0u);
-
-            if (active_k) {
-                for (uint32_t b = 0u; b < B; ++b) {
-                    const uint4 xv = x_lds[b][lane];
-                    float s = acc[b];
-                    s = dot2_u32(xv.x, w4.x, s);
-                    s = dot2_u32(xv.y, w4.y, s);
-                    s = dot2_u32(xv.z, w4.z, s);
-                    s = dot2_u32(xv.w, w4.w, s);
-                    acc[b] = s;
-                }
-            }
-            __syncthreads();
-        }
-
-        if (row_valid) {
-            if (seg.out_f32 != 0u) {
-                float* out_f = reinterpret_cast<float*>(seg.out_va) + static_cast<uint64_t>(b_base) * seg.ldo;
-                for (uint32_t b = 0u; b < B; ++b) {
-                    const float tot = wave_sum(acc[b]);
-                    if (lane == 0u) out_f[static_cast<uint64_t>(b) * seg.ldo + row] = tot;
-                }
-            } else {
-                uint16_t* out_h = reinterpret_cast<uint16_t*>(seg.out_va) + static_cast<uint64_t>(b_base) * seg.ldo;
-                for (uint32_t b = 0u; b < B; ++b) {
-                    const float tot = wave_sum(acc[b]);
-                    if (lane == 0u) out_h[static_cast<uint64_t>(b) * seg.ldo + row] = f2h_bits(tot);
-                }
-            }
-        }
-    } else {
-        // W8A16 path: 512 cols per iteration (32 u8-uint4 weight = 64 f16-uint4 x per batch row)
-        const uint32_t n_v4_w = (k_cols + 15u) >> 4;
-        const uint32_t n_v4_x = (k_cols + 7u) >> 3;
-        const uint16_t* x_base = reinterpret_cast<const uint16_t*>(seg.x_va) + static_cast<uint64_t>(b_base) * seg.ldx;
-        const uint4* w_row = reinterpret_cast<const uint4*>(
-            reinterpret_cast<const uint8_t*>(seg.w_va) + static_cast<uint64_t>(row) * k_cols);
-
-        for (uint32_t k_v4_base = 0u; k_v4_base < n_v4_w; k_v4_base += 32u) {
-            const uint32_t x_v4_base = k_v4_base * 2u;
-            const uint32_t total_items = B * 64u;
-            for (uint32_t idx = tid; idx < total_items; idx += 128u) {
-                const uint32_t b = idx >> 6;
-                const uint32_t lv4 = idx & 63u;
-                const uint32_t gxv4 = x_v4_base + lv4;
-                x_lds[b][lv4] = (gxv4 < n_v4_x)
-                    ? reinterpret_cast<const uint4*>(x_base + static_cast<uint64_t>(b) * seg.ldx)[gxv4]
-                    : make_uint4(0u, 0u, 0u, 0u);
-            }
-            __syncthreads();
-
-            const uint32_t gv4_w = k_v4_base + lane;
-            const bool active_k = row_valid && (gv4_w < n_v4_w);
-            if (active_k) {
-                const uint4 w4 = load_uint4_slc(w_row + gv4_w, args.use_slc);
-                const uint32_t neg1152 = 0xE480E480u;
-                auto dec_pair = [&](uint32_t w_u8_4, uint32_t sel) -> uint32_t {
-#if defined(HIX2_RDNA)
-                    const __half2 h = __hadd2(
-                        __builtin_bit_cast(__half2, v_perm_u32(0x64646464u, w_u8_4, sel)),
-                        __builtin_bit_cast(__half2, neg1152));
-                    return __builtin_bit_cast(uint32_t, h);
-#else
-                    const uint32_t i0 = sel & 0xFFu;
-                    const uint32_t i1 = (sel >> 16) & 0xFFu;
-                    const float v0 = static_cast<float>(static_cast<int32_t>((w_u8_4 >> (i0 * 8u)) & 0xFFu) - 128);
-                    const float v1 = static_cast<float>(static_cast<int32_t>((w_u8_4 >> (i1 * 8u)) & 0xFFu) - 128);
-                    return pack_h2_bits(v0, v1);
-#endif
-                };
-                const uint32_t d0 = dec_pair(w4.x, 0x04010400u);
-                const uint32_t d1 = dec_pair(w4.x, 0x04030402u);
-                const uint32_t d2 = dec_pair(w4.y, 0x04010400u);
-                const uint32_t d3 = dec_pair(w4.y, 0x04030402u);
-                const uint32_t d4 = dec_pair(w4.z, 0x04010400u);
-                const uint32_t d5 = dec_pair(w4.z, 0x04030402u);
-                const uint32_t d6 = dec_pair(w4.w, 0x04010400u);
-                const uint32_t d7 = dec_pair(w4.w, 0x04030402u);
-
-                for (uint32_t b = 0u; b < B; ++b) {
-                    const uint4 xa = x_lds[b][lane * 2u + 0u];
-                    const uint4 xb = x_lds[b][lane * 2u + 1u];
-                    float s = acc[b];
-                    s = dot2_u32(xa.x, d0, s);
-                    s = dot2_u32(xa.y, d1, s);
-                    s = dot2_u32(xa.z, d2, s);
-                    s = dot2_u32(xa.w, d3, s);
-                    s = dot2_u32(xb.x, d4, s);
-                    s = dot2_u32(xb.y, d5, s);
-                    s = dot2_u32(xb.z, d6, s);
-                    s = dot2_u32(xb.w, d7, s);
-                    acc[b] = s;
-                }
-            }
-            __syncthreads();
-        }
-
-        if (row_valid) {
-            const float row_sc = reinterpret_cast<const float*>(seg.w_scale_va)[row];
-            if (seg.out_f32 != 0u) {
-                float* out_f = reinterpret_cast<float*>(seg.out_va) + static_cast<uint64_t>(b_base) * seg.ldo;
-                for (uint32_t b = 0u; b < B; ++b) {
-                    const float tot = wave_sum(acc[b]) * row_sc;
-                    if (lane == 0u) out_f[static_cast<uint64_t>(b) * seg.ldo + row] = tot;
-                }
-            } else {
-                uint16_t* out_h = reinterpret_cast<uint16_t*>(seg.out_va) + static_cast<uint64_t>(b_base) * seg.ldo;
-                for (uint32_t b = 0u; b < B; ++b) {
-                    const float tot = wave_sum(acc[b]) * row_sc;
-                    if (lane == 0u) out_h[static_cast<uint64_t>(b) * seg.ldo + row] = f2h_bits(tot);
-                }
-            }
-        }
-    }
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -837,33 +561,6 @@ void hix2_batched_moe_group(Hix2BatchedMoeGroupArgs args) {
 // ---------------------------------------------------------------------------
 // 7. Batched MoE FWHT-128 DPP + Optional Softcapped SwiGLU: grid=(pairs), block=(256)
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ void fwht128_wave32(
-    float v0, float v1, float v2, float v3, int lane,
-    float& r0, float& r1, float& r2, float& r3) {
-    const float a0 = v0 + v1;
-    const float a1 = v0 - v1;
-    const float a2 = v2 + v3;
-    const float a3 = v2 - v3;
-    float b0 = a0 + a2;
-    float b1 = a1 + a3;
-    float b2 = a0 - a2;
-    float b3 = a1 - a3;
-
-    #pragma unroll
-    for (int bit = 1; bit < kWave; bit <<= 1) {
-        const float sgn = (lane & bit) ? -1.0f : 1.0f;
-        b0 = sgn * b0 + __shfl_xor(b0, bit, kWave);
-        b1 = sgn * b1 + __shfl_xor(b1, bit, kWave);
-        b2 = sgn * b2 + __shfl_xor(b2, bit, kWave);
-        b3 = sgn * b3 + __shfl_xor(b3, bit, kWave);
-    }
-
-    constexpr float inv_sqrt128 = 0.08838834764831844f;
-    r0 = b0 * inv_sqrt128;
-    r1 = b1 * inv_sqrt128;
-    r2 = b2 * inv_sqrt128;
-    r3 = b3 * inv_sqrt128;
-}
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_batched_moe_fwht_scale(Hix2BatchedMoeFwhtArgs args) {
@@ -931,57 +628,6 @@ void hix2_batched_moe_fwht_scale(Hix2BatchedMoeFwhtArgs args) {
 // ---------------------------------------------------------------------------
 // 8. Grouped HI2 v4.1 Batched GEMV (shared weights, unified decode8 path -> bit-exact)
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ uint32_t hi2_decode_i3_pair(
-    uint32_t m2, uint32_t s2,
-    uint32_t pos_lo, uint32_t pos_hi, uint32_t neg_lo, uint32_t neg_hi) {
-    const uint32_t m0 = m2 & 3u;
-    const uint32_t m1 = (m2 >> 2) & 3u;
-    const uint32_t m_sel = m0 | ((m0 + 4u) << 8) | (m1 << 16) | ((m1 + 4u) << 24);
-    const uint32_t p = v_perm_u32(pos_hi, pos_lo, m_sel);
-    const uint32_t n = v_perm_u32(neg_hi, neg_lo, m_sel);
-    const uint32_t s_sel = 0x03020100u | ((s2 & 1u) * 0x0404u) | ((s2 & 2u) << 17) | ((s2 & 2u) << 25);
-    return v_perm_u32(n, p, s_sel);
-}
-
-__device__ __forceinline__ uint32_t hi2_decode_i3_pair_sym(
-    uint32_t m2, uint32_t s2, uint32_t pos_lo, uint32_t pos_hi) {
-    const uint32_t m0 = m2 & 3u;
-    const uint32_t m1 = (m2 >> 2) & 3u;
-    const uint32_t m_sel = m0 | ((m0 + 4u) << 8) | (m1 << 16) | ((m1 + 4u) << 24);
-    const uint32_t p = v_perm_u32(pos_hi, pos_lo, m_sel);
-    const uint32_t sign_xor = ((s2 & 1u) << 15) | ((s2 & 2u) << 30);
-    return p ^ sign_xor;
-}
-
-__device__ __forceinline__ void hi2_decode8_i3(
-    uint32_t w, uint32_t s16, bool sym,
-    uint32_t pos_lo, uint32_t pos_hi, uint32_t neg_lo, uint32_t neg_hi,
-    uint32_t (&d)[8]) {
-    if (sym) {
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            d[i] = hi2_decode_i3_pair_sym(w >> (4 * i), s16 >> (2 * i), pos_lo, pos_hi);
-        }
-    } else {
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            d[i] = hi2_decode_i3_pair(w >> (4 * i), s16 >> (2 * i), pos_lo, pos_hi, neg_lo, neg_hi);
-        }
-    }
-}
-
-__device__ __forceinline__ float hi2_dot8_decoded(
-    const uint32_t (&d)[8], const uint4 xa, const uint4 xb, float acc) {
-    acc = dot2_u32(d[0], xa.x, acc);
-    acc = dot2_u32(d[1], xa.y, acc);
-    acc = dot2_u32(d[2], xa.z, acc);
-    acc = dot2_u32(d[3], xa.w, acc);
-    acc = dot2_u32(d[4], xb.x, acc);
-    acc = dot2_u32(d[5], xb.y, acc);
-    acc = dot2_u32(d[6], xb.z, acc);
-    acc = dot2_u32(d[7], xb.w, acc);
-    return acc;
-}
 
 extern "C" __global__ __launch_bounds__(64)
 void hix2_batched_hi2_moe(Hix2BatchedHi2MoeArgs args) {
@@ -1191,54 +837,6 @@ void hix2_batched_moe_accum_sconv_res(Hix2BatchedMoeAccumSconvResArgs args) {
 
     const uint64_t idx = static_cast<uint64_t>(b) * H + c;
     reinterpret_cast<float*>(args.hidden_va)[idx] = reinterpret_cast<const float*>(args.residual_va)[idx] + pm;
-}
-
-// ---------------------------------------------------------------------------
-// 10. Batched Softcap + Deterministic Argmax: grid=(m_batch), block=(256)
-// ---------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(256)
-void hix2_batched_softcap_argmax(Hix2BatchedSoftcapArgmaxArgs args) {
-    __shared__ float s_val[256];
-    __shared__ uint32_t s_idx[256];
-
-    const uint32_t b = static_cast<uint32_t>(blockIdx.x);
-    if (b >= args.m_batch) return;
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t n = args.vocab_size;
-    const float sc = args.softcap;
-    float* logits = reinterpret_cast<float*>(args.logits_va) + static_cast<uint64_t>(b) * n;
-
-    float bv = -1.0e30f;
-    uint32_t bi = 0xFFFFFFFFu;
-    for (uint32_t i = tid; i < n; i += 256u) {
-        float v = logits[i];
-        if (sc > 0.0f) {
-            v = tanhf(v / sc) * sc;
-            logits[i] = v;
-        }
-        if (v > bv || (v == bv && i < bi)) {
-            bv = v;
-            bi = i;
-        }
-    }
-    s_val[tid] = bv;
-    s_idx[tid] = bi;
-    __syncthreads();
-
-    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
-        if (tid < stride) {
-            const float ov = s_val[tid + stride];
-            const uint32_t oi = s_idx[tid + stride];
-            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
-                s_val[tid] = ov;
-                s_idx[tid] = oi;
-            }
-        }
-        __syncthreads();
-    }
-    if (tid == 0u) {
-        reinterpret_cast<uint32_t*>(args.out_tok_va)[b] = s_idx[0];
-    }
 }
 
 // ---------------------------------------------------------------------------

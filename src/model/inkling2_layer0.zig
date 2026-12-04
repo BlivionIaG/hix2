@@ -1,5 +1,6 @@
 const std = @import("std");
 const abi = @import("abi");
+const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const hi2 = @import("../loader/hi2_repack.zig");
 const cfg = @import("inkling2_config.zig").Inkling2Config;
@@ -39,9 +40,7 @@ pub fn detF16Bits(seed: u64, idx: usize, step: f32) u16 {
     return @bitCast(@as(f16, @floatCast(detF32(seed, idx, step))));
 }
 
-pub fn f16BitsToF64(b: u16) f64 {
-    return @floatCast(@as(f16, @bitCast(b)));
-}
+pub const f16BitsToF64 = util.common.f16BitsToF64;
 
 pub fn roundF16(v: f64) f64 {
     const h: f16 = @floatCast(v);
