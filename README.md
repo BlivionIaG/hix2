@@ -1,6 +1,6 @@
 # hix2
 
-Zero-ROCm, bare-metal Zig `0.17.1` inference engine for AMD RDNA2 (`gfx1030`) GPUs, built for **Inkling-2-Mini** (`inkling2_loop`, Vision + Text + DSpark/MTP) and **HI2 v4.1** (`BlivionIaG/hi2`) at **TP = 1, 2, 4**.
+Zero-ROCm, bare-metal Zig `0.17.1` inference engine for AMD RDNA2 (`gfx1030`–`gfx1036`) and RDNA3 (`gfx1100`–`gfx1103`, experimental) GPUs, built for **Inkling-2-Mini** (`inkling2_loop`, Vision + Text + DSpark/MTP) and **HI2 v4.1** (`BlivionIaG/hi2`) at **TP = 1, 2, 4**.
 
 ## Architecture at a Glance
 
@@ -10,20 +10,22 @@ flowchart LR
     H -->|"enqueue / deltas"| S["Continuous Batch Scheduler + RadixTree"]
     S -->|"VCN 3.0 + Queue 1"| V["23-Block ViT"]
     S -->|"TP=1,2,4 Draft"| D["DSpark Speculator"]
-    S -->|"Single-Process /dev/kfd AQL + Peer BAR"| K["gfx1030 Wave32 Kernels (.hsaco)"]
+    S -->|"Single-Process /dev/kfd AQL + Peer BAR"| K["Wave32 RDNA2/RDNA3 Kernels (.hsaco)"]
     H -->|"Optional Host Telemetry"| E["eBPF / KFD Watchdog"]
 ```
 
 - **Zero-ROCm Production Runtime:** Pure Zig `0.17.1` host (`zero_rocm_maps=true`) talking directly to `/dev/kfd` usermode AQL queues and 64-bit PCIe doorbells — shipped as a native glibc binary, a `17MB` static `x86_64-linux-musl` (`x86_64_v3`) binary, and a `28.9MB` distroless container (`gcr.io/distroless/static-debian13:nonroot`, auto-published to GHCR on `v*` tag releases via `.github/workflows/release.yml`).
-- **Offline Wave32 RDNA2 Kernels & Single-Copy HI2 Weights:** `92` offline `.hsaco` kernels (`0B` register scratch, `v_dot2_f32_f16`, `sdot4`, `v_perm_b32`, zero-LDS `FWHT-128`, Infinity Cache L3 Split-KV up to `128K`+ context) operating on a **single** K-first SoA HI2 weight copy on disk and in VRAM (`--moe-prefill-act int8|fp16`, default `int8`).
-- **Zero-Intermediate Decode, Ragged Prefill & Preemptive Scheduler:** Persistent 72-CU megakernel spanning all 48 visits with inline P2P push/reduce (`TP=1, 2, 4`), single-pass wide batched decode (`B=1..64`), ragged prefill+decode fusion, automatic LRU radix/snapshot eviction, KV OOM preemption & requeue, and async Queue 1 ViT embed injection (`VIS_OUT_SLOTS=4`).
-- **Zero-Copy VCN 3.0 Hardware Media & Native APIs:** Bare-metal `/dev/dri/renderD*` VCN 3.0 JPEG/MJPEG decode -> PRIME `dma-buf` -> `AMDKFD_IOC_IMPORT_DMABUF` -> Wave32 `nv12_to_cells`/`rgb_to_cells` -> ViT, served by a hardened Linux `io_uring` server (`/health`, `/metrics`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`, `/v1/messages`) with disconnect cancellation and structured `400`/`413`/`422`/`500` errors.
+- **Offline Wave32 RDNA2/RDNA3 Kernels & Single-Copy HI2 Weights:** Offline `.hsaco` kernels (`-Dgpu-arch=auto`, `0B` register scratch, `v_dot2_f32_f16`, `sdot4`/`sudot4`, `v_perm_b32`, zero-LDS `FWHT-128`, Infinity Cache L3 Split-KV up to `128K`+ context, small-BAR KFD blit fallback) operating on a **single** K-first SoA HI2 weight copy on disk and in VRAM (`--moe-prefill-act int8|fp16`, default `int8`).
+- **Zero-Intermediate Decode, Ragged Prefill & Preemptive Scheduler:** Persistent CU-auto-sized megakernel (`simd_count / 2` CTAs, optional `HIX2_MEGA_CTAS` override) spanning all 48 visits with inline P2P push/reduce (`TP=1, 2, 4`), single-pass wide batched decode (`B=1..64`), ragged prefill+decode fusion, automatic LRU radix/snapshot eviction, KV OOM preemption & requeue, and async Queue 1 ViT embed injection (`VIS_OUT_SLOTS=4`).
+- **Zero-Copy VCN 3.0 Hardware Media & Native APIs:** Bare-metal `/dev/dri/renderD*` VCN 3.0 JPEG/MJPEG decode -> PRIME `dma-buf` -> `AMDKFD_IOC_IMPORT_DMABUF` -> Wave32 `nv12_to_cells`/`rgb_to_cells` -> ViT on RDNA2 (RDNA3 falls back to CPU image decode until VCN 4.0 support lands), served by a hardened Linux `io_uring` server (`/health`, `/metrics`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`, `/v1/messages`) with disconnect cancellation and structured `400`/`413`/`422`/`500` errors.
 
 > **Note:** An optional `--backend hip` (`dlopen("libamdhip64.so")`) path exists in native glibc builds strictly for profiler (`rocprofv3`/`rocprof`) and debugger (`rocgdb`) compatibility and is disabled in static `musl`/distroless builds.
 
 ## Requirements
 
-- **Runtime:** Linux x86_64 kernel with `/dev/kfd` and `/dev/dri` access (`RLIMIT_MEMLOCK=unlimited`), AMD RDNA2 (`gfx1030`, e.g., Radeon PRO V620). **No ROCm runtime installation required.**
+- **Runtime:** Linux x86_64 kernel with `/dev/kfd` and `/dev/dri` access (`RLIMIT_MEMLOCK=unlimited`). **No ROCm runtime installation required.**
+  - **RDNA 2 (Qualified):** `gfx1030`–`gfx1036` (verified on Radeon PRO V620 `gfx1030`, `TP=1, 2, 4`, VCN 3.0).
+  - **RDNA 3 (Experimental):** `gfx1100`–`gfx1103` (compute/decode/prefill/DSpark verified on RX 7900 XTX `gfx1100`; VCN 4.0 hardware media decode pending). Published `:latest` container images target `gfx1030` by default — rebuild with `--build-arg GPU_ARCH=gfx1100` for RDNA3.
 - **Building from source:** Zig `0.17.1`, AMDGPU LLVM/clang toolchain (`clang`, `llvm-mc`, `ld.lld`, `llvm-objdump`, `llvm-readelf`), and Python 3 (offline ISA audit / PR tooling).
 
 ## Quick Start
@@ -53,8 +55,10 @@ docker run --rm -p 8000:8000 \
 ### 2. Build from Source
 
 ```bash
-# Native binary + offline RDNA2 .hsaco kernels + ISA audit + unit tests
+# Native binary + offline RDNA2/RDNA3 .hsaco kernels (-Dgpu-arch=auto) + ISA audit + unit tests
 zig build -Doptimize=ReleaseFast
+# Or target a specific GPU arch explicitly (gfx1030..gfx1036, gfx1100..gfx1103):
+# zig build -Doptimize=ReleaseFast -Dgpu-arch=gfx1100
 zig build isa-audit
 zig build test --summary all
 
@@ -62,6 +66,7 @@ zig build test --summary all
 zig build ebpf
 zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3
 docker build --target prebuilt -t hix2:distroless .
+# Or full multi-stage build for RDNA3: docker build --build-arg GPU_ARCH=gfx1100 -t hix2:rdna3 .
 ```
 
 ### 3. Direct Serve (HF Hub, Local Dir, or `.hix2pack`)
@@ -118,6 +123,7 @@ Full hardware receipts, ABBA measurements, and per-kernel ISA tables are in [doc
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Hardware utilization, HAL & `/dev/kfd` design, HI2 v4.1 ISA layout, 48-visit megakernel, P2P TP, and server internals
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Complete verified performance matrices and parity receipts
 - [docs/RDNA2_ISA_QUICKREF.md](docs/RDNA2_ISA_QUICKREF.md) — Official RDNA2 (`gfx1030`) ISA quick reference (`specs/README.md`)
+- [docs/RDNA3_ISA_QUICKREF.md](docs/RDNA3_ISA_QUICKREF.md) — Official RDNA3 (`gfx1100`) ISA quick reference (incl. WMMA/BF16 & RDNA2 -> RDNA3 deltas)
 - [CONTRIBUTING.md](CONTRIBUTING.md) — PR validation contract, numerical quality gates, and ABBA workflow
 - [AGENTS.md](AGENTS.md) — Operational guide and remote test-server workflow for agents/maintainers
 

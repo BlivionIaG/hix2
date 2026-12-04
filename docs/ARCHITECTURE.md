@@ -1,7 +1,7 @@
-# `hix2` Architecture Reference: Bare-Metal RDNA2 (`gfx1030`) Inference Engine
+# `hix2` Architecture Reference: Bare-Metal RDNA2 / RDNA3 Inference Engine
 
-- **Status:** Verified on `par1-cs25` (`gfx1030`, `TP=1, 2, 4`, VCN 3.0 zero-copy media, Zero-ROCm Distroless)
-- **Target Hardware:** AMD Radeon PRO V620 (`gfx1030`, Navi21 / RDNA2), `TP = 1, 2, 4` on `par1-cs25` (`192.168.1.84`)
+- **Status:** RDNA2 qualified on `par1-cs25` (`gfx1030`, `TP=1, 2, 4`, VCN 3.0 zero-copy media, Zero-ROCm Distroless); RDNA3 experimental (`gfx1100`–`gfx1103`, compute/decode/prefill/DSpark verified on RX 7900 XTX `gfx1100`, VCN 4.0 pending)
+- **Target Hardware:** AMD RDNA2 (`gfx1030`–`gfx1036`, e.g., Radeon PRO V620 on `par1-cs25`, `TP = 1, 2, 4`) and RDNA3 (`gfx1100`–`gfx1103`, e.g., RX 7900 XTX)
 - **Target Model & Quantization:** `thinkingmachines/Inkling-2-Mini` (`inkling2_loop`, full multimodal Vision + Text + DSpark/MTP) quantized with `BlivionIaG/hi2` v4.0/v4.1 (`hi2v4_*`)
 - **Host Stack:** Zig `0.17.1` (`.dependencies = .{}`) + AMD `clang 23` / `llvm-mc` / `ld.lld` (`.s` ISA + minimal HIP-C++ -> `.hsaco`) + C eBPF probes
 
@@ -39,7 +39,7 @@
 5. **Bit-exactness & qualification:** Dual `DeviceHAL` (`kfd_aql` + `hip_thin`) executing identical `.hsaco` objects so every kernel can be verified bit-for-bit against `vllm-rocm-less` from day 1.
 
 ### Non-Goals
-- Multi-vendor portability (no NVIDIA CUDA, no Apple Metal, no CDNA/MFMA, no RDNA3 WMMA).
+- Multi-vendor portability (no NVIDIA CUDA, no Apple Metal, no CDNA/MFMA; RDNA3 currently executes portable Wave32 VALU/`v_dot2_f32_f16`/`v_dot4_i32_iu8` without WMMA yet).
 - Runtime JIT compilation (no Triton, no `amd_comgr` / `hiprtc` in production).
 - Dynamic graph frameworks or generic autograd tensors.
 
@@ -374,20 +374,22 @@ hix2/
 │   ├── MANUAL.md              # Operator manual (deployment, CLI/env reference, API/metrics, troubleshooting)
 │   ├── ARCHITECTURE.md        # Architecture reference (this document)
 │   ├── BENCHMARKS.md          # Hardware performance matrices & receipts
-│   └── RDNA2_ISA_QUICKREF.md  # Generated RDNA2 ISA quick reference
+│   ├── RDNA2_ISA_QUICKREF.md  # Generated RDNA2 ISA quick reference
+│   └── RDNA3_ISA_QUICKREF.md  # Generated RDNA3 ISA quick reference (incl. WMMA/BF16 & RDNA2 deltas)
 ├── abi/
 │   └── hix2_abi.h             # Single-source-of-truth ABI structs shared by Zig host and HIP kernels
 ├── specs/
-│   └── README.md              # Local AMD RDNA2 ISA XML/PDF & AMDGPUUsage specification notes
+│   └── README.md              # Local AMD RDNA2/RDNA3 ISA XML/PDF & AMDGPUUsage specification notes
 ├── tools/
 │   ├── pr_receipt.py          # PR receipt & ABBA benchmark harness
-│   ├── query_isa.py           # RDNA2 XML ISA query & quickref generator
+│   ├── query_isa.py           # Multi-arch RDNA2/RDNA3 XML ISA query & quickref generator
 │   └── gen_layer0_ref.py      # / gen_phase2_ref.py / gen_phase3_ref.py (FP64/PyTorch parity fixtures)
 ├── kernels/
-│   ├── hip/                   # Offline Wave32 .hsaco kernels (decode_megakernel, fwht128_dpp, hi2_gemv_rdna2,
-│   │                          #   hi2_prefill_a8_rdna2, dense_gemm_rdna2, inkling2_{attn,paged_attn,
+│   ├── hip/                   # Offline Wave32 .hsaco kernels (hix2_rdna.h, decode_megakernel, fwht128_dpp,
+│   │                          #   hi2_gemv_rdna2, hi2_prefill_a8_rdna2, dense_gemm_rdna2, inkling2_{attn,paged_attn,
 │   │                          #   batched_decode,prefill_attn,prefill_glue,glue,moe_ops,vit,dspark}, p2p_allreduce)
-│   └── check_isa.py           # Build-time ELF audit: asserts VGPR <= budget, scratch_size == 0, forbidden insns
+│   ├── check_isa.py           # Build-time ELF audit (--arch): asserts VGPR/occupancy, scratch_size == 0, forbidden insns
+│   └── test_check_isa.py      # Live LLVM VGPR/occupancy probe suite across all 11 RDNA2 & RDNA3 targets
 ├── ebpf/
 │   └── kfd_watch.bpf.c        # GPL-2.0-only non-BTF tracepoint/kprobe watchdog
 └── src/
@@ -401,7 +403,7 @@ hix2/
 ```
 
 ### 10.2 Build-Time ISA & Quality Gates (`zig build`)
-Every `.hsaco` compiled by `build.zig` automatically passes `check_isa.py` (`llvm-objdump --mcpu=gfx1030 -d` + `llvm-readelf`):
+Every `.hsaco` compiled by `build.zig` automatically passes `check_isa.py --arch <gpu-arch>` (`llvm-objdump --mcpu=<gpu-arch> -d` + `llvm-readelf`, verified in CI across all 11 `gfx1030`–`gfx1036` and `gfx1100`–`gfx1103` targets via `kernels/test_check_isa.py`):
 - **Budget & spill check:** Enforces per-kernel VGPR caps (e.g., `<= 128` on `hix2_decode_megakernel`, `<= 48` on glue/ViT packing) and hard-fails on any `scratch_segment_size > 0`.
 - **Forbidden-instruction audit:** Fails if `flat_load_` appears in prefill attention, L3 combine, L3 multi-query decode, P2P collective kernels, or ViT cell-packing kernels (`hix2_vit_rgb_to_cells`, `hix2_vit_nv12_to_cells`).
 - **KFD eviction telemetry gate:** Every GPU verification run checks `kfd_evicted_ms_delta=0 ms`.
