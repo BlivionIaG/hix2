@@ -122,8 +122,10 @@ Full hardware receipts, ABBA measurements, and per-kernel ISA tables are in [doc
 - [docs/MANUAL.md](docs/MANUAL.md) — Operator manual: deployment, CLI flags, `HIX2_*` env vars, API/media reference, diagnostics, and troubleshooting
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Hardware utilization, HAL & `/dev/kfd` design, HI2 v4.1 ISA layout, 48-visit megakernel, P2P TP, and server internals
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Complete verified performance matrices and parity receipts
-- [docs/RDNA2_ISA_QUICKREF.md](docs/RDNA2_ISA_QUICKREF.md) — Official RDNA2 (`gfx1030`) ISA quick reference (`specs/README.md`)
-- [docs/RDNA3_ISA_QUICKREF.md](docs/RDNA3_ISA_QUICKREF.md) — Official RDNA3 (`gfx1100`) ISA quick reference (incl. WMMA/BF16 & RDNA2 -> RDNA3 deltas)
+- [docs/RDNA1_ISA_QUICKREF.md](docs/RDNA1_ISA_QUICKREF.md) — Official RDNA1 (`gfx1010`/`gfx1011` BC-160/`gfx1012`) ISA quick reference, LLVM dot-op matrix, VCN 2.0 & cache notes (`specs/README.md`)
+- [docs/RDNA2_ISA_QUICKREF.md](docs/RDNA2_ISA_QUICKREF.md) — Official RDNA2 (`gfx1030`) ISA quick reference, VCN 3.0 & 128 MiB Infinity Cache hierarchy (`specs/README.md`)
+- [docs/RDNA3_ISA_QUICKREF.md](docs/RDNA3_ISA_QUICKREF.md) — Official RDNA3 (`gfx1100`) ISA quick reference, WMMA/BF16, RDNA2 -> RDNA3 deltas, VCN 4.0 & Infinity Cache hierarchy
+- [docs/RDNA35_ISA_QUICKREF.md](docs/RDNA35_ISA_QUICKREF.md) — Official RDNA3.5 (`gfx1151` Strix Halo) ISA quick reference, XML diff, and APU/MALL/VCN 4.0.6 deltas (`specs/README.md`)
 - [CONTRIBUTING.md](CONTRIBUTING.md) — PR validation contract, numerical quality gates, and ABBA workflow
 - [AGENTS.md](AGENTS.md) — Operational guide and remote test-server workflow for agents/maintainers
 

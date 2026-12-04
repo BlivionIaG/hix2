@@ -374,15 +374,17 @@ hix2/
 │   ├── MANUAL.md              # Operator manual (deployment, CLI/env reference, API/metrics, troubleshooting)
 │   ├── ARCHITECTURE.md        # Architecture reference (this document)
 │   ├── BENCHMARKS.md          # Hardware performance matrices & receipts
-│   ├── RDNA2_ISA_QUICKREF.md  # Generated RDNA2 ISA quick reference
-│   └── RDNA3_ISA_QUICKREF.md  # Generated RDNA3 ISA quick reference (incl. WMMA/BF16 & RDNA2 deltas)
+│   ├── RDNA1_ISA_QUICKREF.md  # RDNA1 (gfx1010/gfx1011 BC-160/gfx1012) ISA quick reference & errata/dot matrix
+│   ├── RDNA2_ISA_QUICKREF.md  # RDNA2 (gfx1030) ISA quick reference, VCN 3.0 & 128 MiB Infinity Cache hierarchy
+│   ├── RDNA3_ISA_QUICKREF.md  # RDNA3 (gfx1100) ISA quick reference, WMMA/BF16, VCN 4.0 & RDNA2 deltas
+│   └── RDNA35_ISA_QUICKREF.md # RDNA3.5 (gfx1151 Strix Halo) ISA quick reference & APU/MALL deltas
 ├── abi/
 │   └── hix2_abi.h             # Single-source-of-truth ABI structs shared by Zig host and HIP kernels
 ├── specs/
-│   └── README.md              # Local AMD RDNA2/RDNA3 ISA XML/PDF & AMDGPUUsage specification notes
+│   └── README.md              # Local AMD RDNA1/2/3/3.5 ISA XML/PDF & AMDGPUUsage specification notes
 ├── tools/
 │   ├── pr_receipt.py          # PR receipt & ABBA benchmark harness
-│   ├── query_isa.py           # Multi-arch RDNA2/RDNA3 XML ISA query & quickref generator
+│   ├── query_isa.py           # Multi-arch RDNA1/2/3/3.5 XML ISA query & quickref generator
 │   └── gen_layer0_ref.py      # / gen_phase2_ref.py / gen_phase3_ref.py (FP64/PyTorch parity fixtures)
 ├── kernels/
 │   ├── hip/                   # Offline Wave32 .hsaco kernels (hix2_{rdna,common,fwht,hi2_v4}.h, common_ops,
