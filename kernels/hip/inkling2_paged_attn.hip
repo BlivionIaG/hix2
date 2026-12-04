@@ -4,9 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#if defined(__HIPCC__) && defined(__gfx1030__)
-#define HIX2_RDNA2 1
-#endif
+#include "hix2_rdna.h"
 
 static constexpr int kWave = 32;
 static constexpr int kKvPrepThreads = 128;
@@ -44,22 +42,6 @@ __device__ __forceinline__ float wave_sum(float v) {
         v += __shfl_xor(v, o, kWave);
     }
     return v;
-}
-
-__device__ __forceinline__ int sdot4_i8(int32_t a, int32_t b, int32_t c) {
-#if defined(HIX2_RDNA2)
-    return __builtin_amdgcn_sdot4(a, b, c, false);
-#else
-    const uint32_t ua = static_cast<uint32_t>(a);
-    const uint32_t ub = static_cast<uint32_t>(b);
-    int acc = c;
-    for (int i = 0; i < 4; ++i) {
-        const int av = static_cast<int8_t>((ua >> (i * 8)) & 0xFFu);
-        const int bv = static_cast<int8_t>((ub >> (i * 8)) & 0xFFu);
-        acc += av * bv;
-    }
-    return acc;
-#endif
 }
 
 __device__ __forceinline__ uint32_t group8_absmax_and_sum(float v0, float v1, float v2, float v3, float& out_fsum) {
@@ -106,7 +88,7 @@ void hix2_kv_prep_paged_f16(
     uint32_t block_size,
     float qk_clip,
     float rms_eps) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ float lds_sq[4];
 
     const uint32_t kv_h = static_cast<uint32_t>(blockIdx.x);
@@ -241,7 +223,7 @@ void hix2_rel_attn_split_paged(
     float rel_clip,
     float log_alpha,
     float log_n_floor) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ uint32_t rel_lds[8];
 
     const uint32_t q_h = static_cast<uint32_t>(blockIdx.x);
@@ -437,7 +419,7 @@ void hix2_rel_attn_split_reduce(
     uint32_t num_heads,
     uint32_t head_dim,
     uint32_t num_splits) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t q_h = static_cast<uint32_t>(blockIdx.x);
     const uint32_t t = static_cast<uint32_t>(blockIdx.y);
     const uint32_t d = static_cast<uint32_t>(threadIdx.x);

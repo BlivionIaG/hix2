@@ -4,9 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#if defined(__HIPCC__) && defined(__gfx1030__)
-#define HIX2_RDNA2 1
-#endif
+#include "hix2_rdna.h"
 
 static constexpr int kWave = 32;
 
@@ -30,7 +28,7 @@ __device__ __forceinline__ uint16_t f2bf16_rtne_bits(float v) {
 
 template <int Mask>
 __device__ __forceinline__ float shfl_xor_f32(float v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), (Mask << 10) | 0x1F));
 #else
     return __shfl_xor(v, Mask, kWave);

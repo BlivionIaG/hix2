@@ -1217,7 +1217,7 @@ pub fn main(init: std.process.Init) !void {
             const ping_mod = try device.loadHsaco(0, ping_elf);
             const ping_k = try device.getKernel(ping_mod, "hix2_doorbell_ping");
 
-            // Test 1: Pure RDNA2 .s doorbell_ping + N-iter latency benchmark
+            // Test 1: Bare-metal AQL doorbell_ping + N-iter latency benchmark
             const ping_buf = try device.allocMem(0, 4096, mem_kind);
             defer device.freeMem(ping_buf);
 
@@ -2744,6 +2744,7 @@ test "resolveServingSeqAndKvBlocks auto-fits model max to VRAM budget" {
 }
 
 test {
+    _ = hal;
     _ = arena;
     _ = hazards;
     _ = kv_conv_pager;

@@ -4,14 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#if defined(__HIPCC__) && defined(__gfx1030__)
-#define HIX2_RDNA2 1
-#define G_PTR(T) T __attribute__((address_space(1))) *
-#define G_CPTR(T) const T __attribute__((address_space(1))) *
-#else
-#define G_PTR(T) T*
-#define G_CPTR(T) const T*
-#endif
+#include "hix2_rdna.h"
 
 static constexpr int kHeadDim = 64;
 static constexpr int kPatchPixels = 20;
@@ -27,7 +20,7 @@ using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
 using f32x4 = float __attribute__((ext_vector_type(4)));
 
 __device__ __forceinline__ float dot2u(unsigned a, unsigned b, float c) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_amdgcn_fdot2(__builtin_bit_cast(f16x2, a), __builtin_bit_cast(f16x2, b), c, false);
 #else
     return c;
@@ -85,7 +78,7 @@ __device__ __forceinline__ _Float16 pixel_value(float raw, int ch, uint32_t mode
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_vit_gather_patches(Hix2VitGatherArgs args) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     const int64_t v = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (v >= static_cast<int64_t>(args.n_vec)) return;
     const auto raw = reinterpret_cast<G_CPTR(_Float16)>(args.raw_va);
@@ -130,7 +123,7 @@ using Frag = uint32_t __attribute__((ext_vector_type(ND)));
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_vit_gemm(Hix2VitGemmArgs args) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     using namespace vit_gemm;
     __shared__ __attribute__((aligned(16))) char lds[2 * STAGE * 2];
 
@@ -355,7 +348,7 @@ __device__ __forceinline__ void layer_norm_row_inplace(
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_vit_layernorm(Hix2VitLayerNormArgs args) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (row >= static_cast<int>(args.rows)) return;
@@ -385,7 +378,7 @@ void hix2_vit_layernorm(Hix2VitLayerNormArgs args) {
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_vit_embed(Hix2VitEmbedArgs args) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     const int t = blockIdx.x * 8 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (t >= static_cast<int>(args.t_tokens)) return;
@@ -451,7 +444,7 @@ void hix2_vit_embed(Hix2VitEmbedArgs args) {
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_vit_rope_tables(Hix2VitRopeTablesArgs args) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= static_cast<int>(args.t_tokens) * 32) return;
     const auto meta = reinterpret_cast<G_CPTR(int)>(args.meta_va);
@@ -478,7 +471,7 @@ void hix2_vit_rope_tables(Hix2VitRopeTablesArgs args) {
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_vit_rope_qk(Hix2VitRopeQkArgs args) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     const int D = static_cast<int>(args.dim);
     const int half_d = D >> 1;
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -501,7 +494,7 @@ void hix2_vit_rope_qk(Hix2VitRopeQkArgs args) {
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_vit_pool(Hix2VitPoolArgs args) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     const int t = blockIdx.x * 8 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (t >= static_cast<int>(args.t_tokens)) return;
@@ -530,7 +523,7 @@ static constexpr int QP = 34, KP = 34, PP = 18, VP = 64;
 extern "C" __global__ __launch_bounds__(128)
 __attribute__((amdgpu_waves_per_eu(2, 4)))
 void hix2_vit_attention(Hix2VitAttnArgs args) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     using namespace vit_attn;
     __shared__ __attribute__((aligned(16))) unsigned sQ[BQ * QP];
     __shared__ __attribute__((aligned(16))) unsigned sK[BKV * KP];
@@ -727,7 +720,7 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_vit_inject_embeds(Hix2VitInjectArgs args) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     const uint32_t v_idx = blockIdx.x;
     if (v_idx >= args.num_vis_tokens) return;
     const auto vis_pos = reinterpret_cast<G_CPTR(uint32_t)>(args.vis_pos_va);
@@ -769,7 +762,7 @@ __device__ __forceinline__ uint16_t vit_f16_bits(_Float16 v) {
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_vit_rgb_to_cells(Hix2VitRgbToCellsArgs args) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     const uint32_t cell_idx = blockIdx.x;
     const uint32_t total_cells = args.rows * args.cols;
     if (cell_idx >= total_cells || args.cols == 0u) return;
@@ -820,7 +813,7 @@ void hix2_vit_rgb_to_cells(Hix2VitRgbToCellsArgs args) {
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_vit_nv12_to_cells(Hix2VitNv12ToCellsArgs args) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     const uint32_t cell_idx = blockIdx.x;
     const uint32_t total_cells = args.rows * args.cols;
     if (cell_idx >= total_cells || args.cols == 0u) return;

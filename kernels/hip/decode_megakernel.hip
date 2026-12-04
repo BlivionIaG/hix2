@@ -4,9 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#if defined(__HIPCC__) && defined(__gfx1030__)
-#define HIX2_RDNA2 1
-#endif
+#include "hix2_rdna.h"
 
 static constexpr int kWave = 32;
 static constexpr int kMegaThreads = 256;
@@ -61,7 +59,7 @@ __device__ __forceinline__ uint16_t f2bf16_rtne_bits(float v) {
 }
 
 __device__ __forceinline__ void store_slc_u16(uint16_t* p, uint16_t v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     __builtin_nontemporal_store(v, p);
 #else
     *p = v;
@@ -69,30 +67,12 @@ __device__ __forceinline__ void store_slc_u16(uint16_t* p, uint16_t v) {
 }
 
 __device__ __forceinline__ void store_slc_f32(float* p, float v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     __builtin_nontemporal_store(v, p);
 #else
     *p = v;
 #endif
 }
-
-__device__ __forceinline__ float hw_exp2_f32(float x) {
-#if defined(HIX2_RDNA2)
-    float r;
-    asm("v_exp_f32 %0, %1" : "=v"(r) : "v"(x));
-    return r;
-#else
-    return exp2f(x);
-#endif
-}
-
-#if defined(HIX2_RDNA2)
-#define G_PTR(T) T __attribute__((address_space(1))) *
-#define G_CPTR(T) const T __attribute__((address_space(1))) *
-#else
-#define G_PTR(T) T*
-#define G_CPTR(T) const T*
-#endif
 
 template <typename T>
 __device__ __forceinline__ G_CPTR(T) as_gptr(const void* p) {
@@ -115,7 +95,7 @@ struct BoolTag {
 template <bool UseSlc>
 __device__ __forceinline__ v4u32 load_v4u32(const uint4* __restrict__ p) {
     if constexpr (UseSlc) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
         return __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(p));
 #else
         return *reinterpret_cast<const v4u32*>(p);
@@ -128,7 +108,7 @@ __device__ __forceinline__ v4u32 load_v4u32(const uint4* __restrict__ p) {
 template <bool UseSlc>
 __device__ __forceinline__ uint4 load_uint4(const uint4* __restrict__ p) {
     if constexpr (UseSlc) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
         const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(p));
         return make_uint4(v[0], v[1], v[2], v[3]);
 #else
@@ -141,7 +121,7 @@ __device__ __forceinline__ uint4 load_uint4(const uint4* __restrict__ p) {
 
 template <int Mask>
 __device__ __forceinline__ float shfl_xor_f32(float v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), (Mask << 10) | 0x1F));
 #else
     return __shfl_xor(v, Mask, kWave);
@@ -150,7 +130,7 @@ __device__ __forceinline__ float shfl_xor_f32(float v) {
 
 template <int Mask>
 __device__ __forceinline__ int shfl_xor_i32(int v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_amdgcn_ds_swizzle(v, (Mask << 10) | 0x1F);
 #else
     return __shfl_xor(v, Mask, kWave);
@@ -159,7 +139,7 @@ __device__ __forceinline__ int shfl_xor_i32(int v) {
 
 template <int Mask>
 __device__ __forceinline__ uint32_t shfl_xor_u32(uint32_t v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return static_cast<uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(v), (Mask << 10) | 0x1F));
 #else
     return static_cast<uint32_t>(__shfl_xor(static_cast<int>(v), Mask, kWave));
@@ -225,24 +205,8 @@ __device__ __forceinline__ float cta64_sum(float v, float* lds_w) {
     return tot;
 }
 
-__device__ __forceinline__ int sdot4_i8(int32_t a, int32_t b, int32_t c) {
-#if defined(HIX2_RDNA2)
-    return __builtin_amdgcn_sdot4(a, b, c, false);
-#else
-    const uint32_t ua = static_cast<uint32_t>(a);
-    const uint32_t ub = static_cast<uint32_t>(b);
-    int acc = c;
-    for (int i = 0; i < 4; ++i) {
-        const int av = static_cast<int8_t>((ua >> (i * 8)) & 0xFFu);
-        const int bv = static_cast<int8_t>((ub >> (i * 8)) & 0xFFu);
-        acc += av * bv;
-    }
-    return acc;
-#endif
-}
-
 __device__ __forceinline__ uint32_t v_perm_u32(uint32_t src0, uint32_t src1, uint32_t sel) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_amdgcn_perm(src0, src1, sel);
 #else
     uint32_t out = 0u;
@@ -328,7 +292,7 @@ __device__ __forceinline__ void dot2_f16_lds_r2(
     out1 = has_r1 ? wave_sum(acc1) : 0.0f;
 }
 
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
 __device__ __forceinline__ __amdgpu_buffer_rsrc_t make_buf_rsrc(uint64_t va, uint32_t bytes) {
     uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(va));
     uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(va >> 32));
@@ -356,7 +320,7 @@ __device__ __forceinline__ void dot2_f16_lds_r4_rsrc(
     float& out2,
     float& out3) {
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     uint32_t s0 = __builtin_amdgcn_readfirstlane(row0_off);
     uint32_t rb = __builtin_amdgcn_readfirstlane(row_bytes);
     uint32_t u_nv4 = __builtin_amdgcn_readfirstlane(n_v4);
@@ -431,7 +395,7 @@ __device__ __forceinline__ void dot2_f16_lds_r4_rsrc(
 
 __device__ __forceinline__ float dot4_u8_f16_pair(
     uint32_t w_u8_4, uint32_t x_h2_lo, uint32_t x_h2_hi, float acc) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     const __half2 neg1152 = __builtin_bit_cast(__half2, 0xE480E480u);
     const __half2 w01 = __hadd2(__builtin_bit_cast(__half2, v_perm_u32(0x64646464u, w_u8_4, 0x04010400u)), neg1152);
     const __half2 w23 = __hadd2(__builtin_bit_cast(__half2, v_perm_u32(0x64646464u, w_u8_4, 0x04030402u)), neg1152);
@@ -463,7 +427,7 @@ __device__ __forceinline__ void dot2_w8a16_lds_r4_rsrc(
     float& out2,
     float& out3) {
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     uint32_t s0 = __builtin_amdgcn_readfirstlane(row0_off);
     uint32_t rb = __builtin_amdgcn_readfirstlane(row_bytes_u8);
     uint32_t u_nv4 = __builtin_amdgcn_readfirstlane(n_u8_v4);
@@ -549,7 +513,7 @@ __device__ __forceinline__ void dot2_w8a16_lds_r4_va(
     float& out1,
     float& out2,
     float& out3) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     dot2_w8a16_lds_r4_rsrc<Aux>(xs4_f16, make_buf_rsrc(w0_va, row_bytes_u8 * 4u), 0u, row_bytes_u8, n_u8_v4, lane, out0, out1, out2, out3);
 #else
     (void)xs4_f16; (void)w0_va; (void)row_bytes_u8; (void)n_u8_v4; (void)lane;
@@ -568,7 +532,7 @@ __device__ __forceinline__ void dot2_f16_lds_r4_va(
     float& out1,
     float& out2,
     float& out3) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     dot2_f16_lds_r4_rsrc<Aux>(xs4, make_buf_rsrc(w0_va, row_bytes * 4u), 0u, row_bytes, n_v4, lane, out0, out1, out2, out3);
 #else
     (void)xs4; (void)w0_va; (void)row_bytes; (void)n_v4; (void)lane;
@@ -628,7 +592,7 @@ __device__ __forceinline__ float dot2_f16_lds_r1_splitk(
     uint32_t k1_v4,
     uint32_t lane) {
     float acc = 0.0f;
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     const uint32_t u_k0 = __builtin_amdgcn_readfirstlane(k0_v4);
     const uint32_t u_k1 = __builtin_amdgcn_readfirstlane(k1_v4);
     uint32_t n_v4 = u_k1 - u_k0;
@@ -675,7 +639,7 @@ __device__ __forceinline__ float dot2_w8a16_lds_r1_splitk(
     uint32_t k1_u8_v4,
     uint32_t lane) {
     float acc = 0.0f;
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     const uint32_t u_k0 = __builtin_amdgcn_readfirstlane(k0_u8_v4);
     const uint32_t u_k1 = __builtin_amdgcn_readfirstlane(k1_u8_v4);
     uint32_t n_v4 = u_k1 - u_k0;
@@ -781,25 +745,15 @@ __device__ __forceinline__ void fwht128_wave(
     fwht128_butterfly_store(a, y, base_c, lane);
 }
 
-__device__ __forceinline__ uint64_t gpu_wall_clock64() {
-#if defined(HIX2_RDNA2)
-    uint64_t clk;
-    asm volatile("s_memrealtime %0\n\ts_waitcnt lgkmcnt(0)" : "=s"(clk));
-    return clk;
-#else
-    return 0ull;
-#endif
-}
-
 __device__ __forceinline__ uint32_t phase_u32(uint32_t x) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     asm volatile("" : "+v"(x));
 #endif
     return x;
 }
 
 __device__ __forceinline__ uint32_t uniform_u32(uint32_t v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     uint32_t u = __builtin_amdgcn_readfirstlane(v);
     asm volatile("" : "+s"(u));
     return u;
@@ -809,7 +763,7 @@ __device__ __forceinline__ uint32_t uniform_u32(uint32_t v) {
 }
 
 __device__ __forceinline__ uint64_t lds_uniform_u64(uint64_t v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v));
     uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v >> 32));
     asm volatile("" : "+s"(lo), "+s"(hi));
@@ -820,7 +774,7 @@ __device__ __forceinline__ uint64_t lds_uniform_u64(uint64_t v) {
 }
 
 __device__ __forceinline__ const Hix2MegaState* uniform_st(uint64_t state_va) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(state_va));
     uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(state_va >> 32));
     asm volatile("" : "+s"(lo), "+s"(hi));
@@ -843,30 +797,44 @@ __device__ __forceinline__ void mega_grid_sync(uint64_t state_va, uint32_t* lds_
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t next_gen = (*lds_step_gen) + 1u;
 
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
 #else
     __threadfence();
 #endif
     __syncthreads();
     if (tid == 0u) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
         using global_u32_ptr = uint32_t __attribute__((address_space(1))) *;
         global_u32_ptr ctr = reinterpret_cast<global_u32_ptr>(st->barrier_ctr_va);
         global_u32_ptr gen = reinterpret_cast<global_u32_ptr>(st->barrier_gen_va);
         const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED);
         if (ticket + 1u == next_gen * HIX2_MEGA_CTAS) {
+#if defined(HIX2_RDNA2)
             asm volatile(
                 "global_store_dword %0, %1, off glc\n\t"
                 "s_waitcnt_vscnt null, 0"
                 :: "v"(gen), "v"(next_gen) : "memory");
+#elif defined(HIX2_RDNA3)
+            asm volatile(
+                "global_store_b32 %0, %1, off glc\n\t"
+                "s_waitcnt_vscnt null, 0"
+                :: "v"(gen), "v"(next_gen) : "memory");
+#endif
         } else {
             while (true) {
                 uint32_t cur_g;
+#if defined(HIX2_RDNA2)
                 asm volatile(
                     "global_load_dword %0, %1, off glc dlc\n\t"
                     "s_waitcnt vmcnt(0)"
                     : "=v"(cur_g) : "v"(gen) : "memory");
+#elif defined(HIX2_RDNA3)
+                asm volatile(
+                    "global_load_b32 %0, %1, off glc dlc\n\t"
+                    "s_waitcnt vmcnt(0)"
+                    : "=v"(cur_g) : "v"(gen) : "memory");
+#endif
                 if (static_cast<int32_t>(cur_g - next_gen) >= 0) break;
                 __builtin_amdgcn_s_sleep(1);
             }
@@ -884,7 +852,7 @@ __device__ __forceinline__ void mega_grid_sync(uint64_t state_va, uint32_t* lds_
         *lds_step_gen = next_gen;
     }
     __syncthreads();
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     asm volatile("buffer_gl0_inv\n\tbuffer_gl1_inv\n\ts_dcache_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
     __syncthreads();
 #endif
@@ -925,7 +893,7 @@ __device__ __forceinline__ void mega_p2p_sync_and_wait(
             G_PTR(uint32_t) dst_flags = reinterpret_cast<G_PTR(uint32_t)>(ps->peer_flags_va[j]);
             __hip_atomic_store(&dst_flags[rank], seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         }
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
         asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
 #endif
         if (!aborted) {
@@ -1080,7 +1048,7 @@ __device__ __forceinline__ void mega_p2p_argmax_cta0(
             dst->v = g_val_in;
             dst->idx = g_idx_in;
         }
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
         asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
 #else
         __threadfence_system();
@@ -1367,7 +1335,7 @@ __device__ __forceinline__ float rel16_wave_sum(float v) {
     v += shfl_xor_f32<4>(v);
     v += shfl_xor_f32<2>(v);
     v += shfl_xor_f32<1>(v);
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, v)));
 #else
     return __shfl(v, 0, kWave);
@@ -1510,7 +1478,7 @@ __device__ __forceinline__ void stage_c2_gqa_loop(
             }
         }
 
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
         using g_u32_ptr = const uint32_t __attribute__((address_space(1))) *;
 #else
         using g_u32_ptr = const uint32_t*;
@@ -1592,7 +1560,7 @@ __device__ __forceinline__ void stage_c2_gqa_loop(
                     t0 = shfl_xor_f32<1>(dp0); t1 = shfl_xor_f32<1>(dp1); t2 = shfl_xor_f32<1>(dp2);
                     r0 = shfl_xor_f32<1>(rb0); r1 = shfl_xor_f32<1>(rb1); r2 = shfl_xor_f32<1>(rb2);
                     dp0 += t0; dp1 += t1; dp2 += t2; rb0 += r0; rb1 += r1; rb2 += r2;
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
                     rel_b[0] = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, rb0)));
                     rel_b[1] = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, rb1)));
                     rel_b[2] = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, rb2)));
@@ -1693,7 +1661,7 @@ __device__ __forceinline__ void stage_c2_gqa_loop(
                     ti0 = shfl_xor_i32<1>(gd0); ti1 = shfl_xor_i32<1>(gd1); ti2 = shfl_xor_i32<1>(gd2);
                     tr0 = shfl_xor_f32<1>(rb0); tr1 = shfl_xor_f32<1>(rb1); tr2 = shfl_xor_f32<1>(rb2);
                     gd0 += ti0; gd1 += ti1; gd2 += ti2; rb0 += tr0; rb1 += tr1; rb2 += tr2;
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
                     rel_b[0] = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, rb0)));
                     rel_b[1] = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, rb1)));
                     rel_b[2] = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, rb2)));
@@ -1718,7 +1686,7 @@ __device__ __forceinline__ void stage_c2_gqa_loop(
                 gs0 += tf0; gs1 += tf1; gs2 += tf2;
                 tf0 = shfl_xor_f32<8>(gs0);  tf1 = shfl_xor_f32<8>(gs1);  tf2 = shfl_xor_f32<8>(gs2);
                 gs0 += tf0; gs1 += tf1; gs2 += tf2;
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
                 gs0 = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, gs0)));
                 gs1 = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, gs1)));
                 gs2 = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, gs2)));
@@ -1792,7 +1760,7 @@ __device__ __forceinline__ void stage_c2_gqa_loop(
 extern "C" __global__ __launch_bounds__(kMegaThreads)
 __attribute__((amdgpu_waves_per_eu(8, 16)))
 void hix2_decode_megakernel(uint64_t state_va) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ union {
         struct {
             float lds2[5 * kMegaWaves];
@@ -1911,7 +1879,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
             do {
                 const uint64_t next_seq = __atomic_load_n(const_cast<uint64_t*>(&pkt->doorbell_seq), __ATOMIC_ACQUIRE);
                 if (next_seq > cur_seen) break;
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
                 __builtin_amdgcn_s_sleep(1);
 #endif
             } while (true);
@@ -1946,7 +1914,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                 }
             }
             __syncthreads();
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
             const uint32_t u_cmd = __builtin_amdgcn_readfirstlane(s_loop.cmd);
             step_num_visits = __builtin_amdgcn_readfirstlane(s_loop.num_visits);
 #else
@@ -2197,7 +2165,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                                 __syncthreads();
                             }
                             const uint32_t tot_rows = uniform_u32(3u * H);
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
                             if (w8a16) {
                                 const uint32_t hi = lane >> 4;
                                 const uint32_t sl = lane & 15u;
@@ -2677,7 +2645,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                 const uint32_t u_nv4 = uniform_u32(w8a16 ? (q_ch >> 4) : n_f16_v4);
                 const uint32_t u_row_bytes = uniform_u32(u_nv4 * 16u);
                 const uint64_t w_base = lds_uniform_u64(w8a16 ? lay->w_o_i8_va : lay->w_o_va);
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
                 const __amdgpu_buffer_rsrc_t w_rsrc = make_buf_rsrc(w_base, H * u_row_bytes);
 #endif
                 G_CPTR(float4) w_sc4_p = reinterpret_cast<G_CPTR(float4)>(lay->w_o_scale_va);
@@ -2687,13 +2655,13 @@ void hix2_decode_megakernel(uint64_t state_va) {
                     const uint32_t r0 = uniform_u32(quad * 4u);
                     float a0, a1, a2, a3;
                     if (w8a16) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
                         dot2_w8a16_lds_r4_rsrc<2>(smem.gemv.xs4, w_rsrc, uniform_u32(r0 * u_row_bytes), u_row_bytes, u_nv4, lane, a0, a1, a2, a3);
 #else
                         dot2_w8a16_lds_r4_va<2>(smem.gemv.xs4, w_base + static_cast<uint64_t>(r0) * u_row_bytes, u_row_bytes, u_nv4, lane, a0, a1, a2, a3);
 #endif
                     } else {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
                         dot2_f16_lds_r4_rsrc<2>(smem.gemv.xs4, w_rsrc, uniform_u32(r0 * u_row_bytes), u_row_bytes, u_nv4, lane, a0, a1, a2, a3);
 #else
                         dot2_f16_lds_r4_va<2>(smem.gemv.xs4, w_base + static_cast<uint64_t>(r0) * u_row_bytes, u_row_bytes, u_nv4, lane, a0, a1, a2, a3);
@@ -2922,7 +2890,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                             }
                             __syncthreads();
                         }
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
                         if (w8a16) {
                             const uint32_t hi = lane >> 4;
                             const uint32_t sl = lane & 15u;
@@ -3657,7 +3625,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
             const uint32_t u_row_bytes = uniform_u32(u_nv4 * 16u);
             stage_x_v4(reinterpret_cast<const uint4*>(st->hq_va), u_nv4, smem.gemv.xs4, tid);
             const uint64_t w_base_va = lds_uniform_u64(st->lm_head_w_va);
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
             const __amdgpu_buffer_rsrc_t lm_rsrc = make_buf_rsrc(w_base_va, vocab_local * u_row_bytes);
 #endif
             float* logits_dst = reinterpret_cast<float*>((s_loop.out_logits_va != 0ull) ? s_loop.out_logits_va : st->logits_va);
@@ -3669,7 +3637,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
             for (uint32_t quad = global_wave; quad < n_quads; quad = uniform_u32(quad + total_waves)) {
                 const uint32_t r0 = uniform_u32(quad * 4u);
                 float a[4];
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
                 dot2_f16_lds_r4_rsrc<2>(smem.gemv.xs4, lm_rsrc, uniform_u32(r0 * u_row_bytes), u_row_bytes, u_nv4, lane, a[0], a[1], a[2], a[3]);
 #else
                 a[0] = a[1] = a[2] = a[3] = 0.0f;
@@ -3731,7 +3699,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
             }
             pkt->out_token_id = g_idx;
             pkt->step_cycles = gpu_wall_clock64() - s_loop.t0_clk;
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
             asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
 #else
             __threadfence_system();

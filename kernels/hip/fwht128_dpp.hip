@@ -3,9 +3,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
-#if defined(__HIPCC__) && defined(__gfx1030__)
-#define HIX2_RDNA2 1
-#endif
+#include "hix2_rdna.h"
 
 static constexpr int kWave = 32;
 static constexpr int kXformWaves = 2;
@@ -58,7 +56,7 @@ void hix2_fwht128_f16(
     uint32_t num_tiles,
     uint32_t col_off,
     uint32_t seed) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t wave_idx =
         static_cast<uint32_t>(blockIdx.x) * kXformWaves +
         (static_cast<uint32_t>(threadIdx.x) / kWave);
@@ -102,7 +100,7 @@ void hix2_fwht128_scale_f16(
     uint32_t act_offset,
     uint32_t col_off,
     uint32_t seed) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t wave_idx =
         static_cast<uint32_t>(blockIdx.x) * kXformWaves +
         (static_cast<uint32_t>(threadIdx.x) / kWave);

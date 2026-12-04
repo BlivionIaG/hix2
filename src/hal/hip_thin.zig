@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const hal = @import("hal.zig");
 
 const hipError_t = c_int;
@@ -177,7 +178,7 @@ pub const HipThin = struct {
                 .gpu_id = idx,
                 .drm_render_minor = 0,
                 .simd_count = 144,
-                .gfx_target = 100300,
+                .gfx_target = hal.parseGfxTarget(build_options.gpu_arch),
                 .location_id = 0,
             };
         }

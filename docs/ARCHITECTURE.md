@@ -212,7 +212,7 @@ On first load of a `safetensors` checkpoint (either local or fetched from Huggin
 4. **Pre-inverted `inv_col_scale` (`1.0 / col_scale`)** stored as `fp16` to eliminate inner-loop divisions.
 5. **Single-Copy HI2 Storage (`PACK_FLAG_SINGLE_COPY_MOE = 0x8`) & Pre-Packed Metadata:** `.hi2blob` stores only **one** K-first SoA weight copy (`w_i3`, `w_i4`, `w_i2`), plus `cb3_pack[4]` (`u32[4]` positive `fp16` magnitudes for `v_perm_b32`), quantized `cb*_i8` header words, and per-row `row_scale_i8` (`4 B/row`). Legacy dual-copy `.hix2pack` files with `w_i*_i8` slabs are automatically stripped on load (`stripI8FromHi2Blob` / TP slicing) while preserving `row_scale_i8`, reclaiming ~10+ GiB of VRAM unconditionally.
 
-### 5.3 Offline RDNA2 ISA Kernels (`kernels/hip/*.hip` & `kernels/asm/doorbell_ping.s`)
+### 5.3 Offline RDNA 2 / RDNA 3 ISA Kernels (`kernels/hip/*.hip`)
 - **Zero-LDS Wave32 `1D FWHT-128` (`kernels/hip/fwht128_dpp.hip`):**
   - Each of 32 lanes holds 4 elements (`v0..v3`) in VGPRs -> local 4-point butterfly -> 5 cross-lane butterfly stages (`bit = 1, 2, 4, 8, 16`) using **`v_permlane16_b32` / `v_permlanex16_b32` / DPP** (`row_shr`/`quad_perm`) rather than generic LDS or expensive fallback shuffles -> multiply by `1/sqrt(128)` -> either pack directly to `fp16x2` (`v_cvt_pkrtz_f16_f32`) or fuse directly into per-token symmetric INT8 quantization (`pack_i8x4`) for A8 prefill.
   - Knuth Rademacher sign XOR uses branchless integer multiply in SALU/VALU + `v_xor_b32` on the IEEE sign bit.
@@ -223,7 +223,7 @@ On first load of a `safetensors` checkpoint (either local or fetched from Huggin
 - **Dual Compute Paths:**
   - **Decode GEMV (`M = 1..32`, `kernels/hip/hi2_gemv_rdna2.hip` & `kernels/hip/decode_megakernel.hip`):** `v_dot2_f32_f16`, software weight prefetch (`prefetch = 2`), `global_load_dwordx4 ... slc glc` (`nt`), Split-K `BN = 128` where needed, zero scratch spill.
   - **Prefill MoE GEMM (`kernels/hip/hi2_prefill_a8_rdna2.hip` & `hix2_batched_hi2_moe`):** Default `--moe-prefill-act int8` runs `hix2_moe_prefill_a8_v8` (`v_dot4_i32_i8`, `BM=32, BN=512, BK=128`, `5,504 B` LDS, `0 B` scratch), unpacking directly from the single `w_i3`/`w_i4`/`w_i2` copy via a 1 KiB shared-memory LUT union (`i3_m8[256]`, `i4_pair[256]`, `i2_quad[256]`) and `v_perm_b32`. Optional `--moe-prefill-act fp16` routes prefill through `hix2_batched_hi2_moe` (`v_dot2_f32_f16`, exact W3.5A16 parity on the exact same weight slab).
-  - **Doorbell Bring-up Probe (`kernels/asm/doorbell_ping.s`):** Minimal hand-written `.s` assembly kernel validating raw AQL submission and 64-bit doorbell MMIO latency.
+  - **Doorbell Bring-up Probe (`kernels/hip/doorbell_ping.hip`):** Minimal unified HIP kernel with RDNA 2 / RDNA 3 `global_store_* ... glc slc` inline asm validating raw AQL submission and 64-bit doorbell MMIO latency.
 
 ---
 
@@ -384,7 +384,6 @@ hix2/
 │   ├── query_isa.py           # RDNA2 XML ISA query & quickref generator
 │   └── gen_layer0_ref.py      # / gen_phase2_ref.py / gen_phase3_ref.py (FP64/PyTorch parity fixtures)
 ├── kernels/
-│   ├── asm/doorbell_ping.s    # Bare-metal AQL doorbell bring-up kernel
 │   ├── hip/                   # Offline Wave32 .hsaco kernels (decode_megakernel, fwht128_dpp, hi2_gemv_rdna2,
 │   │                          #   hi2_prefill_a8_rdna2, dense_gemm_rdna2, inkling2_{attn,paged_attn,
 │   │                          #   batched_decode,prefill_attn,prefill_glue,glue,moe_ops,vit,dspark}, p2p_allreduce)

@@ -4,14 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#if defined(__HIPCC__) && defined(__gfx1030__)
-#define HIX2_RDNA2 1
-#define G_PTR(T) T __attribute__((address_space(1))) *
-#define G_CPTR(T) const T __attribute__((address_space(1))) *
-#else
-#define G_PTR(T) T*
-#define G_CPTR(T) const T*
-#endif
+#include "hix2_rdna.h"
 
 static constexpr int kWave = 32;
 static constexpr uint32_t kHeadDim = 128u;
@@ -31,25 +24,15 @@ using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
 using f32x4 = float __attribute__((ext_vector_type(4)));
 
 __device__ __forceinline__ uint32_t readfirst_u32(uint32_t v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_amdgcn_readfirstlane(v);
 #else
     return v;
 #endif
 }
 
-__device__ __forceinline__ float hw_exp2_f32(float x) {
-#if defined(HIX2_RDNA2)
-    float r;
-    asm("v_exp_f32 %0, %1" : "=v"(r) : "v"(x));
-    return r;
-#else
-    return exp2f(x);
-#endif
-}
-
 __device__ __forceinline__ float load_nt_f32(const float* p) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_nontemporal_load(reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(p)));
 #else
     return *p;
@@ -57,7 +40,7 @@ __device__ __forceinline__ float load_nt_f32(const float* p) {
 }
 
 __device__ __forceinline__ f32x4 load_nt_f4(const float* p) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_nontemporal_load(reinterpret_cast<G_CPTR(f32x4)>(reinterpret_cast<uint64_t>(p)));
 #else
     return *reinterpret_cast<const f32x4*>(p);
@@ -65,7 +48,7 @@ __device__ __forceinline__ f32x4 load_nt_f4(const float* p) {
 }
 
 __device__ __forceinline__ void store_nt_f32(float* p, float v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     __builtin_nontemporal_store(v, reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>(p)));
 #else
     *p = v;
@@ -74,7 +57,7 @@ __device__ __forceinline__ void store_nt_f32(float* p, float v) {
 
 __device__ __forceinline__ void store_nt_f4(float* p, float a, float b, float c, float d) {
     const f32x4 v = f32x4{a, b, c, d};
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     __builtin_nontemporal_store(v, reinterpret_cast<G_PTR(f32x4)>(reinterpret_cast<uint64_t>(p)));
 #else
     *reinterpret_cast<f32x4*>(p) = v;
@@ -107,7 +90,7 @@ __device__ __forceinline__ void unpack_h2_word(uint32_t word, float& lo, float& 
 }
 
 __device__ __forceinline__ float dot2u(uint32_t a, uint32_t b, float acc) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_amdgcn_fdot2(as_v2h(a), as_v2h(b), acc, false);
 #else
     float a0, a1, b0, b1;
@@ -119,7 +102,7 @@ __device__ __forceinline__ float dot2u(uint32_t a, uint32_t b, float acc) {
 
 template <int Mask>
 __device__ __forceinline__ float shfl_xor_f32(float v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), (Mask << 10) | 0x1F));
 #else
     return __shfl_xor(v, Mask, kWave);
@@ -137,7 +120,7 @@ __device__ __forceinline__ float wave_sum(float v) {
 
 template <int M>
 __device__ __forceinline__ float dpp_row_xor(float v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x160 + M, 0xF, 0xF, false));
 #else
     return __shfl_xor(v, M, 16);
@@ -146,7 +129,7 @@ __device__ __forceinline__ float dpp_row_xor(float v) {
 
 template <int N>
 __device__ __forceinline__ uint32_t dpp_row_share(uint32_t v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return static_cast<uint32_t>(__builtin_amdgcn_update_dpp(0, static_cast<int>(v), 0x150 + N, 0xF, 0xF, false));
 #else
     const int base = (static_cast<int>(threadIdx.x) & ~15) + N;

@@ -3796,6 +3796,7 @@ fn benchItlSpeedupCtx2048(
             try pollRingComplete(pkt, db, 10_000_000_000);
             const dt: i64 = @intCast(nowNs() - t0);
             tok = pkt.out_token_id;
+            if (tok >= VOCAB_SIZE) return error.VerificationFailed;
             if (it >= n_mega_warmup) {
                 mega_ns[it - n_mega_warmup] = dt;
                 cyc_sum += pkt.step_cycles;
@@ -4205,6 +4206,7 @@ fn runMegakernelStepsCapture(
         writeRingDoorbell(pkt, db);
         try pollRingComplete(pkt, db, 10_000_000_000);
         tok = pkt.out_token_id;
+        if (tok >= VOCAB_SIZE) return error.VerificationFailed;
         out_tokens[s] = tok;
         if (s + 1 == n_steps) {
             asm volatile ("lfence" ::: .{ .memory = true });
@@ -4373,6 +4375,7 @@ pub fn runContractSuite(
                     try pollRingComplete(pkt, db, 10_000_000_000);
                     const dt: i64 = @intCast(nowNs() - t0);
                     tok = pkt.out_token_id;
+                    if (tok >= VOCAB_SIZE) return error.VerificationFailed;
                     if (it >= n_warmup) mega_ns[it - n_warmup] = dt;
                 }
                 shutdownAndWaitMegakernel(model.device, q, sig, pkt, next_seq);

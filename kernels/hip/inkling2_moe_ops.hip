@@ -4,9 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#if defined(__HIPCC__) && defined(__gfx1030__)
-#define HIX2_RDNA2 1
-#endif
+#include "hix2_rdna.h"
 
 static constexpr int kWave = 32;
 static constexpr int kRouterThreads = 128;
@@ -42,7 +40,7 @@ void hix2_moe_router_topk8_f32(
     uint32_t top_k,
     float route_scale,
     uint32_t pad) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     (void)pad;
     __shared__ float lds_scores[256];
     __shared__ uint8_t lds_used[256];
@@ -114,7 +112,7 @@ void hix2_softcapped_swiglu_f16(
     uint32_t inter_size,
     float gate_cap,
     float up_cap) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * kSwiGluThreads + static_cast<uint64_t>(threadIdx.x);
     const uint64_t total = static_cast<uint64_t>(n_rows) * inter_size;
     if (idx >= total) {
@@ -138,7 +136,7 @@ void hix2_moe_weighted_accum_f32(
     uint32_t hidden_size,
     uint32_t top_k,
     uint32_t pad) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     (void)pad;
     const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * kSwiGluThreads + static_cast<uint64_t>(threadIdx.x);
     const uint64_t total = static_cast<uint64_t>(m_tokens) * hidden_size;

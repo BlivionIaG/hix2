@@ -4,14 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#if defined(__HIPCC__) && defined(__gfx1030__)
-#define HIX2_RDNA2 1
-#define G_PTR(T) T __attribute__((address_space(1))) *
-#define G_CPTR(T) const T __attribute__((address_space(1))) *
-#else
-#define G_PTR(T) T*
-#define G_CPTR(T) const T*
-#endif
+#include "hix2_rdna.h"
 
 static constexpr int kWave = 32;
 static constexpr uint32_t kSeedCol = HIX2_SEED_COL;
@@ -25,25 +18,15 @@ using v4u32 = uint32_t __attribute__((ext_vector_type(4)));
 using f32x4 = float __attribute__((ext_vector_type(4)));
 
 __device__ __forceinline__ uint32_t readfirst_u32(uint32_t v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_amdgcn_readfirstlane(v);
 #else
     return v;
 #endif
 }
 
-__device__ __forceinline__ float hw_exp2_f32(float x) {
-#if defined(HIX2_RDNA2)
-    float r;
-    asm("v_exp_f32 %0, %1" : "=v"(r) : "v"(x));
-    return r;
-#else
-    return exp2f(x);
-#endif
-}
-
 __device__ __forceinline__ void store_nt_f32(float* p, float v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     __builtin_nontemporal_store(v, reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>(p)));
 #else
     *p = v;
@@ -52,7 +35,7 @@ __device__ __forceinline__ void store_nt_f32(float* p, float v) {
 
 __device__ __forceinline__ void store_nt_f4(float* p, float a, float b, float c, float d) {
     const f32x4 v = f32x4{a, b, c, d};
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     __builtin_nontemporal_store(v, reinterpret_cast<G_PTR(f32x4)>(reinterpret_cast<uint64_t>(p)));
 #else
     *reinterpret_cast<f32x4*>(p) = v;
@@ -86,7 +69,7 @@ __device__ __forceinline__ void unpack_h2_word(uint32_t word, float& lo, float& 
 
 template <int Mask>
 __device__ __forceinline__ float shfl_xor_f32(float v) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), (Mask << 10) | 0x1F));
 #else
     return __shfl_xor(v, Mask, kWave);
@@ -102,24 +85,8 @@ __device__ __forceinline__ float wave_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ int sdot4_i8(int32_t a, int32_t b, int32_t c) {
-#if defined(HIX2_RDNA2)
-    return __builtin_amdgcn_sdot4(a, b, c, false);
-#else
-    const uint32_t ua = static_cast<uint32_t>(a);
-    const uint32_t ub = static_cast<uint32_t>(b);
-    int acc = c;
-    for (int i = 0; i < 4; ++i) {
-        const int av = static_cast<int8_t>((ua >> (i * 8)) & 0xFFu);
-        const int bv = static_cast<int8_t>((ub >> (i * 8)) & 0xFFu);
-        acc += av * bv;
-    }
-    return acc;
-#endif
-}
-
 __device__ __forceinline__ uint32_t v_perm_u32(uint32_t src0, uint32_t src1, uint32_t sel) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_amdgcn_perm(src0, src1, sel);
 #else
     uint32_t out = 0u;
@@ -142,7 +109,7 @@ __device__ __forceinline__ uint32_t v_perm_u32(uint32_t src0, uint32_t src1, uin
 }
 
 __device__ __forceinline__ float dot2_u32(uint32_t a, uint32_t b, float acc) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_amdgcn_fdot2(as_v2h(a), as_v2h(b), acc, false);
 #else
     float a0, a1, b0, b1;
@@ -153,7 +120,7 @@ __device__ __forceinline__ float dot2_u32(uint32_t a, uint32_t b, float acc) {
 }
 
 __device__ __forceinline__ uint4 load_uint4_slc(const uint4* __restrict__ p, uint32_t use_slc) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     if (use_slc != 0u) {
         const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(p));
         return make_uint4(v[0], v[1], v[2], v[3]);
@@ -164,7 +131,7 @@ __device__ __forceinline__ uint4 load_uint4_slc(const uint4* __restrict__ p, uin
 }
 
 __device__ __forceinline__ uint32_t load_u32_slc(const uint32_t* __restrict__ p) {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
     return __builtin_nontemporal_load(p);
 #else
     return *p;
@@ -213,7 +180,7 @@ __device__ __forceinline__ int32_t quant_pack_q4(float v0, float v1, float v2, f
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(128)
 void hix2_batched_dense_multi(Hix2BatchedDenseMultiArgs args) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ uint4 x_lds[HIX2_MAX_BATCH_DECODE][64];
 
     const uint32_t b_base = static_cast<uint32_t>(blockIdx.y) * HIX2_MAX_BATCH_DECODE;
@@ -321,7 +288,7 @@ void hix2_batched_dense_multi(Hix2BatchedDenseMultiArgs args) {
                 const uint4 w4 = load_uint4_slc(w_row + gv4_w, args.use_slc);
                 const uint32_t neg1152 = 0xE480E480u;
                 auto dec_pair = [&](uint32_t w_u8_4, uint32_t sel) -> uint32_t {
-#if defined(HIX2_RDNA2)
+#if defined(HIX2_RDNA)
                     const __half2 h = __hadd2(
                         __builtin_bit_cast(__half2, v_perm_u32(0x64646464u, w_u8_4, sel)),
                         __builtin_bit_cast(__half2, neg1152));
@@ -386,7 +353,7 @@ void hix2_batched_dense_multi(Hix2BatchedDenseMultiArgs args) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(128)
 void hix2_batched_kv_prep_paged(Hix2BatchedKvPrepArgs args) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ float lds_sq[4];
 
     const uint32_t kv_h = static_cast<uint32_t>(blockIdx.x);
@@ -483,7 +450,7 @@ void hix2_batched_kv_prep_paged(Hix2BatchedKvPrepArgs args) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(kWave)
 void hix2_batched_rel_attn_split(Hix2BatchedAttnSplitArgs args) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ uint32_t rel_lds[8];
 
     const uint32_t q_h = static_cast<uint32_t>(blockIdx.x);
@@ -678,7 +645,7 @@ void hix2_batched_rel_attn_split(Hix2BatchedAttnSplitArgs args) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(128)
 void hix2_batched_rel_attn_reduce(Hix2BatchedAttnReduceArgs args) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t q_h = static_cast<uint32_t>(blockIdx.x);
     const uint32_t b = static_cast<uint32_t>(blockIdx.y);
     const uint32_t d = static_cast<uint32_t>(threadIdx.x);
@@ -900,7 +867,7 @@ __device__ __forceinline__ void fwht128_wave32(
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_batched_moe_fwht_scale(Hix2BatchedMoeFwhtArgs args) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t p = static_cast<uint32_t>(blockIdx.x);
     if (p >= args.pairs) return;
 
@@ -1018,7 +985,7 @@ __device__ __forceinline__ float hi2_dot8_decoded(
 
 extern "C" __global__ __launch_bounds__(64)
 void hix2_batched_hi2_moe(Hix2BatchedHi2MoeArgs args) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ union {
         uint32_t i4[256];
         uint2 i2[256];
@@ -1280,7 +1247,7 @@ void hix2_batched_softcap_argmax(Hix2BatchedSoftcapArgmaxArgs args) {
 // ---------------------------------------------------------------------------
 template <bool IsFp16, int MaxQ>
 __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSplitArgs& args) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     constexpr uint32_t kKvWords = IsFp16 ? 64u : 36u;
     __shared__ __attribute__((aligned(16))) uint32_t sK[16u * kKvWords];
     __shared__ __attribute__((aligned(16))) uint32_t sV[16u * kKvWords];

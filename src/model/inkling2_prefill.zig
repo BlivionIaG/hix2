@@ -3020,53 +3020,60 @@ pub const VramSeqSnapshot = struct {
         device.freeMem(self.buf);
     }
 
-    pub fn saveFromSeq(
-        self: *VramSeqSnapshot,
+    fn submitCopy(dev: hal.DeviceHAL, qh: hal.QueueHandle, ck: hal.KernelDesc, src_va: u64, dst_va: u64, bytes: usize, end_sig: ?*hal.Signal) !void {
+        const n_u32: u32 = @intCast(bytes / 4);
+        const blocks: u32 = @max(@as(u32, 1), (n_u32 + 255) / 256);
+        const args = abi.Hix2CopyBytesU32Args{ .src_va = src_va, .dst_va = dst_va, .count_u32 = n_u32, .pad = 0 };
+        try dev.submitKernel(qh, ck, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), end_sig);
+    }
+
+    fn transferSeq(
+        self: anytype,
         m: *const decode.MegaModel,
         q: hal.QueueHandle,
         sig: *hal.Signal,
         copy_k: hal.KernelDesc,
         seq_idx: usize,
+        comptime is_save: bool,
     ) !void {
-        const submitCopy = struct {
-            fn go(dev: hal.DeviceHAL, qh: hal.QueueHandle, ck: hal.KernelDesc, src_va: u64, dst_va: u64, bytes: usize, end_sig: ?*hal.Signal) !void {
-                const n_u32: u32 = @intCast(bytes / 4);
-                const blocks: u32 = @max(@as(u32, 1), (n_u32 + 255) / 256);
-                const args = abi.Hix2CopyBytesU32Args{ .src_va = src_va, .dst_va = dst_va, .count_u32 = n_u32, .pad = 0 };
-                try dev.submitKernel(qh, ck, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), end_sig);
-            }
-        }.go;
-
         for (0..PagerMod.NUM_VISITS) |v| {
             const is_last_v = (v + 1 == PagerMod.NUM_VISITS);
             const has_swa = PagerMod.VISIT_TABLE[v].is_sliding and self.swa_num_blocks > 0;
             var mask: u64 = 0;
-            if (has_swa) {
+            if (has_swa and (is_save or self.saved_swa_mask[v] != 0)) {
                 const max_l = m.pager.maxLogicalBlocksForVisit(v);
                 for (0..self.swa_num_blocks) |lb| {
+                    const bit = @as(u64, 1) << @as(u6, @intCast(lb));
+                    if (!is_save and (self.saved_swa_mask[v] & bit) == 0) continue;
                     const phys = m.pager.host_tables[v][seq_idx * max_l + lb];
                     if (phys == PagerMod.TAP_NONE) continue;
-                    mask |= (@as(u64, 1) << @as(u6, @intCast(lb)));
-                    try submitCopy(m.device, q, copy_k, m.pager.kv_pool_slices[v].va + @as(u64, phys) * self.blk_bytes, self.buf.va + self.swa_off[v] + lb * self.blk_bytes, self.blk_bytes, null);
+                    if (is_save) mask |= bit;
+                    const kv_va = m.pager.kv_pool_slices[v].va + @as(u64, phys) * self.blk_bytes;
+                    const snap_va = self.buf.va + self.swa_off[v] + lb * self.blk_bytes;
+                    try submitCopy(m.device, q, copy_k, if (is_save) kv_va else snap_va, if (is_save) snap_va else kv_va, self.blk_bytes, null);
                 }
             }
-            self.saved_swa_mask[v] = mask;
-            try submitCopy(m.device, q, copy_k, m.pager.kStateVaForSeq(v, seq_idx), self.buf.va + self.k_off[v], self.k_bytes, null);
-            try submitCopy(m.device, q, copy_k, m.pager.vStateVaForSeq(v, seq_idx), self.buf.va + self.v_off[v], self.k_bytes, null);
-            try submitCopy(m.device, q, copy_k, m.pager.attnStateVaForSeq(v, seq_idx), self.buf.va + self.attn_off[v], self.h_bytes, null);
-            try submitCopy(m.device, q, copy_k, m.pager.mlpStateVaForSeq(v, seq_idx), self.buf.va + self.mlp_off[v], self.h_bytes, if (is_last_v) sig else null);
+            if (is_save) self.saved_swa_mask[v] = mask;
+            const pairs = [_][2]u64{
+                .{ m.pager.kStateVaForSeq(v, seq_idx), self.buf.va + self.k_off[v] },
+                .{ m.pager.vStateVaForSeq(v, seq_idx), self.buf.va + self.v_off[v] },
+                .{ m.pager.attnStateVaForSeq(v, seq_idx), self.buf.va + self.attn_off[v] },
+                .{ m.pager.mlpStateVaForSeq(v, seq_idx), self.buf.va + self.mlp_off[v] },
+            };
+            const sizes = [_]usize{ self.k_bytes, self.k_bytes, self.h_bytes, self.h_bytes };
+            inline for (0..4) |pi| {
+                const esig: ?*hal.Signal = if (is_last_v and pi == 3) sig else null;
+                try submitCopy(m.device, q, copy_k, pairs[pi][if (is_save) 0 else 1], pairs[pi][if (is_save) 1 else 0], sizes[pi], esig);
+            }
         }
         try m.device.waitSignal(q, sig, 60_000_000_000);
     }
 
-    pub fn restoreToSeq(
-        self: *const VramSeqSnapshot,
-        m: *decode.MegaModel,
-        q: hal.QueueHandle,
-        sig: *hal.Signal,
-        copy_k: hal.KernelDesc,
-        seq_idx: usize,
-    ) !void {
+    pub fn saveFromSeq(self: *VramSeqSnapshot, m: *const decode.MegaModel, q: hal.QueueHandle, sig: *hal.Signal, copy_k: hal.KernelDesc, seq_idx: usize) !void {
+        return self.transferSeq(m, q, sig, copy_k, seq_idx, true);
+    }
+
+    pub fn restoreToSeq(self: *const VramSeqSnapshot, m: *decode.MegaModel, q: hal.QueueHandle, sig: *hal.Signal, copy_k: hal.KernelDesc, seq_idx: usize) !void {
         var ensured_any = false;
         for (0..PagerMod.NUM_VISITS) |v| {
             if (PagerMod.VISIT_TABLE[v].is_sliding and self.saved_swa_mask[v] != 0) {
@@ -3081,33 +3088,7 @@ pub const VramSeqSnapshot = struct {
         if (ensured_any) {
             try m.pager.syncTablesToDevice(m.device, &m.arena);
         }
-        const submitCopy = struct {
-            fn go(dev: hal.DeviceHAL, qh: hal.QueueHandle, ck: hal.KernelDesc, src_va: u64, dst_va: u64, bytes: usize, end_sig: ?*hal.Signal) !void {
-                const n_u32: u32 = @intCast(bytes / 4);
-                const blocks: u32 = @max(@as(u32, 1), (n_u32 + 255) / 256);
-                const args = abi.Hix2CopyBytesU32Args{ .src_va = src_va, .dst_va = dst_va, .count_u32 = n_u32, .pad = 0 };
-                try dev.submitKernel(qh, ck, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), end_sig);
-            }
-        }.go;
-
-        for (0..PagerMod.NUM_VISITS) |v| {
-            const is_last_v = (v + 1 == PagerMod.NUM_VISITS);
-            const has_swa = PagerMod.VISIT_TABLE[v].is_sliding and self.swa_num_blocks > 0;
-            if (has_swa and self.saved_swa_mask[v] != 0) {
-                const max_l = m.pager.maxLogicalBlocksForVisit(v);
-                for (0..self.swa_num_blocks) |lb| {
-                    if ((self.saved_swa_mask[v] & (@as(u64, 1) << @as(u6, @intCast(lb)))) == 0) continue;
-                    const phys = m.pager.host_tables[v][seq_idx * max_l + lb];
-                    if (phys == PagerMod.TAP_NONE) continue;
-                    try submitCopy(m.device, q, copy_k, self.buf.va + self.swa_off[v] + lb * self.blk_bytes, m.pager.kv_pool_slices[v].va + @as(u64, phys) * self.blk_bytes, self.blk_bytes, null);
-                }
-            }
-            try submitCopy(m.device, q, copy_k, self.buf.va + self.k_off[v], m.pager.kStateVaForSeq(v, seq_idx), self.k_bytes, null);
-            try submitCopy(m.device, q, copy_k, self.buf.va + self.v_off[v], m.pager.vStateVaForSeq(v, seq_idx), self.k_bytes, null);
-            try submitCopy(m.device, q, copy_k, self.buf.va + self.attn_off[v], m.pager.attnStateVaForSeq(v, seq_idx), self.h_bytes, null);
-            try submitCopy(m.device, q, copy_k, self.buf.va + self.mlp_off[v], m.pager.mlpStateVaForSeq(v, seq_idx), self.h_bytes, if (is_last_v) sig else null);
-        }
-        try m.device.waitSignal(q, sig, 60_000_000_000);
+        return self.transferSeq(m, q, sig, copy_k, seq_idx, false);
     }
 };
 

@@ -958,41 +958,39 @@ pub const DsparkModel = struct {
                         if (ctx.lm_compact) |lc| {
                             @memcpy(lc[row_idx * ctx.H ..][0..ctx.H], lm_r);
                         }
-                        if (ctx.R == 256) {
-                            var b_acc: f32 = 0.0;
-                            var acc: [32]V8 = @splat(@as(V8, @splat(0.0)));
+                        var b_acc: f32 = 0.0;
+                        for (0..ctx.H) |h_i| {
+                            const lm_val: f32 = @floatCast(@as(f16, @bitCast(lm_r[h_i])));
+                            b_acc = @mulAdd(f32, lm_val, ctx.hob_f32[h_i], b_acc);
+                        }
+                        ctx.fb[row_idx] = b_acc;
+
+                        const fw_row = ctx.fw[row_idx * ctx.R ..][0..ctx.R];
+                        var r_base: usize = 0;
+                        while (r_base + 64 <= ctx.R) : (r_base += 64) {
+                            var acc: [8]V8 = @splat(@as(V8, @splat(0.0)));
                             for (0..ctx.H) |h_i| {
                                 const lm_val: f32 = @floatCast(@as(f16, @bitCast(lm_r[h_i])));
-                                b_acc = @mulAdd(f32, lm_val, ctx.hob_f32[h_i], b_acc);
                                 const xv: V8 = @splat(lm_val);
-                                const how_row = ctx.how_f32[h_i * 256 ..][0..256];
-                                inline for (0..32) |v| {
-                                    const wv: V8 = how_row[v * 8 ..][0..8].*;
+                                const how_blk = ctx.how_f32[h_i * ctx.R + r_base ..][0..64];
+                                inline for (0..8) |v| {
+                                    const wv: V8 = how_blk[v * 8 ..][0..8].*;
                                     acc[v] = @mulAdd(V8, xv, wv, acc[v]);
                                 }
                             }
-                            ctx.fb[row_idx] = b_acc;
-                            const fw_row = ctx.fw[row_idx * 256 ..][0..256];
-                            inline for (0..32) |v| {
-                                inline for (0..8) |j| {
-                                    fw_row[v * 8 + j] = @bitCast(@as(f16, @floatCast(acc[v][j])));
-                                }
+                            inline for (0..8) |v| {
+                                const h8: @Vector(8, f16) = @floatCast(acc[v]);
+                                const u8v: @Vector(8, u16) = @bitCast(h8);
+                                fw_row[r_base + v * 8 ..][0..8].* = u8v;
                             }
-                        } else {
-                            var b_acc: f32 = 0.0;
+                        }
+                        while (r_base < ctx.R) : (r_base += 1) {
+                            var w_acc: f32 = 0.0;
                             for (0..ctx.H) |h_i| {
                                 const lm_val: f32 = @floatCast(@as(f16, @bitCast(lm_r[h_i])));
-                                b_acc = @mulAdd(f32, lm_val, ctx.hob_f32[h_i], b_acc);
+                                w_acc = @mulAdd(f32, lm_val, ctx.how_f32[h_i * ctx.R + r_base], w_acc);
                             }
-                            ctx.fb[row_idx] = b_acc;
-                            for (0..ctx.R) |r_i| {
-                                var w_acc: f32 = 0.0;
-                                for (0..ctx.H) |h_i| {
-                                    const lm_val: f32 = @floatCast(@as(f16, @bitCast(lm_r[h_i])));
-                                    w_acc = @mulAdd(f32, lm_val, ctx.how_f32[h_i * ctx.R + r_i], w_acc);
-                                }
-                                ctx.fw[row_idx * ctx.R + r_i] = @bitCast(@as(f16, @floatCast(w_acc)));
-                            }
+                            fw_row[r_base] = @bitCast(@as(f16, @floatCast(w_acc)));
                         }
                     }
                 }

@@ -20,6 +20,7 @@ def run_tool(cmd: list[str]) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--llvm-bin", default="/opt/rocm/core-7.14/llvm/bin")
+    ap.add_argument("--mcpu", default="gfx1030")
     ap.add_argument("--hsaco", required=True)
     ap.add_argument("--kernel", required=True)
     ap.add_argument("--max-vgprs", type=int, required=True)
@@ -29,7 +30,7 @@ def main() -> int:
 
     llvm_bin = Path(args.llvm_bin)
     notes = run_tool([str(llvm_bin / "llvm-readelf"), "--notes", args.hsaco])
-    disasm = run_tool([str(llvm_bin / "llvm-objdump"), "--mcpu=gfx1030", "-d", args.hsaco])
+    disasm = run_tool([str(llvm_bin / "llvm-objdump"), f"--mcpu={args.mcpu}", "-d", args.hsaco])
 
     # Extract kernel metadata block from NT_AMDGPU_METADATA YAML.
     # Look for the block mentioning .name: <kernel> or .symbol: <kernel>.kd
@@ -86,9 +87,13 @@ def main() -> int:
         if re.search(pat, k_dis):
             raise AssertionError(f"{args.kernel}: forbidden ISA pattern {pat!r} found in:\n{k_dis}")
 
-    # On gfx1030 (256 VGPRs/SIMD, Wave32 allocates in multiples of 4), compute true waves/SIMD.
-    vgpr_alloc = max(4, ((vgprs + 3) // 4) * 4)
-    waves_per_simd = min(16, 256 // vgpr_alloc)
+    # On gfx1100, Wave32 allocates in multiples of 8 out of 384 VGPRs/SIMD; gfx1030 allocates 4 out of 256.
+    if args.mcpu.startswith("gfx11"):
+        vgpr_alloc = max(8, ((vgprs + 7) // 8) * 8)
+        waves_per_simd = min(16, 384 // vgpr_alloc)
+    else:
+        vgpr_alloc = max(4, ((vgprs + 3) // 4) * 4)
+        waves_per_simd = min(16, 256 // vgpr_alloc)
     print(
         f"[ISA-AUDIT PASS] {args.kernel}: wave={wave_sz} vgpr={vgprs}/{args.max_vgprs} "
         f"({waves_per_simd}w/simd) sgpr={sgprs} lds={lds_sz}B scratch={private_sz}B"

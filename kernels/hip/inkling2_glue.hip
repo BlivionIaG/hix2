@@ -4,9 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#if defined(__HIPCC__) && defined(__gfx1030__)
-#define HIX2_RDNA2 1
-#endif
+#include "hix2_rdna.h"
 
 static constexpr int kWave = 32;
 static constexpr int kGlueThreads = 256;
@@ -68,7 +66,7 @@ void hix2_rms_norm_f32_to_f16(
     uint32_t hidden_size,
     float eps,
     uint32_t pad) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     (void)pad;
     __shared__ float lds_red[kGlueWaves];
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
@@ -122,7 +120,7 @@ void hix2_attn_res_f32(
     uint32_t hidden_size,
     float eps,
     uint32_t pad) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     (void)pad;
     __shared__ float lds_red[kGlueWaves];
     __shared__ float lds_inv_rms[kMaxBlocks];
@@ -231,7 +229,7 @@ void hix2_msg_gate_down_f32(
     uint32_t hidden_size,
     uint32_t gate_rank,
     float eps) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ float lds_red[kGlueWaves];
     __shared__ uint32_t lds_x[2304];
 
@@ -291,7 +289,7 @@ void hix2_msg_gate_mix_f32(
     uint32_t hidden_size,
     uint32_t gate_rank,
     uint32_t pad) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     (void)pad;
     __shared__ float lds_g[128];
     const uint32_t t = static_cast<uint32_t>(blockIdx.y);
@@ -336,7 +334,7 @@ void hix2_sconv_f32(
     uint32_t is_dynamic,
     uint32_t x_is_f16,
     uint32_t seq_pos) {
-#if defined(HIX2_RDNA2) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t c = static_cast<uint32_t>(blockIdx.x) * kGlueThreads + static_cast<uint32_t>(threadIdx.x);
     if (c >= channels) {
         return;
