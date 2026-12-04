@@ -1310,7 +1310,7 @@ pub fn runVisionSuite(
     // Gate V0: Zero-ROCm DRM /dev/dri/renderD* VCN 3.0 / 4.0 Probe
     var vctx = try vcn.VcnContext.openForRenderMinor(allocator, topo.gpus[0].drm_render_minor);
     defer vctx.deinit();
-    try out.print("[PASS] vcn_drm_probe (/dev/dri/renderD{d}): vcn_dec={d}.{d} rings=0x{x} vcn_enc={d}.{d} rings=0x{x} unified={} vcn_jpeg={d}.{d} rings=0x{x} inst={d}\n", .{
+    try out.print("[PASS] vcn_drm_probe (/dev/dri/renderD{d}): vcn_dec={d}.{d} rings=0x{x} vcn_enc={d}.{d} rings=0x{x} unified={} vcn_jpeg={d}.{d} rings=0x{x} ip_count={d}\n", .{
         vctx.probe.drm_render_minor,
         vctx.probe.vcn_dec_major,
         vctx.probe.vcn_dec_minor,
@@ -1322,7 +1322,7 @@ pub fn runVisionSuite(
         vctx.probe.vcn_jpeg_major,
         vctx.probe.vcn_jpeg_minor,
         vctx.probe.vcn_jpeg_rings,
-        vctx.probe.vcn_jpeg_instances,
+        vctx.probe.vcn_jpeg_ip_count,
     });
 
     // Dedicated Async MEC Queue 1 for concurrent ViT execution

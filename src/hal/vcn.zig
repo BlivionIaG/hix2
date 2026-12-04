@@ -368,7 +368,9 @@ pub const VcnProbeInfo = struct {
     vcn_jpeg_minor: u32 = 0,
     vcn_jpeg_rings: u32 = 0,
     vcn_instances: u32 = 0,
-    vcn_jpeg_instances: u32 = 0,
+    /// Raw AMDGPU_INFO_HW_IP_COUNT result (physical instances * rings/instance on Linux 6.12+);
+    /// use `vcn_jpeg_rings` bitmask for submission ring selection.
+    vcn_jpeg_ip_count: u32 = 0,
     ip_discovery_version: u32 = 0,
 
     /// VCN 4.0+ (RDNA 3) deprecates separate VCN_DEC rings and routes video decode
@@ -615,7 +617,7 @@ pub const VcnContext = struct {
             .vcn_jpeg_minor = jpeg_ip.hw_ip_version_minor,
             .vcn_jpeg_rings = jpeg_ip.available_rings,
             .vcn_instances = @max(dec_cnt, enc_cnt),
-            .vcn_jpeg_instances = jpeg_cnt,
+            .vcn_jpeg_ip_count = jpeg_cnt,
             .ip_discovery_version = ip_disc,
         };
 
@@ -1064,8 +1066,8 @@ pub const VcnContext = struct {
             slot.has_pending_cs = false;
             return error.Unsupported;
         };
-        defer slot.has_pending_cs = false;
         try self.waitJpegCs(fd, slot.pending_cs, slot.pending_ring);
+        slot.has_pending_cs = false;
     }
 
     pub fn decodeJpegToDmabuf(self: *VcnContext, jpeg_bytes: []const u8) !DecodedDmabuf {
@@ -1384,7 +1386,7 @@ test "DRM AMDGPU VCN ioctl struct sizes, JPEG parser, MJPEG splitter, PACKETJ, a
         .vcn_jpeg_major = 3,
         .vcn_jpeg_rings = 0x1,
         .vcn_instances = 2,
-        .vcn_jpeg_instances = 1,
+        .vcn_jpeg_ip_count = 1,
     };
     try std.testing.expect(!vcn3.isUnifiedQueue());
     try std.testing.expect(vcn3.hasHardwareJpeg());
@@ -1400,7 +1402,7 @@ test "DRM AMDGPU VCN ioctl struct sizes, JPEG parser, MJPEG splitter, PACKETJ, a
         .vcn_jpeg_major = 4,
         .vcn_jpeg_rings = 0x1,
         .vcn_instances = 2,
-        .vcn_jpeg_instances = 1,
+        .vcn_jpeg_ip_count = 1,
     };
     try std.testing.expect(vcn4.isUnifiedQueue());
     try std.testing.expect(vcn4.hasHardwareJpeg());
@@ -1424,6 +1426,7 @@ test "DRM AMDGPU VCN ioctl struct sizes, JPEG parser, MJPEG splitter, PACKETJ, a
     try std.testing.expectEqual(@as(usize, 80), VcnContext.emitJpegIb(&ib_buf, 0x1000_0000, 1024, 0x2000_0000, 256, 256 * 64, 16));
     try std.testing.expectEqual(@as(usize, 128), VcnContext.emitJpegIb(&ib_buf, 0x1000_0000, 1024, 0x2000_0000, 256, 256 * 64, 64));
     try std.testing.expectEqual(@as(usize, 80), VcnContext.emitJpegIb(&ib_buf, 0x1000_0000, 1024, 0x2000_0000, 256, 256 * 64, 15));
+    try std.testing.expectEqual(@as(usize, 80), VcnContext.emitJpegIb(&ib_buf, 0x1000_0000, 1024, 0x2000_0000, 256, 256 * 64, 19));
 
     // Surface layout sizing
     const lay420 = try JpegSurfaceLayout.fromInfo(info1080, 12345);
