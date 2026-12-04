@@ -91,7 +91,7 @@ Generated directly from AMD's official `specs/amdgpu_isa_rdna3_5.xml` (`Architec
 
 ### `DS_BPERMUTE_B32`
 - **Group:** VMEM
-- **Description:** Backward permute. This does not access LDS memory and may be called even if no LDS memory is allocated to the wave. It uses LDS hardware to implement an arbitrary swizzle across threads in a wavefront.
+- **Description:** Backward permute. This does not access LDS memory and may be called even if no LDS memory is allocated to the wave. It uses LDS hardware to implement an arbitrary swizzle across threads in a 32-lane wavefront (in Wave64 mode it operates independently on each 32-lane half and cannot gather across halves, e.g., lane 32 from lane 0).
 - **Encoding `ENC_DS` (opcode `179`):** `VDST` (FMT_NUM_B32, OPR_VGPR, 32b), `ADDR` (FMT_NUM_B32, OPR_VGPR, 32b), `DATA0` (FMT_NUM_B32, OPR_VGPR, 32b)
 
 ### `DS_SWIZZLE_B32`

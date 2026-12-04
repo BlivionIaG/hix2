@@ -51,7 +51,7 @@ Generated from AMD's official `specs/amdgpu_isa_rdna1.xml` (`ArchitectureId=5`, 
 
 ### `DS_BPERMUTE_B32`
 - **Group:** VMEM
-- **Description:** Backward permute. This does not access LDS memory and may be called even if no LDS memory is allocated to the wave. It uses LDS hardware to implement an arbitrary swizzle across threads in a wavefront.
+- **Description:** Backward permute. This does not access LDS memory and may be called even if no LDS memory is allocated to the wave. It uses LDS hardware to implement an arbitrary swizzle across threads in a 32-lane wavefront (in Wave64 mode it operates independently on each 32-lane half and cannot gather across halves, e.g., lane 32 from lane 0).
 - **Encoding `ENC_DS` (opcode `179`):** `VDST` (FMT_NUM_B32, OPR_VGPR, 32b), `ADDR` (FMT_NUM_B32, OPR_VGPR, 32b), `DATA0` (FMT_NUM_B32, OPR_VGPR, 32b)
 
 ### `DS_SWIZZLE_B32`
@@ -196,7 +196,8 @@ Source for gfx1011/1012/1030 columns: LLVM `GCNFeatures.td` (`FeatureISAVersion1
 | `V_DOT8_I32_I4` | VOP3P (24) | `dot1-insts` | no | yes | **no** | yes | yes | yes |
 | `V_DOT8_U32_U4` | VOP3P (25) | `dot7-insts` | no | yes | **no** | yes | yes | yes |
 | `V_DOT4_I32_IU8` / `V_DOT8_I32_IU4` (signed/unsigned mixed) | VOP3P | `dot8-insts` | no | no | no | no | no | no (gfx11+ only) |
-| `V_DOT2_BF16_BF16`, `V_DOT2_F32_BF16`, `V_DOT2_F16_F16` | VOP3P | `dot9/12-insts` | no | no | no | no | no | no (gfx11+ only) |
+| `V_DOT2_F32_BF16` | VOP3P (26 on gfx11+) | `dot9-insts` | no | no | no | no | no | no (gfx11+ only) |
+| `V_DOT2_F16_F16`, `V_DOT2_BF16_BF16` | VOP3 (614/615 on gfx11+) | `dot12/9-insts` | no | no | no | no | no | no (gfx11+ only) |
 | `V_FMAC_F32`, `V_XNOR_B32` (`dl-insts`) | VOP2 (43 / 30) | `dl-insts` | yes | yes | yes | yes | yes | yes |
 | `V_PK_FMAC_F16` | VOP2 | - | yes | yes | yes | yes | yes | yes |
 | `V_FMA_MIX{,LO,HI}_F16` | VOP3P | - | yes | yes | yes | yes | yes | yes |

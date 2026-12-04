@@ -369,9 +369,9 @@ Generated directly from AMD's official `specs/amdgpu_isa_rdna3.xml` (`Architectu
 | **GDDR6 VRAM** | 384-bit (7900 XTX: 24 GiB, **960 GB/s**; W7900: 48 GiB, **864 GB/s**); 256-bit (W7800: 32 GiB, **576 GB/s**) | — | Nearly 2× Navi 21 raw DRAM bandwidth on 7900 XTX compensates for smaller LLC capacity. |
 
 **ISA Cache-Control Bits (`GLC` / `SLC` / `DLC`):**
-- **`GLC`:** Bypasses L0/GL1 down to GL2.
-- **`SLC`:** Controls GL2 allocation/coherency on RDNA 3.
-- **`DLC`:** Directly steers the **MALL (Infinity Cache)** (`noalloc` / streaming hint), letting shaders prevent cold single-pass MoE weight streams from evicting hot KV tiles or dense layers out of the 64–96 MiB Infinity Cache.
+- **`GLC`:** For loads/stores, `GLC=1` selects device scope and forces L0/GL1 misses down to GL2. For atomics, `GLC=1` instead controls whether the instruction returns the previous value.
+- **`SLC`:** Controls GL2 allocation/coherency on RDNA 3 (streaming policy hint for `SLC=1`).
+- **`DLC`:** Directly steers the **MALL (Infinity Cache)** (`noalloc` / streaming hint on loads), letting shaders deprioritize cold single-pass MoE weight streams so they are less likely to evict hot KV tiles or dense layers out of the 64–96 MiB Infinity Cache.
 
 ### VCN 4.0 Hardware Media Engine
 

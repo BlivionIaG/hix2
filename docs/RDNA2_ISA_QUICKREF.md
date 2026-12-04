@@ -199,8 +199,8 @@ Generated directly from AMD's official `specs/amdgpu_isa_rdna2.xml` (`Architectu
 | **GDDR6 VRAM** | 32 GiB on V620 (16 GiB on RX 6800/6900 XT), 256-bit (`8× UMC 8.7.0`) | — | **512 GB/s** peak physical DRAM bandwidth. |
 
 **ISA Cache-Control Bits (`GLC` / `SLC` / `DLC`) & Partitioning (`docs/ARCHITECTURE.md` §3.1):**
-- **`GLC`:** Bypasses L0/GL1 down to GL2 (used for global coherence / spin-flags / cross-CU counters).
-- **`SLC`:** System-level / streaming bypass hint through GL2 & LLC. `hix2` uses unconditional `__builtin_nontemporal_load` (`global_load_* slc`) in `hi2_gemv.hip` & `hi2_v5.hip` on cold streamed MoE expert weights so they do not thrash the 128 MiB Infinity Cache, keeping looped-core dense weights (~90 MiB @ `TP=4`) and active KV tiles (`slc=0`) resident in LLC.
+- **`GLC`:** For loads/stores, `GLC=1` bypasses L0/GL1 down to GL2 (globally coherent device scope). For atomics, `GLC=1` instead selects whether the instruction returns the previous value (do not confuse with cache-bypass semantics when writing counters).
+- **`SLC`:** For vector loads with `SLC=1, DLC=0`, AMD specifies a GL2 **streaming** (LRU) policy (not a full GL2 bypass), and LLC allocation/retention remains subject to cache pressure rather than being guaranteed by `SLC` alone. `hix2` uses unconditional `__builtin_nontemporal_load` (`global_load_* slc`) in `hi2_gemv.hip` & `hi2_v5.hip` to deprioritize cold streamed MoE expert weights relative to hot looped-core dense weights and active KV tiles (`slc=0`).
 - **`DLC`:** L1/GL2 coherency control on RDNA 2 (unlike RDNA 3, `gfx1030` lacks explicit shader-level MALL `noalloc` steering via `DLC`).
 
 ### VCN 3.0 Hardware Media Engine
