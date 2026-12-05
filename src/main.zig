@@ -24,6 +24,7 @@ const qwen4_runner = @import("model/qwen4/runner.zig");
 const cfg = @import("model/inkling2/config.zig").Inkling2Config;
 const decode = @import("model/inkling2/decode.zig");
 const prefill = @import("model/inkling2/prefill.zig");
+const prefill_test = @import("model/inkling2/prefill_test.zig");
 const batched_decode = @import("model/inkling2/batched_decode.zig");
 const dspark = @import("model/inkling2/dspark.zig");
 const multimodal_decode = @import("server/multimodal_decode.zig");
@@ -901,7 +902,7 @@ pub fn main(init: std.process.Init) !void {
             if (run_test_prefill) {
                 var phase3_dump_acc = std.ArrayList(u8).empty;
                 defer phase3_dump_acc.deinit(allocator);
-                try prefill.runPhase3Suite(
+                try prefill_test.runPhase3Suite(
                     allocator,
                     io,
                     device,
@@ -1168,14 +1169,14 @@ pub fn main(init: std.process.Init) !void {
         const pattn_b_elf = try std.Io.Dir.cwd().readFileAlloc(io, pattn_b_path, allocator, .limited(16 * 1024 * 1024));
         defer allocator.free(pattn_b_elf);
         const pattn_b_mod = try device.loadHsaco(0, pattn_b_elf);
-        const abk = prefill.AttnBenchKernels{
+        const abk = prefill_test.AttnBenchKernels{
             .attn_tiled_fp16 = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_tiled_fp16"),
             .attn_tiled_i8 = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_tiled_i8"),
             .attn_l3_split_fp16 = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_l3_split_fp16"),
             .attn_l3_split_i8 = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_l3_split_i8"),
             .attn_l3_combine = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_l3_combine"),
         };
-        try prefill.benchFlashAttnL3Suite(allocator, device, q, &sig, abk, mem_kind, out);
+        try prefill_test.benchFlashAttnL3Suite(allocator, device, q, &sig, abk, mem_kind, out);
     }
 
     if (run_vision) {
@@ -1256,6 +1257,7 @@ test {
     _ = layer0;
     _ = decode;
     _ = prefill;
+    _ = prefill_test;
     _ = dspark;
     _ = batched_decode;
     _ = vcn;
