@@ -1422,7 +1422,7 @@ pub fn packStackedHi2V5MergedPartsFromDir(
         const b1 = r1 / hi2_v5.ROW_GROUP;
         const w0 = try readNonNegI32(bo_res.bytes, b0);
         const w1 = try readNonNegI32(bo_res.bytes, b1);
-        if (w1 < w0) return error.InvalidRowSlice;
+        if (w1 < w0 or w1 > codes_res.bytes.len / 4) return error.InvalidRowSlice;
 
         const exp_codes = try allocator.alloc(u32, w1 - w0);
         defer allocator.free(exp_codes);
@@ -1442,6 +1442,7 @@ pub fn packStackedHi2V5MergedPartsFromDir(
         var col_scale_buf: ?[]u16 = null;
         defer if (col_scale_buf) |cs| allocator.free(cs);
         if (cs_opt) |csr| {
+            if ((e * k_cols + k_cols) * 2 > csr.bytes.len) return error.LengthMismatch;
             const cs = try allocator.alloc(u16, k_cols);
             for (0..k_cols) |ki| cs[ki] = std.mem.readInt(u16, csr.bytes[(e * k_cols + ki) * 2 ..][0..2], .little);
             col_scale_buf = cs;

@@ -570,12 +570,12 @@ fn packQwen4CheckpointInternal(
 
     const hdr = try sw.finish();
     finished = true;
-    try out.print("[PASS] pack_qwen4_checkpoint ({s}): entries={d} payload={d:.2} GiB sha256_ok=true\n", .{
+    out.print("[PASS] pack_qwen4_checkpoint ({s}): entries={d} payload={d:.2} GiB sha256_ok=true\n", .{
         out_pack_path,
         hdr.num_entries,
         @as(f64, @floatFromInt(hdr.payload_bytes)) / (1024.0 * 1024.0 * 1024.0),
-    });
-    try out.flush();
+    }) catch {};
+    out.flush() catch {};
     return hdr;
 }
 
