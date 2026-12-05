@@ -1,10 +1,5 @@
 #include "hix2_abi.h"
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-#include <math.h>
-#include <stdint.h>
-
-#include "hix2_rdna.h"
+#include "hix2_common.h"
 
 static constexpr int kHeadDim = 64;
 static constexpr int kPatchPixels = 20;
@@ -17,11 +12,6 @@ static constexpr int kNV = kMaxHidden / 128;
 using f16x2 = _Float16 __attribute__((ext_vector_type(2)));
 using u32x2 = unsigned int __attribute__((ext_vector_type(2)));
 using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
-using f32x4 = float __attribute__((ext_vector_type(4)));
-
-__device__ __forceinline__ float dot2u(unsigned a, unsigned b, float c) {
-    return __builtin_amdgcn_fdot2(__builtin_bit_cast(f16x2, a), __builtin_bit_cast(f16x2, b), c, false);
-}
 
 __device__ __forceinline__ unsigned pack_h2(float a, float b) {
     const f16x2 v = {static_cast<_Float16>(a), static_cast<_Float16>(b)};
@@ -238,7 +228,7 @@ void hix2_vit_gemm(Hix2VitGemmArgs args) {
                 for (int j = 0; j < TN; ++j)
 #pragma unroll
                     for (int t = 0; t < ND; ++t)
-                        acc[i][j] = dot2u(af[i][t], bf[j][t ^ 1], acc[i][j]);
+                        acc[i][j] = hix2_dot2_u32(af[i][t], bf[j][t ^ 1], acc[i][j]);
         }
     };
     auto run = [&](int buf) {
@@ -624,7 +614,7 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
             for (int i = 0; i < 4; ++i)
 #pragma unroll
                 for (int j = 0; j < 4; ++j)
-                    s[i][j] = dot2u(qa[i][1], kb[j][1], dot2u(qa[i][0], kb[j][0], s[i][j]));
+                    s[i][j] = hix2_dot2_u32(qa[i][1], kb[j][1], hix2_dot2_u32(qa[i][0], kb[j][0], s[i][j]));
         }
 
         const int kcol0 = jt * BKV + 2 * tx;
@@ -672,8 +662,8 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         const unsigned pk = tt ? pa[i][1] : pa[i][0];
-                        o[i][2 * u] = dot2u(pk, vv[0], o[i][2 * u]);
-                        o[i][2 * u + 1] = dot2u(pk, vv[1], o[i][2 * u + 1]);
+                        o[i][2 * u] = hix2_dot2_u32(pk, vv[0], o[i][2 * u]);
+                        o[i][2 * u + 1] = hix2_dot2_u32(pk, vv[1], o[i][2 * u + 1]);
                     }
                 }
             }

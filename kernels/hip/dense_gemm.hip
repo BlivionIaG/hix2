@@ -1,25 +1,8 @@
 #include "hix2_abi.h"
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-#include <stdint.h>
+#include "hix2_common.h"
 
-#include "hix2_rdna.h"
-
-using v2h = __fp16 __attribute__((ext_vector_type(2)));
 using u32x2 = uint32_t __attribute__((ext_vector_type(2)));
 using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
-
-__device__ __forceinline__ v2h as_v2h(uint32_t x) {
-    return __builtin_bit_cast(v2h, x);
-}
-
-__device__ __forceinline__ uint16_t f2h_bits(float v) {
-    return __builtin_bit_cast(uint16_t, __float2half_rn(v));
-}
-
-__device__ __forceinline__ float dot2u(uint32_t a, uint32_t b, float acc) {
-    return __builtin_amdgcn_fdot2(as_v2h(a), as_v2h(b), acc, false);
-}
 
 template <int BM_, int BN_, int BK_, int TM_, int TN_, int NBUF_, int PAD_, int RAST_, bool SWZ_, int BROT_>
 struct GemmDesign {
@@ -260,7 +243,7 @@ __device__ __forceinline__ void dense_gemm_impl(const Hix2DenseGemmArgs& p) {
                 for (int j = 0; j < TN; ++j) {
                     #pragma unroll
                     for (int t = 0; t < P::ND; ++t) {
-                        acc[i][j] = dot2u(af[i][t], bf[j][P::BROT ? ((t + 1) % P::ND) : t], acc[i][j]);
+                        acc[i][j] = hix2_dot2_u32(af[i][t], bf[j][P::BROT ? ((t + 1) % P::ND) : t], acc[i][j]);
                     }
                 }
             }
@@ -315,7 +298,7 @@ __device__ __forceinline__ void dense_gemm_impl(const Hix2DenseGemmArgs& p) {
                 for (int j = 0; j < TN; ++j) {
                     const int col = n0 + tx + TX * j;
                     if (col < N) {
-                        C[static_cast<size_t>(row) * ldo + col] = f2h_bits(acc[i][j]);
+                        C[static_cast<size_t>(row) * ldo + col] = hix2_f2h_bits(acc[i][j]);
                     }
                 }
             }
