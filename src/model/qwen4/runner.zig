@@ -120,6 +120,7 @@ pub const V5WeightHandle = struct {
     descs: arena_mod.VramSlice,
     desc0: abi.Hix2Hi2V5Desc,
     num_slices: u32,
+    needs_pair_quant: bool,
 };
 
 pub const LayerPleWeights = struct {
@@ -192,6 +193,95 @@ pub const LayerWeights = struct {
     moe: LayerMoeWeights,
 };
 
+fn computeWeightVramBytes(entries: []const hix2pack.Hix2PackEntry, n_routed_experts: u32) usize {
+    var vram_bytes: usize = 64 * 1024;
+    for (entries) |ent| {
+        if (std.mem.startsWith(u8, ent.name, "meta.")) continue;
+        if (std.mem.indexOf(u8, ent.name, ".ple.ngram.") != null) continue;
+        if (std.mem.endsWith(u8, ent.name, ".ple.layer_multipliers") or
+            std.mem.endsWith(u8, ent.name, ".ple.ngram_offsets") or
+            std.mem.endsWith(u8, ent.name, ".ple.ngram_vocab_sizes"))
+        {
+            continue;
+        }
+        vram_bytes += std.mem.alignForward(usize, @max(@as(usize, @intCast(ent.byte_len)), 64), 128) + 256;
+        if (std.mem.endsWith(u8, ent.name, ".hi2v5blob")) {
+            const desc_bytes = @as(usize, n_routed_experts) * @sizeOf(abi.Hix2Hi2V5Desc);
+            vram_bytes += std.mem.alignForward(usize, @max(desc_bytes, 64), 128) + 256;
+        }
+    }
+    return vram_bytes;
+}
+
+fn computePerSlotStateBytes(mc: *const model_config.ModelConfig, num_ple: usize, num_gdn: usize, num_qsa: usize, max_seq: usize) usize {
+    const H: usize = @intCast(mc.hidden_size);
+    const HC: usize = @intCast(mc.hc_count);
+    const HCH: usize = HC * H;
+    const h_k: usize = @intCast(mc.linear_num_key_heads);
+    const d_k: usize = @intCast(mc.linear_key_head_dim);
+    const h_v: usize = @intCast(mc.linear_num_value_heads);
+    const d_v: usize = @intCast(mc.linear_value_head_dim);
+    const c_gdn: usize = 2 * h_k * d_k + h_v * d_v;
+    const h_kv: usize = @intCast(mc.num_key_value_heads);
+    const D: usize = @intCast(mc.head_dim);
+    const i_d: usize = @intCast(mc.indexer_head_dim);
+    const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
+    const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) - 1) * 3;
+    const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) - 1);
+    const num_blocks: usize = (max_seq + 15) / 16;
+    const num_comp_blocks: usize = (max_seq + i_comp - 1) / i_comp;
+
+    const ple_st_sz = HCH * ple_k_m1_dil * 2;
+    const gdn_cst_sz = c_gdn * gdn_k_m1 * 2;
+    const gdn_rec_sz = h_v * d_v * d_k * 4;
+    const qsa_kv_sz = num_blocks * 2 * h_kv * 16 * D * 2;
+    const qsa_ring_sz = i_comp * i_d * 2;
+    const qsa_comp_sz = num_comp_blocks * i_d * 2;
+
+    return num_ple * (std.mem.alignForward(usize, ple_st_sz, 256) + 256) +
+        num_gdn * (std.mem.alignForward(usize, gdn_cst_sz, 256) + std.mem.alignForward(usize, gdn_rec_sz, 256) + 512) +
+        num_qsa * (std.mem.alignForward(usize, qsa_kv_sz, 256) + std.mem.alignForward(usize, qsa_ring_sz, 256) + std.mem.alignForward(usize, qsa_comp_sz, 256) + 768);
+}
+
+pub const Qwen4VramEstimate = struct {
+    weights_bytes: u64,
+    per_slot_bytes: u64,
+    scratch_bytes: u64,
+};
+
+pub fn estimateServingVramFromPack(
+    allocator: std.mem.Allocator,
+    pack_path: []const u8,
+    max_seq: u32,
+    max_chunk: u32,
+) !Qwen4VramEstimate {
+    var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
+    defer stream.deinit();
+    const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
+    defer allocator.free(cfg_bytes);
+    const mc = try model_config.parseConfigJson(allocator, cfg_bytes);
+    try pack_qwen4.validateQwen4KernelInvariants(&mc);
+
+    var num_ple: usize = 0;
+    var num_gdn: usize = 0;
+    var num_qsa: usize = 0;
+    for (0..@as(usize, @intCast(mc.num_hidden_layers))) |l| {
+        if (mc.isPleLayer(@intCast(l))) num_ple += 1;
+        if (mc.isFullAttnLayer(@intCast(l))) num_qsa += 1 else num_gdn += 1;
+    }
+    const w_bytes = computeWeightVramBytes(stream.entries, mc.n_routed_experts);
+    const s_bytes = computePerSlotStateBytes(&mc, num_ple, num_gdn, num_qsa, @intCast(max_seq));
+    const max_seq_usize: usize = @intCast(max_seq);
+    const max_m: usize = @intCast(max_chunk);
+    const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
+    const est_scratch = std.mem.alignForward(usize, max_m * (max_seq_usize / i_comp + 1) * 4, 256) + 96 * 1024 * 1024;
+    return .{
+        .weights_bytes = w_bytes,
+        .per_slot_bytes = s_bytes,
+        .scratch_bytes = est_scratch,
+    };
+}
+
 pub const Qwen4Weights = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -241,11 +331,22 @@ pub const Qwen4Weights = struct {
         defer self.allocator.free(descs_host);
         try hi2_v5.fillV5DescsFromBlob(blob_bytes, blob_slice.va, descs_host);
         const descs_slice = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(descs_host), 128);
+        const d0 = descs_host[0];
+        var needs_pair = (n_slices > 1 and d0.inv_col_scale_va != 0);
+        if (!needs_pair and n_slices > 1) {
+            for (descs_host[1..]) |dj| {
+                if (dj.inv_col_scale_va != 0 or dj.rot_in != d0.rot_in or dj.col_off != d0.col_off) {
+                    needs_pair = true;
+                    break;
+                }
+            }
+        }
         return .{
             .blob = blob_slice,
             .descs = descs_slice,
-            .desc0 = descs_host[0],
+            .desc0 = d0,
             .num_slices = hdr.num_experts,
+            .needs_pair_quant = needs_pair,
         };
     }
 
@@ -286,22 +387,7 @@ pub const Qwen4Weights = struct {
         }
         try pack_qwen4.validateQwen4KernelInvariants(&mc);
 
-        var vram_bytes: usize = 64 * 1024;
-        for (stream.entries) |ent| {
-            if (std.mem.startsWith(u8, ent.name, "meta.")) continue;
-            if (std.mem.indexOf(u8, ent.name, ".ple.ngram.") != null) continue;
-            if (std.mem.endsWith(u8, ent.name, ".ple.layer_multipliers") or
-                std.mem.endsWith(u8, ent.name, ".ple.ngram_offsets") or
-                std.mem.endsWith(u8, ent.name, ".ple.ngram_vocab_sizes"))
-            {
-                continue;
-            }
-            vram_bytes += std.mem.alignForward(usize, @max(@as(usize, @intCast(ent.byte_len)), 64), 128) + 256;
-            if (std.mem.endsWith(u8, ent.name, ".hi2v5blob")) {
-                const desc_bytes = @as(usize, mc.n_routed_experts) * @sizeOf(abi.Hix2Hi2V5Desc);
-                vram_bytes += std.mem.alignForward(usize, @max(desc_bytes, 64), 128) + 256;
-            }
-        }
+        const vram_bytes = computeWeightVramBytes(stream.entries, mc.n_routed_experts);
 
         var weights_arena = try arena_mod.VramArena.init(device, 0, vram_bytes, mem_kind);
         errdefer weights_arena.deinit(device);
@@ -554,6 +640,7 @@ pub const Qwen4Engine = struct {
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
     sig: *hal.Signal,
+    drain_sig: hal.Signal,
     cfg: Qwen4EngineConfig,
     k: Qwen4Kernels,
     w: Qwen4Weights,
@@ -594,6 +681,8 @@ pub const Qwen4Engine = struct {
         errdefer allocator.destroy(eng);
 
         const kernels = try loadQwen4Kernels(allocator, io, device, hsaco_dir);
+        const drain_sig = try device.allocSignal(0);
+        errdefer device.freeSignal(0, drain_sig);
         var weights = try Qwen4Weights.initFromPack(allocator, device, mem_kind, pack_path);
         errdefer weights.deinit();
 
@@ -650,10 +739,7 @@ pub const Qwen4Engine = struct {
         const host_ngram_f16 = try allocator.alloc(u16, max_m * ple_emb_dim);
         errdefer allocator.free(host_ngram_f16);
 
-        const per_slot_state =
-            weights.num_ple_layers * (std.mem.alignForward(usize, ple_st_sz, 256) + 256) +
-            weights.num_gdn_layers * (std.mem.alignForward(usize, gdn_cst_sz, 256) + std.mem.alignForward(usize, gdn_rec_sz, 256) + 512) +
-            weights.num_qsa_layers * (std.mem.alignForward(usize, qsa_kv_sz, 256) + std.mem.alignForward(usize, qsa_ring_sz, 256) + std.mem.alignForward(usize, qsa_comp_sz, 256) + 768);
+        const per_slot_state = computePerSlotStateBytes(mc, weights.num_ple_layers, weights.num_gdn_layers, weights.num_qsa_layers, max_seq);
         const state_bytes = cfg.max_active_seqs * per_slot_state + std.mem.alignForward(usize, num_blocks * 4, 256) + 8192;
 
         var state_arena = try arena_mod.VramArena.init(device, 0, state_bytes, mem_kind);
@@ -819,6 +905,7 @@ pub const Qwen4Engine = struct {
             .device = device,
             .q = q,
             .sig = sig,
+            .drain_sig = drain_sig,
             .cfg = cfg,
             .k = kernels,
             .w = weights,
@@ -836,8 +923,15 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn deinit(self: *Qwen4Engine) void {
-        self.device.submitBarrier(self.q, &.{}, self.sig) catch {};
-        _ = self.device.waitSignal(self.q, self.sig, 5_000_000_000) catch {};
+        var gpu_idle = true;
+        self.device.submitBarrier(self.q, &.{}, &self.drain_sig) catch {
+            gpu_idle = false;
+        };
+        if (gpu_idle) {
+            self.device.waitSignal(self.q, &self.drain_sig, 5_000_000_000) catch {
+                gpu_idle = false;
+            };
+        }
 
         for (self.waiting.items) |wr| self.allocator.free(wr.prompt_tokens);
         self.waiting.deinit(self.allocator);
@@ -855,9 +949,14 @@ pub const Qwen4Engine = struct {
         self.allocator.free(self.zero_host);
         self.allocator.free(self.host_ngram_rids);
         self.allocator.free(self.host_ngram_f16);
-        self.scratch_arena.deinit(self.device);
-        self.state_arena.deinit(self.device);
-        self.w.deinit();
+        if (gpu_idle) {
+            self.scratch_arena.deinit(self.device);
+            self.state_arena.deinit(self.device);
+            self.w.deinit();
+            self.device.freeSignal(0, self.drain_sig);
+        } else {
+            std.debug.print("[ERROR] Qwen4Engine.deinit: GPU queue failed to drain; retaining VRAM arenas to avoid UAF\n", .{});
+        }
         self.allocator.destroy(self);
     }
 
@@ -976,18 +1075,37 @@ pub const Qwen4Engine = struct {
         }
 
         if (d0.rot_out > 1) {
-            const tiles_out = m_tokens * (d0.r_total >> 7);
-            const u_args = abi.Hix2UnrotOut128Args{
-                .in_va = out_va,
-                .out_va = out_va,
-                .m_tokens = m_tokens,
-                .n_cols = d0.r_total,
-                .row_off = d0.row_off,
-                .seed = abi.HIX2_SEED_ROW,
-                .is_f32 = if (out_f32) 1 else 0,
-                .pad = 0,
-            };
-            try self.device.submitKernel(self.q, self.k.v5_unrot_out128, .{ (tiles_out + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&u_args), null);
+            if (out_stride == d0.r_total or m_tokens == 1) {
+                const tiles_out = m_tokens * (d0.r_total >> 7);
+                const u_args = abi.Hix2UnrotOut128Args{
+                    .in_va = out_va,
+                    .out_va = out_va,
+                    .m_tokens = m_tokens,
+                    .n_cols = d0.r_total,
+                    .row_off = d0.row_off,
+                    .seed = abi.HIX2_SEED_ROW,
+                    .is_f32 = if (out_f32) 1 else 0,
+                    .pad = 0,
+                };
+                try self.device.submitKernel(self.q, self.k.v5_unrot_out128, .{ (tiles_out + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&u_args), null);
+            } else {
+                const elem_bytes: u64 = if (out_f32) 4 else 2;
+                const tiles_row = d0.r_total >> 7;
+                for (0..m_tokens) |t| {
+                    const row_va = out_va + @as(u64, t) * @as(u64, out_stride) * elem_bytes;
+                    const u_args = abi.Hix2UnrotOut128Args{
+                        .in_va = row_va,
+                        .out_va = row_va,
+                        .m_tokens = 1,
+                        .n_cols = d0.r_total,
+                        .row_off = d0.row_off,
+                        .seed = abi.HIX2_SEED_ROW,
+                        .is_f32 = if (out_f32) 1 else 0,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernel(self.q, self.k.v5_unrot_out128, .{ (tiles_row + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&u_args), null);
+                }
+            }
         }
     }
 
@@ -1320,21 +1438,23 @@ pub const Qwen4Engine = struct {
                 .hidden_size = H,
                 .num_experts = n_exp,
                 .top_k = top_k,
-                .norm_topk_prob = 1,
+                .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
                 .pad = 0,
             };
             try self.device.submitKernel(self.q, self.k.router_topk8, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null);
 
+            const pair_q = lw.moe.w13.needs_pair_quant;
+            const w13_x_src_div: u32 = if (pair_q) 1 else top_k;
             const fw13 = abi.Hix2FwhtQuantI8Args{
                 .x_va = self.scratch.blk_in.va,
-                .inv_col_scale_va = lw.moe.w13.desc0.inv_col_scale_va,
-                .experts_desc_va = 0,
-                .router_ids_va = 0,
+                .inv_col_scale_va = if (pair_q) 0 else lw.moe.w13.desc0.inv_col_scale_va,
+                .experts_desc_va = if (pair_q) lw.moe.w13.descs.va else 0,
+                .router_ids_va = if (pair_q) self.scratch.rids.va else 0,
                 .out_i8_va = self.scratch.x_i8.va,
                 .out_sc_va = self.scratch.x_sc.va,
-                .n_rows = m,
-                .x_src_div = 1,
-                .expert_mod = 1,
+                .n_rows = if (pair_q) pairs else m,
+                .x_src_div = if (pair_q) top_k else 1,
+                .expert_mod = if (pair_q) n_exp else 1,
                 .k_cols = H,
                 .rot_in = lw.moe.w13.desc0.rot_in,
                 .swiglu_mode = abi.HIX2_ACT_SWIGLU_NONE,
@@ -1343,7 +1463,7 @@ pub const Qwen4Engine = struct {
                 .col_off = lw.moe.w13.desc0.col_off,
                 .seed = abi.HIX2_SEED_COL,
             };
-            try self.device.submitKernel(self.q, self.k.v5_fwht_quant, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13), null);
+            try self.device.submitKernel(self.q, self.k.v5_fwht_quant, .{ if (pair_q) pairs else m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13), null);
 
             const gr13: u32 = (2 * inter + 63) / 64;
             const gr2: u32 = (H + 63) / 64;
@@ -1357,7 +1477,7 @@ pub const Qwen4Engine = struct {
                     .m_tokens = pairs,
                     .out_stride = 2 * inter,
                     .expert_mod = n_exp,
-                    .x_src_div = top_k,
+                    .x_src_div = w13_x_src_div,
                     .out_f32 = 0,
                     .use_slc = 1,
                 };
@@ -1436,7 +1556,7 @@ pub const Qwen4Engine = struct {
                     .descs_va = lw.moe.w13.descs.va,
                     .out_va = self.scratch.gu.va,
                     .pairs = pairs,
-                    .x_src_div = top_k,
+                    .x_src_div = w13_x_src_div,
                     .out_stride = 2 * inter,
                     .expert_mod = n_exp,
                     .out_f32 = 0,
@@ -1655,7 +1775,7 @@ pub const Qwen4Engine = struct {
                 .out_tok_va = self.scratch.out_tok.va,
                 .vocab_size = vocab_size,
                 .top_k = sampling.top_k,
-                .softcap = 0.0,
+                .softcap = mc.final_logit_softcapping,
                 .temperature = sampling.temperature,
                 .top_p = sampling.top_p,
                 .rand_u01 = util.sampling.randU01FromSeed(sampling.seed, sl.generated_count),
@@ -1666,7 +1786,7 @@ pub const Qwen4Engine = struct {
                 .logits_va = self.scratch.logits.va,
                 .out_tok_va = self.scratch.out_tok.va,
                 .vocab_size = vocab_size,
-                .softcap = 0.0,
+                .softcap = mc.final_logit_softcapping,
             };
             try self.device.submitKernel(self.q, self.k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&am_args), self.sig);
         }
@@ -2023,23 +2143,29 @@ pub fn runQwen4ServerLoopbackCheck(
     out: anytype,
 ) !void {
     var srv = try io_uring_http.IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, eng.backend(), tok, srv_cfg);
-    defer srv.deinit();
+    var srv_freed = false;
+    errdefer if (!srv_freed) srv.deinit();
 
+    const bound_port = srv.bound_port;
     var stop_flag = std.atomic.Value(bool).init(false);
     var ctx = Qwen4LoopbackCtx{
-        .port = srv.bound_port,
+        .port = bound_port,
         .served_model_name = srv_cfg.served_model_name,
         .stop_flag = &stop_flag,
     };
     const thr = try std.Thread.spawn(.{}, qwen4LoopbackClientFn, .{&ctx});
-    try srv.run(&stop_flag);
+    const run_res = srv.run(&stop_flag);
+    stop_flag.store(true, .release);
+    srv.deinit();
+    srv_freed = true;
     thr.join();
+    try run_res;
 
     if (ctx.err_flag.load(.acquire) != 0 or ctx.checks.load(.acquire) != 3) {
         try out.print("[FAIL] qwen4_server_loopback: err={d} checks={d}/3\n", .{ ctx.err_flag.load(.acquire), ctx.checks.load(.acquire) });
         return error.VerificationFailed;
     }
-    try out.print("[PASS] qwen4_server_loopback (port={d} checks=3/3 health+models+chat_sse_done)\n", .{srv.bound_port});
+    try out.print("[PASS] qwen4_server_loopback (port={d} checks=3/3 health+models+chat_sse_done)\n", .{bound_port});
 }
 
 pub fn runTestQwen4E2E(
@@ -2052,11 +2178,7 @@ pub fn runTestQwen4E2E(
     mem_kind: hal.MemKind,
     out: anytype,
 ) !void {
-    const pid: u32 = @intCast(linux.getpid());
-    const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/hix2_qwen4_e2e_{d}", .{pid});
-    defer allocator.free(tmp_dir);
-    const pack_path = try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{tmp_dir});
-    defer allocator.free(pack_path);
+    const tmp_dir = try pack_qwen4.createPrivateTmpDir(allocator, "/tmp/hix2_qwen4_e2e");
     defer {
         inline for (.{ "config.json", "model.safetensors", "model.hix2pack" }) |fname| {
             if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_dir, fname }, 0)) |p| {
@@ -2069,7 +2191,10 @@ pub fn runTestQwen4E2E(
             @memcpy(dz, tmp_dir);
             _ = linux.rmdir(dz.ptr);
         } else |_| {}
+        allocator.free(tmp_dir);
     }
+    const pack_path = try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{tmp_dir});
+    defer allocator.free(pack_path);
 
     try pack_qwen4.writeSyntheticQwen4V5Safetensors(allocator, tmp_dir, 128, 256, 16, 4);
     _ = try pack_qwen4.packQwen4CheckpointAtomicOpts(allocator, tmp_dir, pack_path, false, out);

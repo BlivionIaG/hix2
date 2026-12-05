@@ -1489,12 +1489,32 @@ pub fn main(init: std.process.Init) !void {
                         try out.print("Error: qwen4_moe currently supports --tp 1 only\n", .{});
                         return error.InvalidArgs;
                     }
-                    const q4_max_seq: u32 = @intCast(@min(@as(usize, max_seq_len_opt orelse 8192), active_model_cfg.max_position_embeddings));
+                    const q4_max_seq: u32 = @intCast(max_seq_len_opt orelse @min(@as(usize, 131_072), active_model_cfg.max_position_embeddings));
                     const q4_chunk: u32 = @intCast(prefill_chunk_opt orelse 256);
+                    const q4_est = try qwen4_runner.estimateServingVramFromPack(allocator, pfp, q4_max_seq, q4_chunk);
+                    const q4_avail_vram: u64 = @intFromFloat(@as(f64, @floatFromInt(topo.gpus[0].vram_bytes)) * gpu_mem_util);
+                    const q4_fixed = q4_est.weights_bytes + q4_est.scratch_bytes;
+                    if (q4_fixed + q4_est.per_slot_bytes > q4_avail_vram) {
+                        try out.print(
+                            "Error: insufficient VRAM for Qwen4 context={d} (need >= {d} MiB, budget={d} MiB at util={d:.2}); pass --max-seq-len <n>\n",
+                            .{
+                                q4_max_seq,
+                                (q4_fixed + q4_est.per_slot_bytes) / (1024 * 1024),
+                                q4_avail_vram / (1024 * 1024),
+                                gpu_mem_util,
+                            },
+                        );
+                        return error.OutOfMemory;
+                    }
+                    const q4_fitting_slots: usize = if (q4_est.per_slot_bytes > 0)
+                        @intCast((q4_avail_vram - q4_fixed) / q4_est.per_slot_bytes)
+                    else
+                        4;
+                    const q4_max_seqs: usize = @max(@as(usize, 1), @min(@min(max_active_seqs, 4), q4_fitting_slots));
                     var q4_eng = try qwen4_runner.Qwen4Engine.initFromPack(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, .{
                         .max_seq_len = q4_max_seq,
                         .max_chunk = q4_chunk,
-                        .max_active_seqs = @min(max_active_seqs, 4),
+                        .max_active_seqs = q4_max_seqs,
                         .served_model_name = served_model_name,
                     });
                     defer q4_eng.deinit();

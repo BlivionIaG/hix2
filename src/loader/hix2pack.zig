@@ -290,6 +290,25 @@ pub const PackStreamWriter = struct {
         meta: ModelMeta,
         plan: []const PackPlanItem,
     ) !PackStreamWriter {
+        return beginWithFlags(allocator, path, meta, plan, false);
+    }
+
+    pub fn beginExclusive(
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        meta: ModelMeta,
+        plan: []const PackPlanItem,
+    ) !PackStreamWriter {
+        return beginWithFlags(allocator, path, meta, plan, true);
+    }
+
+    fn beginWithFlags(
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        meta: ModelMeta,
+        plan: []const PackPlanItem,
+        exclusive: bool,
+    ) !PackStreamWriter {
         var toc_len: usize = 0;
         var payload_cursor: u64 = 0;
         const items = try allocator.alloc(PackPlanItem, plan.len);
@@ -352,8 +371,15 @@ pub const PackStreamWriter = struct {
         defer allocator.free(path_z);
         @memcpy(path_z, path);
 
-        const open_rc = linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
-        if (linux.errno(open_rc) != .SUCCESS) return error.OpenFailed;
+        const open_flags: linux.O = if (exclusive)
+            .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }
+        else
+            .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true };
+        const open_rc = linux.open(path_z.ptr, open_flags, 0o644);
+        if (linux.errno(open_rc) != .SUCCESS) {
+            if (exclusive and linux.errno(open_rc) == .EXIST) return error.PathAlreadyExists;
+            return error.OpenFailed;
+        }
         const fd: linux.fd_t = @intCast(open_rc);
         errdefer _ = linux.close(fd);
 
@@ -1277,11 +1303,36 @@ pub fn packSingleHi2V5BlobFromDir(
     return try hi2_v5.packHi2V5BlobFromSlices(allocator, &.{sl});
 }
 
+fn readCodebookForPart(
+    comptime width: usize,
+    res_opt: ?SafetensorsDir.LookupResult,
+    num_experts: usize,
+    num_parts: usize,
+    e: usize,
+) !?[width]i8 {
+    const r = res_opt orelse return null;
+    if (r.bytes.len == width) {
+        return @as(*const [width]i8, @ptrCast(r.bytes.ptr)).*;
+    }
+    if (r.bytes.len != num_experts * num_parts * width) {
+        return error.IncompatibleMergedCodebooks;
+    }
+    const idx0 = e * num_parts;
+    const off0 = idx0 * width;
+    for (1..num_parts) |p| {
+        if (!std.mem.eql(u8, r.bytes[off0..][0..width], r.bytes[(idx0 + p) * width ..][0..width])) {
+            return error.IncompatibleMergedCodebooks;
+        }
+    }
+    return @as(*const [width]i8, @ptrCast(r.bytes.ptr + off0)).*;
+}
+
 pub fn measureStackedHi2V5MergedPartsBytes(
     dir: *SafetensorsDir,
     prefix: []const u8,
     num_experts: usize,
     num_parts: usize,
+    expected_part_rows: usize,
     k_cols: u32,
 ) !u64 {
     if (num_experts == 0 or num_parts == 0) return error.LengthMismatch;
@@ -1298,6 +1349,13 @@ pub fn measureStackedHi2V5MergedPartsBytes(
         const r0: usize = @intCast(std.mem.readInt(i32, po_res.bytes[idx0 * 4 ..][0..4], .little));
         const r1: usize = @intCast(std.mem.readInt(i32, po_res.bytes[idx1 * 4 ..][0..4], .little));
         if ((r0 % hi2_v5.ROW_GROUP) != 0 or (r1 % hi2_v5.ROW_GROUP) != 0 or r1 <= r0) return error.InvalidRowSlice;
+        if (expected_part_rows > 0) {
+            for (0..num_parts) |p| {
+                const pa: usize = @intCast(std.mem.readInt(i32, po_res.bytes[(idx0 + p) * 4 ..][0..4], .little));
+                const pb: usize = @intCast(std.mem.readInt(i32, po_res.bytes[(idx0 + p + 1) * 4 ..][0..4], .little));
+                if (pb <= pa or (pb - pa) != expected_part_rows) return error.InvalidRowSlice;
+            }
+        }
         const b0 = r0 / hi2_v5.ROW_GROUP;
         const b1 = r1 / hi2_v5.ROW_GROUP;
         total += try hi2_v5.measureHi2V5SliceBytes(@intCast(r1 - r0), k_cols, bnb_res.bytes[b0..b1], has_cs);
@@ -1311,6 +1369,7 @@ pub fn packStackedHi2V5MergedPartsFromDir(
     prefix: []const u8,
     num_experts: usize,
     num_parts: usize,
+    expected_part_rows: usize,
     k_cols: u32,
     rot_in: u16,
     rot_out: u16,
@@ -1342,6 +1401,13 @@ pub fn packStackedHi2V5MergedPartsFromDir(
         const r0: usize = @intCast(std.mem.readInt(i32, po_res.bytes[idx0 * 4 ..][0..4], .little));
         const r1: usize = @intCast(std.mem.readInt(i32, po_res.bytes[idx1 * 4 ..][0..4], .little));
         if ((r0 % hi2_v5.ROW_GROUP) != 0 or (r1 % hi2_v5.ROW_GROUP) != 0 or r1 <= r0) return error.InvalidRowSlice;
+        if (expected_part_rows > 0) {
+            for (0..num_parts) |p| {
+                const pa: usize = @intCast(std.mem.readInt(i32, po_res.bytes[(idx0 + p) * 4 ..][0..4], .little));
+                const pb: usize = @intCast(std.mem.readInt(i32, po_res.bytes[(idx0 + p + 1) * 4 ..][0..4], .little));
+                if (pb <= pa or (pb - pa) != expected_part_rows) return error.InvalidRowSlice;
+            }
+        }
         const b0 = r0 / hi2_v5.ROW_GROUP;
         const b1 = r1 / hi2_v5.ROW_GROUP;
         const w0: usize = @intCast(std.mem.readInt(i32, bo_res.bytes[b0 * 4 ..][0..4], .little));
@@ -1369,42 +1435,9 @@ pub fn packStackedHi2V5MergedPartsFromDir(
             col_scale_buf = cs;
         }
 
-        var cb2_opt: ?[4]i8 = null;
-        if (cb2_res) |r2| {
-            const off0 = idx0 * 4;
-            if (r2.bytes.len >= (idx0 + num_parts) * 4) {
-                cb2_opt = @as(*const [4]i8, @ptrCast(r2.bytes.ptr + off0)).*;
-                for (1..num_parts) |p| {
-                    if (!std.mem.eql(u8, r2.bytes[off0..][0..4], r2.bytes[(idx0 + p) * 4 ..][0..4])) {
-                        return error.IncompatibleMergedCodebooks;
-                    }
-                }
-            }
-        }
-        var cb3_opt: ?[8]i8 = null;
-        if (cb3_res) |r3| {
-            const off0 = idx0 * 8;
-            if (r3.bytes.len >= (idx0 + num_parts) * 8) {
-                cb3_opt = @as(*const [8]i8, @ptrCast(r3.bytes.ptr + off0)).*;
-                for (1..num_parts) |p| {
-                    if (!std.mem.eql(u8, r3.bytes[off0..][0..8], r3.bytes[(idx0 + p) * 8 ..][0..8])) {
-                        return error.IncompatibleMergedCodebooks;
-                    }
-                }
-            }
-        }
-        var cb4_opt: ?[16]i8 = null;
-        if (cb4_res) |r4| {
-            const off0 = idx0 * 16;
-            if (r4.bytes.len >= (idx0 + num_parts) * 16) {
-                cb4_opt = @as(*const [16]i8, @ptrCast(r4.bytes.ptr + off0)).*;
-                for (1..num_parts) |p| {
-                    if (!std.mem.eql(u8, r4.bytes[off0..][0..16], r4.bytes[(idx0 + p) * 16 ..][0..16])) {
-                        return error.IncompatibleMergedCodebooks;
-                    }
-                }
-            }
-        }
+        const cb2_opt = try readCodebookForPart(4, cb2_res, num_experts, num_parts, e);
+        const cb3_opt = try readCodebookForPart(8, cb3_res, num_experts, num_parts, e);
+        const cb4_opt = try readCodebookForPart(16, cb4_res, num_experts, num_parts, e);
 
         slices[e] = try hi2_v5.repackHi2V5Slice(allocator, .{
             .r_total = @intCast(r1 - r0),

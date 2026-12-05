@@ -387,14 +387,14 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                 quant_version = hv.ver;
             }
             if (qc.object.get("rot_in")) |rv| {
-                if (jsonIntU32(rv)) |r_u| {
-                    if (r_u == 128 or r_u == 256 or r_u == 512) hi2_rot_in = @intCast(r_u);
-                }
+                const r_u = jsonIntU32(rv) orelse return error.UnsupportedHi2Rotation;
+                if (r_u != 128 and r_u != 256 and r_u != 512) return error.UnsupportedHi2Rotation;
+                hi2_rot_in = @intCast(r_u);
             }
             if (qc.object.get("rot_out")) |rv| {
-                if (jsonIntU32(rv)) |r_u| {
-                    if (r_u == 1 or r_u == 128) hi2_rot_out = @intCast(r_u);
-                }
+                const r_u = jsonIntU32(rv) orelse return error.UnsupportedHi2Rotation;
+                if (r_u != 1 and r_u != 128) return error.UnsupportedHi2Rotation;
+                hi2_rot_out = @intCast(r_u);
             }
         }
     }
@@ -829,4 +829,7 @@ test "parseConfigJson extracts Qwen4-35B-A3B geometry, multi-EOS, and HI2 v5.0 c
     const mc_unq = try parseConfigJson(std.testing.allocator, unquant);
     try std.testing.expectEqual(QuantFormat.none, mc_unq.quant_format);
     try std.testing.expectEqual(@as(u32, 0), mc_unq.quant_version);
+
+    const bad_rot = "{\"architectures\":[\"Qwen4MoeForConditionalGeneration\"],\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"version\":\"5.0\",\"rot_in\":64},\"text_config\":{\"hidden_size\":2048,\"num_hidden_layers\":40,\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"num_experts\":256,\"moe_intermediate_size\":512}}";
+    try std.testing.expectError(error.UnsupportedHi2Rotation, parseConfigJson(std.testing.allocator, bad_rot));
 }
