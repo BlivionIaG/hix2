@@ -88,7 +88,6 @@ void hix2_kv_prep_paged_f16(
     uint32_t block_size,
     float qk_clip,
     float rms_eps) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ float lds_sq[4];
 
     const uint32_t kv_h = static_cast<uint32_t>(blockIdx.x);
@@ -192,7 +191,6 @@ void hix2_kv_prep_paged_f16(
         st_ptr[1u * channels + ch] = h2;
         st_ptr[2u * channels + ch] = h3;
     }
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(kWave)
@@ -223,7 +221,6 @@ void hix2_rel_attn_split_paged(
     float rel_clip,
     float log_alpha,
     float log_n_floor) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ uint32_t rel_lds[8];
 
     const uint32_t q_h = static_cast<uint32_t>(blockIdx.x);
@@ -404,7 +401,6 @@ void hix2_rel_attn_split_paged(
     split_o[out_base + 1u] = o1;
     split_o[out_base + 2u] = o2;
     split_o[out_base + 3u] = o3;
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(128)
@@ -419,7 +415,6 @@ void hix2_rel_attn_split_reduce(
     uint32_t num_heads,
     uint32_t head_dim,
     uint32_t num_splits) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t q_h = static_cast<uint32_t>(blockIdx.x);
     const uint32_t t = static_cast<uint32_t>(blockIdx.y);
     const uint32_t d = static_cast<uint32_t>(threadIdx.x);
@@ -450,5 +445,4 @@ void hix2_rel_attn_split_reduce(
     const uint64_t out_idx = head_slot * head_dim + d;
     const float g = 1.0f / (1.0f + expf(-h_bits2f(gate_raw[out_idx])));
     out[out_idx] = f2h_bits((o_tot / l_tot) * g);
-#endif
 }

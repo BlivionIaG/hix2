@@ -27,7 +27,6 @@ void hix2_attn_res_f32(
     uint32_t hidden_size,
     float eps,
     uint32_t pad) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     (void)pad;
     __shared__ float lds_red[kGlueWaves];
     __shared__ float lds_inv_rms[kMaxBlocks];
@@ -123,7 +122,6 @@ void hix2_attn_res_f32(
             }
         }
     }
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(kGlueThreads)
@@ -136,7 +134,6 @@ void hix2_msg_gate_down_f32(
     uint32_t hidden_size,
     uint32_t gate_rank,
     float eps) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ float lds_red[kGlueWaves];
     __shared__ uint32_t lds_x[2304];
 
@@ -181,7 +178,6 @@ void hix2_msg_gate_down_f32(
             g_low[static_cast<uint64_t>(t) * gate_rank + r] = acc;
         }
     }
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(kGlueThreads)
@@ -196,7 +192,6 @@ void hix2_msg_gate_mix_f32(
     uint32_t hidden_size,
     uint32_t gate_rank,
     uint32_t pad) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     (void)pad;
     __shared__ float lds_g[128];
     const uint32_t t = static_cast<uint32_t>(blockIdx.y);
@@ -225,7 +220,6 @@ void hix2_msg_gate_mix_f32(
     const float mg = tanhf(dm);
     const uint64_t idx = static_cast<uint64_t>(t) * hidden_size + h;
     out_f32[idx] = (1.0f - fg) * hidden[idx] + mg * msg[idx];
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(kGlueThreads)
@@ -241,7 +235,6 @@ void hix2_sconv_f32(
     uint32_t is_dynamic,
     uint32_t x_is_f16,
     uint32_t seq_pos) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t c = static_cast<uint32_t>(blockIdx.x) * kGlueThreads + static_cast<uint32_t>(threadIdx.x);
     if (c >= channels) {
         return;
@@ -288,5 +281,4 @@ void hix2_sconv_f32(
     state[0u * channels + c] = h1;
     state[1u * channels + c] = h2;
     state[2u * channels + c] = h3;
-#endif
 }

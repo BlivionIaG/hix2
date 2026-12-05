@@ -152,9 +152,5 @@ __device__ __forceinline__ uint32_t hix2_load_u32_slc(
     G_CPTR(uint32_t) __restrict__ p,
     uint32_t use_slc) {
     (void)use_slc;
-#if defined(HIX2_RDNA)
     return __builtin_nontemporal_load(p);
-#else
-    return *p;
-#endif
 }

@@ -12,6 +12,8 @@
     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
 #define HIX2_RDNA3 1
 #define HIX2_RDNA 1
+#elif defined(__HIP_DEVICE_COMPILE__)
+#error "hix2 kernels require RDNA2 (gfx1030..gfx1036) or RDNA3 (gfx1100..gfx1103)"
 #endif
 
 #if defined(HIX2_RDNA)
@@ -27,16 +29,10 @@ __device__ __forceinline__ int sdot4_i8(int32_t a, int32_t b, int32_t c) {
     return __builtin_amdgcn_sdot4(a, b, c, false);
 #elif defined(HIX2_RDNA3)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#elif defined(__HIP_DEVICE_COMPILE__)
+#error "sdot4_i8 requires RDNA2 or RDNA3"
 #else
-    const uint32_t ua = static_cast<uint32_t>(a);
-    const uint32_t ub = static_cast<uint32_t>(b);
-    int acc = c;
-    for (int i = 0; i < 4; ++i) {
-        const int av = static_cast<int8_t>((ua >> (i * 8)) & 0xFFu);
-        const int bv = static_cast<int8_t>((ub >> (i * 8)) & 0xFFu);
-        acc += av * bv;
-    }
-    return acc;
+    return c;
 #endif
 }
 
@@ -47,6 +43,8 @@ __device__ __forceinline__ uint64_t gpu_wall_clock64() {
     return clk;
 #elif defined(HIX2_RDNA3)
     return static_cast<uint64_t>(wall_clock64());
+#elif defined(__HIP_DEVICE_COMPILE__)
+#error "gpu_wall_clock64 requires RDNA2 or RDNA3"
 #else
     return 0ull;
 #endif
@@ -63,6 +61,8 @@ __device__ __forceinline__ float hw_exp2_f32(float x) {
     // hazard recognizer; drain VA_VDST before any VALU consumer reads r.
     asm("v_exp_f32 %0, %1\n\ts_waitcnt_depctr depctr_va_vdst(0)" : "=v"(r) : "v"(x));
     return r;
+#elif defined(__HIP_DEVICE_COMPILE__)
+#error "hw_exp2_f32 requires RDNA2 or RDNA3"
 #else
     return exp2f(x);
 #endif

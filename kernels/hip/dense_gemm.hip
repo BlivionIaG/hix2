@@ -18,14 +18,7 @@ __device__ __forceinline__ uint16_t f2h_bits(float v) {
 }
 
 __device__ __forceinline__ float dot2u(uint32_t a, uint32_t b, float acc) {
-#if defined(HIX2_RDNA)
     return __builtin_amdgcn_fdot2(as_v2h(a), as_v2h(b), acc, false);
-#else
-    const __half2 ha = __builtin_bit_cast(__half2, a);
-    const __half2 hb = __builtin_bit_cast(__half2, b);
-    return acc + __half2float(__low2half(ha)) * __half2float(__low2half(hb))
-               + __half2float(__high2half(ha)) * __half2float(__high2half(hb));
-#endif
 }
 
 template <int BM_, int BN_, int BK_, int TM_, int TN_, int NBUF_, int PAD_, int RAST_, bool SWZ_, int BROT_>
@@ -72,7 +65,6 @@ using D64x128  = GemmDesign<64, 128, 64, 8, 8, 2, 0, 0, true, 0>;
 
 template <class P>
 __device__ __forceinline__ void dense_gemm_impl(const Hix2DenseGemmArgs& p) {
-#if defined(HIX2_RDNA)
     constexpr int BM = P::BM;
     constexpr int BN = P::BN;
     constexpr int BK = P::BK;
@@ -329,9 +321,6 @@ __device__ __forceinline__ void dense_gemm_impl(const Hix2DenseGemmArgs& p) {
             }
         }
     }
-#else
-    (void)p;
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(D128x128::T)

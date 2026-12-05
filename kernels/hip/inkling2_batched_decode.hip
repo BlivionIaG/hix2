@@ -28,11 +28,7 @@ static constexpr uint32_t kRecBytesI8 = HIX2_KV_INT8_HEAD_BYTES;
 #define hi2_dot8_decoded hix2_dot8_decoded
 
 __device__ __forceinline__ uint32_t load_u32_slc(const uint32_t* __restrict__ p) {
-#if defined(HIX2_RDNA)
     return __builtin_nontemporal_load(p);
-#else
-    return *p;
-#endif
 }
 
 __device__ __forceinline__ uint32_t compute_attn_split(uint32_t pos, uint32_t window, uint32_t* out_base_lo, uint32_t* out_num_splits) {
@@ -77,7 +73,6 @@ __device__ __forceinline__ int32_t quant_pack_q4(float v0, float v1, float v2, f
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(128)
 void hix2_batched_kv_prep_paged(Hix2BatchedKvPrepArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ float lds_sq[4];
 
     const uint32_t kv_h = static_cast<uint32_t>(blockIdx.x);
@@ -166,7 +161,6 @@ void hix2_batched_kv_prep_paged(Hix2BatchedKvPrepArgs args) {
         st_ptr[1u * channels + ch] = h1;
         st_ptr[2u * channels + ch] = h2;
     }
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -174,7 +168,6 @@ void hix2_batched_kv_prep_paged(Hix2BatchedKvPrepArgs args) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(kWave)
 void hix2_batched_rel_attn_split(Hix2BatchedAttnSplitArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ uint32_t rel_lds[8];
 
     const uint32_t q_h = static_cast<uint32_t>(blockIdx.x);
@@ -361,7 +354,6 @@ void hix2_batched_rel_attn_split(Hix2BatchedAttnSplitArgs args) {
     split_o[out_base + 1u] = o1;
     split_o[out_base + 2u] = o2;
     split_o[out_base + 3u] = o3;
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -369,7 +361,6 @@ void hix2_batched_rel_attn_split(Hix2BatchedAttnSplitArgs args) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(128)
 void hix2_batched_rel_attn_reduce(Hix2BatchedAttnReduceArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t q_h = static_cast<uint32_t>(blockIdx.x);
     const uint32_t b = static_cast<uint32_t>(blockIdx.y);
     const uint32_t d = static_cast<uint32_t>(threadIdx.x);
@@ -411,7 +402,6 @@ void hix2_batched_rel_attn_reduce(Hix2BatchedAttnReduceArgs args) {
     const uint64_t out_idx = head_slot * args.head_dim + d;
     const float g = 1.0f / (1.0f + expf(-h_bits2f(gate_raw[out_idx])));
     out[out_idx] = f2h_bits((o_tot / l_tot) * g);
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -564,7 +554,6 @@ void hix2_batched_moe_group(Hix2BatchedMoeGroupArgs args) {
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_batched_moe_fwht_scale(Hix2BatchedMoeFwhtArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t p = static_cast<uint32_t>(blockIdx.x);
     if (p >= args.pairs) return;
 
@@ -622,7 +611,6 @@ void hix2_batched_moe_fwht_scale(Hix2BatchedMoeFwhtArgs args) {
         out.y = __builtin_bit_cast(uint32_t, o23);
         *reinterpret_cast<uint2*>(y_ptr + tile_col) = out;
     }
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -631,7 +619,6 @@ void hix2_batched_moe_fwht_scale(Hix2BatchedMoeFwhtArgs args) {
 
 extern "C" __global__ __launch_bounds__(64)
 void hix2_batched_hi2_moe(Hix2BatchedHi2MoeArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ union {
         uint32_t i4[256];
         uint2 i2[256];
@@ -802,7 +789,6 @@ void hix2_batched_hi2_moe(Hix2BatchedHi2MoeArgs args) {
         if (n_m > 2u) out_f16[static_cast<uint64_t>(p2) * args.out_stride + dst_row] = f2h_bits(acc2 * sc);
         if (n_m > 3u) out_f16[static_cast<uint64_t>(p3) * args.out_stride + dst_row] = f2h_bits(acc3 * sc);
     }
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -845,7 +831,6 @@ void hix2_batched_moe_accum_sconv_res(Hix2BatchedMoeAccumSconvResArgs args) {
 // ---------------------------------------------------------------------------
 template <bool IsFp16, int MaxQ>
 __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSplitArgs& args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     constexpr uint32_t kKvWords = IsFp16 ? 64u : 36u;
     __shared__ __attribute__((aligned(16))) uint32_t sK[16u * kKvWords];
     __shared__ __attribute__((aligned(16))) uint32_t sV[16u * kKvWords];
@@ -1167,7 +1152,6 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
             store_nt_f4(split_o + split_slot * kHeadDim + lane * 4u, o0[b], o1[b], o2[b], o3[b]);
         }
     }
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(96, 4)

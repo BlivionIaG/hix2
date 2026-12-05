@@ -30,7 +30,6 @@ void hix2_kv_prep_f16(
     float qk_clip,
     float rms_eps,
     uint32_t pad) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     (void)pad;
     __shared__ float lds_sq[4];
 
@@ -92,7 +91,6 @@ void hix2_kv_prep_f16(
         st_ptr[1u * channels + ch] = h2;
         st_ptr[2u * channels + ch] = h3;
     }
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(kWave)
@@ -118,7 +116,6 @@ void hix2_rel_attn_decode_f16(
     float rel_clip,
     float log_alpha,
     float log_n_floor) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ uint32_t rel_lds[8];
 
     const uint32_t q_h = static_cast<uint32_t>(blockIdx.x);
@@ -231,5 +228,4 @@ void hix2_rel_attn_decode_f16(
     out[q_off + 1u] = f2h_bits(o1 * inv_l * g1);
     out[q_off + 2u] = f2h_bits(o2 * inv_l * g2);
     out[q_off + 3u] = f2h_bits(o3 * inv_l * g3);
-#endif
 }

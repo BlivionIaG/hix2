@@ -32,7 +32,6 @@ void hix2_hi2_gemv_f16(
     uint32_t c4,
     uint32_t c2,
     uint32_t k_pad) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ union {
         uint32_t i4[256];
         uint2 i2[256];
@@ -274,5 +273,4 @@ void hix2_hi2_gemv_f16(
     if (n_m > 1u) out[static_cast<uint64_t>(m_base + 1u) * r_total + dst_row] = float_to_half_bits(acc1 * sc);
     if (n_m > 2u) out[static_cast<uint64_t>(m_base + 2u) * r_total + dst_row] = float_to_half_bits(acc2 * sc);
     if (n_m > 3u) out[static_cast<uint64_t>(m_base + 3u) * r_total + dst_row] = float_to_half_bits(acc3 * sc);
-#endif
 }

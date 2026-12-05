@@ -17,7 +17,6 @@ void hix2_fwht128_f16(
     uint32_t num_tiles,
     uint32_t col_off,
     uint32_t seed) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t wave_idx =
         static_cast<uint32_t>(blockIdx.x) * kXformWaves +
         (static_cast<uint32_t>(threadIdx.x) / kWave);
@@ -47,7 +46,6 @@ void hix2_fwht128_f16(
     out.x = __builtin_bit_cast(uint32_t, o01);
     out.y = __builtin_bit_cast(uint32_t, o23);
     *reinterpret_cast<uint2*>(y + base_col) = out;
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(kXformThreads)
@@ -61,7 +59,6 @@ void hix2_fwht128_scale_f16(
     uint32_t act_offset,
     uint32_t col_off,
     uint32_t seed) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t wave_idx =
         static_cast<uint32_t>(blockIdx.x) * kXformWaves +
         (static_cast<uint32_t>(threadIdx.x) / kWave);
@@ -102,5 +99,4 @@ void hix2_fwht128_scale_f16(
     out.x = __builtin_bit_cast(uint32_t, o01);
     out.y = __builtin_bit_cast(uint32_t, o23);
     *reinterpret_cast<uint2*>(y + static_cast<uint64_t>(m) * k_pad + tile_col) = out;
-#endif
 }
