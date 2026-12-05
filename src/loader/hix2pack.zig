@@ -5,12 +5,14 @@ const st = @import("safetensors.zig");
 const model_config = @import("model_config.zig");
 const pack_inkling2 = @import("pack_inkling2.zig");
 const pack_qwen4 = @import("pack_qwen4.zig");
+const pack_lfm3 = @import("pack_lfm3.zig");
 
 pub const PACK_MAGIC: [8]u8 = "HIX2PACK".*;
 pub const PACK_VERSION: u32 = 1;
 pub const PACK_FLAG_SINGLE_COPY_MOE: u32 = 8;
 pub const PACK_FLAG_ARCH_QWEN4: u32 = 16;
 pub const PACK_FLAG_HI2_V5: u32 = 32;
+pub const PACK_FLAG_ARCH_LFM3: u32 = 64;
 pub const HEADER_SIZE: usize = 104;
 pub const TOC_FIXED_SIZE: usize = 88;
 pub const PAYLOAD_START_ALIGN: usize = 4096;
@@ -844,6 +846,7 @@ pub fn packCheckpointAtomic(
     return switch (mc.arch) {
         .inkling2_loop => pack_inkling2.packInkling2CheckpointAtomic(allocator, model_dir, out_pack_path, out),
         .qwen4_moe => pack_qwen4.packQwen4CheckpointAtomic(allocator, model_dir, out_pack_path, out),
+        .lfm3_omni => pack_lfm3.packLfm3CheckpointAtomic(allocator, model_dir, out_pack_path, out),
     };
 }
 
