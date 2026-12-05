@@ -1152,6 +1152,7 @@ fn testQsaSuite(
         const bt_d = try arena.allocUpload(device, std.mem.sliceAsBytes(blk_tbl), 128);
         const sc_d = try arena.alloc(M_q * (N_vis_max + 1) * 4, 128);
         const sb_d = try arena.alloc(M_q * MaxSel * 4, 128);
+        const sb_d2 = try arena.alloc(M_q * MaxSel * 4, 128);
         const nsel_d = try arena.alloc(M_q * 4, 128);
         const out_d = try arena.alloc(M_q * H_q * D * 2, 128);
 
@@ -1171,7 +1172,10 @@ fn testQsaSuite(
             .max_sel_blocks = MaxSel,
             .idx_scale = idx_scale,
         };
+        var tk_args2 = tk_args;
+        tk_args2.sel_blocks_va = sb_d2.va;
         try device.submitKernel(q, k.qsa_idx_topk, .{ M_q, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null);
+        try device.submitKernel(q, k.qsa_idx_topk, .{ M_q, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args2), null);
 
         const sa_args = abi.Hix2Qwen4QsaAttnArgs{
             .q_va = qv_d.va,
@@ -1196,6 +1200,39 @@ fn testQsaSuite(
         };
         try device.submitKernel(q, k.qsa_attn, .{ M_q, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sa_args), sig);
         try device.waitSignal(q, sig, 10_000_000_000);
+
+        const got_sb1 = try allocator.alloc(u32, M_q * MaxSel);
+        defer allocator.free(got_sb1);
+        const got_sb2 = try allocator.alloc(u32, M_q * MaxSel);
+        defer allocator.free(got_sb2);
+        const got_nsel = try allocator.alloc(u32, M_q);
+        defer allocator.free(got_nsel);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_sb1), sb_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_sb2), sb_d2);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_nsel), nsel_d);
+        for (0..M_q) |t| {
+            const n_vis = @min((PosStart + t + 1) / R_comp, N_vis_max);
+            if (got_nsel[t] != MaxSel) {
+                try out.print("[FAIL] qwen4_qsa_topk_det: tok={d} count={d} expected={d}\n", .{ t, got_nsel[t], MaxSel });
+                return error.VerificationFailed;
+            }
+            const row1 = got_sb1[t * MaxSel ..][0..MaxSel];
+            const row2 = got_sb2[t * MaxSel ..][0..MaxSel];
+            if (!std.mem.eql(u32, row1, row2)) {
+                try out.print("[FAIL] qwen4_qsa_topk_det: non-deterministic sel_blocks at tok={d}\n", .{t});
+                return error.VerificationFailed;
+            }
+            var seen = try allocator.alloc(bool, N_vis_max);
+            defer allocator.free(seen);
+            @memset(seen, false);
+            for (row1) |blk| {
+                if (blk >= n_vis or seen[blk]) {
+                    try out.print("[FAIL] qwen4_qsa_topk_det: invalid/duplicate blk={d} at tok={d}\n", .{ blk, t });
+                    return error.VerificationFailed;
+                }
+                seen[blk] = true;
+            }
+        }
 
         const got_sp = try allocator.alloc(u16, M_q * H_q * D);
         defer allocator.free(got_sp);
