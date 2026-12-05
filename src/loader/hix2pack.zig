@@ -738,7 +738,7 @@ pub const Hix2PackStream = struct {
                 @intCast(e.byte_len),
                 POSIX_FADV_DONTNEED,
             );
-        };
+        }
     }
 
     pub fn readEntryAllocDropCache(self: *const Hix2PackStream, allocator: std.mem.Allocator, name: []const u8) ![]align(64) u8 {
