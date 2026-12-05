@@ -1009,8 +1009,8 @@ pub const KfdAql = struct {
                 }
             }
         }
-        freeKfdHandle(self.kfd_fd, buf.handle, self.devs[buf.dev_idx].topo.gpu_id, true);
         _ = linux.munmap(@ptrFromInt(buf.va), buf.size);
+        freeKfdHandle(self.kfd_fd, buf.handle, self.devs[buf.dev_idx].topo.gpu_id, true);
     }
 
     fn enablePeerAccess(ctx: *anyopaque, src_dev: u32, dst_dev: u32, buf: hal.GpuBuf) hal.Error!u64 {
