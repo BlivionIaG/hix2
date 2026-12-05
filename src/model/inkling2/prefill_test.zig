@@ -8,6 +8,7 @@ const PagerMod = @import("kv_conv_pager.zig");
 const cfg = @import("config.zig").Inkling2Config;
 const layer0 = @import("layer0.zig");
 const decode = @import("decode.zig");
+const decode_test = @import("decode_test.zig");
 const prefill = @import("prefill.zig");
 
 const VOCAB_SIZE = prefill.VOCAB_SIZE;
@@ -943,8 +944,8 @@ fn testPrefillAttnTiled(
                             tmp_k[d] = layer0.f16BitsToF64(src_k[d]);
                             tmp_v[d] = layer0.f16BitsToF64(src_v[d]);
                         }
-                        decode.quantizeHeadInt8Per32(&tmp_k, D, host_pool[k_slot * rec_bytes ..][0..rec_bytes]);
-                        decode.quantizeHeadInt8Per32(&tmp_v, D, host_pool[(k_slot + 1) * rec_bytes ..][0..rec_bytes]);
+                        decode_test.quantizeHeadInt8Per32(&tmp_k, D, host_pool[k_slot * rec_bytes ..][0..rec_bytes]);
+                        decode_test.quantizeHeadInt8Per32(&tmp_v, D, host_pool[(k_slot + 1) * rec_bytes ..][0..rec_bytes]);
                     }
                 }
             }
@@ -1012,7 +1013,7 @@ fn testPrefillAttnTiled(
             try arena.copyOut(device, host_pool, pool_s);
             try arena.copyOut(device, std.mem.sliceAsBytes(gpu_out), out_s);
 
-            try decode.evalRelAttnPagedF64(
+            try decode_test.evalRelAttnPagedF64(
                 allocator,
                 mode,
                 q_raw,
@@ -1276,7 +1277,7 @@ pub fn benchFlashAttnL3Suite(
         var tmp_v: [128]f64 = undefined;
         for (0..hpc) |h| {
             for (0..D) |d| tmp_v[d] = layer0.f16BitsToF64(layer0.detF16Bits(0xA117, h * D + d, 1.0 / 64.0));
-            decode.quantizeHeadInt8Per32(&tmp_v, D, cycle[h * rec_b ..][0..rec_b]);
+            decode_test.quantizeHeadInt8Per32(&tmp_v, D, cycle[h * rec_b ..][0..rec_b]);
         }
         var off: usize = 0;
         while (off < stage_i8.len) {

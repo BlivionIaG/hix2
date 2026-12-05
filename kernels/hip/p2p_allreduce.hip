@@ -1,23 +1,10 @@
 #include "hix2_abi.h"
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-#include <math.h>
-#include <stdint.h>
-
-#include "hix2_rdna.h"
+#include "hix2_common.h"
 
 static constexpr uint32_t kP2pThreads = 256u;
 
 __device__ __forceinline__ uint64_t p2p_ticks_ms() {
     return gpu_wall_clock64();
-}
-
-__device__ __forceinline__ uint16_t f2h_bits(float v) {
-    return __builtin_bit_cast(uint16_t, __float2half_rn(v));
-}
-
-__device__ __forceinline__ float h_bits2f(uint16_t b) {
-    return __half2float(__builtin_bit_cast(__half, b));
 }
 
 __device__ __forceinline__ uint64_t p2p_ms_code(
@@ -276,7 +263,7 @@ __device__ __forceinline__ void p2p_sum_vec(
             #pragma unroll
             for (uint32_t q = 0u; q < kVec; ++q) {
                 if constexpr (sizeof(T) == 2u) {
-                    acc[q] += h_bits2f(ep[q]);
+                    acc[q] += hix2_h_bits2f(ep[q]);
                 } else {
                     acc[q] += ep[q];
                 }
@@ -287,7 +274,7 @@ __device__ __forceinline__ void p2p_sum_vec(
         #pragma unroll
         for (uint32_t q = 0u; q < kVec; ++q) {
             if constexpr (sizeof(T) == 2u) {
-                rp[q] = f2h_bits(acc[q]);
+                rp[q] = hix2_f2h_bits(acc[q]);
             } else {
                 rp[q] = acc[q];
             }
@@ -337,13 +324,13 @@ __device__ __forceinline__ void p2p_allreduce_impl(Hix2P2pAllReduceArgs args) {
         for (uint32_t j = 0u; j < world; ++j) {
             const T val = (j == rank) ? in_p[i] : mine[static_cast<uint64_t>(j) * max_elems + i];
             if constexpr (sizeof(T) == 2u) {
-                sum += h_bits2f(val);
+                sum += hix2_h_bits2f(val);
             } else {
                 sum += val;
             }
         }
         if constexpr (sizeof(T) == 2u) {
-            out_p[i] = f2h_bits(sum);
+            out_p[i] = hix2_f2h_bits(sum);
         } else {
             out_p[i] = sum;
         }

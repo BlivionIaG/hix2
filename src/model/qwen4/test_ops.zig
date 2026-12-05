@@ -39,34 +39,20 @@ pub const Qwen4TestKernels = struct {
     moe_sort_tiles: hal.KernelDesc,
 };
 
-fn loadMod(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    device: hal.DeviceHAL,
-    hsaco_dir: []const u8,
-    name: []const u8,
-) !hal.ModuleHandle {
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.hsaco", .{ hsaco_dir, name });
-    const elf = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(8 * 1024 * 1024));
-    defer allocator.free(elf);
-    return try device.loadHsaco(0, elf);
-}
-
 pub fn loadQwen4TestKernels(
     allocator: std.mem.Allocator,
     io: std.Io,
     device: hal.DeviceHAL,
     hsaco_dir: []const u8,
 ) !Qwen4TestKernels {
-    const hc_mod = try loadMod(allocator, io, device, hsaco_dir, "qwen4_hc");
-    const ple_mod = try loadMod(allocator, io, device, hsaco_dir, "qwen4_ple");
-    const gdn_mod = try loadMod(allocator, io, device, hsaco_dir, "qwen4_gdn");
-    const qsa_mod = try loadMod(allocator, io, device, hsaco_dir, "qwen4_qsa");
-    const moe_mod = try loadMod(allocator, io, device, hsaco_dir, "qwen4_moe");
-    const common_mod = try loadMod(allocator, io, device, hsaco_dir, "common_ops");
-    const v5_mod = try loadMod(allocator, io, device, hsaco_dir, "hi2_v5");
-    const pa8_mod = try loadMod(allocator, io, device, hsaco_dir, "hi2_prefill_a8");
+    const hc_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_hc.hsaco");
+    const ple_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_ple.hsaco");
+    const gdn_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_gdn.hsaco");
+    const qsa_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_qsa.hsaco");
+    const moe_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_moe.hsaco");
+    const common_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "common_ops.hsaco");
+    const v5_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_v5.hsaco");
+    const pa8_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_prefill_a8.hsaco");
 
     return .{
         .hc_expand = try device.getKernel(hc_mod, "hix2_qwen4_hc_expand_f16"),

@@ -1,40 +1,8 @@
 #include "hix2_abi.h"
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-#include <math.h>
-#include <stdint.h>
-
-#include "hix2_rdna.h"
+#include "hix2_common.h"
 
 static constexpr int kWave = 32;
 static constexpr int kKvPrepThreads = 128;
-
-using v2h = __fp16 __attribute__((ext_vector_type(2)));
-
-__device__ __forceinline__ v2h as_v2h(uint32_t x) {
-    return __builtin_bit_cast(v2h, x);
-}
-
-__device__ __forceinline__ uint16_t f2h_bits(float v) {
-    return __builtin_bit_cast(uint16_t, __float2half_rn(v));
-}
-
-__device__ __forceinline__ float h_bits2f(uint16_t b) {
-    return __half2float(__builtin_bit_cast(__half, b));
-}
-
-__device__ __forceinline__ float round_f16_f(float v) {
-    return h_bits2f(f2h_bits(v));
-}
-
-__device__ __forceinline__ uint32_t pack_h2_bits(float lo, float hi) {
-    return static_cast<uint32_t>(f2h_bits(lo)) | (static_cast<uint32_t>(f2h_bits(hi)) << 16);
-}
-
-__device__ __forceinline__ void unpack_h2_word(uint32_t word, float& lo, float& hi) {
-    lo = h_bits2f(static_cast<uint16_t>(word & 0xFFFFu));
-    hi = h_bits2f(static_cast<uint16_t>(word >> 16));
-}
 
 __device__ __forceinline__ float wave_sum(float v) {
     #pragma unroll
@@ -114,7 +82,7 @@ void hix2_kv_prep_paged_f16(
 
         for (uint32_t t = 0u; t < m_tokens; ++t) {
             const uint32_t pos = seq_pos + t;
-            const float x0 = h_bits2f(raw_ptr[static_cast<uint64_t>(t) * channels + ch]);
+            const float x0 = hix2_h_bits2f(raw_ptr[static_cast<uint64_t>(t) * channels + ch]);
             const float t1 = (pos >= 1u) ? h1 : 0.0f;
             const float t2 = (pos >= 2u) ? h2 : 0.0f;
             const float t3 = (pos >= 3u) ? h3 : 0.0f;
@@ -151,7 +119,7 @@ void hix2_kv_prep_paged_f16(
 
             if (kv_mode == HIX2_KV_MODE_FP16) {
                 uint16_t* dst = reinterpret_cast<uint16_t*>(kv_pool) + head_slot * head_dim;
-                dst[d] = f2h_bits(norm_val);
+                dst[d] = hix2_f2h_bits(norm_val);
             } else {
                 // Packed per-32-channel asymmetric INT8 + half2(scale, zero) (144 B/head for D=128)
                 float lo = norm_val;
@@ -163,9 +131,9 @@ void hix2_kv_prep_paged_f16(
                 }
                 const float zero = 0.5f * (lo + hi);
                 const float scale = fmaxf((hi - lo) * (1.0f / 254.0f), 1.0e-6f);
-                const uint32_t meta_word = pack_h2_bits(scale, zero);
-                const float s_q = h_bits2f(static_cast<uint16_t>(meta_word & 0xFFFFu));
-                const float z_q = h_bits2f(static_cast<uint16_t>(meta_word >> 16));
+                const uint32_t meta_word = hix2_pack_h2_bits(scale, zero);
+                const float s_q = hix2_h_bits2f(static_cast<uint16_t>(meta_word & 0xFFFFu));
+                const float z_q = hix2_h_bits2f(static_cast<uint16_t>(meta_word >> 16));
                 int qi = static_cast<int>(rintf((norm_val - z_q) / s_q));
                 qi = (qi < -127) ? -127 : ((qi > 127) ? 127 : qi);
                 const uint32_t qb = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
@@ -263,15 +231,15 @@ void hix2_rel_attn_split_paged(
     float q_sq = 0.0f;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        qf[i] = h_bits2f(q_raw[q_off + i]) * q_scale[qs_off + i];
+        qf[i] = hix2_h_bits2f(q_raw[q_off + i]) * q_scale[qs_off + i];
         q_sq += qf[i] * qf[i];
     }
     const float q_clip_mul = fminf(1.0f, qk_clip / (sqrtf(wave_sum(q_sq)) + 1.0e-6f));
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        float y = round_f16_f(qf[i] * q_clip_mul);
+        float y = hix2_round_f16_f(qf[i] * q_clip_mul);
         if (window == 0u) {
-            y = round_f16_f(y * tau);
+            y = hix2_round_f16_f(y * tau);
         }
         qf[i] = y;
     }
@@ -279,15 +247,15 @@ void hix2_rel_attn_split_paged(
     // 2. Rel features ScaledL2Clip (+ LogScale if full) -> rel_lds[0..7]
     const uint64_t r_off = (static_cast<uint64_t>(t) * num_heads + q_h) * d_rel;
     const uint64_t rs_off = static_cast<uint64_t>(q_h) * d_rel;
-    const float rv = (lane < d_rel) ? (h_bits2f(rel_raw[r_off + lane]) * rel_scale[rs_off + lane]) : 0.0f;
+    const float rv = (lane < d_rel) ? (hix2_h_bits2f(rel_raw[r_off + lane]) * rel_scale[rs_off + lane]) : 0.0f;
     const float r_clip_mul = fminf(1.0f, rel_clip / (sqrtf(wave_sum(rv * rv)) + 1.0e-6f));
-    float rv_norm = (lane < d_rel) ? round_f16_f(rv * r_clip_mul) : 0.0f;
+    float rv_norm = (lane < d_rel) ? hix2_round_f16_f(rv * r_clip_mul) : 0.0f;
     if (window == 0u && lane < d_rel) {
-        rv_norm = round_f16_f(rv_norm * tau);
+        rv_norm = hix2_round_f16_f(rv_norm * tau);
     }
     const float rv_hi = __shfl_xor(rv_norm, 1, kWave);
     if ((lane & 1u) == 0u && (lane >> 1) < 8u) {
-        rel_lds[lane >> 1] = pack_h2_bits(rv_norm, rv_hi);
+        rel_lds[lane >> 1] = hix2_pack_h2_bits(rv_norm, rv_hi);
     }
     __syncthreads();
 
@@ -300,8 +268,8 @@ void hix2_rel_attn_split_paged(
     float q_sc_g = 0.0f;
     float q_fsum_g = 0.0f;
     if (kv_mode == HIX2_KV_MODE_FP16) {
-        q_p0 = pack_h2_bits(qf[0], qf[1]);
-        q_p1 = pack_h2_bits(qf[2], qf[3]);
+        q_p0 = hix2_pack_h2_bits(qf[0], qf[1]);
+        q_p1 = hix2_pack_h2_bits(qf[2], qf[3]);
     } else {
         const float amax = __builtin_bit_cast(float, group8_absmax_and_sum(qf[0], qf[1], qf[2], qf[3], q_fsum_g));
         q_sc_g = amax * (1.0f / 127.0f);
@@ -327,15 +295,15 @@ void hix2_rel_attn_split_paged(
             const uint32_t kp0 = k_u32[lane * 2u + 0u];
             const uint32_t kp1 = k_u32[lane * 2u + 1u];
             float d_part = 0.0f;
-            d_part = __builtin_amdgcn_fdot2(as_v2h(q_p0), as_v2h(kp0), d_part, false);
-            d_part = __builtin_amdgcn_fdot2(as_v2h(q_p1), as_v2h(kp1), d_part, false);
+            d_part = __builtin_amdgcn_fdot2(hix2_as_v2h(q_p0), hix2_as_v2h(kp0), d_part, false);
+            d_part = __builtin_amdgcn_fdot2(hix2_as_v2h(q_p1), hix2_as_v2h(kp1), d_part, false);
             dot_qk = wave_sum(d_part);
         } else {
             const uint8_t* k_rec = kv_pool + k_head_slot * rec_bytes_i8;
             const int32_t k_i8x4 = reinterpret_cast<const int32_t*>(k_rec)[lane];
             const uint32_t k_meta = *reinterpret_cast<const uint32_t*>(k_rec + head_dim + g_idx * 4u);
             float k_sc, k_zp;
-            unpack_h2_word(k_meta, k_sc, k_zp);
+            hix2_unpack_h2_word(k_meta, k_sc, k_zp);
             int g_dot = sdot4_i8(q_i8x4, k_i8x4, 0);
             g_dot += __shfl_xor(g_dot, 4, kWave);
             g_dot += __shfl_xor(g_dot, 2, kWave);
@@ -353,7 +321,7 @@ void hix2_rel_attn_split_paged(
             if (lane < (d_rel / 2u)) {
                 const uint32_t r_w = rel_lds[lane];
                 const uint32_t p_w = rel_proj_u32[static_cast<uint64_t>(dist) * (d_rel / 2u) + lane];
-                rb_part = __builtin_amdgcn_fdot2(as_v2h(r_w), as_v2h(p_w), 0.0f, false);
+                rb_part = __builtin_amdgcn_fdot2(hix2_as_v2h(r_w), hix2_as_v2h(p_w), 0.0f, false);
             }
             rb_part += __shfl_xor(rb_part, 1, kWave);
             rb_part += __shfl_xor(rb_part, 2, kWave);
@@ -370,16 +338,16 @@ void hix2_rel_attn_split_paged(
             const uint32_t* v_u32 = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint16_t*>(kv_pool) + (k_head_slot + 1u) * head_dim);
             const uint32_t vp0 = v_u32[lane * 2u + 0u];
             const uint32_t vp1 = v_u32[lane * 2u + 1u];
-            o0 = o0 * alpha + pv * h_bits2f(static_cast<uint16_t>(vp0 & 0xFFFFu));
-            o1 = o1 * alpha + pv * h_bits2f(static_cast<uint16_t>(vp0 >> 16));
-            o2 = o2 * alpha + pv * h_bits2f(static_cast<uint16_t>(vp1 & 0xFFFFu));
-            o3 = o3 * alpha + pv * h_bits2f(static_cast<uint16_t>(vp1 >> 16));
+            o0 = o0 * alpha + pv * hix2_h_bits2f(static_cast<uint16_t>(vp0 & 0xFFFFu));
+            o1 = o1 * alpha + pv * hix2_h_bits2f(static_cast<uint16_t>(vp0 >> 16));
+            o2 = o2 * alpha + pv * hix2_h_bits2f(static_cast<uint16_t>(vp1 & 0xFFFFu));
+            o3 = o3 * alpha + pv * hix2_h_bits2f(static_cast<uint16_t>(vp1 >> 16));
         } else {
             const uint8_t* v_rec = kv_pool + (k_head_slot + 1u) * rec_bytes_i8;
             const uint32_t v_i8x4 = reinterpret_cast<const uint32_t*>(v_rec)[lane];
             const uint32_t v_meta = *reinterpret_cast<const uint32_t*>(v_rec + head_dim + g_idx * 4u);
             float v_sc, v_zp;
-            unpack_h2_word(v_meta, v_sc, v_zp);
+            hix2_unpack_h2_word(v_meta, v_sc, v_zp);
             const float vv0 = static_cast<float>(static_cast<int8_t>(v_i8x4 & 0xFFu)) * v_sc + v_zp;
             const float vv1 = static_cast<float>(static_cast<int8_t>((v_i8x4 >> 8) & 0xFFu)) * v_sc + v_zp;
             const float vv2 = static_cast<float>(static_cast<int8_t>((v_i8x4 >> 16) & 0xFFu)) * v_sc + v_zp;
@@ -443,6 +411,6 @@ void hix2_rel_attn_split_reduce(
     }
 
     const uint64_t out_idx = head_slot * head_dim + d;
-    const float g = 1.0f / (1.0f + expf(-h_bits2f(gate_raw[out_idx])));
-    out[out_idx] = f2h_bits((o_tot / l_tot) * g);
+    const float g = 1.0f / (1.0f + expf(-hix2_h_bits2f(gate_raw[out_idx])));
+    out[out_idx] = hix2_f2h_bits((o_tot / l_tot) * g);
 }
