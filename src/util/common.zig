@@ -102,3 +102,150 @@ pub fn writeAllFd(fd: linux.fd_t, data: []const u8) !void {
         off += w;
     }
 }
+
+pub fn preadExactFd(fd: linux.fd_t, dst: []u8, offset: u64) !void {
+    var off: usize = 0;
+    while (off < dst.len) {
+        const rc = linux.pread(fd, dst[off..].ptr, dst.len - off, @intCast(offset + off));
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.ReadFailed;
+        const n: usize = rc;
+        if (n == 0) return error.UnexpectedEof;
+        off += n;
+    }
+}
+
+pub fn readFileMalloc(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
+    const path_z = try allocator.allocSentinel(u8, path.len, 0);
+    defer allocator.free(path_z);
+    @memcpy(path_z, path);
+
+    const open_rc = linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(open_rc) != .SUCCESS) return error.OpenFailed;
+    const fd: linux.fd_t = @intCast(open_rc);
+    defer _ = linux.close(fd);
+
+    const size_rc = linux.lseek(fd, 0, linux.SEEK.END);
+    if (linux.errno(size_rc) != .SUCCESS) return error.SeekFailed;
+    const file_size: usize = @intCast(size_rc);
+    if (file_size > max_bytes) return error.FileTooBig;
+
+    const out = try allocator.alloc(u8, file_size);
+    errdefer allocator.free(out);
+    try preadExactFd(fd, out, 0);
+    return out;
+}
+
+pub fn roundF16(v: f64) f64 {
+    const h: f16 = @floatCast(v);
+    return @floatCast(h);
+}
+
+pub fn f64ToF16Bits(v: f64) u16 {
+    return @bitCast(@as(f16, @floatCast(v)));
+}
+
+pub const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+pub const SPLITMIX_M1: u64 = 0xBF58_476D_1CE4_E5B9;
+pub const SPLITMIX_M2: u64 = 0x94D0_49BB_1331_11EB;
+
+pub fn splitmix64(v_in: u64) u64 {
+    var v = v_in +% SPLITMIX_GAMMA;
+    v = (v ^ (v >> 30)) *% SPLITMIX_M1;
+    v = (v ^ (v >> 27)) *% SPLITMIX_M2;
+    return v ^ (v >> 31);
+}
+
+pub fn argmaxF32(logits: []const f32) u32 {
+    var best_v: f32 = -std.math.inf(f32);
+    var best_i: u32 = 0;
+    for (logits, 0..) |v, idx| {
+        if (!std.math.isNan(v) and v > best_v) {
+            best_v = v;
+            best_i = @intCast(idx);
+        }
+    }
+    return best_i;
+}
+
+pub const ErrorStats = struct {
+    max_abs: f64,
+    rel_l2: f64,
+    ref_max_abs: f64 = 0.0,
+
+    pub fn exceedsRel(self: ErrorStats, max_rel: f64) bool {
+        return !(self.rel_l2 <= max_rel) or !std.math.isFinite(self.max_abs);
+    }
+
+    pub fn exceedsAbs(self: ErrorStats, max_abs_tol: f64) bool {
+        return !(self.max_abs <= max_abs_tol) or !std.math.isFinite(self.rel_l2);
+    }
+};
+
+fn compareWithConv(
+    comptime TGot: type,
+    comptime TRef: type,
+    got: []const TGot,
+    ref: []const TRef,
+    comptime toF64Got: fn (TGot) f64,
+    comptime toF64Ref: fn (TRef) f64,
+) ErrorStats {
+    var max_err: f64 = 0.0;
+    var diff_sq: f64 = 0.0;
+    var ref_sq: f64 = 0.0;
+    var ref_max: f64 = 0.0;
+    for (got, ref) |gv, rv| {
+        const g = toF64Got(gv);
+        const r = toF64Ref(rv);
+        const d = @abs(g - r);
+        if (d > max_err) max_err = d;
+        if (@abs(r) > ref_max) ref_max = @abs(r);
+        diff_sq += d * d;
+        ref_sq += r * r;
+    }
+    return .{
+        .max_abs = max_err,
+        .rel_l2 = if (ref_sq > 0.0) @sqrt(diff_sq / ref_sq) else @sqrt(diff_sq),
+        .ref_max_abs = ref_max,
+    };
+}
+
+fn idF64(v: f64) f64 {
+    return v;
+}
+
+fn f32ToF64(v: f32) f64 {
+    return @floatCast(v);
+}
+
+pub fn compareF32(got: []const f32, ref: []const f32) ErrorStats {
+    return compareWithConv(f32, f32, got, ref, f32ToF64, f32ToF64);
+}
+
+pub fn compareF16(got: []const u16, ref: []const u16) ErrorStats {
+    return compareWithConv(u16, u16, got, ref, f16BitsToF64, f16BitsToF64);
+}
+
+pub fn compareBf16(got: []const u16, ref: []const u16) ErrorStats {
+    return compareWithConv(u16, u16, got, ref, bf16BitsToF64, bf16BitsToF64);
+}
+
+pub fn compareF16VsF64(got: []const u16, ref: []const f64) ErrorStats {
+    return compareWithConv(u16, f64, got, ref, f16BitsToF64, idF64);
+}
+
+pub fn compareF32VsF64(got: []const f32, ref: []const f64) ErrorStats {
+    return compareWithConv(f32, f64, got, ref, f32ToF64, idF64);
+}
+
+test "common error stats, splitmix64, and argmaxF32" {
+    const a = [_]f32{ 1.0, 2.0, -3.5 };
+    const b = [_]f32{ 1.0, 2.5, -3.5 };
+    const st = compareF32(&a, &b);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), st.max_abs, 1e-12);
+    try std.testing.expectEqual(@as(u32, 1), argmaxF32(&b));
+    const h = f64ToF16Bits(1.5);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.5), f16BitsToF64(h), 1e-6);
+    try std.testing.expect(splitmix64(0) != splitmix64(1));
+}

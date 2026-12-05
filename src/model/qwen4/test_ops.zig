@@ -120,56 +120,10 @@ fn fillSmallF16(buf: []u16, seed: u32, bias: f64, scale: f64) void {
     }
 }
 
-const ErrStats = struct {
-    rel_l2: f64,
-    max_abs: f64,
-
-    fn exceedsRel(self: ErrStats, max_rel: f64) bool {
-        return !(self.rel_l2 <= max_rel) or !std.math.isFinite(self.max_abs);
-    }
-
-    fn exceedsAbs(self: ErrStats, max_abs_tol: f64) bool {
-        return !(self.max_abs <= max_abs_tol) or !std.math.isFinite(self.rel_l2);
-    }
-};
-
-fn compareF16VsF64(got: []const u16, ref: []const f64) ErrStats {
-    var diff2: f64 = 0.0;
-    var ref2: f64 = 0.0;
-    var ma: f64 = 0.0;
-    for (got, ref) |g_u, r| {
-        const g: f64 = util.common.f16BitsToF64(g_u);
-        const d = @abs(g - r);
-        diff2 += d * d;
-        ref2 += r * r;
-        ma = @max(ma, d);
-    }
-    return .{
-        .rel_l2 = if (ref2 > 0.0) @sqrt(diff2 / ref2) else @sqrt(diff2),
-        .max_abs = ma,
-    };
-}
-
-fn compareF32VsF64(got: []const f32, ref: []const f64) ErrStats {
-    var diff2: f64 = 0.0;
-    var ref2: f64 = 0.0;
-    var ma: f64 = 0.0;
-    for (got, ref) |g_f, r| {
-        const g: f64 = @floatCast(g_f);
-        const d = @abs(g - r);
-        diff2 += d * d;
-        ref2 += r * r;
-        ma = @max(ma, d);
-    }
-    return .{
-        .rel_l2 = if (ref2 > 0.0) @sqrt(diff2 / ref2) else @sqrt(diff2),
-        .max_abs = ma,
-    };
-}
-
-fn roundF16F64(x: f64) f64 {
-    return @floatCast(@as(f16, @floatCast(x)));
-}
+const ErrStats = util.common.ErrorStats;
+const compareF16VsF64 = util.common.compareF16VsF64;
+const compareF32VsF64 = util.common.compareF32VsF64;
+const roundF16F64 = util.common.roundF16;
 
 fn gemmaRmsNormF64(x: []const f64, w_f16: []const u16, out: []f64, eps: f64) void {
     var sq: f64 = 0.0;

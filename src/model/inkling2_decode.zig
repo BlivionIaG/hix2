@@ -8,6 +8,7 @@ const PagerMod = @import("../mem/kv_conv_pager.zig");
 const cfg = @import("inkling2_config.zig").Inkling2Config;
 const layer0 = @import("inkling2_layer0.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
+const hi2_blob = @import("../loader/hi2_blob.zig");
 
 pub const SEED_BASE: u64 = 0x5048_3200_0000_0000;
 pub const VOCAB_SIZE: usize = 4096;
@@ -74,26 +75,7 @@ pub fn f32ToBf16RtneBits(v: f32) u16 {
 
 const bf16BitsToF64 = util.common.bf16BitsToF64;
 
-pub fn compareBf16(got: []const u16, ref: []const u16) layer0.ErrorStats {
-    var max_err: f64 = 0.0;
-    var diff_sq: f64 = 0.0;
-    var ref_sq: f64 = 0.0;
-    var ref_max: f64 = 0.0;
-    for (0..got.len) |i| {
-        const g = bf16BitsToF64(got[i]);
-        const r = bf16BitsToF64(ref[i]);
-        const d = @abs(g - r);
-        if (d > max_err) max_err = d;
-        if (@abs(r) > ref_max) ref_max = @abs(r);
-        diff_sq += d * d;
-        ref_sq += r * r;
-    }
-    return .{
-        .max_abs = max_err,
-        .rel_l2 = if (ref_sq > 0.0) @sqrt(diff_sq / ref_sq) else 0.0,
-        .ref_max_abs = ref_max,
-    };
-}
+pub const compareBf16 = util.common.compareBf16;
 
 pub fn computeSplitKv(seq_pos: u32, window: u32) u32 {
     const lo_tok: u32 = if (window > 0 and seq_pos >= window) (seq_pos - window + 1) else 0;
@@ -1368,11 +1350,11 @@ pub const MegaModel = struct {
                 desc_w13_arr[e] = self.packed_experts[e].desc_w13;
                 desc_w2_arr[e] = self.packed_experts[e].desc_w2;
             } else {
-                const b13_full = try hix2pack.buildSingleExpertHi2Blob(allocator, &self.packed_experts[e].rep_w13);
+                const b13_full = try hi2_blob.buildSingleExpertHi2Blob(allocator, &self.packed_experts[e].rep_w13);
                 defer allocator.free(b13_full);
                 const w1_lo: u16 = @intCast(tp_rank * inter);
                 const w1_hi: u16 = @intCast((tp_rank + 1) * inter);
-                const b1_sl = try hix2pack.sliceRowShardedHi2Blob(allocator, b13_full, w1_lo, w1_hi, 0);
+                const b1_sl = try hi2_blob.sliceRowShardedHi2Blob(allocator, b13_full, w1_lo, w1_hi, 0);
                 defer allocator.free(b1_sl);
                 var one_desc: [1]abi.Hix2Hi2ExpertDesc = undefined;
                 try self.uploadHi2Blob(allocator, b1_sl, &one_desc, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
@@ -1381,14 +1363,14 @@ pub const MegaModel = struct {
 
                 const w3_lo: u16 = @intCast(inter_glob + tp_rank * inter);
                 const w3_hi: u16 = @intCast(inter_glob + (tp_rank + 1) * inter);
-                const b3_sl = try hix2pack.sliceRowShardedHi2Blob(allocator, b13_full, w3_lo, w3_hi, @intCast(inter));
+                const b3_sl = try hi2_blob.sliceRowShardedHi2Blob(allocator, b13_full, w3_lo, w3_hi, @intCast(inter));
                 defer allocator.free(b3_sl);
                 try self.uploadHi2Blob(allocator, b3_sl, &one_desc, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
                 desc_w3_arr[e] = one_desc[0];
 
-                const b2_full = try hix2pack.buildSingleExpertHi2Blob(allocator, &self.packed_experts[e].rep_w2);
+                const b2_full = try hi2_blob.buildSingleExpertHi2Blob(allocator, &self.packed_experts[e].rep_w2);
                 defer allocator.free(b2_full);
-                const b2_sl = try hix2pack.sliceKShardedHi2Blob(allocator, b2_full, inter_glob, tp_world, tp_rank);
+                const b2_sl = try hi2_blob.sliceKShardedHi2Blob(allocator, b2_full, inter_glob, tp_world, tp_rank);
                 defer allocator.free(b2_sl);
                 try self.uploadHi2Blob(allocator, b2_sl, &one_desc, &self.max_tiles_dec_w2, &self.max_tiles_a8_w2);
                 desc_w2_arr[e] = one_desc[0];
@@ -2223,7 +2205,7 @@ pub const MegaModel = struct {
                 if (tp_world == 1) {
                     try self.uploadHi2Blob(allocator, b1, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
                 } else {
-                    const b1_sl = try hix2pack.sliceRowShardedHi2Blob(allocator, b1, @intCast(tp_rank * inter), @intCast((tp_rank + 1) * inter), 0);
+                    const b1_sl = try hi2_blob.sliceRowShardedHi2Blob(allocator, b1, @intCast(tp_rank * inter), @intCast((tp_rank + 1) * inter), 0);
                     defer allocator.free(b1_sl);
                     try self.uploadHi2Blob(allocator, b1_sl, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
                 }
@@ -2235,7 +2217,7 @@ pub const MegaModel = struct {
                 if (tp_world == 1) {
                     try self.uploadHi2Blob(allocator, b3, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
                 } else {
-                    const b3_sl = try hix2pack.sliceRowShardedHi2Blob(allocator, b3, @intCast(inter_glob + tp_rank * inter), @intCast(inter_glob + (tp_rank + 1) * inter), @intCast(inter));
+                    const b3_sl = try hi2_blob.sliceRowShardedHi2Blob(allocator, b3, @intCast(inter_glob + tp_rank * inter), @intCast(inter_glob + (tp_rank + 1) * inter), @intCast(inter));
                     defer allocator.free(b3_sl);
                     try self.uploadHi2Blob(allocator, b3_sl, desc_buf, &self.max_tiles_dec_w1, &self.max_tiles_a8_w1);
                 }
@@ -2247,7 +2229,7 @@ pub const MegaModel = struct {
                 if (tp_world == 1) {
                     try self.uploadHi2Blob(allocator, b2, desc_buf, &self.max_tiles_dec_w2, &self.max_tiles_a8_w2);
                 } else {
-                    const b2_sl = try hix2pack.sliceKShardedHi2Blob(allocator, b2, @intCast(inter_glob), tp_world, tp_rank);
+                    const b2_sl = try hi2_blob.sliceKShardedHi2Blob(allocator, b2, @intCast(inter_glob), tp_world, tp_rank);
                     defer allocator.free(b2_sl);
                     try self.uploadHi2Blob(allocator, b2_sl, desc_buf, &self.max_tiles_dec_w2, &self.max_tiles_a8_w2);
                 }
@@ -2609,14 +2591,14 @@ pub const MegaModel = struct {
         max_tiles_dec_out: ?*u32,
         max_tiles_a8_out: ?*u32,
     ) !void {
-        if (hix2pack.hi2BlobHasI8(blob_bytes)) {
-            const stripped = try hix2pack.stripI8FromHi2Blob(allocator, blob_bytes);
+        if (hi2_blob.hi2BlobHasI8(blob_bytes)) {
+            const stripped = try hi2_blob.stripI8FromHi2Blob(allocator, blob_bytes);
             defer allocator.free(stripped);
             const sl = try self.arena.allocUpload(self.device, stripped, 64);
-            try hix2pack.fillExpertDescsFromBlob(stripped, sl.va, out_descs, max_tiles_dec_out, max_tiles_a8_out);
+            try hi2_blob.fillExpertDescsFromBlob(stripped, sl.va, out_descs, max_tiles_dec_out, max_tiles_a8_out);
         } else {
             const sl = try self.arena.allocUpload(self.device, blob_bytes, 64);
-            try hix2pack.fillExpertDescsFromBlob(blob_bytes, sl.va, out_descs, max_tiles_dec_out, max_tiles_a8_out);
+            try hi2_blob.fillExpertDescsFromBlob(blob_bytes, sl.va, out_descs, max_tiles_dec_out, max_tiles_a8_out);
         }
     }
 

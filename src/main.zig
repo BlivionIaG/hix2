@@ -9,6 +9,7 @@ const elf_hsaco = @import("hal/elf_hsaco.zig");
 const safetensors = @import("loader/safetensors.zig");
 const hi2 = @import("loader/hi2_repack.zig");
 const hix2pack = @import("loader/hix2pack.zig");
+const pack_inkling2 = @import("loader/pack_inkling2.zig");
 const hf_hub = @import("loader/hf_hub.zig");
 const model_config = @import("loader/model_config.zig");
 const model_resolver = @import("loader/model_resolver.zig");
@@ -1111,7 +1112,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (run_test_loader) {
-        try hix2pack.runLoaderSelfTest(allocator, model_dir_path, out);
+        try pack_inkling2.runLoaderSelfTest(allocator, model_dir_path, out);
         if (tokenizer_path) |tp| {
             try tokenizer.runTokenizerSelfTest(allocator, tp, out);
         }
@@ -2890,6 +2891,8 @@ test {
     _ = safetensors;
     _ = hi2;
     _ = hix2pack;
+    _ = @import("loader/safetensors_dir.zig");
+    _ = @import("loader/hi2_blob.zig");
     _ = hf_hub;
     _ = model_config;
     _ = model_resolver;

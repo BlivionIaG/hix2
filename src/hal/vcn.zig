@@ -484,11 +484,11 @@ pub const DecodedDmabuf = struct {
 };
 
 fn alignUp(v: usize, a: usize) usize {
-    return (v + a - 1) & ~(a - 1);
+    return std.mem.alignForward(usize, v, a);
 }
 
 fn alignUpU64(v: u64, a: u64) u64 {
-    return (v + a - 1) & ~(a - 1);
+    return std.mem.alignForward(u64, v, a);
 }
 
 const VaRange = struct {

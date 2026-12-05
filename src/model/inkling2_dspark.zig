@@ -3,6 +3,7 @@ const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
+const pack_inkling2 = @import("../loader/pack_inkling2.zig");
 const ArenaMod = @import("../mem/arena.zig");
 const PagerMod = @import("../mem/kv_conv_pager.zig");
 const cfg = @import("inkling2_config.zig").Inkling2Config;
@@ -124,17 +125,7 @@ pub fn loadNpyInt32File(allocator: std.mem.Allocator, io: std.Io, path: []const 
 // 100% Lossless Leviathan / Chen Verification & Adaptive K Schedule
 // ---------------------------------------------------------------------------
 
-pub fn argmaxF32(logits: []const f32) u32 {
-    var best_v: f32 = -std.math.inf(f32);
-    var best_i: u32 = 0;
-    for (logits, 0..) |v, idx| {
-        if (!std.math.isNan(v) and v > best_v) {
-            best_v = v;
-            best_i = @intCast(idx);
-        }
-    }
-    return best_i;
-}
+pub const argmaxF32 = util.common.argmaxF32;
 
 pub fn verifyGreedy(
     draft_tokens: []const u32,
@@ -2838,12 +2829,12 @@ pub fn resolveDraftVocabIds(
             defer allocator.free(w1_u16);
             try pack.readEntryInto(e, std.mem.sliceAsBytes(w1_u16));
             const eff_vocab: u32 = if (vocab_size > 0) vocab_size else @intCast(e.shape[0]);
-            const ids = try hix2pack.computeHotVocabIdsFromMarkovW1(
+            const ids = try pack_inkling2.computeHotVocabIdsFromMarkovW1(
                 allocator,
                 w1_u16,
                 @intCast(e.shape[1]),
                 eff_vocab,
-                hix2pack.DEFAULT_DRAFT_VOCAB_SIZE,
+                pack_inkling2.DEFAULT_DRAFT_VOCAB_SIZE,
             );
             return .{ .ids = ids, .source = .computed_from_markov_w1 };
         }
