@@ -257,6 +257,30 @@ fn computePerSlotStateBytes(mc: *const model_config.ModelConfig, num_ple: usize,
         num_qsa * (std.mem.alignForward(usize, qsa_kv_sz, 256) + std.mem.alignForward(usize, qsa_ring_sz, 256) + std.mem.alignForward(usize, qsa_comp_sz, 256) + 768);
 }
 
+fn countPleLayers(mc: *const model_config.ModelConfig) usize {
+    var n: usize = 0;
+    for (0..@as(usize, @intCast(mc.num_hidden_layers))) |l| {
+        if (mc.isPleLayer(@intCast(l))) n += 1;
+    }
+    return n;
+}
+
+/// Byte stride between per-PLE-layer `ple_e` slices for a chunk of `m` tokens. Every PLE
+/// layer of a chunk owns its own slice, so all layers are uploaded once before the first
+/// kernel of the chunk is queued and no host write ever lands on a buffer the GPU may still read.
+fn pleEStrideBytes(m: usize, ple_emb_dim: usize) usize {
+    return std.mem.alignForward(usize, m * ple_emb_dim * 2, 256);
+}
+
+/// Upper bound on `hix2_moe_sort_tiles_prefill`'s `num_ctas` for `pairs` routed pairs:
+/// sum_e ceil(c_e / bm) <= (pairs + (bm - 1) * nonempty) / bm, nonempty <= min(pairs, n_exp).
+/// Launching this fixed grid lets `hix2_v5_gemm_a8` read the device-side count itself
+/// (CTAs with `bx >= *num_ctas` exit before touching LDS), with no host readback.
+pub fn moeMaxCtas(pairs: u32, n_exp: u32, bm: u32) u32 {
+    const nonempty: u64 = @min(pairs, n_exp);
+    return @intCast((@as(u64, pairs) + (@as(u64, bm) - 1) * nonempty) / bm);
+}
+
 fn computeScratchSizes(mc: *const model_config.ModelConfig, max_seq: usize, max_m: usize) [44]usize {
     const H: usize = @intCast(mc.hidden_size);
     const HC: usize = @intCast(mc.hc_count);
@@ -285,6 +309,7 @@ fn computeScratchSizes(mc: *const model_config.ModelConfig, max_seq: usize, max_
     const max_ctas: usize = (max_pairs + 31) / 32 + n_exp;
     const qsa_score_stride = max_seq / i_comp + 1;
     const x_i8_max_cols = @max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, @max(inter, sh_inter)))));
+    const num_ple = @max(@as(usize, 1), countPleLayers(mc));
 
     return .{
         max_m * 4,
@@ -296,7 +321,7 @@ fn computeScratchSizes(mc: *const model_config.ModelConfig, max_seq: usize, max_
         max_m * HC * 2,
         max_m * H * 2,
         max_m * H * 2,
-        max_m * ple_emb_dim * 2,
+        num_ple * pleEStrideBytes(max_m, ple_emb_dim),
         max_m * HCH * 2,
         max_m * H * 2,
         max_m * HCH * 2,
@@ -836,6 +861,7 @@ pub const Qwen4Engine = struct {
     zero_host: []u8,
     host_ngram_rids: []u64,
     host_ngram_f16: []u16,
+    disk_ple_jobs: []ngram.DiskPleReader.GatherJob,
     disk_ple_reader: ?ngram.DiskPleReader = null,
     total_prefill_tokens_computed: u64 = 0,
     total_decode_steps: u64 = 0,
@@ -921,11 +947,14 @@ pub const Qwen4Engine = struct {
         @memset(zero_host, 0);
 
         const max_ngram_heads: usize = @as(usize, @intCast(mc.ngram_size)) * @as(usize, @intCast(mc.heads_per_ngram));
-        const host_ngram_rids = try allocator.alloc(u64, max_m * @max(@as(usize, 1), max_ngram_heads));
+        const num_ple_slices: usize = @max(@as(usize, 1), weights.num_ple_layers);
+        const host_ngram_rids = try allocator.alloc(u64, num_ple_slices * max_m * @max(@as(usize, 1), max_ngram_heads));
         errdefer allocator.free(host_ngram_rids);
         const ple_emb_dim: usize = @max(H, @as(usize, @intCast(mc.ple_embed_dim)));
-        const host_ngram_f16 = try allocator.alloc(u16, max_m * ple_emb_dim);
+        const host_ngram_f16 = try allocator.alloc(u16, num_ple_slices * pleEStrideBytes(max_m, ple_emb_dim) / 2);
         errdefer allocator.free(host_ngram_f16);
+        const disk_ple_jobs = try allocator.alloc(ngram.DiskPleReader.GatherJob, num_ple_slices);
+        errdefer allocator.free(disk_ple_jobs);
 
         const per_slot_state = computePerSlotStateBytes(mc, weights.num_ple_layers, weights.num_gdn_layers, weights.num_qsa_layers, max_seq);
         const state_bytes = cfg.max_active_seqs * per_slot_state + std.mem.alignForward(usize, num_blocks * 4, 256) + 8192;
@@ -1004,7 +1033,7 @@ pub const Qwen4Engine = struct {
             .hc_inj = try scratch_arena.alloc(max_m * HC * 2, 256),
             .blk_in = try scratch_arena.alloc(max_m * H * 2, 256),
             .sub_out = try scratch_arena.alloc(max_m * H * 2, 256),
-            .ple_e = try scratch_arena.alloc(max_m * ple_emb_dim * 2, 256),
+            .ple_e = try scratch_arena.alloc(num_ple_slices * pleEStrideBytes(max_m, ple_emb_dim), 256),
             .ple_key = try scratch_arena.alloc(max_m * HCH * 2, 256),
             .ple_val = try scratch_arena.alloc(max_m * H * 2, 256),
             .ple_gated = try scratch_arena.alloc(max_m * HCH * 2, 256),
@@ -1058,6 +1087,7 @@ pub const Qwen4Engine = struct {
             .zero_host = zero_host,
             .host_ngram_rids = host_ngram_rids,
             .host_ngram_f16 = host_ngram_f16,
+            .disk_ple_jobs = disk_ple_jobs,
             .disk_ple_reader = disk_ple_reader,
         };
         eng.setEosTokens(mc.eosTokenSlice());
@@ -1091,6 +1121,7 @@ pub const Qwen4Engine = struct {
         self.allocator.free(self.zero_host);
         self.allocator.free(self.host_ngram_rids);
         self.allocator.free(self.host_ngram_f16);
+        self.allocator.free(self.disk_ple_jobs);
         if (self.disk_ple_reader) |*dr| dr.deinit();
         if (gpu_idle) {
             self.scratch_arena.deinit(self.device);
@@ -1341,6 +1372,46 @@ pub const Qwen4Engine = struct {
 
         try self.scratch_arena.copyIn(self.device, self.scratch.tok_ids, std.mem.sliceAsBytes(tokens));
 
+        // PLE n-gram embeddings for every PLE layer of this chunk are gathered on the host and
+        // uploaded in one copy into per-layer `ple_e` slices BEFORE any kernel is queued: the
+        // queue is idle here (the previous forwardChunk ended on a signal wait), so the BAR write
+        // cannot race a kernel still reading `ple_e`, and the 40-layer submit loop below never
+        // stops for host I/O.
+        const ple_dim: usize = mc.ple_embed_dim;
+        const ple_e_stride: usize = pleEStrideBytes(m, ple_dim);
+        if (self.w.num_ple_layers > 0) {
+            const rid_stride: usize = @as(usize, m) * @as(usize, mc.ngram_size) * @as(usize, mc.heads_per_ngram);
+            var n_disk: usize = 0;
+            for (self.w.layers) |*lw| {
+                const pw = if (lw.ple) |*p| p else continue;
+                const n_ng_heads: usize = pw.ngram_offsets.len;
+                const rids_slice = self.host_ngram_rids[lw.ple_idx * rid_stride ..][0 .. @as(usize, m) * n_ng_heads];
+                const e_slice = self.host_ngram_f16[lw.ple_idx * (ple_e_stride / 2) ..][0 .. @as(usize, m) * ple_dim];
+                try ngram.computeNgramRowIdsFromHistory(
+                    sl.history.items,
+                    pos_start,
+                    m,
+                    ng_eos,
+                    mc.ngram_size,
+                    mc.heads_per_ngram,
+                    pw.layer_multipliers,
+                    pw.ngram_vocab_sizes,
+                    pw.ngram_offsets,
+                    rids_slice,
+                );
+                switch (pw.ngram_backing) {
+                    .ram => |rb| try ngram.gatherInt8ShardsToF16(rids_slice, rb.views, pw.ngram_spec, e_slice),
+                    .disk => |descs| {
+                        self.disk_ple_jobs[n_disk] = .{ .row_ids = rids_slice, .shards = descs, .spec = pw.ngram_spec, .out_f16 = e_slice };
+                        n_disk += 1;
+                    },
+                }
+            }
+            if (n_disk > 0) try self.disk_ple_reader.?.gatherManyToF16(self.disk_ple_jobs[0..n_disk]);
+            const up_bytes = (self.w.num_ple_layers - 1) * ple_e_stride + @as(usize, m) * ple_dim * 2;
+            try self.scratch_arena.copyIn(self.device, self.scratch.ple_e, std.mem.sliceAsBytes(self.host_ngram_f16)[0..up_bytes]);
+        }
+
         const em_args = abi.Hix2Qwen4EmbedInt8Args{
             .tok_ids_va = self.scratch.tok_ids.va,
             .row_i8_va = self.w.embed_row_i8.va,
@@ -1366,30 +1437,9 @@ pub const Qwen4Engine = struct {
         for (self.w.layers) |*lw| {
             // 1. Optional PLE
             if (lw.ple) |*pw| {
-                const n_ng_heads: usize = pw.ngram_offsets.len;
-                const rids_slice = self.host_ngram_rids[0 .. @as(usize, m) * n_ng_heads];
-                const e_elems: usize = @as(usize, m) * @as(usize, mc.ple_embed_dim);
-                const e_slice = self.host_ngram_f16[0..e_elems];
-                try ngram.computeNgramRowIdsFromHistory(
-                    sl.history.items,
-                    pos_start,
-                    m,
-                    ng_eos,
-                    mc.ngram_size,
-                    mc.heads_per_ngram,
-                    pw.layer_multipliers,
-                    pw.ngram_vocab_sizes,
-                    pw.ngram_offsets,
-                    rids_slice,
-                );
-                switch (pw.ngram_backing) {
-                    .ram => |rb| try ngram.gatherInt8ShardsToF16(rids_slice, rb.views, pw.ngram_spec, e_slice),
-                    .disk => |descs| try self.disk_ple_reader.?.gatherToF16(rids_slice, descs, pw.ngram_spec, e_slice),
-                }
-                try self.scratch_arena.copyIn(self.device, self.scratch.ple_e, std.mem.sliceAsBytes(e_slice));
-
-                try self.submitDense(self.scratch.ple_e.va, pw.key_proj.va, self.scratch.ple_key.va, m, HCH, mc.ple_embed_dim);
-                try self.submitDense(self.scratch.ple_e.va, pw.value_proj.va, self.scratch.ple_val.va, m, H, mc.ple_embed_dim);
+                const ple_e_va: u64 = self.scratch.ple_e.va + @as(u64, lw.ple_idx) * @as(u64, ple_e_stride);
+                try self.submitDense(ple_e_va, pw.key_proj.va, self.scratch.ple_key.va, m, HCH, mc.ple_embed_dim);
+                try self.submitDense(ple_e_va, pw.value_proj.va, self.scratch.ple_val.va, m, H, mc.ple_embed_dim);
 
                 const pga = abi.Hix2Qwen4PleGateArgs{
                     .h_in_va = self.scratch.s.va,
@@ -1688,10 +1738,10 @@ pub const Qwen4Engine = struct {
                     .expert_mod = n_exp,
                     .tile_bm = 32,
                 };
-                try self.device.submitKernel(self.q, self.k.moe_sort_tiles, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), self.sig);
-                try self.device.waitSignal(self.q, self.sig, 5_000_000_000);
-                var num_ctas_host: [1]u32 = undefined;
-                try self.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(&num_ctas_host), self.scratch.ncta);
+                // No host readback of num_ctas: the GEMMs launch the static upper bound and every
+                // CTA with bx >= *num_ctas (read on device after the AQL barrier) exits at once.
+                try self.device.submitKernel(self.q, self.k.moe_sort_tiles, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null);
+                const moe_grid_x: u32 = moeMaxCtas(pairs, n_exp, 32);
 
                 const mm1 = abi.Hix2V5GemmA8Args{
                     .x_i8_va = self.scratch.x_i8.va,
@@ -1708,7 +1758,7 @@ pub const Qwen4Engine = struct {
                     .out_f32 = 0,
                     .pad = 0,
                 };
-                try self.device.submitKernel(self.q, self.k.v5_gemm_a8, .{ num_ctas_host[0], (gr13 + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1), null);
+                try self.device.submitKernel(self.q, self.k.v5_gemm_a8, .{ moe_grid_x, (gr13 + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1), null);
 
                 if (lw.moe.w13.desc0.rot_out > 1) {
                     const ur13 = abi.Hix2UnrotOut128Args{
@@ -1759,7 +1809,7 @@ pub const Qwen4Engine = struct {
                     .out_f32 = 0,
                     .pad = 0,
                 };
-                try self.device.submitKernel(self.q, self.k.v5_gemm_a8, .{ num_ctas_host[0], (gr2 + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2), null);
+                try self.device.submitKernel(self.q, self.k.v5_gemm_a8, .{ moe_grid_x, (gr2 + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2), null);
             }
 
             if (lw.moe.w2.desc0.rot_out > 1) {

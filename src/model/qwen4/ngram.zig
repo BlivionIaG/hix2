@@ -285,7 +285,8 @@ fn preadExact(fd: linux.fd_t, dst: []u8, offset: u64) !void {
 }
 
 pub const DiskPleReader = struct {
-    pub const BATCH_CAP: usize = 64;
+    /// 2 SQEs per row (int8 row + f16 scale) fill the 256-entry ring exactly.
+    pub const BATCH_CAP: usize = 128;
 
     allocator: std.mem.Allocator,
     fd: linux.fd_t,
@@ -317,6 +318,14 @@ pub const DiskPleReader = struct {
         self.allocator.free(self.sc_buf);
     }
 
+    /// One PLE layer's lookup: `row_ids` rows of `spec.head_dim` int8 from `shards`, dequantized into `out_f16`.
+    pub const GatherJob = struct {
+        row_ids: []const u64,
+        shards: []const ShardDiskDesc,
+        spec: NgramTableSpec,
+        out_f16: []u16,
+    };
+
     pub fn gatherToF16(
         self: *DiskPleReader,
         row_ids: []const u64,
@@ -324,42 +333,70 @@ pub const DiskPleReader = struct {
         spec: NgramTableSpec,
         out_f16: []u16,
     ) !void {
-        const hd: usize = @intCast(spec.head_dim);
-        if (hd == 0 or hd > self.head_dim) return error.UnsupportedDimensions;
-        if (out_f16.len != row_ids.len * hd) return error.LengthMismatch;
-        if (row_ids.len == 0) return;
+        const jobs = [_]GatherJob{.{ .row_ids = row_ids, .shards = shards, .spec = spec, .out_f16 = out_f16 }};
+        return self.gatherManyToF16(&jobs);
+    }
+
+    /// Gathers several PLE layers in one pass: rows from all jobs are flattened into
+    /// `BATCH_CAP`-row io_uring batches, so a decode step costs `ceil(sum(rows) / BATCH_CAP)`
+    /// submit+wait round-trips instead of one or more per PLE layer. Bitwise identical to
+    /// calling `gatherToF16` per job.
+    pub fn gatherManyToF16(self: *DiskPleReader, jobs: []const GatherJob) !void {
+        for (jobs) |j| {
+            const hd: usize = @intCast(j.spec.head_dim);
+            if (hd == 0 or hd > self.head_dim) return error.UnsupportedDimensions;
+            if (j.out_f16.len != j.row_ids.len * hd) return error.LengthMismatch;
+        }
+        const slot_stride: usize = self.head_dim;
 
         var i8_offs: [BATCH_CAP]u64 = undefined;
         var sc_offs: [BATCH_CAP]u64 = undefined;
+        var b_job: [BATCH_CAP]u32 = undefined;
+        var b_row: [BATCH_CAP]usize = undefined;
 
-        var base: usize = 0;
-        while (base < row_ids.len) {
-            const batch: usize = @min(BATCH_CAP, row_ids.len - base);
-            for (0..batch) |bi| {
-                const loc = shardIndexAndLocalRow(row_ids[base + bi], spec.shard_rows);
-                if (loc.shard_idx >= shards.len) return error.InvalidShardIndex;
-                const sh = shards[loc.shard_idx];
+        var ji: usize = 0;
+        var ri: usize = 0;
+        while (true) {
+            var batch: usize = 0;
+            while (batch < BATCH_CAP and ji < jobs.len) {
+                const j = jobs[ji];
+                if (ri >= j.row_ids.len) {
+                    ji += 1;
+                    ri = 0;
+                    continue;
+                }
+                const hd: usize = @intCast(j.spec.head_dim);
+                const loc = shardIndexAndLocalRow(j.row_ids[ri], j.spec.shard_rows);
+                if (loc.shard_idx >= j.shards.len) return error.InvalidShardIndex;
+                const sh = j.shards[loc.shard_idx];
                 if (loc.local_row >= sh.rows) return error.InvalidRowIndex;
-                i8_offs[bi] = sh.i8_file_off + @as(u64, loc.local_row) * @as(u64, hd);
-                sc_offs[bi] = sh.scale_file_off + @as(u64, loc.local_row) * 2;
+                i8_offs[batch] = sh.i8_file_off + @as(u64, loc.local_row) * @as(u64, hd);
+                sc_offs[batch] = sh.scale_file_off + @as(u64, loc.local_row) * 2;
+                b_job[batch] = @intCast(ji);
+                b_row[batch] = ri;
+                batch += 1;
+                ri += 1;
             }
+            if (batch == 0) return;
 
             if (self.ring) |*ring| {
                 for (0..batch) |bi| {
-                    _ = try ring.read(@intCast(bi * 2), self.fd, .{ .buffer = self.i8_buf[bi * hd ..][0..hd] }, i8_offs[bi]);
+                    const hd: usize = @intCast(jobs[b_job[bi]].spec.head_dim);
+                    _ = try ring.read(@intCast(bi * 2), self.fd, .{ .buffer = self.i8_buf[bi * slot_stride ..][0..hd] }, i8_offs[bi]);
                     _ = try ring.read(@intCast(bi * 2 + 1), self.fd, .{ .buffer = self.sc_buf[bi * 2 ..][0..2] }, sc_offs[bi]);
                 }
                 const total_ops: usize = batch * 2;
                 _ = try ring.submit_and_wait(@intCast(total_ops));
                 var done_ops: usize = 0;
-                var cqes: [256]linux.io_uring_cqe = undefined;
+                var cqes: [2 * BATCH_CAP]linux.io_uring_cqe = undefined;
                 while (done_ops < total_ops) {
                     const got = try ring.copy_cqes(&cqes, 1);
                     for (cqes[0..got]) |cqe| {
                         const tag: usize = @intCast(cqe.user_data);
                         const bi = tag >> 1;
                         const is_sc = (tag & 1) != 0;
-                        const dst = if (is_sc) self.sc_buf[bi * 2 ..][0..2] else self.i8_buf[bi * hd ..][0..hd];
+                        const hd: usize = @intCast(jobs[b_job[bi]].spec.head_dim);
+                        const dst = if (is_sc) self.sc_buf[bi * 2 ..][0..2] else self.i8_buf[bi * slot_stride ..][0..hd];
                         const foff = if (is_sc) sc_offs[bi] else i8_offs[bi];
                         if (cqe.res < 0) {
                             const err_no = -cqe.res;
@@ -379,21 +416,23 @@ pub const DiskPleReader = struct {
                 }
             } else {
                 for (0..batch) |bi| {
-                    try preadExact(self.fd, self.i8_buf[bi * hd ..][0..hd], i8_offs[bi]);
+                    const hd: usize = @intCast(jobs[b_job[bi]].spec.head_dim);
+                    try preadExact(self.fd, self.i8_buf[bi * slot_stride ..][0..hd], i8_offs[bi]);
                     try preadExact(self.fd, self.sc_buf[bi * 2 ..][0..2], sc_offs[bi]);
                 }
             }
 
             for (0..batch) |bi| {
+                const j = jobs[b_job[bi]];
+                const hd: usize = @intCast(j.spec.head_dim);
                 const sc_bits = std.mem.readInt(u16, self.sc_buf[bi * 2 ..][0..2], .little);
                 const sc: f32 = @floatCast(@as(f16, @bitCast(sc_bits)));
-                const src_row: []const i8 = @as([*]const i8, @ptrCast(self.i8_buf[bi * hd ..].ptr))[0..hd];
-                const dst_row = out_f16[(base + bi) * hd ..][0..hd];
+                const src_row: []const i8 = @as([*]const i8, @ptrCast(self.i8_buf[bi * slot_stride ..].ptr))[0..hd];
+                const dst_row = j.out_f16[b_row[bi] * hd ..][0..hd];
                 for (src_row, dst_row) |qv, *dst| {
                     dst.* = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(qv)) * sc)));
                 }
             }
-            base += batch;
         }
     }
 };
@@ -539,6 +578,7 @@ test "splitmix64 multipliers, prime sizes, EOS masking, and int8row gather" {
     var disk_gathered: [2 * 4]u16 = undefined;
     try reader.gatherToF16(&q_rids, &disk_descs, spec, &disk_gathered);
     try std.testing.expectEqualSlices(u16, &gathered, &disk_gathered);
+    try expectMultiLayerGatherMatchesRam(&reader, &views, &disk_descs, spec);
 
     if (reader.ring) |*ring| {
         ring.deinit();
@@ -547,4 +587,35 @@ test "splitmix64 multipliers, prime sizes, EOS masking, and int8row gather" {
     @memset(&disk_gathered, 0);
     try reader.gatherToF16(&q_rids, &disk_descs, spec, &disk_gathered);
     try std.testing.expectEqualSlices(u16, &gathered, &disk_gathered);
+    try expectMultiLayerGatherMatchesRam(&reader, &views, &disk_descs, spec);
+}
+
+/// Cross-layer batched disk gather (job boundaries straddling `BATCH_CAP`) must be
+/// bitwise identical to the per-layer RAM gather.
+fn expectMultiLayerGatherMatchesRam(
+    reader: *DiskPleReader,
+    views: []const ShardInt8View,
+    descs: []const ShardDiskDesc,
+    spec: NgramTableSpec,
+) !void {
+    const lens = [_]usize{ 70, 0, 1, DiskPleReader.BATCH_CAP + 3 };
+    var rids_store: [lens.len][DiskPleReader.BATCH_CAP + 3]u64 = undefined;
+    var ram_out: [lens.len][(DiskPleReader.BATCH_CAP + 3) * 4]u16 = undefined;
+    var disk_out: [lens.len][(DiskPleReader.BATCH_CAP + 3) * 4]u16 = undefined;
+    var jobs: [lens.len]DiskPleReader.GatherJob = undefined;
+    var x: u64 = 0x9e37_79b9;
+    for (lens, 0..) |n, li| {
+        for (0..n) |i| {
+            x = splitmix64(x);
+            // valid rows: 0..9 (shard 0) and 10..19 (shard 1)
+            rids_store[li][i] = x % 20;
+        }
+        try gatherInt8ShardsToF16(rids_store[li][0..n], views, spec, ram_out[li][0 .. n * 4]);
+        @memset(&disk_out[li], 0xFFFF);
+        jobs[li] = .{ .row_ids = rids_store[li][0..n], .shards = descs, .spec = spec, .out_f16 = disk_out[li][0 .. n * 4] };
+    }
+    try reader.gatherManyToF16(&jobs);
+    for (lens, 0..) |n, li| {
+        try std.testing.expectEqualSlices(u16, ram_out[li][0 .. n * 4], disk_out[li][0 .. n * 4]);
+    }
 }
