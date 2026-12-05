@@ -729,7 +729,7 @@ pub const Hix2PackStream = struct {
     pub fn dropEntryPageCache(self: *const Hix2PackStream, e: *const Hix2PackEntry) void {
         if (e.byte_len == 0) return;
         const abs_off: u64 = self.header.payload_offset + e.data_offset;
-        comptime if (@hasField(linux.SYS, "fadvise64")) {
+        if (comptime @hasField(linux.SYS, "fadvise64")) {
             const POSIX_FADV_DONTNEED: usize = 4;
             _ = linux.syscall4(
                 .fadvise64,
