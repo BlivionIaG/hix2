@@ -382,6 +382,9 @@ pub const PackStreamWriter = struct {
         }
         const fd: linux.fd_t = @intCast(open_rc);
         errdefer _ = linux.close(fd);
+        errdefer if (exclusive) {
+            _ = linux.unlink(path_z.ptr);
+        };
 
         var zeros: [4096]u8 = @splat(0);
         try writeAllFd(fd, zeros[0..HEADER_SIZE]);
@@ -1327,6 +1330,13 @@ fn readCodebookForPart(
     return @as(*const [width]i8, @ptrCast(r.bytes.ptr + off0)).*;
 }
 
+fn readNonNegI32(bytes: []const u8, elem_idx: usize) !usize {
+    if (elem_idx >= bytes.len / 4) return error.InvalidRowSlice;
+    const v = std.mem.readInt(i32, bytes[elem_idx * 4 ..][0..4], .little);
+    if (v < 0) return error.InvalidRowSlice;
+    return @intCast(v);
+}
+
 pub fn measureStackedHi2V5MergedPartsBytes(
     dir: *SafetensorsDir,
     prefix: []const u8,
@@ -1346,13 +1356,13 @@ pub fn measureStackedHi2V5MergedPartsBytes(
     for (0..num_experts) |e| {
         const idx0 = e * num_parts;
         const idx1 = (e + 1) * num_parts;
-        const r0: usize = @intCast(std.mem.readInt(i32, po_res.bytes[idx0 * 4 ..][0..4], .little));
-        const r1: usize = @intCast(std.mem.readInt(i32, po_res.bytes[idx1 * 4 ..][0..4], .little));
+        const r0 = try readNonNegI32(po_res.bytes, idx0);
+        const r1 = try readNonNegI32(po_res.bytes, idx1);
         if ((r0 % hi2_v5.ROW_GROUP) != 0 or (r1 % hi2_v5.ROW_GROUP) != 0 or r1 <= r0) return error.InvalidRowSlice;
         if (expected_part_rows > 0) {
             for (0..num_parts) |p| {
-                const pa: usize = @intCast(std.mem.readInt(i32, po_res.bytes[(idx0 + p) * 4 ..][0..4], .little));
-                const pb: usize = @intCast(std.mem.readInt(i32, po_res.bytes[(idx0 + p + 1) * 4 ..][0..4], .little));
+                const pa = try readNonNegI32(po_res.bytes, idx0 + p);
+                const pb = try readNonNegI32(po_res.bytes, idx0 + p + 1);
                 if (pb <= pa or (pb - pa) != expected_part_rows) return error.InvalidRowSlice;
             }
         }
@@ -1398,20 +1408,21 @@ pub fn packStackedHi2V5MergedPartsFromDir(
     for (0..num_experts) |e| {
         const idx0 = e * num_parts;
         const idx1 = (e + 1) * num_parts;
-        const r0: usize = @intCast(std.mem.readInt(i32, po_res.bytes[idx0 * 4 ..][0..4], .little));
-        const r1: usize = @intCast(std.mem.readInt(i32, po_res.bytes[idx1 * 4 ..][0..4], .little));
+        const r0 = try readNonNegI32(po_res.bytes, idx0);
+        const r1 = try readNonNegI32(po_res.bytes, idx1);
         if ((r0 % hi2_v5.ROW_GROUP) != 0 or (r1 % hi2_v5.ROW_GROUP) != 0 or r1 <= r0) return error.InvalidRowSlice;
         if (expected_part_rows > 0) {
             for (0..num_parts) |p| {
-                const pa: usize = @intCast(std.mem.readInt(i32, po_res.bytes[(idx0 + p) * 4 ..][0..4], .little));
-                const pb: usize = @intCast(std.mem.readInt(i32, po_res.bytes[(idx0 + p + 1) * 4 ..][0..4], .little));
+                const pa = try readNonNegI32(po_res.bytes, idx0 + p);
+                const pb = try readNonNegI32(po_res.bytes, idx0 + p + 1);
                 if (pb <= pa or (pb - pa) != expected_part_rows) return error.InvalidRowSlice;
             }
         }
         const b0 = r0 / hi2_v5.ROW_GROUP;
         const b1 = r1 / hi2_v5.ROW_GROUP;
-        const w0: usize = @intCast(std.mem.readInt(i32, bo_res.bytes[b0 * 4 ..][0..4], .little));
-        const w1: usize = @intCast(std.mem.readInt(i32, bo_res.bytes[b1 * 4 ..][0..4], .little));
+        const w0 = try readNonNegI32(bo_res.bytes, b0);
+        const w1 = try readNonNegI32(bo_res.bytes, b1);
+        if (w1 < w0 or w1 > codes_res.bytes.len / 4) return error.InvalidRowSlice;
 
         const exp_codes = try allocator.alloc(u32, w1 - w0);
         defer allocator.free(exp_codes);
@@ -1420,7 +1431,8 @@ pub fn packStackedHi2V5MergedPartsFromDir(
         const exp_bo = try allocator.alloc(u32, (b1 - b0) + 1);
         defer allocator.free(exp_bo);
         for (0..exp_bo.len) |bi| {
-            const raw_w: usize = @intCast(std.mem.readInt(i32, bo_res.bytes[(b0 + bi) * 4 ..][0..4], .little));
+            const raw_w = try readNonNegI32(bo_res.bytes, b0 + bi);
+            if (raw_w < w0) return error.InvalidRowSlice;
             exp_bo[bi] = @intCast(raw_w - w0);
         }
 
@@ -1430,6 +1442,7 @@ pub fn packStackedHi2V5MergedPartsFromDir(
         var col_scale_buf: ?[]u16 = null;
         defer if (col_scale_buf) |cs| allocator.free(cs);
         if (cs_opt) |csr| {
+            if ((e * k_cols + k_cols) * 2 > csr.bytes.len) return error.LengthMismatch;
             const cs = try allocator.alloc(u16, k_cols);
             for (0..k_cols) |ki| cs[ki] = std.mem.readInt(u16, csr.bytes[(e * k_cols + ki) * 2 ..][0..2], .little);
             col_scale_buf = cs;
@@ -2659,6 +2672,15 @@ test "sliceRowShardedHi2Blob and sliceKShardedHi2Blob preserve K-first layout an
     try std.testing.expect(rs_descs[0].row_scale_i8_va != 0);
 }
 
+
+test "readNonNegI32 validates alignment and non-negative i32 offsets" {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(i32, buf[0..4], 0, .little);
+    std.mem.writeInt(i32, buf[4..8], -1, .little);
+    try std.testing.expectEqual(@as(usize, 0), try readNonNegI32(&buf, 0));
+    try std.testing.expectError(error.InvalidRowSlice, readNonNegI32(&buf, 1));
+    try std.testing.expectError(error.InvalidRowSlice, readNonNegI32(&buf, 2));
+}
 
 test {
     _ = hi2_v5;
