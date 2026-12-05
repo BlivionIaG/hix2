@@ -257,11 +257,11 @@ fn appendChatTurn(
 ) !void {
     const start_tag = switch (template) {
         .inkling2 => "<|start|>",
-        .chatml => "<|im_start|>",
+        .chatml, .lfm3 => "<|im_start|>",
     };
     const end_tag = switch (template) {
         .inkling2 => "<|end|>\n",
-        .chatml => "<|im_end|>\n",
+        .chatml, .lfm3 => "<|im_end|>\n",
     };
     try prompt.appendSlice(allocator, start_tag);
     try prompt.appendSlice(allocator, role);
@@ -276,7 +276,14 @@ fn appendChatAssistantPrefix(allocator: std.mem.Allocator, prompt: *std.ArrayLis
     try prompt.appendSlice(allocator, switch (template) {
         .inkling2 => "<|start|>assistant\n",
         .chatml => "<|im_start|>assistant\n",
+        // LFM3 is non-reasoning: every assistant turn opens with an empty think block.
+        .lfm3 => "<|im_start|>assistant\n<think></think>",
     });
+}
+
+/// Text emitted once before the first turn (LFM3's template starts with the BOS token).
+fn appendChatPromptPrefix(allocator: std.mem.Allocator, prompt: *std.ArrayList(u8), template: ChatTemplate) !void {
+    if (template == .lfm3) try prompt.appendSlice(allocator, "<|startoftext|>");
 }
 
 pub fn parseApiRequest(allocator: std.mem.Allocator, method: []const u8, target: []const u8, body: []const u8) !ParsedApiRequest {
@@ -374,6 +381,7 @@ pub fn parseApiRequestWithTemplate(
             }
         },
         .chat_completions => {
+            try appendChatPromptPrefix(allocator, &prompt, template);
             if (root.get("messages")) |msgs_v| {
                 if (msgs_v == .array) {
                     for (msgs_v.array.items) |msg_v| {
@@ -389,6 +397,7 @@ pub fn parseApiRequestWithTemplate(
             }
         },
         .anthropic_messages => {
+            try appendChatPromptPrefix(allocator, &prompt, template);
             if (root.get("system")) |sys_v| {
                 try appendChatTurn(allocator, &prompt, "system", sys_v, &images, template);
             }
@@ -819,6 +828,12 @@ test "parseApiRequestWithTemplate formats ChatML for OpenAI and Anthropic routes
     );
 
     const ant_body = "{\"model\":\"qwen4-35b\",\"system\":\"Sys\",\"messages\":[{\"role\":\"user\",\"content\":\"Ping\"}]}";
+    var lfm_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", oai_body, "lfm3", .lfm3);
+    defer lfm_req.deinit();
+    try std.testing.expectEqualStrings(
+        "<|startoftext|><|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>",
+        lfm_req.prompt_text,
+    );
     var ant_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/messages", ant_body, "qwen4-35b", .chatml);
     defer ant_req.deinit();
     try std.testing.expectEqualStrings(
