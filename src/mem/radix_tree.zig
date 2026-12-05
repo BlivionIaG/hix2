@@ -1,20 +1,8 @@
 const std = @import("std");
 const KvPagerMod = @import("kv_pager.zig");
-const PagerMod = @import("kv_conv_pager.zig");
 
 pub const BLOCK_SIZE: usize = KvPagerMod.BLOCK_SIZE; // 16 tokens
 pub const MAX_TRACKED_LAYERS: usize = 64;
-pub const NUM_FULL_VISITS: usize = 8;
-pub const INKLING2_FULL_VISIT_INDICES = [NUM_FULL_VISITS]usize{ 5, 11, 17, 23, 29, 35, 41, 47 };
-pub const FULL_VISIT_INDICES = INKLING2_FULL_VISIT_INDICES;
-
-comptime {
-    for (INKLING2_FULL_VISIT_INDICES) |fv| {
-        if (PagerMod.VISIT_TABLE[fv].is_sliding) {
-            @compileError("INKLING2_FULL_VISIT_INDICES must reference non-sliding visits");
-        }
-    }
-}
 
 pub const RadixNode = struct {
     id: u32,
@@ -48,10 +36,6 @@ pub const RadixTree = struct {
     edge_next: std.ArrayList(?u32),
     tick: u64,
     cached_blocks: usize,
-
-    pub fn init(allocator: std.mem.Allocator) RadixTree {
-        return initWithLayers(allocator, &INKLING2_FULL_VISIT_INDICES);
-    }
 
     pub fn initWithLayers(allocator: std.mem.Allocator, layers: []const usize) RadixTree {
         std.debug.assert(layers.len > 0 and layers.len <= MAX_TRACKED_LAYERS);
@@ -342,10 +326,11 @@ pub const RadixTree = struct {
 
 test "RadixTree prefix match, branching, collision-free verification, and zero-leak eviction" {
     const allocator = std.testing.allocator;
-    var pager = try PagerMod.KvConvPager.init(allocator, null, null, .int8_per32, 3, 64, 512);
+    const specs = [_]KvPagerMod.KvLayerSpec{ .{ .window = 128 }, .{ .window = 0 } };
+    var pager = try KvPagerMod.KvPager.init(allocator, null, null, .int8_per32, &specs, 2, 64, 512, 2, 256);
     defer pager.deinit();
 
-    var tree = RadixTree.init(allocator);
+    var tree = RadixTree.initWithLayers(allocator, &.{1});
     defer tree.deinit();
 
     var prompt_a: [48]u32 = undefined;
@@ -355,44 +340,45 @@ test "RadixTree prefix match, branching, collision-free verification, and zero-l
         prompt_b[i] = if (i < 32) prompt_a[i] else @intCast(500 + i);
     }
 
-    const start_free = pager.freeBlocksRemaining(5);
-    try pager.ensureRangeAllVisits(0, 0, 48);
-    _ = try tree.insertFromSeq(pager.kvPager(), 0, &prompt_a, 0);
+    const start_free = pager.freeBlocksRemaining(1);
+    try pager.ensureRangeAllLayers(0, 0, 48);
+    _ = try tree.insertFromSeq(&pager, 0, &prompt_a, 0);
     pager.freeSequence(0);
 
     // Three cached blocks pinned by RadixTree
     try std.testing.expectEqual(@as(usize, 3), tree.cached_blocks);
-    try std.testing.expectEqual(start_free - 3, pager.freeBlocksRemaining(5));
+    try std.testing.expectEqual(start_free - 3, pager.freeBlocksRemaining(1));
 
     // Match partial prefix of prompt_b (32 tokens = 2 blocks) -> bind to seq 1
-    const mr = try tree.bindPrefixToSeq(pager.kvPager(), 1, &prompt_b);
+    const mr = try tree.bindPrefixToSeq(&pager, 1, &prompt_b);
     try std.testing.expectEqual(@as(usize, 32), mr.matched_tokens);
     try std.testing.expectEqual(@as(usize, 2), mr.matched_blocks);
 
     // Pinned blocks (0, 1) cannot be evicted while seq 1 holds ref_count=2; leaf block 2 CAN evict!
-    const freed1 = tree.evictLru(pager.kvPager(), 3);
+    const freed1 = tree.evictLru(&pager, 3);
     try std.testing.expectEqual(@as(usize, 1), freed1);
     try std.testing.expectEqual(@as(usize, 2), tree.cached_blocks);
 
     // Release seq 1, then clearAll() returns all physical blocks cleanly with zero leaks!
     pager.freeSequence(1);
-    const freed2 = tree.clearAll(pager.kvPager());
+    const freed2 = tree.clearAll(&pager);
     try std.testing.expectEqual(@as(usize, 2), freed2);
-    try std.testing.expectEqual(start_free, pager.freeBlocksRemaining(5));
+    try std.testing.expectEqual(start_free, pager.freeBlocksRemaining(1));
 }
 
 test "RadixTree evictLruWithSnaps collects released snapshot slots and detachSnapshotSlot clears without evicting KV" {
     const allocator = std.testing.allocator;
-    var pager = try PagerMod.KvConvPager.init(allocator, null, null, .int8_per32, 2, 64, 512);
+    const specs = [_]KvPagerMod.KvLayerSpec{ .{ .window = 128 }, .{ .window = 0 } };
+    var pager = try KvPagerMod.KvPager.init(allocator, null, null, .int8_per32, &specs, 2, 64, 512, 2, 256);
     defer pager.deinit();
 
-    var tree = RadixTree.init(allocator);
+    var tree = RadixTree.initWithLayers(allocator, &.{1});
     defer tree.deinit();
 
     var prompt: [32]u32 = undefined;
     for (0..32) |i| prompt[i] = @intCast(1000 + i);
-    try pager.ensureRangeAllVisits(0, 0, 32);
-    _ = try tree.insertFromSeq(pager.kvPager(), 0, &prompt, 3);
+    try pager.ensureRangeAllLayers(0, 0, 32);
+    _ = try tree.insertFromSeq(&pager, 0, &prompt, 3);
     pager.freeSequence(0);
 
     // Detach slot 3 keeps KV blocks pinned (2 blocks remain)
@@ -401,16 +387,16 @@ test "RadixTree evictLruWithSnaps collects released snapshot slots and detachSna
     try std.testing.expectEqual(@as(?u32, null), tree.matchPrefix(&prompt).snapshot_slot);
 
     // Re-pin slot 5 on leaf node and test evictLruWithSnaps collection
-    _ = try tree.insertFromSeq(pager.kvPager(), 0, &.{}, null); // no-op safety check
+    _ = try tree.insertFromSeq(&pager, 0, &.{}, null); // no-op safety check
     const leaf_id = tree.matchPrefix(&prompt).last_node_id.?;
     tree.nodes.items[leaf_id].pinned_snapshot_slot = 5;
 
     var released = std.ArrayList(u32).empty;
     defer released.deinit(allocator);
-    const ev = tree.evictLruWithSnaps(pager.kvPager(), 1, &released, allocator);
+    const ev = tree.evictLruWithSnaps(&pager, 1, &released, allocator);
     try std.testing.expectEqual(@as(usize, 1), ev);
     try std.testing.expectEqualSlices(u32, &.{5}, released.items);
-    _ = tree.clearAll(pager.kvPager());
+    _ = tree.clearAll(&pager);
 }
 
 test "RadixTree initWithLayers tracks Qwen4 10-layer KvPager" {

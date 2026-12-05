@@ -1,9 +1,9 @@
 const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
-const hal = @import("../hal/hal.zig");
-const hi2 = @import("../loader/hi2_repack.zig");
-const cfg = @import("inkling2_config.zig").Inkling2Config;
+const hal = @import("../../hal/hal.zig");
+const hi2 = @import("../../loader/hi2_repack.zig");
+const cfg = @import("config.zig").Inkling2Config;
 
 comptime {
     if (@sizeOf(abi.Hix2RmsNormArgs) != 56) @compileError("Hix2RmsNormArgs size mismatch");
@@ -24,10 +24,7 @@ comptime {
 // ---------------------------------------------------------------------------
 
 pub fn splitmix64(seed: u64, idx: u64) u64 {
-    var z: u64 = seed +% (idx +% 1) *% 0x9e37_79b9_7f4a_7c15;
-    z = (z ^ (z >> 30)) *% 0xbf58_476d_1ce4_e5b9;
-    z = (z ^ (z >> 27)) *% 0x94d0_49bb_1331_11eb;
-    return z ^ (z >> 31);
+    return util.common.splitmix64(seed +% idx *% util.common.SPLITMIX_GAMMA);
 }
 
 pub fn detF32(seed: u64, idx: usize, step: f32) f32 {
@@ -41,15 +38,8 @@ pub fn detF16Bits(seed: u64, idx: usize, step: f32) u16 {
 }
 
 pub const f16BitsToF64 = util.common.f16BitsToF64;
-
-pub fn roundF16(v: f64) f64 {
-    const h: f16 = @floatCast(v);
-    return @floatCast(h);
-}
-
-pub fn f64ToF16Bits(v: f64) u16 {
-    return @bitCast(@as(f16, @floatCast(v)));
-}
+pub const roundF16 = util.common.roundF16;
+pub const f64ToF16Bits = util.common.f64ToF16Bits;
 
 // ---------------------------------------------------------------------------
 // Pure FP64 Reference Oracles (Normative Inkling-2-Mini Numerics)
@@ -1165,45 +1155,9 @@ fn uploadBytes(device: hal.DeviceHAL, kind: hal.MemKind, bytes: []const u8) !hal
     return buf;
 }
 
-pub const ErrorStats = struct {
-    max_abs: f64,
-    rel_l2: f64,
-    ref_max_abs: f64,
-};
-
-pub fn compareF32(got: []const f32, ref: []const f32) ErrorStats {
-    var max_err: f64 = 0.0;
-    var diff_sq: f64 = 0.0;
-    var ref_sq: f64 = 0.0;
-    var ref_max: f64 = 0.0;
-    for (0..got.len) |i| {
-        const g: f64 = @floatCast(got[i]);
-        const r: f64 = @floatCast(ref[i]);
-        const d = @abs(g - r);
-        if (d > max_err) max_err = d;
-        if (@abs(r) > ref_max) ref_max = @abs(r);
-        diff_sq += d * d;
-        ref_sq += r * r;
-    }
-    return .{ .max_abs = max_err, .rel_l2 = if (ref_sq > 0.0) @sqrt(diff_sq / ref_sq) else 0.0, .ref_max_abs = ref_max };
-}
-
-pub fn compareF16(got: []const u16, ref: []const u16) ErrorStats {
-    var max_err: f64 = 0.0;
-    var diff_sq: f64 = 0.0;
-    var ref_sq: f64 = 0.0;
-    var ref_max: f64 = 0.0;
-    for (0..got.len) |i| {
-        const g = f16BitsToF64(got[i]);
-        const r = f16BitsToF64(ref[i]);
-        const d = @abs(g - r);
-        if (d > max_err) max_err = d;
-        if (@abs(r) > ref_max) ref_max = @abs(r);
-        diff_sq += d * d;
-        ref_sq += r * r;
-    }
-    return .{ .max_abs = max_err, .rel_l2 = if (ref_sq > 0.0) @sqrt(diff_sq / ref_sq) else 0.0, .ref_max_abs = ref_max };
-}
+pub const ErrorStats = util.common.ErrorStats;
+pub const compareF32 = util.common.compareF32;
+pub const compareF16 = util.common.compareF16;
 
 fn runHi2GpuSingle(
     allocator: std.mem.Allocator,

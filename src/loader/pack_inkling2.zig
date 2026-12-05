@@ -5,6 +5,8 @@ const st = @import("safetensors.zig");
 const hi2 = @import("hi2_repack.zig");
 const model_config = @import("model_config.zig");
 const hix2pack = @import("hix2pack.zig");
+const st_dir = @import("safetensors_dir.zig");
+const hi2_blob = @import("hi2_blob.zig");
 
 const writeAllFd = util.common.writeAllFd;
 
@@ -192,7 +194,7 @@ pub fn packInkling2Checkpoint(
     if (gen_json_bytes) |gb| mc.applyGenerationConfigJson(allocator, gb);
     try mc.validateKernelSupport();
 
-    var dir = try hix2pack.SafetensorsDir.open(allocator, model_dir);
+    var dir = try st_dir.SafetensorsDir.open(allocator, model_dir);
     defer dir.deinit();
 
     const H: usize = @intCast(mc.hidden_size);
@@ -299,10 +301,10 @@ pub fn packInkling2Checkpoint(
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.router_bias", .{l}), .f32, &.{n_exp});
 
         const gu_pref = try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.experts.gate_up", .{l});
-        const w1_b = try hix2pack.measureStackedHi2BlobBytes(&dir, gu_pref, mc.n_routed_experts, 2, 0, mc.hidden_size);
-        const w3_b = try hix2pack.measureStackedHi2BlobBytes(&dir, gu_pref, mc.n_routed_experts, 2, 1, mc.hidden_size);
+        const w1_b = try hi2_blob.measureStackedHi2BlobBytes(&dir, gu_pref, mc.n_routed_experts, 2, 0, mc.hidden_size);
+        const w3_b = try hi2_blob.measureStackedHi2BlobBytes(&dir, gu_pref, mc.n_routed_experts, 2, 1, mc.hidden_size);
         const dn_pref = try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.experts.down", .{l});
-        const w2_b = try hix2pack.measureStackedHi2BlobBytes(&dir, dn_pref, mc.n_routed_experts, 1, 0, mc.intermediate_size);
+        const w2_b = try hi2_blob.measureStackedHi2BlobBytes(&dir, dn_pref, mc.n_routed_experts, 1, 0, mc.intermediate_size);
 
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.w1.hi2blob", .{l}), .u8, &.{@intCast(w1_b)});
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.w3.hi2blob", .{l}), .u8, &.{@intCast(w3_b)});
@@ -412,15 +414,15 @@ pub fn packInkling2Checkpoint(
     defer sw.deinit();
 
     const writeConv = struct {
-        fn go(al: std.mem.Allocator, writer: *hix2pack.PackStreamWriter, sd: *hix2pack.SafetensorsDir, src_k: []const u8, dst_k: []const u8, dt: st.DType) !void {
-            const b = try hix2pack.tensorBytesConverted(al, try hix2pack.getTensorReq(sd, src_k), dt);
+        fn go(al: std.mem.Allocator, writer: *hix2pack.PackStreamWriter, sd: *st_dir.SafetensorsDir, src_k: []const u8, dst_k: []const u8, dt: st.DType) !void {
+            const b = try st_dir.tensorBytesConverted(al, try st_dir.getTensorReq(sd, src_k), dt);
             defer al.free(b);
             try writer.writeNextEntry(dst_k, b);
         }
     }.go;
 
     const writeStacked = struct {
-        fn go(al: std.mem.Allocator, writer: *hix2pack.PackStreamWriter, sd: *hix2pack.SafetensorsDir, src_keys: []const []const u8, dst_k: []const u8, dt: st.DType) !void {
+        fn go(al: std.mem.Allocator, writer: *hix2pack.PackStreamWriter, sd: *st_dir.SafetensorsDir, src_keys: []const []const u8, dst_k: []const u8, dt: st.DType) !void {
             var chunks = try al.alloc([]align(64) u8, src_keys.len);
             var inited: usize = 0;
             defer {
@@ -429,7 +431,7 @@ pub fn packInkling2Checkpoint(
             }
             var tot: usize = 0;
             for (src_keys, 0..) |sk, i| {
-                chunks[i] = try hix2pack.tensorBytesConverted(al, try hix2pack.getTensorReq(sd, sk), dt);
+                chunks[i] = try st_dir.tensorBytesConverted(al, try st_dir.getTensorReq(sd, sk), dt);
                 inited = i + 1;
                 tot += chunks[i].len;
             }
@@ -543,7 +545,7 @@ pub fn packInkling2Checkpoint(
 
         // Transpose relative_position_bias.proj [d_rel=16, rel_extent=1024] -> [1024, 16] F16
         {
-            const rp_raw = try hix2pack.tensorBytesConverted(allocator, try hix2pack.getTensorReq(&dir, try std.fmt.bufPrint(&sbuf0, "model.language_model.layers.{d}.self_attn.relative_position_bias.proj", .{l})), .f16);
+            const rp_raw = try st_dir.tensorBytesConverted(allocator, try st_dir.getTensorReq(&dir, try std.fmt.bufPrint(&sbuf0, "model.language_model.layers.{d}.self_attn.relative_position_bias.proj", .{l})), .f16);
             defer allocator.free(rp_raw);
             const rp_t = try allocator.alloc(u16, rel_extent * d_rel);
             defer allocator.free(rp_t);
@@ -570,18 +572,18 @@ pub fn packInkling2Checkpoint(
 
         const gu_pref = try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.experts.gate_up", .{l});
         {
-            const b1 = try hix2pack.buildStackedHi2Blob(allocator, &dir, gu_pref, mc.n_routed_experts, 2, 0, mc.hidden_size, 0);
+            const b1 = try hi2_blob.buildStackedHi2Blob(allocator, &dir, gu_pref, mc.n_routed_experts, 2, 0, mc.hidden_size, 0);
             defer allocator.free(b1);
             try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L{d}.w1.hi2blob", .{l}), b1);
         }
         {
-            const b3 = try hix2pack.buildStackedHi2Blob(allocator, &dir, gu_pref, mc.n_routed_experts, 2, 1, mc.hidden_size, @intCast(mc.intermediate_size));
+            const b3 = try hi2_blob.buildStackedHi2Blob(allocator, &dir, gu_pref, mc.n_routed_experts, 2, 1, mc.hidden_size, @intCast(mc.intermediate_size));
             defer allocator.free(b3);
             try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L{d}.w3.hi2blob", .{l}), b3);
         }
         const dn_pref = try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.experts.down", .{l});
         {
-            const b2 = try hix2pack.buildStackedHi2Blob(allocator, &dir, dn_pref, mc.n_routed_experts, 1, 0, mc.intermediate_size, 0);
+            const b2 = try hi2_blob.buildStackedHi2Blob(allocator, &dir, dn_pref, mc.n_routed_experts, 1, 0, mc.intermediate_size, 0);
             defer allocator.free(b2);
             try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L{d}.w2.hi2blob", .{l}), b2);
         }
@@ -591,7 +593,7 @@ pub fn packInkling2Checkpoint(
 
     if (has_vis) {
         {
-            const pw_raw = try hix2pack.tensorBytesConverted(allocator, try hix2pack.getTensorReq(&dir, "model.visual.backbone.embeddings.patch_embedding.weight"), .f16);
+            const pw_raw = try st_dir.tensorBytesConverted(allocator, try st_dir.getTensorReq(&dir, "model.visual.backbone.embeddings.patch_embedding.weight"), .f16);
             defer allocator.free(pw_raw);
             const pw_src = std.mem.bytesAsSlice(u16, pw_raw);
             const pw_pad = try allocator.alloc(u16, vd * vis_patch_cols);
@@ -604,9 +606,9 @@ pub fn packInkling2Checkpoint(
         }
         try writeConv(allocator, &sw, &dir, "model.visual.backbone.embeddings.position_embedding", "vis.pos_emb", .f32);
         {
-            const ce_raw = try hix2pack.tensorBytesConverted(allocator, try hix2pack.getTensorReq(&dir, "model.visual.backbone.embeddings.class_embedding"), .f32);
+            const ce_raw = try st_dir.tensorBytesConverted(allocator, try st_dir.getTensorReq(&dir, "model.visual.backbone.embeddings.class_embedding"), .f32);
             defer allocator.free(ce_raw);
-            const cp_raw = try hix2pack.tensorBytesConverted(allocator, try hix2pack.getTensorReq(&dir, "model.visual.backbone.embeddings.cls_position_embedding"), .f32);
+            const cp_raw = try st_dir.tensorBytesConverted(allocator, try st_dir.getTensorReq(&dir, "model.visual.backbone.embeddings.cls_position_embedding"), .f32);
             defer allocator.free(cp_raw);
             const ce = std.mem.bytesAsSlice(f32, ce_raw);
             const cp = std.mem.bytesAsSlice(f32, cp_raw);
@@ -673,7 +675,7 @@ pub fn packInkling2Checkpoint(
         try writeConv(allocator, &sw, &dir, "mask_embed", "mtp.mask_embed", .f16);
         try writeConv(allocator, &sw, &dir, "norm.weight", "mtp.norm_w", .f16);
         {
-            const w1_u16 = try hix2pack.loadTensorAsF16U16(allocator, &dir, "markov_head.markov_w1.weight");
+            const w1_u16 = try st_dir.loadTensorAsF16U16(allocator, &dir, "markov_head.markov_w1.weight");
             defer allocator.free(w1_u16);
             try sw.writeNextEntry("mtp.w1", std.mem.sliceAsBytes(w1_u16));
             const w1_res = (try dir.getTensor("markov_head.markov_w1.weight")).?;
@@ -691,7 +693,7 @@ pub fn packInkling2Checkpoint(
 
         // Split markov_head.rnn_proj.weight [3R, 2R+2H] -> rnn_wt [2R, 3R], rnn_wh [3R, H], rnn_wf [3R, H]
         {
-            const rp_raw = try hix2pack.tensorBytesConverted(allocator, try hix2pack.getTensorReq(&dir, "markov_head.rnn_proj.weight"), .f16);
+            const rp_raw = try st_dir.tensorBytesConverted(allocator, try st_dir.getTensorReq(&dir, "markov_head.rnn_proj.weight"), .f16);
             defer allocator.free(rp_raw);
             const rp = std.mem.bytesAsSlice(u16, rp_raw);
             const cols_tot = 2 * mr + 2 * mtp_h;
@@ -746,9 +748,9 @@ pub fn packInkling2Checkpoint(
 
             // Interleaved gate_up [2*mi, H]: row 2*r = gate[r], row 2*r+1 = up[r]
             {
-                const g_raw = try hix2pack.tensorBytesConverted(allocator, try hix2pack.getTensorReq(&dir, try std.fmt.bufPrint(&sbuf0, "layers.{d}.mlp.gate_proj.weight", .{dl})), .f16);
+                const g_raw = try st_dir.tensorBytesConverted(allocator, try st_dir.getTensorReq(&dir, try std.fmt.bufPrint(&sbuf0, "layers.{d}.mlp.gate_proj.weight", .{dl})), .f16);
                 defer allocator.free(g_raw);
-                const u_raw = try hix2pack.tensorBytesConverted(allocator, try hix2pack.getTensorReq(&dir, try std.fmt.bufPrint(&sbuf1, "layers.{d}.mlp.up_proj.weight", .{dl})), .f16);
+                const u_raw = try st_dir.tensorBytesConverted(allocator, try st_dir.getTensorReq(&dir, try std.fmt.bufPrint(&sbuf1, "layers.{d}.mlp.up_proj.weight", .{dl})), .f16);
                 defer allocator.free(u_raw);
                 const g16 = std.mem.bytesAsSlice(u16, g_raw);
                 const u16s = std.mem.bytesAsSlice(u16, u_raw);
@@ -782,7 +784,7 @@ pub fn packInkling2Checkpoint(
 /// Packs tensors discovered in a multi-shard `SafetensorsDir` into `.hix2pack` using canonical key names.
 pub fn packFromSafetensorsDir(
     allocator: std.mem.Allocator,
-    dir: *hix2pack.SafetensorsDir,
+    dir: *st_dir.SafetensorsDir,
     out_pack_path: []const u8,
     meta: hix2pack.ModelMeta,
 ) !hix2pack.Hix2PackHeader {
@@ -820,7 +822,7 @@ pub fn packFromSafetensorsDir(
         const canon = try canonicalizeInklingKey(orig_key, &canon_buf);
         names_alloc[i] = try allocator.dupe(u8, canon);
         if (res.meta.dtype == .bf16) {
-            const f16_sl = try hix2pack.bf16BytesToF16(allocator, res.bytes);
+            const f16_sl = try util.common.bf16BytesToF16(allocator, res.bytes);
             const raw_b: []u8 = @ptrCast(f16_sl);
             conv_allocs[i] = raw_b;
             items[i] = .{
@@ -994,21 +996,21 @@ pub fn runLoaderSelfTest(
         try writeAllFd(fd, idx_json);
     }
 
-    var st_dir = try hix2pack.SafetensorsDir.open(allocator, tmp_dir);
-    defer st_dir.deinit();
+    var sdir = try st_dir.SafetensorsDir.open(allocator, tmp_dir);
+    defer sdir.deinit();
 
-    var rep = try hix2pack.repackHi2ExpertFromSafetensors(allocator, &st_dir, "model.llm.layers.0.mlp.experts.gate_up", k_pad);
+    var rep = try hi2_blob.repackHi2ExpertFromSafetensors(allocator, &sdir, "model.llm.layers.0.mlp.experts.gate_up", k_pad);
     defer rep.deinit();
     if (rep.c3 != 4 or rep.c4 != 2 or rep.c2 != 2) return error.VerificationFailed;
 
     const meta = hix2pack.ModelMeta{ .hidden_size = 32, .num_layers = 1, .vocab_size = 4, .n_experts = 1, .intermediate_size = 8 };
-    const hdr = try packFromSafetensorsDir(allocator, &st_dir, pack_path, meta);
+    const hdr = try packFromSafetensorsDir(allocator, &sdir, pack_path, meta);
 
     var pf = try hix2pack.Hix2PackFile.open(allocator, pack_path, true);
     defer pf.deinit();
 
     const emb_e = pf.getEntry("embed_tokens.weight") orelse return error.MissingEntry;
-    const ref_emb = try hix2pack.bf16BytesToF16(allocator, (try st_dir.getTensor("model.llm.embed.weight")).?.bytes);
+    const ref_emb = try util.common.bf16BytesToF16(allocator, (try sdir.getTensor("model.llm.embed.weight")).?.bytes);
     defer allocator.free(ref_emb);
     if (!std.mem.eql(u8, pf.entryBytes(emb_e), std.mem.sliceAsBytes(ref_emb))) {
         return error.VerificationFailed;
@@ -1019,11 +1021,11 @@ pub fn runLoaderSelfTest(
 
     try out.print(
         "[PASS] hix2pack_roundtrip: shards={d} entries={d} payload={d}B io_uring={} repack=(i3={d},i4={d},i2={d}) sha256_ok=true\n",
-        .{ st_dir.shardCount(), hdr.num_entries, hdr.payload_bytes, pf.used_io_uring, rep.c3, rep.c4, rep.c2 },
+        .{ sdir.shardCount(), hdr.num_entries, hdr.payload_bytes, pf.used_io_uring, rep.c3, rep.c4, rep.c2 },
     );
 
     if (model_dir_opt) |mdir| {
-        var real_dir = try hix2pack.SafetensorsDir.open(allocator, mdir);
+        var real_dir = try st_dir.SafetensorsDir.open(allocator, mdir);
         defer real_dir.deinit();
         var hi2_codes_n: usize = 0;
         var sample_hi2: []const u8 = "<none>";
@@ -1065,7 +1067,7 @@ test "inkling2 canonical key map and bf16 conversion" {
     const one_bf16: u16 = 0x3F80;
     var raw: [2]u8 = undefined;
     std.mem.writeInt(u16, &raw, one_bf16, .little);
-    const f16s = try hix2pack.bf16BytesToF16(allocator, &raw);
+    const f16s = try util.common.bf16BytesToF16(allocator, &raw);
     defer allocator.free(f16s);
     try std.testing.expectEqual(@as(u16, 0x3C00), f16s[0]);
 }

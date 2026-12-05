@@ -1,5 +1,6 @@
 const std = @import("std");
 const linux = std.os.linux;
+const util = @import("util");
 
 pub const PleStorageMode = enum {
     auto,
@@ -59,17 +60,10 @@ pub fn resolvePleStorageMode(requested: PleStorageMode, total_ple_bytes: u64) Pl
     }
 }
 
-pub const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
-pub const SPLITMIX_M1: u64 = 0xBF58_476D_1CE4_E5B9;
-pub const SPLITMIX_M2: u64 = 0x94D0_49BB_1331_11EB;
+pub const SPLITMIX_GAMMA: u64 = util.common.SPLITMIX_GAMMA;
 pub const PLE_LAYER_PRIME: u64 = 10007;
 
-pub fn splitmix64(v_in: u64) u64 {
-    var v = v_in +% SPLITMIX_GAMMA;
-    v = (v ^ (v >> 30)) *% SPLITMIX_M1;
-    v = (v ^ (v >> 27)) *% SPLITMIX_M2;
-    return v ^ (v >> 31);
-}
+pub const splitmix64 = util.common.splitmix64;
 
 pub fn isPrimeU64(n: u64) bool {
     if (n < 2) return false;
@@ -271,18 +265,7 @@ pub const ShardDiskDesc = struct {
     scale_file_off: u64,
 };
 
-fn preadExact(fd: linux.fd_t, dst: []u8, offset: u64) !void {
-    var off: usize = 0;
-    while (off < dst.len) {
-        const rc = linux.pread(fd, dst[off..].ptr, dst.len - off, @intCast(offset + off));
-        const err = linux.errno(rc);
-        if (err == .INTR) continue;
-        if (err != .SUCCESS) return error.ReadFailed;
-        const n: usize = rc;
-        if (n == 0) return error.UnexpectedEof;
-        off += n;
-    }
-}
+const preadExact = util.common.preadExactFd;
 
 pub const DiskPleReader = struct {
     /// 2 SQEs per row (int8 row + f16 scale) fill the 256-entry ring exactly.

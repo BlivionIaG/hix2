@@ -1,9 +1,9 @@
 const std = @import("std");
 const abi = @import("abi");
-const hal = @import("../hal/hal.zig");
-const cfg = @import("../model/inkling2_config.zig").Inkling2Config;
-const ArenaMod = @import("arena.zig");
-pub const kv_pager = @import("kv_pager.zig");
+const hal = @import("../../hal/hal.zig");
+const cfg = @import("config.zig").Inkling2Config;
+const ArenaMod = @import("../../mem/arena.zig");
+pub const kv_pager = @import("../../mem/kv_pager.zig");
 
 pub const NUM_VISITS: usize = abi.HIX2_NUM_VISITS;
 pub const BLOCK_SIZE: usize = kv_pager.BLOCK_SIZE;
@@ -86,6 +86,16 @@ pub const INKLING2_LAYER_SPECS: [NUM_VISITS]KvLayerSpec = blk: {
     }
     break :blk specs;
 };
+
+pub const FULL_VISIT_INDICES = [_]usize{ 5, 11, 17, 23, 29, 35, 41, 47 };
+
+comptime {
+    for (FULL_VISIT_INDICES) |fv| {
+        if (VISIT_TABLE[fv].is_sliding) {
+            @compileError("FULL_VISIT_INDICES must reference non-sliding visits");
+        }
+    }
+}
 
 pub const KvConvPager = struct {
     allocator: std.mem.Allocator,

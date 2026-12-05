@@ -6,7 +6,6 @@ const hal = @import("../hal/hal.zig");
 const vcn = @import("../hal/vcn.zig");
 const ArenaMod = @import("../mem/arena.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
-const layer0 = @import("inkling2_layer0.zig");
 const mm = @import("../server/multimodal_decode.zig");
 
 comptime {
@@ -210,7 +209,7 @@ pub const VisionModel = struct {
         for (0..d) |r| {
             for (0..abi.HIX2_VIT_PATCH_K) |k| {
                 const v = @sin(@as(f64, @floatFromInt(r * 13 + k * 7)) * 0.017) * 0.03;
-                patch_w_host[r * abi.HIX2_VIT_PATCH_K_PAD + k] = layer0.f64ToF16Bits(v);
+                patch_w_host[r * abi.HIX2_VIT_PATCH_K_PAD + k] = util.common.f64ToF16Bits(v);
             }
         }
         const pos_emb_host = try allocator.alloc(f32, g * g * d);
@@ -231,11 +230,11 @@ pub const VisionModel = struct {
 
         const proj_in_w_host = try allocator.alloc(u16, pr * (4 * d));
         errdefer allocator.free(proj_in_w_host);
-        for (proj_in_w_host, 0..) |*dst, i| dst.* = layer0.f64ToF16Bits(@sin(@as(f64, @floatFromInt(i % 4099)) * 0.013) * 0.025);
+        for (proj_in_w_host, 0..) |*dst, i| dst.* = util.common.f64ToF16Bits(@sin(@as(f64, @floatFromInt(i % 4099)) * 0.013) * 0.025);
 
         const proj_out_w_host = try allocator.alloc(u16, od * pr);
         errdefer allocator.free(proj_out_w_host);
-        for (proj_out_w_host, 0..) |*dst, i| dst.* = layer0.f64ToF16Bits(@cos(@as(f64, @floatFromInt(i % 4099)) * 0.017) * 0.025);
+        for (proj_out_w_host, 0..) |*dst, i| dst.* = util.common.f64ToF16Bits(@cos(@as(f64, @floatFromInt(i % 4099)) * 0.017) * 0.025);
 
         var inv_freq_host: [16]f32 = undefined;
         for (0..16) |q| {
@@ -287,10 +286,10 @@ pub const VisionModel = struct {
             }
             for (lh.qkv_b, 0..) |*dst, i| dst.* = @floatCast(@sin(@as(f64, @floatFromInt(i)) * 0.02 + mix) * 0.01);
             for (lh.fc_b, 0..) |*dst, i| dst.* = @floatCast(@cos(@as(f64, @floatFromInt(i)) * 0.02 + mix) * 0.01);
-            for (lh.qkv_w, 0..) |*dst, i| dst.* = layer0.f64ToF16Bits(@sin(@as(f64, @floatFromInt(i % 2049)) * 0.019 + mix) * 0.03);
-            for (lh.o_w, 0..) |*dst, i| dst.* = layer0.f64ToF16Bits(@cos(@as(f64, @floatFromInt(i % 2049)) * 0.023 + mix) * 0.03);
-            for (lh.fc_w, 0..) |*dst, i| dst.* = layer0.f64ToF16Bits(@sin(@as(f64, @floatFromInt(i % 3071)) * 0.017 + mix) * 0.025);
-            for (lh.proj_w, 0..) |*dst, i| dst.* = layer0.f64ToF16Bits(@cos(@as(f64, @floatFromInt(i % 3071)) * 0.021 + mix) * 0.025);
+            for (lh.qkv_w, 0..) |*dst, i| dst.* = util.common.f64ToF16Bits(@sin(@as(f64, @floatFromInt(i % 2049)) * 0.019 + mix) * 0.03);
+            for (lh.o_w, 0..) |*dst, i| dst.* = util.common.f64ToF16Bits(@cos(@as(f64, @floatFromInt(i % 2049)) * 0.023 + mix) * 0.03);
+            for (lh.fc_w, 0..) |*dst, i| dst.* = util.common.f64ToF16Bits(@sin(@as(f64, @floatFromInt(i % 3071)) * 0.017 + mix) * 0.025);
+            for (lh.proj_w, 0..) |*dst, i| dst.* = util.common.f64ToF16Bits(@cos(@as(f64, @floatFromInt(i % 3071)) * 0.021 + mix) * 0.025);
 
             layers_host[l] = lh;
             layers_dev[l] = .{
@@ -1109,7 +1108,7 @@ pub fn evalVisionCpuF64(
     defer allocator.free(final_f64);
     evalGemmF64(z, vm.proj_out_w_host, null, c_cells, od, pr, final_f64);
     for (0..(c_cells * od)) |i| {
-        out_f16[i] = layer0.f64ToF16Bits(final_f64[i]);
+        out_f16[i] = util.common.f64ToF16Bits(final_f64[i]);
     }
 }
 
@@ -1371,7 +1370,7 @@ pub fn runVisionSuite(
             defer allocator.free(ref);
             try evalVisionCpuF64(allocator, &vm, cells_f16, &plan, ref);
 
-            const st = layer0.compareF16(got, ref);
+            const st = util.common.compareF16(got, ref);
             const ok = st.rel_l2 <= 5.0e-3;
             try out.print("[{s}] vision_cpu_parity ({s}, 2-img 2-layer q1->q0): rel_l2={e:.3} max_abs={e:.3}\n", .{
                 if (ok) "PASS" else "FAIL", mode_case.name, st.rel_l2, st.max_abs,

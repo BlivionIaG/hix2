@@ -120,56 +120,10 @@ fn fillSmallF16(buf: []u16, seed: u32, bias: f64, scale: f64) void {
     }
 }
 
-const ErrStats = struct {
-    rel_l2: f64,
-    max_abs: f64,
-
-    fn exceedsRel(self: ErrStats, max_rel: f64) bool {
-        return !(self.rel_l2 <= max_rel) or !std.math.isFinite(self.max_abs);
-    }
-
-    fn exceedsAbs(self: ErrStats, max_abs_tol: f64) bool {
-        return !(self.max_abs <= max_abs_tol) or !std.math.isFinite(self.rel_l2);
-    }
-};
-
-fn compareF16VsF64(got: []const u16, ref: []const f64) ErrStats {
-    var diff2: f64 = 0.0;
-    var ref2: f64 = 0.0;
-    var ma: f64 = 0.0;
-    for (got, ref) |g_u, r| {
-        const g: f64 = util.common.f16BitsToF64(g_u);
-        const d = @abs(g - r);
-        diff2 += d * d;
-        ref2 += r * r;
-        ma = @max(ma, d);
-    }
-    return .{
-        .rel_l2 = if (ref2 > 0.0) @sqrt(diff2 / ref2) else @sqrt(diff2),
-        .max_abs = ma,
-    };
-}
-
-fn compareF32VsF64(got: []const f32, ref: []const f64) ErrStats {
-    var diff2: f64 = 0.0;
-    var ref2: f64 = 0.0;
-    var ma: f64 = 0.0;
-    for (got, ref) |g_f, r| {
-        const g: f64 = @floatCast(g_f);
-        const d = @abs(g - r);
-        diff2 += d * d;
-        ref2 += r * r;
-        ma = @max(ma, d);
-    }
-    return .{
-        .rel_l2 = if (ref2 > 0.0) @sqrt(diff2 / ref2) else @sqrt(diff2),
-        .max_abs = ma,
-    };
-}
-
-fn roundF16F64(x: f64) f64 {
-    return @floatCast(@as(f16, @floatCast(x)));
-}
+const ErrStats = util.common.ErrorStats;
+const compareF16VsF64 = util.common.compareF16VsF64;
+const compareF32VsF64 = util.common.compareF32VsF64;
+const roundF16F64 = util.common.roundF16;
 
 fn gemmaRmsNormF64(x: []const f64, w_f16: []const u16, out: []f64, eps: f64) void {
     var sq: f64 = 0.0;
@@ -1152,7 +1106,9 @@ fn testQsaSuite(
         const bt_d = try arena.allocUpload(device, std.mem.sliceAsBytes(blk_tbl), 128);
         const sc_d = try arena.alloc(M_q * (N_vis_max + 1) * 4, 128);
         const sb_d = try arena.alloc(M_q * MaxSel * 4, 128);
+        const sb_d2 = try arena.alloc(M_q * MaxSel * 4, 128);
         const nsel_d = try arena.alloc(M_q * 4, 128);
+        const nsel_d2 = try arena.alloc(M_q * 4, 128);
         const out_d = try arena.alloc(M_q * H_q * D * 2, 128);
 
         const idx_scale: f32 = @floatCast(1.0 / @sqrt(128.0));
@@ -1171,7 +1127,11 @@ fn testQsaSuite(
             .max_sel_blocks = MaxSel,
             .idx_scale = idx_scale,
         };
+        var tk_args2 = tk_args;
+        tk_args2.sel_blocks_va = sb_d2.va;
+        tk_args2.sel_counts_va = nsel_d2.va;
         try device.submitKernel(q, k.qsa_idx_topk, .{ M_q, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null);
+        try device.submitKernel(q, k.qsa_idx_topk, .{ M_q, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args2), null);
 
         const sa_args = abi.Hix2Qwen4QsaAttnArgs{
             .q_va = qv_d.va,
@@ -1196,6 +1156,42 @@ fn testQsaSuite(
         };
         try device.submitKernel(q, k.qsa_attn, .{ M_q, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sa_args), sig);
         try device.waitSignal(q, sig, 10_000_000_000);
+
+        const got_sb1 = try allocator.alloc(u32, M_q * MaxSel);
+        defer allocator.free(got_sb1);
+        const got_sb2 = try allocator.alloc(u32, M_q * MaxSel);
+        defer allocator.free(got_sb2);
+        const got_nsel = try allocator.alloc(u32, M_q);
+        defer allocator.free(got_nsel);
+        const got_nsel2 = try allocator.alloc(u32, M_q);
+        defer allocator.free(got_nsel2);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_sb1), sb_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_sb2), sb_d2);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_nsel), nsel_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_nsel2), nsel_d2);
+        for (0..M_q) |t| {
+            const n_vis = @min((PosStart + t + 1) / R_comp, N_vis_max);
+            if (got_nsel[t] != MaxSel or got_nsel2[t] != MaxSel) {
+                try out.print("[FAIL] qwen4_qsa_topk_det: tok={d} count1={d} count2={d} expected={d}\n", .{ t, got_nsel[t], got_nsel2[t], MaxSel });
+                return error.VerificationFailed;
+            }
+            const row1 = got_sb1[t * MaxSel ..][0..MaxSel];
+            const row2 = got_sb2[t * MaxSel ..][0..MaxSel];
+            if (!std.mem.eql(u32, row1, row2)) {
+                try out.print("[FAIL] qwen4_qsa_topk_det: non-deterministic sel_blocks at tok={d}\n", .{t});
+                return error.VerificationFailed;
+            }
+            var seen = try allocator.alloc(bool, N_vis_max);
+            defer allocator.free(seen);
+            @memset(seen, false);
+            for (row1) |blk| {
+                if (blk >= n_vis or seen[blk]) {
+                    try out.print("[FAIL] qwen4_qsa_topk_det: invalid/duplicate blk={d} at tok={d}\n", .{ blk, t });
+                    return error.VerificationFailed;
+                }
+                seen[blk] = true;
+            }
+        }
 
         const got_sp = try allocator.alloc(u16, M_q * H_q * D);
         defer allocator.free(got_sp);

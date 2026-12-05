@@ -217,35 +217,8 @@ fn fillRandF16(buf: []u16, seed: u32) void {
     }
 }
 
-fn relL2F16(got: []const u16, ref: []const u16) struct { rel_l2: f64, max_abs: f64 } {
-    var dsq: f64 = 0.0;
-    var rsq: f64 = 0.0;
-    var mabs: f64 = 0.0;
-    for (got, ref) |gb, rb| {
-        const g = util.common.f16BitsToF64(gb);
-        const r = util.common.f16BitsToF64(rb);
-        const d = @abs(g - r);
-        if (d > mabs) mabs = d;
-        dsq += d * d;
-        rsq += r * r;
-    }
-    return .{ .rel_l2 = @sqrt(dsq / @max(rsq, 1e-12)), .max_abs = mabs };
-}
-
-fn relL2F32(got: []const f32, ref: []const f32) struct { rel_l2: f64, max_abs: f64 } {
-    var dsq: f64 = 0.0;
-    var rsq: f64 = 0.0;
-    var mabs: f64 = 0.0;
-    for (got, ref) |gv, rv| {
-        const g: f64 = @floatCast(gv);
-        const r: f64 = @floatCast(rv);
-        const d = @abs(g - r);
-        if (d > mabs) mabs = d;
-        dsq += d * d;
-        rsq += r * r;
-    }
-    return .{ .rel_l2 = @sqrt(dsq / @max(rsq, 1e-12)), .max_abs = mabs };
-}
+const relL2F16 = util.common.compareF16;
+const relL2F32 = util.common.compareF32;
 
 fn testFwhtQuantCase(
     allocator: std.mem.Allocator,

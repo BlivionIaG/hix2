@@ -498,6 +498,9 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/model/qwen4/ngram.zig"),
             .target = target,
             .optimize = optimize,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     test_step.dependOn(&b.addRunArtifact(main_tests).step);

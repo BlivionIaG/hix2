@@ -1,6 +1,6 @@
 const std = @import("std");
 const linux = std.os.linux;
-const cfg = @import("../model/inkling2_config.zig").Inkling2Config;
+const cfg = @import("../model/inkling2/config.zig").Inkling2Config;
 
 pub const ModelArch = enum {
     inkling2_loop,

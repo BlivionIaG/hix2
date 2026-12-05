@@ -248,7 +248,6 @@ void hix2_qwen4_qsa_idx_topk(Hix2Qwen4QsaIdxTopkArgs args) {
     __shared__ uint32_t s_prefix_ok;
     __shared__ uint32_t s_thresh;
     __shared__ uint32_t s_gt_count;
-    __shared__ uint32_t s_eq_rem;
 
     const uint32_t scratch_stride = args.seq_len_total / args.compress_ratio + 1u;
     G_CPTR(uint16_t) q_idx = reinterpret_cast<G_CPTR(uint16_t)>(args.q_idx_va) +
@@ -317,28 +316,34 @@ void hix2_qwen4_qsa_idx_topk(Hix2Qwen4QsaIdxTopkArgs args) {
     }
 
     const uint32_t thresh = s_thresh;
-    // Count strictly > thresh.
+    // Count strictly > thresh over contiguous chunks so compacted sel_blocks order is deterministic.
+    const uint32_t chunk = (n_vis + 255u) / 256u;
+    const uint32_t b0 = tid * chunk;
+    const uint32_t b1 = (b0 + chunk < n_vis) ? (b0 + chunk) : n_vis;
     uint32_t local_gt = 0u;
-    for (uint32_t b = tid; b < n_vis; b += 256u) {
+    for (uint32_t b = b0; b < b1; ++b) {
         if (scores_u32[b] > thresh) ++local_gt;
     }
     s_hist[tid] = local_gt;
     __syncthreads();
 
     if (tid == 0u) {
-        uint32_t tot_gt = 0u;
-        for (uint32_t i = 0u; i < 256u; ++i) tot_gt += s_hist[i];
-        s_gt_count = 0u;
-        s_eq_rem = (max_sel > tot_gt) ? (max_sel - tot_gt) : 0u;
+        uint32_t acc = 0u;
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            const uint32_t cnt = s_hist[i];
+            s_hist[i] = acc;
+            acc += cnt;
+        }
+        s_gt_count = acc;
         sel_counts[t] = max_sel;
     }
     __syncthreads();
 
-    // Collect strictly > thresh.
-    for (uint32_t b = tid; b < n_vis; b += 256u) {
-        if (scores_u32[b] > thresh) {
-            const uint32_t pos_out = atomicAdd(&s_gt_count, 1u);
-            if (pos_out < max_sel) sel_blocks[pos_out] = b;
+    // Collect strictly > thresh in ascending block order via per-thread prefix offset.
+    uint32_t pos_out = s_hist[tid];
+    for (uint32_t b = b0; b < b1; ++b) {
+        if (scores_u32[b] > thresh && pos_out < max_sel) {
+            sel_blocks[pos_out++] = b;
         }
     }
     __syncthreads();
