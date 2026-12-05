@@ -548,6 +548,7 @@ fn printUsage(out: anytype) !void {
         \\  --gpu-memory-utilization <f>    Fraction of GPU VRAM budget for auto-sizing (env: HIX2_GPU_MEMORY_UTILIZATION, default: 0.90)
         \\  --dense-mode <auto|fp16|w8a16>  Decode dense projection precision (env: HIX2_DENSE_MODE, default: auto)
         \\  --moe-prefill-act <int8|fp16>   MoE prefill activation mode on single-copy HI2 weights (env: HIX2_MOE_PREFILL_ACT, default: int8)
+        \\  --ple-storage <auto|ram|disk>   Qwen4 PLE n-gram table backing (env: HIX2_PLE_STORAGE, default: auto)
         \\  --speculator <auto|none|dspark> Speculative decoder mode (env: HIX2_SPECULATOR, default: auto)
         \\  --spec-steps <1..7>             Initial DSpark speculative draft tokens (env: HIX2_SPEC_STEPS, default: 3)
         \\  --vcn <auto|off>                VCN 3.0/4.0 hardware JPEG/MJPEG decode (env: HIX2_VCN, default: auto)
@@ -571,7 +572,7 @@ fn printUsage(out: anytype) !void {
         \\  --test-decode | --contract      Run 48-visit decode megakernel & determinism contract suite
         \\  --test-prefill                  Run sdot4 chunked prefill parity & latency suite
         \\  --concurrency | --bench-attn | --bench-decode-l3 | --vision | --bench-sched
-        \\  --test-spec [dspark] | --test-loader --model-dir <dir> | --test-real-inkling2
+        \\  --test-spec [dspark] | --test-loader --model-dir <dir> | --test-real-inkling2 | --test-real-qwen4
         \\  --test-server | --test-p2p | --test-tp | --test-ebpf | --test-hi2v5 | --test-qwen4 | --test-qwen4-e2e
         \\  --prefill-len <n> | --iters <n> | --ref <path>
         \\  -h, --help                      Show this help message
@@ -639,6 +640,7 @@ pub fn main(init: std.process.Init) !void {
     var run_test_server = false;
     var run_serve = false;
     var run_test_real_inkling2 = false;
+    var run_test_real_qwen4 = false;
     var pack_model_dir: ?[]const u8 = null;
     var pack_out_path: ?[]const u8 = null;
     var pack_file_path: ?[]const u8 = null;
@@ -658,6 +660,7 @@ pub fn main(init: std.process.Init) !void {
     var kv_cache_mode: kv_conv_pager.KvCacheMode = .int8_per32;
     var dense_mode: continuous_batch.DenseMode = .auto;
     var moe_prefill_act: continuous_batch.MoePrefillAct = .int8;
+    var ple_storage: qwen4_runner.PleStorageMode = .auto;
     var speculator_mode: continuous_batch.SpeculatorMode = .auto;
     var spec_steps: u32 = 3;
     var vcn_mode: continuous_batch.VcnMode = .auto;
@@ -759,6 +762,9 @@ pub fn main(init: std.process.Init) !void {
     };
     if (em.get("HIX2_MOE_PREFILL_ACT")) |v| if (v.len > 0) {
         moe_prefill_act = try continuous_batch.parseMoePrefillAct(v);
+    };
+    if (em.get("HIX2_PLE_STORAGE")) |v| if (v.len > 0) {
+        ple_storage = try qwen4_runner.parsePleStorageMode(v);
     };
     if (em.get("HIX2_SPECULATOR")) |v| if (v.len > 0) {
         speculator_mode = try continuous_batch.parseSpeculatorMode(v);
@@ -911,6 +917,8 @@ pub fn main(init: std.process.Init) !void {
             test_hf_repo = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--test-real-inkling2")) {
             run_test_real_inkling2 = true;
+        } else if (std.mem.eql(u8, arg, "--test-real-qwen4")) {
+            run_test_real_qwen4 = true;
         } else if (std.mem.eql(u8, arg, "--bench-sched")) {
             run_bench_sched = true;
         } else if (std.mem.eql(u8, arg, "--test-server")) {
@@ -963,6 +971,12 @@ pub fn main(init: std.process.Init) !void {
             const mv = arg_it.next() orelse return error.InvalidArgs;
             moe_prefill_act = continuous_batch.parseMoePrefillAct(mv) catch {
                 try out.print("Error: unknown --moe-prefill-act '{s}' (expected int8 or fp16)\n", .{mv});
+                return error.InvalidArgs;
+            };
+        } else if (std.mem.eql(u8, arg, "--ple-storage")) {
+            const pv = arg_it.next() orelse return error.InvalidArgs;
+            ple_storage = qwen4_runner.parsePleStorageMode(pv) catch {
+                try out.print("Error: unknown --ple-storage '{s}' (expected auto, ram, or disk)\n", .{pv});
                 return error.InvalidArgs;
             };
         } else if (std.mem.eql(u8, arg, "--speculator")) {
@@ -1043,11 +1057,11 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const run_smoke = explicit_smoke or (!run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_loader and pack_model_dir == null and test_hf_repo == null);
+    const run_smoke = explicit_smoke or (!run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_loader and pack_model_dir == null and test_hf_repo == null);
 
     if (test_hf_repo) |hf_repo| {
         try model_resolver.runHfSelfTest(allocator, io, em, hf_repo, revision_opt, hf_token_opt, cache_dir_opt, out);
-        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and pack_model_dir == null) {
+        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and pack_model_dir == null) {
             return;
         }
     }
@@ -1063,7 +1077,7 @@ pub fn main(init: std.process.Init) !void {
             try out.print("[prune] removed {d} safetensors file(s), freed {d} MiB\n", .{ st.files_removed, st.bytes_freed / (1024 * 1024) });
         }
         try out.flush();
-        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e) {
+        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e) {
             return;
         }
         if (pack_file_path == null) pack_file_path = pout;
@@ -1074,7 +1088,7 @@ pub fn main(init: std.process.Init) !void {
         if (tokenizer_path) |tp| {
             try tokenizer.runTokenizerSelfTest(allocator, tp, out);
         }
-        if (!run_smoke and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e) {
+        if (!run_smoke and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e) {
             return;
         }
     }
@@ -1162,7 +1176,7 @@ pub fn main(init: std.process.Init) !void {
     var fwht_scale_k_opt: ?hal.KernelDesc = null;
     var gemv_k_opt: ?hal.KernelDesc = null;
 
-    const need_p1b_or_later = run_test_layer0 or run_test_decode or run_test_prefill or run_contract or run_concurrency or run_bench_decode_l3 or (test_spec != null) or run_bench_sched or run_test_server or run_serve or run_test_real_inkling2;
+    const need_p1b_or_later = run_test_layer0 or run_test_decode or run_test_prefill or run_contract or run_concurrency or run_bench_decode_l3 or (test_spec != null) or run_bench_sched or run_test_server or run_serve or run_test_real_inkling2 or run_test_real_qwen4;
     if (run_smoke or need_p1b_or_later) {
         const fwht_path = try std.fmt.bufPrint(&path_buf, "{s}/fwht128_dpp.hsaco", .{hsaco_dir});
         const fwht_elf = try std.Io.Dir.cwd().readFileAlloc(io, fwht_path, allocator, .limited(8 * 1024 * 1024));
@@ -1375,7 +1389,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        if (run_test_prefill or test_spec != null or run_bench_sched or run_test_server or run_serve or run_test_real_inkling2) {
+        if (run_test_prefill or test_spec != null or run_bench_sched or run_test_server or run_serve or run_test_real_inkling2 or run_test_real_qwen4) {
             var p3_k = try prefill.loadPhase3KernelsForDev(allocator, io, device, hsaco_dir, 0, false);
 
             if (run_test_prefill) {
@@ -1406,7 +1420,7 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
 
-            if (run_bench_sched or run_test_server or run_serve or run_test_real_inkling2) {
+            if (run_bench_sched or run_test_server or run_serve or run_test_real_inkling2 or run_test_real_qwen4) {
                 const bk_s = try batched_decode.loadBatchedDecodeKernelsForDev(allocator, io, device, hsaco_dir, 0, p3_k);
 
                 const vit_s_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_vit.hsaco", .{hsaco_dir});
@@ -1443,7 +1457,7 @@ pub fn main(init: std.process.Init) !void {
                 var active_model_cfg: model_config.ModelConfig = .{};
 
                 if (model_spec != null or pack_file_path != null or model_dir_path != null) {
-                    if (run_test_real_inkling2 or run_test_server or run_serve) {
+                    if (run_test_real_inkling2 or run_test_real_qwen4 or run_test_server or run_serve) {
                         resolved_model_opt = try model_resolver.resolveAndPrepareModel(
                             allocator,
                             io,
@@ -1479,6 +1493,23 @@ pub fn main(init: std.process.Init) !void {
                         return error.InvalidArgs;
                     };
                     try runRealInkling2Suite(allocator, io, device, q, &sig, mem_kind, pfp, ref_path, draft_vocab_path, tokenizer_path, p3_k, bk_s, vk_s, dk_s, out);
+                }
+                if (run_test_real_qwen4) {
+                    const pfp = pack_file_path orelse {
+                        try out.print("Error: --test-real-qwen4 requires --model <dir> or --pack-file <path>\n", .{});
+                        return error.InvalidArgs;
+                    };
+                    if (active_model_cfg.arch != .qwen4_moe) {
+                        try out.print("Error: --test-real-qwen4 requires a qwen4_moe pack/checkpoint\n", .{});
+                        return error.InvalidArgs;
+                    }
+                    if (tp_world > 1) {
+                        try out.print("Error: qwen4_moe currently supports --tp 1 only\n", .{});
+                        return error.InvalidArgs;
+                    }
+                    const q4_max_seq: u32 = @intCast(max_seq_len_opt orelse @min(@as(usize, 8192), active_model_cfg.max_position_embeddings));
+                    const q4_chunk: u32 = @intCast(prefill_chunk_opt orelse 256);
+                    try qwen4_runner.runRealQwen4Suite(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, ple_storage, out);
                 }
                 if ((run_test_server or run_serve) and active_model_cfg.arch == .qwen4_moe) {
                     const pfp = pack_file_path orelse {
@@ -1516,6 +1547,7 @@ pub fn main(init: std.process.Init) !void {
                         .max_chunk = q4_chunk,
                         .max_active_seqs = q4_max_seqs,
                         .served_model_name = served_model_name,
+                        .ple_storage = ple_storage,
                     });
                     defer q4_eng.deinit();
 
@@ -1545,8 +1577,8 @@ pub fn main(init: std.process.Init) !void {
                         const integ = ebpf_monitor.checkHostIntegrity(null, false);
                         const vm_t = ebpf_monitor.snapshotTelemetry(io, allocator);
                         try out.print(
-                            "[hix2-serve] arch=qwen4_moe model={s} layers={d} max_seq_len={d} chunk={d} max_seqs={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
-                            .{ served_model_name, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
+                            "[hix2-serve] arch=qwen4_moe model={s} layers={d} max_seq_len={d} chunk={d} max_seqs={d} ple_storage={s} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
+                            .{ served_model_name, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, @tagName(q4_eng.w.ple_storage), integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
                         );
                         var ip_bytes = [4]u8{ 0, 0, 0, 0 };
                         var it_ip = std.mem.splitScalar(u8, serve_host, '.');

@@ -1,4 +1,63 @@
 const std = @import("std");
+const linux = std.os.linux;
+
+pub const PleStorageMode = enum {
+    auto,
+    ram,
+    disk,
+};
+
+pub fn parsePleStorageMode(s: []const u8) !PleStorageMode {
+    if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
+    if (std.ascii.eqlIgnoreCase(s, "ram")) return .ram;
+    if (std.ascii.eqlIgnoreCase(s, "disk")) return .disk;
+    return error.InvalidArgs;
+}
+
+pub fn readHostMemAvailableBytes() ?u64 {
+    const fd_rc = linux.open("/proc/meminfo", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    var buf: [4096]u8 = undefined;
+    var used: usize = 0;
+    while (used < buf.len) {
+        const rc = linux.read(fd, buf[used..].ptr, buf.len - used);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) break;
+        const n: usize = rc;
+        if (n == 0) break;
+        used += n;
+    }
+    var lines = std.mem.splitScalar(u8, buf[0..used], '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "MemAvailable:")) continue;
+        var rest = std.mem.trim(u8, line["MemAvailable:".len..], " \t\r");
+        if (std.mem.endsWith(u8, rest, "kB")) {
+            rest = std.mem.trim(u8, rest[0 .. rest.len - 2], " \t\r");
+        }
+        const kb = std.fmt.parseInt(u64, rest, 10) catch return null;
+        return kb * 1024;
+    }
+    return null;
+}
+
+pub fn resolvePleStorageMode(requested: PleStorageMode, total_ple_bytes: u64) PleStorageMode {
+    switch (requested) {
+        .ram => return .ram,
+        .disk => return .disk,
+        .auto => {
+            if (total_ple_bytes <= 64 * 1024 * 1024) return .ram;
+            if (readHostMemAvailableBytes()) |avail| {
+                const headroom: u64 = 4 * 1024 * 1024 * 1024;
+                if (avail >= total_ple_bytes +| headroom) return .ram;
+            }
+            return .disk;
+        },
+    }
+}
 
 pub const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 pub const SPLITMIX_M1: u64 = 0xBF58_476D_1CE4_E5B9;
@@ -206,6 +265,139 @@ pub const ShardInt8View = struct {
     row_scale_f16: []const u16,
 };
 
+pub const ShardDiskDesc = struct {
+    rows: usize,
+    i8_file_off: u64,
+    scale_file_off: u64,
+};
+
+fn preadExact(fd: linux.fd_t, dst: []u8, offset: u64) !void {
+    var off: usize = 0;
+    while (off < dst.len) {
+        const rc = linux.pread(fd, dst[off..].ptr, dst.len - off, @intCast(offset + off));
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.ReadFailed;
+        const n: usize = rc;
+        if (n == 0) return error.UnexpectedEof;
+        off += n;
+    }
+}
+
+pub const DiskPleReader = struct {
+    pub const BATCH_CAP: usize = 64;
+
+    allocator: std.mem.Allocator,
+    fd: linux.fd_t,
+    ring: ?linux.IoUring,
+    head_dim: usize,
+    i8_buf: []u8,
+    sc_buf: []u8,
+
+    pub fn init(allocator: std.mem.Allocator, fd: linux.fd_t, head_dim: usize) !DiskPleReader {
+        if (head_dim == 0) return error.UnsupportedDimensions;
+        const i8_buf = try allocator.alloc(u8, BATCH_CAP * head_dim);
+        errdefer allocator.free(i8_buf);
+        const sc_buf = try allocator.alloc(u8, BATCH_CAP * 2);
+        errdefer allocator.free(sc_buf);
+        const ring = linux.IoUring.init(256, 0) catch null;
+        return .{
+            .allocator = allocator,
+            .fd = fd,
+            .ring = ring,
+            .head_dim = head_dim,
+            .i8_buf = i8_buf,
+            .sc_buf = sc_buf,
+        };
+    }
+
+    pub fn deinit(self: *DiskPleReader) void {
+        if (self.ring) |*r| r.deinit();
+        self.allocator.free(self.i8_buf);
+        self.allocator.free(self.sc_buf);
+    }
+
+    pub fn gatherToF16(
+        self: *DiskPleReader,
+        row_ids: []const u64,
+        shards: []const ShardDiskDesc,
+        spec: NgramTableSpec,
+        out_f16: []u16,
+    ) !void {
+        const hd: usize = @intCast(spec.head_dim);
+        if (hd == 0 or hd > self.head_dim) return error.UnsupportedDimensions;
+        if (out_f16.len != row_ids.len * hd) return error.LengthMismatch;
+        if (row_ids.len == 0) return;
+
+        var i8_offs: [BATCH_CAP]u64 = undefined;
+        var sc_offs: [BATCH_CAP]u64 = undefined;
+
+        var base: usize = 0;
+        while (base < row_ids.len) {
+            const batch: usize = @min(BATCH_CAP, row_ids.len - base);
+            for (0..batch) |bi| {
+                const loc = shardIndexAndLocalRow(row_ids[base + bi], spec.shard_rows);
+                if (loc.shard_idx >= shards.len) return error.InvalidShardIndex;
+                const sh = shards[loc.shard_idx];
+                if (loc.local_row >= sh.rows) return error.InvalidRowIndex;
+                i8_offs[bi] = sh.i8_file_off + @as(u64, loc.local_row) * @as(u64, hd);
+                sc_offs[bi] = sh.scale_file_off + @as(u64, loc.local_row) * 2;
+            }
+
+            if (self.ring) |*ring| {
+                for (0..batch) |bi| {
+                    _ = try ring.read(@intCast(bi * 2), self.fd, .{ .buffer = self.i8_buf[bi * hd ..][0..hd] }, i8_offs[bi]);
+                    _ = try ring.read(@intCast(bi * 2 + 1), self.fd, .{ .buffer = self.sc_buf[bi * 2 ..][0..2] }, sc_offs[bi]);
+                }
+                const total_ops: usize = batch * 2;
+                _ = try ring.submit_and_wait(@intCast(total_ops));
+                var done_ops: usize = 0;
+                var cqes: [256]linux.io_uring_cqe = undefined;
+                while (done_ops < total_ops) {
+                    const got = try ring.copy_cqes(&cqes, 1);
+                    for (cqes[0..got]) |cqe| {
+                        const tag: usize = @intCast(cqe.user_data);
+                        const bi = tag >> 1;
+                        const is_sc = (tag & 1) != 0;
+                        const dst = if (is_sc) self.sc_buf[bi * 2 ..][0..2] else self.i8_buf[bi * hd ..][0..hd];
+                        const foff = if (is_sc) sc_offs[bi] else i8_offs[bi];
+                        if (cqe.res < 0) {
+                            const err_no = -cqe.res;
+                            if (err_no == @intFromEnum(linux.E.INTR)) {
+                                try preadExact(self.fd, dst, foff);
+                            } else {
+                                return error.ReadFailed;
+                            }
+                        } else {
+                            const got_bytes: usize = @intCast(cqe.res);
+                            if (got_bytes < dst.len) {
+                                try preadExact(self.fd, dst[got_bytes..], foff + got_bytes);
+                            }
+                        }
+                        done_ops += 1;
+                    }
+                }
+            } else {
+                for (0..batch) |bi| {
+                    try preadExact(self.fd, self.i8_buf[bi * hd ..][0..hd], i8_offs[bi]);
+                    try preadExact(self.fd, self.sc_buf[bi * 2 ..][0..2], sc_offs[bi]);
+                }
+            }
+
+            for (0..batch) |bi| {
+                const sc_bits = std.mem.readInt(u16, self.sc_buf[bi * 2 ..][0..2], .little);
+                const sc: f32 = @floatCast(@as(f16, @bitCast(sc_bits)));
+                const src_row: []const i8 = @as([*]const i8, @ptrCast(self.i8_buf[bi * hd ..].ptr))[0..hd];
+                const dst_row = out_f16[(base + bi) * hd ..][0..hd];
+                for (src_row, dst_row) |qv, *dst| {
+                    dst.* = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(qv)) * sc)));
+                }
+            }
+            base += batch;
+        }
+    }
+};
+
 /// Gathers `E[t, 0..total_heads * head_dim]` in f16 from unrotated `int8row` shards.
 pub fn gatherInt8ShardsToF16(
     row_ids: []const u64,
@@ -293,4 +485,66 @@ test "splitmix64 multipliers, prime sizes, EOS masking, and int8row gather" {
     try std.testing.expectEqual(@as(f16, -2.0), @as(f16, @bitCast(gathered[3])));
     try std.testing.expectEqual(@as(f16, 0.5), @as(f16, @bitCast(gathered[4])));
     try std.testing.expectEqual(@as(f16, 2.0), @as(f16, @bitCast(gathered[7])));
+
+    // Verify PleStorageMode parsing & auto resolution
+    try std.testing.expectEqual(PleStorageMode.auto, try parsePleStorageMode("auto"));
+    try std.testing.expectEqual(PleStorageMode.ram, try parsePleStorageMode("RAM"));
+    try std.testing.expectEqual(PleStorageMode.disk, try parsePleStorageMode("disk"));
+    try std.testing.expectError(error.InvalidArgs, parsePleStorageMode("nvme"));
+    try std.testing.expectEqual(PleStorageMode.ram, resolvePleStorageMode(.ram, 100 * 1024 * 1024 * 1024));
+    try std.testing.expectEqual(PleStorageMode.disk, resolvePleStorageMode(.disk, 1024));
+    try std.testing.expectEqual(PleStorageMode.ram, resolvePleStorageMode(.auto, 16 * 1024 * 1024));
+
+    // Verify DiskPleReader (both io_uring & pread fallback) bitwise matches gatherInt8ShardsToF16
+    const tmp_path = "/tmp/hix2_ngram_disk_test.bin";
+    const tmp_path_z: [*:0]const u8 = tmp_path;
+    const w_rc = linux.open(tmp_path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
+    try std.testing.expect(linux.errno(w_rc) == .SUCCESS);
+    const w_fd: linux.fd_t = @intCast(w_rc);
+    errdefer _ = linux.unlink(tmp_path_z);
+    {
+        defer _ = linux.close(w_fd);
+        const parts = [_][]const u8{
+            std.mem.sliceAsBytes(&s0_i8),
+            std.mem.sliceAsBytes(&s0_sc),
+            std.mem.sliceAsBytes(&s1_i8),
+            std.mem.sliceAsBytes(&s1_sc),
+        };
+        for (parts) |p| {
+            var pos: usize = 0;
+            while (pos < p.len) {
+                const rc = linux.write(w_fd, p[pos..].ptr, p.len - pos);
+                try std.testing.expect(linux.errno(rc) == .SUCCESS);
+                pos += rc;
+            }
+        }
+    }
+    defer _ = linux.unlink(tmp_path_z);
+
+    const r_rc = linux.open(tmp_path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    try std.testing.expect(linux.errno(r_rc) == .SUCCESS);
+    const r_fd: linux.fd_t = @intCast(r_rc);
+    defer _ = linux.close(r_fd);
+
+    const s0_i8_len: u64 = s0_i8.len;
+    const s0_sc_len: u64 = s0_sc.len * 2;
+    const s1_i8_len: u64 = s1_i8.len;
+    const disk_descs = [_]ShardDiskDesc{
+        .{ .rows = 10, .i8_file_off = 0, .scale_file_off = s0_i8_len },
+        .{ .rows = 10, .i8_file_off = s0_i8_len + s0_sc_len, .scale_file_off = s0_i8_len + s0_sc_len + s1_i8_len },
+    };
+
+    var reader = try DiskPleReader.init(std.testing.allocator, r_fd, 4);
+    defer reader.deinit();
+    var disk_gathered: [2 * 4]u16 = undefined;
+    try reader.gatherToF16(&q_rids, &disk_descs, spec, &disk_gathered);
+    try std.testing.expectEqualSlices(u16, &gathered, &disk_gathered);
+
+    if (reader.ring) |*ring| {
+        ring.deinit();
+        reader.ring = null;
+    }
+    @memset(&disk_gathered, 0);
+    try reader.gatherToF16(&q_rids, &disk_descs, spec, &disk_gathered);
+    try std.testing.expectEqualSlices(u16, &gathered, &disk_gathered);
 }

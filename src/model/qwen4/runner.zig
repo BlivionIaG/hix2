@@ -8,6 +8,7 @@ const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const model_config = @import("../../loader/model_config.zig");
 const pack_qwen4 = @import("../../loader/pack_qwen4.zig");
+const tokenizer_mod = @import("../../loader/tokenizer.zig");
 const backend_mod = @import("../backend.zig");
 const mm = @import("../../server/multimodal_decode.zig");
 const api = @import("../../server/openai_anthropic.zig");
@@ -15,11 +16,15 @@ const io_uring_http = @import("../../server/io_uring_http.zig");
 const qwen4_cfg = @import("config.zig");
 const ngram = @import("ngram.zig");
 
+pub const PleStorageMode = ngram.PleStorageMode;
+pub const parsePleStorageMode = ngram.parsePleStorageMode;
+
 pub const Qwen4EngineConfig = struct {
     max_seq_len: u32 = 8192,
     max_chunk: u32 = 256,
     max_active_seqs: usize = 2,
     served_model_name: []const u8 = "qwen4-35b-a3b",
+    ple_storage: PleStorageMode = .auto,
 };
 
 pub const Qwen4Kernels = struct {
@@ -123,6 +128,15 @@ pub const V5WeightHandle = struct {
     needs_pair_quant: bool,
 };
 
+pub const PleShardBacking = union(enum) {
+    ram: struct {
+        views: []ngram.ShardInt8View,
+        i8_allocs: [][]align(64) u8,
+        scale_allocs: [][]align(64) u8,
+    },
+    disk: []ngram.ShardDiskDesc,
+};
+
 pub const LayerPleWeights = struct {
     key_proj: arena_mod.VramSlice,
     value_proj: arena_mod.VramSlice,
@@ -134,7 +148,7 @@ pub const LayerPleWeights = struct {
     ngram_offsets: []i64,
     ngram_vocab_sizes: []i64,
     ngram_spec: ngram.NgramTableSpec,
-    ngram_shards: []ngram.ShardInt8View,
+    ngram_backing: PleShardBacking,
 };
 
 pub const LayerGdnWeights = struct {
@@ -226,7 +240,7 @@ fn computePerSlotStateBytes(mc: *const model_config.ModelConfig, num_ple: usize,
     const D: usize = @intCast(mc.head_dim);
     const i_d: usize = @intCast(mc.indexer_head_dim);
     const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
-    const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) - 1) * 3;
+    const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) - 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
     const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) - 1);
     const num_blocks: usize = (max_seq + 15) / 16;
     const num_comp_blocks: usize = (max_seq + i_comp - 1) / i_comp;
@@ -367,8 +381,9 @@ pub const Qwen4Weights = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
     mc: model_config.ModelConfig,
-    stream: hix2pack.Hix2PackStream,
-    mmap_buf: []align(4096) const u8,
+    stream: ?hix2pack.Hix2PackStream,
+    ple_storage: ngram.PleStorageMode,
+    ple_total_bytes: u64,
     weights_arena: arena_mod.VramArena,
     is_real_weights: bool,
 
@@ -384,22 +399,14 @@ pub const Qwen4Weights = struct {
     num_gdn_layers: usize,
     num_qsa_layers: usize,
 
-    fn mmapEntrySlice(self: *const Qwen4Weights, name: []const u8) ![]const u8 {
-        const ent = self.stream.getEntry(name) orelse return error.MissingPackEntry;
-        const off: usize = @intCast(self.stream.header.payload_offset + ent.data_offset);
-        const len: usize = @intCast(ent.byte_len);
-        if (off + len > self.mmap_buf.len) return error.CorruptPack;
-        return self.mmap_buf[off .. off + len];
-    }
-
     fn uploadEntry(self: *Qwen4Weights, name: []const u8) !arena_mod.VramSlice {
-        const bytes = try self.stream.readEntryAlloc(self.allocator, name);
+        const bytes = try self.stream.?.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(bytes);
         return try self.weights_arena.allocUpload(self.device, bytes, 128);
     }
 
     fn uploadV5Blob(self: *Qwen4Weights, name: []const u8) !V5WeightHandle {
-        const blob_bytes = try self.stream.readEntryAlloc(self.allocator, name);
+        const blob_bytes = try self.stream.?.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(blob_bytes);
         if (blob_bytes.len < @sizeOf(hi2_v5.Hi2V5BlobHeader)) return error.InvalidBlob;
         const hdr: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(blob_bytes.ptr));
@@ -432,7 +439,7 @@ pub const Qwen4Weights = struct {
     }
 
     fn readI64Array(self: *const Qwen4Weights, name: []const u8) ![]i64 {
-        const raw = try self.stream.readEntryAlloc(self.allocator, name);
+        const raw = try self.stream.?.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(raw);
         if ((raw.len % 8) != 0) return error.CorruptPack;
         const n = raw.len / 8;
@@ -442,22 +449,34 @@ pub const Qwen4Weights = struct {
         return out;
     }
 
+    fn freePleBacking(allocator: std.mem.Allocator, backing: PleShardBacking) void {
+        switch (backing) {
+            .ram => |rb| {
+                for (rb.i8_allocs) |b| allocator.free(b);
+                for (rb.scale_allocs) |b| allocator.free(b);
+                allocator.free(rb.i8_allocs);
+                allocator.free(rb.scale_allocs);
+                allocator.free(rb.views);
+            },
+            .disk => |descs| allocator.free(descs),
+        }
+    }
+
     pub fn initFromPack(
         allocator: std.mem.Allocator,
         device: hal.DeviceHAL,
         mem_kind: hal.MemKind,
         pack_path: []const u8,
+        ple_storage_req: ngram.PleStorageMode,
     ) !Qwen4Weights {
-        var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
-        errdefer stream.deinit();
+        var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, true, false);
+        var stream_owned = true;
+        errdefer if (stream_owned) stream.deinit();
         if ((stream.header.meta.flags & hix2pack.PACK_FLAG_ARCH_QWEN4) == 0 or
             (stream.header.meta.flags & hix2pack.PACK_FLAG_HI2_V5) == 0)
         {
             return error.UnsupportedPackFormat;
         }
-
-        const mmap_buf = try stream.mmapReadOnly();
-        errdefer hix2pack.Hix2PackStream.munmapReadOnly(mmap_buf);
 
         const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
         defer allocator.free(cfg_bytes);
@@ -467,6 +486,14 @@ pub const Qwen4Weights = struct {
             mc.applyGenerationConfigJson(allocator, gb);
         }
         try pack_qwen4.validateQwen4KernelInvariants(&mc);
+
+        var ple_total_bytes: u64 = 0;
+        for (stream.entries) |ent| {
+            if (std.mem.indexOf(u8, ent.name, ".ple.ngram.") != null) {
+                ple_total_bytes += ent.byte_len;
+            }
+        }
+        const ple_mode = ngram.resolvePleStorageMode(ple_storage_req, ple_total_bytes);
 
         const vram_bytes = computeWeightVramBytes(stream.entries, mc.n_routed_experts);
 
@@ -482,7 +509,8 @@ pub const Qwen4Weights = struct {
             .device = device,
             .mc = mc,
             .stream = stream,
-            .mmap_buf = mmap_buf,
+            .ple_storage = ple_mode,
+            .ple_total_bytes = ple_total_bytes,
             .weights_arena = weights_arena,
             .is_real_weights = num_layers >= 40,
             .embed_row_i8 = undefined,
@@ -496,15 +524,17 @@ pub const Qwen4Weights = struct {
             .num_gdn_layers = 0,
             .num_qsa_layers = 0,
         };
+        stream_owned = false;
+        errdefer if (self.stream) |*s| s.deinit();
 
-        const emb_i8_ent = stream.getEntry("embed.row_i8") orelse return error.MissingPackEntry;
+        const emb_i8_ent = self.stream.?.getEntry("embed.row_i8") orelse return error.MissingPackEntry;
         if (emb_i8_ent.ndim != 2 or
             emb_i8_ent.shape[0] < @as(usize, @intCast(mc.vocab_size)) or
             emb_i8_ent.shape[1] != @as(usize, @intCast(mc.hidden_size)))
         {
             return error.ShapeMismatch;
         }
-        const emb_scale_ent = stream.getEntry("embed.row_scale") orelse return error.MissingPackEntry;
+        const emb_scale_ent = self.stream.?.getEntry("embed.row_scale") orelse return error.MissingPackEntry;
         if (emb_scale_ent.ndim != 1 or emb_scale_ent.shape[0] != emb_i8_ent.shape[0]) {
             return error.ShapeMismatch;
         }
@@ -523,7 +553,7 @@ pub const Qwen4Weights = struct {
                     allocator.free(p.layer_multipliers);
                     allocator.free(p.ngram_offsets);
                     allocator.free(p.ngram_vocab_sizes);
-                    allocator.free(p.ngram_shards);
+                    freePleBacking(allocator, p.ngram_backing);
                 }
             }
         }
@@ -546,18 +576,66 @@ pub const Qwen4Weights = struct {
                 const head_dim: u32 = if (mults.len > 0) mc.ple_embed_dim / @as(u32, @intCast(offs.len)) else 128;
                 const spec = ngram.computeTableSpec(vszs, @intCast(n_parts), mc.make_ngram_vocab_size_divisible_by, head_dim);
 
-                const shards = try allocator.alloc(ngram.ShardInt8View, n_parts);
-                errdefer allocator.free(shards);
-                for (0..n_parts) |s| {
-                    const i8_raw = try self.mmapEntrySlice(try std.fmt.bufPrint(&nbuf, "L{d}.ple.ngram.s{d}.row_i8", .{ l, s }));
-                    const sc_raw = try self.mmapEntrySlice(try std.fmt.bufPrint(&nbuf, "L{d}.ple.ngram.s{d}.row_scale", .{ l, s }));
-                    const rows = sc_raw.len / 2;
-                    shards[s] = .{
-                        .rows = rows,
-                        .row_i8 = @as([*]const i8, @ptrCast(i8_raw.ptr))[0..i8_raw.len],
-                        .row_scale_f16 = @as([*]const u16, @ptrCast(@alignCast(sc_raw.ptr)))[0..rows],
-                    };
+                var backing: PleShardBacking = undefined;
+                if (ple_mode == .ram) {
+                    const views = try allocator.alloc(ngram.ShardInt8View, n_parts);
+                    errdefer allocator.free(views);
+                    const i8_allocs = try allocator.alloc([]align(64) u8, n_parts);
+                    errdefer allocator.free(i8_allocs);
+                    const scale_allocs = try allocator.alloc([]align(64) u8, n_parts);
+                    errdefer allocator.free(scale_allocs);
+
+                    var loaded_shards: usize = 0;
+                    errdefer {
+                        for (0..loaded_shards) |si| {
+                            allocator.free(i8_allocs[si]);
+                            allocator.free(scale_allocs[si]);
+                        }
+                    }
+
+                    const sref = &(self.stream.?);
+                    for (0..n_parts) |s| {
+                        const i8_raw = try sref.readEntryAlloc(allocator, try std.fmt.bufPrint(&nbuf, "L{d}.ple.ngram.s{d}.row_i8", .{ l, s }));
+                        errdefer allocator.free(i8_raw);
+                        const sc_raw = try sref.readEntryAlloc(allocator, try std.fmt.bufPrint(&nbuf, "L{d}.ple.ngram.s{d}.row_scale", .{ l, s }));
+                        errdefer allocator.free(sc_raw);
+                        if ((sc_raw.len % 2) != 0) return error.CorruptPack;
+                        const rows = sc_raw.len / 2;
+                        if (i8_raw.len != rows * @as(usize, head_dim)) return error.CorruptPack;
+
+                        i8_allocs[s] = i8_raw;
+                        scale_allocs[s] = sc_raw;
+                        views[s] = .{
+                            .rows = rows,
+                            .row_i8 = @as([*]const i8, @ptrCast(i8_raw.ptr))[0..i8_raw.len],
+                            .row_scale_f16 = @as([*]const u16, @ptrCast(@alignCast(sc_raw.ptr)))[0..rows],
+                        };
+                        loaded_shards = s + 1;
+                    }
+                    backing = .{ .ram = .{
+                        .views = views,
+                        .i8_allocs = i8_allocs,
+                        .scale_allocs = scale_allocs,
+                    } };
+                } else {
+                    const descs = try allocator.alloc(ngram.ShardDiskDesc, n_parts);
+                    errdefer allocator.free(descs);
+                    const sref = &(self.stream.?);
+                    for (0..n_parts) |s| {
+                        const i8_ent = sref.getEntry(try std.fmt.bufPrint(&nbuf, "L{d}.ple.ngram.s{d}.row_i8", .{ l, s })) orelse return error.MissingPackEntry;
+                        const sc_ent = sref.getEntry(try std.fmt.bufPrint(&nbuf, "L{d}.ple.ngram.s{d}.row_scale", .{ l, s })) orelse return error.MissingPackEntry;
+                        if ((sc_ent.byte_len % 2) != 0) return error.CorruptPack;
+                        const rows: usize = @intCast(sc_ent.byte_len / 2);
+                        if (i8_ent.byte_len != @as(u64, rows) * @as(u64, head_dim)) return error.CorruptPack;
+                        descs[s] = .{
+                            .rows = rows,
+                            .i8_file_off = sref.header.payload_offset + i8_ent.data_offset,
+                            .scale_file_off = sref.header.payload_offset + sc_ent.data_offset,
+                        };
+                    }
+                    backing = .{ .disk = descs };
                 }
+                errdefer freePleBacking(allocator, backing);
 
                 lw.ple = .{
                     .key_proj = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.ple.key_proj", .{l})),
@@ -570,7 +648,7 @@ pub const Qwen4Weights = struct {
                     .ngram_offsets = offs,
                     .ngram_vocab_sizes = vszs,
                     .ngram_spec = spec,
-                    .ngram_shards = shards,
+                    .ngram_backing = backing,
                 };
                 lw.ple_idx = self.num_ple_layers;
                 self.num_ple_layers += 1;
@@ -633,6 +711,11 @@ pub const Qwen4Weights = struct {
             loaded_layers = l + 1;
         }
 
+        if (self.ple_storage == .ram or self.num_ple_layers == 0) {
+            if (self.stream) |*s| s.deinit();
+            self.stream = null;
+        }
+
         return self;
     }
 
@@ -642,13 +725,12 @@ pub const Qwen4Weights = struct {
                 self.allocator.free(p.layer_multipliers);
                 self.allocator.free(p.ngram_offsets);
                 self.allocator.free(p.ngram_vocab_sizes);
-                self.allocator.free(p.ngram_shards);
+                freePleBacking(self.allocator, p.ngram_backing);
             }
         }
         self.allocator.free(self.layers);
         self.weights_arena.deinit(self.device);
-        hix2pack.Hix2PackStream.munmapReadOnly(self.mmap_buf);
-        self.stream.deinit();
+        if (self.stream) |*s| s.deinit();
     }
 };
 
@@ -754,6 +836,7 @@ pub const Qwen4Engine = struct {
     zero_host: []u8,
     host_ngram_rids: []u64,
     host_ngram_f16: []u16,
+    disk_ple_reader: ?ngram.DiskPleReader = null,
     total_prefill_tokens_computed: u64 = 0,
     total_decode_steps: u64 = 0,
     total_requests_completed: u64 = 0,
@@ -776,8 +859,20 @@ pub const Qwen4Engine = struct {
         const kernels = try loadQwen4Kernels(allocator, io, device, hsaco_dir);
         const drain_sig = try device.allocSignal(0);
         errdefer device.freeSignal(0, drain_sig);
-        var weights = try Qwen4Weights.initFromPack(allocator, device, mem_kind, pack_path);
+        var weights = try Qwen4Weights.initFromPack(allocator, device, mem_kind, pack_path, cfg.ple_storage);
         errdefer weights.deinit();
+
+        var disk_ple_reader: ?ngram.DiskPleReader = null;
+        if (weights.ple_storage == .disk and weights.num_ple_layers > 0) {
+            var max_hd: usize = 128;
+            for (weights.layers) |*lw| {
+                if (lw.ple) |*p| {
+                    max_hd = @max(max_hd, @as(usize, @intCast(p.ngram_spec.head_dim)));
+                }
+            }
+            disk_ple_reader = try ngram.DiskPleReader.init(allocator, weights.stream.?.fd, max_hd);
+        }
+        errdefer if (disk_ple_reader) |*dr| dr.deinit();
 
         const mc = &weights.mc;
         const max_m: usize = @intCast(cfg.max_chunk);
@@ -803,7 +898,7 @@ pub const Qwen4Engine = struct {
         const inter: usize = @intCast(mc.intermediate_size);
         const sh_inter: usize = @intCast(mc.shared_expert_intermediate_size);
         const vocab_size: usize = @intCast(mc.vocab_size);
-        const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) - 1) * 3;
+        const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) - 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
         const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) - 1);
         const blk_sz: usize = 16;
         const num_blocks: usize = (max_seq + blk_sz - 1) / blk_sz;
@@ -963,6 +1058,7 @@ pub const Qwen4Engine = struct {
             .zero_host = zero_host,
             .host_ngram_rids = host_ngram_rids,
             .host_ngram_f16 = host_ngram_f16,
+            .disk_ple_reader = disk_ple_reader,
         };
         eng.setEosTokens(mc.eosTokenSlice());
         return eng;
@@ -995,6 +1091,7 @@ pub const Qwen4Engine = struct {
         self.allocator.free(self.zero_host);
         self.allocator.free(self.host_ngram_rids);
         self.allocator.free(self.host_ngram_f16);
+        if (self.disk_ple_reader) |*dr| dr.deinit();
         if (gpu_idle) {
             self.scratch_arena.deinit(self.device);
             self.state_arena.deinit(self.device);
@@ -1285,7 +1382,10 @@ pub const Qwen4Engine = struct {
                     pw.ngram_offsets,
                     rids_slice,
                 );
-                try ngram.gatherInt8ShardsToF16(rids_slice, pw.ngram_shards, pw.ngram_spec, e_slice);
+                switch (pw.ngram_backing) {
+                    .ram => |rb| try ngram.gatherInt8ShardsToF16(rids_slice, rb.views, pw.ngram_spec, e_slice),
+                    .disk => |descs| try self.disk_ple_reader.?.gatherToF16(rids_slice, descs, pw.ngram_spec, e_slice),
+                }
                 try self.scratch_arena.copyIn(self.device, self.scratch.ple_e, std.mem.sliceAsBytes(e_slice));
 
                 try self.submitDense(self.scratch.ple_e.va, pw.key_proj.va, self.scratch.ple_key.va, m, HCH, mc.ple_embed_dim);
@@ -1316,7 +1416,7 @@ pub const Qwen4Engine = struct {
                     .m_tokens = m,
                     .total_dim = HCH,
                     .kernel_size = mc.ple_conv_kernel_size,
-                    .dilation = 3,
+                    .dilation = @max(@as(u32, 1), mc.ngram_size),
                     .update_state = 1,
                     .pad = 0,
                 };
@@ -2245,43 +2345,287 @@ pub fn runTestQwen4E2E(
     try pack_qwen4.writeSyntheticQwen4V5Safetensors(allocator, tmp_dir, 128, 256, 16, 4);
     _ = try pack_qwen4.packQwen4CheckpointAtomicOpts(allocator, tmp_dir, pack_path, false, out);
 
+    const prompt = [_]u32{ 5, 19, 42, 7, 99 };
+    var single_gen: [3]u32 = undefined;
+    const logits_ram = blk: {
+        var eng = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+            .max_seq_len = 64,
+            .max_chunk = 8,
+            .max_active_seqs = 2,
+            .served_model_name = "qwen4-e2e-synth",
+            .ple_storage = .ram,
+        });
+        defer eng.deinit();
+        if (eng.w.ple_storage != .ram) return error.VerificationFailed;
+
+        const vocab: usize = eng.w.mc.vocab_size;
+
+        // 1. Single-shot prefill on slot 0 -> read FP32 logits + 3 greedy decode steps
+        const sl0 = &eng.slots[0];
+        try eng.zeroSlotState(sl0);
+        sl0.history.clearRetainingCapacity();
+        try sl0.history.appendSlice(allocator, &prompt);
+        const single_tok0 = try eng.forwardChunk(sl0, &prompt, 0, true, .{ .max_tokens = 3, .temperature = 0.0 });
+        const logits_single = try allocator.alloc(f32, vocab);
+        errdefer allocator.free(logits_single);
+        try eng.scratch_arena.copyOut(device, std.mem.sliceAsBytes(logits_single), eng.scratch.logits);
+
+        single_gen[0] = single_tok0;
+        try sl0.history.append(allocator, single_tok0);
+        for (1..3) |step_i| {
+            const t = try eng.forwardChunk(sl0, sl0.history.items[sl0.history.items.len - 1 .. sl0.history.items.len], @intCast(5 + step_i - 1), true, .{});
+            single_gen[step_i] = t;
+            try sl0.history.append(allocator, t);
+        }
+
+        // 2. Chunked prefill (chunks [0..3] then [3..5]) on slot 1 -> compare logits + 3 decode steps
+        const sl1 = &eng.slots[1];
+        try eng.zeroSlotState(sl1);
+        sl1.history.clearRetainingCapacity();
+        try sl1.history.appendSlice(allocator, &prompt);
+        _ = try eng.forwardChunk(sl1, prompt[0..3], 0, false, .{});
+        const chunk_tok0 = try eng.forwardChunk(sl1, prompt[3..5], 3, true, .{ .max_tokens = 3, .temperature = 0.0 });
+        const logits_chunked = try allocator.alloc(f32, vocab);
+        defer allocator.free(logits_chunked);
+        try eng.scratch_arena.copyOut(device, std.mem.sliceAsBytes(logits_chunked), eng.scratch.logits);
+
+        var num: f64 = 0.0;
+        var den: f64 = 0.0;
+        for (logits_single, logits_chunked) |a, b| {
+            if (!std.math.isFinite(a) or !std.math.isFinite(b)) {
+                try out.print("[FAIL] qwen4_e2e_logits: non-finite logit observed\n", .{});
+                return error.VerificationFailed;
+            }
+            const da = @as(f64, a) - @as(f64, b);
+            num += da * da;
+            den += @as(f64, a) * @as(f64, a);
+        }
+        const rel_l2: f64 = if (den > 0.0) @sqrt(num / den) else @sqrt(num);
+        if (!(rel_l2 <= 5e-3) or !std.math.isFinite(rel_l2) or !(den > 0.0)) {
+            try out.print("[FAIL] qwen4_e2e_chunked_vs_single: rel_l2={e:.3} den={e:.3}\n", .{ rel_l2, den });
+            return error.VerificationFailed;
+        }
+
+        var chunk_gen: [3]u32 = undefined;
+        chunk_gen[0] = chunk_tok0;
+        try sl1.history.append(allocator, chunk_tok0);
+        for (1..3) |step_i| {
+            const t = try eng.forwardChunk(sl1, sl1.history.items[sl1.history.items.len - 1 .. sl1.history.items.len], @intCast(5 + step_i - 1), true, .{});
+            chunk_gen[step_i] = t;
+            try sl1.history.append(allocator, t);
+        }
+        sl0.history.clearRetainingCapacity();
+        sl1.history.clearRetainingCapacity();
+
+        // 3. EngineBackend enqueue/step/takeDeltas check
+        const req_id = try eng.backend().enqueue(&prompt, &.{}, .{ .max_tokens = 3, .temperature = 0.0 }, null);
+        var sched_gen = std.ArrayList(u32).empty;
+        defer sched_gen.deinit(allocator);
+        var loops: usize = 0;
+        while (eng.backend().hasActiveWork() and loops < 32) : (loops += 1) {
+            _ = try eng.backend().step();
+            const ds = try eng.backend().takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| {
+                if (d.req_id == req_id) try sched_gen.append(allocator, d.token_id);
+            }
+        }
+        if (sched_gen.items.len == 0 or sched_gen.items[0] != single_gen[0]) {
+            try out.print("[FAIL] qwen4_e2e_backend: unexpected generated tokens\n", .{});
+            return error.VerificationFailed;
+        }
+
+        try out.print(
+            "[PASS] qwen4_e2e_forward (4L synth, chunk3+2 vs single5 rel_l2={e:.3}, single={d},{d},{d}, chunk={d},{d},{d})\n",
+            .{ rel_l2, single_gen[0], single_gen[1], single_gen[2], chunk_gen[0], chunk_gen[1], chunk_gen[2] },
+        );
+
+        // 4. HTTP loopback SSE check through EngineBackend
+        const srv_cfg = io_uring_http.ServerConfig{
+            .served_model_name = "qwen4-e2e-synth",
+            .chat_template = .chatml,
+            .default_eos_id = eng.w.mc.eos_token_id,
+        };
+        try runQwen4ServerLoopbackCheck(allocator, eng, null, srv_cfg, out);
+        break :blk logits_single;
+    };
+    defer allocator.free(logits_ram);
+
+    // 5. Verify disk PLE mode matches RAM PLE mode identically on synthetic 4L pack
+    {
+        var eng_disk = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+            .max_seq_len = 64,
+            .max_chunk = 8,
+            .max_active_seqs = 1,
+            .served_model_name = "qwen4-e2e-synth",
+            .ple_storage = .disk,
+        });
+        defer eng_disk.deinit();
+        if (eng_disk.w.ple_storage != .disk) return error.VerificationFailed;
+
+        const sl0 = &eng_disk.slots[0];
+        try eng_disk.zeroSlotState(sl0);
+        sl0.history.clearRetainingCapacity();
+        try sl0.history.appendSlice(allocator, &prompt);
+
+        var disk_gen: [3]u32 = undefined;
+        disk_gen[0] = try eng_disk.forwardChunk(sl0, &prompt, 0, true, .{ .max_tokens = 3, .temperature = 0.0 });
+        const logits_disk = try allocator.alloc(f32, eng_disk.w.mc.vocab_size);
+        defer allocator.free(logits_disk);
+        try eng_disk.scratch_arena.copyOut(device, std.mem.sliceAsBytes(logits_disk), eng_disk.scratch.logits);
+
+        try sl0.history.append(allocator, disk_gen[0]);
+        for (1..3) |step_i| {
+            const t = try eng_disk.forwardChunk(sl0, sl0.history.items[sl0.history.items.len - 1 .. sl0.history.items.len], @intCast(5 + step_i - 1), true, .{});
+            disk_gen[step_i] = t;
+            try sl0.history.append(allocator, t);
+        }
+        sl0.history.clearRetainingCapacity();
+
+        var num_d: f64 = 0.0;
+        var den_d: f64 = 0.0;
+        for (logits_ram, logits_disk) |a, b| {
+            const da = @as(f64, a) - @as(f64, b);
+            num_d += da * da;
+            den_d += @as(f64, a) * @as(f64, a);
+        }
+        const disk_rel_l2: f64 = if (den_d > 0.0) @sqrt(num_d / den_d) else @sqrt(num_d);
+        if (!(disk_rel_l2 <= 1e-6) or !std.mem.eql(u32, &single_gen, &disk_gen)) {
+            try out.print("[FAIL] qwen4_e2e_ple_ram_vs_disk: rel_l2={e:.3} ram={any} disk={any}\n", .{ disk_rel_l2, single_gen, disk_gen });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] qwen4_e2e_ple_ram_vs_disk (rel_l2={e:.3}, 3/3 tok exact)\n", .{disk_rel_l2});
+    }
+    try out.flush();
+}
+
+pub fn runRealQwen4Suite(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    mem_kind: hal.MemKind,
+    pack_path: []const u8,
+    tokenizer_path: ?[]const u8,
+    max_seq_len: u32,
+    max_chunk: u32,
+    ple_storage: PleStorageMode,
+    out: anytype,
+) !void {
     var eng = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
-        .max_seq_len = 64,
-        .max_chunk = 8,
+        .max_seq_len = max_seq_len,
+        .max_chunk = max_chunk,
         .max_active_seqs = 2,
-        .served_model_name = "qwen4-e2e-synth",
+        .ple_storage = ple_storage,
     });
     defer eng.deinit();
 
-    const vocab: usize = eng.w.mc.vocab_size;
-    const prompt = [_]u32{ 5, 19, 42, 7, 99 };
+    const total_vram_mb = (eng.w.weights_arena.offset + eng.state_arena.offset + eng.scratch_arena.offset) / (1024 * 1024);
+    const ple_shards: usize = if (eng.w.num_ple_layers > 0) @intCast(eng.w.mc.split_ngram_parts) else 0;
+    const ple_mib: u64 = eng.w.ple_total_bytes / (1024 * 1024);
+    try out.print("[REAL] Qwen4-35B-A3B loaded: layers={d} vocab={d} experts={d} ple_shards={d} ple_storage={s} ple_mib={d} total_vram={d} MiB\n", .{
+        eng.w.layers.len,
+        eng.w.mc.vocab_size,
+        eng.w.mc.n_routed_experts,
+        ple_shards,
+        @tagName(eng.w.ple_storage),
+        ple_mib,
+        total_vram_mb,
+    });
+    try out.flush();
 
-    // 1. Single-shot prefill on slot 0 -> read FP32 logits + 3 greedy decode steps
+    var opt_tok: ?tokenizer_mod.BpeTokenizer = if (tokenizer_path) |tp| try tokenizer_mod.BpeTokenizer.loadFromFile(allocator, tp) else null;
+    defer if (opt_tok) |*t| t.deinit();
+
+    const fallback_p1 = [_]u32{ 760, 6511, 314, 9338, 369 }; // "The capital of France is"
+    var owned_p1: ?[]u32 = null;
+    defer if (owned_p1) |p| allocator.free(p);
+    var p1_ids: []const u32 = &fallback_p1;
+
+    const p1_text = "The capital of France is";
+    const chat_text = "<|im_start|>user\nWhat is 15 * 17? Answer with just the number.<|im_end|>\n<|im_start|>assistant\n";
+    if (opt_tok) |*tok| {
+        const enc1 = try tok.encode(allocator, p1_text, false);
+        owned_p1 = enc1;
+        p1_ids = enc1;
+        const dec1 = try tok.decode(allocator, enc1, false);
+        defer allocator.free(dec1);
+        if (!std.mem.eql(u8, dec1, p1_text)) {
+            try out.print("[FAIL] real_qwen4_tokenizer_roundtrip (p1): got '{s}'\n", .{dec1});
+            return error.VerificationFailed;
+        }
+        const enc_c = try tok.encode(allocator, chat_text, false);
+        defer allocator.free(enc_c);
+        const dec_c = try tok.decode(allocator, enc_c, false);
+        defer allocator.free(dec_c);
+        if (!std.mem.eql(u8, dec_c, chat_text)) {
+            try out.print("[FAIL] real_qwen4_tokenizer_roundtrip (chat): got '{s}'\n", .{dec_c});
+            return error.VerificationFailed;
+        }
+        try out.print("[REAL_TOK] prompt=\"{s}\" ids=[", .{p1_text});
+        for (enc1, 0..) |tid, i| {
+            if (i > 0) try out.print(",", .{});
+            try out.print("{d}", .{tid});
+        }
+        try out.print("]\n", .{});
+        try out.flush();
+    }
+
+    const vocab: usize = eng.w.mc.vocab_size;
+    const gen_n: usize = 16;
+    var gen1: [16]u32 = undefined;
+
+    // 1. Single-pass prefill + 16 greedy decode steps on slot 0
     const sl0 = &eng.slots[0];
     try eng.zeroSlotState(sl0);
     sl0.history.clearRetainingCapacity();
-    try sl0.history.appendSlice(allocator, &prompt);
-    const single_tok0 = try eng.forwardChunk(sl0, &prompt, 0, true, .{ .max_tokens = 3, .temperature = 0.0 });
+    try sl0.history.appendSlice(allocator, p1_ids);
+
+    const t_pf0 = util.common.nowNs();
+    gen1[0] = try eng.forwardChunk(sl0, p1_ids, 0, true, .{});
+    const t_pf1 = util.common.nowNs();
+    const pf_ms: f64 = @as(f64, @floatFromInt(t_pf1 - t_pf0)) / 1.0e6;
+
     const logits_single = try allocator.alloc(f32, vocab);
     defer allocator.free(logits_single);
     try eng.scratch_arena.copyOut(device, std.mem.sliceAsBytes(logits_single), eng.scratch.logits);
 
-    var single_gen: [3]u32 = undefined;
-    single_gen[0] = single_tok0;
-    try sl0.history.append(allocator, single_tok0);
-    for (1..3) |step_i| {
-        const t = try eng.forwardChunk(sl0, sl0.history.items[sl0.history.items.len - 1 .. sl0.history.items.len], @intCast(5 + step_i - 1), true, .{});
-        single_gen[step_i] = t;
+    try sl0.history.append(allocator, gen1[0]);
+    const t_dc0 = util.common.nowNs();
+    for (1..gen_n) |step_i| {
+        const cur = sl0.history.items[sl0.history.items.len - 1 .. sl0.history.items.len];
+        const t = try eng.forwardChunk(sl0, cur, @intCast(p1_ids.len + step_i - 1), true, .{});
+        gen1[step_i] = t;
         try sl0.history.append(allocator, t);
     }
+    const t_dc1 = util.common.nowNs();
+    const dc_ms: f64 = @as(f64, @floatFromInt(t_dc1 - t_dc0)) / 1.0e6;
+    const ms_per_tok: f64 = dc_ms / @as(f64, @floatFromInt(gen_n - 1));
+    const tok_s: f64 = 1000.0 / ms_per_tok;
 
-    // 2. Chunked prefill (chunks [0..3] then [3..5]) on slot 1 -> compare logits + 3 decode steps
+    const dec_gen1: ?[]u8 = if (opt_tok) |*tok| try tok.decode(allocator, &gen1, false) else null;
+    defer if (dec_gen1) |d| allocator.free(d);
+    try out.print("[PASS] real_qwen4_gen (16 tok, prefill={d:.2} ms, decode={d:.2} ms/tok {d:.2} tok/s): ids=[", .{
+        pf_ms, ms_per_tok, tok_s,
+    });
+    for (gen1, 0..) |tid, i| {
+        if (i > 0) try out.print(",", .{});
+        try out.print("{d}", .{tid});
+    }
+    try out.print("] text=\"{s}\"\n", .{dec_gen1 orelse "<no-tokenizer>"});
+    try out.flush();
+
+    // 2. Chunked prefill parity ([0..split], [split..]) on slot 1
+    const split: usize = @min(@as(usize, 3), p1_ids.len - 1);
     const sl1 = &eng.slots[1];
     try eng.zeroSlotState(sl1);
     sl1.history.clearRetainingCapacity();
-    try sl1.history.appendSlice(allocator, &prompt);
-    _ = try eng.forwardChunk(sl1, prompt[0..3], 0, false, .{});
-    const chunk_tok0 = try eng.forwardChunk(sl1, prompt[3..5], 3, true, .{ .max_tokens = 3, .temperature = 0.0 });
+    try sl1.history.appendSlice(allocator, p1_ids);
+    _ = try eng.forwardChunk(sl1, p1_ids[0..split], 0, false, .{});
+    var chunk_gen: [4]u32 = undefined;
+    chunk_gen[0] = try eng.forwardChunk(sl1, p1_ids[split..], @intCast(split), true, .{});
     const logits_chunked = try allocator.alloc(f32, vocab);
     defer allocator.free(logits_chunked);
     try eng.scratch_arena.copyOut(device, std.mem.sliceAsBytes(logits_chunked), eng.scratch.logits);
@@ -2290,7 +2634,7 @@ pub fn runTestQwen4E2E(
     var den: f64 = 0.0;
     for (logits_single, logits_chunked) |a, b| {
         if (!std.math.isFinite(a) or !std.math.isFinite(b)) {
-            try out.print("[FAIL] qwen4_e2e_logits: non-finite logit observed\n", .{});
+            try out.print("[FAIL] real_qwen4_logits: non-finite logit observed\n", .{});
             return error.VerificationFailed;
         }
         const da = @as(f64, a) - @as(f64, b);
@@ -2298,51 +2642,61 @@ pub fn runTestQwen4E2E(
         den += @as(f64, a) * @as(f64, a);
     }
     const rel_l2: f64 = if (den > 0.0) @sqrt(num / den) else @sqrt(num);
-    if (!(rel_l2 <= 5e-3) or !std.math.isFinite(rel_l2) or !(den > 0.0)) {
-        try out.print("[FAIL] qwen4_e2e_chunked_vs_single: rel_l2={e:.3} den={e:.3}\n", .{ rel_l2, den });
-        return error.VerificationFailed;
-    }
-
-    var chunk_gen: [3]u32 = undefined;
-    chunk_gen[0] = chunk_tok0;
-    try sl1.history.append(allocator, chunk_tok0);
-    for (1..3) |step_i| {
-        const t = try eng.forwardChunk(sl1, sl1.history.items[sl1.history.items.len - 1 .. sl1.history.items.len], @intCast(5 + step_i - 1), true, .{});
+    try sl1.history.append(allocator, chunk_gen[0]);
+    for (1..chunk_gen.len) |step_i| {
+        const cur = sl1.history.items[sl1.history.items.len - 1 .. sl1.history.items.len];
+        const t = try eng.forwardChunk(sl1, cur, @intCast(p1_ids.len + step_i - 1), true, .{});
         chunk_gen[step_i] = t;
         try sl1.history.append(allocator, t);
     }
-    sl0.history.clearRetainingCapacity();
-    sl1.history.clearRetainingCapacity();
-
-    // 3. EngineBackend enqueue/step/takeDeltas check
-    const req_id = try eng.backend().enqueue(&prompt, &.{}, .{ .max_tokens = 3, .temperature = 0.0 }, null);
-    var sched_gen = std.ArrayList(u32).empty;
-    defer sched_gen.deinit(allocator);
-    var loops: usize = 0;
-    while (eng.backend().hasActiveWork() and loops < 32) : (loops += 1) {
-        _ = try eng.backend().step();
-        const ds = try eng.backend().takeDeltas(allocator);
-        defer allocator.free(ds);
-        for (ds) |d| {
-            if (d.req_id == req_id) try sched_gen.append(allocator, d.token_id);
-        }
-    }
-    if (sched_gen.items.len == 0 or sched_gen.items[0] != single_gen[0]) {
-        try out.print("[FAIL] qwen4_e2e_backend: unexpected generated tokens\n", .{});
+    if (!(rel_l2 <= 5e-3) or !std.math.isFinite(rel_l2) or !(den > 0.0) or !std.mem.eql(u32, gen1[0..4], &chunk_gen)) {
+        try out.print(
+            "[FAIL] real_qwen4_chunk_parity: rel_l2={e:.3} den={e:.3} single={d},{d},{d},{d} chunk={d},{d},{d},{d}\n",
+            .{ rel_l2, den, gen1[0], gen1[1], gen1[2], gen1[3], chunk_gen[0], chunk_gen[1], chunk_gen[2], chunk_gen[3] },
+        );
         return error.VerificationFailed;
     }
-
-    try out.print(
-        "[PASS] qwen4_e2e_forward (4L synth, chunk3+2 vs single5 rel_l2={e:.3}, single={d},{d},{d}, chunk={d},{d},{d})\n",
-        .{ rel_l2, single_gen[0], single_gen[1], single_gen[2], chunk_gen[0], chunk_gen[1], chunk_gen[2] },
-    );
-
-    // 4. HTTP loopback SSE check through EngineBackend
-    const srv_cfg = io_uring_http.ServerConfig{
-        .served_model_name = "qwen4-e2e-synth",
-        .chat_template = .chatml,
-        .default_eos_id = eng.w.mc.eos_token_id,
-    };
-    try runQwen4ServerLoopbackCheck(allocator, eng, null, srv_cfg, out);
+    try out.print("[PASS] real_qwen4_chunk_parity (chunk{d}+{d} vs single{d} rel_l2={e:.3}, 4/4 tok exact)\n", .{
+        split, p1_ids.len - split, p1_ids.len, rel_l2,
+    });
     try out.flush();
+
+    // 3. Optional ChatML arithmetic sanity check (if tokenizer is present)
+    if (opt_tok) |*tok| {
+        const c_ids = try tok.encode(allocator, chat_text, false);
+        defer allocator.free(c_ids);
+        try eng.zeroSlotState(sl0);
+        sl0.history.clearRetainingCapacity();
+        try sl0.history.appendSlice(allocator, c_ids);
+
+        var chat_gen = std.ArrayList(u32).empty;
+        defer chat_gen.deinit(allocator);
+        const first_c = try eng.forwardChunk(sl0, c_ids, 0, true, .{});
+        if (!tok.isEos(first_c) and !eng.w.mc.isEosToken(first_c)) {
+            try chat_gen.append(allocator, first_c);
+            try sl0.history.append(allocator, first_c);
+            for (1..24) |step_i| {
+                const cur = sl0.history.items[sl0.history.items.len - 1 .. sl0.history.items.len];
+                const t = try eng.forwardChunk(sl0, cur, @intCast(c_ids.len + step_i - 1), true, .{});
+                if (tok.isEos(t) or eng.w.mc.isEosToken(t)) break;
+                try chat_gen.append(allocator, t);
+                try sl0.history.append(allocator, t);
+            }
+        }
+        const chat_out = try tok.decode(allocator, chat_gen.items, true);
+        defer allocator.free(chat_out);
+        if (std.mem.indexOf(u8, chat_out, "255") == null) {
+            try out.print("[FAIL] real_qwen4_chat (in_tok={d}, out_tok={d}): expected '255' in \"{s}\"\n", .{
+                c_ids.len, chat_gen.items.len, chat_out,
+            });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] real_qwen4_chat (in_tok={d}, out_tok={d}): \"{s}\"\n", .{
+            c_ids.len, chat_gen.items.len, chat_out,
+        });
+        try out.flush();
+    }
+
+    sl0.history.clearRetainingCapacity();
+    sl1.history.clearRetainingCapacity();
 }

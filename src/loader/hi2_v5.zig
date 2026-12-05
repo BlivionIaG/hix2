@@ -8,11 +8,11 @@ const util = @import("util");
 pub const ROW_GROUP: u32 = abi.HIX2_HI2V5_R_GROUP;
 
 /// Normative signed `int8` Lloyd-Max N(0,1) codebooks (ascending logical code order).
-pub const GAUSS_LM_I8_2 = [4]i8{ -127, -38, 38, 127 };
-pub const GAUSS_LM_I8_3 = [8]i8{ -127, -79, -45, -14, 14, 45, 79, 127 };
+pub const GAUSS_LM_I8_2 = [4]i8{ -127, -48, 48, 127 };
+pub const GAUSS_LM_I8_3 = [8]i8{ -127, -79, -46, -15, 15, 46, 79, 127 };
 pub const GAUSS_LM_I8_4 = [16]i8{
-    -127, -96, -75, -58, -44, -31, -18, -6,
-    6,    18,  31,  44,  58,  75,  96,  127,
+    -127, -99, -77, -60, -45, -32, -19, -6,
+    6,    19,  32,  45,  60,  77,  99,  127,
 };
 
 pub const HI2_V5_BLOB_MAGIC: [8]u8 = "HI2BLOB2".*;
