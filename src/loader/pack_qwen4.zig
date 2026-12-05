@@ -77,7 +77,7 @@ fn computePackSourceId(
     gen_json_bytes: ?[]const u8,
 ) ![32]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update(if (validate_prod_dims) "prod1:" else "prod0:");
+    h.update(if (validate_prod_dims) "qwen4v2:prod1:" else "qwen4v2:prod0:");
     h.update(dir.dir_path);
     h.update("\x00");
     h.update(cfg_json_bytes);

@@ -26,6 +26,7 @@ pub const BpeTokenizer = struct {
     eos_ids: [4]u32 = .{ 0, 0, 0, 0 },
     eos_count: u8 = 0,
     image_token_id: ?u32 = null,
+    single_digit_numbers: bool = false,
 
     // Precomputed ByteLevel bijection
     byte_to_utf8: [256][4]u8,
@@ -238,6 +239,11 @@ pub const BpeTokenizer = struct {
             self.byte_to_id[b] = self.vocab.get(sym);
         }
 
+        // Parse pre_tokenizer regex hint (single-digit \p{N}| e.g. Qwen4 vs default \p{N}{1,3})
+        if (root.get("pre_tokenizer")) |pt_val| {
+            self.single_digit_numbers = hasSingleDigitRegex(pt_val);
+        }
+
         // Parse merges (supports both `"A B"` string and `["A", "B"]` 2-elem array)
         if (model_obj.get("merges")) |m_val| {
             const m_arr = switch (m_val) {
@@ -353,8 +359,9 @@ pub const BpeTokenizer = struct {
     }
 
     fn encodeNormalSpan(self: *const BpeTokenizer, allocator: std.mem.Allocator, span: []const u8, out: *std.ArrayList(u32)) !void {
-        // Stage 1 + Stage 2: isolate \p{N}{1,3} and CJK/Kana runs (exact HF Sequence pretokenizer),
+        // Stage 1 + Stage 2: isolate \p{N}{1,3} (or \p{N} for Qwen4) and CJK/Kana runs (exact HF Sequence pretokenizer),
         // then apply Stage 3 ByteLevel regex splitting within remaining chunks.
+        const max_digits: usize = if (self.single_digit_numbers) 1 else 3;
         var idx: usize = 0;
         var rem_start: usize = 0;
         while (idx < span.len) {
@@ -365,7 +372,7 @@ pub const BpeTokenizer = struct {
                 if (idx > rem_start) try self.pretokStage3(allocator, span[rem_start..idx], out);
                 var count: usize = 0;
                 const num_start = idx;
-                while (idx < span.len and count < 3) {
+                while (idx < span.len and count < max_digits) {
                     const cl = std.unicode.utf8ByteSequenceLength(span[idx]) catch 1;
                     const sl = @min(cl, span.len - idx);
                     const ncp = decodeUtf8Safe(span[idx..][0..sl]);
@@ -667,6 +674,28 @@ pub const BpeTokenizer = struct {
     };
 };
 
+fn hasSingleDigitRegex(val: std.json.Value) bool {
+    switch (val) {
+        .string => |s| {
+            return std.mem.indexOf(u8, s, "\\p{N}|") != null and std.mem.indexOf(u8, s, "\\p{N}{") == null;
+        },
+        .array => |arr| {
+            for (arr.items) |it| {
+                if (hasSingleDigitRegex(it)) return true;
+            }
+            return false;
+        },
+        .object => |obj| {
+            var it = obj.iterator();
+            while (it.next()) |e| {
+                if (hasSingleDigitRegex(e.value_ptr.*)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
 fn validUtf8PrefixLen(bytes: []const u8) usize {
     var i: usize = 0;
     while (i < bytes.len) {
@@ -848,4 +877,45 @@ test "BpeTokenizer recognizes ChatML multi-EOS and Qwen4 image_pad special token
     try std.testing.expect(tok.isEos(248046));
     try std.testing.expect(!tok.isEos(0));
     try std.testing.expectEqual(@as(?u32, 248056), tok.image_token_id);
+}
+
+test "BpeTokenizer single-digit \\p{N}| regex pretokenizer splits multi-digit runs" {
+    const allocator = std.testing.allocator;
+    const single_digit_json =
+        \\{
+        \\  "pre_tokenizer": {
+        \\    "type": "Sequence",
+        \\    "pretokenizers": [
+        \\      {"type": "Split", "pattern": {"Regex": "|\\p{N}|"}}
+        \\    ]
+        \\  },
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {"1": 16, "5": 20, "15": 99},
+        \\    "merges": [["1", "5"]]
+        \\  }
+        \\}
+    ;
+    var tok_q4 = try BpeTokenizer.loadFromSlice(allocator, single_digit_json);
+    defer tok_q4.deinit();
+    try std.testing.expect(tok_q4.single_digit_numbers);
+    const ids_q4 = try tok_q4.encode(allocator, "15", false);
+    defer allocator.free(ids_q4);
+    try std.testing.expectEqualSlices(u32, &.{ 16, 20 }, ids_q4);
+
+    const grouped_digit_json =
+        \\{
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {"1": 16, "5": 20, "15": 99},
+        \\    "merges": [["1", "5"]]
+        \\  }
+        \\}
+    ;
+    var tok_def = try BpeTokenizer.loadFromSlice(allocator, grouped_digit_json);
+    defer tok_def.deinit();
+    try std.testing.expect(!tok_def.single_digit_numbers);
+    const ids_def = try tok_def.encode(allocator, "15", false);
+    defer allocator.free(ids_def);
+    try std.testing.expectEqualSlices(u32, &.{99}, ids_def);
 }

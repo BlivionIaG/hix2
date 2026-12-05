@@ -209,6 +209,17 @@ void hix2_v5_unrot_out_128(Hix2UnrotOut128Args args) {
 #endif
 }
 
+__device__ __forceinline__ uint16_t v5_scale_to_f16(int32_t acc, float rs, float xs) {
+    float prod = static_cast<float>(acc) * (rs * xs);
+#if defined(HIX2_RDNA)
+    // Optimization barrier prevents LLVM from contracting acc1..3 / GEMM into
+    // single-rounded v_fma_mixlo_f16 while leaving hoisted acc0 double-rounded
+    // (v_mul_f32 + v_cvt_f16_f32), guaranteeing bitwise-identical chunked prefill.
+    asm volatile("" : "+v"(prod));
+#endif
+    return hix2_f2h_bits(prod);
+}
+
 // ---------------------------------------------------------------------------
 // 3. Zero-LDS Decode GEMV A8 (R_GROUP=64 uniform blocks, sdot4, plain8 + 2/3/4b)
 // ---------------------------------------------------------------------------
@@ -434,10 +445,11 @@ void hix2_v5_gemv_a8(Hix2V5GemvA8Args args) {
         if (n_m > 3u) out32[(out_row_base + 3ull) * out_stride + row] = static_cast<float>(acc3) * (rs * x_sc[m_base + 3u]);
     } else {
         G_PTR(uint16_t) __restrict__ out16 = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
-        out16[(out_row_base + 0ull) * out_stride + row] = hix2_f2h_bits(static_cast<float>(acc0) * (rs * x_sc[m_base + 0u]));
-        if (n_m > 1u) out16[(out_row_base + 1ull) * out_stride + row] = hix2_f2h_bits(static_cast<float>(acc1) * (rs * x_sc[m_base + 1u]));
-        if (n_m > 2u) out16[(out_row_base + 2ull) * out_stride + row] = hix2_f2h_bits(static_cast<float>(acc2) * (rs * x_sc[m_base + 2u]));
-        if (n_m > 3u) out16[(out_row_base + 3ull) * out_stride + row] = hix2_f2h_bits(static_cast<float>(acc3) * (rs * x_sc[m_base + 3u]));
+        const float xs0 = x_sc[m_base + 0u];
+        out16[(out_row_base + 0ull) * out_stride + row] = v5_scale_to_f16(acc0, rs, xs0);
+        if (n_m > 1u) out16[(out_row_base + 1ull) * out_stride + row] = v5_scale_to_f16(acc1, rs, x_sc[m_base + 1u]);
+        if (n_m > 2u) out16[(out_row_base + 2ull) * out_stride + row] = v5_scale_to_f16(acc2, rs, x_sc[m_base + 2u]);
+        if (n_m > 3u) out16[(out_row_base + 3ull) * out_stride + row] = v5_scale_to_f16(acc3, rs, x_sc[m_base + 3u]);
     }
 #endif
 }
@@ -674,8 +686,8 @@ void hix2_v5_gemm_a8(Hix2V5GemmA8Args args) {
                     if (pid >= 0) {
                         const float xm = sh_xsc[m];
                         const int64_t roff = static_cast<int64_t>(pid) * out_stride;
-                        if (valid0) out16[roff + row0] = hix2_f2h_bits(static_cast<float>(acc[m][0]) * (sc0 * xm));
-                        if (valid1) out16[roff + row1] = hix2_f2h_bits(static_cast<float>(acc[m][1]) * (sc1 * xm));
+                        if (valid0) out16[roff + row0] = v5_scale_to_f16(acc[m][0], sc0, xm);
+                        if (valid1) out16[roff + row1] = v5_scale_to_f16(acc[m][1], sc1, xm);
                     }
                 }
             }
