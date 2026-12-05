@@ -103,6 +103,42 @@ pub fn writeAllFd(fd: linux.fd_t, data: []const u8) !void {
     }
 }
 
+pub fn readExactFd(fd: linux.fd_t, dst: []u8) !void {
+    var got: usize = 0;
+    while (got < dst.len) {
+        const rc = linux.read(fd, dst[got..].ptr, dst.len - got);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.ReadFailed;
+        if (rc == 0) return error.UnexpectedEof;
+        got += rc;
+    }
+}
+
+var tmp_dir_seq_counter: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
+pub fn createPrivateTmpDir(allocator: std.mem.Allocator, prefix: []const u8) ![]u8 {
+    const pid: u32 = @intCast(linux.getpid());
+    for (0..256) |_| {
+        const seq = tmp_dir_seq_counter.fetchAdd(1, .monotonic);
+        const dir_z = try std.fmt.allocPrintSentinel(allocator, "{s}_{d}_{d}", .{ prefix, pid, seq }, 0);
+        const rc = linux.mkdir(dir_z.ptr, 0o700);
+        const err = linux.errno(rc);
+        if (err == .SUCCESS) {
+            const out_dir = allocator.dupe(u8, dir_z) catch |e| {
+                _ = linux.rmdir(dir_z.ptr);
+                allocator.free(dir_z);
+                return e;
+            };
+            allocator.free(dir_z);
+            return out_dir;
+        }
+        allocator.free(dir_z);
+        if (err != .EXIST) return error.MkdirFailed;
+    }
+    return error.TooManyTmpRetries;
+}
+
 pub fn preadExactFd(fd: linux.fd_t, dst: []u8, offset: u64) !void {
     var off: usize = 0;
     while (off < dst.len) {

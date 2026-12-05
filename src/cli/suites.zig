@@ -395,11 +395,7 @@ pub fn loadDsparkKernels(
     device: hal.DeviceHAL,
     hsaco_dir: []const u8,
 ) !dspark.DsparkKernels {
-    var path_buf: [512]u8 = undefined;
-    const ds_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_dspark.hsaco", .{hsaco_dir});
-    const ds_elf = try std.Io.Dir.cwd().readFileAlloc(io, ds_path, allocator, .limited(16 * 1024 * 1024));
-    defer allocator.free(ds_elf);
-    const ds_mod = try device.loadHsaco(0, ds_elf);
+    const ds_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_dspark.hsaco");
     return .{
         .mix_rms = try device.getKernel(ds_mod, "hix2_dspark_mix_rms"),
         .embed_block = try device.getKernel(ds_mod, "hix2_dspark_embed_block"),

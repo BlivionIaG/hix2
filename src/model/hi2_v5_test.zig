@@ -21,16 +21,8 @@ pub fn loadHi2V5Kernels(
     device: hal.DeviceHAL,
     hsaco_dir: []const u8,
 ) !Hi2V5Kernels {
-    var path_buf: [512]u8 = undefined;
-    const v5_path = try std.fmt.bufPrint(&path_buf, "{s}/hi2_v5.hsaco", .{hsaco_dir});
-    const v5_elf = try std.Io.Dir.cwd().readFileAlloc(io, v5_path, allocator, .limited(8 * 1024 * 1024));
-    defer allocator.free(v5_elf);
-    const v5_mod = try device.loadHsaco(0, v5_elf);
-
-    const pa8_path = try std.fmt.bufPrint(&path_buf, "{s}/hi2_prefill_a8.hsaco", .{hsaco_dir});
-    const pa8_elf = try std.Io.Dir.cwd().readFileAlloc(io, pa8_path, allocator, .limited(8 * 1024 * 1024));
-    defer allocator.free(pa8_elf);
-    const pa8_mod = try device.loadHsaco(0, pa8_elf);
+    const v5_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_v5.hsaco");
+    const pa8_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_prefill_a8.hsaco");
 
     return .{
         .fwht_quant_i8 = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8"),

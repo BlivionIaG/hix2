@@ -9,6 +9,7 @@ const safetensors = @import("loader/safetensors.zig");
 const hi2 = @import("loader/hi2_repack.zig");
 const hix2pack = @import("loader/hix2pack.zig");
 const pack_inkling2 = @import("loader/pack_inkling2.zig");
+const pack_inkling2_test = @import("loader/pack_inkling2_test.zig");
 const hf_hub = @import("loader/hf_hub.zig");
 const model_config = @import("loader/model_config.zig");
 const model_resolver = @import("loader/model_resolver.zig");
@@ -21,20 +22,26 @@ const layer0 = @import("model/inkling2/layer0.zig");
 const hi2_v5_test = @import("model/hi2_v5_test.zig");
 const qwen4_test = @import("model/qwen4/test_ops.zig");
 const qwen4_runner = @import("model/qwen4/runner.zig");
+const qwen4_e2e_test = @import("model/qwen4/e2e_test.zig");
 const cfg = @import("model/inkling2/config.zig").Inkling2Config;
 const decode = @import("model/inkling2/decode.zig");
+const decode_test = @import("model/inkling2/decode_test.zig");
 const prefill = @import("model/inkling2/prefill.zig");
 const prefill_test = @import("model/inkling2/prefill_test.zig");
 const batched_decode = @import("model/inkling2/batched_decode.zig");
+const batched_decode_test = @import("model/inkling2/batched_decode_test.zig");
 const dspark = @import("model/inkling2/dspark.zig");
+const dspark_test = @import("model/inkling2/dspark_test.zig");
 const multimodal_decode = @import("server/multimodal_decode.zig");
 const openai_anthropic = @import("server/openai_anthropic.zig");
 const io_uring_http = @import("server/io_uring_http.zig");
 const continuous_batch = @import("sched/continuous_batch.zig");
+const continuous_batch_bench = @import("sched/continuous_batch_bench.zig");
 const p2p_tp = @import("sched/p2p_tp.zig");
 const ebpf_monitor = @import("sched/ebpf_monitor.zig");
 const vcn = @import("hal/vcn.zig");
 const vision = @import("model/vision_host.zig");
+const vision_test = @import("model/vision_host_test.zig");
 const cli_suites = @import("cli/suites.zig");
 const cli_serve = @import("cli/serve.zig");
 
@@ -591,7 +598,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (run_test_loader) {
-        try pack_inkling2.runLoaderSelfTest(allocator, model_dir_path, out);
+        try pack_inkling2_test.runLoaderSelfTest(allocator, model_dir_path, out);
         if (tokenizer_path) |tp| {
             try tokenizer.runTokenizerSelfTest(allocator, tp, out);
         }
@@ -679,33 +686,23 @@ pub fn main(init: std.process.Init) !void {
     try device.submitBarrier(q, &.{}, &sig);
     try device.waitSignal(q, &sig, 5_000_000_000);
 
-    var path_buf: [512]u8 = undefined;
     var fwht_scale_k_opt: ?hal.KernelDesc = null;
     var gemv_k_opt: ?hal.KernelDesc = null;
 
     const need_p1b_or_later = run_test_layer0 or run_test_decode or run_test_prefill or run_contract or run_concurrency or run_bench_decode_l3 or (test_spec != null) or run_bench_sched or run_test_server or run_serve or run_test_real_inkling2 or run_test_real_qwen4;
     if (run_smoke or need_p1b_or_later) {
-        const fwht_path = try std.fmt.bufPrint(&path_buf, "{s}/fwht128_dpp.hsaco", .{hsaco_dir});
-        const fwht_elf = try std.Io.Dir.cwd().readFileAlloc(io, fwht_path, allocator, .limited(8 * 1024 * 1024));
-        defer allocator.free(fwht_elf);
-        const fwht_mod = try device.loadHsaco(0, fwht_elf);
+        const fwht_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "fwht128_dpp.hsaco");
         const fwht_k = try device.getKernel(fwht_mod, "hix2_fwht128_f16");
         const fwht_scale_k = try device.getKernel(fwht_mod, "hix2_fwht128_scale_f16");
 
-        const gemv_path = try std.fmt.bufPrint(&path_buf, "{s}/hi2_gemv.hsaco", .{hsaco_dir});
-        const gemv_elf = try std.Io.Dir.cwd().readFileAlloc(io, gemv_path, allocator, .limited(8 * 1024 * 1024));
-        defer allocator.free(gemv_elf);
-        const gemv_mod = try device.loadHsaco(0, gemv_elf);
+        const gemv_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_gemv.hsaco");
         const gemv_k = try device.getKernel(gemv_mod, "hix2_hi2_gemv_f16");
 
         fwht_scale_k_opt = fwht_scale_k;
         gemv_k_opt = gemv_k;
 
         if (run_smoke) {
-            const ping_path = try std.fmt.bufPrint(&path_buf, "{s}/doorbell_ping.hsaco", .{hsaco_dir});
-            const ping_elf = try std.Io.Dir.cwd().readFileAlloc(io, ping_path, allocator, .limited(8 * 1024 * 1024));
-            defer allocator.free(ping_elf);
-            const ping_mod = try device.loadHsaco(0, ping_elf);
+            const ping_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "doorbell_ping.hsaco");
             const ping_k = try device.getKernel(ping_mod, "hix2_doorbell_ping");
 
             // Test 1: Bare-metal AQL doorbell_ping + N-iter latency benchmark
@@ -814,25 +811,10 @@ pub fn main(init: std.process.Init) !void {
     // Tests 5 & 6: Phase 1B & Phase 2 Inkling-2-Mini 48-Visit Decode Megakernel
     // -----------------------------------------------------------------------
     if (need_p1b_or_later) {
-        const common_path = try std.fmt.bufPrint(&path_buf, "{s}/common_ops.hsaco", .{hsaco_dir});
-        const common_elf = try std.Io.Dir.cwd().readFileAlloc(io, common_path, allocator, .limited(8 * 1024 * 1024));
-        defer allocator.free(common_elf);
-        const common_mod = try device.loadHsaco(0, common_elf);
-
-        const glue_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_glue.hsaco", .{hsaco_dir});
-        const glue_elf = try std.Io.Dir.cwd().readFileAlloc(io, glue_path, allocator, .limited(8 * 1024 * 1024));
-        defer allocator.free(glue_elf);
-        const glue_mod = try device.loadHsaco(0, glue_elf);
-
-        const attn_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_attn.hsaco", .{hsaco_dir});
-        const attn_elf = try std.Io.Dir.cwd().readFileAlloc(io, attn_path, allocator, .limited(8 * 1024 * 1024));
-        defer allocator.free(attn_elf);
-        const attn_mod = try device.loadHsaco(0, attn_elf);
-
-        const moe_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_moe_ops.hsaco", .{hsaco_dir});
-        const moe_elf = try std.Io.Dir.cwd().readFileAlloc(io, moe_path, allocator, .limited(8 * 1024 * 1024));
-        defer allocator.free(moe_elf);
-        const moe_mod = try device.loadHsaco(0, moe_elf);
+        const common_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "common_ops.hsaco");
+        const glue_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_glue.hsaco");
+        const attn_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_attn.hsaco");
+        const moe_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_moe_ops.hsaco");
 
         const p1b_k = layer0.Phase1BKernels{
             .fwht_scale = fwht_scale_k_opt.?,
@@ -857,15 +839,8 @@ pub fn main(init: std.process.Init) !void {
         }
 
         if (run_test_decode or run_contract) {
-            const pa_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_paged_attn.hsaco", .{hsaco_dir});
-            const pa_elf = try std.Io.Dir.cwd().readFileAlloc(io, pa_path, allocator, .limited(8 * 1024 * 1024));
-            defer allocator.free(pa_elf);
-            const pa_mod = try device.loadHsaco(0, pa_elf);
-
-            const mega_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_megakernel.hsaco", .{hsaco_dir});
-            const mega_elf = try std.Io.Dir.cwd().readFileAlloc(io, mega_path, allocator, .limited(16 * 1024 * 1024));
-            defer allocator.free(mega_elf);
-            const mega_mod = try device.loadHsaco(0, mega_elf);
+            const pa_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_paged_attn.hsaco");
+            const mega_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_megakernel.hsaco");
 
             const p2_k = decode.Phase2Kernels{
                 .kv_prep_paged = try device.getKernel(pa_mod, "hix2_kv_prep_paged_f16"),
@@ -888,11 +863,11 @@ pub fn main(init: std.process.Init) !void {
             if (run_test_decode) {
                 var phase2_dump_acc = std.ArrayList(u8).empty;
                 defer phase2_dump_acc.deinit(allocator);
-                try decode.runPhase2Suite(allocator, io, device, q, &sig, p2_k, mem_kind, out, &phase2_dump_acc, ref_path);
+                try decode_test.runPhase2Suite(allocator, io, device, q, &sig, p2_k, mem_kind, out, &phase2_dump_acc, ref_path);
             }
 
             if (run_contract) {
-                try decode.runContractSuite(allocator, io, device, q, &sig, p2_k, mem_kind, out);
+                try decode_test.runContractSuite(allocator, io, device, q, &sig, p2_k, mem_kind, out);
             }
         }
 
@@ -922,7 +897,7 @@ pub fn main(init: std.process.Init) !void {
                 switch (kind) {
                     .dspark => {
                         const dk = try cli_suites.loadDsparkKernels(io, allocator, device, hsaco_dir);
-                        try dspark.runDsparkSuite(allocator, io, device, q, &sig, dk, p3_k, mem_kind, draft_vocab_path, out);
+                        try dspark_test.runDsparkSuite(allocator, io, device, q, &sig, dk, p3_k, mem_kind, draft_vocab_path, out);
                     },
                 }
             }
@@ -930,10 +905,7 @@ pub fn main(init: std.process.Init) !void {
             if (run_bench_sched or run_test_server or run_serve or run_test_real_inkling2 or run_test_real_qwen4) {
                 const bk_s = try batched_decode.loadBatchedDecodeKernelsForDev(allocator, io, device, hsaco_dir, 0, p3_k);
 
-                const vit_s_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_vit.hsaco", .{hsaco_dir});
-                const vit_s_elf = try std.Io.Dir.cwd().readFileAlloc(io, vit_s_path, allocator, .limited(16 * 1024 * 1024));
-                defer allocator.free(vit_s_elf);
-                const vit_s_mod = try device.loadHsaco(0, vit_s_elf);
+                const vit_s_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_vit.hsaco");
                 const vk_s = vision.VisionKernels{
                     .gather_patches = try device.getKernel(vit_s_mod, "hix2_vit_gather_patches"),
                     .gemm = try device.getKernel(vit_s_mod, "hix2_vit_gemm"),
@@ -953,9 +925,9 @@ pub fn main(init: std.process.Init) !void {
 
                 if (run_bench_sched) {
                     if (tp_world > 1) {
-                        try continuous_batch.runSchedulerBenchSuiteTp(allocator, io, device, q, hsaco_dir, topo, gpu_list.items, p3_k, bk_s, vk_s, mem_kind, out);
+                        try continuous_batch_bench.runSchedulerBenchSuiteTp(allocator, io, device, q, hsaco_dir, topo, gpu_list.items, p3_k, bk_s, vk_s, mem_kind, out);
                     } else {
-                        try continuous_batch.runSchedulerBenchSuite(allocator, device, q, p3_k, bk_s, vk_s, mem_kind, out);
+                        try continuous_batch_bench.runSchedulerBenchSuite(allocator, device, q, p3_k, bk_s, vk_s, mem_kind, out);
                     }
                 }
                 var resolved_model_opt: ?model_resolver.ResolvedModel = null;
@@ -1025,7 +997,7 @@ pub fn main(init: std.process.Init) !void {
                         q4_est_t.weights_bytes + q4_est_t.scratch_bytes + q4_est_t.per_slot_bytes,
                         512 * 1024 * 1024,
                     );
-                    try qwen4_runner.runRealQwen4Suite(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, ple_storage, out);
+                    try qwen4_e2e_test.runRealQwen4Suite(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, ple_storage, out);
                 }
                 if ((run_test_server or run_serve) and active_model_cfg.arch == .qwen4_moe) {
                     try cli_serve.runQwen4ServeOrLoopback(.{
@@ -1106,30 +1078,11 @@ pub fn main(init: std.process.Init) !void {
         }
 
         if (run_concurrency or run_bench_decode_l3) {
-            const common_c_path = try std.fmt.bufPrint(&path_buf, "{s}/common_ops.hsaco", .{hsaco_dir});
-            const common_c_elf = try std.Io.Dir.cwd().readFileAlloc(io, common_c_path, allocator, .limited(8 * 1024 * 1024));
-            defer allocator.free(common_c_elf);
-            const common_c_mod = try device.loadHsaco(0, common_c_elf);
-
-            const bat_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_batched_decode.hsaco", .{hsaco_dir});
-            const bat_elf = try std.Io.Dir.cwd().readFileAlloc(io, bat_path, allocator, .limited(8 * 1024 * 1024));
-            defer allocator.free(bat_elf);
-            const bat_mod = try device.loadHsaco(0, bat_elf);
-
-            const pglue_c_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_prefill_glue.hsaco", .{hsaco_dir});
-            const pglue_c_elf = try std.Io.Dir.cwd().readFileAlloc(io, pglue_c_path, allocator, .limited(16 * 1024 * 1024));
-            defer allocator.free(pglue_c_elf);
-            const pglue_c_mod = try device.loadHsaco(0, pglue_c_elf);
-
-            const pa8_c_path = try std.fmt.bufPrint(&path_buf, "{s}/hi2_prefill_a8.hsaco", .{hsaco_dir});
-            const pa8_c_elf = try std.Io.Dir.cwd().readFileAlloc(io, pa8_c_path, allocator, .limited(16 * 1024 * 1024));
-            defer allocator.free(pa8_c_elf);
-            const pa8_c_mod = try device.loadHsaco(0, pa8_c_elf);
-
-            const mega_c_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_megakernel.hsaco", .{hsaco_dir});
-            const mega_c_elf = try std.Io.Dir.cwd().readFileAlloc(io, mega_c_path, allocator, .limited(16 * 1024 * 1024));
-            defer allocator.free(mega_c_elf);
-            const mega_c_mod = try device.loadHsaco(0, mega_c_elf);
+            const common_c_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "common_ops.hsaco");
+            const bat_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_batched_decode.hsaco");
+            const pglue_c_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_prefill_glue.hsaco");
+            const pa8_c_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_prefill_a8.hsaco");
+            const mega_c_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_megakernel.hsaco");
 
             const bk = batched_decode.BatchedDecodeKernels{
                 .dense_multi = try device.getKernel(common_c_mod, "hix2_batched_dense_multi"),
@@ -1156,19 +1109,16 @@ pub fn main(init: std.process.Init) !void {
                 .decode_megakernel = try device.getKernel(mega_c_mod, "hix2_decode_megakernel"),
             };
             if (run_concurrency) {
-                try batched_decode.runConcurrencySuite(allocator, io, device, q, &sig, bk, mem_kind, out);
+                try batched_decode_test.runConcurrencySuite(allocator, io, device, q, &sig, bk, mem_kind, out);
             }
             if (run_bench_decode_l3) {
-                try batched_decode.benchDecodeL3MultiQuerySuite(allocator, device, q, &sig, bk, mem_kind, out);
+                try batched_decode_test.benchDecodeL3MultiQuerySuite(allocator, device, q, &sig, bk, mem_kind, out);
             }
         }
     }
 
     if (run_bench_attn) {
-        const pattn_b_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_prefill_attn.hsaco", .{hsaco_dir});
-        const pattn_b_elf = try std.Io.Dir.cwd().readFileAlloc(io, pattn_b_path, allocator, .limited(16 * 1024 * 1024));
-        defer allocator.free(pattn_b_elf);
-        const pattn_b_mod = try device.loadHsaco(0, pattn_b_elf);
+        const pattn_b_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_prefill_attn.hsaco");
         const abk = prefill_test.AttnBenchKernels{
             .attn_tiled_fp16 = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_tiled_fp16"),
             .attn_tiled_i8 = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_tiled_i8"),
@@ -1180,10 +1130,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (run_vision) {
-        const vit_path = try std.fmt.bufPrint(&path_buf, "{s}/inkling2_vit.hsaco", .{hsaco_dir});
-        const vit_elf = try std.Io.Dir.cwd().readFileAlloc(io, vit_path, allocator, .limited(16 * 1024 * 1024));
-        defer allocator.free(vit_elf);
-        const vit_mod = try device.loadHsaco(0, vit_elf);
+        const vit_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_vit.hsaco");
         const vk = vision.VisionKernels{
             .gather_patches = try device.getKernel(vit_mod, "hix2_vit_gather_patches"),
             .gemm = try device.getKernel(vit_mod, "hix2_vit_gemm"),
@@ -1197,7 +1144,7 @@ pub fn main(init: std.process.Init) !void {
             .rgb_to_cells = try device.getKernel(vit_mod, "hix2_vit_rgb_to_cells"),
             .nv12_to_cells = try device.getKernel(vit_mod, "hix2_vit_nv12_to_cells"),
         };
-        try vision.runVisionSuite(allocator, device, q, topo, vk, mem_kind, out);
+        try vision_test.runVisionSuite(allocator, device, q, topo, vk, mem_kind, out);
     }
 
     if (run_test_p2p) {
@@ -1213,7 +1160,7 @@ pub fn main(init: std.process.Init) !void {
         try qwen4_test.runTestQwen4(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
     if (run_test_qwen4_e2e) {
-        try qwen4_runner.runTestQwen4E2E(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+        try qwen4_e2e_test.runTestQwen4E2E(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
 
     if (run_test_ebpf) {
@@ -1256,20 +1203,29 @@ test {
     _ = tokenizer;
     _ = layer0;
     _ = decode;
+    _ = decode_test;
     _ = prefill;
     _ = prefill_test;
     _ = dspark;
+    _ = dspark_test;
     _ = batched_decode;
+    _ = batched_decode_test;
     _ = vcn;
     _ = multimodal_decode;
     _ = openai_anthropic;
     _ = io_uring_http;
     _ = continuous_batch;
+    _ = continuous_batch_bench;
     _ = p2p_tp;
     _ = ebpf_monitor;
     _ = vision;
+    _ = vision_test;
     _ = qwen4_runner;
+    _ = qwen4_e2e_test;
+    _ = pack_inkling2;
+    _ = pack_inkling2_test;
     _ = @import("loader/pack_qwen4.zig");
+    _ = @import("loader/pack_qwen4_test.zig");
     _ = @import("model/qwen4/ngram.zig");
     _ = cli_suites;
     _ = cli_serve;

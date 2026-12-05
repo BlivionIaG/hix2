@@ -12,6 +12,8 @@ const batched_decode = @import("../model/inkling2/batched_decode.zig");
 const dspark = @import("../model/inkling2/dspark.zig");
 const vision = @import("../model/vision_host.zig");
 const qwen4_runner = @import("../model/qwen4/runner.zig");
+const qwen4_e2e_test = @import("../model/qwen4/e2e_test.zig");
+const backend_mod = @import("../model/backend.zig");
 const io_uring_http = @import("../server/io_uring_http.zig");
 const continuous_batch = @import("../sched/continuous_batch.zig");
 const ebpf_monitor = @import("../sched/ebpf_monitor.zig");
@@ -161,6 +163,39 @@ pub fn resolveServingSeqAndKvBlocks(in: ServingSizingInput) ServingSizingResult 
     };
 }
 
+fn applyEosTokens(
+    eng: anytype,
+    active_model_cfg: *const model_config.ModelConfig,
+    tok_ptr: ?*const tokenizer.BpeTokenizer,
+    default_eos_id: ?u32,
+) void {
+    if (active_model_cfg.eosTokenSlice().len > 0) {
+        eng.setEosTokens(active_model_cfg.eosTokenSlice());
+    } else if (tok_ptr) |t| {
+        eng.setEosTokens(t.eosSlice());
+    } else if (default_eos_id) |deid| {
+        eng.setEosTokens(&.{deid});
+    }
+}
+
+fn serveHttpLoop(
+    allocator: std.mem.Allocator,
+    serve_host: []const u8,
+    serve_port: u16,
+    engine_backend: backend_mod.EngineBackend,
+    tok_ptr: ?*const tokenizer.BpeTokenizer,
+    srv_cfg: io_uring_http.ServerConfig,
+    out: anytype,
+) !void {
+    const ip_bytes = try parseIpv4Host(serve_host);
+    var srv = try io_uring_http.IoUringHttpServer.initWithConfig(allocator, ip_bytes, serve_port, engine_backend, tok_ptr, srv_cfg);
+    defer srv.deinit();
+    try out.print("[hix2-serve] OpenAI + Anthropic io_uring HTTP/SSE listening on {s}:{d}\n", .{ serve_host, srv.bound_port });
+    try out.flush();
+    var stop_flag = std.atomic.Value(bool).init(false);
+    try srv.run(&stop_flag);
+}
+
 pub const Qwen4ServeOpts = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -244,13 +279,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     var opt_tok: ?tokenizer.BpeTokenizer = if (opts.tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(opts.allocator, tp) else null;
     defer if (opt_tok) |*t| t.deinit();
     const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
-    if (opts.active_model_cfg.eosTokenSlice().len > 0) {
-        q4_eng.setEosTokens(opts.active_model_cfg.eosTokenSlice());
-    } else if (tok_ptr) |t| {
-        q4_eng.setEosTokens(t.eosSlice());
-    } else if (opts.default_eos_id) |deid| {
-        q4_eng.setEosTokens(&.{deid});
-    }
+    applyEosTokens(q4_eng, &opts.active_model_cfg, tok_ptr, opts.default_eos_id);
 
     const srv_cfg = io_uring_http.ServerConfig{
         .max_conns = opts.max_conns,
@@ -261,7 +290,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .default_eos_id = opts.default_eos_id,
     };
     if (opts.run_test_server) {
-        try qwen4_runner.runQwen4ServerLoopbackCheck(opts.allocator, q4_eng, tok_ptr, srv_cfg, out);
+        try qwen4_e2e_test.runQwen4ServerLoopbackCheck(opts.allocator, q4_eng, tok_ptr, srv_cfg, out);
     }
     if (opts.run_serve) {
         const integ = ebpf_monitor.checkHostIntegrity(null, false);
@@ -270,13 +299,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
             "[hix2-serve] arch=qwen4_moe model={s} layers={d} max_seq_len={d} chunk={d} max_seqs={d} ple_storage={s} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
             .{ opts.served_model_name, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, @tagName(q4_eng.w.ple_storage), integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
         );
-        const ip_bytes = try parseIpv4Host(opts.serve_host);
-        var srv = try io_uring_http.IoUringHttpServer.initWithConfig(opts.allocator, ip_bytes, opts.serve_port, q4_eng.backend(), tok_ptr, srv_cfg);
-        defer srv.deinit();
-        try out.print("[hix2-serve] OpenAI + Anthropic io_uring HTTP/SSE listening on {s}:{d}\n", .{ opts.serve_host, srv.bound_port });
-        try out.flush();
-        var stop_flag = std.atomic.Value(bool).init(false);
-        try srv.run(&stop_flag);
+        try serveHttpLoop(opts.allocator, opts.serve_host, opts.serve_port, q4_eng.backend(), tok_ptr, srv_cfg, out);
     }
 }
 
@@ -461,13 +484,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     defer if (opt_tok) |*t| t.deinit();
     const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
     const resolved_image_tok_id: u32 = (if (tok_ptr) |t| t.image_token_id else null) orelse opts.active_model_cfg.image_token_id orelse cfg.image_token_id;
-    if (opts.active_model_cfg.eosTokenSlice().len > 0) {
-        eng.setEosTokens(opts.active_model_cfg.eosTokenSlice());
-    } else if (tok_ptr) |t| {
-        eng.setEosTokens(t.eosSlice());
-    } else if (opts.default_eos_id) |deid| {
-        eng.setEosTokens(&.{deid});
-    }
+    applyEosTokens(&eng, &opts.active_model_cfg, tok_ptr, opts.default_eos_id);
 
     const srv_cfg = io_uring_http.ServerConfig{
         .max_conns = opts.max_conns,
@@ -520,13 +537,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
             });
         }
 
-        const ip_bytes = try parseIpv4Host(opts.serve_host);
-        var srv = try io_uring_http.IoUringHttpServer.initWithConfig(opts.allocator, ip_bytes, opts.serve_port, eng.backend(), tok_ptr, srv_cfg);
-        defer srv.deinit();
-        try out.print("[hix2-serve] OpenAI + Anthropic io_uring HTTP/SSE listening on {s}:{d}\n", .{ opts.serve_host, srv.bound_port });
-        try out.flush();
-        var stop_flag = std.atomic.Value(bool).init(false);
-        try srv.run(&stop_flag);
+        try serveHttpLoop(opts.allocator, opts.serve_host, opts.serve_port, eng.backend(), tok_ptr, srv_cfg, out);
     }
 }
 

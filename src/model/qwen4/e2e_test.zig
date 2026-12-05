@@ -1,0 +1,513 @@
+const std = @import("std");
+const linux = std.os.linux;
+const util = @import("util");
+const hal = @import("../../hal/hal.zig");
+const pack_qwen4 = @import("../../loader/pack_qwen4.zig");
+const pack_qwen4_test = @import("../../loader/pack_qwen4_test.zig");
+const tokenizer_mod = @import("../../loader/tokenizer.zig");
+const io_uring_http = @import("../../server/io_uring_http.zig");
+const runner = @import("runner.zig");
+
+const Qwen4Engine = runner.Qwen4Engine;
+const PleStorageMode = runner.PleStorageMode;
+
+// ---------------------------------------------------------------------------
+// End-to-End GPU + Pack + HTTP Server Self-Test (`--test-qwen4-e2e`)
+// ---------------------------------------------------------------------------
+
+fn loopbackTcpExchange(allocator: std.mem.Allocator, port: u16, req_bytes: []const u8, expect_substr: []const u8) !void {
+    const fd_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
+    const fd: linux.fd_t = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    const sa = linux.sockaddr.in{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    if (linux.errno(linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return error.ConnectFailed;
+    try util.common.writeAllFd(fd, req_bytes);
+
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(allocator);
+    var tmp: [4096]u8 = undefined;
+    var tries: usize = 0;
+    while (tries < 4000) : (tries += 1) {
+        const rrc = linux.read(fd, &tmp, tmp.len);
+        if (linux.errno(rrc) != .SUCCESS) return error.ReadFailed;
+        if (rrc == 0) break;
+        try resp.appendSlice(allocator, tmp[0..rrc]);
+    }
+    if (std.mem.indexOf(u8, resp.items, expect_substr) == null) return error.AssertionFailed;
+}
+
+const Qwen4LoopbackCtx = struct {
+    port: u16,
+    served_model_name: []const u8,
+    stop_flag: *std.atomic.Value(bool),
+    err_flag: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    checks: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+};
+
+fn qwen4LoopbackClientFn(ctx: *Qwen4LoopbackCtx) void {
+    defer ctx.stop_flag.store(true, .release);
+    const alloc = std.heap.page_allocator;
+
+    loopbackTcpExchange(alloc, ctx.port, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "\"zero_rocm\":true") catch {
+        ctx.err_flag.store(1, .release);
+        return;
+    };
+    _ = ctx.checks.fetchAdd(1, .acq_rel);
+
+    loopbackTcpExchange(alloc, ctx.port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", ctx.served_model_name) catch {
+        ctx.err_flag.store(2, .release);
+        return;
+    };
+    _ = ctx.checks.fetchAdd(1, .acq_rel);
+
+    const chat_body = std.fmt.allocPrint(
+        alloc,
+        "{{\"model\":\"{s}\",\"stream\":true,\"max_tokens\":4,\"temperature\":0,\"messages\":[{{\"role\":\"user\",\"content\":\"Hello Qwen4\"}}]}}",
+        .{ctx.served_model_name},
+    ) catch {
+        ctx.err_flag.store(3, .release);
+        return;
+    };
+    defer alloc.free(chat_body);
+    const chat_req = std.fmt.allocPrint(
+        alloc,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ chat_body.len, chat_body },
+    ) catch {
+        ctx.err_flag.store(3, .release);
+        return;
+    };
+    defer alloc.free(chat_req);
+
+    loopbackTcpExchange(alloc, ctx.port, chat_req, "data: [DONE]") catch {
+        ctx.err_flag.store(4, .release);
+        return;
+    };
+    _ = ctx.checks.fetchAdd(1, .acq_rel);
+}
+
+pub fn runQwen4ServerLoopbackCheck(
+    allocator: std.mem.Allocator,
+    eng: *Qwen4Engine,
+    tok: ?*const @import("../../loader/tokenizer.zig").BpeTokenizer,
+    srv_cfg: io_uring_http.ServerConfig,
+    out: anytype,
+) !void {
+    var srv = try io_uring_http.IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, eng.backend(), tok, srv_cfg);
+    var srv_freed = false;
+    errdefer if (!srv_freed) srv.deinit();
+
+    const bound_port = srv.bound_port;
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var ctx = Qwen4LoopbackCtx{
+        .port = bound_port,
+        .served_model_name = srv_cfg.served_model_name,
+        .stop_flag = &stop_flag,
+    };
+    const thr = try std.Thread.spawn(.{}, qwen4LoopbackClientFn, .{&ctx});
+    const run_res = srv.run(&stop_flag);
+    stop_flag.store(true, .release);
+    srv.deinit();
+    srv_freed = true;
+    thr.join();
+    try run_res;
+
+    if (ctx.err_flag.load(.acquire) != 0 or ctx.checks.load(.acquire) != 3) {
+        try out.print("[FAIL] qwen4_server_loopback: err={d} checks={d}/3\n", .{ ctx.err_flag.load(.acquire), ctx.checks.load(.acquire) });
+        return error.VerificationFailed;
+    }
+    try out.print("[PASS] qwen4_server_loopback (port={d} checks=3/3 health+models+chat_sse_done)\n", .{bound_port});
+}
+
+pub fn runTestQwen4E2E(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    mem_kind: hal.MemKind,
+    out: anytype,
+) !void {
+    const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_qwen4_e2e");
+    defer {
+        inline for (.{ "config.json", "model.safetensors", "model.hix2pack" }) |fname| {
+            if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_dir, fname }, 0)) |p| {
+                defer allocator.free(p);
+                _ = linux.unlink(p.ptr);
+            } else |_| {}
+        }
+        if (allocator.allocSentinel(u8, tmp_dir.len, 0)) |dz| {
+            defer allocator.free(dz);
+            @memcpy(dz, tmp_dir);
+            _ = linux.rmdir(dz.ptr);
+        } else |_| {}
+        allocator.free(tmp_dir);
+    }
+    const pack_path = try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{tmp_dir});
+    defer allocator.free(pack_path);
+
+    try pack_qwen4_test.writeSyntheticQwen4V5Safetensors(allocator, tmp_dir, 128, 256, 16, 4);
+    _ = try pack_qwen4.packQwen4CheckpointAtomicOpts(allocator, tmp_dir, pack_path, false, out);
+
+    const prompt = [_]u32{ 5, 19, 42, 7, 99 };
+    var single_gen: [3]u32 = undefined;
+    const logits_ram = blk: {
+        var eng = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+            .max_seq_len = 64,
+            .max_chunk = 8,
+            .max_active_seqs = 2,
+            .served_model_name = "qwen4-e2e-synth",
+            .ple_storage = .ram,
+        });
+        defer eng.deinit();
+        if (eng.w.ple_storage != .ram) return error.VerificationFailed;
+
+        const vocab: usize = eng.w.mc.vocab_size;
+
+        // 1. Single-shot prefill on slot 0 -> read FP32 logits + 3 greedy decode steps
+        const sl0 = &eng.slots[0];
+        try eng.zeroSlotState(sl0);
+        sl0.history.clearRetainingCapacity();
+        try sl0.history.appendSlice(allocator, &prompt);
+        const single_tok0 = try eng.forwardChunk(sl0, &prompt, 0, true, .{ .max_tokens = 3, .temperature = 0.0 });
+        const logits_single = try allocator.alloc(f32, vocab);
+        errdefer allocator.free(logits_single);
+        try eng.scratch_arena.copyOut(device, std.mem.sliceAsBytes(logits_single), eng.scratch.logits);
+
+        single_gen[0] = single_tok0;
+        try sl0.history.append(allocator, single_tok0);
+        for (1..3) |step_i| {
+            const t = try eng.forwardChunk(sl0, sl0.history.items[sl0.history.items.len - 1 .. sl0.history.items.len], @intCast(5 + step_i - 1), true, .{});
+            single_gen[step_i] = t;
+            try sl0.history.append(allocator, t);
+        }
+
+        // 2. Chunked prefill (chunks [0..3] then [3..5]) on slot 1 -> compare logits + 3 decode steps
+        const sl1 = &eng.slots[1];
+        try eng.zeroSlotState(sl1);
+        sl1.history.clearRetainingCapacity();
+        try sl1.history.appendSlice(allocator, &prompt);
+        _ = try eng.forwardChunk(sl1, prompt[0..3], 0, false, .{});
+        const chunk_tok0 = try eng.forwardChunk(sl1, prompt[3..5], 3, true, .{ .max_tokens = 3, .temperature = 0.0 });
+        const logits_chunked = try allocator.alloc(f32, vocab);
+        defer allocator.free(logits_chunked);
+        try eng.scratch_arena.copyOut(device, std.mem.sliceAsBytes(logits_chunked), eng.scratch.logits);
+
+        var num: f64 = 0.0;
+        var den: f64 = 0.0;
+        for (logits_single, logits_chunked) |a, b| {
+            if (!std.math.isFinite(a) or !std.math.isFinite(b)) {
+                try out.print("[FAIL] qwen4_e2e_logits: non-finite logit observed\n", .{});
+                return error.VerificationFailed;
+            }
+            const da = @as(f64, a) - @as(f64, b);
+            num += da * da;
+            den += @as(f64, a) * @as(f64, a);
+        }
+        const rel_l2: f64 = if (den > 0.0) @sqrt(num / den) else @sqrt(num);
+        if (!(rel_l2 <= 5e-3) or !std.math.isFinite(rel_l2) or !(den > 0.0)) {
+            try out.print("[FAIL] qwen4_e2e_chunked_vs_single: rel_l2={e:.3} den={e:.3}\n", .{ rel_l2, den });
+            return error.VerificationFailed;
+        }
+
+        var chunk_gen: [3]u32 = undefined;
+        chunk_gen[0] = chunk_tok0;
+        try sl1.history.append(allocator, chunk_tok0);
+        for (1..3) |step_i| {
+            const t = try eng.forwardChunk(sl1, sl1.history.items[sl1.history.items.len - 1 .. sl1.history.items.len], @intCast(5 + step_i - 1), true, .{});
+            chunk_gen[step_i] = t;
+            try sl1.history.append(allocator, t);
+        }
+        sl0.history.clearRetainingCapacity();
+        sl1.history.clearRetainingCapacity();
+
+        // 3. EngineBackend enqueue/step/takeDeltas check
+        const req_id = try eng.backend().enqueue(&prompt, &.{}, .{ .max_tokens = 3, .temperature = 0.0 }, null);
+        var sched_gen = std.ArrayList(u32).empty;
+        defer sched_gen.deinit(allocator);
+        var loops: usize = 0;
+        while (eng.backend().hasActiveWork() and loops < 32) : (loops += 1) {
+            _ = try eng.backend().step();
+            const ds = try eng.backend().takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| {
+                if (d.req_id == req_id) try sched_gen.append(allocator, d.token_id);
+            }
+        }
+        if (sched_gen.items.len == 0 or sched_gen.items[0] != single_gen[0]) {
+            try out.print("[FAIL] qwen4_e2e_backend: unexpected generated tokens\n", .{});
+            return error.VerificationFailed;
+        }
+
+        try out.print(
+            "[PASS] qwen4_e2e_forward (4L synth, chunk3+2 vs single5 rel_l2={e:.3}, single={d},{d},{d}, chunk={d},{d},{d})\n",
+            .{ rel_l2, single_gen[0], single_gen[1], single_gen[2], chunk_gen[0], chunk_gen[1], chunk_gen[2] },
+        );
+
+        // 4. HTTP loopback SSE check through EngineBackend
+        const srv_cfg = io_uring_http.ServerConfig{
+            .served_model_name = "qwen4-e2e-synth",
+            .chat_template = .chatml,
+            .default_eos_id = eng.w.mc.eos_token_id,
+        };
+        try runQwen4ServerLoopbackCheck(allocator, eng, null, srv_cfg, out);
+        break :blk logits_single;
+    };
+    defer allocator.free(logits_ram);
+
+    // 5. Verify disk PLE mode matches RAM PLE mode identically on synthetic 4L pack
+    {
+        var eng_disk = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+            .max_seq_len = 64,
+            .max_chunk = 8,
+            .max_active_seqs = 1,
+            .served_model_name = "qwen4-e2e-synth",
+            .ple_storage = .disk,
+        });
+        defer eng_disk.deinit();
+        if (eng_disk.w.ple_storage != .disk) return error.VerificationFailed;
+
+        const sl0 = &eng_disk.slots[0];
+        try eng_disk.zeroSlotState(sl0);
+        sl0.history.clearRetainingCapacity();
+        try sl0.history.appendSlice(allocator, &prompt);
+
+        var disk_gen: [3]u32 = undefined;
+        disk_gen[0] = try eng_disk.forwardChunk(sl0, &prompt, 0, true, .{ .max_tokens = 3, .temperature = 0.0 });
+        const logits_disk = try allocator.alloc(f32, eng_disk.w.mc.vocab_size);
+        defer allocator.free(logits_disk);
+        try eng_disk.scratch_arena.copyOut(device, std.mem.sliceAsBytes(logits_disk), eng_disk.scratch.logits);
+
+        try sl0.history.append(allocator, disk_gen[0]);
+        for (1..3) |step_i| {
+            const t = try eng_disk.forwardChunk(sl0, sl0.history.items[sl0.history.items.len - 1 .. sl0.history.items.len], @intCast(5 + step_i - 1), true, .{});
+            disk_gen[step_i] = t;
+            try sl0.history.append(allocator, t);
+        }
+        sl0.history.clearRetainingCapacity();
+
+        var num_d: f64 = 0.0;
+        var den_d: f64 = 0.0;
+        for (logits_ram, logits_disk) |a, b| {
+            const da = @as(f64, a) - @as(f64, b);
+            num_d += da * da;
+            den_d += @as(f64, a) * @as(f64, a);
+        }
+        const disk_rel_l2: f64 = if (den_d > 0.0) @sqrt(num_d / den_d) else @sqrt(num_d);
+        if (!(disk_rel_l2 <= 1e-6) or !std.mem.eql(u32, &single_gen, &disk_gen)) {
+            try out.print("[FAIL] qwen4_e2e_ple_ram_vs_disk: rel_l2={e:.3} ram={any} disk={any}\n", .{ disk_rel_l2, single_gen, disk_gen });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] qwen4_e2e_ple_ram_vs_disk (rel_l2={e:.3}, 3/3 tok exact)\n", .{disk_rel_l2});
+    }
+    try out.flush();
+}
+
+pub fn runRealQwen4Suite(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    mem_kind: hal.MemKind,
+    pack_path: []const u8,
+    tokenizer_path: ?[]const u8,
+    max_seq_len: u32,
+    max_chunk: u32,
+    ple_storage: PleStorageMode,
+    out: anytype,
+) !void {
+    var eng = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+        .max_seq_len = max_seq_len,
+        .max_chunk = max_chunk,
+        .max_active_seqs = 2,
+        .ple_storage = ple_storage,
+    });
+    defer eng.deinit();
+
+    const total_vram_mb = (eng.w.weights_arena.offset + eng.state_arena.offset + eng.scratch_arena.offset) / (1024 * 1024);
+    const ple_shards: usize = if (eng.w.num_ple_layers > 0) @intCast(eng.w.mc.split_ngram_parts) else 0;
+    const ple_mib: u64 = eng.w.ple_total_bytes / (1024 * 1024);
+    try out.print("[REAL] Qwen4-35B-A3B loaded: layers={d} vocab={d} experts={d} ple_shards={d} ple_storage={s} ple_mib={d} total_vram={d} MiB\n", .{
+        eng.w.layers.len,
+        eng.w.mc.vocab_size,
+        eng.w.mc.n_routed_experts,
+        ple_shards,
+        @tagName(eng.w.ple_storage),
+        ple_mib,
+        total_vram_mb,
+    });
+    try out.flush();
+
+    var opt_tok: ?tokenizer_mod.BpeTokenizer = if (tokenizer_path) |tp| try tokenizer_mod.BpeTokenizer.loadFromFile(allocator, tp) else null;
+    defer if (opt_tok) |*t| t.deinit();
+
+    const fallback_p1 = [_]u32{ 760, 6511, 314, 9338, 369 }; // "The capital of France is"
+    var owned_p1: ?[]u32 = null;
+    defer if (owned_p1) |p| allocator.free(p);
+    var p1_ids: []const u32 = &fallback_p1;
+
+    const p1_text = "The capital of France is";
+    const chat_text = "<|im_start|>user\nWhat is 15 * 17? Answer with just the number.<|im_end|>\n<|im_start|>assistant\n";
+    if (opt_tok) |*tok| {
+        const enc1 = try tok.encode(allocator, p1_text, false);
+        owned_p1 = enc1;
+        p1_ids = enc1;
+        const dec1 = try tok.decode(allocator, enc1, false);
+        defer allocator.free(dec1);
+        if (!std.mem.eql(u8, dec1, p1_text)) {
+            try out.print("[FAIL] real_qwen4_tokenizer_roundtrip (p1): got '{s}'\n", .{dec1});
+            return error.VerificationFailed;
+        }
+        const enc_c = try tok.encode(allocator, chat_text, false);
+        defer allocator.free(enc_c);
+        const dec_c = try tok.decode(allocator, enc_c, false);
+        defer allocator.free(dec_c);
+        if (!std.mem.eql(u8, dec_c, chat_text)) {
+            try out.print("[FAIL] real_qwen4_tokenizer_roundtrip (chat): got '{s}'\n", .{dec_c});
+            return error.VerificationFailed;
+        }
+        try out.print("[REAL_TOK] prompt=\"{s}\" ids=[", .{p1_text});
+        for (enc1, 0..) |tid, i| {
+            if (i > 0) try out.print(",", .{});
+            try out.print("{d}", .{tid});
+        }
+        try out.print("]\n", .{});
+        try out.flush();
+    }
+
+    const vocab: usize = eng.w.mc.vocab_size;
+    const gen_n: usize = 16;
+    var gen1: [16]u32 = undefined;
+
+    // 1. Single-pass prefill + 16 greedy decode steps on slot 0
+    const sl0 = &eng.slots[0];
+    try eng.zeroSlotState(sl0);
+    sl0.history.clearRetainingCapacity();
+    try sl0.history.appendSlice(allocator, p1_ids);
+
+    const t_pf0 = util.common.nowNs();
+    gen1[0] = try eng.forwardChunk(sl0, p1_ids, 0, true, .{});
+    const t_pf1 = util.common.nowNs();
+    const pf_ms: f64 = @as(f64, @floatFromInt(t_pf1 - t_pf0)) / 1.0e6;
+
+    const logits_single = try allocator.alloc(f32, vocab);
+    defer allocator.free(logits_single);
+    try eng.scratch_arena.copyOut(device, std.mem.sliceAsBytes(logits_single), eng.scratch.logits);
+
+    try sl0.history.append(allocator, gen1[0]);
+    const t_dc0 = util.common.nowNs();
+    for (1..gen_n) |step_i| {
+        const cur = sl0.history.items[sl0.history.items.len - 1 .. sl0.history.items.len];
+        const t = try eng.forwardChunk(sl0, cur, @intCast(p1_ids.len + step_i - 1), true, .{});
+        gen1[step_i] = t;
+        try sl0.history.append(allocator, t);
+    }
+    const t_dc1 = util.common.nowNs();
+    const dc_ms: f64 = @as(f64, @floatFromInt(t_dc1 - t_dc0)) / 1.0e6;
+    const ms_per_tok: f64 = dc_ms / @as(f64, @floatFromInt(gen_n - 1));
+    const tok_s: f64 = 1000.0 / ms_per_tok;
+
+    const dec_gen1: ?[]u8 = if (opt_tok) |*tok| try tok.decode(allocator, &gen1, false) else null;
+    defer if (dec_gen1) |d| allocator.free(d);
+    try out.print("[PASS] real_qwen4_gen (16 tok, prefill={d:.2} ms, decode={d:.2} ms/tok {d:.2} tok/s): ids=[", .{
+        pf_ms, ms_per_tok, tok_s,
+    });
+    for (gen1, 0..) |tid, i| {
+        if (i > 0) try out.print(",", .{});
+        try out.print("{d}", .{tid});
+    }
+    try out.print("] text=\"{s}\"\n", .{dec_gen1 orelse "<no-tokenizer>"});
+    try out.flush();
+
+    // 2. Chunked prefill parity ([0..split], [split..]) on slot 1
+    const split: usize = @min(@as(usize, 3), p1_ids.len - 1);
+    const sl1 = &eng.slots[1];
+    try eng.zeroSlotState(sl1);
+    sl1.history.clearRetainingCapacity();
+    try sl1.history.appendSlice(allocator, p1_ids);
+    _ = try eng.forwardChunk(sl1, p1_ids[0..split], 0, false, .{});
+    var chunk_gen: [4]u32 = undefined;
+    chunk_gen[0] = try eng.forwardChunk(sl1, p1_ids[split..], @intCast(split), true, .{});
+    const logits_chunked = try allocator.alloc(f32, vocab);
+    defer allocator.free(logits_chunked);
+    try eng.scratch_arena.copyOut(device, std.mem.sliceAsBytes(logits_chunked), eng.scratch.logits);
+
+    var num: f64 = 0.0;
+    var den: f64 = 0.0;
+    for (logits_single, logits_chunked) |a, b| {
+        if (!std.math.isFinite(a) or !std.math.isFinite(b)) {
+            try out.print("[FAIL] real_qwen4_logits: non-finite logit observed\n", .{});
+            return error.VerificationFailed;
+        }
+        const da = @as(f64, a) - @as(f64, b);
+        num += da * da;
+        den += @as(f64, a) * @as(f64, a);
+    }
+    const rel_l2: f64 = if (den > 0.0) @sqrt(num / den) else @sqrt(num);
+    try sl1.history.append(allocator, chunk_gen[0]);
+    for (1..chunk_gen.len) |step_i| {
+        const cur = sl1.history.items[sl1.history.items.len - 1 .. sl1.history.items.len];
+        const t = try eng.forwardChunk(sl1, cur, @intCast(p1_ids.len + step_i - 1), true, .{});
+        chunk_gen[step_i] = t;
+        try sl1.history.append(allocator, t);
+    }
+    if (!(rel_l2 <= 5e-3) or !std.math.isFinite(rel_l2) or !(den > 0.0) or !std.mem.eql(u32, gen1[0..4], &chunk_gen)) {
+        try out.print(
+            "[FAIL] real_qwen4_chunk_parity: rel_l2={e:.3} den={e:.3} single={d},{d},{d},{d} chunk={d},{d},{d},{d}\n",
+            .{ rel_l2, den, gen1[0], gen1[1], gen1[2], gen1[3], chunk_gen[0], chunk_gen[1], chunk_gen[2], chunk_gen[3] },
+        );
+        return error.VerificationFailed;
+    }
+    try out.print("[PASS] real_qwen4_chunk_parity (chunk{d}+{d} vs single{d} rel_l2={e:.3}, 4/4 tok exact)\n", .{
+        split, p1_ids.len - split, p1_ids.len, rel_l2,
+    });
+    try out.flush();
+
+    // 3. Optional ChatML arithmetic sanity check (if tokenizer is present)
+    if (opt_tok) |*tok| {
+        const c_ids = try tok.encode(allocator, chat_text, false);
+        defer allocator.free(c_ids);
+        try eng.zeroSlotState(sl0);
+        sl0.history.clearRetainingCapacity();
+        try sl0.history.appendSlice(allocator, c_ids);
+
+        var chat_gen = std.ArrayList(u32).empty;
+        defer chat_gen.deinit(allocator);
+        const first_c = try eng.forwardChunk(sl0, c_ids, 0, true, .{});
+        if (!tok.isEos(first_c) and !eng.w.mc.isEosToken(first_c)) {
+            try chat_gen.append(allocator, first_c);
+            try sl0.history.append(allocator, first_c);
+            for (1..24) |step_i| {
+                const cur = sl0.history.items[sl0.history.items.len - 1 .. sl0.history.items.len];
+                const t = try eng.forwardChunk(sl0, cur, @intCast(c_ids.len + step_i - 1), true, .{});
+                if (tok.isEos(t) or eng.w.mc.isEosToken(t)) break;
+                try chat_gen.append(allocator, t);
+                try sl0.history.append(allocator, t);
+            }
+        }
+        const chat_out = try tok.decode(allocator, chat_gen.items, true);
+        defer allocator.free(chat_out);
+        if (std.mem.indexOf(u8, chat_out, "255") == null) {
+            try out.print("[FAIL] real_qwen4_chat (in_tok={d}, out_tok={d}): expected '255' in \"{s}\"\n", .{
+                c_ids.len, chat_gen.items.len, chat_out,
+            });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] real_qwen4_chat (in_tok={d}, out_tok={d}): \"{s}\"\n", .{
+            c_ids.len, chat_gen.items.len, chat_out,
+        });
+        try out.flush();
+    }
+
+    sl0.history.clearRetainingCapacity();
+    sl1.history.clearRetainingCapacity();
+}

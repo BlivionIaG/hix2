@@ -5,7 +5,6 @@ const hal = @import("../../hal/hal.zig");
 const ArenaMod = @import("../../mem/arena.zig");
 const PagerMod = @import("kv_conv_pager.zig");
 const cfg = @import("config.zig").Inkling2Config;
-const layer0 = @import("layer0.zig");
 const decode = @import("decode.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
 
@@ -104,41 +103,17 @@ pub fn loadPhase3KernelsForDev(
     dev_idx: u32,
     load_vit_inject: bool,
 ) !Phase3Kernels {
-    var path_buf: [512]u8 = undefined;
-
-    const common_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/common_ops.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
-    defer allocator.free(common_elf);
-    const common_mod = try device.loadHsaco(dev_idx, common_elf);
-
-    const dgemm_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/dense_gemm.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
-    defer allocator.free(dgemm_elf);
-    const dgemm_mod = try device.loadHsaco(dev_idx, dgemm_elf);
-
-    const pa8_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/hi2_prefill_a8.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
-    defer allocator.free(pa8_elf);
-    const pa8_mod = try device.loadHsaco(dev_idx, pa8_elf);
-
-    const pattn_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/inkling2_prefill_attn.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
-    defer allocator.free(pattn_elf);
-    const pattn_mod = try device.loadHsaco(dev_idx, pattn_elf);
-
-    const pglue_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/inkling2_prefill_glue.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
-    defer allocator.free(pglue_elf);
-    const pglue_mod = try device.loadHsaco(dev_idx, pglue_elf);
-
-    const mega_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/inkling2_megakernel.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
-    defer allocator.free(mega_elf);
-    const mega_mod = try device.loadHsaco(dev_idx, mega_elf);
-
-    const bdec_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/inkling2_batched_decode.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
-    defer allocator.free(bdec_elf);
-    const bdec_mod = try device.loadHsaco(dev_idx, bdec_elf);
+    const common_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "common_ops.hsaco");
+    const dgemm_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dense_gemm.hsaco");
+    const pa8_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_prefill_a8.hsaco");
+    const pattn_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "inkling2_prefill_attn.hsaco");
+    const pglue_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "inkling2_prefill_glue.hsaco");
+    const mega_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "inkling2_megakernel.hsaco");
+    const bdec_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "inkling2_batched_decode.hsaco");
 
     var vis_inject_k: ?hal.KernelDesc = null;
     if (load_vit_inject) {
-        const vit_elf = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}/inkling2_vit.hsaco", .{hsaco_dir}), allocator, .limited(16 * 1024 * 1024));
-        defer allocator.free(vit_elf);
-        const vit_mod = try device.loadHsaco(dev_idx, vit_elf);
+        const vit_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "inkling2_vit.hsaco");
         vis_inject_k = try device.getKernel(vit_mod, "hix2_vit_inject_embeds");
     }
 

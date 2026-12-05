@@ -61,11 +61,6 @@ pub const TpGroup = struct {
         if (topo.num_gpus != w) return error.InvalidGpu;
         const max_bytes = (@max(max_bytes_in, 4096) + 255) & ~@as(usize, 255);
 
-        var path_buf: [512]u8 = undefined;
-        const p2p_path = try std.fmt.bufPrint(&path_buf, "{s}/p2p_allreduce.hsaco", .{hsaco_dir});
-        const p2p_elf = try std.Io.Dir.cwd().readFileAlloc(io, p2p_path, allocator, .limited(8 * 1024 * 1024));
-        defer allocator.free(p2p_elf);
-
         var self = TpGroup{
             .allocator = allocator,
             .device = device,
@@ -102,7 +97,7 @@ pub const TpGroup = struct {
             const dev: u32 = @intCast(r);
             self.queues[r] = try device.createQueue(dev, .high);
             self.sigs[r] = try device.allocSignal(dev);
-            const mod = try device.loadHsaco(dev, p2p_elf);
+            const mod = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "p2p_allreduce.hsaco");
             self.ar_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_f16");
             self.ar_f32[r] = try device.getKernel(mod, "hix2_p2p_allreduce_f32");
             self.argmax_f32[r] = try device.getKernel(mod, "hix2_p2p_argmax_f32");

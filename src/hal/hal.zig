@@ -137,6 +137,20 @@ pub const DeviceHAL = struct {
     pub fn loadHsaco(self: DeviceHAL, dev: u32, elf_bytes: []const u8) Error!ModuleHandle {
         return self.vtable.loadHsaco(self.ctx, dev, elf_bytes);
     }
+    pub fn loadHsacoFile(
+        self: DeviceHAL,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        dev: u32,
+        hsaco_dir: []const u8,
+        filename: []const u8,
+    ) !ModuleHandle {
+        var path_buf: [512]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ hsaco_dir, filename });
+        const elf = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024 * 1024));
+        defer allocator.free(elf);
+        return try self.loadHsaco(dev, elf);
+    }
     pub fn getKernel(self: DeviceHAL, mod: ModuleHandle, symbol: [:0]const u8) Error!KernelDesc {
         return self.vtable.getKernel(self.ctx, mod, symbol);
     }
