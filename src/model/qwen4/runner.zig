@@ -400,13 +400,13 @@ pub const Qwen4Weights = struct {
     num_qsa_layers: usize,
 
     fn uploadEntry(self: *Qwen4Weights, name: []const u8) !arena_mod.VramSlice {
-        const bytes = try self.stream.?.readEntryAlloc(self.allocator, name);
+        const bytes = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
         defer self.allocator.free(bytes);
         return try self.weights_arena.allocUpload(self.device, bytes, 128);
     }
 
     fn uploadV5Blob(self: *Qwen4Weights, name: []const u8) !V5WeightHandle {
-        const blob_bytes = try self.stream.?.readEntryAlloc(self.allocator, name);
+        const blob_bytes = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
         defer self.allocator.free(blob_bytes);
         if (blob_bytes.len < @sizeOf(hi2_v5.Hi2V5BlobHeader)) return error.InvalidBlob;
         const hdr: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(blob_bytes.ptr));
@@ -595,9 +595,9 @@ pub const Qwen4Weights = struct {
 
                     const sref = &(self.stream.?);
                     for (0..n_parts) |s| {
-                        const i8_raw = try sref.readEntryAlloc(allocator, try std.fmt.bufPrint(&nbuf, "L{d}.ple.ngram.s{d}.row_i8", .{ l, s }));
+                        const i8_raw = try sref.readEntryAllocDropCache(allocator, try std.fmt.bufPrint(&nbuf, "L{d}.ple.ngram.s{d}.row_i8", .{ l, s }));
                         errdefer allocator.free(i8_raw);
-                        const sc_raw = try sref.readEntryAlloc(allocator, try std.fmt.bufPrint(&nbuf, "L{d}.ple.ngram.s{d}.row_scale", .{ l, s }));
+                        const sc_raw = try sref.readEntryAllocDropCache(allocator, try std.fmt.bufPrint(&nbuf, "L{d}.ple.ngram.s{d}.row_scale", .{ l, s }));
                         errdefer allocator.free(sc_raw);
                         if ((sc_raw.len % 2) != 0) return error.CorruptPack;
                         const rows = sc_raw.len / 2;

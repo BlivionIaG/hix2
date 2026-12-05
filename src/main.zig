@@ -111,6 +111,15 @@ fn readEvictedMs(io: std.Io, allocator: std.mem.Allocator) u64 {
     return total;
 }
 
+fn readDrmVramUsedBytes(io: std.Io, allocator: std.mem.Allocator, drm_render_minor: u32) ?u64 {
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/sys/class/drm/renderD{d}/device/mem_info_vram_used", .{drm_render_minor}) catch return null;
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64)) catch return null;
+    defer allocator.free(data);
+    const trimmed = std.mem.trim(u8, data, " \t\r\n");
+    return std.fmt.parseInt(u64, trimmed, 10) catch null;
+}
+
 const SynthRaw = struct {
     allocator: std.mem.Allocator,
     codes: []u32,
@@ -1523,7 +1532,11 @@ pub fn main(init: std.process.Init) !void {
                     const q4_max_seq: u32 = @intCast(max_seq_len_opt orelse @min(@as(usize, 131_072), active_model_cfg.max_position_embeddings));
                     const q4_chunk: u32 = @intCast(prefill_chunk_opt orelse 256);
                     const q4_est = try qwen4_runner.estimateServingVramFromPack(allocator, pfp, q4_max_seq, q4_chunk);
-                    const q4_avail_vram: u64 = @intFromFloat(@as(f64, @floatFromInt(topo.gpus[0].vram_bytes)) * gpu_mem_util);
+                    const vram_util_budget: u64 = @intFromFloat(@as(f64, @floatFromInt(topo.gpus[0].vram_bytes)) * gpu_mem_util);
+                    const q4_avail_vram: u64 = if (readDrmVramUsedBytes(io, allocator, topo.gpus[0].drm_render_minor)) |used|
+                        @min(vram_util_budget, (topo.gpus[0].vram_bytes -| used) -| (512 * 1024 * 1024))
+                    else
+                        vram_util_budget;
                     const q4_fixed = q4_est.weights_bytes + q4_est.scratch_bytes;
                     if (q4_fixed + q4_est.per_slot_bytes > q4_avail_vram) {
                         try out.print(

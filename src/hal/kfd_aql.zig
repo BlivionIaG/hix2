@@ -29,7 +29,6 @@ const KFD_MAX_QUEUE_PERCENTAGE: u32 = 100;
 
 const KFD_IOC_ALLOC_MEM_FLAGS_VRAM: u32 = 1 << 0;
 const KFD_IOC_ALLOC_MEM_FLAGS_GTT: u32 = 1 << 1;
-const KFD_IOC_ALLOC_MEM_FLAGS_USERPTR: u32 = 1 << 2;
 const KFD_IOC_ALLOC_MEM_FLAGS_MMIO_REMAP: u32 = 1 << 4;
 const KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE: u32 = 1 << 31;
 const KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE: u32 = 1 << 30;
@@ -969,28 +968,7 @@ pub const KfdAql = struct {
         const aligned = (@max(bytes, 4096) + 0xfff) & ~@as(usize, 0xfff);
 
         if (kind == .host_pinned) {
-            const va = try reserveAlignedVa2M(d.ap, aligned);
-            const p_rc = linux.mmap(
-                @ptrFromInt(va),
-                aligned,
-                .{ .READ = true, .WRITE = true },
-                .{ .TYPE = .SHARED, .FIXED = true, .ANONYMOUS = true },
-                -1,
-                0,
-            );
-            if (linux.errno(p_rc) != .SUCCESS) {
-                _ = linux.munmap(@ptrFromInt(va), aligned);
-                return error.MmapFailed;
-            }
-            const host_ptr: [*]u8 = @ptrFromInt(p_rc);
-            @memset(host_ptr[0..aligned], 0);
-            const flags = KFD_IOC_ALLOC_MEM_FLAGS_USERPTR |
-                KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
-                KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE |
-                KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE |
-                KFD_IOC_ALLOC_MEM_FLAGS_COHERENT |
-                KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED;
-            return self.allocKfdGpuBuf(dev, va, aligned, flags, va, false, false, kind, false);
+            return self.allocGttBuf(dev, bytes);
         }
 
         // VRAM allocation (device_cached, device_uncached, or host_vram_bar)
@@ -1073,10 +1051,7 @@ pub const KfdAql = struct {
         errdefer parsed.deinit(self.allocator);
 
         const code_buf = if (host_code)
-            if (self.devs[dev].topo.gfx_target >= 110000)
-                try self.allocGttBuf(dev, @intCast(parsed.total_size))
-            else
-                try self.allocMemInternal(dev, @intCast(parsed.total_size), .host_pinned)
+            try self.allocMemInternal(dev, @intCast(parsed.total_size), .host_pinned)
         else
             try self.allocMemInternal(dev, @intCast(parsed.total_size), .host_vram_bar);
         errdefer self.freeMemInternal(code_buf);
@@ -1132,10 +1107,7 @@ pub const KfdAql = struct {
 
         const ring_buf = try self.allocMemInternal(dev, RING_BYTES, .host_pinned);
         errdefer self.freeMemInternal(ring_buf);
-        const ctrl_buf = if (d.topo.gfx_target >= 110000)
-            try self.allocGttBuf(dev, 4096)
-        else
-            try self.allocMemInternal(dev, 4096, .host_pinned);
+        const ctrl_buf = try self.allocMemInternal(dev, 4096, .host_pinned);
         errdefer self.freeMemInternal(ctrl_buf);
         const eop_buf = try self.allocMemInternal(dev, 4096, .device_cached);
         errdefer self.freeMemInternal(eop_buf);
