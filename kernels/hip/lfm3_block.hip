@@ -1,5 +1,6 @@
 // LFM block primitives shared by every LFM3-Omni stack (backbone, audio encoder,
 // depthformer, vision tower, codec decoder). FP16 activations, FP32 accumulation.
+#include "hix2_abi.h"
 #include "hix2_common.h"
 
 namespace {
@@ -21,13 +22,13 @@ __device__ __forceinline__ float lfm3_block_sum_256(float v, float* s_red) {
 // out[t,:] = (resid ? resid[t,:] : 0) + rmsnorm(x[t,:]) * w      grid=(M), block=(256)
 // resid may alias out (in-place residual add). Sandwich norms use resid != null.
 extern "C" __global__ __launch_bounds__(256)
-void hix2_lfm3_rmsnorm_f16(
-    const uint16_t* __restrict__ x,
-    const uint16_t* __restrict__ w,
-    const uint16_t* resid,
-    uint16_t* out,
-    uint32_t hidden,
-    float eps) {
+void hix2_lfm3_rmsnorm_f16(Hix2Lfm3RmsNormArgs a) {
+    G_CPTR(uint16_t) __restrict__ x = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va);
+    G_CPTR(uint16_t) __restrict__ w = reinterpret_cast<G_CPTR(uint16_t)>(a.w_va);
+    G_CPTR(uint16_t) resid = reinterpret_cast<G_CPTR(uint16_t)>(a.resid_va);
+    G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
+    const uint32_t hidden = a.hidden;
+    const float eps = a.eps;
 #if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ float s_red[8];
     const uint64_t off = static_cast<uint64_t>(blockIdx.x) * hidden;
@@ -48,15 +49,15 @@ void hix2_lfm3_rmsnorm_f16(
 
 // out[i] = silu(a[i]) * b[i]       grid=(ceil(n/256)), block=(256)
 extern "C" __global__ __launch_bounds__(256)
-void hix2_lfm3_swiglu_f16(
-    const uint16_t* __restrict__ a,
-    const uint16_t* __restrict__ b,
-    uint16_t* __restrict__ out,
-    uint64_t n) {
+void hix2_lfm3_swiglu_f16(Hix2Lfm3SwigluArgs a) {
+    G_CPTR(uint16_t) __restrict__ pa = reinterpret_cast<G_CPTR(uint16_t)>(a.a_va);
+    G_CPTR(uint16_t) __restrict__ b = reinterpret_cast<G_CPTR(uint16_t)>(a.b_va);
+    G_PTR(uint16_t) __restrict__ out = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
+    const uint64_t n = a.n;
 #if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint64_t i = static_cast<uint64_t>(blockIdx.x) * 256u + threadIdx.x;
     if (i >= n) return;
-    const float g = hix2_h_bits2f(a[i]);
+    const float g = hix2_h_bits2f(pa[i]);
     out[i] = hix2_f2h_bits((g / (1.0f + expf(-g))) * hix2_h_bits2f(b[i]));
 #endif
 }
@@ -66,15 +67,12 @@ void hix2_lfm3_swiglu_f16(
 // state is a per-sequence ring of the last K-1 values of u, laid out [H][K-1].
 // grid=(ceil(H/128)), block=(128). out is [M,H]. update_state=0 for speculative/probe use.
 extern "C" __global__ __launch_bounds__(128)
-void hix2_lfm3_short_conv_f16(
-    const uint16_t* __restrict__ bcx,
-    const uint16_t* __restrict__ w,
-    uint16_t* state,
-    uint16_t* __restrict__ out,
-    uint32_t hidden,
-    uint32_t m_tokens,
-    uint32_t ksize,
-    uint32_t update_state) {
+void hix2_lfm3_short_conv_f16(Hix2Lfm3ShortConvArgs a) {
+    G_CPTR(uint16_t) __restrict__ bcx = reinterpret_cast<G_CPTR(uint16_t)>(a.bcx_va);
+    G_CPTR(uint16_t) __restrict__ w = reinterpret_cast<G_CPTR(uint16_t)>(a.w_va);
+    G_PTR(uint16_t) state = reinterpret_cast<G_PTR(uint16_t)>(a.state_va);
+    G_PTR(uint16_t) __restrict__ out = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
+    const uint32_t hidden = a.hidden, m_tokens = a.m_tokens, ksize = a.ksize, update_state = a.update_state;
 #if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t c = blockIdx.x * 128u + threadIdx.x;
     if (c >= hidden || ksize > 8u || ksize < 2u) return;
@@ -122,7 +120,7 @@ void hix2_lfm3_short_conv_f16(
 // ---------------------------------------------------------------------------
 namespace {
 
-__device__ __forceinline__ int32_t lfm3_slot(const int32_t* __restrict__ block_table, uint32_t pos, uint32_t page_size) {
+__device__ __forceinline__ int32_t lfm3_slot(G_CPTR(int32_t) __restrict__ block_table, uint32_t pos, uint32_t page_size) {
     return block_table[pos / page_size] * static_cast<int32_t>(page_size) + static_cast<int32_t>(pos % page_size);
 }
 
@@ -131,24 +129,19 @@ __device__ __forceinline__ int32_t lfm3_slot(const int32_t* __restrict__ block_t
 // grid=(M, n_q + 2*n_kv), block=(32). y < n_q: Q head -> q_out; next n_kv: K head -> cache; rest: V -> cache.
 // q/k/v are the raw projection outputs [M, n*hd]; positions are start_pos + t.
 extern "C" __global__ __launch_bounds__(32)
-void hix2_lfm3_qk_prep_f16(
-    const uint16_t* __restrict__ q,
-    const uint16_t* __restrict__ k,
-    const uint16_t* __restrict__ v,
-    const uint16_t* __restrict__ q_norm_w,
-    const uint16_t* __restrict__ k_norm_w,
-    uint16_t* __restrict__ q_out,
-    uint16_t* __restrict__ k_cache,
-    uint16_t* __restrict__ v_cache,
-    const int32_t* __restrict__ block_table,
-    uint32_t page_size,
-    uint32_t start_pos,
-    uint32_t n_q,
-    uint32_t n_kv,
-    uint32_t head_dim,
-    uint32_t rope_angles,
-    float rope_theta,
-    float eps) {
+void hix2_lfm3_qk_prep_f16(Hix2Lfm3QkPrepArgs a) {
+    G_CPTR(uint16_t) __restrict__ q = reinterpret_cast<G_CPTR(uint16_t)>(a.q_va);
+    G_CPTR(uint16_t) __restrict__ k = reinterpret_cast<G_CPTR(uint16_t)>(a.k_va);
+    G_CPTR(uint16_t) __restrict__ v = reinterpret_cast<G_CPTR(uint16_t)>(a.v_va);
+    G_CPTR(uint16_t) __restrict__ q_norm_w = reinterpret_cast<G_CPTR(uint16_t)>(a.q_norm_w_va);
+    G_CPTR(uint16_t) __restrict__ k_norm_w = reinterpret_cast<G_CPTR(uint16_t)>(a.k_norm_w_va);
+    G_PTR(uint16_t) __restrict__ q_out = reinterpret_cast<G_PTR(uint16_t)>(a.q_out_va);
+    G_PTR(uint16_t) __restrict__ k_cache = reinterpret_cast<G_PTR(uint16_t)>(a.k_cache_va);
+    G_PTR(uint16_t) __restrict__ v_cache = reinterpret_cast<G_PTR(uint16_t)>(a.v_cache_va);
+    G_CPTR(int32_t) __restrict__ block_table = reinterpret_cast<G_CPTR(int32_t)>(a.block_table_va);
+    const uint32_t page_size = a.page_size, start_pos = a.start_pos, n_q = a.n_q, n_kv = a.n_kv;
+    const uint32_t head_dim = a.head_dim, rope_angles = a.rope_angles;
+    const float rope_theta = a.rope_theta, eps = a.eps;
 #if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ float s_x[128];
     const uint32_t t = blockIdx.x;
@@ -158,7 +151,7 @@ void hix2_lfm3_qk_prep_f16(
     const uint32_t epl = head_dim / 32u;
     const uint32_t kind = h < n_q ? 0u : (h < n_q + n_kv ? 1u : 2u);
     const uint32_t hh = kind == 0u ? h : (kind == 1u ? h - n_q : h - n_q - n_kv);
-    const uint16_t* src = (kind == 0u ? q : (kind == 1u ? k : v)) +
+    G_CPTR(uint16_t) src = (kind == 0u ? q : (kind == 1u ? k : v)) +
         (static_cast<uint64_t>(t) * (kind == 0u ? n_q : n_kv) + hh) * head_dim;
     const uint64_t slot = static_cast<uint64_t>(lfm3_slot(block_table, pos, page_size)) * n_kv * head_dim + static_cast<uint64_t>(hh) * head_dim;
 
@@ -178,7 +171,7 @@ void hix2_lfm3_qk_prep_f16(
     }
     __syncthreads();
     const uint32_t half = head_dim / 2u;
-    uint16_t* dst = kind == 0u ? (q_out + (static_cast<uint64_t>(t) * n_q + hh) * head_dim) : (k_cache + slot);
+    G_PTR(uint16_t) dst = kind == 0u ? (q_out + (static_cast<uint64_t>(t) * n_q + hh) * head_dim) : (k_cache + slot);
     for (uint32_t d = lane; d < head_dim; d += 32u) {
         const uint32_t i = d < half ? d : d - half;
         float cs = 1.0f, sn = 0.0f;
@@ -198,19 +191,15 @@ void hix2_lfm3_qk_prep_f16(
 // grid=(M, n_q), block=(32). window==0 -> full causal. gate is [M, n_q] raw gate_proj logits.
 // out is [M, n_q*hd] = attn * sigmoid(gate). Online softmax in fp32.
 extern "C" __global__ __launch_bounds__(32)
-void hix2_lfm3_attn_f16(
-    const uint16_t* __restrict__ q,
-    const uint16_t* __restrict__ k_cache,
-    const uint16_t* __restrict__ v_cache,
-    const uint16_t* __restrict__ gate,
-    uint16_t* __restrict__ out,
-    const int32_t* __restrict__ block_table,
-    uint32_t page_size,
-    uint32_t start_pos,
-    uint32_t n_q,
-    uint32_t n_kv,
-    uint32_t head_dim,
-    uint32_t window) {
+void hix2_lfm3_attn_f16(Hix2Lfm3AttnArgs a) {
+    G_CPTR(uint16_t) __restrict__ q = reinterpret_cast<G_CPTR(uint16_t)>(a.q_va);
+    G_CPTR(uint16_t) __restrict__ k_cache = reinterpret_cast<G_CPTR(uint16_t)>(a.k_cache_va);
+    G_CPTR(uint16_t) __restrict__ v_cache = reinterpret_cast<G_CPTR(uint16_t)>(a.v_cache_va);
+    G_CPTR(uint16_t) __restrict__ gate = reinterpret_cast<G_CPTR(uint16_t)>(a.gate_va);
+    G_PTR(uint16_t) __restrict__ out = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
+    G_CPTR(int32_t) __restrict__ block_table = reinterpret_cast<G_CPTR(int32_t)>(a.block_table_va);
+    const uint32_t page_size = a.page_size, start_pos = a.start_pos, n_q = a.n_q, n_kv = a.n_kv;
+    const uint32_t head_dim = a.head_dim, window = a.window;
 #if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t t = blockIdx.x;
     const uint32_t h = blockIdx.y;

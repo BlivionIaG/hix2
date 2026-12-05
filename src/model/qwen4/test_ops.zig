@@ -80,7 +80,7 @@ pub fn loadQwen4TestKernels(
     };
 }
 
-fn xs32(state: *u32) u32 {
+pub fn xs32(state: *u32) u32 {
     var s = state.*;
     if (s == 0) s = 1;
     s ^= s << 13;
@@ -90,7 +90,7 @@ fn xs32(state: *u32) u32 {
     return s;
 }
 
-fn fillDetF16(buf: []u16, seed: u32, scale: f64) void {
+pub fn fillDetF16(buf: []u16, seed: u32, scale: f64) void {
     var s = seed;
     for (buf) |*v| {
         const r = @as(i32, @intCast(xs32(&s) % 199)) - 99;
@@ -98,7 +98,7 @@ fn fillDetF16(buf: []u16, seed: u32, scale: f64) void {
     }
 }
 
-fn fillSmallF16(buf: []u16, seed: u32, bias: f64, scale: f64) void {
+pub fn fillSmallF16(buf: []u16, seed: u32, bias: f64, scale: f64) void {
     var s = seed;
     for (buf) |*v| {
         const r = @as(i32, @intCast(xs32(&s) % 101)) - 50;
