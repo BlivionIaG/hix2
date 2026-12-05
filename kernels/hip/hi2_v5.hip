@@ -12,7 +12,6 @@ static constexpr int kV5GemmNT = 128;
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256)
 void hix2_v5_fwht_quant_i8(Hix2FwhtQuantI8Args args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t pid = static_cast<uint32_t>(blockIdx.x);
     if (pid >= args.n_rows) return;
 
@@ -158,7 +157,6 @@ void hix2_v5_fwht_quant_i8(Hix2FwhtQuantI8Args args) {
         }
         if (tid == 0u) sc_out[pid] = tok_am * (1.0f / 127.0f);
     }
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -166,7 +164,6 @@ void hix2_v5_fwht_quant_i8(Hix2FwhtQuantI8Args args) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(64)
 void hix2_v5_unrot_out_128(Hix2UnrotOut128Args args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t wave_idx = static_cast<uint32_t>(blockIdx.x) * 2u + (static_cast<uint32_t>(threadIdx.x) >> 5);
     const uint32_t tiles_per_tok = args.n_cols >> 7;
     if (wave_idx >= args.m_tokens * tiles_per_tok) return;
@@ -206,17 +203,14 @@ void hix2_v5_unrot_out_128(Hix2UnrotOut128Args args) {
         const uint32_t hi = hix2_pack_h2_bits(a[2], a[3]);
         *reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(args.out_va) + off) = make_uint2(lo, hi);
     }
-#endif
 }
 
 __device__ __forceinline__ uint16_t v5_scale_to_f16(int32_t acc, float rs, float xs) {
     float prod = static_cast<float>(acc) * (rs * xs);
-#if defined(HIX2_RDNA)
     // Optimization barrier prevents LLVM from contracting acc1..3 / GEMM into
     // single-rounded v_fma_mixlo_f16 while leaving hoisted acc0 double-rounded
     // (v_mul_f32 + v_cvt_f16_f32), guaranteeing bitwise-identical chunked prefill.
     asm volatile("" : "+v"(prod));
-#endif
     return hix2_f2h_bits(prod);
 }
 
@@ -225,7 +219,6 @@ __device__ __forceinline__ uint16_t v5_scale_to_f16(int32_t acc, float rs, float
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(kV5GemvThreads)
 void hix2_v5_gemv_a8(Hix2V5GemvA8Args args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t g = static_cast<uint32_t>(blockIdx.x);
     const bool is_routed = (args.router_ids_va != 0ull);
@@ -451,7 +444,6 @@ void hix2_v5_gemv_a8(Hix2V5GemvA8Args args) {
         if (n_m > 2u) out16[(out_row_base + 2ull) * out_stride + row] = v5_scale_to_f16(acc2, rs, x_sc[m_base + 2u]);
         if (n_m > 3u) out16[(out_row_base + 3ull) * out_stride + row] = v5_scale_to_f16(acc3, rs, x_sc[m_base + 3u]);
     }
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -460,7 +452,6 @@ void hix2_v5_gemv_a8(Hix2V5GemvA8Args args) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(kV5GemmNT)
 void hix2_v5_gemm_a8(Hix2V5GemmA8Args args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const bool is_routed = (args.cta_info_va != 0ull);
     const uint32_t bx = static_cast<uint32_t>(blockIdx.x);
     const uint32_t by = static_cast<uint32_t>(blockIdx.y);
@@ -693,5 +684,4 @@ void hix2_v5_gemm_a8(Hix2V5GemmA8Args args) {
             }
         }
     }
-#endif
 }

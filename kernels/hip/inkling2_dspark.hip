@@ -19,37 +19,21 @@ using v4u32 = uint32_t __attribute__((ext_vector_type(4)));
 using f32x4 = float __attribute__((ext_vector_type(4)));
 
 __device__ __forceinline__ uint32_t readfirst_u32(uint32_t v) {
-#if defined(HIX2_RDNA)
     return __builtin_amdgcn_readfirstlane(v);
-#else
-    return v;
-#endif
 }
 
 __device__ __forceinline__ void store_nt_f32(float* p, float v) {
-#if defined(HIX2_RDNA)
     __builtin_nontemporal_store(v, reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>(p)));
-#else
-    *p = v;
-#endif
 }
 
 __device__ __forceinline__ void store_nt_f4(float* p, float a, float b, float c, float d) {
     const f32x4 v = f32x4{a, b, c, d};
-#if defined(HIX2_RDNA)
     __builtin_nontemporal_store(v, reinterpret_cast<G_PTR(f32x4)>(reinterpret_cast<uint64_t>(p)));
-#else
-    *reinterpret_cast<f32x4*>(p) = v;
-#endif
 }
 
 __device__ __forceinline__ uint4 load_u4_slc(const uint4* __restrict__ p) {
-#if defined(HIX2_RDNA)
     const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v4u32)>(reinterpret_cast<uint64_t>(p)));
     return make_uint4(v[0], v[1], v[2], v[3]);
-#else
-    return *p;
-#endif
 }
 
 __device__ __forceinline__ v2h as_v2h(uint32_t x) {
@@ -97,11 +81,7 @@ __device__ __forceinline__ uint4 pack8_f16_sat(const float (&f)[8]) {
 
 template <int Mask>
 __device__ __forceinline__ float shfl_xor_f32(float v) {
-#if defined(HIX2_RDNA)
     return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), (Mask << 10) | 0x1F));
-#else
-    return __shfl_xor(v, Mask, kWave);
-#endif
 }
 
 __device__ __forceinline__ float wave_sum(float v) {
@@ -114,14 +94,7 @@ __device__ __forceinline__ float wave_sum(float v) {
 }
 
 __device__ __forceinline__ float dot2_u32(uint32_t a, uint32_t b, float acc) {
-#if defined(HIX2_RDNA)
     return __builtin_amdgcn_fdot2(as_v2h(a), as_v2h(b), acc, false);
-#else
-    float a0, a1, b0, b1;
-    unpack_h2_word(a, a0, a1);
-    unpack_h2_word(b, b0, b1);
-    return acc + a0 * b0 + a1 * b1;
-#endif
 }
 
 __device__ __forceinline__ float dot8_u4(const uint4& a, const uint4& b, float acc) {
@@ -353,7 +326,6 @@ void hix2_dspark_silu_mul(Hix2DsparkSiluMulArgs args) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(128)
 void hix2_dspark_linear(Hix2DsparkLinearArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -412,7 +384,6 @@ void hix2_dspark_linear(Hix2DsparkLinearArgs args) {
             }
         }
     }
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -514,7 +485,6 @@ void hix2_dspark_qkv_prep(Hix2DsparkQkvPrepArgs args) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(96, 2)
 void hix2_dspark_attn_split(Hix2DsparkAttnSplitArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ __attribute__((aligned(16))) uint32_t sK[16u * 64u];
     __shared__ __attribute__((aligned(16))) uint32_t sV[16u * 64u];
 
@@ -638,7 +608,6 @@ void hix2_dspark_attn_split(Hix2DsparkAttnSplitArgs args) {
             store_nt_f4(part_o + slot * kHeadDim + lane * 4u, o0[r], o1[r], o2[r], o3[r]);
         }
     }
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -730,7 +699,6 @@ void hix2_dspark_markov_step(Hix2DsparkMarkovStepArgs args) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256)
 void hix2_dspark_head_logits(Hix2DsparkHeadLogitsArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ uint32_t s_lat[128]; // 256 fp16s = 128 u32s
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
@@ -761,7 +729,6 @@ void hix2_dspark_head_logits(Hix2DsparkHeadLogitsArgs args) {
         }
         reinterpret_cast<uint16_t*>(args.logits_va)[static_cast<uint64_t>(r) * args.ld_logits + v] = f2h_sat_bits(x);
     }
-#endif
 }
 
 // ---------------------------------------------------------------------------

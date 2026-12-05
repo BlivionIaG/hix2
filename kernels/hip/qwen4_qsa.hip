@@ -55,7 +55,6 @@ __device__ __forceinline__ uint32_t nonneg_f32_to_u32(float v) {
 
 extern "C" __global__ __launch_bounds__(128)
 void hix2_qwen4_qsa_prep_f16(Hix2Qwen4QsaPrepArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     const uint32_t by = static_cast<uint32_t>(blockIdx.y);
     if (t >= args.m_tokens || by >= (args.num_q_heads + args.num_kv_heads) || args.head_dim != 256u ||
@@ -124,14 +123,10 @@ void hix2_qwen4_qsa_prep_f16(Hix2Qwen4QsaPrepArgs args) {
         v_dst[tid] = v_ptr[tid];
         v_dst[tid + 128u] = v_ptr[tid + 128u];
     }
-#else
-    (void)args;
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(128)
 void hix2_qwen4_qsa_idx_prep_f16(Hix2Qwen4QsaIdxPrepArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     const uint32_t by = static_cast<uint32_t>(blockIdx.y);
     if (t >= args.m_tokens || by > args.idx_n_heads || args.idx_head_dim != 128u ||
@@ -192,14 +187,10 @@ void hix2_qwen4_qsa_idx_prep_f16(Hix2Qwen4QsaIdxPrepArgs args) {
         apply_partial_neox_rope_128(s_x, 128u, tid, blk_start_pos, args.rotary_dim, args.rope_theta, r0, r1_unused);
         k_comp[tid] = hix2_f2h_bits(r0);
     }
-#else
-    (void)args;
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(128)
 void hix2_qwen4_qsa_idx_ring_commit_f16(Hix2Qwen4QsaIdxPrepArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     if (blockIdx.x != 0 || args.idx_head_dim != 128u) return;
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t R = args.compress_ratio;
@@ -215,14 +206,10 @@ void hix2_qwen4_qsa_idx_ring_commit_f16(Hix2Qwen4QsaIdxPrepArgs args) {
                 qk_base[static_cast<uint64_t>(pu - args.pos_start) * in_row_stride + tid];
         }
     }
-#else
-    (void)args;
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_qsa_idx_topk(Hix2Qwen4QsaIdxTopkArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     if (t >= args.m_tokens || args.idx_head_dim != 128u) return;
 
@@ -357,14 +344,10 @@ void hix2_qwen4_qsa_idx_topk(Hix2Qwen4QsaIdxTopkArgs args) {
             }
         }
     }
-#else
-    (void)args;
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(128)
 void hix2_qwen4_qsa_attn_f16(Hix2Qwen4QsaAttnArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     const uint32_t h = static_cast<uint32_t>(blockIdx.y);
     if (t >= args.m_tokens || h >= args.num_q_heads || args.head_dim != 256u) return;
@@ -445,7 +428,4 @@ void hix2_qwen4_qsa_attn_f16(Hix2Qwen4QsaAttnArgs args) {
     const float sig1 = 1.0f / (1.0f + expf(-hix2_h_bits2f(gate_ptr[tid + 128u])));
     out_ptr[tid] = hix2_f2h_bits((acc0 * inv_l) * sig0);
     out_ptr[tid + 128u] = hix2_f2h_bits((acc1 * inv_l) * sig1);
-#else
-    (void)args;
-#endif
 }

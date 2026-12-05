@@ -160,11 +160,7 @@ __device__ __forceinline__ bool p2p_exchange_barrier(
     __syncthreads();
 
     if (t == 0u) {
-#if defined(HIX2_RDNA)
         asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
-#else
-        __threadfence_system();
-#endif
         (void)__atomic_fetch_add(&arrive_p[p], 1u, __ATOMIC_ACQ_REL);
 
         const uint64_t wait_ticks = ps->wait_ticks;

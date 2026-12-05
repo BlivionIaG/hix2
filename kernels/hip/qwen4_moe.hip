@@ -3,7 +3,6 @@
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_router_topk8_f32(Hix2Qwen4RouterTopk8Args args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     if (t >= args.m_tokens || args.num_experts == 0u || args.num_experts > 512u ||
         args.top_k == 0u || args.top_k > args.num_experts) return;
@@ -105,14 +104,10 @@ void hix2_qwen4_router_topk8_f32(Hix2Qwen4RouterTopk8Args args) {
             }
         }
     }
-#else
-    (void)args;
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_moe_combine_f16(Hix2Qwen4MoeCombineArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ float lds_red[8];
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     if (t >= args.m_tokens) return;
@@ -142,14 +137,10 @@ void hix2_qwen4_moe_combine_f16(Hix2Qwen4MoeCombineArgs args) {
         }
         out[i] = hix2_f2h_bits(acc);
     }
-#else
-    (void)args;
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_embed_int8_f16(Hix2Qwen4EmbedInt8Args args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     const uint32_t i = static_cast<uint32_t>(blockIdx.y) * 256u + static_cast<uint32_t>(threadIdx.x);
     if (t >= args.m_tokens || i >= args.hidden_size) return;
@@ -160,7 +151,4 @@ void hix2_qwen4_embed_int8_f16(Hix2Qwen4EmbedInt8Args args) {
     const float sc = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.row_scale_va)[tok]);
     reinterpret_cast<G_PTR(uint16_t)>(args.out_f16_va)[static_cast<uint64_t>(t) * args.hidden_size + i] =
         hix2_f2h_bits(static_cast<float>(q) * sc);
-#else
-    (void)args;
-#endif
 }

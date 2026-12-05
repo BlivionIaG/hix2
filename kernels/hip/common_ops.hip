@@ -63,7 +63,6 @@ void hix2_rms_norm_f32_to_f16(
     uint32_t hidden_size,
     float eps,
     uint32_t pad) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     (void)pad;
     __shared__ float lds_red[8];
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
@@ -100,7 +99,6 @@ void hix2_rms_norm_f32_to_f16(
             out_f16[off + h] = hix2_f2h_bits(y);
         }
     }
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -116,7 +114,6 @@ void hix2_dense_gemv_f16(
     uint32_t n_rows,
     uint32_t k_cols,
     uint32_t use_slc) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t t = static_cast<uint32_t>(blockIdx.y);
     if (t >= m_tokens) {
         return;
@@ -154,7 +151,6 @@ void hix2_dense_gemv_f16(
             out_f16[out_idx] = hix2_f2h_bits(acc);
         }
     }
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -162,7 +158,6 @@ void hix2_dense_gemv_f16(
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(128)
 void hix2_batched_dense_multi(Hix2BatchedDenseMultiArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ uint4 x_lds[HIX2_MAX_BATCH_DECODE][64];
 
     const uint32_t b_base = static_cast<uint32_t>(blockIdx.y) * HIX2_MAX_BATCH_DECODE;
@@ -270,18 +265,10 @@ void hix2_batched_dense_multi(Hix2BatchedDenseMultiArgs args) {
                 const uint4 w4 = hix2_load_uint4_slc(w_row + gv4_w, args.use_slc);
                 const uint32_t neg1152 = 0xE480E480u;
                 auto dec_pair = [&](uint32_t w_u8_4, uint32_t sel) -> uint32_t {
-#if defined(HIX2_RDNA)
                     const __half2 h = __hadd2(
                         __builtin_bit_cast(__half2, hix2_v_perm_u32(0x64646464u, w_u8_4, sel)),
                         __builtin_bit_cast(__half2, neg1152));
                     return __builtin_bit_cast(uint32_t, h);
-#else
-                    const uint32_t i0 = sel & 0xFFu;
-                    const uint32_t i1 = (sel >> 16) & 0xFFu;
-                    const float v0 = static_cast<float>(static_cast<int32_t>((w_u8_4 >> (i0 * 8u)) & 0xFFu) - 128);
-                    const float v1 = static_cast<float>(static_cast<int32_t>((w_u8_4 >> (i1 * 8u)) & 0xFFu) - 128);
-                    return hix2_pack_h2_bits(v0, v1);
-#endif
                 };
                 const uint32_t d0 = dec_pair(w4.x, 0x04010400u);
                 const uint32_t d1 = dec_pair(w4.x, 0x04030402u);
@@ -327,7 +314,6 @@ void hix2_batched_dense_multi(Hix2BatchedDenseMultiArgs args) {
             }
         }
     }
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -342,7 +328,6 @@ void hix2_moe_weighted_accum_f32(
     uint32_t hidden_size,
     uint32_t top_k,
     uint32_t pad) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     (void)pad;
     const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * 256u + static_cast<uint64_t>(threadIdx.x);
     const uint64_t total = static_cast<uint64_t>(m_tokens) * hidden_size;
@@ -358,7 +343,6 @@ void hix2_moe_weighted_accum_f32(
         acc += w * v;
     }
     out_f32[idx] = acc;
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(256)

@@ -3,7 +3,6 @@
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_hc_expand_f16(Hix2Qwen4HcExpandArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     const uint32_t c = static_cast<uint32_t>(blockIdx.y);
     if (t >= args.m_tokens || c >= args.hc_count) return;
@@ -16,14 +15,10 @@ void hix2_qwen4_hc_expand_f16(Hix2Qwen4HcExpandArgs args) {
     for (uint32_t i = tid; i < H; i += 256u) {
         dst[i] = src[i];
     }
-#else
-    (void)args;
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_hc_norm_f16(Hix2Qwen4HcNormArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ float lds_red[8];
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     const uint32_t c = static_cast<uint32_t>(blockIdx.y);
@@ -50,14 +45,10 @@ void hix2_qwen4_hc_norm_f16(Hix2Qwen4HcNormArgs args) {
         const float gw = 1.0f + hix2_h_bits2f(w[i]);
         out[i] = hix2_f2h_bits((v * inv_rms) * gw);
     }
-#else
-    (void)args;
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_hc_silu_div_f16(Hix2Qwen4HcSiluDivArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     if (t >= args.m_tokens) return;
 
@@ -69,14 +60,10 @@ void hix2_qwen4_hc_silu_div_f16(Hix2Qwen4HcSiluDivArgs args) {
         const float s = v / (1.0f + expf(-v));
         x_io[i] = hix2_f2h_bits(s);
     }
-#else
-    (void)args;
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_hc_gate_mix_f16(Hix2Qwen4HcGateMixArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     const uint32_t i = static_cast<uint32_t>(blockIdx.y) * 256u + static_cast<uint32_t>(threadIdx.x);
     if (t >= args.m_tokens || i >= args.hidden_size) return;
@@ -95,14 +82,10 @@ void hix2_qwen4_hc_gate_mix_f16(Hix2Qwen4HcGateMixArgs args) {
         acc += sig * hix2_h_bits2f(s_hat[off]);
     }
     *out = hix2_f2h_bits(acc * args.inv_hc);
-#else
-    (void)args;
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_hc_combine_f16(Hix2Qwen4HcCombineArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     const uint32_t c = static_cast<uint32_t>(blockIdx.y);
     if (t >= args.m_tokens || c >= args.hc_count) return;
@@ -124,7 +107,4 @@ void hix2_qwen4_hc_combine_f16(Hix2Qwen4HcCombineArgs args) {
         const float add = hix2_h_bits2f(sub[i]);
         s_io[i] = hix2_f2h_bits(cur + alpha * add);
     }
-#else
-    (void)args;
-#endif
 }

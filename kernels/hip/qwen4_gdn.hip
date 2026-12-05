@@ -16,7 +16,6 @@ __device__ __forceinline__ float block_sum_128(float v, int wave, int lane, floa
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_gdn_conv_silu_f16(Hix2Qwen4GdnConvSiluArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
     if (c >= args.channels || args.kernel_size != 4u) return;
 
@@ -52,14 +51,10 @@ void hix2_qwen4_gdn_conv_silu_f16(Hix2Qwen4GdnConvSiluArgs args) {
         st[1] = h1;
         st[2] = h2;
     }
-#else
-    (void)args;
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(128)
 void hix2_qwen4_gdn_step_f32(Hix2Qwen4GdnStepArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t hv = static_cast<uint32_t>(blockIdx.x);
     if (hv >= args.num_v_heads || args.head_dim != 128u) return;
 
@@ -144,7 +139,4 @@ void hix2_qwen4_gdn_step_f32(Hix2Qwen4GdnStepArgs args) {
         const float gate = (args.output_gate_type == HIX2_QWEN4_OUTPUT_GATE_SILU) ? (zv * sig_z) : sig_z;
         out_base[static_cast<uint64_t>(t) * z_stride + hv * 128u + tid] = hix2_f2h_bits(normed * gate);
     }
-#else
-    (void)args;
-#endif
 }

@@ -3,7 +3,6 @@
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_ple_gate_f16(Hix2Qwen4PleGateArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ float lds_red[8];
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     const uint32_t s = static_cast<uint32_t>(blockIdx.y);
@@ -63,14 +62,10 @@ void hix2_qwen4_ple_gate_f16(Hix2Qwen4PleGateArgs args) {
         const float gf = hix2_h_bits2f(gated_out[i]);
         conv_in_out[i] = hix2_f2h_bits((gf * inv_c) * (1.0f + hix2_h_bits2f(wc[i])));
     }
-#else
-    (void)args;
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_ple_conv_add_f16(Hix2Qwen4PleConvAddArgs args) {
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
     if (c >= args.total_dim) return;
 
@@ -121,7 +116,4 @@ void hix2_qwen4_ple_conv_add_f16(Hix2Qwen4PleConvAddArgs args) {
             conv_st[j] = next_b;
         }
     }
-#else
-    (void)args;
-#endif
 }
