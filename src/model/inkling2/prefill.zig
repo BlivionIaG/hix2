@@ -1345,7 +1345,7 @@ fn runPrefillChunkMulti(
     const w: usize = if (tp_group) |tg| @intCast(tg.world) else 1;
     if (w == 0 or w > abi.HIX2_TP_MAX_WORLD) return error.InvalidArgs;
     if (models.len < w or workspaces.len < w or queues.len < w or sigs.len < w or kernels.len < w or tok_vas.len < w) return error.InvalidArgs;
-    if (vis_count > 0 and (vis_embeds_vas == null or vis_pos_vas == null)) return error.InvalidArgs;
+    if (vis_count > 0 and (vis_embeds_vas == null or vis_pos_vas == null or vis_embeds_vas.?.len < w or vis_pos_vas.?.len < w)) return error.InvalidArgs;
 
     const H = cfg.hidden_size;
     const kv_ch: usize = @as(usize, models[0].num_kv_heads) * cfg.head_dim;
@@ -1668,6 +1668,7 @@ fn runPrefillChunkTpCore(
     const w: usize = @intCast(tp_group.world);
     if (w == 0 or w > abi.HIX2_TP_MAX_WORLD) return error.InvalidArgs;
     if (models.len < w or workspaces.len < w or queues.len < w or sigs.len < w or kernels.len < w) return error.InvalidArgs;
+    if (vis_count > 0 and (vis_embeds_vas == null or vis_pos_vas == null or vis_embeds_vas.?.len < w or vis_pos_vas.?.len < w)) return error.InvalidArgs;
     const cur_m = tokens.len;
     if (cur_m == 0 or cur_m > workspaces[0].max_chunk) return error.InvalidArgs;
     if (verify_all_logits and cur_m > 8) return error.InvalidArgs;
