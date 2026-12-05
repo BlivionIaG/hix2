@@ -726,6 +726,31 @@ pub const Hix2PackStream = struct {
         return buf;
     }
 
+    pub fn dropEntryPageCache(self: *const Hix2PackStream, e: *const Hix2PackEntry) void {
+        if (e.byte_len == 0) return;
+        const abs_off: u64 = self.header.payload_offset + e.data_offset;
+        if (comptime @hasField(linux.SYS, "fadvise64")) {
+            const POSIX_FADV_DONTNEED: usize = 4;
+            _ = linux.syscall4(
+                .fadvise64,
+                @as(usize, @bitCast(@as(isize, self.fd))),
+                @intCast(abs_off),
+                @intCast(e.byte_len),
+                POSIX_FADV_DONTNEED,
+            );
+        }
+    }
+
+    pub fn readEntryAllocDropCache(self: *const Hix2PackStream, allocator: std.mem.Allocator, name: []const u8) ![]align(64) u8 {
+        const e = self.getEntry(name) orelse return error.MissingEntry;
+        const len: usize = @intCast(e.byte_len);
+        const buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), len);
+        errdefer allocator.free(buf);
+        try self.readEntryInto(e, buf);
+        self.dropEntryPageCache(e);
+        return buf;
+    }
+
     pub fn readEntryOptAlloc(self: *const Hix2PackStream, allocator: std.mem.Allocator, name: []const u8) !?[]align(64) u8 {
         const e = self.getEntry(name) orelse return null;
         const len: usize = @intCast(e.byte_len);
@@ -2472,6 +2497,9 @@ test "PackStreamWriter and Hix2PackStream round-trip with SHA256 verify" {
     defer allocator.free(got_b);
     try std.testing.expectEqualSlices(u8, &buf_a, got_a);
     try std.testing.expectEqualSlices(u8, &buf_b, got_b);
+    const got_a_drop = try ps.readEntryAllocDropCache(allocator, "first.tensor");
+    defer allocator.free(got_a_drop);
+    try std.testing.expectEqualSlices(u8, &buf_a, got_a_drop);
     try std.testing.expect((try ps.readEntryOptAlloc(allocator, "missing.tensor")) == null);
 }
 
