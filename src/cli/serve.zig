@@ -1,0 +1,618 @@
+const std = @import("std");
+const linux = std.os.linux;
+const abi = @import("abi");
+const hal = @import("../hal/hal.zig");
+const hix2pack = @import("../loader/hix2pack.zig");
+const model_config = @import("../loader/model_config.zig");
+const tokenizer = @import("../loader/tokenizer.zig");
+const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
+const cfg = @import("../model/inkling2/config.zig").Inkling2Config;
+const prefill = @import("../model/inkling2/prefill.zig");
+const batched_decode = @import("../model/inkling2/batched_decode.zig");
+const dspark = @import("../model/inkling2/dspark.zig");
+const vision = @import("../model/vision_host.zig");
+const qwen4_runner = @import("../model/qwen4/runner.zig");
+const io_uring_http = @import("../server/io_uring_http.zig");
+const continuous_batch = @import("../sched/continuous_batch.zig");
+const ebpf_monitor = @import("../sched/ebpf_monitor.zig");
+
+pub fn readDrmVramUsedBytes(io: std.Io, allocator: std.mem.Allocator, drm_render_minor: u32) ?u64 {
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/sys/class/drm/renderD{d}/device/mem_info_vram_used", .{drm_render_minor}) catch return null;
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64)) catch return null;
+    defer allocator.free(data);
+    const trimmed = std.mem.trim(u8, data, " \t\r\n");
+    return std.fmt.parseInt(u64, trimmed, 10) catch null;
+}
+
+pub fn waitForVramDrain(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    drm_render_minor: u32,
+    vram_total: u64,
+    needed_bytes: u64,
+    reserve_bytes: u64,
+) ?u64 {
+    var used = readDrmVramUsedBytes(io, allocator, drm_render_minor) orelse return null;
+    var attempts: usize = 0;
+    while ((vram_total -| used) < (needed_bytes +| reserve_bytes) and attempts < 40) : (attempts += 1) {
+        var ts = linux.timespec{ .sec = 0, .nsec = 50 * 1000 * 1000 };
+        _ = linux.nanosleep(&ts, null);
+        used = readDrmVramUsedBytes(io, allocator, drm_render_minor) orelse return used;
+    }
+    return used;
+}
+
+pub const ServingSizingInput = struct {
+    has_pack: bool,
+    pack_payload_bytes: u64 = 0,
+    pack_hi2_bytes: u64 = 0,
+    pack_dense_i8_bytes: u64 = 0,
+    pack_has_dspark: bool = false,
+    pack_is_single_copy: bool = false,
+    tp_world: u32 = 1,
+    rank0_vram_bytes: u64 = 0,
+    gpu_mem_utilization: f64 = 0.90,
+    kv_mode: kv_conv_pager.KvCacheMode = .int8_per32,
+    speculator_mode: continuous_batch.SpeculatorMode = .auto,
+    max_active_seqs: usize = continuous_batch.DEFAULT_MAX_ACTIVE_SEQS,
+    vision_max_cells: ?usize = null,
+    explicit_max_seq_len: ?usize = null,
+    explicit_kv_blocks: ?usize = null,
+    model_cfg: model_config.ModelConfig = .{},
+};
+
+pub const ServingSizingResult = struct {
+    max_seq_len: usize,
+    blocks_per_visit: usize,
+};
+
+pub fn resolveServingSeqAndKvBlocks(in: ServingSizingInput) ServingSizingResult {
+    const fallback_vram: u64 = 32 * @as(u64, 1024 * 1024 * 1024);
+    const vram_bytes: u64 = if (in.rank0_vram_bytes > 0) in.rank0_vram_bytes else fallback_vram;
+    const util = std.math.clamp(in.gpu_mem_utilization, 0.10, 0.98);
+    const budget_bytes: u64 = @intFromFloat(@as(f64, @floatFromInt(vram_bytes)) * util);
+
+    const w: u64 = @max(@as(u64, 1), in.tp_world);
+    const mc = in.model_cfg;
+    const nkv_local: usize = @max(@as(usize, 1), @as(usize, mc.num_key_value_heads) / @as(usize, @intCast(w)));
+    const full_visits: usize = @max(@as(usize, 1), @as(usize, mc.fullAttnVisits()));
+    const swa_visits: usize = @intCast(mc.swaVisits());
+    const full_blk_bytes_total: u64 = @intCast(full_visits * kv_conv_pager.bytesPerBlock(in.kv_mode, nkv_local, mc.head_dim, kv_conv_pager.BLOCK_SIZE));
+
+    if (!in.has_pack) {
+        const seq_len = in.explicit_max_seq_len orelse 4096;
+        const default_blks = @max(@as(usize, 512), (seq_len + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE + 16);
+        return .{
+            .max_seq_len = seq_len,
+            .blocks_per_visit = in.explicit_kv_blocks orelse default_blks,
+        };
+    }
+
+    const saved_hi2: u64 = if (!in.pack_is_single_copy)
+        (if (in.pack_hi2_bytes > 0) (in.pack_hi2_bytes * 46) / 100 else (in.pack_payload_bytes * 38) / 100)
+    else
+        0;
+    const effective_pack = in.pack_payload_bytes -| saved_hi2;
+    const pack_per_rank: u64 = (effective_pack + w - 1) / w;
+    const dense_i8_est: u64 = if (in.pack_dense_i8_bytes > 0)
+        in.pack_dense_i8_bytes
+    else
+        ((2_000 * @as(u64, 1024 * 1024)) / w + 200 * @as(u64, 1024 * 1024));
+    const vis_cells: u64 = @intCast(in.vision_max_cells orelse 1024);
+    const swa_blk_bytes = kv_conv_pager.bytesPerBlock(in.kv_mode, nkv_local, mc.head_dim, kv_conv_pager.BLOCK_SIZE);
+    const swa_per_seq = ((mc.sliding_window_size + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE) * swa_visits * swa_blk_bytes;
+    const conv_and_ws_per_seq: usize = 6 * 1024 * 1024;
+    const runtime_headroom: u64 =
+        1024 * @as(u64, 1024 * 1024) +
+        vis_cells * 128 * 1024 +
+        @as(u64, @intCast(in.max_active_seqs * (swa_per_seq + conv_and_ws_per_seq)));
+    const static_est = pack_per_rank + dense_i8_est + runtime_headroom;
+    const avail_kv_bytes: u64 = if (budget_bytes > static_est) budget_bytes - static_est else 256 * @as(u64, 1024 * 1024);
+
+    const use_dspark = in.pack_has_dspark and (in.speculator_mode != .none);
+    const mtp_nkv_local: usize = @max(@as(usize, 1), @as(usize, mc.mtp_num_key_value_heads));
+    const dspark_reqs: u64 = @intCast(@min(in.max_active_seqs, 8));
+    const dspark_blk_bytes: u64 = if (use_dspark)
+        dspark_reqs * @as(u64, mtp_nkv_local) * 2 * kv_conv_pager.BLOCK_SIZE * @as(u64, mc.mtp_head_dim) * @sizeOf(u16)
+    else
+        0;
+
+    if (in.explicit_max_seq_len) |exp_seq| {
+        const needed_seq_blks = (exp_seq + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE + 16;
+        if (in.explicit_kv_blocks) |exp_blks| {
+            return .{ .max_seq_len = exp_seq, .blocks_per_visit = exp_blks };
+        }
+        const dspark_reserve: u64 = @as(u64, @intCast(needed_seq_blks)) * dspark_blk_bytes;
+        const kv_pool_avail: u64 = if (avail_kv_bytes > dspark_reserve) avail_kv_bytes - dspark_reserve else 0;
+        const max_fit_blks: usize = @intCast(kv_pool_avail / @max(@as(u64, 1), full_blk_bytes_total));
+        const blocks = @max(needed_seq_blks, @min(max_fit_blks, needed_seq_blks * in.max_active_seqs));
+        return .{ .max_seq_len = exp_seq, .blocks_per_visit = blocks };
+    }
+
+    const per_seq_blk_total: u64 = full_blk_bytes_total + dspark_blk_bytes;
+    const fit_blks_u64: u64 = avail_kv_bytes / @max(@as(u64, 1), per_seq_blk_total);
+    const model_max_blks: u64 = (mc.max_position_embeddings + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE;
+    const clamped_blks: usize = @intCast(std.math.clamp(fit_blks_u64, 32, model_max_blks + 16));
+    const max_pos_fit: usize = @min(mc.max_position_embeddings, (clamped_blks -| 16) * kv_conv_pager.BLOCK_SIZE);
+    const aligned_seq_len = @max(@as(usize, 128), (max_pos_fit / kv_conv_pager.BLOCK_SIZE) * kv_conv_pager.BLOCK_SIZE);
+
+    if (in.explicit_kv_blocks) |exp_blks| {
+        return .{ .max_seq_len = aligned_seq_len, .blocks_per_visit = exp_blks };
+    }
+    const dspark_reserve: u64 = @as(u64, @intCast(aligned_seq_len / kv_conv_pager.BLOCK_SIZE + 16)) * dspark_blk_bytes;
+    const kv_pool_avail: u64 = if (avail_kv_bytes > dspark_reserve) avail_kv_bytes - dspark_reserve else 0;
+    const pool_blks: usize = @intCast(@max(@as(u64, clamped_blks), kv_pool_avail / @max(@as(u64, 1), full_blk_bytes_total)));
+    return .{
+        .max_seq_len = aligned_seq_len,
+        .blocks_per_visit = @min(pool_blks, (aligned_seq_len / kv_conv_pager.BLOCK_SIZE + 16) * in.max_active_seqs),
+    };
+}
+
+pub const Qwen4ServeOpts = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    topo: hal.TopologyInfo,
+    mem_kind: hal.MemKind,
+    pack_file_path: ?[]const u8,
+    tokenizer_path: ?[]const u8,
+    served_model_name: []const u8,
+    active_model_cfg: model_config.ModelConfig,
+    default_eos_id: ?u32,
+    tp_world: u32,
+    gpu_mem_util: f64,
+    max_seq_len_opt: ?usize,
+    prefill_chunk_opt: ?usize,
+    max_active_seqs: usize,
+    ple_storage: qwen4_runner.PleStorageMode,
+    max_conns: usize,
+    max_header_kb: usize,
+    max_body_mb: usize,
+    serve_host: []const u8,
+    serve_port: u16,
+    run_test_server: bool,
+    run_serve: bool,
+};
+
+pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
+    const pfp = opts.pack_file_path orelse {
+        try out.print("Error: qwen4_moe serving requires --model <dir> or --pack-file <path>\n", .{});
+        return error.InvalidArgs;
+    };
+    if (opts.tp_world > 1) {
+        try out.print("Error: qwen4_moe currently supports --tp 1 only\n", .{});
+        return error.InvalidArgs;
+    }
+    const q4_max_seq: u32 = @intCast(opts.max_seq_len_opt orelse @min(@as(usize, 131_072), opts.active_model_cfg.max_position_embeddings));
+    const q4_chunk: u32 = @intCast(opts.prefill_chunk_opt orelse 256);
+    const q4_est = try qwen4_runner.estimateServingVramFromPack(opts.allocator, pfp, q4_max_seq, q4_chunk);
+    const vram_util_budget: u64 = @intFromFloat(@as(f64, @floatFromInt(opts.topo.gpus[0].vram_bytes)) * opts.gpu_mem_util);
+    const q4_avail_vram: u64 = if (waitForVramDrain(
+        opts.io,
+        opts.allocator,
+        opts.topo.gpus[0].drm_render_minor,
+        opts.topo.gpus[0].vram_bytes,
+        q4_est.weights_bytes + q4_est.scratch_bytes + q4_est.per_slot_bytes,
+        512 * 1024 * 1024,
+    )) |used|
+        @min(vram_util_budget, (opts.topo.gpus[0].vram_bytes -| used) -| (512 * 1024 * 1024))
+    else
+        vram_util_budget;
+    const q4_fixed = q4_est.weights_bytes + q4_est.scratch_bytes;
+    if (q4_fixed + q4_est.per_slot_bytes > q4_avail_vram) {
+        try out.print(
+            "Error: insufficient VRAM for Qwen4 context={d} (need >= {d} MiB, budget={d} MiB at util={d:.2}); pass --max-seq-len <n>\n",
+            .{
+                q4_max_seq,
+                (q4_fixed + q4_est.per_slot_bytes) / (1024 * 1024),
+                q4_avail_vram / (1024 * 1024),
+                opts.gpu_mem_util,
+            },
+        );
+        return error.OutOfMemory;
+    }
+    const q4_fitting_slots: usize = if (q4_est.per_slot_bytes > 0)
+        @intCast((q4_avail_vram - q4_fixed) / q4_est.per_slot_bytes)
+    else
+        4;
+    const q4_max_seqs: usize = @max(@as(usize, 1), @min(@min(opts.max_active_seqs, 4), q4_fitting_slots));
+    var q4_eng = try qwen4_runner.Qwen4Engine.initFromPack(opts.allocator, opts.io, opts.device, opts.q, opts.sig, opts.hsaco_dir, opts.mem_kind, pfp, .{
+        .max_seq_len = q4_max_seq,
+        .max_chunk = q4_chunk,
+        .max_active_seqs = q4_max_seqs,
+        .served_model_name = opts.served_model_name,
+        .ple_storage = opts.ple_storage,
+    });
+    defer q4_eng.deinit();
+
+    var opt_tok: ?tokenizer.BpeTokenizer = if (opts.tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(opts.allocator, tp) else null;
+    defer if (opt_tok) |*t| t.deinit();
+    const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
+    if (opts.active_model_cfg.eosTokenSlice().len > 0) {
+        q4_eng.setEosTokens(opts.active_model_cfg.eosTokenSlice());
+    } else if (tok_ptr) |t| {
+        q4_eng.setEosTokens(t.eosSlice());
+    } else if (opts.default_eos_id) |deid| {
+        q4_eng.setEosTokens(&.{deid});
+    }
+
+    const srv_cfg = io_uring_http.ServerConfig{
+        .max_conns = opts.max_conns,
+        .max_header_bytes = opts.max_header_kb * 1024,
+        .max_body_bytes = opts.max_body_mb * 1024 * 1024,
+        .served_model_name = opts.served_model_name,
+        .chat_template = opts.active_model_cfg.chat_template,
+        .default_eos_id = opts.default_eos_id,
+    };
+    if (opts.run_test_server) {
+        try qwen4_runner.runQwen4ServerLoopbackCheck(opts.allocator, q4_eng, tok_ptr, srv_cfg, out);
+    }
+    if (opts.run_serve) {
+        const integ = ebpf_monitor.checkHostIntegrity(null, false);
+        const vm_t = ebpf_monitor.snapshotTelemetry(opts.io, opts.allocator);
+        try out.print(
+            "[hix2-serve] arch=qwen4_moe model={s} layers={d} max_seq_len={d} chunk={d} max_seqs={d} ple_storage={s} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
+            .{ opts.served_model_name, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, @tagName(q4_eng.w.ple_storage), integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
+        );
+        var ip_bytes = [4]u8{ 0, 0, 0, 0 };
+        var it_ip = std.mem.splitScalar(u8, opts.serve_host, '.');
+        var oct: usize = 0;
+        while (it_ip.next()) |seg| : (oct += 1) {
+            if (oct < 4) ip_bytes[oct] = std.fmt.parseInt(u8, seg, 10) catch 0;
+        }
+        var srv = try io_uring_http.IoUringHttpServer.initWithConfig(opts.allocator, ip_bytes, opts.serve_port, q4_eng.backend(), tok_ptr, srv_cfg);
+        defer srv.deinit();
+        try out.print("[hix2-serve] OpenAI + Anthropic io_uring HTTP/SSE listening on {s}:{d}\n", .{ opts.serve_host, srv.bound_port });
+        try out.flush();
+        var stop_flag = std.atomic.Value(bool).init(false);
+        try srv.run(&stop_flag);
+    }
+}
+
+pub const Inkling2ServeOpts = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    hsaco_dir: []const u8,
+    topo: hal.TopologyInfo,
+    mem_kind: hal.MemKind,
+    pack_file_path: ?[]const u8,
+    draft_vocab_path: ?[]const u8,
+    tokenizer_path: ?[]const u8,
+    served_model_name: []const u8,
+    active_model_cfg: model_config.ModelConfig,
+    default_eos_id: ?u32,
+    tp_world: u32,
+    gpu_ids: []const u32,
+    gpu_mem_util: f64,
+    kv_cache_mode: kv_conv_pager.KvCacheMode,
+    dense_mode: continuous_batch.DenseMode,
+    moe_prefill_act: continuous_batch.MoePrefillAct,
+    speculator_mode: continuous_batch.SpeculatorMode,
+    spec_steps: u32,
+    vcn_mode: continuous_batch.VcnMode,
+    enable_megakernel: bool,
+    max_active_seqs: usize,
+    max_snapshots: usize,
+    prefill_chunk_opt: ?usize,
+    vision_max_cells_opt: ?usize,
+    vision_max_images_opt: ?usize,
+    max_seq_len_opt: ?usize,
+    kv_blocks_opt: ?usize,
+    backend_kind: hal.BackendKind,
+    p3_k: prefill.Phase3Kernels,
+    bk_s: batched_decode.BatchedDecodeKernels,
+    vk_s: vision.VisionKernels,
+    dk_s: dspark.DsparkKernels,
+    max_conns: usize,
+    max_header_kb: usize,
+    max_body_mb: usize,
+    serve_host: []const u8,
+    serve_port: u16,
+    run_test_server: bool,
+    run_serve: bool,
+};
+
+pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
+    var pack_payload_bytes: u64 = 0;
+    var pack_hi2_bytes: u64 = 0;
+    var pack_dense_i8_bytes: u64 = 0;
+    var pack_has_dspark = false;
+    var pack_is_single_copy = false;
+    if (opts.pack_file_path) |pfp| {
+        var stream = try hix2pack.Hix2PackStream.open(opts.allocator, pfp, true, false);
+        defer stream.deinit();
+        pack_payload_bytes = stream.header.payload_bytes;
+        pack_has_dspark = (stream.header.meta.flags & 2) != 0;
+        pack_is_single_copy = (stream.header.meta.flags & hix2pack.PACK_FLAG_SINGLE_COPY_MOE) != 0;
+        for (stream.entries) |ent| {
+            if (std.mem.endsWith(u8, ent.name, ".hi2blob")) {
+                pack_hi2_bytes += ent.byte_len;
+            } else if (!std.mem.startsWith(u8, ent.name, "vis.") and !std.mem.startsWith(u8, ent.name, "mtp.")) {
+                const is_sharded_dense =
+                    std.mem.endsWith(u8, ent.name, ".w_q") or
+                    std.mem.endsWith(u8, ent.name, ".w_k") or
+                    std.mem.endsWith(u8, ent.name, ".w_v") or
+                    std.mem.endsWith(u8, ent.name, ".w_gate") or
+                    std.mem.endsWith(u8, ent.name, ".w_rel") or
+                    std.mem.endsWith(u8, ent.name, ".w_sink") or
+                    std.mem.endsWith(u8, ent.name, ".w_o") or
+                    std.mem.endsWith(u8, ent.name, ".w_dyn_k") or
+                    std.mem.endsWith(u8, ent.name, ".w_dyn_v");
+                const is_msg_dense =
+                    std.mem.endsWith(u8, ent.name, "_msg_wd") or
+                    std.mem.endsWith(u8, ent.name, "_msg_wf") or
+                    std.mem.endsWith(u8, ent.name, "_msg_wg");
+                if (is_sharded_dense or is_msg_dense) {
+                    const rows: u64 = if (ent.ndim >= 2)
+                        (if (ent.ndim == 3) ent.shape[0] * ent.shape[1] else ent.shape[0])
+                    else
+                        1;
+                    const cols: u64 = if (ent.ndim >= 2) ent.shape[ent.ndim - 1] else 1;
+                    const tot_i8 = std.mem.alignForward(u64, rows * cols, 64) + std.mem.alignForward(u64, rows * @sizeOf(f32), 64) + 128;
+                    pack_dense_i8_bytes += if (is_sharded_dense) ((tot_i8 + opts.tp_world - 1) / opts.tp_world + 4096) else tot_i8;
+                } else if (std.mem.endsWith(u8, ent.name, ".w_router")) {
+                    pack_dense_i8_bytes += std.mem.alignForward(u64, ent.byte_len / 2, 64) + 64;
+                }
+            }
+        }
+    }
+    const sizing = resolveServingSeqAndKvBlocks(.{
+        .has_pack = (opts.pack_file_path != null),
+        .pack_payload_bytes = pack_payload_bytes,
+        .pack_hi2_bytes = pack_hi2_bytes,
+        .pack_dense_i8_bytes = pack_dense_i8_bytes,
+        .pack_has_dspark = pack_has_dspark,
+        .pack_is_single_copy = pack_is_single_copy,
+        .tp_world = opts.tp_world,
+        .rank0_vram_bytes = opts.topo.gpus[0].vram_bytes,
+        .gpu_mem_utilization = opts.gpu_mem_util,
+        .kv_mode = opts.kv_cache_mode,
+        .speculator_mode = opts.speculator_mode,
+        .max_active_seqs = opts.max_active_seqs,
+        .vision_max_cells = opts.vision_max_cells_opt,
+        .explicit_max_seq_len = opts.max_seq_len_opt,
+        .explicit_kv_blocks = opts.kv_blocks_opt,
+        .model_cfg = opts.active_model_cfg,
+    });
+    const serve_chunk = opts.prefill_chunk_opt orelse 256;
+    const eng_cfg = continuous_batch.EngineConfig{
+        .kv_mode = opts.kv_cache_mode,
+        .dense_mode = opts.dense_mode,
+        .moe_prefill_act = opts.moe_prefill_act,
+        .speculator_mode = opts.speculator_mode,
+        .spec_k_r = opts.spec_steps,
+        .vcn_mode = opts.vcn_mode,
+        .enable_megakernel = opts.enable_megakernel,
+        .max_active_seqs = opts.max_active_seqs,
+        .max_snapshots = opts.max_snapshots,
+        .prefill_chunk = serve_chunk,
+        .vision_max_cells = opts.vision_max_cells_opt,
+        .vision_max_images = opts.vision_max_images_opt,
+        .blocks_per_visit = sizing.blocks_per_visit,
+        .max_seq_len = sizing.max_seq_len,
+    };
+    var eng = if (opts.tp_world > 1)
+        try continuous_batch.ContinuousBatchEngine.initTpWithConfig(
+            opts.allocator,
+            opts.io,
+            opts.device,
+            opts.q,
+            opts.hsaco_dir,
+            opts.topo,
+            opts.mem_kind,
+            opts.pack_file_path,
+            opts.draft_vocab_path,
+            eng_cfg,
+            opts.gpu_ids,
+            opts.p3_k,
+            opts.bk_s,
+            opts.vk_s,
+            if (opts.speculator_mode == .none) null else opts.dk_s,
+        )
+    else if (opts.pack_file_path) |pfp|
+        try continuous_batch.ContinuousBatchEngine.initFromPackWithConfig(
+            opts.allocator,
+            opts.io,
+            opts.device,
+            opts.q,
+            opts.mem_kind,
+            pfp,
+            opts.draft_vocab_path,
+            eng_cfg,
+            opts.p3_k,
+            opts.bk_s,
+            opts.vk_s,
+            if (opts.speculator_mode == .none) null else opts.dk_s,
+        )
+    else
+        try continuous_batch.ContinuousBatchEngine.initWithConfig(opts.allocator, opts.device, opts.q, opts.mem_kind, eng_cfg, opts.p3_k, opts.bk_s, opts.vk_s);
+    defer eng.deinit();
+    if (opts.vcn_mode == .auto and opts.backend_kind == .kfd_aql and opts.topo.gpus[0].drm_render_minor != 0) {
+        eng.attachVcn(opts.topo.gpus[0].drm_render_minor) catch |err| {
+            try out.print("[WARN] VCN attach failed on renderD{d}: {s}\n", .{ opts.topo.gpus[0].drm_render_minor, @errorName(err) });
+        };
+    }
+    if (opts.speculator_mode == .dspark and eng.dm == null) {
+        try out.print("Error: --speculator dspark requested, but no DSpark weights were loaded (requires --pack-file with DSpark weights)\n", .{});
+        return error.InvalidArgs;
+    }
+
+    var opt_tok: ?tokenizer.BpeTokenizer = if (opts.tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(opts.allocator, tp) else null;
+    defer if (opt_tok) |*t| t.deinit();
+    const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
+    const resolved_image_tok_id: u32 = (if (tok_ptr) |t| t.image_token_id else null) orelse opts.active_model_cfg.image_token_id orelse cfg.image_token_id;
+    if (opts.active_model_cfg.eosTokenSlice().len > 0) {
+        eng.setEosTokens(opts.active_model_cfg.eosTokenSlice());
+    } else if (tok_ptr) |t| {
+        eng.setEosTokens(t.eosSlice());
+    } else if (opts.default_eos_id) |deid| {
+        eng.setEosTokens(&.{deid});
+    }
+
+    const srv_cfg = io_uring_http.ServerConfig{
+        .max_conns = opts.max_conns,
+        .max_header_bytes = opts.max_header_kb * 1024,
+        .max_body_bytes = opts.max_body_mb * 1024 * 1024,
+        .served_model_name = opts.served_model_name,
+        .chat_template = opts.active_model_cfg.chat_template,
+        .default_eos_id = opts.default_eos_id,
+        .image_token_id = resolved_image_tok_id,
+    };
+
+    if (opts.run_test_server) {
+        try io_uring_http.runServerLoopbackSelfTest(opts.allocator, &eng, tok_ptr, srv_cfg, out);
+    }
+    if (opts.run_serve) {
+        const integ = ebpf_monitor.checkHostIntegrity(null, false);
+        const vm_t = ebpf_monitor.snapshotTelemetry(opts.io, opts.allocator);
+        const active_spec: []const u8 = if (eng.enable_dspark and eng.dm != null) "dspark" else "none";
+        const active_draft_vocab: usize = if (eng.dm) |*dm| (if (dm.hot_vocab_len > 0) dm.hot_vocab_len else eng.m.vocab_size) else 0;
+        const active_dense: []const u8 = if (eng.dense_mode == abi.HIX2_DENSE_MODE_FP16) "fp16" else "w8a16";
+        const active_prefill_act: []const u8 = if (eng.m.moe_prefill_fp16) "fp16" else "int8";
+        const vcn_active = if (eng.vcn_ctx) |vc| vc.probe.hasHardwareJpeg() else false;
+        try out.print(
+            "[hix2-serve] model={s} tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} moe_prefill_act={s} max_seqs={d} chunk={d} megakernel={} mega_ctas={d} speculator={s} draft_vocab={d} vcn={} max_conns={d} max_body_mb={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
+            .{
+                opts.served_model_name,
+                opts.tp_world,
+                sizing.max_seq_len,
+                sizing.blocks_per_visit,
+                @tagName(opts.kv_cache_mode),
+                active_dense,
+                active_prefill_act,
+                opts.max_active_seqs,
+                serve_chunk,
+                opts.enable_megakernel,
+                eng.m.mega_ctas,
+                active_spec,
+                active_draft_vocab,
+                vcn_active,
+                opts.max_conns,
+                opts.max_body_mb,
+                integ.memlock_unlimited,
+                integ.compact_unevictable_allowed,
+                vm_t.evicted_ms,
+            },
+        );
+        if (!integ.memlock_unlimited or integ.compact_unevictable_allowed != 0) {
+            try out.print("[WARN] host KFD memory integrity suboptimal (memlock_unlimited={} compact_unevictable={})\n", .{
+                integ.memlock_unlimited, integ.compact_unevictable_allowed,
+            });
+        }
+
+        var ip_bytes = [4]u8{ 0, 0, 0, 0 };
+        var it_ip = std.mem.splitScalar(u8, opts.serve_host, '.');
+        var oct: usize = 0;
+        while (it_ip.next()) |seg| : (oct += 1) {
+            if (oct < 4) ip_bytes[oct] = std.fmt.parseInt(u8, seg, 10) catch 0;
+        }
+        var srv = try io_uring_http.IoUringHttpServer.initWithConfig(opts.allocator, ip_bytes, opts.serve_port, eng.backend(), tok_ptr, srv_cfg);
+        defer srv.deinit();
+        try out.print("[hix2-serve] OpenAI + Anthropic io_uring HTTP/SSE listening on {s}:{d}\n", .{ opts.serve_host, srv.bound_port });
+        try out.flush();
+        var stop_flag = std.atomic.Value(bool).init(false);
+        try srv.run(&stop_flag);
+    }
+}
+
+test "resolveServingSeqAndKvBlocks auto-fits model max to VRAM budget" {
+    const no_pack = resolveServingSeqAndKvBlocks(.{ .has_pack = false });
+    try std.testing.expectEqual(@as(usize, 4096), no_pack.max_seq_len);
+    try std.testing.expectEqual(@as(usize, 512), no_pack.blocks_per_visit);
+
+    const tp2 = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 26_041_279_360,
+        .pack_has_dspark = true,
+        .tp_world = 2,
+        .max_active_seqs = 2,
+        .rank0_vram_bytes = 32_195_477_504,
+    });
+    try std.testing.expectEqual(cfg.max_position_embeddings, tp2.max_seq_len);
+    try std.testing.expect(tp2.blocks_per_visit >= cfg.max_position_embeddings / kv_conv_pager.BLOCK_SIZE);
+
+    const tp2_b8 = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 26_041_279_360,
+        .pack_has_dspark = true,
+        .tp_world = 2,
+        .rank0_vram_bytes = 32_195_477_504,
+    });
+    try std.testing.expect(tp2_b8.max_seq_len >= 262_144 and tp2_b8.max_seq_len <= cfg.max_position_embeddings);
+
+    const tp1 = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 26_041_279_360,
+        .pack_has_dspark = true,
+        .tp_world = 1,
+        .rank0_vram_bytes = 32_195_477_504,
+    });
+    try std.testing.expect(tp1.max_seq_len >= 65_536 and tp1.max_seq_len < cfg.max_position_embeddings);
+
+    const tp1_solo = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 26_041_279_360,
+        .pack_has_dspark = true,
+        .tp_world = 1,
+        .rank0_vram_bytes = 32_195_477_504,
+        .max_active_seqs = 1,
+        .gpu_mem_utilization = 0.95,
+    });
+    try std.testing.expect(tp1_solo.max_seq_len >= 131_072 and tp1_solo.max_seq_len < cfg.max_position_embeddings);
+
+    const exp = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 26_041_279_360,
+        .explicit_max_seq_len = 65536,
+        .explicit_kv_blocks = 8192,
+    });
+    try std.testing.expectEqual(@as(usize, 65536), exp.max_seq_len);
+    try std.testing.expectEqual(@as(usize, 8192), exp.blocks_per_visit);
+
+    // Legacy dual-copy pack (~26 GB) strips duplicate _i8 weights on load (~9.2-9.9 GB reclaimed),
+    // unlocking much larger KV capacity than an unstripped 26 GB layout.
+    const tp1_legacy_with_hi2 = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 26_041_279_360,
+        .pack_hi2_bytes = 20_000_000_000,
+        .pack_has_dspark = true,
+        .tp_world = 1,
+        .rank0_vram_bytes = 32_195_477_504,
+    });
+    const tp1_unstripped_26g = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 26_041_279_360,
+        .pack_is_single_copy = true,
+        .pack_has_dspark = true,
+        .tp_world = 1,
+        .rank0_vram_bytes = 32_195_477_504,
+    });
+    try std.testing.expect(tp1_legacy_with_hi2.blocks_per_visit > tp1_unstripped_26g.blocks_per_visit);
+    try std.testing.expect(tp1_legacy_with_hi2.max_seq_len >= tp1_unstripped_26g.max_seq_len);
+
+    // Pre-packed single-copy .hix2pack already stores ~15.5 GB instead of ~26 GB: must not double-subtract.
+    const tp1_prepacked_no_hi2 = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 15_500_000_000,
+        .pack_is_single_copy = true,
+        .pack_has_dspark = true,
+        .tp_world = 1,
+        .rank0_vram_bytes = 32_195_477_504,
+    });
+    const tp1_prepacked_with_hi2 = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 15_500_000_000,
+        .pack_hi2_bytes = 10_000_000_000,
+        .pack_is_single_copy = true,
+        .pack_has_dspark = true,
+        .tp_world = 1,
+        .rank0_vram_bytes = 32_195_477_504,
+    });
+    try std.testing.expectEqual(tp1_prepacked_no_hi2.blocks_per_visit, tp1_prepacked_with_hi2.blocks_per_visit);
+}

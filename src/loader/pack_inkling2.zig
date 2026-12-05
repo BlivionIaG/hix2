@@ -1021,7 +1021,7 @@ pub fn runLoaderSelfTest(
 
     try out.print(
         "[PASS] hix2pack_roundtrip: shards={d} entries={d} payload={d}B io_uring={} repack=(i3={d},i4={d},i2={d}) sha256_ok=true\n",
-        .{ st_dir.shardCount(), hdr.num_entries, hdr.payload_bytes, pf.used_io_uring, rep.c3, rep.c4, rep.c2 },
+        .{ sdir.shardCount(), hdr.num_entries, hdr.payload_bytes, pf.used_io_uring, rep.c3, rep.c4, rep.c2 },
     );
 
     if (model_dir_opt) |mdir| {

@@ -1,9 +1,9 @@
 const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
-const hal = @import("../hal/hal.zig");
-const hi2 = @import("../loader/hi2_repack.zig");
-const cfg = @import("inkling2_config.zig").Inkling2Config;
+const hal = @import("../../hal/hal.zig");
+const hi2 = @import("../../loader/hi2_repack.zig");
+const cfg = @import("config.zig").Inkling2Config;
 
 comptime {
     if (@sizeOf(abi.Hix2RmsNormArgs) != 56) @compileError("Hix2RmsNormArgs size mismatch");

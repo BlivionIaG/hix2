@@ -1,14 +1,14 @@
 const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
-const hal = @import("../hal/hal.zig");
-const hi2 = @import("../loader/hi2_repack.zig");
-const ArenaMod = @import("../mem/arena.zig");
-const PagerMod = @import("../mem/kv_conv_pager.zig");
-const cfg = @import("inkling2_config.zig").Inkling2Config;
-const layer0 = @import("inkling2_layer0.zig");
-const decode = @import("inkling2_decode.zig");
-const p2p_tp = @import("../sched/p2p_tp.zig");
+const hal = @import("../../hal/hal.zig");
+const hi2 = @import("../../loader/hi2_repack.zig");
+const ArenaMod = @import("../../mem/arena.zig");
+const PagerMod = @import("kv_conv_pager.zig");
+const cfg = @import("config.zig").Inkling2Config;
+const layer0 = @import("layer0.zig");
+const decode = @import("decode.zig");
+const p2p_tp = @import("../../sched/p2p_tp.zig");
 
 const SEED_BASE: u64 = decode.SEED_BASE;
 const VOCAB_SIZE: usize = decode.VOCAB_SIZE;
