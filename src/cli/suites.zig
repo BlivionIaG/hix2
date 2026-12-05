@@ -55,7 +55,7 @@ pub fn fwht128CpuF64(x_f16: []const u16, y_f16: []u16, num_tiles: u32, col_off: 
 }
 
 pub fn checkNoRocmLoaded(io: std.Io, allocator: std.mem.Allocator) !bool {
-    const maps = std.Io.Dir.cwd().readFileAlloc(io, "/proc/self/maps", allocator, .limited(4 * 1024 * 1024)) catch return true;
+    const maps = try std.Io.Dir.cwd().readFileAlloc(io, "/proc/self/maps", allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(maps);
     const forbidden = [_][]const u8{ "libamdhip64", "libhsa-runtime64", "librocblas", "libhipblas", "librccl" };
     for (forbidden) |needle| {
@@ -342,6 +342,7 @@ pub fn runHi2GemvCase(
     for (0..out_elems) |i| {
         const gv: f64 = @floatCast(@as(f16, @bitCast(y_gpu[i])));
         const rv: f64 = @floatCast(@as(f16, @bitCast(y_ref[i])));
+        if (!std.math.isFinite(gv) or !std.math.isFinite(rv)) return error.VerificationFailed;
         const d = gv - rv;
         if (@abs(d) > max_err) max_err = @abs(d);
         diff_sq += d * d;
@@ -349,10 +350,15 @@ pub fn runHi2GemvCase(
     }
     const rel_l2 = if (ref_sq > 0.0) @sqrt(diff_sq / ref_sq) else 0.0;
 
+    if (!std.math.isFinite(max_err) or max_err > 2.0e-3) {
+        try out.print("[FAIL] hi2_gemv ({s}, M={d}, R={d} [i3={d},i4={d},i2={d}], k_loc={d}, col_off={d}, act_off={d}, k_pad={d}): max_abs_err={e:.3} rel_l2={e:.3}\n", .{
+            label, m_tokens, r_total, rep.c3, rep.c4, rep.c2, sl.k_local, sl.col_off, sl.act_offset, sl.k_pad, max_err, rel_l2,
+        });
+        return error.VerificationFailed;
+    }
     try out.print("[PASS] hi2_gemv ({s}, M={d}, R={d} [i3={d},i4={d},i2={d}], k_loc={d}, col_off={d}, act_off={d}, k_pad={d}): max_abs_err={e:.3} rel_l2={e:.3}\n", .{
         label, m_tokens, r_total, rep.c3, rep.c4, rep.c2, sl.k_local, sl.col_off, sl.act_offset, sl.k_pad, max_err, rel_l2,
     });
-    if (max_err > 2.0e-3) return error.VerificationFailed;
 
     try hi2_dump_acc.appendSlice(allocator, std.mem.sliceAsBytes(y_gpu));
 

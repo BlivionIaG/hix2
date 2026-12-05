@@ -38,9 +38,21 @@ pub fn waitForVramDrain(
     while ((vram_total -| used) < (needed_bytes +| reserve_bytes) and attempts < 40) : (attempts += 1) {
         var ts = linux.timespec{ .sec = 0, .nsec = 50 * 1000 * 1000 };
         _ = linux.nanosleep(&ts, null);
-        used = readDrmVramUsedBytes(io, allocator, drm_render_minor) orelse return used;
+        used = readDrmVramUsedBytes(io, allocator, drm_render_minor) orelse continue;
     }
     return used;
+}
+
+pub fn parseIpv4Host(host: []const u8) ![4]u8 {
+    var ip_bytes = [4]u8{ 0, 0, 0, 0 };
+    var it_ip = std.mem.splitScalar(u8, host, '.');
+    var oct: usize = 0;
+    while (it_ip.next()) |seg| : (oct += 1) {
+        if (oct >= 4 or seg.len == 0) return error.InvalidServeHost;
+        ip_bytes[oct] = std.fmt.parseInt(u8, seg, 10) catch return error.InvalidServeHost;
+    }
+    if (oct != 4) return error.InvalidServeHost;
+    return ip_bytes;
 }
 
 pub const ServingSizingInput = struct {
@@ -258,12 +270,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
             "[hix2-serve] arch=qwen4_moe model={s} layers={d} max_seq_len={d} chunk={d} max_seqs={d} ple_storage={s} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
             .{ opts.served_model_name, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, @tagName(q4_eng.w.ple_storage), integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
         );
-        var ip_bytes = [4]u8{ 0, 0, 0, 0 };
-        var it_ip = std.mem.splitScalar(u8, opts.serve_host, '.');
-        var oct: usize = 0;
-        while (it_ip.next()) |seg| : (oct += 1) {
-            if (oct < 4) ip_bytes[oct] = std.fmt.parseInt(u8, seg, 10) catch 0;
-        }
+        const ip_bytes = try parseIpv4Host(opts.serve_host);
         var srv = try io_uring_http.IoUringHttpServer.initWithConfig(opts.allocator, ip_bytes, opts.serve_port, q4_eng.backend(), tok_ptr, srv_cfg);
         defer srv.deinit();
         try out.print("[hix2-serve] OpenAI + Anthropic io_uring HTTP/SSE listening on {s}:{d}\n", .{ opts.serve_host, srv.bound_port });
@@ -362,6 +369,13 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
             }
         }
     }
+    const active_gpus = @min(@as(usize, opts.topo.num_gpus), opts.topo.gpus.len);
+    var min_vram_bytes: u64 = if (active_gpus > 0) opts.topo.gpus[0].vram_bytes else 0;
+    for (opts.topo.gpus[0..active_gpus]) |g| {
+        if (g.vram_bytes > 0 and (min_vram_bytes == 0 or g.vram_bytes < min_vram_bytes)) {
+            min_vram_bytes = g.vram_bytes;
+        }
+    }
     const sizing = resolveServingSeqAndKvBlocks(.{
         .has_pack = (opts.pack_file_path != null),
         .pack_payload_bytes = pack_payload_bytes,
@@ -370,7 +384,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .pack_has_dspark = pack_has_dspark,
         .pack_is_single_copy = pack_is_single_copy,
         .tp_world = opts.tp_world,
-        .rank0_vram_bytes = opts.topo.gpus[0].vram_bytes,
+        .rank0_vram_bytes = min_vram_bytes,
         .gpu_mem_utilization = opts.gpu_mem_util,
         .kv_mode = opts.kv_cache_mode,
         .speculator_mode = opts.speculator_mode,
@@ -506,12 +520,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
             });
         }
 
-        var ip_bytes = [4]u8{ 0, 0, 0, 0 };
-        var it_ip = std.mem.splitScalar(u8, opts.serve_host, '.');
-        var oct: usize = 0;
-        while (it_ip.next()) |seg| : (oct += 1) {
-            if (oct < 4) ip_bytes[oct] = std.fmt.parseInt(u8, seg, 10) catch 0;
-        }
+        const ip_bytes = try parseIpv4Host(opts.serve_host);
         var srv = try io_uring_http.IoUringHttpServer.initWithConfig(opts.allocator, ip_bytes, opts.serve_port, eng.backend(), tok_ptr, srv_cfg);
         defer srv.deinit();
         try out.print("[hix2-serve] OpenAI + Anthropic io_uring HTTP/SSE listening on {s}:{d}\n", .{ opts.serve_host, srv.bound_port });
@@ -615,4 +624,15 @@ test "resolveServingSeqAndKvBlocks auto-fits model max to VRAM budget" {
         .rank0_vram_bytes = 32_195_477_504,
     });
     try std.testing.expectEqual(tp1_prepacked_no_hi2.blocks_per_visit, tp1_prepacked_with_hi2.blocks_per_visit);
+}
+
+test "parseIpv4Host validates dotted IPv4 addresses" {
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, try parseIpv4Host("0.0.0.0"));
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, try parseIpv4Host("127.0.0.1"));
+    try std.testing.expectError(error.InvalidServeHost, parseIpv4Host("localhost"));
+    try std.testing.expectError(error.InvalidServeHost, parseIpv4Host("127.0.0"));
+    try std.testing.expectError(error.InvalidServeHost, parseIpv4Host("127.0.0.1.2"));
+    try std.testing.expectError(error.InvalidServeHost, parseIpv4Host("256.0.0.1"));
+    try std.testing.expectError(error.InvalidServeHost, parseIpv4Host(""));
+    try std.testing.expectError(error.InvalidServeHost, parseIpv4Host("127..0.1"));
 }

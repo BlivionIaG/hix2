@@ -57,9 +57,11 @@ pub const SafetensorsDir = struct {
                     existing
                 else blk: {
                     const dup = try allocator.dupe(u8, shard_rel);
-                    errdefer allocator.free(dup);
+                    var dup_owned = true;
+                    errdefer if (dup_owned) allocator.free(dup);
                     const ni = self.shard_names.items.len;
                     try self.shard_names.append(allocator, dup);
+                    dup_owned = false;
                     try self.shard_files.append(allocator, null);
                     try shard_map.put(dup, ni);
                     break :blk ni;
@@ -73,12 +75,16 @@ pub const SafetensorsDir = struct {
             const single_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, single_name });
             defer allocator.free(single_path);
             var sf = try st.SafetensorsFile.open(allocator, single_path);
-            errdefer sf.deinit();
+            var sf_owned = true;
+            errdefer if (sf_owned) sf.deinit();
 
             const s_dup = try allocator.dupe(u8, single_name);
-            errdefer allocator.free(s_dup);
+            var s_owned = true;
+            errdefer if (s_owned) allocator.free(s_dup);
             try self.shard_names.append(allocator, s_dup);
+            s_owned = false;
             try self.shard_files.append(allocator, sf);
+            sf_owned = false;
             for (sf.tensors) |tm| {
                 const k_dup = try allocator.dupe(u8, tm.name);
                 errdefer allocator.free(k_dup);

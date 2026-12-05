@@ -148,7 +148,7 @@ pub fn loadSingleHi2V5FromDir(
 
     const br0: u32 = @min(hi2_v5.ROW_GROUP, r_total);
     const w_blk0 = block_off[1] - block_off[0];
-    if ((w_blk0 % br0) != 0) return error.LengthMismatch;
+    if (br0 == 0 or (w_blk0 % br0) != 0 or bnb_res.bytes.len == 0 or bnb_res.bytes[0] == 0) return error.LengthMismatch;
     const k_cols: u32 = ((w_blk0 / br0) * 32) / bnb_res.bytes[0];
 
     const row_scale = try readV5RowScale(allocator, rs_res, 0, r_total);
@@ -309,7 +309,7 @@ pub fn measureSingleHi2V5BlobBytes(
     const w0: u32 = @intCast(std.mem.readInt(i32, bo_res.bytes[0..4], .little));
     const w1: u32 = @intCast(std.mem.readInt(i32, bo_res.bytes[4..8], .little));
     const w_blk0 = w1 - w0;
-    if ((w_blk0 % br0) != 0) return error.LengthMismatch;
+    if (br0 == 0 or (w_blk0 % br0) != 0 or bnb_res.bytes.len == 0 or bnb_res.bytes[0] == 0) return error.LengthMismatch;
     const k_cols: u32 = ((w_blk0 / br0) * 32) / bnb_res.bytes[0];
 
     return hi2_v5.measureHi2V5BlobHeaderBytes(1) + try hi2_v5.measureHi2V5SliceBytes(r_total, k_cols, bnb_res.bytes, has_cs);

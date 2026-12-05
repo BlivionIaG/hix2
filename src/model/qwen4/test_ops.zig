@@ -1108,6 +1108,7 @@ fn testQsaSuite(
         const sb_d = try arena.alloc(M_q * MaxSel * 4, 128);
         const sb_d2 = try arena.alloc(M_q * MaxSel * 4, 128);
         const nsel_d = try arena.alloc(M_q * 4, 128);
+        const nsel_d2 = try arena.alloc(M_q * 4, 128);
         const out_d = try arena.alloc(M_q * H_q * D * 2, 128);
 
         const idx_scale: f32 = @floatCast(1.0 / @sqrt(128.0));
@@ -1128,6 +1129,7 @@ fn testQsaSuite(
         };
         var tk_args2 = tk_args;
         tk_args2.sel_blocks_va = sb_d2.va;
+        tk_args2.sel_counts_va = nsel_d2.va;
         try device.submitKernel(q, k.qsa_idx_topk, .{ M_q, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null);
         try device.submitKernel(q, k.qsa_idx_topk, .{ M_q, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args2), null);
 
@@ -1161,13 +1163,16 @@ fn testQsaSuite(
         defer allocator.free(got_sb2);
         const got_nsel = try allocator.alloc(u32, M_q);
         defer allocator.free(got_nsel);
+        const got_nsel2 = try allocator.alloc(u32, M_q);
+        defer allocator.free(got_nsel2);
         try arena.copyOut(device, std.mem.sliceAsBytes(got_sb1), sb_d);
         try arena.copyOut(device, std.mem.sliceAsBytes(got_sb2), sb_d2);
         try arena.copyOut(device, std.mem.sliceAsBytes(got_nsel), nsel_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_nsel2), nsel_d2);
         for (0..M_q) |t| {
             const n_vis = @min((PosStart + t + 1) / R_comp, N_vis_max);
-            if (got_nsel[t] != MaxSel) {
-                try out.print("[FAIL] qwen4_qsa_topk_det: tok={d} count={d} expected={d}\n", .{ t, got_nsel[t], MaxSel });
+            if (got_nsel[t] != MaxSel or got_nsel2[t] != MaxSel) {
+                try out.print("[FAIL] qwen4_qsa_topk_det: tok={d} count1={d} count2={d} expected={d}\n", .{ t, got_nsel[t], got_nsel2[t], MaxSel });
                 return error.VerificationFailed;
             }
             const row1 = got_sb1[t * MaxSel ..][0..MaxSel];
