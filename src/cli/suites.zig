@@ -13,9 +13,9 @@ const decode = @import("../model/inkling2/decode.zig");
 const prefill = @import("../model/inkling2/prefill.zig");
 const batched_decode = @import("../model/inkling2/batched_decode.zig");
 const dspark = @import("../model/inkling2/dspark.zig");
-const continuous_batch = @import("../sched/continuous_batch.zig");
+const continuous_batch = @import("../model/inkling2/engine.zig");
 const p2p_tp = @import("../sched/p2p_tp.zig");
-const vision = @import("../model/vision_host.zig");
+const vision = @import("../model/inkling2/vision.zig");
 
 const nowNs = util_mod.common.nowNs;
 

@@ -1,8 +1,9 @@
 const std = @import("std");
 const linux = std.os.linux;
-const hf_hub = @import("hf_hub.zig");
-const hix2pack = @import("hix2pack.zig");
-const model_config = @import("model_config.zig");
+const hf_hub = @import("../loader/hf_hub.zig");
+const hix2pack = @import("../loader/hix2pack.zig");
+const model_config = @import("../loader/model_config.zig");
+const model_pack = @import("../model/pack.zig");
 
 pub const ResolvedModel = struct {
     allocator: std.mem.Allocator,
@@ -191,7 +192,7 @@ fn prepareDirPack(
         }
         try out.print("[pack] packing HF checkpoint '{s}' -> '{s}' (embed DSpark 32K hot vocab)...\n", .{ dir_path, pack_path });
         try out.flush();
-        _ = try hix2pack.packCheckpointAtomic(allocator, dir_path, pack_path, out);
+        _ = try model_pack.packCheckpointAtomic(allocator, dir_path, pack_path, out);
         packed_now = true;
         if (loadConfigFromPackPath(allocator, pack_path)) |mc_pack| cfg_info = mc_pack;
     }

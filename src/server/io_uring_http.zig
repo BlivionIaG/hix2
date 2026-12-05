@@ -5,7 +5,6 @@ const api = @import("openai_anthropic.zig");
 
 const writeAllFd = util.common.writeAllFd;
 const tok_mod = @import("../loader/tokenizer.zig");
-const sched = @import("../sched/continuous_batch.zig");
 const backend_mod = @import("../model/backend.zig");
 const mm = @import("multimodal_decode.zig");
 const vcn = @import("../hal/vcn.zig");
@@ -1193,19 +1192,18 @@ fn clientTestThreadFn(ctx: *ClientTestCtx) void {
     _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
 }
 
-pub fn runServerLoopbackSelfTest(
+pub fn runLoopbackChecks(
     allocator: std.mem.Allocator,
-    engine: *sched.ContinuousBatchEngine,
+    engine_backend: backend_mod.EngineBackend,
     tok: ?*const tok_mod.BpeTokenizer,
     srv_cfg: ServerConfig,
+    has_vcn: bool,
     out: anytype,
-) !void {
-    const free_before = engine.m.pager.freeBlocksRemaining(5);
-    var srv = try IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, engine.backend(), tok, srv_cfg);
+) !u16 {
+    var srv = try IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, engine_backend, tok, srv_cfg);
     defer srv.deinit();
 
     var stop_flag = std.atomic.Value(bool).init(false);
-    const has_vcn = if (engine.vcn_ctx) |vc| vc.probe.hasHardwareJpeg() else false;
     var ctx = ClientTestCtx{
         .port = srv.bound_port,
         .stop_flag = &stop_flag,
@@ -1223,26 +1221,7 @@ pub fn runServerLoopbackSelfTest(
         try out.print("FAIL io_uring_server loopback: err={d} checks={d}/10\n", .{ err_code, checks });
         return error.VerificationFailed;
     }
-    engine.clearRadixCache();
-    const free_after = engine.m.pager.freeBlocksRemaining(5);
-    if (free_before != free_after) {
-        try out.print("FAIL io_uring_server KV leak rank 0: before={d} after={d}\n", .{ free_before, free_after });
-        return error.VerificationFailed;
-    }
-    if (engine.tp) |*tp| {
-        for (1..tp.world) |r| {
-            const rf = tp.models[r].pager.freeBlocksRemaining(5);
-            if (rf != free_before) {
-                try out.print("FAIL io_uring_server KV leak rank {d}: before={d} after={d}\n", .{ r, free_before, rf });
-                return error.VerificationFailed;
-            }
-        }
-    }
-
-    try out.print(
-        "[PASS] io_uring_server_e2e (port={d} checks=10/10 health+models+large_rx+img_sse+video_sse+anthropic_sse+400+413+422+cancel_metrics): vision_calls={d} vcn_decodes={d} cancelled={d} kv_leaks=0\n",
-        .{ srv.bound_port, engine.total_vision_calls, engine.total_vcn_decodes, engine.total_requests_cancelled },
-    );
+    return srv.bound_port;
 }
 
 test "HTTP/1.1 parser handles partial, complete, and hardened error Content-Length frames" {

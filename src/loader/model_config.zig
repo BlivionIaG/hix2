@@ -1,6 +1,40 @@
 const std = @import("std");
 const linux = std.os.linux;
-const cfg = @import("../model/inkling2/config.zig").Inkling2Config;
+
+pub const Inkling2Defaults = struct {
+    pub const vocab_size: u32 = 200_058;
+    pub const padded_vocab_size: u32 = 201_024;
+    pub const max_position_embeddings: usize = 1_048_576;
+    pub const hidden_size: u32 = 2304;
+    pub const num_hidden_layers: u32 = 24;
+    pub const loop_start: u32 = 6;
+    pub const loop_end: u32 = 18;
+    pub const loop_num_passes: u32 = 3;
+    pub const loop_gate_rank: u32 = 64;
+    pub const num_attention_heads: u32 = 24;
+    pub const num_key_value_heads: u32 = 8;
+    pub const head_dim: u32 = 128;
+    pub const sliding_window_size: u32 = 1024;
+    pub const d_rel: u32 = 16;
+    pub const rel_extent: u32 = 1024;
+    pub const log_scaling_n_floor: u32 = 8192;
+    pub const log_scaling_alpha: f32 = 0.1;
+    pub const rms_norm_eps: f32 = 1.0e-6;
+    pub const sconv_kernel_size: u32 = 4;
+    pub const intermediate_size: u32 = 1152;
+    pub const n_routed_experts: u32 = 128;
+    pub const num_experts_per_tok: u32 = 8;
+    pub const route_scale: f32 = 8.0;
+    pub const qk_l2_clip_threshold: f32 = 22.627416997969522;
+    pub const rel_l2_clip_threshold: f32 = 8.0;
+    pub const n_layers_per_attn_res_block: u32 = 6;
+    pub const mlp_gate_softcap: f32 = 4.0;
+    pub const mlp_up_softcap: f32 = 25.0;
+    pub const final_logit_softcapping: f32 = 30.0;
+    pub const image_token_id: u32 = 200_054;
+};
+
+const cfg = Inkling2Defaults;
 
 pub const ModelArch = enum {
     inkling2_loop,
@@ -338,6 +372,24 @@ fn parseHi2QuantVersion(qobj: std.json.ObjectMap) struct { fmt: QuantFormat, ver
     return .{ .fmt = .hi2_v4_1, .ver = 4 };
 }
 
+pub fn defaultsForArch(arch: ModelArch) ModelConfig {
+    return switch (arch) {
+        .inkling2_loop => .{},
+        .qwen4_moe => .{
+            .arch = .qwen4_moe,
+            .chat_template = .chatml,
+            .final_logit_softcapping = 0.0,
+            .mlp_gate_softcap = 0.0,
+            .mlp_up_softcap = 0.0,
+            .route_scale = 1.0,
+            .loop_start = 0,
+            .loop_end = 0,
+            .loop_num_passes = 1,
+            .local_layer_mask = 0,
+        },
+    };
+}
+
 pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !ModelConfig {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
     defer parsed.deinit();
@@ -399,23 +451,11 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
         }
     }
 
-    var mc: ModelConfig = .{};
-    mc.arch = arch;
+    var mc = defaultsForArch(arch);
     mc.quant_format = quant_format;
     mc.quant_version = quant_version;
     mc.hi2_rot_in = hi2_rot_in;
     mc.hi2_rot_out = hi2_rot_out;
-    if (arch == .qwen4_moe) {
-        mc.chat_template = .chatml;
-        mc.final_logit_softcapping = 0.0;
-        mc.mlp_gate_softcap = 0.0;
-        mc.mlp_up_softcap = 0.0;
-        mc.route_scale = 1.0;
-        mc.loop_start = 0;
-        mc.loop_end = 0;
-        mc.loop_num_passes = 1;
-        mc.local_layer_mask = 0;
-    }
 
     if (obj.get("eos_token_id")) |ev| mc.addEosTokenIdsFromJson(ev);
     if (obj.get("pad_token_id")) |pv| mc.pad_token_id = extractFirstTokenId(pv);

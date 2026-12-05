@@ -8,11 +8,12 @@ const elf_hsaco = @import("hal/elf_hsaco.zig");
 const safetensors = @import("loader/safetensors.zig");
 const hi2 = @import("loader/hi2_repack.zig");
 const hix2pack = @import("loader/hix2pack.zig");
-const pack_inkling2 = @import("loader/pack_inkling2.zig");
-const pack_inkling2_test = @import("loader/pack_inkling2_test.zig");
+const model_pack = @import("model/pack.zig");
+const pack_inkling2 = @import("model/inkling2/pack.zig");
+const pack_inkling2_test = @import("model/inkling2/pack_test.zig");
 const hf_hub = @import("loader/hf_hub.zig");
 const model_config = @import("loader/model_config.zig");
-const model_resolver = @import("loader/model_resolver.zig");
+const model_resolver = @import("cli/model_resolver.zig");
 const tokenizer = @import("loader/tokenizer.zig");
 const arena = @import("mem/arena.zig");
 const hazards = @import("mem/hazards.zig");
@@ -35,13 +36,13 @@ const dspark_test = @import("model/inkling2/dspark_test.zig");
 const multimodal_decode = @import("server/multimodal_decode.zig");
 const openai_anthropic = @import("server/openai_anthropic.zig");
 const io_uring_http = @import("server/io_uring_http.zig");
-const continuous_batch = @import("sched/continuous_batch.zig");
-const continuous_batch_bench = @import("sched/continuous_batch_bench.zig");
+const continuous_batch = @import("model/inkling2/engine.zig");
+const continuous_batch_bench = @import("model/inkling2/engine_bench.zig");
 const p2p_tp = @import("sched/p2p_tp.zig");
 const ebpf_monitor = @import("sched/ebpf_monitor.zig");
 const vcn = @import("hal/vcn.zig");
-const vision = @import("model/vision_host.zig");
-const vision_test = @import("model/vision_host_test.zig");
+const vision = @import("model/inkling2/vision.zig");
+const vision_test = @import("model/inkling2/vision_test.zig");
 const cli_suites = @import("cli/suites.zig");
 const cli_serve = @import("cli/serve.zig");
 
@@ -582,7 +583,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (pack_model_dir) |pmd| {
         const pout = pack_out_path orelse "/tmp/inkling2-mini-hi2v41.hix2pack";
-        const hdr = try hix2pack.packCheckpointAtomic(allocator, pmd, pout, out);
+        const hdr = try model_pack.packCheckpointAtomic(allocator, pmd, pout, out);
         try out.print("[PASS] pack_model ({s} -> {s}): entries={d} payload_bytes={d} flags=0x{x} layout=single-copy\n", .{
             pmd, pout, hdr.num_entries, hdr.payload_bytes, hdr.meta.flags,
         });
@@ -1222,10 +1223,11 @@ test {
     _ = vision_test;
     _ = qwen4_runner;
     _ = qwen4_e2e_test;
+    _ = model_pack;
     _ = pack_inkling2;
     _ = pack_inkling2_test;
-    _ = @import("loader/pack_qwen4.zig");
-    _ = @import("loader/pack_qwen4_test.zig");
+    _ = @import("model/qwen4/pack.zig");
+    _ = @import("model/qwen4/pack_test.zig");
     _ = @import("model/qwen4/ngram.zig");
     _ = cli_suites;
     _ = cli_serve;

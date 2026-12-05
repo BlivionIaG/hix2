@@ -1,11 +1,11 @@
 const std = @import("std");
 const linux = std.os.linux;
 const util = @import("util");
-const hi2 = @import("hi2_repack.zig");
-const hix2pack = @import("hix2pack.zig");
-const st_dir = @import("safetensors_dir.zig");
-const hi2_blob = @import("hi2_blob.zig");
-const pack_inkling2 = @import("pack_inkling2.zig");
+const hi2 = @import("../../loader/hi2_repack.zig");
+const hix2pack = @import("../../loader/hix2pack.zig");
+const st_dir = @import("../../loader/safetensors_dir.zig");
+const hi2_blob = @import("../../loader/hi2_blob.zig");
+const pack_inkling2 = @import("pack.zig");
 
 const writeAllFd = util.common.writeAllFd;
 

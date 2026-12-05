@@ -2,11 +2,11 @@ const std = @import("std");
 const linux = std.os.linux;
 const abi = @import("abi");
 const util = @import("util");
-const hal = @import("../hal/hal.zig");
-const vcn = @import("../hal/vcn.zig");
-const ArenaMod = @import("../mem/arena.zig");
-const mm = @import("../server/multimodal_decode.zig");
-const vision = @import("vision_host.zig");
+const hal = @import("../../hal/hal.zig");
+const vcn = @import("../../hal/vcn.zig");
+const ArenaMod = @import("../../mem/arena.zig");
+const mm = @import("../../server/multimodal_decode.zig");
+const vision = @import("vision.zig");
 
 const VisionKernels = vision.VisionKernels;
 const VisionConfig = vision.VisionConfig;

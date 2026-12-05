@@ -2,11 +2,11 @@ const std = @import("std");
 const linux = std.os.linux;
 const abi = @import("abi");
 const util = @import("util");
-const hal = @import("../hal/hal.zig");
-const vcn = @import("../hal/vcn.zig");
-const ArenaMod = @import("../mem/arena.zig");
-const hix2pack = @import("../loader/hix2pack.zig");
-const mm = @import("../server/multimodal_decode.zig");
+const hal = @import("../../hal/hal.zig");
+const vcn = @import("../../hal/vcn.zig");
+const ArenaMod = @import("../../mem/arena.zig");
+const hix2pack = @import("../../loader/hix2pack.zig");
+const mm = @import("../../server/multimodal_decode.zig");
 
 comptime {
     if (@sizeOf(abi.Hix2VitGatherArgs) != 32) @compileError("Hix2VitGatherArgs size mismatch");
