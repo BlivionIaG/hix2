@@ -442,6 +442,33 @@ inline fn alignUpU64(x: u64, a: u64) u64 {
     return (x + a - 1) & ~(a - 1);
 }
 
+pub fn measureHi2V5BlobHeaderBytes(num_slices: usize) u64 {
+    return alignUpU64(@sizeOf(Hi2V5BlobHeader) + @as(u64, num_slices) * @sizeOf(Hi2V5BlobRecord), 128);
+}
+
+pub fn measureHi2V5SliceBytes(
+    r_total: u32,
+    k_cols: u32,
+    block_nbits: []const u8,
+    has_col_scale: bool,
+) !u64 {
+    if (r_total == 0 or k_cols == 0) return error.InvalidRAlignment;
+    const g_r: usize = (r_total + ROW_GROUP - 1) / ROW_GROUP;
+    if (block_nbits.len != g_r) return error.LengthMismatch;
+    var total_kfirst_words: u64 = 0;
+    for (block_nbits) |nb| {
+        const wr = try rowWordsV5(k_cols, nb);
+        total_kfirst_words += @as(u64, wr) * ROW_GROUP;
+    }
+    var bytes: u64 = 0;
+    bytes += alignUpU64(total_kfirst_words * 4, 64);
+    bytes += alignUpU64((@as(u64, g_r) + 1) * 4, 64);
+    bytes += alignUpU64(@as(u64, g_r), 64);
+    bytes += alignUpU64(@as(u64, r_total) * 4, 64);
+    if (has_col_scale) bytes += alignUpU64(@as(u64, k_cols) * 2, 64);
+    return bytes;
+}
+
 fn appendBlobAligned64(dst_blob: []u8, cur: *u64, bytes: []const u8) u64 {
     if (bytes.len == 0) return 0;
     const off = cur.*;

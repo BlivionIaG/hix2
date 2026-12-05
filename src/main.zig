@@ -20,6 +20,7 @@ const radix_tree = @import("mem/radix_tree.zig");
 const layer0 = @import("model/inkling2_layer0.zig");
 const hi2_v5_test = @import("model/hi2_v5_test.zig");
 const qwen4_test = @import("model/qwen4/test_ops.zig");
+const qwen4_runner = @import("model/qwen4/runner.zig");
 const cfg = @import("model/inkling2_config.zig").Inkling2Config;
 const decode = @import("model/inkling2_decode.zig");
 const prefill = @import("model/inkling2_prefill.zig");
@@ -571,7 +572,7 @@ fn printUsage(out: anytype) !void {
         \\  --test-prefill                  Run sdot4 chunked prefill parity & latency suite
         \\  --concurrency | --bench-attn | --bench-decode-l3 | --vision | --bench-sched
         \\  --test-spec [dspark] | --test-loader --model-dir <dir> | --test-real-inkling2
-        \\  --test-server | --test-p2p | --test-tp | --test-ebpf | --test-hi2v5 | --test-qwen4
+        \\  --test-server | --test-p2p | --test-tp | --test-ebpf | --test-hi2v5 | --test-qwen4 | --test-qwen4-e2e
         \\  --prefill-len <n> | --iters <n> | --ref <path>
         \\  -h, --help                      Show this help message
         \\
@@ -675,6 +676,7 @@ pub fn main(init: std.process.Init) !void {
     var run_test_ebpf = false;
     var run_test_hi2v5 = false;
     var run_test_qwen4 = false;
+    var run_test_qwen4_e2e = false;
 
     // Populate defaults from HIX2_* environment variables (CLI flags override these).
     const em = init.environ_map;
@@ -1033,17 +1035,19 @@ pub fn main(init: std.process.Init) !void {
             run_test_hi2v5 = true;
         } else if (std.mem.eql(u8, arg, "--test-qwen4")) {
             run_test_qwen4 = true;
+        } else if (std.mem.eql(u8, arg, "--test-qwen4-e2e")) {
+            run_test_qwen4_e2e = true;
         } else {
             try out.print("Unknown argument: {s} (use --help)\n", .{arg});
             return error.InvalidArgs;
         }
     }
 
-    const run_smoke = explicit_smoke or (!run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5 and !run_test_qwen4 and !run_test_loader and pack_model_dir == null and test_hf_repo == null);
+    const run_smoke = explicit_smoke or (!run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_loader and pack_model_dir == null and test_hf_repo == null);
 
     if (test_hf_repo) |hf_repo| {
         try model_resolver.runHfSelfTest(allocator, io, em, hf_repo, revision_opt, hf_token_opt, cache_dir_opt, out);
-        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5 and !run_test_qwen4 and pack_model_dir == null) {
+        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and pack_model_dir == null) {
             return;
         }
     }
@@ -1059,7 +1063,7 @@ pub fn main(init: std.process.Init) !void {
             try out.print("[prune] removed {d} safetensors file(s), freed {d} MiB\n", .{ st.files_removed, st.bytes_freed / (1024 * 1024) });
         }
         try out.flush();
-        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5 and !run_test_qwen4) {
+        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e) {
             return;
         }
         if (pack_file_path == null) pack_file_path = pout;
@@ -1070,7 +1074,7 @@ pub fn main(init: std.process.Init) !void {
         if (tokenizer_path) |tp| {
             try tokenizer.runTokenizerSelfTest(allocator, tp, out);
         }
-        if (!run_smoke and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5 and !run_test_qwen4) {
+        if (!run_smoke and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e) {
             return;
         }
     }
@@ -1476,7 +1480,88 @@ pub fn main(init: std.process.Init) !void {
                     };
                     try runRealInkling2Suite(allocator, io, device, q, &sig, mem_kind, pfp, ref_path, draft_vocab_path, tokenizer_path, p3_k, bk_s, vk_s, dk_s, out);
                 }
-                if (run_test_server or run_serve) {
+                if ((run_test_server or run_serve) and active_model_cfg.arch == .qwen4_moe) {
+                    const pfp = pack_file_path orelse {
+                        try out.print("Error: qwen4_moe serving requires --model <dir> or --pack-file <path>\n", .{});
+                        return error.InvalidArgs;
+                    };
+                    if (tp_world > 1) {
+                        try out.print("Error: qwen4_moe currently supports --tp 1 only\n", .{});
+                        return error.InvalidArgs;
+                    }
+                    const q4_max_seq: u32 = @intCast(max_seq_len_opt orelse @min(@as(usize, 131_072), active_model_cfg.max_position_embeddings));
+                    const q4_chunk: u32 = @intCast(prefill_chunk_opt orelse 256);
+                    const q4_est = try qwen4_runner.estimateServingVramFromPack(allocator, pfp, q4_max_seq, q4_chunk);
+                    const q4_avail_vram: u64 = @intFromFloat(@as(f64, @floatFromInt(topo.gpus[0].vram_bytes)) * gpu_mem_util);
+                    const q4_fixed = q4_est.weights_bytes + q4_est.scratch_bytes;
+                    if (q4_fixed + q4_est.per_slot_bytes > q4_avail_vram) {
+                        try out.print(
+                            "Error: insufficient VRAM for Qwen4 context={d} (need >= {d} MiB, budget={d} MiB at util={d:.2}); pass --max-seq-len <n>\n",
+                            .{
+                                q4_max_seq,
+                                (q4_fixed + q4_est.per_slot_bytes) / (1024 * 1024),
+                                q4_avail_vram / (1024 * 1024),
+                                gpu_mem_util,
+                            },
+                        );
+                        return error.OutOfMemory;
+                    }
+                    const q4_fitting_slots: usize = if (q4_est.per_slot_bytes > 0)
+                        @intCast((q4_avail_vram - q4_fixed) / q4_est.per_slot_bytes)
+                    else
+                        4;
+                    const q4_max_seqs: usize = @max(@as(usize, 1), @min(@min(max_active_seqs, 4), q4_fitting_slots));
+                    var q4_eng = try qwen4_runner.Qwen4Engine.initFromPack(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, .{
+                        .max_seq_len = q4_max_seq,
+                        .max_chunk = q4_chunk,
+                        .max_active_seqs = q4_max_seqs,
+                        .served_model_name = served_model_name,
+                    });
+                    defer q4_eng.deinit();
+
+                    var opt_tok: ?tokenizer.BpeTokenizer = if (tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(allocator, tp) else null;
+                    defer if (opt_tok) |*t| t.deinit();
+                    const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
+                    if (active_model_cfg.eosTokenSlice().len > 0) {
+                        q4_eng.setEosTokens(active_model_cfg.eosTokenSlice());
+                    } else if (tok_ptr) |t| {
+                        q4_eng.setEosTokens(t.eosSlice());
+                    } else if (default_eos_id) |deid| {
+                        q4_eng.setEosTokens(&.{deid});
+                    }
+
+                    const srv_cfg = io_uring_http.ServerConfig{
+                        .max_conns = max_conns,
+                        .max_header_bytes = max_header_kb * 1024,
+                        .max_body_bytes = max_body_mb * 1024 * 1024,
+                        .served_model_name = served_model_name,
+                        .chat_template = active_model_cfg.chat_template,
+                        .default_eos_id = default_eos_id,
+                    };
+                    if (run_test_server) {
+                        try qwen4_runner.runQwen4ServerLoopbackCheck(allocator, q4_eng, tok_ptr, srv_cfg, out);
+                    }
+                    if (run_serve) {
+                        const integ = ebpf_monitor.checkHostIntegrity(null, false);
+                        const vm_t = ebpf_monitor.snapshotTelemetry(io, allocator);
+                        try out.print(
+                            "[hix2-serve] arch=qwen4_moe model={s} layers={d} max_seq_len={d} chunk={d} max_seqs={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
+                            .{ served_model_name, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
+                        );
+                        var ip_bytes = [4]u8{ 0, 0, 0, 0 };
+                        var it_ip = std.mem.splitScalar(u8, serve_host, '.');
+                        var oct: usize = 0;
+                        while (it_ip.next()) |seg| : (oct += 1) {
+                            if (oct < 4) ip_bytes[oct] = std.fmt.parseInt(u8, seg, 10) catch 0;
+                        }
+                        var srv = try io_uring_http.IoUringHttpServer.initWithConfig(allocator, ip_bytes, serve_port, q4_eng.backend(), tok_ptr, srv_cfg);
+                        defer srv.deinit();
+                        try out.print("[hix2-serve] OpenAI + Anthropic io_uring HTTP/SSE listening on {s}:{d}\n", .{ serve_host, srv.bound_port });
+                        try out.flush();
+                        var stop_flag = std.atomic.Value(bool).init(false);
+                        try srv.run(&stop_flag);
+                    }
+                } else if (run_test_server or run_serve) {
                     var pack_payload_bytes: u64 = 0;
                     var pack_hi2_bytes: u64 = 0;
                     var pack_dense_i8_bytes: u64 = 0;
@@ -1787,6 +1872,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (run_test_qwen4) {
         try qwen4_test.runTestQwen4(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+    }
+    if (run_test_qwen4_e2e) {
+        try qwen4_runner.runTestQwen4E2E(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
 
     if (run_test_ebpf) {
@@ -2740,4 +2828,7 @@ test {
     _ = p2p_tp;
     _ = ebpf_monitor;
     _ = vision;
+    _ = qwen4_runner;
+    _ = @import("loader/pack_qwen4.zig");
+    _ = @import("model/qwen4/ngram.zig");
 }
