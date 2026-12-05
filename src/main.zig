@@ -30,8 +30,7 @@ const hi2_v5_test = @import("model/hi2_v5_test.zig");
 const qwen4_test = @import("model/qwen4/test_ops.zig");
 const qwen4_runner = @import("model/qwen4/runner.zig");
 const qwen4_e2e_test = @import("model/qwen4/e2e_test.zig");
-    _ = lfm3_test;
-    _ = @import("model/lfm3/pack.zig");
+const lfm3_test = @import("model/lfm3/test_ops.zig");
 const cfg = @import("model/inkling2/config.zig").Inkling2Config;
 const decode = @import("model/inkling2/decode.zig");
 const decode_test = @import("model/inkling2/decode_test.zig");
@@ -1321,6 +1320,7 @@ test {
     _ = @import("model/qwen4/pack_test.zig");
     _ = lfm3_test;
     _ = @import("model/lfm3/pack.zig");
+    _ = @import("model/lfm3/pack_test.zig");
     _ = @import("model/qwen4/ngram.zig");
     _ = cli_suites;
     _ = cli_serve;

@@ -29,7 +29,6 @@ void hix2_lfm3_rmsnorm_f16(Hix2Lfm3RmsNormArgs a) {
     G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
     const uint32_t hidden = a.hidden;
     const float eps = a.eps;
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ float s_red[8];
     const uint64_t off = static_cast<uint64_t>(blockIdx.x) * hidden;
     float sq = 0.0f;
@@ -44,7 +43,6 @@ void hix2_lfm3_rmsnorm_f16(Hix2Lfm3RmsNormArgs a) {
         if (resid != nullptr) y = hix2_round_f16_f(y) + hix2_h_bits2f(resid[off + h]);
         out[off + h] = hix2_f2h_bits(y);
     }
-#endif
 }
 
 // out[i] = silu(a[i]) * b[i]       grid=(ceil(n/256)), block=(256)
@@ -54,12 +52,10 @@ void hix2_lfm3_swiglu_f16(Hix2Lfm3SwigluArgs a) {
     G_CPTR(uint16_t) __restrict__ b = reinterpret_cast<G_CPTR(uint16_t)>(a.b_va);
     G_PTR(uint16_t) __restrict__ out = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
     const uint64_t n = a.n;
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint64_t i = static_cast<uint64_t>(blockIdx.x) * 256u + threadIdx.x;
     if (i >= n) return;
     const float g = hix2_h_bits2f(pa[i]);
     out[i] = hix2_f2h_bits((g / (1.0f + expf(-g))) * hix2_h_bits2f(b[i]));
-#endif
 }
 
 // Gated short conv (LFM2 ShortConv core), kernel size K <= 8, one thread per channel:
@@ -73,7 +69,6 @@ void hix2_lfm3_short_conv_f16(Hix2Lfm3ShortConvArgs a) {
     G_PTR(uint16_t) state = reinterpret_cast<G_PTR(uint16_t)>(a.state_va);
     G_PTR(uint16_t) __restrict__ out = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
     const uint32_t hidden = a.hidden, m_tokens = a.m_tokens, ksize = a.ksize, update_state = a.update_state;
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t c = blockIdx.x * 128u + threadIdx.x;
     if (c >= hidden || ksize > 8u || ksize < 2u) return;
     const uint32_t hist = ksize - 1u;
@@ -109,7 +104,6 @@ void hix2_lfm3_short_conv_f16(Hix2Lfm3ShortConvArgs a) {
             if (k < hist) state[static_cast<uint64_t>(c) * hist + k] = hix2_f2h_bits(h[k]);
         }
     }
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -142,7 +136,6 @@ void hix2_lfm3_qk_prep_f16(Hix2Lfm3QkPrepArgs a) {
     const uint32_t page_size = a.page_size, start_pos = a.start_pos, n_q = a.n_q, n_kv = a.n_kv;
     const uint32_t head_dim = a.head_dim, rope_angles = a.rope_angles;
     const float rope_theta = a.rope_theta, eps = a.eps;
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     __shared__ float s_x[128];
     const uint32_t t = blockIdx.x;
     const uint32_t h = blockIdx.y;
@@ -185,7 +178,6 @@ void hix2_lfm3_qk_prep_f16(Hix2Lfm3QkPrepArgs a) {
         dst[d] = hix2_f2h_bits(s_x[d] * cs + rot * sn);
     }
     (void)epl;
-#endif
 }
 
 // grid=(M, n_q), block=(32). window==0 -> full causal. gate is [M, n_q] raw gate_proj logits.
@@ -200,7 +192,6 @@ void hix2_lfm3_attn_f16(Hix2Lfm3AttnArgs a) {
     G_CPTR(int32_t) __restrict__ block_table = reinterpret_cast<G_CPTR(int32_t)>(a.block_table_va);
     const uint32_t page_size = a.page_size, start_pos = a.start_pos, n_q = a.n_q, n_kv = a.n_kv;
     const uint32_t head_dim = a.head_dim, window = a.window;
-#if defined(HIX2_RDNA) || !defined(__HIP_DEVICE_COMPILE__)
     const uint32_t t = blockIdx.x;
     const uint32_t h = blockIdx.y;
     const uint32_t lane = threadIdx.x;
@@ -242,5 +233,4 @@ void hix2_lfm3_attn_f16(Hix2Lfm3AttnArgs a) {
     for (uint32_t j = 0; j < 4u; ++j) {
         if (j < epl) op[lane + 32u * j] = hix2_f2h_bits(hix2_round_f16_f(acc[j] / l) * sg);
     }
-#endif
 }

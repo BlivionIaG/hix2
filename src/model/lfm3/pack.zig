@@ -33,7 +33,7 @@ fn outDtype(d: st.DType) !st.DType {
 }
 
 /// Fails if converting this BF16 tensor to FP16 would overflow (keeps the "never trade quality" rule).
-fn checkBf16FitsF16(bytes: []const u8) !void {
+pub fn checkBf16FitsF16(bytes: []const u8) !void {
     var i: usize = 0;
     while (i + 1 < bytes.len) : (i += 2) {
         const f = util.common.bf16BitsToF32(std.mem.readInt(u16, bytes[i..][0..2], .little));
@@ -171,12 +171,4 @@ pub fn packLfm3CheckpointAtomic(
     });
     try out.flush();
     return hdr;
-}
-
-test "checkBf16FitsF16 rejects values that overflow fp16" {
-    // bf16 0x4780 = 65536.0 (> 65504), bf16 0x3f80 = 1.0
-    var ok = [_]u8{ 0x80, 0x3f };
-    try checkBf16FitsF16(&ok);
-    var bad = [_]u8{ 0x80, 0x47 };
-    try std.testing.expectError(error.Bf16OutOfFp16Range, checkBf16FitsF16(&bad));
 }
