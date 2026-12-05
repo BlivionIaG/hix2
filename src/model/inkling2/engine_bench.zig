@@ -1,12 +1,14 @@
 const std = @import("std");
 const linux = std.os.linux;
 const abi = @import("abi");
-const hal = @import("../hal/hal.zig");
-const decode = @import("../model/inkling2/decode.zig");
-const prefill = @import("../model/inkling2/prefill.zig");
-const batched_decode = @import("../model/inkling2/batched_decode.zig");
-const vision = @import("../model/vision_host.zig");
-const cb = @import("continuous_batch.zig");
+const hal = @import("../../hal/hal.zig");
+const tok_mod = @import("../../loader/tokenizer.zig");
+const io_uring_http = @import("../../server/io_uring_http.zig");
+const decode = @import("decode.zig");
+const prefill = @import("prefill.zig");
+const batched_decode = @import("batched_decode.zig");
+const vision = @import("vision.zig");
+const cb = @import("engine.zig");
 
 const ContinuousBatchEngine = cb.ContinuousBatchEngine;
 const MAX_ACTIVE_SEQS = cb.MAX_ACTIVE_SEQS;
@@ -579,6 +581,38 @@ pub fn runSchedulerBenchSuiteTp(
     try out.print(
         "[PASS] continuous_batch_sched_tp (tp={d} {d}x concurrent radix-hit P=256->272 gen=6): exact_parity={d}/{d} radix_hits={d} saved_tok={d} wall={d:.2} ms kv_leaks=0\n",
         .{ w, MAX_ACTIVE_SEQS, MAX_ACTIVE_SEQS * 6, MAX_ACTIVE_SEQS * 6, hits_after - hits_before, eng.total_prefill_tokens_saved, ms },
+    );
+}
+
+pub fn runServerLoopbackSelfTest(
+    allocator: std.mem.Allocator,
+    engine: *ContinuousBatchEngine,
+    tok: ?*const tok_mod.BpeTokenizer,
+    srv_cfg: io_uring_http.ServerConfig,
+    out: anytype,
+) !void {
+    const free_before = engine.m.pager.freeBlocksRemaining(5);
+    const has_vcn = if (engine.vcn_ctx) |vc| vc.probe.hasHardwareJpeg() else false;
+    const bound_port = try io_uring_http.runLoopbackChecks(allocator, engine.backend(), tok, srv_cfg, has_vcn, out);
+    engine.clearRadixCache();
+    const free_after = engine.m.pager.freeBlocksRemaining(5);
+    if (free_before != free_after) {
+        try out.print("FAIL io_uring_server KV leak rank 0: before={d} after={d}\n", .{ free_before, free_after });
+        return error.VerificationFailed;
+    }
+    if (engine.tp) |*tp| {
+        for (1..tp.world) |r| {
+            const rf = tp.models[r].pager.freeBlocksRemaining(5);
+            if (rf != free_before) {
+                try out.print("FAIL io_uring_server KV leak rank {d}: before={d} after={d}\n", .{ r, free_before, rf });
+                return error.VerificationFailed;
+            }
+        }
+    }
+
+    try out.print(
+        "[PASS] io_uring_server_e2e (port={d} checks=10/10 health+models+large_rx+img_sse+video_sse+anthropic_sse+400+413+422+cancel_metrics): vision_calls={d} vcn_decodes={d} cancelled={d} kv_leaks=0\n",
+        .{ bound_port, engine.total_vision_calls, engine.total_vcn_decodes, engine.total_requests_cancelled },
     );
 }
 

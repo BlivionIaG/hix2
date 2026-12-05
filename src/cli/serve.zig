@@ -10,12 +10,13 @@ const cfg = @import("../model/inkling2/config.zig").Inkling2Config;
 const prefill = @import("../model/inkling2/prefill.zig");
 const batched_decode = @import("../model/inkling2/batched_decode.zig");
 const dspark = @import("../model/inkling2/dspark.zig");
-const vision = @import("../model/vision_host.zig");
+const vision = @import("../model/inkling2/vision.zig");
 const qwen4_runner = @import("../model/qwen4/runner.zig");
 const qwen4_e2e_test = @import("../model/qwen4/e2e_test.zig");
 const backend_mod = @import("../model/backend.zig");
 const io_uring_http = @import("../server/io_uring_http.zig");
-const continuous_batch = @import("../sched/continuous_batch.zig");
+const continuous_batch = @import("../model/inkling2/engine.zig");
+const inkling2_engine_bench = @import("../model/inkling2/engine_bench.zig");
 const ebpf_monitor = @import("../sched/ebpf_monitor.zig");
 
 pub fn readDrmVramUsedBytes(io: std.Io, allocator: std.mem.Allocator, drm_render_minor: u32) ?u64 {
@@ -497,7 +498,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     };
 
     if (opts.run_test_server) {
-        try io_uring_http.runServerLoopbackSelfTest(opts.allocator, &eng, tok_ptr, srv_cfg, out);
+        try inkling2_engine_bench.runServerLoopbackSelfTest(opts.allocator, &eng, tok_ptr, srv_cfg, out);
     }
     if (opts.run_serve) {
         const integ = ebpf_monitor.checkHostIntegrity(null, false);

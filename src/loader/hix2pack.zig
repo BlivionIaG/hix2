@@ -3,8 +3,6 @@ const linux = std.os.linux;
 const util = @import("util");
 const st = @import("safetensors.zig");
 const model_config = @import("model_config.zig");
-const pack_inkling2 = @import("pack_inkling2.zig");
-const pack_qwen4 = @import("pack_qwen4.zig");
 
 pub const PACK_MAGIC: [8]u8 = "HIX2PACK".*;
 pub const PACK_VERSION: u32 = 1;
@@ -828,25 +826,6 @@ pub fn loadModelConfigFromPack(allocator: std.mem.Allocator, pack: *const Hix2Pa
     return mc;
 }
 
-
-pub fn packCheckpointAtomic(
-    allocator: std.mem.Allocator,
-    model_dir: []const u8,
-    out_pack_path: []const u8,
-    out: anytype,
-) !Hix2PackHeader {
-    const cfg_json_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir});
-    defer allocator.free(cfg_json_path);
-    const cfg_json_bytes = try model_config.readSmallFilePosix(allocator, cfg_json_path, 4 * 1024 * 1024);
-    defer if (cfg_json_bytes) |b| allocator.free(b);
-
-    const mc: model_config.ModelConfig = if (cfg_json_bytes) |b| try model_config.parseConfigJson(allocator, b) else .{};
-    return switch (mc.arch) {
-        .inkling2_loop => pack_inkling2.packInkling2CheckpointAtomic(allocator, model_dir, out_pack_path, out),
-        .qwen4_moe => pack_qwen4.packQwen4CheckpointAtomic(allocator, model_dir, out_pack_path, out),
-    };
-}
-
 pub fn unlinkPath(allocator: std.mem.Allocator, path: []const u8) void {
     const z = allocator.allocSentinel(u8, path.len, 0) catch return;
     defer allocator.free(z);
@@ -927,8 +906,4 @@ test "PackStreamWriter and Hix2PackStream round-trip with SHA256 verify" {
     defer allocator.free(got_a_drop);
     try std.testing.expectEqualSlices(u8, &buf_a, got_a_drop);
     try std.testing.expect((try ps.readEntryOptAlloc(allocator, "missing.tensor")) == null);
-}
-
-test {
-    _ = pack_inkling2;
 }

@@ -1,12 +1,12 @@
 const std = @import("std");
 const linux = std.os.linux;
 const util = @import("util");
-const st = @import("safetensors.zig");
-const hi2 = @import("hi2_repack.zig");
-const model_config = @import("model_config.zig");
-const hix2pack = @import("hix2pack.zig");
-const st_dir = @import("safetensors_dir.zig");
-const hi2_blob = @import("hi2_blob.zig");
+const st = @import("../../loader/safetensors.zig");
+const hi2 = @import("../../loader/hi2_repack.zig");
+const model_config = @import("../../loader/model_config.zig");
+const hix2pack = @import("../../loader/hix2pack.zig");
+const st_dir = @import("../../loader/safetensors_dir.zig");
+const hi2_blob = @import("../../loader/hi2_blob.zig");
 
 
 pub const DEFAULT_DRAFT_VOCAB_SIZE: usize = 32_768;

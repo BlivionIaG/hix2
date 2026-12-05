@@ -2,10 +2,10 @@ const std = @import("std");
 const linux = std.os.linux;
 const abi = @import("abi");
 const util = @import("util");
-const hix2pack = @import("hix2pack.zig");
-const hi2_v5 = @import("hi2_v5.zig");
-const qwen4_ngram = @import("../model/qwen4/ngram.zig");
-const pack_qwen4 = @import("pack_qwen4.zig");
+const hix2pack = @import("../../loader/hix2pack.zig");
+const hi2_v5 = @import("../../loader/hi2_v5.zig");
+const qwen4_ngram = @import("ngram.zig");
+const pack_qwen4 = @import("pack.zig");
 
 // ---------------------------------------------------------------------------
 // Synthetic 4-layer HI2 v5.0 Qwen4 checkpoint builder (shared by unit test + E2E)
