@@ -243,6 +243,90 @@ fn computePerSlotStateBytes(mc: *const model_config.ModelConfig, num_ple: usize,
         num_qsa * (std.mem.alignForward(usize, qsa_kv_sz, 256) + std.mem.alignForward(usize, qsa_ring_sz, 256) + std.mem.alignForward(usize, qsa_comp_sz, 256) + 768);
 }
 
+fn computeScratchSizes(mc: *const model_config.ModelConfig, max_seq: usize, max_m: usize) [44]usize {
+    const H: usize = @intCast(mc.hidden_size);
+    const HC: usize = @intCast(mc.hc_count);
+    const HCH: usize = HC * H;
+    const R_hc: usize = @intCast(mc.hc_lowrank);
+    const h_k: usize = @intCast(mc.linear_num_key_heads);
+    const d_k: usize = @intCast(mc.linear_key_head_dim);
+    const h_v: usize = @intCast(mc.linear_num_value_heads);
+    const d_v: usize = @intCast(mc.linear_value_head_dim);
+    const c_gdn: usize = 2 * h_k * d_k + h_v * d_v;
+    const vdim: usize = h_v * d_v;
+    const h_q: usize = @intCast(mc.num_attention_heads);
+    const h_kv: usize = @intCast(mc.num_key_value_heads);
+    const D: usize = @intCast(mc.head_dim);
+    const i_h: usize = @intCast(mc.indexer_n_heads);
+    const i_d: usize = @intCast(mc.indexer_head_dim);
+    const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
+    const top_k: usize = @intCast(mc.num_experts_per_tok);
+    const n_exp: usize = @intCast(mc.n_routed_experts);
+    const inter: usize = @intCast(mc.intermediate_size);
+    const sh_inter: usize = @intCast(mc.shared_expert_intermediate_size);
+    const vocab_size: usize = @intCast(mc.vocab_size);
+    const ple_emb_dim: usize = @max(H, @as(usize, @intCast(mc.ple_embed_dim)));
+    const max_sel: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_budget)) / i_comp);
+    const max_pairs: usize = max_m * top_k;
+    const max_ctas: usize = (max_pairs + 31) / 32 + n_exp;
+    const qsa_score_stride = max_seq / i_comp + 1;
+    const x_i8_max_cols = @max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, @max(inter, sh_inter)))));
+
+    return .{
+        max_m * 4,
+        max_m * H * 2,
+        max_m * HCH * 2,
+        max_m * HCH * 2,
+        max_m * R_hc * 2,
+        max_m * HCH * 2,
+        max_m * HC * 2,
+        max_m * H * 2,
+        max_m * H * 2,
+        max_m * ple_emb_dim * 2,
+        max_m * HCH * 2,
+        max_m * H * 2,
+        max_m * HCH * 2,
+        max_m * HCH * 2,
+        max_m * c_gdn * 2,
+        max_m * vdim * 2,
+        max_m * h_v * 2,
+        max_m * h_v * 2,
+        max_m * vdim * 2,
+        max_m * h_q * 2 * D * 2,
+        max_m * h_kv * D * 2,
+        max_m * h_kv * D * 2,
+        max_m * h_q * D * 2,
+        max_m * h_q * D * 2,
+        max_m * (i_h + 1) * i_d * 2,
+        max_m * i_h * i_d * 2,
+        max_m * qsa_score_stride * 4,
+        max_m * max_sel * 4,
+        max_m * 4,
+        max_m * h_q * D * 2,
+        max_pairs * 4,
+        max_pairs * 4,
+        max_pairs * 4,
+        max_ctas * @sizeOf(abi.Hix2MoeCtaInfo),
+        64,
+        max_pairs * x_i8_max_cols,
+        max_pairs * 4,
+        max_pairs * 2 * inter * 2,
+        max_pairs * H * 2,
+        max_m * 2 * sh_inter * 2,
+        max_m * H * 2,
+        H * 2,
+        vocab_size * 4,
+        64,
+    };
+}
+
+fn computeScratchVramBytes(mc: *const model_config.ModelConfig, max_seq: usize, max_m: usize) usize {
+    const scratch_sizes = computeScratchSizes(mc, max_seq, max_m);
+    var scratch_bytes: usize = 64 * 1024;
+    for (scratch_sizes) |sz| scratch_bytes += std.mem.alignForward(usize, @max(sz, 64), 256) + 256;
+    return scratch_bytes;
+}
+
 pub const Qwen4VramEstimate = struct {
     weights_bytes: u64,
     per_slot_bytes: u64,
@@ -271,10 +355,7 @@ pub fn estimateServingVramFromPack(
     }
     const w_bytes = computeWeightVramBytes(stream.entries, mc.n_routed_experts);
     const s_bytes = computePerSlotStateBytes(&mc, num_ple, num_gdn, num_qsa, @intCast(max_seq));
-    const max_seq_usize: usize = @intCast(max_seq);
-    const max_m: usize = @intCast(max_chunk);
-    const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
-    const est_scratch = std.mem.alignForward(usize, max_m * (max_seq_usize / i_comp + 1) * 4, 256) + 96 * 1024 * 1024;
+    const est_scratch = computeScratchVramBytes(&mc, @intCast(max_seq), @intCast(max_chunk));
     return .{
         .weights_bytes = w_bytes,
         .per_slot_bytes = s_bytes,
@@ -415,6 +496,18 @@ pub const Qwen4Weights = struct {
             .num_gdn_layers = 0,
             .num_qsa_layers = 0,
         };
+
+        const emb_i8_ent = stream.getEntry("embed.row_i8") orelse return error.MissingPackEntry;
+        if (emb_i8_ent.ndim != 2 or
+            emb_i8_ent.shape[0] < @as(usize, @intCast(mc.vocab_size)) or
+            emb_i8_ent.shape[1] != @as(usize, @intCast(mc.hidden_size)))
+        {
+            return error.ShapeMismatch;
+        }
+        const emb_scale_ent = stream.getEntry("embed.row_scale") orelse return error.MissingPackEntry;
+        if (emb_scale_ent.ndim != 1 or emb_scale_ent.shape[0] != emb_i8_ent.shape[0]) {
+            return error.ShapeMismatch;
+        }
 
         self.embed_row_i8 = try self.uploadEntry("embed.row_i8");
         self.embed_row_scale = try self.uploadEntry("embed.row_scale");
@@ -801,54 +894,7 @@ pub const Qwen4Engine = struct {
 
         const qsa_score_stride = max_seq / i_comp + 1;
         const x_i8_max_cols = @max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, @max(inter, sh_inter)))));
-        const scratch_sizes = [_]usize{
-            max_m * 4,
-            max_m * H * 2,
-            max_m * HCH * 2,
-            max_m * HCH * 2,
-            max_m * R_hc * 2,
-            max_m * HCH * 2,
-            max_m * HC * 2,
-            max_m * H * 2,
-            max_m * H * 2,
-            max_m * ple_emb_dim * 2,
-            max_m * HCH * 2,
-            max_m * H * 2,
-            max_m * HCH * 2,
-            max_m * HCH * 2,
-            max_m * c_gdn * 2,
-            max_m * vdim * 2,
-            max_m * h_v * 2,
-            max_m * h_v * 2,
-            max_m * vdim * 2,
-            max_m * h_q * 2 * D * 2,
-            max_m * h_kv * D * 2,
-            max_m * h_kv * D * 2,
-            max_m * h_q * D * 2,
-            max_m * h_q * D * 2,
-            max_m * (i_h + 1) * i_d * 2,
-            max_m * i_h * i_d * 2,
-            max_m * qsa_score_stride * 4,
-            max_m * max_sel * 4,
-            max_m * 4,
-            max_m * h_q * D * 2,
-            max_pairs * 4,
-            max_pairs * 4,
-            max_pairs * 4,
-            max_ctas * @sizeOf(abi.Hix2MoeCtaInfo),
-            64,
-            max_pairs * x_i8_max_cols,
-            max_pairs * 4,
-            max_pairs * 2 * inter * 2,
-            max_pairs * H * 2,
-            max_m * 2 * sh_inter * 2,
-            max_m * H * 2,
-            H * 2,
-            vocab_size * 4,
-            64,
-        };
-        var scratch_bytes: usize = 64 * 1024;
-        for (scratch_sizes) |sz| scratch_bytes += std.mem.alignForward(usize, @max(sz, 64), 256) + 256;
+        const scratch_bytes = computeScratchVramBytes(mc, max_seq, max_m);
 
         var scratch_arena = try arena_mod.VramArena.init(device, 0, scratch_bytes, mem_kind);
         errdefer scratch_arena.deinit(device);
