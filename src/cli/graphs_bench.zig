@@ -247,6 +247,7 @@ pub fn runGraphsTestSuite(
                         0,
                         sps[0..tc.b],
                         out_t[0..tc.b],
+                        null,
                     );
                     for (0..tc.b) |bi| {
                         ref_toks[st][bi] = out_t[bi];
@@ -283,6 +284,7 @@ pub fn runGraphsTestSuite(
                         0,
                         sps[0..tc.b],
                         out_t[0..tc.b],
+                        null,
                     );
                     for (0..tc.b) |bi| {
                         if (out_t[bi] != ref_toks[st][bi]) {
@@ -632,7 +634,7 @@ pub fn runBench16k1kSuite(
         defer cold_out.deinit(allocator);
         const id_c = try eng.enqueue(p_cold, &.{}, .{ .max_tokens = gen_1k, .temperature = 0.0 }, null);
         const tc_0 = nowNs();
-        var tc_first: u64 = tc_0;
+        var tc_first: i128 = tc_0;
         while (try eng.step()) {
             const ds = try eng.takeDeltas(allocator);
             defer allocator.free(ds);
@@ -666,7 +668,7 @@ pub fn runBench16k1kSuite(
         const saved_0 = eng.total_prefill_tokens_saved;
         const id_w = try eng.enqueue(p_warm, &.{}, .{ .max_tokens = gen_1k, .temperature = 0.0 }, null);
         const tw_0 = nowNs();
-        var tw_first: u64 = tw_0;
+        var tw_first: i128 = tw_0;
         while (try eng.step()) {
             const ds = try eng.takeDeltas(allocator);
             defer allocator.free(ds);
@@ -688,7 +690,7 @@ pub fn runBench16k1kSuite(
         const warm_itl_ms = warm_dec_ms / @as(f64, @floatFromInt(gen_1k - 1));
         try out.print(
             "[BENCH 16K+1K] Inkling2 RADIX WARM B=1 (hit={d} new=512 gen=1024): ttft={d:.2} ms ({d:.2}x speedup) decode_itl={d:.2} ms ({d:.1} tok/s) parity_8=exact\n",
-            .{ saved_d, cold_ttft_ms / warm_ttft_ms, warm_itl_ms, 1000.0 / warm_itl_ms },
+            .{ saved_d, warm_ttft_ms, cold_ttft_ms / warm_ttft_ms, warm_itl_ms, 1000.0 / warm_itl_ms },
         );
 
         // 1d. B=4 at 16K context (shared 15,872 prefix + 4x 512 suffixes, 64 decode steps): Eager vs Graph
@@ -725,7 +727,7 @@ pub fn runBench16k1kSuite(
                 ids[bi] = try eng.enqueue(batch_prompts[bi], &.{}, .{ .max_tokens = dec_steps_b4, .temperature = 0.0 }, null);
             }
             const dst = if (use_g) &graph_toks else &eager_toks;
-            var t_dec0: u64 = 0;
+            var t_dec0: i128 = 0;
             var got_first = false;
             while (try eng.step()) {
                 const ds = try eng.takeDeltas(allocator);
@@ -794,7 +796,7 @@ pub fn runBench16k1kSuite(
         // Cold 16K prefill + 16 decode tokens
         const id_qc = try eng.enqueue(q_cold, &.{}, .{ .max_tokens = 16, .temperature = 0.0 }, null);
         const tqc_0 = nowNs();
-        var tqc_first: u64 = tqc_0;
+        var tqc_first: i128 = tqc_0;
         var qc_toks = std.ArrayList(u32).empty;
         defer qc_toks.deinit(allocator);
         var q_done = false;
@@ -818,7 +820,7 @@ pub fn runBench16k1kSuite(
         const qsaved_0 = eng.total_prefill_tokens_saved;
         const id_qw = try eng.enqueue(q_warm, &.{}, .{ .max_tokens = 16, .temperature = 0.0 }, null);
         const tqw_0 = nowNs();
-        var tqw_first: u64 = tqw_0;
+        var tqw_first: i128 = tqw_0;
         var qw_cnt: usize = 0;
         var qw_done = false;
         while (!qw_done) {
@@ -879,7 +881,7 @@ pub fn runBench16k1kSuite(
                 ids[bi] = try eng.enqueue(qbp[bi], &.{}, .{ .max_tokens = q_dec_steps, .temperature = 0.0 }, null);
             }
             const dst = if (use_g) &qg_toks else &qe_toks;
-            var t_dec0: u64 = 0;
+            var t_dec0: i128 = 0;
             var got_first = false;
             while (!(done[0] and done[1] and done[2] and done[3])) {
                 _ = try eng.step();
