@@ -41,10 +41,6 @@ const Ctx = struct {
     rn: *runner.Runner,
 };
 
-fn h2f(b: u16) f64 {
-    return @as(f64, @floatCast(@as(f16, @bitCast(b))));
-}
-
 fn stat(c: *Ctx, h_va: u64, m: u32, ref: []const f32) !util.common.ErrorStats {
     const n: usize = @as(usize, m) * C.hidden;
     try c.device.copyD2H(std.mem.sliceAsBytes(c.got[0..n]), c.base, @intCast(h_va - c.base.va));

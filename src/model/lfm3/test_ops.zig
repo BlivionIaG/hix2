@@ -4,7 +4,6 @@ const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
-const q4t = @import("../qwen4/test_ops.zig");
 
 const runner = @import("runner.zig");
 const Kernels = runner.Kernels;
@@ -17,10 +16,6 @@ const Ctx = struct {
     k: *const Kernels,
     arena: *arena_mod.VramArena,
 };
-
-fn h2f(b: u16) f64 {
-    return @as(f64, @floatCast(@as(f16, @bitCast(b))));
-}
 
 fn launch(c: Ctx, kd: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype) !void {
     try c.device.submitKernel(c.q, kd, grid, block, 0, std.mem.asBytes(&args), c.sig);
@@ -45,9 +40,9 @@ fn testRmsNorm(c: Ctx, with_resid: bool, out: anytype) !void {
     defer c.allocator.free(w);
     const r = try c.allocator.alloc(u16, M * H);
     defer c.allocator.free(r);
-    q4t.fillDetF16(x, 11, 0.03);
-    q4t.fillSmallF16(w, 12, 1.0, 0.01);
-    q4t.fillDetF16(r, 13, 0.02);
+    util.common.fillDetF16(x, 11, 0.03);
+    util.common.fillSmallF16(w, 12, 1.0, 0.01);
+    util.common.fillDetF16(r, 13, 0.02);
     const m = c.arena.mark();
     defer c.arena.reset(m);
     const x_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(x), 128);
@@ -69,11 +64,11 @@ fn testRmsNorm(c: Ctx, with_resid: bool, out: anytype) !void {
     defer c.allocator.free(ref);
     for (0..M) |t| {
         var sq: f64 = 0;
-        for (0..H) |i| sq += h2f(x[t * H + i]) * h2f(x[t * H + i]);
+        for (0..H) |i| sq += util.common.f16BitsToF64(x[t * H + i]) * util.common.f16BitsToF64(x[t * H + i]);
         const inv = 1.0 / @sqrt(sq / H + @as(f64, eps));
         for (0..H) |i| {
-            var y = h2f(x[t * H + i]) * inv * h2f(w[i]);
-            if (with_resid) y += h2f(r[t * H + i]);
+            var y = util.common.f16BitsToF64(x[t * H + i]) * inv * util.common.f16BitsToF64(w[i]);
+            if (with_resid) y += util.common.f16BitsToF64(r[t * H + i]);
             ref[t * H + i] = y;
         }
     }
@@ -86,8 +81,8 @@ fn testSwiglu(c: Ctx, out: anytype) !void {
     defer c.allocator.free(a);
     const b = try c.allocator.alloc(u16, n);
     defer c.allocator.free(b);
-    q4t.fillDetF16(a, 21, 0.05);
-    q4t.fillDetF16(b, 22, 0.04);
+    util.common.fillDetF16(a, 21, 0.05);
+    util.common.fillDetF16(b, 22, 0.04);
     const m = c.arena.mark();
     defer c.arena.reset(m);
     const a_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(a), 128);
@@ -105,8 +100,8 @@ fn testSwiglu(c: Ctx, out: anytype) !void {
     const ref = try c.allocator.alloc(f64, n);
     defer c.allocator.free(ref);
     for (0..n) |i| {
-        const g = h2f(a[i]);
-        ref[i] = g / (1.0 + @exp(-g)) * h2f(b[i]);
+        const g = util.common.f16BitsToF64(a[i]);
+        ref[i] = g / (1.0 + @exp(-g)) * util.common.f16BitsToF64(b[i]);
     }
     try report(out, "lfm3_swiglu", util.common.compareF16VsF64(got, ref), 2e-3);
 }
@@ -119,8 +114,8 @@ fn testShortConv(c: Ctx, ksize: u32, hidden: u32, out: anytype) !void {
     defer c.allocator.free(bcx);
     const w = try c.allocator.alloc(u16, hidden * ksize);
     defer c.allocator.free(w);
-    q4t.fillDetF16(bcx, 31, 0.03);
-    q4t.fillDetF16(w, 32, 0.02);
+    util.common.fillDetF16(bcx, 31, 0.03);
+    util.common.fillDetF16(w, 32, 0.02);
     const m = c.arena.mark();
     defer c.arena.reset(m);
     const bcx_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(bcx), 128);
@@ -154,11 +149,11 @@ fn testShortConv(c: Ctx, ksize: u32, hidden: u32, out: anytype) !void {
                 const src: i64 = @as(i64, @intCast(t)) - @as(i64, @intCast(hist)) + @as(i64, @intCast(kk));
                 if (src < 0) continue;
                 const s: usize = @intCast(src);
-                const b = h2f(bcx[s * 3 * hidden + ch]);
-                const x = h2f(bcx[s * 3 * hidden + 2 * hidden + ch]);
-                acc += h2f(w[ch * ksize + kk]) * b * x;
+                const b = util.common.f16BitsToF64(bcx[s * 3 * hidden + ch]);
+                const x = util.common.f16BitsToF64(bcx[s * 3 * hidden + 2 * hidden + ch]);
+                acc += util.common.f16BitsToF64(w[ch * ksize + kk]) * b * x;
             }
-            ref[t * hidden + ch] = h2f(bcx[t * 3 * hidden + hidden + ch]) * acc;
+            ref[t * hidden + ch] = util.common.f16BitsToF64(bcx[t * 3 * hidden + hidden + ch]) * acc;
         }
     }
     var nbuf: [64]u8 = undefined;
@@ -190,12 +185,12 @@ fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
     defer c.allocator.free(qw);
     const kw = try c.allocator.alloc(u16, hd);
     defer c.allocator.free(kw);
-    q4t.fillDetF16(q, 41, 0.04);
-    q4t.fillDetF16(k, 42, 0.04);
-    q4t.fillDetF16(v, 43, 0.03);
-    q4t.fillDetF16(gate, 44, 0.03);
-    q4t.fillSmallF16(qw, 45, 1.0, 0.01);
-    q4t.fillSmallF16(kw, 46, 1.0, 0.01);
+    util.common.fillDetF16(q, 41, 0.04);
+    util.common.fillDetF16(k, 42, 0.04);
+    util.common.fillDetF16(v, 43, 0.03);
+    util.common.fillDetF16(gate, 44, 0.03);
+    util.common.fillSmallF16(qw, 45, 1.0, 0.01);
+    util.common.fillSmallF16(kw, 46, 1.0, 0.01);
     // scrambled physical pages: logical page i -> table[i]
     var table: [8]i32 = .{ 5, 2, 7, 0, 3, 6, 1, 4 };
     const phys_pages: usize = 8;
@@ -270,10 +265,10 @@ fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
             const nw = if (is_q) qw else kw;
             const dst = if (is_q) qn[(t * nq + hh) * hd ..][0..hd] else kn[(t * nkv + (hh - nq)) * hd ..][0..hd];
             var sq: f64 = 0;
-            for (src) |s| sq += h2f(s) * h2f(s);
+            for (src) |s| sq += util.common.f16BitsToF64(s) * util.common.f16BitsToF64(s);
             const inv = 1.0 / @sqrt(sq / @as(f64, @floatFromInt(hd)) + @as(f64, eps));
             var tmp: [128]f64 = undefined;
-            for (0..hd) |d| tmp[d] = h2f(src[d]) * inv * h2f(nw[d]);
+            for (0..hd) |d| tmp[d] = util.common.f16BitsToF64(src[d]) * inv * util.common.f16BitsToF64(nw[d]);
             for (0..hd) |d| {
                 const i = if (d < half) d else d - half;
                 var cs: f64 = 1;
@@ -306,10 +301,10 @@ fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
                 scores[p - lo] = @exp(scores[p - lo] - mx);
                 l += scores[p - lo];
             }
-            const g = 1.0 / (1.0 + @exp(-h2f(gate[t * nq + h])));
+            const g = 1.0 / (1.0 + @exp(-util.common.f16BitsToF64(gate[t * nq + h])));
             for (0..hd) |d| {
                 var acc: f64 = 0;
-                for (lo..t + 1) |p| acc += scores[p - lo] * h2f(v[(p * nkv + kvh) * hd + d]);
+                for (lo..t + 1) |p| acc += scores[p - lo] * util.common.f16BitsToF64(v[(p * nkv + kvh) * hd + d]);
                 ref[(t * nq + h) * hd + d] = acc / l * g;
             }
         }
