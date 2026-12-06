@@ -611,7 +611,7 @@ pub fn runServerLoopbackSelfTest(
     }
 
     try out.print(
-        "[PASS] io_uring_server_e2e (port={d} checks=10/10 health+models+large_rx+img_sse+video_sse+anthropic_sse+400+413+422+cancel_metrics): vision_calls={d} vcn_decodes={d} cancelled={d} kv_leaks=0\n",
+        "[PASS] io_uring_server_e2e (port={d} checks=12/12 health+models+large_rx+img_sse+video_sse+anthropic_sse+400+413+422+cancel_metrics+async_health+conc_sse): vision_calls={d} vcn_decodes={d} cancelled={d} kv_leaks=0\n",
         .{ bound_port, engine.total_vision_calls, engine.total_vcn_decodes, engine.total_requests_cancelled },
     );
 }
