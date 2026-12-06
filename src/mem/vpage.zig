@@ -692,14 +692,11 @@ pub const VirtualPagePool = struct {
                 const sig = e.inflight_sig orelse return error.InvalidGpu;
                 const qc = q_compute orelse return error.InvalidGpu;
                 try dev.submitBarrier(qc, &.{sig}, null);
-                // Promote once the barrier dependency guarantees compute visibility.
+                // First residency enters probationary; subsequent hits promote to protected.
                 if (self.vram_slots[e.vram_slot].seg == .none) {
                     self.slruInsertProbHead(e.vram_slot);
                 }
-                self.touch(page_id);
             }
-        } else {
-            self.touch(page_id);
         }
 
         return self.vramSlotVa(e.vram_slot);
