@@ -17,6 +17,7 @@ const hix2pack = @import("../../loader/hix2pack.zig");
 const PagerMod = @import("kv_conv_pager.zig");
 const ArenaMod = @import("../../mem/arena.zig");
 const RadixMod = @import("../../mem/radix_tree.zig");
+const KvOffloadMod = @import("../../mem/kv_offload.zig");
 const HazardsMod = @import("../../mem/hazards.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
 
@@ -70,6 +71,8 @@ pub const EngineConfig = struct {
     vision_max_images: ?usize = null,
     blocks_per_visit: usize = 512,
     max_seq_len: usize = 4096,
+    kv_offload_ram_mb: usize = 0,
+    kv_offload_disk_path: ?[]const u8 = null,
 };
 
 pub fn parseSpeculatorMode(s: []const u8) !SpeculatorMode {
@@ -127,6 +130,43 @@ pub fn validateEngineConfig(c: EngineConfig) !EngineConfig {
     return c;
 }
 
+pub const KvOffloadRuntime = struct {
+    device: hal.DeviceHAL,
+    q_copy: hal.QueueHandle,
+    store: KvOffloadMod.KvOffloadStore,
+
+    pub fn initForModel(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        kv_pager: *const PagerMod.KvPager,
+        ram_mb: usize,
+        disk_path: ?[]const u8,
+    ) !?KvOffloadRuntime {
+        if (ram_mb == 0) return null;
+        const n_layers = PagerMod.FULL_VISIT_INDICES.len;
+        const slot_bytes = std.mem.alignForward(usize, n_layers * kv_pager.block_bytes, 256);
+        const raw_slots = (ram_mb * 1024 * 1024) / slot_bytes;
+        const num_ram_slots = @max(@as(usize, 4), raw_slots);
+        const q_copy = try device.createQueue(dev_idx, .normal);
+        errdefer device.destroyQueue(q_copy);
+        var store = try KvOffloadMod.KvOffloadStore.init(allocator, device, q_copy, .{
+            .dev_idx = dev_idx,
+            .block_bytes = kv_pager.block_bytes,
+            .num_tracked_layers = n_layers,
+            .num_ram_slots = num_ram_slots,
+            .disk_path = disk_path,
+        });
+        errdefer store.deinit();
+        return .{ .device = device, .q_copy = q_copy, .store = store };
+    }
+
+    pub fn deinit(self: *KvOffloadRuntime) void {
+        self.store.deinit();
+        self.device.destroyQueue(self.q_copy);
+    }
+};
+
 pub const TpRuntime = struct {
     world: u32,
     group: p2p_tp.TpGroup,
@@ -138,6 +178,7 @@ pub const TpRuntime = struct {
     kernels: [abi.HIX2_TP_MAX_WORLD]prefill.Phase3Kernels = undefined,
     b_kernels: [abi.HIX2_TP_MAX_WORLD]batched_decode.BatchedDecodeKernels = undefined,
     radices: [abi.HIX2_TP_MAX_WORLD]RadixMod.RadixTree = undefined,
+    kv_offloads: [abi.HIX2_TP_MAX_WORLD]?KvOffloadRuntime = @splat(null),
 };
 
 pub const ActiveRequest = struct {
@@ -227,6 +268,7 @@ pub const ContinuousBatchEngine = struct {
     dm: ?dspark.DsparkModel = null,
 
     radix: RadixMod.RadixTree,
+    kv_offload: ?KvOffloadRuntime = null,
     hazards: HazardsMod.HazardTracker,
     snaps: []SnapSlot,
     vram_snaps: []VramSnapSlot,
@@ -252,6 +294,8 @@ pub const ContinuousBatchEngine = struct {
     total_vcn_decodes: u64 = 0,
     total_preemptions: u64 = 0,
     total_radix_evictions: u64 = 0,
+    total_kv_offload_demotions: u64 = 0,
+    total_kv_offload_promotions: u64 = 0,
     total_ragged_steps: u64 = 0,
     total_requests_completed: u64 = 0,
     total_requests_cancelled: u64 = 0,
@@ -377,6 +421,9 @@ pub const ContinuousBatchEngine = struct {
             vis_pool = try initVisOutPool(device, mem_kind, vm_opt);
         }
 
+        var kv_offload_opt = try KvOffloadRuntime.initForModel(allocator, device, 0, m.pager.kvPagerConst(), ec.kv_offload_ram_mb, ec.kv_offload_disk_path);
+        errdefer if (kv_offload_opt) |*kvo| kvo.deinit();
+
         return .{
             .allocator = allocator,
             .device = device,
@@ -398,6 +445,7 @@ pub const ContinuousBatchEngine = struct {
             .vis_pool_arena = vis_pool.arena,
             .vis_out_slots = vis_pool.slices,
             .radix = RadixMod.RadixTree.initWithLayers(allocator, &PagerMod.FULL_VISIT_INDICES),
+            .kv_offload = kv_offload_opt,
             .hazards = HazardsMod.HazardTracker.init(),
             .snaps = sl.snaps,
             .vram_snaps = sl.vram_snaps,
@@ -512,6 +560,9 @@ pub const ContinuousBatchEngine = struct {
             }
         }
 
+        var kv_offload_opt = try KvOffloadRuntime.initForModel(allocator, device, 0, m.pager.kvPagerConst(), ec.kv_offload_ram_mb, ec.kv_offload_disk_path);
+        errdefer if (kv_offload_opt) |*kvo| kvo.deinit();
+
         return .{
             .allocator = allocator,
             .device = device,
@@ -535,6 +586,7 @@ pub const ContinuousBatchEngine = struct {
             .dk = dk_opt,
             .dm = dm_opt,
             .radix = RadixMod.RadixTree.initWithLayers(allocator, &PagerMod.FULL_VISIT_INDICES),
+            .kv_offload = kv_offload_opt,
             .hazards = HazardsMod.HazardTracker.init(),
             .snaps = sl.snaps,
             .vram_snaps = sl.vram_snaps,
@@ -631,6 +683,9 @@ pub const ContinuousBatchEngine = struct {
         var bws_init: usize = 1;
         var rad_init: usize = 1;
         errdefer {
+            for (1..w) |r| {
+                if (tp.kv_offloads[r]) |*kvo_r| kvo_r.deinit();
+            }
             for (1..rad_init) |r| tp.radices[r].deinit();
             for (1..bws_init) |r| tp.b_workspaces[r].deinit(device);
             for (1..ws_init) |r| tp.workspaces[r].deinit(device);
@@ -664,6 +719,12 @@ pub const ContinuousBatchEngine = struct {
 
             tp.radices[r] = RadixMod.RadixTree.initWithLayers(allocator, &PagerMod.FULL_VISIT_INDICES);
             rad_init = r + 1;
+            const dp_r = if (ec.kv_offload_disk_path) |dp|
+                try std.fmt.allocPrint(allocator, "{s}.r{d}", .{ dp, r })
+            else
+                null;
+            defer if (dp_r) |p| allocator.free(p);
+            tp.kv_offloads[r] = try KvOffloadRuntime.initForModel(allocator, device, @intCast(r), tp.models[r].pager.kvPagerConst(), ec.kv_offload_ram_mb, dp_r);
         }
 
         var q1_opt: ?hal.QueueHandle = null;
@@ -724,6 +785,9 @@ pub const ContinuousBatchEngine = struct {
             }
         }
 
+        var kv_offload_opt = try KvOffloadRuntime.initForModel(allocator, device, 0, m0.pager.kvPagerConst(), ec.kv_offload_ram_mb, ec.kv_offload_disk_path);
+        errdefer if (kv_offload_opt) |*kvo| kvo.deinit();
+
         return .{
             .allocator = allocator,
             .device = device,
@@ -747,6 +811,7 @@ pub const ContinuousBatchEngine = struct {
             .dk = dk_opt,
             .dm = dm_opt,
             .radix = RadixMod.RadixTree.initWithLayers(allocator, &PagerMod.FULL_VISIT_INDICES),
+            .kv_offload = kv_offload_opt,
             .hazards = HazardsMod.HazardTracker.init(),
             .snaps = sl.snaps,
             .vram_snaps = sl.vram_snaps,
@@ -795,6 +860,10 @@ pub const ContinuousBatchEngine = struct {
         self.waiting.deinit(self.allocator);
         self.deltas.deinit(self.allocator);
         self.radix.deinit();
+        if (self.kv_offload) |*kvo| {
+            kvo.deinit();
+            self.kv_offload = null;
+        }
         if (self.dm) |*d| d.deinit();
         if (self.vis_pool_arena) |*va| {
             va.deinit(self.device);
@@ -812,6 +881,10 @@ pub const ContinuousBatchEngine = struct {
             const w: usize = @intCast(tp.world);
             for (1..w) |r| {
                 tp.radices[r].deinit();
+                if (tp.kv_offloads[r]) |*kvo_r| {
+                    kvo_r.deinit();
+                    tp.kv_offloads[r] = null;
+                }
                 tp.b_workspaces[r].deinit(self.device);
                 tp.workspaces[r].deinit(self.device);
                 tp.models[r].deinit();
@@ -831,11 +904,13 @@ pub const ContinuousBatchEngine = struct {
     }
 
     pub fn clearRadixCache(self: *ContinuousBatchEngine) void {
-        _ = self.radix.clearAll(self.m.pager.kvPager());
+        const st0: ?*KvOffloadMod.KvOffloadStore = if (self.kv_offload) |*kvo| &kvo.store else null;
+        _ = self.radix.clearAllWithOffload(self.m.pager.kvPager(), st0);
         if (self.tp) |*tp| {
             const w: usize = @intCast(tp.world);
             for (1..w) |r| {
-                _ = tp.radices[r].clearAll(tp.models[r].pager.kvPager());
+                const st_r: ?*KvOffloadMod.KvOffloadStore = if (tp.kv_offloads[r]) |*kr| &kr.store else null;
+                _ = tp.radices[r].clearAllWithOffload(tp.models[r].pager.kvPager(), st_r);
             }
         }
         for (self.snaps) |*ss| {
@@ -1152,14 +1227,34 @@ pub const ContinuousBatchEngine = struct {
 
     fn evictRadixLruAllRanks(self: *ContinuousBatchEngine, min_blocks_needed: usize) usize {
         if (min_blocks_needed == 0) return 0;
+        var demoted: usize = 0;
+        if (self.kv_offload) |*kvo| {
+            demoted = self.radix.demoteLruToOffload(self.m.pager.kvPager(), &kvo.store, min_blocks_needed) catch 0;
+            if (demoted > 0) {
+                self.total_kv_offload_demotions += demoted;
+                if (self.tp) |*tp| {
+                    const w: usize = @intCast(tp.world);
+                    for (1..w) |r| {
+                        if (tp.kv_offloads[r]) |*kr| {
+                            _ = tp.radices[r].demoteLruToOffload(tp.models[r].pager.kvPager(), &kr.store, demoted) catch 0;
+                        }
+                    }
+                }
+            }
+        }
+        const rem_needed = min_blocks_needed -| demoted;
+        if (rem_needed == 0) return demoted;
+
         var rel_snaps = std.ArrayList(u32).empty;
         defer rel_snaps.deinit(self.allocator);
-        const freed_blocks = self.radix.evictLruWithSnaps(self.m.pager.kvPager(), min_blocks_needed, &rel_snaps, self.allocator);
+        const st0: ?*KvOffloadMod.KvOffloadStore = if (self.kv_offload) |*kvo| &kvo.store else null;
+        const freed_blocks = self.radix.evictLruWithSnapsEx(self.m.pager.kvPager(), st0, rem_needed, &rel_snaps, self.allocator, false);
         if (freed_blocks > 0) {
             if (self.tp) |*tp| {
                 const w: usize = @intCast(tp.world);
                 for (1..w) |r| {
-                    _ = tp.radices[r].evictLru(tp.models[r].pager.kvPager(), freed_blocks);
+                    const st_r: ?*KvOffloadMod.KvOffloadStore = if (tp.kv_offloads[r]) |*kr| &kr.store else null;
+                    _ = tp.radices[r].evictLruWithSnapsEx(tp.models[r].pager.kvPager(), st_r, freed_blocks, null, null, false);
                 }
             }
             for (rel_snaps.items) |ss_idx| {
@@ -1167,7 +1262,7 @@ pub const ContinuousBatchEngine = struct {
             }
             self.total_radix_evictions += freed_blocks;
         }
-        return freed_blocks;
+        return demoted + freed_blocks;
     }
 
     fn preemptSlot(self: *ContinuousBatchEngine, slot_idx: usize) !void {
@@ -1412,11 +1507,28 @@ pub const ContinuousBatchEngine = struct {
         try self.zeroSeqConvStates(s_idx);
 
         var start_pos: usize = 0;
-        const match = try self.radix.bindPrefixToSeq(self.m.pager.kvPager(), s_idx, item.prompt_tokens);
+        const match = if (self.kv_offload) |*kvo| blk: {
+            const probe_len = if (item.prompt_tokens.len > 1) item.prompt_tokens.len - 1 else 0;
+            const probe = self.radix.matchPrefix(item.prompt_tokens[0..probe_len]);
+            if (probe.snapshot_slot != null and probe.snapshot_tokens > 0) {
+                const max_blks = probe.snapshot_tokens / RadixMod.BLOCK_SIZE;
+                const prom_before = kvo.store.stats.promotions_h2d;
+                const m_res = try self.radix.bindPrefixWithOffload(self.m.pager.kvPager(), &kvo.store, self.q, s_idx, item.prompt_tokens, max_blks);
+                self.total_kv_offload_promotions += kvo.store.stats.promotions_h2d - prom_before;
+                break :blk m_res;
+            }
+            break :blk try self.radix.bindPrefixToSeq(self.m.pager.kvPager(), s_idx, item.prompt_tokens);
+        } else try self.radix.bindPrefixToSeq(self.m.pager.kvPager(), s_idx, item.prompt_tokens);
         if (self.tp) |*tp| {
             const w: usize = @intCast(tp.world);
             for (1..w) |r| {
-                const m_r = try tp.radices[r].bindPrefixToSeq(tp.models[r].pager.kvPager(), s_idx, item.prompt_tokens);
+                const m_r = if (tp.kv_offloads[r]) |*kvo_r| blk: {
+                    if (match.snapshot_slot != null and match.snapshot_tokens > 0) {
+                        const max_blks = match.snapshot_tokens / RadixMod.BLOCK_SIZE;
+                        break :blk try tp.radices[r].bindPrefixWithOffload(tp.models[r].pager.kvPager(), &kvo_r.store, tp.queues[r], s_idx, item.prompt_tokens, max_blks);
+                    }
+                    break :blk try tp.radices[r].bindPrefixToSeq(tp.models[r].pager.kvPager(), s_idx, item.prompt_tokens);
+                } else try tp.radices[r].bindPrefixToSeq(tp.models[r].pager.kvPager(), s_idx, item.prompt_tokens);
                 std.debug.assert(m_r.matched_tokens == match.matched_tokens and m_r.snapshot_slot == match.snapshot_slot);
             }
         }

@@ -68,7 +68,7 @@ pub const PoolConfig = struct {
     vram_kind: hal.MemKind = .device_cached,
 };
 
-fn pwriteExactFd(fd: linux.fd_t, src: []const u8, offset: u64) !void {
+pub fn pwriteExactFd(fd: linux.fd_t, src: []const u8, offset: u64) !void {
     var off: usize = 0;
     while (off < src.len) {
         const rc = linux.pwrite(fd, src[off..].ptr, src.len - off, @intCast(offset + off));

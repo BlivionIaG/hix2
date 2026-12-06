@@ -335,6 +335,8 @@ pub const Inkling2ServeOpts = struct {
     vision_max_images_opt: ?usize,
     max_seq_len_opt: ?usize,
     kv_blocks_opt: ?usize,
+    kv_offload_ram_mb: usize = 0,
+    kv_offload_disk_path: ?[]const u8 = null,
     backend_kind: hal.BackendKind,
     p3_k: prefill.Phase3Kernels,
     bk_s: batched_decode.BatchedDecodeKernels,
@@ -434,6 +436,8 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .vision_max_images = opts.vision_max_images_opt,
         .blocks_per_visit = sizing.blocks_per_visit,
         .max_seq_len = sizing.max_seq_len,
+        .kv_offload_ram_mb = opts.kv_offload_ram_mb,
+        .kv_offload_disk_path = opts.kv_offload_disk_path,
     };
     var eng = if (opts.tp_world > 1)
         try continuous_batch.ContinuousBatchEngine.initTpWithConfig(
@@ -538,6 +542,12 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
             });
         }
 
+        if (opts.kv_offload_ram_mb > 0) {
+            try out.print("[hix2-serve] kv_offload_ram_mb={d} disk={s}\n", .{
+                opts.kv_offload_ram_mb,
+                opts.kv_offload_disk_path orelse "none",
+            });
+        }
         try serveHttpLoop(opts.allocator, opts.serve_host, opts.serve_port, eng.backend(), tok_ptr, srv_cfg, out);
     }
 }
