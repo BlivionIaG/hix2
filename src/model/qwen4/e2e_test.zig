@@ -1014,6 +1014,107 @@ pub fn runTestQwen4E2E(
     try out.flush();
 }
 
+pub fn runTestQwen4Megakernel(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    mem_kind: hal.MemKind,
+    out: anytype,
+) !void {
+    const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_qwen4_mega");
+    defer {
+        inline for (.{ "config.json", "model.safetensors", "model.hix2pack" }) |fname| {
+            if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_dir, fname }, 0)) |p| {
+                defer allocator.free(p);
+                _ = linux.unlink(p.ptr);
+            } else |_| {}
+        }
+        if (allocator.allocSentinel(u8, tmp_dir.len, 0)) |dz| {
+            defer allocator.free(dz);
+            @memcpy(dz, tmp_dir);
+            _ = linux.rmdir(dz.ptr);
+        } else |_| {}
+        allocator.free(tmp_dir);
+    }
+    const pack_path = try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{tmp_dir});
+    defer allocator.free(pack_path);
+
+    try pack_qwen4_test.writeSyntheticQwen4V5Safetensors(allocator, tmp_dir, 128, 256, 16, 4);
+    _ = try pack_qwen4.packQwen4CheckpointAtomicOpts(allocator, tmp_dir, pack_path, false, out);
+
+    const prompt1 = [_]u32{ 5, 19, 42, 7, 99, 12, 33, 81 };
+    const prompt2 = [_]u32{ 11, 24, 63, 8 };
+    const max_tokens: u32 = 17; // 1 prefill token + 16 single-token decode steps
+
+    var eng_ref = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+        .max_seq_len = 64,
+        .max_chunk = 8,
+        .max_active_seqs = 2,
+        .served_model_name = "qwen4-mega-ref",
+        .ple_storage = .ram,
+        .enable_megakernel = false,
+    });
+    defer eng_ref.deinit();
+    if (eng_ref.mega_worker != null) return error.VerificationFailed;
+
+    const ref_toks1 = try runQwen4PromptAndCollect(allocator, eng_ref, &prompt1, max_tokens);
+    defer allocator.free(ref_toks1);
+    const ref_toks2 = try runQwen4PromptAndCollect(allocator, eng_ref, &prompt2, max_tokens);
+    defer allocator.free(ref_toks2);
+
+    var eng_mega = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+        .max_seq_len = 64,
+        .max_chunk = 8,
+        .max_active_seqs = 2,
+        .served_model_name = "qwen4-mega-persistent",
+        .ple_storage = .ram,
+        .enable_megakernel = true,
+    });
+    defer eng_mega.deinit();
+    if (eng_mega.mega_worker == null) return error.VerificationFailed;
+
+    const mega_toks1 = try runQwen4PromptAndCollect(allocator, eng_mega, &prompt1, max_tokens);
+    defer allocator.free(mega_toks1);
+    const steps_after_1 = eng_mega.mega_worker.?.steps_executed;
+    if (steps_after_1 < 16) {
+        try out.print("[FAIL] qwen4_megakernel: expected >=16 megakernel steps after prompt1, got {d}\n", .{steps_after_1});
+        return error.VerificationFailed;
+    }
+
+    const mega_toks2 = try runQwen4PromptAndCollect(allocator, eng_mega, &prompt2, max_tokens);
+    defer allocator.free(mega_toks2);
+    const steps_after_2 = eng_mega.mega_worker.?.steps_executed;
+    if (steps_after_2 < 32) {
+        try out.print("[FAIL] qwen4_megakernel: expected >=32 megakernel steps after prompt2, got {d}\n", .{steps_after_2});
+        return error.VerificationFailed;
+    }
+
+    var diff1: usize = 0;
+    for (ref_toks1, mega_toks1) |a, b| {
+        if (a != b) diff1 += 1;
+    }
+    var diff2: usize = 0;
+    for (ref_toks2, mega_toks2) |a, b| {
+        if (a != b) diff2 += 1;
+    }
+    if (ref_toks1.len != max_tokens or mega_toks1.len != max_tokens or diff1 != 0 or
+        ref_toks2.len != max_tokens or mega_toks2.len != max_tokens or diff2 != 0)
+    {
+        try out.print("[FAIL] qwen4_megakernel_parity: diff1={d} ref1={any} mega1={any} diff2={d} ref2={any} mega2={any}\n", .{
+            diff1, ref_toks1, mega_toks1, diff2, ref_toks2, mega_toks2,
+        });
+        return error.VerificationFailed;
+    }
+
+    try out.print("[PASS] qwen4_megakernel (prefill+16_decode x2, steps={d}, diffs=0/{d})\n", .{
+        steps_after_2, max_tokens * 2,
+    });
+    try out.flush();
+}
+
 pub fn runRealQwen4Suite(
     allocator: std.mem.Allocator,
     io: std.Io,

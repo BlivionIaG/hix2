@@ -1,0 +1,745 @@
+const std = @import("std");
+const abi = @import("abi");
+const util = @import("util");
+const hal = @import("../../hal/hal.zig");
+const arena_mod = @import("../../mem/arena.zig");
+const model_config = @import("../../loader/model_config.zig");
+
+const nowNs = util.common.nowNs;
+
+pub const DEFAULT_MEGA_CTAS: u32 = 72;
+
+comptime {
+    if (@sizeOf(abi.Hix2Qwen4MegaLayerDesc) != 344) @compileError("Hix2Qwen4MegaLayerDesc size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MegaSlotLayerState) != 48) @compileError("Hix2Qwen4MegaSlotLayerState size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4StepPacket) != 128) @compileError("Hix2Qwen4StepPacket size mismatch");
+    if (@offsetOf(abi.Hix2Qwen4StepPacket, "complete_seq") != 64) @compileError("Hix2Qwen4StepPacket cacheline split mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MegaState) != 672) @compileError("Hix2Qwen4MegaState size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MegaLaunchArgs) != 8) @compileError("Hix2Qwen4MegaLaunchArgs size mismatch");
+    if (@alignOf(abi.Hix2Qwen4MegaLayerDesc) != 8) @compileError("Hix2Qwen4MegaLayerDesc align mismatch");
+    if (@alignOf(abi.Hix2Qwen4MegaSlotLayerState) != 8) @compileError("Hix2Qwen4MegaSlotLayerState align mismatch");
+    if (@alignOf(abi.Hix2Qwen4StepPacket) != 8) @compileError("Hix2Qwen4StepPacket align mismatch");
+    if (@alignOf(abi.Hix2Qwen4MegaState) != 8) @compileError("Hix2Qwen4MegaState align mismatch");
+}
+
+pub fn resolveMegaCtasFrom(simd_count: u32, env_override: ?[]const u8) u32 {
+    const cu_count: u32 = if (simd_count > 0) @max(@as(u32, 1), simd_count / 2) else DEFAULT_MEGA_CTAS;
+    const max_ctas: u32 = @min(cu_count, abi.HIX2_QWEN4_MEGA_MAX_CTAS);
+    if (env_override) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) {
+            if (std.fmt.parseInt(u32, trimmed, 10)) |v| {
+                if (v > 0) return std.math.clamp(v, @as(u32, 1), max_ctas);
+            } else |_| {}
+        }
+    }
+    return max_ctas;
+}
+
+pub fn resolveMegaCtas(simd_count: u32) u32 {
+    const env_z = std.c.getenv("HIX2_MEGA_CTAS");
+    const raw: ?[]const u8 = if (env_z) |ep| std.mem.sliceTo(ep, 0) else null;
+    return resolveMegaCtasFrom(simd_count, raw);
+}
+
+pub const PleLayerInput = struct {
+    ple_idx: u32,
+    key_proj_va: u64,
+    value_proj_va: u64,
+    norm_key_va: u64,
+    norm_query_va: u64,
+    norm_conv_va: u64,
+    conv1d_va: u64,
+};
+
+pub const HcInput = struct {
+    norm_va: u64,
+    down_va: u64,
+    up_va: u64,
+    inj_va: u64,
+};
+
+pub const GdnLayerInput = struct {
+    qkv_descs_va: u64,
+    z_descs_va: u64,
+    out_descs_va: u64,
+    in_proj_a_va: u64,
+    in_proj_b_va: u64,
+    conv1d_va: u64,
+    a_log_va: u64,
+    dt_bias_va: u64,
+    norm_va: u64,
+};
+
+pub const QsaLayerInput = struct {
+    q_descs_va: u64,
+    k_descs_va: u64,
+    v_descs_va: u64,
+    o_descs_va: u64,
+    q_norm_va: u64,
+    k_norm_va: u64,
+    idx_qk_va: u64,
+    idx_q_ln_va: u64,
+    idx_k_ln_va: u64,
+    kv_pool_va: u64,
+};
+
+pub const AttnInput = union(enum) {
+    gdn: GdnLayerInput,
+    qsa: QsaLayerInput,
+};
+
+pub const MoeInput = struct {
+    gate_va: u64,
+    w13_descs_va: u64,
+    w2_descs_va: u64,
+    w13_needs_pair_quant: bool,
+    sh_gate_w_va: u64,
+    sh_gate_descs_va: u64,
+    sh_up_descs_va: u64,
+    sh_down_descs_va: u64,
+};
+
+pub const LayerBuildInput = struct {
+    ple: ?PleLayerInput,
+    sub_idx: u32,
+    attn_hc: HcInput,
+    mlp_hc: HcInput,
+    attn: AttnInput,
+    moe: MoeInput,
+};
+
+pub const SlotLayerStateInput = struct {
+    ple_conv_state_va: u64 = 0,
+    gdn_conv_state_va: u64 = 0,
+    gdn_rec_state_va: u64 = 0,
+    qsa_block_table_va: u64 = 0,
+    qsa_idx_k_ring_va: u64 = 0,
+    qsa_idx_k_comp_va: u64 = 0,
+};
+
+pub const ScratchBuildInput = struct {
+    x_va: u64,
+    s_va: u64,
+    s_hat_va: u64,
+    hc_u_va: u64,
+    hc_inj_va: u64,
+    blk_in_va: u64,
+    sub_out_va: u64,
+    ple_e_va: u64,
+    ple_key_va: u64,
+    ple_val_va: u64,
+    ple_gated_va: u64,
+    ple_conv_in_va: u64,
+    gdn_qkv_va: u64,
+    gdn_z_va: u64,
+    gdn_a_va: u64,
+    gdn_b_va: u64,
+    gdn_y_raw_va: u64,
+    gdn_out_va: u64,
+    qsa_q_gate_va: u64,
+    qsa_k_va: u64,
+    qsa_v_va: u64,
+    qsa_q_va: u64,
+    qsa_gate_va: u64,
+    qsa_idx_qk_va: u64,
+    qsa_idx_q_va: u64,
+    qsa_scores_va: u64,
+    qsa_sel_blocks_va: u64,
+    qsa_sel_counts_va: u64,
+    qsa_split_ml_va: u64,
+    qsa_split_acc_va: u64,
+    qsa_attn_out_va: u64,
+    router_ids_va: u64,
+    router_wts_va: u64,
+    x_i8_va: u64,
+    x_sc_va: u64,
+    aux_x_i8_0_va: u64,
+    aux_x_i8_1_va: u64,
+    aux_x_sc_0_va: u64,
+    aux_x_sc_1_va: u64,
+    sh_x_i8_va: u64,
+    sh_x_sc_va: u64,
+    gu_va: u64,
+    r_out_va: u64,
+    sh_gu_va: u64,
+    sh_out_va: u64,
+    final_h_va: u64,
+    logits_va: u64,
+};
+
+pub const BuildConfig = struct {
+    mc: *const model_config.ModelConfig,
+    max_seq_len: u32,
+    max_active_seqs: u32,
+    num_ple_layers: u32,
+    ple_e_stride_bytes: u64,
+    use_async_ple: bool,
+    ple_stage_buf_vas: [2]u64,
+    ple_ready_sig_vas: []const u64,
+    embed_row_i8_va: u64,
+    embed_row_scale_va: u64,
+    final_hc_norm_va: u64,
+    final_hc_down_va: u64,
+    final_hc_up_va: u64,
+    lm_head_descs_va: u64,
+    layers: []const LayerBuildInput,
+    slot_layer_states: []const SlotLayerStateInput, // [max_active_seqs * num_layers]
+    scratch: ScratchBuildInput,
+};
+
+pub const StepOut = struct {
+    token_id: u32,
+    status: u32,
+    cycles: u64,
+};
+
+pub fn buildLayerDescs(
+    layers_in: []const LayerBuildInput,
+    out_descs: []abi.Hix2Qwen4MegaLayerDesc,
+) void {
+    std.debug.assert(layers_in.len == out_descs.len);
+    for (layers_in, 0..) |lin, i| {
+        const ple_vals = if (lin.ple) |p| p else PleLayerInput{
+            .ple_idx = 0,
+            .key_proj_va = 0,
+            .value_proj_va = 0,
+            .norm_key_va = 0,
+            .norm_query_va = 0,
+            .norm_conv_va = 0,
+            .conv1d_va = 0,
+        };
+        const is_qsa = (lin.attn == .qsa);
+        const gdn_vals = switch (lin.attn) {
+            .gdn => |g| g,
+            .qsa => GdnLayerInput{
+                .qkv_descs_va = 0,
+                .z_descs_va = 0,
+                .out_descs_va = 0,
+                .in_proj_a_va = 0,
+                .in_proj_b_va = 0,
+                .conv1d_va = 0,
+                .a_log_va = 0,
+                .dt_bias_va = 0,
+                .norm_va = 0,
+            },
+        };
+        const qsa_vals = switch (lin.attn) {
+            .qsa => |q| q,
+            .gdn => QsaLayerInput{
+                .q_descs_va = 0,
+                .k_descs_va = 0,
+                .v_descs_va = 0,
+                .o_descs_va = 0,
+                .q_norm_va = 0,
+                .k_norm_va = 0,
+                .idx_qk_va = 0,
+                .idx_q_ln_va = 0,
+                .idx_k_ln_va = 0,
+                .kv_pool_va = 0,
+            },
+        };
+        out_descs[i] = .{
+            .has_ple = if (lin.ple != null) 1 else 0,
+            .ple_idx = ple_vals.ple_idx,
+            .attn_type = if (is_qsa) abi.HIX2_QWEN4_ATTN_QSA else abi.HIX2_QWEN4_ATTN_GDN,
+            .sub_idx = lin.sub_idx,
+            .w13_needs_pair_quant = if (lin.moe.w13_needs_pair_quant) 1 else 0,
+            .pad0 = 0,
+            .ple_key_proj_va = ple_vals.key_proj_va,
+            .ple_value_proj_va = ple_vals.value_proj_va,
+            .ple_norm_key_va = ple_vals.norm_key_va,
+            .ple_norm_query_va = ple_vals.norm_query_va,
+            .ple_norm_conv_va = ple_vals.norm_conv_va,
+            .ple_conv1d_va = ple_vals.conv1d_va,
+            .attn_hc_norm_va = lin.attn_hc.norm_va,
+            .attn_hc_down_va = lin.attn_hc.down_va,
+            .attn_hc_up_va = lin.attn_hc.up_va,
+            .attn_hc_inj_va = lin.attn_hc.inj_va,
+            .mlp_hc_norm_va = lin.mlp_hc.norm_va,
+            .mlp_hc_down_va = lin.mlp_hc.down_va,
+            .mlp_hc_up_va = lin.mlp_hc.up_va,
+            .mlp_hc_inj_va = lin.mlp_hc.inj_va,
+            .gdn_qkv_descs_va = gdn_vals.qkv_descs_va,
+            .gdn_z_descs_va = gdn_vals.z_descs_va,
+            .gdn_out_descs_va = gdn_vals.out_descs_va,
+            .gdn_in_proj_a_va = gdn_vals.in_proj_a_va,
+            .gdn_in_proj_b_va = gdn_vals.in_proj_b_va,
+            .gdn_conv1d_va = gdn_vals.conv1d_va,
+            .gdn_a_log_va = gdn_vals.a_log_va,
+            .gdn_dt_bias_va = gdn_vals.dt_bias_va,
+            .gdn_norm_va = gdn_vals.norm_va,
+            .qsa_q_descs_va = qsa_vals.q_descs_va,
+            .qsa_k_descs_va = qsa_vals.k_descs_va,
+            .qsa_v_descs_va = qsa_vals.v_descs_va,
+            .qsa_o_descs_va = qsa_vals.o_descs_va,
+            .qsa_q_norm_va = qsa_vals.q_norm_va,
+            .qsa_k_norm_va = qsa_vals.k_norm_va,
+            .qsa_idx_qk_va = qsa_vals.idx_qk_va,
+            .qsa_idx_q_ln_va = qsa_vals.idx_q_ln_va,
+            .qsa_idx_k_ln_va = qsa_vals.idx_k_ln_va,
+            .qsa_kv_pool_va = qsa_vals.kv_pool_va,
+            .moe_gate_va = lin.moe.gate_va,
+            .moe_w13_descs_va = lin.moe.w13_descs_va,
+            .moe_w2_descs_va = lin.moe.w2_descs_va,
+            .moe_sh_gate_w_va = lin.moe.sh_gate_w_va,
+            .moe_sh_gate_descs_va = lin.moe.sh_gate_descs_va,
+            .moe_sh_up_descs_va = lin.moe.sh_up_descs_va,
+            .moe_sh_down_descs_va = lin.moe.sh_down_descs_va,
+        };
+    }
+}
+
+pub fn buildMegaState(
+    cfg: BuildConfig,
+    step_pkt_va: u64,
+    layers_va: u64,
+    slot_layer_states_va: u64,
+    barrier_ctr_va: u64,
+    barrier_gen_va: u64,
+    ple_ready_sigs_va: u64,
+    argmax_val_va: u64,
+    argmax_idx_va: u64,
+    mega_ctas: u32,
+) abi.Hix2Qwen4MegaState {
+    const mc = cfg.mc;
+    const i_comp: u32 = @max(@as(u32, 1), mc.indexer_compress_ratio);
+    const max_sel: u32 = @max(@as(u32, 1), mc.indexer_budget / i_comp);
+    const rot_dim: u32 = @intFromFloat(@round(@as(f64, @floatFromInt(mc.head_dim)) * @as(f64, mc.partial_rotary_factor)));
+    const q_scale_gdn: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(mc.linear_key_head_dim))));
+    const attn_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(mc.head_dim))));
+    const idx_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(mc.indexer_head_dim))));
+    const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(@max(@as(u32, 1), mc.hc_count)));
+    return .{
+        .step_pkt_va = step_pkt_va,
+        .layers_va = layers_va,
+        .slot_layer_states_va = slot_layer_states_va,
+        .barrier_ctr_va = barrier_ctr_va,
+        .barrier_gen_va = barrier_gen_va,
+        .embed_row_i8_va = cfg.embed_row_i8_va,
+        .embed_row_scale_va = cfg.embed_row_scale_va,
+        .final_hc_norm_va = cfg.final_hc_norm_va,
+        .final_hc_down_va = cfg.final_hc_down_va,
+        .final_hc_up_va = cfg.final_hc_up_va,
+        .lm_head_descs_va = cfg.lm_head_descs_va,
+        .ple_stage_buf_vas = cfg.ple_stage_buf_vas,
+        .ple_ready_sigs_va = ple_ready_sigs_va,
+        .ple_e_stride_bytes = cfg.ple_e_stride_bytes,
+        .x_va = cfg.scratch.x_va,
+        .s_va = cfg.scratch.s_va,
+        .s_hat_va = cfg.scratch.s_hat_va,
+        .hc_u_va = cfg.scratch.hc_u_va,
+        .hc_inj_va = cfg.scratch.hc_inj_va,
+        .blk_in_va = cfg.scratch.blk_in_va,
+        .sub_out_va = cfg.scratch.sub_out_va,
+        .ple_e_va = cfg.scratch.ple_e_va,
+        .ple_key_va = cfg.scratch.ple_key_va,
+        .ple_val_va = cfg.scratch.ple_val_va,
+        .ple_gated_va = cfg.scratch.ple_gated_va,
+        .ple_conv_in_va = cfg.scratch.ple_conv_in_va,
+        .gdn_qkv_va = cfg.scratch.gdn_qkv_va,
+        .gdn_z_va = cfg.scratch.gdn_z_va,
+        .gdn_a_va = cfg.scratch.gdn_a_va,
+        .gdn_b_va = cfg.scratch.gdn_b_va,
+        .gdn_y_raw_va = cfg.scratch.gdn_y_raw_va,
+        .gdn_out_va = cfg.scratch.gdn_out_va,
+        .qsa_q_gate_va = cfg.scratch.qsa_q_gate_va,
+        .qsa_k_va = cfg.scratch.qsa_k_va,
+        .qsa_v_va = cfg.scratch.qsa_v_va,
+        .qsa_q_va = cfg.scratch.qsa_q_va,
+        .qsa_gate_va = cfg.scratch.qsa_gate_va,
+        .qsa_idx_qk_va = cfg.scratch.qsa_idx_qk_va,
+        .qsa_idx_q_va = cfg.scratch.qsa_idx_q_va,
+        .qsa_scores_va = cfg.scratch.qsa_scores_va,
+        .qsa_sel_blocks_va = cfg.scratch.qsa_sel_blocks_va,
+        .qsa_sel_counts_va = cfg.scratch.qsa_sel_counts_va,
+        .qsa_split_ml_va = cfg.scratch.qsa_split_ml_va,
+        .qsa_split_acc_va = cfg.scratch.qsa_split_acc_va,
+        .qsa_attn_out_va = cfg.scratch.qsa_attn_out_va,
+        .router_ids_va = cfg.scratch.router_ids_va,
+        .router_wts_va = cfg.scratch.router_wts_va,
+        .x_i8_va = cfg.scratch.x_i8_va,
+        .x_sc_va = cfg.scratch.x_sc_va,
+        .aux_x_i8_0_va = cfg.scratch.aux_x_i8_0_va,
+        .aux_x_i8_1_va = cfg.scratch.aux_x_i8_1_va,
+        .aux_x_sc_0_va = cfg.scratch.aux_x_sc_0_va,
+        .aux_x_sc_1_va = cfg.scratch.aux_x_sc_1_va,
+        .sh_x_i8_va = cfg.scratch.sh_x_i8_va,
+        .sh_x_sc_va = cfg.scratch.sh_x_sc_va,
+        .gu_va = cfg.scratch.gu_va,
+        .r_out_va = cfg.scratch.r_out_va,
+        .sh_gu_va = cfg.scratch.sh_gu_va,
+        .sh_out_va = cfg.scratch.sh_out_va,
+        .final_h_va = cfg.scratch.final_h_va,
+        .logits_va = cfg.scratch.logits_va,
+        .argmax_val_va = argmax_val_va,
+        .argmax_idx_va = argmax_idx_va,
+        .hidden_size = mc.hidden_size,
+        .hc_count = mc.hc_count,
+        .hc_lowrank = mc.hc_lowrank,
+        .num_layers = mc.num_hidden_layers,
+        .num_ple_layers = cfg.num_ple_layers,
+        .ple_embed_dim = mc.ple_embed_dim,
+        .ple_conv_kernel_size = mc.ple_conv_kernel_size,
+        .ple_dilation = @max(@as(u32, 1), mc.ngram_size),
+        .linear_num_key_heads = mc.linear_num_key_heads,
+        .linear_key_head_dim = mc.linear_key_head_dim,
+        .linear_num_value_heads = mc.linear_num_value_heads,
+        .linear_value_head_dim = mc.linear_value_head_dim,
+        .linear_conv_kernel_dim = mc.linear_conv_kernel_dim,
+        .output_gate_type = @intFromEnum(mc.output_gate_type),
+        .num_attention_heads = mc.num_attention_heads,
+        .num_key_value_heads = mc.num_key_value_heads,
+        .head_dim = mc.head_dim,
+        .rotary_dim = rot_dim,
+        .indexer_n_heads = mc.indexer_n_heads,
+        .indexer_head_dim = mc.indexer_head_dim,
+        .indexer_compress_ratio = i_comp,
+        .indexer_budget = mc.indexer_budget,
+        .max_sel_blocks = max_sel,
+        .max_seq_len = cfg.max_seq_len,
+        .block_size = 16,
+        .n_routed_experts = mc.n_routed_experts,
+        .top_k = mc.num_experts_per_tok,
+        .intermediate_size = mc.intermediate_size,
+        .shared_expert_intermediate_size = mc.shared_expert_intermediate_size,
+        .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
+        .vocab_size = mc.vocab_size,
+        .max_active_seqs = cfg.max_active_seqs,
+        .mega_ctas = mega_ctas,
+        .use_async_ple = if (cfg.use_async_ple) 1 else 0,
+        .rms_eps = mc.rms_norm_eps,
+        .rope_theta = mc.rope_theta,
+        .gdn_q_scale = q_scale_gdn,
+        .qsa_attn_scale = attn_scale_qsa,
+        .qsa_idx_scale = idx_scale_qsa,
+        .inv_hc = inv_hc,
+    };
+}
+
+pub const Qwen4MegaWorker = struct {
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    worker_sig: hal.Signal,
+    mega_k: hal.KernelDesc,
+    mega_ctas: u32,
+    pkt_buf: hal.GpuBuf,
+    mega_arena: arena_mod.VramArena,
+    barrier_ctr_slice: arena_mod.VramSlice,
+    barrier_gen_slice: arena_mod.VramSlice,
+    state_slice: arena_mod.VramSlice,
+    worker_active: bool = false,
+    next_seq: u64 = 1,
+    steps_executed: u64 = 0,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        mem_kind: hal.MemKind,
+        mega_k: hal.KernelDesc,
+        cfg: BuildConfig,
+    ) !Qwen4MegaWorker {
+        const mega_ctas = resolveMegaCtas(device.simdCount(0));
+        const num_layers: usize = cfg.layers.len;
+        const n_slot_states: usize = cfg.slot_layer_states.len;
+        std.debug.assert(n_slot_states == @as(usize, cfg.max_active_seqs) * num_layers);
+
+        const pkt_buf = try device.allocMem(0, 4096, .host_pinned);
+        errdefer device.freeMem(pkt_buf);
+        const pkt_ptr = pkt_buf.host_ptr orelse return error.InvalidGpu;
+        std.debug.assert((@intFromPtr(pkt_ptr) & 63) == 0);
+        @memset(pkt_ptr[0..@sizeOf(abi.Hix2Qwen4StepPacket)], 0);
+
+        const worker_sig = try device.allocSignal(0);
+        errdefer device.freeSignal(0, worker_sig);
+
+        const layers_bytes = std.mem.alignForward(usize, @max(num_layers * @sizeOf(abi.Hix2Qwen4MegaLayerDesc), 64), 256);
+        const slot_states_bytes = std.mem.alignForward(usize, @max(n_slot_states * @sizeOf(abi.Hix2Qwen4MegaSlotLayerState), 64), 256);
+        const ple_sigs_bytes = std.mem.alignForward(usize, @max(cfg.ple_ready_sig_vas.len * @sizeOf(u64), 64), 256);
+        const argmax_val_bytes = std.mem.alignForward(usize, @as(usize, mega_ctas) * @sizeOf(f32), 256);
+        const argmax_idx_bytes = std.mem.alignForward(usize, @as(usize, mega_ctas) * @sizeOf(u32), 256);
+        const state_bytes = std.mem.alignForward(usize, @sizeOf(abi.Hix2Qwen4MegaState), 256);
+        const total_arena_bytes = layers_bytes + slot_states_bytes + ple_sigs_bytes + argmax_val_bytes + argmax_idx_bytes + state_bytes + 4096;
+
+        var mega_arena = try arena_mod.VramArena.init(device, 0, total_arena_bytes, mem_kind);
+        errdefer mega_arena.deinit(device);
+
+        const layers_host = try allocator.alloc(abi.Hix2Qwen4MegaLayerDesc, num_layers);
+        defer allocator.free(layers_host);
+        buildLayerDescs(cfg.layers, layers_host);
+        const layers_slice = try mega_arena.allocUpload(device, std.mem.sliceAsBytes(layers_host), 256);
+
+        const slot_states_host = try allocator.alloc(abi.Hix2Qwen4MegaSlotLayerState, n_slot_states);
+        defer allocator.free(slot_states_host);
+        for (cfg.slot_layer_states, 0..) |sl_in, i| {
+            slot_states_host[i] = .{
+                .ple_conv_state_va = sl_in.ple_conv_state_va,
+                .gdn_conv_state_va = sl_in.gdn_conv_state_va,
+                .gdn_rec_state_va = sl_in.gdn_rec_state_va,
+                .qsa_block_table_va = sl_in.qsa_block_table_va,
+                .qsa_idx_k_ring_va = sl_in.qsa_idx_k_ring_va,
+                .qsa_idx_k_comp_va = sl_in.qsa_idx_k_comp_va,
+            };
+        }
+        const slot_states_slice = try mega_arena.allocUpload(device, std.mem.sliceAsBytes(slot_states_host), 256);
+
+        const ple_sigs_slice = if (cfg.ple_ready_sig_vas.len > 0)
+            try mega_arena.allocUpload(device, std.mem.sliceAsBytes(cfg.ple_ready_sig_vas), 256)
+        else blk: {
+            const s = try mega_arena.alloc(64, 256);
+            try mega_arena.zeroSlice(allocator, device, s);
+            break :blk s;
+        };
+
+        const barrier_ctr_slice = try mega_arena.alloc(64, 256);
+        const barrier_gen_slice = try mega_arena.alloc(64, 256);
+        try mega_arena.zeroSlice(allocator, device, barrier_ctr_slice);
+        try mega_arena.zeroSlice(allocator, device, barrier_gen_slice);
+
+        const argmax_val_slice = try mega_arena.alloc(@as(usize, mega_ctas) * @sizeOf(f32), 256);
+        const argmax_idx_slice = try mega_arena.alloc(@as(usize, mega_ctas) * @sizeOf(u32), 256);
+
+        const state_struct = buildMegaState(
+            cfg,
+            pkt_buf.va,
+            layers_slice.va,
+            slot_states_slice.va,
+            barrier_ctr_slice.va,
+            barrier_gen_slice.va,
+            ple_sigs_slice.va,
+            argmax_val_slice.va,
+            argmax_idx_slice.va,
+            mega_ctas,
+        );
+        const state_slice = try mega_arena.allocUpload(device, std.mem.asBytes(&state_struct), 256);
+
+        return .{
+            .allocator = allocator,
+            .device = device,
+            .q = q,
+            .worker_sig = worker_sig,
+            .mega_k = mega_k,
+            .mega_ctas = mega_ctas,
+            .pkt_buf = pkt_buf,
+            .mega_arena = mega_arena,
+            .barrier_ctr_slice = barrier_ctr_slice,
+            .barrier_gen_slice = barrier_gen_slice,
+            .state_slice = state_slice,
+        };
+    }
+
+    pub fn startWorker(self: *Qwen4MegaWorker) !void {
+        if (self.worker_active) return;
+        @memset(self.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2Qwen4StepPacket)], 0);
+        try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice);
+        try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice);
+        self.next_seq = 1;
+        const launch_args = abi.Hix2Qwen4MegaLaunchArgs{ .state_va = self.state_slice.va };
+        try self.device.submitKernel(
+            self.q,
+            self.mega_k,
+            .{ self.mega_ctas, 1, 1 },
+            .{ 256, 1, 1 },
+            0,
+            std.mem.asBytes(&launch_args),
+            &self.worker_sig,
+        );
+        self.worker_active = true;
+    }
+
+    pub fn submitStep(
+        self: *Qwen4MegaWorker,
+        token_id: u32,
+        pos: u32,
+        ple_buf_idx: u32,
+        slot_idx: u32,
+        use_sparse: bool,
+        softcap: f32,
+    ) !u64 {
+        if (!self.worker_active) return error.WorkerNotStarted;
+        const pkt: *volatile abi.Hix2Qwen4StepPacket = @ptrCast(@alignCast(self.pkt_buf.host_ptr.?));
+        pkt.token_id = token_id;
+        pkt.pos = pos;
+        pkt.ple_buf_idx = ple_buf_idx;
+        pkt.slot_idx = slot_idx;
+        pkt.use_sparse = if (use_sparse) 1 else 0;
+        pkt.softcap = softcap;
+        @atomicStore(u32, @as(*u32, @ptrCast(@volatileCast(&pkt.cmd))), abi.HIX2_QWEN4_STEP_CMD_RUN, .release);
+
+        const seq = self.next_seq;
+        self.next_seq += 1;
+        @atomicStore(u64, @as(*u64, @ptrCast(@volatileCast(&pkt.seq))), seq, .release);
+        return seq;
+    }
+
+    pub fn waitStep(self: *Qwen4MegaWorker, seq: u64) !StepOut {
+        const pkt: *const volatile abi.Hix2Qwen4StepPacket = @ptrCast(@alignCast(self.pkt_buf.host_ptr.?));
+        const t0 = nowNs();
+        var spin_i: u32 = 0;
+        while (true) {
+            const cur = @atomicLoad(u64, @as(*const u64, @ptrCast(@volatileCast(&pkt.complete_seq))), .acquire);
+            if (cur >= seq) break;
+            if ((spin_i & 255) == 0 and (nowNs() - t0) > 10_000_000_000) return error.Timeout;
+            spin_i +%= 1;
+            std.atomic.spinLoopHint();
+        }
+        asm volatile ("lfence" ::: .{ .memory = true });
+        if (pkt.status != abi.HIX2_QWEN4_STEP_STATUS_OK) return error.KernelFailed;
+        self.steps_executed += 1;
+        return .{
+            .token_id = pkt.out_token_id,
+            .status = pkt.status,
+            .cycles = pkt.step_cycles,
+        };
+    }
+
+    pub fn stopWorker(self: *Qwen4MegaWorker) void {
+        if (!self.worker_active) return;
+        const pkt: *volatile abi.Hix2Qwen4StepPacket = @ptrCast(@alignCast(self.pkt_buf.host_ptr.?));
+        @atomicStore(u32, @as(*u32, @ptrCast(@volatileCast(&pkt.cmd))), abi.HIX2_QWEN4_STEP_CMD_SHUTDOWN, .release);
+        const seq = self.next_seq;
+        self.next_seq += 1;
+        @atomicStore(u64, @as(*u64, @ptrCast(@volatileCast(&pkt.seq))), seq, .release);
+        self.device.waitSignal(self.q, &self.worker_sig, 5_000_000_000) catch {};
+        self.worker_active = false;
+    }
+
+    pub fn deinit(self: *Qwen4MegaWorker, gpu_idle: bool) void {
+        self.stopWorker();
+        if (gpu_idle) {
+            self.device.freeMem(self.pkt_buf);
+            self.mega_arena.deinit(self.device);
+            self.device.freeSignal(0, self.worker_sig);
+        }
+    }
+};
+
+test "qwen4 megakernel ABI sizes and cacheline packet alignment" {
+    try std.testing.expectEqual(@as(usize, 344), @sizeOf(abi.Hix2Qwen4MegaLayerDesc));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.Hix2Qwen4MegaSlotLayerState));
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(abi.Hix2Qwen4StepPacket));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(abi.Hix2Qwen4StepPacket, "complete_seq"));
+    try std.testing.expectEqual(@as(usize, 672), @sizeOf(abi.Hix2Qwen4MegaState));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(abi.Hix2Qwen4MegaLaunchArgs));
+
+    var pkt_mem: [128]u8 align(64) = std.mem.zeroes([128]u8);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(&pkt_mem) & 63);
+    const pkt: *abi.Hix2Qwen4StepPacket = @ptrCast(&pkt_mem);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(&pkt.seq) & 63);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(&pkt.complete_seq) & 63);
+}
+
+test "qwen4 megakernel resolveMegaCtasFrom handles auto-detect and clamping" {
+    try std.testing.expectEqual(@as(u32, 72), resolveMegaCtasFrom(144, null));
+    try std.testing.expectEqual(@as(u32, 96), resolveMegaCtasFrom(192, null));
+    try std.testing.expectEqual(@as(u32, 16), resolveMegaCtasFrom(144, "16"));
+    try std.testing.expectEqual(@as(u32, 72), resolveMegaCtasFrom(144, "256"));
+    try std.testing.expectEqual(DEFAULT_MEGA_CTAS, resolveMegaCtasFrom(0, null));
+}
+
+test "qwen4 megakernel buildLayerDescs and buildMegaState populate GDN/QSA/PLE fields" {
+    const qwen4_cfg = @import("config.zig");
+    const mc = qwen4_cfg.defaultModelConfig();
+    const layers_in = [_]LayerBuildInput{
+        .{
+            .ple = .{
+                .ple_idx = 0,
+                .key_proj_va = 0x1000,
+                .value_proj_va = 0x2000,
+                .norm_key_va = 0x3000,
+                .norm_query_va = 0x4000,
+                .norm_conv_va = 0x5000,
+                .conv1d_va = 0x6000,
+            },
+            .sub_idx = 0,
+            .attn_hc = .{ .norm_va = 0x100, .down_va = 0x110, .up_va = 0x120, .inj_va = 0x130 },
+            .mlp_hc = .{ .norm_va = 0x200, .down_va = 0x210, .up_va = 0x220, .inj_va = 0x230 },
+            .attn = .{ .gdn = .{
+                .qkv_descs_va = 0xA000,
+                .z_descs_va = 0xA100,
+                .out_descs_va = 0xA200,
+                .in_proj_a_va = 0xA300,
+                .in_proj_b_va = 0xA400,
+                .conv1d_va = 0xA500,
+                .a_log_va = 0xA600,
+                .dt_bias_va = 0xA700,
+                .norm_va = 0xA800,
+            } },
+            .moe = .{
+                .gate_va = 0xB000,
+                .w13_descs_va = 0xB100,
+                .w2_descs_va = 0xB200,
+                .w13_needs_pair_quant = true,
+                .sh_gate_w_va = 0xB300,
+                .sh_gate_descs_va = 0xB400,
+                .sh_up_descs_va = 0xB500,
+                .sh_down_descs_va = 0xB600,
+            },
+        },
+        .{
+            .ple = null,
+            .sub_idx = 0,
+            .attn_hc = .{ .norm_va = 0x300, .down_va = 0x310, .up_va = 0x320, .inj_va = 0x330 },
+            .mlp_hc = .{ .norm_va = 0x400, .down_va = 0x410, .up_va = 0x420, .inj_va = 0x430 },
+            .attn = .{ .qsa = .{
+                .q_descs_va = 0xC000,
+                .k_descs_va = 0xC100,
+                .v_descs_va = 0xC200,
+                .o_descs_va = 0xC300,
+                .q_norm_va = 0xC400,
+                .k_norm_va = 0xC500,
+                .idx_qk_va = 0xC600,
+                .idx_q_ln_va = 0xC700,
+                .idx_k_ln_va = 0xC800,
+                .kv_pool_va = 0xC900,
+            } },
+            .moe = .{
+                .gate_va = 0xD000,
+                .w13_descs_va = 0xD100,
+                .w2_descs_va = 0xD200,
+                .w13_needs_pair_quant = false,
+                .sh_gate_w_va = 0xD300,
+                .sh_gate_descs_va = 0xD400,
+                .sh_up_descs_va = 0xD500,
+                .sh_down_descs_va = 0xD600,
+            },
+        },
+    };
+    var descs: [2]abi.Hix2Qwen4MegaLayerDesc = undefined;
+    buildLayerDescs(&layers_in, &descs);
+    try std.testing.expectEqual(@as(u32, 1), descs[0].has_ple);
+    try std.testing.expectEqual(@as(u32, abi.HIX2_QWEN4_ATTN_GDN), descs[0].attn_type);
+    try std.testing.expectEqual(@as(u32, 1), descs[0].w13_needs_pair_quant);
+    try std.testing.expectEqual(@as(u64, 0xA000), descs[0].gdn_qkv_descs_va);
+    try std.testing.expectEqual(@as(u32, 0), descs[1].has_ple);
+    try std.testing.expectEqual(@as(u32, abi.HIX2_QWEN4_ATTN_QSA), descs[1].attn_type);
+    try std.testing.expectEqual(@as(u64, 0xC900), descs[1].qsa_kv_pool_va);
+
+    const scratch_in = std.mem.zeroes(ScratchBuildInput);
+    const st = buildMegaState(.{
+        .mc = &mc,
+        .max_seq_len = 8192,
+        .max_active_seqs = 2,
+        .num_ple_layers = 1,
+        .ple_e_stride_bytes = 4096,
+        .use_async_ple = true,
+        .ple_stage_buf_vas = .{ 0xE000, 0xF000 },
+        .ple_ready_sig_vas = &.{0x7777},
+        .embed_row_i8_va = 0x1111,
+        .embed_row_scale_va = 0x2222,
+        .final_hc_norm_va = 0x3333,
+        .final_hc_down_va = 0x4444,
+        .final_hc_up_va = 0x5555,
+        .lm_head_descs_va = 0x6666,
+        .layers = &layers_in,
+        .slot_layer_states = &.{},
+        .scratch = scratch_in,
+    }, 0x9000, 0x9100, 0x9200, 0x9300, 0x9400, 0x9500, 0x9600, 0x9700, 72);
+    try std.testing.expectEqual(@as(u64, 0x9000), st.step_pkt_va);
+    try std.testing.expectEqual(@as(u32, 72), st.mega_ctas);
+    try std.testing.expectEqual(@as(u32, 1), st.use_async_ple);
+    try std.testing.expectEqual(@as(u32, 64), st.rotary_dim);
+    try std.testing.expectEqual(@as(u32, 512), st.max_sel_blocks);
+}

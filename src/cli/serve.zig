@@ -233,6 +233,7 @@ pub const Qwen4ServeOpts = struct {
     moe_offload_disk_path: ?[]const u8 = null,
     moe_lookahead: bool = true,
     enable_graphs: bool = true,
+    enable_megakernel: bool = true,
     max_conns: usize,
     max_header_kb: usize,
     max_body_mb: usize,
@@ -300,6 +301,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .moe_offload_disk_path = opts.moe_offload_disk_path,
         .moe_lookahead = opts.moe_lookahead,
         .enable_graphs = opts.enable_graphs,
+        .enable_megakernel = opts.enable_megakernel,
     });
     defer q4_eng.deinit();
 
@@ -323,8 +325,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         const integ = ebpf_monitor.checkHostIntegrity(null, false);
         const vm_t = ebpf_monitor.snapshotTelemetry(opts.io, opts.allocator);
         try out.print(
-            "[hix2-serve] arch=qwen4_moe model={s} layers={d} max_seq_len={d} chunk={d} max_seqs={d} kv={s} ple_storage={s} moe_offload_vram_mb={d} moe_lookahead={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
-            .{ opts.served_model_name, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, @tagName(opts.kv_cache_mode), @tagName(q4_eng.w.ple_storage), opts.moe_offload_vram_mb, opts.moe_lookahead, integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
+            "[hix2-serve] arch=qwen4_moe model={s} layers={d} max_seq_len={d} chunk={d} max_seqs={d} kv={s} ple_storage={s} moe_offload_vram_mb={d} moe_lookahead={} megakernel={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
+            .{ opts.served_model_name, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, @tagName(opts.kv_cache_mode), @tagName(q4_eng.w.ple_storage), opts.moe_offload_vram_mb, opts.moe_lookahead, q4_eng.mega_worker != null, integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
         );
         try serveHttpLoop(opts.allocator, opts.serve_host, opts.serve_port, q4_eng.backend(), tok_ptr, srv_cfg, out);
     }
