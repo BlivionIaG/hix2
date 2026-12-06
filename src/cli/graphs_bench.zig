@@ -619,7 +619,7 @@ pub fn runBench16k1kSuite(
             .enable_graphs = true,
             .max_active_seqs = 4,
             .prefill_chunk = 512,
-            .blocks_per_visit = 1600,
+            .blocks_per_visit = 2560,
             .max_seq_len = 18432,
         }, p3_k, bk, vk);
         defer eng.deinit();
@@ -780,7 +780,7 @@ pub fn runBench16k1kSuite(
             .max_active_seqs = 4,
             .served_model_name = "qwen4-bench-16k",
             .ple_storage = .ram,
-            .kv_blocks_per_layer = 1600,
+            .kv_blocks_per_layer = 2560,
         });
         defer eng.deinit();
 
@@ -840,11 +840,16 @@ pub fn runBench16k1kSuite(
         }
         const qwarm_ttft_ms = @as(f64, @floatFromInt(tqw_first - tqw_0)) / 1.0e6;
         const qsaved = eng.total_prefill_tokens_saved - qsaved_0;
-        if (qsaved < prefix_len) return error.VerificationFailed;
+        if (qsaved < prefix_len) {
+            try out.print("[FAIL] bench16k1k Qwen4 warm radix: qsaved={d} expected>={d}\n", .{ qsaved, prefix_len });
+            try out.flush();
+            return error.VerificationFailed;
+        }
         try out.print(
             "[BENCH 16K+1K] Qwen4 TTFT (sparse QSA @ 16K): cold={d:.2} ms warm_radix={d:.2} ms ({d:.2}x speedup, saved={d} tok)\n",
             .{ qcold_ttft_ms, qwarm_ttft_ms, qcold_ttft_ms / qwarm_ttft_ms, qsaved },
         );
+        try out.flush();
 
         // B=4 at 16K context (shared 15,872 + 4x 128 suffix, 32 decode steps): Eager vs Graph
         const q_b_len: usize = prefix_len + 128;
@@ -909,12 +914,17 @@ pub fn runBench16k1kSuite(
         }
         for (0..4) |bi| {
             if (!std.mem.eql(u32, qe_toks[bi].items, qg_toks[bi].items)) {
-                try out.print("[FAIL] bench16k1k Qwen4 B=4 graph parity bi={d}\n", .{bi});
+                try out.print("[FAIL] bench16k1k Qwen4 B=4 graph parity bi={d} eager={any} graph={any}\n", .{ bi, qe_toks[bi].items, qg_toks[bi].items });
+                try out.flush();
                 return error.VerificationFailed;
             }
         }
         const n_qt: f64 = @floatFromInt((q_dec_steps - 2) * 4);
-        if (eng.graph_hits == 0) return error.VerificationFailed;
+        if (eng.graph_hits == 0) {
+            try out.print("[FAIL] bench16k1k Qwen4 graph_hits=0\n", .{});
+            try out.flush();
+            return error.VerificationFailed;
+        }
         try out.print(
             "[BENCH 16K+1K] Qwen4 B=4@16K: eager={d:.2} ms ({d:.1} tok/s) graph={d:.2} ms ({d:.1} tok/s) speedup={d:.2}x graph_hits={d} parity=exact\n",
             .{ qe_ms, n_qt * 1000.0 / qe_ms, qg_ms, n_qt * 1000.0 / qg_ms, qe_ms / qg_ms, eng.graph_hits },

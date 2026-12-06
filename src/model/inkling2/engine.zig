@@ -931,6 +931,7 @@ pub const ContinuousBatchEngine = struct {
     }
 
     pub fn clearRadixCache(self: *ContinuousBatchEngine) void {
+        self.stopAllPersistentWorkers();
         const st0: ?*KvOffloadMod.KvOffloadStore = if (self.kv_offload) |*kvo| &kvo.store else null;
         _ = self.radix.clearAllWithOffload(self.m.pager.kvPager(), st0);
         if (self.tp) |*tp| {
@@ -1503,7 +1504,8 @@ pub const ContinuousBatchEngine = struct {
         }
     }
 
-    fn zeroSeqConvStates(self: *const ContinuousBatchEngine, seq_idx: usize) !void {
+    fn zeroSeqConvStates(self: *ContinuousBatchEngine, seq_idx: usize) !void {
+        self.stopAllPersistentWorkers();
         try self.zeroSeqConvStatesForModel(&self.m, seq_idx);
         if (self.tp) |*tp| {
             const w: usize = @intCast(tp.world);

@@ -360,6 +360,9 @@ pub fn runSchedulerBenchSuite(
         for (0..4) |ri| {
             ids_s3[ri] = try eng3.enqueue(prompts_s3[ri], &.{}, .{ .max_tokens = 8, .temperature = 0.0 }, null);
         }
+        var prev_in_slot = [4]bool{ false, false, false, false };
+        var preempt_ks: [4][8]usize = @splat(@splat(0));
+        var preempt_n = [4]usize{ 0, 0, 0, 0 };
         while (try eng3.step()) {
             const ds = try eng3.takeDeltas(allocator);
             defer allocator.free(ds);
@@ -367,6 +370,22 @@ pub fn runSchedulerBenchSuite(
                 for (0..4) |ri| {
                     if (d.req_id == ids_s3[ri]) try gots_s3[ri].append(allocator, d.token_id);
                 }
+            }
+            for (0..4) |ri| {
+                var now_in_slot = false;
+                for (eng3.slots) |sl| {
+                    if (sl.in_use and sl.req_id == ids_s3[ri]) {
+                        now_in_slot = true;
+                        break;
+                    }
+                }
+                if (prev_in_slot[ri] and !now_in_slot and gots_s3[ri].items.len < 8) {
+                    if (preempt_n[ri] < preempt_ks[ri].len) {
+                        preempt_ks[ri][preempt_n[ri]] = gots_s3[ri].items.len;
+                        preempt_n[ri] += 1;
+                    }
+                }
+                prev_in_slot[ri] = now_in_slot;
             }
         }
         eng3.clearRadixCache();
@@ -382,32 +401,40 @@ pub fn runSchedulerBenchSuite(
             }
             if (!std.mem.eql(u32, gots_s3[ri].items, colds_s3[ri].items)) {
                 // Mid-decode preemption moves k generated tokens from decode into requeued prefill;
-                // verify pre-preemption tokens match cold[0..k] and post-preemption match a cold requeue oracle bit-for-bit.
-                var k: usize = 0;
-                while (k < gots_s3[ri].items.len and gots_s3[ri].items[k] == colds_s3[ri].items[k]) : (k += 1) {}
-                if (k == 0) {
-                    try out.print("FAIL Gate S3 parity req {d}: k=0 cold={any} got={any}\n", .{ ri, colds_s3[ri].items, gots_s3[ri].items });
+                // verify pre-preemption tokens match cold[0..k0] and each post-preemption segment matches a cold requeue oracle bit-for-bit.
+                if (preempt_n[ri] == 0) {
+                    try out.print("FAIL Gate S3 unpreempted mismatch req {d}: cold={any} got={any}\n", .{ ri, colds_s3[ri].items, gots_s3[ri].items });
                     return error.VerificationFailed;
                 }
-                eng3.clearRadixCache();
-                const req_p = try allocator.alloc(u32, prompts_s3[ri].len + k);
-                defer allocator.free(req_p);
-                @memcpy(req_p[0..prompts_s3[ri].len], prompts_s3[ri]);
-                @memcpy(req_p[prompts_s3[ri].len..], gots_s3[ri].items[0..k]);
-                var req_oracle = std.ArrayList(u32).empty;
-                defer req_oracle.deinit(allocator);
-                const oid = try eng3.enqueue(req_p, &.{}, .{ .max_tokens = @intCast(colds_s3[ri].items.len - k), .temperature = 0.0 }, null);
-                while (try eng3.step()) {
-                    const ds = try eng3.takeDeltas(allocator);
-                    defer allocator.free(ds);
-                    for (ds) |d| {
-                        if (d.req_id == oid) try req_oracle.append(allocator, d.token_id);
+                const k0 = preempt_ks[ri][0];
+                if (!std.mem.eql(u32, gots_s3[ri].items[0..k0], colds_s3[ri].items[0..k0])) {
+                    try out.print("FAIL Gate S3 pre-preempt parity req {d} (k0={d}): cold={any} got={any}\n", .{ ri, k0, colds_s3[ri].items, gots_s3[ri].items });
+                    return error.VerificationFailed;
+                }
+                for (0..preempt_n[ri]) |j| {
+                    const seg_start = preempt_ks[ri][j];
+                    const seg_end = if (j + 1 < preempt_n[ri]) preempt_ks[ri][j + 1] else gots_s3[ri].items.len;
+                    if (seg_end <= seg_start) continue;
+                    eng3.clearRadixCache();
+                    const req_p = try allocator.alloc(u32, prompts_s3[ri].len + seg_start);
+                    defer allocator.free(req_p);
+                    @memcpy(req_p[0..prompts_s3[ri].len], prompts_s3[ri]);
+                    @memcpy(req_p[prompts_s3[ri].len..], gots_s3[ri].items[0..seg_start]);
+                    var req_oracle = std.ArrayList(u32).empty;
+                    defer req_oracle.deinit(allocator);
+                    const oid = try eng3.enqueue(req_p, &.{}, .{ .max_tokens = @intCast(seg_end - seg_start), .temperature = 0.0 }, null);
+                    while (try eng3.step()) {
+                        const ds = try eng3.takeDeltas(allocator);
+                        defer allocator.free(ds);
+                        for (ds) |d| {
+                            if (d.req_id == oid) try req_oracle.append(allocator, d.token_id);
+                        }
                     }
-                }
-                eng3.clearRadixCache();
-                if (!std.mem.eql(u32, gots_s3[ri].items[k..], req_oracle.items)) {
-                    try out.print("FAIL Gate S3 requeue parity req {d} (k={d}): oracle={any} got={any}\n", .{ ri, k, req_oracle.items, gots_s3[ri].items[k..] });
-                    return error.VerificationFailed;
+                    eng3.clearRadixCache();
+                    if (!std.mem.eql(u32, gots_s3[ri].items[seg_start..seg_end], req_oracle.items)) {
+                        try out.print("FAIL Gate S3 requeue parity req {d} (k={d}..{d}): oracle={any} got={any}\n", .{ ri, seg_start, seg_end, req_oracle.items, gots_s3[ri].items[seg_start..seg_end] });
+                        return error.VerificationFailed;
+                    }
                 }
             }
         }
