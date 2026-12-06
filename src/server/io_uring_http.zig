@@ -1535,7 +1535,7 @@ fn clientTestThreadFn(ctx: *ClientTestCtx) void {
             return;
         };
         alloc.free(rh);
-        const rm2 = tcpExchange(alloc, ctx.port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "hix2_active_requests") catch {
+        const rm2 = tcpExchange(alloc, ctx.port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "hix2_requests_active") catch {
             ctx.err_flag.store(21, .release);
             return;
         };
