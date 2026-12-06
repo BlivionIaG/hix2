@@ -413,6 +413,8 @@ fn discoverRdnaGpus(out: *[16]TopoGpu) usize {
     return count;
 }
 
+const SIG_POOL_CAP: usize = 1024;
+
 const DeviceCtx = struct {
     dev_idx: u32,
     topo: TopoGpu,
@@ -422,6 +424,8 @@ const DeviceCtx = struct {
     trap_buf: ?hal.GpuBuf = null,
     sig_pool_buf: hal.GpuBuf,
     sig_next: usize = 0,
+    sig_free_stack: [SIG_POOL_CAP]u16 = @splat(0),
+    sig_free_len: usize = 0,
     small_bar: bool = false,
     blit_poisoned: bool = false,
     blit_queue: ?hal.QueueHandle = null,
@@ -484,6 +488,8 @@ pub const KfdAql = struct {
         .submitKernel = submitKernel,
         .submitBarrier = submitBarrier,
         .waitSignal = waitSignal,
+        .pollSignal = pollSignal,
+        .submitCopyAsync = submitCopyAsync,
         .copyH2D = copyH2D,
         .copyD2H = copyD2H,
         .allocSignal = allocSignal,
@@ -651,7 +657,7 @@ pub const KfdAql = struct {
                 _ = linux.munmap(@ptrFromInt(hdp_va), 4096);
             }
 
-            self.devs[i].sig_pool_buf = try self.allocMemInternal(@intCast(i), 4096, .host_pinned);
+            self.devs[i].sig_pool_buf = try self.allocMemInternal(@intCast(i), SIG_POOL_CAP * 64, .host_pinned);
 
             var sb_args = KfdSetScratchBackingVaArgs{
                 .va_addr = ap.scratch_base,
@@ -1534,13 +1540,50 @@ pub const KfdAql = struct {
         return self.blitTransfer(buf, offset, null, dst);
     }
 
+    fn pollSignal(_: *anyopaque, sig: *const hal.Signal) bool {
+        const val_ptr: *const i64 = @ptrCast(@volatileCast(sig.host_ptr orelse return true));
+        return @atomicLoad(i64, val_ptr, .acquire) == 0;
+    }
+
+    fn submitCopyAsync(
+        ctx: *anyopaque,
+        q_handle: hal.QueueHandle,
+        dst_va: u64,
+        src_va: u64,
+        nbytes: usize,
+        signal: ?*hal.Signal,
+    ) hal.Error!void {
+        const self = fromCtx(ctx);
+        if (q_handle.dev_idx >= self.num_devs) return error.InvalidGpu;
+        if (nbytes == 0) {
+            if (signal != null) try submitBarrier(ctx, q_handle, &.{}, signal);
+            return;
+        }
+        try self.ensureBlitReady(q_handle.dev_idx);
+        const k = self.devs[q_handle.dev_idx].blit_kernel orelse return error.KernelNotFound;
+        const args = BlitCopyArgs{
+            .dst_va = dst_va,
+            .src_va = src_va,
+            .nbytes = @intCast(nbytes),
+        };
+        const n_work: usize = if (((dst_va | src_va) & 15) == 0) (nbytes + 15) / 16 else nbytes;
+        const blocks: u32 = @intCast(@min(@max((n_work + 255) / 256, 1), 32));
+        try submitKernel(ctx, q_handle, k, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), signal);
+    }
+
     fn allocSignal(ctx: *anyopaque, dev: u32) hal.Error!hal.Signal {
         const self = fromCtx(ctx);
         if (dev >= self.num_devs) return error.InvalidGpu;
         const d = &self.devs[dev];
-        if (d.sig_next >= 64) return error.OutOfMemory;
-        const idx = d.sig_next;
-        d.sig_next += 1;
+        const idx: usize = if (d.sig_free_len > 0) blk: {
+            d.sig_free_len -= 1;
+            break :blk d.sig_free_stack[d.sig_free_len];
+        } else blk: {
+            if (d.sig_next >= SIG_POOL_CAP) return error.OutOfMemory;
+            const i = d.sig_next;
+            d.sig_next += 1;
+            break :blk i;
+        };
         const off = idx * 64;
         const sig: *AmdSignal = @ptrCast(@alignCast(d.sig_pool_buf.host_ptr.? + off));
         sig.* = .{
@@ -1560,5 +1603,16 @@ pub const KfdAql = struct {
         };
     }
 
-    fn freeSignal(_: *anyopaque, _: u32, _: hal.Signal) void {}
+    fn freeSignal(ctx: *anyopaque, dev: u32, sig: hal.Signal) void {
+        const self = fromCtx(ctx);
+        if (dev >= self.num_devs) return;
+        const d = &self.devs[dev];
+        if (sig.handle_va < d.sig_pool_buf.va) return;
+        const off = sig.handle_va - d.sig_pool_buf.va;
+        if (off >= SIG_POOL_CAP * 64 or (off & 63) != 0) return;
+        if (d.sig_free_len < SIG_POOL_CAP) {
+            d.sig_free_stack[d.sig_free_len] = @intCast(off / 64);
+            d.sig_free_len += 1;
+        }
+    }
 };

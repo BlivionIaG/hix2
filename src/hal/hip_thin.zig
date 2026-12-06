@@ -42,6 +42,9 @@ const FnHipEventCreate = *const fn (event: *HipEvent) callconv(.c) hipError_t;
 const FnHipEventDestroy = *const fn (event: HipEvent) callconv(.c) hipError_t;
 const FnHipEventRecord = *const fn (event: HipEvent, stream: HipStream) callconv(.c) hipError_t;
 const FnHipEventSynchronize = *const fn (event: HipEvent) callconv(.c) hipError_t;
+const FnHipMemcpyAsync = *const fn (dst: ?*anyopaque, src: ?*const anyopaque, sizeBytes: usize, kind: c_int, stream: HipStream) callconv(.c) hipError_t;
+const FnHipEventQuery = *const fn (event: HipEvent) callconv(.c) hipError_t;
+const FnHipStreamWaitEvent = *const fn (stream: HipStream, event: HipEvent, flags: c_uint) callconv(.c) hipError_t;
 const FnHipDeviceEnablePeerAccess = *const fn (peerDevice: c_int, flags: c_uint) callconv(.c) hipError_t;
 const FnHipDeviceGetAttribute = *const fn (pi: *c_int, attr: c_int, deviceId: c_int) callconv(.c) hipError_t;
 const hipDeviceAttributeMaxThreadsPerMultiProcessor: c_int = 57;
@@ -57,6 +60,7 @@ pub fn simdsFromHipAttrs(mp_count: c_int, max_threads_per_mp: c_int) u32 {
 
 const hipMemcpyHostToDevice: c_int = 1;
 const hipMemcpyDeviceToHost: c_int = 2;
+const hipMemcpyDefault: c_int = 4;
 
 const HIP_LAUNCH_PARAM_BUFFER_POINTER: ?*anyopaque = @ptrFromInt(1);
 const HIP_LAUNCH_PARAM_BUFFER_SIZE: ?*anyopaque = @ptrFromInt(2);
@@ -84,6 +88,9 @@ const HipApi = struct {
     hipEventDestroy: FnHipEventDestroy,
     hipEventRecord: FnHipEventRecord,
     hipEventSynchronize: FnHipEventSynchronize,
+    hipMemcpyAsync: ?FnHipMemcpyAsync,
+    hipEventQuery: ?FnHipEventQuery,
+    hipStreamWaitEvent: ?FnHipStreamWaitEvent,
     hipDeviceEnablePeerAccess: FnHipDeviceEnablePeerAccess,
     hipDeviceGetAttribute: ?FnHipDeviceGetAttribute,
 };
@@ -132,6 +139,9 @@ pub const HipThin = struct {
             .hipEventDestroy = try loadSym(FnHipEventDestroy, &lib, "hipEventDestroy"),
             .hipEventRecord = try loadSym(FnHipEventRecord, &lib, "hipEventRecord"),
             .hipEventSynchronize = try loadSym(FnHipEventSynchronize, &lib, "hipEventSynchronize"),
+            .hipMemcpyAsync = lib.lookup(FnHipMemcpyAsync, "hipMemcpyAsync"),
+            .hipEventQuery = lib.lookup(FnHipEventQuery, "hipEventQuery"),
+            .hipStreamWaitEvent = lib.lookup(FnHipStreamWaitEvent, "hipStreamWaitEvent"),
             .hipDeviceEnablePeerAccess = try loadSym(FnHipDeviceEnablePeerAccess, &lib, "hipDeviceEnablePeerAccess"),
             .hipDeviceGetAttribute = lib.lookup(FnHipDeviceGetAttribute, "hipDeviceGetAttribute"),
         };
@@ -162,6 +172,8 @@ pub const HipThin = struct {
         .submitKernel = submitKernel,
         .submitBarrier = submitBarrier,
         .waitSignal = waitSignal,
+        .pollSignal = pollSignal,
+        .submitCopyAsync = submitCopyAsync,
         .copyH2D = copyH2D,
         .copyD2H = copyD2H,
         .allocSignal = allocSignal,
@@ -378,16 +390,29 @@ pub const HipThin = struct {
         }
     }
 
-    fn submitBarrier(ctx: *anyopaque, q: hal.QueueHandle, _: []const hal.Signal, signal: ?*hal.Signal) hal.Error!void {
-        // HIP stream execution is FIFO within the stream, but we must record the
-        // completion event when a signal is requested so waitSignal actually waits
-        // for prior kernels submitted with signal == null.
+    fn submitBarrier(ctx: *anyopaque, q: hal.QueueHandle, deps: []const hal.Signal, signal: ?*hal.Signal) hal.Error!void {
         const self = fromCtx(ctx);
         if (q.idx >= self.streams.items.len) return error.HipError;
+        const st = self.streams.items[q.idx];
+        if (deps.len > 0) {
+            if (self.api.hipStreamWaitEvent) |wait_ev| {
+                for (deps) |dep| {
+                    if (dep.hip_event) |ev| {
+                        if (wait_ev(st, ev, 0) != hipSuccess) return error.HipError;
+                    }
+                }
+            } else {
+                for (deps) |dep| {
+                    if (dep.hip_event) |ev| {
+                        if (self.api.hipEventSynchronize(ev) != hipSuccess) return error.HipError;
+                    }
+                }
+            }
+        }
         if (signal) |sig| {
             if (sig.hip_event) |ev| {
                 if (self.api.hipSetDevice(self.devs[q.dev_idx]) != hipSuccess) return error.HipError;
-                if (self.api.hipEventRecord(ev, self.streams.items[q.idx]) != hipSuccess) return error.HipError;
+                if (self.api.hipEventRecord(ev, st) != hipSuccess) return error.HipError;
             }
         }
     }
@@ -399,6 +424,42 @@ pub const HipThin = struct {
             if (self.api.hipEventSynchronize(ev) != hipSuccess) return error.HipError;
         } else {
             if (self.api.hipStreamSynchronize(self.streams.items[q.idx]) != hipSuccess) return error.HipError;
+        }
+    }
+
+    fn pollSignal(ctx: *anyopaque, sig: *const hal.Signal) bool {
+        const self = fromCtx(ctx);
+        if (sig.hip_event) |ev| {
+            if (self.api.hipEventQuery) |eq| return eq(ev) == hipSuccess;
+        }
+        return true;
+    }
+
+    fn submitCopyAsync(
+        ctx: *anyopaque,
+        q: hal.QueueHandle,
+        dst_va: u64,
+        src_va: u64,
+        nbytes: usize,
+        signal: ?*hal.Signal,
+    ) hal.Error!void {
+        const self = fromCtx(ctx);
+        if (q.idx >= self.streams.items.len) return error.HipError;
+        if (self.api.hipSetDevice(self.devs[q.dev_idx]) != hipSuccess) return error.HipError;
+        const st = self.streams.items[q.idx];
+        if (nbytes > 0) {
+            const dst: ?*anyopaque = @ptrFromInt(dst_va);
+            const src: ?*const anyopaque = @ptrFromInt(src_va);
+            if (self.api.hipMemcpyAsync) |mc_async| {
+                if (mc_async(dst, src, nbytes, hipMemcpyDefault, st) != hipSuccess) return error.HipError;
+            } else {
+                if (self.api.hipMemcpy(dst, src.?, nbytes, hipMemcpyDefault) != hipSuccess) return error.HipError;
+            }
+        }
+        if (signal) |sig| {
+            if (sig.hip_event) |ev| {
+                if (self.api.hipEventRecord(ev, st) != hipSuccess) return error.HipError;
+            }
         }
     }
 
