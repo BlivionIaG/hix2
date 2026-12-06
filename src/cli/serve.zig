@@ -217,6 +217,10 @@ pub const Qwen4ServeOpts = struct {
     prefill_chunk_opt: ?usize,
     max_active_seqs: usize,
     ple_storage: qwen4_runner.PleStorageMode,
+    moe_offload_vram_mb: usize = 0,
+    moe_offload_ram_mb: usize = 0,
+    moe_offload_disk_path: ?[]const u8 = null,
+    moe_lookahead: bool = true,
     max_conns: usize,
     max_header_kb: usize,
     max_body_mb: usize,
@@ -237,7 +241,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     }
     const q4_max_seq: u32 = @intCast(opts.max_seq_len_opt orelse @min(@as(usize, 131_072), opts.active_model_cfg.max_position_embeddings));
     const q4_chunk: u32 = @intCast(opts.prefill_chunk_opt orelse 256);
-    const q4_est = try qwen4_runner.estimateServingVramFromPack(opts.allocator, pfp, q4_max_seq, q4_chunk);
+    const q4_est = try qwen4_runner.estimateServingVramFromPackEx(opts.allocator, pfp, q4_max_seq, q4_chunk, opts.moe_offload_vram_mb);
     const vram_util_budget: u64 = @intFromFloat(@as(f64, @floatFromInt(opts.topo.gpus[0].vram_bytes)) * opts.gpu_mem_util);
     const q4_avail_vram: u64 = if (waitForVramDrain(
         opts.io,
@@ -274,6 +278,10 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .max_active_seqs = q4_max_seqs,
         .served_model_name = opts.served_model_name,
         .ple_storage = opts.ple_storage,
+        .moe_offload_vram_mb = opts.moe_offload_vram_mb,
+        .moe_offload_ram_mb = opts.moe_offload_ram_mb,
+        .moe_offload_disk_path = opts.moe_offload_disk_path,
+        .moe_lookahead = opts.moe_lookahead,
     });
     defer q4_eng.deinit();
 
@@ -297,8 +305,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         const integ = ebpf_monitor.checkHostIntegrity(null, false);
         const vm_t = ebpf_monitor.snapshotTelemetry(opts.io, opts.allocator);
         try out.print(
-            "[hix2-serve] arch=qwen4_moe model={s} layers={d} max_seq_len={d} chunk={d} max_seqs={d} ple_storage={s} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
-            .{ opts.served_model_name, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, @tagName(q4_eng.w.ple_storage), integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
+            "[hix2-serve] arch=qwen4_moe model={s} layers={d} max_seq_len={d} chunk={d} max_seqs={d} ple_storage={s} moe_offload_vram_mb={d} moe_lookahead={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
+            .{ opts.served_model_name, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, @tagName(q4_eng.w.ple_storage), opts.moe_offload_vram_mb, opts.moe_lookahead, integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
         );
         try serveHttpLoop(opts.allocator, opts.serve_host, opts.serve_port, q4_eng.backend(), tok_ptr, srv_cfg, out);
     }

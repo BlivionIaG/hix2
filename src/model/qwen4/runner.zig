@@ -4,6 +4,7 @@ const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
+const expert_pager = @import("../../mem/expert_pager.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const model_config = @import("../../loader/model_config.zig");
@@ -25,6 +26,16 @@ pub const Qwen4EngineConfig = struct {
     max_active_seqs: usize = 2,
     served_model_name: []const u8 = "qwen4-35b-a3b",
     ple_storage: PleStorageMode = .auto,
+    moe_offload_vram_mb: usize = 0,
+    moe_offload_ram_mb: usize = 0,
+    moe_offload_vram_slots_per_layer: usize = 0,
+    moe_offload_ram_slots_per_layer: usize = 0,
+    moe_offload_disk_path: ?[]const u8 = null,
+    moe_lookahead: bool = true,
+
+    pub fn moeOffloadEnabled(self: Qwen4EngineConfig) bool {
+        return self.moe_offload_vram_mb > 0 or self.moe_offload_vram_slots_per_layer > 0;
+    }
 };
 
 pub const Qwen4Kernels = struct {
@@ -197,7 +208,7 @@ pub const LayerWeights = struct {
     moe: LayerMoeWeights,
 };
 
-fn computeWeightVramBytes(entries: []const hix2pack.Hix2PackEntry, n_routed_experts: u32) usize {
+fn computeWeightVramBytes(entries: []const hix2pack.Hix2PackEntry, n_routed_experts: u32, offload_moe: bool) usize {
     var vram_bytes: usize = 64 * 1024;
     for (entries) |ent| {
         if (std.mem.startsWith(u8, ent.name, "meta.")) continue;
@@ -208,7 +219,11 @@ fn computeWeightVramBytes(entries: []const hix2pack.Hix2PackEntry, n_routed_expe
         {
             continue;
         }
-        vram_bytes += std.mem.alignForward(usize, @max(@as(usize, @intCast(ent.byte_len)), 64), 128) + 256;
+        const is_routed_moe = offload_moe and
+            (std.mem.endsWith(u8, ent.name, ".moe.w13.hi2v5blob") or std.mem.endsWith(u8, ent.name, ".moe.w2.hi2v5blob"));
+        if (!is_routed_moe) {
+            vram_bytes += std.mem.alignForward(usize, @max(@as(usize, @intCast(ent.byte_len)), 64), 128) + 256;
+        }
         if (std.mem.endsWith(u8, ent.name, ".hi2v5blob")) {
             const desc_bytes = @as(usize, n_routed_experts) * @sizeOf(abi.Hix2Hi2V5Desc);
             vram_bytes += std.mem.alignForward(usize, @max(desc_bytes, 64), 128) + 256;
@@ -271,7 +286,7 @@ pub fn moeMaxCtas(pairs: u32, n_exp: u32, bm: u32) u32 {
     return @intCast((@as(u64, pairs) + (@as(u64, bm) - 1) * nonempty) / bm);
 }
 
-fn computeScratchSizes(mc: *const model_config.ModelConfig, max_seq: usize, max_m: usize) [45]usize {
+fn computeScratchSizes(mc: *const model_config.ModelConfig, max_seq: usize, max_m: usize) [47]usize {
     const H: usize = @intCast(mc.hidden_size);
     const HC: usize = @intCast(mc.hc_count);
     const HCH: usize = HC * H;
@@ -347,6 +362,8 @@ fn computeScratchSizes(mc: *const model_config.ModelConfig, max_seq: usize, max_
         vocab_size * 4,
         64,
         hi2_v5.V5_SPLITK_MAX_ELEMS * 4,
+        @max(top_k, 8) * 4,
+        @max(top_k, 8) * 4,
     };
 }
 
@@ -369,6 +386,16 @@ pub fn estimateServingVramFromPack(
     max_seq: u32,
     max_chunk: u32,
 ) !Qwen4VramEstimate {
+    return estimateServingVramFromPackEx(allocator, pack_path, max_seq, max_chunk, 0);
+}
+
+pub fn estimateServingVramFromPackEx(
+    allocator: std.mem.Allocator,
+    pack_path: []const u8,
+    max_seq: u32,
+    max_chunk: u32,
+    moe_offload_vram_mb: usize,
+) !Qwen4VramEstimate {
     var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer stream.deinit();
     const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
@@ -383,7 +410,9 @@ pub fn estimateServingVramFromPack(
         if (mc.isPleLayer(@intCast(l))) num_ple += 1;
         if (mc.isFullAttnLayer(@intCast(l))) num_qsa += 1 else num_gdn += 1;
     }
-    const w_bytes = computeWeightVramBytes(stream.entries, mc.n_routed_experts);
+    const offload_moe = (moe_offload_vram_mb > 0);
+    const w_bytes = computeWeightVramBytes(stream.entries, mc.n_routed_experts, offload_moe) +
+        (if (offload_moe) @as(u64, moe_offload_vram_mb) * 1024 * 1024 else 0);
     const s_bytes = computePerSlotStateBytes(&mc, num_ple, num_gdn, num_qsa, @intCast(max_seq));
     const est_scratch = computeScratchVramBytes(&mc, @intCast(max_seq), @intCast(max_chunk));
     return .{
@@ -414,6 +443,8 @@ pub const Qwen4Weights = struct {
     num_ple_layers: usize,
     num_gdn_layers: usize,
     num_qsa_layers: usize,
+    q_copy: ?hal.QueueHandle = null,
+    expert_pager: ?expert_pager.MoeExpertPager = null,
 
     fn uploadEntry(self: *Qwen4Weights, name: []const u8) !arena_mod.VramSlice {
         const bytes = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
@@ -454,6 +485,41 @@ pub const Qwen4Weights = struct {
         };
     }
 
+    fn uploadV5DescsOnly(self: *Qwen4Weights, name: []const u8) !struct { handle: V5WeightHandle, blob_bytes: []align(64) u8 } {
+        const blob_bytes = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
+        errdefer self.allocator.free(blob_bytes);
+        if (blob_bytes.len < @sizeOf(hi2_v5.Hi2V5BlobHeader)) return error.InvalidBlob;
+        const hdr: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(blob_bytes.ptr));
+        if (!std.mem.eql(u8, &hdr.magic, &hi2_v5.HI2_V5_BLOB_MAGIC) or hdr.num_experts == 0) {
+            return error.InvalidBlobMagic;
+        }
+        const n_slices: usize = hdr.num_experts;
+        const descs_host = try self.allocator.alloc(abi.Hix2Hi2V5Desc, n_slices);
+        defer self.allocator.free(descs_host);
+        try hi2_v5.fillV5DescsFromBlob(blob_bytes, 0, descs_host);
+        const descs_slice = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(descs_host), 128);
+        const d0 = descs_host[0];
+        var needs_pair = (n_slices > 1 and d0.inv_col_scale_va != 0);
+        if (!needs_pair and n_slices > 1) {
+            for (descs_host[1..]) |dj| {
+                if (dj.inv_col_scale_va != 0 or dj.rot_in != d0.rot_in or dj.col_off != d0.col_off) {
+                    needs_pair = true;
+                    break;
+                }
+            }
+        }
+        return .{
+            .handle = .{
+                .blob = .{ .va = 0, .offset = 0, .size = 0 },
+                .descs = descs_slice,
+                .desc0 = d0,
+                .num_slices = hdr.num_experts,
+                .needs_pair_quant = needs_pair,
+            },
+            .blob_bytes = blob_bytes,
+        };
+    }
+
     fn readI64Array(self: *const Qwen4Weights, name: []const u8) ![]i64 {
         const raw = try self.stream.?.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(raw);
@@ -485,6 +551,18 @@ pub const Qwen4Weights = struct {
         pack_path: []const u8,
         ple_storage_req: ngram.PleStorageMode,
     ) !Qwen4Weights {
+        return initFromPackWithConfig(allocator, device, mem_kind, pack_path, .{
+            .ple_storage = ple_storage_req,
+        });
+    }
+
+    pub fn initFromPackWithConfig(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        mem_kind: hal.MemKind,
+        pack_path: []const u8,
+        cfg: Qwen4EngineConfig,
+    ) !Qwen4Weights {
         var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, true, false);
         var stream_owned = true;
         errdefer if (stream_owned) stream.deinit();
@@ -509,9 +587,10 @@ pub const Qwen4Weights = struct {
                 ple_total_bytes += ent.byte_len;
             }
         }
-        const ple_mode = ngram.resolvePleStorageMode(ple_storage_req, ple_total_bytes);
+        const ple_mode = ngram.resolvePleStorageMode(cfg.ple_storage, ple_total_bytes);
 
-        const vram_bytes = computeWeightVramBytes(stream.entries, mc.n_routed_experts);
+        const offload_moe = cfg.moeOffloadEnabled();
+        const vram_bytes = computeWeightVramBytes(stream.entries, mc.n_routed_experts, offload_moe);
 
         var weights_arena = try arena_mod.VramArena.init(device, 0, vram_bytes, mem_kind);
         errdefer weights_arena.deinit(device);
@@ -519,6 +598,19 @@ pub const Qwen4Weights = struct {
         const num_layers: usize = @intCast(mc.num_hidden_layers);
         const layers = try allocator.alloc(LayerWeights, num_layers);
         errdefer allocator.free(layers);
+
+        const moe_w13_blobs: ?[][]u8 = if (offload_moe) try allocator.alloc([]u8, num_layers) else null;
+        if (moe_w13_blobs) |b| @memset(b, &.{});
+        defer if (moe_w13_blobs) |b| {
+            for (b) |sl| if (sl.len > 0) allocator.free(sl);
+            allocator.free(b);
+        };
+        const moe_w2_blobs: ?[][]u8 = if (offload_moe) try allocator.alloc([]u8, num_layers) else null;
+        if (moe_w2_blobs) |b| @memset(b, &.{});
+        defer if (moe_w2_blobs) |b| {
+            for (b) |sl| if (sl.len > 0) allocator.free(sl);
+            allocator.free(b);
+        };
 
         var self = Qwen4Weights{
             .allocator = allocator,
@@ -713,11 +805,23 @@ pub const Qwen4Weights = struct {
                 self.num_qsa_layers += 1;
             }
 
+            const w13_res = if (offload_moe) blk: {
+                const r = try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.hi2v5blob", .{l}));
+                moe_w13_blobs.?[l] = r.blob_bytes;
+                break :blk r.handle;
+            } else try self.uploadV5Blob(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.hi2v5blob", .{l}));
+
+            const w2_res = if (offload_moe) blk: {
+                const r = try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.hi2v5blob", .{l}));
+                moe_w2_blobs.?[l] = r.blob_bytes;
+                break :blk r.handle;
+            } else try self.uploadV5Blob(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.hi2v5blob", .{l}));
+
             lw.moe = .{
                 .gate = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.gate", .{l})),
                 .sh_gate_w = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate_w", .{l})),
-                .w13 = try self.uploadV5Blob(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.hi2v5blob", .{l})),
-                .w2 = try self.uploadV5Blob(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.hi2v5blob", .{l})),
+                .w13 = w13_res,
+                .w2 = w2_res,
                 .sh_gate = try self.uploadV5Blob(try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate.hi2v5blob", .{l})),
                 .sh_up = try self.uploadV5Blob(try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_up.hi2v5blob", .{l})),
                 .sh_down = try self.uploadV5Blob(try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_down.hi2v5blob", .{l})),
@@ -725,6 +829,42 @@ pub const Qwen4Weights = struct {
 
             self.layers[l] = lw;
             loaded_layers = l + 1;
+        }
+
+        if (offload_moe) {
+            const qc = try device.createQueue(0, .normal);
+            self.q_copy = qc;
+            errdefer {
+                device.destroyQueue(qc);
+                self.q_copy = null;
+            }
+            var ep = try expert_pager.MoeExpertPager.initFromBlobs(
+                allocator,
+                device,
+                qc,
+                moe_w13_blobs.?,
+                moe_w2_blobs.?,
+                .{
+                    .vram_kind = mem_kind,
+                    .vram_budget_mb = cfg.moe_offload_vram_mb,
+                    .ram_budget_mb = cfg.moe_offload_ram_mb,
+                    .vram_slots_per_layer = cfg.moe_offload_vram_slots_per_layer,
+                    .ram_slots_per_layer = cfg.moe_offload_ram_slots_per_layer,
+                    .disk_path = cfg.moe_offload_disk_path,
+                    .min_slots_per_layer = @max(@as(usize, 1), @as(usize, @intCast(mc.num_experts_per_tok))),
+                },
+            );
+            errdefer ep.deinit();
+            for (0..num_layers) |l| {
+                ep.attachLayerDescTables(
+                    l,
+                    self.weights_arena.buf,
+                    self.layers[l].moe.w13.descs.offset,
+                    self.weights_arena.buf,
+                    self.layers[l].moe.w2.descs.offset,
+                );
+            }
+            self.expert_pager = ep;
         }
 
         if (self.ple_storage == .ram or self.num_ple_layers == 0) {
@@ -736,6 +876,14 @@ pub const Qwen4Weights = struct {
     }
 
     pub fn deinit(self: *Qwen4Weights) void {
+        if (self.expert_pager) |*ep| {
+            ep.deinit();
+            self.expert_pager = null;
+        }
+        if (self.q_copy) |qc| {
+            self.device.destroyQueue(qc);
+            self.q_copy = null;
+        }
         for (self.layers) |*lw| {
             if (lw.ple) |*p| {
                 self.allocator.free(p.layer_multipliers);
@@ -825,6 +973,8 @@ pub const Qwen4Scratch = struct {
     logits: arena_mod.VramSlice,
     out_tok: arena_mod.VramSlice,
     v5_splitk_partial: arena_mod.VramSlice,
+    pred_rids: arena_mod.VramSlice,
+    pred_rwts: arena_mod.VramSlice,
 };
 
 pub const Qwen4Engine = struct {
@@ -853,6 +1003,9 @@ pub const Qwen4Engine = struct {
     zero_host: []u8,
     host_ngram_rids: []u64,
     host_ngram_f16: []u16,
+    host_rids: []u32,
+    host_pred_rids: []u32,
+    host_uniq_eids: []u32,
     disk_ple_jobs: []ngram.DiskPleReader.GatherJob,
     disk_ple_reader: ?ngram.DiskPleReader = null,
     total_prefill_tokens_computed: u64 = 0,
@@ -877,7 +1030,7 @@ pub const Qwen4Engine = struct {
         const kernels = try loadQwen4Kernels(allocator, io, device, hsaco_dir);
         const drain_sig = try device.allocSignal(0);
         errdefer device.freeSignal(0, drain_sig);
-        var weights = try Qwen4Weights.initFromPack(allocator, device, mem_kind, pack_path, cfg.ple_storage);
+        var weights = try Qwen4Weights.initFromPackWithConfig(allocator, device, mem_kind, pack_path, cfg);
         errdefer weights.deinit();
 
         var disk_ple_reader: ?ngram.DiskPleReader = null;
@@ -945,6 +1098,12 @@ pub const Qwen4Engine = struct {
         const ple_emb_dim: usize = @max(H, @as(usize, @intCast(mc.ple_embed_dim)));
         const host_ngram_f16 = try allocator.alloc(u16, num_ple_slices * pleEStrideBytes(max_m, ple_emb_dim) / 2);
         errdefer allocator.free(host_ngram_f16);
+        const host_rids = try allocator.alloc(u32, @max(max_pairs, 1));
+        errdefer allocator.free(host_rids);
+        const host_pred_rids = try allocator.alloc(u32, @max(top_k, 1));
+        errdefer allocator.free(host_pred_rids);
+        const host_uniq_eids = try allocator.alloc(u32, @max(max_pairs, 1));
+        errdefer allocator.free(host_uniq_eids);
         const disk_ple_jobs = try allocator.alloc(ngram.DiskPleReader.GatherJob, num_ple_slices);
         errdefer allocator.free(disk_ple_jobs);
 
@@ -1061,6 +1220,8 @@ pub const Qwen4Engine = struct {
             .logits = try scratch_arena.alloc(vocab_size * 4, 256),
             .out_tok = try scratch_arena.alloc(64, 256),
             .v5_splitk_partial = try scratch_arena.alloc(hi2_v5.V5_SPLITK_MAX_ELEMS * 4, 256),
+            .pred_rids = try scratch_arena.alloc(@max(top_k, 8) * 4, 256),
+            .pred_rwts = try scratch_arena.alloc(@max(top_k, 8) * 4, 256),
         };
 
         eng.* = .{
@@ -1080,6 +1241,9 @@ pub const Qwen4Engine = struct {
             .zero_host = zero_host,
             .host_ngram_rids = host_ngram_rids,
             .host_ngram_f16 = host_ngram_f16,
+            .host_rids = host_rids,
+            .host_pred_rids = host_pred_rids,
+            .host_uniq_eids = host_uniq_eids,
             .disk_ple_jobs = disk_ple_jobs,
             .disk_ple_reader = disk_ple_reader,
         };
@@ -1114,6 +1278,9 @@ pub const Qwen4Engine = struct {
         self.allocator.free(self.zero_host);
         self.allocator.free(self.host_ngram_rids);
         self.allocator.free(self.host_ngram_f16);
+        self.allocator.free(self.host_rids);
+        self.allocator.free(self.host_pred_rids);
+        self.allocator.free(self.host_uniq_eids);
         self.allocator.free(self.disk_ple_jobs);
         if (self.disk_ple_reader) |*dr| dr.deinit();
         if (gpu_idle) {
@@ -1309,6 +1476,227 @@ pub const Qwen4Engine = struct {
         }
     }
 
+    fn dedupU32Into(src: []const u32, dst: []u32) usize {
+        var n: usize = 0;
+        for (src) |v| {
+            var seen = false;
+            for (dst[0..n]) |ex| {
+                if (ex == v) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen and n < dst.len) {
+                dst[n] = v;
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    fn submitRoutedMoeTokenSlice(
+        self: *Qwen4Engine,
+        lw: *const LayerWeights,
+        blk_in_va: u64,
+        rids_va: u64,
+        r_out_va: u64,
+        m_tokens: u32,
+        pairs: u32,
+    ) !void {
+        const mc = &self.w.mc;
+        const H: u32 = mc.hidden_size;
+        const top_k: u32 = mc.num_experts_per_tok;
+        const n_exp: u32 = mc.n_routed_experts;
+        const inter: u32 = mc.intermediate_size;
+        const gr13: u32 = (2 * inter + 63) / 64;
+        const gr2: u32 = (H + 63) / 64;
+        const pair_q = lw.moe.w13.needs_pair_quant;
+        const w13_x_src_div: u32 = if (pair_q) 1 else top_k;
+
+        const fw13 = abi.Hix2FwhtQuantI8Args{
+            .x_va = blk_in_va,
+            .inv_col_scale_va = if (pair_q) 0 else lw.moe.w13.desc0.inv_col_scale_va,
+            .experts_desc_va = if (pair_q) lw.moe.w13.descs.va else 0,
+            .router_ids_va = if (pair_q) rids_va else 0,
+            .out_i8_va = self.scratch.x_i8.va,
+            .out_sc_va = self.scratch.x_sc.va,
+            .n_rows = if (pair_q) pairs else m_tokens,
+            .x_src_div = if (pair_q) top_k else 1,
+            .expert_mod = if (pair_q) n_exp else 1,
+            .k_cols = H,
+            .rot_in = lw.moe.w13.desc0.rot_in,
+            .swiglu_mode = abi.HIX2_ACT_SWIGLU_NONE,
+            .gate_cap = 0.0,
+            .up_cap = 0.0,
+            .col_off = lw.moe.w13.desc0.col_off,
+            .seed = abi.HIX2_SEED_COL,
+        };
+        try self.device.submitKernel(self.q, self.k.v5_fwht_quant, .{ if (pair_q) pairs else m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13), null);
+
+        if (m_tokens == 1) {
+            const gv13 = abi.Hix2V5GemvA8Args{
+                .x_i8_va = self.scratch.x_i8.va,
+                .x_sc_va = self.scratch.x_sc.va,
+                .desc_va = lw.moe.w13.descs.va,
+                .router_ids_va = rids_va,
+                .out_va = self.scratch.gu.va,
+                .m_tokens = pairs,
+                .out_stride = 2 * inter,
+                .expert_mod = n_exp,
+                .x_src_div = w13_x_src_div,
+                .out_f32 = 0,
+                .use_slc = 1,
+            };
+            try self.device.submitKernel(self.q, self.k.v5_gemv_a8, .{ gr13, pairs, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gv13), null);
+
+            if (lw.moe.w13.desc0.rot_out > 1) {
+                const ur13 = abi.Hix2UnrotOut128Args{
+                    .in_va = self.scratch.gu.va,
+                    .out_va = self.scratch.gu.va,
+                    .m_tokens = pairs,
+                    .n_cols = 2 * inter,
+                    .row_off = lw.moe.w13.desc0.row_off,
+                    .seed = abi.HIX2_SEED_ROW,
+                    .is_f32 = 0,
+                    .pad = 0,
+                };
+                try self.device.submitKernel(self.q, self.k.v5_unrot_out128, .{ (pairs * ((2 * inter) >> 7) + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ur13), null);
+            }
+
+            const fw2 = abi.Hix2FwhtQuantI8Args{
+                .x_va = self.scratch.gu.va,
+                .inv_col_scale_va = 0,
+                .experts_desc_va = lw.moe.w2.descs.va,
+                .router_ids_va = rids_va,
+                .out_i8_va = self.scratch.x_i8.va,
+                .out_sc_va = self.scratch.x_sc.va,
+                .n_rows = pairs,
+                .x_src_div = 1,
+                .expert_mod = n_exp,
+                .k_cols = inter,
+                .rot_in = lw.moe.w2.desc0.rot_in,
+                .swiglu_mode = abi.HIX2_ACT_SWIGLU_PLAIN,
+                .gate_cap = 0.0,
+                .up_cap = 0.0,
+                .col_off = lw.moe.w2.desc0.col_off,
+                .seed = abi.HIX2_SEED_COL,
+            };
+            try self.device.submitKernel(self.q, self.k.v5_fwht_quant, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null);
+
+            const gv2 = abi.Hix2V5GemvA8Args{
+                .x_i8_va = self.scratch.x_i8.va,
+                .x_sc_va = self.scratch.x_sc.va,
+                .desc_va = lw.moe.w2.descs.va,
+                .router_ids_va = rids_va,
+                .out_va = r_out_va,
+                .m_tokens = pairs,
+                .out_stride = H,
+                .expert_mod = n_exp,
+                .x_src_div = 1,
+                .out_f32 = 0,
+                .use_slc = 1,
+            };
+            try self.device.submitKernel(self.q, self.k.v5_gemv_a8, .{ gr2, pairs, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gv2), null);
+        } else {
+            const sa = abi.Hix2MoeSortTilesArgs{
+                .router_ids_va = rids_va,
+                .sorted_ids_va = self.scratch.srt.va,
+                .cta_info_va = self.scratch.cta.va,
+                .num_ctas_va = self.scratch.ncta.va,
+                .m_tokens = m_tokens,
+                .top_k = top_k,
+                .expert_mod = n_exp,
+                .tile_bm = 32,
+            };
+            // No host readback of num_ctas: the GEMMs launch the static upper bound and every
+            // CTA with bx >= *num_ctas (read on device after the AQL barrier) exits at once.
+            try self.device.submitKernel(self.q, self.k.moe_sort_tiles, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null);
+            const moe_grid_x: u32 = moeMaxCtas(pairs, n_exp, 32);
+
+            const mm1 = abi.Hix2V5GemmA8Args{
+                .x_i8_va = self.scratch.x_i8.va,
+                .x_sc_va = self.scratch.x_sc.va,
+                .sorted_ids_va = self.scratch.srt.va,
+                .cta_info_va = self.scratch.cta.va,
+                .num_ctas_va = self.scratch.ncta.va,
+                .descs_va = lw.moe.w13.descs.va,
+                .out_va = self.scratch.gu.va,
+                .pairs = pairs,
+                .x_src_div = w13_x_src_div,
+                .out_stride = 2 * inter,
+                .expert_mod = n_exp,
+                .out_f32 = 0,
+                .split_k = 0,
+            };
+            try self.device.submitKernel(self.q, self.k.v5_gemm_a8, .{ moe_grid_x, (gr13 + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1), null);
+
+            if (lw.moe.w13.desc0.rot_out > 1) {
+                const ur13 = abi.Hix2UnrotOut128Args{
+                    .in_va = self.scratch.gu.va,
+                    .out_va = self.scratch.gu.va,
+                    .m_tokens = pairs,
+                    .n_cols = 2 * inter,
+                    .row_off = lw.moe.w13.desc0.row_off,
+                    .seed = abi.HIX2_SEED_ROW,
+                    .is_f32 = 0,
+                    .pad = 0,
+                };
+                try self.device.submitKernel(self.q, self.k.v5_unrot_out128, .{ (pairs * ((2 * inter) >> 7) + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ur13), null);
+            }
+
+            const fw2 = abi.Hix2FwhtQuantI8Args{
+                .x_va = self.scratch.gu.va,
+                .inv_col_scale_va = 0,
+                .experts_desc_va = lw.moe.w2.descs.va,
+                .router_ids_va = rids_va,
+                .out_i8_va = self.scratch.x_i8.va,
+                .out_sc_va = self.scratch.x_sc.va,
+                .n_rows = pairs,
+                .x_src_div = 1,
+                .expert_mod = n_exp,
+                .k_cols = inter,
+                .rot_in = lw.moe.w2.desc0.rot_in,
+                .swiglu_mode = abi.HIX2_ACT_SWIGLU_PLAIN,
+                .gate_cap = 0.0,
+                .up_cap = 0.0,
+                .col_off = lw.moe.w2.desc0.col_off,
+                .seed = abi.HIX2_SEED_COL,
+            };
+            try self.device.submitKernel(self.q, self.k.v5_fwht_quant, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null);
+
+            const mm2 = abi.Hix2V5GemmA8Args{
+                .x_i8_va = self.scratch.x_i8.va,
+                .x_sc_va = self.scratch.x_sc.va,
+                .sorted_ids_va = self.scratch.srt.va,
+                .cta_info_va = self.scratch.cta.va,
+                .num_ctas_va = self.scratch.ncta.va,
+                .descs_va = lw.moe.w2.descs.va,
+                .out_va = r_out_va,
+                .pairs = pairs,
+                .x_src_div = 1,
+                .out_stride = H,
+                .expert_mod = n_exp,
+                .out_f32 = 0,
+                .split_k = 0,
+            };
+            try self.device.submitKernel(self.q, self.k.v5_gemm_a8, .{ moe_grid_x, (gr2 + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2), null);
+        }
+
+        if (lw.moe.w2.desc0.rot_out > 1) {
+            const ur2 = abi.Hix2UnrotOut128Args{
+                .in_va = r_out_va,
+                .out_va = r_out_va,
+                .m_tokens = pairs,
+                .n_cols = H,
+                .row_off = lw.moe.w2.desc0.row_off,
+                .seed = abi.HIX2_SEED_ROW,
+                .is_f32 = 0,
+                .pad = 0,
+            };
+            try self.device.submitKernel(self.q, self.k.v5_unrot_out128, .{ (pairs * (H >> 7) + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ur2), null);
+        }
+    }
+
     fn submitHcSublayerIn(self: *Qwen4Engine, hc: LayerHcWeights, m: u32) !void {
         const mc = &self.w.mc;
         const H: u32 = mc.hidden_size;
@@ -1387,7 +1775,6 @@ pub const Qwen4Engine = struct {
         const max_sel: u32 = @max(@as(u32, 1), mc.indexer_budget / i_comp);
         const top_k: u32 = mc.num_experts_per_tok;
         const n_exp: u32 = mc.n_routed_experts;
-        const inter: u32 = mc.intermediate_size;
         const sh_inter: u32 = mc.shared_expert_intermediate_size;
         const vocab_size: u32 = mc.vocab_size;
         const seq_len_total: u32 = pos_start + m;
@@ -1460,7 +1847,7 @@ pub const Qwen4Engine = struct {
         };
         try self.device.submitKernel(self.q, self.k.hc_expand, .{ m, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&exp_args), null);
 
-        for (self.w.layers) |*lw| {
+        for (self.w.layers, 0..) |*lw, l| {
             // 1. Optional PLE
             if (lw.ple) |*pw| {
                 const ple_e_va: u64 = self.scratch.ple_e.va + @as(u64, lw.ple_idx) * @as(u64, ple_e_stride);
@@ -1665,191 +2052,58 @@ pub const Qwen4Engine = struct {
             };
             try self.device.submitKernel(self.q, self.k.router_topk8, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null);
 
-            const pair_q = lw.moe.w13.needs_pair_quant;
-            const w13_x_src_div: u32 = if (pair_q) 1 else top_k;
-            const fw13 = abi.Hix2FwhtQuantI8Args{
-                .x_va = self.scratch.blk_in.va,
-                .inv_col_scale_va = if (pair_q) 0 else lw.moe.w13.desc0.inv_col_scale_va,
-                .experts_desc_va = if (pair_q) lw.moe.w13.descs.va else 0,
-                .router_ids_va = if (pair_q) self.scratch.rids.va else 0,
-                .out_i8_va = self.scratch.x_i8.va,
-                .out_sc_va = self.scratch.x_sc.va,
-                .n_rows = if (pair_q) pairs else m,
-                .x_src_div = if (pair_q) top_k else 1,
-                .expert_mod = if (pair_q) n_exp else 1,
-                .k_cols = H,
-                .rot_in = lw.moe.w13.desc0.rot_in,
-                .swiglu_mode = abi.HIX2_ACT_SWIGLU_NONE,
-                .gate_cap = 0.0,
-                .up_cap = 0.0,
-                .col_off = lw.moe.w13.desc0.col_off,
-                .seed = abi.HIX2_SEED_COL,
-            };
-            try self.device.submitKernel(self.q, self.k.v5_fwht_quant, .{ if (pair_q) pairs else m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13), null);
-
-            const gr13: u32 = (2 * inter + 63) / 64;
-            const gr2: u32 = (H + 63) / 64;
-            if (m == 1) {
-                const gv13 = abi.Hix2V5GemvA8Args{
-                    .x_i8_va = self.scratch.x_i8.va,
-                    .x_sc_va = self.scratch.x_sc.va,
-                    .desc_va = lw.moe.w13.descs.va,
-                    .router_ids_va = self.scratch.rids.va,
-                    .out_va = self.scratch.gu.va,
-                    .m_tokens = pairs,
-                    .out_stride = 2 * inter,
-                    .expert_mod = n_exp,
-                    .x_src_div = w13_x_src_div,
-                    .out_f32 = 0,
-                    .use_slc = 1,
-                };
-                try self.device.submitKernel(self.q, self.k.v5_gemv_a8, .{ gr13, pairs, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gv13), null);
-
-                if (lw.moe.w13.desc0.rot_out > 1) {
-                    const ur13 = abi.Hix2UnrotOut128Args{
-                        .in_va = self.scratch.gu.va,
-                        .out_va = self.scratch.gu.va,
-                        .m_tokens = pairs,
-                        .n_cols = 2 * inter,
-                        .row_off = lw.moe.w13.desc0.row_off,
-                        .seed = abi.HIX2_SEED_ROW,
-                        .is_f32 = 0,
+            var use_per_tok_fallback = false;
+            if (self.w.expert_pager) |*ep| {
+                const want_lookahead = self.cfg.moe_lookahead and (m == 1) and (l + 1 < self.w.layers.len);
+                if (want_lookahead) {
+                    const pra = abi.Hix2Qwen4RouterTopk8Args{
+                        .x_va = self.scratch.blk_in.va,
+                        .gate_w_va = self.w.layers[l + 1].moe.gate.va,
+                        .out_ids_va = self.scratch.pred_rids.va,
+                        .out_weights_va = self.scratch.pred_rwts.va,
+                        .m_tokens = 1,
+                        .hidden_size = H,
+                        .num_experts = n_exp,
+                        .top_k = top_k,
+                        .norm_topk_prob = if (mc.norm_topk_prob) 1 else 0,
                         .pad = 0,
                     };
-                    try self.device.submitKernel(self.q, self.k.v5_unrot_out128, .{ (pairs * ((2 * inter) >> 7) + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ur13), null);
+                    try self.device.submitKernel(self.q, self.k.router_topk8, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pra), null);
+                }
+                try self.device.submitBarrier(self.q, &.{}, self.sig);
+                try self.device.waitSignal(self.q, self.sig, 10_000_000_000);
+
+                try self.device.copyD2H(std.mem.sliceAsBytes(self.host_rids[0..pairs]), self.scratch_arena.buf, self.scratch.rids.offset);
+                if (want_lookahead) {
+                    try self.device.copyD2H(std.mem.sliceAsBytes(self.host_pred_rids[0..top_k]), self.scratch_arena.buf, self.scratch.pred_rids.offset);
                 }
 
-                const fw2 = abi.Hix2FwhtQuantI8Args{
-                    .x_va = self.scratch.gu.va,
-                    .inv_col_scale_va = 0,
-                    .experts_desc_va = lw.moe.w2.descs.va,
-                    .router_ids_va = self.scratch.rids.va,
-                    .out_i8_va = self.scratch.x_i8.va,
-                    .out_sc_va = self.scratch.x_sc.va,
-                    .n_rows = pairs,
-                    .x_src_div = 1,
-                    .expert_mod = n_exp,
-                    .k_cols = inter,
-                    .rot_in = lw.moe.w2.desc0.rot_in,
-                    .swiglu_mode = abi.HIX2_ACT_SWIGLU_PLAIN,
-                    .gate_cap = 0.0,
-                    .up_cap = 0.0,
-                    .col_off = lw.moe.w2.desc0.col_off,
-                    .seed = abi.HIX2_SEED_COL,
-                };
-                try self.device.submitKernel(self.q, self.k.v5_fwht_quant, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null);
-
-                const gv2 = abi.Hix2V5GemvA8Args{
-                    .x_i8_va = self.scratch.x_i8.va,
-                    .x_sc_va = self.scratch.x_sc.va,
-                    .desc_va = lw.moe.w2.descs.va,
-                    .router_ids_va = self.scratch.rids.va,
-                    .out_va = self.scratch.r_out.va,
-                    .m_tokens = pairs,
-                    .out_stride = H,
-                    .expert_mod = n_exp,
-                    .x_src_div = 1,
-                    .out_f32 = 0,
-                    .use_slc = 1,
-                };
-                try self.device.submitKernel(self.q, self.k.v5_gemv_a8, .{ gr2, pairs, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gv2), null);
-            } else {
-                const sa = abi.Hix2MoeSortTilesArgs{
-                    .router_ids_va = self.scratch.rids.va,
-                    .sorted_ids_va = self.scratch.srt.va,
-                    .cta_info_va = self.scratch.cta.va,
-                    .num_ctas_va = self.scratch.ncta.va,
-                    .m_tokens = m,
-                    .top_k = top_k,
-                    .expert_mod = n_exp,
-                    .tile_bm = 32,
-                };
-                // No host readback of num_ctas: the GEMMs launch the static upper bound and every
-                // CTA with bx >= *num_ctas (read on device after the AQL barrier) exits at once.
-                try self.device.submitKernel(self.q, self.k.moe_sort_tiles, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null);
-                const moe_grid_x: u32 = moeMaxCtas(pairs, n_exp, 32);
-
-                const mm1 = abi.Hix2V5GemmA8Args{
-                    .x_i8_va = self.scratch.x_i8.va,
-                    .x_sc_va = self.scratch.x_sc.va,
-                    .sorted_ids_va = self.scratch.srt.va,
-                    .cta_info_va = self.scratch.cta.va,
-                    .num_ctas_va = self.scratch.ncta.va,
-                    .descs_va = lw.moe.w13.descs.va,
-                    .out_va = self.scratch.gu.va,
-                    .pairs = pairs,
-                    .x_src_div = w13_x_src_div,
-                    .out_stride = 2 * inter,
-                    .expert_mod = n_exp,
-                    .out_f32 = 0,
-                    .split_k = 0,
-                };
-                try self.device.submitKernel(self.q, self.k.v5_gemm_a8, .{ moe_grid_x, (gr13 + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1), null);
-
-                if (lw.moe.w13.desc0.rot_out > 1) {
-                    const ur13 = abi.Hix2UnrotOut128Args{
-                        .in_va = self.scratch.gu.va,
-                        .out_va = self.scratch.gu.va,
-                        .m_tokens = pairs,
-                        .n_cols = 2 * inter,
-                        .row_off = lw.moe.w13.desc0.row_off,
-                        .seed = abi.HIX2_SEED_ROW,
-                        .is_f32 = 0,
-                        .pad = 0,
-                    };
-                    try self.device.submitKernel(self.q, self.k.v5_unrot_out128, .{ (pairs * ((2 * inter) >> 7) + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ur13), null);
+                const uniq_n = dedupU32Into(self.host_rids[0..pairs], self.host_uniq_eids);
+                if (uniq_n <= ep.layerVramSlots(l)) {
+                    try ep.prepareLayerExperts(l, self.host_uniq_eids[0..uniq_n], self.q);
+                    if (want_lookahead) {
+                        try ep.prefetchLayerExperts(l + 1, self.host_pred_rids[0..top_k]);
+                    }
+                } else {
+                    use_per_tok_fallback = true;
                 }
-
-                const fw2 = abi.Hix2FwhtQuantI8Args{
-                    .x_va = self.scratch.gu.va,
-                    .inv_col_scale_va = 0,
-                    .experts_desc_va = lw.moe.w2.descs.va,
-                    .router_ids_va = self.scratch.rids.va,
-                    .out_i8_va = self.scratch.x_i8.va,
-                    .out_sc_va = self.scratch.x_sc.va,
-                    .n_rows = pairs,
-                    .x_src_div = 1,
-                    .expert_mod = n_exp,
-                    .k_cols = inter,
-                    .rot_in = lw.moe.w2.desc0.rot_in,
-                    .swiglu_mode = abi.HIX2_ACT_SWIGLU_PLAIN,
-                    .gate_cap = 0.0,
-                    .up_cap = 0.0,
-                    .col_off = lw.moe.w2.desc0.col_off,
-                    .seed = abi.HIX2_SEED_COL,
-                };
-                try self.device.submitKernel(self.q, self.k.v5_fwht_quant, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null);
-
-                const mm2 = abi.Hix2V5GemmA8Args{
-                    .x_i8_va = self.scratch.x_i8.va,
-                    .x_sc_va = self.scratch.x_sc.va,
-                    .sorted_ids_va = self.scratch.srt.va,
-                    .cta_info_va = self.scratch.cta.va,
-                    .num_ctas_va = self.scratch.ncta.va,
-                    .descs_va = lw.moe.w2.descs.va,
-                    .out_va = self.scratch.r_out.va,
-                    .pairs = pairs,
-                    .x_src_div = 1,
-                    .out_stride = H,
-                    .expert_mod = n_exp,
-                    .out_f32 = 0,
-                    .split_k = 0,
-                };
-                try self.device.submitKernel(self.q, self.k.v5_gemm_a8, .{ moe_grid_x, (gr2 + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2), null);
             }
 
-            if (lw.moe.w2.desc0.rot_out > 1) {
-                const ur2 = abi.Hix2UnrotOut128Args{
-                    .in_va = self.scratch.r_out.va,
-                    .out_va = self.scratch.r_out.va,
-                    .m_tokens = pairs,
-                    .n_cols = H,
-                    .row_off = lw.moe.w2.desc0.row_off,
-                    .seed = abi.HIX2_SEED_ROW,
-                    .is_f32 = 0,
-                    .pad = 0,
-                };
-                try self.device.submitKernel(self.q, self.k.v5_unrot_out128, .{ (pairs * (H >> 7) + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ur2), null);
+            if (use_per_tok_fallback) {
+                var ep = &(self.w.expert_pager.?);
+                for (0..m) |ti| {
+                    const tok_rids = self.host_rids[@as(usize, @intCast(ti)) * top_k ..][0..top_k];
+                    const u_tok = dedupU32Into(tok_rids, self.host_uniq_eids);
+                    try ep.prepareLayerExperts(l, self.host_uniq_eids[0..u_tok], self.q);
+                    const blk_ti_va = self.scratch.blk_in.va + @as(u64, ti) * H * 2;
+                    const rids_ti_va = self.scratch.rids.va + @as(u64, ti) * top_k * 4;
+                    const rout_ti_va = self.scratch.r_out.va + @as(u64, ti) * top_k * H * 2;
+                    try self.submitRoutedMoeTokenSlice(lw, blk_ti_va, rids_ti_va, rout_ti_va, 1, top_k);
+                    try self.device.submitBarrier(self.q, &.{}, self.sig);
+                    try self.device.waitSignal(self.q, self.sig, 10_000_000_000);
+                }
+            } else {
+                try self.submitRoutedMoeTokenSlice(lw, self.scratch.blk_in.va, self.scratch.rids.va, self.scratch.r_out.va, m, pairs);
             }
 
             // Shared expert: strided gate + up into sh_gu -> SWIGLU_PLAIN fwht_quant -> sh_down
@@ -1938,6 +2192,7 @@ pub const Qwen4Engine = struct {
         if (!do_sample) {
             try self.device.submitBarrier(self.q, &.{}, self.sig);
             try self.device.waitSignal(self.q, self.sig, 10_000_000_000);
+            if (self.w.expert_pager) |*ep| ep.unpinAllLayers();
             return 0;
         }
 
@@ -1998,6 +2253,7 @@ pub const Qwen4Engine = struct {
             try self.device.submitKernel(self.q, self.k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&am_args), self.sig);
         }
         try self.device.waitSignal(self.q, self.sig, 10_000_000_000);
+        if (self.w.expert_pager) |*ep| ep.unpinAllLayers();
 
         var out_tok_host: [1]u32 = undefined;
         try self.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(&out_tok_host), self.scratch.out_tok);

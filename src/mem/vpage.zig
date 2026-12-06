@@ -601,11 +601,32 @@ pub const VirtualPagePool = struct {
         if (e.tier == .ram) e.tier = .disk;
     }
 
+    fn reclaimCleanRamSlot(self: *VirtualPagePool) void {
+        self.pollCompletions();
+        if (self.ram_free_len > 0) return;
+        var picked: ?usize = null;
+        for (self.entries, 0..) |cand, pid| {
+            if (!cand.dirty and cand.has_disk and cand.ram_slot != NONE and cand.transfer == .idle and cand.pin_count == 0) {
+                if (cand.tier == .ram) {
+                    picked = pid;
+                    break;
+                }
+                if (picked == null and cand.tier == .vram) picked = pid;
+            }
+        }
+        const pid = picked orelse return;
+        const cand = &self.entries[pid];
+        self.freeRamSlot(cand.ram_slot);
+        cand.ram_slot = NONE;
+        if (cand.tier == .ram) cand.tier = .disk;
+    }
+
     fn stageDiskToRam(self: *VirtualPagePool, page_id: PageId) !void {
         const e = &self.entries[page_id];
         if (e.ram_slot != NONE) return;
         const fd = self.cfg.disk_fd orelse return error.Unsupported;
         if (!e.has_disk) return error.InvalidArgs;
+        if (self.ram_free_len == 0) self.reclaimCleanRamSlot();
         const rslot = try self.allocRamSlot();
         errdefer self.freeRamSlot(rslot);
         const dst = self.ramSlotSlice(rslot) orelse return error.Unsupported;
@@ -872,4 +893,60 @@ test "allocateLayerSlots handles skewed weights, clamping, and exact totals" {
     // Total exceeding capacity sum clamps cleanly
     allocateLayerSlots(100, &weights, &caps, &out);
     try std.testing.expectEqualSlices(usize, &caps, &out);
+}
+
+test "VirtualPagePool 3-tier read-only oversubscribed RAM reclaims clean disk-backed RAM slots" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_vpage_ro3_ut");
+    defer {
+        const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
+        if (dz) |d| {
+            @memcpy(d, tmp_dir);
+            _ = linux.rmdir(d.ptr);
+            allocator.free(d);
+        }
+        allocator.free(tmp_dir);
+    }
+    const disk_path = try std.fmt.allocPrintSentinel(allocator, "{s}/ro_spill.bin", .{tmp_dir}, 0);
+    defer {
+        _ = linux.unlink(disk_path.ptr);
+        allocator.free(disk_path);
+    }
+    const fd_rc = linux.open(disk_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
+    const fd: linux.fd_t = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    const page_bytes: usize = 256;
+    const num_pages: usize = 16;
+    var pool = try VirtualPagePool.init(allocator, null, null, .{
+        .page_bytes = page_bytes,
+        .num_pages = num_pages,
+        .num_vram_slots = 4,
+        .num_ram_slots = 6,
+        .disk_fd = fd,
+    });
+    defer pool.deinit();
+
+    var page_buf: [page_bytes]u8 = undefined;
+    for (0..num_pages) |pid| {
+        @memset(&page_buf, @as(u8, @intCast(0x20 + pid)));
+        const off = @as(u64, pid) * page_bytes;
+        try pwriteExactFd(fd, &page_buf, off);
+        pool.bindDiskPage(@intCast(pid), off);
+        if (pid < 6) {
+            const rs = try pool.allocRamSlot();
+            @memcpy(pool.ramSlotSlice(rs).?, &page_buf);
+            pool.bindRamPage(@intCast(pid), rs, false);
+        }
+    }
+
+    for (0..2) |_| {
+        for (0..num_pages) |pid| {
+            const va = try pool.ensureResident(@intCast(pid), null);
+            try std.testing.expectEqual(@as(u8, @intCast(0x20 + pid)), @as([*]const u8, @ptrFromInt(va))[0]);
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 0), pool.stats.evictions_dirty_d2h);
+    try std.testing.expect(pool.stats.bytes_disk_read > 0);
 }
