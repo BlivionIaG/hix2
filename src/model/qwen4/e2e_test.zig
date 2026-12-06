@@ -125,6 +125,91 @@ pub fn runQwen4ServerLoopbackCheck(
     try out.print("[PASS] qwen4_server_loopback (port={d} checks=3/3 health+models+chat_sse_done)\n", .{bound_port});
 }
 
+fn drainQwen4DeltasForPair(
+    allocator: std.mem.Allocator,
+    eng: *Qwen4Engine,
+    id0: u64,
+    out0: *std.ArrayList(u32),
+    done0: *bool,
+    id1: ?u64,
+    out1: ?*std.ArrayList(u32),
+    done1: ?*bool,
+) !void {
+    const ds = try eng.takeDeltas(allocator);
+    defer allocator.free(ds);
+    for (ds) |d| {
+        if (d.req_id == id0) {
+            if (!d.finished or d.finish_reason.len == 0 or d.completion_tokens > out0.items.len) {
+                try out0.append(allocator, d.token_id);
+            }
+            if (d.finished) done0.* = true;
+        } else if (id1 != null and d.req_id == id1.?) {
+            if (out1) |o1| {
+                if (!d.finished or d.finish_reason.len == 0 or d.completion_tokens > o1.items.len) {
+                    try o1.append(allocator, d.token_id);
+                }
+            }
+            if (done1) |dn1| {
+                if (d.finished) dn1.* = true;
+            }
+        }
+    }
+}
+
+fn runQwen4PromptAndCollect(
+    allocator: std.mem.Allocator,
+    eng: *Qwen4Engine,
+    prompt: []const u32,
+    max_tokens: u32,
+) ![]u32 {
+    var out = std.ArrayList(u32).empty;
+    errdefer out.deinit(allocator);
+    const id = try eng.enqueue(prompt, &.{}, .{ .max_tokens = max_tokens, .temperature = 0.0 }, null);
+    var done = false;
+    var guard: usize = 0;
+    while (!done) {
+        if (guard > 4096) return error.Timeout;
+        guard += 1;
+        _ = try eng.step();
+        try drainQwen4DeltasForPair(allocator, eng, id, &out, &done, null, null, null);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn runQwen4TwoStaggeredAndCollect(
+    allocator: std.mem.Allocator,
+    eng: *Qwen4Engine,
+    p0: []const u32,
+    p1: []const u32,
+    max_tokens: u32,
+    stagger_decode_steps: usize,
+) !struct { tok0: []u32, tok1: []u32 } {
+    var o0 = std.ArrayList(u32).empty;
+    errdefer o0.deinit(allocator);
+    var o1 = std.ArrayList(u32).empty;
+    errdefer o1.deinit(allocator);
+
+    const id0 = try eng.enqueue(p0, &.{}, .{ .max_tokens = max_tokens, .temperature = 0.0 }, null);
+    var d0 = false;
+    while (o0.items.len < stagger_decode_steps and !d0) {
+        _ = try eng.step();
+        try drainQwen4DeltasForPair(allocator, eng, id0, &o0, &d0, null, null, null);
+    }
+    const id1 = try eng.enqueue(p1, &.{}, .{ .max_tokens = max_tokens, .temperature = 0.0 }, null);
+    var d1 = false;
+    var guard: usize = 0;
+    while (!d0 or !d1) {
+        if (guard > 8192) return error.Timeout;
+        guard += 1;
+        _ = try eng.step();
+        try drainQwen4DeltasForPair(allocator, eng, id0, &o0, &d0, id1, &o1, &d1);
+    }
+    return .{
+        .tok0 = try o0.toOwnedSlice(allocator),
+        .tok1 = try o1.toOwnedSlice(allocator),
+    };
+}
+
 pub fn runTestQwen4E2E(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -137,7 +222,7 @@ pub fn runTestQwen4E2E(
 ) !void {
     const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_qwen4_e2e");
     defer {
-        inline for (.{ "config.json", "model.safetensors", "model.hix2pack" }) |fname| {
+        inline for (.{ "config.json", "model.safetensors", "model.hix2pack", "qwen4_kv_spill.bin" }) |fname| {
             if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_dir, fname }, 0)) |p| {
                 defer allocator.free(p);
                 _ = linux.unlink(p.ptr);
@@ -306,6 +391,240 @@ pub fn runTestQwen4E2E(
             return error.VerificationFailed;
         }
         try out.print("[PASS] qwen4_e2e_ple_ram_vs_disk (rel_l2={e:.3}, 3/3 tok exact)\n", .{disk_rel_l2});
+    }
+
+    // 6. Qwen4 3-tier Radix KV offload (VRAM -> Host RAM -> Disk -> RAM -> VRAM) parity
+    {
+        const spill_path = try std.fmt.allocPrint(allocator, "{s}/qwen4_kv_spill.bin", .{tmp_dir});
+        defer allocator.free(spill_path);
+
+        var p_a: [80]u32 = undefined;
+        var p_b: [80]u32 = undefined;
+        var p_c: [80]u32 = undefined;
+        for (0..80) |i| {
+            p_a[i] = @intCast(1 + (i * 17 + 13) % 120);
+            p_b[i] = @intCast(1 + (i * 29 + 47) % 120);
+            p_c[i] = @intCast(1 + (i * 43 + 89) % 120);
+        }
+
+        var eng_kv = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+            .max_seq_len = 128,
+            .max_chunk = 32,
+            .max_active_seqs = 2,
+            .served_model_name = "qwen4-e2e-kv3tier",
+            .ple_storage = .ram,
+            .kv_blocks_per_layer = 10,
+            .kv_offload_ram_slots = 4,
+            .kv_offload_disk_path = spill_path,
+        });
+        defer eng_kv.deinit();
+
+        const tok_a_cold = try runQwen4PromptAndCollect(allocator, eng_kv, &p_a, 4);
+        defer allocator.free(tok_a_cold);
+
+        const tok_b = try runQwen4PromptAndCollect(allocator, eng_kv, &p_b, 4);
+        defer allocator.free(tok_b);
+        const tok_c = try runQwen4PromptAndCollect(allocator, eng_kv, &p_c, 4);
+        defer allocator.free(tok_c);
+
+        if (eng_kv.total_kv_offload_demotions == 0 or eng_kv.kv_offload.?.stats.spills_to_disk == 0) {
+            try out.print("[FAIL] qwen4_kv_radix_offload_3tier: demotions={d} spills={d}\n", .{
+                eng_kv.total_kv_offload_demotions,
+                eng_kv.kv_offload.?.stats.spills_to_disk,
+            });
+            return error.VerificationFailed;
+        }
+
+        const hits_before = eng_kv.total_radix_hits;
+        const prom_before = eng_kv.total_kv_offload_promotions;
+        const saved_before = eng_kv.total_prefill_tokens_saved;
+        const tok_a_hot = try runQwen4PromptAndCollect(allocator, eng_kv, &p_a, 4);
+        defer allocator.free(tok_a_hot);
+
+        if (eng_kv.total_radix_hits <= hits_before or eng_kv.total_kv_offload_promotions <= prom_before or eng_kv.total_prefill_tokens_saved <= saved_before) {
+            try out.print("[FAIL] qwen4_kv_radix_offload_3tier: no hot reload hit (hits={d}->{d}, prom={d}->{d}, saved={d}->{d})\n", .{
+                hits_before,
+                eng_kv.total_radix_hits,
+                prom_before,
+                eng_kv.total_kv_offload_promotions,
+                saved_before,
+                eng_kv.total_prefill_tokens_saved,
+            });
+            return error.VerificationFailed;
+        }
+        if (!std.mem.eql(u32, tok_a_cold, tok_a_hot)) {
+            try out.print("[FAIL] qwen4_kv_radix_offload_3tier: parity mismatch cold={any} hot={any}\n", .{ tok_a_cold, tok_a_hot });
+            return error.VerificationFailed;
+        }
+        eng_kv.clearRadixCache();
+        const kvo = &eng_kv.kv_offload.?;
+        if (eng_kv.kv_pager.?.freeBlocksRemaining(0) != 10 or kvo.freeRamSlots() != 4 or kvo.freeDiskSlots() != kvo.max_disk_slots) {
+            try out.print("[FAIL] qwen4_kv_radix_offload_3tier: leak vram={d}/10 ram={d}/4 disk={d}/{d}\n", .{
+                eng_kv.kv_pager.?.freeBlocksRemaining(0),
+                kvo.freeRamSlots(),
+                kvo.freeDiskSlots(),
+                kvo.max_disk_slots,
+            });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] qwen4_kv_radix_offload_3tier (demotions={d} spills={d} promotions={d} hits={d} saved_tok={d}): exact=true\n", .{
+            eng_kv.total_kv_offload_demotions,
+            kvo.stats.spills_to_disk,
+            eng_kv.total_kv_offload_promotions,
+            eng_kv.total_radix_hits,
+            eng_kv.total_prefill_tokens_saved,
+        });
+    }
+
+    // 7. Qwen4 Live Preemption Swap-Out / Swap-In E2E Parity
+    {
+        var p0: [80]u32 = undefined;
+        var p1: [80]u32 = undefined;
+        for (0..80) |i| {
+            p0[i] = @intCast(1 + (i * 19 + 23) % 120);
+            p1[i] = @intCast(1 + (i * 37 + 61) % 120);
+        }
+
+        const base = blk: {
+            var eng_base = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+                .max_seq_len = 128,
+                .max_chunk = 32,
+                .max_active_seqs = 2,
+                .served_model_name = "qwen4-e2e-base",
+                .ple_storage = .ram,
+                .kv_blocks_per_layer = 48,
+            });
+            defer eng_base.deinit();
+
+            const res = try runQwen4TwoStaggeredAndCollect(allocator, eng_base, &p0, &p1, 20, 5);
+            if (eng_base.total_preemptions != 0) {
+                allocator.free(res.tok0);
+                allocator.free(res.tok1);
+                return error.VerificationFailed;
+            }
+            break :blk res;
+        };
+        defer allocator.free(base.tok0);
+        defer allocator.free(base.tok1);
+
+        var eng_swap = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+            .max_seq_len = 128,
+            .max_chunk = 32,
+            .max_active_seqs = 2,
+            .served_model_name = "qwen4-e2e-swap",
+            .ple_storage = .ram,
+            .kv_blocks_per_layer = 12,
+            .kv_offload_ram_slots = 32,
+        });
+        defer eng_swap.deinit();
+
+        const swapped = try runQwen4TwoStaggeredAndCollect(allocator, eng_swap, &p0, &p1, 20, 5);
+        defer allocator.free(swapped.tok0);
+        defer allocator.free(swapped.tok1);
+
+        if (eng_swap.total_preemptions == 0 or eng_swap.total_seq_swaps_out == 0 or eng_swap.total_seq_swaps_in == 0) {
+            try out.print("[FAIL] qwen4_kv_live_preempt_swap: preempts={d} swap_out={d} swap_in={d}\n", .{
+                eng_swap.total_preemptions,
+                eng_swap.total_seq_swaps_out,
+                eng_swap.total_seq_swaps_in,
+            });
+            return error.VerificationFailed;
+        }
+        if (!std.mem.eql(u32, base.tok0, swapped.tok0) or !std.mem.eql(u32, base.tok1, swapped.tok1)) {
+            try out.print("[FAIL] qwen4_kv_live_preempt_swap: token mismatch vs unpreempted baseline\n", .{});
+            return error.VerificationFailed;
+        }
+        eng_swap.clearRadixCache();
+        const kvo_sw = &eng_swap.kv_offload.?;
+        if (eng_swap.kv_pager.?.freeBlocksRemaining(0) != 12 or kvo_sw.freeRamSlots() != 32) {
+            try out.print("[FAIL] qwen4_kv_live_preempt_swap: leak vram={d}/12 ram={d}/32\n", .{
+                eng_swap.kv_pager.?.freeBlocksRemaining(0),
+                kvo_sw.freeRamSlots(),
+            });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] qwen4_kv_live_preempt_swap (preempts={d} swaps_out={d} swaps_in={d} ram_free={d}/32): exact=true\n", .{
+            eng_swap.total_preemptions,
+            eng_swap.total_seq_swaps_out,
+            eng_swap.total_seq_swaps_in,
+            kvo_sw.freeRamSlots(),
+        });
+    }
+
+    // 8. Combined MoE Expert Offload + KV Offload sharing async q_copy queue
+    {
+        var p_a: [80]u32 = undefined;
+        var p_b: [80]u32 = undefined;
+        for (0..80) |i| {
+            p_a[i] = @intCast(1 + (i * 11 + 5) % 120);
+            p_b[i] = @intCast(1 + (i * 31 + 71) % 120);
+        }
+
+        const cold_a = blk: {
+            var eng_ref = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+                .max_seq_len = 128,
+                .max_chunk = 32,
+                .max_active_seqs = 1,
+                .served_model_name = "qwen4-e2e-comb-ref",
+                .ple_storage = .ram,
+                .kv_blocks_per_layer = 24,
+            });
+            defer eng_ref.deinit();
+            break :blk try runQwen4PromptAndCollect(allocator, eng_ref, &p_a, 4);
+        };
+        defer allocator.free(cold_a);
+
+        var eng_comb = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+            .max_seq_len = 128,
+            .max_chunk = 32,
+            .max_active_seqs = 1,
+            .served_model_name = "qwen4-e2e-comb",
+            .ple_storage = .ram,
+            .moe_offload_vram_slots_per_layer = 6,
+            .moe_offload_ram_slots_per_layer = 16,
+            .moe_lookahead = true,
+            .kv_blocks_per_layer = 8,
+            .kv_offload_ram_slots = 16,
+        });
+        defer eng_comb.deinit();
+
+        const tok_a1 = try runQwen4PromptAndCollect(allocator, eng_comb, &p_a, 4);
+        defer allocator.free(tok_a1);
+        const tok_b = try runQwen4PromptAndCollect(allocator, eng_comb, &p_b, 4);
+        defer allocator.free(tok_b);
+        var p_c: [80]u32 = undefined;
+        for (0..80) |i| p_c[i] = @intCast(1 + (i * 53 + 97) % 120);
+        const tok_c = try runQwen4PromptAndCollect(allocator, eng_comb, &p_c, 4);
+        defer allocator.free(tok_c);
+        const tok_a2 = try runQwen4PromptAndCollect(allocator, eng_comb, &p_a, 4);
+        defer allocator.free(tok_a2);
+
+        const ep_stats = eng_comb.w.expert_pager.?.snapshotStats();
+        if (ep_stats.misses_h2d == 0 or ep_stats.evictions_clean == 0 or
+            eng_comb.total_kv_offload_demotions == 0 or eng_comb.total_kv_offload_promotions == 0)
+        {
+            try out.print("[FAIL] qwen4_combined_moe_and_kv_offload: moe_miss={d} moe_evict={d} kv_demote={d} kv_prom={d}\n", .{
+                ep_stats.misses_h2d,
+                ep_stats.evictions_clean,
+                eng_comb.total_kv_offload_demotions,
+                eng_comb.total_kv_offload_promotions,
+            });
+            return error.VerificationFailed;
+        }
+        if (!std.mem.eql(u32, cold_a, tok_a1) or !std.mem.eql(u32, cold_a, tok_a2)) {
+            try out.print("[FAIL] qwen4_combined_moe_and_kv_offload: parity mismatch ref={any} a1={any} a2={any}\n", .{ cold_a, tok_a1, tok_a2 });
+            return error.VerificationFailed;
+        }
+        eng_comb.clearRadixCache();
+        if (eng_comb.kv_pager.?.freeBlocksRemaining(0) != 8 or eng_comb.kv_offload.?.freeRamSlots() != 16) {
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] qwen4_combined_moe_and_kv_offload (moe_miss={d} moe_evict={d} kv_demote={d} kv_prom={d}): exact=true\n", .{
+            ep_stats.misses_h2d,
+            ep_stats.evictions_clean,
+            eng_comb.total_kv_offload_demotions,
+            eng_comb.total_kv_offload_promotions,
+        });
     }
     try out.flush();
 }
