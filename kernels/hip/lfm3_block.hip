@@ -19,6 +19,18 @@ __device__ __forceinline__ float lfm3_block_sum_256(float v, float* s_red) {
 
 } // namespace
 
+// out[t,:] = embed[ids[t],:]      grid=(M), block=(256); hidden even.
+extern "C" __global__ __launch_bounds__(256)
+void hix2_lfm3_embed_gather_f16(Hix2Lfm3EmbedArgs a) {
+    G_CPTR(uint32_t) __restrict__ src = reinterpret_cast<G_CPTR(uint32_t)>(a.embed_va);
+    G_CPTR(uint32_t) __restrict__ ids = reinterpret_cast<G_CPTR(uint32_t)>(a.ids_va);
+    G_PTR(uint32_t) __restrict__ dst = reinterpret_cast<G_PTR(uint32_t)>(a.out_va);
+    const uint32_t words = a.hidden / 2u;
+    const uint64_t row = static_cast<uint64_t>(ids[blockIdx.x]) * words;
+    const uint64_t o = static_cast<uint64_t>(blockIdx.x) * words;
+    for (uint32_t i = threadIdx.x; i < words; i += 256u) dst[o + i] = src[row + i];
+}
+
 // out[t,:] = (resid ? resid[t,:] : 0) + rmsnorm(x[t,:]) * w      grid=(M), block=(256)
 // resid may alias out (in-place residual add). Sandwich norms use resid != null.
 extern "C" __global__ __launch_bounds__(256)

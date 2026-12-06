@@ -74,6 +74,14 @@ struct Hix2Lfm3AttnArgs {
     uint32_t n_splits; /* split-K chunks per (token, head); set by the launcher */
 };
 
+struct Hix2Lfm3EmbedArgs {
+    uint64_t embed_va; /* [vocab, hidden] f16 */
+    uint64_t ids_va;   /* [m] u32 */
+    uint64_t out_va;   /* [m, hidden] f16 */
+    uint32_t hidden;
+    uint32_t m_tokens;
+};
+
 #ifdef __cplusplus
 }
 #endif

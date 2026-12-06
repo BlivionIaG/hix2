@@ -236,6 +236,7 @@ pub fn build(b: *std.Build) void {
     });
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/lfm3_block.hip", "lfm3_block", isa_audit_step, &.{
+        .{ .name = "hix2_lfm3_embed_gather_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_lfm3_rmsnorm_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_lfm3_swiglu_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_lfm3_short_conv_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },

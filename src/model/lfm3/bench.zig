@@ -32,30 +32,28 @@ pub fn runBench(
     var pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer pack.deinit();
     const w = try runner.loadWeights(allocator, device, &arena, &pack);
-    var rn = try runner.Runner.init(allocator, device, q, sig, k, w, &arena, tokens, tokens + 64);
+    var rn = try runner.Runner.init(allocator, device, q, sig, k, w, &arena, tokens, 1);
+    const st = try runner.SeqState.init(allocator, device, &arena, tokens + 64);
     const h = try arena.alloc(@as(usize, tokens) * C.hidden * 2, 256);
-    const rows = try allocator.alloc(u16, @as(usize, tokens) * C.hidden);
-    defer allocator.free(rows);
-    for (0..tokens) |t| {
-        const id: usize = (t * 7919 + 13) % C.vocab_size;
-        try device.copyD2H(std.mem.sliceAsBytes(rows[t * C.hidden ..][0..C.hidden]), arena.buf, w.embed.offset + id * C.hidden * 2);
-    }
-    try arena.copyIn(device, h, std.mem.sliceAsBytes(rows));
+    const ids = try allocator.alloc(u32, tokens);
+    defer allocator.free(ids);
+    for (ids, 0..) |*id, t| id.* = @intCast((t * 7919 + 13) % C.vocab_size);
+    try rn.embed(&arena, ids, h.va);
     try out.print("[lfm3-bench] weights+state {d:.2} GiB, {d} tokens\n", .{ @as(f64, @floatFromInt(arena.usedBytes())) / (1024.0 * 1024.0 * 1024.0), tokens });
 
-    try rn.forward(h.va, tokens, 0, null); // warm-up
+    try rn.forward(&st, h.va, tokens, 0, null); // warm-up
     var best: f64 = std.math.inf(f64);
     for (0..iters) |_| {
-        try arena.copyIn(device, h, std.mem.sliceAsBytes(rows));
+        try rn.embed(&arena, ids, h.va);
         const t0 = std.Io.Timestamp.now(io, .awake);
-        try rn.forward(h.va, tokens, 0, null);
+        try rn.forward(&st, h.va, tokens, 0, null);
         best = @min(best, ms(io, t0));
     }
     try out.print("  prefill {d} tok: {d:.1} ms  ({d:.0} tok/s)\n", .{ tokens, best, @as(f64, @floatFromInt(tokens)) * 1000.0 / best });
     var dbest: f64 = std.math.inf(f64);
     for (0..iters) |i| {
         const t0 = std.Io.Timestamp.now(io, .awake);
-        try rn.forward(h.va, 1, tokens + @as(u32, @intCast(i % 32)), null);
+        try rn.forward(&st, h.va, 1, tokens + @as(u32, @intCast(i % 32)), null);
         dbest = @min(dbest, ms(io, t0));
     }
     try out.print("  decode step (ctx {d}): {d:.2} ms ({d:.1} tok/s, backbone only)\n", .{ tokens, dbest, 1000.0 / dbest });

@@ -97,18 +97,17 @@ pub fn runGolden(
     var pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer pack.deinit();
     const w = try runner.loadWeights(allocator, device, &arena, &pack);
-    var rn = try runner.Runner.init(allocator, device, q, sig, k, w, &arena, T, 2048);
+    var rn = try runner.Runner.init(allocator, device, q, sig, k, w, &arena, T, 1);
+    const st = try runner.SeqState.init(allocator, device, &arena, 2048);
     try out.print("[lfm3-golden] {d} tokens, weights+state {d:.2} GiB\n", .{ T, @as(f64, @floatFromInt(arena.usedBytes())) / (1024.0 * 1024.0 * 1024.0) });
 
-    // Embedding gather (host) -> h
+    // Device embedding gather -> h
     const h_slice = try arena.alloc(@as(usize, T) * C.hidden * 2, 256);
-    const rows = try allocator.alloc(u16, @as(usize, T) * C.hidden);
-    defer allocator.free(rows);
-    for (ids, 0..) |id, t| {
-        const off: usize = @as(usize, @intCast(id)) * C.hidden * 2;
-        try device.copyD2H(std.mem.sliceAsBytes(rows[t * C.hidden ..][0..C.hidden]), arena.buf, w.embed.offset + off);
-    }
-    try arena.copyIn(device, h_slice, std.mem.sliceAsBytes(rows));
+    const ids32 = try allocator.alloc(u32, T);
+    defer allocator.free(ids32);
+    for (ids, ids32) |id, *o| o.* = @intCast(id);
+    try rn.embed(&arena, ids32, h_slice.va);
+    try rn.sync();
 
     var ctx = Ctx{
         .allocator = allocator,
@@ -126,7 +125,7 @@ pub fn runGolden(
     const emb = try stat(&ctx, h_slice.va, T, golden[0]);
     try out.print("  embeddings rel_l2={e:.3} max_abs={e:.3}\n", .{ emb.rel_l2, emb.max_abs });
 
-    try rn.forward(h_slice.va, T, 0, .{ .ctx = &ctx, .on_layer = onLayer });
+    try rn.forward(&st, h_slice.va, T, 0, .{ .ctx = &ctx, .on_layer = onLayer });
 
     const logits_va = (try arena.alloc(@as(usize, C.vocab_size) * 4, 256)).va;
     try rn.logitsLast(h_slice.va, T, logits_va);

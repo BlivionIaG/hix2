@@ -33,6 +33,7 @@ const qwen4_e2e_test = @import("model/qwen4/e2e_test.zig");
 const lfm3_test = @import("model/lfm3/test_ops.zig");
 const lfm3_golden = @import("model/lfm3/golden_test.zig");
 const lfm3_bench = @import("model/lfm3/bench.zig");
+const lfm3_engine = @import("model/lfm3/engine.zig");
 const cfg = @import("model/inkling2/config.zig").Inkling2Config;
 const decode = @import("model/inkling2/decode.zig");
 const decode_test = @import("model/inkling2/decode_test.zig");
@@ -1077,7 +1078,34 @@ pub fn main(init: std.process.Init) !void {
                     );
                     try qwen4_e2e_test.runRealQwen4Suite(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, ple_storage, out);
                 }
-                if ((run_test_server or run_serve) and active_model_cfg.arch == .qwen4_moe) {
+                if (run_serve and active_model_cfg.arch == .lfm3_omni) {
+                    try cli_serve.runLfm3Serve(.{
+                        .allocator = allocator,
+                        .io = io,
+                        .device = device,
+                        .q = q,
+                        .sig = &sig,
+                        .hsaco_dir = hsaco_dir,
+                        .topo = topo,
+                        .mem_kind = mem_kind,
+                        .pack_file_path = pack_file_path,
+                        .tokenizer_path = tokenizer_path,
+                        .served_model_name = served_model_name,
+                        .active_model_cfg = active_model_cfg,
+                        .default_eos_id = default_eos_id,
+                        .tp_world = tp_world,
+                        .gpu_mem_util = gpu_mem_util,
+                        .max_seq_len_opt = max_seq_len_opt,
+                        .prefill_chunk_opt = prefill_chunk_opt,
+                        .max_active_seqs = max_active_seqs,
+                        .max_conns = max_conns,
+                        .max_header_kb = max_header_kb,
+                        .max_body_mb = max_body_mb,
+                        .serve_host = serve_host,
+                        .serve_port = serve_port,
+                        .run_serve = run_serve,
+                    }, out);
+                } else if ((run_test_server or run_serve) and active_model_cfg.arch == .qwen4_moe) {
                     try cli_serve.runQwen4ServeOrLoopback(.{
                         .allocator = allocator,
                         .io = io,
@@ -1335,6 +1363,7 @@ test {
     _ = lfm3_test;
     _ = lfm3_golden;
     _ = lfm3_bench;
+    _ = lfm3_engine;
     _ = @import("model/lfm3/config.zig");
     _ = @import("model/lfm3/pack.zig");
     _ = @import("model/lfm3/pack_test.zig");
