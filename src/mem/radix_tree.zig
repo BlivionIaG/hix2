@@ -298,6 +298,11 @@ pub const RadixTree = struct {
                 }
             }
             if (need_vram) {
+                if (store.freeRamSlots() == 0 and promoted_ram_slots.items.len > 0) {
+                    try store.finishPromoteBatch(q_compute, promoted_ram_slots.items);
+                    promoted_ram_slots.clearRetainingCapacity();
+                    try store.drainAll();
+                }
                 _ = try self.demoteLruToOffload(pager, store, 1);
                 var still_short = false;
                 for (layers) |fv| {
@@ -326,13 +331,15 @@ pub const RadixTree = struct {
             }
 
             if (self.nodes.items[nid].tier == .disk) {
+                if (store.freeRamSlots() == 0 and promoted_ram_slots.items.len > 0) {
+                    try store.finishPromoteBatch(q_compute, promoted_ram_slots.items);
+                    promoted_ram_slots.clearRetainingCapacity();
+                    try store.drainAll();
+                }
                 if (store.freeRamSlots() == 0) {
                     store.pollCompletions();
                     if (store.freeRamSlots() == 0 and store.pending_batches.items.len > 0) {
-                        _ = store.allocRamSlot() catch |err| blk: {
-                            if (err != error.OutOfMemory) return err;
-                            break :blk vpage.NONE;
-                        };
+                        try store.drainAll();
                     }
                     if (store.freeRamSlots() == 0) {
                         if (!try self.spillColdestRamNodeToDisk(store, matched_nids.items[lb..])) {
