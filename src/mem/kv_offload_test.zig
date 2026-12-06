@@ -362,9 +362,9 @@ pub fn runTestKvOffload(
     // 4. Live Preemption Swap-Out / Swap-In E2E Parity (VRAM Pressure on .decoding slot)
     // -----------------------------------------------------------------------
     {
-        var p0: [96]u32 = undefined;
-        var p1: [96]u32 = undefined;
-        for (0..96) |i| {
+        var p0: [112]u32 = undefined;
+        var p1: [112]u32 = undefined;
+        for (0..112) |i| {
             p0[i] = @intCast((i * 19 + 23) % (decode.VOCAB_SIZE - 32) + 8);
             p1[i] = @intCast((i * 37 + 151) % (decode.VOCAB_SIZE - 32) + 8);
         }
@@ -379,7 +379,7 @@ pub fn runTestKvOffload(
         }, p3_k, bk, null);
         defer eng_base.deinit();
 
-        const base = try runTwoStaggeredAndCollect(allocator, &eng_base, &p0, &p1, 20, 4);
+        const base = try runTwoStaggeredAndCollect(allocator, &eng_base, &p0, &p1, 20, 5);
         defer allocator.free(base.tok0);
         defer allocator.free(base.tok1);
         if (eng_base.total_preemptions != 0) return error.VerificationFailed;
@@ -388,14 +388,14 @@ pub fn runTestKvOffload(
             .kv_mode = .int8_per32,
             .speculator_mode = .none,
             .prefill_chunk = 32,
-            .blocks_per_visit = 14,
+            .blocks_per_visit = 16,
             .max_seq_len = 512,
             .max_active_seqs = 2,
             .kv_offload_ram_mb = 16,
         }, p3_k, bk, null);
         defer eng_swap.deinit();
 
-        const swapped = try runTwoStaggeredAndCollect(allocator, &eng_swap, &p0, &p1, 20, 4);
+        const swapped = try runTwoStaggeredAndCollect(allocator, &eng_swap, &p0, &p1, 20, 5);
         defer allocator.free(swapped.tok0);
         defer allocator.free(swapped.tok1);
 
@@ -411,8 +411,8 @@ pub fn runTestKvOffload(
             return error.VerificationFailed;
         }
         eng_swap.clearRadixCache();
-        if (eng_swap.m.pager.freeBlocksRemaining(5) != 14) {
-            try out.print("[FAIL] kv_offload_live_preempt_swap: VRAM block leak ({d}/14)\n", .{eng_swap.m.pager.freeBlocksRemaining(5)});
+        if (eng_swap.m.pager.freeBlocksRemaining(5) != 16) {
+            try out.print("[FAIL] kv_offload_live_preempt_swap: VRAM block leak ({d}/16)\n", .{eng_swap.m.pager.freeBlocksRemaining(5)});
             return error.VerificationFailed;
         }
 
