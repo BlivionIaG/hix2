@@ -59,6 +59,7 @@ pub const Qwen4Kernels = struct {
     v5_unrot_out128: hal.KernelDesc,
     v5_gemv_a8: hal.KernelDesc,
     v5_gemm_a8: hal.KernelDesc,
+    v5_gemm_a8_bn64: hal.KernelDesc,
     moe_sort_tiles: hal.KernelDesc,
 };
 
@@ -102,6 +103,7 @@ pub fn loadQwen4Kernels(
         .v5_unrot_out128 = try device.getKernel(v5_mod, "hix2_v5_unrot_out_128"),
         .v5_gemv_a8 = try device.getKernel(v5_mod, "hix2_v5_gemv_a8"),
         .v5_gemm_a8 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8"),
+        .v5_gemm_a8_bn64 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bn64"),
         .moe_sort_tiles = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
     };
 }
@@ -1169,6 +1171,16 @@ pub const Qwen4Engine = struct {
         try self.device.submitKernel(self.q, self.k.dense_gemv, .{ (n_rows + 1) / 2, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null);
     }
 
+    fn submitV5DenseGemm(self: *Qwen4Engine, m_tokens: u32, g_r: u32, args: abi.Hix2V5GemmA8Args) !void {
+        const gx: u32 = (m_tokens + 31) / 32;
+        const gy4: u32 = (g_r + 3) / 4;
+        if (gx * gy4 < 96) {
+            try self.device.submitKernel(self.q, self.k.v5_gemm_a8_bn64, .{ gx, g_r, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&args), null);
+        } else {
+            try self.device.submitKernel(self.q, self.k.v5_gemm_a8, .{ gx, gy4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null);
+        }
+    }
+
     fn submitV5Dense(
         self: *Qwen4Engine,
         x_va: u64,
@@ -1231,7 +1243,7 @@ pub const Qwen4Engine = struct {
                 .out_f32 = if (out_f32) 1 else 0,
                 .pad = 0,
             };
-            try self.device.submitKernel(self.q, self.k.v5_gemm_a8, .{ (m_tokens + 31) / 32, (g_r + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_args), null);
+            try self.submitV5DenseGemm(m_tokens, g_r, mm_args);
         }
 
         if (d0.rot_out > 1) {
@@ -1868,7 +1880,7 @@ pub const Qwen4Engine = struct {
                     .out_f32 = 0,
                     .pad = 0,
                 };
-                try self.device.submitKernel(self.q, self.k.v5_gemm_a8, .{ (m + 31) / 32, (gr_sh_dn + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sd_mm), null);
+                try self.submitV5DenseGemm(m, gr_sh_dn, sd_mm);
             }
             if (lw.moe.sh_down.desc0.rot_out > 1) {
                 const u_sh = abi.Hix2UnrotOut128Args{

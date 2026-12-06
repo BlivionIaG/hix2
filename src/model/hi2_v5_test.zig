@@ -12,6 +12,7 @@ pub const Hi2V5Kernels = struct {
     unrot_out_128: hal.KernelDesc,
     gemv_a8: hal.KernelDesc,
     gemm_a8: hal.KernelDesc,
+    gemm_a8_bn64: hal.KernelDesc,
     sort_tiles_prefill: hal.KernelDesc,
 };
 
@@ -29,6 +30,7 @@ pub fn loadHi2V5Kernels(
         .unrot_out_128 = try device.getKernel(v5_mod, "hix2_v5_unrot_out_128"),
         .gemv_a8 = try device.getKernel(v5_mod, "hix2_v5_gemv_a8"),
         .gemm_a8 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8"),
+        .gemm_a8_bn64 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bn64"),
         .sort_tiles_prefill = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
     };
 }
@@ -521,7 +523,11 @@ fn runDenseV5Case(
         };
         const gx = (m_tokens + 31) / 32;
         const gy = (g_r + 3) / 4;
-        try device.submitKernel(q, k.gemm_a8, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
+        if (gx * gy < 96) {
+            try device.submitKernel(q, k.gemm_a8_bn64, .{ gx, g_r, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
+        } else {
+            try device.submitKernel(q, k.gemm_a8, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
+        }
         try device.waitSignal(q, sig, 5_000_000_000);
     } else {
         const d_args = abi.Hix2V5GemvA8Args{
@@ -606,7 +612,13 @@ fn runDenseV5Case(
                     .out_f32 = 0,
                     .pad = 0,
                 };
-                try device.submitKernel(q, k.gemm_a8, .{ (m_tokens + 31) / 32, (g_r + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
+                const gx = (m_tokens + 31) / 32;
+                const gy = (g_r + 3) / 4;
+                if (gx * gy < 96) {
+                    try device.submitKernel(q, k.gemm_a8_bn64, .{ gx, g_r, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
+                } else {
+                    try device.submitKernel(q, k.gemm_a8, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
+                }
             } else {
                 const d_args = abi.Hix2V5GemvA8Args{
                     .x_i8_va = x_i8_dev.va,
@@ -887,6 +899,7 @@ pub fn runTestHi2V5(
     // 4. gemm_a8: dense mixed rot256/rot128, dense plain8 + bench, routed E=256, routed E=512, partial R=288
     try runDenseV5Case(allocator, device, q, sig, k, &arena, 512, 512, 64, 256, 128, &mixed_pat, true, true, false, true, 0, "gemm_mixed_m64", out);
     try runDenseV5Case(allocator, device, q, sig, k, &arena, 2048, 2048, 64, 128, 1, &plain8_pat, false, false, false, true, 50, "gemm_plain8_m64", out);
+    try runDenseV5Case(allocator, device, q, sig, k, &arena, 2048, 2048, 256, 128, 1, &plain8_pat, false, false, false, true, 50, "gemm_plain8_m256", out);
     try runDenseV5Case(allocator, device, q, sig, k, &arena, 288, 512, 32, 128, 1, &mixed_pat, false, false, false, true, 0, "gemm_partial_r288", out);
     try runRoutedMoeV5Case(allocator, device, q, sig, k, &arena, 16, 8, 256, 1024, 2048, 8, 1, &i4_pat, true, "gemm_routed_e256_w13", out);
     try runRoutedMoeV5Case(allocator, device, q, sig, k, &arena, 8, 8, 512, 512, 512, 8, 1, &mixed_pat, true, "gemm_routed_e512_w13", out);

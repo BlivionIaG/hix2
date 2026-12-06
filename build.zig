@@ -213,6 +213,12 @@ pub fn build(b: *std.Build) void {
             .require_insns = if (is_rdna3) &.{ "v_perm_b32", WMMA_IU8 } else &.{ "v_perm_b32", DOT4_I8 },
             .forbid_insns = &.{"flat_load_"},
         },
+        .{
+            .name = "hix2_v5_gemm_a8_bn64",
+            .max_vgprs = "192",
+            .require_insns = if (is_rdna3) &.{ "v_perm_b32", WMMA_IU8 } else &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"flat_load_"},
+        },
     });
 
     // Qwen4-35B-A3B Kernel Modules
