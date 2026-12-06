@@ -233,6 +233,24 @@ const VramSnapSlot = struct {
     snaps: [abi.HIX2_TP_MAX_WORLD]prefill.VramSeqSnapshot = undefined,
 };
 
+pub const SwappedSeqState = struct {
+    world: u32 = 1,
+    num_full_blocks: usize = 0,
+    swa_blocks: usize = 0,
+    seq_pos: u32 = 0,
+    last_tok: u32 = 0,
+    prefill_cursor: usize = 0,
+    max_new_tokens: u32 = 0,
+    shared_prefix_len: usize = 0,
+    prefix_snap_target: usize = 0,
+    next_snap_checkpoint: usize = 0,
+    snap_step: usize = 0,
+    generated: std.ArrayList(u32) = .empty,
+    last_taps_bf16: []u16 = &.{},
+    swapped_kv: [abi.HIX2_TP_MAX_WORLD]KvOffloadMod.SwappedSeq = undefined,
+    snaps: [abi.HIX2_TP_MAX_WORLD]prefill.SeqPrefixSnapshot = undefined,
+};
+
 pub const PendingQueueItem = struct {
     req_id: u64,
     prompt_tokens: []u32,
@@ -241,6 +259,7 @@ pub const PendingQueueItem = struct {
     eos_token_id: ?u32,
     prior_generated: usize = 0,
     orig_prompt_tokens: usize = 0,
+    swapped: ?SwappedSeqState = null,
 };
 
 pub const ContinuousBatchEngine = struct {
@@ -296,6 +315,8 @@ pub const ContinuousBatchEngine = struct {
     total_radix_evictions: u64 = 0,
     total_kv_offload_demotions: u64 = 0,
     total_kv_offload_promotions: u64 = 0,
+    total_seq_swaps_out: u64 = 0,
+    total_seq_swaps_in: u64 = 0,
     total_ragged_steps: u64 = 0,
     total_requests_completed: u64 = 0,
     total_requests_cancelled: u64 = 0,
@@ -853,6 +874,7 @@ pub const ContinuousBatchEngine = struct {
             }
         }
         for (self.waiting.items) |*wi| {
+            if (wi.swapped) |*sw| self.freeSwappedSeqState(sw);
             self.allocator.free(wi.prompt_tokens);
             for (wi.images) |*im| im.deinit();
             self.allocator.free(wi.images);
@@ -1089,11 +1111,37 @@ pub const ContinuousBatchEngine = struct {
         }
     }
 
+    fn rankOffloadStore(self: *ContinuousBatchEngine, rank: usize) ?*KvOffloadMod.KvOffloadStore {
+        if (rank == 0) {
+            return if (self.kv_offload) |*kvo| &kvo.store else null;
+        }
+        if (self.tp) |*tp| {
+            return if (tp.kv_offloads[rank]) |*kr| &kr.store else null;
+        }
+        return null;
+    }
+
+    fn freeSwappedSeqState(self: *ContinuousBatchEngine, sw: *SwappedSeqState) void {
+        const w: usize = @intCast(sw.world);
+        for (0..w) |r| {
+            if (self.rankOffloadStore(r)) |st_r| {
+                st_r.freeSwappedSeq(self.allocator, &sw.swapped_kv[r]);
+            }
+            sw.snaps[r].deinit(self.allocator);
+        }
+        sw.generated.deinit(self.allocator);
+        if (sw.last_taps_bf16.len > 0) {
+            self.allocator.free(sw.last_taps_bf16);
+            sw.last_taps_bf16 = &.{};
+        }
+    }
+
     pub fn cancelRequest(self: *ContinuousBatchEngine, req_id: u64) bool {
         if (req_id == 0) return false;
         for (self.waiting.items, 0..) |wi, idx| {
             if (wi.req_id == req_id) {
-                const removed = self.waiting.orderedRemove(idx);
+                var removed = self.waiting.orderedRemove(idx);
+                if (removed.swapped) |*sw| self.freeSwappedSeqState(sw);
                 self.allocator.free(removed.prompt_tokens);
                 for (removed.images) |*im| im.deinit();
                 self.allocator.free(removed.images);
@@ -1270,6 +1318,80 @@ pub const ContinuousBatchEngine = struct {
         if (!sl.in_use) return;
         self.stopAllPersistentWorkers();
 
+        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        const num_full_blocks: usize = if (sl.seq_pos > 0)
+            (@as(usize, sl.seq_pos) + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE
+        else
+            0;
+
+        var can_live_swap = (self.kv_offload != null and sl.phase == .decoding and num_full_blocks > 0 and !sl.has_vision and self.dm == null);
+        if (can_live_swap) {
+            for (0..w) |r| {
+                const st_r = self.rankOffloadStore(r) orelse {
+                    can_live_swap = false;
+                    break;
+                };
+                if (st_r.freeRamSlots() + st_r.freeDiskSlots() < num_full_blocks) {
+                    can_live_swap = false;
+                    break;
+                }
+            }
+        }
+
+        if (can_live_swap) {
+            var sw = SwappedSeqState{
+                .world = @intCast(w),
+                .num_full_blocks = num_full_blocks,
+                .seq_pos = sl.seq_pos,
+                .last_tok = sl.last_tok,
+                .prefill_cursor = sl.prefill_cursor,
+                .max_new_tokens = sl.max_new_tokens,
+                .shared_prefix_len = sl.shared_prefix_len,
+                .prefix_snap_target = sl.prefix_snap_target,
+                .next_snap_checkpoint = sl.next_snap_checkpoint,
+                .snap_step = sl.snap_step,
+                .generated = sl.generated,
+                .last_taps_bf16 = sl.last_taps_bf16,
+            };
+            var snaps_saved: usize = 0;
+            errdefer for (0..snaps_saved) |r| sw.snaps[r].deinit(self.allocator);
+            for (0..w) |r| {
+                const m_r: *const decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
+                sw.snaps[r] = try prefill.SeqPrefixSnapshot.init(self.allocator, m_r, sl.seq_pos);
+                snaps_saved = r + 1;
+                try sw.snaps[r].saveFromSeq(m_r, slot_idx);
+            }
+            sw.swa_blocks = sw.snaps[0].swa_num_blocks;
+
+            var kv_saved: usize = 0;
+            errdefer for (0..kv_saved) |r| {
+                if (self.rankOffloadStore(r)) |st_r| st_r.freeSwappedSeq(self.allocator, &sw.swapped_kv[r]);
+            };
+            for (0..w) |r| {
+                const m_r: *decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
+                const st_r = self.rankOffloadStore(r).?;
+                sw.swapped_kv[r] = try st_r.offloadSeqToRam(self.allocator, m_r.pager.kvPager(), self.radix.trackedLayers(), slot_idx, num_full_blocks);
+                kv_saved = r + 1;
+            }
+
+            const item = PendingQueueItem{
+                .req_id = sl.req_id,
+                .prompt_tokens = sl.prompt_tokens,
+                .images = try self.allocator.alloc(mm.DecodedImage, 0),
+                .sampling = sl.sampling,
+                .eos_token_id = sl.eos_token_id,
+                .prior_generated = sl.prior_generated,
+                .orig_prompt_tokens = sl.displayPromptTokens(),
+                .swapped = sw,
+            };
+            try self.waiting.insert(self.allocator, 0, item);
+            self.releaseSlotVisPool(sl);
+            sl.* = .{};
+            self.total_preemptions += 1;
+            self.total_seq_swaps_out += 1;
+            return;
+        }
+
         const gen_len = sl.generated.items.len;
         const orig_p = sl.displayPromptTokens();
         const combined = try self.allocator.alloc(u32, sl.prompt_tokens.len + gen_len);
@@ -1299,7 +1421,6 @@ pub const ContinuousBatchEngine = struct {
 
         self.m.pager.freeSequence(slot_idx);
         if (self.tp) |*tp| {
-            const w: usize = @intCast(tp.world);
             for (1..w) |r| tp.models[r].pager.freeSequence(slot_idx);
         }
         self.allocator.free(sl.prompt_tokens);
@@ -1504,6 +1625,42 @@ pub const ContinuousBatchEngine = struct {
         vis_slot: ?usize,
         n_vis_cells: u32,
     ) !void {
+        if (item.swapped) |*sw| {
+            const w: usize = @intCast(sw.world);
+            for (0..w) |r| {
+                const m_r: *decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
+                const q_r = if (r == 0) self.q else self.tp.?.queues[r];
+                const st_r = self.rankOffloadStore(r).?;
+                try st_r.restoreSeqFromRam(self.allocator, m_r.pager.kvPager(), self.radix.trackedLayers(), q_r, s_idx, &sw.swapped_kv[r]);
+                try sw.snaps[r].restoreToSeq(m_r, s_idx);
+                try m_r.pager.syncTablesToDevice(m_r.device, &m_r.arena);
+                sw.snaps[r].deinit(self.allocator);
+            }
+            self.slots[s_idx] = .{
+                .in_use = true,
+                .req_id = item.req_id,
+                .phase = .decoding,
+                .prompt_tokens = item.prompt_tokens,
+                .orig_prompt_tokens = item.orig_prompt_tokens,
+                .prior_generated = item.prior_generated,
+                .prefix_snap_target = sw.prefix_snap_target,
+                .next_snap_checkpoint = sw.next_snap_checkpoint,
+                .snap_step = sw.snap_step,
+                .prefill_cursor = sw.prefill_cursor,
+                .seq_pos = sw.seq_pos,
+                .last_tok = sw.last_tok,
+                .max_new_tokens = sw.max_new_tokens,
+                .generated = sw.generated,
+                .sampling = item.sampling,
+                .shared_prefix_len = sw.shared_prefix_len,
+                .eos_token_id = item.eos_token_id,
+                .last_taps_bf16 = sw.last_taps_bf16,
+            };
+            item.swapped = null;
+            self.total_seq_swaps_in += 1;
+            return;
+        }
+
         try self.zeroSeqConvStates(s_idx);
 
         var start_pos: usize = 0;
@@ -1759,14 +1916,26 @@ pub const ContinuousBatchEngine = struct {
                 }
             }
             const s_idx = free_slot orelse break;
-            const peek_blks = @max(@as(usize, 2), (self.waiting.items[0].prompt_tokens.len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE);
             const res_blks = self.reservedPrefillBlocks();
-            var eff_free = self.m.pager.freeBlocksRemaining(5) -| res_blks;
-            if (eff_free < peek_blks) {
-                _ = self.evictRadixLruAllRanks(peek_blks - eff_free);
-                eff_free = self.m.pager.freeBlocksRemaining(5) -| res_blks;
+            if (self.waiting.items[0].swapped) |*sw| {
+                const need_full = sw.num_full_blocks + 2;
+                const need_swa = sw.swa_blocks + 2;
+                var eff_free = self.m.pager.freeBlocksRemaining(5) -| res_blks;
+                if (eff_free < need_full) {
+                    _ = self.evictRadixLruAllRanks(need_full - eff_free);
+                    eff_free = self.m.pager.freeBlocksRemaining(5) -| res_blks;
+                }
+                const free_swa = self.m.pager.freeBlocksRemaining(0);
+                if ((eff_free < need_full or free_swa < need_swa) and self.activeSlotCount() > 0) break;
+            } else {
+                const peek_blks = @max(@as(usize, 2), (self.waiting.items[0].prompt_tokens.len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE);
+                var eff_free = self.m.pager.freeBlocksRemaining(5) -| res_blks;
+                if (eff_free < peek_blks) {
+                    _ = self.evictRadixLruAllRanks(peek_blks - eff_free);
+                    eff_free = self.m.pager.freeBlocksRemaining(5) -| res_blks;
+                }
+                if (eff_free < peek_blks and self.activeSlotCount() > 0) break;
             }
-            if (eff_free < peek_blks and self.activeSlotCount() > 0) break;
 
             var item = self.waiting.orderedRemove(0);
             defer {

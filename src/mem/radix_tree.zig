@@ -17,6 +17,9 @@ pub const RadixNode = struct {
     pinned_snapshot_slot: ?u32,
     tier: vpage.Tier = .vram,
     offload_slot: u32 = vpage.NONE,
+    protected: bool = false,
+    hit_count: u32 = 1,
+    depth: u16 = 0,
     alive: bool,
 };
 
@@ -43,6 +46,8 @@ pub const RadixTree = struct {
     cached_blocks: usize,
     offloaded_ram_blocks: usize = 0,
     offloaded_disk_blocks: usize = 0,
+    protected_vram_count: usize = 0,
+    protected_vram_pct: u8 = 75,
 
     pub fn initWithLayers(allocator: std.mem.Allocator, layers: []const usize) RadixTree {
         std.debug.assert(layers.len > 0 and layers.len <= MAX_TRACKED_LAYERS);
@@ -157,7 +162,49 @@ pub const RadixTree = struct {
         }
     }
 
-    /// Finds the longest block-aligned cached prefix of `tokens`, updating LRU ticks.
+    fn isColderCandidate(cand: RadixNode, best: RadixNode) bool {
+        if (cand.protected != best.protected) return !cand.protected;
+        if (cand.last_used_tick != best.last_used_tick) return cand.last_used_tick < best.last_used_tick;
+        const cand_leaf = (cand.child_count == 0);
+        const best_leaf = (best.child_count == 0);
+        if (cand_leaf != best_leaf) return cand_leaf;
+        if (cand.depth != best.depth) return cand.depth > best.depth;
+        return cand.hit_count < best.hit_count;
+    }
+
+    fn enforceProtectedVramCap(self: *RadixTree, exclude_nid: ?u32) void {
+        const vram_nodes = self.cached_blocks -| (self.offloaded_ram_blocks + self.offloaded_disk_blocks);
+        const cap = @max(@as(usize, 1), (vram_nodes * self.protected_vram_pct) / 100);
+        while (self.protected_vram_count > cap) {
+            var victim: ?u32 = null;
+            for (self.nodes.items, 0..) |n, idx| {
+                const nid: u32 = @intCast(idx);
+                if (!n.alive or n.tier != .vram or !n.protected) continue;
+                if (exclude_nid != null and exclude_nid.? == nid) continue;
+                if (victim == null or isColderCandidate(n, self.nodes.items[victim.?])) {
+                    victim = nid;
+                }
+            }
+            const v_id = victim orelse break;
+            self.nodes.items[v_id].protected = false;
+            self.protected_vram_count -= 1;
+        }
+    }
+
+    fn touchNode(self: *RadixTree, nid: u32) void {
+        var node = &self.nodes.items[nid];
+        node.last_used_tick = self.tick;
+        node.hit_count = node.hit_count +| 1;
+        if (!node.protected and node.hit_count >= 2) {
+            node.protected = true;
+            if (node.tier == .vram) {
+                self.protected_vram_count += 1;
+                self.enforceProtectedVramCap(nid);
+            }
+        }
+    }
+
+    /// Finds the longest block-aligned cached prefix of `tokens`, updating LRU/SLRU metadata.
     pub fn matchPrefix(self: *RadixTree, tokens: []const u32) MatchResult {
         const n_full_blks = tokens.len / BLOCK_SIZE;
         var parent: ?u32 = null;
@@ -171,7 +218,7 @@ pub const RadixTree = struct {
             const blk_ptr: *const [BLOCK_SIZE]u32 = @ptrCast(tokens[lb * BLOCK_SIZE ..][0..BLOCK_SIZE].ptr);
             const h = hashBlock(blk_ptr);
             const nid = self.findChild(parent, blk_ptr, h) orelse break;
-            self.nodes.items[nid].last_used_tick = self.tick;
+            self.touchNode(nid);
             parent = nid;
             last_nid = nid;
             matched += 1;
@@ -211,7 +258,7 @@ pub const RadixTree = struct {
             const h = hashBlock(blk_ptr);
             const nid = self.findChild(parent, blk_ptr, h) orelse break;
             if (self.nodes.items[nid].tier != .vram) break;
-            self.nodes.items[nid].last_used_tick = self.tick;
+            self.touchNode(nid);
             try bindVramNodeToSeq(pager, layers, seq_idx, lb, self.nodePhysBlocks(nid));
             parent = nid;
             last_nid = nid;
@@ -260,7 +307,7 @@ pub const RadixTree = struct {
             const blk_ptr: *const [BLOCK_SIZE]u32 = @ptrCast(tokens[lb * BLOCK_SIZE ..][0..BLOCK_SIZE].ptr);
             const h = hashBlock(blk_ptr);
             const nid = self.findChild(parent, blk_ptr, h) orelse break;
-            self.nodes.items[nid].last_used_tick = self.tick;
+            self.touchNode(nid);
             try matched_nids.append(self.allocator, nid);
             parent = nid;
         }
@@ -384,6 +431,10 @@ pub const RadixTree = struct {
             self.nodes.items[nid].tier = .vram;
             self.nodes.items[nid].offload_slot = vpage.NONE;
             if (self.offloaded_ram_blocks > 0) self.offloaded_ram_blocks -= 1;
+            if (self.nodes.items[nid].protected) {
+                self.protected_vram_count += 1;
+                self.enforceProtectedVramCap(nid);
+            }
         }
 
         try store.finishPromoteBatch(q_compute, promoted_ram_slots.items);
@@ -417,13 +468,11 @@ pub const RadixTree = struct {
     fn spillColdestRamNodeToDisk(self: *RadixTree, store: *KvOffloadMod.KvOffloadStore, exclude_nids: []const u32) !bool {
         if (!store.hasDisk()) return false;
         var best_id: ?u32 = null;
-        var best_tick: u64 = std.math.maxInt(u64);
         for (self.nodes.items, 0..) |n, idx| {
             const nid: u32 = @intCast(idx);
             if (!n.alive or n.tier != .ram or n.offload_slot == vpage.NONE) continue;
             if (containsNid(exclude_nids, nid)) continue;
-            if (n.last_used_tick < best_tick) {
-                best_tick = n.last_used_tick;
+            if (best_id == null or isColderCandidate(n, self.nodes.items[best_id.?])) {
                 best_id = nid;
             }
         }
@@ -431,8 +480,7 @@ pub const RadixTree = struct {
             for (self.nodes.items, 0..) |n, idx| {
                 const nid: u32 = @intCast(idx);
                 if (!n.alive or n.tier != .ram or n.offload_slot == vpage.NONE) continue;
-                if (n.last_used_tick < best_tick) {
-                    best_tick = n.last_used_tick;
+                if (best_id == null or isColderCandidate(n, self.nodes.items[best_id.?])) {
                     best_id = nid;
                 }
             }
@@ -457,8 +505,8 @@ pub const RadixTree = struct {
         return true;
     }
 
-    /// Demotes coldest unpinned VRAM RadixTree nodes to `store` (RAM, spilling oldest RAM to Disk if configured),
-    /// freeing their VRAM physical blocks while preserving prefix tree nodes and snapshot metadata.
+    /// Demotes coldest unpinned VRAM RadixTree nodes to `store` (SLRU probationary first,
+    /// then oldest LRU -> leaf -> deeper depth -> lower hit count), freeing VRAM blocks.
     pub fn demoteLruToOffload(
         self: *RadixTree,
         pager: *KvPagerMod.KvPager,
@@ -469,16 +517,11 @@ pub const RadixTree = struct {
         var demoted: usize = 0;
         while (demoted < target_blocks) {
             var best_id: ?u32 = null;
-            var best_tick: u64 = std.math.maxInt(u64);
-            var best_is_leaf = false;
             for (self.nodes.items, 0..) |n, idx| {
                 const nid: u32 = @intCast(idx);
                 if (!self.nodeCanDemote(pager, nid)) continue;
-                const is_leaf = (n.child_count == 0);
-                if (n.last_used_tick < best_tick or (n.last_used_tick == best_tick and is_leaf and !best_is_leaf)) {
-                    best_tick = n.last_used_tick;
+                if (best_id == null or isColderCandidate(n, self.nodes.items[best_id.?])) {
                     best_id = nid;
-                    best_is_leaf = is_leaf;
                 }
             }
             const dem_id = best_id orelse break;
@@ -495,6 +538,9 @@ pub const RadixTree = struct {
 
             const pblocks = self.nodePhysBlocksMut(dem_id);
             const rslot = try store.offloadBlockSet(pager, layers, pblocks);
+            if (self.nodes.items[dem_id].protected and self.protected_vram_count > 0) {
+                self.protected_vram_count -= 1;
+            }
             self.nodes.items[dem_id].tier = .ram;
             self.nodes.items[dem_id].offload_slot = rslot;
             self.offloaded_ram_blocks += 1;
@@ -528,7 +574,7 @@ pub const RadixTree = struct {
             const blk_ptr: *const [BLOCK_SIZE]u32 = @ptrCast(tokens[lb * BLOCK_SIZE ..][0..BLOCK_SIZE].ptr);
             const h = hashBlock(blk_ptr);
             if (self.findChild(parent, blk_ptr, h)) |existing| {
-                self.nodes.items[existing].last_used_tick = self.tick;
+                self.touchNode(existing);
                 if (lb + 1 == n_full_blks and snapshot_slot != null) {
                     self.nodes.items[existing].pinned_snapshot_slot = snapshot_slot;
                 }
@@ -545,6 +591,7 @@ pub const RadixTree = struct {
             }
 
             const new_id: u32 = @intCast(self.nodes.items.len);
+            const depth: u16 = if (parent) |pid| self.nodes.items[pid].depth +| 1 else 0;
             try self.phys_blocks_pool.appendSlice(self.allocator, phys_tmp[0..self.tracked_len]);
             errdefer self.phys_blocks_pool.shrinkRetainingCapacity(@as(usize, new_id) * self.tracked_len);
             try self.nodes.append(self.allocator, .{
@@ -555,6 +602,7 @@ pub const RadixTree = struct {
                 .child_count = 0,
                 .last_used_tick = self.tick,
                 .pinned_snapshot_slot = if (lb + 1 == n_full_blks) snapshot_slot else null,
+                .depth = depth,
                 .alive = true,
             });
             const ek = edgeKey(parent, h);
@@ -612,11 +660,10 @@ pub const RadixTree = struct {
         var freed: usize = 0;
         while (freed < target_blocks) {
             var best_id: ?u32 = null;
-            var best_tick: u64 = std.math.maxInt(u64);
             for (self.nodes.items, 0..) |n, idx| {
                 const nid: u32 = @intCast(idx);
-                if (self.nodeCanEvict(pager, nid, include_offloaded) and n.last_used_tick < best_tick) {
-                    best_tick = n.last_used_tick;
+                if (!self.nodeCanEvict(pager, nid, include_offloaded)) continue;
+                if (best_id == null or isColderCandidate(n, self.nodes.items[best_id.?])) {
                     best_id = nid;
                 }
             }
@@ -638,6 +685,9 @@ pub const RadixTree = struct {
             }
             switch (node.tier) {
                 .vram => {
+                    if (node.protected and self.protected_vram_count > 0) {
+                        self.protected_vram_count -= 1;
+                    }
                     const pblocks = self.nodePhysBlocksMut(ev_id);
                     for (layers, 0..) |fv, fi| {
                         releasePagerSlot(pager, fv, pblocks[fi]);
@@ -656,6 +706,7 @@ pub const RadixTree = struct {
                 },
                 .none => {},
             }
+            node.protected = false;
             node.tier = .none;
             if (self.cached_blocks > 0) self.cached_blocks -= 1;
             freed += 1;
@@ -786,4 +837,143 @@ test "RadixTree initWithLayers tracks Qwen4 10-layer KvPager" {
     pager.freeSequence(1);
     try std.testing.expectEqual(@as(usize, 2), tree.clearAll(&pager));
     try std.testing.expectEqual(@as(usize, 64), pager.freeBlocksRemaining(9));
+}
+
+test "RadixTree SLRU scan resistance keeps 2-hit protected prefix in VRAM ahead of one-shot prompt" {
+    const allocator = std.testing.allocator;
+    const blk_bytes: usize = 256;
+    const specs = [_]KvPagerMod.KvLayerSpec{.{ .window = 0 }};
+    var pager = try KvPagerMod.KvPager.init(allocator, null, null, .int8_per32, &specs, 2, 16, 256, 1, 16);
+    defer pager.deinit();
+    pager.block_bytes = blk_bytes;
+
+    var layer_vram: [1][]u8 = .{try allocator.alloc(u8, 16 * blk_bytes)};
+    defer allocator.free(layer_vram[0]);
+    @memset(layer_vram[0], 0);
+
+    var store = try KvOffloadMod.KvOffloadStore.init(allocator, null, null, .{
+        .block_bytes = blk_bytes,
+        .num_tracked_layers = 1,
+        .num_ram_slots = 8,
+    });
+    defer store.deinit();
+    store.attachHostEmuVram(&layer_vram);
+
+    var tree = RadixTree.initWithLayers(allocator, &.{0});
+    defer tree.deinit();
+    defer _ = tree.clearAllWithOffload(&pager, &store);
+
+    // Hot prefix A (2 blocks) hit twice -> promoted to protected SLRU segment.
+    var prompt_a: [32]u32 = undefined;
+    for (&prompt_a, 0..) |*t, i| t.* = @intCast(10 + i);
+    try pager.ensureRangeAllLayers(0, 0, 32);
+    _ = try tree.insertFromSeq(&pager, 0, &prompt_a, null);
+    pager.freeSequence(0);
+    _ = tree.matchPrefix(&prompt_a);
+
+    // One-shot long prompt B (6 blocks) inserted later (probationary, hit_count=1).
+    var prompt_b: [96]u32 = undefined;
+    for (&prompt_b, 0..) |*t, i| t.* = @intCast(2000 + i);
+    try pager.ensureRangeAllLayers(1, 0, 96);
+    _ = try tree.insertFromSeq(&pager, 1, &prompt_b, null);
+    pager.freeSequence(1);
+
+    const a_leaf = tree.matchPrefix(&prompt_a).last_node_id.?;
+    try std.testing.expect(tree.nodes.items[a_leaf].protected);
+
+    // Demote 4 blocks: must evict B's probationary blocks (deepest leaves first), keeping A in VRAM.
+    const dem = try tree.demoteLruToOffload(&pager, &store, 4);
+    try std.testing.expectEqual(@as(usize, 4), dem);
+
+    for (0..2) |bi| {
+        const mr = tree.matchPrefix(prompt_a[0 .. (bi + 1) * BLOCK_SIZE]);
+        try std.testing.expectEqual(vpage.Tier.vram, tree.nodes.items[mr.last_node_id.?].tier);
+    }
+    // Deepest blocks of B (blocks 2..5) should be in .ram, shallowest (blocks 0..1) still .vram
+    for (2..6) |bi| {
+        const mr = tree.matchPrefix(prompt_b[0 .. (bi + 1) * BLOCK_SIZE]);
+        try std.testing.expectEqual(vpage.Tier.ram, tree.nodes.items[mr.last_node_id.?].tier);
+    }
+    const b0 = tree.matchPrefix(prompt_b[0..BLOCK_SIZE]).last_node_id.?;
+    try std.testing.expectEqual(vpage.Tier.vram, tree.nodes.items[b0].tier);
+}
+
+test "RadixTree SLRU RAM->Disk spill evicts probationary 1-hit blocks before protected 2-hit blocks" {
+    const util = @import("util");
+    const linux = std.os.linux;
+    const allocator = std.testing.allocator;
+
+    const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_radix_slru_ut");
+    defer {
+        const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
+        if (dz) |d| {
+            @memcpy(d, tmp_dir);
+            _ = linux.rmdir(d.ptr);
+            allocator.free(d);
+        }
+        allocator.free(tmp_dir);
+    }
+    const disk_path = try std.fmt.allocPrint(allocator, "{s}/slru_spill.bin", .{tmp_dir});
+    defer allocator.free(disk_path);
+
+    const blk_bytes: usize = 256;
+    const specs = [_]KvPagerMod.KvLayerSpec{.{ .window = 0 }};
+    var pager = try KvPagerMod.KvPager.init(allocator, null, null, .int8_per32, &specs, 2, 16, 256, 1, 16);
+    defer pager.deinit();
+    pager.block_bytes = blk_bytes;
+
+    var layer_vram: [1][]u8 = .{try allocator.alloc(u8, 16 * blk_bytes)};
+    defer allocator.free(layer_vram[0]);
+    @memset(layer_vram[0], 0);
+
+    // 2 RAM slots + disk: hold 1 protected block + 1 probationary block in RAM, then push a 3rd block.
+    var store = try KvOffloadMod.KvOffloadStore.init(allocator, null, null, .{
+        .block_bytes = blk_bytes,
+        .num_tracked_layers = 1,
+        .num_ram_slots = 2,
+        .disk_path = disk_path,
+    });
+    defer store.deinit();
+    store.attachHostEmuVram(&layer_vram);
+
+    var tree = RadixTree.initWithLayers(allocator, &.{0});
+    defer tree.deinit();
+    defer _ = tree.clearAllWithOffload(&pager, &store);
+    tree.protected_vram_pct = 50;
+
+    var p_hot: [16]u32 = undefined;
+    var p_cold1: [16]u32 = undefined;
+    var p_cold2: [16]u32 = undefined;
+    for (0..16) |i| {
+        p_hot[i] = @intCast(100 + i);
+        p_cold1[i] = @intCast(500 + i);
+        p_cold2[i] = @intCast(900 + i);
+    }
+
+    try pager.ensureRangeAllLayers(0, 0, 16);
+    _ = try tree.insertFromSeq(&pager, 0, &p_hot, null);
+    pager.freeSequence(0);
+    _ = tree.matchPrefix(&p_hot); // protected = true
+
+    try pager.ensureRangeAllLayers(0, 0, 16);
+    _ = try tree.insertFromSeq(&pager, 0, &p_cold1, null);
+
+    try pager.ensureRangeAllLayers(1, 0, 16);
+    _ = try tree.insertFromSeq(&pager, 1, &p_cold2, null);
+
+    const hot_id = tree.findChild(null, @ptrCast(p_hot[0..16].ptr), RadixTree.hashBlock(@ptrCast(p_hot[0..16].ptr))).?;
+    const c1_id = tree.findChild(null, @ptrCast(p_cold1[0..16].ptr), RadixTree.hashBlock(@ptrCast(p_cold1[0..16].ptr))).?;
+    const c2_id = tree.findChild(null, @ptrCast(p_cold2[0..16].ptr), RadixTree.hashBlock(@ptrCast(p_cold2[0..16].ptr))).?;
+
+    // c1 & c2 are held by active seqs 0 & 1 (protected=false, newer ticks), so only `hot` demotes to RAM first.
+    try std.testing.expectEqual(@as(usize, 1), try tree.demoteLruToOffload(&pager, &store, 2));
+    pager.freeSequence(0);
+    pager.freeSequence(1);
+
+    // Demote c1 -> fills 2nd RAM slot, then c2 -> must spill newer probationary c1 instead of older protected `hot`.
+    try std.testing.expectEqual(@as(usize, 2), try tree.demoteLruToOffload(&pager, &store, 2));
+    try std.testing.expectEqual(@as(u64, 1), store.stats.spills_to_disk);
+    try std.testing.expectEqual(vpage.Tier.disk, tree.nodes.items[c1_id].tier);
+    try std.testing.expectEqual(vpage.Tier.ram, tree.nodes.items[c2_id].tier);
+    try std.testing.expectEqual(vpage.Tier.ram, tree.nodes.items[hot_id].tier);
 }
