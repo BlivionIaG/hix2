@@ -469,6 +469,91 @@ void hix2_batched_softcap_argmax(Hix2BatchedSoftcapArgmaxArgs args) {
 }
 
 extern "C" __global__ __launch_bounds__(256)
+void hix2_softcap_argmax_part_f32(Hix2SoftcapArgmaxPartArgs args) {
+    __shared__ float s_val[256];
+    __shared__ uint32_t s_idx[256];
+
+    const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t stride_g = static_cast<uint32_t>(gridDim.x) * 256u;
+    const uint32_t n = args.vocab_size;
+    float* logits = reinterpret_cast<float*>(args.logits_va);
+
+    float bv = -1.0e30f;
+    uint32_t bi = 0xFFFFFFFFu;
+    for (uint32_t i = bid * 256u + tid; i < n; i += stride_g) {
+        float v = logits[i];
+        if (args.softcap > 0.0f) {
+            v = tanhf(v / args.softcap) * args.softcap;
+            logits[i] = v;
+        }
+        if (v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    s_val[tid] = bv;
+    s_idx[tid] = bi;
+    __syncthreads();
+
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            const float ov = s_val[tid + stride];
+            const uint32_t oi = s_idx[tid + stride];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        reinterpret_cast<float*>(args.part_val_va)[bid] = s_val[0];
+        reinterpret_cast<uint32_t*>(args.part_idx_va)[bid] = s_idx[0];
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_softcap_argmax_final_f32(Hix2SoftcapArgmaxFinalArgs args) {
+    __shared__ float s_val[256];
+    __shared__ uint32_t s_idx[256];
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t n = args.num_parts;
+    const float* part_val = reinterpret_cast<const float*>(args.part_val_va);
+    const uint32_t* part_idx = reinterpret_cast<const uint32_t*>(args.part_idx_va);
+
+    float bv = -1.0e30f;
+    uint32_t bi = 0xFFFFFFFFu;
+    for (uint32_t i = tid; i < n; i += 256u) {
+        const float v = part_val[i];
+        const uint32_t idx = part_idx[i];
+        if (v > bv || (v == bv && idx < bi)) {
+            bv = v;
+            bi = idx;
+        }
+    }
+    s_val[tid] = bv;
+    s_idx[tid] = bi;
+    __syncthreads();
+
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            const float ov = s_val[tid + stride];
+            const uint32_t oi = s_idx[tid + stride];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        *reinterpret_cast<uint32_t*>(args.out_tok_va) = s_idx[0];
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
 void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
     __shared__ float s_val[256];
     __shared__ uint32_t s_cnt[256];

@@ -128,6 +128,22 @@ struct Hix2BatchedSoftcapArgmaxArgs {
     uint32_t pad;
 };
 
+struct Hix2SoftcapArgmaxPartArgs {
+    uint64_t logits_va;
+    uint64_t part_val_va;
+    uint64_t part_idx_va;
+    uint32_t vocab_size;
+    float softcap;
+};
+
+struct Hix2SoftcapArgmaxFinalArgs {
+    uint64_t part_val_va;
+    uint64_t part_idx_va;
+    uint64_t out_tok_va;
+    uint32_t num_parts;
+    uint32_t pad;
+};
+
 struct Hix2CopyF32Args {
     uint64_t src_va;
     uint64_t dst_va;

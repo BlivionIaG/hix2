@@ -367,9 +367,9 @@ void hix2_qwen4_qsa_attn_f16(Hix2Qwen4QsaAttnArgs args) {
     G_CPTR(uint16_t) kv_pool = reinterpret_cast<G_CPTR(uint16_t)>(args.kv_pool_va);
     G_PTR(uint16_t) out_ptr = reinterpret_cast<G_PTR(uint16_t)>(args.out_va) + q_off;
 
-    const float q0 = hix2_h_bits2f(q_ptr[tid]);
-    const float q1 = hix2_h_bits2f(q_ptr[tid + 128u]);
+    const uint32_t q_u32 = reinterpret_cast<G_CPTR(uint32_t)>(q_ptr)[tid];
     const uint64_t pool_stride = static_cast<uint64_t>(args.num_kv_heads) * args.block_size * 256u;
+    const bool blk16 = (args.block_size == 16u);
 
     float m_i = -1.0e30f;
     float l_i = 0.0f;
@@ -377,19 +377,19 @@ void hix2_qwen4_qsa_attn_f16(Hix2Qwen4QsaAttnArgs args) {
     float acc1 = 0.0f;
 
     auto attend_pos = [&](uint32_t kp) {
-        const uint32_t pb = blk_tbl[kp / args.block_size];
-        const uint32_t ps = kp % args.block_size;
+        const uint32_t pb = blk_tbl[blk16 ? (kp >> 4) : (kp / args.block_size)];
+        const uint32_t ps = blk16 ? (kp & 15u) : (kp % args.block_size);
         const uint64_t kv_off = static_cast<uint64_t>(pb) * 2u * pool_stride +
                                 (static_cast<uint64_t>(kh) * args.block_size + ps) * 256u;
         G_CPTR(uint16_t) k_src = kv_pool + kv_off;
         G_CPTR(uint16_t) v_src = k_src + pool_stride;
 
-        const float k0 = hix2_h_bits2f(k_src[tid]);
-        const float k1 = hix2_h_bits2f(k_src[tid + 128u]);
-        const float score = block_sum_128(q0 * k0 + q1 * k1, wave, lane, s_red) * args.attn_scale;
+        const uint32_t k_u32 = reinterpret_cast<G_CPTR(uint32_t)>(k_src)[tid];
+        const float score = block_sum_128(hix2_dot2_u32(q_u32, k_u32, 0.0f), wave, lane, s_red) * args.attn_scale;
 
-        const float v0 = hix2_h_bits2f(v_src[tid]);
-        const float v1 = hix2_h_bits2f(v_src[tid + 128u]);
+        const uint32_t v_u32 = reinterpret_cast<G_CPTR(uint32_t)>(v_src)[tid];
+        const float v0 = hix2_h_bits2f(static_cast<uint16_t>(v_u32 & 0xFFFFu));
+        const float v1 = hix2_h_bits2f(static_cast<uint16_t>(v_u32 >> 16));
         const float new_m = fmaxf(m_i, score);
         const float alpha = expf(m_i - new_m);
         const float w = expf(score - new_m);
@@ -424,8 +424,158 @@ void hix2_qwen4_qsa_attn_f16(Hix2Qwen4QsaAttnArgs args) {
     }
 
     const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-    const float sig0 = 1.0f / (1.0f + expf(-hix2_h_bits2f(gate_ptr[tid])));
-    const float sig1 = 1.0f / (1.0f + expf(-hix2_h_bits2f(gate_ptr[tid + 128u])));
-    out_ptr[tid] = hix2_f2h_bits((acc0 * inv_l) * sig0);
-    out_ptr[tid + 128u] = hix2_f2h_bits((acc1 * inv_l) * sig1);
+    const uint32_t g_u32 = reinterpret_cast<G_CPTR(uint32_t)>(gate_ptr)[tid];
+    const float g0 = hix2_h_bits2f(static_cast<uint16_t>(g_u32 & 0xFFFFu));
+    const float g1 = hix2_h_bits2f(static_cast<uint16_t>(g_u32 >> 16));
+    const float sig0 = 1.0f / (1.0f + expf(-g0));
+    const float sig1 = 1.0f / (1.0f + expf(-g1));
+    const uint32_t o0 = static_cast<uint32_t>(hix2_f2h_bits((acc0 * inv_l) * sig0));
+    const uint32_t o1 = static_cast<uint32_t>(hix2_f2h_bits((acc1 * inv_l) * sig1));
+    reinterpret_cast<G_PTR(uint32_t)>(out_ptr)[tid] = o0 | (o1 << 16);
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void hix2_qwen4_qsa_attn_split_f16(Hix2Qwen4QsaAttnSplitArgs args) {
+    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t h = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t sp = static_cast<uint32_t>(blockIdx.z);
+    if (t >= args.m_tokens || h >= args.num_q_heads || sp >= args.num_splits || args.head_dim != 256u) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const int wave = static_cast<int>(tid >> 5);
+    const int lane = static_cast<int>(tid & 31u);
+    const uint32_t p = args.pos_start + t;
+    const uint32_t kh = h / (args.num_q_heads / args.num_kv_heads);
+
+    __shared__ float s_red[4];
+
+    const uint64_t q_off = (static_cast<uint64_t>(t) * args.num_q_heads + h) * 256u;
+    G_CPTR(uint16_t) q_ptr = reinterpret_cast<G_CPTR(uint16_t)>(args.q_va) + q_off;
+    G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(args.block_table_va);
+    G_CPTR(uint16_t) kv_pool = reinterpret_cast<G_CPTR(uint16_t)>(args.kv_pool_va);
+
+    const uint32_t q_u32 = reinterpret_cast<G_CPTR(uint32_t)>(q_ptr)[tid];
+    const uint64_t pool_stride = static_cast<uint64_t>(args.num_kv_heads) * args.block_size * 256u;
+    const bool blk16 = (args.block_size == 16u);
+
+    float m_i = -1.0e30f;
+    float l_i = 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    auto attend_pos = [&](uint32_t kp) {
+        const uint32_t pb = blk_tbl[blk16 ? (kp >> 4) : (kp / args.block_size)];
+        const uint32_t ps = blk16 ? (kp & 15u) : (kp % args.block_size);
+        const uint64_t kv_off = static_cast<uint64_t>(pb) * 2u * pool_stride +
+                                (static_cast<uint64_t>(kh) * args.block_size + ps) * 256u;
+        G_CPTR(uint16_t) k_src = kv_pool + kv_off;
+        G_CPTR(uint16_t) v_src = k_src + pool_stride;
+
+        const uint32_t k_u32 = reinterpret_cast<G_CPTR(uint32_t)>(k_src)[tid];
+        const float score = block_sum_128(hix2_dot2_u32(q_u32, k_u32, 0.0f), wave, lane, s_red) * args.attn_scale;
+
+        const uint32_t v_u32 = reinterpret_cast<G_CPTR(uint32_t)>(v_src)[tid];
+        const float v0 = hix2_h_bits2f(static_cast<uint16_t>(v_u32 & 0xFFFFu));
+        const float v1 = hix2_h_bits2f(static_cast<uint16_t>(v_u32 >> 16));
+        const float new_m = fmaxf(m_i, score);
+        const float alpha = expf(m_i - new_m);
+        const float w = expf(score - new_m);
+        acc0 = acc0 * alpha + w * v0;
+        acc1 = acc1 * alpha + w * v1;
+        l_i = l_i * alpha + w;
+        m_i = new_m;
+    };
+
+    const uint32_t S = args.num_splits;
+    const uint32_t causal_end = (p + 1u < args.seq_len_total) ? (p + 1u) : args.seq_len_total;
+    if (args.use_sparse == 0u) {
+        const uint32_t chunk = (causal_end + S - 1u) / S;
+        const uint32_t start = sp * chunk;
+        const uint32_t end = (start + chunk < causal_end) ? (start + chunk) : causal_end;
+        for (uint32_t kp = start; kp < end; ++kp) {
+            attend_pos(kp);
+        }
+    } else {
+        const uint32_t R = args.compress_ratio;
+        const uint32_t n_sel = reinterpret_cast<G_CPTR(uint32_t)>(args.sel_counts_va)[t];
+        G_CPTR(uint32_t) sb = reinterpret_cast<G_CPTR(uint32_t)>(args.sel_blocks_va) +
+                              static_cast<uint64_t>(t) * args.max_sel_blocks;
+        const uint32_t sel_items = n_sel * R;
+        const uint32_t tail_start = ((p + 1u) / R) * R;
+        const uint32_t tail_len = (causal_end > tail_start) ? (causal_end - tail_start) : 0u;
+        const uint32_t total_items = sel_items + tail_len;
+        const uint32_t chunk = (total_items + S - 1u) / S;
+        const uint32_t start = sp * chunk;
+        const uint32_t end = (start + chunk < total_items) ? (start + chunk) : total_items;
+        for (uint32_t idx = start; idx < end; ++idx) {
+            uint32_t kp;
+            if (idx < sel_items) {
+                const uint32_t si = idx / R;
+                const uint32_t u = idx - si * R;
+                kp = sb[si] * R + u;
+                if (kp > p || kp >= args.seq_len_total) continue;
+            } else {
+                kp = tail_start + (idx - sel_items);
+            }
+            attend_pos(kp);
+        }
+    }
+
+    const uint64_t hs_idx = (static_cast<uint64_t>(t) * args.num_q_heads + h) * S + sp;
+    if (tid == 0u) {
+        G_PTR(float) ml = reinterpret_cast<G_PTR(float)>(args.partial_ml_va) + hs_idx * 2u;
+        ml[0] = m_i;
+        ml[1] = l_i;
+    }
+    G_PTR(float) pacc = reinterpret_cast<G_PTR(float)>(args.partial_acc_va) + hs_idx * 256u;
+    const uint32_t d_pair = tid * 2u;
+    pacc[d_pair] = acc0;
+    pacc[d_pair + 1u] = acc1;
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void hix2_qwen4_qsa_attn_reduce_f16(Hix2Qwen4QsaAttnReduceArgs args) {
+    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t h = static_cast<uint32_t>(blockIdx.y);
+    if (t >= args.m_tokens || h >= args.num_q_heads || args.head_dim != 256u) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t S = args.num_splits;
+    const uint64_t base_hs = (static_cast<uint64_t>(t) * args.num_q_heads + h) * S;
+    G_CPTR(float) ml_base = reinterpret_cast<G_CPTR(float)>(args.partial_ml_va) + base_hs * 2u;
+    G_CPTR(float) acc_base = reinterpret_cast<G_CPTR(float)>(args.partial_acc_va) + base_hs * 256u;
+
+    float g_m = -1.0e30f;
+    for (uint32_t sp = 0u; sp < S; ++sp) {
+        const float m_s = ml_base[sp * 2u];
+        const float l_s = ml_base[sp * 2u + 1u];
+        if (l_s > 0.0f && m_s > g_m) g_m = m_s;
+    }
+
+    float tot_l = 0.0f;
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    const uint32_t d_pair = tid * 2u;
+    for (uint32_t sp = 0u; sp < S; ++sp) {
+        const float m_s = ml_base[sp * 2u];
+        const float l_s = ml_base[sp * 2u + 1u];
+        if (l_s > 0.0f) {
+            const float w = expf(m_s - g_m);
+            tot_l += w * l_s;
+            G_CPTR(float) pa = acc_base + static_cast<uint64_t>(sp) * 256u;
+            a0 += w * pa[d_pair];
+            a1 += w * pa[d_pair + 1u];
+        }
+    }
+
+    const float inv_l = (tot_l > 0.0f) ? (1.0f / tot_l) : 0.0f;
+    const uint64_t q_off = (static_cast<uint64_t>(t) * args.num_q_heads + h) * 256u;
+    const uint32_t g_u32 = reinterpret_cast<G_CPTR(uint32_t)>(args.gate_va + q_off * 2ull)[tid];
+    const float g0 = hix2_h_bits2f(static_cast<uint16_t>(g_u32 & 0xFFFFu));
+    const float g1 = hix2_h_bits2f(static_cast<uint16_t>(g_u32 >> 16));
+    const float sig0 = 1.0f / (1.0f + expf(-g0));
+    const float sig1 = 1.0f / (1.0f + expf(-g1));
+    const uint32_t o0 = static_cast<uint32_t>(hix2_f2h_bits((a0 * inv_l) * sig0));
+    const uint32_t o1 = static_cast<uint32_t>(hix2_f2h_bits((a1 * inv_l) * sig1));
+    reinterpret_cast<G_PTR(uint32_t)>(args.out_va + q_off * 2ull)[tid] = o0 | (o1 << 16);
 }
