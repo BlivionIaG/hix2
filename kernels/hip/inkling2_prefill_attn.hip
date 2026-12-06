@@ -1,3 +1,4 @@
+#pragma STDC FP_CONTRACT OFF
 #include "hix2_abi.h"
 #include "hix2_common.h"
 
@@ -621,9 +622,10 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
         }
 
         uint32_t pk[RPT][2];
+        const uint32_t p_last_tile = p_first + static_cast<uint32_t>(kTileBR - 1);
         const bool all_vis = (ntok == static_cast<uint32_t>(kTileBR)) &&
             (n0 + static_cast<uint32_t>(kTileBC) - 1u <= p_first) &&
-            (win == 0u || n0 > p_first + static_cast<uint32_t>(kTileBR - 1) - win);
+            (win == 0u || p_last_tile < win || n0 > (p_last_tile - win));
 
         if (all_vis) {
             #pragma unroll
@@ -715,6 +717,20 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
         uint4 va_cur = *reinterpret_cast<const uint4*>(sV + 0 * kHeadDim + kg * 4);
         uint4 vb_cur = *reinterpret_cast<const uint4*>(sV + 0 * kHeadDim + kHeadDim / 2 + kg * 4);
 
+#if defined(HIX2_RDNA3)
+        // GFX11 v_dot2acc_f32_f16 aligns exponents across both halves even when a weight lane is +/-0.0,
+        // causing 1-ULP chunk-boundary sensitivity against masked-out KV entries unless zeroed weights zero V.
+        auto pv_zero_v_mask = [](uint32_t pwd) -> uint32_t {
+            return ((pwd & 0x7FFFu) != 0u ? 0x0000FFFFu : 0u) |
+                   ((pwd & 0x7FFF0000u) != 0u ? 0xFFFF0000u : 0u);
+        };
+        #define PV_MASK_VAL(pwd_mask, val) ((val) & (pwd_mask))
+        #define PV_MK_MASK(pwd) const uint32_t pm = pv_zero_v_mask(pwd)
+#else
+        #define PV_MASK_VAL(pwd_mask, val) (val)
+        #define PV_MK_MASK(pwd) (void)(pwd)
+#endif
+
         #define PV_STEP_PIPE(m_idx) \
             do { \
                 const uint4 va_nxt = *reinterpret_cast<const uint4*>(sV + ((m_idx) + 1) * kHeadDim + kg * 4); \
@@ -722,14 +738,15 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
                 _Pragma("unroll") \
                 for (int ri = 0; ri < RPT; ++ri) { \
                     const uint32_t pwd = dpp_row_share<((m_idx) & 15)>(pk[ri][(m_idx) >> 4]); \
-                    o_acc[ri][0] = hix2_dot2_u32(pwd, va_cur.x, o_acc[ri][0]); \
-                    o_acc[ri][1] = hix2_dot2_u32(pwd, va_cur.y, o_acc[ri][1]); \
-                    o_acc[ri][2] = hix2_dot2_u32(pwd, va_cur.z, o_acc[ri][2]); \
-                    o_acc[ri][3] = hix2_dot2_u32(pwd, va_cur.w, o_acc[ri][3]); \
-                    o_acc[ri][4] = hix2_dot2_u32(pwd, vb_cur.x, o_acc[ri][4]); \
-                    o_acc[ri][5] = hix2_dot2_u32(pwd, vb_cur.y, o_acc[ri][5]); \
-                    o_acc[ri][6] = hix2_dot2_u32(pwd, vb_cur.z, o_acc[ri][6]); \
-                    o_acc[ri][7] = hix2_dot2_u32(pwd, vb_cur.w, o_acc[ri][7]); \
+                    PV_MK_MASK(pwd); \
+                    o_acc[ri][0] = hix2_dot2_u32(pwd, PV_MASK_VAL(pm, va_cur.x), o_acc[ri][0]); \
+                    o_acc[ri][1] = hix2_dot2_u32(pwd, PV_MASK_VAL(pm, va_cur.y), o_acc[ri][1]); \
+                    o_acc[ri][2] = hix2_dot2_u32(pwd, PV_MASK_VAL(pm, va_cur.z), o_acc[ri][2]); \
+                    o_acc[ri][3] = hix2_dot2_u32(pwd, PV_MASK_VAL(pm, va_cur.w), o_acc[ri][3]); \
+                    o_acc[ri][4] = hix2_dot2_u32(pwd, PV_MASK_VAL(pm, vb_cur.x), o_acc[ri][4]); \
+                    o_acc[ri][5] = hix2_dot2_u32(pwd, PV_MASK_VAL(pm, vb_cur.y), o_acc[ri][5]); \
+                    o_acc[ri][6] = hix2_dot2_u32(pwd, PV_MASK_VAL(pm, vb_cur.z), o_acc[ri][6]); \
+                    o_acc[ri][7] = hix2_dot2_u32(pwd, PV_MASK_VAL(pm, vb_cur.w), o_acc[ri][7]); \
                 } \
                 va_cur = va_nxt; \
                 vb_cur = vb_nxt; \
@@ -740,14 +757,15 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
                 _Pragma("unroll") \
                 for (int ri = 0; ri < RPT; ++ri) { \
                     const uint32_t pwd = dpp_row_share<((m_idx) & 15)>(pk[ri][(m_idx) >> 4]); \
-                    o_acc[ri][0] = hix2_dot2_u32(pwd, va_cur.x, o_acc[ri][0]); \
-                    o_acc[ri][1] = hix2_dot2_u32(pwd, va_cur.y, o_acc[ri][1]); \
-                    o_acc[ri][2] = hix2_dot2_u32(pwd, va_cur.z, o_acc[ri][2]); \
-                    o_acc[ri][3] = hix2_dot2_u32(pwd, va_cur.w, o_acc[ri][3]); \
-                    o_acc[ri][4] = hix2_dot2_u32(pwd, vb_cur.x, o_acc[ri][4]); \
-                    o_acc[ri][5] = hix2_dot2_u32(pwd, vb_cur.y, o_acc[ri][5]); \
-                    o_acc[ri][6] = hix2_dot2_u32(pwd, vb_cur.z, o_acc[ri][6]); \
-                    o_acc[ri][7] = hix2_dot2_u32(pwd, vb_cur.w, o_acc[ri][7]); \
+                    PV_MK_MASK(pwd); \
+                    o_acc[ri][0] = hix2_dot2_u32(pwd, PV_MASK_VAL(pm, va_cur.x), o_acc[ri][0]); \
+                    o_acc[ri][1] = hix2_dot2_u32(pwd, PV_MASK_VAL(pm, va_cur.y), o_acc[ri][1]); \
+                    o_acc[ri][2] = hix2_dot2_u32(pwd, PV_MASK_VAL(pm, va_cur.z), o_acc[ri][2]); \
+                    o_acc[ri][3] = hix2_dot2_u32(pwd, PV_MASK_VAL(pm, va_cur.w), o_acc[ri][3]); \
+                    o_acc[ri][4] = hix2_dot2_u32(pwd, PV_MASK_VAL(pm, vb_cur.x), o_acc[ri][4]); \
+                    o_acc[ri][5] = hix2_dot2_u32(pwd, PV_MASK_VAL(pm, vb_cur.y), o_acc[ri][5]); \
+                    o_acc[ri][6] = hix2_dot2_u32(pwd, PV_MASK_VAL(pm, vb_cur.z), o_acc[ri][6]); \
+                    o_acc[ri][7] = hix2_dot2_u32(pwd, PV_MASK_VAL(pm, vb_cur.w), o_acc[ri][7]); \
                 } \
             } while (0)
 
@@ -761,6 +779,8 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
         PV_STEP_PIPE(28); PV_STEP_PIPE(29); PV_STEP_PIPE(30); PV_STEP_LAST(31);
         #undef PV_STEP_PIPE
         #undef PV_STEP_LAST
+        #undef PV_MASK_VAL
+        #undef PV_MK_MASK
     }
 
     if constexpr (IsSplit) {
