@@ -8,6 +8,15 @@ const BlitCopyArgs = extern struct {
     src_va: u64,
     nbytes: u64,
 };
+const BlitBatchArgs = extern struct {
+    descs_va: u64,
+    count_va: u64,
+    max_descs: u32,
+    pad: u32 = 0,
+};
+comptime {
+    if (@sizeOf(BlitBatchArgs) != 24) @compileError("BlitBatchArgs must be 24 bytes");
+}
 const hal = @import("hal.zig");
 const elf_hsaco = @import("elf_hsaco.zig");
 
@@ -441,6 +450,7 @@ const DeviceCtx = struct {
     blit_sig: ?hal.Signal = null,
     blit_stage: ?hal.GpuBuf = null,
     blit_kernel: ?hal.KernelDesc = null,
+    blit_batch_kernel: ?hal.KernelDesc = null,
 };
 
 const QueueCtx = struct {
@@ -505,6 +515,7 @@ pub const KfdAql = struct {
         .waitSignal = waitSignal,
         .pollSignal = pollSignal,
         .submitCopyAsync = submitCopyAsync,
+        .submitCopyBatchAsync = submitCopyBatchAsync,
         .copyH2D = copyH2D,
         .copyD2H = copyD2H,
         .allocSignal = allocSignal,
@@ -1662,7 +1673,7 @@ pub const KfdAql = struct {
 
     fn ensureBlitReady(self: *KfdAql, dev: u32) hal.Error!void {
         if (dev >= self.num_devs) return error.InvalidGpu;
-        if (self.devs[dev].blit_kernel != null) return;
+        if (self.devs[dev].blit_kernel != null and self.devs[dev].blit_batch_kernel != null) return;
         if (BLIT_COPY_HSACO.len == 0) return error.Unsupported;
 
         const stage = try self.allocMemInternal(dev, BLIT_STAGE_BYTES, .host_pinned);
@@ -1672,8 +1683,10 @@ pub const KfdAql = struct {
         const sig = try allocSignal(self, dev);
         const mod = try self.loadModuleInternal(dev, BLIT_COPY_HSACO, true);
         const kernel = try getKernel(self, mod, "hix2_blit_copy");
+        const batch_kernel = try getKernel(self, mod, "hix2_blit_batch");
 
         self.devs[dev].blit_kernel = kernel;
+        self.devs[dev].blit_batch_kernel = batch_kernel;
         self.devs[dev].blit_stage = stage;
         self.devs[dev].blit_queue = q;
         self.devs[dev].blit_sig = sig;
@@ -1783,6 +1796,32 @@ pub const KfdAql = struct {
         };
         const n_work: usize = if (((dst_va | src_va) & 15) == 0) (nbytes + 15) / 16 else nbytes;
         const blocks: u32 = @intCast(@min(@max((n_work + 255) / 256, 1), 32));
+        try submitKernelEx(ctx, q_handle, k, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), signal, .{ .acquire = .system, .release = .system });
+    }
+
+    fn submitCopyBatchAsync(
+        ctx: *anyopaque,
+        q_handle: hal.QueueHandle,
+        descs_va: u64,
+        count_va: u64,
+        max_descs: u32,
+        signal: ?*hal.Signal,
+    ) hal.Error!void {
+        const self = fromCtx(ctx);
+        if (q_handle.dev_idx >= self.num_devs) return error.InvalidGpu;
+        if (max_descs == 0 or descs_va == 0) {
+            if (signal != null) try submitBarrier(ctx, q_handle, &.{}, signal);
+            return;
+        }
+        try self.ensureBlitReady(q_handle.dev_idx);
+        const k = self.devs[q_handle.dev_idx].blit_batch_kernel orelse return error.KernelNotFound;
+        const args = BlitBatchArgs{
+            .descs_va = descs_va,
+            .count_va = count_va,
+            .max_descs = max_descs,
+            .pad = 0,
+        };
+        const blocks: u32 = @min(max_descs, 256);
         try submitKernelEx(ctx, q_handle, k, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), signal, .{ .acquire = .system, .release = .system });
     }
 
