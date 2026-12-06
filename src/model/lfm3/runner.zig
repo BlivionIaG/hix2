@@ -3,7 +3,7 @@
 //! One layer = `h += post_norm(op(op_norm(h)))` then `h += post_norm(mlp(ffn_norm(h)))`, where `op` is
 //! the gated short conv (13 layers) or gated GQA attention (6 full + 5 sliding-window layers).
 //! Projections: batched GEMV for decode-sized batches, the shared tiled `dense_gemm` (fused per input) for prefill.
-//! Attention: per-token kernel for decode, the tiled GQA kernel for prefill (see `launchAttn`).
+//! Attention: split-K kernel pair for decode-sized batches, the tiled GQA kernel for prefill (see `launchAttn`).
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
@@ -19,7 +19,8 @@ pub const Kernels = struct {
     swiglu: hal.KernelDesc,
     short_conv: hal.KernelDesc,
     qk_prep: hal.KernelDesc,
-    attn: hal.KernelDesc,
+    attn_split: hal.KernelDesc,
+    attn_combine: hal.KernelDesc,
     attn_tiled: hal.KernelDesc,
     dense_gemv: hal.KernelDesc,
     gemm: dense_gemm.Kernels,
@@ -48,7 +49,8 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
         .swiglu = try device.getKernel(blk, "hix2_lfm3_swiglu_f16"),
         .short_conv = try device.getKernel(blk, "hix2_lfm3_short_conv_f16"),
         .qk_prep = try device.getKernel(blk, "hix2_lfm3_qk_prep_f16"),
-        .attn = try device.getKernel(blk, "hix2_lfm3_attn_f16"),
+        .attn_split = try device.getKernel(blk, "hix2_lfm3_attn_split_f16"),
+        .attn_combine = try device.getKernel(blk, "hix2_lfm3_attn_combine_f16"),
         .attn_tiled = try device.getKernel(blk, "hix2_lfm3_attn_tiled_f16"),
         .dense_gemv = try device.getKernel(common, "hix2_dense_gemv_f16"),
         .gemm = try dense_gemm.Kernels.load(device, gemm),
@@ -58,16 +60,30 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
 /// Batches at or above this use the tiled GEMM / tiled attention; below it the decode kernels.
 pub const prefill_min_m: u32 = 8;
 
-/// Attention launch: tiled kernel for prefill-sized batches of head_dim 128 GQA (32 % group == 0), else per-token.
-pub fn launchAttn(device: hal.DeviceHAL, q: hal.QueueHandle, k: Kernels, a: abi.Hix2Lfm3AttnArgs, sig: ?*hal.Signal, allow_tiled: bool) !void {
+pub const max_attn_splits: u32 = 16;
+const attn_split_keys: u32 = 256;
+
+/// Bytes of split-K scratch `launchAttn` may use for a call with `m` tokens.
+pub fn attnPartialBytes(m: u32, n_q: u32, head_dim: u32) usize {
+    return @as(usize, m) * n_q * max_attn_splits * (head_dim + 2) * 4;
+}
+
+/// Attention launch. Prefill-sized batches of head_dim 128 GQA (32 % group == 0) run the tiled kernel; everything
+/// else (decode, speculative batches, other head dims) runs split-K + combine on `a.partial_va`
+/// (>= `attnPartialBytes`). `a.n_splits` is chosen here from the context length.
+pub fn launchAttn(device: hal.DeviceHAL, q: hal.QueueHandle, k: Kernels, args: abi.Hix2Lfm3AttnArgs, sig: ?*hal.Signal) !void {
+    var a = args;
     const group = a.n_q / a.n_kv;
-    const tiled = allow_tiled and a.m_tokens >= prefill_min_m and a.head_dim == 128 and group != 0 and 32 % group == 0;
-    if (tiled) {
+    if (a.m_tokens >= prefill_min_m and a.head_dim == 128 and group != 0 and 32 % group == 0) {
         const bq = 32 / group;
         try device.submitKernel(q, k.attn_tiled, .{ (a.m_tokens + bq - 1) / bq, a.n_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), sig);
-    } else {
-        try device.submitKernel(q, k.attn, .{ a.m_tokens, a.n_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&a), sig);
+        return;
     }
+    const ctx = a.start_pos + a.m_tokens;
+    const span = if (a.window != 0) @min(ctx, a.window) else ctx;
+    a.n_splits = std.math.clamp((span + attn_split_keys - 1) / attn_split_keys, 1, max_attn_splits);
+    try device.submitKernel(q, k.attn_split, .{ a.n_splits, a.n_kv, a.m_tokens }, .{ 32 * group, 1, 1 }, 0, std.mem.asBytes(&a), null);
+    try device.submitKernel(q, k.attn_combine, .{ a.m_tokens, a.n_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&a), sig);
 }
 
 pub const LayerW = struct {
@@ -186,8 +202,7 @@ pub const Runner = struct {
     k: Kernels,
     w: Weights,
     max_m: u32,
-    /// false forces the decode kernels (per-row GEMV, per-token attention) for A/B timing.
-    tiled: bool = true,
+    attn_partial: u64,
     // activations
     n: u64,
     t1: u64,
@@ -226,7 +241,7 @@ pub const Runner = struct {
         r.k = k;
         r.w = w;
         r.max_m = max_m;
-        r.tiled = true;
+        r.attn_partial = (try arena.alloc(attnPartialBytes(prefill_min_m, C.n_q, C.head_dim), 256)).va;
         r.n = (try arena.alloc(M * H * 2, 256)).va;
         r.t1 = (try arena.alloc(M * H * 2, 256)).va;
         r.bcx = (try arena.alloc(M * 3 * H * 2, 256)).va;
@@ -288,7 +303,7 @@ pub const Runner = struct {
     /// out_i = x * w_i^T for every projection sharing the input `x` [m, k_cols]: one fused tiled GEMM launch
     /// for prefill, per-projection batched GEMV for decode-sized batches.
     fn proj(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {
-        if (m < prefill_min_m or !self.tiled) {
+        if (m < prefill_min_m) {
             for (ps) |p| try self.gemv(x, p.w, p.out, m, p.n, k_cols);
             return;
         }
@@ -368,9 +383,10 @@ pub const Runner = struct {
             .head_dim = C.head_dim,
             .window = if (sliding) C.sliding_window else 0,
             .m_tokens = m,
-            .pad = 0,
+            .n_splits = 0,
+            .partial_va = self.attn_partial,
         };
-        try launchAttn(self.device, self.q, self.k, aa, null, self.tiled);
+        try launchAttn(self.device, self.q, self.k, aa, null);
         try self.proj(self.ao, m, qd, &.{.{ .w = l.o_proj, .out = self.t1, .n = C.hidden }});
         try self.rms(self.t1, l.post_op_norm, h, h, m);
     }

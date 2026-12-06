@@ -164,8 +164,8 @@ fn testShortConv(c: Ctx, ksize: u32, hidden: u32, out: anytype) !void {
 const AttnCfg = struct { n_q: u32, n_kv: u32, hd: u32, rope_angles: u32, window: u32, theta: f32 };
 
 fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
-    const M_pre = 100;
-    const M = M_pre + 3;
+    const M_pre = 300;
+    const M = M_pre + 7;
     const page: u32 = 16;
     const n_pages: u32 = (M + page - 1) / page;
     const nq: usize = cfg.n_q;
@@ -192,8 +192,9 @@ fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
     util.common.fillSmallF16(qw, 45, 1.0, 0.01);
     util.common.fillSmallF16(kw, 46, 1.0, 0.01);
     // scrambled physical pages: logical page i -> table[i]
-    var table: [8]i32 = .{ 5, 2, 7, 0, 3, 6, 1, 4 };
-    const phys_pages: usize = 8;
+    const phys_pages: usize = 32;
+    var table: [phys_pages]i32 = undefined;
+    for (&table, 0..) |*e, i| e.* = @intCast((i * 13 + 5) % phys_pages);
 
     const m = c.arena.mark();
     defer c.arena.reset(m);
@@ -208,8 +209,9 @@ fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
     const kc_d = try c.arena.alloc(phys_pages * page * nkv * hd * 2, 128);
     const vc_d = try c.arena.alloc(phys_pages * page * nkv * hd * 2, 128);
     const o_d = try c.arena.alloc(M * nq * hd * 2, 128);
+    const part_d = try c.arena.alloc(runner.attnPartialBytes(M_pre, cfg.n_q, cfg.hd), 128);
 
-    const chunks = [_][2]u32{ .{ 0, M_pre }, .{ M_pre, 1 }, .{ M_pre + 1, 1 }, .{ M_pre + 2, 1 } };
+    const chunks = [_][2]u32{ .{ 0, M_pre }, .{ M_pre, 1 }, .{ M_pre + 1, 1 }, .{ M_pre + 2, 5 } };
     for (chunks) |ch| {
         const t0: u64 = ch[0];
         try launch(c, c.k.qk_prep, .{ ch[1], cfg.n_q + 2 * cfg.n_kv, 1 }, .{ 32, 1, 1 }, abi.Hix2Lfm3QkPrepArgs{
@@ -245,8 +247,9 @@ fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
             .head_dim = cfg.hd,
             .window = cfg.window,
             .m_tokens = ch[1],
-            .pad = 0,
-        }, c.sig, true);
+            .n_splits = 0,
+            .partial_va = part_d.va,
+        }, c.sig);
         try c.device.waitSignal(c.q, c.sig, 5_000_000_000);
     }
     const got = try c.allocator.alloc(u16, M * nq * hd);
@@ -291,7 +294,7 @@ fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
         const lo: usize = if (cfg.window != 0 and t + 1 > cfg.window) t + 1 - cfg.window else 0;
         for (0..nq) |h| {
             const kvh = h / (nq / nkv);
-            var scores: [128]f64 = undefined;
+            var scores: [512]f64 = undefined;
             var mx: f64 = -std.math.inf(f64);
             for (lo..t + 1) |p| {
                 var s: f64 = 0;
@@ -313,7 +316,7 @@ fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
         }
     }
     var nbuf: [96]u8 = undefined;
-    const name = try std.fmt.bufPrint(&nbuf, "lfm3_attention hq={d} hkv={d} hd={d} win={d} (paged, 100+3)", .{ cfg.n_q, cfg.n_kv, cfg.hd, cfg.window });
+    const name = try std.fmt.bufPrint(&nbuf, "lfm3_attention hq={d} hkv={d} hd={d} win={d} (paged, 300+1+1+5)", .{ cfg.n_q, cfg.n_kv, cfg.hd, cfg.window });
     try report(out, name, util.common.compareF16VsF64(got, ref), 6e-3);
 }
 

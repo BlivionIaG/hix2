@@ -63,14 +63,15 @@ struct Hix2Lfm3AttnArgs {
     uint64_t gate_va;
     uint64_t out_va;
     uint64_t block_table_va;
+    uint64_t partial_va; /* split-K scratch: [m][n_q][n_splits][head_dim + 2] f32 = {max, sum, acc[hd]} (decode path only) */
     uint32_t page_size;
     uint32_t start_pos;
     uint32_t n_q;
     uint32_t n_kv;
     uint32_t head_dim;
     uint32_t window; /* 0 = full causal */
-    uint32_t m_tokens; /* tokens in this call (tiled kernel; the per-token kernel uses its grid) */
-    uint32_t pad;
+    uint32_t m_tokens;
+    uint32_t n_splits; /* split-K chunks per (token, head); set by the launcher */
 };
 
 #ifdef __cplusplus

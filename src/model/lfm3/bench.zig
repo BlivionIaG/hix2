@@ -1,5 +1,5 @@
 //! LFM3 text-backbone prefill/decode timing (`--bench-lfm3 --pack-file P [--prefill-len N] [--iters I]`).
-//! Compares the tiled prefill path (fused dense GEMM + tiled attention) against the decode kernels.
+//! Reports best-of-N backbone prefill time and a single-token decode step at context = prefill length.
 const std = @import("std");
 const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
@@ -43,19 +43,15 @@ pub fn runBench(
     try arena.copyIn(device, h, std.mem.sliceAsBytes(rows));
     try out.print("[lfm3-bench] weights+state {d:.2} GiB, {d} tokens\n", .{ @as(f64, @floatFromInt(arena.usedBytes())) / (1024.0 * 1024.0 * 1024.0), tokens });
 
-    for ([_]bool{ true, false }) |tiled| {
-        rn.tiled = tiled;
-        try rn.forward(h.va, tokens, 0, null); // warm-up
-        var best: f64 = std.math.inf(f64);
-        for (0..iters) |_| {
-            try arena.copyIn(device, h, std.mem.sliceAsBytes(rows));
-            const t0 = std.Io.Timestamp.now(io, .awake);
-            try rn.forward(h.va, tokens, 0, null);
-            best = @min(best, ms(io, t0));
-        }
-        try out.print("  {s:<10} prefill {d} tok: {d:.1} ms  ({d:.0} tok/s)\n", .{ if (tiled) "tiled" else "per-row", tokens, best, @as(f64, @floatFromInt(tokens)) * 1000.0 / best });
+    try rn.forward(h.va, tokens, 0, null); // warm-up
+    var best: f64 = std.math.inf(f64);
+    for (0..iters) |_| {
+        try arena.copyIn(device, h, std.mem.sliceAsBytes(rows));
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        try rn.forward(h.va, tokens, 0, null);
+        best = @min(best, ms(io, t0));
     }
-    rn.tiled = true;
+    try out.print("  prefill {d} tok: {d:.1} ms  ({d:.0} tok/s)\n", .{ tokens, best, @as(f64, @floatFromInt(tokens)) * 1000.0 / best });
     var dbest: f64 = std.math.inf(f64);
     for (0..iters) |i| {
         const t0 = std.Io.Timestamp.now(io, .awake);
