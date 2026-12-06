@@ -1045,6 +1045,37 @@ test "packCodesV5 / unpackCodesV5 exact round-trip for 2, 3, 4, plain8 + -128 re
     try std.testing.expectError(error.ForbiddenPlain8Code, unpackCodesV5(w8, 8, decoded));
 }
 
+pub const V5_SPLITK_MAX_ELEMS: usize = 1024 * 1024; // 4 MiB int32 partial buffer
+
+/// Choose Split-K factor for dense HI2 v5 GEMM when N*M tiles underfill GPU CUs.
+pub fn chooseV5SplitK(m_tokens: u32, r_total: u32, k_cols: u32, max_partial_elems: usize) u32 {
+    const nchunks = k_cols / 128;
+    if (nchunks < 8) return 1;
+    const gx = (m_tokens + 31) / 32;
+    const gy = ((r_total + 63) / 64 + 3) / 4;
+    const ctas = gx * gy;
+    if (ctas == 0 or ctas >= 48) return 1;
+    var sk: u32 = if (ctas <= 16 and nchunks >= 16) 4 else 2;
+    while (sk > 1) : (sk /= 2) {
+        if (nchunks >= sk * 4 and @as(usize, sk) * @as(usize, m_tokens) * @as(usize, r_total) <= max_partial_elems) {
+            return sk;
+        }
+    }
+    return 1;
+}
+
+test "hi2_v5 splitk dispatch" {
+    try std.testing.expectEqual(@as(u32, 4), chooseV5SplitK(64, 2048, 2048, V5_SPLITK_MAX_ELEMS));
+    try std.testing.expectEqual(@as(u32, 4), chooseV5SplitK(32, 2048, 2048, V5_SPLITK_MAX_ELEMS));
+    try std.testing.expectEqual(@as(u32, 2), chooseV5SplitK(64, 4096, 2048, V5_SPLITK_MAX_ELEMS));
+    try std.testing.expectEqual(@as(u32, 2), chooseV5SplitK(128, 2048, 2048, V5_SPLITK_MAX_ELEMS));
+    try std.testing.expectEqual(@as(u32, 1), chooseV5SplitK(256, 2048, 2048, V5_SPLITK_MAX_ELEMS));
+    try std.testing.expectEqual(@as(u32, 1), chooseV5SplitK(512, 2048, 2048, V5_SPLITK_MAX_ELEMS));
+    try std.testing.expectEqual(@as(u32, 1), chooseV5SplitK(64, 512, 512, V5_SPLITK_MAX_ELEMS));
+    try std.testing.expectEqual(@as(u32, 2), chooseV5SplitK(64, 288, 1024, V5_SPLITK_MAX_ELEMS));
+    try std.testing.expectEqual(@as(u32, 1), chooseV5SplitK(64, 2048, 2048, 64 * 2048));
+}
+
 test "v5 zero-LDS v_perm_b32 unpack matches normative codebooks for 2, 3 (asym), 4, and plain8" {
     try std.testing.expectEqual(@as(u32, abi.HIX2_V5_CB2_I8_DEFAULT), packCb2I8(GAUSS_LM_I8_2));
     const def3 = packCb3I8(GAUSS_LM_I8_3);

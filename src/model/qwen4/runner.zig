@@ -59,6 +59,8 @@ pub const Qwen4Kernels = struct {
     v5_unrot_out128: hal.KernelDesc,
     v5_gemv_a8: hal.KernelDesc,
     v5_gemm_a8: hal.KernelDesc,
+    v5_gemm_a8_splitk: hal.KernelDesc,
+    v5_splitk_reduce: hal.KernelDesc,
     moe_sort_tiles: hal.KernelDesc,
 };
 
@@ -102,6 +104,8 @@ pub fn loadQwen4Kernels(
         .v5_unrot_out128 = try device.getKernel(v5_mod, "hix2_v5_unrot_out_128"),
         .v5_gemv_a8 = try device.getKernel(v5_mod, "hix2_v5_gemv_a8"),
         .v5_gemm_a8 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8"),
+        .v5_gemm_a8_splitk = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_splitk"),
+        .v5_splitk_reduce = try device.getKernel(v5_mod, "hix2_v5_splitk_reduce"),
         .moe_sort_tiles = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
     };
 }
@@ -267,7 +271,7 @@ pub fn moeMaxCtas(pairs: u32, n_exp: u32, bm: u32) u32 {
     return @intCast((@as(u64, pairs) + (@as(u64, bm) - 1) * nonempty) / bm);
 }
 
-fn computeScratchSizes(mc: *const model_config.ModelConfig, max_seq: usize, max_m: usize) [44]usize {
+fn computeScratchSizes(mc: *const model_config.ModelConfig, max_seq: usize, max_m: usize) [45]usize {
     const H: usize = @intCast(mc.hidden_size);
     const HC: usize = @intCast(mc.hc_count);
     const HCH: usize = HC * H;
@@ -342,6 +346,7 @@ fn computeScratchSizes(mc: *const model_config.ModelConfig, max_seq: usize, max_
         H * 2,
         vocab_size * 4,
         64,
+        hi2_v5.V5_SPLITK_MAX_ELEMS * 4,
     };
 }
 
@@ -819,6 +824,7 @@ pub const Qwen4Scratch = struct {
     final_h: arena_mod.VramSlice,
     logits: arena_mod.VramSlice,
     out_tok: arena_mod.VramSlice,
+    v5_splitk_partial: arena_mod.VramSlice,
 };
 
 pub const Qwen4Engine = struct {
@@ -1054,6 +1060,7 @@ pub const Qwen4Engine = struct {
             .final_h = try scratch_arena.alloc(H * 2, 256),
             .logits = try scratch_arena.alloc(vocab_size * 4, 256),
             .out_tok = try scratch_arena.alloc(64, 256),
+            .v5_splitk_partial = try scratch_arena.alloc(hi2_v5.V5_SPLITK_MAX_ELEMS * 4, 256),
         };
 
         eng.* = .{
@@ -1169,6 +1176,54 @@ pub const Qwen4Engine = struct {
         try self.device.submitKernel(self.q, self.k.dense_gemv, .{ (n_rows + 1) / 2, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null);
     }
 
+    fn submitV5DenseGemm(
+        self: *Qwen4Engine,
+        vh: V5WeightHandle,
+        out_va: u64,
+        m_tokens: u32,
+        out_stride: u32,
+        out_f32: bool,
+    ) !void {
+        const d0 = vh.desc0;
+        const g_r = (d0.r_total + 63) / 64;
+        const gx = (m_tokens + 31) / 32;
+        const gy = (g_r + 3) / 4;
+        const sk = hi2_v5.chooseV5SplitK(m_tokens, d0.r_total, d0.k_cols, hi2_v5.V5_SPLITK_MAX_ELEMS);
+        const mm_args = abi.Hix2V5GemmA8Args{
+            .x_i8_va = self.scratch.x_i8.va,
+            .x_sc_va = self.scratch.x_sc.va,
+            .sorted_ids_va = 0,
+            .cta_info_va = 0,
+            .num_ctas_va = 0,
+            .descs_va = vh.descs.va,
+            .out_va = if (sk > 1) self.scratch.v5_splitk_partial.va else out_va,
+            .pairs = m_tokens,
+            .x_src_div = 1,
+            .out_stride = if (sk > 1) d0.r_total else out_stride,
+            .expert_mod = 1,
+            .out_f32 = if (out_f32) 1 else 0,
+            .split_k = sk,
+        };
+        if (sk > 1) {
+            try self.device.submitKernel(self.q, self.k.v5_gemm_a8_splitk, .{ gx, gy, sk }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_args), null);
+            const red_args = abi.Hix2V5SplitKReduceArgs{
+                .partial_va = self.scratch.v5_splitk_partial.va,
+                .row_scale_va = d0.row_scale_va,
+                .x_sc_va = self.scratch.x_sc.va,
+                .out_va = out_va,
+                .m_tokens = m_tokens,
+                .r_total = d0.r_total,
+                .out_stride = out_stride,
+                .split_k = sk,
+                .out_f32 = if (out_f32) 1 else 0,
+                .pad = 0,
+            };
+            try self.device.submitKernel(self.q, self.k.v5_splitk_reduce, .{ (d0.r_total + 255) / 256, m_tokens, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&red_args), null);
+        } else {
+            try self.device.submitKernel(self.q, self.k.v5_gemm_a8, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_args), null);
+        }
+    }
+
     fn submitV5Dense(
         self: *Qwen4Engine,
         x_va: u64,
@@ -1216,22 +1271,7 @@ pub const Qwen4Engine = struct {
             };
             try self.device.submitKernel(self.q, self.k.v5_gemv_a8, .{ g_r, (m_tokens + 3) / 4, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dv_args), null);
         } else {
-            const mm_args = abi.Hix2V5GemmA8Args{
-                .x_i8_va = self.scratch.x_i8.va,
-                .x_sc_va = self.scratch.x_sc.va,
-                .sorted_ids_va = 0,
-                .cta_info_va = 0,
-                .num_ctas_va = 0,
-                .descs_va = vh.descs.va,
-                .out_va = out_va,
-                .pairs = m_tokens,
-                .x_src_div = 1,
-                .out_stride = out_stride,
-                .expert_mod = 1,
-                .out_f32 = if (out_f32) 1 else 0,
-                .pad = 0,
-            };
-            try self.device.submitKernel(self.q, self.k.v5_gemm_a8, .{ (m_tokens + 31) / 32, (g_r + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_args), null);
+            try self.submitV5DenseGemm(vh, out_va, m_tokens, out_stride, out_f32);
         }
 
         if (d0.rot_out > 1) {
@@ -1742,7 +1782,7 @@ pub const Qwen4Engine = struct {
                     .out_stride = 2 * inter,
                     .expert_mod = n_exp,
                     .out_f32 = 0,
-                    .pad = 0,
+                    .split_k = 0,
                 };
                 try self.device.submitKernel(self.q, self.k.v5_gemm_a8, .{ moe_grid_x, (gr13 + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1), null);
 
@@ -1793,7 +1833,7 @@ pub const Qwen4Engine = struct {
                     .out_stride = H,
                     .expert_mod = n_exp,
                     .out_f32 = 0,
-                    .pad = 0,
+                    .split_k = 0,
                 };
                 try self.device.submitKernel(self.q, self.k.v5_gemm_a8, .{ moe_grid_x, (gr2 + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2), null);
             }
@@ -1853,22 +1893,7 @@ pub const Qwen4Engine = struct {
                 };
                 try self.device.submitKernel(self.q, self.k.v5_gemv_a8, .{ gr_sh_dn, (m + 3) / 4, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&sd_gv), null);
             } else {
-                const sd_mm = abi.Hix2V5GemmA8Args{
-                    .x_i8_va = self.scratch.x_i8.va,
-                    .x_sc_va = self.scratch.x_sc.va,
-                    .sorted_ids_va = 0,
-                    .cta_info_va = 0,
-                    .num_ctas_va = 0,
-                    .descs_va = lw.moe.sh_down.descs.va,
-                    .out_va = self.scratch.sh_out.va,
-                    .pairs = m,
-                    .x_src_div = 1,
-                    .out_stride = H,
-                    .expert_mod = 1,
-                    .out_f32 = 0,
-                    .pad = 0,
-                };
-                try self.device.submitKernel(self.q, self.k.v5_gemm_a8, .{ (m + 31) / 32, (gr_sh_dn + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sd_mm), null);
+                try self.submitV5DenseGemm(lw.moe.sh_down, self.scratch.sh_out.va, m, H, false);
             }
             if (lw.moe.sh_down.desc0.rot_out > 1) {
                 const u_sh = abi.Hix2UnrotOut128Args{

@@ -451,8 +451,8 @@ void hix2_v5_gemv_a8(Hix2V5GemvA8Args args) {
 // 4. Zero-LUT Prefill GEMM A8: BM=32, BN=256 (4x64B), BK=128, NT=128 (sdot4)
 //    Dense (cta_info_va==0) and Routed MoE (cta_info_va!=0) unified!
 // ---------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(kV5GemmNT)
-void hix2_v5_gemm_a8(Hix2V5GemmA8Args args) {
+template <bool SPLIT_K>
+__device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
     const bool is_routed = (args.cta_info_va != 0ull);
     const uint32_t bx = static_cast<uint32_t>(blockIdx.x);
     const uint32_t by = static_cast<uint32_t>(blockIdx.y);
@@ -510,7 +510,9 @@ void hix2_v5_gemm_a8(Hix2V5GemmA8Args args) {
             : -1;
         sh_id[tid] = ok ? pid : -1;
         sh_xrow[tid] = xrow;
-        sh_xsc[tid] = ok ? x_sc[xrow] : 0.0f;
+        if constexpr (!SPLIT_K) {
+            sh_xsc[tid] = ok ? x_sc[xrow] : 0.0f;
+        }
     }
     __syncthreads();
 
@@ -534,6 +536,16 @@ void hix2_v5_gemm_a8(Hix2V5GemmA8Args args) {
     const int nrg = hix2_readfirst_u32(static_cast<uint32_t>((ci_count + 7) >> 3));
     const int nrows = (kV5GemmBM < (nrg * 8)) ? kV5GemmBM : (nrg * 8);
     const int nchunks = static_cast<int>(k_cols) / kV5GemmBK;
+    int ck_start = 0;
+    int ck_end = nchunks;
+    if constexpr (SPLIT_K) {
+        const uint32_t bz = static_cast<uint32_t>(blockIdx.z);
+        const uint32_t sk = args.split_k;
+        const int ck_per = (nchunks + static_cast<int>(sk) - 1) / static_cast<int>(sk);
+        ck_start = static_cast<int>(bz) * ck_per;
+        const int cand = ck_start + ck_per;
+        ck_end = (cand < nchunks) ? cand : nchunks;
+    }
 
 #if defined(HIX2_RDNA3)
     hix2_i32x8 acc[2][4];
@@ -553,7 +565,7 @@ void hix2_v5_gemm_a8(Hix2V5GemmA8Args args) {
 
     G_CPTR(int8_t) x_i8 = reinterpret_cast<G_CPTR(int8_t)>(args.x_i8_va);
     const uint32_t k_i64 = k_cols;
-    for (int ck = 0; ck < nchunks; ++ck) {
+    for (int ck = ck_start; ck < ck_end; ++ck) {
         const int64_t k0 = static_cast<int64_t>(ck) * kV5GemmBK;
         #pragma unroll
         for (int i = 0; i < kNS; ++i) {
@@ -673,23 +685,21 @@ void hix2_v5_gemm_a8(Hix2V5GemmA8Args args) {
 
     if (!wave_active) return;
 
-    G_CPTR(float) rsc = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va);
     const int64_t out_stride = static_cast<int64_t>(args.out_stride);
 #if defined(HIX2_RDNA3)
     const uint32_t col16 = static_cast<uint32_t>(hix2_wmma_col(static_cast<int>(lane)));
     uint32_t rows[4];
     bool valid[4];
-    float sc[4];
     #pragma unroll
     for (int ni = 0; ni < 4; ++ni) {
         rows[ni] = g * 64u + static_cast<uint32_t>(ni) * 16u + col16;
         valid[ni] = (rows[ni] < r_total);
-        sc[ni] = valid[ni] ? rsc[rows[ni]] : 0.0f;
     }
 
     const int n_m_tiles = (nrg > 2) ? 2 : 1;
-    if (args.out_f32 != 0u) {
-        G_PTR(float) out32 = reinterpret_cast<G_PTR(float)>(args.out_va);
+    if constexpr (SPLIT_K) {
+        G_PTR(int32_t) part = reinterpret_cast<G_PTR(int32_t)>(args.out_va)
+            + static_cast<int64_t>(blockIdx.z) * static_cast<int64_t>(args.pairs) * out_stride;
         #pragma unroll
         for (int mi = 0; mi < 2; ++mi) {
             if (mi < n_m_tiles) {
@@ -698,31 +708,58 @@ void hix2_v5_gemm_a8(Hix2V5GemmA8Args args) {
                     const int m = mi * 16 + hix2_wmma_row(static_cast<int>(lane), i);
                     const int32_t pid = sh_id[m];
                     if (pid >= 0) {
-                        const float xm = sh_xsc[m];
                         const int64_t roff = static_cast<int64_t>(pid) * out_stride;
                         #pragma unroll
                         for (int ni = 0; ni < 4; ++ni) {
-                            if (valid[ni]) out32[roff + rows[ni]] = static_cast<float>(acc[mi][ni][i]) * (sc[ni] * xm);
+                            if (valid[ni]) part[roff + rows[ni]] = acc[mi][ni][i];
                         }
                     }
                 }
             }
         }
     } else {
-        G_PTR(uint16_t) out16 = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
+        G_CPTR(float) rsc = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va);
+        float sc[4];
         #pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
-            if (mi < n_m_tiles) {
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const int m = mi * 16 + hix2_wmma_row(static_cast<int>(lane), i);
-                    const int32_t pid = sh_id[m];
-                    if (pid >= 0) {
-                        const float xm = sh_xsc[m];
-                        const int64_t roff = static_cast<int64_t>(pid) * out_stride;
-                        #pragma unroll
-                        for (int ni = 0; ni < 4; ++ni) {
-                            if (valid[ni]) out16[roff + rows[ni]] = v5_scale_to_f16(acc[mi][ni][i], sc[ni], xm);
+        for (int ni = 0; ni < 4; ++ni) {
+            sc[ni] = valid[ni] ? rsc[rows[ni]] : 0.0f;
+        }
+        if (args.out_f32 != 0u) {
+            G_PTR(float) out32 = reinterpret_cast<G_PTR(float)>(args.out_va);
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                if (mi < n_m_tiles) {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int m = mi * 16 + hix2_wmma_row(static_cast<int>(lane), i);
+                        const int32_t pid = sh_id[m];
+                        if (pid >= 0) {
+                            const float xm = sh_xsc[m];
+                            const int64_t roff = static_cast<int64_t>(pid) * out_stride;
+                            #pragma unroll
+                            for (int ni = 0; ni < 4; ++ni) {
+                                if (valid[ni]) out32[roff + rows[ni]] = static_cast<float>(acc[mi][ni][i]) * (sc[ni] * xm);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            G_PTR(uint16_t) out16 = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                if (mi < n_m_tiles) {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int m = mi * 16 + hix2_wmma_row(static_cast<int>(lane), i);
+                        const int32_t pid = sh_id[m];
+                        if (pid >= 0) {
+                            const float xm = sh_xsc[m];
+                            const int64_t roff = static_cast<int64_t>(pid) * out_stride;
+                            #pragma unroll
+                            for (int ni = 0; ni < 4; ++ni) {
+                                if (valid[ni]) out16[roff + rows[ni]] = v5_scale_to_f16(acc[mi][ni][i], sc[ni], xm);
+                            }
                         }
                     }
                 }
@@ -734,11 +771,10 @@ void hix2_v5_gemm_a8(Hix2V5GemmA8Args args) {
     const uint32_t row1 = g * 64u + 32u + lane;
     const bool valid0 = (row0 < r_total);
     const bool valid1 = (row1 < r_total);
-    const float sc0 = valid0 ? rsc[row0] : 0.0f;
-    const float sc1 = valid1 ? rsc[row1] : 0.0f;
 
-    if (args.out_f32 != 0u) {
-        G_PTR(float) out32 = reinterpret_cast<G_PTR(float)>(args.out_va);
+    if constexpr (SPLIT_K) {
+        G_PTR(int32_t) part = reinterpret_cast<G_PTR(int32_t)>(args.out_va)
+            + static_cast<int64_t>(blockIdx.z) * static_cast<int64_t>(args.pairs) * out_stride;
         #pragma unroll
         for (int rg = 0; rg < 4; ++rg) {
             if (rg < nrg) {
@@ -747,32 +783,89 @@ void hix2_v5_gemm_a8(Hix2V5GemmA8Args args) {
                     const int m = rg * 8 + mi;
                     const int32_t pid = sh_id[m];
                     if (pid >= 0) {
-                        const float xm = sh_xsc[m];
                         const int64_t roff = static_cast<int64_t>(pid) * out_stride;
-                        if (valid0) out32[roff + row0] = static_cast<float>(acc[m][0]) * (sc0 * xm);
-                        if (valid1) out32[roff + row1] = static_cast<float>(acc[m][1]) * (sc1 * xm);
+                        if (valid0) part[roff + row0] = acc[m][0];
+                        if (valid1) part[roff + row1] = acc[m][1];
                     }
                 }
             }
         }
     } else {
-        G_PTR(uint16_t) out16 = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
-        #pragma unroll
-        for (int rg = 0; rg < 4; ++rg) {
-            if (rg < nrg) {
-                #pragma unroll
-                for (int mi = 0; mi < 8; ++mi) {
-                    const int m = rg * 8 + mi;
-                    const int32_t pid = sh_id[m];
-                    if (pid >= 0) {
-                        const float xm = sh_xsc[m];
-                        const int64_t roff = static_cast<int64_t>(pid) * out_stride;
-                        if (valid0) out16[roff + row0] = v5_scale_to_f16(acc[m][0], sc0, xm);
-                        if (valid1) out16[roff + row1] = v5_scale_to_f16(acc[m][1], sc1, xm);
+        G_CPTR(float) rsc = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va);
+        const float sc0 = valid0 ? rsc[row0] : 0.0f;
+        const float sc1 = valid1 ? rsc[row1] : 0.0f;
+        if (args.out_f32 != 0u) {
+            G_PTR(float) out32 = reinterpret_cast<G_PTR(float)>(args.out_va);
+            #pragma unroll
+            for (int rg = 0; rg < 4; ++rg) {
+                if (rg < nrg) {
+                    #pragma unroll
+                    for (int mi = 0; mi < 8; ++mi) {
+                        const int m = rg * 8 + mi;
+                        const int32_t pid = sh_id[m];
+                        if (pid >= 0) {
+                            const float xm = sh_xsc[m];
+                            const int64_t roff = static_cast<int64_t>(pid) * out_stride;
+                            if (valid0) out32[roff + row0] = static_cast<float>(acc[m][0]) * (sc0 * xm);
+                            if (valid1) out32[roff + row1] = static_cast<float>(acc[m][1]) * (sc1 * xm);
+                        }
+                    }
+                }
+            }
+        } else {
+            G_PTR(uint16_t) out16 = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
+            #pragma unroll
+            for (int rg = 0; rg < 4; ++rg) {
+                if (rg < nrg) {
+                    #pragma unroll
+                    for (int mi = 0; mi < 8; ++mi) {
+                        const int m = rg * 8 + mi;
+                        const int32_t pid = sh_id[m];
+                        if (pid >= 0) {
+                            const float xm = sh_xsc[m];
+                            const int64_t roff = static_cast<int64_t>(pid) * out_stride;
+                            if (valid0) out16[roff + row0] = v5_scale_to_f16(acc[m][0], sc0, xm);
+                            if (valid1) out16[roff + row1] = v5_scale_to_f16(acc[m][1], sc1, xm);
+                        }
                     }
                 }
             }
         }
     }
 #endif
+}
+
+extern "C" __global__ __launch_bounds__(kV5GemmNT)
+void hix2_v5_gemm_a8(Hix2V5GemmA8Args args) {
+    v5_gemm_a8_impl<false>(args);
+}
+
+extern "C" __global__ __launch_bounds__(kV5GemmNT)
+void hix2_v5_gemm_a8_splitk(Hix2V5GemmA8Args args) {
+    v5_gemm_a8_impl<true>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_v5_splitk_reduce(Hix2V5SplitKReduceArgs args) {
+    const uint32_t row = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    const uint32_t m = static_cast<uint32_t>(blockIdx.y);
+    if (row >= args.r_total || m >= args.m_tokens) return;
+
+    G_CPTR(int32_t) part = reinterpret_cast<G_CPTR(int32_t)>(args.partial_va);
+    const uint64_t plane_stride = static_cast<uint64_t>(args.m_tokens) * args.r_total;
+    const uint64_t elem_off = static_cast<uint64_t>(m) * args.r_total + row;
+
+    int32_t acc = 0;
+    for (uint32_t z = 0u; z < args.split_k; ++z) {
+        acc += part[static_cast<uint64_t>(z) * plane_stride + elem_off];
+    }
+
+    const float rs = reinterpret_cast<G_CPTR(float)>(args.row_scale_va)[row];
+    const float xm = reinterpret_cast<G_CPTR(float)>(args.x_sc_va)[m];
+    const uint64_t out_off = static_cast<uint64_t>(m) * args.out_stride + row;
+    if (args.out_f32 != 0u) {
+        reinterpret_cast<G_PTR(float)>(args.out_va)[out_off] = static_cast<float>(acc) * (rs * xm);
+    } else {
+        reinterpret_cast<G_PTR(uint16_t)>(args.out_va)[out_off] = v5_scale_to_f16(acc, rs, xm);
+    }
 }
