@@ -626,6 +626,169 @@ pub fn runTestQwen4E2E(
             eng_comb.total_kv_offload_promotions,
         });
     }
+
+    // 9. Qwen4 B=4 Continuous Decode + Mixed Ragged Prefill/Decode Parity & Speedup
+    {
+        const n_prompts = 4;
+        var prompts: [n_prompts][]u32 = undefined;
+        var solo_toks: [n_prompts][]u32 = undefined;
+        const prompt_lens = [_]usize{ 12, 16, 20, 14 };
+        for (0..n_prompts) |pi| {
+            prompts[pi] = try allocator.alloc(u32, prompt_lens[pi]);
+            for (0..prompt_lens[pi]) |j| {
+                prompts[pi][j] = @intCast(1 + (j * (13 + pi * 7) + pi * 29 + 5) % 120);
+            }
+        }
+        defer for (0..n_prompts) |pi| allocator.free(prompts[pi]);
+
+        const gen_len: u32 = 8;
+
+        // 9a. Solo execution baseline (4 sequential requests)
+        var eng_batch = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+            .max_seq_len = 128,
+            .max_chunk = 32,
+            .max_active_seqs = 4,
+            .served_model_name = "qwen4-e2e-batch4",
+            .ple_storage = .ram,
+            .kv_blocks_per_layer = 64,
+        });
+        defer eng_batch.deinit();
+
+        const t_solo0 = util.common.nowNs();
+        for (0..n_prompts) |pi| {
+            solo_toks[pi] = try runQwen4PromptAndCollect(allocator, eng_batch, prompts[pi], gen_len);
+        }
+        const t_solo1 = util.common.nowNs();
+        defer for (0..n_prompts) |pi| allocator.free(solo_toks[pi]);
+        const solo_ms: f64 = @as(f64, @floatFromInt(t_solo1 - t_solo0)) / 1.0e6;
+
+        eng_batch.clearRadixCache();
+
+        // 9b. B=4 concurrent continuous batch execution
+        var batch_outs: [n_prompts]std.ArrayList(u32) = .{ .empty, .empty, .empty, .empty };
+        defer for (&batch_outs) |*bo| bo.deinit(allocator);
+        var batch_ids: [n_prompts]u64 = undefined;
+        var batch_done: [n_prompts]bool = .{ false, false, false, false };
+
+        const t_bat0 = util.common.nowNs();
+        for (0..n_prompts) |pi| {
+            batch_ids[pi] = try eng_batch.enqueue(prompts[pi], &.{}, .{ .max_tokens = gen_len, .temperature = 0.0 }, null);
+        }
+        var guard_b: usize = 0;
+        while (!(batch_done[0] and batch_done[1] and batch_done[2] and batch_done[3])) {
+            if (guard_b > 8192) return error.Timeout;
+            guard_b += 1;
+            _ = try eng_batch.step();
+            const ds = try eng_batch.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| {
+                for (0..n_prompts) |pi| {
+                    if (d.req_id == batch_ids[pi]) {
+                        if (!d.finished or d.finish_reason.len == 0 or d.completion_tokens > batch_outs[pi].items.len) {
+                            try batch_outs[pi].append(allocator, d.token_id);
+                        }
+                        if (d.finished) batch_done[pi] = true;
+                    }
+                }
+            }
+        }
+        const t_bat1 = util.common.nowNs();
+        const bat_ms: f64 = @as(f64, @floatFromInt(t_bat1 - t_bat0)) / 1.0e6;
+
+        for (0..n_prompts) |pi| {
+            if (!std.mem.eql(u32, solo_toks[pi], batch_outs[pi].items)) {
+                try out.print("[FAIL] qwen4_batched_decode_parity: seq={d} solo={any} batch={any}\n", .{ pi, solo_toks[pi], batch_outs[pi].items });
+                return error.VerificationFailed;
+            }
+        }
+
+        // 9c. Mixed ragged prefill + decode (p0+p1 decoding while p2 prefills concurrently)
+        eng_batch.clearRadixCache();
+        var rag_outs: [3]std.ArrayList(u32) = .{ .empty, .empty, .empty };
+        defer for (&rag_outs) |*ro| ro.deinit(allocator);
+        var rag_done: [3]bool = .{ false, false, false };
+        const rag_id0 = try eng_batch.enqueue(prompts[0], &.{}, .{ .max_tokens = gen_len, .temperature = 0.0 }, null);
+        const rag_id1 = try eng_batch.enqueue(prompts[1], &.{}, .{ .max_tokens = gen_len, .temperature = 0.0 }, null);
+        while (rag_outs[0].items.len < 2 or rag_outs[1].items.len < 2) {
+            _ = try eng_batch.step();
+            try drainQwen4DeltasForPair(allocator, eng_batch, rag_id0, &rag_outs[0], &rag_done[0], rag_id1, &rag_outs[1], &rag_done[1]);
+        }
+        const rag_id2 = try eng_batch.enqueue(prompts[2], &.{}, .{ .max_tokens = gen_len, .temperature = 0.0 }, null);
+        var guard_r: usize = 0;
+        while (!(rag_done[0] and rag_done[1] and rag_done[2])) {
+            if (guard_r > 8192) return error.Timeout;
+            guard_r += 1;
+            _ = try eng_batch.step();
+            const ds = try eng_batch.takeDeltas(allocator);
+            defer allocator.free(ds);
+            const rids3 = [_]u64{ rag_id0, rag_id1, rag_id2 };
+            for (ds) |d| {
+                for (rids3, 0..) |rid, ri| {
+                    if (d.req_id == rid) {
+                        if (!d.finished or d.finish_reason.len == 0 or d.completion_tokens > rag_outs[ri].items.len) {
+                            try rag_outs[ri].append(allocator, d.token_id);
+                        }
+                        if (d.finished) rag_done[ri] = true;
+                    }
+                }
+            }
+        }
+        for (0..3) |ri| {
+            if (!std.mem.eql(u32, solo_toks[ri], rag_outs[ri].items)) {
+                try out.print("[FAIL] qwen4_ragged_prefill_decode_parity: seq={d} solo={any} ragged={any}\n", .{ ri, solo_toks[ri], rag_outs[ri].items });
+                return error.VerificationFailed;
+            }
+        }
+        const speedup: f64 = if (bat_ms > 0.0) solo_ms / bat_ms else 1.0;
+        try out.print(
+            "[PASS] qwen4_batched_decode_and_ragged_parity (B=4 exact=4/4, ragged_mix=3/3, solo={d:.2}ms batch={d:.2}ms speedup={d:.2}x)\n",
+            .{ solo_ms, bat_ms, speedup },
+        );
+
+        // 10. B=4 Concurrent Async KFD-Signaled Disk PLE Parity
+        var eng_disk_b = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+            .max_seq_len = 128,
+            .max_chunk = 32,
+            .max_active_seqs = 4,
+            .served_model_name = "qwen4-e2e-batch4-disk",
+            .ple_storage = .disk,
+            .kv_blocks_per_layer = 64,
+        });
+        defer eng_disk_b.deinit();
+
+        var disk_outs: [n_prompts]std.ArrayList(u32) = .{ .empty, .empty, .empty, .empty };
+        defer for (&disk_outs) |*do| do.deinit(allocator);
+        var disk_ids: [n_prompts]u64 = undefined;
+        var disk_done: [n_prompts]bool = .{ false, false, false, false };
+        for (0..n_prompts) |pi| {
+            disk_ids[pi] = try eng_disk_b.enqueue(prompts[pi], &.{}, .{ .max_tokens = gen_len, .temperature = 0.0 }, null);
+        }
+        var guard_d: usize = 0;
+        while (!(disk_done[0] and disk_done[1] and disk_done[2] and disk_done[3])) {
+            if (guard_d > 8192) return error.Timeout;
+            guard_d += 1;
+            _ = try eng_disk_b.step();
+            const ds = try eng_disk_b.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| {
+                for (0..n_prompts) |pi| {
+                    if (d.req_id == disk_ids[pi]) {
+                        if (!d.finished or d.finish_reason.len == 0 or d.completion_tokens > disk_outs[pi].items.len) {
+                            try disk_outs[pi].append(allocator, d.token_id);
+                        }
+                        if (d.finished) disk_done[pi] = true;
+                    }
+                }
+            }
+        }
+        for (0..n_prompts) |pi| {
+            if (!std.mem.eql(u32, solo_toks[pi], disk_outs[pi].items)) {
+                try out.print("[FAIL] qwen4_batched_disk_ple_async_parity: seq={d} solo={any} disk_batch={any}\n", .{ pi, solo_toks[pi], disk_outs[pi].items });
+                return error.VerificationFailed;
+            }
+        }
+        try out.print("[PASS] qwen4_batched_disk_ple_async_parity (B=4 disk_async_ple exact=4/4)\n", .{});
+    }
     try out.flush();
 }
 
