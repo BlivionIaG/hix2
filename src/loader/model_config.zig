@@ -39,6 +39,7 @@ const cfg = Inkling2Defaults;
 pub const ModelArch = enum {
     inkling2_loop,
     qwen4_moe,
+    lfm3_omni,
 };
 
 pub const QuantFormat = enum {
@@ -50,6 +51,7 @@ pub const QuantFormat = enum {
 pub const ChatTemplateKind = enum {
     inkling2,
     chatml,
+    lfm3,
 };
 
 pub const OutputGateKind = enum(u32) {
@@ -281,6 +283,16 @@ pub const ModelConfig = struct {
                     return error.UnsupportedModelDimensions;
                 }
             },
+            .lfm3_omni => {
+                if (self.hidden_size != 2048 or
+                    self.num_hidden_layers != 24 or
+                    self.num_attention_heads != 16 or
+                    self.num_key_value_heads != 4 or
+                    self.head_dim != 128)
+                {
+                    return error.UnsupportedModelDimensions;
+                }
+            },
             .qwen4_moe => {
                 if (self.hidden_size != 2048 or
                     self.num_hidden_layers != 40 or
@@ -375,6 +387,18 @@ fn parseHi2QuantVersion(qobj: std.json.ObjectMap) struct { fmt: QuantFormat, ver
 pub fn defaultsForArch(arch: ModelArch) ModelConfig {
     return switch (arch) {
         .inkling2_loop => .{},
+        .lfm3_omni => .{
+            .arch = .lfm3_omni,
+            .chat_template = .lfm3,
+            .final_logit_softcapping = 0.0,
+            .mlp_gate_softcap = 0.0,
+            .mlp_up_softcap = 0.0,
+            .route_scale = 1.0,
+            .loop_start = 0,
+            .loop_end = 0,
+            .loop_num_passes = 1,
+            .local_layer_mask = 0,
+        },
         .qwen4_moe => .{
             .arch = .qwen4_moe,
             .chat_template = .chatml,
@@ -403,6 +427,8 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                 detected_arch = .inkling2_loop;
             } else if (std.mem.eql(u8, mt.string, "qwen4_moe") or std.mem.eql(u8, mt.string, "qwen4_moe_text")) {
                 detected_arch = .qwen4_moe;
+            } else if (std.mem.eql(u8, mt.string, "lfm3_omni")) {
+                detected_arch = .lfm3_omni;
             }
         }
     }
@@ -416,6 +442,9 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                         break;
                     } else if (std.mem.eql(u8, a.string, "Qwen4MoeForConditionalGeneration")) {
                         detected_arch = .qwen4_moe;
+                        break;
+                    } else if (std.mem.eql(u8, a.string, "Lfm3OmniForConditionalGeneration")) {
+                        detected_arch = .lfm3_omni;
                         break;
                     }
                 }
@@ -469,6 +498,13 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
         if (tc == .object) break :blk tc.object;
         break :blk obj;
     } else obj;
+
+    // LFM3 keeps its special-token ids inside text_config, not at the top level.
+    if (arch == .lfm3_omni) {
+        if (text_obj.get("eos_token_id")) |ev| mc.addEosTokenIdsFromJson(ev);
+        if (text_obj.get("pad_token_id")) |pv| mc.pad_token_id = extractFirstTokenId(pv);
+        if (text_obj.get("bos_token_id")) |bv| mc.bos_token_id = extractFirstTokenId(bv);
+    }
 
     if (text_obj.get("hidden_size")) |v| if (jsonIntU32(v)) |x| { mc.hidden_size = x; };
     if (text_obj.get("num_hidden_layers")) |v| if (jsonIntU32(v)) |x| { mc.num_hidden_layers = x; };
@@ -872,4 +908,34 @@ test "parseConfigJson extracts Qwen4-35B-A3B geometry, multi-EOS, and HI2 v5.0 c
 
     const bad_rot = "{\"architectures\":[\"Qwen4MoeForConditionalGeneration\"],\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"version\":\"5.0\",\"rot_in\":64},\"text_config\":{\"hidden_size\":2048,\"num_hidden_layers\":40,\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"num_experts\":256,\"moe_intermediate_size\":512}}";
     try std.testing.expectError(error.UnsupportedHi2Rotation, parseConfigJson(std.testing.allocator, bad_rot));
+}
+
+test "parseConfigJson detects LFM3-Omni and reads the backbone from text_config" {
+    const json =
+        \\{
+        \\  "architectures": ["Lfm3OmniForConditionalGeneration"],
+        \\  "model_type": "lfm3_omni",
+        \\  "image_token_id": 125030,
+        \\  "video_token_id": 125029,
+        \\  "text_config": {
+        \\    "hidden_size": 2048, "intermediate_size": 7680, "head_dim": 128,
+        \\    "num_attention_heads": 16, "num_key_value_heads": 4, "num_hidden_layers": 24,
+        \\    "vocab_size": 128000, "max_position_embeddings": 128000,
+        \\    "bos_token_id": 124894, "eos_token_id": 124900, "pad_token_id": 124893,
+        \\    "layer_types": ["conv","conv","full_attention","conv","sliding_attention"]
+        \\  }
+        \\}
+    ;
+    const mc = try parseConfigJson(std.testing.allocator, json);
+    try std.testing.expectEqual(ModelArch.lfm3_omni, mc.arch);
+    try std.testing.expectEqual(ChatTemplateKind.lfm3, mc.chat_template);
+    try std.testing.expectEqual(QuantFormat.none, mc.quant_format);
+    try std.testing.expectEqual(@as(u32, 2048), mc.hidden_size);
+    try std.testing.expectEqual(@as(u32, 7680), mc.intermediate_size);
+    try std.testing.expectEqual(@as(u32, 128000), mc.vocab_size);
+    try std.testing.expectEqual(@as(?u32, 124894), mc.bos_token_id);
+    try std.testing.expect(mc.isEosToken(124900));
+    try std.testing.expectEqual(@as(?u32, 125030), mc.image_token_id);
+    // only layer 2 is "full_attention"; sliding_attention and conv are not
+    try std.testing.expectEqual(@as(u64, 1 << 2), mc.full_attn_layer_mask);
 }

@@ -11,6 +11,7 @@ const prefill = @import("../model/inkling2/prefill.zig");
 const batched_decode = @import("../model/inkling2/batched_decode.zig");
 const dspark = @import("../model/inkling2/dspark.zig");
 const vision = @import("../model/inkling2/vision.zig");
+const lfm3_engine = @import("../model/lfm3/engine.zig");
 const qwen4_runner = @import("../model/qwen4/runner.zig");
 const qwen4_e2e_test = @import("../model/qwen4/e2e_test.zig");
 const backend_mod = @import("../model/backend.zig");
@@ -315,6 +316,76 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
             .{ opts.served_model_name, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, @tagName(q4_eng.w.ple_storage), opts.moe_offload_vram_mb, opts.moe_lookahead, integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
         );
         try serveHttpLoop(opts.allocator, opts.serve_host, opts.serve_port, q4_eng.backend(), tok_ptr, srv_cfg, out);
+    }
+}
+
+pub const Lfm3ServeOpts = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    topo: hal.TopologyInfo,
+    mem_kind: hal.MemKind,
+    pack_file_path: ?[]const u8,
+    tokenizer_path: ?[]const u8,
+    served_model_name: []const u8,
+    active_model_cfg: model_config.ModelConfig,
+    default_eos_id: ?u32,
+    tp_world: u32,
+    gpu_mem_util: f64,
+    max_seq_len_opt: ?usize,
+    prefill_chunk_opt: ?usize,
+    max_active_seqs: usize,
+    max_conns: usize,
+    max_header_kb: usize,
+    max_body_mb: usize,
+    serve_host: []const u8,
+    serve_port: u16,
+    run_serve: bool,
+};
+
+pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
+    const pfp = opts.pack_file_path orelse {
+        try out.print("Error: lfm3_omni serving requires --model <dir> or --pack-file <path>\n", .{});
+        return error.InvalidArgs;
+    };
+    if (opts.tp_world > 1) {
+        try out.print("Error: lfm3_omni currently supports --tp 1 only\n", .{});
+        return error.InvalidArgs;
+    }
+    var ecfg = lfm3_engine.EngineConfig{
+        .max_seq_len = @intCast(opts.max_seq_len_opt orelse @min(@as(usize, 32768), opts.active_model_cfg.max_position_embeddings)),
+        .max_chunk = @intCast(opts.prefill_chunk_opt orelse 512),
+        .max_active_seqs = std.math.clamp(opts.max_active_seqs, 1, lfm3_engine.max_batch_slots),
+        .served_model_name = opts.served_model_name,
+    };
+    const budget: u64 = @intFromFloat(@as(f64, @floatFromInt(opts.topo.gpus[0].vram_bytes)) * opts.gpu_mem_util);
+    while (ecfg.max_active_seqs > 1 and lfm3_engine.estimateVramBytes(ecfg) > budget) ecfg.max_active_seqs -= 1;
+    if (lfm3_engine.estimateVramBytes(ecfg) > budget) {
+        try out.print("Error: insufficient VRAM for lfm3_omni context={d} (need {d} MiB, budget {d} MiB); pass --max-seq-len <n>\n", .{ ecfg.max_seq_len, lfm3_engine.estimateVramBytes(ecfg) / (1024 * 1024), budget / (1024 * 1024) });
+        return error.OutOfMemory;
+    }
+    const eng = try lfm3_engine.Lfm3Engine.initFromPack(opts.allocator, opts.io, opts.device, opts.q, opts.sig, opts.hsaco_dir, opts.mem_kind, pfp, ecfg);
+    defer eng.deinit();
+
+    var opt_tok: ?tokenizer.BpeTokenizer = if (opts.tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(opts.allocator, tp) else null;
+    defer if (opt_tok) |*t| t.deinit();
+    const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
+    applyEosTokens(eng, &opts.active_model_cfg, tok_ptr, opts.default_eos_id);
+
+    const srv_cfg = io_uring_http.ServerConfig{
+        .max_conns = opts.max_conns,
+        .max_header_bytes = opts.max_header_kb * 1024,
+        .max_body_bytes = opts.max_body_mb * 1024 * 1024,
+        .served_model_name = opts.served_model_name,
+        .chat_template = opts.active_model_cfg.chat_template,
+        .default_eos_id = opts.default_eos_id,
+    };
+    if (opts.run_serve) {
+        try out.print("[hix2-serve] arch=lfm3_omni model={s} max_seq_len={d} chunk={d} max_seqs={d} vram_est={d}MiB\n", .{ opts.served_model_name, ecfg.max_seq_len, ecfg.max_chunk, ecfg.max_active_seqs, lfm3_engine.estimateVramBytes(ecfg) / (1024 * 1024) });
+        try serveHttpLoop(opts.allocator, opts.serve_host, opts.serve_port, eng.backend(), tok_ptr, srv_cfg, out);
     }
 }
 
