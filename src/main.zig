@@ -1302,6 +1302,7 @@ test {
     _ = vpage_test;
     _ = kv_offload;
     _ = kv_offload_test;
+    _ = @import("mem/qsa_working_set.zig");
     _ = expert_pager;
     _ = moe_offload_test;
     _ = kv_conv_pager;

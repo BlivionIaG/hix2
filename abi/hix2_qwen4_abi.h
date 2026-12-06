@@ -340,6 +340,38 @@ struct Hix2Qwen4QsaAttnReduceArgs {
     uint32_t num_splits;
 };
 
+struct Hix2Qwen4QsaTailWarmupArgs {
+    uint64_t scores_va;
+    uint64_t max_scores_scratch_va;
+    uint64_t out_warm_blocks_va;
+    uint64_t out_warm_count_va;
+    uint32_t num_tail_tokens;
+    uint32_t num_comp_blocks;
+    uint32_t score_stride;
+    uint32_t comp_per_logical;
+    uint32_t budget_blocks;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4QsaMissPlanArgs {
+    uint64_t sel_blocks_va;
+    uint64_t sel_count_va;
+    uint64_t ram_to_vram_slot_va;
+    uint64_t free_vram_slots_va;
+    uint64_t out_planned_vram_slots_va;
+    uint64_t out_blit_descs_va;
+    uint64_t miss_count_va;
+    uint64_t ram_pool_va;
+    uint64_t vram_pool_va;
+    uint64_t block_bytes;
+    uint32_t ram_base_slot;
+    uint32_t max_blocks_per_seq;
+    uint32_t max_sel_blocks;
+    uint32_t max_free_slots;
+    uint32_t comp_per_logical;
+    uint32_t reset_miss_count;
+};
+
 #ifdef __cplusplus
 }
 
@@ -366,6 +398,8 @@ static_assert(sizeof(struct Hix2Qwen4GdnRecurrenceArgs) == 88, "Hix2Qwen4GdnRecu
 static_assert(sizeof(struct Hix2Qwen4GdnNormGateArgs) == 56, "Hix2Qwen4GdnNormGateArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaAttnSplitArgs) == 112, "Hix2Qwen4QsaAttnSplitArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaAttnReduceArgs) == 48, "Hix2Qwen4QsaAttnReduceArgs size");
+static_assert(sizeof(struct Hix2Qwen4QsaTailWarmupArgs) == 56, "Hix2Qwen4QsaTailWarmupArgs size");
+static_assert(sizeof(struct Hix2Qwen4QsaMissPlanArgs) == 104, "Hix2Qwen4QsaMissPlanArgs size");
 #endif
 
 #endif /* HIX2_QWEN4_ABI_H */
