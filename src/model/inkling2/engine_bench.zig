@@ -24,7 +24,13 @@ pub fn runSchedulerBenchSuite(
     out: anytype,
 ) !void {
     {
-        var eng = try ContinuousBatchEngine.init(allocator, device, q, mem_kind, .int8_per32, p3_k, bk, vk);
+        var eng = try ContinuousBatchEngine.initWithConfig(allocator, device, q, mem_kind, .{
+            .kv_mode = .int8_per32,
+            .dense_mode = .fp16,
+            .prefill_chunk = 512,
+            .blocks_per_visit = 256,
+            .max_seq_len = 2048,
+        }, p3_k, bk, vk);
         defer eng.deinit();
 
     const free_at_start = eng.m.pager.freeBlocksRemaining(5);
@@ -37,7 +43,7 @@ pub fn runSchedulerBenchSuite(
     for (0..total_len) |i| {
         const base: u32 = @intCast((i * 17 + 42) % (decode.VOCAB_SIZE - 16) + 8);
         prompt_a[i] = base;
-        prompt_b[i] = if (i < prefix_len) base else @intCast((i * 37 + 211) % (decode.VOCAB_SIZE - 16) + 8);
+        prompt_b[i] = if (i < prefix_len) base else @intCast((i * 31 + 199) % (decode.VOCAB_SIZE - 16) + 8);
     }
 
     // 1. Cold solo reference for prompt_b (zero prefix cache yet!)
@@ -500,7 +506,7 @@ pub fn runSchedulerBenchSuiteTp(
     out: anytype,
 ) !void {
     const w = gpu_list.len;
-    var eng = try ContinuousBatchEngine.initTp(
+    var eng = try ContinuousBatchEngine.initTpWithConfig(
         allocator,
         io,
         device,
@@ -510,14 +516,17 @@ pub fn runSchedulerBenchSuiteTp(
         mem_kind,
         null,
         null,
-        .int8_per32,
+        .{
+            .kv_mode = .int8_per32,
+            .dense_mode = .fp16,
+            .blocks_per_visit = 512,
+            .max_seq_len = 2048,
+        },
         gpu_list,
         p3_k,
         bk,
         vk,
         null,
-        512,
-        2048,
     );
     defer eng.deinit();
 
@@ -532,7 +541,7 @@ pub fn runSchedulerBenchSuiteTp(
     for (0..total_len) |i| {
         const base: u32 = @intCast((i * 17 + 42) % (decode.VOCAB_SIZE - 16) + 8);
         prompt_a[i] = base;
-        prompt_b[i] = if (i < prefix_len) base else @intCast((i * 37 + 211) % (decode.VOCAB_SIZE - 16) + 8);
+        prompt_b[i] = if (i < prefix_len) base else @intCast((i * 31 + 199) % (decode.VOCAB_SIZE - 16) + 8);
     }
 
     // 1. Cold solo reference for prompt_b

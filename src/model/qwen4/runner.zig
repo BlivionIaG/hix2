@@ -3064,10 +3064,9 @@ pub const Qwen4Engine = struct {
                     const ready_val = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(sig_p.host_ptr.?))), .acquire);
                     if (active_capture or ready_val != 0) {
                         try self.device.submitBarrier(self.q, &.{sig_p}, null);
-                    } else {
-                        key_opts = .{ .barrier = true, .acquire = .system, .flush_doorbell = false };
-                        val_opts = .{ .barrier = false, .acquire = .system, .flush_doorbell = false };
                     }
+                    key_opts = .{ .barrier = true, .acquire = .system, .flush_doorbell = false };
+                    val_opts = .{ .barrier = false, .acquire = .system, .flush_doorbell = false };
                 }
                 try self.submitDenseEx(ple_e_va, pw.key_proj.va, self.scratch.ple_key.va, m_tot, HCH, mc.ple_embed_dim, key_opts);
                 try self.submitDenseEx(ple_e_va, pw.value_proj.va, self.scratch.ple_val.va, m_tot, H, mc.ple_embed_dim, val_opts);
