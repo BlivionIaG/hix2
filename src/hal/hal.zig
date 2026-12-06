@@ -17,6 +17,19 @@ pub const QueuePriority = enum {
     high,
 };
 
+pub const FenceScope = enum(u2) {
+    none = 0,
+    agent = 1,
+    system = 2,
+};
+
+pub const DispatchOpts = struct {
+    barrier: bool = true,
+    acquire: ?FenceScope = null,
+    release: ?FenceScope = null,
+    flush_doorbell: bool = true,
+};
+
 pub const GpuBuf = struct {
     va: u64,
     size: u64,
@@ -107,6 +120,18 @@ pub const DeviceHAL = struct {
             kernarg_bytes: []const u8,
             signal: ?*Signal,
         ) Error!void,
+        submitKernelEx: *const fn (
+            ctx: *anyopaque,
+            q: QueueHandle,
+            k: KernelDesc,
+            grid: [3]u32,
+            block: [3]u32,
+            lds_bytes: u32,
+            kernarg_bytes: []const u8,
+            signal: ?*Signal,
+            opts: DispatchOpts,
+        ) Error!void,
+        flushQueue: *const fn (ctx: *anyopaque, q: QueueHandle) void,
         submitBarrier: *const fn (ctx: *anyopaque, q: QueueHandle, deps: []const Signal, signal: ?*Signal) Error!void,
         waitSignal: *const fn (ctx: *anyopaque, q: QueueHandle, sig: *Signal, timeout_ns: u64) Error!void,
         pollSignal: *const fn (ctx: *anyopaque, sig: *const Signal) bool,
@@ -180,6 +205,22 @@ pub const DeviceHAL = struct {
         signal: ?*Signal,
     ) Error!void {
         return self.vtable.submitKernel(self.ctx, q, k, grid, block, lds_bytes, kernarg_bytes, signal);
+    }
+    pub fn submitKernelEx(
+        self: DeviceHAL,
+        q: QueueHandle,
+        k: KernelDesc,
+        grid: [3]u32,
+        block: [3]u32,
+        lds_bytes: u32,
+        kernarg_bytes: []const u8,
+        signal: ?*Signal,
+        opts: DispatchOpts,
+    ) Error!void {
+        return self.vtable.submitKernelEx(self.ctx, q, k, grid, block, lds_bytes, kernarg_bytes, signal, opts);
+    }
+    pub fn flushQueue(self: DeviceHAL, q: QueueHandle) void {
+        self.vtable.flushQueue(self.ctx, q);
     }
     pub fn submitBarrier(self: DeviceHAL, q: QueueHandle, deps: []const Signal, signal: ?*Signal) Error!void {
         return self.vtable.submitBarrier(self.ctx, q, deps, signal);

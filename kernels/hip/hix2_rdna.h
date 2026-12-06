@@ -59,6 +59,7 @@ __device__ __forceinline__ float hw_exp2_f32(float x) {
     float r;
     // GFX11 VALUTransUseHazard: inline-asm TRANS (v_exp_f32) is opaque to LLVM's
     // hazard recognizer; drain VA_VDST before any VALU consumer reads r.
+    // Note: __builtin_amdgcn_exp2f causes gfx1100 hix2_decode_megakernel divergence under ROCm 7.14 clang.
     asm("v_exp_f32 %0, %1\n\ts_waitcnt_depctr depctr_va_vdst(0)" : "=v"(r) : "v"(x));
     return r;
 #elif defined(__HIP_DEVICE_COMPILE__)

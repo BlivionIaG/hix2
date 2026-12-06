@@ -400,6 +400,37 @@ void hix2_copy_bytes_u32(Hix2CopyBytesU32Args args) {
     }
 }
 
+extern "C" __global__ __launch_bounds__(256)
+void hix2_batch_copy_u32(Hix2BatchCopyArgs args) {
+    const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
+    if (bid >= args.num_descs) return;
+    const Hix2BatchCopyDesc d = reinterpret_cast<G_CPTR(Hix2BatchCopyDesc)>(args.descs_va)[bid];
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t count = d.count_u32;
+    const uint32_t vec_cnt = (((d.dst_va | d.src_va) & 15ull) == 0ull) ? (count >> 2) : 0u;
+    uint4* dst4 = reinterpret_cast<uint4*>(d.dst_va);
+    if (d.src_va == 0ull) {
+        const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+        for (uint32_t i = tid; i < vec_cnt; i += 256u) {
+            dst4[i] = zero4;
+        }
+        uint32_t* dst1 = reinterpret_cast<uint32_t*>(d.dst_va);
+        for (uint32_t i = (vec_cnt << 2) + tid; i < count; i += 256u) {
+            dst1[i] = 0u;
+        }
+    } else {
+        const uint4* src4 = reinterpret_cast<const uint4*>(d.src_va);
+        for (uint32_t i = tid; i < vec_cnt; i += 256u) {
+            dst4[i] = src4[i];
+        }
+        const uint32_t* src1 = reinterpret_cast<const uint32_t*>(d.src_va);
+        uint32_t* dst1 = reinterpret_cast<uint32_t*>(d.dst_va);
+        for (uint32_t i = (vec_cnt << 2) + tid; i < count; i += 256u) {
+            dst1[i] = src1[i];
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 6. Softcap + Deterministic Argmax & Seeded Top-K/Top-P Logit Samplers
 // ---------------------------------------------------------------------------

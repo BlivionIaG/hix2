@@ -624,7 +624,7 @@ pub const VisionModel = struct {
             .rows = rows,
             .cols = cols,
         };
-        try self.device.submitKernel(vit_q, kern, .{ rows * cols, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), done_sig);
+        try self.device.submitKernelEx(vit_q, kern, .{ rows * cols, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), done_sig, .{ .acquire = .system });
     }
 
     pub fn packNv12ToCellsAsync(
@@ -658,7 +658,7 @@ pub const VisionModel = struct {
             .is_gray = if (is_gray) 1 else 0,
             .pad = 0,
         };
-        try self.device.submitKernel(vit_q, kern, .{ rows * cols, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), done_sig);
+        try self.device.submitKernelEx(vit_q, kern, .{ rows * cols, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), done_sig, .{ .acquire = .system });
     }
 
     /// Launches the entire 23-block ViT pipeline on `vit_q` (Async MEC Queue 1),

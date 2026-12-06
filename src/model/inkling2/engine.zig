@@ -1509,7 +1509,7 @@ pub const ContinuousBatchEngine = struct {
     }
 
     fn useVramSnaps(self: *const ContinuousBatchEngine) bool {
-        return self.p3_k.copy_bytes_u32 != null and (self.m.is_real_weights or self.tp != null);
+        return self.p3_k.batch_copy_u32 != null and (self.m.is_real_weights or self.tp != null);
     }
 
     fn allocSnapSlot(self: *ContinuousBatchEngine) ?u32 {
@@ -1539,7 +1539,7 @@ pub const ContinuousBatchEngine = struct {
                 const m: *const decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
                 const q = if (r == 0) self.q else self.tp.?.queues[r];
                 const sig = if (r == 0) &self.sig else &self.tp.?.sigs[r];
-                const copy_k = if (r == 0) self.p3_k.copy_bytes_u32.? else self.tp.?.kernels[r].copy_bytes_u32.?;
+                const copy_k = if (r == 0) self.p3_k.batch_copy_u32.? else self.tp.?.kernels[r].batch_copy_u32.?;
                 vs.snaps[r] = try prefill.VramSeqSnapshot.init(self.device, m, prefix_len);
                 inited = r + 1;
                 try vs.snaps[r].saveFromSeq(m, q, sig, copy_k, seq_idx);
@@ -1573,7 +1573,7 @@ pub const ContinuousBatchEngine = struct {
                 const m: *decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
                 const q = if (r == 0) self.q else self.tp.?.queues[r];
                 const sig = if (r == 0) &self.sig else &self.tp.?.sigs[r];
-                const copy_k = if (r == 0) self.p3_k.copy_bytes_u32.? else self.tp.?.kernels[r].copy_bytes_u32.?;
+                const copy_k = if (r == 0) self.p3_k.batch_copy_u32.? else self.tp.?.kernels[r].batch_copy_u32.?;
                 try vs.snaps[r].restoreToSeq(m, q, sig, copy_k, seq_idx);
             }
             self.touchSnapSlot(ss_idx);
@@ -1597,7 +1597,7 @@ pub const ContinuousBatchEngine = struct {
             const m: *const decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
             const q = if (r == 0) self.q else self.tp.?.queues[r];
             const sig = if (r == 0) &self.sig else &self.tp.?.sigs[r];
-            const copy_k = if (r == 0) self.p3_k.copy_bytes_u32.? else self.tp.?.kernels[r].copy_bytes_u32.?;
+            const copy_k = if (r == 0) self.p3_k.batch_copy_u32.? else self.tp.?.kernels[r].batch_copy_u32.?;
             if (self.spec_snaps[r] == null or self.spec_snaps[r].?.prefix_tokens < cfg.sliding_window_size) {
                 if (self.spec_snaps[r]) |*sp| sp.deinit(self.device);
                 self.spec_snaps[r] = try prefill.VramSeqSnapshot.init(self.device, m, cfg.sliding_window_size);
@@ -1612,7 +1612,7 @@ pub const ContinuousBatchEngine = struct {
             const m: *decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
             const q = if (r == 0) self.q else self.tp.?.queues[r];
             const sig = if (r == 0) &self.sig else &self.tp.?.sigs[r];
-            const copy_k = if (r == 0) self.p3_k.copy_bytes_u32.? else self.tp.?.kernels[r].copy_bytes_u32.?;
+            const copy_k = if (r == 0) self.p3_k.batch_copy_u32.? else self.tp.?.kernels[r].batch_copy_u32.?;
             try self.spec_snaps[r].?.restoreToSeq(m, q, sig, copy_k, seq_idx);
             m.pager.truncateSequence(seq_idx, pos_before);
         }
@@ -2602,7 +2602,7 @@ pub const ContinuousBatchEngine = struct {
             const k_spec_cfg = self.dspark_sched.selectK(@intCast(n_dec));
             var all_can_spec = self.enable_dspark and (k_spec_cfg > 0) and
                 (n_dec <= 3) and (self.dm != null) and (self.dk != null) and
-                (self.p3_k.copy_bytes_u32 != null);
+                (self.p3_k.batch_copy_u32 != null);
             if (all_can_spec) {
                 for (0..n_dec) |di| {
                     const si = dec_slots[di];
@@ -2680,19 +2680,25 @@ pub const ContinuousBatchEngine = struct {
                     solo_sl.last_tok = final_tok;
                     try self.recordCompletedRequest(solo_si, final_tok);
                 }
-            } else if (self.tp == null and n_dec == 1 and self.enable_megakernel and (self.slots[dec_slots[0]].sampling.temperature == 0.0) and (self.m.is_real_weights or !need_logits)) {
+            } else if (self.tp == null and n_dec == 1 and self.enable_megakernel and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
                 const solo_si = dec_slots[0];
                 const solo_sl = &self.slots[solo_si];
                 try self.m.bindPersistentSeq(solo_si);
                 try self.m.startPersistentWorker(self.q, &self.sig, self.bk.decode_megakernel);
-                const m_db = try self.m.submitRingDecodeStepOpt(solo_si, solo_sl.seq_pos, solo_sl.last_tok, self.kv_mode, self.dense_mode, false, decode.SOFTCAP, false);
+                const need_w_logits = (solo_sl.sampling.temperature > 0.0);
+                const m_db = try self.m.submitRingDecodeStepOpt(solo_si, solo_sl.seq_pos, solo_sl.last_tok, self.kv_mode, self.dense_mode, false, decode.SOFTCAP, need_w_logits);
                 const m_out = try self.m.waitRingDecodeStep(m_db);
+                var final_tok = m_out.token_id;
+                if (need_w_logits) {
+                    const raw_l = @as([*]const f32, @ptrCast(@alignCast(self.m.out_logits_host_buf.host_ptr.?)))[0..self.m.vocab_size];
+                    final_tok = self.sampleFromLogits(raw_l, solo_sl.sampling, true);
+                }
                 self.total_megakernel_steps += 1;
                 self.total_decode_steps += 1;
                 if (solo_sl.in_use) {
                     solo_sl.seq_pos += 1;
-                    solo_sl.last_tok = m_out.token_id;
-                    try self.recordCompletedRequest(solo_si, m_out.token_id);
+                    solo_sl.last_tok = final_tok;
+                    try self.recordCompletedRequest(solo_si, final_tok);
                 }
             } else if (n_dec > 0) {
                 self.stopAllPersistentWorkers();

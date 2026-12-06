@@ -231,7 +231,7 @@ struct Hix2UnrotOut128Args {
     uint32_t row_off;
     uint32_t seed;
     uint32_t is_f32;
-    uint32_t pad;
+    uint32_t out_stride;
 };
 
 struct Hix2V5GemvA8Args {

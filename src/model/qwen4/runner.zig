@@ -40,6 +40,7 @@ pub const Qwen4EngineConfig = struct {
     kv_offload_ram_mb: usize = 0,
     kv_offload_ram_slots: usize = 0,
     kv_offload_disk_path: ?[]const u8 = null,
+    decode_snapshot_interval: usize = 512,
 
     pub fn moeOffloadEnabled(self: Qwen4EngineConfig) bool {
         return self.moe_offload_vram_mb > 0 or self.moe_offload_vram_slots_per_layer > 0;
@@ -77,6 +78,7 @@ pub const Qwen4Kernels = struct {
     dense_gemv: hal.KernelDesc,
     softcap_argmax: hal.KernelDesc,
     sample_logits: hal.KernelDesc,
+    batch_copy_u32: hal.KernelDesc,
     // HI2 v5.0 & MoE sort
     v5_fwht_quant: hal.KernelDesc,
     v5_unrot_out128: hal.KernelDesc,
@@ -123,6 +125,7 @@ pub fn loadQwen4Kernels(
         .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
         .softcap_argmax = try device.getKernel(common_mod, "hix2_softcap_argmax_f32"),
         .sample_logits = try device.getKernel(common_mod, "hix2_sample_logits_f32"),
+        .batch_copy_u32 = try device.getKernel(common_mod, "hix2_batch_copy_u32"),
         .v5_fwht_quant = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8"),
         .v5_unrot_out128 = try device.getKernel(v5_mod, "hix2_v5_unrot_out_128"),
         .v5_gemv_a8 = try device.getKernel(v5_mod, "hix2_v5_gemv_a8"),
@@ -1124,7 +1127,8 @@ pub const Qwen4Engine = struct {
     default_eos_ids: [4]u32 = .{ 0, 0, 0, 0 },
     default_eos_count: u8 = 0,
 
-    zero_host: []u8,
+    zero_descs_buf: hal.GpuBuf,
+    zero_descs_per_slot: usize,
     host_ngram_rids: []u64,
     host_ngram_f16: []u16,
     host_rids: []u32,
@@ -1217,10 +1221,13 @@ pub const Qwen4Engine = struct {
         const qsa_ring_sz = i_comp * i_d * 2;
         const qsa_comp_sz = num_comp_blocks * i_d * 2;
 
-        const max_zero_sz = @max(ple_st_sz, @max(gdn_cst_sz, @max(gdn_rec_sz, qsa_ring_sz)));
-        const zero_host = try allocator.alloc(u8, max_zero_sz);
-        errdefer allocator.free(zero_host);
-        @memset(zero_host, 0);
+        const zero_descs_per_slot: usize = weights.num_ple_layers + 2 * weights.num_gdn_layers + weights.num_qsa_layers;
+        const zero_descs_buf = try device.allocMem(
+            0,
+            @max(@as(usize, 1), cfg.max_active_seqs * zero_descs_per_slot) * @sizeOf(abi.Hix2BatchCopyDesc),
+            .host_pinned,
+        );
+        errdefer device.freeMem(zero_descs_buf);
 
         const max_ngram_heads: usize = @as(usize, @intCast(mc.ngram_size)) * @as(usize, @intCast(mc.heads_per_ngram));
         const num_ple_slices: usize = @max(@as(usize, 1), weights.num_ple_layers);
@@ -1422,7 +1429,8 @@ pub const Qwen4Engine = struct {
             .snaps = snaps,
             .scratch = scratch,
             .slots = slots,
-            .zero_host = zero_host,
+            .zero_descs_buf = zero_descs_buf,
+            .zero_descs_per_slot = zero_descs_per_slot,
             .host_ngram_rids = host_ngram_rids,
             .host_ngram_f16 = host_ngram_f16,
             .host_rids = host_rids,
@@ -1492,7 +1500,6 @@ pub const Qwen4Engine = struct {
             self.allocator.free(sl.qsa_idx_k_comp);
         }
         self.allocator.free(self.slots);
-        self.allocator.free(self.zero_host);
         self.allocator.free(self.host_ngram_rids);
         self.allocator.free(self.host_ngram_f16);
         self.allocator.free(self.host_rids);
@@ -1509,6 +1516,7 @@ pub const Qwen4Engine = struct {
         }
         if (self.kv_pager) |*kp| kp.deinit();
         if (gpu_idle) {
+            self.device.freeMem(self.zero_descs_buf);
             self.scratch_arena.deinit(self.device);
             self.state_arena.deinit(self.device);
             self.w.deinit();
@@ -1549,10 +1557,33 @@ pub const Qwen4Engine = struct {
 
     pub fn zeroSlotState(self: *Qwen4Engine, sl: *const Qwen4SeqSlot) !void {
         if (self.kv_pager) |*kp| kp.freeSequence(sl.slot_idx);
-        for (sl.ple_conv_state) |s| try self.state_arena.copyIn(self.device, s, self.zero_host[0..s.size]);
-        for (sl.gdn_conv_state) |s| try self.state_arena.copyIn(self.device, s, self.zero_host[0..s.size]);
-        for (sl.gdn_rec_state) |s| try self.state_arena.copyIn(self.device, s, self.zero_host[0..s.size]);
-        for (sl.qsa_idx_k_ring) |s| try self.state_arena.copyIn(self.device, s, self.zero_host[0..s.size]);
+        const base_idx = sl.slot_idx * self.zero_descs_per_slot;
+        const descs: [*]abi.Hix2BatchCopyDesc = @ptrCast(@alignCast(self.zero_descs_buf.host_ptr.?));
+        var n_descs: usize = 0;
+        const groups = [_][]const arena_mod.VramSlice{
+            sl.ple_conv_state,
+            sl.gdn_conv_state,
+            sl.gdn_rec_state,
+            sl.qsa_idx_k_ring,
+        };
+        for (groups) |arr| {
+            for (arr) |s| {
+                descs[base_idx + n_descs] = .{
+                    .src_va = 0,
+                    .dst_va = s.va,
+                    .count_u32 = @intCast(s.size / 4),
+                    .pad = 0,
+                };
+                n_descs += 1;
+            }
+        }
+        if (n_descs == 0) return;
+        const args = abi.Hix2BatchCopyArgs{
+            .descs_va = self.zero_descs_buf.va + base_idx * @sizeOf(abi.Hix2BatchCopyDesc),
+            .num_descs = @intCast(n_descs),
+            .pad = 0,
+        };
+        try self.device.submitKernelEx(self.q, self.k.batch_copy_u32, .{ @intCast(n_descs), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .acquire = .system });
     }
 
     fn submitDense(self: *Qwen4Engine, x_va: u64, w_va: u64, out_va: u64, m_tokens: u32, n_rows: u32, k_cols: u32) !void {
@@ -1668,54 +1699,44 @@ pub const Qwen4Engine = struct {
         }
 
         if (d0.rot_out > 1) {
-            if (out_stride == d0.r_total or m_tokens == 1) {
-                const tiles_out = m_tokens * (d0.r_total >> 7);
-                const u_args = abi.Hix2UnrotOut128Args{
-                    .in_va = out_va,
-                    .out_va = out_va,
-                    .m_tokens = m_tokens,
-                    .n_cols = d0.r_total,
-                    .row_off = d0.row_off,
-                    .seed = abi.HIX2_SEED_ROW,
-                    .is_f32 = if (out_f32) 1 else 0,
-                    .pad = 0,
-                };
-                try self.device.submitKernel(self.q, self.k.v5_unrot_out128, .{ (tiles_out + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&u_args), null);
-            } else {
-                const elem_bytes: u64 = if (out_f32) 4 else 2;
-                const tiles_row = d0.r_total >> 7;
-                for (0..m_tokens) |t| {
-                    const row_va = out_va + @as(u64, t) * @as(u64, out_stride) * elem_bytes;
-                    const u_args = abi.Hix2UnrotOut128Args{
-                        .in_va = row_va,
-                        .out_va = row_va,
-                        .m_tokens = 1,
-                        .n_cols = d0.r_total,
-                        .row_off = d0.row_off,
-                        .seed = abi.HIX2_SEED_ROW,
-                        .is_f32 = if (out_f32) 1 else 0,
-                        .pad = 0,
-                    };
-                    try self.device.submitKernel(self.q, self.k.v5_unrot_out128, .{ (tiles_row + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&u_args), null);
-                }
-            }
+            const eff_stride: u32 = if (out_stride == d0.r_total or m_tokens == 1) 0 else out_stride;
+            const tiles_out = m_tokens * (d0.r_total >> 7);
+            const u_args = abi.Hix2UnrotOut128Args{
+                .in_va = out_va,
+                .out_va = out_va,
+                .m_tokens = m_tokens,
+                .n_cols = d0.r_total,
+                .row_off = d0.row_off,
+                .seed = abi.HIX2_SEED_ROW,
+                .is_f32 = if (out_f32) 1 else 0,
+                .out_stride = eff_stride,
+            };
+            try self.device.submitKernel(self.q, self.k.v5_unrot_out128, .{ (tiles_out + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&u_args), null);
         }
     }
 
     fn dedupU32Into(src: []const u32, dst: []u32) usize {
+        var bits: [4]u64 = .{ 0, 0, 0, 0 };
         var n: usize = 0;
         for (src) |v| {
-            var seen = false;
-            for (dst[0..n]) |ex| {
-                if (ex == v) {
-                    seen = true;
-                    break;
+            if (n >= dst.len) break;
+            if (v < 256) {
+                const w = v >> 6;
+                const mask = @as(u64, 1) << @as(u6, @intCast(v & 63));
+                if ((bits[w] & mask) != 0) continue;
+                bits[w] |= mask;
+            } else {
+                var seen = false;
+                for (dst[0..n]) |ex| {
+                    if (ex == v) {
+                        seen = true;
+                        break;
+                    }
                 }
+                if (seen) continue;
             }
-            if (!seen and n < dst.len) {
-                dst[n] = v;
-                n += 1;
-            }
+            dst[n] = v;
+            n += 1;
         }
         return n;
     }
@@ -1784,7 +1805,7 @@ pub const Qwen4Engine = struct {
                     .row_off = lw.moe.w13.desc0.row_off,
                     .seed = abi.HIX2_SEED_ROW,
                     .is_f32 = 0,
-                    .pad = 0,
+                    .out_stride = 0,
                 };
                 try self.device.submitKernel(self.q, self.k.v5_unrot_out128, .{ (pairs * ((2 * inter) >> 7) + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ur13), null);
             }
@@ -1865,7 +1886,7 @@ pub const Qwen4Engine = struct {
                     .row_off = lw.moe.w13.desc0.row_off,
                     .seed = abi.HIX2_SEED_ROW,
                     .is_f32 = 0,
-                    .pad = 0,
+                    .out_stride = 0,
                 };
                 try self.device.submitKernel(self.q, self.k.v5_unrot_out128, .{ (pairs * ((2 * inter) >> 7) + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ur13), null);
             }
@@ -1917,7 +1938,7 @@ pub const Qwen4Engine = struct {
                 .row_off = lw.moe.w2.desc0.row_off,
                 .seed = abi.HIX2_SEED_ROW,
                 .is_f32 = 0,
-                .pad = 0,
+                .out_stride = 0,
             };
             try self.device.submitKernel(self.q, self.k.v5_unrot_out128, .{ (pairs * (H >> 7) + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ur2), null);
         }
@@ -2394,7 +2415,7 @@ pub const Qwen4Engine = struct {
                     .row_off = lw.moe.sh_down.desc0.row_off,
                     .seed = abi.HIX2_SEED_ROW,
                     .is_f32 = 0,
-                    .pad = 0,
+                    .out_stride = 0,
                 };
                 try self.device.submitKernel(self.q, self.k.v5_unrot_out128, .{ (m * (H >> 7) + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&u_sh), null);
             }
@@ -2833,7 +2854,6 @@ pub const Qwen4Engine = struct {
                 continue;
             }
 
-            try self.zeroSlotState(sl);
             var start_pos: usize = 0;
             if (self.radix) |*rt| {
                 if (self.kv_pager) |*kp| {
@@ -2873,6 +2893,7 @@ pub const Qwen4Engine = struct {
                     }
                 }
             }
+            if (start_pos == 0) try self.zeroSlotState(sl);
 
             sl.history.clearRetainingCapacity();
             try sl.history.appendSlice(self.allocator, wr.prompt_tokens);
@@ -2945,7 +2966,9 @@ pub const Qwen4Engine = struct {
                 const tok = try self.forwardChunk(sl, last_tok, @intCast(sl.processed_pos), true, sl.sampling);
                 sl.processed_pos += 1;
                 self.total_decode_steps += 1;
-                try self.captureRadixPrefix(sl);
+                if (self.cfg.decode_snapshot_interval > 0 and (sl.processed_pos - sl.prompt_len) % self.cfg.decode_snapshot_interval == 0) {
+                    try self.captureRadixPrefix(sl);
+                }
                 try self.recordGeneratedToken(sl, tok);
             }
         }
