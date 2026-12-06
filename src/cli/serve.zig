@@ -217,6 +217,7 @@ pub const Qwen4ServeOpts = struct {
     prefill_chunk_opt: ?usize,
     max_active_seqs: usize,
     ple_storage: qwen4_runner.PleStorageMode,
+    kv_cache_mode: kv_conv_pager.KvCacheMode = .fp16,
     kv_blocks_opt: ?usize = null,
     kv_offload_ram_mb: usize = 0,
     kv_offload_disk_path: ?[]const u8 = null,
@@ -245,7 +246,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     }
     const q4_max_seq: u32 = @intCast(opts.max_seq_len_opt orelse @min(@as(usize, 131_072), opts.active_model_cfg.max_position_embeddings));
     const q4_chunk: u32 = @intCast(opts.prefill_chunk_opt orelse 256);
-    const q4_est = try qwen4_runner.estimateServingVramFromPackEx(opts.allocator, pfp, q4_max_seq, q4_chunk, opts.moe_offload_vram_mb);
+    const q4_est = try qwen4_runner.estimateServingVramFromPackEx(opts.allocator, pfp, q4_max_seq, q4_chunk, opts.moe_offload_vram_mb, opts.kv_cache_mode);
     const vram_util_budget: u64 = @intFromFloat(@as(f64, @floatFromInt(opts.topo.gpus[0].vram_bytes)) * opts.gpu_mem_util);
     const q4_avail_vram: u64 = if (waitForVramDrain(
         opts.io,
@@ -282,6 +283,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .max_active_seqs = q4_max_seqs,
         .served_model_name = opts.served_model_name,
         .ple_storage = opts.ple_storage,
+        .kv_mode = opts.kv_cache_mode,
         .kv_blocks_per_layer = opts.kv_blocks_opt orelse 0,
         .kv_offload_ram_mb = opts.kv_offload_ram_mb,
         .kv_offload_disk_path = opts.kv_offload_disk_path,
@@ -313,8 +315,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         const integ = ebpf_monitor.checkHostIntegrity(null, false);
         const vm_t = ebpf_monitor.snapshotTelemetry(opts.io, opts.allocator);
         try out.print(
-            "[hix2-serve] arch=qwen4_moe model={s} layers={d} max_seq_len={d} chunk={d} max_seqs={d} ple_storage={s} moe_offload_vram_mb={d} moe_lookahead={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
-            .{ opts.served_model_name, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, @tagName(q4_eng.w.ple_storage), opts.moe_offload_vram_mb, opts.moe_lookahead, integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
+            "[hix2-serve] arch=qwen4_moe model={s} layers={d} max_seq_len={d} chunk={d} max_seqs={d} kv={s} ple_storage={s} moe_offload_vram_mb={d} moe_lookahead={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
+            .{ opts.served_model_name, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, @tagName(opts.kv_cache_mode), @tagName(q4_eng.w.ple_storage), opts.moe_offload_vram_mb, opts.moe_lookahead, integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
         );
         try serveHttpLoop(opts.allocator, opts.serve_host, opts.serve_port, q4_eng.backend(), tok_ptr, srv_cfg, out);
     }
@@ -675,4 +677,36 @@ test "parseIpv4Host validates dotted IPv4 addresses" {
     try std.testing.expectError(error.InvalidServeHost, parseIpv4Host("256.0.0.1"));
     try std.testing.expectError(error.InvalidServeHost, parseIpv4Host(""));
     try std.testing.expectError(error.InvalidServeHost, parseIpv4Host("127..0.1"));
+}
+
+test "Qwen4ServeOpts defaults kv_cache_mode to fp16" {
+    const o = Qwen4ServeOpts{
+        .allocator = std.testing.allocator,
+        .io = undefined,
+        .device = undefined,
+        .q = undefined,
+        .sig = undefined,
+        .hsaco_dir = "",
+        .topo = undefined,
+        .mem_kind = .host_vram_bar,
+        .pack_file_path = null,
+        .tokenizer_path = null,
+        .served_model_name = "qwen4",
+        .active_model_cfg = .{},
+        .default_eos_id = null,
+        .tp_world = 1,
+        .gpu_mem_util = 0.9,
+        .max_seq_len_opt = null,
+        .prefill_chunk_opt = null,
+        .max_active_seqs = 1,
+        .ple_storage = .auto,
+        .max_conns = 1,
+        .max_header_kb = 1,
+        .max_body_mb = 1,
+        .serve_host = "127.0.0.1",
+        .serve_port = 0,
+        .run_test_server = false,
+        .run_serve = false,
+    };
+    try std.testing.expectEqual(kv_conv_pager.KvCacheMode.fp16, o.kv_cache_mode);
 }

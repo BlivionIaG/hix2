@@ -91,7 +91,7 @@ fn printUsage(out: anytype) !void {
         \\  --gpus <csv>                    Comma-separated KFD GPU indices (env: HIX2_GPUS)
         \\  --gpu <n>                       Single GPU index (env: HIX2_GPU, default: 0)
         \\  --max-seq-len <n>               Max KV context (env: HIX2_MAX_SEQ_LEN; default: model max {d} auto-fit to VRAM)
-        \\  --kv-cache <fp16|int8>          KV cache precision (env: HIX2_KV_CACHE, default: int8)
+        \\  --kv-cache <fp16|int8>          KV cache precision (env: HIX2_KV_CACHE, default: int8 for inkling2, fp16 for qwen4)
         \\  --kv-blocks <n>                 Physical KV blocks per visit (env: HIX2_KV_BLOCKS, default: auto)
         \\  --kv-offload-ram-mb <n>         Pinned Host RAM KV offload pool MiB (env: HIX2_KV_OFFLOAD_RAM_MB, default: 0)
         \\  --kv-offload-disk <path>        Optional KV disk spill file path (env: HIX2_KV_OFFLOAD_DISK)
@@ -193,7 +193,7 @@ pub fn main(init: std.process.Init) !void {
     var moe_offload_disk_path: ?[]const u8 = null;
     var moe_lookahead: bool = true;
     var gpu_mem_util: f64 = 0.90;
-    var kv_cache_mode: kv_conv_pager.KvCacheMode = .int8_per32;
+    var kv_cache_mode_opt: ?kv_conv_pager.KvCacheMode = null;
     var dense_mode: continuous_batch.DenseMode = .auto;
     var moe_prefill_act: continuous_batch.MoePrefillAct = .int8;
     var ple_storage: qwen4_runner.PleStorageMode = .auto;
@@ -284,9 +284,9 @@ pub fn main(init: std.process.Init) !void {
     };
     if (em.get("HIX2_KV_CACHE")) |v| if (v.len > 0) {
         if (std.mem.eql(u8, v, "fp16")) {
-            kv_cache_mode = .fp16;
+            kv_cache_mode_opt = .fp16;
         } else if (std.mem.eql(u8, v, "int8")) {
-            kv_cache_mode = .int8_per32;
+            kv_cache_mode_opt = .int8_per32;
         } else return error.InvalidArgs;
     };
     if (em.get("HIX2_KV_BLOCKS")) |v| if (v.len > 0) {
@@ -534,9 +534,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--kv-cache")) {
             const kvv = arg_it.next() orelse return error.InvalidArgs;
             if (std.mem.eql(u8, kvv, "fp16")) {
-                kv_cache_mode = .fp16;
+                kv_cache_mode_opt = .fp16;
             } else if (std.mem.eql(u8, kvv, "int8")) {
-                kv_cache_mode = .int8_per32;
+                kv_cache_mode_opt = .int8_per32;
             } else {
                 return error.InvalidArgs;
             }
@@ -1076,7 +1076,8 @@ pub fn main(init: std.process.Init) !void {
                     }
                     const q4_max_seq: u32 = @intCast(max_seq_len_opt orelse @min(@as(usize, 8192), active_model_cfg.max_position_embeddings));
                     const q4_chunk: u32 = @intCast(prefill_chunk_opt orelse 256);
-                    const q4_est_t = try qwen4_runner.estimateServingVramFromPack(allocator, pfp, q4_max_seq, q4_chunk);
+                    const q4_kv_mode = kv_cache_mode_opt orelse .fp16;
+                    const q4_est_t = try qwen4_runner.estimateServingVramFromPackEx(allocator, pfp, q4_max_seq, q4_chunk, 0, q4_kv_mode);
                     _ = cli_serve.waitForVramDrain(
                         io,
                         allocator,
@@ -1085,7 +1086,7 @@ pub fn main(init: std.process.Init) !void {
                         q4_est_t.weights_bytes + q4_est_t.scratch_bytes + q4_est_t.per_slot_bytes,
                         512 * 1024 * 1024,
                     );
-                    try qwen4_e2e_test.runRealQwen4Suite(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, ple_storage, out);
+                    try qwen4_e2e_test.runRealQwen4SuiteEx(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, ple_storage, q4_kv_mode, out);
                 }
                 if ((run_test_server or run_serve) and active_model_cfg.arch == .qwen4_moe) {
                     try cli_serve.runQwen4ServeOrLoopback(.{
@@ -1108,6 +1109,7 @@ pub fn main(init: std.process.Init) !void {
                         .prefill_chunk_opt = prefill_chunk_opt,
                         .max_active_seqs = max_active_seqs,
                         .ple_storage = ple_storage,
+                        .kv_cache_mode = kv_cache_mode_opt orelse .fp16,
                         .kv_blocks_opt = kv_blocks_opt,
                         .kv_offload_ram_mb = kv_offload_ram_mb,
                         .kv_offload_disk_path = kv_offload_disk_path,
@@ -1142,7 +1144,7 @@ pub fn main(init: std.process.Init) !void {
                         .tp_world = tp_world,
                         .gpu_ids = gpu_list.items,
                         .gpu_mem_util = gpu_mem_util,
-                        .kv_cache_mode = kv_cache_mode,
+                        .kv_cache_mode = kv_cache_mode_opt orelse .int8_per32,
                         .dense_mode = dense_mode,
                         .moe_prefill_act = moe_prefill_act,
                         .speculator_mode = speculator_mode,
@@ -1333,6 +1335,7 @@ test {
     _ = vision;
     _ = vision_test;
     _ = qwen4_runner;
+    _ = qwen4_test;
     _ = qwen4_e2e_test;
     _ = model_pack;
     _ = pack_inkling2;
