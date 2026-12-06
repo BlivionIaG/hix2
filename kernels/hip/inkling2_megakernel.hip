@@ -605,6 +605,7 @@ __device__ __forceinline__ void partition_ctas(
     }
 }
 
+template <bool InvCaches = true>
 __device__ __forceinline__ void mega_grid_sync(uint64_t state_va, uint32_t* lds_step_gen) {
     const Hix2MegaState* __restrict__ st = uniform_st(state_va);
     const uint32_t raw_mc = st->mega_ctas;
@@ -650,10 +651,14 @@ __device__ __forceinline__ void mega_grid_sync(uint64_t state_va, uint32_t* lds_
             }
         }
         *lds_step_gen = next_gen;
+        if constexpr (InvCaches) {
+            asm volatile("buffer_gl1_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
+        }
     }
     __syncthreads();
-    asm volatile("buffer_gl0_inv\n\tbuffer_gl1_inv\n\ts_dcache_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
-    __syncthreads();
+    if constexpr (InvCaches) {
+        asm volatile("buffer_gl0_inv\n\ts_dcache_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+    }
 }
 
 __device__ __forceinline__ void mega_p2p_begin_seq(
@@ -676,7 +681,7 @@ __device__ __forceinline__ void mega_p2p_sync_and_wait(
     uint32_t seq,
     bool aborted,
     uint32_t* lds_step_gen) {
-    mega_grid_sync(state_va, lds_step_gen);
+    mega_grid_sync<false>(state_va, lds_step_gen);
 
     if (static_cast<uint32_t>(blockIdx.x) == 0u && static_cast<uint32_t>(threadIdx.x) == 0u) {
         const uint32_t rank = ps->rank;
