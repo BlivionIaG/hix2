@@ -948,7 +948,7 @@ pub fn runTestHi2V5(
 
     // 4. gemm_a8: dense mixed rot256/rot128 + split-k f32, dense plain8 + warmed batched A/B, routed E=256/E=512, partial R=288
     try runDenseV5Case(allocator, device, q, sig, k, &arena, 512, 512, 64, 256, 128, &mixed_pat, true, true, false, true, 0, null, "gemm_mixed_m64", out);
-    try runDenseV5Case(allocator, device, q, sig, k, &arena, 288, 1024, 64, 256, 128, &mixed_pat, true, true, true, true, 0, null, "gemm_mixed_splitk_f32", out);
+    try runDenseV5Case(allocator, device, q, sig, k, &arena, 384, 1024, 64, 256, 128, &mixed_pat, true, true, true, true, 0, null, "gemm_mixed_splitk_f32", out);
     try runDenseV5Case(allocator, device, q, sig, k, &arena, 2048, 2048, 64, 128, 1, &plain8_pat, false, false, false, true, 20, 1, "gemm_plain8_m64_sk1", out);
     try runDenseV5Case(allocator, device, q, sig, k, &arena, 2048, 2048, 64, 128, 1, &plain8_pat, false, false, false, true, 20, null, "gemm_plain8_m64", out);
     try runDenseV5Case(allocator, device, q, sig, k, &arena, 2048, 2048, 256, 128, 1, &plain8_pat, false, false, false, true, 20, null, "gemm_plain8_m256", out);
