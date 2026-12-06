@@ -14,6 +14,10 @@ const EXPERT_MOD: usize = decode.EXPERT_MOD;
 pub const SOFTCAP: f32 = decode.SOFTCAP;
 pub const NUM_TAPS: usize = decode.NUM_TAPS;
 
+const q_pipe = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
+const q_par = hal.DispatchOpts{ .barrier = false, .flush_doorbell = false };
+const q_sync = hal.DispatchOpts{ .barrier = true, .flush_doorbell = true };
+
 comptime {
     if (@sizeOf(abi.Hix2DenseGemmSeg) != 48) @compileError("Hix2DenseGemmSeg size mismatch");
     if (@sizeOf(abi.Hix2DenseGemmArgs) != 304) @compileError("Hix2DenseGemmArgs size mismatch");
@@ -364,6 +368,19 @@ pub fn submitDenseGemm(
     segs_in: []const abi.Hix2DenseGemmSeg,
     force_64x128: bool,
 ) !void {
+    return submitDenseGemmEx(device, q, k, m_tokens, k_cols, segs_in, force_64x128, q_pipe);
+}
+
+pub fn submitDenseGemmEx(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: Phase3Kernels,
+    m_tokens: u32,
+    k_cols: u32,
+    segs_in: []const abi.Hix2DenseGemmSeg,
+    force_64x128: bool,
+    opts: hal.DispatchOpts,
+) !void {
     const use_64 = force_64x128 or (m_tokens < 128);
     const bm: u32 = if (use_64) 64 else 128;
     const bn: u32 = 128;
@@ -386,7 +403,7 @@ pub fn submitDenseGemm(
     if (g_cur == 0) return;
 
     const kernel = if (use_64) k.dense_gemm_64x128 else k.dense_gemm_128x128;
-    try device.submitKernel(q, kernel, .{ g_cur, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null);
+    try device.submitKernelEx(q, kernel, .{ g_cur, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
 }
 
 // ---------------------------------------------------------------------------
@@ -531,22 +548,22 @@ fn submitVisitStageAandB(
     if (v == cfg.loop_start) {
         lst.n_pre = lst.n_blocks;
         const cp = CopyF32Args{ .src_va = ws.hidden_s.va, .dst_va = ws.pre_hidden_s.va, .count = cur_m_u32 * H, .pad = 0 };
-        try m.device.submitKernel(q, k.copy_f32, .{ (cp.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp), null);
+        try m.device.submitKernelEx(q, k.copy_f32, .{ (cp.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp), null, q_pipe);
     }
     if (ve.has_msgs and ve.layer_idx == cfg.loop_start) {
         lst.n_prev = if (lst.n_blocks > lst.n_pre + 1) (lst.n_blocks - lst.n_pre - 1) else 0;
         const cp_prev = CopyF32Args{ .src_va = ws.hidden_s.va, .dst_va = ws.prev_hidden_s.va, .count = cur_m_u32 * H, .pad = 0 };
-        try m.device.submitKernel(q, k.copy_f32, .{ (cp_prev.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_prev), null);
+        try m.device.submitKernelEx(q, k.copy_f32, .{ (cp_prev.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_prev), null, q_pipe);
 
         for (0..lst.n_prev) |b| {
             const b_off = @as(u64, lst.n_pre + 1 + @as(u32, @intCast(b))) * bs_stride * @sizeOf(f32);
             const d_off = @as(u64, b) * bs_stride * @sizeOf(f32);
             const cp_b = CopyF32Args{ .src_va = ws.block_states_s.va + b_off, .dst_va = ws.prev_blocks_s.va + d_off, .count = cur_m_u32 * H, .pad = 0 };
-            try m.device.submitKernel(q, k.copy_f32, .{ (cp_b.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_b), null);
+            try m.device.submitKernelEx(q, k.copy_f32, .{ (cp_b.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_b), null, q_par);
         }
 
         const cp_hid = CopyF32Args{ .src_va = ws.pre_hidden_s.va, .dst_va = ws.hidden_s.va, .count = cur_m_u32 * H, .pad = 0 };
-        try m.device.submitKernel(q, k.copy_f32, .{ (cp_hid.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_hid), null);
+        try m.device.submitKernelEx(q, k.copy_f32, .{ (cp_hid.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_hid), null, q_pipe);
         lst.n_blocks = lst.n_pre;
     }
 
@@ -559,7 +576,7 @@ fn submitVisitStageAandB(
                     .hidden_size = H,
                     .pad = 0,
                 };
-                try m.device.submitKernel(q, k.capture_tap_bf16, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cap), null);
+                try m.device.submitKernelEx(q, k.capture_tap_bf16, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cap), null, if (ti == 0) q_pipe else q_par);
             }
         } else if (capture_last and want_last_taps) {
             const cap = CaptureTapArgs{
@@ -568,7 +585,7 @@ fn submitVisitStageAandB(
                 .hidden_size = H,
                 .pad = 0,
             };
-            try m.device.submitKernel(q, k.capture_tap_bf16, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cap), null);
+            try m.device.submitKernelEx(q, k.capture_tap_bf16, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cap), null, q_pipe);
         }
     }
 
@@ -589,7 +606,7 @@ fn submitVisitStageAandB(
             .eps = cfg.rms_norm_eps,
             .pad = 0,
         };
-        try m.device.submitKernel(q, k.attn_res, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mar), null);
+        try m.device.submitKernelEx(q, k.attn_res, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mar), null, q_pipe);
     }
 
     // Stage A
@@ -604,7 +621,7 @@ fn submitVisitStageAandB(
             .rms_eps = cfg.rms_norm_eps,
             .pad = 0,
         };
-        try m.device.submitKernel(q, k.final_norm_tap, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&l0n), null);
+        try m.device.submitKernelEx(q, k.final_norm_tap, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&l0n), null, q_pipe);
     } else {
         const g_ar: u32 = if (lay.is_sliding != 0) 1 else 3;
         const aar = abi.Hix2PrefillAttnResArgs{
@@ -623,7 +640,7 @@ fn submitVisitStageAandB(
             .eps = cfg.rms_norm_eps,
             .pad = 0,
         };
-        try m.device.submitKernel(q, k.attn_res, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&aar), null);
+        try m.device.submitKernelEx(q, k.attn_res, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&aar), null, if (ve.has_msgs) q_par else q_pipe);
 
         if (ve.has_msgs) {
             const prep = abi.Hix2PrefillMsgPrepArgs{
@@ -637,7 +654,7 @@ fn submitVisitStageAandB(
                 .rms_eps = cfg.rms_norm_eps,
                 .pad = 0,
             };
-            try m.device.submitKernel(q, k.msg_gate_prep, .{ cur_m_u32, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&prep), null);
+            try m.device.submitKernelEx(q, k.msg_gate_prep, .{ cur_m_u32, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&prep), null, q_pipe);
 
             var wd_segs: [3]abi.Hix2DenseGemmSeg = undefined;
             for (0..3) |s_i| {
@@ -670,7 +687,7 @@ fn submitVisitStageAandB(
                 .is_sliding = lay.is_sliding,
                 .rms_eps = cfg.rms_norm_eps,
             };
-            try m.device.submitKernel(q, k.msg_gate_mix_norm, .{ cur_m_u32, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix), null);
+            try m.device.submitKernelEx(q, k.msg_gate_mix_norm, .{ cur_m_u32, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix), null, q_pipe);
         }
     }
 
@@ -695,7 +712,7 @@ fn submitVisitStageAandB(
             .{ .x_va = hk_ptr, .w_va = lay.w_dyn_k_va, .out_va = ws.dyn_k_s.va, .g_begin = 0, .g_end = 0, .n_rows = nkv * 4, .ldx = H, .ldo = nkv * 4, .out_f32 = 1 },
             .{ .x_va = hv_ptr, .w_va = lay.w_dyn_v_va, .out_va = ws.dyn_v_s.va, .g_begin = 0, .g_end = 0, .n_rows = nkv * 4, .ldx = H, .ldo = nkv * 4, .out_f32 = 1 },
         };
-        try submitDenseGemm(m.device, q, k, cur_m_u32, H, &dyn_segs, true);
+        try submitDenseGemmEx(m.device, q, k, cur_m_u32, H, &dyn_segs, true, q_par);
     }
 }
 
@@ -750,7 +767,7 @@ fn submitVisitPreD1(
         .qk_clip = cfg.qk_l2_clip_threshold,
         .rms_eps = cfg.rms_norm_eps,
     };
-    try m.device.submitKernel(q, k.kv_prep_paged, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp), null);
+    try m.device.submitKernelEx(q, k.kv_prep_paged, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp), null, q_pipe);
 
     const kvc = abi.Hix2PrefillKvStateCommitArgs{
         .k_raw_va = ws.k_raw_s.va,
@@ -762,7 +779,7 @@ fn submitVisitPreD1(
         .head_dim = D,
         .pad = 0,
     };
-    try m.device.submitKernel(q, k.kv_state_commit, .{ nkv, 1, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kvc), null);
+    try m.device.submitKernelEx(q, k.kv_state_commit, .{ nkv, 1, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kvc), null, q_pipe);
 
     // Stage C2+C3: Tiled FlashAttention (Infinity Cache L3 Split-KV for long full-attention contexts)
     const q_tiles: u32 = (cur_m_u32 + 15) / 16;
@@ -797,7 +814,7 @@ fn submitVisitPreD1(
             .pad = 0,
         };
         const attn_k = if (kv_mode == .fp16) k.attn_tiled_fp16 else k.attn_tiled_i8;
-        try m.device.submitKernel(q, attn_k, .{ q_tiles, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at_args), null);
+        try m.device.submitKernelEx(q, attn_k, .{ q_tiles, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at_args), null, q_par);
     } else {
         const sp_args = abi.Hix2PrefillAttnSplitArgs{
             .q_raw_va = ws.q_raw_s.va,
@@ -833,7 +850,7 @@ fn submitVisitPreD1(
             .pad = 0,
         };
         const split_k = if (kv_mode == .fp16) k.attn_l3_split_fp16 else k.attn_l3_split_i8;
-        try m.device.submitKernel(q, split_k, .{ q_tiles, nkv, l3_cfg.num_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_args), null);
+        try m.device.submitKernelEx(q, split_k, .{ q_tiles, nkv, l3_cfg.num_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_args), null, q_par);
 
         const cb_args = abi.Hix2PrefillAttnCombineArgs{
             .split_o_va = ws.split_o_s.va,
@@ -849,7 +866,7 @@ fn submitVisitPreD1(
             .out_stride = q_ch,
             .pad = 0,
         };
-        try m.device.submitKernel(q, k.attn_l3_combine, .{ cur_m_u32, nh, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&cb_args), null);
+        try m.device.submitKernelEx(q, k.attn_l3_combine, .{ cur_m_u32, nh, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&cb_args), null, q_pipe);
     }
 
     // Stage D1: O_proj
@@ -896,9 +913,9 @@ fn submitVisitD2ToE(
         .n_blocks = lst.n_blocks,
         .block_stride_elems = bs_stride,
     };
-    try m.device.submitKernel(q, k.sconv_residual, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null);
+    try m.device.submitKernelEx(q, k.sconv_residual, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe);
     const scom = SconvCommitArgs{ .src_va = ws.o_out_s.va, .state_f32_va = vis.attn_state_va, .m_tokens = cur_m_u32, .hidden_size = H };
-    try m.device.submitKernel(q, k.sconv_state_commit_f16, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scom), null);
+    try m.device.submitKernelEx(q, k.sconv_state_commit_f16, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scom), null, q_pipe);
 
     if (lay.is_boundary != 0) lst.n_blocks += 1;
     try submitVisitD3ToMoE(m, ws, q, k, v, cur_m, lst.n_blocks);
@@ -938,7 +955,7 @@ fn submitVisitD3AndRouter(
         .eps = cfg.rms_norm_eps,
         .pad = 0,
     };
-    try m.device.submitKernel(q, k.attn_res, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mar_d3), null);
+    try m.device.submitKernelEx(q, k.attn_res, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mar_d3), null, q_pipe);
 
     if (ve.has_msgs) {
         const m3_va = ws.messages_s.va + 3 * @as(u64, cur_m) * H * @sizeOf(f32);
@@ -953,7 +970,7 @@ fn submitVisitD3AndRouter(
             .rms_eps = cfg.rms_norm_eps,
             .pad = 0,
         };
-        try m.device.submitKernel(q, k.msg_gate_prep, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&prep_m), null);
+        try m.device.submitKernelEx(q, k.msg_gate_prep, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&prep_m), null, q_pipe);
 
         const mwd_seg = [_]abi.Hix2DenseGemmSeg{
             .{ .x_va = ws.cat_s.va, .w_va = lay.mlp_msg_wd_va, .out_va = ws.msg_glow_s.va, .g_begin = 0, .g_end = 0, .n_rows = cfg.loop_gate_rank, .ldx = 2 * H, .ldo = cfg.loop_gate_rank, .out_f32 = 1 },
@@ -975,7 +992,7 @@ fn submitVisitD3AndRouter(
             .is_sliding = 0,
             .rms_eps = cfg.rms_norm_eps,
         };
-        try m.device.submitKernel(q, k.msg_gate_mix_norm, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix_m), null);
+        try m.device.submitKernelEx(q, k.msg_gate_mix_norm, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix_m), null, q_pipe);
     }
 
     // Stage D4: Router
@@ -992,7 +1009,7 @@ fn submitVisitD3AndRouter(
         .route_scale = cfg.route_scale,
         .pad = 0,
     };
-    try m.device.submitKernel(q, k.moe_router_topk8_prefill, .{ cur_m_u32, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rtr), null);
+    try m.device.submitKernelEx(q, k.moe_router_topk8_prefill, .{ cur_m_u32, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rtr), null, q_pipe);
 }
 
 fn submitVisitMoEA8Prefill(
@@ -1003,6 +1020,19 @@ fn submitVisitMoEA8Prefill(
     v: usize,
     row_offset: usize,
     count: usize,
+) !void {
+    return submitVisitMoEA8PrefillEx(m, ws, q, k, v, row_offset, count, q_pipe);
+}
+
+fn submitVisitMoEA8PrefillEx(
+    m: *decode.MegaModel,
+    ws: *PrefillWorkspace,
+    q: hal.QueueHandle,
+    k: Phase3Kernels,
+    v: usize,
+    row_offset: usize,
+    count: usize,
+    first_opts: hal.DispatchOpts,
 ) !void {
     const H = cfg.hidden_size;
     const inter = m.inter_local;
@@ -1033,7 +1063,7 @@ fn submitVisitMoEA8Prefill(
             .expert_mod = emod,
             .pad = 0,
         };
-        try m.device.submitKernel(q, moe_grp, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&grp_a), null);
+        try m.device.submitKernelEx(q, moe_grp, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&grp_a), null, first_opts);
 
         const fw1 = abi.Hix2BatchedMoeFwhtArgs{
             .x_va = ln2_off_va,
@@ -1051,7 +1081,7 @@ fn submitVisitMoEA8Prefill(
             .col_off = 0,
             .act_off = 0,
         };
-        try m.device.submitKernel(q, moe_fwht, .{ pairs_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw1), null);
+        try m.device.submitKernelEx(q, moe_fwht, .{ pairs_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw1), null, q_par);
 
         const hm1 = abi.Hix2BatchedHi2MoeArgs{
             .x_rot_va = ws.moe_x_f16_s.va,
@@ -1066,11 +1096,11 @@ fn submitVisitMoEA8Prefill(
             .pad0 = 0,
             .pad1 = 0,
         };
-        try m.device.submitKernel(q, hi2_moe, .{ ws.max_tiles_dec_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1), null);
+        try m.device.submitKernelEx(q, hi2_moe, .{ ws.max_tiles_dec_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1), null, q_pipe);
         if (lay.experts_w3_va != 0) {
             var hm1_w3 = hm1;
             hm1_w3.experts_desc_va = lay.experts_w3_va;
-            try m.device.submitKernel(q, hi2_moe, .{ ws.max_tiles_dec_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1_w3), null);
+            try m.device.submitKernelEx(q, hi2_moe, .{ ws.max_tiles_dec_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1_w3), null, q_par);
         }
 
         const fw2 = abi.Hix2BatchedMoeFwhtArgs{
@@ -1089,7 +1119,7 @@ fn submitVisitMoEA8Prefill(
             .col_off = m.tp_col_off,
             .act_off = m.tp_act_off,
         };
-        try m.device.submitKernel(q, moe_fwht, .{ pairs_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null);
+        try m.device.submitKernelEx(q, moe_fwht, .{ pairs_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null, q_pipe);
 
         const hm2 = abi.Hix2BatchedHi2MoeArgs{
             .x_rot_va = ws.moe_x_f16_s.va,
@@ -1104,7 +1134,7 @@ fn submitVisitMoEA8Prefill(
             .pad0 = 0,
             .pad1 = 0,
         };
-        try m.device.submitKernel(q, hi2_moe, .{ ws.max_tiles_dec_w2, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm2), null);
+        try m.device.submitKernelEx(q, hi2_moe, .{ ws.max_tiles_dec_w2, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm2), null, q_pipe);
         return;
     }
 
@@ -1119,7 +1149,7 @@ fn submitVisitMoEA8Prefill(
         .expert_mod = emod,
         .tile_bm = 32,
     };
-    try m.device.submitKernel(q, k.moe_sort_tiles_prefill, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sort_a), null);
+    try m.device.submitKernelEx(q, k.moe_sort_tiles_prefill, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sort_a), null, first_opts);
 
     const fw1 = abi.Hix2MoeFwhtI8Args{
         .x_va = ln2_off_va,
@@ -1138,7 +1168,7 @@ fn submitVisitMoEA8Prefill(
         .col_off = 0,
         .act_off = 0,
     };
-    try m.device.submitKernel(q, k.moe_fwht_i8_prefill, .{ pairs_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw1), null);
+    try m.device.submitKernelEx(q, k.moe_fwht_i8_prefill, .{ pairs_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw1), null, q_par);
 
     const mm1 = abi.Hix2MoePrefillA8Args{
         .x_i8_va = ws.x_i8_s.va,
@@ -1153,11 +1183,11 @@ fn submitVisitMoEA8Prefill(
         .out_stride = 2 * inter,
         .expert_mod = emod,
     };
-    try m.device.submitKernel(q, k.moe_prefill_a8_v8, .{ max_ctas, ws.max_tiles_w13, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1), null);
+    try m.device.submitKernelEx(q, k.moe_prefill_a8_v8, .{ max_ctas, ws.max_tiles_w13, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1), null, q_pipe);
     if (lay.experts_w3_va != 0) {
         var mm1_w3 = mm1;
         mm1_w3.experts_desc_va = lay.experts_w3_va;
-        try m.device.submitKernel(q, k.moe_prefill_a8_v8, .{ max_ctas, ws.max_tiles_w13, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1_w3), null);
+        try m.device.submitKernelEx(q, k.moe_prefill_a8_v8, .{ max_ctas, ws.max_tiles_w13, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1_w3), null, q_par);
     }
 
     const fw2 = abi.Hix2MoeFwhtI8Args{
@@ -1177,7 +1207,7 @@ fn submitVisitMoEA8Prefill(
         .col_off = m.tp_col_off,
         .act_off = m.tp_act_off,
     };
-    try m.device.submitKernel(q, k.moe_fwht_i8_prefill, .{ pairs_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null);
+    try m.device.submitKernelEx(q, k.moe_fwht_i8_prefill, .{ pairs_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null, q_pipe);
 
     const mm2 = abi.Hix2MoePrefillA8Args{
         .x_i8_va = ws.x_i8_s.va,
@@ -1192,7 +1222,7 @@ fn submitVisitMoEA8Prefill(
         .out_stride = H,
         .expert_mod = emod,
     };
-    try m.device.submitKernel(q, k.moe_prefill_a8_v8, .{ max_ctas, ws.max_tiles_w2, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2), null);
+    try m.device.submitKernelEx(q, k.moe_prefill_a8_v8, .{ max_ctas, ws.max_tiles_w2, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2), null, q_pipe);
 }
 
 fn submitVisitD3ToMoE(
@@ -1218,6 +1248,7 @@ fn submitSampleOrArgmax(
     sampling: SamplingParams,
     sample_step: usize,
     end_sig: ?*hal.Signal,
+    opts: hal.DispatchOpts,
 ) !void {
     if (sampling.temperature > 0.0) {
         const sm_k = k.sample_logits orelse return error.KernelNotLoaded;
@@ -1231,7 +1262,7 @@ fn submitSampleOrArgmax(
             .top_p = sampling.top_p,
             .rand_u01 = randU01FromSeed(sampling.seed, sample_step),
         };
-        try device.submitKernel(q, sm_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&s_args), end_sig);
+        try device.submitKernelEx(q, sm_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&s_args), end_sig, opts);
     } else {
         const sc_args = abi.Hix2SoftcapArgmaxArgs{
             .logits_va = logits_va,
@@ -1239,7 +1270,7 @@ fn submitSampleOrArgmax(
             .vocab_size = vocab_size,
             .softcap = SOFTCAP,
         };
-        try device.submitKernel(q, k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), end_sig);
+        try device.submitKernelEx(q, k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), end_sig, opts);
     }
 }
 
@@ -1278,7 +1309,7 @@ fn submitFinalAttnResAndNorm(
         .eps = cfg.rms_norm_eps,
         .pad = 0,
     };
-    try m.device.submitKernel(q, k.attn_res, .{ m_tok, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&far), null);
+    try m.device.submitKernelEx(q, k.attn_res, .{ m_tok, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&far), null, q_pipe);
 
     const n_norm: usize = if (capture_all_tokens) cur_m else 1;
     for (0..n_norm) |ti| {
@@ -1293,7 +1324,7 @@ fn submitFinalAttnResAndNorm(
             .rms_eps = cfg.rms_norm_eps,
             .pad = 0,
         };
-        try m.device.submitKernel(q, k.final_norm_tap, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fn_args), null);
+        try m.device.submitKernelEx(q, k.final_norm_tap, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fn_args), null, if (ti == 0) q_pipe else q_par);
     }
 }
 
@@ -1365,7 +1396,7 @@ fn runPrefillChunkMulti(
             .rms_eps = cfg.rms_norm_eps,
             .pad = 0,
         };
-        try m.device.submitKernel(queues[r], k.embed_norm, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&emb_args), null);
+        try m.device.submitKernelEx(queues[r], k.embed_norm, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&emb_args), null, q_pipe);
         if (vis_count > 0) {
             const inj_k = k.vis_inject orelse return error.KernelNotLoaded;
             const inj_args = abi.Hix2VitInjectArgs{
@@ -1377,7 +1408,7 @@ fn runPrefillChunkMulti(
                 .seq_len = cur_m_u32,
                 .dst_is_f32 = 1,
             };
-            try m.device.submitKernel(queues[r], inj_k, .{ vis_count, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&inj_args), null);
+            try m.device.submitKernelEx(queues[r], inj_k, .{ vis_count, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&inj_args), null, q_pipe);
         }
     }
 
@@ -1408,7 +1439,7 @@ fn runPrefillChunkMulti(
                     .top_k = top_k,
                     .pad = 0,
                 };
-                try m.device.submitKernel(queues[r], mws_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mw), null);
+                try m.device.submitKernelEx(queues[r], mws_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mw), null, q_pipe);
             }
             if (w > 1) {
                 try tp_group.?.allReduceF32Async(post_attn_vas[0..w], post_attn_vas[0..w], cur_m * H, queues[0..w]);
@@ -1436,7 +1467,7 @@ fn runPrefillChunkMulti(
                     .n_blocks = lst[r].n_blocks,
                     .block_stride_elems = bs_stride,
                 };
-                try m.device.submitKernel(queues[r], scr_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null);
+                try m.device.submitKernelEx(queues[r], scr_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe);
 
                 const scom_k = k.sconv_state_commit_f32 orelse return error.KernelNotLoaded;
                 const scom = SconvCommitArgs{
@@ -1445,7 +1476,7 @@ fn runPrefillChunkMulti(
                     .m_tokens = cur_m_u32,
                     .hidden_size = H,
                 };
-                try m.device.submitKernel(queues[r], scom_k, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scom), if (wait_this_visit) &sigs[r] else null);
+                try m.device.submitKernelEx(queues[r], scom_k, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scom), if (wait_this_visit) &sigs[r] else null, if (wait_this_visit) q_sync else q_par);
             }
         } else {
             const m = models[0];
@@ -1466,7 +1497,7 @@ fn runPrefillChunkMulti(
                 .top_k = top_k,
                 .seq_pos_start = pos_u32,
             };
-            try m.device.submitKernel(queues[0], k.moe_accum, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&acc_args), null);
+            try m.device.submitKernelEx(queues[0], k.moe_accum, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&acc_args), null, q_pipe);
 
             const mcom = MoeCommitArgs{
                 .expert_outs_va = ws.expert_outs_s.va,
@@ -1477,7 +1508,7 @@ fn runPrefillChunkMulti(
                 .top_k = top_k,
                 .pad = 0,
             };
-            try m.device.submitKernel(queues[0], k.moe_state_commit, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mcom), if (wait_this_visit) &sigs[0] else null);
+            try m.device.submitKernelEx(queues[0], k.moe_state_commit, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mcom), if (wait_this_visit) &sigs[0] else null, if (wait_this_visit) q_sync else q_par);
         }
     }
 
@@ -1505,14 +1536,14 @@ fn runPrefillChunkMulti(
                         .vocab_size = v_loc,
                         .softcap = SOFTCAP,
                     };
-                    try m.device.submitKernel(queues[r], sav_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sav), if (w == 1 and ti + 1 == cur_m) &sigs[r] else null);
+                    try m.device.submitKernelEx(queues[r], sav_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sav), if (w == 1 and ti + 1 == cur_m) &sigs[r] else null, .{ .barrier = (ti == 0), .flush_doorbell = (ti + 1 == cur_m) });
                 }
             } else {
                 for (0..cur_m) |ti| {
                     const l_va = ws.verify_logits_s.va + @as(u64, ti) * v_loc * @sizeOf(f32);
                     const o_va = ws.verify_out_toks_s.va + @as(u64, ti) * @sizeOf(u32);
                     const end_sig: ?*hal.Signal = if (ti + 1 == cur_m) &sigs[0] else null;
-                    try submitSampleOrArgmax(m.device, queues[0], k, l_va, o_va, v_loc, sampling, sample_step + ti, end_sig);
+                    try submitSampleOrArgmax(m.device, queues[0], k, l_va, o_va, v_loc, sampling, sample_step + ti, end_sig, .{ .barrier = (ti == 0), .flush_doorbell = (ti + 1 == cur_m) });
                 }
             }
         }
@@ -1540,7 +1571,7 @@ fn runPrefillChunkMulti(
                 .k_cols = H,
                 .use_slc = 1,
             };
-            try m.device.submitKernel(queues[r], k.dense_gemv, .{ (v_loc + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&lm), null);
+            try m.device.submitKernelEx(queues[r], k.dense_gemv, .{ (v_loc + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&lm), null, q_pipe);
 
             if (tp_group != null) {
                 const sav_k = k.softcap_argmax_val orelse return error.KernelNotLoaded;
@@ -1551,9 +1582,9 @@ fn runPrefillChunkMulti(
                     .vocab_size = v_loc,
                     .softcap = SOFTCAP,
                 };
-                try m.device.submitKernel(queues[r], sav_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sav), if (w == 1) &sigs[r] else null);
+                try m.device.submitKernelEx(queues[r], sav_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sav), if (w == 1) &sigs[r] else null, q_sync);
             } else {
-                try submitSampleOrArgmax(m.device, queues[0], k, m.out_logits_slice.va, ws.out_tok_s.va, v_loc, sampling, sample_step, &sigs[0]);
+                try submitSampleOrArgmax(m.device, queues[0], k, m.out_logits_slice.va, ws.out_tok_s.va, v_loc, sampling, sample_step, &sigs[0], q_sync);
             }
         }
         if (w > 1) {
@@ -2577,7 +2608,7 @@ pub fn runRaggedStep48VisitTp(
             .rms_eps = cfg.rms_norm_eps,
             .pad = 0,
         };
-        try m.device.submitKernel(queues[r], kernels[r].embed_norm, .{ M_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&emb_args), null);
+        try m.device.submitKernelEx(queues[r], kernels[r].embed_norm, .{ M_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&emb_args), null, q_pipe);
         if (pref_vis_count > 0) {
             const inj_k = kernels[r].vis_inject orelse return error.KernelNotLoaded;
             const inj_args = abi.Hix2VitInjectArgs{
@@ -2589,7 +2620,7 @@ pub fn runRaggedStep48VisitTp(
                 .seq_len = P_u32,
                 .dst_is_f32 = 1,
             };
-            try m.device.submitKernel(queues[r], inj_k, .{ pref_vis_count, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&inj_args), null);
+            try m.device.submitKernelEx(queues[r], inj_k, .{ pref_vis_count, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&inj_args), null, q_pipe);
         }
     }
 
@@ -2645,7 +2676,7 @@ pub fn runRaggedStep48VisitTp(
                 .qk_clip = cfg.qk_l2_clip_threshold,
                 .rms_eps = cfg.rms_norm_eps,
             };
-            try m.device.submitKernel(queues[r], rk.kv_prep_paged, .{ nkv, D_u32, 1 }, .{ hd, 1, 1 }, 0, std.mem.asBytes(&dkp), null);
+            try m.device.submitKernelEx(queues[r], rk.kv_prep_paged, .{ nkv, D_u32, 1 }, .{ hd, 1, 1 }, 0, std.mem.asBytes(&dkp), null, q_pipe);
 
             // Stage C1b: Prefill chunk [D..D+P) KV prep + state commit
             const pkp = abi.Hix2PrefillKvPrepArgs{
@@ -2670,7 +2701,7 @@ pub fn runRaggedStep48VisitTp(
                 .qk_clip = cfg.qk_l2_clip_threshold,
                 .rms_eps = cfg.rms_norm_eps,
             };
-            try m.device.submitKernel(queues[r], k.kv_prep_paged, .{ nkv, P_u32, 1 }, .{ hd, 1, 1 }, 0, std.mem.asBytes(&pkp), null);
+            try m.device.submitKernelEx(queues[r], k.kv_prep_paged, .{ nkv, P_u32, 1 }, .{ hd, 1, 1 }, 0, std.mem.asBytes(&pkp), null, q_par);
 
             const pkvc = abi.Hix2PrefillKvStateCommitArgs{
                 .k_raw_va = ws.k_raw_s.va + pref_kv_off_u16,
@@ -2682,7 +2713,7 @@ pub fn runRaggedStep48VisitTp(
                 .head_dim = hd,
                 .pad = 0,
             };
-            try m.device.submitKernel(queues[r], k.kv_state_commit, .{ nkv, 1, 1 }, .{ hd, 1, 1 }, 0, std.mem.asBytes(&pkvc), null);
+            try m.device.submitKernelEx(queues[r], k.kv_state_commit, .{ nkv, 1, 1 }, .{ hd, 1, 1 }, 0, std.mem.asBytes(&pkvc), null, q_pipe);
 
             // Stage C2+C3a: Decode attention [0..D) into ws.attn_out_s[0..D)
             var max_splits_launch: u32 = 1;
@@ -2725,26 +2756,9 @@ pub fn runRaggedStep48VisitTp(
                 .log_alpha = cfg.log_scaling_alpha,
                 .log_n_floor = @floatFromInt(cfg.log_scaling_n_floor),
             };
-            try m.device.submitKernel(queues[r], rk.rel_attn_split, .{ nh, max_splits_launch, D_u32 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&dsp), null);
+            try m.device.submitKernelEx(queues[r], rk.rel_attn_split, .{ nh, max_splits_launch, D_u32 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&dsp), null, q_pipe);
 
-            const drd = abi.Hix2BatchedAttnReduceArgs{
-                .split_m_va = rs.split_m_va,
-                .split_l_va = rs.split_l_va,
-                .split_o_va = rs.split_o_va,
-                .sinks_va = ws.sinks_s.va,
-                .gate_raw_va = ws.gate_raw_s.va,
-                .seq_pos_va = rs.seq_pos_va,
-                .out_va = ws.attn_out_s.va,
-                .m_batch = D_u32,
-                .num_heads = nh,
-                .head_dim = hd,
-                .window = ve.window,
-                .max_splits = rs.max_splits,
-                .override_num_splits = 0,
-            };
-            try m.device.submitKernel(queues[r], rk.rel_attn_reduce, .{ nh, D_u32, 1 }, .{ hd, 1, 1 }, 0, std.mem.asBytes(&drd), null);
-
-            // Stage C2+C3b: Prefill Tiled FlashAttention [D..D+P) into ws.attn_out_s[D..D+P)
+            // Stage C2+C3b (overlapped with decode split): Prefill split/tiled FlashAttention [D..D+P)
             if (l3_cfg.num_splits == 1) {
                 const at_args = abi.Hix2PrefillAttnArgs{
                     .q_raw_va = ws.q_raw_s.va + pref_q_off_u16,
@@ -2775,7 +2789,7 @@ pub fn runRaggedStep48VisitTp(
                     .pad = 0,
                 };
                 const attn_k = if (kv_mode == .fp16) k.attn_tiled_fp16 else k.attn_tiled_i8;
-                try m.device.submitKernel(queues[r], attn_k, .{ q_tiles, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at_args), null);
+                try m.device.submitKernelEx(queues[r], attn_k, .{ q_tiles, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at_args), null, q_par);
             } else {
                 const sp_args = abi.Hix2PrefillAttnSplitArgs{
                     .q_raw_va = ws.q_raw_s.va + pref_q_off_u16,
@@ -2811,8 +2825,27 @@ pub fn runRaggedStep48VisitTp(
                     .pad = 0,
                 };
                 const split_k = if (kv_mode == .fp16) k.attn_l3_split_fp16 else k.attn_l3_split_i8;
-                try m.device.submitKernel(queues[r], split_k, .{ q_tiles, nkv, l3_cfg.num_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_args), null);
+                try m.device.submitKernelEx(queues[r], split_k, .{ q_tiles, nkv, l3_cfg.num_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_args), null, q_par);
+            }
 
+            const drd = abi.Hix2BatchedAttnReduceArgs{
+                .split_m_va = rs.split_m_va,
+                .split_l_va = rs.split_l_va,
+                .split_o_va = rs.split_o_va,
+                .sinks_va = ws.sinks_s.va,
+                .gate_raw_va = ws.gate_raw_s.va,
+                .seq_pos_va = rs.seq_pos_va,
+                .out_va = ws.attn_out_s.va,
+                .m_batch = D_u32,
+                .num_heads = nh,
+                .head_dim = hd,
+                .window = ve.window,
+                .max_splits = rs.max_splits,
+                .override_num_splits = 0,
+            };
+            try m.device.submitKernelEx(queues[r], rk.rel_attn_reduce, .{ nh, D_u32, 1 }, .{ hd, 1, 1 }, 0, std.mem.asBytes(&drd), null, q_pipe);
+
+            if (l3_cfg.num_splits > 1) {
                 const cb_args = abi.Hix2PrefillAttnCombineArgs{
                     .split_o_va = ws.split_o_s.va,
                     .split_m_va = ws.split_m_s.va,
@@ -2827,7 +2860,7 @@ pub fn runRaggedStep48VisitTp(
                     .out_stride = q_ch,
                     .pad = 0,
                 };
-                try m.device.submitKernel(queues[r], k.attn_l3_combine, .{ P_u32, nh, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&cb_args), null);
+                try m.device.submitKernelEx(queues[r], k.attn_l3_combine, .{ P_u32, nh, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&cb_args), null, q_par);
             }
 
             // Stage D1: Unified O_proj across D + P tokens
@@ -2868,7 +2901,7 @@ pub fn runRaggedStep48VisitTp(
                 .block_stride_elems = bs_stride,
                 .pad = 0,
             };
-            try m.device.submitKernel(queues[r], rk.sconv_res, .{ h_grid, D_u32, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dscr), null);
+            try m.device.submitKernelEx(queues[r], rk.sconv_res, .{ h_grid, D_u32, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dscr), null, q_pipe);
 
             // Stage D2b: Prefill post_attn SConv + state commit [D..D+P)
             const pscr = abi.Hix2PrefillSconvResArgs{
@@ -2886,14 +2919,14 @@ pub fn runRaggedStep48VisitTp(
                 .n_blocks = lst[r].n_blocks,
                 .block_stride_elems = bs_stride,
             };
-            try m.device.submitKernel(queues[r], k.sconv_residual, .{ h_grid, p32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pscr), null);
+            try m.device.submitKernelEx(queues[r], k.sconv_residual, .{ h_grid, p32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pscr), null, q_par);
             const pscom = SconvCommitArgs{
                 .src_va = ws.o_out_s.va + pref_h_off_u16,
                 .state_f32_va = pvis.attn_state_va,
                 .m_tokens = P_u32,
                 .hidden_size = H,
             };
-            try m.device.submitKernel(queues[r], k.sconv_state_commit_f16, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pscom), null);
+            try m.device.submitKernelEx(queues[r], k.sconv_state_commit_f16, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pscom), null, q_pipe);
 
             if (lay.is_boundary != 0) lst[r].n_blocks += 1;
 
@@ -2915,7 +2948,7 @@ pub fn runRaggedStep48VisitTp(
                 .expert_mod = emod,
                 .pad = 0,
             };
-            try m.device.submitKernel(queues[r], rk.moe_group, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&d_grp), null);
+            try m.device.submitKernelEx(queues[r], rk.moe_group, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&d_grp), null, q_pipe);
 
             const d_fw1 = abi.Hix2BatchedMoeFwhtArgs{
                 .x_va = ws.ln2_s.va,
@@ -2933,7 +2966,7 @@ pub fn runRaggedStep48VisitTp(
                 .col_off = 0,
                 .act_off = 0,
             };
-            try m.device.submitKernel(queues[r], rk.moe_fwht_scale, .{ d_pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&d_fw1), null);
+            try m.device.submitKernelEx(queues[r], rk.moe_fwht_scale, .{ d_pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&d_fw1), null, q_par);
 
             const d_hm1 = abi.Hix2BatchedHi2MoeArgs{
                 .x_rot_va = rs.x_rot_va,
@@ -2948,11 +2981,11 @@ pub fn runRaggedStep48VisitTp(
                 .pad0 = 0,
                 .pad1 = 0,
             };
-            try m.device.submitKernel(queues[r], rk.hi2_moe, .{ rs.max_tiles_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&d_hm1), null);
+            try m.device.submitKernelEx(queues[r], rk.hi2_moe, .{ rs.max_tiles_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&d_hm1), null, q_pipe);
             if (lay.experts_w3_va != 0) {
                 var d_hm1_w3 = d_hm1;
                 d_hm1_w3.experts_desc_va = lay.experts_w3_va;
-                try m.device.submitKernel(queues[r], rk.hi2_moe, .{ rs.max_tiles_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&d_hm1_w3), null);
+                try m.device.submitKernelEx(queues[r], rk.hi2_moe, .{ rs.max_tiles_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&d_hm1_w3), null, q_par);
             }
 
             const d_fw2 = abi.Hix2BatchedMoeFwhtArgs{
@@ -2971,7 +3004,7 @@ pub fn runRaggedStep48VisitTp(
                 .col_off = m.tp_col_off,
                 .act_off = m.tp_act_off,
             };
-            try m.device.submitKernel(queues[r], rk.moe_fwht_scale, .{ d_pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&d_fw2), null);
+            try m.device.submitKernelEx(queues[r], rk.moe_fwht_scale, .{ d_pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&d_fw2), null, q_pipe);
 
             const d_hm2 = abi.Hix2BatchedHi2MoeArgs{
                 .x_rot_va = rs.x_rot_va,
@@ -2986,9 +3019,9 @@ pub fn runRaggedStep48VisitTp(
                 .pad0 = 0,
                 .pad1 = 0,
             };
-            try m.device.submitKernel(queues[r], rk.hi2_moe, .{ rs.max_tiles_w2, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&d_hm2), null);
+            try m.device.submitKernelEx(queues[r], rk.hi2_moe, .{ rs.max_tiles_w2, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&d_hm2), null, q_pipe);
 
-            try submitVisitMoEA8Prefill(m, ws, queues[r], k, v, D_len, P_len);
+            try submitVisitMoEA8PrefillEx(m, ws, queues[r], k, v, D_len, P_len, q_par);
 
             const mws_k = k.moe_weighted_sum_f32 orelse return error.KernelNotLoaded;
             const mw = MoeWeightedSumF32Args{
@@ -3000,7 +3033,7 @@ pub fn runRaggedStep48VisitTp(
                 .top_k = top_k,
                 .pad = 0,
             };
-            try m.device.submitKernel(queues[r], mws_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mw), null);
+            try m.device.submitKernelEx(queues[r], mws_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mw), null, q_pipe);
         }
 
         if (w > 1) {
@@ -3034,7 +3067,7 @@ pub fn runRaggedStep48VisitTp(
                 .block_stride_elems = bs_stride,
                 .pad = 0,
             };
-            try m.device.submitKernel(queues[r], rk.sconv_res_f32, .{ h_grid, D_u32, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dmlp), null);
+            try m.device.submitKernelEx(queues[r], rk.sconv_res_f32, .{ h_grid, D_u32, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dmlp), null, q_pipe);
 
             // Prefill post_mlp SConv + state commit [D..D+P)
             const scr_k = k.sconv_residual_f32 orelse return error.KernelNotLoaded;
@@ -3053,7 +3086,7 @@ pub fn runRaggedStep48VisitTp(
                 .n_blocks = lst[r].n_blocks,
                 .block_stride_elems = bs_stride,
             };
-            try m.device.submitKernel(queues[r], scr_k, .{ h_grid, p32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pmlp), null);
+            try m.device.submitKernelEx(queues[r], scr_k, .{ h_grid, p32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pmlp), null, q_par);
 
             const scom_k = k.sconv_state_commit_f32 orelse return error.KernelNotLoaded;
             const pscom_f32 = SconvCommitArgs{
@@ -3062,7 +3095,7 @@ pub fn runRaggedStep48VisitTp(
                 .m_tokens = P_u32,
                 .hidden_size = H,
             };
-            try m.device.submitKernel(queues[r], scom_k, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pscom_f32), null);
+            try m.device.submitKernelEx(queues[r], scom_k, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pscom_f32), null, q_pipe);
         }
     }
 
@@ -3091,7 +3124,7 @@ pub fn runRaggedStep48VisitTp(
             .eps = cfg.rms_norm_eps,
             .pad = 0,
         };
-        try m.device.submitKernel(queues[r], k.attn_res, .{ D_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&far_dec), null);
+        try m.device.submitKernelEx(queues[r], k.attn_res, .{ D_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&far_dec), null, q_pipe);
 
         if (pref_capture_last) {
             const last_off = @as(u64, M_tot - 1) * H * @sizeOf(f32);
@@ -3111,7 +3144,7 @@ pub fn runRaggedStep48VisitTp(
                 .eps = cfg.rms_norm_eps,
                 .pad = 0,
             };
-            try m.device.submitKernel(queues[r], k.attn_res, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&far_pref), null);
+            try m.device.submitKernelEx(queues[r], k.attn_res, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&far_pref), null, q_par);
         }
 
         for (0..lm_m) |ti| {
@@ -3128,7 +3161,7 @@ pub fn runRaggedStep48VisitTp(
                 .rms_eps = cfg.rms_norm_eps,
                 .pad = 0,
             };
-            try m.device.submitKernel(queues[r], k.final_norm_tap, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fn_args), null);
+            try m.device.submitKernelEx(queues[r], k.final_norm_tap, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fn_args), null, if (ti == 0) q_pipe else q_par);
         }
 
         const lm_seg = [_]abi.Hix2DenseGemmSeg{
@@ -3144,6 +3177,7 @@ pub fn runRaggedStep48VisitTp(
                 const l_va = rs.logits_va + @as(u64, ti) * v_loc * @sizeOf(f32);
                 const o_va = rs.out_tok_va + @as(u64, ti) * @sizeOf(u32);
                 const end_sig: ?*hal.Signal = if (ti + 1 == lm_m) &sigs[0] else null;
+                const s_opts = hal.DispatchOpts{ .barrier = (ti == 0), .flush_doorbell = (ti + 1 == lm_m) };
                 if (sp.temperature > 0.0) {
                     const sm_k = k.sample_logits orelse return error.KernelNotLoaded;
                     const s_args = abi.Hix2SampleLogitsArgs{
@@ -3156,7 +3190,7 @@ pub fn runRaggedStep48VisitTp(
                         .top_p = sp.top_p,
                         .rand_u01 = randU01FromSeed(sp.seed, step_idx),
                     };
-                    try m.device.submitKernel(queues[0], sm_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&s_args), end_sig);
+                    try m.device.submitKernelEx(queues[0], sm_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&s_args), end_sig, s_opts);
                 } else {
                     const sc_args = abi.Hix2SoftcapArgmaxArgs{
                         .logits_va = l_va,
@@ -3164,7 +3198,7 @@ pub fn runRaggedStep48VisitTp(
                         .vocab_size = v_loc,
                         .softcap = SOFTCAP,
                     };
-                    try m.device.submitKernel(queues[0], k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), end_sig);
+                    try m.device.submitKernelEx(queues[0], k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), end_sig, s_opts);
                 }
             }
         } else {
@@ -3177,7 +3211,7 @@ pub fn runRaggedStep48VisitTp(
                     .vocab_size = v_loc,
                     .softcap = SOFTCAP,
                 };
-                try m.device.submitKernel(queues[r], sav_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sav), null);
+                try m.device.submitKernelEx(queues[r], sav_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sav), null, .{ .barrier = (ti == 0), .flush_doorbell = (ti + 1 == lm_m) });
             }
         }
     }

@@ -13,6 +13,10 @@ const VOCAB_SIZE: usize = decode.VOCAB_SIZE;
 const EXPERT_MOD: usize = decode.EXPERT_MOD;
 const SOFTCAP: f32 = decode.SOFTCAP;
 
+const q_pipe = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
+const q_par = hal.DispatchOpts{ .barrier = false, .flush_doorbell = false };
+const q_sync = hal.DispatchOpts{ .barrier = true, .flush_doorbell = true };
+
 comptime {
     if (@sizeOf(abi.Hix2BatchedDenseSeg) != 48) @compileError("Hix2BatchedDenseSeg size mismatch");
     if (@sizeOf(abi.Hix2BatchedDenseMultiArgs) != 400) @compileError("Hix2BatchedDenseMultiArgs size mismatch");
@@ -320,6 +324,21 @@ fn submitBatchedDenseMulti(
     segs_in: []const abi.Hix2BatchedDenseSeg,
     sig: ?*hal.Signal,
 ) !void {
+    const opts = if (sig != null) q_sync else q_pipe;
+    return submitBatchedDenseMultiEx(device, q, k, m_batch, k_cols, use_slc, segs_in, sig, opts);
+}
+
+fn submitBatchedDenseMultiEx(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: BatchedDecodeKernels,
+    m_batch: u32,
+    k_cols: u32,
+    use_slc: u32,
+    segs_in: []const abi.Hix2BatchedDenseSeg,
+    sig: ?*hal.Signal,
+    opts: hal.DispatchOpts,
+) !void {
     if (segs_in.len == 0 or segs_in.len > abi.HIX2_BATCHED_DENSE_MAX_SEGS) return error.InvalidArgs;
     var args: abi.Hix2BatchedDenseMultiArgs = std.mem.zeroes(abi.Hix2BatchedDenseMultiArgs);
     args.num_segs = @intCast(segs_in.len);
@@ -333,7 +352,7 @@ fn submitBatchedDenseMulti(
     }
     if (total_tiles == 0) return;
     const batch_tiles = (m_batch + abi.HIX2_MAX_BATCH_DECODE - 1) / abi.HIX2_MAX_BATCH_DECODE;
-    try device.submitKernel(q, k.dense_multi, .{ total_tiles, batch_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), sig);
+    try device.submitKernelEx(q, k.dense_multi, .{ total_tiles, batch_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), sig, opts);
 }
 
 pub fn runBatchedDecodeStep(
@@ -404,22 +423,22 @@ fn submitVisitPreD1(
     if (v == cfg.loop_start) {
         n_pre.* = n_blocks.*;
         const cp = CopyF32Args{ .src_va = ws.hidden_s.va, .dst_va = ws.pre_hidden_s.va, .count = B * H, .pad = 0 };
-        try m.device.submitKernel(q, k.copy_f32, .{ (cp.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp), null);
+        try m.device.submitKernelEx(q, k.copy_f32, .{ (cp.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp), null, q_pipe);
     }
     if (ve.has_msgs and ve.layer_idx == cfg.loop_start) {
         n_prev.* = if (n_blocks.* > n_pre.* + 1) (n_blocks.* - n_pre.* - 1) else 0;
         const cp_prev = CopyF32Args{ .src_va = ws.hidden_s.va, .dst_va = ws.prev_hidden_s.va, .count = B * H, .pad = 0 };
-        try m.device.submitKernel(q, k.copy_f32, .{ (cp_prev.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_prev), null);
+        try m.device.submitKernelEx(q, k.copy_f32, .{ (cp_prev.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_prev), null, q_pipe);
 
         for (0..n_prev.*) |b_i| {
             const b_off = @as(u64, n_pre.* + 1 + @as(u32, @intCast(b_i))) * bs_stride * @sizeOf(f32);
             const d_off = @as(u64, b_i) * bs_stride * @sizeOf(f32);
             const cp_b = CopyF32Args{ .src_va = ws.block_states_s.va + b_off, .dst_va = ws.prev_blocks_s.va + d_off, .count = B * H, .pad = 0 };
-            try m.device.submitKernel(q, k.copy_f32, .{ (cp_b.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_b), null);
+            try m.device.submitKernelEx(q, k.copy_f32, .{ (cp_b.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_b), null, q_par);
         }
 
         const cp_hid = CopyF32Args{ .src_va = ws.pre_hidden_s.va, .dst_va = ws.hidden_s.va, .count = B * H, .pad = 0 };
-        try m.device.submitKernel(q, k.copy_f32, .{ (cp_hid.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_hid), null);
+        try m.device.submitKernelEx(q, k.copy_f32, .{ (cp_hid.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_hid), null, q_pipe);
         n_blocks.* = n_pre.*;
     }
 
@@ -440,7 +459,7 @@ fn submitVisitPreD1(
             .eps = cfg.rms_norm_eps,
             .pad = 0,
         };
-        try m.device.submitKernel(q, k.attn_res, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mar), null);
+        try m.device.submitKernelEx(q, k.attn_res, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mar), null, q_pipe);
     }
 
     // Stage A
@@ -455,7 +474,7 @@ fn submitVisitPreD1(
             .rms_eps = cfg.rms_norm_eps,
             .pad = 0,
         };
-        try m.device.submitKernel(q, k.final_norm_tap, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&l0n), null);
+        try m.device.submitKernelEx(q, k.final_norm_tap, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&l0n), null, q_pipe);
     } else {
         const g_ar: u32 = if (lay.is_sliding != 0) 1 else 3;
         const aar = abi.Hix2PrefillAttnResArgs{
@@ -474,7 +493,7 @@ fn submitVisitPreD1(
             .eps = cfg.rms_norm_eps,
             .pad = 0,
         };
-        try m.device.submitKernel(q, k.attn_res, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&aar), null);
+        try m.device.submitKernelEx(q, k.attn_res, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&aar), null, if (ve.has_msgs) q_par else q_pipe);
 
         if (ve.has_msgs) {
             const prep = abi.Hix2PrefillMsgPrepArgs{
@@ -488,7 +507,7 @@ fn submitVisitPreD1(
                 .rms_eps = cfg.rms_norm_eps,
                 .pad = 0,
             };
-            try m.device.submitKernel(q, k.msg_gate_prep, .{ B, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&prep), null);
+            try m.device.submitKernelEx(q, k.msg_gate_prep, .{ B, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&prep), null, q_pipe);
 
             var wd_segs: [3]abi.Hix2BatchedDenseSeg = undefined;
             for (0..3) |s_i| {
@@ -528,7 +547,7 @@ fn submitVisitPreD1(
                 .is_sliding = lay.is_sliding,
                 .rms_eps = cfg.rms_norm_eps,
             };
-            try m.device.submitKernel(q, k.msg_gate_mix_norm, .{ B, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix), null);
+            try m.device.submitKernelEx(q, k.msg_gate_mix_norm, .{ B, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix), null, q_pipe);
         }
     }
 
@@ -553,7 +572,7 @@ fn submitVisitPreD1(
             .{ .x_va = hk_ptr, .w_va = if (w8) lay.w_dyn_k_i8_va else lay.w_dyn_k_va, .w_scale_va = if (w8) lay.w_dyn_k_scale_va else 0, .out_va = ws.dyn_k_s.va, .n_rows = nkv * 4, .ldx = H, .ldo = nkv * 4, .out_f32 = 1 },
             .{ .x_va = hv_ptr, .w_va = if (w8) lay.w_dyn_v_i8_va else lay.w_dyn_v_va, .w_scale_va = if (w8) lay.w_dyn_v_scale_va else 0, .out_va = ws.dyn_v_s.va, .n_rows = nkv * 4, .ldx = H, .ldo = nkv * 4, .out_f32 = 1 },
         };
-        try submitBatchedDenseMulti(m.device, q, k, B, H, 0, &dyn_segs, null);
+        try submitBatchedDenseMultiEx(m.device, q, k, B, H, 0, &dyn_segs, null, q_par);
     }
 
     // Stage C1: Paged KV Prep + State Update
@@ -581,7 +600,7 @@ fn submitVisitPreD1(
         .qk_clip = cfg.qk_l2_clip_threshold,
         .rms_eps = cfg.rms_norm_eps,
     };
-    try m.device.submitKernel(q, k.kv_prep_paged, .{ nkv, B, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp), null);
+    try m.device.submitKernelEx(q, k.kv_prep_paged, .{ nkv, B, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp), null, q_pipe);
 
     // Stage C2+C3: Split-KV Paged Attention (Infinity Cache L3 Multi-Query on shared-prefix full attention)
     var max_splits_launch: u32 = 1;
@@ -634,7 +653,7 @@ fn submitVisitPreD1(
             (if (kv_mode == .fp16) k.decode_l3_mq4_fp16 else k.decode_l3_mq4_i8)
         else
             (if (kv_mode == .fp16) k.decode_l3_mq8_fp16 else k.decode_l3_mq8_i8);
-        try m.device.submitKernel(q, mq_k, .{ nkv, num_splits_mq, 1 }, .{ 96, 1, 1 }, 0, std.mem.asBytes(&mq_args), null);
+        try m.device.submitKernelEx(q, mq_k, .{ nkv, num_splits_mq, 1 }, .{ 96, 1, 1 }, 0, std.mem.asBytes(&mq_args), null, q_pipe);
     } else {
         for (seq_pos) |sp| {
             const lo_tok: u32 = if (ve.window > 0 and sp >= ve.window) (sp - ve.window + 1) else 0;
@@ -675,7 +694,7 @@ fn submitVisitPreD1(
             .log_alpha = cfg.log_scaling_alpha,
             .log_n_floor = @floatFromInt(cfg.log_scaling_n_floor),
         };
-        try m.device.submitKernel(q, k.rel_attn_split, .{ nh, max_splits_launch, B }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sp_args), null);
+        try m.device.submitKernelEx(q, k.rel_attn_split, .{ nh, max_splits_launch, B }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sp_args), null, q_pipe);
     }
 
     const rd_args = abi.Hix2BatchedAttnReduceArgs{
@@ -693,7 +712,7 @@ fn submitVisitPreD1(
         .max_splits = ws.max_splits,
         .override_num_splits = override_splits,
     };
-    try m.device.submitKernel(q, k.rel_attn_reduce, .{ nh, B, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&rd_args), null);
+    try m.device.submitKernelEx(q, k.rel_attn_reduce, .{ nh, B, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&rd_args), null, q_pipe);
 
     // Stage D1: O_proj
     const o_seg = [_]abi.Hix2BatchedDenseSeg{
@@ -750,7 +769,7 @@ fn submitVisitD2ToMoE(
         .pad = 0,
     };
     const d2_k = if (o_out_f32) (k.sconv_res_attn_f32 orelse return error.KernelNotLoaded) else k.sconv_res;
-    try m.device.submitKernel(q, d2_k, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null);
+    try m.device.submitKernelEx(q, d2_k, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe);
     if (lay.is_boundary != 0) n_blocks.* += 1;
 
     // Stage D3
@@ -770,7 +789,7 @@ fn submitVisitD2ToMoE(
         .eps = cfg.rms_norm_eps,
         .pad = 0,
     };
-    try m.device.submitKernel(q, k.attn_res, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mar_d3), null);
+    try m.device.submitKernelEx(q, k.attn_res, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mar_d3), null, q_pipe);
 
     if (ve.has_msgs) {
         const m3_va = ws.messages_s.va + 3 * @as(u64, B) * H * @sizeOf(f32);
@@ -785,7 +804,7 @@ fn submitVisitD2ToMoE(
             .rms_eps = cfg.rms_norm_eps,
             .pad = 0,
         };
-        try m.device.submitKernel(q, k.msg_gate_prep, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&prep_m), null);
+        try m.device.submitKernelEx(q, k.msg_gate_prep, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&prep_m), null, q_pipe);
 
         const mwd_seg = [_]abi.Hix2BatchedDenseSeg{
             .{
@@ -816,7 +835,7 @@ fn submitVisitD2ToMoE(
             .is_sliding = 0,
             .rms_eps = cfg.rms_norm_eps,
         };
-        try m.device.submitKernel(q, k.msg_gate_mix_norm, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix_m), null);
+        try m.device.submitKernelEx(q, k.msg_gate_mix_norm, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix_m), null, q_pipe);
     }
 
     // Stage D4 + E: Router + Zero-Sync Grouped HI2 MoE
@@ -834,7 +853,7 @@ fn submitVisitD2ToMoE(
         .route_scale = cfg.route_scale,
         .pad = 0,
     };
-    try m.device.submitKernel(q, k.moe_router_topk8_prefill, .{ B, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rtr), null);
+    try m.device.submitKernelEx(q, k.moe_router_topk8_prefill, .{ B, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rtr), null, q_pipe);
 
     const pairs: u32 = B * top_k;
     const grp_a = abi.Hix2BatchedMoeGroupArgs{
@@ -848,7 +867,7 @@ fn submitVisitD2ToMoE(
         .expert_mod = emod,
         .pad = 0,
     };
-    try m.device.submitKernel(q, k.moe_group, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&grp_a), null);
+    try m.device.submitKernelEx(q, k.moe_group, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&grp_a), null, q_pipe);
 
     const fw1 = abi.Hix2BatchedMoeFwhtArgs{
         .x_va = ws.ln2_s.va,
@@ -866,7 +885,7 @@ fn submitVisitD2ToMoE(
         .col_off = 0,
         .act_off = 0,
     };
-    try m.device.submitKernel(q, k.moe_fwht_scale, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw1), null);
+    try m.device.submitKernelEx(q, k.moe_fwht_scale, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw1), null, q_par);
 
     const hm1 = abi.Hix2BatchedHi2MoeArgs{
         .x_rot_va = ws.x_rot_s.va,
@@ -881,11 +900,11 @@ fn submitVisitD2ToMoE(
         .pad0 = 0,
         .pad1 = 0,
     };
-    try m.device.submitKernel(q, k.hi2_moe, .{ ws.max_tiles_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1), null);
+    try m.device.submitKernelEx(q, k.hi2_moe, .{ ws.max_tiles_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1), null, q_pipe);
     if (lay.experts_w3_va != 0) {
         var hm1_w3 = hm1;
         hm1_w3.experts_desc_va = lay.experts_w3_va;
-        try m.device.submitKernel(q, k.hi2_moe, .{ ws.max_tiles_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1_w3), null);
+        try m.device.submitKernelEx(q, k.hi2_moe, .{ ws.max_tiles_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1_w3), null, q_par);
     }
 
     const fw2 = abi.Hix2BatchedMoeFwhtArgs{
@@ -904,7 +923,7 @@ fn submitVisitD2ToMoE(
         .col_off = m.tp_col_off,
         .act_off = m.tp_act_off,
     };
-    try m.device.submitKernel(q, k.moe_fwht_scale, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null);
+    try m.device.submitKernelEx(q, k.moe_fwht_scale, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null, q_pipe);
 
     const hm2 = abi.Hix2BatchedHi2MoeArgs{
         .x_rot_va = ws.x_rot_s.va,
@@ -919,7 +938,7 @@ fn submitVisitD2ToMoE(
         .pad0 = 0,
         .pad1 = 0,
     };
-    try m.device.submitKernel(q, k.hi2_moe, .{ ws.max_tiles_w2, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm2), null);
+    try m.device.submitKernelEx(q, k.hi2_moe, .{ ws.max_tiles_w2, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm2), null, q_pipe);
 }
 
 pub fn runBatchedDecodeStepWithSampling(
@@ -965,7 +984,7 @@ pub fn runBatchedDecodeStepWithSampling(
         .rms_eps = cfg.rms_norm_eps,
         .pad = 0,
     };
-    try m.device.submitKernel(q, k.embed_norm, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&emb_args), null);
+    try m.device.submitKernelEx(q, k.embed_norm, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&emb_args), null, q_pipe);
 
     var n_blocks: u32 = 0;
     var n_pre: u32 = 0;
@@ -991,7 +1010,7 @@ pub fn runBatchedDecodeStepWithSampling(
             .top_k = top_k,
             .pad = 0,
         };
-        try m.device.submitKernel(q, k.moe_accum_sconv_res, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&macc), null);
+        try m.device.submitKernelEx(q, k.moe_accum_sconv_res, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&macc), null, q_pipe);
     }
 
     // Final AttnRes -> Final RMSNorm -> LM head -> Softcap + Argmax/Sample
@@ -1011,7 +1030,7 @@ pub fn runBatchedDecodeStepWithSampling(
         .eps = cfg.rms_norm_eps,
         .pad = 0,
     };
-    try m.device.submitKernel(q, k.attn_res, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&far), null);
+    try m.device.submitKernelEx(q, k.attn_res, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&far), null, q_pipe);
 
     const fn_args = abi.Hix2PrefillFinalNormArgs{
         .in_f32_va = ws.ar_qkv_s.va,
@@ -1023,7 +1042,7 @@ pub fn runBatchedDecodeStepWithSampling(
         .rms_eps = cfg.rms_norm_eps,
         .pad = 0,
     };
-    try m.device.submitKernel(q, k.final_norm_tap, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fn_args), null);
+    try m.device.submitKernelEx(q, k.final_norm_tap, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fn_args), null, q_pipe);
 
     const v_size: u32 = m.vocab_local;
     const lm_seg = [_]abi.Hix2BatchedDenseSeg{
@@ -1049,12 +1068,13 @@ pub fn runBatchedDecodeStepWithSampling(
             .softcap = SOFTCAP,
             .pad = 0,
         };
-        try m.device.submitKernel(q, k.softcap_argmax, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), sig);
+        try m.device.submitKernelEx(q, k.softcap_argmax, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), sig, q_sync);
     } else {
         const sps = sampling_per_slot.?;
         const sm_k = k.sample_logits orelse return error.KernelNotLoaded;
         for (sps, 0..) |sp, bi| {
             const end_sig: ?*hal.Signal = if (bi + 1 == B_usize) sig else null;
+            const s_opts = hal.DispatchOpts{ .barrier = (bi == 0), .flush_doorbell = (bi + 1 == B_usize) };
             const l_va = ws.logits_s.va + @as(u64, bi) * v_size * @sizeOf(f32);
             const o_va = ws.out_tok_s.va + @as(u64, bi) * @sizeOf(u32);
             if (sp.temperature > 0.0) {
@@ -1068,7 +1088,7 @@ pub fn runBatchedDecodeStepWithSampling(
                     .top_p = sp.top_p,
                     .rand_u01 = prefill.randU01FromSeed(sp.seed, seq_pos[bi]),
                 };
-                try m.device.submitKernel(q, sm_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&s_args), end_sig);
+                try m.device.submitKernelEx(q, sm_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&s_args), end_sig, s_opts);
             } else {
                 const sc_args = abi.Hix2BatchedSoftcapArgmaxArgs{
                     .logits_va = l_va,
@@ -1078,7 +1098,7 @@ pub fn runBatchedDecodeStepWithSampling(
                     .softcap = SOFTCAP,
                     .pad = 0,
                 };
-                try m.device.submitKernel(q, k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), end_sig);
+                try m.device.submitKernelEx(q, k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), end_sig, s_opts);
             }
         }
     }
@@ -1178,7 +1198,7 @@ pub fn runBatchedDecodeStepTp(
             .rms_eps = cfg.rms_norm_eps,
             .pad = 0,
         };
-        try m.device.submitKernel(queues[r], k.embed_norm, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&emb_args), null);
+        try m.device.submitKernelEx(queues[r], k.embed_norm, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&emb_args), null, q_pipe);
     }
 
     for (PagerMod.VISIT_TABLE, 0..) |ve, v| {
@@ -1218,7 +1238,7 @@ pub fn runBatchedDecodeStepTp(
                 .top_k = top_k,
                 .pad = 0,
             };
-            try m.device.submitKernel(queues[r], mws_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mw), null);
+            try m.device.submitKernelEx(queues[r], mws_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mw), null, q_pipe);
         }
         if (w > 1) {
             try tp_group.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
@@ -1245,7 +1265,7 @@ pub fn runBatchedDecodeStepTp(
                 .block_stride_elems = bs_stride,
                 .pad = 0,
             };
-            try m.device.submitKernel(queues[r], sr_k, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null);
+            try m.device.submitKernelEx(queues[r], sr_k, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe);
         }
     }
 
@@ -1282,7 +1302,7 @@ pub fn runBatchedDecodeStepTp(
             .eps = cfg.rms_norm_eps,
             .pad = 0,
         };
-        try m.device.submitKernel(queues[r], k.attn_res, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&far), null);
+        try m.device.submitKernelEx(queues[r], k.attn_res, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&far), null, q_pipe);
 
         const fn_args = abi.Hix2PrefillFinalNormArgs{
             .in_f32_va = ws.ar_qkv_s.va,
@@ -1294,7 +1314,7 @@ pub fn runBatchedDecodeStepTp(
             .rms_eps = cfg.rms_norm_eps,
             .pad = 0,
         };
-        try m.device.submitKernel(queues[r], k.final_norm_tap, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fn_args), null);
+        try m.device.submitKernelEx(queues[r], k.final_norm_tap, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fn_args), null, q_pipe);
 
         const lm_seg = [_]abi.Hix2BatchedDenseSeg{
             .{ .x_va = ws.hq_s.va, .w_va = m.lm_head_w_va, .w_scale_va = 0, .out_va = ws.logits_s.va, .n_rows = v_loc, .ldx = H, .ldo = v_loc, .out_f32 = 1 },
@@ -1311,7 +1331,7 @@ pub fn runBatchedDecodeStepTp(
                     .vocab_size = v_loc,
                     .softcap = SOFTCAP,
                 };
-                try m.device.submitKernel(queues[r], sav_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sav), if (w == 1 and bi + 1 == B_usize) &sigs[r] else null);
+                try m.device.submitKernelEx(queues[r], sav_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sav), if (w == 1 and bi + 1 == B_usize) &sigs[r] else null, .{ .barrier = (bi == 0), .flush_doorbell = (bi + 1 == B_usize) });
             }
         }
     }
