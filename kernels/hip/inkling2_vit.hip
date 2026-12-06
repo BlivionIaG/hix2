@@ -1,5 +1,6 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_wmma.h"
 
 static constexpr int kHeadDim = 64;
 static constexpr int kPatchPixels = 20;
@@ -99,7 +100,11 @@ static constexpr int KPAD = 0, LD = BK + KPAD;
 static constexpr int A_LDS = BM * LD, B_LDS = BN * LD, STAGE = A_LDS + B_LDS;
 static constexpr int A_PER_T = (BM * BK) / (T * CH);
 static constexpr int B_PER_T = (BN * BK) / (T * CH);
+#if defined(HIX2_RDNA3)
+static constexpr int SRP = 2;
+#else
 static constexpr int SRP = 4;
+#endif
 static constexpr int RAST = 4;
 using Chunk = u32x4;
 using Frag = uint32_t __attribute__((ext_vector_type(ND)));
@@ -147,7 +152,22 @@ void hix2_vit_gemm(Hix2VitGemmArgs args) {
     const int nk = K / BK;
 
     const int w0 = __builtin_amdgcn_readfirstlane(tid) & ~31;
+#if defined(HIX2_RDNA3)
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int wm = wave >> 2;
+    const int wn = wave & 3;
+    constexpr int WM = 2;
+    constexpr int WN = 2;
+    const bool wave_live = (m0 + wm * 32 < M) && (n0 + wn * 32 < N);
+    (void)w0;
+    (void)swa;
+    (void)swb;
+    (void)frag_off;
+#else
     const bool wave_live = (m0 + w0 / TX < M) && (n0 < N);
+#endif
 
     uint32_t aoff[A_PER_T], boff[B_PER_T];
 #pragma unroll
@@ -200,10 +220,52 @@ void hix2_vit_gemm(Hix2VitGemmArgs args) {
         for (int v = 0; v < B_PER_T; ++v) {
             const int c = tid + v * T;
             const Chunk q = rb[v];
+#if defined(HIX2_RDNA3)
+            *reinterpret_cast<Chunk*>(bs + store_off(c / CPR, c % CPR)) = q;
+#else
             *reinterpret_cast<Chunk*>(bs + store_off(c / CPR, c % CPR)) = Chunk{q.y, q.x, q.w, q.z};
+#endif
         }
     };
 
+#if defined(HIX2_RDNA3)
+    hix2_f32x8 acc[WM][WN];
+#pragma unroll
+    for (int mi = 0; mi < WM; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < WN; ++ni) acc[mi][ni] = hix2_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+
+    auto compute = [&](int buf) {
+        const char* as = lds + buf * STAGE * 2;
+        const char* bs = as + A_LDS * 2;
+        const int m_base = wm * 32 + l16;
+        const int n_base = wn * 32 + l16;
+#pragma unroll 1
+        for (int kk = 0; kk < BK; kk += 16) {
+            const int kcc = kk >> 3;
+            hix2_f16x16 af[WM], bf[WN];
+#pragma unroll
+            for (int mi = 0; mi < WM; ++mi) {
+                const int r = m_base + mi * 16;
+                af[mi] = hix2_wmma_pack_f16x16(
+                    *reinterpret_cast<const v4u32*>(as + store_off(r, kcc)),
+                    *reinterpret_cast<const v4u32*>(as + store_off(r, kcc + 1)));
+            }
+#pragma unroll
+            for (int ni = 0; ni < WN; ++ni) {
+                const int r = n_base + ni * 16;
+                bf[ni] = hix2_wmma_pack_f16x16(
+                    *reinterpret_cast<const v4u32*>(bs + store_off(r, kcc)),
+                    *reinterpret_cast<const v4u32*>(bs + store_off(r, kcc + 1)));
+            }
+#pragma unroll
+            for (int mi = 0; mi < WM; ++mi)
+#pragma unroll
+                for (int ni = 0; ni < WN; ++ni)
+                    acc[mi][ni] = hix2_wmma_f32_f16(af[mi], bf[ni], acc[mi][ni]);
+        }
+    };
+#else
     float acc[TM][TN];
 #pragma unroll
     for (int i = 0; i < TM; ++i)
@@ -231,6 +293,7 @@ void hix2_vit_gemm(Hix2VitGemmArgs args) {
                         acc[i][j] = hix2_dot2_u32(af[i][t], bf[j][t ^ 1], acc[i][j]);
         }
     };
+#endif
     auto run = [&](int buf) {
         if (!wave_live) return;
         compute(buf);
@@ -257,6 +320,48 @@ void hix2_vit_gemm(Hix2VitGemmArgs args) {
     const uint32_t epi = args.epilogue;
     const bool has_bias = (epi == HIX2_VIT_EPI_F16_BIAS || epi == HIX2_VIT_EPI_F16_BIAS_GELU || epi == HIX2_VIT_EPI_RESIDUAL) && args.bias_va != 0;
     const bool has_gamma = (epi == HIX2_VIT_EPI_RESIDUAL) && args.gamma_va != 0;
+#if defined(HIX2_RDNA3)
+    const int c_col_base = n0 + wn * 32 + hix2_wmma_col(lane);
+    const int c_row_base = m0 + wm * 32;
+    float bj[WN], gj[WN];
+#pragma unroll
+    for (int ni = 0; ni < WN; ++ni) {
+        const int col = c_col_base + ni * 16;
+        bj[ni] = (has_bias && col < N) ? bias[col] : 0.0f;
+        gj[ni] = (has_gamma && col < N) ? gamma[col] : 0.0f;
+    }
+
+#pragma unroll
+    for (int ni = 0; ni < WN; ++ni) {
+        const int col = c_col_base + ni * 16;
+        if (col < N) {
+#pragma unroll
+            for (int mi = 0; mi < WM; ++mi) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int row = c_row_base + mi * 16 + hix2_wmma_row(lane, i);
+                    if (row < M) {
+                        const float v = acc[mi][ni][i];
+                        const size_t at = static_cast<size_t>(row) * ldc + col;
+                        if (epi == HIX2_VIT_EPI_F16) {
+                            Cout16[at] = static_cast<_Float16>(v);
+                        } else if (epi == HIX2_VIT_EPI_F16_BIAS) {
+                            Cout16[at] = static_cast<_Float16>(v + bj[ni]);
+                        } else if (epi == HIX2_VIT_EPI_F16_BIAS_GELU) {
+                            Cout16[at] = static_cast<_Float16>(gelu_erf(v + bj[ni]));
+                        } else if (epi == HIX2_VIT_EPI_F16_GELU) {
+                            Cout16[at] = static_cast<_Float16>(gelu_erf(v));
+                        } else if (epi == HIX2_VIT_EPI_F32) {
+                            Cout32[at] = v;
+                        } else {
+                            res[at] += gj[ni] * (v + bj[ni]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+#else
     float bj[TN], gj[TN];
 #pragma unroll
     for (int j = 0; j < TN; ++j) {
@@ -292,6 +397,7 @@ void hix2_vit_gemm(Hix2VitGemmArgs args) {
             }
         }
     }
+#endif
 }
 
 template <int NV>

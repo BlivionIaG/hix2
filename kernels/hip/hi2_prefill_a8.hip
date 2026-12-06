@@ -1,5 +1,6 @@
 #include "hix2_abi.h"
 #include "hix2_fwht.h"
+#include "hix2_wmma.h"
 
 static constexpr int kWave = 32;
 static constexpr int kPrefillA8BM = 32;
@@ -417,11 +418,172 @@ void hix2_moe_prefill_a8_v8(Hix2MoePrefillA8Args args) {
 
     const int nrg = __builtin_amdgcn_readfirstlane((ci.count + 7) >> 3);
     const int nrows = (kPrefillA8BM < (nrg * 8)) ? kPrefillA8BM : (nrg * 8);
-    const int n = local_tile * kPrefillA8BN + tid * 4;
-    const bool active = n < b_count;
     const int b_pad = (b_count + 3) & ~3;
     const int k = static_cast<int>(desc->k_pad);
     const int nchunks = k / kPrefillA8BK;
+    const int8_t* x_i8 = reinterpret_cast<const int8_t*>(args.x_i8_va);
+
+#if defined(HIX2_RDNA3)
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int wave_n0 = local_tile * kPrefillA8BN + wave * 128;
+    const bool wave_active = (wave_n0 < b_count);
+    int row_j[4];
+    bool valid_j[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        row_j[j] = wave_n0 + j * 32 + lane;
+        valid_j[j] = (row_j[j] < b_count);
+    }
+    const uint32_t* bp = w_base_va;
+
+    hix2_i32x8 acc[2][8];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < 8; ++ni) acc[mi][ni] = hix2_i32x8{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+    for (int ck = 0; ck < nchunks; ++ck) {
+        const int64_t k0 = static_cast<int64_t>(ck) * kPrefillA8BK;
+        #pragma unroll
+        for (int i = 0; i < kNS; ++i) {
+            const int idx = tid + i * kPrefillA8NT;
+            const int r = idx / kCPR;
+            const int ch = idx - r * kCPR;
+            const int xrow = sh_xrow[r];
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (xrow >= 0 && r < nrows) {
+                v = *reinterpret_cast<const uint4*>(x_i8 + static_cast<int64_t>(xrow) * k + k0 + ch * 16);
+            }
+            *reinterpret_cast<uint4*>(lds_a + r * kPrefillA8BK + ch * 16) = v;
+        }
+        __syncthreads();
+
+        if (wave_active) {
+            uint32_t w1_save[4] = {0u, 0u, 0u, 0u};
+            uint32_t w2_save[4] = {0u, 0u, 0u, 0u};
+            #pragma unroll 1
+            for (int step = 0; step < 8; ++step) {
+                const int8_t* a_step = lds_a + step * 16;
+                const uint4 av0 = *reinterpret_cast<const uint4*>(a_step + l16 * kPrefillA8BK);
+                const hix2_i32x4 a0 = {
+                    static_cast<int>(av0.x), static_cast<int>(av0.y),
+                    static_cast<int>(av0.z), static_cast<int>(av0.w)};
+                hix2_i32x4 a1 = {0, 0, 0, 0};
+                if (nrg > 2) {
+                    const uint4 av1 = *reinterpret_cast<const uint4*>(a_step + (16 + l16) * kPrefillA8BK);
+                    a1 = hix2_i32x4{
+                        static_cast<int>(av1.x), static_cast<int>(av1.y),
+                        static_cast<int>(av1.z), static_cast<int>(av1.w)};
+                }
+
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint32_t q[4];
+                    const int r = row_j[j];
+                    const bool ok = valid_j[j];
+                    if (mode == 0) {
+                        if ((step & 1) == 0) {
+                            const uint32_t w0 = ok ? bp[r] : 0u;
+                            w1_save[j] = ok ? bp[r + b_pad] : 0u;
+                            w2_save[j] = ok ? bp[r + 2 * b_pad] : 0u;
+                            q[0] = unpack_i3_v4_quad(w0, w2_save[j], cb0, cb1, lds_lut.i3_m8);
+                            q[1] = unpack_i3_v4_quad(w0 >> 8, w2_save[j] >> 4, cb0, cb1, lds_lut.i3_m8);
+                            q[2] = unpack_i3_v4_quad(w0 >> 16, w2_save[j] >> 8, cb0, cb1, lds_lut.i3_m8);
+                            q[3] = unpack_i3_v4_quad(w0 >> 24, w2_save[j] >> 12, cb0, cb1, lds_lut.i3_m8);
+                        } else {
+                            q[0] = unpack_i3_v4_quad(w1_save[j], w2_save[j] >> 16, cb0, cb1, lds_lut.i3_m8);
+                            q[1] = unpack_i3_v4_quad(w1_save[j] >> 8, w2_save[j] >> 20, cb0, cb1, lds_lut.i3_m8);
+                            q[2] = unpack_i3_v4_quad(w1_save[j] >> 16, w2_save[j] >> 24, cb0, cb1, lds_lut.i3_m8);
+                            q[3] = unpack_i3_v4_quad(w1_save[j] >> 24, w2_save[j] >> 28, cb0, cb1, lds_lut.i3_m8);
+                        }
+                    } else if (mode == 1) {
+                        const uint32_t w0 = ok ? bp[r] : 0u;
+                        const uint32_t w1 = ok ? bp[r + b_pad] : 0u;
+                        q[0] = static_cast<uint32_t>(lds_lut.i4_pair[w0 & 0xFFu]) | (static_cast<uint32_t>(lds_lut.i4_pair[(w0 >> 8) & 0xFFu]) << 16);
+                        q[1] = static_cast<uint32_t>(lds_lut.i4_pair[(w0 >> 16) & 0xFFu]) | (static_cast<uint32_t>(lds_lut.i4_pair[w0 >> 24]) << 16);
+                        q[2] = static_cast<uint32_t>(lds_lut.i4_pair[w1 & 0xFFu]) | (static_cast<uint32_t>(lds_lut.i4_pair[(w1 >> 8) & 0xFFu]) << 16);
+                        q[3] = static_cast<uint32_t>(lds_lut.i4_pair[(w1 >> 16) & 0xFFu]) | (static_cast<uint32_t>(lds_lut.i4_pair[w1 >> 24]) << 16);
+                    } else {
+                        const uint32_t w0 = ok ? bp[r] : 0u;
+                        q[0] = lds_lut.i2_quad[w0 & 0xFFu];
+                        q[1] = lds_lut.i2_quad[(w0 >> 8) & 0xFFu];
+                        q[2] = lds_lut.i2_quad[(w0 >> 16) & 0xFFu];
+                        q[3] = lds_lut.i2_quad[w0 >> 24];
+                    }
+
+                    hix2_i32x4 b_lo, b_hi;
+                    hix2_wmma_split32_i8(q, static_cast<uint32_t>(lane), b_lo, b_hi);
+                    acc[0][2 * j] = hix2_wmma_i32_s8(a0, b_lo, acc[0][2 * j]);
+                    acc[0][2 * j + 1] = hix2_wmma_i32_s8(a0, b_hi, acc[0][2 * j + 1]);
+                    if (nrg > 2) {
+                        acc[1][2 * j] = hix2_wmma_i32_s8(a1, b_lo, acc[1][2 * j]);
+                        acc[1][2 * j + 1] = hix2_wmma_i32_s8(a1, b_hi, acc[1][2 * j + 1]);
+                    }
+                }
+
+                if (mode == 0) {
+                    if ((step & 1) == 0) bp += 3 * b_pad;
+                } else if (mode == 1) {
+                    bp += 2 * b_pad;
+                } else {
+                    bp += b_pad;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!wave_active) return;
+    const float* rsc_i8 = reinterpret_cast<const float*>(desc->row_scale_i8_va);
+    const uint16_t* row_id = reinterpret_cast<const uint16_t*>(desc->row_id_va);
+    uint16_t* out = reinterpret_cast<uint16_t*>(args.out_f16_va);
+    const int64_t out_stride = static_cast<int64_t>(args.out_stride);
+
+    float sc[8];
+    int64_t dst_col[8];
+    bool valid_n[8];
+    const int col16 = hix2_wmma_col(lane);
+    #pragma unroll
+    for (int ni = 0; ni < 8; ++ni) {
+        const int r = wave_n0 + ni * 16 + col16;
+        valid_n[ni] = (r < b_count);
+        if (valid_n[ni]) {
+            const int grow = b_start + r;
+            sc[ni] = rsc_i8[grow];
+            dst_col[ni] = static_cast<int64_t>(row_id[grow]);
+        } else {
+            sc[ni] = 0.0f;
+            dst_col[ni] = 0;
+        }
+    }
+
+    const int n_m_tiles = (nrg > 2) ? 2 : 1;
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        if (mi < n_m_tiles) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int m = mi * 16 + hix2_wmma_row(lane, i);
+                const int32_t pid = sh_id[m];
+                if (pid >= 0) {
+                    const float xm = sh_xsc[m];
+                    const int64_t row_off = static_cast<int64_t>(pid) * out_stride;
+                    #pragma unroll
+                    for (int ni = 0; ni < 8; ++ni) {
+                        if (valid_n[ni]) {
+                            out[row_off + dst_col[ni]] = f2h_bits(static_cast<float>(acc[mi][ni][i]) * (sc[ni] * xm));
+                        }
+                    }
+                }
+            }
+        }
+    }
+#else
+    const int n = local_tile * kPrefillA8BN + tid * 4;
+    const bool active = n < b_count;
     const uint32_t* bp = w_base_va + n;
 
     int32_t acc[kPrefillA8BM][4];
@@ -431,7 +593,6 @@ void hix2_moe_prefill_a8_v8(Hix2MoePrefillA8Args args) {
         for (int j = 0; j < 4; ++j) acc[m][j] = 0;
     }
 
-    const int8_t* x_i8 = reinterpret_cast<const int8_t*>(args.x_i8_va);
     for (int ck = 0; ck < nchunks; ++ck) {
         const int64_t k0 = static_cast<int64_t>(ck) * kPrefillA8BK;
         #pragma unroll
@@ -578,4 +739,5 @@ void hix2_moe_prefill_a8_v8(Hix2MoePrefillA8Args args) {
             }
         }
     }
+#endif
 }
