@@ -677,33 +677,42 @@ fn writeRepackedRecordToBlob(blob: []u8, cursor: *u64, rep: *const hi2.RepackedS
     };
 }
 
-pub fn buildSingleExpertHi2Blob(allocator: std.mem.Allocator, rep: *const hi2.RepackedSlice) ![]align(64) u8 {
-    const hdr_total: u64 = std.mem.alignForward(u64, @sizeOf(Hi2BlobHeader) + @sizeOf(Hi2BlobExpertRecord), 128);
-    const lens = [_]usize{
-        std.mem.sliceAsBytes(rep.w_i3).len,
-        std.mem.sliceAsBytes(rep.w_i4).len,
-        std.mem.sliceAsBytes(rep.w_i2).len,
-        std.mem.sliceAsBytes(rep.row_scale_sorted).len,
-        std.mem.sliceAsBytes(rep.row_id).len,
-        if (rep.inv_col_scale) |ics| std.mem.sliceAsBytes(ics).len else 0,
-        std.mem.sliceAsBytes(&rep.cb2).len,
-        std.mem.sliceAsBytes(&rep.cb4).len,
-        std.mem.sliceAsBytes(rep.row_scale_i8).len,
-    };
+pub fn buildMultiExpertHi2Blob(allocator: std.mem.Allocator, reps: []const hi2.RepackedSlice) ![]align(64) u8 {
+    if (reps.len == 0) return error.InvalidArgs;
+    const hdr_total: u64 = std.mem.alignForward(u64, @sizeOf(Hi2BlobHeader) + reps.len * @sizeOf(Hi2BlobExpertRecord), 128);
     var tot: u64 = hdr_total;
-    for (lens) |ln| {
-        if (ln > 0) tot += std.mem.alignForward(u64, @intCast(ln), 64);
+    for (reps) |*rep| {
+        const lens = [_]usize{
+            std.mem.sliceAsBytes(rep.w_i3).len,
+            std.mem.sliceAsBytes(rep.w_i4).len,
+            std.mem.sliceAsBytes(rep.w_i2).len,
+            std.mem.sliceAsBytes(rep.row_scale_sorted).len,
+            std.mem.sliceAsBytes(rep.row_id).len,
+            if (rep.inv_col_scale) |ics| std.mem.sliceAsBytes(ics).len else 0,
+            std.mem.sliceAsBytes(&rep.cb2).len,
+            std.mem.sliceAsBytes(&rep.cb4).len,
+            std.mem.sliceAsBytes(rep.row_scale_i8).len,
+        };
+        for (lens) |ln| {
+            if (ln > 0) tot += std.mem.alignForward(u64, @intCast(ln), 64);
+        }
     }
     tot = std.mem.alignForward(u64, tot, 128);
     const blob = try allocator.alignedAlloc(u8, .fromByteUnits(64), @intCast(tot));
     errdefer allocator.free(blob);
     @memset(blob, 0);
     const hdr: *Hi2BlobHeader = @ptrCast(blob.ptr);
-    hdr.* = .{ .num_experts = 1 };
-    const rec: *Hi2BlobExpertRecord = @ptrCast(@alignCast(blob.ptr + @sizeOf(Hi2BlobHeader)));
+    hdr.* = .{ .num_experts = @intCast(reps.len) };
+    const recs: [*]Hi2BlobExpertRecord = @ptrCast(@alignCast(blob.ptr + @sizeOf(Hi2BlobHeader)));
     var cursor: u64 = hdr_total;
-    rec.* = writeRepackedRecordToBlob(blob, &cursor, rep);
+    for (reps, 0..) |*rep, e| {
+        recs[e] = writeRepackedRecordToBlob(blob, &cursor, rep);
+    }
     return blob;
+}
+
+pub fn buildSingleExpertHi2Blob(allocator: std.mem.Allocator, rep: *const hi2.RepackedSlice) ![]align(64) u8 {
+    return buildMultiExpertHi2Blob(allocator, &.{rep.*});
 }
 
 pub fn buildStackedHi2Blob(

@@ -18,6 +18,7 @@ const PagerMod = @import("kv_conv_pager.zig");
 const ArenaMod = @import("../../mem/arena.zig");
 const RadixMod = @import("../../mem/radix_tree.zig");
 const KvOffloadMod = @import("../../mem/kv_offload.zig");
+const inkling2_expert_pager = @import("../../mem/inkling2_expert_pager.zig");
 const HazardsMod = @import("../../mem/hazards.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
 
@@ -74,6 +75,10 @@ pub const EngineConfig = struct {
     max_seq_len: usize = 4096,
     kv_offload_ram_mb: usize = 0,
     kv_offload_disk_path: ?[]const u8 = null,
+    moe_offload_vram_mb: usize = 0,
+    moe_offload_ram_mb: usize = 0,
+    moe_offload_disk_path: ?[]const u8 = null,
+    moe_lookahead: bool = true,
 };
 
 pub fn parseSpeculatorMode(s: []const u8) !SpeculatorMode {
@@ -128,7 +133,27 @@ pub fn validateEngineConfig(c: EngineConfig) !EngineConfig {
     if (c.vision_max_images) |vi| {
         if (vi == 0 or vi > 256) return error.InvalidArgs;
     }
-    return c;
+    var out = c;
+    if (out.moe_offload_vram_mb > 0) {
+        out.enable_megakernel = false;
+    }
+    return out;
+}
+
+fn makeMoeOffloadConfig(
+    ec: EngineConfig,
+    dev_idx: u32,
+    mem_kind: hal.MemKind,
+    disk_override: ?[]const u8,
+) ?inkling2_expert_pager.Inkling2OffloadConfig {
+    if (ec.moe_offload_vram_mb == 0) return null;
+    return .{
+        .dev_idx = dev_idx,
+        .vram_kind = mem_kind,
+        .vram_budget_mb = ec.moe_offload_vram_mb,
+        .ram_budget_mb = ec.moe_offload_ram_mb,
+        .disk_path = disk_override orelse ec.moe_offload_disk_path,
+    };
 }
 
 pub const KvOffloadRuntime = struct {
@@ -408,7 +433,18 @@ pub const ContinuousBatchEngine = struct {
         const sig = try device.allocSignal(0);
         errdefer device.freeSignal(0, sig);
 
-        var m = try decode.MegaModel.initMultiSeqEx(allocator, device, mem_kind, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, ec.moe_prefill_act == .fp16);
+        var m = try decode.MegaModel.initMultiSeqWithOffload(
+            allocator,
+            device,
+            mem_kind,
+            ec.kv_mode,
+            ec.max_active_seqs,
+            ec.blocks_per_visit,
+            ec.max_seq_len,
+            ec.moe_prefill_act == .fp16,
+            makeMoeOffloadConfig(ec, 0, mem_kind, null),
+            ec.moe_lookahead,
+        );
         errdefer m.deinit();
 
         var p_ws = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m);
@@ -529,7 +565,20 @@ pub const ContinuousBatchEngine = struct {
         const sig = try device.allocSignal(0);
         errdefer device.freeSignal(0, sig);
 
-        var m = try decode.MegaModel.initFromPackEx(allocator, device, mem_kind, pack_path, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, false, ec.moe_prefill_act == .fp16);
+        var m = try decode.MegaModel.initFromPackWithOffload(
+            allocator,
+            device,
+            mem_kind,
+            pack_path,
+            ec.kv_mode,
+            ec.max_active_seqs,
+            ec.blocks_per_visit,
+            ec.max_seq_len,
+            false,
+            ec.moe_prefill_act == .fp16,
+            makeMoeOffloadConfig(ec, 0, mem_kind, null),
+            ec.moe_lookahead,
+        );
         errdefer m.deinit();
 
         var p_ws = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m);
@@ -683,10 +732,16 @@ pub const ContinuousBatchEngine = struct {
         errdefer device.freeSignal(0, sig);
 
         const prefill_fp16 = (ec.moe_prefill_act == .fp16);
-        var m0 = if (pack_path) |pfp|
-            try decode.MegaModel.initFromPackShardedEx(allocator, device, 0, mem_kind, pfp, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, false, @intCast(w), 0, tp_grp.state_vas[0], prefill_fp16)
+        const moe_dp0: ?[]u8 = if (w > 1 and ec.moe_offload_disk_path != null)
+            try std.fmt.allocPrint(allocator, "{s}.moe.r0", .{ec.moe_offload_disk_path.?})
         else
-            try decode.MegaModel.initShardedEx(allocator, device, 0, mem_kind, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, @intCast(w), 0, tp_grp.state_vas[0], prefill_fp16);
+            null;
+        defer if (moe_dp0) |p| allocator.free(p);
+        const moe_cfg0 = makeMoeOffloadConfig(ec, 0, mem_kind, moe_dp0);
+        var m0 = if (pack_path) |pfp|
+            try decode.MegaModel.initFromPackShardedWithOffload(allocator, device, 0, mem_kind, pfp, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, false, @intCast(w), 0, tp_grp.state_vas[0], prefill_fp16, moe_cfg0, ec.moe_lookahead)
+        else
+            try decode.MegaModel.initShardedWithOffload(allocator, device, 0, mem_kind, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, @intCast(w), 0, tp_grp.state_vas[0], prefill_fp16, moe_cfg0, ec.moe_lookahead);
         errdefer m0.deinit();
         try m0.resetAllSeqsForKvMode(ec.kv_mode);
 
@@ -729,10 +784,16 @@ pub const ContinuousBatchEngine = struct {
             try device.submitBarrier(tp.queues[r], &.{}, &tp.sigs[r]);
             try device.waitSignal(tp.queues[r], &tp.sigs[r], 5_000_000_000);
 
-            tp.models[r] = if (pack_path) |pfp|
-                try decode.MegaModel.initFromPackShardedEx(allocator, device, @intCast(r), mem_kind, pfp, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, false, @intCast(w), @intCast(r), tp_grp.state_vas[r], prefill_fp16)
+            const moe_dp_r: ?[]u8 = if (ec.moe_offload_disk_path) |dp|
+                try std.fmt.allocPrint(allocator, "{s}.moe.r{d}", .{ dp, r })
             else
-                try decode.MegaModel.initShardedEx(allocator, device, @intCast(r), mem_kind, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, @intCast(w), @intCast(r), tp_grp.state_vas[r], prefill_fp16);
+                null;
+            defer if (moe_dp_r) |p| allocator.free(p);
+            const moe_cfg_r = makeMoeOffloadConfig(ec, @intCast(r), mem_kind, moe_dp_r);
+            tp.models[r] = if (pack_path) |pfp|
+                try decode.MegaModel.initFromPackShardedWithOffload(allocator, device, @intCast(r), mem_kind, pfp, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, false, @intCast(w), @intCast(r), tp_grp.state_vas[r], prefill_fp16, moe_cfg_r, ec.moe_lookahead)
+            else
+                try decode.MegaModel.initShardedWithOffload(allocator, device, @intCast(r), mem_kind, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, @intCast(w), @intCast(r), tp_grp.state_vas[r], prefill_fp16, moe_cfg_r, ec.moe_lookahead);
             m_init = r + 1;
             try tp.models[r].resetAllSeqsForKvMode(ec.kv_mode);
 
@@ -2933,4 +2994,9 @@ test "Speculator, DenseMode, VcnMode, and EngineConfig parsing/validation" {
     try std.testing.expectError(error.InvalidArgs, validateEngineConfig(.{ .max_active_seqs = 0 }));
     try std.testing.expectError(error.InvalidArgs, validateEngineConfig(.{ .max_active_seqs = 65 }));
     try std.testing.expectError(error.InvalidArgs, validateEngineConfig(.{ .max_snapshots = 200 }));
+
+    const off_valid = try validateEngineConfig(.{ .moe_offload_vram_mb = 256, .enable_megakernel = true });
+    try std.testing.expect(!off_valid.enable_megakernel);
+    try std.testing.expectEqual(@as(usize, 256), off_valid.moe_offload_vram_mb);
+    try std.testing.expect(off_valid.moe_lookahead);
 }
