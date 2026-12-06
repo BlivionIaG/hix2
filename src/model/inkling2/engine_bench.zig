@@ -240,6 +240,7 @@ pub fn runSchedulerBenchSuite(
     {
         var eng2 = try ContinuousBatchEngine.initWithConfig(allocator, device, q, mem_kind, .{
             .kv_mode = .int8_per32,
+            .dense_mode = .fp16,
             .max_active_seqs = 8,
             .max_snapshots = 2,
             .prefill_chunk = 128,
@@ -312,6 +313,7 @@ pub fn runSchedulerBenchSuite(
     {
         var eng3 = try ContinuousBatchEngine.initWithConfig(allocator, device, q, mem_kind, .{
             .kv_mode = .int8_per32,
+            .dense_mode = .fp16,
             .max_active_seqs = 4,
             .max_snapshots = 2,
             .prefill_chunk = 128,

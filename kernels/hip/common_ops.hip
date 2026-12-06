@@ -603,6 +603,7 @@ void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
         if (tid == 0u) *reinterpret_cast<uint32_t*>(args.out_tok_va) = argmax_i;
         return;
     }
+    __syncthreads();
 
     s_val[tid] = mv;
     __syncthreads();
@@ -613,6 +614,7 @@ void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
         __syncthreads();
     }
     const float g_min = s_val[0];
+    __syncthreads();
 
     float l_thr = g_min - 1.0f;
     if (args.top_k > 0u && args.top_k < n) {
@@ -635,6 +637,7 @@ void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
             } else {
                 hi = mid;
             }
+            __syncthreads();
         }
         l_thr = lo;
     }
@@ -655,6 +658,7 @@ void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
         __syncthreads();
     }
     const float tot_k = s_val[0];
+    __syncthreads();
 
     if (args.top_p > 0.0f && args.top_p < 1.0f && tot_k > 0.0f) {
         // Since exp((v - g_max) * inv_t) is monotone in v, binary-search logit cutoff >= l_thr
@@ -679,6 +683,7 @@ void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
             } else {
                 hi = mid;
             }
+            __syncthreads();
         }
         l_thr = lo;
     }
