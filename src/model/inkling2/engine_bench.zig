@@ -37,7 +37,7 @@ pub fn runSchedulerBenchSuite(
     for (0..total_len) |i| {
         const base: u32 = @intCast((i * 17 + 42) % (decode.VOCAB_SIZE - 16) + 8);
         prompt_a[i] = base;
-        prompt_b[i] = if (i < prefix_len) base else @intCast((i * 31 + 199) % (decode.VOCAB_SIZE - 16) + 8);
+        prompt_b[i] = if (i < prefix_len) base else @intCast((i * 37 + 211) % (decode.VOCAB_SIZE - 16) + 8);
     }
 
     // 1. Cold solo reference for prompt_b (zero prefix cache yet!)
@@ -532,7 +532,7 @@ pub fn runSchedulerBenchSuiteTp(
     for (0..total_len) |i| {
         const base: u32 = @intCast((i * 17 + 42) % (decode.VOCAB_SIZE - 16) + 8);
         prompt_a[i] = base;
-        prompt_b[i] = if (i < prefix_len) base else @intCast((i * 31 + 199) % (decode.VOCAB_SIZE - 16) + 8);
+        prompt_b[i] = if (i < prefix_len) base else @intCast((i * 37 + 211) % (decode.VOCAB_SIZE - 16) + 8);
     }
 
     // 1. Cold solo reference for prompt_b
