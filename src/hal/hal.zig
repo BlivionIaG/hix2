@@ -1,4 +1,10 @@
 const std = @import("std");
+pub const aql_graph = @import("aql_graph.zig");
+pub const AqlGraph = aql_graph.AqlGraph;
+pub const PatchKind = aql_graph.PatchKind;
+pub const PatchSlot = aql_graph.PatchSlot;
+pub const FallbackOp = aql_graph.FallbackOp;
+pub const RawAqlPacket = aql_graph.RawAqlPacket;
 
 pub const BackendKind = enum {
     kfd_aql,
@@ -148,6 +154,9 @@ pub const DeviceHAL = struct {
         allocSignal: *const fn (ctx: *anyopaque, dev: u32) Error!Signal,
         freeSignal: *const fn (ctx: *anyopaque, dev: u32, sig: Signal) void,
         simdCount: *const fn (ctx: *anyopaque, dev: u32) u32,
+        beginGraphCapture: *const fn (ctx: *anyopaque, q: QueueHandle, graph: *AqlGraph) Error!void,
+        endGraphCapture: *const fn (ctx: *anyopaque, q: QueueHandle) Error!void,
+        replayGraph: *const fn (ctx: *anyopaque, q: QueueHandle, graph: *const AqlGraph, signal: ?*Signal) Error!void,
     };
 
     pub fn initDevices(self: DeviceHAL, gpu_indices: []const u32) Error!TopologyInfo {
@@ -255,6 +264,15 @@ pub const DeviceHAL = struct {
     }
     pub fn simdCount(self: DeviceHAL, dev: u32) u32 {
         return self.vtable.simdCount(self.ctx, dev);
+    }
+    pub fn beginGraphCapture(self: DeviceHAL, q: QueueHandle, graph: *AqlGraph) Error!void {
+        return self.vtable.beginGraphCapture(self.ctx, q, graph);
+    }
+    pub fn endGraphCapture(self: DeviceHAL, q: QueueHandle) Error!void {
+        return self.vtable.endGraphCapture(self.ctx, q);
+    }
+    pub fn replayGraph(self: DeviceHAL, q: QueueHandle, graph: *const AqlGraph, signal: ?*Signal) Error!void {
+        return self.vtable.replayGraph(self.ctx, q, graph, signal);
     }
 };
 

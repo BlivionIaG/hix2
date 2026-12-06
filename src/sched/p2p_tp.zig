@@ -284,6 +284,35 @@ pub const TpGroup = struct {
         try self.submitAllReduceTyped(in_vas, out_vas, n_elems, 4, ext_queues, null, false);
     }
 
+    pub fn argmaxF32Async(
+        self: *TpGroup,
+        in_val_vas: []const u64,
+        in_idx_vas: []const u64,
+        out_idx_vas: []const u64,
+        vocab_offsets: []const u32,
+        n_rows: usize,
+        ext_queues: ?[]const hal.QueueHandle,
+        ext_sigs: ?[]hal.Signal,
+    ) !void {
+        if (self.world <= 1) return;
+        const nblocks = pickArgmaxBlocks(n_rows);
+        for (0..self.world) |r| {
+            const q = if (ext_queues) |qs| qs[r] else self.queues[r];
+            const sig: ?*hal.Signal = if (ext_sigs) |ss| &ss[r] else null;
+            const args = abi.Hix2P2pArgmaxArgs{
+                .p2p_state_va = self.state_vas[r],
+                .in_val_va = in_val_vas[r],
+                .in_idx_va = in_idx_vas[r],
+                .out_idx_va = out_idx_vas[r],
+                .n_rows = @intCast(n_rows),
+                .n_blocks = nblocks,
+                .vocab_offset = vocab_offsets[r],
+                .pad = 0,
+            };
+            try self.device.submitKernel(q, self.argmax_f32[r], .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig);
+        }
+    }
+
     pub fn argmaxF32(
         self: *TpGroup,
         in_val_vas: []const u64,

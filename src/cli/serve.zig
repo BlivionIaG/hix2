@@ -224,6 +224,7 @@ pub const Qwen4ServeOpts = struct {
     moe_offload_ram_mb: usize = 0,
     moe_offload_disk_path: ?[]const u8 = null,
     moe_lookahead: bool = true,
+    enable_graphs: bool = true,
     max_conns: usize,
     max_header_kb: usize,
     max_body_mb: usize,
@@ -288,6 +289,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .moe_offload_ram_mb = opts.moe_offload_ram_mb,
         .moe_offload_disk_path = opts.moe_offload_disk_path,
         .moe_lookahead = opts.moe_lookahead,
+        .enable_graphs = opts.enable_graphs,
     });
     defer q4_eng.deinit();
 
@@ -342,6 +344,7 @@ pub const Inkling2ServeOpts = struct {
     spec_steps: u32,
     vcn_mode: continuous_batch.VcnMode,
     enable_megakernel: bool,
+    enable_graphs: bool = true,
     max_active_seqs: usize,
     max_snapshots: usize,
     prefill_chunk_opt: ?usize,
@@ -443,6 +446,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .spec_k_r = opts.spec_steps,
         .vcn_mode = opts.vcn_mode,
         .enable_megakernel = opts.enable_megakernel,
+        .enable_graphs = opts.enable_graphs,
         .max_active_seqs = opts.max_active_seqs,
         .max_snapshots = opts.max_snapshots,
         .prefill_chunk = serve_chunk,

@@ -457,6 +457,7 @@ const QueueCtx = struct {
     last_flushed_idx: u64 = 0,
     seen_host_gen: u64 = 0,
     kernarg_pos: usize = 0,
+    capture_graph: ?*hal.AqlGraph = null,
 };
 
 const LoadedModule = struct {
@@ -509,6 +510,9 @@ pub const KfdAql = struct {
         .allocSignal = allocSignal,
         .freeSignal = freeSignal,
         .simdCount = simdCount,
+        .beginGraphCapture = beginGraphCapture,
+        .endGraphCapture = endGraphCapture,
+        .replayGraph = replayGraph,
     };
 
     fn simdCount(ctx: *anyopaque, dev: u32) u32 {
@@ -1243,20 +1247,26 @@ pub const KfdAql = struct {
     }
 
     fn waitRingSpace(q: *const QueueCtx) hal.Error!void {
+        return waitRingSpaceN(q, 1);
+    }
+
+    fn waitRingSpaceN(q: *const QueueCtx, needed_pkts: usize) hal.Error!void {
+        const need: u64 = @intCast(needed_pkts);
+        if (need >= QUEUE_PACKETS - 2) return error.OutOfMemory;
         const rptr_ptr: *const volatile u64 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0x80));
-        if (q.write_idx -% rptr_ptr.* < QUEUE_PACKETS - 2) return;
+        if ((q.write_idx -% rptr_ptr.*) + need < QUEUE_PACKETS - 2) return;
 
         var ts0: linux.timespec = undefined;
         _ = linux.clock_gettime(.MONOTONIC, &ts0);
         const t0_ns: i128 = @as(i128, ts0.sec) * 1_000_000_000 + ts0.nsec;
         var last_poke_ns: i128 = t0_ns;
-        while (q.write_idx -% rptr_ptr.* >= QUEUE_PACKETS - 2) {
+        while ((q.write_idx -% rptr_ptr.*) + need >= QUEUE_PACKETS - 2) {
             var ts1: linux.timespec = undefined;
             _ = linux.clock_gettime(.MONOTONIC, &ts1);
             const t1_ns: i128 = @as(i128, ts1.sec) * 1_000_000_000 + ts1.nsec;
             if (t1_ns - t0_ns >= 60_000_000_000) {
-                std.debug.print("KFD ring-full timeout: wptr={d} rptr={d} cap={d}\n", .{
-                    q.write_idx, rptr_ptr.*, QUEUE_PACKETS,
+                std.debug.print("KFD ring-full timeout: wptr={d} rptr={d} cap={d} need={d}\n", .{
+                    q.write_idx, rptr_ptr.*, QUEUE_PACKETS, needed_pkts,
                 });
                 return error.Timeout;
             }
@@ -1299,6 +1309,89 @@ pub const KfdAql = struct {
         return submitKernelEx(ctx, q_handle, k, grid, block, lds_bytes, kernarg_bytes, signal, .{});
     }
 
+    fn beginGraphCapture(ctx: *anyopaque, q_handle: hal.QueueHandle, graph: *hal.AqlGraph) hal.Error!void {
+        const self = fromCtx(ctx);
+        if (q_handle.idx >= self.queues.items.len) return error.InvalidGpu;
+        const q = &(self.queues.items[q_handle.idx] orelse return error.InvalidGpu);
+        std.debug.assert(q.capture_graph == null);
+        graph.reset();
+        q.capture_graph = graph;
+    }
+
+    fn endGraphCapture(ctx: *anyopaque, q_handle: hal.QueueHandle) hal.Error!void {
+        const self = fromCtx(ctx);
+        if (q_handle.idx >= self.queues.items.len) return error.InvalidGpu;
+        const q = &(self.queues.items[q_handle.idx] orelse return error.InvalidGpu);
+        q.capture_graph = null;
+    }
+
+    fn replayGraph(
+        ctx: *anyopaque,
+        q_handle: hal.QueueHandle,
+        graph: *const hal.AqlGraph,
+        signal: ?*hal.Signal,
+    ) hal.Error!void {
+        const self = fromCtx(ctx);
+        if (q_handle.idx >= self.queues.items.len) return error.InvalidGpu;
+        const q = &(self.queues.items[q_handle.idx] orelse return error.InvalidGpu);
+
+        const n_pkts = graph.packets.items.len;
+        if (n_pkts == 0) {
+            if (signal != null) try submitBarrier(ctx, q_handle, &.{}, signal);
+            return;
+        }
+
+        const need_trailing_barrier = (signal != null) and !graph.last_is_barrier_safe;
+        const total_pkts = n_pkts + @as(usize, if (need_trailing_barrier) 1 else 0);
+        try waitRingSpaceN(q, total_pkts);
+
+        const need_sys_acq = (q.seen_host_gen != self.host_write_gen) or (graph.patches.items.len > 0);
+        if (need_sys_acq) q.seen_host_gen = self.host_write_gen;
+
+        if (signal) |sig| {
+            @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(sig.host_ptr.?))), 1, .release);
+        }
+
+        const ring_pkts: [*]AqlDispatchPacket = @ptrCast(@alignCast(q.ring_buf.host_ptr.?));
+        const base_idx = q.write_idx;
+        for (graph.packets.items, 0..) |raw_pkt, i| {
+            const slot: usize = @intCast((base_idx + i) & (QUEUE_PACKETS - 1));
+            const dst_bytes: [*]u8 = @ptrCast(&ring_pkts[slot]);
+            @memcpy(dst_bytes[2..64], raw_pkt[2..64]);
+
+            var hdr: u16 = std.mem.readInt(u16, raw_pkt[0..2], .little);
+            if (i == 0 and need_sys_acq) {
+                hdr &= ~(@as(u16, 3) << HSA_PACKET_HEADER_SCACQUIRE_SHIFT);
+                hdr |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCACQUIRE_SHIFT;
+            }
+            if (i + 1 == n_pkts and signal != null and !need_trailing_barrier) {
+                hdr &= ~(@as(u16, 3) << HSA_PACKET_HEADER_SCRELEASE_SHIFT);
+                hdr |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
+                ring_pkts[slot].completion_signal = signal.?.handle_va;
+            }
+            @atomicStore(u16, &ring_pkts[slot].header, hdr, .release);
+        }
+
+        if (need_trailing_barrier) {
+            const b_slot: usize = @intCast((base_idx + n_pkts) & (QUEUE_PACKETS - 1));
+            const barrier_ring: [*]AqlBarrierPacket = @ptrCast(@alignCast(q.ring_buf.host_ptr.?));
+            const bpkt = &barrier_ring[b_slot];
+            bpkt.reserved0 = 0;
+            bpkt.reserved1 = 0;
+            bpkt.reserved2 = 0;
+            for (0..5) |d_i| bpkt.dep_signal[d_i] = 0;
+            bpkt.completion_signal = signal.?.handle_va;
+            var b_hdr: u16 = HSA_PACKET_TYPE_BARRIER_AND;
+            b_hdr |= @as(u16, 1) << HSA_PACKET_HEADER_BARRIER_SHIFT;
+            b_hdr |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCACQUIRE_SHIFT;
+            b_hdr |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
+            @atomicStore(u16, &bpkt.header, b_hdr, .release);
+        }
+
+        q.write_idx += @intCast(total_pkts);
+        flushQueuePtr(q);
+    }
+
     fn submitKernelEx(
         ctx: *anyopaque,
         q_handle: hal.QueueHandle,
@@ -1316,6 +1409,59 @@ pub const KfdAql = struct {
 
         const alloc_sz = @max(@max(@as(usize, k.kernarg_size), kernarg_bytes.len), 256);
         const aligned_sz = (alloc_sz + 63) & ~@as(usize, 63);
+
+        const dims: u16 = if (grid[2] > 1 or block[2] > 1)
+            3
+        else if (grid[1] > 1 or block[1] > 1)
+            2
+        else
+            1;
+
+        if (q.capture_graph) |g| {
+            const ka_off = try g.allocKernarg(aligned_sz);
+            const ka_va = g.kernarg_buf.va + ka_off;
+            const ka_ptr = g.kernarg_buf.host_ptr.? + ka_off;
+            @memset(ka_ptr[0..aligned_sz], 0);
+            if (kernarg_bytes.len > 0) {
+                @memcpy(ka_ptr[0..kernarg_bytes.len], kernarg_bytes);
+            }
+            if (k.hidden_offset) |hid| {
+                const h: usize = hid;
+                if (h + 66 <= aligned_sz) {
+                    std.mem.writeInt(u32, ka_ptr[h + 0 ..][0..4], grid[0], .little);
+                    std.mem.writeInt(u32, ka_ptr[h + 4 ..][0..4], grid[1], .little);
+                    std.mem.writeInt(u32, ka_ptr[h + 8 ..][0..4], grid[2], .little);
+                    std.mem.writeInt(u16, ka_ptr[h + 12 ..][0..2], @intCast(block[0]), .little);
+                    std.mem.writeInt(u16, ka_ptr[h + 14 ..][0..2], @intCast(block[1]), .little);
+                    std.mem.writeInt(u16, ka_ptr[h + 16 ..][0..2], @intCast(block[2]), .little);
+                    std.mem.writeInt(u16, ka_ptr[h + 64 ..][0..2], dims, .little);
+                }
+            }
+            g.last_ka_off = @intCast(ka_off);
+            var raw: hal.RawAqlPacket = undefined;
+            const pkt: *AqlDispatchPacket = @ptrCast(@alignCast(&raw));
+            pkt.setup = dims;
+            pkt.workgroup_size_x = @intCast(block[0]);
+            pkt.workgroup_size_y = @intCast(block[1]);
+            pkt.workgroup_size_z = @intCast(block[2]);
+            pkt.reserved0 = 0;
+            pkt.grid_size_x = grid[0] * block[0];
+            pkt.grid_size_y = grid[1] * block[1];
+            pkt.grid_size_z = grid[2] * block[2];
+            pkt.private_segment_size = k.private_segment_size;
+            pkt.group_segment_size = k.group_segment_size + lds_bytes;
+            pkt.kernel_object = k.symbol_ptr;
+            pkt.kernarg_address = ka_va;
+            pkt.reserved2 = 0;
+            pkt.completion_signal = 0;
+            const acq: hal.FenceScope = opts.acquire orelse .agent;
+            const rel: hal.FenceScope = opts.release orelse .agent;
+            pkt.header = buildDispatchHeader(opts, acq, rel);
+            g.packets.append(g.allocator, raw) catch return error.OutOfMemory;
+            g.last_is_barrier_safe = opts.barrier;
+            return;
+        }
+
         if (q.kernarg_pos + aligned_sz > KERNARG_RING_BYTES) {
             q.kernarg_pos = 0;
         }
@@ -1328,13 +1474,6 @@ pub const KfdAql = struct {
         if (kernarg_bytes.len > 0) {
             @memcpy(ka_ptr[0..kernarg_bytes.len], kernarg_bytes);
         }
-
-        const dims: u16 = if (grid[2] > 1 or block[2] > 1)
-            3
-        else if (grid[1] > 1 or block[1] > 1)
-            2
-        else
-            1;
 
         if (k.hidden_offset) |hid| {
             const h: usize = hid;
@@ -1398,6 +1537,26 @@ pub const KfdAql = struct {
         const self = fromCtx(ctx);
         if (q_handle.idx >= self.queues.items.len) return error.InvalidGpu;
         const q = &(self.queues.items[q_handle.idx] orelse return error.InvalidGpu);
+
+        if (q.capture_graph) |g| {
+            var raw: hal.RawAqlPacket = undefined;
+            const pkt: *AqlBarrierPacket = @ptrCast(@alignCast(&raw));
+            pkt.reserved0 = 0;
+            pkt.reserved1 = 0;
+            pkt.reserved2 = 0;
+            for (0..5) |i| {
+                pkt.dep_signal[i] = if (i < deps.len) deps[i].handle_va else 0;
+            }
+            pkt.completion_signal = 0;
+            var header: u16 = HSA_PACKET_TYPE_BARRIER_AND;
+            header |= @as(u16, 1) << HSA_PACKET_HEADER_BARRIER_SHIFT;
+            header |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCACQUIRE_SHIFT;
+            header |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
+            pkt.header = header;
+            g.packets.append(g.allocator, raw) catch return error.OutOfMemory;
+            g.last_is_barrier_safe = true;
+            return;
+        }
 
         try waitRingSpace(q);
 

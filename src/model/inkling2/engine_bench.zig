@@ -56,9 +56,44 @@ pub fn runSchedulerBenchSuite(
     }
     try std.testing.expectEqual(@as(usize, 6), cold_b.items.len);
 
-    // 2. Warm prompt_a to populate RadixTree, then fire 4 concurrent prompt_b clones concurrently
-    //    verifying RadixTree hit, exact token parity vs cold_b, and L3 shared-prefix decode!
+    // 2. Warm prompt_a to populate RadixTree, verify solo warm parity on prompt_b,
+    //    then re-warm prompt_a and fire 4 concurrent prompt_b clones verifying RadixTree hit,
+    //    exact token parity vs cold_b, and L3 shared-prefix decode!
     {
+        var warm_a0 = std.ArrayList(u32).empty;
+        defer warm_a0.deinit(allocator);
+        const id_a0 = try eng.enqueue(&prompt_a, &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);
+        while (try eng.step()) {
+            const ds = try eng.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| {
+                if (d.req_id == id_a0) try warm_a0.append(allocator, d.token_id);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 4), warm_a0.items.len);
+
+        var warm_solo_b = std.ArrayList(u32).empty;
+        defer warm_solo_b.deinit(allocator);
+        const hits_s0 = eng.total_radix_hits;
+        const id_sb = try eng.enqueue(&prompt_b, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
+        while (try eng.step()) {
+            const ds = try eng.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| {
+                if (d.req_id == id_sb) try warm_solo_b.append(allocator, d.token_id);
+            }
+        }
+        const solo_hit = eng.total_radix_hits > hits_s0;
+        const solo_eq = std.mem.eql(u32, warm_solo_b.items, cold_b.items);
+        if (!solo_hit or !solo_eq) {
+            try out.print("[DIAG] sched_radix_solo_b: hit={} eq={} cold={any} solo={any}\n", .{
+                solo_hit, solo_eq, cold_b.items, warm_solo_b.items,
+            });
+            try out.flush();
+            return error.VerificationFailed;
+        }
+        eng.clearRadixCache();
+
         var warm_a = std.ArrayList(u32).empty;
         defer warm_a.deinit(allocator);
         const id_a = try eng.enqueue(&prompt_a, &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);

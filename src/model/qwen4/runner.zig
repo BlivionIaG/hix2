@@ -41,6 +41,7 @@ pub const Qwen4EngineConfig = struct {
     kv_offload_ram_slots: usize = 0,
     kv_offload_disk_path: ?[]const u8 = null,
     decode_snapshot_interval: usize = 512,
+    enable_graphs: bool = true,
 
     pub fn moeOffloadEnabled(self: Qwen4EngineConfig) bool {
         return self.moe_offload_vram_mb > 0 or self.moe_offload_vram_slots_per_layer > 0;
@@ -1430,6 +1431,76 @@ const StepCandidate = struct {
     sampling: api.SamplingParams,
 };
 
+const GRAPH_MAX_BATCH: usize = 16;
+const GRAPH_CACHE_CAP: usize = 16;
+const GRAPH_KA_CAPACITY: usize = 2 * 1024 * 1024;
+
+const Qwen4GraphKey = struct {
+    n_seqs: u16 = 0,
+    ple_mode: u8 = 0, // 0=none, 1=async buf0, 2=async buf1, 3=sync
+    sampling_mask: u16 = 0,
+    sparse_mask: u16 = 0,
+    sampling_sig: u64 = 0,
+    slots: [GRAPH_MAX_BATCH]u8 = @splat(0xFF),
+    split_cnts: [GRAPH_MAX_BATCH]u8 = @splat(0),
+};
+
+const Qwen4GraphEntry = struct {
+    valid: bool = false,
+    key: Qwen4GraphKey = .{},
+    last_used: u64 = 0,
+    graph: hal.AqlGraph = undefined,
+};
+
+const Qwen4GraphCache = struct {
+    entries: [GRAPH_CACHE_CAP]Qwen4GraphEntry = @splat(.{}),
+    clock: u64 = 0,
+
+    fn find(self: *Qwen4GraphCache, key: Qwen4GraphKey) ?*Qwen4GraphEntry {
+        for (&self.entries) |*e| {
+            if (e.valid and std.meta.eql(e.key, key)) {
+                self.clock += 1;
+                e.last_used = self.clock;
+                return e;
+            }
+        }
+        return null;
+    }
+
+    fn allocSlot(self: *Qwen4GraphCache, allocator: std.mem.Allocator, device: hal.DeviceHAL, key: Qwen4GraphKey) !*Qwen4GraphEntry {
+        var victim: ?*Qwen4GraphEntry = null;
+        for (&self.entries) |*e| {
+            if (!e.valid) {
+                victim = e;
+                break;
+            }
+            if (victim == null or e.last_used < victim.?.last_used) {
+                victim = e;
+            }
+        }
+        const dst = victim.?;
+        if (dst.valid) {
+            dst.graph.deinit();
+            dst.valid = false;
+        }
+        dst.graph = try hal.AqlGraph.init(allocator, device, 0, GRAPH_KA_CAPACITY);
+        dst.key = key;
+        dst.valid = true;
+        self.clock += 1;
+        dst.last_used = self.clock;
+        return dst;
+    }
+
+    fn deinit(self: *Qwen4GraphCache) void {
+        for (&self.entries) |*e| {
+            if (e.valid) {
+                e.graph.deinit();
+                e.valid = false;
+            }
+        }
+    }
+};
+
 pub const Qwen4Engine = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -1490,6 +1561,9 @@ pub const Qwen4Engine = struct {
     total_seq_swaps_in: u64 = 0,
     total_requests_completed: u64 = 0,
     total_requests_cancelled: u64 = 0,
+    graph_cache: Qwen4GraphCache = .{},
+    graph_hits: u64 = 0,
+    graph_captures: u64 = 0,
 
     pub fn initFromPack(
         allocator: std.mem.Allocator,
@@ -1916,6 +1990,7 @@ pub const Qwen4Engine = struct {
         }
         if (self.kv_pager) |*kp| kp.deinit();
         if (gpu_idle) {
+            self.graph_cache.deinit();
             self.device.freeMem(self.zero_descs_buf);
             self.scratch_arena.deinit(self.device);
             self.state_arena.deinit(self.device);
@@ -2836,6 +2911,12 @@ pub const Qwen4Engine = struct {
         defer if (ple_async_active) {
             self.ple_worker.waitDone() catch {};
         };
+        const ple_mode: u8 = if (self.w.num_ple_layers == 0)
+            0
+        else if (self.ple_worker.use_async)
+            @as(u8, 1) + self.ple_buf_idx
+        else
+            3;
 
         if (self.w.num_ple_layers > 0) {
             if (self.ple_worker.use_async) {
@@ -2890,6 +2971,66 @@ pub const Qwen4Engine = struct {
             }
         }
 
+        const can_use_graph = self.cfg.enable_graphs and self.w.expert_pager == null and
+            items.len > 0 and items.len <= GRAPH_MAX_BATCH and n_sample == items.len and
+            blk: {
+                for (items) |it| {
+                    if (it.tokens.len != 1 or it.sl.slot_idx >= 256) break :blk false;
+                }
+                break :blk true;
+            };
+        var pos_arr: [GRAPH_MAX_BATCH]u32 = @splat(0);
+        var rand_arr: [GRAPH_MAX_BATCH]f32 = @splat(0);
+        var graph_replayed = false;
+        var active_capture = false;
+        var cap_entry: ?*Qwen4GraphEntry = null;
+        errdefer if (active_capture) {
+            self.device.endGraphCapture(self.q) catch {};
+            if (cap_entry) |ce| {
+                ce.graph.deinit();
+                ce.valid = false;
+            }
+        };
+
+        if (can_use_graph) {
+            var g_key: Qwen4GraphKey = .{
+                .n_seqs = @intCast(items.len),
+                .ple_mode = ple_mode,
+            };
+            var split_tok_cursor_g: u32 = 0;
+            for (items, 0..) |it, bi| {
+                pos_arr[bi] = it.pos_start;
+                g_key.slots[bi] = @intCast(it.sl.slot_idx);
+                if (it.sampling.temperature > 0.0) {
+                    g_key.sampling_mask |= @as(u16, 1) << @intCast(bi);
+                    rand_arr[bi] = util.sampling.randU01FromSeed(it.sampling.seed, it.sl.generated_count);
+                    const mix = (@as(u64, @as(u32, @bitCast(it.sampling.temperature))) << 32) ^
+                        (@as(u64, @as(u32, @bitCast(it.sampling.top_p))) << 16) ^
+                        @as(u64, it.sampling.top_k);
+                    g_key.sampling_sig = g_key.sampling_sig *% 0x9e3779b97f4a7c15 +% (mix ^ @as(u64, bi));
+                }
+                const seq_len_total_i: u32 = it.pos_start + 1;
+                const use_sparse_i = (seq_len_total_i > mc.indexer_budget);
+                if (use_sparse_i) g_key.sparse_mask |= @as(u16, 1) << @intCast(bi);
+                const span_i: u32 = if (use_sparse_i) @min(seq_len_total_i, mc.indexer_budget) else seq_len_total_i;
+                if (span_i >= 128 and split_tok_cursor_g + 1 <= self.max_split_toks) {
+                    g_key.split_cnts[bi] = @intCast(@min(@as(u32, 8), @max(@as(u32, 2), span_i / 64)));
+                    split_tok_cursor_g += 1;
+                }
+            }
+            if (self.graph_cache.find(g_key)) |entry| {
+                entry.graph.applyPatches(pos_arr[0..items.len], rand_arr[0..items.len]);
+                try self.device.replayGraph(self.q, &entry.graph, self.sig);
+                self.graph_hits += 1;
+                graph_replayed = true;
+            } else {
+                cap_entry = try self.graph_cache.allocSlot(self.allocator, self.device, g_key);
+                try self.device.beginGraphCapture(self.q, &cap_entry.?.graph);
+                active_capture = true;
+            }
+        }
+
+        if (!graph_replayed) {
         const em_args = abi.Hix2Qwen4EmbedInt8Args{
             .tok_ids_va = self.scratch.tok_ids.va,
             .row_i8_va = self.w.embed_row_i8.va,
@@ -2921,7 +3062,7 @@ pub const Qwen4Engine = struct {
                 if (ple_async_active) {
                     const sig_p = self.ple_worker.ple_ready_sigs[lw.ple_idx];
                     const ready_val = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(sig_p.host_ptr.?))), .acquire);
-                    if (ready_val != 0) {
+                    if (active_capture or ready_val != 0) {
                         try self.device.submitBarrier(self.q, &.{sig_p}, null);
                     } else {
                         key_opts = .{ .barrier = true, .acquire = .system, .flush_doorbell = false };
@@ -3115,6 +3256,7 @@ pub const Qwen4Engine = struct {
                             .eps = mc.rms_norm_eps,
                         };
                         try self.device.submitKernelEx(self.q, self.k.qsa_idx_prep, .{ len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
+                        if (active_capture) try cap_entry.?.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
                     }
 
                     // Wave Q3: any needed unrots for Q/K/V + parallel per-sequence qsa_idx_ring_commit
@@ -3151,6 +3293,7 @@ pub const Qwen4Engine = struct {
                             .eps = mc.rms_norm_eps,
                         };
                         try self.device.submitKernelEx(self.q, self.k.qsa_idx_ring_commit, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rc_ipa), null, if (q3_first and bi == 0) q_pipe else q_par);
+                        if (active_capture) try cap_entry.?.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
                     }
 
                     // Wave Q4: parallel per-sequence qsa_prep || qsa_idx_topk
@@ -3181,6 +3324,7 @@ pub const Qwen4Engine = struct {
                             .pad = 0,
                         };
                         try self.device.submitKernelEx(self.q, self.k.qsa_prep, .{ len_i, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, if (bi == 0) q_pipe else q_par);
+                        if (active_capture) try cap_entry.?.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "pos_start"), .pos_u32);
 
                         const seq_len_total_i: u32 = it.pos_start + len_i;
                         if (seq_len_total_i > mc.indexer_budget) {
@@ -3200,6 +3344,10 @@ pub const Qwen4Engine = struct {
                                 .idx_scale = idx_scale_qsa,
                             };
                             try self.device.submitKernelEx(self.q, self.k.qsa_idx_topk, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_par);
+                            if (active_capture) {
+                                try cap_entry.?.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), .pos_u32);
+                                try cap_entry.?.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
+                            }
                         }
                     }
 
@@ -3251,6 +3399,10 @@ pub const Qwen4Engine = struct {
                                 .attn_scale = attn_scale_qsa,
                             };
                             try self.device.submitKernelEx(self.q, self.k.qsa_attn_split, .{ len_i, h_q, n_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qsa_split), null, if (q5_first) q_pipe else q_par);
+                            if (active_capture) {
+                                try cap_entry.?.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaAttnSplitArgs, "pos_start"), .pos_u32);
+                                try cap_entry.?.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaAttnSplitArgs, "seq_len_total"), .seq_len_u32);
+                            }
                             q5_first = false;
                         } else {
                             if (bi < split_cnts.len) split_cnts[bi] = 0;
@@ -3276,6 +3428,10 @@ pub const Qwen4Engine = struct {
                                 .pad = 0,
                             };
                             try self.device.submitKernelEx(self.q, self.k.qsa_attn, .{ len_i, h_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qaa), null, if (q5_first) q_pipe else q_par);
+                            if (active_capture) {
+                                try cap_entry.?.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaAttnArgs, "pos_start"), .pos_u32);
+                                try cap_entry.?.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaAttnArgs, "seq_len_total"), .seq_len_u32);
+                            }
                             q5_first = false;
                         }
                     }
@@ -3496,6 +3652,7 @@ pub const Qwen4Engine = struct {
                     .rand_u01 = util.sampling.randU01FromSeed(it.sampling.seed, it.sl.generated_count),
                 };
                 try self.device.submitKernelEx(self.q, self.k.sample_logits, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sm_args), null, s1_opts);
+                if (active_capture) try cap_entry.?.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "rand_u01"), .rand_f32);
             } else if (use_two_stage) {
                 any_two_stage = true;
                 const p_args = abi.Hix2SoftcapArgmaxPartArgs{
@@ -3533,7 +3690,16 @@ pub const Qwen4Engine = struct {
                 first_s2 = false;
             }
         }
-        try self.device.submitBarrier(self.q, &.{}, self.sig);
+        if (active_capture) {
+            try self.device.endGraphCapture(self.q);
+            active_capture = false;
+            cap_entry.?.graph.applyPatches(pos_arr[0..items.len], rand_arr[0..items.len]);
+            try self.device.replayGraph(self.q, &cap_entry.?.graph, self.sig);
+            self.graph_captures += 1;
+        } else {
+            try self.device.submitBarrier(self.q, &.{}, self.sig);
+        }
+        } // end if (!graph_replayed)
         try self.device.waitSignal(self.q, self.sig, 10_000_000_000);
         if (self.w.expert_pager) |*ep| ep.unpinAllLayers();
         if (ple_async_active) {
