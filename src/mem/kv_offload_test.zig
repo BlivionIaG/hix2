@@ -111,8 +111,8 @@ pub fn runTestKvOffload(
         defer store.deinit();
 
         var tree = RadixMod.RadixTree.initWithLayers(allocator, &tracked);
-        defer _ = tree.clearAllWithOffload(&pager, &store);
         defer tree.deinit();
+        defer _ = tree.clearAllWithOffload(&pager, &store);
 
         const host_blk = try allocator.alloc(u8, blk_bytes);
         defer allocator.free(host_blk);
