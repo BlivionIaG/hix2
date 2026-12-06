@@ -109,6 +109,15 @@ pub const DeviceHAL = struct {
         ) Error!void,
         submitBarrier: *const fn (ctx: *anyopaque, q: QueueHandle, deps: []const Signal, signal: ?*Signal) Error!void,
         waitSignal: *const fn (ctx: *anyopaque, q: QueueHandle, sig: *Signal, timeout_ns: u64) Error!void,
+        pollSignal: *const fn (ctx: *anyopaque, sig: *const Signal) bool,
+        submitCopyAsync: *const fn (
+            ctx: *anyopaque,
+            q: QueueHandle,
+            dst_va: u64,
+            src_va: u64,
+            nbytes: usize,
+            signal: ?*Signal,
+        ) Error!void,
         copyH2D: *const fn (ctx: *anyopaque, buf: GpuBuf, offset: usize, src: []const u8) Error!void,
         copyD2H: *const fn (ctx: *anyopaque, dst: []u8, buf: GpuBuf, offset: usize) Error!void,
         allocSignal: *const fn (ctx: *anyopaque, dev: u32) Error!Signal,
@@ -177,6 +186,19 @@ pub const DeviceHAL = struct {
     }
     pub fn waitSignal(self: DeviceHAL, q: QueueHandle, sig: *Signal, timeout_ns: u64) Error!void {
         return self.vtable.waitSignal(self.ctx, q, sig, timeout_ns);
+    }
+    pub fn pollSignal(self: DeviceHAL, sig: *const Signal) bool {
+        return self.vtable.pollSignal(self.ctx, sig);
+    }
+    pub fn submitCopyAsync(
+        self: DeviceHAL,
+        q: QueueHandle,
+        dst_va: u64,
+        src_va: u64,
+        nbytes: usize,
+        signal: ?*Signal,
+    ) Error!void {
+        return self.vtable.submitCopyAsync(self.ctx, q, dst_va, src_va, nbytes, signal);
     }
     pub fn copyH2D(self: DeviceHAL, buf: GpuBuf, offset: usize, src: []const u8) Error!void {
         return self.vtable.copyH2D(self.ctx, buf, offset, src);
