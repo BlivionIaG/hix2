@@ -2445,7 +2445,6 @@ pub const Qwen4Engine = struct {
         const max_sel: u32 = @max(@as(u32, 1), mc.indexer_budget / i_comp);
         const top_k: u32 = mc.num_experts_per_tok;
         const n_exp: u32 = mc.n_routed_experts;
-        const sh_inter: u32 = mc.shared_expert_intermediate_size;
         const vocab_size: u32 = mc.vocab_size;
         const seq_len_total: u32 = pos_start + m;
         const ng_eos: u32 = self.w.mc.eos_token_id orelse qwen4_cfg.Qwen4Defaults.eos_token_id;

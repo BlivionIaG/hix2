@@ -197,10 +197,13 @@ void hix2_qwen4_hc_up_gate_mix_f16(Hix2Qwen4HcUpGateMixArgs args) {
             for (uint32_t p = lane; p < r_pairs; p += 32u) {
                 dot_g = hix2_dot2_u32(su_u32[p], w_u32[p], dot_g);
             }
-        } else {
-            G_CPTR(uint16_t) src_u = use_lds ? s_u16 : u_row;
+        } else if (use_lds) {
             for (uint32_t p = lane; p < R; p += 32u) {
-                dot_g += hix2_h_bits2f(src_u[p]) * hix2_h_bits2f(up_row[p]);
+                dot_g += hix2_h_bits2f(s_u16[p]) * hix2_h_bits2f(up_row[p]);
+            }
+        } else {
+            for (uint32_t p = lane; p < R; p += 32u) {
+                dot_g += hix2_h_bits2f(u_row[p]) * hix2_h_bits2f(up_row[p]);
             }
         }
         dot_g = hix2_wave_sum_f32(dot_g);
