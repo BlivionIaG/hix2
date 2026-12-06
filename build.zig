@@ -241,6 +241,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_lfm3_short_conv_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_lfm3_qk_prep_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_lfm3_attn_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_lfm3_attn_tiled_f16", .max_vgprs = "208", .forbid_insns = &.{"flat_load_|flat_store_"}, .require_insns = &.{DOT2_F16} },
     });
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/qwen4_ple.hip", "qwen4_ple", isa_audit_step, &.{

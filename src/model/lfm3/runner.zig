@@ -2,12 +2,14 @@
 //!
 //! One layer = `h += post_norm(op(op_norm(h)))` then `h += post_norm(mlp(ffn_norm(h)))`, where `op` is
 //! the gated short conv (13 layers) or gated GQA attention (6 full + 5 sliding-window layers).
-//! Projections use the batched dense FP16 GEMV for now; the tiled `dense_gemm` prefill path is a follow-up.
+//! Projections: batched GEMV for decode-sized batches, the shared tiled `dense_gemm` (fused per input) for prefill.
+//! Attention: per-token kernel for decode, the tiled GQA kernel for prefill (see `launchAttn`).
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
+const dense_gemm = @import("../dense_gemm.zig");
 const cfgm = @import("config.zig");
 
 const C = cfgm.Lfm3Config;
@@ -18,7 +20,9 @@ pub const Kernels = struct {
     short_conv: hal.KernelDesc,
     qk_prep: hal.KernelDesc,
     attn: hal.KernelDesc,
+    attn_tiled: hal.KernelDesc,
     dense_gemv: hal.KernelDesc,
+    gemm: dense_gemm.Kernels,
 };
 
 fn loadModule(
@@ -38,14 +42,32 @@ fn loadModule(
 pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, hsaco_dir: []const u8) !Kernels {
     const blk = try loadModule(allocator, io, device, hsaco_dir, "lfm3_block");
     const common = try loadModule(allocator, io, device, hsaco_dir, "common_ops");
+    const gemm = try loadModule(allocator, io, device, hsaco_dir, "dense_gemm");
     return .{
         .rmsnorm = try device.getKernel(blk, "hix2_lfm3_rmsnorm_f16"),
         .swiglu = try device.getKernel(blk, "hix2_lfm3_swiglu_f16"),
         .short_conv = try device.getKernel(blk, "hix2_lfm3_short_conv_f16"),
         .qk_prep = try device.getKernel(blk, "hix2_lfm3_qk_prep_f16"),
         .attn = try device.getKernel(blk, "hix2_lfm3_attn_f16"),
+        .attn_tiled = try device.getKernel(blk, "hix2_lfm3_attn_tiled_f16"),
         .dense_gemv = try device.getKernel(common, "hix2_dense_gemv_f16"),
+        .gemm = try dense_gemm.Kernels.load(device, gemm),
     };
+}
+
+/// Batches at or above this use the tiled GEMM / tiled attention; below it the decode kernels.
+pub const prefill_min_m: u32 = 8;
+
+/// Attention launch: tiled kernel for prefill-sized batches of head_dim 128 GQA (32 % group == 0), else per-token.
+pub fn launchAttn(device: hal.DeviceHAL, q: hal.QueueHandle, k: Kernels, a: abi.Hix2Lfm3AttnArgs, sig: ?*hal.Signal, allow_tiled: bool) !void {
+    const group = a.n_q / a.n_kv;
+    const tiled = allow_tiled and a.m_tokens >= prefill_min_m and a.head_dim == 128 and group != 0 and 32 % group == 0;
+    if (tiled) {
+        const bq = 32 / group;
+        try device.submitKernel(q, k.attn_tiled, .{ (a.m_tokens + bq - 1) / bq, a.n_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), sig);
+    } else {
+        try device.submitKernel(q, k.attn, .{ a.m_tokens, a.n_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&a), sig);
+    }
 }
 
 pub const LayerW = struct {
@@ -164,6 +186,8 @@ pub const Runner = struct {
     k: Kernels,
     w: Weights,
     max_m: u32,
+    /// false forces the decode kernels (per-row GEMV, per-token attention) for A/B timing.
+    tiled: bool = true,
     // activations
     n: u64,
     t1: u64,
@@ -202,6 +226,7 @@ pub const Runner = struct {
         r.k = k;
         r.w = w;
         r.max_m = max_m;
+        r.tiled = true;
         r.n = (try arena.alloc(M * H * 2, 256)).va;
         r.t1 = (try arena.alloc(M * H * 2, 256)).va;
         r.bcx = (try arena.alloc(M * 3 * H * 2, 256)).va;
@@ -258,6 +283,20 @@ pub const Runner = struct {
         try self.device.submitKernel(self.q, self.k.dense_gemv, .{ (n_rows + 1) / 2, m, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null);
     }
 
+    const Proj = struct { w: u64, out: u64, n: u32 };
+
+    /// out_i = x * w_i^T for every projection sharing the input `x` [m, k_cols]: one fused tiled GEMM launch
+    /// for prefill, per-projection batched GEMV for decode-sized batches.
+    fn proj(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {
+        if (m < prefill_min_m or !self.tiled) {
+            for (ps) |p| try self.gemv(x, p.w, p.out, m, p.n, k_cols);
+            return;
+        }
+        var segs: [abi.HIX2_PREFILL_MAX_GEMM_SEG]abi.Hix2DenseGemmSeg = undefined;
+        for (ps, 0..) |p, i| segs[i] = .{ .x_va = x, .w_va = p.w, .out_va = p.out, .g_begin = 0, .g_end = 0, .n_rows = p.n, .ldx = k_cols, .ldo = p.n, .out_f32 = 0 };
+        try dense_gemm.submit(self.device, self.q, self.k.gemm, m, k_cols, segs[0..ps.len], false);
+    }
+
     /// out = (resid ? resid : 0) + rmsnorm(x) * w ; resid may equal out.
     fn rms(self: *Runner, x: u64, w: u64, resid: u64, out: u64, m: u32) !void {
         const args = abi.Hix2Lfm3RmsNormArgs{ .x_va = x, .w_va = w, .resid_va = resid, .out_va = out, .hidden = C.hidden, .eps = C.eps };
@@ -267,7 +306,7 @@ pub const Runner = struct {
     fn convLayer(self: *Runner, li: usize, h: u64, m: u32) !void {
         const l = &self.w.layers[li];
         try self.rms(h, l.op_norm, 0, self.n, m);
-        try self.gemv(self.n, l.in_proj, self.bcx, m, 3 * C.hidden, C.hidden);
+        try self.proj(self.n, m, C.hidden, &.{.{ .w = l.in_proj, .out = self.bcx, .n = 3 * C.hidden }});
         const ca = abi.Hix2Lfm3ShortConvArgs{
             .bcx_va = self.bcx,
             .w_va = l.conv_w,
@@ -279,7 +318,7 @@ pub const Runner = struct {
             .update_state = 1,
         };
         try self.device.submitKernel(self.q, self.k.short_conv, .{ (C.hidden + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ca), null);
-        try self.gemv(self.t1, l.out_proj, self.ao, m, C.hidden, C.hidden);
+        try self.proj(self.t1, m, C.hidden, &.{.{ .w = l.out_proj, .out = self.ao, .n = C.hidden }});
         try self.rms(self.ao, l.post_op_norm, h, h, m);
     }
 
@@ -289,10 +328,12 @@ pub const Runner = struct {
         const qd: u32 = C.n_q * C.head_dim;
         const kd: u32 = C.n_kv * C.head_dim;
         try self.rms(h, l.op_norm, 0, self.n, m);
-        try self.gemv(self.n, l.q_proj, self.qb, m, qd, C.hidden);
-        try self.gemv(self.n, l.k_proj, self.kb, m, kd, C.hidden);
-        try self.gemv(self.n, l.v_proj, self.vb, m, kd, C.hidden);
-        try self.gemv(self.n, l.gate_proj, self.gate, m, C.n_q, C.hidden);
+        try self.proj(self.n, m, C.hidden, &.{
+            .{ .w = l.q_proj, .out = self.qb, .n = qd },
+            .{ .w = l.k_proj, .out = self.kb, .n = kd },
+            .{ .w = l.v_proj, .out = self.vb, .n = kd },
+            .{ .w = l.gate_proj, .out = self.gate, .n = C.n_q },
+        });
         const pa = abi.Hix2Lfm3QkPrepArgs{
             .q_va = self.qb,
             .k_va = self.kb,
@@ -326,21 +367,25 @@ pub const Runner = struct {
             .n_kv = C.n_kv,
             .head_dim = C.head_dim,
             .window = if (sliding) C.sliding_window else 0,
+            .m_tokens = m,
+            .pad = 0,
         };
-        try self.device.submitKernel(self.q, self.k.attn, .{ m, C.n_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&aa), null);
-        try self.gemv(self.ao, l.o_proj, self.t1, m, C.hidden, qd);
+        try launchAttn(self.device, self.q, self.k, aa, null, self.tiled);
+        try self.proj(self.ao, m, qd, &.{.{ .w = l.o_proj, .out = self.t1, .n = C.hidden }});
         try self.rms(self.t1, l.post_op_norm, h, h, m);
     }
 
     fn mlp(self: *Runner, li: usize, h: u64, m: u32) !void {
         const l = &self.w.layers[li];
         try self.rms(h, l.ffn_norm, 0, self.n, m);
-        try self.gemv(self.n, l.w1, self.ma, m, C.inter, C.hidden);
-        try self.gemv(self.n, l.w3, self.mb, m, C.inter, C.hidden);
+        try self.proj(self.n, m, C.hidden, &.{
+            .{ .w = l.w1, .out = self.ma, .n = C.inter },
+            .{ .w = l.w3, .out = self.mb, .n = C.inter },
+        });
         const total: u64 = @as(u64, m) * C.inter;
         const sa = abi.Hix2Lfm3SwigluArgs{ .a_va = self.ma, .b_va = self.mb, .out_va = self.ms, .n = total };
         try self.device.submitKernel(self.q, self.k.swiglu, .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null);
-        try self.gemv(self.ms, l.w2, self.t1, m, C.hidden, C.inter);
+        try self.proj(self.ms, m, C.inter, &.{.{ .w = l.w2, .out = self.t1, .n = C.hidden }});
         try self.rms(self.t1, l.post_ffn_norm, h, h, m);
     }
 

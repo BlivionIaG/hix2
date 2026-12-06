@@ -8,6 +8,7 @@ const cfg = @import("config.zig").Inkling2Config;
 const decode = @import("decode.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
 
+const dense_gemm = @import("../dense_gemm.zig");
 const SEED_BASE: u64 = decode.SEED_BASE;
 pub const VOCAB_SIZE: usize = decode.VOCAB_SIZE;
 const EXPERT_MOD: usize = decode.EXPERT_MOD;
@@ -15,8 +16,6 @@ pub const SOFTCAP: f32 = decode.SOFTCAP;
 pub const NUM_TAPS: usize = decode.NUM_TAPS;
 
 comptime {
-    if (@sizeOf(abi.Hix2DenseGemmSeg) != 48) @compileError("Hix2DenseGemmSeg size mismatch");
-    if (@sizeOf(abi.Hix2DenseGemmArgs) != 304) @compileError("Hix2DenseGemmArgs size mismatch");
     if (@sizeOf(abi.Hix2RouterPrefillArgs) != 64) @compileError("Hix2RouterPrefillArgs size mismatch");
     if (@sizeOf(abi.Hix2MoeCtaInfo) != 16) @compileError("Hix2MoeCtaInfo size mismatch");
     if (@sizeOf(abi.Hix2MoeSortTilesArgs) != 48) @compileError("Hix2MoeSortTilesArgs size mismatch");
@@ -362,29 +361,7 @@ pub fn submitDenseGemm(
     segs_in: []const abi.Hix2DenseGemmSeg,
     force_64x128: bool,
 ) !void {
-    const use_64 = force_64x128 or (m_tokens < 128);
-    const bm: u32 = if (use_64) 64 else 128;
-    const bn: u32 = 128;
-    const ntm: u32 = (m_tokens + bm - 1) / bm;
-
-    var args: abi.Hix2DenseGemmArgs = std.mem.zeroes(abi.Hix2DenseGemmArgs);
-    args.m_tokens = m_tokens;
-    args.k_cols = k_cols;
-    args.n_seg = @intCast(segs_in.len);
-
-    var g_cur: u32 = 0;
-    for (segs_in, 0..) |sg, i| {
-        const ntn: u32 = (sg.n_rows + bn - 1) / bn;
-        const tiles = ntm * ntn;
-        args.seg[i] = sg;
-        args.seg[i].g_begin = g_cur;
-        args.seg[i].g_end = g_cur + tiles;
-        g_cur += tiles;
-    }
-    if (g_cur == 0) return;
-
-    const kernel = if (use_64) k.dense_gemm_64x128 else k.dense_gemm_128x128;
-    try device.submitKernel(q, kernel, .{ g_cur, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null);
+    try dense_gemm.submit(device, q, .{ .g128 = k.dense_gemm_128x128, .g64 = k.dense_gemm_64x128 }, m_tokens, k_cols, segs_in, force_64x128);
 }
 
 // ---------------------------------------------------------------------------

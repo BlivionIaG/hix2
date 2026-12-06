@@ -164,7 +164,7 @@ fn testShortConv(c: Ctx, ksize: u32, hidden: u32, out: anytype) !void {
 const AttnCfg = struct { n_q: u32, n_kv: u32, hd: u32, rope_angles: u32, window: u32, theta: f32 };
 
 fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
-    const M_pre = 37;
+    const M_pre = 100;
     const M = M_pre + 3;
     const page: u32 = 16;
     const n_pages: u32 = (M + page - 1) / page;
@@ -231,7 +231,7 @@ fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
             .rope_theta = cfg.theta,
             .eps = eps,
         });
-        try launch(c, c.k.attn, .{ ch[1], cfg.n_q, 1 }, .{ 32, 1, 1 }, abi.Hix2Lfm3AttnArgs{
+        try runner.launchAttn(c.device, c.q, c.k.*, abi.Hix2Lfm3AttnArgs{
             .q_va = qo_d.va + t0 * nq * hd * 2,
             .k_cache_va = kc_d.va,
             .v_cache_va = vc_d.va,
@@ -244,7 +244,10 @@ fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
             .n_kv = cfg.n_kv,
             .head_dim = cfg.hd,
             .window = cfg.window,
-        });
+            .m_tokens = ch[1],
+            .pad = 0,
+        }, c.sig, true);
+        try c.device.waitSignal(c.q, c.sig, 5_000_000_000);
     }
     const got = try c.allocator.alloc(u16, M * nq * hd);
     defer c.allocator.free(got);
@@ -288,7 +291,7 @@ fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
         const lo: usize = if (cfg.window != 0 and t + 1 > cfg.window) t + 1 - cfg.window else 0;
         for (0..nq) |h| {
             const kvh = h / (nq / nkv);
-            var scores: [64]f64 = undefined;
+            var scores: [128]f64 = undefined;
             var mx: f64 = -std.math.inf(f64);
             for (lo..t + 1) |p| {
                 var s: f64 = 0;
@@ -310,7 +313,7 @@ fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
         }
     }
     var nbuf: [96]u8 = undefined;
-    const name = try std.fmt.bufPrint(&nbuf, "lfm3_attention hq={d} hkv={d} hd={d} win={d} (paged, 37+3)", .{ cfg.n_q, cfg.n_kv, cfg.hd, cfg.window });
+    const name = try std.fmt.bufPrint(&nbuf, "lfm3_attention hq={d} hkv={d} hd={d} win={d} (paged, 100+3)", .{ cfg.n_q, cfg.n_kv, cfg.hd, cfg.window });
     try report(out, name, util.common.compareF16VsF64(got, ref), 6e-3);
 }
 

@@ -69,6 +69,8 @@ struct Hix2Lfm3AttnArgs {
     uint32_t n_kv;
     uint32_t head_dim;
     uint32_t window; /* 0 = full causal */
+    uint32_t m_tokens; /* tokens in this call (tiled kernel; the per-token kernel uses its grid) */
+    uint32_t pad;
 };
 
 #ifdef __cplusplus

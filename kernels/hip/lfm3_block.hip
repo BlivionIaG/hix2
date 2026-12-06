@@ -234,3 +234,153 @@ void hix2_lfm3_attn_f16(Hix2Lfm3AttnArgs a) {
         if (j < epl) op[lane + 32u * j] = hix2_f2h_bits(hix2_round_f16_f(acc[j] / l) * sg);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------
+// Tiled prefill attention. grid=(ceil(M/BQ), n_kv), block=(128), head_dim == 128, BQ = 32 / (n_q/n_kv).
+// One block = BQ tokens x the G heads of one KV head = 32 "rows"; K/V tiles of 32 keys are staged once in
+// LDS and shared by all rows. Thread (r = tid/4, g = tid%4): scores for row r, keys g+4j (V_DOT2 over LDS),
+// then PV for row r, dims g+4j (V_DOT2 over key pairs, V staged transposed, P rounded to f16).
+// Same math as hix2_lfm3_attn_f16 up to the f16 rounding of P (l accumulates the rounded values).
+// ---------------------------------------------------------------------------------------------------
+namespace {
+
+typedef uint32_t lfm3_u32x4 __attribute__((ext_vector_type(4)));
+
+constexpr uint32_t kTRows = 32u;   // rows per block
+constexpr uint32_t kTKeys = 32u;   // keys per tile
+constexpr uint32_t kTHd = 128u;
+constexpr uint32_t kQKStride = kTHd + 8u;   // halves; 272 B keeps b128 alignment and spreads banks
+constexpr uint32_t kVtStride = kTKeys + 2u; // halves per transposed V row (17 dwords)
+constexpr uint32_t kPStride = kTKeys + 2u;
+
+} // namespace
+
+extern "C" __global__ __launch_bounds__(128)
+void hix2_lfm3_attn_tiled_f16(Hix2Lfm3AttnArgs a) {
+    G_CPTR(uint16_t) __restrict__ q = reinterpret_cast<G_CPTR(uint16_t)>(a.q_va);
+    G_CPTR(uint16_t) __restrict__ k_cache = reinterpret_cast<G_CPTR(uint16_t)>(a.k_cache_va);
+    G_CPTR(uint16_t) __restrict__ v_cache = reinterpret_cast<G_CPTR(uint16_t)>(a.v_cache_va);
+    G_CPTR(uint16_t) __restrict__ gate = reinterpret_cast<G_CPTR(uint16_t)>(a.gate_va);
+    G_PTR(uint16_t) __restrict__ out = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
+    G_CPTR(int32_t) __restrict__ block_table = reinterpret_cast<G_CPTR(int32_t)>(a.block_table_va);
+    const uint32_t page_size = a.page_size, start_pos = a.start_pos, n_q = a.n_q, n_kv = a.n_kv;
+    const uint32_t window = a.window, M = a.m_tokens;
+    const uint32_t G = n_q / n_kv;
+    const uint32_t BQ = kTRows / G;
+    const uint32_t t0 = blockIdx.x * BQ;
+    const uint32_t kvh = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t r = tid >> 2, g = tid & 3u;
+    const uint32_t tok = t0 + r / G;
+    const uint32_t head = kvh * G + r % G;
+    const bool row_ok = tok < M;
+    const uint32_t pos = start_pos + tok;
+    const uint32_t row_lo = (window != 0u && pos + 1u > window) ? pos + 1u - window : 0u;
+    const float scale = rsqrtf(static_cast<float>(kTHd));
+
+    __shared__ __attribute__((aligned(16))) uint16_t Qs[kTRows * kQKStride];
+    __shared__ __attribute__((aligned(16))) uint16_t Ks[kTKeys * kQKStride];
+    __shared__ __attribute__((aligned(16))) uint16_t Vt[kTHd * kVtStride];
+    __shared__ __attribute__((aligned(16))) uint16_t Ps[kTRows * kPStride];
+
+    for (uint32_t c = tid; c < kTRows * 16u; c += 128u) {
+        const uint32_t row = c >> 4, ch = c & 15u;
+        const uint32_t tk = t0 + row / G;
+        const uint32_t hd = kvh * G + row % G;
+        lfm3_u32x4 v = {0u, 0u, 0u, 0u};
+        if (tk < M) v = *reinterpret_cast<G_CPTR(lfm3_u32x4)>(q + (static_cast<uint64_t>(tk) * n_q + hd) * kTHd + ch * 8u);
+        *reinterpret_cast<lfm3_u32x4*>(&Qs[row * kQKStride + ch * 8u]) = v;
+    }
+
+    const uint32_t first_pos = start_pos + t0;
+    const uint32_t last_tok = (t0 + BQ < M ? t0 + BQ : M) - 1u;
+    const uint32_t kv_hi = start_pos + last_tok;
+    const uint32_t kv_lo = (window != 0u && first_pos + 1u > window) ? first_pos + 1u - window : 0u;
+
+    float acc[32];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) acc[j] = 0.0f;
+    float m_run = -INFINITY, l_run = 0.0f;
+
+    for (uint32_t tile0 = kv_lo; tile0 <= kv_hi; tile0 += kTKeys) {
+        __syncthreads();
+        for (uint32_t c = tid; c < kTKeys * 16u; c += 128u) {
+            const uint32_t key = c >> 4, ch = c & 15u;
+            const uint32_t kp = tile0 + key;
+            lfm3_u32x4 kv = {0u, 0u, 0u, 0u}, vv = {0u, 0u, 0u, 0u};
+            if (kp <= kv_hi) {
+                const uint64_t base = (static_cast<uint64_t>(lfm3_slot(block_table, kp, page_size)) * n_kv + kvh) * kTHd + ch * 8u;
+                kv = *reinterpret_cast<G_CPTR(lfm3_u32x4)>(k_cache + base);
+                vv = *reinterpret_cast<G_CPTR(lfm3_u32x4)>(v_cache + base);
+            }
+            *reinterpret_cast<lfm3_u32x4*>(&Ks[key * kQKStride + ch * 8u]) = kv;
+#pragma unroll
+            for (uint32_t i = 0; i < 4u; ++i) {
+                const uint32_t w = vv[i];
+                Vt[(ch * 8u + 2u * i) * kVtStride + key] = static_cast<uint16_t>(w & 0xFFFFu);
+                Vt[(ch * 8u + 2u * i + 1u) * kVtStride + key] = static_cast<uint16_t>(w >> 16);
+            }
+        }
+        __syncthreads();
+
+        float s[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s[j] = 0.0f;
+#pragma unroll 1
+        for (uint32_t c = 0; c < 16u; ++c) {
+            const lfm3_u32x4 qv = *reinterpret_cast<const lfm3_u32x4*>(&Qs[r * kQKStride + c * 8u]);
+#pragma unroll
+            for (uint32_t j = 0; j < 8u; ++j) {
+                const lfm3_u32x4 kv = *reinterpret_cast<const lfm3_u32x4*>(&Ks[(g + 4u * j) * kQKStride + c * 8u]);
+                s[j] = hix2_dot2_u32(qv[0], kv[0], s[j]);
+                s[j] = hix2_dot2_u32(qv[1], kv[1], s[j]);
+                s[j] = hix2_dot2_u32(qv[2], kv[2], s[j]);
+                s[j] = hix2_dot2_u32(qv[3], kv[3], s[j]);
+            }
+        }
+        float mx = -INFINITY;
+#pragma unroll
+        for (uint32_t j = 0; j < 8u; ++j) {
+            const uint32_t kp = tile0 + g + 4u * j;
+            const bool valid = row_ok && kp <= pos && kp >= row_lo;
+            s[j] = valid ? s[j] * scale : -INFINITY;
+            mx = fmaxf(mx, s[j]);
+        }
+        mx = fmaxf(mx, hix2_shfl_xor_f32<1>(mx));
+        mx = fmaxf(mx, hix2_shfl_xor_f32<2>(mx));
+        const float m_new = fmaxf(m_run, mx);
+        const bool live = m_new != -INFINITY;
+        const float corr = live ? expf(m_run - m_new) : 1.0f;
+        float lsum = 0.0f;
+#pragma unroll
+        for (uint32_t j = 0; j < 8u; ++j) {
+            const uint16_t ph = hix2_f2h_bits(live ? expf(s[j] - m_new) : 0.0f);
+            lsum += hix2_h_bits2f(ph);
+            Ps[r * kPStride + g + 4u * j] = ph;
+        }
+        lsum += hix2_shfl_xor_f32<1>(lsum);
+        lsum += hix2_shfl_xor_f32<2>(lsum);
+        l_run = l_run * corr + lsum;
+        m_run = m_new;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) acc[j] *= corr;
+        __syncthreads();
+
+#pragma unroll 1
+        for (uint32_t i = 0; i < kTKeys / 2u; ++i) {
+            const uint32_t pp = *reinterpret_cast<const uint32_t*>(&Ps[r * kPStride + 2u * i]);
+#pragma unroll
+            for (uint32_t j = 0; j < 32u; ++j) {
+                const uint32_t vv = *reinterpret_cast<const uint32_t*>(&Vt[(g + 4u * j) * kVtStride + 2u * i]);
+                acc[j] = hix2_dot2_u32(pp, vv, acc[j]);
+            }
+        }
+    }
+
+    if (!row_ok) return;
+    const float gl = hix2_h_bits2f(gate[static_cast<uint64_t>(tok) * n_q + head]);
+    const float sg = hix2_round_f16_f(1.0f / (1.0f + expf(-gl)));
+    G_PTR(uint16_t) op = out + (static_cast<uint64_t>(tok) * n_q + head) * kTHd;
+#pragma unroll
+    for (uint32_t j = 0; j < 32u; ++j) op[g + 4u * j] = hix2_f2h_bits(hix2_round_f16_f(acc[j] / l_run) * sg);
+}
