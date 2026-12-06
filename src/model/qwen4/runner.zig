@@ -1607,7 +1607,7 @@ pub const Qwen4Engine = struct {
             allocator,
             io,
             device,
-            &eng.w,
+            &weights,
             null,
             host_ngram_rids,
             cfg.max_active_seqs,
