@@ -1,0 +1,594 @@
+const std = @import("std");
+const linux = std.os.linux;
+const abi = @import("abi");
+const util = @import("util");
+const hal = @import("../../hal/hal.zig");
+const hi2_v5 = @import("../../loader/hi2_v5.zig");
+const hix2pack = @import("../../loader/hix2pack.zig");
+const model_config = @import("../../loader/model_config.zig");
+const qwen4_cfg = @import("config.zig");
+const pack_qwen4 = @import("pack.zig");
+const pack_qwen4_test = @import("pack_test.zig");
+const runner = @import("runner.zig");
+
+const Qwen4Engine = runner.Qwen4Engine;
+const Qwen4ShardingPlan = runner.Qwen4ShardingPlan;
+
+fn cosineSimF32(a: []const f32, b: []const f32) f64 {
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |x, y| {
+        const fx: f64 = x;
+        const fy: f64 = y;
+        dot += fx * fy;
+        na += fx * fx;
+        nb += fy * fy;
+    }
+    if (na <= 0.0 or nb <= 0.0) return 0.0;
+    return dot / (@sqrt(na) * @sqrt(nb));
+}
+
+fn evalBlobExpertCpu(
+    allocator: std.mem.Allocator,
+    blob: []const u8,
+    expert_idx: usize,
+    x_f16: []const u16,
+    m_tokens: usize,
+    mode: hi2_v5.EvalModeV5,
+    out_f16: []u16,
+) !void {
+    const hdr: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(blob.ptr));
+    if (expert_idx >= hdr.num_experts) return error.OutOfBounds;
+    const recs: [*]const hi2_v5.Hi2V5BlobRecord = @ptrCast(@alignCast(blob.ptr + @sizeOf(hi2_v5.Hi2V5BlobHeader)));
+    const rec = recs[expert_idx];
+
+    const g_r: usize = (rec.r_total + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP;
+    const kfirst_bo: [*]const u32 = @ptrCast(@alignCast(blob.ptr + @as(usize, @intCast(rec.block_off_off))));
+    const bnb = blob.ptr + @as(usize, @intCast(rec.block_nbits_off));
+    const kfirst_codes: [*]const u32 = @ptrCast(@alignCast(blob.ptr + @as(usize, @intCast(rec.codes_off))));
+    const row_scale: [*]const f32 = @ptrCast(@alignCast(blob.ptr + @as(usize, @intCast(rec.row_scale_off))));
+
+    // Convert K-first codes (`w * 64 + lr`) back to row-first (`lr * wr + w`) for `evalHi2V5LinearCpuF64`.
+    const total_words: usize = kfirst_bo[g_r];
+    const rowfirst_codes = try allocator.alloc(u32, total_words);
+    defer allocator.free(rowfirst_codes);
+    for (0..g_r) |g| {
+        const wr = try hi2_v5.rowWordsV5(rec.k_cols, bnb[g]);
+        const src_blk = kfirst_codes[kfirst_bo[g]..kfirst_bo[g + 1]];
+        const dst_blk = rowfirst_codes[kfirst_bo[g]..kfirst_bo[g + 1]];
+        for (0..hi2_v5.ROW_GROUP) |lr| {
+            for (0..wr) |wi| {
+                dst_blk[lr * wr + wi] = src_blk[wi * hi2_v5.ROW_GROUP + lr];
+            }
+        }
+    }
+
+    var col_scale_opt: ?[]u16 = null;
+    defer if (col_scale_opt) |cs| allocator.free(cs);
+    if (rec.inv_col_scale_off != 0) {
+        const inv_ics: [*]const u16 = @ptrCast(@alignCast(blob.ptr + @as(usize, @intCast(rec.inv_col_scale_off))));
+        const cs = try allocator.alloc(u16, rec.k_cols);
+        for (0..rec.k_cols) |ci| {
+            const inv_v = util.common.f16BitsToF32(inv_ics[ci]);
+            const v: f16 = @floatCast(1.0 / inv_v);
+            cs[ci] = @bitCast(v);
+        }
+        col_scale_opt = cs;
+    }
+
+    const cb2: [4]i8 = .{
+        @bitCast(@as(u8, @truncate(rec.cb2_i8 & 0xFF))),
+        @bitCast(@as(u8, @truncate((rec.cb2_i8 >> 8) & 0xFF))),
+        @bitCast(@as(u8, @truncate((rec.cb2_i8 >> 16) & 0xFF))),
+        @bitCast(@as(u8, @truncate((rec.cb2_i8 >> 24) & 0xFF))),
+    };
+    var cb3: [8]i8 = undefined;
+    for (0..4) |i| {
+        cb3[i] = @bitCast(@as(u8, @truncate((rec.cb3_i8_neg >> @intCast(i * 8)) & 0xFF)));
+        cb3[4 + i] = @bitCast(@as(u8, @truncate((rec.cb3_i8_pos >> @intCast(i * 8)) & 0xFF)));
+    }
+    var cb4: [16]i8 = undefined;
+    for (0..4) |w| {
+        for (0..4) |b| {
+            cb4[w * 4 + b] = @bitCast(@as(u8, @truncate((rec.cb4_i8[w] >> @intCast(b * 8)) & 0xFF)));
+        }
+    }
+
+    const raw = hi2_v5.RawHi2V5Tensor{
+        .r_total = rec.r_total,
+        .k_cols = rec.k_cols,
+        .rot_in = rec.rot_in,
+        .rot_out = rec.rot_out,
+        .codes = rowfirst_codes,
+        .block_off = kfirst_bo[0 .. g_r + 1],
+        .block_nbits = bnb[0..g_r],
+        .row_scale = row_scale[0..rec.r_total],
+        .col_scale = col_scale_opt,
+        .cb2_i8 = cb2,
+        .cb3_i8 = cb3,
+        .cb4_i8 = cb4,
+        .col_off = rec.col_off,
+        .row_off = rec.row_off,
+    };
+    try hi2_v5.evalHi2V5LinearCpuF64(allocator, raw, x_f16, @intCast(m_tokens), mode, out_f16, null);
+}
+
+fn makeSyntheticMultiExpertBlob(
+    allocator: std.mem.Allocator,
+    r_total: u32,
+    k_cols: u32,
+    n_experts: usize,
+    rot_in: u16,
+    rot_out: u16,
+    blk_nb_pattern: []const u8,
+    seed_init: u32,
+) ![]u8 {
+    const g_r: usize = (r_total + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP;
+    var rng: u32 = seed_init;
+
+    var slices = try allocator.alloc(hi2_v5.RepackedV5Slice, n_experts);
+    var inited: usize = 0;
+    errdefer {
+        for (slices[0..inited]) |*sl| sl.deinit();
+        allocator.free(slices);
+    }
+
+    const bnb = try allocator.alloc(u8, g_r);
+    defer allocator.free(bnb);
+    for (0..g_r) |g| bnb[g] = blk_nb_pattern[g % blk_nb_pattern.len];
+
+    const bo = try allocator.alloc(u32, g_r + 1);
+    defer allocator.free(bo);
+    const rs = try allocator.alloc(f32, r_total);
+    defer allocator.free(rs);
+    const cs = try allocator.alloc(u16, k_cols);
+    defer allocator.free(cs);
+    const tmp_row = try allocator.alloc(u8, k_cols);
+    defer allocator.free(tmp_row);
+
+    for (0..n_experts) |e| {
+        for (rs, 0..) |*v, r| {
+            const m = @as(f32, @floatFromInt((pack_qwen4_test.xs32(&rng) % 80) + 10)) * 0.0005;
+            v.* = if (((r + e) % 3) == 0) -m else m;
+        }
+        for (cs) |*c| {
+            const h: f16 = @floatCast(0.8 + 0.01 * @as(f64, @floatFromInt(pack_qwen4_test.xs32(&rng) % 35)));
+            c.* = @bitCast(h);
+        }
+
+        var codes = std.ArrayList(u32).empty;
+        defer codes.deinit(allocator);
+        var cur_w: u32 = 0;
+        for (0..g_r) |g| {
+            bo[g] = cur_w;
+            const nb = bnb[g];
+            const wr = try hi2_v5.rowWordsV5(k_cols, nb);
+            const ws = try allocator.alloc(u32, wr);
+            defer allocator.free(ws);
+            for (0..hi2_v5.ROW_GROUP) |_| {
+                if (nb == 8) {
+                    for (tmp_row) |*dst| {
+                        const q: i8 = @intCast(@as(i32, @intCast(pack_qwen4_test.xs32(&rng) % 255)) - 127);
+                        dst.* = @bitCast(q);
+                    }
+                } else {
+                    const mod: u32 = @as(u32, 1) << @intCast(nb);
+                    for (tmp_row) |*dst| dst.* = @intCast(pack_qwen4_test.xs32(&rng) % mod);
+                }
+                try hi2_v5.packCodesV5(tmp_row, nb, ws);
+                try codes.appendSlice(allocator, ws);
+                cur_w += wr;
+            }
+        }
+        bo[g_r] = cur_w;
+
+        const raw = hi2_v5.RawHi2V5Tensor{
+            .r_total = r_total,
+            .k_cols = k_cols,
+            .rot_in = rot_in,
+            .rot_out = rot_out,
+            .codes = codes.items,
+            .block_off = bo,
+            .block_nbits = bnb,
+            .row_scale = rs,
+            .col_scale = cs,
+        };
+        slices[e] = try hi2_v5.repackHi2V5Slice(allocator, raw);
+        inited = e + 1;
+    }
+
+    const blob = try hi2_v5.packHi2V5BlobFromSlices(allocator, slices);
+    for (slices[0..inited]) |*sl| sl.deinit();
+    allocator.free(slices);
+    return blob;
+}
+
+pub fn runTestQwen4Tp(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    topo: hal.TopologyInfo,
+    mem_kind: hal.MemKind,
+    gpu_ids: []const u32,
+    out: anytype,
+) !void {
+    const w_u32: u32 = @intCast(gpu_ids.len);
+    if (w_u32 != 2 and w_u32 != 4) {
+        try out.print("[SKIP] qwen4_tp requires --tp 2 or 4 (got {d} GPUs)\n", .{w_u32});
+        return;
+    }
+    if (topo.num_gpus < w_u32) return error.InvalidGpu;
+
+    const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_qwen4_tp");
+    defer {
+        inline for (.{ "config.json", "model.safetensors", "model.hix2pack" }) |fname| {
+            if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_dir, fname }, 0)) |p| {
+                defer allocator.free(p);
+                _ = linux.unlink(p.ptr);
+            } else |_| {}
+        }
+        if (allocator.allocSentinel(u8, tmp_dir.len, 0)) |dz| {
+            defer allocator.free(dz);
+            @memcpy(dz, tmp_dir);
+            _ = linux.rmdir(dz.ptr);
+        } else |_| {}
+        allocator.free(tmp_dir);
+    }
+    const pack_path = try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{tmp_dir});
+    defer allocator.free(pack_path);
+
+    const synth_vocab: usize = if (w_u32 == 4) 256 else 128;
+    const synth_inter: usize = if (w_u32 == 4) 512 else 256;
+    try pack_qwen4_test.writeSyntheticQwen4V5Safetensors(allocator, tmp_dir, synth_vocab, synth_inter, 16, 4);
+    _ = try pack_qwen4.packQwen4CheckpointAtomicOpts(allocator, tmp_dir, pack_path, false, out);
+
+    const prompt = [_]u32{ 5, 19, 42, 7, 99 };
+    const n_dec: usize = 3;
+    var ref_toks: [1 + n_dec]u32 = undefined;
+    const ref_pf_logits = try allocator.alloc(f32, synth_vocab);
+    defer allocator.free(ref_pf_logits);
+    const ref_dc_logits = try allocator.alloc(f32, synth_vocab);
+    defer allocator.free(ref_dc_logits);
+
+    // 1. TP=1 reference on GPU 0
+    {
+        var eng1 = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+            .max_seq_len = 64,
+            .max_chunk = 8,
+            .max_active_seqs = 2,
+            .served_model_name = "qwen4-tp-ref",
+            .ple_storage = .ram,
+            .enable_megakernel = false,
+        });
+        defer eng1.deinit();
+
+        const sl0 = &eng1.slots[0];
+        try eng1.zeroSlotState(sl0);
+        sl0.history.clearRetainingCapacity();
+        try sl0.history.appendSlice(allocator, &prompt);
+        ref_toks[0] = try eng1.forwardChunk(sl0, &prompt, 0, true, .{ .max_tokens = 4, .temperature = 0.0 });
+        try eng1.copyOutFullLogits(ref_pf_logits, 0);
+        try sl0.history.append(allocator, ref_toks[0]);
+
+        for (0..n_dec) |di| {
+            const cur = sl0.history.items[sl0.history.items.len - 1 .. sl0.history.items.len];
+            ref_toks[1 + di] = try eng1.forwardChunk(sl0, cur, @intCast(prompt.len + di), true, .{ .max_tokens = 4, .temperature = 0.0 });
+            if (di == 0) try eng1.copyOutFullLogits(ref_dc_logits, 0);
+            try sl0.history.append(allocator, ref_toks[1 + di]);
+        }
+    }
+
+    // 2. TP=w under test
+    var tp_toks: [1 + n_dec]u32 = undefined;
+    const tp_pf_logits = try allocator.alloc(f32, synth_vocab);
+    defer allocator.free(tp_pf_logits);
+    const tp_dc_logits = try allocator.alloc(f32, synth_vocab);
+    defer allocator.free(tp_dc_logits);
+
+    {
+        var eng_tp = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+            .max_seq_len = 64,
+            .max_chunk = 8,
+            .max_active_seqs = 2,
+            .served_model_name = "qwen4-tp-dut",
+            .ple_storage = .ram,
+        }, w_u32, topo, gpu_ids, null);
+        defer eng_tp.deinit();
+
+        if (eng_tp.snapshotMetrics().tp_world != w_u32) return error.VerificationFailed;
+
+        const sl0 = &eng_tp.slots[0];
+        try eng_tp.zeroSlotState(sl0);
+        sl0.history.clearRetainingCapacity();
+        try sl0.history.appendSlice(allocator, &prompt);
+        tp_toks[0] = try eng_tp.forwardChunk(sl0, &prompt, 0, true, .{ .max_tokens = 4, .temperature = 0.0 });
+        try eng_tp.copyOutFullLogits(tp_pf_logits, 0);
+        try sl0.history.append(allocator, tp_toks[0]);
+
+        for (0..n_dec) |di| {
+            const cur = sl0.history.items[sl0.history.items.len - 1 .. sl0.history.items.len];
+            tp_toks[1 + di] = try eng_tp.forwardChunk(sl0, cur, @intCast(prompt.len + di), true, .{ .max_tokens = 4, .temperature = 0.0 });
+            if (di == 0) try eng_tp.copyOutFullLogits(tp_dc_logits, 0);
+            try sl0.history.append(allocator, tp_toks[1 + di]);
+        }
+    }
+
+    const pf_cos = cosineSimF32(ref_pf_logits, tp_pf_logits);
+    const dc_cos = cosineSimF32(ref_dc_logits, tp_dc_logits);
+    const tok_match = std.mem.eql(u32, &ref_toks, &tp_toks);
+
+    if (!(pf_cos >= 0.995) or !(dc_cos >= 0.995) or !tok_match) {
+        try out.print(
+            "[FAIL] qwen4_tp (tp={d}): pf_cos={d:.6} dc_cos={d:.6} ref_toks={any} tp_toks={any}\n",
+            .{ w_u32, pf_cos, dc_cos, ref_toks, tp_toks },
+        );
+        return error.VerificationFailed;
+    }
+
+    try out.print(
+        "[PASS] qwen4_tp (tp={d}, pf_cos={d:.6}, dc_cos={d:.6}, 4/4 greedy tokens match={d},{d},{d},{d})\n",
+        .{ w_u32, pf_cos, dc_cos, tp_toks[0], tp_toks[1], tp_toks[2], tp_toks[3] },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Host Unit Tests
+// ---------------------------------------------------------------------------
+
+test "Qwen4ShardingPlan GDN/QSA/MoE/LM_head math across tp=1,2,4" {
+    const mc = qwen4_cfg.defaultModelConfig();
+
+    const sh1 = try Qwen4ShardingPlan.init(&mc, 1, 0);
+    try std.testing.expectEqual(@as(u32, 16), sh1.h_k_local);
+    try std.testing.expectEqual(@as(u32, 32), sh1.h_v_local);
+    try std.testing.expectEqual(@as(u32, 8192), sh1.c_gdn_local);
+    try std.testing.expectEqual(@as(u32, 16), sh1.h_q_local);
+    try std.testing.expectEqual(@as(u32, 2), sh1.h_kv_local);
+    try std.testing.expect(!sh1.shard_qsa_kv);
+    try std.testing.expectEqual(@as(u32, 512), sh1.inter_local);
+    try std.testing.expectEqual(@as(u32, 512), sh1.sh_inter_local);
+    try std.testing.expectEqual(@as(u32, 0), sh1.vocab_start);
+    try std.testing.expectEqual(mc.vocab_size, sh1.vocab_local);
+
+    // TP=2: h_kv=2 is divisible by 2 so QSA KV is sharded
+    var sum_vocab_2: u32 = 0;
+    for (0..2) |r| {
+        const rk: u32 = @intCast(r);
+        const sh = try Qwen4ShardingPlan.init(&mc, 2, rk);
+        try std.testing.expectEqual(@as(u32, 8), sh.h_k_local);
+        try std.testing.expectEqual(@as(u32, 16), sh.h_v_local);
+        try std.testing.expectEqual(@as(u32, 4096), sh.c_gdn_local);
+        try std.testing.expectEqual(rk * 1024, sh.gdn_q_row_off);
+        try std.testing.expectEqual(2048 + rk * 1024, sh.gdn_k_row_off);
+        try std.testing.expectEqual(4096 + rk * 2048, sh.gdn_v_row_off);
+        try std.testing.expectEqual(rk * 2048, sh.gdn_out_k_lo);
+        try std.testing.expectEqual(rk * 16, sh.gdn_hv_lo);
+
+        try std.testing.expectEqual(@as(u32, 8), sh.h_q_local);
+        try std.testing.expect(sh.shard_qsa_kv);
+        try std.testing.expectEqual(@as(u32, 1), sh.h_kv_local);
+        try std.testing.expectEqual(rk * 4096, sh.qsa_q_row_off);
+        try std.testing.expectEqual(rk * 256, sh.qsa_kv_row_off);
+        try std.testing.expectEqual(rk * 2048, sh.qsa_o_k_lo);
+
+        try std.testing.expectEqual(@as(u32, 256), sh.inter_local);
+        try std.testing.expectEqual(rk * 256, sh.moe_w13_part_off);
+        try std.testing.expectEqual(rk * 256, sh.moe_w2_k_lo);
+        try std.testing.expectEqual(@as(u32, 256), sh.sh_inter_local);
+        try std.testing.expectEqual(rk * 256, sh.moe_sh_off);
+
+        try std.testing.expectEqual(sum_vocab_2, sh.vocab_start);
+        try std.testing.expectEqual(@as(u32, 0), sh.vocab_start % 64);
+        sum_vocab_2 += sh.vocab_local;
+    }
+    try std.testing.expectEqual(mc.vocab_size, sum_vocab_2);
+
+    // TP=4: h_kv=2 is NOT divisible by 4 -> QSA KV replicated cleanly (h_kv_local=2)
+    var sum_vocab_4: u32 = 0;
+    for (0..4) |r| {
+        const rk: u32 = @intCast(r);
+        const sh = try Qwen4ShardingPlan.init(&mc, 4, rk);
+        try std.testing.expectEqual(@as(u32, 4), sh.h_k_local);
+        try std.testing.expectEqual(@as(u32, 8), sh.h_v_local);
+        try std.testing.expectEqual(@as(u32, 2048), sh.c_gdn_local);
+        try std.testing.expectEqual(rk * 512, sh.gdn_q_row_off);
+        try std.testing.expectEqual(2048 + rk * 512, sh.gdn_k_row_off);
+        try std.testing.expectEqual(4096 + rk * 1024, sh.gdn_v_row_off);
+
+        try std.testing.expectEqual(@as(u32, 4), sh.h_q_local);
+        try std.testing.expect(!sh.shard_qsa_kv);
+        try std.testing.expectEqual(@as(u32, 2), sh.h_kv_local);
+        try std.testing.expectEqual(@as(u32, 0), sh.qsa_kv_row_off);
+        try std.testing.expectEqual(rk * 1024, sh.qsa_o_k_lo);
+
+        try std.testing.expectEqual(@as(u32, 128), sh.inter_local);
+        try std.testing.expectEqual(rk * 128, sh.moe_w13_part_off);
+        try std.testing.expectEqual(@as(u32, 128), sh.sh_inter_local);
+
+        try std.testing.expectEqual(sum_vocab_4, sh.vocab_start);
+        try std.testing.expectEqual(@as(u32, 0), sh.vocab_start % 64);
+        sum_vocab_4 += sh.vocab_local;
+    }
+    try std.testing.expectEqual(mc.vocab_size, sum_vocab_4);
+
+    // Invalid TP arguments
+    try std.testing.expectError(error.InvalidTpWorld, Qwen4ShardingPlan.init(&mc, 3, 0));
+    try std.testing.expectError(error.InvalidTpRank, Qwen4ShardingPlan.init(&mc, 2, 2));
+
+    // Uneven vocab alignment check (`vocab=1000`, `tp=2`, `rot_out=1`) -> 512 + 488
+    const l0 = try Qwen4ShardingPlan.computeVocabShard(1000, 2, 0, 1);
+    const l1 = try Qwen4ShardingPlan.computeVocabShard(1000, 2, 1, 1);
+    try std.testing.expectEqual(@as(u32, 0), l0.vocab_start);
+    try std.testing.expectEqual(@as(u32, 512), l0.vocab_local);
+    try std.testing.expectEqual(@as(u32, 512), l1.vocab_start);
+    try std.testing.expectEqual(@as(u32, 488), l1.vocab_local);
+    try std.testing.expectEqual(@as(u32, 8), l1.block_hi - l1.block_lo);
+}
+
+test "HI2 v5 sub-tensor slicing parity: row, K, GDN QKV multi-range, and MoE w13 split-half" {
+    const allocator = std.testing.allocator;
+    const m_toks: usize = 2;
+
+    // 1. Row sharding & K sharding on [R=256, K=512], rot_in=128, rot_out=1
+    {
+        const R: u32 = 256;
+        const K: u32 = 512;
+        const blob = try makeSyntheticMultiExpertBlob(allocator, R, K, 1, 128, 1, &.{ 4, 8, 3, 2 }, 0x13572468);
+        defer allocator.free(blob);
+
+        const x_f16 = try allocator.alloc(u16, m_toks * K);
+        defer allocator.free(x_f16);
+        var xr: u32 = 0x99887766;
+        for (x_f16) |*dst| {
+            const v: f16 = @floatCast((@as(f64, @floatFromInt(pack_qwen4_test.xs32(&xr) % 2001)) - 1000.0) * 0.001);
+            dst.* = @bitCast(v);
+        }
+
+        const y_full = try allocator.alloc(u16, m_toks * R);
+        defer allocator.free(y_full);
+        try evalBlobExpertCpu(allocator, blob, 0, x_f16, m_toks, .a16, y_full);
+
+        // 1a. Row-sharded tp=4 (64 rows per rank)
+        for (0..4) |rk| {
+            const r_slice: u32 = 64;
+            const b_lo: u32 = @intCast(rk);
+            const sh_blob = try hi2_v5.sliceRowShardedV5Blob(allocator, blob, b_lo, b_lo + 1, r_slice);
+            defer allocator.free(sh_blob);
+            const y_part = try allocator.alloc(u16, m_toks * r_slice);
+            defer allocator.free(y_part);
+            try evalBlobExpertCpu(allocator, sh_blob, 0, x_f16, m_toks, .a16, y_part);
+
+            for (0..m_toks) |mi| {
+                const expected_row = y_full[mi * R + rk * r_slice ..][0..r_slice];
+                const got_row = y_part[mi * r_slice ..][0..r_slice];
+                for (expected_row, got_row) |e, g| {
+                    try std.testing.expectApproxEqAbs(util.common.f16BitsToF64(e), util.common.f16BitsToF64(g), 1e-2);
+                }
+            }
+        }
+
+        // 1b. K-sharded tp=4 (128 cols per rank -> sum across ranks equals full output)
+        const y_sum = try allocator.alloc(f64, m_toks * R);
+        defer allocator.free(y_sum);
+        @memset(y_sum, 0.0);
+        for (0..4) |rk| {
+            const k_slice: u32 = 128;
+            const sh_blob = try hi2_v5.sliceKShardedV5Blob(allocator, blob, @as(u32, @intCast(rk)) * k_slice, k_slice);
+            defer allocator.free(sh_blob);
+
+            const x_part = try allocator.alloc(u16, m_toks * k_slice);
+            defer allocator.free(x_part);
+            for (0..m_toks) |mi| {
+                @memcpy(x_part[mi * k_slice ..][0..k_slice], x_f16[mi * K + rk * k_slice ..][0..k_slice]);
+            }
+            const y_part = try allocator.alloc(u16, m_toks * R);
+            defer allocator.free(y_part);
+            try evalBlobExpertCpu(allocator, sh_blob, 0, x_part, m_toks, .a16, y_part);
+            for (y_sum, y_part) |*acc, gp| acc.* += util.common.f16BitsToF64(gp);
+        }
+        var diff_sq: f64 = 0.0;
+        var ref_sq: f64 = 0.0;
+        for (y_full, y_sum) |e, acc| {
+            const exp_v = util.common.f16BitsToF64(e);
+            diff_sq += (exp_v - acc) * (exp_v - acc);
+            ref_sq += exp_v * exp_v;
+            try std.testing.expectApproxEqAbs(exp_v, acc, @max(0.1, @abs(exp_v) * 5e-3));
+        }
+        try std.testing.expect(@sqrt(diff_sq / @max(ref_sq, 1e-12)) < 2e-3);
+    }
+
+    // 2. GDN QKV multi-range row sharding `[Q(256) | K(256) | V(512)]`, K=256, tp=2
+    {
+        const R: u32 = 1024;
+        const K: u32 = 256;
+        const blob = try makeSyntheticMultiExpertBlob(allocator, R, K, 1, 128, 1, &.{ 8, 4 }, 0xABCDEF01);
+        defer allocator.free(blob);
+
+        const x_f16 = try allocator.alloc(u16, m_toks * K);
+        defer allocator.free(x_f16);
+        var xr: u32 = 0x11223344;
+        for (x_f16) |*dst| {
+            const v: f16 = @floatCast((@as(f64, @floatFromInt(pack_qwen4_test.xs32(&xr) % 2001)) - 1000.0) * 0.001);
+            dst.* = @bitCast(v);
+        }
+        const y_full = try allocator.alloc(u16, m_toks * R);
+        defer allocator.free(y_full);
+        try evalBlobExpertCpu(allocator, blob, 0, x_f16, m_toks, .a16, y_full);
+
+        for (0..2) |rk| {
+            const q_off: u32 = @intCast(rk * 128);
+            const k_off: u32 = 256 + q_off;
+            const v_off: u32 = 512 + @as(u32, @intCast(rk * 256));
+            const ranges = [_]hi2_v5.RowBlockRange{
+                .{ .block_lo = q_off / 64, .block_hi = (q_off + 128) / 64, .r_slice = 128 },
+                .{ .block_lo = k_off / 64, .block_hi = (k_off + 128) / 64, .r_slice = 128 },
+                .{ .block_lo = v_off / 64, .block_hi = (v_off + 256) / 64, .r_slice = 256 },
+            };
+            const qkv_sh = try hi2_v5.sliceRowRangesV5Blob(allocator, blob, &ranges);
+            defer allocator.free(qkv_sh);
+
+            const y_part = try allocator.alloc(u16, m_toks * 512);
+            defer allocator.free(y_part);
+            try evalBlobExpertCpu(allocator, qkv_sh, 0, x_f16, m_toks, .a16, y_part);
+
+            for (0..m_toks) |mi| {
+                const exp_q = y_full[mi * R + q_off ..][0..128];
+                const exp_k = y_full[mi * R + k_off ..][0..128];
+                const exp_v = y_full[mi * R + v_off ..][0..256];
+                const got_q = y_part[mi * 512 ..][0..128];
+                const got_k = y_part[mi * 512 + 128 ..][0..128];
+                const got_v = y_part[mi * 512 + 256 ..][0..256];
+                for (exp_q, got_q) |e, g| try std.testing.expectApproxEqAbs(util.common.f16BitsToF64(e), util.common.f16BitsToF64(g), 1e-2);
+                for (exp_k, got_k) |e, g| try std.testing.expectApproxEqAbs(util.common.f16BitsToF64(e), util.common.f16BitsToF64(g), 1e-2);
+                for (exp_v, got_v) |e, g| try std.testing.expectApproxEqAbs(util.common.f16BitsToF64(e), util.common.f16BitsToF64(g), 1e-2);
+            }
+        }
+    }
+
+    // 3. MoE w13 stacked split-half row sharding `[gate(256) | up(256)]`, 2 experts, tp=4 (`inter_local=64`)
+    {
+        const half: u32 = 256;
+        const R: u32 = 2 * half;
+        const K: u32 = 256;
+        const n_exp: usize = 2;
+        const blob = try makeSyntheticMultiExpertBlob(allocator, R, K, n_exp, 128, 1, &.{ 4, 8 }, 0xDEAD5555);
+        defer allocator.free(blob);
+
+        const x_f16 = try allocator.alloc(u16, m_toks * K);
+        defer allocator.free(x_f16);
+        var xr: u32 = 0x55AA55AA;
+        for (x_f16) |*dst| {
+            const v: f16 = @floatCast((@as(f64, @floatFromInt(pack_qwen4_test.xs32(&xr) % 2001)) - 1000.0) * 0.001);
+            dst.* = @bitCast(v);
+        }
+
+        const inter_loc: u32 = 64;
+        for (0..n_exp) |e| {
+            const y_full = try allocator.alloc(u16, m_toks * R);
+            defer allocator.free(y_full);
+            try evalBlobExpertCpu(allocator, blob, e, x_f16, m_toks, .a16, y_full);
+
+            for (0..4) |rk| {
+                const b_lo: u32 = @intCast(rk);
+                const w13_sh = try hi2_v5.sliceSplitHalfRowShardedV5Blob(allocator, blob, half, b_lo, b_lo + 1, inter_loc);
+                defer allocator.free(w13_sh);
+                const y_part = try allocator.alloc(u16, m_toks * 2 * inter_loc);
+                defer allocator.free(y_part);
+                try evalBlobExpertCpu(allocator, w13_sh, e, x_f16, m_toks, .a16, y_part);
+
+                for (0..m_toks) |mi| {
+                    const exp_g = y_full[mi * R + rk * inter_loc ..][0..inter_loc];
+                    const exp_u = y_full[mi * R + half + rk * inter_loc ..][0..inter_loc];
+                    const got_g = y_part[mi * 2 * inter_loc ..][0..inter_loc];
+                    const got_u = y_part[mi * 2 * inter_loc + inter_loc ..][0..inter_loc];
+                    for (exp_g, got_g) |ev, gv| try std.testing.expectApproxEqAbs(util.common.f16BitsToF64(ev), util.common.f16BitsToF64(gv), 1e-2);
+                    for (exp_u, got_u) |ev, gv| try std.testing.expectApproxEqAbs(util.common.f16BitsToF64(ev), util.common.f16BitsToF64(gv), 1e-2);
+                }
+            }
+        }
+    }
+}

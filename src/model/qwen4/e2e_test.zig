@@ -1130,7 +1130,7 @@ pub fn runRealQwen4Suite(
     ple_storage: PleStorageMode,
     out: anytype,
 ) !void {
-    return runRealQwen4SuiteEx(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, tokenizer_path, max_seq_len, max_chunk, ple_storage, .fp16, out);
+    return runRealQwen4SuiteTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, tokenizer_path, max_seq_len, max_chunk, ple_storage, .fp16, 1, null, &.{0}, out);
 }
 
 pub fn runRealQwen4SuiteEx(
@@ -1149,19 +1149,42 @@ pub fn runRealQwen4SuiteEx(
     kv_mode: KvPagerMod.KvCacheMode,
     out: anytype,
 ) !void {
-    var eng = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+    return runRealQwen4SuiteTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, tokenizer_path, max_seq_len, max_chunk, ple_storage, kv_mode, 1, null, &.{0}, out);
+}
+
+pub fn runRealQwen4SuiteTp(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    mem_kind: hal.MemKind,
+    pack_path: []const u8,
+    tokenizer_path: ?[]const u8,
+    max_seq_len: u32,
+    max_chunk: u32,
+    ple_storage: PleStorageMode,
+    kv_mode: KvPagerMod.KvCacheMode,
+    tp_world: u32,
+    topo: ?hal.TopologyInfo,
+    gpu_ids: []const u32,
+    out: anytype,
+) !void {
+    var eng = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
         .max_seq_len = max_seq_len,
         .max_chunk = max_chunk,
         .max_active_seqs = 2,
         .ple_storage = ple_storage,
         .kv_mode = kv_mode,
-    });
+    }, tp_world, topo, gpu_ids, null);
     defer eng.deinit();
 
     const total_vram_mb = (eng.w.weights_arena.offset + eng.state_arena.offset + eng.scratch_arena.offset) / (1024 * 1024);
     const ple_shards: usize = if (eng.w.num_ple_layers > 0) @intCast(eng.w.mc.split_ngram_parts) else 0;
     const ple_mib: u64 = eng.w.ple_total_bytes / (1024 * 1024);
-    try out.print("[REAL] Qwen4-35B-A3B loaded: layers={d} vocab={d} experts={d} ple_shards={d} ple_storage={s} ple_mib={d} total_vram={d} MiB\n", .{
+    try out.print("[REAL] Qwen4-35B-A3B loaded: tp={d} layers={d} vocab={d} experts={d} ple_shards={d} ple_storage={s} ple_mib={d} total_vram={d} MiB\n", .{
+        eng.tp_world,
         eng.w.layers.len,
         eng.w.mc.vocab_size,
         eng.w.mc.n_routed_experts,
@@ -1226,7 +1249,7 @@ pub fn runRealQwen4SuiteEx(
 
     const logits_single = try allocator.alloc(f32, vocab);
     defer allocator.free(logits_single);
-    try eng.scratch_arena.copyOut(device, std.mem.sliceAsBytes(logits_single), eng.scratch.logits);
+    try eng.copyOutFullLogits(logits_single, 0);
 
     try sl0.history.append(allocator, gen1[0]);
     const t_dc0 = util.common.nowNs();
@@ -1264,7 +1287,7 @@ pub fn runRealQwen4SuiteEx(
     chunk_gen[0] = try eng.forwardChunk(sl1, p1_ids[split..], @intCast(split), true, .{});
     const logits_chunked = try allocator.alloc(f32, vocab);
     defer allocator.free(logits_chunked);
-    try eng.scratch_arena.copyOut(device, std.mem.sliceAsBytes(logits_chunked), eng.scratch.logits);
+    try eng.copyOutFullLogits(logits_chunked, 0);
 
     var num: f64 = 0.0;
     var den: f64 = 0.0;

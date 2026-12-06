@@ -31,6 +31,7 @@ const hi2_v5_test = @import("model/hi2_v5_test.zig");
 const qwen4_test = @import("model/qwen4/test_ops.zig");
 const qwen4_runner = @import("model/qwen4/runner.zig");
 const qwen4_e2e_test = @import("model/qwen4/e2e_test.zig");
+const qwen4_tp_test = @import("model/qwen4/tp_test.zig");
 const cfg = @import("model/inkling2/config.zig").Inkling2Config;
 const decode = @import("model/inkling2/decode.zig");
 const decode_test = @import("model/inkling2/decode_test.zig");
@@ -131,7 +132,7 @@ fn printUsage(out: anytype) !void {
         \\  --concurrency | --bench-attn | --bench-decode-l3 | --vision | --bench-sched
         \\  --test-graphs | --bench-16k1k
         \\  --test-spec [dspark] | --test-loader --model-dir <dir> | --test-real-inkling2 | --test-real-qwen4
-        \\  --test-server | --test-p2p | --test-tp | --test-ebpf | --test-vpage | --test-kv-offload | --test-moe-offload | --test-hi2v5 | --test-qwen4 | --test-qwen4-e2e | --test-qwen4-megakernel
+        \\  --test-server | --test-p2p | --test-tp | --test-ebpf | --test-vpage | --test-kv-offload | --test-moe-offload | --test-hi2v5 | --test-qwen4 | --test-qwen4-e2e | --test-qwen4-megakernel | --test-qwen4-tp
         \\  --prefill-len <n> | --iters <n> | --ref <path>
         \\  -h, --help                      Show this help message
         \\
@@ -226,6 +227,7 @@ pub fn main(init: std.process.Init) !void {
     var run_test_graphs = false;
     var run_bench_16k1k = false;
     var run_test_qwen4_megakernel = false;
+    var run_test_qwen4_tp = false;
 
     // Populate defaults from HIX2_* environment variables (CLI flags override these).
     const em = init.environ_map;
@@ -655,17 +657,19 @@ pub fn main(init: std.process.Init) !void {
             run_bench_16k1k = true;
         } else if (std.mem.eql(u8, arg, "--test-qwen4-megakernel")) {
             run_test_qwen4_megakernel = true;
+        } else if (std.mem.eql(u8, arg, "--test-qwen4-tp")) {
+            run_test_qwen4_tp = true;
         } else {
             try out.print("Unknown argument: {s} (use --help)\n", .{arg});
             return error.InvalidArgs;
         }
     }
 
-    const run_smoke = explicit_smoke or (!run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_graphs and !run_bench_16k1k and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_qwen4_megakernel and !run_test_loader and pack_model_dir == null and test_hf_repo == null);
+    const run_smoke = explicit_smoke or (!run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_graphs and !run_bench_16k1k and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_qwen4_megakernel and !run_test_qwen4_tp and !run_test_loader and pack_model_dir == null and test_hf_repo == null);
 
     if (test_hf_repo) |hf_repo| {
         try model_resolver.runHfSelfTest(allocator, io, em, hf_repo, revision_opt, hf_token_opt, cache_dir_opt, out);
-        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_graphs and !run_bench_16k1k and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_qwen4_megakernel and pack_model_dir == null) {
+        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_graphs and !run_bench_16k1k and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_qwen4_megakernel and !run_test_qwen4_tp and pack_model_dir == null) {
             return;
         }
     }
@@ -681,7 +685,7 @@ pub fn main(init: std.process.Init) !void {
             try out.print("[prune] removed {d} safetensors file(s), freed {d} MiB\n", .{ st.files_removed, st.bytes_freed / (1024 * 1024) });
         }
         try out.flush();
-        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_graphs and !run_bench_16k1k and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_qwen4_megakernel) {
+        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_graphs and !run_bench_16k1k and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_qwen4_megakernel and !run_test_qwen4_tp) {
             return;
         }
         if (pack_file_path == null) pack_file_path = pout;
@@ -692,7 +696,7 @@ pub fn main(init: std.process.Init) !void {
         if (tokenizer_path) |tp| {
             try tokenizer.runTokenizerSelfTest(allocator, tp, out);
         }
-        if (!run_smoke and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_qwen4_megakernel) {
+        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_graphs and !run_bench_16k1k and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_qwen4_megakernel and !run_test_qwen4_tp) {
             return;
         }
     }
@@ -725,6 +729,7 @@ pub fn main(init: std.process.Init) !void {
         }
         gpu_idx = gpu_list.items[0];
     } else {
+        if (run_test_qwen4_tp and tp_world == 1) tp_world = 2;
         if (tp_world == 0 or tp_world > 8) return error.InvalidArgs;
         for (0..tp_world) |r| {
             try gpu_list.append(allocator, gpu_idx + @as(u32, @intCast(r)));
@@ -1082,23 +1087,25 @@ pub fn main(init: std.process.Init) !void {
                         try out.print("Error: --test-real-qwen4 requires a qwen4_moe pack/checkpoint\n", .{});
                         return error.InvalidArgs;
                     }
-                    if (tp_world > 1) {
-                        try out.print("Error: qwen4_moe currently supports --tp 1 only\n", .{});
+                    if (tp_world != 1 and tp_world != 2 and tp_world != 4) {
+                        try out.print("Error: qwen4_moe supports --tp 1, 2, or 4 (got {d})\n", .{tp_world});
                         return error.InvalidArgs;
                     }
                     const q4_max_seq: u32 = @intCast(max_seq_len_opt orelse @min(@as(usize, 8192), active_model_cfg.max_position_embeddings));
                     const q4_chunk: u32 = @intCast(prefill_chunk_opt orelse 256);
                     const q4_kv_mode = kv_cache_mode_opt orelse .fp16;
-                    const q4_est_t = try qwen4_runner.estimateServingVramFromPackEx(allocator, pfp, q4_max_seq, q4_chunk, 0, q4_kv_mode);
-                    _ = cli_serve.waitForVramDrain(
-                        io,
-                        allocator,
-                        topo.gpus[0].drm_render_minor,
-                        topo.gpus[0].vram_bytes,
-                        q4_est_t.weights_bytes + q4_est_t.scratch_bytes + q4_est_t.per_slot_bytes,
-                        512 * 1024 * 1024,
-                    );
-                    try qwen4_e2e_test.runRealQwen4SuiteEx(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, ple_storage, q4_kv_mode, out);
+                    const q4_est_t = try qwen4_runner.estimateServingVramFromPackTp(allocator, pfp, q4_max_seq, q4_chunk, 0, q4_kv_mode, tp_world);
+                    for (0..tp_world) |r| {
+                        _ = cli_serve.waitForVramDrain(
+                            io,
+                            allocator,
+                            topo.gpus[r].drm_render_minor,
+                            topo.gpus[r].vram_bytes,
+                            q4_est_t.weights_bytes + q4_est_t.scratch_bytes + q4_est_t.per_slot_bytes,
+                            512 * 1024 * 1024,
+                        );
+                    }
+                    try qwen4_e2e_test.runRealQwen4SuiteTp(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, ple_storage, q4_kv_mode, tp_world, topo, gpu_list.items, out);
                 }
                 if ((run_test_server or run_serve) and active_model_cfg.arch == .qwen4_moe) {
                     try cli_serve.runQwen4ServeOrLoopback(.{
@@ -1116,6 +1123,7 @@ pub fn main(init: std.process.Init) !void {
                         .active_model_cfg = active_model_cfg,
                         .default_eos_id = default_eos_id,
                         .tp_world = tp_world,
+                        .gpu_ids = gpu_list.items,
                         .gpu_mem_util = gpu_mem_util,
                         .max_seq_len_opt = max_seq_len_opt,
                         .prefill_chunk_opt = prefill_chunk_opt,
@@ -1290,6 +1298,9 @@ pub fn main(init: std.process.Init) !void {
     if (run_test_qwen4_megakernel) {
         try qwen4_e2e_test.runTestQwen4Megakernel(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
+    if (run_test_qwen4_tp) {
+        try qwen4_tp_test.runTestQwen4Tp(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, gpu_list.items, out);
+    }
 
     if (run_test_ebpf) {
         const bpf_path: []const u8 = if (std.Io.Dir.cwd().statFile(io, "zig-out/ebpf/kfd_watch.bpf.o", .{})) |_|
@@ -1361,6 +1372,7 @@ test {
     _ = qwen4_test;
     _ = qwen4_e2e_test;
     _ = @import("model/qwen4/megakernel.zig");
+    _ = qwen4_tp_test;
     _ = model_pack;
     _ = pack_inkling2;
     _ = pack_inkling2_test;
