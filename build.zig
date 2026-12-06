@@ -130,6 +130,8 @@ pub fn build(b: *std.Build) void {
     const is_rdna3 = std.mem.startsWith(u8, gpu_arch, "gfx11");
     const DOT2_F16 = "v_dot2c_f32_f16|v_dot2_f32_f16|v_dot2acc_f32_f16";
     const DOT4_I8 = "v_dot4c_i32_i8|v_dot4_i32_i8|v_dot4_i32_iu8";
+    const WMMA_F16 = "v_wmma_f32_16x16x16_f16";
+    const WMMA_IU8 = "v_wmma_i32_16x16x16_iu8";
     const options = b.addOptions();
     options.addOption([]const u8, "gpu_arch", gpu_arch);
     const build_options_mod = options.createModule();
@@ -208,7 +210,7 @@ pub fn build(b: *std.Build) void {
         .{
             .name = "hix2_v5_gemm_a8",
             .max_vgprs = "192",
-            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .require_insns = if (is_rdna3) &.{ "v_perm_b32", WMMA_IU8 } else &.{ "v_perm_b32", DOT4_I8 },
             .forbid_insns = &.{"flat_load_"},
         },
     });
@@ -275,15 +277,15 @@ pub fn build(b: *std.Build) void {
 
     // Phase 3 Prefill Modules
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/dense_gemm.hip", "dense_gemm", isa_audit_step, &.{
-        .{ .name = "hix2_dense_gemm_128x128", .max_vgprs = "256", .require_insns = &.{DOT2_F16} },
-        .{ .name = "hix2_dense_gemm_64x128", .max_vgprs = "256", .require_insns = &.{DOT2_F16} },
+        .{ .name = "hix2_dense_gemm_128x128", .max_vgprs = "256", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16} },
+        .{ .name = "hix2_dense_gemm_64x128", .max_vgprs = "256", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16} },
     });
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/hi2_prefill_a8.hip", "hi2_prefill_a8", isa_audit_step, &.{
         .{ .name = "hix2_moe_router_topk8_prefill", .max_vgprs = "48" },
         .{ .name = "hix2_moe_sort_tiles_prefill", .max_vgprs = "48" },
         .{ .name = "hix2_moe_fwht_i8_prefill", .max_vgprs = "64" },
-        .{ .name = "hix2_moe_prefill_a8_v8", .max_vgprs = "256", .require_insns = &.{ DOT4_I8, "v_perm_b32" } },
+        .{ .name = "hix2_moe_prefill_a8_v8", .max_vgprs = "256", .require_insns = if (is_rdna3) &.{ WMMA_IU8, "v_perm_b32" } else &.{ DOT4_I8, "v_perm_b32" } },
     });
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/inkling2_prefill_attn.hip", "inkling2_prefill_attn", isa_audit_step, &.{
@@ -346,7 +348,7 @@ pub fn build(b: *std.Build) void {
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/inkling2_vit.hip", "inkling2_vit", isa_audit_step, &.{
         .{ .name = "hix2_vit_gather_patches", .max_vgprs = "48", .forbid_insns = &.{"flat_load_"} },
-        .{ .name = "hix2_vit_gemm", .max_vgprs = "256", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_"} },
+        .{ .name = "hix2_vit_gemm", .max_vgprs = "256", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16}, .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_vit_embed", .max_vgprs = "128", .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_vit_layernorm", .max_vgprs = "128", .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_vit_rope_tables", .max_vgprs = "48", .forbid_insns = &.{"flat_load_"} },

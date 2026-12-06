@@ -1,5 +1,6 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_wmma.h"
 
 using u32x2 = uint32_t __attribute__((ext_vector_type(2)));
 using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
@@ -131,7 +132,22 @@ __device__ __forceinline__ void dense_gemm_impl(const Hix2DenseGemmArgs& p) {
     const bool k_tail = (K & (BK - 1)) != 0;
 
     const int w0 = __builtin_amdgcn_readfirstlane(tid) & ~31;
+#if defined(HIX2_RDNA3)
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int wm = wave >> 1;
+    const int wn = wave & 1;
+    constexpr int WM = (BM / 2) / 16;
+    constexpr int WN = (BN / 2) / 16;
+    const bool wave_live = (m0 + wm * (BM / 2) < M) && (n0 + wn * (BN / 2) < N);
+    (void)w0;
+    (void)swa;
+    (void)swb;
+    (void)frag_off;
+#else
     const bool wave_live = (m0 + w0 / TX < M) && (n0 + ((TX >= 32) ? (w0 % TX) : 0) < N);
+#endif
 
     uint32_t aoff[A_PER_T], boff[B_PER_T];
     #pragma unroll
@@ -206,16 +222,58 @@ __device__ __forceinline__ void dense_gemm_impl(const Hix2DenseGemmArgs& p) {
             const int c = tid + v * T;
             if (B_PER_T * T == P::B_CHUNKS || c < P::B_CHUNKS) {
                 char* dst = bs + store_off(c / CPR, c % CPR);
+#if defined(HIX2_RDNA3)
+                *reinterpret_cast<u32x4*>(dst) = rb[v];
+#else
                 if constexpr (P::BROT == 0) {
                     *reinterpret_cast<u32x4*>(dst) = rb[v];
                 } else {
                     const u32x4 q = rb[v];
                     *reinterpret_cast<u32x4*>(dst) = u32x4{q[1], q[0], q[3], q[2]};
                 }
+#endif
             }
         }
     };
 
+#if defined(HIX2_RDNA3)
+    hix2_f32x8 acc[WM][WN];
+    #pragma unroll
+    for (int mi = 0; mi < WM; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < WN; ++ni) acc[mi][ni] = hix2_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+    auto compute = [&](int buf) {
+        const char* as = lds + buf * P::STAGE * 2;
+        const char* bs = as + P::A_LDS * 2;
+        const int m_base = wm * (BM / 2) + l16;
+        const int n_base = wn * (BN / 2) + l16;
+        #pragma unroll 1
+        for (int kk = 0; kk < BK; kk += 16) {
+            const int kcc = kk >> 3;
+            hix2_f16x16 af[WM];
+            #pragma unroll
+            for (int mi = 0; mi < WM; ++mi) {
+                const int r = m_base + mi * 16;
+                const v4u32 lo = *reinterpret_cast<const v4u32*>(as + store_off(r, kcc));
+                const v4u32 hi = *reinterpret_cast<const v4u32*>(as + store_off(r, kcc + 1));
+                af[mi] = hix2_wmma_pack_f16x16(lo, hi);
+            }
+            #pragma unroll
+            for (int ni = 0; ni < WN; ++ni) {
+                const int r = n_base + ni * 16;
+                const v4u32 lo = *reinterpret_cast<const v4u32*>(bs + store_off(r, kcc));
+                const v4u32 hi = *reinterpret_cast<const v4u32*>(bs + store_off(r, kcc + 1));
+                const hix2_f16x16 bf = hix2_wmma_pack_f16x16(lo, hi);
+                #pragma unroll
+                for (int mi = 0; mi < WM; ++mi) {
+                    acc[mi][ni] = hix2_wmma_f32_f16(af[mi], bf, acc[mi][ni]);
+                }
+            }
+        }
+    };
+#else
     float acc[TM][TN];
     #pragma unroll
     for (int i = 0; i < TM; ++i) {
@@ -249,6 +307,7 @@ __device__ __forceinline__ void dense_gemm_impl(const Hix2DenseGemmArgs& p) {
             }
         }
     };
+#endif
 
     auto run = [&](int buf) {
         if (!wave_live) return;
@@ -273,6 +332,47 @@ __device__ __forceinline__ void dense_gemm_impl(const Hix2DenseGemmArgs& p) {
         if (kt < nk) run(0);
     }
 
+#if defined(HIX2_RDNA3)
+    const int c_row_base = m0 + wm * (BM / 2);
+    const int c_col_base = n0 + wn * (BN / 2) + hix2_wmma_col(lane);
+    if (sg.out_f32 != 0u) {
+        float* C = reinterpret_cast<float*>(sg.out_va);
+        #pragma unroll
+        for (int ni = 0; ni < WN; ++ni) {
+            const int col = c_col_base + ni * 16;
+            if (col < N) {
+                #pragma unroll
+                for (int mi = 0; mi < WM; ++mi) {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int row = c_row_base + mi * 16 + hix2_wmma_row(lane, i);
+                        if (row < M) {
+                            C[static_cast<size_t>(row) * ldo + col] = acc[mi][ni][i];
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        uint16_t* C = reinterpret_cast<uint16_t*>(sg.out_va);
+        #pragma unroll
+        for (int ni = 0; ni < WN; ++ni) {
+            const int col = c_col_base + ni * 16;
+            if (col < N) {
+                #pragma unroll
+                for (int mi = 0; mi < WM; ++mi) {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int row = c_row_base + mi * 16 + hix2_wmma_row(lane, i);
+                        if (row < M) {
+                            C[static_cast<size_t>(row) * ldo + col] = hix2_f2h_bits(acc[mi][ni][i]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+#else
     if (sg.out_f32 != 0u) {
         float* C = reinterpret_cast<float*>(sg.out_va);
         #pragma unroll
@@ -304,6 +404,7 @@ __device__ __forceinline__ void dense_gemm_impl(const Hix2DenseGemmArgs& p) {
             }
         }
     }
+#endif
 }
 
 extern "C" __global__ __launch_bounds__(D128x128::T)
