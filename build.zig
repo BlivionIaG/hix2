@@ -66,6 +66,8 @@ fn buildHipHsacoModule(
     });
     s_cmd.addArg("-I");
     s_cmd.addDirectoryArg(b.path("abi"));
+    s_cmd.addArg("-I");
+    s_cmd.addDirectoryArg(b.path("kernels/hip"));
     s_cmd.addFileArg(b.path(src_rel));
     s_cmd.addArg("-o");
     const s_file = s_cmd.addOutputFileArg(b.fmt("{s}.s", .{stem}));
