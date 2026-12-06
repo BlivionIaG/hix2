@@ -1983,7 +1983,7 @@ fn testSoftcapArgmaxMultiWgSuite(
     var s: u32 = 0x9001;
     for (logits_host, 0..) |*v, i| {
         const r = @as(i32, @intCast(xs32(&s) % 2000)) - 1000;
-        v.* = @floatFromInt(r);
+        v.* = @as(f32, @floatFromInt(r)) * 0.01;
         if (i == 12345 or i == 54321) v.* = 15.75; // Tie-break check (must select smaller index 12345!)
     }
 
