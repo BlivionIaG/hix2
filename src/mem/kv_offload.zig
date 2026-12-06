@@ -558,6 +558,20 @@ pub const KvOffloadStore = struct {
         allocator.free(swapped.tiers);
         swapped.* = .{};
     }
+
+    pub fn freeSwappedSeq(self: *KvOffloadStore, allocator: std.mem.Allocator, swapped: *SwappedSeq) void {
+        for (0..swapped.num_blocks) |i| {
+            if (swapped.slots[i] == vpage.NONE) continue;
+            switch (swapped.tiers[i]) {
+                .ram => self.freeRamSlot(swapped.slots[i]),
+                .disk => self.freeDiskSlot(swapped.slots[i]),
+                else => {},
+            }
+        }
+        if (swapped.slots.len > 0) allocator.free(swapped.slots);
+        if (swapped.tiers.len > 0) allocator.free(swapped.tiers);
+        swapped.* = .{};
+    }
 };
 
 fn testFillBlock(buf: []u8, layer_idx: usize, block_id: usize, tag: u32) void {

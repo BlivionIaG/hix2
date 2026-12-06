@@ -55,6 +55,43 @@ fn runPromptAndCollect(
     return out_toks.toOwnedSlice(allocator);
 }
 
+fn runTwoStaggeredAndCollect(
+    allocator: std.mem.Allocator,
+    eng: *cb.ContinuousBatchEngine,
+    prompt0: []const u32,
+    prompt1: []const u32,
+    max_tokens: u32,
+    pre_steps: usize,
+) !struct { tok0: []u32, tok1: []u32 } {
+    var out0 = std.ArrayList(u32).empty;
+    errdefer out0.deinit(allocator);
+    var out1 = std.ArrayList(u32).empty;
+    errdefer out1.deinit(allocator);
+
+    const r0 = try eng.enqueue(prompt0, &.{}, .{ .max_tokens = max_tokens, .temperature = 0.0 }, null);
+    for (0..pre_steps) |_| {
+        _ = try eng.step();
+        const ds = try eng.takeDeltas(allocator);
+        defer allocator.free(ds);
+        for (ds) |d| {
+            if (d.req_id == r0) try out0.append(allocator, d.token_id);
+        }
+    }
+    const r1 = try eng.enqueue(prompt1, &.{}, .{ .max_tokens = max_tokens, .temperature = 0.0 }, null);
+    while (try eng.step()) {
+        const ds = try eng.takeDeltas(allocator);
+        defer allocator.free(ds);
+        for (ds) |d| {
+            if (d.req_id == r0) try out0.append(allocator, d.token_id);
+            if (d.req_id == r1) try out1.append(allocator, d.token_id);
+        }
+    }
+    return .{
+        .tok0 = try out0.toOwnedSlice(allocator),
+        .tok1 = try out1.toOwnedSlice(allocator),
+    };
+}
+
 pub fn runTestKvOffload(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -319,5 +356,82 @@ pub fn runTestKvOffload(
             eng.total_radix_hits,
             eng.total_radix_evictions,
         });
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Live Preemption Swap-Out / Swap-In E2E Parity (VRAM Pressure on .decoding slot)
+    // -----------------------------------------------------------------------
+    {
+        var p0: [112]u32 = undefined;
+        var p1: [112]u32 = undefined;
+        for (0..112) |i| {
+            p0[i] = @intCast((i * 19 + 23) % (decode.VOCAB_SIZE - 32) + 8);
+            p1[i] = @intCast((i * 37 + 151) % (decode.VOCAB_SIZE - 32) + 8);
+        }
+
+        const base = blk: {
+            var eng_base = try cb.ContinuousBatchEngine.initWithConfig(allocator, device, q_compute, mem_kind, .{
+                .kv_mode = .int8_per32,
+                .speculator_mode = .none,
+                .prefill_chunk = 32,
+                .blocks_per_visit = 64,
+                .max_seq_len = 512,
+                .max_active_seqs = 2,
+            }, p3_k, bk, null);
+            defer eng_base.deinit();
+
+            const res = try runTwoStaggeredAndCollect(allocator, &eng_base, &p0, &p1, 20, 5);
+            if (eng_base.total_preemptions != 0) {
+                allocator.free(res.tok0);
+                allocator.free(res.tok1);
+                return error.VerificationFailed;
+            }
+            break :blk res;
+        };
+        defer allocator.free(base.tok0);
+        defer allocator.free(base.tok1);
+
+        var eng_swap = try cb.ContinuousBatchEngine.initWithConfig(allocator, device, q_compute, mem_kind, .{
+            .kv_mode = .int8_per32,
+            .speculator_mode = .none,
+            .prefill_chunk = 32,
+            .blocks_per_visit = 16,
+            .max_seq_len = 512,
+            .max_active_seqs = 2,
+            .kv_offload_ram_mb = 16,
+        }, p3_k, bk, null);
+        defer eng_swap.deinit();
+
+        const swapped = try runTwoStaggeredAndCollect(allocator, &eng_swap, &p0, &p1, 20, 5);
+        defer allocator.free(swapped.tok0);
+        defer allocator.free(swapped.tok1);
+
+        if (eng_swap.total_preemptions == 0 or eng_swap.total_seq_swaps_out == 0 or eng_swap.total_seq_swaps_in == 0) {
+            try out.print(
+                "[FAIL] kv_offload_live_preempt_swap: preempts={d} swap_out={d} swap_in={d}\n",
+                .{ eng_swap.total_preemptions, eng_swap.total_seq_swaps_out, eng_swap.total_seq_swaps_in },
+            );
+            return error.VerificationFailed;
+        }
+        if (!std.mem.eql(u32, base.tok0, swapped.tok0) or !std.mem.eql(u32, base.tok1, swapped.tok1)) {
+            try out.print("[FAIL] kv_offload_live_preempt_swap: token mismatch vs unpreempted baseline\n", .{});
+            return error.VerificationFailed;
+        }
+        eng_swap.clearRadixCache();
+        if (eng_swap.m.pager.freeBlocksRemaining(5) != 16) {
+            try out.print("[FAIL] kv_offload_live_preempt_swap: VRAM block leak ({d}/16)\n", .{eng_swap.m.pager.freeBlocksRemaining(5)});
+            return error.VerificationFailed;
+        }
+
+        try out.print(
+            "[PASS] kv_offload_live_preempt_swap (preempts={d} swaps_out={d} swaps_in={d} ram_free={d}/{d}): exact=true\n",
+            .{
+                eng_swap.total_preemptions,
+                eng_swap.total_seq_swaps_out,
+                eng_swap.total_seq_swaps_in,
+                eng_swap.kv_offload.?.store.freeRamSlots(),
+                eng_swap.kv_offload.?.store.num_ram_slots,
+            },
+        );
     }
 }
