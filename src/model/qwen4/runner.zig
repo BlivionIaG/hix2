@@ -320,6 +320,12 @@ pub fn moeMaxCtas(pairs: u32, n_exp: u32, bm: u32) u32 {
 }
 
 fn computeScratchSizes(mc: *const model_config.ModelConfig, max_seq: usize, max_m: usize) [57]usize {
+    return computeScratchSizesEx(mc, max_seq, max_m, 1);
+}
+
+fn computeScratchSizesEx(mc: *const model_config.ModelConfig, max_seq: usize, max_m: usize, max_active_seqs: usize) [57]usize {
+    const max_s: usize = @max(max_active_seqs, 1);
+    const max_split_toks: usize = @max(@min(max_m, max_s * 4), 4);
     const H: usize = @intCast(mc.hidden_size);
     const HC: usize = @intCast(mc.hc_count);
     const HCH: usize = HC * H;
@@ -380,8 +386,8 @@ fn computeScratchSizes(mc: *const model_config.ModelConfig, max_seq: usize, max_
         max_m * max_sel * 4,
         max_m * 4,
         max_m * h_q * D * 2,
-        4 * h_q * 8 * 2 * 4, // qsa_split_ml
-        4 * h_q * 8 * D * 4, // qsa_split_acc
+        max_split_toks * h_q * 8 * 2 * 4, // qsa_split_ml
+        max_split_toks * h_q * 8 * D * 4, // qsa_split_acc
         max_pairs * 4,
         max_pairs * 4,
         max_pairs * 4,
@@ -399,11 +405,11 @@ fn computeScratchSizes(mc: *const model_config.ModelConfig, max_seq: usize, max_
         max_pairs * H * 2,
         max_m * 2 * sh_inter * 2,
         max_m * H * 2,
-        H * 2,
-        vocab_size * 4,
-        64,
-        64 * 4, // argmax_part_val
-        64 * 4, // argmax_part_idx
+        max_s * H * 2,
+        max_s * vocab_size * 4,
+        @max(max_s * 4, 64),
+        max_s * 64 * 4, // argmax_part_val
+        max_s * 64 * 4, // argmax_part_idx
         hi2_v5.V5_SPLITK_MAX_ELEMS * 4,
         @max(top_k, 8) * 4,
         @max(top_k, 8) * 4,
@@ -411,7 +417,11 @@ fn computeScratchSizes(mc: *const model_config.ModelConfig, max_seq: usize, max_
 }
 
 fn computeScratchVramBytes(mc: *const model_config.ModelConfig, max_seq: usize, max_m: usize) usize {
-    const scratch_sizes = computeScratchSizes(mc, max_seq, max_m);
+    return computeScratchVramBytesEx(mc, max_seq, max_m, 1);
+}
+
+fn computeScratchVramBytesEx(mc: *const model_config.ModelConfig, max_seq: usize, max_m: usize, max_active_seqs: usize) usize {
+    const scratch_sizes = computeScratchSizesEx(mc, max_seq, max_m, max_active_seqs);
     var scratch_bytes: usize = 64 * 1024;
     for (scratch_sizes) |sz| scratch_bytes += std.mem.alignForward(usize, @max(sz, 64), 256) + 256;
     return scratch_bytes;
@@ -1136,6 +1146,290 @@ pub const Qwen4Scratch = struct {
     pred_rwts: arena_mod.VramSlice,
 };
 
+pub const BatchSeqItem = struct {
+    sl: *const Qwen4SeqSlot,
+    tokens: []const u32,
+    pos_start: u32,
+    do_sample: bool,
+    sampling: api.SamplingParams = .{},
+};
+
+const PleSeqSlice = struct {
+    history_ptr: [*]const u32,
+    history_len: usize,
+    pos_start: u32,
+    tok_off: u32,
+    len: u32,
+};
+
+const PleWorker = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    w: *const Qwen4Weights,
+    disk_reader: ?*ngram.DiskPleReader,
+    host_ngram_rids: []u64,
+    ple_stage_bufs: [2]hal.GpuBuf,
+    ple_ready_sigs: []hal.Signal,
+    use_async: bool,
+
+    mutex: std.Io.Mutex = .init,
+    cv_work: std.Io.Condition = .init,
+    cv_done: std.Io.Condition = .init,
+    stop: bool = false,
+    has_job: bool = false,
+    busy: bool = false,
+    job_buf_idx: u8 = 0,
+    job_m_tot: u32 = 0,
+    job_ple_e_stride: usize = 0,
+    job_ng_eos: u32 = 0,
+    job_items: []PleSeqSlice,
+    job_n_items: usize = 0,
+    last_err: ?anyerror = null,
+    thread: ?std.Thread = null,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        w: *const Qwen4Weights,
+        disk_reader: ?*ngram.DiskPleReader,
+        host_ngram_rids: []u64,
+        max_active_seqs: usize,
+        stage_bytes: usize,
+    ) !*PleWorker {
+        const pw = try allocator.create(PleWorker);
+        errdefer allocator.destroy(pw);
+
+        const max_s = @max(max_active_seqs, 1);
+        const job_items = try allocator.alloc(PleSeqSlice, max_s);
+        errdefer allocator.free(job_items);
+
+        const num_ple = w.num_ple_layers;
+        var stage0: hal.GpuBuf = .{ .va = 0, .size = 0, .handle = 0, .host_ptr = null, .kind = .host_pinned, .dev_idx = 0 };
+        var stage1: hal.GpuBuf = .{ .va = 0, .size = 0, .handle = 0, .host_ptr = null, .kind = .host_pinned, .dev_idx = 0 };
+        var sigs: []hal.Signal = &.{};
+        var use_async = false;
+
+        if (num_ple > 0) {
+            sigs = try allocator.alloc(hal.Signal, num_ple);
+            errdefer allocator.free(sigs);
+            var sigs_inited: usize = 0;
+            errdefer {
+                for (sigs[0..sigs_inited]) |s| device.freeSignal(0, s);
+            }
+            for (sigs) |*s| {
+                s.* = try device.allocSignal(0);
+                sigs_inited += 1;
+            }
+            if (sigs[0].host_ptr != null and sigs[0].handle_va != 0) {
+                stage0 = try device.allocMem(0, stage_bytes, .host_pinned);
+                errdefer device.freeMem(stage0);
+                stage1 = try device.allocMem(0, stage_bytes, .host_pinned);
+                errdefer device.freeMem(stage1);
+                if (stage0.host_ptr != null and stage1.host_ptr != null) {
+                    use_async = true;
+                } else {
+                    device.freeMem(stage1);
+                    device.freeMem(stage0);
+                    stage0.size = 0;
+                    stage1.size = 0;
+                }
+            }
+        }
+
+        pw.* = .{
+            .allocator = allocator,
+            .io = io,
+            .w = w,
+            .disk_reader = disk_reader,
+            .host_ngram_rids = host_ngram_rids,
+            .ple_stage_bufs = .{ stage0, stage1 },
+            .ple_ready_sigs = sigs,
+            .use_async = use_async,
+            .job_items = job_items,
+        };
+        return pw;
+    }
+
+    fn stopAndJoin(self: *PleWorker) void {
+        self.mutex.lockUncancelable(self.io);
+        self.stop = true;
+        self.cv_work.signal(self.io);
+        self.mutex.unlock(self.io);
+        if (self.thread) |thr| {
+            thr.join();
+            self.thread = null;
+        }
+    }
+
+    fn freeGpuAndDestroy(self: *PleWorker, device: hal.DeviceHAL, gpu_idle: bool) void {
+        self.stopAndJoin();
+        if (gpu_idle) {
+            if (self.ple_stage_bufs[1].size > 0) device.freeMem(self.ple_stage_bufs[1]);
+            if (self.ple_stage_bufs[0].size > 0) device.freeMem(self.ple_stage_bufs[0]);
+            for (self.ple_ready_sigs) |s| device.freeSignal(0, s);
+        }
+        if (self.ple_ready_sigs.len > 0) self.allocator.free(self.ple_ready_sigs);
+        self.allocator.free(self.job_items);
+        self.allocator.destroy(self);
+    }
+
+    fn startJob(
+        self: *PleWorker,
+        buf_idx: u8,
+        m_tot: u32,
+        ple_e_stride: usize,
+        ng_eos: u32,
+        items: []const PleSeqSlice,
+    ) !void {
+        if (self.thread == null) {
+            self.thread = try std.Thread.spawn(.{}, run, .{self});
+        }
+        std.debug.assert(items.len <= self.job_items.len);
+        for (self.ple_ready_sigs) |sig| {
+            @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(sig.host_ptr.?))), 1, .release);
+        }
+        self.mutex.lockUncancelable(self.io);
+        std.debug.assert(!self.has_job and !self.busy);
+        self.job_buf_idx = buf_idx;
+        self.job_m_tot = m_tot;
+        self.job_ple_e_stride = ple_e_stride;
+        self.job_ng_eos = ng_eos;
+        @memcpy(self.job_items[0..items.len], items);
+        self.job_n_items = items.len;
+        self.last_err = null;
+        self.has_job = true;
+        self.cv_work.signal(self.io);
+        self.mutex.unlock(self.io);
+    }
+
+    fn waitDone(self: *PleWorker) !void {
+        self.mutex.lockUncancelable(self.io);
+        while (self.has_job or self.busy) {
+            self.cv_done.waitUncancelable(self.io, &self.mutex);
+        }
+        const err = self.last_err;
+        self.last_err = null;
+        self.mutex.unlock(self.io);
+        if (err) |e| return e;
+    }
+
+    fn gatherForJob(
+        self: *PleWorker,
+        buf_idx: u8,
+        m_tot: u32,
+        ple_e_stride: usize,
+        ng_eos: u32,
+        items: []const PleSeqSlice,
+    ) void {
+        const mc = &self.w.mc;
+        const ple_dim: usize = @intCast(mc.ple_embed_dim);
+        const rid_stride: usize = @as(usize, m_tot) * @as(usize, mc.ngram_size) * @as(usize, mc.heads_per_ngram);
+        const stage_hp = self.ple_stage_bufs[buf_idx].host_ptr.?;
+        var released: usize = 0;
+        var run_err: ?anyerror = null;
+
+        defer {
+            // Never leave GPU blocked on an unreleased host signal if a layer failed.
+            if (released < self.ple_ready_sigs.len) {
+                for (self.ple_ready_sigs[released..]) |sig| {
+                    @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(sig.host_ptr.?))), 0, .release);
+                }
+            }
+            self.mutex.lockUncancelable(self.io);
+            if (run_err) |e| self.last_err = e;
+            self.busy = false;
+            self.cv_done.broadcast(self.io);
+            self.mutex.unlock(self.io);
+        }
+
+        for (self.w.layers) |*lw| {
+            const pw = if (lw.ple) |*p| p else continue;
+            const n_ng_heads: usize = pw.ngram_offsets.len;
+            const rids_slice = self.host_ngram_rids[lw.ple_idx * rid_stride ..][0 .. @as(usize, m_tot) * n_ng_heads];
+            const dst_ptr: [*]u16 = @ptrCast(@alignCast(stage_hp + lw.ple_idx * ple_e_stride));
+            const e_slice = dst_ptr[0 .. @as(usize, m_tot) * ple_dim];
+
+            for (items) |it| {
+                const it_rids = rids_slice[@as(usize, it.tok_off) * n_ng_heads ..][0 .. @as(usize, it.len) * n_ng_heads];
+                ngram.computeNgramRowIdsFromHistory(
+                    it.history_ptr[0..it.history_len],
+                    it.pos_start,
+                    it.len,
+                    ng_eos,
+                    mc.ngram_size,
+                    mc.heads_per_ngram,
+                    pw.layer_multipliers,
+                    pw.ngram_vocab_sizes,
+                    pw.ngram_offsets,
+                    it_rids,
+                ) catch |e| {
+                    run_err = e;
+                    return;
+                };
+            }
+
+            switch (pw.ngram_backing) {
+                .ram => |rb| ngram.gatherInt8ShardsToF16(rids_slice, rb.views, pw.ngram_spec, e_slice) catch |e| {
+                    run_err = e;
+                    return;
+                },
+                .disk => |descs| {
+                    const job = [_]ngram.DiskPleReader.GatherJob{.{
+                        .row_ids = rids_slice,
+                        .shards = descs,
+                        .spec = pw.ngram_spec,
+                        .out_f16 = e_slice,
+                    }};
+                    self.disk_reader.?.gatherManyToF16(&job) catch |e| {
+                        run_err = e;
+                        return;
+                    };
+                },
+            }
+
+            asm volatile ("sfence" ::: .{ .memory = true });
+            const sig_ptr: *i64 = @ptrCast(@volatileCast(self.ple_ready_sigs[lw.ple_idx].host_ptr.?));
+            @atomicStore(i64, sig_ptr, 0, .release);
+            released = lw.ple_idx + 1;
+        }
+    }
+
+    fn run(self: *PleWorker) void {
+        while (true) {
+            self.mutex.lockUncancelable(self.io);
+            while (!self.has_job and !self.stop) {
+                self.cv_work.waitUncancelable(self.io, &self.mutex);
+            }
+            if (self.stop and !self.has_job) {
+                self.mutex.unlock(self.io);
+                return;
+            }
+            self.has_job = false;
+            self.busy = true;
+            const buf_idx = self.job_buf_idx;
+            const m_tot = self.job_m_tot;
+            const ple_e_stride = self.job_ple_e_stride;
+            const ng_eos = self.job_ng_eos;
+            const n_items = self.job_n_items;
+            self.mutex.unlock(self.io);
+
+            self.gatherForJob(buf_idx, m_tot, ple_e_stride, ng_eos, self.job_items[0..n_items]);
+        }
+    }
+};
+
+const StepCandidate = struct {
+    slot_idx: usize,
+    req_id: u64,
+    pos_start: u32,
+    len: u32,
+    is_decode: bool,
+    is_last: bool,
+    do_sample: bool,
+    sampling: api.SamplingParams,
+};
+
 pub const Qwen4Engine = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -1172,6 +1466,16 @@ pub const Qwen4Engine = struct {
     host_rids: []u32,
     host_pred_rids: []u32,
     host_uniq_eids: []u32,
+    host_batch_toks: []u32,
+    host_batch_out_toks: []u32,
+    batch_tok_offs: []u32,
+    batch_sample_idx: []u32,
+    batch_ple_slices: []PleSeqSlice,
+    batch_items: []BatchSeqItem,
+    batch_cands: []StepCandidate,
+    ple_worker: *PleWorker,
+    ple_buf_idx: u8 = 0,
+    max_split_toks: u32 = 4,
     disk_ple_jobs: []ngram.DiskPleReader.GatherJob,
     disk_ple_reader: ?ngram.DiskPleReader = null,
     total_radix_hits: u64 = 0,
@@ -1269,6 +1573,7 @@ pub const Qwen4Engine = struct {
 
         const max_ngram_heads: usize = @as(usize, @intCast(mc.ngram_size)) * @as(usize, @intCast(mc.heads_per_ngram));
         const num_ple_slices: usize = @max(@as(usize, 1), weights.num_ple_layers);
+        const ple_stage_bytes: usize = num_ple_slices * pleEStrideBytes(max_m, @max(H, @as(usize, @intCast(mc.ple_embed_dim))));
         const host_ngram_rids = try allocator.alloc(u64, num_ple_slices * max_m * @max(@as(usize, 1), max_ngram_heads));
         errdefer allocator.free(host_ngram_rids);
         const ple_emb_dim: usize = @max(H, @as(usize, @intCast(mc.ple_embed_dim)));
@@ -1280,8 +1585,35 @@ pub const Qwen4Engine = struct {
         errdefer allocator.free(host_pred_rids);
         const host_uniq_eids = try allocator.alloc(u32, @max(max_pairs, 1));
         errdefer allocator.free(host_uniq_eids);
+        const max_s: usize = @max(cfg.max_active_seqs, 1);
+        const max_split_toks: usize = @max(@min(max_m, max_s * 4), 4);
+        const host_batch_toks = try allocator.alloc(u32, @max(max_m, 1));
+        errdefer allocator.free(host_batch_toks);
+        const host_batch_out_toks = try allocator.alloc(u32, max_s);
+        errdefer allocator.free(host_batch_out_toks);
+        const batch_tok_offs = try allocator.alloc(u32, max_s);
+        errdefer allocator.free(batch_tok_offs);
+        const batch_sample_idx = try allocator.alloc(u32, max_s);
+        errdefer allocator.free(batch_sample_idx);
+        const batch_ple_slices = try allocator.alloc(PleSeqSlice, max_s);
+        errdefer allocator.free(batch_ple_slices);
+        const batch_items = try allocator.alloc(BatchSeqItem, max_s);
+        errdefer allocator.free(batch_items);
+        const batch_cands = try allocator.alloc(StepCandidate, max_s);
+        errdefer allocator.free(batch_cands);
         const disk_ple_jobs = try allocator.alloc(ngram.DiskPleReader.GatherJob, num_ple_slices);
         errdefer allocator.free(disk_ple_jobs);
+        const ple_worker = try PleWorker.init(
+            allocator,
+            io,
+            device,
+            &weights,
+            null,
+            host_ngram_rids,
+            cfg.max_active_seqs,
+            ple_stage_bytes,
+        );
+        errdefer ple_worker.freeGpuAndDestroy(device, true);
 
         const non_kv_per_slot =
             weights.num_ple_layers * (std.mem.alignForward(usize, ple_st_sz, 256) + 256) +
@@ -1393,7 +1725,7 @@ pub const Qwen4Engine = struct {
 
         const qsa_score_stride = max_seq / i_comp + 1;
         const x_i8_max_cols = @max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, @max(inter, sh_inter)))));
-        const scratch_bytes = computeScratchVramBytes(mc, max_seq, max_m);
+        const scratch_bytes = computeScratchVramBytesEx(mc, max_seq, max_m, cfg.max_active_seqs);
 
         var scratch_arena = try arena_mod.VramArena.init(device, 0, scratch_bytes, mem_kind);
         errdefer scratch_arena.deinit(device);
@@ -1429,8 +1761,8 @@ pub const Qwen4Engine = struct {
             .qsa_sel_blocks = try scratch_arena.alloc(max_m * max_sel * 4, 256),
             .qsa_sel_counts = try scratch_arena.alloc(max_m * 4, 256),
             .qsa_attn_out = try scratch_arena.alloc(max_m * h_q * D * 2, 256),
-            .qsa_split_ml = try scratch_arena.alloc(4 * h_q * 8 * 2 * 4, 256),
-            .qsa_split_acc = try scratch_arena.alloc(4 * h_q * 8 * D * 4, 256),
+            .qsa_split_ml = try scratch_arena.alloc(max_split_toks * h_q * 8 * 2 * 4, 256),
+            .qsa_split_acc = try scratch_arena.alloc(max_split_toks * h_q * 8 * D * 4, 256),
             .rids = try scratch_arena.alloc(max_pairs * 4, 256),
             .rwts = try scratch_arena.alloc(max_pairs * 4, 256),
             .srt = try scratch_arena.alloc(max_pairs * 4, 256),
@@ -1448,11 +1780,11 @@ pub const Qwen4Engine = struct {
             .r_out = try scratch_arena.alloc(max_pairs * H * 2, 256),
             .sh_gu = try scratch_arena.alloc(max_m * 2 * sh_inter * 2, 256),
             .sh_out = try scratch_arena.alloc(max_m * H * 2, 256),
-            .final_h = try scratch_arena.alloc(H * 2, 256),
-            .logits = try scratch_arena.alloc(vocab_size * 4, 256),
-            .out_tok = try scratch_arena.alloc(64, 256),
-            .argmax_part_val = try scratch_arena.alloc(64 * 4, 256),
-            .argmax_part_idx = try scratch_arena.alloc(64 * 4, 256),
+            .final_h = try scratch_arena.alloc(max_s * H * 2, 256),
+            .logits = try scratch_arena.alloc(max_s * vocab_size * 4, 256),
+            .out_tok = try scratch_arena.alloc(@max(max_s * 4, 64), 256),
+            .argmax_part_val = try scratch_arena.alloc(max_s * 64 * 4, 256),
+            .argmax_part_idx = try scratch_arena.alloc(max_s * 64 * 4, 256),
             .v5_splitk_partial = try scratch_arena.alloc(hi2_v5.V5_SPLITK_MAX_ELEMS * 4, 256),
             .pred_rids = try scratch_arena.alloc(@max(top_k, 8) * 4, 256),
             .pred_rwts = try scratch_arena.alloc(@max(top_k, 8) * 4, 256),
@@ -1484,9 +1816,20 @@ pub const Qwen4Engine = struct {
             .host_rids = host_rids,
             .host_pred_rids = host_pred_rids,
             .host_uniq_eids = host_uniq_eids,
+            .host_batch_toks = host_batch_toks,
+            .host_batch_out_toks = host_batch_out_toks,
+            .batch_tok_offs = batch_tok_offs,
+            .batch_sample_idx = batch_sample_idx,
+            .batch_ple_slices = batch_ple_slices,
+            .batch_items = batch_items,
+            .batch_cands = batch_cands,
+            .ple_worker = ple_worker,
+            .max_split_toks = @intCast(max_split_toks),
             .disk_ple_jobs = disk_ple_jobs,
             .disk_ple_reader = disk_ple_reader,
         };
+        eng.ple_worker.w = &eng.w;
+        eng.ple_worker.disk_reader = if (eng.disk_ple_reader) |*dr| dr else null;
         eng.setEosTokens(mc.eosTokenSlice());
         return eng;
     }
@@ -1518,6 +1861,7 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn deinit(self: *Qwen4Engine) void {
+        self.ple_worker.stopAndJoin();
         var gpu_idle = true;
         self.device.submitBarrier(self.q, &.{}, &self.drain_sig) catch {
             gpu_idle = false;
@@ -1548,11 +1892,19 @@ pub const Qwen4Engine = struct {
             self.allocator.free(sl.qsa_idx_k_comp);
         }
         self.allocator.free(self.slots);
+        self.ple_worker.freeGpuAndDestroy(self.device, gpu_idle);
         self.allocator.free(self.host_ngram_rids);
         self.allocator.free(self.host_ngram_f16);
         self.allocator.free(self.host_rids);
         self.allocator.free(self.host_pred_rids);
         self.allocator.free(self.host_uniq_eids);
+        self.allocator.free(self.host_batch_toks);
+        self.allocator.free(self.host_batch_out_toks);
+        self.allocator.free(self.batch_tok_offs);
+        self.allocator.free(self.batch_sample_idx);
+        self.allocator.free(self.batch_ple_slices);
+        self.allocator.free(self.batch_items);
+        self.allocator.free(self.batch_cands);
         self.allocator.free(self.disk_ple_jobs);
         if (self.disk_ple_reader) |*dr| dr.deinit();
         if (self.kv_offload) |*kvo| {
@@ -2410,19 +2762,35 @@ pub const Qwen4Engine = struct {
         try self.device.submitKernelEx(self.q, self.k.hc_up_gate_mix, .{ (H + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
     }
 
-    /// Runs `[pos_start .. pos_start + tokens.len]` through all Qwen4 layers for `sl`.
-    /// Assumes `sl.history.items` already contains `0 .. pos_start + tokens.len`.
-    pub fn forwardChunk(
+    /// Runs a contiguous/ragged batch of `BatchSeqItem`s in a single weight pass.
+    /// Token-independent layers run batched across all `sum(tokens.len)` tokens; the
+    /// per-sequence stateful kernels (PLE conv, GDN conv+recurrence, QSA index/prep/attn,
+    /// and final mixer/sampling) dispatch across disjoint state/slices in parallel.
+    pub fn forwardBatch(
         self: *Qwen4Engine,
-        sl: *const Qwen4SeqSlot,
-        tokens: []const u32,
-        pos_start: u32,
-        do_sample: bool,
-        sampling: api.SamplingParams,
-    ) !u32 {
+        items: []const BatchSeqItem,
+        out_tokens: []u32,
+    ) !void {
+        if (items.len == 0 or items.len > self.cfg.max_active_seqs or out_tokens.len < items.len) {
+            return error.InvalidBatchSize;
+        }
+        @memset(out_tokens[0..items.len], 0);
+
         const mc = &self.w.mc;
-        const m: u32 = @intCast(tokens.len);
-        if (m == 0 or m > self.cfg.max_chunk) return error.InvalidChunkSize;
+        const max_seq: u32 = self.cfg.max_seq_len;
+        var m_tot: u32 = 0;
+        var n_sample: u32 = 0;
+        for (items, 0..) |it, bi| {
+            const len_i: u32 = @intCast(it.tokens.len);
+            if (len_i == 0 or m_tot + len_i > self.cfg.max_chunk) return error.InvalidChunkSize;
+            self.batch_tok_offs[bi] = m_tot;
+            @memcpy(self.host_batch_toks[m_tot .. m_tot + len_i], it.tokens);
+            m_tot += len_i;
+            if (it.do_sample) {
+                self.batch_sample_idx[n_sample] = @intCast(bi);
+                n_sample += 1;
+            }
+        }
 
         const H: u32 = mc.hidden_size;
         const HC: u32 = mc.hc_count;
@@ -2443,60 +2811,83 @@ pub const Qwen4Engine = struct {
         const i_d: u32 = mc.indexer_head_dim;
         const i_comp: u32 = mc.indexer_compress_ratio;
         const max_sel: u32 = @max(@as(u32, 1), mc.indexer_budget / i_comp);
+        const qsa_score_stride: u64 = @as(u64, max_seq) / @as(u64, @max(@as(u32, 1), i_comp)) + 1;
         const top_k: u32 = mc.num_experts_per_tok;
         const n_exp: u32 = mc.n_routed_experts;
         const vocab_size: u32 = mc.vocab_size;
-        const seq_len_total: u32 = pos_start + m;
         const ng_eos: u32 = self.w.mc.eos_token_id orelse qwen4_cfg.Qwen4Defaults.eos_token_id;
         const q_scale_gdn: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(d_k))));
         const attn_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
         const idx_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(i_d))));
 
         if (self.kv_pager) |*kp| {
-            try kp.ensureRangeAllLayers(sl.slot_idx, pos_start, tokens.len);
+            for (items) |it| {
+                try kp.ensureRangeAllLayers(it.sl.slot_idx, it.pos_start, it.tokens.len);
+            }
             try kp.syncTablesToDevice(self.device, &self.state_arena);
         }
 
-        try self.scratch_arena.copyIn(self.device, self.scratch.tok_ids, std.mem.sliceAsBytes(tokens));
+        try self.scratch_arena.copyIn(self.device, self.scratch.tok_ids, std.mem.sliceAsBytes(self.host_batch_toks[0..m_tot]));
 
-        // PLE n-gram embeddings for every PLE layer of this chunk are gathered on the host and
-        // uploaded in one copy into per-layer `ple_e` slices BEFORE any kernel is queued: the
-        // queue is idle here (the previous forwardChunk ended on a signal wait), so the BAR write
-        // cannot race a kernel still reading `ple_e`, and the 40-layer submit loop below never
-        // stops for host I/O.
         const ple_dim: usize = mc.ple_embed_dim;
-        const ple_e_stride: usize = pleEStrideBytes(m, ple_dim);
+        const ple_e_stride: usize = pleEStrideBytes(m_tot, ple_dim);
+        var ple_e_base_va: u64 = self.scratch.ple_e.va;
+        var ple_async_active = false;
+        defer if (ple_async_active) {
+            self.ple_worker.waitDone() catch {};
+        };
+
         if (self.w.num_ple_layers > 0) {
-            const rid_stride: usize = @as(usize, m) * @as(usize, mc.ngram_size) * @as(usize, mc.heads_per_ngram);
-            var n_disk: usize = 0;
-            for (self.w.layers) |*lw| {
-                const pw = if (lw.ple) |*p| p else continue;
-                const n_ng_heads: usize = pw.ngram_offsets.len;
-                const rids_slice = self.host_ngram_rids[lw.ple_idx * rid_stride ..][0 .. @as(usize, m) * n_ng_heads];
-                const e_slice = self.host_ngram_f16[lw.ple_idx * (ple_e_stride / 2) ..][0 .. @as(usize, m) * ple_dim];
-                try ngram.computeNgramRowIdsFromHistory(
-                    sl.history.items,
-                    pos_start,
-                    m,
-                    ng_eos,
-                    mc.ngram_size,
-                    mc.heads_per_ngram,
-                    pw.layer_multipliers,
-                    pw.ngram_vocab_sizes,
-                    pw.ngram_offsets,
-                    rids_slice,
-                );
-                switch (pw.ngram_backing) {
-                    .ram => |rb| try ngram.gatherInt8ShardsToF16(rids_slice, rb.views, pw.ngram_spec, e_slice),
-                    .disk => |descs| {
-                        self.disk_ple_jobs[n_disk] = .{ .row_ids = rids_slice, .shards = descs, .spec = pw.ngram_spec, .out_f16 = e_slice };
-                        n_disk += 1;
-                    },
+            if (self.ple_worker.use_async) {
+                const buf_idx = self.ple_buf_idx;
+                self.ple_buf_idx ^= 1;
+                for (items, 0..) |it, bi| {
+                    self.batch_ple_slices[bi] = .{
+                        .history_ptr = it.sl.history.items.ptr,
+                        .history_len = it.sl.history.items.len,
+                        .pos_start = it.pos_start,
+                        .tok_off = self.batch_tok_offs[bi],
+                        .len = @intCast(it.tokens.len),
+                    };
                 }
+                try self.ple_worker.startJob(buf_idx, m_tot, ple_e_stride, ng_eos, self.batch_ple_slices[0..items.len]);
+                ple_async_active = true;
+                ple_e_base_va = self.ple_worker.ple_stage_bufs[buf_idx].va;
+            } else {
+                const rid_stride: usize = @as(usize, m_tot) * @as(usize, mc.ngram_size) * @as(usize, mc.heads_per_ngram);
+                var n_disk: usize = 0;
+                for (self.w.layers) |*lw| {
+                    const pw = if (lw.ple) |*p| p else continue;
+                    const n_ng_heads: usize = pw.ngram_offsets.len;
+                    const rids_slice = self.host_ngram_rids[lw.ple_idx * rid_stride ..][0 .. @as(usize, m_tot) * n_ng_heads];
+                    const e_slice = self.host_ngram_f16[lw.ple_idx * (ple_e_stride / 2) ..][0 .. @as(usize, m_tot) * ple_dim];
+                    for (items, 0..) |it, bi| {
+                        const it_rids = rids_slice[@as(usize, self.batch_tok_offs[bi]) * n_ng_heads ..][0 .. it.tokens.len * n_ng_heads];
+                        try ngram.computeNgramRowIdsFromHistory(
+                            it.sl.history.items,
+                            it.pos_start,
+                            it.tokens.len,
+                            ng_eos,
+                            mc.ngram_size,
+                            mc.heads_per_ngram,
+                            pw.layer_multipliers,
+                            pw.ngram_vocab_sizes,
+                            pw.ngram_offsets,
+                            it_rids,
+                        );
+                    }
+                    switch (pw.ngram_backing) {
+                        .ram => |rb| try ngram.gatherInt8ShardsToF16(rids_slice, rb.views, pw.ngram_spec, e_slice),
+                        .disk => |descs| {
+                            self.disk_ple_jobs[n_disk] = .{ .row_ids = rids_slice, .shards = descs, .spec = pw.ngram_spec, .out_f16 = e_slice };
+                            n_disk += 1;
+                        },
+                    }
+                }
+                if (n_disk > 0) try self.disk_ple_reader.?.gatherManyToF16(self.disk_ple_jobs[0..n_disk]);
+                const up_bytes = (self.w.num_ple_layers - 1) * ple_e_stride + @as(usize, m_tot) * ple_dim * 2;
+                try self.scratch_arena.copyIn(self.device, self.scratch.ple_e, std.mem.sliceAsBytes(self.host_ngram_f16)[0..up_bytes]);
             }
-            if (n_disk > 0) try self.disk_ple_reader.?.gatherManyToF16(self.disk_ple_jobs[0..n_disk]);
-            const up_bytes = (self.w.num_ple_layers - 1) * ple_e_stride + @as(usize, m) * ple_dim * 2;
-            try self.scratch_arena.copyIn(self.device, self.scratch.ple_e, std.mem.sliceAsBytes(self.host_ngram_f16)[0..up_bytes]);
         }
 
         const em_args = abi.Hix2Qwen4EmbedInt8Args{
@@ -2504,29 +2895,41 @@ pub const Qwen4Engine = struct {
             .row_i8_va = self.w.embed_row_i8.va,
             .row_scale_va = self.w.embed_row_scale.va,
             .out_f16_va = self.scratch.x.va,
-            .m_tokens = m,
+            .m_tokens = m_tot,
             .hidden_size = H,
             .vocab_size = vocab_size,
             .pad = 0,
         };
-        try self.device.submitKernelEx(self.q, self.k.embed_int8, .{ m, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&em_args), null, q_pipe);
+        try self.device.submitKernelEx(self.q, self.k.embed_int8, .{ m_tot, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&em_args), null, q_pipe);
 
         const exp_args = abi.Hix2Qwen4HcExpandArgs{
             .x_va = self.scratch.x.va,
             .out_va = self.scratch.s.va,
-            .m_tokens = m,
+            .m_tokens = m_tot,
             .hidden_size = H,
             .hc_count = HC,
             .pad = 0,
         };
-        try self.device.submitKernelEx(self.q, self.k.hc_expand, .{ m, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&exp_args), null, q_pipe);
+        try self.device.submitKernelEx(self.q, self.k.hc_expand, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&exp_args), null, q_pipe);
 
         for (self.w.layers, 0..) |*lw, l| {
             // 1. Optional PLE
             if (lw.ple) |*pw| {
-                const ple_e_va: u64 = self.scratch.ple_e.va + @as(u64, lw.ple_idx) * @as(u64, ple_e_stride);
-                try self.submitDenseEx(ple_e_va, pw.key_proj.va, self.scratch.ple_key.va, m, HCH, mc.ple_embed_dim, q_pipe);
-                try self.submitDenseEx(ple_e_va, pw.value_proj.va, self.scratch.ple_val.va, m, H, mc.ple_embed_dim, q_par);
+                const ple_e_va: u64 = ple_e_base_va + @as(u64, lw.ple_idx) * @as(u64, ple_e_stride);
+                var key_opts = q_pipe;
+                var val_opts = q_par;
+                if (ple_async_active) {
+                    const sig_p = self.ple_worker.ple_ready_sigs[lw.ple_idx];
+                    const ready_val = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(sig_p.host_ptr.?))), .acquire);
+                    if (ready_val != 0) {
+                        try self.device.submitBarrier(self.q, &.{sig_p}, null);
+                    } else {
+                        key_opts = .{ .barrier = true, .acquire = .system, .flush_doorbell = false };
+                        val_opts = .{ .barrier = false, .acquire = .system, .flush_doorbell = false };
+                    }
+                }
+                try self.submitDenseEx(ple_e_va, pw.key_proj.va, self.scratch.ple_key.va, m_tot, HCH, mc.ple_embed_dim, key_opts);
+                try self.submitDenseEx(ple_e_va, pw.value_proj.va, self.scratch.ple_val.va, m_tot, H, mc.ple_embed_dim, val_opts);
 
                 const pga = abi.Hix2Qwen4PleGateArgs{
                     .h_in_va = self.scratch.s.va,
@@ -2537,31 +2940,34 @@ pub const Qwen4Engine = struct {
                     .norm_conv_w_va = pw.norm_conv.va,
                     .gated_out_va = self.scratch.ple_gated.va,
                     .conv_in_out_va = self.scratch.ple_conv_in.va,
-                    .m_tokens = m,
+                    .m_tokens = m_tot,
                     .hidden_size = H,
                     .hc_count = HC,
                     .eps = mc.rms_norm_eps,
                 };
-                try self.device.submitKernelEx(self.q, self.k.ple_gate, .{ m, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pga), null, q_pipe);
+                try self.device.submitKernelEx(self.q, self.k.ple_gate, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pga), null, q_pipe);
 
-                const pca = abi.Hix2Qwen4PleConvAddArgs{
-                    .h_io_va = self.scratch.s.va,
-                    .gated_va = self.scratch.ple_gated.va,
-                    .conv_in_va = self.scratch.ple_conv_in.va,
-                    .conv_w_va = pw.conv1d.va,
-                    .conv_state_io_va = sl.ple_conv_state[lw.ple_idx].va,
-                    .m_tokens = m,
-                    .total_dim = HCH,
-                    .kernel_size = mc.ple_conv_kernel_size,
-                    .dilation = @max(@as(u32, 1), mc.ngram_size),
-                    .update_state = 1,
-                    .pad = 0,
-                };
-                try self.device.submitKernelEx(self.q, self.k.ple_conv_add, .{ HCH / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pca), null, q_pipe);
+                for (items, 0..) |it, bi| {
+                    const row_off: u64 = @as(u64, self.batch_tok_offs[bi]) * @as(u64, HCH) * 2;
+                    const pca = abi.Hix2Qwen4PleConvAddArgs{
+                        .h_io_va = self.scratch.s.va + row_off,
+                        .gated_va = self.scratch.ple_gated.va + row_off,
+                        .conv_in_va = self.scratch.ple_conv_in.va + row_off,
+                        .conv_w_va = pw.conv1d.va,
+                        .conv_state_io_va = it.sl.ple_conv_state[lw.ple_idx].va,
+                        .m_tokens = @intCast(it.tokens.len),
+                        .total_dim = HCH,
+                        .kernel_size = mc.ple_conv_kernel_size,
+                        .dilation = @max(@as(u32, 1), mc.ngram_size),
+                        .update_state = 1,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernelEx(self.q, self.k.ple_conv_add, .{ HCH / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pca), null, if (bi == 0) q_pipe else q_par);
+                }
             }
 
             // 2. Attention mHC input -> GDN or QSA -> mHC combine
-            try self.submitHcSublayerIn(lw.attn_hc, m);
+            try self.submitHcSublayerIn(lw.attn_hc, m_tot);
 
             switch (lw.attn) {
                 .gdn => |*gw| {
@@ -2570,88 +2976,93 @@ pub const Qwen4Engine = struct {
                     const z_sc_va = if (z_matched) self.scratch.x_sc.va else self.scratch.aux_x_sc_0.va;
 
                     // Wave G1: input FWHT quant(s) + dense in_proj_a + in_proj_b
-                    try self.submitV5FwhtQuant(self.scratch.blk_in.va, gw.qkv, self.scratch.x_i8.va, self.scratch.x_sc.va, m, q_pipe);
+                    try self.submitV5FwhtQuant(self.scratch.blk_in.va, gw.qkv, self.scratch.x_i8.va, self.scratch.x_sc.va, m_tot, q_pipe);
                     if (!z_matched) {
-                        try self.submitV5FwhtQuant(self.scratch.blk_in.va, gw.z, self.scratch.aux_x_i8_0.va, self.scratch.aux_x_sc_0.va, m, q_par);
+                        try self.submitV5FwhtQuant(self.scratch.blk_in.va, gw.z, self.scratch.aux_x_i8_0.va, self.scratch.aux_x_sc_0.va, m_tot, q_par);
                     }
-                    try self.submitDenseEx(self.scratch.blk_in.va, gw.in_proj_a.va, self.scratch.gdn_a.va, m, h_v, H, q_par);
-                    try self.submitDenseEx(self.scratch.blk_in.va, gw.in_proj_b.va, self.scratch.gdn_b.va, m, h_v, H, q_par);
+                    try self.submitDenseEx(self.scratch.blk_in.va, gw.in_proj_a.va, self.scratch.gdn_a.va, m_tot, h_v, H, q_par);
+                    try self.submitDenseEx(self.scratch.blk_in.va, gw.in_proj_b.va, self.scratch.gdn_b.va, m_tot, h_v, H, q_par);
 
                     // Wave G2: V5 matmuls for qkv and z
-                    const qkv_sk = v5DenseUsesSplitK(gw.qkv, m);
-                    const z_sk = v5DenseUsesSplitK(gw.z, m);
+                    const qkv_sk = v5DenseUsesSplitK(gw.qkv, m_tot);
+                    const z_sk = v5DenseUsesSplitK(gw.z, m_tot);
                     if (qkv_sk and z_sk) {
-                        try self.submitV5DenseMatmul(self.scratch.x_i8.va, self.scratch.x_sc.va, gw.qkv, self.scratch.gdn_qkv.va, m, c_gdn, false, q_pipe);
-                        try self.submitV5DenseMatmul(z_i8_va, z_sc_va, gw.z, self.scratch.gdn_z.va, m, vdim, false, q_pipe);
+                        try self.submitV5DenseMatmul(self.scratch.x_i8.va, self.scratch.x_sc.va, gw.qkv, self.scratch.gdn_qkv.va, m_tot, c_gdn, false, q_pipe);
+                        try self.submitV5DenseMatmul(z_i8_va, z_sc_va, gw.z, self.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
                     } else if (qkv_sk) {
-                        try self.submitV5DenseMatmul(z_i8_va, z_sc_va, gw.z, self.scratch.gdn_z.va, m, vdim, false, q_pipe);
-                        try self.submitV5DenseMatmul(self.scratch.x_i8.va, self.scratch.x_sc.va, gw.qkv, self.scratch.gdn_qkv.va, m, c_gdn, false, q_par);
+                        try self.submitV5DenseMatmul(z_i8_va, z_sc_va, gw.z, self.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
+                        try self.submitV5DenseMatmul(self.scratch.x_i8.va, self.scratch.x_sc.va, gw.qkv, self.scratch.gdn_qkv.va, m_tot, c_gdn, false, q_par);
                     } else {
-                        try self.submitV5DenseMatmul(self.scratch.x_i8.va, self.scratch.x_sc.va, gw.qkv, self.scratch.gdn_qkv.va, m, c_gdn, false, q_pipe);
-                        try self.submitV5DenseMatmul(z_i8_va, z_sc_va, gw.z, self.scratch.gdn_z.va, m, vdim, false, q_par);
+                        try self.submitV5DenseMatmul(self.scratch.x_i8.va, self.scratch.x_sc.va, gw.qkv, self.scratch.gdn_qkv.va, m_tot, c_gdn, false, q_pipe);
+                        try self.submitV5DenseMatmul(z_i8_va, z_sc_va, gw.z, self.scratch.gdn_z.va, m_tot, vdim, false, q_par);
                     }
 
-                    // Wave G3: unrot(qkv/z) + conv_silu overlap when qkv didn't need unrot
-                    const gca = abi.Hix2Qwen4GdnConvSiluArgs{
-                        .qkv_io_va = self.scratch.gdn_qkv.va,
-                        .conv_w_va = gw.conv1d.va,
-                        .conv_state_io_va = sl.gdn_conv_state[lw.sub_idx].va,
-                        .m_tokens = m,
-                        .channels = c_gdn,
-                        .kernel_size = mc.linear_conv_kernel_dim,
-                        .update_state = 1,
-                    };
-                    if (gw.qkv.desc0.rot_out > 1) {
-                        try self.submitV5Unrot(gw.qkv, self.scratch.gdn_qkv.va, m, c_gdn, false, q_pipe);
-                        try self.submitV5Unrot(gw.z, self.scratch.gdn_z.va, m, vdim, false, q_par);
-                        try self.device.submitKernelEx(self.q, self.k.gdn_conv_silu, .{ c_gdn / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca), null, q_pipe);
-                    } else if (gw.z.desc0.rot_out > 1) {
-                        try self.submitV5Unrot(gw.z, self.scratch.gdn_z.va, m, vdim, false, q_pipe);
-                        try self.device.submitKernelEx(self.q, self.k.gdn_conv_silu, .{ c_gdn / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca), null, q_par);
-                    } else {
-                        try self.device.submitKernelEx(self.q, self.k.gdn_conv_silu, .{ c_gdn / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca), null, q_pipe);
+                    // Wave G3: unrot(qkv/z) + parallel per-sequence conv_silu
+                    const qkv_rot = gw.qkv.desc0.rot_out > 1;
+                    const z_rot = gw.z.desc0.rot_out > 1;
+                    if (qkv_rot) {
+                        try self.submitV5Unrot(gw.qkv, self.scratch.gdn_qkv.va, m_tot, c_gdn, false, q_pipe);
+                        if (z_rot) try self.submitV5Unrot(gw.z, self.scratch.gdn_z.va, m_tot, vdim, false, q_par);
+                    } else if (z_rot) {
+                        try self.submitV5Unrot(gw.z, self.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
+                    }
+                    const gca0_opts = if (!qkv_rot and z_rot) q_par else q_pipe;
+                    for (items, 0..) |it, bi| {
+                        const gca = abi.Hix2Qwen4GdnConvSiluArgs{
+                            .qkv_io_va = self.scratch.gdn_qkv.va + @as(u64, self.batch_tok_offs[bi]) * @as(u64, c_gdn) * 2,
+                            .conv_w_va = gw.conv1d.va,
+                            .conv_state_io_va = it.sl.gdn_conv_state[lw.sub_idx].va,
+                            .m_tokens = @intCast(it.tokens.len),
+                            .channels = c_gdn,
+                            .kernel_size = mc.linear_conv_kernel_dim,
+                            .update_state = 1,
+                        };
+                        try self.device.submitKernelEx(self.q, self.k.gdn_conv_silu, .{ c_gdn / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca), null, if (bi == 0) gca0_opts else q_par);
                     }
 
-                    // Wave G4: VGPR-resident recurrence (8 row-tiles/head) -> norm+gate
-                    const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
-                        .qkv_va = self.scratch.gdn_qkv.va,
-                        .a_va = self.scratch.gdn_a.va,
-                        .b_va = self.scratch.gdn_b.va,
-                        .a_log_va = gw.a_log.va,
-                        .dt_bias_va = gw.dt_bias.va,
-                        .state_io_va = sl.gdn_rec_state[lw.sub_idx].va,
-                        .y_raw_va = self.scratch.gdn_y_raw.va,
-                        .m_tokens = m,
-                        .num_k_heads = h_k,
-                        .num_v_heads = h_v,
-                        .head_dim = d_v,
-                        .update_state = 1,
-                        .eps = mc.rms_norm_eps,
-                        .q_scale = q_scale_gdn,
-                        .pad = 0,
-                    };
-                    try self.device.submitKernelEx(self.q, self.k.gdn_recurrence, .{ h_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, q_pipe);
+                    // Wave G4a: parallel per-sequence VGPR-resident recurrence (8 row-tiles/head)
+                    for (items, 0..) |it, bi| {
+                        const toff: u64 = self.batch_tok_offs[bi];
+                        const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
+                            .qkv_va = self.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
+                            .a_va = self.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
+                            .b_va = self.scratch.gdn_b.va + toff * @as(u64, h_v) * 2,
+                            .a_log_va = gw.a_log.va,
+                            .dt_bias_va = gw.dt_bias.va,
+                            .state_io_va = it.sl.gdn_rec_state[lw.sub_idx].va,
+                            .y_raw_va = self.scratch.gdn_y_raw.va + toff * @as(u64, vdim) * 4,
+                            .m_tokens = @intCast(it.tokens.len),
+                            .num_k_heads = h_k,
+                            .num_v_heads = h_v,
+                            .head_dim = d_v,
+                            .update_state = 1,
+                            .eps = mc.rms_norm_eps,
+                            .q_scale = q_scale_gdn,
+                            .pad = 0,
+                        };
+                        try self.device.submitKernelEx(self.q, self.k.gdn_recurrence, .{ h_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, if (bi == 0) q_pipe else q_par);
+                    }
 
+                    // Wave G4b: batched norm+gate + output projection
                     const gna = abi.Hix2Qwen4GdnNormGateArgs{
                         .y_raw_va = self.scratch.gdn_y_raw.va,
                         .z_va = self.scratch.gdn_z.va,
                         .norm_w_va = gw.norm.va,
                         .out_va = self.scratch.gdn_out.va,
-                        .m_tokens = m,
+                        .m_tokens = m_tot,
                         .num_v_heads = h_v,
                         .head_dim = d_v,
                         .output_gate_type = @intFromEnum(mc.output_gate_type),
                         .eps = mc.rms_norm_eps,
                         .pad = 0,
                     };
-                    try self.device.submitKernelEx(self.q, self.k.gdn_norm_gate, .{ h_v, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gna), null, q_pipe);
-                    try self.submitV5Dense(self.scratch.gdn_out.va, gw.out, self.scratch.sub_out.va, m, H, false);
+                    try self.device.submitKernelEx(self.q, self.k.gdn_norm_gate, .{ h_v, m_tot, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gna), null, q_pipe);
+                    try self.submitV5Dense(self.scratch.gdn_out.va, gw.out, self.scratch.sub_out.va, m_tot, H, false);
                 },
                 .qsa => |*qw| {
                     const kp = &(self.kv_pager.?);
                     const qsa_kv_va = kp.kv_pool_slices[lw.sub_idx].va;
-                    const qsa_bt_va = kp.block_table_slices[lw.sub_idx].va +
-                        @as(u64, sl.slot_idx) * @as(u64, kp.maxLogicalBlocksForLayer(lw.sub_idx)) * 4;
+                    const max_blks_per_seq: u64 = kp.maxLogicalBlocksForLayer(lw.sub_idx);
 
                     const k_match_q = v5InputQuantMatches(qw.q, qw.k);
                     const k_i8_va = if (k_match_q) self.scratch.x_i8.va else self.scratch.aux_x_i8_0.va;
@@ -2662,169 +3073,235 @@ pub const Qwen4Engine = struct {
                     const v_sc_va = if (v_match_q) self.scratch.x_sc.va else if (v_match_k) self.scratch.aux_x_sc_0.va else self.scratch.aux_x_sc_1.va;
 
                     // Wave Q1: deduped input FWHT quant(s) + indexer projection
-                    try self.submitV5FwhtQuant(self.scratch.blk_in.va, qw.q, self.scratch.x_i8.va, self.scratch.x_sc.va, m, q_pipe);
+                    try self.submitV5FwhtQuant(self.scratch.blk_in.va, qw.q, self.scratch.x_i8.va, self.scratch.x_sc.va, m_tot, q_pipe);
                     if (!k_match_q) {
-                        try self.submitV5FwhtQuant(self.scratch.blk_in.va, qw.k, self.scratch.aux_x_i8_0.va, self.scratch.aux_x_sc_0.va, m, q_par);
+                        try self.submitV5FwhtQuant(self.scratch.blk_in.va, qw.k, self.scratch.aux_x_i8_0.va, self.scratch.aux_x_sc_0.va, m_tot, q_par);
                     }
                     if (!v_match_q and !v_match_k) {
-                        try self.submitV5FwhtQuant(self.scratch.blk_in.va, qw.v, self.scratch.aux_x_i8_1.va, self.scratch.aux_x_sc_1.va, m, q_par);
+                        try self.submitV5FwhtQuant(self.scratch.blk_in.va, qw.v, self.scratch.aux_x_i8_1.va, self.scratch.aux_x_sc_1.va, m_tot, q_par);
                     }
-                    try self.submitDenseEx(self.scratch.blk_in.va, qw.idx_qk.va, self.scratch.qsa_idx_qk.va, m, (i_h + 1) * i_d, H, q_par);
+                    try self.submitDenseEx(self.scratch.blk_in.va, qw.idx_qk.va, self.scratch.qsa_idx_qk.va, m_tot, (i_h + 1) * i_d, H, q_par);
 
-                    // Wave Q2: Q, K, V matmuls + qsa_idx_prep
+                    // Wave Q2: Q, K, V matmuls + parallel per-sequence qsa_idx_prep
                     var splitk_busy = false;
-                    const q_sk = v5DenseUsesSplitK(qw.q, m);
-                    const k_sk = v5DenseUsesSplitK(qw.k, m);
-                    const v_sk = v5DenseUsesSplitK(qw.v, m);
-                    try self.submitV5DenseMatmul(self.scratch.x_i8.va, self.scratch.x_sc.va, qw.q, self.scratch.qsa_q_gate.va, m, h_q * 2 * D, false, q_pipe);
+                    const q_sk = v5DenseUsesSplitK(qw.q, m_tot);
+                    const k_sk = v5DenseUsesSplitK(qw.k, m_tot);
+                    const v_sk = v5DenseUsesSplitK(qw.v, m_tot);
+                    try self.submitV5DenseMatmul(self.scratch.x_i8.va, self.scratch.x_sc.va, qw.q, self.scratch.qsa_q_gate.va, m_tot, h_q * 2 * D, false, q_pipe);
                     splitk_busy = q_sk;
                     const k_opts = if (k_sk and splitk_busy) q_pipe else q_par;
-                    try self.submitV5DenseMatmul(k_i8_va, k_sc_va, qw.k, self.scratch.qsa_k.va, m, h_kv * D, false, k_opts);
+                    try self.submitV5DenseMatmul(k_i8_va, k_sc_va, qw.k, self.scratch.qsa_k.va, m_tot, h_kv * D, false, k_opts);
                     if (k_sk) splitk_busy = true;
                     const v_opts = if (v_sk and splitk_busy) q_pipe else q_par;
-                    try self.submitV5DenseMatmul(v_i8_va, v_sc_va, qw.v, self.scratch.qsa_v.va, m, h_kv * D, false, v_opts);
+                    try self.submitV5DenseMatmul(v_i8_va, v_sc_va, qw.v, self.scratch.qsa_v.va, m_tot, h_kv * D, false, v_opts);
 
-                    const ipa = abi.Hix2Qwen4QsaIdxPrepArgs{
-                        .qk_idx_va = self.scratch.qsa_idx_qk.va,
-                        .q_ln_w_va = qw.idx_q_ln.va,
-                        .k_ln_w_va = qw.idx_k_ln.va,
-                        .q_out_va = self.scratch.qsa_idx_q.va,
-                        .k_raw_ring_va = sl.qsa_idx_k_ring[lw.sub_idx].va,
-                        .k_comp_va = sl.qsa_idx_k_comp[lw.sub_idx].va,
-                        .m_tokens = m,
-                        .pos_start = pos_start,
-                        .idx_n_heads = i_h,
-                        .idx_head_dim = i_d,
-                        .compress_ratio = i_comp,
-                        .rotary_dim = rot_dim,
-                        .rope_theta = mc.rope_theta,
-                        .eps = mc.rms_norm_eps,
-                    };
-                    try self.device.submitKernelEx(self.q, self.k.qsa_idx_prep, .{ m, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
-
-                    // Wave Q3: any needed unrots for Q/K/V + qsa_idx_ring_commit
-                    var q3_first = true;
-                    if (qw.q.desc0.rot_out > 1) {
-                        try self.submitV5Unrot(qw.q, self.scratch.qsa_q_gate.va, m, h_q * 2 * D, false, q_pipe);
-                        q3_first = false;
-                    }
-                    if (qw.k.desc0.rot_out > 1) {
-                        try self.submitV5Unrot(qw.k, self.scratch.qsa_k.va, m, h_kv * D, false, if (q3_first) q_pipe else q_par);
-                        q3_first = false;
-                    }
-                    if (qw.v.desc0.rot_out > 1) {
-                        try self.submitV5Unrot(qw.v, self.scratch.qsa_v.va, m, h_kv * D, false, if (q3_first) q_pipe else q_par);
-                        q3_first = false;
-                    }
-                    try self.device.submitKernelEx(self.q, self.k.qsa_idx_ring_commit, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, if (q3_first) q_pipe else q_par);
-
-                    // Wave Q4: qsa_prep || qsa_idx_topk
-                    const qpa = abi.Hix2Qwen4QsaPrepArgs{
-                        .q_gate_va = self.scratch.qsa_q_gate.va,
-                        .k_va = self.scratch.qsa_k.va,
-                        .v_va = self.scratch.qsa_v.va,
-                        .q_norm_w_va = qw.q_norm.va,
-                        .k_norm_w_va = qw.k_norm.va,
-                        .q_out_va = self.scratch.qsa_q.va,
-                        .gate_out_va = self.scratch.qsa_gate.va,
-                        .kv_pool_va = qsa_kv_va,
-                        .block_table_va = qsa_bt_va,
-                        .m_tokens = m,
-                        .pos_start = pos_start,
-                        .num_q_heads = h_q,
-                        .num_kv_heads = h_kv,
-                        .head_dim = D,
-                        .rotary_dim = rot_dim,
-                        .block_size = 16,
-                        .rope_theta = mc.rope_theta,
-                        .eps = mc.rms_norm_eps,
-                        .pad = 0,
-                    };
-                    try self.device.submitKernelEx(self.q, self.k.qsa_prep, .{ m, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, q_pipe);
-
-                    const use_sparse: u32 = if (seq_len_total > mc.indexer_budget) 1 else 0;
-                    if (use_sparse != 0) {
-                        const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
-                            .q_idx_va = self.scratch.qsa_idx_q.va,
-                            .k_comp_va = sl.qsa_idx_k_comp[lw.sub_idx].va,
-                            .scores_scratch_va = self.scratch.qsa_scores.va,
-                            .sel_blocks_va = self.scratch.qsa_sel_blocks.va,
-                            .sel_counts_va = self.scratch.qsa_sel_counts.va,
-                            .m_tokens = m,
-                            .pos_start = pos_start,
-                            .seq_len_total = seq_len_total,
+                    for (items, 0..) |it, bi| {
+                        const toff: u64 = self.batch_tok_offs[bi];
+                        const len_i: u32 = @intCast(it.tokens.len);
+                        const ipa = abi.Hix2Qwen4QsaIdxPrepArgs{
+                            .qk_idx_va = self.scratch.qsa_idx_qk.va + toff * @as(u64, (i_h + 1) * i_d) * 2,
+                            .q_ln_w_va = qw.idx_q_ln.va,
+                            .k_ln_w_va = qw.idx_k_ln.va,
+                            .q_out_va = self.scratch.qsa_idx_q.va + toff * @as(u64, i_h * i_d) * 2,
+                            .k_raw_ring_va = it.sl.qsa_idx_k_ring[lw.sub_idx].va,
+                            .k_comp_va = it.sl.qsa_idx_k_comp[lw.sub_idx].va,
+                            .m_tokens = len_i,
+                            .pos_start = it.pos_start,
                             .idx_n_heads = i_h,
                             .idx_head_dim = i_d,
                             .compress_ratio = i_comp,
-                            .max_sel_blocks = max_sel,
-                            .idx_scale = idx_scale_qsa,
+                            .rotary_dim = rot_dim,
+                            .rope_theta = mc.rope_theta,
+                            .eps = mc.rms_norm_eps,
                         };
-                        try self.device.submitKernelEx(self.q, self.k.qsa_idx_topk, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_par);
+                        try self.device.submitKernelEx(self.q, self.k.qsa_idx_prep, .{ len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
                     }
 
-                    // Wave Q5: Split-KV QSA attention for long-context decode (m <= 4, span >= 128), else single-pass
-                    const span: u32 = if (use_sparse != 0) @min(seq_len_total, mc.indexer_budget) else seq_len_total;
-                    if (m <= 4 and span >= 128) {
-                        const n_splits: u32 = @min(@as(u32, 8), @max(@as(u32, 2), span / 64));
-                        const qsa_split = abi.Hix2Qwen4QsaAttnSplitArgs{
-                            .q_va = self.scratch.qsa_q.va,
-                            .kv_pool_va = qsa_kv_va,
-                            .block_table_va = qsa_bt_va,
-                            .sel_blocks_va = if (use_sparse != 0) self.scratch.qsa_sel_blocks.va else 0,
-                            .sel_counts_va = if (use_sparse != 0) self.scratch.qsa_sel_counts.va else 0,
-                            .partial_ml_va = self.scratch.qsa_split_ml.va,
-                            .partial_acc_va = self.scratch.qsa_split_acc.va,
-                            .m_tokens = m,
-                            .pos_start = pos_start,
-                            .seq_len_total = seq_len_total,
-                            .num_q_heads = h_q,
-                            .num_kv_heads = h_kv,
-                            .head_dim = D,
-                            .block_size = 16,
+                    // Wave Q3: any needed unrots for Q/K/V + parallel per-sequence qsa_idx_ring_commit
+                    var q3_first = true;
+                    if (qw.q.desc0.rot_out > 1) {
+                        try self.submitV5Unrot(qw.q, self.scratch.qsa_q_gate.va, m_tot, h_q * 2 * D, false, q_pipe);
+                        q3_first = false;
+                    }
+                    if (qw.k.desc0.rot_out > 1) {
+                        try self.submitV5Unrot(qw.k, self.scratch.qsa_k.va, m_tot, h_kv * D, false, if (q3_first) q_pipe else q_par);
+                        q3_first = false;
+                    }
+                    if (qw.v.desc0.rot_out > 1) {
+                        try self.submitV5Unrot(qw.v, self.scratch.qsa_v.va, m_tot, h_kv * D, false, if (q3_first) q_pipe else q_par);
+                        q3_first = false;
+                    }
+                    for (items, 0..) |it, bi| {
+                        const toff: u64 = self.batch_tok_offs[bi];
+                        const len_i: u32 = @intCast(it.tokens.len);
+                        const rc_ipa = abi.Hix2Qwen4QsaIdxPrepArgs{
+                            .qk_idx_va = self.scratch.qsa_idx_qk.va + toff * @as(u64, (i_h + 1) * i_d) * 2,
+                            .q_ln_w_va = qw.idx_q_ln.va,
+                            .k_ln_w_va = qw.idx_k_ln.va,
+                            .q_out_va = self.scratch.qsa_idx_q.va + toff * @as(u64, i_h * i_d) * 2,
+                            .k_raw_ring_va = it.sl.qsa_idx_k_ring[lw.sub_idx].va,
+                            .k_comp_va = it.sl.qsa_idx_k_comp[lw.sub_idx].va,
+                            .m_tokens = len_i,
+                            .pos_start = it.pos_start,
+                            .idx_n_heads = i_h,
+                            .idx_head_dim = i_d,
                             .compress_ratio = i_comp,
-                            .max_sel_blocks = max_sel,
-                            .use_sparse = use_sparse,
-                            .num_splits = n_splits,
-                            .attn_scale = attn_scale_qsa,
+                            .rotary_dim = rot_dim,
+                            .rope_theta = mc.rope_theta,
+                            .eps = mc.rms_norm_eps,
                         };
-                        try self.device.submitKernelEx(self.q, self.k.qsa_attn_split, .{ m, h_q, n_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qsa_split), null, q_pipe);
+                        try self.device.submitKernelEx(self.q, self.k.qsa_idx_ring_commit, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rc_ipa), null, if (q3_first and bi == 0) q_pipe else q_par);
+                    }
 
-                        const qsa_red = abi.Hix2Qwen4QsaAttnReduceArgs{
-                            .partial_ml_va = self.scratch.qsa_split_ml.va,
-                            .partial_acc_va = self.scratch.qsa_split_acc.va,
-                            .gate_va = self.scratch.qsa_gate.va,
-                            .out_va = self.scratch.qsa_attn_out.va,
-                            .m_tokens = m,
-                            .num_q_heads = h_q,
-                            .head_dim = D,
-                            .num_splits = n_splits,
-                        };
-                        try self.device.submitKernelEx(self.q, self.k.qsa_attn_reduce, .{ m, h_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qsa_red), null, q_pipe);
-                    } else {
-                        const qaa = abi.Hix2Qwen4QsaAttnArgs{
-                            .q_va = self.scratch.qsa_q.va,
-                            .gate_va = self.scratch.qsa_gate.va,
+                    // Wave Q4: parallel per-sequence qsa_prep || qsa_idx_topk
+                    for (items, 0..) |it, bi| {
+                        const toff: u64 = self.batch_tok_offs[bi];
+                        const len_i: u32 = @intCast(it.tokens.len);
+                        const qsa_bt_va = kp.block_table_slices[lw.sub_idx].va +
+                            @as(u64, it.sl.slot_idx) * max_blks_per_seq * 4;
+                        const qpa = abi.Hix2Qwen4QsaPrepArgs{
+                            .q_gate_va = self.scratch.qsa_q_gate.va + toff * @as(u64, h_q * 2 * D) * 2,
+                            .k_va = self.scratch.qsa_k.va + toff * @as(u64, h_kv * D) * 2,
+                            .v_va = self.scratch.qsa_v.va + toff * @as(u64, h_kv * D) * 2,
+                            .q_norm_w_va = qw.q_norm.va,
+                            .k_norm_w_va = qw.k_norm.va,
+                            .q_out_va = self.scratch.qsa_q.va + toff * @as(u64, h_q * D) * 2,
+                            .gate_out_va = self.scratch.qsa_gate.va + toff * @as(u64, h_q * D) * 2,
                             .kv_pool_va = qsa_kv_va,
                             .block_table_va = qsa_bt_va,
-                            .sel_blocks_va = if (use_sparse != 0) self.scratch.qsa_sel_blocks.va else 0,
-                            .sel_counts_va = if (use_sparse != 0) self.scratch.qsa_sel_counts.va else 0,
-                            .out_va = self.scratch.qsa_attn_out.va,
-                            .m_tokens = m,
-                            .pos_start = pos_start,
-                            .seq_len_total = seq_len_total,
+                            .m_tokens = len_i,
+                            .pos_start = it.pos_start,
                             .num_q_heads = h_q,
                             .num_kv_heads = h_kv,
                             .head_dim = D,
+                            .rotary_dim = rot_dim,
                             .block_size = 16,
-                            .compress_ratio = i_comp,
-                            .max_sel_blocks = max_sel,
-                            .use_sparse = use_sparse,
-                            .attn_scale = attn_scale_qsa,
+                            .rope_theta = mc.rope_theta,
+                            .eps = mc.rms_norm_eps,
                             .pad = 0,
                         };
-                        try self.device.submitKernelEx(self.q, self.k.qsa_attn, .{ m, h_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qaa), null, q_pipe);
+                        try self.device.submitKernelEx(self.q, self.k.qsa_prep, .{ len_i, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, if (bi == 0) q_pipe else q_par);
+
+                        const seq_len_total_i: u32 = it.pos_start + len_i;
+                        if (seq_len_total_i > mc.indexer_budget) {
+                            const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
+                                .q_idx_va = self.scratch.qsa_idx_q.va + toff * @as(u64, i_h * i_d) * 2,
+                                .k_comp_va = it.sl.qsa_idx_k_comp[lw.sub_idx].va,
+                                .scores_scratch_va = self.scratch.qsa_scores.va + toff * qsa_score_stride * 4,
+                                .sel_blocks_va = self.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4,
+                                .sel_counts_va = self.scratch.qsa_sel_counts.va + toff * 4,
+                                .m_tokens = len_i,
+                                .pos_start = it.pos_start,
+                                .seq_len_total = seq_len_total_i,
+                                .idx_n_heads = i_h,
+                                .idx_head_dim = i_d,
+                                .compress_ratio = i_comp,
+                                .max_sel_blocks = max_sel,
+                                .idx_scale = idx_scale_qsa,
+                            };
+                            try self.device.submitKernelEx(self.q, self.k.qsa_idx_topk, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_par);
+                        }
                     }
-                    try self.submitV5Dense(self.scratch.qsa_attn_out.va, qw.o, self.scratch.sub_out.va, m, H, false);
+
+                    // Wave Q5: Parallel per-sequence split-KV or single-pass QSA attention
+                    var split_offs: [128]u32 = undefined;
+                    var split_cnts: [128]u32 = undefined;
+                    var split_tok_cursor: u32 = 0;
+                    var any_split = false;
+                    var q5_first = true;
+                    const split_ml_tok_bytes: u64 = @as(u64, h_q) * 8 * 2 * 4;
+                    const split_acc_tok_bytes: u64 = @as(u64, h_q) * 8 * @as(u64, D) * 4;
+
+                    for (items, 0..) |it, bi| {
+                        const toff: u64 = self.batch_tok_offs[bi];
+                        const len_i: u32 = @intCast(it.tokens.len);
+                        const seq_len_total_i: u32 = it.pos_start + len_i;
+                        const use_sparse_i: u32 = if (seq_len_total_i > mc.indexer_budget) 1 else 0;
+                        const qsa_bt_va = kp.block_table_slices[lw.sub_idx].va +
+                            @as(u64, it.sl.slot_idx) * max_blks_per_seq * 4;
+                        const span_i: u32 = if (use_sparse_i != 0) @min(seq_len_total_i, mc.indexer_budget) else seq_len_total_i;
+                        const can_split = (len_i <= 4 and span_i >= 128 and bi < split_offs.len and split_tok_cursor + len_i <= self.max_split_toks);
+                        if (can_split) {
+                            const n_splits: u32 = @min(@as(u32, 8), @max(@as(u32, 2), span_i / 64));
+                            const soff = split_tok_cursor;
+                            split_offs[bi] = soff;
+                            split_cnts[bi] = n_splits;
+                            split_tok_cursor += len_i;
+                            any_split = true;
+
+                            const qsa_split = abi.Hix2Qwen4QsaAttnSplitArgs{
+                                .q_va = self.scratch.qsa_q.va + toff * @as(u64, h_q * D) * 2,
+                                .kv_pool_va = qsa_kv_va,
+                                .block_table_va = qsa_bt_va,
+                                .sel_blocks_va = if (use_sparse_i != 0) self.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4 else 0,
+                                .sel_counts_va = if (use_sparse_i != 0) self.scratch.qsa_sel_counts.va + toff * 4 else 0,
+                                .partial_ml_va = self.scratch.qsa_split_ml.va + @as(u64, soff) * split_ml_tok_bytes,
+                                .partial_acc_va = self.scratch.qsa_split_acc.va + @as(u64, soff) * split_acc_tok_bytes,
+                                .m_tokens = len_i,
+                                .pos_start = it.pos_start,
+                                .seq_len_total = seq_len_total_i,
+                                .num_q_heads = h_q,
+                                .num_kv_heads = h_kv,
+                                .head_dim = D,
+                                .block_size = 16,
+                                .compress_ratio = i_comp,
+                                .max_sel_blocks = max_sel,
+                                .use_sparse = use_sparse_i,
+                                .num_splits = n_splits,
+                                .attn_scale = attn_scale_qsa,
+                            };
+                            try self.device.submitKernelEx(self.q, self.k.qsa_attn_split, .{ len_i, h_q, n_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qsa_split), null, if (q5_first) q_pipe else q_par);
+                            q5_first = false;
+                        } else {
+                            if (bi < split_cnts.len) split_cnts[bi] = 0;
+                            const qaa = abi.Hix2Qwen4QsaAttnArgs{
+                                .q_va = self.scratch.qsa_q.va + toff * @as(u64, h_q * D) * 2,
+                                .gate_va = self.scratch.qsa_gate.va + toff * @as(u64, h_q * D) * 2,
+                                .kv_pool_va = qsa_kv_va,
+                                .block_table_va = qsa_bt_va,
+                                .sel_blocks_va = if (use_sparse_i != 0) self.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4 else 0,
+                                .sel_counts_va = if (use_sparse_i != 0) self.scratch.qsa_sel_counts.va + toff * 4 else 0,
+                                .out_va = self.scratch.qsa_attn_out.va + toff * @as(u64, h_q * D) * 2,
+                                .m_tokens = len_i,
+                                .pos_start = it.pos_start,
+                                .seq_len_total = seq_len_total_i,
+                                .num_q_heads = h_q,
+                                .num_kv_heads = h_kv,
+                                .head_dim = D,
+                                .block_size = 16,
+                                .compress_ratio = i_comp,
+                                .max_sel_blocks = max_sel,
+                                .use_sparse = use_sparse_i,
+                                .attn_scale = attn_scale_qsa,
+                                .pad = 0,
+                            };
+                            try self.device.submitKernelEx(self.q, self.k.qsa_attn, .{ len_i, h_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qaa), null, if (q5_first) q_pipe else q_par);
+                            q5_first = false;
+                        }
+                    }
+                    if (any_split) {
+                        var first_red = true;
+                        for (items, 0..) |it, bi| {
+                            if (bi >= split_cnts.len or split_cnts[bi] == 0) continue;
+                            const toff: u64 = self.batch_tok_offs[bi];
+                            const len_i: u32 = @intCast(it.tokens.len);
+                            const soff = split_offs[bi];
+                            const n_splits = split_cnts[bi];
+                            const qsa_red = abi.Hix2Qwen4QsaAttnReduceArgs{
+                                .partial_ml_va = self.scratch.qsa_split_ml.va + @as(u64, soff) * split_ml_tok_bytes,
+                                .partial_acc_va = self.scratch.qsa_split_acc.va + @as(u64, soff) * split_acc_tok_bytes,
+                                .gate_va = self.scratch.qsa_gate.va + toff * @as(u64, h_q * D) * 2,
+                                .out_va = self.scratch.qsa_attn_out.va + toff * @as(u64, h_q * D) * 2,
+                                .m_tokens = len_i,
+                                .num_q_heads = h_q,
+                                .head_dim = D,
+                                .num_splits = n_splits,
+                            };
+                            try self.device.submitKernelEx(self.q, self.k.qsa_attn_reduce, .{ len_i, h_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qsa_red), null, if (first_red) q_pipe else q_par);
+                            first_red = false;
+                        }
+                    }
+                    try self.submitV5Dense(self.scratch.qsa_attn_out.va, qw.o, self.scratch.sub_out.va, m_tot, H, false);
                 },
             }
 
@@ -2832,23 +3309,23 @@ pub const Qwen4Engine = struct {
                 .s_io_va = self.scratch.s.va,
                 .sublayer_out_va = self.scratch.sub_out.va,
                 .inj_logits_va = self.scratch.hc_inj.va,
-                .m_tokens = m,
+                .m_tokens = m_tot,
                 .hidden_size = H,
                 .hc_count = HC,
                 .inv_hc = inv_hc,
             };
-            try self.device.submitKernelEx(self.q, self.k.hc_combine, .{ m, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&attn_ca), null, q_pipe);
+            try self.device.submitKernelEx(self.q, self.k.hc_combine, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&attn_ca), null, q_pipe);
 
             // 3. MoE mHC input -> Overlapped Routed MoE + Shared Expert -> Fused MoE+HC Combine
-            try self.submitHcSublayerIn(lw.mlp_hc, m);
+            try self.submitHcSublayerIn(lw.mlp_hc, m_tot);
 
-            const pairs: u32 = m * top_k;
+            const pairs: u32 = m_tot * top_k;
             const ra = abi.Hix2Qwen4RouterTopk8Args{
                 .x_va = self.scratch.blk_in.va,
                 .gate_w_va = lw.moe.gate.va,
                 .out_ids_va = self.scratch.rids.va,
                 .out_weights_va = self.scratch.rwts.va,
-                .m_tokens = m,
+                .m_tokens = m_tot,
                 .hidden_size = H,
                 .num_experts = n_exp,
                 .top_k = top_k,
@@ -2859,8 +3336,8 @@ pub const Qwen4Engine = struct {
             var sh_state: SharedStage = .fwht_in;
             var use_per_tok_fallback = false;
             if (self.w.expert_pager) |*ep| {
-                try self.device.submitKernelEx(self.q, self.k.router_topk8, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, q_pipe);
-                const want_lookahead = self.cfg.moe_lookahead and (m == 1) and (l + 1 < self.w.layers.len);
+                try self.device.submitKernelEx(self.q, self.k.router_topk8, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, q_pipe);
+                const want_lookahead = self.cfg.moe_lookahead and (m_tot == 1) and (l + 1 < self.w.layers.len);
                 if (want_lookahead) {
                     const pra = abi.Hix2Qwen4RouterTopk8Args{
                         .x_va = self.scratch.blk_in.va,
@@ -2894,13 +3371,13 @@ pub const Qwen4Engine = struct {
                     use_per_tok_fallback = true;
                 }
             } else {
-                try self.device.submitKernelEx(self.q, self.k.router_topk8, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, q_pipe);
-                try self.advanceSharedExpert(&sh_state, lw.moe, m, q_par);
+                try self.device.submitKernelEx(self.q, self.k.router_topk8, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, q_pipe);
+                try self.advanceSharedExpert(&sh_state, lw.moe, m_tot, q_par);
             }
 
             if (use_per_tok_fallback) {
                 var ep = &(self.w.expert_pager.?);
-                for (0..m) |ti| {
+                for (0..m_tot) |ti| {
                     const tok_rids = self.host_rids[@as(usize, @intCast(ti)) * top_k ..][0..top_k];
                     const u_tok = dedupU32Into(tok_rids, self.host_uniq_eids);
                     try ep.prepareLayerExperts(l, self.host_uniq_eids[0..u_tok], self.q);
@@ -2912,10 +3389,10 @@ pub const Qwen4Engine = struct {
                     try self.device.waitSignal(self.q, self.sig, 10_000_000_000);
                 }
                 while (sh_state != .done) {
-                    try self.advanceSharedExpert(&sh_state, lw.moe, m, q_pipe);
+                    try self.advanceSharedExpert(&sh_state, lw.moe, m_tot, q_pipe);
                 }
             } else {
-                try self.submitRoutedMoeOverlapped(lw, m, pairs, &sh_state);
+                try self.submitRoutedMoeOverlapped(lw, m_tot, pairs, &sh_state);
             }
 
             const mhca = abi.Hix2Qwen4MoeHcCombineArgs{
@@ -2926,35 +3403,44 @@ pub const Qwen4Engine = struct {
                 .router_wts_va = self.scratch.rwts.va,
                 .inj_logits_va = self.scratch.hc_inj.va,
                 .s_io_va = self.scratch.s.va,
-                .m_tokens = m,
+                .m_tokens = m_tot,
                 .hidden_size = H,
                 .top_k = top_k,
                 .hc_count = HC,
                 .inv_hc = inv_hc,
                 .pad = 0,
             };
-            try self.device.submitKernelEx(self.q, self.k.moe_hc_combine, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mhca), null, q_pipe);
+            try self.device.submitKernelEx(self.q, self.k.moe_hc_combine, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mhca), null, q_pipe);
         }
 
-        if (!do_sample) {
+        if (n_sample == 0) {
             try self.device.submitBarrier(self.q, &.{}, self.sig);
             try self.device.waitSignal(self.q, self.sig, 10_000_000_000);
             if (self.w.expert_pager) |*ep| ep.unpinAllLayers();
-            return 0;
+            if (ple_async_active) {
+                ple_async_active = false;
+                try self.ple_worker.waitDone();
+            }
+            return;
         }
 
-        // Final hyper-connection mixer on last token -> lm_head -> multi-WG argmax / sample_logits
-        const last_s_va: u64 = self.scratch.s.va + @as(u64, m - 1) * @as(u64, HCH) * 2;
-        const f_na = abi.Hix2Qwen4HcNormArgs{
-            .x_va = last_s_va,
-            .weight_va = self.w.final_hc_norm.va,
-            .out_va = self.scratch.s_hat.va,
-            .m_tokens = 1,
-            .hidden_size = H,
-            .hc_count = HC,
-            .eps = mc.rms_norm_eps,
-        };
-        try self.device.submitKernelEx(self.q, self.k.hc_norm, .{ 1, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_na), null, q_pipe);
+        // Final hyper-connection mixer on sampled last tokens -> batched lm_head -> parallel sampling/argmax
+        for (0..n_sample) |s_idx| {
+            const bi = self.batch_sample_idx[s_idx];
+            const last_tok: u64 = @as(u64, self.batch_tok_offs[bi]) + @as(u64, itLastOffset(items[bi].tokens.len));
+            const last_s_va: u64 = self.scratch.s.va + last_tok * @as(u64, HCH) * 2;
+            const out_hat_va: u64 = self.scratch.s_hat.va + @as(u64, s_idx) * @as(u64, HCH) * 2;
+            const f_na = abi.Hix2Qwen4HcNormArgs{
+                .x_va = last_s_va,
+                .weight_va = self.w.final_hc_norm.va,
+                .out_va = out_hat_va,
+                .m_tokens = 1,
+                .hidden_size = H,
+                .hc_count = HC,
+                .eps = mc.rms_norm_eps,
+            };
+            try self.device.submitKernelEx(self.q, self.k.hc_norm, .{ 1, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_na), null, if (s_idx == 0) q_pipe else q_par);
+        }
 
         const f_dsi = abi.Hix2Qwen4HcDownSiluInjArgs{
             .s_hat_va = self.scratch.s_hat.va,
@@ -2962,76 +3448,133 @@ pub const Qwen4Engine = struct {
             .inj_w_va = 0,
             .hc_u_out_va = self.scratch.hc_u.va,
             .hc_inj_out_va = 0,
-            .m_tokens = 1,
+            .m_tokens = n_sample,
             .r_hc = R_hc,
             .hc_count = HC,
             .hch_cols = HCH,
             .inv_hc = inv_hc,
             .pad = 0,
         };
-        try self.device.submitKernelEx(self.q, self.k.hc_down_silu_inj, .{ (R_hc + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&f_dsi), null, q_pipe);
+        try self.device.submitKernelEx(self.q, self.k.hc_down_silu_inj, .{ (R_hc + 1) / 2, n_sample, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&f_dsi), null, q_pipe);
 
         const f_ugm = abi.Hix2Qwen4HcUpGateMixArgs{
             .s_hat_va = self.scratch.s_hat.va,
             .hc_u_va = self.scratch.hc_u.va,
             .up_w_va = self.w.final_hc_up.va,
             .out_va = self.scratch.final_h.va,
-            .m_tokens = 1,
+            .m_tokens = n_sample,
             .hidden_size = H,
             .hc_count = HC,
             .r_hc = R_hc,
             .inv_hc = inv_hc,
             .pad = 0,
         };
-        try self.device.submitKernelEx(self.q, self.k.hc_up_gate_mix, .{ (H + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&f_ugm), null, q_pipe);
+        try self.device.submitKernelEx(self.q, self.k.hc_up_gate_mix, .{ (H + 3) / 4, n_sample, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&f_ugm), null, q_pipe);
 
-        try self.submitV5Dense(self.scratch.final_h.va, self.w.lm_head, self.scratch.logits.va, 1, vocab_size, true);
+        try self.submitV5Dense(self.scratch.final_h.va, self.w.lm_head, self.scratch.logits.va, n_sample, vocab_size, true);
 
-        if (sampling.temperature > 0.0) {
-            const sm_args = abi.Hix2SampleLogitsArgs{
-                .logits_va = self.scratch.logits.va,
-                .out_tok_va = self.scratch.out_tok.va,
-                .vocab_size = vocab_size,
-                .top_k = sampling.top_k,
-                .softcap = mc.final_logit_softcapping,
-                .temperature = sampling.temperature,
-                .top_p = sampling.top_p,
-                .rand_u01 = util.sampling.randU01FromSeed(sampling.seed, sl.generated_count),
-            };
-            try self.device.submitKernelEx(self.q, self.k.sample_logits, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sm_args), self.sig, .{});
-        } else if (vocab_size >= 4096) {
-            const n_parts: u32 = @min(@as(u32, 64), (vocab_size + 1023) / 1024);
-            const p_args = abi.Hix2SoftcapArgmaxPartArgs{
-                .logits_va = self.scratch.logits.va,
-                .part_val_va = self.scratch.argmax_part_val.va,
-                .part_idx_va = self.scratch.argmax_part_idx.va,
-                .vocab_size = vocab_size,
-                .softcap = mc.final_logit_softcapping,
-            };
-            try self.device.submitKernelEx(self.q, self.k.softcap_argmax_part, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&p_args), null, q_pipe);
-            const f_args = abi.Hix2SoftcapArgmaxFinalArgs{
-                .part_val_va = self.scratch.argmax_part_val.va,
-                .part_idx_va = self.scratch.argmax_part_idx.va,
-                .out_tok_va = self.scratch.out_tok.va,
-                .num_parts = n_parts,
-                .pad = 0,
-            };
-            try self.device.submitKernelEx(self.q, self.k.softcap_argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_args), self.sig, .{});
-        } else {
-            const am_args = abi.Hix2SoftcapArgmaxArgs{
-                .logits_va = self.scratch.logits.va,
-                .out_tok_va = self.scratch.out_tok.va,
-                .vocab_size = vocab_size,
-                .softcap = mc.final_logit_softcapping,
-            };
-            try self.device.submitKernelEx(self.q, self.k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&am_args), self.sig, .{});
+        const use_two_stage = (vocab_size >= 4096);
+        const n_parts: u32 = if (use_two_stage) @min(@as(u32, 64), (vocab_size + 1023) / 1024) else 0;
+        var any_two_stage = false;
+
+        for (0..n_sample) |s_idx| {
+            const bi = self.batch_sample_idx[s_idx];
+            const it = items[bi];
+            const logits_va_i: u64 = self.scratch.logits.va + @as(u64, s_idx) * @as(u64, vocab_size) * 4;
+            const out_tok_va_i: u64 = self.scratch.out_tok.va + @as(u64, s_idx) * 4;
+            const s1_opts = if (s_idx == 0) q_pipe else q_par;
+
+            if (it.sampling.temperature > 0.0) {
+                const sm_args = abi.Hix2SampleLogitsArgs{
+                    .logits_va = logits_va_i,
+                    .out_tok_va = out_tok_va_i,
+                    .vocab_size = vocab_size,
+                    .top_k = it.sampling.top_k,
+                    .softcap = mc.final_logit_softcapping,
+                    .temperature = it.sampling.temperature,
+                    .top_p = it.sampling.top_p,
+                    .rand_u01 = util.sampling.randU01FromSeed(it.sampling.seed, it.sl.generated_count),
+                };
+                try self.device.submitKernelEx(self.q, self.k.sample_logits, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sm_args), null, s1_opts);
+            } else if (use_two_stage) {
+                any_two_stage = true;
+                const p_args = abi.Hix2SoftcapArgmaxPartArgs{
+                    .logits_va = logits_va_i,
+                    .part_val_va = self.scratch.argmax_part_val.va + @as(u64, s_idx) * 64 * 4,
+                    .part_idx_va = self.scratch.argmax_part_idx.va + @as(u64, s_idx) * 64 * 4,
+                    .vocab_size = vocab_size,
+                    .softcap = mc.final_logit_softcapping,
+                };
+                try self.device.submitKernelEx(self.q, self.k.softcap_argmax_part, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&p_args), null, s1_opts);
+            } else {
+                const am_args = abi.Hix2SoftcapArgmaxArgs{
+                    .logits_va = logits_va_i,
+                    .out_tok_va = out_tok_va_i,
+                    .vocab_size = vocab_size,
+                    .softcap = mc.final_logit_softcapping,
+                };
+                try self.device.submitKernelEx(self.q, self.k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&am_args), null, s1_opts);
+            }
         }
+        if (any_two_stage) {
+            var first_s2 = true;
+            for (0..n_sample) |s_idx| {
+                const bi = self.batch_sample_idx[s_idx];
+                if (items[bi].sampling.temperature > 0.0) continue;
+                const out_tok_va_i: u64 = self.scratch.out_tok.va + @as(u64, s_idx) * 4;
+                const f_args = abi.Hix2SoftcapArgmaxFinalArgs{
+                    .part_val_va = self.scratch.argmax_part_val.va + @as(u64, s_idx) * 64 * 4,
+                    .part_idx_va = self.scratch.argmax_part_idx.va + @as(u64, s_idx) * 64 * 4,
+                    .out_tok_va = out_tok_va_i,
+                    .num_parts = n_parts,
+                    .pad = 0,
+                };
+                try self.device.submitKernelEx(self.q, self.k.softcap_argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_args), null, if (first_s2) q_pipe else q_par);
+                first_s2 = false;
+            }
+        }
+        try self.device.submitBarrier(self.q, &.{}, self.sig);
         try self.device.waitSignal(self.q, self.sig, 10_000_000_000);
         if (self.w.expert_pager) |*ep| ep.unpinAllLayers();
+        if (ple_async_active) {
+            ple_async_active = false;
+            try self.ple_worker.waitDone();
+        }
 
-        var out_tok_host: [1]u32 = undefined;
-        try self.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(&out_tok_host), self.scratch.out_tok);
-        return out_tok_host[0];
+        try self.device.copyD2H(
+            std.mem.sliceAsBytes(self.host_batch_out_toks[0..n_sample]),
+            self.scratch_arena.buf,
+            self.scratch.out_tok.offset,
+        );
+        for (0..n_sample) |s_idx| {
+            out_tokens[self.batch_sample_idx[s_idx]] = self.host_batch_out_toks[s_idx];
+        }
+    }
+
+    inline fn itLastOffset(len: usize) usize {
+        return len - 1;
+    }
+
+    /// Runs `[pos_start .. pos_start + tokens.len]` through all Qwen4 layers for `sl`.
+    /// Assumes `sl.history.items` already contains `0 .. pos_start + tokens.len`.
+    pub fn forwardChunk(
+        self: *Qwen4Engine,
+        sl: *const Qwen4SeqSlot,
+        tokens: []const u32,
+        pos_start: u32,
+        do_sample: bool,
+        sampling: api.SamplingParams,
+    ) !u32 {
+        var out_tok: [1]u32 = .{0};
+        const item = [_]BatchSeqItem{.{
+            .sl = sl,
+            .tokens = tokens,
+            .pos_start = pos_start,
+            .do_sample = do_sample,
+            .sampling = sampling,
+        }};
+        try self.forwardBatch(&item, &out_tok);
+        return out_tok[0];
     }
 
     pub fn enqueue(
@@ -3427,34 +3970,102 @@ pub const Qwen4Engine = struct {
 
     pub fn step(self: *Qwen4Engine) !bool {
         try self.admitWaiting();
-        var did_work = false;
+
+        var budget: usize = @intCast(self.cfg.max_chunk);
+        var n_cand: usize = 0;
+
+        // Pass 1: prioritize decoding sequences (1 token each -> maximizes batch utilization).
         for (self.slots) |*sl| {
-            if (!sl.in_use) continue;
-            did_work = true;
+            if (!sl.in_use or sl.processed_pos < sl.prompt_len) continue;
+            if (budget < 1) break;
+            self.batch_cands[n_cand] = .{
+                .slot_idx = sl.slot_idx,
+                .req_id = sl.req_id,
+                .pos_start = @intCast(sl.processed_pos),
+                .len = 1,
+                .is_decode = true,
+                .is_last = false,
+                .do_sample = true,
+                .sampling = sl.sampling,
+            };
+            n_cand += 1;
+            budget -= 1;
+        }
 
-            if (sl.processed_pos < sl.prompt_len) {
-                const rem = sl.prompt_len - sl.processed_pos;
-                const chunk_len = @min(@as(usize, self.cfg.max_chunk), rem);
-                if (self.kv_pager != null) {
-                    const cur_blks = (sl.processed_pos + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-                    const end_blks = (sl.processed_pos + chunk_len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-                    const need = end_blks -| cur_blks;
-                    if (need > 0) _ = try self.ensureKvBudgetForSlot(need, sl.slot_idx);
+        // Pass 2: fill remaining token budget with ragged prefill chunks.
+        for (self.slots) |*sl| {
+            if (!sl.in_use or sl.processed_pos >= sl.prompt_len) continue;
+            if (budget == 0) break;
+            const rem = sl.prompt_len - sl.processed_pos;
+            const chunk_len = @min(budget, rem);
+            const is_last = (sl.processed_pos + chunk_len == sl.prompt_len);
+            const want_tok = is_last and sl.sampling.max_tokens > 0;
+            self.batch_cands[n_cand] = .{
+                .slot_idx = sl.slot_idx,
+                .req_id = sl.req_id,
+                .pos_start = @intCast(sl.processed_pos),
+                .len = @intCast(chunk_len),
+                .is_decode = false,
+                .is_last = is_last,
+                .do_sample = want_tok,
+                .sampling = sl.sampling,
+            };
+            n_cand += 1;
+            budget -= chunk_len;
+        }
+
+        if (n_cand == 0) return false;
+
+        // Reserve and eagerly claim KV blocks for each candidate so later items see true free count.
+        var kv_ok_count: usize = 0;
+        for (self.batch_cands[0..n_cand]) |c| {
+            const sl = &self.slots[c.slot_idx];
+            if (!sl.in_use or sl.req_id != c.req_id) continue;
+            if (self.kv_pager) |*kp| {
+                const cur_blks = (sl.processed_pos + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+                const end_blks = (sl.processed_pos + c.len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+                const need = end_blks -| cur_blks;
+                if (need > 0) {
+                    const ok = try self.ensureKvBudgetForSlot(need, sl.slot_idx);
+                    if (!ok) continue;
                 }
-                const is_last = (sl.processed_pos + chunk_len == sl.prompt_len);
-                const want_tok = is_last and sl.sampling.max_tokens > 0;
-                const tok = try self.forwardChunk(
-                    sl,
-                    sl.history.items[sl.processed_pos .. sl.processed_pos + chunk_len],
-                    @intCast(sl.processed_pos),
-                    want_tok,
-                    sl.sampling,
-                );
-                sl.processed_pos += chunk_len;
-                self.total_prefill_tokens_computed += chunk_len;
-                try self.captureRadixPrefix(sl);
+                if (!sl.in_use or sl.req_id != c.req_id) continue;
+                try kp.ensureRangeAllLayers(sl.slot_idx, sl.processed_pos, c.len);
+            }
+            self.batch_cands[kv_ok_count] = c;
+            kv_ok_count += 1;
+        }
 
-                if (is_last) {
+        // Re-filter surviving candidates (an earlier preemption in the loop above may have swapped one out).
+        var n_batch: usize = 0;
+        for (self.batch_cands[0..kv_ok_count]) |c| {
+            const sl = &self.slots[c.slot_idx];
+            if (!sl.in_use or sl.req_id != c.req_id) continue;
+            const toks = if (c.is_decode)
+                sl.history.items[sl.history.items.len - 1 .. sl.history.items.len]
+            else
+                sl.history.items[sl.processed_pos .. sl.processed_pos + c.len];
+            self.batch_items[n_batch] = .{
+                .sl = sl,
+                .tokens = toks,
+                .pos_start = c.pos_start,
+                .do_sample = c.do_sample,
+                .sampling = c.sampling,
+            };
+            self.batch_cands[n_batch] = c;
+            n_batch += 1;
+        }
+        if (n_batch == 0) return false;
+
+        try self.forwardBatch(self.batch_items[0..n_batch], self.host_batch_out_toks[0..n_batch]);
+
+        for (self.batch_cands[0..n_batch], 0..) |c, bi| {
+            const sl = &self.slots[c.slot_idx];
+            sl.processed_pos += c.len;
+            if (!c.is_decode) {
+                self.total_prefill_tokens_computed += c.len;
+                try self.captureRadixPrefix(sl);
+                if (c.is_last) {
                     if (sl.sampling.max_tokens == 0) {
                         try self.deltas.append(self.allocator, .{
                             .req_id = sl.req_id,
@@ -3469,27 +4080,18 @@ pub const Qwen4Engine = struct {
                         sl.cached_prefix_len = 0;
                         self.total_requests_completed += 1;
                     } else {
-                        try self.recordGeneratedToken(sl, tok);
+                        try self.recordGeneratedToken(sl, self.host_batch_out_toks[bi]);
                     }
                 }
             } else {
-                if (self.kv_pager != null) {
-                    const cur_blks = (sl.processed_pos + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-                    const end_blks = (sl.processed_pos + 1 + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-                    const need = end_blks -| cur_blks;
-                    if (need > 0) _ = try self.ensureKvBudgetForSlot(need, sl.slot_idx);
-                }
-                const last_tok = sl.history.items[sl.history.items.len - 1 .. sl.history.items.len];
-                const tok = try self.forwardChunk(sl, last_tok, @intCast(sl.processed_pos), true, sl.sampling);
-                sl.processed_pos += 1;
                 self.total_decode_steps += 1;
                 if (self.cfg.decode_snapshot_interval > 0 and (sl.processed_pos - sl.prompt_len) % self.cfg.decode_snapshot_interval == 0) {
                     try self.captureRadixPrefix(sl);
                 }
-                try self.recordGeneratedToken(sl, tok);
+                try self.recordGeneratedToken(sl, self.host_batch_out_toks[bi]);
             }
         }
-        return did_work;
+        return true;
     }
 
     fn recordGeneratedToken(self: *Qwen4Engine, sl: *Qwen4SeqSlot, tok: u32) !void {
