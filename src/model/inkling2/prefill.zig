@@ -814,7 +814,7 @@ fn submitVisitPreD1(
             .pad = 0,
         };
         const attn_k = if (kv_mode == .fp16) k.attn_tiled_fp16 else k.attn_tiled_i8;
-        try m.device.submitKernelEx(q, attn_k, .{ q_tiles, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at_args), null, q_par);
+        try m.device.submitKernelEx(q, attn_k, .{ q_tiles, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at_args), null, q_pipe);
     } else {
         const sp_args = abi.Hix2PrefillAttnSplitArgs{
             .q_raw_va = ws.q_raw_s.va,
@@ -850,7 +850,7 @@ fn submitVisitPreD1(
             .pad = 0,
         };
         const split_k = if (kv_mode == .fp16) k.attn_l3_split_fp16 else k.attn_l3_split_i8;
-        try m.device.submitKernelEx(q, split_k, .{ q_tiles, nkv, l3_cfg.num_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_args), null, q_par);
+        try m.device.submitKernelEx(q, split_k, .{ q_tiles, nkv, l3_cfg.num_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_args), null, q_pipe);
 
         const cb_args = abi.Hix2PrefillAttnCombineArgs{
             .split_o_va = ws.split_o_s.va,
@@ -1536,14 +1536,29 @@ fn runPrefillChunkMulti(
                         .vocab_size = v_loc,
                         .softcap = SOFTCAP,
                     };
-                    try m.device.submitKernelEx(queues[r], sav_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sav), if (w == 1 and ti + 1 == cur_m) &sigs[r] else null, .{ .barrier = (ti == 0), .flush_doorbell = (ti + 1 == cur_m) });
+                    try m.device.submitKernelEx(
+                        queues[r],
+                        sav_k,
+                        .{ 1, 1, 1 },
+                        .{ 256, 1, 1 },
+                        0,
+                        std.mem.asBytes(&sav),
+                        if (w == 1 and cur_m == 1) &sigs[r] else null,
+                        .{ .barrier = (ti == 0), .flush_doorbell = (w == 1 and cur_m == 1) or (w > 1 and ti + 1 == cur_m) },
+                    );
+                }
+                if (w == 1 and cur_m > 1) {
+                    try m.device.submitBarrier(queues[r], &.{}, &sigs[r]);
                 }
             } else {
                 for (0..cur_m) |ti| {
                     const l_va = ws.verify_logits_s.va + @as(u64, ti) * v_loc * @sizeOf(f32);
                     const o_va = ws.verify_out_toks_s.va + @as(u64, ti) * @sizeOf(u32);
-                    const end_sig: ?*hal.Signal = if (ti + 1 == cur_m) &sigs[0] else null;
-                    try submitSampleOrArgmax(m.device, queues[0], k, l_va, o_va, v_loc, sampling, sample_step + ti, end_sig, .{ .barrier = (ti == 0), .flush_doorbell = (ti + 1 == cur_m) });
+                    const end_sig: ?*hal.Signal = if (cur_m == 1) &sigs[0] else null;
+                    try submitSampleOrArgmax(m.device, queues[0], k, l_va, o_va, v_loc, sampling, sample_step + ti, end_sig, .{ .barrier = (ti == 0), .flush_doorbell = (cur_m == 1) });
+                }
+                if (cur_m > 1) {
+                    try m.device.submitBarrier(queues[0], &.{}, &sigs[0]);
                 }
             }
         }
@@ -3176,8 +3191,8 @@ pub fn runRaggedStep48VisitTp(
                 const step_idx: u64 = if (is_pref_last) (pref_pos + P_len) else dec_pos[ti];
                 const l_va = rs.logits_va + @as(u64, ti) * v_loc * @sizeOf(f32);
                 const o_va = rs.out_tok_va + @as(u64, ti) * @sizeOf(u32);
-                const end_sig: ?*hal.Signal = if (ti + 1 == lm_m) &sigs[0] else null;
-                const s_opts = hal.DispatchOpts{ .barrier = (ti == 0), .flush_doorbell = (ti + 1 == lm_m) };
+                const end_sig: ?*hal.Signal = if (lm_m == 1) &sigs[0] else null;
+                const s_opts = hal.DispatchOpts{ .barrier = (ti == 0), .flush_doorbell = (lm_m == 1) };
                 if (sp.temperature > 0.0) {
                     const sm_k = k.sample_logits orelse return error.KernelNotLoaded;
                     const s_args = abi.Hix2SampleLogitsArgs{
@@ -3200,6 +3215,9 @@ pub fn runRaggedStep48VisitTp(
                     };
                     try m.device.submitKernelEx(queues[0], k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), end_sig, s_opts);
                 }
+            }
+            if (lm_m > 1) {
+                try m.device.submitBarrier(queues[0], &.{}, &sigs[0]);
             }
         } else {
             const sav_k = k.softcap_argmax_val orelse return error.KernelNotLoaded;

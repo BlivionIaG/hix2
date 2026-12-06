@@ -1073,8 +1073,11 @@ pub fn runBatchedDecodeStepWithSampling(
         const sps = sampling_per_slot.?;
         const sm_k = k.sample_logits orelse return error.KernelNotLoaded;
         for (sps, 0..) |sp, bi| {
-            const end_sig: ?*hal.Signal = if (bi + 1 == B_usize) sig else null;
-            const s_opts = hal.DispatchOpts{ .barrier = (bi == 0), .flush_doorbell = (bi + 1 == B_usize) };
+            const end_sig: ?*hal.Signal = if (B_usize == 1) sig else null;
+            const s_opts = if (B_usize == 1)
+                q_sync
+            else
+                hal.DispatchOpts{ .barrier = (bi == 0), .flush_doorbell = false };
             const l_va = ws.logits_s.va + @as(u64, bi) * v_size * @sizeOf(f32);
             const o_va = ws.out_tok_s.va + @as(u64, bi) * @sizeOf(u32);
             if (sp.temperature > 0.0) {
@@ -1100,6 +1103,9 @@ pub fn runBatchedDecodeStepWithSampling(
                 };
                 try m.device.submitKernelEx(q, k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), end_sig, s_opts);
             }
+        }
+        if (B_usize > 1) {
+            try m.device.submitBarrier(q, &.{}, sig);
         }
     }
     try m.device.waitSignal(q, sig, 10_000_000_000);
@@ -1331,7 +1337,19 @@ pub fn runBatchedDecodeStepTp(
                     .vocab_size = v_loc,
                     .softcap = SOFTCAP,
                 };
-                try m.device.submitKernelEx(queues[r], sav_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sav), if (w == 1 and bi + 1 == B_usize) &sigs[r] else null, .{ .barrier = (bi == 0), .flush_doorbell = (bi + 1 == B_usize) });
+                try m.device.submitKernelEx(
+                    queues[r],
+                    sav_k,
+                    .{ 1, 1, 1 },
+                    .{ 256, 1, 1 },
+                    0,
+                    std.mem.asBytes(&sav),
+                    if (w == 1 and B_usize == 1) &sigs[r] else null,
+                    .{ .barrier = (bi == 0), .flush_doorbell = (w == 1 and B_usize == 1) or (w > 1 and bi + 1 == B_usize) },
+                );
+            }
+            if (w == 1 and B_usize > 1) {
+                try m.device.submitBarrier(queues[r], &.{}, &sigs[r]);
             }
         }
     }
