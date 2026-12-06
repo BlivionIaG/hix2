@@ -6,33 +6,8 @@ const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const q4t = @import("../qwen4/test_ops.zig");
 
-pub const Kernels = struct {
-    rmsnorm: hal.KernelDesc,
-    swiglu: hal.KernelDesc,
-    short_conv: hal.KernelDesc,
-    qk_prep: hal.KernelDesc,
-    attn: hal.KernelDesc,
-};
-
-pub fn loadKernels(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    device: hal.DeviceHAL,
-    hsaco_dir: []const u8,
-) !Kernels {
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/lfm3_block.hsaco", .{hsaco_dir});
-    const elf = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(8 * 1024 * 1024));
-    defer allocator.free(elf);
-    const mod = try device.loadHsaco(0, elf);
-    return .{
-        .rmsnorm = try device.getKernel(mod, "hix2_lfm3_rmsnorm_f16"),
-        .swiglu = try device.getKernel(mod, "hix2_lfm3_swiglu_f16"),
-        .short_conv = try device.getKernel(mod, "hix2_lfm3_short_conv_f16"),
-        .qk_prep = try device.getKernel(mod, "hix2_lfm3_qk_prep_f16"),
-        .attn = try device.getKernel(mod, "hix2_lfm3_attn_f16"),
-    };
-}
+const runner = @import("runner.zig");
+const Kernels = runner.Kernels;
 
 const Ctx = struct {
     allocator: std.mem.Allocator,
@@ -354,7 +329,7 @@ pub fn runTestLfm3Ops(
     mem_kind: hal.MemKind,
     out: anytype,
 ) !void {
-    const k = try loadKernels(allocator, io, device, hsaco_dir);
+    const k = try runner.loadKernels(allocator, io, device, hsaco_dir);
     var arena = try arena_mod.VramArena.init(device, 0, 64 * 1024 * 1024, mem_kind);
     defer arena.deinit(device);
     const c = Ctx{ .allocator = allocator, .device = device, .q = q, .sig = sig, .k = &k, .arena = &arena };

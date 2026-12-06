@@ -1,0 +1,387 @@
+//! LFM3-Omni-2B text backbone: weights upload + layer forward on the shared LFM block kernels.
+//!
+//! One layer = `h += post_norm(op(op_norm(h)))` then `h += post_norm(mlp(ffn_norm(h)))`, where `op` is
+//! the gated short conv (13 layers) or gated GQA attention (6 full + 5 sliding-window layers).
+//! Projections use the batched dense FP16 GEMV for now; the tiled `dense_gemm` prefill path is a follow-up.
+const std = @import("std");
+const abi = @import("abi");
+const hal = @import("../../hal/hal.zig");
+const arena_mod = @import("../../mem/arena.zig");
+const hix2pack = @import("../../loader/hix2pack.zig");
+const cfgm = @import("config.zig");
+
+const C = cfgm.Lfm3Config;
+
+pub const Kernels = struct {
+    rmsnorm: hal.KernelDesc,
+    swiglu: hal.KernelDesc,
+    short_conv: hal.KernelDesc,
+    qk_prep: hal.KernelDesc,
+    attn: hal.KernelDesc,
+    dense_gemv: hal.KernelDesc,
+};
+
+fn loadModule(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    hsaco_dir: []const u8,
+    name: []const u8,
+) !hal.ModuleHandle {
+    var path_buf: [512]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.hsaco", .{ hsaco_dir, name });
+    const elf = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(8 * 1024 * 1024));
+    defer allocator.free(elf);
+    return try device.loadHsaco(0, elf);
+}
+
+pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, hsaco_dir: []const u8) !Kernels {
+    const blk = try loadModule(allocator, io, device, hsaco_dir, "lfm3_block");
+    const common = try loadModule(allocator, io, device, hsaco_dir, "common_ops");
+    return .{
+        .rmsnorm = try device.getKernel(blk, "hix2_lfm3_rmsnorm_f16"),
+        .swiglu = try device.getKernel(blk, "hix2_lfm3_swiglu_f16"),
+        .short_conv = try device.getKernel(blk, "hix2_lfm3_short_conv_f16"),
+        .qk_prep = try device.getKernel(blk, "hix2_lfm3_qk_prep_f16"),
+        .attn = try device.getKernel(blk, "hix2_lfm3_attn_f16"),
+        .dense_gemv = try device.getKernel(common, "hix2_dense_gemv_f16"),
+    };
+}
+
+pub const LayerW = struct {
+    op_norm: u64 = 0,
+    post_op_norm: u64 = 0,
+    ffn_norm: u64 = 0,
+    post_ffn_norm: u64 = 0,
+    w1: u64 = 0,
+    w2: u64 = 0,
+    w3: u64 = 0,
+    // conv layers
+    in_proj: u64 = 0,
+    conv_w: u64 = 0,
+    out_proj: u64 = 0,
+    // attention layers
+    q_proj: u64 = 0,
+    k_proj: u64 = 0,
+    v_proj: u64 = 0,
+    o_proj: u64 = 0,
+    gate_proj: u64 = 0,
+    q_norm: u64 = 0,
+    k_norm: u64 = 0,
+};
+
+pub const Weights = struct {
+    layers: [C.layers]LayerW,
+    embed: arena_mod.VramSlice,
+    embed_norm: u64,
+};
+
+fn upload(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *arena_mod.VramArena,
+    pack: *const hix2pack.Hix2PackStream,
+    name: []const u8,
+    expect_elems: usize,
+) !arena_mod.VramSlice {
+    const e = pack.getEntry(name) orelse {
+        std.debug.print("lfm3: missing tensor {s}\n", .{name});
+        return error.MissingTensor;
+    };
+    if (e.dtype != .f16) return error.UnexpectedDType;
+    var n: usize = 1;
+    for (e.shapeSlice()) |d| n *= d;
+    if (n != expect_elems) {
+        std.debug.print("lfm3: {s} has {d} elements, expected {d}\n", .{ name, n, expect_elems });
+        return error.UnexpectedShape;
+    }
+    const buf = try pack.readEntryAlloc(allocator, name);
+    defer allocator.free(buf);
+    return arena.allocUpload(device, buf, 256);
+}
+
+pub fn loadWeights(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *arena_mod.VramArena,
+    pack: *const hix2pack.Hix2PackStream,
+) !Weights {
+    const H: usize = C.hidden;
+    var w: Weights = undefined;
+    w.embed = try upload(allocator, device, arena, pack, "model.language_model.embed_tokens.weight", @as(usize, C.vocab_size) * H);
+    w.embed_norm = (try upload(allocator, device, arena, pack, "model.language_model.embedding_norm.weight", H)).va;
+    var nb: [160]u8 = undefined;
+    for (0..C.layers) |i| {
+        var l = LayerW{};
+        const T = struct {
+            fn get(a: std.mem.Allocator, d: hal.DeviceHAL, ar: *arena_mod.VramArena, p: *const hix2pack.Hix2PackStream, buf: []u8, idx: usize, suffix: []const u8, n: usize) !u64 {
+                const name = try std.fmt.bufPrint(buf, "model.language_model.layers.{d}.{s}", .{ idx, suffix });
+                return (try upload(a, d, ar, p, name, n)).va;
+            }
+        };
+        l.op_norm = try T.get(allocator, device, arena, pack, &nb, i, "operator_norm.weight", H);
+        l.post_op_norm = try T.get(allocator, device, arena, pack, &nb, i, "post_operator_norm.weight", H);
+        l.ffn_norm = try T.get(allocator, device, arena, pack, &nb, i, "ffn_norm.weight", H);
+        l.post_ffn_norm = try T.get(allocator, device, arena, pack, &nb, i, "post_ffn_norm.weight", H);
+        l.w1 = try T.get(allocator, device, arena, pack, &nb, i, "feed_forward.w1.weight", @as(usize, C.inter) * H);
+        l.w3 = try T.get(allocator, device, arena, pack, &nb, i, "feed_forward.w3.weight", @as(usize, C.inter) * H);
+        l.w2 = try T.get(allocator, device, arena, pack, &nb, i, "feed_forward.w2.weight", H * @as(usize, C.inter));
+        switch (C.kinds[i]) {
+            .conv => {
+                l.in_proj = try T.get(allocator, device, arena, pack, &nb, i, "conv.in_proj.weight", 3 * H * H);
+                l.conv_w = try T.get(allocator, device, arena, pack, &nb, i, "conv.conv.weight", H * C.conv_k);
+                l.out_proj = try T.get(allocator, device, arena, pack, &nb, i, "conv.out_proj.weight", H * H);
+            },
+            .full_attn, .sliding_attn => {
+                const qd: usize = @as(usize, C.n_q) * C.head_dim;
+                const kd: usize = @as(usize, C.n_kv) * C.head_dim;
+                l.q_proj = try T.get(allocator, device, arena, pack, &nb, i, "self_attn.q_proj.weight", qd * H);
+                l.k_proj = try T.get(allocator, device, arena, pack, &nb, i, "self_attn.k_proj.weight", kd * H);
+                l.v_proj = try T.get(allocator, device, arena, pack, &nb, i, "self_attn.v_proj.weight", kd * H);
+                l.o_proj = try T.get(allocator, device, arena, pack, &nb, i, "self_attn.o_proj.weight", H * qd);
+                l.gate_proj = try T.get(allocator, device, arena, pack, &nb, i, "self_attn.gate_proj.weight", @as(usize, C.n_q) * H);
+                l.q_norm = try T.get(allocator, device, arena, pack, &nb, i, "self_attn.q_norm.weight", C.head_dim);
+                l.k_norm = try T.get(allocator, device, arena, pack, &nb, i, "self_attn.k_norm.weight", C.head_dim);
+            },
+        }
+        w.layers[i] = l;
+    }
+    return w;
+}
+
+pub const Observer = struct {
+    ctx: *anyopaque,
+    /// Called after every layer (the queue is drained first); `h_va` is [m, hidden] f16.
+    on_layer: *const fn (ctx: *anyopaque, layer: u32, h_va: u64, m: u32) anyerror!void,
+};
+
+pub const page_size: u32 = 256;
+
+pub const Runner = struct {
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: Kernels,
+    w: Weights,
+    max_m: u32,
+    // activations
+    n: u64,
+    t1: u64,
+    bcx: u64,
+    qb: u64,
+    kb: u64,
+    vb: u64,
+    gate: u64,
+    qo: u64,
+    ao: u64,
+    ma: u64,
+    mb: u64,
+    ms: u64,
+    // sequence state
+    conv_state: [C.layers]u64,
+    k_cache: [C.layers]u64,
+    v_cache: [C.layers]u64,
+    block_table: u64,
+    pub fn init(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        sig: *hal.Signal,
+        k: Kernels,
+        w: Weights,
+        arena: *arena_mod.VramArena,
+        max_m: u32,
+        max_ctx: u32,
+    ) !Runner {
+        const H: usize = C.hidden;
+        const M: usize = max_m;
+        var r: Runner = undefined;
+        r.device = device;
+        r.q = q;
+        r.sig = sig;
+        r.k = k;
+        r.w = w;
+        r.max_m = max_m;
+        r.n = (try arena.alloc(M * H * 2, 256)).va;
+        r.t1 = (try arena.alloc(M * H * 2, 256)).va;
+        r.bcx = (try arena.alloc(M * 3 * H * 2, 256)).va;
+        r.qb = (try arena.alloc(M * H * 2, 256)).va;
+        r.kb = (try arena.alloc(M * @as(usize, C.n_kv) * C.head_dim * 2, 256)).va;
+        r.vb = (try arena.alloc(M * @as(usize, C.n_kv) * C.head_dim * 2, 256)).va;
+        r.gate = (try arena.alloc(M * C.n_q * 2, 256)).va;
+        r.qo = (try arena.alloc(M * H * 2, 256)).va;
+        r.ao = (try arena.alloc(M * H * 2, 256)).va;
+        r.ma = (try arena.alloc(M * C.inter * 2, 256)).va;
+        r.mb = (try arena.alloc(M * C.inter * 2, 256)).va;
+        r.ms = (try arena.alloc(M * C.inter * 2, 256)).va;
+        const n_pages: usize = (max_ctx + page_size - 1) / page_size;
+        const kv_bytes = n_pages * page_size * @as(usize, C.n_kv) * C.head_dim * 2;
+        for (0..C.layers) |i| {
+            r.conv_state[i] = 0;
+            r.k_cache[i] = 0;
+            r.v_cache[i] = 0;
+            switch (C.kinds[i]) {
+                .conv => {
+                    const s = try arena.alloc(H * (C.conv_k - 1) * 2, 256);
+                    try arena.zeroSlice(allocator, device, s);
+                    r.conv_state[i] = s.va;
+                },
+                .full_attn, .sliding_attn => {
+                    r.k_cache[i] = (try arena.alloc(kv_bytes, 256)).va;
+                    r.v_cache[i] = (try arena.alloc(kv_bytes, 256)).va;
+                },
+            }
+        }
+        const bt = try allocator.alloc(i32, n_pages);
+        defer allocator.free(bt);
+        for (bt, 0..) |*v, i| v.* = @intCast(i);
+        r.block_table = (try arena.allocUpload(device, std.mem.sliceAsBytes(bt), 256)).va;
+        return r;
+    }
+
+    fn sync(self: *Runner) !void {
+        try self.device.submitBarrier(self.q, &.{}, self.sig);
+        try self.device.waitSignal(self.q, self.sig, 30_000_000_000);
+    }
+
+    fn gemv(self: *Runner, x: u64, w: u64, out: u64, m: u32, n_rows: u32, k_cols: u32) !void {
+        const args = abi.Hix2DenseGemvArgs{
+            .x_va = x,
+            .w_va = w,
+            .out_f16_va = out,
+            .out_f32_va = 0,
+            .m_tokens = m,
+            .n_rows = n_rows,
+            .k_cols = k_cols,
+            .use_slc = 0,
+        };
+        try self.device.submitKernel(self.q, self.k.dense_gemv, .{ (n_rows + 1) / 2, m, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null);
+    }
+
+    /// out = (resid ? resid : 0) + rmsnorm(x) * w ; resid may equal out.
+    fn rms(self: *Runner, x: u64, w: u64, resid: u64, out: u64, m: u32) !void {
+        const args = abi.Hix2Lfm3RmsNormArgs{ .x_va = x, .w_va = w, .resid_va = resid, .out_va = out, .hidden = C.hidden, .eps = C.eps };
+        try self.device.submitKernel(self.q, self.k.rmsnorm, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null);
+    }
+
+    fn convLayer(self: *Runner, li: usize, h: u64, m: u32) !void {
+        const l = &self.w.layers[li];
+        try self.rms(h, l.op_norm, 0, self.n, m);
+        try self.gemv(self.n, l.in_proj, self.bcx, m, 3 * C.hidden, C.hidden);
+        const ca = abi.Hix2Lfm3ShortConvArgs{
+            .bcx_va = self.bcx,
+            .w_va = l.conv_w,
+            .state_va = self.conv_state[li],
+            .out_va = self.t1,
+            .hidden = C.hidden,
+            .m_tokens = m,
+            .ksize = C.conv_k,
+            .update_state = 1,
+        };
+        try self.device.submitKernel(self.q, self.k.short_conv, .{ (C.hidden + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ca), null);
+        try self.gemv(self.t1, l.out_proj, self.ao, m, C.hidden, C.hidden);
+        try self.rms(self.ao, l.post_op_norm, h, h, m);
+    }
+
+    fn attnLayer(self: *Runner, li: usize, h: u64, m: u32, start_pos: u32) !void {
+        const l = &self.w.layers[li];
+        const sliding = C.kinds[li] == .sliding_attn;
+        const qd: u32 = C.n_q * C.head_dim;
+        const kd: u32 = C.n_kv * C.head_dim;
+        try self.rms(h, l.op_norm, 0, self.n, m);
+        try self.gemv(self.n, l.q_proj, self.qb, m, qd, C.hidden);
+        try self.gemv(self.n, l.k_proj, self.kb, m, kd, C.hidden);
+        try self.gemv(self.n, l.v_proj, self.vb, m, kd, C.hidden);
+        try self.gemv(self.n, l.gate_proj, self.gate, m, C.n_q, C.hidden);
+        const pa = abi.Hix2Lfm3QkPrepArgs{
+            .q_va = self.qb,
+            .k_va = self.kb,
+            .v_va = self.vb,
+            .q_norm_w_va = l.q_norm,
+            .k_norm_w_va = l.k_norm,
+            .q_out_va = self.qo,
+            .k_cache_va = self.k_cache[li],
+            .v_cache_va = self.v_cache[li],
+            .block_table_va = self.block_table,
+            .page_size = page_size,
+            .start_pos = start_pos,
+            .n_q = C.n_q,
+            .n_kv = C.n_kv,
+            .head_dim = C.head_dim,
+            .rope_angles = if (sliding) C.sliding_rope_angles else C.full_rope_angles,
+            .rope_theta = if (sliding) C.sliding_theta else C.full_theta,
+            .eps = C.eps,
+        };
+        try self.device.submitKernel(self.q, self.k.qk_prep, .{ m, C.n_q + 2 * C.n_kv, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&pa), null);
+        const aa = abi.Hix2Lfm3AttnArgs{
+            .q_va = self.qo,
+            .k_cache_va = self.k_cache[li],
+            .v_cache_va = self.v_cache[li],
+            .gate_va = self.gate,
+            .out_va = self.ao,
+            .block_table_va = self.block_table,
+            .page_size = page_size,
+            .start_pos = start_pos,
+            .n_q = C.n_q,
+            .n_kv = C.n_kv,
+            .head_dim = C.head_dim,
+            .window = if (sliding) C.sliding_window else 0,
+        };
+        try self.device.submitKernel(self.q, self.k.attn, .{ m, C.n_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&aa), null);
+        try self.gemv(self.ao, l.o_proj, self.t1, m, C.hidden, qd);
+        try self.rms(self.t1, l.post_op_norm, h, h, m);
+    }
+
+    fn mlp(self: *Runner, li: usize, h: u64, m: u32) !void {
+        const l = &self.w.layers[li];
+        try self.rms(h, l.ffn_norm, 0, self.n, m);
+        try self.gemv(self.n, l.w1, self.ma, m, C.inter, C.hidden);
+        try self.gemv(self.n, l.w3, self.mb, m, C.inter, C.hidden);
+        const total: u64 = @as(u64, m) * C.inter;
+        const sa = abi.Hix2Lfm3SwigluArgs{ .a_va = self.ma, .b_va = self.mb, .out_va = self.ms, .n = total };
+        try self.device.submitKernel(self.q, self.k.swiglu, .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null);
+        try self.gemv(self.ms, l.w2, self.t1, m, C.hidden, C.inter);
+        try self.rms(self.t1, l.post_ffn_norm, h, h, m);
+    }
+
+    /// Runs all layers on `h` ([m, hidden] f16, updated in place) for tokens at `start_pos..start_pos+m`.
+    pub fn forward(self: *Runner, h: u64, m: u32, start_pos: u32, obs: ?Observer) !void {
+        std.debug.assert(m <= self.max_m);
+        for (0..C.layers) |li| {
+            switch (C.kinds[li]) {
+                .conv => try self.convLayer(li, h, m),
+                .full_attn, .sliding_attn => try self.attnLayer(li, h, m, start_pos),
+            }
+            try self.mlp(li, h, m);
+            if (obs) |o| {
+                try self.sync();
+                try o.on_layer(o.ctx, @intCast(li), h, m);
+            }
+        }
+        try self.sync();
+    }
+
+    /// `out = embedding_norm(h)` for [m, hidden] rows (HF reports the last hidden state in this form).
+    pub fn finalNorm(self: *Runner, h: u64, out: u64, m: u32) !void {
+        try self.rms(h, self.w.embed_norm, 0, out, m);
+        try self.sync();
+    }
+
+    /// Final norm + tied-embedding head for the LAST row of `h`; writes `vocab` f32 logits at `out_f32_va`.
+    pub fn logitsLast(self: *Runner, h: u64, m: u32, out_f32_va: u64) !void {
+        const last = h + @as(u64, m - 1) * C.hidden * 2;
+        try self.rms(last, self.w.embed_norm, 0, self.n, 1);
+        const args = abi.Hix2DenseGemvArgs{
+            .x_va = self.n,
+            .w_va = self.w.embed.va,
+            .out_f16_va = 0,
+            .out_f32_va = out_f32_va,
+            .m_tokens = 1,
+            .n_rows = C.vocab_size,
+            .k_cols = C.hidden,
+            .use_slc = 0,
+        };
+        try self.device.submitKernel(self.q, self.k.dense_gemv, .{ (C.vocab_size + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null);
+        try self.sync();
+    }
+};

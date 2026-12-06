@@ -31,6 +31,7 @@ const qwen4_test = @import("model/qwen4/test_ops.zig");
 const qwen4_runner = @import("model/qwen4/runner.zig");
 const qwen4_e2e_test = @import("model/qwen4/e2e_test.zig");
 const lfm3_test = @import("model/lfm3/test_ops.zig");
+const lfm3_golden = @import("model/lfm3/golden_test.zig");
 const cfg = @import("model/inkling2/config.zig").Inkling2Config;
 const decode = @import("model/inkling2/decode.zig");
 const decode_test = @import("model/inkling2/decode_test.zig");
@@ -127,7 +128,7 @@ fn printUsage(out: anytype) !void {
         \\  --test-prefill                  Run sdot4 chunked prefill parity & latency suite
         \\  --concurrency | --bench-attn | --bench-decode-l3 | --vision | --bench-sched
         \\  --test-spec [dspark] | --test-loader --model-dir <dir> | --test-real-inkling2 | --test-real-qwen4
-        \\  --test-server | --test-p2p | --test-tp | --test-ebpf | --test-vpage | --test-kv-offload | --test-moe-offload | --test-hi2v5 | --test-qwen4 | --test-qwen4-e2e | --test-lfm3
+        \\  --test-server | --test-p2p | --test-tp | --test-ebpf | --test-vpage | --test-kv-offload | --test-moe-offload | --test-hi2v5 | --test-qwen4 | --test-qwen4-e2e | --test-lfm3 [--pack-file P --golden-dir D]
         \\  --prefill-len <n> | --iters <n> | --ref <path>
         \\  -h, --help                      Show this help message
         \\
@@ -218,6 +219,7 @@ pub fn main(init: std.process.Init) !void {
     var run_test_qwen4 = false;
     var run_test_qwen4_e2e = false;
     var run_test_lfm3 = false;
+    var lfm3_golden_dir: ?[]const u8 = null;
 
     // Populate defaults from HIX2_* environment variables (CLI flags override these).
     const em = init.environ_map;
@@ -629,6 +631,8 @@ pub fn main(init: std.process.Init) !void {
             run_test_qwen4 = true;
         } else if (std.mem.eql(u8, arg, "--test-qwen4-e2e")) {
             run_test_qwen4_e2e = true;
+        } else if (std.mem.eql(u8, arg, "--golden-dir")) {
+            lfm3_golden_dir = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--test-lfm3")) {
             run_test_lfm3 = true;
         } else {
@@ -1243,6 +1247,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (run_test_lfm3) {
         try lfm3_test.runTestLfm3Ops(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+        if (pack_file_path != null and lfm3_golden_dir != null) {
+            try lfm3_golden.runGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, lfm3_golden_dir.?, out);
+        }
     }
     if (run_test_qwen4_e2e) {
         try qwen4_e2e_test.runTestQwen4E2E(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
@@ -1319,6 +1326,8 @@ test {
     _ = @import("model/qwen4/pack.zig");
     _ = @import("model/qwen4/pack_test.zig");
     _ = lfm3_test;
+    _ = lfm3_golden;
+    _ = @import("model/lfm3/config.zig");
     _ = @import("model/lfm3/pack.zig");
     _ = @import("model/lfm3/pack_test.zig");
     _ = @import("model/qwen4/ngram.zig");
