@@ -1099,8 +1099,10 @@ fn submitVisitMoEA8PrefillEx(
         if (uniq_n <= cap_slots) {
             try ep.prepareLayerExperts(ve.layer_idx, m.host_uniq_eids[0..uniq_n], q);
             if (do_lookahead) {
-                const pred_uniq_n = decode.dedupU32ModInto(m.host_pred_rids[0..tk_usize], emod, m.host_pred_uniq);
-                ep.prefetchLayerExperts(PagerMod.VISIT_TABLE[v + 1].layer_idx, m.host_pred_uniq[0..pred_uniq_n]) catch {};
+                const next_lay_idx = PagerMod.VISIT_TABLE[v + 1].layer_idx;
+                const pred_emod = m.layer_descs[next_lay_idx].expert_mod;
+                const pred_uniq_n = decode.dedupU32ModInto(m.host_pred_rids[0..tk_usize], pred_emod, m.host_pred_uniq);
+                ep.prefetchLayerExperts(next_lay_idx, m.host_pred_uniq[0..pred_uniq_n]) catch {};
             }
             try submitVisitMoEA8PrefillCore(m, ws, q, k, v, row_offset, count, first_opts);
         } else {

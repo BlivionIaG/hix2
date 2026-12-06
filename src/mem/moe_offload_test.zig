@@ -282,6 +282,7 @@ fn runTestInkling2MoeOffload(
     const gen_len: u32 = 6;
 
     // 1. Baseline non-megakernel Inkling2 engine
+    var base_cold_toks: []u32 = &.{};
     const base_toks: []u32 = blk: {
         var base_eng = try inkling2_engine.ContinuousBatchEngine.initWithConfig(allocator, device, q, mem_kind, .{
             .enable_megakernel = false,
@@ -292,8 +293,10 @@ fn runTestInkling2MoeOffload(
             .max_snapshots = 0,
         }, p3_k, bk, null);
         defer base_eng.deinit();
+        base_cold_toks = try collectInkling2Tokens(allocator, &base_eng, prompt[0..1], 2);
         break :blk try collectInkling2Tokens(allocator, &base_eng, &prompt, gen_len);
     };
+    defer allocator.free(base_cold_toks);
     defer allocator.free(base_toks);
 
     // 2. 3-tier MoE offload (256 MiB VRAM -> ~8 slots/layer, 700 MiB RAM -> partial layer cache, Disk backing) + lookahead
@@ -320,6 +323,9 @@ fn runTestInkling2MoeOffload(
     }
 
     const kv_free_start = off_eng.m.pager.freeBlocksRemaining(5);
+    // Exercise cold M=1 lookahead H2D prefetching on empty VRAM pools first, then the 12-token prompt.
+    const off_cold_toks = try collectInkling2Tokens(allocator, &off_eng, prompt[0..1], 2);
+    defer allocator.free(off_cold_toks);
     const off_toks = try collectInkling2Tokens(allocator, &off_eng, &prompt, gen_len);
     defer allocator.free(off_toks);
 
@@ -330,8 +336,10 @@ fn runTestInkling2MoeOffload(
         return error.VerificationFailed;
     }
 
-    if (!std.mem.eql(u32, off_toks, base_toks)) {
-        try out.print("[FAIL] inkling2_moe_offload_parity: got={any} expected={any}\n", .{ off_toks, base_toks });
+    if (!std.mem.eql(u32, off_cold_toks, base_cold_toks) or !std.mem.eql(u32, off_toks, base_toks)) {
+        try out.print("[FAIL] inkling2_moe_offload_parity: cold={any}/{any} got={any} expected={any}\n", .{
+            off_cold_toks, base_cold_toks, off_toks, base_toks,
+        });
         return error.VerificationFailed;
     }
 
