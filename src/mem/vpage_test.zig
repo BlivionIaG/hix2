@@ -47,7 +47,7 @@ pub fn runTestVPage(
     const blit_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "blit_copy.hsaco");
     const blit_k = try device.getKernel(blit_mod, "hix2_blit_copy");
     const fwht_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "fwht128_dpp.hsaco");
-    const fwht_k = try device.getKernel(fwht_mod, "hix2_fwht128_dpp");
+    const fwht_k = try device.getKernel(fwht_mod, "hix2_fwht128_f16");
 
     // 1. Verify signal free-stack recycling past legacy 64-signal pool cap.
     for (0..200) |si| {
