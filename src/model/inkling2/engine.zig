@@ -2036,14 +2036,28 @@ pub const ContinuousBatchEngine = struct {
         }
     }
 
+    fn countMissingBlocksFull(self: *const ContinuousBatchEngine, si: usize, start_pos: usize, len: usize) usize {
+        if (len == 0) return 0;
+        const pager = self.m.pager.kvPagerConst();
+        const max_l = pager.maxLogicalBlocksForLayer(5);
+        const b0 = start_pos / RadixMod.BLOCK_SIZE;
+        const b1 = (start_pos + len - 1) / RadixMod.BLOCK_SIZE;
+        var missing: usize = 0;
+        var lb = b0;
+        while (lb <= b1 and lb < max_l) : (lb += 1) {
+            if (pager.host_tables[5][si * max_l + lb] == PagerMod.TAP_NONE) missing += 1;
+        }
+        return missing;
+    }
+
     fn ensureSeqRangeAllRanks(self: *ContinuousBatchEngine, si: usize, start_pos: usize, len: usize) !void {
         const prev_end = @max(@as(usize, self.slots[si].seq_pos), self.slots[si].prefill_cursor);
-        const end_blk = (start_pos + len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-        const prev_blk = prev_end / RadixMod.BLOCK_SIZE;
-        const need_blks = @max(@as(usize, 2), end_blk -| prev_blk);
         var attempts: usize = 0;
         while (true) : (attempts += 1) {
-            if (!try self.ensureKvBudgetWithPreempt(need_blks, si)) return error.OutOfMemory;
+            const missing = self.countMissingBlocksFull(si, start_pos, len);
+            if (missing > 0) {
+                if (!try self.ensureKvBudgetWithPreempt(missing, si)) return error.OutOfMemory;
+            }
             const ok = blk: {
                 self.m.pager.ensureRangeAllVisits(si, start_pos, len) catch |err| {
                     if (err != error.OutOfMemory) return err;
@@ -2066,7 +2080,7 @@ pub const ContinuousBatchEngine = struct {
             if (ok) return;
             if (attempts >= self.slots.len + 2) return error.OutOfMemory;
             const cur_free = self.m.pager.freeBlocksRemaining(5);
-            if (!try self.ensureKvBudgetWithPreempt(cur_free + need_blks, si)) return error.OutOfMemory;
+            if (!try self.ensureKvBudgetWithPreempt(cur_free + @max(missing, 2), si)) return error.OutOfMemory;
         }
     }
 
