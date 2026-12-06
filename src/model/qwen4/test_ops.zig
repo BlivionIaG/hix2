@@ -1462,14 +1462,14 @@ fn testMoeAndEmbedSuite(
     const fw1 = abi.Hix2FwhtQuantI8Args{ .x_va = x_d.va, .inv_col_scale_va = 0, .experts_desc_va = 0, .router_ids_va = 0, .out_i8_va = x_i8_d.va, .out_sc_va = x_sc_d.va, .n_rows = M, .x_src_div = 1, .expert_mod = 1, .k_cols = H, .rot_in = 128, .swiglu_mode = abi.HIX2_ACT_SWIGLU_NONE, .gate_cap = 0.0, .up_cap = 0.0, .col_off = 0, .seed = abi.HIX2_SEED_COL };
     try device.submitKernel(q, k.v5_fwht_quant, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw1), null);
 
-    const mm1 = abi.Hix2V5GemmA8Args{ .x_i8_va = x_i8_d.va, .x_sc_va = x_sc_d.va, .sorted_ids_va = srt_d.va, .cta_info_va = cta_d.va, .num_ctas_va = ncta_d.va, .descs_va = d13_d.va, .out_va = gu_d.va, .pairs = Pairs, .x_src_div = TopK, .out_stride = 2 * Inter, .expert_mod = E, .out_f32 = 0, .pad = 0 };
+    const mm1 = abi.Hix2V5GemmA8Args{ .x_i8_va = x_i8_d.va, .x_sc_va = x_sc_d.va, .sorted_ids_va = srt_d.va, .cta_info_va = cta_d.va, .num_ctas_va = ncta_d.va, .descs_va = d13_d.va, .out_va = gu_d.va, .pairs = Pairs, .x_src_div = TopK, .out_stride = 2 * Inter, .expert_mod = E, .out_f32 = 0, .split_k = 0 };
     const gr13: u32 = ((2 * Inter) + 63) / 64;
     try device.submitKernel(q, k.v5_gemm_a8, .{ num_ctas_host[0], (gr13 + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1), null);
 
     const fw2 = abi.Hix2FwhtQuantI8Args{ .x_va = gu_d.va, .inv_col_scale_va = 0, .experts_desc_va = d2_d.va, .router_ids_va = rids_d.va, .out_i8_va = x_i8_d.va, .out_sc_va = x_sc_d.va, .n_rows = Pairs, .x_src_div = 1, .expert_mod = E, .k_cols = Inter, .rot_in = 128, .swiglu_mode = abi.HIX2_ACT_SWIGLU_PLAIN, .gate_cap = 0.0, .up_cap = 0.0, .col_off = 0, .seed = abi.HIX2_SEED_COL };
     try device.submitKernel(q, k.v5_fwht_quant, .{ Pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null);
 
-    const mm2 = abi.Hix2V5GemmA8Args{ .x_i8_va = x_i8_d.va, .x_sc_va = x_sc_d.va, .sorted_ids_va = srt_d.va, .cta_info_va = cta_d.va, .num_ctas_va = ncta_d.va, .descs_va = d2_d.va, .out_va = r_out_d.va, .pairs = Pairs, .x_src_div = 1, .out_stride = H, .expert_mod = E, .out_f32 = 0, .pad = 0 };
+    const mm2 = abi.Hix2V5GemmA8Args{ .x_i8_va = x_i8_d.va, .x_sc_va = x_sc_d.va, .sorted_ids_va = srt_d.va, .cta_info_va = cta_d.va, .num_ctas_va = ncta_d.va, .descs_va = d2_d.va, .out_va = r_out_d.va, .pairs = Pairs, .x_src_div = 1, .out_stride = H, .expert_mod = E, .out_f32 = 0, .split_k = 0 };
     const gr2: u32 = (H + 63) / 64;
     try device.submitKernel(q, k.v5_gemm_a8, .{ num_ctas_host[0], (gr2 + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2), null);
 

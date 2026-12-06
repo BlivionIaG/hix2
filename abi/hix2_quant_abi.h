@@ -255,11 +255,24 @@ struct Hix2V5GemmA8Args {
     uint64_t cta_info_va;
     uint64_t num_ctas_va;
     uint64_t descs_va;
-    uint64_t out_va;
+    uint64_t out_va;        /* out_f16/out_f32 (normal) or int32_t partial[split_k, pairs, out_stride] (split_k) */
     uint32_t pairs;
     uint32_t x_src_div;
     uint32_t out_stride;
     uint32_t expert_mod;
+    uint32_t out_f32;
+    uint32_t split_k;       /* 0 or 1 = normal, >1 = K slices for hix2_v5_gemm_a8_splitk */
+};
+
+struct Hix2V5SplitKReduceArgs {
+    uint64_t partial_va;    /* int32_t[split_k, m_tokens, r_total] */
+    uint64_t row_scale_va;  /* float[r_total] */
+    uint64_t x_sc_va;       /* float[m_tokens] */
+    uint64_t out_va;        /* uint16_t or float [m_tokens, out_stride] */
+    uint32_t m_tokens;
+    uint32_t r_total;
+    uint32_t out_stride;
+    uint32_t split_k;
     uint32_t out_f32;
     uint32_t pad;
 };

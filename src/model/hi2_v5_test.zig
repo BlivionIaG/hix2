@@ -12,6 +12,8 @@ pub const Hi2V5Kernels = struct {
     unrot_out_128: hal.KernelDesc,
     gemv_a8: hal.KernelDesc,
     gemm_a8: hal.KernelDesc,
+    gemm_a8_splitk: hal.KernelDesc,
+    splitk_reduce: hal.KernelDesc,
     sort_tiles_prefill: hal.KernelDesc,
 };
 
@@ -29,6 +31,8 @@ pub fn loadHi2V5Kernels(
         .unrot_out_128 = try device.getKernel(v5_mod, "hix2_v5_unrot_out_128"),
         .gemv_a8 = try device.getKernel(v5_mod, "hix2_v5_gemv_a8"),
         .gemm_a8 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8"),
+        .gemm_a8_splitk = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_splitk"),
+        .splitk_reduce = try device.getKernel(v5_mod, "hix2_v5_splitk_reduce"),
         .sort_tiles_prefill = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
     };
 }
@@ -427,6 +431,79 @@ fn testUnrotOutCase(
     }
 }
 
+fn submitDenseV5(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: Hi2V5Kernels,
+    use_gemm: bool,
+    split_k: u32,
+    x_i8_va: u64,
+    x_sc_va: u64,
+    desc_va: u64,
+    row_scale_va: u64,
+    partial_va: u64,
+    dst_va: u64,
+    m_tokens: u32,
+    r_total: u32,
+    out_f32: bool,
+    sig: ?*hal.Signal,
+) !void {
+    const g_r = (r_total + 63) / 64;
+    if (!use_gemm) {
+        const d_args = abi.Hix2V5GemvA8Args{
+            .x_i8_va = x_i8_va,
+            .x_sc_va = x_sc_va,
+            .desc_va = desc_va,
+            .router_ids_va = 0,
+            .out_va = dst_va,
+            .m_tokens = m_tokens,
+            .out_stride = r_total,
+            .expert_mod = 1,
+            .x_src_div = 1,
+            .out_f32 = if (out_f32) 1 else 0,
+            .use_slc = 1,
+        };
+        try device.submitKernel(q, k.gemv_a8, .{ g_r, (m_tokens + 3) / 4, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
+        return;
+    }
+
+    const gx = (m_tokens + 31) / 32;
+    const gy = (g_r + 3) / 4;
+    const g_args = abi.Hix2V5GemmA8Args{
+        .x_i8_va = x_i8_va,
+        .x_sc_va = x_sc_va,
+        .sorted_ids_va = 0,
+        .cta_info_va = 0,
+        .num_ctas_va = 0,
+        .descs_va = desc_va,
+        .out_va = if (split_k > 1) partial_va else dst_va,
+        .pairs = m_tokens,
+        .x_src_div = 1,
+        .out_stride = r_total,
+        .expert_mod = 1,
+        .out_f32 = if (out_f32) 1 else 0,
+        .split_k = split_k,
+    };
+    if (split_k > 1) {
+        try device.submitKernel(q, k.gemm_a8_splitk, .{ gx, gy, split_k }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&g_args), null);
+        const r_args = abi.Hix2V5SplitKReduceArgs{
+            .partial_va = partial_va,
+            .row_scale_va = row_scale_va,
+            .x_sc_va = x_sc_va,
+            .out_va = dst_va,
+            .m_tokens = m_tokens,
+            .r_total = r_total,
+            .out_stride = r_total,
+            .split_k = split_k,
+            .out_f32 = if (out_f32) 1 else 0,
+            .pad = 0,
+        };
+        try device.submitKernel(q, k.splitk_reduce, .{ (r_total + 255) / 256, m_tokens, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&r_args), sig);
+    } else {
+        try device.submitKernel(q, k.gemm_a8, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
+    }
+}
+
 fn runDenseV5Case(
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -445,6 +522,7 @@ fn runDenseV5Case(
     out_f32: bool,
     use_gemm: bool,
     bench_iters: u32,
+    force_split_k: ?u32,
     label: []const u8,
     out: anytype,
 ) !void {
@@ -502,45 +580,14 @@ fn runDenseV5Case(
     try device.submitKernel(q, k.fwht_quant_i8, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_args), sig);
     try device.waitSignal(q, sig, 5_000_000_000);
 
-    const g_r = (r_total + 63) / 64;
-    if (use_gemm) {
-        const g_args = abi.Hix2V5GemmA8Args{
-            .x_i8_va = x_i8_dev.va,
-            .x_sc_va = x_sc_dev.va,
-            .sorted_ids_va = 0,
-            .cta_info_va = 0,
-            .num_ctas_va = 0,
-            .descs_va = desc_dev.va,
-            .out_va = out_dev.va,
-            .pairs = m_tokens,
-            .x_src_div = 1,
-            .out_stride = r_total,
-            .expert_mod = 1,
-            .out_f32 = if (out_f32) 1 else 0,
-            .pad = 0,
-        };
-        const gx = (m_tokens + 31) / 32;
-        const gy = (g_r + 3) / 4;
-        try device.submitKernel(q, k.gemm_a8, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
-        try device.waitSignal(q, sig, 5_000_000_000);
-    } else {
-        const d_args = abi.Hix2V5GemvA8Args{
-            .x_i8_va = x_i8_dev.va,
-            .x_sc_va = x_sc_dev.va,
-            .desc_va = desc_dev.va,
-            .router_ids_va = 0,
-            .out_va = out_dev.va,
-            .m_tokens = m_tokens,
-            .out_stride = r_total,
-            .expert_mod = 1,
-            .x_src_div = 1,
-            .out_f32 = if (out_f32) 1 else 0,
-            .use_slc = 1,
-        };
-        const gy = (m_tokens + 3) / 4;
-        try device.submitKernel(q, k.gemv_a8, .{ g_r, gy, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
-        try device.waitSignal(q, sig, 5_000_000_000);
-    }
+    const sk: u32 = if (!use_gemm) 1 else (force_split_k orelse hi2_v5.chooseV5SplitK(m_tokens, r_total, k_cols, hi2_v5.V5_SPLITK_MAX_ELEMS));
+    const partial_dev: arena_mod.VramSlice = if (use_gemm and sk > 1)
+        try arena.alloc(@as(usize, sk) * m_tokens * r_total * 4, 256)
+    else
+        .{ .offset = 0, .size = 0, .va = 0 };
+
+    try submitDenseV5(device, q, k, use_gemm, sk, x_i8_dev.va, x_sc_dev.va, desc_dev.va, desc[0].row_scale_va, partial_dev.va, out_dev.va, m_tokens, r_total, out_f32, sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
 
     if (rot_out > 1) {
         const tiles_out = m_tokens * (r_total >> 7);
@@ -556,6 +603,38 @@ fn runDenseV5Case(
         };
         try device.submitKernel(q, k.unrot_out_128, .{ (tiles_out + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&u_args), sig);
         try device.waitSignal(q, sig, 5_000_000_000);
+    }
+
+    if (use_gemm and sk > 1) {
+        const out_bytes = @as(usize, m_tokens) * r_total * out_elem_sz;
+        const ref_sk1_dev = try arena.alloc(out_bytes, 256);
+        try submitDenseV5(device, q, k, true, 1, x_i8_dev.va, x_sc_dev.va, desc_dev.va, desc[0].row_scale_va, 0, ref_sk1_dev.va, m_tokens, r_total, out_f32, sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+        if (rot_out > 1) {
+            const tiles_out = m_tokens * (r_total >> 7);
+            const u_args = abi.Hix2UnrotOut128Args{
+                .in_va = ref_sk1_dev.va,
+                .out_va = ref_sk1_dev.va,
+                .m_tokens = m_tokens,
+                .n_cols = r_total,
+                .row_off = desc[0].row_off,
+                .seed = abi.HIX2_SEED_ROW,
+                .is_f32 = if (out_f32) 1 else 0,
+                .pad = 0,
+            };
+            try device.submitKernel(q, k.unrot_out_128, .{ (tiles_out + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&u_args), sig);
+            try device.waitSignal(q, sig, 5_000_000_000);
+        }
+        const got_b = try allocator.alloc(u8, out_bytes);
+        defer allocator.free(got_b);
+        const ref_b = try allocator.alloc(u8, out_bytes);
+        defer allocator.free(ref_b);
+        try arena.copyOut(device, got_b, out_dev);
+        try arena.copyOut(device, ref_b, ref_sk1_dev);
+        if (!std.mem.eql(u8, got_b, ref_b)) {
+            try out.print("[FAIL] {s}: split_k={d} bit-exact parity vs sk=1 mismatch\n", .{ label, sk });
+            return error.VerificationFailed;
+        }
     }
 
     if (out_f32) {
@@ -586,57 +665,40 @@ fn runDenseV5Case(
     }
 
     if (bench_iters > 0) {
+        const bench_batch: usize = 16;
+        // Warm GPU DPM clocks for ~80 ms before timing back-to-back batches.
+        const warm_t0 = nowNs();
+        for (0..64) |_| {
+            for (0..bench_batch) |bi| {
+                const s: ?*hal.Signal = if (bi + 1 == bench_batch) sig else null;
+                try submitDenseV5(device, q, k, use_gemm, sk, x_i8_dev.va, x_sc_dev.va, desc_dev.va, desc[0].row_scale_va, partial_dev.va, out_dev.va, m_tokens, r_total, false, s);
+            }
+            try device.waitSignal(q, sig, 5_000_000_000);
+            if (nowNs() - warm_t0 >= 80_000_000) break;
+        }
+
         const lats = try allocator.alloc(i64, bench_iters);
         defer allocator.free(lats);
         for (0..bench_iters) |it| {
             const t0 = nowNs();
-            if (use_gemm) {
-                const g_args = abi.Hix2V5GemmA8Args{
-                    .x_i8_va = x_i8_dev.va,
-                    .x_sc_va = x_sc_dev.va,
-                    .sorted_ids_va = 0,
-                    .cta_info_va = 0,
-                    .num_ctas_va = 0,
-                    .descs_va = desc_dev.va,
-                    .out_va = out_dev.va,
-                    .pairs = m_tokens,
-                    .x_src_div = 1,
-                    .out_stride = r_total,
-                    .expert_mod = 1,
-                    .out_f32 = 0,
-                    .pad = 0,
-                };
-                try device.submitKernel(q, k.gemm_a8, .{ (m_tokens + 31) / 32, (g_r + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
-            } else {
-                const d_args = abi.Hix2V5GemvA8Args{
-                    .x_i8_va = x_i8_dev.va,
-                    .x_sc_va = x_sc_dev.va,
-                    .desc_va = desc_dev.va,
-                    .router_ids_va = 0,
-                    .out_va = out_dev.va,
-                    .m_tokens = m_tokens,
-                    .out_stride = r_total,
-                    .expert_mod = 1,
-                    .x_src_div = 1,
-                    .out_f32 = 0,
-                    .use_slc = 1,
-                };
-                try device.submitKernel(q, k.gemv_a8, .{ g_r, (m_tokens + 3) / 4, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
+            for (0..bench_batch) |bi| {
+                const s: ?*hal.Signal = if (bi + 1 == bench_batch) sig else null;
+                try submitDenseV5(device, q, k, use_gemm, sk, x_i8_dev.va, x_sc_dev.va, desc_dev.va, desc[0].row_scale_va, partial_dev.va, out_dev.va, m_tokens, r_total, false, s);
             }
             try device.waitSignal(q, sig, 5_000_000_000);
             lats[it] = @intCast(nowNs() - t0);
         }
         std.mem.sort(i64, lats, {}, std.sort.asc(i64));
-        const p50_us = @as(f64, @floatFromInt(lats[bench_iters / 2])) / 1000.0;
+        const p50_us = (@as(f64, @floatFromInt(lats[bench_iters / 2])) / @as(f64, @floatFromInt(bench_batch))) / 1000.0;
         const p50_s = p50_us * 1.0e-6;
         if (use_gemm) {
             const ops = 2.0 * @as(f64, @floatFromInt(m_tokens)) * @as(f64, @floatFromInt(r_total)) * @as(f64, @floatFromInt(k_cols));
             const top_s = (ops / p50_s) / 1.0e12;
-            try out.print("[BENCH] {s}: p50={d:.2} us  {d:.2} TOP/s\n", .{ label, p50_us, top_s });
+            try out.print("[BENCH] {s}: p50={d:.2} us  {d:.2} TOP/s (batch={d}, sk={d})\n", .{ label, p50_us, top_s, bench_batch, sk });
         } else {
             const w_bytes = @as(f64, @floatFromInt(mat.rep.kfirst_codes.len * 4 + r_total * 4));
             const bw = (w_bytes / p50_s) / 1.0e9;
-            try out.print("[BENCH] {s}: p50={d:.2} us  eff_bw={d:.2} GB/s\n", .{ label, p50_us, bw });
+            try out.print("[BENCH] {s}: p50={d:.2} us  eff_bw={d:.2} GB/s (batch={d})\n", .{ label, p50_us, bw, bench_batch });
         }
     }
 }
@@ -777,7 +839,7 @@ fn runRoutedMoeV5Case(
             .out_stride = r_total,
             .expert_mod = num_experts,
             .out_f32 = 0,
-            .pad = 0,
+            .split_k = 0,
         };
         try device.submitKernel(q, k.gemm_a8, .{ num_ctas_host[0], (g_r + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
         try device.waitSignal(q, sig, 5_000_000_000);
@@ -874,20 +936,23 @@ pub fn runTestHi2V5(
     const mixed_pat = [_]u8{ 2, 3, 4, 8 };
     const plain8_pat = [_]u8{8};
     const i4_pat = [_]u8{4};
-    try runDenseV5Case(allocator, device, q, sig, k, &arena, 256, 512, 1, 128, 128, &mixed_pat, true, true, false, false, 0, "gemv_mixed_m1", out);
-    try runDenseV5Case(allocator, device, q, sig, k, &arena, 256, 512, 4, 128, 128, &mixed_pat, true, true, true, false, 0, "gemv_mixed_m4_f32", out);
-    try runDenseV5Case(allocator, device, q, sig, k, &arena, 2048, 2048, 1, 128, 1, &plain8_pat, false, false, false, false, 50, "gemv_plain8_m1", out);
-    try runDenseV5Case(allocator, device, q, sig, k, &arena, 2048, 2048, 4, 128, 1, &plain8_pat, false, false, false, false, 50, "gemv_plain8_m4", out);
-    try runDenseV5Case(allocator, device, q, sig, k, &arena, 2048, 2048, 8, 128, 1, &plain8_pat, false, false, false, false, 50, "gemv_plain8_m8", out);
-    try runDenseV5Case(allocator, device, q, sig, k, &arena, 1024, 2048, 1, 128, 1, &i4_pat, false, false, false, false, 50, "gemv_i4_m1", out);
-    try runDenseV5Case(allocator, device, q, sig, k, &arena, 1024, 2048, 4, 128, 1, &i4_pat, false, false, false, false, 50, "gemv_i4_m4", out);
+    try runDenseV5Case(allocator, device, q, sig, k, &arena, 256, 512, 1, 128, 128, &mixed_pat, true, true, false, false, 0, null, "gemv_mixed_m1", out);
+    try runDenseV5Case(allocator, device, q, sig, k, &arena, 256, 512, 4, 128, 128, &mixed_pat, true, true, true, false, 0, null, "gemv_mixed_m4_f32", out);
+    try runDenseV5Case(allocator, device, q, sig, k, &arena, 2048, 2048, 1, 128, 1, &plain8_pat, false, false, false, false, 20, null, "gemv_plain8_m1", out);
+    try runDenseV5Case(allocator, device, q, sig, k, &arena, 2048, 2048, 4, 128, 1, &plain8_pat, false, false, false, false, 20, null, "gemv_plain8_m4", out);
+    try runDenseV5Case(allocator, device, q, sig, k, &arena, 2048, 2048, 8, 128, 1, &plain8_pat, false, false, false, false, 20, null, "gemv_plain8_m8", out);
+    try runDenseV5Case(allocator, device, q, sig, k, &arena, 1024, 2048, 1, 128, 1, &i4_pat, false, false, false, false, 20, null, "gemv_i4_m1", out);
+    try runDenseV5Case(allocator, device, q, sig, k, &arena, 1024, 2048, 4, 128, 1, &i4_pat, false, false, false, false, 20, null, "gemv_i4_m4", out);
     try runRoutedMoeV5Case(allocator, device, q, sig, k, &arena, 4, 8, 256, 512, 1024, 8, 1, &i4_pat, false, "gemv_routed_e256_w13", out);
     try runRoutedMoeV5Case(allocator, device, q, sig, k, &arena, 4, 8, 256, 512, 512, 1, 128, &mixed_pat, false, "gemv_routed_e256_w2", out);
 
-    // 4. gemm_a8: dense mixed rot256/rot128, dense plain8 + bench, routed E=256, routed E=512, partial R=288
-    try runDenseV5Case(allocator, device, q, sig, k, &arena, 512, 512, 64, 256, 128, &mixed_pat, true, true, false, true, 0, "gemm_mixed_m64", out);
-    try runDenseV5Case(allocator, device, q, sig, k, &arena, 2048, 2048, 64, 128, 1, &plain8_pat, false, false, false, true, 50, "gemm_plain8_m64", out);
-    try runDenseV5Case(allocator, device, q, sig, k, &arena, 288, 512, 32, 128, 1, &mixed_pat, false, false, false, true, 0, "gemm_partial_r288", out);
+    // 4. gemm_a8: dense mixed rot256/rot128 + split-k f32, dense plain8 + warmed batched A/B, routed E=256/E=512, partial R=288
+    try runDenseV5Case(allocator, device, q, sig, k, &arena, 512, 512, 64, 256, 128, &mixed_pat, true, true, false, true, 0, null, "gemm_mixed_m64", out);
+    try runDenseV5Case(allocator, device, q, sig, k, &arena, 288, 1024, 64, 256, 128, &mixed_pat, true, true, true, true, 0, null, "gemm_mixed_splitk_f32", out);
+    try runDenseV5Case(allocator, device, q, sig, k, &arena, 2048, 2048, 64, 128, 1, &plain8_pat, false, false, false, true, 20, 1, "gemm_plain8_m64_sk1", out);
+    try runDenseV5Case(allocator, device, q, sig, k, &arena, 2048, 2048, 64, 128, 1, &plain8_pat, false, false, false, true, 20, null, "gemm_plain8_m64", out);
+    try runDenseV5Case(allocator, device, q, sig, k, &arena, 2048, 2048, 256, 128, 1, &plain8_pat, false, false, false, true, 20, null, "gemm_plain8_m256", out);
+    try runDenseV5Case(allocator, device, q, sig, k, &arena, 288, 512, 32, 128, 1, &mixed_pat, false, false, false, true, 0, null, "gemm_partial_r288", out);
     try runRoutedMoeV5Case(allocator, device, q, sig, k, &arena, 16, 8, 256, 1024, 2048, 8, 1, &i4_pat, true, "gemm_routed_e256_w13", out);
     try runRoutedMoeV5Case(allocator, device, q, sig, k, &arena, 8, 8, 512, 512, 512, 8, 1, &mixed_pat, true, "gemm_routed_e512_w13", out);
 
