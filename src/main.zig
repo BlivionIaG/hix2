@@ -19,6 +19,8 @@ const arena = @import("mem/arena.zig");
 const hazards = @import("mem/hazards.zig");
 const vpage = @import("mem/vpage.zig");
 const vpage_test = @import("mem/vpage_test.zig");
+const kv_offload = @import("mem/kv_offload.zig");
+const kv_offload_test = @import("mem/kv_offload_test.zig");
 const kv_conv_pager = @import("model/inkling2/kv_conv_pager.zig");
 const radix_tree = @import("mem/radix_tree.zig");
 const layer0 = @import("model/inkling2/layer0.zig");
@@ -88,6 +90,8 @@ fn printUsage(out: anytype) !void {
         \\  --max-seq-len <n>               Max KV context (env: HIX2_MAX_SEQ_LEN; default: model max {d} auto-fit to VRAM)
         \\  --kv-cache <fp16|int8>          KV cache precision (env: HIX2_KV_CACHE, default: int8)
         \\  --kv-blocks <n>                 Physical KV blocks per visit (env: HIX2_KV_BLOCKS, default: auto)
+        \\  --kv-offload-ram-mb <n>         Pinned Host RAM KV offload pool MiB (env: HIX2_KV_OFFLOAD_RAM_MB, default: 0)
+        \\  --kv-offload-disk <path>        Optional KV disk spill file path (env: HIX2_KV_OFFLOAD_DISK)
         \\  --gpu-memory-utilization <f>    Fraction of GPU VRAM budget for auto-sizing (env: HIX2_GPU_MEMORY_UTILIZATION, default: 0.90)
         \\  --dense-mode <auto|fp16|w8a16>  Decode dense projection precision (env: HIX2_DENSE_MODE, default: auto)
         \\  --moe-prefill-act <int8|fp16>   MoE prefill activation mode on single-copy HI2 weights (env: HIX2_MOE_PREFILL_ACT, default: int8)
@@ -116,7 +120,7 @@ fn printUsage(out: anytype) !void {
         \\  --test-prefill                  Run sdot4 chunked prefill parity & latency suite
         \\  --concurrency | --bench-attn | --bench-decode-l3 | --vision | --bench-sched
         \\  --test-spec [dspark] | --test-loader --model-dir <dir> | --test-real-inkling2 | --test-real-qwen4
-        \\  --test-server | --test-p2p | --test-tp | --test-ebpf | --test-vpage | --test-hi2v5 | --test-qwen4 | --test-qwen4-e2e
+        \\  --test-server | --test-p2p | --test-tp | --test-ebpf | --test-vpage | --test-kv-offload | --test-hi2v5 | --test-qwen4 | --test-qwen4-e2e
         \\  --prefill-len <n> | --iters <n> | --ref <path>
         \\  -h, --help                      Show this help message
         \\
@@ -173,6 +177,8 @@ pub fn main(init: std.process.Init) !void {
     var serve_port: u16 = 8000;
     var max_seq_len_opt: ?usize = null;
     var kv_blocks_opt: ?usize = null;
+    var kv_offload_ram_mb: usize = 0;
+    var kv_offload_disk_path: ?[]const u8 = null;
     var gpu_mem_util: f64 = 0.90;
     var kv_cache_mode: kv_conv_pager.KvCacheMode = .int8_per32;
     var dense_mode: continuous_batch.DenseMode = .auto;
@@ -195,6 +201,7 @@ pub fn main(init: std.process.Init) !void {
     var run_test_tp = false;
     var run_test_ebpf = false;
     var run_test_vpage = false;
+    var run_test_kv_offload = false;
     var run_test_hi2v5 = false;
     var run_test_qwen4 = false;
     var run_test_qwen4_e2e = false;
@@ -269,6 +276,12 @@ pub fn main(init: std.process.Init) !void {
         const parsed = std.fmt.parseInt(usize, v, 10) catch return error.InvalidArgs;
         if (parsed < 16) return error.InvalidArgs;
         kv_blocks_opt = parsed;
+    };
+    if (em.get("HIX2_KV_OFFLOAD_RAM_MB")) |v| if (v.len > 0) {
+        kv_offload_ram_mb = std.fmt.parseInt(usize, v, 10) catch return error.InvalidArgs;
+    };
+    if (em.get("HIX2_KV_OFFLOAD_DISK")) |v| if (v.len > 0) {
+        kv_offload_disk_path = v;
     };
     if (em.get("HIX2_GPU_MEMORY_UTILIZATION")) |v| if (v.len > 0) {
         const parsed = std.fmt.parseFloat(f64, v) catch return error.InvalidArgs;
@@ -465,6 +478,11 @@ pub fn main(init: std.process.Init) !void {
             const parsed = try std.fmt.parseInt(usize, kvbv, 10);
             if (parsed < 16) return error.InvalidArgs;
             kv_blocks_opt = parsed;
+        } else if (std.mem.eql(u8, arg, "--kv-offload-ram-mb")) {
+            const rmb = arg_it.next() orelse return error.InvalidArgs;
+            kv_offload_ram_mb = try std.fmt.parseInt(usize, rmb, 10);
+        } else if (std.mem.eql(u8, arg, "--kv-offload-disk")) {
+            kv_offload_disk_path = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--gpu-memory-utilization")) {
             const gmuv = arg_it.next() orelse return error.InvalidArgs;
             const parsed = try std.fmt.parseFloat(f64, gmuv);
@@ -565,6 +583,8 @@ pub fn main(init: std.process.Init) !void {
             run_test_ebpf = true;
         } else if (std.mem.eql(u8, arg, "--test-vpage")) {
             run_test_vpage = true;
+        } else if (std.mem.eql(u8, arg, "--test-kv-offload")) {
+            run_test_kv_offload = true;
         } else if (std.mem.eql(u8, arg, "--test-hi2v5")) {
             run_test_hi2v5 = true;
         } else if (std.mem.eql(u8, arg, "--test-qwen4")) {
@@ -577,11 +597,11 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const run_smoke = explicit_smoke or (!run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_loader and pack_model_dir == null and test_hf_repo == null);
+    const run_smoke = explicit_smoke or (!run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_loader and pack_model_dir == null and test_hf_repo == null);
 
     if (test_hf_repo) |hf_repo| {
         try model_resolver.runHfSelfTest(allocator, io, em, hf_repo, revision_opt, hf_token_opt, cache_dir_opt, out);
-        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and pack_model_dir == null) {
+        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and pack_model_dir == null) {
             return;
         }
     }
@@ -597,7 +617,7 @@ pub fn main(init: std.process.Init) !void {
             try out.print("[prune] removed {d} safetensors file(s), freed {d} MiB\n", .{ st.files_removed, st.bytes_freed / (1024 * 1024) });
         }
         try out.flush();
-        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e) {
+        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e) {
             return;
         }
         if (pack_file_path == null) pack_file_path = pout;
@@ -608,7 +628,7 @@ pub fn main(init: std.process.Init) !void {
         if (tokenizer_path) |tp| {
             try tokenizer.runTokenizerSelfTest(allocator, tp, out);
         }
-        if (!run_smoke and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e) {
+        if (!run_smoke and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e) {
             return;
         }
     }
@@ -695,7 +715,7 @@ pub fn main(init: std.process.Init) !void {
     var fwht_scale_k_opt: ?hal.KernelDesc = null;
     var gemv_k_opt: ?hal.KernelDesc = null;
 
-    const need_p1b_or_later = run_test_layer0 or run_test_decode or run_test_prefill or run_contract or run_concurrency or run_bench_decode_l3 or (test_spec != null) or run_bench_sched or run_test_server or run_serve or run_test_real_inkling2 or run_test_real_qwen4;
+    const need_p1b_or_later = run_test_layer0 or run_test_decode or run_test_prefill or run_contract or run_concurrency or run_bench_decode_l3 or (test_spec != null) or run_bench_sched or run_test_kv_offload or run_test_server or run_serve or run_test_real_inkling2 or run_test_real_qwen4;
     if (run_smoke or need_p1b_or_later) {
         const fwht_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "fwht128_dpp.hsaco");
         const fwht_k = try device.getKernel(fwht_mod, "hix2_fwht128_f16");
@@ -877,7 +897,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        if (run_test_prefill or test_spec != null or run_bench_sched or run_test_server or run_serve or run_test_real_inkling2 or run_test_real_qwen4) {
+        if (run_test_prefill or test_spec != null or run_bench_sched or run_test_kv_offload or run_test_server or run_serve or run_test_real_inkling2 or run_test_real_qwen4) {
             var p3_k = try prefill.loadPhase3KernelsForDev(allocator, io, device, hsaco_dir, 0, false);
 
             if (run_test_prefill) {
@@ -908,7 +928,7 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
 
-            if (run_bench_sched or run_test_server or run_serve or run_test_real_inkling2 or run_test_real_qwen4) {
+            if (run_bench_sched or run_test_kv_offload or run_test_server or run_serve or run_test_real_inkling2 or run_test_real_qwen4) {
                 const bk_s = try batched_decode.loadBatchedDecodeKernelsForDev(allocator, io, device, hsaco_dir, 0, p3_k);
 
                 const vit_s_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_vit.hsaco");
@@ -928,6 +948,10 @@ pub fn main(init: std.process.Init) !void {
                 p3_k.vis_inject = vk_s.inject_embeds;
 
                 const dk_s = try cli_suites.loadDsparkKernels(io, allocator, device, hsaco_dir);
+
+                if (run_test_kv_offload) {
+                    try kv_offload_test.runTestKvOffload(allocator, io, device, q, &sig, hsaco_dir, p3_k, bk_s, mem_kind, out);
+                }
 
                 if (run_bench_sched) {
                     if (tp_world > 1) {
@@ -1066,6 +1090,8 @@ pub fn main(init: std.process.Init) !void {
                         .vision_max_images_opt = vision_max_images_opt,
                         .max_seq_len_opt = max_seq_len_opt,
                         .kv_blocks_opt = kv_blocks_opt,
+                        .kv_offload_ram_mb = kv_offload_ram_mb,
+                        .kv_offload_disk_path = kv_offload_disk_path,
                         .backend_kind = backend_kind,
                         .p3_k = p3_k,
                         .bk_s = bk_s,
@@ -1201,6 +1227,8 @@ test {
     _ = hazards;
     _ = vpage;
     _ = vpage_test;
+    _ = kv_offload;
+    _ = kv_offload_test;
     _ = kv_conv_pager;
     _ = radix_tree;
     _ = safetensors;
