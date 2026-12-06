@@ -83,6 +83,7 @@ pub const Phase3Kernels = struct {
     decode_megakernel: hal.KernelDesc,
     vis_inject: ?hal.KernelDesc = null,
     copy_bytes_u32: ?hal.KernelDesc = null,
+    batch_copy_u32: ?hal.KernelDesc = null,
     sample_logits: ?hal.KernelDesc = null,
     moe_weighted_sum_f32: ?hal.KernelDesc = null,
     sconv_residual_f32: ?hal.KernelDesc = null,
@@ -147,6 +148,7 @@ pub fn loadPhase3KernelsForDev(
         .decode_megakernel = try device.getKernel(mega_mod, "hix2_decode_megakernel"),
         .vis_inject = vis_inject_k,
         .copy_bytes_u32 = try device.getKernel(common_mod, "hix2_copy_bytes_u32"),
+        .batch_copy_u32 = try device.getKernel(common_mod, "hix2_batch_copy_u32"),
         .sample_logits = try device.getKernel(common_mod, "hix2_sample_logits_f32"),
         .moe_weighted_sum_f32 = try device.getKernel(common_mod, "hix2_moe_weighted_sum_f32"),
         .sconv_residual_f32 = try device.getKernel(pglue_mod, "hix2_sconv_residual_f32_prefill"),
@@ -1387,7 +1389,7 @@ fn runPrefillChunkMulti(
             try submitVisitPreD1(models[r], workspaces[r], queues[r], kernels[r], kv_mode, seq_idx, v, pos_u32, cur_m, capture_last, (r == 0) and want_last_taps, (r == 0) and verify_all_taps, &lst[r]);
         }
         if (w > 1) {
-            try tp_group.?.allReduceF16(o_out_vas[0..w], o_out_vas[0..w], cur_m * H, queues[0..w], sigs[0..w]);
+            try tp_group.?.allReduceF16Async(o_out_vas[0..w], o_out_vas[0..w], cur_m * H, queues[0..w]);
         }
 
         if (use_f32_sconv) {
@@ -1409,7 +1411,7 @@ fn runPrefillChunkMulti(
                 try m.device.submitKernel(queues[r], mws_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mw), null);
             }
             if (w > 1) {
-                try tp_group.?.allReduceF32(post_attn_vas[0..w], post_attn_vas[0..w], cur_m * H, queues[0..w], sigs[0..w]);
+                try tp_group.?.allReduceF32Async(post_attn_vas[0..w], post_attn_vas[0..w], cur_m * H, queues[0..w]);
             }
             for (0..w) |r| {
                 const m = models[r];
@@ -1563,6 +1565,7 @@ fn runPrefillChunkMulti(
         for (0..w) |r| {
             try models[r].device.waitSignal(queues[r], &sigs[r], 60_000_000_000);
         }
+        if (w > 1) try tp_group.?.checkAbort();
     }
 }
 
@@ -2194,10 +2197,11 @@ pub const SeqPrefixSnapshot = struct {
 };
 
 /// Zero-PCIe GPU-only snapshot of 48-visit ShortConv states + SWA KV ring blocks
-/// copied directly in VRAM via `hix2_copy_bytes_u32`. Supports arbitrary `prefix_tokens > 1024`.
+/// copied directly in VRAM via `hix2_batch_copy_u32`. Supports arbitrary `prefix_tokens > 1024`.
 pub const VramSeqSnapshot = struct {
     prefix_tokens: usize,
     buf: hal.GpuBuf,
+    desc_buf: hal.GpuBuf,
     k_off: [PagerMod.NUM_VISITS]usize,
     v_off: [PagerMod.NUM_VISITS]usize,
     attn_off: [PagerMod.NUM_VISITS]usize,
@@ -2223,6 +2227,7 @@ pub const VramSeqSnapshot = struct {
         var snap = VramSeqSnapshot{
             .prefix_tokens = prefix_tokens,
             .buf = undefined,
+            .desc_buf = undefined,
             .k_off = undefined,
             .v_off = undefined,
             .attn_off = undefined,
@@ -2250,18 +2255,15 @@ pub const VramSeqSnapshot = struct {
             }
         }
         snap.buf = try device.allocMem(m.dev_idx, std.mem.alignForward(usize, cursor, 4096), m.arena.buf.kind);
+        errdefer device.freeMem(snap.buf);
+        const max_descs = PagerMod.NUM_VISITS * (4 + swa_blks);
+        snap.desc_buf = try device.allocMem(m.dev_idx, @max(1, max_descs) * @sizeOf(abi.Hix2BatchCopyDesc), .host_pinned);
         return snap;
     }
 
     pub fn deinit(self: *VramSeqSnapshot, device: hal.DeviceHAL) void {
+        device.freeMem(self.desc_buf);
         device.freeMem(self.buf);
-    }
-
-    fn submitCopy(dev: hal.DeviceHAL, qh: hal.QueueHandle, ck: hal.KernelDesc, src_va: u64, dst_va: u64, bytes: usize, end_sig: ?*hal.Signal) !void {
-        const n_u32: u32 = @intCast(bytes / 4);
-        const blocks: u32 = @max(@as(u32, 1), (n_u32 + 255) / 256);
-        const args = abi.Hix2CopyBytesU32Args{ .src_va = src_va, .dst_va = dst_va, .count_u32 = n_u32, .pad = 0 };
-        try dev.submitKernel(qh, ck, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), end_sig);
     }
 
     fn transferSeq(
@@ -2269,12 +2271,13 @@ pub const VramSeqSnapshot = struct {
         m: *const decode.MegaModel,
         q: hal.QueueHandle,
         sig: *hal.Signal,
-        copy_k: hal.KernelDesc,
+        batch_copy_k: hal.KernelDesc,
         seq_idx: usize,
         comptime is_save: bool,
     ) !void {
+        const descs: [*]abi.Hix2BatchCopyDesc = @ptrCast(@alignCast(self.desc_buf.host_ptr.?));
+        var n_descs: usize = 0;
         for (0..PagerMod.NUM_VISITS) |v| {
-            const is_last_v = (v + 1 == PagerMod.NUM_VISITS);
             const has_swa = PagerMod.VISIT_TABLE[v].is_sliding and self.swa_num_blocks > 0;
             var mask: u64 = 0;
             if (has_swa and (is_save or self.saved_swa_mask[v] != 0)) {
@@ -2287,7 +2290,13 @@ pub const VramSeqSnapshot = struct {
                     if (is_save) mask |= bit;
                     const kv_va = m.pager.kv.kv_pool_slices[v].va + @as(u64, phys) * self.blk_bytes;
                     const snap_va = self.buf.va + self.swa_off[v] + lb * self.blk_bytes;
-                    try submitCopy(m.device, q, copy_k, if (is_save) kv_va else snap_va, if (is_save) snap_va else kv_va, self.blk_bytes, null);
+                    descs[n_descs] = .{
+                        .src_va = if (is_save) kv_va else snap_va,
+                        .dst_va = if (is_save) snap_va else kv_va,
+                        .count_u32 = @intCast(self.blk_bytes / 4),
+                        .pad = 0,
+                    };
+                    n_descs += 1;
                 }
             }
             if (is_save) self.saved_swa_mask[v] = mask;
@@ -2299,10 +2308,22 @@ pub const VramSeqSnapshot = struct {
             };
             const sizes = [_]usize{ self.k_bytes, self.k_bytes, self.h_bytes, self.h_bytes };
             inline for (0..4) |pi| {
-                const esig: ?*hal.Signal = if (is_last_v and pi == 3) sig else null;
-                try submitCopy(m.device, q, copy_k, pairs[pi][if (is_save) 0 else 1], pairs[pi][if (is_save) 1 else 0], sizes[pi], esig);
+                descs[n_descs] = .{
+                    .src_va = pairs[pi][if (is_save) 0 else 1],
+                    .dst_va = pairs[pi][if (is_save) 1 else 0],
+                    .count_u32 = @intCast(sizes[pi] / 4),
+                    .pad = 0,
+                };
+                n_descs += 1;
             }
         }
+        if (n_descs == 0) return;
+        const args = abi.Hix2BatchCopyArgs{
+            .descs_va = self.desc_buf.va,
+            .num_descs = @intCast(n_descs),
+            .pad = 0,
+        };
+        try m.device.submitKernelEx(q, batch_copy_k, .{ @intCast(n_descs), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, .{ .acquire = .system });
         try m.device.waitSignal(q, sig, 60_000_000_000);
     }
 
@@ -2817,7 +2838,7 @@ pub fn runRaggedStep48VisitTp(
         }
 
         if (w > 1) {
-            try tp_group.?.allReduceF16(o_out_vas[0..w], o_out_vas[0..w], M_tot * H, queues[0..w], sigs[0..w]);
+            try tp_group.?.allReduceF16Async(o_out_vas[0..w], o_out_vas[0..w], M_tot * H, queues[0..w]);
         }
 
         for (0..w) |r| {
@@ -2983,7 +3004,7 @@ pub fn runRaggedStep48VisitTp(
         }
 
         if (w > 1) {
-            try tp_group.?.allReduceF32(post_attn_vas[0..w], post_attn_vas[0..w], M_tot * H, queues[0..w], sigs[0..w]);
+            try tp_group.?.allReduceF32Async(post_attn_vas[0..w], post_attn_vas[0..w], M_tot * H, queues[0..w]);
         }
 
         for (0..w) |r| {

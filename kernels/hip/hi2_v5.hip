@@ -173,7 +173,8 @@ void hix2_v5_unrot_out_128(Hix2UnrotOut128Args args) {
     const uint32_t t = wave_idx % tiles_per_tok;
     const uint32_t lane = static_cast<uint32_t>(threadIdx.x) & 31u;
     const uint32_t tile_col = t * 128u + lane * 4u;
-    const uint64_t off = static_cast<uint64_t>(m) * args.n_cols + tile_col;
+    const uint32_t stride = (args.out_stride != 0u) ? args.out_stride : args.n_cols;
+    const uint64_t off = static_cast<uint64_t>(m) * stride + tile_col;
 
     float a[4];
     if (args.is_f32 != 0u) {

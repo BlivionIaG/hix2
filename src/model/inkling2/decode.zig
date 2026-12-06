@@ -1945,10 +1945,13 @@ pub fn writeRingDoorbell(pkt: *volatile abi.Hix2StepPacket, seq: u64) void {
 
 pub fn pollRingComplete(pkt: *const volatile abi.Hix2StepPacket, expected: u64, timeout_ns: i128) !void {
     const t0 = nowNs();
+    var spin_i: u32 = 0;
     while (true) {
         const cur = @atomicLoad(u64, @as(*const u64, @ptrCast(@volatileCast(&pkt.complete_seq))), .acquire);
         if (cur >= expected) return;
-        if (nowNs() - t0 > timeout_ns) return error.Timeout;
+        if ((spin_i & 255) == 0 and nowNs() - t0 > timeout_ns) return error.Timeout;
+        spin_i +%= 1;
+        std.atomic.spinLoopHint();
     }
 }
 

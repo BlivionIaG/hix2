@@ -206,6 +206,7 @@ pub const TpGroup = struct {
         elem_bytes: usize,
         ext_queues: ?[]const hal.QueueHandle,
         ext_sigs: ?[]hal.Signal,
+        sync_host: bool,
     ) !void {
         if (self.world <= 1) return;
         if (in_vas.len < self.world or out_vas.len < self.world) return error.InvalidArgs;
@@ -216,7 +217,7 @@ pub const TpGroup = struct {
             const nblocks = pickBlocks(chunk * elem_bytes, self.world);
             for (0..self.world) |r| {
                 const q = if (ext_queues) |qs| qs[r] else self.queues[r];
-                const sig = if (ext_sigs) |ss| &ss[r] else &self.sigs[r];
+                const sig: ?*hal.Signal = if (sync_host) (if (ext_sigs) |ss| &ss[r] else &self.sigs[r]) else null;
                 const kern = if (elem_bytes == 2) self.ar_f16[r] else self.ar_f32[r];
                 const args = abi.Hix2P2pAllReduceArgs{
                     .p2p_state_va = self.state_vas[r],
@@ -229,12 +230,14 @@ pub const TpGroup = struct {
                 };
                 try self.device.submitKernel(q, kern, .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig);
             }
-            for (0..self.world) |r| {
-                const q = if (ext_queues) |qs| qs[r] else self.queues[r];
-                const sig = if (ext_sigs) |ss| &ss[r] else &self.sigs[r];
-                try self.device.waitSignal(q, sig, 65_000_000_000);
+            if (sync_host) {
+                for (0..self.world) |r| {
+                    const q = if (ext_queues) |qs| qs[r] else self.queues[r];
+                    const sig = if (ext_sigs) |ss| &ss[r] else &self.sigs[r];
+                    try self.device.waitSignal(q, sig, 65_000_000_000);
+                }
+                try self.checkAbort();
             }
-            try self.checkAbort();
             off += chunk;
         }
     }
@@ -247,7 +250,7 @@ pub const TpGroup = struct {
         ext_queues: ?[]const hal.QueueHandle,
         ext_sigs: ?[]hal.Signal,
     ) !void {
-        try self.submitAllReduceTyped(in_vas, out_vas, n_elems, 2, ext_queues, ext_sigs);
+        try self.submitAllReduceTyped(in_vas, out_vas, n_elems, 2, ext_queues, ext_sigs, true);
     }
 
     pub fn allReduceF32(
@@ -258,7 +261,27 @@ pub const TpGroup = struct {
         ext_queues: ?[]const hal.QueueHandle,
         ext_sigs: ?[]hal.Signal,
     ) !void {
-        try self.submitAllReduceTyped(in_vas, out_vas, n_elems, 4, ext_queues, ext_sigs);
+        try self.submitAllReduceTyped(in_vas, out_vas, n_elems, 4, ext_queues, ext_sigs, true);
+    }
+
+    pub fn allReduceF16Async(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+        ext_queues: ?[]const hal.QueueHandle,
+    ) !void {
+        try self.submitAllReduceTyped(in_vas, out_vas, n_elems, 2, ext_queues, null, false);
+    }
+
+    pub fn allReduceF32Async(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems: usize,
+        ext_queues: ?[]const hal.QueueHandle,
+    ) !void {
+        try self.submitAllReduceTyped(in_vas, out_vas, n_elems, 4, ext_queues, null, false);
     }
 
     pub fn argmaxF32(

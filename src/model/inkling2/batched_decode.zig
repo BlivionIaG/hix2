@@ -1201,7 +1201,7 @@ pub fn runBatchedDecodeStepTp(
             );
         }
         if (w > 1) {
-            try tp_group.allReduceF32(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w], sigs[0..w]);
+            try tp_group.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
         }
         for (0..w) |r| {
             const m = models[r];
@@ -1221,7 +1221,7 @@ pub fn runBatchedDecodeStepTp(
             try m.device.submitKernel(queues[r], mws_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mw), null);
         }
         if (w > 1) {
-            try tp_group.allReduceF32(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w], sigs[0..w]);
+            try tp_group.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
         }
         for (0..w) |r| {
             const m = models[r];
@@ -1327,14 +1327,16 @@ pub fn runBatchedDecodeStepTp(
         for (0..w) |r| {
             try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
         }
+        if (w > 1) try tp_group.checkAbort();
+        const vocab_sz: usize = models[0].vocab_size;
         const alloc = models[0].allocator;
         var owned_full: ?[]f32 = null;
         defer if (owned_full) |buf| alloc.free(buf);
         const full_logits: []f32 = if (out_logits) |olg| blk: {
-            std.debug.assert(olg.len == B_usize * VOCAB_SIZE);
+            std.debug.assert(olg.len == B_usize * vocab_sz);
             break :blk olg;
         } else blk: {
-            const buf = try alloc.alloc(f32, B_usize * VOCAB_SIZE);
+            const buf = try alloc.alloc(f32, B_usize * vocab_sz);
             owned_full = buf;
             break :blk buf;
         };
@@ -1353,7 +1355,7 @@ pub fn runBatchedDecodeStepTp(
             try m.device.copyD2H(std.mem.sliceAsBytes(s_slice), ws.arena.buf, ws.logits_s.offset);
             for (0..B_usize) |bi| {
                 @memcpy(
-                    full_logits[bi * VOCAB_SIZE + m.vocab_start ..][0..v_loc],
+                    full_logits[bi * vocab_sz + m.vocab_start ..][0..v_loc],
                     s_slice[bi * v_loc ..][0..v_loc],
                 );
             }
@@ -1361,7 +1363,7 @@ pub fn runBatchedDecodeStepTp(
         for (0..B_usize) |bi| {
             const sp = if (sampling_per_slot) |sps| sps[bi] else util.sampling.SamplingParams{};
             out_tokens[bi] = util.sampling.sampleFromLogits(
-                full_logits[bi * VOCAB_SIZE ..][0..VOCAB_SIZE],
+                full_logits[bi * vocab_sz ..][0..vocab_sz],
                 sp,
                 SOFTCAP,
                 @as(f64, util.sampling.randU01FromSeed(sp.seed, seq_pos[bi])),

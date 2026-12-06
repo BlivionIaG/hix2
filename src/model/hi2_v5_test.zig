@@ -15,6 +15,7 @@ pub const Hi2V5Kernels = struct {
     gemm_a8_splitk: hal.KernelDesc,
     splitk_reduce: hal.KernelDesc,
     sort_tiles_prefill: hal.KernelDesc,
+    batch_copy_u32: hal.KernelDesc,
 };
 
 pub fn loadHi2V5Kernels(
@@ -25,6 +26,7 @@ pub fn loadHi2V5Kernels(
 ) !Hi2V5Kernels {
     const v5_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_v5.hsaco");
     const pa8_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_prefill_a8.hsaco");
+    const common_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "common_ops.hsaco");
 
     return .{
         .fwht_quant_i8 = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8"),
@@ -34,6 +36,7 @@ pub fn loadHi2V5Kernels(
         .gemm_a8_splitk = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_splitk"),
         .splitk_reduce = try device.getKernel(v5_mod, "hix2_v5_splitk_reduce"),
         .sort_tiles_prefill = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
+        .batch_copy_u32 = try device.getKernel(common_mod, "hix2_batch_copy_u32"),
     };
 }
 
@@ -349,6 +352,7 @@ fn testUnrotOutCase(
     m_tokens: u32,
     n_cols: u32,
     row_off: u32,
+    out_stride: u32,
     is_f32: bool,
     out: anytype,
 ) !void {
@@ -356,6 +360,8 @@ fn testUnrotOutCase(
     defer arena.reset(saved);
 
     const n = @as(usize, m_tokens) * n_cols;
+    const eff_stride: usize = if (out_stride != 0) out_stride else n_cols;
+    const out_n = @as(usize, m_tokens) * eff_stride;
     const in_f16 = try allocator.alloc(u16, n);
     defer allocator.free(in_f16);
     fillRandF16(in_f16, if (is_f32) 0x99881122 else 0x77663344);
@@ -364,34 +370,55 @@ fn testUnrotOutCase(
     defer allocator.free(in_f32);
     for (in_f16, in_f32) |b, *d| d.* = util.common.f16BitsToF32(b);
 
-    const dev_buf = if (is_f32)
+    const dev_buf = if (out_stride == 0) (if (is_f32)
         try arena.allocUpload(device, std.mem.sliceAsBytes(in_f32), 256)
     else
-        try arena.allocUpload(device, std.mem.sliceAsBytes(in_f16), 256);
+        try arena.allocUpload(device, std.mem.sliceAsBytes(in_f16), 256)) else blk: {
+        if (is_f32) {
+            const packed_f32 = try allocator.alloc(f32, out_n);
+            defer allocator.free(packed_f32);
+            @memset(packed_f32, 0.0);
+            for (0..m_tokens) |m| {
+                @memcpy(packed_f32[m * eff_stride .. m * eff_stride + n_cols], in_f32[m * n_cols .. (m + 1) * n_cols]);
+            }
+            break :blk try arena.allocUpload(device, std.mem.sliceAsBytes(packed_f32), 256);
+        } else {
+            const packed_f16 = try allocator.alloc(u16, out_n);
+            defer allocator.free(packed_f16);
+            @memset(packed_f16, 0x5A5A);
+            for (0..m_tokens) |m| {
+                @memcpy(packed_f16[m * eff_stride .. m * eff_stride + n_cols], in_f16[m * n_cols .. (m + 1) * n_cols]);
+            }
+            break :blk try arena.allocUpload(device, std.mem.sliceAsBytes(packed_f16), 256);
+        }
+    };
 
     const tiles = (m_tokens * (n_cols >> 7));
     const gx = (tiles + 1) / 2;
     const args = abi.Hix2UnrotOut128Args{
         .in_va = dev_buf.va,
-        .out_va = dev_buf.va, // in-place check
+        .out_va = dev_buf.va,
         .m_tokens = m_tokens,
         .n_cols = n_cols,
         .row_off = row_off,
         .seed = abi.HIX2_SEED_ROW,
         .is_f32 = if (is_f32) 1 else 0,
-        .pad = 0,
+        .out_stride = out_stride,
     };
     try device.submitKernel(q, kern, .{ gx, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), sig);
     try device.waitSignal(q, sig, 5_000_000_000);
 
     var tile: [128]f64 = undefined;
     if (is_f32) {
+        const got_all = try allocator.alloc(f32, out_n);
+        defer allocator.free(got_all);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_all), dev_buf);
         const got32 = try allocator.alloc(f32, n);
         defer allocator.free(got32);
-        try arena.copyOut(device, std.mem.sliceAsBytes(got32), dev_buf);
         const ref32 = try allocator.alloc(f32, n);
         defer allocator.free(ref32);
         for (0..m_tokens) |m| {
+            @memcpy(got32[m * n_cols .. (m + 1) * n_cols], got_all[m * eff_stride .. m * eff_stride + n_cols]);
             for (0..(n_cols / 128)) |t| {
                 for (0..128) |j| tile[j] = @floatCast(in_f32[m * n_cols + t * 128 + j]);
                 fwhtOrthoF64(&tile);
@@ -403,16 +430,24 @@ fn testUnrotOutCase(
         }
         const m_err = relL2F32(got32, ref32);
         if (m_err.rel_l2 > 1e-5) return error.VerificationFailed;
-        try out.print("[PASS] hi2v5_unrot_out_128 (f32 inplace, M={d}, N={d}, row_off={d}): rel_l2={e:.3} max_abs={e:.3}\n", .{
-            m_tokens, n_cols, row_off, m_err.rel_l2, m_err.max_abs,
+        try out.print("[PASS] hi2v5_unrot_out_128 (f32, M={d}, N={d}, row_off={d}, stride={d}): rel_l2={e:.3} max_abs={e:.3}\n", .{
+            m_tokens, n_cols, row_off, out_stride, m_err.rel_l2, m_err.max_abs,
         });
     } else {
+        const got_all = try allocator.alloc(u16, out_n);
+        defer allocator.free(got_all);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_all), dev_buf);
         const got16 = try allocator.alloc(u16, n);
         defer allocator.free(got16);
-        try arena.copyOut(device, std.mem.sliceAsBytes(got16), dev_buf);
         const ref16 = try allocator.alloc(u16, n);
         defer allocator.free(ref16);
         for (0..m_tokens) |m| {
+            @memcpy(got16[m * n_cols .. (m + 1) * n_cols], got_all[m * eff_stride .. m * eff_stride + n_cols]);
+            if (eff_stride > n_cols) {
+                for (got_all[m * eff_stride + n_cols .. (m + 1) * eff_stride]) |s| {
+                    if (s != 0x5A5A) return error.VerificationFailed;
+                }
+            }
             for (0..(n_cols / 128)) |t| {
                 for (0..128) |j| tile[j] = util.common.f16BitsToF64(in_f16[m * n_cols + t * 128 + j]);
                 fwhtOrthoF64(&tile);
@@ -425,10 +460,64 @@ fn testUnrotOutCase(
         }
         const m_err = relL2F16(got16, ref16);
         if (m_err.rel_l2 > 1e-3) return error.VerificationFailed;
-        try out.print("[PASS] hi2v5_unrot_out_128 (f16 inplace, M={d}, N={d}, row_off={d}): rel_l2={e:.3} max_abs={e:.3}\n", .{
-            m_tokens, n_cols, row_off, m_err.rel_l2, m_err.max_abs,
+        try out.print("[PASS] hi2v5_unrot_out_128 (f16, M={d}, N={d}, row_off={d}, stride={d}): rel_l2={e:.3} max_abs={e:.3}\n", .{
+            m_tokens, n_cols, row_off, out_stride, m_err.rel_l2, m_err.max_abs,
         });
     }
+}
+
+fn testBatchCopyU32(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    kern: hal.KernelDesc,
+    arena: *arena_mod.VramArena,
+    out: anytype,
+) !void {
+    const saved = arena.mark();
+    defer arena.reset(saved);
+
+    // Test both scatter copy (4-byte unaligned offset + tail) and src_va==0 zero-fill.
+    const src_u32 = 307;
+    const src_host = try allocator.alloc(u32, src_u32);
+    defer allocator.free(src_host);
+    for (src_host, 0..) |*v, i| v.* = 0xA500_0000 +% @as(u32, @intCast(i));
+
+    const dst_u32 = 512;
+    const dst_init = try allocator.alloc(u32, dst_u32);
+    defer allocator.free(dst_init);
+    @memset(dst_init, 0xDEAD_BEEF);
+
+    const src_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(src_host), 256);
+    const dst_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(dst_init), 256);
+
+    const desc_buf = try device.allocMem(0, 3 * @sizeOf(abi.Hix2BatchCopyDesc), .host_pinned);
+    defer device.freeMem(desc_buf);
+    const descs: [*]abi.Hix2BatchCopyDesc = @ptrCast(@alignCast(desc_buf.host_ptr.?));
+    descs[0] = .{ .src_va = src_dev.va + 4, .dst_va = dst_dev.va + 12, .count_u32 = src_u32 - 1, .pad = 0 };
+    descs[1] = .{ .src_va = 0, .dst_va = dst_dev.va + 320 * 4, .count_u32 = 131, .pad = 0 };
+
+    const args = abi.Hix2BatchCopyArgs{
+        .descs_va = desc_buf.va,
+        .num_descs = 2,
+        .pad = 0,
+    };
+    try device.submitKernelEx(q, kern, .{ 2, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, .{ .acquire = .system });
+    try device.waitSignal(q, sig, 5_000_000_000);
+
+    const got = try allocator.alloc(u32, dst_u32);
+    defer allocator.free(got);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got), dst_dev);
+
+    for (0..3) |i| if (got[i] != 0xDEAD_BEEF) return error.VerificationFailed;
+    for (0..(src_u32 - 1)) |i| {
+        if (got[3 + i] != src_host[1 + i]) return error.VerificationFailed;
+    }
+    for ((3 + src_u32 - 1)..320) |i| if (got[i] != 0xDEAD_BEEF) return error.VerificationFailed;
+    for (320..451) |i| if (got[i] != 0) return error.VerificationFailed;
+    for (451..dst_u32) |i| if (got[i] != 0xDEAD_BEEF) return error.VerificationFailed;
+    try out.print("[PASS] hix2_batch_copy_u32 (scatter + zero-fill, descs=2)\n", .{});
 }
 
 fn submitDenseV5(
@@ -599,7 +688,7 @@ fn runDenseV5Case(
             .row_off = desc[0].row_off,
             .seed = abi.HIX2_SEED_ROW,
             .is_f32 = if (out_f32) 1 else 0,
-            .pad = 0,
+            .out_stride = 0,
         };
         try device.submitKernel(q, k.unrot_out_128, .{ (tiles_out + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&u_args), sig);
         try device.waitSignal(q, sig, 5_000_000_000);
@@ -620,7 +709,7 @@ fn runDenseV5Case(
                 .row_off = desc[0].row_off,
                 .seed = abi.HIX2_SEED_ROW,
                 .is_f32 = if (out_f32) 1 else 0,
-                .pad = 0,
+                .out_stride = 0,
             };
             try device.submitKernel(q, k.unrot_out_128, .{ (tiles_out + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&u_args), sig);
             try device.waitSignal(q, sig, 5_000_000_000);
@@ -871,7 +960,7 @@ fn runRoutedMoeV5Case(
             .row_off = 0,
             .seed = abi.HIX2_SEED_ROW,
             .is_f32 = 0,
-            .pad = 0,
+            .out_stride = 0,
         };
         try device.submitKernel(q, k.unrot_out_128, .{ (tiles_out + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&u_args), sig);
         try device.waitSignal(q, sig, 5_000_000_000);
@@ -928,9 +1017,11 @@ pub fn runTestHi2V5(
     try testFwhtQuantCase(allocator, device, q, sig, k.fwht_quant_i8, &arena, 2, 1024, 128, abi.HIX2_ACT_SWIGLU_PLAIN, false, 0, 0x1004, "rot128_swiglu_plain", out);
     try testFwhtQuantCase(allocator, device, q, sig, k.fwht_quant_i8, &arena, 2, 5120, 512, abi.HIX2_ACT_SWIGLU_NONE, true, 0, 0x1005, "2pass_K5120_rot512", out);
 
-    // 2. unrot_out_128: f16 + f32 in-place with row_off=256
-    try testUnrotOutCase(allocator, device, q, sig, k.unrot_out_128, &arena, 4, 512, 256, false, out);
-    try testUnrotOutCase(allocator, device, q, sig, k.unrot_out_128, &arena, 4, 512, 256, true, out);
+    // 2. unrot_out_128: f16 + f32 in-place with row_off=256 + strided out-of-place + batch_copy_u32
+    try testUnrotOutCase(allocator, device, q, sig, k.unrot_out_128, &arena, 4, 512, 256, 0, false, out);
+    try testUnrotOutCase(allocator, device, q, sig, k.unrot_out_128, &arena, 4, 512, 256, 0, true, out);
+    try testUnrotOutCase(allocator, device, q, sig, k.unrot_out_128, &arena, 3, 256, 0, 512, false, out);
+    try testBatchCopyU32(allocator, device, q, sig, k.batch_copy_u32, &arena, out);
 
     // 3. gemv_a8: mixed {2,3,4,8}, pure plain8 + bench, pure 4b + bench, routed MoE E=256
     const mixed_pat = [_]u8{ 2, 3, 4, 8 };

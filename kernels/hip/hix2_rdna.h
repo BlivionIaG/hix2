@@ -56,11 +56,7 @@ __device__ __forceinline__ float hw_exp2_f32(float x) {
     asm("v_exp_f32 %0, %1" : "=v"(r) : "v"(x));
     return r;
 #elif defined(HIX2_RDNA3)
-    float r;
-    // GFX11 VALUTransUseHazard: inline-asm TRANS (v_exp_f32) is opaque to LLVM's
-    // hazard recognizer; drain VA_VDST before any VALU consumer reads r.
-    asm("v_exp_f32 %0, %1\n\ts_waitcnt_depctr depctr_va_vdst(0)" : "=v"(r) : "v"(x));
-    return r;
+    return __builtin_amdgcn_exp2f(x);
 #elif defined(__HIP_DEVICE_COMPILE__)
 #error "hw_exp2_f32 requires RDNA2 or RDNA3"
 #else

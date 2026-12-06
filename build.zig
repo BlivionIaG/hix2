@@ -175,6 +175,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_moe_weighted_sum_f32", .max_vgprs = "32" },
         .{ .name = "hix2_copy_f32", .max_vgprs = "16" },
         .{ .name = "hix2_copy_bytes_u32", .max_vgprs = "24" },
+        .{ .name = "hix2_batch_copy_u32", .max_vgprs = "24" },
         .{ .name = "hix2_softcap_argmax_f32", .max_vgprs = "32" },
         .{ .name = "hix2_softcap_argmax_val_f32", .max_vgprs = "32" },
         .{ .name = "hix2_batched_softcap_argmax", .max_vgprs = "32" },

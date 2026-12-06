@@ -142,6 +142,19 @@ struct Hix2CopyBytesU32Args {
     uint32_t pad;
 };
 
+struct Hix2BatchCopyDesc {
+    uint64_t src_va;
+    uint64_t dst_va;
+    uint32_t count_u32;
+    uint32_t pad;
+};
+
+struct Hix2BatchCopyArgs {
+    uint64_t descs_va;
+    uint32_t num_descs;
+    uint32_t pad;
+};
+
 struct Hix2SampleLogitsArgs {
     uint64_t logits_va;
     uint64_t out_tok_va;

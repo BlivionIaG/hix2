@@ -16,7 +16,16 @@ const HSA_PACKET_TYPE_BARRIER_AND: u16 = 3;
 const HSA_PACKET_HEADER_BARRIER_SHIFT: u4 = 8;
 const HSA_PACKET_HEADER_SCACQUIRE_SHIFT: u4 = 9;
 const HSA_PACKET_HEADER_SCRELEASE_SHIFT: u4 = 11;
+const HSA_FENCE_SCOPE_AGENT: u16 = 1;
 const HSA_FENCE_SCOPE_SYSTEM: u16 = 2;
+
+fn buildDispatchHeader(opts: hal.DispatchOpts, acq: hal.FenceScope, rel: hal.FenceScope) u16 {
+    var header: u16 = HSA_PACKET_TYPE_KERNEL_DISPATCH;
+    if (opts.barrier) header |= @as(u16, 1) << HSA_PACKET_HEADER_BARRIER_SHIFT;
+    header |= @as(u16, @intFromEnum(acq)) << HSA_PACKET_HEADER_SCACQUIRE_SHIFT;
+    header |= @as(u16, @intFromEnum(rel)) << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
+    return header;
+}
 
 const QUEUE_PACKETS: u32 = 65536;
 const RING_BYTES: usize = @as(usize, QUEUE_PACKETS) * 64;
@@ -445,6 +454,8 @@ const QueueCtx = struct {
     doorbell_page: [*]align(4096) u8,
     doorbell_ptr: *volatile u64,
     write_idx: u64 = 0,
+    last_flushed_idx: u64 = 0,
+    seen_host_gen: u64 = 0,
     kernarg_pos: usize = 0,
 };
 
@@ -463,6 +474,7 @@ pub const KfdAql = struct {
     modules: std.ArrayList(LoadedModule) = .empty,
     kernels: std.ArrayList(hal.KernelDesc) = .empty,
     peer_maps: std.AutoHashMapUnmanaged(u64, u8) = .empty,
+    host_write_gen: u64 = 1,
 
     pub fn create(allocator: std.mem.Allocator) hal.Error!*KfdAql {
         const self = allocator.create(KfdAql) catch return error.OutOfMemory;
@@ -486,6 +498,8 @@ pub const KfdAql = struct {
         .createQueue = createQueue,
         .destroyQueue = destroyQueue,
         .submitKernel = submitKernel,
+        .submitKernelEx = submitKernelEx,
+        .flushQueue = flushQueue,
         .submitBarrier = submitBarrier,
         .waitSignal = waitSignal,
         .pollSignal = pollSignal,
@@ -1165,14 +1179,19 @@ pub const KfdAql = struct {
             .gpu_id = d.topo.gpu_id,
             .queue_type = KFD_IOC_QUEUE_TYPE_COMPUTE_AQL,
             .queue_percentage = KFD_MAX_QUEUE_PERCENTAGE,
-            .queue_priority = if (priority == .high) 7 else 7,
+            .queue_priority = if (priority == .high) 11 else 3,
             .eop_buffer_address = eop_buf.va,
             .eop_buffer_size = 4096,
             .ctx_save_restore_address = cwsr_buf.va,
             .ctx_save_restore_size = d.topo.cwsr_size,
             .ctl_stack_size = d.topo.ctl_stack_size,
         };
-        try kfdIoctl(self.kfd_fd, IOC_CREATE_QUEUE, &cq);
+        kfdIoctl(self.kfd_fd, IOC_CREATE_QUEUE, &cq) catch |err| {
+            if (cq.queue_priority != 7) {
+                cq.queue_priority = 7;
+                try kfdIoctl(self.kfd_fd, IOC_CREATE_QUEUE, &cq);
+            } else return err;
+        };
 
         const db_page_off = cq.doorbell_offset & ~@as(u64, 0x1fff);
         const db_byte_off: usize = @intCast(cq.doorbell_offset & 0x1fff);
@@ -1250,6 +1269,23 @@ pub const KfdAql = struct {
         }
     }
 
+    fn flushQueuePtr(q: *QueueCtx) void {
+        if (q.last_flushed_idx >= q.write_idx) return;
+        const wptr_ptr: *u64 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0x38));
+        @atomicStore(u64, wptr_ptr, q.write_idx, .release);
+        asm volatile ("mfence" ::: .{ .memory = true });
+        q.doorbell_ptr.* = q.write_idx - 1;
+        q.last_flushed_idx = q.write_idx;
+    }
+
+    fn flushQueue(ctx: *anyopaque, q_handle: hal.QueueHandle) void {
+        const self = fromCtx(ctx);
+        if (q_handle.idx >= self.queues.items.len) return;
+        if (self.queues.items[q_handle.idx]) |*q| {
+            flushQueuePtr(q);
+        }
+    }
+
     fn submitKernel(
         ctx: *anyopaque,
         q_handle: hal.QueueHandle,
@@ -1259,6 +1295,20 @@ pub const KfdAql = struct {
         lds_bytes: u32,
         kernarg_bytes: []const u8,
         signal: ?*hal.Signal,
+    ) hal.Error!void {
+        return submitKernelEx(ctx, q_handle, k, grid, block, lds_bytes, kernarg_bytes, signal, .{});
+    }
+
+    fn submitKernelEx(
+        ctx: *anyopaque,
+        q_handle: hal.QueueHandle,
+        k: hal.KernelDesc,
+        grid: [3]u32,
+        block: [3]u32,
+        lds_bytes: u32,
+        kernarg_bytes: []const u8,
+        signal: ?*hal.Signal,
+        opts: hal.DispatchOpts,
     ) hal.Error!void {
         const self = fromCtx(ctx);
         if (q_handle.idx >= self.queues.items.len) return error.InvalidGpu;
@@ -1328,17 +1378,15 @@ pub const KfdAql = struct {
             pkt.completion_signal = 0;
         }
 
-        var header: u16 = HSA_PACKET_TYPE_KERNEL_DISPATCH;
-        header |= @as(u16, 1) << HSA_PACKET_HEADER_BARRIER_SHIFT;
-        header |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCACQUIRE_SHIFT;
-        header |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
+        const acq: hal.FenceScope = opts.acquire orelse if (q.seen_host_gen != self.host_write_gen) .system else .agent;
+        if (acq == .system) q.seen_host_gen = self.host_write_gen;
+        const rel: hal.FenceScope = opts.release orelse if (signal != null) .system else .agent;
+        const header = buildDispatchHeader(opts, acq, rel);
         @atomicStore(u16, &pkt.header, header, .release);
 
-        // Store write_idx and ring hardware doorbell (0-based packet index)
-        const wptr_ptr: *u64 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0x38));
-        @atomicStore(u64, wptr_ptr, q.write_idx, .release);
-        asm volatile ("mfence" ::: .{ .memory = true });
-        q.doorbell_ptr.* = idx;
+        if (opts.flush_doorbell or signal != null or (q.write_idx - q.last_flushed_idx) >= 64) {
+            flushQueuePtr(q);
+        }
     }
 
     fn submitBarrier(
@@ -1376,72 +1424,79 @@ pub const KfdAql = struct {
         header |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
         @atomicStore(u16, &pkt.header, header, .release);
 
-        const wptr_ptr: *u64 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0x38));
-        @atomicStore(u64, wptr_ptr, q.write_idx, .release);
-        asm volatile ("mfence" ::: .{ .memory = true });
-        q.doorbell_ptr.* = idx;
+        q.seen_host_gen = self.host_write_gen;
+        flushQueuePtr(q);
     }
 
     fn waitSignal(ctx: *anyopaque, q_handle: hal.QueueHandle, sig: *hal.Signal, timeout_ns: u64) hal.Error!void {
         const self = fromCtx(ctx);
+        if (q_handle.idx < self.queues.items.len) {
+            if (self.queues.items[q_handle.idx]) |*q| {
+                flushQueuePtr(q);
+            }
+        }
         const val_ptr: *const i64 = @ptrCast(@volatileCast(sig.host_ptr orelse return error.InvalidGpu));
         var ts0: linux.timespec = undefined;
         _ = linux.clock_gettime(.MONOTONIC, &ts0);
         const t0_ns: i128 = @as(i128, ts0.sec) * 1_000_000_000 + ts0.nsec;
         var last_poke_ns: i128 = t0_ns;
+        var spin_i: u32 = 0;
 
         while (true) {
             if (@atomicLoad(i64, val_ptr, .acquire) == 0) return;
-            var ts1: linux.timespec = undefined;
-            _ = linux.clock_gettime(.MONOTONIC, &ts1);
-            const t1_ns: i128 = @as(i128, ts1.sec) * 1_000_000_000 + ts1.nsec;
-            if (t1_ns - t0_ns >= @as(i128, timeout_ns)) {
-                if (q_handle.idx < self.queues.items.len) {
-                    if (self.queues.items[q_handle.idx]) |q| {
-                        const rp: *const volatile u64 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0x80));
-                        const wp: *const volatile u64 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0x38));
-                        const hdp_ok = self.devs[q.dev_idx].hdp_buf != null;
-                        const rptr_val = rp.*;
-                        const slot: usize = @intCast(rptr_val & (QUEUE_PACKETS - 1));
-                        const ring_pkts: [*]const AqlDispatchPacket = @ptrCast(@alignCast(q.ring_buf.host_ptr.?));
-                        const pkt = ring_pkts[slot];
-                        std.debug.print(
-                            "KFD waitSignal timeout: wptr={d} rptr={d} sig={d} hdp={} lds_hi=0x{x} scr_hi=0x{x} pkt(hdr=0x{x} wg=({d},{d},{d}) grid=({d},{d},{d}) kobj=0x{x} ka=0x{x})\n",
-                            .{
-                                wp.*,
-                                rptr_val,
-                                @atomicLoad(i64, val_ptr, .monotonic),
-                                hdp_ok,
-                                self.devs[q.dev_idx].ap.lds_base >> 32,
-                                self.devs[q.dev_idx].ap.scratch_base >> 32,
-                                pkt.header,
-                                pkt.workgroup_size_x,
-                                pkt.workgroup_size_y,
-                                pkt.workgroup_size_z,
-                                pkt.grid_size_x,
-                                pkt.grid_size_y,
-                                pkt.grid_size_z,
-                                pkt.kernel_object,
-                                pkt.kernarg_address,
-                            },
-                        );
-                    }
-                }
-                return error.Timeout;
-            }
-            // Idempotent re-ring handles async MEC MAP_QUEUES / Navi21 GFXOFF exit race cleanly.
-            if (t1_ns - last_poke_ns >= 1_000_000) {
-                if (q_handle.idx < self.queues.items.len) {
-                    if (self.queues.items[q_handle.idx]) |q| {
-                        const rp: *const volatile u64 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0x80));
-                        if (q.write_idx > 0 and rp.* < q.write_idx) {
-                            asm volatile ("mfence" ::: .{ .memory = true });
-                            q.doorbell_ptr.* = q.write_idx - 1;
+            if ((spin_i & 255) == 0) {
+                var ts1: linux.timespec = undefined;
+                _ = linux.clock_gettime(.MONOTONIC, &ts1);
+                const t1_ns: i128 = @as(i128, ts1.sec) * 1_000_000_000 + ts1.nsec;
+                if (t1_ns - t0_ns >= @as(i128, timeout_ns)) {
+                    if (q_handle.idx < self.queues.items.len) {
+                        if (self.queues.items[q_handle.idx]) |q| {
+                            const rp: *const volatile u64 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0x80));
+                            const wp: *const volatile u64 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0x38));
+                            const hdp_ok = self.devs[q.dev_idx].hdp_buf != null;
+                            const rptr_val = rp.*;
+                            const slot: usize = @intCast(rptr_val & (QUEUE_PACKETS - 1));
+                            const ring_pkts: [*]const AqlDispatchPacket = @ptrCast(@alignCast(q.ring_buf.host_ptr.?));
+                            const pkt = ring_pkts[slot];
+                            std.debug.print(
+                                "KFD waitSignal timeout: wptr={d} rptr={d} sig={d} hdp={} lds_hi=0x{x} scr_hi=0x{x} pkt(hdr=0x{x} wg=({d},{d},{d}) grid=({d},{d},{d}) kobj=0x{x} ka=0x{x})\n",
+                                .{
+                                    wp.*,
+                                    rptr_val,
+                                    @atomicLoad(i64, val_ptr, .monotonic),
+                                    hdp_ok,
+                                    self.devs[q.dev_idx].ap.lds_base >> 32,
+                                    self.devs[q.dev_idx].ap.scratch_base >> 32,
+                                    pkt.header,
+                                    pkt.workgroup_size_x,
+                                    pkt.workgroup_size_y,
+                                    pkt.workgroup_size_z,
+                                    pkt.grid_size_x,
+                                    pkt.grid_size_y,
+                                    pkt.grid_size_z,
+                                    pkt.kernel_object,
+                                    pkt.kernarg_address,
+                                },
+                            );
                         }
                     }
+                    return error.Timeout;
                 }
-                last_poke_ns = t1_ns;
+                // Idempotent re-ring handles async MEC MAP_QUEUES / Navi21 GFXOFF exit race cleanly.
+                if (t1_ns - last_poke_ns >= 1_000_000) {
+                    if (q_handle.idx < self.queues.items.len) {
+                        if (self.queues.items[q_handle.idx]) |q| {
+                            const rp: *const volatile u64 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0x80));
+                            if (q.write_idx > 0 and rp.* < q.write_idx) {
+                                asm volatile ("mfence" ::: .{ .memory = true });
+                                q.doorbell_ptr.* = q.write_idx - 1;
+                            }
+                        }
+                    }
+                    last_poke_ns = t1_ns;
+                }
             }
+            spin_i +%= 1;
             std.atomic.spinLoopHint();
         }
     }
@@ -1479,7 +1534,7 @@ pub const KfdAql = struct {
         };
         const n_work: usize = if (((dst_va | src_va) & 15) == 0) (nbytes + 15) / 16 else nbytes;
         const blocks: u32 = @intCast(@min(@max((n_work + 255) / 256, 1), 1024));
-        try submitKernel(self, q, k, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig_ptr);
+        try submitKernelEx(self, q, k, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig_ptr, .{ .acquire = .system, .release = .system });
         waitSignal(self, q, sig_ptr, 30_000_000_000) catch |err| {
             d.blit_poisoned = true;
             self.destroyQueueInternal(q.idx);
@@ -1514,6 +1569,7 @@ pub const KfdAql = struct {
     fn copyH2DInternal(self: *KfdAql, buf: hal.GpuBuf, offset: usize, src: []const u8) hal.Error!void {
         if (offset + src.len > buf.size) return error.OutOfMemory;
         if (src.len == 0) return;
+        self.host_write_gen +%= 1;
         if (buf.host_ptr) |hp| {
             @memcpy(hp[offset .. offset + src.len], src);
             asm volatile ("sfence" ::: .{ .memory = true });
@@ -1568,7 +1624,7 @@ pub const KfdAql = struct {
         };
         const n_work: usize = if (((dst_va | src_va) & 15) == 0) (nbytes + 15) / 16 else nbytes;
         const blocks: u32 = @intCast(@min(@max((n_work + 255) / 256, 1), 32));
-        try submitKernel(ctx, q_handle, k, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), signal);
+        try submitKernelEx(ctx, q_handle, k, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), signal, .{ .acquire = .system, .release = .system });
     }
 
     fn allocSignal(ctx: *anyopaque, dev: u32) hal.Error!hal.Signal {
@@ -1616,3 +1672,10 @@ pub const KfdAql = struct {
         }
     }
 };
+
+test "buildDispatchHeader encodes barrier and fence scopes" {
+    const h_agent = buildDispatchHeader(.{ .barrier = true }, .agent, .agent);
+    try std.testing.expectEqual(@as(u16, 2 | (1 << 8) | (1 << 9) | (1 << 11)), h_agent);
+    const h_nobar = buildDispatchHeader(.{ .barrier = false }, .none, .system);
+    try std.testing.expectEqual(@as(u16, 2 | (0 << 8) | (0 << 9) | (2 << 11)), h_nobar);
+}

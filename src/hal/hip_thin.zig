@@ -170,6 +170,8 @@ pub const HipThin = struct {
         .createQueue = createQueue,
         .destroyQueue = destroyQueue,
         .submitKernel = submitKernel,
+        .submitKernelEx = submitKernelEx,
+        .flushQueue = flushQueue,
         .submitBarrier = submitBarrier,
         .waitSignal = waitSignal,
         .pollSignal = pollSignal,
@@ -389,6 +391,22 @@ pub const HipThin = struct {
             }
         }
     }
+
+    fn submitKernelEx(
+        ctx: *anyopaque,
+        q: hal.QueueHandle,
+        k: hal.KernelDesc,
+        grid: [3]u32,
+        block: [3]u32,
+        lds_bytes: u32,
+        kernarg_bytes: []const u8,
+        signal: ?*hal.Signal,
+        _: hal.DispatchOpts,
+    ) hal.Error!void {
+        return submitKernel(ctx, q, k, grid, block, lds_bytes, kernarg_bytes, signal);
+    }
+
+    fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
 
     fn submitBarrier(ctx: *anyopaque, q: hal.QueueHandle, deps: []const hal.Signal, signal: ?*hal.Signal) hal.Error!void {
         const self = fromCtx(ctx);
