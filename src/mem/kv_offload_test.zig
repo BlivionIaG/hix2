@@ -369,20 +369,27 @@ pub fn runTestKvOffload(
             p1[i] = @intCast((i * 37 + 151) % (decode.VOCAB_SIZE - 32) + 8);
         }
 
-        var eng_base = try cb.ContinuousBatchEngine.initWithConfig(allocator, device, q_compute, mem_kind, .{
-            .kv_mode = .int8_per32,
-            .speculator_mode = .none,
-            .prefill_chunk = 32,
-            .blocks_per_visit = 64,
-            .max_seq_len = 512,
-            .max_active_seqs = 2,
-        }, p3_k, bk, null);
-        defer eng_base.deinit();
+        const base = blk: {
+            var eng_base = try cb.ContinuousBatchEngine.initWithConfig(allocator, device, q_compute, mem_kind, .{
+                .kv_mode = .int8_per32,
+                .speculator_mode = .none,
+                .prefill_chunk = 32,
+                .blocks_per_visit = 64,
+                .max_seq_len = 512,
+                .max_active_seqs = 2,
+            }, p3_k, bk, null);
+            defer eng_base.deinit();
 
-        const base = try runTwoStaggeredAndCollect(allocator, &eng_base, &p0, &p1, 20, 5);
+            const res = try runTwoStaggeredAndCollect(allocator, &eng_base, &p0, &p1, 20, 5);
+            if (eng_base.total_preemptions != 0) {
+                allocator.free(res.tok0);
+                allocator.free(res.tok1);
+                return error.VerificationFailed;
+            }
+            break :blk res;
+        };
         defer allocator.free(base.tok0);
         defer allocator.free(base.tok1);
-        if (eng_base.total_preemptions != 0) return error.VerificationFailed;
 
         var eng_swap = try cb.ContinuousBatchEngine.initWithConfig(allocator, device, q_compute, mem_kind, .{
             .kv_mode = .int8_per32,

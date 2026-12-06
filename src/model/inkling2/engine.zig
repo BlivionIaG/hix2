@@ -1626,6 +1626,7 @@ pub const ContinuousBatchEngine = struct {
         n_vis_cells: u32,
     ) !void {
         if (item.swapped) |*sw| {
+            self.stopAllPersistentWorkers();
             const w: usize = @intCast(sw.world);
             for (0..w) |r| {
                 const m_r: *decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
