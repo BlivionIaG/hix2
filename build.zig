@@ -181,6 +181,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_softcap_argmax_f32", .max_vgprs = "32" },
         .{ .name = "hix2_softcap_argmax_val_f32", .max_vgprs = "32" },
         .{ .name = "hix2_batched_softcap_argmax", .max_vgprs = "32" },
+        .{ .name = "hix2_softcap_argmax_part_f32", .max_vgprs = "32" },
+        .{ .name = "hix2_softcap_argmax_final_f32", .max_vgprs = "32" },
         .{ .name = "hix2_sample_logits_f32", .max_vgprs = "64" },
     });
 
@@ -236,6 +238,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_qwen4_hc_silu_div_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_hc_gate_mix_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_hc_combine_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_hc_down_silu_inj_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_hc_up_gate_mix_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/qwen4_ple.hip", "qwen4_ple", isa_audit_step, &.{
@@ -246,6 +250,8 @@ pub fn build(b: *std.Build) void {
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/qwen4_gdn.hip", "qwen4_gdn", isa_audit_step, &.{
         .{ .name = "hix2_qwen4_gdn_conv_silu_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_step_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_gdn_recurrence_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_gdn_norm_gate_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/qwen4_qsa.hip", "qwen4_qsa", isa_audit_step, &.{
@@ -254,11 +260,14 @@ pub fn build(b: *std.Build) void {
         .{ .name = "hix2_qwen4_qsa_idx_ring_commit_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_idx_topk", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_attn_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_qsa_attn_split_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_qsa_attn_reduce_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/qwen4_moe.hip", "qwen4_moe", isa_audit_step, &.{
         .{ .name = "hix2_qwen4_router_topk8_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_moe_combine_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_moe_hc_combine_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_embed_int8_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 

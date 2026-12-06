@@ -231,6 +231,113 @@ struct Hix2Qwen4EmbedInt8Args {
     uint32_t pad;
 };
 
+struct Hix2Qwen4HcDownSiluInjArgs {
+    uint64_t s_hat_va;
+    uint64_t down_w_va;
+    uint64_t inj_w_va;
+    uint64_t hc_u_out_va;
+    uint64_t hc_inj_out_va;
+    uint32_t m_tokens;
+    uint32_t r_hc;
+    uint32_t hc_count;
+    uint32_t hch_cols;
+    float inv_hc;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4HcUpGateMixArgs {
+    uint64_t s_hat_va;
+    uint64_t hc_u_va;
+    uint64_t up_w_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t hc_count;
+    uint32_t r_hc;
+    float inv_hc;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4MoeHcCombineArgs {
+    uint64_t x_va;
+    uint64_t routed_outs_va;
+    uint64_t shared_out_va;
+    uint64_t shared_gate_w_va;
+    uint64_t router_wts_va;
+    uint64_t inj_logits_va;
+    uint64_t s_io_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t top_k;
+    uint32_t hc_count;
+    float inv_hc;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4GdnRecurrenceArgs {
+    uint64_t qkv_va;
+    uint64_t a_va;
+    uint64_t b_va;
+    uint64_t a_log_va;
+    uint64_t dt_bias_va;
+    uint64_t state_io_va;
+    uint64_t y_raw_va;
+    uint32_t m_tokens;
+    uint32_t num_k_heads;
+    uint32_t num_v_heads;
+    uint32_t head_dim;
+    uint32_t update_state;
+    float eps;
+    float q_scale;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4GdnNormGateArgs {
+    uint64_t y_raw_va;
+    uint64_t z_va;
+    uint64_t norm_w_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t num_v_heads;
+    uint32_t head_dim;
+    uint32_t output_gate_type;
+    float eps;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4QsaAttnSplitArgs {
+    uint64_t q_va;
+    uint64_t kv_pool_va;
+    uint64_t block_table_va;
+    uint64_t sel_blocks_va;
+    uint64_t sel_counts_va;
+    uint64_t partial_ml_va;
+    uint64_t partial_acc_va;
+    uint32_t m_tokens;
+    uint32_t pos_start;
+    uint32_t seq_len_total;
+    uint32_t num_q_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t block_size;
+    uint32_t compress_ratio;
+    uint32_t max_sel_blocks;
+    uint32_t use_sparse;
+    uint32_t num_splits;
+    float attn_scale;
+};
+
+struct Hix2Qwen4QsaAttnReduceArgs {
+    uint64_t partial_ml_va;
+    uint64_t partial_acc_va;
+    uint64_t gate_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t num_q_heads;
+    uint32_t head_dim;
+    uint32_t num_splits;
+};
+
 #ifdef __cplusplus
 }
 
@@ -250,6 +357,13 @@ static_assert(sizeof(struct Hix2Qwen4QsaAttnArgs) == 104, "Hix2Qwen4QsaAttnArgs 
 static_assert(sizeof(struct Hix2Qwen4RouterTopk8Args) == 56, "Hix2Qwen4RouterTopk8Args size");
 static_assert(sizeof(struct Hix2Qwen4MoeCombineArgs) == 64, "Hix2Qwen4MoeCombineArgs size");
 static_assert(sizeof(struct Hix2Qwen4EmbedInt8Args) == 48, "Hix2Qwen4EmbedInt8Args size");
+static_assert(sizeof(struct Hix2Qwen4HcDownSiluInjArgs) == 64, "Hix2Qwen4HcDownSiluInjArgs size");
+static_assert(sizeof(struct Hix2Qwen4HcUpGateMixArgs) == 56, "Hix2Qwen4HcUpGateMixArgs size");
+static_assert(sizeof(struct Hix2Qwen4MoeHcCombineArgs) == 80, "Hix2Qwen4MoeHcCombineArgs size");
+static_assert(sizeof(struct Hix2Qwen4GdnRecurrenceArgs) == 88, "Hix2Qwen4GdnRecurrenceArgs size");
+static_assert(sizeof(struct Hix2Qwen4GdnNormGateArgs) == 56, "Hix2Qwen4GdnNormGateArgs size");
+static_assert(sizeof(struct Hix2Qwen4QsaAttnSplitArgs) == 104, "Hix2Qwen4QsaAttnSplitArgs size");
+static_assert(sizeof(struct Hix2Qwen4QsaAttnReduceArgs) == 48, "Hix2Qwen4QsaAttnReduceArgs size");
 #endif
 
 #endif /* HIX2_QWEN4_ABI_H */

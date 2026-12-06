@@ -15,24 +15,34 @@ pub const Qwen4TestKernels = struct {
     hc_silu_div: hal.KernelDesc,
     hc_gate_mix: hal.KernelDesc,
     hc_combine: hal.KernelDesc,
+    hc_down_silu_inj: hal.KernelDesc,
+    hc_up_gate_mix: hal.KernelDesc,
     // PLE
     ple_gate: hal.KernelDesc,
     ple_conv_add: hal.KernelDesc,
     // GDN
     gdn_conv_silu: hal.KernelDesc,
     gdn_step: hal.KernelDesc,
+    gdn_recurrence: hal.KernelDesc,
+    gdn_norm_gate: hal.KernelDesc,
     // QSA
     qsa_prep: hal.KernelDesc,
     qsa_idx_prep: hal.KernelDesc,
     qsa_idx_ring_commit: hal.KernelDesc,
     qsa_idx_topk: hal.KernelDesc,
     qsa_attn: hal.KernelDesc,
+    qsa_attn_split: hal.KernelDesc,
+    qsa_attn_reduce: hal.KernelDesc,
     // MoE + Embed
     router_topk8: hal.KernelDesc,
     moe_combine: hal.KernelDesc,
+    moe_hc_combine: hal.KernelDesc,
     embed_int8: hal.KernelDesc,
-    // Reused Dense / HI2 v5
+    // Reused Dense / Common / HI2 v5
     dense_gemv: hal.KernelDesc,
+    softcap_argmax: hal.KernelDesc,
+    softcap_argmax_part: hal.KernelDesc,
+    softcap_argmax_final: hal.KernelDesc,
     v5_fwht_quant: hal.KernelDesc,
     v5_gemv_a8: hal.KernelDesc,
     v5_gemm_a8: hal.KernelDesc,
@@ -60,19 +70,29 @@ pub fn loadQwen4TestKernels(
         .hc_silu_div = try device.getKernel(hc_mod, "hix2_qwen4_hc_silu_div_f16"),
         .hc_gate_mix = try device.getKernel(hc_mod, "hix2_qwen4_hc_gate_mix_f16"),
         .hc_combine = try device.getKernel(hc_mod, "hix2_qwen4_hc_combine_f16"),
+        .hc_down_silu_inj = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_f16"),
+        .hc_up_gate_mix = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_f16"),
         .ple_gate = try device.getKernel(ple_mod, "hix2_qwen4_ple_gate_f16"),
         .ple_conv_add = try device.getKernel(ple_mod, "hix2_qwen4_ple_conv_add_f16"),
         .gdn_conv_silu = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_conv_silu_f16"),
         .gdn_step = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_step_f32"),
+        .gdn_recurrence = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_recurrence_f32"),
+        .gdn_norm_gate = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_norm_gate_f16"),
         .qsa_prep = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_prep_f16"),
         .qsa_idx_prep = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_prep_f16"),
         .qsa_idx_ring_commit = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_ring_commit_f16"),
         .qsa_idx_topk = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_topk"),
         .qsa_attn = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_f16"),
+        .qsa_attn_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_split_f16"),
+        .qsa_attn_reduce = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_reduce_f16"),
         .router_topk8 = try device.getKernel(moe_mod, "hix2_qwen4_router_topk8_f32"),
         .moe_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_combine_f16"),
+        .moe_hc_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_f16"),
         .embed_int8 = try device.getKernel(moe_mod, "hix2_qwen4_embed_int8_f16"),
         .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
+        .softcap_argmax = try device.getKernel(common_mod, "hix2_softcap_argmax_f32"),
+        .softcap_argmax_part = try device.getKernel(common_mod, "hix2_softcap_argmax_part_f32"),
+        .softcap_argmax_final = try device.getKernel(common_mod, "hix2_softcap_argmax_final_f32"),
         .v5_fwht_quant = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8"),
         .v5_gemv_a8 = try device.getKernel(v5_mod, "hix2_v5_gemv_a8"),
         .v5_gemm_a8 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8"),
@@ -367,6 +387,77 @@ fn testHcSuite(
         return error.VerificationFailed;
     }
     try out.print("[PASS] qwen4_hc (M={d}, HC=4, H=2048): blk_rel={e:.3} fin_rel={e:.3}\n", .{ M, st_blk.rel_l2, st_fin.rel_l2 });
+
+    // Fused HC down_silu_inj + up_gate_mix parity (inj_w_va != 0 sublayer & inj_w_va == 0 final mixer)
+    try device.submitKernel(q, k.hc_expand, .{ m_tokens, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_exp), null);
+    try device.submitKernel(q, k.hc_norm, .{ m_tokens, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_n1), null);
+    const a_dsi1 = abi.Hix2Qwen4HcDownSiluInjArgs{
+        .s_hat_va = s_hat_d.va,
+        .down_w_va = w_down_d.va,
+        .inj_w_va = w_inj_d.va,
+        .hc_u_out_va = u_d.va,
+        .hc_inj_out_va = inj_d.va,
+        .m_tokens = m_tokens,
+        .r_hc = R_hc,
+        .hc_count = HC,
+        .hch_cols = HCH,
+        .inv_hc = 0.25,
+        .pad = 0,
+    };
+    try device.submitKernel(q, k.hc_down_silu_inj, .{ (R_hc + HC + 1) / 2, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&a_dsi1), null);
+    const a_ugm1 = abi.Hix2Qwen4HcUpGateMixArgs{
+        .s_hat_va = s_hat_d.va,
+        .hc_u_va = u_d.va,
+        .up_w_va = w_up_d.va,
+        .out_va = blk_in_d.va,
+        .m_tokens = m_tokens,
+        .hidden_size = H,
+        .hc_count = HC,
+        .r_hc = R_hc,
+        .inv_hc = 0.25,
+        .pad = 0,
+    };
+    try device.submitKernel(q, k.hc_up_gate_mix, .{ (H + 3) / 4, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a_ugm1), null);
+    try device.submitKernel(q, k.hc_combine, .{ m_tokens, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_cmb), null);
+    try device.submitKernel(q, k.hc_norm, .{ m_tokens, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_n2), null);
+    const a_dsi2 = abi.Hix2Qwen4HcDownSiluInjArgs{
+        .s_hat_va = s_hat_d.va,
+        .down_w_va = mix_down_d.va,
+        .inj_w_va = 0,
+        .hc_u_out_va = u_d.va,
+        .hc_inj_out_va = 0,
+        .m_tokens = m_tokens,
+        .r_hc = R_hc,
+        .hc_count = HC,
+        .hch_cols = HCH,
+        .inv_hc = 0.25,
+        .pad = 0,
+    };
+    try device.submitKernel(q, k.hc_down_silu_inj, .{ (R_hc + 1) / 2, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&a_dsi2), null);
+    const a_ugm2 = abi.Hix2Qwen4HcUpGateMixArgs{
+        .s_hat_va = s_hat_d.va,
+        .hc_u_va = u_d.va,
+        .up_w_va = mix_up_d.va,
+        .out_va = final_d.va,
+        .m_tokens = m_tokens,
+        .hidden_size = H,
+        .hc_count = HC,
+        .r_hc = R_hc,
+        .inv_hc = 0.25,
+        .pad = 0,
+    };
+    try device.submitKernel(q, k.hc_up_gate_mix, .{ (H + 3) / 4, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a_ugm2), sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+
+    try arena.copyOut(device, std.mem.sliceAsBytes(got_blk), blk_in_d);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got_fin), final_d);
+    const st_f_blk = compareF16VsF64(got_blk, blk_ref);
+    const st_f_fin = compareF16VsF64(got_fin, fin_ref);
+    if (st_f_blk.exceedsRel(2.0e-3) or st_f_fin.exceedsRel(2.0e-3)) {
+        try out.print("[FAIL] qwen4_hc_fused_parity (M={d}): blk_rel={e:.3} fin_rel={e:.3}\n", .{ M, st_f_blk.rel_l2, st_f_fin.rel_l2 });
+        return error.VerificationFailed;
+    }
+    try out.print("[PASS] qwen4_hc_fused_parity (M={d}): blk_rel={e:.3} fin_rel={e:.3}\n", .{ M, st_f_blk.rel_l2, st_f_fin.rel_l2 });
 }
 
 // ---------------------------------------------------------------------------
@@ -788,6 +879,73 @@ fn testGdnCase(
         return error.VerificationFailed;
     }
     try out.print("[PASS] qwen4_gdn ({s}, M=6+3): out_rel={e:.3} state_rel={e:.3}\n", .{ label, st_out.rel_l2, st_st.rel_l2 });
+
+    // VGPR-resident recurrence (grid.y=8) + norm_gate parity
+    const s_rec_d = try arena.alloc(H_v * D * D * 4, 256);
+    try arena.zeroSlice(allocator, device, s_rec_d);
+    const y_raw_d = try arena.alloc(M_tot * Vdim * 4, 256);
+    const out_rec_d = try arena.alloc(M_tot * Vdim * 2, 128);
+    // Reset conv state & re-upload original qkv_all for clean recurrence test
+    try arena.zeroSlice(allocator, device, cst_d);
+    try arena.copyIn(device, qkv_d, std.mem.sliceAsBytes(qkv_all));
+    for (chunks, 0..) |ch, ci| {
+        const m_u: u32 = @intCast(ch.len);
+        const c_args = abi.Hix2Qwen4GdnConvSiluArgs{
+            .qkv_io_va = qkv_d.va + ch.start * C * 2,
+            .conv_w_va = cw_d.va,
+            .conv_state_io_va = cst_d.va,
+            .m_tokens = m_u,
+            .channels = C,
+            .kernel_size = 4,
+            .update_state = 1,
+        };
+        try device.submitKernel(q, k.gdn_conv_silu, .{ C / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&c_args), null);
+
+        const rec_args = abi.Hix2Qwen4GdnRecurrenceArgs{
+            .qkv_va = qkv_d.va + ch.start * C * 2,
+            .a_va = a_d.va + ch.start * H_v * 2,
+            .b_va = b_d.va + ch.start * H_v * 2,
+            .a_log_va = alog_d.va,
+            .dt_bias_va = dt_d.va,
+            .state_io_va = s_rec_d.va,
+            .y_raw_va = y_raw_d.va + ch.start * Vdim * 4,
+            .m_tokens = m_u,
+            .num_k_heads = H_k,
+            .num_v_heads = H_v,
+            .head_dim = D,
+            .update_state = 1,
+            .eps = 1.0e-6,
+            .q_scale = q_scale,
+            .pad = 0,
+        };
+        try device.submitKernel(q, k.gdn_recurrence, .{ H_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rec_args), null);
+
+        const ng_args = abi.Hix2Qwen4GdnNormGateArgs{
+            .y_raw_va = y_raw_d.va + ch.start * Vdim * 4,
+            .z_va = z_d.va + ch.start * Vdim * 2,
+            .norm_w_va = nw_d.va,
+            .out_va = out_rec_d.va + ch.start * Vdim * 2,
+            .m_tokens = m_u,
+            .num_v_heads = H_v,
+            .head_dim = D,
+            .output_gate_type = @intFromEnum(gate_type),
+            .eps = 1.0e-6,
+            .pad = 0,
+        };
+        const maybe_sig: ?*hal.Signal = if (ci == chunks.len - 1) sig else null;
+        try device.submitKernel(q, k.gdn_norm_gate, .{ H_v, m_u, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ng_args), maybe_sig);
+    }
+    try device.waitSignal(q, sig, 5_000_000_000);
+
+    try arena.copyOut(device, std.mem.sliceAsBytes(got_out), out_rec_d);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got_state), s_rec_d);
+    const st_rec_out = compareF16VsF64(got_out, out_ref);
+    const st_rec_st = compareF32VsF64(got_state, s_ref);
+    if (st_rec_out.exceedsRel(2.0e-3) or st_rec_st.exceedsRel(5.0e-4)) {
+        try out.print("[FAIL] qwen4_gdn_tiled_parity ({s}): out_rel={e:.3} state_rel={e:.3}\n", .{ label, st_rec_out.rel_l2, st_rec_st.rel_l2 });
+        return error.VerificationFailed;
+    }
+    try out.print("[PASS] qwen4_gdn_tiled_parity ({s}, M=6+3): out_rel={e:.3} state_rel={e:.3}\n", .{ label, st_rec_out.rel_l2, st_rec_st.rel_l2 });
 }
 
 // ---------------------------------------------------------------------------
@@ -1273,6 +1431,126 @@ fn testQsaSuite(
             return error.VerificationFailed;
         }
         try out.print("[PASS] qwen4_qsa_sparse (seq=2560, N_vis=640 -> top512): rel_l2={e:.3}\n", .{st_sp.rel_l2});
+
+        // Split-KV QSA parity (sparse S=2560 num_splits=8, and dense small non-divisible splits)
+        const pml_d = try arena.alloc(M_q * H_q * 8 * 2 * 4, 256);
+        const pacc_d = try arena.alloc(M_q * H_q * 8 * D * 4, 256);
+        const split_out_d = try arena.alloc(M_q * H_q * D * 2, 128);
+        const split_sp = abi.Hix2Qwen4QsaAttnSplitArgs{
+            .q_va = qv_d.va,
+            .kv_pool_va = kvp_d.va,
+            .block_table_va = bt_d.va,
+            .sel_blocks_va = sb_d.va,
+            .sel_counts_va = nsel_d.va,
+            .partial_ml_va = pml_d.va,
+            .partial_acc_va = pacc_d.va,
+            .m_tokens = M_q,
+            .pos_start = PosStart,
+            .seq_len_total = S_tot,
+            .num_q_heads = H_q,
+            .num_kv_heads = H_kv,
+            .head_dim = D,
+            .block_size = BlkSz,
+            .compress_ratio = R_comp,
+            .max_sel_blocks = MaxSel,
+            .use_sparse = 1,
+            .num_splits = 8,
+            .attn_scale = 1.0 / 16.0,
+        };
+        try device.submitKernel(q, k.qsa_attn_split, .{ M_q, H_q, 8 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&split_sp), null);
+        const red_sp = abi.Hix2Qwen4QsaAttnReduceArgs{
+            .partial_ml_va = pml_d.va,
+            .partial_acc_va = pacc_d.va,
+            .gate_va = gv_d.va,
+            .out_va = split_out_d.va,
+            .m_tokens = M_q,
+            .num_q_heads = H_q,
+            .head_dim = D,
+            .num_splits = 8,
+        };
+        try device.submitKernel(q, k.qsa_attn_reduce, .{ M_q, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&red_sp), sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_sp), split_out_d);
+        const st_split_sp = compareF16VsF64(got_sp, sp_ref);
+        if (st_split_sp.exceedsRel(1.5e-3)) {
+            try out.print("[FAIL] qwen4_qsa_split_parity (sparse, splits=8): rel_l2={e:.3}\n", .{st_split_sp.rel_l2});
+            return error.VerificationFailed;
+        }
+
+        // Dense edge case: M=2, pos_start=2 (causal_end = 3 & 4 < num_splits=7 -> empty splits!)
+        const dense_split = abi.Hix2Qwen4QsaAttnSplitArgs{
+            .q_va = qv_d.va,
+            .kv_pool_va = kvp_d.va,
+            .block_table_va = bt_d.va,
+            .sel_blocks_va = 0,
+            .sel_counts_va = 0,
+            .partial_ml_va = pml_d.va,
+            .partial_acc_va = pacc_d.va,
+            .m_tokens = 2,
+            .pos_start = 2,
+            .seq_len_total = S_tot,
+            .num_q_heads = H_q,
+            .num_kv_heads = H_kv,
+            .head_dim = D,
+            .block_size = BlkSz,
+            .compress_ratio = R_comp,
+            .max_sel_blocks = MaxSel,
+            .use_sparse = 0,
+            .num_splits = 7,
+            .attn_scale = 1.0 / 16.0,
+        };
+        try device.submitKernel(q, k.qsa_attn_split, .{ 2, H_q, 7 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dense_split), null);
+        const red_den = abi.Hix2Qwen4QsaAttnReduceArgs{
+            .partial_ml_va = pml_d.va,
+            .partial_acc_va = pacc_d.va,
+            .gate_va = gv_d.va,
+            .out_va = split_out_d.va,
+            .m_tokens = 2,
+            .num_q_heads = H_q,
+            .head_dim = D,
+            .num_splits = 7,
+        };
+        try device.submitKernel(q, k.qsa_attn_reduce, .{ 2, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&red_den), null);
+
+        const ref_den_args = abi.Hix2Qwen4QsaAttnArgs{
+            .q_va = qv_d.va,
+            .gate_va = gv_d.va,
+            .kv_pool_va = kvp_d.va,
+            .block_table_va = bt_d.va,
+            .sel_blocks_va = 0,
+            .sel_counts_va = 0,
+            .out_va = out_d.va,
+            .m_tokens = 2,
+            .pos_start = 2,
+            .seq_len_total = S_tot,
+            .num_q_heads = H_q,
+            .num_kv_heads = H_kv,
+            .head_dim = D,
+            .block_size = BlkSz,
+            .compress_ratio = R_comp,
+            .max_sel_blocks = MaxSel,
+            .use_sparse = 0,
+            .attn_scale = 1.0 / 16.0,
+            .pad = 0,
+        };
+        try device.submitKernel(q, k.qsa_attn, .{ 2, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ref_den_args), sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+
+        const got_dn_split = try allocator.alloc(u16, 2 * H_q * D);
+        defer allocator.free(got_dn_split);
+        const got_dn_ref = try allocator.alloc(u16, 2 * H_q * D);
+        defer allocator.free(got_dn_ref);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_dn_split), split_out_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_dn_ref), out_d);
+        const got_dn_ref_f64 = try allocator.alloc(f64, 2 * H_q * D);
+        defer allocator.free(got_dn_ref_f64);
+        f16SliceToF64(got_dn_ref, got_dn_ref_f64);
+        const st_split_dn = compareF16VsF64(got_dn_split, got_dn_ref_f64);
+        if (st_split_dn.exceedsRel(1.0e-3)) {
+            try out.print("[FAIL] qwen4_qsa_split_parity (dense, splits=7): rel_l2={e:.3}\n", .{st_split_dn.rel_l2});
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] qwen4_qsa_split_parity (sparse_s8={e:.3}, dense_s7={e:.3})\n", .{ st_split_sp.rel_l2, st_split_dn.rel_l2 });
     }
 }
 
@@ -1635,6 +1913,129 @@ fn testMoeAndEmbedSuite(
         return error.VerificationFailed;
     }
     try out.print("[PASS] qwen4_moe+embed (E=256, K=8, i4_plain + shared_gate + int8_embed): mlp_rel={e:.3} emb_max={e:.3}\n", .{ st_mlp.rel_l2, st_emb.max_abs });
+
+    // 5. Fused moe_hc_combine parity check (HC=4)
+    const HC: usize = 4;
+    const s_io_h = try allocator.alloc(u16, M * HC * H);
+    defer allocator.free(s_io_h);
+    const inj_h = try allocator.alloc(u16, M * HC);
+    defer allocator.free(inj_h);
+    fillDetF16(s_io_h, 0x609, 0.01);
+    fillDetF16(inj_h, 0x60a, 0.4);
+    const s_io_d = try arena.allocUpload(device, std.mem.sliceAsBytes(s_io_h), 128);
+    const inj_d = try arena.allocUpload(device, std.mem.sliceAsBytes(inj_h), 128);
+    const mhc_args = abi.Hix2Qwen4MoeHcCombineArgs{
+        .x_va = x_d.va,
+        .routed_outs_va = r_out_d.va,
+        .shared_out_va = sh_out_d.va,
+        .shared_gate_w_va = shgw_d.va,
+        .router_wts_va = rwts_d.va,
+        .inj_logits_va = inj_d.va,
+        .s_io_va = s_io_d.va,
+        .m_tokens = M,
+        .hidden_size = H,
+        .top_k = TopK,
+        .hc_count = HC,
+        .inv_hc = 0.25,
+        .pad = 0,
+    };
+    try device.submitKernel(q, k.moe_hc_combine, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mhc_args), sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+
+    const got_s_io = try allocator.alloc(u16, M * HC * H);
+    defer allocator.free(got_s_io);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got_s_io), s_io_d);
+    const s_io_ref = try allocator.alloc(f64, M * HC * H);
+    defer allocator.free(s_io_ref);
+    for (0..M) |t| {
+        for (0..HC) |c| {
+            const iv = util.common.f16BitsToF64(inj_h[t * HC + c]) * 0.25;
+            const alpha = 2.0 / (1.0 + @exp(-iv));
+            for (0..H) |i| {
+                const idx = (t * HC + c) * H + i;
+                s_io_ref[idx] = roundF16F64(util.common.f16BitsToF64(s_io_h[idx]) + alpha * mlp_ref[t * H + i]);
+            }
+        }
+    }
+    const st_mhc = compareF16VsF64(got_s_io, s_io_ref);
+    if (st_mhc.exceedsRel(2.5e-3)) {
+        try out.print("[FAIL] qwen4_moe_hc_combine_fused_parity: rel_l2={e:.3}\n", .{st_mhc.rel_l2});
+        return error.VerificationFailed;
+    }
+    try out.print("[PASS] qwen4_moe_hc_combine_fused_parity: rel_l2={e:.3}\n", .{st_mhc.rel_l2});
+}
+
+fn testSoftcapArgmaxMultiWgSuite(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: *const Qwen4TestKernels,
+    arena: *arena_mod.VramArena,
+    out: anytype,
+) !void {
+    const saved = arena.mark();
+    defer arena.reset(saved);
+
+    const V: usize = 65537;
+    const logits_host = try allocator.alloc(f32, V);
+    defer allocator.free(logits_host);
+    var s: u32 = 0x9001;
+    for (logits_host, 0..) |*v, i| {
+        const r = @as(i32, @intCast(xs32(&s) % 2000)) - 1000;
+        v.* = @floatFromInt(r);
+        if (i == 12345 or i == 54321) v.* = 15.75; // Tie-break check (must select smaller index 12345!)
+    }
+
+    const l1_d = try arena.allocUpload(device, std.mem.sliceAsBytes(logits_host), 256);
+    const l2_d = try arena.allocUpload(device, std.mem.sliceAsBytes(logits_host), 256);
+    const tok1_d = try arena.alloc(64, 64);
+    const tok2_d = try arena.alloc(64, 64);
+    const pv_d = try arena.alloc(64 * 4, 256);
+    const pi_d = try arena.alloc(64 * 4, 256);
+
+    const softcaps = [_]f32{ 0.0, 30.0 };
+    for (softcaps) |sc| {
+        try arena.copyIn(device, l1_d, std.mem.sliceAsBytes(logits_host));
+        try arena.copyIn(device, l2_d, std.mem.sliceAsBytes(logits_host));
+
+        const single_args = abi.Hix2SoftcapArgmaxArgs{
+            .logits_va = l1_d.va,
+            .out_tok_va = tok1_d.va,
+            .vocab_size = V,
+            .softcap = sc,
+        };
+        try device.submitKernel(q, k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&single_args), null);
+
+        const n_parts: u32 = 64;
+        const p_args = abi.Hix2SoftcapArgmaxPartArgs{
+            .logits_va = l2_d.va,
+            .part_val_va = pv_d.va,
+            .part_idx_va = pi_d.va,
+            .vocab_size = V,
+            .softcap = sc,
+        };
+        try device.submitKernel(q, k.softcap_argmax_part, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&p_args), null);
+        const f_args = abi.Hix2SoftcapArgmaxFinalArgs{
+            .part_val_va = pv_d.va,
+            .part_idx_va = pi_d.va,
+            .out_tok_va = tok2_d.va,
+            .num_parts = n_parts,
+            .pad = 0,
+        };
+        try device.submitKernel(q, k.softcap_argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_args), sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+
+        var t1: [1]u32 = undefined;
+        var t2: [1]u32 = undefined;
+        try arena.copyOut(device, std.mem.sliceAsBytes(&t1), tok1_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(&t2), tok2_d);
+        if (t1[0] != 12345 or t2[0] != t1[0]) {
+            try out.print("[FAIL] qwen4_softcap_argmax_multiwg_parity (softcap={d:.1}): ref={d} multiwg={d}\n", .{ sc, t1[0], t2[0] });
+            return error.VerificationFailed;
+        }
+    }
+    try out.print("[PASS] qwen4_softcap_argmax_multiwg_parity (V=65537, softcap=0 & 30, tiebreak exact)\n", .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -2237,6 +2638,7 @@ pub fn runTestQwen4(
     try testGdnCase(allocator, device, q, sig, &k, &arena, .silu, "silu", out);
     try testQsaSuite(allocator, device, q, sig, &k, &arena, out);
     try testMoeAndEmbedSuite(allocator, device, q, sig, &k, &arena, out);
+    try testSoftcapArgmaxMultiWgSuite(allocator, device, q, sig, &k, &arena, out);
     try testFourLayerE2E(allocator, device, q, sig, &k, &arena, out);
     try out.flush();
 }
