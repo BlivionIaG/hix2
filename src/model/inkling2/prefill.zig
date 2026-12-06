@@ -1476,7 +1476,7 @@ fn runPrefillChunkMulti(
                     .m_tokens = cur_m_u32,
                     .hidden_size = H,
                 };
-                try m.device.submitKernelEx(queues[r], scom_k, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scom), if (wait_this_visit) &sigs[r] else null, if (wait_this_visit) q_sync else q_par);
+                try m.device.submitKernelEx(queues[r], scom_k, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scom), if (wait_this_visit) &sigs[r] else null, if (wait_this_visit) q_sync else q_pipe);
             }
         } else {
             const m = models[0];
@@ -1508,7 +1508,7 @@ fn runPrefillChunkMulti(
                 .top_k = top_k,
                 .pad = 0,
             };
-            try m.device.submitKernelEx(queues[0], k.moe_state_commit, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mcom), if (wait_this_visit) &sigs[0] else null, if (wait_this_visit) q_sync else q_par);
+            try m.device.submitKernelEx(queues[0], k.moe_state_commit, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mcom), if (wait_this_visit) &sigs[0] else null, if (wait_this_visit) q_sync else q_pipe);
         }
     }
 
