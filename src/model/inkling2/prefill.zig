@@ -3179,10 +3179,24 @@ pub fn runRaggedStep48VisitTp(
             try m.device.submitKernelEx(queues[r], k.final_norm_tap, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fn_args), null, if (ti == 0) q_pipe else q_par);
         }
 
-        const lm_seg = [_]abi.Hix2DenseGemmSeg{
-            .{ .x_va = rs.hq_va, .w_va = m.lm_head_w_va, .out_va = rs.logits_va, .g_begin = 0, .g_end = 0, .n_rows = v_loc, .ldx = H, .ldo = v_loc, .out_f32 = 1 },
-        };
-        try submitDenseGemm(m.device, queues[r], k, lm_m_u32, H, &lm_seg, true);
+        if (lm_m_u32 <= 16) {
+            const lm = abi.Hix2DenseGemvArgs{
+                .x_va = rs.hq_va,
+                .w_va = m.lm_head_w_va,
+                .out_f16_va = 0,
+                .out_f32_va = rs.logits_va,
+                .m_tokens = lm_m_u32,
+                .n_rows = v_loc,
+                .k_cols = H,
+                .use_slc = if (lm_m_u32 == 1) 1 else 0,
+            };
+            try m.device.submitKernelEx(queues[r], k.dense_gemv, .{ (v_loc + 1) / 2, lm_m_u32, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&lm), null, q_pipe);
+        } else {
+            const lm_seg = [_]abi.Hix2DenseGemmSeg{
+                .{ .x_va = rs.hq_va, .w_va = m.lm_head_w_va, .out_va = rs.logits_va, .g_begin = 0, .g_end = 0, .n_rows = v_loc, .ldx = H, .ldo = v_loc, .out_f32 = 1 },
+            };
+            try submitDenseGemm(m.device, queues[r], k, lm_m_u32, H, &lm_seg, true);
+        }
 
         if (w == 1) {
             for (0..lm_m) |ti| {

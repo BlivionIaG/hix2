@@ -1514,7 +1514,7 @@ pub const ContinuousBatchEngine = struct {
     }
 
     fn useVramSnaps(self: *const ContinuousBatchEngine) bool {
-        return self.p3_k.batch_copy_u32 != null and (self.m.is_real_weights or self.tp != null);
+        return self.p3_k.batch_copy_u32 != null;
     }
 
     fn allocSnapSlot(self: *ContinuousBatchEngine) ?u32 {

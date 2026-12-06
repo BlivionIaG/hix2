@@ -682,7 +682,8 @@ pub fn runBench16k1kSuite(
         const tw_1 = nowNs();
         const saved_d = eng.total_prefill_tokens_saved - saved_0;
         if (warm_out.items.len != gen_1k or saved_d < prefix_len or !std.mem.eql(u32, warm_out.items[0..8], warm_ref8[0])) {
-            try out.print("[FAIL] bench16k1k Inkling2 warm radix parity: len={d} saved={d}\n", .{ warm_out.items.len, saved_d });
+            const got_slice = if (warm_out.items.len >= 8) warm_out.items[0..8] else warm_out.items;
+            try out.print("[FAIL] bench16k1k Inkling2 warm radix parity: len={d} saved={d} ref={any} got={any}\n", .{ warm_out.items.len, saved_d, warm_ref8[0], got_slice });
             return error.VerificationFailed;
         }
         const warm_ttft_ms = @as(f64, @floatFromInt(tw_first - tw_0)) / 1.0e6;
