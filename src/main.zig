@@ -114,6 +114,50 @@ fn isCompiledArch(arch: []const u8) bool {
     return false;
 }
 
+fn makeCommonServeOpts(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    hsaco_dir: []const u8,
+    topo: hal.TopologyInfo,
+    mem_kind: hal.MemKind,
+    pack_file_path: ?[]const u8,
+    tokenizer_path: ?[]const u8,
+    served_model_name: []const u8,
+    active_model_cfg: model_config.ModelConfig,
+    default_eos_id: ?u32,
+    gpu_list: []const u32,
+    cli: cli_args.CliConfig,
+) cli_serve.CommonServeOpts {
+    return .{
+        .allocator = allocator,
+        .io = io,
+        .device = device,
+        .q = q,
+        .hsaco_dir = hsaco_dir,
+        .topo = topo,
+        .mem_kind = mem_kind,
+        .backend_kind = cli.backend_kind,
+        .pack_file_path = pack_file_path,
+        .tokenizer_path = tokenizer_path,
+        .served_model_name = served_model_name,
+        .active_model_cfg = active_model_cfg,
+        .default_eos_id = default_eos_id,
+        .tp_world = cli.tp_world,
+        .gpu_ids = gpu_list,
+        .gpu_mem_util = cli.gpu_mem_util,
+        .max_seq_len_opt = cli.max_seq_len_opt,
+        .max_active_seqs = cli.max_active_seqs,
+        .ram_budget_mb = cli.ram_budget_mb,
+        .spill_dir = cli.spill_dir,
+        .serve_host = cli.serve_host,
+        .serve_port = cli.serve_port,
+        .run_test_server = cli.run_test_server,
+        .run_serve = cli.isServe(),
+    };
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
@@ -131,20 +175,29 @@ pub fn main(init: std.process.Init) !void {
     _ = arg_it.next(); // argv[0]
     try cli_args.applyArgs(&cli, &arg_it, out);
     if (cli.show_help) {
-        try cli_args.printUsage(out);
+        try cli_args.printUsage(cli.command, out);
         return;
     }
 
-    const run_smoke = cli.shouldRunSmoke();
-    const has_gpu_action = run_smoke or cli.hasNonSmokeGpuAction();
+    const run_smoke = cli.run_smoke;
+    const has_gpu_action = cli.hasGpuAction();
 
-    if (cli.test_hf_repo) |hf_repo| {
+    if (cli.run_test_hf) {
+        const hf_repo = cli.test_hf_repo orelse cli.model_spec orelse {
+            try out.print("Error: 'hix2 test hf' requires <org/repo> or --model <org/repo>\n", .{});
+            return error.InvalidArgs;
+        };
         try model_resolver.runHfSelfTest(allocator, io, em, hf_repo, cli.revision_opt, cli.hf_token_opt, cli.cache_dir_opt, out);
         if (!has_gpu_action and !cli.run_test_loader and cli.pack_model_dir == null) return;
     }
 
     if (cli.pack_model_dir) |pmd| {
-        const pout = cli.pack_out_path orelse "/tmp/inkling2-mini-hi2v41.hix2pack";
+        const owned_pack_out: ?[]u8 = if (cli.pack_out_path == null)
+            try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{std.mem.trimEnd(u8, pmd, "/")})
+        else
+            null;
+        defer if (owned_pack_out) |p| allocator.free(p);
+        const pout = cli.pack_out_path orelse owned_pack_out.?;
         const hdr = try model_pack.packCheckpointAtomic(allocator, pmd, pout, out);
         try out.print("[PASS] pack_model ({s} -> {s}): entries={d} payload_bytes={d} flags=0x{x} layout=single-copy\n", .{
             pmd, pout, hdr.num_entries, hdr.payload_bytes, hdr.meta.flags,
@@ -154,12 +207,11 @@ pub fn main(init: std.process.Init) !void {
             try out.print("[prune] removed {d} safetensors file(s), freed {d} MiB\n", .{ st.files_removed, st.bytes_freed / (1024 * 1024) });
         }
         try out.flush();
-        if (!has_gpu_action and !cli.run_test_loader) return;
-        if (cli.pack_file_path == null) cli.pack_file_path = pout;
+        return;
     }
 
     if (cli.run_test_loader) {
-        try pack_inkling2_test.runLoaderSelfTest(allocator, cli.model_dir_path, out);
+        try pack_inkling2_test.runLoaderSelfTest(allocator, cli.model_spec, out);
         if (cli.tokenizer_path) |tp| {
             try tokenizer.runTokenizerSelfTest(allocator, tp, out);
         }
@@ -171,7 +223,7 @@ pub fn main(init: std.process.Init) !void {
     defer if (resolved_model_opt) |*rm| rm.deinit();
     var served_model_name: []const u8 = cli.served_model_name_opt orelse "inkling-2-mini";
     var active_model_cfg: model_config.ModelConfig = .{};
-    var pack_file_path = cli.pack_file_path;
+    var pack_file_path: ?[]const u8 = null;
     var tokenizer_path = cli.tokenizer_path;
 
     if (cli.shouldResolveModel()) {
@@ -181,8 +233,8 @@ pub fn main(init: std.process.Init) !void {
             em,
             .{
                 .model_spec = cli.model_spec,
-                .pack_file_override = pack_file_path,
-                .model_dir_override = cli.model_dir_path,
+                .pack_file_override = null,
+                .model_dir_override = null,
                 .tokenizer_override = tokenizer_path,
                 .served_model_name_override = cli.served_model_name_opt,
                 .revision = cli.revision_opt,
@@ -203,9 +255,9 @@ pub fn main(init: std.process.Init) !void {
         if (ms > active_model_cfg.max_position_embeddings) return error.InvalidArgs;
     }
     const default_eos_id: ?u32 = active_model_cfg.eos_token_id;
-    const is_qwen4_serve = (cli.run_test_server or cli.run_serve) and active_model_cfg.arch == .qwen4_moe;
-    const is_lfm3_serve = cli.run_serve and active_model_cfg.arch == .lfm3_omni;
-    const need_inkling2_serve = (cli.run_test_server or cli.run_serve) and !is_qwen4_serve and !is_lfm3_serve;
+    const is_qwen4_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .qwen4_moe;
+    const is_lfm3_serve = cli.isServe() and active_model_cfg.arch == .lfm3_omni;
+    const need_inkling2_serve = (cli.run_test_server or cli.isServe()) and !is_qwen4_serve and !is_lfm3_serve;
 
     if (!has_gpu_action and cli.run_test_vektor1) {
         const zero_rocm = try cli_suites.checkNoRocmLoaded(io, allocator);
@@ -294,7 +346,7 @@ pub fn main(init: std.process.Init) !void {
     var fwht_scale_k_opt: ?hal.KernelDesc = null;
     var gemv_k_opt: ?hal.KernelDesc = null;
 
-    const need_inkling2_p3 = cli.run_test_prefill or cli.test_spec != null or cli.run_concurrency or
+    const need_inkling2_p3 = cli.run_test_prefill or cli.test_spec or cli.run_concurrency or
         cli.run_bench_decode_l3 or cli.run_bench_sched or cli.run_test_graphs or
         cli.run_bench_16k1k or cli.run_test_kv_offload or need_inkling2_serve or cli.run_test_real_inkling2;
     const need_p1b_or_later = cli.run_test_layer0 or cli.run_test_decode or cli.run_contract or need_inkling2_p3;
@@ -490,13 +542,9 @@ pub fn main(init: std.process.Init) !void {
                 );
             }
 
-            if (cli.test_spec) |kind| {
-                switch (kind) {
-                    .dspark => {
-                        const dk = try cli_suites.loadDsparkKernels(io, allocator, device, hsaco_dir);
-                        try dspark_test.runDsparkSuite(allocator, io, device, q, &sig, dk, p3_k, mem_kind, cli.draft_vocab_path, out);
-                    },
-                }
+            if (cli.test_spec) {
+                const dk = try cli_suites.loadDsparkKernels(io, allocator, device, hsaco_dir);
+                try dspark_test.runDsparkSuite(allocator, io, device, q, &sig, dk, p3_k, mem_kind, null, out);
             }
 
             const need_batched = cli.run_concurrency or cli.run_bench_decode_l3 or cli.run_bench_sched or
@@ -537,60 +585,15 @@ pub fn main(init: std.process.Init) !void {
                     }
                     if (cli.run_test_real_inkling2) {
                         const pfp = pack_file_path orelse {
-                            try out.print("Error: --test-real-inkling2 requires --pack-file <path>\n", .{});
+                            try out.print("Error: 'hix2 test real-inkling2' requires --model <dir|repo|pack>\n", .{});
                             return error.InvalidArgs;
                         };
-                        try cli_suites.runRealInkling2Suite(allocator, io, device, q, &sig, mem_kind, pfp, cli.ref_path, cli.draft_vocab_path, tokenizer_path, p3_k, bk_s, vk_s, dk_s, out);
+                        try cli_suites.runRealInkling2Suite(allocator, io, device, q, &sig, mem_kind, pfp, cli.ref_path, null, tokenizer_path, p3_k, bk_s, vk_s, dk_s, out);
                     }
                     if (need_inkling2_serve) {
                         try cli_serve.runInkling2ServeOrLoopback(.{
-                            .common = .{
-                                .allocator = allocator,
-                                .io = io,
-                                .device = device,
-                                .q = q,
-                                .hsaco_dir = hsaco_dir,
-                                .topo = topo,
-                                .mem_kind = mem_kind,
-                                .pack_file_path = pack_file_path,
-                                .tokenizer_path = tokenizer_path,
-                                .served_model_name = served_model_name,
-                                .active_model_cfg = active_model_cfg,
-                                .default_eos_id = default_eos_id,
-                                .tp_world = cli.tp_world,
-                                .gpu_ids = gpu_list,
-                                .gpu_mem_util = cli.gpu_mem_util,
-                                .max_seq_len_opt = cli.max_seq_len_opt,
-                                .prefill_chunk_opt = cli.prefill_chunk_opt,
-                                .max_active_seqs = cli.max_active_seqs,
-                                .kv_blocks_opt = cli.kv_blocks_opt,
-                                .kv_offload_ram_mb = cli.kv_offload_ram_mb,
-                                .kv_offload_disk_path = cli.kv_offload_disk_path,
-                                .moe_offload_vram_mb = cli.moe_offload_vram_mb,
-                                .moe_offload_ram_mb = cli.moe_offload_ram_mb,
-                                .moe_offload_disk_path = cli.moe_offload_disk_path,
-                                .moe_lookahead = cli.moe_lookahead,
-                                .enable_graphs = cli.enable_graphs,
-                                .enable_megakernel = cli.enable_megakernel,
-                                .max_conns = cli.max_conns,
-                                .max_header_kb = cli.max_header_kb,
-                                .max_body_mb = cli.max_body_mb,
-                                .serve_host = cli.serve_host,
-                                .serve_port = cli.serve_port,
-                                .run_test_server = cli.run_test_server,
-                                .run_serve = cli.run_serve,
-                            },
-                            .draft_vocab_path = cli.draft_vocab_path,
+                            .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
                             .kv_cache_mode = cli.kv_cache_mode_opt orelse .int8_per32,
-                            .dense_mode = cli.dense_mode,
-                            .moe_prefill_act = cli.moe_prefill_act,
-                            .speculator_mode = cli.speculator_mode,
-                            .spec_steps = cli.spec_steps,
-                            .vcn_mode = cli.vcn_mode,
-                            .max_snapshots = cli.max_snapshots,
-                            .vision_max_cells_opt = cli.vision_max_cells_opt,
-                            .vision_max_images_opt = cli.vision_max_images_opt,
-                            .backend_kind = cli.backend_kind,
                             .p3_k = p3_k,
                             .bk_s = bk_s,
                             .vk_s = vk_s,
@@ -604,15 +607,15 @@ pub fn main(init: std.process.Init) !void {
 
     if (cli.run_test_real_qwen4) {
         const pfp = pack_file_path orelse {
-            try out.print("Error: --test-real-qwen4 requires --model <dir> or --pack-file <path>\n", .{});
+            try out.print("Error: 'hix2 test real-qwen4' requires --model <dir|repo|pack>\n", .{});
             return error.InvalidArgs;
         };
         if (active_model_cfg.arch != .qwen4_moe) {
-            try out.print("Error: --test-real-qwen4 requires a qwen4_moe pack/checkpoint\n", .{});
+            try out.print("Error: 'hix2 test real-qwen4' requires a qwen4_moe pack/checkpoint\n", .{});
             return error.InvalidArgs;
         }
         if (cli.tp_world != 1 and cli.tp_world != 2 and cli.tp_world != 4) {
-            try out.print("Error: qwen4_moe supports --tp 1, 2, or 4 (got {d})\n", .{cli.tp_world});
+            try out.print("Error: qwen4_moe supports TP=1, 2, or 4 via --gpus (got {d})\n", .{cli.tp_world});
             return error.InvalidArgs;
         }
         const q4_max_seq: u32 = @intCast(cli.max_seq_len_opt orelse @min(@as(usize, 8192), active_model_cfg.max_position_embeddings));
@@ -620,93 +623,21 @@ pub fn main(init: std.process.Init) !void {
         const q4_kv_mode = cli.kv_cache_mode_opt orelse .fp16;
         const q4_est_t = try qwen4_runner.estimateServingVramFromPackTp(allocator, pfp, q4_max_seq, q4_chunk, 0, q4_kv_mode, cli.tp_world);
         _ = cli_serve.computeMinAvailVram(io, allocator, topo, @intCast(cli.tp_world), cli.gpu_mem_util, q4_est_t.weights_bytes + q4_est_t.scratch_bytes + q4_est_t.per_slot_bytes);
-        try qwen4_e2e_test.runRealQwen4SuiteTp(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, cli.ple_storage, q4_kv_mode, cli.tp_world, topo, gpu_list, out);
+        try qwen4_e2e_test.runRealQwen4SuiteTp(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, .auto, q4_kv_mode, cli.tp_world, topo, gpu_list, out);
     }
 
     if (is_lfm3_serve) {
         try cli_serve.runLfm3Serve(.{
-            .common = .{
-                .allocator = allocator,
-                .io = io,
-                .device = device,
-                .q = q,
-                .hsaco_dir = hsaco_dir,
-                .topo = topo,
-                .mem_kind = mem_kind,
-                .pack_file_path = pack_file_path,
-                .tokenizer_path = tokenizer_path,
-                .served_model_name = served_model_name,
-                .active_model_cfg = active_model_cfg,
-                .default_eos_id = default_eos_id,
-                .tp_world = cli.tp_world,
-                .gpu_ids = gpu_list,
-                .gpu_mem_util = cli.gpu_mem_util,
-                .max_seq_len_opt = cli.max_seq_len_opt,
-                .prefill_chunk_opt = cli.prefill_chunk_opt,
-                .max_active_seqs = cli.max_active_seqs,
-                .kv_blocks_opt = cli.kv_blocks_opt,
-                .kv_offload_ram_mb = cli.kv_offload_ram_mb,
-                .kv_offload_disk_path = cli.kv_offload_disk_path,
-                .moe_offload_vram_mb = cli.moe_offload_vram_mb,
-                .moe_offload_ram_mb = cli.moe_offload_ram_mb,
-                .moe_offload_disk_path = cli.moe_offload_disk_path,
-                .moe_lookahead = cli.moe_lookahead,
-                .enable_graphs = cli.enable_graphs,
-                .enable_megakernel = cli.enable_megakernel,
-                .max_conns = cli.max_conns,
-                .max_header_kb = cli.max_header_kb,
-                .max_body_mb = cli.max_body_mb,
-                .serve_host = cli.serve_host,
-                .serve_port = cli.serve_port,
-                .run_test_server = cli.run_test_server,
-                .run_serve = cli.run_serve,
-            },
+            .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
             .sig = &sig,
         }, out);
     }
 
     if (is_qwen4_serve) {
         try cli_serve.runQwen4ServeOrLoopback(.{
-            .common = .{
-                .allocator = allocator,
-                .io = io,
-                .device = device,
-                .q = q,
-                .hsaco_dir = hsaco_dir,
-                .topo = topo,
-                .mem_kind = mem_kind,
-                .pack_file_path = pack_file_path,
-                .tokenizer_path = tokenizer_path,
-                .served_model_name = served_model_name,
-                .active_model_cfg = active_model_cfg,
-                .default_eos_id = default_eos_id,
-                .tp_world = cli.tp_world,
-                .gpu_ids = gpu_list,
-                .gpu_mem_util = cli.gpu_mem_util,
-                .max_seq_len_opt = cli.max_seq_len_opt,
-                .prefill_chunk_opt = cli.prefill_chunk_opt,
-                .max_active_seqs = cli.max_active_seqs,
-                .kv_blocks_opt = cli.kv_blocks_opt,
-                .kv_offload_ram_mb = cli.kv_offload_ram_mb,
-                .kv_offload_disk_path = cli.kv_offload_disk_path,
-                .moe_offload_vram_mb = cli.moe_offload_vram_mb,
-                .moe_offload_ram_mb = cli.moe_offload_ram_mb,
-                .moe_offload_disk_path = cli.moe_offload_disk_path,
-                .moe_lookahead = cli.moe_lookahead,
-                .enable_graphs = cli.enable_graphs,
-                .enable_megakernel = cli.enable_megakernel,
-                .max_conns = cli.max_conns,
-                .max_header_kb = cli.max_header_kb,
-                .max_body_mb = cli.max_body_mb,
-                .serve_host = cli.serve_host,
-                .serve_port = cli.serve_port,
-                .run_test_server = cli.run_test_server,
-                .run_serve = cli.run_serve,
-            },
+            .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
             .sig = &sig,
-            .ple_storage = cli.ple_storage,
             .kv_cache_mode = cli.kv_cache_mode_opt orelse .fp16,
-            .qsa_ws_vram_slots = cli.qsa_ws_vram_slots,
         }, out);
     }
 
@@ -759,12 +690,12 @@ pub fn main(init: std.process.Init) !void {
         if (pack_file_path != null and cli.lfm3_audio_dir != null) {
             try lfm3_audio_test.runAudioGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, cli.lfm3_audio_dir.?, out);
         }
-        if (pack_file_path != null and cli.lfm3_golden_dir != null) {
-            try lfm3_golden.runGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, cli.lfm3_golden_dir.?, out);
+        if (pack_file_path != null and cli.golden_dir != null) {
+            try lfm3_golden.runGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, cli.golden_dir.?, out);
         }
     }
     if (cli.run_bench_lfm3) {
-        try lfm3_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, @intCast(cli.prefill_len), cli.iters, out);
+        try lfm3_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, @intCast(cli.prefill_len), cli.iters, cli.bench_profile, out);
     }
     if (cli.run_test_vektor1) {
         try vektor1_test.runSelfTests(allocator, cli.cpu_isa_opt, cli.cpu_threads, out);
@@ -782,8 +713,8 @@ pub fn main(init: std.process.Init) !void {
             hsaco_dir,
             topo,
             mem_kind,
-            cli.qwen4_vision_golden_dir,
-            cli.qwen4_vision_model_dir,
+            cli.golden_dir,
+            cli.model_spec,
             out,
         );
     }

@@ -302,30 +302,8 @@ fn sliceHeadConvF32Alloc(
     return out;
 }
 
-var warned_mega_ctas_clamp = std.atomic.Value(bool).init(false);
-
-pub fn resolveMegaCtasFrom(simd_count: u32, env_override: ?[]const u8) u32 {
-    return hal.resolveMegaCtasFrom(simd_count, abi.HIX2_MEGA_CTAS, abi.HIX2_MEGA_MAX_CTAS, env_override);
-}
-
 pub fn resolveMegaCtas(simd_count: u32) u32 {
-    const env_z = std.c.getenv("HIX2_MEGA_CTAS");
-    const raw: ?[]const u8 = if (env_z) |ep| std.mem.sliceTo(ep, 0) else null;
-    const resolved = resolveMegaCtasFrom(simd_count, raw);
-    if (raw) |r| {
-        const trimmed = std.mem.trim(u8, r, " \t\r\n");
-        if (trimmed.len > 0) {
-            if (std.fmt.parseInt(u32, trimmed, 10)) |v| {
-                if (v > 0 and v != resolved and !warned_mega_ctas_clamp.swap(true, .acq_rel)) {
-                    const cu_count: u32 = if (simd_count > 0) @max(@as(u32, 1), simd_count / 2) else abi.HIX2_MEGA_CTAS;
-                    std.debug.print("[hix2-mega] HIX2_MEGA_CTAS={d} clamped to {d} (gpu CUs={d}, max={d})\n", .{
-                        v, resolved, cu_count, abi.HIX2_MEGA_MAX_CTAS,
-                    });
-                }
-            } else |_| {}
-        }
-    }
-    return resolved;
+    return hal.resolveMegaCtas(simd_count, abi.HIX2_MEGA_CTAS, abi.HIX2_MEGA_MAX_CTAS);
 }
 
 pub const MegaModel = struct {
@@ -2213,25 +2191,16 @@ pub fn shutdownAndWaitMegakernel(
     device.waitSignal(q, sig, 5_000_000_000) catch {};
 }
 
-test "resolveMegaCtasFrom auto-detects CU count and clamps optional override" {
-    try std.testing.expectEqual(@as(u32, 1), resolveMegaCtasFrom(2, null));
-    try std.testing.expectEqual(@as(u32, 2), resolveMegaCtasFrom(4, null));
-    try std.testing.expectEqual(@as(u32, 6), resolveMegaCtasFrom(12, null));
-    try std.testing.expectEqual(@as(u32, 60), resolveMegaCtasFrom(120, null));
-    try std.testing.expectEqual(@as(u32, 72), resolveMegaCtasFrom(144, null));
-    try std.testing.expectEqual(@as(u32, 80), resolveMegaCtasFrom(160, null));
-    try std.testing.expectEqual(@as(u32, 84), resolveMegaCtasFrom(168, null));
-    try std.testing.expectEqual(@as(u32, 96), resolveMegaCtasFrom(192, null));
-    try std.testing.expectEqual(abi.HIX2_MEGA_CTAS, resolveMegaCtasFrom(0, null));
-    try std.testing.expectEqual(@as(u32, 60), resolveMegaCtasFrom(192, "60"));
-    try std.testing.expectEqual(@as(u32, 72), resolveMegaCtasFrom(192, " 72 "));
-    try std.testing.expectEqual(@as(u32, 96), resolveMegaCtasFrom(192, "128"));
-    try std.testing.expectEqual(@as(u32, 4), resolveMegaCtasFrom(192, "4"));
-    try std.testing.expectEqual(@as(u32, 2), resolveMegaCtasFrom(4, "8"));
-    try std.testing.expectEqual(@as(u32, 1), resolveMegaCtasFrom(2, "8"));
-    try std.testing.expectEqual(@as(u32, 96), resolveMegaCtasFrom(192, ""));
-    try std.testing.expectEqual(@as(u32, 96), resolveMegaCtasFrom(192, "0"));
-    try std.testing.expectEqual(@as(u32, 96), resolveMegaCtasFrom(192, "abc"));
+test "resolveMegaCtas auto-detects CU count and clamps" {
+    try std.testing.expectEqual(@as(u32, 1), resolveMegaCtas(2));
+    try std.testing.expectEqual(@as(u32, 2), resolveMegaCtas(4));
+    try std.testing.expectEqual(@as(u32, 6), resolveMegaCtas(12));
+    try std.testing.expectEqual(@as(u32, 60), resolveMegaCtas(120));
+    try std.testing.expectEqual(@as(u32, 72), resolveMegaCtas(144));
+    try std.testing.expectEqual(@as(u32, 80), resolveMegaCtas(160));
+    try std.testing.expectEqual(@as(u32, 84), resolveMegaCtas(168));
+    try std.testing.expectEqual(@as(u32, 96), resolveMegaCtas(192));
+    try std.testing.expectEqual(abi.HIX2_MEGA_CTAS, resolveMegaCtas(0));
 }
 
 test "computeSplitKv dynamically caps num_splits <= 65 from 1K through 1M" {

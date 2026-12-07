@@ -6,7 +6,7 @@
 
 ## Quick Hardware & Runtime Rules
 
-- **GPU selection:** Select V620s explicitly via `--backend kfd --gpu <N>` (or `--tp <2|4> --gpus <csv>`). Verify idle GPUs before launching and avoid host GPUs reserved for other workloads (on `par1-cs25`, never use HIP 0 or HIP 5 W7800s; see [AGENTS.md](AGENTS.md)).
+- **GPU selection:** Select V620s explicitly via `--backend kfd --gpus <N>` (or `--gpus <csv>` for TP). Verify idle GPUs before launching and avoid host GPUs reserved for other workloads (on `par1-cs25`, never use HIP 0 or HIP 5 W7800s; see [AGENTS.md](AGENTS.md)).
 - **Zero-ROCm runtime:** `ldd ./zig-out/bin/hix2-smoke` must link only `libc.so.6` / `linux-vdso.so.1` / `ld-linux-x86-64.so.2`, static `musl` `./zig-out/bin/hix2` must report `statically linked`, and runtime `/proc/self/maps` must report `zero_rocm_maps=true`.
 - **Zero KFD evictions:** Every benchmark and parity cell requires `kfd_evicted_ms_delta=0 ms`. Any non-zero eviction invalidates the measurement.
 - **Wave32 & zero scratch:** All offline `.hsaco` kernels must pass `kernels/check_isa.py` with `wave=32` and `scratch=0B` (`hix2_decode_megakernel` budget: `vgpr <= 128`, `>= 2` waves/SIMD).
@@ -39,7 +39,7 @@ All host unit tests (`54/54`) and offline ISA audits (`92` kernels: `wave=32`, `
 
 ### 2. Token-Exact Deterministic Gate (when numerics are expected unchanged)
 
-1. `./zig-out/bin/hix2 --backend kfd --gpu <N> --test-decode --contract` must pass with **0 differing bytes** on:
+1. `./zig-out/bin/hix2 test decode contract --backend kfd --gpus <N>` must pass with **0 differing bytes** on:
    - `paged_split_kv batch_invariance` (`M=1` vs `M=2` at `pos=1200`)
    - `contract_det_repeat` (two independent persistent megakernel runs × 4 greedy steps at `ctx = 131,072` across `fp16`, `w8a16_fp16kv`, `int8_per32`, `w8a16_i8kv`)
    - `KfdAql` vs `HipThin` cross-backend parity (`0 differing bytes`)
@@ -49,7 +49,7 @@ All host unit tests (`54/54`) and offline ISA audits (`92` kernels: `wave=32`, `
 
 1. **Noise-relative (`topk_kl`):** Measure log-prob KL divergence of `head` vs `base` and keep it within the `base`-vs-`base` bootstrap noise floor.
 2. **Fixed bounds & Long-Context Needle:**
-   - **Kernel / 48-visit parity (`--test-decode --contract`):** `long_ctx_128k_needle` (`pos=131,072`, `needle_cos >= 0.99`, `rel_l2 <= 5.0e-3` `fp16` / `1.5e-2` `int8_per32`); `contract_48v_parity` (`ctx=131,072`, exact greedy match + `cos_sim >= 0.9985`); `megakernel_48v` (`ctx=2048`, exact greedy match + `cos_sim >= 0.998`).
+   - **Kernel / 48-visit parity (`test decode contract`):** `long_ctx_128k_needle` (`pos=131,072`, `needle_cos >= 0.99`, `rel_l2 <= 5.0e-3` `fp16` / `1.5e-2` `int8_per32`); `contract_48v_parity` (`ctx=131,072`, exact greedy match + `cos_sim >= 0.9985`); `megakernel_48v` (`ctx=2048`, exact greedy match + `cos_sim >= 0.998`).
    - **Full-model serving gate (Inkling-2-Mini real weights):** perplexity rise `<= 2%`, teacher-forced NLL `mean |dlogp| <= 0.1027`, Needle-In-A-Haystack `FOUND` at `32K, 64K, 128K` and `162K` (TP=1) / `1M` (TP=2,4).
 
 ### 4. Speed Receipt Matrix & ABBA Rule
@@ -62,7 +62,7 @@ Every performance PR reports the full matrix (`1K / 16K / 32K / 128K`, greedy `t
 
 ### 5. Concurrency & Server E2E Gate
 
-- Continuous-batched concurrency (`--bench-sched` at `TP=1, 2, 4`, `c=4, 8`) must show `0` KV leaks and exact parity vs solo prefill/decode; `--test-server` (`TP=1` & `TP=2`) must pass `10/10` E2E loopback checks (`health+models+large_rx+img_sse+video_sse+anthropic_sse+400+413+422+cancel_metrics`, `vision_calls=2`, `vcn_decodes=2`, `cancelled=1`, `kv_leaks=0`).
+- Continuous-batched concurrency (`bench sched` at `TP=1, 2, 4`, `c=4, 8`) must show `0` KV leaks and exact parity vs solo prefill/decode; `test server` (`TP=1` & `TP=2`) must pass `10/10` E2E loopback checks (`health+models+large_rx+img_sse+video_sse+anthropic_sse+400+413+422+cancel_metrics`, `vision_calls=2`, `vcn_decodes=2`, `cancelled=1`, `kv_leaks=0`).
 - For concurrent decode + chunked prefill overlap (`c=4, 8` and injected `4096`/`16384` prefills), active decoders must make forward progress with aggregate `tok/s > c=1`.
 
 ---

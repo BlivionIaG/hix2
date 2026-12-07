@@ -82,10 +82,6 @@ const Waiting = struct {
     eos_token_id: ?u32,
 };
 
-var prof_depth: u64 = 0;
-var prof_codec: u64 = 0;
-var prof_frames: u64 = 0;
-
 const SpeechMode = enum { text, audio, inter };
 
 /// Per-request speech state machine (modeling_lfm3_omni `_generate`): 6 text slots, 12 audio frames, repeating until
@@ -297,7 +293,6 @@ pub const Lfm3Engine = struct {
 
     /// Encode image `run.img` into the slot's embedding buffer (once).
     fn encodeRun(self: *Lfm3Engine, sl: *Slot, run: *Run) !void {
-        const t0 = runner.nowNs();
         const img = &sl.images[run.img];
         if (run.audio and img.is_seg) {
             // soundtrack of a video: one encode of the whole clip, then every segment run takes its slice
@@ -309,14 +304,12 @@ pub const Lfm3Engine = struct {
                 try self.copyBytes(sl.img_emb.va + @as(u64, r.emb_off) * audio_mod.out_dim * 2, out_va + @as(u64, ri.audio_start) * audio_mod.out_dim * 2, @as(usize, r.len) * audio_mod.out_dim * 2);
                 r.encoded = true;
             }
-            if (runner.prof_enabled) std.debug.print("[lfm3-prof] audio_seg encode submit {d:.2} ms\n", .{@as(f64, @floatFromInt(runner.nowNs() - t0)) / 1e6});
             return;
         }
         if (run.audio) {
             const out_va = try self.audio.?.encodeAsync(self.allocator, img.audio_f32.?);
             try self.copyBytes(sl.img_emb.va + @as(u64, run.emb_off) * audio_mod.out_dim * 2, out_va, @as(usize, run.len) * audio_mod.out_dim * 2);
             run.encoded = true;
-            if (runner.prof_enabled) std.debug.print("[lfm3-prof] audio encode submit {d:.2} ms ({d} tok)\n", .{ @as(f64, @floatFromInt(runner.nowNs() - t0)) / 1e6, run.len });
             return;
         }
         const grid = try prep.smartResize(img.height, img.width);
@@ -339,7 +332,6 @@ pub const Lfm3Engine = struct {
         } else try vis.encodeImageAsync(.{ .rgb = img.rgb }, img.width, img.height, grid);
         try self.copyBytes(sl.img_emb.va + @as(u64, run.emb_off) * vision_mod.out_dim * 2, out_va, @as(usize, run.len) * vision_mod.out_dim * 2);
         run.encoded = true;
-        if (runner.prof_enabled) std.debug.print("[lfm3-prof] vision encode {d:.2} ms ({d} tok, vcn={})\n", .{ @as(f64, @floatFromInt(runner.nowNs() - t0)) / 1e6, run.len, img.jpeg_bytes != null });
     }
 
     /// Overwrite the rows of `h_base_va` (positions `start_pos..start_pos+m`) that are image placeholders with embeddings.
@@ -648,7 +640,6 @@ pub const Lfm3Engine = struct {
 
     /// One decode token for every slot in `batch`, optionally fused with one prefill slot chunk `pf_opt`.
     fn runDecodeAndOptionalPrefill(self: *Lfm3Engine, batch: []const *Slot, pf_opt: ?*Slot, need_sync_after: bool) !void {
-        const t0 = runner.nowNs();
         const n = batch.len;
         var refs: [max_batch_slots + 1]runner.SeqRef = undefined;
         var sps: [max_batch_slots + 1]api.SamplingParams = undefined;
@@ -722,7 +713,6 @@ pub const Lfm3Engine = struct {
         if (need_sync_after and !synced) {
             try self.rn.sync();
         }
-        self.rn.recordDecodeProf(t0);
 
         if (pf_opt) |pf| {
             const pf_last_va = self.h.va + @as(u64, n + pf_chunk - 1) * C.hidden * 2;
@@ -818,7 +808,6 @@ pub const Lfm3Engine = struct {
         const inter = sp.mode == .inter;
         const will_len = sl.generated_count + 1 >= sl.sampling.max_tokens or sl.history.items.len + 1 >= self.cfg.max_seq_len;
         if (sp.mode == .audio or (inter and sp.speaking)) {
-            const t_a = runner.nowNs();
             try self.rn.finalNormAsync(row_va, self.speech_h.va, 1);
             var perm: [depth_mod.num_codebooks]u8 = undefined;
             for (&perm, 0..) |*p, i| p.* = @intCast(i);
@@ -834,19 +823,8 @@ pub const Lfm3Engine = struct {
                 sp.hist.push(&codes);
                 try sp.frames.append(self.allocator, codes);
             }
-            const t_b = runner.nowNs();
             const pcm = try spc.pcmAfter(self.allocator, sp.frames.items, &sp.emitted, is_eos or will_len);
             errdefer self.allocator.free(pcm);
-            if (runner.prof_enabled) {
-                prof_depth += t_b - t_a;
-                prof_codec += runner.nowNs() - t_b;
-                prof_frames += 1;
-                if (prof_frames % 32 == 0) std.debug.print("[lfm3-prof] speech frame: depth {d:.1} ms, codec {d:.1} ms (avg of 32)\n", .{ @as(f64, @floatFromInt(prof_depth)) / 32e6, @as(f64, @floatFromInt(prof_codec)) / 32e6 });
-                if (prof_frames % 32 == 0) {
-                    prof_depth = 0;
-                    prof_codec = 0;
-                }
-            }
             try spc.feedback(&codes, sl.fb.va);
             sl.fb_pending = true;
             if (inter and !sp.text_done) self.blockStep(sp);

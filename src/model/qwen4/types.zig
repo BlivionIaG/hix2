@@ -48,7 +48,6 @@ pub const Qwen4GraphCache = aql_graph.AqlGraphCache(Qwen4GraphKey, GRAPH_CACHE_C
 pub const Qwen4GraphEntry = Qwen4GraphCache.Entry;
 
 pub const PleStorageMode = ngram.PleStorageMode;
-pub const parsePleStorageMode = ngram.parsePleStorageMode;
 
 pub const Qwen4EngineConfig = struct {
     max_seq_len: u32 = 8192,

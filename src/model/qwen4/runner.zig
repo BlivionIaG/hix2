@@ -8,7 +8,6 @@ const weights = @import("weights.zig");
 const engine = @import("engine.zig");
 
 pub const PleStorageMode = types.PleStorageMode;
-pub const parsePleStorageMode = types.parsePleStorageMode;
 pub const Qwen4EngineConfig = types.Qwen4EngineConfig;
 pub const Qwen4Kernels = types.Qwen4Kernels;
 pub const loadQwen4KernelsForDev = types.loadQwen4KernelsForDev;

@@ -303,20 +303,6 @@ pub const SeqRef = struct { st: *const SeqState, start_pos: u32, rows: u32 };
 pub inline fn nowNs() u64 {
     return @intCast(util.common.nowNs());
 }
-pub var prof_enabled: bool = false;
-var prof_init: bool = false;
-var prof_submit: u64 = 0;
-var prof_total: u64 = 0;
-var prof_n: u64 = 0;
-fn profStep(t0: u64, t2: u64) void {
-    prof_total += t2 - t0;
-    prof_n += 1;
-    if (prof_n % 256 == 0) {
-        std.debug.print("[lfm3-prof] decode forwardBatch: submit {d:.2} ms, total {d:.2} ms (avg of 256)\n", .{ @as(f64, @floatFromInt(prof_submit)) / 256e6, @as(f64, @floatFromInt(prof_total)) / 256e6 });
-        prof_submit = 0;
-        prof_total = 0;
-    }
-}
 
 const Lfm3GraphKey = struct {
     block_table: u64,
@@ -342,11 +328,6 @@ pub const Runner = struct {
     batched: bool,
     bat_conv: bool,
     bat_attn: bool,
-    env_no_batched: bool,
-    env_batch_parts: u8,
-    env_desc_debug: bool,
-    env_no_graphs: bool,
-    env_prof: bool,
     graph_cache: Lfm3GraphCache = .{},
     active_graph: ?*aql_graph.AqlGraph = null,
     batch_n: u32,
@@ -400,19 +381,10 @@ pub const Runner = struct {
         r.batched = false;
         r.bat_conv = false;
         r.bat_attn = false;
-        r.env_no_batched = std.c.getenv("HIX2_LFM3_NO_BATCHED") != null;
-        r.env_batch_parts = if (std.c.getenv("HIX2_LFM3_BATCH_PARTS")) |v| (std.fmt.parseInt(u8, std.mem.span(v), 10) catch 3) else 3;
-        r.env_desc_debug = std.c.getenv("HIX2_LFM3_DESC_DEBUG") != null;
-        r.env_no_graphs = std.c.getenv("HIX2_LFM3_NO_GRAPHS") != null;
         r.graph_cache = .{};
         r.active_graph = null;
         r.batch_n = 0;
         r.batch_max_ctx = 0;
-        if (!prof_init) {
-            prof_init = true;
-            prof_enabled = std.c.getenv("HIX2_LFM3_PROF") != null;
-        }
-        r.env_prof = prof_enabled;
         r.n = (try arena.alloc(M * H * 2, 256)).va;
         r.t1 = (try arena.alloc(M * H * 2, 256)).va;
         r.bcx = (try arena.alloc(M * 3 * H * 2, 256)).va;
@@ -679,7 +651,6 @@ pub const Runner = struct {
     /// Queues all layers over the rows of `h` without trailing sync (unless `obs != null`).
     /// Call `sync()` or `sampleRows()` afterward before reading results on host.
     pub fn forwardBatchAsync(self: *Runner, refs: []const SeqRef, h: u64, obs: ?Observer) !void {
-        const t0 = nowNs();
         var m: u32 = 0;
         var all_decode = refs.len >= 2 and refs.len <= @min(self.max_batch, 16);
         for (refs) |r| {
@@ -687,11 +658,11 @@ pub const Runner = struct {
             if (r.rows != 1) all_decode = false;
         }
         std.debug.assert(m <= self.max_m);
-        self.batched = all_decode and !self.env_no_batched;
-        self.bat_conv = self.batched and self.env_batch_parts & 1 != 0;
-        self.bat_attn = self.batched and self.env_batch_parts & 2 != 0;
+        self.batched = all_decode;
+        self.bat_conv = all_decode;
+        self.bat_attn = all_decode;
 
-        const use_graph = (obs == null) and !self.env_no_graphs and (refs.len == 1 and refs[0].rows == 1);
+        const use_graph = (obs == null) and (refs.len == 1 and refs[0].rows == 1);
         var graph_entry: ?*Lfm3GraphCache.Entry = null;
         var capturing = false;
         if (use_graph) {
@@ -714,7 +685,6 @@ pub const Runner = struct {
                 const pos_arr = [_]u32{r0.start_pos};
                 ent.graph.applyPatches(&pos_arr, &.{0.0});
                 try self.device.replayGraph(self.q, &ent.graph, null);
-                if (self.env_prof) prof_submit += nowNs() - t0;
                 return;
             }
             try self.device.beginGraphCapture(self.q, &ent.graph);
@@ -745,11 +715,6 @@ pub const Runner = struct {
             self.batch_n = @intCast(refs.len);
             self.batch_max_ctx = max_ctx;
             try self.device.copyH2D(self.buf, @intCast(self.desc_va - self.buf.va), std.mem.sliceAsBytes(descs[0..refs.len]));
-            if (self.env_desc_debug) {
-                var back: [16]abi.Hix2Lfm3SeqDesc = undefined;
-                try self.device.copyD2H(std.mem.sliceAsBytes(back[0..refs.len]), self.buf, @intCast(self.desc_va - self.buf.va));
-                for (back[0..refs.len], 0..) |d, i| std.debug.print("[desc] seq {d}: conv0=0x{x} k2=0x{x} bt=0x{x} pos={d} (host conv0=0x{x}) sizeof={d} desc_va=0x{x}\n", .{ i, d.conv_state[0], d.k_cache[2], d.block_table, d.start_pos, descs[i].conv_state[0], @sizeOf(abi.Hix2Lfm3SeqDesc), self.desc_va });
-            }
         }
         const fuse_norms = (obs == null);
         if (fuse_norms) {
@@ -774,20 +739,13 @@ pub const Runner = struct {
             capturing = false;
             try self.device.replayGraph(self.q, &graph_entry.?.graph, null);
         }
-        if (self.env_prof and obs == null and refs.len > 0 and refs[0].rows == 1) prof_submit += nowNs() - t0;
     }
 
     /// Runs all layers over the rows of `h` ([sum(rows), hidden] f16, updated in place). Row blocks follow `refs`
     /// in order: a prefill chunk of one sequence, or one decode row per sequence.
     pub fn forwardBatch(self: *Runner, refs: []const SeqRef, h: u64, obs: ?Observer) !void {
-        const t0 = nowNs();
         try self.forwardBatchAsync(refs, h, obs);
         if (obs == null) try self.sync();
-        if (self.env_prof and obs == null and refs.len > 0 and refs[0].rows == 1) profStep(t0, nowNs());
-    }
-
-    pub fn recordDecodeProf(self: *Runner, t0_ns: u64) void {
-        if (self.env_prof) profStep(t0_ns, nowNs());
     }
 
     pub fn layerWeightBytes() usize {
@@ -806,7 +764,7 @@ pub const Runner = struct {
         return total;
     }
 
-    /// Synced per-op breakdown of 1 decode step at `pos` + `lm_head` (`HIX2_LFM3_PROF=2`).
+    /// Synced per-op breakdown of 1 decode step at `pos` + `lm_head` (`hix2 bench lfm3 --profile`).
     pub fn profileDecode(self: *Runner, st: *const SeqState, h: u64, pos: u32, out: *std.Io.Writer) !void {
         const ref = [_]SeqRef{.{ .st = st, .start_pos = pos, .rows = 1 }};
         const dt = struct {

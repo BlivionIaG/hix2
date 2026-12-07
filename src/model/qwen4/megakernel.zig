@@ -22,14 +22,8 @@ comptime {
     if (@alignOf(abi.Hix2Qwen4MegaState) != 8) @compileError("Hix2Qwen4MegaState align mismatch");
 }
 
-pub fn resolveMegaCtasFrom(simd_count: u32, env_override: ?[]const u8) u32 {
-    return hal.resolveMegaCtasFrom(simd_count, DEFAULT_MEGA_CTAS, abi.HIX2_QWEN4_MEGA_MAX_CTAS, env_override);
-}
-
 pub fn resolveMegaCtas(simd_count: u32) u32 {
-    const env_z = std.c.getenv("HIX2_MEGA_CTAS");
-    const raw: ?[]const u8 = if (env_z) |ep| std.mem.sliceTo(ep, 0) else null;
-    return resolveMegaCtasFrom(simd_count, raw);
+    return hal.resolveMegaCtas(simd_count, DEFAULT_MEGA_CTAS, abi.HIX2_QWEN4_MEGA_MAX_CTAS);
 }
 
 pub const PleLayerInput = struct {
@@ -625,12 +619,10 @@ test "qwen4 megakernel ABI sizes and cacheline packet alignment" {
     try std.testing.expectEqual(@as(u64, 0), (hal.Signal{ .handle_va = 0, .host_ptr = null }).valueVa());
 }
 
-test "qwen4 megakernel resolveMegaCtasFrom handles auto-detect and clamping" {
-    try std.testing.expectEqual(@as(u32, 72), resolveMegaCtasFrom(144, null));
-    try std.testing.expectEqual(@as(u32, 96), resolveMegaCtasFrom(192, null));
-    try std.testing.expectEqual(@as(u32, 16), resolveMegaCtasFrom(144, "16"));
-    try std.testing.expectEqual(@as(u32, 72), resolveMegaCtasFrom(144, "256"));
-    try std.testing.expectEqual(DEFAULT_MEGA_CTAS, resolveMegaCtasFrom(0, null));
+test "qwen4 megakernel resolveMegaCtas handles auto-detect and clamping" {
+    try std.testing.expectEqual(@as(u32, 72), resolveMegaCtas(144));
+    try std.testing.expectEqual(@as(u32, 96), resolveMegaCtas(192));
+    try std.testing.expectEqual(DEFAULT_MEGA_CTAS, resolveMegaCtas(0));
 }
 
 test "qwen4 megakernel buildLayerDescs and buildMegaState populate GDN/QSA/PLE fields" {

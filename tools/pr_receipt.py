@@ -192,7 +192,7 @@ def run_check(args: argparse.Namespace, repo_root: Path) -> int:
         raise SystemExit(f"ROCm dynamic linkage detected in {bin_path}: {ldd_leaks}")
 
     _, p2_contract_out = run_cmd(
-        [str(bin_path), "--backend", "kfd", "--gpu", str(args.gpu), "--iters", "10", "--test-decode", "--contract"],
+        [str(bin_path), "test", "decode", "contract", "--backend", "kfd", "--gpus", str(args.gpu), "--iters", "10"],
         cwd=repo_root,
     )
     parsed = parse_smoke_output(p2_contract_out)
@@ -210,13 +210,14 @@ def run_check(args: argparse.Namespace, repo_root: Path) -> int:
             _, p3_out = run_cmd(
                 [
                     str(bin_path),
+                    "test",
+                    "prefill",
                     "--backend",
                     "kfd",
-                    "--gpu",
+                    "--gpus",
                     str(args.gpu),
                     "--iters",
                     "10",
-                    "--test-prefill",
                     "--prefill-len",
                     str(plen),
                 ],
@@ -231,7 +232,7 @@ def run_check(args: argparse.Namespace, repo_root: Path) -> int:
     conc_out = ""
     if args.concurrency:
         _, conc_out = run_cmd(
-            [str(bin_path), "--backend", "kfd", "--gpu", str(args.gpu), "--iters", "10", "--concurrency"],
+            [str(bin_path), "test", "concurrency", "--backend", "kfd", "--gpus", str(args.gpu), "--iters", "10"],
             cwd=repo_root,
         )
         c_parsed = parse_smoke_output(conc_out)
@@ -242,7 +243,7 @@ def run_check(args: argparse.Namespace, repo_root: Path) -> int:
         parsed["conc"].update(c_parsed["conc"])  # type: ignore[union-attr]
 
     print("\n## hix2 PR Validation Receipt\n")
-    print(f"- **GPU**: `--backend kfd --gpu {args.gpu}` (zero_rocm_maps=`{parsed['zero_rocm']}`, ldd clean=`{ldd_ok}`)")
+    print(f"- **GPU**: `--backend kfd --gpus {args.gpu}` (zero_rocm_maps=`{parsed['zero_rocm']}`, ldd clean=`{ldd_ok}`)")
     print(f"- **KFD eviction delta**: `{parsed['evict_delta']} ms` (required: `0 ms`)")
     print(f"- **Decode megakernel ISA**: `{isa_summary}`")
     print(f"- **Gates passed**: `{len(parsed['passes'])}` `[PASS]` assertions (host tests, 128K needle FP64, 128K 48v parity, 128K det-repeat)")
@@ -290,9 +291,9 @@ def run_abba(args: argparse.Namespace, repo_root: Path) -> int:
     results: Dict[str, List[Dict[Tuple[str, int], Dict[str, float]]]] = {"base": [], "head": []}
 
     for idx, (tag, bpath) in enumerate(order, start=1):
-        print(f"[abba {idx}/4] running {tag}: {bpath} --backend kfd --gpu {args.gpu} --contract")
+        print(f"[abba {idx}/4] running {tag}: {bpath} test contract --backend kfd --gpus {args.gpu}")
         _, out = run_cmd(
-            [str(bpath), "--backend", "kfd", "--gpu", str(args.gpu), "--iters", "10", "--contract"],
+            [str(bpath), "test", "contract", "--backend", "kfd", "--gpus", str(args.gpu), "--iters", "10"],
             cwd=repo_root,
         )
         parsed = parse_smoke_output(out)

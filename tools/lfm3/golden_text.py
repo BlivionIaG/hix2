@@ -2,7 +2,7 @@
 
 Usage: python -I golden_text.py <snapshot_dir> <out_dir> [prompt]
 Writes one .npy per array into <out_dir> (ids.npy int64, hNN.npy fp32 [T,H] hidden states,
-logits_last.npy fp32), the layout `hix2 --test-lfm3 --golden-dir` reads. Used to gate the hix2 text backbone (PR 1).
+logits_last.npy fp32), the layout `hix2 test lfm3 --golden-dir` reads. Used to gate the hix2 text backbone (PR 1).
 """
 import os
 import sys

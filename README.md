@@ -15,8 +15,8 @@ flowchart LR
 ```
 
 - **Zero-ROCm Production Runtime:** Pure Zig `0.17.1` host (`zero_rocm_maps=true`) talking directly to `/dev/kfd` usermode AQL queues and 64-bit PCIe doorbells — shipped as a native glibc binary, a `17MB` static `x86_64-linux-musl` (`x86_64_v3`) binary, and a `28.9MB` distroless container (`gcr.io/distroless/static-debian13:nonroot`, auto-published to GHCR on `v*` tag releases via `.github/workflows/release.yml`).
-- **Offline Wave32 RDNA2/RDNA3 Kernels & Single-Copy HI2 Weights:** Offline `.hsaco` kernels (`-Dgpu-arch=auto`, `0B` register scratch, `v_dot2_f32_f16`, `sdot4`/`sudot4`, `v_perm_b32`, zero-LDS `FWHT-128`, Infinity Cache L3 Split-KV up to `128K`+ context, small-BAR KFD blit fallback) operating on a **single** K-first SoA HI2 weight copy on disk and in VRAM (`--moe-prefill-act int8|fp16`, default `int8`).
-- **Zero-Intermediate Decode, Ragged Prefill & Preemptive Scheduler:** Persistent CU-auto-sized megakernel (`simd_count / 2` CTAs, optional `HIX2_MEGA_CTAS` override) spanning all 48 visits with inline P2P push/reduce (`TP=1, 2, 4`), single-pass wide batched decode (`B=1..64`), ragged prefill+decode fusion, automatic LRU radix/snapshot eviction, KV OOM preemption & requeue, and async Queue 1 ViT embed injection (`VIS_OUT_SLOTS=4`).
+- **Offline Wave32 RDNA2/RDNA3 Kernels & Single-Copy HI2 Weights:** Offline `.hsaco` kernels (`-Dgpu-arch=auto`, `0B` register scratch, `v_dot2_f32_f16`, `sdot4`/`sudot4`, `v_perm_b32`, zero-LDS `FWHT-128`, Infinity Cache L3 Split-KV up to `128K`+ context, small-BAR KFD blit fallback) operating on a **single** K-first SoA HI2 weight copy on disk and in VRAM.
+- **Zero-Intermediate Decode, Ragged Prefill & Preemptive Scheduler:** Persistent CU-auto-sized megakernel (`simd_count / 2` CTAs) spanning all 48 visits with inline P2P push/reduce (`TP=1, 2, 4`), single-pass wide batched decode (`B=1..64`), ragged prefill+decode fusion, automatic LRU radix/snapshot eviction, KV OOM preemption & requeue, and async Queue 1 ViT embed injection (`VIS_OUT_SLOTS=4`).
 - **Zero-Copy VCN 3.0 / 4.0 Hardware Media & Native APIs:** Bare-metal `/dev/dri/renderD*` VCN 3.0 (RDNA2) / VCN 4.0 (RDNA3) JPEG/MJPEG decode -> PRIME `dma-buf` -> `AMDKFD_IOC_IMPORT_DMABUF` -> Wave32 `nv12_to_cells`/`rgb_to_cells` -> ViT, served by a hardened Linux `io_uring` server (`/health`, `/metrics`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`, `/v1/messages`) with disconnect cancellation and structured `400`/`413`/`422`/`500` errors.
 
 > **Note:** An optional `--backend hip` (`dlopen("libamdhip64.so")`) path exists in native glibc builds strictly for profiler (`rocprofv3`/`rocprof`) and debugger (`rocgdb`) compatibility and is disabled in static `musl`/distroless builds.
@@ -48,8 +48,8 @@ docker run --rm -p 8000:8000 \
   --security-opt seccomp=unconfined \
   -v "$HOME/.cache/huggingface:/cache/huggingface" \
   ghcr.io/blivioniag/hix2:latest \
-  --serve BlivionIaG/Inkling-2-Mini-HI2-3.5bpw --prune-safetensors \
-  --tp 2 --gpus 0,1 --kv-cache int8
+  serve BlivionIaG/Inkling-2-Mini-HI2-3.5bpw --prune-safetensors \
+  --gpus 0,1 --kv-cache int8
 ```
 
 ### 2. Build from Source
@@ -74,17 +74,17 @@ docker build --target prebuilt -t hix2:distroless .
 ```bash
 # Serve directly from HuggingFace Hub (zero-dep Zig TLS, resumable shards, auto-pack,
 # embedded 32K DSpark hot vocab, config-driven dims/EOS/image_token_id)
-./zig-out/bin/hix2 --serve BlivionIaG/Inkling-2-Mini-HI2-3.5bpw --prune-safetensors --gpu 0
+./zig-out/bin/hix2 serve BlivionIaG/Inkling-2-Mini-HI2-3.5bpw --prune-safetensors --gpus 0
 
-# Or pre-pack manually and serve from explicit paths
+# Or pre-pack manually and serve from explicit path
 ./zig-out/bin/hix2 \
-  --pack-model /path/to/Inkling-2-Mini-HI2-3.5bpw \
-  --pack-out /tmp/inkling2-mini-hi2v41.hix2pack \
+  pack /path/to/Inkling-2-Mini-HI2-3.5bpw \
+  /tmp/inkling2-mini-hi2v41.hix2pack \
   --prune-safetensors
 
 ./zig-out/bin/hix2 \
-  --serve --pack-file /tmp/inkling2-mini-hi2v41.hix2pack \
-  --tp 1 --gpu 0 --kv-cache int8 --speculator auto \
+  serve /tmp/inkling2-mini-hi2v41.hix2pack \
+  --gpus 0 --kv-cache int8 \
   --host 0.0.0.0 --port 8000
 ```
 
@@ -98,7 +98,7 @@ curl -s http://localhost:8000/v1/chat/completions \
 
 ## Configuration
 
-Every serving, scheduler, memory, media, and HTTP limit can be configured via CLI flags or `HIX2_*` environment variables (**CLI flags override `HIX2_*`**). With `--pack-file`, `--max-seq-len` defaults to the model's `1,048,576` context automatically clamped to available GPU VRAM via `--gpu-memory-utilization`. See **[docs/MANUAL.md](docs/MANUAL.md)** for all flags, environment variables, API endpoints, Prometheus metrics, and deployment recipes.
+`hix2` uses clean subcommands (`serve`, `pack`, `test`, `bench`) with automatic hardware/optimization selection and minimal environment variables (`HIX2_MODEL`, `HIX2_HOST`, `HIX2_PORT`, `HIX2_GPUS`, `HIX2_HSACO_DIR`, `HF_HUB_OFFLINE`, `HF_HOME`, `HF_TOKEN`, `HF_ENDPOINT`, with **CLI flags overriding env vars**). `--max-seq-len` defaults to the model's max context automatically clamped to available GPU VRAM via `--gpu-memory-utilization`. See **[docs/MANUAL.md](docs/MANUAL.md)** for all flags, environment variables, API endpoints, Prometheus metrics, and deployment recipes.
 
 ## Measured Performance (Radeon PRO V620, `gfx1030`)
 

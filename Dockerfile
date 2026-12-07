@@ -62,7 +62,7 @@ ENV HF_HOME=/cache/huggingface
 
 EXPOSE 8000
 ENTRYPOINT ["/opt/hix2/bin/hix2"]
-CMD ["--serve", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["serve", "--host", "0.0.0.0", "--port", "8000"]
 
 # -----------------------------------------------------------------------------
 # Default Stage: Distroless static runtime (ZERO ROCm userspace libs inside)
@@ -80,4 +80,4 @@ ENV HF_HOME=/cache/huggingface
 
 EXPOSE 8000
 ENTRYPOINT ["/opt/hix2/bin/hix2"]
-CMD ["--serve", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["serve", "--host", "0.0.0.0", "--port", "8000"]
