@@ -548,6 +548,11 @@ fn batchedWsVas(ws: *const BatchedDecodeWorkspace) visit_ops.StageWsVas {
     };
 }
 
+pub fn shouldUseL3Mq(window: u32, shared_prefix_tokens: u32, batch_size: u32, max_pos: u32) bool {
+    _ = max_pos;
+    return (window == 0) and (shared_prefix_tokens >= 256) and (batch_size >= 2) and (batch_size <= 8);
+}
+
 fn submitVisitPreD1(
     m: *const decode.MegaModel,
     ws: *const BatchedDecodeWorkspace,
@@ -610,12 +615,12 @@ fn submitVisitPreD1(
     // Stage C2+C3: Split-KV Paged Attention (Infinity Cache L3 Multi-Query on shared-prefix full attention)
     var max_splits_launch: u32 = 1;
     var override_splits: u32 = 0;
-    const use_l3_mq = (ve.window == 0) and (shared_prefix_tokens >= 256) and (B >= 2) and (B <= 8);
+    var max_pos_b: u32 = 0;
+    for (seq_pos) |sp| {
+        if (sp > max_pos_b) max_pos_b = sp;
+    }
+    const use_l3_mq = shouldUseL3Mq(ve.window, shared_prefix_tokens, B, max_pos_b);
     if (use_l3_mq) {
-        var max_pos_b: u32 = 0;
-        for (seq_pos) |sp| {
-            if (sp > max_pos_b) max_pos_b = sp;
-        }
         const split_kv = decode.computeSplitKv(max_pos_b, 0);
         const num_splits_mq = max_pos_b / split_kv + 1;
         if (num_splits_mq > ws.max_splits) return error.OutOfMemory;
@@ -1730,4 +1735,14 @@ test "batched decode ABI sizes match C header" {
     try std.testing.expectEqual(@as(usize, 400), @sizeOf(abi.Hix2BatchedDenseMultiArgs));
     try std.testing.expectEqual(@as(usize, 160), @sizeOf(abi.Hix2BatchedAttnSplitArgs));
     try std.testing.expectEqual(@as(usize, 176), @sizeOf(abi.Hix2DecodeL3MqSplitArgs));
+}
+
+test "shouldUseL3Mq crossover gate policy" {
+    try std.testing.expect(!shouldUseL3Mq(128, 1024, 4, 2048));
+    try std.testing.expect(!shouldUseL3Mq(0, 255, 4, 2048));
+    try std.testing.expect(!shouldUseL3Mq(0, 256, 1, 2048));
+    try std.testing.expect(!shouldUseL3Mq(0, 256, 9, 2048));
+    try std.testing.expect(shouldUseL3Mq(0, 256, 2, 2048));
+    try std.testing.expect(shouldUseL3Mq(0, 1024, 4, 2048));
+    try std.testing.expect(shouldUseL3Mq(0, 16384, 8, 16384));
 }

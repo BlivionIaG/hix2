@@ -9,10 +9,9 @@ static constexpr uint32_t kHashMul = HIX2_HASH_MUL;
 static constexpr uint32_t kHeadDim = 128u;
 static constexpr uint32_t kDRel = 16u;
 static constexpr uint32_t kRecBytesI8 = HIX2_KV_INT8_HEAD_BYTES;
+static constexpr float kLn2 = 0.6931471805599453f;
 
 #define readfirst_u32 hix2_readfirst_u32
-#define store_nt_f32 hix2_store_nt_f32
-#define store_nt_f4 hix2_store_nt_f4
 #define as_v2h hix2_as_v2h
 #define f2h_bits hix2_f2h_bits
 #define h_bits2f hix2_h_bits2f
@@ -456,6 +455,84 @@ void hix2_batched_moe_accum_sconv_res(Hix2BatchedMoeAccumSconvResArgs args) {
 // 11. Infinity Cache L3 Multi-Query Decode Split-KV (Shared-Prefix c=4..8 & DSpark K=2..4)
 //     grid=(num_kv_heads=8, num_splits, 1), block=(96=3*32, 1, 1)
 // ---------------------------------------------------------------------------
+__device__ __forceinline__ float decode_l3_fp16_dot_qk(
+    uint32_t q_p0,
+    uint32_t q_p1,
+    uint32_t kp0,
+    uint32_t kp1) {
+    float d_part = 0.0f;
+    d_part = dot2_u32(q_p0, kp0, d_part);
+    d_part = dot2_u32(q_p1, kp1, d_part);
+    return wave_sum(d_part);
+}
+
+__device__ __forceinline__ float decode_l3_i8_dot_qk(
+    int32_t q_i8x4,
+    float q_sc_g,
+    float q_fsum_g,
+    int32_t k_i8x4,
+    float k_sc,
+    float k_zp) {
+    int g_dot = sdot4_i8(q_i8x4, k_i8x4, 0);
+    g_dot += hix2_shfl_xor_i32<4>(g_dot);
+    g_dot += hix2_shfl_xor_i32<2>(g_dot);
+    g_dot += hix2_shfl_xor_i32<1>(g_dot);
+    float g_val = fmaf(k_zp, q_fsum_g, (q_sc_g * k_sc) * static_cast<float>(g_dot));
+    g_val += shfl_xor_f32<8>(g_val);
+    return g_val + shfl_xor_f32<16>(g_val);
+}
+
+template <int MaxQ>
+__device__ __forceinline__ void decode_l3_update_query(
+    float dot_qk,
+    float attn_scale_l2,
+    bool check_rel,
+    uint32_t pos_b,
+    uint32_t p,
+    uint32_t g,
+    uint32_t lane,
+    uint32_t d_rel,
+    uint32_t rel_extent,
+    const uint32_t (&sRel)[3][MaxQ][8],
+    G_CPTR(uint32_t) rel_proj_u32,
+    int b,
+    float vf0,
+    float vf1,
+    float vf2,
+    float vf3,
+    float& m_max,
+    float& l_sum,
+    float& o0,
+    float& o1,
+    float& o2,
+    float& o3) {
+    float score_l2 = dot_qk * attn_scale_l2;
+    if (check_rel) {
+        const uint32_t dist = pos_b - p;
+        if (dist < rel_extent) {
+            float rb_part = 0.0f;
+            if (lane < (d_rel >> 1)) {
+                const uint32_t r_w = sRel[g][b][lane];
+                const uint32_t p_w = rel_proj_u32[static_cast<uint64_t>(dist) * (d_rel >> 1) + lane];
+                rb_part = dot2_u32(r_w, p_w, 0.0f);
+            }
+            rb_part += shfl_xor_f32<1>(rb_part);
+            rb_part += shfl_xor_f32<2>(rb_part);
+            rb_part += shfl_xor_f32<4>(rb_part);
+            score_l2 = fmaf(__shfl(rb_part, 0, kWave), HIX2_LOG2E, score_l2);
+        }
+    }
+    const float new_m = fmaxf(m_max, score_l2);
+    const float alpha = (l_sum > 0.0f) ? hw_exp2_f32(m_max - new_m) : 0.0f;
+    const float pv = hw_exp2_f32(score_l2 - new_m);
+    l_sum = l_sum * alpha + pv;
+    o0 = fmaf(o0, alpha, pv * vf0);
+    o1 = fmaf(o1, alpha, pv * vf1);
+    o2 = fmaf(o2, alpha, pv * vf2);
+    o3 = fmaf(o3, alpha, pv * vf3);
+    m_max = new_m;
+}
+
 template <bool IsFp16, int MaxQ>
 __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSplitArgs& args) {
     constexpr uint32_t kKvWords = IsFp16 ? 64u : 36u;
@@ -501,6 +578,8 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
     float m_max[MaxQ], l_sum[MaxQ], o0[MaxQ], o1[MaxQ], o2[MaxQ], o3[MaxQ];
 
     uint32_t max_pos = 0u;
+    uint32_t min_pos = 0xFFFFFFFFu;
+    uint32_t max_lo = 0u;
     #pragma unroll
     for (int b = 0; b < MaxQ; ++b) {
         q_p0[b] = 0u;
@@ -514,47 +593,52 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
         o1[b] = 0.0f;
         o2[b] = 0.0f;
         o3[b] = 0.0f;
-        if (static_cast<uint32_t>(b) < mq && q_h < args.num_heads) {
+        if (static_cast<uint32_t>(b) < mq) {
             const uint32_t pos_b = s_pos[b];
             if (pos_b > max_pos) max_pos = pos_b;
-            const float tau = (win == 0u)
-                ? (1.0f + args.log_alpha * logf(fmaxf(static_cast<float>(pos_b + 1u) / args.log_n_floor, 1.0f)))
-                : 1.0f;
-            const uint64_t q_off = (static_cast<uint64_t>(b) * args.num_heads + q_h) * args.head_dim + lane * 4u;
-            const uint64_t qs_off = static_cast<uint64_t>(q_h) * args.head_dim + lane * 4u;
-            float qf[4];
-            float q_sq = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                qf[i] = h_bits2f(q_raw[q_off + i]) * q_scale[qs_off + i];
-                q_sq += qf[i] * qf[i];
-            }
-            const float q_clip_mul = fminf(1.0f, args.qk_clip / (sqrtf(wave_sum(q_sq)) + 1.0e-6f));
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                float y = round_f16_f(qf[i] * q_clip_mul);
-                if (win == 0u) y = round_f16_f(y * tau);
-                qf[i] = y;
-            }
-            if constexpr (IsFp16) {
-                q_p0[b] = pack_h2_bits(qf[0], qf[1]);
-                q_p1[b] = pack_h2_bits(qf[2], qf[3]);
-            } else {
-                const float amax = __builtin_bit_cast(float, group8_absmax_and_sum(qf[0], qf[1], qf[2], qf[3], q_fsum_g[b]));
-                q_sc_g[b] = amax * (1.0f / 127.0f);
-                const float q_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-                q_i8x4[b] = quant_pack_q4(qf[0], qf[1], qf[2], qf[3], q_inv);
-            }
+            if (pos_b < min_pos) min_pos = pos_b;
+            const uint32_t lo_b = (win > 0u && pos_b >= win) ? (pos_b - win + 1u) : 0u;
+            if (lo_b > max_lo) max_lo = lo_b;
+            if (q_h < args.num_heads) {
+                const float tau = (win == 0u)
+                    ? (1.0f + args.log_alpha * logf(fmaxf(static_cast<float>(pos_b + 1u) / args.log_n_floor, 1.0f)))
+                    : 1.0f;
+                const uint64_t q_off = (static_cast<uint64_t>(b) * args.num_heads + q_h) * args.head_dim + lane * 4u;
+                const uint64_t qs_off = static_cast<uint64_t>(q_h) * args.head_dim + lane * 4u;
+                float qf[4];
+                float q_sq = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    qf[i] = h_bits2f(q_raw[q_off + i]) * q_scale[qs_off + i];
+                    q_sq += qf[i] * qf[i];
+                }
+                const float q_clip_mul = fminf(1.0f, args.qk_clip / (sqrtf(wave_sum(q_sq)) + 1.0e-6f));
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float y = round_f16_f(qf[i] * q_clip_mul);
+                    if (win == 0u) y = round_f16_f(y * tau);
+                    qf[i] = y;
+                }
+                if constexpr (IsFp16) {
+                    q_p0[b] = pack_h2_bits(qf[0], qf[1]);
+                    q_p1[b] = pack_h2_bits(qf[2], qf[3]);
+                } else {
+                    const float amax = __builtin_bit_cast(float, group8_absmax_and_sum(qf[0], qf[1], qf[2], qf[3], q_fsum_g[b]));
+                    q_sc_g[b] = amax * (1.0f / 127.0f);
+                    const float q_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                    q_i8x4[b] = quant_pack_q4(qf[0], qf[1], qf[2], qf[3], q_inv);
+                }
 
-            const uint64_t r_off = (static_cast<uint64_t>(b) * args.num_heads + q_h) * args.d_rel;
-            const uint64_t rs_off = static_cast<uint64_t>(q_h) * args.d_rel;
-            const float rv = (lane < args.d_rel) ? (h_bits2f(rel_raw[r_off + lane]) * rel_scale[rs_off + lane]) : 0.0f;
-            const float r_clip_mul = fminf(1.0f, args.rel_clip / (sqrtf(wave_sum(rv * rv)) + 1.0e-6f));
-            float rv_norm = (lane < args.d_rel) ? round_f16_f(rv * r_clip_mul) : 0.0f;
-            if (win == 0u && lane < args.d_rel) rv_norm = round_f16_f(rv_norm * tau);
-            const float rv_hi = shfl_xor_f32<1>(rv_norm);
-            if ((lane & 1u) == 0u && (lane >> 1) < 8u) {
-                sRel[g][b][lane >> 1] = pack_h2_bits(rv_norm, rv_hi);
+                const uint64_t r_off = (static_cast<uint64_t>(b) * args.num_heads + q_h) * args.d_rel;
+                const uint64_t rs_off = static_cast<uint64_t>(q_h) * args.d_rel;
+                const float rv = (lane < args.d_rel) ? (h_bits2f(rel_raw[r_off + lane]) * rel_scale[rs_off + lane]) : 0.0f;
+                const float r_clip_mul = fminf(1.0f, args.rel_clip / (sqrtf(wave_sum(rv * rv)) + 1.0e-6f));
+                float rv_norm = (lane < args.d_rel) ? round_f16_f(rv * r_clip_mul) : 0.0f;
+                if (win == 0u && lane < args.d_rel) rv_norm = round_f16_f(rv_norm * tau);
+                const float rv_hi = shfl_xor_f32<1>(rv_norm);
+                if ((lane & 1u) == 0u && (lane >> 1) < 8u) {
+                    sRel[g][b][lane >> 1] = pack_h2_bits(rv_norm, rv_hi);
+                }
             }
         }
     }
@@ -567,8 +651,7 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
     const uint64_t head_off_b = static_cast<uint64_t>(kv_h) * 2u * rec_bytes;
     const uint64_t blk_stride = static_cast<uint64_t>(blk_sz) * slot_stride;
     const uint32_t g_idx = lane >> 3;
-    const uint32_t sub_lane = lane & 7u;
-    const float attn_scale = rsqrtf(static_cast<float>(args.head_dim));
+    const float attn_scale_l2 = rsqrtf(static_cast<float>(args.head_dim)) * HIX2_LOG2E;
 
     const uint32_t shared_end_raw = (args.shared_prefix_tokens < (max_pos + 1u)) ? args.shared_prefix_tokens : (max_pos + 1u);
     const uint32_t shared_end = (shared_end_raw < chunk_hi) ? shared_end_raw : chunk_hi;
@@ -591,17 +674,25 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
                 *reinterpret_cast<uint4*>(&sV[sl * 64u + c4 * 4u]) = *reinterpret_cast<G_CPTR(uint4)>(bv_ptr + boff);
             }
         } else {
-            for (uint32_t i = tid; i < 576u; i += 96u) {
-                const uint32_t sl = i / 36u;
-                const uint32_t col = i - sl * 36u;
-                const uint32_t boff = sl * slot_stride + col * 4u;
-                sK[sl * 36u + col] = *reinterpret_cast<G_CPTR(uint32_t)>(bk_ptr + boff);
-                sV[sl * 36u + col] = *reinterpret_cast<G_CPTR(uint32_t)>(bv_ptr + boff);
+            for (uint32_t i = tid; i < 128u; i += 96u) {
+                const uint32_t sl = i >> 3;
+                const uint32_t c4 = i & 7u;
+                const uint32_t boff = sl * slot_stride + c4 * 16u;
+                *reinterpret_cast<uint4*>(&sK[sl * 36u + c4 * 4u]) = *reinterpret_cast<G_CPTR(uint4)>(bk_ptr + boff);
+                *reinterpret_cast<uint4*>(&sV[sl * 36u + c4 * 4u]) = *reinterpret_cast<G_CPTR(uint4)>(bv_ptr + boff);
+            }
+            if (tid >= 32u && tid < 48u) {
+                const uint32_t sl = tid - 32u;
+                const uint32_t boff = sl * slot_stride + 128u;
+                *reinterpret_cast<uint4*>(&sK[sl * 36u + 32u]) = *reinterpret_cast<G_CPTR(uint4)>(bk_ptr + boff);
+                *reinterpret_cast<uint4*>(&sV[sl * 36u + 32u]) = *reinterpret_cast<G_CPTR(uint4)>(bv_ptr + boff);
             }
         }
         __syncthreads();
 
         const uint32_t t_lim = ((shared_end - blk_start) < 16u) ? (shared_end - blk_start) : 16u;
+        const bool all_vis_blk = (win == 0u || blk_start >= max_lo) && (blk_start + t_lim <= min_pos + 1u);
+        const bool no_rel_blk = (blk_start + t_lim + args.rel_extent <= min_pos + 1u);
         #pragma unroll 1
         for (uint32_t t = 0u; t < t_lim; ++t) {
             const uint32_t p = blk_start + t;
@@ -633,50 +724,25 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
 
             #pragma unroll
             for (int b = 0; b < MaxQ; ++b) {
-                if (static_cast<uint32_t>(b) < mq) {
-                    const uint32_t pos_b = s_pos[b];
-                    const uint32_t lo_b = (win > 0u && pos_b >= win) ? (pos_b - win + 1u) : 0u;
-                    if (p >= lo_b && p <= pos_b) {
-                        float dot_qk;
-                        if constexpr (IsFp16) {
-                            float d_part = 0.0f;
-                            d_part = dot2_u32(q_p0[b], kp0, d_part);
-                            d_part = dot2_u32(q_p1[b], kp1, d_part);
-                            dot_qk = wave_sum(d_part);
-                        } else {
-                            int g_dot = sdot4_i8(q_i8x4[b], k_i8x4, 0);
-                            g_dot += __shfl_xor(g_dot, 4, kWave);
-                            g_dot += __shfl_xor(g_dot, 2, kWave);
-                            g_dot += __shfl_xor(g_dot, 1, kWave);
-                            const float g_prod = (q_sc_g[b] * k_sc) * static_cast<float>(g_dot);
-                            const float g_val = (sub_lane == 0u) ? fmaf(k_zp, q_fsum_g[b], g_prod) : 0.0f;
-                            dot_qk = wave_sum(g_val);
-                        }
-                        float score = dot_qk * attn_scale;
-                        const uint32_t dist = pos_b - p;
-                        if (dist < args.rel_extent) {
-                            float rb_part = 0.0f;
-                            if (lane < (args.d_rel / 2u)) {
-                                const uint32_t r_w = sRel[g][b][lane];
-                                const uint32_t p_w = rel_proj_u32[static_cast<uint64_t>(dist) * (args.d_rel / 2u) + lane];
-                                rb_part = dot2_u32(r_w, p_w, 0.0f);
-                            }
-                            rb_part += shfl_xor_f32<1>(rb_part);
-                            rb_part += shfl_xor_f32<2>(rb_part);
-                            rb_part += shfl_xor_f32<4>(rb_part);
-                            score += __shfl(rb_part, 0, kWave);
-                        }
-                        const float new_m = fmaxf(m_max[b], score);
-                        const float alpha = (l_sum[b] > 0.0f) ? expf(m_max[b] - new_m) : 0.0f;
-                        const float pv = expf(score - new_m);
-                        l_sum[b] = l_sum[b] * alpha + pv;
-                        o0[b] = fmaf(o0[b], alpha, pv * vf0);
-                        o1[b] = fmaf(o1[b], alpha, pv * vf1);
-                        o2[b] = fmaf(o2[b], alpha, pv * vf2);
-                        o3[b] = fmaf(o3[b], alpha, pv * vf3);
-                        m_max[b] = new_m;
-                    }
+                if (static_cast<uint32_t>(b) >= mq) break;
+                uint32_t pos_b = 0u;
+                if (!all_vis_blk || !no_rel_blk) {
+                    pos_b = s_pos[b];
                 }
+                if (!all_vis_blk) {
+                    const uint32_t lo_b = (win > 0u && pos_b >= win) ? (pos_b - win + 1u) : 0u;
+                    if (p < lo_b || p > pos_b) continue;
+                }
+                const float dot_qk = IsFp16
+                    ? decode_l3_fp16_dot_qk(q_p0[b], q_p1[b], kp0, kp1)
+                    : decode_l3_i8_dot_qk(q_i8x4[b], q_sc_g[b], q_fsum_g[b], k_i8x4, k_sc, k_zp);
+                decode_l3_update_query<MaxQ>(
+                    dot_qk, attn_scale_l2, !no_rel_blk, pos_b, p, g, lane, args.d_rel, args.rel_extent,
+                    sRel, rel_proj_u32, b, vf0, vf1, vf2, vf3,
+                    m_max[b], l_sum[b], o0[b], o1[b], o2[b], o3[b]);
+#if defined(HIX2_RDNA)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
             }
         }
         __syncthreads();
@@ -708,10 +774,7 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
                 if constexpr (IsFp16) {
                     const uint2 ku = *reinterpret_cast<G_CPTR(uint2)>(kp_ptr + lane * 8u);
                     const uint2 vu = *reinterpret_cast<G_CPTR(uint2)>(vp_ptr + lane * 8u);
-                    float d_part = 0.0f;
-                    d_part = dot2_u32(q_p0[b], ku.x, d_part);
-                    d_part = dot2_u32(q_p1[b], ku.y, d_part);
-                    dot_qk = wave_sum(d_part);
+                    dot_qk = decode_l3_fp16_dot_qk(q_p0[b], q_p1[b], ku.x, ku.y);
                     vf0 = h_bits2f(static_cast<uint16_t>(vu.x & 0xFFFFu));
                     vf1 = h_bits2f(static_cast<uint16_t>(vu.x >> 16));
                     vf2 = h_bits2f(static_cast<uint16_t>(vu.y & 0xFFFFu));
@@ -720,13 +783,7 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
                     const int32_t k_i8x4 = static_cast<int32_t>(*reinterpret_cast<G_CPTR(uint32_t)>(kp_ptr + lane * 4u));
                     float k_sc, k_zp;
                     unpack_h2_word(*reinterpret_cast<G_CPTR(uint32_t)>(kp_ptr + kHeadDim + g_idx * 4u), k_sc, k_zp);
-                    int g_dot = sdot4_i8(q_i8x4[b], k_i8x4, 0);
-                    g_dot += __shfl_xor(g_dot, 4, kWave);
-                    g_dot += __shfl_xor(g_dot, 2, kWave);
-                    g_dot += __shfl_xor(g_dot, 1, kWave);
-                    const float g_prod = (q_sc_g[b] * k_sc) * static_cast<float>(g_dot);
-                    const float g_val = (sub_lane == 0u) ? fmaf(k_zp, q_fsum_g[b], g_prod) : 0.0f;
-                    dot_qk = wave_sum(g_val);
+                    dot_qk = decode_l3_i8_dot_qk(q_i8x4[b], q_sc_g[b], q_fsum_g[b], k_i8x4, k_sc, k_zp);
                     const uint32_t v_i8x4 = *reinterpret_cast<G_CPTR(uint32_t)>(vp_ptr + lane * 4u);
                     float v_sc, v_zp;
                     unpack_h2_word(*reinterpret_cast<G_CPTR(uint32_t)>(vp_ptr + kHeadDim + g_idx * 4u), v_sc, v_zp);
@@ -736,34 +793,15 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
                     vf3 = static_cast<float>(static_cast<int8_t>((v_i8x4 >> 24) & 0xFFu)) * v_sc + v_zp;
                 }
 
-                float score = dot_qk * attn_scale;
-                const uint32_t dist = pos_b - p;
-                if (dist < args.rel_extent) {
-                    float rb_part = 0.0f;
-                    if (lane < (args.d_rel / 2u)) {
-                        const uint32_t r_w = sRel[g][b][lane];
-                        const uint32_t p_w = rel_proj_u32[static_cast<uint64_t>(dist) * (args.d_rel / 2u) + lane];
-                        rb_part = dot2_u32(r_w, p_w, 0.0f);
-                    }
-                    rb_part += shfl_xor_f32<1>(rb_part);
-                    rb_part += shfl_xor_f32<2>(rb_part);
-                    rb_part += shfl_xor_f32<4>(rb_part);
-                    score += __shfl(rb_part, 0, kWave);
-                }
-                const float new_m = fmaxf(m_max[b], score);
-                const float alpha = (l_sum[b] > 0.0f) ? hw_exp2_f32((m_max[b] - new_m) * HIX2_LOG2E) : 0.0f;
-                const float pv = hw_exp2_f32((score - new_m) * HIX2_LOG2E);
-                l_sum[b] = l_sum[b] * alpha + pv;
-                o0[b] = fmaf(o0[b], alpha, pv * vf0);
-                o1[b] = fmaf(o1[b], alpha, pv * vf1);
-                o2[b] = fmaf(o2[b], alpha, pv * vf2);
-                o3[b] = fmaf(o3[b], alpha, pv * vf3);
-                m_max[b] = new_m;
+                decode_l3_update_query<MaxQ>(
+                    dot_qk, attn_scale_l2, true, pos_b, p, g, lane, args.d_rel, args.rel_extent,
+                    sRel, rel_proj_u32, b, vf0, vf1, vf2, vf3,
+                    m_max[b], l_sum[b], o0[b], o1[b], o2[b], o3[b]);
             }
         }
     }
 
-    // Write per-query split accumulators cleanly using nontemporal SLC-bypassing stores
+    // Write per-query split accumulators using normal cached global stores so reduce hits L2/Infinity Cache
     if (q_h < args.num_heads) {
         G_PTR(float) split_m = reinterpret_cast<G_PTR(float)>(args.split_m_va);
         G_PTR(float) split_l = reinterpret_cast<G_PTR(float)>(args.split_l_va);
@@ -773,10 +811,10 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
             if (static_cast<uint32_t>(b) >= mq) break;
             const uint64_t split_slot = (static_cast<uint64_t>(b) * args.num_heads + q_h) * args.max_splits + s_idx;
             if (lane == 0u) {
-                store_nt_f32(split_m + split_slot, (l_sum[b] > 0.0f) ? m_max[b] : -1.0e30f);
-                store_nt_f32(split_l + split_slot, l_sum[b]);
+                split_m[split_slot] = (l_sum[b] > 0.0f) ? (m_max[b] * kLn2) : -1.0e30f;
+                split_l[split_slot] = l_sum[b];
             }
-            store_nt_f4(split_o + split_slot * kHeadDim + lane * 4u, o0[b], o1[b], o2[b], o3[b]);
+            *reinterpret_cast<G_PTR(f32x4)>(split_o + split_slot * kHeadDim + lane * 4u) = f32x4{o0[b], o1[b], o2[b], o3[b]};
         }
     }
 }
@@ -791,7 +829,7 @@ void hix2_decode_l3_mq4_i8(Hix2DecodeL3MqSplitArgs args) {
     decode_l3_mq_split_impl<false, 4>(args);
 }
 
-extern "C" __global__ __launch_bounds__(96, 2)
+extern "C" __global__ __launch_bounds__(96, 3)
 void hix2_decode_l3_mq8_fp16(Hix2DecodeL3MqSplitArgs args) {
     decode_l3_mq_split_impl<true, 8>(args);
 }
