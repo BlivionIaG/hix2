@@ -922,24 +922,54 @@ pub const VirtualPagePool = struct {
         if (e.tier == .ram) e.tier = .disk;
     }
 
-    fn reclaimCleanRamSlot(self: *VirtualPagePool) void {
+    fn containsPageId(ids: []const PageId, needle: PageId) bool {
+        for (ids) |id| {
+            if (id == needle) return true;
+        }
+        return false;
+    }
+
+    fn reclaimCleanRamSlotExcluding(self: *VirtualPagePool, exclude_pids: []const PageId) !void {
         self.pollCompletions();
         if (self.ram_free_len > 0) return;
-        var picked: ?usize = null;
-        for (self.entries, 0..) |cand, pid| {
-            if (!cand.dirty and cand.has_disk and cand.ram_slot != NONE and cand.transfer == .idle and cand.pin_count == 0) {
-                if (cand.tier == .ram) {
-                    picked = pid;
-                    break;
+
+        for (0..2) |attempt| {
+            var picked: ?usize = null;
+            for (self.entries, 0..) |cand, pid| {
+                const pid_u32: PageId = @intCast(pid);
+                if (containsPageId(exclude_pids, pid_u32)) continue;
+                if (!cand.dirty and cand.has_disk and cand.ram_slot != NONE and cand.transfer == .idle) {
+                    if (cand.tier == .ram and cand.pin_count == 0) {
+                        picked = pid;
+                        break;
+                    }
+                    if (picked == null and cand.tier == .vram) picked = pid;
                 }
-                if (picked == null and cand.tier == .vram) picked = pid;
+            }
+            if (picked) |pid| {
+                const cand = &self.entries[pid];
+                self.freeRamSlot(cand.ram_slot);
+                cand.ram_slot = NONE;
+                if (cand.tier == .ram) cand.tier = .disk;
+                return;
+            }
+            if (attempt == 0) {
+                var waited = false;
+                if (self.inflight_batches.items.len > 0) {
+                    try self.waitBatchTransfer(0);
+                    waited = true;
+                } else {
+                    for (self.inflight_pages.items) |ipid| {
+                        if (self.entries[ipid].transfer == .h2d) {
+                            try self.waitPageTransfer(ipid);
+                            waited = true;
+                            break;
+                        }
+                    }
+                }
+                if (!waited) break;
             }
         }
-        const pid = picked orelse return;
-        const cand = &self.entries[pid];
-        self.freeRamSlot(cand.ram_slot);
-        cand.ram_slot = NONE;
-        if (cand.tier == .ram) cand.tier = .disk;
     }
 
     fn stageDiskToRam(self: *VirtualPagePool, page_id: PageId) !void {
@@ -947,7 +977,7 @@ pub const VirtualPagePool = struct {
         if (e.ram_slot != NONE) return;
         const fd = self.cfg.disk_fd orelse return error.Unsupported;
         if (!e.has_disk) return error.InvalidArgs;
-        if (self.ram_free_len == 0) self.reclaimCleanRamSlot();
+        if (self.ram_free_len == 0) try self.reclaimCleanRamSlotExcluding(&.{page_id});
         const rslot = try self.allocRamSlot();
         errdefer self.freeRamSlot(rslot);
         const dst = self.ramSlotSlice(rslot) orelse return error.Unsupported;
@@ -1044,7 +1074,7 @@ pub const VirtualPagePool = struct {
         return self.vramSlotVa(e.vram_slot);
     }
 
-    fn stageMissingFromDiskBatch(self: *VirtualPagePool, page_ids: []const PageId) !void {
+    fn stageMissingFromDiskBatch(self: *VirtualPagePool, page_ids: []const PageId, allow_partial: bool) !void {
         const fd = self.cfg.disk_fd orelse return;
         var ops = std.ArrayList(DirectIoRing.IoOp).empty;
         defer ops.deinit(self.allocator);
@@ -1066,12 +1096,15 @@ pub const VirtualPagePool = struct {
             const e = &self.entries[pid];
             if (e.tier == .vram or e.transfer != .idle or e.ram_slot != NONE) continue;
             if (!e.has_disk) return error.InvalidArgs;
-            if (self.ram_free_len == 0) self.reclaimCleanRamSlot();
+            if (self.ram_free_len == 0) try self.reclaimCleanRamSlotExcluding(page_ids);
+            if (self.ram_free_len == 0) {
+                if (allow_partial) break;
+                return error.OutOfMemory;
+            }
             const rslot = try self.allocRamSlot();
-            errdefer self.freeRamSlot(rslot);
+            var rslot_owned = true;
+            errdefer if (rslot_owned) self.freeRamSlot(rslot);
             const dst = self.ramSlotSlice(rslot) orelse return error.Unsupported;
-            e.ram_slot = rslot;
-            if (e.tier == .disk) e.tier = .ram;
             try staged_pids.append(self.allocator, pid);
             try ops.append(self.allocator, .{
                 .op = .read,
@@ -1079,6 +1112,9 @@ pub const VirtualPagePool = struct {
                 .len = dst.len,
                 .offset = e.disk_offset,
             });
+            rslot_owned = false;
+            e.ram_slot = rslot;
+            if (e.tier == .disk) e.tier = .ram;
         }
         if (ops.items.len == 0) return;
         if (self.io_ring) |*ir| {
@@ -1169,7 +1205,7 @@ pub const VirtualPagePool = struct {
             }
         }
 
-        try self.stageMissingFromDiskBatch(page_ids);
+        try self.stageMissingFromDiskBatch(page_ids, false);
 
         var miss_pids = std.ArrayList(PageId).empty;
         defer miss_pids.deinit(self.allocator);
@@ -1201,6 +1237,7 @@ pub const VirtualPagePool = struct {
                 out_vas[i] = self.vramSlotVa(e.vram_slot);
                 continue;
             }
+            if (e.ram_slot == NONE) return error.InvalidArgs;
 
             const vslot = try self.allocOrEvictVramSlot();
             e.vram_slot = vslot;
@@ -1272,7 +1309,7 @@ pub const VirtualPagePool = struct {
                 try self.waitPageTransfer(pid);
             }
         }
-        try self.stageMissingFromDiskBatch(page_ids);
+        try self.stageMissingFromDiskBatch(page_ids, true);
 
         var miss_pids = std.ArrayList(PageId).empty;
         defer miss_pids.deinit(self.allocator);
@@ -1284,6 +1321,7 @@ pub const VirtualPagePool = struct {
             if (e.tier == .vram and e.transfer == .idle) continue;
             if (e.transfer == .h2d) continue;
             if (e.vram_slot != NONE) continue;
+            if (e.ram_slot == NONE) continue;
 
             const vslot = try self.allocOrEvictVramSlot();
             e.vram_slot = vslot;
@@ -1602,4 +1640,69 @@ test "DirectIoRing 4KiB O_DIRECT fallback and batched QD=32 write/read round-tri
     try io_ring.waitBatch(opened.fd, &r_ops, pending);
 
     try std.testing.expectEqualSlices(u8, wbuf, rbuf);
+}
+
+test "vpage 3-tier batched disk staging does not steal active batch RAM slots" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_vpage_3tier_batch_ut");
+    defer {
+        const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
+        if (dz) |d| {
+            @memcpy(d, tmp_dir);
+            _ = linux.rmdir(d.ptr);
+            allocator.free(d);
+        }
+        allocator.free(tmp_dir);
+    }
+    const disk_path = try std.fmt.allocPrintSentinel(allocator, "{s}/spill.bin", .{tmp_dir}, 0);
+    defer {
+        _ = linux.unlink(disk_path.ptr);
+        allocator.free(disk_path);
+    }
+    const fd_rc = linux.open(disk_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
+    const fd: linux.fd_t = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+
+    const page_bytes: usize = 4096;
+    const num_pages: usize = 24;
+    var pool = try VirtualPagePool.init(allocator, null, null, .{
+        .page_bytes = page_bytes,
+        .num_pages = num_pages,
+        .num_vram_slots = 10,
+        .num_ram_slots = 12,
+        .disk_fd = fd,
+    });
+    defer pool.deinit();
+
+    var page_buf: [page_bytes]u8 = undefined;
+    for (0..num_pages) |pid| {
+        for (&page_buf, 0..) |*b, off| {
+            b.* = @truncate(pid *% 17 +% off);
+        }
+        const disk_off = @as(u64, pid) * page_bytes;
+        try pwriteExactFd(fd, &page_buf, disk_off);
+        pool.bindDiskPage(@intCast(pid), disk_off);
+        if (pid < 12) {
+            const rs = try pool.allocRamSlot();
+            @memcpy(pool.ramSlotSlice(rs).?, &page_buf);
+            pool.bindRamPage(@intCast(pid), rs, false);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), pool.ram_free_len);
+
+    const req = [_]PageId{ 12, 13, 14, 15, 16, 17, 18, 19 };
+    _ = try pool.prefetchManyH2D(&req);
+    var vas: [req.len]u64 = undefined;
+    try pool.ensureManyResident(&req, null, &vas);
+
+    for (req) |pid| {
+        const vslot = pool.entries[pid].vram_slot;
+        try std.testing.expect(vslot != NONE);
+        const got = pool.vramSlotEmuSlice(vslot).?;
+        for (got, 0..) |b, off| {
+            const exp: u8 = @truncate(@as(usize, pid) *% 17 +% off);
+            try std.testing.expectEqual(exp, b);
+        }
+    }
 }
