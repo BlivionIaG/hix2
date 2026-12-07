@@ -860,6 +860,157 @@ pub fn runTestQwen4E2E(
             cos_sim, eng_i8.total_radix_hits, eng_i8.total_prefill_tokens_saved,
         });
     }
+
+    // 12. Qwen4 QSA Sparse Working-Set Pool E2E Parity (FP16 + INT8_per32)
+    {
+        const modes = [_]KvPagerMod.KvCacheMode{ .fp16, .int8_per32 };
+        var total_hits: u64 = 0;
+        var total_misses: u64 = 0;
+        var total_evictions: u64 = 0;
+        var total_warmups: u64 = 0;
+        var total_blits: u64 = 0;
+
+        for (modes) |mode| {
+            var eng_ref = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+                .max_seq_len = 160,
+                .max_chunk = 128,
+                .max_active_seqs = 2,
+                .served_model_name = "qwen4-e2e-ws-ref",
+                .ple_storage = .ram,
+                .kv_mode = mode,
+                .kv_blocks_per_layer = 32,
+                .qsa_ws_vram_slots = 0,
+                .qsa_ws_indexer_budget_override = 24,
+            });
+            defer eng_ref.deinit();
+
+            var eng_ws = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+                .max_seq_len = 160,
+                .max_chunk = 128,
+                .max_active_seqs = 2,
+                .served_model_name = "qwen4-e2e-ws",
+                .ple_storage = .ram,
+                .kv_mode = mode,
+                .qsa_ws_vram_slots = 10,
+                .qsa_ws_indexer_budget_override = 24,
+            });
+            defer eng_ws.deinit();
+
+            if (eng_ws.kv_pager != null or eng_ws.qsa_ws == null) return error.VerificationFailed;
+
+            var p0: [112]u32 = undefined;
+            var p1: [112]u32 = undefined;
+            for (0..112) |i| {
+                p0[i] = @intCast(1 + (i * 19 + 5) % 120);
+                p1[i] = @intCast(1 + (i * 29 + 13) % 120);
+            }
+
+            const vocab: usize = eng_ref.w.mc.vocab_size;
+            const ref_logits = try allocator.alloc(f32, vocab);
+            defer allocator.free(ref_logits);
+            const ws_logits = try allocator.alloc(f32, vocab);
+            defer allocator.free(ws_logits);
+
+            const rs0 = &eng_ref.slots[0];
+            const rs1 = &eng_ref.slots[1];
+            const ws0 = &eng_ws.slots[0];
+            const ws1 = &eng_ws.slots[1];
+            defer {
+                rs0.history.clearRetainingCapacity();
+                rs1.history.clearRetainingCapacity();
+                ws0.history.clearRetainingCapacity();
+                ws1.history.clearRetainingCapacity();
+            }
+
+            try eng_ref.zeroSlotState(rs0);
+            try eng_ref.zeroSlotState(rs1);
+            try eng_ws.zeroSlotState(ws0);
+            try eng_ws.zeroSlotState(ws1);
+
+            try rs0.history.appendSlice(allocator, &p0);
+            try ws0.history.appendSlice(allocator, &p0);
+            try rs1.history.appendSlice(allocator, &p1);
+            try ws1.history.appendSlice(allocator, &p1);
+
+            // Prefill seq 0 and seq 1, verifying logits rel_l2 and step-0 token parity.
+            const ref_pairs = [_]struct { eng: *Qwen4Engine, sl: *runner.Qwen4SeqSlot, sl_w: *runner.Qwen4SeqSlot, toks: []const u32 }{
+                .{ .eng = eng_ref, .sl = rs0, .sl_w = ws0, .toks = &p0 },
+                .{ .eng = eng_ref, .sl = rs1, .sl_w = ws1, .toks = &p1 },
+            };
+            for (ref_pairs) |rp| {
+                const rt0 = try rp.eng.forwardChunk(rp.sl, rp.toks, 0, true, .{ .max_tokens = 8, .temperature = 0.0 });
+                try rp.eng.scratch_arena.copyOut(device, std.mem.sliceAsBytes(ref_logits), rp.eng.scratch.logits);
+                const wt0 = try eng_ws.forwardChunk(rp.sl_w, rp.toks, 0, true, .{ .max_tokens = 8, .temperature = 0.0 });
+                try eng_ws.scratch_arena.copyOut(device, std.mem.sliceAsBytes(ws_logits), eng_ws.scratch.logits);
+
+                var num: f64 = 0.0;
+                var den: f64 = 0.0;
+                for (ref_logits, ws_logits) |a, b| {
+                    if (!std.math.isFinite(a) or !std.math.isFinite(b)) return error.VerificationFailed;
+                    const da = @as(f64, a) - @as(f64, b);
+                    num += da * da;
+                    den += @as(f64, a) * @as(f64, a);
+                }
+                const rel_l2: f64 = if (den > 0.0) @sqrt(num / den) else @sqrt(num);
+                if (rel_l2 > 1e-6 or rt0 != wt0) {
+                    try out.print("[FAIL] qwen4_qsa_sparse_working_set ({s} prefill): rel_l2={e:.3} ref={d} ws={d}\n", .{ @tagName(mode), rel_l2, rt0, wt0 });
+                    return error.VerificationFailed;
+                }
+                try rp.sl.history.append(allocator, rt0);
+                try rp.sl_w.history.append(allocator, wt0);
+            }
+
+            // Interleaved 6 decode steps across seq 0 and seq 1.
+            for (0..6) |di| {
+                const pos: u32 = @intCast(112 + di);
+                const rt0 = try eng_ref.forwardChunk(rs0, rs0.history.items[pos .. pos + 1], pos, true, .{ .max_tokens = 8, .temperature = 0.0 });
+                const wt0 = try eng_ws.forwardChunk(ws0, ws0.history.items[pos .. pos + 1], pos, true, .{ .max_tokens = 8, .temperature = 0.0 });
+                const rt1 = try eng_ref.forwardChunk(rs1, rs1.history.items[pos .. pos + 1], pos, true, .{ .max_tokens = 8, .temperature = 0.0 });
+                const wt1 = try eng_ws.forwardChunk(ws1, ws1.history.items[pos .. pos + 1], pos, true, .{ .max_tokens = 8, .temperature = 0.0 });
+                if (rt0 != wt0 or rt1 != wt1) {
+                    try out.print("[FAIL] qwen4_qsa_sparse_working_set ({s} decode step={d}): seq0 {d}vs{d} seq1 {d}vs{d}\n", .{
+                        @tagName(mode), di, rt0, wt0, rt1, wt1,
+                    });
+                    return error.VerificationFailed;
+                }
+                try rs0.history.append(allocator, rt0);
+                try ws0.history.append(allocator, wt0);
+                try rs1.history.append(allocator, rt1);
+                try ws1.history.append(allocator, wt1);
+            }
+
+            const ws = &(eng_ws.qsa_ws.?);
+            try ws.pool.checkInvariants();
+            if (ws.pool.stats.misses == 0 or
+                ws.pool.stats.evictions == 0 or
+                ws.pool.stats.warmups_applied == 0 or
+                ws.pool.stats.blits_built == 0 or
+                ws.pool.stats.hits == 0)
+            {
+                try out.print("[FAIL] qwen4_qsa_sparse_working_set ({s} stats): {any}\n", .{ @tagName(mode), ws.pool.stats });
+                return error.VerificationFailed;
+            }
+            total_hits += ws.pool.stats.hits;
+            total_misses += ws.pool.stats.misses;
+            total_evictions += ws.pool.stats.evictions;
+            total_warmups += ws.pool.stats.warmups_applied;
+            total_blits += ws.pool.stats.blits_built;
+
+            try eng_ws.zeroSlotState(ws0);
+            try eng_ws.zeroSlotState(ws1);
+            try ws.pool.checkInvariants();
+            if (ws.pool.freeSlotCount() != 10 or ws.pool.pinnedSlotCount() != 0) {
+                try out.print("[FAIL] qwen4_qsa_sparse_working_set ({s} release): free={d} pinned={d}\n", .{
+                    @tagName(mode), ws.pool.freeSlotCount(), ws.pool.pinnedSlotCount(),
+                });
+                return error.VerificationFailed;
+            }
+        }
+        try out.print(
+            "[PASS] qwen4_qsa_sparse_working_set (fp16+int8_per32, vram_slots=10, exact=14/14, hits={d}, misses={d}, evictions={d}, warmups={d}, blits={d})\n",
+            .{ total_hits, total_misses, total_evictions, total_warmups, total_blits },
+        );
+    }
     try out.flush();
 }
 

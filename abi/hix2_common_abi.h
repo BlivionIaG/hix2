@@ -256,6 +256,8 @@ typedef struct {
 
 #ifdef __cplusplus
 }
+
+static_assert(sizeof(Hix2BlitDesc) == 32, "Hix2BlitDesc size");
 #endif
 
 #endif /* HIX2_COMMON_ABI_H */

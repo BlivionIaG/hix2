@@ -95,6 +95,7 @@ fn printUsage(out: anytype) !void {
         \\  --kv-blocks <n>                 Physical KV blocks per visit (env: HIX2_KV_BLOCKS, default: auto)
         \\  --kv-offload-ram-mb <n>         Pinned Host RAM KV offload pool MiB (env: HIX2_KV_OFFLOAD_RAM_MB, default: 0)
         \\  --kv-offload-disk <path>        Optional KV disk spill file path (env: HIX2_KV_OFFLOAD_DISK)
+        \\  --qsa-ws-vram-slots <n>         Qwen4 sparse QSA working-set VRAM slots (env: HIX2_QSA_WS_VRAM_SLOTS, default: 0=off)
         \\  --moe-offload-vram-mb <n>       MoE expert VRAM pool budget MiB (env: HIX2_MOE_OFFLOAD_VRAM_MB, default: 0)
         \\  --moe-offload-ram-mb <n>        MoE expert Pinned Host RAM MiB (env: HIX2_MOE_OFFLOAD_RAM_MB, default: 0=all)
         \\  --moe-offload-disk <path>       Optional MoE expert disk spill file (env: HIX2_MOE_OFFLOAD_DISK)
@@ -188,6 +189,7 @@ pub fn main(init: std.process.Init) !void {
     var kv_blocks_opt: ?usize = null;
     var kv_offload_ram_mb: usize = 0;
     var kv_offload_disk_path: ?[]const u8 = null;
+    var qsa_ws_vram_slots: u32 = 0;
     var moe_offload_vram_mb: usize = 0;
     var moe_offload_ram_mb: usize = 0;
     var moe_offload_disk_path: ?[]const u8 = null;
@@ -299,6 +301,9 @@ pub fn main(init: std.process.Init) !void {
     };
     if (em.get("HIX2_KV_OFFLOAD_DISK")) |v| if (v.len > 0) {
         kv_offload_disk_path = v;
+    };
+    if (em.get("HIX2_QSA_WS_VRAM_SLOTS")) |v| if (v.len > 0) {
+        qsa_ws_vram_slots = std.fmt.parseInt(u32, v, 10) catch return error.InvalidArgs;
     };
     if (em.get("HIX2_MOE_OFFLOAD_VRAM_MB")) |v| if (v.len > 0) {
         moe_offload_vram_mb = std.fmt.parseInt(usize, v, 10) catch return error.InvalidArgs;
@@ -540,6 +545,9 @@ pub fn main(init: std.process.Init) !void {
             } else {
                 return error.InvalidArgs;
             }
+        } else if (std.mem.eql(u8, arg, "--qsa-ws-vram-slots")) {
+            const wsv = arg_it.next() orelse return error.InvalidArgs;
+            qsa_ws_vram_slots = std.fmt.parseInt(u32, wsv, 10) catch return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--dense-mode")) {
             const dv = arg_it.next() orelse return error.InvalidArgs;
             dense_mode = continuous_batch.parseDenseMode(dv) catch {
@@ -1113,6 +1121,7 @@ pub fn main(init: std.process.Init) !void {
                         .kv_blocks_opt = kv_blocks_opt,
                         .kv_offload_ram_mb = kv_offload_ram_mb,
                         .kv_offload_disk_path = kv_offload_disk_path,
+                        .qsa_ws_vram_slots = qsa_ws_vram_slots,
                         .moe_offload_vram_mb = moe_offload_vram_mb,
                         .moe_offload_ram_mb = moe_offload_ram_mb,
                         .moe_offload_disk_path = moe_offload_disk_path,
@@ -1302,6 +1311,7 @@ test {
     _ = vpage_test;
     _ = kv_offload;
     _ = kv_offload_test;
+    _ = @import("mem/qsa_working_set.zig");
     _ = expert_pager;
     _ = moe_offload_test;
     _ = kv_conv_pager;
