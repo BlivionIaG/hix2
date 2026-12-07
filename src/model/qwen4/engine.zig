@@ -1559,6 +1559,7 @@ pub const Qwen4Engine = struct {
                     .finish_reason = "cancelled",
                     .prompt_tokens = sl.prompt_len,
                     .completion_tokens = sl.generated_count,
+                    .cached_prompt_tokens = sl.cached_prompt_tokens,
                 }) catch {};
                 self.freeSequenceAllRanks(sl.slot_idx);
                 sl.in_use = false;
