@@ -238,7 +238,11 @@ __device__ __forceinline__ void qwen4_v5_fwht_quant_row(
                     const float g = hix2_h_bits2f(gh[i]);
                     const float u = hix2_h_bits2f(uh[i]);
                     const float sig = 1.0f / (1.0f + expf(-g));
-                    float v = hix2_round_f16_f((g * sig) * u);
+                    float sw = (g * sig) * u;
+                    // Match standalone hix2_v5_fwht_quant_i8 double-rounding (v_mul_f32 + v_cvt_f16_f32)
+                    // rather than contracting into single-rounded v_fma_mixlo_f16.
+                    asm volatile("" : "+v"(sw));
+                    float v = hix2_round_f16_f(sw);
                     if (ics != nullptr) v *= hix2_h_bits2f(ics[c]);
                     a[i] = v * hix2_rademacher_sign(HIX2_SEED_COL, col_off + c);
                 }
