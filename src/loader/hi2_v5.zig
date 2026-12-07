@@ -560,14 +560,18 @@ pub fn fillV5DescsFromBlob(
     }
 }
 
-/// Extracts a block-aligned row TP shard `[block_lo .. block_hi)` containing `r_slice` rows
-/// from an `HI2BLOB2` container (`block_hi - block_lo == ceil(r_slice / 64)`), preserving K-first layout.
-pub fn sliceRowShardedV5Blob(
-    allocator: std.mem.Allocator,
-    blob_bytes: []const u8,
+pub const RowBlockRange = struct {
     block_lo: u32,
     block_hi: u32,
     r_slice: u32,
+};
+
+/// Extracts and concatenates one or more 64-row-block-aligned row ranges from each expert
+/// in an `HI2BLOB2` container, preserving K-first layout.
+pub fn sliceRowRangesV5Blob(
+    allocator: std.mem.Allocator,
+    blob_bytes: []const u8,
+    ranges: []const RowBlockRange,
 ) ![]u8 {
     if (blob_bytes.len < @sizeOf(Hi2V5BlobHeader)) return error.InvalidBlob;
     const hdr: *const Hi2V5BlobHeader = @ptrCast(@alignCast(blob_bytes.ptr));
@@ -575,9 +579,20 @@ pub fn sliceRowShardedV5Blob(
     const n_exp: usize = hdr.num_experts;
     const recs: [*]const Hi2V5BlobRecord = @ptrCast(@alignCast(blob_bytes.ptr + @sizeOf(Hi2V5BlobHeader)));
 
-    if (block_hi <= block_lo or r_slice == 0) return error.InvalidRowSlice;
-    const g_slice: usize = block_hi - block_lo;
-    if (g_slice != (r_slice + ROW_GROUP - 1) / ROW_GROUP) return error.InvalidRowSlice;
+    if (ranges.len == 0) return error.InvalidRowSlice;
+    var g_total_u64: u64 = 0;
+    var r_total_u64: u64 = 0;
+    for (ranges, 0..) |rg, ri| {
+        if (rg.block_hi <= rg.block_lo or rg.r_slice == 0) return error.InvalidRowSlice;
+        const g_seg: usize = rg.block_hi - rg.block_lo;
+        if (g_seg != (rg.r_slice + ROW_GROUP - 1) / ROW_GROUP) return error.InvalidRowSlice;
+        if (ri + 1 < ranges.len and (rg.r_slice % ROW_GROUP) != 0) return error.InvalidRowSlice;
+        g_total_u64 += g_seg;
+        r_total_u64 += rg.r_slice;
+    }
+    if (r_total_u64 > std.math.maxInt(u32)) return error.Overflow;
+    const g_total: usize = @intCast(g_total_u64);
+    const r_total: u32 = @intCast(r_total_u64);
 
     var out_slices = try allocator.alloc(RepackedV5Slice, n_exp);
     var initialized: usize = 0;
@@ -589,45 +604,64 @@ pub fn sliceRowShardedV5Blob(
     for (0..n_exp) |e| {
         const rec = recs[e];
         const g_r: usize = (rec.r_total + ROW_GROUP - 1) / ROW_GROUP;
-        const row_start: u32 = block_lo * ROW_GROUP;
-        if (block_hi > g_r or row_start + r_slice > rec.r_total) return error.InvalidRowSlice;
-        if (rec.rot_out > 1 and ((r_slice % rec.rot_out) != 0 or (row_start % rec.rot_out) != 0)) {
-            return error.InvalidRowSlice;
-        }
-
         const src_bo: [*]const u32 = @ptrCast(@alignCast(blob_bytes.ptr + @as(usize, @intCast(rec.block_off_off))));
         const src_bnb = blob_bytes.ptr + @as(usize, @intCast(rec.block_nbits_off));
         const src_codes: [*]const u32 = @ptrCast(@alignCast(blob_bytes.ptr + @as(usize, @intCast(rec.codes_off))));
         const src_rs: [*]const f32 = @ptrCast(@alignCast(blob_bytes.ptr + @as(usize, @intCast(rec.row_scale_off))));
 
-        const bnb = try allocator.alloc(u8, g_slice);
+        var total_words_u64: u64 = 0;
+        for (ranges) |rg| {
+            const row_start: u32 = rg.block_lo * ROW_GROUP;
+            if (rg.block_hi > g_r or row_start + rg.r_slice > rec.r_total) return error.InvalidRowSlice;
+            if (rec.rot_out > 1 and ((rg.r_slice % rec.rot_out) != 0 or (row_start % rec.rot_out) != 0)) {
+                return error.InvalidRowSlice;
+            }
+            total_words_u64 += src_bo[rg.block_hi] - src_bo[rg.block_lo];
+        }
+        if (total_words_u64 > std.math.maxInt(u32)) return error.Overflow;
+
+        const bnb = try allocator.alloc(u8, g_total);
         errdefer allocator.free(bnb);
-        @memcpy(bnb, src_bnb[block_lo..block_hi]);
-        const new_flags = try computeV5Flags(bnb);
-
-        const new_bo = try allocator.alloc(u32, g_slice + 1);
+        const new_bo = try allocator.alloc(u32, g_total + 1);
         errdefer allocator.free(new_bo);
-        const w_base: u32 = src_bo[block_lo];
-        const w_end: u32 = src_bo[block_hi];
-        for (0..g_slice + 1) |gi| new_bo[gi] = src_bo[block_lo + gi] - w_base;
-
-        const codes = try allocator.alloc(u32, w_end - w_base);
+        const codes = try allocator.alloc(u32, @intCast(total_words_u64));
         errdefer allocator.free(codes);
-        @memcpy(codes, src_codes[w_base..w_end]);
+        const rs = try allocator.alloc(f32, r_total);
+        errdefer allocator.free(rs);
 
-        const tail_br: usize = @min(ROW_GROUP, r_slice - @as(u32, @intCast(g_slice - 1)) * ROW_GROUP);
+        new_bo[0] = 0;
+        var g_cur: usize = 0;
+        var w_cur: u32 = 0;
+        var r_cur: usize = 0;
+        for (ranges) |rg| {
+            const g_seg: usize = rg.block_hi - rg.block_lo;
+            @memcpy(bnb[g_cur..][0..g_seg], src_bnb[rg.block_lo..rg.block_hi]);
+            const w_base: u32 = src_bo[rg.block_lo];
+            const w_end: u32 = src_bo[rg.block_hi];
+            for (0..g_seg) |gi| {
+                new_bo[g_cur + gi + 1] = w_cur + (src_bo[rg.block_lo + gi + 1] - w_base);
+            }
+            const seg_words: usize = w_end - w_base;
+            @memcpy(codes[w_cur..][0..seg_words], src_codes[w_base..w_end]);
+            const row_start: usize = @as(usize, rg.block_lo) * ROW_GROUP;
+            @memcpy(rs[r_cur..][0..rg.r_slice], src_rs[row_start..][0..rg.r_slice]);
+            g_cur += g_seg;
+            w_cur += @intCast(seg_words);
+            r_cur += rg.r_slice;
+        }
+
+        const new_flags = try computeV5Flags(bnb);
+        const last_rg = ranges[ranges.len - 1];
+        const last_g_seg: usize = last_rg.block_hi - last_rg.block_lo;
+        const tail_br: usize = @min(ROW_GROUP, last_rg.r_slice - @as(u32, @intCast(last_g_seg - 1)) * ROW_GROUP);
         if (tail_br < ROW_GROUP) {
-            const last_nb = bnb[g_slice - 1];
+            const last_nb = bnb[g_total - 1];
             const wr = try rowWordsV5(rec.k_cols, last_nb);
-            const last_blk = codes[new_bo[g_slice - 1]..new_bo[g_slice]];
+            const last_blk = codes[new_bo[g_total - 1]..new_bo[g_total]];
             for (0..wr) |wi| {
                 for (tail_br..ROW_GROUP) |lr| last_blk[wi * ROW_GROUP + lr] = 0;
             }
         }
-
-        const rs = try allocator.alloc(f32, r_slice);
-        errdefer allocator.free(rs);
-        @memcpy(rs, src_rs[row_start..][0..r_slice]);
 
         var ics: ?[]u16 = null;
         if (rec.inv_col_scale_off != 0) {
@@ -639,13 +673,13 @@ pub fn sliceRowShardedV5Blob(
 
         out_slices[e] = .{
             .allocator = allocator,
-            .r_total = r_slice,
+            .r_total = r_total,
             .k_cols = rec.k_cols,
             .rot_in = rec.rot_in,
             .rot_out = rec.rot_out,
             .flags = new_flags,
             .col_off = rec.col_off,
-            .row_off = rec.row_off + row_start,
+            .row_off = rec.row_off + ranges[0].block_lo * ROW_GROUP,
             .cb2_i8 = rec.cb2_i8,
             .cb3_i8_pos = rec.cb3_i8_pos,
             .cb3_i8_neg = rec.cb3_i8_neg,
@@ -663,6 +697,40 @@ pub fn sliceRowShardedV5Blob(
     for (out_slices[0..initialized]) |*sl| sl.deinit();
     allocator.free(out_slices);
     return res;
+}
+
+/// Extracts a block-aligned row TP shard `[block_lo .. block_hi)` containing `r_slice` rows
+/// from an `HI2BLOB2` container (`block_hi - block_lo == ceil(r_slice / 64)`), preserving K-first layout.
+pub fn sliceRowShardedV5Blob(
+    allocator: std.mem.Allocator,
+    blob_bytes: []const u8,
+    block_lo: u32,
+    block_hi: u32,
+    r_slice: u32,
+) ![]u8 {
+    return sliceRowRangesV5Blob(allocator, blob_bytes, &.{.{
+        .block_lo = block_lo,
+        .block_hi = block_hi,
+        .r_slice = r_slice,
+    }});
+}
+
+/// Extracts a split-half (`[gate | up]` -> `[gate_shard | up_shard]`) row TP shard from each expert
+/// in an `HI2BLOB2` container where each half is `half_rows` rows (`half_rows % 64 == 0`).
+pub fn sliceSplitHalfRowShardedV5Blob(
+    allocator: std.mem.Allocator,
+    blob_bytes: []const u8,
+    half_rows: u32,
+    part_block_lo: u32,
+    part_block_hi: u32,
+    part_r_slice: u32,
+) ![]u8 {
+    if (half_rows == 0 or (half_rows % ROW_GROUP) != 0) return error.InvalidRowSlice;
+    const half_blocks: u32 = half_rows / ROW_GROUP;
+    return sliceRowRangesV5Blob(allocator, blob_bytes, &.{
+        .{ .block_lo = part_block_lo, .block_hi = part_block_hi, .r_slice = part_r_slice },
+        .{ .block_lo = half_blocks + part_block_lo, .block_hi = half_blocks + part_block_hi, .r_slice = part_r_slice },
+    });
 }
 
 /// Extracts a `rot_in`-aligned column TP shard `[k_lo .. k_lo + k_slice)` from an `HI2BLOB2` container.
@@ -715,7 +783,7 @@ pub fn sliceKShardedV5Blob(
         errdefer allocator.free(codes);
         for (0..g_r) |g| {
             const nb = bnb[g];
-            const w_off_k = try rowWordsV5(k_lo, nb);
+            const w_off_k: u32 = if (k_lo == 0) 0 else try rowWordsV5(k_lo, nb);
             const wr_slice = try rowWordsV5(k_slice, nb);
             const src_blk = src_codes[src_bo[g]..src_bo[g + 1]];
             const dst_blk = codes[new_bo[g]..new_bo[g + 1]];

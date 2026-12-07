@@ -218,6 +218,7 @@ pub const Qwen4ServeOpts = struct {
     active_model_cfg: model_config.ModelConfig,
     default_eos_id: ?u32,
     tp_world: u32,
+    gpu_ids: []const u32 = &.{0},
     gpu_mem_util: f64,
     max_seq_len_opt: ?usize,
     prefill_chunk_opt: ?usize,
@@ -248,31 +249,47 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         try out.print("Error: qwen4_moe serving requires --model <dir> or --pack-file <path>\n", .{});
         return error.InvalidArgs;
     };
-    if (opts.tp_world > 1) {
-        try out.print("Error: qwen4_moe currently supports --tp 1 only\n", .{});
+    if (opts.tp_world != 1 and opts.tp_world != 2 and opts.tp_world != 4) {
+        try out.print("Error: qwen4_moe supports --tp 1, 2, or 4 (got {d})\n", .{opts.tp_world});
+        return error.InvalidArgs;
+    }
+    if (opts.topo.num_gpus < opts.tp_world or opts.gpu_ids.len < opts.tp_world) {
+        try out.print("Error: qwen4_moe --tp {d} requires {d} initialized GPUs (got topo={d}, ids={d})\n", .{
+            opts.tp_world,
+            opts.tp_world,
+            opts.topo.num_gpus,
+            opts.gpu_ids.len,
+        });
         return error.InvalidArgs;
     }
     const q4_max_seq: u32 = @intCast(opts.max_seq_len_opt orelse @min(@as(usize, 131_072), opts.active_model_cfg.max_position_embeddings));
     const q4_chunk: u32 = @intCast(opts.prefill_chunk_opt orelse 256);
-    const q4_est = try qwen4_runner.estimateServingVramFromPackEx(opts.allocator, pfp, q4_max_seq, q4_chunk, opts.moe_offload_vram_mb, opts.kv_cache_mode);
-    const vram_util_budget: u64 = @intFromFloat(@as(f64, @floatFromInt(opts.topo.gpus[0].vram_bytes)) * opts.gpu_mem_util);
-    const q4_avail_vram: u64 = if (waitForVramDrain(
-        opts.io,
-        opts.allocator,
-        opts.topo.gpus[0].drm_render_minor,
-        opts.topo.gpus[0].vram_bytes,
-        q4_est.weights_bytes + q4_est.scratch_bytes + q4_est.per_slot_bytes,
-        512 * 1024 * 1024,
-    )) |used|
-        @min(vram_util_budget, (opts.topo.gpus[0].vram_bytes -| used) -| (512 * 1024 * 1024))
-    else
-        vram_util_budget;
+    const q4_est = try qwen4_runner.estimateServingVramFromPackTp(opts.allocator, pfp, q4_max_seq, q4_chunk, opts.moe_offload_vram_mb, opts.kv_cache_mode, opts.tp_world);
+    const active_gpus: usize = @intCast(opts.tp_world);
+    var q4_avail_vram: u64 = std.math.maxInt(u64);
+    for (0..active_gpus) |r| {
+        const g = opts.topo.gpus[r];
+        const util_budget: u64 = @intFromFloat(@as(f64, @floatFromInt(g.vram_bytes)) * opts.gpu_mem_util);
+        const avail_r: u64 = if (waitForVramDrain(
+            opts.io,
+            opts.allocator,
+            g.drm_render_minor,
+            g.vram_bytes,
+            q4_est.weights_bytes + q4_est.scratch_bytes + q4_est.per_slot_bytes,
+            512 * 1024 * 1024,
+        )) |used|
+            @min(util_budget, (g.vram_bytes -| used) -| (512 * 1024 * 1024))
+        else
+            util_budget;
+        q4_avail_vram = @min(q4_avail_vram, avail_r);
+    }
     const q4_fixed = q4_est.weights_bytes + q4_est.scratch_bytes;
     if (q4_fixed + q4_est.per_slot_bytes > q4_avail_vram) {
         try out.print(
-            "Error: insufficient VRAM for Qwen4 context={d} (need >= {d} MiB, budget={d} MiB at util={d:.2}); pass --max-seq-len <n>\n",
+            "Error: insufficient VRAM for Qwen4 context={d} tp={d} (need >= {d} MiB/GPU, budget={d} MiB at util={d:.2}); pass --max-seq-len <n>\n",
             .{
                 q4_max_seq,
+                opts.tp_world,
                 (q4_fixed + q4_est.per_slot_bytes) / (1024 * 1024),
                 q4_avail_vram / (1024 * 1024),
                 opts.gpu_mem_util,
@@ -285,7 +302,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     else
         4;
     const q4_max_seqs: usize = @max(@as(usize, 1), @min(@min(opts.max_active_seqs, 4), q4_fitting_slots));
-    var q4_eng = try qwen4_runner.Qwen4Engine.initFromPack(opts.allocator, opts.io, opts.device, opts.q, opts.sig, opts.hsaco_dir, opts.mem_kind, pfp, .{
+    var q4_eng = try qwen4_runner.Qwen4Engine.initFromPackTp(opts.allocator, opts.io, opts.device, opts.q, opts.sig, opts.hsaco_dir, opts.mem_kind, pfp, .{
         .max_seq_len = q4_max_seq,
         .max_chunk = q4_chunk,
         .max_active_seqs = q4_max_seqs,
@@ -302,7 +319,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .moe_lookahead = opts.moe_lookahead,
         .enable_graphs = opts.enable_graphs,
         .enable_megakernel = opts.enable_megakernel,
-    });
+    }, opts.tp_world, opts.topo, opts.gpu_ids, null);
     defer q4_eng.deinit();
 
     var opt_tok: ?tokenizer.BpeTokenizer = if (opts.tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(opts.allocator, tp) else null;
@@ -325,8 +342,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         const integ = ebpf_monitor.checkHostIntegrity(null, false);
         const vm_t = ebpf_monitor.snapshotTelemetry(opts.io, opts.allocator);
         try out.print(
-            "[hix2-serve] arch=qwen4_moe model={s} layers={d} max_seq_len={d} chunk={d} max_seqs={d} kv={s} ple_storage={s} moe_offload_vram_mb={d} moe_lookahead={} megakernel={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
-            .{ opts.served_model_name, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, @tagName(opts.kv_cache_mode), @tagName(q4_eng.w.ple_storage), opts.moe_offload_vram_mb, opts.moe_lookahead, q4_eng.mega_worker != null, integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
+            "[hix2-serve] arch=qwen4_moe model={s} tp={d} layers={d} max_seq_len={d} chunk={d} max_seqs={d} kv={s} ple_storage={s} moe_offload_vram_mb={d} moe_lookahead={} megakernel={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
+            .{ opts.served_model_name, opts.tp_world, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, @tagName(opts.kv_cache_mode), @tagName(q4_eng.w.ple_storage), opts.moe_offload_vram_mb, opts.moe_lookahead, q4_eng.mega_worker != null, integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
         );
         try serveHttpLoop(opts.allocator, opts.serve_host, opts.serve_port, q4_eng.backend(), tok_ptr, srv_cfg, out);
     }
