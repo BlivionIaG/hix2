@@ -305,6 +305,15 @@ pub const Audio = struct {
 
     /// Embeddings [tokenCount(pcm.len), 2048] f16 for 16 kHz mono f32 samples (device VA, valid until the next call).
     pub fn encode(self: *Audio, allocator: std.mem.Allocator, pcm: []const f32, obs: ?Observer) !u64 {
+        return self.encodeImpl(allocator, pcm, obs, true);
+    }
+
+    /// Async audio encode on the shared AQL queue (caller continues queueing on `self.q`).
+    pub fn encodeAsync(self: *Audio, allocator: std.mem.Allocator, pcm: []const f32) !u64 {
+        return self.encodeImpl(allocator, pcm, null, false);
+    }
+
+    fn encodeImpl(self: *Audio, allocator: std.mem.Allocator, pcm: []const f32, obs: ?Observer, sync_end: bool) !u64 {
         if (pcm.len == 0 or pcm.len > max_samples) return error.AudioTooLong;
         const F = frameCount(pcm.len);
         const W1 = half(F);
@@ -380,7 +389,7 @@ pub const Audio = struct {
         try ops.biasAct(self.p1, self.l1_b, N, out_dim, .gelu);
         try ops.gemm(self.p1, N, out_dim, &.{.{ .w = self.l2_w, .out = self.out, .n = out_dim }});
         try ops.biasAct(self.out, self.l2_b, N, out_dim, .none);
-        try ops.sync();
+        if (sync_end) try ops.sync();
         return self.out;
     }
 };

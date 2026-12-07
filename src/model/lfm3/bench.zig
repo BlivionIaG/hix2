@@ -56,6 +56,23 @@ pub fn runBench(
         try rn.forward(&st, h.va, 1, tokens + @as(u32, @intCast(i % 32)), null);
         dbest = @min(dbest, ms(io, t0));
     }
-    try out.print("  decode step (ctx {d}): {d:.2} ms ({d:.1} tok/s, backbone only)\n", .{ tokens, dbest, 1000.0 / dbest });
+    const w_gb: f64 = @as(f64, @floatFromInt(runner.Runner.layerWeightBytes())) / 1.0e9;
+    try out.print("  decode step (ctx {d}): {d:.2} ms ({d:.1} tok/s, {d:.1} GB/s layer-w, backbone only)\n", .{ tokens, dbest, 1000.0 / dbest, w_gb / (dbest / 1000.0) });
+    var e2e_best: f64 = std.math.inf(f64);
+    const embed_gb: f64 = @as(f64, C.vocab_size) * C.hidden * 2.0 / 1.0e9;
+    var sp_out: [1]u32 = undefined;
+    for (0..iters) |i| {
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        const ref = [_]runner.SeqRef{.{ .st = &st, .start_pos = tokens + @as(u32, @intCast(i % 32)), .rows = 1 }};
+        try rn.forwardBatchAsync(&ref, h.va, null);
+        try rn.sampleRows(h.va, &.{.{}}, &.{0.0}, &sp_out);
+        e2e_best = @min(e2e_best, ms(io, t0));
+    }
+    try out.print("  decode e2e  (ctx {d}): {d:.2} ms ({d:.1} tok/s, {d:.1} GB/s w+lm_head)\n", .{ tokens, e2e_best, 1000.0 / e2e_best, (w_gb + embed_gb) / (e2e_best / 1000.0) });
+    if (std.c.getenv("HIX2_LFM3_PROF")) |v| {
+        if (std.mem.eql(u8, std.mem.span(v), "2")) {
+            try rn.profileDecode(&st, h.va, tokens, out);
+        }
+    }
     try out.flush();
 }

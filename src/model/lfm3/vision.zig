@@ -237,21 +237,38 @@ pub const Vision = struct {
     /// One image: the frame fills both temporal slots.
     pub fn encodeImage(self: *Vision, src: Source, width: u32, height: u32, grid: image_prep.Size) !u64 {
         try self.stageFrame(.{ .src = src, .width = width, .height = height }, grid, 0);
-        return self.encodeStaged(grid.h / patch, grid.w / patch, 1, null);
+        return self.encodeStagedImpl(grid.h / patch, grid.w / patch, 1, null, true);
+    }
+
+    /// Async image encode on the shared AQL queue (caller continues queueing on `self.q`).
+    pub fn encodeImageAsync(self: *Vision, src: Source, width: u32, height: u32, grid: image_prep.Size) !u64 {
+        try self.stageFrame(.{ .src = src, .width = width, .height = height }, grid, 0);
+        return self.encodeStagedImpl(grid.h / patch, grid.w / patch, 1, null, false);
     }
 
     /// One video frame group: `a` and `b` (any source size) fill temporal slot 0 and 1 of a single `grid`.
-    /// `before_second` runs once the first frame is consumed, so a shared decode surface can be refilled for `b`.
+    /// `next` runs once the first frame is consumed, so a single decode surface can be refilled for `b`.
     pub fn encodePair(self: *Vision, a: Frame, grid: image_prep.Size, ctx: *anyopaque, next: *const fn (*anyopaque) anyerror!Frame) !u64 {
         try self.stageFrame(a, grid, 1);
         try self.ops.sync();
         const b = try next(ctx);
         try self.stageFrame(b, grid, 2);
-        return self.encodeStaged(grid.h / patch, grid.w / patch, 1, null);
+        return self.encodeStagedImpl(grid.h / patch, grid.w / patch, 1, null, true);
+    }
+
+    /// Async pair encode when `a` and `b` live in distinct buffers (no inter-frame sync needed on `self.q`).
+    pub fn encodePairDualAsync(self: *Vision, a: Frame, b: Frame, grid: image_prep.Size) !u64 {
+        try self.stageFrame(a, grid, 1);
+        try self.stageFrame(b, grid, 2);
+        return self.encodeStagedImpl(grid.h / patch, grid.w / patch, 1, null, false);
+    }
+
+    fn encodeStaged(self: *Vision, grid_h: u32, grid_w: u32, frames: u32, obs: ?Observer) !u64 {
+        return self.encodeStagedImpl(grid_h, grid_w, frames, obs, true);
     }
 
     /// Runs the tower on the patches already in `px`.
-    fn encodeStaged(self: *Vision, grid_h: u32, grid_w: u32, frames: u32, obs: ?Observer) !u64 {
+    fn encodeStagedImpl(self: *Vision, grid_h: u32, grid_w: u32, frames: u32, obs: ?Observer, sync_end: bool) !u64 {
         const T = grid_h * grid_w;
         const N = T * frames;
         std.debug.assert(N <= self.max_patches and grid_h % merge == 0 and grid_w % merge == 0);
@@ -295,7 +312,7 @@ pub const Vision = struct {
         try ops.biasAct(self.p1, self.l1_b, M, proj_hidden, .gelu);
         try ops.gemm(self.p1, M, proj_hidden, &.{.{ .w = self.l2_w, .out = self.out, .n = out_dim }});
         try ops.biasAct(self.out, self.l2_b, M, out_dim, .none);
-        try self.ops.sync();
+        if (sync_end) try self.ops.sync();
         return self.out;
     }
 };

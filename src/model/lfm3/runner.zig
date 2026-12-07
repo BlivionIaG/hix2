@@ -18,6 +18,7 @@ const C = cfgm.Lfm3Config;
 pub const Kernels = struct {
     embed_gather: hal.KernelDesc,
     rmsnorm: hal.KernelDesc,
+    post_add_rmsnorm: hal.KernelDesc,
     swiglu: hal.KernelDesc,
     short_conv: hal.KernelDesc,
     qk_prep: hal.KernelDesc,
@@ -25,6 +26,7 @@ pub const Kernels = struct {
     attn_combine: hal.KernelDesc,
     attn_tiled: hal.KernelDesc,
     dense_multi: hal.KernelDesc,
+    gemv_f16_multi: hal.KernelDesc,
     argmax_rows: hal.KernelDesc,
     sample: hal.KernelDesc,
     gemm: dense_gemm.Kernels,
@@ -49,6 +51,7 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
     return .{
         .embed_gather = try device.getKernel(blk, "hix2_lfm3_embed_gather_f16"),
         .rmsnorm = try device.getKernel(blk, "hix2_lfm3_rmsnorm_f16"),
+        .post_add_rmsnorm = try device.getKernel(blk, "hix2_lfm3_post_add_rmsnorm_f16"),
         .swiglu = try device.getKernel(blk, "hix2_lfm3_swiglu_f16"),
         .short_conv = try device.getKernel(blk, "hix2_lfm3_short_conv_f16"),
         .qk_prep = try device.getKernel(blk, "hix2_lfm3_qk_prep_f16"),
@@ -56,14 +59,16 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
         .attn_combine = try device.getKernel(blk, "hix2_lfm3_attn_combine_f16"),
         .attn_tiled = try device.getKernel(blk, "hix2_lfm3_attn_tiled_f16"),
         .dense_multi = try device.getKernel(common, "hix2_batched_dense_multi"),
+        .gemv_f16_multi = try device.getKernel(common, "hix2_gemv_f16_multi"),
         .argmax_rows = try device.getKernel(common, "hix2_batched_softcap_argmax"),
         .sample = try device.getKernel(common, "hix2_sample_logits_f32"),
         .gemm = try dense_gemm.Kernels.load(device, gemm),
     };
 }
 
-/// Batches at or above this use the tiled GEMM / tiled attention; below it the decode kernels.
+/// Batches at or above this use tiled attention; GEMMs switch at `gemm_min_m`.
 pub const prefill_min_m: u32 = 8;
+pub const gemm_min_m: u32 = 17;
 
 pub const max_attn_splits: u32 = 16;
 const attn_split_keys: u32 = 256;
@@ -87,6 +92,11 @@ pub fn launchAttn(device: hal.DeviceHAL, q: hal.QueueHandle, k: Kernels, args: a
     const ctx = a.start_pos + a.m_tokens;
     const span = if (a.window != 0) @min(ctx, a.window) else ctx;
     a.n_splits = std.math.clamp((span + attn_split_keys - 1) / attn_split_keys, 1, max_attn_splits);
+    if (a.n_splits == 1) {
+        a.partial_va = 0;
+        try device.submitKernel(q, k.attn_split, .{ 1, a.n_kv, a.m_tokens }, .{ 32 * group, 1, 1 }, 0, std.mem.asBytes(&a), sig);
+        return;
+    }
     try device.submitKernel(q, k.attn_split, .{ a.n_splits, a.n_kv, a.m_tokens }, .{ 32 * group, 1, 1 }, 0, std.mem.asBytes(&a), null);
     try device.submitKernel(q, k.attn_combine, .{ a.m_tokens, a.n_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&a), sig);
 }
@@ -307,6 +317,9 @@ pub const Runner = struct {
     batched: bool,
     bat_conv: bool,
     bat_attn: bool,
+    env_no_batched: bool,
+    env_batch_parts: u8,
+    env_desc_debug: bool,
     batch_n: u32,
     batch_max_ctx: u32,
     // activations
@@ -358,8 +371,15 @@ pub const Runner = struct {
         r.batched = false;
         r.bat_conv = false;
         r.bat_attn = false;
+        r.env_no_batched = std.c.getenv("HIX2_LFM3_NO_BATCHED") != null;
+        r.env_batch_parts = if (std.c.getenv("HIX2_LFM3_BATCH_PARTS")) |v| (std.fmt.parseInt(u8, std.mem.span(v), 10) catch 3) else 3;
+        r.env_desc_debug = std.c.getenv("HIX2_LFM3_DESC_DEBUG") != null;
         r.batch_n = 0;
         r.batch_max_ctx = 0;
+        if (!prof_init) {
+            prof_init = true;
+            prof_enabled = std.c.getenv("HIX2_LFM3_PROF") != null;
+        }
         r.n = (try arena.alloc(M * H * 2, 256)).va;
         r.t1 = (try arena.alloc(M * H * 2, 256)).va;
         r.bcx = (try arena.alloc(M * 3 * H * 2, 256)).va;
@@ -388,9 +408,9 @@ pub const Runner = struct {
     const Proj = struct { w: u64, out: u64, n: u32 };
 
     /// out_i = x * w_i^T for every projection sharing the input `x` [m, k_cols] (f16 out): one fused tiled GEMM
-    /// launch for prefill-sized batches, one fused multi-segment batched GEMV (weights read once per 8 rows) below.
+    /// launch for prefill-sized batches, one fused multi-segment batched GEMV below `gemm_min_m`.
     fn proj(self: *Runner, x: u64, m: u32, k_cols: u32, ps: []const Proj) !void {
-        if (m < prefill_min_m) {
+        if (m < gemm_min_m) {
             var segs: [abi.HIX2_BATCHED_DENSE_MAX_SEGS]abi.Hix2BatchedDenseSeg = undefined;
             for (ps, 0..) |p, i| segs[i] = .{ .x_va = x, .w_va = p.w, .w_scale_va = 0, .out_va = p.out, .n_rows = p.n, .ldx = k_cols, .ldo = p.n, .out_f32 = 0 };
             return self.multi(m, k_cols, segs[0..ps.len]);
@@ -405,10 +425,17 @@ pub const Runner = struct {
         args.num_segs = @intCast(segs.len);
         args.m_batch = m;
         args.k_cols = k_cols;
+        args.use_slc = 1;
         var tiles: u32 = 0;
+        var fp16_only = true;
         for (segs, 0..) |sg, i| {
             args.segs[i] = sg;
             tiles += (sg.n_rows + 3) / 4;
+            if (sg.w_scale_va != 0) fp16_only = false;
+        }
+        if (m == 1 and fp16_only) {
+            try self.device.submitKernel(self.q, self.k.gemv_f16_multi, .{ tiles, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null);
+            return;
         }
         const batch_tiles = (m + abi.HIX2_MAX_BATCH_DECODE - 1) / abi.HIX2_MAX_BATCH_DECODE;
         try self.device.submitKernel(self.q, self.k.dense_multi, .{ tiles, batch_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null);
@@ -420,9 +447,23 @@ pub const Runner = struct {
         try self.device.submitKernel(self.q, self.k.rmsnorm, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null);
     }
 
-    fn convLayer(self: *Runner, refs: []const SeqRef, li: usize, h: u64, m: u32) !void {
+    /// resid += rmsnorm(x) * w_post; out_next = rmsnorm(resid) * w_next.
+    fn postAddRms(self: *Runner, x: u64, w_post: u64, resid: u64, w_next: u64, out_next: u64, m: u32) !void {
+        const args = abi.Hix2Lfm3PostAddRmsNormArgs{
+            .x_va = x,
+            .w_post_va = w_post,
+            .resid_va = resid,
+            .w_next_va = w_next,
+            .out_next_va = out_next,
+            .hidden = C.hidden,
+            .eps = C.eps,
+        };
+        try self.device.submitKernel(self.q, self.k.post_add_rmsnorm, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null);
+    }
+
+    fn convLayer(self: *Runner, refs: []const SeqRef, li: usize, h: u64, m: u32, normed_in: bool, next_norm: u64) !void {
         const l = &self.w.layers[li];
-        try self.rms(h, l.op_norm, 0, self.n, m);
+        if (!normed_in) try self.rms(h, l.op_norm, 0, self.n, m);
         try self.proj(self.n, m, C.hidden, &.{.{ .w = l.in_proj, .out = self.bcx, .n = 3 * C.hidden }});
         if (self.bat_conv) {
             const ca = abi.Hix2Lfm3ShortConvArgs{ .bcx_va = self.bcx, .w_va = l.conv_w, .state_va = 0, .out_va = self.t1, .hidden = C.hidden, .m_tokens = 1, .ksize = C.conv_k, .update_state = 1, .desc_va = self.desc_va, .layer = @intCast(li), .pad = 0 };
@@ -447,15 +488,19 @@ pub const Runner = struct {
             row += r.rows;
         }
         try self.proj(self.t1, m, C.hidden, &.{.{ .w = l.out_proj, .out = self.ao, .n = C.hidden }});
-        try self.rms(self.ao, l.post_op_norm, h, h, m);
+        if (next_norm != 0) {
+            try self.postAddRms(self.ao, l.post_op_norm, h, next_norm, self.n, m);
+        } else {
+            try self.rms(self.ao, l.post_op_norm, h, h, m);
+        }
     }
 
-    fn attnLayer(self: *Runner, refs: []const SeqRef, li: usize, h: u64, m: u32) !void {
+    fn attnLayer(self: *Runner, refs: []const SeqRef, li: usize, h: u64, m: u32, normed_in: bool, next_norm: u64) !void {
         const l = &self.w.layers[li];
         const sliding = C.kinds[li] == .sliding_attn;
         const qd: u32 = C.n_q * C.head_dim;
         const kd: u32 = C.n_kv * C.head_dim;
-        try self.rms(h, l.op_norm, 0, self.n, m);
+        if (!normed_in) try self.rms(h, l.op_norm, 0, self.n, m);
         try self.proj(self.n, m, C.hidden, &.{
             .{ .w = l.q_proj, .out = self.qb, .n = qd },
             .{ .w = l.k_proj, .out = self.kb, .n = kd },
@@ -465,23 +510,55 @@ pub const Runner = struct {
         if (self.bat_attn) {
             const n = self.batch_n;
             const pa = abi.Hix2Lfm3QkPrepArgs{
-                .q_va = self.qb, .k_va = self.kb, .v_va = self.vb, .q_norm_w_va = l.q_norm, .k_norm_w_va = l.k_norm, .q_out_va = self.qo,
-                .k_cache_va = 0, .v_cache_va = 0, .block_table_va = 0, .page_size = page_size, .start_pos = 0, .n_q = C.n_q, .n_kv = C.n_kv, .head_dim = C.head_dim,
+                .q_va = self.qb,
+                .k_va = self.kb,
+                .v_va = self.vb,
+                .q_norm_w_va = l.q_norm,
+                .k_norm_w_va = l.k_norm,
+                .q_out_va = self.qo,
+                .k_cache_va = 0,
+                .v_cache_va = 0,
+                .block_table_va = 0,
+                .page_size = page_size,
+                .start_pos = 0,
+                .n_q = C.n_q,
+                .n_kv = C.n_kv,
+                .head_dim = C.head_dim,
                 .rope_angles = if (sliding) C.sliding_rope_angles else C.full_rope_angles,
                 .rope_theta = if (sliding) C.sliding_theta else C.full_theta,
-                .eps = C.eps, .desc_va = self.desc_va, .layer = @intCast(li), .pad = 0,
+                .eps = C.eps,
+                .desc_va = self.desc_va,
+                .layer = @intCast(li),
+                .pad = 0,
             };
             try self.device.submitKernel(self.q, self.k.qk_prep, .{ n, C.n_q + 2 * C.n_kv, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&pa), null);
             const span = if (sliding) @min(self.batch_max_ctx, C.sliding_window) else self.batch_max_ctx;
+            const n_splits = std.math.clamp((span + attn_split_keys - 1) / attn_split_keys, 1, max_attn_splits);
             const aa = abi.Hix2Lfm3AttnArgs{
-                .q_va = self.qo, .k_cache_va = 0, .v_cache_va = 0, .gate_va = self.gate, .out_va = self.ao, .block_table_va = 0, .page_size = page_size, .start_pos = 0,
-                .n_q = C.n_q, .n_kv = C.n_kv, .head_dim = C.head_dim, .window = if (sliding) C.sliding_window else 0, .m_tokens = n,
-                .n_splits = std.math.clamp((span + attn_split_keys - 1) / attn_split_keys, 1, max_attn_splits),
-                .partial_va = self.attn_partial, .desc_va = self.desc_va, .layer = @intCast(li), .pad = 0,
+                .q_va = self.qo,
+                .k_cache_va = 0,
+                .v_cache_va = 0,
+                .gate_va = self.gate,
+                .out_va = self.ao,
+                .block_table_va = 0,
+                .page_size = page_size,
+                .start_pos = 0,
+                .n_q = C.n_q,
+                .n_kv = C.n_kv,
+                .head_dim = C.head_dim,
+                .window = if (sliding) C.sliding_window else 0,
+                .m_tokens = n,
+                .n_splits = n_splits,
+                .partial_va = if (n_splits == 1) 0 else self.attn_partial,
+                .desc_va = self.desc_va,
+                .layer = @intCast(li),
+                .pad = 0,
             };
             const group = C.n_q / C.n_kv;
             try self.device.submitKernel(self.q, self.k.attn_split, .{ aa.n_splits, C.n_kv, n }, .{ 32 * group, 1, 1 }, 0, std.mem.asBytes(&aa), null);
-            try self.device.submitKernel(self.q, self.k.attn_combine, .{ n, C.n_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&aa), null);
+            if (n_splits > 1) {
+                try self.device.submitKernel(self.q, self.k.attn_combine, .{ n, C.n_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&aa), null);
+            }
         }
         var row: u64 = 0;
         for (if (self.bat_attn) refs[0..0] else refs) |r| {
@@ -532,12 +609,16 @@ pub const Runner = struct {
             row += r.rows;
         }
         try self.proj(self.ao, m, qd, &.{.{ .w = l.o_proj, .out = self.t1, .n = C.hidden }});
-        try self.rms(self.t1, l.post_op_norm, h, h, m);
+        if (next_norm != 0) {
+            try self.postAddRms(self.t1, l.post_op_norm, h, next_norm, self.n, m);
+        } else {
+            try self.rms(self.t1, l.post_op_norm, h, h, m);
+        }
     }
 
-    fn mlp(self: *Runner, li: usize, h: u64, m: u32) !void {
+    fn mlp(self: *Runner, li: usize, h: u64, m: u32, normed_in: bool, next_norm: u64) !void {
         const l = &self.w.layers[li];
-        try self.rms(h, l.ffn_norm, 0, self.n, m);
+        if (!normed_in) try self.rms(h, l.ffn_norm, 0, self.n, m);
         try self.proj(self.n, m, C.hidden, &.{
             .{ .w = l.w1, .out = self.ma, .n = C.inter },
             .{ .w = l.w3, .out = self.mb, .n = C.inter },
@@ -546,19 +627,17 @@ pub const Runner = struct {
         const sa = abi.Hix2Lfm3SwigluArgs{ .a_va = self.ma, .b_va = self.mb, .out_va = self.ms, .n = total };
         try self.device.submitKernel(self.q, self.k.swiglu, .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null);
         try self.proj(self.ms, m, C.inter, &.{.{ .w = l.w2, .out = self.t1, .n = C.hidden }});
-        try self.rms(self.t1, l.post_ffn_norm, h, h, m);
+        if (next_norm != 0) {
+            try self.postAddRms(self.t1, l.post_ffn_norm, h, next_norm, self.n, m);
+        } else {
+            try self.rms(self.t1, l.post_ffn_norm, h, h, m);
+        }
     }
 
-    /// Runs all layers over the rows of `h` ([sum(rows), hidden] f16, updated in place). Row blocks follow `refs`
-    /// in order: a prefill chunk of one sequence, or one decode row per sequence. Dense work is batched over all
-    /// rows; conv state, K/V write and attention run per sequence ref.
-    pub fn forwardBatch(self: *Runner, refs: []const SeqRef, h: u64, obs: ?Observer) !void {
-        if (!prof_init) {
-            prof_init = true;
-            prof_enabled = std.c.getenv("HIX2_LFM3_PROF") != null;
-        }
+    /// Queues all layers over the rows of `h` without trailing sync (unless `obs != null`).
+    /// Call `sync()` or `sampleRows()` afterward before reading results on host.
+    pub fn forwardBatchAsync(self: *Runner, refs: []const SeqRef, h: u64, obs: ?Observer) !void {
         const t0 = nowNs();
-        defer if (prof_enabled and obs == null and refs.len > 0 and refs[0].rows == 1) profStep(t0, nowNs());
         var m: u32 = 0;
         var all_decode = refs.len >= 2 and refs.len <= @min(self.max_batch, 16);
         for (refs) |r| {
@@ -566,10 +645,9 @@ pub const Runner = struct {
             if (r.rows != 1) all_decode = false;
         }
         std.debug.assert(m <= self.max_m);
-        self.batched = all_decode and std.c.getenv("HIX2_LFM3_NO_BATCHED") == null;
-        const parts: u8 = if (std.c.getenv("HIX2_LFM3_BATCH_PARTS")) |v| (std.fmt.parseInt(u8, std.mem.span(v), 10) catch 3) else 3;
-        self.bat_conv = self.batched and parts & 1 != 0;
-        self.bat_attn = self.batched and parts & 2 != 0;
+        self.batched = all_decode and !self.env_no_batched;
+        self.bat_conv = self.batched and self.env_batch_parts & 1 != 0;
+        self.bat_attn = self.batched and self.env_batch_parts & 2 != 0;
         if (self.batched) {
             var descs: [16]abi.Hix2Lfm3SeqDesc = undefined;
             var max_ctx: u32 = 0;
@@ -591,26 +669,188 @@ pub const Runner = struct {
             // Posted-write flush: the descriptor must be visible to the GPU before the first batched launch reads it.
             var flush: [8]u8 = undefined;
             try self.device.copyD2H(&flush, self.buf, @intCast(self.desc_va - self.buf.va));
-            if (std.c.getenv("HIX2_LFM3_DESC_DEBUG") != null) {
+            if (self.env_desc_debug) {
                 var back: [16]abi.Hix2Lfm3SeqDesc = undefined;
                 try self.device.copyD2H(std.mem.sliceAsBytes(back[0..refs.len]), self.buf, @intCast(self.desc_va - self.buf.va));
                 for (back[0..refs.len], 0..) |d, i| std.debug.print("[desc] seq {d}: conv0=0x{x} k2=0x{x} bt=0x{x} pos={d} (host conv0=0x{x}) sizeof={d} desc_va=0x{x}\n", .{ i, d.conv_state[0], d.k_cache[2], d.block_table, d.start_pos, descs[i].conv_state[0], @sizeOf(abi.Hix2Lfm3SeqDesc), self.desc_va });
             }
         }
+        const fuse_norms = (obs == null);
+        if (fuse_norms) {
+            try self.rms(h, self.w.layers[0].op_norm, 0, self.n, m);
+        }
         for (0..C.layers) |li| {
+            const ffn_w = if (fuse_norms) self.w.layers[li].ffn_norm else 0;
+            const next_op_w = if (fuse_norms and li + 1 < C.layers) self.w.layers[li + 1].op_norm else 0;
             switch (C.kinds[li]) {
-                .conv => try self.convLayer(refs, li, h, m),
-                .full_attn, .sliding_attn => try self.attnLayer(refs, li, h, m),
+                .conv => try self.convLayer(refs, li, h, m, fuse_norms, ffn_w),
+                .full_attn, .sliding_attn => try self.attnLayer(refs, li, h, m, fuse_norms, ffn_w),
             }
-            try self.mlp(li, h, m);
+            try self.mlp(li, h, m, fuse_norms, next_op_w);
             if (obs) |o| {
                 try self.sync();
                 try o.on_layer(o.ctx, @intCast(li), h, m);
             }
         }
-        const t1 = nowNs();
+        if (prof_enabled and obs == null and refs.len > 0 and refs[0].rows == 1) prof_submit += nowNs() - t0;
+    }
+
+    /// Runs all layers over the rows of `h` ([sum(rows), hidden] f16, updated in place). Row blocks follow `refs`
+    /// in order: a prefill chunk of one sequence, or one decode row per sequence.
+    pub fn forwardBatch(self: *Runner, refs: []const SeqRef, h: u64, obs: ?Observer) !void {
+        const t0 = nowNs();
+        try self.forwardBatchAsync(refs, h, obs);
         try self.sync();
-        prof_submit += t1 - t0;
+        if (prof_enabled and obs == null and refs.len > 0 and refs[0].rows == 1) profStep(t0, nowNs());
+    }
+
+    pub fn recordDecodeProf(self: *Runner, t0_ns: u64) void {
+        _ = self;
+        if (prof_enabled) profStep(t0_ns, nowNs());
+    }
+
+    pub fn layerWeightBytes() usize {
+        var total: usize = 0;
+        const h: usize = C.hidden;
+        const it: usize = C.inter;
+        const qd: usize = @as(usize, C.n_q) * C.head_dim;
+        const kd: usize = @as(usize, C.n_kv) * C.head_dim;
+        for (C.kinds) |kd_kind| {
+            total += (3 * it * h + 4 * h) * 2;
+            total += switch (kd_kind) {
+                .conv => (3 * h * h + h * C.conv_k + h * h) * 2,
+                .full_attn, .sliding_attn => (qd * h + 2 * kd * h + h * qd + @as(usize, C.n_q) * h + 2 * C.head_dim) * 2,
+            };
+        }
+        return total;
+    }
+
+    /// Synced per-op breakdown of 1 decode step at `pos` + `lm_head` (`HIX2_LFM3_PROF=2`).
+    pub fn profileDecode(self: *Runner, st: *const SeqState, h: u64, pos: u32, out: *std.Io.Writer) !void {
+        const ref = [_]SeqRef{.{ .st = st, .start_pos = pos, .rows = 1 }};
+        const dt = struct {
+            fn f(r: *Runner, t0: u64) !f64 {
+                try r.sync();
+                return @as(f64, @floatFromInt(nowNs() - t0)) / 1.0e6;
+            }
+        }.f;
+        var rms_ms: f64 = 0;
+        var op_gemv_ms: f64 = 0;
+        var mlp_gemv_ms: f64 = 0;
+        var conv_ms: f64 = 0;
+        var qk_ms: f64 = 0;
+        var attn_ms: f64 = 0;
+        var swiglu_ms: f64 = 0;
+        for (0..C.layers) |li| {
+            const l = &self.w.layers[li];
+            var t0 = nowNs();
+            try self.rms(h, l.op_norm, 0, self.n, 1);
+            rms_ms += try dt(self, t0);
+            switch (C.kinds[li]) {
+                .conv => {
+                    t0 = nowNs();
+                    try self.proj(self.n, 1, C.hidden, &.{.{ .w = l.in_proj, .out = self.bcx, .n = 3 * C.hidden }});
+                    op_gemv_ms += try dt(self, t0);
+                    t0 = nowNs();
+                    const ca = abi.Hix2Lfm3ShortConvArgs{ .bcx_va = self.bcx, .w_va = l.conv_w, .state_va = st.conv[li].va, .out_va = self.t1, .hidden = C.hidden, .m_tokens = 1, .ksize = C.conv_k, .update_state = 0, .desc_va = 0, .layer = 0, .pad = 0 };
+                    try self.device.submitKernel(self.q, self.k.short_conv, .{ (C.hidden + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ca), null);
+                    conv_ms += try dt(self, t0);
+                    t0 = nowNs();
+                    try self.proj(self.t1, 1, C.hidden, &.{.{ .w = l.out_proj, .out = self.ao, .n = C.hidden }});
+                    op_gemv_ms += try dt(self, t0);
+                },
+                .full_attn, .sliding_attn => {
+                    const sliding = C.kinds[li] == .sliding_attn;
+                    const qd: u32 = C.n_q * C.head_dim;
+                    const kd: u32 = C.n_kv * C.head_dim;
+                    t0 = nowNs();
+                    try self.proj(self.n, 1, C.hidden, &.{
+                        .{ .w = l.q_proj, .out = self.qb, .n = qd },
+                        .{ .w = l.k_proj, .out = self.kb, .n = kd },
+                        .{ .w = l.v_proj, .out = self.vb, .n = kd },
+                        .{ .w = l.gate_proj, .out = self.gate, .n = C.n_q },
+                    });
+                    op_gemv_ms += try dt(self, t0);
+                    t0 = nowNs();
+                    const pa = abi.Hix2Lfm3QkPrepArgs{
+                        .q_va = self.qb,
+                        .k_va = self.kb,
+                        .v_va = self.vb,
+                        .q_norm_w_va = l.q_norm,
+                        .k_norm_w_va = l.k_norm,
+                        .q_out_va = self.qo,
+                        .k_cache_va = st.k_cache[li],
+                        .v_cache_va = st.v_cache[li],
+                        .block_table_va = st.block_table,
+                        .page_size = page_size,
+                        .start_pos = pos,
+                        .n_q = C.n_q,
+                        .n_kv = C.n_kv,
+                        .head_dim = C.head_dim,
+                        .rope_angles = if (sliding) C.sliding_rope_angles else C.full_rope_angles,
+                        .rope_theta = if (sliding) C.sliding_theta else C.full_theta,
+                        .eps = C.eps,
+                        .desc_va = 0,
+                        .layer = 0,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernel(self.q, self.k.qk_prep, .{ 1, C.n_q + 2 * C.n_kv, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&pa), null);
+                    qk_ms += try dt(self, t0);
+                    t0 = nowNs();
+                    const aa = abi.Hix2Lfm3AttnArgs{
+                        .q_va = self.qo,
+                        .k_cache_va = st.k_cache[li],
+                        .v_cache_va = st.v_cache[li],
+                        .gate_va = self.gate,
+                        .out_va = self.ao,
+                        .block_table_va = st.block_table,
+                        .page_size = page_size,
+                        .start_pos = pos,
+                        .n_q = C.n_q,
+                        .n_kv = C.n_kv,
+                        .head_dim = C.head_dim,
+                        .window = if (sliding) C.sliding_window else 0,
+                        .m_tokens = 1,
+                        .n_splits = 0,
+                        .partial_va = self.attn_partial,
+                        .desc_va = 0,
+                        .layer = 0,
+                        .pad = 0,
+                    };
+                    try launchAttn(self.device, self.q, self.k, aa, null);
+                    attn_ms += try dt(self, t0);
+                    t0 = nowNs();
+                    try self.proj(self.ao, 1, qd, &.{.{ .w = l.o_proj, .out = self.t1, .n = C.hidden }});
+                    op_gemv_ms += try dt(self, t0);
+                },
+            }
+            const op_out = if (C.kinds[li] == .conv) self.ao else self.t1;
+            t0 = nowNs();
+            try self.rms(op_out, l.post_op_norm, h, h, 1);
+            rms_ms += try dt(self, t0);
+            t0 = nowNs();
+            try self.rms(h, l.ffn_norm, 0, self.n, 1);
+            rms_ms += try dt(self, t0);
+            t0 = nowNs();
+            try self.proj(self.n, 1, C.hidden, &.{ .{ .w = l.w1, .out = self.ma, .n = C.inter }, .{ .w = l.w3, .out = self.mb, .n = C.inter } });
+            mlp_gemv_ms += try dt(self, t0);
+            t0 = nowNs();
+            const sa = abi.Hix2Lfm3SwigluArgs{ .a_va = self.ma, .b_va = self.mb, .out_va = self.ms, .n = C.inter };
+            try self.device.submitKernel(self.q, self.k.swiglu, .{ (C.inter + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null);
+            swiglu_ms += try dt(self, t0);
+            t0 = nowNs();
+            try self.proj(self.ms, 1, C.inter, &.{.{ .w = l.w2, .out = self.t1, .n = C.hidden }});
+            mlp_gemv_ms += try dt(self, t0);
+            t0 = nowNs();
+            try self.rms(self.t1, l.post_ffn_norm, h, h, 1);
+            rms_ms += try dt(self, t0);
+        }
+        const t_lm0 = nowNs();
+        var sp_tok: [1]u32 = undefined;
+        try self.sampleRows(h, &.{.{}}, &.{0.0}, &sp_tok);
+        const lm_ms = @as(f64, @floatFromInt(nowNs() - t_lm0)) / 1.0e6;
+        _ = ref;
+        try out.print("  [prof ctx {d}] rms={d:.2}ms op_gemv={d:.2}ms conv={d:.2}ms qk={d:.2}ms attn={d:.2}ms mlp_gemv={d:.2}ms swiglu={d:.2}ms lm+argmax={d:.2}ms\n", .{ pos, rms_ms, op_gemv_ms, conv_ms, qk_ms, attn_ms, mlp_gemv_ms, swiglu_ms, lm_ms });
     }
 
     /// One sequence: tokens at `start_pos..start_pos+m`.
@@ -626,9 +866,14 @@ pub const Runner = struct {
         try self.device.submitKernel(self.q, self.k.embed_gather, .{ @intCast(ids.len), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a), null);
     }
 
+    /// Queued `out = embedding_norm(h)` without trailing sync.
+    pub fn finalNormAsync(self: *Runner, h: u64, out: u64, m: u32) !void {
+        try self.rms(h, self.w.embed_norm, 0, out, m);
+    }
+
     /// `out = embedding_norm(h)` for [m, hidden] rows (HF reports the last hidden state in this form).
     pub fn finalNorm(self: *Runner, h: u64, out: u64, m: u32) !void {
-        try self.rms(h, self.w.embed_norm, 0, out, m);
+        try self.finalNormAsync(h, out, m);
         try self.sync();
     }
 

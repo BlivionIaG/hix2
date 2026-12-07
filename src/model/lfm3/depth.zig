@@ -159,8 +159,13 @@ pub const Depth = struct {
         return self.s;
     }
 
-    /// One MaskGIT pass: `codes_in[k]` = revealed code or -1. Returns VA of logits [12][2017] f16 (after `ops.sync`).
+    /// One MaskGIT pass over all 12 codebooks. Returns VA of logits [12][2017] f16 (after `ops.sync`).
     pub fn pass(self: *Depth, codes_in: *const [num_codebooks]i32) !u64 {
+        return self.passMasked(codes_in, 0x0FFF);
+    }
+
+    /// MaskGIT pass evaluating final emb_norm + tied-head GEMV only for codebooks set in `active_mask`.
+    pub fn passMasked(self: *Depth, codes_in: *const [num_codebooks]i32, active_mask: u16) !u64 {
         const ops = &self.ops;
         try self.device.copyH2D(self.base, @intCast(self.codes - self.base.va), std.mem.sliceAsBytes(codes_in));
         var za = abi.Hix2Lfm3DepthZArgs{ .s_va = self.s, .mask_va = self.mask, .codes_va = self.codes, .out_va = self.x, .emb_va = undefined, .width = width, .pad = 0 };
@@ -185,10 +190,30 @@ pub const Depth = struct {
             try ops.mlp(self.x, .{ .ffn_norm = l.ffn_norm, .w1 = l.w1, .w3 = l.w3, .w2 = l.w2 }, .{ .n = self.n, .ma = self.ma, .mb = self.mb, .ms = self.ms, .t = self.t2 }, T, width, inter, eps);
         }
         try ops.rms(self.x, self.final_norm, self.n, T, width, eps);
+        var segs: [num_codebooks]abi.Hix2BatchedDenseSeg = undefined;
+        var n_segs: usize = 0;
         for (0..num_codebooks) |k| {
+            if ((active_mask & (@as(u16, 1) << @intCast(k))) == 0) continue;
             const row = self.n + @as(u64, k) * width * 2;
-            try ops.rms(row, self.emb_norm[k], self.cn + @as(u64, k) * width * 2, 1, width, eps);
-            try ops.gemm(self.cn + @as(u64, k) * width * 2, 1, width, &.{.{ .w = self.emb[k], .out = self.logits + @as(u64, k) * vocab * 2, .n = vocab }});
+            const cn_k = self.cn + @as(u64, k) * width * 2;
+            try ops.rms(row, self.emb_norm[k], cn_k, 1, width, eps);
+            segs[n_segs] = .{
+                .x_va = cn_k,
+                .w_va = self.emb[k],
+                .w_scale_va = 0,
+                .out_va = self.logits + @as(u64, k) * vocab * 2,
+                .n_rows = vocab,
+                .ldx = width,
+                .ldo = vocab,
+                .out_f32 = 0,
+            };
+            n_segs += 1;
+        }
+        var off: usize = 0;
+        while (off < n_segs) {
+            const take = @min(abi.HIX2_BATCHED_DENSE_MAX_SEGS, n_segs - off);
+            try ops.multiGemv(1, width, segs[off..][0..take]);
+            off += take;
         }
         try ops.sync();
         return self.logits;
@@ -201,7 +226,9 @@ pub const Depth = struct {
         var codes: [num_codebooks]i32 = @splat(-1);
         var host: [num_codebooks * vocab]u16 = undefined;
         for (0..passes) |p| {
-            const lg = try self.pass(&codes);
+            var mask: u16 = 0;
+            for (perm[p * 4 ..][0..4]) |k| mask |= @as(u16, 1) << @intCast(k);
+            const lg = try self.passMasked(&codes, mask);
             try self.device.copyD2H(std.mem.sliceAsBytes(&host), self.base, @intCast(lg - self.base.va));
             for (perm[p * 4 ..][0..4]) |k| {
                 out[k] = sampleCodebook(host[@as(usize, k) * vocab ..][0..vocab], k, hist, samp, rng);
