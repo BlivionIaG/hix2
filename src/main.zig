@@ -131,7 +131,7 @@ fn printUsage(out: anytype) !void {
         \\  --concurrency | --bench-attn | --bench-decode-l3 | --vision | --bench-sched
         \\  --test-graphs | --bench-16k1k
         \\  --test-spec [dspark] | --test-loader --model-dir <dir> | --test-real-inkling2 | --test-real-qwen4
-        \\  --test-server | --test-p2p | --test-tp | --test-ebpf | --test-vpage | --test-kv-offload | --test-moe-offload | --test-hi2v5 | --test-qwen4 | --test-qwen4-e2e
+        \\  --test-server | --test-p2p | --test-tp | --test-ebpf | --test-vpage | --test-kv-offload | --test-moe-offload | --test-hi2v5 | --test-qwen4 | --test-qwen4-e2e | --test-qwen4-megakernel
         \\  --prefill-len <n> | --iters <n> | --ref <path>
         \\  -h, --help                      Show this help message
         \\
@@ -225,6 +225,7 @@ pub fn main(init: std.process.Init) !void {
     var run_test_qwen4_e2e = false;
     var run_test_graphs = false;
     var run_bench_16k1k = false;
+    var run_test_qwen4_megakernel = false;
 
     // Populate defaults from HIX2_* environment variables (CLI flags override these).
     const em = init.environ_map;
@@ -652,17 +653,19 @@ pub fn main(init: std.process.Init) !void {
             run_test_graphs = true;
         } else if (std.mem.eql(u8, arg, "--bench-16k1k")) {
             run_bench_16k1k = true;
+        } else if (std.mem.eql(u8, arg, "--test-qwen4-megakernel")) {
+            run_test_qwen4_megakernel = true;
         } else {
             try out.print("Unknown argument: {s} (use --help)\n", .{arg});
             return error.InvalidArgs;
         }
     }
 
-    const run_smoke = explicit_smoke or (!run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_graphs and !run_bench_16k1k and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_loader and pack_model_dir == null and test_hf_repo == null);
+    const run_smoke = explicit_smoke or (!run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_graphs and !run_bench_16k1k and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_qwen4_megakernel and !run_test_loader and pack_model_dir == null and test_hf_repo == null);
 
     if (test_hf_repo) |hf_repo| {
         try model_resolver.runHfSelfTest(allocator, io, em, hf_repo, revision_opt, hf_token_opt, cache_dir_opt, out);
-        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_graphs and !run_bench_16k1k and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and pack_model_dir == null) {
+        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_graphs and !run_bench_16k1k and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_qwen4_megakernel and pack_model_dir == null) {
             return;
         }
     }
@@ -678,7 +681,7 @@ pub fn main(init: std.process.Init) !void {
             try out.print("[prune] removed {d} safetensors file(s), freed {d} MiB\n", .{ st.files_removed, st.bytes_freed / (1024 * 1024) });
         }
         try out.flush();
-        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_graphs and !run_bench_16k1k and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e) {
+        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_graphs and !run_bench_16k1k and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_qwen4_megakernel) {
             return;
         }
         if (pack_file_path == null) pack_file_path = pout;
@@ -689,7 +692,7 @@ pub fn main(init: std.process.Init) !void {
         if (tokenizer_path) |tp| {
             try tokenizer.runTokenizerSelfTest(allocator, tp, out);
         }
-        if (!run_smoke and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e) {
+        if (!run_smoke and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_qwen4_megakernel) {
             return;
         }
     }
@@ -1128,6 +1131,7 @@ pub fn main(init: std.process.Init) !void {
                         .moe_offload_disk_path = moe_offload_disk_path,
                         .moe_lookahead = moe_lookahead,
                         .enable_graphs = enable_graphs,
+                        .enable_megakernel = enable_megakernel,
                         .max_conns = max_conns,
                         .max_header_kb = max_header_kb,
                         .max_body_mb = max_body_mb,
@@ -1283,6 +1287,9 @@ pub fn main(init: std.process.Init) !void {
     if (run_test_qwen4_e2e) {
         try qwen4_e2e_test.runTestQwen4E2E(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
+    if (run_test_qwen4_megakernel) {
+        try qwen4_e2e_test.runTestQwen4Megakernel(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+    }
 
     if (run_test_ebpf) {
         const bpf_path: []const u8 = if (std.Io.Dir.cwd().statFile(io, "zig-out/ebpf/kfd_watch.bpf.o", .{})) |_|
@@ -1353,6 +1360,7 @@ test {
     _ = qwen4_runner;
     _ = qwen4_test;
     _ = qwen4_e2e_test;
+    _ = @import("model/qwen4/megakernel.zig");
     _ = model_pack;
     _ = pack_inkling2;
     _ = pack_inkling2_test;

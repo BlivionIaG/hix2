@@ -20,6 +20,7 @@ const api = @import("../../server/openai_anthropic.zig");
 const io_uring_http = @import("../../server/io_uring_http.zig");
 const qwen4_cfg = @import("config.zig");
 const ngram = @import("ngram.zig");
+const megakernel = @import("megakernel.zig");
 
 comptime {
     if (@sizeOf(abi.Hix2Qwen4QsaPrepArgs) != 112) @compileError("Hix2Qwen4QsaPrepArgs size mismatch");
@@ -46,6 +47,7 @@ pub const Qwen4EngineConfig = struct {
     moe_offload_ram_slots_per_layer: usize = 0,
     moe_offload_disk_path: ?[]const u8 = null,
     moe_lookahead: bool = true,
+    enable_megakernel: bool = true,
     kv_blocks_per_layer: usize = 0,
     max_snapshots: usize = 16,
     kv_offload_ram_mb: usize = 0,
@@ -112,6 +114,8 @@ pub const Qwen4Kernels = struct {
     v5_gemm_a8_splitk: hal.KernelDesc,
     v5_splitk_reduce: hal.KernelDesc,
     moe_sort_tiles: hal.KernelDesc,
+    // Persistent decode megakernel
+    decode_megakernel: hal.KernelDesc,
 };
 
 pub fn loadQwen4Kernels(
@@ -129,6 +133,7 @@ pub fn loadQwen4Kernels(
     const common_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "common_ops.hsaco");
     const v5_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_v5.hsaco");
     const pa8_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_prefill_a8.hsaco");
+    const mega_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_megakernel.hsaco");
 
     return .{
         .hc_expand = try device.getKernel(hc_mod, "hix2_qwen4_hc_expand_f16"),
@@ -170,6 +175,7 @@ pub fn loadQwen4Kernels(
         .v5_gemm_a8_splitk = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_splitk"),
         .v5_splitk_reduce = try device.getKernel(v5_mod, "hix2_v5_splitk_reduce"),
         .moe_sort_tiles = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
+        .decode_megakernel = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel"),
     };
 }
 
@@ -1697,6 +1703,7 @@ pub const Qwen4Engine = struct {
     max_split_toks: u32 = 4,
     disk_ple_jobs: []ngram.DiskPleReader.GatherJob,
     disk_ple_reader: ?ngram.DiskPleReader = null,
+    mega_worker: ?megakernel.Qwen4MegaWorker = null,
     total_radix_hits: u64 = 0,
     total_prefill_tokens_saved: u64 = 0,
     total_prefill_tokens_computed: u64 = 0,
@@ -2070,7 +2077,203 @@ pub const Qwen4Engine = struct {
         eng.ple_worker.w = &eng.w;
         eng.ple_worker.disk_reader = if (eng.disk_ple_reader) |*dr| dr else null;
         eng.setEosTokens(mc.eosTokenSlice());
+        if (cfg.enable_megakernel and
+            eng.w.expert_pager == null and
+            cfg.kv_mode == .fp16 and
+            eng.qsa_ws == null and
+            cfg.qsa_ws_indexer_budget_override == 0)
+        {
+            errdefer if (eng.mega_worker) |*mw| mw.deinit(true);
+            try eng.initMegaWorker();
+        }
         return eng;
+    }
+
+    fn initMegaWorker(self: *Qwen4Engine) !void {
+        const mc = &self.w.mc;
+        const num_layers = self.w.layers.len;
+        const max_s = self.slots.len;
+
+        const layers_in = try self.allocator.alloc(megakernel.LayerBuildInput, num_layers);
+        defer self.allocator.free(layers_in);
+        for (self.w.layers, 0..) |*lw, l| {
+            const ple_in: ?megakernel.PleLayerInput = if (lw.ple) |*pw| .{
+                .ple_idx = @intCast(lw.ple_idx),
+                .key_proj_va = pw.key_proj.va,
+                .value_proj_va = pw.value_proj.va,
+                .norm_key_va = pw.norm_key.va,
+                .norm_query_va = pw.norm_query.va,
+                .norm_conv_va = pw.norm_conv.va,
+                .conv1d_va = pw.conv1d.va,
+            } else null;
+            const attn_in: megakernel.AttnInput = switch (lw.attn) {
+                .gdn => |*gw| .{ .gdn = .{
+                    .qkv_descs_va = gw.qkv.descs.va,
+                    .z_descs_va = gw.z.descs.va,
+                    .out_descs_va = gw.out.descs.va,
+                    .in_proj_a_va = gw.in_proj_a.va,
+                    .in_proj_b_va = gw.in_proj_b.va,
+                    .conv1d_va = gw.conv1d.va,
+                    .a_log_va = gw.a_log.va,
+                    .dt_bias_va = gw.dt_bias.va,
+                    .norm_va = gw.norm.va,
+                } },
+                .qsa => |*qw| .{ .qsa = .{
+                    .q_descs_va = qw.q.descs.va,
+                    .k_descs_va = qw.k.descs.va,
+                    .v_descs_va = qw.v.descs.va,
+                    .o_descs_va = qw.o.descs.va,
+                    .q_norm_va = qw.q_norm.va,
+                    .k_norm_va = qw.k_norm.va,
+                    .idx_qk_va = qw.idx_qk.va,
+                    .idx_q_ln_va = qw.idx_q_ln.va,
+                    .idx_k_ln_va = qw.idx_k_ln.va,
+                    .kv_pool_va = if (self.kv_pager) |*kp| kp.kv_pool_slices[lw.sub_idx].va else 0,
+                } },
+            };
+            layers_in[l] = .{
+                .ple = ple_in,
+                .sub_idx = @intCast(lw.sub_idx),
+                .attn_hc = .{
+                    .norm_va = lw.attn_hc.norm.va,
+                    .down_va = lw.attn_hc.down.va,
+                    .up_va = lw.attn_hc.up.va,
+                    .inj_va = lw.attn_hc.inj.va,
+                },
+                .mlp_hc = .{
+                    .norm_va = lw.mlp_hc.norm.va,
+                    .down_va = lw.mlp_hc.down.va,
+                    .up_va = lw.mlp_hc.up.va,
+                    .inj_va = lw.mlp_hc.inj.va,
+                },
+                .attn = attn_in,
+                .moe = .{
+                    .gate_va = lw.moe.gate.va,
+                    .w13_descs_va = lw.moe.w13.descs.va,
+                    .w2_descs_va = lw.moe.w2.descs.va,
+                    .w13_needs_pair_quant = lw.moe.w13.needs_pair_quant,
+                    .sh_gate_w_va = lw.moe.sh_gate_w.va,
+                    .sh_gate_descs_va = lw.moe.sh_gate.descs.va,
+                    .sh_up_descs_va = lw.moe.sh_up.descs.va,
+                    .sh_down_descs_va = lw.moe.sh_down.descs.va,
+                },
+            };
+        }
+
+        const sls_in = try self.allocator.alloc(megakernel.SlotLayerStateInput, max_s * num_layers);
+        defer self.allocator.free(sls_in);
+        for (self.slots, 0..) |*sl, si| {
+            for (self.w.layers, 0..) |*lw, l| {
+                const is_qsa = (lw.attn == .qsa);
+                const bt_va: u64 = if (is_qsa) blk: {
+                    if (self.kv_pager) |*kp| {
+                        const max_blks: u64 = kp.maxLogicalBlocksForLayer(lw.sub_idx);
+                        break :blk kp.block_table_slices[lw.sub_idx].va + @as(u64, sl.slot_idx) * max_blks * 4;
+                    }
+                    break :blk 0;
+                } else 0;
+                sls_in[si * num_layers + l] = .{
+                    .ple_conv_state_va = if (lw.ple != null) sl.ple_conv_state[lw.ple_idx].va else 0,
+                    .gdn_conv_state_va = if (!is_qsa) sl.gdn_conv_state[lw.sub_idx].va else 0,
+                    .gdn_rec_state_va = if (!is_qsa) sl.gdn_rec_state[lw.sub_idx].va else 0,
+                    .qsa_block_table_va = bt_va,
+                    .qsa_idx_k_ring_va = if (is_qsa) sl.qsa_idx_k_ring[lw.sub_idx].va else 0,
+                    .qsa_idx_k_comp_va = if (is_qsa) sl.qsa_idx_k_comp[lw.sub_idx].va else 0,
+                };
+            }
+        }
+
+        const ple_sig_vas = try self.allocator.alloc(u64, self.ple_worker.ple_ready_sigs.len);
+        defer self.allocator.free(ple_sig_vas);
+        for (self.ple_worker.ple_ready_sigs, 0..) |s, i| {
+            ple_sig_vas[i] = s.valueVa();
+        }
+
+        const ple_e_stride: u64 = @intCast(pleEStrideBytes(1, mc.ple_embed_dim));
+        self.mega_worker = try megakernel.Qwen4MegaWorker.init(
+            self.allocator,
+            self.device,
+            self.q,
+            self.weightsMemKind(),
+            self.k.decode_megakernel,
+            .{
+                .mc = mc,
+                .max_seq_len = self.cfg.max_seq_len,
+                .max_active_seqs = @intCast(max_s),
+                .num_ple_layers = @intCast(self.w.num_ple_layers),
+                .ple_e_stride_bytes = ple_e_stride,
+                .use_async_ple = self.ple_worker.use_async,
+                .ple_stage_buf_vas = .{ self.ple_worker.ple_stage_bufs[0].va, self.ple_worker.ple_stage_bufs[1].va },
+                .ple_ready_sig_vas = ple_sig_vas,
+                .embed_row_i8_va = self.w.embed_row_i8.va,
+                .embed_row_scale_va = self.w.embed_row_scale.va,
+                .final_hc_norm_va = self.w.final_hc_norm.va,
+                .final_hc_down_va = self.w.final_hc_down.va,
+                .final_hc_up_va = self.w.final_hc_up.va,
+                .lm_head_descs_va = self.w.lm_head.descs.va,
+                .layers = layers_in,
+                .slot_layer_states = sls_in,
+                .scratch = .{
+                    .x_va = self.scratch.x.va,
+                    .s_va = self.scratch.s.va,
+                    .s_hat_va = self.scratch.s_hat.va,
+                    .hc_u_va = self.scratch.hc_u.va,
+                    .hc_inj_va = self.scratch.hc_inj.va,
+                    .blk_in_va = self.scratch.blk_in.va,
+                    .sub_out_va = self.scratch.sub_out.va,
+                    .ple_e_va = self.scratch.ple_e.va,
+                    .ple_key_va = self.scratch.ple_key.va,
+                    .ple_val_va = self.scratch.ple_val.va,
+                    .ple_gated_va = self.scratch.ple_gated.va,
+                    .ple_conv_in_va = self.scratch.ple_conv_in.va,
+                    .gdn_qkv_va = self.scratch.gdn_qkv.va,
+                    .gdn_z_va = self.scratch.gdn_z.va,
+                    .gdn_a_va = self.scratch.gdn_a.va,
+                    .gdn_b_va = self.scratch.gdn_b.va,
+                    .gdn_y_raw_va = self.scratch.gdn_y_raw.va,
+                    .gdn_out_va = self.scratch.gdn_out.va,
+                    .qsa_q_gate_va = self.scratch.qsa_q_gate.va,
+                    .qsa_k_va = self.scratch.qsa_k.va,
+                    .qsa_v_va = self.scratch.qsa_v.va,
+                    .qsa_q_va = self.scratch.qsa_q.va,
+                    .qsa_gate_va = self.scratch.qsa_gate.va,
+                    .qsa_idx_qk_va = self.scratch.qsa_idx_qk.va,
+                    .qsa_idx_q_va = self.scratch.qsa_idx_q.va,
+                    .qsa_scores_va = self.scratch.qsa_scores.va,
+                    .qsa_sel_blocks_va = self.scratch.qsa_sel_blocks.va,
+                    .qsa_sel_counts_va = self.scratch.qsa_sel_counts.va,
+                    .qsa_split_ml_va = self.scratch.qsa_split_ml.va,
+                    .qsa_split_acc_va = self.scratch.qsa_split_acc.va,
+                    .qsa_attn_out_va = self.scratch.qsa_attn_out.va,
+                    .router_ids_va = self.scratch.rids.va,
+                    .router_wts_va = self.scratch.rwts.va,
+                    .x_i8_va = self.scratch.x_i8.va,
+                    .x_sc_va = self.scratch.x_sc.va,
+                    .aux_x_i8_0_va = self.scratch.aux_x_i8_0.va,
+                    .aux_x_i8_1_va = self.scratch.aux_x_i8_1.va,
+                    .aux_x_sc_0_va = self.scratch.aux_x_sc_0.va,
+                    .aux_x_sc_1_va = self.scratch.aux_x_sc_1.va,
+                    .sh_x_i8_va = self.scratch.sh_x_i8.va,
+                    .sh_x_sc_va = self.scratch.sh_x_sc.va,
+                    .gu_va = self.scratch.gu.va,
+                    .r_out_va = self.scratch.r_out.va,
+                    .sh_gu_va = self.scratch.sh_gu.va,
+                    .sh_out_va = self.scratch.sh_out.va,
+                    .final_h_va = self.scratch.final_h.va,
+                    .logits_va = self.scratch.logits.va,
+                },
+            },
+        );
+    }
+
+    fn weightsMemKind(self: *const Qwen4Engine) hal.MemKind {
+        return if (self.state_arena.buf.kind == .host_vram_bar) .host_vram_bar else .device_cached;
+    }
+
+    pub fn stopMegaWorker(self: *Qwen4Engine) void {
+        if (self.mega_worker) |*mw| {
+            mw.stopWorker();
+        }
     }
 
     fn freeSwappedState(self: *Qwen4Engine, sw: *Qwen4SwappedState) void {
@@ -2100,6 +2303,7 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn deinit(self: *Qwen4Engine) void {
+        self.stopMegaWorker();
         self.ple_worker.stopAndJoin();
         var gpu_idle = true;
         self.device.submitBarrier(self.q, &.{}, &self.drain_sig) catch {
@@ -2109,6 +2313,10 @@ pub const Qwen4Engine = struct {
             self.device.waitSignal(self.q, &self.drain_sig, 5_000_000_000) catch {
                 gpu_idle = false;
             };
+        }
+        if (self.mega_worker) |*mw| {
+            mw.deinit(gpu_idle);
+            self.mega_worker = null;
         }
         if (self.kv_offload) |*kvo| kvo.drainAll() catch {};
 
@@ -2200,6 +2408,7 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn zeroSlotState(self: *Qwen4Engine, sl: *const Qwen4SeqSlot) !void {
+        self.stopMegaWorker();
         if (self.kv_pager) |*kp| kp.freeSequence(sl.slot_idx);
         if (self.qsa_ws) |*ws| _ = ws.pool.releaseSeq(@intCast(sl.slot_idx));
         const base_idx = sl.slot_idx * self.zero_descs_per_slot;
@@ -3428,6 +3637,92 @@ pub const Qwen4Engine = struct {
         try self.device.submitKernelEx(self.q, self.k.hc_up_gate_mix, .{ (H + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
     }
 
+    fn forwardMegakernelStep(self: *Qwen4Engine, it: BatchSeqItem, out_tok: *u32) !void {
+        const mc = &self.w.mc;
+        if (self.kv_pager) |*kp| {
+            try kp.ensureRangeAllLayers(it.sl.slot_idx, it.pos_start, 1);
+            try kp.syncTablesToDevice(self.device, &self.state_arena);
+        }
+
+        const ng_eos: u32 = mc.eos_token_id orelse qwen4_cfg.Qwen4Defaults.eos_token_id;
+        const ple_dim: usize = mc.ple_embed_dim;
+        const ple_e_stride: usize = pleEStrideBytes(1, ple_dim);
+        var ple_buf_idx: u32 = 0;
+        var ple_async_active = false;
+        defer if (ple_async_active) {
+            self.ple_worker.waitDone() catch {};
+        };
+
+        if (self.w.num_ple_layers > 0) {
+            if (self.ple_worker.use_async) {
+                const buf_idx = self.ple_buf_idx;
+                self.ple_buf_idx ^= 1;
+                ple_buf_idx = buf_idx;
+                self.batch_ple_slices[0] = .{
+                    .history_ptr = it.sl.history.items.ptr,
+                    .history_len = it.sl.history.items.len,
+                    .pos_start = it.pos_start,
+                    .tok_off = 0,
+                    .len = 1,
+                };
+                try self.ple_worker.startJob(buf_idx, 1, ple_e_stride, ng_eos, self.batch_ple_slices[0..1]);
+                ple_async_active = true;
+            } else {
+                const rid_stride: usize = @as(usize, mc.ngram_size) * @as(usize, mc.heads_per_ngram);
+                var n_disk: usize = 0;
+                for (self.w.layers) |*lw| {
+                    const pw = if (lw.ple) |*p| p else continue;
+                    const n_ng_heads: usize = pw.ngram_offsets.len;
+                    const rids_slice = self.host_ngram_rids[lw.ple_idx * rid_stride ..][0..n_ng_heads];
+                    const e_slice = self.host_ngram_f16[lw.ple_idx * (ple_e_stride / 2) ..][0..ple_dim];
+                    try ngram.computeNgramRowIdsFromHistory(
+                        it.sl.history.items,
+                        it.pos_start,
+                        1,
+                        ng_eos,
+                        mc.ngram_size,
+                        mc.heads_per_ngram,
+                        pw.layer_multipliers,
+                        pw.ngram_vocab_sizes,
+                        pw.ngram_offsets,
+                        rids_slice,
+                    );
+                    switch (pw.ngram_backing) {
+                        .ram => |rb| try ngram.gatherInt8ShardsToF16(rids_slice, rb.views, pw.ngram_spec, e_slice),
+                        .disk => |descs| {
+                            self.disk_ple_jobs[n_disk] = .{ .row_ids = rids_slice, .shards = descs, .spec = pw.ngram_spec, .out_f16 = e_slice };
+                            n_disk += 1;
+                        },
+                    }
+                }
+                if (n_disk > 0) try self.disk_ple_reader.?.gatherManyToF16(self.disk_ple_jobs[0..n_disk]);
+                const up_bytes = (self.w.num_ple_layers - 1) * ple_e_stride + ple_dim * 2;
+                try self.scratch_arena.copyIn(self.device, self.scratch.ple_e, std.mem.sliceAsBytes(self.host_ngram_f16)[0..up_bytes]);
+            }
+        }
+
+        const mw = &(self.mega_worker.?);
+        if (!mw.worker_active) {
+            try mw.startWorker();
+        }
+        const seq_len_total: u32 = it.pos_start + 1;
+        const use_sparse: bool = (seq_len_total > mc.indexer_budget);
+        const step_seq = try mw.submitStep(
+            it.tokens[0],
+            it.pos_start,
+            ple_buf_idx,
+            @intCast(it.sl.slot_idx),
+            use_sparse,
+            mc.final_logit_softcapping,
+        );
+        const res = try mw.waitStep(step_seq);
+        if (ple_async_active) {
+            ple_async_active = false;
+            try self.ple_worker.waitDone();
+        }
+        out_tok.* = res.token_id;
+    }
+
     /// Runs a contiguous/ragged batch of `BatchSeqItem`s in a single weight pass.
     /// Token-independent layers run batched across all `sum(tokens.len)` tokens; the
     /// per-sequence stateful kernels (PLE conv, GDN conv+recurrence, QSA index/prep/attn,
@@ -3441,6 +3736,19 @@ pub const Qwen4Engine = struct {
             return error.InvalidBatchSize;
         }
         @memset(out_tokens[0..items.len], 0);
+
+        if (self.cfg.enable_megakernel and
+            self.mega_worker != null and
+            items.len == 1 and
+            items[0].tokens.len == 1 and
+            items[0].do_sample and
+            self.w.expert_pager == null and
+            !(items[0].sampling.temperature > 0.0))
+        {
+            try self.forwardMegakernelStep(items[0], &out_tokens[0]);
+            return;
+        }
+        self.stopMegaWorker();
 
         const mc = &self.w.mc;
         const max_seq: u32 = self.cfg.max_seq_len;
@@ -4652,6 +4960,7 @@ pub const Qwen4Engine = struct {
 
             var wr = self.waiting.orderedRemove(0);
             defer self.allocator.free(wr.prompt_tokens);
+            self.stopMegaWorker();
 
             if (wr.swapped) |*sw| {
                 errdefer self.freeSwappedState(sw);
@@ -4820,7 +5129,10 @@ pub const Qwen4Engine = struct {
             self.batch_cands[n_batch] = c;
             n_batch += 1;
         }
-        if (n_batch == 0) return false;
+        if (n_batch == 0) {
+            self.stopMegaWorker();
+            return false;
+        }
 
         try self.forwardBatch(self.batch_items[0..n_batch], self.host_batch_out_toks[0..n_batch]);
 
@@ -4857,6 +5169,16 @@ pub const Qwen4Engine = struct {
                 try self.recordGeneratedToken(sl, self.host_batch_out_toks[bi]);
             }
         }
+        var any_active = self.waiting.items.len > 0;
+        if (!any_active) {
+            for (self.slots) |sl| {
+                if (sl.in_use) {
+                    any_active = true;
+                    break;
+                }
+            }
+        }
+        if (!any_active) self.stopMegaWorker();
         return true;
     }
 

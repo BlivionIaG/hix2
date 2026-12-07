@@ -68,6 +68,11 @@ pub const Signal = struct {
     handle_va: u64,
     host_ptr: ?*volatile i64,
     hip_event: ?*anyopaque = null,
+
+    /// GPU VA of the signal's `value` word (`AmdSignal.value` at offset +8).
+    pub fn valueVa(self: Signal) u64 {
+        return if (self.handle_va != 0) self.handle_va + 8 else 0;
+    }
 };
 
 pub const GpuInfo = struct {
