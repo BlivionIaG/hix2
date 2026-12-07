@@ -169,6 +169,7 @@ pub const DeviceHAL = struct {
         allocSignal: *const fn (ctx: *anyopaque, dev: u32) Error!Signal,
         freeSignal: *const fn (ctx: *anyopaque, dev: u32, sig: Signal) void,
         simdCount: *const fn (ctx: *anyopaque, dev: u32) u32,
+        gfxTarget: *const fn (ctx: *anyopaque, dev: u32) u32,
         beginGraphCapture: *const fn (ctx: *anyopaque, q: QueueHandle, graph: *AqlGraph) Error!void,
         endGraphCapture: *const fn (ctx: *anyopaque, q: QueueHandle) Error!void,
         replayGraph: *const fn (ctx: *anyopaque, q: QueueHandle, graph: *const AqlGraph, signal: ?*Signal) Error!void,
@@ -204,8 +205,22 @@ pub const DeviceHAL = struct {
         filename: []const u8,
     ) !ModuleHandle {
         var path_buf: [512]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ hsaco_dir, filename });
-        const elf = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024 * 1024));
+        const gfx = self.gfxTarget(dev);
+        const elf = blk_read: {
+            if (gfx != 0) {
+                var arch_buf: [16]u8 = undefined;
+                const arch = formatGfxArch(gfx, &arch_buf);
+                const arch_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}/{s}", .{ hsaco_dir, arch, filename });
+                if (std.Io.Dir.cwd().readFileAlloc(io, arch_path, allocator, .limited(64 * 1024 * 1024))) |bytes| {
+                    break :blk_read bytes;
+                } else |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return err,
+                }
+            }
+            const flat_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ hsaco_dir, filename });
+            break :blk_read try std.Io.Dir.cwd().readFileAlloc(io, flat_path, allocator, .limited(64 * 1024 * 1024));
+        };
         defer allocator.free(elf);
         return try self.loadHsaco(dev, elf);
     }
@@ -328,6 +343,9 @@ pub const DeviceHAL = struct {
     pub fn simdCount(self: DeviceHAL, dev: u32) u32 {
         return self.vtable.simdCount(self.ctx, dev);
     }
+    pub fn gfxTarget(self: DeviceHAL, dev: u32) u32 {
+        return self.vtable.gfxTarget(self.ctx, dev);
+    }
     pub fn beginGraphCapture(self: DeviceHAL, q: QueueHandle, graph: *AqlGraph) Error!void {
         return self.vtable.beginGraphCapture(self.ctx, q, graph);
     }
@@ -384,6 +402,15 @@ pub fn parseGfxTarget(arch: []const u8) u32 {
     return major * 10000 + minor * 100 + step;
 }
 
+/// Format a decimal KFD `gfx_target_version` (e.g. `100300`, `110000`) into
+/// an AMDGCN arch string (`"gfx1030"`, `"gfx1100"`), inverse of `parseGfxTarget`.
+pub fn formatGfxArch(gfx_target: u32, buf: *[16]u8) []const u8 {
+    const major = gfx_target / 10000;
+    const minor = (gfx_target / 100) % 100;
+    const step = gfx_target % 100;
+    return std.fmt.bufPrint(buf, "gfx{d}{x}{x}", .{ major, minor, step }) catch "gfx1030";
+}
+
 test "parseGfxTarget" {
     try std.testing.expectEqual(@as(u32, 100300), parseGfxTarget("gfx1030"));
     try std.testing.expectEqual(@as(u32, 100301), parseGfxTarget("gfx1031"));
@@ -397,4 +424,12 @@ test "parseGfxTarget" {
     try std.testing.expectEqual(@as(u32, 110002), parseGfxTarget("gfx1102"));
     try std.testing.expectEqual(@as(u32, 110003), parseGfxTarget("gfx1103"));
     try std.testing.expectEqual(@as(u32, 100300), parseGfxTarget("invalid"));
+}
+
+test "formatGfxArch" {
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("gfx1030", formatGfxArch(100300, &buf));
+    try std.testing.expectEqualStrings("gfx1036", formatGfxArch(100306, &buf));
+    try std.testing.expectEqualStrings("gfx1100", formatGfxArch(110000, &buf));
+    try std.testing.expectEqualStrings("gfx1103", formatGfxArch(110003, &buf));
 }

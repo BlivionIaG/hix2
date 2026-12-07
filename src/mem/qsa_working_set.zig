@@ -1125,6 +1125,9 @@ test "QsaWorkingSetPool device != null HAL allocation path (mock HAL, zero leaks
         fn simdCount(_: *anyopaque, _: u32) u32 {
             return 64;
         }
+        fn gfxTarget(_: *anyopaque, _: u32) u32 {
+            return 100300;
+        }
         fn beginGraphCapture(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {
             return error.Unsupported;
         }
@@ -1159,6 +1162,7 @@ test "QsaWorkingSetPool device != null HAL allocation path (mock HAL, zero leaks
             .allocSignal = allocSignal,
             .freeSignal = freeSignal,
             .simdCount = simdCount,
+            .gfxTarget = gfxTarget,
             .beginGraphCapture = beginGraphCapture,
             .endGraphCapture = endGraphCapture,
             .replayGraph = replayGraph,

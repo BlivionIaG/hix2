@@ -9,6 +9,7 @@ const io_uring_http = @import("../server/io_uring_http.zig");
 pub const CliConfig = struct {
     show_help: bool = false,
     backend_kind: hal.BackendKind = .kfd_aql,
+    gpu_arch_opt: ?[]const u8 = null,
     gpu_idx: u32 = 0,
     hsaco_dir_opt: ?[]const u8 = null,
     iters: u32 = 200,
@@ -155,7 +156,7 @@ fn parseFloatRange(s: []const u8, min_v: f64, max_v: f64) !f64 {
 
 pub fn printUsage(out: anytype) !void {
     try out.print(
-        \\hix2 — Zero-ROCm Bare-Metal RDNA2 (gfx1030) Inference Engine
+        \\hix2 — Zero-ROCm Bare-Metal RDNA2/RDNA3 (gfx1030/gfx1100) Inference Engine
         \\
         \\Serve / Pack (CLI flags override HIX2_* environment variables):
         \\  --serve [<model>]               Start OpenAI + Anthropic io_uring HTTP/SSE server
@@ -203,6 +204,7 @@ pub fn printUsage(out: anytype) !void {
         \\  --max-body-mb <1..512>          Max HTTP request body size in MiB (env: HIX2_MAX_BODY_MB, default: 64)
         \\  --max-header-kb <4..1024>       Max HTTP header size in KiB (env: HIX2_MAX_HEADER_KB, default: 64)
         \\  --hsaco-dir <dir>               Override offline .hsaco kernel directory (env: HIX2_HSACO_DIR)
+        \\  --arch <gfx...>                 Restrict runtime GPU arch selection (env: HIX2_GPU_ARCH)
         \\  --backend <kfd|hip>             HAL backend (env: HIX2_BACKEND, default: kfd; hip native-only for rocprof/rocgdb)
         \\  --pack-model <dir>              Repack safetensors directory into .hix2pack
         \\  --pack-out <path>               Output .hix2pack path (default: /tmp/inkling2-mini-hi2v41.hix2pack)
@@ -246,6 +248,7 @@ pub fn applyEnv(c: *CliConfig, em: anytype) !void {
     if (nonEmptyEnv(em, "HIX2_TOKENIZER")) |v| c.tokenizer_path = v;
     if (nonEmptyEnv(em, "HIX2_DRAFT_VOCAB")) |v| c.draft_vocab_path = v;
     if (nonEmptyEnv(em, "HIX2_HSACO_DIR")) |v| c.hsaco_dir_opt = v;
+    if (nonEmptyEnv(em, "HIX2_GPU_ARCH")) |v| c.gpu_arch_opt = v;
     if (nonEmptyEnv(em, "HIX2_BACKEND")) |v| c.backend_kind = try parseBackendKind(v);
     if (nonEmptyEnv(em, "HIX2_TP")) |v| c.tp_world = std.fmt.parseInt(u32, v, 10) catch return error.InvalidArgs;
     if (nonEmptyEnv(em, "HIX2_GPU")) |v| c.gpu_idx = std.fmt.parseInt(u32, v, 10) catch return error.InvalidArgs;
@@ -290,6 +293,8 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
             c.gpu_idx = try std.fmt.parseInt(u32, arg_it.next() orelse return error.InvalidArgs, 10);
         } else if (std.mem.eql(u8, arg, "--hsaco-dir")) {
             c.hsaco_dir_opt = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--arch")) {
+            c.gpu_arch_opt = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--iters")) {
             c.iters = try std.fmt.parseInt(u32, arg_it.next() orelse return error.InvalidArgs, 10);
         } else if (std.mem.eql(u8, arg, "--smoke")) {

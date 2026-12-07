@@ -1,5 +1,6 @@
 const std = @import("std");
 const abi = @import("abi");
+const build_options = @import("build_options");
 const util_mod = @import("util");
 const hal = @import("hal/hal.zig");
 const kfd_aql = @import("hal/kfd_aql.zig");
@@ -77,6 +78,31 @@ fn resolveAssetDir(io: std.Io, override: ?[]const u8, local_rel: []const u8, loc
     if (std.Io.Dir.cwd().statFile(io, local_probe, .{})) |_| return local_rel else |_| {}
     if (std.Io.Dir.cwd().statFile(io, opt_probe, .{})) |_| return opt_dir else |_| {}
     return local_rel;
+}
+
+fn probeHsacoRoot(io: std.Io, root_dir: []const u8) bool {
+    var buf: [128]u8 = undefined;
+    const flat_probe = std.fmt.bufPrint(&buf, "{s}/doorbell_ping.hsaco", .{root_dir}) catch return false;
+    if (std.Io.Dir.cwd().statFile(io, flat_probe, .{})) |_| return true else |_| {}
+    for (build_options.gpu_arches) |arch| {
+        const arch_probe = std.fmt.bufPrint(&buf, "{s}/{s}/doorbell_ping.hsaco", .{ root_dir, arch }) catch continue;
+        if (std.Io.Dir.cwd().statFile(io, arch_probe, .{})) |_| return true else |_| {}
+    }
+    return false;
+}
+
+fn resolveHsacoDir(io: std.Io, override: ?[]const u8) []const u8 {
+    if (override) |d| return d;
+    if (probeHsacoRoot(io, "zig-out/hsaco")) return "zig-out/hsaco";
+    if (probeHsacoRoot(io, "/opt/hix2/hsaco")) return "/opt/hix2/hsaco";
+    return "zig-out/hsaco";
+}
+
+fn isCompiledArch(arch: []const u8) bool {
+    for (build_options.gpu_arches) |compiled| {
+        if (std.mem.eql(u8, compiled, arch)) return true;
+    }
+    return false;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -172,27 +198,41 @@ pub fn main(init: std.process.Init) !void {
     const is_lfm3_serve = cli.run_serve and active_model_cfg.arch == .lfm3_omni;
     const need_inkling2_serve = (cli.run_test_server or cli.run_serve) and !is_qwen4_serve and !is_lfm3_serve;
 
-    const hsaco_dir = resolveAssetDir(io, cli.hsaco_dir_opt, "zig-out/hsaco", "zig-out/hsaco/doorbell_ping.hsaco", "/opt/hix2/hsaco", "/opt/hix2/hsaco/doorbell_ping.hsaco");
+    if (cli.gpu_arch_opt) |req_arch| {
+        if (!isCompiledArch(req_arch)) {
+            try out.print("Error: --arch '{s}' is not compiled into this binary (available:", .{req_arch});
+            for (build_options.gpu_arches) |a| {
+                try out.print(" {s}", .{a});
+            }
+            try out.print(")\n", .{});
+            return error.InvalidArgs;
+        }
+    }
+
+    const hsaco_dir = resolveHsacoDir(io, cli.hsaco_dir_opt);
     const gpu_list = try cli_args.resolveGpuList(&cli, allocator, out);
     defer allocator.free(gpu_list);
 
     const device = switch (cli.backend_kind) {
-        .kfd_aql => (try kfd_aql.KfdAql.create(allocator)).halHandle(),
-        .hip_thin => (try hip_thin.HipThin.create(allocator)).halHandle(),
+        .kfd_aql => (try kfd_aql.KfdAql.createWithArch(allocator, cli.gpu_arch_opt)).halHandle(),
+        .hip_thin => (try hip_thin.HipThin.createWithArch(allocator, cli.gpu_arch_opt)).halHandle(),
     };
     defer device.deinit();
 
     const topo = try device.initDevices(gpu_list);
+    var arch_buf: [16]u8 = undefined;
+    const active_arch = hal.formatGfxArch(topo.gpus[0].gfx_target, &arch_buf);
     if (topo.num_gpus == 1) {
-        try out.print("[hix2-smoke] backend={s} gpu={d} gpu_id={d} drm=renderD{d} simd={d}\n", .{
+        try out.print("[hix2-smoke] backend={s} arch={s} gpu={d} gpu_id={d} drm=renderD{d} simd={d}\n", .{
             @tagName(cli.backend_kind),
+            active_arch,
             cli.gpu_idx,
             topo.gpus[0].gpu_id,
             topo.gpus[0].drm_render_minor,
             topo.gpus[0].simd_count,
         });
     } else {
-        try out.print("[hix2-smoke] backend={s} tp={d} gpus=", .{ @tagName(cli.backend_kind), topo.num_gpus });
+        try out.print("[hix2-smoke] backend={s} arch={s} tp={d} gpus=", .{ @tagName(cli.backend_kind), active_arch, topo.num_gpus });
         for (0..topo.num_gpus) |r| {
             try out.print("{d}(id={d},bus=0x{x}){s}", .{
                 gpu_list[r],

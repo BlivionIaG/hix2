@@ -1,7 +1,8 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const hal = @import("hal.zig");
-const BLIT_COPY_HSACO: []const u8 = @embedFile("blit_copy_hsaco");
+const BLIT_COPY_RDNA2_HSACO: []const u8 = @embedFile("blit_copy_rdna2_hsaco");
+const BLIT_COPY_RDNA3_HSACO: []const u8 = @embedFile("blit_copy_rdna3_hsaco");
 const BlitDesc = extern struct {
     dst_va: u64,
     src_va: u64,
@@ -115,8 +116,10 @@ fn loadSym(comptime T: type, lib: *std.DynLib, name: [:0]const u8) hal.Error!T {
 pub const HipThin = struct {
     allocator: std.mem.Allocator,
     api: HipApi,
+    arch_filter_gfx: ?u32 = null,
     devs: [8]c_int = @splat(0),
     simd_counts: [8]u32 = @splat(144),
+    gfx_targets: [8]u32 = @splat(0),
     num_devs: u32 = 0,
     modules: std.ArrayList(HipModule) = .empty,
     functions: std.ArrayList(HipFunction) = .empty,
@@ -125,6 +128,10 @@ pub const HipThin = struct {
     blit_batch_kernels: [8]?hal.KernelDesc = @splat(null),
 
     pub fn create(allocator: std.mem.Allocator) hal.Error!*HipThin {
+        return createWithArch(allocator, null);
+    }
+
+    pub fn createWithArch(allocator: std.mem.Allocator, arch_filter: ?[]const u8) hal.Error!*HipThin {
         if (comptime @import("builtin").abi == .musl) {
             return error.DynLibFailed;
         }
@@ -165,6 +172,7 @@ pub const HipThin = struct {
         self.* = .{
             .allocator = allocator,
             .api = api,
+            .arch_filter_gfx = if (arch_filter) |a| hal.parseGfxTarget(a) else null,
         };
         return self;
     }
@@ -197,6 +205,7 @@ pub const HipThin = struct {
         .allocSignal = allocSignal,
         .freeSignal = freeSignal,
         .simdCount = simdCount,
+        .gfxTarget = gfxTarget,
         .beginGraphCapture = beginGraphCapture,
         .endGraphCapture = endGraphCapture,
         .replayGraph = replayGraph,
@@ -206,6 +215,12 @@ pub const HipThin = struct {
         const self = fromCtx(ctx);
         if (dev >= self.num_devs) return 0;
         return self.simd_counts[dev];
+    }
+
+    fn gfxTarget(ctx: *anyopaque, dev: u32) u32 {
+        const self = fromCtx(ctx);
+        if (dev >= self.num_devs) return 0;
+        return self.gfx_targets[dev];
     }
 
     fn fromCtx(ctx: *anyopaque) *HipThin {
@@ -239,12 +254,14 @@ pub const HipThin = struct {
                 break :blk_cu 144;
             } else 144;
             self.simd_counts[i] = simd;
+            const gfx = self.arch_filter_gfx orelse hal.parseGfxTarget(build_options.gpu_arches[0]);
+            self.gfx_targets[i] = gfx;
             info.gpus[i] = .{
                 .dev_idx = @intCast(i),
                 .gpu_id = idx,
                 .drm_render_minor = 0,
                 .simd_count = simd,
-                .gfx_target = hal.parseGfxTarget(build_options.gpu_arch),
+                .gfx_target = gfx,
                 .location_id = 0,
             };
         }
@@ -585,9 +602,13 @@ pub const HipThin = struct {
             }
             return;
         }
-        if (BLIT_COPY_HSACO.len > 0) {
+        const blit_bytes = if (self.gfx_targets[q.dev_idx] >= 110000)
+            BLIT_COPY_RDNA3_HSACO
+        else
+            BLIT_COPY_RDNA2_HSACO;
+        if (blit_bytes.len > 0) {
             const k = self.blit_batch_kernels[q.dev_idx] orelse blk: {
-                const mod = try loadHsaco(ctx, q.dev_idx, BLIT_COPY_HSACO);
+                const mod = try loadHsaco(ctx, q.dev_idx, blit_bytes);
                 const kern = try getKernel(ctx, mod, "hix2_blit_batch");
                 self.blit_batch_kernels[q.dev_idx] = kern;
                 break :blk kern;
