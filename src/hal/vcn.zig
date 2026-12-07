@@ -1,5 +1,7 @@
 const std = @import("std");
 const linux = std.os.linux;
+const util = @import("util");
+const hal = @import("hal.zig");
 
 pub const DRM_IOCTL_BASE: u32 = 'd';
 pub const DRM_COMMAND_BASE: u32 = 0x40;
@@ -30,15 +32,8 @@ pub const AMDGPU_VA_OP_UNMAP: u32 = 2;
 pub const AMDGPU_VM_PAGE_READABLE: u32 = 1 << 1;
 pub const AMDGPU_VM_PAGE_WRITEABLE: u32 = 1 << 2;
 
-fn drmIoc(comptime dir: u32, comptime nr: u8, comptime T: type) u32 {
-    return (dir << 30) | (@as(u32, @sizeOf(T)) << 16) | (DRM_IOCTL_BASE << 8) | nr;
-}
-fn drmIow(comptime nr: u8, comptime T: type) u32 {
-    return drmIoc(1, nr, T);
-}
-fn drmIowr(comptime nr: u8, comptime T: type) u32 {
-    return drmIoc(3, nr, T);
-}
+const drmIow = hal.drmIow;
+const drmIowr = hal.drmIowr;
 
 pub const DrmAmdgpuInfo = extern struct {
     return_pointer: u64,
@@ -520,13 +515,8 @@ pub const DecodedDmabuf = struct {
     }
 };
 
-fn alignUp(v: usize, a: usize) usize {
-    return std.mem.alignForward(usize, v, a);
-}
-
-fn alignUpU64(v: u64, a: u64) u64 {
-    return std.mem.alignForward(u64, v, a);
-}
+const alignUp = util.common.alignUp;
+const alignUpU64 = util.common.alignUpU64;
 
 const VaRange = struct {
     va: u64,

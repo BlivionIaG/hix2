@@ -438,9 +438,7 @@ pub const Hi2V5BlobRecord = extern struct {
     pad: u32 = 0,
 };
 
-inline fn alignUpU64(x: u64, a: u64) u64 {
-    return std.mem.alignForward(u64, x, a);
-}
+const alignUpU64 = util.common.alignUpU64;
 
 pub fn measureHi2V5BlobHeaderBytes(num_slices: usize) u64 {
     return alignUpU64(@sizeOf(Hi2V5BlobHeader) + @as(u64, num_slices) * @sizeOf(Hi2V5BlobRecord), 128);

@@ -305,17 +305,7 @@ fn sliceHeadConvF32Alloc(
 var warned_mega_ctas_clamp = std.atomic.Value(bool).init(false);
 
 pub fn resolveMegaCtasFrom(simd_count: u32, env_override: ?[]const u8) u32 {
-    const cu_count: u32 = if (simd_count > 0) @max(@as(u32, 1), simd_count / 2) else abi.HIX2_MEGA_CTAS;
-    const max_ctas: u32 = @min(cu_count, abi.HIX2_MEGA_MAX_CTAS);
-    if (env_override) |raw| {
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-        if (trimmed.len > 0) {
-            if (std.fmt.parseInt(u32, trimmed, 10)) |v| {
-                if (v > 0) return std.math.clamp(v, @as(u32, 1), max_ctas);
-            } else |_| {}
-        }
-    }
-    return max_ctas;
+    return hal.resolveMegaCtasFrom(simd_count, abi.HIX2_MEGA_CTAS, abi.HIX2_MEGA_MAX_CTAS, env_override);
 }
 
 pub fn resolveMegaCtas(simd_count: u32) u32 {
@@ -984,6 +974,61 @@ pub const MegaModel = struct {
             };
         }
 
+        var w1_blobs_arr: [cfg.num_hidden_layers][]const u8 = @splat(offload_w1_shared);
+        var w3_blobs_arr: [cfg.num_hidden_layers][]const u8 = @splat(offload_w3_shared);
+        var w2_blobs_arr: [cfg.num_hidden_layers][]const u8 = @splat(offload_w2_shared);
+        var w1_slices_opt: [cfg.num_hidden_layers]?ArenaMod.VramSlice = undefined;
+        for (0..cfg.num_hidden_layers) |l| w1_slices_opt[l] = offload_w13_slices[l];
+        try self.finalizeInit(
+            allocator,
+            device,
+            dev_idx,
+            kind,
+            enw_s.va,
+            nh_sink_pad,
+            max_splits,
+            p2p_state_va,
+            EXPERT_MOD,
+            moe_offload,
+            moe_lookahead,
+            &w1_blobs_arr,
+            if (offload_w3_shared.len > 0) &w3_blobs_arr else null,
+            &w2_blobs_arr,
+            &w1_slices_opt,
+            &offload_w3_slices,
+            &offload_w2_slices,
+        );
+        return self;
+    }
+
+    fn finalizeInit(
+        self: *MegaModel,
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        kind: hal.MemKind,
+        embed_norm_w_va: u64,
+        nh_sink_pad: usize,
+        max_splits: u32,
+        p2p_state_va: u64,
+        n_exp: usize,
+        moe_offload: ?inkling2_expert_pager.Inkling2OffloadConfig,
+        moe_lookahead: bool,
+        w1_blobs: *const [cfg.num_hidden_layers][]const u8,
+        w3_blobs_opt: ?*const [cfg.num_hidden_layers][]const u8,
+        w2_blobs: *const [cfg.num_hidden_layers][]const u8,
+        w1_desc_slices: *const [cfg.num_hidden_layers]?ArenaMod.VramSlice,
+        w3_desc_slices: *const [cfg.num_hidden_layers]?ArenaMod.VramSlice,
+        w2_desc_slices: *const [cfg.num_hidden_layers]ArenaMod.VramSlice,
+    ) !void {
+        const H = cfg.hidden_size;
+        const D = cfg.head_dim;
+        const nh = self.num_heads;
+        const nkv = self.num_kv_heads;
+        const q_ch = nh * D;
+        const kv_ch = nkv * D;
+        const inter = self.inter_local;
+
         for (PagerMod.VISIT_TABLE, 0..) |ve, v| {
             self.visit_descs[v] = .{
                 .kv_pool_va = self.pager.kv.kv_pool_slices[v].va,
@@ -1013,7 +1058,7 @@ pub const MegaModel = struct {
         try self.arena.zeroSlice(allocator, device, self.barrier_ctr_slice);
         try self.arena.zeroSlice(allocator, device, self.barrier_gen_slice);
 
-        self.out_logits_slice = try self.arena.alloc(@as(usize, vocab_local) * @sizeOf(f32), 64);
+        self.out_logits_slice = try self.arena.alloc(@as(usize, self.vocab_local) * @sizeOf(f32), 64);
         self.taps_bf16_slice = try self.arena.alloc(NUM_TAPS * H * @sizeOf(u16), 64);
 
         // Scratch allocations in arena (`hq_va` MUST hold 3 * H u16 for full AttnRes norm; `o_out_va` holds H f32 for TP AR)
@@ -1022,7 +1067,7 @@ pub const MegaModel = struct {
             .layers_va = self.layers_va,
             .visits_va = self.visits_va,
             .embed_table_va = self.embed_table_va,
-            .embed_norm_w_va = enw_s.va,
+            .embed_norm_w_va = embed_norm_w_va,
             .final_ar_q_va = self.final_ar_q_va,
             .final_norm_w_va = self.final_norm_w_va,
             .lm_head_w_va = self.lm_head_w_va,
@@ -1060,11 +1105,11 @@ pub const MegaModel = struct {
             .router_wts_va = (try self.arena.alloc(cfg.num_experts_per_tok * @sizeOf(f32), 64)).va,
             .x_rot_va = (try self.arena.alloc(cfg.num_experts_per_tok * H * @sizeOf(u16), 64)).va,
             .gu_va = (try self.arena.alloc(cfg.num_experts_per_tok * 2 * inter * @sizeOf(u16), 64)).va,
-            .swi_va = (try self.arena.alloc(@max(inter, tp_p.k_pad) * @sizeOf(u16), 64)).va,
+            .swi_va = (try self.arena.alloc(@max(inter, self.tp_k_pad) * @sizeOf(u16), 64)).va,
             .expert_outs_va = (try self.arena.alloc(cfg.num_experts_per_tok * H * @sizeOf(u16), 64)).va,
             .moe_acc_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
             .post_mlp_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
-            .logits_va = (try self.arena.alloc(@as(usize, vocab_local) * @sizeOf(f32), 64)).va,
+            .logits_va = (try self.arena.alloc(@as(usize, self.vocab_local) * @sizeOf(f32), 64)).va,
             .argmax_val_va = (try self.arena.alloc(self.mega_ctas * @sizeOf(f32), 64)).va,
             .argmax_idx_va = (try self.arena.alloc(self.mega_ctas * @sizeOf(u32), 64)).va,
             .hidden_size = H,
@@ -1075,7 +1120,7 @@ pub const MegaModel = struct {
             .d_rel = cfg.d_rel,
             .rel_extent = cfg.rel_extent,
             .gate_rank = cfg.loop_gate_rank,
-            .num_experts = cfg.n_routed_experts,
+            .num_experts = @intCast(n_exp),
             .top_k = cfg.num_experts_per_tok,
             .loop_start = cfg.loop_start,
             .loop_end = cfg.loop_end,
@@ -1094,13 +1139,13 @@ pub const MegaModel = struct {
             .up_cap = cfg.mlp_up_softcap,
             .mega_ctas = self.mega_ctas,
             .p2p_state_va = p2p_state_va,
-            .tp_rank = tp_rank,
-            .tp_world = tp_world,
-            .tp_col_off = tp_p.col_off,
-            .tp_act_off = tp_p.act_offset,
-            .tp_k_pad = tp_p.k_pad,
-            .vocab_start = vocab_start,
-            .vocab_local = vocab_local,
+            .tp_rank = self.tp_rank,
+            .tp_world = self.tp_world,
+            .tp_col_off = self.tp_col_off,
+            .tp_act_off = self.tp_act_off,
+            .tp_k_pad = self.tp_k_pad,
+            .vocab_start = self.vocab_start,
+            .vocab_local = self.vocab_local,
             .pad_tp = 0,
         };
         self.state_slice = try self.arena.allocUpload(device, std.mem.asBytes(&self.state_struct), 64);
@@ -1112,9 +1157,6 @@ pub const MegaModel = struct {
                 if (self.q_copy) |qc| device.destroyQueue(qc);
                 self.q_copy = null;
             }
-            var w1_blobs_arr: [cfg.num_hidden_layers][]const u8 = @splat(offload_w1_shared);
-            var w3_blobs_arr: [cfg.num_hidden_layers][]const u8 = @splat(offload_w3_shared);
-            var w2_blobs_arr: [cfg.num_hidden_layers][]const u8 = @splat(offload_w2_shared);
             var cfg_eff = off_cfg;
             cfg_eff.dev_idx = dev_idx;
             cfg_eff.vram_kind = kind;
@@ -1122,9 +1164,9 @@ pub const MegaModel = struct {
                 allocator,
                 device,
                 self.q_copy,
-                &w1_blobs_arr,
-                if (offload_w3_shared.len > 0) &w3_blobs_arr else null,
-                &w2_blobs_arr,
+                w1_blobs,
+                if (w3_blobs_opt) |b| b else null,
+                w2_blobs,
                 cfg_eff,
             );
             errdefer {
@@ -1135,17 +1177,15 @@ pub const MegaModel = struct {
                 self.expert_pager.?.attachLayerDescTables(
                     l,
                     self.arena.buf,
-                    offload_w13_slices[l].offset,
-                    if (offload_w3_slices[l] != null) self.arena.buf else null,
-                    if (offload_w3_slices[l]) |s3| s3.offset else 0,
+                    w1_desc_slices[l].?.offset,
+                    if (w3_desc_slices[l] != null) self.arena.buf else null,
+                    if (w3_desc_slices[l]) |s3| s3.offset else 0,
                     self.arena.buf,
-                    offload_w2_slices[l].offset,
+                    w2_desc_slices[l].offset,
                 );
             }
-            try self.initExpertPagerHostScratch(EXPERT_MOD);
+            try self.initExpertPagerHostScratch(n_exp);
         }
-
-        return self;
     }
 
     fn uploadStreamEntry(
@@ -1869,170 +1909,37 @@ pub const MegaModel = struct {
             };
         }
 
-        for (PagerMod.VISIT_TABLE, 0..) |ve, v| {
-            self.visit_descs[v] = .{
-                .kv_pool_va = self.pager.kv.kv_pool_slices[v].va,
-                .block_table_va = self.pager.kv.block_table_slices[v].va,
-                .k_state_va = self.pager.k_state_slices[v].va,
-                .v_state_va = self.pager.v_state_slices[v].va,
-                .attn_state_va = self.pager.attn_state_slices[v].va,
-                .mlp_state_va = self.pager.mlp_state_slices[v].va,
-                .msg_query_va = if (ve.has_msgs) self.msg_query_vas[ve.layer_idx - cfg.loop_start] else 0,
-                .layer_idx = ve.layer_idx,
-                .pass_idx = ve.pass_idx,
-                .has_msgs = if (ve.has_msgs) 1 else 0,
-                .tap_slot = ve.tap_slot,
-                .window = ve.window,
-                .pad = 0,
-            };
+        var w1_blobs_c: [cfg.num_hidden_layers][]const u8 = undefined;
+        var w3_blobs_c: [cfg.num_hidden_layers][]const u8 = undefined;
+        var w2_blobs_c: [cfg.num_hidden_layers][]const u8 = undefined;
+        var w1_slices_opt: [cfg.num_hidden_layers]?ArenaMod.VramSlice = undefined;
+        var w3_slices_opt: [cfg.num_hidden_layers]?ArenaMod.VramSlice = undefined;
+        for (0..cfg.num_hidden_layers) |l| {
+            w1_blobs_c[l] = offload_w1_blobs[l];
+            w3_blobs_c[l] = offload_w3_blobs[l];
+            w2_blobs_c[l] = offload_w2_blobs[l];
+            w1_slices_opt[l] = offload_w1_slices[l];
+            w3_slices_opt[l] = offload_w3_slices[l];
         }
-
-        const layers_s = try self.arena.allocUpload(device, std.mem.sliceAsBytes(&self.layer_descs), 64);
-        const visits_s = try self.arena.allocUpload(device, std.mem.sliceAsBytes(&self.visit_descs), 64);
-        self.layers_va = layers_s.va;
-        self.visits_va = visits_s.va;
-        self.visits_slice = visits_s;
-
-        self.barrier_ctr_slice = try self.arena.alloc(64, 64);
-        self.barrier_gen_slice = try self.arena.alloc(64, 64);
-        try self.arena.zeroSlice(allocator, device, self.barrier_ctr_slice);
-        try self.arena.zeroSlice(allocator, device, self.barrier_gen_slice);
-
-        self.out_logits_slice = try self.arena.alloc(@as(usize, vocab_local) * @sizeOf(f32), 64);
-        self.taps_bf16_slice = try self.arena.alloc(NUM_TAPS * H * @sizeOf(u16), 64);
-
-        self.state_struct = .{
-            .step_pkt_va = self.pkt_buf.va,
-            .layers_va = self.layers_va,
-            .visits_va = self.visits_va,
-            .embed_table_va = self.embed_table_va,
-            .embed_norm_w_va = self.embed_norm_w_va,
-            .final_ar_q_va = self.final_ar_q_va,
-            .final_norm_w_va = self.final_norm_w_va,
-            .lm_head_w_va = self.lm_head_w_va,
-            .barrier_ctr_va = self.barrier_ctr_slice.va,
-            .barrier_gen_va = self.barrier_gen_slice.va,
-            .hidden_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
-            .pre_hidden_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
-            .prev_hidden_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
-            .residual_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
-            .block_states_va = (try self.arena.alloc(16 * H * @sizeOf(f32), 64)).va,
-            .prev_blocks_va = (try self.arena.alloc(16 * H * @sizeOf(f32), 64)).va,
-            .messages_va = (try self.arena.alloc(4 * H * @sizeOf(f32), 64)).va,
-            .ar_qkv_va = (try self.arena.alloc(4 * H * @sizeOf(f32), 64)).va,
-            .msg_glow_va = (try self.arena.alloc(3 * cfg.loop_gate_rank * @sizeOf(f32), 64)).va,
-            .gated_va = (try self.arena.alloc(3 * 2 * H * @sizeOf(f32), 64)).va,
-            .hq_va = (try self.arena.alloc(3 * H * @sizeOf(u16), 64)).va,
-            .hk_va = (try self.arena.alloc(H * @sizeOf(u16), 64)).va,
-            .hv_va = (try self.arena.alloc(H * @sizeOf(u16), 64)).va,
-            .q_raw_va = (try self.arena.alloc(q_ch * @sizeOf(u16), 64)).va,
-            .k_raw_va = (try self.arena.alloc(kv_ch * @sizeOf(u16), 64)).va,
-            .v_raw_va = (try self.arena.alloc(kv_ch * @sizeOf(u16), 64)).va,
-            .gate_raw_va = (try self.arena.alloc(q_ch * @sizeOf(u16), 64)).va,
-            .rel_raw_va = (try self.arena.alloc(nh * cfg.d_rel * @sizeOf(u16), 64)).va,
-            .sinks_va = (try self.arena.alloc(nh_sink_pad * @sizeOf(f32), 64)).va,
-            .dyn_k_va = (try self.arena.alloc(nkv * 4 * @sizeOf(f32), 64)).va,
-            .dyn_v_va = (try self.arena.alloc(nkv * 4 * @sizeOf(f32), 64)).va,
-            .split_m_va = (try self.arena.alloc(nh * max_splits * @sizeOf(f32), 64)).va,
-            .split_l_va = (try self.arena.alloc(nh * max_splits * @sizeOf(f32), 64)).va,
-            .split_o_va = (try self.arena.alloc(nh * max_splits * D * @sizeOf(f32), 64)).va,
-            .attn_out_va = (try self.arena.alloc(q_ch * @sizeOf(u16), 64)).va,
-            .o_out_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
-            .post_attn_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
-            .ln2_va = (try self.arena.alloc(H * @sizeOf(u16), 64)).va,
-            .router_ids_va = (try self.arena.alloc(cfg.num_experts_per_tok * @sizeOf(u32), 64)).va,
-            .router_wts_va = (try self.arena.alloc(cfg.num_experts_per_tok * @sizeOf(f32), 64)).va,
-            .x_rot_va = (try self.arena.alloc(cfg.num_experts_per_tok * H * @sizeOf(u16), 64)).va,
-            .gu_va = (try self.arena.alloc(cfg.num_experts_per_tok * 2 * inter * @sizeOf(u16), 64)).va,
-            .swi_va = (try self.arena.alloc(@max(inter, tp_p.k_pad) * @sizeOf(u16), 64)).va,
-            .expert_outs_va = (try self.arena.alloc(cfg.num_experts_per_tok * H * @sizeOf(u16), 64)).va,
-            .moe_acc_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
-            .post_mlp_va = (try self.arena.alloc(H * @sizeOf(f32), 64)).va,
-            .logits_va = (try self.arena.alloc(@as(usize, vocab_local) * @sizeOf(f32), 64)).va,
-            .argmax_val_va = (try self.arena.alloc(self.mega_ctas * @sizeOf(f32), 64)).va,
-            .argmax_idx_va = (try self.arena.alloc(self.mega_ctas * @sizeOf(u32), 64)).va,
-            .hidden_size = H,
-            .intermediate_size = @intCast(inter),
-            .num_heads = nh,
-            .num_kv_heads = nkv,
-            .head_dim = D,
-            .d_rel = cfg.d_rel,
-            .rel_extent = cfg.rel_extent,
-            .gate_rank = cfg.loop_gate_rank,
-            .num_experts = @intCast(n_exp),
-            .top_k = cfg.num_experts_per_tok,
-            .loop_start = cfg.loop_start,
-            .loop_end = cfg.loop_end,
-            .loop_passes = cfg.loop_num_passes,
-            .num_layers = cfg.num_hidden_layers,
-            .block_size = PagerMod.BLOCK_SIZE,
-            .split_kv = PagerMod.SPLIT_KV,
-            .max_splits = max_splits,
-            .rms_eps = cfg.rms_norm_eps,
-            .qk_clip = cfg.qk_l2_clip_threshold,
-            .rel_clip = cfg.rel_l2_clip_threshold,
-            .log_alpha = cfg.log_scaling_alpha,
-            .log_n_floor = @floatFromInt(cfg.log_scaling_n_floor),
-            .route_scale = cfg.route_scale,
-            .gate_cap = cfg.mlp_gate_softcap,
-            .up_cap = cfg.mlp_up_softcap,
-            .mega_ctas = self.mega_ctas,
-            .p2p_state_va = p2p_state_va,
-            .tp_rank = tp_rank,
-            .tp_world = tp_world,
-            .tp_col_off = tp_p.col_off,
-            .tp_act_off = tp_p.act_offset,
-            .tp_k_pad = tp_p.k_pad,
-            .vocab_start = vocab_start,
-            .vocab_local = vocab_local,
-            .pad_tp = 0,
-        };
-        self.state_slice = try self.arena.allocUpload(device, std.mem.asBytes(&self.state_struct), 64);
-
-        if (moe_offload) |off_cfg| {
-            self.moe_lookahead = moe_lookahead;
-            self.q_copy = try device.createQueue(dev_idx, .normal);
-            errdefer {
-                if (self.q_copy) |qc| device.destroyQueue(qc);
-                self.q_copy = null;
-            }
-            var w1_blobs_c: [cfg.num_hidden_layers][]const u8 = undefined;
-            var w3_blobs_c: [cfg.num_hidden_layers][]const u8 = undefined;
-            var w2_blobs_c: [cfg.num_hidden_layers][]const u8 = undefined;
-            for (0..cfg.num_hidden_layers) |l| {
-                w1_blobs_c[l] = offload_w1_blobs[l];
-                w3_blobs_c[l] = offload_w3_blobs[l];
-                w2_blobs_c[l] = offload_w2_blobs[l];
-            }
-            var cfg_eff = off_cfg;
-            cfg_eff.dev_idx = dev_idx;
-            cfg_eff.vram_kind = kind;
-            self.expert_pager = try inkling2_expert_pager.Inkling2ExpertPager.initFromBlobs(
-                allocator,
-                device,
-                self.q_copy,
-                &w1_blobs_c,
-                &w3_blobs_c,
-                &w2_blobs_c,
-                cfg_eff,
-            );
-            errdefer {
-                if (self.expert_pager) |*ep| ep.deinit();
-                self.expert_pager = null;
-            }
-            for (0..cfg.num_hidden_layers) |l| {
-                self.expert_pager.?.attachLayerDescTables(
-                    l,
-                    self.arena.buf,
-                    offload_w1_slices[l].offset,
-                    self.arena.buf,
-                    offload_w3_slices[l].offset,
-                    self.arena.buf,
-                    offload_w2_slices[l].offset,
-                );
-            }
-            try self.initExpertPagerHostScratch(n_exp);
-        }
+        try self.finalizeInit(
+            allocator,
+            device,
+            dev_idx,
+            kind,
+            self.embed_norm_w_va,
+            nh_sink_pad,
+            max_splits,
+            p2p_state_va,
+            n_exp,
+            moe_offload,
+            moe_lookahead,
+            &w1_blobs_c,
+            &w3_blobs_c,
+            &w2_blobs_c,
+            &w1_slices_opt,
+            &w3_slices_opt,
+            &offload_w2_slices,
+        );
 
         return self;
     }

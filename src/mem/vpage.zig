@@ -110,18 +110,7 @@ pub fn preadExactFd(fd: linux.fd_t, dst: []u8, offset: u64) !void {
     return util.common.preadExactFd(fd, dst, offset);
 }
 
-pub fn pwriteExactFd(fd: linux.fd_t, src: []const u8, offset: u64) !void {
-    var off: usize = 0;
-    while (off < src.len) {
-        const rc = linux.pwrite(fd, src[off..].ptr, src.len - off, @intCast(offset + off));
-        const err = linux.errno(rc);
-        if (err == .INTR) continue;
-        if (err != .SUCCESS) return error.WriteFailed;
-        const n: usize = rc;
-        if (n == 0) return error.WriteFailed;
-        off += n;
-    }
-}
+pub const pwriteExactFd = util.common.pwriteExactFd;
 
 /// Reusable `io_uring` helper (`QD=32..64`) with `IORING_REGISTER_BUFFERS` fixed-buffer support
 /// in <= 1 GiB chunks and automatic fallback to `pread`/`pwrite` if `IoUring.init` fails.

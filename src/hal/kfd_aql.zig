@@ -67,15 +67,8 @@ fn kfdIow(comptime nr: u8, comptime T: type) u32 {
 fn kfdIowr(comptime nr: u8, comptime T: type) u32 {
     return kfdIoc(3, nr, T);
 }
-fn drmIoc(comptime dir: u32, comptime nr: u8, comptime T: type) u32 {
-    return (dir << 30) | (@as(u32, @sizeOf(T)) << 16) | (@as(u32, 'd') << 8) | nr;
-}
-fn drmIow(comptime nr: u8, comptime T: type) u32 {
-    return drmIoc(1, nr, T);
-}
-fn drmIowr(comptime nr: u8, comptime T: type) u32 {
-    return drmIoc(3, nr, T);
-}
+const drmIow = hal.drmIow;
+const drmIowr = hal.drmIowr;
 
 const KfdGetVersionArgs = extern struct {
     major_version: u32 = 0,

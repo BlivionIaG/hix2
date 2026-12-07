@@ -78,6 +78,14 @@ pub fn rankInLogits(logits: []const f32, tok: u32) usize {
     return rank;
 }
 
+pub fn alignUp(val: usize, alignment: usize) usize {
+    return std.mem.alignForward(usize, val, alignment);
+}
+
+pub fn alignUpU64(val: u64, alignment: u64) u64 {
+    return std.mem.alignForward(u64, val, alignment);
+}
+
 pub fn writeAllFd(fd: linux.fd_t, data: []const u8) !void {
     var off: usize = 0;
     while (off < data.len) {
@@ -141,6 +149,19 @@ pub fn preadExactFd(fd: linux.fd_t, dst: []u8, offset: u64) !void {
     }
 }
 
+pub fn pwriteExactFd(fd: linux.fd_t, src: []const u8, offset: u64) !void {
+    var off: usize = 0;
+    while (off < src.len) {
+        const rc = linux.pwrite(fd, src[off..].ptr, src.len - off, @intCast(offset + off));
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.WriteFailed;
+        const n: usize = rc;
+        if (n == 0) return error.WriteFailed;
+        off += n;
+    }
+}
+
 pub fn readFileMalloc(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
     const path_z = try allocator.allocSentinel(u8, path.len, 0);
     defer allocator.free(path_z);
@@ -175,11 +196,15 @@ pub const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 pub const SPLITMIX_M1: u64 = 0xBF58_476D_1CE4_E5B9;
 pub const SPLITMIX_M2: u64 = 0x94D0_49BB_1331_11EB;
 
-pub fn splitmix64(v_in: u64) u64 {
-    var v = v_in +% SPLITMIX_GAMMA;
+pub fn splitmix64Mix(z_in: u64) u64 {
+    var v = z_in;
     v = (v ^ (v >> 30)) *% SPLITMIX_M1;
     v = (v ^ (v >> 27)) *% SPLITMIX_M2;
     return v ^ (v >> 31);
+}
+
+pub fn splitmix64(v_in: u64) u64 {
+    return splitmix64Mix(v_in +% SPLITMIX_GAMMA);
 }
 
 pub fn argmaxF32(logits: []const f32) u32 {

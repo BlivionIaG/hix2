@@ -101,9 +101,7 @@ pub const PackWriteItem = struct {
     data: []const u8,
 };
 
-fn alignUp(val: usize, alignment: usize) usize {
-    return std.mem.alignForward(usize, val, alignment);
-}
+const alignUp = util.common.alignUp;
 
 fn dtypeToU8(dt: st.DType) u8 {
     return @intFromEnum(dt);
@@ -454,9 +452,7 @@ pub const PackStreamWriter = struct {
     }
 };
 
-fn alignUpU64(val: u64, alignment: u64) u64 {
-    return std.mem.alignForward(u64, val, alignment);
-}
+const alignUpU64 = util.common.alignUpU64;
 
 pub const Hix2PackFile = struct {
     allocator: std.mem.Allocator,
