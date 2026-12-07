@@ -993,6 +993,9 @@ pub const Qwen4Engine = struct {
             if (mrope_pos.len > 0) self.allocator.free(mrope_pos);
         }
 
+        var prompt_copy = try self.allocator.dupe(u32, prompt_tokens);
+        errdefer self.allocator.free(prompt_copy);
+
         if (images.len > 0) {
             const vis = if (self.vision) |*v| v else return error.VisionNotSupportedYet;
             const img_tok_id: u32 = self.w.mc.image_token_id orelse 248_056;
@@ -1003,17 +1006,16 @@ pub const Qwen4Engine = struct {
             var runs = std.ArrayList(Run).empty;
             defer runs.deinit(self.allocator);
             var ti: usize = 0;
-            while (ti < prompt_tokens.len) {
-                if (prompt_tokens[ti] != img_tok_id) {
+            while (ti < prompt_copy.len) {
+                if (prompt_copy[ti] != img_tok_id) {
                     ti += 1;
                     continue;
                 }
                 var tj = ti;
-                while (tj < prompt_tokens.len and prompt_tokens[tj] == img_tok_id) tj += 1;
+                while (tj < prompt_copy.len and prompt_copy[tj] == img_tok_id) tj += 1;
                 try runs.append(self.allocator, .{ .start = ti, .len = tj - ti });
                 ti = tj;
             }
-            if (runs.items.len != images.len) return error.ImageCountMismatch;
 
             const ImgMeta = struct {
                 grid: @import("../lfm3/image_prep.zig").Size,
@@ -1034,16 +1036,36 @@ pub const Qwen4Engine = struct {
                 const gm_h = gp_h / vis.cfg.spatial_merge_size;
                 const gm_w = gp_w / vis.cfg.spatial_merge_size;
                 const n_tok: usize = @as(usize, gm_h) * gm_w;
-                if (n_tok == 0 or n_tok != runs.items[k].len) return error.ImageTokenCountMismatch;
+                if (n_tok == 0) return error.ImageTokenCountMismatch;
                 metas[k] = .{ .grid = g, .n_tok = n_tok, .grid_h_merged = gm_h, .grid_w_merged = gm_w };
                 grids[k] = .{ .grid_h_merged = gm_h, .grid_w_merged = gm_w };
                 total_vis_tok += n_tok;
             }
 
+            // Synthetic test servers without a tokenizer emit raw prompt bytes without <|content_image|> expansion.
+            if (!self.w.is_real_weights and runs.items.len == 0) {
+                const expanded = try self.allocator.alloc(u32, total_vis_tok + prompt_copy.len);
+                var off: usize = 0;
+                for (metas) |mt| {
+                    try runs.append(self.allocator, .{ .start = off, .len = mt.n_tok });
+                    @memset(expanded[off .. off + mt.n_tok], img_tok_id);
+                    off += mt.n_tok;
+                }
+                @memcpy(expanded[off..], prompt_copy);
+                self.allocator.free(prompt_copy);
+                prompt_copy = expanded;
+            }
+
+            if (runs.items.len != images.len) return error.ImageCountMismatch;
+            for (metas, 0..) |mt, k| {
+                if (mt.n_tok != runs.items[k].len) return error.ImageTokenCountMismatch;
+            }
+            if (prompt_copy.len >= self.cfg.max_seq_len) return error.InvalidPromptLength;
+
             vis_emb = try self.allocator.alloc(u16, total_vis_tok * H_out);
             vis_dst_pos = try self.allocator.alloc(u32, total_vis_tok);
 
-            var mplan = try vision_mod.buildMropePositions(self.allocator, prompt_tokens, img_tok_id, grids);
+            var mplan = try vision_mod.buildMropePositions(self.allocator, prompt_copy, img_tok_id, grids);
             errdefer mplan.deinit();
 
             var out_off: usize = 0;
@@ -1086,14 +1108,11 @@ pub const Qwen4Engine = struct {
             mplan.pos_triples = &.{};
         }
 
-        const copy = try self.allocator.dupe(u32, prompt_tokens);
-        errdefer self.allocator.free(copy);
-
         const req_id = self.next_req_id;
         self.next_req_id += 1;
         try self.waiting.append(self.allocator, .{
             .req_id = req_id,
-            .prompt_tokens = copy,
+            .prompt_tokens = prompt_copy,
             .vis_emb = vis_emb,
             .vis_dst_pos = vis_dst_pos,
             .mrope_pos = mrope_pos,

@@ -744,7 +744,11 @@ pub fn runTestQwen4Vision(
 ) !void {
     try testSyntheticOracle(allocator, io, device, q, sig, hsaco_dir, mem_kind, out);
     try testVcnVsRgb(allocator, io, device, q, sig, hsaco_dir, topo, mem_kind, out);
-    try testMultimodalServeLoopback(allocator, io, device, q, sig, hsaco_dir, topo, mem_kind, out);
+    if (topo.num_gpus == 0) {
+        try out.print("[SKIP] qwen4_vision_multimodal_http_sse (Qwen4 text engine requires GPU HAL)\n", .{});
+    } else {
+        try testMultimodalServeLoopback(allocator, io, device, q, sig, hsaco_dir, topo, mem_kind, out);
+    }
     if (golden_dir_opt != null and model_dir_opt != null) {
         try testHfGolden(allocator, io, device, q, sig, hsaco_dir, topo, mem_kind, golden_dir_opt.?, model_dir_opt.?, out);
     }
