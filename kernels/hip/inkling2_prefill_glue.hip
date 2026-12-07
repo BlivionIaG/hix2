@@ -19,10 +19,10 @@ void hix2_embed_norm_prefill(Hix2PrefillEmbedArgs args) {
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t H = args.hidden_size;
-    const uint32_t tok = reinterpret_cast<const uint32_t*>(args.tokens_va)[m];
-    const uint16_t* row = reinterpret_cast<const uint16_t*>(args.embed_table_va) + static_cast<uint64_t>(tok) * H;
-    const float* ew = reinterpret_cast<const float*>(args.embed_norm_w_va);
-    float* out = reinterpret_cast<float*>(args.out_hidden_va) + static_cast<uint64_t>(m) * H;
+    const uint32_t tok = reinterpret_cast<G_CPTR(uint32_t)>(args.tokens_va)[m];
+    G_CPTR(uint16_t) row = reinterpret_cast<G_CPTR(uint16_t)>(args.embed_table_va) + static_cast<uint64_t>(tok) * H;
+    G_CPTR(float) ew = reinterpret_cast<G_CPTR(float)>(args.embed_norm_w_va);
+    G_PTR(float) out = reinterpret_cast<G_PTR(float)>(args.out_hidden_va) + static_cast<uint64_t>(m) * H;
 
     float sq = 0.0f;
     for (uint32_t h = tid; h < H; h += 256u) {
@@ -41,120 +41,29 @@ void hix2_attn_res_prefill(Hix2PrefillAttnResArgs args) {
     const uint32_t m = static_cast<uint32_t>(blockIdx.x);
     if (m >= args.m_tokens) return;
 
-    __shared__ float lds2[8];
+    __shared__ float lds2[40];
     __shared__ float lds_inv[16];
     __shared__ float lds_w[64];
 
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t H = args.hidden_size;
     const uint32_t M = args.m_tokens;
-    const uint32_t n_blocks = args.n_blocks;
-    const uint32_t n_states = n_blocks + 1u;
-    const uint32_t nq = args.num_queries;
-    const uint32_t h4_cnt = H >> 2;
-    const float scaling = rsqrtf(static_cast<float>(H));
-
-    const float* block_states = reinterpret_cast<const float*>(args.block_states_va);
-    const float* partial = reinterpret_cast<const float*>(args.partial_va);
-    const float* query = reinterpret_cast<const float*>(args.query_va);
-    const float* norm_w = reinterpret_cast<const float*>(args.norm_w_va);
-    float* out_f32 = reinterpret_cast<float*>(args.out_f32_va);
-    uint16_t* out_f16 = reinterpret_cast<uint16_t*>(args.out_f16_va);
-
-    for (uint32_t s = 0u; s < n_states; ++s) {
-        const float4* st_ptr = reinterpret_cast<const float4*>((s < n_blocks)
-            ? (block_states + static_cast<uint64_t>(s) * args.block_stride_elems + static_cast<uint64_t>(m) * args.tok_stride_elems)
-            : (partial + static_cast<uint64_t>(m) * H));
-        const float4* q0 = reinterpret_cast<const float4*>(query + 0u * H);
-        const float4* q1 = reinterpret_cast<const float4*>(query + 1u * H);
-        const float4* q2 = reinterpret_cast<const float4*>(query + 2u * H);
-        const float4* q3 = reinterpret_cast<const float4*>(query + 3u * H);
-
-        float sq = 0.0f, d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        for (uint32_t h4 = tid; h4 < h4_cnt; h4 += 256u) {
-            const float4 x = st_ptr[h4];
-            sq += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
-            const float4 y0 = q0[h4];
-            d0 += x.x * y0.x + x.y * y0.y + x.z * y0.z + x.w * y0.w;
-            if (nq > 1u) {
-                const float4 y1 = q1[h4];
-                d1 += x.x * y1.x + x.y * y1.y + x.z * y1.z + x.w * y1.w;
-            }
-            if (nq > 2u) {
-                const float4 y2 = q2[h4];
-                d2 += x.x * y2.x + x.y * y2.y + x.z * y2.z + x.w * y2.w;
-            }
-            if (nq > 3u) {
-                const float4 y3 = q3[h4];
-                d3 += x.x * y3.x + x.y * y3.y + x.z * y3.z + x.w * y3.w;
-            }
-        }
-        const float inv_rms = rsqrtf(cta256_sum(sq, lds2) / static_cast<float>(H) + args.eps);
-        const float s0 = cta256_sum(d0, lds2) * inv_rms * scaling;
-        const float s1 = (nq > 1u) ? (cta256_sum(d1, lds2) * inv_rms * scaling) : 0.0f;
-        const float s2 = (nq > 2u) ? (cta256_sum(d2, lds2) * inv_rms * scaling) : 0.0f;
-        const float s3 = (nq > 3u) ? (cta256_sum(d3, lds2) * inv_rms * scaling) : 0.0f;
-        if (tid == 0u) {
-            lds_inv[s] = inv_rms;
-            lds_w[0u * 16u + s] = s0;
-            if (nq > 1u) lds_w[1u * 16u + s] = s1;
-            if (nq > 2u) lds_w[2u * 16u + s] = s2;
-            if (nq > 3u) lds_w[3u * 16u + s] = s3;
-        }
-    }
-    __syncthreads();
-
-    if (tid == 0u) {
-        for (uint32_t q = 0u; q < nq; ++q) {
-            float mv = lds_w[q * 16u];
-            for (uint32_t s = 1u; s < n_states; ++s) mv = fmaxf(mv, lds_w[q * 16u + s]);
-            float denom = 0.0f;
-            for (uint32_t s = 0u; s < n_states; ++s) {
-                const float e = expf(lds_w[q * 16u + s] - mv);
-                lds_w[q * 16u + s] = e;
-                denom += e;
-            }
-            const float inv_d = 1.0f / denom;
-            for (uint32_t s = 0u; s < n_states; ++s) lds_w[q * 16u + s] *= inv_d;
-        }
-    }
-    __syncthreads();
-
-    for (uint32_t q = 0u; q < nq; ++q) {
-        const uint64_t out_off = (static_cast<uint64_t>(q) * M + m) * H;
-        float out_sq = 0.0f;
-        for (uint32_t h4 = tid; h4 < h4_cnt; h4 += 256u) {
-            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            for (uint32_t s = 0u; s < n_states; ++s) {
-                const float4* st_ptr = reinterpret_cast<const float4*>((s < n_blocks)
-                    ? (block_states + static_cast<uint64_t>(s) * args.block_stride_elems + static_cast<uint64_t>(m) * args.tok_stride_elems)
-                    : (partial + static_cast<uint64_t>(m) * H));
-                const float wt = lds_w[q * 16u + s] * lds_inv[s];
-                const float4 v = st_ptr[h4];
-                acc.x += wt * v.x;
-                acc.y += wt * v.y;
-                acc.z += wt * v.z;
-                acc.w += wt * v.w;
-            }
-            if (out_f32 != nullptr) {
-                reinterpret_cast<float4*>(out_f32 + out_off)[h4] = acc;
-            }
-            out_sq += acc.x * acc.x + acc.y * acc.y + acc.z * acc.z + acc.w * acc.w;
-        }
-        if (norm_w != nullptr && out_f16 != nullptr) {
-            const float inv_o = rsqrtf(cta256_sum(out_sq, lds2) / static_cast<float>(H) + args.eps);
-            const float4* src4 = reinterpret_cast<const float4*>(out_f32 + out_off);
-            const float4* nw4 = reinterpret_cast<const float4*>(norm_w + static_cast<uint64_t>(q) * H);
-            uint2* dst2 = reinterpret_cast<uint2*>(out_f16 + out_off);
-            for (uint32_t h4 = tid; h4 < h4_cnt; h4 += 256u) {
-                const float4 v = src4[h4];
-                const float4 w = nw4[h4];
-                dst2[h4] = make_uint2(
-                    static_cast<uint32_t>(f2h_bits(v.x * inv_o * w.x)) | (static_cast<uint32_t>(f2h_bits(v.y * inv_o * w.y)) << 16),
-                    static_cast<uint32_t>(f2h_bits(v.z * inv_o * w.z)) | (static_cast<uint32_t>(f2h_bits(v.w * inv_o * w.w)) << 16));
-            }
-        }
-    }
+    const uint64_t tok_off = static_cast<uint64_t>(m) * H;
+    hix2_compute_attn_res_256<16u>(
+        reinterpret_cast<G_CPTR(float)>(args.block_states_va) + static_cast<uint64_t>(m) * args.tok_stride_elems,
+        args.block_stride_elems,
+        args.n_blocks,
+        reinterpret_cast<G_CPTR(float)>(args.partial_va) + tok_off,
+        reinterpret_cast<G_CPTR(float)>(args.query_va),
+        reinterpret_cast<G_CPTR(float)>(args.norm_w_va),
+        (args.out_f32_va != 0ull) ? (reinterpret_cast<G_PTR(float)>(args.out_f32_va) + tok_off) : nullptr,
+        static_cast<uint64_t>(M) * H,
+        (args.out_f16_va != 0ull) ? (reinterpret_cast<G_PTR(uint16_t)>(args.out_f16_va) + tok_off) : nullptr,
+        args.num_queries,
+        H,
+        args.eps,
+        lds2,
+        lds_inv,
+        lds_w);
 }
 
 // 3. Batched MsgGate Prep: cat[s, M, 2*H] (f16) from ar_qkv[x_slot, M, H] and messages[s, M, H]
@@ -170,9 +79,9 @@ void hix2_msg_gate_prep_prefill(Hix2PrefillMsgPrepArgs args) {
     const uint32_t M = args.m_tokens;
     const uint32_t x_slot = (args.is_sliding != 0u) ? 0u : s;
 
-    const float* x_s = reinterpret_cast<const float*>(args.ar_qkv_va) + (static_cast<uint64_t>(x_slot) * M + m) * H;
-    const float* m_s = reinterpret_cast<const float*>(args.messages_va) + (static_cast<uint64_t>(s) * M + m) * H;
-    uint16_t* cat = reinterpret_cast<uint16_t*>(args.out_cat_va) + (static_cast<uint64_t>(s) * M + m) * (2u * H);
+    G_CPTR(float) x_s = reinterpret_cast<G_CPTR(float)>(args.ar_qkv_va) + (static_cast<uint64_t>(x_slot) * M + m) * H;
+    G_CPTR(float) m_s = reinterpret_cast<G_CPTR(float)>(args.messages_va) + (static_cast<uint64_t>(s) * M + m) * H;
+    G_PTR(uint16_t) cat = reinterpret_cast<G_PTR(uint16_t)>(args.out_cat_va) + (static_cast<uint64_t>(s) * M + m) * (2u * H);
 
     float sq_h = 0.0f, sq_m = 0.0f;
     for (uint32_t h = tid; h < H; h += 256u) {
@@ -206,21 +115,21 @@ void hix2_msg_gate_mix_norm_prefill(Hix2PrefillMsgMixArgs args) {
     const uint32_t rank = args.gate_rank;
     const uint32_t x_slot = (args.is_sliding != 0u) ? 0u : s;
 
-    const float* gl_g = reinterpret_cast<const float*>(args.g_low_va) + (static_cast<uint64_t>(s) * M + m) * rank;
+    G_CPTR(float) gl_g = reinterpret_cast<G_CPTR(float)>(args.g_low_va) + (static_cast<uint64_t>(s) * M + m) * rank;
     if (tid < rank) s_glow[tid] = gl_g[tid];
     __syncthreads();
 
-    const float* x_s = reinterpret_cast<const float*>(args.ar_qkv_va) + (static_cast<uint64_t>(x_slot) * M + m) * H;
-    const float* m_s = reinterpret_cast<const float*>(args.messages_va) + (static_cast<uint64_t>(s) * M + m) * H;
-    const float* wf_s = reinterpret_cast<const float*>(args.w_forget_va) + static_cast<uint64_t>(s) * H * rank;
-    const float* wg_s = reinterpret_cast<const float*>(args.w_msg_va) + static_cast<uint64_t>(s) * H * rank;
-    const float* nw = reinterpret_cast<const float*>(args.norm_w_va) + static_cast<uint64_t>(x_slot) * H;
-    uint16_t* dst = reinterpret_cast<uint16_t*>(args.out_f16_va) + (static_cast<uint64_t>(s) * M + m) * H;
+    G_CPTR(float) x_s = reinterpret_cast<G_CPTR(float)>(args.ar_qkv_va) + (static_cast<uint64_t>(x_slot) * M + m) * H;
+    G_CPTR(float) m_s = reinterpret_cast<G_CPTR(float)>(args.messages_va) + (static_cast<uint64_t>(s) * M + m) * H;
+    G_CPTR(float) wf_s = reinterpret_cast<G_CPTR(float)>(args.w_forget_va) + static_cast<uint64_t>(s) * H * rank;
+    G_CPTR(float) wg_s = reinterpret_cast<G_CPTR(float)>(args.w_msg_va) + static_cast<uint64_t>(s) * H * rank;
+    G_CPTR(float) nw = reinterpret_cast<G_CPTR(float)>(args.norm_w_va) + static_cast<uint64_t>(x_slot) * H;
+    G_PTR(uint16_t) dst = reinterpret_cast<G_PTR(uint16_t)>(args.out_f16_va) + (static_cast<uint64_t>(s) * M + m) * H;
 
     float sq_sum = 0.0f;
     for (uint32_t h = wave; h < H; h += 8u) {
-        const float* wfr = wf_s + static_cast<uint64_t>(h) * rank;
-        const float* wgr = wg_s + static_cast<uint64_t>(h) * rank;
+        G_CPTR(float) wfr = wf_s + static_cast<uint64_t>(h) * rank;
+        G_CPTR(float) wgr = wg_s + static_cast<uint64_t>(h) * rank;
         float df = 0.0f, dm = 0.0f;
         for (uint32_t r = lane; r < rank; r += kWave) {
             const float g = s_glow[r];
@@ -243,15 +152,15 @@ void hix2_msg_gate_mix_norm_prefill(Hix2PrefillMsgMixArgs args) {
 
 // 5. Batched post_attn SConv + block_states save + residual: grid=((H+255)/256, ceil(M/32))
 template <typename SrcT>
-__device__ __forceinline__ float load_sconv_src(const SrcT* p, uint64_t idx);
+__device__ __forceinline__ float load_sconv_src(G_CPTR(SrcT) p, uint64_t idx);
 
 template <>
-__device__ __forceinline__ float load_sconv_src<uint16_t>(const uint16_t* p, uint64_t idx) {
+__device__ __forceinline__ float load_sconv_src<uint16_t>(G_CPTR(uint16_t) p, uint64_t idx) {
     return h_bits2f(p[idx]);
 }
 
 template <>
-__device__ __forceinline__ float load_sconv_src<float>(const float* p, uint64_t idx) {
+__device__ __forceinline__ float load_sconv_src<float>(G_CPTR(float) p, uint64_t idx) {
     return p[idx];
 }
 
@@ -263,31 +172,34 @@ __device__ __forceinline__ void sconv_residual_prefill_impl(Hix2PrefillSconvResA
     if (c >= H || m_base >= args.m_tokens) return;
 
     const uint32_t m_end = ((m_base + 32u) < args.m_tokens) ? (m_base + 32u) : args.m_tokens;
-    const SrcT* o_out = reinterpret_cast<const SrcT*>(args.o_out_va);
-    const float* ast = reinterpret_cast<const float*>(args.attn_state_va);
-    const float* cw = reinterpret_cast<const float*>(args.conv_w_va) + static_cast<uint64_t>(c) * 4u;
+    G_CPTR(SrcT) o_out = reinterpret_cast<G_CPTR(SrcT)>(args.o_out_va);
+    G_CPTR(float) ast = reinterpret_cast<G_CPTR(float)>(args.attn_state_va);
+    G_CPTR(float) cw = reinterpret_cast<G_CPTR(float)>(args.conv_w_va) + static_cast<uint64_t>(c) * 4u;
     const float w0 = cw[3], w1 = cw[2], w2 = cw[1], w3 = cw[0];
     const float inv_r5 = rsqrtf(5.0f);
 
-    float* pa_ptr = (args.post_attn_va != 0ull) ? reinterpret_cast<float*>(args.post_attn_va) : nullptr;
-    const float* hid = reinterpret_cast<const float*>(args.hidden_va);
-    float* res = reinterpret_cast<float*>(args.residual_va);
-    float* bs = reinterpret_cast<float*>(args.block_states_va) + static_cast<uint64_t>(args.n_blocks) * args.block_stride_elems;
+    G_PTR(float) pa_ptr = (args.post_attn_va != 0ull) ? reinterpret_cast<G_PTR(float)>(args.post_attn_va) : nullptr;
+    G_CPTR(float) hid = reinterpret_cast<G_CPTR(float)>(args.hidden_va);
+    G_PTR(float) res = reinterpret_cast<G_PTR(float)>(args.residual_va);
+    G_PTR(float) bs = reinterpret_cast<G_PTR(float)>(args.block_states_va) + static_cast<uint64_t>(args.n_blocks) * args.block_stride_elems;
+
+    const uint32_t pos0 = args.seq_pos_start + m_base;
+    float h1 = (pos0 >= 1u)
+        ? ((m_base >= 1u) ? load_sconv_src(o_out, static_cast<uint64_t>(m_base - 1u) * H + c) : ast[0u * H + c])
+        : 0.0f;
+    float h2 = (pos0 >= 2u)
+        ? ((m_base >= 2u) ? load_sconv_src(o_out, static_cast<uint64_t>(m_base - 2u) * H + c) : ast[static_cast<uint64_t>(1u - m_base) * H + c])
+        : 0.0f;
+    float h3 = (pos0 >= 3u)
+        ? ((m_base >= 3u) ? load_sconv_src(o_out, static_cast<uint64_t>(m_base - 3u) * H + c) : ast[static_cast<uint64_t>(2u - m_base) * H + c])
+        : 0.0f;
 
     for (uint32_t m = m_base; m < m_end; ++m) {
-        const uint32_t seq_pos = args.seq_pos_start + m;
         const float x0 = load_sconv_src(o_out, static_cast<uint64_t>(m) * H + c);
-        const float h1 = (seq_pos >= 1u)
-            ? ((m >= 1u) ? load_sconv_src(o_out, static_cast<uint64_t>(m - 1u) * H + c) : ast[0u * H + c])
-            : 0.0f;
-        const float h2 = (seq_pos >= 2u)
-            ? ((m >= 2u) ? load_sconv_src(o_out, static_cast<uint64_t>(m - 2u) * H + c) : ast[static_cast<uint64_t>(1u - m) * H + c])
-            : 0.0f;
-        const float h3 = (seq_pos >= 3u)
-            ? ((m >= 3u) ? load_sconv_src(o_out, static_cast<uint64_t>(m - 3u) * H + c) : ast[static_cast<uint64_t>(2u - m) * H + c])
-            : 0.0f;
-
         const float pa = (x0 * w0 + h1 * w1 + h2 * w2 + h3 * w3 + x0) * inv_r5;
+        h3 = h2;
+        h2 = h1;
+        h1 = x0;
         const uint64_t idx = static_cast<uint64_t>(m) * H + c;
         if (pa_ptr != nullptr) pa_ptr[idx] = pa;
         const float hv = hid[idx];
@@ -314,8 +226,8 @@ template <typename SrcT>
 __device__ __forceinline__ void sconv_state_commit_impl(uint64_t src_va, uint64_t state_f32_va, uint32_t m_tokens, uint32_t hidden_size) {
     const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
     if (c >= hidden_size || m_tokens == 0u) return;
-    const SrcT* src = reinterpret_cast<const SrcT*>(src_va);
-    float* st = reinterpret_cast<float*>(state_f32_va);
+    G_CPTR(SrcT) src = reinterpret_cast<G_CPTR(SrcT)>(src_va);
+    G_PTR(float) st = reinterpret_cast<G_PTR(float)>(state_f32_va);
     const float n0 = load_sconv_src(src, static_cast<uint64_t>(m_tokens - 1u) * hidden_size + c);
     const float n1 = (m_tokens >= 2u) ? load_sconv_src(src, static_cast<uint64_t>(m_tokens - 2u) * hidden_size + c) : st[0u * hidden_size + c];
     const float n2 = (m_tokens >= 3u)
@@ -338,8 +250,6 @@ void hix2_sconv_state_commit_f32(uint64_t src_f32_va, uint64_t state_f32_va, uin
 }
 
 // 6. Batched TopK-8 MoE Weighted Sum + post_mlp SConv + residual update
-// Uses tmp f16 staging via post_mlp buffer or saves x0 in o_out? Actually compute x0 inline for m-3..m!
-//Wait: for post_mlp_sconv commit without overwriting, we write x0 into expert_outs[0, m, c] (slot 0 no longer needed after reading all k=0..7)!
 extern "C" __global__ __launch_bounds__(256)
 void hix2_moe_accum_prefill(Hix2PrefillMoeAccumArgs args) {
     const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
@@ -348,19 +258,14 @@ void hix2_moe_accum_prefill(Hix2PrefillMoeAccumArgs args) {
     if (c >= H || m_base >= args.m_tokens) return;
 
     const uint32_t m_end = ((m_base + 32u) < args.m_tokens) ? (m_base + 32u) : args.m_tokens;
-    const uint16_t* eo = reinterpret_cast<const uint16_t*>(args.expert_outs_va);
-    const float* wts = reinterpret_cast<const float*>(args.router_wts_va);
-    uint16_t* x0_buf = reinterpret_cast<uint16_t*>(args.hidden_va); // temporary? NO! Write x0 into x_rot? Wait: better run accum + sconv cleanly!
-    (void)x0_buf;
-    // Actually save f32 weighted sum directly to hidden_va first? No, residual_va is distinct from hidden_va and o_out_va?
-    // Even cleaner: split accum (writes residual_va += ...? No, needs sconv!) vs store f32 sum into post_attn_va (already free in D3!)!
-    // No ABI change: keep hix2_moe_accum_sconv_prefill reading expert_outs directly for m, m-1, m-2, m-3! It's 4 tokens * 8 reads in L1!
-    const float* mst = reinterpret_cast<const float*>(args.mlp_state_va);
-    const float* cw = reinterpret_cast<const float*>(args.conv_w_va) + static_cast<uint64_t>(c) * 4u;
+    G_CPTR(uint16_t) eo = reinterpret_cast<G_CPTR(uint16_t)>(args.expert_outs_va);
+    G_CPTR(float) wts = reinterpret_cast<G_CPTR(float)>(args.router_wts_va);
+    G_CPTR(float) mst = reinterpret_cast<G_CPTR(float)>(args.mlp_state_va);
+    G_CPTR(float) cw = reinterpret_cast<G_CPTR(float)>(args.conv_w_va) + static_cast<uint64_t>(c) * 4u;
     const float w0 = cw[3], w1 = cw[2], w2 = cw[1], w3 = cw[0];
     const float inv_r5 = rsqrtf(5.0f);
-    const float* res = reinterpret_cast<const float*>(args.residual_va);
-    float* hid = reinterpret_cast<float*>(args.hidden_va);
+    G_CPTR(float) res = reinterpret_cast<G_CPTR(float)>(args.residual_va);
+    G_PTR(float) hid = reinterpret_cast<G_PTR(float)>(args.hidden_va);
 
     auto eval_moe = [&](uint32_t tok) -> float {
         const uint64_t p_base = static_cast<uint64_t>(tok) * args.top_k;
@@ -371,13 +276,17 @@ void hix2_moe_accum_prefill(Hix2PrefillMoeAccumArgs args) {
         return s;
     };
 
+    const uint32_t pos0 = args.seq_pos_start + m_base;
+    float h1 = (pos0 >= 1u) ? ((m_base >= 1u) ? eval_moe(m_base - 1u) : mst[0u * H + c]) : 0.0f;
+    float h2 = (pos0 >= 2u) ? ((m_base >= 2u) ? eval_moe(m_base - 2u) : mst[static_cast<uint64_t>(1u - m_base) * H + c]) : 0.0f;
+    float h3 = (pos0 >= 3u) ? ((m_base >= 3u) ? eval_moe(m_base - 3u) : mst[static_cast<uint64_t>(2u - m_base) * H + c]) : 0.0f;
+
     for (uint32_t m = m_base; m < m_end; ++m) {
-        const uint32_t seq_pos = args.seq_pos_start + m;
         const float x0 = eval_moe(m);
-        const float h1 = (seq_pos >= 1u) ? ((m >= 1u) ? eval_moe(m - 1u) : mst[0u * H + c]) : 0.0f;
-        const float h2 = (seq_pos >= 2u) ? ((m >= 2u) ? eval_moe(m - 2u) : mst[static_cast<uint64_t>(1u - m) * H + c]) : 0.0f;
-        const float h3 = (seq_pos >= 3u) ? ((m >= 3u) ? eval_moe(m - 3u) : mst[static_cast<uint64_t>(2u - m) * H + c]) : 0.0f;
         const float pm = (x0 * w0 + h1 * w1 + h2 * w2 + h3 * w3 + x0) * inv_r5;
+        h3 = h2;
+        h2 = h1;
+        h1 = x0;
         const uint64_t idx = static_cast<uint64_t>(m) * H + c;
         hid[idx] = res[idx] + pm;
     }
@@ -387,9 +296,9 @@ extern "C" __global__ __launch_bounds__(256)
 void hix2_moe_state_commit(uint64_t expert_outs_va, uint64_t router_wts_va, uint64_t mlp_state_va, uint32_t m_tokens, uint32_t hidden_size, uint32_t top_k) {
     const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
     if (c >= hidden_size || m_tokens == 0u) return;
-    const uint16_t* eo = reinterpret_cast<const uint16_t*>(expert_outs_va);
-    const float* wts = reinterpret_cast<const float*>(router_wts_va);
-    float* mst = reinterpret_cast<float*>(mlp_state_va);
+    G_CPTR(uint16_t) eo = reinterpret_cast<G_CPTR(uint16_t)>(expert_outs_va);
+    G_CPTR(float) wts = reinterpret_cast<G_CPTR(float)>(router_wts_va);
+    G_PTR(float) mst = reinterpret_cast<G_PTR(float)>(mlp_state_va);
 
     auto eval_moe = [&](uint32_t tok) -> float {
         const uint64_t p_base = static_cast<uint64_t>(tok) * top_k;
@@ -415,7 +324,7 @@ extern "C" __global__ __launch_bounds__(256)
 void hix2_capture_tap_bf16(uint64_t src_f32_va, uint64_t dst_bf16_va, uint32_t hidden_size) {
     const uint32_t h = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
     if (h < hidden_size) {
-        reinterpret_cast<uint16_t*>(dst_bf16_va)[h] = f2bf16_rtne_bits(reinterpret_cast<const float*>(src_f32_va)[h]);
+        reinterpret_cast<G_PTR(uint16_t)>(dst_bf16_va)[h] = f2bf16_rtne_bits(reinterpret_cast<G_CPTR(float)>(src_f32_va)[h]);
     }
 }
 
@@ -426,10 +335,10 @@ void hix2_final_norm_tap_prefill(Hix2PrefillFinalNormArgs args) {
     const uint32_t m = static_cast<uint32_t>(blockIdx.x);
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t H = args.hidden_size;
-    const float* src = reinterpret_cast<const float*>(args.in_f32_va) + static_cast<uint64_t>(m) * H;
-    const float* nw = reinterpret_cast<const float*>(args.norm_w_va);
-    uint16_t* dst16 = reinterpret_cast<uint16_t*>(args.out_f16_va) + static_cast<uint64_t>(m) * H;
-    uint16_t* tap = reinterpret_cast<uint16_t*>(args.tap_bf16_va);
+    G_CPTR(float) src = reinterpret_cast<G_CPTR(float)>(args.in_f32_va) + static_cast<uint64_t>(m) * H;
+    G_CPTR(float) nw = reinterpret_cast<G_CPTR(float)>(args.norm_w_va);
+    G_PTR(uint16_t) dst16 = reinterpret_cast<G_PTR(uint16_t)>(args.out_f16_va) + static_cast<uint64_t>(m) * H;
+    G_PTR(uint16_t) tap = reinterpret_cast<G_PTR(uint16_t)>(args.tap_bf16_va);
 
     float sq = 0.0f;
     for (uint32_t h = tid; h < H; h += 256u) {

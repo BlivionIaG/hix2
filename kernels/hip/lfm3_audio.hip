@@ -101,33 +101,75 @@ void hix2_lfm3_ds_flatten_f16(Hix2Lfm3DsFlattenArgs a) {
 }
 
 // grid=(tokens, n_q+n_kv), block=32. head_dim 32/64/96 (hd/32 values per lane), rotate_half pairs (i, i+hd/2).
+namespace {
+
+template <uint32_t Per>
+__device__ __forceinline__ void lfm3_aqk_prep_run(
+    G_PTR(uint16_t) p, G_CPTR(uint16_t) w, uint32_t lane, uint32_t tok, float eps, float rope_theta) {
+    constexpr uint32_t hd = Per * 32u;
+    const float inv_hd = 1.0f / static_cast<float>(hd);
+    const float tok_f = static_cast<float>(tok);
+    const float neg_log2_theta = -log2f(rope_theta);
+    const float scale = 2.0f * inv_hd;
+
+    auto rot_freq = [&](uint32_t fi, float nv, float other) -> uint16_t {
+        const float ang = tok_f * exp2f(neg_log2_theta * (static_cast<float>(fi) * scale));
+        float sn, cs;
+        sincosf(ang, &sn, &cs);
+        return hix2_f2h_bits(nv * cs + other * sn);
+    };
+
+    if constexpr (Per == 1u) {
+        const float x0 = hix2_h_bits2f(p[lane]);
+        const float inv = rsqrtf(hix2_wave_sum_f32(x0 * x0) * inv_hd + eps);
+        const float nv0 = hix2_round_f16_f(hix2_round_f16_f(x0 * inv) * hix2_h_bits2f(w[lane]));
+        const float peer = hix2_shfl_xor_f32<16>(nv0);
+        const float other = (lane < 16u) ? -peer : peer;
+        p[lane] = rot_freq(lane & 15u, nv0, other);
+    } else if constexpr (Per == 2u) {
+        const float x0 = hix2_h_bits2f(p[lane]);
+        const float x1 = hix2_h_bits2f(p[lane + 32u]);
+        const float inv = rsqrtf(hix2_wave_sum_f32(x0 * x0 + x1 * x1) * inv_hd + eps);
+        const float nv0 = hix2_round_f16_f(hix2_round_f16_f(x0 * inv) * hix2_h_bits2f(w[lane]));
+        const float nv1 = hix2_round_f16_f(hix2_round_f16_f(x1 * inv) * hix2_h_bits2f(w[lane + 32u]));
+        const float ang = tok_f * exp2f(neg_log2_theta * (static_cast<float>(lane) * scale));
+        float sn, cs;
+        sincosf(ang, &sn, &cs);
+        p[lane] = hix2_f2h_bits(nv0 * cs - nv1 * sn);
+        p[lane + 32u] = hix2_f2h_bits(nv1 * cs + nv0 * sn);
+    } else {
+        const float x0 = hix2_h_bits2f(p[lane]);
+        const float x1 = hix2_h_bits2f(p[lane + 32u]);
+        const float x2 = hix2_h_bits2f(p[lane + 64u]);
+        const float inv = rsqrtf(hix2_wave_sum_f32(x0 * x0 + x1 * x1 + x2 * x2) * inv_hd + eps);
+        const float nv0 = hix2_round_f16_f(hix2_round_f16_f(x0 * inv) * hix2_h_bits2f(w[lane]));
+        const float nv1 = hix2_round_f16_f(hix2_round_f16_f(x1 * inv) * hix2_h_bits2f(w[lane + 32u]));
+        const float nv2 = hix2_round_f16_f(hix2_round_f16_f(x2 * inv) * hix2_h_bits2f(w[lane + 64u]));
+        const float s0 = hix2_shfl_xor_f32<16>(nv0);
+        const float s1 = hix2_shfl_xor_f32<16>(nv1);
+        const float s2 = hix2_shfl_xor_f32<16>(nv2);
+        const uint16_t r0 = rot_freq(lane, nv0, (lane < 16u) ? -s1 : -s2);
+        const uint16_t r1 = rot_freq((lane < 16u) ? (lane + 32u) : (lane - 16u), nv1, (lane < 16u) ? -s2 : s0);
+        const uint16_t r2 = rot_freq(lane + 16u, nv2, (lane < 16u) ? s0 : s1);
+        p[lane] = r0;
+        p[lane + 32u] = r1;
+        p[lane + 64u] = r2;
+    }
+}
+
+} // namespace
+
 extern "C" __global__ __launch_bounds__(32)
 void hix2_lfm3_aqk_prep_f16(Hix2Lfm3AQkPrepArgs a) {
     const uint32_t tok = blockIdx.x, hh = blockIdx.y, lane = threadIdx.x;
     const bool is_q = hh < a.n_q;
     const uint32_t nh = is_q ? a.n_q : a.n_kv, h = is_q ? hh : hh - a.n_q;
-    const uint32_t hd = a.head_dim, per = hd / 32u, hhd = hd / 2u;
-    G_PTR(uint16_t) p = reinterpret_cast<G_PTR(uint16_t)>(is_q ? a.q_va : a.k_va) + (static_cast<uint64_t>(tok) * nh + h) * hd;
+    const uint32_t per = a.head_dim / 32u;
+    G_PTR(uint16_t) p = reinterpret_cast<G_PTR(uint16_t)>(is_q ? a.q_va : a.k_va) + (static_cast<uint64_t>(tok) * nh + h) * a.head_dim;
     G_CPTR(uint16_t) w = reinterpret_cast<G_CPTR(uint16_t)>(is_q ? a.q_norm_w_va : a.k_norm_w_va);
-    __shared__ float nv[96];
-    float x[3];
-    float ss = 0.0f;
-    for (uint32_t j = 0; j < per; ++j) {
-        x[j] = hix2_h_bits2f(p[lane + 32u * j]);
-        ss += x[j] * x[j];
-    }
-    const float inv = rsqrtf(hix2_wave_sum_f32(ss) / static_cast<float>(hd) + a.eps);
-    for (uint32_t j = 0; j < per; ++j) nv[lane + 32u * j] = hix2_round_f16_f(hix2_round_f16_f(x[j] * inv) * hix2_h_bits2f(w[lane + 32u * j]));
-    __syncthreads();
-    for (uint32_t j = 0; j < per; ++j) {
-        const uint32_t d = lane + 32u * j;
-        const uint32_t fi = d < hhd ? d : d - hhd;
-        const float ang = static_cast<float>(tok) / powf(a.rope_theta, static_cast<float>(2u * fi) / static_cast<float>(hd));
-        float sn, cs;
-        sincosf(ang, &sn, &cs);
-        const float other = d < hhd ? -nv[d + hhd] : nv[d - hhd];
-        p[d] = hix2_f2h_bits(nv[d] * cs + other * sn);
-    }
+    if (per == 1u) lfm3_aqk_prep_run<1u>(p, w, lane, tok, a.eps, a.rope_theta);
+    else if (per == 2u) lfm3_aqk_prep_run<2u>(p, w, lane, tok, a.eps, a.rope_theta);
+    else if (per == 3u) lfm3_aqk_prep_run<3u>(p, w, lane, tok, a.eps, a.rope_theta);
 }
 
 // One wave per (token, q head): lane l scores key (t - window + 1 + l) (causal) or key l (full). grid=(tokens, n_q), block=32.
@@ -160,24 +202,28 @@ void hix2_lfm3_aattn_f16(Hix2Lfm3AAttnArgs a) {
         s = acc * rsqrtf(static_cast<float>(hd));
     }
     const float mx = hix2_wave_max_f32(s);
-    float p = valid ? expf(s - mx) : 0.0f;
+    float p = valid ? hw_exp2_f32((s - mx) * HIX2_LOG2E) : 0.0f;
     const float sum = hix2_wave_sum_f32(p);
     p = hix2_round_f16_f(p / sum);
-    float o[3] = {0.0f, 0.0f, 0.0f};
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f;
     for (uint32_t j = 0; j < 32u; ++j) {
         const float pj = __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(p), j));
         const int kj = base + static_cast<int>(j);
         if (kj < 0 || kj >= static_cast<int>(a.tokens) || j >= span) continue;
         G_CPTR(uint16_t) vp = v + (static_cast<uint64_t>(kj) * a.n_kv + kvh) * hd;
-        for (uint32_t i = 0; i < per; ++i) o[i] += pj * hix2_h_bits2f(vp[lane + 32u * i]);
+        o0 += pj * hix2_h_bits2f(vp[lane]);
+        if (per > 1u) o1 += pj * hix2_h_bits2f(vp[lane + 32u]);
+        if (per > 2u) o2 += pj * hix2_h_bits2f(vp[lane + 64u]);
     }
     float g = 1.0f;
     if (a.gate_va != 0) {
         const float gl = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(a.gate_va)[static_cast<uint64_t>(t) * a.n_q + h]);
-        g = hix2_round_f16_f(1.0f / (1.0f + expf(-gl)));
+        g = hix2_round_f16_f(1.0f / (1.0f + hw_exp2_f32(-gl * HIX2_LOG2E)));
     }
     G_PTR(uint16_t) op = out + (static_cast<uint64_t>(t) * a.n_q + h) * hd;
-    for (uint32_t i = 0; i < per; ++i) op[lane + 32u * i] = hix2_f2h_bits(o[i] * g);
+    op[lane] = hix2_f2h_bits(o0 * g);
+    if (per > 1u) op[lane + 32u] = hix2_f2h_bits(o1 * g);
+    if (per > 2u) op[lane + 64u] = hix2_f2h_bits(o2 * g);
 }
 
 extern "C" __global__ __launch_bounds__(256)

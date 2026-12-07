@@ -28,7 +28,7 @@ void hix2_attn_res_f32(
     float eps,
     uint32_t pad) {
     (void)pad;
-    __shared__ float lds_red[kGlueWaves];
+    __shared__ float lds_red[5 * kGlueWaves];
     __shared__ float lds_inv_rms[kMaxBlocks];
     __shared__ float lds_w[4 * kMaxBlocks];
 
@@ -36,24 +36,55 @@ void hix2_attn_res_f32(
     if (t >= m_tokens) {
         return;
     }
+
+    G_CPTR(float) bs_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(block_states));
+    G_CPTR(float) part_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(partial));
+    G_CPTR(float) query_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(query));
+    G_CPTR(float) nw_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(norm_w));
+    G_PTR(float) out32_g = reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>(out_f32));
+    G_PTR(uint16_t) out16_g = reinterpret_cast<G_PTR(uint16_t)>(reinterpret_cast<uint64_t>(out_f16));
+
+    if ((hidden_size & 3u) == 0u &&
+        ((reinterpret_cast<uint64_t>(block_states) | reinterpret_cast<uint64_t>(partial) |
+          reinterpret_cast<uint64_t>(query) | reinterpret_cast<uint64_t>(norm_w) |
+          reinterpret_cast<uint64_t>(out_f32) | reinterpret_cast<uint64_t>(out_f16)) & 15ull) == 0ull) {
+        hix2_compute_attn_res_256<kMaxBlocks>(
+            bs_g + static_cast<uint64_t>(t) * n_blocks * hidden_size,
+            static_cast<uint64_t>(hidden_size),
+            n_blocks,
+            part_g + static_cast<uint64_t>(t) * hidden_size,
+            query_g,
+            nw_g,
+            (out_f32 != nullptr) ? (out32_g + static_cast<uint64_t>(t) * num_queries * hidden_size) : nullptr,
+            static_cast<uint64_t>(hidden_size),
+            (out_f16 != nullptr) ? (out16_g + static_cast<uint64_t>(t) * num_queries * hidden_size) : nullptr,
+            num_queries,
+            hidden_size,
+            eps,
+            lds_red,
+            lds_inv_rms,
+            lds_w);
+        return;
+    }
+
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t n_states = n_blocks + 1u;
     const float scaling = rsqrtf(static_cast<float>(hidden_size));
 
     for (uint32_t s = 0u; s < n_states; ++s) {
-        const float* st_ptr = (s < n_blocks)
-            ? (block_states + (static_cast<uint64_t>(t) * n_blocks + s) * hidden_size)
-            : (partial + static_cast<uint64_t>(t) * hidden_size);
+        G_CPTR(float) st_ptr = (s < n_blocks)
+            ? (bs_g + (static_cast<uint64_t>(t) * n_blocks + s) * hidden_size)
+            : (part_g + static_cast<uint64_t>(t) * hidden_size);
 
         float sq = 0.0f;
         float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
         for (uint32_t h = tid; h < hidden_size; h += kGlueThreads) {
             const float x = st_ptr[h];
             sq += x * x;
-            d0 += x * query[0u * hidden_size + h];
-            if (num_queries > 1u) d1 += x * query[1u * hidden_size + h];
-            if (num_queries > 2u) d2 += x * query[2u * hidden_size + h];
-            if (num_queries > 3u) d3 += x * query[3u * hidden_size + h];
+            d0 += x * query_g[0u * hidden_size + h];
+            if (num_queries > 1u) d1 += x * query_g[1u * hidden_size + h];
+            if (num_queries > 2u) d2 += x * query_g[2u * hidden_size + h];
+            if (num_queries > 3u) d3 += x * query_g[3u * hidden_size + h];
         }
         const float mean_sq = block_sum_256(sq, lds_red) / static_cast<float>(hidden_size);
         const float inv_rms = rsqrtf(mean_sq + eps);
@@ -97,13 +128,13 @@ void hix2_attn_res_f32(
         for (uint32_t h = tid; h < hidden_size; h += kGlueThreads) {
             float acc = 0.0f;
             for (uint32_t s = 0u; s < n_states; ++s) {
-                const float* st_ptr = (s < n_blocks)
-                    ? (block_states + (static_cast<uint64_t>(t) * n_blocks + s) * hidden_size)
-                    : (partial + static_cast<uint64_t>(t) * hidden_size);
+                G_CPTR(float) st_ptr = (s < n_blocks)
+                    ? (bs_g + (static_cast<uint64_t>(t) * n_blocks + s) * hidden_size)
+                    : (part_g + static_cast<uint64_t>(t) * hidden_size);
                 acc += lds_w[q * kMaxBlocks + s] * st_ptr[h];
             }
             if (out_f32 != nullptr) {
-                out_f32[out_off + h] = acc;
+                out32_g[out_off + h] = acc;
             }
             sq_out += acc * acc;
         }
@@ -112,13 +143,13 @@ void hix2_attn_res_f32(
             for (uint32_t h = tid; h < hidden_size; h += kGlueThreads) {
                 float acc = 0.0f;
                 for (uint32_t s = 0u; s < n_states; ++s) {
-                    const float* st_ptr = (s < n_blocks)
-                        ? (block_states + (static_cast<uint64_t>(t) * n_blocks + s) * hidden_size)
-                        : (partial + static_cast<uint64_t>(t) * hidden_size);
+                    G_CPTR(float) st_ptr = (s < n_blocks)
+                        ? (bs_g + (static_cast<uint64_t>(t) * n_blocks + s) * hidden_size)
+                        : (part_g + static_cast<uint64_t>(t) * hidden_size);
                     acc += lds_w[q * kMaxBlocks + s] * st_ptr[h];
                 }
-                const float y = norm_w[q * hidden_size + h] * (acc * inv_out);
-                out_f16[out_off + h] = f2h_bits(y);
+                const float y = nw_g[q * hidden_size + h] * (acc * inv_out);
+                out16_g[out_off + h] = f2h_bits(y);
             }
         }
     }
@@ -141,14 +172,17 @@ void hix2_msg_gate_down_f32(
     if (t >= m_tokens) {
         return;
     }
+    G_CPTR(float) hidden_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(hidden));
+    G_CPTR(float) msg_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(msg));
+    G_PTR(float) g_low_g = reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>(g_low));
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint64_t off = static_cast<uint64_t>(t) * hidden_size;
 
     float sq_h = 0.0f;
     float sq_m = 0.0f;
     for (uint32_t h = tid; h < hidden_size; h += kGlueThreads) {
-        const float vh = hidden[off + h];
-        const float vm = msg[off + h];
+        const float vh = hidden_g[off + h];
+        const float vm = msg_g[off + h];
         sq_h += vh * vh;
         sq_m += vm * vm;
     }
@@ -158,15 +192,15 @@ void hix2_msg_gate_down_f32(
     const uint32_t half_h = hidden_size / 2u;
     for (uint32_t p = tid; p < half_h; p += kGlueThreads) {
         const uint32_t c0 = p * 2u;
-        lds_x[p] = pack_h2_bits(hidden[off + c0] * inv_h, hidden[off + c0 + 1u] * inv_h);
-        lds_x[half_h + p] = pack_h2_bits(msg[off + c0] * inv_m, msg[off + c0 + 1u] * inv_m);
+        lds_x[p] = pack_h2_bits(hidden_g[off + c0] * inv_h, hidden_g[off + c0 + 1u] * inv_h);
+        lds_x[half_h + p] = pack_h2_bits(msg_g[off + c0] * inv_m, msg_g[off + c0 + 1u] * inv_m);
     }
     __syncthreads();
 
     const uint32_t lane = tid & (kWave - 1u);
     const uint32_t wave = tid >> 5;
     const uint32_t total_pairs = hidden_size; // (2 * hidden_size) / 2
-    const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(w_down);
+    G_CPTR(uint32_t) w_u32 = reinterpret_cast<G_CPTR(uint32_t)>(reinterpret_cast<uint64_t>(w_down));
     for (uint32_t r = wave; r < gate_rank; r += kGlueWaves) {
         float acc = 0.0f;
         const uint64_t w_row = static_cast<uint64_t>(r) * total_pairs;
@@ -175,7 +209,7 @@ void hix2_msg_gate_down_f32(
         }
         acc = wave_sum(acc);
         if (lane == 0u) {
-            g_low[static_cast<uint64_t>(t) * gate_rank + r] = acc;
+            g_low_g[static_cast<uint64_t>(t) * gate_rank + r] = acc;
         }
     }
 }
@@ -198,9 +232,16 @@ void hix2_msg_gate_mix_f32(
     if (t >= m_tokens) {
         return;
     }
+    G_CPTR(float) hidden_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(hidden));
+    G_CPTR(float) msg_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(msg));
+    G_CPTR(float) g_low_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(g_low));
+    G_CPTR(float) wf_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(w_forget));
+    G_CPTR(float) wm_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(w_msg));
+    G_PTR(float) out_g = reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>(out_f32));
+
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     if (tid < gate_rank) {
-        lds_g[tid] = g_low[static_cast<uint64_t>(t) * gate_rank + tid];
+        lds_g[tid] = g_low_g[static_cast<uint64_t>(t) * gate_rank + tid];
     }
     __syncthreads();
 
@@ -213,13 +254,13 @@ void hix2_msg_gate_mix_f32(
     const uint64_t w_off = static_cast<uint64_t>(h) * gate_rank;
     for (uint32_t r = 0u; r < gate_rank; ++r) {
         const float g = lds_g[r];
-        df += w_forget[w_off + r] * g;
-        dm += w_msg[w_off + r] * g;
+        df += wf_g[w_off + r] * g;
+        dm += wm_g[w_off + r] * g;
     }
     const float fg = tanhf(df);
     const float mg = tanhf(dm);
     const uint64_t idx = static_cast<uint64_t>(t) * hidden_size + h;
-    out_f32[idx] = (1.0f - fg) * hidden[idx] + mg * msg[idx];
+    out_g[idx] = (1.0f - fg) * hidden_g[idx] + mg * msg_g[idx];
 }
 
 extern "C" __global__ __launch_bounds__(kGlueThreads)
@@ -239,12 +280,16 @@ void hix2_sconv_f32(
     if (c >= channels) {
         return;
     }
-    const float* x_f32 = reinterpret_cast<const float*>(x_void);
-    const uint16_t* x_f16 = reinterpret_cast<const uint16_t*>(x_void);
+    G_CPTR(float) x_f32 = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(x_void));
+    G_CPTR(uint16_t) x_f16 = reinterpret_cast<G_CPTR(uint16_t)>(reinterpret_cast<uint64_t>(x_void));
+    G_PTR(float) state_g = reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>(state));
+    G_CPTR(float) weight_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(weight));
+    G_CPTR(float) dyn_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(dyn_w));
+    G_PTR(float) out_g = reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>(out_f32));
 
-    float h1 = (seq_pos >= 1u) ? state[0u * channels + c] : 0.0f;
-    float h2 = (seq_pos >= 2u) ? state[1u * channels + c] : 0.0f;
-    float h3 = (seq_pos >= 3u) ? state[2u * channels + c] : 0.0f;
+    float h1 = (seq_pos >= 1u) ? state_g[0u * channels + c] : 0.0f;
+    float h2 = (seq_pos >= 2u) ? state_g[1u * channels + c] : 0.0f;
+    float h3 = (seq_pos >= 3u) ? state_g[2u * channels + c] : 0.0f;
 
     const uint32_t head_dim = (num_heads > 0u) ? (channels / num_heads) : channels;
     const uint32_t head = (head_dim > 0u) ? (c / head_dim) : 0u;
@@ -260,25 +305,25 @@ void hix2_sconv_f32(
 
         float conv_val = 0.0f;
         if (is_dynamic == 0u) {
-            const float w0 = weight[static_cast<uint64_t>(c) * 4u + 3u];
-            const float w1 = weight[static_cast<uint64_t>(c) * 4u + 2u];
-            const float w2 = weight[static_cast<uint64_t>(c) * 4u + 1u];
-            const float w3 = weight[static_cast<uint64_t>(c) * 4u + 0u];
+            const float w0 = weight_g[static_cast<uint64_t>(c) * 4u + 3u];
+            const float w1 = weight_g[static_cast<uint64_t>(c) * 4u + 2u];
+            const float w2 = weight_g[static_cast<uint64_t>(c) * 4u + 1u];
+            const float w3 = weight_g[static_cast<uint64_t>(c) * 4u + 0u];
             conv_val = (tap0 * w0 + tap1 * w1 + tap2 * w2 + tap3 * w3 + tap0) * rsqrtf(5.0f);
         } else {
             const uint64_t d_off = (static_cast<uint64_t>(t) * num_heads + head) * 4u;
-            const float w0 = weight[0u * channels + c] + dyn_w[d_off + 0u];
-            const float w1 = weight[1u * channels + c] + dyn_w[d_off + 1u];
-            const float w2 = weight[2u * channels + c] + dyn_w[d_off + 2u];
-            const float w3 = weight[3u * channels + c] + dyn_w[d_off + 3u];
+            const float w0 = weight_g[0u * channels + c] + dyn_g[d_off + 0u];
+            const float w1 = weight_g[1u * channels + c] + dyn_g[d_off + 1u];
+            const float w2 = weight_g[2u * channels + c] + dyn_g[d_off + 2u];
+            const float w3 = weight_g[3u * channels + c] + dyn_g[d_off + 3u];
             conv_val = (tap0 * w0 + tap1 * w1 + tap2 * w2 + tap3 * w3 + tap0) * (1.0f / 3.0f);
         }
-        out_f32[idx] = conv_val;
+        out_g[idx] = conv_val;
         h3 = h2;
         h2 = h1;
         h1 = x0;
     }
-    state[0u * channels + c] = h1;
-    state[1u * channels + c] = h2;
-    state[2u * channels + c] = h3;
+    state_g[0u * channels + c] = h1;
+    state_g[1u * channels + c] = h2;
+    state_g[2u * channels + c] = h3;
 }

@@ -27,7 +27,7 @@ void hix2_fwht128_f16(
     const int lane = static_cast<int>(threadIdx.x) & (kWave - 1);
     const uint32_t base_col = (wave_idx * HIX2_TILE) + static_cast<uint32_t>(lane * 4);
 
-    const uint2 raw = *reinterpret_cast<const uint2*>(x + base_col);
+    const uint2 raw = *reinterpret_cast<G_CPTR(uint2)>(reinterpret_cast<uint64_t>(x) + static_cast<uint64_t>(base_col) * 2u);
     const __half2 h01 = __builtin_bit_cast(__half2, raw.x);
     const __half2 h23 = __builtin_bit_cast(__half2, raw.y);
 
@@ -45,7 +45,7 @@ void hix2_fwht128_f16(
     uint2 out;
     out.x = __builtin_bit_cast(uint32_t, o01);
     out.y = __builtin_bit_cast(uint32_t, o23);
-    *reinterpret_cast<uint2*>(y + base_col) = out;
+    *reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<uint64_t>(y) + static_cast<uint64_t>(base_col) * 2u) = out;
 }
 
 extern "C" __global__ __launch_bounds__(kXformThreads)
@@ -75,14 +75,16 @@ void hix2_fwht128_scale_f16(
     const uint64_t x_row_off = static_cast<uint64_t>(m) * k_local;
     const uint32_t act_end = act_offset + k_local;
 
+    G_CPTR(uint16_t) x_g = reinterpret_cast<G_CPTR(uint16_t)>(reinterpret_cast<uint64_t>(x));
+    G_CPTR(uint16_t) ics_g = reinterpret_cast<G_CPTR(uint16_t)>(reinterpret_cast<uint64_t>(inv_col_scale));
     float v[4];
     #pragma unroll
     for (uint32_t j = 0; j < 4u; ++j) {
         const uint32_t c = tile_col + j;
         if (c >= act_offset && c < act_end) {
-            float fv = half_bits_to_float(x[x_row_off + (c - act_offset)]);
+            float fv = half_bits_to_float(x_g[x_row_off + (c - act_offset)]);
             if (inv_col_scale != nullptr) {
-                fv *= half_bits_to_float(inv_col_scale[c]);
+                fv *= half_bits_to_float(ics_g[c]);
             }
             v[j] = xor_sign(fv, pw_sbit(seed, col_off + c));
         } else {
@@ -98,5 +100,5 @@ void hix2_fwht128_scale_f16(
     uint2 out;
     out.x = __builtin_bit_cast(uint32_t, o01);
     out.y = __builtin_bit_cast(uint32_t, o23);
-    *reinterpret_cast<uint2*>(y + static_cast<uint64_t>(m) * k_pad + tile_col) = out;
+    *reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<uint64_t>(y) + (static_cast<uint64_t>(m) * k_pad + tile_col) * 2u) = out;
 }

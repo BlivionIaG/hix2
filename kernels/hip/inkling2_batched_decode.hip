@@ -1,6 +1,7 @@
 #include "hix2_abi.h"
 #include "hix2_fwht.h"
 #include "hix2_hi2_v4.h"
+#include "hix2_inkling2_attn.h"
 
 static constexpr int kWave = 32;
 static constexpr uint32_t kSeedCol = HIX2_SEED_COL;
@@ -27,7 +28,7 @@ static constexpr uint32_t kRecBytesI8 = HIX2_KV_INT8_HEAD_BYTES;
 #define hi2_decode8_i3 hix2_decode8_i3
 #define hi2_dot8_decoded hix2_dot8_decoded
 
-__device__ __forceinline__ uint32_t load_u32_slc(const uint32_t* __restrict__ p) {
+__device__ __forceinline__ uint32_t load_u32_slc(G_CPTR(uint32_t) __restrict__ p) {
     return __builtin_nontemporal_load(p);
 }
 
@@ -61,82 +62,32 @@ void hix2_batched_kv_prep_paged(Hix2BatchedKvPrepArgs args) {
     const uint32_t d = static_cast<uint32_t>(threadIdx.x);
     if (kv_h >= args.num_kv_heads || b >= args.m_batch || d >= args.head_dim) return;
 
-    const uint32_t pos = reinterpret_cast<const uint32_t*>(args.seq_pos_va)[b];
-    const uint32_t sid = reinterpret_cast<const uint32_t*>(args.seq_ids_va)[b];
+    const uint32_t pos = reinterpret_cast<G_CPTR(uint32_t)>(args.seq_pos_va)[b];
+    const uint32_t sid = reinterpret_cast<G_CPTR(uint32_t)>(args.seq_ids_va)[b];
     const uint32_t wave = d >> 5;
     const uint32_t lane = d & 31u;
     const uint32_t channels = args.num_kv_heads * args.head_dim;
     const uint32_t ch = kv_h * args.head_dim + d;
-    const uint32_t rec_bytes_i8 = args.head_dim + 4u * (args.head_dim >> 5);
-    const uint32_t* blk_tbl = reinterpret_cast<const uint32_t*>(args.block_table_va) + static_cast<uint64_t>(sid) * args.max_l_blocks;
-    uint8_t* kv_pool = reinterpret_cast<uint8_t*>(args.kv_pool_va);
+    G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(args.block_table_va) + static_cast<uint64_t>(sid) * args.max_l_blocks;
+    G_PTR(uint8_t) kv_pool = reinterpret_cast<G_PTR(uint8_t)>(args.kv_pool_va);
+    const uint64_t d_off = (static_cast<uint64_t>(b) * args.num_kv_heads + kv_h) * 4u;
 
     #pragma nounroll
     for (uint32_t side = 0u; side < 2u; ++side) {
-        const uint16_t* raw_ptr = reinterpret_cast<const uint16_t*>((side == 0u) ? args.k_raw_va : args.v_raw_va);
-        float* st_ptr = reinterpret_cast<float*>((side == 0u) ? args.k_state_va : args.v_state_va) + static_cast<uint64_t>(sid) * 3u * channels;
-        const float* w_ptr = reinterpret_cast<const float*>((side == 0u) ? args.k_w_va : args.v_w_va);
-        const float* dyn_ptr = reinterpret_cast<const float*>((side == 0u) ? args.dyn_k_va : args.dyn_v_va);
+        G_CPTR(uint16_t) raw_ptr = reinterpret_cast<G_CPTR(uint16_t)>((side == 0u) ? args.k_raw_va : args.v_raw_va);
+        G_PTR(float) st_ptr = reinterpret_cast<G_PTR(float)>((side == 0u) ? args.k_state_va : args.v_state_va) + static_cast<uint64_t>(sid) * 3u * channels;
+        G_CPTR(float) w_ptr = reinterpret_cast<G_CPTR(float)>((side == 0u) ? args.k_w_va : args.v_w_va);
+        G_CPTR(float) dyn_ptr = reinterpret_cast<G_CPTR(float)>((side == 0u) ? args.dyn_k_va : args.dyn_v_va);
 
         const float h1 = (pos >= 1u) ? st_ptr[0u * channels + ch] : 0.0f;
         const float h2 = (pos >= 2u) ? st_ptr[1u * channels + ch] : 0.0f;
         const float h3 = (pos >= 3u) ? st_ptr[2u * channels + ch] : 0.0f;
         const float x0 = h_bits2f(raw_ptr[static_cast<uint64_t>(b) * channels + ch]);
 
-        float val;
-        if (args.is_dynamic == 0u) {
-            val = (x0 * w_ptr[ch * 4u + 3u] + h1 * w_ptr[ch * 4u + 2u] +
-                   h2 * w_ptr[ch * 4u + 1u] + h3 * w_ptr[ch * 4u + 0u] + x0) * rsqrtf(5.0f);
-        } else {
-            const uint64_t d_off = (static_cast<uint64_t>(b) * args.num_kv_heads + kv_h) * 4u;
-            val = (x0 * (w_ptr[0u * channels + ch] + dyn_ptr[d_off + 0u]) +
-                   h1 * (w_ptr[1u * channels + ch] + dyn_ptr[d_off + 1u]) +
-                   h2 * (w_ptr[2u * channels + ch] + dyn_ptr[d_off + 2u]) +
-                   h3 * (w_ptr[3u * channels + ch] + dyn_ptr[d_off + 3u]) + x0) * (1.0f / 3.0f);
-        }
-
-        const float wsum = wave_sum(val * val);
-        __syncthreads();
-        if (lane == 0u) lds_sq[wave] = wsum;
-        __syncthreads();
-        const float tot_sq = lds_sq[0] + lds_sq[1] + lds_sq[2] + lds_sq[3];
-        const float mul = (side == 0u)
-            ? fminf(1.0f, args.qk_clip / (sqrtf(tot_sq) + 1.0e-6f))
-            : rsqrtf(tot_sq / static_cast<float>(args.head_dim) + args.rms_eps);
-        const float norm_val = val * mul;
-
-        const uint32_t eff_pos = (args.window > 0u) ? (pos & (args.window - 1u)) : pos;
-        const uint32_t phys_blk = blk_tbl[eff_pos / args.block_size];
-        const uint32_t slot = eff_pos % args.block_size;
-        const uint64_t head_slot = ((static_cast<uint64_t>(phys_blk) * args.block_size + slot) * args.num_kv_heads + kv_h) * 2u + side;
-
-        if (args.kv_mode == HIX2_KV_MODE_FP16) {
-            reinterpret_cast<uint16_t*>(kv_pool)[head_slot * args.head_dim + d] = f2h_bits(norm_val);
-        } else {
-            float lo = norm_val, hi = norm_val;
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                lo = fminf(lo, __shfl_xor(lo, off, kWave));
-                hi = fmaxf(hi, __shfl_xor(hi, off, kWave));
-            }
-            const float zero = 0.5f * (lo + hi);
-            const float scale = fmaxf((hi - lo) * (1.0f / 254.0f), 1.0e-6f);
-            const uint32_t meta_word = pack_h2_bits(scale, zero);
-            float s_q, z_q;
-            unpack_h2_word(meta_word, s_q, z_q);
-            int qi = static_cast<int>(rintf((norm_val - z_q) / s_q));
-            qi = (qi < -127) ? -127 : ((qi > 127) ? 127 : qi);
-            const uint32_t qb = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
-            const uint32_t base_l = (lane & 7u) * 4u;
-            const uint32_t packed4 =
-                __shfl(qb, static_cast<int>(base_l + 0u), kWave) |
-                (__shfl(qb, static_cast<int>(base_l + 1u), kWave) << 8) |
-                (__shfl(qb, static_cast<int>(base_l + 2u), kWave) << 16) |
-                (__shfl(qb, static_cast<int>(base_l + 3u), kWave) << 24);
-            uint8_t* rec = kv_pool + head_slot * rec_bytes_i8;
-            if (lane < 8u) reinterpret_cast<uint32_t*>(rec + wave * 32u)[lane] = packed4;
-            if (lane == 0u) *reinterpret_cast<uint32_t*>(rec + args.head_dim + wave * 4u) = meta_word;
-        }
+        hix2_inkling2_kv_prep_step(
+            x0, h1, h2, h3, pos, w_ptr, dyn_ptr, d_off, blk_tbl,
+            args.block_size, args.window, args.num_kv_heads, kv_h, args.head_dim, channels, ch, d,
+            wave, lane, side, args.is_dynamic, args.kv_mode, args.qk_clip, args.rms_eps, kv_pool, lds_sq);
 
         st_ptr[0u * channels + ch] = x0;
         st_ptr[1u * channels + ch] = h1;
@@ -156,8 +107,8 @@ void hix2_batched_rel_attn_split(Hix2BatchedAttnSplitArgs args) {
     const uint32_t b = static_cast<uint32_t>(blockIdx.z);
     if (q_h >= args.num_heads || b >= args.m_batch) return;
 
-    const uint32_t pos = reinterpret_cast<const uint32_t*>(args.seq_pos_va)[b];
-    const uint32_t sid = reinterpret_cast<const uint32_t*>(args.seq_ids_va)[b];
+    const uint32_t pos = reinterpret_cast<G_CPTR(uint32_t)>(args.seq_pos_va)[b];
+    const uint32_t sid = reinterpret_cast<G_CPTR(uint32_t)>(args.seq_ids_va)[b];
     uint32_t base_lo = 0u, num_splits_b = 1u;
     const uint32_t split_kv = compute_attn_split(pos, args.window, &base_lo, &num_splits_b);
     if (s_idx >= num_splits_b) return;
@@ -168,173 +119,23 @@ void hix2_batched_rel_attn_split(Hix2BatchedAttnSplitArgs args) {
     const uint32_t chunk_hi = chunk_lo + split_kv;
     const uint32_t p_lo = (lo > chunk_lo) ? lo : chunk_lo;
     const uint32_t p_hi = ((pos + 1u) < chunk_hi) ? (pos + 1u) : chunk_hi;
-
     const uint64_t split_slot = (static_cast<uint64_t>(b) * args.num_heads + q_h) * args.max_splits + s_idx;
-    float* split_m = reinterpret_cast<float*>(args.split_m_va);
-    float* split_l = reinterpret_cast<float*>(args.split_l_va);
-    float* split_o = reinterpret_cast<float*>(args.split_o_va);
 
-    if (p_lo >= p_hi) {
-        if (lane == 0u) {
-            split_m[split_slot] = -1.0e30f;
-            split_l[split_slot] = 0.0f;
-        }
-        for (int i = 0; i < 4; ++i) {
-            split_o[split_slot * args.head_dim + lane * 4u + i] = 0.0f;
-        }
-        return;
-    }
-
-    const uint32_t groups = args.num_heads / args.num_kv_heads;
-    const uint32_t kv_h = q_h / groups;
-    const float tau = (args.window == 0u)
-        ? (1.0f + args.log_alpha * logf(fmaxf(static_cast<float>(pos + 1u) / args.log_n_floor, 1.0f)))
-        : 1.0f;
-
-    const uint16_t* q_raw = reinterpret_cast<const uint16_t*>(args.q_raw_va);
-    const float* q_scale = reinterpret_cast<const float*>(args.q_scale_va);
-    const uint64_t q_off = (static_cast<uint64_t>(b) * args.num_heads + q_h) * args.head_dim + lane * 4u;
-    const uint64_t qs_off = static_cast<uint64_t>(q_h) * args.head_dim + lane * 4u;
-    float qf[4];
-    float q_sq = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        qf[i] = h_bits2f(q_raw[q_off + i]) * q_scale[qs_off + i];
-        q_sq += qf[i] * qf[i];
-    }
-    const float q_clip_mul = fminf(1.0f, args.qk_clip / (sqrtf(wave_sum(q_sq)) + 1.0e-6f));
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        float y = round_f16_f(qf[i] * q_clip_mul);
-        if (args.window == 0u) y = round_f16_f(y * tau);
-        qf[i] = y;
-    }
-
-    const uint16_t* rel_raw = reinterpret_cast<const uint16_t*>(args.rel_raw_va);
-    const float* rel_scale = reinterpret_cast<const float*>(args.rel_scale_va);
-    const uint64_t r_off = (static_cast<uint64_t>(b) * args.num_heads + q_h) * args.d_rel;
-    const uint64_t rs_off = static_cast<uint64_t>(q_h) * args.d_rel;
-    const float rv = (lane < args.d_rel) ? (h_bits2f(rel_raw[r_off + lane]) * rel_scale[rs_off + lane]) : 0.0f;
-    const float r_clip_mul = fminf(1.0f, args.rel_clip / (sqrtf(wave_sum(rv * rv)) + 1.0e-6f));
-    float rv_norm = (lane < args.d_rel) ? round_f16_f(rv * r_clip_mul) : 0.0f;
-    if (args.window == 0u && lane < args.d_rel) rv_norm = round_f16_f(rv_norm * tau);
-    const float rv_hi = __shfl_xor(rv_norm, 1, kWave);
-    if ((lane & 1u) == 0u && (lane >> 1) < 8u) {
-        rel_lds[lane >> 1] = pack_h2_bits(rv_norm, rv_hi);
-    }
-    __syncthreads();
-
-    const float attn_scale = rsqrtf(static_cast<float>(args.head_dim));
-    const uint32_t* rel_proj_u32 = reinterpret_cast<const uint32_t*>(args.rel_proj_t_va);
-    const uint8_t* kv_pool = reinterpret_cast<const uint8_t*>(args.kv_pool_va);
-    const uint32_t* blk_tbl = reinterpret_cast<const uint32_t*>(args.block_table_va) + static_cast<uint64_t>(sid) * args.max_l_blocks;
-    const uint32_t rec_bytes_i8 = args.head_dim + 4u * (args.head_dim >> 5);
-
-    uint32_t q_p0 = 0u, q_p1 = 0u;
-    int32_t q_i8x4 = 0;
-    float q_sc_g = 0.0f;
-    float q_fsum_g = 0.0f;
-    if (args.kv_mode == HIX2_KV_MODE_FP16) {
-        q_p0 = pack_h2_bits(qf[0], qf[1]);
-        q_p1 = pack_h2_bits(qf[2], qf[3]);
-    } else {
-        const float amax = __builtin_bit_cast(float, group8_absmax_and_sum(qf[0], qf[1], qf[2], qf[3], q_fsum_g));
-        q_sc_g = amax * (1.0f / 127.0f);
-        const float q_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-        q_i8x4 = quant_pack_q4(qf[0], qf[1], qf[2], qf[3], q_inv);
-    }
-
-    float m_max = -1.0e30f;
-    float l_sum = 0.0f;
-    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-    const uint32_t g_idx = lane >> 3;
-    const uint32_t sub_lane = lane & 7u;
-
-    for (uint32_t p = p_lo; p < p_hi; ++p) {
-        const uint32_t eff_p = (args.window > 0u) ? (p & (args.window - 1u)) : p;
-        const uint32_t phys_blk = blk_tbl[eff_p / args.block_size];
-        const uint32_t slot = eff_p % args.block_size;
-        const uint64_t k_head_slot = ((static_cast<uint64_t>(phys_blk) * args.block_size + slot) * args.num_kv_heads + kv_h) * 2u;
-
-        float dot_qk;
-        if (args.kv_mode == HIX2_KV_MODE_FP16) {
-            const uint32_t* k_u32 = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint16_t*>(kv_pool) + k_head_slot * args.head_dim);
-            const uint32_t kp0 = k_u32[lane * 2u + 0u];
-            const uint32_t kp1 = k_u32[lane * 2u + 1u];
-            float d_part = 0.0f;
-            d_part = dot2_u32(q_p0, kp0, d_part);
-            d_part = dot2_u32(q_p1, kp1, d_part);
-            dot_qk = wave_sum(d_part);
-        } else {
-            const uint8_t* k_rec = kv_pool + k_head_slot * rec_bytes_i8;
-            const int32_t k_i8x4 = reinterpret_cast<const int32_t*>(k_rec)[lane];
-            const uint32_t k_meta = *reinterpret_cast<const uint32_t*>(k_rec + args.head_dim + g_idx * 4u);
-            float k_sc, k_zp;
-            unpack_h2_word(k_meta, k_sc, k_zp);
-            int g_dot = sdot4_i8(q_i8x4, k_i8x4, 0);
-            g_dot += __shfl_xor(g_dot, 4, kWave);
-            g_dot += __shfl_xor(g_dot, 2, kWave);
-            g_dot += __shfl_xor(g_dot, 1, kWave);
-            const float g_prod = (q_sc_g * k_sc) * static_cast<float>(g_dot);
-            const float g_val = (sub_lane == 0u) ? fmaf(k_zp, q_fsum_g, g_prod) : 0.0f;
-            dot_qk = wave_sum(g_val);
-        }
-
-        float score = dot_qk * attn_scale;
-        const uint32_t dist = pos - p;
-        if (dist < args.rel_extent) {
-            float rb_part = 0.0f;
-            if (lane < (args.d_rel / 2u)) {
-                const uint32_t r_w = rel_lds[lane];
-                const uint32_t p_w = rel_proj_u32[static_cast<uint64_t>(dist) * (args.d_rel / 2u) + lane];
-                rb_part = dot2_u32(r_w, p_w, 0.0f);
-            }
-            rb_part += __shfl_xor(rb_part, 1, kWave);
-            rb_part += __shfl_xor(rb_part, 2, kWave);
-            rb_part += __shfl_xor(rb_part, 4, kWave);
-            score += __shfl(rb_part, 0, kWave);
-        }
-
-        const float new_m = fmaxf(m_max, score);
-        const float alpha = (l_sum > 0.0f) ? expf(m_max - new_m) : 0.0f;
-        const float pv = expf(score - new_m);
-        l_sum = l_sum * alpha + pv;
-
-        if (args.kv_mode == HIX2_KV_MODE_FP16) {
-            const uint32_t* v_u32 = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint16_t*>(kv_pool) + (k_head_slot + 1u) * args.head_dim);
-            const uint32_t vp0 = v_u32[lane * 2u + 0u];
-            const uint32_t vp1 = v_u32[lane * 2u + 1u];
-            o0 = fmaf(o0, alpha, pv * h_bits2f(static_cast<uint16_t>(vp0 & 0xFFFFu)));
-            o1 = fmaf(o1, alpha, pv * h_bits2f(static_cast<uint16_t>(vp0 >> 16)));
-            o2 = fmaf(o2, alpha, pv * h_bits2f(static_cast<uint16_t>(vp1 & 0xFFFFu)));
-            o3 = fmaf(o3, alpha, pv * h_bits2f(static_cast<uint16_t>(vp1 >> 16)));
-        } else {
-            const uint8_t* v_rec = kv_pool + (k_head_slot + 1u) * rec_bytes_i8;
-            const uint32_t v_i8x4 = reinterpret_cast<const uint32_t*>(v_rec)[lane];
-            const uint32_t v_meta = *reinterpret_cast<const uint32_t*>(v_rec + args.head_dim + g_idx * 4u);
-            float v_sc, v_zp;
-            unpack_h2_word(v_meta, v_sc, v_zp);
-            const float vv0 = static_cast<float>(static_cast<int8_t>(v_i8x4 & 0xFFu)) * v_sc + v_zp;
-            const float vv1 = static_cast<float>(static_cast<int8_t>((v_i8x4 >> 8) & 0xFFu)) * v_sc + v_zp;
-            const float vv2 = static_cast<float>(static_cast<int8_t>((v_i8x4 >> 16) & 0xFFu)) * v_sc + v_zp;
-            const float vv3 = static_cast<float>(static_cast<int8_t>((v_i8x4 >> 24) & 0xFFu)) * v_sc + v_zp;
-            o0 = fmaf(o0, alpha, pv * vv0);
-            o1 = fmaf(o1, alpha, pv * vv1);
-            o2 = fmaf(o2, alpha, pv * vv2);
-            o3 = fmaf(o3, alpha, pv * vv3);
-        }
-        m_max = new_m;
-    }
-
-    if (lane == 0u) {
-        split_m[split_slot] = m_max;
-        split_l[split_slot] = l_sum;
-    }
-    const uint64_t out_base = split_slot * args.head_dim + lane * 4u;
-    split_o[out_base + 0u] = o0;
-    split_o[out_base + 1u] = o1;
-    split_o[out_base + 2u] = o2;
-    split_o[out_base + 3u] = o3;
+    hix2_inkling2_rel_attn_split_wave(
+        reinterpret_cast<G_CPTR(uint16_t)>(args.q_raw_va),
+        reinterpret_cast<G_CPTR(float)>(args.q_scale_va),
+        reinterpret_cast<G_CPTR(uint16_t)>(args.rel_raw_va),
+        reinterpret_cast<G_CPTR(float)>(args.rel_scale_va),
+        reinterpret_cast<G_CPTR(uint32_t)>(args.rel_proj_t_va),
+        reinterpret_cast<G_CPTR(uint8_t)>(args.kv_pool_va),
+        reinterpret_cast<G_CPTR(uint32_t)>(args.block_table_va) + static_cast<uint64_t>(sid) * args.max_l_blocks,
+        reinterpret_cast<G_PTR(float)>(args.split_m_va),
+        reinterpret_cast<G_PTR(float)>(args.split_l_va),
+        reinterpret_cast<G_PTR(float)>(args.split_o_va),
+        split_slot, b, pos, p_lo, p_hi,
+        q_h, args.num_heads, args.num_kv_heads, args.head_dim, args.d_rel, args.rel_extent,
+        args.window, args.kv_mode, args.block_size, args.qk_clip, args.rel_clip, args.log_alpha, args.log_n_floor,
+        lane, rel_lds);
 }
 
 // ---------------------------------------------------------------------------
@@ -347,7 +148,7 @@ void hix2_batched_rel_attn_reduce(Hix2BatchedAttnReduceArgs args) {
     const uint32_t d = static_cast<uint32_t>(threadIdx.x);
     if (q_h >= args.num_heads || b >= args.m_batch || d >= args.head_dim) return;
 
-    const uint32_t pos = reinterpret_cast<const uint32_t*>(args.seq_pos_va)[b];
+    const uint32_t pos = reinterpret_cast<G_CPTR(uint32_t)>(args.seq_pos_va)[b];
     uint32_t base_lo = 0u, num_splits_b = 1u;
     if (args.override_num_splits > 0u) {
         num_splits_b = args.override_num_splits;
@@ -356,70 +157,66 @@ void hix2_batched_rel_attn_reduce(Hix2BatchedAttnReduceArgs args) {
     }
 
     const uint64_t head_slot = static_cast<uint64_t>(b) * args.num_heads + q_h;
-    const float* split_m = reinterpret_cast<const float*>(args.split_m_va);
-    const float* split_l = reinterpret_cast<const float*>(args.split_l_va);
-    const float* split_o = reinterpret_cast<const float*>(args.split_o_va);
-    const float* sinks = reinterpret_cast<const float*>(args.sinks_va);
-    const uint16_t* gate_raw = reinterpret_cast<const uint16_t*>(args.gate_raw_va);
-    uint16_t* out = reinterpret_cast<uint16_t*>(args.out_va);
-
-    float m_tot = sinks[head_slot];
-    float l_tot = 1.0f;
-    float o_tot = 0.0f;
-
-    for (uint32_t s = 0u; s < num_splits_b; ++s) {
-        const uint64_t ss = head_slot * args.max_splits + s;
-        const float l_s = split_l[ss];
-        if (l_s <= 0.0f) continue;
-        const float m_s = split_m[ss];
-        const float new_m = fmaxf(m_tot, m_s);
-        const float a_tot = expf(m_tot - new_m);
-        const float a_s = expf(m_s - new_m);
-        l_tot = l_tot * a_tot + l_s * a_s;
-        o_tot = o_tot * a_tot + split_o[ss * args.head_dim + d] * a_s;
-        m_tot = new_m;
-    }
-
-    const uint64_t out_idx = head_slot * args.head_dim + d;
-    const float g = 1.0f / (1.0f + expf(-h_bits2f(gate_raw[out_idx])));
-    out[out_idx] = f2h_bits((o_tot / l_tot) * g);
+    hix2_inkling2_rel_attn_reduce(
+        reinterpret_cast<G_CPTR(float)>(args.split_m_va),
+        reinterpret_cast<G_CPTR(float)>(args.split_l_va),
+        reinterpret_cast<G_CPTR(float)>(args.split_o_va),
+        reinterpret_cast<G_CPTR(float)>(args.sinks_va),
+        reinterpret_cast<G_CPTR(uint16_t)>(args.gate_raw_va),
+        reinterpret_cast<G_PTR(uint16_t)>(args.out_va),
+        head_slot, args.max_splits, num_splits_b, args.head_dim, d);
 }
 
 // ---------------------------------------------------------------------------
 // 5. Batched post_attn SConv + state commit + residual: grid=((H+255)/256, m_batch)
 // ---------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(256)
-void hix2_batched_sconv_res(Hix2BatchedSconvResArgs args) {
+template <int Mode>
+__device__ __forceinline__ void batched_sconv_res_impl(const Hix2BatchedSconvResArgs& args) {
     const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
     const uint32_t b = static_cast<uint32_t>(blockIdx.y);
     const uint32_t H = args.hidden_size;
     if (c >= H || b >= args.m_batch) return;
 
-    const uint32_t pos = reinterpret_cast<const uint32_t*>(args.seq_pos_va)[b];
-    const uint32_t sid = reinterpret_cast<const uint32_t*>(args.seq_ids_va)[b];
-    const uint16_t* o_out = reinterpret_cast<const uint16_t*>(args.o_out_va);
-    float* ast = reinterpret_cast<float*>(args.attn_state_va) + static_cast<uint64_t>(sid) * 3u * H;
-    const float* cw = reinterpret_cast<const float*>(args.conv_w_va) + static_cast<uint64_t>(c) * 4u;
-    const float x0 = h_bits2f(o_out[static_cast<uint64_t>(b) * H + c]);
-    const float h1 = (pos >= 1u) ? ast[0u * H + c] : 0.0f;
-    const float h2 = (pos >= 2u) ? ast[1u * H + c] : 0.0f;
-    const float h3 = (pos >= 3u) ? ast[2u * H + c] : 0.0f;
-
-    const float pa = (x0 * cw[3] + h1 * cw[2] + h2 * cw[1] + h3 * cw[0] + x0) * rsqrtf(5.0f);
-    ast[0u * H + c] = x0;
-    ast[1u * H + c] = h1;
-    ast[2u * H + c] = h2;
+    const uint32_t pos = reinterpret_cast<G_CPTR(uint32_t)>(args.seq_pos_va)[b];
+    const uint32_t sid = reinterpret_cast<G_CPTR(uint32_t)>(args.seq_ids_va)[b];
+    float x0;
+    if constexpr (Mode == 0) {
+        x0 = h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.o_out_va)[static_cast<uint64_t>(b) * H + c]);
+    } else if constexpr (Mode == 1) {
+        x0 = round_f16_f(reinterpret_cast<G_CPTR(float)>(args.o_out_va)[static_cast<uint64_t>(b) * H + c]);
+    } else {
+        x0 = reinterpret_cast<G_CPTR(float)>(args.o_out_va)[static_cast<uint64_t>(b) * H + c];
+    }
+    G_PTR(float) st = reinterpret_cast<G_PTR(float)>(args.attn_state_va) + static_cast<uint64_t>(sid) * 3u * H;
+    G_CPTR(float) cw = reinterpret_cast<G_CPTR(float)>(args.conv_w_va) + static_cast<uint64_t>(c) * 4u;
+    const float h1 = (pos >= 1u) ? st[0u * H + c] : 0.0f;
+    const float h2 = (pos >= 2u) ? st[1u * H + c] : 0.0f;
+    const float h3 = (pos >= 3u) ? st[2u * H + c] : 0.0f;
+    const float p = (x0 * cw[3] + h1 * cw[2] + h2 * cw[1] + h3 * cw[0] + x0) * rsqrtf(5.0f);
+    st[0u * H + c] = x0;
+    st[1u * H + c] = h1;
+    st[2u * H + c] = h2;
 
     const uint64_t idx = static_cast<uint64_t>(b) * H + c;
-    const float hv = reinterpret_cast<const float*>(args.hidden_va)[idx];
-    float* res = reinterpret_cast<float*>(args.residual_va);
-    if (args.is_boundary != 0u) {
-        float* bs = reinterpret_cast<float*>(args.block_states_va) + static_cast<uint64_t>(args.n_blocks) * args.block_stride_elems;
-        bs[idx] = hv;
-        res[idx] = pa;
+    if constexpr (Mode == 2) {
+        const float hv = reinterpret_cast<G_CPTR(float)>(args.residual_va)[idx];
+        reinterpret_cast<G_PTR(float)>(args.hidden_va)[idx] = hv + p;
     } else {
-        res[idx] = hv + pa;
+        const float hv = reinterpret_cast<G_CPTR(float)>(args.hidden_va)[idx];
+        G_PTR(float) res = reinterpret_cast<G_PTR(float)>(args.residual_va);
+        if (args.is_boundary != 0u) {
+            G_PTR(float) bs = reinterpret_cast<G_PTR(float)>(args.block_states_va) + static_cast<uint64_t>(args.n_blocks) * args.block_stride_elems;
+            bs[idx] = hv;
+            res[idx] = p;
+        } else {
+            res[idx] = hv + p;
+        }
     }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_batched_sconv_res(Hix2BatchedSconvResArgs args) {
+    batched_sconv_res_impl<0>(args);
 }
 
 // ---------------------------------------------------------------------------
@@ -428,35 +225,7 @@ void hix2_batched_sconv_res(Hix2BatchedSconvResArgs args) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256)
 void hix2_batched_sconv_res_attn_f32(Hix2BatchedSconvResArgs args) {
-    const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
-    const uint32_t b = static_cast<uint32_t>(blockIdx.y);
-    const uint32_t H = args.hidden_size;
-    if (c >= H || b >= args.m_batch) return;
-
-    const uint32_t pos = reinterpret_cast<const uint32_t*>(args.seq_pos_va)[b];
-    const uint32_t sid = reinterpret_cast<const uint32_t*>(args.seq_ids_va)[b];
-    const float x0 = round_f16_f(reinterpret_cast<const float*>(args.o_out_va)[static_cast<uint64_t>(b) * H + c]);
-    float* ast = reinterpret_cast<float*>(args.attn_state_va) + static_cast<uint64_t>(sid) * 3u * H;
-    const float* cw = reinterpret_cast<const float*>(args.conv_w_va) + static_cast<uint64_t>(c) * 4u;
-    const float h1 = (pos >= 1u) ? ast[0u * H + c] : 0.0f;
-    const float h2 = (pos >= 2u) ? ast[1u * H + c] : 0.0f;
-    const float h3 = (pos >= 3u) ? ast[2u * H + c] : 0.0f;
-
-    const float pa = (x0 * cw[3] + h1 * cw[2] + h2 * cw[1] + h3 * cw[0] + x0) * rsqrtf(5.0f);
-    ast[0u * H + c] = x0;
-    ast[1u * H + c] = h1;
-    ast[2u * H + c] = h2;
-
-    const uint64_t idx = static_cast<uint64_t>(b) * H + c;
-    const float hv = reinterpret_cast<const float*>(args.hidden_va)[idx];
-    float* res = reinterpret_cast<float*>(args.residual_va);
-    if (args.is_boundary != 0u) {
-        float* bs = reinterpret_cast<float*>(args.block_states_va) + static_cast<uint64_t>(args.n_blocks) * args.block_stride_elems;
-        bs[idx] = hv;
-        res[idx] = pa;
-    } else {
-        res[idx] = hv + pa;
-    }
+    batched_sconv_res_impl<1>(args);
 }
 
 // ---------------------------------------------------------------------------
@@ -464,27 +233,7 @@ void hix2_batched_sconv_res_attn_f32(Hix2BatchedSconvResArgs args) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256)
 void hix2_batched_sconv_res_f32(Hix2BatchedSconvResArgs args) {
-    const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
-    const uint32_t b = static_cast<uint32_t>(blockIdx.y);
-    const uint32_t H = args.hidden_size;
-    if (c >= H || b >= args.m_batch) return;
-
-    const uint32_t pos = reinterpret_cast<const uint32_t*>(args.seq_pos_va)[b];
-    const uint32_t sid = reinterpret_cast<const uint32_t*>(args.seq_ids_va)[b];
-    const float x0 = reinterpret_cast<const float*>(args.o_out_va)[static_cast<uint64_t>(b) * H + c];
-    float* mst = reinterpret_cast<float*>(args.attn_state_va) + static_cast<uint64_t>(sid) * 3u * H;
-    const float* cw = reinterpret_cast<const float*>(args.conv_w_va) + static_cast<uint64_t>(c) * 4u;
-    const float h1 = (pos >= 1u) ? mst[0u * H + c] : 0.0f;
-    const float h2 = (pos >= 2u) ? mst[1u * H + c] : 0.0f;
-    const float h3 = (pos >= 3u) ? mst[2u * H + c] : 0.0f;
-    const float pm = (x0 * cw[3] + h1 * cw[2] + h2 * cw[1] + h3 * cw[0] + x0) * rsqrtf(5.0f);
-    mst[0u * H + c] = x0;
-    mst[1u * H + c] = h1;
-    mst[2u * H + c] = h2;
-
-    const uint64_t idx = static_cast<uint64_t>(b) * H + c;
-    const float hv = reinterpret_cast<const float*>(args.residual_va)[idx];
-    reinterpret_cast<float*>(args.hidden_va)[idx] = hv + pm;
+    batched_sconv_res_impl<2>(args);
 }
 
 // ---------------------------------------------------------------------------
@@ -497,11 +246,11 @@ void hix2_batched_moe_group(Hix2BatchedMoeGroupArgs args) {
     if (threadIdx.x != 0u) return;
     const uint32_t pairs = args.m_batch * args.top_k;
     const uint32_t emod = args.expert_mod;
-    const uint32_t* rids = reinterpret_cast<const uint32_t*>(args.router_ids_va);
-    uint32_t* act_exps = reinterpret_cast<uint32_t*>(args.active_experts_va);
-    uint32_t* offsets = reinterpret_cast<uint32_t*>(args.expert_offsets_va);
-    uint32_t* exp_pairs = reinterpret_cast<uint32_t*>(args.expert_pairs_va);
-    uint32_t* num_active = reinterpret_cast<uint32_t*>(args.num_active_va);
+    G_CPTR(uint32_t) rids = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va);
+    G_PTR(uint32_t) act_exps = reinterpret_cast<G_PTR(uint32_t)>(args.active_experts_va);
+    G_PTR(uint32_t) offsets = reinterpret_cast<G_PTR(uint32_t)>(args.expert_offsets_va);
+    G_PTR(uint32_t) exp_pairs = reinterpret_cast<G_PTR(uint32_t)>(args.expert_pairs_va);
+    G_PTR(uint32_t) num_active = reinterpret_cast<G_PTR(uint32_t)>(args.num_active_va);
 
     for (uint32_t e = 0u; e < emod; ++e) {
         counts[e] = 0u;
@@ -542,12 +291,12 @@ void hix2_batched_moe_fwht_scale(Hix2BatchedMoeFwhtArgs args) {
     const uint32_t wave = tid >> 5;
     const int lane = static_cast<int>(tid & 31u);
 
-    const uint32_t rids_p = reinterpret_cast<const uint32_t*>(args.router_ids_va)[p];
+    const uint32_t rids_p = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[p];
     const uint32_t eid = rids_p % args.expert_mod;
-    const Hix2Hi2ExpertDesc* descs = reinterpret_cast<const Hix2Hi2ExpertDesc*>(args.experts_desc_va);
-    const uint16_t* inv_cs = reinterpret_cast<const uint16_t*>(descs[eid].inv_col_scale_va);
-    const uint16_t* x_ptr = reinterpret_cast<const uint16_t*>(args.x_va);
-    uint16_t* y_ptr = reinterpret_cast<uint16_t*>(args.y_rot_va) + static_cast<uint64_t>(p) * args.k_pad;
+    G_CPTR(Hix2Hi2ExpertDesc) descs = reinterpret_cast<G_CPTR(Hix2Hi2ExpertDesc)>(args.experts_desc_va);
+    G_CPTR(uint16_t) inv_cs = reinterpret_cast<G_CPTR(uint16_t)>(descs[eid].inv_col_scale_va);
+    G_CPTR(uint16_t) x_ptr = reinterpret_cast<G_CPTR(uint16_t)>(args.x_va);
+    G_PTR(uint16_t) y_ptr = reinterpret_cast<G_PTR(uint16_t)>(args.y_rot_va) + static_cast<uint64_t>(p) * args.k_pad;
 
     const uint32_t src_tok = p / args.x_src_div;
     const uint32_t n_tiles = args.k_pad / HIX2_TILE;
@@ -566,7 +315,7 @@ void hix2_batched_moe_fwht_scale(Hix2BatchedMoeFwhtArgs args) {
                     const float u = h_bits2f(x_ptr[base + args.k_len + c_loc]);
                     const float gc = tanhf(g / args.gate_cap) * args.gate_cap;
                     const float uc = tanhf(u / args.up_cap) * args.up_cap;
-                    float fv = round_f16_f(gc * (1.0f / (1.0f + expf(-g))) * uc);
+                    float fv = round_f16_f(gc * (1.0f / (1.0f + hw_exp2_f32(-g * HIX2_LOG2E))) * uc);
                     if (inv_cs != nullptr) fv *= h_bits2f(inv_cs[c]);
                     const uint32_t sbit = ((kSeedCol ^ (args.col_off + c)) * kHashMul) & 0x80000000u;
                     v[j] = __uint_as_float(__float_as_uint(fv) ^ sbit);
@@ -590,7 +339,7 @@ void hix2_batched_moe_fwht_scale(Hix2BatchedMoeFwhtArgs args) {
         uint2 out;
         out.x = __builtin_bit_cast(uint32_t, o01);
         out.y = __builtin_bit_cast(uint32_t, o23);
-        *reinterpret_cast<uint2*>(y_ptr + tile_col) = out;
+        *reinterpret_cast<G_PTR(uint2)>(y_ptr + tile_col) = out;
     }
 }
 
@@ -606,16 +355,16 @@ void hix2_batched_hi2_moe(Hix2BatchedHi2MoeArgs args) {
     } lds;
 
     const uint32_t act_slot = static_cast<uint32_t>(blockIdx.y);
-    const uint32_t num_act = *reinterpret_cast<const uint32_t*>(args.num_active_va);
+    const uint32_t num_act = *reinterpret_cast<G_CPTR(uint32_t)>(args.num_active_va);
     if (act_slot >= num_act) return;
 
-    const uint32_t eid = reinterpret_cast<const uint32_t*>(args.active_experts_va)[act_slot];
-    const uint32_t p_lo = reinterpret_cast<const uint32_t*>(args.expert_offsets_va)[act_slot];
-    const uint32_t p_hi = reinterpret_cast<const uint32_t*>(args.expert_offsets_va)[act_slot + 1u];
+    const uint32_t eid = reinterpret_cast<G_CPTR(uint32_t)>(args.active_experts_va)[act_slot];
+    const uint32_t p_lo = reinterpret_cast<G_CPTR(uint32_t)>(args.expert_offsets_va)[act_slot];
+    const uint32_t p_hi = reinterpret_cast<G_CPTR(uint32_t)>(args.expert_offsets_va)[act_slot + 1u];
     const uint32_t cnt = p_hi - p_lo;
     if (cnt == 0u) return;
 
-    const Hix2Hi2ExpertDesc desc = reinterpret_cast<const Hix2Hi2ExpertDesc*>(args.experts_desc_va)[eid];
+    const Hix2Hi2ExpertDesc desc = reinterpret_cast<G_CPTR(Hix2Hi2ExpertDesc)>(args.experts_desc_va)[eid];
     const uint32_t c3 = desc.c3;
     const uint32_t c4 = desc.c4;
     const uint32_t c2 = desc.c2;
@@ -627,14 +376,14 @@ void hix2_batched_hi2_moe(Hix2BatchedHi2MoeArgs args) {
     if (bx >= tiles3 + tiles4 + tiles2) return;
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t c3_p = (c3 + 3u) & ~3u;
-    const uint32_t c4_p = (c4 + 3u) & ~3u;
-    const uint32_t c2_p = (c2 + 3u) & ~3u;
-    const uint32_t* exp_pairs = reinterpret_cast<const uint32_t*>(args.expert_pairs_va);
-    const uint16_t* x_rot = reinterpret_cast<const uint16_t*>(args.x_rot_va);
-    uint16_t* out_f16 = reinterpret_cast<uint16_t*>(args.out_f16_va);
-    const uint16_t* row_scale = reinterpret_cast<const uint16_t*>(desc.row_scale_va);
-    const uint16_t* row_id = reinterpret_cast<const uint16_t*>(desc.row_id_va);
+    G_CPTR(uint32_t) exp_pairs = reinterpret_cast<G_CPTR(uint32_t)>(args.expert_pairs_va);
+    G_CPTR(uint16_t) x_rot = reinterpret_cast<G_CPTR(uint16_t)>(args.x_rot_va);
+    G_PTR(uint16_t) out_f16 = reinterpret_cast<G_PTR(uint16_t)>(args.out_f16_va);
+    G_CPTR(uint16_t) row_scale = reinterpret_cast<G_CPTR(uint16_t)>(desc.row_scale_va);
+    G_CPTR(uint16_t) row_id = reinterpret_cast<G_CPTR(uint16_t)>(desc.row_id_va);
+    G_CPTR(uint32_t) w_i3 = reinterpret_cast<G_CPTR(uint32_t)>(desc.w_i3_va);
+    G_CPTR(uint32_t) w_i4 = reinterpret_cast<G_CPTR(uint32_t)>(desc.w_i4_va);
+    G_CPTR(uint32_t) w_i2 = reinterpret_cast<G_CPTR(uint32_t)>(desc.w_i2_va);
 
     const uint32_t cb3_pos_lo = desc.cb3_pack[0];
     const uint32_t cb3_pos_hi = desc.cb3_pack[1];
@@ -643,34 +392,12 @@ void hix2_batched_hi2_moe(Hix2BatchedHi2MoeArgs args) {
     const bool sym = (cb3_neg_lo == cb3_pos_lo) && (cb3_neg_hi == (cb3_pos_hi ^ 0x80808080u));
 
     uint32_t global_bucket_r = 0u;
-    if (bx < tiles3) {
-        const uint32_t r = bx * 64u + tid;
-        if (r >= c3) return;
-        global_bucket_r = r;
-    } else if (bx < tiles3 + tiles4) {
-        const uint16_t* cb4 = reinterpret_cast<const uint16_t*>(desc.cb4_va);
-        #pragma unroll
-        for (uint32_t t = tid; t < 256u; t += 64u) {
-            lds.i4[t] = static_cast<uint32_t>(cb4[t & 0xFu]) | (static_cast<uint32_t>(cb4[t >> 4]) << 16);
-        }
-        __syncthreads();
-        const uint32_t r = (bx - tiles3) * 64u + tid;
-        if (r >= c4) return;
-        global_bucket_r = c3 + r;
-    } else {
-        const uint16_t* cb2 = reinterpret_cast<const uint16_t*>(desc.cb2_va);
-        #pragma unroll
-        for (uint32_t t = tid; t < 256u; t += 64u) {
-            const uint32_t e0 = cb2[t & 3u];
-            const uint32_t e1 = cb2[(t >> 2) & 3u];
-            const uint32_t e2 = cb2[(t >> 4) & 3u];
-            const uint32_t e3 = cb2[(t >> 6) & 3u];
-            lds.i2[t] = make_uint2(e0 | (e1 << 16), e2 | (e3 << 16));
-        }
-        __syncthreads();
-        const uint32_t r = (bx - tiles3 - tiles4) * 64u + tid;
-        if (r >= c2) return;
-        global_bucket_r = c3 + c4 + r;
+    if (!hix2_hi2_v4_load_lut(
+            bx, tiles3, tiles4, c3, c4, c2, tid,
+            reinterpret_cast<G_CPTR(uint16_t)>(desc.cb4_va),
+            reinterpret_cast<G_CPTR(uint16_t)>(desc.cb2_va),
+            lds.i4, lds.i2, global_bucket_r)) {
+        return;
     }
 
     for (uint32_t m_base = 0u; m_base < cnt; m_base += 4u) {
@@ -680,95 +407,14 @@ void hix2_batched_hi2_moe(Hix2BatchedHi2MoeArgs args) {
         const uint32_t p1 = (n_m > 1u) ? exp_pairs[p_lo + m_base + 1u] : p0;
         const uint32_t p2 = (n_m > 2u) ? exp_pairs[p_lo + m_base + 2u] : p0;
         const uint32_t p3 = (n_m > 3u) ? exp_pairs[p_lo + m_base + 3u] : p0;
-
-        auto x_row = [x_rot, k_pad](uint32_t p) -> const uint4* {
-            return reinterpret_cast<const uint4*>(x_rot + static_cast<uint64_t>(p) * k_pad);
-        };
-
-        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-
-        if (bx < tiles3) {
-            const uint32_t r = global_bucket_r;
-            const uint32_t* w_i3 = reinterpret_cast<const uint32_t*>(desc.w_i3_va);
-            const uint32_t ng = k_pad / 32u;
-            for (uint32_t g = 0u; g < ng; ++g) {
-                const uint32_t w0 = load_u32_slc(w_i3 + static_cast<uint64_t>(g * 3u + 0u) * c3_p + r);
-                const uint32_t w1 = load_u32_slc(w_i3 + static_cast<uint64_t>(g * 3u + 1u) * c3_p + r);
-                const uint32_t s32 = load_u32_slc(w_i3 + static_cast<uint64_t>(g * 3u + 2u) * c3_p + r);
-                uint32_t d[8];
-                hi2_decode8_i3(w0, s32, sym, cb3_pos_lo, cb3_pos_hi, cb3_neg_lo, cb3_neg_hi, d);
-                acc0 = hi2_dot8_decoded(d, x_row(p0)[g * 4u + 0u], x_row(p0)[g * 4u + 1u], acc0);
-                if (n_m > 1u) acc1 = hi2_dot8_decoded(d, x_row(p1)[g * 4u + 0u], x_row(p1)[g * 4u + 1u], acc1);
-                if (n_m > 2u) acc2 = hi2_dot8_decoded(d, x_row(p2)[g * 4u + 0u], x_row(p2)[g * 4u + 1u], acc2);
-                if (n_m > 3u) acc3 = hi2_dot8_decoded(d, x_row(p3)[g * 4u + 0u], x_row(p3)[g * 4u + 1u], acc3);
-                hi2_decode8_i3(w1, s32 >> 16, sym, cb3_pos_lo, cb3_pos_hi, cb3_neg_lo, cb3_neg_hi, d);
-                acc0 = hi2_dot8_decoded(d, x_row(p0)[g * 4u + 2u], x_row(p0)[g * 4u + 3u], acc0);
-                if (n_m > 1u) acc1 = hi2_dot8_decoded(d, x_row(p1)[g * 4u + 2u], x_row(p1)[g * 4u + 3u], acc1);
-                if (n_m > 2u) acc2 = hi2_dot8_decoded(d, x_row(p2)[g * 4u + 2u], x_row(p2)[g * 4u + 3u], acc2);
-                if (n_m > 3u) acc3 = hi2_dot8_decoded(d, x_row(p3)[g * 4u + 2u], x_row(p3)[g * 4u + 3u], acc3);
-            }
-        } else if (bx < tiles3 + tiles4) {
-            const uint32_t r = global_bucket_r - c3;
-            const uint32_t* w_i4 = reinterpret_cast<const uint32_t*>(desc.w_i4_va);
-            const uint32_t nw = k_pad / 8u;
-            for (uint32_t wi = 0u; wi < nw; ++wi) {
-                const uint32_t w = load_u32_slc(w_i4 + static_cast<uint64_t>(wi) * c4_p + r);
-                const uint32_t d0 = lds.i4[w & 0xFFu];
-                const uint32_t d1 = lds.i4[(w >> 8) & 0xFFu];
-                const uint32_t d2 = lds.i4[(w >> 16) & 0xFFu];
-                const uint32_t d3 = lds.i4[w >> 24];
-                const uint4 x0 = x_row(p0)[wi];
-                acc0 = dot2_u32(d0, x0.x, acc0); acc0 = dot2_u32(d1, x0.y, acc0);
-                acc0 = dot2_u32(d2, x0.z, acc0); acc0 = dot2_u32(d3, x0.w, acc0);
-                if (n_m > 1u) {
-                    const uint4 x1 = x_row(p1)[wi];
-                    acc1 = dot2_u32(d0, x1.x, acc1); acc1 = dot2_u32(d1, x1.y, acc1);
-                    acc1 = dot2_u32(d2, x1.z, acc1); acc1 = dot2_u32(d3, x1.w, acc1);
-                }
-                if (n_m > 2u) {
-                    const uint4 x2 = x_row(p2)[wi];
-                    acc2 = dot2_u32(d0, x2.x, acc2); acc2 = dot2_u32(d1, x2.y, acc2);
-                    acc2 = dot2_u32(d2, x2.z, acc2); acc2 = dot2_u32(d3, x2.w, acc2);
-                }
-                if (n_m > 3u) {
-                    const uint4 x3 = x_row(p3)[wi];
-                    acc3 = dot2_u32(d0, x3.x, acc3); acc3 = dot2_u32(d1, x3.y, acc3);
-                    acc3 = dot2_u32(d2, x3.z, acc3); acc3 = dot2_u32(d3, x3.w, acc3);
-                }
-            }
-        } else {
-            const uint32_t r = global_bucket_r - (c3 + c4);
-            const uint32_t* w_i2 = reinterpret_cast<const uint32_t*>(desc.w_i2_va);
-            const uint32_t nw = k_pad / 16u;
-            for (uint32_t wi = 0u; wi < nw; ++wi) {
-                const uint32_t w = load_u32_slc(w_i2 + static_cast<uint64_t>(wi) * c2_p + r);
-                const uint2 d0 = lds.i2[w & 0xFFu];
-                const uint2 d1 = lds.i2[(w >> 8) & 0xFFu];
-                const uint2 d2 = lds.i2[(w >> 16) & 0xFFu];
-                const uint2 d3 = lds.i2[w >> 24];
-
-                auto dot_i2_row = [&](const uint4* xv, float a) -> float {
-                    const uint4 lo = xv[wi * 2u + 0u];
-                    const uint4 hi = xv[wi * 2u + 1u];
-                    a = dot2_u32(d0.x, lo.x, a); a = dot2_u32(d0.y, lo.y, a);
-                    a = dot2_u32(d1.x, lo.z, a); a = dot2_u32(d1.y, lo.w, a);
-                    a = dot2_u32(d2.x, hi.x, a); a = dot2_u32(d2.y, hi.y, a);
-                    a = dot2_u32(d3.x, hi.z, a); a = dot2_u32(d3.y, hi.w, a);
-                    return a;
-                };
-                acc0 = dot_i2_row(x_row(p0), acc0);
-                if (n_m > 1u) acc1 = dot_i2_row(x_row(p1), acc1);
-                if (n_m > 2u) acc2 = dot_i2_row(x_row(p2), acc2);
-                if (n_m > 3u) acc3 = dot_i2_row(x_row(p3), acc3);
-            }
-        }
-
-        const float sc = h_bits2f(row_scale[global_bucket_r]);
-        const uint32_t dst_row = static_cast<uint32_t>(row_id[global_bucket_r]);
-        out_f16[static_cast<uint64_t>(p0) * args.out_stride + dst_row] = f2h_bits(acc0 * sc);
-        if (n_m > 1u) out_f16[static_cast<uint64_t>(p1) * args.out_stride + dst_row] = f2h_bits(acc1 * sc);
-        if (n_m > 2u) out_f16[static_cast<uint64_t>(p2) * args.out_stride + dst_row] = f2h_bits(acc2 * sc);
-        if (n_m > 3u) out_f16[static_cast<uint64_t>(p3) * args.out_stride + dst_row] = f2h_bits(acc3 * sc);
+        const uint32_t in_rows[4] = {p0, p1, p2, p3};
+        const uint32_t out_rows[4] = {p0, p1, p2, p3};
+        hix2_hi2_v4_dot_rows(
+            reinterpret_cast<G_CPTR(uint4)>(x_rot), in_rows, n_m, bx, tiles3, tiles4, c3, c4, c2, k_pad,
+            sym, cb3_pos_lo, cb3_pos_hi, cb3_neg_lo, cb3_neg_hi,
+            w_i3, w_i4, w_i2, row_scale, row_id,
+            lds.i4, lds.i2, global_bucket_r,
+            out_f16, args.out_stride, out_rows);
     }
 }
 
@@ -782,12 +428,12 @@ void hix2_batched_moe_accum_sconv_res(Hix2BatchedMoeAccumSconvResArgs args) {
     const uint32_t H = args.hidden_size;
     if (c >= H || b >= args.m_batch) return;
 
-    const uint32_t pos = reinterpret_cast<const uint32_t*>(args.seq_pos_va)[b];
-    const uint32_t sid = reinterpret_cast<const uint32_t*>(args.seq_ids_va)[b];
-    const uint16_t* eo = reinterpret_cast<const uint16_t*>(args.expert_outs_va);
-    const float* wts = reinterpret_cast<const float*>(args.router_wts_va);
-    float* mst = reinterpret_cast<float*>(args.mlp_state_va) + static_cast<uint64_t>(sid) * 3u * H;
-    const float* cw = reinterpret_cast<const float*>(args.conv_w_va) + static_cast<uint64_t>(c) * 4u;
+    const uint32_t pos = reinterpret_cast<G_CPTR(uint32_t)>(args.seq_pos_va)[b];
+    const uint32_t sid = reinterpret_cast<G_CPTR(uint32_t)>(args.seq_ids_va)[b];
+    G_CPTR(uint16_t) eo = reinterpret_cast<G_CPTR(uint16_t)>(args.expert_outs_va);
+    G_CPTR(float) wts = reinterpret_cast<G_CPTR(float)>(args.router_wts_va);
+    G_PTR(float) mst = reinterpret_cast<G_PTR(float)>(args.mlp_state_va) + static_cast<uint64_t>(sid) * 3u * H;
+    G_CPTR(float) cw = reinterpret_cast<G_CPTR(float)>(args.conv_w_va) + static_cast<uint64_t>(c) * 4u;
 
     const uint64_t p_base = static_cast<uint64_t>(b) * args.top_k;
     float x0 = 0.0f;
@@ -803,7 +449,7 @@ void hix2_batched_moe_accum_sconv_res(Hix2BatchedMoeAccumSconvResArgs args) {
     mst[2u * H + c] = h2;
 
     const uint64_t idx = static_cast<uint64_t>(b) * H + c;
-    reinterpret_cast<float*>(args.hidden_va)[idx] = reinterpret_cast<const float*>(args.residual_va)[idx] + pm;
+    reinterpret_cast<G_PTR(float)>(args.hidden_va)[idx] = reinterpret_cast<G_CPTR(float)>(args.residual_va)[idx] + pm;
 }
 
 // ---------------------------------------------------------------------------
@@ -1105,8 +751,8 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
                     score += __shfl(rb_part, 0, kWave);
                 }
                 const float new_m = fmaxf(m_max[b], score);
-                const float alpha = (l_sum[b] > 0.0f) ? expf(m_max[b] - new_m) : 0.0f;
-                const float pv = expf(score - new_m);
+                const float alpha = (l_sum[b] > 0.0f) ? hw_exp2_f32((m_max[b] - new_m) * HIX2_LOG2E) : 0.0f;
+                const float pv = hw_exp2_f32((score - new_m) * HIX2_LOG2E);
                 l_sum[b] = l_sum[b] * alpha + pv;
                 o0[b] = fmaf(o0[b], alpha, pv * vf0);
                 o1[b] = fmaf(o1[b], alpha, pv * vf1);
@@ -1119,9 +765,9 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
 
     // Write per-query split accumulators cleanly using nontemporal SLC-bypassing stores
     if (q_h < args.num_heads) {
-        float* split_m = reinterpret_cast<float*>(args.split_m_va);
-        float* split_l = reinterpret_cast<float*>(args.split_l_va);
-        float* split_o = reinterpret_cast<float*>(args.split_o_va);
+        G_PTR(float) split_m = reinterpret_cast<G_PTR(float)>(args.split_m_va);
+        G_PTR(float) split_l = reinterpret_cast<G_PTR(float)>(args.split_l_va);
+        G_PTR(float) split_o = reinterpret_cast<G_PTR(float)>(args.split_o_va);
         #pragma unroll
         for (int b = 0; b < MaxQ; ++b) {
             if (static_cast<uint32_t>(b) >= mq) break;

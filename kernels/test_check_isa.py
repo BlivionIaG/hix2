@@ -57,6 +57,46 @@ def test_occupancy_tables() -> None:
         assert check_isa.calc_wave32_occupancy(arch, 248) == (264, 5)
 
 
+def test_forbid_and_require_insns() -> None:
+    clean_disasm = """
+0000000000001000 <my_clean_kernel>:
+    global_load_dwordx4 v[0:3], v[4:5], off
+    v_dot2_f32_f16 v6, v0, v1, v6
+    s_endpgm
+0000000000001100 <other_kernel>:
+    flat_load_dword v0, v[2:3]
+    v_movrels_b32 v0, v1
+"""
+    sliced = check_isa.extract_kernel_disasm(clean_disasm, "my_clean_kernel")
+    assert "flat_load_dword" not in sliced
+    check_isa.check_disasm_insns("my_clean_kernel", sliced, require_insns=(r"v_dot2_f32_f16",))
+
+    for bad_label, bad_insn in (
+        ("v_movrels", "v_movrels_b32 v0, v1"),
+        ("v_movreld", "v_movreld_b32 v0, v1"),
+        ("flat_load", "flat_load_dword v0, v[2:3]"),
+        ("flat_load_b128", "flat_load_b128 v[0:3], v[4:5]"),
+        ("flat_store", "flat_store_dword v[2:3], v0"),
+        ("flat_store_b32", "flat_store_b32 v[2:3], v0"),
+        ("s_atomic", "s_atomic_add s0, s[2:3], s4"),
+        ("buffer_wbinvl1", "buffer_wbinvl1"),
+    ):
+        dis = f"0000 <k_{bad_label}>:\n    {bad_insn}\n    s_endpgm\n"
+        try:
+            check_isa.check_disasm_insns(f"k_{bad_label}", dis)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(f"Expected {bad_insn!r} to be rejected by default forbid checks")
+
+    try:
+        check_isa.check_disasm_insns("k_missing_req", sliced, require_insns=(r"v_wmma_f32_16x16x16_f16",))
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("Expected missing required instruction to raise AssertionError")
+
+
 def compile_probe(llvm_bin: Path, rocm_path: Path, arch: str, waves: int, tmpdir: Path, tag: str) -> tuple[Path, int]:
     hip = tmpdir / f"{tag}.hip"
     asm = tmpdir / f"{tag}.s"
@@ -167,10 +207,11 @@ def main() -> int:
     args = ap.parse_args()
 
     test_occupancy_tables()
+    test_forbid_and_require_insns()
     if args.llvm_bin is not None:
         test_llvm_probes(args.llvm_bin, args.rocm_path)
     else:
-        print("[TEST-CHECK-ISA PASS] Pure Python occupancy table assertions passed")
+        print("[TEST-CHECK-ISA PASS] Pure Python occupancy & ISA rule assertions passed")
     return 0
 
 

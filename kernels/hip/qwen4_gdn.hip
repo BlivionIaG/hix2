@@ -1,5 +1,6 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_qwen4.h"
 
 #define block_sum_128 hix2_block_sum_128_f32
 
@@ -258,11 +259,8 @@ void hix2_qwen4_gdn_norm_gate_f16(Hix2Qwen4GdnNormGateArgs args) {
     const uint64_t elem_off = (static_cast<uint64_t>(t) * args.num_v_heads + hv) * 128u + tid;
     const float yv = reinterpret_cast<G_CPTR(float)>(args.y_raw_va)[elem_off];
     const float inv_rms_y = rsqrtf(block_sum_128(yv * yv, wave, lane, s_red) / 128.0f + args.eps);
-    // CRITICAL: GDN RMSNormGated uses plain weight (NO +1), gated by output_gate_type.
     const float nw = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.norm_w_va)[tid]);
-    const float normed = (yv * inv_rms_y) * nw;
     const float zv = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.z_va)[elem_off]);
-    const float sig_z = 1.0f / (1.0f + expf(-zv));
-    const float gate = (args.output_gate_type == HIX2_QWEN4_OUTPUT_GATE_SILU) ? (zv * sig_z) : sig_z;
-    reinterpret_cast<G_PTR(uint16_t)>(args.out_va)[elem_off] = hix2_f2h_bits(normed * gate);
+    reinterpret_cast<G_PTR(uint16_t)>(args.out_va)[elem_off] =
+        hix2_qwen4_gdn_norm_gate_elem(yv, inv_rms_y, nw, zv, args.output_gate_type);
 }

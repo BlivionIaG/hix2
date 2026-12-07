@@ -34,13 +34,13 @@ void hix2_moe_router_topk8_f32(
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & (kWave - 1u);
-    const uint16_t* x_row = x + static_cast<uint64_t>(t) * hidden_size;
+    G_CPTR(uint16_t) x_row = reinterpret_cast<G_CPTR(uint16_t)>(reinterpret_cast<uint64_t>(x)) + static_cast<uint64_t>(t) * hidden_size;
 
     for (uint32_t e = wave; e < num_experts; e += kRouterWaves) {
-        const float* w_row = w_router + static_cast<uint64_t>(e) * hidden_size;
+        G_CPTR(float) w_row = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(w_router)) + static_cast<uint64_t>(e) * hidden_size;
         float dot = 0.0f;
         for (uint32_t h = lane * 4u; h < hidden_size; h += kWave * 4u) {
-            const float4 w4 = *reinterpret_cast<const float4*>(w_row + h);
+            const float4 w4 = *reinterpret_cast<G_CPTR(float4)>(w_row + h);
             dot += h_bits2f(x_row[h + 0u]) * w4.x;
             dot += h_bits2f(x_row[h + 1u]) * w4.y;
             dot += h_bits2f(x_row[h + 2u]) * w4.z;
@@ -54,6 +54,9 @@ void hix2_moe_router_topk8_f32(
     __syncthreads();
 
     if (tid == 0u) {
+        G_CPTR(float) bias_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(bias));
+        G_PTR(uint32_t) out_ids_g = reinterpret_cast<G_PTR(uint32_t)>(reinterpret_cast<uint64_t>(out_ids));
+        G_PTR(float) out_wts_g = reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>(out_weights));
         for (uint32_t e = 0u; e < num_experts; ++e) {
             lds_used[e] = 0u;
         }
@@ -66,7 +69,7 @@ void hix2_moe_router_topk8_f32(
                 if (lds_used[e] != 0u) {
                     continue;
                 }
-                const float v = lds_scores[e] + bias[e];
+                const float v = lds_scores[e] + bias_g[e];
                 if (v > best_val) {
                     best_val = v;
                     best_e = e;
@@ -74,13 +77,13 @@ void hix2_moe_router_topk8_f32(
             }
             lds_used[best_e] = 1u;
             const float s_best = lds_scores[best_e];
-            out_ids[out_off + k] = best_e;
-            out_weights[out_off + k] = s_best;
+            out_ids_g[out_off + k] = best_e;
+            out_wts_g[out_off + k] = s_best;
             sum_w += s_best;
         }
         const float inv_sum = route_scale / (sum_w + 1.0e-20f);
         for (uint32_t k = 0u; k < top_k; ++k) {
-            out_weights[out_off + k] *= inv_sum;
+            out_wts_g[out_off + k] *= inv_sum;
         }
     }
 }
@@ -100,8 +103,10 @@ void hix2_softcapped_swiglu_f16(
     }
     const uint64_t row = idx / inter_size;
     const uint64_t col = idx - row * inter_size;
-    const float g = h_bits2f(gate_up[row * (2u * inter_size) + col]);
-    const float u = h_bits2f(gate_up[row * (2u * inter_size) + inter_size + col]);
+    G_CPTR(uint16_t) gu_g = reinterpret_cast<G_CPTR(uint16_t)>(reinterpret_cast<uint64_t>(gate_up));
+    G_PTR(uint16_t) out_g = reinterpret_cast<G_PTR(uint16_t)>(reinterpret_cast<uint64_t>(out));
+    const float g = h_bits2f(gu_g[row * (2u * inter_size) + col]);
+    const float u = h_bits2f(gu_g[row * (2u * inter_size) + inter_size + col]);
     const float y = (tanhf(g / gate_cap) * gate_cap) * (1.0f / (1.0f + expf(-g))) * (tanhf(u / up_cap) * up_cap);
-    out[idx] = f2h_bits(y);
+    out_g[idx] = f2h_bits(y);
 }

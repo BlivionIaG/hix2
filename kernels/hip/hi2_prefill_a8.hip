@@ -43,15 +43,15 @@ void hix2_moe_router_topk8_prefill(Hix2RouterPrefillArgs args) {
     const uint32_t ne = args.num_experts;
     if (ne > 512u) return;
 
-    const uint16_t* x_tok = reinterpret_cast<const uint16_t*>(args.x_va) + static_cast<uint64_t>(tok) * H;
+    G_CPTR(uint16_t) x_tok = reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) + static_cast<uint64_t>(tok) * H;
     for (uint32_t h = tid; h < H; h += 128u) {
         sx[h] = x_tok[h];
     }
     __syncthreads();
 
     for (uint32_t e = wave; e < ne; e += 4u) {
-        const float4* w_row = reinterpret_cast<const float4*>(
-            reinterpret_cast<const float*>(args.w_router_va) + static_cast<uint64_t>(e) * H);
+        G_CPTR(float4) w_row = reinterpret_cast<G_CPTR(float4)>(
+            reinterpret_cast<G_CPTR(float)>(args.w_router_va) + static_cast<uint64_t>(e) * H);
         float dot = 0.0f;
         for (uint32_t h4 = lane; h4 < (H >> 2); h4 += kWave) {
             const float4 w4 = w_row[h4];
@@ -67,9 +67,9 @@ void hix2_moe_router_topk8_prefill(Hix2RouterPrefillArgs args) {
     __syncthreads();
 
     if (wave == 0u) {
-        const float* bias = reinterpret_cast<const float*>(args.bias_va);
-        uint32_t* out_ids = reinterpret_cast<uint32_t*>(args.out_ids_va) + static_cast<uint64_t>(tok) * args.top_k;
-        float* out_wts = reinterpret_cast<float*>(args.out_weights_va) + static_cast<uint64_t>(tok) * args.top_k;
+        G_CPTR(float) bias = reinterpret_cast<G_CPTR(float)>(args.bias_va);
+        G_PTR(uint32_t) out_ids = reinterpret_cast<G_PTR(uint32_t)>(args.out_ids_va) + static_cast<uint64_t>(tok) * args.top_k;
+        G_PTR(float) out_wts = reinterpret_cast<G_PTR(float)>(args.out_weights_va) + static_cast<uint64_t>(tok) * args.top_k;
 
         uint32_t used_mask = 0u;
         float sum_w = 0.0f;
@@ -126,9 +126,9 @@ void hix2_moe_sort_tiles_prefill(Hix2MoeSortTilesArgs args) {
     const uint32_t emod = args.expert_mod;
     if (emod == 0u || emod > 512u) return;
     const uint32_t bm = args.tile_bm;
-    const uint32_t* rids = reinterpret_cast<const uint32_t*>(args.router_ids_va);
-    int32_t* sorted_ids = reinterpret_cast<int32_t*>(args.sorted_ids_va);
-    Hix2MoeCtaInfo* cta_info = reinterpret_cast<Hix2MoeCtaInfo*>(args.cta_info_va);
+    G_CPTR(uint32_t) rids = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va);
+    G_PTR(int32_t) sorted_ids = reinterpret_cast<G_PTR(int32_t)>(args.sorted_ids_va);
+    G_PTR(Hix2MoeCtaInfo) cta_info = reinterpret_cast<G_PTR(Hix2MoeCtaInfo)>(args.cta_info_va);
 
     __shared__ uint32_t w_buf[8][512];
     __shared__ uint32_t s_cnt[512];
@@ -178,7 +178,7 @@ void hix2_moe_sort_tiles_prefill(Hix2MoeSortTilesArgs args) {
             acc += ecnt;
             tot_ctas += (ecnt + bm - 1u) / bm;
         }
-        *reinterpret_cast<uint32_t*>(args.num_ctas_va) = tot_ctas;
+        *reinterpret_cast<G_PTR(uint32_t)>(args.num_ctas_va) = tot_ctas;
     }
     __syncthreads();
 
@@ -229,20 +229,20 @@ void hix2_moe_fwht_i8_prefill(Hix2MoeFwhtI8Args args) {
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t xrow = pid / args.x_src_div;
-    const uint32_t eid = reinterpret_cast<const uint32_t*>(args.router_ids_va)[pid] % args.expert_mod;
-    const Hix2Hi2ExpertDesc* desc = &reinterpret_cast<const Hix2Hi2ExpertDesc*>(args.experts_desc_va)[eid];
-    const uint16_t* ics = reinterpret_cast<const uint16_t*>(desc->inv_col_scale_va);
+    const uint32_t eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid] % args.expert_mod;
+    G_CPTR(Hix2Hi2ExpertDesc) desc = &reinterpret_cast<G_CPTR(Hix2Hi2ExpertDesc)>(args.experts_desc_va)[eid];
+    G_CPTR(uint16_t) ics = reinterpret_cast<G_CPTR(uint16_t)>(desc->inv_col_scale_va);
     const uint32_t k_pad = args.k_pad;
     const uint32_t k_len = args.k_len;
     const uint32_t tiles = k_pad >> 7;
-    int8_t* row_out = reinterpret_cast<int8_t*>(args.out_i8_va) + static_cast<uint64_t>(pid) * k_pad;
-    float* sc_out = reinterpret_cast<float*>(args.out_sc_va);
+    G_PTR(int8_t) row_out = reinterpret_cast<G_PTR(int8_t)>(args.out_i8_va) + static_cast<uint64_t>(pid) * k_pad;
+    G_PTR(float) sc_out = reinterpret_cast<G_PTR(float)>(args.out_sc_va);
 
     auto load_tile = [&](uint32_t t, float (&a)[4]) {
         const uint32_t base_c = t * 128u + lane * 4u;
         if (args.use_swiglu == 0u) {
-            const uint16_t* xp = reinterpret_cast<const uint16_t*>(args.x_va) + static_cast<uint64_t>(xrow) * k_len;
-            const uint2 xv = *reinterpret_cast<const uint2*>(xp + base_c);
+            G_CPTR(uint16_t) xp = reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) + static_cast<uint64_t>(xrow) * k_len;
+            const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(xp + base_c);
             const uint16_t* xh = reinterpret_cast<const uint16_t*>(&xv);
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -251,8 +251,8 @@ void hix2_moe_fwht_i8_prefill(Hix2MoeFwhtI8Args args) {
                 a[i] = v * rademacher_sign(base_c + static_cast<uint32_t>(i));
             }
         } else {
-            const uint16_t* gp = reinterpret_cast<const uint16_t*>(args.x_va) + static_cast<uint64_t>(xrow) * (2u * k_len);
-            const uint16_t* up = gp + k_len;
+            G_CPTR(uint16_t) gp = reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) + static_cast<uint64_t>(xrow) * (2u * k_len);
+            G_CPTR(uint16_t) up = gp + k_len;
             const uint32_t act_off = args.act_off;
             const uint32_t col_off = args.col_off;
             #pragma unroll
@@ -277,31 +277,61 @@ void hix2_moe_fwht_i8_prefill(Hix2MoeFwhtI8Args args) {
 
     __shared__ float s_am[8];
     float am = 0.0f;
-    float regs[4][4];
-    uint32_t n_owned = 0u;
-    for (uint32_t t = wave; t < tiles && n_owned < 4u; t += 8u) {
-        load_tile(t, regs[n_owned]);
-        am = fmaxf(am, fmaxf(fmaxf(fabsf(regs[n_owned][0]), fabsf(regs[n_owned][1])),
-                             fmaxf(fabsf(regs[n_owned][2]), fabsf(regs[n_owned][3]))));
-        ++n_owned;
-    }
-    am = wave_max(am);
-    if (lane == 0u) s_am[wave] = am;
-    __syncthreads();
+    if (tiles <= 32u) {
+        float regs[4][4];
+        #pragma unroll
+        for (uint32_t slot = 0u; slot < 4u; ++slot) {
+            const uint32_t t = wave + slot * 8u;
+            if (t < tiles) {
+                load_tile(t, regs[slot]);
+                am = fmaxf(am, fmaxf(fmaxf(fabsf(regs[slot][0]), fabsf(regs[slot][1])),
+                                     fmaxf(fabsf(regs[slot][2]), fabsf(regs[slot][3]))));
+            }
+        }
+        am = wave_max(am);
+        if (lane == 0u) s_am[wave] = am;
+        __syncthreads();
 
-    float tok_am = s_am[0];
-    #pragma unroll
-    for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, s_am[i]);
-    const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+        float tok_am = s_am[0];
+        #pragma unroll
+        for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, s_am[i]);
+        const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
 
-    uint32_t idx = 0u;
-    for (uint32_t t = wave; t < tiles && idx < 4u; t += 8u) {
-        const uint32_t base_c = t * 128u + lane * 4u;
-        *reinterpret_cast<uint32_t*>(row_out + base_c) =
-            pack_i8x4_from_f(regs[idx][0], regs[idx][1], regs[idx][2], regs[idx][3], inv);
-        ++idx;
+        #pragma unroll
+        for (uint32_t slot = 0u; slot < 4u; ++slot) {
+            const uint32_t t = wave + slot * 8u;
+            if (t < tiles) {
+                const uint32_t base_c = t * 128u + lane * 4u;
+                *reinterpret_cast<G_PTR(uint32_t)>(row_out + base_c) =
+                    pack_i8x4_from_f(regs[slot][0], regs[slot][1], regs[slot][2], regs[slot][3], inv);
+            }
+        }
+        if (tid == 0u) sc_out[pid] = tok_am * (1.0f / 127.0f);
+    } else {
+        for (uint32_t t = wave; t < tiles; t += 8u) {
+            float tmp[4];
+            load_tile(t, tmp);
+            am = fmaxf(am, fmaxf(fmaxf(fabsf(tmp[0]), fabsf(tmp[1])),
+                                 fmaxf(fabsf(tmp[2]), fabsf(tmp[3]))));
+        }
+        am = wave_max(am);
+        if (lane == 0u) s_am[wave] = am;
+        __syncthreads();
+
+        float tok_am = s_am[0];
+        #pragma unroll
+        for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, s_am[i]);
+        const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+
+        for (uint32_t t = wave; t < tiles; t += 8u) {
+            float tmp[4];
+            load_tile(t, tmp);
+            const uint32_t base_c = t * 128u + lane * 4u;
+            *reinterpret_cast<G_PTR(uint32_t)>(row_out + base_c) =
+                pack_i8x4_from_f(tmp[0], tmp[1], tmp[2], tmp[3], inv);
+        }
+        if (tid == 0u) sc_out[pid] = tok_am * (1.0f / 127.0f);
     }
-    if (tid == 0u) sc_out[pid] = tok_am * (1.0f / 127.0f);
 }
 
 // ---------------------------------------------------------------------------
@@ -315,15 +345,15 @@ __device__ __forceinline__ uint32_t unpack_i3_v4_quad(
 
 extern "C" __global__ __launch_bounds__(kPrefillA8NT)
 void hix2_moe_prefill_a8_v8(Hix2MoePrefillA8Args args) {
-    const uint32_t num_ctas = *reinterpret_cast<const uint32_t*>(args.num_ctas_va);
+    const uint32_t num_ctas = *reinterpret_cast<G_CPTR(uint32_t)>(args.num_ctas_va);
     const uint32_t bx = static_cast<uint32_t>(blockIdx.x);
     if (bx >= num_ctas) return;
 
-    const Hix2MoeCtaInfo ci = reinterpret_cast<const Hix2MoeCtaInfo*>(args.cta_info_va)[bx];
+    const Hix2MoeCtaInfo ci = reinterpret_cast<G_CPTR(Hix2MoeCtaInfo)>(args.cta_info_va)[bx];
     if (ci.count <= 0 || ci.eid < 0) return;
 
     const uint32_t eid = static_cast<uint32_t>(ci.eid) % args.expert_mod;
-    const Hix2Hi2ExpertDesc* desc = &reinterpret_cast<const Hix2Hi2ExpertDesc*>(args.experts_desc_va)[eid];
+    G_CPTR(Hix2Hi2ExpertDesc) desc = &reinterpret_cast<G_CPTR(Hix2Hi2ExpertDesc)>(args.experts_desc_va)[eid];
 
     const uint32_t c3 = desc->c3;
     const uint32_t c4 = desc->c4;
@@ -347,30 +377,30 @@ void hix2_moe_prefill_a8_v8(Hix2MoePrefillA8Args args) {
     } lds_lut;
 
     int mode, local_tile, b_start, b_count;
-    const uint32_t* w_base_va;
+    G_CPTR(uint32_t) w_base_va;
     if (by < t3) {
         mode = 0;
         local_tile = static_cast<int>(by);
         b_start = 0;
         b_count = static_cast<int>(c3);
-        w_base_va = reinterpret_cast<const uint32_t*>(desc->w_i3_va);
+        w_base_va = reinterpret_cast<G_CPTR(uint32_t)>(desc->w_i3_va);
     } else if (by < t3 + t4) {
         mode = 1;
         local_tile = static_cast<int>(by - t3);
         b_start = static_cast<int>(c3);
         b_count = static_cast<int>(c4);
-        w_base_va = reinterpret_cast<const uint32_t*>(desc->w_i4_va);
+        w_base_va = reinterpret_cast<G_CPTR(uint32_t)>(desc->w_i4_va);
     } else {
         mode = 2;
         local_tile = static_cast<int>(by - t3 - t4);
         b_start = static_cast<int>(c3 + c4);
         b_count = static_cast<int>(c2);
-        w_base_va = reinterpret_cast<const uint32_t*>(desc->w_i2_va);
+        w_base_va = reinterpret_cast<G_CPTR(uint32_t)>(desc->w_i2_va);
     }
 
     const int tid = static_cast<int>(threadIdx.x);
-    const int32_t* sorted_ids = reinterpret_cast<const int32_t*>(args.sorted_ids_va);
-    const float* x_sc = reinterpret_cast<const float*>(args.x_sc_va);
+    G_CPTR(int32_t) sorted_ids = reinterpret_cast<G_CPTR(int32_t)>(args.sorted_ids_va);
+    G_CPTR(float) x_sc = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
     if (tid < kPrefillA8BM) {
         const int32_t pid = (tid < ci.count) ? sorted_ids[ci.start + tid] : -1;
         const bool ok = (pid >= 0 && static_cast<uint32_t>(pid) < args.pairs);
@@ -414,7 +444,7 @@ void hix2_moe_prefill_a8_v8(Hix2MoePrefillA8Args args) {
     const int b_pad = (b_count + 3) & ~3;
     const int k = static_cast<int>(desc->k_pad);
     const int nchunks = k / kPrefillA8BK;
-    const int8_t* x_i8 = reinterpret_cast<const int8_t*>(args.x_i8_va);
+    G_CPTR(int8_t) x_i8 = reinterpret_cast<G_CPTR(int8_t)>(args.x_i8_va);
 
 #if defined(HIX2_RDNA3)
     const int wave = tid >> 5;
@@ -429,7 +459,7 @@ void hix2_moe_prefill_a8_v8(Hix2MoePrefillA8Args args) {
         row_j[j] = wave_n0 + j * 32 + lane;
         valid_j[j] = (row_j[j] < b_count);
     }
-    const uint32_t* bp = w_base_va;
+    G_CPTR(uint32_t) bp = w_base_va;
 
     hix2_i32x8 acc[2][8];
     #pragma unroll
@@ -448,7 +478,7 @@ void hix2_moe_prefill_a8_v8(Hix2MoePrefillA8Args args) {
             const int xrow = sh_xrow[r];
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
             if (xrow >= 0 && r < nrows) {
-                v = *reinterpret_cast<const uint4*>(x_i8 + static_cast<int64_t>(xrow) * k + k0 + ch * 16);
+                v = *reinterpret_cast<G_CPTR(uint4)>(x_i8 + static_cast<int64_t>(xrow) * k + k0 + ch * 16);
             }
             *reinterpret_cast<uint4*>(lds_a + r * kPrefillA8BK + ch * 16) = v;
         }
@@ -530,9 +560,9 @@ void hix2_moe_prefill_a8_v8(Hix2MoePrefillA8Args args) {
     }
 
     if (!wave_active) return;
-    const float* rsc_i8 = reinterpret_cast<const float*>(desc->row_scale_i8_va);
-    const uint16_t* row_id = reinterpret_cast<const uint16_t*>(desc->row_id_va);
-    uint16_t* out = reinterpret_cast<uint16_t*>(args.out_f16_va);
+    G_CPTR(float) rsc_i8 = reinterpret_cast<G_CPTR(float)>(desc->row_scale_i8_va);
+    G_CPTR(uint16_t) row_id = reinterpret_cast<G_CPTR(uint16_t)>(desc->row_id_va);
+    G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(args.out_f16_va);
     const int64_t out_stride = static_cast<int64_t>(args.out_stride);
 
     float sc[8];
@@ -577,7 +607,7 @@ void hix2_moe_prefill_a8_v8(Hix2MoePrefillA8Args args) {
 #else
     const int n = local_tile * kPrefillA8BN + tid * 4;
     const bool active = n < b_count;
-    const uint32_t* bp = w_base_va + n;
+    G_CPTR(uint32_t) bp = w_base_va + n;
 
     int32_t acc[kPrefillA8BM][4];
     #pragma unroll
@@ -596,7 +626,7 @@ void hix2_moe_prefill_a8_v8(Hix2MoePrefillA8Args args) {
             const int xrow = sh_xrow[r];
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
             if (xrow >= 0 && r < nrows) {
-                v = *reinterpret_cast<const uint4*>(x_i8 + static_cast<int64_t>(xrow) * k + k0 + ch * 16);
+                v = *reinterpret_cast<G_CPTR(uint4)>(x_i8 + static_cast<int64_t>(xrow) * k + k0 + ch * 16);
             }
             *reinterpret_cast<uint4*>(lds_a + r * kPrefillA8BK + ch * 16) = v;
         }
@@ -610,9 +640,9 @@ void hix2_moe_prefill_a8_v8(Hix2MoePrefillA8Args args) {
                 uint32_t q[4][4];
                 if (mode == 0) {
                     if ((step & 1) == 0) {
-                        const uint4 w0 = *reinterpret_cast<const uint4*>(bp);
-                        w1_save = *reinterpret_cast<const uint4*>(bp + b_pad);
-                        w2_save = *reinterpret_cast<const uint4*>(bp + 2 * b_pad);
+                        const uint4 w0 = *reinterpret_cast<G_CPTR(uint4)>(bp);
+                        w1_save = *reinterpret_cast<G_CPTR(uint4)>(bp + b_pad);
+                        w2_save = *reinterpret_cast<G_CPTR(uint4)>(bp + 2 * b_pad);
                         bp += 3 * b_pad;
                         const uint32_t w0a[4] = {w0.x, w0.y, w0.z, w0.w};
                         const uint32_t w2a[4] = {w2_save.x, w2_save.y, w2_save.z, w2_save.w};
@@ -635,8 +665,8 @@ void hix2_moe_prefill_a8_v8(Hix2MoePrefillA8Args args) {
                         }
                     }
                 } else if (mode == 1) {
-                    const uint4 w0 = *reinterpret_cast<const uint4*>(bp);
-                    const uint4 w1 = *reinterpret_cast<const uint4*>(bp + b_pad);
+                    const uint4 w0 = *reinterpret_cast<G_CPTR(uint4)>(bp);
+                    const uint4 w1 = *reinterpret_cast<G_CPTR(uint4)>(bp + b_pad);
                     bp += 2 * b_pad;
                     const uint32_t w0a[4] = {w0.x, w0.y, w0.z, w0.w};
                     const uint32_t w1a[4] = {w1.x, w1.y, w1.z, w1.w};
@@ -648,7 +678,7 @@ void hix2_moe_prefill_a8_v8(Hix2MoePrefillA8Args args) {
                         q[j][3] = static_cast<uint32_t>(lds_lut.i4_pair[(w1a[j] >> 16) & 0xFFu]) | (static_cast<uint32_t>(lds_lut.i4_pair[w1a[j] >> 24]) << 16);
                     }
                 } else {
-                    const uint4 w0 = *reinterpret_cast<const uint4*>(bp);
+                    const uint4 w0 = *reinterpret_cast<G_CPTR(uint4)>(bp);
                     bp += b_pad;
                     const uint32_t wa[4] = {w0.x, w0.y, w0.z, w0.w};
                     #pragma unroll
@@ -686,9 +716,9 @@ void hix2_moe_prefill_a8_v8(Hix2MoePrefillA8Args args) {
     }
 
     if (!active) return;
-    const float* rsc_i8 = reinterpret_cast<const float*>(desc->row_scale_i8_va);
-    const uint16_t* row_id = reinterpret_cast<const uint16_t*>(desc->row_id_va);
-    uint16_t* out = reinterpret_cast<uint16_t*>(args.out_f16_va);
+    G_CPTR(float) rsc_i8 = reinterpret_cast<G_CPTR(float)>(desc->row_scale_i8_va);
+    G_CPTR(uint16_t) row_id = reinterpret_cast<G_CPTR(uint16_t)>(desc->row_id_va);
+    G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(args.out_f16_va);
     const int64_t out_stride = static_cast<int64_t>(args.out_stride);
 
     float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -719,7 +749,7 @@ void hix2_moe_prefill_a8_v8(Hix2MoePrefillA8Args args) {
                                              (static_cast<uint32_t>(f2h_bits(static_cast<float>(acc[m][1]) * (sc[1] * xm))) << 16);
                         const uint32_t p23 = static_cast<uint32_t>(f2h_bits(static_cast<float>(acc[m][2]) * (sc[2] * xm))) |
                                              (static_cast<uint32_t>(f2h_bits(static_cast<float>(acc[m][3]) * (sc[3] * xm))) << 16);
-                        *reinterpret_cast<uint2*>(out + row_off + dst_col[0]) = make_uint2(p01, p23);
+                        *reinterpret_cast<G_PTR(uint2)>(out + row_off + dst_col[0]) = make_uint2(p01, p23);
                     } else {
                         #pragma unroll
                         for (int j = 0; j < 4; ++j) {
