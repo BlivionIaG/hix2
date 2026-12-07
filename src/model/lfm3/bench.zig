@@ -33,6 +33,7 @@ pub fn runBench(
     defer pack.deinit();
     const w = try runner.loadWeights(allocator, device, &arena, &pack);
     var rn = try runner.Runner.init(allocator, device, q, sig, k, w, &arena, tokens, 1);
+    defer rn.deinit();
     const st = try runner.SeqState.init(allocator, device, &arena, tokens + 64);
     const h = try arena.alloc(@as(usize, tokens) * C.hidden * 2, 256);
     const ids = try allocator.alloc(u32, tokens);

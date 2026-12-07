@@ -7,7 +7,6 @@ const pack_inkling2 = @import("pack.zig");
 const ArenaMod = @import("../../mem/arena.zig");
 const PagerMod = @import("kv_conv_pager.zig");
 const cfg = @import("config.zig").Inkling2Config;
-const layer0 = @import("layer0.zig");
 const decode = @import("decode.zig");
 const prefill = @import("prefill.zig");
 
@@ -145,13 +144,7 @@ pub fn verifyGreedy(
 }
 
 fn nextRandU01(state: *u64) f64 {
-    var x = state.*;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    state.* = x;
-    const r53: u64 = (x *% 0x2545F4914F6CDD1D) >> 11;
-    return @as(f64, @floatFromInt(r53)) / @as(f64, @floatFromInt(@as(u64, 1) << 53));
+    return util.sampling.nextPrngU01(state, 0);
 }
 
 fn softmaxTempF64(logits: []const f32, temp: f64, probs: []f64) void {
@@ -277,6 +270,36 @@ pub fn verifyStochastic(
     return .{ .n_accepted = k, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
 }
 
+pub const VerifyScratch = struct {
+    p: []f64 = &.{},
+    q: []f64 = &.{},
+    t_row: []f32 = &.{},
+    d_row: []f32 = &.{},
+    tmp_idx: []usize = &.{},
+
+    pub fn ensure(self: *VerifyScratch, allocator: std.mem.Allocator, vocab_size: usize) !void {
+        if (self.p.len >= vocab_size) return;
+        self.deinit(allocator);
+        self.p = try allocator.alloc(f64, vocab_size);
+        errdefer self.deinit(allocator);
+        self.q = try allocator.alloc(f64, vocab_size);
+        self.t_row = try allocator.alloc(f32, vocab_size);
+        self.d_row = try allocator.alloc(f32, vocab_size);
+        self.tmp_idx = try allocator.alloc(usize, vocab_size);
+    }
+
+    pub fn deinit(self: *VerifyScratch, allocator: std.mem.Allocator) void {
+        if (self.p.len > 0) allocator.free(self.p);
+        if (self.q.len > 0) allocator.free(self.q);
+        if (self.t_row.len > 0) allocator.free(self.t_row);
+        if (self.d_row.len > 0) allocator.free(self.d_row);
+        if (self.tmp_idx.len > 0) allocator.free(self.tmp_idx);
+        self.* = .{};
+    }
+};
+
+pub const StochasticVerifyResult = struct { n_accepted: usize, bonus_or_fix_tok: u32 };
+
 /// Lossless stochastic speculative verification with hot-vocab draft expansion,
 /// target softcap alignment, and exact top-k/top-p target filtering.
 pub fn verifyStochasticFiltered(
@@ -291,29 +314,56 @@ pub fn verifyStochasticFiltered(
     top_k: u32,
     top_p: f64,
     rng_state: *u64,
-) !struct { n_accepted: usize, bonus_or_fix_tok: u32 } {
+) !StochasticVerifyResult {
+    var vs: VerifyScratch = .{};
+    defer vs.deinit(allocator);
+    return verifyStochasticFilteredWithScratch(
+        allocator,
+        &vs,
+        draft_tokens,
+        draft_logits_f16,
+        hot_ids,
+        target_logits_f32,
+        vocab_size,
+        softcap,
+        temp,
+        top_k,
+        top_p,
+        rng_state,
+    );
+}
+
+pub fn verifyStochasticFilteredWithScratch(
+    allocator: std.mem.Allocator,
+    vs: *VerifyScratch,
+    draft_tokens: []const u32,
+    draft_logits_f16: []const u16,
+    hot_ids: ?[]const u32,
+    target_logits_f32: []const f32,
+    vocab_size: usize,
+    softcap: f32,
+    temp: f64,
+    top_k: u32,
+    top_p: f64,
+    rng_state: *u64,
+) !StochasticVerifyResult {
     const k = draft_tokens.len;
     const d_vocab = if (hot_ids) |h| h.len else vocab_size;
     std.debug.assert(draft_logits_f16.len == k * d_vocab);
     std.debug.assert(target_logits_f32.len == (k + 1) * vocab_size);
 
-    const p = try allocator.alloc(f64, vocab_size);
-    defer allocator.free(p);
-    const q = try allocator.alloc(f64, vocab_size);
-    defer allocator.free(q);
-    const t_row = try allocator.alloc(f32, vocab_size);
-    defer allocator.free(t_row);
-    const d_row = try allocator.alloc(f32, vocab_size);
-    defer allocator.free(d_row);
-    const tmp_idx = try allocator.alloc(usize, vocab_size);
-    defer allocator.free(tmp_idx);
+    try vs.ensure(allocator, vocab_size);
+    const p = vs.p[0..vocab_size];
+    const q = vs.q[0..vocab_size];
+    const t_row = vs.t_row[0..vocab_size];
+    const d_row = vs.d_row[0..vocab_size];
+    const tmp_idx = vs.tmp_idx[0..vocab_size];
 
     const fillTargetRow = struct {
         fn go(raw_row: []const f32, out_sc: []f32, sc: f32) void {
             if (sc > 0.0) {
-                const sc_d: f64 = @floatCast(sc);
                 for (raw_row, 0..) |rv, vi| {
-                    out_sc[vi] = @floatCast(sc_d * std.math.tanh(@as(f64, rv) / sc_d));
+                    out_sc[vi] = util.sampling.applySoftcap(rv, sc);
                 }
             } else {
                 @memcpy(out_sc, raw_row);
@@ -348,9 +398,7 @@ pub fn verifyStochasticFiltered(
 
         var res_sum: f64 = 0.0;
         for (0..vocab_size) |v| {
-            const d = @max(0.0, p[v] - q[v]);
-            tmp_idx[0] = v;
-            res_sum += d;
+            res_sum += @max(0.0, p[v] - q[v]);
         }
         if (res_sum > 0.0) {
             for (0..vocab_size) |v| p[v] = @max(0.0, p[v] - q[v]) / res_sum;
@@ -543,6 +591,7 @@ pub const DsparkModel = struct {
     step_logits_s: ArenaMod.VramSlice,
     prev_tok_s: ArenaMod.VramSlice,
     out_tok_s: ArenaMod.VramSlice,
+    verify_scratch: VerifyScratch = .{},
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -1239,6 +1288,7 @@ pub const DsparkModel = struct {
         if (self.dflare_backbone_w.len > 0) a.free(self.dflare_backbone_w);
         if (self.fuse_weight.len > 0) a.free(self.fuse_weight);
         if (self.hot_ids_host) |hih| a.free(hih);
+        self.verify_scratch.deinit(a);
         self.arena.deinit(self.device);
     }
 
@@ -1303,7 +1353,7 @@ pub const DsparkModel = struct {
         try self.precomputeContextKvAtVa(q, sig, k, self.ctx_taps_s.va, positions, req);
     }
 
-    fn precomputeContextKvAtVa(
+    pub fn precomputeContextKvAtVa(
         self: *DsparkModel,
         q: hal.QueueHandle,
         sig: ?*hal.Signal,
@@ -1334,8 +1384,8 @@ pub const DsparkModel = struct {
         };
         try self.device.submitKernel(q, k.mix_rms, .{ n_u32, 1, 1 }, .{ 288, 1, 1 }, 0, std.mem.asBytes(&mix_args), null);
 
-        const slots = try self.allocator.alloc(i32, n);
-        defer self.allocator.free(slots);
+        var slots_buf: [64]i32 = undefined;
+        const slots = slots_buf[0..n];
 
         for (0..LAYERS) |li| {
             self.computeContextSlots(li, req, positions, slots);

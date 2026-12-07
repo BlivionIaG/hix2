@@ -96,6 +96,7 @@ pub fn runAudioGolden(
     var pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer pack.deinit();
     var a = try audio.Audio.init(allocator, io, device, q, sig, hsaco_dir, &arena, &pack);
+    defer a.deinit();
     try out.print("[lfm3-audio] {d} samples -> {d} frames -> {d} tokens, arena {d:.2} GiB\n", .{ pcm.len, audio.frameCount(pcm.len), audio.tokenCount(pcm.len), @as(f64, @floatFromInt(arena.usedBytes())) / (1024.0 * 1024.0 * 1024.0) });
     var ctx = Ctx{ .allocator = allocator, .device = device, .base = arena.buf, .dir = dir, .io = io, .out = out };
     const out_va = try a.encode(allocator, pcm, .{ .ctx = &ctx, .on_stage = onStage, .on_mel = onMel });

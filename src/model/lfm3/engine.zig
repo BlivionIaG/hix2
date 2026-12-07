@@ -4,6 +4,7 @@
 //! idle slot is a cache entry. A new prompt reuses the longest snapshot position inside its common prefix with any
 //! slot (KV copied device-to-device into a free slot, or the source slot adopted when it is the only idle one).
 const std = @import("std");
+const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
@@ -64,7 +65,7 @@ const img_emb_bytes: usize = @as(usize, max_image_tokens) * vision_mod.out_dim *
 pub fn estimateVramBytes(cfg: EngineConfig) usize {
     const vis: usize = (if (cfg.vision) vision_mod.Vision.weights_bytes + vision_mod.Vision.bytes(cfg.max_image_patches) else 0) + (if (cfg.audio) audio_mod.Audio.weights_bytes + audio_mod.Audio.bytes() else 0) + (if (cfg.vision or cfg.audio) cfg.max_active_seqs * (img_emb_bytes + 256) else 0) + (if (cfg.speech) speech_mod.Speech.weights_bytes + speech_mod.Speech.bytes() + 8192 + cfg.max_active_seqs * 4352 else 0);
     return vis + weights_budget + runner.Runner.bytes(cfg.max_chunk, @intCast(cfg.max_active_seqs)) + @as(usize, cfg.max_chunk) * C.hidden * 2 +
-        cfg.max_active_seqs * (runner.SeqState.bytes(cfg.max_seq_len) + snapCap(cfg) * runner.SeqState.conv_bytes + 256) + 4 * 1024 * 1024;
+        cfg.max_active_seqs * (runner.SeqState.bytes(cfg.max_seq_len) + snapCap(cfg) * runner.SeqState.conv_bytes + 1280) + 4 * 1024 * 1024;
 }
 
 /// A run of image placeholder tokens in the prompt and the image behind it.
@@ -121,6 +122,7 @@ const Slot = struct {
     /// Conv-ring snapshots (ascending token positions); snap `i` lives at `snap.va + i * conv_bytes`.
     snap: arena_mod.VramSlice = undefined,
     snap_pos: std.ArrayList(u32) = .empty,
+    kv_copy_descs: arena_mod.VramSlice = undefined,
     last_used: u64 = 0,
 };
 
@@ -137,6 +139,7 @@ pub const Lfm3Engine = struct {
     vcn_ctx: ?vcn.VcnContext = null,
     vcn_pool: ?inkling_vision.VcnVisionPool = null,
     h: arena_mod.VramSlice,
+    ids_scratch: []u32,
     slots: []Slot,
     waiting: std.ArrayList(Waiting) = .empty,
     deltas: std.ArrayList(backend_mod.TokenDelta) = .empty,
@@ -210,6 +213,8 @@ pub const Lfm3Engine = struct {
             }
         }
         eng.h = try eng.arena.alloc(@as(usize, cfg.max_chunk) * C.hidden * 2, 256);
+        eng.ids_scratch = try allocator.alloc(u32, cfg.max_chunk);
+        errdefer allocator.free(eng.ids_scratch);
         eng.slots = try allocator.alloc(Slot, cfg.max_active_seqs);
         errdefer allocator.free(eng.slots);
         for (eng.slots) |*sl| {
@@ -217,12 +222,15 @@ pub const Lfm3Engine = struct {
             if (eng.speech != null) sl.fb = try eng.arena.alloc(C.hidden * 2, 256);
             if (eng.vision != null or eng.audio != null) sl.img_emb = try eng.arena.alloc(img_emb_bytes, 256);
             sl.snap = try eng.arena.alloc(snapCap(cfg) * runner.SeqState.conv_bytes, 256);
+            sl.kv_copy_descs = try eng.arena.alloc(32 * @sizeOf(abi.Hix2BlitDesc), 64);
             try sl.snap_pos.ensureTotalCapacity(allocator, snapCap(cfg));
         }
         return eng;
     }
 
     pub fn deinit(self: *Lfm3Engine) void {
+        self.rn.deinit();
+        if (self.audio) |*a| a.deinit();
         for (self.waiting.items) |wr| {
             self.allocator.free(wr.prompt_tokens);
             self.freeWaitingMedia(wr);
@@ -239,6 +247,7 @@ pub const Lfm3Engine = struct {
             sl.sp.frames.deinit(self.allocator);
         }
         self.allocator.free(self.slots);
+        self.allocator.free(self.ids_scratch);
         self.arena.deinit(self.device);
         self.allocator.destroy(self);
     }
@@ -344,15 +353,15 @@ pub const Lfm3Engine = struct {
         if (runner.prof_enabled) std.debug.print("[lfm3-prof] vision encode {d:.2} ms ({d} tok, vcn={})\n", .{ @as(f64, @floatFromInt(runner.nowNs() - t0)) / 1e6, run.len, img.jpeg_bytes != null });
     }
 
-    /// Overwrite the rows of `self.h` (positions `start_pos..start_pos+m`) that are image placeholders with embeddings.
-    fn spliceImages(self: *Lfm3Engine, sl: *Slot, start_pos: u32, m: u32) !void {
+    /// Overwrite the rows of `h_base_va` (positions `start_pos..start_pos+m`) that are image placeholders with embeddings.
+    fn spliceImages(self: *Lfm3Engine, sl: *Slot, start_pos: u32, m: u32, h_base_va: u64) !void {
         const row_bytes: u64 = vision_mod.out_dim * 2;
         for (sl.runs) |*run| {
             const lo = @max(run.start, start_pos);
             const hi = @min(run.start + run.len, start_pos + m);
             if (lo >= hi) continue;
             if (!run.encoded) try self.encodeRun(sl, run);
-            try self.copyBytes(self.h.va + @as(u64, lo - start_pos) * row_bytes, sl.img_emb.va + (@as(u64, run.emb_off) + (lo - run.start)) * row_bytes, @as(usize, hi - lo) * row_bytes);
+            try self.copyBytes(h_base_va + @as(u64, lo - start_pos) * row_bytes, sl.img_emb.va + (@as(u64, run.emb_off) + (lo - run.start)) * row_bytes, @as(usize, hi - lo) * row_bytes);
         }
     }
 
@@ -504,14 +513,34 @@ pub const Lfm3Engine = struct {
         try self.device.submitCopyAsync(self.rn.q, dst, src, n, null);
     }
 
-    /// Copy K/V of the first `tokens` positions from `src` into `dst` (every attention layer).
-    fn copyKvPrefix(self: *Lfm3Engine, dst: *const runner.SeqState, src: *const runner.SeqState, tokens: u32) !void {
+    /// Copy K/V of the first `tokens` positions from `src` into `dst` (every attention layer) + optional conv snap/restore
+    /// in a single batched blit without syncing.
+    fn copyKvPrefix(self: *Lfm3Engine, dst_sl: *const Slot, src_sl: *const Slot, tokens: u32, snap_k: usize, snap_idx: usize) !void {
+        const dst = &dst_sl.state;
+        const src = &src_sl.state;
         const n = runner.SeqState.kvPrefixBytes(tokens);
+        var descs: [32]abi.Hix2BlitDesc = undefined;
+        var nd: usize = 0;
         for (0..C.layers) |li| {
             if (src.k_cache[li] == 0) continue;
-            try self.copyBytes(dst.k_cache[li], src.k_cache[li], n);
-            try self.copyBytes(dst.v_cache[li], src.v_cache[li], n);
+            descs[nd] = .{ .dst_va = dst.k_cache[li], .src_va = src.k_cache[li], .nbytes = n, .flags = 0 };
+            nd += 1;
+            descs[nd] = .{ .dst_va = dst.v_cache[li], .src_va = src.v_cache[li], .nbytes = n, .flags = 0 };
+            nd += 1;
         }
+        if (snap_k > 0) {
+            descs[nd] = .{ .dst_va = dst_sl.snap.va, .src_va = src_sl.snap.va, .nbytes = snap_k * runner.SeqState.conv_bytes, .flags = 0 };
+            nd += 1;
+        }
+        descs[nd] = .{
+            .dst_va = dst.conv_all.va,
+            .src_va = src_sl.snap.va + snap_idx * runner.SeqState.conv_bytes,
+            .nbytes = runner.SeqState.conv_bytes,
+            .flags = 0,
+        };
+        nd += 1;
+        try self.device.copyH2D(self.arena.buf, dst_sl.kv_copy_descs.offset, std.mem.sliceAsBytes(descs[0..nd]));
+        try self.device.submitCopyBatchAsync(self.rn.q, dst_sl.kv_copy_descs.va, 0, @intCast(nd), null);
     }
 
     /// Record the slot's current conv rings as the snapshot for token position `pos`.
@@ -538,15 +567,14 @@ pub const Lfm3Engine = struct {
             sl.runs = wr.runs;
             if (hit.src) |src| {
                 if (src != sl) {
-                    try self.copyKvPrefix(&sl.state, &src.state, hit.pos);
                     const k = hit.snap_idx + 1;
-                    try self.copyBytes(sl.snap.va, src.snap.va, k * runner.SeqState.conv_bytes);
+                    try self.copyKvPrefix(sl, src, hit.pos, k, hit.snap_idx);
                     sl.snap_pos.clearRetainingCapacity();
                     sl.snap_pos.appendSliceAssumeCapacity(src.snap_pos.items[0..k]);
                 } else {
                     sl.snap_pos.shrinkRetainingCapacity(hit.snap_idx + 1);
+                    try self.copyBytes(sl.state.conv_all.va, sl.snap.va + hit.snap_idx * runner.SeqState.conv_bytes, runner.SeqState.conv_bytes);
                 }
-                try self.copyBytes(sl.state.conv_all.va, sl.snap.va + hit.snap_idx * runner.SeqState.conv_bytes, runner.SeqState.conv_bytes);
                 self.total_prefix_hits += 1;
                 self.total_prefix_hit_tokens += hit.pos;
             } else {
@@ -588,7 +616,7 @@ pub const Lfm3Engine = struct {
     fn prefillChunk(self: *Lfm3Engine, sl: *Slot, toks: []const u32, start_pos: u32, want_tok: bool) !u32 {
         const m: u32 = @intCast(toks.len);
         try self.rn.embed(&self.arena, toks, self.h.va);
-        if (sl.runs.len > 0) try self.spliceImages(sl, start_pos, m);
+        if (sl.runs.len > 0) try self.spliceImages(sl, start_pos, m, self.h.va);
         const ref = [_]runner.SeqRef{.{ .st = &sl.state, .start_pos = start_pos, .rows = m }};
         if (!want_tok) {
             try self.rn.forwardBatch(&ref, self.h.va, null);
@@ -601,34 +629,116 @@ pub const Lfm3Engine = struct {
         return out[0];
     }
 
-    /// One decode token for every slot in `batch`, as a single batched forward.
-    fn decodeBatch(self: *Lfm3Engine, batch: []const *Slot) !void {
+    fn computePrefillChunkLen(sl: *const Slot, max_tokens_cap: usize) usize {
+        var chunk_len = @min(max_tokens_cap, sl.prompt_len - sl.processed_pos);
+        // End a chunk at the end of an image so a snapshot exists right after it: a later prompt that shares the
+        // image can then skip both its prefill and its vision encode.
+        for (sl.runs) |run| {
+            const end: usize = run.start + run.len;
+            if (end > sl.processed_pos and end < sl.processed_pos + chunk_len) chunk_len = end - sl.processed_pos;
+        }
+        return chunk_len;
+    }
+
+    fn finishPrefillChunk(self: *Lfm3Engine, sl: *Slot, chunk_len: usize, is_last: bool, tok: u32, last_row_va: u64) !void {
+        sl.processed_pos += chunk_len;
+        self.total_prefill_tokens_computed += chunk_len;
+        try self.snapshot(sl, sl.processed_pos);
+        if (!is_last) return;
+        if (sl.sampling.max_tokens == 0) {
+            try self.deltas.append(self.allocator, .{ .req_id = sl.req_id, .token_id = 0, .finished = true, .finish_reason = "length", .prompt_tokens = sl.prompt_len, .completion_tokens = 0 });
+            sl.in_use = false;
+            self.releaseImages(sl);
+            self.total_requests_completed += 1;
+        } else if (sl.sampling.speech != 0) {
+            try self.advance(sl, tok, last_row_va);
+        } else {
+            try self.record(sl, tok);
+        }
+    }
+
+    /// One decode token for every slot in `batch`, optionally fused with one prefill slot chunk `pf_opt`.
+    fn runDecodeAndOptionalPrefill(self: *Lfm3Engine, batch: []const *Slot, pf_opt: ?*Slot, need_sync_after: bool) !void {
         const t0 = runner.nowNs();
-        var ids: [max_batch_slots]u32 = undefined;
-        var refs: [max_batch_slots]runner.SeqRef = undefined;
-        var sps: [max_batch_slots]api.SamplingParams = undefined;
-        var us: [max_batch_slots]f32 = undefined;
-        var out: [max_batch_slots]u32 = @splat(0);
+        const n = batch.len;
+        var refs: [max_batch_slots + 1]runner.SeqRef = undefined;
+        var sps: [max_batch_slots + 1]api.SamplingParams = undefined;
+        var us: [max_batch_slots + 1]f32 = undefined;
+        var out: [max_batch_slots + 1]u32 = @splat(0);
         var all_speaking = true;
+
         for (batch, 0..) |sl, i| {
-            ids[i] = sl.history.items[sl.history.items.len - 1];
+            self.ids_scratch[i] = sl.history.items[sl.history.items.len - 1];
             refs[i] = .{ .st = &sl.state, .start_pos = @intCast(sl.processed_pos), .rows = 1 };
             sps[i] = sl.sampling;
             us[i] = uniform(sl);
             if (!slotIsSpeaking(sl)) all_speaking = false;
         }
-        const n = batch.len;
-        try self.rn.embed(&self.arena, ids[0..n], self.h.va);
+
+        var pf_chunk: usize = 0;
+        var pf_is_last = false;
+        var pf_want_tok = false;
+        var pf_tok: u32 = 0;
+        var total_rows: usize = n;
+        var n_refs: usize = n;
+
+        if (pf_opt) |pf| {
+            const avail: usize = self.cfg.max_chunk - n;
+            pf_chunk = computePrefillChunkLen(pf, avail);
+            pf_is_last = pf.processed_pos + pf_chunk == pf.prompt_len;
+            pf_want_tok = pf_is_last and pf.sampling.max_tokens > 0;
+            const pf_toks = pf.history.items[pf.processed_pos..][0..pf_chunk];
+            @memcpy(self.ids_scratch[n .. n + pf_chunk], pf_toks);
+            refs[n] = .{ .st = &pf.state, .start_pos = @intCast(pf.processed_pos), .rows = @intCast(pf_chunk) };
+            sps[n] = pf.sampling;
+            us[n] = uniform(pf);
+            total_rows += pf_chunk;
+            n_refs += 1;
+        }
+
+        try self.rn.embed(&self.arena, self.ids_scratch[0..total_rows], self.h.va);
         for (batch, 0..) |sl, i| {
             if (!sl.fb_pending) continue;
             try self.copyBytes(self.h.va + @as(u64, i) * C.hidden * 2, sl.fb.va, C.hidden * 2);
             sl.fb_pending = false;
         }
-        try self.rn.forwardBatchAsync(refs[0..n], self.h.va, null);
+        if (pf_opt) |pf| {
+            if (pf.runs.len > 0) {
+                try self.spliceImages(pf, @intCast(pf.processed_pos), @intCast(pf_chunk), self.h.va + @as(u64, n) * C.hidden * 2);
+            }
+        }
+
+        try self.rn.forwardBatchAsync(refs[0..n_refs], self.h.va, null);
+
+        var synced = false;
+        const pf_sample_cpu = if (pf_opt) |pf| pf_want_tok and !slotIsSpeaking(pf) else false;
+        const fuse_pf_sample = !all_speaking and pf_sample_cpu and pf_chunk == 1 and (n + 1 <= self.rn.max_batch);
         if (!all_speaking) {
-            try self.rn.sampleRows(self.h.va, sps[0..n], us[0..n], out[0..n]);
+            if (fuse_pf_sample) {
+                try self.rn.sampleRows(self.h.va, sps[0 .. n + 1], us[0 .. n + 1], out[0 .. n + 1]);
+                pf_tok = out[n];
+                synced = true;
+            } else {
+                try self.rn.sampleRows(self.h.va, sps[0..n], us[0..n], out[0..n]);
+                synced = true;
+            }
+        }
+        if (pf_sample_cpu and !fuse_pf_sample) {
+            var pf_out: [1]u32 = undefined;
+            const pf_last_va = self.h.va + @as(u64, n + pf_chunk - 1) * C.hidden * 2;
+            try self.rn.sampleRows(pf_last_va, &.{pf_opt.?.sampling}, &.{uniform(pf_opt.?)}, &pf_out);
+            pf_tok = pf_out[0];
+            synced = true;
+        }
+        if (need_sync_after and !synced) {
+            try self.rn.sync();
         }
         self.rn.recordDecodeProf(t0);
+
+        if (pf_opt) |pf| {
+            const pf_last_va = self.h.va + @as(u64, n + pf_chunk - 1) * C.hidden * 2;
+            try self.finishPrefillChunk(pf, pf_chunk, pf_is_last, pf_tok, pf_last_va);
+        }
         for (batch, 0..) |sl, i| {
             sl.processed_pos += 1;
             self.total_decode_steps += 1;
@@ -643,42 +753,38 @@ pub const Lfm3Engine = struct {
         // Slots already decoding at the start of the step join one batched decode; the rest prefill a chunk.
         var batch: [max_batch_slots]*Slot = undefined;
         var nb: usize = 0;
+        var pf_slots: [max_batch_slots]*Slot = undefined;
+        var npf: usize = 0;
         for (self.slots) |*sl| {
-            if (sl.in_use and sl.processed_pos >= sl.prompt_len and nb < max_batch_slots) {
-                batch[nb] = sl;
-                nb += 1;
+            if (!sl.in_use) continue;
+            if (sl.processed_pos >= sl.prompt_len) {
+                if (nb < max_batch_slots) {
+                    batch[nb] = sl;
+                    nb += 1;
+                }
+            } else if (npf < pf_slots.len) {
+                pf_slots[npf] = sl;
+                npf += 1;
             }
         }
-        var did_work = nb > 0;
-        for (self.slots) |*sl| {
-            if (!sl.in_use or sl.processed_pos >= sl.prompt_len) continue;
-            did_work = true;
-            var chunk_len = @min(@as(usize, self.cfg.max_chunk), sl.prompt_len - sl.processed_pos);
-            // End a chunk at the end of an image so a snapshot exists right after it: a later prompt that shares the
-            // image can then skip both its prefill and its vision encode.
-            for (sl.runs) |run| {
-                const end: usize = run.start + run.len;
-                if (end > sl.processed_pos and end < sl.processed_pos + chunk_len) chunk_len = end - sl.processed_pos;
-            }
+        if (nb == 0 and npf == 0) return false;
+
+        var pf_idx: usize = 0;
+        if (nb > 0 and npf > 0 and self.cfg.max_chunk > nb) {
+            // Fuse the decode batch with the first prefill slot's chunk in one backbone pass.
+            try self.runDecodeAndOptionalPrefill(batch[0..nb], pf_slots[0], npf > 1);
+            pf_idx = 1;
+            nb = 0;
+        }
+        while (pf_idx < npf) : (pf_idx += 1) {
+            const sl = pf_slots[pf_idx];
+            const chunk_len = computePrefillChunkLen(sl, self.cfg.max_chunk);
             const is_last = sl.processed_pos + chunk_len == sl.prompt_len;
             const tok = try self.prefillChunk(sl, sl.history.items[sl.processed_pos..][0..chunk_len], @intCast(sl.processed_pos), is_last and sl.sampling.max_tokens > 0);
-            sl.processed_pos += chunk_len;
-            self.total_prefill_tokens_computed += chunk_len;
-            try self.snapshot(sl, sl.processed_pos);
-            if (!is_last) continue;
-            if (sl.sampling.max_tokens == 0) {
-                try self.deltas.append(self.allocator, .{ .req_id = sl.req_id, .token_id = 0, .finished = true, .finish_reason = "length", .prompt_tokens = sl.prompt_len, .completion_tokens = 0 });
-                sl.in_use = false;
-                self.releaseImages(sl);
-                self.total_requests_completed += 1;
-            } else if (sl.sampling.speech != 0) {
-                try self.advance(sl, tok, self.h.va + @as(u64, chunk_len - 1) * C.hidden * 2);
-            } else {
-                try self.record(sl, tok);
-            }
+            try self.finishPrefillChunk(sl, chunk_len, is_last, tok, self.h.va + @as(u64, chunk_len - 1) * C.hidden * 2);
         }
-        if (nb > 0) try self.decodeBatch(batch[0..nb]);
-        return did_work;
+        if (nb > 0) try self.runDecodeAndOptionalPrefill(batch[0..nb], null, false);
+        return true;
     }
 
     fn record(self: *Lfm3Engine, sl: *Slot, tok: u32) !void {

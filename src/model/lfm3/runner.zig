@@ -8,12 +8,14 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const cfgm = @import("config.zig");
 
 const C = cfgm.Lfm3Config;
+const lfm3_pipe: hal.DispatchOpts = .{ .flush_doorbell = false };
 
 pub const Kernels = struct {
     embed_gather: hal.KernelDesc,
@@ -82,11 +84,24 @@ pub fn attnPartialBytes(m: u32, n_q: u32, head_dim: u32) usize {
 /// else (decode, speculative batches, other head dims) runs split-K + combine on `a.partial_va`
 /// (>= `attnPartialBytes`). `a.n_splits` is chosen here from the context length.
 pub fn launchAttn(device: hal.DeviceHAL, q: hal.QueueHandle, k: Kernels, args: abi.Hix2Lfm3AttnArgs, sig: ?*hal.Signal) !void {
+    const opts: hal.DispatchOpts = .{ .flush_doorbell = (sig != null) };
+    return launchAttnImpl(device, q, k, args, sig, opts, null);
+}
+
+fn launchAttnImpl(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: Kernels,
+    args: abi.Hix2Lfm3AttnArgs,
+    sig: ?*hal.Signal,
+    opts: hal.DispatchOpts,
+    graph_opt: ?*aql_graph.AqlGraph,
+) !void {
     var a = args;
     const group = a.n_q / a.n_kv;
     if (a.m_tokens >= prefill_min_m and a.head_dim == 128 and group != 0 and 32 % group == 0) {
         const bq = 32 / group;
-        try device.submitKernel(q, k.attn_tiled, .{ (a.m_tokens + bq - 1) / bq, a.n_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), sig);
+        try device.submitKernelEx(q, k.attn_tiled, .{ (a.m_tokens + bq - 1) / bq, a.n_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a), sig, opts);
         return;
     }
     const ctx = a.start_pos + a.m_tokens;
@@ -94,11 +109,13 @@ pub fn launchAttn(device: hal.DeviceHAL, q: hal.QueueHandle, k: Kernels, args: a
     a.n_splits = std.math.clamp((span + attn_split_keys - 1) / attn_split_keys, 1, max_attn_splits);
     if (a.n_splits == 1) {
         a.partial_va = 0;
-        try device.submitKernel(q, k.attn_split, .{ 1, a.n_kv, a.m_tokens }, .{ 32 * group, 1, 1 }, 0, std.mem.asBytes(&a), sig);
+        try device.submitKernelEx(q, k.attn_split, .{ 1, a.n_kv, a.m_tokens }, .{ 32 * group, 1, 1 }, 0, std.mem.asBytes(&a), sig, opts);
+        if (graph_opt) |g| try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3AttnArgs, "start_pos"), .pos_u32);
         return;
     }
-    try device.submitKernel(q, k.attn_split, .{ a.n_splits, a.n_kv, a.m_tokens }, .{ 32 * group, 1, 1 }, 0, std.mem.asBytes(&a), null);
-    try device.submitKernel(q, k.attn_combine, .{ a.m_tokens, a.n_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&a), sig);
+    try device.submitKernelEx(q, k.attn_split, .{ a.n_splits, a.n_kv, a.m_tokens }, .{ 32 * group, 1, 1 }, 0, std.mem.asBytes(&a), null, lfm3_pipe);
+    if (graph_opt) |g| try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3AttnArgs, "start_pos"), .pos_u32);
+    try device.submitKernelEx(q, k.attn_combine, .{ a.m_tokens, a.n_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&a), sig, opts);
 }
 
 pub const LayerW = struct {
@@ -283,10 +300,8 @@ pub const SeqState = struct {
 /// A run of `rows` consecutive hidden-state rows belonging to one sequence, at positions start_pos...
 pub const SeqRef = struct { st: *const SeqState, start_pos: u32, rows: u32 };
 
-pub fn nowNs() u64 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+pub inline fn nowNs() u64 {
+    return @intCast(util.common.nowNs());
 }
 pub var prof_enabled: bool = false;
 var prof_init: bool = false;
@@ -303,7 +318,17 @@ fn profStep(t0: u64, t2: u64) void {
     }
 }
 
+const Lfm3GraphKey = struct {
+    block_table: u64,
+    conv_all_va: u64,
+    h_va: u64,
+    full_splits: u32,
+    sliding_splits: u32,
+};
+const Lfm3GraphCache = aql_graph.AqlGraphCache(Lfm3GraphKey, 8, 512 * 1024);
+
 pub const Runner = struct {
+    allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
     sig: *hal.Signal,
@@ -320,6 +345,10 @@ pub const Runner = struct {
     env_no_batched: bool,
     env_batch_parts: u8,
     env_desc_debug: bool,
+    env_no_graphs: bool,
+    env_prof: bool,
+    graph_cache: Lfm3GraphCache = .{},
+    active_graph: ?*aql_graph.AqlGraph = null,
     batch_n: u32,
     batch_max_ctx: u32,
     // activations
@@ -358,8 +387,8 @@ pub const Runner = struct {
     ) !Runner {
         const H: usize = C.hidden;
         const M: usize = max_m;
-        _ = allocator;
         var r: Runner = undefined;
+        r.allocator = allocator;
         r.device = device;
         r.q = q;
         r.sig = sig;
@@ -374,12 +403,16 @@ pub const Runner = struct {
         r.env_no_batched = std.c.getenv("HIX2_LFM3_NO_BATCHED") != null;
         r.env_batch_parts = if (std.c.getenv("HIX2_LFM3_BATCH_PARTS")) |v| (std.fmt.parseInt(u8, std.mem.span(v), 10) catch 3) else 3;
         r.env_desc_debug = std.c.getenv("HIX2_LFM3_DESC_DEBUG") != null;
+        r.env_no_graphs = std.c.getenv("HIX2_LFM3_NO_GRAPHS") != null;
+        r.graph_cache = .{};
+        r.active_graph = null;
         r.batch_n = 0;
         r.batch_max_ctx = 0;
         if (!prof_init) {
             prof_init = true;
             prof_enabled = std.c.getenv("HIX2_LFM3_PROF") != null;
         }
+        r.env_prof = prof_enabled;
         r.n = (try arena.alloc(M * H * 2, 256)).va;
         r.t1 = (try arena.alloc(M * H * 2, 256)).va;
         r.bcx = (try arena.alloc(M * 3 * H * 2, 256)).va;
@@ -400,9 +433,17 @@ pub const Runner = struct {
         return r;
     }
 
+    pub fn deinit(self: *Runner) void {
+        self.graph_cache.deinit();
+    }
+
     pub fn sync(self: *Runner) !void {
         try self.device.submitBarrier(self.q, &.{}, self.sig);
         try self.device.waitSignal(self.q, self.sig, 30_000_000_000);
+    }
+
+    fn submit(self: *Runner, k: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype) !void {
+        try self.device.submitKernelEx(self.q, k, grid, block, 0, std.mem.asBytes(args), null, lfm3_pipe);
     }
 
     const Proj = struct { w: u64, out: u64, n: u32 };
@@ -417,7 +458,7 @@ pub const Runner = struct {
         }
         var segs: [abi.HIX2_PREFILL_MAX_GEMM_SEG]abi.Hix2DenseGemmSeg = undefined;
         for (ps, 0..) |p, i| segs[i] = .{ .x_va = x, .w_va = p.w, .out_va = p.out, .g_begin = 0, .g_end = 0, .n_rows = p.n, .ldx = k_cols, .ldo = p.n, .out_f32 = 0 };
-        try dense_gemm.submit(self.device, self.q, self.k.gemm, m, k_cols, segs[0..ps.len], false);
+        try dense_gemm.submitEx(self.device, self.q, self.k.gemm, m, k_cols, segs[0..ps.len], false, lfm3_pipe);
     }
 
     fn multi(self: *Runner, m: u32, k_cols: u32, segs: []const abi.Hix2BatchedDenseSeg) !void {
@@ -434,17 +475,17 @@ pub const Runner = struct {
             if (sg.w_scale_va != 0) fp16_only = false;
         }
         if (m == 1 and fp16_only) {
-            try self.device.submitKernel(self.q, self.k.gemv_f16_multi, .{ tiles, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null);
+            try self.submit(self.k.gemv_f16_multi, .{ tiles, 1, 1 }, .{ 128, 1, 1 }, &args);
             return;
         }
         const batch_tiles = (m + abi.HIX2_MAX_BATCH_DECODE - 1) / abi.HIX2_MAX_BATCH_DECODE;
-        try self.device.submitKernel(self.q, self.k.dense_multi, .{ tiles, batch_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null);
+        try self.submit(self.k.dense_multi, .{ tiles, batch_tiles, 1 }, .{ 128, 1, 1 }, &args);
     }
 
     /// out = (resid ? resid : 0) + rmsnorm(x) * w ; resid may equal out.
     fn rms(self: *Runner, x: u64, w: u64, resid: u64, out: u64, m: u32) !void {
         const args = abi.Hix2Lfm3RmsNormArgs{ .x_va = x, .w_va = w, .resid_va = resid, .out_va = out, .hidden = C.hidden, .eps = C.eps };
-        try self.device.submitKernel(self.q, self.k.rmsnorm, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null);
+        try self.submit(self.k.rmsnorm, .{ m, 1, 1 }, .{ 256, 1, 1 }, &args);
     }
 
     /// resid += rmsnorm(x) * w_post; out_next = rmsnorm(resid) * w_next.
@@ -458,7 +499,7 @@ pub const Runner = struct {
             .hidden = C.hidden,
             .eps = C.eps,
         };
-        try self.device.submitKernel(self.q, self.k.post_add_rmsnorm, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null);
+        try self.submit(self.k.post_add_rmsnorm, .{ m, 1, 1 }, .{ 256, 1, 1 }, &args);
     }
 
     fn convLayer(self: *Runner, refs: []const SeqRef, li: usize, h: u64, m: u32, normed_in: bool, next_norm: u64) !void {
@@ -467,7 +508,7 @@ pub const Runner = struct {
         try self.proj(self.n, m, C.hidden, &.{.{ .w = l.in_proj, .out = self.bcx, .n = 3 * C.hidden }});
         if (self.bat_conv) {
             const ca = abi.Hix2Lfm3ShortConvArgs{ .bcx_va = self.bcx, .w_va = l.conv_w, .state_va = 0, .out_va = self.t1, .hidden = C.hidden, .m_tokens = 1, .ksize = C.conv_k, .update_state = 1, .desc_va = self.desc_va, .layer = @intCast(li), .pad = 0 };
-            try self.device.submitKernel(self.q, self.k.short_conv, .{ (C.hidden + 127) / 128, self.batch_n, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ca), null);
+            try self.submit(self.k.short_conv, .{ (C.hidden + 127) / 128, self.batch_n, 1 }, .{ 128, 1, 1 }, &ca);
         }
         var row: u64 = 0;
         for (if (self.bat_conv) refs[0..0] else refs) |r| {
@@ -484,7 +525,7 @@ pub const Runner = struct {
                 .layer = 0,
                 .pad = 0,
             };
-            try self.device.submitKernel(self.q, self.k.short_conv, .{ (C.hidden + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ca), null);
+            try self.submit(self.k.short_conv, .{ (C.hidden + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, &ca);
             row += r.rows;
         }
         try self.proj(self.t1, m, C.hidden, &.{.{ .w = l.out_proj, .out = self.ao, .n = C.hidden }});
@@ -531,7 +572,7 @@ pub const Runner = struct {
                 .layer = @intCast(li),
                 .pad = 0,
             };
-            try self.device.submitKernel(self.q, self.k.qk_prep, .{ n, C.n_q + 2 * C.n_kv, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&pa), null);
+            try self.submit(self.k.qk_prep, .{ n, C.n_q + 2 * C.n_kv, 1 }, .{ 32, 1, 1 }, &pa);
             const span = if (sliding) @min(self.batch_max_ctx, C.sliding_window) else self.batch_max_ctx;
             const n_splits = std.math.clamp((span + attn_split_keys - 1) / attn_split_keys, 1, max_attn_splits);
             const aa = abi.Hix2Lfm3AttnArgs{
@@ -555,9 +596,9 @@ pub const Runner = struct {
                 .pad = 0,
             };
             const group = C.n_q / C.n_kv;
-            try self.device.submitKernel(self.q, self.k.attn_split, .{ aa.n_splits, C.n_kv, n }, .{ 32 * group, 1, 1 }, 0, std.mem.asBytes(&aa), null);
+            try self.submit(self.k.attn_split, .{ aa.n_splits, C.n_kv, n }, .{ 32 * group, 1, 1 }, &aa);
             if (n_splits > 1) {
-                try self.device.submitKernel(self.q, self.k.attn_combine, .{ n, C.n_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&aa), null);
+                try self.submit(self.k.attn_combine, .{ n, C.n_q, 1 }, .{ 32, 1, 1 }, &aa);
             }
         }
         var row: u64 = 0;
@@ -584,7 +625,8 @@ pub const Runner = struct {
                 .layer = 0,
                 .pad = 0,
             };
-            try self.device.submitKernel(self.q, self.k.qk_prep, .{ r.rows, C.n_q + 2 * C.n_kv, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&pa), null);
+            try self.submit(self.k.qk_prep, .{ r.rows, C.n_q + 2 * C.n_kv, 1 }, .{ 32, 1, 1 }, &pa);
+            if (self.active_graph) |g| try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3QkPrepArgs, "start_pos"), .pos_u32);
             const aa = abi.Hix2Lfm3AttnArgs{
                 .q_va = self.qo + row * qd * 2,
                 .k_cache_va = r.st.k_cache[li],
@@ -605,7 +647,7 @@ pub const Runner = struct {
                 .layer = 0,
                 .pad = 0,
             };
-            try launchAttn(self.device, self.q, self.k, aa, null);
+            try launchAttnImpl(self.device, self.q, self.k, aa, null, lfm3_pipe, self.active_graph);
             row += r.rows;
         }
         try self.proj(self.ao, m, qd, &.{.{ .w = l.o_proj, .out = self.t1, .n = C.hidden }});
@@ -625,7 +667,7 @@ pub const Runner = struct {
         });
         const total: u64 = @as(u64, m) * C.inter;
         const sa = abi.Hix2Lfm3SwigluArgs{ .a_va = self.ma, .b_va = self.mb, .out_va = self.ms, .n = total };
-        try self.device.submitKernel(self.q, self.k.swiglu, .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null);
+        try self.submit(self.k.swiglu, .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, &sa);
         try self.proj(self.ms, m, C.inter, &.{.{ .w = l.w2, .out = self.t1, .n = C.hidden }});
         if (next_norm != 0) {
             try self.postAddRms(self.t1, l.post_ffn_norm, h, next_norm, self.n, m);
@@ -648,6 +690,43 @@ pub const Runner = struct {
         self.batched = all_decode and !self.env_no_batched;
         self.bat_conv = self.batched and self.env_batch_parts & 1 != 0;
         self.bat_attn = self.batched and self.env_batch_parts & 2 != 0;
+
+        const use_graph = (obs == null) and !self.env_no_graphs and (refs.len == 1 and refs[0].rows == 1);
+        var graph_entry: ?*Lfm3GraphCache.Entry = null;
+        var capturing = false;
+        if (use_graph) {
+            const r0 = refs[0];
+            const ctx = r0.start_pos + 1;
+            const full_splits = std.math.clamp((ctx + attn_split_keys - 1) / attn_split_keys, 1, max_attn_splits);
+            const sl_span = @min(ctx, C.sliding_window);
+            const sliding_splits = std.math.clamp((sl_span + attn_split_keys - 1) / attn_split_keys, 1, max_attn_splits);
+            const gkey = Lfm3GraphKey{
+                .block_table = r0.st.block_table,
+                .conv_all_va = r0.st.conv_all.va,
+                .h_va = h,
+                .full_splits = full_splits,
+                .sliding_splits = sliding_splits,
+            };
+            var hit = false;
+            const ent = try self.graph_cache.acquire(self.allocator, self.device, self.q.dev_idx, gkey, &hit);
+            graph_entry = ent;
+            if (hit) {
+                const pos_arr = [_]u32{r0.start_pos};
+                ent.graph.applyPatches(&pos_arr, &.{0.0});
+                try self.device.replayGraph(self.q, &ent.graph, null);
+                if (self.env_prof) prof_submit += nowNs() - t0;
+                return;
+            }
+            try self.device.beginGraphCapture(self.q, &ent.graph);
+            capturing = true;
+            self.active_graph = &ent.graph;
+        }
+        errdefer if (capturing) {
+            self.active_graph = null;
+            self.device.endGraphCapture(self.q) catch {};
+            if (graph_entry) |ent| self.graph_cache.invalidate(ent);
+        };
+
         if (self.batched) {
             var descs: [16]abi.Hix2Lfm3SeqDesc = undefined;
             var max_ctx: u32 = 0;
@@ -666,9 +745,6 @@ pub const Runner = struct {
             self.batch_n = @intCast(refs.len);
             self.batch_max_ctx = max_ctx;
             try self.device.copyH2D(self.buf, @intCast(self.desc_va - self.buf.va), std.mem.sliceAsBytes(descs[0..refs.len]));
-            // Posted-write flush: the descriptor must be visible to the GPU before the first batched launch reads it.
-            var flush: [8]u8 = undefined;
-            try self.device.copyD2H(&flush, self.buf, @intCast(self.desc_va - self.buf.va));
             if (self.env_desc_debug) {
                 var back: [16]abi.Hix2Lfm3SeqDesc = undefined;
                 try self.device.copyD2H(std.mem.sliceAsBytes(back[0..refs.len]), self.buf, @intCast(self.desc_va - self.buf.va));
@@ -692,7 +768,13 @@ pub const Runner = struct {
                 try o.on_layer(o.ctx, @intCast(li), h, m);
             }
         }
-        if (prof_enabled and obs == null and refs.len > 0 and refs[0].rows == 1) prof_submit += nowNs() - t0;
+        if (capturing) {
+            self.active_graph = null;
+            try self.device.endGraphCapture(self.q);
+            capturing = false;
+            try self.device.replayGraph(self.q, &graph_entry.?.graph, null);
+        }
+        if (self.env_prof and obs == null and refs.len > 0 and refs[0].rows == 1) prof_submit += nowNs() - t0;
     }
 
     /// Runs all layers over the rows of `h` ([sum(rows), hidden] f16, updated in place). Row blocks follow `refs`
@@ -700,13 +782,12 @@ pub const Runner = struct {
     pub fn forwardBatch(self: *Runner, refs: []const SeqRef, h: u64, obs: ?Observer) !void {
         const t0 = nowNs();
         try self.forwardBatchAsync(refs, h, obs);
-        try self.sync();
-        if (prof_enabled and obs == null and refs.len > 0 and refs[0].rows == 1) profStep(t0, nowNs());
+        if (obs == null) try self.sync();
+        if (self.env_prof and obs == null and refs.len > 0 and refs[0].rows == 1) profStep(t0, nowNs());
     }
 
     pub fn recordDecodeProf(self: *Runner, t0_ns: u64) void {
-        _ = self;
-        if (prof_enabled) profStep(t0_ns, nowNs());
+        if (self.env_prof) profStep(t0_ns, nowNs());
     }
 
     pub fn layerWeightBytes() usize {
@@ -863,7 +944,7 @@ pub const Runner = struct {
         std.debug.assert(ids.len <= self.max_m);
         try self.device.copyH2D(arena.buf, @intCast(self.ids - arena.buf.va), std.mem.sliceAsBytes(ids));
         const a = abi.Hix2Lfm3EmbedArgs{ .embed_va = self.w.embed.va, .ids_va = self.ids, .out_va = h, .hidden = C.hidden, .m_tokens = @intCast(ids.len) };
-        try self.device.submitKernel(self.q, self.k.embed_gather, .{ @intCast(ids.len), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a), null);
+        try self.submit(self.k.embed_gather, .{ @intCast(ids.len), 1, 1 }, .{ 256, 1, 1 }, &a);
     }
 
     /// Queued `out = embedding_norm(h)` without trailing sync.
@@ -898,7 +979,7 @@ pub const Runner = struct {
         std.debug.assert(n <= self.max_batch and out.len == n and rand_u01.len == n);
         try self.rowsLogits(rows_va, n, self.logits);
         const ba = abi.Hix2BatchedSoftcapArgmaxArgs{ .logits_va = self.logits, .out_tok_va = self.out_tok, .m_batch = n, .vocab_size = C.vocab_size, .softcap = 0.0, .pad = 0 };
-        try self.device.submitKernel(self.q, self.k.argmax_rows, .{ n, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ba), null);
+        try self.submit(self.k.argmax_rows, .{ n, 1, 1 }, .{ 256, 1, 1 }, &ba);
         for (sps, 0..) |sp, i| {
             if (sp.temperature <= 0.0) continue;
             const a = abi.Hix2SampleLogitsArgs{
@@ -911,7 +992,7 @@ pub const Runner = struct {
                 .top_p = sp.top_p,
                 .rand_u01 = rand_u01[i],
             };
-            try self.device.submitKernel(self.q, self.k.sample, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a), null);
+            try self.submit(self.k.sample, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &a);
         }
         try self.sync();
         try self.device.copyD2H(std.mem.sliceAsBytes(out), self.buf, @intCast(self.out_tok - self.buf.va));

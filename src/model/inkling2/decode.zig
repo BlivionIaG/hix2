@@ -6,7 +6,7 @@ const hi2 = @import("../../loader/hi2_repack.zig");
 const ArenaMod = @import("../../mem/arena.zig");
 const PagerMod = @import("kv_conv_pager.zig");
 const cfg = @import("config.zig").Inkling2Config;
-const layer0 = @import("layer0.zig");
+const test_utils = @import("test_utils.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
 const inkling2_expert_pager = @import("../../mem/inkling2_expert_pager.zig");
@@ -342,7 +342,7 @@ pub const MegaModel = struct {
     final_ar_q: []f32,
     final_norm_w: []f32,
     lm_head_w: []u16,
-    experts: [EXPERT_MOD]layer0.ExpertRaw,
+    experts: [EXPERT_MOD]test_utils.ExpertRaw,
     packed_experts: [EXPERT_MOD]PackedExpertSlices,
     msg_queries: [cfg.loop_end - cfg.loop_start][]f32,
     layers: [cfg.num_hidden_layers]LayerWeightsHost,
@@ -604,12 +604,12 @@ pub const MegaModel = struct {
             .layer_descs = undefined,
         };
 
-        for (self.embed_table, 0..) |*v, i| v.* = layer0.detF16Bits(SEED_BASE +% 1, i, 1.0 / 128.0);
-        for (self.embed_norm_w, 0..) |*v, i| v.* = 1.0 + layer0.detF32(SEED_BASE +% 2, i, 1.0 / 512.0);
-        for (self.final_ar_q, 0..) |*v, i| v.* = layer0.detF32(SEED_BASE +% 3, i, 1.0 / 256.0);
-        for (self.final_norm_w, 0..) |*v, i| v.* = 1.0 + layer0.detF32(SEED_BASE +% 4, i, 1.0 / 512.0);
+        for (self.embed_table, 0..) |*v, i| v.* = test_utils.detF16Bits(SEED_BASE +% 1, i, 1.0 / 128.0);
+        for (self.embed_norm_w, 0..) |*v, i| v.* = 1.0 + test_utils.detF32(SEED_BASE +% 2, i, 1.0 / 512.0);
+        for (self.final_ar_q, 0..) |*v, i| v.* = test_utils.detF32(SEED_BASE +% 3, i, 1.0 / 256.0);
+        for (self.final_norm_w, 0..) |*v, i| v.* = 1.0 + test_utils.detF32(SEED_BASE +% 4, i, 1.0 / 512.0);
         const lm_base_elem: usize = @as(usize, vocab_start) * H;
-        for (self.lm_head_w, 0..) |*v, i| v.* = layer0.detF16Bits(SEED_BASE +% 5, lm_base_elem + i, 1.0 / 256.0);
+        for (self.lm_head_w, 0..) |*v, i| v.* = test_utils.detF16Bits(SEED_BASE +% 5, lm_base_elem + i, 1.0 / 256.0);
 
         const emb_s = try self.arena.allocUpload(device, std.mem.sliceAsBytes(self.embed_table), 64);
         const enw_s = try self.arena.allocUpload(device, std.mem.sliceAsBytes(self.embed_norm_w), 64);
@@ -639,7 +639,7 @@ pub const MegaModel = struct {
             self.experts[e].cb2 = hi2.GAUSS_LM_2;
             self.experts[e].cb3 = hi2.GAUSS_LM_3;
             self.experts[e].cb4 = hi2.GAUSS_LM_4;
-            try layer0.buildSynthHi2Matrix(
+            try test_utils.buildSynthHi2Matrix(
                 allocator,
                 2 * inter_glob,
                 H,
@@ -650,7 +650,7 @@ pub const MegaModel = struct {
                 &self.experts[e].w13_nbits,
                 &self.experts[e].w13_cscale,
             );
-            try layer0.buildSynthHi2Matrix(
+            try test_utils.buildSynthHi2Matrix(
                 allocator,
                 H,
                 inter_glob,
@@ -763,7 +763,7 @@ pub const MegaModel = struct {
 
         for (0..(cfg.loop_end - cfg.loop_start)) |j| {
             self.msg_queries[j] = try allocator.alloc(f32, 4 * H);
-            for (self.msg_queries[j], 0..) |*v, i| v.* = layer0.detF32(SEED_BASE +% 0x200_0000 +% j * 17, i, 1.0 / 256.0);
+            for (self.msg_queries[j], 0..) |*v, i| v.* = test_utils.detF32(SEED_BASE +% 0x200_0000 +% j * 17, i, 1.0 / 256.0);
             const mq_s = try self.arena.allocUpload(device, std.mem.sliceAsBytes(self.msg_queries[j]), 64);
             self.msg_query_vas[j] = mq_s.va;
         }
@@ -810,41 +810,41 @@ pub const MegaModel = struct {
             const kv_ch_lo: usize = tp_rank * kv_ch;
             const q_ch_lo: usize = tp_rank * q_ch;
 
-            for (lw.attn_ar_q, 0..) |*v, i| v.* = layer0.detF32(lseed +% 9, i, 1.0 / 256.0);
-            for (lw.mlp_ar_q, 0..) |*v, i| v.* = layer0.detF32(lseed +% 10, i, 1.0 / 256.0);
-            for (lw.attn_norm_w, 0..) |*v, i| v.* = 1.0 + layer0.detF32(lseed +% 17, i, 1.0 / 512.0);
-            for (lw.post_attn_norm_w, 0..) |*v, i| v.* = 1.0 + layer0.detF32(lseed +% 18, i, 1.0 / 512.0);
-            for (lw.w_q, 0..) |*v, i| v.* = layer0.detF16Bits(lseed +% 19, q_elem_off + i, 1.0 / 4096.0);
-            for (lw.w_k, 0..) |*v, i| v.* = layer0.detF16Bits(lseed +% 20, kv_elem_off + i, 1.0 / 4096.0);
-            for (lw.w_v, 0..) |*v, i| v.* = layer0.detF16Bits(lseed +% 21, kv_elem_off + i, 1.0 / 4096.0);
-            for (lw.w_gate, 0..) |*v, i| v.* = layer0.detF16Bits(lseed +% 22, q_elem_off + i, 1.0 / 4096.0);
-            for (lw.w_rel, 0..) |*v, i| v.* = layer0.detF16Bits(lseed +% 23, rel_elem_off + i, 1.0 / 4096.0);
+            for (lw.attn_ar_q, 0..) |*v, i| v.* = test_utils.detF32(lseed +% 9, i, 1.0 / 256.0);
+            for (lw.mlp_ar_q, 0..) |*v, i| v.* = test_utils.detF32(lseed +% 10, i, 1.0 / 256.0);
+            for (lw.attn_norm_w, 0..) |*v, i| v.* = 1.0 + test_utils.detF32(lseed +% 17, i, 1.0 / 512.0);
+            for (lw.post_attn_norm_w, 0..) |*v, i| v.* = 1.0 + test_utils.detF32(lseed +% 18, i, 1.0 / 512.0);
+            for (lw.w_q, 0..) |*v, i| v.* = test_utils.detF16Bits(lseed +% 19, q_elem_off + i, 1.0 / 4096.0);
+            for (lw.w_k, 0..) |*v, i| v.* = test_utils.detF16Bits(lseed +% 20, kv_elem_off + i, 1.0 / 4096.0);
+            for (lw.w_v, 0..) |*v, i| v.* = test_utils.detF16Bits(lseed +% 21, kv_elem_off + i, 1.0 / 4096.0);
+            for (lw.w_gate, 0..) |*v, i| v.* = test_utils.detF16Bits(lseed +% 22, q_elem_off + i, 1.0 / 4096.0);
+            for (lw.w_rel, 0..) |*v, i| v.* = test_utils.detF16Bits(lseed +% 23, rel_elem_off + i, 1.0 / 4096.0);
             @memset(lw.w_sink, 0);
-            for (lw.w_sink[0 .. nh * H], 0..) |*v, i| v.* = layer0.detF16Bits(lseed +% 24, sink_elem_off + i, 1.0 / 4096.0);
+            for (lw.w_sink[0 .. nh * H], 0..) |*v, i| v.* = test_utils.detF16Bits(lseed +% 24, sink_elem_off + i, 1.0 / 4096.0);
             for (0..H) |r| {
                 for (0..q_ch) |c| {
-                    lw.w_o[r * q_ch + c] = layer0.detF16Bits(lseed +% 25, r * q_ch_glob + q_ch_lo + c, 1.0 / 4096.0);
+                    lw.w_o[r * q_ch + c] = test_utils.detF16Bits(lseed +% 25, r * q_ch_glob + q_ch_lo + c, 1.0 / 4096.0);
                 }
             }
-            for (lw.q_scale, 0..) |*v, i| v.* = 1.0 + layer0.detF32(lseed +% 28, q_sc_off + i, 1.0 / 512.0);
-            for (lw.rel_scale, 0..) |*v, i| v.* = 1.0 + layer0.detF32(lseed +% 29, rel_sc_off + i, 1.0 / 512.0);
-            for (lw.rel_proj_t, 0..) |*v, i| v.* = layer0.detF16Bits(lseed +% 30, i, 1.0 / 512.0);
+            for (lw.q_scale, 0..) |*v, i| v.* = 1.0 + test_utils.detF32(lseed +% 28, q_sc_off + i, 1.0 / 512.0);
+            for (lw.rel_scale, 0..) |*v, i| v.* = 1.0 + test_utils.detF32(lseed +% 29, rel_sc_off + i, 1.0 / 512.0);
+            for (lw.rel_proj_t, 0..) |*v, i| v.* = test_utils.detF16Bits(lseed +% 30, i, 1.0 / 512.0);
             if (is_sliding) {
-                for (lw.k_conv_w, 0..) |*v, i| v.* = layer0.detF32(lseed +% 31, kv_ch_lo * 4 + i, 1.0 / 256.0);
-                for (lw.v_conv_w, 0..) |*v, i| v.* = layer0.detF32(lseed +% 32, kv_ch_lo * 4 + i, 1.0 / 256.0);
+                for (lw.k_conv_w, 0..) |*v, i| v.* = test_utils.detF32(lseed +% 31, kv_ch_lo * 4 + i, 1.0 / 256.0);
+                for (lw.v_conv_w, 0..) |*v, i| v.* = test_utils.detF32(lseed +% 32, kv_ch_lo * 4 + i, 1.0 / 256.0);
             } else {
                 for (0..4) |t| {
                     for (0..kv_ch) |ch| {
-                        lw.k_conv_w[t * kv_ch + ch] = layer0.detF32(lseed +% 31, t * kv_ch_glob + kv_ch_lo + ch, 1.0 / 256.0);
-                        lw.v_conv_w[t * kv_ch + ch] = layer0.detF32(lseed +% 32, t * kv_ch_glob + kv_ch_lo + ch, 1.0 / 256.0);
+                        lw.k_conv_w[t * kv_ch + ch] = test_utils.detF32(lseed +% 31, t * kv_ch_glob + kv_ch_lo + ch, 1.0 / 256.0);
+                        lw.v_conv_w[t * kv_ch + ch] = test_utils.detF32(lseed +% 32, t * kv_ch_glob + kv_ch_lo + ch, 1.0 / 256.0);
                     }
                 }
             }
-            for (lw.post_attn_conv_w, 0..) |*v, i| v.* = layer0.detF32(lseed +% 33, i, 1.0 / 256.0);
-            for (lw.post_mlp_conv_w, 0..) |*v, i| v.* = layer0.detF32(lseed +% 34, i, 1.0 / 256.0);
-            for (lw.w_router, 0..) |*v, i| v.* = layer0.detF32(lseed +% 35, i, 1.0 / 2048.0);
+            for (lw.post_attn_conv_w, 0..) |*v, i| v.* = test_utils.detF32(lseed +% 33, i, 1.0 / 256.0);
+            for (lw.post_mlp_conv_w, 0..) |*v, i| v.* = test_utils.detF32(lseed +% 34, i, 1.0 / 256.0);
+            for (lw.w_router, 0..) |*v, i| v.* = test_utils.detF32(lseed +% 35, i, 1.0 / 2048.0);
             for (lw.router_bias, 0..) |*v, i| {
-                var b = layer0.detF32(lseed +% 36, i, 1.0 / 256.0);
+                var b = test_utils.detF32(lseed +% 36, i, 1.0 / 256.0);
                 const shifted = (i +% (128 - ((l * 5) % 128))) & 127;
                 if (shifted < 8) b += 2.0;
                 v.* = b;
@@ -854,8 +854,8 @@ pub const MegaModel = struct {
                 const dyn_elem_off: usize = tp_rank * nkv * 4 * H;
                 const dk = try allocator.alloc(u16, nkv * 4 * H);
                 const dv = try allocator.alloc(u16, nkv * 4 * H);
-                for (dk, 0..) |*v, i| v.* = layer0.detF16Bits(lseed +% 26, dyn_elem_off + i, 1.0 / 4096.0);
-                for (dv, 0..) |*v, i| v.* = layer0.detF16Bits(lseed +% 27, dyn_elem_off + i, 1.0 / 4096.0);
+                for (dk, 0..) |*v, i| v.* = test_utils.detF16Bits(lseed +% 26, dyn_elem_off + i, 1.0 / 4096.0);
+                for (dv, 0..) |*v, i| v.* = test_utils.detF16Bits(lseed +% 27, dyn_elem_off + i, 1.0 / 4096.0);
                 lw.w_dyn_k = dk;
                 lw.w_dyn_v = dv;
             }
@@ -866,12 +866,12 @@ pub const MegaModel = struct {
                 const mwd = try allocator.alloc(u16, cfg.loop_gate_rank * 2 * H);
                 const mwf = try allocator.alloc(f32, H * cfg.loop_gate_rank);
                 const mwg = try allocator.alloc(f32, H * cfg.loop_gate_rank);
-                for (wd, 0..) |*v, i| v.* = layer0.detF16Bits(lseed +% 11, i, 1.0 / 4096.0);
-                for (wf, 0..) |*v, i| v.* = layer0.detF32(lseed +% 12, i, 1.0 / 512.0);
-                for (wg, 0..) |*v, i| v.* = layer0.detF32(lseed +% 13, i, 1.0 / 512.0);
-                for (mwd, 0..) |*v, i| v.* = layer0.detF16Bits(lseed +% 14, i, 1.0 / 4096.0);
-                for (mwf, 0..) |*v, i| v.* = layer0.detF32(lseed +% 15, i, 1.0 / 512.0);
-                for (mwg, 0..) |*v, i| v.* = layer0.detF32(lseed +% 16, i, 1.0 / 512.0);
+                for (wd, 0..) |*v, i| v.* = test_utils.detF16Bits(lseed +% 11, i, 1.0 / 4096.0);
+                for (wf, 0..) |*v, i| v.* = test_utils.detF32(lseed +% 12, i, 1.0 / 512.0);
+                for (wg, 0..) |*v, i| v.* = test_utils.detF32(lseed +% 13, i, 1.0 / 512.0);
+                for (mwd, 0..) |*v, i| v.* = test_utils.detF16Bits(lseed +% 14, i, 1.0 / 4096.0);
+                for (mwf, 0..) |*v, i| v.* = test_utils.detF32(lseed +% 15, i, 1.0 / 512.0);
+                for (mwg, 0..) |*v, i| v.* = test_utils.detF32(lseed +% 16, i, 1.0 / 512.0);
                 lw.qkv_msg_wd = wd;
                 lw.qkv_msg_wf = wf;
                 lw.qkv_msg_wg = wg;
@@ -2002,7 +2002,7 @@ pub const MegaModel = struct {
         const pkt: *volatile abi.Hix2StepPacket = @ptrCast(@alignCast(self.pkt_buf.host_ptr.?));
         pkt.seq_pos = seq_pos;
         pkt.token_id = token_id;
-        pkt.kv_mode = @intFromEnum(kv_mode);
+        pkt.kv_mode = @backingInt(kv_mode);
         pkt.dense_mode = dense_mode;
         pkt.num_visits = abi.HIX2_NUM_VISITS;
         pkt.vocab_size = self.vocab_local;

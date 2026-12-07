@@ -4,6 +4,7 @@
 //! receptive field, so streaming re-decodes a sliding window instead of carrying state.
 const std = @import("std");
 const abi = @import("abi");
+const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
@@ -407,12 +408,10 @@ pub const Codec = struct {
     }
 };
 
-pub fn f32ToF16Bits(x: f32) u16 {
-    return @bitCast(@as(f16, @floatCast(x)));
+pub inline fn f32ToF16Bits(x: f32) u16 {
+    return util.common.f64ToF16Bits(x);
 }
-pub fn f16BitsToF32(b: u16) f32 {
-    return @floatCast(@as(f16, @bitCast(b)));
-}
+pub const f16BitsToF32 = util.common.f16BitsToF32;
 
 test "codec idft1280 matches naive DFT reference" {
     var cos_tab: [n_fft]f32 = undefined;

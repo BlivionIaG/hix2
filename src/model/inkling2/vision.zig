@@ -696,7 +696,6 @@ pub const VisionModel = struct {
         plan: *const VisionPlan,
         done_sig: ?*hal.Signal,
     ) !void {
-
         const t_tok = plan.num_tokens;
         const p_patches = plan.num_patches;
         const c_cells = plan.num_cells;
@@ -1035,7 +1034,6 @@ pub const VcnVisionPool = struct {
         return vcn_count;
     }
 };
-
 
 test "VisionPlan geometry calculation" {
     const allocator = std.testing.allocator;

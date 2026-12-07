@@ -5,7 +5,7 @@ const hal = @import("../../hal/hal.zig");
 const ArenaMod = @import("../../mem/arena.zig");
 const PagerMod = @import("kv_conv_pager.zig");
 const cfg = @import("config.zig").Inkling2Config;
-const layer0 = @import("layer0.zig");
+const test_utils = @import("test_utils.zig");
 const decode = @import("decode.zig");
 const prefill = @import("prefill.zig");
 const dspark = @import("dspark.zig");
@@ -55,7 +55,7 @@ fn evalMixRmsCpuF64(
         ss += m * m;
     }
     const inv = 1.0 / @sqrt(ss / @as(f64, @floatFromInt(H)) + eps);
-    for (0..H) |j| out_f64[j] *= inv * layer0.f16BitsToF64(norm_w[j]);
+    for (0..H) |j| out_f64[j] *= inv * test_utils.f16BitsToF64(norm_w[j]);
 }
 
 fn evalQkvPrepCpuF64(
@@ -91,8 +91,8 @@ fn evalQkvPrepCpuF64(
             const red = ang - @round(ang / two_pi) * two_pi;
             const cs = @cos(red);
             const sn = @sin(red);
-            const y0 = src[d] * inv * layer0.f16BitsToF64(wt[d]);
-            const y1 = src[d + D / 2] * inv * layer0.f16BitsToF64(wt[d + D / 2]);
+            const y0 = src[d] * inv * test_utils.f16BitsToF64(wt[d]);
+            const y1 = src[d + D / 2] * inv * test_utils.f16BitsToF64(wt[d + D / 2]);
             dst[d] = y0 * cs - y1 * sn;
             dst[d + D / 2] = y1 * cs + y0 * sn;
         }
@@ -147,7 +147,7 @@ fn evalDsparkCpuF64(
             for (0..(2 * nkv * D)) |r| {
                 var acc: f64 = 0.0;
                 const wrow = m.layers[li].kvctx_w[r * H ..][0..H];
-                for (0..H) |c| acc += tmp_mix[c] * layer0.f16BitsToF64(wrow[c]);
+                for (0..H) |c| acc += tmp_mix[c] * test_utils.f16BitsToF64(wrow[c]);
                 tmp_kv[r] = acc;
             }
             evalQkvPrepCpuF64(
@@ -188,19 +188,19 @@ fn evalDsparkCpuF64(
             const erow = m.embed_table_host[@as(usize, anchor_tok) * H ..][0..H];
             var ss: f64 = 0.0;
             for (erow, 0..) |ev, j| {
-                const fv = layer0.f16BitsToF64(ev);
+                const fv = test_utils.f16BitsToF64(ev);
                 rdst[j] = fv;
                 ss += fv * fv;
             }
             const inv = 1.0 / @sqrt(ss / @as(f64, @floatFromInt(H)) + eps);
             for (0..H) |j| rdst[j] *= inv * @as(f64, m.embed_norm_w_host[j]);
         } else {
-            for (0..H) |j| rdst[j] = layer0.f16BitsToF64(m.mask_embed[j]);
+            for (0..H) |j| rdst[j] = test_utils.f16BitsToF64(m.mask_embed[j]);
         }
         var ss: f64 = 0.0;
         for (rdst) |v| ss += v * v;
         const inv = 1.0 / @sqrt(ss / @as(f64, @floatFromInt(H)) + eps);
-        for (0..H) |j| xn[bi * H + j] = rdst[j] * inv * layer0.f16BitsToF64(m.layers[0].input_ln_w[j]);
+        for (0..H) |j| xn[bi * H + j] = rdst[j] * inv * test_utils.f16BitsToF64(m.layers[0].input_ln_w[j]);
     }
 
     for (0..LAYERS) |li| {
@@ -211,7 +211,7 @@ fn evalDsparkCpuF64(
             for (0..((nh + 2 * nkv) * D)) |r| {
                 var acc: f64 = 0.0;
                 const wrow = L.qkv_w[r * H ..][0..H];
-                for (0..H) |c| acc += xrow[c] * layer0.f16BitsToF64(wrow[c]);
+                for (0..H) |c| acc += xrow[c] * test_utils.f16BitsToF64(wrow[c]);
                 qkv[r] = acc;
             }
             const k_pos = n_ctx + bi;
@@ -264,18 +264,18 @@ fn evalDsparkCpuF64(
             for (0..H) |r| {
                 var acc: f64 = 0.0;
                 const wrow = L.o_w[r * nh * D ..][0 .. nh * D];
-                for (0..(nh * D)) |c| acc += arow[c] * layer0.f16BitsToF64(wrow[c]);
+                for (0..(nh * D)) |c| acc += arow[c] * test_utils.f16BitsToF64(wrow[c]);
                 rrow[r] += acc;
                 ss += rrow[r] * rrow[r];
             }
             const inv = 1.0 / @sqrt(ss / @as(f64, @floatFromInt(H)) + eps);
-            for (0..H) |r| xn[bi * H + r] = rrow[r] * inv * layer0.f16BitsToF64(L.post_ln_w[r]);
+            for (0..H) |r| xn[bi * H + r] = rrow[r] * inv * test_utils.f16BitsToF64(L.post_ln_w[r]);
 
             const xrow = xn[bi * H ..][0..H];
             for (0..(2 * inter)) |r| {
                 var acc: f64 = 0.0;
                 const wrow = L.gate_up_w[r * H ..][0..H];
-                for (0..H) |c| acc += xrow[c] * layer0.f16BitsToF64(wrow[c]);
+                for (0..H) |c| acc += xrow[c] * test_utils.f16BitsToF64(wrow[c]);
                 gu[r] = acc;
             }
             for (0..inter) |j| {
@@ -288,12 +288,12 @@ fn evalDsparkCpuF64(
             for (0..H) |r| {
                 var acc: f64 = 0.0;
                 const wrow = L.down_w[r * inter ..][0..inter];
-                for (0..inter) |c| acc += act[c] * layer0.f16BitsToF64(wrow[c]);
+                for (0..inter) |c| acc += act[c] * test_utils.f16BitsToF64(wrow[c]);
                 rrow[r] += acc;
                 ss2 += rrow[r] * rrow[r];
             }
             const inv2 = 1.0 / @sqrt(ss2 / @as(f64, @floatFromInt(H)) + eps);
-            for (0..H) |r| xn[bi * H + r] = rrow[r] * inv2 * layer0.f16BitsToF64(nw[r]);
+            for (0..H) |r| xn[bi * H + r] = rrow[r] * inv2 * test_utils.f16BitsToF64(nw[r]);
         }
     }
 
@@ -307,7 +307,7 @@ fn evalDsparkCpuF64(
     for (0..(3 * R)) |r| {
         var acc: f64 = 0.0;
         const wrow = m.rnn_wf[r * H ..][0..H];
-        for (0..H) |c| acc += tmp_mix[c] * layer0.f16BitsToF64(wrow[c]);
+        for (0..H) |c| acc += tmp_mix[c] * test_utils.f16BitsToF64(wrow[c]);
         cf[r] = acc;
     }
 
@@ -330,18 +330,18 @@ fn evalDsparkCpuF64(
             const gid: usize = if (vocab_ids) |ids| ids[vi] else vi;
             var acc: f64 = 0.0;
             const lrow = m.lm_head_w_host[gid * H ..][0..H];
-            for (0..H) |c| acc += hrow[c] * layer0.f16BitsToF64(lrow[c]);
+            for (0..H) |c| acc += hrow[c] * test_utils.f16BitsToF64(lrow[c]);
             base[vi] = acc;
         }
         for (0..(3 * R)) |r| {
             var acc: f64 = 0.0;
             const wrow = m.rnn_wh[r * H ..][0..H];
-            for (0..H) |c| acc += hrow[c] * layer0.f16BitsToF64(wrow[c]);
+            for (0..H) |c| acc += hrow[c] * test_utils.f16BitsToF64(wrow[c]);
             ch[r] = acc;
         }
         for (0..R) |k_i| {
             xs[k_i] = if (si == 0) 0.0 else st[k_i];
-            xs[R + k_i] = layer0.f16BitsToF64(m.w1[@as(usize, prev_tok) * R + k_i]);
+            xs[R + k_i] = test_utils.f16BitsToF64(m.w1[@as(usize, prev_tok) * R + k_i]);
         }
         for (0..R) |k_i| {
             var ag: f64 = 0.0;
@@ -349,9 +349,9 @@ fn evalDsparkCpuF64(
             var ao: f64 = 0.0;
             for (0..(2 * R)) |c| {
                 const wr = m.rnn_wt[c * 3 * R ..];
-                ag += layer0.f16BitsToF64(wr[k_i]) * xs[c];
-                ac += layer0.f16BitsToF64(wr[R + k_i]) * xs[c];
-                ao += layer0.f16BitsToF64(wr[2 * R + k_i]) * xs[c];
+                ag += test_utils.f16BitsToF64(wr[k_i]) * xs[c];
+                ac += test_utils.f16BitsToF64(wr[R + k_i]) * xs[c];
+                ao += test_utils.f16BitsToF64(wr[2 * R + k_i]) * xs[c];
             }
             ag += m.rnn_bias[k_i] + ch[k_i] + cf[k_i];
             ac += m.rnn_bias[R + k_i] + ch[R + k_i] + cf[R + k_i];
@@ -366,7 +366,7 @@ fn evalDsparkCpuF64(
             const gid: usize = if (vocab_ids) |ids| ids[vi] else vi;
             const fw_row = m.fold_w[gid * R ..][0..R];
             var dot_v: f64 = 0.0;
-            for (0..R) |k_i| dot_v += layer0.f16BitsToF64(fw_row[k_i]) * lat[k_i];
+            for (0..R) |k_i| dot_v += test_utils.f16BitsToF64(fw_row[k_i]) * lat[k_i];
             var x = base[vi] + m.fold_b[gid] + dot_v;
             if (m.cfg_m.softcap > 0.0) {
                 const cap: f64 = m.cfg_m.softcap;
@@ -456,10 +456,10 @@ pub fn runDsparkSuite(
         try dm1.runDraftStep(q, sig, dk, anchor_tok, n_ctx, last_tap, n_steps, false, &gpu_tok_full, gpu_bb_u16, gpu_log_full_u16, null, null);
         try evalDsparkCpuF64(&dm1, ctx_taps, &ctx_pos, anchor_tok, n_ctx, last_tap, n_steps, null, ref_bb_f32, ref_log_full_f32, &ref_tok_full);
 
-        for (0..(BLOCK * H)) |i| gpu_bb_f32[i] = @floatCast(layer0.f16BitsToF64(gpu_bb_u16[i]));
-        for (0..(n_steps * g1_cfg.vocab_rows)) |i| gpu_log_full_f32[i] = @floatCast(layer0.f16BitsToF64(gpu_log_full_u16[i]));
-        const bb_st = layer0.compareF32(gpu_bb_f32, ref_bb_f32);
-        const lg_st_full = layer0.compareF32(gpu_log_full_f32, ref_log_full_f32);
+        for (0..(BLOCK * H)) |i| gpu_bb_f32[i] = @floatCast(test_utils.f16BitsToF64(gpu_bb_u16[i]));
+        for (0..(n_steps * g1_cfg.vocab_rows)) |i| gpu_log_full_f32[i] = @floatCast(test_utils.f16BitsToF64(gpu_log_full_u16[i]));
+        const bb_st = test_utils.compareF32(gpu_bb_f32, ref_bb_f32);
+        const lg_st_full = test_utils.compareF32(gpu_log_full_f32, ref_log_full_f32);
 
         var match_full: usize = 0;
         for (0..n_steps) |i| {
@@ -489,8 +489,8 @@ pub fn runDsparkSuite(
         try dm1.precomputeContextKv(q, sig, dk, ctx_taps, &ctx_pos, 0);
         try dm1.runDraftStep(q, sig, dk, anchor_tok, n_ctx, last_tap, n_steps, true, &gpu_tok_hot, null, gpu_log_hot_u16, null, null);
         try evalDsparkCpuF64(&dm1, ctx_taps, &ctx_pos, anchor_tok, n_ctx, last_tap, n_steps, &hot_ids, ref_bb_f32, ref_log_hot_f32, &ref_tok_hot);
-        for (0..(n_steps * hot_ids.len)) |i| gpu_log_hot_f32[i] = @floatCast(layer0.f16BitsToF64(gpu_log_hot_u16[i]));
-        const lg_st_hot = layer0.compareF32(gpu_log_hot_f32, ref_log_hot_f32);
+        for (0..(n_steps * hot_ids.len)) |i| gpu_log_hot_f32[i] = @floatCast(test_utils.f16BitsToF64(gpu_log_hot_u16[i]));
+        const lg_st_hot = test_utils.compareF32(gpu_log_hot_f32, ref_log_hot_f32);
         var match_hot: usize = 0;
         for (0..n_steps) |i| {
             if (gpu_tok_hot[i] == ref_tok_hot[i]) match_hot += 1;
@@ -617,7 +617,7 @@ pub fn runDsparkSuite(
                 }
             }
             if (emitted < n_gen) {
-                for (0 .. vres.n_accepted + 1) |ci| c_pos_buf[ci] = @intCast(cur_pos + ci);
+                for (0..vres.n_accepted + 1) |ci| c_pos_buf[ci] = @intCast(cur_pos + ci);
                 try dm.precomputeContextKv(q, sig, dk, ver_taps[0 .. (vres.n_accepted + 1) * NUM_TAPS * H], c_pos_buf[0 .. vres.n_accepted + 1], 0);
                 @memcpy(last_tap_buf, ver_taps[vres.n_accepted * NUM_TAPS * H ..][0 .. NUM_TAPS * H]);
                 anchor_tok = vres.bonus_or_fix_tok;
@@ -721,4 +721,3 @@ pub fn runDsparkSuite(
 // ---------------------------------------------------------------------------
 // Host Unit Tests
 // ---------------------------------------------------------------------------
-

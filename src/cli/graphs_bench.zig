@@ -28,85 +28,22 @@ fn seedMultiSeqForGraph(m: *decode.MegaModel, kv_mode: PagerMod.KvCacheMode, pos
     try m.resetConvAndBarriers();
 }
 
-fn collectInkling2Batch(
+const BatchTiming = struct {
+    t0: i128 = 0,
+    t_first: i128 = 0,
+    t_dec0: i128 = 0,
+    t_end: i128 = 0,
+};
+
+fn runRequestsCollect(
     allocator: std.mem.Allocator,
-    eng: *continuous_batch.ContinuousBatchEngine,
-    prompts: []const []const u32,
-    gen_len: u32,
-) ![][]u32 {
-    const n = prompts.len;
-    const ids = try allocator.alloc(u64, n);
-    defer allocator.free(ids);
-    const outs = try allocator.alloc(std.ArrayList(u32), n);
-    defer allocator.free(outs);
-    for (0..n) |i| {
-        outs[i] = std.ArrayList(u32).empty;
-        ids[i] = try eng.enqueue(prompts[i], &.{}, .{ .max_tokens = gen_len, .temperature = 0.0 }, null);
-    }
-    errdefer for (outs) |*o| o.deinit(allocator);
-
-    while (try eng.step()) {
-        const ds = try eng.takeDeltas(allocator);
-        defer allocator.free(ds);
-        for (ds) |d| {
-            for (0..n) |i| {
-                if (d.req_id == ids[i]) try outs[i].append(allocator, d.token_id);
-            }
-        }
-    }
-
-    const res = try allocator.alloc([]u32, n);
-    errdefer {
-        for (res) |r| allocator.free(r);
-        allocator.free(res);
-    }
-    for (0..n) |i| {
-        res[i] = try outs[i].toOwnedSlice(allocator);
-    }
-    return res;
-}
-
-fn freeTokMatrix(allocator: std.mem.Allocator, mat: [][]u32) void {
-    for (mat) |row| allocator.free(row);
-    allocator.free(mat);
-}
-
-fn runQwen4Single(
-    allocator: std.mem.Allocator,
-    eng: *qwen4_runner.Qwen4Engine,
-    prompt: []const u32,
-    sampling: util.sampling.SamplingParams,
-) ![]u32 {
-    var out_list = std.ArrayList(u32).empty;
-    errdefer out_list.deinit(allocator);
-    const id = try eng.enqueue(prompt, &.{}, sampling, null);
-    var done = false;
-    var guard: usize = 0;
-    while (!done) {
-        if (guard > 8192) return error.Timeout;
-        guard += 1;
-        _ = try eng.step();
-        const ds = try eng.takeDeltas(allocator);
-        defer allocator.free(ds);
-        for (ds) |d| {
-            if (d.req_id == id) {
-                if (!d.finished or d.finish_reason.len == 0 or d.completion_tokens > out_list.items.len) {
-                    try out_list.append(allocator, d.token_id);
-                }
-                if (d.finished) done = true;
-            }
-        }
-    }
-    return out_list.toOwnedSlice(allocator);
-}
-
-fn runQwen4Batch(
-    allocator: std.mem.Allocator,
-    eng: *qwen4_runner.Qwen4Engine,
+    eng: anytype,
     prompts: []const []const u32,
     samplings: []const util.sampling.SamplingParams,
+    timing: ?*BatchTiming,
 ) ![][]u32 {
     const n = prompts.len;
+    std.debug.assert(n > 0 and samplings.len == n);
     const ids = try allocator.alloc(u64, n);
     defer allocator.free(ids);
     const done = try allocator.alloc(bool, n);
@@ -121,7 +58,13 @@ fn runQwen4Batch(
     }
     errdefer for (outs) |*o| o.deinit(allocator);
 
+    const t0 = nowNs();
+    var t_first: i128 = t0;
+    var got_first = false;
+    var t_dec0: i128 = t0;
+    var got_dec0 = false;
     var guard: usize = 0;
+
     while (true) {
         var all_done = true;
         for (done) |d| {
@@ -131,7 +74,7 @@ fn runQwen4Batch(
             }
         }
         if (all_done) break;
-        if (guard > 8192) return error.Timeout;
+        if (guard > 32768) return error.Timeout;
         guard += 1;
 
         _ = try eng.step();
@@ -141,19 +84,81 @@ fn runQwen4Batch(
             for (0..n) |i| {
                 if (d.req_id == ids[i]) {
                     if (!d.finished or d.finish_reason.len == 0 or d.completion_tokens > outs[i].items.len) {
+                        if (!got_first) {
+                            t_first = nowNs();
+                            got_first = true;
+                        }
                         try outs[i].append(allocator, d.token_id);
                     }
                     if (d.finished) done[i] = true;
                 }
             }
         }
+        if (!got_dec0) {
+            var all_2 = true;
+            for (outs[0..n]) |o| {
+                if (o.items.len < 2) {
+                    all_2 = false;
+                    break;
+                }
+            }
+            if (all_2) {
+                t_dec0 = nowNs();
+                got_dec0 = true;
+            }
+        }
+    }
+    const t_end = nowNs();
+    if (timing) |tm| {
+        tm.* = .{ .t0 = t0, .t_first = t_first, .t_dec0 = t_dec0, .t_end = t_end };
     }
 
     const res = try allocator.alloc([]u32, n);
+    errdefer {
+        for (res) |r| allocator.free(r);
+        allocator.free(res);
+    }
     for (0..n) |i| {
         res[i] = try outs[i].toOwnedSlice(allocator);
     }
     return res;
+}
+
+fn collectInkling2Batch(
+    allocator: std.mem.Allocator,
+    eng: *continuous_batch.ContinuousBatchEngine,
+    prompts: []const []const u32,
+    gen_len: u32,
+) ![][]u32 {
+    const samps = try allocator.alloc(util.sampling.SamplingParams, prompts.len);
+    defer allocator.free(samps);
+    for (samps) |*s| s.* = .{ .max_tokens = gen_len, .temperature = 0.0 };
+    return runRequestsCollect(allocator, eng, prompts, samps, null);
+}
+
+fn freeTokMatrix(allocator: std.mem.Allocator, mat: [][]u32) void {
+    for (mat) |row| allocator.free(row);
+    allocator.free(mat);
+}
+
+fn runQwen4Single(
+    allocator: std.mem.Allocator,
+    eng: *qwen4_runner.Qwen4Engine,
+    prompt: []const u32,
+    sampling: util.sampling.SamplingParams,
+) ![]u32 {
+    const res = try runRequestsCollect(allocator, eng, &.{prompt}, &.{sampling}, null);
+    defer allocator.free(res);
+    return res[0];
+}
+
+fn runQwen4Batch(
+    allocator: std.mem.Allocator,
+    eng: *qwen4_runner.Qwen4Engine,
+    prompts: []const []const u32,
+    samplings: []const util.sampling.SamplingParams,
+) ![][]u32 {
+    return runRequestsCollect(allocator, eng, prompts, samplings, null);
 }
 
 fn cleanupTmpDir(allocator: std.mem.Allocator, tmp_dir: []const u8) void {
@@ -630,26 +635,13 @@ pub fn runBench16k1kSuite(
         eng.clearRadixCache();
 
         // 1b. Cold 16,384 input + 1,024 output (B=1 megakernel)
-        var cold_out = std.ArrayList(u32).empty;
-        defer cold_out.deinit(allocator);
-        const id_c = try eng.enqueue(p_cold, &.{}, .{ .max_tokens = gen_1k, .temperature = 0.0 }, null);
-        const tc_0 = nowNs();
-        var tc_first: i128 = tc_0;
-        while (try eng.step()) {
-            const ds = try eng.takeDeltas(allocator);
-            defer allocator.free(ds);
-            for (ds) |d| {
-                if (d.req_id == id_c) {
-                    if (cold_out.items.len == 0) tc_first = nowNs();
-                    try cold_out.append(allocator, d.token_id);
-                }
-            }
-        }
-        const tc_1 = nowNs();
-        if (cold_out.items.len != gen_1k) return error.VerificationFailed;
-        const cold_ttft_ms = @as(f64, @floatFromInt(tc_first - tc_0)) / 1.0e6;
-        const cold_dec_ms = @as(f64, @floatFromInt(tc_1 - tc_first)) / 1.0e6;
-        const cold_e2e_ms = @as(f64, @floatFromInt(tc_1 - tc_0)) / 1.0e6;
+        var tm_c: BatchTiming = .{};
+        const cold_res = try runRequestsCollect(allocator, &eng, &.{p_cold}, &.{.{ .max_tokens = gen_1k, .temperature = 0.0 }}, &tm_c);
+        defer freeTokMatrix(allocator, cold_res);
+        if (cold_res[0].len != gen_1k) return error.VerificationFailed;
+        const cold_ttft_ms = @as(f64, @floatFromInt(tm_c.t_first - tm_c.t0)) / 1.0e6;
+        const cold_dec_ms = @as(f64, @floatFromInt(tm_c.t_end - tm_c.t_first)) / 1.0e6;
+        const cold_e2e_ms = @as(f64, @floatFromInt(tm_c.t_end - tm_c.t0)) / 1.0e6;
         const cold_itl_ms = cold_dec_ms / @as(f64, @floatFromInt(gen_1k - 1));
         try out.print(
             "[BENCH 16K+1K] Inkling2 COLD B=1 (w8a16_i8kv megakernel): ttft={d:.2} ms ({d:.1} pref tok/s) decode_itl={d:.2} ms ({d:.1} tok/s) total={d:.2} ms\n",
@@ -663,31 +655,19 @@ pub fn runBench16k1kSuite(
         );
 
         // 1c. Warm Radix Prefix-Cached 15,872 + 512 suffix + 1,024 output (B=1 megakernel)
-        var warm_out = std.ArrayList(u32).empty;
-        defer warm_out.deinit(allocator);
         const saved_0 = eng.total_prefill_tokens_saved;
-        const id_w = try eng.enqueue(p_warm, &.{}, .{ .max_tokens = gen_1k, .temperature = 0.0 }, null);
-        const tw_0 = nowNs();
-        var tw_first: i128 = tw_0;
-        while (try eng.step()) {
-            const ds = try eng.takeDeltas(allocator);
-            defer allocator.free(ds);
-            for (ds) |d| {
-                if (d.req_id == id_w) {
-                    if (warm_out.items.len == 0) tw_first = nowNs();
-                    try warm_out.append(allocator, d.token_id);
-                }
-            }
-        }
-        const tw_1 = nowNs();
+        var tm_w: BatchTiming = .{};
+        const warm_res = try runRequestsCollect(allocator, &eng, &.{p_warm}, &.{.{ .max_tokens = gen_1k, .temperature = 0.0 }}, &tm_w);
+        defer freeTokMatrix(allocator, warm_res);
+        const warm_out = warm_res[0];
         const saved_d = eng.total_prefill_tokens_saved - saved_0;
-        if (warm_out.items.len != gen_1k or saved_d < prefix_len or !std.mem.eql(u32, warm_out.items[0..8], warm_ref8[0])) {
-            const got_slice = if (warm_out.items.len >= 8) warm_out.items[0..8] else warm_out.items;
-            try out.print("[FAIL] bench16k1k Inkling2 warm radix parity: len={d} saved={d} ref={any} got={any}\n", .{ warm_out.items.len, saved_d, warm_ref8[0], got_slice });
+        if (warm_out.len != gen_1k or saved_d < prefix_len or !std.mem.eql(u32, warm_out[0..8], warm_ref8[0])) {
+            const got_slice = if (warm_out.len >= 8) warm_out[0..8] else warm_out;
+            try out.print("[FAIL] bench16k1k Inkling2 warm radix parity: len={d} saved={d} ref={any} got={any}\n", .{ warm_out.len, saved_d, warm_ref8[0], got_slice });
             return error.VerificationFailed;
         }
-        const warm_ttft_ms = @as(f64, @floatFromInt(tw_first - tw_0)) / 1.0e6;
-        const warm_dec_ms = @as(f64, @floatFromInt(tw_1 - tw_first)) / 1.0e6;
+        const warm_ttft_ms = @as(f64, @floatFromInt(tm_w.t_first - tm_w.t0)) / 1.0e6;
+        const warm_dec_ms = @as(f64, @floatFromInt(tm_w.t_end - tm_w.t_first)) / 1.0e6;
         const warm_itl_ms = warm_dec_ms / @as(f64, @floatFromInt(gen_1k - 1));
         try out.print(
             "[BENCH 16K+1K] Inkling2 RADIX WARM B=1 (hit={d} new=512 gen=1024): ttft={d:.2} ms ({d:.2}x speedup) decode_itl={d:.2} ms ({d:.1} tok/s) parity_8=exact\n",
@@ -710,10 +690,11 @@ pub fn runBench16k1kSuite(
         defer for (0..4) |bi| allocator.free(batch_prompts_storage[bi]);
 
         const dec_steps_b4: u32 = 64;
-        var eager_toks: [4]std.ArrayList(u32) = .{ .empty, .empty, .empty, .empty };
-        defer for (&eager_toks) |*et| et.deinit(allocator);
-        var graph_toks: [4]std.ArrayList(u32) = .{ .empty, .empty, .empty, .empty };
-        defer for (&graph_toks) |*gt| gt.deinit(allocator);
+        const b4_samps: [4]util.sampling.SamplingParams = @splat(.{ .max_tokens = dec_steps_b4, .temperature = 0.0 });
+        var eager_toks: ?[][]u32 = null;
+        defer if (eager_toks) |et| freeTokMatrix(allocator, et);
+        var graph_toks: ?[][]u32 = null;
+        defer if (graph_toks) |gt| freeTokMatrix(allocator, gt);
 
         var eager_dec_ms: f64 = 0;
         var graph_dec_ms: f64 = 0;
@@ -723,32 +704,19 @@ pub fn runBench16k1kSuite(
             const w_init = try collectInkling2Batch(allocator, &eng, &.{p_cold[0..prefix_len]}, 1);
             freeTokMatrix(allocator, w_init);
 
-            var ids: [4]u64 = undefined;
-            for (0..4) |bi| {
-                ids[bi] = try eng.enqueue(batch_prompts[bi], &.{}, .{ .max_tokens = dec_steps_b4, .temperature = 0.0 }, null);
+            var tm_b: BatchTiming = .{};
+            const res_b = try runRequestsCollect(allocator, &eng, &batch_prompts, &b4_samps, &tm_b);
+            const dt_ms = @as(f64, @floatFromInt(tm_b.t_end - tm_b.t_dec0)) / 1.0e6;
+            if (use_g) {
+                graph_toks = res_b;
+                graph_dec_ms = dt_ms;
+            } else {
+                eager_toks = res_b;
+                eager_dec_ms = dt_ms;
             }
-            const dst = if (use_g) &graph_toks else &eager_toks;
-            var t_dec0: i128 = 0;
-            var got_first = false;
-            while (try eng.step()) {
-                const ds = try eng.takeDeltas(allocator);
-                defer allocator.free(ds);
-                for (ds) |d| {
-                    for (0..4) |bi| {
-                        if (d.req_id == ids[bi]) try dst[bi].append(allocator, d.token_id);
-                    }
-                }
-                if (!got_first and dst[0].items.len >= 2 and dst[1].items.len >= 2 and dst[2].items.len >= 2 and dst[3].items.len >= 2) {
-                    t_dec0 = nowNs();
-                    got_first = true;
-                }
-            }
-            const t_dec1 = nowNs();
-            const dt_ms = @as(f64, @floatFromInt(t_dec1 - t_dec0)) / 1.0e6;
-            if (use_g) graph_dec_ms = dt_ms else eager_dec_ms = dt_ms;
         }
         for (0..4) |bi| {
-            if (!std.mem.eql(u32, eager_toks[bi].items, graph_toks[bi].items)) {
+            if (!std.mem.eql(u32, eager_toks.?[bi], graph_toks.?[bi])) {
                 try out.print("[FAIL] bench16k1k Inkling2 B=4 graph parity bi={d}\n", .{bi});
                 return error.VerificationFailed;
             }
@@ -795,50 +763,17 @@ pub fn runBench16k1kSuite(
         }
 
         // Cold 16K prefill + 16 decode tokens
-        const id_qc = try eng.enqueue(q_cold, &.{}, .{ .max_tokens = 16, .temperature = 0.0 }, null);
-        const tqc_0 = nowNs();
-        var tqc_first: i128 = tqc_0;
-        var qc_toks = std.ArrayList(u32).empty;
-        defer qc_toks.deinit(allocator);
-        var q_done = false;
-        while (!q_done) {
-            _ = try eng.step();
-            const ds = try eng.takeDeltas(allocator);
-            defer allocator.free(ds);
-            for (ds) |d| {
-                if (d.req_id == id_qc) {
-                    if (qc_toks.items.len == 0) tqc_first = nowNs();
-                    if (!d.finished or d.finish_reason.len == 0 or d.completion_tokens > qc_toks.items.len) {
-                        try qc_toks.append(allocator, d.token_id);
-                    }
-                    if (d.finished) q_done = true;
-                }
-            }
-        }
-        const qcold_ttft_ms = @as(f64, @floatFromInt(tqc_first - tqc_0)) / 1.0e6;
+        var tm_qc: BatchTiming = .{};
+        const qc_res = try runRequestsCollect(allocator, eng, &.{q_cold}, &.{.{ .max_tokens = 16, .temperature = 0.0 }}, &tm_qc);
+        freeTokMatrix(allocator, qc_res);
+        const qcold_ttft_ms = @as(f64, @floatFromInt(tm_qc.t_first - tm_qc.t0)) / 1.0e6;
 
         // Warm Radix 15,872 hit + 512 suffix + 16 decode
         const qsaved_0 = eng.total_prefill_tokens_saved;
-        const id_qw = try eng.enqueue(q_warm, &.{}, .{ .max_tokens = 16, .temperature = 0.0 }, null);
-        const tqw_0 = nowNs();
-        var tqw_first: i128 = tqw_0;
-        var qw_cnt: usize = 0;
-        var qw_done = false;
-        while (!qw_done) {
-            _ = try eng.step();
-            const ds = try eng.takeDeltas(allocator);
-            defer allocator.free(ds);
-            for (ds) |d| {
-                if (d.req_id == id_qw) {
-                    if (qw_cnt == 0) tqw_first = nowNs();
-                    if (!d.finished or d.finish_reason.len == 0 or d.completion_tokens > qw_cnt) {
-                        qw_cnt += 1;
-                    }
-                    if (d.finished) qw_done = true;
-                }
-            }
-        }
-        const qwarm_ttft_ms = @as(f64, @floatFromInt(tqw_first - tqw_0)) / 1.0e6;
+        var tm_qw: BatchTiming = .{};
+        const qw_res = try runRequestsCollect(allocator, eng, &.{q_warm}, &.{.{ .max_tokens = 16, .temperature = 0.0 }}, &tm_qw);
+        freeTokMatrix(allocator, qw_res);
+        const qwarm_ttft_ms = @as(f64, @floatFromInt(tm_qw.t_first - tm_qw.t0)) / 1.0e6;
         const qsaved = eng.total_prefill_tokens_saved - qsaved_0;
         if (qsaved < prefix_len) {
             try out.print("[FAIL] bench16k1k Qwen4 warm radix: qsaved={d} expected>={d}\n", .{ qsaved, prefix_len });
@@ -868,10 +803,11 @@ pub fn runBench16k1kSuite(
         defer for (0..4) |bi| allocator.free(qbp_storage[bi]);
 
         const q_dec_steps: u32 = 32;
-        var qe_toks: [4]std.ArrayList(u32) = .{ .empty, .empty, .empty, .empty };
-        defer for (&qe_toks) |*et| et.deinit(allocator);
-        var qg_toks: [4]std.ArrayList(u32) = .{ .empty, .empty, .empty, .empty };
-        defer for (&qg_toks) |*gt| gt.deinit(allocator);
+        const q_b4_samps: [4]util.sampling.SamplingParams = @splat(.{ .max_tokens = q_dec_steps, .temperature = 0.0 });
+        var qe_toks: ?[][]u32 = null;
+        defer if (qe_toks) |et| freeTokMatrix(allocator, et);
+        var qg_toks: ?[][]u32 = null;
+        defer if (qg_toks) |gt| freeTokMatrix(allocator, gt);
         var qe_ms: f64 = 0;
         var qg_ms: f64 = 0;
 
@@ -881,40 +817,20 @@ pub fn runBench16k1kSuite(
             const wp = try runQwen4Single(allocator, eng, q_cold[0..prefix_len], .{ .max_tokens = 1, .temperature = 0.0 });
             allocator.free(wp);
 
-            var ids: [4]u64 = undefined;
-            var done = [4]bool{ false, false, false, false };
-            for (0..4) |bi| {
-                ids[bi] = try eng.enqueue(qbp[bi], &.{}, .{ .max_tokens = q_dec_steps, .temperature = 0.0 }, null);
+            var tm_qb: BatchTiming = .{};
+            const res_qb = try runRequestsCollect(allocator, eng, &qbp, &q_b4_samps, &tm_qb);
+            const dt_ms = @as(f64, @floatFromInt(tm_qb.t_end - tm_qb.t_dec0)) / 1.0e6;
+            if (use_g) {
+                qg_toks = res_qb;
+                qg_ms = dt_ms;
+            } else {
+                qe_toks = res_qb;
+                qe_ms = dt_ms;
             }
-            const dst = if (use_g) &qg_toks else &qe_toks;
-            var t_dec0: i128 = 0;
-            var got_first = false;
-            while (!(done[0] and done[1] and done[2] and done[3])) {
-                _ = try eng.step();
-                const ds = try eng.takeDeltas(allocator);
-                defer allocator.free(ds);
-                for (ds) |d| {
-                    for (0..4) |bi| {
-                        if (d.req_id == ids[bi]) {
-                            if (!d.finished or d.finish_reason.len == 0 or d.completion_tokens > dst[bi].items.len) {
-                                try dst[bi].append(allocator, d.token_id);
-                            }
-                            if (d.finished) done[bi] = true;
-                        }
-                    }
-                }
-                if (!got_first and dst[0].items.len >= 2 and dst[1].items.len >= 2 and dst[2].items.len >= 2 and dst[3].items.len >= 2) {
-                    t_dec0 = nowNs();
-                    got_first = true;
-                }
-            }
-            const t_dec1 = nowNs();
-            const dt_ms = @as(f64, @floatFromInt(t_dec1 - t_dec0)) / 1.0e6;
-            if (use_g) qg_ms = dt_ms else qe_ms = dt_ms;
         }
         for (0..4) |bi| {
-            if (!std.mem.eql(u32, qe_toks[bi].items, qg_toks[bi].items)) {
-                try out.print("[FAIL] bench16k1k Qwen4 B=4 graph parity bi={d} eager={any} graph={any}\n", .{ bi, qe_toks[bi].items, qg_toks[bi].items });
+            if (!std.mem.eql(u32, qe_toks.?[bi], qg_toks.?[bi])) {
+                try out.print("[FAIL] bench16k1k Qwen4 B=4 graph parity bi={d} eager={any} graph={any}\n", .{ bi, qe_toks.?[bi], qg_toks.?[bi] });
                 try out.flush();
                 return error.VerificationFailed;
             }

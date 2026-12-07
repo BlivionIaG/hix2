@@ -305,7 +305,6 @@ fn fillSyntheticCells(cells_f16: []u16, num_cells: usize) void {
     }
 }
 
-
 pub fn runVisionSuite(
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -1275,4 +1274,3 @@ pub fn runVisionSuite(
         try out.print("[PASS] vision_cpu_jpeg_fallback_vit (64x64 JPEG allow_vcn_defer=false -> rgb_to_cells -> ViT q1->q0): finite=true\n", .{});
     }
 }
-

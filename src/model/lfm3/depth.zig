@@ -2,6 +2,7 @@
 //! random order) of a 3-layer bidirectional trunk over the 12 codebook positions, then per-codebook tied logits.
 const std = @import("std");
 const abi = @import("abi");
+const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
@@ -255,7 +256,7 @@ pub const History = struct {
 /// (temperature 0) or temperature softmax sampling.
 pub fn sampleCodebook(logits_bits: []const u16, k: usize, hist: *const History, s: Sampling, rng: std.Random) u16 {
     var sc: [vocab]f32 = undefined;
-    for (&sc, logits_bits) |*o, b| o.* = @floatCast(@as(f16, @bitCast(b)));
+    for (&sc, logits_bits) |*o, b| o.* = util.common.f16BitsToF32(b);
     var seen: [vocab]bool = @splat(false);
     for (0..hist.len) |i| seen[hist.codes[i][k]] = true;
     if (s.repetition_penalty != 1.0) {
@@ -263,27 +264,5 @@ pub fn sampleCodebook(logits_bits: []const u16, k: usize, hist: *const History, 
             if (sn) v.* = if (v.* < 0) v.* * s.repetition_penalty else v.* / s.repetition_penalty;
         }
     }
-    if (s.temperature <= 0) {
-        var best: usize = 0;
-        for (sc, 0..) |v, i| if (v > sc[best]) {
-            best = i;
-        };
-        return @intCast(best);
-    }
-    var mx: f32 = -std.math.inf(f32);
-    for (&sc) |*v| {
-        v.* /= s.temperature;
-        mx = @max(mx, v.*);
-    }
-    var sum: f32 = 0;
-    for (&sc) |*v| {
-        v.* = @exp(v.* - mx);
-        sum += v.*;
-    }
-    var r = rng.float(f32) * sum;
-    for (sc, 0..) |v, i| {
-        r -= v;
-        if (r <= 0) return @intCast(i);
-    }
-    return @intCast(vocab - 1);
+    return @intCast(util.sampling.sampleFromLogits(&sc, .{ .temperature = s.temperature }, 0.0, rng.float(f64)));
 }

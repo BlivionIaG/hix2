@@ -383,7 +383,7 @@ pub const DiskPleReader = struct {
                         const foff = if (is_sc) sc_offs[bi] else i8_offs[bi];
                         if (cqe.res < 0) {
                             const err_no = -cqe.res;
-                            if (err_no == @intFromEnum(linux.E.INTR)) {
+                            if (err_no == @backingInt(linux.E.INTR)) {
                                 try preadExact(self.fd, dst, foff);
                             } else {
                                 return error.ReadFailed;
