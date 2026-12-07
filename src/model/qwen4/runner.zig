@@ -102,6 +102,8 @@ pub const Qwen4Kernels = struct {
     embed_int8: hal.KernelDesc,
     // Common ops
     dense_gemv: hal.KernelDesc,
+    dense_gemm_128x128: hal.KernelDesc,
+    dense_gemm_64x128: hal.KernelDesc,
     softcap_argmax: hal.KernelDesc,
     softcap_argmax_val: hal.KernelDesc,
     softcap_argmax_part: hal.KernelDesc,
@@ -143,6 +145,7 @@ pub fn loadQwen4KernelsForDev(
     const qsa_ws_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_qsa_ws.hsaco");
     const moe_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_moe.hsaco");
     const common_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "common_ops.hsaco");
+    const dgemm_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dense_gemm.hsaco");
     const v5_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v5.hsaco");
     const pa8_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_prefill_a8.hsaco");
     const mega_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_megakernel.hsaco");
@@ -175,6 +178,8 @@ pub fn loadQwen4KernelsForDev(
         .moe_hc_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_f16"),
         .embed_int8 = try device.getKernel(moe_mod, "hix2_qwen4_embed_int8_f16"),
         .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
+        .dense_gemm_128x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_128x128"),
+        .dense_gemm_64x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_64x128"),
         .softcap_argmax = try device.getKernel(common_mod, "hix2_softcap_argmax_f32"),
         .softcap_argmax_val = try device.getKernel(common_mod, "hix2_softcap_argmax_val_f32"),
         .softcap_argmax_part = try device.getKernel(common_mod, "hix2_softcap_argmax_part_f32"),
@@ -3490,7 +3495,7 @@ pub const Qwen4Engine = struct {
                         .kv_mode = @intFromEnum(self.cfg.kv_mode),
                         .pad = 0,
                     };
-                    try self.device.submitKernelEx(self.q, self.k.qsa_attn_split, .{ len_i, h_q, n_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qsa_split), null, q_sys);
+                    try self.device.submitKernelEx(self.q, self.k.qsa_attn_split, .{ len_i, h_kv, n_splits }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qsa_split), null, q_sys);
                     const qsa_red = abi.Hix2Qwen4QsaAttnReduceArgs{
                         .partial_ml_va = self.scratch.qsa_split_ml.va,
                         .partial_acc_va = self.scratch.qsa_split_acc.va,
@@ -3524,7 +3529,7 @@ pub const Qwen4Engine = struct {
                         .attn_scale = attn_scale_qsa,
                         .kv_mode = @intFromEnum(self.cfg.kv_mode),
                     };
-                    try self.device.submitKernelEx(self.q, self.k.qsa_attn, .{ len_i, h_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qaa), null, q_sys);
+                    try self.device.submitKernelEx(self.q, self.k.qsa_attn, .{ len_i, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qaa), null, q_sys);
                 }
                 try self.syncComputeQueue();
                 for (ws.host_pinned_slots[0..num_blks]) |s| ws.pool.unpinSlot(s);
@@ -3631,7 +3636,7 @@ pub const Qwen4Engine = struct {
                     .attn_scale = attn_scale_qsa,
                     .kv_mode = @intFromEnum(self.cfg.kv_mode),
                 };
-                try self.device.submitKernelEx(self.q, self.k.qsa_attn, .{ 1, h_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qaa), null, q_sys);
+                try self.device.submitKernelEx(self.q, self.k.qsa_attn, .{ 1, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qaa), null, q_sys);
                 try self.syncComputeQueue();
 
                 var miss_buf: [1]u32 = .{0};
@@ -3738,6 +3743,40 @@ pub const Qwen4Engine = struct {
         return hi2_v5.chooseV5SplitK(m_tokens, d0.r_total, d0.k_cols, hi2_v5.V5_SPLITK_MAX_ELEMS) > 1;
     }
 
+    fn submitDenseGemmEx(
+        self: *Qwen4Engine,
+        rk: Qwen4RankView,
+        m_tokens: u32,
+        k_cols: u32,
+        segs_in: []const abi.Hix2DenseGemmSeg,
+        force_64x128: bool,
+        opts: hal.DispatchOpts,
+    ) !void {
+        const use_64 = force_64x128 or (m_tokens < 128);
+        const bm: u32 = if (use_64) 64 else 128;
+        const bn: u32 = 128;
+        const ntm: u32 = (m_tokens + bm - 1) / bm;
+
+        var args: abi.Hix2DenseGemmArgs = std.mem.zeroes(abi.Hix2DenseGemmArgs);
+        args.m_tokens = m_tokens;
+        args.k_cols = k_cols;
+        args.n_seg = @intCast(segs_in.len);
+
+        var g_cur: u32 = 0;
+        for (segs_in, 0..) |sg, i| {
+            const ntn: u32 = (sg.n_rows + bn - 1) / bn;
+            const tiles = ntm * ntn;
+            args.seg[i] = sg;
+            args.seg[i].g_begin = g_cur;
+            args.seg[i].g_end = g_cur + tiles;
+            g_cur += tiles;
+        }
+        if (g_cur == 0) return;
+
+        const kernel = if (use_64) rk.k.dense_gemm_64x128 else rk.k.dense_gemm_128x128;
+        try self.device.submitKernelEx(rk.q, kernel, .{ g_cur, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+    }
+
     fn submitDenseEx(
         self: *Qwen4Engine,
         rk: Qwen4RankView,
@@ -3749,6 +3788,20 @@ pub const Qwen4Engine = struct {
         k_cols: u32,
         opts: hal.DispatchOpts,
     ) !void {
+        if (m_tokens > 16 and (k_cols & 7) == 0) {
+            const seg = [_]abi.Hix2DenseGemmSeg{.{
+                .x_va = x_va,
+                .w_va = w_va,
+                .out_va = out_va,
+                .g_begin = 0,
+                .g_end = 0,
+                .n_rows = n_rows,
+                .ldx = k_cols,
+                .ldo = n_rows,
+                .out_f32 = 0,
+            }};
+            return self.submitDenseGemmEx(rk, m_tokens, k_cols, &seg, false, opts);
+        }
         const args = abi.Hix2DenseGemvArgs{
             .x_va = x_va,
             .w_va = w_va,
@@ -4448,13 +4501,122 @@ pub const Qwen4Engine = struct {
         }
     }
 
-    fn submitHcSublayerIn(self: *Qwen4Engine, rk: Qwen4RankView, hc: LayerHcWeights, m: u32) !void {
+    fn submitHcDownUp(
+        self: *Qwen4Engine,
+        rk: Qwen4RankView,
+        down_va: u64,
+        inj_va: u64,
+        up_va: u64,
+        out_va: u64,
+        m: u32,
+    ) !void {
         const mc = &rk.w.mc;
         const H: u32 = mc.hidden_size;
         const HC: u32 = mc.hc_count;
         const HCH: u32 = HC * H;
         const R_hc: u32 = mc.hc_lowrank;
         const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
+
+        if (m > 8 and (HCH & 7) == 0 and (R_hc & 7) == 0) {
+            var segs_buf: [2]abi.Hix2DenseGemmSeg = undefined;
+            segs_buf[0] = .{
+                .x_va = rk.scratch.s_hat.va,
+                .w_va = down_va,
+                .out_va = rk.scratch.hc_u.va,
+                .g_begin = 0,
+                .g_end = 0,
+                .n_rows = R_hc,
+                .ldx = HCH,
+                .ldo = R_hc,
+                .out_f32 = 0,
+            };
+            const n_down_segs: usize = if (inj_va != 0) blk: {
+                segs_buf[1] = .{
+                    .x_va = rk.scratch.s_hat.va,
+                    .w_va = inj_va,
+                    .out_va = rk.scratch.hc_inj.va,
+                    .g_begin = 0,
+                    .g_end = 0,
+                    .n_rows = HC,
+                    .ldx = HCH,
+                    .ldo = HC,
+                    .out_f32 = 0,
+                };
+                break :blk 2;
+            } else 1;
+            try self.submitDenseGemmEx(rk, m, HCH, segs_buf[0..n_down_segs], false, q_pipe);
+
+            const sda = abi.Hix2Qwen4HcSiluDivArgs{
+                .x_io_va = rk.scratch.hc_u.va,
+                .m_tokens = m,
+                .dim = R_hc,
+                .inv_scale = inv_hc,
+                .pad = 0,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.hc_silu_div, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sda), null, q_pipe);
+
+            // Scratch `ple_key` (`max_m * HCH * 2`) is dead outside the PLE gate phase.
+            const up_seg = [_]abi.Hix2DenseGemmSeg{.{
+                .x_va = rk.scratch.hc_u.va,
+                .w_va = up_va,
+                .out_va = rk.scratch.ple_key.va,
+                .g_begin = 0,
+                .g_end = 0,
+                .n_rows = HCH,
+                .ldx = R_hc,
+                .ldo = HCH,
+                .out_f32 = 0,
+            }};
+            try self.submitDenseGemmEx(rk, m, R_hc, &up_seg, false, q_pipe);
+
+            const gma = abi.Hix2Qwen4HcGateMixArgs{
+                .s_hat_va = rk.scratch.s_hat.va,
+                .g_logits_va = rk.scratch.ple_key.va,
+                .out_va = out_va,
+                .m_tokens = m,
+                .hidden_size = H,
+                .hc_count = HC,
+                .inv_hc = inv_hc,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.hc_gate_mix, .{ m, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gma), null, q_pipe);
+            return;
+        }
+
+        const inj_rows: u32 = if (inj_va != 0) HC else 0;
+        const dsi = abi.Hix2Qwen4HcDownSiluInjArgs{
+            .s_hat_va = rk.scratch.s_hat.va,
+            .down_w_va = down_va,
+            .inj_w_va = inj_va,
+            .hc_u_out_va = rk.scratch.hc_u.va,
+            .hc_inj_out_va = if (inj_va != 0) rk.scratch.hc_inj.va else 0,
+            .m_tokens = m,
+            .r_hc = R_hc,
+            .hc_count = HC,
+            .hch_cols = HCH,
+            .inv_hc = inv_hc,
+            .pad = 0,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ (R_hc + inj_rows + 1) / 2, m, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
+
+        const ugm = abi.Hix2Qwen4HcUpGateMixArgs{
+            .s_hat_va = rk.scratch.s_hat.va,
+            .hc_u_va = rk.scratch.hc_u.va,
+            .up_w_va = up_va,
+            .out_va = out_va,
+            .m_tokens = m,
+            .hidden_size = H,
+            .hc_count = HC,
+            .r_hc = R_hc,
+            .inv_hc = inv_hc,
+            .pad = 0,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ (H + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
+    }
+
+    fn submitHcSublayerIn(self: *Qwen4Engine, rk: Qwen4RankView, hc: LayerHcWeights, m: u32) !void {
+        const mc = &rk.w.mc;
+        const H: u32 = mc.hidden_size;
+        const HC: u32 = mc.hc_count;
 
         const na = abi.Hix2Qwen4HcNormArgs{
             .x_va = rk.scratch.s.va,
@@ -4466,35 +4628,7 @@ pub const Qwen4Engine = struct {
             .eps = mc.rms_norm_eps,
         };
         try self.device.submitKernelEx(rk.q, rk.k.hc_norm, .{ m, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&na), null, q_pipe);
-
-        const dsi = abi.Hix2Qwen4HcDownSiluInjArgs{
-            .s_hat_va = rk.scratch.s_hat.va,
-            .down_w_va = hc.down.va,
-            .inj_w_va = hc.inj.va,
-            .hc_u_out_va = rk.scratch.hc_u.va,
-            .hc_inj_out_va = rk.scratch.hc_inj.va,
-            .m_tokens = m,
-            .r_hc = R_hc,
-            .hc_count = HC,
-            .hch_cols = HCH,
-            .inv_hc = inv_hc,
-            .pad = 0,
-        };
-        try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ (R_hc + HC + 1) / 2, m, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
-
-        const ugm = abi.Hix2Qwen4HcUpGateMixArgs{
-            .s_hat_va = rk.scratch.s_hat.va,
-            .hc_u_va = rk.scratch.hc_u.va,
-            .up_w_va = hc.up.va,
-            .out_va = rk.scratch.blk_in.va,
-            .m_tokens = m,
-            .hidden_size = H,
-            .hc_count = HC,
-            .r_hc = R_hc,
-            .inv_hc = inv_hc,
-            .pad = 0,
-        };
-        try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ (H + 3) / 4, m, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
+        try self.submitHcDownUp(rk, hc.down.va, hc.inj.va, hc.up.va, rk.scratch.blk_in.va, m);
     }
 
     fn forwardMegakernelStep(self: *Qwen4Engine, it: BatchSeqItem, out_tok: *u32) !void {
@@ -4652,7 +4786,6 @@ pub const Qwen4Engine = struct {
         const H: u32 = mc.hidden_size;
         const HC: u32 = mc.hc_count;
         const HCH: u32 = HC * H;
-        const R_hc: u32 = mc.hc_lowrank;
         const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
         const d_k: u32 = mc.linear_key_head_dim;
         const d_v: u32 = mc.linear_value_head_dim;
@@ -5197,7 +5330,7 @@ pub const Qwen4Engine = struct {
                                     .kv_mode = @intFromEnum(self.cfg.kv_mode),
                                     .pad = 0,
                                 };
-                                try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_split, .{ len_i, h_q, n_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qsa_split), null, if (q5_first) q_pipe else q_par);
+                                try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_split, .{ len_i, h_kv, n_splits }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qsa_split), null, if (q5_first) q_pipe else q_par);
                                 if (active_capture) {
                                     try cap_entry.?.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaAttnSplitArgs, "pos_start"), .pos_u32);
                                     try cap_entry.?.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaAttnSplitArgs, "seq_len_total"), .seq_len_u32);
@@ -5226,7 +5359,7 @@ pub const Qwen4Engine = struct {
                                     .attn_scale = attn_scale_qsa,
                                     .kv_mode = @intFromEnum(self.cfg.kv_mode),
                                 };
-                                try self.device.submitKernelEx(rk.q, rk.k.qsa_attn, .{ len_i, h_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qaa), null, if (q5_first) q_pipe else q_par);
+                                try self.device.submitKernelEx(rk.q, rk.k.qsa_attn, .{ len_i, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qaa), null, if (q5_first) q_pipe else q_par);
                                 if (active_capture) {
                                     try cap_entry.?.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaAttnArgs, "pos_start"), .pos_u32);
                                     try cap_entry.?.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaAttnArgs, "seq_len_total"), .seq_len_u32);
@@ -5474,34 +5607,7 @@ pub const Qwen4Engine = struct {
                 try self.device.submitKernelEx(rk.q, rk.k.hc_norm, .{ 1, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_na), null, if (s_idx == 0) q_pipe else q_par);
             }
 
-            const f_dsi = abi.Hix2Qwen4HcDownSiluInjArgs{
-                .s_hat_va = rk.scratch.s_hat.va,
-                .down_w_va = rk.w.final_hc_down.va,
-                .inj_w_va = 0,
-                .hc_u_out_va = rk.scratch.hc_u.va,
-                .hc_inj_out_va = 0,
-                .m_tokens = n_sample,
-                .r_hc = R_hc,
-                .hc_count = HC,
-                .hch_cols = HCH,
-                .inv_hc = inv_hc,
-                .pad = 0,
-            };
-            try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ (R_hc + 1) / 2, n_sample, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&f_dsi), null, q_pipe);
-
-            const f_ugm = abi.Hix2Qwen4HcUpGateMixArgs{
-                .s_hat_va = rk.scratch.s_hat.va,
-                .hc_u_va = rk.scratch.hc_u.va,
-                .up_w_va = rk.w.final_hc_up.va,
-                .out_va = rk.scratch.final_h.va,
-                .m_tokens = n_sample,
-                .hidden_size = H,
-                .hc_count = HC,
-                .r_hc = R_hc,
-                .inv_hc = inv_hc,
-                .pad = 0,
-            };
-            try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ (H + 3) / 4, n_sample, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&f_ugm), null, q_pipe);
+            try self.submitHcDownUp(rk, rk.w.final_hc_down.va, 0, rk.w.final_hc_up.va, rk.scratch.final_h.va, n_sample);
 
             try self.submitV5Dense(rk, rk.scratch.final_h.va, rk.w.lm_head, rk.scratch.logits.va, n_sample, v_loc, true);
         }

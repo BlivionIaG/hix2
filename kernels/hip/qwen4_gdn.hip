@@ -65,7 +65,8 @@ void hix2_qwen4_gdn_step_f32(Hix2Qwen4GdnStepArgs args) {
     __shared__ float s_q[128];
     __shared__ float s_k[128];
     __shared__ float s_y[128];
-    __shared__ float s_red[4];
+    __shared__ float s_red[8];
+    __shared__ float s_yred[4];
 
     const uint32_t hk = hv / (args.num_v_heads / args.num_k_heads);
     const uint32_t k_off = args.num_k_heads * 128u;
@@ -93,8 +94,15 @@ void hix2_qwen4_gdn_step_f32(Hix2Qwen4GdnStepArgs args) {
         const float qf = hix2_h_bits2f(qkv_row[hk * 128u + tid]);
         const float kf = hix2_h_bits2f(qkv_row[k_off + hk * 128u + tid]);
 
-        const float inv_q = rsqrtf(block_sum_128(qf * qf, wave, lane, s_red) + args.eps) * args.q_scale;
-        const float inv_k = rsqrtf(block_sum_128(kf * kf, wave, lane, s_red) + args.eps);
+        const float q_w = hix2_wave_sum_f32(qf * qf);
+        const float k_w = hix2_wave_sum_f32(kf * kf);
+        if (lane == 0) {
+            s_red[wave] = q_w;
+            s_red[4 + wave] = k_w;
+        }
+        __syncthreads();
+        const float inv_q = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) + args.eps) * args.q_scale;
+        const float inv_k = rsqrtf((s_red[4] + s_red[5] + s_red[6] + s_red[7]) + args.eps);
         s_q[tid] = qf * inv_q;
         s_k[tid] = kf * inv_k;
         __syncthreads();
@@ -131,7 +139,7 @@ void hix2_qwen4_gdn_step_f32(Hix2Qwen4GdnStepArgs args) {
         __syncthreads();
 
         const float yv = s_y[tid];
-        const float inv_rms_y = rsqrtf(block_sum_128(yv * yv, wave, lane, s_red) / 128.0f + args.eps);
+        const float inv_rms_y = rsqrtf(block_sum_128(yv * yv, wave, lane, s_yred) / 128.0f + args.eps);
         // CRITICAL: GDN RMSNormGated uses plain weight (NO +1), gated by output_gate_type.
         const float normed = (yv * inv_rms_y) * nw;
         const float zv = hix2_h_bits2f(z_base[static_cast<uint64_t>(t) * z_stride + hv * 128u + tid]);
@@ -153,7 +161,7 @@ void hix2_qwen4_gdn_recurrence_f32(Hix2Qwen4GdnRecurrenceArgs args) {
 
     __shared__ float s_q[128];
     __shared__ float s_k[128];
-    __shared__ float s_red[4];
+    __shared__ float s_red[8];
 
     const uint32_t hk = hv / (args.num_v_heads / args.num_k_heads);
     const uint32_t k_off = args.num_k_heads * 128u;
@@ -207,8 +215,15 @@ void hix2_qwen4_gdn_recurrence_f32(Hix2Qwen4GdnRecurrenceArgs args) {
         const float qf = hix2_h_bits2f(qkv_row[hk * 128u + tid]);
         const float kf = hix2_h_bits2f(qkv_row[k_off + hk * 128u + tid]);
 
-        const float inv_q = rsqrtf(block_sum_128(qf * qf, wave, lane, s_red) + args.eps) * args.q_scale;
-        const float inv_k = rsqrtf(block_sum_128(kf * kf, wave, lane, s_red) + args.eps);
+        const float q_w = hix2_wave_sum_f32(qf * qf);
+        const float k_w = hix2_wave_sum_f32(kf * kf);
+        if (lane == 0) {
+            s_red[wave] = q_w;
+            s_red[4 + wave] = k_w;
+        }
+        __syncthreads();
+        const float inv_q = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) + args.eps) * args.q_scale;
+        const float inv_k = rsqrtf((s_red[4] + s_red[5] + s_red[6] + s_red[7]) + args.eps);
         s_q[tid] = qf * inv_q;
         s_k[tid] = kf * inv_k;
         __syncthreads();
@@ -229,7 +244,6 @@ void hix2_qwen4_gdn_recurrence_f32(Hix2Qwen4GdnRecurrenceArgs args) {
         step_row(s1, j1, v_row, y_row, k4, q4, decay, beta);
         step_row(s2, j2, v_row, y_row, k4, q4, decay, beta);
         step_row(s3, j3, v_row, y_row, k4, q4, decay, beta);
-        __syncthreads();
     }
 
     if (args.update_state != 0u) {

@@ -1111,7 +1111,7 @@ fn testQsaSuite(
                 .kv_mode = abi.HIX2_KV_MODE_FP16,
             };
             const maybe_sig: ?*hal.Signal = if (si == splits.len - 1) sig else null;
-            try device.submitKernel(q, k.qsa_attn, .{ sp.m, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&att_args), maybe_sig);
+            try device.submitKernel(q, k.qsa_attn, .{ sp.m, H_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&att_args), maybe_sig);
         }
         try device.waitSignal(q, sig, 5_000_000_000);
 
@@ -1314,7 +1314,7 @@ fn testQsaSuite(
             .attn_scale = 1.0 / 16.0,
             .kv_mode = abi.HIX2_KV_MODE_FP16,
         };
-        try device.submitKernel(q, k.qsa_attn, .{ M_q, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sa_args), sig);
+        try device.submitKernel(q, k.qsa_attn, .{ M_q, H_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa_args), sig);
         try device.waitSignal(q, sig, 10_000_000_000);
 
         const got_sb1 = try allocator.alloc(u32, M_q * MaxSel);
@@ -1491,7 +1491,7 @@ fn testQsaSuite(
             .kv_mode = abi.HIX2_KV_MODE_FP16,
             .pad = 0,
         };
-        try device.submitKernel(q, k.qsa_attn_split, .{ M_q, H_q, 8 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&split_sp), null);
+        try device.submitKernel(q, k.qsa_attn_split, .{ M_q, H_kv, 8 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&split_sp), null);
         const red_sp = abi.Hix2Qwen4QsaAttnReduceArgs{
             .partial_ml_va = pml_d.va,
             .partial_acc_va = pacc_d.va,
@@ -1535,7 +1535,7 @@ fn testQsaSuite(
             .kv_mode = abi.HIX2_KV_MODE_FP16,
             .pad = 0,
         };
-        try device.submitKernel(q, k.qsa_attn_split, .{ 2, H_q, 7 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dense_split), null);
+        try device.submitKernel(q, k.qsa_attn_split, .{ 2, H_kv, 7 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dense_split), null);
         const red_den = abi.Hix2Qwen4QsaAttnReduceArgs{
             .partial_ml_va = pml_d.va,
             .partial_acc_va = pacc_d.va,
@@ -1569,7 +1569,7 @@ fn testQsaSuite(
             .attn_scale = 1.0 / 16.0,
             .kv_mode = abi.HIX2_KV_MODE_FP16,
         };
-        try device.submitKernel(q, k.qsa_attn, .{ 2, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ref_den_args), sig);
+        try device.submitKernel(q, k.qsa_attn, .{ 2, H_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ref_den_args), sig);
         try device.waitSignal(q, sig, 5_000_000_000);
 
         const got_dn_split = try allocator.alloc(u16, 2 * H_q * D);
@@ -1736,13 +1736,13 @@ fn testQsaSuite(
             .attn_scale = 1.0 / 16.0,
             .kv_mode = abi.HIX2_KV_MODE_FP16,
         };
-        try device.submitKernel(q, k.qsa_attn, .{ M_pre, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&den_f16), null);
+        try device.submitKernel(q, k.qsa_attn, .{ M_pre, H_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&den_f16), null);
 
         var den_i8 = den_f16;
         den_i8.kv_pool_va = kv_i8_d.va;
         den_i8.out_va = out_i8_d.va;
         den_i8.kv_mode = abi.HIX2_KV_MODE_INT8_PER32;
-        try device.submitKernel(q, k.qsa_attn, .{ M_pre, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&den_i8), null);
+        try device.submitKernel(q, k.qsa_attn, .{ M_pre, H_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&den_i8), null);
 
         // 2. Sparse [M_pre..S_tot) with qsa_attn and qsa_attn_split + reduce
         const sp_off_b = M_pre * H_q * D * 2;
@@ -1767,13 +1767,13 @@ fn testQsaSuite(
             .attn_scale = 1.0 / 16.0,
             .kv_mode = abi.HIX2_KV_MODE_FP16,
         };
-        try device.submitKernel(q, k.qsa_attn, .{ M_q, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_f16), null);
+        try device.submitKernel(q, k.qsa_attn, .{ M_q, H_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sp_f16), null);
 
         var sp_i8 = sp_f16;
         sp_i8.kv_pool_va = kv_i8_d.va;
         sp_i8.out_va = out_i8_d.va + sp_off_b;
         sp_i8.kv_mode = abi.HIX2_KV_MODE_INT8_PER32;
-        try device.submitKernel(q, k.qsa_attn, .{ M_q, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_i8), null);
+        try device.submitKernel(q, k.qsa_attn, .{ M_q, H_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sp_i8), null);
 
         const sp_split_i8 = abi.Hix2Qwen4QsaAttnSplitArgs{
             .q_va = q_out_d.va + sp_off_b,
@@ -1798,7 +1798,7 @@ fn testQsaSuite(
             .kv_mode = abi.HIX2_KV_MODE_INT8_PER32,
             .pad = 0,
         };
-        try device.submitKernel(q, k.qsa_attn_split, .{ M_q, H_q, 8 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_split_i8), null);
+        try device.submitKernel(q, k.qsa_attn_split, .{ M_q, H_kv, 8 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sp_split_i8), null);
         const red_i8 = abi.Hix2Qwen4QsaAttnReduceArgs{
             .partial_ml_va = pml_d.va,
             .partial_acc_va = pacc_d.va,
@@ -2580,7 +2580,7 @@ fn testFourLayerE2E(
                 const qpa = abi.Hix2Qwen4QsaPrepArgs{ .q_gate_va = qsa_qg_d.va, .k_va = qsa_k_d.va, .v_va = qsa_v_d.va, .q_norm_w_va = qsa_qnw_d.va, .k_norm_w_va = qsa_knw_d.va, .q_out_va = qsa_q_d.va, .gate_out_va = qsa_g_d.va, .kv_pool_va = qsa_kv_d.va, .block_table_va = bt_d.va, .m_tokens = bch.m, .pos_start = bch.pos, .num_q_heads = H_q, .num_kv_heads = H_kv, .head_dim = D_qsa, .rotary_dim = 64, .block_size = 16, .rope_theta = 10_000_000.0, .eps = 1.0e-6, .kv_mode = abi.HIX2_KV_MODE_FP16 };
                 try device.submitKernel(q, k.qsa_prep, .{ bch.m, H_q + H_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null);
                 const qaa = abi.Hix2Qwen4QsaAttnArgs{ .q_va = qsa_q_d.va, .gate_va = qsa_g_d.va, .kv_pool_va = qsa_kv_d.va, .block_table_va = bt_d.va, .sel_blocks_va = 0, .sel_counts_va = 0, .out_va = qsa_o_d.va, .m_tokens = bch.m, .pos_start = bch.pos, .seq_len_total = bch.pos + bch.m, .num_q_heads = H_q, .num_kv_heads = H_kv, .head_dim = D_qsa, .block_size = 16, .compress_ratio = 4, .max_sel_blocks = 512, .use_sparse = 0, .attn_scale = 1.0 / 16.0, .kv_mode = abi.HIX2_KV_MODE_FP16 };
-                try device.submitKernel(q, k.qsa_attn, .{ bch.m, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qaa), null);
+                try device.submitKernel(q, k.qsa_attn, .{ bch.m, H_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qaa), null);
                 try submitDenseMatmul(device, q, null, k.dense_gemv, qsa_o_d.va, qsa_ow_d.va, sub_o_d.va, bch.m, H, H_q * D_qsa);
             }
 
