@@ -6,7 +6,8 @@ const pool_mod = @import("pool.zig");
 pub const ThreadPool = pool_mod.ThreadPool;
 pub const KernelVTable = isa.KernelVTable;
 
-const ROW_GRAIN: usize = 16;
+const ROW_GRAIN: usize = 32;
+const FWHT_PARALLEL_THRESH_ELEMS: usize = 32768;
 
 inline fn f16BitsToF32(b: u16) f32 {
     return @floatCast(@as(f16, @bitCast(b)));
@@ -41,7 +42,12 @@ fn fwht128TilesF16(
             }
         }
     }.run;
-    pool.parallelFor(n_tiles, 2, Ctx{ .vt = vt, .src = src_f16, .dst = dst_f16 }, work);
+    const ctx = Ctx{ .vt = vt, .src = src_f16, .dst = dst_f16 };
+    if (n < FWHT_PARALLEL_THRESH_ELEMS) {
+        work(ctx, 0, n_tiles);
+    } else {
+        pool.parallelFor(n_tiles, 16, ctx, work);
+    }
 }
 
 fn fwht128QuantI8Tiles(
@@ -81,12 +87,17 @@ fn fwht128QuantI8Tiles(
             }
         }
     }.run;
-    pool.parallelFor(n_tiles, 2, Ctx{
+    const ctx = Ctx{
         .vt = vt,
         .src = src_f16,
         .dst_i8 = dst_i8,
         .dst_scales = dst_scales,
-    }, work);
+    };
+    if (n < FWHT_PARALLEL_THRESH_ELEMS) {
+        work(ctx, 0, n_tiles);
+    } else {
+        pool.parallelFor(n_tiles, 16, ctx, work);
+    }
 }
 
 /// Computes a RAM-resident dense FP16 cold MoE expert (`down(silu(gate(x)) * up(x))`).
@@ -556,6 +567,92 @@ test "kernels_isa parity across W=4, 8, 16 against FP64 reference" {
                 }
                 try std.testing.expectApproxEqAbs(@as(f32, @floatCast(ref_acc)), gout[t * n_dim + row], 1e-4);
             }
+        }
+    }
+
+    // Verify swiglu_softcap_f16 SIMD polynomial expVec/tanhVec/siluVec parity against FP64 oracle
+    const sc_gate = try allocator.alloc(f32, n);
+    defer allocator.free(sc_gate);
+    const sc_up = try allocator.alloc(f32, n);
+    defer allocator.free(sc_up);
+    for (0..n) |i| {
+        sc_gate[i] = @floatCast((@as(f64, @floatFromInt(xs32(&rng) % 401)) - 200.0) * 0.08);
+        sc_up[i] = @floatCast((@as(f64, @floatFromInt(xs32(&rng) % 401)) - 200.0) * 0.05);
+    }
+    for (vts) |vt| {
+        vt.swiglu_softcap_f16(sc_gate.ptr, sc_up.ptr, out16.ptr, n, 7.0, 7.0);
+        for (0..n) |i| {
+            const ref_v = swigluSoftcapF64(sc_gate[i], sc_up[i], 7.0, 7.0);
+            try std.testing.expectApproxEqAbs(f16BitsToF64(f64ToF16Bits(ref_v)), f16BitsToF64(out16[i]), 5e-3);
+        }
+    }
+
+    // Verify MCxKC prefill blocking (m>=8), m=1 decode, and w8a16_gemm_row_range across W=4, 8, 16
+    const pm: usize = 37;
+    const pn: usize = 41;
+    const pk: usize = 291;
+    const px16 = try allocator.alloc(u16, pm * pk);
+    defer allocator.free(px16);
+    const px32 = try allocator.alloc(f32, pm * pk);
+    defer allocator.free(px32);
+    const pw16 = try allocator.alloc(u16, pn * pk);
+    defer allocator.free(pw16);
+    const pwu8 = try allocator.alloc(u8, pn * pk);
+    defer allocator.free(pwu8);
+    const pwsc = try allocator.alloc(f32, pn);
+    defer allocator.free(pwsc);
+    const pbias = try allocator.alloc(f32, pn);
+    defer allocator.free(pbias);
+    const po32 = try allocator.alloc(f32, pm * pn);
+    defer allocator.free(po32);
+    const po16 = try allocator.alloc(u16, pm * pn);
+    defer allocator.free(po16);
+
+    for (px16, 0..) |*v, i| {
+        const fv = (@as(f64, @floatFromInt(xs32(&rng) % 101)) - 50.0) * 0.02;
+        v.* = f64ToF16Bits(fv);
+        px32[i] = @floatCast(fv);
+    }
+    for (pw16, 0..) |*v, i| {
+        v.* = f64ToF16Bits((@as(f64, @floatFromInt(xs32(&rng) % 101)) - 50.0) * 0.02);
+        pwu8[i] = @intCast(128 + @as(i32, @intCast(xs32(&rng) % 31)) - 15);
+    }
+    for (0..pn) |r| {
+        pwsc[r] = @floatCast(0.25 + @as(f64, @floatFromInt(r % 7)) * 0.1);
+        pbias[r] = @floatCast((@as(f64, @floatFromInt(r % 11)) - 5.0) * 0.05);
+    }
+
+    for (vts) |vt| {
+        vt.gemm_f16_row_range(px16.ptr, pw16.ptr, po16.ptr, po32.ptr, pm, pk, pk, pn, 0, pn);
+        for (0..pm) |t| {
+            for (0..pn) |r| {
+                var acc_ref: f64 = 0.0;
+                for (0..pk) |j| acc_ref += f16BitsToF64(px16[t * pk + j]) * f16BitsToF64(pw16[r * pk + j]);
+                try std.testing.expectApproxEqAbs(@as(f32, @floatCast(acc_ref)), po32[t * pn + r], 2e-3);
+            }
+        }
+        vt.gemm_f32_f16w_row_range(px32.ptr, pw16.ptr, pbias.ptr, po32.ptr, pm, pk, pk, pn, 0, pn);
+        for (0..pm) |t| {
+            for (0..pn) |r| {
+                var acc_ref: f64 = pbias[r];
+                for (0..pk) |j| acc_ref += @as(f64, px32[t * pk + j]) * f16BitsToF64(pw16[r * pk + j]);
+                try std.testing.expectApproxEqAbs(@as(f32, @floatCast(acc_ref)), po32[t * pn + r], 2e-3);
+            }
+        }
+        vt.w8a16_gemm_row_range(px16.ptr, pwu8.ptr, pwsc.ptr, null, po32.ptr, pm, pk, pk, pn, 0, pn);
+        for (0..pm) |t| {
+            for (0..pn) |r| {
+                var acc_ref: f64 = 0.0;
+                for (0..pk) |j| acc_ref += f16BitsToF64(px16[t * pk + j]) * (@as(f64, @floatFromInt(pwu8[r * pk + j])) - 128.0);
+                try std.testing.expectApproxEqAbs(@as(f32, @floatCast(acc_ref * pwsc[r])), po32[t * pn + r], 2e-3);
+            }
+        }
+        // m=1 decode for w8a16 and gemm_f16
+        vt.w8a16_gemm_row_range(px16.ptr, pwu8.ptr, pwsc.ptr, null, po32.ptr, 1, pk, pk, pn, 0, pn);
+        for (0..pn) |r| {
+            var acc_ref: f64 = 0.0;
+            for (0..pk) |j| acc_ref += f16BitsToF64(px16[j]) * (@as(f64, @floatFromInt(pwu8[r * pk + j])) - 128.0);
+            try std.testing.expectApproxEqAbs(@as(f32, @floatCast(acc_ref * pwsc[r])), po32[r], 2e-3);
         }
     }
 }

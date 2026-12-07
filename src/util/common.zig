@@ -188,6 +188,15 @@ pub fn roundF16(v: f64) f64 {
     return @floatCast(h);
 }
 
+pub fn f32ToF16Bits(v: f32) u16 {
+    return @bitCast(@as(f16, @floatCast(v)));
+}
+
+pub fn roundF16F32(v: f32) f32 {
+    const h: f16 = @floatCast(v);
+    return @floatCast(h);
+}
+
 pub fn f64ToF16Bits(v: f64) u16 {
     return @bitCast(@as(f16, @floatCast(v)));
 }

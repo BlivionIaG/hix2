@@ -1,539 +1,30 @@
 //! CPU SIMD HAL backend (`hal.DeviceHAL`) backed by `cpu_isa.KernelVTable` and `cpu_pool.ThreadPool`.
 //! Executes HIX2 compute kernels directly on host memory with zero GPU/ROCm dependencies.
 const std = @import("std");
+const abi = @import("abi");
+const util = @import("util");
 const hal = @import("hal.zig");
 const cpu_isa = @import("../cpu/isa.zig");
 const cpu_pool = @import("../cpu/pool.zig");
 
 pub const CPU_GFX_TARGET: u32 = 0xFFFF_FFFF;
 
-const HIX2_HASH_MUL: u32 = 2654435761;
-const HIX2_TILE: u32 = 128;
-const HIX2_PREFILL_MAX_GEMM_SEG: usize = 6;
-const HIX2_BATCHED_DENSE_MAX_SEGS: usize = 8;
-const HIX2_LFM3_DESC_LAYERS: usize = 24;
-
-// ---------------------------------------------------------------------------
-// ABI argument structs (mirroring abi/hix2_*_abi.h)
-// ---------------------------------------------------------------------------
-
-const Hix2PingArgs = extern struct {
-    out_va: u64,
-    val: u64,
-};
-
-const Hix2Fwht128Args = extern struct {
-    x_va: u64,
-    y_va: u64,
-    num_tiles: u32,
-    col_off: u32,
-    seed: u32,
-    pad: u32,
-};
-
-const Hix2FwhtScaleArgs = extern struct {
-    x_va: u64,
-    inv_col_scale_va: u64,
-    y_va: u64,
-    m_tokens: u32,
-    k_local: u32,
-    k_pad: u32,
-    act_offset: u32,
-    col_off: u32,
-    seed: u32,
-};
-
-const Hix2GemvArgs = extern struct {
-    x_rot_va: u64,
-    w_i3_va: u64,
-    w_i4_va: u64,
-    w_i2_va: u64,
-    row_scale_va: u64,
-    row_id_va: u64,
-    cb2_va: u64,
-    cb4_va: u64,
-    out_va: u64,
-    cb3_pack: [4]u32,
-    m_tokens: u32,
-    r_total: u32,
-    c3: u32,
-    c4: u32,
-    c2: u32,
-    k_pad: u32,
-};
-
-const Hix2BlitCopyArgs = extern struct {
-    dst_va: u64,
-    src_va: u64,
-    nbytes: u64,
-};
-
-const Hix2BlitDesc = extern struct {
-    dst_va: u64,
-    src_va: u64,
-    nbytes: u64,
-    flags: u64,
-};
-
-const Hix2BlitBatchArgs = extern struct {
-    descs_va: u64,
-    count_va: u64,
-    max_descs: u32,
-    pad: u32,
-};
-
-const Hix2RmsNormArgs = extern struct {
-    x0_va: u64,
-    x1_va: u64,
-    weight_va: u64,
-    out_f16_va: u64,
-    out_f32_va: u64,
-    m_tokens: u32,
-    hidden_size: u32,
-    eps: f32,
-    pad: u32,
-};
-
-const Hix2DenseGemvArgs = extern struct {
-    x_va: u64,
-    w_va: u64,
-    out_f16_va: u64,
-    out_f32_va: u64,
-    m_tokens: u32,
-    n_rows: u32,
-    k_cols: u32,
-    use_slc: u32,
-};
-
-const Hix2MoeAccumArgs = extern struct {
-    expert_outs_va: u64,
-    topk_weights_va: u64,
-    out_f32_va: u64,
-    m_tokens: u32,
-    hidden_size: u32,
-    top_k: u32,
-    pad: u32,
-};
-
-const Hix2DenseGemmSeg = extern struct {
-    x_va: u64,
-    w_va: u64,
-    out_va: u64,
-    g_begin: u32,
-    g_end: u32,
-    n_rows: u32,
-    ldx: u32,
-    ldo: u32,
-    out_f32: u32,
-};
-
-const Hix2DenseGemmArgs = extern struct {
-    seg: [HIX2_PREFILL_MAX_GEMM_SEG]Hix2DenseGemmSeg,
-    m_tokens: u32,
-    k_cols: u32,
-    n_seg: u32,
-    pad: u32,
-};
-
-const Hix2BatchedDenseSeg = extern struct {
-    x_va: u64,
-    w_va: u64,
-    w_scale_va: u64,
-    out_va: u64,
-    n_rows: u32,
-    ldx: u32,
-    ldo: u32,
-    out_f32: u32,
-};
-
-const Hix2BatchedDenseMultiArgs = extern struct {
-    segs: [HIX2_BATCHED_DENSE_MAX_SEGS]Hix2BatchedDenseSeg,
-    num_segs: u32,
-    m_batch: u32,
-    k_cols: u32,
-    use_slc: u32,
-};
-
-const Hix2SoftcapArgmaxArgs = extern struct {
-    logits_va: u64,
-    out_tok_va: u64,
-    vocab_size: u32,
-    softcap: f32,
-};
-
-const Hix2SoftcapArgmaxValArgs = extern struct {
-    logits_va: u64,
-    out_val_va: u64,
-    out_idx_va: u64,
-    vocab_size: u32,
-    softcap: f32,
-};
-
-const Hix2BatchedSoftcapArgmaxArgs = extern struct {
-    logits_va: u64,
-    out_tok_va: u64,
-    m_batch: u32,
-    vocab_size: u32,
-    softcap: f32,
-    pad: u32,
-};
-
-const Hix2SoftcapArgmaxPartArgs = extern struct {
-    logits_va: u64,
-    part_val_va: u64,
-    part_idx_va: u64,
-    vocab_size: u32,
-    softcap: f32,
-};
-
-const Hix2SoftcapArgmaxFinalArgs = extern struct {
-    part_val_va: u64,
-    part_idx_va: u64,
-    out_tok_va: u64,
-    out_val_va: u64,
-    num_parts: u32,
-    pad: u32,
-};
-
-const Hix2CopyF32Args = extern struct {
-    src_va: u64,
-    dst_va: u64,
-    count: u32,
-    pad: u32,
-};
-
-const Hix2CopyBytesU32Args = extern struct {
-    src_va: u64,
-    dst_va: u64,
-    count_u32: u32,
-    pad: u32,
-};
-
-const Hix2BatchCopyDesc = extern struct {
-    src_va: u64,
-    dst_va: u64,
-    count_u32: u32,
-    pad: u32,
-};
-
-const Hix2BatchCopyArgs = extern struct {
-    descs_va: u64,
-    num_descs: u32,
-    pad: u32,
-};
-
-const Hix2SampleLogitsArgs = extern struct {
-    logits_va: u64,
-    out_tok_va: u64,
-    vocab_size: u32,
-    top_k: u32,
-    softcap: f32,
-    temperature: f32,
-    top_p: f32,
-    rand_u01: f32,
-};
-
-const Hix2Lfm3RmsNormArgs = extern struct {
-    x_va: u64,
-    w_va: u64,
-    resid_va: u64,
-    out_va: u64,
-    hidden: u32,
-    eps: f32,
-};
-
-const Hix2Lfm3PostAddRmsNormArgs = extern struct {
-    x_va: u64,
-    w_post_va: u64,
-    resid_va: u64,
-    w_next_va: u64,
-    out_next_va: u64,
-    hidden: u32,
-    eps: f32,
-};
-
-const Hix2Lfm3SwigluArgs = extern struct {
-    a_va: u64,
-    b_va: u64,
-    out_va: u64,
-    n: u64,
-};
-
-const Hix2Lfm3SeqDesc = extern struct {
-    conv_state: [HIX2_LFM3_DESC_LAYERS]u64,
-    k_cache: [HIX2_LFM3_DESC_LAYERS]u64,
-    v_cache: [HIX2_LFM3_DESC_LAYERS]u64,
-    block_table: u64,
-    start_pos: u32,
-    pad: u32,
-};
-
-const Hix2Lfm3ShortConvArgs = extern struct {
-    bcx_va: u64,
-    w_va: u64,
-    state_va: u64,
-    out_va: u64,
-    hidden: u32,
-    m_tokens: u32,
-    ksize: u32,
-    update_state: u32,
-    desc_va: u64,
-    layer: u32,
-    pad: u32,
-};
-
-const Hix2Lfm3QkPrepArgs = extern struct {
-    q_va: u64,
-    k_va: u64,
-    v_va: u64,
-    q_norm_w_va: u64,
-    k_norm_w_va: u64,
-    q_out_va: u64,
-    k_cache_va: u64,
-    v_cache_va: u64,
-    block_table_va: u64,
-    page_size: u32,
-    start_pos: u32,
-    n_q: u32,
-    n_kv: u32,
-    head_dim: u32,
-    rope_angles: u32,
-    rope_theta: f32,
-    eps: f32,
-    desc_va: u64,
-    layer: u32,
-    pad: u32,
-};
-
-const Hix2Lfm3AttnArgs = extern struct {
-    q_va: u64,
-    k_cache_va: u64,
-    v_cache_va: u64,
-    gate_va: u64,
-    out_va: u64,
-    block_table_va: u64,
-    partial_va: u64,
-    page_size: u32,
-    start_pos: u32,
-    n_q: u32,
-    n_kv: u32,
-    head_dim: u32,
-    window: u32,
-    m_tokens: u32,
-    n_splits: u32,
-    desc_va: u64,
-    layer: u32,
-    pad: u32,
-};
-
-const Hix2Lfm3EmbedArgs = extern struct {
-    embed_va: u64,
-    ids_va: u64,
-    out_va: u64,
-    hidden: u32,
-    m_tokens: u32,
-};
-
-const Hix2Lfm3AddArgs = extern struct {
-    a_va: u64,
-    b_va: u64,
-    out_va: u64,
-    n: u64,
-};
-
-const Hix2Lfm3LayerNormArgs = extern struct {
-    x_va: u64,
-    w_va: u64,
-    b_va: u64,
-    out_va: u64,
-    width: u32,
-    eps: f32,
-};
-
-const Hix2Lfm3BiasActArgs = extern struct {
-    x_va: u64,
-    bias_va: u64,
-    out_va: u64,
-    n: u64,
-    width: u32,
-    act: u32,
-};
-
-const Hix2Lfm3VConvArgs = extern struct {
-    bcx_va: u64,
-    w_va: u64,
-    out_va: u64,
-    channels: u32,
-    grid_h: u32,
-    grid_w: u32,
-    tokens_per_frame: u32,
-};
-
-const Hix2Lfm3VQkPrepArgs = extern struct {
-    q_va: u64,
-    k_va: u64,
-    q_norm_w_va: u64,
-    k_norm_w_va: u64,
-    n_q: u32,
-    n_kv: u32,
-    head_dim: u32,
-    grid_h: u32,
-    grid_w: u32,
-    tokens_per_frame: u32,
-    rope_theta: f32,
-    eps: f32,
-};
-
-const Hix2Lfm3VAttnArgs = extern struct {
-    q_va: u64,
-    k_va: u64,
-    v_va: u64,
-    out_va: u64,
-    n_q: u32,
-    n_kv: u32,
-    head_dim: u32,
-    tokens_per_frame: u32,
-};
-
-const Hix2Lfm3Nv12ToRgbArgs = extern struct {
-    y_va: u64,
-    uv_va: u64,
-    rgb_va: u64,
-    width: u32,
-    height: u32,
-    y_pitch: u32,
-    uv_pitch: u32,
-    is_gray: u32,
-    pad: u32,
-};
-
-const Hix2Lfm3ResizeArgs = extern struct {
-    src_va: u64,
-    dst_va: u64,
-    in_w: u32,
-    in_h: u32,
-    out_w: u32,
-    out_h: u32,
-    t_mode: u32,
-    pad: u32,
-};
-
-const Hix2Lfm3MelArgs = extern struct {
-    pcm_va: u64,
-    dft_va: u64,
-    fb_va: u64,
-    out_va: u64,
-    n_frames: u32,
-    hop: u32,
-    win: u32,
-    n_bins: u32,
-    n_mels: u32,
-    pad: u32,
-};
-
-const Hix2Lfm3DsInArgs = extern struct {
-    in_va: u64,
-    w_va: u64,
-    b_va: u64,
-    out_va: u64,
-    in_h: u32,
-    in_w: u32,
-    out_h: u32,
-    out_w: u32,
-    channels: u32,
-    pad: u32,
-};
-
-const Hix2Lfm3DsDwArgs = extern struct {
-    in_va: u64,
-    w_va: u64,
-    b_va: u64,
-    out_va: u64,
-    in_h: u32,
-    in_w: u32,
-    out_h: u32,
-    out_w: u32,
-    channels: u32,
-    pad: u32,
-};
-
-const Hix2Lfm3DsFlattenArgs = extern struct {
-    in_va: u64,
-    out_va: u64,
-    h: u32,
-    w: u32,
-    channels: u32,
-    pad: u32,
-};
-
-const Hix2Lfm3AQkPrepArgs = extern struct {
-    q_va: u64,
-    k_va: u64,
-    q_norm_w_va: u64,
-    k_norm_w_va: u64,
-    n_q: u32,
-    n_kv: u32,
-    head_dim: u32,
-    tokens: u32,
-    rope_theta: f32,
-    eps: f32,
-};
-
-const Hix2Lfm3AAttnArgs = extern struct {
-    q_va: u64,
-    k_va: u64,
-    v_va: u64,
-    out_va: u64,
-    n_q: u32,
-    n_kv: u32,
-    head_dim: u32,
-    tokens: u32,
-    window: u32,
-    causal: u32,
-    gate_va: u64,
-};
-
-const Hix2Lfm3DepthZArgs = extern struct {
-    s_va: u64,
-    mask_va: u64,
-    codes_va: u64,
-    out_va: u64,
-    emb_va: [12]u64,
-    width: u32,
-    pad: u32,
-};
-
-const Hix2Lfm3CodebookSumArgs = extern struct {
-    table_va: u64,
-    codes_va: u64,
-    out_va: u64,
-    hidden: u32,
-    n: u32,
-    vocab: u32,
-    pad: u32,
-};
-
-const Hix2Lfm3RepeatRowsArgs = extern struct {
-    in_va: u64,
-    out_va: u64,
-    rows: u32,
-    cols: u32,
-    rep: u32,
-    pad: u32,
-};
-
 comptime {
-    if (@sizeOf(Hix2PingArgs) != 16) @compileError("Hix2PingArgs size mismatch");
-    if (@sizeOf(Hix2Fwht128Args) != 32) @compileError("Hix2Fwht128Args size mismatch");
-    if (@sizeOf(Hix2FwhtScaleArgs) != 48) @compileError("Hix2FwhtScaleArgs size mismatch");
-    if (@sizeOf(Hix2GemvArgs) != 112) @compileError("Hix2GemvArgs size mismatch");
-    if (@sizeOf(Hix2BlitDesc) != 32) @compileError("Hix2BlitDesc size mismatch");
-    if (@sizeOf(Hix2BlitBatchArgs) != 24) @compileError("Hix2BlitBatchArgs size mismatch");
-    if (@sizeOf(Hix2DenseGemmSeg) != 48) @compileError("Hix2DenseGemmSeg size mismatch");
-    if (@sizeOf(Hix2DenseGemmArgs) != 304) @compileError("Hix2DenseGemmArgs size mismatch");
-    if (@sizeOf(Hix2BatchedDenseMultiArgs) != 400) @compileError("Hix2BatchedDenseMultiArgs size mismatch");
-    if (@sizeOf(Hix2Lfm3SeqDesc) != 592) @compileError("Hix2Lfm3SeqDesc size mismatch");
-    if (@sizeOf(Hix2Lfm3AAttnArgs) != 64) @compileError("Hix2Lfm3AAttnArgs size mismatch");
+    if (@sizeOf(abi.Hix2PingArgs) != 16) @compileError("Hix2PingArgs size mismatch");
+    if (@sizeOf(abi.Hix2Fwht128Args) != 32) @compileError("Hix2Fwht128Args size mismatch");
+    if (@sizeOf(abi.Hix2FwhtScaleArgs) != 48) @compileError("Hix2FwhtScaleArgs size mismatch");
+    if (@sizeOf(abi.Hix2GemvArgs) != 112) @compileError("Hix2GemvArgs size mismatch");
+    if (@sizeOf(abi.Hix2BlitCopyArgs) != 24) @compileError("Hix2BlitCopyArgs size mismatch");
+    if (@offsetOf(abi.Hix2BlitCopyArgs, "dst_va") != 0 or
+        @offsetOf(abi.Hix2BlitCopyArgs, "src_va") != 8 or
+        @offsetOf(abi.Hix2BlitCopyArgs, "nbytes") != 16) @compileError("Hix2BlitCopyArgs layout mismatch");
+    if (@sizeOf(abi.Hix2BlitDesc) != 32) @compileError("Hix2BlitDesc size mismatch");
+    if (@sizeOf(abi.Hix2BlitBatchArgs) != 24) @compileError("Hix2BlitBatchArgs size mismatch");
+    if (@sizeOf(abi.Hix2DenseGemmSeg) != 48) @compileError("Hix2DenseGemmSeg size mismatch");
+    if (@sizeOf(abi.Hix2DenseGemmArgs) != 304) @compileError("Hix2DenseGemmArgs size mismatch");
+    if (@sizeOf(abi.Hix2BatchedDenseMultiArgs) != 400) @compileError("Hix2BatchedDenseMultiArgs size mismatch");
+    if (@sizeOf(abi.Hix2Lfm3SeqDesc) != 592) @compileError("Hix2Lfm3SeqDesc size mismatch");
+    if (@sizeOf(abi.Hix2Lfm3AAttnArgs) != 64) @compileError("Hix2Lfm3AAttnArgs size mismatch");
 }
 
 // ---------------------------------------------------------------------------
@@ -670,17 +161,9 @@ const SpinLock = struct {
     }
 };
 
-inline fn f16ToF32(b: u16) f32 {
-    return @floatCast(@as(f16, @bitCast(b)));
-}
-
-inline fn f32ToF16Bits(v: f32) u16 {
-    return @bitCast(@as(f16, @floatCast(v)));
-}
-
-inline fn roundF16(v: f32) f32 {
-    return f16ToF32(f32ToF16Bits(v));
-}
+const f16ToF32 = util.common.f16BitsToF32;
+const f32ToF16Bits = util.common.f32ToF16Bits;
+const roundF16 = util.common.roundF16F32;
 
 inline fn sigmoidF16(x: f32) f32 {
     return roundF16(1.0 / (1.0 + @exp(-x)));
@@ -719,7 +202,7 @@ fn readArgsMin(comptime T: type, min_bytes: usize, bytes: []const u8) hal.Error!
 }
 
 inline fn pwSbit(seed: u32, idx: u32) u32 {
-    return ((seed ^ idx) *% HIX2_HASH_MUL) & 0x8000_0000;
+    return ((seed ^ idx) *% abi.HIX2_HASH_MUL) & 0x8000_0000;
 }
 
 inline fn xorSign(v: f32, sbit: u32) f32 {
@@ -1057,7 +540,7 @@ pub const CpuHal = struct {
             count = @min(count, dev_cnt);
         }
         if (count > 0 and descs_va != 0) {
-            const descs = ptrFromVa([*]const Hix2BlitDesc, descs_va)[0..count];
+            const descs = ptrFromVa([*]const abi.Hix2BlitDesc, descs_va)[0..count];
             for (descs) |d| {
                 if (d.nbytes == 0) continue;
                 const n: usize = @intCast(d.nbytes);
@@ -1150,38 +633,38 @@ pub const CpuHal = struct {
     fn dispatchKernel(self: *CpuHal, id: CpuKernelId, grid: [3]u32, ka: []const u8) hal.Error!void {
         switch (id) {
             .doorbell_ping => {
-                const a = try readArgs(Hix2PingArgs, ka);
+                const a = try readArgs(abi.Hix2PingArgs, ka);
                 ptrFromVa(*volatile u64, a.out_va).* = a.val + 1;
             },
             .fwht128_f16 => {
-                const a = try readArgs(Hix2Fwht128Args, ka);
+                const a = try readArgs(abi.Hix2Fwht128Args, ka);
                 self.opFwht128(a);
             },
             .fwht128_scale_f16 => {
-                const a = try readArgs(Hix2FwhtScaleArgs, ka);
+                const a = try readArgs(abi.Hix2FwhtScaleArgs, ka);
                 self.opFwht128Scale(a);
             },
             .hi2_gemv_f16 => {
-                const a = try readArgs(Hix2GemvArgs, ka);
+                const a = try readArgs(abi.Hix2GemvArgs, ka);
                 try self.opHi2Gemv(a);
             },
             .blit_copy => {
-                const a = try readArgs(Hix2BlitCopyArgs, ka);
+                const a = try readArgs(abi.Hix2BlitCopyArgs, ka);
                 if (a.nbytes > 0) {
                     const n: usize = @intCast(a.nbytes);
                     std.mem.copyForwards(u8, ptrFromVa([*]u8, a.dst_va)[0..n], ptrFromVa([*]const u8, a.src_va)[0..n]);
                 }
             },
             .blit_batch => {
-                const a = try readArgs(Hix2BlitBatchArgs, ka);
+                const a = try readArgs(abi.Hix2BlitBatchArgs, ka);
                 try submitCopyBatchAsync(self, .{ .dev_idx = 0, .idx = 0 }, a.descs_va, a.count_va, a.max_descs, null);
             },
             .rms_norm_f32_to_f16 => {
-                const a = try readArgs(Hix2RmsNormArgs, ka);
+                const a = try readArgs(abi.Hix2RmsNormArgs, ka);
                 self.opRmsNormF32(a);
             },
             .dense_gemv_f16 => {
-                const a = try readArgs(Hix2DenseGemvArgs, ka);
+                const a = try readArgs(abi.Hix2DenseGemvArgs, ka);
                 if (a.m_tokens > 0 and a.n_rows > 0) {
                     self.gemmRowRangeParallel(
                         ptrFromVa([*]const u16, a.x_va),
@@ -1197,35 +680,35 @@ pub const CpuHal = struct {
                 }
             },
             .batched_dense_multi => {
-                const a = try readArgs(Hix2BatchedDenseMultiArgs, ka);
-                try self.opBatchedDenseMulti(a);
+                const a = try readArgs(abi.Hix2BatchedDenseMultiArgs, ka);
+                self.opBatchedDenseMulti(a);
             },
             .dense_gemm_128x128, .dense_gemm_64x128 => {
-                const a = try readArgs(Hix2DenseGemmArgs, ka);
+                const a = try readArgs(abi.Hix2DenseGemmArgs, ka);
                 self.opDenseGemm(a);
             },
             .moe_weighted_accum_f32, .moe_weighted_sum_f32 => {
-                const a = try readArgsMin(Hix2MoeAccumArgs, 36, ka);
+                const a = try readArgsMin(abi.Hix2MoeAccumArgs, 36, ka);
                 self.opMoeWeightedAccum(a);
             },
             .copy_f32 => {
-                const a = try readArgsMin(Hix2CopyF32Args, 20, ka);
+                const a = try readArgsMin(abi.Hix2CopyF32Args, 20, ka);
                 if (a.count > 0) {
                     const n: usize = @as(usize, a.count) * @sizeOf(f32);
                     std.mem.copyForwards(u8, ptrFromVa([*]u8, a.dst_va)[0..n], ptrFromVa([*]const u8, a.src_va)[0..n]);
                 }
             },
             .copy_bytes_u32 => {
-                const a = try readArgsMin(Hix2CopyBytesU32Args, 20, ka);
+                const a = try readArgsMin(abi.Hix2CopyBytesU32Args, 20, ka);
                 if (a.count_u32 > 0) {
                     const n: usize = @as(usize, a.count_u32) * @sizeOf(u32);
                     std.mem.copyForwards(u8, ptrFromVa([*]u8, a.dst_va)[0..n], ptrFromVa([*]const u8, a.src_va)[0..n]);
                 }
             },
             .batch_copy_u32 => {
-                const a = try readArgsMin(Hix2BatchCopyArgs, 12, ka);
+                const a = try readArgsMin(abi.Hix2BatchCopyArgs, 12, ka);
                 if (a.num_descs > 0 and a.descs_va != 0) {
-                    const descs = ptrFromVa([*]const Hix2BatchCopyDesc, a.descs_va)[0..a.num_descs];
+                    const descs = ptrFromVa([*]const abi.Hix2BatchCopyDesc, a.descs_va)[0..a.num_descs];
                     for (descs) |d| {
                         const n: usize = @as(usize, d.count_u32) * @sizeOf(u32);
                         if (n == 0) continue;
@@ -1239,142 +722,142 @@ pub const CpuHal = struct {
                 }
             },
             .softcap_argmax_f32 => {
-                const a = try readArgs(Hix2SoftcapArgmaxArgs, ka);
+                const a = try readArgs(abi.Hix2SoftcapArgmaxArgs, ka);
                 if (a.vocab_size > 0) {
-                    const res = softcapArgmaxSlice(ptrFromVa([*]f32, a.logits_va)[0..a.vocab_size], a.softcap);
+                    const res = softcapArgmaxSlice(ptrFromVa([*]const f32, a.logits_va)[0..a.vocab_size], a.softcap);
                     ptrFromVa(*u32, a.out_tok_va).* = res.idx;
                 }
             },
             .softcap_argmax_val_f32 => {
-                const a = try readArgs(Hix2SoftcapArgmaxValArgs, ka);
+                const a = try readArgs(abi.Hix2SoftcapArgmaxValArgs, ka);
                 if (a.vocab_size > 0) {
-                    const res = softcapArgmaxSlice(ptrFromVa([*]f32, a.logits_va)[0..a.vocab_size], a.softcap);
+                    const res = softcapArgmaxSlice(ptrFromVa([*]const f32, a.logits_va)[0..a.vocab_size], a.softcap);
                     if (a.out_val_va != 0) ptrFromVa(*f32, a.out_val_va).* = res.val;
                     if (a.out_idx_va != 0) ptrFromVa(*u32, a.out_idx_va).* = res.idx;
                 }
             },
             .batched_softcap_argmax => {
-                const a = try readArgs(Hix2BatchedSoftcapArgmaxArgs, ka);
+                const a = try readArgs(abi.Hix2BatchedSoftcapArgmaxArgs, ka);
                 self.opBatchedSoftcapArgmax(a);
             },
             .softcap_argmax_part_f32 => {
-                const a = try readArgs(Hix2SoftcapArgmaxPartArgs, ka);
+                const a = try readArgs(abi.Hix2SoftcapArgmaxPartArgs, ka);
                 self.opSoftcapArgmaxPart(a, grid[0]);
             },
             .softcap_argmax_final_f32 => {
-                const a = try readArgs(Hix2SoftcapArgmaxFinalArgs, ka);
+                const a = try readArgs(abi.Hix2SoftcapArgmaxFinalArgs, ka);
                 opSoftcapArgmaxFinal(a);
             },
             .sample_logits_f32 => {
-                const a = try readArgs(Hix2SampleLogitsArgs, ka);
+                const a = try readArgs(abi.Hix2SampleLogitsArgs, ka);
                 opSampleLogits(a);
             },
             .lfm3_embed_gather_f16 => {
-                const a = try readArgs(Hix2Lfm3EmbedArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3EmbedArgs, ka);
                 self.opLfm3EmbedGather(a);
             },
             .lfm3_rmsnorm_f16 => {
-                const a = try readArgs(Hix2Lfm3RmsNormArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3RmsNormArgs, ka);
                 self.opLfm3RmsNorm(a, grid[0]);
             },
             .lfm3_post_add_rmsnorm_f16 => {
-                const a = try readArgs(Hix2Lfm3PostAddRmsNormArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3PostAddRmsNormArgs, ka);
                 self.opLfm3PostAddRmsNorm(a, grid[0]);
             },
             .lfm3_add_f16 => {
-                const a = try readArgs(Hix2Lfm3AddArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3AddArgs, ka);
                 self.opLfm3Add(a);
             },
             .lfm3_layernorm_f16 => {
-                const a = try readArgs(Hix2Lfm3LayerNormArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3LayerNormArgs, ka);
                 self.opLfm3LayerNorm(a, grid[0]);
             },
             .lfm3_bias_act_f16 => {
-                const a = try readArgs(Hix2Lfm3BiasActArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3BiasActArgs, ka);
                 self.opLfm3BiasAct(a);
             },
             .lfm3_swiglu_f16 => {
-                const a = try readArgs(Hix2Lfm3SwigluArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3SwigluArgs, ka);
                 self.opLfm3Swiglu(a);
             },
             .lfm3_short_conv_f16 => {
-                const a = try readArgs(Hix2Lfm3ShortConvArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3ShortConvArgs, ka);
                 self.opLfm3ShortConv(a, grid[1]);
             },
             .lfm3_qk_prep_f16 => {
-                const a = try readArgs(Hix2Lfm3QkPrepArgs, ka);
-                self.opLfm3QkPrep(a, grid[0]);
+                const a = try readArgs(abi.Hix2Lfm3QkPrepArgs, ka);
+                try self.opLfm3QkPrep(a, grid[0]);
             },
             .lfm3_attn_split_f16 => {
-                const a = try readArgs(Hix2Lfm3AttnArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3AttnArgs, ka);
                 try self.opLfm3AttnSplit(a);
             },
             .lfm3_attn_combine_f16 => {
-                const a = try readArgs(Hix2Lfm3AttnArgs, ka);
-                self.opLfm3AttnCombine(a);
+                const a = try readArgs(abi.Hix2Lfm3AttnArgs, ka);
+                try self.opLfm3AttnCombine(a);
             },
             .lfm3_attn_tiled_f16 => {
-                const a = try readArgs(Hix2Lfm3AttnArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3AttnArgs, ka);
                 try self.opLfm3AttnTiled(a);
             },
             .lfm3_vconv_f16 => {
-                const a = try readArgs(Hix2Lfm3VConvArgs, ka);
-                self.opLfm3VConv(a, grid[0]);
+                const a = try readArgs(abi.Hix2Lfm3VConvArgs, ka);
+                try self.opLfm3VConv(a, grid[0]);
             },
             .lfm3_vqk_prep_f16 => {
-                const a = try readArgs(Hix2Lfm3VQkPrepArgs, ka);
-                self.opLfm3VQkPrep(a, grid[0]);
+                const a = try readArgs(abi.Hix2Lfm3VQkPrepArgs, ka);
+                try self.opLfm3VQkPrep(a, grid[0]);
             },
             .lfm3_vattn_f16 => {
-                const a = try readArgs(Hix2Lfm3VAttnArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3VAttnArgs, ka);
                 try self.opLfm3VAttn(a, grid[2]);
             },
             .lfm3_nv12_to_rgb => {
-                const a = try readArgs(Hix2Lfm3Nv12ToRgbArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3Nv12ToRgbArgs, ka);
                 self.opLfm3Nv12ToRgb(a);
             },
             .lfm3_resize_h => {
-                const a = try readArgs(Hix2Lfm3ResizeArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3ResizeArgs, ka);
                 try self.opLfm3ResizeH(a);
             },
             .lfm3_resize_v_patchify => {
-                const a = try readArgs(Hix2Lfm3ResizeArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3ResizeArgs, ka);
                 try self.opLfm3ResizeVPatchify(a);
             },
             .lfm3_mel_f16 => {
-                const a = try readArgs(Hix2Lfm3MelArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3MelArgs, ka);
                 try self.opLfm3Mel(a);
             },
             .lfm3_ds_in_f16 => {
-                const a = try readArgs(Hix2Lfm3DsInArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3DsInArgs, ka);
                 self.opLfm3DsIn(a);
             },
             .lfm3_ds_dw_f16 => {
-                const a = try readArgs(Hix2Lfm3DsDwArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3DsDwArgs, ka);
                 self.opLfm3DsDw(a);
             },
             .lfm3_ds_flatten_f16 => {
-                const a = try readArgs(Hix2Lfm3DsFlattenArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3DsFlattenArgs, ka);
                 self.opLfm3DsFlatten(a);
             },
             .lfm3_aqk_prep_f16 => {
-                const a = try readArgs(Hix2Lfm3AQkPrepArgs, ka);
-                self.opLfm3AQkPrep(a);
+                const a = try readArgs(abi.Hix2Lfm3AQkPrepArgs, ka);
+                try self.opLfm3AQkPrep(a);
             },
             .lfm3_aattn_f16 => {
-                const a = try readArgs(Hix2Lfm3AAttnArgs, ka);
-                self.opLfm3AAttn(a);
+                const a = try readArgs(abi.Hix2Lfm3AAttnArgs, ka);
+                try self.opLfm3AAttn(a);
             },
             .lfm3_depth_z_f16 => {
-                const a = try readArgs(Hix2Lfm3DepthZArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3DepthZArgs, ka);
                 self.opLfm3DepthZ(a);
             },
             .lfm3_codebook_sum_f16 => {
-                const a = try readArgs(Hix2Lfm3CodebookSumArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3CodebookSumArgs, ka);
                 try self.opLfm3CodebookSum(a);
             },
             .lfm3_repeat_rows_f16 => {
-                const a = try readArgs(Hix2Lfm3RepeatRowsArgs, ka);
+                const a = try readArgs(abi.Hix2Lfm3RepeatRowsArgs, ka);
                 self.opLfm3RepeatRows(a);
             },
         }
@@ -1385,8 +868,8 @@ pub const CpuHal = struct {
     // -----------------------------------------------------------------------
 
     fn runFwht128Tile(self: *CpuHal, x_row: [*]const u16, inv_cs: ?[*]const u16, y_tile: [*]u16, act_offset: u32, act_end: u32, tile_col: u32, col_off: u32, seed: u32) void {
-        var buf: [HIX2_TILE]f32 align(64) = undefined;
-        for (0..HIX2_TILE) |j| {
+        var buf: [abi.HIX2_TILE]f32 align(64) = undefined;
+        for (0..abi.HIX2_TILE) |j| {
             const c = tile_col + @as(u32, @intCast(j));
             if (c >= act_offset and c < act_end) {
                 var fv = f16ToF32(x_row[c - act_offset]);
@@ -1397,12 +880,12 @@ pub const CpuHal = struct {
             }
         }
         self.vt.fwht128_f32(&buf, 1.0);
-        for (0..HIX2_TILE) |j| {
+        for (0..abi.HIX2_TILE) |j| {
             y_tile[j] = f32ToF16Bits(buf[j]);
         }
     }
 
-    fn opFwht128(self: *CpuHal, a: Hix2Fwht128Args) void {
+    fn opFwht128(self: *CpuHal, a: abi.Hix2Fwht128Args) void {
         if (a.num_tiles == 0) return;
         const x = ptrFromVa([*]const u16, a.x_va);
         const y = ptrFromVa([*]u16, a.y_va);
@@ -1417,15 +900,15 @@ pub const CpuHal = struct {
         self.pool.parallelFor(a.num_tiles, 4, ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
                 for (start..end) |t| {
-                    const base = t * HIX2_TILE;
-                    c.hal.runFwht128Tile(c.x + base, null, c.y + base, 0, HIX2_TILE, 0, c.col_off + @as(u32, @intCast(base)), c.seed);
+                    const base = t * abi.HIX2_TILE;
+                    c.hal.runFwht128Tile(c.x + base, null, c.y + base, 0, abi.HIX2_TILE, 0, c.col_off + @as(u32, @intCast(base)), c.seed);
                 }
             }
         }.work);
     }
 
-    fn opFwht128Scale(self: *CpuHal, a: Hix2FwhtScaleArgs) void {
-        const tiles_per_tok = a.k_pad / HIX2_TILE;
+    fn opFwht128Scale(self: *CpuHal, a: abi.Hix2FwhtScaleArgs) void {
+        const tiles_per_tok = a.k_pad / abi.HIX2_TILE;
         const total = @as(usize, a.m_tokens) * tiles_per_tok;
         if (total == 0) return;
         const x = ptrFromVa([*]const u16, a.x_va);
@@ -1436,7 +919,7 @@ pub const CpuHal = struct {
             x: [*]const u16,
             ics: ?[*]const u16,
             y: [*]u16,
-            a: Hix2FwhtScaleArgs,
+            a: abi.Hix2FwhtScaleArgs,
             tiles_per_tok: usize,
         };
         const ctx = Ctx{ .hal = self, .x = x, .ics = ics, .y = y, .a = a, .tiles_per_tok = tiles_per_tok };
@@ -1446,7 +929,7 @@ pub const CpuHal = struct {
                 for (start..end) |idx| {
                     const m = idx / c.tiles_per_tok;
                     const t = idx % c.tiles_per_tok;
-                    const tile_col: u32 = @intCast(t * HIX2_TILE);
+                    const tile_col: u32 = @intCast(t * abi.HIX2_TILE);
                     c.hal.runFwht128Tile(
                         c.x + m * c.a.k_local,
                         c.ics,
@@ -1476,8 +959,67 @@ pub const CpuHal = struct {
         return cb3;
     }
 
-    fn opHi2Gemv(self: *CpuHal, a: Hix2GemvArgs) hal.Error!void {
+    fn dequantHi2RowChunk(
+        br: usize,
+        k_off: usize,
+        k_len: usize,
+        c3: u32,
+        c4: u32,
+        c3_p: u32,
+        c4_p: u32,
+        c2_p: u32,
+        w_i3: ?[*]const u32,
+        w_i4: ?[*]const u32,
+        w_i2: ?[*]const u32,
+        cb2: [4]u16,
+        cb3: [8]u16,
+        cb4: [16]u16,
+        w_out: []u16,
+    ) void {
+        if (br < c3) {
+            const w3 = w_i3.?;
+            const g0 = k_off / 32;
+            const ng = k_len / 32;
+            for (0..ng) |gi| {
+                const g = g0 + gi;
+                const w0 = w3[(g * 3 + 0) * c3_p + br];
+                const w1 = w3[(g * 3 + 1) * c3_p + br];
+                const s32 = w3[(g * 3 + 2) * c3_p + br];
+                for (0..32) |i| {
+                    const mag: u32 = if (i < 16) (w0 >> @intCast(2 * i)) & 3 else (w1 >> @intCast(2 * (i - 16))) & 3;
+                    const sign = ((s32 >> @intCast(i)) & 1) != 0;
+                    const code: usize = if (sign) (3 - mag) else (4 + mag);
+                    w_out[gi * 32 + i] = cb3[code];
+                }
+            }
+        } else if (br < c3 + c4) {
+            const r = br - c3;
+            const w4 = w_i4.?;
+            const wi0 = k_off / 8;
+            const nw = k_len / 8;
+            for (0..nw) |wi| {
+                const w = w4[(wi0 + wi) * c4_p + r];
+                for (0..8) |j| {
+                    w_out[wi * 8 + j] = cb4[@intCast((w >> @intCast(4 * j)) & 0xF)];
+                }
+            }
+        } else {
+            const r = br - c3 - c4;
+            const w2 = w_i2.?;
+            const wi0 = k_off / 16;
+            const nw = k_len / 16;
+            for (0..nw) |wi| {
+                const w = w2[(wi0 + wi) * c2_p + r];
+                for (0..16) |j| {
+                    w_out[wi * 16 + j] = cb2[@intCast((w >> @intCast(2 * j)) & 3)];
+                }
+            }
+        }
+    }
+
+    fn opHi2Gemv(self: *CpuHal, a: abi.Hix2GemvArgs) hal.Error!void {
         if (a.m_tokens == 0 or a.r_total == 0 or a.k_pad == 0) return;
+        if ((a.k_pad % 32) != 0) return error.Unsupported;
         const cb3 = unpackCb3FromPack(a.cb3_pack);
         const cb2 = ptrFromVa(*const [4]u16, a.cb2_va).*;
         const cb4 = ptrFromVa(*const [16]u16, a.cb4_va).*;
@@ -1493,12 +1035,9 @@ pub const CpuHal = struct {
         const c4_p = (a.c4 + 3) & ~@as(u32, 3);
         const c2_p = (a.c2 + 3) & ~@as(u32, 3);
 
-        const scratch = self.allocator.alloc(u16, @as(usize, a.r_total) * a.k_pad) catch return error.OutOfMemory;
-        defer self.allocator.free(scratch);
-
         const Ctx = struct {
             hal: *CpuHal,
-            a: Hix2GemvArgs,
+            a: abi.Hix2GemvArgs,
             cb2: [4]u16,
             cb3: [8]u16,
             cb4: [16]u16,
@@ -1512,7 +1051,6 @@ pub const CpuHal = struct {
             c3_p: u32,
             c4_p: u32,
             c2_p: u32,
-            scratch: []u16,
         };
         const ctx = Ctx{
             .hal = self,
@@ -1530,57 +1068,32 @@ pub const CpuHal = struct {
             .c3_p = c3_p,
             .c4_p = c4_p,
             .c2_p = c2_p,
-            .scratch = scratch,
         };
-        self.pool.parallelFor(a.r_total, 16, ctx, struct {
+        self.pool.parallelFor(a.r_total, 32, ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
                 const k_pad: usize = c.a.k_pad;
+                var w_stack: [8192]u16 align(64) = undefined;
                 for (start..end) |br| {
-                    const w_row = c.scratch[br * k_pad ..][0..k_pad];
-                    if (br < c.a.c3) {
-                        const w3 = c.w_i3.?;
-                        const ng = k_pad / 32;
-                        for (0..ng) |g| {
-                            const w0 = w3[(g * 3 + 0) * c.c3_p + br];
-                            const w1 = w3[(g * 3 + 1) * c.c3_p + br];
-                            const s32 = w3[(g * 3 + 2) * c.c3_p + br];
-                            for (0..32) |i| {
-                                const mag: u32 = if (i < 16)
-                                    (w0 >> @intCast(2 * i)) & 3
-                                else
-                                    (w1 >> @intCast(2 * (i - 16))) & 3;
-                                const sign = ((s32 >> @intCast(i)) & 1) != 0;
-                                const code: usize = if (sign) (3 - mag) else (4 + mag);
-                                w_row[g * 32 + i] = c.cb3[code];
-                            }
-                        }
-                    } else if (br < c.a.c3 + c.a.c4) {
-                        const r = br - c.a.c3;
-                        const w4 = c.w_i4.?;
-                        const nw = k_pad / 8;
-                        for (0..nw) |wi| {
-                            const w = w4[wi * c.c4_p + r];
-                            for (0..8) |j| {
-                                w_row[wi * 8 + j] = c.cb4[@intCast((w >> @intCast(4 * j)) & 0xF)];
-                            }
-                        }
-                    } else {
-                        const r = br - c.a.c3 - c.a.c4;
-                        const w2 = c.w_i2.?;
-                        const nw = k_pad / 16;
-                        for (0..nw) |wi| {
-                            const w = w2[wi * c.c2_p + r];
-                            for (0..16) |j| {
-                                w_row[wi * 16 + j] = c.cb2[@intCast((w >> @intCast(2 * j)) & 3)];
-                            }
-                        }
-                    }
-
                     const sc = f16ToF32(c.row_scale[br]);
                     const dst_row: usize = c.row_id[br];
-                    for (0..c.a.m_tokens) |m| {
-                        const acc = c.hal.vt.dot_f16_f32(w_row.ptr, c.x_rot + m * k_pad, k_pad);
-                        c.out[m * c.a.r_total + dst_row] = f32ToF16Bits(acc * sc);
+                    if (k_pad <= w_stack.len) {
+                        dequantHi2RowChunk(br, 0, k_pad, c.a.c3, c.a.c4, c.c3_p, c.c4_p, c.c2_p, c.w_i3, c.w_i4, c.w_i2, c.cb2, c.cb3, c.cb4, w_stack[0..k_pad]);
+                        for (0..c.a.m_tokens) |m| {
+                            const acc = c.hal.vt.dot_f16_f32(&w_stack, c.x_rot + m * k_pad, k_pad);
+                            c.out[m * c.a.r_total + dst_row] = f32ToF16Bits(acc * sc);
+                        }
+                    } else {
+                        const CHUNK_K: usize = 2048;
+                        for (0..c.a.m_tokens) |m| {
+                            var acc: f32 = 0.0;
+                            var k_off: usize = 0;
+                            while (k_off < k_pad) : (k_off += CHUNK_K) {
+                                const ck = @min(CHUNK_K, k_pad - k_off);
+                                dequantHi2RowChunk(br, k_off, ck, c.a.c3, c.a.c4, c.c3_p, c.c4_p, c.c2_p, c.w_i3, c.w_i4, c.w_i2, c.cb2, c.cb3, c.cb4, w_stack[0..ck]);
+                                acc += c.hal.vt.dot_f16_f32(&w_stack, c.x_rot + m * k_pad + k_off, ck);
+                            }
+                            c.out[m * c.a.r_total + dst_row] = f32ToF16Bits(acc * sc);
+                        }
                     }
                 }
             }
@@ -1626,104 +1139,128 @@ pub const CpuHal = struct {
             .ldx = ldx,
             .ldo = ldo,
         };
-        self.pool.parallelFor(n_rows, 16, ctx, struct {
+        self.pool.parallelFor(n_rows, 32, ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
                 c.vt.gemm_f16_row_range(c.x, c.w, c.out_f16, c.out_f32, c.m, c.k, c.ldx, c.ldo, start, end);
             }
         }.work);
     }
 
-    fn opBatchedDenseMulti(self: *CpuHal, a: Hix2BatchedDenseMultiArgs) hal.Error!void {
-        if (a.m_batch == 0 or a.num_segs == 0) return;
-        const n_segs = @min(@as(usize, a.num_segs), HIX2_BATCHED_DENSE_MAX_SEGS);
-        for (a.segs[0..n_segs]) |seg| {
-            if (seg.n_rows == 0) continue;
-            const out_f16 = if (seg.out_f32 == 0) ptrFromVa([*]u16, seg.out_va) else null;
-            const out_f32 = if (seg.out_f32 != 0) ptrFromVa([*]f32, seg.out_va) else null;
-            if (seg.w_scale_va == 0) {
-                self.gemmRowRangeParallel(
-                    ptrFromVa([*]const u16, seg.x_va),
-                    ptrFromVa([*]const u16, seg.w_va),
-                    out_f16,
-                    out_f32,
-                    a.m_batch,
-                    a.k_cols,
-                    seg.ldx,
-                    seg.ldo,
-                    seg.n_rows,
-                );
-            } else {
-                // W8A16: u8-biased-128 weights + FP32 row scale.
-                const scratch = self.allocator.alloc(u16, @as(usize, seg.n_rows) * a.k_cols) catch return error.OutOfMemory;
-                defer self.allocator.free(scratch);
-                const Ctx = struct {
-                    vt: *const cpu_isa.KernelVTable,
-                    x: [*]const u16,
-                    w_u8: [*]const u8,
-                    w_scale: [*]const f32,
-                    out_f16: ?[*]u16,
-                    out_f32: ?[*]f32,
-                    m: usize,
-                    k: usize,
-                    ldx: usize,
-                    ldo: usize,
-                    scratch: []u16,
-                };
-                const ctx = Ctx{
-                    .vt = self.vt,
-                    .x = ptrFromVa([*]const u16, seg.x_va),
-                    .w_u8 = ptrFromVa([*]const u8, seg.w_va),
-                    .w_scale = ptrFromVa([*]const f32, seg.w_scale_va),
-                    .out_f16 = out_f16,
-                    .out_f32 = out_f32,
-                    .m = a.m_batch,
-                    .k = a.k_cols,
-                    .ldx = seg.ldx,
-                    .ldo = seg.ldo,
-                    .scratch = scratch,
-                };
-                self.pool.parallelFor(seg.n_rows, 16, ctx, struct {
-                    fn work(c: Ctx, start: usize, end: usize) void {
-                        for (start..end) |row| {
-                            const wf = c.scratch[row * c.k ..][0..c.k];
-                            const wu = c.w_u8 + row * c.k;
-                            for (0..c.k) |col| {
-                                wf[col] = f32ToF16Bits(@as(f32, @floatFromInt(wu[col])) - 128.0);
-                            }
-                            const sc = c.w_scale[row];
-                            for (0..c.m) |b| {
-                                const acc = c.vt.dot_f16_f32(c.x + b * c.ldx, wf.ptr, c.k) * sc;
-                                const oidx = b * c.ldo + row;
-                                if (c.out_f32) |of32| of32[oidx] = acc;
-                                if (c.out_f16) |of16| of16[oidx] = f32ToF16Bits(acc);
-                            }
+    fn opBatchedDenseMulti(self: *CpuHal, a: abi.Hix2BatchedDenseMultiArgs) void {
+        if (a.m_batch == 0 or a.num_segs == 0 or a.k_cols == 0) return;
+        const n_segs = @min(@as(usize, a.num_segs), abi.HIX2_BATCHED_DENSE_MAX_SEGS);
+        var total_rows: usize = 0;
+        for (a.segs[0..n_segs]) |seg| total_rows += seg.n_rows;
+        if (total_rows == 0) return;
+
+        const Ctx = struct {
+            vt: *const cpu_isa.KernelVTable,
+            segs: [abi.HIX2_BATCHED_DENSE_MAX_SEGS]abi.Hix2BatchedDenseSeg,
+            n_segs: usize,
+            m: usize,
+            k: usize,
+        };
+        const ctx = Ctx{
+            .vt = self.vt,
+            .segs = a.segs,
+            .n_segs = n_segs,
+            .m = a.m_batch,
+            .k = a.k_cols,
+        };
+        self.pool.parallelFor(total_rows, 32, ctx, struct {
+            fn work(c: Ctx, start: usize, end: usize) void {
+                var off: usize = 0;
+                for (c.segs[0..c.n_segs]) |seg| {
+                    const seg_end = off + seg.n_rows;
+                    if (end > off and start < seg_end) {
+                        const local_start = start -| off;
+                        const local_end = @min(end, seg_end) - off;
+                        const out_f16 = if (seg.out_f32 == 0) ptrFromVa([*]u16, seg.out_va) else null;
+                        const out_f32 = if (seg.out_f32 != 0) ptrFromVa([*]f32, seg.out_va) else null;
+                        if (seg.w_scale_va == 0) {
+                            c.vt.gemm_f16_row_range(
+                                ptrFromVa([*]const u16, seg.x_va),
+                                ptrFromVa([*]const u16, seg.w_va),
+                                out_f16,
+                                out_f32,
+                                c.m,
+                                c.k,
+                                seg.ldx,
+                                seg.ldo,
+                                local_start,
+                                local_end,
+                            );
+                        } else {
+                            c.vt.w8a16_gemm_row_range(
+                                ptrFromVa([*]const u16, seg.x_va),
+                                ptrFromVa([*]const u8, seg.w_va),
+                                ptrFromVa([*]const f32, seg.w_scale_va),
+                                out_f16,
+                                out_f32,
+                                c.m,
+                                c.k,
+                                seg.ldx,
+                                seg.ldo,
+                                local_start,
+                                local_end,
+                            );
                         }
                     }
-                }.work);
+                    off = seg_end;
+                }
             }
-        }
+        }.work);
     }
 
-    fn opDenseGemm(self: *CpuHal, a: Hix2DenseGemmArgs) void {
+    fn opDenseGemm(self: *CpuHal, a: abi.Hix2DenseGemmArgs) void {
         if (a.m_tokens == 0 or a.k_cols == 0 or a.n_seg == 0) return;
-        const n_segs = @min(@as(usize, a.n_seg), HIX2_PREFILL_MAX_GEMM_SEG);
-        for (a.seg[0..n_segs]) |sg| {
-            if (sg.n_rows == 0) continue;
-            self.gemmRowRangeParallel(
-                ptrFromVa([*]const u16, sg.x_va),
-                ptrFromVa([*]const u16, sg.w_va),
-                if (sg.out_f32 == 0) ptrFromVa([*]u16, sg.out_va) else null,
-                if (sg.out_f32 != 0) ptrFromVa([*]f32, sg.out_va) else null,
-                a.m_tokens,
-                a.k_cols,
-                sg.ldx,
-                sg.ldo,
-                sg.n_rows,
-            );
-        }
+        const n_segs = @min(@as(usize, a.n_seg), abi.HIX2_PREFILL_MAX_GEMM_SEG);
+        var total_rows: usize = 0;
+        for (a.seg[0..n_segs]) |sg| total_rows += sg.n_rows;
+        if (total_rows == 0) return;
+
+        const Ctx = struct {
+            vt: *const cpu_isa.KernelVTable,
+            segs: [abi.HIX2_PREFILL_MAX_GEMM_SEG]abi.Hix2DenseGemmSeg,
+            n_segs: usize,
+            m: usize,
+            k: usize,
+        };
+        const ctx = Ctx{
+            .vt = self.vt,
+            .segs = a.seg,
+            .n_segs = n_segs,
+            .m = a.m_tokens,
+            .k = a.k_cols,
+        };
+        self.pool.parallelFor(total_rows, 32, ctx, struct {
+            fn work(c: Ctx, start: usize, end: usize) void {
+                var off: usize = 0;
+                for (c.segs[0..c.n_segs]) |sg| {
+                    const seg_end = off + sg.n_rows;
+                    if (end > off and start < seg_end) {
+                        const local_start = start -| off;
+                        const local_end = @min(end, seg_end) - off;
+                        c.vt.gemm_f16_row_range(
+                            ptrFromVa([*]const u16, sg.x_va),
+                            ptrFromVa([*]const u16, sg.w_va),
+                            if (sg.out_f32 == 0) ptrFromVa([*]u16, sg.out_va) else null,
+                            if (sg.out_f32 != 0) ptrFromVa([*]f32, sg.out_va) else null,
+                            c.m,
+                            c.k,
+                            sg.ldx,
+                            sg.ldo,
+                            local_start,
+                            local_end,
+                        );
+                    }
+                    off = seg_end;
+                }
+            }
+        }.work);
     }
 
-    fn opRmsNormF32(self: *CpuHal, a: Hix2RmsNormArgs) void {
+    fn opRmsNormF32(self: *CpuHal, a: abi.Hix2RmsNormArgs) void {
         if (a.m_tokens == 0 or a.hidden_size == 0) return;
         const Ctx = struct {
             vt: *const cpu_isa.KernelVTable,
@@ -1745,7 +1282,7 @@ pub const CpuHal = struct {
             .hidden = a.hidden_size,
             .eps = a.eps,
         };
-        self.pool.parallelFor(a.m_tokens, 1, ctx, struct {
+        self.pool.parallelForStatic(a.m_tokens, ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
                 for (start..end) |t| {
                     const off = t * c.hidden;
@@ -1772,7 +1309,7 @@ pub const CpuHal = struct {
         }.work);
     }
 
-    fn opMoeWeightedAccum(self: *CpuHal, a: Hix2MoeAccumArgs) void {
+    fn opMoeWeightedAccum(self: *CpuHal, a: abi.Hix2MoeAccumArgs) void {
         if (a.m_tokens == 0 or a.hidden_size == 0) return;
         const Ctx = struct {
             vt: *const cpu_isa.KernelVTable,
@@ -1790,7 +1327,7 @@ pub const CpuHal = struct {
             .hidden = a.hidden_size,
             .top_k = a.top_k,
         };
-        self.pool.parallelFor(a.m_tokens, 1, ctx, struct {
+        self.pool.parallelForStatic(a.m_tokens, ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
                 for (start..end) |t| {
                     const out_row = c.out_f32 + t * c.hidden;
@@ -1811,90 +1348,63 @@ pub const CpuHal = struct {
 
     const ArgmaxRes = struct { val: f32, idx: u32 };
 
-    fn softcapArgmaxSlice(logits: []f32, softcap: f32) ArgmaxRes {
-        var bv: f32 = -1.0e30;
-        var bi: u32 = 0xFFFF_FFFF;
-        for (logits, 0..) |*slot, i| {
-            var v = slot.*;
-            if (softcap > 0.0) {
-                v = @floatCast(std.math.tanh(@as(f64, v) / @as(f64, softcap)) * @as(f64, softcap));
-                slot.* = v;
-            }
-            const idx: u32 = @intCast(i);
-            if (v > bv or (v == bv and idx < bi)) {
-                bv = v;
-                bi = idx;
-            }
-        }
-        return .{ .val = bv, .idx = bi };
+    fn softcapArgmaxSlice(logits: []const f32, softcap: f32) ArgmaxRes {
+        const raw = util.sampling.argmaxRawLogits(logits);
+        return .{ .val = util.sampling.applySoftcap(raw.val, softcap), .idx = raw.idx };
     }
 
-    fn opBatchedSoftcapArgmax(self: *CpuHal, a: Hix2BatchedSoftcapArgmaxArgs) void {
+    fn opBatchedSoftcapArgmax(self: *CpuHal, a: abi.Hix2BatchedSoftcapArgmaxArgs) void {
         if (a.m_batch == 0 or a.vocab_size == 0) return;
         const Ctx = struct {
-            logits: [*]f32,
+            logits: [*]const f32,
             out_tok: [*]u32,
             vocab: usize,
             softcap: f32,
         };
         const ctx = Ctx{
-            .logits = ptrFromVa([*]f32, a.logits_va),
+            .logits = ptrFromVa([*]const f32, a.logits_va),
             .out_tok = ptrFromVa([*]u32, a.out_tok_va),
             .vocab = a.vocab_size,
             .softcap = a.softcap,
         };
-        self.pool.parallelFor(a.m_batch, 1, ctx, struct {
+        self.pool.parallelForStatic(a.m_batch, ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
                 for (start..end) |b| {
-                    const res = softcapArgmaxSlice(c.logits[b * c.vocab ..][0..c.vocab], c.softcap);
-                    c.out_tok[b] = res.idx;
+                    c.out_tok[b] = util.sampling.argmaxRawLogits(c.logits[b * c.vocab ..][0..c.vocab]).idx;
                 }
             }
         }.work);
     }
 
-    fn opSoftcapArgmaxPart(self: *CpuHal, a: Hix2SoftcapArgmaxPartArgs, grid_x: u32) void {
+    fn opSoftcapArgmaxPart(self: *CpuHal, a: abi.Hix2SoftcapArgmaxPartArgs, grid_x: u32) void {
         const parts = @max(grid_x, 1);
         if (a.vocab_size == 0) return;
-        const logits = ptrFromVa([*]f32, a.logits_va)[0..a.vocab_size];
+        const logits = ptrFromVa([*]const f32, a.logits_va)[0..a.vocab_size];
         const part_val = ptrFromVa([*]f32, a.part_val_va);
         const part_idx = ptrFromVa([*]u32, a.part_idx_va);
         const Ctx = struct {
-            logits: []f32,
+            logits: []const f32,
             part_val: [*]f32,
             part_idx: [*]u32,
             parts: usize,
             softcap: f32,
         };
         const ctx = Ctx{ .logits = logits, .part_val = part_val, .part_idx = part_idx, .parts = parts, .softcap = a.softcap };
-        self.pool.parallelFor(parts, 1, ctx, struct {
+        self.pool.parallelForStatic(parts, ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
                 const n = c.logits.len;
                 for (start..end) |bid| {
                     const lo = (bid * n) / c.parts;
                     const hi = ((bid + 1) * n) / c.parts;
-                    var bv: f32 = -1.0e30;
-                    var bi: u32 = 0xFFFF_FFFF;
-                    for (lo..hi) |i| {
-                        var v = c.logits[i];
-                        if (c.softcap > 0.0) {
-                            v = @floatCast(std.math.tanh(@as(f64, v) / @as(f64, c.softcap)) * @as(f64, c.softcap));
-                            c.logits[i] = v;
-                        }
-                        const idx: u32 = @intCast(i);
-                        if (v > bv or (v == bv and idx < bi)) {
-                            bv = v;
-                            bi = idx;
-                        }
-                    }
-                    c.part_val[bid] = bv;
-                    c.part_idx[bid] = bi;
+                    const raw = util.sampling.argmaxRawLogits(c.logits[lo..hi]);
+                    c.part_val[bid] = util.sampling.applySoftcap(raw.val, c.softcap);
+                    c.part_idx[bid] = @as(u32, @intCast(lo)) + raw.idx;
                 }
             }
         }.work);
     }
 
-    fn opSoftcapArgmaxFinal(a: Hix2SoftcapArgmaxFinalArgs) void {
+    fn opSoftcapArgmaxFinal(a: abi.Hix2SoftcapArgmaxFinalArgs) void {
         const pv = ptrFromVa([*]const f32, a.part_val_va)[0..a.num_parts];
         const pi = ptrFromVa([*]const u32, a.part_idx_va)[0..a.num_parts];
         var bv: f32 = -1.0e30;
@@ -1909,189 +1419,23 @@ pub const CpuHal = struct {
         if (a.out_val_va != 0) ptrFromVa(*f32, a.out_val_va).* = bv;
     }
 
-    inline fn floatToOrderedU32(f_in: f32) u32 {
-        const f = if (f_in == 0.0) @as(f32, 0.0) else f_in;
-        const u: u32 = @bitCast(f);
-        return if ((u & 0x8000_0000) != 0) ~u else (u | 0x8000_0000);
-    }
-
-    inline fn orderedU32ToFloat(u: u32) f32 {
-        const raw: u32 = if ((u & 0x8000_0000) != 0) (u & 0x7FFF_FFFF) else ~u;
-        return @bitCast(raw);
-    }
-
-    fn opSampleLogits(a: Hix2SampleLogitsArgs) void {
-        const n = a.vocab_size;
-        if (n == 0) return;
-        const logits = ptrFromVa([*]f32, a.logits_va)[0..n];
+    fn opSampleLogits(a: abi.Hix2SampleLogitsArgs) void {
+        if (a.vocab_size == 0) return;
+        const logits = ptrFromVa([*]const f32, a.logits_va)[0..a.vocab_size];
         const out_tok = ptrFromVa(*u32, a.out_tok_va);
-
-        var g_max: f32 = -1.0e30;
-        var g_min: f32 = 1.0e30;
-        var argmax_i: u32 = 0xFFFF_FFFF;
-        for (logits, 0..) |*slot, i| {
-            var v = slot.*;
-            if (std.math.isNan(v)) {
-                v = -1.0e30;
-                slot.* = v;
-            } else if (a.softcap > 0.0) {
-                v = @floatCast(std.math.tanh(@as(f64, v) / @as(f64, a.softcap)) * @as(f64, a.softcap));
-                slot.* = v;
-            }
-            if (v < g_min) g_min = v;
-            const idx: u32 = @intCast(i);
-            if (v > g_max or (v == g_max and idx < argmax_i)) {
-                g_max = v;
-                argmax_i = idx;
-            }
-        }
-        if (a.temperature <= 0.0 or a.top_k == 1) {
-            out_tok.* = argmax_i;
-            return;
-        }
-
-        // Exact 4-pass MSB radix select for top-k threshold.
-        var l_thr: f32 = g_min - 1.0;
-        if (a.top_k > 0 and a.top_k < n) {
-            var rem_k = a.top_k;
-            var prefix: u32 = 0;
-            var thresh_u: u32 = 0;
-            for (0..4) |pass| {
-                const shift: u5 = @intCast((3 - pass) * 8);
-                const mask: u32 = if (pass == 0) 0 else (~@as(u32, 0) << @intCast((4 - pass) * 8));
-                var cnt: [256]u32 = @splat(0);
-                for (logits) |v| {
-                    const key = floatToOrderedU32(v);
-                    if ((key & mask) == prefix) {
-                        cnt[(key >> shift) & 0xFF] += 1;
-                    }
-                }
-                var acc: u32 = 0;
-                var chosen: u32 = 0;
-                var bkt: usize = 256;
-                while (bkt > 0) {
-                    bkt -= 1;
-                    const c = cnt[bkt];
-                    if (acc + c >= rem_k) {
-                        chosen = @intCast(bkt);
-                        rem_k -= acc;
-                        break;
-                    }
-                    acc += c;
-                }
-                thresh_u = prefix | (chosen << shift);
-                prefix = thresh_u;
-            }
-            l_thr = orderedU32ToFloat(thresh_u);
-        }
-
-        const inv_t: f32 = 1.0 / a.temperature;
-        const u = std.math.clamp(a.rand_u01, @as(f32, 0.0), @as(f32, 0.99999994));
-
-        // Fast path for top_k <= 1024: exact descending sort + top-p + CDF.
-        if (a.top_k > 0 and a.top_k <= 1024) {
-            const Cand = struct { v: f32, i: u32 };
-            var cands: [1024]Cand = undefined;
-            var m_cand: usize = 0;
-            for (logits, 0..) |v, i| {
-                if (v >= l_thr) {
-                    if (m_cand < 1024) {
-                        cands[m_cand] = .{ .v = v, .i = @intCast(i) };
-                    }
-                    m_cand += 1;
-                }
-            }
-            if (m_cand > 0 and m_cand <= 1024) {
-                if (m_cand == 1) {
-                    out_tok.* = cands[0].i;
-                    return;
-                }
-                std.mem.sort(Cand, cands[0..m_cand], {}, struct {
-                    fn lessThan(_: void, x: Cand, y: Cand) bool {
-                        return x.v > y.v or (x.v == y.v and x.i < y.i);
-                    }
-                }.lessThan);
-                const k_lim = @min(@as(usize, a.top_k), m_cand);
-                var tot_k: f32 = 0.0;
-                for (cands[0..k_lim]) |*cd| {
-                    cd.v = @exp((cd.v - g_max) * inv_t);
-                    tot_k += cd.v;
-                }
-                var tot_f = tot_k;
-                var p_end = k_lim;
-                if (a.top_p > 0.0 and a.top_p < 1.0 and tot_k > 0.0) {
-                    const target = a.top_p * tot_k;
-                    var psum: f32 = 0.0;
-                    p_end = 0;
-                    while (p_end < k_lim) {
-                        psum += cands[p_end].v;
-                        p_end += 1;
-                        if (psum >= target) break;
-                    }
-                    tot_f = psum;
-                }
-                if (!(tot_f > 0.0)) {
-                    out_tok.* = cands[0].i;
-                    return;
-                }
-                const tgt = u * tot_f;
-                var cdf: f32 = 0.0;
-                var picked = cands[0].i;
-                for (cands[0..p_end]) |cd| {
-                    cdf += cd.v;
-                    picked = cd.i;
-                    if (cdf >= tgt) break;
-                }
-                out_tok.* = picked;
-                return;
-            }
-        }
-
-        var tot_k: f32 = 0.0;
-        for (logits) |v| {
-            if (v >= l_thr) tot_k += @exp((v - g_max) * inv_t);
-        }
-        var final_thr = l_thr;
-        if (a.top_p > 0.0 and a.top_p < 1.0 and tot_k > 0.0) {
-            var lo = l_thr;
-            var hi = g_max;
-            const target_sum = a.top_p * tot_k;
-            for (0..24) |_| {
-                const mid = 0.5 * (lo + hi);
-                var psum: f32 = 0.0;
-                for (logits) |v| {
-                    if (v >= mid) psum += @exp((v - g_max) * inv_t);
-                }
-                if (psum >= target_sum) lo = mid else hi = mid;
-            }
-            final_thr = lo;
-        }
-        var tot_f: f32 = 0.0;
-        for (logits) |v| {
-            if (v >= final_thr) tot_f += @exp((v - g_max) * inv_t);
-        }
-        if (!(tot_f > 0.0)) {
-            out_tok.* = argmax_i;
-            return;
-        }
-        const tgt = u * tot_f;
-        var cdf: f32 = 0.0;
-        var picked = argmax_i;
-        for (logits, 0..) |v, i| {
-            if (v >= final_thr) {
-                cdf += @exp((v - g_max) * inv_t);
-                picked = @intCast(i);
-                if (cdf >= tgt) break;
-            }
-        }
-        out_tok.* = picked;
+        const u: f64 = std.math.clamp(a.rand_u01, @as(f32, 0.0), @as(f32, 0.99999994));
+        out_tok.* = util.sampling.sampleFromLogits(logits, .{
+            .temperature = a.temperature,
+            .top_k = a.top_k,
+            .top_p = a.top_p,
+        }, a.softcap, u);
     }
 
     // -----------------------------------------------------------------------
     // Shared LFM3 Block Kernels
     // -----------------------------------------------------------------------
 
-    fn opLfm3EmbedGather(self: *CpuHal, a: Hix2Lfm3EmbedArgs) void {
+    fn opLfm3EmbedGather(self: *CpuHal, a: abi.Hix2Lfm3EmbedArgs) void {
         if (a.m_tokens == 0 or a.hidden == 0) return;
         const Ctx = struct {
             embed: [*]const u16,
@@ -2105,7 +1449,7 @@ pub const CpuHal = struct {
             .out = ptrFromVa([*]u16, a.out_va),
             .hidden = a.hidden,
         };
-        self.pool.parallelFor(a.m_tokens, 4, ctx, struct {
+        self.pool.parallelForStatic(a.m_tokens, ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
                 for (start..end) |t| {
                     const src_row = @as(usize, c.ids[t]) * c.hidden;
@@ -2115,7 +1459,7 @@ pub const CpuHal = struct {
         }.work);
     }
 
-    fn opLfm3RmsNorm(self: *CpuHal, a: Hix2Lfm3RmsNormArgs, rows: u32) void {
+    fn opLfm3RmsNorm(self: *CpuHal, a: abi.Hix2Lfm3RmsNormArgs, rows: u32) void {
         if (rows == 0 or a.hidden == 0) return;
         const Ctx = struct {
             vt: *const cpu_isa.KernelVTable,
@@ -2135,7 +1479,7 @@ pub const CpuHal = struct {
             .hidden = a.hidden,
             .eps = a.eps,
         };
-        self.pool.parallelFor(rows, 1, ctx, struct {
+        self.pool.parallelForStatic(rows, ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
                 for (start..end) |t| {
                     const off = t * c.hidden;
@@ -2146,7 +1490,7 @@ pub const CpuHal = struct {
         }.work);
     }
 
-    fn opLfm3PostAddRmsNorm(self: *CpuHal, a: Hix2Lfm3PostAddRmsNormArgs, rows: u32) void {
+    fn opLfm3PostAddRmsNorm(self: *CpuHal, a: abi.Hix2Lfm3PostAddRmsNormArgs, rows: u32) void {
         if (rows == 0 or a.hidden == 0) return;
         const Ctx = struct {
             vt: *const cpu_isa.KernelVTable,
@@ -2168,7 +1512,7 @@ pub const CpuHal = struct {
             .hidden = a.hidden,
             .eps = a.eps,
         };
-        self.pool.parallelFor(rows, 1, ctx, struct {
+        self.pool.parallelForStatic(rows, ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
                 for (start..end) |t| {
                     const off = t * c.hidden;
@@ -2179,7 +1523,7 @@ pub const CpuHal = struct {
         }.work);
     }
 
-    fn opLfm3Add(self: *CpuHal, a: Hix2Lfm3AddArgs) void {
+    fn opLfm3Add(self: *CpuHal, a: abi.Hix2Lfm3AddArgs) void {
         if (a.n == 0) return;
         const Ctx = struct {
             vt: *const cpu_isa.KernelVTable,
@@ -2193,14 +1537,14 @@ pub const CpuHal = struct {
             .b = ptrFromVa([*]const u16, a.b_va),
             .out = ptrFromVa([*]u16, a.out_va),
         };
-        self.pool.parallelFor(@intCast(a.n), 4096, ctx, struct {
+        self.pool.parallelForStatic(@intCast(a.n), ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
                 c.vt.add_f16(c.a + start, c.b + start, c.out + start, end - start);
             }
         }.work);
     }
 
-    fn opLfm3LayerNorm(self: *CpuHal, a: Hix2Lfm3LayerNormArgs, rows: u32) void {
+    fn opLfm3LayerNorm(self: *CpuHal, a: abi.Hix2Lfm3LayerNormArgs, rows: u32) void {
         if (rows == 0 or a.width == 0) return;
         const Ctx = struct {
             vt: *const cpu_isa.KernelVTable,
@@ -2220,7 +1564,7 @@ pub const CpuHal = struct {
             .width = a.width,
             .eps = a.eps,
         };
-        self.pool.parallelFor(rows, 1, ctx, struct {
+        self.pool.parallelForStatic(rows, ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
                 for (start..end) |r| {
                     const off = r * c.width;
@@ -2230,7 +1574,7 @@ pub const CpuHal = struct {
         }.work);
     }
 
-    fn opLfm3BiasAct(self: *CpuHal, a: Hix2Lfm3BiasActArgs) void {
+    fn opLfm3BiasAct(self: *CpuHal, a: abi.Hix2Lfm3BiasActArgs) void {
         if (a.n == 0 or a.width == 0) return;
         const Ctx = struct {
             x: [*]const u16,
@@ -2246,7 +1590,7 @@ pub const CpuHal = struct {
             .width = a.width,
             .act = a.act,
         };
-        self.pool.parallelFor(@intCast(a.n), 4096, ctx, struct {
+        self.pool.parallelForStatic(@intCast(a.n), ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
                 for (start..end) |i| {
                     var v = roundF16(f16ToF32(c.x[i]) + f16ToF32(c.bias[i % c.width]));
@@ -2261,7 +1605,7 @@ pub const CpuHal = struct {
         }.work);
     }
 
-    fn opLfm3Swiglu(self: *CpuHal, a: Hix2Lfm3SwigluArgs) void {
+    fn opLfm3Swiglu(self: *CpuHal, a: abi.Hix2Lfm3SwigluArgs) void {
         if (a.n == 0) return;
         const Ctx = struct {
             vt: *const cpu_isa.KernelVTable,
@@ -2275,30 +1619,30 @@ pub const CpuHal = struct {
             .b = ptrFromVa([*]const u16, a.b_va),
             .out = ptrFromVa([*]u16, a.out_va),
         };
-        self.pool.parallelFor(@intCast(a.n), 4096, ctx, struct {
+        self.pool.parallelForStatic(@intCast(a.n), ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
                 c.vt.swiglu_f16(c.a + start, c.b + start, c.out + start, end - start);
             }
         }.work);
     }
 
-    fn opLfm3ShortConv(self: *CpuHal, a: Hix2Lfm3ShortConvArgs, grid_y: u32) void {
+    fn opLfm3ShortConv(self: *CpuHal, a: abi.Hix2Lfm3ShortConvArgs, grid_y: u32) void {
         if (a.hidden == 0 or a.m_tokens == 0 or a.ksize < 2 or a.ksize > 8) return;
         const n_seqs: usize = if (a.desc_va != 0) @max(grid_y, 1) else 1;
         const total = n_seqs * a.hidden;
         const Ctx = struct {
-            a: Hix2Lfm3ShortConvArgs,
+            a: abi.Hix2Lfm3ShortConvArgs,
             bcx: [*]const u16,
             w: [*]const u16,
             out: [*]u16,
-            descs: ?[*]const Hix2Lfm3SeqDesc,
+            descs: ?[*]const abi.Hix2Lfm3SeqDesc,
         };
         const ctx = Ctx{
             .a = a,
             .bcx = ptrFromVa([*]const u16, a.bcx_va),
             .w = ptrFromVa([*]const u16, a.w_va),
             .out = ptrFromVa([*]u16, a.out_va),
-            .descs = optPtrFromVa([*]const Hix2Lfm3SeqDesc, a.desc_va),
+            .descs = optPtrFromVa([*]const abi.Hix2Lfm3SeqDesc, a.desc_va),
         };
         self.pool.parallelFor(total, 64, ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
@@ -2353,20 +1697,21 @@ pub const CpuHal = struct {
         return @as(usize, @intCast(bt[pos / page_size])) * page_size + (pos % page_size);
     }
 
-    fn opLfm3QkPrep(self: *CpuHal, a: Hix2Lfm3QkPrepArgs, m_tokens: u32) void {
+    fn opLfm3QkPrep(self: *CpuHal, a: abi.Hix2Lfm3QkPrepArgs, m_tokens: u32) hal.Error!void {
         if (m_tokens == 0 or a.head_dim == 0) return;
+        if (a.head_dim > 256) return error.Unsupported;
         const total_heads = a.n_q + 2 * a.n_kv;
         const total = @as(usize, m_tokens) * total_heads;
         const Ctx = struct {
             vt: *const cpu_isa.KernelVTable,
-            a: Hix2Lfm3QkPrepArgs,
+            a: abi.Hix2Lfm3QkPrepArgs,
             q: [*]const u16,
             k: [*]const u16,
             v: [*]const u16,
             qw: [*]const u16,
             kw: [*]const u16,
             q_out: [*]u16,
-            descs: ?[*]const Hix2Lfm3SeqDesc,
+            descs: ?[*]const abi.Hix2Lfm3SeqDesc,
         };
         const ctx = Ctx{
             .vt = self.vt,
@@ -2377,14 +1722,24 @@ pub const CpuHal = struct {
             .qw = ptrFromVa([*]const u16, a.q_norm_w_va),
             .kw = ptrFromVa([*]const u16, a.k_norm_w_va),
             .q_out = ptrFromVa([*]u16, a.q_out_va),
-            .descs = optPtrFromVa([*]const Hix2Lfm3SeqDesc, a.desc_va),
+            .descs = optPtrFromVa([*]const abi.Hix2Lfm3SeqDesc, a.desc_va),
         };
         self.pool.parallelFor(total, 8, ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
                 const hd: usize = c.a.head_dim;
                 const half = hd / 2;
+                const n_angles = @min(half, @as(usize, c.a.rope_angles));
                 const tot_h: usize = c.a.n_q + 2 * c.a.n_kv;
+
+                var freqs: [128]f32 = undefined;
+                for (0..n_angles) |i| {
+                    freqs[i] = std.math.pow(f32, c.a.rope_theta, -2.0 * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(hd)));
+                }
+                var cos_t: [128]f32 = @splat(1.0);
+                var sin_t: [128]f32 = @splat(0.0);
+                var cached_pos: u32 = std.math.maxInt(u32);
                 var sx: [256]f32 = undefined;
+
                 for (start..end) |idx| {
                     const t: u32 = @intCast(idx / tot_h);
                     const h: u32 = @intCast(idx % tot_h);
@@ -2403,21 +1758,23 @@ pub const CpuHal = struct {
                         @memcpy(vc_ptr[slot..][0..hd], src[0..hd]);
                         continue;
                     }
+                    if (pos != cached_pos) {
+                        const pf: f32 = @floatFromInt(pos);
+                        for (0..n_angles) |i| {
+                            const ang = pf * freqs[i];
+                            cos_t[i] = roundF16(@cos(ang));
+                            sin_t[i] = roundF16(@sin(ang));
+                        }
+                        cached_pos = pos;
+                    }
                     const nw = if (kind == 0) c.qw else c.kw;
                     rmsNormHeadF16(c.vt, src, nw, hd, c.a.eps, sx[0..hd]);
                     const dst = if (kind == 0) c.q_out + (@as(usize, t) * c.a.n_q + hh) * hd else kc_ptr + slot;
-                    for (0..hd) |d| {
-                        const i = if (d < half) d else d - half;
-                        var cs: f32 = 1.0;
-                        var sn: f32 = 0.0;
-                        if (i < c.a.rope_angles) {
-                            const freq = std.math.pow(f32, c.a.rope_theta, -2.0 * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(hd)));
-                            const ang = @as(f32, @floatFromInt(pos)) * freq;
-                            cs = roundF16(@cos(ang));
-                            sn = roundF16(@sin(ang));
-                        }
-                        const rot = if (d < half) -sx[d + half] else sx[d - half];
-                        dst[d] = f32ToF16Bits(sx[d] * cs + rot * sn);
+                    for (0..half) |i| {
+                        const cs = cos_t[i];
+                        const sn = sin_t[i];
+                        dst[i] = f32ToF16Bits(sx[i] * cs - sx[i + half] * sn);
+                        dst[i + half] = f32ToF16Bits(sx[i + half] * cs + sx[i] * sn);
                     }
                 }
             }
@@ -2438,54 +1795,65 @@ pub const CpuHal = struct {
         hd: usize,
         c0: u32,
         c1: u32,
-        scores_buf: []f32,
         out_acc: []f32,
     ) GqaChunkStats {
         @memset(out_acc, 0.0);
         if (c0 >= c1) return .{ .m = -std.math.inf(f32), .l = 0.0 };
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-        const n_keys: usize = c1 - c0;
+        var scores: [4096]f32 = undefined;
         var m_max: f32 = -std.math.inf(f32);
-        for (0..n_keys) |ki| {
-            const p: u32 = c0 + @as(u32, @intCast(ki));
-            const base = (pagedSlot(bt, p, page_size) * n_kv + kvh) * hd;
-            const sc = vt.dot_f16_f32(q_ptr, k_cache + base, hd) * scale;
-            scores_buf[ki] = sc;
-            m_max = @max(m_max, sc);
-        }
         var l_sum: f32 = 0.0;
-        for (0..n_keys) |ki| {
-            const p: u32 = c0 + @as(u32, @intCast(ki));
-            const wt = @exp(scores_buf[ki] - m_max);
-            l_sum += wt;
-            const base = (pagedSlot(bt, p, page_size) * n_kv + kvh) * hd;
-            vt.axpy_f16_to_f32(out_acc.ptr, v_cache + base, wt, hd);
+        var tile_start: u32 = c0;
+        while (tile_start < c1) {
+            const tile_n: usize = @min(@as(usize, c1 - tile_start), scores.len);
+            var tile_max: f32 = -std.math.inf(f32);
+            for (0..tile_n) |ki| {
+                const p: u32 = tile_start + @as(u32, @intCast(ki));
+                const base = (pagedSlot(bt, p, page_size) * n_kv + kvh) * hd;
+                const sc = vt.dot_f16_f32(q_ptr, k_cache + base, hd) * scale;
+                scores[ki] = sc;
+                tile_max = @max(tile_max, sc);
+            }
+            const m_new = @max(m_max, tile_max);
+            if (l_sum > 0.0 and m_new > m_max) {
+                const alpha = @exp(m_max - m_new);
+                l_sum *= alpha;
+                for (out_acc) |*ov| ov.* *= alpha;
+            }
+            for (0..tile_n) |ki| {
+                const p: u32 = tile_start + @as(u32, @intCast(ki));
+                const wt = @exp(scores[ki] - m_new);
+                l_sum += wt;
+                const base = (pagedSlot(bt, p, page_size) * n_kv + kvh) * hd;
+                vt.axpy_f16_to_f32(out_acc.ptr, v_cache + base, wt, hd);
+            }
+            m_max = m_new;
+            tile_start += @intCast(tile_n);
         }
         return .{ .m = m_max, .l = l_sum };
     }
 
-    fn opLfm3AttnSplit(self: *CpuHal, a: Hix2Lfm3AttnArgs) hal.Error!void {
+    fn opLfm3AttnSplit(self: *CpuHal, a: abi.Hix2Lfm3AttnArgs) hal.Error!void {
         if (a.m_tokens == 0 or a.n_q == 0 or a.n_splits == 0) return;
+        if (a.head_dim > 256) return error.Unsupported;
         const total = @as(usize, a.m_tokens) * a.n_q * a.n_splits;
         const Ctx = struct {
-            allocator: std.mem.Allocator,
             vt: *const cpu_isa.KernelVTable,
-            a: Hix2Lfm3AttnArgs,
+            a: abi.Hix2Lfm3AttnArgs,
             q: [*]const u16,
             partial: ?[*]f32,
             gate: ?[*]const u16,
             out: ?[*]u16,
-            descs: ?[*]const Hix2Lfm3SeqDesc,
+            descs: ?[*]const abi.Hix2Lfm3SeqDesc,
         };
         const ctx = Ctx{
-            .allocator = self.allocator,
             .vt = self.vt,
             .a = a,
             .q = ptrFromVa([*]const u16, a.q_va),
             .partial = optPtrFromVa([*]f32, a.partial_va),
             .gate = optPtrFromVa([*]const u16, a.gate_va),
             .out = optPtrFromVa([*]u16, a.out_va),
-            .descs = optPtrFromVa([*]const Hix2Lfm3SeqDesc, a.desc_va),
+            .descs = optPtrFromVa([*]const abi.Hix2Lfm3SeqDesc, a.desc_va),
         };
         self.pool.parallelFor(total, 1, ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
@@ -2495,9 +1863,6 @@ pub const CpuHal = struct {
                 const ns: usize = c.a.n_splits;
                 const group = n_q / n_kv;
                 const direct_out = (ns == 1 and c.partial == null);
-                var stack_scores: [4096]f32 = undefined;
-                var heap_scores: ?[]f32 = null;
-                defer if (heap_scores) |hs| c.allocator.free(hs);
                 var acc: [256]f32 = undefined;
 
                 for (start..end) |idx| {
@@ -2521,14 +1886,6 @@ pub const CpuHal = struct {
                         @memset(po[2 .. 2 + hd], 0.0);
                         continue;
                     }
-                    const need: usize = c1 - c0;
-                    const scores = if (need <= stack_scores.len) stack_scores[0..need] else blk: {
-                        if (heap_scores == null or heap_scores.?.len < need) {
-                            if (heap_scores) |hs| c.allocator.free(hs);
-                            heap_scores = c.allocator.alloc(f32, need) catch unreachable;
-                        }
-                        break :blk heap_scores.?[0..need];
-                    };
                     const kc: [*]const u16 = if (c.descs) |ds| ptrFromVa([*]const u16, ds[t].k_cache[c.a.layer]) else ptrFromVa([*]const u16, c.a.k_cache_va);
                     const vc: [*]const u16 = if (c.descs) |ds| ptrFromVa([*]const u16, ds[t].v_cache[c.a.layer]) else ptrFromVa([*]const u16, c.a.v_cache_va);
                     const bt: [*]const i32 = if (c.descs) |ds| ptrFromVa([*]const i32, ds[t].block_table) else ptrFromVa([*]const i32, c.a.block_table_va);
@@ -2544,7 +1901,6 @@ pub const CpuHal = struct {
                         hd,
                         c0,
                         c1,
-                        scores,
                         acc[0..hd],
                     );
                     if (direct_out) {
@@ -2564,11 +1920,12 @@ pub const CpuHal = struct {
         }.work);
     }
 
-    fn opLfm3AttnCombine(self: *CpuHal, a: Hix2Lfm3AttnArgs) void {
+    fn opLfm3AttnCombine(self: *CpuHal, a: abi.Hix2Lfm3AttnArgs) hal.Error!void {
         if (a.m_tokens == 0 or a.n_q == 0 or a.n_splits == 0) return;
+        if (a.head_dim > 256) return error.Unsupported;
         const total = @as(usize, a.m_tokens) * a.n_q;
         const Ctx = struct {
-            a: Hix2Lfm3AttnArgs,
+            a: abi.Hix2Lfm3AttnArgs,
             partial: [*]const f32,
             gate: [*]const u16,
             out: [*]u16,
@@ -2579,7 +1936,7 @@ pub const CpuHal = struct {
             .gate = ptrFromVa([*]const u16, a.gate_va),
             .out = ptrFromVa([*]u16, a.out_va),
         };
-        self.pool.parallelFor(total, 1, ctx, struct {
+        self.pool.parallelForStatic(total, ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
                 const hd: usize = c.a.head_dim;
                 const ns: usize = c.a.n_splits;
@@ -2608,13 +1965,13 @@ pub const CpuHal = struct {
         }.work);
     }
 
-    fn opLfm3AttnTiled(self: *CpuHal, a: Hix2Lfm3AttnArgs) hal.Error!void {
+    fn opLfm3AttnTiled(self: *CpuHal, a: abi.Hix2Lfm3AttnArgs) hal.Error!void {
         if (a.m_tokens == 0 or a.n_q == 0) return;
+        if (a.head_dim > 256) return error.Unsupported;
         const total = @as(usize, a.m_tokens) * a.n_q;
         const Ctx = struct {
-            allocator: std.mem.Allocator,
             vt: *const cpu_isa.KernelVTable,
-            a: Hix2Lfm3AttnArgs,
+            a: abi.Hix2Lfm3AttnArgs,
             q: [*]const u16,
             kc: [*]const u16,
             vc: [*]const u16,
@@ -2623,7 +1980,6 @@ pub const CpuHal = struct {
             bt: [*]const i32,
         };
         const ctx = Ctx{
-            .allocator = self.allocator,
             .vt = self.vt,
             .a = a,
             .q = ptrFromVa([*]const u16, a.q_va),
@@ -2639,9 +1995,6 @@ pub const CpuHal = struct {
                 const n_q: usize = c.a.n_q;
                 const n_kv: usize = c.a.n_kv;
                 const group = n_q / n_kv;
-                var stack_scores: [4096]f32 = undefined;
-                var heap_scores: ?[]f32 = null;
-                defer if (heap_scores) |hs| c.allocator.free(hs);
                 var acc: [256]f32 = undefined;
 
                 for (start..end) |th| {
@@ -2650,14 +2003,6 @@ pub const CpuHal = struct {
                     const kvh = h / group;
                     const pos = c.a.start_pos + t;
                     const lo: u32 = if (c.a.window != 0 and pos + 1 > c.a.window) pos + 1 - c.a.window else 0;
-                    const need: usize = pos + 1 - lo;
-                    const scores = if (need <= stack_scores.len) stack_scores[0..need] else blk: {
-                        if (heap_scores == null or heap_scores.?.len < need) {
-                            if (heap_scores) |hs| c.allocator.free(hs);
-                            heap_scores = c.allocator.alloc(f32, need) catch unreachable;
-                        }
-                        break :blk heap_scores.?[0..need];
-                    };
                     const stats = evalPagedGqaChunk(
                         c.vt,
                         c.q + th * hd,
@@ -2670,7 +2015,6 @@ pub const CpuHal = struct {
                         hd,
                         lo,
                         pos + 1,
-                        scores,
                         acc[0..hd],
                     );
                     const sg = sigmoidF16(f16ToF32(c.gate[th]));
@@ -2698,10 +2042,11 @@ pub const CpuHal = struct {
         return ((((y >> 1) * (grid_w >> 1)) + (x >> 1)) << 2) + ((y & 1) << 1) + (x & 1);
     }
 
-    fn opLfm3VConv(self: *CpuHal, a: Hix2Lfm3VConvArgs, total_tokens: u32) void {
+    fn opLfm3VConv(self: *CpuHal, a: abi.Hix2Lfm3VConvArgs, total_tokens: u32) hal.Error!void {
         if (total_tokens == 0 or a.channels == 0 or a.tokens_per_frame == 0) return;
+        if (a.channels > 2048) return error.Unsupported;
         const Ctx = struct {
-            a: Hix2Lfm3VConvArgs,
+            a: abi.Hix2Lfm3VConvArgs,
             bcx: [*]const u16,
             w: [*]const u16,
             out: [*]u16,
@@ -2747,12 +2092,13 @@ pub const CpuHal = struct {
         }.work);
     }
 
-    fn opLfm3VQkPrep(self: *CpuHal, a: Hix2Lfm3VQkPrepArgs, total_tokens: u32) void {
+    fn opLfm3VQkPrep(self: *CpuHal, a: abi.Hix2Lfm3VQkPrepArgs, total_tokens: u32) hal.Error!void {
         if (total_tokens == 0 or a.tokens_per_frame == 0) return;
+        if (a.head_dim > 128) return error.Unsupported;
         const total = @as(usize, total_tokens) * (a.n_q + a.n_kv);
         const Ctx = struct {
             vt: *const cpu_isa.KernelVTable,
-            a: Hix2Lfm3VQkPrepArgs,
+            a: abi.Hix2Lfm3VQkPrepArgs,
             q: [*]u16,
             k: [*]u16,
             qw: [*]const u16,
@@ -2770,8 +2116,18 @@ pub const CpuHal = struct {
             fn work(c: Ctx, start: usize, end: usize) void {
                 const hd: usize = c.a.head_dim;
                 const half = hd / 2;
+                const qtr = half / 2;
                 const tot_h: usize = c.a.n_q + c.a.n_kv;
+
+                var inv_freqs: [32]f32 = undefined;
+                for (0..qtr) |l| {
+                    inv_freqs[l] = 1.0 / std.math.pow(f32, c.a.rope_theta, @as(f32, @floatFromInt(2 * l)) / @as(f32, @floatFromInt(half)));
+                }
+                var cos_t: [64]f32 = undefined;
+                var sin_t: [64]f32 = undefined;
+                var cached_tf: u32 = std.math.maxInt(u32);
                 var nv: [128]f32 = undefined;
+
                 for (start..end) |idx| {
                     const tok: u32 = @intCast(idx / tot_h);
                     const hh: u32 = @intCast(idx % tot_h);
@@ -2781,13 +2137,24 @@ pub const CpuHal = struct {
                     const p = (if (is_q) c.q else c.k) + (@as(usize, tok) * nh + h) * hd;
                     const nw = if (is_q) c.qw else c.kw;
                     rmsNormHeadF16(c.vt, p, nw, hd, c.a.eps, nv[0..hd]);
-                    const yx = lfm3vYx(tok % c.a.tokens_per_frame, c.a.grid_w);
+                    const tf = tok % c.a.tokens_per_frame;
+                    if (tf != cached_tf) {
+                        const yx = lfm3vYx(tf, c.a.grid_w);
+                        const py: f32 = @floatFromInt(yx.y);
+                        const px: f32 = @floatFromInt(yx.x);
+                        for (0..qtr) |l| {
+                            const ay = py * inv_freqs[l];
+                            cos_t[l] = @cos(ay);
+                            sin_t[l] = @sin(ay);
+                            const ax = px * inv_freqs[l];
+                            cos_t[qtr + l] = @cos(ax);
+                            sin_t[qtr + l] = @sin(ax);
+                        }
+                        cached_tf = tf;
+                    }
                     for (0..half) |l| {
-                        const pos: f32 = @floatFromInt(if (l < half / 2) yx.y else yx.x);
-                        const inv_freq = 1.0 / std.math.pow(f32, c.a.rope_theta, @as(f32, @floatFromInt(2 * (l & (half / 2 - 1)))) / @as(f32, @floatFromInt(half)));
-                        const ang = pos * inv_freq;
-                        const cs = @cos(ang);
-                        const sn = @sin(ang);
+                        const cs = cos_t[l];
+                        const sn = sin_t[l];
                         p[l] = f32ToF16Bits(nv[l] * cs - nv[l + half] * sn);
                         p[l + half] = f32ToF16Bits(nv[l + half] * cs + nv[l] * sn);
                     }
@@ -2810,49 +2177,78 @@ pub const CpuHal = struct {
         normalize_p_before_v: bool,
         gate_val: ?f32,
         out_ptr: [*]u16,
-        scores_buf: []f32,
         acc_buf: []f32,
     ) void {
         const n_keys = hi - lo;
-        var mx: f32 = -std.math.inf(f32);
-        for (0..n_keys) |ki| {
-            const sc = vt.dot_f16_f32(q_ptr, k_base + (lo + ki) * k_stride, hd) * scale;
-            scores_buf[ki] = sc;
-            mx = @max(mx, sc);
-        }
-        var lsum: f32 = 0.0;
-        for (0..n_keys) |ki| {
-            const e = if (normalize_p_before_v) @exp(scores_buf[ki] - mx) else roundF16(@exp(scores_buf[ki] - mx));
-            scores_buf[ki] = e;
-            lsum += e;
-        }
+        var scores: [4096]f32 = undefined;
         @memset(acc_buf, 0.0);
-        for (0..n_keys) |ki| {
-            const wt = if (normalize_p_before_v) roundF16(scores_buf[ki] / lsum) else scores_buf[ki];
-            vt.axpy_f16_to_f32(acc_buf.ptr, v_base + (lo + ki) * v_stride, wt, hd);
+
+        if (normalize_p_before_v) {
+            var mx: f32 = -std.math.inf(f32);
+            for (0..n_keys) |ki| {
+                const sc = vt.dot_f16_f32(q_ptr, k_base + (lo + ki) * k_stride, hd) * scale;
+                scores[ki] = sc;
+                mx = @max(mx, sc);
+            }
+            var lsum: f32 = 0.0;
+            for (0..n_keys) |ki| {
+                const e = @exp(scores[ki] - mx);
+                scores[ki] = e;
+                lsum += e;
+            }
+            for (0..n_keys) |ki| {
+                const wt = roundF16(scores[ki] / lsum);
+                vt.axpy_f16_to_f32(acc_buf.ptr, v_base + (lo + ki) * v_stride, wt, hd);
+            }
+            const mult: f32 = if (gate_val) |g| sigmoidF16(g) else 1.0;
+            for (0..hd) |d| out_ptr[d] = f32ToF16Bits(acc_buf[d] * mult);
+            return;
         }
-        const mult: f32 = (if (normalize_p_before_v) @as(f32, 1.0) else (1.0 / lsum)) * (if (gate_val) |g| sigmoidF16(g) else @as(f32, 1.0));
-        for (0..hd) |d| {
-            out_ptr[d] = f32ToF16Bits(acc_buf[d] * mult);
+
+        var mx: f32 = -std.math.inf(f32);
+        var lsum: f32 = 0.0;
+        var off: usize = 0;
+        while (off < n_keys) {
+            const tile_n = @min(n_keys - off, scores.len);
+            var tile_max: f32 = -std.math.inf(f32);
+            for (0..tile_n) |ki| {
+                const sc = vt.dot_f16_f32(q_ptr, k_base + (lo + off + ki) * k_stride, hd) * scale;
+                scores[ki] = sc;
+                tile_max = @max(tile_max, sc);
+            }
+            const m_new = @max(mx, tile_max);
+            if (lsum > 0.0 and m_new > mx) {
+                const alpha = @exp(mx - m_new);
+                lsum *= alpha;
+                for (acc_buf) |*ov| ov.* *= alpha;
+            }
+            for (0..tile_n) |ki| {
+                const e = roundF16(@exp(scores[ki] - m_new));
+                lsum += e;
+                vt.axpy_f16_to_f32(acc_buf.ptr, v_base + (lo + off + ki) * v_stride, e, hd);
+            }
+            mx = m_new;
+            off += tile_n;
         }
+        const mult: f32 = (1.0 / lsum) * (if (gate_val) |g| sigmoidF16(g) else @as(f32, 1.0));
+        for (0..hd) |d| out_ptr[d] = f32ToF16Bits(acc_buf[d] * mult);
     }
 
-    fn opLfm3VAttn(self: *CpuHal, a: Hix2Lfm3VAttnArgs, frames_in: u32) hal.Error!void {
+    fn opLfm3VAttn(self: *CpuHal, a: abi.Hix2Lfm3VAttnArgs, frames_in: u32) hal.Error!void {
         const frames = @max(frames_in, 1);
         const tpf = a.tokens_per_frame;
         if (tpf == 0 or a.n_q == 0) return;
+        if (a.head_dim > 128) return error.Unsupported;
         const total = @as(usize, frames) * a.n_q * tpf;
         const Ctx = struct {
-            allocator: std.mem.Allocator,
             vt: *const cpu_isa.KernelVTable,
-            a: Hix2Lfm3VAttnArgs,
+            a: abi.Hix2Lfm3VAttnArgs,
             q: [*]const u16,
             k: [*]const u16,
             v: [*]const u16,
             out: [*]u16,
         };
         const ctx = Ctx{
-            .allocator = self.allocator,
             .vt = self.vt,
             .a = a,
             .q = ptrFromVa([*]const u16, a.q_va),
@@ -2868,13 +2264,6 @@ pub const CpuHal = struct {
                 const n_kv: usize = c.a.n_kv;
                 const group = n_q / n_kv;
                 const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-                var stack_scores: [4096]f32 = undefined;
-                var heap_scores: ?[]f32 = null;
-                defer if (heap_scores) |hs| c.allocator.free(hs);
-                const scores = if (T <= stack_scores.len) stack_scores[0..T] else blk: {
-                    heap_scores = c.allocator.alloc(f32, T) catch unreachable;
-                    break :blk heap_scores.?;
-                };
                 var acc: [128]f32 = undefined;
                 for (start..end) |idx| {
                     const qi = idx % T;
@@ -2887,7 +2276,7 @@ pub const CpuHal = struct {
                     const k_base = c.k + (fbase * n_kv + kvh) * hd;
                     const v_base = c.v + (fbase * n_kv + kvh) * hd;
                     const out_ptr = c.out + ((fbase + qi) * n_q + h) * hd;
-                    evalDenseHeadAttn(c.vt, q_ptr, k_base, v_base, n_kv * hd, n_kv * hd, 0, T, hd, scale, false, null, out_ptr, scores, acc[0..hd]);
+                    evalDenseHeadAttn(c.vt, q_ptr, k_base, v_base, n_kv * hd, n_kv * hd, 0, T, hd, scale, false, null, out_ptr, acc[0..hd]);
                 }
             }
         }.work);
@@ -2901,10 +2290,10 @@ pub const CpuHal = struct {
         return @intFromFloat(@min(@max(@round(v), 0.0), 255.0));
     }
 
-    fn opLfm3Nv12ToRgb(self: *CpuHal, a: Hix2Lfm3Nv12ToRgbArgs) void {
+    fn opLfm3Nv12ToRgb(self: *CpuHal, a: abi.Hix2Lfm3Nv12ToRgbArgs) void {
         if (a.width == 0 or a.height == 0) return;
         const Ctx = struct {
-            a: Hix2Lfm3Nv12ToRgbArgs,
+            a: abi.Hix2Lfm3Nv12ToRgbArgs,
             yp: [*]const u8,
             uvp: ?[*]const u8,
             rgb: [*]u8,
@@ -2995,12 +2384,12 @@ pub const CpuHal = struct {
         }
     };
 
-    fn opLfm3ResizeH(self: *CpuHal, a: Hix2Lfm3ResizeArgs) hal.Error!void {
+    fn opLfm3ResizeH(self: *CpuHal, a: abi.Hix2Lfm3ResizeArgs) hal.Error!void {
         if (a.in_h == 0 or a.out_w == 0) return;
         var taps = try ResizeTapTable.init(self.allocator, a.in_w, a.out_w);
         defer taps.deinit(self.allocator);
         const Ctx = struct {
-            a: Hix2Lfm3ResizeArgs,
+            a: abi.Hix2Lfm3ResizeArgs,
             src: [*]const u8,
             dst: [*]u8,
             taps: ResizeTapTable,
@@ -3039,12 +2428,12 @@ pub const CpuHal = struct {
         }.work);
     }
 
-    fn opLfm3ResizeVPatchify(self: *CpuHal, a: Hix2Lfm3ResizeArgs) hal.Error!void {
+    fn opLfm3ResizeVPatchify(self: *CpuHal, a: abi.Hix2Lfm3ResizeArgs) hal.Error!void {
         if (a.out_h == 0 or a.out_w == 0) return;
         var taps = try ResizeTapTable.init(self.allocator, a.in_h, a.out_h);
         defer taps.deinit(self.allocator);
         const Ctx = struct {
-            a: Hix2Lfm3ResizeArgs,
+            a: abi.Hix2Lfm3ResizeArgs,
             src: [*]const u8,
             dst: [*]u16,
             taps: ResizeTapTable,
@@ -3101,52 +2490,66 @@ pub const CpuHal = struct {
     // LFM3 Audio Encoder, Depthformer & Codec
     // -----------------------------------------------------------------------
 
-    fn opLfm3Mel(self: *CpuHal, a: Hix2Lfm3MelArgs) hal.Error!void {
+    fn opLfm3Mel(self: *CpuHal, a: abi.Hix2Lfm3MelArgs) hal.Error!void {
         if (a.n_frames == 0 or a.n_bins == 0 or a.n_mels == 0) return;
+        const nb: usize = a.n_bins;
+        const ncol: usize = 2 * nb;
+        const per_frame = ncol + nb;
+        const heap_scratch: ?[]f32 = if (nb > 512)
+            self.allocator.alloc(f32, @as(usize, a.n_frames) * per_frame) catch return error.OutOfMemory
+        else
+            null;
+        defer if (heap_scratch) |hs| self.allocator.free(hs);
+
         const Ctx = struct {
-            allocator: std.mem.Allocator,
             vt: *const cpu_isa.KernelVTable,
-            a: Hix2Lfm3MelArgs,
+            a: abi.Hix2Lfm3MelArgs,
             pcm: [*]const f32,
             dft: [*]const f32,
             fb: [*]const f32,
             out: [*]u16,
+            heap_scratch: ?[]f32,
         };
         const ctx = Ctx{
-            .allocator = self.allocator,
             .vt = self.vt,
             .a = a,
             .pcm = ptrFromVa([*]const f32, a.pcm_va),
             .dft = ptrFromVa([*]const f32, a.dft_va),
             .fb = ptrFromVa([*]const f32, a.fb_va),
             .out = ptrFromVa([*]u16, a.out_va),
+            .heap_scratch = heap_scratch,
         };
         self.pool.parallelFor(a.n_frames, 4, ctx, struct {
             fn work(c: Ctx, start: usize, end: usize) void {
-                const nb: usize = c.a.n_bins;
-                const ncol: usize = 2 * nb;
+                const nb_l: usize = c.a.n_bins;
+                const ncol_l: usize = 2 * nb_l;
                 const nm: usize = c.a.n_mels;
                 var stack_colv: [1024]f32 = undefined;
                 var stack_pw: [512]f32 = undefined;
-                const colv = if (ncol <= stack_colv.len) stack_colv[0..ncol] else c.allocator.alloc(f32, ncol) catch unreachable;
-                defer if (ncol > stack_colv.len) c.allocator.free(colv);
-                const pw = if (nb <= stack_pw.len) stack_pw[0..nb] else c.allocator.alloc(f32, nb) catch unreachable;
-                defer if (nb > stack_pw.len) c.allocator.free(pw);
 
                 for (start..end) |f| {
+                    const colv = if (c.heap_scratch) |hs|
+                        hs[f * (ncol_l + nb_l) ..][0..ncol_l]
+                    else
+                        stack_colv[0..ncol_l];
+                    const pw = if (c.heap_scratch) |hs|
+                        hs[f * (ncol_l + nb_l) + ncol_l ..][0..nb_l]
+                    else
+                        stack_pw[0..nb_l];
+
                     const pcm_f = c.pcm + f * c.a.hop;
                     @memset(colv, 0.0);
                     for (0..c.a.win) |i| {
-                        c.vt.axpy_f32(colv.ptr, c.dft + i * ncol, pcm_f[i], ncol);
+                        c.vt.axpy_f32(colv.ptr, c.dft + i * ncol_l, pcm_f[i], ncol_l);
                     }
-                    for (0..nb) |b| {
+                    for (0..nb_l) |b| {
                         const cr = colv[b];
-                        const ci = colv[nb + b];
+                        const ci = colv[nb_l + b];
                         pw[b] = cr * cr + ci * ci;
                     }
                     const out_row = c.out + f * nm;
                     for (0..nm) |m| {
-                        const acc = c.vt.dot_f32_f32(c.fb + m * nb, pw.ptr, nb);
+                        const acc = c.vt.dot_f32_f32(c.fb + m * nb_l, pw.ptr, nb_l);
                         const v = (@log10(@max(acc, 1e-12)) + 4.0) * 0.25;
                         out_row[m] = f32ToF16Bits(v);
                     }
@@ -3223,15 +2626,15 @@ pub const CpuHal = struct {
         }.work);
     }
 
-    fn opLfm3DsIn(self: *CpuHal, a: Hix2Lfm3DsInArgs) void {
+    fn opLfm3DsIn(self: *CpuHal, a: abi.Hix2Lfm3DsInArgs) void {
         self.opLfm3DsConv(a.in_va, a.w_va, a.b_va, a.out_va, a.in_h, a.in_w, a.out_h, a.out_w, a.channels, true);
     }
 
-    fn opLfm3DsDw(self: *CpuHal, a: Hix2Lfm3DsDwArgs) void {
+    fn opLfm3DsDw(self: *CpuHal, a: abi.Hix2Lfm3DsDwArgs) void {
         self.opLfm3DsConv(a.in_va, a.w_va, a.b_va, a.out_va, a.in_h, a.in_w, a.out_h, a.out_w, a.channels, false);
     }
 
-    fn opLfm3DsFlatten(self: *CpuHal, a: Hix2Lfm3DsFlattenArgs) void {
+    fn opLfm3DsFlatten(self: *CpuHal, a: abi.Hix2Lfm3DsFlattenArgs) void {
         if (a.w == 0 or a.h == 0 or a.channels == 0) return;
         const Ctx = struct {
             in: [*]const u16,
@@ -3261,12 +2664,13 @@ pub const CpuHal = struct {
         }.work);
     }
 
-    fn opLfm3AQkPrep(self: *CpuHal, a: Hix2Lfm3AQkPrepArgs) void {
+    fn opLfm3AQkPrep(self: *CpuHal, a: abi.Hix2Lfm3AQkPrepArgs) hal.Error!void {
         if (a.tokens == 0 or a.head_dim == 0) return;
+        if (a.head_dim > 128) return error.Unsupported;
         const total = @as(usize, a.tokens) * (a.n_q + a.n_kv);
         const Ctx = struct {
             vt: *const cpu_isa.KernelVTable,
-            a: Hix2Lfm3AQkPrepArgs,
+            a: abi.Hix2Lfm3AQkPrepArgs,
             q: [*]u16,
             k: [*]u16,
             qw: [*]const u16,
@@ -3285,7 +2689,16 @@ pub const CpuHal = struct {
                 const hd: usize = c.a.head_dim;
                 const hhd = hd / 2;
                 const tot_h: usize = c.a.n_q + c.a.n_kv;
+
+                var inv_freqs: [64]f32 = undefined;
+                for (0..hhd) |fi| {
+                    inv_freqs[fi] = 1.0 / std.math.pow(f32, c.a.rope_theta, @as(f32, @floatFromInt(2 * fi)) / @as(f32, @floatFromInt(hd)));
+                }
+                var cos_t: [64]f32 = undefined;
+                var sin_t: [64]f32 = undefined;
+                var cached_tok: usize = std.math.maxInt(usize);
                 var nv: [128]f32 = undefined;
+
                 for (start..end) |idx| {
                     const tok: usize = idx / tot_h;
                     const hh: usize = idx % tot_h;
@@ -3295,10 +2708,18 @@ pub const CpuHal = struct {
                     const p = (if (is_q) c.q else c.k) + (tok * nh + h) * hd;
                     const nw = if (is_q) c.qw else c.kw;
                     rmsNormHeadF16(c.vt, p, nw, hd, c.a.eps, nv[0..hd]);
+                    if (tok != cached_tok) {
+                        const tf: f32 = @floatFromInt(tok);
+                        for (0..hhd) |fi| {
+                            const ang = tf * inv_freqs[fi];
+                            cos_t[fi] = @cos(ang);
+                            sin_t[fi] = @sin(ang);
+                        }
+                        cached_tok = tok;
+                    }
                     for (0..hhd) |fi| {
-                        const ang = @as(f32, @floatFromInt(tok)) / std.math.pow(f32, c.a.rope_theta, @as(f32, @floatFromInt(2 * fi)) / @as(f32, @floatFromInt(hd)));
-                        const cs = @cos(ang);
-                        const sn = @sin(ang);
+                        const cs = cos_t[fi];
+                        const sn = sin_t[fi];
                         p[fi] = f32ToF16Bits(nv[fi] * cs - nv[fi + hhd] * sn);
                         p[fi + hhd] = f32ToF16Bits(nv[fi + hhd] * cs + nv[fi] * sn);
                     }
@@ -3307,12 +2728,13 @@ pub const CpuHal = struct {
         }.work);
     }
 
-    fn opLfm3AAttn(self: *CpuHal, a: Hix2Lfm3AAttnArgs) void {
+    fn opLfm3AAttn(self: *CpuHal, a: abi.Hix2Lfm3AAttnArgs) hal.Error!void {
         if (a.tokens == 0 or a.n_q == 0 or a.head_dim == 0) return;
+        if (a.head_dim > 128) return error.Unsupported;
         const total = @as(usize, a.tokens) * a.n_q;
         const Ctx = struct {
             vt: *const cpu_isa.KernelVTable,
-            a: Hix2Lfm3AAttnArgs,
+            a: abi.Hix2Lfm3AAttnArgs,
             q: [*]const u16,
             k: [*]const u16,
             v: [*]const u16,
@@ -3337,7 +2759,6 @@ pub const CpuHal = struct {
                 const causal = c.a.causal != 0;
                 const span: u32 = @min(if (causal) c.a.window else c.a.tokens, 32);
                 const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-                var scores: [32]f32 = undefined;
                 var acc: [128]f32 = undefined;
                 for (start..end) |th| {
                     const t: i32 = @intCast(th / n_q);
@@ -3368,7 +2789,6 @@ pub const CpuHal = struct {
                         true,
                         gv,
                         out_ptr,
-                        scores[0 .. hi - lo],
                         acc[0..hd],
                     );
                 }
@@ -3376,7 +2796,7 @@ pub const CpuHal = struct {
         }.work);
     }
 
-    fn opLfm3DepthZ(self: *CpuHal, a: Hix2Lfm3DepthZArgs) void {
+    fn opLfm3DepthZ(self: *CpuHal, a: abi.Hix2Lfm3DepthZArgs) void {
         if (a.width == 0) return;
         const s = ptrFromVa([*]const u16, a.s_va);
         const mask = ptrFromVa([*]const u16, a.mask_va);
@@ -3389,7 +2809,7 @@ pub const CpuHal = struct {
         }
     }
 
-    fn opLfm3CodebookSum(self: *CpuHal, a: Hix2Lfm3CodebookSumArgs) hal.Error!void {
+    fn opLfm3CodebookSum(self: *CpuHal, a: abi.Hix2Lfm3CodebookSumArgs) hal.Error!void {
         if (a.hidden == 0) return;
         const codes = ptrFromVa([*]const i32, a.codes_va);
         const tab = ptrFromVa([*]const u16, a.table_va);
@@ -3405,7 +2825,7 @@ pub const CpuHal = struct {
         for (0..a.hidden) |i| out[i] = f32ToF16Bits(acc[i]);
     }
 
-    fn opLfm3RepeatRows(self: *CpuHal, a: Hix2Lfm3RepeatRowsArgs) void {
+    fn opLfm3RepeatRows(self: *CpuHal, a: abi.Hix2Lfm3RepeatRowsArgs) void {
         if (a.rows == 0 or a.cols == 0 or a.rep == 0) return;
         const Ctx = struct {
             in: [*]const u16,
@@ -3514,7 +2934,7 @@ test "CpuHal lifecycle, ping, fwht128, and lfm3 ops" {
     const buf = try dev.allocMem(0, 4096, .host_pinned);
     defer dev.freeMem(buf);
 
-    try dev.launchAndWait(q, ping_k, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, Hix2PingArgs{ .out_va = buf.va, .val = 0xCAFE }, &sig, 1_000_000);
+    try dev.launchAndWait(q, ping_k, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, abi.Hix2PingArgs{ .out_va = buf.va, .val = 0xCAFE }, &sig, 1_000_000);
     var got_ping: u64 = 0;
     try dev.copyD2H(std.mem.asBytes(&got_ping), buf, 0);
     try std.testing.expectEqual(@as(u64, 0xCAFF), got_ping);
@@ -3535,7 +2955,7 @@ test "CpuHal lifecycle, ping, fwht128, and lfm3 ops" {
     try dev.copyH2D(a_buf, 0, std.mem.sliceAsBytes(&a_vals));
     try dev.copyH2D(b_buf, 0, std.mem.sliceAsBytes(&b_vals));
 
-    try dev.launchAndWait(q, add_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, Hix2Lfm3AddArgs{
+    try dev.launchAndWait(q, add_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, abi.Hix2Lfm3AddArgs{
         .a_va = a_buf.va,
         .b_va = b_buf.va,
         .out_va = o_buf.va,
@@ -3548,7 +2968,7 @@ test "CpuHal lifecycle, ping, fwht128, and lfm3 ops" {
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), f16ToF32(got_add[2]), 1e-3);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), f16ToF32(got_add[3]), 1e-3);
 
-    try dev.launchAndWait(q, bias_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, Hix2Lfm3BiasActArgs{
+    try dev.launchAndWait(q, bias_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, abi.Hix2Lfm3BiasActArgs{
         .x_va = o_buf.va,
         .bias_va = b_buf.va,
         .out_va = o_buf.va,
@@ -3590,7 +3010,7 @@ test "CpuHal fwht128, hi2_gemv, dense_gemm, and graph replay" {
         const y_b = try dev.allocMem(0, n * 2, .device_cached);
         defer dev.freeMem(y_b);
         try dev.copyH2D(x_b, 0, std.mem.sliceAsBytes(&x_h));
-        try dev.launchAndWait(q, fwht_k, .{ 1, 1, 1 }, .{ 64, 1, 1 }, 0, Hix2Fwht128Args{
+        try dev.launchAndWait(q, fwht_k, .{ 1, 1, 1 }, .{ 64, 1, 1 }, 0, abi.Hix2Fwht128Args{
             .x_va = x_b.va,
             .y_va = y_b.va,
             .num_tiles = 2,
@@ -3647,7 +3067,7 @@ test "CpuHal fwht128, hi2_gemv, dense_gemm, and graph replay" {
         try dev.copyH2D(xb, 0, std.mem.sliceAsBytes(&x_h));
         try dev.copyH2D(wb, 0, std.mem.sliceAsBytes(&w_h));
 
-        var g_args = std.mem.zeroes(Hix2DenseGemmArgs);
+        var g_args = std.mem.zeroes(abi.Hix2DenseGemmArgs);
         g_args.m_tokens = M;
         g_args.k_cols = K;
         g_args.n_seg = 1;
@@ -3682,7 +3102,7 @@ test "CpuHal fwht128, hi2_gemv, dense_gemm, and graph replay" {
         try dev.copyH2D(wu8_b, 0, &w_u8);
         try dev.copyH2D(wsc_b, 0, std.mem.sliceAsBytes(&w_sc));
 
-        var m_args = std.mem.zeroes(Hix2BatchedDenseMultiArgs);
+        var m_args = std.mem.zeroes(abi.Hix2BatchedDenseMultiArgs);
         m_args.num_segs = 1;
         m_args.m_batch = M;
         m_args.k_cols = K;
@@ -3769,7 +3189,7 @@ test "CpuHal lfm3 attention (qk_prep, split/combine, tiled) and short_conv" {
     try dev.copyH2D(kw_b, 0, std.mem.sliceAsBytes(&wh));
     try dev.copyH2D(bt_b, 0, std.mem.sliceAsBytes(&bt_host));
 
-    try dev.launchAndWait(q, k_qk, .{ M, n_q + 2 * n_kv, 1 }, .{ 32, 1, 1 }, 0, Hix2Lfm3QkPrepArgs{
+    try dev.launchAndWait(q, k_qk, .{ M, n_q + 2 * n_kv, 1 }, .{ 32, 1, 1 }, 0, abi.Hix2Lfm3QkPrepArgs{
         .q_va = q_b.va,
         .k_va = k_b.va,
         .v_va = v_b.va,
@@ -3792,7 +3212,7 @@ test "CpuHal lfm3 attention (qk_prep, split/combine, tiled) and short_conv" {
         .pad = 0,
     }, &sig, 1_000_000);
 
-    const attn_args = Hix2Lfm3AttnArgs{
+    const attn_args = abi.Hix2Lfm3AttnArgs{
         .q_va = qo_b.va,
         .k_cache_va = kc_b.va,
         .v_cache_va = vc_b.va,
@@ -3851,7 +3271,7 @@ test "CpuHal lfm3 attention (qk_prep, split/combine, tiled) and short_conv" {
     try dev.copyH2D(bcx_b, 0, std.mem.sliceAsBytes(&bcx_h));
     try dev.copyH2D(cw_b, 0, std.mem.sliceAsBytes(&cw_h));
 
-    try dev.launchAndWait(q, k_conv, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, Hix2Lfm3ShortConvArgs{
+    try dev.launchAndWait(q, k_conv, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, abi.Hix2Lfm3ShortConvArgs{
         .bcx_va = bcx_b.va,
         .w_va = cw_b.va,
         .state_va = st1_b.va,
@@ -3866,7 +3286,7 @@ test "CpuHal lfm3 attention (qk_prep, split/combine, tiled) and short_conv" {
     }, &sig, 1_000_000);
 
     for (0..M_c) |t| {
-        try dev.launchAndWait(q, k_conv, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, Hix2Lfm3ShortConvArgs{
+        try dev.launchAndWait(q, k_conv, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, abi.Hix2Lfm3ShortConvArgs{
             .bcx_va = bcx_b.va + t * 3 * H_c * 2,
             .w_va = cw_b.va,
             .state_va = st2_b.va,
@@ -3909,7 +3329,7 @@ test "CpuHal sampling, argmax, blit, and audio/vision smoke" {
 
     const lg_vals = [_]f32{ 1.0, 4.0, 2.5, 4.0, -1.0, 0.0, 3.0, 2.0 };
     try dev.copyH2D(lg_b, 0, std.mem.sliceAsBytes(&lg_vals));
-    try dev.launchAndWait(q, k_arg, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, Hix2SoftcapArgmaxArgs{
+    try dev.launchAndWait(q, k_arg, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, abi.Hix2SoftcapArgmaxArgs{
         .logits_va = lg_b.va,
         .out_tok_va = tok_b.va,
         .vocab_size = lg_vals.len,
@@ -3919,7 +3339,7 @@ test "CpuHal sampling, argmax, blit, and audio/vision smoke" {
     try dev.copyD2H(std.mem.asBytes(&tok), tok_b, 0);
     try std.testing.expectEqual(@as(u32, 1), tok); // smallest-index tie-break
 
-    try dev.launchAndWait(q, k_samp, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, Hix2SampleLogitsArgs{
+    try dev.launchAndWait(q, k_samp, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, abi.Hix2SampleLogitsArgs{
         .logits_va = lg_b.va,
         .out_tok_va = tok_b.va,
         .vocab_size = lg_vals.len,
@@ -3943,7 +3363,7 @@ test "CpuHal sampling, argmax, blit, and audio/vision smoke" {
     defer dev.freeMem(codes_b);
     const in_h = [_]u16{ f32ToF16Bits(1.0), f32ToF16Bits(2.0), f32ToF16Bits(3.0), f32ToF16Bits(4.0) };
     try dev.copyH2D(in_b, 0, std.mem.sliceAsBytes(&in_h));
-    try dev.launchAndWait(q, k_rep, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, Hix2Lfm3RepeatRowsArgs{
+    try dev.launchAndWait(q, k_rep, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, abi.Hix2Lfm3RepeatRowsArgs{
         .in_va = in_b.va,
         .out_va = out_b.va,
         .rows = 2,
@@ -3960,7 +3380,7 @@ test "CpuHal sampling, argmax, blit, and audio/vision smoke" {
     // table [n=2][vocab=2][hidden=1]: cb0=[10, 1], cb1=[2, 20] -> codes[1, 0] => 1 + 2 = 3
     const tab_h = [_]u16{ f32ToF16Bits(10.0), f32ToF16Bits(1.0), f32ToF16Bits(2.0), f32ToF16Bits(20.0) };
     try dev.copyH2D(in_b, 0, std.mem.sliceAsBytes(&tab_h));
-    try dev.launchAndWait(q, k_cbs, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, Hix2Lfm3CodebookSumArgs{
+    try dev.launchAndWait(q, k_cbs, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, abi.Hix2Lfm3CodebookSumArgs{
         .table_va = in_b.va,
         .codes_va = codes_b.va,
         .out_va = out_b.va,
@@ -3987,7 +3407,7 @@ test "CpuHal sampling, argmax, blit, and audio/vision smoke" {
     defer dev.freeMem(px_b);
     const y_host: [32 * 32]u8 = @splat(255);
     try dev.copyH2D(y_b, 0, &y_host);
-    try dev.launchAndWait(q, k_nv12, .{ 4, 1, 1 }, .{ 256, 1, 1 }, 0, Hix2Lfm3Nv12ToRgbArgs{
+    try dev.launchAndWait(q, k_nv12, .{ 4, 1, 1 }, .{ 256, 1, 1 }, 0, abi.Hix2Lfm3Nv12ToRgbArgs{
         .y_va = y_b.va,
         .uv_va = 0,
         .rgb_va = rgb_b.va,
@@ -3998,7 +3418,7 @@ test "CpuHal sampling, argmax, blit, and audio/vision smoke" {
         .is_gray = 1,
         .pad = 0,
     }, &sig, 1_000_000);
-    try dev.launchAndWait(q, k_rh, .{ 8, 1, 1 }, .{ 128, 1, 1 }, 0, Hix2Lfm3ResizeArgs{
+    try dev.launchAndWait(q, k_rh, .{ 8, 1, 1 }, .{ 128, 1, 1 }, 0, abi.Hix2Lfm3ResizeArgs{
         .src_va = rgb_b.va,
         .dst_va = mid_b.va,
         .in_w = 32,
@@ -4008,7 +3428,7 @@ test "CpuHal sampling, argmax, blit, and audio/vision smoke" {
         .t_mode = 0,
         .pad = 0,
     }, &sig, 1_000_000);
-    try dev.launchAndWait(q, k_rv, .{ 8, 1, 1 }, .{ 128, 1, 1 }, 0, Hix2Lfm3ResizeArgs{
+    try dev.launchAndWait(q, k_rv, .{ 8, 1, 1 }, .{ 128, 1, 1 }, 0, abi.Hix2Lfm3ResizeArgs{
         .src_va = mid_b.va,
         .dst_va = px_b.va,
         .in_w = 32,

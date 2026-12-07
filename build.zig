@@ -539,6 +539,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const codebooks_mod = b.createModule(.{
+        .root_source_file = b.path("src/cpu/codebooks.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -547,6 +553,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "abi", .module = abi_mod },
             .{ .name = "build_options", .module = build_options_mod },
+            .{ .name = "codebooks", .module = codebooks_mod },
             .{ .name = "util", .module = util_mod },
         },
     });
@@ -576,6 +583,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "abi", .module = abi_mod },
                 .{ .name = "build_options", .module = build_options_mod },
+                .{ .name = "codebooks", .module = codebooks_mod },
                 .{ .name = "util", .module = util_mod },
             },
         }),
@@ -599,12 +607,25 @@ pub fn build(b: *std.Build) void {
             .cpu_model = .{ .explicit = &std.Target.x86.cpu.skylake_avx512 },
             .cpu_features_add = std.Target.x86.featureSet(&.{.avx512vnni}),
         });
+        const codebooks_avx2_mod = b.createModule(.{
+            .root_source_file = b.path("src/cpu/codebooks.zig"),
+            .target = cpu_avx2_target,
+            .optimize = .ReleaseFast,
+        });
+        const codebooks_avx512_mod = b.createModule(.{
+            .root_source_file = b.path("src/cpu/codebooks.zig"),
+            .target = cpu_avx512_target,
+            .optimize = .ReleaseFast,
+        });
         const cpu_avx2_obj = b.addObject(.{
             .name = "cpu_avx2",
             .root_module = b.createModule(.{
                 .root_source_file = b.path("src/cpu/entry_avx2.zig"),
                 .target = cpu_avx2_target,
                 .optimize = .ReleaseFast,
+                .imports = &.{
+                    .{ .name = "codebooks", .module = codebooks_avx2_mod },
+                },
             }),
         });
         cpu_avx2_obj.use_llvm = true;
@@ -614,6 +635,9 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("src/cpu/entry_avx512.zig"),
                 .target = cpu_avx512_target,
                 .optimize = .ReleaseFast,
+                .imports = &.{
+                    .{ .name = "codebooks", .module = codebooks_avx512_mod },
+                },
             }),
         });
         cpu_avx512_obj.use_llvm = true;
@@ -664,6 +688,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "abi", .module = abi_mod },
                 .{ .name = "build_options", .module = build_options_mod },
+                .{ .name = "codebooks", .module = codebooks_mod },
                 .{ .name = "util", .module = util_mod },
             },
         }),
@@ -677,6 +702,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "abi", .module = abi_mod },
                 .{ .name = "build_options", .module = build_options_mod },
+                .{ .name = "codebooks", .module = codebooks_mod },
                 .{ .name = "util", .module = util_mod },
             },
         }),
