@@ -1,6 +1,6 @@
 # `hix2` User and Operator Manual
 
-`hix2` is a zero-ROCm bare-metal inference engine for AMD RDNA2 (`gfx1030`–`gfx1036`) and RDNA3 (`gfx1100`–`gfx1103`) GPUs, with x86_64 CPU SIMD support for diagnostics.
+`hix2` is a zero-ROCm bare-metal inference engine for AMD RDNA2 (`gfx1030`–`gfx1036`) and RDNA3 (`gfx1100`–`gfx1103`, experimental) GPUs, with x86_64 CPU SIMD support for diagnostics.
 It serves **Inkling-2-Mini**, **Qwen4**, and **LFM3-Omni** over an OpenAI- and Anthropic-compatible HTTP/SSE API with no ROCm runtime libraries required.
 
 ```mermaid
@@ -43,7 +43,7 @@ docker run --rm -p 8000:8000 \
 
 ### CPU-Only Diagnostics (`--backend cpu`)
 
-`hix2 serve` requires a GPU (`--backend kfd`, or `--backend hip` on glibc builds).
+`hix2 serve` requires a GPU (`--backend kfd`).
 Use `--backend cpu` (x86_64 AVX2 / AVX-512 / scalar) to run CPU diagnostic and benchmark suites without a GPU:
 
 ```bash
