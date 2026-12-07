@@ -85,11 +85,11 @@ Repack a local checkpoint directory manually into a `128 B`-aligned, SHA-256-ver
 flowchart TD
   VRAM["GPU VRAM (Weights + KV Cache)"] -->|"--ram-budget-mb > 0"| RAM["Host RAM Offload (KV + Experts)"]
   RAM -->|"--spill-dir (KV spill requires --ram-budget-mb > 0)"| Disk["Private Disk Spill (Inkling-2-Mini / Qwen4)"]
-  VRAM -.->|"Auto MoE offload with --ram-budget-mb 0"| Disk
+  VRAM -.->|"Auto MoE offload with --ram-budget-mb 0 (full experts in host RAM)"| RAM
 ```
 
 KV disk spill requires **both** `--ram-budget-mb` (`> 0`) and `--spill-dir`: passing `--spill-dir` with `--ram-budget-mb 0` disables KV disk spill.
-However, when VRAM is exceeded on Inkling-2-Mini or Qwen4, automatic MoE expert offload can still create a MoE spill file under `--spill-dir` even when `--ram-budget-mb` is `0`.
+When VRAM is exceeded on Inkling-2-Mini or Qwen4, automatic MoE offload with `--ram-budget-mb 0` holds the full expert set in host RAM; if `--spill-dir` is also set, it writes a disk copy without reducing that host RAM requirement.
 
 ```bash
 ./zig-out/bin/hix2 serve BlivionIaG/Qwen3.5-35B-A3B \
@@ -191,7 +191,7 @@ flowchart LR
 ```
 
 - **Images:** Supports baseline 8-bit JPEG (hardware-decoded via VCN 3.0/4.0 when `/dev/dri/renderD*` is available under `--backend kfd`, with host fallback), 8-bit PNG (alpha composited over an 8x8 checkerboard), uncompressed 24/32-bit BMP, and binary PPM (`P6`).
-- **Video (`POST /v1/chat/completions`):** Supports MJPEG data URIs (`data:video/x-motion-jpeg`, `data:video/mjpeg`), `frames` arrays of image data URIs, and MP4/MOV (`data:video/mp4`, `data:video/quicktime`, `data:video/x-m4v` on LFM3-Omni with MJPEG or progressive H.264 video—interlaced H.264 is rejected with HTTP `422`—plus AAC-LC audio; HE-AAC decodes the AAC-LC core only).
+- **Video (`POST /v1/chat/completions`):** Supports MJPEG data URIs (`data:video/x-motion-jpeg`, `data:video/mjpeg`), `frames` arrays of image data URIs, and non-fragmented MP4/MOV (`data:video/mp4`, `data:video/quicktime`, `data:video/x-m4v` on LFM3-Omni with MJPEG or progressive H.264 video—fragmented MP4s and interlaced H.264 are rejected with HTTP `422`—plus AAC-LC audio; HE-AAC decodes the AAC-LC core only).
 - **Audio (`POST /v1/chat/completions` on LFM3-Omni):** Supports WAV input (`input_audio`, `audio_url`, resampled to 16 kHz mono) and spoken 24 kHz mono WAV output via `modalities` (`["text", "audio"]` or `["audio"]`).
 
 ### HTTP Limits and Error Codes
@@ -217,7 +217,7 @@ flowchart LR
 ## 6. Diagnostics (`test` and `bench`)
 
 Run diagnostic or benchmark suites via `hix2 test <suite...> [options]` or `hix2 bench <suite...> [options]`.
-`test` accepts all `serve` options plus `--iters <n>` (default `200`), `--prefill-len <n>` (default `16384`), `--prefill-chunk <32..2048>`, `--ref <path>`, `--golden-dir <dir>`, `--vision-golden-dir <dir>`, `--video-golden-dir <dir>`, `--audio-golden-dir <dir>`, and `--speech-golden-dir <dir>`. Run `test loader` and `test vektor1` separately (combining them exits after `loader`).
+`test` accepts all `serve` options plus `--iters <n>` (default `200`), `--prefill-len <n>` (default `16384`), `--prefill-chunk <32..2048>`, `--ref <path>`, `--golden-dir <dir>`, `--vision-golden-dir <dir>`, `--video-golden-dir <dir>`, `--audio-golden-dir <dir>`, and `--speech-golden-dir <dir>`. Run `test vektor1` separately from `test loader` and `test hf` (combining them skips `test vektor1`).
 `bench` accepts the model and hardware options (`--model`, `--revision`, `--cache-dir`, `--hf-token`, `--offline`, `--tokenizer`, `--gpus`, `--arch`, `--backend`, `--cpu-isa`, `--cpu-threads`, `--hsaco-dir`), plus `--iters <n>`, `--prefill-len <n>`, and `--profile` for `bench lfm3` (`attn`, `decode-l3`, `sched`, and `16k1k` run fixed workloads).
 
 | Subcommand / Suite | Scope | Key Companion Options |
