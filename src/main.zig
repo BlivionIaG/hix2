@@ -22,6 +22,7 @@ const vpage_test = @import("mem/vpage_test.zig");
 const kv_offload = @import("mem/kv_offload.zig");
 const kv_offload_test = @import("mem/kv_offload_test.zig");
 const expert_pager = @import("mem/expert_pager.zig");
+const inkling2_expert_pager = @import("mem/inkling2_expert_pager.zig");
 const moe_offload_test = @import("mem/moe_offload_test.zig");
 const kv_conv_pager = @import("model/inkling2/kv_conv_pager.zig");
 const radix_tree = @import("mem/radix_tree.zig");
@@ -1170,6 +1171,10 @@ pub fn main(init: std.process.Init) !void {
                         .kv_blocks_opt = kv_blocks_opt,
                         .kv_offload_ram_mb = kv_offload_ram_mb,
                         .kv_offload_disk_path = kv_offload_disk_path,
+                        .moe_offload_vram_mb = moe_offload_vram_mb,
+                        .moe_offload_ram_mb = moe_offload_ram_mb,
+                        .moe_offload_disk_path = moe_offload_disk_path,
+                        .moe_lookahead = moe_lookahead,
                         .backend_kind = backend_kind,
                         .p3_k = p3_k,
                         .bk_s = bk_s,
@@ -1313,6 +1318,7 @@ test {
     _ = kv_offload_test;
     _ = @import("mem/qsa_working_set.zig");
     _ = expert_pager;
+    _ = inkling2_expert_pager;
     _ = moe_offload_test;
     _ = kv_conv_pager;
     _ = radix_tree;

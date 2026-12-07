@@ -3,6 +3,9 @@ const linux = std.os.linux;
 const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const expert_pager = @import("expert_pager.zig");
+const inkling2_prefill = @import("../model/inkling2/prefill.zig");
+const inkling2_batched = @import("../model/inkling2/batched_decode.zig");
+const inkling2_engine = @import("../model/inkling2/engine.zig");
 const pack_qwen4 = @import("../model/qwen4/pack.zig");
 const pack_qwen4_test = @import("../model/qwen4/pack_test.zig");
 const runner = @import("../model/qwen4/runner.zig");
@@ -149,7 +152,7 @@ pub fn runTestMoeOffload(
 ) !void {
     const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_moe_offload_test");
     defer {
-        inline for (.{ "config.json", "model.safetensors", "model.hix2pack", "experts.bin" }) |fname| {
+        inline for (.{ "config.json", "model.safetensors", "model.hix2pack", "experts.bin", "inkling2_experts.bin" }) |fname| {
             if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_dir, fname }, 0)) |p| {
                 defer allocator.free(p);
                 _ = linux.unlink(p.ptr);
@@ -236,5 +239,129 @@ pub fn runTestMoeOffload(
     try out.print(
         "[PASS] moe_offload_3tier (prefill_rel_l2={e:.2}, dec_max_abs={d:.1}, hits={d}, misses_h2d={d}, lookahead_pref={d}, lookahead_hits={d}, evict_clean={d}, bytes_disk_read={d})\n",
         .{ m3.rel_l2, m3.dec_max_abs, s3.hits_vram, s3.misses_h2d, three_tier.lookahead_prefetches, s3.lookahead_hits, s3.evictions_clean, s3.bytes_disk_read },
+    );
+
+    try runTestInkling2MoeOffload(allocator, io, device, q, hsaco_dir, mem_kind, tmp_dir, out);
+}
+
+fn collectInkling2Tokens(
+    allocator: std.mem.Allocator,
+    eng: *inkling2_engine.ContinuousBatchEngine,
+    prompt: []const u32,
+    max_tokens: u32,
+) ![]u32 {
+    var toks = std.ArrayList(u32).empty;
+    errdefer toks.deinit(allocator);
+    const rid = try eng.enqueue(prompt, &.{}, .{ .max_tokens = max_tokens, .temperature = 0.0 }, null);
+    while (try eng.step()) {
+        const ds = try eng.takeDeltas(allocator);
+        defer allocator.free(ds);
+        for (ds) |d| {
+            if (d.req_id == rid) try toks.append(allocator, d.token_id);
+        }
+    }
+    return toks.toOwnedSlice(allocator);
+}
+
+fn runTestInkling2MoeOffload(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    hsaco_dir: []const u8,
+    mem_kind: hal.MemKind,
+    tmp_dir: []const u8,
+    out: anytype,
+) !void {
+    const p3_k = try inkling2_prefill.loadPhase3KernelsForDev(allocator, io, device, hsaco_dir, 0, false);
+    const bk = try inkling2_batched.loadBatchedDecodeKernelsForDev(allocator, io, device, hsaco_dir, 0, p3_k);
+    const ink_disk_path = try std.fmt.allocPrint(allocator, "{s}/inkling2_experts.bin", .{tmp_dir});
+    defer allocator.free(ink_disk_path);
+
+    const prompt = [_]u32{ 5, 19, 42, 7, 99, 13, 21, 8, 64, 31, 17, 11 };
+    const gen_len: u32 = 6;
+
+    // 1. Baseline non-megakernel Inkling2 engine
+    var base_cold_toks: []u32 = &.{};
+    const base_toks: []u32 = blk: {
+        var base_eng = try inkling2_engine.ContinuousBatchEngine.initWithConfig(allocator, device, q, mem_kind, .{
+            .enable_megakernel = false,
+            .prefill_chunk = 64,
+            .blocks_per_visit = 32,
+            .max_seq_len = 256,
+            .max_active_seqs = 2,
+            .max_snapshots = 0,
+        }, p3_k, bk, null);
+        defer base_eng.deinit();
+        base_cold_toks = try collectInkling2Tokens(allocator, &base_eng, prompt[0..1], 2);
+        break :blk try collectInkling2Tokens(allocator, &base_eng, &prompt, gen_len);
+    };
+    defer allocator.free(base_cold_toks);
+    defer allocator.free(base_toks);
+
+    // 2. 3-tier MoE offload (256 MiB VRAM -> ~8 slots/layer, 700 MiB RAM -> partial layer cache, Disk backing) + lookahead
+    var off_eng = try inkling2_engine.ContinuousBatchEngine.initWithConfig(allocator, device, q, mem_kind, .{
+        .enable_megakernel = true,
+        .prefill_chunk = 64,
+        .blocks_per_visit = 32,
+        .max_seq_len = 256,
+        .max_active_seqs = 2,
+        .max_snapshots = 0,
+        .moe_offload_vram_mb = 256,
+        .moe_offload_ram_mb = 700,
+        .moe_offload_disk_path = ink_disk_path,
+        .moe_lookahead = true,
+    }, p3_k, bk, null);
+    defer off_eng.deinit();
+
+    if (off_eng.enable_megakernel or off_eng.m.expert_pager == null) {
+        try out.print("[FAIL] inkling2_moe_offload_setup: megakernel={} pager={}\n", .{
+            off_eng.enable_megakernel,
+            off_eng.m.expert_pager != null,
+        });
+        return error.VerificationFailed;
+    }
+
+    const kv_free_start = off_eng.m.pager.freeBlocksRemaining(5);
+    // Exercise cold M=1 lookahead H2D prefetching on empty VRAM pools first, then the 12-token prompt.
+    const off_cold_toks = try collectInkling2Tokens(allocator, &off_eng, prompt[0..1], 2);
+    defer allocator.free(off_cold_toks);
+    const off_toks = try collectInkling2Tokens(allocator, &off_eng, &prompt, gen_len);
+    defer allocator.free(off_toks);
+
+    off_eng.clearRadixCache();
+    const kv_free_end = off_eng.m.pager.freeBlocksRemaining(5);
+    if (kv_free_end != kv_free_start) {
+        try out.print("[FAIL] inkling2_moe_offload_kv_leak: start={d} end={d}\n", .{ kv_free_start, kv_free_end });
+        return error.VerificationFailed;
+    }
+
+    if (!std.mem.eql(u32, off_cold_toks, base_cold_toks) or !std.mem.eql(u32, off_toks, base_toks)) {
+        try out.print("[FAIL] inkling2_moe_offload_parity: cold={any}/{any} got={any} expected={any}\n", .{
+            off_cold_toks, base_cold_toks, off_toks, base_toks,
+        });
+        return error.VerificationFailed;
+    }
+
+    const ep = &off_eng.m.expert_pager.?;
+    // Force SLRU eviction + disk reload across remaining layer-0 experts, then re-verify clean unpinning.
+    const half_other = [_]u32{ 8, 9, 10, 11, 12, 13, 14, 15 };
+    const half_first = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    try ep.prepareLayerExperts(0, &half_other, q);
+    try ep.prepareLayerExperts(0, &half_first, q);
+    ep.unpinAllLayers();
+
+    const st = ep.snapshotStats();
+    if (st.evictions_dirty_d2h != 0 or st.misses_h2d == 0 or st.bytes_disk_read == 0 or st.evictions_clean == 0 or ep.lookahead_prefetches == 0) {
+        try out.print(
+            "[FAIL] inkling2_moe_offload_stats: dirty_d2h={d} misses_h2d={d} disk_read={d} evict_clean={d} lookahead_pref={d}\n",
+            .{ st.evictions_dirty_d2h, st.misses_h2d, st.bytes_disk_read, st.evictions_clean, ep.lookahead_prefetches },
+        );
+        return error.VerificationFailed;
+    }
+
+    try out.print(
+        "[PASS] inkling2_moe_offload_3tier (tokens={d}/{d} parity=exact, hits={d}, misses_h2d={d}, lookahead_pref={d}, lookahead_hits={d}, evict_clean={d}, bytes_disk_read={d}, kv_leaks=0)\n",
+        .{ off_toks.len, base_toks.len, st.hits_vram, st.misses_h2d, ep.lookahead_prefetches, st.lookahead_hits, st.evictions_clean, st.bytes_disk_read },
     );
 }

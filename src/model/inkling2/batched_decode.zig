@@ -299,6 +299,8 @@ pub const BatchedDecodeWorkspace = struct {
     ln2_s: ArenaMod.VramSlice,
     router_ids_s: ArenaMod.VramSlice,
     router_wts_s: ArenaMod.VramSlice,
+    pred_rids_s: ArenaMod.VramSlice,
+    pred_rwts_s: ArenaMod.VramSlice,
     active_experts_s: ArenaMod.VramSlice,
     expert_offsets_s: ArenaMod.VramSlice,
     expert_pairs_s: ArenaMod.VramSlice,
@@ -404,6 +406,8 @@ pub const BatchedDecodeWorkspace = struct {
             .ln2_s = try arena.alloc(B * H * @sizeOf(u16), 64),
             .router_ids_s = try arena.alloc(max_pairs * @sizeOf(u32), 64),
             .router_wts_s = try arena.alloc(max_pairs * @sizeOf(f32), 64),
+            .pred_rids_s = try arena.alloc(top_k * @sizeOf(u32), 64),
+            .pred_rwts_s = try arena.alloc(top_k * @sizeOf(f32), 64),
             .active_experts_s = try arena.alloc((emod + 1) * @sizeOf(u32), 64),
             .expert_offsets_s = try arena.alloc((emod + 2) * @sizeOf(u32), 64),
             .expert_pairs_s = try arena.alloc(max_pairs * @sizeOf(u32), 64),
@@ -509,7 +513,7 @@ fn submitBatchedDenseMultiEx(
 }
 
 pub fn runBatchedDecodeStep(
-    m: *const decode.MegaModel,
+    m: *decode.MegaModel,
     ws: *BatchedDecodeWorkspace,
     q: hal.QueueHandle,
     sig: *hal.Signal,
@@ -526,7 +530,7 @@ pub fn runBatchedDecodeStep(
 }
 
 pub fn runBatchedDecodeStepWithPrefix(
-    m: *const decode.MegaModel,
+    m: *decode.MegaModel,
     ws: *BatchedDecodeWorkspace,
     q: hal.QueueHandle,
     sig: *hal.Signal,
@@ -883,10 +887,113 @@ fn submitVisitPreD1(
     try submitBatchedDenseMulti(m.device, q, k, B, q_ch, 1, &o_seg, null);
 }
 
-fn submitVisitD2ToMoE(
+fn submitBatchedMoeBody(
     m: *const decode.MegaModel,
     ws: *const BatchedDecodeWorkspace,
     q: hal.QueueHandle,
+    k: BatchedDecodeKernels,
+    lay: *const abi.Hix2LayerDesc,
+    sub_b: u32,
+    router_ids_va: u64,
+    ln2_va: u64,
+    expert_outs_va: u64,
+) !void {
+    const H: u32 = cfg.hidden_size;
+    const inter: u32 = m.inter_local;
+    const top_k: u32 = cfg.num_experts_per_tok;
+    const emod = lay.expert_mod;
+    const pairs: u32 = sub_b * top_k;
+
+    const grp_a = abi.Hix2BatchedMoeGroupArgs{
+        .router_ids_va = router_ids_va,
+        .active_experts_va = ws.active_experts_s.va,
+        .expert_offsets_va = ws.expert_offsets_s.va,
+        .expert_pairs_va = ws.expert_pairs_s.va,
+        .num_active_va = ws.num_active_s.va,
+        .m_batch = sub_b,
+        .top_k = top_k,
+        .expert_mod = emod,
+        .pad = 0,
+    };
+    try m.device.submitKernelEx(q, k.moe_group, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&grp_a), null, q_pipe);
+
+    const fw1 = abi.Hix2BatchedMoeFwhtArgs{
+        .x_va = ln2_va,
+        .experts_desc_va = lay.experts_w13_va,
+        .router_ids_va = router_ids_va,
+        .y_rot_va = ws.x_rot_s.va,
+        .pairs = pairs,
+        .x_src_div = top_k,
+        .expert_mod = emod,
+        .k_len = H,
+        .k_pad = H,
+        .use_swiglu = 0,
+        .gate_cap = cfg.mlp_gate_softcap,
+        .up_cap = cfg.mlp_up_softcap,
+        .col_off = 0,
+        .act_off = 0,
+    };
+    try m.device.submitKernelEx(q, k.moe_fwht_scale, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw1), null, q_par);
+
+    const hm1 = abi.Hix2BatchedHi2MoeArgs{
+        .x_rot_va = ws.x_rot_s.va,
+        .experts_desc_va = lay.experts_w13_va,
+        .active_experts_va = ws.active_experts_s.va,
+        .expert_offsets_va = ws.expert_offsets_s.va,
+        .expert_pairs_va = ws.expert_pairs_s.va,
+        .num_active_va = ws.num_active_s.va,
+        .out_f16_va = ws.gu_s.va,
+        .out_stride = 2 * inter,
+        .max_row_tiles = ws.max_tiles_w13,
+        .pad0 = 0,
+        .pad1 = 0,
+    };
+    try m.device.submitKernelEx(q, k.hi2_moe, .{ ws.max_tiles_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1), null, q_pipe);
+    if (lay.experts_w3_va != 0) {
+        var hm1_w3 = hm1;
+        hm1_w3.experts_desc_va = lay.experts_w3_va;
+        try m.device.submitKernelEx(q, k.hi2_moe, .{ ws.max_tiles_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1_w3), null, q_par);
+    }
+
+    const fw2 = abi.Hix2BatchedMoeFwhtArgs{
+        .x_va = ws.gu_s.va,
+        .experts_desc_va = lay.experts_w2_va,
+        .router_ids_va = router_ids_va,
+        .y_rot_va = ws.x_rot_s.va,
+        .pairs = pairs,
+        .x_src_div = 1,
+        .expert_mod = emod,
+        .k_len = inter,
+        .k_pad = m.tp_k_pad,
+        .use_swiglu = 1,
+        .gate_cap = cfg.mlp_gate_softcap,
+        .up_cap = cfg.mlp_up_softcap,
+        .col_off = m.tp_col_off,
+        .act_off = m.tp_act_off,
+    };
+    try m.device.submitKernelEx(q, k.moe_fwht_scale, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null, q_pipe);
+
+    const hm2 = abi.Hix2BatchedHi2MoeArgs{
+        .x_rot_va = ws.x_rot_s.va,
+        .experts_desc_va = lay.experts_w2_va,
+        .active_experts_va = ws.active_experts_s.va,
+        .expert_offsets_va = ws.expert_offsets_s.va,
+        .expert_pairs_va = ws.expert_pairs_s.va,
+        .num_active_va = ws.num_active_s.va,
+        .out_f16_va = expert_outs_va,
+        .out_stride = H,
+        .max_row_tiles = ws.max_tiles_w2,
+        .pad0 = 0,
+        .pad1 = 0,
+    };
+    try m.device.submitKernelEx(q, k.hi2_moe, .{ ws.max_tiles_w2, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm2), null, q_pipe);
+}
+
+fn submitVisitD2ToMoE(
+    m: *decode.MegaModel,
+    ws: *const BatchedDecodeWorkspace,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
     k: BatchedDecodeKernels,
     dense_mode: u32,
     o_out_f32: bool,
@@ -991,7 +1098,7 @@ fn submitVisitD2ToMoE(
         try m.device.submitKernelEx(q, k.msg_gate_mix_norm, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix_m), null, q_pipe);
     }
 
-    // Stage D4 + E: Router + Zero-Sync Grouped HI2 MoE
+    // Stage D4 + E: Router + Zero-Sync Grouped HI2 MoE (with optional 3-tier expert pager + lookahead)
     const emod = lay.expert_mod;
     const rtr = abi.Hix2RouterPrefillArgs{
         .x_va = ws.ln2_s.va,
@@ -1008,94 +1115,94 @@ fn submitVisitD2ToMoE(
     };
     try m.device.submitKernelEx(q, k.moe_router_topk8_prefill, .{ B, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rtr), null, q_pipe);
 
-    const pairs: u32 = B * top_k;
-    const grp_a = abi.Hix2BatchedMoeGroupArgs{
-        .router_ids_va = ws.router_ids_s.va,
-        .active_experts_va = ws.active_experts_s.va,
-        .expert_offsets_va = ws.expert_offsets_s.va,
-        .expert_pairs_va = ws.expert_pairs_s.va,
-        .num_active_va = ws.num_active_s.va,
-        .m_batch = B,
-        .top_k = top_k,
-        .expert_mod = emod,
-        .pad = 0,
-    };
-    try m.device.submitKernelEx(q, k.moe_group, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&grp_a), null, q_pipe);
+    if (m.expert_pager) |*ep| {
+        const b_usize: usize = @intCast(B);
+        const tk_usize: usize = @intCast(top_k);
+        const rids_len = b_usize * tk_usize;
+        if (rids_len > m.host_rids.len) return error.InvalidBatchSize;
 
-    const fw1 = abi.Hix2BatchedMoeFwhtArgs{
-        .x_va = ws.ln2_s.va,
-        .experts_desc_va = lay.experts_w13_va,
-        .router_ids_va = ws.router_ids_s.va,
-        .y_rot_va = ws.x_rot_s.va,
-        .pairs = pairs,
-        .x_src_div = top_k,
-        .expert_mod = emod,
-        .k_len = H,
-        .k_pad = H,
-        .use_swiglu = 0,
-        .gate_cap = cfg.mlp_gate_softcap,
-        .up_cap = cfg.mlp_up_softcap,
-        .col_off = 0,
-        .act_off = 0,
-    };
-    try m.device.submitKernelEx(q, k.moe_fwht_scale, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw1), null, q_par);
+        const do_lookahead = m.moe_lookahead and B == 1 and (v + 1) < PagerMod.NUM_VISITS and
+            PagerMod.VISIT_TABLE[v + 1].layer_idx != ve.layer_idx;
+        if (do_lookahead) {
+            const next_lay = &m.layer_descs[PagerMod.VISIT_TABLE[v + 1].layer_idx];
+            const pred_rtr = abi.Hix2RouterPrefillArgs{
+                .x_va = ws.ln2_s.va,
+                .w_router_va = next_lay.w_router_va,
+                .bias_va = next_lay.router_bias_va,
+                .out_ids_va = ws.pred_rids_s.va,
+                .out_weights_va = ws.pred_rwts_s.va,
+                .m_tokens = 1,
+                .hidden_size = H,
+                .num_experts = cfg.n_routed_experts,
+                .top_k = top_k,
+                .route_scale = cfg.route_scale,
+                .pad = 0,
+            };
+            try m.device.submitKernelEx(q, k.moe_router_topk8_prefill, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&pred_rtr), null, q_par);
+        }
 
-    const hm1 = abi.Hix2BatchedHi2MoeArgs{
-        .x_rot_va = ws.x_rot_s.va,
-        .experts_desc_va = lay.experts_w13_va,
-        .active_experts_va = ws.active_experts_s.va,
-        .expert_offsets_va = ws.expert_offsets_s.va,
-        .expert_pairs_va = ws.expert_pairs_s.va,
-        .num_active_va = ws.num_active_s.va,
-        .out_f16_va = ws.gu_s.va,
-        .out_stride = 2 * inter,
-        .max_row_tiles = ws.max_tiles_w13,
-        .pad0 = 0,
-        .pad1 = 0,
-    };
-    try m.device.submitKernelEx(q, k.hi2_moe, .{ ws.max_tiles_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1), null, q_pipe);
-    if (lay.experts_w3_va != 0) {
-        var hm1_w3 = hm1;
-        hm1_w3.experts_desc_va = lay.experts_w3_va;
-        try m.device.submitKernelEx(q, k.hi2_moe, .{ ws.max_tiles_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1_w3), null, q_par);
+        try m.device.submitBarrier(q, &.{}, sig);
+        try m.device.waitSignal(q, sig, 10_000_000_000);
+
+        const rids_host = m.host_rids[0..rids_len];
+        try m.device.copyD2H(std.mem.sliceAsBytes(rids_host), ws.arena.buf, ws.router_ids_s.offset);
+        if (do_lookahead) {
+            try m.device.copyD2H(std.mem.sliceAsBytes(m.host_pred_rids[0..tk_usize]), ws.arena.buf, ws.pred_rids_s.offset);
+        }
+
+        const cap_slots = ep.layerVramSlots(ve.layer_idx);
+        const uniq_n = decode.dedupU32ModInto(rids_host, emod, m.host_uniq_eids);
+        if (uniq_n <= cap_slots) {
+            try ep.prepareLayerExperts(ve.layer_idx, m.host_uniq_eids[0..uniq_n], q);
+            if (do_lookahead) {
+                const next_lay_idx = PagerMod.VISIT_TABLE[v + 1].layer_idx;
+                const pred_emod = m.layer_descs[next_lay_idx].expert_mod;
+                const pred_uniq_n = decode.dedupU32ModInto(m.host_pred_rids[0..tk_usize], pred_emod, m.host_pred_uniq);
+                ep.prefetchLayerExperts(next_lay_idx, m.host_pred_uniq[0..pred_uniq_n]) catch {};
+            }
+            try submitBatchedMoeBody(m, ws, q, k, lay, B, ws.router_ids_s.va, ws.ln2_s.va, ws.expert_outs_s.va);
+        } else {
+            var sub_start: usize = 0;
+            while (sub_start < b_usize) {
+                if (sub_start > 0) {
+                    try m.device.submitBarrier(q, &.{}, sig);
+                    try m.device.waitSignal(q, sig, 10_000_000_000);
+                }
+                var sub_end: usize = sub_start + 1;
+                var sub_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. sub_end * tk_usize], emod, m.host_uniq_eids);
+                if (sub_uniq_n > cap_slots) return error.TooManyActiveExperts;
+                while (sub_end < b_usize) {
+                    const next_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. (sub_end + 1) * tk_usize], emod, m.host_uniq_eids);
+                    if (next_uniq_n > cap_slots) break;
+                    sub_uniq_n = next_uniq_n;
+                    sub_end += 1;
+                }
+                sub_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. sub_end * tk_usize], emod, m.host_uniq_eids);
+                try ep.prepareLayerExperts(ve.layer_idx, m.host_uniq_eids[0..sub_uniq_n], q);
+                const sub_b: u32 = @intCast(sub_end - sub_start);
+                try submitBatchedMoeBody(
+                    m,
+                    ws,
+                    q,
+                    k,
+                    lay,
+                    sub_b,
+                    ws.router_ids_s.va + @as(u64, sub_start * tk_usize) * @sizeOf(u32),
+                    ws.ln2_s.va + @as(u64, sub_start * H) * @sizeOf(u16),
+                    ws.expert_outs_s.va + @as(u64, sub_start * tk_usize * H) * @sizeOf(u16),
+                );
+                sub_start = sub_end;
+            }
+        }
+        return;
     }
 
-    const fw2 = abi.Hix2BatchedMoeFwhtArgs{
-        .x_va = ws.gu_s.va,
-        .experts_desc_va = lay.experts_w2_va,
-        .router_ids_va = ws.router_ids_s.va,
-        .y_rot_va = ws.x_rot_s.va,
-        .pairs = pairs,
-        .x_src_div = 1,
-        .expert_mod = emod,
-        .k_len = inter,
-        .k_pad = m.tp_k_pad,
-        .use_swiglu = 1,
-        .gate_cap = cfg.mlp_gate_softcap,
-        .up_cap = cfg.mlp_up_softcap,
-        .col_off = m.tp_col_off,
-        .act_off = m.tp_act_off,
-    };
-    try m.device.submitKernelEx(q, k.moe_fwht_scale, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null, q_pipe);
-
-    const hm2 = abi.Hix2BatchedHi2MoeArgs{
-        .x_rot_va = ws.x_rot_s.va,
-        .experts_desc_va = lay.experts_w2_va,
-        .active_experts_va = ws.active_experts_s.va,
-        .expert_offsets_va = ws.expert_offsets_s.va,
-        .expert_pairs_va = ws.expert_pairs_s.va,
-        .num_active_va = ws.num_active_s.va,
-        .out_f16_va = ws.expert_outs_s.va,
-        .out_stride = H,
-        .max_row_tiles = ws.max_tiles_w2,
-        .pad0 = 0,
-        .pad1 = 0,
-    };
-    try m.device.submitKernelEx(q, k.hi2_moe, .{ ws.max_tiles_w2, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm2), null, q_pipe);
+    try submitBatchedMoeBody(m, ws, q, k, lay, B, ws.router_ids_s.va, ws.ln2_s.va, ws.expert_outs_s.va);
+    _ = inter;
 }
 
 pub fn runBatchedDecodeStepWithSampling(
-    m: *const decode.MegaModel,
+    m: *decode.MegaModel,
     ws: *BatchedDecodeWorkspace,
     q: hal.QueueHandle,
     sig: *hal.Signal,
@@ -1116,6 +1223,7 @@ pub fn runBatchedDecodeStepWithSampling(
     if (sampling_per_slot) |sps| {
         if (sps.len != B_usize) return error.InvalidArgs;
     }
+    errdefer if (m.expert_pager) |*ep| ep.unpinAllLayers();
 
     const B: u32 = @intCast(B_usize);
     const H: u32 = cfg.hidden_size;
@@ -1135,7 +1243,7 @@ pub fn runBatchedDecodeStepWithSampling(
     var graph_entry: ?*BatchedGraphEntry = null;
     var graph_hit = false;
     var capturing = false;
-    if (ws.enable_graphs and B_usize <= 32) {
+    if (ws.enable_graphs and m.expert_pager == null and B_usize <= 32) {
         const splits = computeBatchMaxSplits(seq_pos, shared_prefix_tokens);
         const key = BatchedGraphKey{
             .batch_size = B,
@@ -1184,7 +1292,7 @@ pub fn runBatchedDecodeStepWithSampling(
             const lay = &m.layer_descs[ve.layer_idx];
 
             try submitVisitPreD1(m, ws, q, k, kv_mode, dense_mode, false, B, seq_pos, shared_prefix_tokens, v, &n_blocks, &n_pre, &n_prev);
-            try submitVisitD2ToMoE(m, ws, q, k, dense_mode, false, B, v, &n_blocks);
+            try submitVisitD2ToMoE(m, ws, q, sig, k, dense_mode, false, B, v, &n_blocks);
 
             const macc = abi.Hix2BatchedMoeAccumSconvResArgs{
                 .expert_outs_va = ws.expert_outs_s.va,
@@ -1313,6 +1421,7 @@ pub fn runBatchedDecodeStepWithSampling(
         try m.device.replayGraph(q, &ent.graph, sig);
     }
     try m.device.waitSignal(q, sig, 10_000_000_000);
+    if (m.expert_pager) |*ep| ep.unpinAllLayers();
 
     try m.device.copyD2H(std.mem.sliceAsBytes(out_tokens), ws.arena.buf, ws.out_tok_s.offset);
     if (out_logits) |olg| {
@@ -1367,6 +1476,9 @@ pub fn runBatchedDecodeStepTp(
             null,
         );
     }
+    errdefer for (models) |mm| {
+        if (mm.expert_pager) |*ep| ep.unpinAllLayers();
+    };
 
     const B: u32 = @intCast(B_usize);
     const H: u32 = cfg.hidden_size;
@@ -1409,9 +1521,9 @@ pub fn runBatchedDecodeStepTp(
     }
     const need_full_logits = any_stochastic or (out_logits != null);
 
-    var use_graphs = workspaces[0].enable_graphs and (B_usize <= 32);
+    var use_graphs = workspaces[0].enable_graphs and models[0].expert_pager == null and (B_usize <= 32);
     for (1..w) |r| {
-        if (!workspaces[r].enable_graphs) use_graphs = false;
+        if (!workspaces[r].enable_graphs or models[r].expert_pager != null) use_graphs = false;
     }
 
     var tp_entries: [8]*BatchedGraphEntry = undefined;
@@ -1499,7 +1611,7 @@ pub fn runBatchedDecodeStepTp(
                 const m = models[r];
                 const ws = workspaces[r];
                 const k = kernels[r];
-                try submitVisitD2ToMoE(m, ws, queues[r], k, dense_mode, (w > 1), B, v, &n_blocks[r]);
+                try submitVisitD2ToMoE(m, ws, queues[r], &sigs[r], k, dense_mode, (w > 1), B, v, &n_blocks[r]);
                 const mws_k = k.moe_weighted_sum_f32 orelse return error.KernelNotLoaded;
                 const mw = MoeWeightedSumF32Args{
                     .expert_outs_va = ws.expert_outs_s.va,
@@ -1690,6 +1802,9 @@ pub fn runBatchedDecodeStepTp(
                 @as(f64, util.sampling.randU01FromSeed(sp.seed, seq_pos[bi])),
             );
         }
+    }
+    for (models) |mm| {
+        if (mm.expert_pager) |*ep| ep.unpinAllLayers();
     }
 }
 

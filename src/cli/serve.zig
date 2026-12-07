@@ -74,6 +74,7 @@ pub const ServingSizingInput = struct {
     vision_max_cells: ?usize = null,
     explicit_max_seq_len: ?usize = null,
     explicit_kv_blocks: ?usize = null,
+    moe_offload_vram_mb: usize = 0,
     model_cfg: model_config.ModelConfig = .{},
 };
 
@@ -104,12 +105,17 @@ pub fn resolveServingSeqAndKvBlocks(in: ServingSizingInput) ServingSizingResult 
         };
     }
 
-    const saved_hi2: u64 = if (!in.pack_is_single_copy)
-        (if (in.pack_hi2_bytes > 0) (in.pack_hi2_bytes * 46) / 100 else (in.pack_payload_bytes * 38) / 100)
-    else
-        0;
-    const effective_pack = in.pack_payload_bytes -| saved_hi2;
+    const effective_pack: u64 = if (in.moe_offload_vram_mb > 0)
+        (in.pack_payload_bytes -| in.pack_hi2_bytes)
+    else blk: {
+        const saved_hi2: u64 = if (!in.pack_is_single_copy)
+            (if (in.pack_hi2_bytes > 0) (in.pack_hi2_bytes * 46) / 100 else (in.pack_payload_bytes * 38) / 100)
+        else
+            0;
+        break :blk in.pack_payload_bytes -| saved_hi2;
+    };
     const pack_per_rank: u64 = (effective_pack + w - 1) / w;
+    const moe_pool_vram: u64 = if (in.moe_offload_vram_mb > 0) @as(u64, in.moe_offload_vram_mb) * 1024 * 1024 else 0;
     const dense_i8_est: u64 = if (in.pack_dense_i8_bytes > 0)
         in.pack_dense_i8_bytes
     else
@@ -122,7 +128,7 @@ pub fn resolveServingSeqAndKvBlocks(in: ServingSizingInput) ServingSizingResult 
         1024 * @as(u64, 1024 * 1024) +
         vis_cells * 128 * 1024 +
         @as(u64, @intCast(in.max_active_seqs * (swa_per_seq + conv_and_ws_per_seq)));
-    const static_est = pack_per_rank + dense_i8_est + runtime_headroom;
+    const static_est = pack_per_rank + moe_pool_vram + dense_i8_est + runtime_headroom;
     const avail_kv_bytes: u64 = if (budget_bytes > static_est) budget_bytes - static_est else 256 * @as(u64, 1024 * 1024);
 
     const use_dspark = in.pack_has_dspark and (in.speculator_mode != .none);
@@ -358,6 +364,10 @@ pub const Inkling2ServeOpts = struct {
     kv_blocks_opt: ?usize,
     kv_offload_ram_mb: usize = 0,
     kv_offload_disk_path: ?[]const u8 = null,
+    moe_offload_vram_mb: usize = 0,
+    moe_offload_ram_mb: usize = 0,
+    moe_offload_disk_path: ?[]const u8 = null,
+    moe_lookahead: bool = true,
     backend_kind: hal.BackendKind,
     p3_k: prefill.Phase3Kernels,
     bk_s: batched_decode.BatchedDecodeKernels,
@@ -439,6 +449,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .vision_max_cells = opts.vision_max_cells_opt,
         .explicit_max_seq_len = opts.max_seq_len_opt,
         .explicit_kv_blocks = opts.kv_blocks_opt,
+        .moe_offload_vram_mb = opts.moe_offload_vram_mb,
         .model_cfg = opts.active_model_cfg,
     });
     const serve_chunk = opts.prefill_chunk_opt orelse 256;
@@ -460,6 +471,10 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .max_seq_len = sizing.max_seq_len,
         .kv_offload_ram_mb = opts.kv_offload_ram_mb,
         .kv_offload_disk_path = opts.kv_offload_disk_path,
+        .moe_offload_vram_mb = opts.moe_offload_vram_mb,
+        .moe_offload_ram_mb = opts.moe_offload_ram_mb,
+        .moe_offload_disk_path = opts.moe_offload_disk_path,
+        .moe_lookahead = opts.moe_lookahead,
     };
     var eng = if (opts.tp_world > 1)
         try continuous_batch.ContinuousBatchEngine.initTpWithConfig(
@@ -546,7 +561,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
                 active_prefill_act,
                 opts.max_active_seqs,
                 serve_chunk,
-                opts.enable_megakernel,
+                eng.enable_megakernel,
                 eng.m.mega_ctas,
                 active_spec,
                 active_draft_vocab,
@@ -568,6 +583,14 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
             try out.print("[hix2-serve] kv_offload_ram_mb={d} disk={s}\n", .{
                 opts.kv_offload_ram_mb,
                 opts.kv_offload_disk_path orelse "none",
+            });
+        }
+        if (opts.moe_offload_vram_mb > 0) {
+            try out.print("[hix2-serve] moe_offload_vram_mb={d} moe_offload_ram_mb={d} disk={s} lookahead={}\n", .{
+                opts.moe_offload_vram_mb,
+                opts.moe_offload_ram_mb,
+                opts.moe_offload_disk_path orelse "none",
+                opts.moe_lookahead,
             });
         }
         try serveHttpLoop(opts.allocator, opts.serve_host, opts.serve_port, eng.backend(), tok_ptr, srv_cfg, out);
@@ -668,6 +691,18 @@ test "resolveServingSeqAndKvBlocks auto-fits model max to VRAM budget" {
         .rank0_vram_bytes = 32_195_477_504,
     });
     try std.testing.expectEqual(tp1_prepacked_no_hi2.blocks_per_visit, tp1_prepacked_with_hi2.blocks_per_visit);
+
+    const tp1_moe_offload = resolveServingSeqAndKvBlocks(.{
+        .has_pack = true,
+        .pack_payload_bytes = 15_500_000_000,
+        .pack_hi2_bytes = 10_000_000_000,
+        .pack_is_single_copy = true,
+        .pack_has_dspark = true,
+        .tp_world = 1,
+        .rank0_vram_bytes = 16 * @as(u64, 1024 * 1024 * 1024),
+        .moe_offload_vram_mb = 2048,
+    });
+    try std.testing.expect(tp1_moe_offload.max_seq_len >= 16_384);
 }
 
 test "parseIpv4Host validates dotted IPv4 addresses" {
