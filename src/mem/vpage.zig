@@ -1187,11 +1187,6 @@ pub const VirtualPagePool = struct {
                 continue;
             }
             if (e.transfer == .h2d) {
-                if (e.inflight_sig) |sig| {
-                    try self.appendUniqueSig(&wait_sigs, sig);
-                } else if (self.findBatchForPage(pid)) |bi| {
-                    try self.appendUniqueSig(&wait_sigs, self.inflight_batches.items[bi].sig);
-                }
                 if (self.vram_slots[e.vram_slot].seg == .none) {
                     self.slruInsertProbHead(e.vram_slot);
                 }
@@ -1231,11 +1226,23 @@ pub const VirtualPagePool = struct {
         }
 
         if (miss_descs.items.len > 0) {
-            try self.submitBatchedH2dDescs(miss_pids.items, miss_descs.items, &wait_sigs);
+            try self.submitBatchedH2dDescs(miss_pids.items, miss_descs.items, null);
             for (miss_pids.items) |pid| {
                 const vslot = self.entries[pid].vram_slot;
                 if (vslot != NONE and self.vram_slots[vslot].seg == .none) {
                     self.slruInsertProbHead(vslot);
+                }
+            }
+        }
+
+        // Gather wait signals AFTER all allocOrEvictVramSlot/pollCompletions calls so none can be recycled mid-loop.
+        for (page_ids) |pid| {
+            const e = &self.entries[pid];
+            if (e.transfer == .h2d) {
+                if (e.inflight_sig) |sig| {
+                    try self.appendUniqueSig(&wait_sigs, sig);
+                } else if (self.findBatchForPage(pid)) |bi| {
+                    try self.appendUniqueSig(&wait_sigs, self.inflight_batches.items[bi].sig);
                 }
             }
         }

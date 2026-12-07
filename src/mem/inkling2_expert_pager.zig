@@ -609,26 +609,38 @@ pub const Inkling2ExpertPager = struct {
         return false;
     }
 
+    const LastDescWrite = struct {
+        buf: hal.GpuBuf,
+        off: usize,
+        word: [4]u8,
+    };
+
     fn writeDescTable(
         dev: hal.DeviceHAL,
         buf: hal.GpuBuf,
         off: usize,
         bytes: []const u8,
-        bar_ptr: *?[*]u8,
+        last_write: *?LastDescWrite,
     ) !void {
         if (buf.host_ptr) |hp| {
             @memcpy(hp[off .. off + bytes.len], bytes);
-            bar_ptr.* = hp + off;
+            if (bytes.len >= 4) {
+                last_write.* = .{ .buf = buf, .off = off, .word = bytes[0..4].* };
+            } else {
+                try dev.copyH2D(buf, off, bytes);
+            }
         } else {
             try dev.copyH2D(buf, off, bytes);
         }
     }
 
-    fn flushDescBar(bar_ptr: ?[*]u8) void {
-        if (bar_ptr) |p| {
-            asm volatile ("sfence" ::: .{ .memory = true });
-            const v: *const volatile u8 = @ptrCast(p);
-            _ = v.*;
+    fn flushDescBar(dev_opt: ?hal.DeviceHAL, last_write: ?LastDescWrite) !void {
+        if (last_write) |lw| {
+            if (dev_opt) |dev| {
+                // Single trailing 4-byte copyH2D emits sfence + BAR readback AND bumps
+                // KfdAql.host_write_gen so the next compute dispatch acquires .system (L2 inv).
+                try dev.copyH2D(lw.buf, lw.off, &lw.word);
+            }
         }
     }
 
@@ -667,7 +679,7 @@ pub const Inkling2ExpertPager = struct {
         try lp.pool.ensureManyResident(lp.pinned_eids.items, q_compute, slot_vas);
 
         const desc_sz = @sizeOf(abi.Hix2Hi2ExpertDesc);
-        var bar_ptr: ?[*]u8 = null;
+        var last_write: ?LastDescWrite = null;
         for (lp.pinned_eids.items, 0..) |eid, i| {
             const slot_va = slot_vas[i];
             if (lp.cached_slot_va[eid] == slot_va) continue;
@@ -677,17 +689,17 @@ pub const Inkling2ExpertPager = struct {
             if (self.device) |dev| {
                 if (lp.descs_w13_buf) |b13| {
                     const off = lp.descs_w13_offset + @as(usize, eid) * desc_sz;
-                    try writeDescTable(dev, b13, off, std.mem.asBytes(&d13), &bar_ptr);
+                    try writeDescTable(dev, b13, off, std.mem.asBytes(&d13), &last_write);
                 }
                 if (d3_opt) |d3| {
                     if (lp.descs_w3_buf) |b3| {
                         const off = lp.descs_w3_offset + @as(usize, eid) * desc_sz;
-                        try writeDescTable(dev, b3, off, std.mem.asBytes(&d3), &bar_ptr);
+                        try writeDescTable(dev, b3, off, std.mem.asBytes(&d3), &last_write);
                     }
                 }
                 if (lp.descs_w2_buf) |b2| {
                     const off = lp.descs_w2_offset + @as(usize, eid) * desc_sz;
-                    try writeDescTable(dev, b2, off, std.mem.asBytes(&d2), &bar_ptr);
+                    try writeDescTable(dev, b2, off, std.mem.asBytes(&d2), &last_write);
                 }
             } else {
                 if (lp.emu_descs_w13) |e13| e13[eid] = d13;
@@ -698,7 +710,7 @@ pub const Inkling2ExpertPager = struct {
             }
             lp.cached_slot_va[eid] = slot_va;
         }
-        flushDescBar(bar_ptr);
+        try flushDescBar(self.device, last_write);
     }
 
     /// Advisory lookahead H2D prefetch for predicted `layer_idx` experts on `q_copy`.
