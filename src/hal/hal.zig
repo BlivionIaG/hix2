@@ -6,6 +6,8 @@ pub const PatchSlot = aql_graph.PatchSlot;
 pub const FallbackOp = aql_graph.FallbackOp;
 pub const RawAqlPacket = aql_graph.RawAqlPacket;
 
+pub const DEFAULT_WAIT_TIMEOUT_NS: u64 = 10_000_000_000;
+
 pub const BackendKind = enum {
     kfd_aql,
     hip_thin,
@@ -241,6 +243,44 @@ pub const DeviceHAL = struct {
     ) Error!void {
         return self.vtable.submitKernelEx(self.ctx, q, k, grid, block, lds_bytes, kernarg_bytes, signal, opts);
     }
+    pub fn launch(
+        self: DeviceHAL,
+        q: QueueHandle,
+        k: KernelDesc,
+        grid_x: u32,
+        block_x: u32,
+        args: anytype,
+        signal: ?*Signal,
+    ) Error!void {
+        return self.submitKernel(q, k, .{ grid_x, 1, 1 }, .{ block_x, 1, 1 }, 0, std.mem.asBytes(&args), signal);
+    }
+    pub fn launchEx(
+        self: DeviceHAL,
+        q: QueueHandle,
+        k: KernelDesc,
+        grid: [3]u32,
+        block: [3]u32,
+        lds_bytes: u32,
+        args: anytype,
+        signal: ?*Signal,
+        opts: DispatchOpts,
+    ) Error!void {
+        return self.submitKernelEx(q, k, grid, block, lds_bytes, std.mem.asBytes(&args), signal, opts);
+    }
+    pub fn launchAndWait(
+        self: DeviceHAL,
+        q: QueueHandle,
+        k: KernelDesc,
+        grid: [3]u32,
+        block: [3]u32,
+        lds_bytes: u32,
+        args: anytype,
+        sig: *Signal,
+        timeout_ns: u64,
+    ) Error!void {
+        try self.submitKernel(q, k, grid, block, lds_bytes, std.mem.asBytes(&args), sig);
+        return self.waitSignal(q, sig, timeout_ns);
+    }
     pub fn flushQueue(self: DeviceHAL, q: QueueHandle) void {
         self.vtable.flushQueue(self.ctx, q);
     }
@@ -298,6 +338,37 @@ pub const DeviceHAL = struct {
         return self.vtable.replayGraph(self.ctx, q, graph, signal);
     }
 };
+
+pub fn drmIoc(comptime dir: u32, comptime nr: u8, comptime T: type) u32 {
+    return (dir << 30) | (@as(u32, @sizeOf(T)) << 16) | (@as(u32, 'd') << 8) | nr;
+}
+
+pub fn drmIow(comptime nr: u8, comptime T: type) u32 {
+    return drmIoc(1, nr, T);
+}
+
+pub fn drmIowr(comptime nr: u8, comptime T: type) u32 {
+    return drmIoc(3, nr, T);
+}
+
+pub fn resolveMegaCtasFrom(
+    simd_count: u32,
+    default_ctas: u32,
+    max_ctas_cap: u32,
+    env_override: ?[]const u8,
+) u32 {
+    const cu_count: u32 = if (simd_count > 0) @max(@as(u32, 1), simd_count / 2) else default_ctas;
+    const max_ctas: u32 = @min(cu_count, max_ctas_cap);
+    if (env_override) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) {
+            if (std.fmt.parseInt(u32, trimmed, 10)) |v| {
+                if (v > 0) return std.math.clamp(v, @as(u32, 1), max_ctas);
+            } else |_| {}
+        }
+    }
+    return max_ctas;
+}
 
 /// Convert an AMDGCN architecture name (`gfx<major><minor_hex><step_hex>`,
 /// e.g. `"gfx1030"` -> `100300`, `"gfx1101"` -> `110001`) into the decimal

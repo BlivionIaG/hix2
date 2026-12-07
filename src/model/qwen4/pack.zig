@@ -188,30 +188,6 @@ pub fn validateQwen4KernelInvariants(mc: *const model_config.ModelConfig) !void 
     }
 }
 
-pub fn packQwen4Checkpoint(
-    allocator: std.mem.Allocator,
-    model_dir: []const u8,
-    out_pack_path: []const u8,
-    validate_prod_dims: bool,
-    out: anytype,
-) !hix2pack.Hix2PackHeader {
-    const cfg_json_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir});
-    defer allocator.free(cfg_json_path);
-    const cfg_json_bytes = (try model_config.readSmallFilePosix(allocator, cfg_json_path, 4 * 1024 * 1024)) orelse return error.MissingConfigJson;
-    defer allocator.free(cfg_json_bytes);
-
-    const gen_json_path = try std.fmt.allocPrint(allocator, "{s}/generation_config.json", .{model_dir});
-    defer allocator.free(gen_json_path);
-    const gen_json_bytes = try model_config.readSmallFilePosix(allocator, gen_json_path, 1024 * 1024);
-    defer if (gen_json_bytes) |b| allocator.free(b);
-
-    var dir = try st_dir.SafetensorsDir.open(allocator, model_dir);
-    defer dir.deinit();
-
-    const src_id = try computePackSourceId(allocator, &dir, validate_prod_dims, cfg_json_bytes, gen_json_bytes);
-    return packQwen4CheckpointInternal(allocator, &dir, cfg_json_bytes, gen_json_bytes, out_pack_path, validate_prod_dims, &src_id, out);
-}
-
 fn packQwen4CheckpointInternal(
     allocator: std.mem.Allocator,
     dir_ptr: *st_dir.SafetensorsDir,

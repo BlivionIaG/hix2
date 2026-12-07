@@ -7,24 +7,15 @@ static constexpr uint32_t kRank = HIX2_DSPARK_MARKOV_RANK;
 static constexpr float kAttnScale128 = 0.08838834764831845f;
 static constexpr float kLog2E = 1.4426950408889634f;
 static constexpr float kLn2 = 0.6931471805599453f;
-static constexpr float kHalfMax = 65504.0f;
+
+#define bf16_to_f32 hix2_bf16_bits2f
+#define f2h_sat_bits hix2_f2h_sat_bits
+#define pack_h2_sat hix2_pack_h2_sat_bits
+#define block288_sum hix2_block_sum_288_f32
 
 __device__ __forceinline__ uint4 load_u4_slc(const uint4* __restrict__ p) {
     const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v4u32)>(reinterpret_cast<uint64_t>(p)));
     return make_uint4(v[0], v[1], v[2], v[3]);
-}
-
-__device__ __forceinline__ float bf16_to_f32(uint16_t b) {
-    return __uint_as_float(static_cast<uint32_t>(b) << 16);
-}
-
-__device__ __forceinline__ uint16_t f2h_sat_bits(float v) {
-    v = (v > kHalfMax) ? kHalfMax : ((v < -kHalfMax) ? -kHalfMax : v);
-    return __builtin_bit_cast(uint16_t, __float2half_rn(v));
-}
-
-__device__ __forceinline__ uint32_t pack_h2_sat(float lo, float hi) {
-    return static_cast<uint32_t>(f2h_sat_bits(lo)) | (static_cast<uint32_t>(f2h_sat_bits(hi)) << 16);
 }
 
 __device__ __forceinline__ void load8_f16(const uint16_t* p, float (&f)[8]) {
@@ -50,20 +41,6 @@ __device__ __forceinline__ float dot8_u4(const uint4& a, const uint4& b, float a
     acc = hix2_dot2_u32(a.z, b.z, acc);
     acc = hix2_dot2_u32(a.w, b.w, acc);
     return acc;
-}
-
-__device__ __forceinline__ float block288_sum(float s, float (&red)[9]) {
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t lane = tid & 31u;
-    const uint32_t wave = tid >> 5;
-    s = hix2_wave_sum_f32(s);
-    if (lane == 0u) red[wave] = s;
-    __syncthreads();
-    float total = 0.0f;
-    #pragma unroll
-    for (int w = 0; w < 9; ++w) total += red[w];
-    __syncthreads();
-    return total;
 }
 
 // ---------------------------------------------------------------------------
@@ -701,21 +678,7 @@ void hix2_dspark_argmax(Hix2DsparkArgmaxArgs args) {
             bi = i;
         }
     }
-    s_val[tid] = bv;
-    s_idx[tid] = bi;
-    __syncthreads();
-
-    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
-        if (tid < stride) {
-            const float ov = s_val[tid + stride];
-            const uint32_t oi = s_idx[tid + stride];
-            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
-                s_val[tid] = ov;
-                s_idx[tid] = oi;
-            }
-        }
-        __syncthreads();
-    }
+    hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
     if (tid == 0u) {
         const uint32_t local_id = (s_idx[0] == 0xFFFFFFFFu) ? 0u : s_idx[0];
         const uint32_t global_id = (args.vocab_ids_va != 0ull)

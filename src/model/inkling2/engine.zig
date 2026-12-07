@@ -356,8 +356,7 @@ pub const ContinuousBatchEngine = struct {
     enable_dspark: bool = true,
     enable_megakernel: bool = true,
     prng_state: u64 = 0x9E37_79B9_7F4A_7C15,
-    default_eos_ids: [4]u32 = .{ 0, 0, 0, 0 },
-    default_eos_count: u8 = 0,
+    eos: backend_mod.EosSet = .{},
     tp: ?TpRuntime = null,
 
     fn allocEngineSlices(allocator: std.mem.Allocator, max_active_seqs: usize, max_snapshots: usize) !struct {
@@ -458,44 +457,125 @@ pub const ContinuousBatchEngine = struct {
         b_ws.enable_graphs = ec.enable_graphs;
         errdefer b_ws.deinit(device);
 
+        return initRuntimeTail(
+            allocator,
+            undefined,
+            device,
+            q,
+            sig,
+            mem_kind,
+            ec,
+            sl,
+            m,
+            p_ws,
+            b_ws,
+            p3_k,
+            bk,
+            vk_opt,
+            null,
+            null,
+            null,
+            null,
+        );
+    }
+
+    fn initRuntimeTail(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        sig: hal.Signal,
+        mem_kind: hal.MemKind,
+        ec: EngineConfig,
+        sl: anytype,
+        m0_in: decode.MegaModel,
+        p_ws_in: prefill.PrefillWorkspace,
+        b_ws_in: batched_decode.BatchedDecodeWorkspace,
+        p3_k: prefill.Phase3Kernels,
+        bk: batched_decode.BatchedDecodeKernels,
+        vk_opt: ?vision.VisionKernels,
+        dk_opt: ?dspark.DsparkKernels,
+        pack_path: ?[]const u8,
+        draft_vocab_path: ?[]const u8,
+        tp_opt: ?TpRuntime,
+    ) !ContinuousBatchEngine {
+        var m0 = m0_in;
+        const p_ws = p_ws_in;
+        const b_ws = b_ws_in;
+        const tp = tp_opt;
+
         var q1_opt: ?hal.QueueHandle = null;
         var q1_sig_opt: ?hal.Signal = null;
         var vm_opt: ?vision.VisionModel = null;
         var vcn_pool_opt: ?vision.VcnVisionPool = null;
+        var dm_opt: ?dspark.DsparkModel = null;
         var vis_pool = try initVisOutPool(device, mem_kind, null);
         errdefer {
             if (vis_pool.arena) |*va| va.deinit(device);
+            if (dm_opt) |*dv| dv.deinit();
             if (vcn_pool_opt) |*vp| vp.deinit(null, q1_opt);
             if (vm_opt) |*vv| vv.deinit();
             if (q1_sig_opt) |qs| device.freeSignal(0, qs);
             if (q1_opt) |qh| device.destroyQueue(qh);
         }
-        if (vk_opt != null) {
-            q1_opt = try device.createQueue(0, .normal);
-            q1_sig_opt = try device.allocSignal(0);
-            vm_opt = try vision.VisionModel.initSynthetic(allocator, device, mem_kind, .{
-                .dim = 128,
-                .mlp_dim = 256,
-                .proj_dim = 256,
-                .out_dim = 256,
-                .num_layers = 2,
-            }, @intCast(ec.vision_max_cells orelse 128), @intCast(ec.vision_max_images orelse 16));
-            vcn_pool_opt = try vision.VcnVisionPool.init(device, 0);
-            vis_pool = try initVisOutPool(device, mem_kind, vm_opt);
+
+        if (vk_opt != null or (dk_opt != null and ec.speculator_mode != .none)) {
+            if (pack_path) |pfp| {
+                var stream = try hix2pack.Hix2PackStream.open(allocator, pfp, true, false);
+                defer stream.deinit();
+                const flags = stream.header.meta.flags;
+                if (vk_opt != null and (flags & 1) != 0) {
+                    q1_opt = try device.createQueue(0, .normal);
+                    q1_sig_opt = try device.allocSignal(0);
+                    vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, @intCast(ec.vision_max_cells orelse 2048), @intCast(ec.vision_max_images orelse 32));
+                    vcn_pool_opt = try vision.VcnVisionPool.init(device, 0);
+                    vis_pool = try initVisOutPool(device, mem_kind, vm_opt);
+                }
+                if (dk_opt != null and ec.speculator_mode != .none and (flags & 2) != 0) {
+                    const hot_res = try dspark.resolveDraftVocabIds(allocator, io, &stream, draft_vocab_path, @intCast(stream.header.meta.vocab_size));
+                    const hot_ids: ?[]u32 = hot_res.ids;
+                    defer if (hot_ids) |hi| allocator.free(hi);
+                    dm_opt = try dspark.DsparkModel.initFromPack(
+                        allocator,
+                        device,
+                        mem_kind,
+                        &stream,
+                        m0.embed_table_va,
+                        m0.embed_norm_w_va,
+                        if (tp == null) m0.lm_head_w_va else 0,
+                        hot_ids,
+                        @min(ec.max_active_seqs, 8),
+                        ec.max_seq_len,
+                    );
+                }
+            } else if (vk_opt != null) {
+                q1_opt = try device.createQueue(0, .normal);
+                q1_sig_opt = try device.allocSignal(0);
+                vm_opt = try vision.VisionModel.initSynthetic(allocator, device, mem_kind, .{
+                    .dim = 128,
+                    .mlp_dim = 256,
+                    .proj_dim = 256,
+                    .out_dim = 256,
+                    .num_layers = 2,
+                }, @intCast(ec.vision_max_cells orelse 128), @intCast(ec.vision_max_images orelse 16));
+                vcn_pool_opt = try vision.VcnVisionPool.init(device, 0);
+                vis_pool = try initVisOutPool(device, mem_kind, vm_opt);
+            }
         }
 
-        var kv_offload_opt = try KvOffloadRuntime.initForModel(allocator, device, 0, m.pager.kvPagerConst(), ec.kv_offload_ram_mb, ec.kv_offload_disk_path);
+        var kv_offload_opt = try KvOffloadRuntime.initForModel(allocator, device, 0, m0.pager.kvPagerConst(), ec.kv_offload_ram_mb, ec.kv_offload_disk_path);
         errdefer if (kv_offload_opt) |*kvo| kvo.deinit();
 
+        const is_real = (pack_path != null);
         return .{
             .allocator = allocator,
             .device = device,
             .q = q,
             .sig = sig,
             .kv_mode = ec.kv_mode,
-            .dense_mode = resolveDenseMode(ec.dense_mode, false),
+            .dense_mode = resolveDenseMode(ec.dense_mode, is_real),
             .prefill_chunk = ec.prefill_chunk,
-            .m = m,
+            .m = m0,
             .p_ws = p_ws,
             .b_ws = b_ws,
             .p3_k = p3_k,
@@ -508,6 +588,8 @@ pub const ContinuousBatchEngine = struct {
             .image_token_id = ec.image_token_id,
             .vis_pool_arena = vis_pool.arena,
             .vis_out_slots = vis_pool.slices,
+            .dk = dk_opt,
+            .dm = dm_opt,
             .radix = RadixMod.RadixTree.initWithLayers(allocator, &PagerMod.FULL_VISIT_INDICES),
             .kv_offload = kv_offload_opt,
             .hazards = HazardsMod.HazardTracker.init(),
@@ -517,8 +599,9 @@ pub const ContinuousBatchEngine = struct {
             .waiting = std.ArrayList(PendingQueueItem).empty,
             .deltas = std.ArrayList(TokenDelta).empty,
             .spec_k_r = ec.spec_k_r,
-            .enable_dspark = (ec.speculator_mode != .none),
+            .enable_dspark = if (is_real) (dm_opt != null and ec.speculator_mode != .none) else (ec.speculator_mode != .none),
             .enable_megakernel = ec.enable_megakernel,
+            .tp = tp,
         };
     }
 
@@ -593,115 +676,26 @@ pub const ContinuousBatchEngine = struct {
         b_ws.enable_graphs = ec.enable_graphs;
         errdefer b_ws.deinit(device);
 
-        var q1_opt: ?hal.QueueHandle = null;
-        var q1_sig_opt: ?hal.Signal = null;
-        var vm_opt: ?vision.VisionModel = null;
-        var vcn_pool_opt: ?vision.VcnVisionPool = null;
-        var dm_opt: ?dspark.DsparkModel = null;
-        var vis_pool = try initVisOutPool(device, mem_kind, null);
-        errdefer {
-            if (vis_pool.arena) |*va| va.deinit(device);
-            if (dm_opt) |*dv| dv.deinit();
-            if (vcn_pool_opt) |*vp| vp.deinit(null, q1_opt);
-            if (vm_opt) |*vv| vv.deinit();
-            if (q1_sig_opt) |qs| device.freeSignal(0, qs);
-            if (q1_opt) |qh| device.destroyQueue(qh);
-        }
-
-        if (vk_opt != null or (dk_opt != null and ec.speculator_mode != .none)) {
-            var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, true, false);
-            defer stream.deinit();
-            const flags = stream.header.meta.flags;
-            if (vk_opt != null and (flags & 1) != 0) {
-                q1_opt = try device.createQueue(0, .normal);
-                q1_sig_opt = try device.allocSignal(0);
-                vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, @intCast(ec.vision_max_cells orelse 2048), @intCast(ec.vision_max_images orelse 32));
-                vcn_pool_opt = try vision.VcnVisionPool.init(device, 0);
-                vis_pool = try initVisOutPool(device, mem_kind, vm_opt);
-            }
-            if (dk_opt != null and ec.speculator_mode != .none and (flags & 2) != 0) {
-                const hot_res = try dspark.resolveDraftVocabIds(allocator, io, &stream, draft_vocab_path, @intCast(stream.header.meta.vocab_size));
-                const hot_ids: ?[]u32 = hot_res.ids;
-                defer if (hot_ids) |hi| allocator.free(hi);
-                dm_opt = try dspark.DsparkModel.initFromPack(
-                    allocator,
-                    device,
-                    mem_kind,
-                    &stream,
-                    m.embed_table_va,
-                    m.embed_norm_w_va,
-                    m.lm_head_w_va,
-                    hot_ids,
-                    @min(ec.max_active_seqs, 8),
-                    ec.max_seq_len,
-                );
-            }
-        }
-
-        var kv_offload_opt = try KvOffloadRuntime.initForModel(allocator, device, 0, m.pager.kvPagerConst(), ec.kv_offload_ram_mb, ec.kv_offload_disk_path);
-        errdefer if (kv_offload_opt) |*kvo| kvo.deinit();
-
-        return .{
-            .allocator = allocator,
-            .device = device,
-            .q = q,
-            .sig = sig,
-            .kv_mode = ec.kv_mode,
-            .dense_mode = resolveDenseMode(ec.dense_mode, true),
-            .prefill_chunk = ec.prefill_chunk,
-            .m = m,
-            .p_ws = p_ws,
-            .b_ws = b_ws,
-            .p3_k = p3_k,
-            .bk = bk,
-            .vit_k = vk_opt,
-            .vm = vm_opt,
-            .q1 = q1_opt,
-            .q1_sig = q1_sig_opt,
-            .vcn_pool = vcn_pool_opt,
-            .image_token_id = ec.image_token_id,
-            .vis_pool_arena = vis_pool.arena,
-            .vis_out_slots = vis_pool.slices,
-            .dk = dk_opt,
-            .dm = dm_opt,
-            .radix = RadixMod.RadixTree.initWithLayers(allocator, &PagerMod.FULL_VISIT_INDICES),
-            .kv_offload = kv_offload_opt,
-            .hazards = HazardsMod.HazardTracker.init(),
-            .snaps = sl.snaps,
-            .vram_snaps = sl.vram_snaps,
-            .slots = sl.slots,
-            .waiting = std.ArrayList(PendingQueueItem).empty,
-            .deltas = std.ArrayList(TokenDelta).empty,
-            .spec_k_r = ec.spec_k_r,
-            .enable_dspark = (dm_opt != null and ec.speculator_mode != .none),
-            .enable_megakernel = ec.enable_megakernel,
-        };
-    }
-
-    pub fn initTp(
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        device: hal.DeviceHAL,
-        q: hal.QueueHandle,
-        hsaco_dir: []const u8,
-        topo: hal.TopologyInfo,
-        mem_kind: hal.MemKind,
-        pack_path: ?[]const u8,
-        draft_vocab_path: ?[]const u8,
-        kv_mode: PagerMod.KvCacheMode,
-        gpu_list: []const u32,
-        p3_k: prefill.Phase3Kernels,
-        bk: batched_decode.BatchedDecodeKernels,
-        vk_opt: ?vision.VisionKernels,
-        dk_opt: ?dspark.DsparkKernels,
-        blocks_per_visit: usize,
-        max_seq_len: usize,
-    ) !ContinuousBatchEngine {
-        return initTpWithConfig(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_path, draft_vocab_path, .{
-            .kv_mode = kv_mode,
-            .blocks_per_visit = blocks_per_visit,
-            .max_seq_len = max_seq_len,
-        }, gpu_list, p3_k, bk, vk_opt, dk_opt);
+        return initRuntimeTail(
+            allocator,
+            io,
+            device,
+            q,
+            sig,
+            mem_kind,
+            ec,
+            sl,
+            m,
+            p_ws,
+            b_ws,
+            p3_k,
+            bk,
+            vk_opt,
+            dk_opt,
+            pack_path,
+            draft_vocab_path,
+            null,
+        );
     }
 
     pub fn initTpWithConfig(
@@ -820,103 +814,26 @@ pub const ContinuousBatchEngine = struct {
             tp.kv_offloads[r] = try KvOffloadRuntime.initForModel(allocator, device, @intCast(r), tp.models[r].pager.kvPagerConst(), ec.kv_offload_ram_mb, dp_r);
         }
 
-        var q1_opt: ?hal.QueueHandle = null;
-        var q1_sig_opt: ?hal.Signal = null;
-        var vm_opt: ?vision.VisionModel = null;
-        var vcn_pool_opt: ?vision.VcnVisionPool = null;
-        var dm_opt: ?dspark.DsparkModel = null;
-        var vis_pool = try initVisOutPool(device, mem_kind, null);
-        errdefer {
-            if (vis_pool.arena) |*va| va.deinit(device);
-            if (dm_opt) |*dv| dv.deinit();
-            if (vcn_pool_opt) |*vp| vp.deinit(null, q1_opt);
-            if (vm_opt) |*vv| vv.deinit();
-            if (q1_sig_opt) |qs| device.freeSignal(0, qs);
-            if (q1_opt) |qh| device.destroyQueue(qh);
-        }
-        if (vk_opt != null or (dk_opt != null and ec.speculator_mode != .none)) {
-            if (pack_path) |pfp| {
-                var stream = try hix2pack.Hix2PackStream.open(allocator, pfp, true, false);
-                defer stream.deinit();
-                const flags = stream.header.meta.flags;
-                if (vk_opt != null and (flags & 1) != 0) {
-                    q1_opt = try device.createQueue(0, .normal);
-                    q1_sig_opt = try device.allocSignal(0);
-                    vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, @intCast(ec.vision_max_cells orelse 2048), @intCast(ec.vision_max_images orelse 32));
-                    vcn_pool_opt = try vision.VcnVisionPool.init(device, 0);
-                    vis_pool = try initVisOutPool(device, mem_kind, vm_opt);
-                }
-                if (dk_opt != null and ec.speculator_mode != .none and (flags & 2) != 0) {
-                    const hot_res = try dspark.resolveDraftVocabIds(allocator, io, &stream, draft_vocab_path, @intCast(stream.header.meta.vocab_size));
-                    const hot_ids: ?[]u32 = hot_res.ids;
-                    defer if (hot_ids) |hi| allocator.free(hi);
-                    dm_opt = try dspark.DsparkModel.initFromPack(
-                        allocator,
-                        device,
-                        mem_kind,
-                        &stream,
-                        m0.embed_table_va,
-                        m0.embed_norm_w_va,
-                        0,
-                        hot_ids,
-                        @min(ec.max_active_seqs, 8),
-                        ec.max_seq_len,
-                    );
-                }
-            } else if (vk_opt != null) {
-                q1_opt = try device.createQueue(0, .normal);
-                q1_sig_opt = try device.allocSignal(0);
-                vm_opt = try vision.VisionModel.initSynthetic(allocator, device, mem_kind, .{
-                    .dim = 128,
-                    .mlp_dim = 256,
-                    .proj_dim = 256,
-                    .out_dim = 256,
-                    .num_layers = 2,
-                }, @intCast(ec.vision_max_cells orelse 128), @intCast(ec.vision_max_images orelse 16));
-                vcn_pool_opt = try vision.VcnVisionPool.init(device, 0);
-                vis_pool = try initVisOutPool(device, mem_kind, vm_opt);
-            }
-        }
-
-        var kv_offload_opt = try KvOffloadRuntime.initForModel(allocator, device, 0, m0.pager.kvPagerConst(), ec.kv_offload_ram_mb, ec.kv_offload_disk_path);
-        errdefer if (kv_offload_opt) |*kvo| kvo.deinit();
-
-        return .{
-            .allocator = allocator,
-            .device = device,
-            .q = q,
-            .sig = sig,
-            .kv_mode = ec.kv_mode,
-            .dense_mode = resolveDenseMode(ec.dense_mode, pack_path != null),
-            .prefill_chunk = ec.prefill_chunk,
-            .m = m0,
-            .p_ws = p_ws0,
-            .b_ws = b_ws0,
-            .p3_k = p3_k,
-            .bk = bk,
-            .vit_k = vk_opt,
-            .vm = vm_opt,
-            .q1 = q1_opt,
-            .q1_sig = q1_sig_opt,
-            .vcn_pool = vcn_pool_opt,
-            .image_token_id = ec.image_token_id,
-            .vis_pool_arena = vis_pool.arena,
-            .vis_out_slots = vis_pool.slices,
-            .dk = dk_opt,
-            .dm = dm_opt,
-            .radix = RadixMod.RadixTree.initWithLayers(allocator, &PagerMod.FULL_VISIT_INDICES),
-            .kv_offload = kv_offload_opt,
-            .hazards = HazardsMod.HazardTracker.init(),
-            .snaps = sl.snaps,
-            .vram_snaps = sl.vram_snaps,
-            .slots = sl.slots,
-            .waiting = std.ArrayList(PendingQueueItem).empty,
-            .deltas = std.ArrayList(TokenDelta).empty,
-            .spec_k_r = ec.spec_k_r,
-            .enable_dspark = (dm_opt != null and ec.speculator_mode != .none),
-            .enable_megakernel = ec.enable_megakernel,
-            .tp = tp,
-        };
+        return initRuntimeTail(
+            allocator,
+            io,
+            device,
+            q,
+            sig,
+            mem_kind,
+            ec,
+            sl,
+            m0,
+            p_ws0,
+            b_ws0,
+            p3_k,
+            bk,
+            vk_opt,
+            dk_opt,
+            pack_path,
+            draft_vocab_path,
+            tp,
+        );
     }
 
     fn stopAllPersistentWorkers(self: *ContinuousBatchEngine) void {
@@ -1038,30 +955,7 @@ pub const ContinuousBatchEngine = struct {
     }
 
     pub fn setEosTokens(self: *ContinuousBatchEngine, ids: []const u32) void {
-        self.default_eos_count = 0;
-        for (ids) |id| {
-            var dup = false;
-            for (self.default_eos_ids[0..self.default_eos_count]) |ex| {
-                if (ex == id) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup and self.default_eos_count < self.default_eos_ids.len) {
-                self.default_eos_ids[self.default_eos_count] = id;
-                self.default_eos_count += 1;
-            }
-        }
-    }
-
-    pub fn isEosToken(self: *const ContinuousBatchEngine, sl: *const ActiveRequest, tok: u32) bool {
-        if (sl.eos_token_id) |eid| {
-            if (tok == eid) return true;
-        }
-        for (self.default_eos_ids[0..self.default_eos_count]) |eid| {
-            if (tok == eid) return true;
-        }
-        return false;
+        self.eos.set(ids);
     }
 
     pub fn modelInfo(self: *const ContinuousBatchEngine) backend_mod.ModelInfo {
@@ -1072,8 +966,8 @@ pub const ContinuousBatchEngine = struct {
             .vocab_size = self.m.vocab_size,
             .max_seq_len = self.m.pager.max_seq_len,
             .is_real_weights = self.m.is_real_weights,
-            .eos_token_ids = self.default_eos_ids,
-            .eos_token_count = self.default_eos_count,
+            .eos_token_ids = self.eos.ids,
+            .eos_token_count = self.eos.count,
             .image_token_id = self.image_token_id,
             .supports_vision = (self.vm != null),
             .vision_max_cells = if (self.vm) |*vm| vm.max_cells else 0,
@@ -1082,69 +976,12 @@ pub const ContinuousBatchEngine = struct {
         };
     }
 
-    fn vtableEnqueue(
-        ptr: *anyopaque,
-        prompt_tokens: []const u32,
-        images: []mm.DecodedImage,
-        sampling: api.SamplingParams,
-        eos_token_id: ?u32,
-    ) anyerror!u64 {
-        const self: *ContinuousBatchEngine = @ptrCast(@alignCast(ptr));
-        return self.enqueue(prompt_tokens, images, sampling, eos_token_id);
-    }
-
-    fn vtableCancelRequest(ptr: *anyopaque, req_id: u64) bool {
-        const self: *ContinuousBatchEngine = @ptrCast(@alignCast(ptr));
-        return self.cancelRequest(req_id);
-    }
-
-    fn vtableStep(ptr: *anyopaque) anyerror!bool {
-        const self: *ContinuousBatchEngine = @ptrCast(@alignCast(ptr));
-        return self.step();
-    }
-
-    fn vtableTakeDeltas(ptr: *anyopaque, allocator: std.mem.Allocator) anyerror![]TokenDelta {
-        const self: *ContinuousBatchEngine = @ptrCast(@alignCast(ptr));
-        return self.takeDeltas(allocator);
-    }
-
-    fn vtableHasActiveWork(ptr: *const anyopaque) bool {
-        const self: *const ContinuousBatchEngine = @ptrCast(@alignCast(ptr));
-        return self.hasActiveWork();
-    }
-
-    fn vtableSnapshotMetrics(ptr: *const anyopaque) api.EngineMetricsSnapshot {
-        const self: *const ContinuousBatchEngine = @ptrCast(@alignCast(ptr));
-        return self.snapshotMetrics();
-    }
-
-    fn vtableModelInfo(ptr: *const anyopaque) backend_mod.ModelInfo {
-        const self: *const ContinuousBatchEngine = @ptrCast(@alignCast(ptr));
-        return self.modelInfo();
-    }
-
-    fn vtableClearRadixCache(ptr: *anyopaque) void {
-        const self: *ContinuousBatchEngine = @ptrCast(@alignCast(ptr));
-        self.clearRadixCache();
-    }
-
-    const BACKEND_VTABLE = backend_mod.EngineBackend.VTable{
-        .enqueue = vtableEnqueue,
-        .cancelRequest = vtableCancelRequest,
-        .step = vtableStep,
-        .takeDeltas = vtableTakeDeltas,
-        .hasActiveWork = vtableHasActiveWork,
-        .snapshotMetrics = vtableSnapshotMetrics,
-        .modelInfo = vtableModelInfo,
-        .clearRadixCache = vtableClearRadixCache,
-    };
-
     pub fn backend(self: *ContinuousBatchEngine) backend_mod.EngineBackend {
-        return .{ .ptr = self, .vtable = &BACKEND_VTABLE };
+        return backend_mod.EngineBackend.from(@This(), self);
     }
 
     pub fn hasActiveWork(self: *const ContinuousBatchEngine) bool {
-        if (self.waiting.items.len > 0) return true;
+        if (self.waiting.items.len > 0 or self.deltas.items.len > 0) return true;
         for (self.slots) |sl| {
             if (sl.in_use) return true;
         }
@@ -1655,19 +1492,6 @@ pub const ContinuousBatchEngine = struct {
         return self.p3_k.batch_copy_u32 != null;
     }
 
-    fn allocSnapSlot(self: *ContinuousBatchEngine) ?u32 {
-        if (self.useVramSnaps()) {
-            for (self.vram_snaps, 0..) |*vs, idx| {
-                if (!vs.used) return @intCast(idx);
-            }
-            return null;
-        }
-        for (self.snaps, 0..) |*ss, idx| {
-            if (!ss.used) return @intCast(idx);
-        }
-        return null;
-    }
-
     fn savePrefixSnapToSlot(self: *ContinuousBatchEngine, seq_idx: usize, prefix_len: usize, ss_idx: u32) !void {
         const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
         self.snap_lru_clock += 1;
@@ -2135,7 +1959,7 @@ pub const ContinuousBatchEngine = struct {
     fn recordCompletedRequest(self: *ContinuousBatchEngine, slot_idx: usize, tok: u32) !void {
         var sl = &self.slots[slot_idx];
         try sl.generated.append(self.allocator, tok);
-        const hit_eos = self.isEosToken(sl, tok);
+        const hit_eos = self.eos.contains(sl.eos_token_id, tok);
         const done = hit_eos or (sl.generated.items.len >= sl.max_new_tokens);
         const fr: []const u8 = if (hit_eos) "stop" else if (done) "length" else "";
 

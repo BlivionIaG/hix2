@@ -9,46 +9,7 @@ const model_config = @import("../../loader/model_config.zig");
 const qwen4_cfg = @import("config.zig");
 const ngram = @import("ngram.zig");
 
-pub const Qwen4TestKernels = struct {
-    // HC
-    hc_expand: hal.KernelDesc,
-    hc_norm: hal.KernelDesc,
-    hc_silu_div: hal.KernelDesc,
-    hc_gate_mix: hal.KernelDesc,
-    hc_combine: hal.KernelDesc,
-    hc_down_silu_inj: hal.KernelDesc,
-    hc_up_gate_mix: hal.KernelDesc,
-    // PLE
-    ple_gate: hal.KernelDesc,
-    ple_conv_add: hal.KernelDesc,
-    // GDN
-    gdn_conv_silu: hal.KernelDesc,
-    gdn_step: hal.KernelDesc,
-    gdn_recurrence: hal.KernelDesc,
-    gdn_norm_gate: hal.KernelDesc,
-    // QSA
-    qsa_prep: hal.KernelDesc,
-    qsa_idx_prep: hal.KernelDesc,
-    qsa_idx_ring_commit: hal.KernelDesc,
-    qsa_idx_topk: hal.KernelDesc,
-    qsa_attn: hal.KernelDesc,
-    qsa_attn_split: hal.KernelDesc,
-    qsa_attn_reduce: hal.KernelDesc,
-    // MoE + Embed
-    router_topk8: hal.KernelDesc,
-    moe_combine: hal.KernelDesc,
-    moe_hc_combine: hal.KernelDesc,
-    embed_int8: hal.KernelDesc,
-    // Reused Dense / Common / HI2 v5
-    dense_gemv: hal.KernelDesc,
-    softcap_argmax: hal.KernelDesc,
-    softcap_argmax_part: hal.KernelDesc,
-    softcap_argmax_final: hal.KernelDesc,
-    v5_fwht_quant: hal.KernelDesc,
-    v5_gemv_a8: hal.KernelDesc,
-    v5_gemm_a8: hal.KernelDesc,
-    moe_sort_tiles: hal.KernelDesc,
-};
+pub const Qwen4TestKernels = @import("runner.zig").Qwen4Kernels;
 
 pub fn loadQwen4TestKernels(
     allocator: std.mem.Allocator,
@@ -56,49 +17,7 @@ pub fn loadQwen4TestKernels(
     device: hal.DeviceHAL,
     hsaco_dir: []const u8,
 ) !Qwen4TestKernels {
-    const hc_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_hc.hsaco");
-    const ple_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_ple.hsaco");
-    const gdn_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_gdn.hsaco");
-    const qsa_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_qsa.hsaco");
-    const moe_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_moe.hsaco");
-    const common_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "common_ops.hsaco");
-    const v5_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_v5.hsaco");
-    const pa8_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_prefill_a8.hsaco");
-
-    return .{
-        .hc_expand = try device.getKernel(hc_mod, "hix2_qwen4_hc_expand_f16"),
-        .hc_norm = try device.getKernel(hc_mod, "hix2_qwen4_hc_norm_f16"),
-        .hc_silu_div = try device.getKernel(hc_mod, "hix2_qwen4_hc_silu_div_f16"),
-        .hc_gate_mix = try device.getKernel(hc_mod, "hix2_qwen4_hc_gate_mix_f16"),
-        .hc_combine = try device.getKernel(hc_mod, "hix2_qwen4_hc_combine_f16"),
-        .hc_down_silu_inj = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_f16"),
-        .hc_up_gate_mix = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_f16"),
-        .ple_gate = try device.getKernel(ple_mod, "hix2_qwen4_ple_gate_f16"),
-        .ple_conv_add = try device.getKernel(ple_mod, "hix2_qwen4_ple_conv_add_f16"),
-        .gdn_conv_silu = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_conv_silu_f16"),
-        .gdn_step = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_step_f32"),
-        .gdn_recurrence = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_recurrence_f32"),
-        .gdn_norm_gate = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_norm_gate_f16"),
-        .qsa_prep = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_prep_f16"),
-        .qsa_idx_prep = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_prep_f16"),
-        .qsa_idx_ring_commit = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_ring_commit_f16"),
-        .qsa_idx_topk = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_topk"),
-        .qsa_attn = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_f16"),
-        .qsa_attn_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_split_f16"),
-        .qsa_attn_reduce = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_reduce_f16"),
-        .router_topk8 = try device.getKernel(moe_mod, "hix2_qwen4_router_topk8_f32"),
-        .moe_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_combine_f16"),
-        .moe_hc_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_f16"),
-        .embed_int8 = try device.getKernel(moe_mod, "hix2_qwen4_embed_int8_f16"),
-        .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
-        .softcap_argmax = try device.getKernel(common_mod, "hix2_softcap_argmax_f32"),
-        .softcap_argmax_part = try device.getKernel(common_mod, "hix2_softcap_argmax_part_f32"),
-        .softcap_argmax_final = try device.getKernel(common_mod, "hix2_softcap_argmax_final_f32"),
-        .v5_fwht_quant = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8"),
-        .v5_gemv_a8 = try device.getKernel(v5_mod, "hix2_v5_gemv_a8"),
-        .v5_gemm_a8 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8"),
-        .moe_sort_tiles = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
-    };
+    return @import("runner.zig").loadQwen4KernelsForDev(allocator, io, device, hsaco_dir, 0);
 }
 
 fn xs32(state: *u32) u32 {

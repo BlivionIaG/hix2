@@ -23,17 +23,7 @@ comptime {
 }
 
 pub fn resolveMegaCtasFrom(simd_count: u32, env_override: ?[]const u8) u32 {
-    const cu_count: u32 = if (simd_count > 0) @max(@as(u32, 1), simd_count / 2) else DEFAULT_MEGA_CTAS;
-    const max_ctas: u32 = @min(cu_count, abi.HIX2_QWEN4_MEGA_MAX_CTAS);
-    if (env_override) |raw| {
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-        if (trimmed.len > 0) {
-            if (std.fmt.parseInt(u32, trimmed, 10)) |v| {
-                if (v > 0) return std.math.clamp(v, @as(u32, 1), max_ctas);
-            } else |_| {}
-        }
-    }
-    return max_ctas;
+    return hal.resolveMegaCtasFrom(simd_count, DEFAULT_MEGA_CTAS, abi.HIX2_QWEN4_MEGA_MAX_CTAS, env_override);
 }
 
 pub fn resolveMegaCtas(simd_count: u32) u32 {

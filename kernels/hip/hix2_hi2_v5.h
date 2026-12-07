@@ -97,12 +97,19 @@ __device__ __forceinline__ void hix2_v5_unpack_i4_2(
 
 __device__ __forceinline__ uint32_t hix2_v5_pack_i8x4(
     float v0, float v1, float v2, float v3, float inv) {
-    auto clamp_b = [inv](float x) -> uint32_t {
-        int q = static_cast<int>(rintf(x * inv));
-        q = (q < -127) ? -127 : ((q > 127) ? 127 : q);
-        return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
-    };
-    return clamp_b(v0) | (clamp_b(v1) << 8) | (clamp_b(v2) << 16) | (clamp_b(v3) << 24);
+    return hix2_pack_i8x4_from_f(v0, v1, v2, v3, inv);
+}
+
+__device__ __forceinline__ uint16_t hix2_v5_scale_to_f16(
+    int32_t acc,
+    float rs,
+    float xs) {
+    float prod = static_cast<float>(acc) * (rs * xs);
+    // Optimization barrier prevents LLVM from contracting acc1..3 / GEMM into
+    // single-rounded v_fma_mixlo_f16 while leaving hoisted acc0 double-rounded
+    // (v_mul_f32 + v_cvt_f16_f32), guaranteeing bitwise-identical chunked prefill.
+    asm volatile("" : "+v"(prod));
+    return hix2_f2h_bits(prod);
 }
 
 __device__ __forceinline__ void hix2_fwht_rot_in_256_512(

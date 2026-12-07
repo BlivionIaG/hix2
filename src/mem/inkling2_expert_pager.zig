@@ -1,34 +1,12 @@
 const std = @import("std");
-const linux = std.os.linux;
 const abi = @import("abi");
-const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const hi2 = @import("../loader/hi2_repack.zig");
 const hi2_blob = @import("../loader/hi2_blob.zig");
-const vpage = @import("vpage.zig");
+const expert_pager = @import("expert_pager.zig");
 
-pub const Inkling2OffloadConfig = struct {
-    dev_idx: u32 = 0,
-    vram_kind: hal.MemKind = .device_cached,
-    vram_budget_mb: usize = 0,
-    ram_budget_mb: usize = 0,
-    vram_slots_per_layer: usize = 0,
-    ram_slots_per_layer: usize = 0,
-    disk_path: ?[]const u8 = null,
-    layer_weights: ?[]const f32 = null,
-    min_slots_per_layer: usize = 8,
-};
-
-pub const Inkling2OffloadStats = struct {
-    hits_vram: u64 = 0,
-    misses_h2d: u64 = 0,
-    prefetches_issued: u64 = 0,
-    lookahead_hits: u64 = 0,
-    evictions_clean: u64 = 0,
-    evictions_dirty_d2h: u64 = 0,
-    bytes_h2d: u64 = 0,
-    bytes_disk_read: u64 = 0,
-};
+pub const Inkling2OffloadConfig = expert_pager.MoeOffloadConfig;
+pub const Inkling2OffloadStats = expert_pager.MoeOffloadStats;
 
 const SliceRelMeta = struct {
     w_i3_copy_len: usize,
@@ -231,45 +209,25 @@ pub const ExpertRelMeta = struct {
     }
 };
 
-pub const LayerExpertPool = struct {
-    pool: vpage.VirtualPagePool,
-    metas: []ExpertRelMeta,
-    cached_slot_va: []u64,
-    descs_w13_buf: ?hal.GpuBuf = null,
-    descs_w13_offset: usize = 0,
-    descs_w3_buf: ?hal.GpuBuf = null,
-    descs_w3_offset: usize = 0,
-    descs_w2_buf: ?hal.GpuBuf = null,
-    descs_w2_offset: usize = 0,
-    emu_descs_w13: ?[]abi.Hix2Hi2ExpertDesc = null,
-    emu_descs_w3: ?[]abi.Hix2Hi2ExpertDesc = null,
-    emu_descs_w2: ?[]abi.Hix2Hi2ExpertDesc = null,
-    pinned_eids: std.ArrayList(u32) = .empty,
-    prefetched_eids: std.ArrayList(u32) = .empty,
-};
-
-var inkling2_tmp_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
-
-/// 3-tier MoE Expert Weight Pager (VRAM slot pool <-> Pinned Host RAM <-> Disk)
-/// for Inkling-2-Mini HI2 v4.1 experts (`HI2BLOB1`), built on `VirtualPagePool`
-/// + `allocateLayerSlots` knapsack allocation.
-/// Patches device `Hix2Hi2ExpertDesc` descriptor tables (`w1/w13`, optional `w3`, `w2`)
-/// on slot moves so compute kernels require zero ABI changes and stay bit-exact.
-pub const Inkling2ExpertPager = struct {
-    allocator: std.mem.Allocator,
-    device: ?hal.DeviceHAL,
-    q_copy: ?hal.QueueHandle,
-    dev_idx: u32,
-    num_layers: usize,
-    num_experts: usize,
-    has_split_w3: bool,
-    layers: []LayerExpertPool,
-    disk_fd: ?linux.fd_t = null,
-    owns_disk_fd: bool = false,
-    owned_disk_path_z: ?[:0]u8 = null,
-    disk_next_off: u64 = 0,
-    lookahead_hits: u64 = 0,
-    lookahead_prefetches: u64 = 0,
+const Inkling2Format = struct {
+    pub const tmp_fmt = "/tmp/hix2_i2_moe_spill_{d}_{d}.bin";
+    pub const ExpertMeta = ExpertRelMeta;
+    pub const DescTables = struct {
+        descs_w13_buf: ?hal.GpuBuf = null,
+        descs_w13_offset: usize = 0,
+        descs_w3_buf: ?hal.GpuBuf = null,
+        descs_w3_offset: usize = 0,
+        descs_w2_buf: ?hal.GpuBuf = null,
+        descs_w2_offset: usize = 0,
+        emu_descs_w13: ?[]abi.Hix2Hi2ExpertDesc = null,
+        emu_descs_w3: ?[]abi.Hix2Hi2ExpertDesc = null,
+        emu_descs_w2: ?[]abi.Hix2Hi2ExpertDesc = null,
+    };
+    pub const BlobSet = struct {
+        w13_blobs: []const []const u8,
+        w3_blobs: ?[]const []const u8,
+        w2_blobs: []const []const u8,
+    };
 
     fn validateBlobHeader(blob_bytes: []const u8) !*const hi2_blob.Hi2BlobHeader {
         if (blob_bytes.len < @sizeOf(hi2_blob.Hi2BlobHeader)) return error.InvalidBlob;
@@ -282,6 +240,102 @@ pub const Inkling2ExpertPager = struct {
         return hdr;
     }
 
+    pub fn validateAndCount(blobs: BlobSet) !struct { n_layers: usize, n_exp: usize } {
+        if (blobs.w13_blobs.len == 0 or blobs.w13_blobs.len != blobs.w2_blobs.len) return error.InvalidArgs;
+        if (blobs.w3_blobs) |b3s| {
+            if (b3s.len != blobs.w13_blobs.len) return error.LengthMismatch;
+        }
+        const h0 = try validateBlobHeader(blobs.w13_blobs[0]);
+        return .{ .n_layers = blobs.w13_blobs.len, .n_exp = h0.num_experts };
+    }
+
+    pub fn parseLayerMetas(allocator: std.mem.Allocator, blobs: BlobSet, l: usize, n_exp: usize) !struct { metas: []ExpertRelMeta, page_bytes: usize } {
+        const b13 = blobs.w13_blobs[l];
+        const b2 = blobs.w2_blobs[l];
+        const h13 = try validateBlobHeader(b13);
+        const h2 = try validateBlobHeader(b2);
+        if (h13.num_experts != h2.num_experts) return error.InvalidBlobMagic;
+        if (blobs.w3_blobs) |b3s| {
+            const h3 = try validateBlobHeader(b3s[l]);
+            if (h3.num_experts != h13.num_experts) return error.InvalidBlobMagic;
+        }
+        if (h13.num_experts != n_exp) return error.LengthMismatch;
+
+        const recs13: [*]const hi2_blob.Hi2BlobExpertRecord = @ptrCast(@alignCast(b13.ptr + @sizeOf(hi2_blob.Hi2BlobHeader)));
+        const recs2: [*]const hi2_blob.Hi2BlobExpertRecord = @ptrCast(@alignCast(b2.ptr + @sizeOf(hi2_blob.Hi2BlobHeader)));
+        const recs3_opt: ?[*]const hi2_blob.Hi2BlobExpertRecord = if (blobs.w3_blobs) |b3s|
+            @ptrCast(@alignCast(b3s[l].ptr + @sizeOf(hi2_blob.Hi2BlobHeader)))
+        else
+            null;
+
+        const metas_l = try allocator.alloc(ExpertRelMeta, n_exp);
+        errdefer allocator.free(metas_l);
+
+        var max_slab_l: usize = 256;
+        for (0..n_exp) |e| {
+            const m13 = try SliceRelMeta.parse(b13, recs13[e], 0);
+            var cursor: u64 = std.mem.alignForward(u64, m13.total_bytes, 64);
+            var m3_opt: ?SliceRelMeta = null;
+            if (recs3_opt) |recs3| {
+                const m3 = try SliceRelMeta.parse(blobs.w3_blobs.?[l], recs3[e], cursor);
+                m3_opt = m3;
+                cursor = std.mem.alignForward(u64, cursor + m3.total_bytes, 64);
+            }
+            const m2 = try SliceRelMeta.parse(b2, recs2[e], cursor);
+            metas_l[e] = .{ .w13 = m13, .w3 = m3_opt, .w2 = m2 };
+            max_slab_l = @max(max_slab_l, @as(usize, @intCast(cursor)) + m2.total_bytes);
+        }
+        return .{ .metas = metas_l, .page_bytes = std.mem.alignForward(usize, max_slab_l, 256) };
+    }
+
+    pub fn stageExpertSlab(em: *const ExpertRelMeta, dst: []u8, blobs: BlobSet, l: usize) void {
+        em.w13.copyIntoSlab(dst, blobs.w13_blobs[l]);
+        if (em.w3) |*m3| m3.copyIntoSlab(dst, blobs.w3_blobs.?[l]);
+        em.w2.copyIntoSlab(dst, blobs.w2_blobs[l]);
+    }
+
+    pub fn writeExpertDescs(
+        dev_opt: ?hal.DeviceHAL,
+        t: *const DescTables,
+        em: *const ExpertRelMeta,
+        eid: u32,
+        slot_va: u64,
+        last_write: *?expert_pager.LastDescWrite,
+    ) !void {
+        const desc_sz = @sizeOf(abi.Hix2Hi2ExpertDesc);
+        const d13 = em.makeDescW13(slot_va);
+        const d3_opt = em.makeDescW3(slot_va);
+        const d2 = em.makeDescW2(slot_va);
+        if (dev_opt) |dev| {
+            if (t.descs_w13_buf) |b13| {
+                const off = t.descs_w13_offset + @as(usize, eid) * desc_sz;
+                try expert_pager.writeDescTable(dev, b13, off, std.mem.asBytes(&d13), last_write);
+            }
+            if (d3_opt) |d3| {
+                if (t.descs_w3_buf) |b3| {
+                    const off = t.descs_w3_offset + @as(usize, eid) * desc_sz;
+                    try expert_pager.writeDescTable(dev, b3, off, std.mem.asBytes(&d3), last_write);
+                }
+            }
+            if (t.descs_w2_buf) |b2| {
+                const off = t.descs_w2_offset + @as(usize, eid) * desc_sz;
+                try expert_pager.writeDescTable(dev, b2, off, std.mem.asBytes(&d2), last_write);
+            }
+        } else {
+            if (t.emu_descs_w13) |e13| e13[eid] = d13;
+            if (d3_opt) |d3| {
+                if (t.emu_descs_w3) |e3| e3[eid] = d3;
+            }
+            if (t.emu_descs_w2) |e2| e2[eid] = d2;
+        }
+    }
+};
+
+/// 3-tier MoE Expert Weight Pager for Inkling-2-Mini HI2 v4.1 experts (`HI2BLOB1`),
+/// patching device `Hix2Hi2ExpertDesc` descriptor tables (`w1/w13`, optional `w3`, `w2`).
+pub const Inkling2ExpertPager = struct {
+    core: expert_pager.ExpertPager(Inkling2Format),
+
     pub fn initFromBlobs(
         allocator: std.mem.Allocator,
         device: ?hal.DeviceHAL,
@@ -291,267 +345,15 @@ pub const Inkling2ExpertPager = struct {
         w2_blobs: []const []const u8,
         cfg: Inkling2OffloadConfig,
     ) !Inkling2ExpertPager {
-        if (w13_blobs.len == 0 or w13_blobs.len != w2_blobs.len) return error.InvalidArgs;
-        if (w3_blobs) |b3s| {
-            if (b3s.len != w13_blobs.len) return error.LengthMismatch;
-        }
-        if (device != null and q_copy == null) return error.InvalidGpu;
-
-        const n_layers = w13_blobs.len;
-        const has_split_w3 = (w3_blobs != null);
-        var n_exp: usize = 0;
-
-        const all_metas = try allocator.alloc([]ExpertRelMeta, n_layers);
-        defer {
-            for (all_metas) |m| allocator.free(m);
-            allocator.free(all_metas);
-        }
-        @memset(all_metas, &.{});
-
-        const page_bytes_per_layer = try allocator.alloc(usize, n_layers);
-        defer allocator.free(page_bytes_per_layer);
-
-        for (0..n_layers) |l| {
-            const b13 = w13_blobs[l];
-            const b2 = w2_blobs[l];
-            const h13 = try validateBlobHeader(b13);
-            const h2 = try validateBlobHeader(b2);
-            if (h13.num_experts != h2.num_experts) return error.InvalidBlobMagic;
-            if (w3_blobs) |b3s| {
-                const h3 = try validateBlobHeader(b3s[l]);
-                if (h3.num_experts != h13.num_experts) return error.InvalidBlobMagic;
-            }
-            if (l == 0) {
-                n_exp = h13.num_experts;
-            } else if (h13.num_experts != n_exp) {
-                return error.LengthMismatch;
-            }
-
-            const recs13: [*]const hi2_blob.Hi2BlobExpertRecord = @ptrCast(@alignCast(b13.ptr + @sizeOf(hi2_blob.Hi2BlobHeader)));
-            const recs2: [*]const hi2_blob.Hi2BlobExpertRecord = @ptrCast(@alignCast(b2.ptr + @sizeOf(hi2_blob.Hi2BlobHeader)));
-            const recs3_opt: ?[*]const hi2_blob.Hi2BlobExpertRecord = if (w3_blobs) |b3s|
-                @ptrCast(@alignCast(b3s[l].ptr + @sizeOf(hi2_blob.Hi2BlobHeader)))
-            else
-                null;
-
-            const metas_l = try allocator.alloc(ExpertRelMeta, n_exp);
-            all_metas[l] = metas_l;
-
-            var max_slab_l: usize = 256;
-            for (0..n_exp) |e| {
-                const m13 = try SliceRelMeta.parse(b13, recs13[e], 0);
-                var cursor: u64 = std.mem.alignForward(u64, m13.total_bytes, 64);
-                var m3_opt: ?SliceRelMeta = null;
-                if (recs3_opt) |recs3| {
-                    const m3 = try SliceRelMeta.parse(w3_blobs.?[l], recs3[e], cursor);
-                    m3_opt = m3;
-                    cursor = std.mem.alignForward(u64, cursor + m3.total_bytes, 64);
-                }
-                const m2 = try SliceRelMeta.parse(b2, recs2[e], cursor);
-                metas_l[e] = .{ .w13 = m13, .w3 = m3_opt, .w2 = m2 };
-                max_slab_l = @max(max_slab_l, @as(usize, @intCast(cursor)) + m2.total_bytes);
-            }
-            page_bytes_per_layer[l] = std.mem.alignForward(usize, max_slab_l, 256);
-        }
-
-        // Compute non-uniform VRAM slot allocation via `vpage.allocateLayerSlots`.
-        const min_floor = @min(n_exp, @max(@as(usize, 1), cfg.min_slots_per_layer));
-        const vram_slots_per_layer = try allocator.alloc(usize, n_layers);
-        defer allocator.free(vram_slots_per_layer);
-        if (cfg.vram_slots_per_layer > 0) {
-            @memset(vram_slots_per_layer, @min(n_exp, @max(min_floor, cfg.vram_slots_per_layer)));
-        } else {
-            var pb_sum: usize = 0;
-            for (page_bytes_per_layer) |pb| pb_sum += pb;
-            const avg_pb = @max(@as(usize, 256), pb_sum / n_layers);
-            const budget_bytes = cfg.vram_budget_mb * 1024 * 1024;
-            const raw_total_slots = @max(n_layers * min_floor, budget_bytes / avg_pb);
-            const bonus_budget = raw_total_slots -| (n_layers * min_floor);
-
-            const bonus_caps = try allocator.alloc(usize, n_layers);
-            defer allocator.free(bonus_caps);
-            const bonus_out = try allocator.alloc(usize, n_layers);
-            defer allocator.free(bonus_out);
-            const default_weights = try allocator.alloc(f32, n_layers);
-            defer allocator.free(default_weights);
-            for (0..n_layers) |l| {
-                bonus_caps[l] = n_exp - min_floor;
-                default_weights[l] = 1.0;
-            }
-            const weights = if (cfg.layer_weights) |lw| blk: {
-                if (lw.len != n_layers) return error.LengthMismatch;
-                break :blk lw;
-            } else default_weights;
-
-            vpage.allocateLayerSlots(bonus_budget, weights, bonus_caps, bonus_out);
-            for (0..n_layers) |l| {
-                vram_slots_per_layer[l] = min_floor + bonus_out[l];
-            }
-        }
-
-        // Determine per-layer RAM slots & whether 3-tier Disk backing is needed.
-        const ram_slots_per_layer = try allocator.alloc(usize, n_layers);
-        defer allocator.free(ram_slots_per_layer);
-        var need_disk = false;
-        if (cfg.ram_slots_per_layer > 0) {
-            for (0..n_layers) |l| {
-                ram_slots_per_layer[l] = @min(n_exp, cfg.ram_slots_per_layer);
-                if (ram_slots_per_layer[l] < n_exp) need_disk = true;
-            }
-        } else if (cfg.ram_budget_mb > 0) {
-            var total_exp_bytes: usize = 0;
-            for (page_bytes_per_layer) |pb| total_exp_bytes += pb * n_exp;
-            const ram_budget_bytes = cfg.ram_budget_mb * 1024 * 1024;
-            if (ram_budget_bytes < total_exp_bytes) {
-                need_disk = true;
-                var pb_sum: usize = 0;
-                for (page_bytes_per_layer) |pb| pb_sum += pb;
-                const avg_pb = @max(@as(usize, 256), pb_sum / n_layers);
-                const per_l = @max(@as(usize, 1), (ram_budget_bytes / avg_pb) / n_layers);
-                for (0..n_layers) |l| {
-                    ram_slots_per_layer[l] = @min(n_exp, @max(per_l, @min(n_exp, vram_slots_per_layer[l])));
-                }
-            } else {
-                @memset(ram_slots_per_layer, n_exp);
-            }
-        } else {
-            @memset(ram_slots_per_layer, n_exp);
-        }
-
-        var disk_fd_opt: ?linux.fd_t = null;
-        var owns_disk_fd = false;
-        var path_z_opt: ?[:0]u8 = null;
-        errdefer {
-            if (owns_disk_fd) {
-                if (disk_fd_opt) |fd| _ = linux.close(fd);
-            }
-            if (path_z_opt) |pz| {
-                _ = linux.unlink(pz.ptr);
-                allocator.free(pz);
-            }
-        }
-        if (need_disk or cfg.disk_path != null) {
-            const pz = if (cfg.disk_path) |dp|
-                try allocator.allocSentinel(u8, dp.len, 0)
-            else blk: {
-                const pid: u32 = @intCast(linux.getpid());
-                const seq = inkling2_tmp_seq.fetchAdd(1, .monotonic);
-                break :blk try std.fmt.allocPrintSentinel(allocator, "/tmp/hix2_i2_moe_spill_{d}_{d}.bin", .{ pid, seq }, 0);
-            };
-            path_z_opt = pz;
-            if (cfg.disk_path) |dp| @memcpy(pz, dp);
-            const rc = linux.open(pz.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
-            if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
-            disk_fd_opt = @intCast(rc);
-            owns_disk_fd = true;
-        }
-
-        const layers = try allocator.alloc(LayerExpertPool, n_layers);
-        errdefer allocator.free(layers);
-
-        var inited_layers: usize = 0;
-        errdefer {
-            for (0..inited_layers) |li| {
-                layers[li].pinned_eids.deinit(allocator);
-                layers[li].prefetched_eids.deinit(allocator);
-                allocator.free(layers[li].cached_slot_va);
-                allocator.free(layers[li].metas);
-                layers[li].pool.deinit();
-            }
-        }
-
-        var disk_next_off: u64 = 0;
-        for (0..n_layers) |l| {
-            var pool = try vpage.VirtualPagePool.init(allocator, device, q_copy, .{
-                .dev_idx = cfg.dev_idx,
-                .page_bytes = page_bytes_per_layer[l],
-                .num_pages = n_exp,
-                .num_vram_slots = vram_slots_per_layer[l],
-                .num_ram_slots = ram_slots_per_layer[l],
-                .disk_fd = disk_fd_opt,
-                .vram_kind = cfg.vram_kind,
-            });
-            errdefer pool.deinit();
-
-            const owned_metas = try allocator.dupe(ExpertRelMeta, all_metas[l]);
-            errdefer allocator.free(owned_metas);
-            const cached_va = try allocator.alloc(u64, n_exp);
-            errdefer allocator.free(cached_va);
-            @memset(cached_va, 0);
-
-            const stage_slab = if (disk_fd_opt != null) blk: {
-                const sb = try allocator.alloc(u8, page_bytes_per_layer[l]);
-                break :blk sb;
-            } else null;
-            defer if (stage_slab) |sb| allocator.free(sb);
-
-            for (0..n_exp) |e| {
-                const em = &owned_metas[e];
-                if (disk_fd_opt) |dfd| {
-                    const sb = stage_slab.?;
-                    @memset(sb, 0);
-                    em.w13.copyIntoSlab(sb, w13_blobs[l]);
-                    if (em.w3) |*m3| m3.copyIntoSlab(sb, w3_blobs.?[l]);
-                    em.w2.copyIntoSlab(sb, w2_blobs[l]);
-                    try vpage.pwriteExactFd(dfd, sb, disk_next_off);
-                    pool.bindDiskPage(@intCast(e), disk_next_off);
-                    disk_next_off += page_bytes_per_layer[l];
-                    if (pool.ram_free_len > 0) {
-                        const rs = try pool.allocRamSlot();
-                        @memcpy(pool.ramSlotSlice(rs).?, sb);
-                        pool.bindRamPage(@intCast(e), rs, false);
-                    }
-                } else {
-                    const rs = try pool.allocRamSlot();
-                    const dst = pool.ramSlotSlice(rs).?;
-                    @memset(dst, 0);
-                    em.w13.copyIntoSlab(dst, w13_blobs[l]);
-                    if (em.w3) |*m3| m3.copyIntoSlab(dst, w3_blobs.?[l]);
-                    em.w2.copyIntoSlab(dst, w2_blobs[l]);
-                    pool.bindRamPage(@intCast(e), rs, false);
-                }
-            }
-
-            layers[l] = .{
-                .pool = pool,
-                .metas = owned_metas,
-                .cached_slot_va = cached_va,
-            };
-            inited_layers = l + 1;
-        }
-
-        return .{
-            .allocator = allocator,
-            .device = device,
-            .q_copy = q_copy,
-            .dev_idx = cfg.dev_idx,
-            .num_layers = n_layers,
-            .num_experts = n_exp,
-            .has_split_w3 = has_split_w3,
-            .layers = layers,
-            .disk_fd = disk_fd_opt,
-            .owns_disk_fd = owns_disk_fd,
-            .owned_disk_path_z = path_z_opt,
-            .disk_next_off = disk_next_off,
-        };
+        return .{ .core = try expert_pager.ExpertPager(Inkling2Format).init(allocator, device, q_copy, .{
+            .w13_blobs = w13_blobs,
+            .w3_blobs = w3_blobs,
+            .w2_blobs = w2_blobs,
+        }, cfg) };
     }
 
     pub fn deinit(self: *Inkling2ExpertPager) void {
-        for (self.layers) |*lp| {
-            lp.pinned_eids.deinit(self.allocator);
-            lp.prefetched_eids.deinit(self.allocator);
-            self.allocator.free(lp.cached_slot_va);
-            self.allocator.free(lp.metas);
-            lp.pool.deinit();
-        }
-        self.allocator.free(self.layers);
-        if (self.owns_disk_fd) {
-            if (self.disk_fd) |fd| _ = linux.close(fd);
-        }
-        if (self.owned_disk_path_z) |pz| {
-            _ = linux.unlink(pz.ptr);
-            self.allocator.free(pz);
-        }
+        self.core.deinit();
     }
 
     pub fn attachLayerDescTables(
@@ -564,13 +366,12 @@ pub const Inkling2ExpertPager = struct {
         w2_buf: hal.GpuBuf,
         w2_off: usize,
     ) void {
-        const lp = &self.layers[layer_idx];
-        lp.descs_w13_buf = w13_buf;
-        lp.descs_w13_offset = w13_off;
-        lp.descs_w3_buf = w3_buf;
-        lp.descs_w3_offset = w3_off;
-        lp.descs_w2_buf = w2_buf;
-        lp.descs_w2_offset = w2_off;
+        self.core.layers[layer_idx].tables.descs_w13_buf = w13_buf;
+        self.core.layers[layer_idx].tables.descs_w13_offset = w13_off;
+        self.core.layers[layer_idx].tables.descs_w3_buf = w3_buf;
+        self.core.layers[layer_idx].tables.descs_w3_offset = w3_off;
+        self.core.layers[layer_idx].tables.descs_w2_buf = w2_buf;
+        self.core.layers[layer_idx].tables.descs_w2_offset = w2_off;
     }
 
     pub fn attachHostEmuDescs(
@@ -580,172 +381,33 @@ pub const Inkling2ExpertPager = struct {
         w3_descs: ?[]abi.Hix2Hi2ExpertDesc,
         w2_descs: []abi.Hix2Hi2ExpertDesc,
     ) void {
-        const lp = &self.layers[layer_idx];
-        lp.emu_descs_w13 = w13_descs;
-        lp.emu_descs_w3 = w3_descs;
-        lp.emu_descs_w2 = w2_descs;
+        self.core.layers[layer_idx].tables.emu_descs_w13 = w13_descs;
+        self.core.layers[layer_idx].tables.emu_descs_w3 = w3_descs;
+        self.core.layers[layer_idx].tables.emu_descs_w2 = w2_descs;
     }
 
     pub fn layerVramSlots(self: *const Inkling2ExpertPager, layer_idx: usize) usize {
-        return self.layers[layer_idx].pool.cfg.num_vram_slots;
+        return self.core.layerVramSlots(layer_idx);
     }
 
     pub fn unpinLayer(self: *Inkling2ExpertPager, layer_idx: usize) void {
-        const lp = &self.layers[layer_idx];
-        for (lp.pinned_eids.items) |eid| {
-            lp.pool.unpin(eid);
-        }
-        lp.pinned_eids.clearRetainingCapacity();
+        self.core.unpinLayer(layer_idx);
     }
 
     pub fn unpinAllLayers(self: *Inkling2ExpertPager) void {
-        for (0..self.num_layers) |l| self.unpinLayer(l);
+        self.core.unpinAllLayers();
     }
 
-    fn containsU32(haystack: []const u32, needle: u32) bool {
-        for (haystack) |v| {
-            if (v == needle) return true;
-        }
-        return false;
+    pub fn prepareLayerExperts(self: *Inkling2ExpertPager, layer_idx: usize, expert_ids: []const u32, q_compute: ?hal.QueueHandle) !void {
+        return self.core.prepareLayerExperts(layer_idx, expert_ids, q_compute);
     }
 
-    const LastDescWrite = struct {
-        buf: hal.GpuBuf,
-        off: usize,
-        word: [4]u8,
-    };
-
-    fn writeDescTable(
-        dev: hal.DeviceHAL,
-        buf: hal.GpuBuf,
-        off: usize,
-        bytes: []const u8,
-        last_write: *?LastDescWrite,
-    ) !void {
-        if (buf.host_ptr) |hp| {
-            @memcpy(hp[off .. off + bytes.len], bytes);
-            if (bytes.len >= 4) {
-                last_write.* = .{ .buf = buf, .off = off, .word = bytes[0..4].* };
-            } else {
-                try dev.copyH2D(buf, off, bytes);
-            }
-        } else {
-            try dev.copyH2D(buf, off, bytes);
-        }
-    }
-
-    fn flushDescBar(dev_opt: ?hal.DeviceHAL, last_write: ?LastDescWrite) !void {
-        if (last_write) |lw| {
-            if (dev_opt) |dev| {
-                // Single trailing 4-byte copyH2D emits sfence + BAR readback AND bumps
-                // KfdAql.host_write_gen so the next compute dispatch acquires .system (L2 inv).
-                try dev.copyH2D(lw.buf, lw.off, &lw.word);
-            }
-        }
-    }
-
-    /// Guarantees every deduplicated expert in `expert_ids` is pinned in VRAM for `layer_idx`,
-    /// synchronized via a hardware cross-queue barrier on `q_compute`, with device `descs` patched.
-    pub fn prepareLayerExperts(
-        self: *Inkling2ExpertPager,
-        layer_idx: usize,
-        expert_ids: []const u32,
-        q_compute: ?hal.QueueHandle,
-    ) !void {
-        const lp = &self.layers[layer_idx];
-        self.unpinLayer(layer_idx);
-        errdefer self.unpinLayer(layer_idx);
-
-        for (expert_ids) |eid| {
-            if (eid >= self.num_experts) return error.InvalidExpertId;
-            if (containsU32(lp.pinned_eids.items, eid)) continue;
-            if (lp.pinned_eids.items.len >= lp.pool.cfg.num_vram_slots) return error.TooManyActiveExperts;
-            lp.pool.pin(eid);
-            try lp.pinned_eids.append(self.allocator, eid);
-            if (containsU32(lp.prefetched_eids.items, eid)) {
-                self.lookahead_hits += 1;
-            }
-        }
-        lp.prefetched_eids.clearRetainingCapacity();
-
-        const n_pin = lp.pinned_eids.items.len;
-        if (n_pin == 0) return;
-
-        var stack_vas: [128]u64 = undefined;
-        const heap_vas: ?[]u64 = if (n_pin > stack_vas.len) try self.allocator.alloc(u64, n_pin) else null;
-        defer if (heap_vas) |hv| self.allocator.free(hv);
-        const slot_vas = if (heap_vas) |hv| hv else stack_vas[0..n_pin];
-
-        try lp.pool.ensureManyResident(lp.pinned_eids.items, q_compute, slot_vas);
-
-        const desc_sz = @sizeOf(abi.Hix2Hi2ExpertDesc);
-        var last_write: ?LastDescWrite = null;
-        for (lp.pinned_eids.items, 0..) |eid, i| {
-            const slot_va = slot_vas[i];
-            if (lp.cached_slot_va[eid] == slot_va) continue;
-            const d13 = lp.metas[eid].makeDescW13(slot_va);
-            const d3_opt = lp.metas[eid].makeDescW3(slot_va);
-            const d2 = lp.metas[eid].makeDescW2(slot_va);
-            if (self.device) |dev| {
-                if (lp.descs_w13_buf) |b13| {
-                    const off = lp.descs_w13_offset + @as(usize, eid) * desc_sz;
-                    try writeDescTable(dev, b13, off, std.mem.asBytes(&d13), &last_write);
-                }
-                if (d3_opt) |d3| {
-                    if (lp.descs_w3_buf) |b3| {
-                        const off = lp.descs_w3_offset + @as(usize, eid) * desc_sz;
-                        try writeDescTable(dev, b3, off, std.mem.asBytes(&d3), &last_write);
-                    }
-                }
-                if (lp.descs_w2_buf) |b2| {
-                    const off = lp.descs_w2_offset + @as(usize, eid) * desc_sz;
-                    try writeDescTable(dev, b2, off, std.mem.asBytes(&d2), &last_write);
-                }
-            } else {
-                if (lp.emu_descs_w13) |e13| e13[eid] = d13;
-                if (d3_opt) |d3| {
-                    if (lp.emu_descs_w3) |e3| e3[eid] = d3;
-                }
-                if (lp.emu_descs_w2) |e2| e2[eid] = d2;
-            }
-            lp.cached_slot_va[eid] = slot_va;
-        }
-        try flushDescBar(self.device, last_write);
-    }
-
-    /// Advisory lookahead H2D prefetch for predicted `layer_idx` experts on `q_copy`.
-    /// Never pins or alters computation results.
-    pub fn prefetchLayerExperts(
-        self: *Inkling2ExpertPager,
-        layer_idx: usize,
-        pred_ids: []const u32,
-    ) !void {
-        const lp = &self.layers[layer_idx];
-        self.unpinLayer(layer_idx);
-        lp.prefetched_eids.clearRetainingCapacity();
-
-        for (pred_ids) |eid| {
-            if (eid >= self.num_experts) continue;
-            if (containsU32(lp.prefetched_eids.items, eid)) continue;
-            if (lp.prefetched_eids.items.len >= lp.pool.cfg.num_vram_slots) break;
-            try lp.prefetched_eids.append(self.allocator, eid);
-        }
-        const started_n = try lp.pool.prefetchManyH2D(lp.prefetched_eids.items);
-        self.lookahead_prefetches += started_n;
+    pub fn prefetchLayerExperts(self: *Inkling2ExpertPager, layer_idx: usize, pred_ids: []const u32) !void {
+        return self.core.prefetchLayerExperts(layer_idx, pred_ids);
     }
 
     pub fn snapshotStats(self: *const Inkling2ExpertPager) Inkling2OffloadStats {
-        var s = Inkling2OffloadStats{ .lookahead_hits = self.lookahead_hits };
-        for (self.layers) |lp| {
-            s.hits_vram += lp.pool.stats.hits_vram;
-            s.misses_h2d += lp.pool.stats.misses_h2d;
-            s.prefetches_issued += lp.pool.stats.prefetches_issued;
-            s.evictions_clean += lp.pool.stats.evictions_clean;
-            s.evictions_dirty_d2h += lp.pool.stats.evictions_dirty_d2h;
-            s.bytes_h2d += lp.pool.stats.bytes_h2d;
-            s.bytes_disk_read += lp.pool.stats.bytes_disk_read;
-        }
-        return s;
+        return self.core.snapshotStats();
     }
 };
 
@@ -935,7 +597,7 @@ test "Inkling2ExpertPager 4-layer HI2BLOB1 knapsack slots + split w1/w3/w2 descr
     const active0 = [_]u32{ 0, 3, 7, 15 };
     try pager.prepareLayerExperts(0, &active0, null);
     for (active0) |eid| {
-        const exp_va = pager.layers[0].pool.vramSlotVa(pager.layers[0].pool.entries[eid].vram_slot);
+        const exp_va = pager.core.layers[0].pool.vramSlotVa(pager.core.layers[0].pool.entries[eid].vram_slot);
         try std.testing.expectEqual(exp_va, d1_emu[0][eid].w_i3_va);
         try std.testing.expect(d3_emu[0][eid].w_i3_va > d1_emu[0][eid].w_i3_va);
         try std.testing.expect(d2_emu[0][eid].w_i3_va > d3_emu[0][eid].w_i3_va);

@@ -78,7 +78,7 @@ fn runMoeScenario(
     var lookahead_prefetches: u64 = 0;
     if (eng.w.expert_pager) |*ep| {
         stats = ep.snapshotStats();
-        lookahead_prefetches = ep.lookahead_prefetches;
+        lookahead_prefetches = stats.?.lookahead_prefetches;
     }
 
     return .{
@@ -353,16 +353,16 @@ fn runTestInkling2MoeOffload(
     ep.unpinAllLayers();
 
     const st = ep.snapshotStats();
-    if (st.evictions_dirty_d2h != 0 or st.misses_h2d == 0 or st.bytes_disk_read == 0 or st.evictions_clean == 0 or ep.lookahead_prefetches == 0) {
+    if (st.evictions_dirty_d2h != 0 or st.misses_h2d == 0 or st.bytes_disk_read == 0 or st.evictions_clean == 0 or st.lookahead_prefetches == 0) {
         try out.print(
             "[FAIL] inkling2_moe_offload_stats: dirty_d2h={d} misses_h2d={d} disk_read={d} evict_clean={d} lookahead_pref={d}\n",
-            .{ st.evictions_dirty_d2h, st.misses_h2d, st.bytes_disk_read, st.evictions_clean, ep.lookahead_prefetches },
+            .{ st.evictions_dirty_d2h, st.misses_h2d, st.bytes_disk_read, st.evictions_clean, st.lookahead_prefetches },
         );
         return error.VerificationFailed;
     }
 
     try out.print(
         "[PASS] inkling2_moe_offload_3tier (tokens={d}/{d} parity=exact, hits={d}, misses_h2d={d}, lookahead_pref={d}, lookahead_hits={d}, evict_clean={d}, bytes_disk_read={d}, kv_leaks=0)\n",
-        .{ off_toks.len, base_toks.len, st.hits_vram, st.misses_h2d, ep.lookahead_prefetches, st.lookahead_hits, st.evictions_clean, st.bytes_disk_read },
+        .{ off_toks.len, base_toks.len, st.hits_vram, st.misses_h2d, st.lookahead_prefetches, st.lookahead_hits, st.evictions_clean, st.bytes_disk_read },
     );
 }

@@ -110,18 +110,7 @@ pub fn preadExactFd(fd: linux.fd_t, dst: []u8, offset: u64) !void {
     return util.common.preadExactFd(fd, dst, offset);
 }
 
-pub fn pwriteExactFd(fd: linux.fd_t, src: []const u8, offset: u64) !void {
-    var off: usize = 0;
-    while (off < src.len) {
-        const rc = linux.pwrite(fd, src[off..].ptr, src.len - off, @intCast(offset + off));
-        const err = linux.errno(rc);
-        if (err == .INTR) continue;
-        if (err != .SUCCESS) return error.WriteFailed;
-        const n: usize = rc;
-        if (n == 0) return error.WriteFailed;
-        off += n;
-    }
-}
+pub const pwriteExactFd = util.common.pwriteExactFd;
 
 /// Reusable `io_uring` helper (`QD=32..64`) with `IORING_REGISTER_BUFFERS` fixed-buffer support
 /// in <= 1 GiB chunks and automatic fallback to `pread`/`pwrite` if `IoUring.init` fails.
@@ -502,25 +491,6 @@ pub const VirtualPagePool = struct {
         e.transfer = .idle;
         e.dirty = dirty;
         e.ram_slot = ram_slot;
-    }
-
-    pub fn bindVramPage(self: *VirtualPagePool, page_id: PageId, dirty: bool) !u32 {
-        std.debug.assert(page_id < self.cfg.num_pages);
-        const e = &self.entries[page_id];
-        if (e.vram_slot != NONE) {
-            e.tier = .vram;
-            e.dirty = e.dirty or dirty;
-            self.touch(page_id);
-            return e.vram_slot;
-        }
-        const slot = try self.allocOrEvictVramSlot();
-        e.tier = .vram;
-        e.transfer = .idle;
-        e.dirty = dirty;
-        e.vram_slot = slot;
-        self.vram_slots[slot].page_id = page_id;
-        self.slruInsertProbHead(slot);
-        return slot;
     }
 
     pub fn bindDiskPage(self: *VirtualPagePool, page_id: PageId, disk_offset: u64) void {

@@ -207,14 +207,7 @@ void hix2_v5_unrot_out_128(Hix2UnrotOut128Args args) {
     }
 }
 
-__device__ __forceinline__ uint16_t v5_scale_to_f16(int32_t acc, float rs, float xs) {
-    float prod = static_cast<float>(acc) * (rs * xs);
-    // Optimization barrier prevents LLVM from contracting acc1..3 / GEMM into
-    // single-rounded v_fma_mixlo_f16 while leaving hoisted acc0 double-rounded
-    // (v_mul_f32 + v_cvt_f16_f32), guaranteeing bitwise-identical chunked prefill.
-    asm volatile("" : "+v"(prod));
-    return hix2_f2h_bits(prod);
-}
+#define v5_scale_to_f16 hix2_v5_scale_to_f16
 
 // ---------------------------------------------------------------------------
 // 3. Zero-LDS Decode GEMV A8 (R_GROUP=64 uniform blocks, sdot4, plain8 + 2/3/4b)

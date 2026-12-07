@@ -1,6 +1,7 @@
 #include "hix2_abi.h"
 #include "hix2_fwht.h"
 #include "hix2_hi2_v4.h"
+#include "hix2_mega_sync.h"
 
 static constexpr int kWave = 32;
 static constexpr int kMegaThreads = 256;
@@ -32,16 +33,13 @@ static_assert(kRecBytesI8 == kHeadDim + 4u * (kHeadDim >> 5), "INT8 per-32 head 
 #define v_perm_u32 hix2_v_perm_u32
 #define decode_i3_pair hix2_decode_i3_pair
 #define fwht128_wave32_regs hix2_fwht128_wave32_regs
+#define store_slc_f32 hix2_store_nt_f32
 
 __device__ __forceinline__ float rademacher_sign(uint32_t col_idx) {
     return hix2_rademacher_sign(kSeedCol, col_idx);
 }
 
 __device__ __forceinline__ void store_slc_u16(uint16_t* p, uint16_t v) {
-    __builtin_nontemporal_store(v, p);
-}
-
-__device__ __forceinline__ void store_slc_f32(float* p, float v) {
     __builtin_nontemporal_store(v, p);
 }
 
@@ -550,30 +548,13 @@ __device__ __forceinline__ void fwht128_wave(
     fwht128_butterfly_store(a, y, base_c, lane);
 }
 
-__device__ __forceinline__ uint32_t phase_u32(uint32_t x) {
-    asm volatile("" : "+v"(x));
-    return x;
-}
-
-__device__ __forceinline__ uint32_t uniform_u32(uint32_t v) {
-    uint32_t u = __builtin_amdgcn_readfirstlane(v);
-    asm volatile("" : "+s"(u));
-    return u;
-}
-
-__device__ __forceinline__ uint64_t lds_uniform_u64(uint64_t v) {
-    uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v));
-    uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v >> 32));
-    asm volatile("" : "+s"(lo), "+s"(hi));
-    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
-}
+#define phase_u32 hix2_phase_u32
+#define uniform_u32 hix2_uniform_u32<true>
+#define lds_uniform_u64 hix2_uniform_u64<true>
+#define partition_ctas hix2_partition_ctas
 
 __device__ __forceinline__ const Hix2MegaState* uniform_st(uint64_t state_va) {
-    uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(state_va));
-    uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(state_va >> 32));
-    asm volatile("" : "+s"(lo), "+s"(hi));
-    const uint64_t u_va = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
-    return reinterpret_cast<const Hix2MegaState*>(u_va);
+    return reinterpret_cast<const Hix2MegaState*>(hix2_uniform_u64(state_va));
 }
 
 __device__ __forceinline__ const Hix2LayerDesc* uniform_lay(
@@ -583,82 +564,9 @@ __device__ __forceinline__ const Hix2LayerDesc* uniform_lay(
     return reinterpret_cast<const Hix2LayerDesc*>(lds_uniform_u64(reinterpret_cast<uint64_t>(lay)));
 }
 
-__device__ __forceinline__ void partition_ctas(
-    uint32_t cta,
-    uint32_t mega_ctas,
-    uint32_t n_groups,
-    uint32_t& grp,
-    uint32_t& local_cta,
-    uint32_t& grp_ctas) {
-    const uint32_t base = uniform_u32(mega_ctas / n_groups);
-    const uint32_t rem = uniform_u32(mega_ctas - base * n_groups);
-    const uint32_t big_total = uniform_u32(rem * (base + 1u));
-    if (cta < big_total) {
-        grp = uniform_u32(cta / (base + 1u));
-        local_cta = uniform_u32(cta - grp * (base + 1u));
-        grp_ctas = uniform_u32(base + 1u);
-    } else {
-        const uint32_t off = uniform_u32(cta - big_total);
-        grp = uniform_u32(rem + off / base);
-        local_cta = uniform_u32(off - (grp - rem) * base);
-        grp_ctas = base;
-    }
-}
-
 template <bool InvCaches = true>
 __device__ __forceinline__ void mega_grid_sync(uint64_t state_va, uint32_t* lds_step_gen) {
-    const Hix2MegaState* __restrict__ st = uniform_st(state_va);
-    const uint32_t raw_mc = st->mega_ctas;
-    const uint32_t mega_ctas = uniform_u32((raw_mc != 0u) ? raw_mc : HIX2_MEGA_CTAS);
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t next_gen = (*lds_step_gen) + 1u;
-
-    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
-    __syncthreads();
-    if (tid == 0u) {
-        using global_u32_ptr = uint32_t __attribute__((address_space(1))) *;
-        global_u32_ptr ctr = reinterpret_cast<global_u32_ptr>(st->barrier_ctr_va);
-        global_u32_ptr gen = reinterpret_cast<global_u32_ptr>(st->barrier_gen_va);
-        const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED);
-        if (ticket + 1u == next_gen * mega_ctas) {
-#if defined(HIX2_RDNA2)
-            asm volatile(
-                "global_store_dword %0, %1, off glc\n\t"
-                "s_waitcnt_vscnt null, 0"
-                :: "v"(gen), "v"(next_gen) : "memory");
-#elif defined(HIX2_RDNA3)
-            asm volatile(
-                "global_store_b32 %0, %1, off glc\n\t"
-                "s_waitcnt_vscnt null, 0"
-                :: "v"(gen), "v"(next_gen) : "memory");
-#endif
-        } else {
-            while (true) {
-                uint32_t cur_g;
-#if defined(HIX2_RDNA2)
-                asm volatile(
-                    "global_load_dword %0, %1, off glc dlc\n\t"
-                    "s_waitcnt vmcnt(0)"
-                    : "=v"(cur_g) : "v"(gen) : "memory");
-#elif defined(HIX2_RDNA3)
-                asm volatile(
-                    "global_load_b32 %0, %1, off glc dlc\n\t"
-                    "s_waitcnt vmcnt(0)"
-                    : "=v"(cur_g) : "v"(gen) : "memory");
-#endif
-                if (static_cast<int32_t>(cur_g - next_gen) >= 0) break;
-                __builtin_amdgcn_s_sleep(1);
-            }
-        }
-        *lds_step_gen = next_gen;
-        if constexpr (InvCaches) {
-            asm volatile("buffer_gl1_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
-        }
-    }
-    __syncthreads();
-    if constexpr (InvCaches) {
-        asm volatile("buffer_gl0_inv\n\ts_dcache_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
-    }
+    hix2_mega_grid_sync<Hix2MegaState, InvCaches, HIX2_MEGA_CTAS>(state_va, lds_step_gen);
 }
 
 __device__ __forceinline__ void mega_p2p_begin_seq(

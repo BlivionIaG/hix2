@@ -1,5 +1,7 @@
 #include "hix2_abi.h"
 #include "hix2_hi2_v5.h"
+#include "hix2_mega_sync.h"
+#include "hix2_qwen4.h"
 
 static constexpr int kMegaThreads = 256;
 static constexpr int kMegaWaves = 8;
@@ -7,39 +9,18 @@ static constexpr int kMegaWaves = 8;
 #define L_PTR(T) T*
 #define L_CPTR(T) const T*
 
+#define uniform_u32 hix2_uniform_u32<false>
+#define uniform_u64 hix2_uniform_u64<false>
+#define phase_u32 hix2_phase_u32
+#define block_sum_256 hix2_block_sum_256_f32
+#define v5_scale_to_f16 hix2_v5_scale_to_f16
+#define apply_partial_neox_rope_128 hix2_apply_partial_neox_rope_128
+#define nonneg_f32_to_u32 hix2_nonneg_f32_to_u32
+
 namespace {
 
-__device__ __forceinline__ uint32_t uniform_u32(uint32_t v) {
-    return __builtin_amdgcn_readfirstlane(v);
-}
-
-__device__ __forceinline__ uint64_t uniform_u64(uint64_t v) {
-    uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v));
-    uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v >> 32));
-    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
-}
-
-__device__ __forceinline__ uint32_t phase_u32(uint32_t x) {
-    asm volatile("" : "+v"(x));
-    return x;
-}
-
 __device__ __forceinline__ G_CPTR(Hix2Qwen4MegaState) uniform_st(uint64_t state_va) {
-    return reinterpret_cast<G_CPTR(Hix2Qwen4MegaState)>(uniform_u64(state_va));
-}
-
-__device__ __forceinline__ float block_sum_256(float v, L_PTR(float) lds_red) {
-    v = hix2_wave_sum_f32(v);
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t lane = tid & 31u;
-    const uint32_t wave = tid >> 5;
-    __syncthreads();
-    if (lane == 0u) lds_red[wave] = v;
-    __syncthreads();
-    float acc = 0.0f;
-    #pragma unroll
-    for (int w = 0; w < 8; ++w) acc += lds_red[w];
-    return acc;
+    return reinterpret_cast<G_CPTR(Hix2Qwen4MegaState)>(hix2_uniform_u64<false>(state_va));
 }
 
 __device__ __forceinline__ float block_sum_128_half(
@@ -49,12 +30,7 @@ __device__ __forceinline__ float block_sum_128_half(
     uint32_t lane,
     L_PTR(float) lds_red_4) {
     (void)half;
-    v = hix2_wave_sum_f32(v);
-    if (lane == 0u) lds_red_4[wave_in_half] = v;
-    __syncthreads();
-    const float sum = lds_red_4[0] + lds_red_4[1] + lds_red_4[2] + lds_red_4[3];
-    __syncthreads();
-    return sum;
+    return hix2_block_sum_128_f32(v, static_cast<int>(wave_in_half), static_cast<int>(lane), lds_red_4);
 }
 
 __device__ __forceinline__ void dense_gemv_f16_lds(
@@ -85,56 +61,7 @@ template <bool InvCaches = true>
 __device__ __forceinline__ void mega_grid_sync(
     uint64_t state_va,
     L_PTR(uint32_t) lds_step_gen) {
-    G_CPTR(Hix2Qwen4MegaState) st = uniform_st(state_va);
-    const uint32_t mega_ctas = uniform_u32(st->mega_ctas);
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t next_gen = (*lds_step_gen) + 1u;
-
-    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
-    __syncthreads();
-    if (tid == 0u) {
-        G_PTR(uint32_t) ctr = reinterpret_cast<G_PTR(uint32_t)>(st->barrier_ctr_va);
-        G_PTR(uint32_t) gen = reinterpret_cast<G_PTR(uint32_t)>(st->barrier_gen_va);
-        const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED);
-        if (ticket + 1u == next_gen * mega_ctas) {
-#if defined(HIX2_RDNA2)
-            asm volatile(
-                "global_store_dword %0, %1, off glc\n\t"
-                "s_waitcnt_vscnt null, 0"
-                :: "v"(gen), "v"(next_gen) : "memory");
-#elif defined(HIX2_RDNA3)
-            asm volatile(
-                "global_store_b32 %0, %1, off glc\n\t"
-                "s_waitcnt_vscnt null, 0"
-                :: "v"(gen), "v"(next_gen) : "memory");
-#endif
-        } else {
-            while (true) {
-                uint32_t cur_g;
-#if defined(HIX2_RDNA2)
-                asm volatile(
-                    "global_load_dword %0, %1, off glc dlc\n\t"
-                    "s_waitcnt vmcnt(0)"
-                    : "=v"(cur_g) : "v"(gen) : "memory");
-#elif defined(HIX2_RDNA3)
-                asm volatile(
-                    "global_load_b32 %0, %1, off glc dlc\n\t"
-                    "s_waitcnt vmcnt(0)"
-                    : "=v"(cur_g) : "v"(gen) : "memory");
-#endif
-                if (static_cast<int32_t>(cur_g - next_gen) >= 0) break;
-                __builtin_amdgcn_s_sleep(1);
-            }
-        }
-        *lds_step_gen = next_gen;
-        if constexpr (InvCaches) {
-            asm volatile("buffer_gl1_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
-        }
-    }
-    __syncthreads();
-    if constexpr (InvCaches) {
-        asm volatile("buffer_gl0_inv\n\ts_dcache_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
-    }
+    hix2_mega_grid_sync<Hix2Qwen4MegaState, InvCaches, 0u, false>(state_va, lds_step_gen);
 }
 
 __device__ __forceinline__ void qwen4_fwht_rot_lds(
@@ -302,12 +229,6 @@ __device__ __forceinline__ void qwen4_v5_fwht_quant_desc(
         HIX2_ACT_SWIGLU_NONE, d->col_off, lds_fwht_flat, s_am);
 }
 
-__device__ __forceinline__ uint16_t v5_scale_to_f16(int32_t acc, float rs, float xs) {
-    float prod = static_cast<float>(acc) * (rs * xs);
-    asm volatile("" : "+v"(prod));
-    return hix2_f2h_bits(prod);
-}
-
 __device__ __forceinline__ float qwen4_v5_gemv_block64(
     uint64_t x_i8_va,
     uint64_t x_sc_va,
@@ -467,41 +388,6 @@ __device__ __forceinline__ bool v5_quant_matches(uint64_t a_va, uint64_t b_va) {
            a->rot_in == b->rot_in &&
            a->col_off == b->col_off &&
            a->inv_col_scale_va == b->inv_col_scale_va;
-}
-
-__device__ __forceinline__ void apply_partial_neox_rope_128(
-    L_CPTR(float) s_in,
-    uint32_t dim,
-    uint32_t tid,
-    uint32_t pos,
-    uint32_t rotary_dim,
-    float rope_theta,
-    float& out0,
-    float& out1) {
-    const uint32_t half = rotary_dim >> 1;
-    if (tid < half) {
-        const float freq = powf(rope_theta, -2.0f * static_cast<float>(tid) / static_cast<float>(rotary_dim));
-        const float ang = static_cast<float>(pos) * freq;
-        const float cs = cosf(ang);
-        const float sn = sinf(ang);
-        out0 = s_in[tid] * cs - s_in[tid + half] * sn;
-    } else if (tid < rotary_dim) {
-        const uint32_t j = tid - half;
-        const float freq = powf(rope_theta, -2.0f * static_cast<float>(j) / static_cast<float>(rotary_dim));
-        const float ang = static_cast<float>(pos) * freq;
-        const float cs = cosf(ang);
-        const float sn = sinf(ang);
-        out0 = s_in[j] * sn + s_in[j + half] * cs;
-    } else {
-        out0 = s_in[tid];
-    }
-    if (dim > 128u) {
-        out1 = s_in[tid + 128u];
-    }
-}
-
-__device__ __forceinline__ uint32_t nonneg_f32_to_u32(float v) {
-    return (v <= 0.0f) ? 0u : __builtin_bit_cast(uint32_t, v);
 }
 
 __device__ __forceinline__ void qwen4_hc_sublayer_in(
