@@ -2077,7 +2077,12 @@ pub const Qwen4Engine = struct {
         eng.ple_worker.w = &eng.w;
         eng.ple_worker.disk_reader = if (eng.disk_ple_reader) |*dr| dr else null;
         eng.setEosTokens(mc.eosTokenSlice());
-        if (cfg.enable_megakernel and eng.w.expert_pager == null) {
+        if (cfg.enable_megakernel and
+            eng.w.expert_pager == null and
+            cfg.kv_mode == .fp16 and
+            eng.qsa_ws == null and
+            cfg.qsa_ws_indexer_budget_override == 0)
+        {
             errdefer if (eng.mega_worker) |*mw| mw.deinit(true);
             try eng.initMegaWorker();
         }
