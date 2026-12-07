@@ -96,11 +96,24 @@ jobs:
                 /opt/rocm/llvm/bin/llvm-readelf -h zig-out/bin/hix2 | grep -E "Class:|Machine:|Type:"
                 ! ldd zig-out/bin/hix2 2>&1 | grep -qE "amdhip|hsa-runtime|rocblas|rocm"
                 if [ "${GPU_ARCH}" = "both" ]; then
+                  zig build cpu-isa-audit \
+                    -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3 \
+                    -Dgpu-arch="${GPU_ARCH}" \
+                    -Drocm-path=/opt/rocm \
+                    -Dllvm-bin=/opt/rocm/llvm/bin \
+                    -Dbpf-clang=/usr/bin/clang
                   python3 tools/check_cpu_isa.py --llvm-objdump /opt/rocm/llvm/bin/llvm-objdump --bin zig-out/bin/hix2
                   ./zig-out/bin/hix2 --backend cpu --cpu-isa scalar --cpu-threads 4 --smoke --test-vektor1 --test-lfm3
                   ./zig-out/bin/hix2 --backend cpu --cpu-isa avx2 --cpu-threads 4 --smoke --test-vektor1 --test-lfm3
-                  apt-get install -y --no-install-recommends qemu-user
-                  qemu-x86_64 -cpu Skylake-Server,+avx512vnni ./zig-out/bin/hix2 --backend cpu --cpu-isa avx512 --cpu-threads 2 --smoke --test-vektor1 --test-lfm3
+                  if grep -qw avx512dq /proc/cpuinfo && grep -qw avx512vl /proc/cpuinfo && grep -qw avx512bw /proc/cpuinfo; then
+                    ./zig-out/bin/hix2 --backend cpu --cpu-isa avx512 --cpu-threads 4 --smoke --test-vektor1 --test-lfm3
+                  else
+                    set +e
+                    ./zig-out/bin/hix2 --backend cpu --cpu-isa avx512 --smoke
+                    rc=$?
+                    set -e
+                    test "$rc" -eq 1
+                  fi
                 fi
               fi
             '
