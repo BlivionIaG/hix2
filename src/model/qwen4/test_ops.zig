@@ -2300,6 +2300,7 @@ fn testSoftcapArgmaxMultiWgSuite(
             .part_val_va = pv_d.va,
             .part_idx_va = pi_d.va,
             .out_tok_va = tok2_d.va,
+            .out_val_va = 0,
             .num_parts = n_parts,
             .pad = 0,
         };

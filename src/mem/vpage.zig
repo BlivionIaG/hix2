@@ -1,5 +1,7 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
+const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../hal/hal.zig");
 
@@ -313,6 +315,14 @@ pub const DirectIoRing = struct {
 /// SLRU eviction, AQL/HIP signal pin-guards, and cross-queue async DMA overlap.
 /// Supports both KV blocks and MoE expert slabs without touching compute kernels.
 pub const VirtualPagePool = struct {
+    pub const BLIT_DESC_RING_CAP: usize = 256;
+
+    const InflightBatch = struct {
+        sig: hal.Signal,
+        page_start: usize,
+        page_count: usize,
+    };
+
     allocator: std.mem.Allocator,
     device: ?hal.DeviceHAL,
     q_copy: ?hal.QueueHandle,
@@ -321,6 +331,9 @@ pub const VirtualPagePool = struct {
 
     vram_buf: ?hal.GpuBuf = null,
     ram_buf: ?hal.GpuBuf = null,
+    blit_desc_buf: ?hal.GpuBuf = null,
+    blit_desc_pos: usize = 0,
+    io_ring: ?DirectIoRing = null,
     host_vram_emu: ?[]u8 = null,
     host_ram_emu: ?[]align(DISK_ALIGN) u8 = null,
 
@@ -331,6 +344,8 @@ pub const VirtualPagePool = struct {
     ram_free: []u32,
     ram_free_len: usize,
     inflight_pages: std.ArrayList(u32) = .empty,
+    inflight_batches: std.ArrayList(InflightBatch) = .empty,
+    inflight_batch_pages: std.ArrayList(u32) = .empty,
 
     prob_head: u32 = NONE,
     prob_tail: u32 = NONE,
@@ -392,6 +407,8 @@ pub const VirtualPagePool = struct {
             if (ram_bytes > 0) {
                 self.ram_buf = try dev.allocMem(cfg.dev_idx, ram_bytes, .host_pinned);
             }
+            errdefer if (self.ram_buf) |rb| dev.freeMem(rb);
+            self.blit_desc_buf = try dev.allocMem(cfg.dev_idx, BLIT_DESC_RING_CAP * @sizeOf(abi.Hix2BlitDesc), .host_pinned);
         } else {
             self.host_vram_emu = try allocator.alloc(u8, vram_bytes);
             errdefer if (self.host_vram_emu) |hv| allocator.free(hv);
@@ -402,13 +419,25 @@ pub const VirtualPagePool = struct {
                 self.host_ram_emu = hre;
             }
         }
+        if (cfg.disk_fd != null) {
+            var ring = DirectIoRing.init(allocator);
+            const reg_base: ?[*]u8 = if (self.ram_buf) |rb| rb.host_ptr else if (self.host_ram_emu) |hr| hr.ptr else null;
+            if (reg_base) |base| {
+                ring.registerBuffer(base, ram_bytes);
+            }
+            self.io_ring = ring;
+        }
         return self;
     }
 
     pub fn deinit(self: *VirtualPagePool) void {
         self.drainAll() catch {};
+        if (self.io_ring) |*ir| ir.deinit();
         self.inflight_pages.deinit(self.allocator);
+        self.inflight_batches.deinit(self.allocator);
+        self.inflight_batch_pages.deinit(self.allocator);
         if (self.device) |dev| {
+            if (self.blit_desc_buf) |db| dev.freeMem(db);
             if (self.ram_buf) |rb| dev.freeMem(rb);
             if (self.vram_buf) |vb| dev.freeMem(vb);
         } else {
@@ -638,6 +667,46 @@ pub const VirtualPagePool = struct {
         }
     }
 
+    fn completeBatch(self: *VirtualPagePool, batch_idx: usize) void {
+        const b = self.inflight_batches.items[batch_idx];
+        if (self.device) |dev| dev.freeSignal(self.cfg.dev_idx, b.sig);
+        const pages = self.inflight_batch_pages.items[b.page_start .. b.page_start + b.page_count];
+        for (pages) |pid| {
+            const e = &self.entries[pid];
+            e.inflight_sig = null;
+            if (e.transfer == .h2d) {
+                e.transfer = .idle;
+                e.tier = .vram;
+                if (e.vram_slot != NONE and self.vram_slots[e.vram_slot].seg == .none) {
+                    self.slruInsertProbHead(e.vram_slot);
+                }
+            }
+        }
+        _ = self.inflight_batches.swapRemove(batch_idx);
+        if (self.inflight_batches.items.len == 0) {
+            self.inflight_batch_pages.clearRetainingCapacity();
+        }
+    }
+
+    fn waitBatchTransfer(self: *VirtualPagePool, batch_idx: usize) !void {
+        if (self.device) |dev| {
+            const q = self.q_copy orelse return error.InvalidGpu;
+            var sig = self.inflight_batches.items[batch_idx].sig;
+            try dev.waitSignal(q, &sig, 30_000_000_000);
+        }
+        self.completeBatch(batch_idx);
+    }
+
+    fn findBatchForPage(self: *const VirtualPagePool, page_id: PageId) ?usize {
+        for (self.inflight_batches.items, 0..) |b, bi| {
+            const pages = self.inflight_batch_pages.items[b.page_start .. b.page_start + b.page_count];
+            for (pages) |pid| {
+                if (pid == page_id) return bi;
+            }
+        }
+        return null;
+    }
+
     /// Reaps any finished async H2D/D2H transfers without blocking.
     pub fn pollCompletions(self: *VirtualPagePool) void {
         const dev = self.device orelse return;
@@ -657,11 +726,26 @@ pub const VirtualPagePool = struct {
                 i += 1;
             }
         }
+        var bi: usize = 0;
+        while (bi < self.inflight_batches.items.len) {
+            var sig = self.inflight_batches.items[bi].sig;
+            if (dev.pollSignal(&sig)) {
+                self.completeBatch(bi);
+            } else {
+                bi += 1;
+            }
+        }
     }
 
     fn waitPageTransfer(self: *VirtualPagePool, page_id: PageId) !void {
         const e = &self.entries[page_id];
         if (e.transfer == .idle) return;
+        if (e.inflight_sig == null) {
+            if (self.findBatchForPage(page_id)) |bi| {
+                try self.waitBatchTransfer(bi);
+                return;
+            }
+        }
         if (self.device) |dev| {
             if (e.inflight_sig) |*sig| {
                 const q = self.q_copy orelse return error.InvalidGpu;
@@ -681,6 +765,9 @@ pub const VirtualPagePool = struct {
         while (self.inflight_pages.items.len > 0) {
             const pid = self.inflight_pages.items[self.inflight_pages.items.len - 1];
             try self.waitPageTransfer(pid);
+        }
+        while (self.inflight_batches.items.len > 0) {
+            try self.waitBatchTransfer(self.inflight_batches.items.len - 1);
         }
     }
 
@@ -722,11 +809,16 @@ pub const VirtualPagePool = struct {
         const cand = self.findEvictCandidateInSeg(self.prob_tail) orelse
             self.findEvictCandidateInSeg(self.prot_tail) orelse blk: {
             // Drain an idle-able in-flight H2D transfer if all remaining pages are busy/pinned.
+            var waited = false;
             for (self.inflight_pages.items) |pid| {
                 if (self.entries[pid].transfer == .h2d and self.entries[pid].pin_count == 0) {
                     try self.waitPageTransfer(pid);
+                    waited = true;
                     break;
                 }
+            }
+            if (!waited and self.inflight_batches.items.len > 0) {
+                try self.waitBatchTransfer(0);
             }
             break :blk self.findEvictCandidateInSeg(self.prob_tail) orelse
                 self.findEvictCandidateInSeg(self.prot_tail) orelse
@@ -950,6 +1042,269 @@ pub const VirtualPagePool = struct {
         }
 
         return self.vramSlotVa(e.vram_slot);
+    }
+
+    fn stageMissingFromDiskBatch(self: *VirtualPagePool, page_ids: []const PageId) !void {
+        const fd = self.cfg.disk_fd orelse return;
+        var ops = std.ArrayList(DirectIoRing.IoOp).empty;
+        defer ops.deinit(self.allocator);
+        var staged_pids = std.ArrayList(PageId).empty;
+        defer staged_pids.deinit(self.allocator);
+
+        errdefer {
+            for (staged_pids.items) |spid| {
+                const se = &self.entries[spid];
+                if (se.ram_slot != NONE) {
+                    self.freeRamSlot(se.ram_slot);
+                    se.ram_slot = NONE;
+                    if (se.tier == .ram) se.tier = .disk;
+                }
+            }
+        }
+
+        for (page_ids) |pid| {
+            const e = &self.entries[pid];
+            if (e.tier == .vram or e.transfer != .idle or e.ram_slot != NONE) continue;
+            if (!e.has_disk) return error.InvalidArgs;
+            if (self.ram_free_len == 0) self.reclaimCleanRamSlot();
+            const rslot = try self.allocRamSlot();
+            errdefer self.freeRamSlot(rslot);
+            const dst = self.ramSlotSlice(rslot) orelse return error.Unsupported;
+            e.ram_slot = rslot;
+            if (e.tier == .disk) e.tier = .ram;
+            try staged_pids.append(self.allocator, pid);
+            try ops.append(self.allocator, .{
+                .op = .read,
+                .buf = dst.ptr,
+                .len = dst.len,
+                .offset = e.disk_offset,
+            });
+        }
+        if (ops.items.len == 0) return;
+        if (self.io_ring) |*ir| {
+            try ir.submitAndWaitBatch(fd, ops.items);
+        } else {
+            for (ops.items) |op| {
+                try preadExactFd(fd, op.buf[0..op.len], op.offset);
+            }
+        }
+        self.stats.bytes_disk_read += ops.items.len * self.cfg.page_bytes;
+    }
+
+    fn submitBatchedH2dDescs(
+        self: *VirtualPagePool,
+        pids: []const PageId,
+        descs: []const abi.Hix2BlitDesc,
+        out_sigs: ?*std.ArrayList(hal.Signal),
+    ) !void {
+        if (descs.len == 0) return;
+        const dev = self.device orelse return;
+        const q = self.q_copy orelse return error.InvalidGpu;
+        const desc_buf = self.blit_desc_buf orelse return error.OutOfMemory;
+        const hp = desc_buf.host_ptr orelse return error.Unsupported;
+        const ring: [*]abi.Hix2BlitDesc = @ptrCast(@alignCast(hp));
+
+        var pos: usize = 0;
+        while (pos < descs.len) {
+            const take = @min(descs.len - pos, BLIT_DESC_RING_CAP);
+            if (self.blit_desc_pos + take > BLIT_DESC_RING_CAP) {
+                try self.drainAll();
+                self.blit_desc_pos = 0;
+            }
+            const start = self.blit_desc_pos;
+            @memcpy(ring[start .. start + take], descs[pos .. pos + take]);
+            if (comptime builtin.cpu.arch == .x86_64) {
+                asm volatile ("sfence" ::: .{ .memory = true });
+            }
+            const descs_va = desc_buf.va + @as(u64, start) * @sizeOf(abi.Hix2BlitDesc);
+            self.blit_desc_pos = start + take;
+
+            var sig = try dev.allocSignal(self.cfg.dev_idx);
+            errdefer dev.freeSignal(self.cfg.dev_idx, sig);
+            try dev.submitCopyBatchAsync(q, descs_va, 0, @intCast(take), &sig);
+
+            const b_start = self.inflight_batch_pages.items.len;
+            try self.inflight_batch_pages.appendSlice(self.allocator, pids[pos .. pos + take]);
+            try self.inflight_batches.append(self.allocator, .{
+                .sig = sig,
+                .page_start = b_start,
+                .page_count = take,
+            });
+            for (pids[pos .. pos + take]) |pid| {
+                const e = &self.entries[pid];
+                e.transfer = .h2d;
+                e.inflight_sig = null;
+            }
+            if (out_sigs) |ws| {
+                try ws.append(self.allocator, sig);
+            }
+            pos += take;
+        }
+    }
+
+    fn appendUniqueSig(self: *VirtualPagePool, wait_sigs: *std.ArrayList(hal.Signal), sig: hal.Signal) !void {
+        for (wait_sigs.items) |s| {
+            if (s.handle_va == sig.handle_va) return;
+        }
+        try wait_sigs.append(self.allocator, sig);
+    }
+
+    /// Guarantees every page in `page_ids` is mapped in VRAM and visible to `q_compute`,
+    /// batching Tier-3 disk reads via `DirectIoRing`, H2D copies into 1 `submitCopyBatchAsync`,
+    /// and emitting 1 hardware barrier on `q_compute`. Writes each page's VRAM VA into `out_vas`.
+    pub fn ensureManyResident(
+        self: *VirtualPagePool,
+        page_ids: []const PageId,
+        q_compute: ?hal.QueueHandle,
+        out_vas: []u64,
+    ) !void {
+        std.debug.assert(page_ids.len == out_vas.len);
+        if (page_ids.len == 0) return;
+
+        self.pollCompletions();
+        for (page_ids) |pid| {
+            std.debug.assert(pid < self.cfg.num_pages);
+            if (self.entries[pid].transfer == .d2h) {
+                try self.waitPageTransfer(pid);
+            }
+        }
+
+        try self.stageMissingFromDiskBatch(page_ids);
+
+        var miss_pids = std.ArrayList(PageId).empty;
+        defer miss_pids.deinit(self.allocator);
+        var miss_descs = std.ArrayList(abi.Hix2BlitDesc).empty;
+        defer miss_descs.deinit(self.allocator);
+        var wait_sigs = std.ArrayList(hal.Signal).empty;
+        defer wait_sigs.deinit(self.allocator);
+
+        for (page_ids, 0..) |pid, i| {
+            const e = &self.entries[pid];
+            if (e.tier == .vram and e.transfer == .idle) {
+                self.stats.hits_vram += 1;
+                self.touch(pid);
+                out_vas[i] = self.vramSlotVa(e.vram_slot);
+                continue;
+            }
+            if (e.transfer == .h2d) {
+                if (e.inflight_sig) |sig| {
+                    try self.appendUniqueSig(&wait_sigs, sig);
+                } else if (self.findBatchForPage(pid)) |bi| {
+                    try self.appendUniqueSig(&wait_sigs, self.inflight_batches.items[bi].sig);
+                }
+                if (self.vram_slots[e.vram_slot].seg == .none) {
+                    self.slruInsertProbHead(e.vram_slot);
+                }
+                out_vas[i] = self.vramSlotVa(e.vram_slot);
+                continue;
+            }
+            // Already staged into miss_pids by an earlier duplicate entry in `page_ids`.
+            if (e.vram_slot != NONE) {
+                if (self.vram_slots[e.vram_slot].seg == .none) {
+                    self.slruInsertProbHead(e.vram_slot);
+                }
+                out_vas[i] = self.vramSlotVa(e.vram_slot);
+                continue;
+            }
+
+            const vslot = try self.allocOrEvictVramSlot();
+            e.vram_slot = vslot;
+            self.vram_slots[vslot].page_id = pid;
+            self.stats.misses_h2d += 1;
+            self.stats.bytes_h2d += self.cfg.page_bytes;
+
+            if (self.device != null) {
+                try miss_pids.append(self.allocator, pid);
+                try miss_descs.append(self.allocator, .{
+                    .dst_va = self.vramSlotVa(vslot),
+                    .src_va = self.ramSlotVa(e.ram_slot),
+                    .nbytes = self.cfg.page_bytes,
+                    .flags = 0,
+                });
+            } else {
+                @memcpy(self.vramSlotEmuSlice(vslot).?, self.ramSlotSlice(e.ram_slot).?);
+                e.tier = .vram;
+                e.transfer = .idle;
+                self.slruInsertProbHead(vslot);
+            }
+            out_vas[i] = self.vramSlotVa(vslot);
+        }
+
+        if (miss_descs.items.len > 0) {
+            try self.submitBatchedH2dDescs(miss_pids.items, miss_descs.items, &wait_sigs);
+            for (miss_pids.items) |pid| {
+                const vslot = self.entries[pid].vram_slot;
+                if (vslot != NONE and self.vram_slots[vslot].seg == .none) {
+                    self.slruInsertProbHead(vslot);
+                }
+            }
+        }
+
+        if (wait_sigs.items.len > 0) {
+            if (self.device) |dev| {
+                if (q_compute) |qc| {
+                    var pos: usize = 0;
+                    while (pos < wait_sigs.items.len) {
+                        const take = @min(wait_sigs.items.len - pos, 5);
+                        try dev.submitBarrier(qc, wait_sigs.items[pos .. pos + take], null);
+                        pos += take;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Batched non-blocking H2D prefetch for `page_ids`. Returns the number of newly launched H2D pages.
+    pub fn prefetchManyH2D(self: *VirtualPagePool, page_ids: []const PageId) !usize {
+        if (page_ids.len == 0) return 0;
+        self.pollCompletions();
+
+        for (page_ids) |pid| {
+            std.debug.assert(pid < self.cfg.num_pages);
+            if (self.entries[pid].transfer == .d2h) {
+                try self.waitPageTransfer(pid);
+            }
+        }
+        try self.stageMissingFromDiskBatch(page_ids);
+
+        var miss_pids = std.ArrayList(PageId).empty;
+        defer miss_pids.deinit(self.allocator);
+        var miss_descs = std.ArrayList(abi.Hix2BlitDesc).empty;
+        defer miss_descs.deinit(self.allocator);
+
+        for (page_ids) |pid| {
+            const e = &self.entries[pid];
+            if (e.tier == .vram and e.transfer == .idle) continue;
+            if (e.transfer == .h2d) continue;
+            if (e.vram_slot != NONE) continue;
+
+            const vslot = try self.allocOrEvictVramSlot();
+            e.vram_slot = vslot;
+            self.vram_slots[vslot].page_id = pid;
+            self.stats.misses_h2d += 1;
+            self.stats.prefetches_issued += 1;
+            self.stats.bytes_h2d += self.cfg.page_bytes;
+
+            if (self.device != null) {
+                try miss_pids.append(self.allocator, pid);
+                try miss_descs.append(self.allocator, .{
+                    .dst_va = self.vramSlotVa(vslot),
+                    .src_va = self.ramSlotVa(e.ram_slot),
+                    .nbytes = self.cfg.page_bytes,
+                    .flags = 0,
+                });
+            } else {
+                @memcpy(self.vramSlotEmuSlice(vslot).?, self.ramSlotSlice(e.ram_slot).?);
+                e.tier = .vram;
+                e.transfer = .idle;
+                self.slruInsertProbHead(vslot);
+            }
+        }
+
+        if (miss_descs.items.len > 0) {
+            try self.submitBatchedH2dDescs(miss_pids.items, miss_descs.items, null);
+        }
+        return miss_pids.items.len;
     }
 };
 
