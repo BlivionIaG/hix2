@@ -504,25 +504,6 @@ pub const VirtualPagePool = struct {
         e.ram_slot = ram_slot;
     }
 
-    pub fn bindVramPage(self: *VirtualPagePool, page_id: PageId, dirty: bool) !u32 {
-        std.debug.assert(page_id < self.cfg.num_pages);
-        const e = &self.entries[page_id];
-        if (e.vram_slot != NONE) {
-            e.tier = .vram;
-            e.dirty = e.dirty or dirty;
-            self.touch(page_id);
-            return e.vram_slot;
-        }
-        const slot = try self.allocOrEvictVramSlot();
-        e.tier = .vram;
-        e.transfer = .idle;
-        e.dirty = dirty;
-        e.vram_slot = slot;
-        self.vram_slots[slot].page_id = page_id;
-        self.slruInsertProbHead(slot);
-        return slot;
-    }
-
     pub fn bindDiskPage(self: *VirtualPagePool, page_id: PageId, disk_offset: u64) void {
         std.debug.assert(page_id < self.cfg.num_pages);
         const e = &self.entries[page_id];

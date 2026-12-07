@@ -36,6 +36,29 @@ pub const VisionKernels = struct {
     nv12_to_cells: ?hal.KernelDesc = null,
 };
 
+pub fn loadVisionKernelsForDev(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    hsaco_dir: []const u8,
+    dev_idx: u32,
+) !VisionKernels {
+    const vit_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "inkling2_vit.hsaco");
+    return .{
+        .gather_patches = try device.getKernel(vit_mod, "hix2_vit_gather_patches"),
+        .gemm = try device.getKernel(vit_mod, "hix2_vit_gemm"),
+        .embed = try device.getKernel(vit_mod, "hix2_vit_embed"),
+        .layernorm = try device.getKernel(vit_mod, "hix2_vit_layernorm"),
+        .rope_tables = try device.getKernel(vit_mod, "hix2_vit_rope_tables"),
+        .rope_qk = try device.getKernel(vit_mod, "hix2_vit_rope_qk"),
+        .pool = try device.getKernel(vit_mod, "hix2_vit_pool"),
+        .attention = try device.getKernel(vit_mod, "hix2_vit_attention"),
+        .inject_embeds = try device.getKernel(vit_mod, "hix2_vit_inject_embeds"),
+        .rgb_to_cells = try device.getKernel(vit_mod, "hix2_vit_rgb_to_cells"),
+        .nv12_to_cells = try device.getKernel(vit_mod, "hix2_vit_nv12_to_cells"),
+    };
+}
+
 pub const VisionConfig = struct {
     dim: u32 = abi.HIX2_VIT_WIDTH,
     mlp_dim: u32 = abi.HIX2_VIT_MLP_DIM,

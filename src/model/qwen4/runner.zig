@@ -122,15 +122,6 @@ pub const Qwen4Kernels = struct {
     decode_megakernel: hal.KernelDesc,
 };
 
-pub fn loadQwen4Kernels(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    device: hal.DeviceHAL,
-    hsaco_dir: []const u8,
-) !Qwen4Kernels {
-    return loadQwen4KernelsForDev(allocator, io, device, hsaco_dir, 0);
-}
-
 pub fn loadQwen4KernelsForDev(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -442,10 +433,6 @@ pub const Qwen4ShardingPlan = struct {
     }
 };
 
-fn computeWeightVramBytes(entries: []const hix2pack.Hix2PackEntry, n_routed_experts: u32, offload_moe: bool) usize {
-    return computeWeightVramBytesTp(entries, n_routed_experts, offload_moe, 1, false);
-}
-
 fn isEntryShardedForTp(name: []const u8, shard_qsa_kv: bool) bool {
     if (std.mem.eql(u8, name, "lm_head.hi2v5blob")) return true;
     if (std.mem.indexOf(u8, name, ".gdn.") != null and !std.mem.endsWith(u8, name, ".gdn.norm")) return true;
@@ -571,14 +558,6 @@ pub fn moeMaxCtas(pairs: u32, n_exp: u32, bm: u32) u32 {
     return @intCast((@as(u64, pairs) + (@as(u64, bm) - 1) * nonempty) / bm);
 }
 
-fn computeScratchSizes(mc: *const model_config.ModelConfig, max_seq: usize, max_m: usize) [57]usize {
-    return computeScratchSizesTp(mc, max_seq, max_m, 1, 1);
-}
-
-fn computeScratchSizesEx(mc: *const model_config.ModelConfig, max_seq: usize, max_m: usize, max_active_seqs: usize) [57]usize {
-    return computeScratchSizesTp(mc, max_seq, max_m, max_active_seqs, 1);
-}
-
 fn computeScratchSizesTp(
     mc: *const model_config.ModelConfig,
     max_seq: usize,
@@ -678,14 +657,6 @@ fn computeScratchSizesTp(
     };
 }
 
-fn computeScratchVramBytes(mc: *const model_config.ModelConfig, max_seq: usize, max_m: usize) usize {
-    return computeScratchVramBytesTp(mc, max_seq, max_m, 1, 1);
-}
-
-fn computeScratchVramBytesEx(mc: *const model_config.ModelConfig, max_seq: usize, max_m: usize, max_active_seqs: usize) usize {
-    return computeScratchVramBytesTp(mc, max_seq, max_m, max_active_seqs, 1);
-}
-
 fn computeScratchVramBytesTp(
     mc: *const model_config.ModelConfig,
     max_seq: usize,
@@ -704,26 +675,6 @@ pub const Qwen4VramEstimate = struct {
     per_slot_bytes: u64,
     scratch_bytes: u64,
 };
-
-pub fn estimateServingVramFromPack(
-    allocator: std.mem.Allocator,
-    pack_path: []const u8,
-    max_seq: u32,
-    max_chunk: u32,
-) !Qwen4VramEstimate {
-    return estimateServingVramFromPackTp(allocator, pack_path, max_seq, max_chunk, 0, .fp16, 1);
-}
-
-pub fn estimateServingVramFromPackEx(
-    allocator: std.mem.Allocator,
-    pack_path: []const u8,
-    max_seq: u32,
-    max_chunk: u32,
-    moe_offload_vram_mb: usize,
-    kv_mode: KvPagerMod.KvCacheMode,
-) !Qwen4VramEstimate {
-    return estimateServingVramFromPackTp(allocator, pack_path, max_seq, max_chunk, moe_offload_vram_mb, kv_mode, 1);
-}
 
 pub fn estimateServingVramFromPackTp(
     allocator: std.mem.Allocator,
@@ -2549,9 +2500,7 @@ pub const Qwen4Engine = struct {
     waiting: std.ArrayList(Qwen4WaitingReq) = .empty,
     deltas: std.ArrayList(backend_mod.TokenDelta) = .empty,
     next_req_id: u64 = 1,
-
-    default_eos_ids: [4]u32 = .{ 0, 0, 0, 0 },
-    default_eos_count: u8 = 0,
+    eos: backend_mod.EosSet = .{},
 
     zero_descs_buf: hal.GpuBuf,
     zero_descs_per_slot: usize,
@@ -3311,31 +3260,7 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn setEosTokens(self: *Qwen4Engine, ids: []const u32) void {
-        var n: u8 = 0;
-        for (ids) |id| {
-            var dup = false;
-            for (self.default_eos_ids[0..n]) |ex| {
-                if (ex == id) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup and n < self.default_eos_ids.len) {
-                self.default_eos_ids[n] = id;
-                n += 1;
-            }
-        }
-        self.default_eos_count = n;
-    }
-
-    fn isEosToken(self: *const Qwen4Engine, req_eos: ?u32, tok: u32) bool {
-        if (req_eos) |re| {
-            if (tok == re) return true;
-        }
-        for (self.default_eos_ids[0..self.default_eos_count]) |eid| {
-            if (tok == eid) return true;
-        }
-        return false;
+        self.eos.set(ids);
     }
 
     pub fn zeroSlotState(self: *Qwen4Engine, sl: *const Qwen4SeqSlot) !void {
@@ -6670,7 +6595,7 @@ pub const Qwen4Engine = struct {
 
     fn recordGeneratedToken(self: *Qwen4Engine, sl: *Qwen4SeqSlot, tok: u32) !void {
         sl.generated_count += 1;
-        const hit_eos = self.isEosToken(sl.eos_token_id, tok);
+        const hit_eos = self.eos.contains(sl.eos_token_id, tok);
         const hit_len = sl.generated_count >= sl.sampling.max_tokens or (sl.history.items.len + 1) >= self.cfg.max_seq_len;
         const finished = hit_eos or hit_len;
         const reason: []const u8 = if (hit_eos) "stop" else if (hit_len) "length" else "";
@@ -6740,8 +6665,8 @@ pub const Qwen4Engine = struct {
             .vocab_size = self.w.mc.vocab_size,
             .max_seq_len = self.cfg.max_seq_len,
             .is_real_weights = self.w.is_real_weights,
-            .eos_token_ids = self.default_eos_ids,
-            .eos_token_count = self.default_eos_count,
+            .eos_token_ids = self.eos.ids,
+            .eos_token_count = self.eos.count,
             .image_token_id = self.w.mc.image_token_id orelse 248_056,
             .supports_vision = false,
             .vision_max_cells = 0,
@@ -6750,65 +6675,8 @@ pub const Qwen4Engine = struct {
         };
     }
 
-    fn vtableEnqueue(
-        ptr: *anyopaque,
-        prompt_tokens: []const u32,
-        images: []mm.DecodedImage,
-        sampling: api.SamplingParams,
-        eos_token_id: ?u32,
-    ) anyerror!u64 {
-        const self: *Qwen4Engine = @ptrCast(@alignCast(ptr));
-        return self.enqueue(prompt_tokens, images, sampling, eos_token_id);
-    }
-
-    fn vtableCancelRequest(ptr: *anyopaque, req_id: u64) bool {
-        const self: *Qwen4Engine = @ptrCast(@alignCast(ptr));
-        return self.cancelRequest(req_id);
-    }
-
-    fn vtableStep(ptr: *anyopaque) anyerror!bool {
-        const self: *Qwen4Engine = @ptrCast(@alignCast(ptr));
-        return self.step();
-    }
-
-    fn vtableTakeDeltas(ptr: *anyopaque, allocator: std.mem.Allocator) anyerror![]backend_mod.TokenDelta {
-        const self: *Qwen4Engine = @ptrCast(@alignCast(ptr));
-        return self.takeDeltas(allocator);
-    }
-
-    fn vtableHasActiveWork(ptr: *const anyopaque) bool {
-        const self: *const Qwen4Engine = @ptrCast(@alignCast(ptr));
-        return self.hasActiveWork();
-    }
-
-    fn vtableSnapshotMetrics(ptr: *const anyopaque) api.EngineMetricsSnapshot {
-        const self: *const Qwen4Engine = @ptrCast(@alignCast(ptr));
-        return self.snapshotMetrics();
-    }
-
-    fn vtableModelInfo(ptr: *const anyopaque) backend_mod.ModelInfo {
-        const self: *const Qwen4Engine = @ptrCast(@alignCast(ptr));
-        return self.modelInfo();
-    }
-
-    fn vtableClearRadixCache(ptr: *anyopaque) void {
-        const self: *Qwen4Engine = @ptrCast(@alignCast(ptr));
-        self.clearRadixCache();
-    }
-
-    const BACKEND_VTABLE = backend_mod.EngineBackend.VTable{
-        .enqueue = vtableEnqueue,
-        .cancelRequest = vtableCancelRequest,
-        .step = vtableStep,
-        .takeDeltas = vtableTakeDeltas,
-        .hasActiveWork = vtableHasActiveWork,
-        .snapshotMetrics = vtableSnapshotMetrics,
-        .modelInfo = vtableModelInfo,
-        .clearRadixCache = vtableClearRadixCache,
-    };
-
     pub fn backend(self: *Qwen4Engine) backend_mod.EngineBackend {
-        return .{ .ptr = self, .vtable = &BACKEND_VTABLE };
+        return backend_mod.EngineBackend.from(@This(), self);
     }
 };
 

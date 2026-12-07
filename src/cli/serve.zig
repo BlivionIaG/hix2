@@ -203,12 +203,51 @@ fn serveHttpLoop(
     try srv.run(&stop_flag);
 }
 
-pub const Qwen4ServeOpts = struct {
+fn makeServerConfig(c: CommonServeOpts, image_token_id: u32) io_uring_http.ServerConfig {
+    return .{
+        .max_conns = c.max_conns,
+        .max_header_bytes = c.max_header_kb * 1024,
+        .max_body_bytes = c.max_body_mb * 1024 * 1024,
+        .served_model_name = c.served_model_name,
+        .chat_template = c.active_model_cfg.chat_template,
+        .default_eos_id = c.default_eos_id,
+        .image_token_id = image_token_id,
+    };
+}
+
+pub fn computeMinAvailVram(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    topo: hal.TopologyInfo,
+    active_gpus: usize,
+    gpu_mem_util: f64,
+    min_needed_bytes: u64,
+) u64 {
+    var min_avail: u64 = std.math.maxInt(u64);
+    for (0..active_gpus) |r| {
+        const g = topo.gpus[r];
+        const util_budget: u64 = @intFromFloat(@as(f64, @floatFromInt(g.vram_bytes)) * gpu_mem_util);
+        const avail_r: u64 = if (waitForVramDrain(
+            io,
+            allocator,
+            g.drm_render_minor,
+            g.vram_bytes,
+            min_needed_bytes,
+            512 * 1024 * 1024,
+        )) |used|
+            @min(util_budget, (g.vram_bytes -| used) -| (512 * 1024 * 1024))
+        else
+            util_budget;
+        min_avail = @min(min_avail, avail_r);
+    }
+    return min_avail;
+}
+
+pub const CommonServeOpts = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
-    sig: *hal.Signal,
     hsaco_dir: []const u8,
     topo: hal.TopologyInfo,
     mem_kind: hal.MemKind,
@@ -223,12 +262,9 @@ pub const Qwen4ServeOpts = struct {
     max_seq_len_opt: ?usize,
     prefill_chunk_opt: ?usize,
     max_active_seqs: usize,
-    ple_storage: qwen4_runner.PleStorageMode,
-    kv_cache_mode: kv_conv_pager.KvCacheMode = .fp16,
     kv_blocks_opt: ?usize = null,
     kv_offload_ram_mb: usize = 0,
     kv_offload_disk_path: ?[]const u8 = null,
-    qsa_ws_vram_slots: u32 = 0,
     moe_offload_vram_mb: usize = 0,
     moe_offload_ram_mb: usize = 0,
     moe_offload_disk_path: ?[]const u8 = null,
@@ -244,55 +280,47 @@ pub const Qwen4ServeOpts = struct {
     run_serve: bool,
 };
 
+pub const Qwen4ServeOpts = struct {
+    common: CommonServeOpts,
+    sig: *hal.Signal,
+    ple_storage: qwen4_runner.PleStorageMode,
+    kv_cache_mode: kv_conv_pager.KvCacheMode = .fp16,
+    qsa_ws_vram_slots: u32 = 0,
+};
+
 pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
-    const pfp = opts.pack_file_path orelse {
+    const c = opts.common;
+    const pfp = c.pack_file_path orelse {
         try out.print("Error: qwen4_moe serving requires --model <dir> or --pack-file <path>\n", .{});
         return error.InvalidArgs;
     };
-    if (opts.tp_world != 1 and opts.tp_world != 2 and opts.tp_world != 4) {
-        try out.print("Error: qwen4_moe supports --tp 1, 2, or 4 (got {d})\n", .{opts.tp_world});
+    if (c.tp_world != 1 and c.tp_world != 2 and c.tp_world != 4) {
+        try out.print("Error: qwen4_moe supports --tp 1, 2, or 4 (got {d})\n", .{c.tp_world});
         return error.InvalidArgs;
     }
-    if (opts.topo.num_gpus < opts.tp_world or opts.gpu_ids.len < opts.tp_world) {
+    if (c.topo.num_gpus < c.tp_world or c.gpu_ids.len < c.tp_world) {
         try out.print("Error: qwen4_moe --tp {d} requires {d} initialized GPUs (got topo={d}, ids={d})\n", .{
-            opts.tp_world,
-            opts.tp_world,
-            opts.topo.num_gpus,
-            opts.gpu_ids.len,
+            c.tp_world,
+            c.tp_world,
+            c.topo.num_gpus,
+            c.gpu_ids.len,
         });
         return error.InvalidArgs;
     }
-    const q4_max_seq: u32 = @intCast(opts.max_seq_len_opt orelse @min(@as(usize, 131_072), opts.active_model_cfg.max_position_embeddings));
-    const q4_chunk: u32 = @intCast(opts.prefill_chunk_opt orelse 256);
-    const q4_est = try qwen4_runner.estimateServingVramFromPackTp(opts.allocator, pfp, q4_max_seq, q4_chunk, opts.moe_offload_vram_mb, opts.kv_cache_mode, opts.tp_world);
-    const active_gpus: usize = @intCast(opts.tp_world);
-    var q4_avail_vram: u64 = std.math.maxInt(u64);
-    for (0..active_gpus) |r| {
-        const g = opts.topo.gpus[r];
-        const util_budget: u64 = @intFromFloat(@as(f64, @floatFromInt(g.vram_bytes)) * opts.gpu_mem_util);
-        const avail_r: u64 = if (waitForVramDrain(
-            opts.io,
-            opts.allocator,
-            g.drm_render_minor,
-            g.vram_bytes,
-            q4_est.weights_bytes + q4_est.scratch_bytes + q4_est.per_slot_bytes,
-            512 * 1024 * 1024,
-        )) |used|
-            @min(util_budget, (g.vram_bytes -| used) -| (512 * 1024 * 1024))
-        else
-            util_budget;
-        q4_avail_vram = @min(q4_avail_vram, avail_r);
-    }
+    const q4_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 131_072), c.active_model_cfg.max_position_embeddings));
+    const q4_chunk: u32 = @intCast(c.prefill_chunk_opt orelse 256);
+    const q4_est = try qwen4_runner.estimateServingVramFromPackTp(c.allocator, pfp, q4_max_seq, q4_chunk, c.moe_offload_vram_mb, opts.kv_cache_mode, c.tp_world);
     const q4_fixed = q4_est.weights_bytes + q4_est.scratch_bytes;
+    const q4_avail_vram = computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), c.gpu_mem_util, q4_fixed + q4_est.per_slot_bytes);
     if (q4_fixed + q4_est.per_slot_bytes > q4_avail_vram) {
         try out.print(
             "Error: insufficient VRAM for Qwen4 context={d} tp={d} (need >= {d} MiB/GPU, budget={d} MiB at util={d:.2}); pass --max-seq-len <n>\n",
             .{
                 q4_max_seq,
-                opts.tp_world,
+                c.tp_world,
                 (q4_fixed + q4_est.per_slot_bytes) / (1024 * 1024),
                 q4_avail_vram / (1024 * 1024),
-                opts.gpu_mem_util,
+                c.gpu_mem_util,
             },
         );
         return error.OutOfMemory;
@@ -301,115 +329,75 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         @intCast((q4_avail_vram - q4_fixed) / q4_est.per_slot_bytes)
     else
         4;
-    const q4_max_seqs: usize = @max(@as(usize, 1), @min(@min(opts.max_active_seqs, 4), q4_fitting_slots));
-    var q4_eng = try qwen4_runner.Qwen4Engine.initFromPackTp(opts.allocator, opts.io, opts.device, opts.q, opts.sig, opts.hsaco_dir, opts.mem_kind, pfp, .{
+    const q4_max_seqs: usize = @max(@as(usize, 1), @min(@min(c.max_active_seqs, 4), q4_fitting_slots));
+    var q4_eng = try qwen4_runner.Qwen4Engine.initFromPackTp(c.allocator, c.io, c.device, c.q, opts.sig, c.hsaco_dir, c.mem_kind, pfp, .{
         .max_seq_len = q4_max_seq,
         .max_chunk = q4_chunk,
         .max_active_seqs = q4_max_seqs,
-        .served_model_name = opts.served_model_name,
+        .served_model_name = c.served_model_name,
         .ple_storage = opts.ple_storage,
         .kv_mode = opts.kv_cache_mode,
-        .kv_blocks_per_layer = opts.kv_blocks_opt orelse 0,
-        .kv_offload_ram_mb = opts.kv_offload_ram_mb,
-        .kv_offload_disk_path = opts.kv_offload_disk_path,
+        .kv_blocks_per_layer = c.kv_blocks_opt orelse 0,
+        .kv_offload_ram_mb = c.kv_offload_ram_mb,
+        .kv_offload_disk_path = c.kv_offload_disk_path,
         .qsa_ws_vram_slots = opts.qsa_ws_vram_slots,
-        .moe_offload_vram_mb = opts.moe_offload_vram_mb,
-        .moe_offload_ram_mb = opts.moe_offload_ram_mb,
-        .moe_offload_disk_path = opts.moe_offload_disk_path,
-        .moe_lookahead = opts.moe_lookahead,
-        .enable_graphs = opts.enable_graphs,
-        .enable_megakernel = opts.enable_megakernel,
-    }, opts.tp_world, opts.topo, opts.gpu_ids, null);
+        .moe_offload_vram_mb = c.moe_offload_vram_mb,
+        .moe_offload_ram_mb = c.moe_offload_ram_mb,
+        .moe_offload_disk_path = c.moe_offload_disk_path,
+        .moe_lookahead = c.moe_lookahead,
+        .enable_graphs = c.enable_graphs,
+        .enable_megakernel = c.enable_megakernel,
+    }, c.tp_world, c.topo, c.gpu_ids, null);
     defer q4_eng.deinit();
 
-    var opt_tok: ?tokenizer.BpeTokenizer = if (opts.tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(opts.allocator, tp) else null;
+    var opt_tok: ?tokenizer.BpeTokenizer = if (c.tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(c.allocator, tp) else null;
     defer if (opt_tok) |*t| t.deinit();
     const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
-    applyEosTokens(q4_eng, &opts.active_model_cfg, tok_ptr, opts.default_eos_id);
+    applyEosTokens(q4_eng, &c.active_model_cfg, tok_ptr, c.default_eos_id);
 
-    const srv_cfg = io_uring_http.ServerConfig{
-        .max_conns = opts.max_conns,
-        .max_header_bytes = opts.max_header_kb * 1024,
-        .max_body_bytes = opts.max_body_mb * 1024 * 1024,
-        .served_model_name = opts.served_model_name,
-        .chat_template = opts.active_model_cfg.chat_template,
-        .default_eos_id = opts.default_eos_id,
-        .image_token_id = q4_eng.modelInfo().image_token_id,
-    };
-    if (opts.run_test_server) {
-        try qwen4_e2e_test.runQwen4ServerLoopbackCheck(opts.allocator, q4_eng, tok_ptr, srv_cfg, out);
+    const srv_cfg = makeServerConfig(c, q4_eng.modelInfo().image_token_id);
+    if (c.run_test_server) {
+        try qwen4_e2e_test.runQwen4ServerLoopbackCheck(c.allocator, q4_eng, tok_ptr, srv_cfg, out);
     }
-    if (opts.run_serve) {
+    if (c.run_serve) {
         const integ = ebpf_monitor.checkHostIntegrity(null, false);
-        const vm_t = ebpf_monitor.snapshotTelemetry(opts.io, opts.allocator);
+        const vm_t = ebpf_monitor.snapshotTelemetry(c.io, c.allocator);
         try out.print(
             "[hix2-serve] arch=qwen4_moe model={s} tp={d} layers={d} max_seq_len={d} chunk={d} max_seqs={d} kv={s} ple_storage={s} moe_offload_vram_mb={d} moe_lookahead={} megakernel={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
-            .{ opts.served_model_name, opts.tp_world, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, @tagName(opts.kv_cache_mode), @tagName(q4_eng.w.ple_storage), opts.moe_offload_vram_mb, opts.moe_lookahead, q4_eng.mega_worker != null, integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
+            .{ c.served_model_name, c.tp_world, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, @tagName(opts.kv_cache_mode), @tagName(q4_eng.w.ple_storage), c.moe_offload_vram_mb, c.moe_lookahead, q4_eng.mega_worker != null, integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
         );
-        try serveHttpLoop(opts.allocator, opts.serve_host, opts.serve_port, q4_eng.backend(), tok_ptr, srv_cfg, out);
+        try serveHttpLoop(c.allocator, c.serve_host, c.serve_port, q4_eng.backend(), tok_ptr, srv_cfg, out);
     }
 }
 
 pub const Inkling2ServeOpts = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    device: hal.DeviceHAL,
-    q: hal.QueueHandle,
-    hsaco_dir: []const u8,
-    topo: hal.TopologyInfo,
-    mem_kind: hal.MemKind,
-    pack_file_path: ?[]const u8,
+    common: CommonServeOpts,
     draft_vocab_path: ?[]const u8,
-    tokenizer_path: ?[]const u8,
-    served_model_name: []const u8,
-    active_model_cfg: model_config.ModelConfig,
-    default_eos_id: ?u32,
-    tp_world: u32,
-    gpu_ids: []const u32,
-    gpu_mem_util: f64,
     kv_cache_mode: kv_conv_pager.KvCacheMode,
     dense_mode: continuous_batch.DenseMode,
     moe_prefill_act: continuous_batch.MoePrefillAct,
     speculator_mode: continuous_batch.SpeculatorMode,
     spec_steps: u32,
     vcn_mode: continuous_batch.VcnMode,
-    enable_megakernel: bool,
-    enable_graphs: bool = true,
-    max_active_seqs: usize,
     max_snapshots: usize,
-    prefill_chunk_opt: ?usize,
     vision_max_cells_opt: ?usize,
     vision_max_images_opt: ?usize,
-    max_seq_len_opt: ?usize,
-    kv_blocks_opt: ?usize,
-    kv_offload_ram_mb: usize = 0,
-    kv_offload_disk_path: ?[]const u8 = null,
-    moe_offload_vram_mb: usize = 0,
-    moe_offload_ram_mb: usize = 0,
-    moe_offload_disk_path: ?[]const u8 = null,
-    moe_lookahead: bool = true,
     backend_kind: hal.BackendKind,
     p3_k: prefill.Phase3Kernels,
     bk_s: batched_decode.BatchedDecodeKernels,
     vk_s: vision.VisionKernels,
     dk_s: dspark.DsparkKernels,
-    max_conns: usize,
-    max_header_kb: usize,
-    max_body_mb: usize,
-    serve_host: []const u8,
-    serve_port: u16,
-    run_test_server: bool,
-    run_serve: bool,
 };
 
 pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
+    const c = opts.common;
     var pack_payload_bytes: u64 = 0;
     var pack_hi2_bytes: u64 = 0;
     var pack_dense_i8_bytes: u64 = 0;
     var pack_has_dspark = false;
     var pack_is_single_copy = false;
-    if (opts.pack_file_path) |pfp| {
-        var stream = try hix2pack.Hix2PackStream.open(opts.allocator, pfp, true, false);
+    if (c.pack_file_path) |pfp| {
+        var stream = try hix2pack.Hix2PackStream.open(c.allocator, pfp, true, false);
         defer stream.deinit();
         pack_payload_bytes = stream.header.payload_bytes;
         pack_has_dspark = (stream.header.meta.flags & 2) != 0;
@@ -439,45 +427,45 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
                         1;
                     const cols: u64 = if (ent.ndim >= 2) ent.shape[ent.ndim - 1] else 1;
                     const tot_i8 = std.mem.alignForward(u64, rows * cols, 64) + std.mem.alignForward(u64, rows * @sizeOf(f32), 64) + 128;
-                    pack_dense_i8_bytes += if (is_sharded_dense) ((tot_i8 + opts.tp_world - 1) / opts.tp_world + 4096) else tot_i8;
+                    pack_dense_i8_bytes += if (is_sharded_dense) ((tot_i8 + c.tp_world - 1) / c.tp_world + 4096) else tot_i8;
                 } else if (std.mem.endsWith(u8, ent.name, ".w_router")) {
                     pack_dense_i8_bytes += std.mem.alignForward(u64, ent.byte_len / 2, 64) + 64;
                 }
             }
         }
     }
-    const active_gpus = @min(@as(usize, opts.topo.num_gpus), opts.topo.gpus.len);
-    var min_vram_bytes: u64 = if (active_gpus > 0) opts.topo.gpus[0].vram_bytes else 0;
-    for (opts.topo.gpus[0..active_gpus]) |g| {
+    const active_gpus = @min(@as(usize, c.topo.num_gpus), c.topo.gpus.len);
+    var min_vram_bytes: u64 = if (active_gpus > 0) c.topo.gpus[0].vram_bytes else 0;
+    for (c.topo.gpus[0..active_gpus]) |g| {
         if (g.vram_bytes > 0 and (min_vram_bytes == 0 or g.vram_bytes < min_vram_bytes)) {
             min_vram_bytes = g.vram_bytes;
         }
     }
     const sizing = resolveServingSeqAndKvBlocks(.{
-        .has_pack = (opts.pack_file_path != null),
+        .has_pack = (c.pack_file_path != null),
         .pack_payload_bytes = pack_payload_bytes,
         .pack_hi2_bytes = pack_hi2_bytes,
         .pack_dense_i8_bytes = pack_dense_i8_bytes,
         .pack_has_dspark = pack_has_dspark,
         .pack_is_single_copy = pack_is_single_copy,
-        .tp_world = opts.tp_world,
+        .tp_world = c.tp_world,
         .rank0_vram_bytes = min_vram_bytes,
-        .gpu_mem_utilization = opts.gpu_mem_util,
+        .gpu_mem_utilization = c.gpu_mem_util,
         .kv_mode = opts.kv_cache_mode,
         .speculator_mode = opts.speculator_mode,
-        .max_active_seqs = opts.max_active_seqs,
+        .max_active_seqs = c.max_active_seqs,
         .vision_max_cells = opts.vision_max_cells_opt,
-        .explicit_max_seq_len = opts.max_seq_len_opt,
-        .explicit_kv_blocks = opts.kv_blocks_opt,
-        .moe_offload_vram_mb = opts.moe_offload_vram_mb,
-        .model_cfg = opts.active_model_cfg,
+        .explicit_max_seq_len = c.max_seq_len_opt,
+        .explicit_kv_blocks = c.kv_blocks_opt,
+        .moe_offload_vram_mb = c.moe_offload_vram_mb,
+        .model_cfg = c.active_model_cfg,
     });
-    var opt_tok: ?tokenizer.BpeTokenizer = if (opts.tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(opts.allocator, tp) else null;
+    var opt_tok: ?tokenizer.BpeTokenizer = if (c.tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(c.allocator, tp) else null;
     defer if (opt_tok) |*t| t.deinit();
     const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
-    const resolved_image_tok_id: u32 = (if (tok_ptr) |t| t.image_token_id else null) orelse opts.active_model_cfg.image_token_id orelse cfg.image_token_id;
+    const resolved_image_tok_id: u32 = (if (tok_ptr) |t| t.image_token_id else null) orelse c.active_model_cfg.image_token_id orelse cfg.image_token_id;
 
-    const serve_chunk = opts.prefill_chunk_opt orelse 256;
+    const serve_chunk = c.prefill_chunk_opt orelse 256;
     const eng_cfg = continuous_batch.EngineConfig{
         .kv_mode = opts.kv_cache_mode,
         .dense_mode = opts.dense_mode,
@@ -485,48 +473,48 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .speculator_mode = opts.speculator_mode,
         .spec_k_r = opts.spec_steps,
         .vcn_mode = opts.vcn_mode,
-        .enable_megakernel = opts.enable_megakernel,
-        .enable_graphs = opts.enable_graphs,
-        .max_active_seqs = opts.max_active_seqs,
+        .enable_megakernel = c.enable_megakernel,
+        .enable_graphs = c.enable_graphs,
+        .max_active_seqs = c.max_active_seqs,
         .max_snapshots = opts.max_snapshots,
         .prefill_chunk = serve_chunk,
         .vision_max_cells = opts.vision_max_cells_opt,
         .vision_max_images = opts.vision_max_images_opt,
         .blocks_per_visit = sizing.blocks_per_visit,
         .max_seq_len = sizing.max_seq_len,
-        .kv_offload_ram_mb = opts.kv_offload_ram_mb,
-        .kv_offload_disk_path = opts.kv_offload_disk_path,
-        .moe_offload_vram_mb = opts.moe_offload_vram_mb,
-        .moe_offload_ram_mb = opts.moe_offload_ram_mb,
-        .moe_offload_disk_path = opts.moe_offload_disk_path,
-        .moe_lookahead = opts.moe_lookahead,
+        .kv_offload_ram_mb = c.kv_offload_ram_mb,
+        .kv_offload_disk_path = c.kv_offload_disk_path,
+        .moe_offload_vram_mb = c.moe_offload_vram_mb,
+        .moe_offload_ram_mb = c.moe_offload_ram_mb,
+        .moe_offload_disk_path = c.moe_offload_disk_path,
+        .moe_lookahead = c.moe_lookahead,
         .image_token_id = resolved_image_tok_id,
     };
-    var eng = if (opts.tp_world > 1)
+    var eng = if (c.tp_world > 1)
         try continuous_batch.ContinuousBatchEngine.initTpWithConfig(
-            opts.allocator,
-            opts.io,
-            opts.device,
-            opts.q,
-            opts.hsaco_dir,
-            opts.topo,
-            opts.mem_kind,
-            opts.pack_file_path,
+            c.allocator,
+            c.io,
+            c.device,
+            c.q,
+            c.hsaco_dir,
+            c.topo,
+            c.mem_kind,
+            c.pack_file_path,
             opts.draft_vocab_path,
             eng_cfg,
-            opts.gpu_ids,
+            c.gpu_ids,
             opts.p3_k,
             opts.bk_s,
             opts.vk_s,
             if (opts.speculator_mode == .none) null else opts.dk_s,
         )
-    else if (opts.pack_file_path) |pfp|
+    else if (c.pack_file_path) |pfp|
         try continuous_batch.ContinuousBatchEngine.initFromPackWithConfig(
-            opts.allocator,
-            opts.io,
-            opts.device,
-            opts.q,
-            opts.mem_kind,
+            c.allocator,
+            c.io,
+            c.device,
+            c.q,
+            c.mem_kind,
             pfp,
             opts.draft_vocab_path,
             eng_cfg,
@@ -536,11 +524,11 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
             if (opts.speculator_mode == .none) null else opts.dk_s,
         )
     else
-        try continuous_batch.ContinuousBatchEngine.initWithConfig(opts.allocator, opts.device, opts.q, opts.mem_kind, eng_cfg, opts.p3_k, opts.bk_s, opts.vk_s);
+        try continuous_batch.ContinuousBatchEngine.initWithConfig(c.allocator, c.device, c.q, c.mem_kind, eng_cfg, opts.p3_k, opts.bk_s, opts.vk_s);
     defer eng.deinit();
-    if (opts.vcn_mode == .auto and opts.backend_kind == .kfd_aql and opts.topo.gpus[0].drm_render_minor != 0) {
-        eng.attachVcn(opts.topo.gpus[0].drm_render_minor) catch |err| {
-            try out.print("[WARN] VCN attach failed on renderD{d}: {s}\n", .{ opts.topo.gpus[0].drm_render_minor, @errorName(err) });
+    if (opts.vcn_mode == .auto and opts.backend_kind == .kfd_aql and c.topo.gpus[0].drm_render_minor != 0) {
+        eng.attachVcn(c.topo.gpus[0].drm_render_minor) catch |err| {
+            try out.print("[WARN] VCN attach failed on renderD{d}: {s}\n", .{ c.topo.gpus[0].drm_render_minor, @errorName(err) });
         };
     }
     if (opts.speculator_mode == .dspark and eng.dm == null) {
@@ -548,24 +536,15 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         return error.InvalidArgs;
     }
 
-    applyEosTokens(&eng, &opts.active_model_cfg, tok_ptr, opts.default_eos_id);
+    applyEosTokens(&eng, &c.active_model_cfg, tok_ptr, c.default_eos_id);
+    const srv_cfg = makeServerConfig(c, resolved_image_tok_id);
 
-    const srv_cfg = io_uring_http.ServerConfig{
-        .max_conns = opts.max_conns,
-        .max_header_bytes = opts.max_header_kb * 1024,
-        .max_body_bytes = opts.max_body_mb * 1024 * 1024,
-        .served_model_name = opts.served_model_name,
-        .chat_template = opts.active_model_cfg.chat_template,
-        .default_eos_id = opts.default_eos_id,
-        .image_token_id = resolved_image_tok_id,
-    };
-
-    if (opts.run_test_server) {
-        try inkling2_engine_bench.runServerLoopbackSelfTest(opts.allocator, &eng, tok_ptr, srv_cfg, out);
+    if (c.run_test_server) {
+        try inkling2_engine_bench.runServerLoopbackSelfTest(c.allocator, &eng, tok_ptr, srv_cfg, out);
     }
-    if (opts.run_serve) {
+    if (c.run_serve) {
         const integ = ebpf_monitor.checkHostIntegrity(null, false);
-        const vm_t = ebpf_monitor.snapshotTelemetry(opts.io, opts.allocator);
+        const vm_t = ebpf_monitor.snapshotTelemetry(c.io, c.allocator);
         const active_spec: []const u8 = if (eng.enable_dspark and eng.dm != null) "dspark" else "none";
         const active_draft_vocab: usize = if (eng.dm) |*dm| (if (dm.hot_vocab_len > 0) dm.hot_vocab_len else eng.m.vocab_size) else 0;
         const active_dense: []const u8 = if (eng.dense_mode == abi.HIX2_DENSE_MODE_FP16) "fp16" else "w8a16";
@@ -574,22 +553,22 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         try out.print(
             "[hix2-serve] model={s} tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} moe_prefill_act={s} max_seqs={d} chunk={d} megakernel={} mega_ctas={d} speculator={s} draft_vocab={d} vcn={} max_conns={d} max_body_mb={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
             .{
-                opts.served_model_name,
-                opts.tp_world,
+                c.served_model_name,
+                c.tp_world,
                 sizing.max_seq_len,
                 sizing.blocks_per_visit,
                 @tagName(opts.kv_cache_mode),
                 active_dense,
                 active_prefill_act,
-                opts.max_active_seqs,
+                c.max_active_seqs,
                 serve_chunk,
                 eng.enable_megakernel,
                 eng.m.mega_ctas,
                 active_spec,
                 active_draft_vocab,
                 vcn_active,
-                opts.max_conns,
-                opts.max_body_mb,
+                c.max_conns,
+                c.max_body_mb,
                 integ.memlock_unlimited,
                 integ.compact_unevictable_allowed,
                 vm_t.evicted_ms,
@@ -600,22 +579,21 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
                 integ.memlock_unlimited, integ.compact_unevictable_allowed,
             });
         }
-
-        if (opts.kv_offload_ram_mb > 0) {
+        if (c.kv_offload_ram_mb > 0) {
             try out.print("[hix2-serve] kv_offload_ram_mb={d} disk={s}\n", .{
-                opts.kv_offload_ram_mb,
-                opts.kv_offload_disk_path orelse "none",
+                c.kv_offload_ram_mb,
+                c.kv_offload_disk_path orelse "none",
             });
         }
-        if (opts.moe_offload_vram_mb > 0) {
+        if (c.moe_offload_vram_mb > 0) {
             try out.print("[hix2-serve] moe_offload_vram_mb={d} moe_offload_ram_mb={d} disk={s} lookahead={}\n", .{
-                opts.moe_offload_vram_mb,
-                opts.moe_offload_ram_mb,
-                opts.moe_offload_disk_path orelse "none",
-                opts.moe_lookahead,
+                c.moe_offload_vram_mb,
+                c.moe_offload_ram_mb,
+                c.moe_offload_disk_path orelse "none",
+                c.moe_lookahead,
             });
         }
-        try serveHttpLoop(opts.allocator, opts.serve_host, opts.serve_port, eng.backend(), tok_ptr, srv_cfg, out);
+        try serveHttpLoop(c.allocator, c.serve_host, c.serve_port, eng.backend(), tok_ptr, srv_cfg, out);
     }
 }
 
@@ -740,32 +718,34 @@ test "parseIpv4Host validates dotted IPv4 addresses" {
 
 test "Qwen4ServeOpts defaults kv_cache_mode to fp16" {
     const o = Qwen4ServeOpts{
-        .allocator = std.testing.allocator,
-        .io = undefined,
-        .device = undefined,
-        .q = undefined,
+        .common = .{
+            .allocator = std.testing.allocator,
+            .io = undefined,
+            .device = undefined,
+            .q = undefined,
+            .hsaco_dir = "",
+            .topo = undefined,
+            .mem_kind = .host_vram_bar,
+            .pack_file_path = null,
+            .tokenizer_path = null,
+            .served_model_name = "qwen4",
+            .active_model_cfg = .{},
+            .default_eos_id = null,
+            .tp_world = 1,
+            .gpu_mem_util = 0.9,
+            .max_seq_len_opt = null,
+            .prefill_chunk_opt = null,
+            .max_active_seqs = 1,
+            .max_conns = 1,
+            .max_header_kb = 1,
+            .max_body_mb = 1,
+            .serve_host = "127.0.0.1",
+            .serve_port = 0,
+            .run_test_server = false,
+            .run_serve = false,
+        },
         .sig = undefined,
-        .hsaco_dir = "",
-        .topo = undefined,
-        .mem_kind = .host_vram_bar,
-        .pack_file_path = null,
-        .tokenizer_path = null,
-        .served_model_name = "qwen4",
-        .active_model_cfg = .{},
-        .default_eos_id = null,
-        .tp_world = 1,
-        .gpu_mem_util = 0.9,
-        .max_seq_len_opt = null,
-        .prefill_chunk_opt = null,
-        .max_active_seqs = 1,
         .ple_storage = .auto,
-        .max_conns = 1,
-        .max_header_kb = 1,
-        .max_body_mb = 1,
-        .serve_host = "127.0.0.1",
-        .serve_port = 0,
-        .run_test_server = false,
-        .run_serve = false,
     };
     try std.testing.expectEqual(kv_conv_pager.KvCacheMode.fp16, o.kv_cache_mode);
 }

@@ -272,10 +272,6 @@ pub const QsaWorkingSetPool = struct {
         return self.pinned_len;
     }
 
-    pub fn usedSlotCount(self: *const QsaWorkingSetPool) usize {
-        return self.cfg.num_vram_slots - self.vram_free_len;
-    }
-
     pub fn lookupVramSlot(self: *const QsaWorkingSetPool, key: BlockKey) ?u32 {
         const ram_idx = self.ramSlotIndex(key) catch return null;
         const v = self.ram_to_vram_mirror[ram_idx];
@@ -286,16 +282,6 @@ pub const QsaWorkingSetPool = struct {
     pub fn slotMeta(self: *const QsaWorkingSetPool, slot: u32) VramSlotMeta {
         std.debug.assert(slot < self.cfg.num_vram_slots);
         return self.vram_slots[slot];
-    }
-
-    pub fn syncMirrorToResidency(self: *QsaWorkingSetPool) !void {
-        if (self.ram_to_vram_slot.ptr != self.ram_to_vram_mirror.ptr) {
-            @memcpy(self.ram_to_vram_slot, self.ram_to_vram_mirror);
-        } else if (self.device) |dev| {
-            if (self.residency_buf) |rsb| {
-                try dev.copyH2D(rsb, 0, std.mem.sliceAsBytes(self.ram_to_vram_mirror));
-            }
-        }
     }
 
     pub fn syncResidencyToMirror(self: *QsaWorkingSetPool) !void {
@@ -459,23 +445,6 @@ pub const QsaWorkingSetPool = struct {
     /// allocating a free slot / evicting global `lru_tail` if full) at MRU `lru_head`.
     pub fn allocOrEvictSlot(self: *QsaWorkingSetPool, key: BlockKey) !u32 {
         return self.allocOrEvictInternal(key, false);
-    }
-
-    /// Release a single resident key back to the free stack (unpinned only, or forced
-    /// when `force` is true).
-    pub fn releaseKey(self: *QsaWorkingSetPool, key: BlockKey) !void {
-        const ram_idx = try self.ramSlotIndex(key);
-        const cur = self.ram_to_vram_mirror[ram_idx];
-        if (cur < 0) return;
-        const slot: u32 = @intCast(cur);
-        const m = &self.vram_slots[slot];
-        if (m.pin_count > 0) return error.SlotPinned;
-        if (m.in_lru) self.lruUnlink(slot);
-        self.setResidency(ram_idx, RESIDENT_NONE);
-        m.occupied = false;
-        m.key = .{};
-        self.vram_free[self.vram_free_len] = slot;
-        self.vram_free_len += 1;
     }
 
     /// Release all VRAM slots belonging to `seq_idx` across all QSA layers (zero leaks

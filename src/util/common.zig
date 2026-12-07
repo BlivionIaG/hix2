@@ -38,17 +38,6 @@ pub fn bf16BytesToF16(allocator: std.mem.Allocator, src_bytes: []const u8) ![]u1
     return out;
 }
 
-pub fn bf16BytesToF32(allocator: std.mem.Allocator, src_bytes: []const u8) ![]f32 {
-    if ((src_bytes.len & 1) != 0) return error.LengthMismatch;
-    const n = src_bytes.len / 2;
-    const out = try allocator.alloc(f32, n);
-    for (0..n) |i| {
-        const b = std.mem.readInt(u16, src_bytes[i * 2 ..][0..2], .little);
-        out[i] = bf16BitsToF32(b);
-    }
-    return out;
-}
-
 pub fn cosineSimilarityF32(a: []const f32, b: []const f32) f64 {
     var dot: f64 = 0.0;
     var na: f64 = 0.0;

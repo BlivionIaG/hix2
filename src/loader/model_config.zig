@@ -682,23 +682,6 @@ pub fn readSmallFilePosix(allocator: std.mem.Allocator, path: []const u8, max_by
     return try out.toOwnedSlice(allocator);
 }
 
-pub fn loadFromDirPosix(allocator: std.mem.Allocator, dir_path: []const u8) !?ModelConfig {
-    const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{dir_path});
-    defer allocator.free(cfg_path);
-    const cfg_bytes = (try readSmallFilePosix(allocator, cfg_path, 4 * 1024 * 1024)) orelse return null;
-    defer allocator.free(cfg_bytes);
-
-    var mc = try parseConfigJson(allocator, cfg_bytes);
-
-    const gen_path = try std.fmt.allocPrint(allocator, "{s}/generation_config.json", .{dir_path});
-    defer allocator.free(gen_path);
-    if (try readSmallFilePosix(allocator, gen_path, 1024 * 1024)) |gen_bytes| {
-        defer allocator.free(gen_bytes);
-        mc.applyGenerationConfigJson(allocator, gen_bytes);
-    }
-    return mc;
-}
-
 pub fn loadFromDir(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) !?ModelConfig {
     const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{dir_path});
     defer allocator.free(cfg_path);

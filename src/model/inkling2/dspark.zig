@@ -399,10 +399,6 @@ pub const AdaptiveDsparkSchedule = struct {
 // Deterministic Seed Helpers & Draft Model / Workspace
 // ---------------------------------------------------------------------------
 
-fn f16FromVal(v: f64) u16 {
-    return @bitCast(@as(u16, @bitCast(@as(f16, @floatCast(v)))));
-}
-
 pub fn fillDetF16(buf: []u16, seed: u64, scale: f64) void {
     for (buf, 0..) |*dst, i| {
         const s = seed +% @as(u64, @intCast(i)) *% 0x9E3779B97F4A7C15;
@@ -1305,20 +1301,6 @@ pub const DsparkModel = struct {
         if (taps_bf16.len != n * NUM_TAPS * H) return error.InvalidArgs;
         try self.arena.copyIn(self.device, .{ .va = self.ctx_taps_s.va, .offset = self.ctx_taps_s.offset, .size = n * NUM_TAPS * H * @sizeOf(u16) }, std.mem.sliceAsBytes(taps_bf16));
         try self.precomputeContextKvAtVa(q, sig, k, self.ctx_taps_s.va, positions, req);
-    }
-
-    pub fn precomputeContextKvDevice(
-        self: *DsparkModel,
-        q: hal.QueueHandle,
-        sig: ?*hal.Signal,
-        k: DsparkKernels,
-        taps_bf16_va: u64,
-        positions: []const u32,
-        req: usize,
-    ) !void {
-        const n = positions.len;
-        if (n == 0 or n > 64) return error.InvalidArgs;
-        try self.precomputeContextKvAtVa(q, sig, k, taps_bf16_va, positions, req);
     }
 
     fn precomputeContextKvAtVa(

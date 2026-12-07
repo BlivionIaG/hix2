@@ -442,10 +442,6 @@ pub const MegaModel = struct {
         return initShardedEx(allocator, device, 0, kind, kv_mode, num_seqs, blocks_per_visit, max_seq_len, 1, 0, 0, false);
     }
 
-    pub fn initMultiSeqEx(allocator: std.mem.Allocator, device: hal.DeviceHAL, kind: hal.MemKind, kv_mode: PagerMod.KvCacheMode, num_seqs: usize, blocks_per_visit: usize, max_seq_len: usize, moe_prefill_fp16: bool) !MegaModel {
-        return initShardedEx(allocator, device, 0, kind, kv_mode, num_seqs, blocks_per_visit, max_seq_len, 1, 0, 0, moe_prefill_fp16);
-    }
-
     pub fn initMultiSeqWithOffload(
         allocator: std.mem.Allocator,
         device: hal.DeviceHAL,
@@ -1360,21 +1356,6 @@ pub const MegaModel = struct {
         return initFromPackShardedEx(allocator, device, 0, kind, pack_path, kv_mode, num_seqs, blocks_per_visit, max_seq_len, verify_sha256, 1, 0, 0, false);
     }
 
-    pub fn initFromPackEx(
-        allocator: std.mem.Allocator,
-        device: hal.DeviceHAL,
-        kind: hal.MemKind,
-        pack_path: []const u8,
-        kv_mode: PagerMod.KvCacheMode,
-        num_seqs: usize,
-        blocks_per_visit: usize,
-        max_seq_len: usize,
-        verify_sha256: bool,
-        moe_prefill_fp16: bool,
-    ) !MegaModel {
-        return initFromPackShardedEx(allocator, device, 0, kind, pack_path, kv_mode, num_seqs, blocks_per_visit, max_seq_len, verify_sha256, 1, 0, 0, moe_prefill_fp16);
-    }
-
     pub fn initFromPackWithOffload(
         allocator: std.mem.Allocator,
         device: hal.DeviceHAL,
@@ -2286,11 +2267,6 @@ pub const MegaModel = struct {
 
     pub fn syncBlockTableForSeqRange(self: *MegaModel, seq_idx: usize, start_pos: usize, count: usize) !void {
         try self.pager.ensureRangeAllVisits(seq_idx, start_pos, count);
-        try self.pager.syncTablesToDevice(self.device, &self.arena);
-    }
-
-    pub fn sharePrefixBlocksForSeqs(self: *MegaModel, src_seq: usize, dst_seq: usize, prefix_tokens: usize) !void {
-        try self.pager.sharePrefixBlocks(src_seq, dst_seq, prefix_tokens);
         try self.pager.syncTablesToDevice(self.device, &self.arena);
     }
 };

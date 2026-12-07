@@ -86,4 +86,137 @@ pub const EngineBackend = struct {
     pub fn clearRadixCache(self: EngineBackend) void {
         self.vtable.clearRadixCache(self.ptr);
     }
+
+    /// Generates an `EngineBackend` vtable shim for any engine type `T` implementing
+    /// `enqueue`, `cancelRequest`, `step`, `takeDeltas`, `hasActiveWork`,
+    /// `snapshotMetrics`, `modelInfo`, and `clearRadixCache`.
+    pub fn from(comptime T: type, ptr: *T) EngineBackend {
+        const Shim = struct {
+            fn sEnqueue(p: *anyopaque, prompt_tokens: []const u32, images: []mm.DecodedImage, sampling: api.SamplingParams, eos_token_id: ?u32) anyerror!u64 {
+                return @as(*T, @ptrCast(@alignCast(p))).enqueue(prompt_tokens, images, sampling, eos_token_id);
+            }
+            fn sCancelRequest(p: *anyopaque, req_id: u64) bool {
+                return @as(*T, @ptrCast(@alignCast(p))).cancelRequest(req_id);
+            }
+            fn sStep(p: *anyopaque) anyerror!bool {
+                return @as(*T, @ptrCast(@alignCast(p))).step();
+            }
+            fn sTakeDeltas(p: *anyopaque, allocator: std.mem.Allocator) anyerror![]TokenDelta {
+                return @as(*T, @ptrCast(@alignCast(p))).takeDeltas(allocator);
+            }
+            fn sHasActiveWork(p: *const anyopaque) bool {
+                return @as(*const T, @ptrCast(@alignCast(p))).hasActiveWork();
+            }
+            fn sSnapshotMetrics(p: *const anyopaque) api.EngineMetricsSnapshot {
+                return @as(*const T, @ptrCast(@alignCast(p))).snapshotMetrics();
+            }
+            fn sModelInfo(p: *const anyopaque) ModelInfo {
+                return @as(*const T, @ptrCast(@alignCast(p))).modelInfo();
+            }
+            fn sClearRadixCache(p: *anyopaque) void {
+                @as(*T, @ptrCast(@alignCast(p))).clearRadixCache();
+            }
+            const vtable = VTable{
+                .enqueue = sEnqueue,
+                .cancelRequest = sCancelRequest,
+                .step = sStep,
+                .takeDeltas = sTakeDeltas,
+                .hasActiveWork = sHasActiveWork,
+                .snapshotMetrics = sSnapshotMetrics,
+                .modelInfo = sModelInfo,
+                .clearRadixCache = sClearRadixCache,
+            };
+        };
+        return .{ .ptr = ptr, .vtable = &Shim.vtable };
+    }
 };
+
+pub const EosSet = struct {
+    ids: [4]u32 = .{ 0, 0, 0, 0 },
+    count: u8 = 0,
+
+    pub fn set(self: *EosSet, ids: []const u32) void {
+        self.count = 0;
+        for (ids) |id| {
+            var dup = false;
+            for (self.ids[0..self.count]) |ex| {
+                if (ex == id) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup and self.count < self.ids.len) {
+                self.ids[self.count] = id;
+                self.count += 1;
+            }
+        }
+    }
+
+    pub fn contains(self: *const EosSet, req_eos: ?u32, tok: u32) bool {
+        if (req_eos) |eid| {
+            if (tok == eid) return true;
+        }
+        for (self.ids[0..self.count]) |eid| {
+            if (tok == eid) return true;
+        }
+        return false;
+    }
+
+    pub fn slice(self: *const EosSet) []const u32 {
+        return self.ids[0..self.count];
+    }
+};
+
+test "EosSet deduplicates and matches per-request and default EOS tokens" {
+    var eos = EosSet{};
+    eos.set(&.{ 1, 2, 1, 3, 4, 5 });
+    try std.testing.expectEqual(@as(u8, 4), eos.count);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4 }, eos.slice());
+    try std.testing.expect(eos.contains(null, 2));
+    try std.testing.expect(eos.contains(99, 99));
+    try std.testing.expect(!eos.contains(99, 5));
+}
+
+test "EngineBackend.from dispatches through type-erased vtable" {
+    const Dummy = struct {
+        active: bool = true,
+        cleared: bool = false,
+        cancelled: u64 = 0,
+
+        pub fn enqueue(_: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) anyerror!u64 {
+            return 42;
+        }
+        pub fn cancelRequest(self: *@This(), req_id: u64) bool {
+            self.cancelled = req_id;
+            return true;
+        }
+        pub fn step(_: *@This()) anyerror!bool {
+            return false;
+        }
+        pub fn takeDeltas(_: *@This(), _: std.mem.Allocator) anyerror![]TokenDelta {
+            return &.{};
+        }
+        pub fn hasActiveWork(self: *const @This()) bool {
+            return self.active;
+        }
+        pub fn snapshotMetrics(_: *const @This()) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        pub fn modelInfo(_: *const @This()) ModelInfo {
+            return .{ .vocab_size = 777 };
+        }
+        pub fn clearRadixCache(self: *@This()) void {
+            self.cleared = true;
+        }
+    };
+    var d = Dummy{};
+    const b = EngineBackend.from(Dummy, &d);
+    try std.testing.expectEqual(@as(u64, 42), try b.enqueue(&.{1}, &.{}, .{}, null));
+    try std.testing.expect(b.cancelRequest(7));
+    try std.testing.expectEqual(@as(u64, 7), d.cancelled);
+    try std.testing.expect(!(try b.step()));
+    try std.testing.expect(b.hasActiveWork());
+    try std.testing.expectEqual(@as(u32, 777), b.modelInfo().vocab_size);
+    b.clearRadixCache();
+    try std.testing.expect(d.cleared);
+}

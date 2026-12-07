@@ -121,21 +121,3 @@ pub fn defaultModelConfig() model_config.ModelConfig {
     mc.full_attn_layer_mask = full_mask;
     return mc;
 }
-
-pub fn gdnLayerIdx(mc: *const model_config.ModelConfig, layer_idx: u32) ?u32 {
-    if (mc.isFullAttnLayer(layer_idx)) return null;
-    var count: u32 = 0;
-    for (0..layer_idx) |l| {
-        if (!mc.isFullAttnLayer(@intCast(l))) count += 1;
-    }
-    return count;
-}
-
-pub fn fullAttnLayerIdx(mc: *const model_config.ModelConfig, layer_idx: u32) ?u32 {
-    if (!mc.isFullAttnLayer(layer_idx)) return null;
-    var count: u32 = 0;
-    for (0..layer_idx) |l| {
-        if (mc.isFullAttnLayer(@intCast(l))) count += 1;
-    }
-    return count;
-}
