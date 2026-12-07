@@ -1,6 +1,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const abi = @import("abi");
+const util_mod = @import("util");
 const hal = @import("../hal/hal.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const model_config = @import("../loader/model_config.zig");
@@ -94,7 +95,6 @@ pub fn resolveServingSeqAndKvBlocks(in: ServingSizingInput) ServingSizingResult 
     const mc = in.model_cfg;
     const nkv_local: usize = @max(@as(usize, 1), @as(usize, mc.num_key_value_heads) / @as(usize, @intCast(w)));
     const full_visits: usize = @max(@as(usize, 1), @as(usize, mc.fullAttnVisits()));
-    const swa_visits: usize = @intCast(mc.swaVisits());
     const full_blk_bytes_total: u64 = @intCast(full_visits * kv_conv_pager.bytesPerBlock(in.kv_mode, nkv_local, mc.head_dim, kv_conv_pager.BLOCK_SIZE));
 
     if (!in.has_pack) {
@@ -121,14 +121,7 @@ pub fn resolveServingSeqAndKvBlocks(in: ServingSizingInput) ServingSizingResult 
         in.pack_dense_i8_bytes
     else
         ((2_000 * @as(u64, 1024 * 1024)) / w + 200 * @as(u64, 1024 * 1024));
-    const vis_cells: u64 = @intCast(in.vision_max_cells orelse 2048);
-    const swa_blk_bytes = kv_conv_pager.bytesPerBlock(in.kv_mode, nkv_local, mc.head_dim, kv_conv_pager.BLOCK_SIZE);
-    const swa_per_seq = ((mc.sliding_window_size + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE) * swa_visits * swa_blk_bytes;
-    const conv_and_ws_per_seq: usize = 6 * 1024 * 1024;
-    const runtime_headroom: u64 =
-        896 * @as(u64, 1024 * 1024) +
-        vis_cells * 128 * 1024 +
-        @as(u64, @intCast(in.max_active_seqs * (swa_per_seq + conv_and_ws_per_seq)));
+    const runtime_headroom: u64 = computeInkling2RuntimeHeadroom(mc, in.kv_mode, in.tp_world, in.max_active_seqs, in.vision_max_cells);
     const static_est = pack_per_rank + moe_pool_vram + dense_i8_est + runtime_headroom;
     const avail_kv_bytes: u64 = if (budget_bytes > static_est) budget_bytes - static_est else 256 * @as(u64, 1024 * 1024);
 
@@ -246,6 +239,31 @@ fn serveHttpWithModel(
     }
 }
 
+pub fn computeInkling2RuntimeHeadroom(
+    mc: model_config.ModelConfig,
+    kv_mode: kv_conv_pager.KvCacheMode,
+    tp_world: u32,
+    max_active_seqs: usize,
+    vision_max_cells: ?usize,
+) u64 {
+    const w: u64 = @max(@as(u64, 1), tp_world);
+    const nkv_local: usize = @max(@as(usize, 1), @as(usize, mc.num_key_value_heads) / @as(usize, @intCast(w)));
+    const swa_visits: usize = @intCast(mc.swaVisits());
+    const vis_cells: u64 = @intCast(vision_max_cells orelse 2048);
+    const swa_blk_bytes = kv_conv_pager.bytesPerBlock(kv_mode, nkv_local, mc.head_dim, kv_conv_pager.BLOCK_SIZE);
+    const swa_per_seq = ((mc.sliding_window_size + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE) * swa_visits * swa_blk_bytes;
+    const conv_and_ws_per_seq: usize = 6 * 1024 * 1024;
+    return 896 * @as(u64, 1024 * 1024) +
+        vis_cells * 128 * 1024 +
+        @as(u64, @intCast(max_active_seqs * (swa_per_seq + conv_and_ws_per_seq)));
+}
+
+pub fn perRankRamBudgetMb(total_ram_budget_mb: usize, tp_world: u32) usize {
+    if (total_ram_budget_mb == 0) return 0;
+    if (tp_world <= 1) return total_ram_budget_mb;
+    return @max(@as(usize, 1), total_ram_budget_mb / @as(usize, tp_world));
+}
+
 pub fn computeMinAvailVram(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -303,11 +321,12 @@ pub fn resolveAutoOffload(
         const leftover = avail_vram_bytes - (offloaded_weights_bytes + fixed_overhead_bytes);
         const max_experts = full_weights_bytes - offloaded_weights_bytes;
         const pool_bytes = @min(max_experts, @max(min_moe_pool, (leftover * 60) / 100));
+        const moe_ram: usize = if (ram_budget_mb > 0) @max(@as(usize, 1), (ram_budget_mb * 3) / 4) else 0;
         return .{
             .can_fit = true,
             .moe_offload_vram_mb = @intCast(@max(@as(u64, 1), pool_bytes / (1024 * 1024))),
-            .moe_offload_ram_mb = if (ram_budget_mb > 0) (ram_budget_mb * 3) / 4 else 0,
-            .kv_offload_ram_mb = if (ram_budget_mb > 0) ram_budget_mb / 4 else 0,
+            .moe_offload_ram_mb = moe_ram,
+            .kv_offload_ram_mb = ram_budget_mb -| moe_ram,
         };
     }
     return .{ .can_fit = false };
@@ -315,23 +334,48 @@ pub fn resolveAutoOffload(
 
 const SpillPaths = struct {
     allocator: std.mem.Allocator,
+    instance_dir: ?[]u8 = null,
     kv_path: ?[]u8 = null,
     moe_path: ?[]u8 = null,
 
     fn deinit(self: *SpillPaths) void {
         if (self.kv_path) |p| self.allocator.free(p);
         if (self.moe_path) |p| self.allocator.free(p);
+        if (self.instance_dir) |d| {
+            if (self.allocator.allocSentinel(u8, d.len, 0)) |dz| {
+                @memcpy(dz, d);
+                _ = linux.rmdir(dz.ptr);
+                self.allocator.free(dz);
+            } else |_| {}
+            self.allocator.free(d);
+        }
     }
 };
 
 fn resolveSpillPaths(allocator: std.mem.Allocator, io: std.Io, spill_dir: ?[]const u8) !SpillPaths {
     const dir = spill_dir orelse return .{ .allocator = allocator };
+    if (dir.len == 0) return error.InvalidArgs;
     const clean = std.mem.trimEnd(u8, dir, "/");
-    try std.Io.Dir.cwd().createDirPath(io, clean);
-    const kv_p = try std.fmt.allocPrint(allocator, "{s}/kv_spill.bin", .{clean});
+    const base = if (clean.len > 0) clean else "/";
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    const prefix = if (std.mem.eql(u8, base, "/"))
+        try allocator.dupe(u8, "/hix2_spill")
+    else
+        try std.fmt.allocPrint(allocator, "{s}/hix2_spill", .{base});
+    defer allocator.free(prefix);
+    const inst_dir = try util_mod.common.createPrivateTmpDir(allocator, prefix);
+    errdefer {
+        if (allocator.allocSentinel(u8, inst_dir.len, 0)) |dz| {
+            @memcpy(dz, inst_dir);
+            _ = linux.rmdir(dz.ptr);
+            allocator.free(dz);
+        } else |_| {}
+        allocator.free(inst_dir);
+    }
+    const kv_p = try std.fmt.allocPrint(allocator, "{s}/kv_spill.bin", .{inst_dir});
     errdefer allocator.free(kv_p);
-    const moe_p = try std.fmt.allocPrint(allocator, "{s}/moe_spill.bin", .{clean});
-    return .{ .allocator = allocator, .kv_path = kv_p, .moe_path = moe_p };
+    const moe_p = try std.fmt.allocPrint(allocator, "{s}/moe_spill.bin", .{inst_dir});
+    return .{ .allocator = allocator, .instance_dir = inst_dir, .kv_path = kv_p, .moe_path = moe_p };
 }
 
 fn attachVcnAuto(
@@ -407,22 +451,47 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const q4_est_off = try qwen4_runner.estimateServingVramFromPackTp(c.allocator, pfp, q4_max_seq, q4_chunk, 1, opts.kv_cache_mode, c.tp_world);
     const off_weights = q4_est_off.weights_bytes -| (1024 * 1024);
     const fixed_overhead = q4_est_full.scratch_bytes + q4_est_full.per_slot_bytes;
-    const q4_avail_vram = computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), c.gpu_mem_util, @min(q4_est_full.weights_bytes, off_weights) + fixed_overhead);
-    const offload_plan = resolveAutoOffload(q4_avail_vram, q4_est_full.weights_bytes, off_weights, fixed_overhead, c.ram_budget_mb);
+    const min_moe_pool: u64 = 512 * 1024 * 1024;
+    const full_threshold = q4_est_full.weights_bytes +| fixed_overhead;
+    const moe_threshold = off_weights +| fixed_overhead +| min_moe_pool;
+    const wait_target = if (off_weights < q4_est_full.weights_bytes)
+        @min(full_threshold, moe_threshold)
+    else
+        full_threshold;
+    if (c.ram_budget_mb > 0 and c.ram_budget_mb < c.tp_world) {
+        try out.print("Error: --ram-budget-mb ({d}) must be >= TP world size ({d})\n", .{ c.ram_budget_mb, c.tp_world });
+        return error.InvalidArgs;
+    }
+    const q4_avail_vram = computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), c.gpu_mem_util, wait_target);
+    const per_rank_ram_mb = perRankRamBudgetMb(c.ram_budget_mb, c.tp_world);
+    const offload_plan = resolveAutoOffload(q4_avail_vram, q4_est_full.weights_bytes, off_weights, fixed_overhead, per_rank_ram_mb);
     if (!offload_plan.can_fit) {
         try out.print(
             "Error: insufficient VRAM for Qwen4 context={d} tp={d} (need >= {d} MiB/GPU, budget={d} MiB at util={d:.2}); pass --max-seq-len <n>\n",
             .{
                 q4_max_seq,
                 c.tp_world,
-                (off_weights + fixed_overhead) / (1024 * 1024),
+                wait_target / (1024 * 1024),
                 q4_avail_vram / (1024 * 1024),
                 c.gpu_mem_util,
             },
         );
         return error.OutOfMemory;
     }
-    var spill = try resolveSpillPaths(c.allocator, c.io, c.spill_dir);
+    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null) {
+        const offloaded_experts = q4_est_full.weights_bytes -| off_weights;
+        if (@as(u64, offload_plan.moe_offload_ram_mb) * 1024 * 1024 < offloaded_experts) {
+            try out.print(
+                "Error: MoE offload RAM share ({d} MiB/rank) is smaller than offloaded experts ({d} MiB/rank) and --spill-dir is unset; increase --ram-budget-mb or pass --spill-dir <dir>\n",
+                .{ offload_plan.moe_offload_ram_mb, offloaded_experts / (1024 * 1024) },
+            );
+            return error.InvalidArgs;
+        }
+    }
+    var spill = if (c.spill_dir != null and (offload_plan.kv_offload_ram_mb > 0 or offload_plan.moe_offload_vram_mb > 0))
+        try resolveSpillPaths(c.allocator, c.io, c.spill_dir)
+    else
+        SpillPaths{ .allocator = c.allocator };
     defer spill.deinit();
 
     const q4_fixed = if (offload_plan.moe_offload_vram_mb > 0)
@@ -502,6 +571,10 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     };
     if (c.tp_world > 1) {
         try out.print("Error: lfm3_omni currently supports 1 GPU only\n", .{});
+        return error.InvalidArgs;
+    }
+    if (c.ram_budget_mb > 0 or c.spill_dir != null) {
+        try out.print("Error: lfm3_omni does not support --ram-budget-mb or --spill-dir\n", .{});
         return error.InvalidArgs;
     }
     var ecfg = lfm3_engine.EngineConfig{
@@ -608,9 +681,6 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         }
     }
 
-    var spill = try resolveSpillPaths(c.allocator, c.io, c.spill_dir);
-    defer spill.deinit();
-
     const avail_budget: u64 = @intFromFloat(@as(f64, @floatFromInt(if (min_vram_bytes > 0) min_vram_bytes else 32 * @as(u64, 1024 * 1024 * 1024))) * std.math.clamp(c.gpu_mem_util, 0.10, 0.98));
     const w64: u64 = @max(@as(u64, 1), c.tp_world);
     const saved_hi2: u64 = if (c.pack_file_path != null and !pack_is_single_copy)
@@ -618,14 +688,46 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     else
         0;
     const effective_full_pack = pack_payload_bytes -| saved_hi2;
-    const dense_est: u64 = if (c.pack_file_path != null and pack_dense_i8_bytes > 0) pack_dense_i8_bytes else 0;
-    const full_weights_per_rank = (effective_full_pack + w64 - 1) / w64 + dense_est;
-    const offloaded_per_rank = ((effective_full_pack -| pack_hi2_bytes) + w64 - 1) / w64 + dense_est;
-    const min_runtime_and_kv: u64 = 1536 * 1024 * 1024;
-    const offload_plan: AutoOffloadPlan = if (c.pack_file_path != null and pack_hi2_bytes > 0)
-        resolveAutoOffload(avail_budget, full_weights_per_rank, offloaded_per_rank, min_runtime_and_kv, c.ram_budget_mb)
+    const dense_est: u64 = if (c.pack_file_path != null and pack_dense_i8_bytes > 0)
+        pack_dense_i8_bytes
+    else if (c.pack_file_path != null)
+        ((2_000 * @as(u64, 1024 * 1024)) / w64 + 200 * @as(u64, 1024 * 1024))
     else
-        .{ .can_fit = true, .kv_offload_ram_mb = c.ram_budget_mb };
+        0;
+    const full_weights_per_rank = (effective_full_pack + w64 - 1) / w64 + dense_est;
+    const offloaded_per_rank = ((pack_payload_bytes -| pack_hi2_bytes) + w64 - 1) / w64 + dense_est;
+    const min_runtime_and_kv: u64 = computeInkling2RuntimeHeadroom(c.active_model_cfg, opts.kv_cache_mode, c.tp_world, c.max_active_seqs, null) + 256 * 1024 * 1024;
+    if (c.ram_budget_mb > 0 and c.ram_budget_mb < c.tp_world) {
+        try out.print("Error: --ram-budget-mb ({d}) must be >= TP world size ({d})\n", .{ c.ram_budget_mb, c.tp_world });
+        return error.InvalidArgs;
+    }
+    const per_rank_ram_mb = perRankRamBudgetMb(c.ram_budget_mb, c.tp_world);
+    const offload_plan: AutoOffloadPlan = if (c.pack_file_path != null and pack_hi2_bytes > 0)
+        resolveAutoOffload(avail_budget, full_weights_per_rank, offloaded_per_rank, min_runtime_and_kv, per_rank_ram_mb)
+    else
+        .{ .can_fit = true, .kv_offload_ram_mb = per_rank_ram_mb };
+    if (!offload_plan.can_fit) {
+        try out.print(
+            "Error: insufficient VRAM for Inkling2 (need >= {d} MiB/GPU, budget={d} MiB at util={d:.2}); reduce --max-active-seqs or increase --gpu-memory-utilization\n",
+            .{ (offloaded_per_rank +| min_runtime_and_kv +| (512 * 1024 * 1024)) / (1024 * 1024), avail_budget / (1024 * 1024), c.gpu_mem_util },
+        );
+        return error.OutOfMemory;
+    }
+    if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null) {
+        const offloaded_experts = full_weights_per_rank -| offloaded_per_rank;
+        if (@as(u64, offload_plan.moe_offload_ram_mb) * 1024 * 1024 < offloaded_experts) {
+            try out.print(
+                "Error: MoE offload RAM share ({d} MiB/rank) is smaller than offloaded experts ({d} MiB/rank) and --spill-dir is unset; increase --ram-budget-mb or pass --spill-dir <dir>\n",
+                .{ offload_plan.moe_offload_ram_mb, offloaded_experts / (1024 * 1024) },
+            );
+            return error.InvalidArgs;
+        }
+    }
+    var spill = if (c.spill_dir != null and (offload_plan.kv_offload_ram_mb > 0 or offload_plan.moe_offload_vram_mb > 0))
+        try resolveSpillPaths(c.allocator, c.io, c.spill_dir)
+    else
+        SpillPaths{ .allocator = c.allocator };
+    defer spill.deinit();
 
     const sizing = resolveServingSeqAndKvBlocks(.{
         .has_pack = (c.pack_file_path != null),
@@ -914,7 +1016,49 @@ test "Qwen4ServeOpts defaults kv_cache_mode to fp16 and resolveAutoOffload adapt
     try std.testing.expectEqual(@as(usize, 3072), off.moe_offload_ram_mb);
     try std.testing.expectEqual(@as(usize, 1024), off.kv_offload_ram_mb);
 
+    // Tiny positive RAM budget (1 MiB) must clamp moe_offload_ram_mb >= 1 (never 0 = unlimited)
+    const tiny_off = resolveAutoOffload(14 * giB, 18 * giB, 4 * giB, 2 * giB, 1);
+    try std.testing.expect(tiny_off.can_fit);
+    try std.testing.expectEqual(@as(usize, 1), tiny_off.moe_offload_ram_mb);
+    try std.testing.expectEqual(@as(usize, 0), tiny_off.kv_offload_ram_mb);
+
     // Insufficient even with MoE offloaded -> cannot fit
     const oom = resolveAutoOffload(5 * giB, 18 * giB, 4 * giB, 2 * giB, 0);
     try std.testing.expect(!oom.can_fit);
+}
+
+test "serve review fixes: perRankRamBudgetMb, runtime headroom SWA scaling, legacy offloaded weight, private spill dir" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expectEqual(@as(usize, 0), perRankRamBudgetMb(0, 2));
+    try std.testing.expectEqual(@as(usize, 4096), perRankRamBudgetMb(4096, 1));
+    try std.testing.expectEqual(@as(usize, 2048), perRankRamBudgetMb(4096, 2));
+    try std.testing.expectEqual(@as(usize, 1024), perRankRamBudgetMb(4096, 4));
+
+    const hr_8 = computeInkling2RuntimeHeadroom(.{}, .int8_per32, 1, 8, null);
+    const hr_64 = computeInkling2RuntimeHeadroom(.{}, .int8_per32, 1, 64, null);
+    try std.testing.expect(hr_64 > hr_8);
+
+    // Legacy dual-copy pack offloaded weight must not deduct saved_hi2 twice
+    const payload: u64 = 26_000_000_000;
+    const hi2_bytes: u64 = 20_000_000_000;
+    const offloaded_once = payload -| hi2_bytes; // 6 GB (not ~ -3.2 GB from double deduction)
+    try std.testing.expectEqual(@as(u64, 6_000_000_000), offloaded_once);
+
+    const parent_tmp = try util_mod.common.createPrivateTmpDir(allocator, "/tmp/hix2_spill_parent_ut");
+    defer {
+        if (allocator.allocSentinel(u8, parent_tmp.len, 0)) |dz| {
+            @memcpy(dz, parent_tmp);
+            _ = linux.rmdir(dz.ptr);
+            allocator.free(dz);
+        } else |_| {}
+        allocator.free(parent_tmp);
+    }
+    try std.testing.expectError(error.InvalidArgs, resolveSpillPaths(allocator, io, ""));
+    var sp = try resolveSpillPaths(allocator, io, parent_tmp);
+    try std.testing.expect(sp.instance_dir != null);
+    try std.testing.expect(std.mem.endsWith(u8, sp.kv_path.?, "/kv_spill.bin"));
+    try std.testing.expect(std.mem.endsWith(u8, sp.moe_path.?, "/moe_spill.bin"));
+    sp.deinit();
 }

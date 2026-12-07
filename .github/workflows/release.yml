@@ -119,4 +119,4 @@ jobs:
             ```
 
             ### Standalone Static Tarball
-            Extract `hix2-${{ github.ref_name }}-linux-x86_64-gfx1030.tar.gz` and run `./hix2/bin/hix2 --hsaco-dir ./hix2/hsaco ...` on any Linux x86_64 host with `/dev/kfd`.
+            Extract `hix2-${{ github.ref_name }}-linux-x86_64-gfx1030.tar.gz` and run `./hix2/bin/hix2 serve <MODEL> --hsaco-dir ./hix2/hsaco --gpus 0` on any Linux x86_64 host with `/dev/kfd`.

@@ -168,8 +168,54 @@ fn parseIntRange(comptime T: type, s: []const u8, min_v: T, max_v: T) !T {
 
 fn parseFloatRange(s: []const u8, min_v: f64, max_v: f64) !f64 {
     const parsed = std.fmt.parseFloat(f64, s) catch return error.InvalidArgs;
-    if (parsed < min_v or parsed > max_v) return error.InvalidArgs;
+    if (!std.math.isFinite(parsed) or parsed < min_v or parsed > max_v) return error.InvalidArgs;
     return parsed;
+}
+
+const FlagEq = struct {
+    flag: []const u8,
+    eq_val: ?[]const u8,
+};
+
+fn splitFlagEq(arg: []const u8) FlagEq {
+    if (std.mem.startsWith(u8, arg, "--")) {
+        if (std.mem.indexOfScalar(u8, arg, '=')) |idx| {
+            return .{ .flag = arg[0..idx], .eq_val = arg[idx + 1 ..] };
+        }
+    }
+    return .{ .flag = arg, .eq_val = null };
+}
+
+fn isKnownOption(s: []const u8) bool {
+    const sp = splitFlagEq(s);
+    const known = [_][]const u8{
+        "-h",                 "--help",              "--model",
+        "--revision",         "--cache-dir",         "--hf-token",
+        "--offline",          "--tokenizer",         "--gpus",
+        "--arch",             "--backend",           "--cpu-isa",
+        "--cpu-threads",      "--hsaco-dir",         "--host",
+        "--port",             "--served-model-name", "--max-seq-len",
+        "--max-active-seqs",  "--kv-cache",          "--gpu-memory-utilization",
+        "--ram-budget-mb",    "--spill-dir",         "--prune-safetensors",
+        "--iters",            "--ref",               "--prefill-len",
+        "--prefill-chunk",    "--golden-dir",        "--vision-golden-dir",
+        "--video-golden-dir", "--audio-golden-dir",  "--speech-golden-dir",
+        "--profile",
+    };
+    for (known) |opt| {
+        if (std.mem.eql(u8, sp.flag, opt)) return true;
+    }
+    return false;
+}
+
+fn takeOptionValue(opt: []const u8, eq_val: ?[]const u8, arg_it: anytype, out: anytype) ![]const u8 {
+    if (eq_val) |v| return v;
+    const val = arg_it.next() orelse return error.InvalidArgs;
+    if (isKnownOption(val)) {
+        try out.print("Error: missing value for {s} (got option '{s}'; use {s}=<value> for dash-prefixed values)\n", .{ opt, splitFlagEq(val).flag, opt });
+        return error.InvalidArgs;
+    }
+    return val;
 }
 
 fn nonEmptyEnv(em: anytype, key: []const u8) ?[]const u8 {
@@ -295,35 +341,39 @@ fn parseCommandToken(s: []const u8) ?Command {
     return null;
 }
 
-fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytype) !bool {
-    if (std.mem.eql(u8, arg, "--model")) {
-        c.model_spec = arg_it.next() orelse return error.InvalidArgs;
-    } else if (std.mem.eql(u8, arg, "--revision")) {
-        c.revision_opt = arg_it.next() orelse return error.InvalidArgs;
-    } else if (std.mem.eql(u8, arg, "--cache-dir")) {
-        c.cache_dir_opt = arg_it.next() orelse return error.InvalidArgs;
-    } else if (std.mem.eql(u8, arg, "--hf-token")) {
-        c.hf_token_opt = arg_it.next() orelse return error.InvalidArgs;
-    } else if (std.mem.eql(u8, arg, "--offline")) {
+fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, cli_model_seen: *bool, out: anytype) !bool {
+    const sp = splitFlagEq(arg);
+    if (std.mem.eql(u8, sp.flag, "--model")) {
+        c.model_spec = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        cli_model_seen.* = true;
+    } else if (std.mem.eql(u8, sp.flag, "--revision")) {
+        c.revision_opt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--cache-dir")) {
+        c.cache_dir_opt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--hf-token")) {
+        c.hf_token_opt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--offline")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
         c.offline_mode = true;
-    } else if (std.mem.eql(u8, arg, "--tokenizer")) {
-        c.tokenizer_path = arg_it.next() orelse return error.InvalidArgs;
-    } else if (std.mem.eql(u8, arg, "--gpus")) {
-        c.gpus_csv = arg_it.next() orelse return error.InvalidArgs;
-    } else if (std.mem.eql(u8, arg, "--arch")) {
-        c.gpu_arch_opt = arg_it.next() orelse return error.InvalidArgs;
-    } else if (std.mem.eql(u8, arg, "--backend")) {
-        c.backend_kind = try parseBackendKind(arg_it.next() orelse return error.InvalidArgs);
-    } else if (std.mem.eql(u8, arg, "--cpu-isa")) {
-        const raw_isa = arg_it.next() orelse return error.InvalidArgs;
+    } else if (std.mem.eql(u8, sp.flag, "--tokenizer")) {
+        c.tokenizer_path = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--gpus")) {
+        c.gpus_csv = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--arch")) {
+        c.gpu_arch_opt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--backend")) {
+        c.backend_kind = try parseBackendKind(try takeOptionValue(sp.flag, sp.eq_val, arg_it, out));
+    } else if (std.mem.eql(u8, sp.flag, "--cpu-isa")) {
+        const raw_isa = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.cpu_isa_opt = cpu_isa.parseCpuIsa(raw_isa) catch {
             try out.print("Error: unknown --cpu-isa '{s}' (expected auto, scalar, avx2, or avx512)\n", .{raw_isa});
             return error.InvalidArgs;
         };
-    } else if (std.mem.eql(u8, arg, "--cpu-threads")) {
-        c.cpu_threads = std.fmt.parseInt(usize, arg_it.next() orelse return error.InvalidArgs, 10) catch return error.InvalidArgs;
-    } else if (std.mem.eql(u8, arg, "--hsaco-dir")) {
-        c.hsaco_dir_opt = arg_it.next() orelse return error.InvalidArgs;
+    } else if (std.mem.eql(u8, sp.flag, "--cpu-threads")) {
+        const raw_thr = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.cpu_threads = std.fmt.parseInt(usize, raw_thr, 10) catch return error.InvalidArgs;
+    } else if (std.mem.eql(u8, sp.flag, "--hsaco-dir")) {
+        c.hsaco_dir_opt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else {
         return false;
     }
@@ -331,29 +381,33 @@ fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anyty
 }
 
 fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytype) !bool {
-    if (std.mem.eql(u8, arg, "--host")) {
-        c.serve_host = arg_it.next() orelse return error.InvalidArgs;
-    } else if (std.mem.eql(u8, arg, "--port")) {
-        c.serve_port = std.fmt.parseInt(u16, arg_it.next() orelse return error.InvalidArgs, 10) catch return error.InvalidArgs;
-    } else if (std.mem.eql(u8, arg, "--served-model-name")) {
-        c.served_model_name_opt = arg_it.next() orelse return error.InvalidArgs;
-    } else if (std.mem.eql(u8, arg, "--max-seq-len")) {
-        c.max_seq_len_opt = try parseIntRange(usize, arg_it.next() orelse return error.InvalidArgs, 128, std.math.maxInt(usize));
-    } else if (std.mem.eql(u8, arg, "--max-active-seqs")) {
-        c.max_active_seqs = try parseIntRange(usize, arg_it.next() orelse return error.InvalidArgs, 1, continuous_batch.MAX_ACTIVE_SEQS_LIMIT);
-    } else if (std.mem.eql(u8, arg, "--kv-cache")) {
-        const kv = arg_it.next() orelse return error.InvalidArgs;
+    const sp = splitFlagEq(arg);
+    if (std.mem.eql(u8, sp.flag, "--host")) {
+        c.serve_host = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--port")) {
+        const raw_port = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.serve_port = std.fmt.parseInt(u16, raw_port, 10) catch return error.InvalidArgs;
+    } else if (std.mem.eql(u8, sp.flag, "--served-model-name")) {
+        c.served_model_name_opt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--max-seq-len")) {
+        c.max_seq_len_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 128, std.math.maxInt(usize));
+    } else if (std.mem.eql(u8, sp.flag, "--max-active-seqs")) {
+        c.max_active_seqs = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 1, continuous_batch.MAX_ACTIVE_SEQS_LIMIT);
+    } else if (std.mem.eql(u8, sp.flag, "--kv-cache")) {
+        const kv = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.kv_cache_mode_opt = parseKvCacheMode(kv) catch {
             try out.print("Error: unknown --kv-cache '{s}' (expected auto, fp16, or int8)\n", .{kv});
             return error.InvalidArgs;
         };
-    } else if (std.mem.eql(u8, arg, "--gpu-memory-utilization")) {
-        c.gpu_mem_util = try parseFloatRange(arg_it.next() orelse return error.InvalidArgs, 0.10, 0.98);
-    } else if (std.mem.eql(u8, arg, "--ram-budget-mb")) {
-        c.ram_budget_mb = std.fmt.parseInt(usize, arg_it.next() orelse return error.InvalidArgs, 10) catch return error.InvalidArgs;
-    } else if (std.mem.eql(u8, arg, "--spill-dir")) {
-        c.spill_dir = arg_it.next() orelse return error.InvalidArgs;
-    } else if (std.mem.eql(u8, arg, "--prune-safetensors")) {
+    } else if (std.mem.eql(u8, sp.flag, "--gpu-memory-utilization")) {
+        c.gpu_mem_util = try parseFloatRange(try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 0.10, 0.98);
+    } else if (std.mem.eql(u8, sp.flag, "--ram-budget-mb")) {
+        const raw_ram = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.ram_budget_mb = std.fmt.parseInt(usize, raw_ram, 10) catch return error.InvalidArgs;
+    } else if (std.mem.eql(u8, sp.flag, "--spill-dir")) {
+        c.spill_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--prune-safetensors")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
         c.prune_safetensors = true;
     } else {
         return false;
@@ -383,6 +437,7 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
         return error.InvalidArgs;
     };
 
+    var cli_model_seen = false;
     while (arg_it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             c.show_help = true;
@@ -407,40 +462,42 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                 }
             },
             .serve => {
-                if (try parseCommonOption(c, arg, arg_it, out)) continue;
+                if (try parseCommonOption(c, arg, arg_it, &cli_model_seen, out)) continue;
                 if (try parseServeOption(c, arg, arg_it, out)) continue;
                 if (std.mem.startsWith(u8, arg, "-")) {
                     try out.print("Unknown serve option: {s} (use hix2 serve --help)\n", .{arg});
                     return error.InvalidArgs;
                 }
-                if (c.model_spec == null) {
+                if (!cli_model_seen) {
                     c.model_spec = arg;
+                    cli_model_seen = true;
                 } else {
                     try out.print("Unexpected positional argument for serve: {s}\n", .{arg});
                     return error.InvalidArgs;
                 }
             },
             .@"test" => {
-                if (try parseCommonOption(c, arg, arg_it, out)) continue;
+                if (try parseCommonOption(c, arg, arg_it, &cli_model_seen, out)) continue;
                 if (try parseServeOption(c, arg, arg_it, out)) continue;
-                if (std.mem.eql(u8, arg, "--iters")) {
-                    c.iters = std.fmt.parseInt(u32, arg_it.next() orelse return error.InvalidArgs, 10) catch return error.InvalidArgs;
-                } else if (std.mem.eql(u8, arg, "--ref")) {
-                    c.ref_path = arg_it.next() orelse return error.InvalidArgs;
-                } else if (std.mem.eql(u8, arg, "--prefill-len")) {
-                    c.prefill_len = std.fmt.parseInt(usize, arg_it.next() orelse return error.InvalidArgs, 10) catch return error.InvalidArgs;
-                } else if (std.mem.eql(u8, arg, "--prefill-chunk")) {
-                    c.prefill_chunk_opt = try parseIntRange(usize, arg_it.next() orelse return error.InvalidArgs, 32, 2048);
-                } else if (std.mem.eql(u8, arg, "--golden-dir")) {
-                    c.golden_dir = arg_it.next() orelse return error.InvalidArgs;
-                } else if (std.mem.eql(u8, arg, "--vision-golden-dir")) {
-                    c.lfm3_vision_dir = arg_it.next() orelse return error.InvalidArgs;
-                } else if (std.mem.eql(u8, arg, "--video-golden-dir")) {
-                    c.lfm3_video_dir = arg_it.next() orelse return error.InvalidArgs;
-                } else if (std.mem.eql(u8, arg, "--audio-golden-dir")) {
-                    c.lfm3_audio_dir = arg_it.next() orelse return error.InvalidArgs;
-                } else if (std.mem.eql(u8, arg, "--speech-golden-dir")) {
-                    c.lfm3_speech_dir = arg_it.next() orelse return error.InvalidArgs;
+                const sp = splitFlagEq(arg);
+                if (std.mem.eql(u8, sp.flag, "--iters")) {
+                    c.iters = std.fmt.parseInt(u32, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 10) catch return error.InvalidArgs;
+                } else if (std.mem.eql(u8, sp.flag, "--ref")) {
+                    c.ref_path = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--prefill-len")) {
+                    c.prefill_len = std.fmt.parseInt(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 10) catch return error.InvalidArgs;
+                } else if (std.mem.eql(u8, sp.flag, "--prefill-chunk")) {
+                    c.prefill_chunk_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 32, 2048);
+                } else if (std.mem.eql(u8, sp.flag, "--golden-dir")) {
+                    c.golden_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--vision-golden-dir")) {
+                    c.lfm3_vision_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--video-golden-dir")) {
+                    c.lfm3_video_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--audio-golden-dir")) {
+                    c.lfm3_audio_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--speech-golden-dir")) {
+                    c.lfm3_speech_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
                 } else if (std.mem.startsWith(u8, arg, "-")) {
                     try out.print("Unknown test option: {s} (use hix2 test --help)\n", .{arg});
                     return error.InvalidArgs;
@@ -460,12 +517,14 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                 }
             },
             .bench => {
-                if (try parseCommonOption(c, arg, arg_it, out)) continue;
-                if (std.mem.eql(u8, arg, "--iters")) {
-                    c.iters = std.fmt.parseInt(u32, arg_it.next() orelse return error.InvalidArgs, 10) catch return error.InvalidArgs;
-                } else if (std.mem.eql(u8, arg, "--prefill-len")) {
-                    c.prefill_len = std.fmt.parseInt(usize, arg_it.next() orelse return error.InvalidArgs, 10) catch return error.InvalidArgs;
-                } else if (std.mem.eql(u8, arg, "--profile")) {
+                if (try parseCommonOption(c, arg, arg_it, &cli_model_seen, out)) continue;
+                const sp = splitFlagEq(arg);
+                if (std.mem.eql(u8, sp.flag, "--iters")) {
+                    c.iters = std.fmt.parseInt(u32, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 10) catch return error.InvalidArgs;
+                } else if (std.mem.eql(u8, sp.flag, "--prefill-len")) {
+                    c.prefill_len = std.fmt.parseInt(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 10) catch return error.InvalidArgs;
+                } else if (std.mem.eql(u8, sp.flag, "--profile")) {
+                    if (sp.eq_val != null) return error.InvalidArgs;
                     c.bench_profile = true;
                 } else if (std.mem.startsWith(u8, arg, "-")) {
                     try out.print("Unknown bench option: {s} (use hix2 bench --help)\n", .{arg});
@@ -544,8 +603,8 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --max-active-seqs <1..64>         Max concurrent scheduler slots (default: 8)
             \\  --kv-cache <auto|fp16|int8>       KV cache precision (default: auto)
             \\  --gpu-memory-utilization <f>      Fraction of GPU VRAM for auto-sizing (default: 0.90)
-            \\  --ram-budget-mb <n>               Host RAM offload pool MiB when spilling (default: 0)
-            \\  --spill-dir <dir>                 Directory for automatic KV/MoE disk spill files
+            \\  --ram-budget-mb <n>               Host RAM offload MiB (Inkling2/Qwen4; required >0 with --spill-dir for KV disk spill, default: 0)
+            \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
             \\  -h, --help                        Show this help message
             \\
         , .{}),
@@ -575,7 +634,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --ref <path>                      Reference tensor/binary path
             \\  --prefill-len <n>                 Prefill test length (default: 16384)
             \\  --prefill-chunk <32..2048>        Prefill chunk size
-            \\  --golden-dir <dir>                Golden directory (lfm3 / qwen4-vision)
+            \\  --golden-dir <dir>                Golden dir (lfm3; qwen4-vision requires --model <local-hf-checkpoint-dir> with config.json)
             \\  --vision-golden-dir <dir>         LFM3 vision golden directory
             \\  --video-golden-dir <dir>          LFM3 video golden directory
             \\  --audio-golden-dir <dir>          LFM3 audio golden directory
@@ -620,12 +679,13 @@ pub fn resolveGpuList(c: *CliConfig, allocator: std.mem.Allocator, out: anytype)
         c.tp_world = @intCast(gpu_list.items.len);
         c.gpu_idx = gpu_list.items[0];
     } else {
-        const default_tp: usize = if (c.run_test_qwen4_tp or c.run_test_tp or c.run_test_p2p) 2 else 1;
-        for (0..default_tp) |r| {
-            try gpu_list.append(allocator, @intCast(r));
+        if (c.run_test_qwen4_tp or c.run_test_tp or c.run_test_p2p) {
+            try out.print("Error: multi-GPU suites (tp, p2p, qwen4-tp) require explicit --gpus <id,id,...> (or HIX2_GPUS)\n", .{});
+            return error.InvalidArgs;
         }
-        c.tp_world = @intCast(gpu_list.items.len);
-        c.gpu_idx = gpu_list.items[0];
+        try gpu_list.append(allocator, 0);
+        c.tp_world = 1;
+        c.gpu_idx = 0;
     }
     return gpu_list.toOwnedSlice(allocator);
 }
@@ -779,6 +839,110 @@ test "applyEnv reads only minimal HIX2_* and HF_HUB_OFFLINE, and resolveGpuList 
     try std.testing.expectEqualSlices(u32, &.{ 4, 6 }, gpus);
     try std.testing.expectEqual(@as(u32, 2), c.tp_world);
     try std.testing.expectEqual(@as(u32, 4), c.gpu_idx);
+}
+
+test "applyArgs review hardening: nan utilization, missing operand, HIX2_MODEL override, explicit TP gpus" {
+    var discard_buf: [512]u8 = undefined;
+    var dw = std.Io.Writer.fixed(&discard_buf);
+
+    // Reject non-finite --gpu-memory-utilization
+    for ([_][]const u8{ "nan", "NaN", "inf", "-inf" }) |bad_util| {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "org/repo", "--gpu-memory-utilization", bad_util };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
+
+    // Reject missing operand before recognized option, while accepting --spill-dir=-dashdir
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "org/repo", "--spill-dir", "--offline" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
+    // Missing operand before --hf-token=hf_secret must not print secret in diagnostics
+    {
+        var err_buf: [256]u8 = undefined;
+        var ew = std.Io.Writer.fixed(&err_buf);
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "org/repo", "--spill-dir", "--hf-token=hf_secret" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &ew));
+        const written = err_buf[0..ew.end];
+        try std.testing.expect(std.mem.indexOf(u8, written, "--hf-token") != null);
+        try std.testing.expect(std.mem.indexOf(u8, written, "hf_secret") == null);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "org/repo", "--spill-dir=-dashdir", "--offline" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqualStrings("-dashdir", c.spill_dir.?);
+        try std.testing.expect(c.offline_mode);
+    }
+    // test/bench support --opt=val and dash-prefixed =val, and reject --profile=1
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "test", "prefill", "--iters=7", "--golden-dir=-fixtures" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(@as(u32, 7), c.iters);
+        try std.testing.expectEqualStrings("-fixtures", c.golden_dir.?);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "bench", "attn", "--prefill-len=2048", "--iters=4" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(@as(usize, 2048), c.prefill_len);
+        try std.testing.expectEqual(@as(u32, 4), c.iters);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "bench", "lfm3", "--model", "/tmp/lfm3.hix2pack", "--profile=1" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
+
+    // Positional model overrides HIX2_MODEL, while a second positional model is still rejected
+    {
+        var env_map = std.StringHashMap([]const u8).init(std.testing.allocator);
+        defer env_map.deinit();
+        try env_map.put("HIX2_MODEL", "/models/a");
+        var c = CliConfig{};
+        try applyEnv(&c, env_map);
+        const argv = [_][]const u8{ "serve", "/models/b" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqualStrings("/models/b", c.model_spec.?);
+    }
+    {
+        var env_map = std.StringHashMap([]const u8).init(std.testing.allocator);
+        defer env_map.deinit();
+        try env_map.put("HIX2_MODEL", "/models/a");
+        var c = CliConfig{};
+        try applyEnv(&c, env_map);
+        const argv = [_][]const u8{ "serve", "/models/b", "/models/c" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
+
+    // Multi-GPU suites require explicit --gpus
+    for ([_][]const u8{ "tp", "p2p", "qwen4-tp" }) |suite| {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "test", suite };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectError(error.InvalidArgs, resolveGpuList(&c, std.testing.allocator, &dw));
+
+        const argv_ok = [_][]const u8{ "test", suite, "--gpus", "2,3" };
+        var it_ok = SliceArgIter{ .items = &argv_ok };
+        var c_ok = CliConfig{};
+        try applyArgs(&c_ok, &it_ok, &dw);
+        const gpus = try resolveGpuList(&c_ok, std.testing.allocator, &dw);
+        defer std.testing.allocator.free(gpus);
+        try std.testing.expectEqualSlices(u32, &.{ 2, 3 }, gpus);
+    }
 }
 
 const SliceArgIter = struct {

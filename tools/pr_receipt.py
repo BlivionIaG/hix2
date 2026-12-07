@@ -55,7 +55,7 @@ ZERO_ROCM_RE = re.compile(r"\[hix2-smoke\]\s+zero_rocm_maps=(true|false)")
 PASS_LINE_RE = re.compile(r"^\[PASS\]\s+(.+)$", re.MULTILINE)
 
 
-def run_cmd(cmd: List[str], cwd: Path, check: bool = True) -> Tuple[int, str]:
+def build_tool_env() -> Dict[str, str]:
     env = os.environ.copy()
     home = Path.home()
     extra_bins = [
@@ -65,10 +65,14 @@ def run_cmd(cmd: List[str], cwd: Path, check: bool = True) -> Tuple[int, str]:
         "/opt/rocm/core-7.14/bin",
     ]
     env["PATH"] = ":".join(extra_bins + [env.get("PATH", "")])
+    return env
+
+
+def run_cmd(cmd: List[str], cwd: Path, check: bool = True) -> Tuple[int, str]:
     proc = subprocess.run(
         cmd,
         cwd=str(cwd),
-        env=env,
+        env=build_tool_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -284,6 +288,17 @@ def run_check(args: argparse.Namespace, repo_root: Path) -> int:
     return 0
 
 
+def detect_contract_args(bpath: Path, gpu: int, cwd: Path) -> List[str]:
+    try:
+        proc = subprocess.run([str(bpath), "--help"], cwd=str(cwd), env=build_tool_env(), capture_output=True, text=True, check=False)
+        help_text = (proc.stdout or "") + (proc.stderr or "")
+        if "hix2 test " in help_text:
+            return ["test", "contract", "--backend", "kfd", "--gpus", str(gpu), "--iters", "10"]
+    except OSError:
+        pass
+    return ["--contract", "--backend", "kfd", "--gpus", str(gpu), "--iters", "10"]
+
+
 def run_abba(args: argparse.Namespace, repo_root: Path) -> int:
     base_bin = Path(args.base_bin)
     head_bin = Path(args.head_bin)
@@ -291,11 +306,9 @@ def run_abba(args: argparse.Namespace, repo_root: Path) -> int:
     results: Dict[str, List[Dict[Tuple[str, int], Dict[str, float]]]] = {"base": [], "head": []}
 
     for idx, (tag, bpath) in enumerate(order, start=1):
-        print(f"[abba {idx}/4] running {tag}: {bpath} test contract --backend kfd --gpus {args.gpu}")
-        _, out = run_cmd(
-            [str(bpath), "test", "contract", "--backend", "kfd", "--gpus", str(args.gpu), "--iters", "10"],
-            cwd=repo_root,
-        )
+        cmd_args = detect_contract_args(bpath, args.gpu, repo_root)
+        print(f"[abba {idx}/4] running {tag}: {bpath} {' '.join(cmd_args)}")
+        _, out = run_cmd([str(bpath)] + cmd_args, cwd=repo_root)
         parsed = parse_smoke_output(out)
         if parsed["evict_delta"] != 0 or parsed["zero_rocm"] is not True:
             raise SystemExit(

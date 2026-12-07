@@ -442,16 +442,42 @@ pub fn runHfSelfTest(
     revision_override: ?[]const u8,
     token_override: ?[]const u8,
     cache_dir_override: ?[]const u8,
+    offline: bool,
     out: anytype,
 ) !void {
     const parsed = try hf_hub.parseModelSpec(io, raw_spec);
     if (parsed.kind != .hf_repo) return error.ExpectedHfRepo;
     const rev = parsed.inline_revision orelse revision_override orelse hf_hub.DEFAULT_REVISION;
+    const cache_dir = try hf_hub.resolveCacheDir(allocator, io, cache_dir_override, environ);
+    defer allocator.free(cache_dir);
+
+    if (offline) {
+        const cached_sha = (try hf_hub.readCachedRevisionSha(allocator, io, cache_dir, parsed.target, rev)) orelse
+            return error.OfflineCacheMiss;
+        defer allocator.free(cached_sha);
+        const snap_dir = try hf_hub.snapshotDirPath(allocator, cache_dir, parsed.target, cached_sha);
+        defer allocator.free(snap_dir);
+        const cfg_info = (try model_config.loadFromDir(allocator, io, snap_dir)) orelse return error.OfflineCacheMiss;
+        try cfg_info.validateKernelSupport();
+        try out.print(
+            "[PASS] hf_hub_resolve (offline): repo={s} sha={s} hidden={d} layers={d} experts={d} eos={any} cache={s}\n",
+            .{
+                parsed.target,
+                cached_sha,
+                cfg_info.hidden_size,
+                cfg_info.num_hidden_layers,
+                cfg_info.n_routed_experts,
+                cfg_info.eos_token_id,
+                cache_dir,
+            },
+        );
+        try out.flush();
+        return;
+    }
+
     const endpoint = hf_hub.resolveHfEndpoint(environ);
     const token = try hf_hub.resolveHfToken(allocator, io, token_override, environ);
     defer if (token) |t| allocator.free(t);
-    const cache_dir = try hf_hub.resolveCacheDir(allocator, io, cache_dir_override, environ);
-    defer allocator.free(cache_dir);
 
     var meta = try hf_hub.fetchRepoMeta(allocator, io, parsed.target, rev, token, endpoint);
     defer meta.deinit();
@@ -575,4 +601,74 @@ test "pruneSafetensorsInDir deletes only safetensors and keeps pack, json, npy" 
     _ = linux.unlink("/tmp/hix2_test_prune_dir/config.json");
     _ = linux.unlink("/tmp/hix2_test_prune_dir/tokenizer.json");
     _ = linux.unlink("/tmp/hix2_test_prune_dir/draft.npy");
+}
+
+test "runHfSelfTest offline uses local cache without network and fails on cache miss" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const util = @import("util");
+
+    const tmp_cache = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_hf_offline_ut");
+    defer {
+        if (allocator.allocSentinel(u8, tmp_cache.len, 0)) |dz| {
+            @memcpy(dz, tmp_cache);
+            _ = linux.rmdir(dz.ptr);
+            allocator.free(dz);
+        } else |_| {}
+        allocator.free(tmp_cache);
+    }
+
+    var env_map = std.process.Environ.Map.init(allocator);
+    defer env_map.deinit();
+    var out_buf: [1024]u8 = undefined;
+    var ow = std.Io.Writer.fixed(&out_buf);
+
+    try std.testing.expectError(
+        error.OfflineCacheMiss,
+        runHfSelfTest(allocator, io, &env_map, "BlivionIaG/TestOfflineRepo", null, null, tmp_cache, true, &ow),
+    );
+
+    const sha = "0123456789abcdef0123456789abcdef01234567";
+    try hf_hub.writeCachedRevisionSha(allocator, io, tmp_cache, "BlivionIaG/TestOfflineRepo", "main", sha);
+    const snap_dir = try hf_hub.snapshotDirPath(allocator, tmp_cache, "BlivionIaG/TestOfflineRepo", sha);
+    defer allocator.free(snap_dir);
+    try hf_hub.ensureDirPath(io, snap_dir);
+
+    // Ref cached but snapshot directory has no config.json -> must fail with OfflineCacheMiss
+    try std.testing.expectError(
+        error.OfflineCacheMiss,
+        runHfSelfTest(allocator, io, &env_map, "BlivionIaG/TestOfflineRepo", null, null, tmp_cache, true, &ow),
+    );
+
+    const cfg_path = try std.fmt.allocPrintSentinel(allocator, "{s}/config.json", .{snap_dir}, 0);
+    defer allocator.free(cfg_path);
+    const cfg_body =
+        \\{"architectures":["Inkling2LoopForConditionalGeneration"],"model_type":"inkling2_loop","hidden_size":2304,"num_hidden_layers":24,"n_routed_experts":128,"unpadded_vocab_size":200058}
+    ;
+    const rc = linux.open(cfg_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const fd: linux.fd_t = @intCast(rc);
+    _ = linux.write(fd, cfg_body.ptr, cfg_body.len);
+    _ = linux.close(fd);
+    defer {
+        _ = linux.unlink(cfg_path.ptr);
+        if (std.fmt.allocPrintSentinel(allocator, "{s}/hub/models--BlivionIaG--TestOfflineRepo/refs/main", .{tmp_cache}, 0)) |rp| {
+            _ = linux.unlink(rp.ptr);
+            allocator.free(rp);
+        } else |_| {}
+        const snap_z = allocator.allocSentinel(u8, snap_dir.len, 0) catch null;
+        if (snap_z) |sz| {
+            @memcpy(sz, snap_dir);
+            _ = linux.rmdir(sz.ptr);
+            allocator.free(sz);
+        }
+        inline for (.{ "hub/models--BlivionIaG--TestOfflineRepo/snapshots", "hub/models--BlivionIaG--TestOfflineRepo/refs", "hub/models--BlivionIaG--TestOfflineRepo", "hub" }) |rel| {
+            if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_cache, rel }, 0)) |dp| {
+                _ = linux.rmdir(dp.ptr);
+                allocator.free(dp);
+            } else |_| {}
+        }
+    }
+
+    try runHfSelfTest(allocator, io, &env_map, "BlivionIaG/TestOfflineRepo", null, null, tmp_cache, true, &ow);
 }

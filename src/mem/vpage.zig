@@ -87,24 +87,23 @@ pub const OpenedDiskFile = struct {
 };
 
 pub fn openDirectOrBuffered(path_z: [*:0]const u8) !OpenedDiskFile {
-    const direct_rc = linux.open(
+    const fd_rc = linux.open(
         path_z,
-        .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true, .DIRECT = true },
+        .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
         0o600,
     );
-    const direct_err = linux.errno(direct_rc);
-    if (direct_err == .SUCCESS) {
-        return .{ .fd = @intCast(direct_rc), .direct = true };
-    }
-    if (direct_err != .INVAL) return error.OpenFailed;
+    if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
+    const fd: linux.fd_t = @intCast(fd_rc);
 
-    const buf_rc = linux.open(
-        path_z,
-        .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
-        0o600,
-    );
-    if (linux.errno(buf_rc) != .SUCCESS) return error.OpenFailed;
-    return .{ .fd = @intCast(buf_rc), .direct = false };
+    const get_rc = linux.fcntl(fd, linux.F.GETFL, 0);
+    if (linux.errno(get_rc) == .SUCCESS) {
+        const direct_flag: u32 = @bitCast(linux.O{ .DIRECT = true });
+        const set_rc = linux.fcntl(fd, linux.F.SETFL, get_rc | @as(usize, direct_flag));
+        if (linux.errno(set_rc) == .SUCCESS) {
+            return .{ .fd = fd, .direct = true };
+        }
+    }
+    return .{ .fd = fd, .direct = false };
 }
 
 pub fn preadExactFd(fd: linux.fd_t, dst: []u8, offset: u64) !void {
@@ -1705,4 +1704,50 @@ test "vpage 3-tier batched disk staging does not steal active batch RAM slots" {
             try std.testing.expectEqual(exp, b);
         }
     }
+}
+
+test "openDirectOrBuffered rejects existing files and symlinks without truncation" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_open_excl_ut");
+    defer {
+        const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
+        if (dz) |d| {
+            @memcpy(d, tmp_dir);
+            _ = linux.rmdir(d.ptr);
+            allocator.free(d);
+        }
+        allocator.free(tmp_dir);
+    }
+
+    const target_path = try std.fmt.allocPrintSentinel(allocator, "{s}/target.txt", .{tmp_dir}, 0);
+    defer {
+        _ = linux.unlink(target_path.ptr);
+        allocator.free(target_path);
+    }
+    const wr_rc = linux.open(target_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(wr_rc));
+    const wr_fd: linux.fd_t = @intCast(wr_rc);
+    _ = linux.write(wr_fd, "keep", 4);
+    _ = linux.close(wr_fd);
+
+    // Existing regular file must be rejected
+    try std.testing.expectError(error.OpenFailed, openDirectOrBuffered(target_path.ptr));
+
+    // Symlink pointing to target file must be rejected and target preserved
+    const link_path = try std.fmt.allocPrintSentinel(allocator, "{s}/spill_link.bin", .{tmp_dir}, 0);
+    defer {
+        _ = linux.unlink(link_path.ptr);
+        allocator.free(link_path);
+    }
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink(target_path.ptr, link_path.ptr)));
+    try std.testing.expectError(error.OpenFailed, openDirectOrBuffered(link_path.ptr));
+
+    var check_buf: [16]u8 = undefined;
+    const rd_rc = linux.open(target_path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rd_rc));
+    const rd_fd: linux.fd_t = @intCast(rd_rc);
+    defer _ = linux.close(rd_fd);
+    const n_rd = linux.read(rd_fd, &check_buf, check_buf.len);
+    try std.testing.expectEqual(@as(usize, 4), n_rd);
+    try std.testing.expectEqualStrings("keep", check_buf[0..4]);
 }

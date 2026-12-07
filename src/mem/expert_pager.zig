@@ -214,12 +214,13 @@ pub fn ExpertPager(comptime Format: type) type {
                     const seq = spill_tmp_seq.fetchAdd(1, .monotonic);
                     break :blk try std.fmt.allocPrintSentinel(allocator, Format.tmp_fmt, .{ pid, seq }, 0);
                 };
-                path_z_opt = pz;
+                errdefer if (path_z_opt == null) allocator.free(pz);
                 if (cfg.disk_path) |dp| @memcpy(pz, dp);
-                const rc = linux.open(pz.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
+                const rc = linux.open(pz.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
                 if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
                 disk_fd_opt = @intCast(rc);
                 owns_disk_fd = true;
+                path_z_opt = pz;
             }
 
             const layers = try allocator.alloc(LayerPool, n_layers);

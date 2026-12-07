@@ -182,12 +182,30 @@ pub fn main(init: std.process.Init) !void {
     const run_smoke = cli.run_smoke;
     const has_gpu_action = cli.hasGpuAction();
 
+    if (cli.run_test_lfm3 and cli.run_test_qwen4_vision and (cli.golden_dir != null or cli.model_spec != null)) {
+        try out.print("Error: 'lfm3' and 'qwen4-vision' use different --model/--golden-dir formats; run them separately when passing fixtures\n", .{});
+        return error.InvalidArgs;
+    }
+
+    if (cli.run_test_qwen4_vision and cli.golden_dir != null) {
+        const mdir = cli.model_spec orelse {
+            try out.print("Error: 'hix2 test qwen4-vision' with --golden-dir requires --model <local-hf-checkpoint-dir> containing config.json\n", .{});
+            return error.InvalidArgs;
+        };
+        const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{std.mem.trimEnd(u8, mdir, "/")});
+        defer allocator.free(cfg_path);
+        _ = std.Io.Dir.cwd().statFile(io, cfg_path, .{}) catch {
+            try out.print("Error: 'hix2 test qwen4-vision' with --golden-dir requires --model <local-hf-checkpoint-dir> containing config.json (missing '{s}')\n", .{cfg_path});
+            return error.InvalidArgs;
+        };
+    }
+
     if (cli.run_test_hf) {
         const hf_repo = cli.test_hf_repo orelse cli.model_spec orelse {
             try out.print("Error: 'hix2 test hf' requires <org/repo> or --model <org/repo>\n", .{});
             return error.InvalidArgs;
         };
-        try model_resolver.runHfSelfTest(allocator, io, em, hf_repo, cli.revision_opt, cli.hf_token_opt, cli.cache_dir_opt, out);
+        try model_resolver.runHfSelfTest(allocator, io, em, hf_repo, cli.revision_opt, cli.hf_token_opt, cli.cache_dir_opt, cli.offline_mode, out);
         if (!has_gpu_action and !cli.run_test_loader and cli.pack_model_dir == null) return;
     }
 
