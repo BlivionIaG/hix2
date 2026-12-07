@@ -105,7 +105,7 @@ pub const PackWriteItem = struct {
 const alignUp = util.common.alignUp;
 
 fn dtypeToU8(dt: st.DType) u8 {
-    return @intFromEnum(dt);
+    return @backingInt(dt);
 }
 
 fn u8ToDtype(v: u8) !st.DType {
@@ -573,6 +573,11 @@ pub const Hix2PackFile = struct {
     }
 };
 
+const LazyIoRing = struct {
+    ring: ?linux.IoUring = null,
+    init_attempted: bool = false,
+};
+
 /// Streaming reader keeping `< 350 MiB` host RAM by reading individual `.hix2pack`
 /// entries via `io_uring` directly on demand instead of buffering all payload in RAM.
 pub const Hix2PackStream = struct {
@@ -582,6 +587,7 @@ pub const Hix2PackStream = struct {
     entries: []Hix2PackEntry,
     name_map: std.StringHashMap(usize),
     use_io_uring: bool,
+    lazy_ring: ?*LazyIoRing = null,
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8, use_io_uring: bool, verify_sha256: bool) !Hix2PackStream {
         const path_z = try allocator.allocSentinel(u8, path.len, 0);
@@ -667,6 +673,12 @@ pub const Hix2PackStream = struct {
             inited_entries += 1;
         }
 
+        const lazy_ring: ?*LazyIoRing = if (use_io_uring) blk_lr: {
+            const lr = try allocator.create(LazyIoRing);
+            lr.* = .{};
+            break :blk_lr lr;
+        } else null;
+
         return .{
             .allocator = allocator,
             .fd = fd,
@@ -674,10 +686,15 @@ pub const Hix2PackStream = struct {
             .entries = entries,
             .name_map = name_map,
             .use_io_uring = use_io_uring,
+            .lazy_ring = lazy_ring,
         };
     }
 
     pub fn deinit(self: *Hix2PackStream) void {
+        if (self.lazy_ring) |lr| {
+            if (lr.ring) |*ring| ring.deinit();
+            self.allocator.destroy(lr);
+        }
         _ = linux.close(self.fd);
         self.name_map.deinit();
         for (self.entries) |e| self.allocator.free(e.name);
@@ -694,7 +711,16 @@ pub const Hix2PackStream = struct {
         if (dst.len == 0) return;
         const abs_off = self.header.payload_offset + e.data_offset;
         if (self.use_io_uring and dst.len >= 64 * 1024) {
-            if (try readPayloadViaIoUring(self.fd, dst, abs_off)) return;
+            if (self.lazy_ring) |lr| {
+                if (!lr.init_attempted) {
+                    lr.init_attempted = true;
+                    lr.ring = linux.IoUring.init(64, 0) catch null;
+                }
+                if (lr.ring) |*ring| {
+                    try readPayloadViaRing(ring, self.fd, dst, abs_off);
+                    return;
+                }
+            }
         }
         try preadExactFd(self.fd, dst, abs_off);
     }
@@ -769,7 +795,11 @@ pub const Hix2PackStream = struct {
 fn readPayloadViaIoUring(fd: linux.fd_t, dst: []u8, base_offset: u64) !bool {
     var ring = linux.IoUring.init(64, 0) catch return false;
     defer ring.deinit();
+    try readPayloadViaRing(&ring, fd, dst, base_offset);
+    return true;
+}
 
+fn readPayloadViaRing(ring: *linux.IoUring, fd: linux.fd_t, dst: []u8, base_offset: u64) !void {
     const chunk_size: usize = 2 * 1024 * 1024;
     const max_inflight: usize = 32;
     var next_off: usize = 0;
@@ -791,24 +821,33 @@ fn readPayloadViaIoUring(fd: linux.fd_t, dst: []u8, base_offset: u64) !bool {
         _ = try ring.submit_and_wait(@intCast(submitted_chunks));
         var done_count: usize = 0;
         var cqes: [64]linux.io_uring_cqe = undefined;
+        var first_err: ?anyerror = null;
         while (done_count < submitted_chunks) {
-            const got = try ring.copy_cqes(&cqes, 1);
+            const got = ring.copy_cqes(&cqes, 1) catch |err| {
+                if (first_err == null) first_err = err;
+                break;
+            };
             for (cqes[0..got]) |cqe| {
-                if (cqe.res < 0) return error.ReadFailed;
+                done_count += 1;
+                if (cqe.res < 0) {
+                    if (first_err == null) first_err = error.ReadFailed;
+                    continue;
+                }
                 const idx: usize = @intCast(cqe.user_data);
                 const got_bytes: usize = @intCast(cqe.res);
                 if (got_bytes < chunk_lens[idx]) {
-                    try preadExactFd(
+                    preadExactFd(
                         fd,
                         dst[chunk_offs[idx] + got_bytes .. chunk_offs[idx] + chunk_lens[idx]],
                         base_offset + chunk_offs[idx] + got_bytes,
-                    );
+                    ) catch |err| {
+                        if (first_err == null) first_err = err;
+                    };
                 }
-                done_count += 1;
             }
         }
+        if (first_err) |err| return err;
     }
-    return true;
 }
 
 /// Reads `meta.config_json` (and optional `meta.generation_config_json`) embedded inside `.hix2pack`.

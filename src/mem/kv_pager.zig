@@ -245,9 +245,13 @@ pub const KvPager = struct {
     }
 
     pub fn ensureRangeAllLayers(self: *KvPager, seq_idx: usize, start_pos: usize, count: usize) !void {
+        if (count == 0) return;
+        const end_pos = start_pos + count;
         for (0..self.num_layers) |l| {
-            for (0..count) |i| {
-                _ = try self.ensureSlot(seq_idx, l, start_pos + i);
+            var pos = start_pos;
+            while (pos < end_pos) {
+                _ = try self.ensureSlot(seq_idx, l, pos);
+                pos = (pos / BLOCK_SIZE + 1) * BLOCK_SIZE;
             }
         }
     }
@@ -283,6 +287,7 @@ pub const KvPager = struct {
     }
 
     pub fn syncTablesToDevice(self: *KvPager, device: hal.DeviceHAL, arena: *const ArenaMod.VramArena) hal.Error!void {
+        var last_flush: ?struct { va: u64, off: usize, word: [4]u8 } = null;
         for (0..self.num_layers) |l| {
             const max_l = self.maxLogicalBlocksForLayer(l);
             const base = self.block_table_slices[l];
@@ -292,17 +297,27 @@ pub const KvPager = struct {
                 if (lo < hi) {
                     const byte_off = (s * max_l + lo) * @sizeOf(u32);
                     const byte_len = (hi - lo) * @sizeOf(u32);
-                    try arena.copyIn(
-                        device,
-                        .{ .va = base.va + byte_off, .offset = base.offset + byte_off, .size = byte_len },
-                        std.mem.sliceAsBytes(self.host_tables[l][s * max_l + lo .. s * max_l + hi]),
-                    );
+                    const src_bytes = std.mem.sliceAsBytes(self.host_tables[l][s * max_l + lo .. s * max_l + hi]);
+                    if (arena.buf.host_ptr) |hp| {
+                        const arena_off = base.offset + byte_off;
+                        @memcpy(hp[arena_off .. arena_off + byte_len], src_bytes);
+                        last_flush = .{ .va = base.va + byte_off, .off = arena_off, .word = src_bytes[0..4].* };
+                    } else {
+                        try arena.copyIn(
+                            device,
+                            .{ .va = base.va + byte_off, .offset = base.offset + byte_off, .size = byte_len },
+                            src_bytes,
+                        );
+                    }
                     self.sync_bytes_uploaded += byte_len;
                     self.sync_calls += 1;
                     self.dirty_min[l][s] = @intCast(max_l);
                     self.dirty_max[l][s] = 0;
                 }
             }
+        }
+        if (last_flush) |lf| {
+            try arena.copyIn(device, .{ .va = lf.va, .offset = lf.off, .size = 4 }, &lf.word);
         }
     }
 

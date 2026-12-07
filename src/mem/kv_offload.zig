@@ -77,6 +77,7 @@ pub const KvOffloadStore = struct {
     blit_desc_buf: ?hal.GpuBuf = null,
     blit_desc_pos: usize = 0,
     pending_promote_descs: std.ArrayList(abi.Hix2BlitDesc) = .empty,
+    pending_demote_descs: std.ArrayList(abi.Hix2BlitDesc) = .empty,
 
     disk_fd: ?linux.fd_t = null,
     disk_direct: bool = false,
@@ -91,7 +92,9 @@ pub const KvOffloadStore = struct {
     disk_free_len: usize,
 
     pending_batches: std.ArrayList(PendingBatch) = .empty,
+    pending_batches_head: usize = 0,
     pending_slots: std.ArrayList(u32) = .empty,
+    pending_slots_head: usize = 0,
     stats: KvOffloadStats = .{},
 
     pub fn init(
@@ -212,6 +215,7 @@ pub const KvOffloadStore = struct {
     pub fn deinit(self: *KvOffloadStore) void {
         self.drainAll() catch {};
         self.pending_promote_descs.deinit(self.allocator);
+        self.pending_demote_descs.deinit(self.allocator);
         self.pending_batches.deinit(self.allocator);
         self.pending_slots.deinit(self.allocator);
         self.io_ring.deinit();
@@ -267,10 +271,25 @@ pub const KvOffloadStore = struct {
         return null;
     }
 
+    pub fn hasPendingBatches(self: *const KvOffloadStore) bool {
+        return self.pending_batches_head < self.pending_batches.items.len;
+    }
+
     fn reclaimFrontBatch(self: *KvOffloadStore, dev: hal.DeviceHAL) void {
-        const batch = self.pending_batches.orderedRemove(0);
-        for (0..batch.slot_count) |si| {
-            const slot = self.pending_slots.items[si];
+        const batch = self.pending_batches.items[self.pending_batches_head];
+        self.pending_batches_head += 1;
+        if (self.pending_batches_head == self.pending_batches.items.len) {
+            self.pending_batches.clearRetainingCapacity();
+            self.pending_batches_head = 0;
+        } else if (self.pending_batches_head >= 64 and self.pending_batches_head * 2 >= self.pending_batches.items.len) {
+            const rem_b = self.pending_batches.items.len - self.pending_batches_head;
+            std.mem.copyForwards(PendingBatch, self.pending_batches.items[0..rem_b], self.pending_batches.items[self.pending_batches_head..]);
+            self.pending_batches.shrinkRetainingCapacity(rem_b);
+            self.pending_batches_head = 0;
+        }
+
+        const slots = self.pending_slots.items[self.pending_slots_head .. self.pending_slots_head + batch.slot_count];
+        for (slots) |slot| {
             switch (batch.kind) {
                 .promote_h2d => self.freeRamSlot(slot),
                 .evict_d2h => {
@@ -280,18 +299,23 @@ pub const KvOffloadStore = struct {
                 },
             }
         }
-        if (batch.slot_count > 0) {
-            const rem = self.pending_slots.items.len - batch.slot_count;
-            std.mem.copyForwards(u32, self.pending_slots.items[0..rem], self.pending_slots.items[batch.slot_count..]);
-            self.pending_slots.shrinkRetainingCapacity(rem);
+        self.pending_slots_head += batch.slot_count;
+        if (self.pending_slots_head == self.pending_slots.items.len) {
+            self.pending_slots.clearRetainingCapacity();
+            self.pending_slots_head = 0;
+        } else if (self.pending_slots_head >= 256 and self.pending_slots_head * 2 >= self.pending_slots.items.len) {
+            const rem_s = self.pending_slots.items.len - self.pending_slots_head;
+            std.mem.copyForwards(u32, self.pending_slots.items[0..rem_s], self.pending_slots.items[self.pending_slots_head..]);
+            self.pending_slots.shrinkRetainingCapacity(rem_s);
+            self.pending_slots_head = 0;
         }
         dev.freeSignal(self.dev_idx, batch.sig);
     }
 
     pub fn pollCompletions(self: *KvOffloadStore) void {
         const dev = self.device orelse return;
-        while (self.pending_batches.items.len > 0) {
-            if (!dev.pollSignal(&self.pending_batches.items[0].sig)) break;
+        while (self.hasPendingBatches()) {
+            if (!dev.pollSignal(&self.pending_batches.items[self.pending_batches_head].sig)) break;
             self.reclaimFrontBatch(dev);
         }
     }
@@ -299,8 +323,8 @@ pub const KvOffloadStore = struct {
     pub fn drainAll(self: *KvOffloadStore) !void {
         const dev = self.device orelse return;
         const q = self.q_copy orelse return error.InvalidGpu;
-        while (self.pending_batches.items.len > 0) {
-            try dev.waitSignal(q, &self.pending_batches.items[0].sig, 30_000_000_000);
+        while (self.hasPendingBatches()) {
+            try dev.waitSignal(q, &self.pending_batches.items[self.pending_batches_head].sig, 30_000_000_000);
             self.reclaimFrontBatch(dev);
         }
     }
@@ -310,18 +334,18 @@ pub const KvOffloadStore = struct {
         self.pollCompletions();
         const dev = self.device orelse return;
         const q = self.q_copy orelse return error.InvalidGpu;
-        while (self.ram_d2h_inflight[ram_slot] > 0 and self.pending_batches.items.len > 0) {
-            try dev.waitSignal(q, &self.pending_batches.items[0].sig, 30_000_000_000);
+        while (self.ram_d2h_inflight[ram_slot] > 0 and self.hasPendingBatches()) {
+            try dev.waitSignal(q, &self.pending_batches.items[self.pending_batches_head].sig, 30_000_000_000);
             self.reclaimFrontBatch(dev);
         }
     }
 
     pub fn allocRamSlot(self: *KvOffloadStore) !u32 {
         self.pollCompletions();
-        while (self.ram_free_len == 0 and self.pending_batches.items.len > 0) {
+        while (self.ram_free_len == 0 and self.hasPendingBatches()) {
             const dev = self.device orelse break;
             const q = self.q_copy orelse return error.InvalidGpu;
-            try dev.waitSignal(q, &self.pending_batches.items[0].sig, 30_000_000_000);
+            try dev.waitSignal(q, &self.pending_batches.items[self.pending_batches_head].sig, 30_000_000_000);
             self.reclaimFrontBatch(dev);
         }
         if (self.ram_free_len == 0) return error.OutOfMemory;
@@ -394,6 +418,66 @@ pub const KvOffloadStore = struct {
         }
     }
 
+    pub fn enqueueDemoteBlockSet(
+        self: *KvOffloadStore,
+        pager: *const KvPagerMod.KvPager,
+        layers: []const usize,
+        phys_blocks: []const u32,
+        ram_slot: u32,
+    ) !void {
+        std.debug.assert(layers.len == self.num_tracked_layers and phys_blocks.len == layers.len);
+        if (self.device != null) {
+            const dst_base = self.ramSlotVa(ram_slot);
+            for (layers, 0..) |fv, fi| {
+                const pb = phys_blocks[fi];
+                if (pb == KvPagerMod.TAP_NONE) return error.InvalidArgs;
+                try self.pending_demote_descs.append(self.allocator, .{
+                    .dst_va = dst_base + @as(u64, fi) * self.block_bytes,
+                    .src_va = pager.kv_pool_slices[fv].va + @as(u64, pb) * self.block_bytes,
+                    .nbytes = self.block_bytes,
+                    .flags = 0,
+                });
+            }
+        } else {
+            const emu = self.emu_layer_vram orelse return error.Unsupported;
+            const dst_base = self.ramSlotSlice(ram_slot) orelse return error.Unsupported;
+            for (layers, 0..) |fv, fi| {
+                const pb = phys_blocks[fi];
+                if (pb == KvPagerMod.TAP_NONE) return error.InvalidArgs;
+                const src = emu[fv][@as(usize, pb) * self.block_bytes ..][0..self.block_bytes];
+                const dst = dst_base[fi * self.block_bytes ..][0..self.block_bytes];
+                @memcpy(dst, src);
+            }
+        }
+        self.stats.demotions_d2h += 1;
+        self.stats.bytes_d2h += layers.len * self.block_bytes;
+    }
+
+    pub fn finishDemoteBatch(self: *KvOffloadStore, ram_slots: []const u32) !void {
+        if (ram_slots.len == 0 and self.pending_demote_descs.items.len == 0) return;
+        if (self.device) |dev| {
+            var sig = try dev.allocSignal(self.dev_idx);
+            errdefer dev.freeSignal(self.dev_idx, sig);
+
+            try self.submitDescsBatch(self.pending_demote_descs.items, &sig);
+            self.pending_demote_descs.clearRetainingCapacity();
+
+            const prev_len = self.pending_slots.items.len;
+            errdefer self.pending_slots.shrinkRetainingCapacity(prev_len);
+            try self.pending_slots.appendSlice(self.allocator, ram_slots);
+            try self.pending_batches.append(self.allocator, .{
+                .sig = sig,
+                .slot_count = ram_slots.len,
+                .kind = .evict_d2h,
+            });
+            for (ram_slots) |rslot| {
+                if (rslot < self.num_ram_slots) self.ram_d2h_inflight[rslot] += 1;
+            }
+        } else {
+            self.pending_demote_descs.clearRetainingCapacity();
+        }
+    }
+
     /// Submits a non-blocking batched D2H copy for one block-set (`layers.len * block_bytes`)
     /// from VRAM to a newly allocated pinned Host RAM slot via 1 `submitCopyBatchAsync` launch
     /// + 1 completion signal, deferring signal reclamation to `pollCompletions()` / `drainAll()`.
@@ -406,53 +490,10 @@ pub const KvOffloadStore = struct {
         std.debug.assert(layers.len == self.num_tracked_layers and phys_blocks.len == layers.len);
         const rslot = try self.allocRamSlot();
         errdefer self.freeRamSlot(rslot);
-
-        if (self.device) |dev| {
-            var stack_descs: [64]abi.Hix2BlitDesc = undefined;
-            const heap_descs: ?[]abi.Hix2BlitDesc = if (layers.len > stack_descs.len)
-                try self.allocator.alloc(abi.Hix2BlitDesc, layers.len)
-            else
-                null;
-            defer if (heap_descs) |hd| self.allocator.free(hd);
-            const descs = if (heap_descs) |hd| hd else stack_descs[0..layers.len];
-
-            const dst_base = self.ramSlotVa(rslot);
-            for (layers, 0..) |fv, fi| {
-                const pb = phys_blocks[fi];
-                if (pb == KvPagerMod.TAP_NONE) return error.InvalidArgs;
-                descs[fi] = .{
-                    .dst_va = dst_base + @as(u64, fi) * self.block_bytes,
-                    .src_va = pager.kv_pool_slices[fv].va + @as(u64, pb) * self.block_bytes,
-                    .nbytes = self.block_bytes,
-                    .flags = 0,
-                };
-            }
-            var sig = try dev.allocSignal(self.dev_idx);
-            errdefer dev.freeSignal(self.dev_idx, sig);
-            try self.submitDescsBatch(descs, &sig);
-
-            try self.pending_slots.append(self.allocator, rslot);
-            errdefer _ = self.pending_slots.pop();
-            try self.pending_batches.append(self.allocator, .{
-                .sig = sig,
-                .slot_count = 1,
-                .kind = .evict_d2h,
-            });
-            self.ram_d2h_inflight[rslot] += 1;
-        } else {
-            const emu = self.emu_layer_vram orelse return error.Unsupported;
-            const dst_base = self.ramSlotSlice(rslot) orelse return error.Unsupported;
-            for (layers, 0..) |fv, fi| {
-                const pb = phys_blocks[fi];
-                if (pb == KvPagerMod.TAP_NONE) return error.InvalidArgs;
-                const src = emu[fv][@as(usize, pb) * self.block_bytes ..][0..self.block_bytes];
-                const dst = dst_base[fi * self.block_bytes ..][0..self.block_bytes];
-                @memcpy(dst, src);
-            }
-        }
-
-        self.stats.demotions_d2h += 1;
-        self.stats.bytes_d2h += layers.len * self.block_bytes;
+        const prev_desc_len = self.pending_demote_descs.items.len;
+        errdefer self.pending_demote_descs.shrinkRetainingCapacity(prev_desc_len);
+        try self.enqueueDemoteBlockSet(pager, layers, phys_blocks, rslot);
+        try self.finishDemoteBatch(&.{rslot});
         return rslot;
     }
 

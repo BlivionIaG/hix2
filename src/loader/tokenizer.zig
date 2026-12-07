@@ -1,5 +1,5 @@
 const std = @import("std");
-const linux = std.os.linux;
+const util = @import("util");
 
 pub const MergeInfo = struct {
     rank: u32,
@@ -17,6 +17,7 @@ pub const BpeTokenizer = struct {
     arena: std.heap.ArenaAllocator,
     vocab: std.StringHashMap(u32),
     id_to_token: [][]const u8,
+    id_to_bytes: [][]const u8,
     id_is_special: []bool,
     merges: std.AutoHashMap(u64, MergeInfo),
     added_buckets: [256]std.ArrayList(AddedToken),
@@ -57,30 +58,8 @@ pub const BpeTokenizer = struct {
     }
 
     pub fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !BpeTokenizer {
-        const path_z = try allocator.allocSentinel(u8, path.len, 0);
-        defer allocator.free(path_z);
-        @memcpy(path_z, path);
-
-        const open_rc = linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-        if (linux.errno(open_rc) != .SUCCESS) return error.OpenFailed;
-        const fd: linux.fd_t = @intCast(open_rc);
-        defer _ = linux.close(fd);
-
-        const size_rc = linux.lseek(fd, 0, linux.SEEK.END);
-        if (linux.errno(size_rc) != .SUCCESS) return error.SeekFailed;
-        const fsize: usize = @intCast(size_rc);
-        if (fsize > 128 * 1024 * 1024) return error.FileTooBig;
-
-        const data = try allocator.alloc(u8, fsize);
+        const data = try util.common.readFileMalloc(allocator, path, 128 * 1024 * 1024);
         defer allocator.free(data);
-        var off: usize = 0;
-        while (off < fsize) {
-            const rc = linux.pread(fd, data[off..].ptr, fsize - off, @intCast(off));
-            if (linux.errno(rc) != .SUCCESS) return error.ReadFailed;
-            const n: usize = rc;
-            if (n == 0) return error.UnexpectedEof;
-            off += n;
-        }
         return loadFromSlice(allocator, data);
     }
 
@@ -90,6 +69,7 @@ pub const BpeTokenizer = struct {
             .arena = std.heap.ArenaAllocator.init(allocator),
             .vocab = undefined,
             .id_to_token = &.{},
+            .id_to_bytes = &.{},
             .id_is_special = &.{},
             .merges = std.AutoHashMap(u64, MergeInfo).init(allocator),
             .added_buckets = @splat(std.ArrayList(AddedToken).empty),
@@ -237,6 +217,36 @@ pub const BpeTokenizer = struct {
         for (0..256) |b| {
             const sym = self.byte_to_utf8[b][0..self.byte_to_utf8_len[b]];
             self.byte_to_id[b] = self.vocab.get(sym);
+        }
+
+        // Precompute decoded byte slice per token ID (stored in arena)
+        self.id_to_bytes = try aa.alloc([]const u8, total_ids);
+        {
+            var dec_scratch = std.ArrayList(u8).empty;
+            defer dec_scratch.deinit(allocator);
+            for (0..total_ids) |tid| {
+                const tok = self.id_to_token[tid];
+                if (tok.len == 0 or self.id_is_special[tid]) {
+                    self.id_to_bytes[tid] = tok;
+                    continue;
+                }
+                dec_scratch.clearRetainingCapacity();
+                var ti: usize = 0;
+                var identical = true;
+                while (ti < tok.len) {
+                    const cl = utf8SeqLen(tok[ti..]);
+                    const cp = decodeUtf8Safe(tok[ti..][0..cl]);
+                    if (cp < self.cp_to_byte.len and self.cp_to_byte[cp] >= 0) {
+                        const b: u8 = @intCast(self.cp_to_byte[cp]);
+                        if (cl != 1 or b != tok[ti]) identical = false;
+                        try dec_scratch.append(allocator, b);
+                    } else {
+                        try dec_scratch.appendSlice(allocator, tok[ti..][0..cl]);
+                    }
+                    ti += cl;
+                }
+                self.id_to_bytes[tid] = if (identical) tok else try aa.dupe(u8, dec_scratch.items);
+            }
         }
 
         // Parse pre_tokenizer regex hint (single-digit \p{N}| e.g. Qwen4 vs default \p{N}{1,3})
@@ -549,61 +559,138 @@ pub const BpeTokenizer = struct {
             }
         }
 
-        var ids = std.ArrayList(u32).empty;
-        defer ids.deinit(allocator);
-        try ids.ensureTotalCapacity(allocator, chunk.len);
+        const STACK_CAP: usize = 64;
+        var stack_toks: [STACK_CAP]u32 = undefined;
+        var stack_prev: [STACK_CAP]i32 = undefined;
+        var stack_next: [STACK_CAP]i32 = undefined;
+        var stack_rank: [STACK_CAP]u32 = undefined;
+        var stack_merged: [STACK_CAP]u32 = undefined;
 
+        const heap_toks: ?[]u32 = if (chunk.len > STACK_CAP) try allocator.alloc(u32, chunk.len) else null;
+        defer if (heap_toks) |ht| allocator.free(ht);
+        const heap_prev: ?[]i32 = if (chunk.len > STACK_CAP) try allocator.alloc(i32, chunk.len) else null;
+        defer if (heap_prev) |hp| allocator.free(hp);
+        const heap_next: ?[]i32 = if (chunk.len > STACK_CAP) try allocator.alloc(i32, chunk.len) else null;
+        defer if (heap_next) |hn| allocator.free(hn);
+        const heap_rank: ?[]u32 = if (chunk.len > STACK_CAP) try allocator.alloc(u32, chunk.len) else null;
+        defer if (heap_rank) |hr| allocator.free(hr);
+        const heap_merged: ?[]u32 = if (chunk.len > STACK_CAP) try allocator.alloc(u32, chunk.len) else null;
+        defer if (heap_merged) |hm| allocator.free(hm);
+
+        const toks = if (heap_toks) |ht| ht else stack_toks[0..chunk.len];
+        const prev = if (heap_prev) |hp| hp else stack_prev[0..chunk.len];
+        const next = if (heap_next) |hn| hn else stack_next[0..chunk.len];
+        const pair_rank = if (heap_rank) |hr| hr else stack_rank[0..chunk.len];
+        const pair_merged = if (heap_merged) |hm| hm else stack_merged[0..chunk.len];
+
+        var n: usize = 0;
         for (chunk) |b| {
             if (self.byte_to_id[b]) |bid| {
-                try ids.append(allocator, bid);
+                toks[n] = bid;
+                n += 1;
             } else {
                 var hex_buf: [8]u8 = undefined;
                 const hex_tok = std.fmt.bufPrint(&hex_buf, "<0x{X:0>2}>", .{b}) catch continue;
                 if (self.vocab.get(hex_tok)) |hid| {
-                    try ids.append(allocator, hid);
+                    toks[n] = hid;
+                    n += 1;
                 }
             }
         }
+        if (n == 0) return;
+        if (n == 1) {
+            try out.append(allocator, toks[0]);
+            return;
+        }
 
-        while (ids.items.len >= 2) {
-            var best_rank: u32 = std.math.maxInt(u32);
-            var best_a: u32 = 0;
-            var best_b: u32 = 0;
-            var best_merged: u32 = 0;
-            var found = false;
-
-            for (0..(ids.items.len - 1)) |idx| {
-                const a = ids.items[idx];
-                const b = ids.items[idx + 1];
-                if (self.merges.get(packPair(a, b))) |mi| {
-                    if (mi.rank < best_rank) {
-                        best_rank = mi.rank;
-                        best_a = a;
-                        best_b = b;
-                        best_merged = mi.merged_id;
-                        found = true;
-                    }
-                }
-            }
-            if (!found) break;
-
-            var write_idx: usize = 0;
-            var read_idx: usize = 0;
-            while (read_idx < ids.items.len) {
-                if (read_idx + 1 < ids.items.len and ids.items[read_idx] == best_a and ids.items[read_idx + 1] == best_b) {
-                    ids.items[write_idx] = best_merged;
-                    write_idx += 1;
-                    read_idx += 2;
+        for (0..n) |i| {
+            prev[i] = @as(i32, @intCast(i)) - 1;
+            next[i] = if (i + 1 < n) @as(i32, @intCast(i + 1)) else -1;
+            if (i + 1 < n) {
+                if (self.merges.get(packPair(toks[i], toks[i + 1]))) |mi| {
+                    pair_rank[i] = mi.rank;
+                    pair_merged[i] = mi.merged_id;
                 } else {
-                    ids.items[write_idx] = ids.items[read_idx];
-                    write_idx += 1;
-                    read_idx += 1;
+                    pair_rank[i] = std.math.maxInt(u32);
                 }
+            } else {
+                pair_rank[i] = std.math.maxInt(u32);
             }
-            ids.items.len = write_idx;
         }
 
-        try out.appendSlice(allocator, ids.items);
+        const head: i32 = 0;
+        var live: usize = n;
+        while (live >= 2) {
+            var best_rank: u32 = std.math.maxInt(u32);
+            var first_match: i32 = -1;
+            var cur: i32 = head;
+            while (cur >= 0) {
+                const c: usize = @intCast(cur);
+                const r = pair_rank[c];
+                if (r < best_rank) {
+                    best_rank = r;
+                    first_match = cur;
+                }
+                cur = next[c];
+            }
+            if (best_rank == std.math.maxInt(u32) or first_match < 0) break;
+
+            const fm: usize = @intCast(first_match);
+            const best_a = toks[fm];
+            const best_b = toks[@intCast(next[fm])];
+
+            cur = first_match;
+            while (cur >= 0) {
+                const c: usize = @intCast(cur);
+                const nx = next[c];
+                if (nx >= 0 and toks[c] == best_a and toks[@intCast(nx)] == best_b) {
+                    const nxu: usize = @intCast(nx);
+                    const nnx = next[nxu];
+                    toks[c] = pair_merged[c];
+                    next[c] = nnx;
+                    if (nnx >= 0) prev[@intCast(nnx)] = cur;
+                    live -= 1;
+
+                    if (nnx >= 0) {
+                        if (self.merges.get(packPair(toks[c], toks[@intCast(nnx)]))) |mi| {
+                            pair_rank[c] = mi.rank;
+                            pair_merged[c] = mi.merged_id;
+                        } else {
+                            pair_rank[c] = std.math.maxInt(u32);
+                        }
+                    } else {
+                        pair_rank[c] = std.math.maxInt(u32);
+                    }
+
+                    if (prev[c] >= 0) {
+                        const pc: usize = @intCast(prev[c]);
+                        if (self.merges.get(packPair(toks[pc], toks[c]))) |mi| {
+                            pair_rank[pc] = mi.rank;
+                            pair_merged[pc] = mi.merged_id;
+                        } else {
+                            pair_rank[pc] = std.math.maxInt(u32);
+                        }
+                    }
+
+                    cur = nnx;
+                } else {
+                    cur = nx;
+                }
+            }
+        }
+
+        var emit: i32 = head;
+        while (emit >= 0) {
+            const c: usize = @intCast(emit);
+            try out.append(allocator, toks[c]);
+            emit = next[c];
+        }
+    }
+
+    pub fn decodedTokenBytes(self: *const BpeTokenizer, id: u32, skip_special: bool) []const u8 {
+        if (id >= self.id_to_bytes.len) return "";
+        if (skip_special and self.id_is_special[id]) return "";
+        return self.id_to_bytes[id];
     }
 
     pub fn decode(self: *const BpeTokenizer, allocator: std.mem.Allocator, ids: []const u32, skip_special: bool) ![]u8 {
@@ -616,24 +703,8 @@ pub const BpeTokenizer = struct {
     }
 
     fn appendDecodedToken(self: *const BpeTokenizer, allocator: std.mem.Allocator, id: u32, skip_special: bool, out: *std.ArrayList(u8)) !void {
-        if (id >= self.id_to_token.len) return;
-        if (skip_special and self.id_is_special[id]) return;
-        const tok = self.id_to_token[id];
-        if (self.id_is_special[id]) {
-            try out.appendSlice(allocator, tok);
-            return;
-        }
-        var i: usize = 0;
-        while (i < tok.len) {
-            const cl = utf8SeqLen(tok[i..]);
-            const cp = decodeUtf8Safe(tok[i..][0..cl]);
-            if (cp < self.cp_to_byte.len and self.cp_to_byte[cp] >= 0) {
-                try out.append(allocator, @intCast(self.cp_to_byte[cp]));
-            } else {
-                try out.appendSlice(allocator, tok[i..][0..cl]);
-            }
-            i += cl;
-        }
+        const bytes = self.decodedTokenBytes(id, skip_special);
+        if (bytes.len > 0) try out.appendSlice(allocator, bytes);
     }
 
     pub const StreamDecoder = struct {
@@ -648,21 +719,35 @@ pub const BpeTokenizer = struct {
         }
 
         pub fn pushToken(self: *StreamDecoder, id: u32) ![]u8 {
-            var raw = std.ArrayList(u8).empty;
-            defer raw.deinit(self.allocator);
-            try raw.appendSlice(self.allocator, self.pending[0..self.pending_len]);
-            self.pending_len = 0;
-            try self.tok.appendDecodedToken(self.allocator, id, self.skip_special, &raw);
-
-            const bytes = raw.items;
-            const valid_end = validUtf8PrefixLen(bytes);
-            const rem = bytes.len - valid_end;
-            if (rem > 0 and rem <= self.pending.len) {
-                @memcpy(self.pending[0..rem], bytes[valid_end..]);
-                self.pending_len = rem;
-                return try self.allocator.dupe(u8, bytes[0..valid_end]);
+            const tok_bytes = self.tok.decodedTokenBytes(id, self.skip_special);
+            if (self.pending_len == 0) {
+                const valid_end = validUtf8PrefixLen(tok_bytes);
+                const rem = tok_bytes.len - valid_end;
+                if (rem > 0 and rem <= self.pending.len) {
+                    @memcpy(self.pending[0..rem], tok_bytes[valid_end..]);
+                    self.pending_len = rem;
+                    return try self.allocator.dupe(u8, tok_bytes[0..valid_end]);
+                }
+                return try self.allocator.dupe(u8, tok_bytes);
             }
-            return try raw.toOwnedSlice(self.allocator);
+
+            const total_len = self.pending_len + tok_bytes.len;
+            var stack_buf: [64]u8 = undefined;
+            const heap_buf: ?[]u8 = if (total_len > stack_buf.len) try self.allocator.alloc(u8, total_len) else null;
+            defer if (heap_buf) |hb| self.allocator.free(hb);
+            const combined = if (heap_buf) |hb| hb else stack_buf[0..total_len];
+            @memcpy(combined[0..self.pending_len], self.pending[0..self.pending_len]);
+            @memcpy(combined[self.pending_len..total_len], tok_bytes);
+            self.pending_len = 0;
+
+            const valid_end = validUtf8PrefixLen(combined);
+            const rem = combined.len - valid_end;
+            if (rem > 0 and rem <= self.pending.len) {
+                @memcpy(self.pending[0..rem], combined[valid_end..]);
+                self.pending_len = rem;
+                return try self.allocator.dupe(u8, combined[0..valid_end]);
+            }
+            return try self.allocator.dupe(u8, combined);
         }
 
         pub fn flush(self: *StreamDecoder) ![]u8 {

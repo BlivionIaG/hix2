@@ -80,6 +80,12 @@ pub const VramArena = struct {
     }
 
     pub fn zeroSlice(self: *const VramArena, allocator: std.mem.Allocator, device: hal.DeviceHAL, slice: VramSlice) !void {
+        if (slice.size == 0) return;
+        if (self.buf.host_ptr) |hp| {
+            @memset(hp[slice.offset .. slice.offset + slice.size], 0);
+            try device.copyH2D(self.buf, slice.offset, &.{0});
+            return;
+        }
         const zeros = try allocator.alloc(u8, slice.size);
         defer allocator.free(zeros);
         @memset(zeros, 0);

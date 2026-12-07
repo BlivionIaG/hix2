@@ -38,7 +38,7 @@ pub const DispatchOpts = struct {
     barrier: bool = true,
     acquire: ?FenceScope = null,
     release: ?FenceScope = null,
-    flush_doorbell: bool = true,
+    flush_doorbell: bool = false,
 };
 
 pub const GpuBuf = struct {

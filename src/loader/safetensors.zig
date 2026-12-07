@@ -68,6 +68,7 @@ pub const SafetensorsFile = struct {
     raw_slice: []const u8,
     payload_start: usize,
     tensors: []TensorMeta,
+    name_map: std.StringHashMap(usize),
 
     /// Zero-copy mmap loader using direct Linux open/lseek/mmap syscalls.
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !SafetensorsFile {
@@ -136,6 +137,8 @@ pub const SafetensorsFile = struct {
             for (list.items) |tm| allocator.free(tm.name);
             list.deinit(allocator);
         }
+        var name_map = std.StringHashMap(usize).init(allocator);
+        errdefer name_map.deinit();
 
         var it = root.iterator();
         while (it.next()) |entry| {
@@ -201,6 +204,7 @@ pub const SafetensorsFile = struct {
                 .data_off_start = off0,
                 .data_off_end = off1,
             });
+            try name_map.put(name_dup, list.items.len - 1);
         }
 
         return .{
@@ -209,10 +213,12 @@ pub const SafetensorsFile = struct {
             .raw_slice = data,
             .payload_start = payload_start,
             .tensors = try list.toOwnedSlice(allocator),
+            .name_map = name_map,
         };
     }
 
     pub fn deinit(self: *SafetensorsFile) void {
+        self.name_map.deinit();
         for (self.tensors) |tm| self.allocator.free(tm.name);
         self.allocator.free(self.tensors);
         if (self.mapped) |m| {
@@ -221,10 +227,8 @@ pub const SafetensorsFile = struct {
     }
 
     pub fn getTensor(self: *const SafetensorsFile, name: []const u8) ?*const TensorMeta {
-        for (self.tensors) |*tm| {
-            if (std.mem.eql(u8, tm.name, name)) return tm;
-        }
-        return null;
+        const idx = self.name_map.get(name) orelse return null;
+        return &self.tensors[idx];
     }
 
     pub fn tensorBytes(self: *const SafetensorsFile, tm: *const TensorMeta) []const u8 {
