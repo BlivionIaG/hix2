@@ -18,6 +18,16 @@ struct Hix2Lfm3RmsNormArgs {
     float eps;
 };
 
+struct Hix2Lfm3PostAddRmsNormArgs {
+    uint64_t x_va;
+    uint64_t w_post_va;
+    uint64_t resid_va;    /* updated in place: resid += rmsnorm(x) * w_post */
+    uint64_t w_next_va;
+    uint64_t out_next_va; /* rmsnorm(resid_new) * w_next */
+    uint32_t hidden;
+    float eps;
+};
+
 struct Hix2Lfm3SwigluArgs {
     uint64_t a_va;
     uint64_t b_va;

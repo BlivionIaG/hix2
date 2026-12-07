@@ -150,7 +150,13 @@ void hix2_lfm3_aattn_f16(Hix2Lfm3AAttnArgs a) {
         G_CPTR(uint16_t) qp = q + (static_cast<uint64_t>(t) * a.n_q + h) * hd;
         G_CPTR(uint16_t) kp = k + (static_cast<uint64_t>(kpos) * a.n_kv + kvh) * hd;
         float acc = 0.0f;
-        for (uint32_t d = 0; d < hd; ++d) acc += hix2_h_bits2f(qp[d]) * hix2_h_bits2f(kp[d]);
+        if ((hd & 1u) == 0u) {
+            G_CPTR(uint32_t) q2 = reinterpret_cast<G_CPTR(uint32_t)>(qp);
+            G_CPTR(uint32_t) k2 = reinterpret_cast<G_CPTR(uint32_t)>(kp);
+            for (uint32_t d = 0; d < (hd >> 1); ++d) acc = hix2_dot2_u32(q2[d], k2[d], acc);
+        } else {
+            for (uint32_t d = 0; d < hd; ++d) acc += hix2_h_bits2f(qp[d]) * hix2_h_bits2f(kp[d]);
+        }
         s = acc * rsqrtf(static_cast<float>(hd));
     }
     const float mx = hix2_wave_max_f32(s);

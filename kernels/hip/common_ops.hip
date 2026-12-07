@@ -142,130 +142,185 @@ void hix2_dense_gemv_f16(
 // ---------------------------------------------------------------------------
 // 3. Batched Multi-Segment Dense GEMV (FP16 & W8A16 shared weights)
 // ---------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(128)
-void hix2_batched_dense_multi(Hix2BatchedDenseMultiArgs args) {
-    __shared__ uint4 x_lds[HIX2_MAX_BATCH_DECODE][64];
+namespace {
 
-    const uint32_t b_base = static_cast<uint32_t>(blockIdx.y) * HIX2_MAX_BATCH_DECODE;
-    if (args.m_batch == 0u || b_base >= args.m_batch) return;
-    const uint32_t B_rem = args.m_batch - b_base;
-    const uint32_t B = (B_rem > HIX2_MAX_BATCH_DECODE) ? HIX2_MAX_BATCH_DECODE : B_rem;
+template <bool UseSlc>
+__device__ __forceinline__ uint4 hix2_gload_u4(G_CPTR(uint4) p) {
+    if constexpr (UseSlc) {
+        const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v4u32)>(p));
+        return make_uint4(v[0], v[1], v[2], v[3]);
+    } else {
+        return *p;
+    }
+}
 
-    uint32_t tile_idx = static_cast<uint32_t>(blockIdx.x);
+__device__ __forceinline__ float hix2_dot_u4_f16(uint4 a, uint4 b, float s) {
+    s = hix2_dot2_u32(a.x, b.x, s);
+    s = hix2_dot2_u32(a.y, b.y, s);
+    s = hix2_dot2_u32(a.z, b.z, s);
+    return hix2_dot2_u32(a.w, b.w, s);
+}
+
+__device__ __forceinline__ uint32_t hix2_locate_dense_seg(const Hix2BatchedDenseMultiArgs& args, uint32_t& tile_idx) {
     uint32_t seg_i = 0u;
     for (; seg_i < args.num_segs; ++seg_i) {
         const uint32_t seg_tiles = (args.segs[seg_i].n_rows + 3u) >> 2;
         if (tile_idx < seg_tiles) break;
         tile_idx -= seg_tiles;
     }
-    if (seg_i >= args.num_segs) return;
+    return seg_i;
+}
 
-    const Hix2BatchedDenseSeg seg = args.segs[seg_i];
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t wave = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    const uint32_t row = tile_idx * 4u + wave;
-    const bool row_valid = (row < seg.n_rows);
-    const uint32_t k_cols = args.k_cols;
+__device__ __forceinline__ void hix2_store_dense_out(
+    const Hix2BatchedDenseSeg& seg,
+    uint32_t b_base,
+    uint32_t row,
+    uint32_t b,
+    float tot) {
+    const uint64_t off = static_cast<uint64_t>(b_base + b) * seg.ldo + row;
+    if (seg.out_f32 != 0u) {
+        reinterpret_cast<G_PTR(float)>(seg.out_va)[off] = tot;
+    } else {
+        reinterpret_cast<G_PTR(uint16_t)>(seg.out_va)[off] = hix2_f2h_bits(tot);
+    }
+}
 
-    float acc[HIX2_MAX_BATCH_DECODE];
-    #pragma unroll
-    for (uint32_t b = 0u; b < HIX2_MAX_BATCH_DECODE; ++b) acc[b] = 0.0f;
+template <uint32_t BFixed, bool UseSlc>
+__device__ __forceinline__ void hix2_batched_fp16_loop(
+    const Hix2BatchedDenseSeg& seg,
+    uint32_t b_base,
+    uint32_t B_dyn,
+    uint32_t k_cols,
+    uint32_t row,
+    bool row_valid,
+    uint32_t tid,
+    uint32_t lane,
+    uint4 (&x_lds)[HIX2_MAX_BATCH_DECODE][64],
+    float (&acc)[HIX2_MAX_BATCH_DECODE]) {
+    const uint32_t B = (BFixed != 0u) ? BFixed : B_dyn;
+    const uint32_t n_v4_tot = (k_cols + 7u) >> 3;
+    G_CPTR(uint16_t) x_base = reinterpret_cast<G_CPTR(uint16_t)>(seg.x_va) + static_cast<uint64_t>(b_base) * seg.ldx;
+    G_CPTR(uint4) w_row = reinterpret_cast<G_CPTR(uint4)>(
+        reinterpret_cast<G_CPTR(uint16_t)>(seg.w_va) + static_cast<uint64_t>(row) * k_cols);
 
-    if (seg.w_scale_va == 0u) {
-        // FP16 path: 256 cols per iteration (32 uint4 per batch row)
-        const uint32_t n_v4_tot = (k_cols + 7u) >> 3;
-        const uint16_t* x_base = reinterpret_cast<const uint16_t*>(seg.x_va) + static_cast<uint64_t>(b_base) * seg.ldx;
-        const uint4* w_row = reinterpret_cast<const uint4*>(
-            reinterpret_cast<const uint16_t*>(seg.w_va) + static_cast<uint64_t>(row) * k_cols);
+    for (uint32_t k_v4_base = 0u; k_v4_base < n_v4_tot; k_v4_base += 64u) {
+        const uint32_t total_items = B * 64u;
+        for (uint32_t idx = tid; idx < total_items; idx += 128u) {
+            const uint32_t b = idx >> 6;
+            const uint32_t lv4 = idx & 63u;
+            const uint32_t gv4 = k_v4_base + lv4;
+            x_lds[b][lv4] = (gv4 < n_v4_tot)
+                ? hix2_gload_u4<false>(reinterpret_cast<G_CPTR(uint4)>(x_base + static_cast<uint64_t>(b) * seg.ldx) + gv4)
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
 
-        for (uint32_t k_v4_base = 0u; k_v4_base < n_v4_tot; k_v4_base += 32u) {
-            const uint32_t total_items = B * 32u;
-            for (uint32_t idx = tid; idx < total_items; idx += 128u) {
-                const uint32_t b = idx >> 5;
-                const uint32_t lv4 = idx & 31u;
-                const uint32_t gv4 = k_v4_base + lv4;
-                x_lds[b][lv4] = (gv4 < n_v4_tot)
-                    ? reinterpret_cast<const uint4*>(x_base + static_cast<uint64_t>(b) * seg.ldx)[gv4]
-                    : make_uint4(0u, 0u, 0u, 0u);
-            }
-            __syncthreads();
+        const uint32_t g0 = k_v4_base + lane;
+        const uint32_t g1 = g0 + 32u;
+        const bool ok0 = row_valid && (g0 < n_v4_tot);
+        const bool ok1 = row_valid && (g1 < n_v4_tot);
+        const uint4 w0 = ok0 ? hix2_gload_u4<UseSlc>(w_row + g0) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 w1 = ok1 ? hix2_gload_u4<UseSlc>(w_row + g1) : make_uint4(0u, 0u, 0u, 0u);
 
-            const uint32_t gv4 = k_v4_base + lane;
-            const bool active_k = row_valid && (gv4 < n_v4_tot);
-            const uint4 w4 = active_k ? hix2_load_uint4_slc(w_row + gv4, args.use_slc) : make_uint4(0u, 0u, 0u, 0u);
-
-            if (active_k) {
-                for (uint32_t b = 0u; b < B; ++b) {
-                    const uint4 xv = x_lds[b][lane];
-                    float s = acc[b];
-                    s = hix2_dot2_u32(xv.x, w4.x, s);
-                    s = hix2_dot2_u32(xv.y, w4.y, s);
-                    s = hix2_dot2_u32(xv.z, w4.z, s);
-                    s = hix2_dot2_u32(xv.w, w4.w, s);
+        if (ok0) {
+            if constexpr (BFixed != 0u) {
+                #pragma unroll
+                for (uint32_t b = 0u; b < BFixed; ++b) {
+                    const uint4 x0 = x_lds[b][lane];
+                    const uint4 x1 = x_lds[b][lane + 32u];
+                    float s = hix2_dot_u4_f16(x0, w0, acc[b]);
+                    if (ok1) s = hix2_dot_u4_f16(x1, w1, s);
                     acc[b] = s;
                 }
-            }
-            __syncthreads();
-        }
-
-        if (row_valid) {
-            if (seg.out_f32 != 0u) {
-                float* out_f = reinterpret_cast<float*>(seg.out_va) + static_cast<uint64_t>(b_base) * seg.ldo;
-                for (uint32_t b = 0u; b < B; ++b) {
-                    const float tot = hix2_wave_sum_f32(acc[b]);
-                    if (lane == 0u) out_f[static_cast<uint64_t>(b) * seg.ldo + row] = tot;
-                }
             } else {
-                uint16_t* out_h = reinterpret_cast<uint16_t*>(seg.out_va) + static_cast<uint64_t>(b_base) * seg.ldo;
-                for (uint32_t b = 0u; b < B; ++b) {
-                    const float tot = hix2_wave_sum_f32(acc[b]);
-                    if (lane == 0u) out_h[static_cast<uint64_t>(b) * seg.ldo + row] = hix2_f2h_bits(tot);
+                #pragma unroll
+                for (uint32_t b = 0u; b < HIX2_MAX_BATCH_DECODE; ++b) {
+                    if (b < B_dyn) {
+                        const uint4 x0 = x_lds[b][lane];
+                        const uint4 x1 = x_lds[b][lane + 32u];
+                        float s = hix2_dot_u4_f16(x0, w0, acc[b]);
+                        if (ok1) s = hix2_dot_u4_f16(x1, w1, s);
+                        acc[b] = s;
+                    }
                 }
             }
         }
-    } else {
-        // W8A16 path: 512 cols per iteration (32 u8-uint4 weight = 64 f16-uint4 x per batch row)
-        const uint32_t n_v4_w = (k_cols + 15u) >> 4;
-        const uint32_t n_v4_x = (k_cols + 7u) >> 3;
-        const uint16_t* x_base = reinterpret_cast<const uint16_t*>(seg.x_va) + static_cast<uint64_t>(b_base) * seg.ldx;
-        const uint4* w_row = reinterpret_cast<const uint4*>(
-            reinterpret_cast<const uint8_t*>(seg.w_va) + static_cast<uint64_t>(row) * k_cols);
+        __syncthreads();
+    }
 
-        for (uint32_t k_v4_base = 0u; k_v4_base < n_v4_w; k_v4_base += 32u) {
-            const uint32_t x_v4_base = k_v4_base * 2u;
-            const uint32_t total_items = B * 64u;
-            for (uint32_t idx = tid; idx < total_items; idx += 128u) {
-                const uint32_t b = idx >> 6;
-                const uint32_t lv4 = idx & 63u;
-                const uint32_t gxv4 = x_v4_base + lv4;
-                x_lds[b][lv4] = (gxv4 < n_v4_x)
-                    ? reinterpret_cast<const uint4*>(x_base + static_cast<uint64_t>(b) * seg.ldx)[gxv4]
-                    : make_uint4(0u, 0u, 0u, 0u);
+    if (row_valid) {
+        if constexpr (BFixed != 0u) {
+            #pragma unroll
+            for (uint32_t b = 0u; b < BFixed; ++b) {
+                const float tot = hix2_wave_sum_f32(acc[b]);
+                if (lane == 0u) hix2_store_dense_out(seg, b_base, row, b, tot);
             }
-            __syncthreads();
+        } else {
+            #pragma unroll
+            for (uint32_t b = 0u; b < HIX2_MAX_BATCH_DECODE; ++b) {
+                if (b < B_dyn) {
+                    const float tot = hix2_wave_sum_f32(acc[b]);
+                    if (lane == 0u) hix2_store_dense_out(seg, b_base, row, b, tot);
+                }
+            }
+        }
+    }
+}
 
-            const uint32_t gv4_w = k_v4_base + lane;
-            const bool active_k = row_valid && (gv4_w < n_v4_w);
-            if (active_k) {
-                const uint4 w4 = hix2_load_uint4_slc(w_row + gv4_w, args.use_slc);
-                const uint32_t neg1152 = 0xE480E480u;
-                auto dec_pair = [&](uint32_t w_u8_4, uint32_t sel) -> uint32_t {
-                    const __half2 h = __hadd2(
-                        __builtin_bit_cast(__half2, hix2_v_perm_u32(0x64646464u, w_u8_4, sel)),
-                        __builtin_bit_cast(__half2, neg1152));
-                    return __builtin_bit_cast(uint32_t, h);
-                };
-                const uint32_t d0 = dec_pair(w4.x, 0x04010400u);
-                const uint32_t d1 = dec_pair(w4.x, 0x04030402u);
-                const uint32_t d2 = dec_pair(w4.y, 0x04010400u);
-                const uint32_t d3 = dec_pair(w4.y, 0x04030402u);
-                const uint32_t d4 = dec_pair(w4.z, 0x04010400u);
-                const uint32_t d5 = dec_pair(w4.z, 0x04030402u);
-                const uint32_t d6 = dec_pair(w4.w, 0x04010400u);
-                const uint32_t d7 = dec_pair(w4.w, 0x04030402u);
+template <bool UseSlc>
+__device__ __forceinline__ void hix2_batched_w8_loop(
+    const Hix2BatchedDenseSeg& seg,
+    uint32_t b_base,
+    uint32_t B,
+    uint32_t k_cols,
+    uint32_t row,
+    bool row_valid,
+    uint32_t tid,
+    uint32_t lane,
+    uint4 (&x_lds)[HIX2_MAX_BATCH_DECODE][64],
+    float (&acc)[HIX2_MAX_BATCH_DECODE]) {
+    const uint32_t n_v4_w = (k_cols + 15u) >> 4;
+    const uint32_t n_v4_x = (k_cols + 7u) >> 3;
+    G_CPTR(uint16_t) x_base = reinterpret_cast<G_CPTR(uint16_t)>(seg.x_va) + static_cast<uint64_t>(b_base) * seg.ldx;
+    G_CPTR(uint4) w_row = reinterpret_cast<G_CPTR(uint4)>(
+        reinterpret_cast<G_CPTR(uint8_t)>(seg.w_va) + static_cast<uint64_t>(row) * k_cols);
 
-                for (uint32_t b = 0u; b < B; ++b) {
+    for (uint32_t k_v4_base = 0u; k_v4_base < n_v4_w; k_v4_base += 32u) {
+        const uint32_t x_v4_base = k_v4_base * 2u;
+        const uint32_t total_items = B * 64u;
+        for (uint32_t idx = tid; idx < total_items; idx += 128u) {
+            const uint32_t b = idx >> 6;
+            const uint32_t lv4 = idx & 63u;
+            const uint32_t gxv4 = x_v4_base + lv4;
+            x_lds[b][lv4] = (gxv4 < n_v4_x)
+                ? hix2_gload_u4<false>(reinterpret_cast<G_CPTR(uint4)>(x_base + static_cast<uint64_t>(b) * seg.ldx) + gxv4)
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+
+        const uint32_t gv4_w = k_v4_base + lane;
+        const bool active_k = row_valid && (gv4_w < n_v4_w);
+        if (active_k) {
+            const uint4 w4 = hix2_gload_u4<UseSlc>(w_row + gv4_w);
+            const uint32_t neg1152 = 0xE480E480u;
+            auto dec_pair = [&](uint32_t w_u8_4, uint32_t sel) -> uint32_t {
+                const __half2 h = __hadd2(
+                    __builtin_bit_cast(__half2, hix2_v_perm_u32(0x64646464u, w_u8_4, sel)),
+                    __builtin_bit_cast(__half2, neg1152));
+                return __builtin_bit_cast(uint32_t, h);
+            };
+            const uint32_t d0 = dec_pair(w4.x, 0x04010400u);
+            const uint32_t d1 = dec_pair(w4.x, 0x04030402u);
+            const uint32_t d2 = dec_pair(w4.y, 0x04010400u);
+            const uint32_t d3 = dec_pair(w4.y, 0x04030402u);
+            const uint32_t d4 = dec_pair(w4.z, 0x04010400u);
+            const uint32_t d5 = dec_pair(w4.z, 0x04030402u);
+            const uint32_t d6 = dec_pair(w4.w, 0x04010400u);
+            const uint32_t d7 = dec_pair(w4.w, 0x04030402u);
+
+            #pragma unroll
+            for (uint32_t b = 0u; b < HIX2_MAX_BATCH_DECODE; ++b) {
+                if (b < B) {
                     const uint4 xa = x_lds[b][lane * 2u + 0u];
                     const uint4 xb = x_lds[b][lane * 2u + 1u];
                     float s = acc[b];
@@ -280,24 +335,140 @@ void hix2_batched_dense_multi(Hix2BatchedDenseMultiArgs args) {
                     acc[b] = s;
                 }
             }
-            __syncthreads();
         }
+        __syncthreads();
+    }
 
-        if (row_valid) {
-            const float row_sc = reinterpret_cast<const float*>(seg.w_scale_va)[row];
-            if (seg.out_f32 != 0u) {
-                float* out_f = reinterpret_cast<float*>(seg.out_va) + static_cast<uint64_t>(b_base) * seg.ldo;
-                for (uint32_t b = 0u; b < B; ++b) {
-                    const float tot = hix2_wave_sum_f32(acc[b]) * row_sc;
-                    if (lane == 0u) out_f[static_cast<uint64_t>(b) * seg.ldo + row] = tot;
-                }
-            } else {
-                uint16_t* out_h = reinterpret_cast<uint16_t*>(seg.out_va) + static_cast<uint64_t>(b_base) * seg.ldo;
-                for (uint32_t b = 0u; b < B; ++b) {
-                    const float tot = hix2_wave_sum_f32(acc[b]) * row_sc;
-                    if (lane == 0u) out_h[static_cast<uint64_t>(b) * seg.ldo + row] = hix2_f2h_bits(tot);
-                }
+    if (row_valid) {
+        const float row_sc = reinterpret_cast<G_CPTR(float)>(seg.w_scale_va)[row];
+        #pragma unroll
+        for (uint32_t b = 0u; b < HIX2_MAX_BATCH_DECODE; ++b) {
+            if (b < B) {
+                const float tot = hix2_wave_sum_f32(acc[b]) * row_sc;
+                if (lane == 0u) hix2_store_dense_out(seg, b_base, row, b, tot);
             }
+        }
+    }
+}
+
+template <bool UseSlc>
+__device__ __forceinline__ void hix2_gemv_f16_multi_impl(const Hix2BatchedDenseMultiArgs& args) {
+    uint32_t tile_idx = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t seg_i = hix2_locate_dense_seg(args, tile_idx);
+    if (seg_i >= args.num_segs) return;
+    const Hix2BatchedDenseSeg seg = args.segs[seg_i];
+    if (seg.w_scale_va != 0u) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row = tile_idx * 4u + wave;
+    if (row >= seg.n_rows) return;
+
+    const uint32_t k_cols = args.k_cols;
+    const uint32_t n_v4_tot = (k_cols + 7u) >> 3;
+    G_CPTR(uint4) x4_base = reinterpret_cast<G_CPTR(uint4)>(seg.x_va);
+    G_CPTR(uint4) w_row = reinterpret_cast<G_CPTR(uint4)>(
+        reinterpret_cast<G_CPTR(uint16_t)>(seg.w_va) + static_cast<uint64_t>(row) * k_cols);
+
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    uint32_t k_v4_base = 0u;
+    for (; k_v4_base + 128u <= n_v4_tot; k_v4_base += 128u) {
+        const uint32_t g0 = k_v4_base + lane;
+        const uint32_t g1 = g0 + 32u;
+        const uint32_t g2 = g0 + 64u;
+        const uint32_t g3 = g0 + 96u;
+        const uint4 w0 = hix2_gload_u4<UseSlc>(w_row + g0);
+        const uint4 w1 = hix2_gload_u4<UseSlc>(w_row + g1);
+        const uint4 w2 = hix2_gload_u4<UseSlc>(w_row + g2);
+        const uint4 w3 = hix2_gload_u4<UseSlc>(w_row + g3);
+        const uint4 x0 = x4_base[g0];
+        const uint4 x1 = x4_base[g1];
+        const uint4 x2 = x4_base[g2];
+        const uint4 x3 = x4_base[g3];
+        s0 = hix2_dot_u4_f16(x0, w0, s0);
+        s1 = hix2_dot_u4_f16(x1, w1, s1);
+        s0 = hix2_dot_u4_f16(x2, w2, s0);
+        s1 = hix2_dot_u4_f16(x3, w3, s1);
+    }
+    for (; k_v4_base < n_v4_tot; k_v4_base += 32u) {
+        const uint32_t gv4 = k_v4_base + lane;
+        if (gv4 < n_v4_tot) {
+            s0 = hix2_dot_u4_f16(x4_base[gv4], hix2_gload_u4<UseSlc>(w_row + gv4), s0);
+        }
+    }
+    const float tot = hix2_wave_sum_f32(s0 + s1);
+    if (lane == 0u) hix2_store_dense_out(seg, 0u, row, 0u, tot);
+}
+
+} // namespace
+
+// Fast zero-LDS 1-row/wave FP16 GEMV for M=1: grid=(sum((n_rows+3)/4), 1, 1), block=(128).
+extern "C" __global__ __launch_bounds__(128)
+void hix2_gemv_f16_multi(Hix2BatchedDenseMultiArgs args) {
+    if (args.m_batch == 0u || args.num_segs == 0u) return;
+    if (args.use_slc != 0u) {
+        hix2_gemv_f16_multi_impl<true>(args);
+    } else {
+        hix2_gemv_f16_multi_impl<false>(args);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void hix2_batched_dense_multi(Hix2BatchedDenseMultiArgs args) {
+    __shared__ uint4 x_lds[HIX2_MAX_BATCH_DECODE][64];
+
+    const uint32_t b_base = static_cast<uint32_t>(blockIdx.y) * HIX2_MAX_BATCH_DECODE;
+    if (args.m_batch == 0u || b_base >= args.m_batch) return;
+    const uint32_t B_rem = args.m_batch - b_base;
+    const uint32_t B = (B_rem > HIX2_MAX_BATCH_DECODE) ? HIX2_MAX_BATCH_DECODE : B_rem;
+
+    uint32_t tile_idx = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t seg_i = hix2_locate_dense_seg(args, tile_idx);
+    if (seg_i >= args.num_segs) return;
+
+    const Hix2BatchedDenseSeg seg = args.segs[seg_i];
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row = tile_idx * 4u + wave;
+    const bool row_valid = (row < seg.n_rows);
+    const uint32_t k_cols = args.k_cols;
+
+    float acc[HIX2_MAX_BATCH_DECODE];
+    #pragma unroll
+    for (uint32_t b = 0u; b < HIX2_MAX_BATCH_DECODE; ++b) acc[b] = 0.0f;
+
+    const bool use_slc = (args.use_slc != 0u);
+    if (seg.w_scale_va == 0u) {
+        switch (B) {
+            case 1u:
+                if (use_slc) hix2_batched_fp16_loop<1u, true>(seg, b_base, B, k_cols, row, row_valid, tid, lane, x_lds, acc);
+                else hix2_batched_fp16_loop<1u, false>(seg, b_base, B, k_cols, row, row_valid, tid, lane, x_lds, acc);
+                break;
+            case 2u:
+                if (use_slc) hix2_batched_fp16_loop<2u, true>(seg, b_base, B, k_cols, row, row_valid, tid, lane, x_lds, acc);
+                else hix2_batched_fp16_loop<2u, false>(seg, b_base, B, k_cols, row, row_valid, tid, lane, x_lds, acc);
+                break;
+            case 4u:
+                if (use_slc) hix2_batched_fp16_loop<4u, true>(seg, b_base, B, k_cols, row, row_valid, tid, lane, x_lds, acc);
+                else hix2_batched_fp16_loop<4u, false>(seg, b_base, B, k_cols, row, row_valid, tid, lane, x_lds, acc);
+                break;
+            case 8u:
+                if (use_slc) hix2_batched_fp16_loop<8u, true>(seg, b_base, B, k_cols, row, row_valid, tid, lane, x_lds, acc);
+                else hix2_batched_fp16_loop<8u, false>(seg, b_base, B, k_cols, row, row_valid, tid, lane, x_lds, acc);
+                break;
+            default:
+                if (use_slc) hix2_batched_fp16_loop<0u, true>(seg, b_base, B, k_cols, row, row_valid, tid, lane, x_lds, acc);
+                else hix2_batched_fp16_loop<0u, false>(seg, b_base, B, k_cols, row, row_valid, tid, lane, x_lds, acc);
+                break;
+        }
+    } else {
+        if (use_slc) {
+            hix2_batched_w8_loop<true>(seg, b_base, B, k_cols, row, row_valid, tid, lane, x_lds, acc);
+        } else {
+            hix2_batched_w8_loop<false>(seg, b_base, B, k_cols, row, row_valid, tid, lane, x_lds, acc);
         }
     }
 }
