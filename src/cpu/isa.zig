@@ -109,7 +109,7 @@ pub fn supportsIsa(caps: CpuCaps, isa: CpuIsa) bool {
     return switch (isa) {
         .scalar => true,
         .avx2 => caps.has_avx2 and caps.has_fma and caps.has_f16c,
-        .avx512 => caps.has_avx512f and caps.has_avx512bw and caps.has_avx512vl and caps.has_avx512dq,
+        .avx512 => caps.has_avx512f and caps.has_avx512bw and caps.has_avx512vl and caps.has_avx512dq and caps.has_avx512vnni,
     };
 }
 
@@ -192,9 +192,23 @@ test "parseCpuIsa and resolveIsaFromCaps" {
         .has_avx512bw = true,
         .has_avx512vl = true,
         .has_avx512dq = false,
+        .has_avx512vnni = true,
     };
     try std.testing.expectEqual(CpuIsa.avx2, try resolveIsaFromCaps(incomplete_avx512, null));
     try std.testing.expectError(error.Unsupported, resolveIsaFromCaps(incomplete_avx512, .avx512));
+
+    const no_vnni_avx512: CpuCaps = .{
+        .has_avx2 = true,
+        .has_fma = true,
+        .has_f16c = true,
+        .has_avx512f = true,
+        .has_avx512bw = true,
+        .has_avx512vl = true,
+        .has_avx512dq = true,
+        .has_avx512vnni = false,
+    };
+    try std.testing.expectEqual(CpuIsa.avx2, try resolveIsaFromCaps(no_vnni_avx512, null));
+    try std.testing.expectError(error.Unsupported, resolveIsaFromCaps(no_vnni_avx512, .avx512));
 
     const full_avx512: CpuCaps = .{
         .has_avx2 = true,
@@ -204,6 +218,7 @@ test "parseCpuIsa and resolveIsaFromCaps" {
         .has_avx512bw = true,
         .has_avx512vl = true,
         .has_avx512dq = true,
+        .has_avx512vnni = true,
     };
     try std.testing.expectEqual(CpuIsa.avx512, try resolveIsaFromCaps(full_avx512, null));
     try std.testing.expectEqual(CpuIsa.avx512, try resolveIsaFromCaps(full_avx512, .avx512));

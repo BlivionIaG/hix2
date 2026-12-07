@@ -516,6 +516,117 @@ pub const KvState = struct {
 // Reusable operator helpers (shared between Vektor1Engine and test_ops.zig)
 // ---------------------------------------------------------------------------
 
+const CANON_TILE: usize = 128;
+
+const Canon4TileState = struct {
+    b: [CANON_TILE]f32 = undefined,
+    w0: [CANON_TILE]f32 = undefined,
+    w1: [CANON_TILE]f32 = undefined,
+    w2: [CANON_TILE]f32 = undefined,
+    w3: [CANON_TILE]f32 = undefined,
+    t3: [CANON_TILE]f32 = undefined,
+    t2: [CANON_TILE]f32 = undefined,
+    t1: [CANON_TILE]f32 = undefined,
+
+    fn load(
+        self: *Canon4TileState,
+        w_canon: []const f32,
+        bias: ?[]const f32,
+        tail: []const f32,
+        ch: usize,
+        bias_off: usize,
+        c0: usize,
+        len: usize,
+        enabled: bool,
+    ) void {
+        for (0..len) |i| {
+            const c = c0 + i;
+            self.b[i] = if (bias) |bv| bv[bias_off + c] else 0.0;
+        }
+        if (!enabled) return;
+        for (0..len) |i| {
+            const c = c0 + i;
+            const wc = w_canon[c * 4 ..][0..4];
+            self.w0[i] = wc[0];
+            self.w1[i] = wc[1];
+            self.w2[i] = wc[2];
+            self.w3[i] = wc[3];
+            self.t3[i] = tail[0 * ch + c];
+            self.t2[i] = tail[1 * ch + c];
+            self.t1[i] = tail[2 * ch + c];
+        }
+    }
+
+    fn step(
+        self: *Canon4TileState,
+        src: []const f32,
+        dst: []f32,
+        comptime add_dst: bool,
+        len: usize,
+        enabled: bool,
+    ) void {
+        if (!enabled) {
+            for (0..len) |i| {
+                const y = src[i] + self.b[i];
+                dst[i] = if (add_dst) dst[i] + y else y;
+            }
+            return;
+        }
+        for (0..len) |i| {
+            const u = src[i];
+            const y = u + (self.w0[i] * u + self.w1[i] * self.t1[i] + self.w2[i] * self.t2[i] + self.w3[i] * self.t3[i]) + self.b[i];
+            dst[i] = if (add_dst) dst[i] + y else y;
+            self.t3[i] = self.t2[i];
+            self.t2[i] = self.t1[i];
+            self.t1[i] = u;
+        }
+    }
+
+    fn storeTail(self: *const Canon4TileState, tail: []f32, ch: usize, c0: usize, len: usize) void {
+        for (0..len) |i| {
+            const c = c0 + i;
+            tail[0 * ch + c] = self.t3[i];
+            tail[1 * ch + c] = self.t2[i];
+            tail[2 * ch + c] = self.t1[i];
+        }
+    }
+};
+
+fn canon4Tile(
+    comptime add_dst: bool,
+    in_u: []const f32,
+    w_canon: []const f32,
+    bias: ?[]const f32,
+    tail: []f32,
+    out_y: []f32,
+    seq_len: usize,
+    stride_in: usize,
+    in_off: usize,
+    stride_out: usize,
+    out_off: usize,
+    ch: usize,
+    bias_off: usize,
+    enabled: bool,
+    start: usize,
+    end: usize,
+) void {
+    var c0 = start;
+    while (c0 < end) {
+        const len = @min(CANON_TILE, end - c0);
+        var st: Canon4TileState = .{};
+        st.load(w_canon, bias, tail, ch, bias_off, c0, len, enabled);
+        for (0..seq_len) |s| {
+            const src = in_u[s * stride_in + in_off + c0 ..][0..len];
+            const dst = out_y[s * stride_out + out_off + c0 ..][0..len];
+            st.step(src, dst, add_dst, len, enabled);
+        }
+        if (enabled) st.storeTail(tail, ch, c0, len);
+        c0 += len;
+    }
+}
+
+const CANON4_PAR_THRESHOLD: usize = 32768;
+
 pub fn applyCanon4Bias(
     pool: *cpu_pool.ThreadPool,
     in_u: []const f32,
@@ -532,6 +643,7 @@ pub fn applyCanon4Bias(
     bias_off: usize,
     enabled: bool,
 ) void {
+    if (seq_len == 0 or ch == 0) return;
     const Ctx = struct {
         in_u: []const f32,
         w_canon: []const f32,
@@ -549,38 +661,27 @@ pub fn applyCanon4Bias(
     };
     const work = struct {
         fn run(ctx: Ctx, start: usize, end: usize) void {
-            for (start..end) |c| {
-                const bval: f32 = if (ctx.bias) |b| b[ctx.bias_off + c] else 0.0;
-                if (!ctx.enabled) {
-                    for (0..ctx.seq_len) |s| {
-                        const u = ctx.in_u[s * ctx.stride_in + ctx.in_off + c];
-                        ctx.out_y[s * ctx.stride_out + ctx.out_off + c] = u + bval;
-                    }
-                    continue;
-                }
-                const wc = ctx.w_canon[c * 4 ..][0..4];
-                const w0 = wc[0];
-                const w1 = wc[1];
-                const w2 = wc[2];
-                const w3 = wc[3];
-                var t3 = ctx.tail[0 * ctx.ch + c];
-                var t2 = ctx.tail[1 * ctx.ch + c];
-                var t1 = ctx.tail[2 * ctx.ch + c];
-                for (0..ctx.seq_len) |s| {
-                    const u = ctx.in_u[s * ctx.stride_in + ctx.in_off + c];
-                    const y = u + (w0 * u + w1 * t1 + w2 * t2 + w3 * t3) + bval;
-                    ctx.out_y[s * ctx.stride_out + ctx.out_off + c] = y;
-                    t3 = t2;
-                    t2 = t1;
-                    t1 = u;
-                }
-                ctx.tail[0 * ctx.ch + c] = t3;
-                ctx.tail[1 * ctx.ch + c] = t2;
-                ctx.tail[2 * ctx.ch + c] = t1;
-            }
+            canon4Tile(
+                false,
+                ctx.in_u,
+                ctx.w_canon,
+                ctx.bias,
+                ctx.tail,
+                ctx.out_y,
+                ctx.seq_len,
+                ctx.stride_in,
+                ctx.in_off,
+                ctx.stride_out,
+                ctx.out_off,
+                ctx.ch,
+                ctx.bias_off,
+                ctx.enabled,
+                start,
+                end,
+            );
         }
     }.run;
-    pool.parallelFor(ch, 64, Ctx{
+    const ctx = Ctx{
         .in_u = in_u,
         .w_canon = w_canon,
         .bias = bias,
@@ -594,7 +695,213 @@ pub fn applyCanon4Bias(
         .ch = ch,
         .bias_off = bias_off,
         .enabled = enabled,
-    }, work);
+    };
+    if (seq_len * ch >= CANON4_PAR_THRESHOLD) {
+        pool.parallelForStatic(ch, ctx, work);
+    } else {
+        work(ctx, 0, ch);
+    }
+}
+
+fn applyQkvCanon4Bias(
+    pool: *cpu_pool.ThreadPool,
+    qkv: []const f32,
+    bias: ?[]const f32,
+    w_q: []const f32,
+    t_q: []f32,
+    out_q: []f32,
+    en_q: bool,
+    q_dim: usize,
+    w_k: []const f32,
+    t_k: []f32,
+    out_k: []f32,
+    en_k: bool,
+    kv_dim: usize,
+    w_v: []const f32,
+    t_v: []f32,
+    out_v: []f32,
+    en_v: bool,
+    v_rows: usize,
+    seq_len: usize,
+) void {
+    const qkv_rows = q_dim + kv_dim + v_rows;
+    if (seq_len == 0 or qkv_rows == 0) return;
+    const Ctx = struct {
+        qkv: []const f32,
+        bias: ?[]const f32,
+        w_q: []const f32,
+        t_q: []f32,
+        out_q: []f32,
+        en_q: bool,
+        q_dim: usize,
+        w_k: []const f32,
+        t_k: []f32,
+        out_k: []f32,
+        en_k: bool,
+        kv_dim: usize,
+        w_v: []const f32,
+        t_v: []f32,
+        out_v: []f32,
+        en_v: bool,
+        v_rows: usize,
+        seq_len: usize,
+        qkv_rows: usize,
+    };
+    const work = struct {
+        fn run(ctx: Ctx, start: usize, end: usize) void {
+            const k_base = ctx.q_dim;
+            const v_base = ctx.q_dim + ctx.kv_dim;
+            if (start < k_base) {
+                canon4Tile(false, ctx.qkv, ctx.w_q, ctx.bias, ctx.t_q, ctx.out_q, ctx.seq_len, ctx.qkv_rows, 0, ctx.q_dim, 0, ctx.q_dim, 0, ctx.en_q, start, @min(end, k_base));
+            }
+            if (end > k_base and start < v_base) {
+                canon4Tile(false, ctx.qkv, ctx.w_k, ctx.bias, ctx.t_k, ctx.out_k, ctx.seq_len, ctx.qkv_rows, k_base, ctx.kv_dim, 0, ctx.kv_dim, k_base, ctx.en_k, @max(start, k_base) - k_base, @min(end, v_base) - k_base);
+            }
+            if (end > v_base) {
+                canon4Tile(false, ctx.qkv, ctx.w_v, ctx.bias, ctx.t_v, ctx.out_v, ctx.seq_len, ctx.qkv_rows, v_base, ctx.v_rows, 0, ctx.v_rows, v_base, ctx.en_v, @max(start, v_base) - v_base, end - v_base);
+            }
+        }
+    }.run;
+    const ctx = Ctx{
+        .qkv = qkv,
+        .bias = bias,
+        .w_q = w_q,
+        .t_q = t_q,
+        .out_q = out_q,
+        .en_q = en_q,
+        .q_dim = q_dim,
+        .w_k = w_k,
+        .t_k = t_k,
+        .out_k = out_k,
+        .en_k = en_k,
+        .kv_dim = kv_dim,
+        .w_v = w_v,
+        .t_v = t_v,
+        .out_v = out_v,
+        .en_v = en_v,
+        .v_rows = v_rows,
+        .seq_len = seq_len,
+        .qkv_rows = qkv_rows,
+    };
+    if (seq_len * qkv_rows >= CANON4_PAR_THRESHOLD) {
+        pool.parallelForStatic(qkv_rows, ctx, work);
+    } else {
+        work(ctx, 0, qkv_rows);
+    }
+}
+
+fn applyCanon4BiasAddResidual(
+    pool: *cpu_pool.ThreadPool,
+    in_u: []const f32,
+    w_canon: []const f32,
+    bias: ?[]const f32,
+    tail: []f32,
+    dst_x: []f32,
+    seq_len: usize,
+    ch: usize,
+    enabled: bool,
+) void {
+    if (seq_len == 0 or ch == 0) return;
+    const Ctx = struct {
+        in_u: []const f32,
+        w_canon: []const f32,
+        bias: ?[]const f32,
+        tail: []f32,
+        dst_x: []f32,
+        seq_len: usize,
+        ch: usize,
+        enabled: bool,
+    };
+    const work = struct {
+        fn run(ctx: Ctx, start: usize, end: usize) void {
+            canon4Tile(true, ctx.in_u, ctx.w_canon, ctx.bias, ctx.tail, ctx.dst_x, ctx.seq_len, ctx.ch, 0, ctx.ch, 0, ctx.ch, 0, ctx.enabled, start, end);
+        }
+    }.run;
+    const ctx = Ctx{
+        .in_u = in_u,
+        .w_canon = w_canon,
+        .bias = bias,
+        .tail = tail,
+        .dst_x = dst_x,
+        .seq_len = seq_len,
+        .ch = ch,
+        .enabled = enabled,
+    };
+    if (seq_len * ch >= CANON4_PAR_THRESHOLD) {
+        pool.parallelForStatic(ch, ctx, work);
+    } else {
+        work(ctx, 0, ch);
+    }
+}
+
+fn applyCanon4BiasSwiglu(
+    pool: *cpu_pool.ThreadPool,
+    vt: *const cpu_isa.KernelVTable,
+    in_u: []const f32,
+    w_canon: []const f32,
+    bias: ?[]const f32,
+    tail: []f32,
+    out_swiglu: []f32,
+    seq_len: usize,
+    hid: usize,
+    enabled: bool,
+) void {
+    if (seq_len == 0 or hid == 0) return;
+    const fc = hid * 2;
+    const Ctx = struct {
+        vt: *const cpu_isa.KernelVTable,
+        in_u: []const f32,
+        w_canon: []const f32,
+        bias: ?[]const f32,
+        tail: []f32,
+        out_swiglu: []f32,
+        seq_len: usize,
+        hid: usize,
+        fc: usize,
+        enabled: bool,
+    };
+    const work = struct {
+        fn run(ctx: Ctx, start: usize, end: usize) void {
+            var c0 = start;
+            while (c0 < end) {
+                const len = @min(CANON_TILE, end - c0);
+                var gate_st: Canon4TileState = .{};
+                var up_st: Canon4TileState = .{};
+                gate_st.load(ctx.w_canon, ctx.bias, ctx.tail, ctx.fc, 0, c0, len, ctx.enabled);
+                up_st.load(ctx.w_canon, ctx.bias, ctx.tail, ctx.fc, 0, ctx.hid + c0, len, ctx.enabled);
+                var g_buf: [CANON_TILE]f32 = undefined;
+                var u_buf: [CANON_TILE]f32 = undefined;
+                for (0..ctx.seq_len) |s| {
+                    const row = ctx.in_u[s * ctx.fc ..][0..ctx.fc];
+                    gate_st.step(row[c0..][0..len], g_buf[0..len], false, len, ctx.enabled);
+                    up_st.step(row[ctx.hid + c0 ..][0..len], u_buf[0..len], false, len, ctx.enabled);
+                    ctx.vt.swiglu_f32(&g_buf, &u_buf, ctx.out_swiglu[s * ctx.hid + c0 ..].ptr, len);
+                }
+                if (ctx.enabled) {
+                    gate_st.storeTail(ctx.tail, ctx.fc, c0, len);
+                    up_st.storeTail(ctx.tail, ctx.fc, ctx.hid + c0, len);
+                }
+                c0 += len;
+            }
+        }
+    }.run;
+    const ctx = Ctx{
+        .vt = vt,
+        .in_u = in_u,
+        .w_canon = w_canon,
+        .bias = bias,
+        .tail = tail,
+        .out_swiglu = out_swiglu,
+        .seq_len = seq_len,
+        .hid = hid,
+        .fc = fc,
+        .enabled = enabled,
+    };
+    if (seq_len * hid >= 2048) {
+        pool.parallelForStatic(hid, ctx, work);
+    } else {
+        work(ctx, 0, hid);
+    }
 }
 
 pub fn applyQkNormHead(
@@ -838,7 +1145,6 @@ pub const Vektor1Engine = struct {
         m: usize,
         n_rows: usize,
         k_cols: usize,
-        grain: usize,
     ) void {
         const Ctx = struct {
             vt: *const cpu_isa.KernelVTable,
@@ -855,7 +1161,7 @@ pub const Vektor1Engine = struct {
                 ctx.vt.gemm_f32_f16w_row_range(ctx.x, ctx.w, ctx.bias, ctx.out, ctx.m, ctx.k, ctx.k, ctx.ldo, start, end);
             }
         }.run;
-        self.pool.parallelFor(n_rows, grain, Ctx{
+        self.pool.parallelForStatic(n_rows, Ctx{
             .vt = self.vt,
             .x = x_buf.ptr,
             .w = w_buf.ptr,
@@ -876,6 +1182,12 @@ pub const Vektor1Engine = struct {
         s_len: usize,
         width: usize,
     ) void {
+        if (s_len <= 1) {
+            if (s_len == 1) {
+                self.vt.layernorm_f32_row(x_buf.ptr, w_buf.ptr, b_buf.ptr, out_buf.ptr, width, self.cfg.ln_eps);
+            }
+            return;
+        }
         const Ctx = struct {
             vt: *const cpu_isa.KernelVTable,
             x: [*]const f32,
@@ -893,7 +1205,7 @@ pub const Vektor1Engine = struct {
                 }
             }
         }.run;
-        self.pool.parallelFor(s_len, 1, Ctx{
+        self.pool.parallelForStatic(s_len, Ctx{
             .vt = self.vt,
             .x = x_buf.ptr,
             .w = w_buf.ptr,
@@ -905,6 +1217,10 @@ pub const Vektor1Engine = struct {
     }
 
     fn parallelResidualAdd(self: *Vektor1Engine, dst: []f32, src: []const f32, n: usize) void {
+        if (n < 32768) {
+            self.vt.axpy_f32(dst.ptr, src.ptr, 1.0, n);
+            return;
+        }
         const Ctx = struct {
             vt: *const cpu_isa.KernelVTable,
             dst: [*]f32,
@@ -915,7 +1231,7 @@ pub const Vektor1Engine = struct {
                 ctx.vt.axpy_f32(ctx.dst + start, ctx.src + start, 1.0, end - start);
             }
         }.run;
-        self.pool.parallelFor(n, 1024, Ctx{
+        self.pool.parallelForStatic(n, Ctx{
             .vt = self.vt,
             .dst = dst.ptr,
             .src = src.ptr,
@@ -994,7 +1310,7 @@ pub const Vektor1Engine = struct {
                         }
                     }
                 }.run;
-                self.pool.parallelFor(n_sc, 1024, MixCtx{
+                const mix_ctx = MixCtx{
                     .x = self.x[0..n_sc],
                     .x0 = self.x0[0..n_sc],
                     .save = save_buf,
@@ -1002,7 +1318,12 @@ pub const Vektor1Engine = struct {
                     .a = a_val,
                     .b = b_val,
                     .g = g_val,
-                }, mixWork);
+                };
+                if (n_sc >= 32768) {
+                    self.pool.parallelForStatic(n_sc, mix_ctx, mixWork);
+                } else {
+                    mixWork(mix_ctx, 0, n_sc);
+                }
             }
 
             // 3. ln1
@@ -1011,55 +1332,28 @@ pub const Vektor1Engine = struct {
             // 4. QKV projection + Canon4(Q, K, V) + bias
             const v_rows: usize = self.cfg.vRows(e);
             const qkv_rows: usize = q_dim + kv_dim + v_rows;
-            self.parallelGemmF32F16w(self.a[0..n_sc], lw.qkv_w, null, self.qkv[0 .. s_len * qkv_rows], s_len, qkv_rows, c, 32);
+            self.parallelGemmF32F16w(self.a[0..n_sc], lw.qkv_w, null, self.qkv[0 .. s_len * qkv_rows], s_len, qkv_rows, c);
 
-            applyCanon4Bias(
+            applyQkvCanon4Bias(
                 self.pool,
                 self.qkv[0 .. s_len * qkv_rows],
-                lw.canon_q,
                 lw.qkv_b,
+                lw.canon_q,
                 lk.canon_q,
                 self.q[0 .. s_len * q_dim],
-                s_len,
-                qkv_rows,
-                0,
-                q_dim,
-                0,
-                q_dim,
-                0,
                 self.cfg.canon[0],
-            );
-            applyCanon4Bias(
-                self.pool,
-                self.qkv[0 .. s_len * qkv_rows],
+                q_dim,
                 lw.canon_k,
-                lw.qkv_b,
                 lk.canon_k,
                 self.k[0 .. s_len * kv_dim],
-                s_len,
-                qkv_rows,
-                q_dim,
-                kv_dim,
-                0,
-                kv_dim,
-                q_dim,
                 self.cfg.canon[1],
-            );
-            applyCanon4Bias(
-                self.pool,
-                self.qkv[0 .. s_len * qkv_rows],
+                kv_dim,
                 lw.canon_v,
-                lw.qkv_b,
                 lk.canon_v,
                 self.v_own[0 .. s_len * v_rows],
-                s_len,
-                qkv_rows,
-                q_dim + kv_dim,
-                v_rows,
-                0,
-                v_rows,
-                q_dim + kv_dim,
                 self.cfg.canon[2],
+                v_rows,
+                s_len,
             );
 
             // 5. QK-Norm + YaRN RoPE + SkipV1 + FP16 KV cache write
@@ -1088,66 +1382,71 @@ pub const Vektor1Engine = struct {
                     fn run(ctx: QkPostCtx, start: usize, end: usize) void {
                         const d: usize = ctx.head_dim;
                         const hf: usize = ctx.rope.hf;
-                        for (start..end) |si| {
+                        const per_tok: usize = @as(usize, ctx.heads) + @as(usize, ctx.kv_heads);
+                        for (start..end) |item| {
+                            const si = item / per_tok;
+                            const local = item % per_tok;
                             const abs_p = ctx.pos + @as(u32, @intCast(si));
                             const cos_row = ctx.rope.cos[@as(usize, abs_p) * hf ..][0..hf];
                             const sin_row = ctx.rope.sin[@as(usize, abs_p) * hf ..][0..hf];
 
-                            for (0..ctx.heads) |hi| {
+                            if (local < ctx.heads) {
+                                const hi = local;
                                 const q_slice = ctx.q[si * ctx.q_dim + hi * d ..][0..d];
                                 applyQkNormHead(ctx.vt, q_slice, ctx.qk_scale, ctx.qk_eps);
                                 applyYarnRopeHead(q_slice, cos_row, sin_row);
+                                continue;
                             }
 
+                            const khi = local - ctx.heads;
                             const slot: usize = if (ctx.lk.window == 0) abs_p else (abs_p % ctx.lk.cap_slots);
-                            ctx.lk.kpos[slot] = @intCast(abs_p);
+                            if (khi == 0) ctx.lk.kpos[slot] = @intCast(abs_p);
 
-                            for (0..ctx.kv_heads) |khi| {
-                                const k_slice = ctx.k[si * ctx.kv_dim + khi * d ..][0..d];
-                                applyQkNormHead(ctx.vt, k_slice, 1.0, ctx.qk_eps);
-                                applyYarnRopeHead(k_slice, cos_row, sin_row);
+                            const k_slice = ctx.k[si * ctx.kv_dim + khi * d ..][0..d];
+                            applyQkNormHead(ctx.vt, k_slice, 1.0, ctx.qk_eps);
+                            applyYarnRopeHead(k_slice, cos_row, sin_row);
 
-                                const kv_dst = (khi * ctx.lk.cap_slots + slot) * d;
-                                const k_dst = ctx.lk.k_cache[kv_dst..][0..d];
-                                const v_dst = ctx.lk.v_cache[kv_dst..][0..d];
+                            const kv_dst = (khi * ctx.lk.cap_slots + slot) * d;
+                            const k_dst = ctx.lk.k_cache[kv_dst..][0..d];
+                            const v_dst = ctx.lk.v_cache[kv_dst..][0..d];
 
+                            for (0..d) |di| {
+                                k_dst[di] = @bitCast(@as(f16, @floatCast(k_slice[di])));
+                            }
+
+                            if (!ctx.has_skipv1) {
+                                const vo = ctx.v_own[si * ctx.v_rows + khi * d ..][0..d];
                                 for (0..d) |di| {
-                                    k_dst[di] = @bitCast(@as(f16, @floatCast(k_slice[di])));
+                                    v_dst[di] = @bitCast(@as(f16, @floatCast(vo[di])));
                                 }
-
-                                if (!ctx.has_skipv1) {
-                                    const vo = ctx.v_own[si * ctx.v_rows + khi * d ..][0..d];
+                            } else if (ctx.layer_idx == 0) {
+                                const vo = ctx.v_own[si * ctx.kv_dim + khi * d ..][0..d];
+                                const v1s = ctx.v1_buf[si * ctx.kv_dim + khi * d ..][0..d];
+                                for (0..d) |di| {
+                                    const vv = vo[di];
+                                    v1s[di] = vv;
+                                    v_dst[di] = @bitCast(@as(f16, @floatCast(vv)));
+                                }
+                            } else {
+                                const v1s = ctx.v1_buf[si * ctx.kv_dim + khi * d ..][0..d];
+                                const col_base = khi * d;
+                                if (col_base < ctx.v_rows) {
+                                    const vo = ctx.v_own[si * ctx.v_rows + col_base ..][0..d];
                                     for (0..d) |di| {
-                                        v_dst[di] = @bitCast(@as(f16, @floatCast(vo[di])));
-                                    }
-                                } else if (ctx.layer_idx == 0) {
-                                    const vo = ctx.v_own[si * ctx.kv_dim + khi * d ..][0..d];
-                                    const v1s = ctx.v1_buf[si * ctx.kv_dim + khi * d ..][0..d];
-                                    for (0..d) |di| {
-                                        const vv = vo[di];
-                                        v1s[di] = vv;
+                                        const vv = 0.5 * vo[di] + 0.5 * v1s[di];
                                         v_dst[di] = @bitCast(@as(f16, @floatCast(vv)));
                                     }
                                 } else {
-                                    const v1s = ctx.v1_buf[si * ctx.kv_dim + khi * d ..][0..d];
-                                    const col_base = khi * d;
-                                    if (col_base < ctx.v_rows) {
-                                        const vo = ctx.v_own[si * ctx.v_rows + col_base ..][0..d];
-                                        for (0..d) |di| {
-                                            const vv = 0.5 * vo[di] + 0.5 * v1s[di];
-                                            v_dst[di] = @bitCast(@as(f16, @floatCast(vv)));
-                                        }
-                                    } else {
-                                        for (0..d) |di| {
-                                            v_dst[di] = @bitCast(@as(f16, @floatCast(v1s[di])));
-                                        }
+                                    for (0..d) |di| {
+                                        v_dst[di] = @bitCast(@as(f16, @floatCast(v1s[di])));
                                     }
                                 }
                             }
                         }
                     }
                 }.run;
-                self.pool.parallelFor(s_len, 1, QkPostCtx{
+                const total_qk = s_len * (@as(usize, h_u32) + @as(usize, kvh_u32));
+                const qk_ctx = QkPostCtx{
                     .vt = self.vt,
                     .q = self.q[0 .. s_len * q_dim],
                     .k = self.k[0 .. s_len * kv_dim],
@@ -1166,7 +1465,12 @@ pub const Vektor1Engine = struct {
                     .has_skipv1 = self.cfg.has_skipv1,
                     .qk_scale = qk_scale,
                     .qk_eps = self.cfg.qk_norm_eps,
-                }, qkPostWork);
+                };
+                if (total_qk >= 8) {
+                    self.pool.parallelForStatic(total_qk, qk_ctx, qkPostWork);
+                } else {
+                    qkPostWork(qk_ctx, 0, total_qk);
+                }
             }
 
             // 6. GQA + Causal/SWA Attention + AttnGate
@@ -1245,73 +1549,58 @@ pub const Vektor1Engine = struct {
             }
 
             // 7. attn_out GEMM + Canon4(o) + attn_out.b + residual add
-            self.parallelGemmF32F16w(self.attn_y[0 .. s_len * q_dim], lw.attn_out_w, null, self.o[0..n_sc], s_len, c, q_dim, 32);
-            applyCanon4Bias(
+            self.parallelGemmF32F16w(self.attn_y[0 .. s_len * q_dim], lw.attn_out_w, null, self.o[0..n_sc], s_len, c, q_dim);
+            applyCanon4BiasAddResidual(
                 self.pool,
                 self.o[0..n_sc],
                 lw.canon_o,
                 lw.attn_out_b,
                 lk.canon_o,
-                self.a[0..n_sc],
+                self.x[0..n_sc],
                 s_len,
                 c,
-                0,
-                c,
-                0,
-                c,
-                0,
                 self.cfg.canon[3],
             );
-            self.parallelResidualAdd(self.x[0..n_sc], self.a[0..n_sc], n_sc);
 
             // 8. ln2 + fc GEMM + Canon4(m) + fc.b + SwiGLU + proj GEMM + residual add
             self.parallelLayerNorm(self.x[0..n_sc], lw.ln2_w, lw.ln2_b, self.a[0..n_sc], s_len, c);
-            self.parallelGemmF32F16w(self.a[0..n_sc], lw.fc_w, null, self.h[0 .. s_len * fc], s_len, fc, c, 32);
-            applyCanon4Bias(
-                self.pool,
-                self.h[0 .. s_len * fc],
-                lw.canon_m,
-                lw.fc_b,
-                lk.canon_m,
-                self.hc[0 .. s_len * fc],
-                s_len,
-                fc,
-                0,
-                fc,
-                0,
-                fc,
-                0,
-                self.cfg.canon[4],
-            );
+            self.parallelGemmF32F16w(self.a[0..n_sc], lw.fc_w, null, self.h[0 .. s_len * fc], s_len, fc, c);
 
             const mlp_in = if (self.cfg.has_swiglu) blk: {
-                const SwiCtx = struct {
-                    vt: *const cpu_isa.KernelVTable,
-                    hc: []const f32,
-                    out: []f32,
-                    fc: usize,
-                    hid: usize,
-                };
-                const swiWork = struct {
-                    fn run(ctx: SwiCtx, start: usize, end: usize) void {
-                        for (start..end) |s| {
-                            const row = ctx.hc[s * ctx.fc ..][0..ctx.fc];
-                            const dst = ctx.out[s * ctx.hid ..][0..ctx.hid];
-                            ctx.vt.swiglu_f32(row.ptr, row.ptr + ctx.hid, dst.ptr, ctx.hid);
-                        }
-                    }
-                }.run;
-                self.pool.parallelFor(s_len, 1, SwiCtx{
-                    .vt = self.vt,
-                    .hc = self.hc[0 .. s_len * fc],
-                    .out = self.swiglu[0 .. s_len * hid],
-                    .fc = fc,
-                    .hid = hid,
-                }, swiWork);
+                applyCanon4BiasSwiglu(
+                    self.pool,
+                    self.vt,
+                    self.h[0 .. s_len * fc],
+                    lw.canon_m,
+                    lw.fc_b,
+                    lk.canon_m,
+                    self.swiglu[0 .. s_len * hid],
+                    s_len,
+                    hid,
+                    self.cfg.canon[4],
+                );
                 break :blk self.swiglu[0 .. s_len * hid];
-            } else self.hc[0 .. s_len * hid];
+            } else blk: {
+                applyCanon4Bias(
+                    self.pool,
+                    self.h[0 .. s_len * fc],
+                    lw.canon_m,
+                    lw.fc_b,
+                    lk.canon_m,
+                    self.hc[0 .. s_len * fc],
+                    s_len,
+                    fc,
+                    0,
+                    fc,
+                    0,
+                    fc,
+                    0,
+                    self.cfg.canon[4],
+                );
+                break :blk self.hc[0 .. s_len * hid];
+            };
 
-            self.parallelGemmF32F16w(mlp_in, lw.proj_w, null, self.o[0..n_sc], s_len, c, hid, 32);
+            self.parallelGemmF32F16w(mlp_in, lw.proj_w, null, self.o[0..n_sc], s_len, c, hid);
             self.parallelResidualAdd(self.x[0..n_sc], self.o[0..n_sc], n_sc);
         }
 
@@ -1344,7 +1633,7 @@ pub const Vektor1Engine = struct {
                 applySoftcap(ctx.logits[start..end], ctx.softcap);
             }
         }.run;
-        self.pool.parallelFor(self.cfg.vocab, 256, LmCtx{
+        self.pool.parallelForStatic(self.cfg.vocab, LmCtx{
             .vt = self.vt,
             .z_last = self.a[0..c].ptr,
             .wte = self.weights.wte.ptr,

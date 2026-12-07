@@ -241,6 +241,14 @@ struct Hix2ZeroU32Args {
     uint32_t pad;
 };
 
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__HIP__)
+struct Hix2BlitCopyArgs {
+    uint64_t dst_va;
+    uint64_t src_va;
+    uint64_t nbytes;
+};
+#endif
+
 typedef struct {
     uint64_t dst_va;
     uint64_t src_va;

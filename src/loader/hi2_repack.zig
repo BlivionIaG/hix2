@@ -1,24 +1,19 @@
 const std = @import("std");
 const abi = @import("abi");
+const codebooks = @import("codebooks");
 const util = @import("util");
 
 /// Normative Lloyd-Max unit Gaussian FP16 levels (ascending order),
 /// exact bit-for-bit match to `hi2/format_v4.py`.
-pub const GAUSS_LM_2 = [4]u16{ 0xbe0b, 0xb73f, 0x373f, 0x3e0b };
-pub const GAUSS_LM_3 = [8]u16{ 0xc04e, 0xbd60, 0xba0c, 0xb3d8, 0x33d8, 0x3a0c, 0x3d60, 0x404e };
-pub const GAUSS_LM_4 = [16]u16{
-    0xc177, 0xc023, 0xbe78, 0xbd06, 0xbb89, 0xb940, 0xb635, 0xb01b,
-    0x301b, 0x3635, 0x3940, 0x3b89, 0x3d06, 0x3e78, 0x4023, 0x4177,
-};
+pub const GAUSS_LM_2 = codebooks.GAUSS_LM_2;
+pub const GAUSS_LM_3 = codebooks.GAUSS_LM_3;
+pub const GAUSS_LM_4 = codebooks.GAUSS_LM_4;
 
 /// Normative symmetric uniform FP16 levels (ascending order),
 /// exact bit-for-bit match to `hi2/format_v4.py`.
-pub const UNIFORM_SYM_2 = [4]u16{ 0xbdf9, 0xb7f7, 0x37f7, 0x3df9 };
-pub const UNIFORM_SYM_3 = [8]u16{ 0xc01a, 0xbddc, 0xbb08, 0xb4b0, 0x34b0, 0x3b08, 0x3ddc, 0x401a };
-pub const UNIFORM_SYM_4 = [16]u16{
-    0xc107, 0xc05c, 0xbf60, 0xbe09, 0xbcb1, 0xbab4, 0xb806, 0xb15d,
-    0x315d, 0x3806, 0x3ab4, 0x3cb1, 0x3e09, 0x3f60, 0x405c, 0x4107,
-};
+pub const UNIFORM_SYM_2 = codebooks.UNIFORM_SYM_2;
+pub const UNIFORM_SYM_3 = codebooks.UNIFORM_SYM_3;
+pub const UNIFORM_SYM_4 = codebooks.UNIFORM_SYM_4;
 
 pub const TpSliceParams = struct {
     k_global: u32,
