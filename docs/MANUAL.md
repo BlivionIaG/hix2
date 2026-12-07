@@ -54,7 +54,8 @@ Use `--backend cpu` (x86_64 AVX2 / AVX-512 / scalar) to run CPU diagnostic and b
 
 ## 2. Supported Models
 
-`hix2` reads `config.json` and `generation_config.json` (or embedded `.hix2pack` metadata) to detect the model family, stop tokens, and context limits, then fits sequence capacity to `--gpu-memory-utilization` (default `0.90`).
+`hix2` reads `config.json` and `generation_config.json` (or embedded `.hix2pack` metadata) to detect the model family, stop tokens, and maximum context length.
+Inkling-2-Mini fits context length to `--gpu-memory-utilization` (default `0.90`); Qwen4 defaults to `min(131072, model max)` and LFM3-Omni defaults to `min(32768, model max)`, reporting insufficient VRAM and prompting for `--max-seq-len` if the default does not fit.
 
 | Model Family | Serving GPUs (`--gpus`) | CPU SIMD (`--backend cpu`) | Modalities | Memory Offload (`--ram-budget-mb`, `--spill-dir`) | Default `--kv-cache auto` |
 |---|---|---|---|---|---|
@@ -83,10 +84,12 @@ Repack a local checkpoint directory manually into a `128 B`-aligned, SHA-256-ver
 ```mermaid
 flowchart TD
   VRAM["GPU VRAM (Weights + KV Cache)"] -->|"--ram-budget-mb > 0"| RAM["Host RAM Offload (KV + Experts)"]
-  RAM -->|"--spill-dir (requires --ram-budget-mb > 0)"| Disk["Private Disk Spill (Inkling-2-Mini / Qwen4)"]
+  RAM -->|"--spill-dir (KV spill requires --ram-budget-mb > 0)"| Disk["Private Disk Spill (Inkling-2-Mini / Qwen4)"]
+  VRAM -.->|"Auto MoE offload with --ram-budget-mb 0"| Disk
 ```
 
-Disk spill requires **both** `--ram-budget-mb` (`> 0`) and `--spill-dir`: passing `--spill-dir` with `--ram-budget-mb 0` leaves disk spill disabled.
+KV disk spill requires **both** `--ram-budget-mb` (`> 0`) and `--spill-dir`: passing `--spill-dir` with `--ram-budget-mb 0` disables KV disk spill.
+However, when VRAM is exceeded on Inkling-2-Mini or Qwen4, automatic MoE expert offload can still create a MoE spill file under `--spill-dir` even when `--ram-budget-mb` is `0`.
 
 ```bash
 ./zig-out/bin/hix2 serve BlivionIaG/Qwen3.5-35B-A3B \
@@ -142,7 +145,7 @@ Tagged `v*` releases auto-publish the distroless image to `ghcr.io/blivioniag/hi
 | `--cache-dir <dir>` | `HF_HOME` | `~/.cache/huggingface` | directory path | Snapshot and `.hix2pack` cache root (`/cache/huggingface` in container) |
 | `--hf-token <tok>` | `HF_TOKEN` | `null` | token string | HuggingFace Hub auth token (also reads `HUGGING_FACE_HUB_TOKEN` or `$HF_HOME/token`) |
 | `--offline` | `HF_HUB_OFFLINE` | `false` | flag | Resolve cached snapshot only without network access |
-| `--prune-safetensors` | — | `false` | flag | Delete top-level `*.safetensors` after `.hix2pack` verifies |
+| `--prune-safetensors` | — | `false` | flag | Delete top-level `*.safetensors` after `.hix2pack` header opens (does not re-hash full payload; keep source backups until verified) |
 | `--served-model-name <id>` | — | auto | string | Override model ID returned by `/v1/models` and completions |
 | `--tokenizer <path>` | — | auto | file path | Override `tokenizer.json` path |
 | `--host <ip>` | `HIX2_HOST` | `0.0.0.0` | dotted IPv4 address | HTTP listener bind IP |
@@ -153,17 +156,17 @@ Tagged `v*` releases auto-publish the distroless image to `ghcr.io/blivioniag/hi
 | `--cpu-isa <isa>` | — | `auto` | `auto` \| `scalar` \| `avx2` \| `avx512` | Select CPU SIMD ISA for `--backend cpu` |
 | `--cpu-threads <n>` | — | `0` (`auto`) | integer >= 0 | Worker threads for `--backend cpu` |
 | `--hsaco-dir <dir>` | `HIX2_HSACO_DIR` | auto | directory path | Override GPU kernel directory (`zig-out/hsaco` or `/opt/hix2/hsaco`) |
-| `--max-seq-len <n>` | — | auto-fit | `>= 128` (up to model max) | Maximum context length |
+| `--max-seq-len <n>` | — | auto-fit (Inkling-2-Mini); `min(131072, max)` (Qwen4); `min(32768, max)` (LFM3-Omni) | `>= 128` (up to model max) | Maximum context length |
 | `--max-active-seqs <n>` | — | `8` | `1..64` (Qwen4 caps at 4; LFM3 caps at 16) | Maximum concurrent scheduler slots |
 | `--kv-cache <mode>` | — | `auto` | `auto` \| `fp16` \| `int8` | KV cache precision |
 | `--gpu-memory-utilization <f>` | — | `0.90` | `0.10..0.98` | Fraction of GPU VRAM used for sizing |
-| `--ram-budget-mb <n>` | — | `0` | `0` or `>= TP world` (MiB) | Host RAM offload budget (Inkling-2-Mini / Qwen4 only) |
-| `--spill-dir <dir>` | — | `null` | directory path | Parent directory for private KV/MoE disk spill (requires `--ram-budget-mb > 0`; Inkling-2-Mini / Qwen4 only) |
+| `--ram-budget-mb <n>` | — | `0` | `0` or `>= TP world` (MiB) | Host RAM offload budget (Inkling-2-Mini / Qwen4 only; required `> 0` for KV disk spill) |
+| `--spill-dir <dir>` | — | `null` | directory path | Parent directory for private disk spill (Inkling-2-Mini / Qwen4 only; KV spill requires `--ram-budget-mb > 0`, auto MoE offload may still spill experts at `0`) |
 | `-h`, `--help` | — | — | flag | Print command usage and exit |
 
 ### `hix2 pack <model-dir> [out.hix2pack]`
 
-Repacks a safetensors directory into a `.hix2pack` archive (defaults to `<model-dir>/model.hix2pack`). Pass `--prune-safetensors` to delete verified top-level `*.safetensors` files.
+Repacks a safetensors directory into a `.hix2pack` archive (defaults to `<model-dir>/model.hix2pack`). Pass `--prune-safetensors` to delete top-level `*.safetensors` after `.hix2pack` header check (keep backups until payload integrity is independently verified).
 
 ---
 
@@ -188,7 +191,7 @@ flowchart LR
 ```
 
 - **Images:** Supports baseline 8-bit JPEG (hardware-decoded via VCN 3.0/4.0 when `/dev/dri/renderD*` is available under `--backend kfd`, with host fallback), 8-bit PNG (alpha composited over an 8x8 checkerboard), uncompressed 24/32-bit BMP, and binary PPM (`P6`).
-- **Video (`POST /v1/chat/completions`):** Supports MJPEG data URIs (`data:video/x-motion-jpeg`, `data:video/mjpeg`), `frames` arrays of image data URIs, and MP4/MOV (`data:video/mp4`, `data:video/quicktime`, `data:video/x-m4v` with MJPEG or H.264 video plus AAC audio on LFM3-Omni).
+- **Video (`POST /v1/chat/completions`):** Supports MJPEG data URIs (`data:video/x-motion-jpeg`, `data:video/mjpeg`), `frames` arrays of image data URIs, and MP4/MOV (`data:video/mp4`, `data:video/quicktime`, `data:video/x-m4v` on LFM3-Omni with MJPEG or progressive H.264 video—interlaced H.264 is rejected with HTTP `422`—plus AAC-LC audio; HE-AAC decodes the AAC-LC core only).
 - **Audio (`POST /v1/chat/completions` on LFM3-Omni):** Supports WAV input (`input_audio`, `audio_url`, resampled to 16 kHz mono) and spoken 24 kHz mono WAV output via `modalities` (`["text", "audio"]` or `["audio"]`).
 
 ### HTTP Limits and Error Codes
@@ -214,8 +217,8 @@ flowchart LR
 ## 6. Diagnostics (`test` and `bench`)
 
 Run diagnostic or benchmark suites via `hix2 test <suite...> [options]` or `hix2 bench <suite...> [options]`.
-`test` accepts all `serve` options plus `--iters <n>` (default `200`), `--prefill-len <n>` (default `16384`), `--prefill-chunk <32..2048>`, `--ref <path>`, `--golden-dir <dir>`, `--vision-golden-dir <dir>`, `--video-golden-dir <dir>`, `--audio-golden-dir <dir>`, and `--speech-golden-dir <dir>`.
-`bench` accepts the model and hardware options (`--model`, `--revision`, `--cache-dir`, `--hf-token`, `--offline`, `--tokenizer`, `--gpus`, `--arch`, `--backend`, `--cpu-isa`, `--cpu-threads`, `--hsaco-dir`), plus `--iters <n>`, `--prefill-len <n>`, and `--profile` (`bench lfm3` only).
+`test` accepts all `serve` options plus `--iters <n>` (default `200`), `--prefill-len <n>` (default `16384`), `--prefill-chunk <32..2048>`, `--ref <path>`, `--golden-dir <dir>`, `--vision-golden-dir <dir>`, `--video-golden-dir <dir>`, `--audio-golden-dir <dir>`, and `--speech-golden-dir <dir>`. Run `test loader` and `test vektor1` separately (combining them exits after `loader`).
+`bench` accepts the model and hardware options (`--model`, `--revision`, `--cache-dir`, `--hf-token`, `--offline`, `--tokenizer`, `--gpus`, `--arch`, `--backend`, `--cpu-isa`, `--cpu-threads`, `--hsaco-dir`), plus `--iters <n>`, `--prefill-len <n>`, and `--profile` for `bench lfm3` (`attn`, `decode-l3`, `sched`, and `16k1k` run fixed workloads).
 
 | Subcommand / Suite | Scope | Key Companion Options |
 |---|---|---|
@@ -229,9 +232,9 @@ Run diagnostic or benchmark suites via `hix2 test <suite...> [options]` or `hix2
 | `test p2p`, `tp` | Multi-GPU peer-to-peer all-reduce and TP parity | `--gpus <id,id,...>` (required), `--model` |
 | `test ebpf` | eBPF watchdog ELF, `MEMLOCK`, and compaction sysctl checks | `--gpus` |
 | `test qwen4`, `qwen4-e2e`, `qwen4-vision`, `qwen4-megakernel`, `qwen4-tp`, `real-qwen4` | Qwen4 kernel, E2E, vision (`--model <local-hf-dir>`), megakernel, TP (`--gpus <id,id,...>`), and real-weight suites | `--gpus`, `--model`, `--golden-dir`, `--max-seq-len`, `--kv-cache` |
-| `test lfm3` | LFM3-Omni kernel ops and optional golden fixture verification | `--gpus`, `--backend`, `--model`, `--*-golden-dir` |
+| `test lfm3` | LFM3-Omni kernel ops and golden fixture verification (golden checks require both `--model` and a golden dir; omitted if `--model` is unset) | `--gpus`, `--backend`, `--model`, `--*-golden-dir` |
 | `test vektor1` | Vektor-1 CPU SIMD self-tests and decode microbenchmark (no GPU required) | `--cpu-isa`, `--cpu-threads` |
-| `bench attn`, `decode-l3`, `sched`, `16k1k` | Attention, shared-prefix decode, scheduler, and 16K/1K throughput benchmarks | `--gpus`, `--iters`, `--prefill-len` |
+| `bench attn`, `decode-l3`, `sched`, `16k1k` | Fixed-workload attention, shared-prefix decode, scheduler, and 16K/1K throughput benchmarks | `--gpus` |
 | `bench lfm3` | LFM3 prefill/decode latency and per-op breakdown benchmark | `--model`, `--prefill-len`, `--iters`, `--profile`, `--backend`, `--gpus` |
 
 ---
