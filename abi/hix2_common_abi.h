@@ -140,6 +140,7 @@ struct Hix2SoftcapArgmaxFinalArgs {
     uint64_t part_val_va;
     uint64_t part_idx_va;
     uint64_t out_tok_va;
+    uint64_t out_val_va;
     uint32_t num_parts;
     uint32_t pad;
 };

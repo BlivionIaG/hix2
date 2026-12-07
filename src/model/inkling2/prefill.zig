@@ -93,6 +93,8 @@ pub const Phase3Kernels = struct {
     sconv_residual_f32: ?hal.KernelDesc = null,
     sconv_state_commit_f32: ?hal.KernelDesc = null,
     softcap_argmax_val: ?hal.KernelDesc = null,
+    softcap_argmax_part: ?hal.KernelDesc = null,
+    softcap_argmax_final: ?hal.KernelDesc = null,
     moe_group: ?hal.KernelDesc = null,
     moe_fwht_scale: ?hal.KernelDesc = null,
     hi2_moe: ?hal.KernelDesc = null,
@@ -158,6 +160,8 @@ pub fn loadPhase3KernelsForDev(
         .sconv_residual_f32 = try device.getKernel(pglue_mod, "hix2_sconv_residual_f32_prefill"),
         .sconv_state_commit_f32 = try device.getKernel(pglue_mod, "hix2_sconv_state_commit_f32"),
         .softcap_argmax_val = try device.getKernel(common_mod, "hix2_softcap_argmax_val_f32"),
+        .softcap_argmax_part = try device.getKernel(common_mod, "hix2_softcap_argmax_part_f32"),
+        .softcap_argmax_final = try device.getKernel(common_mod, "hix2_softcap_argmax_final_f32"),
         .moe_group = try device.getKernel(bdec_mod, "hix2_batched_moe_group"),
         .moe_fwht_scale = try device.getKernel(bdec_mod, "hix2_batched_moe_fwht_scale"),
         .hi2_moe = try device.getKernel(bdec_mod, "hix2_batched_hi2_moe"),
@@ -211,6 +215,8 @@ pub const PrefillWorkspace = struct {
     out_tok_s: ArenaMod.VramSlice,
     argmax_val_s: ArenaMod.VramSlice,
     argmax_idx_s: ArenaMod.VramSlice,
+    argmax_part_val_s: ArenaMod.VramSlice,
+    argmax_part_idx_s: ArenaMod.VramSlice,
     verify_out_toks_s: ArenaMod.VramSlice,
     verify_logits_s: ArenaMod.VramSlice,
     verify_taps_s: ArenaMod.VramSlice,
@@ -259,6 +265,7 @@ pub const PrefillWorkspace = struct {
             pairs * max_rot_cols * @sizeOf(u16) +
             8 * v_size * @sizeOf(f32) +
             8 * (@sizeOf(f32) + @sizeOf(u32)) +
+            8 * 64 * (@sizeOf(f32) + @sizeOf(u32)) +
             8 * NUM_TAPS * H * @sizeOf(u16) +
             32 * 1024 * 1024;
         var arena = try ArenaMod.VramArena.init(device, m.dev_idx, exact_bytes, kind);
@@ -328,6 +335,8 @@ pub const PrefillWorkspace = struct {
             .out_tok_s = try arena.alloc(@sizeOf(u32), 64),
             .argmax_val_s = try arena.alloc(8 * @sizeOf(f32), 64),
             .argmax_idx_s = try arena.alloc(8 * @sizeOf(u32), 64),
+            .argmax_part_val_s = try arena.alloc(8 * 64 * @sizeOf(f32), 64),
+            .argmax_part_idx_s = try arena.alloc(8 * 64 * @sizeOf(u32), 64),
             .verify_out_toks_s = try arena.alloc(8 * @sizeOf(u32), 64),
             .verify_logits_s = try arena.alloc(8 * v_size * @sizeOf(f32), 64),
             .verify_taps_s = try arena.alloc(8 * NUM_TAPS * H * @sizeOf(u16), 64),
@@ -880,11 +889,10 @@ fn submitVisitPreD1(
     try submitDenseGemm(m.device, q, k, cur_m_u32, q_ch, &o_seg, false);
 }
 
-fn submitVisitD2ToE(
+fn submitVisitD2ToRouter(
     m: *decode.MegaModel,
     ws: *PrefillWorkspace,
     q: hal.QueueHandle,
-    sig: *hal.Signal,
     k: Phase3Kernels,
     seq_idx: usize,
     v: usize,
@@ -923,7 +931,75 @@ fn submitVisitD2ToE(
     try m.device.submitKernelEx(q, k.sconv_state_commit_f16, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scom), null, q_pipe);
 
     if (lay.is_boundary != 0) lst.n_blocks += 1;
-    try submitVisitD3ToMoE(m, ws, q, sig, k, v, cur_m, lst.n_blocks);
+    try submitVisitD3AndRouter(m, ws, q, k, v, cur_m, lst.n_blocks);
+}
+
+fn submitVisitLookaheadRouterPrefill(
+    m: *decode.MegaModel,
+    ws: *const PrefillWorkspace,
+    q: hal.QueueHandle,
+    k: Phase3Kernels,
+    v: usize,
+    row_offset: usize,
+) !void {
+    const H = cfg.hidden_size;
+    const top_k = cfg.num_experts_per_tok;
+    const next_lay = &m.layer_descs[PagerMod.VISIT_TABLE[v + 1].layer_idx];
+    const pred_rtr = abi.Hix2RouterPrefillArgs{
+        .x_va = ws.ln2_s.va + @as(u64, row_offset) * H * @sizeOf(u16),
+        .w_router_va = next_lay.w_router_va,
+        .bias_va = next_lay.router_bias_va,
+        .out_ids_va = ws.pred_rids_s.va,
+        .out_weights_va = ws.pred_rwts_s.va,
+        .m_tokens = 1,
+        .hidden_size = H,
+        .num_experts = cfg.n_routed_experts,
+        .top_k = top_k,
+        .route_scale = cfg.route_scale,
+        .pad = 0,
+    };
+    try m.device.submitKernelEx(q, k.moe_router_topk8_prefill, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&pred_rtr), null, q_par);
+}
+
+fn submitPrefillMoeWeightedSum(
+    m: *const decode.MegaModel,
+    ws: *const PrefillWorkspace,
+    q: hal.QueueHandle,
+    k: Phase3Kernels,
+    m_tokens: usize,
+) !void {
+    const H = cfg.hidden_size;
+    const top_k = cfg.num_experts_per_tok;
+    const m_u32: u32 = @intCast(m_tokens);
+    const h_grid: u32 = (H + 255) / 256;
+    const m32_grid: u32 = (m_u32 + 31) / 32;
+    const mws_k = k.moe_weighted_sum_f32 orelse return error.KernelNotLoaded;
+    const mw = MoeWeightedSumF32Args{
+        .expert_outs_va = ws.expert_outs_s.va,
+        .router_wts_va = ws.router_wts_s.va,
+        .out_f32_va = ws.post_attn_s.va,
+        .m_tokens = m_u32,
+        .hidden_size = H,
+        .top_k = top_k,
+        .pad = 0,
+    };
+    try m.device.submitKernelEx(q, mws_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mw), null, q_pipe);
+}
+
+fn submitVisitD2ToE(
+    m: *decode.MegaModel,
+    ws: *PrefillWorkspace,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: Phase3Kernels,
+    seq_idx: usize,
+    v: usize,
+    pos_u32: u32,
+    cur_m: usize,
+    lst: *PrefillLoopState,
+) !void {
+    try submitVisitD2ToRouter(m, ws, q, k, seq_idx, v, pos_u32, cur_m, lst);
+    try submitVisitMoEA8Prefill(m, ws, q, sig, k, v, 0, cur_m);
 }
 
 fn submitVisitD3AndRouter(
@@ -1384,6 +1460,66 @@ fn submitSampleOrArgmax(
     }
 }
 
+pub fn submitTwoStageArgmax(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    part_k: hal.KernelDesc,
+    final_k: hal.KernelDesc,
+    logits_base_va: u64,
+    logits_stride_elems: u64,
+    part_val_va: u64,
+    part_idx_va: u64,
+    out_tok_base_va: u64,
+    out_val_base_va: u64,
+    vocab_size: u32,
+    n_rows: usize,
+    softcap: f32,
+    end_sig: ?*hal.Signal,
+    opts1: hal.DispatchOpts,
+) !void {
+    const n_parts: u32 = @min(@as(u32, 64), (vocab_size + 1023) / 1024);
+    for (0..n_rows) |ti| {
+        const p_args = abi.Hix2SoftcapArgmaxPartArgs{
+            .logits_va = logits_base_va + @as(u64, ti) * logits_stride_elems * 4,
+            .part_val_va = part_val_va + @as(u64, ti) * 64 * 4,
+            .part_idx_va = part_idx_va + @as(u64, ti) * 64 * 4,
+            .vocab_size = vocab_size,
+            .softcap = softcap,
+        };
+        try device.submitKernelEx(
+            q,
+            part_k,
+            .{ n_parts, 1, 1 },
+            .{ 256, 1, 1 },
+            0,
+            std.mem.asBytes(&p_args),
+            null,
+            if (ti == 0) .{ .barrier = opts1.barrier, .flush_doorbell = false } else .{ .barrier = false, .flush_doorbell = false },
+        );
+    }
+    for (0..n_rows) |ti| {
+        const f_args = abi.Hix2SoftcapArgmaxFinalArgs{
+            .part_val_va = part_val_va + @as(u64, ti) * 64 * 4,
+            .part_idx_va = part_idx_va + @as(u64, ti) * 64 * 4,
+            .out_tok_va = out_tok_base_va + @as(u64, ti) * 4,
+            .out_val_va = if (out_val_base_va != 0) out_val_base_va + @as(u64, ti) * 4 else 0,
+            .num_parts = n_parts,
+            .pad = 0,
+        };
+        const is_last = (ti + 1 == n_rows);
+        try device.submitKernelEx(
+            q,
+            final_k,
+            .{ 1, 1, 1 },
+            .{ 256, 1, 1 },
+            0,
+            std.mem.asBytes(&f_args),
+            if (is_last) end_sig else null,
+            .{ .barrier = (ti == 0), .flush_doorbell = is_last and opts1.flush_doorbell },
+        );
+    }
+}
+
 fn submitFinalAttnResAndNorm(
     m: *const decode.MegaModel,
     ws: *const PrefillWorkspace,
@@ -1538,22 +1674,79 @@ fn runPrefillChunkMulti(
         }
 
         if (use_f32_sconv) {
-            for (0..w) |r| {
-                const m = models[r];
-                const ws = workspaces[r];
-                const k = kernels[r];
-                try submitVisitD2ToE(m, ws, queues[r], &sigs[r], k, seq_idx, v, pos_u32, cur_m, &lst[r]);
-                const mws_k = k.moe_weighted_sum_f32 orelse return error.KernelNotLoaded;
-                const mw = MoeWeightedSumF32Args{
-                    .expert_outs_va = ws.expert_outs_s.va,
-                    .router_wts_va = ws.router_wts_s.va,
-                    .out_f32_va = ws.post_attn_s.va,
-                    .m_tokens = cur_m_u32,
-                    .hidden_size = H,
-                    .top_k = top_k,
-                    .pad = 0,
-                };
-                try m.device.submitKernelEx(queues[r], mws_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mw), null, q_pipe);
+            if (w > 1 and models[0].expert_pager != null) {
+                const tk_usize: usize = @intCast(top_k);
+                const do_lookahead = models[0].moe_lookahead and cur_m == 1 and (v + 1) < PagerMod.NUM_VISITS and
+                    PagerMod.VISIT_TABLE[v + 1].layer_idx != ve.layer_idx;
+                for (0..w) |r| {
+                    try submitVisitD2ToRouter(models[r], workspaces[r], queues[r], kernels[r], seq_idx, v, pos_u32, cur_m, &lst[r]);
+                    if (do_lookahead) {
+                        try submitVisitLookaheadRouterPrefill(models[r], workspaces[r], queues[r], kernels[r], v, 0);
+                    }
+                    try models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]);
+                }
+                for (0..w) |r| {
+                    try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
+                }
+
+                const rids_host = try readRouterIdsHost(models[0], workspaces[0], 0, cur_m);
+                if (do_lookahead) {
+                    try models[0].device.copyD2H(std.mem.sliceAsBytes(models[0].host_pred_rids[0..tk_usize]), workspaces[0].arena.buf, workspaces[0].pred_rids_s.offset);
+                }
+                const emod = models[0].layer_descs[ve.layer_idx].expert_mod;
+                const cap_slots = models[0].expert_pager.?.layerVramSlots(ve.layer_idx);
+                const uniq_n = decode.dedupU32ModInto(rids_host, emod, models[0].host_uniq_eids);
+                if (uniq_n <= cap_slots) {
+                    var pred_uniq_n: usize = 0;
+                    var next_lay_idx: usize = 0;
+                    if (do_lookahead) {
+                        next_lay_idx = PagerMod.VISIT_TABLE[v + 1].layer_idx;
+                        const pred_emod = models[0].layer_descs[next_lay_idx].expert_mod;
+                        pred_uniq_n = decode.dedupU32ModInto(models[0].host_pred_rids[0..tk_usize], pred_emod, models[0].host_pred_uniq);
+                    }
+                    for (0..w) |r| {
+                        try models[r].expert_pager.?.prepareLayerExperts(ve.layer_idx, models[0].host_uniq_eids[0..uniq_n], queues[r]);
+                        if (do_lookahead) {
+                            models[r].expert_pager.?.prefetchLayerExperts(next_lay_idx, models[0].host_pred_uniq[0..pred_uniq_n]) catch {};
+                        }
+                        try submitVisitMoEA8PrefillCore(models[r], workspaces[r], queues[r], kernels[r], v, 0, cur_m, q_pipe);
+                        try submitPrefillMoeWeightedSum(models[r], workspaces[r], queues[r], kernels[r], cur_m);
+                    }
+                } else {
+                    var sub_start: usize = 0;
+                    while (sub_start < cur_m) {
+                        if (sub_start > 0) {
+                            for (0..w) |r| try models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]);
+                            for (0..w) |r| try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
+                        }
+                        var sub_end: usize = sub_start + 1;
+                        var sub_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. sub_end * tk_usize], emod, models[0].host_uniq_eids);
+                        if (sub_uniq_n > cap_slots) return error.TooManyActiveExperts;
+                        while (sub_end < cur_m) {
+                            const next_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. (sub_end + 1) * tk_usize], emod, models[0].host_uniq_eids);
+                            if (next_uniq_n > cap_slots) break;
+                            sub_uniq_n = next_uniq_n;
+                            sub_end += 1;
+                        }
+                        sub_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. sub_end * tk_usize], emod, models[0].host_uniq_eids);
+                        for (0..w) |r| {
+                            try models[r].expert_pager.?.prepareLayerExperts(ve.layer_idx, models[0].host_uniq_eids[0..sub_uniq_n], queues[r]);
+                            try submitVisitMoEA8PrefillCore(models[r], workspaces[r], queues[r], kernels[r], v, sub_start, sub_end - sub_start, q_pipe);
+                        }
+                        sub_start = sub_end;
+                    }
+                    for (0..w) |r| {
+                        try submitPrefillMoeWeightedSum(models[r], workspaces[r], queues[r], kernels[r], cur_m);
+                    }
+                }
+            } else {
+                for (0..w) |r| {
+                    const m = models[r];
+                    const ws = workspaces[r];
+                    const k = kernels[r];
+                    try submitVisitD2ToE(m, ws, queues[r], &sigs[r], k, seq_idx, v, pos_u32, cur_m, &lst[r]);
+                    try submitPrefillMoeWeightedSum(m, ws, queues[r], k, cur_m);
+                }
             }
             if (w > 1) {
                 try tp_group.?.allReduceF32Async(post_attn_vas[0..w], post_attn_vas[0..w], cur_m * H, queues[0..w]);
@@ -1641,29 +1834,67 @@ fn runPrefillChunkMulti(
             try submitDenseGemm(m.device, queues[r], k, cur_m_u32, H, &lm_seg, true);
 
             if (tp_group != null) {
-                const sav_k = k.softcap_argmax_val orelse return error.KernelNotLoaded;
-                for (0..cur_m) |ti| {
-                    const sav = SoftcapArgmaxValArgs{
-                        .logits_va = ws.verify_logits_s.va + @as(u64, ti) * v_loc * @sizeOf(f32),
-                        .out_val_va = ws.argmax_val_s.va + @as(u64, ti) * @sizeOf(f32),
-                        .out_idx_va = (if (w == 1) ws.verify_out_toks_s.va else ws.argmax_idx_s.va) + @as(u64, ti) * @sizeOf(u32),
-                        .vocab_size = v_loc,
-                        .softcap = SOFTCAP,
-                    };
-                    try m.device.submitKernelEx(
+                if (v_loc >= 4096 and k.softcap_argmax_part != null and k.softcap_argmax_final != null) {
+                    try submitTwoStageArgmax(
+                        m.device,
                         queues[r],
-                        sav_k,
-                        .{ 1, 1, 1 },
-                        .{ 256, 1, 1 },
-                        0,
-                        std.mem.asBytes(&sav),
-                        if (w == 1 and cur_m == 1) &sigs[r] else null,
-                        .{ .barrier = (ti == 0), .flush_doorbell = (w == 1 and cur_m == 1) or (w > 1 and ti + 1 == cur_m) },
+                        k.softcap_argmax_part.?,
+                        k.softcap_argmax_final.?,
+                        ws.verify_logits_s.va,
+                        v_loc,
+                        ws.argmax_part_val_s.va,
+                        ws.argmax_part_idx_s.va,
+                        if (w == 1) ws.verify_out_toks_s.va else ws.argmax_idx_s.va,
+                        ws.argmax_val_s.va,
+                        v_loc,
+                        cur_m,
+                        SOFTCAP,
+                        if (w == 1) &sigs[r] else null,
+                        .{ .barrier = true, .flush_doorbell = true },
                     );
+                } else {
+                    const sav_k = k.softcap_argmax_val orelse return error.KernelNotLoaded;
+                    for (0..cur_m) |ti| {
+                        const sav = SoftcapArgmaxValArgs{
+                            .logits_va = ws.verify_logits_s.va + @as(u64, ti) * v_loc * @sizeOf(f32),
+                            .out_val_va = ws.argmax_val_s.va + @as(u64, ti) * @sizeOf(f32),
+                            .out_idx_va = (if (w == 1) ws.verify_out_toks_s.va else ws.argmax_idx_s.va) + @as(u64, ti) * @sizeOf(u32),
+                            .vocab_size = v_loc,
+                            .softcap = SOFTCAP,
+                        };
+                        try m.device.submitKernelEx(
+                            queues[r],
+                            sav_k,
+                            .{ 1, 1, 1 },
+                            .{ 256, 1, 1 },
+                            0,
+                            std.mem.asBytes(&sav),
+                            if (w == 1 and cur_m == 1) &sigs[r] else null,
+                            .{ .barrier = (ti == 0), .flush_doorbell = (w == 1 and cur_m == 1) or (w > 1 and ti + 1 == cur_m) },
+                        );
+                    }
+                    if (w == 1 and cur_m > 1) {
+                        try m.device.submitBarrier(queues[r], &.{}, &sigs[r]);
+                    }
                 }
-                if (w == 1 and cur_m > 1) {
-                    try m.device.submitBarrier(queues[r], &.{}, &sigs[r]);
-                }
+            } else if (sampling.temperature <= 0.0 and v_loc >= 4096 and k.softcap_argmax_part != null and k.softcap_argmax_final != null) {
+                try submitTwoStageArgmax(
+                    m.device,
+                    queues[0],
+                    k.softcap_argmax_part.?,
+                    k.softcap_argmax_final.?,
+                    ws.verify_logits_s.va,
+                    v_loc,
+                    ws.argmax_part_val_s.va,
+                    ws.argmax_part_idx_s.va,
+                    ws.verify_out_toks_s.va,
+                    0,
+                    v_loc,
+                    cur_m,
+                    SOFTCAP,
+                    &sigs[0],
+                    .{ .barrier = true, .flush_doorbell = true },
+                );
             } else {
                 for (0..cur_m) |ti| {
                     const l_va = ws.verify_logits_s.va + @as(u64, ti) * v_loc * @sizeOf(f32);
@@ -1703,15 +1934,53 @@ fn runPrefillChunkMulti(
             try m.device.submitKernelEx(queues[r], k.dense_gemv, .{ (v_loc + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&lm), null, q_pipe);
 
             if (tp_group != null) {
-                const sav_k = k.softcap_argmax_val orelse return error.KernelNotLoaded;
-                const sav = SoftcapArgmaxValArgs{
-                    .logits_va = m.out_logits_slice.va,
-                    .out_val_va = ws.argmax_val_s.va,
-                    .out_idx_va = if (w == 1) ws.out_tok_s.va else ws.argmax_idx_s.va,
-                    .vocab_size = v_loc,
-                    .softcap = SOFTCAP,
-                };
-                try m.device.submitKernelEx(queues[r], sav_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sav), if (w == 1) &sigs[r] else null, q_sync);
+                if (v_loc >= 4096 and k.softcap_argmax_part != null and k.softcap_argmax_final != null) {
+                    try submitTwoStageArgmax(
+                        m.device,
+                        queues[r],
+                        k.softcap_argmax_part.?,
+                        k.softcap_argmax_final.?,
+                        m.out_logits_slice.va,
+                        v_loc,
+                        ws.argmax_part_val_s.va,
+                        ws.argmax_part_idx_s.va,
+                        if (w == 1) ws.out_tok_s.va else ws.argmax_idx_s.va,
+                        ws.argmax_val_s.va,
+                        v_loc,
+                        1,
+                        SOFTCAP,
+                        if (w == 1) &sigs[r] else null,
+                        q_sync,
+                    );
+                } else {
+                    const sav_k = k.softcap_argmax_val orelse return error.KernelNotLoaded;
+                    const sav = SoftcapArgmaxValArgs{
+                        .logits_va = m.out_logits_slice.va,
+                        .out_val_va = ws.argmax_val_s.va,
+                        .out_idx_va = if (w == 1) ws.out_tok_s.va else ws.argmax_idx_s.va,
+                        .vocab_size = v_loc,
+                        .softcap = SOFTCAP,
+                    };
+                    try m.device.submitKernelEx(queues[r], sav_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sav), if (w == 1) &sigs[r] else null, q_sync);
+                }
+            } else if (sampling.temperature <= 0.0 and v_loc >= 4096 and k.softcap_argmax_part != null and k.softcap_argmax_final != null) {
+                try submitTwoStageArgmax(
+                    m.device,
+                    queues[0],
+                    k.softcap_argmax_part.?,
+                    k.softcap_argmax_final.?,
+                    m.out_logits_slice.va,
+                    v_loc,
+                    ws.argmax_part_val_s.va,
+                    ws.argmax_part_idx_s.va,
+                    ws.out_tok_s.va,
+                    0,
+                    v_loc,
+                    1,
+                    SOFTCAP,
+                    &sigs[0],
+                    q_sync,
+                );
             } else {
                 try submitSampleOrArgmax(m.device, queues[0], k, m.out_logits_slice.va, ws.out_tok_s.va, v_loc, sampling, sample_step, &sigs[0], q_sync);
             }
@@ -2638,6 +2907,8 @@ pub const RaggedDecodeScratch = struct {
     logits_off: usize,
     argmax_val_va: u64,
     argmax_idx_va: u64,
+    argmax_part_val_va: u64,
+    argmax_part_idx_va: u64,
     out_tok_va: u64,
     out_tok_off: usize,
 };
@@ -2808,7 +3079,6 @@ pub fn runRaggedStep48VisitTp(
     const lm_m_u32: u32 = @intCast(lm_m);
     const h_grid: u32 = (H + 255) / 256;
     const p32_grid: u32 = (P_u32 + 31) / 32;
-    const m32_grid: u32 = (M_u32 + 31) / 32;
 
     var o_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var post_attn_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -3121,7 +3391,6 @@ pub fn runRaggedStep48VisitTp(
             const ws = workspaces[r];
             const rs = scratches[r];
             const k = kernels[r];
-            const rk = r_kernels[r];
             const lay = &m.layer_descs[ve.layer_idx];
             const pvis = adjustedVisitDesc(m, v, pref_seq_idx, kv_ch);
             const bs_stride: u32 = @intCast(ws.max_chunk * H);
@@ -3143,7 +3412,7 @@ pub fn runRaggedStep48VisitTp(
                 .block_stride_elems = bs_stride,
                 .pad = 0,
             };
-            try m.device.submitKernelEx(queues[r], rk.sconv_res, .{ h_grid, D_u32, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dscr), null, q_pipe);
+            try m.device.submitKernelEx(queues[r], r_kernels[r].sconv_res, .{ h_grid, D_u32, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dscr), null, q_pipe);
 
             // Stage D2b: Prefill post_attn SConv + state commit [D..D+P)
             const pscr = abi.Hix2PrefillSconvResArgs{
@@ -3175,81 +3444,84 @@ pub fn runRaggedStep48VisitTp(
             // Shared Stage D3 + D4 across all D + P tokens; Stage E splits decode [0..D) on exact HI2 MoE
             // and prefill [D..D+P) on high-throughput A8 MoE before fused weighted sum + TP reduction.
             try submitVisitD3AndRouter(m, ws, queues[r], k, v, M_tot, lst[r].n_blocks);
-
-            const emod = lay.expert_mod;
-            if (m.expert_pager) |*ep| {
-                const tk_usize: usize = @intCast(top_k);
+            if (models[0].expert_pager != null) {
                 try m.device.submitBarrier(queues[r], &.{}, &sigs[r]);
-                try m.device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
-                const rids_host = try readRouterIdsHost(m, ws, 0, M_tot);
-                const cap_slots = ep.layerVramSlots(ve.layer_idx);
-                const uniq_all = decode.dedupU32ModInto(rids_host, emod, m.host_uniq_eids);
-                if (uniq_all <= cap_slots) {
-                    try ep.prepareLayerExperts(ve.layer_idx, m.host_uniq_eids[0..uniq_all], queues[r]);
-                    try submitRaggedDecodeMoeBody(m, ws, rs, queues[r], rk, lay, 0, D_len, q_pipe);
-                    try submitVisitMoEA8PrefillCore(m, ws, queues[r], k, v, D_len, P_len, q_par);
-                } else {
-                    var sub_start: usize = 0;
-                    while (sub_start < D_len) {
-                        if (sub_start > 0) {
-                            try m.device.submitBarrier(queues[r], &.{}, &sigs[r]);
-                            try m.device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
-                        }
-                        var sub_end: usize = sub_start + 1;
-                        var sub_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. sub_end * tk_usize], emod, m.host_uniq_eids);
-                        if (sub_uniq_n > cap_slots) return error.TooManyActiveExperts;
-                        while (sub_end < D_len) {
-                            const next_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. (sub_end + 1) * tk_usize], emod, m.host_uniq_eids);
-                            if (next_uniq_n > cap_slots) break;
-                            sub_uniq_n = next_uniq_n;
-                            sub_end += 1;
-                        }
-                        sub_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. sub_end * tk_usize], emod, m.host_uniq_eids);
-                        try ep.prepareLayerExperts(ve.layer_idx, m.host_uniq_eids[0..sub_uniq_n], queues[r]);
-                        try submitRaggedDecodeMoeBody(m, ws, rs, queues[r], rk, lay, sub_start, sub_end - sub_start, q_pipe);
-                        sub_start = sub_end;
-                    }
-                    try m.device.submitBarrier(queues[r], &.{}, &sigs[r]);
-                    try m.device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
+            } else {
+                try submitRaggedDecodeMoeBody(m, ws, rs, queues[r], r_kernels[r], lay, 0, D_len, q_pipe);
+                try submitVisitMoEA8PrefillCore(m, ws, queues[r], k, v, D_len, P_len, q_par);
+                try submitPrefillMoeWeightedSum(m, ws, queues[r], k, M_tot);
+            }
+        }
 
-                    var p_sub_start: usize = 0;
-                    while (p_sub_start < P_len) {
-                        if (p_sub_start > 0) {
-                            try m.device.submitBarrier(queues[r], &.{}, &sigs[r]);
-                            try m.device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
-                        }
-                        var p_sub_end: usize = p_sub_start + 1;
-                        const p_base = D_len;
-                        var sub_uniq_n = decode.dedupU32ModInto(rids_host[(p_base + p_sub_start) * tk_usize .. (p_base + p_sub_end) * tk_usize], emod, m.host_uniq_eids);
-                        if (sub_uniq_n > cap_slots) return error.TooManyActiveExperts;
-                        while (p_sub_end < P_len) {
-                            const next_uniq_n = decode.dedupU32ModInto(rids_host[(p_base + p_sub_start) * tk_usize .. (p_base + p_sub_end + 1) * tk_usize], emod, m.host_uniq_eids);
-                            if (next_uniq_n > cap_slots) break;
-                            sub_uniq_n = next_uniq_n;
-                            p_sub_end += 1;
-                        }
-                        sub_uniq_n = decode.dedupU32ModInto(rids_host[(p_base + p_sub_start) * tk_usize .. (p_base + p_sub_end) * tk_usize], emod, m.host_uniq_eids);
-                        try ep.prepareLayerExperts(ve.layer_idx, m.host_uniq_eids[0..sub_uniq_n], queues[r]);
-                        try submitVisitMoEA8PrefillCore(m, ws, queues[r], k, v, D_len + p_sub_start, p_sub_end - p_sub_start, q_pipe);
-                        p_sub_start = p_sub_end;
-                    }
+        if (models[0].expert_pager != null) {
+            const tk_usize: usize = @intCast(top_k);
+            for (0..w) |r| {
+                try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
+            }
+            const rids_host = try readRouterIdsHost(models[0], workspaces[0], 0, M_tot);
+            const emod = models[0].layer_descs[ve.layer_idx].expert_mod;
+            const cap_slots = models[0].expert_pager.?.layerVramSlots(ve.layer_idx);
+            const uniq_all = decode.dedupU32ModInto(rids_host, emod, models[0].host_uniq_eids);
+            if (uniq_all <= cap_slots) {
+                for (0..w) |r| {
+                    try models[r].expert_pager.?.prepareLayerExperts(ve.layer_idx, models[0].host_uniq_eids[0..uniq_all], queues[r]);
+                    try submitRaggedDecodeMoeBody(models[r], workspaces[r], scratches[r], queues[r], r_kernels[r], &models[r].layer_descs[ve.layer_idx], 0, D_len, q_pipe);
+                    try submitVisitMoEA8PrefillCore(models[r], workspaces[r], queues[r], kernels[r], v, D_len, P_len, q_par);
+                    try submitPrefillMoeWeightedSum(models[r], workspaces[r], queues[r], kernels[r], M_tot);
                 }
             } else {
-                try submitRaggedDecodeMoeBody(m, ws, rs, queues[r], rk, lay, 0, D_len, q_pipe);
-                try submitVisitMoEA8PrefillCore(m, ws, queues[r], k, v, D_len, P_len, q_par);
-            }
+                var sub_start: usize = 0;
+                while (sub_start < D_len) {
+                    if (sub_start > 0) {
+                        for (0..w) |r| try models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]);
+                        for (0..w) |r| try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
+                    }
+                    var sub_end: usize = sub_start + 1;
+                    var sub_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. sub_end * tk_usize], emod, models[0].host_uniq_eids);
+                    if (sub_uniq_n > cap_slots) return error.TooManyActiveExperts;
+                    while (sub_end < D_len) {
+                        const next_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. (sub_end + 1) * tk_usize], emod, models[0].host_uniq_eids);
+                        if (next_uniq_n > cap_slots) break;
+                        sub_uniq_n = next_uniq_n;
+                        sub_end += 1;
+                    }
+                    sub_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. sub_end * tk_usize], emod, models[0].host_uniq_eids);
+                    for (0..w) |r| {
+                        try models[r].expert_pager.?.prepareLayerExperts(ve.layer_idx, models[0].host_uniq_eids[0..sub_uniq_n], queues[r]);
+                        try submitRaggedDecodeMoeBody(models[r], workspaces[r], scratches[r], queues[r], r_kernels[r], &models[r].layer_descs[ve.layer_idx], sub_start, sub_end - sub_start, q_pipe);
+                    }
+                    sub_start = sub_end;
+                }
+                for (0..w) |r| try models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]);
+                for (0..w) |r| try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
 
-            const mws_k = k.moe_weighted_sum_f32 orelse return error.KernelNotLoaded;
-            const mw = MoeWeightedSumF32Args{
-                .expert_outs_va = ws.expert_outs_s.va,
-                .router_wts_va = ws.router_wts_s.va,
-                .out_f32_va = ws.post_attn_s.va,
-                .m_tokens = M_u32,
-                .hidden_size = H,
-                .top_k = top_k,
-                .pad = 0,
-            };
-            try m.device.submitKernelEx(queues[r], mws_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mw), null, q_pipe);
+                var p_sub_start: usize = 0;
+                while (p_sub_start < P_len) {
+                    if (p_sub_start > 0) {
+                        for (0..w) |r| try models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]);
+                        for (0..w) |r| try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
+                    }
+                    var p_sub_end: usize = p_sub_start + 1;
+                    const p_base = D_len;
+                    var sub_uniq_n = decode.dedupU32ModInto(rids_host[(p_base + p_sub_start) * tk_usize .. (p_base + p_sub_end) * tk_usize], emod, models[0].host_uniq_eids);
+                    if (sub_uniq_n > cap_slots) return error.TooManyActiveExperts;
+                    while (p_sub_end < P_len) {
+                        const next_uniq_n = decode.dedupU32ModInto(rids_host[(p_base + p_sub_start) * tk_usize .. (p_base + p_sub_end + 1) * tk_usize], emod, models[0].host_uniq_eids);
+                        if (next_uniq_n > cap_slots) break;
+                        sub_uniq_n = next_uniq_n;
+                        p_sub_end += 1;
+                    }
+                    sub_uniq_n = decode.dedupU32ModInto(rids_host[(p_base + p_sub_start) * tk_usize .. (p_base + p_sub_end) * tk_usize], emod, models[0].host_uniq_eids);
+                    for (0..w) |r| {
+                        try models[r].expert_pager.?.prepareLayerExperts(ve.layer_idx, models[0].host_uniq_eids[0..sub_uniq_n], queues[r]);
+                        try submitVisitMoEA8PrefillCore(models[r], workspaces[r], queues[r], kernels[r], v, D_len + p_sub_start, p_sub_end - p_sub_start, q_pipe);
+                    }
+                    p_sub_start = p_sub_end;
+                }
+                for (0..w) |r| {
+                    try submitPrefillMoeWeightedSum(models[r], workspaces[r], queues[r], kernels[r], M_tot);
+                }
+            }
         }
 
         if (w > 1) {
@@ -3400,14 +3672,17 @@ pub fn runRaggedStep48VisitTp(
         }
 
         if (w == 1) {
+            const use_two_stage = (v_loc >= 4096 and k.softcap_argmax_part != null and k.softcap_argmax_final != null);
+            const n_parts: u32 = if (use_two_stage) @min(@as(u32, 64), (v_loc + 1023) / 1024) else 0;
+            var any_two_stage = false;
             for (0..lm_m) |ti| {
                 const is_pref_last = pref_capture_last and (ti == D_len);
                 const sp = if (is_pref_last) pref_sampling else dec_sampling[ti];
                 const step_idx: u64 = if (is_pref_last) (pref_pos + P_len) else dec_pos[ti];
                 const l_va = rs.logits_va + @as(u64, ti) * v_loc * @sizeOf(f32);
                 const o_va = rs.out_tok_va + @as(u64, ti) * @sizeOf(u32);
-                const end_sig: ?*hal.Signal = if (lm_m == 1) &sigs[0] else null;
-                const s_opts = hal.DispatchOpts{ .barrier = (ti == 0), .flush_doorbell = (lm_m == 1) };
+                const end_sig: ?*hal.Signal = if (lm_m == 1 and (sp.temperature > 0.0 or !use_two_stage)) &sigs[0] else null;
+                const s_opts = hal.DispatchOpts{ .barrier = (ti == 0), .flush_doorbell = (lm_m == 1 and (sp.temperature > 0.0 or !use_two_stage)) };
                 if (sp.temperature > 0.0) {
                     const sm_k = k.sample_logits orelse return error.KernelNotLoaded;
                     const s_args = abi.Hix2SampleLogitsArgs{
@@ -3421,6 +3696,16 @@ pub fn runRaggedStep48VisitTp(
                         .rand_u01 = randU01FromSeed(sp.seed, step_idx),
                     };
                     try m.device.submitKernelEx(queues[0], sm_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&s_args), end_sig, s_opts);
+                } else if (use_two_stage) {
+                    any_two_stage = true;
+                    const p_args = abi.Hix2SoftcapArgmaxPartArgs{
+                        .logits_va = l_va,
+                        .part_val_va = rs.argmax_part_val_va + @as(u64, ti) * 64 * 4,
+                        .part_idx_va = rs.argmax_part_idx_va + @as(u64, ti) * 64 * 4,
+                        .vocab_size = v_loc,
+                        .softcap = SOFTCAP,
+                    };
+                    try m.device.submitKernelEx(queues[0], k.softcap_argmax_part.?, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&p_args), null, s_opts);
                 } else {
                     const sc_args = abi.Hix2SoftcapArgmaxArgs{
                         .logits_va = l_va,
@@ -3431,9 +3716,45 @@ pub fn runRaggedStep48VisitTp(
                     try m.device.submitKernelEx(queues[0], k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), end_sig, s_opts);
                 }
             }
-            if (lm_m > 1) {
+            if (any_two_stage) {
+                var first_s2 = true;
+                for (0..lm_m) |ti| {
+                    const is_pref_last = pref_capture_last and (ti == D_len);
+                    const sp = if (is_pref_last) pref_sampling else dec_sampling[ti];
+                    if (sp.temperature > 0.0) continue;
+                    const f_args = abi.Hix2SoftcapArgmaxFinalArgs{
+                        .part_val_va = rs.argmax_part_val_va + @as(u64, ti) * 64 * 4,
+                        .part_idx_va = rs.argmax_part_idx_va + @as(u64, ti) * 64 * 4,
+                        .out_tok_va = rs.out_tok_va + @as(u64, ti) * @sizeOf(u32),
+                        .out_val_va = 0,
+                        .num_parts = n_parts,
+                        .pad = 0,
+                    };
+                    try m.device.submitKernelEx(queues[0], k.softcap_argmax_final.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_args), null, .{ .barrier = first_s2, .flush_doorbell = false });
+                    first_s2 = false;
+                }
+            }
+            if (lm_m > 1 or any_two_stage) {
                 try m.device.submitBarrier(queues[0], &.{}, &sigs[0]);
             }
+        } else if (v_loc >= 4096 and k.softcap_argmax_part != null and k.softcap_argmax_final != null) {
+            try submitTwoStageArgmax(
+                m.device,
+                queues[r],
+                k.softcap_argmax_part.?,
+                k.softcap_argmax_final.?,
+                rs.logits_va,
+                v_loc,
+                rs.argmax_part_val_va,
+                rs.argmax_part_idx_va,
+                rs.argmax_idx_va,
+                rs.argmax_val_va,
+                v_loc,
+                lm_m,
+                SOFTCAP,
+                null,
+                .{ .barrier = true, .flush_doorbell = true },
+            );
         } else {
             const sav_k = k.softcap_argmax_val orelse return error.KernelNotLoaded;
             for (0..lm_m) |ti| {

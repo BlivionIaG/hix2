@@ -520,23 +520,39 @@ pub const MoeExpertPager = struct {
         return false;
     }
 
-    fn patchExpertDesc(self: *MoeExpertPager, lp: *LayerExpertPool, eid: u32, slot_va: u64) !void {
-        const d13 = lp.metas[eid].makeDescW13(slot_va);
-        const d2 = lp.metas[eid].makeDescW2(slot_va);
-        if (self.device) |dev| {
-            if (lp.descs_w13_buf) |b13| {
-                const off = lp.descs_w13_offset + @as(usize, eid) * @sizeOf(abi.Hix2Hi2V5Desc);
-                try dev.copyH2D(b13, off, std.mem.asBytes(&d13));
-            }
-            if (lp.descs_w2_buf) |b2| {
-                const off = lp.descs_w2_offset + @as(usize, eid) * @sizeOf(abi.Hix2Hi2V5Desc);
-                try dev.copyH2D(b2, off, std.mem.asBytes(&d2));
+    const LastDescWrite = struct {
+        buf: hal.GpuBuf,
+        off: usize,
+        word: [4]u8,
+    };
+
+    fn writeDescTable(
+        dev: hal.DeviceHAL,
+        buf: hal.GpuBuf,
+        off: usize,
+        bytes: []const u8,
+        last_write: *?LastDescWrite,
+    ) !void {
+        if (buf.host_ptr) |hp| {
+            @memcpy(hp[off .. off + bytes.len], bytes);
+            if (bytes.len >= 4) {
+                last_write.* = .{ .buf = buf, .off = off, .word = bytes[0..4].* };
+            } else {
+                try dev.copyH2D(buf, off, bytes);
             }
         } else {
-            if (lp.emu_descs_w13) |e13| e13[eid] = d13;
-            if (lp.emu_descs_w2) |e2| e2[eid] = d2;
+            try dev.copyH2D(buf, off, bytes);
         }
-        lp.cached_slot_va[eid] = slot_va;
+    }
+
+    fn flushDescBar(dev_opt: ?hal.DeviceHAL, last_write: ?LastDescWrite) !void {
+        if (last_write) |lw| {
+            if (dev_opt) |dev| {
+                // Single trailing 4-byte copyH2D emits sfence + BAR readback AND bumps
+                // KfdAql.host_write_gen so the next compute dispatch acquires .system (L2 inv).
+                try dev.copyH2D(lw.buf, lw.off, &lw.word);
+            }
+        }
     }
 
     /// Guarantees every deduplicated expert in `expert_ids` is pinned in VRAM for `layer_idx`,
@@ -549,6 +565,7 @@ pub const MoeExpertPager = struct {
     ) !void {
         const lp = &self.layers[layer_idx];
         self.unpinLayer(layer_idx);
+        errdefer self.unpinLayer(layer_idx);
 
         for (expert_ids) |eid| {
             if (eid >= self.num_experts) return error.InvalidExpertId;
@@ -562,12 +579,38 @@ pub const MoeExpertPager = struct {
         }
         lp.prefetched_eids.clearRetainingCapacity();
 
-        for (lp.pinned_eids.items) |eid| {
-            const slot_va = try lp.pool.ensureResident(eid, q_compute);
-            if (lp.cached_slot_va[eid] != slot_va) {
-                try self.patchExpertDesc(lp, eid, slot_va);
+        const n_pin = lp.pinned_eids.items.len;
+        if (n_pin == 0) return;
+
+        var stack_vas: [128]u64 = undefined;
+        const heap_vas: ?[]u64 = if (n_pin > stack_vas.len) try self.allocator.alloc(u64, n_pin) else null;
+        defer if (heap_vas) |hv| self.allocator.free(hv);
+        const slot_vas = if (heap_vas) |hv| hv else stack_vas[0..n_pin];
+
+        try lp.pool.ensureManyResident(lp.pinned_eids.items, q_compute, slot_vas);
+
+        var last_write: ?LastDescWrite = null;
+        for (lp.pinned_eids.items, 0..) |eid, i| {
+            const slot_va = slot_vas[i];
+            if (lp.cached_slot_va[eid] == slot_va) continue;
+            const d13 = lp.metas[eid].makeDescW13(slot_va);
+            const d2 = lp.metas[eid].makeDescW2(slot_va);
+            if (self.device) |dev| {
+                if (lp.descs_w13_buf) |b13| {
+                    const off = lp.descs_w13_offset + @as(usize, eid) * @sizeOf(abi.Hix2Hi2V5Desc);
+                    try writeDescTable(dev, b13, off, std.mem.asBytes(&d13), &last_write);
+                }
+                if (lp.descs_w2_buf) |b2| {
+                    const off = lp.descs_w2_offset + @as(usize, eid) * @sizeOf(abi.Hix2Hi2V5Desc);
+                    try writeDescTable(dev, b2, off, std.mem.asBytes(&d2), &last_write);
+                }
+            } else {
+                if (lp.emu_descs_w13) |e13| e13[eid] = d13;
+                if (lp.emu_descs_w2) |e2| e2[eid] = d2;
             }
+            lp.cached_slot_va[eid] = slot_va;
         }
+        try flushDescBar(self.device, last_write);
     }
 
     /// Advisory lookahead H2D prefetch for predicted `layer_idx` experts on `q_copy`.
@@ -582,16 +625,14 @@ pub const MoeExpertPager = struct {
         self.unpinLayer(layer_idx);
         lp.prefetched_eids.clearRetainingCapacity();
 
-        var count: usize = 0;
         for (pred_ids) |eid| {
             if (eid >= self.num_experts) continue;
             if (containsU32(lp.prefetched_eids.items, eid)) continue;
-            if (count >= lp.pool.cfg.num_vram_slots) break;
-            const started = try lp.pool.prefetchH2D(eid);
-            if (started) self.lookahead_prefetches += 1;
+            if (lp.prefetched_eids.items.len >= lp.pool.cfg.num_vram_slots) break;
             try lp.prefetched_eids.append(self.allocator, eid);
-            count += 1;
         }
+        const started_n = try lp.pool.prefetchManyH2D(lp.prefetched_eids.items);
+        self.lookahead_prefetches += started_n;
     }
 
     pub fn snapshotStats(self: *const MoeExpertPager) MoeOffloadStats {

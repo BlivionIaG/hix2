@@ -322,6 +322,7 @@ pub const ContinuousBatchEngine = struct {
     vram_snaps: []VramSnapSlot,
     snap_lru_clock: u64 = 0,
     spec_snaps: [abi.HIX2_TP_MAX_WORLD]?prefill.VramSeqSnapshot = @splat(null),
+    conv_zero_descs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null),
     vis_pool_arena: ?ArenaMod.VramArena = null,
     vis_out_slots: [VIS_OUT_SLOTS]ArenaMod.VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 }),
     vis_out_used: [VIS_OUT_SLOTS]bool = @splat(false),
@@ -931,6 +932,12 @@ pub const ContinuousBatchEngine = struct {
     pub fn deinit(self: *ContinuousBatchEngine) void {
         self.stopAllPersistentWorkers();
         self.clearRadixCache();
+        for (&self.conv_zero_descs) |*cz_opt| {
+            if (cz_opt.*) |buf| {
+                self.device.freeMem(buf);
+                cz_opt.* = null;
+            }
+        }
         for (&self.spec_snaps) |*sp_opt| {
             if (sp_opt.*) |*sp| {
                 sp.deinit(self.device);
@@ -1585,11 +1592,61 @@ pub const ContinuousBatchEngine = struct {
 
     fn zeroSeqConvStates(self: *ContinuousBatchEngine, seq_idx: usize) !void {
         self.stopAllPersistentWorkers();
-        try self.zeroSeqConvStatesForModel(&self.m, seq_idx);
-        if (self.tp) |*tp| {
-            const w: usize = @intCast(tp.world);
-            for (1..w) |r| {
-                try self.zeroSeqConvStatesForModel(&tp.models[r], seq_idx);
+        const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        const num_descs: usize = 4 * PagerMod.NUM_VISITS;
+        const H = cfg.hidden_size;
+        const h_bytes = 3 * H * @sizeOf(f32);
+        var waited_ranks: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
+        var any_async = false;
+
+        for (0..w) |r| {
+            const m: *const decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
+            const copy_k_opt = if (r == 0) self.p3_k.batch_copy_u32 else self.tp.?.kernels[r].batch_copy_u32;
+            if (copy_k_opt) |copy_k| {
+                if (self.conv_zero_descs[r] == null) {
+                    self.conv_zero_descs[r] = self.device.allocMem(
+                        m.dev_idx,
+                        num_descs * @sizeOf(abi.Hix2BatchCopyDesc),
+                        .host_pinned,
+                    ) catch null;
+                }
+                if (self.conv_zero_descs[r]) |dbuf| {
+                    if (dbuf.host_ptr) |hp| {
+                        const descs: [*]abi.Hix2BatchCopyDesc = @ptrCast(@alignCast(hp));
+                        const kv_ch = @as(usize, m.num_kv_heads) * cfg.head_dim;
+                        const k_bytes = 3 * kv_ch * @sizeOf(f32);
+                        const k_u32: u32 = @intCast(k_bytes / @sizeOf(u32));
+                        const h_u32: u32 = @intCast(h_bytes / @sizeOf(u32));
+                        for (0..PagerMod.NUM_VISITS) |v| {
+                            const b = v * 4;
+                            descs[b + 0] = .{ .dst_va = m.pager.k_state_slices[v].va + seq_idx * k_bytes, .src_va = 0, .count_u32 = k_u32, .pad = 0 };
+                            descs[b + 1] = .{ .dst_va = m.pager.v_state_slices[v].va + seq_idx * k_bytes, .src_va = 0, .count_u32 = k_u32, .pad = 0 };
+                            descs[b + 2] = .{ .dst_va = m.pager.attn_state_slices[v].va + seq_idx * h_bytes, .src_va = 0, .count_u32 = h_u32, .pad = 0 };
+                            descs[b + 3] = .{ .dst_va = m.pager.mlp_state_slices[v].va + seq_idx * h_bytes, .src_va = 0, .count_u32 = h_u32, .pad = 0 };
+                        }
+                        asm volatile ("sfence" ::: .{ .memory = true });
+                        const q = if (r == 0) self.q else self.tp.?.queues[r];
+                        const sig = if (r == 0) &self.sig else &self.tp.?.sigs[r];
+                        const args = abi.Hix2BatchCopyArgs{
+                            .descs_va = dbuf.va,
+                            .num_descs = @intCast(num_descs),
+                            .pad = 0,
+                        };
+                        try self.device.submitKernelEx(q, copy_k, .{ @intCast(num_descs), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, .{ .barrier = true, .flush_doorbell = true });
+                        waited_ranks[r] = true;
+                        any_async = true;
+                        continue;
+                    }
+                }
+            }
+            try self.zeroSeqConvStatesForModel(m, seq_idx);
+        }
+        if (any_async) {
+            for (0..w) |r| {
+                if (!waited_ranks[r]) continue;
+                const q = if (r == 0) self.q else self.tp.?.queues[r];
+                const sig = if (r == 0) &self.sig else &self.tp.?.sigs[r];
+                try self.device.waitSignal(q, sig, 10_000_000_000);
             }
         }
     }

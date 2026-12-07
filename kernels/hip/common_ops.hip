@@ -550,6 +550,9 @@ void hix2_softcap_argmax_final_f32(Hix2SoftcapArgmaxFinalArgs args) {
     }
     if (tid == 0u) {
         *reinterpret_cast<uint32_t*>(args.out_tok_va) = s_idx[0];
+        if (args.out_val_va != 0ull) {
+            *reinterpret_cast<float*>(args.out_val_va) = s_val[0];
+        }
     }
 }
 

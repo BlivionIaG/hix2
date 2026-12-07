@@ -656,20 +656,50 @@ pub const KvOffloadStore = struct {
                 if (err != error.OutOfMemory or !self.hasDisk()) return err;
                 try self.flushStagedD2hAndWait(&staged_descs);
                 try self.drainAll();
-                var spilled = false;
-                var picked: u32 = 0;
+                const fd = self.disk_fd orelse return err;
+                var ram_in_seq: usize = 0;
                 for (0..lb) |j| {
-                    if (tiers[j] == .ram) {
-                        const ds = try self.spillRamToDisk(slots[j]);
-                        slots[j] = ds;
-                        tiers[j] = .disk;
-                        picked = try self.allocRamSlot();
-                        spilled = true;
-                        break;
-                    }
+                    if (tiers[j] == .ram) ram_in_seq += 1;
                 }
-                if (!spilled) return err;
-                break :blk picked;
+                if (ram_in_seq == 0) return err;
+                const target = @min(@as(usize, 32), @max(@as(usize, 1), ram_in_seq / 2));
+                var ops: [32]vpage.DirectIoRing.IoOp = undefined;
+                var spill_js: [32]usize = undefined;
+                var spill_rslots: [32]u32 = undefined;
+                var spill_dslots: [32]u32 = undefined;
+                var n_spill: usize = 0;
+                errdefer {
+                    for (0..n_spill) |k_sp| self.freeDiskSlot(spill_dslots[k_sp]);
+                }
+                for (0..lb) |j| {
+                    if (tiers[j] != .ram) continue;
+                    const rslice = self.ramSlotSlice(slots[j]) orelse return error.InvalidArgs;
+                    const ds = self.allocDiskSlot() catch |derr| {
+                        if (derr == error.OutOfMemory and n_spill > 0) break;
+                        return derr;
+                    };
+                    spill_js[n_spill] = j;
+                    spill_rslots[n_spill] = slots[j];
+                    spill_dslots[n_spill] = ds;
+                    ops[n_spill] = .{
+                        .op = .write,
+                        .buf = rslice.ptr,
+                        .len = rslice.len,
+                        .offset = @as(u64, ds) * self.slot_bytes,
+                    };
+                    n_spill += 1;
+                    if (n_spill == target) break;
+                }
+                if (n_spill == 0) return err;
+                try self.io_ring.submitAndWaitBatch(fd, ops[0..n_spill]);
+                for (0..n_spill) |k_sp| {
+                    slots[spill_js[k_sp]] = spill_dslots[k_sp];
+                    tiers[spill_js[k_sp]] = .disk;
+                    self.freeRamSlot(spill_rslots[k_sp]);
+                }
+                self.stats.spills_to_disk += n_spill;
+                self.stats.bytes_disk_write += n_spill * self.slot_bytes;
+                break :blk try self.allocRamSlot();
             };
             slots[lb] = rslot;
             tiers[lb] = .ram;

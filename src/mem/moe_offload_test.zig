@@ -184,6 +184,7 @@ pub fn runTestMoeOffload(
         .max_active_seqs = 1,
         .served_model_name = "qwen4-moe-base",
         .ple_storage = .ram,
+        .enable_megakernel = false,
     }, false);
     defer base.deinit(allocator);
 
