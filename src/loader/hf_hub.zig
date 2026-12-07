@@ -148,7 +148,7 @@ pub fn ensureDirPath(io: std.Io, path: []const u8) !void {
 }
 
 /// Resolves the cache root directory matching the classic HuggingFace cache layout:
-/// `--cache-dir` -> `HIX2_CACHE_DIR` -> `HF_HOME` (falling through if `/cache/huggingface` is
+/// `--cache-dir` -> `HF_HOME` (falling through if `/cache/huggingface` is
 /// unmounted/unwritable) -> `/cache/huggingface` (if writable) -> `/cache` (if writable)
 /// -> `$HOME/.cache/huggingface` -> `/tmp/hix2-cache`.
 pub fn resolveCacheDir(
@@ -161,12 +161,6 @@ pub fn resolveCacheDir(
         if (d.len > 0) {
             try ensureDirPath(io, d);
             return try allocator.dupe(u8, d);
-        }
-    }
-    if (environ.get("HIX2_CACHE_DIR")) |env_dir| {
-        if (env_dir.len > 0) {
-            try ensureDirPath(io, env_dir);
-            return try allocator.dupe(u8, env_dir);
         }
     }
     if (environ.get("HF_HOME")) |hf_home| {
@@ -400,7 +394,7 @@ fn httpStatusToError(status: std.http.Status) ?anyerror {
         .unauthorized, .forbidden => error.HfAuthRequired,
         .not_found => error.HfNotFound,
         .too_many_requests => error.HfRateLimited,
-        else => if (@intFromEnum(status) >= 500) error.HfServerError else error.HfHttpError,
+        else => if (@backingInt(status) >= 500) error.HfServerError else error.HfHttpError,
     };
 }
 

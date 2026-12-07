@@ -8,13 +8,6 @@ pub const PleStorageMode = enum {
     disk,
 };
 
-pub fn parsePleStorageMode(s: []const u8) !PleStorageMode {
-    if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
-    if (std.ascii.eqlIgnoreCase(s, "ram")) return .ram;
-    if (std.ascii.eqlIgnoreCase(s, "disk")) return .disk;
-    return error.InvalidArgs;
-}
-
 pub fn readHostMemAvailableBytes() ?u64 {
     const fd_rc = linux.open("/proc/meminfo", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(fd_rc) != .SUCCESS) return null;
@@ -508,11 +501,7 @@ test "splitmix64 multipliers, prime sizes, EOS masking, and int8row gather" {
     try std.testing.expectEqual(@as(f16, 0.5), @as(f16, @bitCast(gathered[4])));
     try std.testing.expectEqual(@as(f16, 2.0), @as(f16, @bitCast(gathered[7])));
 
-    // Verify PleStorageMode parsing & auto resolution
-    try std.testing.expectEqual(PleStorageMode.auto, try parsePleStorageMode("auto"));
-    try std.testing.expectEqual(PleStorageMode.ram, try parsePleStorageMode("RAM"));
-    try std.testing.expectEqual(PleStorageMode.disk, try parsePleStorageMode("disk"));
-    try std.testing.expectError(error.InvalidArgs, parsePleStorageMode("nvme"));
+    // Verify PleStorageMode auto resolution
     try std.testing.expectEqual(PleStorageMode.ram, resolvePleStorageMode(.ram, 100 * 1024 * 1024 * 1024));
     try std.testing.expectEqual(PleStorageMode.disk, resolvePleStorageMode(.disk, 1024));
     try std.testing.expectEqual(PleStorageMode.ram, resolvePleStorageMode(.auto, 16 * 1024 * 1024));

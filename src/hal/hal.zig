@@ -375,23 +375,13 @@ pub fn drmIowr(comptime nr: u8, comptime T: type) u32 {
     return drmIoc(3, nr, T);
 }
 
-pub fn resolveMegaCtasFrom(
+pub fn resolveMegaCtas(
     simd_count: u32,
     default_ctas: u32,
     max_ctas_cap: u32,
-    env_override: ?[]const u8,
 ) u32 {
     const cu_count: u32 = if (simd_count > 0) @max(@as(u32, 1), simd_count / 2) else default_ctas;
-    const max_ctas: u32 = @min(cu_count, max_ctas_cap);
-    if (env_override) |raw| {
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-        if (trimmed.len > 0) {
-            if (std.fmt.parseInt(u32, trimmed, 10)) |v| {
-                if (v > 0) return std.math.clamp(v, @as(u32, 1), max_ctas);
-            } else |_| {}
-        }
-    }
-    return max_ctas;
+    return @min(cu_count, max_ctas_cap);
 }
 
 /// Convert an AMDGCN architecture name (`gfx<major><minor_hex><step_hex>`,

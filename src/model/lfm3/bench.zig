@@ -1,4 +1,4 @@
-//! LFM3 text-backbone prefill/decode timing (`--bench-lfm3 --pack-file P [--prefill-len N] [--iters I]`).
+//! LFM3 text-backbone prefill/decode timing (`hix2 bench lfm3 --model P [--prefill-len N] [--iters I] [--profile]`).
 //! Reports best-of-N backbone prefill time and a single-token decode step at context = prefill length.
 const std = @import("std");
 const hal = @import("../../hal/hal.zig");
@@ -24,6 +24,7 @@ pub fn runBench(
     pack_path: []const u8,
     tokens: u32,
     iters: u32,
+    profile: bool,
     out: *std.Io.Writer,
 ) !void {
     const k = try runner.loadKernels(allocator, io, device, hsaco_dir);
@@ -70,10 +71,8 @@ pub fn runBench(
         e2e_best = @min(e2e_best, ms(io, t0));
     }
     try out.print("  decode e2e  (ctx {d}): {d:.2} ms ({d:.1} tok/s, {d:.1} GB/s w+lm_head)\n", .{ tokens, e2e_best, 1000.0 / e2e_best, (w_gb + embed_gb) / (e2e_best / 1000.0) });
-    if (std.c.getenv("HIX2_LFM3_PROF")) |v| {
-        if (std.mem.eql(u8, std.mem.span(v), "2")) {
-            try rn.profileDecode(&st, h.va, tokens, out);
-        }
+    if (profile) {
+        try rn.profileDecode(&st, h.va, tokens, out);
     }
     try out.flush();
 }

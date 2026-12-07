@@ -23,7 +23,7 @@ Operational rules for agents and contributors modifying, building, and qualifyin
 ## Test Server & Sync Workflow (`par1-cs25`)
 
 - **Build & GPU host:** `par1-cs25` (`192.168.1.84`), SSH key `~/.ssh/id_ed25519_ansible`. **Never connect to `192.168.1.176`** (different host, not ours).
-- **GPU selection on `par1-cs25`:** Always check idle GPUs first and **never run on HIP 0 or HIP 5** (W7800s on that machine). Use V620s via `--gpu <N>` (e.g. `2`, `3`, `4`) or `--tp <2|4> --gpus <csv>` (e.g. `4,5` or `4,5,6,7`).
+- **GPU selection on `par1-cs25`:** Always check idle GPUs first and **never run on HIP 0 or HIP 5** (W7800s on that machine). Use V620s via `--gpus <N>` (e.g. `2`, `3`, `4`) or `--gpus <csv>` for TP (e.g. `4,5` or `4,5,6,7`).
 - **Local-first workflow:** Edit locally in this repo, then sync and run remotely with Zig `0.17.1` (`/home/chenco_adm/Apps/zig/0.17.1/zig`):
 
 ```bash
@@ -44,22 +44,22 @@ ldd ./zig-out/bin/hix2-smoke
 
 # 2. Core CLI & single/multi-GPU parity + ABBA gates (never HIP 0/5 on par1-cs25)
 ./zig-out/bin/hix2 --help
-./zig-out/bin/hix2 --gpu 4 --smoke
-./zig-out/bin/hix2 --gpu 4 --test-ebpf
-./zig-out/bin/hix2 --gpu 2 --test-decode --contract
-./zig-out/bin/hix2 --gpu 2 --test-prefill
-./zig-out/bin/hix2 --gpu 2 --vision
-./zig-out/bin/hix2 --gpu 2 --bench-sched
-./zig-out/bin/hix2 --gpu 2 --test-server
-./zig-out/bin/hix2 --gpu 2 --max-active-seqs 12 --dense-mode fp16 --prefill-chunk 512 --max-conns 64 --max-body-mb 32 --test-server
-./zig-out/bin/hix2 --gpu 4 --test-spec dspark
-./zig-out/bin/hix2 --tp 2 --gpus 4,5 --test-p2p
-./zig-out/bin/hix2 --tp 4 --gpus 4,5,6,7 --test-p2p
-./zig-out/bin/hix2 --tp 2 --gpus 4,5 --test-tp
-./zig-out/bin/hix2 --tp 4 --gpus 4,5,6,7 --test-tp
-./zig-out/bin/hix2 --tp 2 --gpus 4,5 --bench-sched
-./zig-out/bin/hix2 --tp 4 --gpus 4,5,6,7 --bench-sched
-./zig-out/bin/hix2 --tp 2 --gpus 4,5 --test-server
+./zig-out/bin/hix2 test smoke --gpus 4
+./zig-out/bin/hix2 test ebpf --gpus 4
+./zig-out/bin/hix2 test decode contract --gpus 2
+./zig-out/bin/hix2 test prefill --gpus 2
+./zig-out/bin/hix2 test vision --gpus 2
+./zig-out/bin/hix2 bench sched --gpus 2
+./zig-out/bin/hix2 test server --gpus 2
+./zig-out/bin/hix2 test server --gpus 2 --max-active-seqs 12 --prefill-chunk 512
+./zig-out/bin/hix2 test spec --gpus 4
+./zig-out/bin/hix2 test p2p --gpus 4,5
+./zig-out/bin/hix2 test p2p --gpus 4,5,6,7
+./zig-out/bin/hix2 test tp --gpus 4,5
+./zig-out/bin/hix2 test tp --gpus 4,5,6,7
+./zig-out/bin/hix2 bench sched --gpus 4,5
+./zig-out/bin/hix2 bench sched --gpus 4,5,6,7
+./zig-out/bin/hix2 test server --gpus 4,5
 python3 tools/pr_receipt.py --mode check --gpu 3 --prefill-len 32768,131072
 
 # 3. Static musl + distroless container verification
@@ -69,10 +69,10 @@ file ./zig-out/bin/hix2
 docker build --target prebuilt -t hix2:distroless .
 docker run --rm hix2:distroless --help
 VID_GID=$(getent group video | cut -d: -f3); REN_GID=$(getent group render | cut -d: -f3)
-docker run --rm --device=/dev/kfd --device=/dev/dri --group-add "$VID_GID" --group-add "$REN_GID" --ulimit memlock=-1:-1 hix2:distroless --gpu 4 --test-spec dspark
-docker run --rm --device=/dev/kfd --device=/dev/dri --group-add "$VID_GID" --group-add "$REN_GID" --ulimit memlock=-1:-1 hix2:distroless --gpu 2 --vision
-docker run --rm --device=/dev/kfd --device=/dev/dri --group-add "$VID_GID" --group-add "$REN_GID" --ulimit memlock=-1:-1 hix2:distroless --tp 2 --gpus 4,5 --test-tp
-docker run --rm --device=/dev/kfd --device=/dev/dri --group-add "$VID_GID" --group-add "$REN_GID" --ulimit memlock=-1:-1 --security-opt seccomp=unconfined hix2:distroless --tp 2 --gpus 4,5 --test-server
+docker run --rm --device=/dev/kfd --device=/dev/dri --group-add "$VID_GID" --group-add "$REN_GID" --ulimit memlock=-1:-1 hix2:distroless test spec --gpus 4
+docker run --rm --device=/dev/kfd --device=/dev/dri --group-add "$VID_GID" --group-add "$REN_GID" --ulimit memlock=-1:-1 hix2:distroless test vision --gpus 2
+docker run --rm --device=/dev/kfd --device=/dev/dri --group-add "$VID_GID" --group-add "$REN_GID" --ulimit memlock=-1:-1 hix2:distroless test tp --gpus 4,5
+docker run --rm --device=/dev/kfd --device=/dev/dri --group-add "$VID_GID" --group-add "$REN_GID" --ulimit memlock=-1:-1 --security-opt seccomp=unconfined hix2:distroless test server --gpus 4,5
 ```
 
 Restore native glibc binaries in `zig-out/` (`zig build -Doptimize=ReleaseFast`) if continuing native dev runs after a `musl` build.

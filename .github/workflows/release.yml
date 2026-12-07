@@ -115,7 +115,7 @@ jobs:
               --ulimit memlock=-1:-1 --security-opt seccomp=unconfined \
               -v "$HOME/.cache/huggingface:/cache/huggingface" \
               ${{ env.IMAGE_REPO }}:${{ github.ref_name }} \
-              --gpu 0 --serve BlivionIaG/Inkling-2-Mini-HI2-3.5bpw --prune-safetensors --host 0.0.0.0 --port 8000
+              serve BlivionIaG/Inkling-2-Mini-HI2-3.5bpw --gpus 0 --prune-safetensors --host 0.0.0.0 --port 8000
             ```
 
             ### Standalone Static Tarball

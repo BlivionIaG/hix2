@@ -47,10 +47,6 @@ pub const VcnMode = enum {
     off,
 };
 
-pub const SpeculatorKind = enum {
-    dspark,
-};
-
 pub const SpeculatorMode = enum {
     auto,
     none,
@@ -81,37 +77,6 @@ pub const EngineConfig = struct {
     moe_lookahead: bool = true,
     image_token_id: u32 = cfg.image_token_id,
 };
-
-pub fn parseSpeculatorMode(s: []const u8) !SpeculatorMode {
-    if (std.mem.eql(u8, s, "auto")) return .auto;
-    if (std.mem.eql(u8, s, "none")) return .none;
-    if (std.mem.eql(u8, s, "dspark")) return .dspark;
-    return error.InvalidArgs;
-}
-
-pub fn parseSpeculatorKind(s: []const u8) !SpeculatorKind {
-    if (std.mem.eql(u8, s, "dspark")) return .dspark;
-    return error.InvalidArgs;
-}
-
-pub fn parseDenseMode(s: []const u8) !DenseMode {
-    if (std.mem.eql(u8, s, "auto")) return .auto;
-    if (std.mem.eql(u8, s, "fp16")) return .fp16;
-    if (std.mem.eql(u8, s, "w8a16")) return .w8a16;
-    return error.InvalidArgs;
-}
-
-pub fn parseMoePrefillAct(s: []const u8) !MoePrefillAct {
-    if (std.ascii.eqlIgnoreCase(s, "int8") or std.ascii.eqlIgnoreCase(s, "a8")) return .int8;
-    if (std.ascii.eqlIgnoreCase(s, "fp16") or std.ascii.eqlIgnoreCase(s, "f16") or std.ascii.eqlIgnoreCase(s, "a16")) return .fp16;
-    return error.InvalidArgs;
-}
-
-pub fn parseVcnMode(s: []const u8) !VcnMode {
-    if (std.mem.eql(u8, s, "auto")) return .auto;
-    if (std.mem.eql(u8, s, "off")) return .off;
-    return error.InvalidArgs;
-}
 
 pub fn resolveDenseMode(mode: DenseMode, is_real_weights: bool) u32 {
     return switch (mode) {
@@ -2910,32 +2875,10 @@ test "ContinuousBatchEngine basic state sizes" {
     try std.testing.expectEqual(@as(u64, 0), snap.total_ragged_steps);
 }
 
-test "Speculator, DenseMode, VcnMode, and EngineConfig parsing/validation" {
-    try std.testing.expectEqual(SpeculatorMode.auto, try parseSpeculatorMode("auto"));
-    try std.testing.expectEqual(SpeculatorMode.none, try parseSpeculatorMode("none"));
-    try std.testing.expectEqual(SpeculatorMode.dspark, try parseSpeculatorMode("dspark"));
-    try std.testing.expectError(error.InvalidArgs, parseSpeculatorMode("eagle3"));
-
-    try std.testing.expectEqual(SpeculatorKind.dspark, try parseSpeculatorKind("dspark"));
-    try std.testing.expectError(error.InvalidArgs, parseSpeculatorKind("bogus"));
-
-    try std.testing.expectEqual(DenseMode.auto, try parseDenseMode("auto"));
-    try std.testing.expectEqual(DenseMode.fp16, try parseDenseMode("fp16"));
-    try std.testing.expectEqual(DenseMode.w8a16, try parseDenseMode("w8a16"));
-    try std.testing.expectError(error.InvalidArgs, parseDenseMode("int4"));
+test "resolveDenseMode and EngineConfig validation" {
     try std.testing.expectEqual(abi.HIX2_DENSE_MODE_FP16, resolveDenseMode(.auto, true));
     try std.testing.expectEqual(abi.HIX2_DENSE_MODE_W8A16, resolveDenseMode(.auto, false));
     try std.testing.expectEqual(abi.HIX2_DENSE_MODE_W8A16, resolveDenseMode(.w8a16, true));
-
-    try std.testing.expectEqual(VcnMode.auto, try parseVcnMode("auto"));
-    try std.testing.expectEqual(VcnMode.off, try parseVcnMode("off"));
-    try std.testing.expectError(error.InvalidArgs, parseVcnMode("on"));
-
-    try std.testing.expectEqual(MoePrefillAct.int8, try parseMoePrefillAct("int8"));
-    try std.testing.expectEqual(MoePrefillAct.int8, try parseMoePrefillAct("a8"));
-    try std.testing.expectEqual(MoePrefillAct.fp16, try parseMoePrefillAct("FP16"));
-    try std.testing.expectEqual(MoePrefillAct.fp16, try parseMoePrefillAct("a16"));
-    try std.testing.expectError(error.InvalidArgs, parseMoePrefillAct("int4"));
 
     const valid = try validateEngineConfig(.{ .max_active_seqs = 16, .max_snapshots = 0, .prefill_chunk = 512, .spec_k_r = 5 });
     try std.testing.expectEqual(@as(usize, 16), valid.max_active_seqs);
