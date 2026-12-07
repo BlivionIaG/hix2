@@ -37,6 +37,7 @@ pub const PageEntry = struct {
     ram_slot: u32 = NONE,
     disk_offset: u64 = 0,
     inflight_sig: ?hal.Signal = null,
+    inflight_batch_id: u32 = NONE,
 };
 
 pub const VramSlotMeta = struct {
@@ -255,7 +256,7 @@ pub const DirectIoRing = struct {
                 const idx: usize = @intCast(cqe.user_data);
                 const op = ops[idx];
                 if (cqe.res < 0) {
-                    const neg_err: linux.E = @enumFromInt(@as(u16, @intCast(-cqe.res)));
+                    const neg_err: linux.E = @fromBackingInt(@intCast(@as(u16, @intCast(-cqe.res))));
                     if (neg_err == .INTR or neg_err == .AGAIN) {
                         execFallbackOp(fd, op) catch |err| {
                             if (first_err == null) first_err = err;
@@ -304,12 +305,15 @@ pub const DirectIoRing = struct {
 /// SLRU eviction, AQL/HIP signal pin-guards, and cross-queue async DMA overlap.
 /// Supports both KV blocks and MoE expert slabs without touching compute kernels.
 pub const VirtualPagePool = struct {
-    pub const BLIT_DESC_RING_CAP: usize = 256;
+    pub const BLIT_DESC_RING_CAP: usize = 4096;
 
     const InflightBatch = struct {
         sig: hal.Signal,
         page_start: usize,
         page_count: usize,
+        desc_start: usize,
+        desc_count: usize,
+        seq: u64,
     };
 
     allocator: std.mem.Allocator,
@@ -335,6 +339,12 @@ pub const VirtualPagePool = struct {
     inflight_pages: std.ArrayList(u32) = .empty,
     inflight_batches: std.ArrayList(InflightBatch) = .empty,
     inflight_batch_pages: std.ArrayList(u32) = .empty,
+    next_batch_seq: u64 = 1,
+    scratch_ops: std.ArrayList(DirectIoRing.IoOp) = .empty,
+    scratch_staged_pids: std.ArrayList(PageId) = .empty,
+    scratch_miss_pids: std.ArrayList(PageId) = .empty,
+    scratch_miss_descs: std.ArrayList(abi.Hix2BlitDesc) = .empty,
+    scratch_wait_sigs: std.ArrayList(hal.Signal) = .empty,
 
     prob_head: u32 = NONE,
     prob_tail: u32 = NONE,
@@ -425,6 +435,11 @@ pub const VirtualPagePool = struct {
         self.inflight_pages.deinit(self.allocator);
         self.inflight_batches.deinit(self.allocator);
         self.inflight_batch_pages.deinit(self.allocator);
+        self.scratch_ops.deinit(self.allocator);
+        self.scratch_staged_pids.deinit(self.allocator);
+        self.scratch_miss_pids.deinit(self.allocator);
+        self.scratch_miss_descs.deinit(self.allocator);
+        self.scratch_wait_sigs.deinit(self.allocator);
         if (self.device) |dev| {
             if (self.blit_desc_buf) |db| dev.freeMem(db);
             if (self.ram_buf) |rb| dev.freeMem(rb);
@@ -644,6 +659,7 @@ pub const VirtualPagePool = struct {
         for (pages) |pid| {
             const e = &self.entries[pid];
             e.inflight_sig = null;
+            e.inflight_batch_id = NONE;
             if (e.transfer == .h2d) {
                 e.transfer = .idle;
                 e.tier = .vram;
@@ -653,6 +669,15 @@ pub const VirtualPagePool = struct {
             }
         }
         _ = self.inflight_batches.swapRemove(batch_idx);
+        if (batch_idx < self.inflight_batches.items.len) {
+            const moved = self.inflight_batches.items[batch_idx];
+            const moved_pages = self.inflight_batch_pages.items[moved.page_start .. moved.page_start + moved.page_count];
+            for (moved_pages) |pid| {
+                if (self.entries[pid].inflight_batch_id != NONE) {
+                    self.entries[pid].inflight_batch_id = @intCast(batch_idx);
+                }
+            }
+        }
         if (self.inflight_batches.items.len == 0) {
             self.inflight_batch_pages.clearRetainingCapacity();
         }
@@ -667,14 +692,18 @@ pub const VirtualPagePool = struct {
         self.completeBatch(batch_idx);
     }
 
-    fn findBatchForPage(self: *const VirtualPagePool, page_id: PageId) ?usize {
+    fn findOverlappingBatch(self: *const VirtualPagePool, start: usize, count: usize) ?usize {
+        const end = start + count;
+        var best_bi: ?usize = null;
+        var best_seq: u64 = std.math.maxInt(u64);
         for (self.inflight_batches.items, 0..) |b, bi| {
-            const pages = self.inflight_batch_pages.items[b.page_start .. b.page_start + b.page_count];
-            for (pages) |pid| {
-                if (pid == page_id) return bi;
+            const b_end = b.desc_start + b.desc_count;
+            if (b.desc_start < end and start < b_end and b.seq < best_seq) {
+                best_seq = b.seq;
+                best_bi = bi;
             }
         }
-        return null;
+        return best_bi;
     }
 
     /// Reaps any finished async H2D/D2H transfers without blocking.
@@ -710,11 +739,9 @@ pub const VirtualPagePool = struct {
     fn waitPageTransfer(self: *VirtualPagePool, page_id: PageId) !void {
         const e = &self.entries[page_id];
         if (e.transfer == .idle) return;
-        if (e.inflight_sig == null) {
-            if (self.findBatchForPage(page_id)) |bi| {
-                try self.waitBatchTransfer(bi);
-                return;
-            }
+        if (e.inflight_sig == null and e.inflight_batch_id != NONE) {
+            try self.waitBatchTransfer(e.inflight_batch_id);
+            return;
         }
         if (self.device) |dev| {
             if (e.inflight_sig) |*sig| {
@@ -1046,13 +1073,11 @@ pub const VirtualPagePool = struct {
 
     fn stageMissingFromDiskBatch(self: *VirtualPagePool, page_ids: []const PageId, allow_partial: bool) !void {
         const fd = self.cfg.disk_fd orelse return;
-        var ops = std.ArrayList(DirectIoRing.IoOp).empty;
-        defer ops.deinit(self.allocator);
-        var staged_pids = std.ArrayList(PageId).empty;
-        defer staged_pids.deinit(self.allocator);
+        self.scratch_ops.clearRetainingCapacity();
+        self.scratch_staged_pids.clearRetainingCapacity();
 
         errdefer {
-            for (staged_pids.items) |spid| {
+            for (self.scratch_staged_pids.items) |spid| {
                 const se = &self.entries[spid];
                 if (se.ram_slot != NONE) {
                     self.freeRamSlot(se.ram_slot);
@@ -1075,8 +1100,8 @@ pub const VirtualPagePool = struct {
             var rslot_owned = true;
             errdefer if (rslot_owned) self.freeRamSlot(rslot);
             const dst = self.ramSlotSlice(rslot) orelse return error.Unsupported;
-            try staged_pids.append(self.allocator, pid);
-            try ops.append(self.allocator, .{
+            try self.scratch_staged_pids.append(self.allocator, pid);
+            try self.scratch_ops.append(self.allocator, .{
                 .op = .read,
                 .buf = dst.ptr,
                 .len = dst.len,
@@ -1086,15 +1111,15 @@ pub const VirtualPagePool = struct {
             e.ram_slot = rslot;
             if (e.tier == .disk) e.tier = .ram;
         }
-        if (ops.items.len == 0) return;
+        if (self.scratch_ops.items.len == 0) return;
         if (self.io_ring) |*ir| {
-            try ir.submitAndWaitBatch(fd, ops.items);
+            try ir.submitAndWaitBatch(fd, self.scratch_ops.items);
         } else {
-            for (ops.items) |op| {
+            for (self.scratch_ops.items) |op| {
                 try preadExactFd(fd, op.buf[0..op.len], op.offset);
             }
         }
-        self.stats.bytes_disk_read += ops.items.len * self.cfg.page_bytes;
+        self.stats.bytes_disk_read += self.scratch_ops.items.len * self.cfg.page_bytes;
     }
 
     fn submitBatchedH2dDescs(
@@ -1114,10 +1139,13 @@ pub const VirtualPagePool = struct {
         while (pos < descs.len) {
             const take = @min(descs.len - pos, BLIT_DESC_RING_CAP);
             if (self.blit_desc_pos + take > BLIT_DESC_RING_CAP) {
-                try self.drainAll();
                 self.blit_desc_pos = 0;
             }
             const start = self.blit_desc_pos;
+            self.pollCompletions();
+            while (self.findOverlappingBatch(start, take)) |bi| {
+                try self.waitBatchTransfer(bi);
+            }
             @memcpy(ring[start .. start + take], descs[pos .. pos + take]);
             if (comptime builtin.cpu.arch == .x86_64) {
                 asm volatile ("sfence" ::: .{ .memory = true });
@@ -1131,15 +1159,22 @@ pub const VirtualPagePool = struct {
 
             const b_start = self.inflight_batch_pages.items.len;
             try self.inflight_batch_pages.appendSlice(self.allocator, pids[pos .. pos + take]);
+            const batch_idx = self.inflight_batches.items.len;
+            const seq = self.next_batch_seq;
+            self.next_batch_seq += 1;
             try self.inflight_batches.append(self.allocator, .{
                 .sig = sig,
                 .page_start = b_start,
                 .page_count = take,
+                .desc_start = start,
+                .desc_count = take,
+                .seq = seq,
             });
             for (pids[pos .. pos + take]) |pid| {
                 const e = &self.entries[pid];
                 e.transfer = .h2d;
                 e.inflight_sig = null;
+                e.inflight_batch_id = @intCast(batch_idx);
             }
             if (out_sigs) |ws| {
                 try ws.append(self.allocator, sig);
@@ -1177,12 +1212,9 @@ pub const VirtualPagePool = struct {
 
         try self.stageMissingFromDiskBatch(page_ids, false);
 
-        var miss_pids = std.ArrayList(PageId).empty;
-        defer miss_pids.deinit(self.allocator);
-        var miss_descs = std.ArrayList(abi.Hix2BlitDesc).empty;
-        defer miss_descs.deinit(self.allocator);
-        var wait_sigs = std.ArrayList(hal.Signal).empty;
-        defer wait_sigs.deinit(self.allocator);
+        self.scratch_miss_pids.clearRetainingCapacity();
+        self.scratch_miss_descs.clearRetainingCapacity();
+        self.scratch_wait_sigs.clearRetainingCapacity();
 
         for (page_ids, 0..) |pid, i| {
             const e = &self.entries[pid];
@@ -1216,8 +1248,8 @@ pub const VirtualPagePool = struct {
             self.stats.bytes_h2d += self.cfg.page_bytes;
 
             if (self.device != null) {
-                try miss_pids.append(self.allocator, pid);
-                try miss_descs.append(self.allocator, .{
+                try self.scratch_miss_pids.append(self.allocator, pid);
+                try self.scratch_miss_descs.append(self.allocator, .{
                     .dst_va = self.vramSlotVa(vslot),
                     .src_va = self.ramSlotVa(e.ram_slot),
                     .nbytes = self.cfg.page_bytes,
@@ -1232,9 +1264,9 @@ pub const VirtualPagePool = struct {
             out_vas[i] = self.vramSlotVa(vslot);
         }
 
-        if (miss_descs.items.len > 0) {
-            try self.submitBatchedH2dDescs(miss_pids.items, miss_descs.items, null);
-            for (miss_pids.items) |pid| {
+        if (self.scratch_miss_descs.items.len > 0) {
+            try self.submitBatchedH2dDescs(self.scratch_miss_pids.items, self.scratch_miss_descs.items, null);
+            for (self.scratch_miss_pids.items) |pid| {
                 const vslot = self.entries[pid].vram_slot;
                 if (vslot != NONE and self.vram_slots[vslot].seg == .none) {
                     self.slruInsertProbHead(vslot);
@@ -1247,20 +1279,20 @@ pub const VirtualPagePool = struct {
             const e = &self.entries[pid];
             if (e.transfer == .h2d) {
                 if (e.inflight_sig) |sig| {
-                    try self.appendUniqueSig(&wait_sigs, sig);
-                } else if (self.findBatchForPage(pid)) |bi| {
-                    try self.appendUniqueSig(&wait_sigs, self.inflight_batches.items[bi].sig);
+                    try self.appendUniqueSig(&self.scratch_wait_sigs, sig);
+                } else if (e.inflight_batch_id != NONE) {
+                    try self.appendUniqueSig(&self.scratch_wait_sigs, self.inflight_batches.items[e.inflight_batch_id].sig);
                 }
             }
         }
 
-        if (wait_sigs.items.len > 0) {
+        if (self.scratch_wait_sigs.items.len > 0) {
             if (self.device) |dev| {
                 if (q_compute) |qc| {
                     var pos: usize = 0;
-                    while (pos < wait_sigs.items.len) {
-                        const take = @min(wait_sigs.items.len - pos, 5);
-                        try dev.submitBarrier(qc, wait_sigs.items[pos .. pos + take], null);
+                    while (pos < self.scratch_wait_sigs.items.len) {
+                        const take = @min(self.scratch_wait_sigs.items.len - pos, 5);
+                        try dev.submitBarrier(qc, self.scratch_wait_sigs.items[pos .. pos + take], null);
                         pos += take;
                     }
                 }
@@ -1281,10 +1313,8 @@ pub const VirtualPagePool = struct {
         }
         try self.stageMissingFromDiskBatch(page_ids, true);
 
-        var miss_pids = std.ArrayList(PageId).empty;
-        defer miss_pids.deinit(self.allocator);
-        var miss_descs = std.ArrayList(abi.Hix2BlitDesc).empty;
-        defer miss_descs.deinit(self.allocator);
+        self.scratch_miss_pids.clearRetainingCapacity();
+        self.scratch_miss_descs.clearRetainingCapacity();
 
         for (page_ids) |pid| {
             const e = &self.entries[pid];
@@ -1301,8 +1331,8 @@ pub const VirtualPagePool = struct {
             self.stats.bytes_h2d += self.cfg.page_bytes;
 
             if (self.device != null) {
-                try miss_pids.append(self.allocator, pid);
-                try miss_descs.append(self.allocator, .{
+                try self.scratch_miss_pids.append(self.allocator, pid);
+                try self.scratch_miss_descs.append(self.allocator, .{
                     .dst_va = self.vramSlotVa(vslot),
                     .src_va = self.ramSlotVa(e.ram_slot),
                     .nbytes = self.cfg.page_bytes,
@@ -1316,10 +1346,10 @@ pub const VirtualPagePool = struct {
             }
         }
 
-        if (miss_descs.items.len > 0) {
-            try self.submitBatchedH2dDescs(miss_pids.items, miss_descs.items, null);
+        if (self.scratch_miss_descs.items.len > 0) {
+            try self.submitBatchedH2dDescs(self.scratch_miss_pids.items, self.scratch_miss_descs.items, null);
         }
-        return miss_pids.items.len;
+        return self.scratch_miss_pids.items.len;
     }
 };
 

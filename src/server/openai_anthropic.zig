@@ -164,13 +164,29 @@ fn appendImageDataUri(
         if (frames.len == 0) return error.InvalidMediaPayload;
         const start = imgs_out.items.len;
         defer tagClip(imgs_out, start, fps);
-        for (frames) |frame| {
-            const img = mm.decodeImageBytesOpts(allocator, frame, opts.allow_vcn_defer) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.InvalidMediaPayload,
-            };
-            try imgs_out.append(allocator, img);
-            try prompt_out.appendSlice(allocator, "<|content_image|>");
+        if (vopts.container) {
+            // Subsample MJPEG frame slices before JPEG decoding so clipped frames are skipped.
+            const jinfo = vcn.parseJpegHeader(frames[0]) catch return error.InvalidMediaPayload;
+            const plan = try video_group.planClip(allocator, frames.len, fps, jinfo.width, jinfo.height);
+            defer allocator.free(plan);
+            for (plan) |fi| {
+                var img = mm.decodeImageBytesOpts(allocator, frames[fi], opts.allow_vcn_defer) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.InvalidMediaPayload,
+                };
+                img.src_index = @intCast(fi);
+                try imgs_out.append(allocator, img);
+                try prompt_out.appendSlice(allocator, "<|content_image|>");
+            }
+        } else {
+            for (frames) |frame| {
+                const img = mm.decodeImageBytesOpts(allocator, frame, opts.allow_vcn_defer) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.InvalidMediaPayload,
+                };
+                try imgs_out.append(allocator, img);
+                try prompt_out.appendSlice(allocator, "<|content_image|>");
+            }
         }
         return;
     }
@@ -799,16 +815,37 @@ pub fn formatChatCompletionAudioJson(
     return try out.toOwnedSlice(allocator);
 }
 
+/// Returns `s` formatted as a JSON string literal (including outer quotes); caller owns the slice.
+pub fn jsonEscapedAlloc(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try appendJsonEscaped(allocator, &out, s);
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Appends an SSE chunk carrying a PCM16 (24 kHz mono, little endian) audio piece using a pre-escaped `model` JSON literal.
+pub fn appendOpenAiSseAudioEscaped(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    escaped_model: []const u8,
+    pcm16: []const u8,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "data: {{\"id\":\"chatcmpl-hix2-{d}\",\"object\":\"chat.completion.chunk\",\"model\":", .{req_id}));
+    try out.appendSlice(allocator, escaped_model);
+    try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"delta\":{\"audio\":{\"format\":\"pcm16\",\"sample_rate\":24000,\"data\":\"");
+    try appendBase64(allocator, out, pcm16);
+    try out.appendSlice(allocator, "\"}},\"finish_reason\":null}]}\n\n");
+}
+
 /// SSE chunk carrying a PCM16 (24 kHz mono, little endian) audio piece, base64 in `delta.audio.data`.
 pub fn formatOpenAiSseAudio(allocator: std.mem.Allocator, req_id: u64, model_name: []const u8, pcm16: []const u8) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
-    var buf: [256]u8 = undefined;
-    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "data: {{\"id\":\"chatcmpl-hix2-{d}\",\"object\":\"chat.completion.chunk\",\"model\":", .{req_id}));
-    try appendJsonEscaped(allocator, &out, model_name);
-    try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"delta\":{\"audio\":{\"format\":\"pcm16\",\"sample_rate\":24000,\"data\":\"");
-    try appendBase64(allocator, &out, pcm16);
-    try out.appendSlice(allocator, "\"}},\"finish_reason\":null}]}\n\n");
+    const esc_model = try jsonEscapedAlloc(allocator, model_name);
+    defer allocator.free(esc_model);
+    try appendOpenAiSseAudioEscaped(allocator, &out, req_id, esc_model, pcm16);
     return try out.toOwnedSlice(allocator);
 }
 
@@ -860,6 +897,43 @@ pub fn formatAnthropicMessageJson(
     return try out.toOwnedSlice(allocator);
 }
 
+/// Appends an OpenAI SSE delta directly into `out` using a pre-escaped `model` JSON literal.
+pub fn appendOpenAiSseDeltaEscaped(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    is_chat: bool,
+    req_id: u64,
+    escaped_model: []const u8,
+    delta_text: []const u8,
+    finish_reason: ?[]const u8,
+) !void {
+    var buf: [256]u8 = undefined;
+    if (is_chat) {
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "data: {{\"id\":\"chatcmpl-hix2-{d}\",\"object\":\"chat.completion.chunk\",\"model\":", .{req_id}));
+        try out.appendSlice(allocator, escaped_model);
+        try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"delta\":{");
+        if (delta_text.len > 0) {
+            try out.appendSlice(allocator, "\"content\":");
+            try appendJsonEscaped(allocator, out, delta_text);
+        }
+        if (finish_reason) |fr| {
+            try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "}},\"finish_reason\":\"{s}\"}}]}}\n\n", .{fr}));
+        } else {
+            try out.appendSlice(allocator, "},\"finish_reason\":null}]}\n\n");
+        }
+    } else {
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "data: {{\"id\":\"cmpl-hix2-{d}\",\"object\":\"text_completion\",\"model\":", .{req_id}));
+        try out.appendSlice(allocator, escaped_model);
+        try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"text\":");
+        try appendJsonEscaped(allocator, out, delta_text);
+        if (finish_reason) |fr| {
+            try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, ",\"finish_reason\":\"{s}\"}}]}}\n\n", .{fr}));
+        } else {
+            try out.appendSlice(allocator, ",\"finish_reason\":null}]}\n\n");
+        }
+    }
+}
+
 pub fn formatOpenAiSseDelta(
     allocator: std.mem.Allocator,
     is_chat: bool,
@@ -870,32 +944,32 @@ pub fn formatOpenAiSseDelta(
 ) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
-    var buf: [256]u8 = undefined;
-    if (is_chat) {
-        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "data: {{\"id\":\"chatcmpl-hix2-{d}\",\"object\":\"chat.completion.chunk\",\"model\":", .{req_id}));
-        try appendJsonEscaped(allocator, &out, model_name);
-        try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"delta\":{");
-        if (delta_text.len > 0) {
-            try out.appendSlice(allocator, "\"content\":");
-            try appendJsonEscaped(allocator, &out, delta_text);
-        }
-        if (finish_reason) |fr| {
-            try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "}},\"finish_reason\":\"{s}\"}}]}}\n\n", .{fr}));
-        } else {
-            try out.appendSlice(allocator, "},\"finish_reason\":null}]}\n\n");
-        }
-    } else {
-        try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "data: {{\"id\":\"cmpl-hix2-{d}\",\"object\":\"text_completion\",\"model\":", .{req_id}));
-        try appendJsonEscaped(allocator, &out, model_name);
-        try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"text\":");
-        try appendJsonEscaped(allocator, &out, delta_text);
-        if (finish_reason) |fr| {
-            try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, ",\"finish_reason\":\"{s}\"}}]}}\n\n", .{fr}));
-        } else {
-            try out.appendSlice(allocator, ",\"finish_reason\":null}]}\n\n");
-        }
-    }
+    const esc_model = try jsonEscapedAlloc(allocator, model_name);
+    defer allocator.free(esc_model);
+    try appendOpenAiSseDeltaEscaped(allocator, &out, is_chat, req_id, esc_model, delta_text, finish_reason);
     return try out.toOwnedSlice(allocator);
+}
+
+/// Appends an Anthropic `message_start` + `content_block_start` SSE event pair directly into `out`.
+pub fn appendAnthropicSseStartEscaped(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    req_id: u64,
+    escaped_model: []const u8,
+    input_tokens: usize,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_hix2_{d}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":",
+        .{req_id},
+    ));
+    try out.appendSlice(allocator, escaped_model);
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        ",\"content\":[],\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+        .{input_tokens},
+    ));
 }
 
 pub fn formatAnthropicSseStart(
@@ -906,36 +980,46 @@ pub fn formatAnthropicSseStart(
 ) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
-    var buf: [256]u8 = undefined;
-    try out.appendSlice(allocator, try std.fmt.bufPrint(
-        &buf,
-        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_hix2_{d}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":",
-        .{req_id},
-    ));
-    try appendJsonEscaped(allocator, &out, model_name);
-    try out.appendSlice(allocator, try std.fmt.bufPrint(
-        &buf,
-        ",\"content\":[],\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
-        .{input_tokens},
-    ));
+    const esc_model = try jsonEscapedAlloc(allocator, model_name);
+    defer allocator.free(esc_model);
+    try appendAnthropicSseStartEscaped(allocator, &out, req_id, esc_model, input_tokens);
     return try out.toOwnedSlice(allocator);
+}
+
+/// Appends an Anthropic `content_block_delta` SSE event directly into `out`.
+pub fn appendAnthropicSseDelta(allocator: std.mem.Allocator, out: *std.ArrayList(u8), delta_text: []const u8) !void {
+    try out.appendSlice(allocator, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":");
+    try appendJsonEscaped(allocator, out, delta_text);
+    try out.appendSlice(allocator, "}}\n\n");
 }
 
 pub fn formatAnthropicSseDelta(allocator: std.mem.Allocator, delta_text: []const u8) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":");
-    try appendJsonEscaped(allocator, &out, delta_text);
-    try out.appendSlice(allocator, "}}\n\n");
+    try appendAnthropicSseDelta(allocator, &out, delta_text);
     return try out.toOwnedSlice(allocator);
 }
 
-pub fn formatAnthropicSseStop(allocator: std.mem.Allocator, output_tokens: usize, stop_reason: []const u8) ![]u8 {
-    return try std.fmt.allocPrint(
-        allocator,
+/// Appends the closing Anthropic SSE events directly into `out`.
+pub fn appendAnthropicSseStop(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    output_tokens: usize,
+    stop_reason: []const u8,
+) !void {
+    var buf: [512]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
         "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
         .{ stop_reason, output_tokens },
-    );
+    ));
+}
+
+pub fn formatAnthropicSseStop(allocator: std.mem.Allocator, output_tokens: usize, stop_reason: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try appendAnthropicSseStop(allocator, &out, output_tokens, stop_reason);
+    return try out.toOwnedSlice(allocator);
 }
 
 test "OpenAI chat/completions + multimodal + Anthropic messages parsing & SSE formatting" {

@@ -3,7 +3,8 @@ const linux = std.os.linux;
 const build_options = @import("build_options");
 const BLIT_COPY_RDNA2_HSACO: []const u8 = @embedFile("blit_copy_rdna2_hsaco");
 const BLIT_COPY_RDNA3_HSACO: []const u8 = @embedFile("blit_copy_rdna3_hsaco");
-const BLIT_STAGE_BYTES: usize = 16 * 1024 * 1024;
+const BLIT_HALF_BYTES: usize = 16 * 1024 * 1024;
+const BLIT_STAGE_BYTES: usize = 2 * BLIT_HALF_BYTES;
 const BlitCopyArgs = extern struct {
     dst_va: u64,
     src_va: u64,
@@ -32,8 +33,8 @@ const HSA_FENCE_SCOPE_SYSTEM: u16 = 2;
 fn buildDispatchHeader(opts: hal.DispatchOpts, acq: hal.FenceScope, rel: hal.FenceScope) u16 {
     var header: u16 = HSA_PACKET_TYPE_KERNEL_DISPATCH;
     if (opts.barrier) header |= @as(u16, 1) << HSA_PACKET_HEADER_BARRIER_SHIFT;
-    header |= @as(u16, @intFromEnum(acq)) << HSA_PACKET_HEADER_SCACQUIRE_SHIFT;
-    header |= @as(u16, @intFromEnum(rel)) << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
+    header |= @as(u16, @backingInt(acq)) << HSA_PACKET_HEADER_SCACQUIRE_SHIFT;
+    header |= @as(u16, @backingInt(rel)) << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
     return header;
 }
 
@@ -451,7 +452,7 @@ const DeviceCtx = struct {
     small_bar: bool = false,
     blit_poisoned: bool = false,
     blit_queue: ?hal.QueueHandle = null,
-    blit_sig: ?hal.Signal = null,
+    blit_sigs: [2]?hal.Signal = .{ null, null },
     blit_stage: ?hal.GpuBuf = null,
     blit_kernel: ?hal.KernelDesc = null,
     blit_batch_kernel: ?hal.KernelDesc = null,
@@ -476,6 +477,9 @@ const QueueCtx = struct {
 
 const LoadedModule = struct {
     dev_idx: u32,
+    host_code: bool,
+    elf_len: usize,
+    sha256: [32]u8,
     vram_buf: hal.GpuBuf,
     parsed: elf_hsaco.ParsedElf,
 };
@@ -487,9 +491,8 @@ pub const KfdAql = struct {
     devs: [8]DeviceCtx = undefined,
     queues: std.ArrayList(?QueueCtx) = .empty,
     modules: std.ArrayList(LoadedModule) = .empty,
-    kernels: std.ArrayList(hal.KernelDesc) = .empty,
     peer_maps: std.AutoHashMapUnmanaged(u64, u8) = .empty,
-    host_write_gen: u64 = 1,
+    host_write_gen: std.atomic.Value(u64) = .init(1),
     arch_filter_gfx: ?u32 = null,
 
     pub fn create(allocator: std.mem.Allocator) hal.Error!*KfdAql {
@@ -754,7 +757,6 @@ pub const KfdAql = struct {
             }
         }
         self.queues.deinit(self.allocator);
-        self.kernels.deinit(self.allocator);
         for (self.modules.items) |*m| {
             self.freeMemInternal(m.vram_buf);
             m.parsed.deinit(self.allocator);
@@ -1109,6 +1111,16 @@ pub const KfdAql = struct {
 
     fn loadModuleInternal(self: *KfdAql, dev: u32, elf_bytes: []const u8, host_code: bool) hal.Error!hal.ModuleHandle {
         if (dev >= self.num_devs) return error.InvalidGpu;
+        var digest: [32]u8 = undefined;
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update(elf_bytes);
+        hasher.final(&digest);
+        for (self.modules.items, 0..) |m, idx| {
+            if (m.dev_idx == dev and m.host_code == host_code and m.elf_len == elf_bytes.len and std.mem.eql(u8, &m.sha256, &digest)) {
+                return .{ .dev_idx = dev, .idx = idx };
+            }
+        }
+
         var parsed = elf_hsaco.parseHsaco(self.allocator, elf_bytes) catch return error.InvalidElf;
         errdefer parsed.deinit(self.allocator);
 
@@ -1133,6 +1145,9 @@ pub const KfdAql = struct {
         const mod_idx = self.modules.items.len;
         self.modules.append(self.allocator, .{
             .dev_idx = dev,
+            .host_code = host_code,
+            .elf_len = elf_bytes.len,
+            .sha256 = digest,
             .vram_buf = code_buf,
             .parsed = parsed,
         }) catch return error.OutOfMemory;
@@ -1392,8 +1407,9 @@ pub const KfdAql = struct {
         const total_pkts = n_pkts + @as(usize, if (need_trailing_barrier) 1 else 0);
         try waitRingSpaceN(q, total_pkts);
 
-        const need_sys_acq = (q.seen_host_gen != self.host_write_gen) or (graph.patches.items.len > 0);
-        if (need_sys_acq) q.seen_host_gen = self.host_write_gen;
+        const hgen = self.host_write_gen.load(.acquire);
+        const need_sys_acq = (q.seen_host_gen != hgen) or (graph.patches.items.len > 0);
+        if (need_sys_acq) q.seen_host_gen = hgen;
 
         if (signal) |sig| {
             @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(sig.host_ptr.?))), 1, .release);
@@ -1468,9 +1484,11 @@ pub const KfdAql = struct {
             const ka_off = try g.allocKernarg(aligned_sz);
             const ka_va = g.kernarg_buf.va + ka_off;
             const ka_ptr = g.kernarg_buf.host_ptr.? + ka_off;
-            @memset(ka_ptr[0..aligned_sz], 0);
             if (kernarg_bytes.len > 0) {
                 @memcpy(ka_ptr[0..kernarg_bytes.len], kernarg_bytes);
+            }
+            if (aligned_sz > kernarg_bytes.len) {
+                @memset(ka_ptr[kernarg_bytes.len..aligned_sz], 0);
             }
             if (k.hidden_offset) |hid| {
                 const h: usize = hid;
@@ -1566,8 +1584,9 @@ pub const KfdAql = struct {
             pkt.completion_signal = 0;
         }
 
-        const acq: hal.FenceScope = opts.acquire orelse if (q.seen_host_gen != self.host_write_gen) .system else .agent;
-        if (acq == .system) q.seen_host_gen = self.host_write_gen;
+        const hgen = self.host_write_gen.load(.acquire);
+        const acq: hal.FenceScope = opts.acquire orelse if (q.seen_host_gen != hgen) .system else .agent;
+        if (acq == .system) q.seen_host_gen = hgen;
         const rel: hal.FenceScope = opts.release orelse if (signal != null) .system else .agent;
         const header = buildDispatchHeader(opts, acq, rel);
         @atomicStore(u16, &pkt.header, header, .release);
@@ -1632,7 +1651,7 @@ pub const KfdAql = struct {
         header |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
         @atomicStore(u16, &pkt.header, header, .release);
 
-        q.seen_host_gen = self.host_write_gen;
+        q.seen_host_gen = self.host_write_gen.load(.acquire);
         flushQueuePtr(q);
     }
 
@@ -1648,15 +1667,17 @@ pub const KfdAql = struct {
         _ = linux.clock_gettime(.MONOTONIC, &ts0);
         const t0_ns: i128 = @as(i128, ts0.sec) * 1_000_000_000 + ts0.nsec;
         var last_poke_ns: i128 = t0_ns;
+        var elapsed_ns: i128 = 0;
         var spin_i: u32 = 0;
 
         while (true) {
             if (@atomicLoad(i64, val_ptr, .acquire) == 0) return;
-            if ((spin_i & 255) == 0) {
+            if (elapsed_ns >= 64_000 or (spin_i & 255) == 0) {
                 var ts1: linux.timespec = undefined;
                 _ = linux.clock_gettime(.MONOTONIC, &ts1);
                 const t1_ns: i128 = @as(i128, ts1.sec) * 1_000_000_000 + ts1.nsec;
-                if (t1_ns - t0_ns >= @as(i128, timeout_ns)) {
+                elapsed_ns = t1_ns - t0_ns;
+                if (elapsed_ns >= @as(i128, timeout_ns)) {
                     if (q_handle.idx < self.queues.items.len) {
                         if (self.queues.items[q_handle.idx]) |q| {
                             const rp: *const volatile u64 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0x80));
@@ -1704,8 +1725,15 @@ pub const KfdAql = struct {
                     last_poke_ns = t1_ns;
                 }
             }
-            spin_i +%= 1;
-            std.atomic.spinLoopHint();
+            if (elapsed_ns < 64_000) {
+                spin_i +%= 1;
+                std.atomic.spinLoopHint();
+            } else if (elapsed_ns < 500_000) {
+                std.Thread.yield() catch {};
+            } else {
+                const req = linux.timespec{ .sec = 0, .nsec = 50_000 };
+                _ = linux.nanosleep(&req, null);
+            }
         }
     }
 
@@ -1722,7 +1750,10 @@ pub const KfdAql = struct {
         errdefer self.freeMemInternal(stage);
         const q = try createQueue(self, dev, .normal);
         errdefer self.destroyQueueInternal(q.idx);
-        const sig = try allocSignal(self, dev);
+        const sig0 = try allocSignal(self, dev);
+        errdefer freeSignal(self, dev, sig0);
+        const sig1 = try allocSignal(self, dev);
+        errdefer freeSignal(self, dev, sig1);
         const mod = try self.loadModuleInternal(dev, blit_bytes, true);
         const kernel = try getKernel(self, mod, "hix2_blit_copy");
         const batch_kernel = try getKernel(self, mod, "hix2_blit_batch");
@@ -1731,16 +1762,15 @@ pub const KfdAql = struct {
         self.devs[dev].blit_batch_kernel = batch_kernel;
         self.devs[dev].blit_stage = stage;
         self.devs[dev].blit_queue = q;
-        self.devs[dev].blit_sig = sig;
+        self.devs[dev].blit_sigs = .{ sig0, sig1 };
     }
 
-    fn runBlit(self: *KfdAql, dev: u32, dst_va: u64, src_va: u64, nbytes: usize) hal.Error!void {
+    fn launchBlit(self: *KfdAql, dev: u32, dst_va: u64, src_va: u64, nbytes: usize, sig_ptr: *hal.Signal) hal.Error!void {
         if (nbytes == 0) return;
         const d = &self.devs[dev];
         if (d.blit_poisoned) return error.Timeout;
         const q = d.blit_queue orelse return error.InvalidGpu;
         const k = d.blit_kernel orelse return error.KernelNotFound;
-        const sig_ptr = &(d.blit_sig orelse return error.InvalidGpu);
         const args = BlitCopyArgs{
             .dst_va = dst_va,
             .src_va = src_va,
@@ -1748,7 +1778,12 @@ pub const KfdAql = struct {
         };
         const n_work: usize = if (((dst_va | src_va) & 15) == 0) (nbytes + 15) / 16 else nbytes;
         const blocks: u32 = @intCast(@min(@max((n_work + 255) / 256, 1), 1024));
-        try submitKernelEx(self, q, k, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig_ptr, .{ .acquire = .system, .release = .system });
+        try submitKernelEx(self, q, k, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig_ptr, .{ .acquire = .system, .release = .system, .flush_doorbell = true });
+    }
+
+    fn waitBlit(self: *KfdAql, dev: u32, sig_ptr: *hal.Signal) hal.Error!void {
+        const d = &self.devs[dev];
+        const q = d.blit_queue orelse return error.InvalidGpu;
         waitSignal(self, q, sig_ptr, 30_000_000_000) catch |err| {
             d.blit_poisoned = true;
             self.destroyQueueInternal(q.idx);
@@ -1759,31 +1794,108 @@ pub const KfdAql = struct {
 
     fn blitTransfer(self: *KfdAql, buf: hal.GpuBuf, offset: usize, src: ?[]const u8, dst: ?[]u8) hal.Error!void {
         if (buf.dev_idx >= self.num_devs) return error.InvalidGpu;
-        if (self.devs[buf.dev_idx].blit_poisoned) return error.Timeout;
+        const d = &self.devs[buf.dev_idx];
+        if (d.blit_poisoned) return error.Timeout;
         const len = if (src) |s| s.len else dst.?.len;
+        if (len == 0) return;
         try self.ensureBlitReady(buf.dev_idx);
-        const stage = self.devs[buf.dev_idx].blit_stage orelse return error.OutOfMemory;
+        const stage = d.blit_stage orelse return error.OutOfMemory;
         const stage_ptr = stage.host_ptr orelse return error.Unsupported;
-        var pos: usize = 0;
-        while (pos < len) {
-            const chunk = @min(len - pos, BLIT_STAGE_BYTES);
+        const sig0_ptr = &(d.blit_sigs[0] orelse return error.InvalidGpu);
+
+        // Single-chunk fast path (<= 16 MiB)
+        if (len <= BLIT_HALF_BYTES) {
             if (src) |s| {
-                @memcpy(stage_ptr[0..chunk], s[pos .. pos + chunk]);
+                @memcpy(stage_ptr[0..len], s);
                 asm volatile ("mfence" ::: .{ .memory = true });
-                try self.runBlit(buf.dev_idx, buf.va + offset + pos, stage.va, chunk);
+                try self.launchBlit(buf.dev_idx, buf.va + offset, stage.va, len, sig0_ptr);
+                try self.waitBlit(buf.dev_idx, sig0_ptr);
             } else {
-                try self.runBlit(buf.dev_idx, stage.va, buf.va + offset + pos, chunk);
+                try self.launchBlit(buf.dev_idx, stage.va, buf.va + offset, len, sig0_ptr);
+                try self.waitBlit(buf.dev_idx, sig0_ptr);
                 asm volatile ("lfence" ::: .{ .memory = true });
-                @memcpy(dst.?[pos .. pos + chunk], stage_ptr[0..chunk]);
+                @memcpy(dst.?, stage_ptr[0..len]);
             }
-            pos += chunk;
+            return;
+        }
+
+        // Double-buffered pipeline (> 16 MiB): overlap host @memcpy with GPU blit across 2x 16 MiB halves.
+        const sig1_ptr = &(d.blit_sigs[1] orelse return error.InvalidGpu);
+        const sigs = [2]*hal.Signal{ sig0_ptr, sig1_ptr };
+        var in_flight: [2]bool = .{ false, false };
+        errdefer for (0..2) |h| {
+            if (in_flight[h]) self.waitBlit(buf.dev_idx, sigs[h]) catch {};
+        };
+
+        if (src) |s| {
+            var pos: usize = 0;
+            var half: usize = 0;
+            while (pos < len) {
+                if (in_flight[half]) {
+                    try self.waitBlit(buf.dev_idx, sigs[half]);
+                    in_flight[half] = false;
+                }
+                const chunk = @min(len - pos, BLIT_HALF_BYTES);
+                const half_off = half * BLIT_HALF_BYTES;
+                @memcpy(stage_ptr[half_off .. half_off + chunk], s[pos .. pos + chunk]);
+                asm volatile ("mfence" ::: .{ .memory = true });
+                try self.launchBlit(buf.dev_idx, buf.va + offset + pos, stage.va + half_off, chunk, sigs[half]);
+                in_flight[half] = true;
+                pos += chunk;
+                half ^= 1;
+            }
+            for (0..2) |h| {
+                if (in_flight[h]) {
+                    try self.waitBlit(buf.dev_idx, sigs[h]);
+                    in_flight[h] = false;
+                }
+            }
+        } else {
+            const out_dst = dst.?;
+            const first_chunk = @min(len, BLIT_HALF_BYTES);
+            try self.launchBlit(buf.dev_idx, stage.va, buf.va + offset, first_chunk, sigs[0]);
+            var pending_pos: [2]usize = .{ 0, 0 };
+            var pending_len: [2]usize = .{ first_chunk, 0 };
+            in_flight[0] = true;
+            var pos: usize = first_chunk;
+            var cur_half: usize = 0;
+            while (pos < len) {
+                const next_half = cur_half ^ 1;
+                const next_chunk = @min(len - pos, BLIT_HALF_BYTES);
+                const next_off = next_half * BLIT_HALF_BYTES;
+                try self.launchBlit(buf.dev_idx, stage.va + next_off, buf.va + offset + pos, next_chunk, sigs[next_half]);
+                pending_pos[next_half] = pos;
+                pending_len[next_half] = next_chunk;
+                in_flight[next_half] = true;
+                pos += next_chunk;
+
+                try self.waitBlit(buf.dev_idx, sigs[cur_half]);
+                in_flight[cur_half] = false;
+                asm volatile ("lfence" ::: .{ .memory = true });
+                const cur_off = cur_half * BLIT_HALF_BYTES;
+                @memcpy(
+                    out_dst[pending_pos[cur_half] .. pending_pos[cur_half] + pending_len[cur_half]],
+                    stage_ptr[cur_off .. cur_off + pending_len[cur_half]],
+                );
+                cur_half = next_half;
+            }
+            if (in_flight[cur_half]) {
+                try self.waitBlit(buf.dev_idx, sigs[cur_half]);
+                in_flight[cur_half] = false;
+                asm volatile ("lfence" ::: .{ .memory = true });
+                const cur_off = cur_half * BLIT_HALF_BYTES;
+                @memcpy(
+                    out_dst[pending_pos[cur_half] .. pending_pos[cur_half] + pending_len[cur_half]],
+                    stage_ptr[cur_off .. cur_off + pending_len[cur_half]],
+                );
+            }
         }
     }
 
     fn copyH2DInternal(self: *KfdAql, buf: hal.GpuBuf, offset: usize, src: []const u8) hal.Error!void {
         if (offset + src.len > buf.size) return error.OutOfMemory;
         if (src.len == 0) return;
-        self.host_write_gen +%= 1;
+        _ = self.host_write_gen.fetchAdd(1, .release);
         if (buf.host_ptr) |hp| {
             @memcpy(hp[offset .. offset + src.len], src);
             asm volatile ("sfence" ::: .{ .memory = true });
@@ -1837,8 +1949,12 @@ pub const KfdAql = struct {
             .nbytes = @intCast(nbytes),
         };
         const n_work: usize = if (((dst_va | src_va) & 15) == 0) (nbytes + 15) / 16 else nbytes;
-        const blocks: u32 = @intCast(@min(@max((n_work + 255) / 256, 1), 32));
-        try submitKernelEx(ctx, q_handle, k, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), signal, .{ .acquire = .system, .release = .system });
+        const blocks: u32 = @intCast(@min(@max((n_work + 255) / 256, 1), 1024));
+        try submitKernelEx(ctx, q_handle, k, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), signal, .{
+            .acquire = .system,
+            .release = .system,
+            .flush_doorbell = (signal != null),
+        });
     }
 
     fn submitCopyBatchAsync(

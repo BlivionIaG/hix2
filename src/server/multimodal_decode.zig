@@ -62,27 +62,98 @@ fn sinc(x: f64) f64 {
     return @sin(std.math.pi * x) / (std.math.pi * x);
 }
 
-/// Windowed-sinc resample of mono f32 samples from `rate` to 16 kHz.
+fn fillSincPhaseTaps(dst: []f64, frac: f64, fc: f64, half_w: f64, k_half: i64) void {
+    var k: i64 = -k_half;
+    var idx: usize = 0;
+    while (k <= k_half) : ({
+        k += 1;
+        idx += 1;
+    }) {
+        const x = @as(f64, @floatFromInt(k)) - frac;
+        if (@abs(x) >= half_w) {
+            dst[idx] = 0.0;
+        } else {
+            const win = 0.5 + 0.5 * @cos(std.math.pi * x / half_w);
+            dst[idx] = fc * sinc(x * fc) * win;
+        }
+    }
+}
+
+/// Windowed-sinc resample of mono f32 samples from `rate` to 16 kHz using a precomputed polyphase filter table.
 pub fn resampleTo16k(allocator: std.mem.Allocator, in: []const f32, rate: u32) ![]f32 {
     if (rate == audio_sample_rate) return allocator.dupe(f32, in);
     const ratio = @as(f64, @floatFromInt(rate)) / @as(f64, audio_sample_rate);
     const n_out: usize = @intFromFloat(@floor(@as(f64, @floatFromInt(in.len)) / ratio));
     const out = try allocator.alloc(f32, n_out);
+    if (n_out == 0 or in.len == 0) {
+        @memset(out, 0);
+        return out;
+    }
     errdefer allocator.free(out);
+
     const fc: f64 = @min(1.0, 1.0 / ratio); // low-pass at the lower Nyquist
     const half_w: f64 = 16.0 / fc;
+    const k_half: i64 = @intFromFloat(@ceil(half_w));
+    const n_taps: usize = @intCast(2 * k_half + 1);
+    const in_len_i64: i64 = @intCast(in.len);
+
+    const g = std.math.gcd(rate, audio_sample_rate);
+    const p_rat: usize = rate / g;
+    const q_rat: usize = audio_sample_rate / g;
+
+    if (q_rat <= 512) {
+        const table = try allocator.alloc(f64, q_rat * n_taps);
+        defer allocator.free(table);
+        for (0..q_rat) |ph| {
+            const frac = @as(f64, @floatFromInt(ph)) / @as(f64, @floatFromInt(q_rat));
+            fillSincPhaseTaps(table[ph * n_taps ..][0..n_taps], frac, fc, half_w, k_half);
+        }
+        for (out, 0..) |*o, i| {
+            const num = i * p_rat;
+            const base: i64 = @intCast(num / q_rat);
+            const ph = num % q_rat;
+            const taps = table[ph * n_taps ..][0..n_taps];
+            const j_lo = @max(@as(i64, 0), base - k_half);
+            const j_hi = @min(in_len_i64 - 1, base + k_half);
+            var acc: f64 = 0;
+            var wsum: f64 = 0;
+            var j = j_lo;
+            while (j <= j_hi) : (j += 1) {
+                const w = taps[@intCast(j - base + k_half)];
+                acc += w * in[@intCast(j)];
+                wsum += w;
+            }
+            o.* = if (wsum != 0) @floatCast(acc / wsum) else 0;
+        }
+        return out;
+    }
+
+    const n_phases: usize = 1024;
+    const table = try allocator.alloc(f64, (n_phases + 1) * n_taps);
+    defer allocator.free(table);
+    for (0..n_phases + 1) |ph| {
+        const frac = @as(f64, @floatFromInt(ph)) / @as(f64, @floatFromInt(n_phases));
+        fillSincPhaseTaps(table[ph * n_taps ..][0..n_taps], frac, fc, half_w, k_half);
+    }
+    const n_phases_f: f64 = @floatFromInt(n_phases);
     for (out, 0..) |*o, i| {
         const pos = @as(f64, @floatFromInt(i)) * ratio;
-        const lo: i64 = @intFromFloat(@ceil(pos - half_w));
-        const hi: i64 = @intFromFloat(@floor(pos + half_w));
+        const base_f = @floor(pos);
+        const base: i64 = @intFromFloat(base_f);
+        const frac = pos - base_f;
+        const scaled = frac * n_phases_f;
+        const ph0: usize = @min(n_phases - 1, @as(usize, @intFromFloat(@floor(scaled))));
+        const alpha = scaled - @as(f64, @floatFromInt(ph0));
+        const t0 = table[ph0 * n_taps ..][0..n_taps];
+        const t1 = table[(ph0 + 1) * n_taps ..][0..n_taps];
+        const j_lo = @max(@as(i64, 0), base - k_half);
+        const j_hi = @min(in_len_i64 - 1, base + k_half);
         var acc: f64 = 0;
         var wsum: f64 = 0;
-        var j = lo;
-        while (j <= hi) : (j += 1) {
-            if (j < 0 or j >= @as(i64, @intCast(in.len))) continue;
-            const x = (@as(f64, @floatFromInt(j)) - pos);
-            const win = 0.5 + 0.5 * @cos(std.math.pi * x / half_w);
-            const w = fc * sinc(x * fc) * win;
+        var j = j_lo;
+        while (j <= j_hi) : (j += 1) {
+            const k_idx: usize = @intCast(j - base + k_half);
+            const w = t0[k_idx] + alpha * (t1[k_idx] - t0[k_idx]);
             acc += w * in[@intCast(j)];
             wsum += w;
         }
@@ -150,11 +221,19 @@ pub fn pcmToMono16k(allocator: std.mem.Allocator, bytes: []const u8, is_float: b
 }
 
 pub fn decodeBase64(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    if (std.mem.indexOfAny(u8, input, " \t\r\n") == null) {
+        const dec_len = try std.base64.standard.Decoder.calcSizeForSlice(input);
+        const out = try allocator.alloc(u8, dec_len);
+        errdefer allocator.free(out);
+        try std.base64.standard.Decoder.decode(out, input);
+        return out;
+    }
     var clean = std.ArrayList(u8).empty;
     defer clean.deinit(allocator);
+    try clean.ensureTotalCapacity(allocator, input.len);
     for (input) |c| {
         if (c == ' ' or c == '\r' or c == '\n' or c == '\t') continue;
-        try clean.append(allocator, c);
+        clean.appendAssumeCapacity(c);
     }
     const dec_len = try std.base64.standard.Decoder.calcSizeForSlice(clean.items);
     const out = try allocator.alloc(u8, dec_len);
@@ -1176,20 +1255,42 @@ test "base64, checkerboard alpha, PPM decode, and 40x40 -1 cell padding" {
     // Minimal valid 8x8 1-component DC-only grayscale baseline JPEG (value 200 across all pixels)
     const min_gray_jpeg = [_]u8{
         0xFF, 0xD8,
-        0xFF, 0xDB, 0x00, 0x43, 0x00,
+        0xFF, 0xDB,
+        0x00, 0x43,
+        0x00,
     } ++ @as([64]u8, @splat(1)) ++ [_]u8{
         0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
-        0xFF, 0xC4, 0x00, 0x15, 0x00,
-        0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xFF, 0xC4, 0x00, 0x15, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x0A, // code 0 -> cat 0, code 10 -> cat 10 (576 = 72*8)
-        0xFF, 0xC4, 0x00, 0x14, 0x10,
-        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xFF, 0xC4,
+        0x00, 0x14,
+        0x10, 0x01,
+        0x00, 0x00,
+        0x00, 0x00,
+        0x00, 0x00,
+        0x00, 0x00,
+        0x00, 0x00,
+        0x00, 0x00,
+        0x00, 0x00,
+        0x00,
         0x00, // code 0 -> EOB
-        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+        0xFF,
+        0xDA,
+        0x00,
+        0x08,
+        0x01,
+        0x01,
+        0x00,
+        0x00,
+        0x3F,
+        0x00,
         // DC = 576 = 72 * 8 => +72 => 128 + 72 = 200: bits 1,0 (cat=10), then 1001000000 (10 bits), then 0 (EOB):
         // bits: 1 0 1 0 0 1 0 0 | 0 0 0 0 0 0 0 0 = 0xA4 0x00
-        0xA4, 0x00,
-        0xFF, 0xD9,
+        0xA4,
+        0x00,
+        0xFF,
+        0xD9,
     };
     var gimg = try decodeImageBytesOpts(allocator, &min_gray_jpeg, false);
     defer gimg.deinit();
@@ -1208,4 +1309,63 @@ test "base64, checkerboard alpha, PPM decode, and 40x40 -1 cell padding" {
     try std.testing.expectEqual(@as(u32, 320), pimg.width);
     try std.testing.expectEqual(@as(u32, 240), pimg.height);
     try std.testing.expectEqualSlices(u8, src_rgb, pimg.rgb);
+}
+
+fn resampleTo16kDirectRef(allocator: std.mem.Allocator, in: []const f32, rate: u32) ![]f32 {
+    if (rate == audio_sample_rate) return allocator.dupe(f32, in);
+    const ratio = @as(f64, @floatFromInt(rate)) / @as(f64, audio_sample_rate);
+    const n_out: usize = @intFromFloat(@floor(@as(f64, @floatFromInt(in.len)) / ratio));
+    const out = try allocator.alloc(f32, n_out);
+    errdefer allocator.free(out);
+    const fc: f64 = @min(1.0, 1.0 / ratio);
+    const half_w: f64 = 16.0 / fc;
+    for (out, 0..) |*o, i| {
+        const pos = @as(f64, @floatFromInt(i)) * ratio;
+        const lo: i64 = @intFromFloat(@ceil(pos - half_w));
+        const hi: i64 = @intFromFloat(@floor(pos + half_w));
+        var acc: f64 = 0;
+        var wsum: f64 = 0;
+        var j = lo;
+        while (j <= hi) : (j += 1) {
+            if (j < 0 or j >= @as(i64, @intCast(in.len))) continue;
+            const x = (@as(f64, @floatFromInt(j)) - pos);
+            const win = 0.5 + 0.5 * @cos(std.math.pi * x / half_w);
+            const w = fc * sinc(x * fc) * win;
+            acc += w * in[@intCast(j)];
+            wsum += w;
+        }
+        o.* = if (wsum != 0) @floatCast(acc / wsum) else 0;
+    }
+    return out;
+}
+
+test "resampleTo16k polyphase sinc table matches direct sinc formula (rel_l2 < 1e-5)" {
+    const allocator = std.testing.allocator;
+    const rates = [_]u32{ 48000, 44100, 24000, 22050, 44101 };
+    for (rates) |rate| {
+        const n_in: usize = rate / 10; // 100 ms
+        const in_buf = try allocator.alloc(f32, n_in);
+        defer allocator.free(in_buf);
+        const rf: f64 = @floatFromInt(rate);
+        for (in_buf, 0..) |*s, idx| {
+            const t = @as(f64, @floatFromInt(idx)) / rf;
+            s.* = @floatCast(0.6 * @sin(2.0 * std.math.pi * 440.0 * t) + 0.3 * @cos(2.0 * std.math.pi * 1230.0 * t));
+        }
+
+        const got = try resampleTo16k(allocator, in_buf, rate);
+        defer allocator.free(got);
+        const ref = try resampleTo16kDirectRef(allocator, in_buf, rate);
+        defer allocator.free(ref);
+        try std.testing.expectEqual(ref.len, got.len);
+
+        var diff_sq: f64 = 0.0;
+        var ref_sq: f64 = 0.0;
+        for (got, ref) |g, r| {
+            const d = @as(f64, g) - @as(f64, r);
+            diff_sq += d * d;
+            ref_sq += @as(f64, r) * @as(f64, r);
+        }
+        const rel_l2 = @sqrt(diff_sq / ref_sq);
+        try std.testing.expect(rel_l2 < 1e-5);
+    }
 }

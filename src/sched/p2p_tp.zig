@@ -228,7 +228,7 @@ pub const TpGroup = struct {
                     .dtype = if (elem_bytes == 2) 0 else 1,
                     .pad = 0,
                 };
-                try self.device.submitKernel(q, kern, .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig);
+                try self.device.submitKernelEx(q, kern, .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, .{ .flush_doorbell = true });
             }
             if (sync_host) {
                 for (0..self.world) |r| {
@@ -310,7 +310,7 @@ pub const TpGroup = struct {
                 .vocab_offset = vocab_offsets[r],
                 .pad = 0,
             };
-            try self.device.submitKernel(q, self.argmax_f32[r], .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig);
+            try self.device.submitKernelEx(q, self.argmax_f32[r], .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, .{ .flush_doorbell = true });
         }
         if (sync_host) {
             for (0..self.world) |r| {
