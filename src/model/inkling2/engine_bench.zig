@@ -24,7 +24,13 @@ pub fn runSchedulerBenchSuite(
     out: anytype,
 ) !void {
     {
-        var eng = try ContinuousBatchEngine.init(allocator, device, q, mem_kind, .int8_per32, p3_k, bk, vk);
+        var eng = try ContinuousBatchEngine.initWithConfig(allocator, device, q, mem_kind, .{
+            .kv_mode = .int8_per32,
+            .dense_mode = .fp16,
+            .prefill_chunk = 512,
+            .blocks_per_visit = 256,
+            .max_seq_len = 2048,
+        }, p3_k, bk, vk);
         defer eng.deinit();
 
     const free_at_start = eng.m.pager.freeBlocksRemaining(5);
@@ -56,9 +62,44 @@ pub fn runSchedulerBenchSuite(
     }
     try std.testing.expectEqual(@as(usize, 6), cold_b.items.len);
 
-    // 2. Warm prompt_a to populate RadixTree, then fire 4 concurrent prompt_b clones concurrently
-    //    verifying RadixTree hit, exact token parity vs cold_b, and L3 shared-prefix decode!
+    // 2. Warm prompt_a to populate RadixTree, verify solo warm parity on prompt_b,
+    //    then re-warm prompt_a and fire 4 concurrent prompt_b clones verifying RadixTree hit,
+    //    exact token parity vs cold_b, and L3 shared-prefix decode!
     {
+        var warm_a0 = std.ArrayList(u32).empty;
+        defer warm_a0.deinit(allocator);
+        const id_a0 = try eng.enqueue(&prompt_a, &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);
+        while (try eng.step()) {
+            const ds = try eng.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| {
+                if (d.req_id == id_a0) try warm_a0.append(allocator, d.token_id);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 4), warm_a0.items.len);
+
+        var warm_solo_b = std.ArrayList(u32).empty;
+        defer warm_solo_b.deinit(allocator);
+        const hits_s0 = eng.total_radix_hits;
+        const id_sb = try eng.enqueue(&prompt_b, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
+        while (try eng.step()) {
+            const ds = try eng.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| {
+                if (d.req_id == id_sb) try warm_solo_b.append(allocator, d.token_id);
+            }
+        }
+        const solo_hit = eng.total_radix_hits > hits_s0;
+        const solo_eq = std.mem.eql(u32, warm_solo_b.items, cold_b.items);
+        if (!solo_hit or !solo_eq) {
+            try out.print("[DIAG] sched_radix_solo_b: hit={} eq={} cold={any} solo={any}\n", .{
+                solo_hit, solo_eq, cold_b.items, warm_solo_b.items,
+            });
+            try out.flush();
+            return error.VerificationFailed;
+        }
+        eng.clearRadixCache();
+
         var warm_a = std.ArrayList(u32).empty;
         defer warm_a.deinit(allocator);
         const id_a = try eng.enqueue(&prompt_a, &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);
@@ -199,6 +240,7 @@ pub fn runSchedulerBenchSuite(
     {
         var eng2 = try ContinuousBatchEngine.initWithConfig(allocator, device, q, mem_kind, .{
             .kv_mode = .int8_per32,
+            .dense_mode = .fp16,
             .max_active_seqs = 8,
             .max_snapshots = 2,
             .prefill_chunk = 128,
@@ -271,6 +313,7 @@ pub fn runSchedulerBenchSuite(
     {
         var eng3 = try ContinuousBatchEngine.initWithConfig(allocator, device, q, mem_kind, .{
             .kv_mode = .int8_per32,
+            .dense_mode = .fp16,
             .max_active_seqs = 4,
             .max_snapshots = 2,
             .prefill_chunk = 128,
@@ -317,6 +360,9 @@ pub fn runSchedulerBenchSuite(
         for (0..4) |ri| {
             ids_s3[ri] = try eng3.enqueue(prompts_s3[ri], &.{}, .{ .max_tokens = 8, .temperature = 0.0 }, null);
         }
+        var prev_in_slot = [4]bool{ false, false, false, false };
+        var preempt_ks: [4][8]usize = @splat(@splat(0));
+        var preempt_n = [4]usize{ 0, 0, 0, 0 };
         while (try eng3.step()) {
             const ds = try eng3.takeDeltas(allocator);
             defer allocator.free(ds);
@@ -324,6 +370,22 @@ pub fn runSchedulerBenchSuite(
                 for (0..4) |ri| {
                     if (d.req_id == ids_s3[ri]) try gots_s3[ri].append(allocator, d.token_id);
                 }
+            }
+            for (0..4) |ri| {
+                var now_in_slot = false;
+                for (eng3.slots) |sl| {
+                    if (sl.in_use and sl.req_id == ids_s3[ri]) {
+                        now_in_slot = true;
+                        break;
+                    }
+                }
+                if (prev_in_slot[ri] and !now_in_slot and gots_s3[ri].items.len < 8) {
+                    if (preempt_n[ri] < preempt_ks[ri].len) {
+                        preempt_ks[ri][preempt_n[ri]] = gots_s3[ri].items.len;
+                        preempt_n[ri] += 1;
+                    }
+                }
+                prev_in_slot[ri] = now_in_slot;
             }
         }
         eng3.clearRadixCache();
@@ -339,32 +401,40 @@ pub fn runSchedulerBenchSuite(
             }
             if (!std.mem.eql(u32, gots_s3[ri].items, colds_s3[ri].items)) {
                 // Mid-decode preemption moves k generated tokens from decode into requeued prefill;
-                // verify pre-preemption tokens match cold[0..k] and post-preemption match a cold requeue oracle bit-for-bit.
-                var k: usize = 0;
-                while (k < gots_s3[ri].items.len and gots_s3[ri].items[k] == colds_s3[ri].items[k]) : (k += 1) {}
-                if (k == 0) {
-                    try out.print("FAIL Gate S3 parity req {d}: k=0 cold={any} got={any}\n", .{ ri, colds_s3[ri].items, gots_s3[ri].items });
+                // verify pre-preemption tokens match cold[0..k0] and each post-preemption segment matches a cold requeue oracle bit-for-bit.
+                if (preempt_n[ri] == 0) {
+                    try out.print("FAIL Gate S3 unpreempted mismatch req {d}: cold={any} got={any}\n", .{ ri, colds_s3[ri].items, gots_s3[ri].items });
                     return error.VerificationFailed;
                 }
-                eng3.clearRadixCache();
-                const req_p = try allocator.alloc(u32, prompts_s3[ri].len + k);
-                defer allocator.free(req_p);
-                @memcpy(req_p[0..prompts_s3[ri].len], prompts_s3[ri]);
-                @memcpy(req_p[prompts_s3[ri].len..], gots_s3[ri].items[0..k]);
-                var req_oracle = std.ArrayList(u32).empty;
-                defer req_oracle.deinit(allocator);
-                const oid = try eng3.enqueue(req_p, &.{}, .{ .max_tokens = @intCast(colds_s3[ri].items.len - k), .temperature = 0.0 }, null);
-                while (try eng3.step()) {
-                    const ds = try eng3.takeDeltas(allocator);
-                    defer allocator.free(ds);
-                    for (ds) |d| {
-                        if (d.req_id == oid) try req_oracle.append(allocator, d.token_id);
+                const k0 = preempt_ks[ri][0];
+                if (!std.mem.eql(u32, gots_s3[ri].items[0..k0], colds_s3[ri].items[0..k0])) {
+                    try out.print("FAIL Gate S3 pre-preempt parity req {d} (k0={d}): cold={any} got={any}\n", .{ ri, k0, colds_s3[ri].items, gots_s3[ri].items });
+                    return error.VerificationFailed;
+                }
+                for (0..preempt_n[ri]) |j| {
+                    const seg_start = preempt_ks[ri][j];
+                    const seg_end = if (j + 1 < preempt_n[ri]) preempt_ks[ri][j + 1] else gots_s3[ri].items.len;
+                    if (seg_end <= seg_start) continue;
+                    eng3.clearRadixCache();
+                    const req_p = try allocator.alloc(u32, prompts_s3[ri].len + seg_start);
+                    defer allocator.free(req_p);
+                    @memcpy(req_p[0..prompts_s3[ri].len], prompts_s3[ri]);
+                    @memcpy(req_p[prompts_s3[ri].len..], gots_s3[ri].items[0..seg_start]);
+                    var req_oracle = std.ArrayList(u32).empty;
+                    defer req_oracle.deinit(allocator);
+                    const oid = try eng3.enqueue(req_p, &.{}, .{ .max_tokens = @intCast(seg_end - seg_start), .temperature = 0.0 }, null);
+                    while (try eng3.step()) {
+                        const ds = try eng3.takeDeltas(allocator);
+                        defer allocator.free(ds);
+                        for (ds) |d| {
+                            if (d.req_id == oid) try req_oracle.append(allocator, d.token_id);
+                        }
                     }
-                }
-                eng3.clearRadixCache();
-                if (!std.mem.eql(u32, gots_s3[ri].items[k..], req_oracle.items)) {
-                    try out.print("FAIL Gate S3 requeue parity req {d} (k={d}): oracle={any} got={any}\n", .{ ri, k, req_oracle.items, gots_s3[ri].items[k..] });
-                    return error.VerificationFailed;
+                    eng3.clearRadixCache();
+                    if (!std.mem.eql(u32, gots_s3[ri].items[seg_start..seg_end], req_oracle.items)) {
+                        try out.print("FAIL Gate S3 requeue parity req {d} (k={d}..{d}): oracle={any} got={any}\n", .{ ri, seg_start, seg_end, req_oracle.items, gots_s3[ri].items[seg_start..seg_end] });
+                        return error.VerificationFailed;
+                    }
                 }
             }
         }
@@ -465,7 +535,7 @@ pub fn runSchedulerBenchSuiteTp(
     out: anytype,
 ) !void {
     const w = gpu_list.len;
-    var eng = try ContinuousBatchEngine.initTp(
+    var eng = try ContinuousBatchEngine.initTpWithConfig(
         allocator,
         io,
         device,
@@ -475,14 +545,17 @@ pub fn runSchedulerBenchSuiteTp(
         mem_kind,
         null,
         null,
-        .int8_per32,
+        .{
+            .kv_mode = .int8_per32,
+            .dense_mode = .fp16,
+            .blocks_per_visit = 512,
+            .max_seq_len = 2048,
+        },
         gpu_list,
         p3_k,
         bk,
         vk,
         null,
-        512,
-        2048,
     );
     defer eng.deinit();
 

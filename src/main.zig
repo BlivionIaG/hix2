@@ -51,6 +51,7 @@ const vision = @import("model/inkling2/vision.zig");
 const vision_test = @import("model/inkling2/vision_test.zig");
 const cli_suites = @import("cli/suites.zig");
 const cli_serve = @import("cli/serve.zig");
+const cli_graphs_bench = @import("cli/graphs_bench.zig");
 
 const nowNs = util_mod.common.nowNs;
 
@@ -106,6 +107,7 @@ fn printUsage(out: anytype) !void {
         \\  --spec-steps <1..7>             Initial DSpark speculative draft tokens (env: HIX2_SPEC_STEPS, default: 3)
         \\  --vcn <auto|off>                VCN 3.0/4.0 hardware JPEG/MJPEG decode (env: HIX2_VCN, default: auto)
         \\  --megakernel <on|off>           Persistent 48-visit decode megakernel (env: HIX2_MEGAKERNEL, default: on)
+        \\  --graphs <on|off>               Reusable AQL command graph capture/replay (env: HIX2_GRAPHS, default: on)
         \\  --max-active-seqs <1..64>       Max concurrent scheduler slots (env: HIX2_MAX_ACTIVE_SEQS, default: 8)
         \\  --max-snapshots <0..128>        Radix prefix snapshot cache slots (env: HIX2_MAX_SNAPSHOTS, default: 16)
         \\  --prefill-chunk <32..2048>      Chunked prefill token budget (env: HIX2_PREFILL_CHUNK, default: 256 serve / 512 bench)
@@ -125,6 +127,7 @@ fn printUsage(out: anytype) !void {
         \\  --test-decode | --contract      Run 48-visit decode megakernel & determinism contract suite
         \\  --test-prefill                  Run sdot4 chunked prefill parity & latency suite
         \\  --concurrency | --bench-attn | --bench-decode-l3 | --vision | --bench-sched
+        \\  --test-graphs | --bench-16k1k
         \\  --test-spec [dspark] | --test-loader --model-dir <dir> | --test-real-inkling2 | --test-real-qwen4
         \\  --test-server | --test-p2p | --test-tp | --test-ebpf | --test-vpage | --test-kv-offload | --test-moe-offload | --test-hi2v5 | --test-qwen4 | --test-qwen4-e2e
         \\  --prefill-len <n> | --iters <n> | --ref <path>
@@ -198,6 +201,7 @@ pub fn main(init: std.process.Init) !void {
     var spec_steps: u32 = 3;
     var vcn_mode: continuous_batch.VcnMode = .auto;
     var enable_megakernel: bool = true;
+    var enable_graphs: bool = true;
     var max_active_seqs: usize = continuous_batch.DEFAULT_MAX_ACTIVE_SEQS;
     var max_snapshots: usize = continuous_batch.DEFAULT_MAX_SNAPSHOTS;
     var vision_max_cells_opt: ?usize = null;
@@ -216,6 +220,8 @@ pub fn main(init: std.process.Init) !void {
     var run_test_hi2v5 = false;
     var run_test_qwen4 = false;
     var run_test_qwen4_e2e = false;
+    var run_test_graphs = false;
+    var run_bench_16k1k = false;
 
     // Populate defaults from HIX2_* environment variables (CLI flags override these).
     const em = init.environ_map;
@@ -333,6 +339,9 @@ pub fn main(init: std.process.Init) !void {
     };
     if (em.get("HIX2_MEGAKERNEL")) |v| if (v.len > 0) {
         enable_megakernel = try parseBoolToggle(v);
+    };
+    if (em.get("HIX2_GRAPHS")) |v| if (v.len > 0) {
+        enable_graphs = try parseBoolToggle(v);
     };
     if (em.get("HIX2_MAX_ACTIVE_SEQS")) |v| if (v.len > 0) {
         const parsed = std.fmt.parseInt(usize, v, 10) catch return error.InvalidArgs;
@@ -569,6 +578,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--megakernel")) {
             const mv = arg_it.next() orelse return error.InvalidArgs;
             enable_megakernel = try parseBoolToggle(mv);
+        } else if (std.mem.eql(u8, arg, "--graphs")) {
+            const gv = arg_it.next() orelse return error.InvalidArgs;
+            enable_graphs = try parseBoolToggle(gv);
         } else if (std.mem.eql(u8, arg, "--max-active-seqs")) {
             const masv = arg_it.next() orelse return error.InvalidArgs;
             const parsed = try std.fmt.parseInt(usize, masv, 10);
@@ -627,17 +639,21 @@ pub fn main(init: std.process.Init) !void {
             run_test_qwen4 = true;
         } else if (std.mem.eql(u8, arg, "--test-qwen4-e2e")) {
             run_test_qwen4_e2e = true;
+        } else if (std.mem.eql(u8, arg, "--test-graphs")) {
+            run_test_graphs = true;
+        } else if (std.mem.eql(u8, arg, "--bench-16k1k")) {
+            run_bench_16k1k = true;
         } else {
             try out.print("Unknown argument: {s} (use --help)\n", .{arg});
             return error.InvalidArgs;
         }
     }
 
-    const run_smoke = explicit_smoke or (!run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_loader and pack_model_dir == null and test_hf_repo == null);
+    const run_smoke = explicit_smoke or (!run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_graphs and !run_bench_16k1k and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and !run_test_loader and pack_model_dir == null and test_hf_repo == null);
 
     if (test_hf_repo) |hf_repo| {
         try model_resolver.runHfSelfTest(allocator, io, em, hf_repo, revision_opt, hf_token_opt, cache_dir_opt, out);
-        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and pack_model_dir == null) {
+        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_graphs and !run_bench_16k1k and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e and pack_model_dir == null) {
             return;
         }
     }
@@ -653,7 +669,7 @@ pub fn main(init: std.process.Init) !void {
             try out.print("[prune] removed {d} safetensors file(s), freed {d} MiB\n", .{ st.files_removed, st.bytes_freed / (1024 * 1024) });
         }
         try out.flush();
-        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e) {
+        if (!run_smoke and !run_test_loader and !run_test_layer0 and !run_test_decode and !run_contract and !run_concurrency and !run_bench_attn and !run_bench_decode_l3 and !run_test_prefill and test_spec == null and !run_vision and !run_bench_sched and !run_test_graphs and !run_bench_16k1k and !run_test_server and !run_serve and !run_test_real_inkling2 and !run_test_real_qwen4 and !run_test_p2p and !run_test_tp and !run_test_ebpf and !run_test_vpage and !run_test_kv_offload and !run_test_moe_offload and !run_test_hi2v5 and !run_test_qwen4 and !run_test_qwen4_e2e) {
             return;
         }
         if (pack_file_path == null) pack_file_path = pout;
@@ -751,7 +767,7 @@ pub fn main(init: std.process.Init) !void {
     var fwht_scale_k_opt: ?hal.KernelDesc = null;
     var gemv_k_opt: ?hal.KernelDesc = null;
 
-    const need_p1b_or_later = run_test_layer0 or run_test_decode or run_test_prefill or run_contract or run_concurrency or run_bench_decode_l3 or (test_spec != null) or run_bench_sched or run_test_kv_offload or run_test_server or run_serve or run_test_real_inkling2 or run_test_real_qwen4;
+    const need_p1b_or_later = run_test_layer0 or run_test_decode or run_test_prefill or run_contract or run_concurrency or run_bench_decode_l3 or (test_spec != null) or run_bench_sched or run_test_graphs or run_bench_16k1k or run_test_kv_offload or run_test_server or run_serve or run_test_real_inkling2 or run_test_real_qwen4;
     if (run_smoke or need_p1b_or_later) {
         const fwht_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "fwht128_dpp.hsaco");
         const fwht_k = try device.getKernel(fwht_mod, "hix2_fwht128_f16");
@@ -933,7 +949,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        if (run_test_prefill or test_spec != null or run_bench_sched or run_test_kv_offload or run_test_server or run_serve or run_test_real_inkling2 or run_test_real_qwen4) {
+        if (run_test_prefill or test_spec != null or run_bench_sched or run_test_graphs or run_bench_16k1k or run_test_kv_offload or run_test_server or run_serve or run_test_real_inkling2 or run_test_real_qwen4) {
             var p3_k = try prefill.loadPhase3KernelsForDev(allocator, io, device, hsaco_dir, 0, false);
 
             if (run_test_prefill) {
@@ -964,7 +980,7 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
 
-            if (run_bench_sched or run_test_kv_offload or run_test_server or run_serve or run_test_real_inkling2 or run_test_real_qwen4) {
+            if (run_bench_sched or run_test_graphs or run_bench_16k1k or run_test_kv_offload or run_test_server or run_serve or run_test_real_inkling2 or run_test_real_qwen4) {
                 const bk_s = try batched_decode.loadBatchedDecodeKernelsForDev(allocator, io, device, hsaco_dir, 0, p3_k);
 
                 const vit_s_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_vit.hsaco");
@@ -995,6 +1011,12 @@ pub fn main(init: std.process.Init) !void {
                     } else {
                         try continuous_batch_bench.runSchedulerBenchSuite(allocator, device, q, p3_k, bk_s, vk_s, mem_kind, out);
                     }
+                }
+                if (run_test_graphs) {
+                    try cli_graphs_bench.runGraphsTestSuite(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, gpu_list.items, p3_k, bk_s, vk_s, out);
+                }
+                if (run_bench_16k1k) {
+                    try cli_graphs_bench.runBench16k1kSuite(allocator, io, device, q, &sig, hsaco_dir, mem_kind, p3_k, bk_s, vk_s, out);
                 }
                 var resolved_model_opt: ?model_resolver.ResolvedModel = null;
                 defer if (resolved_model_opt) |*rm| rm.deinit();
@@ -1093,6 +1115,7 @@ pub fn main(init: std.process.Init) !void {
                         .moe_offload_ram_mb = moe_offload_ram_mb,
                         .moe_offload_disk_path = moe_offload_disk_path,
                         .moe_lookahead = moe_lookahead,
+                        .enable_graphs = enable_graphs,
                         .max_conns = max_conns,
                         .max_header_kb = max_header_kb,
                         .max_body_mb = max_body_mb,
@@ -1126,6 +1149,7 @@ pub fn main(init: std.process.Init) !void {
                         .spec_steps = spec_steps,
                         .vcn_mode = vcn_mode,
                         .enable_megakernel = enable_megakernel,
+                        .enable_graphs = enable_graphs,
                         .max_active_seqs = max_active_seqs,
                         .max_snapshots = max_snapshots,
                         .prefill_chunk_opt = prefill_chunk_opt,
@@ -1268,6 +1292,7 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = hal;
+    _ = hal.aql_graph;
     _ = hip_thin;
     _ = arena;
     _ = hazards;

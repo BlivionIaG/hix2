@@ -108,6 +108,7 @@ pub const HipThin = struct {
     modules: std.ArrayList(HipModule) = .empty,
     functions: std.ArrayList(HipFunction) = .empty,
     streams: std.ArrayList(HipStream) = .empty,
+    capture_graphs: std.ArrayList(?*hal.AqlGraph) = .empty,
 
     pub fn create(allocator: std.mem.Allocator) hal.Error!*HipThin {
         if (comptime @import("builtin").abi == .musl) {
@@ -181,6 +182,9 @@ pub const HipThin = struct {
         .allocSignal = allocSignal,
         .freeSignal = freeSignal,
         .simdCount = simdCount,
+        .beginGraphCapture = beginGraphCapture,
+        .endGraphCapture = endGraphCapture,
+        .replayGraph = replayGraph,
     };
 
     fn simdCount(ctx: *anyopaque, dev: u32) u32 {
@@ -239,6 +243,7 @@ pub const HipThin = struct {
             _ = self.api.hipStreamDestroy(s);
         }
         self.streams.deinit(self.allocator);
+        self.capture_graphs.deinit(self.allocator);
         self.functions.deinit(self.allocator);
         for (self.modules.items) |m| {
             _ = self.api.hipModuleUnload(m);
@@ -333,6 +338,7 @@ pub const HipThin = struct {
         if (self.api.hipStreamCreateWithFlags(&st, 1) != hipSuccess) return error.HipError;
         const idx = self.streams.items.len;
         self.streams.append(self.allocator, st) catch return error.OutOfMemory;
+        self.capture_graphs.append(self.allocator, null) catch return error.OutOfMemory;
         return .{ .dev_idx = dev, .idx = idx };
     }
 
@@ -342,6 +348,38 @@ pub const HipThin = struct {
             if (self.streams.items[q.idx]) |st| {
                 _ = self.api.hipStreamDestroy(st);
                 self.streams.items[q.idx] = null;
+            }
+            if (q.idx < self.capture_graphs.items.len) {
+                self.capture_graphs.items[q.idx] = null;
+            }
+        }
+    }
+
+    fn beginGraphCapture(ctx: *anyopaque, q: hal.QueueHandle, graph: *hal.AqlGraph) hal.Error!void {
+        const self = fromCtx(ctx);
+        if (q.idx >= self.streams.items.len or self.streams.items[q.idx] == null) return error.InvalidGpu;
+        graph.reset();
+        self.capture_graphs.items[q.idx] = graph;
+    }
+
+    fn endGraphCapture(ctx: *anyopaque, q: hal.QueueHandle) hal.Error!void {
+        const self = fromCtx(ctx);
+        if (q.idx >= self.capture_graphs.items.len) return error.InvalidGpu;
+        self.capture_graphs.items[q.idx] = null;
+    }
+
+    fn replayGraph(ctx: *anyopaque, q: hal.QueueHandle, graph: *const hal.AqlGraph, signal: ?*hal.Signal) hal.Error!void {
+        const hp = graph.kernarg_buf.host_ptr orelse return error.InvalidGpu;
+        const ops = graph.fallback_ops.items;
+        if (ops.len == 0) {
+            if (signal != null) try submitBarrier(ctx, q, &.{}, signal);
+            return;
+        }
+        for (ops, 0..) |op, i| {
+            const sig: ?*hal.Signal = if (i + 1 == ops.len) signal else null;
+            switch (op) {
+                .kernel => |ko| try submitKernelEx(ctx, q, ko.k, ko.grid, ko.block, ko.lds_bytes, hp[ko.ka_off..][0..ko.ka_len], sig, ko.opts),
+                .barrier => |bo| try submitBarrier(ctx, q, bo.deps[0..bo.dep_count], sig),
             }
         }
     }
@@ -356,8 +394,41 @@ pub const HipThin = struct {
         kernarg_bytes: []const u8,
         signal: ?*hal.Signal,
     ) hal.Error!void {
+        return submitKernelEx(ctx, q, k, grid, block, lds_bytes, kernarg_bytes, signal, .{});
+    }
+
+    fn submitKernelEx(
+        ctx: *anyopaque,
+        q: hal.QueueHandle,
+        k: hal.KernelDesc,
+        grid: [3]u32,
+        block: [3]u32,
+        lds_bytes: u32,
+        kernarg_bytes: []const u8,
+        signal: ?*hal.Signal,
+        opts: hal.DispatchOpts,
+    ) hal.Error!void {
         const self = fromCtx(ctx);
         if (q.idx >= self.streams.items.len or k.symbol_ptr >= self.functions.items.len) return error.HipError;
+        if (q.idx < self.capture_graphs.items.len) {
+            if (self.capture_graphs.items[q.idx]) |g| {
+                const ka_len = kernarg_bytes.len;
+                const ka_off = try g.allocKernarg(@max(ka_len, 64));
+                const hp = g.kernarg_buf.host_ptr orelse return error.OutOfMemory;
+                if (ka_len > 0) @memcpy(hp[ka_off..][0..ka_len], kernarg_bytes);
+                g.last_ka_off = @intCast(ka_off);
+                g.fallback_ops.append(g.allocator, .{ .kernel = .{
+                    .k = k,
+                    .grid = grid,
+                    .block = block,
+                    .lds_bytes = lds_bytes,
+                    .ka_off = @intCast(ka_off),
+                    .ka_len = @intCast(ka_len),
+                    .opts = opts,
+                } }) catch return error.OutOfMemory;
+                return;
+            }
+        }
         if (self.api.hipSetDevice(self.devs[q.dev_idx]) != hipSuccess) return error.HipError;
 
         var ka_size: usize = kernarg_bytes.len;
@@ -392,25 +463,23 @@ pub const HipThin = struct {
         }
     }
 
-    fn submitKernelEx(
-        ctx: *anyopaque,
-        q: hal.QueueHandle,
-        k: hal.KernelDesc,
-        grid: [3]u32,
-        block: [3]u32,
-        lds_bytes: u32,
-        kernarg_bytes: []const u8,
-        signal: ?*hal.Signal,
-        _: hal.DispatchOpts,
-    ) hal.Error!void {
-        return submitKernel(ctx, q, k, grid, block, lds_bytes, kernarg_bytes, signal);
-    }
-
     fn flushQueue(_: *anyopaque, _: hal.QueueHandle) void {}
 
     fn submitBarrier(ctx: *anyopaque, q: hal.QueueHandle, deps: []const hal.Signal, signal: ?*hal.Signal) hal.Error!void {
         const self = fromCtx(ctx);
         if (q.idx >= self.streams.items.len) return error.HipError;
+        if (q.idx < self.capture_graphs.items.len) {
+            if (self.capture_graphs.items[q.idx]) |g| {
+                var deps_arr: [5]hal.Signal = undefined;
+                const dc = @min(deps.len, 5);
+                for (0..dc) |i| deps_arr[i] = deps[i];
+                g.fallback_ops.append(g.allocator, .{ .barrier = .{
+                    .dep_count = @intCast(dc),
+                    .deps = deps_arr,
+                } }) catch return error.OutOfMemory;
+                return;
+            }
+        }
         const st = self.streams.items[q.idx];
         if (deps.len > 0) {
             if (self.api.hipStreamWaitEvent) |wait_ev| {

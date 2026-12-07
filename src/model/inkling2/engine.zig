@@ -64,6 +64,7 @@ pub const EngineConfig = struct {
     spec_k_r: u32 = 3,
     vcn_mode: VcnMode = .auto,
     enable_megakernel: bool = true,
+    enable_graphs: bool = true,
     max_active_seqs: usize = DEFAULT_MAX_ACTIVE_SEQS,
     max_snapshots: usize = DEFAULT_MAX_SNAPSHOTS,
     prefill_chunk: usize = 256,
@@ -414,6 +415,7 @@ pub const ContinuousBatchEngine = struct {
         errdefer p_ws.deinit(device);
 
         var b_ws = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &m, ec.max_active_seqs);
+        b_ws.enable_graphs = ec.enable_graphs;
         errdefer b_ws.deinit(device);
 
         var q1_opt: ?hal.QueueHandle = null;
@@ -534,6 +536,7 @@ pub const ContinuousBatchEngine = struct {
         errdefer p_ws.deinit(device);
 
         var b_ws = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &m, ec.max_active_seqs);
+        b_ws.enable_graphs = ec.enable_graphs;
         errdefer b_ws.deinit(device);
 
         var q1_opt: ?hal.QueueHandle = null;
@@ -691,6 +694,7 @@ pub const ContinuousBatchEngine = struct {
         errdefer p_ws0.deinit(device);
 
         var b_ws0 = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &m0, ec.max_active_seqs);
+        b_ws0.enable_graphs = ec.enable_graphs;
         errdefer b_ws0.deinit(device);
 
         var tp = TpRuntime{
@@ -736,6 +740,7 @@ pub const ContinuousBatchEngine = struct {
             ws_init = r + 1;
 
             tp.b_workspaces[r] = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &tp.models[r], ec.max_active_seqs);
+            tp.b_workspaces[r].enable_graphs = ec.enable_graphs;
             bws_init = r + 1;
 
             tp.radices[r] = RadixMod.RadixTree.initWithLayers(allocator, &PagerMod.FULL_VISIT_INDICES);
@@ -926,6 +931,7 @@ pub const ContinuousBatchEngine = struct {
     }
 
     pub fn clearRadixCache(self: *ContinuousBatchEngine) void {
+        self.stopAllPersistentWorkers();
         const st0: ?*KvOffloadMod.KvOffloadStore = if (self.kv_offload) |*kvo| &kvo.store else null;
         _ = self.radix.clearAllWithOffload(self.m.pager.kvPager(), st0);
         if (self.tp) |*tp| {
@@ -1498,7 +1504,8 @@ pub const ContinuousBatchEngine = struct {
         }
     }
 
-    fn zeroSeqConvStates(self: *const ContinuousBatchEngine, seq_idx: usize) !void {
+    fn zeroSeqConvStates(self: *ContinuousBatchEngine, seq_idx: usize) !void {
+        self.stopAllPersistentWorkers();
         try self.zeroSeqConvStatesForModel(&self.m, seq_idx);
         if (self.tp) |*tp| {
             const w: usize = @intCast(tp.world);
@@ -1509,7 +1516,7 @@ pub const ContinuousBatchEngine = struct {
     }
 
     fn useVramSnaps(self: *const ContinuousBatchEngine) bool {
-        return self.p3_k.batch_copy_u32 != null and (self.m.is_real_weights or self.tp != null);
+        return self.p3_k.batch_copy_u32 != null;
     }
 
     fn allocSnapSlot(self: *ContinuousBatchEngine) ?u32 {
