@@ -190,6 +190,7 @@ pub const ActiveRequest = struct {
     generated: std.ArrayList(u32) = std.ArrayList(u32).empty,
     sampling: api.SamplingParams = .{},
     shared_prefix_len: usize = 0,
+    cached_prompt_tokens: usize = 0,
     eos_token_id: ?u32 = null,
     finished_reason: []const u8 = "length",
     has_vision: bool = false,
@@ -234,6 +235,7 @@ pub const SwappedSeqState = struct {
     prefill_cursor: usize = 0,
     max_new_tokens: u32 = 0,
     shared_prefix_len: usize = 0,
+    cached_prompt_tokens: usize = 0,
     prefix_snap_target: usize = 0,
     next_snap_checkpoint: usize = 0,
     snap_step: usize = 0,
@@ -251,6 +253,7 @@ pub const PendingQueueItem = struct {
     eos_token_id: ?u32,
     prior_generated: usize = 0,
     orig_prompt_tokens: usize = 0,
+    preserved_cached_prompt_tokens: ?usize = null,
     swapped: ?SwappedSeqState = null,
 };
 
@@ -1247,6 +1250,7 @@ pub const ContinuousBatchEngine = struct {
                 .prefill_cursor = sl.prefill_cursor,
                 .max_new_tokens = sl.max_new_tokens,
                 .shared_prefix_len = sl.shared_prefix_len,
+                .cached_prompt_tokens = sl.cached_prompt_tokens,
                 .prefix_snap_target = sl.prefix_snap_target,
                 .next_snap_checkpoint = sl.next_snap_checkpoint,
                 .snap_step = sl.snap_step,
@@ -1316,6 +1320,7 @@ pub const ContinuousBatchEngine = struct {
             .eos_token_id = sl.eos_token_id,
             .prior_generated = sl.prior_generated + gen_len,
             .orig_prompt_tokens = orig_p,
+            .preserved_cached_prompt_tokens = sl.cached_prompt_tokens,
         };
         try self.waiting.insert(self.allocator, 0, item);
 
@@ -1585,6 +1590,7 @@ pub const ContinuousBatchEngine = struct {
                 .generated = sw.generated,
                 .sampling = item.sampling,
                 .shared_prefix_len = sw.shared_prefix_len,
+                .cached_prompt_tokens = sw.cached_prompt_tokens,
                 .eos_token_id = item.eos_token_id,
                 .last_taps_bf16 = sw.last_taps_bf16,
             };
@@ -1682,6 +1688,7 @@ pub const ContinuousBatchEngine = struct {
             .generated = std.ArrayList(u32).empty,
             .sampling = item.sampling,
             .shared_prefix_len = start_pos,
+            .cached_prompt_tokens = item.preserved_cached_prompt_tokens orelse start_pos,
             .eos_token_id = item.eos_token_id,
             .has_vision = has_vision,
             .vis_pool_slot = vis_slot,
@@ -1934,6 +1941,7 @@ pub const ContinuousBatchEngine = struct {
             .finish_reason = fr,
             .prompt_tokens = sl.displayPromptTokens(),
             .completion_tokens = sl.prior_generated + sl.generated.items.len,
+            .cached_prompt_tokens = sl.cached_prompt_tokens,
         });
 
         if (done) {

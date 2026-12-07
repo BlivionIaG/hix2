@@ -1362,6 +1362,7 @@ pub const Qwen4Engine = struct {
                 .processed_pos = sl.processed_pos,
                 .generated_count = sl.generated_count,
                 .cached_prefix_len = sl.cached_prefix_len,
+                .cached_prompt_tokens = sl.cached_prompt_tokens,
                 .rope_delta = sl.rope_delta,
                 .mrope_pos = sl.mrope_pos,
                 .vis_emb = sl.vis_emb,
@@ -1427,6 +1428,7 @@ pub const Qwen4Engine = struct {
             .rope_delta = sl.rope_delta,
             .sampling = next_samp,
             .eos_token_id = sl.eos_token_id,
+            .preserved_cached_prompt_tokens = sl.cached_prompt_tokens,
         });
         sl.vis_emb = &.{};
         sl.vis_dst_pos = &.{};
@@ -1440,6 +1442,7 @@ pub const Qwen4Engine = struct {
         sl.processed_pos = 0;
         sl.generated_count = 0;
         sl.cached_prefix_len = 0;
+        sl.cached_prompt_tokens = 0;
         self.total_preemptions += 1;
     }
 
@@ -1556,6 +1559,7 @@ pub const Qwen4Engine = struct {
                     .finish_reason = "cancelled",
                     .prompt_tokens = sl.prompt_len,
                     .completion_tokens = sl.generated_count,
+                    .cached_prompt_tokens = sl.cached_prompt_tokens,
                 }) catch {};
                 self.freeSequenceAllRanks(sl.slot_idx);
                 sl.in_use = false;
@@ -1563,6 +1567,7 @@ pub const Qwen4Engine = struct {
                 sl.processed_pos = 0;
                 sl.generated_count = 0;
                 sl.cached_prefix_len = 0;
+                sl.cached_prompt_tokens = 0;
                 self.total_requests_cancelled += 1;
                 return true;
             }
@@ -1659,6 +1664,7 @@ pub const Qwen4Engine = struct {
                 sl.processed_pos = sw.processed_pos;
                 sl.generated_count = sw.generated_count;
                 sl.cached_prefix_len = sw.cached_prefix_len;
+                sl.cached_prompt_tokens = sw.cached_prompt_tokens;
                 self.total_seq_swaps_in += 1;
                 continue;
             }
@@ -1735,6 +1741,7 @@ pub const Qwen4Engine = struct {
             sl.processed_pos = start_pos;
             sl.generated_count = 0;
             sl.cached_prefix_len = start_pos;
+            sl.cached_prompt_tokens = wr.preserved_cached_prompt_tokens orelse start_pos;
             sl.vis_emb = wr.vis_emb;
             sl.vis_dst_pos = wr.vis_dst_pos;
             sl.mrope_pos = wr.mrope_pos;
@@ -1854,10 +1861,12 @@ pub const Qwen4Engine = struct {
                             .finish_reason = "length",
                             .prompt_tokens = sl.prompt_len,
                             .completion_tokens = 0,
+                            .cached_prompt_tokens = sl.cached_prompt_tokens,
                         });
                         self.freeSequenceAllRanks(sl.slot_idx);
                         sl.in_use = false;
                         sl.cached_prefix_len = 0;
+                        sl.cached_prompt_tokens = 0;
                         self.total_requests_completed += 1;
                     } else {
                         try self.recordGeneratedToken(sl, self.host_batch_out_toks[bi]);
@@ -1901,11 +1910,13 @@ pub const Qwen4Engine = struct {
             .finish_reason = reason,
             .prompt_tokens = sl.prompt_len,
             .completion_tokens = sl.generated_count,
+            .cached_prompt_tokens = sl.cached_prompt_tokens,
         });
         if (finished) {
             self.freeSequenceAllRanks(sl.slot_idx);
             sl.in_use = false;
             sl.cached_prefix_len = 0;
+            sl.cached_prompt_tokens = 0;
             self.total_requests_completed += 1;
         }
     }
