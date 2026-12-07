@@ -1258,35 +1258,44 @@ pub const KfdAql = struct {
         }
     }
 
-    fn waitRingSpace(q: *const QueueCtx) hal.Error!void {
+    fn waitRingSpace(q: *QueueCtx) hal.Error!void {
         return waitRingSpaceN(q, 1);
     }
 
-    fn waitRingSpaceN(q: *const QueueCtx, needed_pkts: usize) hal.Error!void {
+    fn waitRingSpaceN(q: *QueueCtx, needed_pkts: usize) hal.Error!void {
         const need: u64 = @intCast(needed_pkts);
         if (need >= QUEUE_PACKETS - 2) return error.OutOfMemory;
         const rptr_ptr: *const volatile u64 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0x80));
         if ((q.write_idx -% rptr_ptr.*) + need < QUEUE_PACKETS - 2) return;
 
+        // Flush any deferred doorbells before waiting for ring space so CP actually consumes queued packets.
+        flushQueuePtr(q);
+
+        const wptr_ptr: *u64 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0x38));
         var ts0: linux.timespec = undefined;
         _ = linux.clock_gettime(.MONOTONIC, &ts0);
         const t0_ns: i128 = @as(i128, ts0.sec) * 1_000_000_000 + ts0.nsec;
         var last_poke_ns: i128 = t0_ns;
+        var spin_i: u32 = 0;
         while ((q.write_idx -% rptr_ptr.*) + need >= QUEUE_PACKETS - 2) {
-            var ts1: linux.timespec = undefined;
-            _ = linux.clock_gettime(.MONOTONIC, &ts1);
-            const t1_ns: i128 = @as(i128, ts1.sec) * 1_000_000_000 + ts1.nsec;
-            if (t1_ns - t0_ns >= 60_000_000_000) {
-                std.debug.print("KFD ring-full timeout: wptr={d} rptr={d} cap={d} need={d}\n", .{
-                    q.write_idx, rptr_ptr.*, QUEUE_PACKETS, needed_pkts,
-                });
-                return error.Timeout;
+            if ((spin_i & 255) == 0) {
+                var ts1: linux.timespec = undefined;
+                _ = linux.clock_gettime(.MONOTONIC, &ts1);
+                const t1_ns: i128 = @as(i128, ts1.sec) * 1_000_000_000 + ts1.nsec;
+                if (t1_ns - t0_ns >= 60_000_000_000) {
+                    std.debug.print("KFD ring-full timeout: wptr={d} rptr={d} cap={d} need={d}\n", .{
+                        q.write_idx, rptr_ptr.*, QUEUE_PACKETS, needed_pkts,
+                    });
+                    return error.Timeout;
+                }
+                if (t1_ns - last_poke_ns >= 1_000_000 and q.write_idx > 0) {
+                    @atomicStore(u64, wptr_ptr, q.write_idx, .release);
+                    asm volatile ("mfence" ::: .{ .memory = true });
+                    q.doorbell_ptr.* = q.write_idx - 1;
+                    last_poke_ns = t1_ns;
+                }
             }
-            if (t1_ns - last_poke_ns >= 1_000_000 and q.write_idx > 0) {
-                asm volatile ("mfence" ::: .{ .memory = true });
-                q.doorbell_ptr.* = q.write_idx - 1;
-                last_poke_ns = t1_ns;
-            }
+            spin_i +%= 1;
             std.atomic.spinLoopHint();
         }
     }
@@ -1482,9 +1491,11 @@ pub const KfdAql = struct {
         const ka_va = q.kernarg_buf.va + ka_off;
         const ka_ptr = q.kernarg_buf.host_ptr.? + ka_off;
 
-        @memset(ka_ptr[0..aligned_sz], 0);
         if (kernarg_bytes.len > 0) {
             @memcpy(ka_ptr[0..kernarg_bytes.len], kernarg_bytes);
+        }
+        if (aligned_sz > kernarg_bytes.len) {
+            @memset(ka_ptr[kernarg_bytes.len..aligned_sz], 0);
         }
 
         if (k.hidden_offset) |hid| {
@@ -1822,8 +1833,13 @@ pub const KfdAql = struct {
             .max_descs = max_descs,
             .pad = 0,
         };
-        const blocks: u32 = @min(max_descs, 256);
-        try submitKernelEx(ctx, q_handle, k, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), signal, .{ .acquire = .system, .release = .system });
+        const blocks_x: u32 = @min(max_descs, 256);
+        const blocks_y: u32 = if (blocks_x < 64) @min(@as(u32, 64) / blocks_x, 16) else 1;
+        try submitKernelEx(ctx, q_handle, k, .{ blocks_x, blocks_y, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), signal, .{
+            .acquire = .system,
+            .release = .system,
+            .flush_doorbell = (signal != null),
+        });
     }
 
     fn allocSignal(ctx: *anyopaque, dev: u32) hal.Error!hal.Signal {

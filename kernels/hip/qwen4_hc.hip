@@ -127,7 +127,19 @@ void hix2_qwen4_hc_down_silu_inj_f16(Hix2Qwen4HcDownSiluInjArgs args) {
                              static_cast<uint64_t>(w_row_idx) * K;
 
     float acc = 0.0f;
-    if ((K & 1u) == 0u && ((reinterpret_cast<uint64_t>(x_f16) | reinterpret_cast<uint64_t>(w_f16)) & 3ull) == 0ull) {
+    if ((K & 7u) == 0u && ((reinterpret_cast<uint64_t>(x_f16) | reinterpret_cast<uint64_t>(w_f16)) & 15ull) == 0ull) {
+        G_CPTR(uint4) x_u4 = reinterpret_cast<G_CPTR(uint4)>(x_f16);
+        G_CPTR(uint4) w_u4 = reinterpret_cast<G_CPTR(uint4)>(w_f16);
+        const uint32_t n_v4 = K >> 3;
+        for (uint32_t p = lane; p < n_v4; p += 32u) {
+            const uint4 xv = x_u4[p];
+            const uint4 wv = w_u4[p];
+            acc = hix2_dot2_u32(xv.x, wv.x, acc);
+            acc = hix2_dot2_u32(xv.y, wv.y, acc);
+            acc = hix2_dot2_u32(xv.z, wv.z, acc);
+            acc = hix2_dot2_u32(xv.w, wv.w, acc);
+        }
+    } else if ((K & 1u) == 0u && ((reinterpret_cast<uint64_t>(x_f16) | reinterpret_cast<uint64_t>(w_f16)) & 3ull) == 0ull) {
         G_CPTR(uint32_t) x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(x_f16);
         G_CPTR(uint32_t) w_u32 = reinterpret_cast<G_CPTR(uint32_t)>(w_f16);
         const uint32_t n_pairs = K >> 1;
@@ -156,12 +168,14 @@ void hix2_qwen4_hc_down_silu_inj_f16(Hix2Qwen4HcDownSiluInjArgs args) {
 
 extern "C" __global__ __launch_bounds__(128)
 void hix2_qwen4_hc_up_gate_mix_f16(Hix2Qwen4HcUpGateMixArgs args) {
-    __shared__ uint16_t s_u16[1024];
+    alignas(16) __shared__ uint16_t s_u16[1024];
+    __shared__ uint16_t s_out[4];
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t t = static_cast<uint32_t>(blockIdx.y);
-    const uint32_t i = static_cast<uint32_t>(blockIdx.x) * 4u + wave;
+    const uint32_t i_base = static_cast<uint32_t>(blockIdx.x) * 4u;
+    const uint32_t i = i_base + wave;
     if (t >= args.m_tokens) return;
 
     const uint32_t R = args.r_hc;
@@ -175,46 +189,60 @@ void hix2_qwen4_hc_up_gate_mix_f16(Hix2Qwen4HcUpGateMixArgs args) {
         }
         __syncthreads();
     }
-    if (i >= H) return;
 
+    const bool can_v4 = use_lds && ((R & 7u) == 0u) && ((args.up_w_va & 15ull) == 0ull);
+    const bool can_u32 = use_lds && ((R & 1u) == 0u) && ((args.up_w_va & 3ull) == 0ull);
+    const uint32_t r_v4 = R >> 3;
+    const uint32_t r_pairs = R >> 1;
+    const uint4* su_u4 = reinterpret_cast<const uint4*>(s_u16);
+    const uint32_t* su_u32 = reinterpret_cast<const uint32_t*>(s_u16);
     G_CPTR(uint16_t) up_base = reinterpret_cast<G_CPTR(uint16_t)>(args.up_w_va);
     G_CPTR(uint16_t) s_hat_col = reinterpret_cast<G_CPTR(uint16_t)>(args.s_hat_va) +
                                  static_cast<uint64_t>(t) * HC * H + i;
-    const bool can_u32 = use_lds && ((R & 1u) == 0u) &&
-                         ((args.up_w_va & 3ull) == 0ull) &&
-                         (((static_cast<uint64_t>(H) * R) & 1ull) == 0ull) &&
-                         (((static_cast<uint64_t>(R)) & 1ull) == 0ull);
-    const uint32_t r_pairs = R >> 1;
-    const uint32_t* su_u32 = reinterpret_cast<const uint32_t*>(s_u16);
 
     float mix_acc = 0.0f;
-    for (uint32_t c = 0u; c < HC; ++c) {
-        const uint64_t row_idx = static_cast<uint64_t>(c) * H + i;
-        G_CPTR(uint16_t) up_row = up_base + row_idx * R;
-        float dot_g = 0.0f;
-        if (can_u32 && ((reinterpret_cast<uint64_t>(up_row) & 3ull) == 0ull)) {
-            G_CPTR(uint32_t) w_u32 = reinterpret_cast<G_CPTR(uint32_t)>(up_row);
-            for (uint32_t p = lane; p < r_pairs; p += 32u) {
-                dot_g = hix2_dot2_u32(su_u32[p], w_u32[p], dot_g);
+    if (i < H) {
+        for (uint32_t c = 0u; c < HC; ++c) {
+            const uint64_t row_idx = static_cast<uint64_t>(c) * H + i;
+            G_CPTR(uint16_t) up_row = up_base + row_idx * R;
+            float dot_g = 0.0f;
+            if (can_v4 && ((reinterpret_cast<uint64_t>(up_row) & 15ull) == 0ull)) {
+                G_CPTR(uint4) w_u4 = reinterpret_cast<G_CPTR(uint4)>(up_row);
+                for (uint32_t p = lane; p < r_v4; p += 32u) {
+                    const uint4 wv = w_u4[p];
+                    const uint4 xv = su_u4[p];
+                    dot_g = hix2_dot2_u32(xv.x, wv.x, dot_g);
+                    dot_g = hix2_dot2_u32(xv.y, wv.y, dot_g);
+                    dot_g = hix2_dot2_u32(xv.z, wv.z, dot_g);
+                    dot_g = hix2_dot2_u32(xv.w, wv.w, dot_g);
+                }
+            } else if (can_u32 && ((reinterpret_cast<uint64_t>(up_row) & 3ull) == 0ull)) {
+                G_CPTR(uint32_t) w_u32 = reinterpret_cast<G_CPTR(uint32_t)>(up_row);
+                for (uint32_t p = lane; p < r_pairs; p += 32u) {
+                    dot_g = hix2_dot2_u32(su_u32[p], w_u32[p], dot_g);
+                }
+            } else if (use_lds) {
+                for (uint32_t p = lane; p < R; p += 32u) {
+                    dot_g += hix2_h_bits2f(s_u16[p]) * hix2_h_bits2f(up_row[p]);
+                }
+            } else {
+                for (uint32_t p = lane; p < R; p += 32u) {
+                    dot_g += hix2_h_bits2f(u_row[p]) * hix2_h_bits2f(up_row[p]);
+                }
             }
-        } else if (use_lds) {
-            for (uint32_t p = lane; p < R; p += 32u) {
-                dot_g += hix2_h_bits2f(s_u16[p]) * hix2_h_bits2f(up_row[p]);
-            }
-        } else {
-            for (uint32_t p = lane; p < R; p += 32u) {
-                dot_g += hix2_h_bits2f(u_row[p]) * hix2_h_bits2f(up_row[p]);
+            dot_g = hix2_wave_sum_f32(dot_g);
+            if (lane == 0u) {
+                const float gl = hix2_round_f16_f(dot_g);
+                const float sig = 1.0f / (1.0f + expf(-gl));
+                mix_acc += sig * hix2_h_bits2f(s_hat_col[static_cast<uint64_t>(c) * H]);
             }
         }
-        dot_g = hix2_wave_sum_f32(dot_g);
         if (lane == 0u) {
-            const float gl = hix2_round_f16_f(dot_g);
-            const float sig = 1.0f / (1.0f + expf(-gl));
-            mix_acc += sig * hix2_h_bits2f(s_hat_col[static_cast<uint64_t>(c) * H]);
+            s_out[wave] = hix2_f2h_bits(mix_acc * args.inv_hc);
         }
     }
-    if (lane == 0u) {
-        reinterpret_cast<G_PTR(uint16_t)>(args.out_va)[static_cast<uint64_t>(t) * H + i] =
-            hix2_f2h_bits(mix_acc * args.inv_hc);
+    __syncthreads();
+    if (tid < 4u && (i_base + tid) < H) {
+        reinterpret_cast<G_PTR(uint16_t)>(args.out_va)[static_cast<uint64_t>(t) * H + i_base + tid] = s_out[tid];
     }
 }

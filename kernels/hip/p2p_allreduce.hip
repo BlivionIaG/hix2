@@ -116,26 +116,48 @@ __device__ __forceinline__ bool p2p_exchange_barrier(
     // 1. Staggered push of local payload into each peer's uncached staging slot for `rank`
     constexpr uint32_t kVec = static_cast<uint32_t>(16u / sizeof(T));
     const uint64_t slot_off_elems = (static_cast<uint64_t>(p) * world + rank) * max_elems;
-    for (uint32_t k = 1u; k < world; ++k) {
-        const uint32_t j = (rank + k) % world;
-        G_PTR(T) dst = reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[j]) + slot_off_elems;
-        if (pace == 0u && kVec > 1u) {
-            const uint32_t n_vec = n_elems / kVec;
-            G_PTR(uint4) d4 = reinterpret_cast<G_PTR(uint4)>(dst);
-            for (uint32_t vi = gid; vi < n_vec; vi += gstride) {
-                uint4 pack;
+    if (pace == 0u && kVec > 1u && world > 1u) {
+        const uint32_t n_vec = n_elems / kVec;
+        for (uint32_t vi = gid; vi < n_vec; vi += gstride) {
+            uint4 pack;
+            if constexpr (LoadFn::kCanVec4) {
+                if (load.canVec4()) {
+                    pack = load.loadVec4(vi);
+                } else {
+                    T* pe = reinterpret_cast<T*>(&pack);
+                    const uint32_t base = vi * kVec;
+                    #pragma unroll
+                    for (uint32_t q = 0u; q < kVec; ++q) {
+                        pe[q] = load(base + q);
+                    }
+                }
+            } else {
                 T* pe = reinterpret_cast<T*>(&pack);
                 const uint32_t base = vi * kVec;
                 #pragma unroll
                 for (uint32_t q = 0u; q < kVec; ++q) {
                     pe[q] = load(base + q);
                 }
+            }
+            for (uint32_t k = 1u; k < world; ++k) {
+                const uint32_t j = (rank + k < world) ? (rank + k) : (rank + k - world);
+                G_PTR(uint4) d4 = reinterpret_cast<G_PTR(uint4)>(
+                    reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[j]) + slot_off_elems);
                 d4[vi] = pack;
             }
-            for (uint32_t i = n_vec * kVec + gid; i < n_elems; i += gstride) {
-                dst[i] = load(i);
+        }
+        for (uint32_t i = n_vec * kVec + gid; i < n_elems; i += gstride) {
+            const T val = load(i);
+            for (uint32_t k = 1u; k < world; ++k) {
+                const uint32_t j = (rank + k < world) ? (rank + k) : (rank + k - world);
+                G_PTR(T) dst = reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[j]) + slot_off_elems;
+                dst[i] = val;
             }
-        } else {
+        }
+    } else {
+        for (uint32_t k = 1u; k < world; ++k) {
+            const uint32_t j = (rank + k < world) ? (rank + k) : (rank + k - world);
+            G_PTR(T) dst = reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[j]) + slot_off_elems;
             for (uint32_t i = gid; i < n_elems; i += gstride) {
                 dst[i] = load(i);
                 for (uint32_t q = 0u; q < pace; ++q) {
@@ -144,10 +166,11 @@ __device__ __forceinline__ bool p2p_exchange_barrier(
             }
         }
     }
+    // Flush vector global P2P stores on ALL waves before thread 0 increments arrive counter.
+    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
     __syncthreads();
 
     if (t == 0u) {
-        asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
         (void)__atomic_fetch_add(&arrive_p[p], 1u, __ATOMIC_ACQ_REL);
 
         const uint64_t wait_ticks = ps->wait_ticks;
@@ -228,7 +251,14 @@ __device__ __forceinline__ bool p2p_exchange_barrier(
 template <typename T>
 struct DirectLoad {
     G_CPTR(T) ptr;
+    static constexpr bool kCanVec4 = true;
     __device__ __forceinline__ T operator()(uint32_t i) const { return ptr[i]; }
+    __device__ __forceinline__ bool canVec4() const {
+        return (reinterpret_cast<uint64_t>(ptr) & 15ull) == 0ull;
+    }
+    __device__ __forceinline__ uint4 loadVec4(uint32_t vi) const {
+        return reinterpret_cast<G_CPTR(uint4)>(ptr)[vi];
+    }
 };
 
 template <typename T, int W>
@@ -356,9 +386,12 @@ struct LoadValIdx {
     G_CPTR(float) vals;
     G_CPTR(uint32_t) idxs;
     uint32_t vocab_offset;
+    static constexpr bool kCanVec4 = false;
     __device__ __forceinline__ P2pValIdxPair operator()(uint32_t i) const {
         return P2pValIdxPair{vals[i], vocab_offset + idxs[i]};
     }
+    __device__ __forceinline__ bool canVec4() const { return false; }
+    __device__ __forceinline__ uint4 loadVec4(uint32_t) const { return make_uint4(0u, 0u, 0u, 0u); }
 };
 
 extern "C" __global__ __launch_bounds__(256)
