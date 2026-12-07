@@ -964,6 +964,9 @@ fn testQsaSuite(
                 .rope_theta = theta,
                 .eps = 1.0e-6,
                 .kv_mode = abi.HIX2_KV_MODE_FP16,
+                .mrope_pos_va = 0,
+                .mrope_len = 0,
+                .rope_delta = 0,
             };
             try device.submitKernel(q, k.qsa_prep, .{ sp.m, H_q + H_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&p_args), null);
 
@@ -982,6 +985,9 @@ fn testQsaSuite(
                 .rotary_dim = Rdim,
                 .rope_theta = theta,
                 .eps = 1.0e-6,
+                .mrope_pos_va = 0,
+                .mrope_len = 0,
+                .rope_delta = 0,
             };
             try device.submitKernel(q, k.qsa_idx_prep, .{ sp.m, I_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ip_args), null);
             try device.submitKernel(q, k.qsa_idx_ring_commit, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ip_args), null);
@@ -1585,6 +1591,9 @@ fn testQsaSuite(
                 .rope_theta = theta,
                 .eps = 1.0e-6,
                 .kv_mode = abi.HIX2_KV_MODE_FP16,
+                .mrope_pos_va = 0,
+                .mrope_len = 0,
+                .rope_delta = 0,
             };
             try device.submitKernel(q, k.qsa_prep, .{ ch.m, H_q + H_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&pa_f16), null);
 
@@ -2475,7 +2484,7 @@ fn testFourLayerE2E(
                 try submitDenseMatmul(device, q, null, k.dense_gemv, blk_in_d.va, qsa_qgw_d.va, qsa_qg_d.va, bch.m, H_q * 2 * D_qsa, H);
                 try submitDenseMatmul(device, q, null, k.dense_gemv, blk_in_d.va, qsa_kw_d.va, qsa_k_d.va, bch.m, H_kv * D_qsa, H);
                 try submitDenseMatmul(device, q, null, k.dense_gemv, blk_in_d.va, qsa_vw_d.va, qsa_v_d.va, bch.m, H_kv * D_qsa, H);
-                const qpa = abi.Hix2Qwen4QsaPrepArgs{ .q_gate_va = qsa_qg_d.va, .k_va = qsa_k_d.va, .v_va = qsa_v_d.va, .q_norm_w_va = qsa_qnw_d.va, .k_norm_w_va = qsa_knw_d.va, .q_out_va = qsa_q_d.va, .gate_out_va = qsa_g_d.va, .kv_pool_va = qsa_kv_d.va, .block_table_va = bt_d.va, .m_tokens = bch.m, .pos_start = bch.pos, .num_q_heads = H_q, .num_kv_heads = H_kv, .head_dim = D_qsa, .rotary_dim = 64, .block_size = 16, .rope_theta = 10_000_000.0, .eps = 1.0e-6, .kv_mode = abi.HIX2_KV_MODE_FP16 };
+                const qpa = abi.Hix2Qwen4QsaPrepArgs{ .q_gate_va = qsa_qg_d.va, .k_va = qsa_k_d.va, .v_va = qsa_v_d.va, .q_norm_w_va = qsa_qnw_d.va, .k_norm_w_va = qsa_knw_d.va, .q_out_va = qsa_q_d.va, .gate_out_va = qsa_g_d.va, .kv_pool_va = qsa_kv_d.va, .block_table_va = bt_d.va, .m_tokens = bch.m, .pos_start = bch.pos, .num_q_heads = H_q, .num_kv_heads = H_kv, .head_dim = D_qsa, .rotary_dim = 64, .block_size = 16, .rope_theta = 10_000_000.0, .eps = 1.0e-6, .kv_mode = abi.HIX2_KV_MODE_FP16, .mrope_pos_va = 0, .mrope_len = 0, .rope_delta = 0 };
                 try device.submitKernel(q, k.qsa_prep, .{ bch.m, H_q + H_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null);
                 const qaa = abi.Hix2Qwen4QsaAttnArgs{ .q_va = qsa_q_d.va, .gate_va = qsa_g_d.va, .kv_pool_va = qsa_kv_d.va, .block_table_va = bt_d.va, .sel_blocks_va = 0, .sel_counts_va = 0, .out_va = qsa_o_d.va, .m_tokens = bch.m, .pos_start = bch.pos, .seq_len_total = bch.pos + bch.m, .num_q_heads = H_q, .num_kv_heads = H_kv, .head_dim = D_qsa, .block_size = 16, .compress_ratio = 4, .max_sel_blocks = 512, .use_sparse = 0, .attn_scale = 1.0 / 16.0, .kv_mode = abi.HIX2_KV_MODE_FP16 };
                 try device.submitKernel(q, k.qsa_attn, .{ bch.m, H_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qaa), null);

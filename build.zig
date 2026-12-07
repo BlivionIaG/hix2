@@ -349,6 +349,14 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_qwen4_embed_int8_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4_vision.hip", "qwen4_vision", isa_audit_step, &.{
+        .{ .name = "hix2_qwen4_vit_gemm_f16", .max_vgprs = "256", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_vit_pos_add_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_vit_qkv_rope_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_vit_attn_f16", .max_vgprs = if (is_rdna3) "216" else "160", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_embed_inject_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4_megakernel.hip", "qwen4_megakernel", isa_audit_step, &.{
         .{
             .name = "hix2_qwen4_decode_megakernel",

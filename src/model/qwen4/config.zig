@@ -108,6 +108,16 @@ pub fn defaultModelConfig() model_config.ModelConfig {
         .video_token_id = 248_057,
         .vision_start_token_id = 248_053,
         .vision_end_token_id = 248_054,
+        .vis_hidden_size = 1152,
+        .vis_layer_norm_eps = 1.0e-6,
+        .vis_depth = 27,
+        .vis_intermediate_size = 4304,
+        .vis_out_hidden_size = 2048,
+        .vis_num_heads = 16,
+        .vis_patch_size = 16,
+        .vis_temporal_patch_size = 2,
+        .vis_spatial_merge_size = 2,
+        .vis_num_position_embeddings = 2304,
     };
     mc.addEosTokenId(Qwen4Defaults.alt_eos_token_id);
     mc.addEosTokenId(Qwen4Defaults.eos_token_id);

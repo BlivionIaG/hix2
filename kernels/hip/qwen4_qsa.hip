@@ -4,6 +4,7 @@
 
 #define block_sum_128 hix2_block_sum_128_f32
 #define apply_partial_neox_rope_128 hix2_apply_partial_neox_rope_128
+#define apply_partial_neox_mrope_128 hix2_apply_partial_neox_mrope_128
 #define nonneg_f32_to_u32 hix2_nonneg_f32_to_u32
 
 extern "C" __global__ __launch_bounds__(128)
@@ -41,7 +42,7 @@ void hix2_qwen4_qsa_prep_f16(Hix2Qwen4QsaPrepArgs args) {
         const float inv_rms = rsqrtf(block_sum_128(x0 * x0 + x1 * x1, wave, lane, s_red) / 256.0f + args.eps);
         float r0 = hix2_round_f16_f((x0 * inv_rms) * (1.0f + hix2_h_bits2f(nw[idx0])));
         float r1 = hix2_round_f16_f((x1 * inv_rms) * (1.0f + hix2_h_bits2f(nw[idx1])));
-        apply_partial_neox_rope_128(tid, pos, args.rotary_dim, args.rope_theta, r0, r1);
+        apply_partial_neox_mrope_128(tid, pos, args.mrope_pos_va, args.mrope_len, args.rope_delta, args.rotary_dim, args.rope_theta, r0, r1);
         q_out[idx0] = hix2_f2h_bits(r0);
         q_out[idx1] = hix2_f2h_bits(r1);
     } else {
@@ -57,7 +58,7 @@ void hix2_qwen4_qsa_prep_f16(Hix2Qwen4QsaPrepArgs args) {
         const float inv_rms = rsqrtf(block_sum_128(x0 * x0 + x1 * x1, wave, lane, s_red) / 256.0f + args.eps);
         float r0 = hix2_round_f16_f((x0 * inv_rms) * (1.0f + hix2_h_bits2f(nw[idx0])));
         float r1 = hix2_round_f16_f((x1 * inv_rms) * (1.0f + hix2_h_bits2f(nw[idx1])));
-        apply_partial_neox_rope_128(tid, pos, args.rotary_dim, args.rope_theta, r0, r1);
+        apply_partial_neox_mrope_128(tid, pos, args.mrope_pos_va, args.mrope_len, args.rope_delta, args.rotary_dim, args.rope_theta, r0, r1);
 
         const uint32_t blk = blk_tbl[pos / args.block_size];
         const uint32_t slot = pos % args.block_size;
@@ -123,7 +124,7 @@ void hix2_qwen4_qsa_idx_prep_f16(Hix2Qwen4QsaIdxPrepArgs args) {
         const float inv_rms = rsqrtf(block_sum_128(x0 * x0 + x1 * x1, wave, lane, s_red) / 128.0f + args.eps);
         float r0 = a0 ? hix2_round_f16_f((x0 * inv_rms) * (1.0f + hix2_h_bits2f(nw[idx0]))) : 0.0f;
         float r1 = a1 ? hix2_round_f16_f((x1 * inv_rms) * (1.0f + hix2_h_bits2f(nw[idx1]))) : 0.0f;
-        apply_partial_neox_rope_128(tid, pos, args.rotary_dim, args.rope_theta, r0, r1);
+        apply_partial_neox_mrope_128(tid, pos, args.mrope_pos_va, args.mrope_len, args.rope_delta, args.rotary_dim, args.rope_theta, r0, r1);
         if (a0) q_out[idx0] = hix2_f2h_bits(r0);
         if (a1) q_out[idx1] = hix2_f2h_bits(r1);
     } else {
@@ -155,7 +156,7 @@ void hix2_qwen4_qsa_idx_prep_f16(Hix2Qwen4QsaIdxPrepArgs args) {
         float r0 = a0 ? hix2_round_f16_f((k0 * inv_rms) * (1.0f + hix2_h_bits2f(kw[idx0]))) : 0.0f;
         float r1 = a1 ? hix2_round_f16_f((k1 * inv_rms) * (1.0f + hix2_h_bits2f(kw[idx1]))) : 0.0f;
         // CRITICAL: RoPE uses the FIRST token position (4 * blk) of the compressed block.
-        apply_partial_neox_rope_128(tid, blk_start_pos, args.rotary_dim, args.rope_theta, r0, r1);
+        apply_partial_neox_mrope_128(tid, blk_start_pos, args.mrope_pos_va, args.mrope_len, args.rope_delta, args.rotary_dim, args.rope_theta, r0, r1);
         if (a0) k_comp[idx0] = hix2_f2h_bits(r0);
         if (a1) k_comp[idx1] = hix2_f2h_bits(r1);
     }

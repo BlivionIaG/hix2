@@ -312,6 +312,42 @@ fn packQwen4CheckpointInternal(
         _ = sh_inter;
     }
 
+    const has_vision = (try dir.getTensor("model.visual.patch_embed.proj.weight")) != null;
+    if (has_vision) {
+        const vh: usize = @intCast(mc.vis_hidden_size);
+        const vmlp: usize = @intCast(mc.vis_intermediate_size);
+        const vod: usize = @intCast(mc.vis_out_hidden_size);
+        const vpe: usize = @intCast(mc.vis_num_position_embeddings);
+        const vp: usize = @intCast(mc.vis_patch_size);
+        const vpt: usize = @intCast(mc.vis_temporal_patch_size);
+        const vmg: usize = @intCast(mc.vis_spatial_merge_size);
+        const vm_in: usize = vh * vmg * vmg;
+        const vdepth: usize = @intCast(mc.vis_depth);
+        try addPlan(allocator, &specs, "vis.patch_w", .f16, &.{ vh, 3, vpt, vp, vp });
+        try addPlan(allocator, &specs, "vis.patch_b", .f16, &.{vh});
+        try addPlan(allocator, &specs, "vis.pos_embed", .f16, &.{ vpe, vh });
+        try addPlan(allocator, &specs, "vis.merger.ln_w", .f16, &.{vh});
+        try addPlan(allocator, &specs, "vis.merger.ln_b", .f16, &.{vh});
+        try addPlan(allocator, &specs, "vis.merger.fc1_w", .f16, &.{ vm_in, vm_in });
+        try addPlan(allocator, &specs, "vis.merger.fc1_b", .f16, &.{vm_in});
+        try addPlan(allocator, &specs, "vis.merger.fc2_w", .f16, &.{ vod, vm_in });
+        try addPlan(allocator, &specs, "vis.merger.fc2_b", .f16, &.{vod});
+        for (0..vdepth) |vi| {
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.ln1_w", .{vi}), .f16, &.{vh});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.ln1_b", .{vi}), .f16, &.{vh});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.qkv_w", .{vi}), .f16, &.{ 3 * vh, vh });
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.qkv_b", .{vi}), .f16, &.{3 * vh});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.proj_w", .{vi}), .f16, &.{ vh, vh });
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.proj_b", .{vi}), .f16, &.{vh});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.ln2_w", .{vi}), .f16, &.{vh});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.ln2_b", .{vi}), .f16, &.{vh});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.fc1_w", .{vi}), .f16, &.{ vmlp, vh });
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.fc1_b", .{vi}), .f16, &.{vmlp});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.fc2_w", .{vi}), .f16, &.{ vh, vmlp });
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.fc2_b", .{vi}), .f16, &.{vh});
+        }
+    }
+
     try addPlan(allocator, &specs, "meta.config_json", .u8, &.{cfg_json_bytes.len});
     try addPlan(allocator, &specs, "meta.source_id", .u8, &.{src_id.len});
     if (gen_json_bytes) |gb| try addPlan(allocator, &specs, "meta.generation_config_json", .u8, &.{gb.len});
@@ -445,6 +481,41 @@ fn packQwen4CheckpointInternal(
         try writeSingleV5(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate.hi2v5blob", .{l}), rot_in, rot_out);
         try writeSingleV5(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.up_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_up.hi2v5blob", .{l}), rot_in, rot_out);
         try writeSingleV5(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.down_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_down.hi2v5blob", .{l}), rot_in, rot_out);
+    }
+
+    if (has_vision) {
+        const vh: usize = @intCast(mc.vis_hidden_size);
+        const vmlp: usize = @intCast(mc.vis_intermediate_size);
+        const vod: usize = @intCast(mc.vis_out_hidden_size);
+        const vpe: usize = @intCast(mc.vis_num_position_embeddings);
+        const vp: usize = @intCast(mc.vis_patch_size);
+        const vpt: usize = @intCast(mc.vis_temporal_patch_size);
+        const vmg: usize = @intCast(mc.vis_spatial_merge_size);
+        const vm_in: usize = vh * vmg * vmg;
+        const vdepth: usize = @intCast(mc.vis_depth);
+        try writeConv(allocator, &sw, dir, "model.visual.patch_embed.proj.weight", "vis.patch_w", .f16, &.{ vh, 3, vpt, vp, vp });
+        try writeConv(allocator, &sw, dir, "model.visual.patch_embed.proj.bias", "vis.patch_b", .f16, &.{vh});
+        try writeConv(allocator, &sw, dir, "model.visual.pos_embed.weight", "vis.pos_embed", .f16, &.{ vpe, vh });
+        try writeConv(allocator, &sw, dir, "model.visual.merger.norm.weight", "vis.merger.ln_w", .f16, &.{vh});
+        try writeConv(allocator, &sw, dir, "model.visual.merger.norm.bias", "vis.merger.ln_b", .f16, &.{vh});
+        try writeConv(allocator, &sw, dir, "model.visual.merger.linear_fc1.weight", "vis.merger.fc1_w", .f16, &.{ vm_in, vm_in });
+        try writeConv(allocator, &sw, dir, "model.visual.merger.linear_fc1.bias", "vis.merger.fc1_b", .f16, &.{vm_in});
+        try writeConv(allocator, &sw, dir, "model.visual.merger.linear_fc2.weight", "vis.merger.fc2_w", .f16, &.{ vod, vm_in });
+        try writeConv(allocator, &sw, dir, "model.visual.merger.linear_fc2.bias", "vis.merger.fc2_b", .f16, &.{vod});
+        for (0..vdepth) |vi| {
+            try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.visual.blocks.{d}.norm1.weight", .{vi}), try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.ln1_w", .{vi}), .f16, &.{vh});
+            try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.visual.blocks.{d}.norm1.bias", .{vi}), try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.ln1_b", .{vi}), .f16, &.{vh});
+            try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.visual.blocks.{d}.attn.qkv.weight", .{vi}), try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.qkv_w", .{vi}), .f16, &.{ 3 * vh, vh });
+            try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.visual.blocks.{d}.attn.qkv.bias", .{vi}), try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.qkv_b", .{vi}), .f16, &.{3 * vh});
+            try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.visual.blocks.{d}.attn.proj.weight", .{vi}), try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.proj_w", .{vi}), .f16, &.{ vh, vh });
+            try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.visual.blocks.{d}.attn.proj.bias", .{vi}), try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.proj_b", .{vi}), .f16, &.{vh});
+            try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.visual.blocks.{d}.norm2.weight", .{vi}), try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.ln2_w", .{vi}), .f16, &.{vh});
+            try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.visual.blocks.{d}.norm2.bias", .{vi}), try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.ln2_b", .{vi}), .f16, &.{vh});
+            try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.visual.blocks.{d}.mlp.linear_fc1.weight", .{vi}), try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.fc1_w", .{vi}), .f16, &.{ vmlp, vh });
+            try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.visual.blocks.{d}.mlp.linear_fc1.bias", .{vi}), try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.fc1_b", .{vi}), .f16, &.{vmlp});
+            try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.visual.blocks.{d}.mlp.linear_fc2.weight", .{vi}), try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.fc2_w", .{vi}), .f16, &.{ vh, vmlp });
+            try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.visual.blocks.{d}.mlp.linear_fc2.bias", .{vi}), try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.fc2_b", .{vi}), .f16, &.{vh});
+        }
     }
 
     try sw.writeNextEntry("meta.config_json", cfg_json_bytes);

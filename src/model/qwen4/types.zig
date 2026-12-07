@@ -13,8 +13,13 @@ const api = @import("../../server/openai_anthropic.zig");
 const ngram = @import("ngram.zig");
 
 comptime {
-    if (@sizeOf(abi.Hix2Qwen4QsaPrepArgs) != 112) @compileError("Hix2Qwen4QsaPrepArgs size mismatch");
-    if (@sizeOf(abi.Hix2Qwen4QsaIdxPrepArgs) != 80) @compileError("Hix2Qwen4QsaIdxPrepArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaPrepArgs) != 128) @compileError("Hix2Qwen4QsaPrepArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaIdxPrepArgs) != 96) @compileError("Hix2Qwen4QsaIdxPrepArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4VitGemmArgs) != 64) @compileError("Hix2Qwen4VitGemmArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4VitPosAddArgs) != 48) @compileError("Hix2Qwen4VitPosAddArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4VitQkvRopeArgs) != 40) @compileError("Hix2Qwen4VitQkvRopeArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4VitAttnArgs) != 48) @compileError("Hix2Qwen4VitAttnArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4EmbedInjectArgs) != 32) @compileError("Hix2Qwen4EmbedInjectArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaIdxTopkArgs) != 72) @compileError("Hix2Qwen4QsaIdxTopkArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaAttnArgs) != 104) @compileError("Hix2Qwen4QsaAttnArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaAttnSplitArgs) != 112) @compileError("Hix2Qwen4QsaAttnSplitArgs size mismatch");
@@ -110,6 +115,7 @@ pub const Qwen4Kernels = struct {
     moe_combine: hal.KernelDesc,
     moe_hc_combine: hal.KernelDesc,
     embed_int8: hal.KernelDesc,
+    embed_inject: hal.KernelDesc,
     // Common ops
     dense_gemv: hal.KernelDesc,
     dense_gemm_128x128: hal.KernelDesc,
@@ -150,6 +156,7 @@ pub fn loadQwen4KernelsForDev(
     const v5_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v5.hsaco");
     const pa8_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_prefill_a8.hsaco");
     const mega_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_megakernel.hsaco");
+    const qvis_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_vision.hsaco");
 
     return .{
         .hc_expand = try device.getKernel(hc_mod, "hix2_qwen4_hc_expand_f16"),
@@ -178,6 +185,7 @@ pub fn loadQwen4KernelsForDev(
         .moe_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_combine_f16"),
         .moe_hc_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_f16"),
         .embed_int8 = try device.getKernel(moe_mod, "hix2_qwen4_embed_int8_f16"),
+        .embed_inject = try device.getKernel(qvis_mod, "hix2_qwen4_embed_inject_f16"),
         .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
         .dense_gemm_128x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_128x128"),
         .dense_gemm_64x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_64x128"),
@@ -469,7 +477,7 @@ pub fn computeWeightVramBytesTp(
     const w: usize = @max(@as(usize, 1), @as(usize, tp_world));
     var vram_bytes: usize = 64 * 1024;
     for (entries) |ent| {
-        if (std.mem.startsWith(u8, ent.name, "meta.")) continue;
+        if (std.mem.startsWith(u8, ent.name, "meta.") or std.mem.startsWith(u8, ent.name, "vis.")) continue;
         if (std.mem.indexOf(u8, ent.name, ".ple.ngram.") != null) continue;
         if (std.mem.endsWith(u8, ent.name, ".ple.layer_multipliers") or
             std.mem.endsWith(u8, ent.name, ".ple.ngram_offsets") or
@@ -574,7 +582,7 @@ pub fn computeScratchSizesTp(
     max_m: usize,
     max_active_seqs: usize,
     tp_world: u32,
-) [59]usize {
+) [62]usize {
     const sh = Qwen4ShardingPlan.init(mc, tp_world, 0) catch Qwen4ShardingPlan.init(mc, 1, 0) catch unreachable;
     const max_s: usize = @max(max_active_seqs, 1);
     const max_split_toks: usize = @max(@min(max_m, max_s * 4), 4);
@@ -603,10 +611,14 @@ pub fn computeScratchSizesTp(
     const qsa_score_stride = max_seq / i_comp + 1;
     const x_i8_max_cols = @max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, @max(inter, sh_inter)))));
     const num_ple = @max(@as(usize, 1), countPleLayers(mc));
+    const max_mrope = @min(max_seq, 65536);
 
     return .{
         max_m * 4,
         max_m * H * 2,
+        max_m * H * 2, // vis_emb
+        max_m * 4, // vis_dst_pos
+        max_mrope * 3 * 4, // mrope_pos
         max_m * HCH * 2,
         max_m * HCH * 2,
         max_m * R_hc * 2,
@@ -696,6 +708,10 @@ pub const Qwen4SeqSlot = struct {
     processed_pos: usize = 0,
     generated_count: u32 = 0,
     cached_prefix_len: usize = 0,
+    rope_delta: i32 = 0,
+    mrope_pos: []u32 = &.{},
+    vis_emb: []u16 = &.{},
+    vis_dst_pos: []u32 = &.{},
     history: std.ArrayList(u32) = .empty,
 
     ple_conv_state: []arena_mod.VramSlice,
@@ -703,11 +719,24 @@ pub const Qwen4SeqSlot = struct {
     gdn_rec_state: []arena_mod.VramSlice,
     qsa_idx_k_ring: []arena_mod.VramSlice,
     qsa_idx_k_comp: []arena_mod.VramSlice,
+
+    pub fn freeVisionHostState(self: *Qwen4SeqSlot, allocator: std.mem.Allocator) void {
+        if (self.mrope_pos.len > 0) allocator.free(self.mrope_pos);
+        if (self.vis_emb.len > 0) allocator.free(self.vis_emb);
+        if (self.vis_dst_pos.len > 0) allocator.free(self.vis_dst_pos);
+        self.mrope_pos = &.{};
+        self.vis_emb = &.{};
+        self.vis_dst_pos = &.{};
+        self.rope_delta = 0;
+    }
 };
 
 pub const Qwen4Scratch = struct {
     tok_ids: arena_mod.VramSlice,
     x: arena_mod.VramSlice,
+    vis_emb: arena_mod.VramSlice,
+    vis_dst_pos: arena_mod.VramSlice,
+    mrope_pos: arena_mod.VramSlice,
     s: arena_mod.VramSlice,
     s_hat: arena_mod.VramSlice,
     hc_u: arena_mod.VramSlice,

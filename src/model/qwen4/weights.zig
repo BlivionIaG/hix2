@@ -65,6 +65,7 @@ pub const Qwen4Weights = struct {
     ple_total_bytes: u64,
     weights_arena: arena_mod.VramArena,
     is_real_weights: bool,
+    has_vision: bool = false,
 
     embed_row_i8: arena_mod.VramSlice,
     embed_row_scale: arena_mod.VramSlice,
@@ -384,6 +385,7 @@ pub const Qwen4Weights = struct {
         };
         stream_owned = false;
         errdefer if (self.stream) |*s| s.deinit();
+        self.has_vision = (self.stream.?.getEntry("vis.patch_w") != null);
 
         const emb_i8_ent = self.stream.?.getEntry("embed.row_i8") orelse return error.MissingPackEntry;
         if (emb_i8_ent.ndim != 2 or
@@ -984,6 +986,10 @@ pub const Qwen4SwappedState = struct {
     processed_pos: usize = 0,
     generated_count: u32 = 0,
     cached_prefix_len: usize = 0,
+    rope_delta: i32 = 0,
+    mrope_pos: []u32 = &.{},
+    vis_emb: []u16 = &.{},
+    vis_dst_pos: []u32 = &.{},
     history: std.ArrayList(u32) = .empty,
     swapped_kv: KvOffloadMod.SwappedSeq = .{},
     snap: Qwen4PrefixSnapshot = .{},
@@ -994,9 +1000,23 @@ pub const Qwen4SwappedState = struct {
 pub const Qwen4WaitingReq = struct {
     req_id: u64,
     prompt_tokens: []u32,
+    vis_emb: []u16 = &.{},
+    vis_dst_pos: []u32 = &.{},
+    mrope_pos: []u32 = &.{},
+    rope_delta: i32 = 0,
     sampling: api.SamplingParams,
     eos_token_id: ?u32,
     swapped: ?Qwen4SwappedState = null,
+
+    pub fn freeVisionHostState(self: *Qwen4WaitingReq, allocator: std.mem.Allocator) void {
+        if (self.mrope_pos.len > 0) allocator.free(self.mrope_pos);
+        if (self.vis_emb.len > 0) allocator.free(self.vis_emb);
+        if (self.vis_dst_pos.len > 0) allocator.free(self.vis_dst_pos);
+        self.mrope_pos = &.{};
+        self.vis_emb = &.{};
+        self.vis_dst_pos = &.{};
+        self.rope_delta = 0;
+    }
 };
 
 pub const PleWorker = struct {
@@ -1574,9 +1594,13 @@ pub fn initRankResources(
         null;
     errdefer if (tp_logits_stage) |b| device.freeMem(b);
 
+    const max_mrope = @min(max_seq, 65536);
     const scratch = types.Qwen4Scratch{
         .tok_ids = try scratch_arena.alloc(max_m * 4, 256),
         .x = try scratch_arena.alloc(max_m * H * 2, 256),
+        .vis_emb = try scratch_arena.alloc(max_m * H * 2, 256),
+        .vis_dst_pos = try scratch_arena.alloc(max_m * 4, 256),
+        .mrope_pos = try scratch_arena.alloc(max_mrope * 3 * 4, 256),
         .s = try scratch_arena.alloc(max_m * HCH * 2, 256),
         .s_hat = try scratch_arena.alloc(max_m * HCH * 2, 256),
         .hc_u = try scratch_arena.alloc(max_m * R_hc * 2, 256),

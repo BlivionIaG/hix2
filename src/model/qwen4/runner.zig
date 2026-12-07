@@ -36,8 +36,8 @@ pub const VramQwen4PrefixSnapshot = weights.VramQwen4PrefixSnapshot;
 pub const Qwen4Engine = engine.Qwen4Engine;
 
 test "Qwen4 QSA ABI struct sizes and int8_per32 KV sizing" {
-    try std.testing.expectEqual(@as(usize, 112), @sizeOf(abi.Hix2Qwen4QsaPrepArgs));
-    try std.testing.expectEqual(@as(usize, 80), @sizeOf(abi.Hix2Qwen4QsaIdxPrepArgs));
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(abi.Hix2Qwen4QsaPrepArgs));
+    try std.testing.expectEqual(@as(usize, 96), @sizeOf(abi.Hix2Qwen4QsaIdxPrepArgs));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(abi.Hix2Qwen4QsaIdxTopkArgs));
     try std.testing.expectEqual(@as(usize, 104), @sizeOf(abi.Hix2Qwen4QsaAttnArgs));
     try std.testing.expectEqual(@as(usize, 112), @sizeOf(abi.Hix2Qwen4QsaAttnSplitArgs));

@@ -380,6 +380,11 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .enable_megakernel = c.enable_megakernel,
     }, c.tp_world, c.topo, c.gpu_ids, null);
     defer q4_eng.deinit();
+    if (q4_eng.vision != null and c.topo.num_gpus > 0 and c.topo.gpus[0].drm_render_minor != 0) {
+        q4_eng.attachVcn(c.topo.gpus[0].drm_render_minor) catch |err| {
+            try out.print("[hix2-serve] Qwen4 VCN JPEG decode unavailable ({s}); using CPU JPEG fallback\n", .{@errorName(err)});
+        };
+    }
 
     try serveHttpWithModel(
         c,

@@ -20,7 +20,7 @@ const speech_mod = @import("speech.zig");
 const depth_mod = @import("depth.zig");
 const prep = @import("image_prep.zig");
 const vcn = @import("../../hal/vcn.zig");
-const inkling_vision = @import("../inkling2/vision.zig");
+const vcn_pool_mod = @import("../vcn_vision_pool.zig");
 
 const C = cfgm.Lfm3Config;
 
@@ -137,7 +137,7 @@ pub const Lfm3Engine = struct {
     speech: ?speech_mod.Speech = null,
     speech_h: arena_mod.VramSlice = undefined,
     vcn_ctx: ?vcn.VcnContext = null,
-    vcn_pool: ?inkling_vision.VcnVisionPool = null,
+    vcn_pool: ?vcn_pool_mod.VcnVisionPool = null,
     h: arena_mod.VramSlice,
     ids_scratch: []u32,
     slots: []Slot,
@@ -276,34 +276,23 @@ pub const Lfm3Engine = struct {
     pub fn attachVcn(self: *Lfm3Engine, drm_render_minor: u32) !void {
         if (self.vision == null or drm_render_minor == 0) return; // JPEG decode only feeds the vision tower
         self.vcn_ctx = try vcn.VcnContext.openForRenderMinor(self.allocator, drm_render_minor);
-        self.vcn_pool = try inkling_vision.VcnVisionPool.init(self.device, 0);
+        self.vcn_pool = try vcn_pool_mod.VcnVisionPool.init(self.device, 0);
     }
 
-    const VcnJob = struct { slot: usize, view: vcn.DecodedFrameView };
+    const VcnJob = vcn_pool_mod.VcnJob;
 
     fn submitVcn(self: *Lfm3Engine, slot_idx: usize, jb: []const u8) !VcnJob {
         const vc = if (self.vcn_ctx) |*c| c else return error.UnsupportedImageFormat;
-        const pool = &self.vcn_pool.?;
-        if (pool.q1_pending[slot_idx]) {
-            try self.device.waitSignal(self.rn.q, &pool.q1_sigs[slot_idx], 5_000_000_000);
-            pool.q1_pending[slot_idx] = false;
-        }
-        const view = try vc.submitJpegToSlot(&pool.vcn_slots[slot_idx], jb);
-        return .{ .slot = slot_idx, .view = view };
+        return self.vcn_pool.?.submitJpeg(vc, self.rn.q, slot_idx, jb);
     }
 
     fn finishVcn(self: *Lfm3Engine, job: VcnJob) !vision_mod.Vision.Frame {
-        const vc = &self.vcn_ctx.?;
-        const pool = &self.vcn_pool.?;
-        try vc.waitSlot(&pool.vcn_slots[job.slot]);
-        const buf = try pool.ensureKfdImport(job.slot, job.view);
-        return .{ .src = .{ .nv12 = .{ .y_va = buf.va, .uv_va = buf.va + job.view.uv_offset, .y_pitch = job.view.y_pitch, .uv_pitch = job.view.uv_pitch, .is_gray = job.view.is_gray } }, .width = job.view.width, .height = job.view.height };
+        const f = try self.vcn_pool.?.finishJpeg(&self.vcn_ctx.?, job);
+        return .{ .src = .{ .nv12 = .{ .y_va = f.y_va, .uv_va = f.uv_va, .y_pitch = f.y_pitch, .uv_pitch = f.uv_pitch, .is_gray = f.is_gray } }, .width = f.width, .height = f.height };
     }
 
     fn markVcnSlotGpuBusy(self: *Lfm3Engine, slot_idx: usize) !void {
-        const pool = &self.vcn_pool.?;
-        try self.device.submitBarrier(self.rn.q, &.{}, &pool.q1_sigs[slot_idx]);
-        pool.q1_pending[slot_idx] = true;
+        try self.vcn_pool.?.markSlotGpuBusy(self.rn.q, slot_idx);
     }
 
     /// Encode image `run.img` into the slot's embedding buffer (once).

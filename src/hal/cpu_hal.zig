@@ -88,6 +88,12 @@ pub const CpuKernelId = enum(u64) {
     lfm3_depth_z_f16,
     lfm3_codebook_sum_f16,
     lfm3_repeat_rows_f16,
+    // qwen4_vision
+    qwen4_vit_gemm_f16,
+    qwen4_vit_pos_add_f16,
+    qwen4_vit_qkv_rope_f16,
+    qwen4_vit_attn_f16,
+    qwen4_embed_inject_f16,
 };
 
 const kernel_map = std.StaticStringMap(CpuKernelId).initComptime(.{
@@ -141,6 +147,12 @@ const kernel_map = std.StaticStringMap(CpuKernelId).initComptime(.{
     .{ "hix2_lfm3_depth_z_f16", .lfm3_depth_z_f16 },
     .{ "hix2_lfm3_codebook_sum_f16", .lfm3_codebook_sum_f16 },
     .{ "hix2_lfm3_repeat_rows_f16", .lfm3_repeat_rows_f16 },
+    // qwen4_vision
+    .{ "hix2_qwen4_vit_gemm_f16", .qwen4_vit_gemm_f16 },
+    .{ "hix2_qwen4_vit_pos_add_f16", .qwen4_vit_pos_add_f16 },
+    .{ "hix2_qwen4_vit_qkv_rope_f16", .qwen4_vit_qkv_rope_f16 },
+    .{ "hix2_qwen4_vit_attn_f16", .qwen4_vit_attn_f16 },
+    .{ "hix2_qwen4_embed_inject_f16", .qwen4_embed_inject_f16 },
 });
 
 // ---------------------------------------------------------------------------
@@ -859,6 +871,26 @@ pub const CpuHal = struct {
             .lfm3_repeat_rows_f16 => {
                 const a = try readArgs(abi.Hix2Lfm3RepeatRowsArgs, ka);
                 self.opLfm3RepeatRows(a);
+            },
+            .qwen4_vit_gemm_f16 => {
+                const a = try readArgs(abi.Hix2Qwen4VitGemmArgs, ka);
+                try self.opQwen4VitGemm(a);
+            },
+            .qwen4_vit_pos_add_f16 => {
+                const a = try readArgs(abi.Hix2Qwen4VitPosAddArgs, ka);
+                self.opQwen4VitPosAdd(a);
+            },
+            .qwen4_vit_qkv_rope_f16 => {
+                const a = try readArgs(abi.Hix2Qwen4VitQkvRopeArgs, ka);
+                try self.opQwen4VitQkvRope(a);
+            },
+            .qwen4_vit_attn_f16 => {
+                const a = try readArgs(abi.Hix2Qwen4VitAttnArgs, ka);
+                try self.opQwen4VitAttn(a);
+            },
+            .qwen4_embed_inject_f16 => {
+                const a = try readArgs(abi.Hix2Qwen4EmbedInjectArgs, ka);
+                self.opQwen4EmbedInject(a);
             },
         }
     }
@@ -2850,13 +2882,295 @@ pub const CpuHal = struct {
             }
         }.work);
     }
+
+    inline fn q4vYx(t: u32, grid_w: u32, merge: u32) struct { y: u32, x: u32 } {
+        if (merge == 2) {
+            const blk = t >> 2;
+            const r = t & 3;
+            const bw = grid_w >> 1;
+            return .{ .y = ((blk / bw) << 1) + (r >> 1), .x = ((blk % bw) << 1) + (r & 1) };
+        }
+        const unit = merge * merge;
+        const blk = t / unit;
+        const r = t - blk * unit;
+        const bw = grid_w / merge;
+        return .{ .y = (blk / bw) * merge + (r / merge), .x = (blk % bw) * merge + (r % merge) };
+    }
+
+    inline fn q4vGeluTanh(x: f32) f32 {
+        const t = 0.7978845608028654 * (x + 0.044715 * x * x * x);
+        const at = @abs(t);
+        if (at >= 10.0) return if (t >= 0.0) x else 0.0;
+        const e = @exp(-2.0 * at);
+        const th = (1.0 - e) / (1.0 + e);
+        return 0.5 * x * (1.0 + if (t >= 0.0) th else -th);
+    }
+
+    inline fn q4vGeluExact(x: f32) f32 {
+        return 0.5 * x * (1.0 + erfF32(x * 0.7071067811865475));
+    }
+
+    fn opQwen4VitGemm(self: *CpuHal, a: abi.Hix2Qwen4VitGemmArgs) hal.Error!void {
+        if (a.m_rows == 0 or a.n_cols == 0 or a.k_cols == 0) return;
+        const x = ptrFromVa([*]const u16, a.x_va);
+        const w = ptrFromVa([*]const u16, a.w_va);
+        const out = ptrFromVa([*]u16, a.out_va);
+        if (a.epi == abi.HIX2_QWEN4_VIT_EPI_F16 and a.bias_va == 0) {
+            const Ctx = struct {
+                vt: *const cpu_isa.KernelVTable,
+                x: [*]const u16,
+                w: [*]const u16,
+                out: [*]u16,
+                a: abi.Hix2Qwen4VitGemmArgs,
+            };
+            const ctx = Ctx{ .vt = self.vt, .x = x, .w = w, .out = out, .a = a };
+            self.pool.parallelFor(a.n_cols, 32, ctx, struct {
+                fn work(c: Ctx, start: usize, end: usize) void {
+                    c.vt.gemm_f16_row_range(c.x, c.w, c.out, null, c.a.m_rows, c.a.k_cols, c.a.ldx, c.a.ldo, start, end);
+                }
+            }.work);
+            return;
+        }
+        const tmp_f32 = self.allocator.alloc(f32, @as(usize, a.m_rows) * a.n_cols) catch return error.OutOfMemory;
+        defer self.allocator.free(tmp_f32);
+        {
+            const Ctx = struct {
+                vt: *const cpu_isa.KernelVTable,
+                x: [*]const u16,
+                w: [*]const u16,
+                tmp: [*]f32,
+                a: abi.Hix2Qwen4VitGemmArgs,
+            };
+            const ctx = Ctx{ .vt = self.vt, .x = x, .w = w, .tmp = tmp_f32.ptr, .a = a };
+            self.pool.parallelFor(a.n_cols, 32, ctx, struct {
+                fn work(c: Ctx, start: usize, end: usize) void {
+                    c.vt.gemm_f16_row_range(c.x, c.w, null, c.tmp, c.a.m_rows, c.a.k_cols, c.a.ldx, c.a.n_cols, start, end);
+                }
+            }.work);
+        }
+        const ECtx = struct {
+            tmp: [*]const f32,
+            out: [*]u16,
+            resid: [*]const u16,
+            bias: ?[*]const u16,
+            a: abi.Hix2Qwen4VitGemmArgs,
+        };
+        const resid_va = if (a.resid_va != 0) a.resid_va else a.out_va;
+        const ectx = ECtx{
+            .tmp = tmp_f32.ptr,
+            .out = out,
+            .resid = ptrFromVa([*]const u16, resid_va),
+            .bias = optPtrFromVa([*]const u16, a.bias_va),
+            .a = a,
+        };
+        self.pool.parallelFor(a.m_rows, 4, ectx, struct {
+            fn work(c: ECtx, start: usize, end: usize) void {
+                const n: usize = c.a.n_cols;
+                const ldo: usize = c.a.ldo;
+                for (start..end) |r| {
+                    const src = c.tmp + r * n;
+                    const dst = c.out + r * ldo;
+                    const res = c.resid + r * ldo;
+                    for (0..n) |col| {
+                        const v = src[col];
+                        const vb = v + if (c.bias) |b| f16ToF32(b[col]) else 0.0;
+                        const y: f32 = switch (c.a.epi) {
+                            abi.HIX2_QWEN4_VIT_EPI_F16 => v,
+                            abi.HIX2_QWEN4_VIT_EPI_F16_BIAS => vb,
+                            abi.HIX2_QWEN4_VIT_EPI_F16_GELU_TANH => q4vGeluTanh(vb),
+                            abi.HIX2_QWEN4_VIT_EPI_F16_GELU_EXACT => q4vGeluExact(vb),
+                            else => f16ToF32(res[col]) + vb,
+                        };
+                        dst[col] = f32ToF16Bits(y);
+                    }
+                }
+            }
+        }.work);
+    }
+
+    fn opQwen4VitPosAdd(self: *CpuHal, a: abi.Hix2Qwen4VitPosAddArgs) void {
+        const t_pf = a.grid_h * a.grid_w;
+        const total = @as(usize, t_pf) * a.frames;
+        if (total == 0 or a.grid_side == 0 or a.hidden_size == 0) return;
+        const Ctx = struct {
+            h: [*]u16,
+            pe: [*]const u16,
+            bias: ?[*]const u16,
+            a: abi.Hix2Qwen4VitPosAddArgs,
+            t_pf: u32,
+        };
+        const ctx = Ctx{
+            .h = ptrFromVa([*]u16, a.h_io_va),
+            .pe = ptrFromVa([*]const u16, a.pos_embed_va),
+            .bias = optPtrFromVa([*]const u16, a.bias_va),
+            .a = a,
+            .t_pf = t_pf,
+        };
+        self.pool.parallelFor(total, 8, ctx, struct {
+            fn work(c: Ctx, start: usize, end: usize) void {
+                const s: u32 = c.a.grid_side;
+                const H: usize = c.a.hidden_size;
+                for (start..end) |t_us| {
+                    const t: u32 = @intCast(t_us);
+                    const yx = q4vYx(t % c.t_pf, c.a.grid_w, c.a.merge_size);
+                    const fy: f32 = if (c.a.grid_h > 1)
+                        @as(f32, @floatFromInt(yx.y)) * @as(f32, @floatFromInt(s - 1)) / @as(f32, @floatFromInt(c.a.grid_h - 1))
+                    else
+                        0.0;
+                    const fx: f32 = if (c.a.grid_w > 1)
+                        @as(f32, @floatFromInt(yx.x)) * @as(f32, @floatFromInt(s - 1)) / @as(f32, @floatFromInt(c.a.grid_w - 1))
+                    else
+                        0.0;
+                    const y0: u32 = @intFromFloat(fy);
+                    const x0: u32 = @intFromFloat(fx);
+                    const y1: u32 = if (y0 + 1 < s) y0 + 1 else s - 1;
+                    const x1: u32 = if (x0 + 1 < s) x0 + 1 else s - 1;
+                    const dy = fy - @as(f32, @floatFromInt(y0));
+                    const dx = fx - @as(f32, @floatFromInt(x0));
+                    const w00 = (1.0 - dy) * (1.0 - dx);
+                    const w01 = (1.0 - dy) * dx;
+                    const w10 = dy * (1.0 - dx);
+                    const w11 = dy * dx;
+
+                    const row = c.h + t_us * H;
+                    const p00 = c.pe + (@as(usize, y0) * s + x0) * H;
+                    const p01 = c.pe + (@as(usize, y0) * s + x1) * H;
+                    const p10 = c.pe + (@as(usize, y1) * s + x0) * H;
+                    const p11 = c.pe + (@as(usize, y1) * s + x1) * H;
+                    for (0..H) |col| {
+                        const pv = roundF16(w00 * f16ToF32(p00[col]) + w01 * f16ToF32(p01[col]) + w10 * f16ToF32(p10[col]) + w11 * f16ToF32(p11[col]));
+                        const bv: f32 = if (c.bias) |b| f16ToF32(b[col]) else 0.0;
+                        const patch_v = roundF16(f16ToF32(row[col]) + bv);
+                        row[col] = f32ToF16Bits(patch_v + pv);
+                    }
+                }
+            }
+        }.work);
+    }
+
+    fn opQwen4VitQkvRope(self: *CpuHal, a: abi.Hix2Qwen4VitQkvRopeArgs) hal.Error!void {
+        const total = @as(usize, a.tokens_per_frame) * a.frames;
+        if (total == 0 or a.num_heads == 0 or a.head_dim == 0) return;
+        if (a.head_dim > 128) return error.Unsupported;
+        const Ctx = struct {
+            qkv: [*]u16,
+            a: abi.Hix2Qwen4VitQkvRopeArgs,
+        };
+        const ctx = Ctx{ .qkv = ptrFromVa([*]u16, a.qkv_io_va), .a = a };
+        self.pool.parallelFor(total, 8, ctx, struct {
+            fn work(c: Ctx, start: usize, end: usize) void {
+                const hd: usize = c.a.head_dim;
+                const half = hd / 2;
+                const qtr = half / 2;
+                var inv_freqs: [32]f32 = undefined;
+                for (0..qtr) |k| {
+                    inv_freqs[k] = 1.0 / std.math.pow(f32, c.a.rope_theta, @as(f32, @floatFromInt(2 * k)) / @as(f32, @floatFromInt(half)));
+                }
+                var cos_t: [64]f32 = undefined;
+                var sin_t: [64]f32 = undefined;
+                for (start..end) |tok_us| {
+                    const tok: u32 = @intCast(tok_us);
+                    const yx = q4vYx(tok % c.a.tokens_per_frame, c.a.grid_w, 2);
+                    const py: f32 = @floatFromInt(yx.y);
+                    const px: f32 = @floatFromInt(yx.x);
+                    for (0..qtr) |k| {
+                        const ay = py * inv_freqs[k];
+                        cos_t[k] = @cos(ay);
+                        sin_t[k] = @sin(ay);
+                        const ax = px * inv_freqs[k];
+                        cos_t[qtr + k] = @cos(ax);
+                        sin_t[qtr + k] = @sin(ax);
+                    }
+                    const nh: usize = c.a.num_heads;
+                    for (0..2) |qk| {
+                        for (0..nh) |h| {
+                            const p = c.qkv + ((tok_us * 3 + qk) * nh + h) * hd;
+                            for (0..half) |d| {
+                                const v0 = f16ToF32(p[d]);
+                                const v1 = f16ToF32(p[d + half]);
+                                p[d] = f32ToF16Bits(v0 * cos_t[d] - v1 * sin_t[d]);
+                                p[d + half] = f32ToF16Bits(v1 * cos_t[d] + v0 * sin_t[d]);
+                            }
+                        }
+                    }
+                }
+            }
+        }.work);
+    }
+
+    fn opQwen4VitAttn(self: *CpuHal, a: abi.Hix2Qwen4VitAttnArgs) hal.Error!void {
+        if (a.total_tokens == 0 or a.num_heads == 0 or a.head_dim == 0) return;
+        if (a.head_dim > 128) return error.Unsupported;
+        const cu_opt = optPtrFromVa([*]const u32, a.cu_seqlens_va);
+        const n_segs: usize = if (cu_opt != null) a.num_segs else 1;
+        if (n_segs == 0) return;
+        const qkv = ptrFromVa([*]const u16, a.qkv_va);
+        const out = ptrFromVa([*]u16, a.out_va);
+        for (0..n_segs) |seg| {
+            const seg_start: usize = if (cu_opt) |cu| cu[seg] else 0;
+            const seg_end: usize = if (cu_opt) |cu| cu[seg + 1] else a.total_tokens;
+            if (seg_end <= seg_start) continue;
+            const T = seg_end - seg_start;
+            const total = T * a.num_heads;
+            const Ctx = struct {
+                vt: *const cpu_isa.KernelVTable,
+                qkv: [*]const u16,
+                out: [*]u16,
+                a: abi.Hix2Qwen4VitAttnArgs,
+                seg_start: usize,
+                T: usize,
+            };
+            const ctx = Ctx{ .vt = self.vt, .qkv = qkv, .out = out, .a = a, .seg_start = seg_start, .T = T };
+            self.pool.parallelFor(total, 8, ctx, struct {
+                fn work(c: Ctx, start: usize, end: usize) void {
+                    const nh: usize = c.a.num_heads;
+                    const hd: usize = c.a.head_dim;
+                    const kv_stride = 3 * nh * hd;
+                    var acc: [128]f32 = undefined;
+                    for (start..end) |idx| {
+                        const qi = idx / nh;
+                        const h = idx % nh;
+                        const q_ptr = c.qkv + ((c.seg_start + qi) * 3 * nh + h) * hd;
+                        const k_base = c.qkv + ((c.seg_start * 3 + 1) * nh + h) * hd;
+                        const v_base = c.qkv + ((c.seg_start * 3 + 2) * nh + h) * hd;
+                        const out_ptr = c.out + ((c.seg_start + qi) * nh + h) * hd;
+                        evalDenseHeadAttn(c.vt, q_ptr, k_base, v_base, kv_stride, kv_stride, 0, c.T, hd, c.a.scale, false, null, out_ptr, acc[0..hd]);
+                    }
+                }
+            }.work);
+        }
+    }
+
+    fn opQwen4EmbedInject(self: *CpuHal, a: abi.Hix2Qwen4EmbedInjectArgs) void {
+        if (a.n_vis == 0 or a.hidden_size == 0) return;
+        const Ctx = struct {
+            x: [*]u16,
+            vis: [*]const u16,
+            pos: [*]const u32,
+            h: usize,
+        };
+        const ctx = Ctx{
+            .x = ptrFromVa([*]u16, a.x_io_va),
+            .vis = ptrFromVa([*]const u16, a.vis_emb_va),
+            .pos = ptrFromVa([*]const u32, a.dst_pos_va),
+            .h = a.hidden_size,
+        };
+        self.pool.parallelFor(a.n_vis, 8, ctx, struct {
+            fn work(c: Ctx, start: usize, end: usize) void {
+                for (start..end) |i| {
+                    const dst_row: usize = c.pos[i];
+                    @memcpy(c.x[dst_row * c.h ..][0..c.h], c.vis[i * c.h ..][0..c.h]);
+                }
+            }
+        }.work);
+    }
 };
 
 // ---------------------------------------------------------------------------
 // Host unit tests
 // ---------------------------------------------------------------------------
 
-test "CpuHal kernel registry covers all 48 symbols" {
+test "CpuHal kernel registry covers all 53 symbols" {
     const required = [_][]const u8{
         "hix2_doorbell_ping",
         "hix2_fwht128_f16",
@@ -2906,11 +3220,16 @@ test "CpuHal kernel registry covers all 48 symbols" {
         "hix2_lfm3_depth_z_f16",
         "hix2_lfm3_codebook_sum_f16",
         "hix2_lfm3_repeat_rows_f16",
+        "hix2_qwen4_vit_gemm_f16",
+        "hix2_qwen4_vit_pos_add_f16",
+        "hix2_qwen4_vit_qkv_rope_f16",
+        "hix2_qwen4_vit_attn_f16",
+        "hix2_qwen4_embed_inject_f16",
     };
     for (required) |sym| {
         try std.testing.expect(kernel_map.get(sym) != null);
     }
-    try std.testing.expectEqual(@as(usize, 48), required.len);
+    try std.testing.expectEqual(@as(usize, 53), required.len);
 }
 
 test "CpuHal lifecycle, ping, fwht128, and lfm3 ops" {

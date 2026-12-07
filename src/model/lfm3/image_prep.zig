@@ -23,7 +23,7 @@ fn roundDiv(v: u32) u32 {
     return @intFromFloat(r);
 }
 
-pub fn smartResize(height: u32, width: u32) !Size {
+pub fn smartResizeWithBounds(height: u32, width: u32, min_px: u64, max_px: u64) !Size {
     const hi = @max(height, width);
     const lo = @min(height, width);
     if (lo == 0 or hi / lo > 200) return error.InvalidImageAspect;
@@ -32,22 +32,30 @@ pub fn smartResize(height: u32, width: u32) !Size {
     const area: u64 = @as(u64, h_bar) * w_bar;
     const hf: f64 = @floatFromInt(height);
     const wf: f64 = @floatFromInt(width);
-    if (area > max_pixels) {
-        const beta = @sqrt(hf * wf / @as(f64, @floatFromInt(max_pixels)));
+    if (area > max_px) {
+        const beta = @sqrt(hf * wf / @as(f64, @floatFromInt(max_px)));
         h_bar = @max(factor, @as(u32, @intFromFloat(@floor(hf / beta / factor))) * factor);
         w_bar = @max(factor, @as(u32, @intFromFloat(@floor(wf / beta / factor))) * factor);
-    } else if (area < min_pixels) {
-        const beta = @sqrt(@as(f64, @floatFromInt(min_pixels)) / (hf * wf));
+    } else if (area < min_px) {
+        const beta = @sqrt(@as(f64, @floatFromInt(min_px)) / (hf * wf));
         h_bar = @as(u32, @intFromFloat(@ceil(hf * beta / factor))) * factor;
         w_bar = @as(u32, @intFromFloat(@ceil(wf * beta / factor))) * factor;
     }
     return .{ .h = h_bar, .w = w_bar };
 }
 
+pub fn smartResize(height: u32, width: u32) !Size {
+    return smartResizeWithBounds(height, width, min_pixels, max_pixels);
+}
+
+pub fn tokenCountWithBounds(width: u32, height: u32, min_px: u64, max_px: u64) u32 {
+    const s = smartResizeWithBounds(height, width, min_px, max_px) catch return 0;
+    return (s.h / patch) * (s.w / patch) / (merge * merge);
+}
+
 /// LLM tokens one image of this size occupies.
 pub fn tokenCount(width: u32, height: u32) u32 {
-    const s = smartResize(height, width) catch return 0;
-    return (s.h / patch) * (s.w / patch) / (merge * merge);
+    return tokenCountWithBounds(width, height, min_pixels, max_pixels);
 }
 
 fn cubic(x: f64) f64 {

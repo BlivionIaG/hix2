@@ -23,6 +23,37 @@ __device__ __forceinline__ void hix2_apply_partial_neox_rope_128(
     }
 }
 
+__device__ __forceinline__ uint32_t hix2_qwen4_mrope_pos(
+    uint32_t tid,
+    uint32_t abs_pos,
+    uint64_t mrope_pos_va,
+    uint32_t mrope_len,
+    int32_t rope_delta) {
+    if (mrope_pos_va != 0ull && abs_pos < mrope_len) {
+        const uint32_t mod3 = tid % 3u;
+        const uint32_t axis = (mod3 == 1u && tid < 33u) ? 1u : ((mod3 == 2u && tid < 30u) ? 2u : 0u);
+        return reinterpret_cast<G_CPTR(uint32_t)>(mrope_pos_va)[static_cast<uint64_t>(abs_pos) * 3ull + axis];
+    }
+    return static_cast<uint32_t>(static_cast<int32_t>(abs_pos) + rope_delta);
+}
+
+__device__ __forceinline__ void hix2_apply_partial_neox_mrope_128(
+    uint32_t tid,
+    uint32_t abs_pos,
+    uint64_t mrope_pos_va,
+    uint32_t mrope_len,
+    int32_t rope_delta,
+    uint32_t rotary_dim,
+    float rope_theta,
+    float& x0,
+    float& x1) {
+    const uint32_t half = rotary_dim >> 1;
+    if (tid < half) {
+        const uint32_t rope_pos = hix2_qwen4_mrope_pos(tid, abs_pos, mrope_pos_va, mrope_len, rope_delta);
+        hix2_apply_partial_neox_rope_128(tid, rope_pos, rotary_dim, rope_theta, x0, x1);
+    }
+}
+
 __device__ __forceinline__ uint32_t hix2_nonneg_f32_to_u32(float v) {
     return (v <= 0.0f) ? 0u : __builtin_bit_cast(uint32_t, v);
 }
