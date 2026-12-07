@@ -212,7 +212,7 @@ fn takeOptionValue(opt: []const u8, eq_val: ?[]const u8, arg_it: anytype, out: a
     if (eq_val) |v| return v;
     const val = arg_it.next() orelse return error.InvalidArgs;
     if (isKnownOption(val)) {
-        try out.print("Error: missing value for {s} (got option '{s}'; use {s}=<value> for dash-prefixed values)\n", .{ opt, val, opt });
+        try out.print("Error: missing value for {s} (got option '{s}'; use {s}=<value> for dash-prefixed values)\n", .{ opt, splitFlagEq(val).flag, opt });
         return error.InvalidArgs;
     }
     return val;
@@ -479,24 +479,25 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
             .@"test" => {
                 if (try parseCommonOption(c, arg, arg_it, &cli_model_seen, out)) continue;
                 if (try parseServeOption(c, arg, arg_it, out)) continue;
-                if (std.mem.eql(u8, arg, "--iters")) {
-                    c.iters = std.fmt.parseInt(u32, try takeOptionValue(arg, null, arg_it, out), 10) catch return error.InvalidArgs;
-                } else if (std.mem.eql(u8, arg, "--ref")) {
-                    c.ref_path = try takeOptionValue(arg, null, arg_it, out);
-                } else if (std.mem.eql(u8, arg, "--prefill-len")) {
-                    c.prefill_len = std.fmt.parseInt(usize, try takeOptionValue(arg, null, arg_it, out), 10) catch return error.InvalidArgs;
-                } else if (std.mem.eql(u8, arg, "--prefill-chunk")) {
-                    c.prefill_chunk_opt = try parseIntRange(usize, try takeOptionValue(arg, null, arg_it, out), 32, 2048);
-                } else if (std.mem.eql(u8, arg, "--golden-dir")) {
-                    c.golden_dir = try takeOptionValue(arg, null, arg_it, out);
-                } else if (std.mem.eql(u8, arg, "--vision-golden-dir")) {
-                    c.lfm3_vision_dir = try takeOptionValue(arg, null, arg_it, out);
-                } else if (std.mem.eql(u8, arg, "--video-golden-dir")) {
-                    c.lfm3_video_dir = try takeOptionValue(arg, null, arg_it, out);
-                } else if (std.mem.eql(u8, arg, "--audio-golden-dir")) {
-                    c.lfm3_audio_dir = try takeOptionValue(arg, null, arg_it, out);
-                } else if (std.mem.eql(u8, arg, "--speech-golden-dir")) {
-                    c.lfm3_speech_dir = try takeOptionValue(arg, null, arg_it, out);
+                const sp = splitFlagEq(arg);
+                if (std.mem.eql(u8, sp.flag, "--iters")) {
+                    c.iters = std.fmt.parseInt(u32, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 10) catch return error.InvalidArgs;
+                } else if (std.mem.eql(u8, sp.flag, "--ref")) {
+                    c.ref_path = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--prefill-len")) {
+                    c.prefill_len = std.fmt.parseInt(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 10) catch return error.InvalidArgs;
+                } else if (std.mem.eql(u8, sp.flag, "--prefill-chunk")) {
+                    c.prefill_chunk_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 32, 2048);
+                } else if (std.mem.eql(u8, sp.flag, "--golden-dir")) {
+                    c.golden_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--vision-golden-dir")) {
+                    c.lfm3_vision_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--video-golden-dir")) {
+                    c.lfm3_video_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--audio-golden-dir")) {
+                    c.lfm3_audio_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                } else if (std.mem.eql(u8, sp.flag, "--speech-golden-dir")) {
+                    c.lfm3_speech_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
                 } else if (std.mem.startsWith(u8, arg, "-")) {
                     try out.print("Unknown test option: {s} (use hix2 test --help)\n", .{arg});
                     return error.InvalidArgs;
@@ -517,11 +518,13 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
             },
             .bench => {
                 if (try parseCommonOption(c, arg, arg_it, &cli_model_seen, out)) continue;
-                if (std.mem.eql(u8, arg, "--iters")) {
-                    c.iters = std.fmt.parseInt(u32, try takeOptionValue(arg, null, arg_it, out), 10) catch return error.InvalidArgs;
-                } else if (std.mem.eql(u8, arg, "--prefill-len")) {
-                    c.prefill_len = std.fmt.parseInt(usize, try takeOptionValue(arg, null, arg_it, out), 10) catch return error.InvalidArgs;
-                } else if (std.mem.eql(u8, arg, "--profile")) {
+                const sp = splitFlagEq(arg);
+                if (std.mem.eql(u8, sp.flag, "--iters")) {
+                    c.iters = std.fmt.parseInt(u32, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 10) catch return error.InvalidArgs;
+                } else if (std.mem.eql(u8, sp.flag, "--prefill-len")) {
+                    c.prefill_len = std.fmt.parseInt(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 10) catch return error.InvalidArgs;
+                } else if (std.mem.eql(u8, sp.flag, "--profile")) {
+                    if (sp.eq_val != null) return error.InvalidArgs;
                     c.bench_profile = true;
                 } else if (std.mem.startsWith(u8, arg, "-")) {
                     try out.print("Unknown bench option: {s} (use hix2 bench --help)\n", .{arg});
@@ -857,6 +860,18 @@ test "applyArgs review hardening: nan utilization, missing operand, HIX2_MODEL o
         var it = SliceArgIter{ .items = &argv };
         try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
     }
+    // Missing operand before --hf-token=hf_secret must not print secret in diagnostics
+    {
+        var err_buf: [256]u8 = undefined;
+        var ew = std.Io.Writer.fixed(&err_buf);
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "org/repo", "--spill-dir", "--hf-token=hf_secret" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &ew));
+        const written = err_buf[0..ew.end];
+        try std.testing.expect(std.mem.indexOf(u8, written, "--hf-token") != null);
+        try std.testing.expect(std.mem.indexOf(u8, written, "hf_secret") == null);
+    }
     {
         var c = CliConfig{};
         const argv = [_][]const u8{ "serve", "org/repo", "--spill-dir=-dashdir", "--offline" };
@@ -864,6 +879,29 @@ test "applyArgs review hardening: nan utilization, missing operand, HIX2_MODEL o
         try applyArgs(&c, &it, &dw);
         try std.testing.expectEqualStrings("-dashdir", c.spill_dir.?);
         try std.testing.expect(c.offline_mode);
+    }
+    // test/bench support --opt=val and dash-prefixed =val, and reject --profile=1
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "test", "prefill", "--iters=7", "--golden-dir=-fixtures" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(@as(u32, 7), c.iters);
+        try std.testing.expectEqualStrings("-fixtures", c.golden_dir.?);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "bench", "attn", "--prefill-len=2048", "--iters=4" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(@as(usize, 2048), c.prefill_len);
+        try std.testing.expectEqual(@as(u32, 4), c.iters);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "bench", "lfm3", "--model", "/tmp/lfm3.hix2pack", "--profile=1" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
     }
 
     // Positional model overrides HIX2_MODEL, while a second positional model is still rejected

@@ -321,11 +321,12 @@ pub fn resolveAutoOffload(
         const leftover = avail_vram_bytes - (offloaded_weights_bytes + fixed_overhead_bytes);
         const max_experts = full_weights_bytes - offloaded_weights_bytes;
         const pool_bytes = @min(max_experts, @max(min_moe_pool, (leftover * 60) / 100));
+        const moe_ram: usize = if (ram_budget_mb > 0) @max(@as(usize, 1), (ram_budget_mb * 3) / 4) else 0;
         return .{
             .can_fit = true,
             .moe_offload_vram_mb = @intCast(@max(@as(u64, 1), pool_bytes / (1024 * 1024))),
-            .moe_offload_ram_mb = if (ram_budget_mb > 0) (ram_budget_mb * 3) / 4 else 0,
-            .kv_offload_ram_mb = if (ram_budget_mb > 0) ram_budget_mb / 4 else 0,
+            .moe_offload_ram_mb = moe_ram,
+            .kv_offload_ram_mb = ram_budget_mb -| moe_ram,
         };
     }
     return .{ .can_fit = false };
@@ -353,6 +354,7 @@ const SpillPaths = struct {
 
 fn resolveSpillPaths(allocator: std.mem.Allocator, io: std.Io, spill_dir: ?[]const u8) !SpillPaths {
     const dir = spill_dir orelse return .{ .allocator = allocator };
+    if (dir.len == 0) return error.InvalidArgs;
     const clean = std.mem.trimEnd(u8, dir, "/");
     const base = if (clean.len > 0) clean else "/";
     try std.Io.Dir.cwd().createDirPath(io, base);
@@ -456,6 +458,10 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         @min(full_threshold, moe_threshold)
     else
         full_threshold;
+    if (c.ram_budget_mb > 0 and c.ram_budget_mb < c.tp_world) {
+        try out.print("Error: --ram-budget-mb ({d}) must be >= TP world size ({d})\n", .{ c.ram_budget_mb, c.tp_world });
+        return error.InvalidArgs;
+    }
     const q4_avail_vram = computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), c.gpu_mem_util, wait_target);
     const per_rank_ram_mb = perRankRamBudgetMb(c.ram_budget_mb, c.tp_world);
     const offload_plan = resolveAutoOffload(q4_avail_vram, q4_est_full.weights_bytes, off_weights, fixed_overhead, per_rank_ram_mb);
@@ -691,6 +697,10 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const full_weights_per_rank = (effective_full_pack + w64 - 1) / w64 + dense_est;
     const offloaded_per_rank = ((pack_payload_bytes -| pack_hi2_bytes) + w64 - 1) / w64 + dense_est;
     const min_runtime_and_kv: u64 = computeInkling2RuntimeHeadroom(c.active_model_cfg, opts.kv_cache_mode, c.tp_world, c.max_active_seqs, null) + 256 * 1024 * 1024;
+    if (c.ram_budget_mb > 0 and c.ram_budget_mb < c.tp_world) {
+        try out.print("Error: --ram-budget-mb ({d}) must be >= TP world size ({d})\n", .{ c.ram_budget_mb, c.tp_world });
+        return error.InvalidArgs;
+    }
     const per_rank_ram_mb = perRankRamBudgetMb(c.ram_budget_mb, c.tp_world);
     const offload_plan: AutoOffloadPlan = if (c.pack_file_path != null and pack_hi2_bytes > 0)
         resolveAutoOffload(avail_budget, full_weights_per_rank, offloaded_per_rank, min_runtime_and_kv, per_rank_ram_mb)
@@ -1006,6 +1016,12 @@ test "Qwen4ServeOpts defaults kv_cache_mode to fp16 and resolveAutoOffload adapt
     try std.testing.expectEqual(@as(usize, 3072), off.moe_offload_ram_mb);
     try std.testing.expectEqual(@as(usize, 1024), off.kv_offload_ram_mb);
 
+    // Tiny positive RAM budget (1 MiB) must clamp moe_offload_ram_mb >= 1 (never 0 = unlimited)
+    const tiny_off = resolveAutoOffload(14 * giB, 18 * giB, 4 * giB, 2 * giB, 1);
+    try std.testing.expect(tiny_off.can_fit);
+    try std.testing.expectEqual(@as(usize, 1), tiny_off.moe_offload_ram_mb);
+    try std.testing.expectEqual(@as(usize, 0), tiny_off.kv_offload_ram_mb);
+
     // Insufficient even with MoE offloaded -> cannot fit
     const oom = resolveAutoOffload(5 * giB, 18 * giB, 4 * giB, 2 * giB, 0);
     try std.testing.expect(!oom.can_fit);
@@ -1039,6 +1055,7 @@ test "serve review fixes: perRankRamBudgetMb, runtime headroom SWA scaling, lega
         } else |_| {}
         allocator.free(parent_tmp);
     }
+    try std.testing.expectError(error.InvalidArgs, resolveSpillPaths(allocator, io, ""));
     var sp = try resolveSpillPaths(allocator, io, parent_tmp);
     try std.testing.expect(sp.instance_dir != null);
     try std.testing.expect(std.mem.endsWith(u8, sp.kv_path.?, "/kv_spill.bin"));

@@ -457,7 +457,8 @@ pub fn runHfSelfTest(
         defer allocator.free(cached_sha);
         const snap_dir = try hf_hub.snapshotDirPath(allocator, cache_dir, parsed.target, cached_sha);
         defer allocator.free(snap_dir);
-        const cfg_info = try readConfigMetadataInDirOrPack(allocator, io, snap_dir, null);
+        const cfg_info = (try model_config.loadFromDir(allocator, io, snap_dir)) orelse return error.OfflineCacheMiss;
+        try cfg_info.validateKernelSupport();
         try out.print(
             "[PASS] hf_hub_resolve (offline): repo={s} sha={s} hidden={d} layers={d} experts={d} eos={any} cache={s}\n",
             .{
@@ -492,6 +493,7 @@ pub fn runHfSelfTest(
     if (meta.findFile("config.json") != null) {
         _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, "config.json", token, endpoint, out);
         cfg_info = try readConfigMetadataInDirOrPack(allocator, io, snap_dir, null);
+        try hf_hub.writeCachedRevisionSha(allocator, io, cache_dir, parsed.target, rev, meta.sha);
     }
 
     try out.print(
@@ -632,6 +634,12 @@ test "runHfSelfTest offline uses local cache without network and fails on cache 
     const snap_dir = try hf_hub.snapshotDirPath(allocator, tmp_cache, "BlivionIaG/TestOfflineRepo", sha);
     defer allocator.free(snap_dir);
     try hf_hub.ensureDirPath(io, snap_dir);
+
+    // Ref cached but snapshot directory has no config.json -> must fail with OfflineCacheMiss
+    try std.testing.expectError(
+        error.OfflineCacheMiss,
+        runHfSelfTest(allocator, io, &env_map, "BlivionIaG/TestOfflineRepo", null, null, tmp_cache, true, &ow),
+    );
 
     const cfg_path = try std.fmt.allocPrintSentinel(allocator, "{s}/config.json", .{snap_dir}, 0);
     defer allocator.free(cfg_path);
