@@ -140,12 +140,12 @@ fn computeBatchMaxSplits(seq_pos: []const u32, shared_prefix_tokens: u32) struct
     var full_max: u32 = 1;
     var full_split_kv: u32 = 0;
     var win_max: u32 = 1;
-    const use_l3_mq = (shared_prefix_tokens >= 256) and (seq_pos.len >= 2) and (seq_pos.len <= 8);
+    var max_pos_b: u32 = 0;
+    for (seq_pos) |sp| {
+        if (sp > max_pos_b) max_pos_b = sp;
+    }
+    const use_l3_mq = shouldUseL3Mq(0, shared_prefix_tokens, @intCast(seq_pos.len), max_pos_b);
     if (use_l3_mq) {
-        var max_pos_b: u32 = 0;
-        for (seq_pos) |sp| {
-            if (sp > max_pos_b) max_pos_b = sp;
-        }
         const split_kv = decode.computeSplitKv(max_pos_b, 0);
         full_split_kv = split_kv;
         full_max = max_pos_b / split_kv + 1;
@@ -1746,4 +1746,14 @@ test "shouldUseL3Mq crossover gate policy" {
     try std.testing.expect(shouldUseL3Mq(0, 32768, 2, 32768));
     try std.testing.expect(shouldUseL3Mq(0, 65536, 4, 65536));
     try std.testing.expect(shouldUseL3Mq(0, 131072, 8, 131072));
+
+    const below_cutoff_mix = computeBatchMaxSplits(&.{ 32767, 32768 }, 1000);
+    const below_cutoff_eq = computeBatchMaxSplits(&.{ 32768, 32768 }, 1000);
+    try std.testing.expectEqual(@as(u32, 0), below_cutoff_mix.full_split_kv);
+    try std.testing.expectEqual(@as(u32, 64), below_cutoff_mix.full);
+    try std.testing.expectEqual(@as(u32, 33), below_cutoff_eq.full);
+
+    const mq_splits = computeBatchMaxSplits(&.{ 32767, 32768 }, 32768);
+    try std.testing.expectEqual(@as(u32, 1024), mq_splits.full_split_kv);
+    try std.testing.expectEqual(@as(u32, 33), mq_splits.full);
 }
