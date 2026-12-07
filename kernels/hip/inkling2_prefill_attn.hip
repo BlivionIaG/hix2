@@ -178,13 +178,14 @@ __device__ __forceinline__ u32x4 load_kv_blk_16B(
     } else {
         const uint2 b8 = *reinterpret_cast<G_CPTR(uint2)>(blk_va + voff_data);
         const uint32_t meta = *reinterpret_cast<G_CPTR(uint32_t)>(blk_va + voff_meta);
-        const v2h sc_v2h = __builtin_bit_cast(v2h, __builtin_amdgcn_perm(meta, meta, 0x01000100u));
-        const v2h zp_v2h = __builtin_bit_cast(v2h, __builtin_amdgcn_perm(meta, meta, 0x03020302u));
+        float sc, zp;
+        hix2_unpack_h2_word(meta, sc, zp);
         const v2h bias = {static_cast<__fp16>(1152.0f), static_cast<__fp16>(1152.0f)};
-        auto dec2 = [sc_v2h, zp_v2h, bias](uint32_t u, uint32_t sel) -> uint32_t {
-            const v2h x_f16 = __builtin_bit_cast(v2h, __builtin_amdgcn_perm(0x64006400u, u, sel));
-            const v2h q_f16 = (x_f16 - bias) * sc_v2h + zp_v2h;
-            return __builtin_bit_cast(uint32_t, q_f16);
+        auto dec2 = [sc, zp, bias](uint32_t u, uint32_t sel) -> uint32_t {
+            const v2h q_h2 = __builtin_bit_cast(v2h, __builtin_amdgcn_perm(0x64006400u, u, sel)) - bias;
+            const float f0 = fmaf(static_cast<float>(q_h2[0]), sc, zp);
+            const float f1 = fmaf(static_cast<float>(q_h2[1]), sc, zp);
+            return hix2_pack_h2_bits(f0, f1);
         };
         const uint32_t u0 = b8.x ^ 0x80808080u;
         const uint32_t u1 = b8.y ^ 0x80808080u;
