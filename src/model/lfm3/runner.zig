@@ -37,11 +37,9 @@ pub fn loadModule(
     hsaco_dir: []const u8,
     name: []const u8,
 ) !hal.ModuleHandle {
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.hsaco", .{ hsaco_dir, name });
-    const elf = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(8 * 1024 * 1024));
-    defer allocator.free(elf);
-    return try device.loadHsaco(0, elf);
+    var file_buf: [128]u8 = undefined;
+    const filename = try std.fmt.bufPrint(&file_buf, "{s}.hsaco", .{name});
+    return device.loadHsacoFile(allocator, io, 0, hsaco_dir, filename);
 }
 
 pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, hsaco_dir: []const u8) !Kernels {

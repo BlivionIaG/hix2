@@ -37,10 +37,11 @@ RUN zig build test --summary all \
       -Dbpf-clang=/usr/bin/clang \
  && mkdir -p /opt/hix2/bin /opt/hix2/hsaco /opt/hix2/ebpf \
  && cp zig-out/bin/hix2 /opt/hix2/bin/hix2 \
- && cp zig-out/hsaco/*.hsaco /opt/hix2/hsaco/ \
+ && cp -r zig-out/hsaco/. /opt/hix2/hsaco/ \
  && cp zig-out/ebpf/kfd_watch.bpf.o /opt/hix2/ebpf/kfd_watch.bpf.o \
  && chmod 0755 /opt/hix2 /opt/hix2/bin /opt/hix2/hsaco /opt/hix2/ebpf /opt/hix2/bin/hix2 \
- && chmod 0644 /opt/hix2/hsaco/*.hsaco /opt/hix2/ebpf/kfd_watch.bpf.o
+ && find /opt/hix2/hsaco -type f -name '*.hsaco' -exec chmod 0644 {} + \
+ && chmod 0644 /opt/hix2/ebpf/kfd_watch.bpf.o
 
 # -----------------------------------------------------------------------------
 # Fast local distroless packaging target (docker build --target prebuilt ...)

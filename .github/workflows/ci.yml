@@ -45,6 +45,7 @@ jobs:
             curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
               | tar -xJ -C /usr/local
             /usr/local/zig-x86_64-linux-${ZIG_VERSION}/zig build test --summary all
+            /usr/local/zig-x86_64-linux-${ZIG_VERSION}/zig build test -Dgpu-arch=both --summary all
           '
 
   isa-audit-matrix:
@@ -57,6 +58,7 @@ jobs:
           - gfx1033
           - gfx1100
           - gfx1102
+          - both
     steps:
       - name: Free runner disk space
         run: |
@@ -85,7 +87,7 @@ jobs:
                 -Dgpu-arch="${GPU_ARCH}" \
                 -Drocm-path=/opt/rocm \
                 -Dllvm-bin=/opt/rocm/llvm/bin
-              if [ "${GPU_ARCH}" = "gfx1030" ] || [ "${GPU_ARCH}" = "gfx1100" ]; then
+              if [ "${GPU_ARCH}" = "gfx1030" ] || [ "${GPU_ARCH}" = "gfx1100" ] || [ "${GPU_ARCH}" = "both" ]; then
                 zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3 \
                   -Dgpu-arch="${GPU_ARCH}" \
                   -Drocm-path=/opt/rocm \

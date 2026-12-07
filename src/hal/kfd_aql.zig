@@ -1,7 +1,8 @@
 const std = @import("std");
 const linux = std.os.linux;
 const build_options = @import("build_options");
-const BLIT_COPY_HSACO: []const u8 = @embedFile("blit_copy_hsaco");
+const BLIT_COPY_RDNA2_HSACO: []const u8 = @embedFile("blit_copy_rdna2_hsaco");
+const BLIT_COPY_RDNA3_HSACO: []const u8 = @embedFile("blit_copy_rdna3_hsaco");
 const BLIT_STAGE_BYTES: usize = 16 * 1024 * 1024;
 const BlitCopyArgs = extern struct {
     dst_va: u64,
@@ -378,7 +379,14 @@ fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
     return buf[0..s.len :0];
 }
 
-fn discoverRdnaGpus(out: *[16]TopoGpu) usize {
+fn isCompiledGfxTarget(gfx: u32) bool {
+    for (build_options.gpu_arches) |arch| {
+        if (hal.parseGfxTarget(arch) == gfx) return true;
+    }
+    return false;
+}
+
+fn discoverRdnaGpus(out: *[16]TopoGpu, arch_filter_gfx: ?u32) usize {
     var count: usize = 0;
     var path_buf: [128]u8 = undefined;
     var text_buf: [4096]u8 = undefined;
@@ -393,9 +401,11 @@ fn discoverRdnaGpus(out: *[16]TopoGpu) usize {
 
         const prop_path = bufPrintZ(&path_buf, "/sys/class/kfd/kfd/topology/nodes/{d}/properties", .{node}) catch continue;
         const props = readSmallSysfs(prop_path.ptr, &text_buf) orelse continue;
-        const expected_gfx: u32 = hal.parseGfxTarget(build_options.gpu_arch);
         const gfx = parsePropU32(props, "gfx_target_version") orelse continue;
-        if (gfx != expected_gfx) continue;
+        if (!isCompiledGfxTarget(gfx)) continue;
+        if (arch_filter_gfx) |expected_gfx| {
+            if (gfx != expected_gfx) continue;
+        }
 
         const drm = parsePropU32(props, "drm_render_minor") orelse continue;
         const simd = parsePropU32(props, "simd_count") orelse 144;
@@ -480,10 +490,18 @@ pub const KfdAql = struct {
     kernels: std.ArrayList(hal.KernelDesc) = .empty,
     peer_maps: std.AutoHashMapUnmanaged(u64, u8) = .empty,
     host_write_gen: u64 = 1,
+    arch_filter_gfx: ?u32 = null,
 
     pub fn create(allocator: std.mem.Allocator) hal.Error!*KfdAql {
+        return createWithArch(allocator, null);
+    }
+
+    pub fn createWithArch(allocator: std.mem.Allocator, arch_filter: ?[]const u8) hal.Error!*KfdAql {
         const self = allocator.create(KfdAql) catch return error.OutOfMemory;
-        self.* = .{ .allocator = allocator };
+        self.* = .{
+            .allocator = allocator,
+            .arch_filter_gfx = if (arch_filter) |a| hal.parseGfxTarget(a) else null,
+        };
         return self;
     }
 
@@ -515,6 +533,7 @@ pub const KfdAql = struct {
         .allocSignal = allocSignal,
         .freeSignal = freeSignal,
         .simdCount = simdCount,
+        .gfxTarget = gfxTarget,
         .beginGraphCapture = beginGraphCapture,
         .endGraphCapture = endGraphCapture,
         .replayGraph = replayGraph,
@@ -526,6 +545,12 @@ pub const KfdAql = struct {
         return self.devs[dev].topo.simd_count;
     }
 
+    fn gfxTarget(ctx: *anyopaque, dev: u32) u32 {
+        const self = fromCtx(ctx);
+        if (dev >= self.num_devs) return 0;
+        return self.devs[dev].topo.gfx_target;
+    }
+
     fn fromCtx(ctx: *anyopaque) *KfdAql {
         return @ptrCast(@alignCast(ctx));
     }
@@ -535,8 +560,16 @@ pub const KfdAql = struct {
         if (gpu_indices.len == 0 or gpu_indices.len > 8) return error.InvalidGpu;
 
         var discovered: [16]TopoGpu = undefined;
-        const n_found = discoverRdnaGpus(&discovered);
+        const n_found = discoverRdnaGpus(&discovered, self.arch_filter_gfx);
         if (n_found == 0) return error.InvalidGpu;
+
+        const first_idx = gpu_indices[0];
+        if (first_idx >= n_found) return error.InvalidGpu;
+        const expected_tp_gfx = discovered[first_idx].gfx_target;
+        for (gpu_indices) |gidx| {
+            if (gidx >= n_found) return error.InvalidGpu;
+            if (discovered[gidx].gfx_target != expected_tp_gfx) return error.Unsupported;
+        }
 
         const kfd_rc = linux.open("/dev/kfd", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
         if (linux.errno(kfd_rc) != .SUCCESS) return error.OpenFailed;
@@ -1679,14 +1712,18 @@ pub const KfdAql = struct {
     fn ensureBlitReady(self: *KfdAql, dev: u32) hal.Error!void {
         if (dev >= self.num_devs) return error.InvalidGpu;
         if (self.devs[dev].blit_kernel != null and self.devs[dev].blit_batch_kernel != null) return;
-        if (BLIT_COPY_HSACO.len == 0) return error.Unsupported;
+        const blit_bytes = if (self.devs[dev].topo.gfx_target >= 110000)
+            BLIT_COPY_RDNA3_HSACO
+        else
+            BLIT_COPY_RDNA2_HSACO;
+        if (blit_bytes.len == 0) return error.Unsupported;
 
         const stage = try self.allocMemInternal(dev, BLIT_STAGE_BYTES, .host_pinned);
         errdefer self.freeMemInternal(stage);
         const q = try createQueue(self, dev, .normal);
         errdefer self.destroyQueueInternal(q.idx);
         const sig = try allocSignal(self, dev);
-        const mod = try self.loadModuleInternal(dev, BLIT_COPY_HSACO, true);
+        const mod = try self.loadModuleInternal(dev, blit_bytes, true);
         const kernel = try getKernel(self, mod, "hix2_blit_copy");
         const batch_kernel = try getKernel(self, mod, "hix2_blit_batch");
 
