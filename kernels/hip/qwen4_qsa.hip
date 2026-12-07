@@ -1,55 +1,12 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_qwen4.h"
+
+#define block_sum_128 hix2_block_sum_128_f32
+#define apply_partial_neox_rope_128 hix2_apply_partial_neox_rope_128
+#define nonneg_f32_to_u32 hix2_nonneg_f32_to_u32
 
 namespace {
-
-__device__ __forceinline__ float block_sum_128(float v, int wave, int lane, float* s_red) {
-    v = hix2_wave_sum_f32(v);
-    if (lane == 0) s_red[wave] = v;
-    __syncthreads();
-    const float sum = s_red[0] + s_red[1] + s_red[2] + s_red[3];
-    __syncthreads();
-    return sum;
-}
-
-__device__ __forceinline__ void apply_partial_neox_rope_128(
-    const float* s_in,
-    uint32_t dim,
-    uint32_t tid,
-    uint32_t pos,
-    uint32_t rotary_dim,
-    float rope_theta,
-    float& out0,
-    float& out1) {
-    const uint32_t half = rotary_dim >> 1;
-    if (tid < half) {
-        const float freq = powf(rope_theta, -2.0f * static_cast<float>(tid) / static_cast<float>(rotary_dim));
-        const float ang = static_cast<float>(pos) * freq;
-        const float cs = cosf(ang);
-        const float sn = sinf(ang);
-        const float a = s_in[tid];
-        const float b = s_in[tid + half];
-        out0 = a * cs - b * sn;
-    } else if (tid < rotary_dim) {
-        const uint32_t j = tid - half;
-        const float freq = powf(rope_theta, -2.0f * static_cast<float>(j) / static_cast<float>(rotary_dim));
-        const float ang = static_cast<float>(pos) * freq;
-        const float cs = cosf(ang);
-        const float sn = sinf(ang);
-        const float a = s_in[j];
-        const float b = s_in[j + half];
-        out0 = a * sn + b * cs;
-    } else {
-        out0 = s_in[tid];
-    }
-    if (dim > 128u) {
-        out1 = s_in[tid + 128u];
-    }
-}
-
-__device__ __forceinline__ uint32_t nonneg_f32_to_u32(float v) {
-    return (v <= 0.0f) ? 0u : __builtin_bit_cast(uint32_t, v);
-}
 
 __device__ __forceinline__ void qsa_quant_group32_write(
     float v,

@@ -26,21 +26,7 @@ __device__ __forceinline__ void softcap_argmax_impl(
             bi = i;
         }
     }
-    s_val[tid] = bv;
-    s_idx[tid] = bi;
-    __syncthreads();
-
-    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
-        if (tid < stride) {
-            const float ov = s_val[tid + stride];
-            const uint32_t oi = s_idx[tid + stride];
-            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
-                s_val[tid] = ov;
-                s_idx[tid] = oi;
-            }
-        }
-        __syncthreads();
-    }
+    hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
     if (tid == 0u) {
         if (out_val != nullptr) *out_val = s_val[0];
         if (out_idx != nullptr) *out_idx = s_idx[0];
@@ -492,21 +478,7 @@ void hix2_softcap_argmax_part_f32(Hix2SoftcapArgmaxPartArgs args) {
             bi = i;
         }
     }
-    s_val[tid] = bv;
-    s_idx[tid] = bi;
-    __syncthreads();
-
-    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
-        if (tid < stride) {
-            const float ov = s_val[tid + stride];
-            const uint32_t oi = s_idx[tid + stride];
-            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
-                s_val[tid] = ov;
-                s_idx[tid] = oi;
-            }
-        }
-        __syncthreads();
-    }
+    hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
     if (tid == 0u) {
         reinterpret_cast<float*>(args.part_val_va)[bid] = s_val[0];
         reinterpret_cast<uint32_t*>(args.part_idx_va)[bid] = s_idx[0];
@@ -533,21 +505,7 @@ void hix2_softcap_argmax_final_f32(Hix2SoftcapArgmaxFinalArgs args) {
             bi = idx;
         }
     }
-    s_val[tid] = bv;
-    s_idx[tid] = bi;
-    __syncthreads();
-
-    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
-        if (tid < stride) {
-            const float ov = s_val[tid + stride];
-            const uint32_t oi = s_idx[tid + stride];
-            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
-                s_val[tid] = ov;
-                s_idx[tid] = oi;
-            }
-        }
-        __syncthreads();
-    }
+    hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
     if (tid == 0u) {
         *reinterpret_cast<uint32_t*>(args.out_tok_va) = s_idx[0];
         if (args.out_val_va != 0ull) {

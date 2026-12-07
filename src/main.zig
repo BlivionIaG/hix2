@@ -165,7 +165,7 @@ pub fn main(init: std.process.Init) !void {
     const need_inkling2_serve = (cli.run_test_server or cli.run_serve) and !is_qwen4_serve;
 
     const hsaco_dir = resolveAssetDir(io, cli.hsaco_dir_opt, "zig-out/hsaco", "zig-out/hsaco/doorbell_ping.hsaco", "/opt/hix2/hsaco", "/opt/hix2/hsaco/doorbell_ping.hsaco");
-    const gpu_list = try cli.resolveGpuList(allocator, out);
+    const gpu_list = try cli_args.resolveGpuList(&cli, allocator, out);
     defer allocator.free(gpu_list);
 
     const device = switch (cli.backend_kind) {

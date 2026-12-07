@@ -1,0 +1,109 @@
+#pragma once
+
+#include "hix2_abi.h"
+#include "hix2_common.h"
+
+__device__ __forceinline__ uint32_t hix2_phase_u32(uint32_t x) {
+    asm volatile("" : "+v"(x));
+    return x;
+}
+
+template <bool PinSgpr = true>
+__device__ __forceinline__ uint32_t hix2_uniform_u32(uint32_t v) {
+    uint32_t u = __builtin_amdgcn_readfirstlane(v);
+    if constexpr (PinSgpr) {
+        asm volatile("" : "+s"(u));
+    }
+    return u;
+}
+
+template <bool PinSgpr = true>
+__device__ __forceinline__ uint64_t hix2_uniform_u64(uint64_t v) {
+    uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v));
+    uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v >> 32));
+    if constexpr (PinSgpr) {
+        asm volatile("" : "+s"(lo), "+s"(hi));
+    }
+    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+}
+
+__device__ __forceinline__ void hix2_partition_ctas(
+    uint32_t cta,
+    uint32_t mega_ctas,
+    uint32_t n_groups,
+    uint32_t& grp,
+    uint32_t& local_cta,
+    uint32_t& grp_ctas) {
+    const uint32_t base = hix2_uniform_u32(mega_ctas / n_groups);
+    const uint32_t rem = hix2_uniform_u32(mega_ctas - base * n_groups);
+    const uint32_t big_total = hix2_uniform_u32(rem * (base + 1u));
+    if (cta < big_total) {
+        grp = hix2_uniform_u32(cta / (base + 1u));
+        local_cta = hix2_uniform_u32(cta - grp * (base + 1u));
+        grp_ctas = hix2_uniform_u32(base + 1u);
+    } else {
+        const uint32_t off = hix2_uniform_u32(cta - big_total);
+        grp = hix2_uniform_u32(rem + off / base);
+        local_cta = hix2_uniform_u32(off - (grp - rem) * base);
+        grp_ctas = base;
+    }
+}
+
+template <typename StateT, bool InvCaches = true, uint32_t FallbackCtas = 0u, bool PinSgpr = true>
+__device__ __forceinline__ void hix2_mega_grid_sync(
+    uint64_t state_va,
+    uint32_t* lds_step_gen) {
+    G_CPTR(StateT) st = reinterpret_cast<G_CPTR(StateT)>(hix2_uniform_u64<PinSgpr>(state_va));
+    const uint32_t raw_mc = st->mega_ctas;
+    const uint32_t mega_ctas = (FallbackCtas != 0u)
+        ? hix2_uniform_u32<PinSgpr>((raw_mc != 0u) ? raw_mc : FallbackCtas)
+        : hix2_uniform_u32<PinSgpr>(raw_mc);
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t next_gen = (*lds_step_gen) + 1u;
+
+    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+    __syncthreads();
+    if (tid == 0u) {
+        G_PTR(uint32_t) ctr = reinterpret_cast<G_PTR(uint32_t)>(st->barrier_ctr_va);
+        G_PTR(uint32_t) gen = reinterpret_cast<G_PTR(uint32_t)>(st->barrier_gen_va);
+        const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED);
+        if (ticket + 1u == next_gen * mega_ctas) {
+#if defined(HIX2_RDNA2)
+            asm volatile(
+                "global_store_dword %0, %1, off glc\n\t"
+                "s_waitcnt_vscnt null, 0"
+                :: "v"(gen), "v"(next_gen) : "memory");
+#elif defined(HIX2_RDNA3)
+            asm volatile(
+                "global_store_b32 %0, %1, off glc\n\t"
+                "s_waitcnt_vscnt null, 0"
+                :: "v"(gen), "v"(next_gen) : "memory");
+#endif
+        } else {
+            while (true) {
+                uint32_t cur_g;
+#if defined(HIX2_RDNA2)
+                asm volatile(
+                    "global_load_dword %0, %1, off glc dlc\n\t"
+                    "s_waitcnt vmcnt(0)"
+                    : "=v"(cur_g) : "v"(gen) : "memory");
+#elif defined(HIX2_RDNA3)
+                asm volatile(
+                    "global_load_b32 %0, %1, off glc dlc\n\t"
+                    "s_waitcnt vmcnt(0)"
+                    : "=v"(cur_g) : "v"(gen) : "memory");
+#endif
+                if (static_cast<int32_t>(cur_g - next_gen) >= 0) break;
+                __builtin_amdgcn_s_sleep(1);
+            }
+        }
+        *lds_step_gen = next_gen;
+        if constexpr (InvCaches) {
+            asm volatile("buffer_gl1_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
+        }
+    }
+    __syncthreads();
+    if constexpr (InvCaches) {
+        asm volatile("buffer_gl0_inv\n\ts_dcache_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+    }
+}

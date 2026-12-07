@@ -23,14 +23,7 @@ __device__ __forceinline__ float rademacher_sign(uint32_t col_idx) {
     return hix2_rademacher_sign(HIX2_SEED_COL, col_idx);
 }
 
-__device__ __forceinline__ uint32_t pack_i8x4_from_f(float v0, float v1, float v2, float v3, float inv) {
-    auto clamp_b = [inv](float x) -> uint32_t {
-        int q = static_cast<int>(rintf(x * inv));
-        q = (q < -127) ? -127 : ((q > 127) ? 127 : q);
-        return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
-    };
-    return clamp_b(v0) | (clamp_b(v1) << 8) | (clamp_b(v2) << 16) | (clamp_b(v3) << 24);
-}
+#define pack_i8x4_from_f hix2_pack_i8x4_from_f
 
 // ---------------------------------------------------------------------------
 // 1. Batched Router TopK-8 Prefill: grid=(m_tokens, 1, 1), block=(128, 1, 1)

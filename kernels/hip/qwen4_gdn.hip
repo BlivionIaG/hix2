@@ -1,18 +1,7 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
 
-namespace {
-
-__device__ __forceinline__ float block_sum_128(float v, int wave, int lane, float* s_red) {
-    v = hix2_wave_sum_f32(v);
-    if (lane == 0) s_red[wave] = v;
-    __syncthreads();
-    const float sum = s_red[0] + s_red[1] + s_red[2] + s_red[3];
-    __syncthreads();
-    return sum;
-}
-
-} // namespace
+#define block_sum_128 hix2_block_sum_128_f32
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_gdn_conv_silu_f16(Hix2Qwen4GdnConvSiluArgs args) {

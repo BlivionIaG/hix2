@@ -46,27 +46,8 @@ __device__ __forceinline__ uint32_t compute_attn_split(uint32_t pos, uint32_t wi
     return split_kv;
 }
 
-__device__ __forceinline__ uint32_t group8_absmax_and_sum(float v0, float v1, float v2, float v3, float& out_fsum) {
-    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
-    float fsum = v0 + v1 + v2 + v3;
-    #pragma unroll
-    for (int o = 4; o > 0; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor(amax, o, kWave));
-        fsum += __shfl_xor(fsum, o, kWave);
-    }
-    out_fsum = fsum;
-    return __builtin_bit_cast(uint32_t, amax);
-}
-
-__device__ __forceinline__ int32_t quant_pack_q4(float v0, float v1, float v2, float v3, float inv_scale) {
-    auto q1 = [inv_scale](float x) -> uint32_t {
-        int q = static_cast<int>(rintf(x * inv_scale));
-        q = (q < -127) ? -127 : ((q > 127) ? 127 : q);
-        return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
-    };
-    const uint32_t p = q1(v0) | (q1(v1) << 8) | (q1(v2) << 16) | (q1(v3) << 24);
-    return static_cast<int32_t>(p);
-}
+#define group8_absmax_and_sum hix2_group8_absmax_and_sum
+#define quant_pack_q4(v0, v1, v2, v3, inv) static_cast<int32_t>(hix2_pack_i8x4_from_f((v0), (v1), (v2), (v3), (inv)))
 
 // ---------------------------------------------------------------------------
 // 2. Batched Paged KV Prep (multi-sequence state + block tables): grid=(nkv, m_batch)

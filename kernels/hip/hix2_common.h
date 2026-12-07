@@ -131,3 +131,104 @@ __device__ __forceinline__ float hix2_block_sum_256_f32(float v, float* lds_red)
     }
     return acc;
 }
+
+__device__ __forceinline__ float hix2_block_sum_128_f32(
+    float v,
+    int wave,
+    int lane,
+    float* s_red) {
+    v = hix2_wave_sum_f32(v);
+    if (lane == 0) {
+        s_red[wave] = v;
+    }
+    __syncthreads();
+    const float sum = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    __syncthreads();
+    return sum;
+}
+
+__device__ __forceinline__ float hix2_block_sum_288_f32(float s, float (&red)[9]) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5;
+    s = hix2_wave_sum_f32(s);
+    if (lane == 0u) {
+        red[wave] = s;
+    }
+    __syncthreads();
+    float total = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 9; ++w) {
+        total += red[w];
+    }
+    __syncthreads();
+    return total;
+}
+
+__device__ __forceinline__ float hix2_bf16_bits2f(uint16_t b) {
+    return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
+__device__ __forceinline__ uint16_t hix2_f2h_sat_bits(float v) {
+    constexpr float kHalfMax = 65504.0f;
+    v = (v > kHalfMax) ? kHalfMax : ((v < -kHalfMax) ? -kHalfMax : v);
+    return hix2_f2h_bits(v);
+}
+
+__device__ __forceinline__ uint32_t hix2_pack_h2_sat_bits(float lo, float hi) {
+    return static_cast<uint32_t>(hix2_f2h_sat_bits(lo)) |
+           (static_cast<uint32_t>(hix2_f2h_sat_bits(hi)) << 16);
+}
+
+__device__ __forceinline__ uint32_t hix2_group8_absmax_and_sum(
+    float v0,
+    float v1,
+    float v2,
+    float v3,
+    float& out_fsum) {
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    float fsum = v0 + v1 + v2 + v3;
+    #pragma unroll
+    for (int o = 4; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor(amax, o, HIX2_WAVE_SIZE));
+        fsum += __shfl_xor(fsum, o, HIX2_WAVE_SIZE);
+    }
+    out_fsum = fsum;
+    return __builtin_bit_cast(uint32_t, amax);
+}
+
+__device__ __forceinline__ uint32_t hix2_pack_i8x4_from_f(
+    float v0,
+    float v1,
+    float v2,
+    float v3,
+    float inv) {
+    auto clamp_b = [inv](float x) -> uint32_t {
+        int q = static_cast<int>(rintf(x * inv));
+        q = (q < -127) ? -127 : ((q > 127) ? 127 : q);
+        return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
+    };
+    return clamp_b(v0) | (clamp_b(v1) << 8) | (clamp_b(v2) << 16) | (clamp_b(v3) << 24);
+}
+
+__device__ __forceinline__ void hix2_block_argmax_256(
+    float bv,
+    uint32_t bi,
+    uint32_t tid,
+    float* s_val,
+    uint32_t* s_idx) {
+    s_val[tid] = bv;
+    s_idx[tid] = bi;
+    __syncthreads();
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            const float ov = s_val[tid + stride];
+            const uint32_t oi = s_idx[tid + stride];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+}
