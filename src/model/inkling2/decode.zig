@@ -988,6 +988,7 @@ pub const MegaModel = struct {
             nh_sink_pad,
             max_splits,
             p2p_state_va,
+            cfg.n_routed_experts,
             EXPERT_MOD,
             moe_offload,
             moe_lookahead,
@@ -1011,7 +1012,8 @@ pub const MegaModel = struct {
         nh_sink_pad: usize,
         max_splits: u32,
         p2p_state_va: u64,
-        n_exp: usize,
+        num_experts: u32,
+        pager_num_experts: usize,
         moe_offload: ?inkling2_expert_pager.Inkling2OffloadConfig,
         moe_lookahead: bool,
         w1_blobs: *const [cfg.num_hidden_layers][]const u8,
@@ -1120,7 +1122,7 @@ pub const MegaModel = struct {
             .d_rel = cfg.d_rel,
             .rel_extent = cfg.rel_extent,
             .gate_rank = cfg.loop_gate_rank,
-            .num_experts = @intCast(n_exp),
+            .num_experts = num_experts,
             .top_k = cfg.num_experts_per_tok,
             .loop_start = cfg.loop_start,
             .loop_end = cfg.loop_end,
@@ -1184,7 +1186,7 @@ pub const MegaModel = struct {
                     w2_desc_slices[l].offset,
                 );
             }
-            try self.initExpertPagerHostScratch(n_exp);
+            try self.initExpertPagerHostScratch(pager_num_experts);
         }
     }
 
@@ -1930,6 +1932,7 @@ pub const MegaModel = struct {
             nh_sink_pad,
             max_splits,
             p2p_state_va,
+            @intCast(n_exp),
             n_exp,
             moe_offload,
             moe_lookahead,
