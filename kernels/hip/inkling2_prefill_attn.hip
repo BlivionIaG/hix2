@@ -935,14 +935,14 @@ __device__ __forceinline__ void prefill_attn_tiled_impl(const Hix2PrefillAttnSpl
             const int mp = (tid >> 4) + RGS * u;
             const u32x4 va = vra[u], vb = vrb[u];
             uint4 lo4, hi4;
-            lo4.x = __builtin_amdgcn_perm(vb[0], va[0], 0x05040100u);
-            lo4.y = __builtin_amdgcn_perm(vb[0], va[0], 0x07060302u);
-            lo4.z = __builtin_amdgcn_perm(vb[1], va[1], 0x05040100u);
-            lo4.w = __builtin_amdgcn_perm(vb[1], va[1], 0x07060302u);
-            hi4.x = __builtin_amdgcn_perm(vb[2], va[2], 0x05040100u);
-            hi4.y = __builtin_amdgcn_perm(vb[2], va[2], 0x07060302u);
-            hi4.z = __builtin_amdgcn_perm(vb[3], va[3], 0x05040100u);
-            hi4.w = __builtin_amdgcn_perm(vb[3], va[3], 0x07060302u);
+            lo4.x = (va[0] & 0xFFFFu) | (vb[0] << 16);
+            lo4.y = (va[0] >> 16) | (vb[0] & 0xFFFF0000u);
+            lo4.z = (va[1] & 0xFFFFu) | (vb[1] << 16);
+            lo4.w = (va[1] >> 16) | (vb[1] & 0xFFFF0000u);
+            hi4.x = (va[2] & 0xFFFFu) | (vb[2] << 16);
+            hi4.y = (va[2] >> 16) | (vb[2] & 0xFFFF0000u);
+            hi4.z = (va[3] & 0xFFFFu) | (vb[3] << 16);
+            hi4.w = (va[3] >> 16) | (vb[3] & 0xFFFF0000u);
             *reinterpret_cast<uint4*>(sV + mp * kHeadDim + cc * 4) = lo4;
             *reinterpret_cast<uint4*>(sV + mp * kHeadDim + kHeadDim / 2 + cc * 4) = hi4;
         }
