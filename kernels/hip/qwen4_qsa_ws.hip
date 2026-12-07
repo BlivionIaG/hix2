@@ -75,87 +75,9 @@ void hix2_qwen4_qsa_tail_union_warmup(Hix2Qwen4QsaTailWarmupArgs args) {
     __shared__ uint32_t s_thresh;
     __shared__ uint32_t s_gt_count;
 
-    if (tid == 0u) {
-        s_prefix_ok = 0u;
-        s_thresh = 0u;
-    }
-    __syncthreads();
-
-    uint32_t rem_k = budget;
-    uint32_t prefix = 0u;
-    for (int pass = 0; pass < 4; ++pass) {
-        const uint32_t shift = static_cast<uint32_t>((3 - pass) * 8);
-        const uint32_t mask = (pass == 0) ? 0u : (~0u << (shift + 8u));
-        s_hist[tid] = 0u;
-        __syncthreads();
-
-        for (uint32_t b = tid; b < n_logical; b += 256u) {
-            const uint32_t key = max_scores[b];
-            if ((key & mask) == prefix) {
-                const uint32_t bucket = (key >> shift) & 0xFFu;
-                atomicAdd(&s_hist[bucket], 1u);
-            }
-        }
-        __syncthreads();
-
-        if (tid == 0u) {
-            uint32_t acc = 0u;
-            uint32_t chosen = 0u;
-            for (int bkt = 255; bkt >= 0; --bkt) {
-                const uint32_t cnt = s_hist[bkt];
-                if (acc + cnt >= rem_k) {
-                    chosen = static_cast<uint32_t>(bkt);
-                    s_prefix_ok = rem_k - acc;
-                    break;
-                }
-                acc += cnt;
-            }
-            s_thresh = prefix | (chosen << shift);
-        }
-        __syncthreads();
-        prefix = s_thresh;
-        rem_k = s_prefix_ok;
-    }
-
-    const uint32_t thresh = s_thresh;
-    const uint32_t chunk = (n_logical + 255u) / 256u;
-    const uint32_t b0 = tid * chunk;
-    const uint32_t b1 = (b0 + chunk < n_logical) ? (b0 + chunk) : n_logical;
-    uint32_t local_gt = 0u;
-    for (uint32_t b = b0; b < b1; ++b) {
-        if (max_scores[b] > thresh) ++local_gt;
-    }
-    s_hist[tid] = local_gt;
-    __syncthreads();
-
-    if (tid == 0u) {
-        uint32_t acc = 0u;
-        for (uint32_t i = 0u; i < 256u; ++i) {
-            const uint32_t cnt = s_hist[i];
-            s_hist[i] = acc;
-            acc += cnt;
-        }
-        s_gt_count = acc;
-        *out_cnt = budget;
-    }
-    __syncthreads();
-
-    uint32_t pos_out = s_hist[tid];
-    for (uint32_t b = b0; b < b1; ++b) {
-        if (max_scores[b] > thresh && pos_out < budget) {
-            out_warm[pos_out++] = b;
-        }
-    }
-    __syncthreads();
-
-    if (tid == 0u) {
-        uint32_t cursor = s_gt_count;
-        for (uint32_t b = 0u; b < n_logical && cursor < budget; ++b) {
-            if (max_scores[b] == thresh) {
-                out_warm[cursor++] = b;
-            }
-        }
-    }
+    hix2_radix_topk_compact_u32_256(
+        max_scores, n_logical, budget, tid, out_warm, out_cnt,
+        s_hist, &s_prefix_ok, &s_thresh, &s_gt_count);
 }
 
 // GPU Miss Planner:

@@ -4,13 +4,13 @@
 namespace {
 
 __device__ __forceinline__ void softcap_argmax_impl(
-    float* __restrict__ logits,
+    G_PTR(float) __restrict__ logits,
     uint32_t n,
     float softcap,
-    float* __restrict__ out_val,
-    uint32_t* __restrict__ out_idx) {
-    __shared__ float s_val[256];
-    __shared__ uint32_t s_idx[256];
+    G_PTR(float) __restrict__ out_val,
+    G_PTR(uint32_t) __restrict__ out_idx) {
+    __shared__ float s_val[8];
+    __shared__ uint32_t s_idx[8];
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     float bv = -1.0e30f;
@@ -57,12 +57,67 @@ void hix2_rms_norm_f32_to_f16(
     }
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint64_t off = static_cast<uint64_t>(t) * hidden_size;
+    G_CPTR(float) x0_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(x0));
+    G_CPTR(float) x1_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(x1));
+    G_CPTR(float) w_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(weight));
+    G_PTR(uint16_t) out16_g = reinterpret_cast<G_PTR(uint16_t)>(reinterpret_cast<uint64_t>(out_f16));
+    G_PTR(float) out32_g = reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>(out_f32));
+
+    const uint64_t align_mask =
+        reinterpret_cast<uint64_t>(x0) | reinterpret_cast<uint64_t>(x1) |
+        reinterpret_cast<uint64_t>(weight) | reinterpret_cast<uint64_t>(out_f32) |
+        reinterpret_cast<uint64_t>(out_f16);
+    if (hidden_size <= 3072u && (hidden_size & 3u) == 0u && (align_mask & 15ull) == 0ull) {
+        const uint32_t h4_cnt = hidden_size >> 2;
+        G_CPTR(float4) x0_4 = reinterpret_cast<G_CPTR(float4)>(x0_g + off);
+        G_CPTR(float4) x1_4 = reinterpret_cast<G_CPTR(float4)>(x1_g + off);
+        G_CPTR(float4) w_4 = reinterpret_cast<G_CPTR(float4)>(w_g);
+        G_PTR(float4) o32_4 = reinterpret_cast<G_PTR(float4)>(out32_g + off);
+        G_PTR(uint2) o16_2 = reinterpret_cast<G_PTR(uint2)>(out16_g + off);
+
+        float4 xv[3];
+        float sq = 0.0f;
+        #pragma unroll
+        for (uint32_t slot = 0u; slot < 3u; ++slot) {
+            const uint32_t h4 = tid + slot * 256u;
+            if (h4 < h4_cnt) {
+                float4 v = x0_4[h4];
+                if (x1 != nullptr) {
+                    const float4 b = x1_4[h4];
+                    v.x += b.x; v.y += b.y; v.z += b.z; v.w += b.w;
+                }
+                xv[slot] = v;
+                sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+        }
+        const float mean_sq = hix2_block_sum_256_f32(sq, lds_red) / static_cast<float>(hidden_size);
+        const float inv_rms = rsqrtf(mean_sq + eps);
+
+        #pragma unroll
+        for (uint32_t slot = 0u; slot < 3u; ++slot) {
+            const uint32_t h4 = tid + slot * 256u;
+            if (h4 < h4_cnt) {
+                float4 y = make_float4(
+                    xv[slot].x * inv_rms, xv[slot].y * inv_rms,
+                    xv[slot].z * inv_rms, xv[slot].w * inv_rms);
+                if (weight != nullptr) {
+                    const float4 wv = w_4[h4];
+                    y.x *= wv.x; y.y *= wv.y; y.z *= wv.z; y.w *= wv.w;
+                }
+                if (out_f32 != nullptr) o32_4[h4] = y;
+                if (out_f16 != nullptr) {
+                    o16_2[h4] = make_uint2(hix2_pack_h2_bits(y.x, y.y), hix2_pack_h2_bits(y.z, y.w));
+                }
+            }
+        }
+        return;
+    }
 
     float sq = 0.0f;
     for (uint32_t h = tid; h < hidden_size; h += 256u) {
-        float v = x0[off + h];
+        float v = x0_g[off + h];
         if (x1 != nullptr) {
-            v += x1[off + h];
+            v += x1_g[off + h];
         }
         sq += v * v;
     }
@@ -70,19 +125,19 @@ void hix2_rms_norm_f32_to_f16(
     const float inv_rms = rsqrtf(mean_sq + eps);
 
     for (uint32_t h = tid; h < hidden_size; h += 256u) {
-        float v = x0[off + h];
+        float v = x0_g[off + h];
         if (x1 != nullptr) {
-            v += x1[off + h];
+            v += x1_g[off + h];
         }
         float y = v * inv_rms;
         if (weight != nullptr) {
-            y *= weight[h];
+            y *= w_g[h];
         }
         if (out_f32 != nullptr) {
-            out_f32[off + h] = y;
+            out32_g[off + h] = y;
         }
         if (out_f16 != nullptr) {
-            out_f16[off + h] = hix2_f2h_bits(y);
+            out16_g[off + h] = hix2_f2h_bits(y);
         }
     }
 }
@@ -112,29 +167,66 @@ void hix2_dense_gemv_f16(
         return;
     }
 
-    const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(x + static_cast<uint64_t>(t) * k_cols);
-    const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(w + static_cast<uint64_t>(row) * k_cols);
-    const uint32_t n_pairs = k_cols / 2u;
+    G_CPTR(uint16_t) x_row_g = reinterpret_cast<G_CPTR(uint16_t)>(reinterpret_cast<uint64_t>(x)) + static_cast<uint64_t>(t) * k_cols;
+    G_CPTR(uint16_t) w_row_g = reinterpret_cast<G_CPTR(uint16_t)>(reinterpret_cast<uint64_t>(w)) + static_cast<uint64_t>(row) * k_cols;
+    G_PTR(uint16_t) out16_g = reinterpret_cast<G_PTR(uint16_t)>(reinterpret_cast<uint64_t>(out_f16));
+    G_PTR(float) out32_g = reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>(out_f32));
 
     float acc = 0.0f;
-    if (use_slc != 0u) {
-        for (uint32_t p = lane; p < n_pairs; p += HIX2_WAVE_SIZE) {
-            const uint32_t wv = __builtin_nontemporal_load(w_u32 + p);
-            acc = __builtin_amdgcn_fdot2(hix2_as_v2h(x_u32[p]), hix2_as_v2h(wv), acc, false);
+    if ((k_cols & 7u) == 0u &&
+        ((reinterpret_cast<uint64_t>(x_row_g) | reinterpret_cast<uint64_t>(w_row_g)) & 15ull) == 0ull) {
+        G_CPTR(uint4) x4 = reinterpret_cast<G_CPTR(uint4)>(x_row_g);
+        G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(w_row_g);
+        const uint32_t n_v4 = k_cols >> 3;
+        float s0 = 0.0f;
+        float s1 = 0.0f;
+        uint32_t k = 0u;
+        for (; k + 64u <= n_v4; k += 64u) {
+            const uint4 wv0 = hix2_load_uint4_slc(w4 + k + lane, use_slc);
+            const uint4 wv1 = hix2_load_uint4_slc(w4 + k + lane + 32u, use_slc);
+            const uint4 xv0 = x4[k + lane];
+            const uint4 xv1 = x4[k + lane + 32u];
+            s0 = hix2_dot2_u32(xv0.x, wv0.x, s0);
+            s0 = hix2_dot2_u32(xv0.y, wv0.y, s0);
+            s0 = hix2_dot2_u32(xv0.z, wv0.z, s0);
+            s0 = hix2_dot2_u32(xv0.w, wv0.w, s0);
+            s1 = hix2_dot2_u32(xv1.x, wv1.x, s1);
+            s1 = hix2_dot2_u32(xv1.y, wv1.y, s1);
+            s1 = hix2_dot2_u32(xv1.z, wv1.z, s1);
+            s1 = hix2_dot2_u32(xv1.w, wv1.w, s1);
         }
+        for (; k + lane < n_v4; k += 32u) {
+            const uint4 wv = hix2_load_uint4_slc(w4 + k + lane, use_slc);
+            const uint4 xv = x4[k + lane];
+            s0 = hix2_dot2_u32(xv.x, wv.x, s0);
+            s0 = hix2_dot2_u32(xv.y, wv.y, s0);
+            s0 = hix2_dot2_u32(xv.z, wv.z, s0);
+            s0 = hix2_dot2_u32(xv.w, wv.w, s0);
+        }
+        acc = s0 + s1;
     } else {
-        for (uint32_t p = lane; p < n_pairs; p += HIX2_WAVE_SIZE) {
-            acc = __builtin_amdgcn_fdot2(hix2_as_v2h(x_u32[p]), hix2_as_v2h(w_u32[p]), acc, false);
+        G_CPTR(uint32_t) x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(x_row_g);
+        G_CPTR(uint32_t) w_u32 = reinterpret_cast<G_CPTR(uint32_t)>(w_row_g);
+        const uint32_t n_pairs = k_cols / 2u;
+        if (use_slc != 0u) {
+            for (uint32_t p = lane; p < n_pairs; p += HIX2_WAVE_SIZE) {
+                const uint32_t wv = __builtin_nontemporal_load(w_u32 + p);
+                acc = __builtin_amdgcn_fdot2(hix2_as_v2h(x_u32[p]), hix2_as_v2h(wv), acc, false);
+            }
+        } else {
+            for (uint32_t p = lane; p < n_pairs; p += HIX2_WAVE_SIZE) {
+                acc = __builtin_amdgcn_fdot2(hix2_as_v2h(x_u32[p]), hix2_as_v2h(w_u32[p]), acc, false);
+            }
         }
     }
     acc = hix2_wave_sum_f32(acc);
     if (lane == 0u) {
         const uint64_t out_idx = static_cast<uint64_t>(t) * n_rows + row;
         if (out_f32 != nullptr) {
-            out_f32[out_idx] = acc;
+            out32_g[out_idx] = acc;
         }
         if (out_f16 != nullptr) {
-            out_f16[out_idx] = hix2_f2h_bits(acc);
+            out16_g[out_idx] = hix2_f2h_bits(acc);
         }
     }
 }
@@ -491,15 +583,19 @@ void hix2_moe_weighted_accum_f32(
     if (idx >= total) {
         return;
     }
+    G_CPTR(uint16_t) eo = reinterpret_cast<G_CPTR(uint16_t)>(reinterpret_cast<uint64_t>(expert_outs));
+    G_CPTR(float) wts = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(topk_weights));
+    G_PTR(float) dst = reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>(out_f32));
     const uint64_t t = idx / hidden_size;
     const uint64_t h = idx - t * hidden_size;
+    const uint64_t p_base = t * top_k;
     float acc = 0.0f;
     for (uint32_t k = 0u; k < top_k; ++k) {
-        const float w = topk_weights[t * top_k + k];
-        const float v = hix2_h_bits2f(expert_outs[(t * top_k + k) * hidden_size + h]);
+        const float w = wts[p_base + k];
+        const float v = hix2_h_bits2f(eo[(p_base + k) * hidden_size + h]);
         acc += w * v;
     }
-    out_f32[idx] = acc;
+    dst[idx] = acc;
 }
 
 extern "C" __global__ __launch_bounds__(256)
@@ -512,11 +608,33 @@ void hix2_moe_weighted_sum_f32(
     uint32_t top_k) {
     const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
     const uint32_t m_base = static_cast<uint32_t>(blockIdx.y) * 32u;
-    if (c >= hidden_size || m_base >= m_tokens) return;
+    if (m_base >= m_tokens) return;
     const uint32_t m_end = ((m_base + 32u) < m_tokens) ? (m_base + 32u) : m_tokens;
-    const uint16_t* eo = reinterpret_cast<const uint16_t*>(expert_outs_va);
-    const float* wts = reinterpret_cast<const float*>(router_wts_va);
-    float* dst = reinterpret_cast<float*>(out_f32_va);
+    G_CPTR(uint16_t) eo = reinterpret_cast<G_CPTR(uint16_t)>(expert_outs_va);
+    G_CPTR(float) wts = reinterpret_cast<G_CPTR(float)>(router_wts_va);
+    G_PTR(float) dst = reinterpret_cast<G_PTR(float)>(out_f32_va);
+    const uint32_t m_cnt = m_end - m_base;
+    if (top_k <= 16u) {
+        __shared__ float s_wts[32u * 16u];
+        const uint32_t tot_w = m_cnt * top_k;
+        for (uint32_t i = static_cast<uint32_t>(threadIdx.x); i < tot_w; i += 256u) {
+            s_wts[i] = wts[static_cast<uint64_t>(m_base) * top_k + i];
+        }
+        __syncthreads();
+        if (c >= hidden_size) return;
+        for (uint32_t dm = 0u; dm < m_cnt; ++dm) {
+            const uint32_t m = m_base + dm;
+            const uint64_t p_base = static_cast<uint64_t>(m) * top_k;
+            const uint32_t s_base = dm * top_k;
+            float s = 0.0f;
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                s += s_wts[s_base + k] * hix2_h_bits2f(eo[(p_base + k) * hidden_size + c]);
+            }
+            dst[static_cast<uint64_t>(m) * hidden_size + c] = s;
+        }
+        return;
+    }
+    if (c >= hidden_size) return;
     for (uint32_t m = m_base; m < m_end; ++m) {
         const uint64_t p_base = static_cast<uint64_t>(m) * top_k;
         float s = 0.0f;
@@ -534,7 +652,7 @@ extern "C" __global__ __launch_bounds__(256)
 void hix2_copy_f32(uint64_t src_va, uint64_t dst_va, uint32_t count) {
     const uint32_t i = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
     if (i < count) {
-        reinterpret_cast<float*>(dst_va)[i] = reinterpret_cast<const float*>(src_va)[i];
+        reinterpret_cast<G_PTR(float)>(dst_va)[i] = reinterpret_cast<G_CPTR(float)>(src_va)[i];
     }
 }
 
@@ -544,14 +662,14 @@ void hix2_copy_bytes_u32(Hix2CopyBytesU32Args args) {
     const uint32_t stride_g = static_cast<uint32_t>(gridDim.x) * 256u;
     const uint32_t count = args.count_u32;
     const uint32_t vec_cnt = count >> 2;
-    const uint4* src4 = reinterpret_cast<const uint4*>(args.src_va);
-    uint4* dst4 = reinterpret_cast<uint4*>(args.dst_va);
+    G_CPTR(uint4) src4 = reinterpret_cast<G_CPTR(uint4)>(args.src_va);
+    G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(args.dst_va);
     for (uint32_t i = tid_g; i < vec_cnt; i += stride_g) {
         dst4[i] = src4[i];
     }
     const uint32_t tail_base = vec_cnt << 2;
-    const uint32_t* src1 = reinterpret_cast<const uint32_t*>(args.src_va);
-    uint32_t* dst1 = reinterpret_cast<uint32_t*>(args.dst_va);
+    G_CPTR(uint32_t) src1 = reinterpret_cast<G_CPTR(uint32_t)>(args.src_va);
+    G_PTR(uint32_t) dst1 = reinterpret_cast<G_PTR(uint32_t)>(args.dst_va);
     for (uint32_t i = tail_base + tid_g; i < count; i += stride_g) {
         dst1[i] = src1[i];
     }
@@ -565,23 +683,23 @@ void hix2_batch_copy_u32(Hix2BatchCopyArgs args) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t count = d.count_u32;
     const uint32_t vec_cnt = (((d.dst_va | d.src_va) & 15ull) == 0ull) ? (count >> 2) : 0u;
-    uint4* dst4 = reinterpret_cast<uint4*>(d.dst_va);
+    G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(d.dst_va);
     if (d.src_va == 0ull) {
         const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
         for (uint32_t i = tid; i < vec_cnt; i += 256u) {
             dst4[i] = zero4;
         }
-        uint32_t* dst1 = reinterpret_cast<uint32_t*>(d.dst_va);
+        G_PTR(uint32_t) dst1 = reinterpret_cast<G_PTR(uint32_t)>(d.dst_va);
         for (uint32_t i = (vec_cnt << 2) + tid; i < count; i += 256u) {
             dst1[i] = 0u;
         }
     } else {
-        const uint4* src4 = reinterpret_cast<const uint4*>(d.src_va);
+        G_CPTR(uint4) src4 = reinterpret_cast<G_CPTR(uint4)>(d.src_va);
         for (uint32_t i = tid; i < vec_cnt; i += 256u) {
             dst4[i] = src4[i];
         }
-        const uint32_t* src1 = reinterpret_cast<const uint32_t*>(d.src_va);
-        uint32_t* dst1 = reinterpret_cast<uint32_t*>(d.dst_va);
+        G_CPTR(uint32_t) src1 = reinterpret_cast<G_CPTR(uint32_t)>(d.src_va);
+        G_PTR(uint32_t) dst1 = reinterpret_cast<G_PTR(uint32_t)>(d.dst_va);
         for (uint32_t i = (vec_cnt << 2) + tid; i < count; i += 256u) {
             dst1[i] = src1[i];
         }
@@ -594,11 +712,11 @@ void hix2_batch_copy_u32(Hix2BatchCopyArgs args) {
 extern "C" __global__ __launch_bounds__(256)
 void hix2_softcap_argmax_f32(Hix2SoftcapArgmaxArgs args) {
     softcap_argmax_impl(
-        reinterpret_cast<float*>(args.logits_va),
+        reinterpret_cast<G_PTR(float)>(args.logits_va),
         args.vocab_size,
         args.softcap,
         nullptr,
-        reinterpret_cast<uint32_t*>(args.out_tok_va));
+        reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va));
 }
 
 extern "C" __global__ __launch_bounds__(256)
@@ -609,32 +727,32 @@ void hix2_softcap_argmax_val_f32(
     uint32_t vocab_size,
     float softcap) {
     softcap_argmax_impl(
-        reinterpret_cast<float*>(logits_va),
+        reinterpret_cast<G_PTR(float)>(logits_va),
         vocab_size,
         softcap,
-        reinterpret_cast<float*>(out_val_va),
-        reinterpret_cast<uint32_t*>(out_idx_va));
+        reinterpret_cast<G_PTR(float)>(out_val_va),
+        reinterpret_cast<G_PTR(uint32_t)>(out_idx_va));
 }
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_batched_softcap_argmax(Hix2BatchedSoftcapArgmaxArgs args) {
     const uint32_t b = static_cast<uint32_t>(blockIdx.x);
     if (b >= args.m_batch) return;
-    float* logits = reinterpret_cast<float*>(args.logits_va) + static_cast<uint64_t>(b) * args.vocab_size;
-    uint32_t* out_tok = reinterpret_cast<uint32_t*>(args.out_tok_va) + b;
+    G_PTR(float) logits = reinterpret_cast<G_PTR(float)>(args.logits_va) + static_cast<uint64_t>(b) * args.vocab_size;
+    G_PTR(uint32_t) out_tok = reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va) + b;
     softcap_argmax_impl(logits, args.vocab_size, args.softcap, nullptr, out_tok);
 }
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_softcap_argmax_part_f32(Hix2SoftcapArgmaxPartArgs args) {
-    __shared__ float s_val[256];
-    __shared__ uint32_t s_idx[256];
+    __shared__ float s_val[8];
+    __shared__ uint32_t s_idx[8];
 
     const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t stride_g = static_cast<uint32_t>(gridDim.x) * 256u;
     const uint32_t n = args.vocab_size;
-    float* logits = reinterpret_cast<float*>(args.logits_va);
+    G_PTR(float) logits = reinterpret_cast<G_PTR(float)>(args.logits_va);
 
     float bv = -1.0e30f;
     uint32_t bi = 0xFFFFFFFFu;
@@ -651,20 +769,20 @@ void hix2_softcap_argmax_part_f32(Hix2SoftcapArgmaxPartArgs args) {
     }
     hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
     if (tid == 0u) {
-        reinterpret_cast<float*>(args.part_val_va)[bid] = s_val[0];
-        reinterpret_cast<uint32_t*>(args.part_idx_va)[bid] = s_idx[0];
+        reinterpret_cast<G_PTR(float)>(args.part_val_va)[bid] = s_val[0];
+        reinterpret_cast<G_PTR(uint32_t)>(args.part_idx_va)[bid] = s_idx[0];
     }
 }
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_softcap_argmax_final_f32(Hix2SoftcapArgmaxFinalArgs args) {
-    __shared__ float s_val[256];
-    __shared__ uint32_t s_idx[256];
+    __shared__ float s_val[8];
+    __shared__ uint32_t s_idx[8];
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t n = args.num_parts;
-    const float* part_val = reinterpret_cast<const float*>(args.part_val_va);
-    const uint32_t* part_idx = reinterpret_cast<const uint32_t*>(args.part_idx_va);
+    G_CPTR(float) part_val = reinterpret_cast<G_CPTR(float)>(args.part_val_va);
+    G_CPTR(uint32_t) part_idx = reinterpret_cast<G_CPTR(uint32_t)>(args.part_idx_va);
 
     float bv = -1.0e30f;
     uint32_t bi = 0xFFFFFFFFu;
@@ -678,9 +796,9 @@ void hix2_softcap_argmax_final_f32(Hix2SoftcapArgmaxFinalArgs args) {
     }
     hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
     if (tid == 0u) {
-        *reinterpret_cast<uint32_t*>(args.out_tok_va) = s_idx[0];
+        *reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va) = s_idx[0];
         if (args.out_val_va != 0ull) {
-            *reinterpret_cast<float*>(args.out_val_va) = s_val[0];
+            *reinterpret_cast<G_PTR(float)>(args.out_val_va) = s_val[0];
         }
     }
 }
@@ -726,7 +844,7 @@ void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
     const uint32_t n = args.vocab_size;
     if (n == 0u) return;
     const float sc = args.softcap;
-    float* logits = reinterpret_cast<float*>(args.logits_va);
+    G_PTR(float) logits = reinterpret_cast<G_PTR(float)>(args.logits_va);
 
     // Pass 1: apply optional softcap + sanitize NaN + find global min, max, argmax
     float bv = -1.0e30f;
@@ -780,7 +898,7 @@ void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
     const float g_max = s_wval[0];
     const uint32_t argmax_i = s_widx[0];
     if (args.temperature <= 0.0f || args.top_k == 1u) {
-        if (tid == 0u) *reinterpret_cast<uint32_t*>(args.out_tok_va) = argmax_i;
+        if (tid == 0u) *reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va) = argmax_i;
         return;
     }
     const float g_min = __builtin_bit_cast(float, s_cnt[0]);
@@ -788,48 +906,10 @@ void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
     // Exact 4-pass MSB radix select for top-k threshold (replaces 24-pass binary search)
     float l_thr = g_min - 1.0f;
     if (args.top_k > 0u && args.top_k < n) {
-        if (tid == 0u) {
-            s_prefix_ok = 0u;
-            s_thresh = 0u;
-        }
-        __syncthreads();
-
-        uint32_t rem_k = args.top_k;
-        uint32_t prefix = 0u;
-        for (int pass = 0; pass < 4; ++pass) {
-            const uint32_t shift = static_cast<uint32_t>((3 - pass) * 8);
-            const uint32_t mask = (pass == 0) ? 0u : (~0u << (shift + 8u));
-            s_cnt[tid] = 0u;
-            __syncthreads();
-
-            for (uint32_t i = tid; i < n; i += 256u) {
-                const uint32_t key = float_to_ordered_u32(logits[i]);
-                if ((key & mask) == prefix) {
-                    const uint32_t bkt = (key >> shift) & 0xFFu;
-                    atomicAdd(&s_cnt[bkt], 1u);
-                }
-            }
-            __syncthreads();
-
-            if (tid == 0u) {
-                uint32_t acc = 0u;
-                uint32_t chosen = 0u;
-                for (int bkt = 255; bkt >= 0; --bkt) {
-                    const uint32_t c = s_cnt[bkt];
-                    if (acc + c >= rem_k) {
-                        chosen = static_cast<uint32_t>(bkt);
-                        s_prefix_ok = rem_k - acc;
-                        break;
-                    }
-                    acc += c;
-                }
-                s_thresh = prefix | (chosen << shift);
-            }
-            __syncthreads();
-            prefix = s_thresh;
-            rem_k = s_prefix_ok;
-        }
-        l_thr = ordered_u32_to_float(s_thresh);
+        const uint32_t thresh = hix2_radix_select_u32_256(
+            [logits](uint32_t i) { return float_to_ordered_u32(logits[i]); },
+            n, args.top_k, tid, s_cnt, &s_prefix_ok, &s_thresh);
+        l_thr = ordered_u32_to_float(thresh);
     }
 
     const float inv_t = 1.0f / args.temperature;
@@ -851,7 +931,7 @@ void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
         const uint32_t m_cand = s_cand_n;
         if (m_cand > 0u && m_cand <= 1024u) {
             if (m_cand == 1u) {
-                if (tid == 0u) *reinterpret_cast<uint32_t*>(args.out_tok_va) = s_cand_i[0];
+                if (tid == 0u) *reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va) = s_cand_i[0];
                 return;
             }
             uint32_t n_pad = 1u;
@@ -906,7 +986,7 @@ void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
                     tot_f = psum;
                 }
                 if (!(tot_f > 0.0f)) {
-                    *reinterpret_cast<uint32_t*>(args.out_tok_va) = s_cand_i[0];
+                    *reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va) = s_cand_i[0];
                 } else {
                     const float u = (args.rand_u01 < 0.0f) ? 0.0f : ((args.rand_u01 >= 1.0f) ? 0.99999994f : args.rand_u01);
                     const float tgt = u * tot_f;
@@ -917,7 +997,7 @@ void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
                         picked = s_cand_i[c];
                         if (cdf >= tgt) break;
                     }
-                    *reinterpret_cast<uint32_t*>(args.out_tok_va) = picked;
+                    *reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va) = picked;
                 }
             }
             return;
@@ -992,7 +1072,7 @@ void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
         const float* ps_arr = reinterpret_cast<const float*>(s_cnt);
         const float tot_f = ps_arr[255];
         if (!(tot_f > 0.0f)) {
-            *reinterpret_cast<uint32_t*>(args.out_tok_va) = argmax_i;
+            *reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va) = argmax_i;
             return;
         }
         const float u = (args.rand_u01 < 0.0f) ? 0.0f : ((args.rand_u01 >= 1.0f) ? 0.99999994f : args.rand_u01);
@@ -1007,6 +1087,6 @@ void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
                 if (cdf >= tgt) break;
             }
         }
-        *reinterpret_cast<uint32_t*>(args.out_tok_va) = picked;
+        *reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va) = picked;
     }
 }

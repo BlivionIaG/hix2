@@ -2,6 +2,7 @@
 #include "hix2_fwht.h"
 #include "hix2_hi2_v4.h"
 #include "hix2_mega_sync.h"
+#include "hix2_p2p_common.h"
 
 static constexpr int kWave = 32;
 static constexpr int kMegaThreads = 256;
@@ -39,7 +40,7 @@ __device__ __forceinline__ float rademacher_sign(uint32_t col_idx) {
     return hix2_rademacher_sign(kSeedCol, col_idx);
 }
 
-__device__ __forceinline__ void store_slc_u16(uint16_t* p, uint16_t v) {
+__device__ __forceinline__ void store_slc_u16(G_PTR(uint16_t) p, uint16_t v) {
     __builtin_nontemporal_store(v, p);
 }
 
@@ -62,18 +63,18 @@ struct BoolTag {
 };
 
 template <bool UseSlc>
-__device__ __forceinline__ v4u32 load_v4u32(const uint4* __restrict__ p) {
+__device__ __forceinline__ v4u32 load_v4u32(G_CPTR(uint4) __restrict__ p) {
     if constexpr (UseSlc) {
-        return __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(p));
+        return __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v4u32)>(p));
     } else {
-        return *reinterpret_cast<const v4u32*>(p);
+        return *reinterpret_cast<G_CPTR(v4u32)>(p);
     }
 }
 
 template <bool UseSlc>
-__device__ __forceinline__ uint4 load_uint4(const uint4* __restrict__ p) {
+__device__ __forceinline__ uint4 load_uint4(G_CPTR(uint4) __restrict__ p) {
     if constexpr (UseSlc) {
-        const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(p));
+        const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v4u32)>(p));
         return make_uint4(v[0], v[1], v[2], v[3]);
     } else {
         return *p;
@@ -104,7 +105,7 @@ __device__ __forceinline__ void wave_sum2(float& a0, float& a1) {
 }
 
 __device__ __forceinline__ void stage_x_v4(
-    const uint4* __restrict__ x_v4,
+    G_CPTR(uint4) __restrict__ x_v4,
     uint32_t n_v4,
     uint4* __restrict__ xs4,
     uint32_t tid) {
@@ -118,8 +119,8 @@ __device__ __forceinline__ void stage_x_v4(
 template <bool UseSlc>
 __device__ __forceinline__ void dot2_f16_lds_r2(
     const uint4* __restrict__ xs4,
-    const uint4* __restrict__ w0_v4,
-    const uint4* __restrict__ w1_v4,
+    G_CPTR(uint4) __restrict__ w0_v4,
+    G_CPTR(uint4) __restrict__ w1_v4,
     uint32_t n_v4,
     uint32_t lane,
     bool has_r1,
@@ -382,10 +383,10 @@ __device__ __forceinline__ void dot2_f16_lds_r4_va(
 template <bool UseSlc>
 __device__ __forceinline__ void dot2_f16_lds_r4(
     const uint4* __restrict__ xs4,
-    const uint4* __restrict__ w0_v4,
-    const uint4* __restrict__ w1_v4,
-    const uint4* __restrict__ w2_v4,
-    const uint4* __restrict__ w3_v4,
+    G_CPTR(uint4) __restrict__ w0_v4,
+    G_CPTR(uint4) __restrict__ w1_v4,
+    G_CPTR(uint4) __restrict__ w2_v4,
+    G_CPTR(uint4) __restrict__ w3_v4,
     uint32_t n_v4,
     uint32_t lane,
     float& out0,
@@ -553,15 +554,15 @@ __device__ __forceinline__ void fwht128_wave(
 #define lds_uniform_u64 hix2_uniform_u64<true>
 #define partition_ctas hix2_partition_ctas
 
-__device__ __forceinline__ const Hix2MegaState* uniform_st(uint64_t state_va) {
-    return reinterpret_cast<const Hix2MegaState*>(hix2_uniform_u64(state_va));
+__device__ __forceinline__ G_CPTR(Hix2MegaState) uniform_st(uint64_t state_va) {
+    return reinterpret_cast<G_CPTR(Hix2MegaState)>(hix2_uniform_u64(state_va));
 }
 
-__device__ __forceinline__ const Hix2LayerDesc* uniform_lay(
-    const Hix2MegaState* __restrict__ st,
-    const Hix2VisitDesc* __restrict__ vis) {
-    const Hix2LayerDesc* lay = &reinterpret_cast<const Hix2LayerDesc*>(st->layers_va)[vis->layer_idx];
-    return reinterpret_cast<const Hix2LayerDesc*>(lds_uniform_u64(reinterpret_cast<uint64_t>(lay)));
+__device__ __forceinline__ G_CPTR(Hix2LayerDesc) uniform_lay(
+    G_CPTR(Hix2MegaState) __restrict__ st,
+    G_CPTR(Hix2VisitDesc) __restrict__ vis) {
+    const uint64_t lay_va = st->layers_va + static_cast<uint64_t>(vis->layer_idx) * sizeof(Hix2LayerDesc);
+    return reinterpret_cast<G_CPTR(Hix2LayerDesc)>(lds_uniform_u64(lay_va));
 }
 
 template <bool InvCaches = true>
@@ -599,60 +600,10 @@ __device__ __forceinline__ void mega_p2p_sync_and_wait(
         G_PTR(uint64_t) report_p = reinterpret_cast<G_PTR(uint64_t)>(ps->report_va);
         __atomic_store_n(seq_p, seq, __ATOMIC_RELEASE);
         __atomic_thread_fence(__ATOMIC_RELEASE);
-        for (uint32_t k = 1u; k <= world; ++k) {
-            const uint32_t j = (rank + k) % world;
-            G_PTR(uint32_t) dst_flags = reinterpret_cast<G_PTR(uint32_t)>(ps->peer_flags_va[j]);
-            __hip_atomic_store(&dst_flags[rank], seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        }
+        hix2_p2p_announce(ps, rank, world, seq);
         asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
         if (!aborted) {
-            G_CPTR(uint32_t) myflags = reinterpret_cast<G_CPTR(uint32_t)>(ps->peer_flags_va[rank]);
-            const uint64_t wait_ticks = ps->wait_ticks;
-            const uint64_t tpm = (ps->ticks_per_ms != 0ull) ? ps->ticks_per_ms : 100000ull;
-            const uint64_t slow_ticks = HIX2_AR_SLOW_MS * tpm;
-            for (uint32_t j = 0u; j < world; ++j) {
-                if (j == rank) continue;
-                uint32_t poll_iter = 0u;
-                uint64_t t0 = 0ull;
-                uint64_t next_probe = slow_ticks;
-                int64_t seen_dt = -1;
-                uint32_t bits = 0u;
-                while (true) {
-                    const uint32_t fv = __hip_atomic_load(
-                        const_cast<G_PTR(uint32_t)>(&myflags[j]),
-                        __ATOMIC_ACQUIRE,
-                        __HIP_MEMORY_SCOPE_SYSTEM);
-                    if (static_cast<int32_t>(fv - seq) >= 0) break;
-                    __builtin_amdgcn_s_sleep(1);
-                    if ((++poll_iter & 255u) != 0u) continue;
-                    const uint64_t now = gpu_wall_clock64();
-                    if (t0 == 0ull) t0 = now;
-                    const uint64_t dt = now - t0;
-                    if (dt < next_probe && dt <= wait_ticks) continue;
-                    next_probe = dt + HIX2_AR_PROBE_MS * tpm;
-                    if (seen_dt < 0) {
-                        G_CPTR(uint32_t) pf = reinterpret_cast<G_CPTR(uint32_t)>(ps->peer_flags_va[j]);
-                        const uint32_t pv = __hip_atomic_load(
-                            const_cast<G_PTR(uint32_t)>(&pf[j]),
-                            __ATOMIC_RELAXED,
-                            __HIP_MEMORY_SCOPE_SYSTEM);
-                        if (static_cast<int32_t>(pv - seq) >= 0) {
-                            seen_dt = static_cast<int64_t>(dt);
-                            bits = HIX2_AR_REC_SEEN;
-                        }
-                    }
-                    const bool lost = (seen_dt >= 0) && ((dt - static_cast<uint64_t>(seen_dt)) > HIX2_AR_LOST_MS * tpm);
-                    if (lost || dt > wait_ticks) {
-                        if (__atomic_exchange_n(timeout_p, 1u, __ATOMIC_ACQ_REL) == 0u) {
-                            const uint64_t ms = dt / tpm;
-                            const uint64_t u = (ms / 16ull > 0xFFFFull) ? 0xFFFFull : (ms / 16ull);
-                            const uint64_t code = (1ull | bits) | (2ull << 8) | (static_cast<uint64_t>(j & 0xFu) << 12) | (u << 16) | (static_cast<uint64_t>(seq) << 32);
-                            __hip_atomic_store(report_p, code, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-                        }
-                        break;
-                    }
-                }
-            }
+            (void)hix2_p2p_wait_peers(ps, rank, world, seq, false, timeout_p, report_p);
         }
     }
 
@@ -667,34 +618,7 @@ __device__ __forceinline__ float4 mega_p2p_load_sum_f4(
     uint64_t max_elems4,
     float4 self_val,
     uint32_t idx4) {
-    G_CPTR(float4) mine4 = reinterpret_cast<G_CPTR(float4)>(ps->peer_stage_va[rank]) +
-                           (static_cast<uint64_t>(slot) * world) * max_elems4;
-    if (world == 2u) {
-        const float4 pv = mine4[static_cast<uint64_t>(1u - rank) * max_elems4 + idx4];
-        const float4 v0 = (rank == 0u) ? self_val : pv;
-        const float4 v1 = (rank == 0u) ? pv : self_val;
-        return make_float4(v0.x + v1.x, v0.y + v1.y, v0.z + v1.z, v0.w + v1.w);
-    }
-    if (world == 4u) {
-        const float4 v0 = (rank == 0u) ? self_val : static_cast<float4>(mine4[0ull * max_elems4 + idx4]);
-        const float4 v1 = (rank == 1u) ? self_val : static_cast<float4>(mine4[1ull * max_elems4 + idx4]);
-        const float4 v2 = (rank == 2u) ? self_val : static_cast<float4>(mine4[2ull * max_elems4 + idx4]);
-        const float4 v3 = (rank == 3u) ? self_val : static_cast<float4>(mine4[3ull * max_elems4 + idx4]);
-        return make_float4(
-            ((v0.x + v1.x) + v2.x) + v3.x,
-            ((v0.y + v1.y) + v2.y) + v3.y,
-            ((v0.z + v1.z) + v2.z) + v3.z,
-            ((v0.w + v1.w) + v2.w) + v3.w);
-    }
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    for (uint32_t j = 0u; j < world; ++j) {
-        const float4 v4 = (j == rank) ? self_val : static_cast<float4>(mine4[static_cast<uint64_t>(j) * max_elems4 + idx4]);
-        s0 += v4.x;
-        s1 += v4.y;
-        s2 += v4.z;
-        s3 += v4.w;
-    }
-    return make_float4(s0, s1, s2, s3);
+    return hix2_p2p_load_sum_f4(ps, slot, rank, world, max_elems4, self_val, idx4);
 }
 
 __device__ __forceinline__ float mega_p2p_load_sum_f1(
@@ -705,32 +629,8 @@ __device__ __forceinline__ float mega_p2p_load_sum_f1(
     uint64_t max_elems,
     float self_val,
     uint32_t idx) {
-    G_CPTR(float) mine = reinterpret_cast<G_CPTR(float)>(ps->peer_stage_va[rank]) +
-                         (static_cast<uint64_t>(slot) * world) * max_elems;
-    if (world == 2u) {
-        const float pv = mine[static_cast<uint64_t>(1u - rank) * max_elems + idx];
-        const float v0 = (rank == 0u) ? self_val : pv;
-        const float v1 = (rank == 0u) ? pv : self_val;
-        return v0 + v1;
-    }
-    if (world == 4u) {
-        const float v0 = (rank == 0u) ? self_val : mine[0ull * max_elems + idx];
-        const float v1 = (rank == 1u) ? self_val : mine[1ull * max_elems + idx];
-        const float v2 = (rank == 2u) ? self_val : mine[2ull * max_elems + idx];
-        const float v3 = (rank == 3u) ? self_val : mine[3ull * max_elems + idx];
-        return ((v0 + v1) + v2) + v3;
-    }
-    float s = 0.0f;
-    for (uint32_t j = 0u; j < world; ++j) {
-        s += (j == rank) ? self_val : mine[static_cast<uint64_t>(j) * max_elems + idx];
-    }
-    return s;
+    return hix2_p2p_load_sum_f1(ps, slot, rank, world, max_elems, self_val, idx);
 }
-
-struct MegaArgmaxPair {
-    float v;
-    uint32_t idx;
-};
 
 __device__ __forceinline__ void mega_p2p_argmax_cta0(
     uint64_t p2p_state_va,
@@ -743,6 +643,7 @@ __device__ __forceinline__ void mega_p2p_argmax_cta0(
     const uint64_t max_pairs = ps->max_bytes >> 3;
     G_PTR(uint32_t) seq_p = reinterpret_cast<G_PTR(uint32_t)>(ps->seq_va);
     G_PTR(uint32_t) timeout_p = reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va);
+    G_PTR(uint64_t) report_p = reinterpret_cast<G_PTR(uint64_t)>(ps->report_va);
 
     const uint32_t seq = __atomic_load_n(seq_p, __ATOMIC_ACQUIRE) + 1u;
     const uint32_t p = seq & 1u;
@@ -753,53 +654,20 @@ __device__ __forceinline__ void mega_p2p_argmax_cta0(
         #pragma nounroll
         for (uint32_t k = 1u; k < world; ++k) {
             const uint32_t j = (rank + k) % world;
-            G_PTR(MegaArgmaxPair) dst = reinterpret_cast<G_PTR(MegaArgmaxPair)>(ps->peer_stage_va[j]) + slot;
+            G_PTR(Hix2P2pValIdxPair) dst = reinterpret_cast<G_PTR(Hix2P2pValIdxPair)>(ps->peer_stage_va[j]) + slot;
             dst->v = g_val_in;
             dst->idx = g_idx_in;
         }
         asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
     }
     __atomic_store_n(seq_p, seq, __ATOMIC_RELEASE);
-    #pragma nounroll
-    for (uint32_t k = 1u; k <= world; ++k) {
-        const uint32_t j = (rank + k) % world;
-        G_PTR(uint32_t) dst_flags = reinterpret_cast<G_PTR(uint32_t)>(ps->peer_flags_va[j]);
-        __hip_atomic_store(&dst_flags[rank], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
+    hix2_p2p_announce(ps, rank, world, seq);
     uint32_t final_idx = g_idx_in;
     if (!aborted) {
-        G_CPTR(uint32_t) myflags = reinterpret_cast<G_CPTR(uint32_t)>(ps->peer_flags_va[rank]);
-        const uint64_t wait_ticks = ps->wait_ticks;
-        bool timed_out = false;
-        #pragma nounroll
-        for (uint32_t j = 0u; j < world; ++j) {
-            if (j == rank) continue;
-            const uint64_t t0 = gpu_wall_clock64();
-            while (true) {
-                const uint32_t fv = __hip_atomic_load(
-                    const_cast<G_PTR(uint32_t)>(&myflags[j]),
-                    __ATOMIC_ACQUIRE,
-                    __HIP_MEMORY_SCOPE_SYSTEM);
-                if (static_cast<int32_t>(fv - seq) >= 0) break;
-                __builtin_amdgcn_s_sleep(8);
-                const uint64_t dt = gpu_wall_clock64() - t0;
-                if (dt > wait_ticks) {
-                    if (__atomic_exchange_n(timeout_p, 1u, __ATOMIC_ACQ_REL) == 0u) {
-                        const uint64_t tpm = (ps->ticks_per_ms != 0ull) ? ps->ticks_per_ms : 100000ull;
-                        const uint64_t ms = dt / tpm;
-                        const uint64_t u = (ms / 16ull > 0xFFFFull) ? 0xFFFFull : (ms / 16ull);
-                        const uint64_t code = 1ull | (2ull << 8) | (static_cast<uint64_t>(j & 0xFu) << 12) | (u << 16) | (static_cast<uint64_t>(seq) << 32);
-                        __hip_atomic_store(reinterpret_cast<G_PTR(uint64_t)>(ps->report_va), code, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-                    }
-                    timed_out = true;
-                    break;
-                }
-            }
-            if (timed_out) break;
-        }
+        const bool timed_out = hix2_p2p_wait_peers(ps, rank, world, seq, false, timeout_p, report_p);
         if (!timed_out) {
-            G_CPTR(MegaArgmaxPair) m = reinterpret_cast<G_CPTR(MegaArgmaxPair)>(ps->peer_stage_va[rank]) +
-                                         (static_cast<uint64_t>(p) * world) * max_pairs;
+            G_CPTR(Hix2P2pValIdxPair) m = reinterpret_cast<G_CPTR(Hix2P2pValIdxPair)>(ps->peer_stage_va[rank]) +
+                                             (static_cast<uint64_t>(p) * world) * max_pairs;
             float best_v = g_val_in;
             uint32_t best_i = g_idx_in;
             #pragma nounroll
@@ -820,190 +688,35 @@ __device__ __forceinline__ void mega_p2p_argmax_cta0(
 }
 
 __device__ __forceinline__ void compute_attn_res_cta0(
-    const float* __restrict__ block_states,
+    G_CPTR(float) __restrict__ block_states,
     uint32_t n_blocks,
-    const float* __restrict__ partial,
-    const float* __restrict__ query,
-    const float* __restrict__ norm_w,
-    float* __restrict__ out_f32,
-    uint16_t* __restrict__ out_f16,
+    G_CPTR(float) __restrict__ partial,
+    G_CPTR(float) __restrict__ query,
+    G_CPTR(float) __restrict__ norm_w,
+    G_PTR(float) __restrict__ out_f32,
+    G_PTR(uint16_t) __restrict__ out_f16,
     uint32_t num_queries,
     uint32_t hidden_size,
     float eps,
     float* lds2,
     float* lds_inv,
     float* lds_w) {
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t n_states = n_blocks + 1u;
-    const uint32_t h4_cnt = hidden_size >> 2;
-    const float scaling = rsqrtf(static_cast<float>(hidden_size));
-
-    #pragma nounroll
-    for (uint32_t s = 0u; s < n_states; ++s) {
-        G_CPTR(float4) st_ptr = as_gptr<float4>((s < n_blocks)
-            ? (block_states + static_cast<uint64_t>(s) * hidden_size)
-            : partial);
-        G_CPTR(float4) q0 = as_gptr<float4>(query + 0u * hidden_size);
-        G_CPTR(float4) q1 = as_gptr<float4>(query + 1u * hidden_size);
-        G_CPTR(float4) q2 = as_gptr<float4>(query + 2u * hidden_size);
-        G_CPTR(float4) q3 = as_gptr<float4>(query + 3u * hidden_size);
-
-        float sq = 0.0f;
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        for (uint32_t h4 = tid; h4 < h4_cnt; h4 += kMegaThreads) {
-            const float4 x = st_ptr[h4];
-            sq += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
-            const float4 y0 = q0[h4];
-            d0 += x.x * y0.x + x.y * y0.y + x.z * y0.z + x.w * y0.w;
-            if (num_queries > 1u) {
-                const float4 y1 = q1[h4];
-                d1 += x.x * y1.x + x.y * y1.y + x.z * y1.z + x.w * y1.w;
-            }
-            if (num_queries > 2u) {
-                const float4 y2 = q2[h4];
-                d2 += x.x * y2.x + x.y * y2.y + x.z * y2.z + x.w * y2.w;
-            }
-            if (num_queries > 3u) {
-                const float4 y3 = q3[h4];
-                d3 += x.x * y3.x + x.y * y3.y + x.z * y3.z + x.w * y3.w;
-            }
-        }
-        const uint32_t wave = tid >> 5;
-        const uint32_t lane = tid & 31u;
-        if (num_queries <= 1u) {
-            wave_sum2(sq, d0);
-        } else if (num_queries <= 3u) {
-            wave_sum4(sq, d0, d1, d2);
-        } else {
-            wave_sum4(sq, d0, d1, d2);
-            d3 = wave_sum(d3);
-        }
-        __syncthreads();
-        if (lane == 0u) {
-            lds2[0u * kMegaWaves + wave] = sq;
-            lds2[1u * kMegaWaves + wave] = d0;
-            if (num_queries > 1u) lds2[2u * kMegaWaves + wave] = d1;
-            if (num_queries > 2u) lds2[3u * kMegaWaves + wave] = d2;
-            if (num_queries > 3u) lds2[4u * kMegaWaves + wave] = d3;
-        }
-        __syncthreads();
-        if (tid == 0u) {
-            float tot_sq = 0.0f, tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
-            #pragma unroll
-            for (int w = 0; w < kMegaWaves; ++w) {
-                tot_sq += lds2[0u * kMegaWaves + w];
-                tot0 += lds2[1u * kMegaWaves + w];
-                if (num_queries > 1u) tot1 += lds2[2u * kMegaWaves + w];
-                if (num_queries > 2u) tot2 += lds2[3u * kMegaWaves + w];
-                if (num_queries > 3u) tot3 += lds2[4u * kMegaWaves + w];
-            }
-            const float inv_rms = rsqrtf(tot_sq / static_cast<float>(hidden_size) + eps);
-            lds_inv[s] = inv_rms;
-            lds_w[0u * 16u + s] = tot0 * inv_rms * scaling;
-            if (num_queries > 1u) lds_w[1u * 16u + s] = tot1 * inv_rms * scaling;
-            if (num_queries > 2u) lds_w[2u * 16u + s] = tot2 * inv_rms * scaling;
-            if (num_queries > 3u) lds_w[3u * 16u + s] = tot3 * inv_rms * scaling;
-        }
-    }
-    __syncthreads();
-
-    if (tid == 0u) {
-        #pragma nounroll
-        for (uint32_t q = 0u; q < num_queries; ++q) {
-            float mv = lds_w[q * 16u];
-            for (uint32_t s = 1u; s < n_states; ++s) {
-                mv = fmaxf(mv, lds_w[q * 16u + s]);
-            }
-            float denom = 0.0f;
-            for (uint32_t s = 0u; s < n_states; ++s) {
-                const float e = hw_exp2_f32((lds_w[q * 16u + s] - mv) * 1.4426950408889634f);
-                lds_w[q * 16u + s] = e;
-                denom += e;
-            }
-            const float inv_d = 1.0f / denom;
-            for (uint32_t s = 0u; s < n_states; ++s) {
-                lds_w[q * 16u + s] *= inv_d;
-            }
-        }
-    }
-    __syncthreads();
-
-    #pragma nounroll
-    for (uint32_t q = 0u; q < num_queries; ++q) {
-        float out_sq = 0.0f;
-        if (h4_cnt <= 3u * kMegaThreads) {
-            float4 ab0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            float4 ab1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            float4 ab2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            uint32_t idx = 0u;
-            for (uint32_t h4 = tid; h4 < h4_cnt; h4 += kMegaThreads, ++idx) {
-                float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                for (uint32_t s = 0u; s < n_states; ++s) {
-                    G_CPTR(float4) st_ptr = as_gptr<float4>((s < n_blocks)
-                        ? (block_states + static_cast<uint64_t>(s) * hidden_size)
-                        : partial);
-                    const float wt = lds_w[q * 16u + s] * lds_inv[s];
-                    const float4 v = st_ptr[h4];
-                    acc.x += wt * v.x;
-                    acc.y += wt * v.y;
-                    acc.z += wt * v.z;
-                    acc.w += wt * v.w;
-                }
-                if (idx == 0u) ab0 = acc;
-                else if (idx == 1u) ab1 = acc;
-                else ab2 = acc;
-                if (out_f32 != nullptr) {
-                    as_gwptr<float4>(out_f32 + q * hidden_size)[h4] = acc;
-                }
-                out_sq += acc.x * acc.x + acc.y * acc.y + acc.z * acc.z + acc.w * acc.w;
-            }
-            if (norm_w != nullptr && out_f16 != nullptr) {
-                const float inv_o = rsqrtf(cta64_sum(out_sq, lds2) / static_cast<float>(hidden_size) + eps);
-                G_CPTR(float4) nw4 = as_gptr<float4>(norm_w + q * hidden_size);
-                G_PTR(uint2) dst2 = as_gwptr<uint2>(out_f16 + q * hidden_size);
-                uint32_t idx2 = 0u;
-                for (uint32_t h4 = tid; h4 < h4_cnt; h4 += kMegaThreads, ++idx2) {
-                    const float4 v = (idx2 == 0u) ? ab0 : ((idx2 == 1u) ? ab1 : ab2);
-                    const float4 w = nw4[h4];
-                    dst2[h4] = make_uint2(
-                        pack_h2_bits(v.x * inv_o * w.x, v.y * inv_o * w.y),
-                        pack_h2_bits(v.z * inv_o * w.z, v.w * inv_o * w.w));
-                }
-            }
-        } else {
-            for (uint32_t h4 = tid; h4 < h4_cnt; h4 += kMegaThreads) {
-                float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                for (uint32_t s = 0u; s < n_states; ++s) {
-                    G_CPTR(float4) st_ptr = as_gptr<float4>((s < n_blocks)
-                        ? (block_states + static_cast<uint64_t>(s) * hidden_size)
-                        : partial);
-                    const float wt = lds_w[q * 16u + s] * lds_inv[s];
-                    const float4 v = st_ptr[h4];
-                    acc.x += wt * v.x;
-                    acc.y += wt * v.y;
-                    acc.z += wt * v.z;
-                    acc.w += wt * v.w;
-                }
-                if (out_f32 != nullptr) {
-                    as_gwptr<float4>(out_f32 + q * hidden_size)[h4] = acc;
-                }
-                out_sq += acc.x * acc.x + acc.y * acc.y + acc.z * acc.z + acc.w * acc.w;
-            }
-            if (norm_w != nullptr && out_f16 != nullptr) {
-                const float inv_o = rsqrtf(cta64_sum(out_sq, lds2) / static_cast<float>(hidden_size) + eps);
-                G_CPTR(float4) src4 = as_gptr<float4>(out_f32 + q * hidden_size);
-                G_CPTR(float4) nw4 = as_gptr<float4>(norm_w + q * hidden_size);
-                G_PTR(uint2) dst2 = as_gwptr<uint2>(out_f16 + q * hidden_size);
-                for (uint32_t h4 = tid; h4 < h4_cnt; h4 += kMegaThreads) {
-                    const float4 v = src4[h4];
-                    const float4 w = nw4[h4];
-                    dst2[h4] = make_uint2(
-                        pack_h2_bits(v.x * inv_o * w.x, v.y * inv_o * w.y),
-                        pack_h2_bits(v.z * inv_o * w.z, v.w * inv_o * w.w));
-                }
-            }
-        }
-    }
+    hix2_compute_attn_res_256<16u>(
+        block_states,
+        static_cast<uint64_t>(hidden_size),
+        n_blocks,
+        partial,
+        query,
+        norm_w,
+        out_f32,
+        static_cast<uint64_t>(hidden_size),
+        out_f16,
+        num_queries,
+        hidden_size,
+        eps,
+        lds2,
+        lds_inv,
+        lds_w);
 }
 
 __device__ __forceinline__ float dot4_i3_lds(
@@ -1075,15 +788,15 @@ __device__ __forceinline__ void stage_c2_gqa_loop(
         const uint32_t hq0 = uniform_u32(kv_h * Groups);
 
         if (p_lo >= p_hi) {
-            const Hix2MegaState* __restrict__ st0 = uniform_st(state_va);
+            G_CPTR(Hix2MegaState) __restrict__ st0 = uniform_st(state_va);
             #pragma unroll
             for (uint32_t g = 0u; g < Groups; ++g) {
                 const uint64_t split_slot = static_cast<uint64_t>(hq0 + g) * num_splits + s_idx;
                 if (lane == 0u) {
-                    reinterpret_cast<float*>(st0->split_m_va)[split_slot] = -1.0e30f;
-                    reinterpret_cast<float*>(st0->split_l_va)[split_slot] = 0.0f;
+                    reinterpret_cast<G_PTR(float)>(st0->split_m_va)[split_slot] = -1.0e30f;
+                    reinterpret_cast<G_PTR(float)>(st0->split_l_va)[split_slot] = 0.0f;
                 }
-                *reinterpret_cast<float4*>(reinterpret_cast<float*>(st0->split_o_va) + split_slot * kHeadDim + lane * 4u) =
+                *reinterpret_cast<G_PTR(float4)>(reinterpret_cast<G_PTR(float)>(st0->split_o_va) + split_slot * kHeadDim + lane * 4u) =
                     make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
             continue;
@@ -1098,8 +811,8 @@ __device__ __forceinline__ void stage_c2_gqa_loop(
         uint32_t rel_extent = 0u;
         uint32_t nkv = 0u;
         {
-            const Hix2MegaState* __restrict__ st_q = uniform_st(state_va);
-            const Hix2LayerDesc* lay = reinterpret_cast<const Hix2LayerDesc*>(lds_uniform_u64(reinterpret_cast<uint64_t>(attn_smem.lay)));
+            G_CPTR(Hix2MegaState) __restrict__ st_q = uniform_st(state_va);
+            G_CPTR(Hix2LayerDesc) lay = reinterpret_cast<G_CPTR(Hix2LayerDesc)>(lds_uniform_u64(reinterpret_cast<uint64_t>(attn_smem.lay)));
             const float tau = attn_smem.tau;
             const float qk_clip = st_q->qk_clip;
             const float rel_clip = st_q->rel_clip;
@@ -1111,8 +824,8 @@ __device__ __forceinline__ void stage_c2_gqa_loop(
                 rel_p[g] = 0u;
                 const uint32_t q_h = uniform_u32(hq0 + g);
                 const uint64_t q_off = static_cast<uint64_t>(q_h) * kHeadDim + lane * 4u;
-                const uint2 qv = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(st_q->q_raw_va) + q_off);
-                const float4 qs = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(lay->q_scale_va) + q_off);
+                const uint2 qv = *reinterpret_cast<G_CPTR(uint2)>(reinterpret_cast<G_CPTR(uint16_t)>(st_q->q_raw_va) + q_off);
+                const float4 qs = *reinterpret_cast<G_CPTR(float4)>(reinterpret_cast<G_CPTR(float)>(lay->q_scale_va) + q_off);
                 float qf0, qf1, qf2, qf3;
                 unpack_h2_word(qv.x, qf0, qf1); qf0 *= qs.x; qf1 *= qs.y;
                 unpack_h2_word(qv.y, qf2, qf3); qf2 *= qs.z; qf3 *= qs.w;
@@ -1144,8 +857,8 @@ __device__ __forceinline__ void stage_c2_gqa_loop(
 
                 if (lane < (kDRel >> 1)) {
                     const uint64_t r_off = static_cast<uint64_t>(q_h) * kDRel + lane * 2u;
-                    const uint32_t rr = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint16_t*>(st_q->rel_raw_va) + r_off);
-                    const float2 rs = *reinterpret_cast<const float2*>(reinterpret_cast<const float*>(lay->rel_scale_va) + r_off);
+                    const uint32_t rr = *reinterpret_cast<G_CPTR(uint32_t)>(reinterpret_cast<G_CPTR(uint16_t)>(st_q->rel_raw_va) + r_off);
+                    const float2 rs = *reinterpret_cast<G_CPTR(float2)>(reinterpret_cast<G_CPTR(float)>(lay->rel_scale_va) + r_off);
                     float r0, r1;
                     unpack_h2_word(rr, r0, r1);
                     r0 *= rs.x; r1 *= rs.y;
@@ -1411,15 +1124,15 @@ __device__ __forceinline__ void stage_c2_gqa_loop(
             }
         }
 
-        const Hix2MegaState* __restrict__ st_out = uniform_st(state_va);
+        G_CPTR(Hix2MegaState) __restrict__ st_out = uniform_st(state_va);
         #pragma unroll
         for (uint32_t g = 0u; g < Groups; ++g) {
             const uint64_t split_slot = static_cast<uint64_t>(hq0 + g) * num_splits + s_idx;
             if (lane == 0u) {
-                reinterpret_cast<float*>(st_out->split_m_va)[split_slot] = (l_sum[g] > 0.0f) ? (m_max[g] * kLn2) : -1.0e30f;
-                reinterpret_cast<float*>(st_out->split_l_va)[split_slot] = l_sum[g];
+                reinterpret_cast<G_PTR(float)>(st_out->split_m_va)[split_slot] = (l_sum[g] > 0.0f) ? (m_max[g] * kLn2) : -1.0e30f;
+                reinterpret_cast<G_PTR(float)>(st_out->split_l_va)[split_slot] = l_sum[g];
             }
-            *reinterpret_cast<float4*>(reinterpret_cast<float*>(st_out->split_o_va) + split_slot * kHeadDim + lane * 4u) =
+            *reinterpret_cast<G_PTR(float4)>(reinterpret_cast<G_PTR(float)>(st_out->split_o_va) + split_slot * kHeadDim + lane * 4u) =
                 make_float4(o0[g], o1[g], o2[g], o3[g]);
         }
     }
@@ -1443,11 +1156,11 @@ void hix2_decode_megakernel(uint64_t state_va) {
             float val[128];
         } kv;
         struct {
-            const Hix2VisitDesc* vis;
-            const Hix2LayerDesc* lay;
-            const uint32_t* blk_tbl;
-            const uint8_t* kv_pool;
-            const uint32_t* rel_proj_u32;
+            G_CPTR(Hix2VisitDesc) vis;
+            G_CPTR(Hix2LayerDesc) lay;
+            G_CPTR(uint32_t) blk_tbl;
+            G_CPTR(uint8_t) kv_pool;
+            G_CPTR(uint32_t) rel_proj_u32;
             uint32_t seq_pos;
             uint32_t kv_mode;
             uint32_t win;
@@ -1543,10 +1256,10 @@ void hix2_decode_megakernel(uint64_t state_va) {
     #pragma nounroll
     while (true) {
         if (uniform_u32(s_loop.cta) == 0u && static_cast<uint32_t>(threadIdx.x) == 0u) {
-            volatile Hix2StepPacket* pkt = reinterpret_cast<volatile Hix2StepPacket*>(uniform_st(state_va)->step_pkt_va);
+            G_PTR(volatile Hix2StepPacket) pkt = reinterpret_cast<G_PTR(volatile Hix2StepPacket)>(uniform_st(state_va)->step_pkt_va);
             const uint64_t cur_seen = s_loop.seen_seq;
             do {
-                const uint64_t next_seq = __atomic_load_n(const_cast<uint64_t*>(&pkt->doorbell_seq), __ATOMIC_ACQUIRE);
+                const uint64_t next_seq = __atomic_load_n(const_cast<G_PTR(uint64_t)>(&pkt->doorbell_seq), __ATOMIC_ACQUIRE);
                 if (next_seq > cur_seen) break;
                 __builtin_amdgcn_s_sleep(1);
             } while (true);
@@ -1557,13 +1270,13 @@ void hix2_decode_megakernel(uint64_t state_va) {
         uint32_t step_num_visits = HIX2_NUM_VISITS;
         {
             MEGA_PHASE_CTA_TID;
-            const Hix2MegaState* __restrict__ st = uniform_st(state_va);
-            volatile Hix2StepPacket* pkt = reinterpret_cast<volatile Hix2StepPacket*>(st->step_pkt_va);
+            G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
+            G_PTR(volatile Hix2StepPacket) pkt = reinterpret_cast<G_PTR(volatile Hix2StepPacket)>(st->step_pkt_va);
             if (tid == 0u) {
-                const uint32_t cmd = __atomic_load_n(const_cast<uint32_t*>(&pkt->cmd), __ATOMIC_ACQUIRE);
+                const uint32_t cmd = __atomic_load_n(const_cast<G_PTR(uint32_t)>(&pkt->cmd), __ATOMIC_ACQUIRE);
                 s_loop.cmd = cmd;
                 if (cmd != HIX2_STEP_CMD_SHUTDOWN) {
-                    s_loop.seen_seq = __atomic_load_n(const_cast<uint64_t*>(&pkt->doorbell_seq), __ATOMIC_ACQUIRE);
+                    s_loop.seen_seq = __atomic_load_n(const_cast<G_PTR(uint64_t)>(&pkt->doorbell_seq), __ATOMIC_ACQUIRE);
                     const uint32_t pv = pkt->num_visits;
                     s_loop.num_visits = (pv != 0u) ? pv : HIX2_NUM_VISITS;
                     s_loop.seq_pos = pkt->seq_pos;
@@ -1590,9 +1303,9 @@ void hix2_decode_megakernel(uint64_t state_va) {
             // 0. Embedding + embed_norm -> hidden_va
             if (cta == 0u) {
                 const uint32_t H = st->hidden_size;
-                const uint16_t* emb_row = reinterpret_cast<const uint16_t*>(st->embed_table_va) + static_cast<uint64_t>(s_loop.token_id) * H;
-                const float* ew = reinterpret_cast<const float*>(st->embed_norm_w_va);
-                float* hid = reinterpret_cast<float*>(st->hidden_va);
+                G_CPTR(uint16_t) emb_row = reinterpret_cast<G_CPTR(uint16_t)>(st->embed_table_va) + static_cast<uint64_t>(s_loop.token_id) * H;
+                G_CPTR(float) ew = reinterpret_cast<G_CPTR(float)>(st->embed_norm_w_va);
+                G_PTR(float) hid = reinterpret_cast<G_PTR(float)>(st->hidden_va);
                 float sq = 0.0f;
                 for (uint32_t h = tid; h < H; h += kMegaThreads) {
                     const float x = h_bits2f(emb_row[h]);
@@ -1610,15 +1323,15 @@ void hix2_decode_megakernel(uint64_t state_va) {
         for (uint32_t v = 0u; v < step_num_visits; v = uniform_u32(v + 1u)) {
             {
                 MEGA_PHASE_CTA_TID;
-                const Hix2MegaState* __restrict__ st = uniform_st(state_va);
-                const Hix2VisitDesc* vis = &reinterpret_cast<const Hix2VisitDesc*>(st->visits_va)[v];
+                G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
+                G_CPTR(Hix2VisitDesc) vis = &reinterpret_cast<G_CPTR(Hix2VisitDesc)>(st->visits_va)[v];
                 const uint32_t H = st->hidden_size;
 
                 const uint32_t g_stride = uniform_u32(s_loop.mega_ctas * kMegaThreads);
                 if (v == st->loop_start) {
                     if (tid == 0u) s_loop.n_pre = s_loop.n_blocks;
                     for (uint32_t gidx = cta * kMegaThreads + tid; gidx < H; gidx += g_stride) {
-                        reinterpret_cast<float*>(st->pre_hidden_va)[gidx] = reinterpret_cast<const float*>(st->hidden_va)[gidx];
+                        reinterpret_cast<G_PTR(float)>(st->pre_hidden_va)[gidx] = reinterpret_cast<G_CPTR(float)>(st->hidden_va)[gidx];
                     }
                     __syncthreads();
                 }
@@ -1628,16 +1341,16 @@ void hix2_decode_megakernel(uint64_t state_va) {
                     const uint32_t n_blocks_cur = s_loop.n_blocks;
                     const uint32_t n_prev_cur = (n_blocks_cur > (n_pre_cur + 1u)) ? (n_blocks_cur - n_pre_cur - 1u) : 0u;
                     for (uint32_t gidx = cta * kMegaThreads + tid; gidx < H; gidx += g_stride) {
-                        const float* hid_in = reinterpret_cast<const float*>(st->hidden_va);
-                        float* prev_h = reinterpret_cast<float*>(st->prev_hidden_va);
-                        const float* pre_h = reinterpret_cast<const float*>(st->pre_hidden_va);
+                        G_CPTR(float) hid_in = reinterpret_cast<G_CPTR(float)>(st->hidden_va);
+                        G_PTR(float) prev_h = reinterpret_cast<G_PTR(float)>(st->prev_hidden_va);
+                        G_CPTR(float) pre_h = reinterpret_cast<G_CPTR(float)>(st->pre_hidden_va);
                         prev_h[gidx] = hid_in[gidx];
                         for (uint32_t b = 0u; b < n_prev_cur; ++b) {
-                            const float* src_blk = reinterpret_cast<const float*>(st->block_states_va) + static_cast<uint64_t>(n_pre_cur + 1u + b) * H;
-                            float* dst_blk = reinterpret_cast<float*>(st->prev_blocks_va) + static_cast<uint64_t>(b) * H;
+                            G_CPTR(float) src_blk = reinterpret_cast<G_CPTR(float)>(st->block_states_va) + static_cast<uint64_t>(n_pre_cur + 1u + b) * H;
+                            G_PTR(float) dst_blk = reinterpret_cast<G_PTR(float)>(st->prev_blocks_va) + static_cast<uint64_t>(b) * H;
                             dst_blk[gidx] = src_blk[gidx];
                         }
-                        reinterpret_cast<float*>(st->hidden_va)[gidx] = pre_h[gidx];
+                        reinterpret_cast<G_PTR(float)>(st->hidden_va)[gidx] = pre_h[gidx];
                     }
                     __syncthreads();
                     if (tid == 0u) {
@@ -1649,8 +1362,8 @@ void hix2_decode_megakernel(uint64_t state_va) {
 
                 if (s_loop.capture_taps != 0u && vis->tap_slot != HIX2_TAP_NONE && s_loop.taps_bf16_va != 0ull) {
                     for (uint32_t gidx = cta * kMegaThreads + tid; gidx < H; gidx += g_stride) {
-                        const float hv = reinterpret_cast<const float*>(st->hidden_va)[gidx];
-                        store_slc_u16(&reinterpret_cast<uint16_t*>(s_loop.taps_bf16_va)[static_cast<uint64_t>(vis->tap_slot) * H + gidx], f2bf16_rtne_bits(hv));
+                        const float hv = reinterpret_cast<G_CPTR(float)>(st->hidden_va)[gidx];
+                        store_slc_u16(&reinterpret_cast<G_PTR(uint16_t)>(s_loop.taps_bf16_va)[static_cast<uint64_t>(vis->tap_slot) * H + gidx], f2bf16_rtne_bits(hv));
                     }
                 }
 
@@ -1658,12 +1371,12 @@ void hix2_decode_megakernel(uint64_t state_va) {
                     const uint32_t msg_cta = (s_loop.mega_ctas > 1u) ? 1u : 0u;
                     if (cta == msg_cta) {
                         compute_attn_res_cta0(
-                            reinterpret_cast<const float*>(st->prev_blocks_va),
+                            reinterpret_cast<G_CPTR(float)>(st->prev_blocks_va),
                             s_loop.n_prev,
-                            reinterpret_cast<const float*>(st->prev_hidden_va),
-                            reinterpret_cast<const float*>(vis->msg_query_va),
+                            reinterpret_cast<G_CPTR(float)>(st->prev_hidden_va),
+                            reinterpret_cast<G_CPTR(float)>(vis->msg_query_va),
                             nullptr,
-                            reinterpret_cast<float*>(st->messages_va),
+                            reinterpret_cast<G_PTR(float)>(st->messages_va),
                             nullptr,
                             4u,
                             H,
@@ -1679,9 +1392,9 @@ void hix2_decode_megakernel(uint64_t state_va) {
             // Stage A: Attention Input -> hq, hk, hv
             {
                 MEGA_PHASE_WAVES;
-                const Hix2MegaState* __restrict__ st = uniform_st(state_va);
-                const Hix2VisitDesc* vis = &reinterpret_cast<const Hix2VisitDesc*>(st->visits_va)[v];
-                const Hix2LayerDesc* lay = uniform_lay(st, vis);
+                G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
+                G_CPTR(Hix2VisitDesc) vis = &reinterpret_cast<G_CPTR(Hix2VisitDesc)>(st->visits_va)[v];
+                G_CPTR(Hix2LayerDesc) lay = uniform_lay(st, vis);
                 const uint32_t H = st->hidden_size;
                 const uint32_t g_ar = (lay->is_sliding != 0u) ? 1u : 3u;
 
@@ -1712,13 +1425,13 @@ void hix2_decode_megakernel(uint64_t state_va) {
                 } else {
                     if (cta == 0u) {
                         compute_attn_res_cta0(
-                            reinterpret_cast<const float*>(st->block_states_va),
+                            reinterpret_cast<G_CPTR(float)>(st->block_states_va),
                             s_loop.n_blocks,
-                            reinterpret_cast<const float*>(st->hidden_va),
-                            reinterpret_cast<const float*>(lay->attn_ar_q_va),
-                            (vis->has_msgs == 0u) ? reinterpret_cast<const float*>(lay->attn_norm_w_va) : nullptr,
-                            reinterpret_cast<float*>(st->ar_qkv_va),
-                            (vis->has_msgs == 0u) ? reinterpret_cast<uint16_t*>(st->hq_va) : nullptr,
+                            reinterpret_cast<G_CPTR(float)>(st->hidden_va),
+                            reinterpret_cast<G_CPTR(float)>(lay->attn_ar_q_va),
+                            (vis->has_msgs == 0u) ? reinterpret_cast<G_CPTR(float)>(lay->attn_norm_w_va) : nullptr,
+                            reinterpret_cast<G_PTR(float)>(st->ar_qkv_va),
+                            (vis->has_msgs == 0u) ? reinterpret_cast<G_PTR(uint16_t)>(st->hq_va) : nullptr,
                             g_ar,
                             H,
                             st->rms_eps,
@@ -1738,9 +1451,9 @@ void hix2_decode_megakernel(uint64_t state_va) {
                     }
                     if (vis->has_msgs != 0u) {
                         mega_grid_sync(state_va, &s_loop.step_gen);
-                        const Hix2MegaState* __restrict__ st2 = uniform_st(state_va);
-                        const Hix2VisitDesc* vis2 = &reinterpret_cast<const Hix2VisitDesc*>(st2->visits_va)[v];
-                        const Hix2LayerDesc* lay2 = uniform_lay(st2, vis2);
+                        G_CPTR(Hix2MegaState) __restrict__ st2 = uniform_st(state_va);
+                        G_CPTR(Hix2VisitDesc) vis2 = &reinterpret_cast<G_CPTR(Hix2VisitDesc)>(st2->visits_va)[v];
+                        G_CPTR(Hix2LayerDesc) lay2 = uniform_lay(st2, vis2);
 
                         // Fuse cat_norm directly into smem.gemv.xs4 + Split-K=3 qkv_msg_wd across all mega_ctas (-24 barriers)
                         const bool w8a16 = (uniform_u32(s_loop.dense_mode) == HIX2_DENSE_MODE_W8A16);
@@ -1931,9 +1644,9 @@ void hix2_decode_megakernel(uint64_t state_va) {
             // Stage B: Unified QKV + Gate + Rel + Sink + DynKV Projections (LDS-staged, SRD buffer_load_dwordx4 slc)
             {
                 MEGA_PHASE_WAVES;
-                const Hix2MegaState* __restrict__ st = uniform_st(state_va);
-                const Hix2VisitDesc* vis = &reinterpret_cast<const Hix2VisitDesc*>(st->visits_va)[v];
-                const Hix2LayerDesc* lay = uniform_lay(st, vis);
+                G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
+                G_CPTR(Hix2VisitDesc) vis = &reinterpret_cast<G_CPTR(Hix2VisitDesc)>(st->visits_va)[v];
+                G_CPTR(Hix2LayerDesc) lay = uniform_lay(st, vis);
                 const uint32_t H = st->hidden_size;
                 const uint32_t q_ch = st->num_heads * st->head_dim;
                 const uint32_t kv_ch = st->num_kv_heads * st->head_dim;
@@ -2002,9 +1715,9 @@ void hix2_decode_megakernel(uint64_t state_va) {
                     __syncthreads();
                 } else {
                     __syncthreads();
-                    const uint4* hq_v4 = reinterpret_cast<const uint4*>(st->hq_va);
-                    const uint4* hk_v4 = reinterpret_cast<const uint4*>(st->hk_va);
-                    const uint4* hv_v4 = reinterpret_cast<const uint4*>(st->hv_va);
+                    G_CPTR(uint4) hq_v4 = reinterpret_cast<G_CPTR(uint4)>(st->hq_va);
+                    G_CPTR(uint4) hk_v4 = reinterpret_cast<G_CPTR(uint4)>(st->hk_va);
+                    G_CPTR(uint4) hv_v4 = reinterpret_cast<G_CPTR(uint4)>(st->hv_va);
                     for (uint32_t p = tid; p < n_v4; p += kMegaThreads) {
                         smem.gemv.xs4[p] = hq_v4[p];
                         if (!one_stream) {
@@ -2084,16 +1797,16 @@ void hix2_decode_megakernel(uint64_t state_va) {
                     float mul = 1.0f;
                     {
                         MEGA_PHASE_WAVES;
-                        const Hix2MegaState* __restrict__ st = uniform_st(state_va);
+                        G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
                         const uint32_t seq_pos = s_loop.seq_pos;
-                        const Hix2VisitDesc* vis = &reinterpret_cast<const Hix2VisitDesc*>(st->visits_va)[v];
-                        const Hix2LayerDesc* lay = uniform_lay(st, vis);
+                        G_CPTR(Hix2VisitDesc) vis = &reinterpret_cast<G_CPTR(Hix2VisitDesc)>(st->visits_va)[v];
+                        G_CPTR(Hix2LayerDesc) lay = uniform_lay(st, vis);
                         const uint32_t channels = nkv * D;
                         const uint32_t is_dyn = (lay->is_sliding == 0u) ? 1u : 0u;
-                        const uint16_t* raw_ptr = reinterpret_cast<const uint16_t*>((side == 0u) ? st->k_raw_va : st->v_raw_va);
-                        float* st_ptr = reinterpret_cast<float*>((side == 0u) ? vis->k_state_va : vis->v_state_va);
-                        const float* w_ptr = reinterpret_cast<const float*>((side == 0u) ? lay->k_conv_w_va : lay->v_conv_w_va);
-                        const float* dyn_ptr = reinterpret_cast<const float*>((side == 0u) ? st->dyn_k_va : st->dyn_v_va);
+                        G_CPTR(uint16_t) raw_ptr = reinterpret_cast<G_CPTR(uint16_t)>((side == 0u) ? st->k_raw_va : st->v_raw_va);
+                        G_PTR(float) st_ptr = reinterpret_cast<G_PTR(float)>((side == 0u) ? vis->k_state_va : vis->v_state_va);
+                        G_CPTR(float) w_ptr = reinterpret_cast<G_CPTR(float)>((side == 0u) ? lay->k_conv_w_va : lay->v_conv_w_va);
+                        G_CPTR(float) dyn_ptr = reinterpret_cast<G_CPTR(float)>((side == 0u) ? st->dyn_k_va : st->dyn_v_va);
 
                         if (tid < D) {
                             const uint32_t d = tid;
@@ -2129,48 +1842,26 @@ void hix2_decode_megakernel(uint64_t state_va) {
                     }
                     {
                         MEGA_PHASE_WAVES;
-                        const Hix2MegaState* __restrict__ st = uniform_st(state_va);
-                        const Hix2VisitDesc* vis = &reinterpret_cast<const Hix2VisitDesc*>(st->visits_va)[v];
+                        G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
+                        G_CPTR(Hix2VisitDesc) vis = &reinterpret_cast<G_CPTR(Hix2VisitDesc)>(st->visits_va)[v];
                         const uint32_t seq_pos = s_loop.seq_pos;
                         const uint32_t kv_mode = s_loop.kv_mode;
                         const uint32_t eff_pos = (vis->window > 0u) ? (seq_pos & (vis->window - 1u)) : seq_pos;
-                        const uint32_t* blk_tbl = reinterpret_cast<const uint32_t*>(vis->block_table_va);
+                        G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(vis->block_table_va);
                         const uint32_t phys_blk = blk_tbl[eff_pos >> 4u];
                         const uint32_t slot = eff_pos & 15u;
                         const uint64_t head_slot = ((static_cast<uint64_t>(phys_blk) * HIX2_KV_BLOCK_SIZE + slot) * nkv + kv_h) * 2u + side;
-                        uint8_t* kv_pool = reinterpret_cast<uint8_t*>(vis->kv_pool_va);
+                        G_PTR(uint8_t) kv_pool = reinterpret_cast<G_PTR(uint8_t)>(vis->kv_pool_va);
                         const uint32_t rec_bytes_i8 = D + 4u * (D >> 5);
 
                         if (tid < D) {
                             const uint32_t d = tid;
                             const float norm_val = smem.kv.val[d] * mul;
                             if (kv_mode == HIX2_KV_MODE_FP16) {
-                                reinterpret_cast<uint16_t*>(kv_pool)[head_slot * D + d] = f2h_bits(norm_val);
+                                reinterpret_cast<G_PTR(uint16_t)>(kv_pool)[head_slot * D + d] = f2h_bits(norm_val);
                             } else {
-                                const uint32_t grp = wave;
-                                float lo = norm_val, hi = norm_val;
-                                lo = fminf(lo, shfl_xor_f32<16>(lo)); hi = fmaxf(hi, shfl_xor_f32<16>(hi));
-                                lo = fminf(lo, shfl_xor_f32<8>(lo));  hi = fmaxf(hi, shfl_xor_f32<8>(hi));
-                                lo = fminf(lo, shfl_xor_f32<4>(lo));  hi = fmaxf(hi, shfl_xor_f32<4>(hi));
-                                lo = fminf(lo, shfl_xor_f32<2>(lo));  hi = fmaxf(hi, shfl_xor_f32<2>(hi));
-                                lo = fminf(lo, shfl_xor_f32<1>(lo));  hi = fmaxf(hi, shfl_xor_f32<1>(hi));
-                                const float zero = 0.5f * (lo + hi);
-                                const float scale = fmaxf((hi - lo) * (1.0f / 254.0f), 1.0e-6f);
-                                const uint32_t meta_word = pack_h2_bits(scale, zero);
-                                float s_q, z_q;
-                                unpack_h2_word(meta_word, s_q, z_q);
-                                int qi = static_cast<int>(rintf((norm_val - z_q) / s_q));
-                                qi = (qi < -127) ? -127 : ((qi > 127) ? 127 : qi);
-                                const uint32_t qb = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
-                                const uint32_t bl = (lane & 7u) * 4u;
-                                const uint32_t packed4 =
-                                    __shfl(qb, static_cast<int>(bl + 0u), kWave) |
-                                    (__shfl(qb, static_cast<int>(bl + 1u), kWave) << 8) |
-                                    (__shfl(qb, static_cast<int>(bl + 2u), kWave) << 16) |
-                                    (__shfl(qb, static_cast<int>(bl + 3u), kWave) << 24);
-                                uint8_t* rec = kv_pool + head_slot * rec_bytes_i8;
-                                if (lane < 8u) reinterpret_cast<uint32_t*>(rec + grp * 32u)[lane] = packed4;
-                                if (lane == 0u) *reinterpret_cast<uint32_t*>(rec + D + grp * 4u) = meta_word;
+                                G_PTR(uint8_t) rec = kv_pool + head_slot * rec_bytes_i8;
+                                hix2_kv_quant_group32_write(norm_val, wave, lane, D, rec);
                             }
                         }
                     }
@@ -2182,10 +1873,10 @@ void hix2_decode_megakernel(uint64_t state_va) {
             // Stage C2: GQA=3 Shared-KV Vectorized 128-bit Split-KV Attention
             {
                 MEGA_PHASE_WAVES;
-                const Hix2MegaState* __restrict__ st = uniform_st(state_va);
+                G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
                 if (tid == 0u) {
-                    const Hix2VisitDesc* vis0 = &reinterpret_cast<const Hix2VisitDesc*>(st->visits_va)[v];
-                    const Hix2LayerDesc* lay0 = &reinterpret_cast<const Hix2LayerDesc*>(st->layers_va)[vis0->layer_idx];
+                    G_CPTR(Hix2VisitDesc) vis0 = &reinterpret_cast<G_CPTR(Hix2VisitDesc)>(st->visits_va)[v];
+                    G_CPTR(Hix2LayerDesc) lay0 = &reinterpret_cast<G_CPTR(Hix2LayerDesc)>(st->layers_va)[vis0->layer_idx];
                     const uint32_t seq_pos0 = s_loop.seq_pos;
                     const uint32_t nkv0 = st->num_kv_heads;
                     const uint32_t win0 = vis0->window;
@@ -2193,9 +1884,9 @@ void hix2_decode_megakernel(uint64_t state_va) {
                     compute_attn_split(seq_pos0, win0, lo0, blo0, sh0, ns0);
                     smem.attn.vis = vis0;
                     smem.attn.lay = lay0;
-                    smem.attn.blk_tbl = reinterpret_cast<const uint32_t*>(vis0->block_table_va);
-                    smem.attn.kv_pool = reinterpret_cast<const uint8_t*>(vis0->kv_pool_va);
-                    smem.attn.rel_proj_u32 = reinterpret_cast<const uint32_t*>(lay0->rel_proj_t_va);
+                    smem.attn.blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(vis0->block_table_va);
+                    smem.attn.kv_pool = reinterpret_cast<G_CPTR(uint8_t)>(vis0->kv_pool_va);
+                    smem.attn.rel_proj_u32 = reinterpret_cast<G_CPTR(uint32_t)>(lay0->rel_proj_t_va);
                     smem.attn.seq_pos = seq_pos0;
                     smem.attn.kv_mode = s_loop.kv_mode;
                     smem.attn.win = win0;
@@ -2221,11 +1912,11 @@ void hix2_decode_megakernel(uint64_t state_va) {
             // Stage C3: Cooperative LDS Softmax + 256-Thread Split Reduce + Sink + Gate
             {
                 MEGA_PHASE_CTA_TID;
-                const Hix2MegaState* __restrict__ st = uniform_st(state_va);
+                G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
                 const uint32_t nh = st->num_heads;
                 const uint32_t mc = uniform_u32(s_loop.mega_ctas);
                 for (uint32_t q_h = cta; q_h < nh; q_h += mc) {
-                    const Hix2VisitDesc* vis = &reinterpret_cast<const Hix2VisitDesc*>(st->visits_va)[v];
+                    G_CPTR(Hix2VisitDesc) vis = &reinterpret_cast<G_CPTR(Hix2VisitDesc)>(st->visits_va)[v];
                     uint32_t lo_tok, base_lo, sk_shift, num_splits;
                     compute_attn_split(s_loop.seq_pos, vis->window, lo_tok, base_lo, sk_shift, num_splits);
                     const uint32_t D = st->head_dim;
@@ -2292,9 +1983,9 @@ void hix2_decode_megakernel(uint64_t state_va) {
             // Stage D1 + D2 Fused: O_proj + post_attn_sconv + boundary + residual (saves 48 barriers)
             {
                 MEGA_PHASE_WAVES;
-                const Hix2MegaState* __restrict__ st = uniform_st(state_va);
-                const Hix2VisitDesc* vis = &reinterpret_cast<const Hix2VisitDesc*>(st->visits_va)[v];
-                const Hix2LayerDesc* lay = uniform_lay(st, vis);
+                G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
+                G_CPTR(Hix2VisitDesc) vis = &reinterpret_cast<G_CPTR(Hix2VisitDesc)>(st->visits_va)[v];
+                G_CPTR(Hix2LayerDesc) lay = uniform_lay(st, vis);
                 const uint32_t H = st->hidden_size;
                 const uint32_t q_ch = st->num_heads * st->head_dim;
                 const uint32_t seq_pos = s_loop.seq_pos;
@@ -2320,7 +2011,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                     ps_d1 = reinterpret_cast<G_CPTR(Hix2P2pState)>(lds_uniform_u64(st->p2p_state_va));
                     mega_p2p_begin_seq(ps_d1, p2p_seq, p2p_slot, p2p_aborted, p2p_max_elems);
                 }
-                stage_x_v4(reinterpret_cast<const uint4*>(st->attn_out_va), n_f16_v4, smem.gemv.xs4, tid);
+                stage_x_v4(reinterpret_cast<G_CPTR(uint4)>(st->attn_out_va), n_f16_v4, smem.gemv.xs4, tid);
                 const uint32_t u_nv4 = uniform_u32(w8a16 ? (q_ch >> 4) : n_f16_v4);
                 const uint32_t u_row_bytes = uniform_u32(u_nv4 * 16u);
                 const uint64_t w_base = lds_uniform_u64(w8a16 ? lay->w_o_i8_va : lay->w_o_va);
@@ -2393,9 +2084,9 @@ void hix2_decode_megakernel(uint64_t state_va) {
                 }
                 if (do_p2p) {
                     mega_p2p_sync_and_wait(state_va, ps_d1, p2p_seq, p2p_aborted, &s_loop.step_gen);
-                    const Hix2MegaState* __restrict__ st_d2 = uniform_st(state_va);
-                    const Hix2VisitDesc* vis_d2 = &reinterpret_cast<const Hix2VisitDesc*>(st_d2->visits_va)[v];
-                    const Hix2LayerDesc* lay_d2 = uniform_lay(st_d2, vis_d2);
+                    G_CPTR(Hix2MegaState) __restrict__ st_d2 = uniform_st(state_va);
+                    G_CPTR(Hix2VisitDesc) vis_d2 = &reinterpret_cast<G_CPTR(Hix2VisitDesc)>(st_d2->visits_va)[v];
+                    G_CPTR(Hix2LayerDesc) lay_d2 = uniform_lay(st_d2, vis_d2);
                     G_PTR(float) ast_d2 = reinterpret_cast<G_PTR(float)>(vis_d2->attn_state_va);
                     G_CPTR(float4) cw4_d2 = reinterpret_cast<G_CPTR(float4)>(lay_d2->post_attn_conv_w_va);
                     G_CPTR(float4) op4_d2 = reinterpret_cast<G_CPTR(float4)>(st_d2->o_out_va);
@@ -2451,20 +2142,20 @@ void hix2_decode_megakernel(uint64_t state_va) {
             // Stage D3: MLP AttnRes + optional MsgGate + post_attn_norm -> ln2
             {
                 MEGA_PHASE_WAVES;
-                const Hix2MegaState* __restrict__ st = uniform_st(state_va);
-                const Hix2VisitDesc* vis = &reinterpret_cast<const Hix2VisitDesc*>(st->visits_va)[v];
-                const Hix2LayerDesc* lay = uniform_lay(st, vis);
+                G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
+                G_CPTR(Hix2VisitDesc) vis = &reinterpret_cast<G_CPTR(Hix2VisitDesc)>(st->visits_va)[v];
+                G_CPTR(Hix2LayerDesc) lay = uniform_lay(st, vis);
                 const uint32_t H = st->hidden_size;
 
                 if (cta == 0u) {
                     compute_attn_res_cta0(
-                        reinterpret_cast<const float*>(st->block_states_va),
+                        reinterpret_cast<G_CPTR(float)>(st->block_states_va),
                         s_loop.n_blocks,
-                        reinterpret_cast<const float*>(st->residual_va),
-                        reinterpret_cast<const float*>(lay->mlp_ar_q_va),
-                        (vis->has_msgs == 0u) ? reinterpret_cast<const float*>(lay->post_attn_norm_w_va) : nullptr,
-                        reinterpret_cast<float*>(st->ar_qkv_va),
-                        (vis->has_msgs == 0u) ? reinterpret_cast<uint16_t*>(st->ln2_va) : nullptr,
+                        reinterpret_cast<G_CPTR(float)>(st->residual_va),
+                        reinterpret_cast<G_CPTR(float)>(lay->mlp_ar_q_va),
+                        (vis->has_msgs == 0u) ? reinterpret_cast<G_CPTR(float)>(lay->post_attn_norm_w_va) : nullptr,
+                        reinterpret_cast<G_PTR(float)>(st->ar_qkv_va),
+                        (vis->has_msgs == 0u) ? reinterpret_cast<G_PTR(uint16_t)>(st->ln2_va) : nullptr,
                         1u,
                         H,
                         st->rms_eps,
@@ -2474,14 +2165,14 @@ void hix2_decode_megakernel(uint64_t state_va) {
                 }
                 if (vis->has_msgs != 0u) {
                     mega_grid_sync(state_va, &s_loop.step_gen);
-                    const Hix2MegaState* __restrict__ st2 = uniform_st(state_va);
+                    G_CPTR(Hix2MegaState) __restrict__ st2 = uniform_st(state_va);
                     const uint32_t n_v4 = uniform_u32((2u * H) >> 3);
                     const bool w8a16 = (uniform_u32(s_loop.dense_mode) == HIX2_DENSE_MODE_W8A16);
-                    const float* x_m = reinterpret_cast<const float*>(st2->ar_qkv_va);
-                    const float* m_m = reinterpret_cast<const float*>(st2->messages_va) + static_cast<uint64_t>(3u) * H;
+                    G_CPTR(float) x_m = reinterpret_cast<G_CPTR(float)>(st2->ar_qkv_va);
+                    G_CPTR(float) m_m = reinterpret_cast<G_CPTR(float)>(st2->messages_va) + static_cast<uint64_t>(3u) * H;
                     {
-                        G_CPTR(float4) x_m4 = as_gptr<float4>(x_m);
-                        G_CPTR(float4) m_m4 = as_gptr<float4>(m_m);
+                        G_CPTR(float4) x_m4 = reinterpret_cast<G_CPTR(float4)>(x_m);
+                        G_CPTR(float4) m_m4 = reinterpret_cast<G_CPTR(float4)>(m_m);
                         const uint32_t h4_cnt = H >> 2;
                         float sq_h = 0.0f, sq_m = 0.0f;
                         for (uint32_t h4 = tid; h4 < h4_cnt; h4 += kMegaThreads) {
@@ -2516,8 +2207,8 @@ void hix2_decode_megakernel(uint64_t state_va) {
                         }
                         __syncthreads();
                     }
-                    const Hix2VisitDesc* vis2 = &reinterpret_cast<const Hix2VisitDesc*>(st2->visits_va)[v];
-                    const Hix2LayerDesc* lay2 = uniform_lay(st2, vis2);
+                    G_CPTR(Hix2VisitDesc) vis2 = &reinterpret_cast<G_CPTR(Hix2VisitDesc)>(st2->visits_va)[v];
+                    G_CPTR(Hix2LayerDesc) lay2 = uniform_lay(st2, vis2);
                     const uint32_t tot_mwd = uniform_u32(st2->gate_rank << 3);
                     const uint32_t u_wd_nv4 = uniform_u32(w8a16 ? ((2u * H) >> 4) : n_v4);
                     #pragma nounroll
@@ -2540,8 +2231,8 @@ void hix2_decode_megakernel(uint64_t state_va) {
 
                     // Vectorized full-GPU mlp_msg_wf/wg mix across all 576 waves (reduces Split-K=8 partials)
                     {
-                        const Hix2VisitDesc* vis3 = &reinterpret_cast<const Hix2VisitDesc*>(st2->visits_va)[v];
-                        const Hix2LayerDesc* lay3 = uniform_lay(st2, vis3);
+                        G_CPTR(Hix2VisitDesc) vis3 = &reinterpret_cast<G_CPTR(Hix2VisitDesc)>(st2->visits_va)[v];
+                        G_CPTR(Hix2LayerDesc) lay3 = uniform_lay(st2, vis3);
                         const uint32_t gate_rank = uniform_u32(st2->gate_rank);
                         const uint32_t g4_cnt = uniform_u32(gate_rank >> 2);
                         {
@@ -2636,9 +2327,9 @@ void hix2_decode_megakernel(uint64_t state_va) {
             // Stage D4: MoE Router (Fused post_attn_norm -> xs4 & ln2_va + Split-K=4 dot + Parallel TopK-8)
             {
                 MEGA_PHASE_WAVES;
-                const Hix2MegaState* __restrict__ st = uniform_st(state_va);
-                const Hix2VisitDesc* vis = &reinterpret_cast<const Hix2VisitDesc*>(st->visits_va)[v];
-                const Hix2LayerDesc* lay = uniform_lay(st, vis);
+                G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
+                G_CPTR(Hix2VisitDesc) vis = &reinterpret_cast<G_CPTR(Hix2VisitDesc)>(st->visits_va)[v];
+                G_CPTR(Hix2LayerDesc) lay = uniform_lay(st, vis);
                 const uint32_t H = st->hidden_size;
                 const uint32_t ne = st->num_experts;
                 const uint32_t n_v4 = H >> 3;
@@ -2667,7 +2358,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                     }
                     __syncthreads();
                 } else {
-                    stage_x_v4(reinterpret_cast<const uint4*>(st->ln2_va), n_v4, smem.gemv.xs4, tid);
+                    stage_x_v4(reinterpret_cast<G_CPTR(uint4)>(st->ln2_va), n_v4, smem.gemv.xs4, tid);
                 }
                 const uint16_t* ln2_lds = reinterpret_cast<const uint16_t*>(smem.gemv.xs4);
                 G_PTR(float) r_part = reinterpret_cast<G_PTR(float)>(st->logits_va);
@@ -2787,9 +2478,9 @@ void hix2_decode_megakernel(uint64_t state_va) {
             for (uint32_t moe_part = 0u; moe_part < 2u; ++moe_part) {
                 {
                     MEGA_PHASE_WAVES;
-                    const Hix2MegaState* __restrict__ st = uniform_st(state_va);
-                    const Hix2VisitDesc* vis = &reinterpret_cast<const Hix2VisitDesc*>(st->visits_va)[v];
-                    const Hix2LayerDesc* lay = uniform_lay(st, vis);
+                    G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
+                    G_CPTR(Hix2VisitDesc) vis = &reinterpret_cast<G_CPTR(Hix2VisitDesc)>(st->visits_va)[v];
+                    G_CPTR(Hix2LayerDesc) lay = uniform_lay(st, vis);
                     const uint32_t H = st->hidden_size;
                     const uint32_t inter = st->intermediate_size;
                     const uint32_t emod = lay->expert_mod;
@@ -2812,10 +2503,9 @@ void hix2_decode_megakernel(uint64_t state_va) {
                         uint32_t eid = uniform_u32(s_loop.router_ids[ek]);
                         eid = uniform_u32((emod != 0u) ? (eid % emod) : 0u);
                         const uint32_t has_w3 = (moe_part == 0u && lay->experts_w3_va != 0ull) ? 2u : 1u;
-                        const Hix2Hi2ExpertDesc* desc = reinterpret_cast<const Hix2Hi2ExpertDesc*>(lds_uniform_u64(
-                            reinterpret_cast<uint64_t>((moe_part == 0u)
-                                ? &reinterpret_cast<const Hix2Hi2ExpertDesc*>(lay->experts_w13_va)[eid]
-                                : &reinterpret_cast<const Hix2Hi2ExpertDesc*>(lay->experts_w2_va)[eid])));
+                        G_CPTR(Hix2Hi2ExpertDesc) desc = reinterpret_cast<G_CPTR(Hix2Hi2ExpertDesc)>(lds_uniform_u64(
+                            ((moe_part == 0u) ? lay->experts_w13_va : lay->experts_w2_va) +
+                            static_cast<uint64_t>(eid) * sizeof(Hix2Hi2ExpertDesc)));
 
                         uint16_t* x_lds16 = reinterpret_cast<uint16_t*>(smem.hi2_sk.x_lds);
                         if (moe_part == 0u) {
@@ -2895,9 +2585,9 @@ void hix2_decode_megakernel(uint64_t state_va) {
                             }
                         }
 
-                        const Hix2Hi2ExpertDesc* desc_w3 = (has_w3 == 2u)
-                            ? reinterpret_cast<const Hix2Hi2ExpertDesc*>(lds_uniform_u64(
-                                  reinterpret_cast<uint64_t>(&reinterpret_cast<const Hix2Hi2ExpertDesc*>(lay->experts_w3_va)[eid])))
+                        G_CPTR(Hix2Hi2ExpertDesc) desc_w3 = (has_w3 == 2u)
+                            ? reinterpret_cast<G_CPTR(Hix2Hi2ExpertDesc)>(lds_uniform_u64(
+                                  lay->experts_w3_va + static_cast<uint64_t>(eid) * sizeof(Hix2Hi2ExpertDesc)))
                             : nullptr;
                         bool par_w1_w3 = false;
                         uint32_t eff_cta = local_cta;
@@ -3172,9 +2862,9 @@ void hix2_decode_megakernel(uint64_t state_va) {
             // Stage E5: Weighted MoE sum + (optional TP P2P AR) + post_mlp_sconv + Residual Update
             {
                 MEGA_PHASE_CTA_TID;
-                const Hix2MegaState* __restrict__ st = uniform_st(state_va);
-                const Hix2VisitDesc* vis = &reinterpret_cast<const Hix2VisitDesc*>(st->visits_va)[v];
-                const Hix2LayerDesc* lay = uniform_lay(st, vis);
+                G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
+                G_CPTR(Hix2VisitDesc) vis = &reinterpret_cast<G_CPTR(Hix2VisitDesc)>(st->visits_va)[v];
+                G_CPTR(Hix2LayerDesc) lay = uniform_lay(st, vis);
                 const uint32_t seq_pos = s_loop.seq_pos;
                 const uint32_t H = st->hidden_size;
                 const uint32_t tp_world = uniform_u32(st->tp_world);
@@ -3221,9 +2911,9 @@ void hix2_decode_megakernel(uint64_t state_va) {
                 }
                 if (do_p2p) {
                     mega_p2p_sync_and_wait(state_va, ps_e5, p2p_seq, p2p_aborted, &s_loop.step_gen);
-                    const Hix2MegaState* __restrict__ st_e5 = uniform_st(state_va);
-                    const Hix2VisitDesc* vis_e5 = &reinterpret_cast<const Hix2VisitDesc*>(st_e5->visits_va)[v];
-                    const Hix2LayerDesc* lay_e5 = uniform_lay(st_e5, vis_e5);
+                    G_CPTR(Hix2MegaState) __restrict__ st_e5 = uniform_st(state_va);
+                    G_CPTR(Hix2VisitDesc) vis_e5 = &reinterpret_cast<G_CPTR(Hix2VisitDesc)>(st_e5->visits_va)[v];
+                    G_CPTR(Hix2LayerDesc) lay_e5 = uniform_lay(st_e5, vis_e5);
                     for (uint32_t c = cta * kMegaThreads + tid; c < H; c += e_stride) {
                         const float self_x0 = reinterpret_cast<G_CPTR(float)>(st_e5->moe_acc_va)[c];
                         const float x0 = (!p2p_aborted && (*reinterpret_cast<G_CPTR(uint32_t)>(ps_e5->timeout_va) == 0u))
@@ -3248,16 +2938,16 @@ void hix2_decode_megakernel(uint64_t state_va) {
         // 2. Final AttnRes + RMSNorm -> hq (FP16) and BF16 tap3
         {
             MEGA_PHASE_CTA_TID;
-            const Hix2MegaState* __restrict__ st = uniform_st(state_va);
+            G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
             const uint32_t H = st->hidden_size;
             if (cta == 0u) {
                 compute_attn_res_cta0(
-                    reinterpret_cast<const float*>(st->block_states_va),
+                    reinterpret_cast<G_CPTR(float)>(st->block_states_va),
                     s_loop.n_blocks,
-                    reinterpret_cast<const float*>(st->hidden_va),
-                    reinterpret_cast<const float*>(st->final_ar_q_va),
+                    reinterpret_cast<G_CPTR(float)>(st->hidden_va),
+                    reinterpret_cast<G_CPTR(float)>(st->final_ar_q_va),
                     nullptr,
-                    reinterpret_cast<float*>(st->ar_qkv_va),
+                    reinterpret_cast<G_PTR(float)>(st->ar_qkv_va),
                     nullptr,
                     1u,
                     H,
@@ -3299,17 +2989,17 @@ void hix2_decode_megakernel(uint64_t state_va) {
         // 3. LM Head GEMV (Vocab-Parallel across TP ranks) + Softcap(30) + Deterministic Argmax
         {
             MEGA_PHASE_WAVES;
-            const Hix2MegaState* __restrict__ st = uniform_st(state_va);
+            G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
             const uint32_t H = st->hidden_size;
             const uint32_t vocab_local = (st->vocab_local != 0u) ? st->vocab_local : s_loop.vocab_size;
             const uint32_t vocab_start = st->vocab_start;
             const float softcap = s_loop.softcap;
             const uint32_t u_nv4 = uniform_u32(H >> 3);
             const uint32_t u_row_bytes = uniform_u32(u_nv4 * 16u);
-            stage_x_v4(reinterpret_cast<const uint4*>(st->hq_va), u_nv4, smem.gemv.xs4, tid);
+            stage_x_v4(reinterpret_cast<G_CPTR(uint4)>(st->hq_va), u_nv4, smem.gemv.xs4, tid);
             const uint64_t w_base_va = lds_uniform_u64(st->lm_head_w_va);
             const __amdgpu_buffer_rsrc_t lm_rsrc = make_buf_rsrc(w_base_va, vocab_local * u_row_bytes);
-            float* logits_dst = reinterpret_cast<float*>((s_loop.out_logits_va != 0ull) ? s_loop.out_logits_va : st->logits_va);
+            G_PTR(float) logits_dst = reinterpret_cast<G_PTR(float)>((s_loop.out_logits_va != 0ull) ? s_loop.out_logits_va : st->logits_va);
             const uint32_t n_quads = uniform_u32((vocab_local + 3u) >> 2);
 
             float best_val = -1.0e30f;
@@ -3352,17 +3042,17 @@ void hix2_decode_megakernel(uint64_t state_va) {
                         c_idx = smem.lm.idx[w];
                     }
                 }
-                reinterpret_cast<float*>(st->argmax_val_va)[cta] = c_val;
-                reinterpret_cast<uint32_t*>(st->argmax_idx_va)[cta] = c_idx;
+                reinterpret_cast<G_PTR(float)>(st->argmax_val_va)[cta] = c_val;
+                reinterpret_cast<G_PTR(uint32_t)>(st->argmax_idx_va)[cta] = c_idx;
             }
             mega_grid_sync(state_va, &s_loop.step_gen);
         }
 
         if (uniform_u32(s_loop.cta) == 0u && static_cast<uint32_t>(threadIdx.x) == 0u) {
-            const Hix2MegaState* __restrict__ st = uniform_st(state_va);
-            volatile Hix2StepPacket* pkt = reinterpret_cast<volatile Hix2StepPacket*>(st->step_pkt_va);
-            const float* av = reinterpret_cast<const float*>(st->argmax_val_va);
-            const uint32_t* ai = reinterpret_cast<const uint32_t*>(st->argmax_idx_va);
+            G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
+            G_PTR(volatile Hix2StepPacket) pkt = reinterpret_cast<G_PTR(volatile Hix2StepPacket)>(st->step_pkt_va);
+            G_CPTR(float) av = reinterpret_cast<G_CPTR(float)>(st->argmax_val_va);
+            G_CPTR(uint32_t) ai = reinterpret_cast<G_CPTR(uint32_t)>(st->argmax_idx_va);
             float g_val = av[0];
             uint32_t g_idx = ai[0];
             const uint32_t mc = s_loop.mega_ctas;
@@ -3378,7 +3068,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
             pkt->out_token_id = g_idx;
             pkt->step_cycles = gpu_wall_clock64() - s_loop.t0_clk;
             asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
-            __atomic_store_n(const_cast<uint64_t*>(&pkt->complete_seq), s_loop.seen_seq, __ATOMIC_RELEASE);
+            __atomic_store_n(const_cast<G_PTR(uint64_t)>(&pkt->complete_seq), s_loop.seen_seq, __ATOMIC_RELEASE);
         }
         __syncthreads();
     }

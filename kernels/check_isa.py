@@ -12,6 +12,12 @@ from pathlib import Path
 
 
 _RDNA3_LARGE_VGPR_ARCHES = {"gfx1100", "gfx1101", "gfx1151"}
+DEFAULT_FORBID_INSNS = (
+    r"\bs_atomic_",
+    r"\bbuffer_wbinvl1\b",
+    r"\bv_movrel",
+    r"flat_load_|flat_store_",
+)
 
 
 def vgpr_file_spec(mcpu: str) -> tuple[int, int]:
@@ -74,6 +80,32 @@ def run_tool(cmd: list[str]) -> str:
     return proc.stdout
 
 
+def extract_kernel_disasm(disasm: str, kernel_name: str) -> str:
+    """Slice disassembly for a specific kernel symbol if present."""
+    m_sym = re.search(rf"<{re.escape(kernel_name)}>:", disasm)
+    if not m_sym:
+        return disasm
+    start = m_sym.start()
+    m_next = re.search(r"\n[0-9a-f]+\s+<[^>]+>:", disasm[m_sym.end() :])
+    end = m_sym.end() + m_next.start() if m_next else len(disasm)
+    return disasm[start:end]
+
+
+def check_disasm_insns(
+    kernel_name: str,
+    k_dis: str,
+    require_insns: list[str] | tuple[str, ...] = (),
+    forbid_insns: list[str] | tuple[str, ...] = (),
+) -> None:
+    """Verify required and forbidden ISA instruction regexes against kernel disassembly."""
+    for pat in require_insns:
+        if not re.search(pat, k_dis):
+            raise AssertionError(f"{kernel_name}: required ISA pattern {pat!r} not found in:\n{k_dis}")
+    for pat in (*forbid_insns, *DEFAULT_FORBID_INSNS):
+        if re.search(pat, k_dis):
+            raise AssertionError(f"{kernel_name}: forbidden ISA pattern {pat!r} found in:\n{k_dis}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--llvm-bin", default="/opt/rocm/core-7.14/llvm/bin")
@@ -130,20 +162,8 @@ def main() -> int:
     assert vgprs <= args.max_vgprs, f"{args.kernel}: vgpr_count={vgprs} exceeds max {args.max_vgprs}"
 
     # Slice disassembly for this kernel symbol if multiple exist
-    k_dis = disasm
-    m_sym = re.search(rf"<{re.escape(args.kernel)}>:", disasm)
-    if m_sym:
-        start = m_sym.start()
-        m_next = re.search(r"\n[0-9a-f]+\s+<[^>]+>:", disasm[m_sym.end() :])
-        end = m_sym.end() + m_next.start() if m_next else len(disasm)
-        k_dis = disasm[start:end]
-
-    for pat in args.require_insn:
-        if not re.search(pat, k_dis):
-            raise AssertionError(f"{args.kernel}: required ISA pattern {pat!r} not found in:\n{k_dis}")
-    for pat in (*args.forbid_insn, r"\bs_atomic_", r"\bbuffer_wbinvl1\b"):
-        if re.search(pat, k_dis):
-            raise AssertionError(f"{args.kernel}: forbidden ISA pattern {pat!r} found in:\n{k_dis}")
+    k_dis = extract_kernel_disasm(disasm, args.kernel)
+    check_disasm_insns(args.kernel, k_dis, args.require_insn, args.forbid_insn)
 
     eff_vgprs = max(vgprs, kd_vgprs)
     _, waves_per_simd = calc_wave32_occupancy(args.mcpu, eff_vgprs)

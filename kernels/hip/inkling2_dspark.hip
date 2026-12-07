@@ -13,13 +13,12 @@ static constexpr float kLn2 = 0.6931471805599453f;
 #define pack_h2_sat hix2_pack_h2_sat_bits
 #define block288_sum hix2_block_sum_288_f32
 
-__device__ __forceinline__ uint4 load_u4_slc(const uint4* __restrict__ p) {
-    const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v4u32)>(reinterpret_cast<uint64_t>(p)));
-    return make_uint4(v[0], v[1], v[2], v[3]);
+__device__ __forceinline__ uint4 load_u4_slc(G_CPTR(uint4) __restrict__ p) {
+    return hix2_load_uint4_slc(p, 1u);
 }
 
-__device__ __forceinline__ void load8_f16(const uint16_t* p, float (&f)[8]) {
-    const uint4 v = *reinterpret_cast<const uint4*>(p);
+__device__ __forceinline__ void load8_f16(G_CPTR(uint16_t) p, float (&f)[8]) {
+    const uint4 v = *reinterpret_cast<G_CPTR(uint4)>(p);
     hix2_unpack_h2_word(v.x, f[0], f[1]);
     hix2_unpack_h2_word(v.y, f[2], f[3]);
     hix2_unpack_h2_word(v.z, f[4], f[5]);
@@ -56,15 +55,15 @@ void hix2_dspark_mix_rms(Hix2DsparkMixRmsArgs args) {
 
     const uint32_t H = args.hidden_size;
     const uint32_t nl = (args.num_layers < 3u) ? args.num_layers : 3u;
-    const float* fw = reinterpret_cast<const float*>(args.fuse_weight_va);
-    const uint16_t* taps = reinterpret_cast<const uint16_t*>(args.taps_bf16_va);
-    const uint16_t* nw = reinterpret_cast<const uint16_t*>(args.norm_w_va);
-    uint16_t* out = reinterpret_cast<uint16_t*>(args.out_va);
+    G_CPTR(float) fw = reinterpret_cast<G_CPTR(float)>(args.fuse_weight_va);
+    G_CPTR(uint16_t) taps = reinterpret_cast<G_CPTR(uint16_t)>(args.taps_bf16_va);
+    G_CPTR(uint16_t) nw = reinterpret_cast<G_CPTR(uint16_t)>(args.norm_w_va);
+    G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
 
     float x[4][8];
     #pragma unroll
     for (int t = 0; t < 4; ++t) {
-        const uint4 v = *reinterpret_cast<const uint4*>(
+        const uint4 v = *reinterpret_cast<G_CPTR(uint4)>(
             taps + (static_cast<uint64_t>(row) * 4u + static_cast<uint64_t>(t)) * H + tid * 8u);
         x[t][0] = bf16_to_f32(static_cast<uint16_t>(v.x & 0xFFFFu));
         x[t][1] = bf16_to_f32(static_cast<uint16_t>(v.x >> 16));
@@ -129,7 +128,7 @@ void hix2_dspark_mix_rms(Hix2DsparkMixRmsArgs args) {
             load8_f16(nw + static_cast<uint64_t>(l) * H + tid * 8u, w8);
             #pragma unroll
             for (int j = 0; j < 8; ++j) o8[j] = mixed[l][j] * inv * w8[j];
-            *reinterpret_cast<uint4*>(
+            *reinterpret_cast<G_PTR(uint4)>(
                 out + (static_cast<uint64_t>(l) * args.num_rows + row) * H + tid * 8u) = pack8_f16_sat(o8);
         }
     }
@@ -150,10 +149,10 @@ void hix2_dspark_embed_block(Hix2DsparkEmbedBlockArgs args) {
 
     float x[8];
     if ((row % args.block_size) == 0u) {
-        const uint32_t raw_id = reinterpret_cast<const uint32_t*>(args.ids_va)[row];
+        const uint32_t raw_id = reinterpret_cast<G_CPTR(uint32_t)>(args.ids_va)[row];
         const uint64_t id = (raw_id < args.vocab_rows) ? static_cast<uint64_t>(raw_id) : 0ull;
-        const uint16_t* emb = reinterpret_cast<const uint16_t*>(args.embed_va);
-        const float* enw = reinterpret_cast<const float*>(args.embed_norm_w_va);
+        G_CPTR(uint16_t) emb = reinterpret_cast<G_CPTR(uint16_t)>(args.embed_va);
+        G_CPTR(float) enw = reinterpret_cast<G_CPTR(float)>(args.embed_norm_w_va);
         float e[8];
         load8_f16(emb + id * H + tid * 8u, e);
         float ls = 0.0f;
@@ -161,17 +160,17 @@ void hix2_dspark_embed_block(Hix2DsparkEmbedBlockArgs args) {
         for (int j = 0; j < 8; ++j) ls += e[j] * e[j];
         const float tot = block288_sum(ls, red);
         const float inv = rsqrtf(tot / static_cast<float>(H) + args.eps);
-        const float4 ew0 = *reinterpret_cast<const float4*>(enw + tid * 8u);
-        const float4 ew1 = *reinterpret_cast<const float4*>(enw + tid * 8u + 4u);
+        const float4 ew0 = *reinterpret_cast<G_CPTR(float4)>(enw + tid * 8u);
+        const float4 ew1 = *reinterpret_cast<G_CPTR(float4)>(enw + tid * 8u + 4u);
         x[0] = e[0] * inv * ew0.x; x[1] = e[1] * inv * ew0.y;
         x[2] = e[2] * inv * ew0.z; x[3] = e[3] * inv * ew0.w;
         x[4] = e[4] * inv * ew1.x; x[5] = e[5] * inv * ew1.y;
         x[6] = e[6] * inv * ew1.z; x[7] = e[7] * inv * ew1.w;
     } else {
-        load8_f16(reinterpret_cast<const uint16_t*>(args.mask_embed_va) + tid * 8u, x);
+        load8_f16(reinterpret_cast<G_CPTR(uint16_t)>(args.mask_embed_va) + tid * 8u, x);
     }
 
-    float4* r4 = reinterpret_cast<float4*>(reinterpret_cast<float*>(args.resid_va) + static_cast<uint64_t>(row) * H + tid * 8u);
+    G_PTR(float4) r4 = reinterpret_cast<G_PTR(float4)>(reinterpret_cast<G_PTR(float)>(args.resid_va) + static_cast<uint64_t>(row) * H + tid * 8u);
     r4[0] = make_float4(x[0], x[1], x[2], x[3]);
     r4[1] = make_float4(x[4], x[5], x[6], x[7]);
 
@@ -182,10 +181,10 @@ void hix2_dspark_embed_block(Hix2DsparkEmbedBlockArgs args) {
     const float inv = rsqrtf(tot / static_cast<float>(H) + args.eps);
 
     float w[8], o[8];
-    load8_f16(reinterpret_cast<const uint16_t*>(args.in_norm_w_va) + tid * 8u, w);
+    load8_f16(reinterpret_cast<G_CPTR(uint16_t)>(args.in_norm_w_va) + tid * 8u, w);
     #pragma unroll
     for (int j = 0; j < 8; ++j) o[j] = x[j] * inv * w[j];
-    *reinterpret_cast<uint4*>(reinterpret_cast<uint16_t*>(args.xn_va) + static_cast<uint64_t>(row) * H + tid * 8u) = pack8_f16_sat(o);
+    *reinterpret_cast<G_PTR(uint4)>(reinterpret_cast<G_PTR(uint16_t)>(args.xn_va) + static_cast<uint64_t>(row) * H + tid * 8u) = pack8_f16_sat(o);
 }
 
 // ---------------------------------------------------------------------------
@@ -199,11 +198,11 @@ void hix2_dspark_add_rmsnorm(Hix2DsparkAddRmsNormArgs args) {
     const uint32_t H = args.hidden_size;
     if (row >= args.rows || tid * 8u >= H) return;
 
-    float4* r4 = reinterpret_cast<float4*>(reinterpret_cast<float*>(args.resid_va) + static_cast<uint64_t>(row) * H + tid * 8u);
+    G_PTR(float4) r4 = reinterpret_cast<G_PTR(float4)>(reinterpret_cast<G_PTR(float)>(args.resid_va) + static_cast<uint64_t>(row) * H + tid * 8u);
     const float4 rlo = r4[0];
     const float4 rhi = r4[1];
     float d[8];
-    load8_f16(reinterpret_cast<const uint16_t*>(args.delta_va) + static_cast<uint64_t>(row) * H + tid * 8u, d);
+    load8_f16(reinterpret_cast<G_CPTR(uint16_t)>(args.delta_va) + static_cast<uint64_t>(row) * H + tid * 8u, d);
     float r[8] = {
         rlo.x + d[0], rlo.y + d[1], rlo.z + d[2], rlo.w + d[3],
         rhi.x + d[4], rhi.y + d[5], rhi.z + d[6], rhi.w + d[7],
@@ -218,10 +217,10 @@ void hix2_dspark_add_rmsnorm(Hix2DsparkAddRmsNormArgs args) {
     const float inv = rsqrtf(tot / static_cast<float>(H) + args.eps);
 
     float w[8], o[8];
-    load8_f16(reinterpret_cast<const uint16_t*>(args.norm_w_va) + tid * 8u, w);
+    load8_f16(reinterpret_cast<G_CPTR(uint16_t)>(args.norm_w_va) + tid * 8u, w);
     #pragma unroll
     for (int j = 0; j < 8; ++j) o[j] = r[j] * inv * w[j];
-    *reinterpret_cast<uint4*>(reinterpret_cast<uint16_t*>(args.out_va) + static_cast<uint64_t>(row) * H + tid * 8u) = pack8_f16_sat(o);
+    *reinterpret_cast<G_PTR(uint4)>(reinterpret_cast<G_PTR(uint16_t)>(args.out_va) + static_cast<uint64_t>(row) * H + tid * 8u) = pack8_f16_sat(o);
 }
 
 // ---------------------------------------------------------------------------
@@ -233,7 +232,7 @@ void hix2_dspark_silu_mul(Hix2DsparkSiluMulArgs args) {
     if (i >= args.total_quads) return;
 
     float f[8];
-    load8_f16(reinterpret_cast<const uint16_t*>(args.gu_va) + static_cast<uint64_t>(i) * 8u, f);
+    load8_f16(reinterpret_cast<G_CPTR(uint16_t)>(args.gu_va) + static_cast<uint64_t>(i) * 8u, f);
     float o0 = (f[0] / (1.0f + expf(-f[0]))) * f[1];
     float o1 = (f[2] / (1.0f + expf(-f[2]))) * f[3];
     float o2 = (f[4] / (1.0f + expf(-f[4]))) * f[5];
@@ -241,7 +240,7 @@ void hix2_dspark_silu_mul(Hix2DsparkSiluMulArgs args) {
     uint2 v;
     v.x = pack_h2_sat(o0, o1);
     v.y = pack_h2_sat(o2, o3);
-    *reinterpret_cast<uint2*>(reinterpret_cast<uint16_t*>(args.out_va) + static_cast<uint64_t>(i) * 4u) = v;
+    *reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(args.out_va) + static_cast<uint64_t>(i) * 4u) = v;
 }
 
 // ---------------------------------------------------------------------------
@@ -260,11 +259,11 @@ void hix2_dspark_linear(Hix2DsparkLinearArgs args) {
     const uint32_t rem_m = args.rows_m - m_base;
     const uint32_t m_cnt = (rem_m < 8u) ? rem_m : 8u;
     const uint32_t src_row = (args.w_row_ids_va != 0ull)
-        ? reinterpret_cast<const uint32_t*>(args.w_row_ids_va)[r]
+        ? reinterpret_cast<G_CPTR(uint32_t)>(args.w_row_ids_va)[r]
         : r;
 
-    const uint16_t* x_ptr = reinterpret_cast<const uint16_t*>(args.x_va) + static_cast<uint64_t>(m_base) * args.ldx;
-    const uint16_t* w_row = reinterpret_cast<const uint16_t*>(args.w_va) + static_cast<uint64_t>(src_row) * args.k_cols;
+    G_CPTR(uint16_t) x_ptr = reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) + static_cast<uint64_t>(m_base) * args.ldx;
+    G_CPTR(uint16_t) w_row = reinterpret_cast<G_CPTR(uint16_t)>(args.w_va) + static_cast<uint64_t>(src_row) * args.k_cols;
 
     float acc[8];
     #pragma unroll
@@ -273,11 +272,11 @@ void hix2_dspark_linear(Hix2DsparkLinearArgs args) {
     for (uint32_t c = 0u; c < args.k_cols; c += 256u) {
         const uint32_t col = c + lane * 8u;
         if (col + 8u <= args.k_cols) {
-            const uint4 wv = load_u4_slc(reinterpret_cast<const uint4*>(w_row + col));
+            const uint4 wv = load_u4_slc(reinterpret_cast<G_CPTR(uint4)>(w_row + col));
             #pragma unroll
             for (uint32_t m = 0u; m < 8u; ++m) {
                 if (m < m_cnt) {
-                    const uint4 xv = *reinterpret_cast<const uint4*>(x_ptr + static_cast<uint64_t>(m) * args.ldx + col);
+                    const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_ptr + static_cast<uint64_t>(m) * args.ldx + col);
                     acc[m] = dot8_u4(wv, xv, acc[m]);
                 }
             }
@@ -301,9 +300,9 @@ void hix2_dspark_linear(Hix2DsparkLinearArgs args) {
             if (lane == 0u) {
                 const uint64_t out_idx = static_cast<uint64_t>(m_base + m) * args.ldo + r;
                 if (args.out_f32 != 0u) {
-                    reinterpret_cast<float*>(args.out_va)[out_idx] = sum;
+                    reinterpret_cast<G_PTR(float)>(args.out_va)[out_idx] = sum;
                 } else {
-                    reinterpret_cast<uint16_t*>(args.out_va)[out_idx] = f2h_sat_bits(sum);
+                    reinterpret_cast<G_PTR(uint16_t)>(args.out_va)[out_idx] = f2h_sat_bits(sum);
                 }
             }
         }
@@ -324,9 +323,9 @@ void hix2_dspark_qkv_prep(Hix2DsparkQkvPrepArgs args) {
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5;
 
-    const uint32_t pos = reinterpret_cast<const uint32_t*>(args.positions_va)[t];
-    const int32_t slot = reinterpret_cast<const int32_t*>(args.slots_va)[t];
-    const double* inv_freq = reinterpret_cast<const double*>(args.inv_freq_va);
+    const uint32_t pos = reinterpret_cast<G_CPTR(uint32_t)>(args.positions_va)[t];
+    const int32_t slot = reinterpret_cast<G_CPTR(int32_t)>(args.slots_va)[t];
+    G_CPTR(double) inv_freq = reinterpret_cast<G_CPTR(double)>(args.inv_freq_va);
 
     float cs[2], sn[2];
     constexpr double two_pi = 6.283185307179586476925286766559;
@@ -349,26 +348,26 @@ void hix2_dspark_qkv_prep(Hix2DsparkQkvPrepArgs args) {
     const uint32_t kvh = args.kv_heads;
     const uint32_t items = qh + 2u * kvh;
     const uint32_t ld_qkv = items * kHeadDim;
-    const uint16_t* row = reinterpret_cast<const uint16_t*>(args.qkv_va) + static_cast<uint64_t>(t) * ld_qkv;
-    const uint16_t* q_nw = reinterpret_cast<const uint16_t*>(args.q_norm_w_va);
-    const uint16_t* k_nw = reinterpret_cast<const uint16_t*>(args.k_norm_w_va);
-    uint16_t* q_out = reinterpret_cast<uint16_t*>(args.q_out_va);
-    uint16_t* kv_cache = reinterpret_cast<uint16_t*>(args.kv_cache_va);
+    G_CPTR(uint16_t) row = reinterpret_cast<G_CPTR(uint16_t)>(args.qkv_va) + static_cast<uint64_t>(t) * ld_qkv;
+    G_CPTR(uint16_t) q_nw = reinterpret_cast<G_CPTR(uint16_t)>(args.q_norm_w_va);
+    G_CPTR(uint16_t) k_nw = reinterpret_cast<G_CPTR(uint16_t)>(args.k_norm_w_va);
+    G_PTR(uint16_t) q_out = reinterpret_cast<G_PTR(uint16_t)>(args.q_out_va);
+    G_PTR(uint16_t) kv_cache = reinterpret_cast<G_PTR(uint16_t)>(args.kv_cache_va);
 
     for (uint32_t item = wave; item < items; item += 8u) {
-        const uint16_t* src = row + static_cast<uint64_t>(item) * kHeadDim;
+        G_CPTR(uint16_t) src = row + static_cast<uint64_t>(item) * kHeadDim;
         if (item >= qh + kvh) {
             if (slot >= 0) {
                 const uint32_t h = item - qh - kvh;
                 const uint64_t kv_off = (((static_cast<uint64_t>(blk) * kvh + h) * 2u + 1u) * blk_sz + off) * kHeadDim;
-                uint16_t* dst = kv_cache + kv_off;
+                G_PTR(uint16_t) dst = kv_cache + kv_off;
                 #pragma unroll
                 for (uint32_t u = 0u; u < 4u; ++u) dst[lane + 32u * u] = src[lane + 32u * u];
             }
             continue;
         }
         const bool is_q = (item < qh);
-        const uint16_t* wt = is_q ? q_nw : k_nw;
+        G_CPTR(uint16_t) wt = is_q ? q_nw : k_nw;
         float xv[4], y[4];
         float ss = 0.0f;
         #pragma unroll
@@ -385,7 +384,7 @@ void hix2_dspark_qkv_prep(Hix2DsparkQkvPrepArgs args) {
         const float o1 = y[1] * cs[1] - y[3] * sn[1];
         const float o3 = y[3] * cs[1] + y[1] * sn[1];
 
-        uint16_t* dst;
+        G_PTR(uint16_t) dst;
         if (is_q) {
             dst = q_out + (static_cast<uint64_t>(t) * qh + item) * kHeadDim;
         } else {
@@ -518,9 +517,9 @@ void hix2_dspark_attn_split(Hix2DsparkAttnSplitArgs args) {
     }
 
     if (q_h < args.num_heads) {
-        float* part_m = reinterpret_cast<float*>(args.part_m_va);
-        float* part_l = reinterpret_cast<float*>(args.part_l_va);
-        float* part_o = reinterpret_cast<float*>(args.part_o_va);
+        G_PTR(float) part_m = reinterpret_cast<G_PTR(float)>(args.part_m_va);
+        G_PTR(float) part_l = reinterpret_cast<G_PTR(float)>(args.part_l_va);
+        G_PTR(float) part_o = reinterpret_cast<G_PTR(float)>(args.part_o_va);
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
             const uint64_t row_id = static_cast<uint64_t>(req * 8u + static_cast<uint32_t>(r));
@@ -544,10 +543,10 @@ void hix2_dspark_attn_combine(Hix2DsparkAttnCombineArgs args) {
     const uint32_t d = static_cast<uint32_t>(threadIdx.x);
     if (q_h >= args.num_heads || row >= args.num_reqs * 8u || d >= args.head_dim) return;
 
-    const float* part_m = reinterpret_cast<const float*>(args.part_m_va);
-    const float* part_l = reinterpret_cast<const float*>(args.part_l_va);
-    const float* part_o = reinterpret_cast<const float*>(args.part_o_va);
-    uint16_t* out = reinterpret_cast<uint16_t*>(args.out_va);
+    G_CPTR(float) part_m = reinterpret_cast<G_CPTR(float)>(args.part_m_va);
+    G_CPTR(float) part_l = reinterpret_cast<G_CPTR(float)>(args.part_l_va);
+    G_CPTR(float) part_o = reinterpret_cast<G_CPTR(float)>(args.part_o_va);
+    G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
 
     const uint64_t head_slot = static_cast<uint64_t>(row) * args.num_heads + q_h;
     float m_tot = -1.0e30f;
@@ -579,15 +578,15 @@ void hix2_dspark_markov_step(Hix2DsparkMarkovStepArgs args) {
     const uint32_t k = static_cast<uint32_t>(threadIdx.x);
     if (k >= kRank) return;
 
-    const uint32_t raw_tok = reinterpret_cast<const uint32_t*>(args.prev_tok_va)[static_cast<uint64_t>(r) * args.prev_stride];
+    const uint32_t raw_tok = reinterpret_cast<G_CPTR(uint32_t)>(args.prev_tok_va)[static_cast<uint64_t>(r) * args.prev_stride];
     const uint64_t tok = (raw_tok < args.w1_rows) ? static_cast<uint64_t>(raw_tok) : 0ull;
-    float* state = reinterpret_cast<float*>(args.state_va);
-    const uint16_t* w1 = reinterpret_cast<const uint16_t*>(args.w1_va);
-    const uint16_t* wt = reinterpret_cast<const uint16_t*>(args.rnn_wt_va);
-    const float* bias = reinterpret_cast<const float*>(args.rnn_bias_va);
-    const float* ctx_h = reinterpret_cast<const float*>(args.ctx_h_va);
-    const float* ctx_f = reinterpret_cast<const float*>(args.ctx_f_va);
-    uint16_t* latent = reinterpret_cast<uint16_t*>(args.latent_va);
+    G_PTR(float) state = reinterpret_cast<G_PTR(float)>(args.state_va);
+    G_CPTR(uint16_t) w1 = reinterpret_cast<G_CPTR(uint16_t)>(args.w1_va);
+    G_CPTR(uint16_t) wt = reinterpret_cast<G_CPTR(uint16_t)>(args.rnn_wt_va);
+    G_CPTR(float) bias = reinterpret_cast<G_CPTR(float)>(args.rnn_bias_va);
+    G_CPTR(float) ctx_h = reinterpret_cast<G_CPTR(float)>(args.ctx_h_va);
+    G_CPTR(float) ctx_f = reinterpret_cast<G_CPTR(float)>(args.ctx_f_va);
+    G_PTR(uint16_t) latent = reinterpret_cast<G_PTR(uint16_t)>(args.latent_va);
 
     const float st_old = (args.first != 0u) ? 0.0f : state[static_cast<uint64_t>(r) * kRank + k];
     xs[k] = st_old;
@@ -599,14 +598,14 @@ void hix2_dspark_markov_step(Hix2DsparkMarkovStepArgs args) {
     #pragma unroll 8
     for (uint32_t c = 0u; c < 2u * kRank; ++c) {
         const float xv = xs[c];
-        const uint16_t* wr = wt + static_cast<uint64_t>(c) * kGateW;
+        G_CPTR(uint16_t) wr = wt + static_cast<uint64_t>(c) * kGateW;
         ag += hix2_h_bits2f(wr[k]) * xv;
         ac += hix2_h_bits2f(wr[kRank + k]) * xv;
         ao += hix2_h_bits2f(wr[2u * kRank + k]) * xv;
     }
 
-    const float* ch = ctx_h + (static_cast<uint64_t>(r) * args.nsteps + args.step) * kGateW;
-    const float* cf = ctx_f + static_cast<uint64_t>(r) * kGateW;
+    G_CPTR(float) ch = ctx_h + (static_cast<uint64_t>(r) * args.nsteps + args.step) * kGateW;
+    G_CPTR(float) cf = ctx_f + static_cast<uint64_t>(r) * kGateW;
     ag += bias[k] + ch[k] + cf[k];
     ac += bias[kRank + k] + ch[kRank + k] + cf[kRank + k];
     ao += bias[2u * kRank + k] + ch[2u * kRank + k] + cf[2u * kRank + k];
@@ -632,26 +631,26 @@ void hix2_dspark_head_logits(Hix2DsparkHeadLogitsArgs args) {
     if (r >= args.num_reqs) return;
 
     if (tid < 128u) {
-        s_lat[tid] = reinterpret_cast<const uint32_t*>(args.latent_va)[static_cast<uint64_t>(r) * (kRank / 2u) + tid];
+        s_lat[tid] = reinterpret_cast<G_CPTR(uint32_t)>(args.latent_va)[static_cast<uint64_t>(r) * (kRank / 2u) + tid];
     }
     __syncthreads();
     if (v >= args.vocab_size) return;
 
-    const uint16_t* fold_w = reinterpret_cast<const uint16_t*>(args.fold_w_va) + static_cast<uint64_t>(v) * kRank;
-    const uint4 fw = load_u4_slc(reinterpret_cast<const uint4*>(fold_w + lane * 8u));
+    G_CPTR(uint16_t) fold_w = reinterpret_cast<G_CPTR(uint16_t)>(args.fold_w_va) + static_cast<uint64_t>(v) * kRank;
+    const uint4 fw = load_u4_slc(reinterpret_cast<G_CPTR(uint4)>(fold_w + lane * 8u));
     const uint4 lv = reinterpret_cast<const uint4*>(s_lat)[lane];
     const float dot_val = hix2_wave_sum_f32(dot8_u4(fw, lv, 0.0f));
 
     if (lane == 0u) {
         const float b = hix2_h_bits2f(
-            reinterpret_cast<const uint16_t*>(args.base_va)[
+            reinterpret_cast<G_CPTR(uint16_t)>(args.base_va)[
                 (static_cast<uint64_t>(r) * args.nsteps + args.step) * args.ld_base + v]);
-        const float fb = reinterpret_cast<const float*>(args.fold_b_va)[v];
+        const float fb = reinterpret_cast<G_CPTR(float)>(args.fold_b_va)[v];
         float x = b + fb + dot_val;
         if (args.softcap > 0.0f) {
             x = tanhf(x / args.softcap) * args.softcap;
         }
-        reinterpret_cast<uint16_t*>(args.logits_va)[static_cast<uint64_t>(r) * args.ld_logits + v] = f2h_sat_bits(x);
+        reinterpret_cast<G_PTR(uint16_t)>(args.logits_va)[static_cast<uint64_t>(r) * args.ld_logits + v] = f2h_sat_bits(x);
     }
 }
 
@@ -661,13 +660,13 @@ void hix2_dspark_head_logits(Hix2DsparkHeadLogitsArgs args) {
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256)
 void hix2_dspark_argmax(Hix2DsparkArgmaxArgs args) {
-    __shared__ float s_val[256];
-    __shared__ uint32_t s_idx[256];
+    __shared__ float s_val[8];
+    __shared__ uint32_t s_idx[8];
     const uint32_t r = static_cast<uint32_t>(blockIdx.x);
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     if (r >= args.num_reqs) return;
 
-    const uint16_t* row = reinterpret_cast<const uint16_t*>(args.logits_va) + static_cast<uint64_t>(r) * args.ld_logits;
+    G_CPTR(uint16_t) row = reinterpret_cast<G_CPTR(uint16_t)>(args.logits_va) + static_cast<uint64_t>(r) * args.ld_logits;
     float bv = -1.0e30f;
     uint32_t bi = 0xFFFFFFFFu;
     for (uint32_t i = tid; i < args.vocab_size; i += 256u) {
@@ -682,8 +681,8 @@ void hix2_dspark_argmax(Hix2DsparkArgmaxArgs args) {
     if (tid == 0u) {
         const uint32_t local_id = (s_idx[0] == 0xFFFFFFFFu) ? 0u : s_idx[0];
         const uint32_t global_id = (args.vocab_ids_va != 0ull)
-            ? reinterpret_cast<const uint32_t*>(args.vocab_ids_va)[local_id]
+            ? reinterpret_cast<G_CPTR(uint32_t)>(args.vocab_ids_va)[local_id]
             : local_id;
-        reinterpret_cast<uint32_t*>(args.out_tok_va)[r] = global_id;
+        reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va)[r] = global_id;
     }
 }

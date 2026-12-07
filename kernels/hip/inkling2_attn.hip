@@ -44,10 +44,11 @@ void hix2_kv_prep_f16(
     const uint32_t ch = kv_h * head_dim + d;
 
     for (uint32_t side = 0u; side < 2u; ++side) {
-        const uint16_t* __restrict__ raw_ptr = (side == 0u) ? k_raw : v_raw;
-        float* __restrict__ st_ptr = (side == 0u) ? k_state : v_state;
-        const float* __restrict__ w_ptr = (side == 0u) ? k_w : v_w;
-        const float* __restrict__ dyn_ptr = (side == 0u) ? dyn_k : dyn_v;
+        G_CPTR(uint16_t) __restrict__ raw_ptr = reinterpret_cast<G_CPTR(uint16_t)>(reinterpret_cast<uint64_t>((side == 0u) ? k_raw : v_raw));
+        G_PTR(float) __restrict__ st_ptr = reinterpret_cast<G_PTR(float)>(reinterpret_cast<uint64_t>((side == 0u) ? k_state : v_state));
+        G_CPTR(float) __restrict__ w_ptr = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>((side == 0u) ? k_w : v_w));
+        G_CPTR(float) __restrict__ dyn_ptr = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>((side == 0u) ? dyn_k : dyn_v));
+        G_PTR(uint16_t) __restrict__ kv_out = reinterpret_cast<G_PTR(uint16_t)>(reinterpret_cast<uint64_t>(kv_cache));
 
         float h1 = (seq_pos >= 1u) ? st_ptr[0u * channels + ch] : 0.0f;
         float h2 = (seq_pos >= 2u) ? st_ptr[1u * channels + ch] : 0.0f;
@@ -84,7 +85,7 @@ void hix2_kv_prep_f16(
                 ? fminf(1.0f, qk_clip / (sqrtf(tot_sq) + 1.0e-6f))
                 : rsqrtf(tot_sq / static_cast<float>(head_dim) + rms_eps);
             const uint64_t cache_base = (static_cast<uint64_t>(pos) * num_kv_heads + kv_h) * (2u * head_dim);
-            kv_cache[cache_base + side * head_dim + d] = f2h_bits(val * mul);
+            kv_out[cache_base + side * head_dim + d] = f2h_bits(val * mul);
         }
 
         st_ptr[0u * channels + ch] = h1;
@@ -132,13 +133,22 @@ void hix2_rel_attn_decode_f16(
         : 1.0f;
 
     // 1. Q ScaledL2Clip (+ LogScale if full)
+    G_CPTR(uint16_t) q_raw_g = reinterpret_cast<G_CPTR(uint16_t)>(reinterpret_cast<uint64_t>(q_raw));
+    G_CPTR(float) q_scale_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(q_scale));
+    G_CPTR(uint16_t) rel_raw_g = reinterpret_cast<G_CPTR(uint16_t)>(reinterpret_cast<uint64_t>(rel_raw));
+    G_CPTR(float) rel_scale_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(rel_scale));
+    G_CPTR(float) sinks_g = reinterpret_cast<G_CPTR(float)>(reinterpret_cast<uint64_t>(sinks));
+    G_CPTR(uint16_t) gate_raw_g = reinterpret_cast<G_CPTR(uint16_t)>(reinterpret_cast<uint64_t>(gate_raw));
+    G_CPTR(uint16_t) kv_cache_g = reinterpret_cast<G_CPTR(uint16_t)>(reinterpret_cast<uint64_t>(kv_cache));
+    G_PTR(uint16_t) out_g = reinterpret_cast<G_PTR(uint16_t)>(reinterpret_cast<uint64_t>(out));
+
     const uint64_t q_off = (static_cast<uint64_t>(t) * num_heads + q_h) * head_dim + lane * 4u;
     const uint64_t qs_off = static_cast<uint64_t>(q_h) * head_dim + lane * 4u;
     float qf[4];
     float q_sq = 0.0f;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        qf[i] = h_bits2f(q_raw[q_off + i]) * q_scale[qs_off + i];
+        qf[i] = h_bits2f(q_raw_g[q_off + i]) * q_scale_g[qs_off + i];
         q_sq += qf[i] * qf[i];
     }
     const float q_clip_mul = fminf(1.0f, qk_clip / (sqrtf(wave_sum(q_sq)) + 1.0e-6f));
@@ -156,7 +166,7 @@ void hix2_rel_attn_decode_f16(
     // 2. Rel features ScaledL2Clip (+ LogScale if full) -> rel_lds[0..7]
     const uint64_t r_off = (static_cast<uint64_t>(t) * num_heads + q_h) * d_rel;
     const uint64_t rs_off = static_cast<uint64_t>(q_h) * d_rel;
-    const float rv = (lane < d_rel) ? (h_bits2f(rel_raw[r_off + lane]) * rel_scale[rs_off + lane]) : 0.0f;
+    const float rv = (lane < d_rel) ? (h_bits2f(rel_raw_g[r_off + lane]) * rel_scale_g[rs_off + lane]) : 0.0f;
     const float r_clip_mul = fminf(1.0f, rel_clip / (sqrtf(wave_sum(rv * rv)) + 1.0e-6f));
     float rv_norm = (lane < d_rel) ? round_f16_f(rv * r_clip_mul) : 0.0f;
     if (window == 0u && lane < d_rel) {
@@ -172,16 +182,16 @@ void hix2_rel_attn_decode_f16(
     const uint32_t lo = (window > 0u && pos >= window) ? (pos - window + 1u) : 0u;
     const uint32_t kv_row_stride = num_kv_heads * 2u * head_dim;
     const float attn_scale = rsqrtf(static_cast<float>(head_dim));
-    const uint32_t* rel_proj_u32 = reinterpret_cast<const uint32_t*>(rel_proj_t);
+    G_CPTR(uint32_t) rel_proj_u32 = reinterpret_cast<G_CPTR(uint32_t)>(reinterpret_cast<uint64_t>(rel_proj_t));
 
-    float m_max = sinks[static_cast<uint64_t>(t) * num_heads + q_h];
+    float m_max = sinks_g[static_cast<uint64_t>(t) * num_heads + q_h];
     float l_sum = 1.0f;
     float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 
     for (uint32_t p = lo; p <= pos; ++p) {
         const uint64_t kv_base = static_cast<uint64_t>(p) * kv_row_stride + static_cast<uint64_t>(kv_h) * 2u * head_dim;
-        const uint32_t* k_u32 = reinterpret_cast<const uint32_t*>(kv_cache + kv_base);
-        const uint32_t* v_u32 = reinterpret_cast<const uint32_t*>(kv_cache + kv_base + head_dim);
+        G_CPTR(uint32_t) k_u32 = reinterpret_cast<G_CPTR(uint32_t)>(kv_cache_g + kv_base);
+        G_CPTR(uint32_t) v_u32 = reinterpret_cast<G_CPTR(uint32_t)>(kv_cache_g + kv_base + head_dim);
 
         const uint32_t kp0 = k_u32[lane * 2u + 0u];
         const uint32_t kp1 = k_u32[lane * 2u + 1u];
@@ -219,13 +229,13 @@ void hix2_rel_attn_decode_f16(
     }
 
     const float inv_l = 1.0f / l_sum;
-    const float g0 = 1.0f / (1.0f + expf(-h_bits2f(gate_raw[q_off + 0u])));
-    const float g1 = 1.0f / (1.0f + expf(-h_bits2f(gate_raw[q_off + 1u])));
-    const float g2 = 1.0f / (1.0f + expf(-h_bits2f(gate_raw[q_off + 2u])));
-    const float g3 = 1.0f / (1.0f + expf(-h_bits2f(gate_raw[q_off + 3u])));
+    const float g0 = 1.0f / (1.0f + expf(-h_bits2f(gate_raw_g[q_off + 0u])));
+    const float g1 = 1.0f / (1.0f + expf(-h_bits2f(gate_raw_g[q_off + 1u])));
+    const float g2 = 1.0f / (1.0f + expf(-h_bits2f(gate_raw_g[q_off + 2u])));
+    const float g3 = 1.0f / (1.0f + expf(-h_bits2f(gate_raw_g[q_off + 3u])));
 
-    out[q_off + 0u] = f2h_bits(o0 * inv_l * g0);
-    out[q_off + 1u] = f2h_bits(o1 * inv_l * g1);
-    out[q_off + 2u] = f2h_bits(o2 * inv_l * g2);
-    out[q_off + 3u] = f2h_bits(o3 * inv_l * g3);
+    out_g[q_off + 0u] = f2h_bits(o0 * inv_l * g0);
+    out_g[q_off + 1u] = f2h_bits(o1 * inv_l * g1);
+    out_g[q_off + 2u] = f2h_bits(o2 * inv_l * g2);
+    out_g[q_off + 3u] = f2h_bits(o3 * inv_l * g3);
 }
