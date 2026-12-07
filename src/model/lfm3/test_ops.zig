@@ -345,113 +345,150 @@ fn lfm3vToken(y: u32, x: u32, grid_w: u32) u32 {
     return ((((y >> 1) * (grid_w >> 1)) + (x >> 1)) << 2) + ((y & 1) << 1) + (x & 1);
 }
 
+fn runNv12ResizeAndPatchifyCheck(
+    c: Ctx,
+    vk: vision_mod.Kernels,
+    y_va: u64,
+    uv_va: u64,
+    width: u32,
+    height: u32,
+    y_pitch: u32,
+    uv_pitch: u32,
+    is_gray: bool,
+    out: anytype,
+) !void {
+    const sz = try image_prep.smartResize(height, width);
+    const grid_h = sz.h / image_prep.patch;
+    const grid_w = sz.w / image_prep.patch;
+    const n_patches = grid_h * grid_w;
+
+    const rgb_d = try c.arena.alloc(@as(usize, width) * height * 3, 256);
+    const mid_d = try c.arena.alloc(@as(usize, sz.w) * height * 3, 256);
+    const px_d = try c.arena.alloc(@as(usize, n_patches) * image_prep.patch_dim * 2, 256);
+
+    try launch(c, vk.nv12, .{ (width * height + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Lfm3Nv12ToRgbArgs{
+        .y_va = y_va,
+        .uv_va = uv_va,
+        .rgb_va = rgb_d.va,
+        .width = width,
+        .height = height,
+        .y_pitch = y_pitch,
+        .uv_pitch = uv_pitch,
+        .is_gray = @intFromBool(is_gray),
+        .pad = 0,
+    });
+    const rgb_gpu = try c.allocator.alloc(u8, @as(usize, width) * height * 3);
+    defer c.allocator.free(rgb_gpu);
+    try c.device.copyD2H(rgb_gpu, c.arena.buf, @intCast(rgb_d.va - c.arena.buf.va));
+
+    try launch(c, vk.resize_h, .{ (sz.w * height + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Lfm3ResizeArgs{
+        .src_va = rgb_d.va,
+        .dst_va = mid_d.va,
+        .in_w = width,
+        .in_h = height,
+        .out_w = sz.w,
+        .out_h = sz.h,
+        .t_mode = 0,
+        .pad = 0,
+    });
+    try launch(c, vk.resize_v, .{ (sz.w * sz.h + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Lfm3ResizeArgs{
+        .src_va = mid_d.va,
+        .dst_va = px_d.va,
+        .in_w = sz.w,
+        .in_h = height,
+        .out_w = sz.w,
+        .out_h = sz.h,
+        .t_mode = 0,
+        .pad = 0,
+    });
+    const got_px = try c.allocator.alloc(u16, @as(usize, n_patches) * image_prep.patch_dim);
+    defer c.allocator.free(got_px);
+    try c.device.copyD2H(std.mem.sliceAsBytes(got_px), c.arena.buf, @intCast(px_d.va - c.arena.buf.va));
+
+    const rs = try image_prep.resizeBicubic(c.allocator, rgb_gpu, width, height, sz.w, sz.h);
+    defer c.allocator.free(rs);
+    const ref_p = try image_prep.patchify(c.allocator, rs, sz.w, sz.h);
+    defer c.allocator.free(ref_p.pixels);
+    const ref64 = try c.allocator.alloc(f64, got_px.len);
+    defer c.allocator.free(ref64);
+    for (ref_p.pixels, ref64) |pv, *d| d.* = util.common.f16BitsToF64(pv);
+    try report(out, "lfm3_vcn_420_nv12_resize_patchify (64x64 -> 256x256)", util.common.compareF16VsF64(got_px, ref64), 2e-3);
+}
+
+fn runGrayNv12Check(c: Ctx, vk: vision_mod.Kernels, y_va: u64, uv_va: u64, width: u32, height: u32, y_pitch: u32, uv_pitch: u32, out: anytype) !void {
+    const rgb_d = try c.arena.alloc(@as(usize, width) * height * 3, 256);
+    try launch(c, vk.nv12, .{ (width * height + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Lfm3Nv12ToRgbArgs{
+        .y_va = y_va,
+        .uv_va = uv_va,
+        .rgb_va = rgb_d.va,
+        .width = width,
+        .height = height,
+        .y_pitch = y_pitch,
+        .uv_pitch = uv_pitch,
+        .is_gray = 1,
+        .pad = 0,
+    });
+    const gray_rgb = try c.allocator.alloc(u8, @as(usize, width) * height * 3);
+    defer c.allocator.free(gray_rgb);
+    try c.device.copyD2H(gray_rgb, c.arena.buf, @intCast(rgb_d.va - c.arena.buf.va));
+    for (0..width * height) |px_i| {
+        const r = gray_rgb[px_i * 3];
+        if (r != gray_rgb[px_i * 3 + 1] or r != gray_rgb[px_i * 3 + 2] or @abs(@as(i32, r) - 200) > 15) {
+            try out.print("[FAIL] lfm3_vcn_gray_nv12: px={d} rgb=({d},{d},{d})\n", .{ px_i, r, gray_rgb[px_i * 3 + 1], gray_rgb[px_i * 3 + 2] });
+            return error.VerificationFailed;
+        }
+    }
+    try out.print("[PASS] lfm3_vcn_gray_nv12 (64x64 is_gray=1): Y=200+-15 R=G=B\n", .{});
+}
+
 fn testLfm3VcnAndVisionPrep(c: Ctx, io: std.Io, hsaco_dir: []const u8, topo: hal.TopologyInfo, out: anytype) !void {
     const vk = try vision_mod.Kernels.load(c.allocator, io, c.device, hsaco_dir);
-    var vctx = try vcn.VcnContext.openForRenderMinor(c.allocator, topo.gpus[0].drm_render_minor);
-    defer vctx.deinit();
-    if (!vctx.hasHardwareJpeg()) {
-        try out.print("[FAIL] lfm3_vcn_vision_prep: hardware JPEG decode unavailable on renderD{d}\n", .{topo.gpus[0].drm_render_minor});
-        return error.VerificationFailed;
-    }
-    var pool = try inkling_vision.VcnVisionPool.init(c.device, 0);
-    defer pool.deinit(&vctx, c.q);
-
-    // 1. VCN 4:2:0 JPEG -> nv12_to_rgb (is_gray=0) -> resize_h -> resize_v_patchify vs CPU image_prep
-    {
+    if (topo.backend == .cpu) {
         const m = c.arena.mark();
         defer c.arena.reset(m);
-        const view = try vctx.submitJpegToSlot(&pool.vcn_slots[0], &vcn.TEST_JPEG_64X64);
-        try vctx.waitSlot(&pool.vcn_slots[0]);
-        const kfd_buf = try pool.ensureKfdImport(0, view);
-        const sz = try image_prep.smartResize(view.height, view.width);
-        const grid_h = sz.h / image_prep.patch;
-        const grid_w = sz.w / image_prep.patch;
-        const n_patches = grid_h * grid_w;
+        const w: u32 = 64;
+        const h: u32 = 64;
+        var y_plane: [w * h]u8 = undefined;
+        var uv_plane: [(w * h) / 2]u8 = undefined;
+        for (0..w * h) |i| y_plane[i] = @truncate((i * 7 + 32) & 0xFF);
+        for (0..uv_plane.len) |i| uv_plane[i] = if ((i & 1) == 0) 96 else 160;
+        const y_d = try c.arena.allocUpload(c.device, &y_plane, 256);
+        const uv_d = try c.arena.allocUpload(c.device, &uv_plane, 256);
+        try runNv12ResizeAndPatchifyCheck(c, vk, y_d.va, uv_d.va, w, h, w, w, false, out);
 
-        const rgb_d = try c.arena.alloc(@as(usize, view.width) * view.height * 3, 256);
-        const mid_d = try c.arena.alloc(@as(usize, sz.w) * view.height * 3, 256);
-        const px_d = try c.arena.alloc(@as(usize, n_patches) * image_prep.patch_dim * 2, 256);
-
-        try launch(c, vk.nv12, .{ (view.width * view.height + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Lfm3Nv12ToRgbArgs{
-            .y_va = kfd_buf.va,
-            .uv_va = kfd_buf.va + view.uv_offset,
-            .rgb_va = rgb_d.va,
-            .width = view.width,
-            .height = view.height,
-            .y_pitch = view.y_pitch,
-            .uv_pitch = view.uv_pitch,
-            .is_gray = @intFromBool(view.is_gray),
-            .pad = 0,
-        });
-        const rgb_gpu = try c.allocator.alloc(u8, @as(usize, view.width) * view.height * 3);
-        defer c.allocator.free(rgb_gpu);
-        try c.device.copyD2H(rgb_gpu, c.arena.buf, @intCast(rgb_d.va - c.arena.buf.va));
-
-        try launch(c, vk.resize_h, .{ (sz.w * view.height + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Lfm3ResizeArgs{
-            .src_va = rgb_d.va,
-            .dst_va = mid_d.va,
-            .in_w = view.width,
-            .in_h = view.height,
-            .out_w = sz.w,
-            .out_h = sz.h,
-            .t_mode = 0,
-            .pad = 0,
-        });
-        try launch(c, vk.resize_v, .{ (sz.w * sz.h + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Lfm3ResizeArgs{
-            .src_va = mid_d.va,
-            .dst_va = px_d.va,
-            .in_w = sz.w,
-            .in_h = view.height,
-            .out_w = sz.w,
-            .out_h = sz.h,
-            .t_mode = 0,
-            .pad = 0,
-        });
-        const got_px = try c.allocator.alloc(u16, @as(usize, n_patches) * image_prep.patch_dim);
-        defer c.allocator.free(got_px);
-        try c.device.copyD2H(std.mem.sliceAsBytes(got_px), c.arena.buf, @intCast(px_d.va - c.arena.buf.va));
-
-        const rs = try image_prep.resizeBicubic(c.allocator, rgb_gpu, view.width, view.height, sz.w, sz.h);
-        defer c.allocator.free(rs);
-        const ref_p = try image_prep.patchify(c.allocator, rs, sz.w, sz.h);
-        defer c.allocator.free(ref_p.pixels);
-        const ref64 = try c.allocator.alloc(f64, got_px.len);
-        defer c.allocator.free(ref64);
-        for (ref_p.pixels, ref64) |pv, *d| d.* = util.common.f16BitsToF64(pv);
-        try report(out, "lfm3_vcn_420_nv12_resize_patchify (64x64 -> 256x256)", util.common.compareF16VsF64(got_px, ref64), 2e-3);
-    }
-
-    // 2. VCN Grayscale JPEG -> nv12_to_rgb (is_gray=1)
-    {
-        const m = c.arena.mark();
-        defer c.arena.reset(m);
-        const view = try vctx.submitJpegToSlot(&pool.vcn_slots[1], &vcn.TEST_JPEG_GRAY_64X64);
-        try vctx.waitSlot(&pool.vcn_slots[1]);
-        if (!view.is_gray) return error.VerificationFailed;
-        const kfd_buf = try pool.ensureKfdImport(1, view);
-        const rgb_d = try c.arena.alloc(@as(usize, view.width) * view.height * 3, 256);
-        try launch(c, vk.nv12, .{ (view.width * view.height + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Lfm3Nv12ToRgbArgs{
-            .y_va = kfd_buf.va,
-            .uv_va = kfd_buf.va,
-            .rgb_va = rgb_d.va,
-            .width = view.width,
-            .height = view.height,
-            .y_pitch = view.y_pitch,
-            .uv_pitch = view.uv_pitch,
-            .is_gray = 1,
-            .pad = 0,
-        });
-        const gray_rgb = try c.allocator.alloc(u8, @as(usize, view.width) * view.height * 3);
-        defer c.allocator.free(gray_rgb);
-        try c.device.copyD2H(gray_rgb, c.arena.buf, @intCast(rgb_d.va - c.arena.buf.va));
-        for (0..view.width * view.height) |px_i| {
-            const r = gray_rgb[px_i * 3];
-            if (r != gray_rgb[px_i * 3 + 1] or r != gray_rgb[px_i * 3 + 2] or @abs(@as(i32, r) - 200) > 15) {
-                try out.print("[FAIL] lfm3_vcn_gray_nv12: px={d} rgb=({d},{d},{d})\n", .{ px_i, r, gray_rgb[px_i * 3 + 1], gray_rgb[px_i * 3 + 2] });
-                return error.VerificationFailed;
-            }
+        var y_gray: [w * h]u8 = @splat(200);
+        const y_gray_d = try c.arena.allocUpload(c.device, &y_gray, 256);
+        try runGrayNv12Check(c, vk, y_gray_d.va, y_gray_d.va, w, h, w, w, out);
+    } else {
+        var vctx = try vcn.VcnContext.openForRenderMinor(c.allocator, topo.gpus[0].drm_render_minor);
+        defer vctx.deinit();
+        if (!vctx.hasHardwareJpeg()) {
+            try out.print("[FAIL] lfm3_vcn_vision_prep: hardware JPEG decode unavailable on renderD{d}\n", .{topo.gpus[0].drm_render_minor});
+            return error.VerificationFailed;
         }
-        try out.print("[PASS] lfm3_vcn_gray_nv12 (64x64 is_gray=1): Y=200+-15 R=G=B\n", .{});
+        var pool = try inkling_vision.VcnVisionPool.init(c.device, 0);
+        defer pool.deinit(&vctx, c.q);
+
+        // 1. VCN 4:2:0 JPEG -> nv12_to_rgb (is_gray=0) -> resize_h -> resize_v_patchify vs CPU image_prep
+        {
+            const m = c.arena.mark();
+            defer c.arena.reset(m);
+            const view = try vctx.submitJpegToSlot(&pool.vcn_slots[0], &vcn.TEST_JPEG_64X64);
+            try vctx.waitSlot(&pool.vcn_slots[0]);
+            const kfd_buf = try pool.ensureKfdImport(0, view);
+            try runNv12ResizeAndPatchifyCheck(c, vk, kfd_buf.va, kfd_buf.va + view.uv_offset, view.width, view.height, view.y_pitch, view.uv_pitch, view.is_gray, out);
+        }
+
+        // 2. VCN Grayscale JPEG -> nv12_to_rgb (is_gray=1)
+        {
+            const m = c.arena.mark();
+            defer c.arena.reset(m);
+            const view = try vctx.submitJpegToSlot(&pool.vcn_slots[1], &vcn.TEST_JPEG_GRAY_64X64);
+            try vctx.waitSlot(&pool.vcn_slots[1]);
+            if (!view.is_gray) return error.VerificationFailed;
+            const kfd_buf = try pool.ensureKfdImport(1, view);
+            try runGrayNv12Check(c, vk, kfd_buf.va, kfd_buf.va, view.width, view.height, view.y_pitch, view.uv_pitch, out);
+        }
     }
 
     // 3. Vision tower kernels: vconv_f16 + vqk_prep_f16 + vattn_f16 on 4x4 grid

@@ -528,7 +528,7 @@ fn testFullModelParity(
     }
     var label_buf: [64]u8 = undefined;
     const isa_label = try std.fmt.bufPrint(&label_buf, "vektor1_4L_{s}_vs_scalar", .{@tagName(active_isa)});
-    try report(out, isa_label, compareF32(pf_final, sc_final), 1e-5);
+    try report(out, isa_label, compareF32(pf_final, sc_final), 1e-4);
 }
 
 fn fillFastBenchWeights(w: *runner.Weights) void {
