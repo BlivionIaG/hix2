@@ -192,7 +192,7 @@ flowchart LR
 
 - **Images:** Supports baseline 8-bit JPEG (hardware-decoded via VCN 3.0/4.0 when `/dev/dri/renderD*` is available under `--backend kfd`, with host fallback), 8-bit PNG (alpha composited over an 8x8 checkerboard), uncompressed 24/32-bit BMP, and binary PPM (`P6`).
 - **Video (`POST /v1/chat/completions`):** Supports MJPEG data URIs (`data:video/x-motion-jpeg`, `data:video/mjpeg`), `frames` arrays of image data URIs, and non-fragmented MP4/MOV (`data:video/mp4`, `data:video/quicktime`, `data:video/x-m4v` on LFM3-Omni with MJPEG or progressive H.264 video—fragmented MP4s and interlaced H.264 are rejected with HTTP `422`—plus AAC-LC audio; HE-AAC decodes the AAC-LC core only).
-- **Audio (`POST /v1/chat/completions` on LFM3-Omni):** Supports WAV input (`input_audio`, `audio_url`, resampled to 16 kHz mono) and spoken 24 kHz mono output via `modalities` (`["text", "audio"]` or `["audio"]`), returned as base64 WAV (`message.audio`) when `stream: false` and base64-encoded little-endian `pcm16` (`delta.audio`) inside SSE chunks when `stream: true`.
+- **Audio (`POST /v1/chat/completions` on LFM3-Omni):** Supports WAV input (`input_audio`, `audio_url`, resampled to 16 kHz mono) and spoken 24 kHz mono output via `modalities` (`["text", "audio"]` or `["audio"]`), returned in `message.audio.data` (base64 WAV, with `format`, `sample_rate`, `transcript`) when `stream: false`, and in `delta.audio.data` (base64 little-endian `pcm16`, with `format`, `sample_rate`) inside SSE chunks when `stream: true`.
 
 ### HTTP Limits and Error Codes
 
