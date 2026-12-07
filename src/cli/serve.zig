@@ -11,6 +11,7 @@ const prefill = @import("../model/inkling2/prefill.zig");
 const batched_decode = @import("../model/inkling2/batched_decode.zig");
 const dspark = @import("../model/inkling2/dspark.zig");
 const vision = @import("../model/inkling2/vision.zig");
+const lfm3_engine = @import("../model/lfm3/engine.zig");
 const qwen4_runner = @import("../model/qwen4/runner.zig");
 const qwen4_e2e_test = @import("../model/qwen4/e2e_test.zig");
 const backend_mod = @import("../model/backend.zig");
@@ -367,6 +368,59 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
             .{ c.served_model_name, c.tp_world, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, @tagName(opts.kv_cache_mode), @tagName(q4_eng.w.ple_storage), c.moe_offload_vram_mb, c.moe_lookahead, q4_eng.mega_worker != null, integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
         );
         try serveHttpLoop(c.allocator, c.serve_host, c.serve_port, q4_eng.backend(), tok_ptr, srv_cfg, out);
+    }
+}
+
+pub const Lfm3ServeOpts = struct {
+    common: CommonServeOpts,
+    sig: *hal.Signal,
+};
+
+pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
+    const c = opts.common;
+    const pfp = c.pack_file_path orelse {
+        try out.print("Error: lfm3_omni serving requires --model <dir> or --pack-file <path>\n", .{});
+        return error.InvalidArgs;
+    };
+    if (c.tp_world > 1) {
+        try out.print("Error: lfm3_omni currently supports --tp 1 only\n", .{});
+        return error.InvalidArgs;
+    }
+    var ecfg = lfm3_engine.EngineConfig{
+        .max_seq_len = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 32768), c.active_model_cfg.max_position_embeddings)),
+        .max_chunk = @intCast(c.prefill_chunk_opt orelse 512),
+        .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, lfm3_engine.max_batch_slots),
+        .served_model_name = c.served_model_name,
+    };
+    const budget: u64 = @intFromFloat(@as(f64, @floatFromInt(c.topo.gpus[0].vram_bytes)) * c.gpu_mem_util);
+    while (ecfg.max_active_seqs > 1 and lfm3_engine.estimateVramBytes(ecfg) > budget) ecfg.max_active_seqs -= 1;
+    if (lfm3_engine.estimateVramBytes(ecfg) > budget) {
+        try out.print("Error: insufficient VRAM for lfm3_omni context={d} (need {d} MiB, budget {d} MiB); pass --max-seq-len <n>\n", .{
+            ecfg.max_seq_len,
+            lfm3_engine.estimateVramBytes(ecfg) / (1024 * 1024),
+            budget / (1024 * 1024),
+        });
+        return error.OutOfMemory;
+    }
+    const eng = try lfm3_engine.Lfm3Engine.initFromPack(c.allocator, c.io, c.device, c.q, opts.sig, c.hsaco_dir, c.mem_kind, pfp, ecfg);
+    defer eng.deinit();
+    eng.attachVcn(c.topo.gpus[0].drm_render_minor) catch |err| try out.print("[hix2-serve] VCN JPEG decode unavailable ({s}); using CPU JPEG fallback\n", .{@errorName(err)});
+
+    var opt_tok: ?tokenizer.BpeTokenizer = if (c.tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(c.allocator, tp) else null;
+    defer if (opt_tok) |*t| t.deinit();
+    const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
+    applyEosTokens(eng, &c.active_model_cfg, tok_ptr, c.default_eos_id);
+
+    const srv_cfg = makeServerConfig(c, lfm3_engine.image_token_id);
+    if (c.run_serve) {
+        try out.print("[hix2-serve] arch=lfm3_omni model={s} max_seq_len={d} chunk={d} max_seqs={d} vram_est={d}MiB\n", .{
+            c.served_model_name,
+            ecfg.max_seq_len,
+            ecfg.max_chunk,
+            ecfg.max_active_seqs,
+            lfm3_engine.estimateVramBytes(ecfg) / (1024 * 1024),
+        });
+        try serveHttpLoop(c.allocator, c.serve_host, c.serve_port, eng.backend(), tok_ptr, srv_cfg, out);
     }
 }
 

@@ -18,15 +18,7 @@ pub const SynthTensorSpec = struct {
     data: []u8,
 };
 
-pub fn xs32(state: *u32) u32 {
-    var s = state.*;
-    if (s == 0) s = 1;
-    s ^= s << 13;
-    s ^= s >> 17;
-    s ^= s << 5;
-    state.* = s;
-    return s;
-}
+pub const xs32 = util.common.xs32;
 
 pub fn writeSyntheticQwen4V5Safetensors(
     allocator: std.mem.Allocator,

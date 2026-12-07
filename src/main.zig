@@ -33,6 +33,13 @@ const qwen4_test = @import("model/qwen4/test_ops.zig");
 const qwen4_runner = @import("model/qwen4/runner.zig");
 const qwen4_e2e_test = @import("model/qwen4/e2e_test.zig");
 const qwen4_tp_test = @import("model/qwen4/tp_test.zig");
+const lfm3_test = @import("model/lfm3/test_ops.zig");
+const lfm3_golden = @import("model/lfm3/golden_test.zig");
+const lfm3_vision_test = @import("model/lfm3/vision_test.zig");
+const lfm3_audio_test = @import("model/lfm3/audio_test.zig");
+const lfm3_speech_test = @import("model/lfm3/speech_test.zig");
+const lfm3_bench = @import("model/lfm3/bench.zig");
+const lfm3_engine = @import("model/lfm3/engine.zig");
 const decode = @import("model/inkling2/decode.zig");
 const decode_test = @import("model/inkling2/decode_test.zig");
 const prefill = @import("model/inkling2/prefill.zig");
@@ -162,7 +169,8 @@ pub fn main(init: std.process.Init) !void {
     }
     const default_eos_id: ?u32 = active_model_cfg.eos_token_id;
     const is_qwen4_serve = (cli.run_test_server or cli.run_serve) and active_model_cfg.arch == .qwen4_moe;
-    const need_inkling2_serve = (cli.run_test_server or cli.run_serve) and !is_qwen4_serve;
+    const is_lfm3_serve = cli.run_serve and active_model_cfg.arch == .lfm3_omni;
+    const need_inkling2_serve = (cli.run_test_server or cli.run_serve) and !is_qwen4_serve and !is_lfm3_serve;
 
     const hsaco_dir = resolveAssetDir(io, cli.hsaco_dir_opt, "zig-out/hsaco", "zig-out/hsaco/doorbell_ping.hsaco", "/opt/hix2/hsaco", "/opt/hix2/hsaco/doorbell_ping.hsaco");
     const gpu_list = try cli_args.resolveGpuList(&cli, allocator, out);
@@ -545,6 +553,48 @@ pub fn main(init: std.process.Init) !void {
         try qwen4_e2e_test.runRealQwen4SuiteTp(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, cli.ple_storage, q4_kv_mode, cli.tp_world, topo, gpu_list, out);
     }
 
+    if (is_lfm3_serve) {
+        try cli_serve.runLfm3Serve(.{
+            .common = .{
+                .allocator = allocator,
+                .io = io,
+                .device = device,
+                .q = q,
+                .hsaco_dir = hsaco_dir,
+                .topo = topo,
+                .mem_kind = mem_kind,
+                .pack_file_path = pack_file_path,
+                .tokenizer_path = tokenizer_path,
+                .served_model_name = served_model_name,
+                .active_model_cfg = active_model_cfg,
+                .default_eos_id = default_eos_id,
+                .tp_world = cli.tp_world,
+                .gpu_ids = gpu_list,
+                .gpu_mem_util = cli.gpu_mem_util,
+                .max_seq_len_opt = cli.max_seq_len_opt,
+                .prefill_chunk_opt = cli.prefill_chunk_opt,
+                .max_active_seqs = cli.max_active_seqs,
+                .kv_blocks_opt = cli.kv_blocks_opt,
+                .kv_offload_ram_mb = cli.kv_offload_ram_mb,
+                .kv_offload_disk_path = cli.kv_offload_disk_path,
+                .moe_offload_vram_mb = cli.moe_offload_vram_mb,
+                .moe_offload_ram_mb = cli.moe_offload_ram_mb,
+                .moe_offload_disk_path = cli.moe_offload_disk_path,
+                .moe_lookahead = cli.moe_lookahead,
+                .enable_graphs = cli.enable_graphs,
+                .enable_megakernel = cli.enable_megakernel,
+                .max_conns = cli.max_conns,
+                .max_header_kb = cli.max_header_kb,
+                .max_body_mb = cli.max_body_mb,
+                .serve_host = cli.serve_host,
+                .serve_port = cli.serve_port,
+                .run_test_server = cli.run_test_server,
+                .run_serve = cli.run_serve,
+            },
+            .sig = &sig,
+        }, out);
+    }
+
     if (is_qwen4_serve) {
         try cli_serve.runQwen4ServeOrLoopback(.{
             .common = .{
@@ -624,6 +674,27 @@ pub fn main(init: std.process.Init) !void {
     }
     if (cli.run_test_qwen4) {
         try qwen4_test.runTestQwen4(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+    }
+    if (cli.run_test_lfm3) {
+        try lfm3_test.runTestLfm3Ops(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, out);
+        if (pack_file_path != null and cli.lfm3_vision_dir != null) {
+            try lfm3_vision_test.runVisionGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, cli.lfm3_vision_dir.?, out);
+        }
+        if (pack_file_path != null and cli.lfm3_video_dir != null) {
+            try lfm3_vision_test.runVideoGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, cli.lfm3_video_dir.?, out);
+        }
+        if (pack_file_path != null and cli.lfm3_speech_dir != null) {
+            try lfm3_speech_test.runSpeechGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, cli.lfm3_speech_dir.?, out);
+        }
+        if (pack_file_path != null and cli.lfm3_audio_dir != null) {
+            try lfm3_audio_test.runAudioGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, cli.lfm3_audio_dir.?, out);
+        }
+        if (pack_file_path != null and cli.lfm3_golden_dir != null) {
+            try lfm3_golden.runGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, cli.lfm3_golden_dir.?, out);
+        }
+    }
+    if (cli.run_bench_lfm3) {
+        try lfm3_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, @intCast(cli.prefill_len), cli.iters, out);
     }
     if (cli.run_test_qwen4_e2e) {
         try qwen4_e2e_test.runTestQwen4E2E(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
@@ -707,6 +778,21 @@ test {
     _ = @import("model/qwen4/pack.zig");
     _ = @import("model/qwen4/pack_test.zig");
     _ = @import("model/qwen4/ngram.zig");
+    _ = lfm3_test;
+    _ = lfm3_golden;
+    _ = lfm3_vision_test;
+    _ = lfm3_audio_test;
+    _ = lfm3_speech_test;
+    _ = lfm3_bench;
+    _ = lfm3_engine;
+    _ = @import("model/lfm3/config.zig");
+    _ = @import("model/lfm3/pack.zig");
+    _ = @import("model/lfm3/pack_test.zig");
+    _ = @import("media/aac.zig");
+    _ = @import("media/h264.zig");
+    _ = @import("media/mp4.zig");
+    _ = @import("server/video_container.zig");
+    _ = @import("server/video_group.zig");
     _ = cli_args;
     _ = cli_suites;
     _ = cli_serve;

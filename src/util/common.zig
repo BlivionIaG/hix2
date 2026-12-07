@@ -289,6 +289,33 @@ pub fn compareF32VsF64(got: []const f32, ref: []const f64) ErrorStats {
     return compareWithConv(f32, f64, got, ref, f32ToF64, idF64);
 }
 
+/// Deterministic xorshift32 for synthetic test data.
+pub fn xs32(state: *u32) u32 {
+    var s = state.*;
+    if (s == 0) s = 1;
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    state.* = s;
+    return s;
+}
+
+pub fn fillDetF16(buf: []u16, seed: u32, scale: f64) void {
+    var s = seed;
+    for (buf) |*v| {
+        const r = @as(i32, @intCast(xs32(&s) % 199)) - 99;
+        v.* = @bitCast(@as(f16, @floatCast(@as(f64, @floatFromInt(r)) * scale)));
+    }
+}
+
+pub fn fillSmallF16(buf: []u16, seed: u32, bias: f64, scale: f64) void {
+    var s = seed;
+    for (buf) |*v| {
+        const r = @as(i32, @intCast(xs32(&s) % 101)) - 50;
+        v.* = @bitCast(@as(f16, @floatCast(bias + @as(f64, @floatFromInt(r)) * scale)));
+    }
+}
+
 test "common error stats, splitmix64, and argmaxF32" {
     const a = [_]f32{ 1.0, 2.0, -3.5 };
     const b = [_]f32{ 1.0, 2.5, -3.5 };

@@ -135,6 +135,7 @@ const ConnState = struct {
     stream: bool = false,
     model_name: []u8 = &.{},
     stream_text_acc: std.ArrayList(u8) = std.ArrayList(u8).empty,
+    audio_acc: std.ArrayList(u8) = std.ArrayList(u8).empty,
     stream_dec: ?tok_mod.BpeTokenizer.StreamDecoder = null,
     prompt_tokens_n: usize = 0,
 };
@@ -376,6 +377,10 @@ pub const IoUringHttpServer = struct {
             }
         }
         self.inbox.deinit(self.allocator);
+        for (self.outbox.items) |ev| switch (ev) {
+            .delta => |d| if (d.audio) |a| self.allocator.free(a),
+            else => {},
+        };
         self.outbox.deinit(self.allocator);
 
         for (0..self.conns.len) |ci| {
@@ -449,6 +454,7 @@ pub const IoUringHttpServer = struct {
         c.tx_pending.deinit(self.allocator);
         if (c.model_name.len > 0) self.allocator.free(c.model_name);
         c.stream_text_acc.deinit(self.allocator);
+        c.audio_acc.deinit(self.allocator);
         c.* = .{};
     }
 
@@ -622,6 +628,14 @@ pub const IoUringHttpServer = struct {
             error.UnsupportedJpeg,
             error.InvalidImageDimensions,
             error.InvalidMediaPayload,
+            error.UnsupportedAudio,
+            error.AudioTooLong,
+            error.VisionNotAvailable,
+            error.ImageCountMismatch,
+            error.ImageTokenCountMismatch,
+            error.TooManyImageTokens,
+            error.InvalidImageAspect,
+            error.ImageTooLarge,
             error.VisionNotSupportedYet,
             error.VisionBudgetExceeded,
             => {
@@ -641,23 +655,48 @@ pub const IoUringHttpServer = struct {
         const vocab_mod: u32 = if (minfo.vocab_size > 16) minfo.vocab_size - 8 else minfo.vocab_size;
         if (self.tok) |t| {
             if (is_real and images.len > 0) {
-                const marker = "<|content_image|>";
+                const markers = [3][]const u8{ "<|content_image|>", "<|content_audio|>", "<|content_audio_seg|>" };
                 var ids = std.ArrayList(u32).empty;
                 errdefer ids.deinit(self.allocator);
                 var cursor: usize = 0;
                 var img_idx: usize = 0;
                 while (cursor < prompt.len) {
-                    const next_pos = std.mem.indexOfPos(u8, prompt, cursor, marker) orelse prompt.len;
+                    var next_pos: usize = prompt.len;
+                    var which: usize = 0;
+                    for (markers, 0..) |m, mi| {
+                        if (std.mem.indexOfPos(u8, prompt, cursor, m)) |p| {
+                            if (p < next_pos) {
+                                next_pos = p;
+                                which = mi;
+                            }
+                        }
+                    }
                     if (next_pos > cursor) {
                         const seg_ids = try t.encode(self.allocator, prompt[cursor..next_pos], false);
                         defer self.allocator.free(seg_ids);
                         try ids.appendSlice(self.allocator, seg_ids);
                     }
                     if (next_pos < prompt.len) {
-                        const n_cells: usize = if (img_idx < images.len) images[img_idx].cellCount() else 1;
+                        if (img_idx >= images.len) return error.InvalidMediaPayload;
+                        const item = &images[img_idx];
                         img_idx += 1;
-                        for (0..n_cells) |_| try ids.append(self.allocator, self.image_token_id);
-                        cursor = next_pos + marker.len;
+                        const is_audio = which >= 1;
+                        const is_seg = which == 2;
+                        if (is_seg != item.is_seg or (!is_seg and is_audio != (item.audio_f32 != null))) return error.InvalidMediaPayload;
+                        var n_cells: usize = undefined;
+                        var tok_id: u32 = self.image_token_id;
+                        if (is_audio) {
+                            const f = minfo.audio_token_count orelse return error.UnsupportedMediaType;
+                            n_cells = if (is_seg) item.audio_tokens else f(item.audio_f32.?.len);
+                            tok_id = minfo.audio_token_id;
+                        } else {
+                            n_cells = if (minfo.image_token_count) |f| f(item.width, item.height) else item.cellCount();
+                        }
+                        // soundtrack segments are bare tokens between the frame groups; images and standalone audio are wrapped
+                        if (!is_seg and minfo.vision_start_id != 0) try ids.append(self.allocator, minfo.vision_start_id);
+                        for (0..n_cells) |_| try ids.append(self.allocator, tok_id);
+                        if (!is_seg and minfo.vision_end_id != 0) try ids.append(self.allocator, minfo.vision_end_id);
+                        cursor = next_pos + markers[which].len;
                     } else {
                         break;
                     }
@@ -781,6 +820,7 @@ pub const IoUringHttpServer = struct {
                 req.model_name = &.{};
                 c.prompt_tokens_n = prompt_ids.len;
                 c.stream_text_acc.clearRetainingCapacity();
+                c.audio_acc.clearRetainingCapacity();
                 c.stream_dec = if (self.tok) |t| tok_mod.BpeTokenizer.StreamDecoder.init(t, self.allocator, true) else null;
 
                 const imgs = req.images;
@@ -840,6 +880,7 @@ pub const IoUringHttpServer = struct {
     }
 
     fn processSingleDelta(self: *IoUringHttpServer, d: backend_mod.TokenDelta) !void {
+        defer if (d.audio) |a| self.allocator.free(a);
         var target_idx: ?usize = null;
         for (self.conns, 0..) |c, ci| {
             if (c.in_use and !c.closing and c.req_id == d.req_id) {
@@ -849,8 +890,18 @@ pub const IoUringHttpServer = struct {
         }
         const ci = target_idx orelse return;
         var c = &self.conns[ci];
-        const piece = try self.decodeTokenPiece(c, d.token_id);
+        const piece = if (d.emit_text) try self.decodeTokenPiece(c, d.token_id) else try self.allocator.alloc(u8, 0);
         defer self.allocator.free(piece);
+        if (d.audio) |pcm| {
+            const bytes = std.mem.sliceAsBytes(pcm);
+            if (c.stream and c.route == .chat_completions) {
+                const ev = try api.formatOpenAiSseAudio(self.allocator, c.req_id, c.model_name, bytes);
+                defer self.allocator.free(ev);
+                try appendHttpChunk(self.allocator, &c.tx_pending, ev);
+            } else {
+                try c.audio_acc.appendSlice(self.allocator, bytes);
+            }
+        }
 
         if (c.stream) {
             switch (c.route) {
@@ -909,7 +960,10 @@ pub const IoUringHttpServer = struct {
                 }
                 const json_body = switch (c.route) {
                     .completions => try api.formatCompletionJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, d.prompt_tokens, d.completion_tokens, d.finish_reason),
-                    .chat_completions => try api.formatChatCompletionJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, d.prompt_tokens, d.completion_tokens, d.finish_reason),
+                    .chat_completions => if (c.audio_acc.items.len > 0)
+                        try api.formatChatCompletionAudioJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, c.audio_acc.items, d.prompt_tokens, d.completion_tokens, d.finish_reason)
+                    else
+                        try api.formatChatCompletionJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, d.prompt_tokens, d.completion_tokens, d.finish_reason),
                     .anthropic_messages => try api.formatAnthropicMessageJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, d.prompt_tokens, d.completion_tokens, if (std.mem.eql(u8, d.finish_reason, "stop")) "end_turn" else "max_tokens"),
                     else => return,
                 };
@@ -986,7 +1040,13 @@ pub const IoUringHttpServer = struct {
             local_cmds.deinit(self.allocator);
         }
         var local_events = std.ArrayList(EngineEvent).empty;
-        defer local_events.deinit(self.allocator);
+        defer {
+            for (local_events.items) |ev| switch (ev) {
+                .delta => |d| if (d.audio) |a| self.allocator.free(a),
+                else => {},
+            };
+            local_events.deinit(self.allocator);
+        }
 
         while (!self.worker_stop.load(.acquire) and !stop_flag.load(.acquire)) {
             const ev_seq = self.worker_event.seq.load(.acquire);
@@ -1089,7 +1149,13 @@ pub const IoUringHttpServer = struct {
         }
 
         var local_events = std.ArrayList(EngineEvent).empty;
-        defer local_events.deinit(self.allocator);
+        defer {
+            for (local_events.items) |ev| switch (ev) {
+                .delta => |d| if (d.audio) |a| self.allocator.free(a),
+                else => {},
+            };
+            local_events.deinit(self.allocator);
+        }
 
         var cqes: [64]linux.io_uring_cqe = undefined;
         var idle_ts = linux.kernel_timespec{ .sec = 0, .nsec = 5_000_000 }; // 5 ms wakeup when idle

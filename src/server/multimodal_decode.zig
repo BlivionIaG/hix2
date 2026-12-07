@@ -8,10 +8,32 @@ pub const DecodedImage = struct {
     height: u32,
     rgb: []u8, // [height * width * 3], empty when `jpeg_bytes != null` (decoded on VCN hardware)
     jpeg_bytes: ?[]u8 = null,
+    /// Audio clip (16 kHz mono f32) instead of an image; `width`/`height` are 0. Items keep the order of their
+    /// `<|content_image|>` / `<|content_audio|>` markers in the prompt.
+    audio_f32: ?[]f32 = null,
+    /// Video frame group: the frame after this one (temporal slot 1). Owned.
+    second: ?*DecodedImage = null,
+    /// Frame of a video clip (before grouping): clip id (0 = plain image) and the clip's source fps (0 = unknown).
+    clip: u32 = 0,
+    clip_fps: f32 = 0,
+    /// Frame already chosen by the sampler (container path): index in the source clip, -1 = every frame is present.
+    src_index: i32 = -1,
+    /// Soundtrack segment of a video (bare audio tokens between frame groups): token count of this segment, its token
+    /// offset inside the whole soundtrack encode, and the index (in the request's image list) of the item that owns the
+    /// PCM (`audio_f32` is set on the owner only).
+    is_seg: bool = false,
+    audio_tokens: u32 = 0,
+    audio_start: u32 = 0,
+    audio_owner: u32 = 0,
 
     pub fn deinit(self: *DecodedImage) void {
+        if (self.second) |sec| {
+            sec.deinit();
+            self.allocator.destroy(sec);
+        }
         if (self.rgb.len > 0) self.allocator.free(self.rgb);
         if (self.jpeg_bytes) |jb| self.allocator.free(jb);
+        if (self.audio_f32) |a| self.allocator.free(a);
     }
 
     pub fn cellCount(self: *const DecodedImage) usize {
@@ -32,6 +54,100 @@ pub const PreprocessedVision = struct {
         self.allocator.free(self.grid_thw);
     }
 };
+
+pub const audio_sample_rate: u32 = 16000;
+
+fn sinc(x: f64) f64 {
+    if (@abs(x) < 1e-9) return 1.0;
+    return @sin(std.math.pi * x) / (std.math.pi * x);
+}
+
+/// Windowed-sinc resample of mono f32 samples from `rate` to 16 kHz.
+pub fn resampleTo16k(allocator: std.mem.Allocator, in: []const f32, rate: u32) ![]f32 {
+    if (rate == audio_sample_rate) return allocator.dupe(f32, in);
+    const ratio = @as(f64, @floatFromInt(rate)) / @as(f64, audio_sample_rate);
+    const n_out: usize = @intFromFloat(@floor(@as(f64, @floatFromInt(in.len)) / ratio));
+    const out = try allocator.alloc(f32, n_out);
+    errdefer allocator.free(out);
+    const fc: f64 = @min(1.0, 1.0 / ratio); // low-pass at the lower Nyquist
+    const half_w: f64 = 16.0 / fc;
+    for (out, 0..) |*o, i| {
+        const pos = @as(f64, @floatFromInt(i)) * ratio;
+        const lo: i64 = @intFromFloat(@ceil(pos - half_w));
+        const hi: i64 = @intFromFloat(@floor(pos + half_w));
+        var acc: f64 = 0;
+        var wsum: f64 = 0;
+        var j = lo;
+        while (j <= hi) : (j += 1) {
+            if (j < 0 or j >= @as(i64, @intCast(in.len))) continue;
+            const x = (@as(f64, @floatFromInt(j)) - pos);
+            const win = 0.5 + 0.5 * @cos(std.math.pi * x / half_w);
+            const w = fc * sinc(x * fc) * win;
+            acc += w * in[@intCast(j)];
+            wsum += w;
+        }
+        o.* = if (wsum != 0) @floatCast(acc / wsum) else 0;
+    }
+    return out;
+}
+
+/// RIFF/WAVE (PCM 8/16/24/32-bit or float32/64, any channel count) -> 16 kHz mono f32 in [-1, 1].
+pub fn decodeWav(allocator: std.mem.Allocator, data: []const u8) ![]f32 {
+    if (data.len < 44 or !std.mem.eql(u8, data[0..4], "RIFF") or !std.mem.eql(u8, data[8..12], "WAVE")) return error.UnsupportedAudio;
+    var pos: usize = 12;
+    var tag: u16 = 0;
+    var channels: u16 = 0;
+    var rate: u32 = 0;
+    var bits: u16 = 0;
+    var pcm: ?[]const u8 = null;
+    while (pos + 8 <= data.len) {
+        const id = data[pos..][0..4];
+        var sz: usize = std.mem.readInt(u32, data[pos + 4 ..][0..4], .little);
+        const body = pos + 8;
+        if (body + sz > data.len) sz = data.len - body; // streamed WAVs may carry a bogus data size
+        if (std.mem.eql(u8, id, "fmt ") and sz >= 16) {
+            tag = std.mem.readInt(u16, data[body..][0..2], .little);
+            channels = std.mem.readInt(u16, data[body + 2 ..][0..2], .little);
+            rate = std.mem.readInt(u32, data[body + 4 ..][0..4], .little);
+            bits = std.mem.readInt(u16, data[body + 14 ..][0..2], .little);
+            if (tag == 0xFFFE and sz >= 26) tag = std.mem.readInt(u16, data[body + 24 ..][0..2], .little);
+        } else if (std.mem.eql(u8, id, "data")) {
+            pcm = data[body .. body + sz];
+            break;
+        }
+        pos = body + sz + (sz & 1);
+    }
+    const bytes = pcm orelse return error.UnsupportedAudio;
+    if (tag != 1 and tag != 3) return error.UnsupportedAudio;
+    return pcmToMono16k(allocator, bytes, tag == 3, bits, channels, rate, false);
+}
+
+/// Interleaved integer (8 unsigned / 16 / 24 / 32 signed) or float (32/64) PCM -> 16 kHz mono f32 in [-1, 1].
+pub fn pcmToMono16k(allocator: std.mem.Allocator, bytes: []const u8, is_float: bool, bits: u32, channels: u32, rate: u32, big_endian: bool) ![]f32 {
+    const endian: std.builtin.Endian = if (big_endian) .big else .little;
+    if (channels == 0 or rate == 0 or rate > 384000) return error.UnsupportedAudio;
+    const bps: usize = bits / 8;
+    if (bps == 0 or !((!is_float and (bits == 8 or bits == 16 or bits == 24 or bits == 32)) or (is_float and (bits == 32 or bits == 64)))) return error.UnsupportedAudio;
+    const frames = bytes.len / (bps * channels);
+    if (frames == 0) return error.UnsupportedAudio;
+    const mono = try allocator.alloc(f32, frames);
+    defer allocator.free(mono);
+    for (0..frames) |f| {
+        var acc: f64 = 0;
+        for (0..channels) |c| {
+            const o = (f * channels + c) * bps;
+            const v: f64 = if (!is_float) switch (bits) {
+                8 => (@as(f64, @floatFromInt(bytes[o])) - 128.0) / 128.0,
+                16 => @as(f64, @floatFromInt(std.mem.readInt(i16, bytes[o..][0..2], endian))) / 32768.0,
+                24 => @as(f64, @floatFromInt(std.mem.readInt(i24, bytes[o..][0..3], endian))) / 8388608.0,
+                else => @as(f64, @floatFromInt(std.mem.readInt(i32, bytes[o..][0..4], endian))) / 2147483648.0,
+            } else if (bits == 32) @as(f64, @as(f32, @bitCast(std.mem.readInt(u32, bytes[o..][0..4], endian)))) else @as(f64, @bitCast(std.mem.readInt(u64, bytes[o..][0..8], endian)));
+            acc += v;
+        }
+        mono[f] = @floatCast(acc / @as(f64, @floatFromInt(channels)));
+    }
+    return resampleTo16k(allocator, mono, rate);
+}
 
 pub fn decodeBase64(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     var clean = std.ArrayList(u8).empty;

@@ -88,6 +88,13 @@ pub const CliConfig = struct {
     run_bench_16k1k: bool = false,
     run_test_qwen4_megakernel: bool = false,
     run_test_qwen4_tp: bool = false,
+    run_test_lfm3: bool = false,
+    run_bench_lfm3: bool = false,
+    lfm3_golden_dir: ?[]const u8 = null,
+    lfm3_vision_dir: ?[]const u8 = null,
+    lfm3_video_dir: ?[]const u8 = null,
+    lfm3_audio_dir: ?[]const u8 = null,
+    lfm3_speech_dir: ?[]const u8 = null,
 
     pub fn hasNonSmokeGpuAction(self: *const CliConfig) bool {
         return self.run_test_layer0 or self.run_test_decode or self.run_contract or
@@ -98,7 +105,8 @@ pub const CliConfig = struct {
             self.run_test_real_qwen4 or self.run_test_p2p or self.run_test_tp or
             self.run_test_ebpf or self.run_test_vpage or self.run_test_kv_offload or
             self.run_test_moe_offload or self.run_test_hi2v5 or self.run_test_qwen4 or
-            self.run_test_qwen4_e2e or self.run_test_qwen4_megakernel or self.run_test_qwen4_tp;
+            self.run_test_qwen4_e2e or self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
+            self.run_test_lfm3 or self.run_bench_lfm3;
     }
 
     pub fn shouldRunSmoke(self: *const CliConfig) bool {
@@ -207,7 +215,7 @@ pub fn printUsage(out: anytype) !void {
         \\  --concurrency | --bench-attn | --bench-decode-l3 | --vision | --bench-sched
         \\  --test-graphs | --bench-16k1k
         \\  --test-spec [dspark] | --test-loader --model-dir <dir> | --test-real-inkling2 | --test-real-qwen4
-        \\  --test-server | --test-p2p | --test-tp | --test-ebpf | --test-vpage | --test-kv-offload | --test-moe-offload | --test-hi2v5 | --test-qwen4 | --test-qwen4-e2e | --test-qwen4-megakernel | --test-qwen4-tp
+        \\  --test-server | --test-p2p | --test-tp | --test-ebpf | --test-vpage | --test-kv-offload | --test-moe-offload | --test-hi2v5 | --test-qwen4 | --test-qwen4-e2e | --test-qwen4-megakernel | --test-qwen4-tp | --test-lfm3 [--pack-file P --golden-dir D] | --bench-lfm3 --pack-file P
         \\  --prefill-len <n> | --iters <n> | --ref <path>
         \\  -h, --help                      Show this help message
         \\
@@ -474,6 +482,20 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
             c.run_test_qwen4_megakernel = true;
         } else if (std.mem.eql(u8, arg, "--test-qwen4-tp")) {
             c.run_test_qwen4_tp = true;
+        } else if (std.mem.eql(u8, arg, "--speech-golden-dir")) {
+            c.lfm3_speech_dir = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--audio-golden-dir")) {
+            c.lfm3_audio_dir = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--video-golden-dir")) {
+            c.lfm3_video_dir = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--vision-golden-dir")) {
+            c.lfm3_vision_dir = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--golden-dir")) {
+            c.lfm3_golden_dir = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--bench-lfm3")) {
+            c.run_bench_lfm3 = true;
+        } else if (std.mem.eql(u8, arg, "--test-lfm3")) {
+            c.run_test_lfm3 = true;
         } else {
             try out.print("Unknown argument: {s} (use --help)\n", .{arg});
             return error.InvalidArgs;
