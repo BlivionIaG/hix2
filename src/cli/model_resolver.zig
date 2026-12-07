@@ -493,7 +493,6 @@ pub fn runHfSelfTest(
     if (meta.findFile("config.json") != null) {
         _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, "config.json", token, endpoint, out);
         cfg_info = try readConfigMetadataInDirOrPack(allocator, io, snap_dir, null);
-        try hf_hub.writeCachedRevisionSha(allocator, io, cache_dir, parsed.target, rev, meta.sha);
     }
 
     try out.print(
