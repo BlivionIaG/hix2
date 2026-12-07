@@ -550,7 +550,7 @@ fn batchedWsVas(ws: *const BatchedDecodeWorkspace) visit_ops.StageWsVas {
 
 pub fn shouldUseL3Mq(window: u32, shared_prefix_tokens: u32, batch_size: u32, max_pos: u32) bool {
     _ = max_pos;
-    return (window == 0) and (shared_prefix_tokens >= 256) and (batch_size >= 2) and (batch_size <= 8);
+    return (window == 0) and (shared_prefix_tokens >= 32768) and (batch_size >= 2) and (batch_size <= 8);
 }
 
 fn submitVisitPreD1(
@@ -1738,11 +1738,12 @@ test "batched decode ABI sizes match C header" {
 }
 
 test "shouldUseL3Mq crossover gate policy" {
-    try std.testing.expect(!shouldUseL3Mq(128, 1024, 4, 2048));
-    try std.testing.expect(!shouldUseL3Mq(0, 255, 4, 2048));
-    try std.testing.expect(!shouldUseL3Mq(0, 256, 1, 2048));
-    try std.testing.expect(!shouldUseL3Mq(0, 256, 9, 2048));
-    try std.testing.expect(shouldUseL3Mq(0, 256, 2, 2048));
-    try std.testing.expect(shouldUseL3Mq(0, 1024, 4, 2048));
-    try std.testing.expect(shouldUseL3Mq(0, 16384, 8, 16384));
+    try std.testing.expect(!shouldUseL3Mq(128, 65536, 4, 65536));
+    try std.testing.expect(!shouldUseL3Mq(0, 16384, 8, 16384));
+    try std.testing.expect(!shouldUseL3Mq(0, 32767, 4, 32768));
+    try std.testing.expect(!shouldUseL3Mq(0, 32768, 1, 32768));
+    try std.testing.expect(!shouldUseL3Mq(0, 32768, 9, 32768));
+    try std.testing.expect(shouldUseL3Mq(0, 32768, 2, 32768));
+    try std.testing.expect(shouldUseL3Mq(0, 65536, 4, 65536));
+    try std.testing.expect(shouldUseL3Mq(0, 131072, 8, 131072));
 }
