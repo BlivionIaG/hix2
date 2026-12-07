@@ -210,7 +210,21 @@ pub const Qwen4Engine = struct {
         const kernels = try types.loadQwen4KernelsForDev(allocator, io, device, hsaco_dir, 0);
         const drain_sig = try device.allocSignal(0);
         errdefer device.freeSignal(0, drain_sig);
-        var w_r0 = try weights.Qwen4Weights.initFromPackSharded(allocator, device, 0, mem_kind, pack_path, cfg, tp_world, 0);
+        const moe_dp_r0: ?[]u8 = if (tp_world > 1 and cfg.moe_offload_disk_path != null)
+            try std.fmt.allocPrint(allocator, "{s}.r0", .{cfg.moe_offload_disk_path.?})
+        else
+            null;
+        defer if (moe_dp_r0) |p| allocator.free(p);
+        const kv_dp_r0: ?[]u8 = if (tp_world > 1 and cfg.kv_offload_disk_path != null)
+            try std.fmt.allocPrint(allocator, "{s}.r0", .{cfg.kv_offload_disk_path.?})
+        else
+            null;
+        defer if (kv_dp_r0) |p| allocator.free(p);
+        var cfg_r0 = cfg;
+        if (moe_dp_r0) |p| cfg_r0.moe_offload_disk_path = p;
+        if (kv_dp_r0) |p| cfg_r0.kv_offload_disk_path = p;
+
+        var w_r0 = try weights.Qwen4Weights.initFromPackSharded(allocator, device, 0, mem_kind, pack_path, cfg_r0, tp_world, 0);
         errdefer w_r0.deinit();
 
         var disk_ple_reader: ?ngram.DiskPleReader = null;
@@ -284,7 +298,7 @@ pub const Qwen4Engine = struct {
         errdefer allocator.free(snaps);
         @memset(snaps, weights.Qwen4SnapSlot{});
 
-        var r0 = try weights.initRankResources(allocator, device, 0, mem_kind, &w_r0, cfg, tp_world, use_qsa_ws);
+        var r0 = try weights.initRankResources(allocator, device, 0, mem_kind, &w_r0, cfg_r0, tp_world, use_qsa_ws);
         errdefer r0.deinitAll(allocator, device);
 
         var qsa_ws_opt: ?qsa_ws.QsaWsRuntime = if (use_qsa_ws) blk: {
@@ -377,9 +391,23 @@ pub const Qwen4Engine = struct {
                 const rdrain = try device.allocSignal(dev_idx);
                 errdefer device.freeSignal(dev_idx, rdrain);
                 const rk = try types.loadQwen4KernelsForDev(allocator, io, device, hsaco_dir, dev_idx);
-                var rw = try weights.Qwen4Weights.initFromPackSharded(allocator, device, dev_idx, mem_kind, pack_path, cfg, tp_world, @intCast(r));
+                const moe_dp_r: ?[]u8 = if (cfg.moe_offload_disk_path) |dp|
+                    try std.fmt.allocPrint(allocator, "{s}.r{d}", .{ dp, r })
+                else
+                    null;
+                defer if (moe_dp_r) |p| allocator.free(p);
+                const kv_dp_r: ?[]u8 = if (cfg.kv_offload_disk_path) |dp|
+                    try std.fmt.allocPrint(allocator, "{s}.r{d}", .{ dp, r })
+                else
+                    null;
+                defer if (kv_dp_r) |p| allocator.free(p);
+                var cfg_r = cfg;
+                if (moe_dp_r) |p| cfg_r.moe_offload_disk_path = p;
+                if (kv_dp_r) |p| cfg_r.kv_offload_disk_path = p;
+
+                var rw = try weights.Qwen4Weights.initFromPackSharded(allocator, device, dev_idx, mem_kind, pack_path, cfg_r, tp_world, @intCast(r));
                 errdefer rw.deinit();
-                var rr = try weights.initRankResources(allocator, device, dev_idx, mem_kind, &rw, cfg, tp_world, false);
+                var rr = try weights.initRankResources(allocator, device, dev_idx, mem_kind, &rw, cfg_r, tp_world, false);
                 errdefer rr.deinitAll(allocator, device);
                 const rsnaps = try allocator.alloc(weights.Qwen4PrefixSnapshot, snap_n);
                 @memset(rsnaps, weights.Qwen4PrefixSnapshot{});

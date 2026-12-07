@@ -124,12 +124,13 @@ pub const KvOffloadStore = struct {
         if (fd_opt == null) {
             if (cfg.disk_path) |dp| {
                 const pz = try allocator.allocSentinel(u8, dp.len, 0);
-                path_z_opt = pz;
+                errdefer if (path_z_opt == null) allocator.free(pz);
                 @memcpy(pz, dp);
                 const opened = try vpage.openDirectOrBuffered(pz.ptr);
                 fd_opt = opened.fd;
                 disk_direct = opened.direct;
                 owns_fd = true;
+                path_z_opt = pz;
             }
         }
 

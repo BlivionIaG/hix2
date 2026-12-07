@@ -284,6 +284,17 @@ def run_check(args: argparse.Namespace, repo_root: Path) -> int:
     return 0
 
 
+def detect_contract_args(bpath: Path, gpu: int, cwd: Path) -> List[str]:
+    try:
+        proc = subprocess.run([str(bpath), "--help"], cwd=str(cwd), capture_output=True, text=True, check=False)
+        help_text = (proc.stdout or "") + (proc.stderr or "")
+        if "hix2 test " in help_text:
+            return ["test", "contract", "--backend", "kfd", "--gpus", str(gpu), "--iters", "10"]
+    except OSError:
+        pass
+    return ["--contract", "--backend", "kfd", "--gpus", str(gpu), "--iters", "10"]
+
+
 def run_abba(args: argparse.Namespace, repo_root: Path) -> int:
     base_bin = Path(args.base_bin)
     head_bin = Path(args.head_bin)
@@ -291,11 +302,9 @@ def run_abba(args: argparse.Namespace, repo_root: Path) -> int:
     results: Dict[str, List[Dict[Tuple[str, int], Dict[str, float]]]] = {"base": [], "head": []}
 
     for idx, (tag, bpath) in enumerate(order, start=1):
-        print(f"[abba {idx}/4] running {tag}: {bpath} test contract --backend kfd --gpus {args.gpu}")
-        _, out = run_cmd(
-            [str(bpath), "test", "contract", "--backend", "kfd", "--gpus", str(args.gpu), "--iters", "10"],
-            cwd=repo_root,
-        )
+        cmd_args = detect_contract_args(bpath, args.gpu, repo_root)
+        print(f"[abba {idx}/4] running {tag}: {bpath} {' '.join(cmd_args)}")
+        _, out = run_cmd([str(bpath)] + cmd_args, cwd=repo_root)
         parsed = parse_smoke_output(out)
         if parsed["evict_delta"] != 0 or parsed["zero_rocm"] is not True:
             raise SystemExit(

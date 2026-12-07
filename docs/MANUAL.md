@@ -76,7 +76,16 @@ Stream-repack a checkpoint once into a `128 B`-aligned single-copy `.hix2pack` f
 
 ### Single-Copy HI2 Weights & Auto-Selected Optimizations
 
-`hix2` always stores **one** quantized HI2 weight copy (`w_i3`, `w_i4`, `w_i2` in K-first SoA layout) on disk and in VRAM, reclaiming ~10+ GiB compared to maintaining a separate byte-lane-shuffled copy for INT8 prefill. Older dual-copy `.hix2pack` files already on disk remain supported: the loader automatically strips legacy `w_i*_i8` slabs on load (and during TP slicing) while preserving `row_scale_i8` (`4 B/row`). All fast-path optimizations (persistent CU-sized megakernel, AQL graphs, VCN 3.0/4.0 JPEG/MJPEG decode, DSpark speculation, INT8 MoE prefill, MoE lookahead, and RAM/disk offload when VRAM is exceeded) are automatically engaged from model & hardware telemetry.
+`hix2` always stores **one** quantized HI2 weight copy (`w_i3`, `w_i4`, `w_i2` in K-first SoA layout) on disk and in VRAM, reclaiming ~10+ GiB compared to maintaining a separate byte-lane-shuffled copy for INT8 prefill. Older dual-copy `.hix2pack` files already on disk remain supported: the loader automatically strips legacy `w_i*_i8` slabs on load (and during TP slicing) while preserving `row_scale_i8` (`4 B/row`). All fast-path optimizations (persistent CU-sized megakernel, AQL graphs, VCN 3.0/4.0 JPEG/MJPEG decode, DSpark speculation, INT8 MoE prefill, MoE lookahead, and host RAM + disk offload when VRAM is exceeded on Inkling2/Qwen4) are automatically engaged from model & hardware telemetry. KV disk spill requires **both** `--ram-budget-mb` (`> 0`) and `--spill-dir`: passing `--spill-dir` with `--ram-budget-mb 0` leaves KV disk spill disabled (`--ram-budget-mb 8192 --spill-dir /mnt/spill` enables Tier-3 KV and MoE spill inside a private per-instance subdirectory).
+
+```bash
+# Enable host RAM + disk spill under VRAM pressure (Inkling2 / Qwen4)
+./zig-out/bin/hix2 \
+  serve BlivionIaG/Qwen3.5-35B-A3B \
+  --gpus 0 \
+  --ram-budget-mb 8192 \
+  --spill-dir /mnt/spill
+```
 
 ### Serve with Auto-Fitted Model Context (`1,048,576` Max)
 
@@ -148,8 +157,8 @@ docker run --rm -p 8000:8000 \
 | `--max-active-seqs <n>` | — | `8` | `1..64` | Max concurrent active scheduler slots |
 | `--kv-cache <mode>` | — | `auto` | `auto` \| `fp16` \| `int8` | KV cache precision (`int8` for Inkling2, `fp16` for Qwen4 when `auto`) |
 | `--gpu-memory-utilization <f>` | — | `0.90` | `0.10..0.98` | Fraction of GPU VRAM budget used by auto-sizing |
-| `--ram-budget-mb <n>` | — | `0` | MiB | Host RAM offload budget for KV/MoE spilling |
-| `--spill-dir <dir>` | — | `null` | dir path | Directory for automatic KV/MoE disk spill files |
+| `--ram-budget-mb <n>` | — | `0` | MiB | Host RAM offload budget (Inkling2/Qwen4; required `>0` with `--spill-dir` for KV disk spill) |
+| `--spill-dir <dir>` | — | `null` | dir path | Parent directory for private per-instance KV/MoE disk spill files (Inkling2/Qwen4; rejected by `lfm3_omni`) |
 
 ### `hix2 pack <model-dir> [out.hix2pack]`
 
@@ -170,15 +179,15 @@ Repacks a HuggingFace safetensors directory into a `128 B`-aligned `.hix2pack` f
 
 ### Multimodal Image & Video Inputs
 
-- **JPEG / MJPEG Zero-Copy Path (`--vcn auto`, default):**
+- **JPEG / MJPEG Zero-Copy Path (`auto` when `/dev/dri/renderD*` VCN is available):**
   - Baseline YCbCr 4:2:0 or grayscale JPEG (`image_url`) and MJPEG (`data:video/x-motion-jpeg;base64,...` or `data:video/mjpeg;base64,...` in `video_url` / `video`) skip CPU pixel decode (`vcn.parseJpegHeader` / `vcn.splitMjpegFrames`) and stream through a double-buffered `VcnVisionPool` (2 reusable DRM bitstream/IB/VRAM BO slots with cached `AMDKFD_IOC_IMPORT_DMABUF` mappings and pipelined `VCN_JPEG` + Queue 1 `hix2_vit_nv12_to_cells` dispatch into the 23-block ViT).
-- **Non-JPEG / Frame-List Path (`--vcn off` or PNG/BMP/PPM):**
-  - PNG, BMP, and PPM images (and `video_url.frames` / `video.frames` arrays of non-JPEG frame data URIs) decode on host, upload via a reusable `host_pinned` staging buffer, and pack on GPU with the Wave32 `hix2_vit_rgb_to_cells` kernel. With `--vcn off`, baseline JPEG/MJPEG inputs return `Unsupported` (no CPU software JPEG decoder is shipped).
+- **Non-JPEG / Frame-List / CPU-Fallback Path:**
+  - PNG, BMP, and PPM images (and `video_url.frames` / `video.frames` arrays of non-JPEG frame data URIs) decode on host, upload via a reusable `host_pinned` staging buffer, and pack on GPU with the Wave32 `hix2_vit_rgb_to_cells` kernel. If VCN is unavailable on a host without `/dev/dri/renderD*`, image decode falls back cleanly on host.
 
 ### Structured HTTP Errors & Disconnect Cancellation
 
-- Malformed JSON / oversized headers (`> --max-header-kb`): **`400 Bad Request`**
-- Payload exceeding `--max-body-mb`: **`413 Content Too Large`**
+- Malformed JSON / oversized headers (`> MAX_HEADER_BYTES` = 64 KiB): **`400 Bad Request`**
+- Payload exceeding `MAX_BODY_BYTES` (64 MiB): **`413 Content Too Large`**
 - Corrupt base64 or unsupported image/video payload: **`422 Unprocessable Entity`**
 - Execution failure: **`500 Internal Server Error`**
 - Mid-stream SSE client disconnect (`EPOLLRDHUP`) immediately cancels the active request slot (`cancelRequest`) and frees its KV/SWA blocks.
@@ -205,7 +214,7 @@ Run any diagnostic or benchmark target via `hix2 test <suite...> --gpus <N>` or 
 | `bench decode-l3` | Isolated `128K` L3 multi-query shared-prefix & DSpark verify benchmark | `--gpus` |
 | `test vision` | VCN 3.0/4.0 probe, ViT parity, `rgb_to_cells`, `vcn_jpeg_dmabuf_vit` | `--gpus` |
 | `test spec` | CPU FP64, closed-loop lossless DSpark verify (`16/16`) | `--gpus` |
-| `bench sched` | Continuous batcher + RadixTree + VRAM prefix snapshots (`TP=1,2,4`) | `--gpus <N|csv>` |
+| `bench sched` | Continuous batcher + RadixTree + VRAM prefix snapshots (`TP=1,2,4`) | `--gpus <N\|csv>` |
 | `test server` | End-to-end `io_uring` HTTP/SSE loopback test (`10/10` checks) | `--gpus` + serve/model options |
 | `test p2p` | Push-only cross-GPU BAR all-reduce + P2P argmax stress test | `--gpus <csv>` |
 | `test tp` | Multi-GPU `TP=2,4` synthetic/real decode parity & latency | `--gpus <csv>`, `--model` |
