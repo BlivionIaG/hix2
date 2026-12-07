@@ -8,6 +8,8 @@ pub const SamplingParams = struct {
     top_k: u32 = 0,
     seed: u64 = 0,
     stream: bool = false,
+    /// Speech output (LFM3-Omni): 0 = text only, 1 = interleaved text + audio, 2 = audio only (TTS).
+    speech: u8 = 0,
 };
 
 pub fn randU01FromSeed(seed: u64, step: u64) f32 {

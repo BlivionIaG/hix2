@@ -17,11 +17,25 @@ pub const ModelInfo = struct {
     vision_max_cells: usize = 0,
     vision_max_images: usize = 0,
     has_vcn: bool = false,
+    /// When set, the server expands each image to `vision_start`, N image tokens, `vision_end` with N from this hook
+    /// (width, height in pixels) instead of the ViT cell count.
+    image_token_count: ?*const fn (width: u32, height: u32) u32 = null,
+    /// Audio input: `<|content_audio|>` expands to `vision_start`, N `audio_token_id`s (N from this hook, in 16 kHz
+    /// samples), `vision_end`. Null = the model takes no audio.
+    audio_token_count: ?*const fn (n_samples: usize) u32 = null,
+    audio_token_id: u32 = 0,
+    vision_start_id: u32 = 0,
+    vision_end_id: u32 = 0,
 };
 
 pub const TokenDelta = struct {
     req_id: u64,
     token_id: u32,
+    /// False for slots that carry no text (speech frames, control tokens).
+    emit_text: bool = true,
+    /// 24 kHz mono PCM16 chunk produced by this slot; owned by the receiver (allocated with the allocator passed to
+    /// `takeDeltas`).
+    audio: ?[]i16 = null,
     finished: bool,
     finish_reason: []const u8,
     prompt_tokens: usize,

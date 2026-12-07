@@ -32,6 +32,15 @@ pub const DType = enum {
         if (std.mem.eql(u8, s, "BOOL")) return .bool_t;
         return error.UnsupportedDType;
     }
+
+    pub fn byteSize(self: DType) usize {
+        return switch (self) {
+            .i8, .u8, .bool_t => 1,
+            .f16, .bf16, .i16, .u16 => 2,
+            .f32, .i32, .u32 => 4,
+            .f64, .i64, .u64 => 8,
+        };
+    }
 };
 
 pub const TensorMeta = struct {

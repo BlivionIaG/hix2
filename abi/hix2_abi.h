@@ -5,5 +5,6 @@
 #include "hix2_quant_abi.h"
 #include "hix2_inkling2_abi.h"
 #include "hix2_qwen4_abi.h"
+#include "hix2_lfm3_abi.h"
 
 #endif /* HIX2_ABI_H */

@@ -2,6 +2,8 @@ const std = @import("std");
 const util = @import("util");
 const model_config = @import("../loader/model_config.zig");
 const mm = @import("multimodal_decode.zig");
+const video_group = @import("video_group.zig");
+const video_container = @import("video_container.zig");
 const vcn = @import("../hal/vcn.zig");
 
 pub const SamplingParams = util.sampling.SamplingParams;
@@ -86,9 +88,56 @@ fn jsonFloat(v: std.json.Value) ?f32 {
     };
 }
 
+/// Decode a base64 WAV clip into an audio item and add its `<|content_audio|>` marker.
+fn appendAudioBase64(
+    allocator: std.mem.Allocator,
+    b64: []const u8,
+    prompt_out: *std.ArrayList(u8),
+    imgs_out: *std.ArrayList(mm.DecodedImage),
+) !void {
+    const raw = mm.decodeBase64(allocator, b64) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidMediaPayload,
+    };
+    defer allocator.free(raw);
+    const pcm = mm.decodeWav(allocator, raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidMediaPayload,
+    };
+    errdefer allocator.free(pcm);
+    try imgs_out.append(allocator, .{ .allocator = allocator, .width = 0, .height = 0, .rgb = &.{}, .audio_f32 = pcm });
+    try prompt_out.appendSlice(allocator, "<|content_audio|>");
+}
+
+/// Options of a `video` / `video_url` content part.
+const VideoOpts = struct { fps: f32 = 0, audio: bool = true, container: bool = false };
+
+/// `container`: video files are only understood by templates that group frames (LFM3); `audio` follows the soundtrack flag.
+fn videoOpts(template: ChatTemplate, obj: std.json.ObjectMap) VideoOpts {
+    var o = VideoOpts{ .fps = jsonFps(obj.get("fps")), .container = template == .lfm3 };
+    if (obj.get("use_audio_in_video")) |v| if (v == .bool) {
+        o.audio = v.bool;
+    };
+    return o;
+}
+
+/// Marks the images appended since `start` as frames of one video clip (grouped later for models that pair frames).
+fn tagClip(imgs_out: *std.ArrayList(mm.DecodedImage), start: usize, fps: f32) void {
+    for (imgs_out.items[start..]) |*im| {
+        im.clip = @intCast(start + 1);
+        im.clip_fps = fps;
+    }
+}
+
+fn jsonFps(v: ?std.json.Value) f32 {
+    const x = v orelse return 0;
+    return if (jsonFloat(x)) |f| @floatCast(@max(f, 0)) else 0;
+}
+
 fn appendImageDataUri(
     allocator: std.mem.Allocator,
     uri: []const u8,
+    vopts: VideoOpts,
     prompt_out: *std.ArrayList(u8),
     imgs_out: *std.ArrayList(mm.DecodedImage),
     opts: ParseOpts,
@@ -101,9 +150,20 @@ fn appendImageDataUri(
             else => return error.InvalidMediaPayload,
         };
         defer allocator.free(raw);
-        const frames = try vcn.splitMjpegFrames(allocator, raw, 32);
+        // `data:video/x-motion-jpeg;fps=30;base64,...`: the clip's source frame rate (enables long clips + timestamps)
+        const header = uri[0 .. std.mem.indexOfScalar(u8, uri, ',') orelse uri.len];
+        var fps: f32 = 0;
+        if (std.mem.indexOf(u8, header, "fps=")) |p| {
+            const tail = header[p + 4 ..];
+            const e = std.mem.indexOfScalar(u8, tail, ';') orelse tail.len;
+            fps = std.fmt.parseFloat(f32, tail[0..e]) catch 0;
+        }
+        if (vopts.fps > 0) fps = vopts.fps;
+        const frames = try vcn.splitMjpegFrames(allocator, raw, if (fps > 0) 1200 else 32);
         defer allocator.free(frames);
         if (frames.len == 0) return error.InvalidMediaPayload;
+        const start = imgs_out.items.len;
+        defer tagClip(imgs_out, start, fps);
         for (frames) |frame| {
             const img = mm.decodeImageBytesOpts(allocator, frame, opts.allow_vcn_defer) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -114,12 +174,18 @@ fn appendImageDataUri(
         }
         return;
     }
-    if (std.mem.startsWith(u8, uri, "data:video/")) return error.UnsupportedMediaType;
+    const is_video_uri = std.mem.startsWith(u8, uri, "data:video/");
+    if (is_video_uri and !(std.mem.startsWith(u8, uri, "data:video/mp4") or std.mem.startsWith(u8, uri, "data:video/quicktime") or std.mem.startsWith(u8, uri, "data:video/x-m4v"))) return error.UnsupportedMediaType;
     const raw = mm.parseDataUri(allocator, uri) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidMediaPayload,
     };
     defer allocator.free(raw);
+    if (is_video_uri) {
+        if (!vopts.container or !video_container.isContainer(raw)) return error.UnsupportedMediaType;
+        try video_container.append(allocator, raw, .{ .fps = vopts.fps, .audio = vopts.audio, .allow_vcn_defer = opts.allow_vcn_defer }, prompt_out, imgs_out);
+        return;
+    }
     const img = mm.decodeImageBytesOpts(allocator, raw, opts.allow_vcn_defer) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnsupportedImageFormat,
@@ -136,17 +202,20 @@ fn appendImageDataUri(
 fn appendMediaFramesFromArray(
     allocator: std.mem.Allocator,
     items: []const std.json.Value,
+    fps: f32,
     prompt_out: *std.ArrayList(u8),
     imgs_out: *std.ArrayList(mm.DecodedImage),
     opts: ParseOpts,
 ) !void {
+    const start = imgs_out.items.len;
+    defer tagClip(imgs_out, start, fps);
     for (items) |fv| {
         const uri: []const u8 = switch (fv) {
             .string => |s| s,
             .object => |fo| if (fo.get("url")) |uv| (if (uv == .string) uv.string else "") else "",
             else => "",
         };
-        try appendImageDataUri(allocator, uri, prompt_out, imgs_out, opts);
+        try appendImageDataUri(allocator, uri, .{}, prompt_out, imgs_out, opts);
     }
 }
 
@@ -181,43 +250,63 @@ fn appendContentValue(
                         .string => |s| s,
                         else => "",
                     };
-                    try appendImageDataUri(allocator, url, prompt_out, imgs_out, opts);
+                    try appendImageDataUri(allocator, url, .{}, prompt_out, imgs_out, opts);
+                } else if (std.mem.eql(u8, ptype, "input_audio")) {
+                    // OpenAI: {"type":"input_audio","input_audio":{"data":"<base64>","format":"wav"}}
+                    if (obj.get("input_audio")) |ia| {
+                        if (ia == .object) {
+                            if (ia.object.get("data")) |dv| {
+                                if (dv == .string) try appendAudioBase64(allocator, dv.string, prompt_out, imgs_out);
+                            }
+                        }
+                    }
+                } else if (std.mem.eql(u8, ptype, "audio_url")) {
+                    if (obj.get("audio_url")) |au| {
+                        const url = switch (au) {
+                            .object => |ao| if (ao.get("url")) |uv| (if (uv == .string) uv.string else "") else "",
+                            .string => |s| s,
+                            else => "",
+                        };
+                        const comma = std.mem.indexOfScalar(u8, url, ',') orelse return error.InvalidMediaPayload;
+                        if (!std.mem.startsWith(u8, url, "data:audio/")) return error.UnsupportedMediaType;
+                        try appendAudioBase64(allocator, url[comma + 1 ..], prompt_out, imgs_out);
+                    }
                 } else if (std.mem.eql(u8, ptype, "video_url")) {
                     if (!opts.supports_vision) return error.VisionNotSupportedYet;
                     if (obj.get("video_url")) |vu| {
                         switch (vu) {
-                            .string => |s| try appendImageDataUri(allocator, s, prompt_out, imgs_out, opts),
+                            .string => |s| try appendImageDataUri(allocator, s, videoOpts(opts.template, obj), prompt_out, imgs_out, opts),
                             .object => |vo| {
                                 if (vo.get("frames")) |fv| {
                                     if (fv != .array or fv.array.items.len == 0) return error.InvalidDataUri;
-                                    try appendMediaFramesFromArray(allocator, fv.array.items, prompt_out, imgs_out, opts);
+                                    try appendMediaFramesFromArray(allocator, fv.array.items, jsonFps(vo.get("fps")), prompt_out, imgs_out, opts);
                                 } else if (vo.get("url")) |uv| {
                                     if (uv != .string) return error.InvalidDataUri;
-                                    try appendImageDataUri(allocator, uv.string, prompt_out, imgs_out, opts);
+                                    try appendImageDataUri(allocator, uv.string, videoOpts(opts.template, vo), prompt_out, imgs_out, opts);
                                 } else return error.InvalidDataUri;
                             },
                             else => return error.InvalidDataUri,
                         }
                     } else if (obj.get("frames")) |fv| {
                         if (fv != .array or fv.array.items.len == 0) return error.InvalidDataUri;
-                        try appendMediaFramesFromArray(allocator, fv.array.items, prompt_out, imgs_out, opts);
+                        try appendMediaFramesFromArray(allocator, fv.array.items, jsonFps(obj.get("fps")), prompt_out, imgs_out, opts);
                     } else return error.InvalidDataUri;
                 } else if (std.mem.eql(u8, ptype, "video")) {
                     if (!opts.supports_vision) return error.VisionNotSupportedYet;
                     if (obj.get("frames")) |fv| {
                         if (fv != .array or fv.array.items.len == 0) return error.InvalidDataUri;
-                        try appendMediaFramesFromArray(allocator, fv.array.items, prompt_out, imgs_out, opts);
+                        try appendMediaFramesFromArray(allocator, fv.array.items, jsonFps(obj.get("fps")), prompt_out, imgs_out, opts);
                     } else if (obj.get("video")) |vv| {
                         switch (vv) {
-                            .string => |s| try appendImageDataUri(allocator, s, prompt_out, imgs_out, opts),
-                            .array => |va| try appendMediaFramesFromArray(allocator, va.items, prompt_out, imgs_out, opts),
+                            .string => |s| try appendImageDataUri(allocator, s, videoOpts(opts.template, obj), prompt_out, imgs_out, opts),
+                            .array => |va| try appendMediaFramesFromArray(allocator, va.items, jsonFps(obj.get("fps")), prompt_out, imgs_out, opts),
                             .object => |vo| {
                                 if (vo.get("frames")) |fv| {
                                     if (fv != .array or fv.array.items.len == 0) return error.InvalidDataUri;
-                                    try appendMediaFramesFromArray(allocator, fv.array.items, prompt_out, imgs_out, opts);
+                                    try appendMediaFramesFromArray(allocator, fv.array.items, jsonFps(vo.get("fps")), prompt_out, imgs_out, opts);
                                 } else if (vo.get("url")) |uv| {
                                     if (uv != .string) return error.InvalidDataUri;
-                                    try appendImageDataUri(allocator, uv.string, prompt_out, imgs_out, opts);
+                                    try appendImageDataUri(allocator, uv.string, videoOpts(opts.template, vo), prompt_out, imgs_out, opts);
                                 } else return error.InvalidDataUri;
                             },
                             else => return error.InvalidDataUri,
@@ -263,11 +352,11 @@ fn appendChatTurn(
 ) !void {
     const start_tag = switch (opts.template) {
         .inkling2 => "<|start|>",
-        .chatml => "<|im_start|>",
+        .chatml, .lfm3 => "<|im_start|>",
     };
     const end_tag = switch (opts.template) {
         .inkling2 => "<|end|>\n",
-        .chatml => "<|im_end|>\n",
+        .chatml, .lfm3 => "<|im_end|>\n",
     };
     try prompt.appendSlice(allocator, start_tag);
     try prompt.appendSlice(allocator, role);
@@ -282,7 +371,14 @@ fn appendChatAssistantPrefix(allocator: std.mem.Allocator, prompt: *std.ArrayLis
     try prompt.appendSlice(allocator, switch (template) {
         .inkling2 => "<|start|>assistant\n",
         .chatml => "<|im_start|>assistant\n",
+        // LFM3 is non-reasoning: every assistant turn opens with an empty think block.
+        .lfm3 => "<|im_start|>assistant\n<think></think>",
     });
+}
+
+/// Text emitted once before the first turn (LFM3's template starts with the BOS token).
+fn appendChatPromptPrefix(allocator: std.mem.Allocator, prompt: *std.ArrayList(u8), template: ChatTemplate) !void {
+    if (template == .lfm3) try prompt.appendSlice(allocator, "<|startoftext|>");
 }
 
 pub const ParseOpts = struct {
@@ -398,21 +494,63 @@ pub fn parseApiRequestWithOpts(
             }
         },
         .chat_completions => {
+            try appendChatPromptPrefix(allocator, &prompt, template);
+            // Speech output (LFM3-Omni): `modalities` ["text","audio"] = interleaved, ["audio"] = TTS; the system prompt
+            // and an opening marker token select the mode (modeling_lfm3_omni `generate`).
+            var speech_sys: []const u8 = "";
+            var speech_marker: []const u8 = "";
+            if (template == .lfm3) {
+                if (root.get("modalities")) |mv| if (mv == .array) {
+                    var has_audio = false;
+                    var has_text = false;
+                    for (mv.array.items) |it| if (it == .string) {
+                        if (std.mem.eql(u8, it.string, "audio")) has_audio = true;
+                        if (std.mem.eql(u8, it.string, "text")) has_text = true;
+                    };
+                    if (has_audio) {
+                        sampling.speech = if (has_text) 1 else 2;
+                        var male = false;
+                        if (root.get("audio")) |av| if (av == .object) if (av.object.get("voice")) |vv| if (vv == .string) {
+                            male = std.mem.indexOf(u8, vv.string, "male") != null and std.mem.indexOf(u8, vv.string, "female") == null;
+                        };
+                        speech_sys = if (has_text) "Respond with interleaved text and audio." else if (male) "Perform TTS in American English using a male voice." else "Perform TTS in American English using a female voice.";
+                        speech_marker = if (has_text) "<|mixed_start|>" else "<|audio_start|>";
+                    }
+                };
+            }
             if (root.get("messages")) |msgs_v| {
                 if (msgs_v == .array) {
+                    var first = true;
                     for (msgs_v.array.items) |msg_v| {
                         const m_obj = switch (msg_v) {
                             .object => |o| o,
                             else => continue,
                         };
                         const role = if (m_obj.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
+                        if (first and speech_sys.len > 0) {
+                            if (std.mem.eql(u8, role, "system") and m_obj.get("content") != null and m_obj.get("content").? == .string) {
+                                try prompt.appendSlice(allocator, "<|im_start|>system\n");
+                                try prompt.appendSlice(allocator, m_obj.get("content").?.string);
+                                try prompt.append(allocator, '\n');
+                                try prompt.appendSlice(allocator, speech_sys);
+                                try prompt.appendSlice(allocator, "<|im_end|>\n");
+                                first = false;
+                                continue;
+                            }
+                            try prompt.appendSlice(allocator, "<|im_start|>system\n");
+                            try prompt.appendSlice(allocator, speech_sys);
+                            try prompt.appendSlice(allocator, "<|im_end|>\n");
+                        }
+                        first = false;
                         try appendChatTurn(allocator, &prompt, role, m_obj.get("content"), &images, opts);
                     }
                     try appendChatAssistantPrefix(allocator, &prompt, template);
+                    try prompt.appendSlice(allocator, speech_marker);
                 }
             }
         },
         .anthropic_messages => {
+            try appendChatPromptPrefix(allocator, &prompt, template);
             if (root.get("system")) |sys_v| {
                 try appendChatTurn(allocator, &prompt, "system", sys_v, &images, opts);
             }
@@ -433,6 +571,7 @@ pub fn parseApiRequestWithOpts(
         else => {},
     }
 
+    if (template == .lfm3) try video_group.group(allocator, &prompt, &images);
     return .{
         .allocator = allocator,
         .route = route,
@@ -596,6 +735,80 @@ pub fn formatCompletionJson(
         ",\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n",
         .{ finish_reason, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens },
     ));
+    return try out.toOwnedSlice(allocator);
+}
+
+/// 24 kHz mono 16-bit RIFF/WAVE header for `n_samples` samples.
+pub fn wavHeader(n_samples: usize, rate: u32) [44]u8 {
+    var h: [44]u8 = undefined;
+    const data: u32 = @intCast(n_samples * 2);
+    @memcpy(h[0..4], "RIFF");
+    std.mem.writeInt(u32, h[4..8], 36 + data, .little);
+    @memcpy(h[8..16], "WAVEfmt ");
+    std.mem.writeInt(u32, h[16..20], 16, .little);
+    std.mem.writeInt(u16, h[20..22], 1, .little);
+    std.mem.writeInt(u16, h[22..24], 1, .little);
+    std.mem.writeInt(u32, h[24..28], rate, .little);
+    std.mem.writeInt(u32, h[28..32], rate * 2, .little);
+    std.mem.writeInt(u16, h[32..34], 2, .little);
+    std.mem.writeInt(u16, h[34..36], 16, .little);
+    @memcpy(h[36..40], "data");
+    std.mem.writeInt(u32, h[40..44], data, .little);
+    return h;
+}
+
+fn appendBase64(allocator: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
+    const n = std.base64.standard.Encoder.calcSize(bytes.len);
+    const start = out.items.len;
+    try out.resize(allocator, start + n);
+    _ = std.base64.standard.Encoder.encode(out.items[start..], bytes);
+}
+
+/// Chat completion with spoken output: `message.audio` carries the transcript and the base64 WAV (24 kHz mono).
+pub fn formatChatCompletionAudioJson(
+    allocator: std.mem.Allocator,
+    req_id: u64,
+    model_name: []const u8,
+    text: []const u8,
+    pcm16: []const u8,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    finish_reason: []const u8,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "{{\"id\":\"chatcmpl-hix2-{d}\",\"object\":\"chat.completion\",\"model\":", .{req_id}));
+    try appendJsonEscaped(allocator, &out, model_name);
+    try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+    try appendJsonEscaped(allocator, &out, text);
+    try out.appendSlice(allocator, ",\"audio\":{\"format\":\"wav\",\"sample_rate\":24000,\"transcript\":");
+    try appendJsonEscaped(allocator, &out, text);
+    try out.appendSlice(allocator, ",\"data\":\"");
+    const hdr = wavHeader(pcm16.len / 2, 24000);
+    var wav = std.ArrayList(u8).empty;
+    defer wav.deinit(allocator);
+    try wav.appendSlice(allocator, &hdr);
+    try wav.appendSlice(allocator, pcm16);
+    try appendBase64(allocator, &out, wav.items);
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "\"}}}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n",
+        .{ finish_reason, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens },
+    ));
+    return try out.toOwnedSlice(allocator);
+}
+
+/// SSE chunk carrying a PCM16 (24 kHz mono, little endian) audio piece, base64 in `delta.audio.data`.
+pub fn formatOpenAiSseAudio(allocator: std.mem.Allocator, req_id: u64, model_name: []const u8, pcm16: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "data: {{\"id\":\"chatcmpl-hix2-{d}\",\"object\":\"chat.completion.chunk\",\"model\":", .{req_id}));
+    try appendJsonEscaped(allocator, &out, model_name);
+    try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"delta\":{\"audio\":{\"format\":\"pcm16\",\"sample_rate\":24000,\"data\":\"");
+    try appendBase64(allocator, &out, pcm16);
+    try out.appendSlice(allocator, "\"}},\"finish_reason\":null}]}\n\n");
     return try out.toOwnedSlice(allocator);
 }
 
@@ -843,6 +1056,12 @@ test "parseApiRequestWithTemplate formats ChatML for OpenAI and Anthropic routes
     );
 
     const ant_body = "{\"model\":\"qwen4-35b\",\"system\":\"Sys\",\"messages\":[{\"role\":\"user\",\"content\":\"Ping\"}]}";
+    var lfm_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", oai_body, "lfm3", .lfm3);
+    defer lfm_req.deinit();
+    try std.testing.expectEqualStrings(
+        "<|startoftext|><|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>",
+        lfm_req.prompt_text,
+    );
     var ant_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/messages", ant_body, "qwen4-35b", .chatml);
     defer ant_req.deinit();
     try std.testing.expectEqualStrings(

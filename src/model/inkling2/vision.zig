@@ -922,7 +922,7 @@ pub const VcnVisionPool = struct {
         self.device.freeSignal(self.dev_idx, self.rgb_sig);
     }
 
-    fn ensureKfdImport(self: *VcnVisionPool, s: usize, view: vcn.DecodedFrameView) !hal.GpuBuf {
+    pub fn ensureKfdImport(self: *VcnVisionPool, s: usize, view: vcn.DecodedFrameView) !hal.GpuBuf {
         if (self.kfd_bufs[s]) |buf| {
             if (self.kfd_gens[s] == view.dst_generation) return buf;
             self.device.freeMem(buf);
