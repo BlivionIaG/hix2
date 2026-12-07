@@ -11,6 +11,70 @@ extern "C" {
 #define HIX2_QWEN4_OUTPUT_GATE_SIG   0u
 #define HIX2_QWEN4_OUTPUT_GATE_SILU  1u
 
+#define HIX2_QWEN4_VIT_EPI_F16            0u
+#define HIX2_QWEN4_VIT_EPI_F16_BIAS       1u
+#define HIX2_QWEN4_VIT_EPI_F16_GELU_TANH  2u
+#define HIX2_QWEN4_VIT_EPI_F16_GELU_EXACT 3u
+#define HIX2_QWEN4_VIT_EPI_F16_BIAS_RESID 4u
+
+struct Hix2Qwen4VitGemmArgs {
+    uint64_t x_va;
+    uint64_t w_va;
+    uint64_t bias_va;
+    uint64_t out_va;
+    uint64_t resid_va;
+    uint32_t m_rows;
+    uint32_t n_cols;
+    uint32_t k_cols;
+    uint32_t epi;
+    uint32_t ldx;
+    uint32_t ldo;
+};
+
+struct Hix2Qwen4VitPosAddArgs {
+    uint64_t h_io_va;
+    uint64_t pos_embed_va;
+    uint64_t bias_va;
+    uint32_t grid_h;
+    uint32_t grid_w;
+    uint32_t grid_side;
+    uint32_t hidden_size;
+    uint32_t merge_size;
+    uint32_t frames;
+};
+
+struct Hix2Qwen4VitQkvRopeArgs {
+    uint64_t qkv_io_va;
+    uint32_t grid_h;
+    uint32_t grid_w;
+    uint32_t tokens_per_frame;
+    uint32_t num_heads;
+    uint32_t head_dim;
+    uint32_t frames;
+    float rope_theta;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4VitAttnArgs {
+    uint64_t qkv_va;
+    uint64_t out_va;
+    uint64_t cu_seqlens_va;
+    uint32_t total_tokens;
+    uint32_t num_segs;
+    uint32_t num_heads;
+    uint32_t head_dim;
+    float scale;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4EmbedInjectArgs {
+    uint64_t x_io_va;
+    uint64_t vis_emb_va;
+    uint64_t dst_pos_va;
+    uint32_t n_vis;
+    uint32_t hidden_size;
+};
+
 struct Hix2Qwen4HcExpandArgs {
     uint64_t x_va;
     uint64_t out_va;
@@ -137,6 +201,9 @@ struct Hix2Qwen4QsaPrepArgs {
     float rope_theta;
     float eps;
     uint32_t kv_mode; /* 0 = HIX2_KV_MODE_FP16, 1 = HIX2_KV_MODE_INT8_PER32 */
+    uint64_t mrope_pos_va;
+    uint32_t mrope_len;
+    int32_t rope_delta;
 };
 
 struct Hix2Qwen4QsaIdxPrepArgs {
@@ -154,6 +221,9 @@ struct Hix2Qwen4QsaIdxPrepArgs {
     uint32_t rotary_dim;
     float rope_theta;
     float eps;
+    uint64_t mrope_pos_va;
+    uint32_t mrope_len;
+    int32_t rope_delta;
 };
 
 struct Hix2Qwen4QsaIdxTopkArgs {
@@ -453,7 +523,8 @@ struct Hix2Qwen4StepPacket {
     uint32_t slot_idx;
     uint32_t use_sparse;
     float softcap;
-    uint32_t pad_cl0[7];
+    int32_t rope_delta;
+    uint32_t pad_cl0[6];
     /* Cacheline 1 (64 bytes): GPU -> Host completion & outputs */
     uint64_t complete_seq;
     uint64_t step_cycles;
@@ -579,6 +650,11 @@ struct Hix2Qwen4MegaLaunchArgs {
 #ifdef __cplusplus
 }
 
+static_assert(sizeof(struct Hix2Qwen4VitGemmArgs) == 64, "Hix2Qwen4VitGemmArgs size");
+static_assert(sizeof(struct Hix2Qwen4VitPosAddArgs) == 48, "Hix2Qwen4VitPosAddArgs size");
+static_assert(sizeof(struct Hix2Qwen4VitQkvRopeArgs) == 40, "Hix2Qwen4VitQkvRopeArgs size");
+static_assert(sizeof(struct Hix2Qwen4VitAttnArgs) == 48, "Hix2Qwen4VitAttnArgs size");
+static_assert(sizeof(struct Hix2Qwen4EmbedInjectArgs) == 32, "Hix2Qwen4EmbedInjectArgs size");
 static_assert(sizeof(struct Hix2Qwen4HcExpandArgs) == 32, "Hix2Qwen4HcExpandArgs size");
 static_assert(sizeof(struct Hix2Qwen4HcNormArgs) == 40, "Hix2Qwen4HcNormArgs size");
 static_assert(sizeof(struct Hix2Qwen4HcSiluDivArgs) == 24, "Hix2Qwen4HcSiluDivArgs size");
@@ -588,8 +664,8 @@ static_assert(sizeof(struct Hix2Qwen4PleGateArgs) == 80, "Hix2Qwen4PleGateArgs s
 static_assert(sizeof(struct Hix2Qwen4PleConvAddArgs) == 64, "Hix2Qwen4PleConvAddArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnConvSiluArgs) == 40, "Hix2Qwen4GdnConvSiluArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnStepArgs) == 104, "Hix2Qwen4GdnStepArgs size");
-static_assert(sizeof(struct Hix2Qwen4QsaPrepArgs) == 112, "Hix2Qwen4QsaPrepArgs size");
-static_assert(sizeof(struct Hix2Qwen4QsaIdxPrepArgs) == 80, "Hix2Qwen4QsaIdxPrepArgs size");
+static_assert(sizeof(struct Hix2Qwen4QsaPrepArgs) == 128, "Hix2Qwen4QsaPrepArgs size");
+static_assert(sizeof(struct Hix2Qwen4QsaIdxPrepArgs) == 96, "Hix2Qwen4QsaIdxPrepArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaIdxTopkArgs) == 72, "Hix2Qwen4QsaIdxTopkArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaAttnArgs) == 104, "Hix2Qwen4QsaAttnArgs size");
 static_assert(sizeof(struct Hix2Qwen4RouterTopk8Args) == 56, "Hix2Qwen4RouterTopk8Args size");

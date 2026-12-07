@@ -88,6 +88,7 @@ pub const CliConfig = struct {
     run_test_hi2v5: bool = false,
     run_test_qwen4: bool = false,
     run_test_qwen4_e2e: bool = false,
+    run_test_qwen4_vision: bool = false,
     run_test_graphs: bool = false,
     run_bench_16k1k: bool = false,
     run_test_qwen4_megakernel: bool = false,
@@ -95,6 +96,8 @@ pub const CliConfig = struct {
     run_test_lfm3: bool = false,
     run_bench_lfm3: bool = false,
     run_test_vektor1: bool = false,
+    qwen4_vision_golden_dir: ?[]const u8 = null,
+    qwen4_vision_model_dir: ?[]const u8 = null,
     lfm3_golden_dir: ?[]const u8 = null,
     lfm3_vision_dir: ?[]const u8 = null,
     lfm3_video_dir: ?[]const u8 = null,
@@ -110,7 +113,7 @@ pub const CliConfig = struct {
             self.run_test_real_qwen4 or self.run_test_p2p or self.run_test_tp or
             self.run_test_ebpf or self.run_test_vpage or self.run_test_kv_offload or
             self.run_test_moe_offload or self.run_test_hi2v5 or self.run_test_qwen4 or
-            self.run_test_qwen4_e2e or self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
+            self.run_test_qwen4_e2e or self.run_test_qwen4_vision or self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
             self.run_test_lfm3 or self.run_bench_lfm3;
     }
 
@@ -496,6 +499,12 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
             c.run_test_qwen4 = true;
         } else if (std.mem.eql(u8, arg, "--test-qwen4-e2e")) {
             c.run_test_qwen4_e2e = true;
+        } else if (std.mem.eql(u8, arg, "--test-qwen4-vision")) {
+            c.run_test_qwen4_vision = true;
+        } else if (std.mem.eql(u8, arg, "--qwen4-vision-golden-dir")) {
+            c.qwen4_vision_golden_dir = arg_it.next() orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--qwen4-vision-model-dir")) {
+            c.qwen4_vision_model_dir = arg_it.next() orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--test-graphs")) {
             c.run_test_graphs = true;
         } else if (std.mem.eql(u8, arg, "--bench-16k1k")) {

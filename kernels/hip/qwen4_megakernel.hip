@@ -711,6 +711,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
         uint32_t use_sparse;
         uint32_t cta;
         float softcap;
+        int32_t rope_delta;
     } s_loop;
 
 #define Q4_PHASE_CTA_TID \
@@ -736,6 +737,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
         s_loop.use_sparse = 0u;
         s_loop.cta = static_cast<uint32_t>(blockIdx.x);
         s_loop.softcap = 0.0f;
+        s_loop.rope_delta = 0;
     }
     __syncthreads();
 
@@ -770,6 +772,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                     s_loop.slot_idx = __hip_atomic_load(&pkt->slot_idx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
                     s_loop.use_sparse = __hip_atomic_load(&pkt->use_sparse, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
                     s_loop.softcap = pkt->softcap;
+                    s_loop.rope_delta = __hip_atomic_load(&pkt->rope_delta, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
                 }
             }
             __syncthreads();
@@ -1294,7 +1297,8 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                         if (work_on) {
                             float r0 = a0 ? hix2_round_f16_f((x0 * inv_rms) * (1.0f + hix2_h_bits2f(nw0))) : 0.0f;
                             float r1 = a1 ? hix2_round_f16_f((x1 * inv_rms) * (1.0f + hix2_h_bits2f(nw1))) : 0.0f;
-                            const uint32_t rope_pos = is_k ? ((pos / R) * R) : pos;
+                            const uint32_t base_pos = is_k ? ((pos / R) * R) : pos;
+                            const uint32_t rope_pos = static_cast<uint32_t>(static_cast<int32_t>(base_pos) + s_loop.rope_delta);
                             apply_partial_neox_rope_128(htid, rope_pos, rot_dim, rope_theta, r0, r1);
                             if (!is_k) {
                                 G_PTR(uint16_t) out_q = reinterpret_cast<G_PTR(uint16_t)>(st->qsa_idx_q_va) + static_cast<uint64_t>(by) * 128u;
@@ -1383,7 +1387,8 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                             if (active) {
                                 float r0 = hix2_round_f16_f((x0 * inv_rms) * (1.0f + hix2_h_bits2f(nw0)));
                                 float r1 = hix2_round_f16_f((x1 * inv_rms) * (1.0f + hix2_h_bits2f(nw1)));
-                                apply_partial_neox_rope_128(htid, pos, rot_dim, rope_theta, r0, r1);
+                                const uint32_t rope_pos = static_cast<uint32_t>(static_cast<int32_t>(pos) + s_loop.rope_delta);
+                                apply_partial_neox_rope_128(htid, rope_pos, rot_dim, rope_theta, r0, r1);
                                 if (is_q) {
                                     const uint32_t h = by;
                                     G_PTR(uint16_t) q_out = reinterpret_cast<G_PTR(uint16_t)>(st->qsa_q_va) + static_cast<uint64_t>(h) * 256u;

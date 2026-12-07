@@ -16,7 +16,7 @@ const PleStorageMode = runner.PleStorageMode;
 // End-to-End GPU + Pack + HTTP Server Self-Test (`--test-qwen4-e2e`)
 // ---------------------------------------------------------------------------
 
-fn loopbackTcpExchange(allocator: std.mem.Allocator, port: u16, req_bytes: []const u8, expect_substr: []const u8) !void {
+pub fn loopbackTcpExchange(allocator: std.mem.Allocator, port: u16, req_bytes: []const u8, expect_substr: []const u8) !void {
     const fd_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(fd_rc) != .SUCCESS) return error.SocketFailed;
     const fd: linux.fd_t = @intCast(fd_rc);

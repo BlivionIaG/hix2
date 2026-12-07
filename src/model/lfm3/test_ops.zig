@@ -10,7 +10,7 @@ const vision_mod = @import("vision.zig");
 const image_prep = @import("image_prep.zig");
 const audio_mod = @import("audio.zig");
 const vcn = @import("../../hal/vcn.zig");
-const inkling_vision = @import("../inkling2/vision.zig");
+const vcn_pool = @import("../vcn_vision_pool.zig");
 const Kernels = runner.Kernels;
 
 const Ctx = struct {
@@ -466,7 +466,7 @@ fn testLfm3VcnAndVisionPrep(c: Ctx, io: std.Io, hsaco_dir: []const u8, topo: hal
             try out.print("[FAIL] lfm3_vcn_vision_prep: hardware JPEG decode unavailable on renderD{d}\n", .{topo.gpus[0].drm_render_minor});
             return error.VerificationFailed;
         }
-        var pool = try inkling_vision.VcnVisionPool.init(c.device, 0);
+        var pool = try vcn_pool.VcnVisionPool.init(c.device, 0);
         defer pool.deinit(&vctx, c.q);
 
         // 1. VCN 4:2:0 JPEG -> nv12_to_rgb (is_gray=0) -> resize_h -> resize_v_patchify vs CPU image_prep

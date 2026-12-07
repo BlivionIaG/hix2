@@ -445,6 +445,9 @@ pub fn runQsaLayerWorkingSet(
                 .rope_theta = mc.rope_theta,
                 .eps = mc.rms_norm_eps,
                 .kv_mode = @backingInt(self.cfg.kv_mode),
+                .mrope_pos_va = if (it.sl.mrope_pos.len > 0) self.scratch.mrope_pos.va else 0,
+                .mrope_len = @intCast(it.sl.mrope_pos.len / 3),
+                .rope_delta = it.sl.rope_delta,
             };
             try self.device.submitKernelEx(self.q, self.k.qsa_prep, .{ sub_len, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, types.q_sys);
             try types.writeHostBuf(self.device, ws.d2h_descs, std.mem.sliceAsBytes(ws.host_d2h_descs[0..n_touched]));

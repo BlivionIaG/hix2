@@ -38,6 +38,7 @@ const hi2_v5_test = @import("model/hi2_v5_test.zig");
 const qwen4_test = @import("model/qwen4/test_ops.zig");
 const qwen4_runner = @import("model/qwen4/runner.zig");
 const qwen4_e2e_test = @import("model/qwen4/e2e_test.zig");
+const qwen4_vision_test = @import("model/qwen4/vision_test.zig");
 const qwen4_tp_test = @import("model/qwen4/tp_test.zig");
 const lfm3_test = @import("model/lfm3/test_ops.zig");
 const lfm3_golden = @import("model/lfm3/golden_test.zig");
@@ -771,6 +772,21 @@ pub fn main(init: std.process.Init) !void {
     if (cli.run_test_qwen4_e2e) {
         try qwen4_e2e_test.runTestQwen4E2E(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
+    if (cli.run_test_qwen4_vision) {
+        try qwen4_vision_test.runTestQwen4Vision(
+            allocator,
+            io,
+            device,
+            q,
+            &sig,
+            hsaco_dir,
+            topo,
+            mem_kind,
+            cli.qwen4_vision_golden_dir,
+            cli.qwen4_vision_model_dir,
+            out,
+        );
+    }
     if (cli.run_test_qwen4_megakernel) {
         try qwen4_e2e_test.runTestQwen4Megakernel(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
@@ -851,6 +867,8 @@ test {
     _ = qwen4_runner;
     _ = qwen4_test;
     _ = qwen4_e2e_test;
+    _ = qwen4_vision_test;
+    _ = @import("model/qwen4/vision.zig");
     _ = @import("model/qwen4/megakernel.zig");
     _ = qwen4_tp_test;
     _ = model_pack;

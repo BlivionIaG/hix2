@@ -1150,6 +1150,9 @@ pub fn submitLayerQsa(
             .rotary_dim = rot_dim,
             .rope_theta = mc.rope_theta,
             .eps = mc.rms_norm_eps,
+            .mrope_pos_va = if (it.sl.mrope_pos.len > 0) rk.scratch.mrope_pos.va else 0,
+            .mrope_len = @intCast(it.sl.mrope_pos.len / 3),
+            .rope_delta = it.sl.rope_delta,
         };
         try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep, .{ len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
         if (graph_cap) |gc| try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
@@ -1187,6 +1190,9 @@ pub fn submitLayerQsa(
             .rotary_dim = rot_dim,
             .rope_theta = mc.rope_theta,
             .eps = mc.rms_norm_eps,
+            .mrope_pos_va = if (it.sl.mrope_pos.len > 0) rk.scratch.mrope_pos.va else 0,
+            .mrope_len = @intCast(it.sl.mrope_pos.len / 3),
+            .rope_delta = it.sl.rope_delta,
         };
         try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_ring_commit, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rc_ipa), null, if (q3_first and bi == 0) q_pipe else q_par);
         if (graph_cap) |gc| try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
@@ -1225,6 +1231,9 @@ pub fn submitLayerQsa(
                 .rope_theta = mc.rope_theta,
                 .eps = mc.rms_norm_eps,
                 .kv_mode = @backingInt(self.cfg.kv_mode),
+                .mrope_pos_va = if (it.sl.mrope_pos.len > 0) rk.scratch.mrope_pos.va else 0,
+                .mrope_len = @intCast(it.sl.mrope_pos.len / 3),
+                .rope_delta = it.sl.rope_delta,
             };
             try self.device.submitKernelEx(rk.q, rk.k.qsa_prep, .{ len_i, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, if (bi == 0) q_pipe else q_par);
             if (graph_cap) |gc| try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "pos_start"), .pos_u32);
@@ -1926,6 +1935,7 @@ pub fn forwardMegakernelStep(self: anytype, it: types.BatchSeqItem, out_tok: *u3
         @intCast(it.sl.slot_idx),
         use_sparse,
         mc.final_logit_softcapping,
+        it.sl.rope_delta,
     );
     const res = try mw.waitStep(step_seq);
     if (ple_async_active) {
@@ -2068,7 +2078,7 @@ pub fn forwardBatch(
         items.len > 0 and items.len <= types.GRAPH_MAX_BATCH and n_sample == items.len and
         blk: {
             for (items) |it| {
-                if (it.tokens.len != 1 or it.sl.slot_idx >= 256) break :blk false;
+                if (it.tokens.len != 1 or it.sl.slot_idx >= 256 or it.sl.rope_delta != 0 or it.sl.mrope_pos.len > 0) break :blk false;
             }
             break :blk true;
         };
@@ -2144,8 +2154,50 @@ pub fn forwardBatch(
     }
 
     if (!graph_replayed) {
+        var mrope_src: ?[]const u32 = null;
+        var vis_cnt: usize = 0;
+        for (items) |it| {
+            if (it.sl.mrope_pos.len > 0) mrope_src = it.sl.mrope_pos;
+            if (it.sl.vis_dst_pos.len > 0 and it.tokens.len > 0) {
+                const lo = it.pos_start;
+                const hi = it.pos_start + @as(u32, @intCast(it.tokens.len));
+                for (it.sl.vis_dst_pos) |dp| {
+                    if (dp >= lo and dp < hi) vis_cnt += 1;
+                }
+            }
+        }
+        var vis_emb_tmp: []u16 = &.{};
+        var vis_dst_tmp: []u32 = &.{};
+        defer {
+            if (vis_emb_tmp.len > 0) self.allocator.free(vis_emb_tmp);
+            if (vis_dst_tmp.len > 0) self.allocator.free(vis_dst_tmp);
+        }
+        if (vis_cnt > 0) {
+            vis_emb_tmp = try self.allocator.alloc(u16, vis_cnt * H);
+            vis_dst_tmp = try self.allocator.alloc(u32, vis_cnt);
+            var out_i: usize = 0;
+            for (items, 0..) |it, bi| {
+                if (it.sl.vis_dst_pos.len == 0 or it.tokens.len == 0) continue;
+                const lo = it.pos_start;
+                const hi = it.pos_start + @as(u32, @intCast(it.tokens.len));
+                const toff = self.batch_tok_offs[bi];
+                for (it.sl.vis_dst_pos, 0..) |dp, vi| {
+                    if (dp >= lo and dp < hi) {
+                        vis_dst_tmp[out_i] = toff + (dp - lo);
+                        @memcpy(vis_emb_tmp[out_i * H ..][0..H], it.sl.vis_emb[vi * H ..][0..H]);
+                        out_i += 1;
+                    }
+                }
+            }
+        }
+
         for (0..w) |r| {
             const rk = self.rankAt(r);
+            if (mrope_src) |mp| {
+                const bytes = std.mem.sliceAsBytes(mp);
+                if (bytes.len > rk.scratch.mrope_pos.size) return error.InvalidPromptLength;
+                try rk.scratch_arena.copyIn(self.device, rk.scratch.mrope_pos, bytes);
+            }
             const em_args = abi.Hix2Qwen4EmbedInt8Args{
                 .tok_ids_va = rk.scratch.tok_ids.va,
                 .row_i8_va = rk.w.embed_row_i8.va,
@@ -2157,6 +2209,19 @@ pub fn forwardBatch(
                 .pad = 0,
             };
             try self.device.submitKernelEx(rk.q, rk.k.embed_int8, .{ m_tot, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&em_args), null, q_pipe);
+
+            if (vis_cnt > 0) {
+                try rk.scratch_arena.copyIn(self.device, rk.scratch.vis_emb, std.mem.sliceAsBytes(vis_emb_tmp));
+                try rk.scratch_arena.copyIn(self.device, rk.scratch.vis_dst_pos, std.mem.sliceAsBytes(vis_dst_tmp));
+                const inj_args = abi.Hix2Qwen4EmbedInjectArgs{
+                    .x_io_va = rk.scratch.x.va,
+                    .vis_emb_va = rk.scratch.vis_emb.va,
+                    .dst_pos_va = rk.scratch.vis_dst_pos.va,
+                    .n_vis = @intCast(vis_cnt),
+                    .hidden_size = H,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.embed_inject, .{ @intCast(vis_cnt), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&inj_args), null, q_pipe);
+            }
 
             const exp_args = abi.Hix2Qwen4HcExpandArgs{
                 .x_va = rk.scratch.x.va,

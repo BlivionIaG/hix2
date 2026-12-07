@@ -8,6 +8,9 @@ const RadixMod = @import("../../mem/radix_tree.zig");
 const backend_mod = @import("../backend.zig");
 const mm = @import("../../server/multimodal_decode.zig");
 const api = @import("../../server/openai_anthropic.zig");
+const vcn = @import("../../hal/vcn.zig");
+const vcn_pool_mod = @import("../vcn_vision_pool.zig");
+const hix2pack = @import("../../loader/hix2pack.zig");
 const qwen4_cfg = @import("config.zig");
 const ngram = @import("ngram.zig");
 const megakernel = @import("megakernel.zig");
@@ -16,6 +19,7 @@ const types = @import("types.zig");
 const weights = @import("weights.zig");
 const qsa_ws = @import("qsa_ws.zig");
 const forward = @import("forward.zig");
+const vision_mod = @import("vision.zig");
 
 pub const Qwen4Engine = struct {
     allocator: std.mem.Allocator,
@@ -73,6 +77,9 @@ pub const Qwen4Engine = struct {
     disk_ple_jobs: []ngram.DiskPleReader.GatherJob,
     disk_ple_reader: ?ngram.DiskPleReader = null,
     mega_worker: ?megakernel.Qwen4MegaWorker = null,
+    vision: ?vision_mod.Qwen4Vision = null,
+    vcn_ctx: ?vcn.VcnContext = null,
+    vcn_pool: ?vcn_pool_mod.VcnVisionPool = null,
     total_radix_hits: u64 = 0,
     total_prefill_tokens_saved: u64 = 0,
     total_prefill_tokens_computed: u64 = 0,
@@ -452,6 +459,24 @@ pub const Qwen4Engine = struct {
         };
         eng.ple_worker.w = &eng.w;
         eng.ple_worker.disk_reader = if (eng.disk_ple_reader) |*dr| dr else null;
+        if (eng.w.has_vision) {
+            var vis_stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
+            defer vis_stream.deinit();
+            eng.vision = try vision_mod.Qwen4Vision.initFromPack(
+                allocator,
+                io,
+                device,
+                0,
+                mem_kind,
+                q,
+                sig,
+                hsaco_dir,
+                &vis_stream,
+                vision_mod.Qwen4VisionConfig.fromModelConfig(mc.*),
+                4096,
+            );
+        }
+        errdefer if (eng.vision) |*v| v.deinit();
         eng.setEosTokens(mc.eosTokenSlice());
         if (tp_world == 1 and
             cfg.enable_megakernel and
@@ -670,8 +695,44 @@ pub const Qwen4Engine = struct {
         }
         if (sw.peer_swapped_kv.len > 0) self.allocator.free(sw.peer_swapped_kv);
         if (sw.peer_snaps.len > 0) self.allocator.free(sw.peer_snaps);
+        if (sw.mrope_pos.len > 0) self.allocator.free(sw.mrope_pos);
+        if (sw.vis_emb.len > 0) self.allocator.free(sw.vis_emb);
+        if (sw.vis_dst_pos.len > 0) self.allocator.free(sw.vis_dst_pos);
         sw.history.deinit(self.allocator);
         sw.* = .{};
+    }
+
+    pub fn jpegAvailable(self: *const Qwen4Engine) bool {
+        return if (self.vcn_ctx) |*vc| vc.probe.hasHardwareJpeg() else false;
+    }
+
+    pub fn attachVcn(self: *Qwen4Engine, drm_render_minor: u32) !void {
+        if (self.vcn_ctx != null) return;
+        self.vcn_ctx = try vcn.VcnContext.openForRenderMinor(self.allocator, drm_render_minor);
+        self.vcn_pool = try vcn_pool_mod.VcnVisionPool.init(self.device, 0);
+    }
+
+    pub fn attachSyntheticVision(
+        self: *Qwen4Engine,
+        io: std.Io,
+        hsaco_dir: []const u8,
+        mem_kind: hal.MemKind,
+        cfg: vision_mod.Qwen4VisionConfig,
+        max_patches: u32,
+    ) !void {
+        if (self.vision) |*v| v.deinit();
+        self.vision = try vision_mod.Qwen4Vision.initSynthetic(
+            self.allocator,
+            io,
+            self.device,
+            0,
+            mem_kind,
+            self.q,
+            self.sig,
+            hsaco_dir,
+            cfg,
+            max_patches,
+        );
     }
 
     pub fn clearRadixCache(self: *Qwen4Engine) void {
@@ -738,6 +799,7 @@ pub const Qwen4Engine = struct {
 
         for (self.waiting.items) |*wr| {
             if (wr.swapped) |*sw| self.freeSwappedState(sw);
+            wr.freeVisionHostState(self.allocator);
             self.allocator.free(wr.prompt_tokens);
         }
         self.waiting.deinit(self.allocator);
@@ -745,6 +807,7 @@ pub const Qwen4Engine = struct {
         for (0..self.tp_world) |r| {
             const rk = self.rankAt(r);
             for (rk.slots) |*sl| {
+                sl.freeVisionHostState(self.allocator);
                 sl.history.deinit(self.allocator);
                 self.allocator.free(sl.ple_conv_state);
                 self.allocator.free(sl.gdn_conv_state);
@@ -811,6 +874,9 @@ pub const Qwen4Engine = struct {
             self.qsa_ws = null;
         }
         if (gpu_idle) {
+            if (self.vcn_pool) |*vp| vp.deinit(if (self.vcn_ctx) |*vc| vc else null, null);
+            if (self.vcn_ctx) |*vc| vc.deinit();
+            if (self.vision) |*v| v.deinit();
             self.graph_cache.deinit();
             if (self.tp_logits_stage) |b| self.device.freeMem(b);
             if (self.vram_snap) |*vs| vs.deinit(self.device);
@@ -915,20 +981,146 @@ pub const Qwen4Engine = struct {
         sampling: api.SamplingParams,
         eos_token_id: ?u32,
     ) !u64 {
-        if (images.len > 0) return error.VisionNotSupportedYet;
         if (prompt_tokens.len == 0 or prompt_tokens.len >= self.cfg.max_seq_len) return error.InvalidPromptLength;
 
-        const copy = try self.allocator.dupe(u32, prompt_tokens);
-        errdefer self.allocator.free(copy);
+        var vis_emb: []u16 = &.{};
+        var vis_dst_pos: []u32 = &.{};
+        var mrope_pos: []u32 = &.{};
+        var rope_delta: i32 = 0;
+        errdefer {
+            if (vis_emb.len > 0) self.allocator.free(vis_emb);
+            if (vis_dst_pos.len > 0) self.allocator.free(vis_dst_pos);
+            if (mrope_pos.len > 0) self.allocator.free(mrope_pos);
+        }
+
+        var prompt_copy = try self.allocator.dupe(u32, prompt_tokens);
+        errdefer self.allocator.free(prompt_copy);
+
+        if (images.len > 0) {
+            const vis = if (self.vision) |*v| v else return error.VisionNotSupportedYet;
+            const img_tok_id: u32 = self.w.mc.image_token_id orelse 248_056;
+            const H_out: usize = vis.cfg.out_hidden_size;
+            if (H_out != self.w.mc.hidden_size) return error.ShapeMismatch;
+
+            const Run = struct { start: usize, len: usize };
+            var runs = std.ArrayList(Run).empty;
+            defer runs.deinit(self.allocator);
+            var ti: usize = 0;
+            while (ti < prompt_copy.len) {
+                if (prompt_copy[ti] != img_tok_id) {
+                    ti += 1;
+                    continue;
+                }
+                var tj = ti;
+                while (tj < prompt_copy.len and prompt_copy[tj] == img_tok_id) tj += 1;
+                try runs.append(self.allocator, .{ .start = ti, .len = tj - ti });
+                ti = tj;
+            }
+
+            const ImgMeta = struct {
+                grid: @import("../lfm3/image_prep.zig").Size,
+                n_tok: usize,
+                grid_h_merged: u32,
+                grid_w_merged: u32,
+            };
+            const metas = try self.allocator.alloc(ImgMeta, images.len);
+            defer self.allocator.free(metas);
+            const grids = try self.allocator.alloc(vision_mod.ImageGrid, images.len);
+            defer self.allocator.free(grids);
+
+            var total_vis_tok: usize = 0;
+            for (images, 0..) |im, k| {
+                const g = try vis.cfg.smartResize(im.width, im.height);
+                const gp_h = g.h / vis.cfg.patch_size;
+                const gp_w = g.w / vis.cfg.patch_size;
+                const gm_h = gp_h / vis.cfg.spatial_merge_size;
+                const gm_w = gp_w / vis.cfg.spatial_merge_size;
+                const n_tok: usize = @as(usize, gm_h) * gm_w;
+                if (n_tok == 0) return error.ImageTokenCountMismatch;
+                metas[k] = .{ .grid = g, .n_tok = n_tok, .grid_h_merged = gm_h, .grid_w_merged = gm_w };
+                grids[k] = .{ .grid_h_merged = gm_h, .grid_w_merged = gm_w };
+                total_vis_tok += n_tok;
+            }
+
+            // Synthetic test servers without a tokenizer emit raw prompt bytes without <|content_image|> expansion.
+            if (!self.w.is_real_weights and runs.items.len == 0) {
+                const expanded = try self.allocator.alloc(u32, total_vis_tok + prompt_copy.len);
+                var off: usize = 0;
+                for (metas) |mt| {
+                    try runs.append(self.allocator, .{ .start = off, .len = mt.n_tok });
+                    @memset(expanded[off .. off + mt.n_tok], img_tok_id);
+                    off += mt.n_tok;
+                }
+                @memcpy(expanded[off..], prompt_copy);
+                self.allocator.free(prompt_copy);
+                prompt_copy = expanded;
+            }
+
+            if (runs.items.len != images.len) return error.ImageCountMismatch;
+            for (metas, 0..) |mt, k| {
+                if (mt.n_tok != runs.items[k].len) return error.ImageTokenCountMismatch;
+            }
+            if (prompt_copy.len >= self.cfg.max_seq_len) return error.InvalidPromptLength;
+
+            vis_emb = try self.allocator.alloc(u16, total_vis_tok * H_out);
+            vis_dst_pos = try self.allocator.alloc(u32, total_vis_tok);
+
+            var mplan = try vision_mod.buildMropePositions(self.allocator, prompt_copy, img_tok_id, grids);
+            errdefer mplan.deinit();
+
+            var out_off: usize = 0;
+            for (images, 0..) |im, k| {
+                const mt = metas[k];
+                const slot_id: usize = k & 1;
+                if (im.rgb.len > 0) {
+                    _ = try vis.encodeImage(.{ .rgb_u8 = im.rgb }, im.width, im.height, mt.grid);
+                } else if (im.jpeg_bytes) |jb| {
+                    if (self.jpegAvailable() and self.vcn_pool != null) {
+                        const pool = &(self.vcn_pool.?);
+                        const vctx = &(self.vcn_ctx.?);
+                        const job = try pool.submitJpeg(vctx, self.q, slot_id, jb);
+                        const frame = try pool.finishJpeg(vctx, job);
+                        _ = try vis.encodeImage(.{ .nv12_va = .{
+                            .y = frame.y_va,
+                            .uv = frame.uv_va,
+                            .y_pitch = frame.y_pitch,
+                            .uv_pitch = frame.uv_pitch,
+                            .is_gray = frame.is_gray,
+                        } }, frame.width, frame.height, mt.grid);
+                        try pool.markSlotGpuBusy(self.q, slot_id);
+                    } else {
+                        var dec = try mm.decodeBaselineJpegRgb(self.allocator, jb);
+                        defer dec.deinit();
+                        _ = try vis.encodeImage(.{ .rgb_u8 = dec.rgb }, dec.width, dec.height, mt.grid);
+                    }
+                } else {
+                    return error.UnsupportedImageFormat;
+                }
+                const dst_slice = vis_emb[out_off * H_out ..][0 .. mt.n_tok * H_out];
+                try self.device.copyD2H(std.mem.sliceAsBytes(dst_slice), vis.arena.buf, vis.out_slice.offset);
+                for (0..mt.n_tok) |vi| {
+                    vis_dst_pos[out_off + vi] = @intCast(runs.items[k].start + vi);
+                }
+                out_off += mt.n_tok;
+            }
+            mrope_pos = mplan.pos_triples;
+            rope_delta = mplan.rope_delta;
+            mplan.pos_triples = &.{};
+        }
 
         const req_id = self.next_req_id;
         self.next_req_id += 1;
         try self.waiting.append(self.allocator, .{
             .req_id = req_id,
-            .prompt_tokens = copy,
+            .prompt_tokens = prompt_copy,
+            .vis_emb = vis_emb,
+            .vis_dst_pos = vis_dst_pos,
+            .mrope_pos = mrope_pos,
+            .rope_delta = rope_delta,
             .sampling = sampling,
             .eos_token_id = eos_token_id,
         });
+        for (images) |*im| im.deinit();
         return req_id;
     }
 
@@ -941,6 +1133,7 @@ pub const Qwen4Engine = struct {
     }
 
     fn freeSequenceAllRanks(self: *Qwen4Engine, slot_idx: usize) void {
+        self.slots[slot_idx].freeVisionHostState(self.allocator);
         if (self.qsa_ws) |*ws| _ = ws.pool.releaseSeq(@intCast(slot_idx));
         for (0..self.tp_world) |r| {
             const rk = self.rankAt(r);
@@ -1141,6 +1334,10 @@ pub const Qwen4Engine = struct {
                 .processed_pos = sl.processed_pos,
                 .generated_count = sl.generated_count,
                 .cached_prefix_len = sl.cached_prefix_len,
+                .rope_delta = sl.rope_delta,
+                .mrope_pos = sl.mrope_pos,
+                .vis_emb = sl.vis_emb,
+                .vis_dst_pos = sl.vis_dst_pos,
                 .history = sl.history,
                 .swapped_kv = swapped_kv,
                 .snap = snap,
@@ -1148,9 +1345,21 @@ pub const Qwen4Engine = struct {
                 .peer_snaps = peer_snaps,
             };
             sl.history = .empty;
+            sl.mrope_pos = &.{};
+            sl.vis_emb = &.{};
+            sl.vis_dst_pos = &.{};
+            sl.rope_delta = 0;
             errdefer {
                 sl.history = sw.history;
+                sl.mrope_pos = sw.mrope_pos;
+                sl.vis_emb = sw.vis_emb;
+                sl.vis_dst_pos = sw.vis_dst_pos;
+                sl.rope_delta = sw.rope_delta;
                 sw.history = .empty;
+                sw.mrope_pos = &.{};
+                sw.vis_emb = &.{};
+                sw.vis_dst_pos = &.{};
+                sw.rope_delta = 0;
             }
 
             try self.waiting.insert(self.allocator, 0, .{
@@ -1184,9 +1393,17 @@ pub const Qwen4Engine = struct {
         try self.waiting.insert(self.allocator, 0, .{
             .req_id = sl.req_id,
             .prompt_tokens = combined,
+            .vis_emb = sl.vis_emb,
+            .vis_dst_pos = sl.vis_dst_pos,
+            .mrope_pos = sl.mrope_pos,
+            .rope_delta = sl.rope_delta,
             .sampling = next_samp,
             .eos_token_id = sl.eos_token_id,
         });
+        sl.vis_emb = &.{};
+        sl.vis_dst_pos = &.{};
+        sl.mrope_pos = &.{};
+        sl.rope_delta = 0;
         self.freeSequenceAllRanks(sl.slot_idx);
         sl.history.clearRetainingCapacity();
         sl.in_use = false;
@@ -1231,6 +1448,7 @@ pub const Qwen4Engine = struct {
     }
 
     fn captureRadixPrefix(self: *Qwen4Engine, sl: *types.Qwen4SeqSlot) !void {
+        if (sl.vis_emb.len > 0 or sl.mrope_pos.len > 0 or sl.rope_delta != 0) return;
         if (sl.processed_pos <= sl.cached_prefix_len) return;
         if (sl.processed_pos % RadixMod.BLOCK_SIZE != 0) return;
         if (sl.history.items.len < sl.processed_pos) return;
@@ -1294,6 +1512,7 @@ pub const Qwen4Engine = struct {
         for (self.waiting.items, 0..) |*wr, i| {
             if (wr.req_id == req_id) {
                 if (wr.swapped) |*sw| self.freeSwappedState(sw);
+                wr.freeVisionHostState(self.allocator);
                 self.allocator.free(wr.prompt_tokens);
                 _ = self.waiting.orderedRemove(i);
                 self.total_requests_cancelled += 1;
@@ -1396,6 +1615,14 @@ pub const Qwen4Engine = struct {
                 sl.history.deinit(self.allocator);
                 sl.history = sw.history;
                 sw.history = .empty;
+                sl.mrope_pos = sw.mrope_pos;
+                sl.vis_emb = sw.vis_emb;
+                sl.vis_dst_pos = sw.vis_dst_pos;
+                sl.rope_delta = sw.rope_delta;
+                sw.mrope_pos = &.{};
+                sw.vis_emb = &.{};
+                sw.vis_dst_pos = &.{};
+                sw.rope_delta = 0;
                 sl.in_use = true;
                 sl.req_id = wr.req_id;
                 sl.sampling = wr.sampling;
@@ -1409,58 +1636,60 @@ pub const Qwen4Engine = struct {
             }
 
             var start_pos: usize = 0;
-            if (self.radix) |*rt| {
-                if (self.kv_pager) |*kp| {
-                    if (wr.prompt_tokens.len > 1) {
-                        const probe_len = wr.prompt_tokens.len - 1;
-                        const probe = rt.matchPrefix(wr.prompt_tokens[0..probe_len]);
-                        if (probe.snapshot_slot != null and probe.snapshot_tokens > 0 and probe.snapshot_tokens <= probe_len) {
-                            const max_blks = probe.snapshot_tokens / RadixMod.BLOCK_SIZE;
-                            const m_res = if (self.kv_offload) |*kvo| blk: {
-                                if (max_blks > kp.freeBlocksRemaining(0)) {
-                                    _ = try self.ensureKvBudgetForSlot(max_blks, sl.slot_idx);
+            if (wr.vis_emb.len == 0 and wr.mrope_pos.len == 0) {
+                if (self.radix) |*rt| {
+                    if (self.kv_pager) |*kp| {
+                        if (wr.prompt_tokens.len > 1) {
+                            const probe_len = wr.prompt_tokens.len - 1;
+                            const probe = rt.matchPrefix(wr.prompt_tokens[0..probe_len]);
+                            if (probe.snapshot_slot != null and probe.snapshot_tokens > 0 and probe.snapshot_tokens <= probe_len) {
+                                const max_blks = probe.snapshot_tokens / RadixMod.BLOCK_SIZE;
+                                const m_res = if (self.kv_offload) |*kvo| blk: {
+                                    if (max_blks > kp.freeBlocksRemaining(0)) {
+                                        _ = try self.ensureKvBudgetForSlot(max_blks, sl.slot_idx);
+                                    }
+                                    const prom_before = kvo.stats.promotions_h2d;
+                                    const res = try rt.bindPrefixWithOffload(kp, kvo, self.q, sl.slot_idx, wr.prompt_tokens[0..probe.snapshot_tokens], max_blks);
+                                    self.total_kv_offload_promotions += kvo.stats.promotions_h2d - prom_before;
+                                    break :blk res;
+                                } else try rt.bindPrefixToSeq(kp, sl.slot_idx, wr.prompt_tokens[0..probe.snapshot_tokens]);
+
+                                for (self.peer_ranks) |*pr| {
+                                    const m_r = if (pr.kv_offload) |*kvo_r|
+                                        try pr.radix.?.bindPrefixWithOffload(&(pr.kv_pager.?), kvo_r, pr.q, sl.slot_idx, wr.prompt_tokens[0..probe.snapshot_tokens], max_blks)
+                                    else
+                                        try pr.radix.?.bindPrefixToSeq(&(pr.kv_pager.?), sl.slot_idx, wr.prompt_tokens[0..probe.snapshot_tokens]);
+                                    std.debug.assert(m_r.matched_tokens == m_res.matched_tokens and m_r.snapshot_slot == m_res.snapshot_slot);
                                 }
-                                const prom_before = kvo.stats.promotions_h2d;
-                                const res = try rt.bindPrefixWithOffload(kp, kvo, self.q, sl.slot_idx, wr.prompt_tokens[0..probe.snapshot_tokens], max_blks);
-                                self.total_kv_offload_promotions += kvo.stats.promotions_h2d - prom_before;
-                                break :blk res;
-                            } else try rt.bindPrefixToSeq(kp, sl.slot_idx, wr.prompt_tokens[0..probe.snapshot_tokens]);
 
-                            for (self.peer_ranks) |*pr| {
-                                const m_r = if (pr.kv_offload) |*kvo_r|
-                                    try pr.radix.?.bindPrefixWithOffload(&(pr.kv_pager.?), kvo_r, pr.q, sl.slot_idx, wr.prompt_tokens[0..probe.snapshot_tokens], max_blks)
-                                else
-                                    try pr.radix.?.bindPrefixToSeq(&(pr.kv_pager.?), sl.slot_idx, wr.prompt_tokens[0..probe.snapshot_tokens]);
-                                std.debug.assert(m_r.matched_tokens == m_res.matched_tokens and m_r.snapshot_slot == m_res.snapshot_slot);
-                            }
-
-                            if (m_res.snapshot_slot) |ss| {
-                                if (m_res.snapshot_tokens > 0 and m_res.snapshot_tokens <= probe_len and ss < self.snaps.len and self.snaps[ss].used) {
-                                    if (self.vram_snap) |*vs| {
-                                        try vs.submitSlotCopyAsync(self.device, self.q, self.k.batch_copy_u32, ss, sl, self.snaps[ss].comp_bytes, false);
-                                    } else {
-                                        try self.snaps[ss].snap.restoreToArenaSlot(self.device, &self.state_arena, sl);
-                                    }
-                                    for (self.peer_ranks) |*pr| {
-                                        if (pr.vram_snap) |*pvs| {
-                                            try pvs.submitSlotCopyAsync(self.device, pr.q, pr.k.batch_copy_u32, ss, &pr.slots[sl.slot_idx], self.snaps[ss].comp_bytes, false);
+                                if (m_res.snapshot_slot) |ss| {
+                                    if (m_res.snapshot_tokens > 0 and m_res.snapshot_tokens <= probe_len and ss < self.snaps.len and self.snaps[ss].used) {
+                                        if (self.vram_snap) |*vs| {
+                                            try vs.submitSlotCopyAsync(self.device, self.q, self.k.batch_copy_u32, ss, sl, self.snaps[ss].comp_bytes, false);
                                         } else {
-                                            try pr.snaps[ss].restoreToArenaSlot(self.device, &pr.state_arena, &pr.slots[sl.slot_idx]);
+                                            try self.snaps[ss].snap.restoreToArenaSlot(self.device, &self.state_arena, sl);
                                         }
+                                        for (self.peer_ranks) |*pr| {
+                                            if (pr.vram_snap) |*pvs| {
+                                                try pvs.submitSlotCopyAsync(self.device, pr.q, pr.k.batch_copy_u32, ss, &pr.slots[sl.slot_idx], self.snaps[ss].comp_bytes, false);
+                                            } else {
+                                                try pr.snaps[ss].restoreToArenaSlot(self.device, &pr.state_arena, &pr.slots[sl.slot_idx]);
+                                            }
+                                        }
+                                        self.snap_lru_clock += 1;
+                                        self.snaps[ss].last_used_seq = self.snap_lru_clock;
+                                        if (m_res.matched_tokens > m_res.snapshot_tokens) {
+                                            self.truncateSequenceAllRanks(sl.slot_idx, m_res.snapshot_tokens);
+                                        }
+                                        start_pos = m_res.snapshot_tokens;
+                                        self.total_radix_hits += 1;
+                                        self.total_prefill_tokens_saved += start_pos;
+                                    } else if (m_res.matched_tokens > 0) {
+                                        self.freeSequenceAllRanks(sl.slot_idx);
                                     }
-                                    self.snap_lru_clock += 1;
-                                    self.snaps[ss].last_used_seq = self.snap_lru_clock;
-                                    if (m_res.matched_tokens > m_res.snapshot_tokens) {
-                                        self.truncateSequenceAllRanks(sl.slot_idx, m_res.snapshot_tokens);
-                                    }
-                                    start_pos = m_res.snapshot_tokens;
-                                    self.total_radix_hits += 1;
-                                    self.total_prefill_tokens_saved += start_pos;
                                 } else if (m_res.matched_tokens > 0) {
                                     self.freeSequenceAllRanks(sl.slot_idx);
                                 }
-                            } else if (m_res.matched_tokens > 0) {
-                                self.freeSequenceAllRanks(sl.slot_idx);
                             }
                         }
                     }
@@ -1478,6 +1707,14 @@ pub const Qwen4Engine = struct {
             sl.processed_pos = start_pos;
             sl.generated_count = 0;
             sl.cached_prefix_len = start_pos;
+            sl.vis_emb = wr.vis_emb;
+            sl.vis_dst_pos = wr.vis_dst_pos;
+            sl.mrope_pos = wr.mrope_pos;
+            sl.rope_delta = wr.rope_delta;
+            wr.vis_emb = &.{};
+            wr.vis_dst_pos = &.{};
+            wr.mrope_pos = &.{};
+            wr.rope_delta = 0;
         }
     }
 
@@ -1504,9 +1741,12 @@ pub const Qwen4Engine = struct {
             budget -= 1;
         }
 
+        var has_mm_prefill = false;
         for (self.slots) |*sl| {
             if (!sl.in_use or sl.processed_pos >= sl.prompt_len) continue;
+            if (sl.mrope_pos.len > 0 and has_mm_prefill) continue;
             if (budget == 0) break;
+            if (sl.mrope_pos.len > 0) has_mm_prefill = true;
             const rem = sl.prompt_len - sl.processed_pos;
             const chunk_len = @min(budget, rem);
             const is_last = (sl.processed_pos + chunk_len == sl.prompt_len);
@@ -1691,10 +1931,13 @@ pub const Qwen4Engine = struct {
             .eos_token_ids = self.eos.ids,
             .eos_token_count = self.eos.count,
             .image_token_id = self.w.mc.image_token_id orelse 248_056,
-            .supports_vision = false,
-            .vision_max_cells = 0,
-            .vision_max_images = 0,
-            .has_vcn = false,
+            .supports_vision = (self.vision != null),
+            .vision_max_cells = if (self.vision) |*v| v.max_patches else 0,
+            .vision_max_images = if (self.vision != null) 16 else 0,
+            .has_vcn = (self.vision != null and self.jpegAvailable()),
+            .image_token_count = if (self.vision != null) vision_mod.imageTokenCountStatic else null,
+            .vision_start_id = self.w.mc.vision_start_token_id orelse 248_053,
+            .vision_end_id = self.w.mc.vision_end_token_id orelse 248_054,
         };
     }
 
