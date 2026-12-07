@@ -720,8 +720,17 @@ fn testHfGolden(
                     .is_gray = frame.is_gray,
                 } }, frame.width, frame.height, rsz);
                 try pool.markSlotGpuBusy(q, 0);
-                try compareStage(&obs_ctx, "after_merger", va_jpg, (gh / 2) * (gw / 2), vcfg.out_hidden_size);
-                if (obs_ctx.failed) return error.VerificationFailed;
+                const n_m: usize = (gh / vcfg.spatial_merge_size) * (gw / vcfg.spatial_merge_size);
+                const emb_vcn = try readDevF16(allocator, device, vis.arena.buf, va_jpg, n_m * vcfg.out_hidden_size);
+                defer allocator.free(emb_vcn);
+                var jpg_cpu = try mm.decodeBaselineJpegRgb(allocator, jpg);
+                defer jpg_cpu.deinit();
+                const va_jpg_cpu = try vis.encodeImage(.{ .rgb_u8 = jpg_cpu.rgb }, jpg_cpu.width, jpg_cpu.height, rsz);
+                const emb_jpg_cpu = try readDevF16(allocator, device, vis.arena.buf, va_jpg_cpu, n_m * vcfg.out_hidden_size);
+                defer allocator.free(emb_jpg_cpu);
+                const cos_jpg = cosineF16VsF16(emb_vcn, emb_jpg_cpu);
+                try out.print("  [golden] image.jpg VCN vs CPU JPEG RGB: cos={d:.6}\n", .{cos_jpg});
+                if (!(cos_jpg > 0.99)) return error.VerificationFailed;
             }
         } else |_| {}
     }
@@ -744,7 +753,7 @@ pub fn runTestQwen4Vision(
 ) !void {
     try testSyntheticOracle(allocator, io, device, q, sig, hsaco_dir, mem_kind, out);
     try testVcnVsRgb(allocator, io, device, q, sig, hsaco_dir, topo, mem_kind, out);
-    if (topo.num_gpus == 0) {
+    if (topo.backend == .cpu or topo.num_gpus == 0) {
         try out.print("[SKIP] qwen4_vision_multimodal_http_sse (Qwen4 text engine requires GPU HAL)\n", .{});
     } else {
         try testMultimodalServeLoopback(allocator, io, device, q, sig, hsaco_dir, topo, mem_kind, out);

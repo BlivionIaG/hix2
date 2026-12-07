@@ -62,9 +62,12 @@ def main() -> None:
     os.makedirs(out_dir, exist_ok=True)
     torch.manual_seed(0)
 
-    shutil.copyfile(os.path.join(snap_dir, "config.json"), os.path.join(out_dir, "config.json"))
     with open(os.path.join(snap_dir, "config.json"), "r") as f:
         cfg_json = json.load(f)
+    vis_only_cfg = dict(cfg_json)
+    vis_only_cfg.pop("quantization_config", None)
+    with open(os.path.join(out_dir, "config.json"), "w") as f:
+        json.dump(vis_only_cfg, f, indent=2)
 
     raw_vis = load_visual_state_dict(snap_dir)
     if not raw_vis:
