@@ -2,9 +2,14 @@ const std = @import("std");
 const abi = @import("abi");
 const build_options = @import("build_options");
 const util_mod = @import("util");
+pub const hix2_has_cpu_simd_objs = true;
+const cpu_isa = @import("cpu/isa.zig");
+const cpu_pool = @import("cpu/pool.zig");
+const moe_expert = @import("cpu/moe_expert.zig");
 const hal = @import("hal/hal.zig");
 const kfd_aql = @import("hal/kfd_aql.zig");
 const hip_thin = @import("hal/hip_thin.zig");
+const cpu_hal = @import("hal/cpu_hal.zig");
 const elf_hsaco = @import("hal/elf_hsaco.zig");
 const safetensors = @import("loader/safetensors.zig");
 const hi2 = @import("loader/hi2_repack.zig");
@@ -41,6 +46,9 @@ const lfm3_audio_test = @import("model/lfm3/audio_test.zig");
 const lfm3_speech_test = @import("model/lfm3/speech_test.zig");
 const lfm3_bench = @import("model/lfm3/bench.zig");
 const lfm3_engine = @import("model/lfm3/engine.zig");
+const vektor1_config = @import("model/vektor1/config.zig");
+const vektor1_runner = @import("model/vektor1/runner.zig");
+const vektor1_test = @import("model/vektor1/test_ops.zig");
 const decode = @import("model/inkling2/decode.zig");
 const decode_test = @import("model/inkling2/decode_test.zig");
 const prefill = @import("model/inkling2/prefill.zig");
@@ -198,8 +206,16 @@ pub fn main(init: std.process.Init) !void {
     const is_lfm3_serve = cli.run_serve and active_model_cfg.arch == .lfm3_omni;
     const need_inkling2_serve = (cli.run_test_server or cli.run_serve) and !is_qwen4_serve and !is_lfm3_serve;
 
+    if (!has_gpu_action and cli.run_test_vektor1) {
+        const zero_rocm = try cli_suites.checkNoRocmLoaded(io, allocator);
+        try out.print("[hix2-smoke] zero_rocm_maps={}\n", .{zero_rocm});
+        if (!zero_rocm) return error.RocmLeak;
+        try vektor1_test.runSelfTests(allocator, cli.cpu_isa_opt, cli.cpu_threads, out);
+        return;
+    }
+
     if (cli.gpu_arch_opt) |req_arch| {
-        if (!isCompiledArch(req_arch)) {
+        if (cli.backend_kind != .cpu and !isCompiledArch(req_arch)) {
             try out.print("Error: --arch '{s}' is not compiled into this binary (available:", .{req_arch});
             for (build_options.gpu_arches) |a| {
                 try out.print(" {s}", .{a});
@@ -213,37 +229,50 @@ pub fn main(init: std.process.Init) !void {
     const gpu_list = try cli_args.resolveGpuList(&cli, allocator, out);
     defer allocator.free(gpu_list);
 
+    var cpu_dev_opt: ?*cpu_hal.CpuHal = null;
     const device = switch (cli.backend_kind) {
         .kfd_aql => (try kfd_aql.KfdAql.createWithArch(allocator, cli.gpu_arch_opt)).halHandle(),
         .hip_thin => (try hip_thin.HipThin.createWithArch(allocator, cli.gpu_arch_opt)).halHandle(),
+        .cpu => blk_cpu: {
+            const cd = try cpu_hal.CpuHal.create(allocator, cli.cpu_isa_opt, cli.cpu_threads);
+            cpu_dev_opt = cd;
+            break :blk_cpu cd.halHandle();
+        },
     };
     defer device.deinit();
 
     const topo = try device.initDevices(gpu_list);
-    var arch_buf: [16]u8 = undefined;
-    const active_arch = hal.formatGfxArch(topo.gpus[0].gfx_target, &arch_buf);
-    if (topo.num_gpus == 1) {
-        try out.print("[hix2-smoke] backend={s} arch={s} gpu={d} gpu_id={d} drm=renderD{d} simd={d}\n", .{
-            @tagName(cli.backend_kind),
-            active_arch,
-            cli.gpu_idx,
-            topo.gpus[0].gpu_id,
-            topo.gpus[0].drm_render_minor,
-            topo.gpus[0].simd_count,
+    if (cpu_dev_opt) |cd| {
+        try out.print("[hix2-smoke] backend=cpu isa={s} threads={d}\n", .{
+            @tagName(cd.isa),
+            cd.active_threads,
         });
     } else {
-        try out.print("[hix2-smoke] backend={s} arch={s} tp={d} gpus=", .{ @tagName(cli.backend_kind), active_arch, topo.num_gpus });
-        for (0..topo.num_gpus) |r| {
-            try out.print("{d}(id={d},bus=0x{x}){s}", .{
-                gpu_list[r],
-                topo.gpus[r].gpu_id,
-                (topo.gpus[r].location_id >> 8) & 0xFF,
-                if (r + 1 < topo.num_gpus) "," else "\n",
+        var arch_buf: [16]u8 = undefined;
+        const active_arch = hal.formatGfxArch(topo.gpus[0].gfx_target, &arch_buf);
+        if (topo.num_gpus == 1) {
+            try out.print("[hix2-smoke] backend={s} arch={s} gpu={d} gpu_id={d} drm=renderD{d} simd={d}\n", .{
+                @tagName(cli.backend_kind),
+                active_arch,
+                cli.gpu_idx,
+                topo.gpus[0].gpu_id,
+                topo.gpus[0].drm_render_minor,
+                topo.gpus[0].simd_count,
             });
+        } else {
+            try out.print("[hix2-smoke] backend={s} arch={s} tp={d} gpus=", .{ @tagName(cli.backend_kind), active_arch, topo.num_gpus });
+            for (0..topo.num_gpus) |r| {
+                try out.print("{d}(id={d},bus=0x{x}){s}", .{
+                    gpu_list[r],
+                    topo.gpus[r].gpu_id,
+                    (topo.gpus[r].location_id >> 8) & 0xFF,
+                    if (r + 1 < topo.num_gpus) "," else "\n",
+                });
+            }
         }
     }
 
-    if (cli.backend_kind == .kfd_aql) {
+    if (cli.backend_kind == .kfd_aql or cli.backend_kind == .cpu) {
         const zero_rocm = try cli_suites.checkNoRocmLoaded(io, allocator);
         try out.print("[hix2-smoke] zero_rocm_maps={}\n", .{zero_rocm});
         if (!zero_rocm) return error.RocmLeak;
@@ -736,6 +765,9 @@ pub fn main(init: std.process.Init) !void {
     if (cli.run_bench_lfm3) {
         try lfm3_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, @intCast(cli.prefill_len), cli.iters, out);
     }
+    if (cli.run_test_vektor1) {
+        try vektor1_test.runSelfTests(allocator, cli.cpu_isa_opt, cli.cpu_threads, out);
+    }
     if (cli.run_test_qwen4_e2e) {
         try qwen4_e2e_test.runTestQwen4E2E(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
@@ -752,7 +784,9 @@ pub fn main(init: std.process.Init) !void {
 
     const ev_after = cli_suites.readEvictedMs(io, allocator);
     const ev_delta = ev_after -| ev_before;
-    if (cli.backend_kind == .kfd_aql) {
+    if (cli.backend_kind == .cpu) {
+        try out.print("[PASS] cpu_mode_complete\n", .{});
+    } else if (cli.backend_kind == .kfd_aql) {
         try out.print("[{s}] kfd_evicted_ms_delta={d} ms\n", .{ if (ev_delta == 0) "PASS" else "FAIL", ev_delta });
         if (ev_delta != 0) return error.KfdEvictionDetected;
     } else {
@@ -763,6 +797,13 @@ pub fn main(init: std.process.Init) !void {
 }
 
 test {
+    _ = cpu_isa;
+    _ = cpu_pool;
+    _ = moe_expert;
+    _ = cpu_hal;
+    _ = vektor1_config;
+    _ = vektor1_runner;
+    _ = vektor1_test;
     _ = hal;
     _ = hal.aql_graph;
     _ = hip_thin;

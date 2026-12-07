@@ -559,12 +559,10 @@ pub fn build(b: *std.Build) void {
         .name = "hix2-smoke",
         .root_module = exe_mod,
     });
-    b.installArtifact(exe);
-    const install_engine = b.addInstallBinFile(exe.getEmittedBin(), "hix2");
-    b.getInstallStep().dependOn(&install_engine.step);
+    exe.use_llvm = true;
 
     // -----------------------------------------------------------------------
-    // 4. Host unit tests (zig build test)
+    // 4. Host unit tests (zig build test) & x86_64 AVX2 / AVX-512 SIMD objects
     // -----------------------------------------------------------------------
     const test_step = b.step("test", "Run host unit tests");
     const main_tests = b.addTest(.{
@@ -580,8 +578,66 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    main_tests.use_llvm = true;
     main_tests.root_module.addAnonymousImport("blit_copy_rdna2_hsaco", .{ .root_source_file = empty_blit });
     main_tests.root_module.addAnonymousImport("blit_copy_rdna3_hsaco", .{ .root_source_file = empty_blit });
+
+    const cpu_isa_audit_step = b.step("cpu-isa-audit", "Verify x86_64 AVX2/AVX-512 SIMD object and binary ISA separation");
+    if (target.result.cpu.arch == .x86_64) {
+        const cpu_avx2_target = b.resolveTargetQuery(.{
+            .cpu_arch = .x86_64,
+            .os_tag = target.result.os.tag,
+            .abi = target.result.abi,
+            .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 },
+        });
+        const cpu_avx512_target = b.resolveTargetQuery(.{
+            .cpu_arch = .x86_64,
+            .os_tag = target.result.os.tag,
+            .abi = target.result.abi,
+            .cpu_model = .{ .explicit = &std.Target.x86.cpu.skylake_avx512 },
+            .cpu_features_add = std.Target.x86.featureSet(&.{.avx512vnni}),
+        });
+        const cpu_avx2_obj = b.addObject(.{
+            .name = "cpu_avx2",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/cpu/entry_avx2.zig"),
+                .target = cpu_avx2_target,
+                .optimize = .ReleaseFast,
+            }),
+        });
+        cpu_avx2_obj.use_llvm = true;
+        const cpu_avx512_obj = b.addObject(.{
+            .name = "cpu_avx512",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/cpu/entry_avx512.zig"),
+                .target = cpu_avx512_target,
+                .optimize = .ReleaseFast,
+            }),
+        });
+        cpu_avx512_obj.use_llvm = true;
+        exe.root_module.addObject(cpu_avx2_obj);
+        exe.root_module.addObject(cpu_avx512_obj);
+        main_tests.root_module.addObject(cpu_avx2_obj);
+        main_tests.root_module.addObject(cpu_avx512_obj);
+
+        const cpu_audit_cmd = b.addSystemCommand(&.{
+            "python3",
+            "tools/check_cpu_isa.py",
+            "--llvm-objdump",
+            b.fmt("{s}/llvm-objdump", .{llvm_bin}),
+        });
+        cpu_audit_cmd.addArg("--obj-avx2");
+        cpu_audit_cmd.addFileArg(cpu_avx2_obj.getEmittedBin());
+        cpu_audit_cmd.addArg("--obj-avx512");
+        cpu_audit_cmd.addFileArg(cpu_avx512_obj.getEmittedBin());
+        cpu_audit_cmd.addArg("--bin");
+        cpu_audit_cmd.addFileArg(exe.getEmittedBin());
+        cpu_isa_audit_step.dependOn(&cpu_audit_cmd.step);
+    }
+
+    b.installArtifact(exe);
+    const install_engine = b.addInstallBinFile(exe.getEmittedBin(), "hix2");
+    b.getInstallStep().dependOn(&install_engine.step);
     const elf_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/hal/elf_hsaco.zig"),

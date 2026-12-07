@@ -95,5 +95,12 @@ jobs:
                   -Dbpf-clang=/usr/bin/clang
                 /opt/rocm/llvm/bin/llvm-readelf -h zig-out/bin/hix2 | grep -E "Class:|Machine:|Type:"
                 ! ldd zig-out/bin/hix2 2>&1 | grep -qE "amdhip|hsa-runtime|rocblas|rocm"
+                if [ "${GPU_ARCH}" = "both" ]; then
+                  python3 tools/check_cpu_isa.py --llvm-objdump /opt/rocm/llvm/bin/llvm-objdump --bin zig-out/bin/hix2
+                  ./zig-out/bin/hix2 --backend cpu --cpu-isa scalar --cpu-threads 4 --smoke --test-vektor1 --test-lfm3
+                  ./zig-out/bin/hix2 --backend cpu --cpu-isa avx2 --cpu-threads 4 --smoke --test-vektor1 --test-lfm3
+                  apt-get install -y --no-install-recommends qemu-user
+                  qemu-x86_64 -cpu Skylake-Server,+avx512vnni ./zig-out/bin/hix2 --backend cpu --cpu-isa avx512 --cpu-threads 2 --smoke --test-vektor1 --test-lfm3
+                fi
               fi
             '
