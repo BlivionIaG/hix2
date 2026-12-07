@@ -231,67 +231,13 @@ void hix2_qwen4_qsa_attn_f16(Hix2Qwen4QsaAttnArgs args) {
     const uint32_t kh = static_cast<uint32_t>(blockIdx.y);
     if (t >= args.m_tokens || kh >= args.num_kv_heads || args.head_dim != 256u || args.num_kv_heads == 0u) return;
 
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t wave = tid >> 5;
-    const int lane = static_cast<int>(tid & 31u);
-    const uint32_t p = args.pos_start + t;
-    const uint32_t gqa_ratio = args.num_q_heads / args.num_kv_heads;
-    const uint64_t pool_recs = static_cast<uint64_t>(args.num_kv_heads) * args.block_size;
-    const bool blk16 = (args.block_size == 16u);
-    const bool is_fp16 = (args.kv_mode == HIX2_KV_MODE_FP16);
-
-    G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(args.block_table_va);
-    G_CPTR(uint8_t) kv_pool_bytes = reinterpret_cast<G_CPTR(uint8_t)>(args.kv_pool_va);
-
-    const uint32_t causal_end = (p + 1u < args.seq_len_total) ? (p + 1u) : args.seq_len_total;
-    const uint32_t R = args.compress_ratio;
-    const bool is_sp = (args.use_sparse != 0u);
-    const uint32_t n_sel = is_sp ? reinterpret_cast<G_CPTR(uint32_t)>(args.sel_counts_va)[t] : 0u;
-    G_CPTR(uint32_t) sb = is_sp
-        ? (reinterpret_cast<G_CPTR(uint32_t)>(args.sel_blocks_va) + static_cast<uint64_t>(t) * args.max_sel_blocks)
-        : nullptr;
-    const uint32_t sel_items = n_sel * R;
-    const uint32_t tail_start = ((p + 1u) / R) * R;
-    const uint32_t tail_len = (causal_end > tail_start) ? (causal_end - tail_start) : 0u;
-    const uint32_t total_items = is_sp ? (sel_items + tail_len) : causal_end;
-    const uint32_t init_sb_base = (is_sp && sel_items > 0u) ? (sb[0] * R) : 0u;
-
-    for (uint32_t g = wave; g < gqa_ratio; g += 8u) {
-        const uint32_t h = kh * gqa_ratio + g;
-        if (h >= args.num_q_heads) break;
-
-        const uint64_t q_off = (static_cast<uint64_t>(t) * args.num_q_heads + h) * 256u;
-        const uint4 q4 = reinterpret_cast<G_CPTR(uint4)>(reinterpret_cast<G_CPTR(uint16_t)>(args.q_va) + q_off)[lane];
-        float m_i_log2 = -1.0e30f;
-        float l_i = 0.0f;
-        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-
-        uint32_t si = 0u;
-        uint32_t u = 0u;
-        uint32_t cur_sb_base = init_sb_base;
-        for (uint32_t idx = 0u; idx < total_items; ++idx) {
-            uint32_t kp;
-            if (!is_sp) {
-                kp = idx;
-            } else if (idx < sel_items) {
-                kp = cur_sb_base + u;
-                if (++u == R) {
-                    u = 0u;
-                    ++si;
-                    if (idx + 1u < sel_items) cur_sb_base = sb[si] * R;
-                }
-                if (kp > p || kp >= args.seq_len_total) continue;
-            } else {
-                kp = tail_start + (idx - sel_items);
-            }
-            hix2_qwen4_qsa_attend_pos_w32<true>(
-                kp, kh, lane, args.block_size, blk16, is_fp16, args.attn_scale, q4,
-                pool_recs, blk_tbl, kv_pool_bytes, m_i_log2, l_i, acc);
-        }
-
-        const float inv_l = (l_i > 0.0f) ? __builtin_amdgcn_rcpf(l_i) : 0.0f;
-        hix2_qwen4_qsa_gate_store_w32(args.gate_va, args.out_va, q_off, lane, inv_l, acc);
-    }
+    hix2_qwen4_qsa_attn_core<false>(
+        t, kh, 0u, 1u,
+        args.pos_start, args.seq_len_total, args.num_q_heads, args.num_kv_heads,
+        args.block_size, args.compress_ratio, args.max_sel_blocks, args.use_sparse,
+        args.attn_scale, args.kv_mode,
+        args.q_va, args.gate_va, args.kv_pool_va, args.block_table_va,
+        args.sel_blocks_va, args.sel_counts_va, args.out_va, 0ull, 0ull);
 }
 
 extern "C" __global__ __launch_bounds__(256)
@@ -301,83 +247,13 @@ void hix2_qwen4_qsa_attn_split_f16(Hix2Qwen4QsaAttnSplitArgs args) {
     const uint32_t sp = static_cast<uint32_t>(blockIdx.z);
     if (t >= args.m_tokens || kh >= args.num_kv_heads || sp >= args.num_splits || args.head_dim != 256u || args.num_kv_heads == 0u) return;
 
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t wave = tid >> 5;
-    const int lane = static_cast<int>(tid & 31u);
-    const uint32_t p = args.pos_start + t;
-    const uint32_t gqa_ratio = args.num_q_heads / args.num_kv_heads;
-    const uint64_t pool_recs = static_cast<uint64_t>(args.num_kv_heads) * args.block_size;
-    const bool blk16 = (args.block_size == 16u);
-    const bool is_fp16 = (args.kv_mode == HIX2_KV_MODE_FP16);
-
-    G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(args.block_table_va);
-    G_CPTR(uint8_t) kv_pool_bytes = reinterpret_cast<G_CPTR(uint8_t)>(args.kv_pool_va);
-
-    const uint32_t S = args.num_splits;
-    const uint32_t causal_end = (p + 1u < args.seq_len_total) ? (p + 1u) : args.seq_len_total;
-    const uint32_t R = args.compress_ratio;
-    const bool is_sp = (args.use_sparse != 0u);
-    const uint32_t n_sel = is_sp ? reinterpret_cast<G_CPTR(uint32_t)>(args.sel_counts_va)[t] : 0u;
-    G_CPTR(uint32_t) sb = is_sp
-        ? (reinterpret_cast<G_CPTR(uint32_t)>(args.sel_blocks_va) + static_cast<uint64_t>(t) * args.max_sel_blocks)
-        : nullptr;
-    const uint32_t sel_items = n_sel * R;
-    const uint32_t tail_start = ((p + 1u) / R) * R;
-    const uint32_t tail_len = (causal_end > tail_start) ? (causal_end - tail_start) : 0u;
-    const uint32_t total_items = is_sp ? (sel_items + tail_len) : causal_end;
-    const uint32_t chunk = (total_items + S - 1u) / S;
-    const uint32_t start = sp * chunk;
-    const uint32_t end = (start + chunk < total_items) ? (start + chunk) : total_items;
-    const uint32_t init_si = (is_sp && start < sel_items) ? (start / R) : 0u;
-    const uint32_t init_u = (is_sp && start < sel_items) ? (start - init_si * R) : 0u;
-    const uint32_t init_sb_base = (is_sp && start < sel_items) ? (sb[init_si] * R) : 0u;
-
-    constexpr float kLn2 = 0.6931471805599453f;
-    for (uint32_t g = wave; g < gqa_ratio; g += 8u) {
-        const uint32_t h = kh * gqa_ratio + g;
-        if (h >= args.num_q_heads) break;
-
-        const uint64_t q_off = (static_cast<uint64_t>(t) * args.num_q_heads + h) * 256u;
-        G_CPTR(uint16_t) q_ptr = reinterpret_cast<G_CPTR(uint16_t)>(args.q_va) + q_off;
-        const uint4 q4 = reinterpret_cast<G_CPTR(uint4)>(q_ptr)[lane];
-
-        float m_i_log2 = -1.0e30f;
-        float l_i = 0.0f;
-        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-
-        uint32_t si = init_si;
-        uint32_t u = init_u;
-        uint32_t cur_sb_base = init_sb_base;
-        for (uint32_t idx = start; idx < end; ++idx) {
-            uint32_t kp;
-            if (!is_sp) {
-                kp = idx;
-            } else if (idx < sel_items) {
-                kp = cur_sb_base + u;
-                if (++u == R) {
-                    u = 0u;
-                    ++si;
-                    if (idx + 1u < end && idx + 1u < sel_items) cur_sb_base = sb[si] * R;
-                }
-                if (kp > p || kp >= args.seq_len_total) continue;
-            } else {
-                kp = tail_start + (idx - sel_items);
-            }
-            hix2_qwen4_qsa_attend_pos_w32<true>(
-                kp, kh, lane, args.block_size, blk16, is_fp16, args.attn_scale, q4,
-                pool_recs, blk_tbl, kv_pool_bytes, m_i_log2, l_i, acc);
-        }
-
-        const uint64_t hs_idx = (static_cast<uint64_t>(t) * args.num_q_heads + h) * S + sp;
-        if (lane == 0) {
-            G_PTR(float) ml = reinterpret_cast<G_PTR(float)>(args.partial_ml_va) + hs_idx * 2u;
-            ml[0] = (l_i > 0.0f) ? (m_i_log2 * kLn2) : -1.0e30f;
-            ml[1] = l_i;
-        }
-        G_PTR(f32x4) pacc4 = reinterpret_cast<G_PTR(f32x4)>(args.partial_acc_va + (hs_idx * 256u + static_cast<uint64_t>(lane) * 8u) * 4ull);
-        pacc4[0] = f32x4{acc[0], acc[1], acc[2], acc[3]};
-        pacc4[1] = f32x4{acc[4], acc[5], acc[6], acc[7]};
-    }
+    hix2_qwen4_qsa_attn_core<true>(
+        t, kh, sp, args.num_splits,
+        args.pos_start, args.seq_len_total, args.num_q_heads, args.num_kv_heads,
+        args.block_size, args.compress_ratio, args.max_sel_blocks, args.use_sparse,
+        args.attn_scale, args.kv_mode,
+        args.q_va, 0ull, args.kv_pool_va, args.block_table_va,
+        args.sel_blocks_va, args.sel_counts_va, 0ull, args.partial_ml_va, args.partial_acc_va);
 }
 
 extern "C" __global__ __launch_bounds__(128)
@@ -407,7 +283,7 @@ void hix2_qwen4_qsa_attn_reduce_f16(Hix2Qwen4QsaAttnReduceArgs args) {
         const float m_s = ml_base[sp * 2u];
         const float l_s = ml_base[sp * 2u + 1u];
         if (l_s > 0.0f) {
-            const float w = expf(m_s - g_m);
+            const float w = hw_exp2_f32((m_s - g_m) * HIX2_LOG2E);
             tot_l += w * l_s;
             G_CPTR(float) pa = acc_base + static_cast<uint64_t>(sp) * 256u;
             a0 += w * pa[d_pair];
