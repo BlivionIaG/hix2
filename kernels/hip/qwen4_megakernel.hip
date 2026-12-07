@@ -1997,7 +1997,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                                     a[4] += w * v1[0]; a[5] += w * v1[1]; a[6] += w * v1[2]; a[7] += w * v1[3];
                                 }
                             }
-                            const float inv_l = (tot_l > 0.0f) ? (1.0f / tot_l) : 0.0f;
+                            const float inv_l = (tot_l > 0.0f) ? __builtin_amdgcn_rcpf(tot_l) : 0.0f;
                             const uint64_t q_off = static_cast<uint64_t>(h) * 512ull;
                             const uint4 g4 = reinterpret_cast<G_CPTR(uint4)>(st->qsa_gate_va + q_off)[lane];
                             const uint32_t gw[4] = { g4.x, g4.y, g4.z, g4.w };
@@ -2006,8 +2006,8 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                             for (int p_i = 0; p_i < 4; ++p_i) {
                                 float g0, g1;
                                 hix2_unpack_h2_word(gw[p_i], g0, g1);
-                                const float sig0 = 1.0f / (1.0f + expf(-g0));
-                                const float sig1 = 1.0f / (1.0f + expf(-g1));
+                                const float sig0 = __builtin_amdgcn_rcpf(1.0f + expf(-g0));
+                                const float sig1 = __builtin_amdgcn_rcpf(1.0f + expf(-g1));
                                 ow[p_i] = hix2_pack_h2_bits((a[2 * p_i + 0] * inv_l) * sig0, (a[2 * p_i + 1] * inv_l) * sig1);
                             }
                             reinterpret_cast<G_PTR(uint4)>(st->qsa_attn_out_va + q_off)[lane] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
@@ -2036,7 +2036,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                                 attend_pos_w32(kp, kh, q4, m_i, l_i, acc);
                             }
 
-                            const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+                            const float inv_l = (l_i > 0.0f) ? __builtin_amdgcn_rcpf(l_i) : 0.0f;
                             const uint4 g4 = reinterpret_cast<G_CPTR(uint4)>(st->qsa_gate_va + q_off)[lane];
                             const uint32_t gw[4] = { g4.x, g4.y, g4.z, g4.w };
                             uint32_t ow[4];
@@ -2044,8 +2044,8 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                             for (int p_i = 0; p_i < 4; ++p_i) {
                                 float g0, g1;
                                 hix2_unpack_h2_word(gw[p_i], g0, g1);
-                                const float sig0 = 1.0f / (1.0f + expf(-g0));
-                                const float sig1 = 1.0f / (1.0f + expf(-g1));
+                                const float sig0 = __builtin_amdgcn_rcpf(1.0f + expf(-g0));
+                                const float sig1 = __builtin_amdgcn_rcpf(1.0f + expf(-g1));
                                 ow[p_i] = hix2_pack_h2_bits((acc[2 * p_i + 0] * inv_l) * sig0, (acc[2 * p_i + 1] * inv_l) * sig1);
                             }
                             reinterpret_cast<G_PTR(uint4)>(st->qsa_attn_out_va + q_off)[lane] = make_uint4(ow[0], ow[1], ow[2], ow[3]);

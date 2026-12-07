@@ -169,7 +169,19 @@ void hix2_qwen4_moe_hc_combine_f16(Hix2Qwen4MoeHcCombineArgs args) {
     G_CPTR(uint16_t) x_row = reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) + static_cast<uint64_t>(t) * H;
     G_CPTR(uint16_t) sg_w = reinterpret_cast<G_CPTR(uint16_t)>(args.shared_gate_w_va);
     float sg_dot = 0.0f;
-    if ((H & 1u) == 0u && ((reinterpret_cast<uint64_t>(x_row) | reinterpret_cast<uint64_t>(sg_w)) & 3ull) == 0ull) {
+    if ((H & 7u) == 0u && ((reinterpret_cast<uint64_t>(x_row) | reinterpret_cast<uint64_t>(sg_w)) & 15ull) == 0ull) {
+        G_CPTR(uint4) x_u4 = reinterpret_cast<G_CPTR(uint4)>(x_row);
+        G_CPTR(uint4) w_u4 = reinterpret_cast<G_CPTR(uint4)>(sg_w);
+        const uint32_t n_v4 = H >> 3;
+        for (uint32_t p = tid; p < n_v4; p += 256u) {
+            const uint4 xv = x_u4[p];
+            const uint4 wv = w_u4[p];
+            sg_dot = hix2_dot2_u32(xv.x, wv.x, sg_dot);
+            sg_dot = hix2_dot2_u32(xv.y, wv.y, sg_dot);
+            sg_dot = hix2_dot2_u32(xv.z, wv.z, sg_dot);
+            sg_dot = hix2_dot2_u32(xv.w, wv.w, sg_dot);
+        }
+    } else if ((H & 1u) == 0u && ((reinterpret_cast<uint64_t>(x_row) | reinterpret_cast<uint64_t>(sg_w)) & 3ull) == 0ull) {
         G_CPTR(uint32_t) x_u32 = reinterpret_cast<G_CPTR(uint32_t)>(x_row);
         G_CPTR(uint32_t) w_u32 = reinterpret_cast<G_CPTR(uint32_t)>(sg_w);
         const uint32_t n_pairs = H >> 1;

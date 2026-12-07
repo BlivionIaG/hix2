@@ -723,13 +723,13 @@ void hix2_qwen4_qsa_attn_reduce_f16(Hix2Qwen4QsaAttnReduceArgs args) {
         }
     }
 
-    const float inv_l = (tot_l > 0.0f) ? (1.0f / tot_l) : 0.0f;
+    const float inv_l = (tot_l > 0.0f) ? __builtin_amdgcn_rcpf(tot_l) : 0.0f;
     const uint64_t q_off = (static_cast<uint64_t>(t) * args.num_q_heads + h) * 256u;
     const uint32_t g_u32 = reinterpret_cast<G_CPTR(uint32_t)>(args.gate_va + q_off * 2ull)[tid];
     const float g0 = hix2_h_bits2f(static_cast<uint16_t>(g_u32 & 0xFFFFu));
     const float g1 = hix2_h_bits2f(static_cast<uint16_t>(g_u32 >> 16));
-    const float sig0 = 1.0f / (1.0f + expf(-g0));
-    const float sig1 = 1.0f / (1.0f + expf(-g1));
+    const float sig0 = __builtin_amdgcn_rcpf(1.0f + expf(-g0));
+    const float sig1 = __builtin_amdgcn_rcpf(1.0f + expf(-g1));
     const uint32_t o0 = static_cast<uint32_t>(hix2_f2h_bits((a0 * inv_l) * sig0));
     const uint32_t o1 = static_cast<uint32_t>(hix2_f2h_bits((a1 * inv_l) * sig1));
     reinterpret_cast<G_PTR(uint32_t)>(args.out_va + q_off * 2ull)[tid] = o0 | (o1 << 16);

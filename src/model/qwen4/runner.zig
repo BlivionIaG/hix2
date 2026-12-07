@@ -3788,7 +3788,7 @@ pub const Qwen4Engine = struct {
         k_cols: u32,
         opts: hal.DispatchOpts,
     ) !void {
-        if (m_tokens > 16 and (k_cols & 7) == 0) {
+        if (m_tokens > 32 and n_rows >= 64 and (k_cols & 7) == 0) {
             const seg = [_]abi.Hix2DenseGemmSeg{.{
                 .x_va = x_va,
                 .w_va = w_va,
@@ -4517,7 +4517,7 @@ pub const Qwen4Engine = struct {
         const R_hc: u32 = mc.hc_lowrank;
         const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
 
-        if (m > 8 and (HCH & 7) == 0 and (R_hc & 7) == 0) {
+        if (m > 32 and (HCH & 7) == 0 and (R_hc & 7) == 0) {
             var segs_buf: [2]abi.Hix2DenseGemmSeg = undefined;
             segs_buf[0] = .{
                 .x_va = rk.scratch.s_hat.va,
