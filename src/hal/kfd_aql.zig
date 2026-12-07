@@ -283,6 +283,7 @@ comptime {
     if (@sizeOf(AqlDispatchPacket) != 64) @compileError("AqlDispatchPacket must be 64 bytes");
     if (@sizeOf(AqlBarrierPacket) != 64) @compileError("AqlBarrierPacket must be 64 bytes");
     if (@sizeOf(AmdSignal) != 64) @compileError("AmdSignal must be 64 bytes");
+    if (@offsetOf(AmdSignal, "value") != 8) @compileError("AmdSignal.value must be at offset 8");
     if (@sizeOf(KfdSvmArgs6) != 72) @compileError("KfdSvmArgs6 must be 72 bytes");
     if (@sizeOf(KfdSetScratchBackingVaArgs) != 16) @compileError("KfdSetScratchBackingVaArgs must be 16 bytes");
     if (@sizeOf(KfdSetTrapHandlerArgs) != 24) @compileError("KfdSetTrapHandlerArgs must be 24 bytes");

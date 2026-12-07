@@ -629,6 +629,8 @@ test "qwen4 megakernel ABI sizes and cacheline packet alignment" {
     const pkt: *abi.Hix2Qwen4StepPacket = @ptrCast(&pkt_mem);
     try std.testing.expectEqual(@as(usize, 0), @intFromPtr(&pkt.seq) & 63);
     try std.testing.expectEqual(@as(usize, 0), @intFromPtr(&pkt.complete_seq) & 63);
+    try std.testing.expectEqual(@as(u64, 0x1008), (hal.Signal{ .handle_va = 0x1000, .host_ptr = null }).valueVa());
+    try std.testing.expectEqual(@as(u64, 0), (hal.Signal{ .handle_va = 0, .host_ptr = null }).valueVa());
 }
 
 test "qwen4 megakernel resolveMegaCtasFrom handles auto-detect and clamping" {

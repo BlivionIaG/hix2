@@ -2181,7 +2181,7 @@ pub const Qwen4Engine = struct {
         const ple_sig_vas = try self.allocator.alloc(u64, self.ple_worker.ple_ready_sigs.len);
         defer self.allocator.free(ple_sig_vas);
         for (self.ple_worker.ple_ready_sigs, 0..) |s, i| {
-            ple_sig_vas[i] = s.handle_va;
+            ple_sig_vas[i] = s.valueVa();
         }
 
         const ple_e_stride: u64 = @intCast(pleEStrideBytes(1, mc.ple_embed_dim));
@@ -5124,7 +5124,10 @@ pub const Qwen4Engine = struct {
             self.batch_cands[n_batch] = c;
             n_batch += 1;
         }
-        if (n_batch == 0) return false;
+        if (n_batch == 0) {
+            self.stopMegaWorker();
+            return false;
+        }
 
         try self.forwardBatch(self.batch_items[0..n_batch], self.host_batch_out_toks[0..n_batch]);
 
@@ -5161,6 +5164,16 @@ pub const Qwen4Engine = struct {
                 try self.recordGeneratedToken(sl, self.host_batch_out_toks[bi]);
             }
         }
+        var any_active = self.waiting.items.len > 0;
+        if (!any_active) {
+            for (self.slots) |sl| {
+                if (sl.in_use) {
+                    any_active = true;
+                    break;
+                }
+            }
+        }
+        if (!any_active) self.stopMegaWorker();
         return true;
     }
 
