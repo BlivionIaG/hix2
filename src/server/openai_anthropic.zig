@@ -59,6 +59,7 @@ pub const ParsedApiRequest = struct {
     prompt_text: []u8,
     images: []mm.DecodedImage,
     sampling: SamplingParams,
+    include_usage: bool = false,
 
     pub fn deinit(self: *ParsedApiRequest) void {
         self.allocator.free(self.model_name);
@@ -450,6 +451,7 @@ pub fn parseApiRequestWithOpts(
     }
 
     var sampling = SamplingParams{ .seed = 0x1234_5678_9ABC_DEF0 };
+    var include_usage = false;
     if (route == .health or route == .models or route == .metrics or route == .not_found or body.len == 0) {
         return .{
             .allocator = allocator,
@@ -458,6 +460,7 @@ pub fn parseApiRequestWithOpts(
             .prompt_text = try prompt.toOwnedSlice(allocator),
             .images = try images.toOwnedSlice(allocator),
             .sampling = sampling,
+            .include_usage = include_usage,
         };
     }
 
@@ -497,6 +500,13 @@ pub fn parseApiRequestWithOpts(
     }
     if (root.get("stream")) |stv| {
         if (stv == .bool) sampling.stream = stv.bool;
+    }
+    if (root.get("stream_options")) |sov| {
+        if (sov == .object) {
+            if (sov.object.get("include_usage")) |iuv| {
+                if (iuv == .bool) include_usage = iuv.bool;
+            }
+        }
     }
 
     switch (route) {
@@ -595,6 +605,7 @@ pub fn parseApiRequestWithOpts(
         .prompt_text = try prompt.toOwnedSlice(allocator),
         .images = try images.toOwnedSlice(allocator),
         .sampling = sampling,
+        .include_usage = include_usage,
     };
 }
 
@@ -730,6 +741,21 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
     );
 }
 
+fn appendUsageJson(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_prompt_tokens: usize,
+) !void {
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(
+        &buf,
+        "{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}",
+        .{ prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, cached_prompt_tokens },
+    ));
+}
+
 pub fn formatCompletionJson(
     allocator: std.mem.Allocator,
     req_id: u64,
@@ -737,6 +763,7 @@ pub fn formatCompletionJson(
     text: []const u8,
     prompt_tokens: usize,
     completion_tokens: usize,
+    cached_prompt_tokens: usize,
     finish_reason: []const u8,
 ) ![]u8 {
     var out = std.ArrayList(u8).empty;
@@ -746,11 +773,9 @@ pub fn formatCompletionJson(
     try appendJsonEscaped(allocator, &out, model_name);
     try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"text\":");
     try appendJsonEscaped(allocator, &out, text);
-    try out.appendSlice(allocator, try std.fmt.bufPrint(
-        &buf,
-        ",\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n",
-        .{ finish_reason, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens },
-    ));
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, ",\"finish_reason\":\"{s}\"}}],\"usage\":", .{finish_reason}));
+    try appendUsageJson(allocator, &out, prompt_tokens, completion_tokens, cached_prompt_tokens);
+    try out.appendSlice(allocator, "}\n");
     return try out.toOwnedSlice(allocator);
 }
 
@@ -789,6 +814,7 @@ pub fn formatChatCompletionAudioJson(
     pcm16: []const u8,
     prompt_tokens: usize,
     completion_tokens: usize,
+    cached_prompt_tokens: usize,
     finish_reason: []const u8,
 ) ![]u8 {
     var out = std.ArrayList(u8).empty;
@@ -807,11 +833,9 @@ pub fn formatChatCompletionAudioJson(
     try wav.appendSlice(allocator, &hdr);
     try wav.appendSlice(allocator, pcm16);
     try appendBase64(allocator, &out, wav.items);
-    try out.appendSlice(allocator, try std.fmt.bufPrint(
-        &buf,
-        "\"}}}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n",
-        .{ finish_reason, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens },
-    ));
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "\"}}}},\"finish_reason\":\"{s}\"}}],\"usage\":", .{finish_reason}));
+    try appendUsageJson(allocator, &out, prompt_tokens, completion_tokens, cached_prompt_tokens);
+    try out.appendSlice(allocator, "}\n");
     return try out.toOwnedSlice(allocator);
 }
 
@@ -856,6 +880,7 @@ pub fn formatChatCompletionJson(
     text: []const u8,
     prompt_tokens: usize,
     completion_tokens: usize,
+    cached_prompt_tokens: usize,
     finish_reason: []const u8,
 ) ![]u8 {
     var out = std.ArrayList(u8).empty;
@@ -865,12 +890,33 @@ pub fn formatChatCompletionJson(
     try appendJsonEscaped(allocator, &out, model_name);
     try out.appendSlice(allocator, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
     try appendJsonEscaped(allocator, &out, text);
-    try out.appendSlice(allocator, try std.fmt.bufPrint(
-        &buf,
-        "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n",
-        .{ finish_reason, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens },
-    ));
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "}},\"finish_reason\":\"{s}\"}}],\"usage\":", .{finish_reason}));
+    try appendUsageJson(allocator, &out, prompt_tokens, completion_tokens, cached_prompt_tokens);
+    try out.appendSlice(allocator, "}\n");
     return try out.toOwnedSlice(allocator);
+}
+
+/// Appends the final OpenAI SSE usage chunk (`choices: []`, `usage` + `prompt_tokens_details.cached_tokens`).
+pub fn appendOpenAiSseUsageEscaped(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    is_chat: bool,
+    req_id: u64,
+    escaped_model: []const u8,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_prompt_tokens: usize,
+) !void {
+    var buf: [256]u8 = undefined;
+    const prefix = if (is_chat)
+        try std.fmt.bufPrint(&buf, "data: {{\"id\":\"chatcmpl-hix2-{d}\",\"object\":\"chat.completion.chunk\",\"model\":", .{req_id})
+    else
+        try std.fmt.bufPrint(&buf, "data: {{\"id\":\"cmpl-hix2-{d}\",\"object\":\"text_completion\",\"model\":", .{req_id});
+    try out.appendSlice(allocator, prefix);
+    try out.appendSlice(allocator, escaped_model);
+    try out.appendSlice(allocator, ",\"choices\":[],\"usage\":");
+    try appendUsageJson(allocator, out, prompt_tokens, completion_tokens, cached_prompt_tokens);
+    try out.appendSlice(allocator, "}\n\n");
 }
 
 pub fn formatAnthropicMessageJson(
@@ -1187,4 +1233,24 @@ test "parseApiRequestWithOpts rejects vision when unsupported and decodes JPEG C
     try std.testing.expectEqual(@as(usize, 1), cpu_req.images.len);
     try std.testing.expect(cpu_req.images[0].jpeg_bytes == null);
     try std.testing.expectEqual(@as(usize, 64 * 64 * 3), cpu_req.images[0].rgb.len);
+}
+
+test "stream_options include_usage and prompt_tokens_details cached_tokens" {
+    const allocator = std.testing.allocator;
+    const body = "{\"model\":\"qwen4\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    var req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", body, "qwen4", .chatml);
+    defer req.deinit();
+    try std.testing.expect(req.include_usage);
+
+    var sse_buf = std.ArrayList(u8).empty;
+    defer sse_buf.deinit(allocator);
+    try appendOpenAiSseUsageEscaped(allocator, &sse_buf, true, 9, "\"qwen4\"", 128, 16, 96);
+    try std.testing.expect(std.mem.indexOf(u8, sse_buf.items, "\"choices\":[]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse_buf.items, "\"prompt_tokens\":128") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse_buf.items, "\"completion_tokens\":16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse_buf.items, "\"cached_tokens\":96") != null);
+
+    const rest_chat = try formatChatCompletionJson(allocator, 9, "qwen4", "ok", 128, 16, 64, "stop");
+    defer allocator.free(rest_chat);
+    try std.testing.expect(std.mem.indexOf(u8, rest_chat, "\"prompt_tokens_details\":{\"cached_tokens\":64}") != null);
 }

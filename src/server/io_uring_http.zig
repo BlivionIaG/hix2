@@ -133,6 +133,7 @@ const ConnState = struct {
     enqueue_pending: bool = false,
     route: api.RouteKind = .not_found,
     stream: bool = false,
+    include_usage: bool = false,
     model_name: []u8 = &.{},
     escaped_model_name: []const u8 = &.{},
     escaped_model_owned: bool = false,
@@ -879,6 +880,7 @@ pub const IoUringHttpServer = struct {
 
                 c.route = req.route;
                 c.stream = req.sampling.stream;
+                c.include_usage = req.include_usage;
                 c.keep_alive = parsed.keep_alive;
                 if (c.escaped_model_owned and c.escaped_model_name.len > 0) self.allocator.free(c.escaped_model_name);
                 c.escaped_model_name = &.{};
@@ -1011,6 +1013,18 @@ pub const IoUringHttpServer = struct {
                             }
                         }
                         try self.appendOpenAiChunkedDelta(c, "", d.finish_reason);
+                        if (c.include_usage) {
+                            try appendHttpChunkWith(
+                                self.allocator,
+                                &c.tx_pending,
+                                .{ c.route == .chat_completions, c.req_id, c.escaped_model_name, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens },
+                                struct {
+                                    fn run(ctx: anytype, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+                                        try api.appendOpenAiSseUsageEscaped(alloc, out, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5]);
+                                    }
+                                }.run,
+                            );
+                        }
                         try appendHttpChunk(self.allocator, &c.tx_pending, "data: [DONE]\n\n");
                         try c.tx_pending.appendSlice(self.allocator, "0\r\n\r\n");
                         c.close_after_send = true;
@@ -1051,11 +1065,11 @@ pub const IoUringHttpServer = struct {
                     try c.stream_text_acc.appendSlice(self.allocator, rem);
                 }
                 const json_body = switch (c.route) {
-                    .completions => try api.formatCompletionJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, d.prompt_tokens, d.completion_tokens, d.finish_reason),
+                    .completions => try api.formatCompletionJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens, d.finish_reason),
                     .chat_completions => if (c.audio_acc.items.len > 0)
-                        try api.formatChatCompletionAudioJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, c.audio_acc.items, d.prompt_tokens, d.completion_tokens, d.finish_reason)
+                        try api.formatChatCompletionAudioJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, c.audio_acc.items, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens, d.finish_reason)
                     else
-                        try api.formatChatCompletionJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, d.prompt_tokens, d.completion_tokens, d.finish_reason),
+                        try api.formatChatCompletionJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, d.prompt_tokens, d.completion_tokens, d.cached_prompt_tokens, d.finish_reason),
                     .anthropic_messages => try api.formatAnthropicMessageJson(self.allocator, c.req_id, c.model_name, c.stream_text_acc.items, d.prompt_tokens, d.completion_tokens, if (std.mem.eql(u8, d.finish_reason, "stop")) "end_turn" else "max_tokens"),
                     else => return,
                 };
@@ -1539,7 +1553,7 @@ fn clientTestThreadFn(ctx: *ClientTestCtx) void {
     const ppm_raw = "P6\n1 1\n255\n\x40\x80\xC0";
     var b64_buf: [64]u8 = undefined;
     const b64 = std.base64.standard.Encoder.encode(&b64_buf, ppm_raw);
-    const mm_body = std.fmt.allocPrint(alloc, "{{\"model\":\"inkling-2-mini\",\"stream\":true,\"max_tokens\":4,\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"See \"}},{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:image/x-portable-pixmap;base64,{s}\"}}}}]}}]}}", .{b64}) catch {
+    const mm_body = std.fmt.allocPrint(alloc, "{{\"model\":\"inkling-2-mini\",\"stream\":true,\"stream_options\":{{\"include_usage\":true}},\"max_tokens\":4,\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"See \"}},{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:image/x-portable-pixmap;base64,{s}\"}}}}]}}]}}", .{b64}) catch {
         ctx.err_flag.store(5, .release);
         return;
     };
@@ -1549,10 +1563,15 @@ fn clientTestThreadFn(ctx: *ClientTestCtx) void {
         return;
     };
     defer alloc.free(mm_req);
-    const r4 = tcpExchange(alloc, ctx.port, mm_req, "data: [DONE]") catch {
+    const r4 = tcpExchange(alloc, ctx.port, mm_req, "\"cached_tokens\":") catch {
         ctx.err_flag.store(7, .release);
         return;
     };
+    if (std.mem.indexOf(u8, r4, "data: [DONE]") == null) {
+        alloc.free(r4);
+        ctx.err_flag.store(7, .release);
+        return;
+    }
     alloc.free(r4);
     _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
 

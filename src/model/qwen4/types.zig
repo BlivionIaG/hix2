@@ -707,6 +707,7 @@ pub const Qwen4SeqSlot = struct {
     processed_pos: usize = 0,
     generated_count: u32 = 0,
     cached_prefix_len: usize = 0,
+    cached_prompt_tokens: usize = 0,
     rope_delta: i32 = 0,
     mrope_pos: []u32 = &.{},
     vis_emb: []u16 = &.{},

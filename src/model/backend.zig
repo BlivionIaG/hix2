@@ -40,6 +40,7 @@ pub const TokenDelta = struct {
     finish_reason: []const u8,
     prompt_tokens: usize,
     completion_tokens: usize,
+    cached_prompt_tokens: usize = 0,
 };
 
 pub const EngineBackend = struct {

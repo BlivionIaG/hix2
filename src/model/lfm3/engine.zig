@@ -111,6 +111,7 @@ const Slot = struct {
     prompt_len: usize = 0,
     processed_pos: usize = 0,
     generated_count: usize = 0,
+    cached_prompt_tokens: usize = 0,
     keys: std.ArrayList(u32) = .empty,
     images: []mm.DecodedImage = &.{},
     runs: []Run = &.{},
@@ -572,6 +573,7 @@ pub const Lfm3Engine = struct {
             sl.eos_token_id = wr.eos_token_id;
             sl.prompt_len = wr.prompt_tokens.len;
             sl.processed_pos = hit.pos;
+            sl.cached_prompt_tokens = if (hit.src != null) hit.pos else 0;
             sl.generated_count = 0;
             sl.fb_pending = false;
             sl.sp.frames.clearRetainingCapacity();
@@ -627,7 +629,15 @@ pub const Lfm3Engine = struct {
         try self.snapshot(sl, sl.processed_pos);
         if (!is_last) return;
         if (sl.sampling.max_tokens == 0) {
-            try self.deltas.append(self.allocator, .{ .req_id = sl.req_id, .token_id = 0, .finished = true, .finish_reason = "length", .prompt_tokens = sl.prompt_len, .completion_tokens = 0 });
+            try self.deltas.append(self.allocator, .{
+                .req_id = sl.req_id,
+                .token_id = 0,
+                .finished = true,
+                .finish_reason = "length",
+                .prompt_tokens = sl.prompt_len,
+                .completion_tokens = 0,
+                .cached_prompt_tokens = sl.cached_prompt_tokens,
+            });
             sl.in_use = false;
             self.releaseImages(sl);
             self.total_requests_completed += 1;
@@ -788,6 +798,7 @@ pub const Lfm3Engine = struct {
             .finish_reason = if (stop) |r| r else if (hit_len) "length" else "",
             .prompt_tokens = sl.prompt_len,
             .completion_tokens = sl.generated_count,
+            .cached_prompt_tokens = sl.cached_prompt_tokens,
         });
         if (finished) {
             // Finished before the last sampled token entered the rings: history.len == tokens consumed.
