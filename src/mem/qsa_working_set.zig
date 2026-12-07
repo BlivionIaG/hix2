@@ -1140,6 +1140,9 @@ test "QsaWorkingSetPool device != null HAL allocation path (mock HAL, zero leaks
         fn submitCopyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {
             return error.Unsupported;
         }
+        fn submitCopyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {
+            return error.Unsupported;
+        }
         fn copyH2D(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {
             return error.Unsupported;
         }
@@ -1152,6 +1155,15 @@ test "QsaWorkingSetPool device != null HAL allocation path (mock HAL, zero leaks
         fn freeSignal(_: *anyopaque, _: u32, _: hal.Signal) void {}
         fn simdCount(_: *anyopaque, _: u32) u32 {
             return 64;
+        }
+        fn beginGraphCapture(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn endGraphCapture(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn replayGraph(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {
+            return error.Unsupported;
         }
 
         const vtable = hal.DeviceHAL.VTable{
@@ -1172,11 +1184,15 @@ test "QsaWorkingSetPool device != null HAL allocation path (mock HAL, zero leaks
             .waitSignal = waitSignal,
             .pollSignal = pollSignal,
             .submitCopyAsync = submitCopyAsync,
+            .submitCopyBatchAsync = submitCopyBatchAsync,
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .allocSignal = allocSignal,
             .freeSignal = freeSignal,
             .simdCount = simdCount,
+            .beginGraphCapture = beginGraphCapture,
+            .endGraphCapture = endGraphCapture,
+            .replayGraph = replayGraph,
         };
     };
 
