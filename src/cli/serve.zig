@@ -120,12 +120,12 @@ pub fn resolveServingSeqAndKvBlocks(in: ServingSizingInput) ServingSizingResult 
         in.pack_dense_i8_bytes
     else
         ((2_000 * @as(u64, 1024 * 1024)) / w + 200 * @as(u64, 1024 * 1024));
-    const vis_cells: u64 = @intCast(in.vision_max_cells orelse 1024);
+    const vis_cells: u64 = @intCast(in.vision_max_cells orelse 2048);
     const swa_blk_bytes = kv_conv_pager.bytesPerBlock(in.kv_mode, nkv_local, mc.head_dim, kv_conv_pager.BLOCK_SIZE);
     const swa_per_seq = ((mc.sliding_window_size + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE) * swa_visits * swa_blk_bytes;
     const conv_and_ws_per_seq: usize = 6 * 1024 * 1024;
     const runtime_headroom: u64 =
-        1024 * @as(u64, 1024 * 1024) +
+        896 * @as(u64, 1024 * 1024) +
         vis_cells * 128 * 1024 +
         @as(u64, @intCast(in.max_active_seqs * (swa_per_seq + conv_and_ws_per_seq)));
     const static_est = pack_per_rank + moe_pool_vram + dense_i8_est + runtime_headroom;
@@ -334,6 +334,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .served_model_name = opts.served_model_name,
         .chat_template = opts.active_model_cfg.chat_template,
         .default_eos_id = opts.default_eos_id,
+        .image_token_id = q4_eng.modelInfo().image_token_id,
     };
     if (opts.run_test_server) {
         try qwen4_e2e_test.runQwen4ServerLoopbackCheck(opts.allocator, q4_eng, tok_ptr, srv_cfg, out);
@@ -471,6 +472,11 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .moe_offload_vram_mb = opts.moe_offload_vram_mb,
         .model_cfg = opts.active_model_cfg,
     });
+    var opt_tok: ?tokenizer.BpeTokenizer = if (opts.tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(opts.allocator, tp) else null;
+    defer if (opt_tok) |*t| t.deinit();
+    const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
+    const resolved_image_tok_id: u32 = (if (tok_ptr) |t| t.image_token_id else null) orelse opts.active_model_cfg.image_token_id orelse cfg.image_token_id;
+
     const serve_chunk = opts.prefill_chunk_opt orelse 256;
     const eng_cfg = continuous_batch.EngineConfig{
         .kv_mode = opts.kv_cache_mode,
@@ -494,6 +500,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .moe_offload_ram_mb = opts.moe_offload_ram_mb,
         .moe_offload_disk_path = opts.moe_offload_disk_path,
         .moe_lookahead = opts.moe_lookahead,
+        .image_token_id = resolved_image_tok_id,
     };
     var eng = if (opts.tp_world > 1)
         try continuous_batch.ContinuousBatchEngine.initTpWithConfig(
@@ -541,10 +548,6 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         return error.InvalidArgs;
     }
 
-    var opt_tok: ?tokenizer.BpeTokenizer = if (opts.tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(opts.allocator, tp) else null;
-    defer if (opt_tok) |*t| t.deinit();
-    const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
-    const resolved_image_tok_id: u32 = (if (tok_ptr) |t| t.image_token_id else null) orelse opts.active_model_cfg.image_token_id orelse cfg.image_token_id;
     applyEosTokens(&eng, &opts.active_model_cfg, tok_ptr, opts.default_eos_id);
 
     const srv_cfg = io_uring_http.ServerConfig{
@@ -567,7 +570,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         const active_draft_vocab: usize = if (eng.dm) |*dm| (if (dm.hot_vocab_len > 0) dm.hot_vocab_len else eng.m.vocab_size) else 0;
         const active_dense: []const u8 = if (eng.dense_mode == abi.HIX2_DENSE_MODE_FP16) "fp16" else "w8a16";
         const active_prefill_act: []const u8 = if (eng.m.moe_prefill_fp16) "fp16" else "int8";
-        const vcn_active = if (eng.vcn_ctx) |vc| vc.probe.hasHardwareJpeg() else false;
+        const vcn_active = if (eng.vcn_ctx) |vc| vc.hasHardwareJpeg() else false;
         try out.print(
             "[hix2-serve] model={s} tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} moe_prefill_act={s} max_seqs={d} chunk={d} megakernel={} mega_ctas={d} speculator={s} draft_vocab={d} vcn={} max_conns={d} max_body_mb={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
             .{

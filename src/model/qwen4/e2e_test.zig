@@ -91,6 +91,42 @@ fn qwen4LoopbackClientFn(ctx: *Qwen4LoopbackCtx) void {
         return;
     };
     _ = ctx.checks.fetchAdd(1, .acq_rel);
+
+    // 4. Qwen4 multimodal image_url must cleanly reject with HTTP 422 (never 500)
+    const mm_body = std.fmt.allocPrint(
+        alloc,
+        "{{\"model\":\"{s}\",\"max_tokens\":4,\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:image/x-portable-pixmap;base64,UDYKMSAxCjI1NQoBAgM=\"}}}},{{\"type\":\"text\",\"text\":\"Describe\"}}]}}]}}",
+        .{ctx.served_model_name},
+    ) catch {
+        ctx.err_flag.store(5, .release);
+        return;
+    };
+    defer alloc.free(mm_body);
+    const mm_req = std.fmt.allocPrint(
+        alloc,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ mm_body.len, mm_body },
+    ) catch {
+        ctx.err_flag.store(5, .release);
+        return;
+    };
+    defer alloc.free(mm_req);
+    loopbackTcpExchange(alloc, ctx.port, mm_req, "HTTP/1.1 422 Unprocessable Entity") catch {
+        ctx.err_flag.store(6, .release);
+        return;
+    };
+    _ = ctx.checks.fetchAdd(1, .acq_rel);
+
+    // 5. Prometheus metrics confirm 422=1 and 500=0
+    loopbackTcpExchange(alloc, ctx.port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "hix2_http_errors_total{code=\"500\"} 0") catch {
+        ctx.err_flag.store(7, .release);
+        return;
+    };
+    loopbackTcpExchange(alloc, ctx.port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "hix2_http_errors_total{code=\"422\"} 1") catch {
+        ctx.err_flag.store(8, .release);
+        return;
+    };
+    _ = ctx.checks.fetchAdd(1, .acq_rel);
 }
 
 pub fn runQwen4ServerLoopbackCheck(
@@ -119,11 +155,11 @@ pub fn runQwen4ServerLoopbackCheck(
     thr.join();
     try run_res;
 
-    if (ctx.err_flag.load(.acquire) != 0 or ctx.checks.load(.acquire) != 3) {
-        try out.print("[FAIL] qwen4_server_loopback: err={d} checks={d}/3\n", .{ ctx.err_flag.load(.acquire), ctx.checks.load(.acquire) });
+    if (ctx.err_flag.load(.acquire) != 0 or ctx.checks.load(.acquire) != 5) {
+        try out.print("[FAIL] qwen4_server_loopback: err={d} checks={d}/5\n", .{ ctx.err_flag.load(.acquire), ctx.checks.load(.acquire) });
         return error.VerificationFailed;
     }
-    try out.print("[PASS] qwen4_server_loopback (port={d} checks=3/3 health+models+chat_sse_done)\n", .{bound_port});
+    try out.print("[PASS] qwen4_server_loopback (port={d} checks=5/5 health+models+chat_sse_done+img_422+metrics_500_0)\n", .{bound_port});
 }
 
 fn drainQwen4DeltasForPair(

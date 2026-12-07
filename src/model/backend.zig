@@ -13,6 +13,10 @@ pub const ModelInfo = struct {
     eos_token_ids: [4]u32 = .{ 0, 0, 0, 0 },
     eos_token_count: u8 = 0,
     image_token_id: u32 = 200_054,
+    supports_vision: bool = false,
+    vision_max_cells: usize = 0,
+    vision_max_images: usize = 0,
+    has_vcn: bool = false,
 };
 
 pub const TokenDelta = struct {

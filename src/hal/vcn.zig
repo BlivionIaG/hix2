@@ -341,15 +341,52 @@ pub fn parseJpegHeader(data: []const u8) !JpegInfo {
     return error.InvalidJpeg;
 }
 
+fn findJpegFrameEnd(data: []const u8, soi: usize) ?usize {
+    var i: usize = soi + 2;
+    while (i < data.len) {
+        if (data[i] != 0xFF) {
+            i += 1;
+            continue;
+        }
+        while (i < data.len and data[i] == 0xFF) i += 1;
+        if (i >= data.len) return null;
+        const m = data[i];
+        i += 1;
+        if (m == 0x00 or m == 0x01 or m == 0xD8 or (m >= 0xD0 and m <= 0xD7)) continue;
+        if (m == 0xD9) return i;
+        if (i + 2 > data.len) return null;
+        const seg_len: usize = (@as(usize, data[i]) << 8) | @as(usize, data[i + 1]);
+        if (seg_len < 2 or i + seg_len > data.len) return null;
+        i += seg_len;
+        if (m == 0xDA) {
+            while (i < data.len) {
+                if (data[i] != 0xFF) {
+                    i += 1;
+                    continue;
+                }
+                while (i + 1 < data.len and data[i + 1] == 0xFF) i += 1;
+                if (i + 1 >= data.len) return null;
+                const next_m = data[i + 1];
+                if (next_m == 0x00 or (next_m >= 0xD0 and next_m <= 0xD7)) {
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    return null;
+}
+
 /// Extracts individual JPEG frames from a concatenated MJPEG stream (`FF D8 ... FF D9`).
+/// Skips EXIF/APPn/COM segments by length and byte-stuffed `FF 00` in entropy data.
 pub fn splitMjpegFrames(allocator: std.mem.Allocator, data: []const u8, max_frames: usize) ![][]const u8 {
     var frames = std.ArrayList([]const u8).empty;
     errdefer frames.deinit(allocator);
     var pos: usize = 0;
     while (pos + 4 <= data.len and frames.items.len < max_frames) {
         const soi = std.mem.indexOfPos(u8, data, pos, "\xFF\xD8") orelse break;
-        const eoi = std.mem.indexOfPos(u8, data, soi + 2, "\xFF\xD9") orelse break;
-        const end = eoi + 2;
+        const end = findJpegFrameEnd(data, soi) orelse break;
         try frames.append(allocator, data[soi..end]);
         pos = end;
     }
@@ -507,11 +544,18 @@ const JpegSurfaceLayout = struct {
 
     fn fromInfo(info: JpegInfo, jpeg_len: usize) !JpegSurfaceLayout {
         if (!info.is_baseline_yuv420 and !info.is_baseline_gray) return error.UnsupportedJpeg;
+        if (info.width == 0 or info.height == 0 or info.width > 16384 or info.height > 16384 or
+            jpeg_len == 0 or jpeg_len > 64 * 1024 * 1024)
+        {
+            return error.UnsupportedJpeg;
+        }
         const y_pitch: usize = alignUp(info.width, 256);
         const aligned_h: usize = alignUp(info.height, 16);
-        const uv_offset: usize = y_pitch * aligned_h;
+        const y_bytes: usize = y_pitch * aligned_h;
+        const uv_offset: usize = if (info.is_baseline_gray) 0 else y_bytes;
         const uv_bytes: usize = if (info.is_baseline_gray) 0 else y_pitch * (aligned_h / 2);
-        const dst_bytes: usize = alignUp(@max(uv_offset + uv_bytes, 4096), 4096);
+        const dst_bytes: usize = alignUp(@max(y_bytes + uv_bytes, 4096), 4096);
+        if (dst_bytes > 256 * 1024 * 1024) return error.UnsupportedJpeg;
         const bsd_size: u32 = @intCast(alignUp(jpeg_len, 128));
         return .{
             .width = info.width,
@@ -630,11 +674,17 @@ pub const VcnContext = struct {
             if (drmIoctl(fd, DRM_IOCTL_AMDGPU_CTX, &c_req)) |_| {
                 ctx_id = c_req.out.alloc.ctx_id;
             } else |_| {}
-            if (queryDevVaWindow(fd)) |win| {
-                va_align = win.va_align;
-                va_cursor = alignUpU64(@max(win.va_offset, 0x1000_0000), va_align);
-                va_max = win.va_max;
-            } else |_| {}
+            if (ctx_id != 0) {
+                if (queryDevVaWindow(fd)) |win| {
+                    va_align = win.va_align;
+                    va_cursor = alignUpU64(@max(win.va_offset, 0x1000_0000), va_align);
+                    va_max = win.va_max;
+                } else |_| {
+                    var free_req = DrmAmdgpuCtx{ .in = .{ .op = AMDGPU_CTX_OP_FREE_CTX, .ctx_id = ctx_id } };
+                    _ = linux.ioctl(fd, DRM_IOCTL_AMDGPU_CTX, @intFromPtr(&free_req));
+                    ctx_id = 0;
+                }
+            }
         }
 
         return .{
@@ -646,6 +696,10 @@ pub const VcnContext = struct {
             .va_align = va_align,
             .jpeg_ib_size_align = @max(jpeg_ip.ib_size_alignment, 16),
         };
+    }
+
+    pub fn hasHardwareJpeg(self: *const VcnContext) bool {
+        return self.fd != null and self.ctx_id != 0 and self.va_max > self.va_cursor and self.probe.hasHardwareJpeg();
     }
 
     pub fn deinit(self: *VcnContext) void {
@@ -1441,5 +1495,31 @@ test "DRM AMDGPU VCN ioctl struct sizes, JPEG parser, MJPEG splitter, PACKETJ, a
         .is_baseline_gray = true,
     }, 512);
     try std.testing.expect(lay_gray.is_gray);
+    try std.testing.expectEqual(@as(usize, 0), lay_gray.uv_offset);
     try std.testing.expectEqual(@as(usize, 256 * 64), lay_gray.dst_bytes);
+
+    // Oversized JPEG dimension guard
+    try std.testing.expectError(error.UnsupportedJpeg, JpegSurfaceLayout.fromInfo(.{
+        .width = 32768,
+        .height = 32768,
+        .num_components = 3,
+        .is_baseline_yuv420 = true,
+        .is_baseline_gray = false,
+    }, 1024));
+
+    // EXIF APP1 thumbnail inside MJPEG frame must not truncate at inner FF D9
+    const fake_exif_jpeg = [_]u8{
+        0xFF, 0xD8,
+        0xFF, 0xE1, 0x00, 0x0A, 'E', 'x', 0xFF, 0xD8, 0x12, 0x34, 0xFF, 0xD9,
+        0xFF, 0xDA, 0x00, 0x04, 0x01, 0x02,
+        0xAA, 0xFF, 0x00, 0xFF, 0xD0, 0xBB,
+        0xFF, 0xD9,
+    };
+    const two_frames = try std.mem.concat(allocator, u8, &.{ &fake_exif_jpeg, &fake_exif_jpeg });
+    defer allocator.free(two_frames);
+    const split = try splitMjpegFrames(allocator, two_frames, 8);
+    defer allocator.free(split);
+    try std.testing.expectEqual(@as(usize, 2), split.len);
+    try std.testing.expectEqual(fake_exif_jpeg.len, split[0].len);
+    try std.testing.expectEqual(fake_exif_jpeg.len, split[1].len);
 }
