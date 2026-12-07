@@ -633,7 +633,7 @@ fn testGdnCase(
     const norm_w = try allocator.alloc(u16, D);
     defer allocator.free(norm_w);
 
-    fillDetF16(qkv_all, 0x301 + @intFromEnum(gate_type), 0.015);
+    fillDetF16(qkv_all, 0x301 + @backingInt(gate_type), 0.015);
     fillDetF16(z_all, 0x302, 0.02);
     fillDetF16(a_all, 0x303, 0.01);
     fillDetF16(b_all, 0x304, 0.01);
@@ -692,7 +692,7 @@ fn testGdnCase(
             .num_v_heads = H_v,
             .head_dim = D,
             .update_state = 1,
-            .output_gate_type = @intFromEnum(gate_type),
+            .output_gate_type = @backingInt(gate_type),
             .eps = 1.0e-6,
             .q_scale = q_scale,
         };
@@ -841,7 +841,7 @@ fn testGdnCase(
             .m_tokens = m_u,
             .num_v_heads = H_v,
             .head_dim = D,
-            .output_gate_type = @intFromEnum(gate_type),
+            .output_gate_type = @backingInt(gate_type),
             .eps = 1.0e-6,
             .pad = 0,
         };
@@ -1808,8 +1808,8 @@ fn testMoeAndEmbedSuite(
             for (0..E) |e| {
                 const e_codes = codes[e * r_rows * wr ..][0 .. r_rows * wr];
                 const e_bo = bo[e * (g_r + 1) ..][0 .. g_r + 1];
-                const e_bnb = bnb[e * g_r ..][0 .. g_r];
-                const e_rs = rs[e * r_rows ..][0 .. r_rows];
+                const e_bnb = bnb[e * g_r ..][0..g_r];
+                const e_rs = rs[e * r_rows ..][0..r_rows];
                 const e_cs: ?[]u16 = if (cs_opt) |cs| cs[e * k_cols ..][0..k_cols] else null;
 
                 for (0..g_r) |g| {

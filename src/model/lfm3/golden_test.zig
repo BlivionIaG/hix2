@@ -98,6 +98,7 @@ pub fn runGolden(
     defer pack.deinit();
     const w = try runner.loadWeights(allocator, device, &arena, &pack);
     var rn = try runner.Runner.init(allocator, device, q, sig, k, w, &arena, T, 1);
+    defer rn.deinit();
     const st = try runner.SeqState.init(allocator, device, &arena, 2048);
     try out.print("[lfm3-golden] {d} tokens, weights+state {d:.2} GiB\n", .{ T, @as(f64, @floatFromInt(arena.usedBytes())) / (1024.0 * 1024.0 * 1024.0) });
 

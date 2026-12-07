@@ -216,6 +216,36 @@ fn makeServerConfig(c: CommonServeOpts, image_token_id: u32) io_uring_http.Serve
     };
 }
 
+fn serveHttpWithModel(
+    c: CommonServeOpts,
+    eng: anytype,
+    tok_override: ?*const tokenizer.BpeTokenizer,
+    image_token_id: u32,
+    loopback_fn: anytype,
+    banner_fn: anytype,
+    out: anytype,
+) !void {
+    var owned_tok: ?tokenizer.BpeTokenizer = if (tok_override == null and c.tokenizer_path != null)
+        try tokenizer.BpeTokenizer.loadFromFile(c.allocator, c.tokenizer_path.?)
+    else
+        null;
+    defer if (owned_tok) |*t| t.deinit();
+    const tok_ptr: ?*const tokenizer.BpeTokenizer = tok_override orelse (if (owned_tok) |*t| t else null);
+
+    applyEosTokens(eng, &c.active_model_cfg, tok_ptr, c.default_eos_id);
+    const srv_cfg = makeServerConfig(c, image_token_id);
+
+    if (c.run_test_server) {
+        if (@TypeOf(loopback_fn) != @TypeOf(null)) {
+            try loopback_fn(c.allocator, eng, tok_ptr, srv_cfg, out);
+        }
+    }
+    if (c.run_serve) {
+        try banner_fn(c, eng, out);
+        try serveHttpLoop(c.allocator, c.serve_host, c.serve_port, eng.backend(), tok_ptr, srv_cfg, out);
+    }
+}
+
 pub fn computeMinAvailVram(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -351,24 +381,39 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     }, c.tp_world, c.topo, c.gpu_ids, null);
     defer q4_eng.deinit();
 
-    var opt_tok: ?tokenizer.BpeTokenizer = if (c.tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(c.allocator, tp) else null;
-    defer if (opt_tok) |*t| t.deinit();
-    const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
-    applyEosTokens(q4_eng, &c.active_model_cfg, tok_ptr, c.default_eos_id);
-
-    const srv_cfg = makeServerConfig(c, q4_eng.modelInfo().image_token_id);
-    if (c.run_test_server) {
-        try qwen4_e2e_test.runQwen4ServerLoopbackCheck(c.allocator, q4_eng, tok_ptr, srv_cfg, out);
-    }
-    if (c.run_serve) {
-        const integ = ebpf_monitor.checkHostIntegrity(null, false);
-        const vm_t = ebpf_monitor.snapshotTelemetry(c.io, c.allocator);
-        try out.print(
-            "[hix2-serve] arch=qwen4_moe model={s} tp={d} layers={d} max_seq_len={d} chunk={d} max_seqs={d} kv={s} ple_storage={s} moe_offload_vram_mb={d} moe_lookahead={} megakernel={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
-            .{ c.served_model_name, c.tp_world, q4_eng.w.layers.len, q4_max_seq, q4_chunk, q4_eng.slots.len, @tagName(opts.kv_cache_mode), @tagName(q4_eng.w.ple_storage), c.moe_offload_vram_mb, c.moe_lookahead, q4_eng.mega_worker != null, integ.memlock_unlimited, integ.compact_unevictable_allowed, vm_t.evicted_ms },
-        );
-        try serveHttpLoop(c.allocator, c.serve_host, c.serve_port, q4_eng.backend(), tok_ptr, srv_cfg, out);
-    }
+    try serveHttpWithModel(
+        c,
+        q4_eng,
+        null,
+        q4_eng.modelInfo().image_token_id,
+        qwen4_e2e_test.runQwen4ServerLoopbackCheck,
+        struct {
+            fn log(cmn: CommonServeOpts, eng_ptr: *qwen4_runner.Qwen4Engine, w: anytype) !void {
+                const integ = ebpf_monitor.checkHostIntegrity(null, false);
+                const vm_t = ebpf_monitor.snapshotTelemetry(cmn.io, cmn.allocator);
+                try w.print(
+                    "[hix2-serve] arch=qwen4_moe model={s} tp={d} layers={d} max_seq_len={d} chunk={d} max_seqs={d} kv={s} ple_storage={s} moe_offload_vram_mb={d} moe_lookahead={} megakernel={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
+                    .{
+                        cmn.served_model_name,
+                        cmn.tp_world,
+                        eng_ptr.w.layers.len,
+                        eng_ptr.cfg.max_seq_len,
+                        eng_ptr.cfg.max_chunk,
+                        eng_ptr.slots.len,
+                        @tagName(eng_ptr.cfg.kv_mode),
+                        @tagName(eng_ptr.w.ple_storage),
+                        cmn.moe_offload_vram_mb,
+                        cmn.moe_lookahead,
+                        eng_ptr.mega_worker != null,
+                        integ.memlock_unlimited,
+                        integ.compact_unevictable_allowed,
+                        vm_t.evicted_ms,
+                    },
+                );
+            }
+        }.log,
+        out,
+    );
 }
 
 pub const Lfm3ServeOpts = struct {
@@ -406,22 +451,26 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     defer eng.deinit();
     eng.attachVcn(c.topo.gpus[0].drm_render_minor) catch |err| try out.print("[hix2-serve] VCN JPEG decode unavailable ({s}); using CPU JPEG fallback\n", .{@errorName(err)});
 
-    var opt_tok: ?tokenizer.BpeTokenizer = if (c.tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(c.allocator, tp) else null;
-    defer if (opt_tok) |*t| t.deinit();
-    const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
-    applyEosTokens(eng, &c.active_model_cfg, tok_ptr, c.default_eos_id);
-
-    const srv_cfg = makeServerConfig(c, lfm3_engine.image_token_id);
-    if (c.run_serve) {
-        try out.print("[hix2-serve] arch=lfm3_omni model={s} max_seq_len={d} chunk={d} max_seqs={d} vram_est={d}MiB\n", .{
-            c.served_model_name,
-            ecfg.max_seq_len,
-            ecfg.max_chunk,
-            ecfg.max_active_seqs,
-            lfm3_engine.estimateVramBytes(ecfg) / (1024 * 1024),
-        });
-        try serveHttpLoop(c.allocator, c.serve_host, c.serve_port, eng.backend(), tok_ptr, srv_cfg, out);
-    }
+    try serveHttpWithModel(
+        c,
+        eng,
+        null,
+        lfm3_engine.image_token_id,
+        null,
+        struct {
+            fn log(cmn: CommonServeOpts, eng_ptr: *lfm3_engine.Lfm3Engine, w: anytype) !void {
+                const mc = eng_ptr.cfg;
+                try w.print("[hix2-serve] arch=lfm3_omni model={s} max_seq_len={d} chunk={d} max_seqs={d} vram_est={d}MiB\n", .{
+                    cmn.served_model_name,
+                    mc.max_seq_len,
+                    mc.max_chunk,
+                    mc.max_active_seqs,
+                    lfm3_engine.estimateVramBytes(mc) / (1024 * 1024),
+                });
+            }
+        }.log,
+        out,
+    );
 }
 
 pub const Inkling2ServeOpts = struct {
@@ -590,65 +639,68 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         return error.InvalidArgs;
     }
 
-    applyEosTokens(&eng, &c.active_model_cfg, tok_ptr, c.default_eos_id);
-    const srv_cfg = makeServerConfig(c, resolved_image_tok_id);
-
-    if (c.run_test_server) {
-        try inkling2_engine_bench.runServerLoopbackSelfTest(c.allocator, &eng, tok_ptr, srv_cfg, out);
-    }
-    if (c.run_serve) {
-        const integ = ebpf_monitor.checkHostIntegrity(null, false);
-        const vm_t = ebpf_monitor.snapshotTelemetry(c.io, c.allocator);
-        const active_spec: []const u8 = if (eng.enable_dspark and eng.dm != null) "dspark" else "none";
-        const active_draft_vocab: usize = if (eng.dm) |*dm| (if (dm.hot_vocab_len > 0) dm.hot_vocab_len else eng.m.vocab_size) else 0;
-        const active_dense: []const u8 = if (eng.dense_mode == abi.HIX2_DENSE_MODE_FP16) "fp16" else "w8a16";
-        const active_prefill_act: []const u8 = if (eng.m.moe_prefill_fp16) "fp16" else "int8";
-        const vcn_active = if (eng.vcn_ctx) |vc| vc.hasHardwareJpeg() else false;
-        try out.print(
-            "[hix2-serve] model={s} tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} moe_prefill_act={s} max_seqs={d} chunk={d} megakernel={} mega_ctas={d} speculator={s} draft_vocab={d} vcn={} max_conns={d} max_body_mb={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
-            .{
-                c.served_model_name,
-                c.tp_world,
-                sizing.max_seq_len,
-                sizing.blocks_per_visit,
-                @tagName(opts.kv_cache_mode),
-                active_dense,
-                active_prefill_act,
-                c.max_active_seqs,
-                serve_chunk,
-                eng.enable_megakernel,
-                eng.m.mega_ctas,
-                active_spec,
-                active_draft_vocab,
-                vcn_active,
-                c.max_conns,
-                c.max_body_mb,
-                integ.memlock_unlimited,
-                integ.compact_unevictable_allowed,
-                vm_t.evicted_ms,
-            },
-        );
-        if (!integ.memlock_unlimited or integ.compact_unevictable_allowed != 0) {
-            try out.print("[WARN] host KFD memory integrity suboptimal (memlock_unlimited={} compact_unevictable={})\n", .{
-                integ.memlock_unlimited, integ.compact_unevictable_allowed,
-            });
-        }
-        if (c.kv_offload_ram_mb > 0) {
-            try out.print("[hix2-serve] kv_offload_ram_mb={d} disk={s}\n", .{
-                c.kv_offload_ram_mb,
-                c.kv_offload_disk_path orelse "none",
-            });
-        }
-        if (c.moe_offload_vram_mb > 0) {
-            try out.print("[hix2-serve] moe_offload_vram_mb={d} moe_offload_ram_mb={d} disk={s} lookahead={}\n", .{
-                c.moe_offload_vram_mb,
-                c.moe_offload_ram_mb,
-                c.moe_offload_disk_path orelse "none",
-                c.moe_lookahead,
-            });
-        }
-        try serveHttpLoop(c.allocator, c.serve_host, c.serve_port, eng.backend(), tok_ptr, srv_cfg, out);
-    }
+    try serveHttpWithModel(
+        c,
+        &eng,
+        tok_ptr,
+        resolved_image_tok_id,
+        inkling2_engine_bench.runServerLoopbackSelfTest,
+        struct {
+            fn log(cmn: CommonServeOpts, eng_ptr: *continuous_batch.ContinuousBatchEngine, w: anytype) !void {
+                const integ = ebpf_monitor.checkHostIntegrity(null, false);
+                const vm_t = ebpf_monitor.snapshotTelemetry(cmn.io, cmn.allocator);
+                const active_spec: []const u8 = if (eng_ptr.enable_dspark and eng_ptr.dm != null) "dspark" else "none";
+                const active_draft_vocab: usize = if (eng_ptr.dm) |*dm| (if (dm.hot_vocab_len > 0) dm.hot_vocab_len else eng_ptr.m.vocab_size) else 0;
+                const active_dense: []const u8 = if (eng_ptr.dense_mode == abi.HIX2_DENSE_MODE_FP16) "fp16" else "w8a16";
+                const active_prefill_act: []const u8 = if (eng_ptr.m.moe_prefill_fp16) "fp16" else "int8";
+                const vcn_active = if (eng_ptr.vcn_ctx) |vc| vc.hasHardwareJpeg() else false;
+                try w.print(
+                    "[hix2-serve] model={s} tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} moe_prefill_act={s} max_seqs={d} chunk={d} megakernel={} mega_ctas={d} speculator={s} draft_vocab={d} vcn={} max_conns={d} max_body_mb={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
+                    .{
+                        cmn.served_model_name,
+                        cmn.tp_world,
+                        eng_ptr.m.pager.max_seq_len,
+                        eng_ptr.m.pager.blocks_per_visit,
+                        @tagName(eng_ptr.kv_mode),
+                        active_dense,
+                        active_prefill_act,
+                        cmn.max_active_seqs,
+                        eng_ptr.prefill_chunk,
+                        eng_ptr.enable_megakernel,
+                        eng_ptr.m.mega_ctas,
+                        active_spec,
+                        active_draft_vocab,
+                        vcn_active,
+                        cmn.max_conns,
+                        cmn.max_body_mb,
+                        integ.memlock_unlimited,
+                        integ.compact_unevictable_allowed,
+                        vm_t.evicted_ms,
+                    },
+                );
+                if (!integ.memlock_unlimited or integ.compact_unevictable_allowed != 0) {
+                    try w.print("[WARN] host KFD memory integrity suboptimal (memlock_unlimited={} compact_unevictable={})\n", .{
+                        integ.memlock_unlimited, integ.compact_unevictable_allowed,
+                    });
+                }
+                if (cmn.kv_offload_ram_mb > 0) {
+                    try w.print("[hix2-serve] kv_offload_ram_mb={d} disk={s}\n", .{
+                        cmn.kv_offload_ram_mb,
+                        cmn.kv_offload_disk_path orelse "none",
+                    });
+                }
+                if (cmn.moe_offload_vram_mb > 0) {
+                    try w.print("[hix2-serve] moe_offload_vram_mb={d} moe_offload_ram_mb={d} disk={s} lookahead={}\n", .{
+                        cmn.moe_offload_vram_mb,
+                        cmn.moe_offload_ram_mb,
+                        cmn.moe_offload_disk_path orelse "none",
+                        cmn.moe_lookahead,
+                    });
+                }
+            }
+        }.log,
+        out,
+    );
 }
 
 test "resolveServingSeqAndKvBlocks auto-fits model max to VRAM budget" {

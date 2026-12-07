@@ -5,7 +5,7 @@ const hal = @import("../../hal/hal.zig");
 const ArenaMod = @import("../../mem/arena.zig");
 const PagerMod = @import("kv_conv_pager.zig");
 const cfg = @import("config.zig").Inkling2Config;
-const layer0 = @import("layer0.zig");
+const test_utils = @import("test_utils.zig");
 const decode = @import("decode.zig");
 const decode_test = @import("decode_test.zig");
 const batched_decode = @import("batched_decode.zig");
@@ -93,7 +93,7 @@ fn testBatchedSoloVsConcurrentParity(
                     const ref_lg = solo_logits[(sid * STEPS + st) * VOCAB_SIZE ..][0..VOCAB_SIZE];
                     const got_lg = conc_logits[j * VOCAB_SIZE ..][0..VOCAB_SIZE];
                     if (out_t[j] != solo_toks[sid][st] or !std.mem.eql(u8, std.mem.sliceAsBytes(got_lg), std.mem.sliceAsBytes(ref_lg))) {
-                        const st_cmp = layer0.compareF32(got_lg, ref_lg);
+                        const st_cmp = test_utils.compareF32(got_lg, ref_lg);
                         try out.print("FAIL solo_vs_c4 ({s}, sid={d}, step={d}): got_tok={d} solo_tok={d} rel_l2={e:.3} max_abs={e:.3}\n", .{
                             mc.label, sid, st, out_t[j], solo_toks[sid][st], st_cmp.rel_l2, st_cmp.max_abs,
                         });
@@ -120,7 +120,7 @@ fn testBatchedSoloVsConcurrentParity(
                 const ref_lg = solo_logits[(sid * STEPS + st) * VOCAB_SIZE ..][0..VOCAB_SIZE];
                 const got_lg = conc_logits[sid * VOCAB_SIZE ..][0..VOCAB_SIZE];
                 if (out8[sid] != solo_toks[sid][st] or !std.mem.eql(u8, std.mem.sliceAsBytes(got_lg), std.mem.sliceAsBytes(ref_lg))) {
-                    const st_cmp = layer0.compareF32(got_lg, ref_lg);
+                    const st_cmp = test_utils.compareF32(got_lg, ref_lg);
                     try out.print("FAIL solo_vs_c8 ({s}, sid={d}, step={d}): got_tok={d} solo_tok={d} rel_l2={e:.3} max_abs={e:.3}\n", .{
                         mc.label, sid, st, out8[sid], solo_toks[sid][st], st_cmp.rel_l2, st_cmp.max_abs,
                     });
@@ -148,7 +148,7 @@ fn testBatchedSoloVsConcurrentParity(
         for (0..STEPS) |st| {
             pkt.seq_pos = pos0[0] + @as(u32, @intCast(st));
             pkt.token_id = m_tok;
-            pkt.kv_mode = @intFromEnum(mc.kv_mode);
+            pkt.kv_mode = @backingInt(mc.kv_mode);
             pkt.dense_mode = mc.dense_mode;
             pkt.num_visits = abi.HIX2_NUM_VISITS;
             pkt.vocab_size = VOCAB_SIZE;
@@ -227,7 +227,7 @@ fn benchConcurrencyScaling(
             for (0..(n_warmup + n_iters)) |it| {
                 pkt.seq_pos = clen + @as(u32, @intCast(it));
                 pkt.token_id = mtok;
-                pkt.kv_mode = @intFromEnum(mc.kv_mode);
+                pkt.kv_mode = @backingInt(mc.kv_mode);
                 pkt.dense_mode = mc.dense_mode;
                 pkt.num_visits = abi.HIX2_NUM_VISITS;
                 pkt.vocab_size = VOCAB_SIZE;
@@ -378,7 +378,7 @@ pub fn runConcurrencySuite(
             const ref = solo_lg[i * VOCAB_SIZE ..][0..VOCAB_SIZE];
             const got = bat_lg[i * VOCAB_SIZE ..][0..VOCAB_SIZE];
             if (bat_t[i] != solo_t[i] or !std.mem.eql(u8, std.mem.sliceAsBytes(got), std.mem.sliceAsBytes(ref))) {
-                const cmp = layer0.compareF32(got, ref);
+                const cmp = test_utils.compareF32(got, ref);
                 try out.print("FAIL batched_wide_c12 (sid={d}): got={d} solo={d} rel_l2={e:.3}\n", .{ i, bat_t[i], solo_t[i], cmp.rel_l2 });
                 return error.VerificationFailed;
             }
@@ -405,11 +405,11 @@ fn setupSharedPrefix128kPager(
         const swa_start = if (prefix_len > 1024) prefix_len - 1024 else 0;
         for (0..PagerMod.NUM_VISITS) |v| {
             if (PagerMod.VISIT_TABLE[v].is_sliding) {
-                for (swa_start .. prefix_len + extra_tail) |p| {
+                for (swa_start..prefix_len + extra_tail) |p| {
                     _ = try m.pager.ensureSlot(sid, v, p);
                 }
             } else {
-                for (prefix_len .. prefix_len + extra_tail) |p| {
+                for (prefix_len..prefix_len + extra_tail) |p| {
                     _ = try m.pager.ensureSlot(sid, v, p);
                 }
             }
@@ -516,7 +516,7 @@ fn verifyAndBenchAttnPair(
         .d_rel = cfg.d_rel,
         .rel_extent = cfg.rel_extent,
         .window = 0,
-        .kv_mode = @intFromEnum(kv_mode),
+        .kv_mode = @backingInt(kv_mode),
         .block_size = PagerMod.BLOCK_SIZE,
         .max_l_blocks = max_l_blocks,
         .max_splits = ws.max_splits,
@@ -562,7 +562,7 @@ fn verifyAndBenchAttnPair(
         .d_rel = cfg.d_rel,
         .rel_extent = cfg.rel_extent,
         .window = 0,
-        .kv_mode = @intFromEnum(kv_mode),
+        .kv_mode = @backingInt(kv_mode),
         .block_size = PagerMod.BLOCK_SIZE,
         .max_l_blocks = max_l_blocks,
         .max_splits = ws.max_splits,
@@ -617,10 +617,10 @@ fn verifyAndBenchAttnPair(
         try ws.arena.copyOut(m.device, std.mem.sliceAsBytes(got_u16), .{ .va = ws.attn_out_s.va, .offset = ws.attn_out_s.offset, .size = n_q * @sizeOf(u16) });
 
         for (0..n_q) |i| {
-            ref_f[i] = @floatCast(layer0.f16BitsToF64(ref_u16[i]));
-            got_f[i] = @floatCast(layer0.f16BitsToF64(got_u16[i]));
+            ref_f[i] = @floatCast(test_utils.f16BitsToF64(ref_u16[i]));
+            got_f[i] = @floatCast(test_utils.f16BitsToF64(got_u16[i]));
         }
-        const st = layer0.compareF32(got_f, ref_f);
+        const st = test_utils.compareF32(got_f, ref_f);
         if (st.rel_l2 > 5.0e-4) {
             try out.print("FAIL decode_l3_mq parity ({s}, {s}, q={d}, L={d}, shared={d}): rel_l2={e:.3} max_abs={e:.3}\n", .{
                 tag, @tagName(kv_mode), m_queries, ctx_len, shared_prefix, st.rel_l2, st.max_abs,
@@ -775,4 +775,3 @@ pub fn benchDecodeL3MultiQuerySuite(
         }
     }
 }
-

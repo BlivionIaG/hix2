@@ -7,7 +7,6 @@ const hi2 = @import("../loader/hi2_repack.zig");
 const tokenizer = @import("../loader/tokenizer.zig");
 const arena = @import("../mem/arena.zig");
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
-const layer0 = @import("../model/inkling2/layer0.zig");
 const cfg = @import("../model/inkling2/config.zig").Inkling2Config;
 const decode = @import("../model/inkling2/decode.zig");
 const prefill = @import("../model/inkling2/prefill.zig");
@@ -18,6 +17,25 @@ const p2p_tp = @import("../sched/p2p_tp.zig");
 const vision = @import("../model/inkling2/vision.zig");
 
 const nowNs = util_mod.common.nowNs;
+
+fn collectSingleRequest(
+    allocator: std.mem.Allocator,
+    eng: *continuous_batch.ContinuousBatchEngine,
+    prompt: []const u32,
+    max_tokens: u32,
+) ![]u32 {
+    var gen = std.ArrayList(u32).empty;
+    errdefer gen.deinit(allocator);
+    const rid = try eng.enqueue(prompt, &.{}, .{ .max_tokens = max_tokens, .temperature = 0.0 }, null);
+    while (try eng.step()) {
+        const ds = try eng.takeDeltas(allocator);
+        defer allocator.free(ds);
+        for (ds) |d| {
+            if (d.req_id == rid) try gen.append(allocator, d.token_id);
+        }
+    }
+    return gen.toOwnedSlice(allocator);
+}
 
 fn pwSign(seed: u32, idx: u32) f64 {
     const h = (seed ^ idx) *% abi.HIX2_HASH_MUL;
@@ -531,7 +549,7 @@ pub fn runRealInkling2Suite(
     try prefill.runPrefillSeqRange48VisitEx(&eng.m, &eng.p_ws, q, sig, p3_k, eng.kv_mode, 0, 0, prompt_tokens, true, null, null, .{}, step0_logits, null, &first_tok);
 
     if (ref_step0_logits) |rl| {
-        const st0 = layer0.compareF32(step0_logits, rl);
+        const st0 = util_mod.common.compareF32(step0_logits, rl);
         const cos0 = decode.cosineSimilarityF32(step0_logits, rl);
         const rg = ref_gen_tokens.?;
         try out.print("[PASS] real_step0_logits: first_tok={d} (ref={d}) cos_sim={d:.6} rel_l2={e:.3}\n", .{
@@ -545,22 +563,14 @@ pub fn runRealInkling2Suite(
     eng.clearRadixCache();
     eng.enable_dspark = false;
     eng.enable_megakernel = true;
-    var gen_mk = std.ArrayList(u32).empty;
-    defer gen_mk.deinit(allocator);
     const t_mk0 = nowNs();
-    {
-        const rid = try eng.enqueue(prompt_tokens, &.{}, .{ .max_tokens = @intCast(gen_steps), .temperature = 0.0 }, null);
-        while (try eng.step()) {
-            const ds = try eng.takeDeltas(allocator);
-            defer allocator.free(ds);
-            for (ds) |d| if (d.req_id == rid) try gen_mk.append(allocator, d.token_id);
-        }
-    }
+    const gen_mk = try collectSingleRequest(allocator, &eng, prompt_tokens, @intCast(gen_steps));
+    defer allocator.free(gen_mk);
     const t_mk1 = nowNs();
     const mk_ms: f64 = @as(f64, @floatFromInt(t_mk1 - t_mk0)) / 1.0e6;
     if (ref_gen_tokens) |rg| {
-        if (!std.mem.eql(u32, gen_mk.items, rg)) {
-            try out.print("[FAIL] real_gen_mk mismatch: got={any} ref={any}\n", .{ gen_mk.items, rg });
+        if (!std.mem.eql(u32, gen_mk, rg)) {
+            try out.print("[FAIL] real_gen_mk mismatch: got={any} ref={any}\n", .{ gen_mk, rg });
             return error.VerificationFailed;
         }
     }
@@ -568,17 +578,17 @@ pub fn runRealInkling2Suite(
         var sd = tokenizer.BpeTokenizer.StreamDecoder.init(&t, allocator, false);
         var dec_txt = std.ArrayList(u8).empty;
         defer dec_txt.deinit(allocator);
-        for (gen_mk.items) |gid| {
+        for (gen_mk) |gid| {
             const piece = try sd.pushToken(gid);
             defer allocator.free(piece);
             try dec_txt.appendSlice(allocator, piece);
         }
         try out.print("[PASS] real_gen_megakernel ({d} tok, {d:.2} ms total, c=1 mk_steps={d}): \"{s}\"\n", .{
-            gen_mk.items.len, mk_ms, eng.total_megakernel_steps, dec_txt.items,
+            gen_mk.len, mk_ms, eng.total_megakernel_steps, dec_txt.items,
         });
     } else {
         try out.print("[PASS] real_gen_megakernel ({d} tok, {d:.2} ms, mk_steps={d}): {any}\n", .{
-            gen_mk.items.len, mk_ms, eng.total_megakernel_steps, gen_mk.items,
+            gen_mk.len, mk_ms, eng.total_megakernel_steps, gen_mk,
         });
     }
 
@@ -586,17 +596,9 @@ pub fn runRealInkling2Suite(
     eng.clearRadixCache();
     eng.enable_dspark = false;
     eng.enable_megakernel = false;
-    var gen_bat = std.ArrayList(u32).empty;
-    defer gen_bat.deinit(allocator);
     const t_bat0 = nowNs();
-    {
-        const rid = try eng.enqueue(prompt_tokens, &.{}, .{ .max_tokens = @intCast(gen_steps), .temperature = 0.0 }, null);
-        while (try eng.step()) {
-            const ds = try eng.takeDeltas(allocator);
-            defer allocator.free(ds);
-            for (ds) |d| if (d.req_id == rid) try gen_bat.append(allocator, d.token_id);
-        }
-    }
+    const gen_bat = try collectSingleRequest(allocator, &eng, prompt_tokens, @intCast(gen_steps));
+    defer allocator.free(gen_bat);
     const t_bat1 = nowNs();
     const bat_ms: f64 = @as(f64, @floatFromInt(t_bat1 - t_bat0)) / 1.0e6;
 
@@ -634,15 +636,15 @@ pub fn runRealInkling2Suite(
         bat_lg1,
     );
     const cos_bat_mk = decode.cosineSimilarityF32(bat_lg1, mk_lg1);
-    const st_bat_mk = layer0.compareF32(bat_lg1, mk_lg1);
+    const st_bat_mk = util_mod.common.compareF32(bat_lg1, mk_lg1);
     if (cos_bat_mk < 0.998) {
         try out.print(
             "[FAIL] real_c1_megakernel_vs_batched: cos_sim={d:.6} < 0.998 rel_l2={e:.3} bat={any} mk={any}\n",
-            .{ cos_bat_mk, st_bat_mk.rel_l2, gen_bat.items, gen_mk.items },
+            .{ cos_bat_mk, st_bat_mk.rel_l2, gen_bat, gen_mk },
         );
         return error.VerificationFailed;
     }
-    const tok_exact = std.mem.eql(u32, gen_bat.items, gen_mk.items);
+    const tok_exact = std.mem.eql(u32, gen_bat, gen_mk);
     try out.print("[PASS] real_c1_megakernel_vs_batched (cos_sim={d:.6}, rel_l2={e:.3}, tok_exact={}): mk={d:.2}ms batched={d:.2}ms (mk_tok1={d} bat_tok1={d})\n", .{
         cos_bat_mk, st_bat_mk.rel_l2, tok_exact, mk_ms, bat_ms, mk_step1.token_id, bat_tok1_arr[0],
     });
@@ -662,7 +664,7 @@ pub fn runRealInkling2Suite(
         const gpu_vis = try allocator.alloc(u16, rv.len);
         defer allocator.free(gpu_vis);
         try vm.downloadSliceAt(std.mem.sliceAsBytes(gpu_vis), vm.out_va);
-        const vst = layer0.compareF16(gpu_vis, rv);
+        const vst = util_mod.common.compareF16(gpu_vis, rv);
         try out.print("[PASS] real_vit_23L ({d}x{d} cells={d}): rel_l2={e:.3} max_abs={e:.3}\n", .{
             vis_rows, vis_cols, plan.num_cells, vst.rel_l2, vst.max_abs,
         });
@@ -690,7 +692,7 @@ pub fn runRealInkling2Suite(
         try prefill.runPrefillSeqRange48VisitEx(&eng.m, &eng.p_ws, q, sig, p3_k, eng.kv_mode, 0, 0, mm_prompt, true, vm.out_va, vis_pos_idx, .{}, inj_lg, null, &mm_tok_inj);
         try eng.m.resetAllSeqsForKvMode(eng.kv_mode);
         try prefill.runPrefillSeqRange48VisitEx(&eng.m, &eng.p_ws, q, sig, p3_k, eng.kv_mode, 0, 0, mm_prompt, true, null, null, .{}, raw_lg, null, &mm_tok_raw);
-        const vis_eff = layer0.compareF32(inj_lg, raw_lg);
+        const vis_eff = util_mod.common.compareF32(inj_lg, raw_lg);
         if (vis_eff.rel_l2 < 1.0e-3) return error.VerificationFailed;
         try out.print("[PASS] real_vit_inject_embeds (cells={d}): logit_delta_rel_l2={e:.3} mm_tok_injected={d} uninjected={d}\n", .{
             plan.num_cells, vis_eff.rel_l2, mm_tok_inj, mm_tok_raw,
@@ -705,21 +707,13 @@ pub fn runRealInkling2Suite(
         eng.total_spec_steps = 0;
         eng.total_spec_accepted = 0;
         eng.total_spec_proposed = 0;
-        var gen_spec = std.ArrayList(u32).empty;
-        defer gen_spec.deinit(allocator);
         const ts0 = nowNs();
-        {
-            const rid = try eng.enqueue(prompt_tokens, &.{}, .{ .max_tokens = @intCast(gen_steps), .temperature = 0.0 }, null);
-            while (try eng.step()) {
-                const ds = try eng.takeDeltas(allocator);
-                defer allocator.free(ds);
-                for (ds) |d| if (d.req_id == rid) try gen_spec.append(allocator, d.token_id);
-            }
-        }
+        const gen_spec = try collectSingleRequest(allocator, &eng, prompt_tokens, @intCast(gen_steps));
+        defer allocator.free(gen_spec);
         const ts1 = nowNs();
         const spec_ms: f64 = @as(f64, @floatFromInt(ts1 - ts0)) / 1.0e6;
-        if (!std.mem.eql(u32, gen_spec.items, gen_mk.items)) {
-            try out.print("[FAIL] real_dspark_spec mismatch: spec={any} target={any}\n", .{ gen_spec.items, gen_mk.items });
+        if (!std.mem.eql(u32, gen_spec, gen_mk)) {
+            try out.print("[FAIL] real_dspark_spec mismatch: spec={any} target={any}\n", .{ gen_spec, gen_mk });
             return error.VerificationFailed;
         }
         try out.print("[PASS] real_dspark_spec (lossless=bit_exact): {d}/{d} accepted in {d} steps, final k_r={d}, spec={d:.2}ms vs mk={d:.2}ms\n", .{
@@ -743,38 +737,22 @@ pub fn runRealInkling2Suite(
             p_b[i] = if (i < prefix_n) base else @intCast((i * 37 + 777) % 50000 + 10);
         }
 
-        var cold_b = std.ArrayList(u32).empty;
-        defer cold_b.deinit(allocator);
-        const id_cold = try eng.enqueue(p_b, &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);
-        while (try eng.step()) {
-            const ds = try eng.takeDeltas(allocator);
-            defer allocator.free(ds);
-            for (ds) |d| if (d.req_id == id_cold) try cold_b.append(allocator, d.token_id);
-        }
+        const cold_b = try collectSingleRequest(allocator, &eng, p_b, 4);
+        defer allocator.free(cold_b);
         eng.clearRadixCache();
 
-        const id_warm_a = try eng.enqueue(p_a, &.{}, .{ .max_tokens = 2, .temperature = 0.0 }, null);
-        while (try eng.step()) {
-            const ds = try eng.takeDeltas(allocator);
-            defer allocator.free(ds);
-            _ = id_warm_a;
-        }
+        const warm_a = try collectSingleRequest(allocator, &eng, p_a, 2);
+        allocator.free(warm_a);
 
         eng.total_radix_hits = 0;
         eng.total_prefill_tokens_saved = 0;
-        var warm_b = std.ArrayList(u32).empty;
-        defer warm_b.deinit(allocator);
-        const id_warm_b = try eng.enqueue(p_b, &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);
-        while (try eng.step()) {
-            const ds = try eng.takeDeltas(allocator);
-            defer allocator.free(ds);
-            for (ds) |d| if (d.req_id == id_warm_b) try warm_b.append(allocator, d.token_id);
-        }
-        if (eng.total_radix_hits == 0 or eng.total_prefill_tokens_saved < prefix_n or !std.mem.eql(u32, warm_b.items, cold_b.items)) {
+        const warm_b = try collectSingleRequest(allocator, &eng, p_b, 4);
+        defer allocator.free(warm_b);
+        if (eng.total_radix_hits == 0 or eng.total_prefill_tokens_saved < prefix_n or !std.mem.eql(u32, warm_b, cold_b)) {
             return error.VerificationFailed;
         }
         try out.print("[PASS] real_vram_prefix_snap (P={d}>1024): radix_hits={d} saved_toks={d} bit_exact_toks={any}\n", .{
-            prefix_n, eng.total_radix_hits, eng.total_prefill_tokens_saved, warm_b.items,
+            prefix_n, eng.total_radix_hits, eng.total_prefill_tokens_saved, warm_b,
         });
     }
 

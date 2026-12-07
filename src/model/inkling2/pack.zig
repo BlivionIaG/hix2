@@ -3,11 +3,10 @@ const linux = std.os.linux;
 const util = @import("util");
 const st = @import("../../loader/safetensors.zig");
 const hi2 = @import("../../loader/hi2_repack.zig");
-const model_config = @import("../../loader/model_config.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const st_dir = @import("../../loader/safetensors_dir.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
-
+const model_pack = @import("../pack.zig");
 
 pub const DEFAULT_DRAFT_VOCAB_SIZE: usize = 32_768;
 
@@ -130,44 +129,19 @@ pub fn packInkling2CheckpointAtomic(
     out_pack_path: []const u8,
     out: anytype,
 ) !hix2pack.Hix2PackHeader {
-    const lock_path_z = try std.fmt.allocPrintSentinel(allocator, "{s}.lock", .{out_pack_path}, 0);
-    defer allocator.free(lock_path_z);
+    const lock = try model_pack.PackLock.acquire(allocator, out_pack_path);
+    defer lock.release();
 
-    const lock_rc = linux.open(lock_path_z.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o644);
-    if (linux.errno(lock_rc) != .SUCCESS) return error.OpenFailed;
-    const lock_fd: linux.fd_t = @intCast(lock_rc);
-    defer _ = linux.close(lock_fd);
-
-    const LOCK_EX: usize = 2;
-    const LOCK_UN: usize = 8;
-    while (true) {
-        const frc = linux.syscall2(.flock, @as(usize, @bitCast(@as(isize, lock_fd))), LOCK_EX);
-        const ferr = linux.errno(frc);
-        if (ferr == .SUCCESS) break;
-        if (ferr == .INTR) continue;
-        return error.LockFailed;
-    }
-    defer _ = linux.syscall2(.flock, @as(usize, @bitCast(@as(isize, lock_fd))), LOCK_UN);
-
-    if (hix2pack.Hix2PackStream.open(allocator, out_pack_path, false, false)) |existing_const| {
-        var existing = existing_const;
-        const hdr = existing.header;
-        existing.deinit();
+    if (model_pack.checkExistingPack(allocator, out_pack_path, 0, null)) |hdr| {
         return hdr;
-    } else |_| {}
+    }
 
-    const pid = linux.getpid();
-    const tmp_path_z = try std.fmt.allocPrintSentinel(allocator, "{s}.tmp.{d}", .{ out_pack_path, pid }, 0);
+    const tmp_path_z = try model_pack.allocTmpPathZ(allocator, out_pack_path);
     defer allocator.free(tmp_path_z);
     errdefer _ = linux.unlink(tmp_path_z.ptr);
 
-    const out_path_z = try allocator.allocSentinel(u8, out_pack_path.len, 0);
-    defer allocator.free(out_path_z);
-    @memcpy(out_path_z, out_pack_path);
-
     const hdr = try packInkling2Checkpoint(allocator, model_dir, tmp_path_z, out);
-    const rrc = linux.rename(tmp_path_z.ptr, out_path_z.ptr);
-    if (linux.errno(rrc) != .SUCCESS) return error.RenameFailed;
+    try model_pack.renameTmpOver(allocator, tmp_path_z, out_pack_path);
     return hdr;
 }
 
@@ -179,18 +153,11 @@ pub fn packInkling2Checkpoint(
     out_pack_path: []const u8,
     out: anytype,
 ) !hix2pack.Hix2PackHeader {
-    const cfg_json_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir});
-    defer allocator.free(cfg_json_path);
-    const cfg_json_bytes = try model_config.readSmallFilePosix(allocator, cfg_json_path, 4 * 1024 * 1024);
-    defer if (cfg_json_bytes) |b| allocator.free(b);
-
-    const gen_json_path = try std.fmt.allocPrint(allocator, "{s}/generation_config.json", .{model_dir});
-    defer allocator.free(gen_json_path);
-    const gen_json_bytes = try model_config.readSmallFilePosix(allocator, gen_json_path, 1024 * 1024);
-    defer if (gen_json_bytes) |b| allocator.free(b);
-
-    var mc: model_config.ModelConfig = if (cfg_json_bytes) |b| try model_config.parseConfigJson(allocator, b) else .{};
-    if (gen_json_bytes) |gb| mc.applyGenerationConfigJson(allocator, gb);
+    var cfgs = try model_pack.loadModelConfigs(allocator, model_dir, false);
+    defer cfgs.deinit(allocator);
+    const cfg_json_bytes = cfgs.cfg_json;
+    const gen_json_bytes = cfgs.gen_json;
+    const mc = cfgs.mc;
     try mc.validateKernelSupport();
 
     var dir = try st_dir.SafetensorsDir.open(allocator, model_dir);
@@ -213,43 +180,9 @@ pub fn packInkling2Checkpoint(
     const padded_vocab: usize = @intCast(mc.padded_vocab_size);
     const vocab_size: usize = @intCast(mc.vocab_size);
 
-    const PlanSpec = struct {
-        name: []u8,
-        dtype: st.DType,
-        shape: [4]usize,
-        ndim: u8,
-        byte_len: u64,
-    };
-    var specs = std.ArrayList(PlanSpec).empty;
-    defer {
-        for (specs.items) |sp| allocator.free(sp.name);
-        specs.deinit(allocator);
-    }
-
-    const addPlan = struct {
-        fn push(al: std.mem.Allocator, list: *std.ArrayList(PlanSpec), name: []const u8, dt: st.DType, shp: []const usize) !void {
-            var el: u64 = 1;
-            var s_arr: [4]usize = .{ 0, 0, 0, 0 };
-            for (shp, 0..) |d, i| {
-                el *= @intCast(d);
-                s_arr[i] = d;
-            }
-            const eb: u64 = switch (dt) {
-                .f16 => 2,
-                .f32 => 4,
-                .u8 => 1,
-                .u32 => 4,
-                else => return error.UnsupportedDType,
-            };
-            try list.append(al, .{
-                .name = try al.dupe(u8, name),
-                .dtype = dt,
-                .shape = s_arr,
-                .ndim = @intCast(shp.len),
-                .byte_len = el * eb,
-            });
-        }
-    }.push;
+    var specs = std.ArrayList(model_pack.PlanSpec).empty;
+    defer model_pack.deinitPlanSpecs(allocator, &specs);
+    const addPlan = model_pack.pushPlanSpec;
 
     // 1. LLM globals
     try addPlan(allocator, &specs, "embed_tokens.weight", .f16, &.{ padded_vocab, H });
@@ -387,16 +320,8 @@ pub fn packInkling2Checkpoint(
     if (gen_json_bytes) |gb| try addPlan(allocator, &specs, "meta.generation_config_json", .u8, &.{gb.len});
 
     // Build PackPlanItem slice with exact byte lengths for PackStreamWriter.begin.
-    var plan_items = try allocator.alloc(hix2pack.PackPlanItem, specs.items.len);
+    const plan_items = try model_pack.allocPlanItems(allocator, specs.items);
     defer allocator.free(plan_items);
-    for (specs.items, 0..) |*sp, i| {
-        plan_items[i] = .{
-            .name = sp.name,
-            .dtype = sp.dtype,
-            .shape = sp.shape[0..sp.ndim],
-            .byte_len = sp.byte_len,
-        };
-    }
 
     const meta = hix2pack.ModelMeta{
         .tp_world = 1,

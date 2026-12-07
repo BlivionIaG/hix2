@@ -377,7 +377,7 @@ pub fn buildMegaState(
         .linear_num_value_heads = mc.linear_num_value_heads,
         .linear_value_head_dim = mc.linear_value_head_dim,
         .linear_conv_kernel_dim = mc.linear_conv_kernel_dim,
-        .output_gate_type = @intFromEnum(mc.output_gate_type),
+        .output_gate_type = @backingInt(mc.output_gate_type),
         .num_attention_heads = mc.num_attention_heads,
         .num_key_value_heads = mc.num_key_value_heads,
         .head_dim = mc.head_dim,

@@ -113,10 +113,12 @@ pub const Observer = struct {
 };
 
 pub const Audio = struct {
+    allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
     ops: BlockOps,
     arena_buf: hal.GpuBuf,
+    pcm_scratch: []f32,
     k_mel: hal.KernelDesc,
     k_ds_in: hal.KernelDesc,
     k_ds_dw: hal.KernelDesc,
@@ -169,6 +171,7 @@ pub const Audio = struct {
 
     const max_frames: usize = (max_samples - win) / hop + 2;
     const max_tokens: usize = (max_frames + 7) / 8;
+    const max_pcm_padded: usize = (max_frames - 1) * hop + win;
 
     pub const weights_bytes: usize = 300 * 1024 * 1024;
     pub fn bytes() usize {
@@ -190,9 +193,12 @@ pub const Audio = struct {
         pack: *const hix2pack.Hix2PackStream,
     ) !Audio {
         var a: Audio = undefined;
+        a.allocator = allocator;
         a.device = device;
         a.q = q;
         a.arena_buf = arena.buf;
+        a.pcm_scratch = try allocator.alloc(f32, max_pcm_padded);
+        errdefer allocator.free(a.pcm_scratch);
         a.ops = try BlockOps.load(allocator, io, device, q, sig, hsaco_dir);
         const aud = try runner.loadModule(allocator, io, device, hsaco_dir, "lfm3_audio");
         a.k_mel = try device.getKernel(aud, "hix2_lfm3_mel_f16");
@@ -299,21 +305,27 @@ pub const Audio = struct {
         return a;
     }
 
+    pub fn deinit(self: *Audio) void {
+        self.allocator.free(self.pcm_scratch);
+    }
+
     fn submit(self: *Audio, k: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype) !void {
         try self.device.submitKernel(self.q, k, grid, block, 0, std.mem.asBytes(args), null);
     }
 
     /// Embeddings [tokenCount(pcm.len), 2048] f16 for 16 kHz mono f32 samples (device VA, valid until the next call).
     pub fn encode(self: *Audio, allocator: std.mem.Allocator, pcm: []const f32, obs: ?Observer) !u64 {
-        return self.encodeImpl(allocator, pcm, obs, true);
+        _ = allocator;
+        return self.encodeImpl(pcm, obs, true);
     }
 
     /// Async audio encode on the shared AQL queue (caller continues queueing on `self.q`).
     pub fn encodeAsync(self: *Audio, allocator: std.mem.Allocator, pcm: []const f32) !u64 {
-        return self.encodeImpl(allocator, pcm, null, false);
+        _ = allocator;
+        return self.encodeImpl(pcm, null, false);
     }
 
-    fn encodeImpl(self: *Audio, allocator: std.mem.Allocator, pcm: []const f32, obs: ?Observer, sync_end: bool) !u64 {
+    fn encodeImpl(self: *Audio, pcm: []const f32, obs: ?Observer, sync_end: bool) !u64 {
         if (pcm.len == 0 or pcm.len > max_samples) return error.AudioTooLong;
         const F = frameCount(pcm.len);
         const W1 = half(F);
@@ -321,10 +333,9 @@ pub const Audio = struct {
         const N = half(W2);
         std.debug.assert(N == tokenCount(pcm.len));
         const padded: usize = (@as(usize, F) - 1) * hop + win;
-        const buf = try allocator.alloc(f32, padded);
-        defer allocator.free(buf);
-        @memset(buf, 0);
+        const buf = self.pcm_scratch[0..padded];
         @memcpy(buf[0..pcm.len], pcm);
+        if (padded > pcm.len) @memset(buf[pcm.len..padded], 0);
         try self.device.copyH2D(self.arena_buf, @intCast(self.pcm - self.arena_buf.va), std.mem.sliceAsBytes(buf));
 
         const ops = &self.ops;

@@ -564,7 +564,7 @@ fn testPagedKvAndSplitKv(
             .is_dynamic = 1,
             .seq_pos = 1199,
             .window = 0,
-            .kv_mode = @intFromEnum(mode),
+            .kv_mode = @backingInt(mode),
             .block_size = PagerMod.BLOCK_SIZE,
             .qk_clip = cfg.qk_l2_clip_threshold,
             .rms_eps = cfg.rms_norm_eps,
@@ -590,7 +590,7 @@ fn testPagedKvAndSplitKv(
             .d_rel = cfg.d_rel,
             .rel_extent = cfg.rel_extent,
             .window = 0,
-            .kv_mode = @intFromEnum(mode),
+            .kv_mode = @backingInt(mode),
             .block_size = PagerMod.BLOCK_SIZE,
             .split_kv = PagerMod.SPLIT_KV,
             .num_splits = num_splits,
@@ -738,7 +738,7 @@ fn testPagedKvAndSplitKv(
                 .d_rel = cfg.d_rel,
                 .rel_extent = cfg.rel_extent,
                 .window = 0,
-                .kv_mode = @intFromEnum(mode),
+                .kv_mode = @backingInt(mode),
                 .block_size = PagerMod.BLOCK_SIZE,
                 .split_kv = PagerMod.SPLIT_KV,
                 .num_splits = num_splits,
@@ -1265,7 +1265,7 @@ fn testMegakernel48VisitGreedy(
 
             pkt.seq_pos = @intCast(s);
             pkt.token_id = gpu_tok;
-            pkt.kv_mode = @intFromEnum(kv_mode);
+            pkt.kv_mode = @backingInt(kv_mode);
             pkt.dense_mode = tcfg.dense_mode;
             pkt.num_visits = abi.HIX2_NUM_VISITS;
             pkt.vocab_size = VOCAB_SIZE;
@@ -1557,7 +1557,7 @@ fn runSeqAqlDecodeStep(
             .is_dynamic = if (lay.is_sliding == 0) 1 else 0,
             .seq_pos = seq_pos,
             .window = ve.window,
-            .kv_mode = @intFromEnum(kv_mode),
+            .kv_mode = @backingInt(kv_mode),
             .block_size = PagerMod.BLOCK_SIZE,
             .qk_clip = st.qk_clip,
             .rms_eps = st.rms_eps,
@@ -1588,7 +1588,7 @@ fn runSeqAqlDecodeStep(
             .d_rel = st.d_rel,
             .rel_extent = st.rel_extent,
             .window = ve.window,
-            .kv_mode = @intFromEnum(kv_mode),
+            .kv_mode = @backingInt(kv_mode),
             .block_size = PagerMod.BLOCK_SIZE,
             .split_kv = split_kv_u32,
             .num_splits = num_splits,
@@ -1776,7 +1776,7 @@ fn benchItlSpeedupCtx2048(
         for (0..(n_mega_warmup + n_mega_iters)) |it| {
             pkt.seq_pos = @intCast(ctx_len + it);
             pkt.token_id = tok;
-            pkt.kv_mode = @intFromEnum(kv_mode);
+            pkt.kv_mode = @backingInt(kv_mode);
             pkt.dense_mode = bcfg.dense_mode;
             pkt.num_visits = abi.HIX2_NUM_VISITS;
             pkt.vocab_size = VOCAB_SIZE;
@@ -2092,7 +2092,7 @@ fn testLongCtx128kNeedleParity(
             .d_rel = cfg.d_rel,
             .rel_extent = cfg.rel_extent,
             .window = 0,
-            .kv_mode = @intFromEnum(mode),
+            .kv_mode = @backingInt(mode),
             .block_size = PagerMod.BLOCK_SIZE,
             .split_kv = split_kv,
             .num_splits = num_splits,
@@ -2188,7 +2188,7 @@ fn runMegakernelStepsCapture(
     for (0..n_steps) |s| {
         pkt.seq_pos = start_pos + @as(u32, @intCast(s));
         pkt.token_id = tok;
-        pkt.kv_mode = @intFromEnum(kv_mode);
+        pkt.kv_mode = @backingInt(kv_mode);
         pkt.dense_mode = dense_mode;
         pkt.num_visits = abi.HIX2_NUM_VISITS;
         pkt.vocab_size = VOCAB_SIZE;
@@ -2355,7 +2355,7 @@ pub fn runContractSuite(
                 for (0..(n_warmup + n_iters)) |it| {
                     pkt.seq_pos = clen + @as(u32, @intCast(it));
                     pkt.token_id = tok;
-                    pkt.kv_mode = @intFromEnum(bcfg.kv_mode);
+                    pkt.kv_mode = @backingInt(bcfg.kv_mode);
                     pkt.dense_mode = bcfg.dense_mode;
                     pkt.num_visits = abi.HIX2_NUM_VISITS;
                     pkt.vocab_size = VOCAB_SIZE;
@@ -2390,4 +2390,3 @@ pub fn runContractSuite(
         }
     }
 }
-

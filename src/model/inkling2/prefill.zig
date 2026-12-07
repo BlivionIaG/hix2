@@ -8,6 +8,7 @@ const cfg = @import("config.zig").Inkling2Config;
 const decode = @import("decode.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
 const dense_gemm = @import("../dense_gemm.zig");
+const visit_ops = @import("visit_ops.zig");
 
 const SEED_BASE: u64 = decode.SEED_BASE;
 pub const VOCAB_SIZE: usize = decode.VOCAB_SIZE;
@@ -510,6 +511,46 @@ fn adjustedVisitDesc(m: *const decode.MegaModel, v: usize, seq_idx: usize, kv_ch
     return vis;
 }
 
+fn prefillStageOps(k: Phase3Kernels) visit_ops.StageOps {
+    return .{
+        .copy_f32 = k.copy_f32,
+        .attn_res = k.attn_res,
+        .msg_gate_prep = k.msg_gate_prep,
+        .msg_gate_mix_norm = k.msg_gate_mix_norm,
+        .final_norm_tap = k.final_norm_tap,
+        .moe_router_topk8_prefill = k.moe_router_topk8_prefill,
+        .dense_gemm_k = .{ .g128 = k.dense_gemm_128x128, .g64 = k.dense_gemm_64x128 },
+    };
+}
+
+fn prefillWsVas(ws: *const PrefillWorkspace) visit_ops.StageWsVas {
+    return .{
+        .hidden_va = ws.hidden_s.va,
+        .pre_hidden_va = ws.pre_hidden_s.va,
+        .prev_hidden_va = ws.prev_hidden_s.va,
+        .residual_va = ws.residual_s.va,
+        .block_states_va = ws.block_states_s.va,
+        .prev_blocks_va = ws.prev_blocks_s.va,
+        .messages_va = ws.messages_s.va,
+        .ar_qkv_va = ws.ar_qkv_s.va,
+        .cat_va = ws.cat_s.va,
+        .msg_glow_va = ws.msg_glow_s.va,
+        .hq_va = ws.hq_s.va,
+        .q_raw_va = ws.q_raw_s.va,
+        .k_raw_va = ws.k_raw_s.va,
+        .v_raw_va = ws.v_raw_s.va,
+        .gate_raw_va = ws.gate_raw_s.va,
+        .rel_raw_va = ws.rel_raw_s.va,
+        .sinks_va = ws.sinks_s.va,
+        .dyn_k_va = ws.dyn_k_s.va,
+        .dyn_v_va = ws.dyn_v_s.va,
+        .ln2_va = ws.ln2_s.va,
+        .router_ids_va = ws.router_ids_s.va,
+        .router_wts_va = ws.router_wts_s.va,
+        .bs_stride_elems = @intCast(ws.max_chunk * cfg.hidden_size),
+    };
+}
+
 fn submitVisitStageAandB(
     m: *decode.MegaModel,
     ws: *PrefillWorkspace,
@@ -525,37 +566,26 @@ fn submitVisitStageAandB(
     const H = cfg.hidden_size;
     const nh = m.num_heads;
     const nkv = m.num_kv_heads;
-    const D = cfg.head_dim;
-    const q_ch = nh * D;
-    const kv_ch = nkv * D;
     const cur_m_u32: u32 = @intCast(cur_m);
-    const bs_stride: u32 = @intCast(ws.max_chunk * H);
     const h_grid: u32 = (H + 255) / 256;
     const ve = PagerMod.VISIT_TABLE[v];
     const lay = &m.layer_descs[ve.layer_idx];
-    const vis = adjustedVisitDesc(m, v, 0, kv_ch);
+    const ops = prefillStageOps(k);
+    const ws_vas = prefillWsVas(ws);
 
-    if (v == cfg.loop_start) {
-        lst.n_pre = lst.n_blocks;
-        const cp = CopyF32Args{ .src_va = ws.hidden_s.va, .dst_va = ws.pre_hidden_s.va, .count = cur_m_u32 * H, .pad = 0 };
-        try m.device.submitKernelEx(q, k.copy_f32, .{ (cp.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp), null, q_pipe);
-    }
-    if (ve.has_msgs and ve.layer_idx == cfg.loop_start) {
-        lst.n_prev = if (lst.n_blocks > lst.n_pre + 1) (lst.n_blocks - lst.n_pre - 1) else 0;
-        const cp_prev = CopyF32Args{ .src_va = ws.hidden_s.va, .dst_va = ws.prev_hidden_s.va, .count = cur_m_u32 * H, .pad = 0 };
-        try m.device.submitKernelEx(q, k.copy_f32, .{ (cp_prev.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_prev), null, q_pipe);
-
-        for (0..lst.n_prev) |b| {
-            const b_off = @as(u64, lst.n_pre + 1 + @as(u32, @intCast(b))) * bs_stride * @sizeOf(f32);
-            const d_off = @as(u64, b) * bs_stride * @sizeOf(f32);
-            const cp_b = CopyF32Args{ .src_va = ws.block_states_s.va + b_off, .dst_va = ws.prev_blocks_s.va + d_off, .count = cur_m_u32 * H, .pad = 0 };
-            try m.device.submitKernelEx(q, k.copy_f32, .{ (cp_b.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_b), null, q_par);
-        }
-
-        const cp_hid = CopyF32Args{ .src_va = ws.pre_hidden_s.va, .dst_va = ws.hidden_s.va, .count = cur_m_u32 * H, .pad = 0 };
-        try m.device.submitKernelEx(q, k.copy_f32, .{ (cp_hid.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_hid), null, q_pipe);
-        lst.n_blocks = lst.n_pre;
-    }
+    try visit_ops.submitPreLoopMessages(
+        m.device,
+        q,
+        ops,
+        ws_vas,
+        m.visit_descs[v].msg_query_va,
+        v,
+        cur_m_u32,
+        ve.has_msgs,
+        &lst.n_blocks,
+        &lst.n_pre,
+        &lst.n_prev,
+    );
 
     if (ve.tap_slot != abi.HIX2_TAP_NONE) {
         if (verify_all_taps) {
@@ -579,131 +609,7 @@ fn submitVisitStageAandB(
         }
     }
 
-    if (ve.has_msgs) {
-        const mar = abi.Hix2PrefillAttnResArgs{
-            .block_states_va = ws.prev_blocks_s.va,
-            .partial_va = ws.prev_hidden_s.va,
-            .query_va = vis.msg_query_va,
-            .norm_w_va = 0,
-            .out_f32_va = ws.messages_s.va,
-            .out_f16_va = 0,
-            .m_tokens = cur_m_u32,
-            .n_blocks = lst.n_prev,
-            .num_queries = 4,
-            .hidden_size = H,
-            .block_stride_elems = bs_stride,
-            .tok_stride_elems = H,
-            .eps = cfg.rms_norm_eps,
-            .pad = 0,
-        };
-        try m.device.submitKernelEx(q, k.attn_res, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mar), null, q_pipe);
-    }
-
-    // Stage A
-    if (ve.layer_idx == 0) {
-        const l0n = abi.Hix2PrefillFinalNormArgs{
-            .in_f32_va = ws.hidden_s.va,
-            .norm_w_va = lay.attn_norm_w_va,
-            .out_f16_va = ws.hq_s.va,
-            .tap_bf16_va = 0,
-            .hidden_size = H,
-            .write_tap = 0,
-            .rms_eps = cfg.rms_norm_eps,
-            .pad = 0,
-        };
-        try m.device.submitKernelEx(q, k.final_norm_tap, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&l0n), null, q_pipe);
-    } else {
-        const g_ar: u32 = if (lay.is_sliding != 0) 1 else 3;
-        const aar = abi.Hix2PrefillAttnResArgs{
-            .block_states_va = ws.block_states_s.va,
-            .partial_va = ws.hidden_s.va,
-            .query_va = lay.attn_ar_q_va,
-            .norm_w_va = if (ve.has_msgs) 0 else lay.attn_norm_w_va,
-            .out_f32_va = ws.ar_qkv_s.va,
-            .out_f16_va = if (ve.has_msgs) 0 else ws.hq_s.va,
-            .m_tokens = cur_m_u32,
-            .n_blocks = lst.n_blocks,
-            .num_queries = g_ar,
-            .hidden_size = H,
-            .block_stride_elems = bs_stride,
-            .tok_stride_elems = H,
-            .eps = cfg.rms_norm_eps,
-            .pad = 0,
-        };
-        try m.device.submitKernelEx(q, k.attn_res, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&aar), null, if (ve.has_msgs) q_par else q_pipe);
-
-        if (ve.has_msgs) {
-            const prep = abi.Hix2PrefillMsgPrepArgs{
-                .ar_qkv_va = ws.ar_qkv_s.va,
-                .messages_va = ws.messages_s.va,
-                .out_cat_va = ws.cat_s.va,
-                .m_tokens = cur_m_u32,
-                .hidden_size = H,
-                .num_streams = 3,
-                .is_sliding = lay.is_sliding,
-                .rms_eps = cfg.rms_norm_eps,
-                .pad = 0,
-            };
-            try m.device.submitKernelEx(q, k.msg_gate_prep, .{ cur_m_u32, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&prep), null, q_pipe);
-
-            var wd_segs: [3]abi.Hix2DenseGemmSeg = undefined;
-            for (0..3) |s_i| {
-                wd_segs[s_i] = .{
-                    .x_va = ws.cat_s.va + @as(u64, s_i) * cur_m * (2 * H) * @sizeOf(u16),
-                    .w_va = lay.qkv_msg_wd_va + @as(u64, s_i) * cfg.loop_gate_rank * (2 * H) * @sizeOf(u16),
-                    .out_va = ws.msg_glow_s.va + @as(u64, s_i) * cur_m * cfg.loop_gate_rank * @sizeOf(f32),
-                    .g_begin = 0,
-                    .g_end = 0,
-                    .n_rows = cfg.loop_gate_rank,
-                    .ldx = 2 * H,
-                    .ldo = cfg.loop_gate_rank,
-                    .out_f32 = 1,
-                };
-            }
-            try submitDenseGemm(m.device, q, k, cur_m_u32, 2 * H, &wd_segs, true);
-
-            const mix = abi.Hix2PrefillMsgMixArgs{
-                .ar_qkv_va = ws.ar_qkv_s.va,
-                .messages_va = ws.messages_s.va,
-                .g_low_va = ws.msg_glow_s.va,
-                .w_forget_va = lay.qkv_msg_wf_va,
-                .w_msg_va = lay.qkv_msg_wg_va,
-                .norm_w_va = lay.attn_norm_w_va,
-                .out_f16_va = ws.hq_s.va,
-                .m_tokens = cur_m_u32,
-                .hidden_size = H,
-                .gate_rank = cfg.loop_gate_rank,
-                .num_streams = 3,
-                .is_sliding = lay.is_sliding,
-                .rms_eps = cfg.rms_norm_eps,
-            };
-            try m.device.submitKernelEx(q, k.msg_gate_mix_norm, .{ cur_m_u32, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix), null, q_pipe);
-        }
-    }
-
-    // Stage B: Multi-Segment Dense FP16 Projections
-    const one_stream = (lay.is_sliding != 0) and !ve.has_msgs;
-    const hq_ptr = ws.hq_s.va;
-    const hk_ptr = if (one_stream) ws.hq_s.va else (ws.hq_s.va + @as(u64, cur_m) * H * @sizeOf(u16));
-    const hv_ptr = if (one_stream) ws.hq_s.va else (ws.hq_s.va + 2 * @as(u64, cur_m) * H * @sizeOf(u16));
-
-    const b_segs = [_]abi.Hix2DenseGemmSeg{
-        .{ .x_va = hq_ptr, .w_va = lay.w_q_va, .out_va = ws.q_raw_s.va, .g_begin = 0, .g_end = 0, .n_rows = q_ch, .ldx = H, .ldo = q_ch, .out_f32 = 0 },
-        .{ .x_va = hq_ptr, .w_va = lay.w_gate_va, .out_va = ws.gate_raw_s.va, .g_begin = 0, .g_end = 0, .n_rows = q_ch, .ldx = H, .ldo = q_ch, .out_f32 = 0 },
-        .{ .x_va = hq_ptr, .w_va = lay.w_rel_va, .out_va = ws.rel_raw_s.va, .g_begin = 0, .g_end = 0, .n_rows = nh * cfg.d_rel, .ldx = H, .ldo = nh * cfg.d_rel, .out_f32 = 0 },
-        .{ .x_va = hk_ptr, .w_va = lay.w_k_va, .out_va = ws.k_raw_s.va, .g_begin = 0, .g_end = 0, .n_rows = kv_ch, .ldx = H, .ldo = kv_ch, .out_f32 = 0 },
-        .{ .x_va = hv_ptr, .w_va = lay.w_v_va, .out_va = ws.v_raw_s.va, .g_begin = 0, .g_end = 0, .n_rows = kv_ch, .ldx = H, .ldo = kv_ch, .out_f32 = 0 },
-        .{ .x_va = hq_ptr, .w_va = lay.w_sink_va, .out_va = ws.sinks_s.va, .g_begin = 0, .g_end = 0, .n_rows = nh, .ldx = H, .ldo = nh, .out_f32 = 1 },
-    };
-    try submitDenseGemm(m.device, q, k, cur_m_u32, H, &b_segs, false);
-
-    if (lay.is_sliding == 0) {
-        const dyn_segs = [_]abi.Hix2DenseGemmSeg{
-            .{ .x_va = hk_ptr, .w_va = lay.w_dyn_k_va, .out_va = ws.dyn_k_s.va, .g_begin = 0, .g_end = 0, .n_rows = nkv * 4, .ldx = H, .ldo = nkv * 4, .out_f32 = 1 },
-            .{ .x_va = hv_ptr, .w_va = lay.w_dyn_v_va, .out_va = ws.dyn_v_s.va, .g_begin = 0, .g_end = 0, .n_rows = nkv * 4, .ldx = H, .ldo = nkv * 4, .out_f32 = 1 },
-        };
-        try submitDenseGemmEx(m.device, q, k, cur_m_u32, H, &dyn_segs, true, q_par);
-    }
+    try visit_ops.submitVisitStageAandB(.prefill, m.device, q, ops, ws_vas, lay, v, cur_m_u32, nh, nkv, false, lst.n_blocks);
 }
 
 fn submitVisitPreD1(
@@ -752,7 +658,7 @@ fn submitVisitPreD1(
         .is_dynamic = if (lay.is_sliding == 0) 1 else 0,
         .seq_pos_start = pos_u32,
         .window = ve.window,
-        .kv_mode = @intFromEnum(kv_mode),
+        .kv_mode = @backingInt(kv_mode),
         .block_size = PagerMod.BLOCK_SIZE,
         .qk_clip = cfg.qk_l2_clip_threshold,
         .rms_eps = cfg.rms_norm_eps,
@@ -794,7 +700,7 @@ fn submitVisitPreD1(
             .d_rel = cfg.d_rel,
             .rel_extent = cfg.rel_extent,
             .window = ve.window,
-            .kv_mode = @intFromEnum(kv_mode),
+            .kv_mode = @backingInt(kv_mode),
             .block_size = PagerMod.BLOCK_SIZE,
             .qk_clip = cfg.qk_l2_clip_threshold,
             .rel_clip = cfg.rel_l2_clip_threshold,
@@ -828,7 +734,7 @@ fn submitVisitPreD1(
             .d_rel = cfg.d_rel,
             .rel_extent = cfg.rel_extent,
             .window = ve.window,
-            .kv_mode = @intFromEnum(kv_mode),
+            .kv_mode = @backingInt(kv_mode),
             .block_size = PagerMod.BLOCK_SIZE,
             .qk_clip = cfg.qk_l2_clip_threshold,
             .rel_clip = cfg.rel_l2_clip_threshold,
@@ -988,86 +894,9 @@ fn submitVisitD3AndRouter(
     cur_m: usize,
     n_blocks: u32,
 ) !void {
-    const H = cfg.hidden_size;
-    const top_k = cfg.num_experts_per_tok;
-    const cur_m_u32: u32 = @intCast(cur_m);
-    const bs_stride: u32 = @intCast(ws.max_chunk * H);
     const ve = PagerMod.VISIT_TABLE[v];
     const lay = &m.layer_descs[ve.layer_idx];
-    const partial_va = ws.residual_s.va;
-
-    // Stage D3
-    const mar_d3 = abi.Hix2PrefillAttnResArgs{
-        .block_states_va = ws.block_states_s.va,
-        .partial_va = partial_va,
-        .query_va = lay.mlp_ar_q_va,
-        .norm_w_va = if (ve.has_msgs) 0 else lay.post_attn_norm_w_va,
-        .out_f32_va = ws.ar_qkv_s.va,
-        .out_f16_va = if (ve.has_msgs) 0 else ws.ln2_s.va,
-        .m_tokens = cur_m_u32,
-        .n_blocks = n_blocks,
-        .num_queries = 1,
-        .hidden_size = H,
-        .block_stride_elems = bs_stride,
-        .tok_stride_elems = H,
-        .eps = cfg.rms_norm_eps,
-        .pad = 0,
-    };
-    try m.device.submitKernelEx(q, k.attn_res, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mar_d3), null, q_pipe);
-
-    if (ve.has_msgs) {
-        const m3_va = ws.messages_s.va + 3 * @as(u64, cur_m) * H * @sizeOf(f32);
-        const prep_m = abi.Hix2PrefillMsgPrepArgs{
-            .ar_qkv_va = ws.ar_qkv_s.va,
-            .messages_va = m3_va,
-            .out_cat_va = ws.cat_s.va,
-            .m_tokens = cur_m_u32,
-            .hidden_size = H,
-            .num_streams = 1,
-            .is_sliding = 0,
-            .rms_eps = cfg.rms_norm_eps,
-            .pad = 0,
-        };
-        try m.device.submitKernelEx(q, k.msg_gate_prep, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&prep_m), null, q_pipe);
-
-        const mwd_seg = [_]abi.Hix2DenseGemmSeg{
-            .{ .x_va = ws.cat_s.va, .w_va = lay.mlp_msg_wd_va, .out_va = ws.msg_glow_s.va, .g_begin = 0, .g_end = 0, .n_rows = cfg.loop_gate_rank, .ldx = 2 * H, .ldo = cfg.loop_gate_rank, .out_f32 = 1 },
-        };
-        try submitDenseGemm(m.device, q, k, cur_m_u32, 2 * H, &mwd_seg, true);
-
-        const mix_m = abi.Hix2PrefillMsgMixArgs{
-            .ar_qkv_va = ws.ar_qkv_s.va,
-            .messages_va = m3_va,
-            .g_low_va = ws.msg_glow_s.va,
-            .w_forget_va = lay.mlp_msg_wf_va,
-            .w_msg_va = lay.mlp_msg_wg_va,
-            .norm_w_va = lay.post_attn_norm_w_va,
-            .out_f16_va = ws.ln2_s.va,
-            .m_tokens = cur_m_u32,
-            .hidden_size = H,
-            .gate_rank = cfg.loop_gate_rank,
-            .num_streams = 1,
-            .is_sliding = 0,
-            .rms_eps = cfg.rms_norm_eps,
-        };
-        try m.device.submitKernelEx(q, k.msg_gate_mix_norm, .{ cur_m_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix_m), null, q_pipe);
-    }
-
-    // Stage D4: Router
-    const rtr = abi.Hix2RouterPrefillArgs{
-        .x_va = ws.ln2_s.va,
-        .w_router_va = lay.w_router_va,
-        .bias_va = lay.router_bias_va,
-        .out_ids_va = ws.router_ids_s.va,
-        .out_weights_va = ws.router_wts_s.va,
-        .m_tokens = cur_m_u32,
-        .hidden_size = H,
-        .num_experts = cfg.n_routed_experts,
-        .top_k = top_k,
-        .route_scale = cfg.route_scale,
-        .pad = 0,
-    };
-    try m.device.submitKernelEx(q, k.moe_router_topk8_prefill, .{ cur_m_u32, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rtr), null, q_pipe);
+    try visit_ops.submitVisitD3AndRouter(.prefill, m.device, q, prefillStageOps(k), prefillWsVas(ws), lay, v, @intCast(cur_m), false, n_blocks);
 }
 
 fn readRouterIdsHost(
@@ -1165,19 +994,10 @@ fn submitVisitMoEA8PrefillEx(
                     try m.device.submitBarrier(q, &.{}, sig);
                     try m.device.waitSignal(q, sig, 10_000_000_000);
                 }
-                var sub_end: usize = sub_start + 1;
-                var sub_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. sub_end * tk_usize], emod, m.host_uniq_eids);
-                if (sub_uniq_n > cap_slots) return error.TooManyActiveExperts;
-                while (sub_end < count) {
-                    const next_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. (sub_end + 1) * tk_usize], emod, m.host_uniq_eids);
-                    if (next_uniq_n > cap_slots) break;
-                    sub_uniq_n = next_uniq_n;
-                    sub_end += 1;
-                }
-                sub_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. sub_end * tk_usize], emod, m.host_uniq_eids);
-                try ep.prepareLayerExperts(ve.layer_idx, m.host_uniq_eids[0..sub_uniq_n], q);
-                try submitVisitMoEA8PrefillCore(m, ws, q, k, v, row_offset + sub_start, sub_end - sub_start, if (sub_start == 0) first_opts else q_pipe);
-                sub_start = sub_end;
+                const sub = try visit_ops.packNextMoeSubBatch(rids_host, sub_start, count, tk_usize, emod, cap_slots, m.host_uniq_eids);
+                try ep.prepareLayerExperts(ve.layer_idx, m.host_uniq_eids[0..sub.uniq_n], q);
+                try submitVisitMoEA8PrefillCore(m, ws, q, k, v, row_offset + sub_start, sub.sub_end - sub_start, if (sub_start == 0) first_opts else q_pipe);
+                sub_start = sub.sub_end;
             }
         }
         return;
@@ -1696,21 +1516,12 @@ fn runPrefillChunkMulti(
                             for (0..w) |r| try models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]);
                             for (0..w) |r| try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
                         }
-                        var sub_end: usize = sub_start + 1;
-                        var sub_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. sub_end * tk_usize], emod, models[0].host_uniq_eids);
-                        if (sub_uniq_n > cap_slots) return error.TooManyActiveExperts;
-                        while (sub_end < cur_m) {
-                            const next_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. (sub_end + 1) * tk_usize], emod, models[0].host_uniq_eids);
-                            if (next_uniq_n > cap_slots) break;
-                            sub_uniq_n = next_uniq_n;
-                            sub_end += 1;
-                        }
-                        sub_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. sub_end * tk_usize], emod, models[0].host_uniq_eids);
+                        const sub = try visit_ops.packNextMoeSubBatch(rids_host, sub_start, cur_m, tk_usize, emod, cap_slots, models[0].host_uniq_eids);
                         for (0..w) |r| {
-                            try models[r].expert_pager.?.prepareLayerExperts(ve.layer_idx, models[0].host_uniq_eids[0..sub_uniq_n], queues[r]);
-                            try submitVisitMoEA8PrefillCore(models[r], workspaces[r], queues[r], kernels[r], v, sub_start, sub_end - sub_start, q_pipe);
+                            try models[r].expert_pager.?.prepareLayerExperts(ve.layer_idx, models[0].host_uniq_eids[0..sub.uniq_n], queues[r]);
+                            try submitVisitMoEA8PrefillCore(models[r], workspaces[r], queues[r], kernels[r], v, sub_start, sub.sub_end - sub_start, q_pipe);
                         }
-                        sub_start = sub_end;
+                        sub_start = sub.sub_end;
                     }
                     for (0..w) |r| {
                         try submitPrefillMoeWeightedSum(models[r], workspaces[r], queues[r], kernels[r], cur_m);
@@ -2207,6 +2018,38 @@ pub fn runVerifySeqRange48VisitTp(
     out_tokens: []u32,
     out_all_taps_bf16: ?[]u16,
 ) !void {
+    return runVerifySeqRange48VisitTpDev(
+        models,
+        workspaces,
+        queues,
+        sigs,
+        kernels,
+        tp_group,
+        kv_mode,
+        seq_idx,
+        start_pos,
+        tokens,
+        out_tokens,
+        out_all_taps_bf16 != null,
+        out_all_taps_bf16,
+    );
+}
+
+pub fn runVerifySeqRange48VisitTpDev(
+    models: []const *decode.MegaModel,
+    workspaces: []const *PrefillWorkspace,
+    queues: []const hal.QueueHandle,
+    sigs: []hal.Signal,
+    kernels: []const Phase3Kernels,
+    tp_group: *p2p_tp.TpGroup,
+    kv_mode: PagerMod.KvCacheMode,
+    seq_idx: usize,
+    start_pos: usize,
+    tokens: []const u32,
+    out_tokens: []u32,
+    capture_taps_to_ws: bool,
+    out_all_taps_bf16: ?[]u16,
+) !void {
     const H = cfg.hidden_size;
     const w: usize = @intCast(tp_group.world);
     if (tokens.len == 0 or tokens.len > 8 or tokens.len > workspaces[0].max_chunk) return error.InvalidArgs;
@@ -2231,7 +2074,7 @@ pub fn runVerifySeqRange48VisitTp(
         false,
         false,
         true,
-        out_all_taps_bf16 != null,
+        capture_taps_to_ws or (out_all_taps_bf16 != null),
         null,
         null,
         0,
@@ -2256,6 +2099,7 @@ fn runVerifySeqCommon(
     sampling: SamplingParams,
     out_tokens: ?[]u32,
     out_all_logits: ?[]f32,
+    capture_taps_to_ws: bool,
     out_all_taps_bf16: ?[]u16,
 ) !void {
     const H = cfg.hidden_size;
@@ -2292,7 +2136,7 @@ fn runVerifySeqCommon(
         false,
         false,
         true,
-        out_all_taps_bf16 != null,
+        capture_taps_to_ws or (out_all_taps_bf16 != null),
         0,
         0,
         0,
@@ -2323,7 +2167,7 @@ pub fn runVerifyRange48Visit(
     out_all_logits: []f32,
     out_all_taps_bf16: ?[]u16,
 ) !void {
-    return runVerifySeqCommon(m, ws, q, sig, k, kv_mode, 0, start_pos, tokens, false, .{}, null, out_all_logits, out_all_taps_bf16);
+    return runVerifySeqCommon(m, ws, q, sig, k, kv_mode, 0, start_pos, tokens, false, .{}, null, out_all_logits, out_all_taps_bf16 != null, out_all_taps_bf16);
 }
 
 pub fn runVerifySeqRange48Visit(
@@ -2340,7 +2184,24 @@ pub fn runVerifySeqRange48Visit(
     out_tokens: []u32,
     out_all_taps_bf16: ?[]u16,
 ) !void {
-    return runVerifySeqCommon(m, ws, q, sig, k, kv_mode, seq_idx, start_pos, tokens, true, sampling, out_tokens, null, out_all_taps_bf16);
+    return runVerifySeqCommon(m, ws, q, sig, k, kv_mode, seq_idx, start_pos, tokens, true, sampling, out_tokens, null, out_all_taps_bf16 != null, out_all_taps_bf16);
+}
+
+pub fn runVerifySeqRange48VisitDev(
+    m: *decode.MegaModel,
+    ws: *PrefillWorkspace,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: Phase3Kernels,
+    kv_mode: PagerMod.KvCacheMode,
+    seq_idx: usize,
+    start_pos: usize,
+    tokens: []const u32,
+    sampling: SamplingParams,
+    out_tokens: []u32,
+    capture_taps_to_ws: bool,
+) !void {
+    return runVerifySeqCommon(m, ws, q, sig, k, kv_mode, seq_idx, start_pos, tokens, true, sampling, out_tokens, null, capture_taps_to_ws, null);
 }
 
 pub fn runVerifySeqRange48VisitLogits(
@@ -2356,7 +2217,23 @@ pub fn runVerifySeqRange48VisitLogits(
     out_all_logits: []f32,
     out_all_taps_bf16: ?[]u16,
 ) !void {
-    return runVerifySeqCommon(m, ws, q, sig, k, kv_mode, seq_idx, start_pos, tokens, true, .{}, null, out_all_logits, out_all_taps_bf16);
+    return runVerifySeqCommon(m, ws, q, sig, k, kv_mode, seq_idx, start_pos, tokens, true, .{}, null, out_all_logits, out_all_taps_bf16 != null, out_all_taps_bf16);
+}
+
+pub fn runVerifySeqRange48VisitLogitsDev(
+    m: *decode.MegaModel,
+    ws: *PrefillWorkspace,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: Phase3Kernels,
+    kv_mode: PagerMod.KvCacheMode,
+    seq_idx: usize,
+    start_pos: usize,
+    tokens: []const u32,
+    out_all_logits: []f32,
+    capture_taps_to_ws: bool,
+) !void {
+    return runVerifySeqCommon(m, ws, q, sig, k, kv_mode, seq_idx, start_pos, tokens, true, .{}, null, out_all_logits, capture_taps_to_ws, null);
 }
 
 pub fn runVerifySeqRange48VisitTpLogits(
@@ -2371,6 +2248,38 @@ pub fn runVerifySeqRange48VisitTpLogits(
     start_pos: usize,
     tokens: []const u32,
     out_all_logits: []f32,
+    out_all_taps_bf16: ?[]u16,
+) !void {
+    return runVerifySeqRange48VisitTpLogitsDev(
+        models,
+        workspaces,
+        queues,
+        sigs,
+        kernels,
+        tp_group,
+        kv_mode,
+        seq_idx,
+        start_pos,
+        tokens,
+        out_all_logits,
+        out_all_taps_bf16 != null,
+        out_all_taps_bf16,
+    );
+}
+
+pub fn runVerifySeqRange48VisitTpLogitsDev(
+    models: []const *decode.MegaModel,
+    workspaces: []const *PrefillWorkspace,
+    queues: []const hal.QueueHandle,
+    sigs: []hal.Signal,
+    kernels: []const Phase3Kernels,
+    tp_group: *p2p_tp.TpGroup,
+    kv_mode: PagerMod.KvCacheMode,
+    seq_idx: usize,
+    start_pos: usize,
+    tokens: []const u32,
+    out_all_logits: []f32,
+    capture_taps_to_ws: bool,
     out_all_taps_bf16: ?[]u16,
 ) !void {
     const H = cfg.hidden_size;
@@ -2398,7 +2307,7 @@ pub fn runVerifySeqRange48VisitTpLogits(
         false,
         false,
         true,
-        out_all_taps_bf16 != null,
+        capture_taps_to_ws or (out_all_taps_bf16 != null),
         null,
         null,
         0,
@@ -2611,6 +2520,7 @@ pub const VramSeqSnapshot = struct {
     prefix_tokens: usize,
     buf: hal.GpuBuf,
     desc_buf: hal.GpuBuf,
+    max_descs: usize,
     k_off: [PagerMod.NUM_VISITS]usize,
     v_off: [PagerMod.NUM_VISITS]usize,
     attn_off: [PagerMod.NUM_VISITS]usize,
@@ -2633,10 +2543,12 @@ pub const VramSeqSnapshot = struct {
         const blk_bytes = m.pager.block_bytes;
         const swa_blks = @min((prefix_tokens + PagerMod.BLOCK_SIZE - 1) / PagerMod.BLOCK_SIZE, cfg.sliding_window_size / PagerMod.BLOCK_SIZE);
 
+        const max_descs = @max(@as(usize, 1), PagerMod.NUM_VISITS * (4 + swa_blks));
         var snap = VramSeqSnapshot{
             .prefix_tokens = prefix_tokens,
             .buf = undefined,
             .desc_buf = undefined,
+            .max_descs = max_descs,
             .k_off = undefined,
             .v_off = undefined,
             .attn_off = undefined,
@@ -2665,8 +2577,9 @@ pub const VramSeqSnapshot = struct {
         }
         snap.buf = try device.allocMem(m.dev_idx, std.mem.alignForward(usize, cursor, 4096), m.arena.buf.kind);
         errdefer device.freeMem(snap.buf);
-        const max_descs = PagerMod.NUM_VISITS * (4 + swa_blks);
-        snap.desc_buf = try device.allocMem(m.dev_idx, @max(1, max_descs) * @sizeOf(abi.Hix2BatchCopyDesc), .host_pinned);
+        // Reserve independent save [0..max_descs) and restore [max_descs..2*max_descs) ranges
+        // so pipelined async save/restore dispatches never overwrite active descriptors.
+        snap.desc_buf = try device.allocMem(m.dev_idx, 2 * max_descs * @sizeOf(abi.Hix2BatchCopyDesc), .host_pinned);
         return snap;
     }
 
@@ -2675,40 +2588,69 @@ pub const VramSeqSnapshot = struct {
         device.freeMem(self.buf);
     }
 
+    fn swaRangeMask(self: *const VramSeqSnapshot, v: usize, pos_start: usize, pos_count: usize) u64 {
+        if (!PagerMod.VISIT_TABLE[v].is_sliding or self.swa_num_blocks == 0 or pos_count == 0) return 0;
+        const win_blks = @max(@as(usize, 1), PagerMod.VISIT_TABLE[v].window / PagerMod.BLOCK_SIZE);
+        const blk0 = pos_start / PagerMod.BLOCK_SIZE;
+        const blk1 = (pos_start + pos_count - 1) / PagerMod.BLOCK_SIZE;
+        var mask: u64 = 0;
+        for (blk0..blk1 + 1) |raw_b| {
+            const lb = raw_b % win_blks;
+            if (lb < self.swa_num_blocks) {
+                mask |= (@as(u64, 1) << @as(u6, @intCast(lb)));
+            }
+        }
+        return mask;
+    }
+
+    const PosRange = struct { start: usize, count: usize };
+
     fn transferSeq(
         self: anytype,
         m: *const decode.MegaModel,
         q: hal.QueueHandle,
-        sig: *hal.Signal,
+        opt_sig: ?*hal.Signal,
         batch_copy_k: hal.KernelDesc,
         seq_idx: usize,
         comptime is_save: bool,
+        pos_range: ?PosRange,
     ) !void {
-        const descs: [*]abi.Hix2BatchCopyDesc = @ptrCast(@alignCast(self.desc_buf.host_ptr.?));
+        const desc_off: usize = if (is_save) 0 else self.max_descs;
+        const all_descs: [*]abi.Hix2BatchCopyDesc = @ptrCast(@alignCast(self.desc_buf.host_ptr.?));
+        const descs = all_descs + desc_off;
         var n_descs: usize = 0;
         for (0..PagerMod.NUM_VISITS) |v| {
             const has_swa = PagerMod.VISIT_TABLE[v].is_sliding and self.swa_num_blocks > 0;
-            var mask: u64 = 0;
-            if (has_swa and (is_save or self.saved_swa_mask[v] != 0)) {
-                const max_l = m.pager.maxLogicalBlocksForVisit(v);
-                for (0..self.swa_num_blocks) |lb| {
-                    const bit = @as(u64, 1) << @as(u6, @intCast(lb));
-                    if (!is_save and (self.saved_swa_mask[v] & bit) == 0) continue;
-                    const phys = m.pager.kv.host_tables[v][seq_idx * max_l + lb];
-                    if (phys == PagerMod.TAP_NONE) continue;
-                    if (is_save) mask |= bit;
-                    const kv_va = m.pager.kv.kv_pool_slices[v].va + @as(u64, phys) * self.blk_bytes;
-                    const snap_va = self.buf.va + self.swa_off[v] + lb * self.blk_bytes;
-                    descs[n_descs] = .{
-                        .src_va = if (is_save) kv_va else snap_va,
-                        .dst_va = if (is_save) snap_va else kv_va,
-                        .count_u32 = @intCast(self.blk_bytes / 4),
-                        .pad = 0,
-                    };
-                    n_descs += 1;
+            if (has_swa) {
+                const full_mask: u64 = if (self.swa_num_blocks == 64) std.math.maxInt(u64) else ((@as(u64, 1) << @as(u6, @intCast(self.swa_num_blocks))) - 1);
+                const range_mask = if (pos_range) |pr| self.swaRangeMask(v, pr.start, pr.count) else full_mask;
+                var new_mask: u64 = 0;
+                if (is_save or (self.saved_swa_mask[v] & range_mask) != 0) {
+                    const max_l = m.pager.maxLogicalBlocksForVisit(v);
+                    for (0..self.swa_num_blocks) |lb| {
+                        const bit = @as(u64, 1) << @as(u6, @intCast(lb));
+                        if ((range_mask & bit) == 0) continue;
+                        if (!is_save and (self.saved_swa_mask[v] & bit) == 0) continue;
+                        const phys = m.pager.kv.host_tables[v][seq_idx * max_l + lb];
+                        if (phys == PagerMod.TAP_NONE) continue;
+                        if (is_save) new_mask |= bit;
+                        const kv_va = m.pager.kv.kv_pool_slices[v].va + @as(u64, phys) * self.blk_bytes;
+                        const snap_va = self.buf.va + self.swa_off[v] + lb * self.blk_bytes;
+                        descs[n_descs] = .{
+                            .src_va = if (is_save) kv_va else snap_va,
+                            .dst_va = if (is_save) snap_va else kv_va,
+                            .count_u32 = @intCast(self.blk_bytes / 4),
+                            .pad = 0,
+                        };
+                        n_descs += 1;
+                    }
                 }
+                if (is_save) {
+                    self.saved_swa_mask[v] = if (pos_range != null) ((self.saved_swa_mask[v] & ~range_mask) | new_mask) else new_mask;
+                }
+            } else if (is_save and pos_range == null) {
+                self.saved_swa_mask[v] = 0;
             }
-            if (is_save) self.saved_swa_mask[v] = mask;
             const pairs = [_][2]u64{
                 .{ m.pager.kStateVaForSeq(v, seq_idx), self.buf.va + self.k_off[v] },
                 .{ m.pager.vStateVaForSeq(v, seq_idx), self.buf.va + self.v_off[v] },
@@ -2728,24 +2670,37 @@ pub const VramSeqSnapshot = struct {
         }
         if (n_descs == 0) return;
         const args = abi.Hix2BatchCopyArgs{
-            .descs_va = self.desc_buf.va,
+            .descs_va = self.desc_buf.va + @as(u64, desc_off) * @sizeOf(abi.Hix2BatchCopyDesc),
             .num_descs = @intCast(n_descs),
             .pad = 0,
         };
-        try m.device.submitKernelEx(q, batch_copy_k, .{ @intCast(n_descs), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, .{ .acquire = .system });
-        try m.device.waitSignal(q, sig, 60_000_000_000);
+        const opts: hal.DispatchOpts = if (opt_sig != null)
+            .{ .acquire = .system, .flush_doorbell = true }
+        else
+            .{ .acquire = .system, .flush_doorbell = false };
+        try m.device.submitKernelEx(q, batch_copy_k, .{ @intCast(n_descs), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), opt_sig, opts);
+        if (opt_sig) |sig| {
+            try m.device.waitSignal(q, sig, 60_000_000_000);
+        }
     }
 
     pub fn saveFromSeq(self: *VramSeqSnapshot, m: *const decode.MegaModel, q: hal.QueueHandle, sig: *hal.Signal, copy_k: hal.KernelDesc, seq_idx: usize) !void {
-        return self.transferSeq(m, q, sig, copy_k, seq_idx, true);
+        return self.transferSeq(m, q, sig, copy_k, seq_idx, true, null);
     }
 
-    pub fn restoreToSeq(self: *const VramSeqSnapshot, m: *decode.MegaModel, q: hal.QueueHandle, sig: *hal.Signal, copy_k: hal.KernelDesc, seq_idx: usize) !void {
+    pub fn saveRangeAsync(self: *VramSeqSnapshot, m: *const decode.MegaModel, q: hal.QueueHandle, copy_k: hal.KernelDesc, seq_idx: usize, pos_start: usize, pos_count: usize) !void {
+        return self.transferSeq(m, q, null, copy_k, seq_idx, true, .{ .start = pos_start, .count = pos_count });
+    }
+
+    fn ensureRestoredSlots(self: *const VramSeqSnapshot, m: *decode.MegaModel, seq_idx: usize, pos_range: ?PosRange) !void {
         var ensured_any = false;
         for (0..PagerMod.NUM_VISITS) |v| {
             if (PagerMod.VISIT_TABLE[v].is_sliding and self.saved_swa_mask[v] != 0) {
+                const range_mask = if (pos_range) |pr| self.swaRangeMask(v, pr.start, pr.count) else self.saved_swa_mask[v];
+                const todo = self.saved_swa_mask[v] & range_mask;
+                if (todo == 0) continue;
                 for (0..self.swa_num_blocks) |lb| {
-                    if ((self.saved_swa_mask[v] & (@as(u64, 1) << @as(u6, @intCast(lb)))) != 0) {
+                    if ((todo & (@as(u64, 1) << @as(u6, @intCast(lb)))) != 0) {
                         _ = try m.pager.ensureSlot(seq_idx, v, lb * PagerMod.BLOCK_SIZE);
                         ensured_any = true;
                     }
@@ -2755,7 +2710,17 @@ pub const VramSeqSnapshot = struct {
         if (ensured_any) {
             try m.pager.syncTablesToDevice(m.device, &m.arena);
         }
-        return self.transferSeq(m, q, sig, copy_k, seq_idx, false);
+    }
+
+    pub fn restoreToSeq(self: *const VramSeqSnapshot, m: *decode.MegaModel, q: hal.QueueHandle, sig: *hal.Signal, copy_k: hal.KernelDesc, seq_idx: usize) !void {
+        try self.ensureRestoredSlots(m, seq_idx, null);
+        return self.transferSeq(m, q, sig, copy_k, seq_idx, false, null);
+    }
+
+    pub fn restoreRangeAsync(self: *const VramSeqSnapshot, m: *decode.MegaModel, q: hal.QueueHandle, copy_k: hal.KernelDesc, seq_idx: usize, pos_start: usize, pos_count: usize) !void {
+        const pr: PosRange = .{ .start = pos_start, .count = pos_count };
+        try self.ensureRestoredSlots(m, seq_idx, pr);
+        return self.transferSeq(m, q, null, copy_k, seq_idx, false, pr);
     }
 };
 
@@ -3159,7 +3124,7 @@ pub fn runRaggedStep48VisitTp(
                 .head_dim = hd,
                 .is_dynamic = if (lay.is_sliding == 0) 1 else 0,
                 .window = ve.window,
-                .kv_mode = @intFromEnum(kv_mode),
+                .kv_mode = @backingInt(kv_mode),
                 .block_size = PagerMod.BLOCK_SIZE,
                 .max_l_blocks = max_l_blocks,
                 .qk_clip = cfg.qk_l2_clip_threshold,
@@ -3185,7 +3150,7 @@ pub fn runRaggedStep48VisitTp(
                 .is_dynamic = if (lay.is_sliding == 0) 1 else 0,
                 .seq_pos_start = pref_pos_u32,
                 .window = ve.window,
-                .kv_mode = @intFromEnum(kv_mode),
+                .kv_mode = @backingInt(kv_mode),
                 .block_size = PagerMod.BLOCK_SIZE,
                 .qk_clip = cfg.qk_l2_clip_threshold,
                 .rms_eps = cfg.rms_norm_eps,
@@ -3235,7 +3200,7 @@ pub fn runRaggedStep48VisitTp(
                 .d_rel = cfg.d_rel,
                 .rel_extent = cfg.rel_extent,
                 .window = ve.window,
-                .kv_mode = @intFromEnum(kv_mode),
+                .kv_mode = @backingInt(kv_mode),
                 .block_size = PagerMod.BLOCK_SIZE,
                 .max_l_blocks = max_l_blocks,
                 .max_splits = rs.max_splits,
@@ -3268,7 +3233,7 @@ pub fn runRaggedStep48VisitTp(
                     .d_rel = cfg.d_rel,
                     .rel_extent = cfg.rel_extent,
                     .window = ve.window,
-                    .kv_mode = @intFromEnum(kv_mode),
+                    .kv_mode = @backingInt(kv_mode),
                     .block_size = PagerMod.BLOCK_SIZE,
                     .qk_clip = cfg.qk_l2_clip_threshold,
                     .rel_clip = cfg.rel_l2_clip_threshold,
@@ -3302,7 +3267,7 @@ pub fn runRaggedStep48VisitTp(
                     .d_rel = cfg.d_rel,
                     .rel_extent = cfg.rel_extent,
                     .window = ve.window,
-                    .kv_mode = @intFromEnum(kv_mode),
+                    .kv_mode = @backingInt(kv_mode),
                     .block_size = PagerMod.BLOCK_SIZE,
                     .qk_clip = cfg.qk_l2_clip_threshold,
                     .rel_clip = cfg.rel_l2_clip_threshold,
@@ -3453,21 +3418,12 @@ pub fn runRaggedStep48VisitTp(
                         for (0..w) |r| try models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]);
                         for (0..w) |r| try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
                     }
-                    var sub_end: usize = sub_start + 1;
-                    var sub_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. sub_end * tk_usize], emod, models[0].host_uniq_eids);
-                    if (sub_uniq_n > cap_slots) return error.TooManyActiveExperts;
-                    while (sub_end < D_len) {
-                        const next_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. (sub_end + 1) * tk_usize], emod, models[0].host_uniq_eids);
-                        if (next_uniq_n > cap_slots) break;
-                        sub_uniq_n = next_uniq_n;
-                        sub_end += 1;
-                    }
-                    sub_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. sub_end * tk_usize], emod, models[0].host_uniq_eids);
+                    const sub = try visit_ops.packNextMoeSubBatch(rids_host, sub_start, D_len, tk_usize, emod, cap_slots, models[0].host_uniq_eids);
                     for (0..w) |r| {
-                        try models[r].expert_pager.?.prepareLayerExperts(ve.layer_idx, models[0].host_uniq_eids[0..sub_uniq_n], queues[r]);
-                        try submitRaggedDecodeMoeBody(models[r], workspaces[r], scratches[r], queues[r], r_kernels[r], &models[r].layer_descs[ve.layer_idx], sub_start, sub_end - sub_start, q_pipe);
+                        try models[r].expert_pager.?.prepareLayerExperts(ve.layer_idx, models[0].host_uniq_eids[0..sub.uniq_n], queues[r]);
+                        try submitRaggedDecodeMoeBody(models[r], workspaces[r], scratches[r], queues[r], r_kernels[r], &models[r].layer_descs[ve.layer_idx], sub_start, sub.sub_end - sub_start, q_pipe);
                     }
-                    sub_start = sub_end;
+                    sub_start = sub.sub_end;
                 }
                 for (0..w) |r| try models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]);
                 for (0..w) |r| try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
@@ -3478,22 +3434,12 @@ pub fn runRaggedStep48VisitTp(
                         for (0..w) |r| try models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]);
                         for (0..w) |r| try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
                     }
-                    var p_sub_end: usize = p_sub_start + 1;
-                    const p_base = D_len;
-                    var sub_uniq_n = decode.dedupU32ModInto(rids_host[(p_base + p_sub_start) * tk_usize .. (p_base + p_sub_end) * tk_usize], emod, models[0].host_uniq_eids);
-                    if (sub_uniq_n > cap_slots) return error.TooManyActiveExperts;
-                    while (p_sub_end < P_len) {
-                        const next_uniq_n = decode.dedupU32ModInto(rids_host[(p_base + p_sub_start) * tk_usize .. (p_base + p_sub_end + 1) * tk_usize], emod, models[0].host_uniq_eids);
-                        if (next_uniq_n > cap_slots) break;
-                        sub_uniq_n = next_uniq_n;
-                        p_sub_end += 1;
-                    }
-                    sub_uniq_n = decode.dedupU32ModInto(rids_host[(p_base + p_sub_start) * tk_usize .. (p_base + p_sub_end) * tk_usize], emod, models[0].host_uniq_eids);
+                    const sub = try visit_ops.packNextMoeSubBatch(rids_host[D_len * tk_usize ..], p_sub_start, P_len, tk_usize, emod, cap_slots, models[0].host_uniq_eids);
                     for (0..w) |r| {
-                        try models[r].expert_pager.?.prepareLayerExperts(ve.layer_idx, models[0].host_uniq_eids[0..sub_uniq_n], queues[r]);
-                        try submitVisitMoEA8PrefillCore(models[r], workspaces[r], queues[r], kernels[r], v, D_len + p_sub_start, p_sub_end - p_sub_start, q_pipe);
+                        try models[r].expert_pager.?.prepareLayerExperts(ve.layer_idx, models[0].host_uniq_eids[0..sub.uniq_n], queues[r]);
+                        try submitVisitMoEA8PrefillCore(models[r], workspaces[r], queues[r], kernels[r], v, D_len + p_sub_start, sub.sub_end - p_sub_start, q_pipe);
                     }
-                    p_sub_start = p_sub_end;
+                    p_sub_start = sub.sub_end;
                 }
                 for (0..w) |r| {
                     try submitPrefillMoeWeightedSum(models[r], workspaces[r], queues[r], kernels[r], M_tot);

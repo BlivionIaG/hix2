@@ -9,9 +9,9 @@ const std = @import("std");
 const linux = std.os.linux;
 const util = @import("util");
 const st = @import("../../loader/safetensors.zig");
-const model_config = @import("../../loader/model_config.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const st_dir = @import("../../loader/safetensors_dir.zig");
+const model_pack = @import("../pack.zig");
 
 pub const CODEC_PREFIX = "audio_tokenizer.";
 
@@ -73,12 +73,10 @@ pub fn packLfm3CheckpointAtomic(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const cfg_path = try std.fmt.allocPrint(arena, "{s}/config.json", .{model_dir});
-    const cfg_bytes = (try model_config.readSmallFilePosix(arena, cfg_path, 4 * 1024 * 1024)) orelse return error.MissingConfigJson;
-    const gen_path = try std.fmt.allocPrint(arena, "{s}/generation_config.json", .{model_dir});
-    const gen_bytes = try model_config.readSmallFilePosix(arena, gen_path, 1024 * 1024);
-
-    const mc = try model_config.parseConfigJson(arena, cfg_bytes);
+    const cfgs = try model_pack.loadModelConfigs(arena, model_dir, true);
+    const cfg_bytes = cfgs.cfg_json.?;
+    const gen_bytes = cfgs.gen_json;
+    const mc = cfgs.mc;
     if (mc.arch != .lfm3_omni) return error.UnsupportedModelArchitecture;
     try mc.validateKernelSupport();
 
@@ -135,11 +133,9 @@ pub fn packLfm3CheckpointAtomic(
         .flags = hix2pack.PACK_FLAG_ARCH_LFM3,
     };
 
-    const tmp_path = try std.fmt.allocPrint(arena, "{s}.tmp.{d}", .{ out_pack_path, linux.getpid() });
-    const tmp_z = try cstr(arena, tmp_path);
-    const out_z = try cstr(arena, out_pack_path);
+    const tmp_z = try model_pack.allocTmpPathZ(arena, out_pack_path);
 
-    var sw = try hix2pack.PackStreamWriter.beginExclusive(arena, tmp_path, meta, plan.items);
+    var sw = try hix2pack.PackStreamWriter.beginExclusive(arena, tmp_z, meta, plan.items);
     var finished = false;
     errdefer if (!finished) {
         _ = linux.unlink(tmp_z.ptr);
@@ -163,7 +159,7 @@ pub fn packLfm3CheckpointAtomic(
 
     const hdr = try sw.finish();
     finished = true;
-    if (linux.errno(linux.rename(tmp_z.ptr, out_z.ptr)) != .SUCCESS) return error.RenameFailed;
+    try model_pack.renameTmpOver(arena, tmp_z, out_pack_path);
     try out.print("[PASS] pack_lfm3_checkpoint ({s}): entries={d} payload={d:.2} GiB\n", .{
         out_pack_path,
         hdr.num_entries,

@@ -9,9 +9,9 @@ const st_dir = @import("../../loader/safetensors_dir.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const qwen4_ngram = @import("ngram.zig");
+const model_pack = @import("../pack.zig");
 
 const readExactFd = util.common.readExactFd;
-var tmp_seq_counter: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
 fn hashFileSample(h: *std.crypto.hash.sha2.Sha256, fd: linux.fd_t) !u64 {
     const end_rc = linux.lseek(fd, 0, linux.SEEK.END);
@@ -74,18 +74,12 @@ fn computePackSourceId(
 }
 
 fn checkWriteFileAlreadyOk(allocator: std.mem.Allocator, path: []const u8, expected_src_id: *const [32]u8) ?hix2pack.Hix2PackHeader {
-    var pf = hix2pack.Hix2PackStream.open(allocator, path, false, true) catch return null;
-    defer pf.deinit();
-    if ((pf.header.meta.flags & hix2pack.PACK_FLAG_ARCH_QWEN4) == 0 or
-        (pf.header.meta.flags & hix2pack.PACK_FLAG_HI2_V5) == 0)
-    {
-        return null;
-    }
-    const got_id = pf.readEntryOptAlloc(allocator, "meta.source_id") catch return null;
-    defer if (got_id) |b| allocator.free(b);
-    const id_bytes = got_id orelse return null;
-    if (!std.mem.eql(u8, id_bytes, expected_src_id)) return null;
-    return pf.header;
+    return model_pack.checkExistingPack(
+        allocator,
+        path,
+        hix2pack.PACK_FLAG_ARCH_QWEN4 | hix2pack.PACK_FLAG_HI2_V5,
+        expected_src_id,
+    );
 }
 
 fn shapeMatches(src: []const usize, exp: []const usize) bool {
@@ -129,15 +123,10 @@ pub fn packQwen4CheckpointAtomicOpts(
     validate_prod_dims: bool,
     out: anytype,
 ) !hix2pack.Hix2PackHeader {
-    const cfg_json_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir});
-    defer allocator.free(cfg_json_path);
-    const cfg_json_bytes = (try model_config.readSmallFilePosix(allocator, cfg_json_path, 4 * 1024 * 1024)) orelse return error.MissingConfigJson;
-    defer allocator.free(cfg_json_bytes);
-
-    const gen_json_path = try std.fmt.allocPrint(allocator, "{s}/generation_config.json", .{model_dir});
-    defer allocator.free(gen_json_path);
-    const gen_json_bytes = try model_config.readSmallFilePosix(allocator, gen_json_path, 1024 * 1024);
-    defer if (gen_json_bytes) |b| allocator.free(b);
+    var cfgs = try model_pack.loadModelConfigs(allocator, model_dir, true);
+    defer cfgs.deinit(allocator);
+    const cfg_json_bytes = cfgs.cfg_json.?;
+    const gen_json_bytes = cfgs.gen_json;
 
     var dir = try st_dir.SafetensorsDir.open(allocator, model_dir);
     defer dir.deinit();
@@ -147,14 +136,8 @@ pub fn packQwen4CheckpointAtomicOpts(
         return hdr;
     }
 
-    const out_path_z = try allocator.allocSentinel(u8, out_pack_path.len, 0);
-    defer allocator.free(out_path_z);
-    @memcpy(out_path_z, out_pack_path);
-
-    const pid: u32 = @intCast(linux.getpid());
     for (0..64) |_| {
-        const seq = tmp_seq_counter.fetchAdd(1, .monotonic);
-        const tmp_path_z = try std.fmt.allocPrintSentinel(allocator, "{s}.tmp.{d}.{d}", .{ out_pack_path, pid, seq }, 0);
+        const tmp_path_z = try model_pack.allocTmpPathZ(allocator, out_pack_path);
         defer allocator.free(tmp_path_z);
 
         const hdr = packQwen4CheckpointInternal(allocator, &dir, cfg_json_bytes, gen_json_bytes, tmp_path_z, validate_prod_dims, &src_id, out) catch |e| {
@@ -162,8 +145,7 @@ pub fn packQwen4CheckpointAtomicOpts(
             return e;
         };
         errdefer _ = linux.unlink(tmp_path_z.ptr);
-        const rrc = linux.rename(tmp_path_z.ptr, out_path_z.ptr);
-        if (linux.errno(rrc) != .SUCCESS) return error.RenameFailed;
+        try model_pack.renameTmpOver(allocator, tmp_path_z, out_pack_path);
         return hdr;
     }
     return error.TooManyTmpRetries;
@@ -232,44 +214,9 @@ fn packQwen4CheckpointInternal(
     const rot_in: u16 = mc.hi2_rot_in;
     const rot_out: u16 = mc.hi2_rot_out;
 
-    const PlanSpec = struct {
-        name: []u8,
-        dtype: st.DType,
-        shape: [4]usize,
-        ndim: u8,
-        byte_len: u64,
-    };
-    var specs = std.ArrayList(PlanSpec).empty;
-    defer {
-        for (specs.items) |sp| allocator.free(sp.name);
-        specs.deinit(allocator);
-    }
-
-    const addPlan = struct {
-        fn push(al: std.mem.Allocator, list: *std.ArrayList(PlanSpec), name: []const u8, dt: st.DType, shp: []const usize) !void {
-            var el: u64 = 1;
-            var s_arr: [4]usize = .{ 0, 0, 0, 0 };
-            for (shp, 0..) |d, i| {
-                el *= @intCast(d);
-                s_arr[i] = d;
-            }
-            const eb: u64 = switch (dt) {
-                .f16 => 2,
-                .f32 => 4,
-                .i8, .u8 => 1,
-                .u32 => 4,
-                .i64 => 8,
-                else => return error.UnsupportedDType,
-            };
-            try list.append(al, .{
-                .name = try al.dupe(u8, name),
-                .dtype = dt,
-                .shape = s_arr,
-                .ndim = @intCast(shp.len),
-                .byte_len = el * eb,
-            });
-        }
-    }.push;
+    var specs = std.ArrayList(model_pack.PlanSpec).empty;
+    defer model_pack.deinitPlanSpecs(allocator, &specs);
+    const addPlan = model_pack.pushPlanSpec;
 
     // 1. Global embeddings & final mHC mixer + lm_head
     // Physical embedding rows (may be padded >= vocab_size); contract stores full physical rows.
@@ -369,16 +316,8 @@ fn packQwen4CheckpointInternal(
     try addPlan(allocator, &specs, "meta.source_id", .u8, &.{src_id.len});
     if (gen_json_bytes) |gb| try addPlan(allocator, &specs, "meta.generation_config_json", .u8, &.{gb.len});
 
-    var plan_items = try allocator.alloc(hix2pack.PackPlanItem, specs.items.len);
+    const plan_items = try model_pack.allocPlanItems(allocator, specs.items);
     defer allocator.free(plan_items);
-    for (specs.items, 0..) |*sp, i| {
-        plan_items[i] = .{
-            .name = sp.name,
-            .dtype = sp.dtype,
-            .shape = sp.shape[0..sp.ndim],
-            .byte_len = sp.byte_len,
-        };
-    }
 
     const meta = hix2pack.ModelMeta{
         .tp_world = 1,

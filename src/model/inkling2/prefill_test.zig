@@ -6,7 +6,7 @@ const hi2 = @import("../../loader/hi2_repack.zig");
 const ArenaMod = @import("../../mem/arena.zig");
 const PagerMod = @import("kv_conv_pager.zig");
 const cfg = @import("config.zig").Inkling2Config;
-const layer0 = @import("layer0.zig");
+const test_utils = @import("test_utils.zig");
 const decode = @import("decode.zig");
 const decode_test = @import("decode_test.zig");
 const prefill = @import("prefill.zig");
@@ -38,9 +38,9 @@ fn testDenseGemm(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.Que
     defer allocator.free(w0);
     const w1 = try allocator.alloc(u16, N1 * K);
     defer allocator.free(w1);
-    for (x, 0..) |*v, i| v.* = layer0.detF16Bits(0x31001, i, 1.0 / 64.0);
-    for (w0, 0..) |*v, i| v.* = layer0.detF16Bits(0x31002, i, 1.0 / 64.0);
-    for (w1, 0..) |*v, i| v.* = layer0.detF16Bits(0x31003, i, 1.0 / 64.0);
+    for (x, 0..) |*v, i| v.* = test_utils.detF16Bits(0x31001, i, 1.0 / 64.0);
+    for (w0, 0..) |*v, i| v.* = test_utils.detF16Bits(0x31002, i, 1.0 / 64.0);
+    for (w1, 0..) |*v, i| v.* = test_utils.detF16Bits(0x31003, i, 1.0 / 64.0);
 
     const x_s = try arena.allocUpload(device, std.mem.sliceAsBytes(x), 64);
     const w0_s = try arena.allocUpload(device, std.mem.sliceAsBytes(w0), 64);
@@ -71,13 +71,13 @@ fn testDenseGemm(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.Que
         for (0..N0) |n_i| {
             var acc: f64 = 0.0;
             for (0..K) |ki| {
-                acc += layer0.f16BitsToF64(x[m_i * K + ki]) * layer0.f16BitsToF64(w0[n_i * K + ki]);
+                acc += test_utils.f16BitsToF64(x[m_i * K + ki]) * test_utils.f16BitsToF64(w0[n_i * K + ki]);
             }
-            ref0[m_i * N0 + n_i] = @floatCast(layer0.roundF16(acc));
-            got0_f[m_i * N0 + n_i] = @floatCast(layer0.f16BitsToF64(got0[m_i * N0 + n_i]));
+            ref0[m_i * N0 + n_i] = @floatCast(test_utils.roundF16(acc));
+            got0_f[m_i * N0 + n_i] = @floatCast(test_utils.f16BitsToF64(got0[m_i * N0 + n_i]));
         }
     }
-    const st0 = layer0.compareF32(got0_f, ref0);
+    const st0 = test_utils.compareF32(got0_f, ref0);
     if (st0.rel_l2 > 2.0e-3 or st0.max_abs > 5.0e-2) {
         try out.print("FAIL dense_gemm_128x128 seg0: rel_l2={e:.3} max_abs={e:.3} got0=({e:.3},{e:.3},{e:.3},{e:.3}) ref0=({e:.3},{e:.3},{e:.3},{e:.3})\n", .{
             st0.rel_l2, st0.max_abs, got0_f[0], got0_f[1], got0_f[2], got0_f[3], ref0[0], ref0[1], ref0[2], ref0[3],
@@ -92,12 +92,12 @@ fn testDenseGemm(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.Que
         for (0..N1) |n_i| {
             var acc: f64 = 0.0;
             for (0..K) |ki| {
-                acc += layer0.f16BitsToF64(x[m_i * K + ki]) * layer0.f16BitsToF64(w1[n_i * K + ki]);
+                acc += test_utils.f16BitsToF64(x[m_i * K + ki]) * test_utils.f16BitsToF64(w1[n_i * K + ki]);
             }
             ref1[m_i * N1 + n_i] = @floatCast(acc);
         }
     }
-    const st1 = layer0.compareF32(got1, ref1);
+    const st1 = test_utils.compareF32(got1, ref1);
     if (st1.rel_l2 > 5.0e-4 or st1.max_abs > 1.0e-2) {
         try out.print("FAIL dense_gemm_128x128 seg1: rel_l2={e:.3} max_abs={e:.3} got1=({e:.3},{e:.3}) ref1=({e:.3},{e:.3})\n", .{
             st1.rel_l2, st1.max_abs, got1[0], got1[1], ref1[0], ref1[1],
@@ -112,7 +112,7 @@ fn testDenseGemm(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.Que
     try device.submitBarrier(q, &.{}, sig);
     try device.waitSignal(q, sig, 5_000_000_000);
     try arena.copyOut(device, std.mem.sliceAsBytes(got1[0 .. 64 * N1]), .{ .va = c1_s.va, .offset = c1_s.offset, .size = 64 * N1 * @sizeOf(f32) });
-    const st64 = layer0.compareF32(got1[0 .. 64 * N1], ref1[0 .. 64 * N1]);
+    const st64 = test_utils.compareF32(got1[0 .. 64 * N1], ref1[0 .. 64 * N1]);
     if (st64.rel_l2 > 5.0e-4 or st64.max_abs > 1.0e-2) {
         try out.print("FAIL dense_gemm_64x128: rel_l2={e:.3} max_abs={e:.3}\n", .{ st64.rel_l2, st64.max_abs });
         try out.flush();
@@ -130,12 +130,12 @@ fn testHi2PrefillA8(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.
     const K: usize = 512;
     const R: usize = 512;
     const top_k: usize = 1;
-    var exp_raw: layer0.ExpertRaw = undefined;
+    var exp_raw: test_utils.ExpertRaw = undefined;
     exp_raw.allocator = allocator;
     exp_raw.cb2 = hi2.GAUSS_LM_2;
     exp_raw.cb3 = hi2.GAUSS_LM_3;
     exp_raw.cb4 = hi2.GAUSS_LM_4;
-    try layer0.buildSynthHi2Matrix(allocator, R, K, 0x9911, &exp_raw.w13_codes, &exp_raw.w13_off, &exp_raw.w13_rscale, &exp_raw.w13_nbits, &exp_raw.w13_cscale);
+    try test_utils.buildSynthHi2Matrix(allocator, R, K, 0x9911, &exp_raw.w13_codes, &exp_raw.w13_off, &exp_raw.w13_rscale, &exp_raw.w13_nbits, &exp_raw.w13_cscale);
     defer allocator.free(exp_raw.w13_codes);
     defer allocator.free(exp_raw.w13_off);
     defer allocator.free(exp_raw.w13_rscale);
@@ -184,7 +184,7 @@ fn testHi2PrefillA8(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.
 
     const x = try allocator.alloc(u16, M * K);
     defer allocator.free(x);
-    for (x, 0..) |*v, i| v.* = layer0.detF16Bits(0x32001, i, 1.0 / 32.0);
+    for (x, 0..) |*v, i| v.* = test_utils.detF16Bits(0x32001, i, 1.0 / 32.0);
     const x_s = try arena.allocUpload(device, std.mem.sliceAsBytes(x), 64);
 
     const rids = try allocator.alloc(u32, M * top_k);
@@ -258,10 +258,10 @@ fn testHi2PrefillA8(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.
     const ref_f = try allocator.alloc(f32, M * R);
     defer allocator.free(ref_f);
     for (0..M * R) |i| {
-        got_f[i] = @floatCast(layer0.f16BitsToF64(got[i]));
-        ref_f[i] = @floatCast(layer0.f16BitsToF64(ref_u16[i]));
+        got_f[i] = @floatCast(test_utils.f16BitsToF64(got[i]));
+        ref_f[i] = @floatCast(test_utils.f16BitsToF64(ref_u16[i]));
     }
-    const st = layer0.compareF32(got_f, ref_f);
+    const st = test_utils.compareF32(got_f, ref_f);
     if (st.rel_l2 > 3.5e-2) {
         try out.print("FAIL hi2_prefill_a8_v8: rel_l2={e:.3} max_abs={e:.3}\n", .{ st.rel_l2, st.max_abs });
         try out.flush();
@@ -276,12 +276,12 @@ fn testHi2PrefillA8(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.
         const Mw: usize = 16;
         const Kw: usize = 1152;
         const Rw: usize = 2304;
-        var e2: layer0.ExpertRaw = undefined;
+        var e2: test_utils.ExpertRaw = undefined;
         e2.allocator = allocator;
         e2.cb2 = hi2.GAUSS_LM_2;
         e2.cb3 = hi2.GAUSS_LM_3;
         e2.cb4 = hi2.GAUSS_LM_4;
-        try layer0.buildSynthHi2Matrix(allocator, Rw, Kw, 0x9922, &e2.w2_codes, &e2.w2_off, &e2.w2_rscale, &e2.w2_nbits, &e2.w2_cscale);
+        try test_utils.buildSynthHi2Matrix(allocator, Rw, Kw, 0x9922, &e2.w2_codes, &e2.w2_off, &e2.w2_rscale, &e2.w2_nbits, &e2.w2_cscale);
         defer allocator.free(e2.w2_codes);
         defer allocator.free(e2.w2_off);
         defer allocator.free(e2.w2_rscale);
@@ -330,19 +330,19 @@ fn testHi2PrefillA8(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.
 
         const gu = try allocator.alloc(u16, Mw * 2 * Kw);
         defer allocator.free(gu);
-        for (gu, 0..) |*v, i| v.* = layer0.detF16Bits(0x32099, i, 1.0 / 16.0);
+        for (gu, 0..) |*v, i| v.* = test_utils.detF16Bits(0x32099, i, 1.0 / 16.0);
         const gu_s = try arena.allocUpload(device, std.mem.sliceAsBytes(gu), 64);
 
         const swi_h = try allocator.alloc(u16, Mw * Kw);
         defer allocator.free(swi_h);
         for (0..Mw) |m_i| {
             for (0..Kw) |c_i| {
-                const g = layer0.f16BitsToF64(gu[m_i * (2 * Kw) + c_i]);
-                const u = layer0.f16BitsToF64(gu[m_i * (2 * Kw) + Kw + c_i]);
+                const g = test_utils.f16BitsToF64(gu[m_i * (2 * Kw) + c_i]);
+                const u = test_utils.f16BitsToF64(gu[m_i * (2 * Kw) + Kw + c_i]);
                 const y = (std.math.tanh(g / cfg.mlp_gate_softcap) * cfg.mlp_gate_softcap) *
                     (1.0 / (1.0 + @exp(-g))) *
                     (std.math.tanh(u / cfg.mlp_up_softcap) * cfg.mlp_up_softcap);
-                swi_h[m_i * Kw + c_i] = layer0.f64ToF16Bits(y);
+                swi_h[m_i * Kw + c_i] = test_utils.f64ToF16Bits(y);
             }
         }
 
@@ -377,10 +377,10 @@ fn testHi2PrefillA8(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.
         const r2_f = try allocator.alloc(f32, Mw * Rw);
         defer allocator.free(r2_f);
         for (0..Mw * Rw) |i| {
-            g2_f[i] = @floatCast(layer0.f16BitsToF64(got2[i]));
-            r2_f[i] = @floatCast(layer0.f16BitsToF64(ref2[i]));
+            g2_f[i] = @floatCast(test_utils.f16BitsToF64(got2[i]));
+            r2_f[i] = @floatCast(test_utils.f16BitsToF64(ref2[i]));
         }
-        const st2 = layer0.compareF32(g2_f, r2_f);
+        const st2 = test_utils.compareF32(g2_f, r2_f);
         if (st2.rel_l2 > 3.5e-2) {
             try out.print("FAIL hi2_prefill_a8_v8 w2+swiglu: rel_l2={e:.3} max_abs={e:.3}\n", .{ st2.rel_l2, st2.max_abs });
             try out.flush();
@@ -409,7 +409,7 @@ fn testHi2PrefillA8(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.
         var exp_descs: [Em]abi.Hix2Hi2ExpertDesc = undefined;
 
         for (0..Em) |ei| {
-            try layer0.buildSynthHi2Matrix(allocator, Rr, Kr, 0x9933 + ei * 37, &exp_codes[ei], &exp_offs[ei], &exp_rs[ei], &exp_nb[ei], &exp_cs[ei]);
+            try test_utils.buildSynthHi2Matrix(allocator, Rr, Kr, 0x9933 + ei * 37, &exp_codes[ei], &exp_offs[ei], &exp_rs[ei], &exp_nb[ei], &exp_cs[ei]);
             const raw_e = hi2.RawHi2Tensor{
                 .r_total = Rr,
                 .k_pad = Kr,
@@ -460,7 +460,7 @@ fn testHi2PrefillA8(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.
         const descs_s = try arena.allocUpload(device, std.mem.sliceAsBytes(&exp_descs), 64);
         const xr = try allocator.alloc(u16, Mr * Kr);
         defer allocator.free(xr);
-        for (xr, 0..) |*v, i| v.* = layer0.detF16Bits(0x32101, i, 1.0 / 32.0);
+        for (xr, 0..) |*v, i| v.* = test_utils.detF16Bits(0x32101, i, 1.0 / 32.0);
         const xr_s = try arena.allocUpload(device, std.mem.sliceAsBytes(xr), 64);
 
         const ridsr = try allocator.alloc(u32, Pr);
@@ -515,9 +515,9 @@ fn testHi2PrefillA8(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.
                 else => unreachable,
             };
             var ma: f64 = 1.0e-8;
-            for (0..len) |ci| ma = @max(ma, @abs(layer0.f16BitsToF64(cb_sl[ci])));
+            for (0..len) |ci| ma = @max(ma, @abs(test_utils.f16BitsToF64(cb_sl[ci])));
             for (0..len) |ci| {
-                const qv = std.math.clamp(@round((layer0.f16BitsToF64(cb_sl[ci]) / ma) * 127.0), -127.0, 127.0);
+                const qv = std.math.clamp(@round((test_utils.f16BitsToF64(cb_sl[ci]) / ma) * 127.0), -127.0, 127.0);
                 cb_i8_vals[bi][ci] = @intFromFloat(qv);
             }
         }
@@ -533,7 +533,7 @@ fn testHi2PrefillA8(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.
                     const c: u32 = @intCast(t * 128 + j);
                     const h = (abi.HIX2_SEED_COL ^ c) *% abi.HIX2_HASH_MUL;
                     const sgn: f64 = if ((h & 0x8000_0000) != 0) -1.0 else 1.0;
-                    tile[j] = layer0.f16BitsToF64(xr[xrow * Kr + c]) * layer0.f16BitsToF64(ics[c]) * sgn;
+                    tile[j] = test_utils.f16BitsToF64(xr[xrow * Kr + c]) * test_utils.f16BitsToF64(ics[c]) * sgn;
                 }
                 var step: usize = 1;
                 while (step < 128) : (step <<= 1) {
@@ -570,10 +570,10 @@ fn testHi2PrefillA8(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.
                 const out_v: f16 = @floatCast(@as(f64, @floatFromInt(acc)) * (@as(f64, rep_e.row_scale_i8[sr]) * xsc));
                 const idx = p * Rr + orig_r;
                 refr_f[idx] = @floatCast(out_v);
-                gotr_f[idx] = @floatCast(layer0.f16BitsToF64(gotr[idx]));
+                gotr_f[idx] = @floatCast(test_utils.f16BitsToF64(gotr[idx]));
             }
         }
-        const st_r = layer0.compareF32(gotr_f, refr_f);
+        const st_r = test_utils.compareF32(gotr_f, refr_f);
         if (st_r.rel_l2 > 2.5e-3) {
             try out.print("FAIL hi2_prefill_a8_v8 routed CPU-A8 (M={d}, top_k={d}, emod={d}): rel_l2={e:.3} max_abs={e:.3}\n", .{ Mr, Tk, Em, st_r.rel_l2, st_r.max_abs });
             try out.flush();
@@ -583,7 +583,6 @@ fn testHi2PrefillA8(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.
     }
     try out.flush();
 }
-
 
 // ---------------------------------------------------------------------------
 // Phase 3 Parity (L=64 Prefill + seq_pos=64 Decode Handoff vs HIX2P3R2)
@@ -686,7 +685,7 @@ fn testPrefillParityAndHandoff(
 
     pkt.seq_pos = 64;
     pkt.token_id = handoff_in_tok;
-    pkt.kv_mode = @intFromEnum(PagerMod.KvCacheMode.fp16);
+    pkt.kv_mode = @backingInt(PagerMod.KvCacheMode.fp16);
     pkt.num_visits = abi.HIX2_NUM_VISITS;
     pkt.vocab_size = VOCAB_SIZE;
     pkt.capture_taps = 1;
@@ -712,7 +711,7 @@ fn testPrefillParityAndHandoff(
 
     if (tref_opt) |tref| {
         // 1. FP16 Ground-Truth Quality Gate (L=64 vs tref[2])
-        const st_fp16 = layer0.compareF32(p_logits, tref.logits[2]);
+        const st_fp16 = test_utils.compareF32(p_logits, tref.logits[2]);
         const cos_fp16 = cosineSimilarityF32(p_logits, tref.logits[2]);
         const tp_cos_fp16 = cosineSimilarityBf16(p_taps, tref.taps[2]);
         const fp16_best = tref.logits[2][tref.out_tok[2]];
@@ -730,7 +729,7 @@ fn testPrefillParityAndHandoff(
         });
 
         // 2. PyTorch A8 Distribution Parity (L=64 vs tref[0])
-        const st_p = layer0.compareF32(p_logits, tref.logits[0]);
+        const st_p = test_utils.compareF32(p_logits, tref.logits[0]);
         const cos_p = cosineSimilarityF32(p_logits, tref.logits[0]);
         const rank_p = rankInLogits(tref.logits[0], tok_64);
         if (cos_p < 0.985 or st_p.rel_l2 > 0.16 or rank_p > 5) {
@@ -745,7 +744,7 @@ fn testPrefillParityAndHandoff(
         });
 
         // 3. Decode Handoff Parity (pos=64 over 64-token paged KV + SConv state vs tref[1])
-        const st_d = layer0.compareF32(d_logits, tref.logits[1]);
+        const st_d = test_utils.compareF32(d_logits, tref.logits[1]);
         const cos_d = cosineSimilarityF32(d_logits, tref.logits[1]);
         const tp_d_cos = cosineSimilarityBf16(d_taps, tref.taps[1]);
         const rank_d = rankInLogits(tref.logits[1], tok_65);
@@ -863,22 +862,22 @@ fn testPrefillAttnTiled(
     const hist_f16 = try allocator.alloc(u16, seq_pos_start * nkv * 2 * D);
     defer allocator.free(hist_f16);
 
-    for (q_raw, 0..) |*d, i| d.* = layer0.detF16Bits(seed +% 1, i, 1.0 / 64.0);
-    for (k_raw, 0..) |*d, i| d.* = layer0.detF16Bits(seed +% 2, i, 1.0 / 64.0);
-    for (v_raw, 0..) |*d, i| d.* = layer0.detF16Bits(seed +% 3, i, 1.0 / 64.0);
-    for (gate_raw, 0..) |*d, i| d.* = layer0.detF16Bits(seed +% 4, i, 1.0 / 64.0);
-    for (rel_raw, 0..) |*d, i| d.* = layer0.detF16Bits(seed +% 5, i, 1.0 / 64.0);
-    for (sinks, 0..) |*d, i| d.* = layer0.detF32(seed +% 6, i, 1.0 / 64.0);
-    for (dyn_k, 0..) |*d, i| d.* = layer0.detF32(seed +% 7, i, 1.0 / 128.0);
-    for (dyn_v, 0..) |*d, i| d.* = layer0.detF32(seed +% 8, i, 1.0 / 128.0);
-    for (q_scale, 0..) |*d, i| d.* = 1.0 + layer0.detF32(seed +% 9, i, 1.0 / 512.0);
-    for (rel_scale, 0..) |*d, i| d.* = 1.0 + layer0.detF32(seed +% 10, i, 1.0 / 512.0);
-    for (rel_proj_t, 0..) |*d, i| d.* = layer0.detF16Bits(seed +% 11, i, 1.0 / 512.0);
-    for (k_conv_w, 0..) |*d, i| d.* = layer0.detF32(seed +% 12, i, 1.0 / 256.0);
-    for (v_conv_w, 0..) |*d, i| d.* = layer0.detF32(seed +% 13, i, 1.0 / 256.0);
-    for (k_state_init, 0..) |*d, i| d.* = layer0.detF32(seed +% 14, i, 1.0 / 128.0);
-    for (v_state_init, 0..) |*d, i| d.* = layer0.detF32(seed +% 15, i, 1.0 / 128.0);
-    for (hist_f16, 0..) |*d, i| d.* = layer0.detF16Bits(seed +% 16, i, 1.0 / 64.0);
+    for (q_raw, 0..) |*d, i| d.* = test_utils.detF16Bits(seed +% 1, i, 1.0 / 64.0);
+    for (k_raw, 0..) |*d, i| d.* = test_utils.detF16Bits(seed +% 2, i, 1.0 / 64.0);
+    for (v_raw, 0..) |*d, i| d.* = test_utils.detF16Bits(seed +% 3, i, 1.0 / 64.0);
+    for (gate_raw, 0..) |*d, i| d.* = test_utils.detF16Bits(seed +% 4, i, 1.0 / 64.0);
+    for (rel_raw, 0..) |*d, i| d.* = test_utils.detF16Bits(seed +% 5, i, 1.0 / 64.0);
+    for (sinks, 0..) |*d, i| d.* = test_utils.detF32(seed +% 6, i, 1.0 / 64.0);
+    for (dyn_k, 0..) |*d, i| d.* = test_utils.detF32(seed +% 7, i, 1.0 / 128.0);
+    for (dyn_v, 0..) |*d, i| d.* = test_utils.detF32(seed +% 8, i, 1.0 / 128.0);
+    for (q_scale, 0..) |*d, i| d.* = 1.0 + test_utils.detF32(seed +% 9, i, 1.0 / 512.0);
+    for (rel_scale, 0..) |*d, i| d.* = 1.0 + test_utils.detF32(seed +% 10, i, 1.0 / 512.0);
+    for (rel_proj_t, 0..) |*d, i| d.* = test_utils.detF16Bits(seed +% 11, i, 1.0 / 512.0);
+    for (k_conv_w, 0..) |*d, i| d.* = test_utils.detF32(seed +% 12, i, 1.0 / 256.0);
+    for (v_conv_w, 0..) |*d, i| d.* = test_utils.detF32(seed +% 13, i, 1.0 / 256.0);
+    for (k_state_init, 0..) |*d, i| d.* = test_utils.detF32(seed +% 14, i, 1.0 / 128.0);
+    for (v_state_init, 0..) |*d, i| d.* = test_utils.detF32(seed +% 15, i, 1.0 / 128.0);
+    for (hist_f16, 0..) |*d, i| d.* = test_utils.detF16Bits(seed +% 16, i, 1.0 / 64.0);
 
     const blk_tbl = try allocator.alloc(u32, max_blocks);
     defer allocator.free(blk_tbl);
@@ -941,8 +940,8 @@ fn testPrefillAttnTiled(
                         @memcpy(std.mem.bytesAsSlice(u16, host_pool[(k_slot + 1) * rec_bytes ..][0..rec_bytes]), src_v);
                     } else {
                         for (0..D) |d| {
-                            tmp_k[d] = layer0.f16BitsToF64(src_k[d]);
-                            tmp_v[d] = layer0.f16BitsToF64(src_v[d]);
+                            tmp_k[d] = test_utils.f16BitsToF64(src_k[d]);
+                            tmp_v[d] = test_utils.f16BitsToF64(src_v[d]);
                         }
                         decode_test.quantizeHeadInt8Per32(&tmp_k, D, host_pool[k_slot * rec_bytes ..][0..rec_bytes]);
                         decode_test.quantizeHeadInt8Per32(&tmp_v, D, host_pool[(k_slot + 1) * rec_bytes ..][0..rec_bytes]);
@@ -971,7 +970,7 @@ fn testPrefillAttnTiled(
                 .is_dynamic = is_dyn,
                 .seq_pos_start = seq_pos_start,
                 .window = win,
-                .kv_mode = @intFromEnum(mode),
+                .kv_mode = @backingInt(mode),
                 .block_size = PagerMod.BLOCK_SIZE,
                 .qk_clip = cfg.qk_l2_clip_threshold,
                 .rms_eps = cfg.rms_norm_eps,
@@ -997,7 +996,7 @@ fn testPrefillAttnTiled(
                 .d_rel = cfg.d_rel,
                 .rel_extent = cfg.rel_extent,
                 .window = win,
-                .kv_mode = @intFromEnum(mode),
+                .kv_mode = @backingInt(mode),
                 .block_size = PagerMod.BLOCK_SIZE,
                 .qk_clip = cfg.qk_l2_clip_threshold,
                 .rel_clip = cfg.rel_l2_clip_threshold,
@@ -1046,10 +1045,10 @@ fn testPrefillAttnTiled(
             const ref_f = try allocator.alloc(f32, M * q_ch);
             defer allocator.free(ref_f);
             for (0..M * q_ch) |i| {
-                got_f[i] = @floatCast(layer0.f16BitsToF64(gpu_out[i]));
-                ref_f[i] = @floatCast(layer0.f16BitsToF64(ref_out[i]));
+                got_f[i] = @floatCast(test_utils.f16BitsToF64(gpu_out[i]));
+                ref_f[i] = @floatCast(test_utils.f16BitsToF64(ref_out[i]));
             }
-            const st = layer0.compareF32(got_f, ref_f);
+            const st = test_utils.compareF32(got_f, ref_f);
             const tol: f64 = if (mode == .fp16) 5.0e-3 else 1.5e-2;
             if (st.rel_l2 > tol or st.max_abs > 5.0e-2) {
                 try out.print("FAIL prefill_attn_tiled (win={d}, {s}): rel_l2={e:.3} max_abs={e:.3}\n", .{
@@ -1100,7 +1099,7 @@ fn testPrefillAttnTiled(
                     .d_rel = cfg.d_rel,
                     .rel_extent = cfg.rel_extent,
                     .window = win,
-                    .kv_mode = @intFromEnum(mode),
+                    .kv_mode = @backingInt(mode),
                     .block_size = PagerMod.BLOCK_SIZE,
                     .qk_clip = cfg.qk_l2_clip_threshold,
                     .rel_clip = cfg.rel_l2_clip_threshold,
@@ -1130,10 +1129,10 @@ fn testPrefillAttnTiled(
                 try device.submitKernel(q, k.attn_l3_combine, .{ M, nh, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&cb_a), sig);
                 try device.waitSignal(q, sig, 10_000_000_000);
                 try arena.copyOut(device, std.mem.sliceAsBytes(gpu_split_out), split_out_s);
-                for (0..M * q_ch) |i| got_sp_f[i] = @floatCast(layer0.f16BitsToF64(gpu_split_out[i]));
+                for (0..M * q_ch) |i| got_sp_f[i] = @floatCast(test_utils.f16BitsToF64(gpu_split_out[i]));
 
-                const st_cpu = layer0.compareF32(got_sp_f, ref_f);
-                const st_gpu = layer0.compareF32(got_sp_f, got_f);
+                const st_cpu = test_utils.compareF32(got_sp_f, ref_f);
+                const st_gpu = test_utils.compareF32(got_sp_f, got_f);
                 if (st_cpu.rel_l2 > tol or st_cpu.max_abs > 5.0e-2 or st_gpu.rel_l2 > 5.0e-4) {
                     try out.print("FAIL prefill_attn_l3_split (win={d}, {s}, splits={d}): vs_cpu rel_l2={e:.3} vs_1pass rel_l2={e:.3}\n", .{
                         win, @tagName(mode), st_cfg.ns, st_cpu.rel_l2, st_gpu.rel_l2,
@@ -1219,37 +1218,37 @@ pub fn benchFlashAttnL3Suite(
 
     const q_scale = try allocator.alloc(f32, q_ch);
     defer allocator.free(q_scale);
-    for (q_scale, 0..) |*d, i| d.* = 1.0 + layer0.detF32(0xA110, i, 1.0 / 512.0);
+    for (q_scale, 0..) |*d, i| d.* = 1.0 + test_utils.detF32(0xA110, i, 1.0 / 512.0);
     const qs_s = try arena.allocUpload(device, std.mem.sliceAsBytes(q_scale), 64);
 
     const rel_scale = try allocator.alloc(f32, nh * cfg.d_rel);
     defer allocator.free(rel_scale);
-    for (rel_scale, 0..) |*d, i| d.* = 1.0 + layer0.detF32(0xA111, i, 1.0 / 512.0);
+    for (rel_scale, 0..) |*d, i| d.* = 1.0 + test_utils.detF32(0xA111, i, 1.0 / 512.0);
     const rs_s = try arena.allocUpload(device, std.mem.sliceAsBytes(rel_scale), 64);
 
     const rel_proj_t = try allocator.alloc(u16, cfg.rel_extent * cfg.d_rel);
     defer allocator.free(rel_proj_t);
-    for (rel_proj_t, 0..) |*d, i| d.* = layer0.detF16Bits(0xA112, i, 1.0 / 512.0);
+    for (rel_proj_t, 0..) |*d, i| d.* = test_utils.detF16Bits(0xA112, i, 1.0 / 512.0);
     const rp_s = try arena.allocUpload(device, std.mem.sliceAsBytes(rel_proj_t), 64);
 
     const q_raw = try allocator.alloc(u16, M_max * q_ch);
     defer allocator.free(q_raw);
-    for (q_raw, 0..) |*d, i| d.* = layer0.detF16Bits(0xA113, i, 1.0 / 64.0);
+    for (q_raw, 0..) |*d, i| d.* = test_utils.detF16Bits(0xA113, i, 1.0 / 64.0);
     const q_raw_s = try arena.allocUpload(device, std.mem.sliceAsBytes(q_raw), 64);
 
     const rel_raw = try allocator.alloc(u16, M_max * nh * cfg.d_rel);
     defer allocator.free(rel_raw);
-    for (rel_raw, 0..) |*d, i| d.* = layer0.detF16Bits(0xA114, i, 1.0 / 64.0);
+    for (rel_raw, 0..) |*d, i| d.* = test_utils.detF16Bits(0xA114, i, 1.0 / 64.0);
     const rel_raw_s = try arena.allocUpload(device, std.mem.sliceAsBytes(rel_raw), 64);
 
     const gate_raw = try allocator.alloc(u16, M_max * q_ch);
     defer allocator.free(gate_raw);
-    for (gate_raw, 0..) |*d, i| d.* = layer0.detF16Bits(0xA115, i, 1.0 / 64.0);
+    for (gate_raw, 0..) |*d, i| d.* = test_utils.detF16Bits(0xA115, i, 1.0 / 64.0);
     const gate_raw_s = try arena.allocUpload(device, std.mem.sliceAsBytes(gate_raw), 64);
 
     const sinks = try allocator.alloc(f32, M_max * nh);
     defer allocator.free(sinks);
-    for (sinks, 0..) |*d, i| d.* = layer0.detF32(0xA116, i, 1.0 / 64.0);
+    for (sinks, 0..) |*d, i| d.* = test_utils.detF32(0xA116, i, 1.0 / 64.0);
     const sinks_s = try arena.allocUpload(device, std.mem.sliceAsBytes(sinks), 64);
 
     const out_1p_s = try arena.alloc(M_max * q_ch * @sizeOf(u16), 64);
@@ -1266,7 +1265,7 @@ pub fn benchFlashAttnL3Suite(
     const stage_bytes: usize = 16 * 1024 * 1024;
     const stage_raw = try allocator.alloc(u8, stage_bytes);
     defer allocator.free(stage_raw);
-    for (std.mem.bytesAsSlice(u16, stage_raw), 0..) |*d, i| d.* = layer0.detF16Bits(0xA117, i % 4096, 1.0 / 64.0);
+    for (std.mem.bytesAsSlice(u16, stage_raw), 0..) |*d, i| d.* = test_utils.detF16Bits(0xA117, i % 4096, 1.0 / 64.0);
 
     const stage_i8 = try allocator.alloc(u8, 9 * 1024 * 1024);
     defer allocator.free(stage_i8);
@@ -1276,7 +1275,7 @@ pub fn benchFlashAttnL3Suite(
         var cycle: [hpc * 144]u8 = undefined;
         var tmp_v: [128]f64 = undefined;
         for (0..hpc) |h| {
-            for (0..D) |d| tmp_v[d] = layer0.f16BitsToF64(layer0.detF16Bits(0xA117, h * D + d, 1.0 / 64.0));
+            for (0..D) |d| tmp_v[d] = test_utils.f16BitsToF64(test_utils.detF16Bits(0xA117, h * D + d, 1.0 / 64.0));
             decode_test.quantizeHeadInt8Per32(&tmp_v, D, cycle[h * rec_b ..][0..rec_b]);
         }
         var off: usize = 0;
@@ -1335,7 +1334,7 @@ pub fn benchFlashAttnL3Suite(
                 .d_rel = cfg.d_rel,
                 .rel_extent = cfg.rel_extent,
                 .window = 0,
-                .kv_mode = @intFromEnum(mode),
+                .kv_mode = @backingInt(mode),
                 .block_size = PagerMod.BLOCK_SIZE,
                 .qk_clip = cfg.qk_l2_clip_threshold,
                 .rel_clip = cfg.rel_l2_clip_threshold,
@@ -1348,7 +1347,7 @@ pub fn benchFlashAttnL3Suite(
             try device.submitKernel(q, ak1, .{ (Mp + 15) / 16, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at1), sig);
             try device.waitSignal(q, sig, 10_000_000_000);
             try arena.copyOut(device, std.mem.sliceAsBytes(got_1p), .{ .va = out_1p_s.va, .offset = out_1p_s.offset, .size = Mp * q_ch * @sizeOf(u16) });
-            for (0..Mp * q_ch) |i| f_1p[i] = @floatCast(layer0.f16BitsToF64(got_1p[i]));
+            for (0..Mp * q_ch) |i| f_1p[i] = @floatCast(test_utils.f16BitsToF64(got_1p[i]));
 
             const t1p: u32 = Lp / 64;
             const skp = if (mode == .fp16) k.attn_l3_split_fp16 else k.attn_l3_split_i8;
@@ -1376,7 +1375,7 @@ pub fn benchFlashAttnL3Suite(
                     .d_rel = cfg.d_rel,
                     .rel_extent = cfg.rel_extent,
                     .window = 0,
-                    .kv_mode = @intFromEnum(mode),
+                    .kv_mode = @backingInt(mode),
                     .block_size = PagerMod.BLOCK_SIZE,
                     .qk_clip = cfg.qk_l2_clip_threshold,
                     .rel_clip = cfg.rel_l2_clip_threshold,
@@ -1405,8 +1404,8 @@ pub fn benchFlashAttnL3Suite(
                 try device.submitKernel(q, k.attn_l3_combine, .{ Mp, nh, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&cb_a), sig);
                 try device.waitSignal(q, sig, 10_000_000_000);
                 try arena.copyOut(device, std.mem.sliceAsBytes(got_sp), .{ .va = out_sp_s.va, .offset = out_sp_s.offset, .size = Mp * q_ch * @sizeOf(u16) });
-                for (0..Mp * q_ch) |i| f_sp[i] = @floatCast(layer0.f16BitsToF64(got_sp[i]));
-                const cmp = layer0.compareF32(f_sp, f_1p);
+                for (0..Mp * q_ch) |i| f_sp[i] = @floatCast(test_utils.f16BitsToF64(got_sp[i]));
+                const cmp = test_utils.compareF32(f_sp, f_1p);
                 if (cmp.rel_l2 > 5.0e-4) {
                     try out.print("FAIL attn_l3_bench parity ({s}, M=512, L=16384, S={d}): vs_1pass rel_l2={e:.3}\n", .{ @tagName(mode), ns, cmp.rel_l2 });
                     return error.VerificationFailed;
@@ -1456,7 +1455,7 @@ pub fn benchFlashAttnL3Suite(
                                 .d_rel = cfg.d_rel,
                                 .rel_extent = cfg.rel_extent,
                                 .window = 0,
-                                .kv_mode = @intFromEnum(mode),
+                                .kv_mode = @backingInt(mode),
                                 .block_size = PagerMod.BLOCK_SIZE,
                                 .qk_clip = cfg.qk_l2_clip_threshold,
                                 .rel_clip = cfg.rel_l2_clip_threshold,
@@ -1491,7 +1490,7 @@ pub fn benchFlashAttnL3Suite(
                                 .d_rel = cfg.d_rel,
                                 .rel_extent = cfg.rel_extent,
                                 .window = 0,
-                                .kv_mode = @intFromEnum(mode),
+                                .kv_mode = @backingInt(mode),
                                 .block_size = PagerMod.BLOCK_SIZE,
                                 .qk_clip = cfg.qk_l2_clip_threshold,
                                 .rel_clip = cfg.rel_l2_clip_threshold,
@@ -1544,4 +1543,3 @@ pub fn benchFlashAttnL3Suite(
         }
     }
 }
-

@@ -8,6 +8,8 @@ const cfg = @import("config.zig").Inkling2Config;
 const decode = @import("decode.zig");
 const prefill = @import("prefill.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
+const aql_graph = @import("../../hal/aql_graph.zig");
+const visit_ops = @import("visit_ops.zig");
 
 const VOCAB_SIZE: usize = decode.VOCAB_SIZE;
 const EXPERT_MOD: usize = decode.EXPERT_MOD;
@@ -131,80 +133,8 @@ pub const BatchedGraphKey = struct {
     sampling_sig: u64,
 };
 
-pub const BatchedGraphEntry = struct {
-    key: BatchedGraphKey,
-    last_used: u64,
-    graph: hal.AqlGraph,
-};
-
-pub const BatchedGraphCache = struct {
-    entries: [GRAPH_CACHE_CAP]?BatchedGraphEntry = @splat(null),
-    lru_clock: u64 = 0,
-
-    pub fn deinit(self: *BatchedGraphCache) void {
-        for (&self.entries) |*slot| {
-            if (slot.*) |*e| {
-                e.graph.deinit();
-                slot.* = null;
-            }
-        }
-    }
-
-    pub fn invalidate(self: *BatchedGraphCache, target: *const BatchedGraphEntry) void {
-        for (&self.entries) |*slot| {
-            if (slot.*) |*e| {
-                if (@intFromPtr(e) == @intFromPtr(target)) {
-                    e.graph.deinit();
-                    slot.* = null;
-                    return;
-                }
-            }
-        }
-    }
-
-    pub fn acquire(
-        self: *BatchedGraphCache,
-        device: hal.DeviceHAL,
-        dev_idx: u32,
-        key: BatchedGraphKey,
-        is_hit: *bool,
-    ) !*BatchedGraphEntry {
-        self.lru_clock += 1;
-        var empty_slot: ?usize = null;
-        var oldest_slot: usize = 0;
-        var oldest_tick: u64 = std.math.maxInt(u64);
-
-        for (&self.entries, 0..) |*slot, i| {
-            if (slot.*) |*e| {
-                if (std.meta.eql(e.key, key)) {
-                    e.last_used = self.lru_clock;
-                    is_hit.* = true;
-                    return e;
-                }
-                if (e.last_used < oldest_tick) {
-                    oldest_tick = e.last_used;
-                    oldest_slot = i;
-                }
-            } else if (empty_slot == null) {
-                empty_slot = i;
-            }
-        }
-
-        const dst_idx = empty_slot orelse oldest_slot;
-        if (self.entries[dst_idx]) |*old| {
-            old.graph.deinit();
-            self.entries[dst_idx] = null;
-        }
-        const g = try hal.AqlGraph.init(std.heap.c_allocator, device, dev_idx, 1024 * 1024);
-        self.entries[dst_idx] = .{
-            .key = key,
-            .last_used = self.lru_clock,
-            .graph = g,
-        };
-        is_hit.* = false;
-        return &self.entries[dst_idx].?;
-    }
-};
+pub const BatchedGraphCache = aql_graph.AqlGraphCache(BatchedGraphKey, GRAPH_CACHE_CAP, 1024 * 1024);
+pub const BatchedGraphEntry = BatchedGraphCache.Entry;
 
 fn computeBatchMaxSplits(seq_pos: []const u32, shared_prefix_tokens: u32) struct { full: u32, full_split_kv: u32, win: u32 } {
     var full_max: u32 = 1;
@@ -578,6 +508,46 @@ pub fn runBatchedDecodeStepWithPrefix(
     return runBatchedDecodeStepWithSampling(m, ws, q, sig, k, kv_mode, dense_mode, tokens, seq_pos, seq_ids, shared_prefix_tokens, null, out_tokens, out_logits);
 }
 
+fn batchedStageOps(k: BatchedDecodeKernels) visit_ops.StageOps {
+    return .{
+        .copy_f32 = k.copy_f32,
+        .attn_res = k.attn_res,
+        .msg_gate_prep = k.msg_gate_prep,
+        .msg_gate_mix_norm = k.msg_gate_mix_norm,
+        .final_norm_tap = k.final_norm_tap,
+        .moe_router_topk8_prefill = k.moe_router_topk8_prefill,
+        .batched_dense_multi = k.dense_multi,
+    };
+}
+
+fn batchedWsVas(ws: *const BatchedDecodeWorkspace) visit_ops.StageWsVas {
+    return .{
+        .hidden_va = ws.hidden_s.va,
+        .pre_hidden_va = ws.pre_hidden_s.va,
+        .prev_hidden_va = ws.prev_hidden_s.va,
+        .residual_va = ws.residual_s.va,
+        .block_states_va = ws.block_states_s.va,
+        .prev_blocks_va = ws.prev_blocks_s.va,
+        .messages_va = ws.messages_s.va,
+        .ar_qkv_va = ws.ar_qkv_s.va,
+        .cat_va = ws.cat_s.va,
+        .msg_glow_va = ws.msg_glow_s.va,
+        .hq_va = ws.hq_s.va,
+        .q_raw_va = ws.q_raw_s.va,
+        .k_raw_va = ws.k_raw_s.va,
+        .v_raw_va = ws.v_raw_s.va,
+        .gate_raw_va = ws.gate_raw_s.va,
+        .rel_raw_va = ws.rel_raw_s.va,
+        .sinks_va = ws.sinks_s.va,
+        .dyn_k_va = ws.dyn_k_s.va,
+        .dyn_v_va = ws.dyn_v_s.va,
+        .ln2_va = ws.ln2_s.va,
+        .router_ids_va = ws.router_ids_s.va,
+        .router_wts_va = ws.router_wts_s.va,
+        .bs_stride_elems = @intCast(ws.max_batch * cfg.hidden_size),
+    };
+}
+
 fn submitVisitPreD1(
     m: *const decode.MegaModel,
     ws: *const BatchedDecodeWorkspace,
@@ -594,13 +564,10 @@ fn submitVisitPreD1(
     n_pre: *u32,
     n_prev: *u32,
 ) !void {
-    const H: u32 = cfg.hidden_size;
     const nh: u32 = m.num_heads;
     const nkv: u32 = m.num_kv_heads;
     const D: u32 = cfg.head_dim;
     const q_ch: u32 = nh * D;
-    const kv_ch: u32 = nkv * D;
-    const bs_stride: u32 = @intCast(ws.max_batch * H);
     const w8 = (dense_mode == abi.HIX2_DENSE_MODE_W8A16);
 
     const ve = PagerMod.VISIT_TABLE[v];
@@ -608,160 +575,10 @@ fn submitVisitPreD1(
     const vis = &m.visit_descs[v];
     const max_l_blocks: u32 = @intCast(m.pager.maxLogicalBlocksForVisit(v));
 
-    if (v == cfg.loop_start) {
-        n_pre.* = n_blocks.*;
-        const cp = CopyF32Args{ .src_va = ws.hidden_s.va, .dst_va = ws.pre_hidden_s.va, .count = B * H, .pad = 0 };
-        try m.device.submitKernelEx(q, k.copy_f32, .{ (cp.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp), null, q_pipe);
-    }
-    if (ve.has_msgs and ve.layer_idx == cfg.loop_start) {
-        n_prev.* = if (n_blocks.* > n_pre.* + 1) (n_blocks.* - n_pre.* - 1) else 0;
-        const cp_prev = CopyF32Args{ .src_va = ws.hidden_s.va, .dst_va = ws.prev_hidden_s.va, .count = B * H, .pad = 0 };
-        try m.device.submitKernelEx(q, k.copy_f32, .{ (cp_prev.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_prev), null, q_pipe);
-
-        for (0..n_prev.*) |b_i| {
-            const b_off = @as(u64, n_pre.* + 1 + @as(u32, @intCast(b_i))) * bs_stride * @sizeOf(f32);
-            const d_off = @as(u64, b_i) * bs_stride * @sizeOf(f32);
-            const cp_b = CopyF32Args{ .src_va = ws.block_states_s.va + b_off, .dst_va = ws.prev_blocks_s.va + d_off, .count = B * H, .pad = 0 };
-            try m.device.submitKernelEx(q, k.copy_f32, .{ (cp_b.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_b), null, q_par);
-        }
-
-        const cp_hid = CopyF32Args{ .src_va = ws.pre_hidden_s.va, .dst_va = ws.hidden_s.va, .count = B * H, .pad = 0 };
-        try m.device.submitKernelEx(q, k.copy_f32, .{ (cp_hid.count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cp_hid), null, q_pipe);
-        n_blocks.* = n_pre.*;
-    }
-
-    if (ve.has_msgs) {
-        const mar = abi.Hix2PrefillAttnResArgs{
-            .block_states_va = ws.prev_blocks_s.va,
-            .partial_va = ws.prev_hidden_s.va,
-            .query_va = vis.msg_query_va,
-            .norm_w_va = 0,
-            .out_f32_va = ws.messages_s.va,
-            .out_f16_va = 0,
-            .m_tokens = B,
-            .n_blocks = n_prev.*,
-            .num_queries = 4,
-            .hidden_size = H,
-            .block_stride_elems = bs_stride,
-            .tok_stride_elems = H,
-            .eps = cfg.rms_norm_eps,
-            .pad = 0,
-        };
-        try m.device.submitKernelEx(q, k.attn_res, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mar), null, q_pipe);
-    }
-
-    // Stage A
-    if (ve.layer_idx == 0) {
-        const l0n = abi.Hix2PrefillFinalNormArgs{
-            .in_f32_va = ws.hidden_s.va,
-            .norm_w_va = lay.attn_norm_w_va,
-            .out_f16_va = ws.hq_s.va,
-            .tap_bf16_va = 0,
-            .hidden_size = H,
-            .write_tap = 0,
-            .rms_eps = cfg.rms_norm_eps,
-            .pad = 0,
-        };
-        try m.device.submitKernelEx(q, k.final_norm_tap, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&l0n), null, q_pipe);
-    } else {
-        const g_ar: u32 = if (lay.is_sliding != 0) 1 else 3;
-        const aar = abi.Hix2PrefillAttnResArgs{
-            .block_states_va = ws.block_states_s.va,
-            .partial_va = ws.hidden_s.va,
-            .query_va = lay.attn_ar_q_va,
-            .norm_w_va = if (ve.has_msgs) 0 else lay.attn_norm_w_va,
-            .out_f32_va = ws.ar_qkv_s.va,
-            .out_f16_va = if (ve.has_msgs) 0 else ws.hq_s.va,
-            .m_tokens = B,
-            .n_blocks = n_blocks.*,
-            .num_queries = g_ar,
-            .hidden_size = H,
-            .block_stride_elems = bs_stride,
-            .tok_stride_elems = H,
-            .eps = cfg.rms_norm_eps,
-            .pad = 0,
-        };
-        try m.device.submitKernelEx(q, k.attn_res, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&aar), null, if (ve.has_msgs) q_par else q_pipe);
-
-        if (ve.has_msgs) {
-            const prep = abi.Hix2PrefillMsgPrepArgs{
-                .ar_qkv_va = ws.ar_qkv_s.va,
-                .messages_va = ws.messages_s.va,
-                .out_cat_va = ws.cat_s.va,
-                .m_tokens = B,
-                .hidden_size = H,
-                .num_streams = 3,
-                .is_sliding = lay.is_sliding,
-                .rms_eps = cfg.rms_norm_eps,
-                .pad = 0,
-            };
-            try m.device.submitKernelEx(q, k.msg_gate_prep, .{ B, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&prep), null, q_pipe);
-
-            var wd_segs: [3]abi.Hix2BatchedDenseSeg = undefined;
-            for (0..3) |s_i| {
-                const wd_va = if (w8)
-                    (lay.qkv_msg_wd_i8_va + @as(u64, s_i) * cfg.loop_gate_rank * (2 * H))
-                else
-                    (lay.qkv_msg_wd_va + @as(u64, s_i) * cfg.loop_gate_rank * (2 * H) * @sizeOf(u16));
-                const wd_sc = if (w8)
-                    (lay.qkv_msg_wd_scale_va + @as(u64, s_i) * cfg.loop_gate_rank * @sizeOf(f32))
-                else
-                    0;
-                wd_segs[s_i] = .{
-                    .x_va = ws.cat_s.va + @as(u64, s_i) * B * (2 * H) * @sizeOf(u16),
-                    .w_va = wd_va,
-                    .w_scale_va = wd_sc,
-                    .out_va = ws.msg_glow_s.va + @as(u64, s_i) * B * cfg.loop_gate_rank * @sizeOf(f32),
-                    .n_rows = cfg.loop_gate_rank,
-                    .ldx = 2 * H,
-                    .ldo = cfg.loop_gate_rank,
-                    .out_f32 = 1,
-                };
-            }
-            try submitBatchedDenseMulti(m.device, q, k, B, 2 * H, 1, &wd_segs, null);
-
-            const mix = abi.Hix2PrefillMsgMixArgs{
-                .ar_qkv_va = ws.ar_qkv_s.va,
-                .messages_va = ws.messages_s.va,
-                .g_low_va = ws.msg_glow_s.va,
-                .w_forget_va = lay.qkv_msg_wf_va,
-                .w_msg_va = lay.qkv_msg_wg_va,
-                .norm_w_va = lay.attn_norm_w_va,
-                .out_f16_va = ws.hq_s.va,
-                .m_tokens = B,
-                .hidden_size = H,
-                .gate_rank = cfg.loop_gate_rank,
-                .num_streams = 3,
-                .is_sliding = lay.is_sliding,
-                .rms_eps = cfg.rms_norm_eps,
-            };
-            try m.device.submitKernelEx(q, k.msg_gate_mix_norm, .{ B, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix), null, q_pipe);
-        }
-    }
-
-    // Stage B: Multi-Segment Shared-Weight Batched Dense GEMV
-    const one_stream = (lay.is_sliding != 0) and !ve.has_msgs;
-    const hq_ptr = ws.hq_s.va;
-    const hk_ptr = if (one_stream) ws.hq_s.va else (ws.hq_s.va + @as(u64, B) * H * @sizeOf(u16));
-    const hv_ptr = if (one_stream) ws.hq_s.va else (ws.hq_s.va + 2 * @as(u64, B) * H * @sizeOf(u16));
-
-    const b_segs = [_]abi.Hix2BatchedDenseSeg{
-        .{ .x_va = hq_ptr, .w_va = if (w8) lay.w_q_i8_va else lay.w_q_va, .w_scale_va = if (w8) lay.w_q_scale_va else 0, .out_va = ws.q_raw_s.va, .n_rows = q_ch, .ldx = H, .ldo = q_ch, .out_f32 = 0 },
-        .{ .x_va = hq_ptr, .w_va = if (w8) lay.w_gate_i8_va else lay.w_gate_va, .w_scale_va = if (w8) lay.w_gate_scale_va else 0, .out_va = ws.gate_raw_s.va, .n_rows = q_ch, .ldx = H, .ldo = q_ch, .out_f32 = 0 },
-        .{ .x_va = hq_ptr, .w_va = if (w8) lay.w_rel_i8_va else lay.w_rel_va, .w_scale_va = if (w8) lay.w_rel_scale_va else 0, .out_va = ws.rel_raw_s.va, .n_rows = nh * cfg.d_rel, .ldx = H, .ldo = nh * cfg.d_rel, .out_f32 = 0 },
-        .{ .x_va = hk_ptr, .w_va = if (w8) lay.w_k_i8_va else lay.w_k_va, .w_scale_va = if (w8) lay.w_k_scale_va else 0, .out_va = ws.k_raw_s.va, .n_rows = kv_ch, .ldx = H, .ldo = kv_ch, .out_f32 = 0 },
-        .{ .x_va = hv_ptr, .w_va = if (w8) lay.w_v_i8_va else lay.w_v_va, .w_scale_va = if (w8) lay.w_v_scale_va else 0, .out_va = ws.v_raw_s.va, .n_rows = kv_ch, .ldx = H, .ldo = kv_ch, .out_f32 = 0 },
-        .{ .x_va = hq_ptr, .w_va = if (w8) lay.w_sink_i8_va else lay.w_sink_va, .w_scale_va = if (w8) lay.w_sink_scale_va else 0, .out_va = ws.sinks_s.va, .n_rows = nh, .ldx = H, .ldo = nh, .out_f32 = 1 },
-    };
-    try submitBatchedDenseMulti(m.device, q, k, B, H, 1, &b_segs, null);
-
-    if (lay.is_sliding == 0) {
-        const dyn_segs = [_]abi.Hix2BatchedDenseSeg{
-            .{ .x_va = hk_ptr, .w_va = if (w8) lay.w_dyn_k_i8_va else lay.w_dyn_k_va, .w_scale_va = if (w8) lay.w_dyn_k_scale_va else 0, .out_va = ws.dyn_k_s.va, .n_rows = nkv * 4, .ldx = H, .ldo = nkv * 4, .out_f32 = 1 },
-            .{ .x_va = hv_ptr, .w_va = if (w8) lay.w_dyn_v_i8_va else lay.w_dyn_v_va, .w_scale_va = if (w8) lay.w_dyn_v_scale_va else 0, .out_va = ws.dyn_v_s.va, .n_rows = nkv * 4, .ldx = H, .ldo = nkv * 4, .out_f32 = 1 },
-        };
-        try submitBatchedDenseMultiEx(m.device, q, k, B, H, 0, &dyn_segs, null, q_par);
-    }
+    const ops = batchedStageOps(k);
+    const ws_vas = batchedWsVas(ws);
+    try visit_ops.submitPreLoopMessages(m.device, q, ops, ws_vas, vis.msg_query_va, v, B, ve.has_msgs, n_blocks, n_pre, n_prev);
+    try visit_ops.submitVisitStageAandB(.batched, m.device, q, ops, ws_vas, lay, v, B, nh, nkv, w8, n_blocks.*);
 
     // Stage C1: Paged KV Prep + State Update
     const kp = abi.Hix2BatchedKvPrepArgs{
@@ -782,7 +599,7 @@ fn submitVisitPreD1(
         .head_dim = D,
         .is_dynamic = if (lay.is_sliding == 0) 1 else 0,
         .window = ve.window,
-        .kv_mode = @intFromEnum(kv_mode),
+        .kv_mode = @backingInt(kv_mode),
         .block_size = PagerMod.BLOCK_SIZE,
         .max_l_blocks = max_l_blocks,
         .qk_clip = cfg.qk_l2_clip_threshold,
@@ -823,7 +640,7 @@ fn submitVisitPreD1(
             .d_rel = cfg.d_rel,
             .rel_extent = cfg.rel_extent,
             .window = 0,
-            .kv_mode = @intFromEnum(kv_mode),
+            .kv_mode = @backingInt(kv_mode),
             .block_size = PagerMod.BLOCK_SIZE,
             .max_l_blocks = max_l_blocks,
             .max_splits = ws.max_splits,
@@ -872,7 +689,7 @@ fn submitVisitPreD1(
             .d_rel = cfg.d_rel,
             .rel_extent = cfg.rel_extent,
             .window = ve.window,
-            .kv_mode = @intFromEnum(kv_mode),
+            .kv_mode = @backingInt(kv_mode),
             .block_size = PagerMod.BLOCK_SIZE,
             .max_l_blocks = max_l_blocks,
             .max_splits = ws.max_splits,
@@ -903,6 +720,7 @@ fn submitVisitPreD1(
     try m.device.submitKernelEx(q, k.rel_attn_reduce, .{ nh, B, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&rd_args), null, q_pipe);
 
     // Stage D1: O_proj
+    const H: u32 = cfg.hidden_size;
     const o_seg = [_]abi.Hix2BatchedDenseSeg{
         .{
             .x_va = ws.attn_out_s.va,
@@ -1032,7 +850,6 @@ fn submitVisitD2ToRouter(
     n_blocks: *u32,
 ) !void {
     const H: u32 = cfg.hidden_size;
-    const top_k: u32 = cfg.num_experts_per_tok;
     const bs_stride: u32 = @intCast(ws.max_batch * H);
     const h_grid: u32 = (H + 255) / 256;
     const w8 = (dense_mode == abi.HIX2_DENSE_MODE_W8A16);
@@ -1061,87 +878,7 @@ fn submitVisitD2ToRouter(
     try m.device.submitKernelEx(q, d2_k, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe);
     if (lay.is_boundary != 0) n_blocks.* += 1;
 
-    // Stage D3
-    const mar_d3 = abi.Hix2PrefillAttnResArgs{
-        .block_states_va = ws.block_states_s.va,
-        .partial_va = ws.residual_s.va,
-        .query_va = lay.mlp_ar_q_va,
-        .norm_w_va = if (ve.has_msgs) 0 else lay.post_attn_norm_w_va,
-        .out_f32_va = ws.ar_qkv_s.va,
-        .out_f16_va = if (ve.has_msgs) 0 else ws.ln2_s.va,
-        .m_tokens = B,
-        .n_blocks = n_blocks.*,
-        .num_queries = 1,
-        .hidden_size = H,
-        .block_stride_elems = bs_stride,
-        .tok_stride_elems = H,
-        .eps = cfg.rms_norm_eps,
-        .pad = 0,
-    };
-    try m.device.submitKernelEx(q, k.attn_res, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mar_d3), null, q_pipe);
-
-    if (ve.has_msgs) {
-        const m3_va = ws.messages_s.va + 3 * @as(u64, B) * H * @sizeOf(f32);
-        const prep_m = abi.Hix2PrefillMsgPrepArgs{
-            .ar_qkv_va = ws.ar_qkv_s.va,
-            .messages_va = m3_va,
-            .out_cat_va = ws.cat_s.va,
-            .m_tokens = B,
-            .hidden_size = H,
-            .num_streams = 1,
-            .is_sliding = 0,
-            .rms_eps = cfg.rms_norm_eps,
-            .pad = 0,
-        };
-        try m.device.submitKernelEx(q, k.msg_gate_prep, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&prep_m), null, q_pipe);
-
-        const mwd_seg = [_]abi.Hix2BatchedDenseSeg{
-            .{
-                .x_va = ws.cat_s.va,
-                .w_va = if (w8) lay.mlp_msg_wd_i8_va else lay.mlp_msg_wd_va,
-                .w_scale_va = if (w8) lay.mlp_msg_wd_scale_va else 0,
-                .out_va = ws.msg_glow_s.va,
-                .n_rows = cfg.loop_gate_rank,
-                .ldx = 2 * H,
-                .ldo = cfg.loop_gate_rank,
-                .out_f32 = 1,
-            },
-        };
-        try submitBatchedDenseMulti(m.device, q, k, B, 2 * H, 1, &mwd_seg, null);
-
-        const mix_m = abi.Hix2PrefillMsgMixArgs{
-            .ar_qkv_va = ws.ar_qkv_s.va,
-            .messages_va = m3_va,
-            .g_low_va = ws.msg_glow_s.va,
-            .w_forget_va = lay.mlp_msg_wf_va,
-            .w_msg_va = lay.mlp_msg_wg_va,
-            .norm_w_va = lay.post_attn_norm_w_va,
-            .out_f16_va = ws.ln2_s.va,
-            .m_tokens = B,
-            .hidden_size = H,
-            .gate_rank = cfg.loop_gate_rank,
-            .num_streams = 1,
-            .is_sliding = 0,
-            .rms_eps = cfg.rms_norm_eps,
-        };
-        try m.device.submitKernelEx(q, k.msg_gate_mix_norm, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix_m), null, q_pipe);
-    }
-
-    // Stage D4 + E: Router + Zero-Sync Grouped HI2 MoE (with optional 3-tier expert pager + lookahead)
-    const rtr = abi.Hix2RouterPrefillArgs{
-        .x_va = ws.ln2_s.va,
-        .w_router_va = lay.w_router_va,
-        .bias_va = lay.router_bias_va,
-        .out_ids_va = ws.router_ids_s.va,
-        .out_weights_va = ws.router_wts_s.va,
-        .m_tokens = B,
-        .hidden_size = H,
-        .num_experts = cfg.n_routed_experts,
-        .top_k = top_k,
-        .route_scale = cfg.route_scale,
-        .pad = 0,
-    };
-    try m.device.submitKernelEx(q, k.moe_router_topk8_prefill, .{ B, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rtr), null, q_pipe);
+    try visit_ops.submitVisitD3AndRouter(.batched, m.device, q, batchedStageOps(k), batchedWsVas(ws), lay, v, B, w8, n_blocks.*);
 }
 
 fn submitVisitLookaheadRouter(
@@ -1253,18 +990,9 @@ fn submitVisitD2ToMoE(
                     try m.device.submitBarrier(q, &.{}, sig);
                     try m.device.waitSignal(q, sig, 10_000_000_000);
                 }
-                var sub_end: usize = sub_start + 1;
-                var sub_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. sub_end * tk_usize], emod, m.host_uniq_eids);
-                if (sub_uniq_n > cap_slots) return error.TooManyActiveExperts;
-                while (sub_end < b_usize) {
-                    const next_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. (sub_end + 1) * tk_usize], emod, m.host_uniq_eids);
-                    if (next_uniq_n > cap_slots) break;
-                    sub_uniq_n = next_uniq_n;
-                    sub_end += 1;
-                }
-                sub_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. sub_end * tk_usize], emod, m.host_uniq_eids);
-                try ep.prepareLayerExperts(ve.layer_idx, m.host_uniq_eids[0..sub_uniq_n], q);
-                const sub_b: u32 = @intCast(sub_end - sub_start);
+                const sub = try visit_ops.packNextMoeSubBatch(rids_host, sub_start, b_usize, tk_usize, emod, cap_slots, m.host_uniq_eids);
+                try ep.prepareLayerExperts(ve.layer_idx, m.host_uniq_eids[0..sub.uniq_n], q);
+                const sub_b: u32 = @intCast(sub.sub_end - sub_start);
                 try submitBatchedMoeBody(
                     m,
                     ws,
@@ -1276,7 +1004,7 @@ fn submitVisitD2ToMoE(
                     ws.ln2_s.va + @as(u64, sub_start * H) * @sizeOf(u16),
                     ws.expert_outs_s.va + @as(u64, sub_start * tk_usize * H) * @sizeOf(u16),
                 );
-                sub_start = sub_end;
+                sub_start = sub.sub_end;
             }
         }
         return;
@@ -1323,264 +1051,28 @@ pub fn runBatchedDecodeStepWithSampling(
     out_tokens: []u32,
     out_logits: ?[]f32,
 ) !void {
-    const B_usize = tokens.len;
-    if (B_usize == 0 or B_usize > ws.max_batch) return error.InvalidArgs;
-    if (seq_pos.len != B_usize or seq_ids.len != B_usize or out_tokens.len != B_usize) return error.InvalidArgs;
-    if (sampling_per_slot) |sps| {
-        if (sps.len != B_usize) return error.InvalidArgs;
-    }
-    errdefer if (m.expert_pager) |*ep| ep.unpinAllLayers();
-
-    const B: u32 = @intCast(B_usize);
-    const H: u32 = cfg.hidden_size;
-    const top_k: u32 = cfg.num_experts_per_tok;
-    const bs_stride: u32 = @intCast(ws.max_batch * H);
-    const h_grid: u32 = (H + 255) / 256;
-
-    try uploadMetaH2D(m.device, ws, tokens, seq_pos, seq_ids);
-
-    const v_size: u32 = m.vocab_local;
-    const stoch_mask = computeStochasticMask(sampling_per_slot, B_usize);
-    const sampling_sig = computeSamplingSig(sampling_per_slot, B_usize);
-    const any_stochastic = (stoch_mask != 0);
-
-    var graph_entry: ?*BatchedGraphEntry = null;
-    var graph_hit = false;
-    var capturing = false;
-    if (ws.enable_graphs and m.expert_pager == null and B_usize <= 32) {
-        const splits = computeBatchMaxSplits(seq_pos, shared_prefix_tokens);
-        const key = BatchedGraphKey{
-            .batch_size = B,
-            .kv_mode = kv_mode,
-            .dense_mode = dense_mode,
-            .o_out_f32 = false,
-            .tp_world = 1,
-            .need_full_logits = false,
-            .shared_prefix_tokens = shared_prefix_tokens,
-            .full_max_splits = splits.full,
-            .full_split_kv = splits.full_split_kv,
-            .win_max_splits = splits.win,
-            .stochastic_mask = stoch_mask,
-            .sampling_sig = sampling_sig,
-        };
-        const ent = try ws.graph_cache.acquire(m.device, m.dev_idx, key, &graph_hit);
-        graph_entry = ent;
-        if (!graph_hit) {
-            try m.device.beginGraphCapture(q, &ent.graph);
-            capturing = true;
-        }
-    }
-    errdefer if (capturing) {
-        m.device.endGraphCapture(q) catch {};
-        if (graph_entry) |ent| ws.graph_cache.invalidate(ent);
-    };
-
-    if (!graph_hit) {
-        const emb_args = abi.Hix2PrefillEmbedArgs{
-            .tokens_va = ws.tokens_s.va,
-            .embed_table_va = m.embed_table_va,
-            .embed_norm_w_va = m.state_struct.embed_norm_w_va,
-            .out_hidden_va = ws.hidden_s.va,
-            .m_tokens = B,
-            .hidden_size = H,
-            .rms_eps = cfg.rms_norm_eps,
-            .pad = 0,
-        };
-        try m.device.submitKernelEx(q, k.embed_norm, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&emb_args), null, q_pipe);
-
-        var n_blocks: u32 = 0;
-        var n_pre: u32 = 0;
-        var n_prev: u32 = 0;
-
-        for (PagerMod.VISIT_TABLE, 0..) |ve, v| {
-            const lay = &m.layer_descs[ve.layer_idx];
-
-            try submitVisitPreD1(m, ws, q, k, kv_mode, dense_mode, false, B, seq_pos, shared_prefix_tokens, v, &n_blocks, &n_pre, &n_prev);
-            try submitVisitD2ToMoE(m, ws, q, sig, k, dense_mode, false, B, v, &n_blocks);
-
-            const macc = abi.Hix2BatchedMoeAccumSconvResArgs{
-                .expert_outs_va = ws.expert_outs_s.va,
-                .router_wts_va = ws.router_wts_s.va,
-                .mlp_state_va = m.pager.mlpStateVaForSeq(v, 0),
-                .conv_w_va = lay.post_mlp_conv_w_va,
-                .residual_va = ws.residual_s.va,
-                .hidden_va = ws.hidden_s.va,
-                .seq_pos_va = ws.seq_pos_s.va,
-                .seq_ids_va = ws.seq_ids_s.va,
-                .m_batch = B,
-                .hidden_size = H,
-                .top_k = top_k,
-                .pad = 0,
-            };
-            try m.device.submitKernelEx(q, k.moe_accum_sconv_res, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&macc), null, q_pipe);
-        }
-
-        // Final AttnRes -> Final RMSNorm -> LM head -> Softcap + Argmax/Sample
-        const far = abi.Hix2PrefillAttnResArgs{
-            .block_states_va = ws.block_states_s.va,
-            .partial_va = ws.hidden_s.va,
-            .query_va = m.final_ar_q_va,
-            .norm_w_va = 0,
-            .out_f32_va = ws.ar_qkv_s.va,
-            .out_f16_va = 0,
-            .m_tokens = B,
-            .n_blocks = n_blocks,
-            .num_queries = 1,
-            .hidden_size = H,
-            .block_stride_elems = bs_stride,
-            .tok_stride_elems = H,
-            .eps = cfg.rms_norm_eps,
-            .pad = 0,
-        };
-        try m.device.submitKernelEx(q, k.attn_res, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&far), null, q_pipe);
-
-        const fn_args = abi.Hix2PrefillFinalNormArgs{
-            .in_f32_va = ws.ar_qkv_s.va,
-            .norm_w_va = m.final_norm_w_va,
-            .out_f16_va = ws.hq_s.va,
-            .tap_bf16_va = 0,
-            .hidden_size = H,
-            .write_tap = 0,
-            .rms_eps = cfg.rms_norm_eps,
-            .pad = 0,
-        };
-        try m.device.submitKernelEx(q, k.final_norm_tap, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fn_args), null, q_pipe);
-
-        const lm_seg = [_]abi.Hix2BatchedDenseSeg{
-            .{ .x_va = ws.hq_s.va, .w_va = m.lm_head_w_va, .w_scale_va = 0, .out_va = ws.logits_s.va, .n_rows = v_size, .ldx = H, .ldo = v_size, .out_f32 = 1 },
-        };
-        try submitBatchedDenseMulti(m.device, q, k, B, H, 1, &lm_seg, null);
-
-        const use_two_stage = (v_size >= 4096 and k.softcap_argmax_part != null and k.softcap_argmax_final != null);
-        if (!any_stochastic) {
-            if (use_two_stage) {
-                try prefill.submitTwoStageArgmax(
-                    m.device,
-                    q,
-                    k.softcap_argmax_part.?,
-                    k.softcap_argmax_final.?,
-                    ws.logits_s.va,
-                    v_size,
-                    ws.argmax_part_val_s.va,
-                    ws.argmax_part_idx_s.va,
-                    ws.out_tok_s.va,
-                    0,
-                    v_size,
-                    B_usize,
-                    SOFTCAP,
-                    if (capturing) null else sig,
-                    q_sync,
-                );
-            } else {
-                const sc_args = abi.Hix2BatchedSoftcapArgmaxArgs{
-                    .logits_va = ws.logits_s.va,
-                    .out_tok_va = ws.out_tok_s.va,
-                    .m_batch = B,
-                    .vocab_size = v_size,
-                    .softcap = SOFTCAP,
-                    .pad = 0,
-                };
-                try m.device.submitKernelEx(q, k.softcap_argmax, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), if (capturing) null else sig, q_sync);
-            }
-        } else {
-            const sps = sampling_per_slot.?;
-            const sm_k = k.sample_logits orelse return error.KernelNotLoaded;
-            const n_parts: u32 = if (use_two_stage) @min(@as(u32, 64), (v_size + 1023) / 1024) else 0;
-            var any_two_stage = false;
-            for (sps, 0..) |sp, bi| {
-                const end_sig: ?*hal.Signal = if (!capturing and B_usize == 1 and (sp.temperature > 0.0 or !use_two_stage)) sig else null;
-                const s_opts = if (B_usize == 1 and (sp.temperature > 0.0 or !use_two_stage))
-                    q_sync
-                else
-                    hal.DispatchOpts{ .barrier = (bi == 0), .flush_doorbell = false };
-                const l_va = ws.logits_s.va + @as(u64, bi) * v_size * @sizeOf(f32);
-                const o_va = ws.out_tok_s.va + @as(u64, bi) * @sizeOf(u32);
-                if (sp.temperature > 0.0) {
-                    const s_args = abi.Hix2SampleLogitsArgs{
-                        .logits_va = l_va,
-                        .out_tok_va = o_va,
-                        .vocab_size = v_size,
-                        .top_k = sp.top_k,
-                        .softcap = SOFTCAP,
-                        .temperature = sp.temperature,
-                        .top_p = sp.top_p,
-                        .rand_u01 = prefill.randU01FromSeed(sp.seed, seq_pos[bi]),
-                    };
-                    try m.device.submitKernelEx(q, sm_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&s_args), end_sig, s_opts);
-                    if (capturing) {
-                        try graph_entry.?.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "rand_u01"), .rand_f32);
-                    }
-                } else if (use_two_stage) {
-                    any_two_stage = true;
-                    const p_args = abi.Hix2SoftcapArgmaxPartArgs{
-                        .logits_va = l_va,
-                        .part_val_va = ws.argmax_part_val_s.va + @as(u64, bi) * 64 * 4,
-                        .part_idx_va = ws.argmax_part_idx_s.va + @as(u64, bi) * 64 * 4,
-                        .vocab_size = v_size,
-                        .softcap = SOFTCAP,
-                    };
-                    try m.device.submitKernelEx(q, k.softcap_argmax_part.?, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&p_args), null, s_opts);
-                } else {
-                    const sc_args = abi.Hix2BatchedSoftcapArgmaxArgs{
-                        .logits_va = l_va,
-                        .out_tok_va = o_va,
-                        .m_batch = 1,
-                        .vocab_size = v_size,
-                        .softcap = SOFTCAP,
-                        .pad = 0,
-                    };
-                    try m.device.submitKernelEx(q, k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), end_sig, s_opts);
-                }
-            }
-            if (any_two_stage) {
-                var first_s2 = true;
-                for (sps, 0..) |sp, bi| {
-                    if (sp.temperature > 0.0) continue;
-                    const f_args = abi.Hix2SoftcapArgmaxFinalArgs{
-                        .part_val_va = ws.argmax_part_val_s.va + @as(u64, bi) * 64 * 4,
-                        .part_idx_va = ws.argmax_part_idx_s.va + @as(u64, bi) * 64 * 4,
-                        .out_tok_va = ws.out_tok_s.va + @as(u64, bi) * @sizeOf(u32),
-                        .out_val_va = 0,
-                        .num_parts = n_parts,
-                        .pad = 0,
-                    };
-                    try m.device.submitKernelEx(q, k.softcap_argmax_final.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_args), null, .{ .barrier = first_s2, .flush_doorbell = false });
-                    first_s2 = false;
-                }
-            }
-            if ((B_usize > 1 or any_two_stage) and !capturing) {
-                try m.device.submitBarrier(q, &.{}, sig);
-            }
-        }
-        if (capturing) {
-            try m.device.endGraphCapture(q);
-            capturing = false;
-            ws.graph_captures += 1;
-        }
-    }
-
-    if (graph_entry) |ent| {
-        if (graph_hit) ws.graph_hits += 1;
-        if (any_stochastic) {
-            var rand_arr: [32]f32 = @splat(0.0);
-            const sps = sampling_per_slot.?;
-            for (sps[0..B_usize], 0..) |sp, bi| {
-                if (sp.temperature > 0.0) {
-                    rand_arr[bi] = prefill.randU01FromSeed(sp.seed, seq_pos[bi]);
-                }
-            }
-            ent.graph.applyPatches(&.{}, rand_arr[0..B_usize]);
-        }
-        try m.device.replayGraph(q, &ent.graph, sig);
-    }
-    try m.device.waitSignal(q, sig, 10_000_000_000);
-    if (m.expert_pager) |*ep| ep.unpinAllLayers();
-
-    try m.device.copyD2H(std.mem.sliceAsBytes(out_tokens), ws.arena.buf, ws.out_tok_s.offset);
-    if (out_logits) |olg| {
-        std.debug.assert(olg.len == B_usize * @as(usize, v_size));
-        try m.device.copyD2H(std.mem.sliceAsBytes(olg), ws.arena.buf, ws.logits_s.offset);
-    }
+    const models_1 = [_]*decode.MegaModel{m};
+    const ws_1 = [_]*BatchedDecodeWorkspace{ws};
+    const qs_1 = [_]hal.QueueHandle{q};
+    const sigs_1 = sig[0..1];
+    const ks_1 = [_]BatchedDecodeKernels{k};
+    return runBatchedDecodeStepCore(
+        &models_1,
+        &ws_1,
+        &qs_1,
+        sigs_1,
+        &ks_1,
+        null,
+        kv_mode,
+        dense_mode,
+        tokens,
+        seq_pos,
+        seq_ids,
+        shared_prefix_tokens,
+        sampling_per_slot,
+        out_tokens,
+        out_logits,
+    );
 }
 
 pub fn runBatchedDecodeStepTp(
@@ -1600,34 +1092,54 @@ pub fn runBatchedDecodeStepTp(
     out_tokens: []u32,
     out_logits: ?[]f32,
 ) !void {
+    if (models.len != tp_group.world) return error.InvalidArgs;
+    return runBatchedDecodeStepCore(
+        models,
+        workspaces,
+        queues,
+        sigs,
+        kernels,
+        tp_group,
+        kv_mode,
+        dense_mode,
+        tokens,
+        seq_pos,
+        seq_ids,
+        shared_prefix_tokens,
+        sampling_per_slot,
+        out_tokens,
+        out_logits,
+    );
+}
+
+fn runBatchedDecodeStepCore(
+    models: []const *decode.MegaModel,
+    workspaces: []const *BatchedDecodeWorkspace,
+    queues: []const hal.QueueHandle,
+    sigs: []hal.Signal,
+    kernels: []const BatchedDecodeKernels,
+    tp_group: ?*p2p_tp.TpGroup,
+    kv_mode: PagerMod.KvCacheMode,
+    dense_mode: u32,
+    tokens: []const u32,
+    seq_pos: []const u32,
+    seq_ids: []const u32,
+    shared_prefix_tokens: u32,
+    sampling_per_slot: ?[]const prefill.SamplingParams,
+    out_tokens: []u32,
+    out_logits: ?[]f32,
+) !void {
     const w = models.len;
     if (w == 0 or w > 8 or w != workspaces.len or w != queues.len or w != sigs.len or w != kernels.len) {
         return error.InvalidArgs;
     }
-    if (w != tp_group.world) return error.InvalidArgs;
+    const is_tp = (w > 1);
+    if (is_tp and (tp_group == null or w != tp_group.?.world)) return error.InvalidArgs;
     const B_usize = tokens.len;
     if (B_usize == 0 or B_usize > workspaces[0].max_batch) return error.InvalidArgs;
     if (seq_pos.len != B_usize or seq_ids.len != B_usize or out_tokens.len != B_usize) return error.InvalidArgs;
     if (sampling_per_slot) |sps| {
         if (sps.len != B_usize) return error.InvalidArgs;
-    }
-    if (w == 1 and out_logits == null) {
-        return runBatchedDecodeStepWithSampling(
-            models[0],
-            workspaces[0],
-            queues[0],
-            &sigs[0],
-            kernels[0],
-            kv_mode,
-            dense_mode,
-            tokens,
-            seq_pos,
-            seq_ids,
-            shared_prefix_tokens,
-            sampling_per_slot,
-            out_tokens,
-            null,
-        );
     }
     errdefer for (models) |mm| {
         if (mm.expert_pager) |*ep| ep.unpinAllLayers();
@@ -1636,7 +1148,6 @@ pub fn runBatchedDecodeStepTp(
     const B: u32 = @intCast(B_usize);
     const H: u32 = cfg.hidden_size;
     const top_k: u32 = cfg.num_experts_per_tok;
-    const bs_stride: u32 = @intCast(workspaces[0].max_batch * H);
     const h_grid: u32 = (H + 255) / 256;
 
     var moe_sum_vas: [8]u64 = undefined;
@@ -1669,7 +1180,27 @@ pub fn runBatchedDecodeStepTp(
             }
         }
     }
-    const need_full_logits = any_stochastic or (out_logits != null);
+    const host_sample_tp = is_tp and ((out_logits != null) or any_stochastic);
+    const copy_logits_1p = (!is_tp) and (out_logits != null);
+    const need_stage = host_sample_tp or copy_logits_1p;
+    const gpu_sample_1p = (!is_tp and any_stochastic);
+    const stoch_mask: u32 = if (!is_tp) computeStochasticMask(sampling_per_slot, B_usize) else 0;
+    const sampling_sig: u64 = if (!is_tp) computeSamplingSig(sampling_per_slot, B_usize) else 0;
+
+    var all_staged = false;
+    if (need_stage) {
+        all_staged = true;
+        for (0..w) |r| {
+            const m = models[r];
+            const ws = workspaces[r];
+            if (ws.tp_logits_stage == null) {
+                ws.tp_logits_stage = m.device.allocMem(m.dev_idx, ws.max_batch * m.vocab_local * @sizeOf(f32), .host_pinned) catch null;
+            }
+            if (ws.tp_logits_stage == null or ws.tp_logits_stage.?.host_ptr == null) {
+                all_staged = false;
+            }
+        }
+    }
 
     var use_graphs = workspaces[0].enable_graphs and models[0].expert_pager == null and (B_usize <= 32);
     for (1..w) |r| {
@@ -1686,18 +1217,18 @@ pub fn runBatchedDecodeStepTp(
             .batch_size = B,
             .kv_mode = kv_mode,
             .dense_mode = dense_mode,
-            .o_out_f32 = (w > 1),
+            .o_out_f32 = is_tp,
             .tp_world = @intCast(w),
-            .need_full_logits = need_full_logits,
+            .need_full_logits = host_sample_tp,
             .shared_prefix_tokens = shared_prefix_tokens,
             .full_max_splits = splits.full,
             .full_split_kv = splits.full_split_kv,
             .win_max_splits = splits.win,
-            .stochastic_mask = 0,
-            .sampling_sig = 0,
+            .stochastic_mask = stoch_mask,
+            .sampling_sig = sampling_sig,
         };
         for (0..w) |r| {
-            tp_entries[r] = try workspaces[r].graph_cache.acquire(models[r].device, models[r].dev_idx, tp_key, &tp_hits[r]);
+            tp_entries[r] = try workspaces[r].graph_cache.acquire(models[r].allocator, models[r].device, models[r].dev_idx, tp_key, &tp_hits[r]);
             if (!tp_hits[r]) tp_all_hit = false;
         }
         if (!tp_all_hit) {
@@ -1744,7 +1275,7 @@ pub fn runBatchedDecodeStepTp(
                     kernels[r],
                     kv_mode,
                     dense_mode,
-                    (w > 1),
+                    is_tp,
                     B,
                     seq_pos,
                     shared_prefix_tokens,
@@ -1754,10 +1285,10 @@ pub fn runBatchedDecodeStepTp(
                     &n_prev[r],
                 );
             }
-            if (w > 1) {
-                try tp_group.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
+            if (is_tp) {
+                try tp_group.?.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
             }
-            if (w > 1 and models[0].expert_pager != null) {
+            if (is_tp and models[0].expert_pager != null) {
                 const tk_usize: usize = @intCast(top_k);
                 const rids_len = B_usize * tk_usize;
                 if (rids_len > models[0].host_rids.len) return error.InvalidBatchSize;
@@ -1812,22 +1343,13 @@ pub fn runBatchedDecodeStepTp(
                             for (0..w) |r| try models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]);
                             for (0..w) |r| try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
                         }
-                        var sub_end: usize = sub_start + 1;
-                        var sub_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. sub_end * tk_usize], emod, models[0].host_uniq_eids);
-                        if (sub_uniq_n > cap_slots) return error.TooManyActiveExperts;
-                        while (sub_end < B_usize) {
-                            const next_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. (sub_end + 1) * tk_usize], emod, models[0].host_uniq_eids);
-                            if (next_uniq_n > cap_slots) break;
-                            sub_uniq_n = next_uniq_n;
-                            sub_end += 1;
-                        }
-                        sub_uniq_n = decode.dedupU32ModInto(rids_host[sub_start * tk_usize .. sub_end * tk_usize], emod, models[0].host_uniq_eids);
-                        const sub_b: u32 = @intCast(sub_end - sub_start);
+                        const sub = try visit_ops.packNextMoeSubBatch(rids_host, sub_start, B_usize, tk_usize, emod, cap_slots, models[0].host_uniq_eids);
+                        const sub_b: u32 = @intCast(sub.sub_end - sub_start);
                         for (0..w) |r| {
                             const m = models[r];
                             const ws = workspaces[r];
                             const lay = &m.layer_descs[ve.layer_idx];
-                            try m.expert_pager.?.prepareLayerExperts(ve.layer_idx, models[0].host_uniq_eids[0..sub_uniq_n], queues[r]);
+                            try m.expert_pager.?.prepareLayerExperts(ve.layer_idx, models[0].host_uniq_eids[0..sub.uniq_n], queues[r]);
                             try submitBatchedMoeBody(
                                 m,
                                 ws,
@@ -1840,7 +1362,7 @@ pub fn runBatchedDecodeStepTp(
                                 ws.expert_outs_s.va + @as(u64, sub_start * tk_usize * H) * @sizeOf(u16),
                             );
                         }
-                        sub_start = sub_end;
+                        sub_start = sub.sub_end;
                     }
                     for (0..w) |r| {
                         try submitBatchedMoeWeightedSum(models[r], workspaces[r], queues[r], kernels[r], B);
@@ -1851,36 +1373,60 @@ pub fn runBatchedDecodeStepTp(
                     const m = models[r];
                     const ws = workspaces[r];
                     const k = kernels[r];
-                    try submitVisitD2ToMoE(m, ws, queues[r], &sigs[r], k, dense_mode, (w > 1), B, v, &n_blocks[r]);
-                    try submitBatchedMoeWeightedSum(m, ws, queues[r], k, B);
+                    if (is_tp) {
+                        try submitVisitD2ToMoE(m, ws, queues[r], &sigs[r], k, dense_mode, true, B, v, &n_blocks[r]);
+                        try submitBatchedMoeWeightedSum(m, ws, queues[r], k, B);
+                    } else {
+                        try submitVisitD2ToMoE(m, ws, queues[r], &sigs[r], k, dense_mode, false, B, v, &n_blocks[r]);
+                    }
                 }
             }
-            if (w > 1) {
-                try tp_group.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
-            }
-            for (0..w) |r| {
-                const m = models[r];
-                const ws = workspaces[r];
-                const k = kernels[r];
+            if (is_tp) {
+                try tp_group.?.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
+                for (0..w) |r| {
+                    const m = models[r];
+                    const ws = workspaces[r];
+                    const k = kernels[r];
+                    const lay = &m.layer_descs[ve.layer_idx];
+                    const sr_k = k.sconv_res_f32 orelse return error.KernelNotLoaded;
+                    const scr = abi.Hix2BatchedSconvResArgs{
+                        .o_out_va = ws.moe_sum_s.va,
+                        .attn_state_va = m.pager.mlpStateVaForSeq(v, 0),
+                        .conv_w_va = lay.post_mlp_conv_w_va,
+                        .hidden_va = ws.hidden_s.va,
+                        .residual_va = ws.residual_s.va,
+                        .block_states_va = ws.block_states_s.va,
+                        .seq_pos_va = ws.seq_pos_s.va,
+                        .seq_ids_va = ws.seq_ids_s.va,
+                        .m_batch = B,
+                        .hidden_size = H,
+                        .is_boundary = lay.is_boundary,
+                        .n_blocks = n_blocks[r],
+                        .block_stride_elems = @intCast(ws.max_batch * H),
+                        .pad = 0,
+                    };
+                    try m.device.submitKernelEx(queues[r], sr_k, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe);
+                }
+            } else {
+                const m = models[0];
+                const ws = workspaces[0];
+                const k = kernels[0];
                 const lay = &m.layer_descs[ve.layer_idx];
-                const sr_k = k.sconv_res_f32 orelse return error.KernelNotLoaded;
-                const scr = abi.Hix2BatchedSconvResArgs{
-                    .o_out_va = ws.moe_sum_s.va,
-                    .attn_state_va = m.pager.mlpStateVaForSeq(v, 0),
+                const macc = abi.Hix2BatchedMoeAccumSconvResArgs{
+                    .expert_outs_va = ws.expert_outs_s.va,
+                    .router_wts_va = ws.router_wts_s.va,
+                    .mlp_state_va = m.pager.mlpStateVaForSeq(v, 0),
                     .conv_w_va = lay.post_mlp_conv_w_va,
-                    .hidden_va = ws.hidden_s.va,
                     .residual_va = ws.residual_s.va,
-                    .block_states_va = ws.block_states_s.va,
+                    .hidden_va = ws.hidden_s.va,
                     .seq_pos_va = ws.seq_pos_s.va,
                     .seq_ids_va = ws.seq_ids_s.va,
                     .m_batch = B,
                     .hidden_size = H,
-                    .is_boundary = lay.is_boundary,
-                    .n_blocks = n_blocks[r],
-                    .block_stride_elems = bs_stride,
+                    .top_k = top_k,
                     .pad = 0,
                 };
-                try m.device.submitKernelEx(queues[r], sr_k, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe);
+                try m.device.submitKernelEx(queues[0], k.moe_accum_sconv_res, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&macc), null, q_pipe);
             }
         }
 
@@ -1890,43 +1436,116 @@ pub fn runBatchedDecodeStepTp(
             const k = kernels[r];
             const v_loc: u32 = m.vocab_local;
 
-            const far = abi.Hix2PrefillAttnResArgs{
-                .block_states_va = ws.block_states_s.va,
-                .partial_va = ws.hidden_s.va,
-                .query_va = m.final_ar_q_va,
-                .norm_w_va = 0,
-                .out_f32_va = ws.ar_qkv_s.va,
-                .out_f16_va = 0,
-                .m_tokens = B,
-                .n_blocks = n_blocks[r],
-                .num_queries = 1,
-                .hidden_size = H,
-                .block_stride_elems = bs_stride,
-                .tok_stride_elems = H,
-                .eps = cfg.rms_norm_eps,
-                .pad = 0,
-            };
-            try m.device.submitKernelEx(queues[r], k.attn_res, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&far), null, q_pipe);
-
-            const fn_args = abi.Hix2PrefillFinalNormArgs{
-                .in_f32_va = ws.ar_qkv_s.va,
-                .norm_w_va = m.final_norm_w_va,
-                .out_f16_va = ws.hq_s.va,
-                .tap_bf16_va = 0,
-                .hidden_size = H,
-                .write_tap = 0,
-                .rms_eps = cfg.rms_norm_eps,
-                .pad = 0,
-            };
-            try m.device.submitKernelEx(queues[r], k.final_norm_tap, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fn_args), null, q_pipe);
+            try visit_ops.submitFinalAttnResAndNorm(m.device, queues[r], k.attn_res, k.final_norm_tap, batchedWsVas(ws), m.final_ar_q_va, m.final_norm_w_va, ws.hq_s.va, n_blocks[r], B);
 
             const lm_seg = [_]abi.Hix2BatchedDenseSeg{
                 .{ .x_va = ws.hq_s.va, .w_va = m.lm_head_w_va, .w_scale_va = 0, .out_va = ws.logits_s.va, .n_rows = v_loc, .ldx = H, .ldo = v_loc, .out_f32 = 1 },
             };
-            try submitBatchedDenseMulti(m.device, queues[r], k, B, H, 1, &lm_seg, if (need_full_logits and !cap) &sigs[r] else null);
+            try submitBatchedDenseMulti(m.device, queues[r], k, B, H, 1, &lm_seg, if (host_sample_tp and !all_staged and !cap) &sigs[r] else null);
 
-            if (!need_full_logits) {
-                if (v_loc >= 4096 and k.softcap_argmax_part != null and k.softcap_argmax_final != null) {
+            if (!host_sample_tp) {
+                const use_two_stage = (v_loc >= 4096 and k.softcap_argmax_part != null and k.softcap_argmax_final != null);
+                const emit_end_sig_1p = !is_tp and !cap and !(copy_logits_1p and all_staged);
+                if (!is_tp and !gpu_sample_1p) {
+                    if (use_two_stage) {
+                        try prefill.submitTwoStageArgmax(
+                            m.device,
+                            queues[r],
+                            k.softcap_argmax_part.?,
+                            k.softcap_argmax_final.?,
+                            ws.logits_s.va,
+                            v_loc,
+                            ws.argmax_part_val_s.va,
+                            ws.argmax_part_idx_s.va,
+                            ws.out_tok_s.va,
+                            0,
+                            v_loc,
+                            B_usize,
+                            SOFTCAP,
+                            if (emit_end_sig_1p) &sigs[r] else null,
+                            q_sync,
+                        );
+                    } else {
+                        const sc_args = abi.Hix2BatchedSoftcapArgmaxArgs{
+                            .logits_va = ws.logits_s.va,
+                            .out_tok_va = ws.out_tok_s.va,
+                            .m_batch = B,
+                            .vocab_size = v_loc,
+                            .softcap = SOFTCAP,
+                            .pad = 0,
+                        };
+                        try m.device.submitKernelEx(queues[r], k.softcap_argmax, .{ B, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), if (emit_end_sig_1p) &sigs[r] else null, q_sync);
+                    }
+                } else if (gpu_sample_1p) {
+                    const sps = sampling_per_slot.?;
+                    const sm_k = k.sample_logits orelse return error.KernelNotLoaded;
+                    const n_parts: u32 = if (use_two_stage) @min(@as(u32, 64), (v_loc + 1023) / 1024) else 0;
+                    var any_two_stage = false;
+                    for (sps, 0..) |sp, bi| {
+                        const end_sig: ?*hal.Signal = if (emit_end_sig_1p and B_usize == 1 and (sp.temperature > 0.0 or !use_two_stage)) &sigs[0] else null;
+                        const s_opts = if (B_usize == 1 and (sp.temperature > 0.0 or !use_two_stage))
+                            q_sync
+                        else
+                            hal.DispatchOpts{ .barrier = (bi == 0), .flush_doorbell = false };
+                        const l_va = ws.logits_s.va + @as(u64, bi) * v_loc * @sizeOf(f32);
+                        const o_va = ws.out_tok_s.va + @as(u64, bi) * @sizeOf(u32);
+                        if (sp.temperature > 0.0) {
+                            const s_args = abi.Hix2SampleLogitsArgs{
+                                .logits_va = l_va,
+                                .out_tok_va = o_va,
+                                .vocab_size = v_loc,
+                                .top_k = sp.top_k,
+                                .softcap = SOFTCAP,
+                                .temperature = sp.temperature,
+                                .top_p = sp.top_p,
+                                .rand_u01 = prefill.randU01FromSeed(sp.seed, seq_pos[bi]),
+                            };
+                            try m.device.submitKernelEx(queues[0], sm_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&s_args), end_sig, s_opts);
+                            if (cap) {
+                                try tp_entries[0].graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "rand_u01"), .rand_f32);
+                            }
+                        } else if (use_two_stage) {
+                            any_two_stage = true;
+                            const p_args = abi.Hix2SoftcapArgmaxPartArgs{
+                                .logits_va = l_va,
+                                .part_val_va = ws.argmax_part_val_s.va + @as(u64, bi) * 64 * 4,
+                                .part_idx_va = ws.argmax_part_idx_s.va + @as(u64, bi) * 64 * 4,
+                                .vocab_size = v_loc,
+                                .softcap = SOFTCAP,
+                            };
+                            try m.device.submitKernelEx(queues[0], k.softcap_argmax_part.?, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&p_args), null, s_opts);
+                        } else {
+                            const sc_args = abi.Hix2BatchedSoftcapArgmaxArgs{
+                                .logits_va = l_va,
+                                .out_tok_va = o_va,
+                                .m_batch = 1,
+                                .vocab_size = v_loc,
+                                .softcap = SOFTCAP,
+                                .pad = 0,
+                            };
+                            try m.device.submitKernelEx(queues[0], k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sc_args), end_sig, s_opts);
+                        }
+                    }
+                    if (any_two_stage) {
+                        var first_s2 = true;
+                        for (sps, 0..) |sp, bi| {
+                            if (sp.temperature > 0.0) continue;
+                            const f_args = abi.Hix2SoftcapArgmaxFinalArgs{
+                                .part_val_va = ws.argmax_part_val_s.va + @as(u64, bi) * 64 * 4,
+                                .part_idx_va = ws.argmax_part_idx_s.va + @as(u64, bi) * 64 * 4,
+                                .out_tok_va = ws.out_tok_s.va + @as(u64, bi) * @sizeOf(u32),
+                                .out_val_va = 0,
+                                .num_parts = n_parts,
+                                .pad = 0,
+                            };
+                            try m.device.submitKernelEx(queues[0], k.softcap_argmax_final.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_args), null, .{ .barrier = first_s2, .flush_doorbell = false });
+                            first_s2 = false;
+                        }
+                    }
+                    if ((B_usize > 1 or any_two_stage) and emit_end_sig_1p) {
+                        try m.device.submitBarrier(queues[0], &.{}, &sigs[0]);
+                    }
+                } else if (use_two_stage) {
                     try prefill.submitTwoStageArgmax(
                         m.device,
                         queues[r],
@@ -1936,13 +1555,13 @@ pub fn runBatchedDecodeStepTp(
                         v_loc,
                         ws.argmax_part_val_s.va,
                         ws.argmax_part_idx_s.va,
-                        if (w == 1) ws.out_tok_s.va else ws.argmax_idx_s.va,
+                        ws.argmax_idx_s.va,
                         ws.argmax_val_s.va,
                         v_loc,
                         B_usize,
                         SOFTCAP,
-                        if (!cap and w == 1) &sigs[r] else null,
-                        .{ .barrier = true, .flush_doorbell = !cap },
+                        null,
+                        .{ .barrier = true, .flush_doorbell = true },
                     );
                 } else {
                     const sav_k = k.softcap_argmax_val orelse return error.KernelNotLoaded;
@@ -1950,7 +1569,7 @@ pub fn runBatchedDecodeStepTp(
                         const sav = SoftcapArgmaxValArgs{
                             .logits_va = ws.logits_s.va + @as(u64, bi) * v_loc * @sizeOf(f32),
                             .out_val_va = ws.argmax_val_s.va + @as(u64, bi) * @sizeOf(f32),
-                            .out_idx_va = (if (w == 1) ws.out_tok_s.va else ws.argmax_idx_s.va) + @as(u64, bi) * @sizeOf(u32),
+                            .out_idx_va = ws.argmax_idx_s.va + @as(u64, bi) * @sizeOf(u32),
                             .vocab_size = v_loc,
                             .softcap = SOFTCAP,
                         };
@@ -1961,19 +1580,16 @@ pub fn runBatchedDecodeStepTp(
                             .{ 256, 1, 1 },
                             0,
                             std.mem.asBytes(&sav),
-                            if (!cap and w == 1 and B_usize == 1) &sigs[r] else null,
-                            .{ .barrier = (bi == 0), .flush_doorbell = !cap and ((w == 1 and B_usize == 1) or (w > 1 and bi + 1 == B_usize)) },
+                            null,
+                            .{ .barrier = (bi == 0), .flush_doorbell = !cap and (bi + 1 == B_usize) },
                         );
-                    }
-                    if (!cap and w == 1 and B_usize > 1) {
-                        try m.device.submitBarrier(queues[r], &.{}, &sigs[r]);
                     }
                 }
             }
         }
         if (cap) {
-            if (!need_full_logits and w > 1) {
-                try tp_group.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offsets[0..w], B_usize, queues[0..w], null);
+            if (!host_sample_tp and is_tp) {
+                try tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offsets[0..w], B_usize, queues[0..w], null);
             }
             for (0..w) |r| {
                 try models[r].device.endGraphCapture(queues[r]);
@@ -1987,31 +1603,67 @@ pub fn runBatchedDecodeStepTp(
         if (tp_all_hit) {
             for (0..w) |r| workspaces[r].graph_hits += 1;
         }
-        for (0..w) |r| {
-            try models[r].device.replayGraph(queues[r], &tp_entries[r].graph, &sigs[r]);
+        if (gpu_sample_1p) {
+            var rand_arr: [32]f32 = @splat(0.0);
+            const sps = sampling_per_slot.?;
+            for (sps[0..B_usize], 0..) |sp, bi| {
+                if (sp.temperature > 0.0) {
+                    rand_arr[bi] = prefill.randU01FromSeed(sp.seed, seq_pos[bi]);
+                }
+            }
+            tp_entries[0].graph.applyPatches(&.{}, rand_arr[0..B_usize]);
         }
+        const replay_sig_all_staged = need_stage and all_staged;
         for (0..w) |r| {
-            try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
+            try models[r].device.replayGraph(queues[r], &tp_entries[r].graph, if (replay_sig_all_staged) null else &sigs[r]);
         }
-        if (w > 1) try tp_group.checkAbort();
+        if (!replay_sig_all_staged) {
+            for (0..w) |r| {
+                try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
+            }
+            if (is_tp) try tp_group.?.checkAbort();
+        }
     }
 
-    if (!need_full_logits) {
-        if (!use_graphs) {
-            if (w > 1) {
-                try tp_group.argmaxF32(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offsets[0..w], B_usize, queues[0..w], sigs[0..w]);
+    if (!host_sample_tp) {
+        if (!use_graphs and !(copy_logits_1p and all_staged)) {
+            if (is_tp) {
+                try tp_group.?.argmaxF32(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offsets[0..w], B_usize, queues[0..w], sigs[0..w]);
             } else {
                 try models[0].device.waitSignal(queues[0], &sigs[0], 10_000_000_000);
             }
         }
+        if (copy_logits_1p) {
+            if (all_staged) {
+                const n_bytes = B_usize * models[0].vocab_local * @sizeOf(f32);
+                try models[0].device.submitCopyAsync(queues[0], workspaces[0].tp_logits_stage.?.va, workspaces[0].logits_s.va, n_bytes, &sigs[0]);
+                try models[0].device.waitSignal(queues[0], &sigs[0], 10_000_000_000);
+                const s_ptr: [*]const f32 = @ptrCast(@alignCast(workspaces[0].tp_logits_stage.?.host_ptr.?));
+                @memcpy(out_logits.?, s_ptr[0 .. B_usize * models[0].vocab_local]);
+            } else {
+                try models[0].device.copyD2H(std.mem.sliceAsBytes(out_logits.?), workspaces[0].arena.buf, workspaces[0].logits_s.offset);
+            }
+        }
         try models[0].device.copyD2H(std.mem.sliceAsBytes(out_tokens), workspaces[0].arena.buf, workspaces[0].out_tok_s.offset);
     } else {
-        if (!use_graphs) {
+        if (all_staged) {
+            for (0..w) |r| {
+                const m = models[r];
+                const ws = workspaces[r];
+                const n_bytes = B_usize * m.vocab_local * @sizeOf(f32);
+                try m.device.submitCopyAsync(queues[r], ws.tp_logits_stage.?.va, ws.logits_s.va, n_bytes, &sigs[r]);
+            }
             for (0..w) |r| {
                 try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
             }
-            if (w > 1) try tp_group.checkAbort();
+            if (is_tp) try tp_group.?.checkAbort();
+        } else if (!use_graphs) {
+            for (0..w) |r| {
+                try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
+            }
+            if (is_tp) try tp_group.?.checkAbort();
         }
+
         const vocab_sz: usize = models[0].vocab_size;
         const alloc = models[0].allocator;
         const full_logits: []f32 = if (out_logits) |olg| blk: {
@@ -2025,28 +1677,7 @@ pub fn runBatchedDecodeStepTp(
             break :blk workspaces[0].host_full_logits.?[0 .. B_usize * vocab_sz];
         };
 
-        var all_staged = true;
-        for (0..w) |r| {
-            const m = models[r];
-            const ws = workspaces[r];
-            if (ws.tp_logits_stage == null) {
-                ws.tp_logits_stage = m.device.allocMem(m.dev_idx, ws.max_batch * m.vocab_local * @sizeOf(f32), .host_pinned) catch null;
-            }
-            if (ws.tp_logits_stage == null or ws.tp_logits_stage.?.host_ptr == null) {
-                all_staged = false;
-            }
-        }
-
         if (all_staged) {
-            for (0..w) |r| {
-                const m = models[r];
-                const ws = workspaces[r];
-                const n_bytes = B_usize * m.vocab_local * @sizeOf(f32);
-                try m.device.submitCopyAsync(queues[r], ws.tp_logits_stage.?.va, ws.logits_s.va, n_bytes, &sigs[r]);
-            }
-            for (0..w) |r| {
-                try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
-            }
             for (0..w) |r| {
                 const m = models[r];
                 const ws = workspaces[r];

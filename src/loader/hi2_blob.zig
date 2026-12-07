@@ -427,29 +427,92 @@ pub const Hi2BlobExpertRecord = extern struct {
     c2: u32,
     k_pad: u32,
     has_inv_col_scale: u32,
+
+    pub const FieldSizes = struct {
+        c3: u32 = 0,
+        c4: u32 = 0,
+        c2: u32 = 0,
+        w_i3_bytes: u64,
+        w_i4_bytes: u64,
+        w_i2_bytes: u64,
+        row_scale_bytes: u64,
+        row_id_bytes: u64,
+        inv_col_scale_bytes: u64,
+        cb2_bytes: u64 = 8,
+        cb4_bytes: u64 = 32,
+        row_scale_i8_bytes: u64,
+
+        pub fn fromCounts(
+            r_total: u32,
+            c3: u32,
+            c4: u32,
+            c2: u32,
+            k_pad: u32,
+            opts: struct {
+                has_w3: bool = true,
+                has_w4: bool = true,
+                has_w2: bool = true,
+                has_inv_col_scale: bool = false,
+                has_row_scale_i8: bool = true,
+            },
+        ) FieldSizes {
+            const c3_p: u64 = (c3 + 3) & ~@as(u32, 3);
+            const c4_p: u64 = (c4 + 3) & ~@as(u32, 3);
+            const c2_p: u64 = (c2 + 3) & ~@as(u32, 3);
+            const kp: u64 = k_pad;
+            return .{
+                .c3 = c3,
+                .c4 = c4,
+                .c2 = c2,
+                .w_i3_bytes = if (opts.has_w3) ((kp / 32) * 3) * c3_p * 4 else 0,
+                .w_i4_bytes = if (opts.has_w4) (kp / 8) * c4_p * 4 else 0,
+                .w_i2_bytes = if (opts.has_w2) (kp / 16) * c2_p * 4 else 0,
+                .row_scale_bytes = @as(u64, r_total) * @sizeOf(u16),
+                .row_id_bytes = @as(u64, r_total) * @sizeOf(u16),
+                .inv_col_scale_bytes = if (opts.has_inv_col_scale) kp * @sizeOf(u16) else 0,
+                .row_scale_i8_bytes = if (opts.has_row_scale_i8) @as(u64, r_total) * @sizeOf(f32) else 0,
+            };
+        }
+
+        pub fn alignedPayloadBytes(self: FieldSizes) u64 {
+            var tot: u64 = 0;
+            inline for (.{
+                self.w_i3_bytes,
+                self.w_i4_bytes,
+                self.w_i2_bytes,
+                self.row_scale_bytes,
+                self.row_id_bytes,
+                self.inv_col_scale_bytes,
+                self.cb2_bytes,
+                self.cb4_bytes,
+                self.row_scale_i8_bytes,
+            }) |sz| {
+                if (sz > 0) tot += std.mem.alignForward(u64, sz, 64);
+            }
+            return tot;
+        }
+    };
+
+    pub fn fieldSizes(self: Hi2BlobExpertRecord) FieldSizes {
+        return FieldSizes.fromCounts(self.r_total, self.c3, self.c4, self.c2, self.k_pad, .{
+            .has_w3 = self.w_i3_off != 0,
+            .has_w4 = self.w_i4_off != 0,
+            .has_w2 = self.w_i2_off != 0,
+            .has_inv_col_scale = self.inv_col_scale_off != 0 and self.has_inv_col_scale != 0,
+            .has_row_scale_i8 = self.row_scale_i8_off != 0,
+        });
+    }
+
+    pub fn alignedPayloadBytes(self: Hi2BlobExpertRecord) u64 {
+        return self.fieldSizes().alignedPayloadBytes();
+    }
 };
 
-const BlobExpertSizes = struct {
-    r_total: u32,
-    c3: u32,
-    c4: u32,
-    c2: u32,
-    w_i3_bytes: u64,
-    w_i4_bytes: u64,
-    w_i2_bytes: u64,
-    row_scale_bytes: u64,
-    row_id_bytes: u64,
-    inv_col_scale_bytes: u64,
-    cb2_bytes: u64,
-    cb4_bytes: u64,
-    w_i3_i8_bytes: u64,
-    w_i4_i8_bytes: u64,
-    w_i2_i8_bytes: u64,
-    row_scale_i8_bytes: u64,
-    total_aligned_bytes: u64,
-};
+fn blobHeaderBytes(num_experts: usize) u64 {
+    return std.mem.alignForward(u64, @sizeOf(Hi2BlobHeader) + num_experts * @sizeOf(Hi2BlobExpertRecord), 128);
+}
 
-fn computeBlobExpertSizes(r_total: u32, k_pad: u32, row_nbits: []const u8, has_col_scale: bool) !BlobExpertSizes {
+fn computeBlobExpertSizes(r_total: u32, k_pad: u32, row_nbits: []const u8, has_col_scale: bool) !Hi2BlobExpertRecord.FieldSizes {
     var c3: u32 = 0;
     var c4: u32 = 0;
     var c2: u32 = 0;
@@ -461,49 +524,9 @@ fn computeBlobExpertSizes(r_total: u32, k_pad: u32, row_nbits: []const u8, has_c
             else => return error.UnsupportedNbits,
         }
     }
-    const c3_p: u64 = (c3 + 3) & ~@as(u32, 3);
-    const c4_p: u64 = (c4 + 3) & ~@as(u32, 3);
-    const c2_p: u64 = (c2 + 3) & ~@as(u32, 3);
-    const nw3: u64 = (k_pad / 32) * 3;
-    const nw4: u64 = k_pad / 8;
-    const nw2: u64 = k_pad / 16;
-
-    const w3_b = nw3 * c3_p * 4;
-    const w4_b = nw4 * c4_p * 4;
-    const w2_b = nw2 * c2_p * 4;
-    const rs_b: u64 = @as(u64, r_total) * 2;
-    const rid_b: u64 = @as(u64, r_total) * 2;
-    const ics_b: u64 = if (has_col_scale) @as(u64, k_pad) * 2 else 0;
-    const cb2_b: u64 = 8;
-    const cb4_b: u64 = 32;
-    const w3_i8_b: u64 = 0;
-    const w4_i8_b: u64 = 0;
-    const w2_i8_b: u64 = 0;
-    const rsi8_b: u64 = @as(u64, r_total) * 4;
-
-    var tot: u64 = 0;
-    inline for (.{ w3_b, w4_b, w2_b, rs_b, rid_b, ics_b, cb2_b, cb4_b, w3_i8_b, w4_i8_b, w2_i8_b, rsi8_b }) |sz| {
-        if (sz > 0) tot += std.mem.alignForward(u64, sz, 64);
-    }
-    return .{
-        .r_total = r_total,
-        .c3 = c3,
-        .c4 = c4,
-        .c2 = c2,
-        .w_i3_bytes = w3_b,
-        .w_i4_bytes = w4_b,
-        .w_i2_bytes = w2_b,
-        .row_scale_bytes = rs_b,
-        .row_id_bytes = rid_b,
-        .inv_col_scale_bytes = ics_b,
-        .cb2_bytes = cb2_b,
-        .cb4_bytes = cb4_b,
-        .w_i3_i8_bytes = w3_i8_b,
-        .w_i4_i8_bytes = w4_i8_b,
-        .w_i2_i8_bytes = w2_i8_b,
-        .row_scale_i8_bytes = rsi8_b,
-        .total_aligned_bytes = tot,
-    };
+    return Hi2BlobExpertRecord.FieldSizes.fromCounts(r_total, c3, c4, c2, k_pad, .{
+        .has_inv_col_scale = has_col_scale,
+    });
 }
 
 pub fn measureStackedHi2BlobBytes(
@@ -521,14 +544,14 @@ pub fn measureStackedHi2BlobBytes(
     const has_cs = cs_opt != null;
     if (po_res.meta.numel() != num_experts * num_parts + 1) return error.LengthMismatch;
 
-    var cursor: u64 = std.mem.alignForward(u64, @sizeOf(Hi2BlobHeader) + num_experts * @sizeOf(Hi2BlobExpertRecord), 128);
+    var cursor: u64 = blobHeaderBytes(num_experts);
     for (0..num_experts) |e| {
         const idx = e * num_parts + part_idx;
         const r0: usize = @intCast(std.mem.readInt(i32, po_res.bytes[idx * 4 ..][0..4], .little));
         const r1: usize = @intCast(std.mem.readInt(i32, po_res.bytes[(idx + 1) * 4 ..][0..4], .little));
         const r_part: u32 = @intCast(r1 - r0);
         const sz = try computeBlobExpertSizes(r_part, k_pad, rnb_res.bytes[r0..r1], has_cs);
-        cursor += sz.total_aligned_bytes;
+        cursor += sz.alignedPayloadBytes();
     }
     return std.mem.alignForward(u64, cursor, 128);
 }
@@ -578,23 +601,17 @@ fn writeRepackedRecordToBlob(blob: []u8, cursor: *u64, rep: *const hi2.RepackedS
 
 pub fn buildMultiExpertHi2Blob(allocator: std.mem.Allocator, reps: []const hi2.RepackedSlice) ![]align(64) u8 {
     if (reps.len == 0) return error.InvalidArgs;
-    const hdr_total: u64 = std.mem.alignForward(u64, @sizeOf(Hi2BlobHeader) + reps.len * @sizeOf(Hi2BlobExpertRecord), 128);
+    const hdr_total = blobHeaderBytes(reps.len);
     var tot: u64 = hdr_total;
     for (reps) |*rep| {
-        const lens = [_]usize{
-            std.mem.sliceAsBytes(rep.w_i3).len,
-            std.mem.sliceAsBytes(rep.w_i4).len,
-            std.mem.sliceAsBytes(rep.w_i2).len,
-            std.mem.sliceAsBytes(rep.row_scale_sorted).len,
-            std.mem.sliceAsBytes(rep.row_id).len,
-            if (rep.inv_col_scale) |ics| std.mem.sliceAsBytes(ics).len else 0,
-            std.mem.sliceAsBytes(&rep.cb2).len,
-            std.mem.sliceAsBytes(&rep.cb4).len,
-            std.mem.sliceAsBytes(rep.row_scale_i8).len,
-        };
-        for (lens) |ln| {
-            if (ln > 0) tot += std.mem.alignForward(u64, @intCast(ln), 64);
-        }
+        const fs = Hi2BlobExpertRecord.FieldSizes.fromCounts(rep.r_total, rep.c3, rep.c4, rep.c2, rep.k_pad, .{
+            .has_w3 = rep.w_i3.len > 0,
+            .has_w4 = rep.w_i4.len > 0,
+            .has_w2 = rep.w_i2.len > 0,
+            .has_inv_col_scale = rep.inv_col_scale != null,
+            .has_row_scale_i8 = rep.row_scale_i8.len > 0,
+        });
+        tot += fs.alignedPayloadBytes();
     }
     tot = std.mem.alignForward(u64, tot, 128);
     const blob = try allocator.alignedAlloc(u8, .fromByteUnits(64), @intCast(tot));
@@ -667,7 +684,7 @@ pub fn buildStackedHi2Blob(
             tmp_codes.items[k] = std.mem.readInt(u32, codes_res.bytes[ci * 4 ..][0..4], .little);
         }
         try tmp_co.resize(allocator, r_part + 1);
-        for (r0 .. r1 + 1, 0..) |ri, k| {
+        for (r0..r1 + 1, 0..) |ri, k| {
             const abs_c: usize = @intCast(std.mem.readInt(i32, co_res.bytes[ri * 4 ..][0..4], .little));
             tmp_co.items[k] = @intCast(abs_c - c_start);
         }
@@ -805,52 +822,18 @@ pub fn stripI8FromHi2Blob(
     if (blob_bytes.len < @sizeOf(Hi2BlobHeader) + recs_bytes) return error.InvalidBlob;
     const recs: [*]const Hi2BlobExpertRecord = @ptrCast(@alignCast(blob_bytes.ptr + @sizeOf(Hi2BlobHeader)));
 
-    const hdr_total = std.mem.alignForward(usize, @sizeOf(Hi2BlobHeader) + recs_bytes, 128);
+    const hdr_total: usize = @intCast(blobHeaderBytes(n_exp));
     var total_payload: u64 = 0;
 
-    const ExpertKeep = struct {
-        w3_b: usize,
-        w4_b: usize,
-        w2_b: usize,
-        rs_b: usize,
-        rsi8_b: usize,
-        rid_b: usize,
-        ics_b: usize,
-        cb2_b: usize,
-        cb4_b: usize,
-    };
-    var keeps = try allocator.alloc(ExpertKeep, n_exp);
+    const keeps = try allocator.alloc(Hi2BlobExpertRecord.FieldSizes, n_exp);
     defer allocator.free(keeps);
 
     for (0..n_exp) |e| {
         const r = recs[e];
         if ((r.k_pad % abi.HIX2_TILE) != 0) return error.InvalidKAlignment;
-        const c3_p: usize = (r.c3 + 3) & ~@as(usize, 3);
-        const c4_p: usize = (r.c4 + 3) & ~@as(usize, 3);
-        const c2_p: usize = (r.c2 + 3) & ~@as(usize, 3);
-        const k_pad: usize = r.k_pad;
-        const kp = ExpertKeep{
-            .w3_b = if (r.w_i3_off != 0) (k_pad / 32) * 3 * c3_p * 4 else 0,
-            .w4_b = if (r.w_i4_off != 0) (k_pad / 8) * c4_p * 4 else 0,
-            .w2_b = if (r.w_i2_off != 0) (k_pad / 16) * c2_p * 4 else 0,
-            .rs_b = @as(usize, r.r_total) * @sizeOf(u16),
-            .rsi8_b = if (r.row_scale_i8_off != 0) @as(usize, r.r_total) * @sizeOf(f32) else 0,
-            .rid_b = @as(usize, r.r_total) * @sizeOf(u16),
-            .ics_b = if (r.inv_col_scale_off != 0 and r.has_inv_col_scale != 0) k_pad * @sizeOf(u16) else 0,
-            .cb2_b = 4 * @sizeOf(u16),
-            .cb4_b = 16 * @sizeOf(u16),
-        };
+        const kp = r.fieldSizes();
         keeps[e] = kp;
-        total_payload +=
-            std.mem.alignForward(u64, @intCast(kp.w3_b), 64) +
-            std.mem.alignForward(u64, @intCast(kp.w4_b), 64) +
-            std.mem.alignForward(u64, @intCast(kp.w2_b), 64) +
-            std.mem.alignForward(u64, @intCast(kp.rs_b), 64) +
-            std.mem.alignForward(u64, @intCast(kp.rsi8_b), 64) +
-            std.mem.alignForward(u64, @intCast(kp.rid_b), 64) +
-            std.mem.alignForward(u64, @intCast(kp.ics_b), 64) +
-            std.mem.alignForward(u64, @intCast(kp.cb2_b), 64) +
-            std.mem.alignForward(u64, @intCast(kp.cb4_b), 64);
+        total_payload += kp.alignedPayloadBytes();
     }
 
     const out = try allocator.alignedAlloc(u8, .fromByteUnits(64), @intCast(hdr_total + total_payload));
@@ -863,11 +846,12 @@ pub fn stripI8FromHi2Blob(
     var cursor: u64 = hdr_total;
 
     const copySlice = struct {
-        fn go(dst_blob: []u8, cur: *u64, src_blob: []const u8, off_u64: u64, byte_len: usize) !u64 {
+        fn go(dst_blob: []u8, cur: *u64, src_blob: []const u8, off_u64: u64, byte_len: u64) !u64 {
             if (byte_len == 0 or off_u64 == 0) return 0;
             const off: usize = @intCast(off_u64);
-            if (off + byte_len > src_blob.len) return error.InvalidBlob;
-            return appendBlobAligned64(dst_blob, cur, src_blob[off..][0..byte_len]);
+            const len: usize = @intCast(byte_len);
+            if (off + len > src_blob.len) return error.InvalidBlob;
+            return appendBlobAligned64(dst_blob, cur, src_blob[off..][0..len]);
         }
     }.go;
 
@@ -875,18 +859,18 @@ pub fn stripI8FromHi2Blob(
         const r = recs[e];
         const kp = keeps[e];
         out_recs[e] = .{
-            .w_i3_off = try copySlice(out, &cursor, blob_bytes, r.w_i3_off, kp.w3_b),
-            .w_i4_off = try copySlice(out, &cursor, blob_bytes, r.w_i4_off, kp.w4_b),
-            .w_i2_off = try copySlice(out, &cursor, blob_bytes, r.w_i2_off, kp.w2_b),
-            .row_scale_off = try copySlice(out, &cursor, blob_bytes, r.row_scale_off, kp.rs_b),
-            .row_id_off = try copySlice(out, &cursor, blob_bytes, r.row_id_off, kp.rid_b),
-            .inv_col_scale_off = try copySlice(out, &cursor, blob_bytes, r.inv_col_scale_off, kp.ics_b),
-            .cb2_off = try copySlice(out, &cursor, blob_bytes, r.cb2_off, kp.cb2_b),
-            .cb4_off = try copySlice(out, &cursor, blob_bytes, r.cb4_off, kp.cb4_b),
+            .w_i3_off = try copySlice(out, &cursor, blob_bytes, r.w_i3_off, kp.w_i3_bytes),
+            .w_i4_off = try copySlice(out, &cursor, blob_bytes, r.w_i4_off, kp.w_i4_bytes),
+            .w_i2_off = try copySlice(out, &cursor, blob_bytes, r.w_i2_off, kp.w_i2_bytes),
+            .row_scale_off = try copySlice(out, &cursor, blob_bytes, r.row_scale_off, kp.row_scale_bytes),
+            .row_id_off = try copySlice(out, &cursor, blob_bytes, r.row_id_off, kp.row_id_bytes),
+            .inv_col_scale_off = try copySlice(out, &cursor, blob_bytes, r.inv_col_scale_off, kp.inv_col_scale_bytes),
+            .cb2_off = try copySlice(out, &cursor, blob_bytes, r.cb2_off, kp.cb2_bytes),
+            .cb4_off = try copySlice(out, &cursor, blob_bytes, r.cb4_off, kp.cb4_bytes),
             .w_i3_i8_off = 0,
             .w_i4_i8_off = 0,
             .w_i2_i8_off = 0,
-            .row_scale_i8_off = try copySlice(out, &cursor, blob_bytes, r.row_scale_i8_off, kp.rsi8_b),
+            .row_scale_i8_off = try copySlice(out, &cursor, blob_bytes, r.row_scale_i8_off, kp.row_scale_i8_bytes),
             .cb3_pack = r.cb3_pack,
             .cb2_i8 = r.cb2_i8,
             .cb3_i8 = r.cb3_i8,
@@ -916,7 +900,7 @@ pub fn sliceRowShardedHi2Blob(
     const hdr: *const Hi2BlobHeader = @ptrCast(@alignCast(blob_bytes.ptr));
     if (!std.mem.eql(u8, &hdr.magic, &HI2_BLOB_MAGIC)) return error.InvalidBlobMagic;
     const num_experts: usize = @intCast(hdr.num_experts);
-    const hdr_total = std.mem.alignForward(usize, @sizeOf(Hi2BlobHeader) + num_experts * @sizeOf(Hi2BlobExpertRecord), 128);
+    const hdr_total: usize = @intCast(blobHeaderBytes(num_experts));
     if (blob_bytes.len < hdr_total) return error.InvalidBlob;
     const src_recs: [*]const Hi2BlobExpertRecord = @ptrCast(@alignCast(blob_bytes.ptr + @sizeOf(Hi2BlobHeader)));
 
@@ -940,22 +924,10 @@ pub fn sliceRowShardedHi2Blob(
             if (rid >= src_row_lo and rid < src_row_hi) dc2 += 1;
         }
         const dr: u32 = dc3 + dc4 + dc2;
-        const c3_p: u64 = (dc3 + 3) & ~@as(u32, 3);
-        const c4_p: u64 = (dc4 + 3) & ~@as(u32, 3);
-        const c2_p: u64 = (dc2 + 3) & ~@as(u32, 3);
-        const nw3: u64 = (sr.k_pad / 32) * 3;
-        const nw4: u64 = sr.k_pad / 8;
-        const nw2: u64 = sr.k_pad / 16;
-        const w3_b = nw3 * c3_p * 4;
-        const w4_b = nw4 * c4_p * 4;
-        const w2_b = nw2 * c2_p * 4;
-        const rs_b: u64 = @as(u64, dr) * 2;
-        const rid_b: u64 = @as(u64, dr) * 2;
-        const ics_b: u64 = if (sr.has_inv_col_scale != 0) @as(u64, sr.k_pad) * 2 else 0;
-        const rsi8_b: u64 = if (sr.row_scale_i8_off != 0) @as(u64, dr) * 4 else 0;
-        inline for (.{ w3_b, w4_b, w2_b, rs_b, rid_b, ics_b, @as(u64, 8), @as(u64, 32), rsi8_b }) |sz| {
-            if (sz > 0) total_bytes += std.mem.alignForward(u64, sz, 64);
-        }
+        total_bytes += Hi2BlobExpertRecord.FieldSizes.fromCounts(dr, dc3, dc4, dc2, sr.k_pad, .{
+            .has_inv_col_scale = sr.has_inv_col_scale != 0,
+            .has_row_scale_i8 = sr.row_scale_i8_off != 0,
+        }).alignedPayloadBytes();
     }
     total_bytes = std.mem.alignForward(u64, total_bytes, 128);
 
@@ -1122,7 +1094,7 @@ pub fn sliceKShardedHi2Blob(
     if (!std.mem.eql(u8, &hdr.magic, &HI2_BLOB_MAGIC)) return error.InvalidBlobMagic;
     const tp = try hi2.computeTpSliceParams(k_global, tp_world, tp_rank);
     const num_experts: usize = @intCast(hdr.num_experts);
-    const hdr_total = std.mem.alignForward(usize, @sizeOf(Hi2BlobHeader) + num_experts * @sizeOf(Hi2BlobExpertRecord), 128);
+    const hdr_total: usize = @intCast(blobHeaderBytes(num_experts));
     if (blob_bytes.len < hdr_total) return error.InvalidBlob;
     const src_recs: [*]const Hi2BlobExpertRecord = @ptrCast(@alignCast(blob_bytes.ptr + @sizeOf(Hi2BlobHeader)));
 
@@ -1134,19 +1106,10 @@ pub fn sliceKShardedHi2Blob(
     for (0..num_experts) |e| {
         const sr = src_recs[e];
         if (sr.k_pad < tp.tile_hi) return error.InvalidBlob;
-        const c3_p: u64 = (sr.c3 + 3) & ~@as(u32, 3);
-        const c4_p: u64 = (sr.c4 + 3) & ~@as(u32, 3);
-        const c2_p: u64 = (sr.c2 + 3) & ~@as(u32, 3);
-        const w3_b = nw3_new * c3_p * 4;
-        const w4_b = nw4_new * c4_p * 4;
-        const w2_b = nw2_new * c2_p * 4;
-        const rs_b: u64 = @as(u64, sr.r_total) * 2;
-        const rid_b: u64 = @as(u64, sr.r_total) * 2;
-        const ics_b: u64 = if (sr.has_inv_col_scale != 0) @as(u64, tp.k_pad) * 2 else 0;
-        const rsi8_b: u64 = if (sr.row_scale_i8_off != 0) @as(u64, sr.r_total) * 4 else 0;
-        inline for (.{ w3_b, w4_b, w2_b, rs_b, rid_b, ics_b, @as(u64, 8), @as(u64, 32), rsi8_b }) |sz| {
-            if (sz > 0) total_bytes += std.mem.alignForward(u64, sz, 64);
-        }
+        total_bytes += Hi2BlobExpertRecord.FieldSizes.fromCounts(sr.r_total, sr.c3, sr.c4, sr.c2, tp.k_pad, .{
+            .has_inv_col_scale = sr.has_inv_col_scale != 0,
+            .has_row_scale_i8 = sr.row_scale_i8_off != 0,
+        }).alignedPayloadBytes();
     }
     total_bytes = std.mem.alignForward(u64, total_bytes, 128);
 
@@ -1306,9 +1269,9 @@ test "sliceRowShardedHi2Blob and sliceKShardedHi2Blob preserve K-first layout an
     defer rep.deinit();
 
     const sz = try computeBlobExpertSizes(r_total, k_pad, &row_nbits, true);
-    const hdr_total = std.mem.alignForward(usize, @sizeOf(Hi2BlobHeader) + @sizeOf(Hi2BlobExpertRecord), 128);
+    const hdr_total: usize = @intCast(blobHeaderBytes(1));
     const fake_i8_w3 = (k_pad / 32) * 3 * rep.c3_p * 4;
-    const blob = try allocator.alignedAlloc(u8, .fromByteUnits(64), @intCast(hdr_total + sz.total_aligned_bytes + fake_i8_w3));
+    const blob = try allocator.alignedAlloc(u8, .fromByteUnits(64), @intCast(hdr_total + sz.alignedPayloadBytes() + fake_i8_w3));
     defer allocator.free(blob);
     @memset(blob, 0);
     const hp: *Hi2BlobHeader = @ptrCast(blob.ptr);

@@ -323,6 +323,9 @@ pub const ContinuousBatchEngine = struct {
     snap_lru_clock: u64 = 0,
     spec_snaps: [abi.HIX2_TP_MAX_WORLD]?prefill.VramSeqSnapshot = @splat(null),
     conv_zero_descs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null),
+    spec_draft_logits_f16: []u16 = &.{},
+    spec_ver_logits_f32: []f32 = &.{},
+    dec_host_logits_f32: []f32 = &.{},
     vis_pool_arena: ?ArenaMod.VramArena = null,
     vis_out_slots: [VIS_OUT_SLOTS]ArenaMod.VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 }),
     vis_out_used: [VIS_OUT_SLOTS]bool = @splat(false),
@@ -861,6 +864,9 @@ pub const ContinuousBatchEngine = struct {
                 sp_opt.* = null;
             }
         }
+        if (self.spec_draft_logits_f16.len > 0) self.allocator.free(self.spec_draft_logits_f16);
+        if (self.spec_ver_logits_f32.len > 0) self.allocator.free(self.spec_ver_logits_f32);
+        if (self.dec_host_logits_f32.len > 0) self.allocator.free(self.dec_host_logits_f32);
         for (self.slots) |*sl| {
             if (sl.in_use) {
                 self.allocator.free(sl.prompt_tokens);
@@ -1431,10 +1437,9 @@ pub const ContinuousBatchEngine = struct {
         self.stopAllPersistentWorkers();
         const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
         const num_descs: usize = 4 * PagerMod.NUM_VISITS;
+        const total_descs: usize = @max(@as(usize, 1), self.slots.len) * num_descs;
         const H = cfg.hidden_size;
         const h_bytes = 3 * H * @sizeOf(f32);
-        var waited_ranks: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
-        var any_async = false;
 
         for (0..w) |r| {
             const m: *const decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
@@ -1443,48 +1448,42 @@ pub const ContinuousBatchEngine = struct {
                 if (self.conv_zero_descs[r] == null) {
                     self.conv_zero_descs[r] = self.device.allocMem(
                         m.dev_idx,
-                        num_descs * @sizeOf(abi.Hix2BatchCopyDesc),
+                        total_descs * @sizeOf(abi.Hix2BatchCopyDesc),
                         .host_pinned,
                     ) catch null;
                 }
                 if (self.conv_zero_descs[r]) |dbuf| {
                     if (dbuf.host_ptr) |hp| {
                         const descs: [*]abi.Hix2BatchCopyDesc = @ptrCast(@alignCast(hp));
+                        const slot_off = seq_idx * num_descs;
                         const kv_ch = @as(usize, m.num_kv_heads) * cfg.head_dim;
                         const k_bytes = 3 * kv_ch * @sizeOf(f32);
                         const k_u32: u32 = @intCast(k_bytes / @sizeOf(u32));
                         const h_u32: u32 = @intCast(h_bytes / @sizeOf(u32));
                         for (0..PagerMod.NUM_VISITS) |v| {
-                            const b = v * 4;
+                            const b = slot_off + v * 4;
                             descs[b + 0] = .{ .dst_va = m.pager.k_state_slices[v].va + seq_idx * k_bytes, .src_va = 0, .count_u32 = k_u32, .pad = 0 };
                             descs[b + 1] = .{ .dst_va = m.pager.v_state_slices[v].va + seq_idx * k_bytes, .src_va = 0, .count_u32 = k_u32, .pad = 0 };
                             descs[b + 2] = .{ .dst_va = m.pager.attn_state_slices[v].va + seq_idx * h_bytes, .src_va = 0, .count_u32 = h_u32, .pad = 0 };
                             descs[b + 3] = .{ .dst_va = m.pager.mlp_state_slices[v].va + seq_idx * h_bytes, .src_va = 0, .count_u32 = h_u32, .pad = 0 };
                         }
-                        asm volatile ("sfence" ::: .{ .memory = true });
+                        if (@import("builtin").cpu.arch == .x86_64) {
+                            asm volatile ("sfence" ::: .{ .memory = true });
+                        } else {
+                            asm volatile ("" ::: .{ .memory = true });
+                        }
                         const q = if (r == 0) self.q else self.tp.?.queues[r];
-                        const sig = if (r == 0) &self.sig else &self.tp.?.sigs[r];
                         const args = abi.Hix2BatchCopyArgs{
-                            .descs_va = dbuf.va,
+                            .descs_va = dbuf.va + @as(u64, slot_off) * @sizeOf(abi.Hix2BatchCopyDesc),
                             .num_descs = @intCast(num_descs),
                             .pad = 0,
                         };
-                        try self.device.submitKernelEx(q, copy_k, .{ @intCast(num_descs), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, .{ .barrier = true, .flush_doorbell = true });
-                        waited_ranks[r] = true;
-                        any_async = true;
+                        try self.device.submitKernelEx(q, copy_k, .{ @intCast(num_descs), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .barrier = true, .acquire = .system, .flush_doorbell = false });
                         continue;
                     }
                 }
             }
             try self.zeroSeqConvStatesForModel(m, seq_idx);
-        }
-        if (any_async) {
-            for (0..w) |r| {
-                if (!waited_ranks[r]) continue;
-                const q = if (r == 0) self.q else self.tp.?.queues[r];
-                const sig = if (r == 0) &self.sig else &self.tp.?.sigs[r];
-                try self.device.waitSignal(q, sig, 10_000_000_000);
-            }
         }
     }
 
@@ -1558,29 +1557,29 @@ pub const ContinuousBatchEngine = struct {
         }
     }
 
-    fn saveSpecSnaps(self: *ContinuousBatchEngine, seq_idx: usize) !void {
+    fn saveSpecSnaps(self: *ContinuousBatchEngine, seq_idx: usize, pos_before: usize, k_r: u32) !void {
         const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        const pos_count: usize = @as(usize, k_r) + 1;
         for (0..w) |r| {
             const m: *const decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
             const q = if (r == 0) self.q else self.tp.?.queues[r];
-            const sig = if (r == 0) &self.sig else &self.tp.?.sigs[r];
             const copy_k = if (r == 0) self.p3_k.batch_copy_u32.? else self.tp.?.kernels[r].batch_copy_u32.?;
             if (self.spec_snaps[r] == null or self.spec_snaps[r].?.prefix_tokens < cfg.sliding_window_size) {
                 if (self.spec_snaps[r]) |*sp| sp.deinit(self.device);
                 self.spec_snaps[r] = try prefill.VramSeqSnapshot.init(self.device, m, cfg.sliding_window_size);
             }
-            try self.spec_snaps[r].?.saveFromSeq(m, q, sig, copy_k, seq_idx);
+            try self.spec_snaps[r].?.saveRangeAsync(m, q, copy_k, seq_idx, pos_before, pos_count);
         }
     }
 
-    fn restoreSpecSnapsAndTruncate(self: *ContinuousBatchEngine, seq_idx: usize, pos_before: usize) !void {
+    fn restoreSpecSnapsAndTruncate(self: *ContinuousBatchEngine, seq_idx: usize, pos_before: usize, k_r: u32) !void {
         const w: usize = if (self.tp) |*tp| @intCast(tp.world) else 1;
+        const pos_count: usize = @as(usize, k_r) + 1;
         for (0..w) |r| {
             const m: *decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
             const q = if (r == 0) self.q else self.tp.?.queues[r];
-            const sig = if (r == 0) &self.sig else &self.tp.?.sigs[r];
             const copy_k = if (r == 0) self.p3_k.batch_copy_u32.? else self.tp.?.kernels[r].batch_copy_u32.?;
-            try self.spec_snaps[r].?.restoreToSeq(m, q, sig, copy_k, seq_idx);
+            try self.spec_snaps[r].?.restoreRangeAsync(m, q, copy_k, seq_idx, pos_before, pos_count);
             m.pager.truncateSequence(seq_idx, pos_before);
         }
     }
@@ -2195,12 +2194,15 @@ pub const ContinuousBatchEngine = struct {
         const use_hot = (dm.hot_vocab_len > 0);
         const is_stoch = (sl.sampling.temperature > 0.0);
 
-        try self.saveSpecSnaps(si);
+        try self.saveSpecSnaps(si, pos_before, k_r);
 
         var draft_toks: [6]u32 = undefined;
         const d_vocab: usize = if (use_hot) dm.hot_vocab_len else dm.cfg_m.vocab_rows;
-        const draft_logits_f16 = if (is_stoch) try self.allocator.alloc(u16, @as(usize, k_r) * d_vocab) else null;
-        defer if (draft_logits_f16) |dl| self.allocator.free(dl);
+        const draft_need = @as(usize, k_r) * d_vocab;
+        if (is_stoch and self.spec_draft_logits_f16.len < draft_need) {
+            self.spec_draft_logits_f16 = try self.allocator.realloc(self.spec_draft_logits_f16, draft_need);
+        }
+        const draft_logits_f16: ?[]u16 = if (is_stoch) self.spec_draft_logits_f16[0..draft_need] else null;
 
         if (is_stoch) {
             try dm.runDraftStepForReqSampled(
@@ -2248,15 +2250,16 @@ pub const ContinuousBatchEngine = struct {
         for (0..k_r) |i| ver_in[1 + i] = draft_toks[i];
         const ver_n: usize = @as(usize, k_r) + 1;
         var ver_out: [7]u32 = undefined;
-        const ver_taps = try self.allocator.alloc(u16, ver_n * decode.NUM_TAPS * H);
-        defer self.allocator.free(ver_taps);
 
         var accepted: usize = 0;
         if (is_stoch) {
-            const ver_logits = try self.allocator.alloc(f32, ver_n * @as(usize, self.m.vocab_size));
-            defer self.allocator.free(ver_logits);
+            const ver_need = ver_n * @as(usize, self.m.vocab_size);
+            if (self.spec_ver_logits_f32.len < ver_need) {
+                self.spec_ver_logits_f32 = try self.allocator.realloc(self.spec_ver_logits_f32, ver_need);
+            }
+            const ver_logits = self.spec_ver_logits_f32[0..ver_need];
             if (self.tp) |*tp| {
-                try prefill.runVerifySeqRange48VisitTpLogits(
+                try prefill.runVerifySeqRange48VisitTpLogitsDev(
                     h.m_ptrs[0..h.w],
                     h.p_ws_ptrs[0..h.w],
                     h.queues[0..h.w],
@@ -2268,11 +2271,12 @@ pub const ContinuousBatchEngine = struct {
                     pos_before,
                     ver_in[0..ver_n],
                     ver_logits,
-                    ver_taps,
+                    true,
+                    null,
                 );
                 try self.commitExecSignals(h);
             } else {
-                try prefill.runVerifySeqRange48VisitLogits(
+                try prefill.runVerifySeqRange48VisitLogitsDev(
                     &self.m,
                     &self.p_ws,
                     self.q,
@@ -2283,11 +2287,12 @@ pub const ContinuousBatchEngine = struct {
                     pos_before,
                     ver_in[0..ver_n],
                     ver_logits,
-                    ver_taps,
+                    true,
                 );
             }
-            const vres = try dspark.verifyStochasticFiltered(
+            const vres = try dspark.verifyStochasticFilteredWithScratch(
                 self.allocator,
+                &dm.verify_scratch,
                 draft_toks[0..k_r],
                 draft_logits_f16.?,
                 dm.hot_ids_host,
@@ -2304,7 +2309,7 @@ pub const ContinuousBatchEngine = struct {
             ver_out[accepted] = vres.bonus_or_fix_tok;
         } else {
             if (self.tp) |*tp| {
-                try prefill.runVerifySeqRange48VisitTp(
+                try prefill.runVerifySeqRange48VisitTpDev(
                     h.m_ptrs[0..h.w],
                     h.p_ws_ptrs[0..h.w],
                     h.queues[0..h.w],
@@ -2316,11 +2321,12 @@ pub const ContinuousBatchEngine = struct {
                     pos_before,
                     ver_in[0..ver_n],
                     ver_out[0..ver_n],
-                    ver_taps,
+                    true,
+                    null,
                 );
                 try self.commitExecSignals(h);
             } else {
-                try prefill.runVerifySeqRange48Visit(
+                try prefill.runVerifySeqRange48VisitDev(
                     &self.m,
                     &self.p_ws,
                     self.q,
@@ -2332,7 +2338,7 @@ pub const ContinuousBatchEngine = struct {
                     ver_in[0..ver_n],
                     .{},
                     ver_out[0..ver_n],
-                    ver_taps,
+                    true,
                 );
             }
             while (accepted < k_r) : (accepted += 1) {
@@ -2361,7 +2367,7 @@ pub const ContinuousBatchEngine = struct {
         self.spec_k_r = @max(@as(u32, 1), @min(@as(u32, 6), if (k1 > 0) k1 else 1));
 
         if (!finished_in_spec and commit_n < ver_n) {
-            try self.restoreSpecSnapsAndTruncate(si, pos_before);
+            try self.restoreSpecSnapsAndTruncate(si, pos_before, k_r);
             if (self.tp) |*tp| {
                 try prefill.runPrefillSeqRange48VisitTpEx(
                     h.m_ptrs[0..h.w],
@@ -2403,9 +2409,13 @@ pub const ContinuousBatchEngine = struct {
         if (!finished_in_spec and commit_n > 0) {
             var ctx_pos: [7]u32 = undefined;
             for (0..commit_n) |ci| ctx_pos[ci] = @intCast(pos_before + ci);
-            const tap_elems = commit_n * decode.NUM_TAPS * H;
-            try dm.precomputeContextKv(self.q, &self.sig, dk, ver_taps[0..tap_elems], ctx_pos[0..commit_n], si);
-            @memcpy(sl.last_taps_bf16, ver_taps[(commit_n - 1) * decode.NUM_TAPS * H ..][0 .. decode.NUM_TAPS * H]);
+            try dm.precomputeContextKvAtVa(self.q, &self.sig, dk, self.p_ws.verify_taps_s.va, ctx_pos[0..commit_n], si);
+            const last_tap_bytes = decode.NUM_TAPS * H * @sizeOf(u16);
+            try self.device.copyD2H(
+                std.mem.sliceAsBytes(sl.last_taps_bf16),
+                self.p_ws.arena.buf,
+                self.p_ws.verify_taps_s.offset + (commit_n - 1) * last_tap_bytes,
+            );
         }
 
         const next_pos: u32 = @intCast(pos_before + commit_n);
@@ -2744,8 +2754,11 @@ pub const ContinuousBatchEngine = struct {
                     }
                 } else {
                     const use_gpu_sampling = need_logits and self.bk.sample_logits != null;
-                    const logits_buf = if (need_logits and !use_gpu_sampling) try self.allocator.alloc(f32, n_dec * @as(usize, self.m.vocab_size)) else null;
-                    defer if (logits_buf) |lb| self.allocator.free(lb);
+                    const logits_need = n_dec * @as(usize, self.m.vocab_size);
+                    if (need_logits and !use_gpu_sampling and self.dec_host_logits_f32.len < logits_need) {
+                        self.dec_host_logits_f32 = try self.allocator.realloc(self.dec_host_logits_f32, logits_need);
+                    }
+                    const logits_buf: ?[]f32 = if (need_logits and !use_gpu_sampling) self.dec_host_logits_f32[0..logits_need] else null;
 
                     _ = self.hazards.recordWrite(self.b_ws.logits_s.va, @intCast(n_dec * @as(usize, self.m.vocab_size) * 4));
                     try batched_decode.runBatchedDecodeStepWithSampling(

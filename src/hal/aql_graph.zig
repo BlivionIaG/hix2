@@ -106,6 +106,108 @@ pub const AqlGraph = struct {
     }
 };
 
+/// Fixed-capacity LRU cache of `AqlGraph` instances keyed by `Key`.
+/// Reuses `graph.reset()` on invalidation and LRU eviction to avoid KFD GTT BO
+/// destroy/remap ioctls on steady-state shape changes.
+pub fn AqlGraphCache(comptime Key: type, comptime cap: usize, comptime ka_cap: usize) type {
+    return struct {
+        const Self = @This();
+
+        pub const Entry = struct {
+            valid: bool = false,
+            initialized: bool = false,
+            key: Key = undefined,
+            last_used: u64 = 0,
+            graph: AqlGraph = undefined,
+        };
+
+        entries: [cap]Entry = @splat(.{}),
+        clock: u64 = 0,
+
+        pub fn deinit(self: *Self) void {
+            for (&self.entries) |*e| {
+                if (e.initialized) {
+                    e.graph.deinit();
+                    e.initialized = false;
+                }
+                e.valid = false;
+            }
+        }
+
+        pub fn invalidate(self: *Self, target: *const Entry) void {
+            for (&self.entries) |*e| {
+                if (@intFromPtr(e) == @intFromPtr(target)) {
+                    if (e.initialized) e.graph.reset();
+                    e.valid = false;
+                    return;
+                }
+            }
+        }
+
+        pub fn find(self: *Self, key: Key) ?*Entry {
+            for (&self.entries) |*e| {
+                if (e.valid and std.meta.eql(e.key, key)) {
+                    self.clock += 1;
+                    e.last_used = self.clock;
+                    return e;
+                }
+            }
+            return null;
+        }
+
+        pub fn acquire(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            device: hal.DeviceHAL,
+            dev_idx: u32,
+            key: Key,
+            is_hit: *bool,
+        ) !*Entry {
+            self.clock += 1;
+            var empty_reuse: ?*Entry = null;
+            var empty_uninit: ?*Entry = null;
+            var oldest: ?*Entry = null;
+
+            for (&self.entries) |*e| {
+                if (e.valid) {
+                    if (std.meta.eql(e.key, key)) {
+                        e.last_used = self.clock;
+                        is_hit.* = true;
+                        return e;
+                    }
+                    if (oldest == null or e.last_used < oldest.?.last_used) {
+                        oldest = e;
+                    }
+                } else if (e.initialized and e.graph.dev_idx == dev_idx) {
+                    if (empty_reuse == null) empty_reuse = e;
+                } else if (empty_uninit == null) {
+                    empty_uninit = e;
+                }
+            }
+
+            const dst = empty_reuse orelse empty_uninit orelse oldest.?;
+            if (dst.initialized) {
+                if (dst.graph.dev_idx == dev_idx) {
+                    dst.graph.reset();
+                } else {
+                    dst.graph.deinit();
+                    dst.initialized = false;
+                    dst.graph = try AqlGraph.init(allocator, device, dev_idx, ka_cap);
+                    dst.initialized = true;
+                }
+            } else {
+                dst.graph = try AqlGraph.init(allocator, device, dev_idx, ka_cap);
+                dst.initialized = true;
+            }
+            dst.key = key;
+            dst.last_used = self.clock;
+            dst.valid = true;
+            is_hit.* = false;
+            return dst;
+        }
+    };
+}
+
 pub fn applyPatchesToSlice(
     hp: [*]u8,
     patches: []const PatchSlot,
@@ -169,4 +271,169 @@ test "aql_graph kernarg allocation, patching, and reset" {
     ka_pos = 0;
     const off_reset = try allocFn(&ka_pos, backing.len, 64);
     try std.testing.expectEqual(@as(usize, 0), off_reset);
+}
+
+test "AqlGraphCache reuses graph.reset on LRU eviction and invalidation" {
+    const MockHal = struct {
+        alloc_calls: usize = 0,
+        free_calls: usize = 0,
+        allocator: std.mem.Allocator,
+
+        fn allocMem(ctx: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.alloc_calls += 1;
+            const buf = self.allocator.alloc(u8, bytes) catch return error.OutOfMemory;
+            return .{
+                .va = @intFromPtr(buf.ptr),
+                .size = bytes,
+                .handle = self.alloc_calls,
+                .host_ptr = buf.ptr,
+                .kind = kind,
+                .dev_idx = dev,
+            };
+        }
+        fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.free_calls += 1;
+            const sl = buf.host_ptr.?[0..@intCast(buf.size)];
+            self.allocator.free(sl);
+        }
+        fn unimplInit(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            unreachable;
+        }
+        fn unimplDeinit(_: *anyopaque) void {}
+        fn unimplImport(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            unreachable;
+        }
+        fn unimplPeer(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 {
+            unreachable;
+        }
+        fn unimplLoad(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            unreachable;
+        }
+        fn unimplKernel(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            unreachable;
+        }
+        fn unimplCreateQ(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            unreachable;
+        }
+        fn unimplDestroyQ(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn unimplSubmit(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {
+            unreachable;
+        }
+        fn unimplSubmitEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {
+            unreachable;
+        }
+        fn unimplFlush(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn unimplBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {
+            unreachable;
+        }
+        fn unimplWait(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {
+            unreachable;
+        }
+        fn unimplPoll(_: *anyopaque, _: *const hal.Signal) bool {
+            unreachable;
+        }
+        fn unimplCopyA(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {
+            unreachable;
+        }
+        fn unimplCopyBA(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {
+            unreachable;
+        }
+        fn unimplCopyH2D(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {
+            unreachable;
+        }
+        fn unimplCopyD2H(_: *anyopaque, _: []u8, _: hal.GpuBuf, _: usize) hal.Error!void {
+            unreachable;
+        }
+        fn unimplAllocSig(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+            unreachable;
+        }
+        fn unimplFreeSig(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn unimplSimd(_: *anyopaque, _: u32) u32 {
+            return 64;
+        }
+        fn unimplGfx(_: *anyopaque, _: u32) u32 {
+            return 100300;
+        }
+        fn unimplBegin(_: *anyopaque, _: hal.QueueHandle, _: *AqlGraph) hal.Error!void {
+            unreachable;
+        }
+        fn unimplEnd(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {
+            unreachable;
+        }
+        fn unimplReplay(_: *anyopaque, _: hal.QueueHandle, _: *const AqlGraph, _: ?*hal.Signal) hal.Error!void {
+            unreachable;
+        }
+    };
+
+    var mock = MockHal{ .allocator = std.testing.allocator };
+    const vt = hal.DeviceHAL.VTable{
+        .initDevices = MockHal.unimplInit,
+        .deinit = MockHal.unimplDeinit,
+        .allocMem = MockHal.allocMem,
+        .importDmabuf = MockHal.unimplImport,
+        .freeMem = MockHal.freeMem,
+        .enablePeerAccess = MockHal.unimplPeer,
+        .loadHsaco = MockHal.unimplLoad,
+        .getKernel = MockHal.unimplKernel,
+        .createQueue = MockHal.unimplCreateQ,
+        .destroyQueue = MockHal.unimplDestroyQ,
+        .submitKernel = MockHal.unimplSubmit,
+        .submitKernelEx = MockHal.unimplSubmitEx,
+        .flushQueue = MockHal.unimplFlush,
+        .submitBarrier = MockHal.unimplBarrier,
+        .waitSignal = MockHal.unimplWait,
+        .pollSignal = MockHal.unimplPoll,
+        .submitCopyAsync = MockHal.unimplCopyA,
+        .submitCopyBatchAsync = MockHal.unimplCopyBA,
+        .copyH2D = MockHal.unimplCopyH2D,
+        .copyD2H = MockHal.unimplCopyD2H,
+        .allocSignal = MockHal.unimplAllocSig,
+        .freeSignal = MockHal.unimplFreeSig,
+        .simdCount = MockHal.unimplSimd,
+        .gfxTarget = MockHal.unimplGfx,
+        .beginGraphCapture = MockHal.unimplBegin,
+        .endGraphCapture = MockHal.unimplEnd,
+        .replayGraph = MockHal.unimplReplay,
+    };
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &vt };
+
+    const Cache = AqlGraphCache(u32, 2, 4096);
+    var cache: Cache = .{};
+    defer cache.deinit();
+
+    var hit = false;
+    const e1 = try cache.acquire(std.testing.allocator, dev, 0, 10, &hit);
+    try std.testing.expect(!hit);
+    _ = try e1.graph.allocKernarg(128);
+    try std.testing.expectEqual(@as(usize, 1), mock.alloc_calls);
+
+    const e2 = try cache.acquire(std.testing.allocator, dev, 0, 20, &hit);
+    try std.testing.expect(!hit);
+    try std.testing.expectEqual(@as(usize, 2), mock.alloc_calls);
+
+    // Hit key 10 so key 20 becomes LRU
+    const e1_hit = try cache.acquire(std.testing.allocator, dev, 0, 10, &hit);
+    try std.testing.expect(hit);
+    try std.testing.expectEqual(e1, e1_hit);
+
+    // Acquire key 30 -> evicts key 20, reuses e2 via reset() without allocMem/freeMem
+    const e3 = try cache.acquire(std.testing.allocator, dev, 0, 30, &hit);
+    try std.testing.expect(!hit);
+    try std.testing.expectEqual(e2, e3);
+    try std.testing.expectEqual(@as(usize, 2), mock.alloc_calls);
+    try std.testing.expectEqual(@as(usize, 0), mock.free_calls);
+
+    // Invalidate e1 -> keeps BO, reuses on next acquire
+    cache.invalidate(e1);
+    const e4 = try cache.acquire(std.testing.allocator, dev, 0, 40, &hit);
+    try std.testing.expect(!hit);
+    try std.testing.expectEqual(e1, e4);
+    try std.testing.expectEqual(@as(usize, 0), e4.graph.kernarg_pos);
+    try std.testing.expectEqual(@as(usize, 2), mock.alloc_calls);
+    try std.testing.expectEqual(@as(usize, 0), mock.free_calls);
+
+    cache.deinit();
+    try std.testing.expectEqual(@as(usize, 2), mock.free_calls);
 }

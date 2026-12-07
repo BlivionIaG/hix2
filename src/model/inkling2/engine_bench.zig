@@ -33,205 +33,205 @@ pub fn runSchedulerBenchSuite(
         }, p3_k, bk, vk);
         defer eng.deinit();
 
-    const free_at_start = eng.m.pager.freeBlocksRemaining(5);
+        const free_at_start = eng.m.pager.freeBlocksRemaining(5);
 
-    // Build shared 256-token system prompt + distinct 16-token suffixes -> total 272 tokens
-    const prefix_len: usize = 256;
-    const total_len: usize = 272;
-    var prompt_a: [total_len]u32 = undefined;
-    var prompt_b: [total_len]u32 = undefined;
-    for (0..total_len) |i| {
-        const base: u32 = @intCast((i * 17 + 42) % (decode.VOCAB_SIZE - 16) + 8);
-        prompt_a[i] = base;
-        prompt_b[i] = if (i < prefix_len) base else @intCast((i * 31 + 199) % (decode.VOCAB_SIZE - 16) + 8);
-    }
+        // Build shared 256-token system prompt + distinct 16-token suffixes -> total 272 tokens
+        const prefix_len: usize = 256;
+        const total_len: usize = 272;
+        var prompt_a: [total_len]u32 = undefined;
+        var prompt_b: [total_len]u32 = undefined;
+        for (0..total_len) |i| {
+            const base: u32 = @intCast((i * 17 + 42) % (decode.VOCAB_SIZE - 16) + 8);
+            prompt_a[i] = base;
+            prompt_b[i] = if (i < prefix_len) base else @intCast((i * 31 + 199) % (decode.VOCAB_SIZE - 16) + 8);
+        }
 
-    // 1. Cold solo reference for prompt_b (zero prefix cache yet!)
-    var cold_b = std.ArrayList(u32).empty;
-    defer cold_b.deinit(allocator);
-    {
-        const id_b = try eng.enqueue(&prompt_b, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
+        // 1. Cold solo reference for prompt_b (zero prefix cache yet!)
+        var cold_b = std.ArrayList(u32).empty;
+        defer cold_b.deinit(allocator);
+        {
+            const id_b = try eng.enqueue(&prompt_b, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
+            while (try eng.step()) {
+                const ds = try eng.takeDeltas(allocator);
+                defer allocator.free(ds);
+                for (ds) |d| {
+                    if (d.req_id == id_b) try cold_b.append(allocator, d.token_id);
+                }
+            }
+            eng.clearRadixCache();
+        }
+        try std.testing.expectEqual(@as(usize, 6), cold_b.items.len);
+
+        // 2. Warm prompt_a to populate RadixTree, verify solo warm parity on prompt_b,
+        //    then re-warm prompt_a and fire 4 concurrent prompt_b clones verifying RadixTree hit,
+        //    exact token parity vs cold_b, and L3 shared-prefix decode!
+        {
+            var warm_a0 = std.ArrayList(u32).empty;
+            defer warm_a0.deinit(allocator);
+            const id_a0 = try eng.enqueue(&prompt_a, &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);
+            while (try eng.step()) {
+                const ds = try eng.takeDeltas(allocator);
+                defer allocator.free(ds);
+                for (ds) |d| {
+                    if (d.req_id == id_a0) try warm_a0.append(allocator, d.token_id);
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 4), warm_a0.items.len);
+
+            var warm_solo_b = std.ArrayList(u32).empty;
+            defer warm_solo_b.deinit(allocator);
+            const hits_s0 = eng.total_radix_hits;
+            const id_sb = try eng.enqueue(&prompt_b, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
+            while (try eng.step()) {
+                const ds = try eng.takeDeltas(allocator);
+                defer allocator.free(ds);
+                for (ds) |d| {
+                    if (d.req_id == id_sb) try warm_solo_b.append(allocator, d.token_id);
+                }
+            }
+            const solo_hit = eng.total_radix_hits > hits_s0;
+            const solo_eq = std.mem.eql(u32, warm_solo_b.items, cold_b.items);
+            if (!solo_hit or !solo_eq) {
+                try out.print("[DIAG] sched_radix_solo_b: hit={} eq={} cold={any} solo={any}\n", .{
+                    solo_hit, solo_eq, cold_b.items, warm_solo_b.items,
+                });
+                try out.flush();
+                return error.VerificationFailed;
+            }
+            eng.clearRadixCache();
+
+            var warm_a = std.ArrayList(u32).empty;
+            defer warm_a.deinit(allocator);
+            const id_a = try eng.enqueue(&prompt_a, &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);
+            while (try eng.step()) {
+                const ds = try eng.takeDeltas(allocator);
+                defer allocator.free(ds);
+                for (ds) |d| {
+                    if (d.req_id == id_a) try warm_a.append(allocator, d.token_id);
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 4), warm_a.items.len);
+        }
+
+        var ts0: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &ts0);
+
+        const hits_before = eng.total_radix_hits;
+        var batch_ids: [4]u64 = undefined;
+        var batch_toks: [4]std.ArrayList(u32) = .{
+            std.ArrayList(u32).empty,
+            std.ArrayList(u32).empty,
+            std.ArrayList(u32).empty,
+            std.ArrayList(u32).empty,
+        };
+        defer for (&batch_toks) |*bt| bt.deinit(allocator);
+
+        for (0..4) |bi| {
+            batch_ids[bi] = try eng.enqueue(&prompt_b, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
+        }
         while (try eng.step()) {
             const ds = try eng.takeDeltas(allocator);
             defer allocator.free(ds);
             for (ds) |d| {
-                if (d.req_id == id_b) try cold_b.append(allocator, d.token_id);
+                for (0..4) |bi| {
+                    if (d.req_id == batch_ids[bi]) try batch_toks[bi].append(allocator, d.token_id);
+                }
             }
         }
+        var ts1: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &ts1);
+        const ms = @as(f64, @floatFromInt((@as(i128, ts1.sec) * 1_000_000_000 + ts1.nsec) - (@as(i128, ts0.sec) * 1_000_000_000 + ts0.nsec))) / 1.0e6;
+
+        const hits_after = eng.total_radix_hits;
+        if (hits_after < hits_before + 4) return error.VerificationFailed;
+        var any_rag_fail = false;
+        for (0..4) |bi| {
+            if (!std.mem.eql(u32, batch_toks[bi].items, cold_b.items)) {
+                any_rag_fail = true;
+                try out.print("FAIL sched_radix_parity stream {d}: cold={any} batch={any}\n", .{
+                    bi, cold_b.items, batch_toks[bi].items,
+                });
+            }
+        }
+        if (any_rag_fail) return error.VerificationFailed;
+
         eng.clearRadixCache();
-    }
-    try std.testing.expectEqual(@as(usize, 6), cold_b.items.len);
-
-    // 2. Warm prompt_a to populate RadixTree, verify solo warm parity on prompt_b,
-    //    then re-warm prompt_a and fire 4 concurrent prompt_b clones verifying RadixTree hit,
-    //    exact token parity vs cold_b, and L3 shared-prefix decode!
-    {
-        var warm_a0 = std.ArrayList(u32).empty;
-        defer warm_a0.deinit(allocator);
-        const id_a0 = try eng.enqueue(&prompt_a, &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);
-        while (try eng.step()) {
-            const ds = try eng.takeDeltas(allocator);
-            defer allocator.free(ds);
-            for (ds) |d| {
-                if (d.req_id == id_a0) try warm_a0.append(allocator, d.token_id);
-            }
+        const d0_def = eng.m.packed_experts[0].desc_w13;
+        if (d0_def.w_i3_i8_va != 0 or d0_def.w_i4_i8_va != 0 or d0_def.w_i2_i8_va != 0 or d0_def.row_scale_i8_va == 0 or eng.m.moe_prefill_fp16) {
+            return error.VerificationFailed;
         }
-        try std.testing.expectEqual(@as(usize, 4), warm_a0.items.len);
-
-        var warm_solo_b = std.ArrayList(u32).empty;
-        defer warm_solo_b.deinit(allocator);
-        const hits_s0 = eng.total_radix_hits;
-        const id_sb = try eng.enqueue(&prompt_b, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
-        while (try eng.step()) {
-            const ds = try eng.takeDeltas(allocator);
-            defer allocator.free(ds);
-            for (ds) |d| {
-                if (d.req_id == id_sb) try warm_solo_b.append(allocator, d.token_id);
-            }
+        const free_at_end = eng.m.pager.freeBlocksRemaining(5);
+        if (free_at_end != free_at_start) {
+            try out.print("FAIL sched KV block leak: start={d} end={d}\n", .{ free_at_start, free_at_end });
+            return error.VerificationFailed;
         }
-        const solo_hit = eng.total_radix_hits > hits_s0;
-        const solo_eq = std.mem.eql(u32, warm_solo_b.items, cold_b.items);
-        if (!solo_hit or !solo_eq) {
-            try out.print("[DIAG] sched_radix_solo_b: hit={} eq={} cold={any} solo={any}\n", .{
-                solo_hit, solo_eq, cold_b.items, warm_solo_b.items,
+
+        try out.print(
+            "[PASS] continuous_batch_sched (4x concurrent radix-hit P=256->272 gen=6): exact_parity=24/24 radix_hits={d} saved_tok={d} wall={d:.2} ms kv_leaks=0 hazards_avoided={d}\n",
+            .{ hits_after - hits_before, eng.total_prefill_tokens_saved, ms, eng.hazards.hazards_avoided },
+        );
+
+        // -----------------------------------------------------------------------
+        // Gate S1: Ragged Prefill + Decode Fusion Parity (2x decode + P=128 prefill)
+        // -----------------------------------------------------------------------
+        {
+            eng.clearRadixCache();
+            var p_rag: [128]u32 = undefined;
+            for (0..128) |i| p_rag[i] = @intCast((i * 23 + 311) % (decode.VOCAB_SIZE - 16) + 8);
+            var cold_rag = std.ArrayList(u32).empty;
+            defer cold_rag.deinit(allocator);
+            const cold_rid = try eng.enqueue(&p_rag, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
+            while (try eng.step()) {
+                const ds = try eng.takeDeltas(allocator);
+                defer allocator.free(ds);
+                for (ds) |d| {
+                    if (d.req_id == cold_rid) try cold_rag.append(allocator, d.token_id);
+                }
+            }
+            eng.clearRadixCache();
+
+            var d1_toks: [32]u32 = undefined;
+            var d2_toks: [32]u32 = undefined;
+            for (0..32) |i| {
+                d1_toks[i] = @intCast((i * 11 + 501) % (decode.VOCAB_SIZE - 16) + 8);
+                d2_toks[i] = @intCast((i * 13 + 701) % (decode.VOCAB_SIZE - 16) + 8);
+            }
+            const d1_id = try eng.enqueue(&d1_toks, &.{}, .{ .max_tokens = 12, .temperature = 0.0 }, null);
+            const d2_id = try eng.enqueue(&d2_toks, &.{}, .{ .max_tokens = 12, .temperature = 0.0 }, null);
+            while (eng.slots[0].phase != .decoding or eng.slots[1].phase != .decoding) {
+                if (!try eng.step()) break;
+                const ds = try eng.takeDeltas(allocator);
+                allocator.free(ds);
+            }
+
+            const rag_before = eng.total_ragged_steps;
+            const rag_id = try eng.enqueue(&p_rag, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
+            var got_rag = std.ArrayList(u32).empty;
+            defer got_rag.deinit(allocator);
+            while (try eng.step()) {
+                const ds = try eng.takeDeltas(allocator);
+                defer allocator.free(ds);
+                for (ds) |d| {
+                    if (d.req_id == rag_id) try got_rag.append(allocator, d.token_id);
+                }
+            }
+            _ = d1_id;
+            _ = d2_id;
+
+            eng.clearRadixCache();
+            if (eng.total_ragged_steps <= rag_before) {
+                try out.print("FAIL Gate S1: expected ragged_steps > {d}, got {d}\n", .{ rag_before, eng.total_ragged_steps });
+                return error.VerificationFailed;
+            }
+            if (!std.mem.eql(u32, got_rag.items, cold_rag.items)) {
+                try out.print("FAIL Gate S1 ragged_fusion_parity: cold={any} got={any}\n", .{ cold_rag.items, got_rag.items });
+                return error.VerificationFailed;
+            }
+            if (eng.m.pager.freeBlocksRemaining(5) != free_at_start) return error.VerificationFailed;
+            try out.print("[PASS] Gate S1 ragged_fusion_parity (D=2+P=128): ragged_steps={d} exact_parity=6/6 kv_leaks=0\n", .{
+                eng.total_ragged_steps - rag_before,
             });
-            try out.flush();
-            return error.VerificationFailed;
         }
-        eng.clearRadixCache();
-
-        var warm_a = std.ArrayList(u32).empty;
-        defer warm_a.deinit(allocator);
-        const id_a = try eng.enqueue(&prompt_a, &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);
-        while (try eng.step()) {
-            const ds = try eng.takeDeltas(allocator);
-            defer allocator.free(ds);
-            for (ds) |d| {
-                if (d.req_id == id_a) try warm_a.append(allocator, d.token_id);
-            }
-        }
-        try std.testing.expectEqual(@as(usize, 4), warm_a.items.len);
-    }
-
-    var ts0: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts0);
-
-    const hits_before = eng.total_radix_hits;
-    var batch_ids: [4]u64 = undefined;
-    var batch_toks: [4]std.ArrayList(u32) = .{
-        std.ArrayList(u32).empty,
-        std.ArrayList(u32).empty,
-        std.ArrayList(u32).empty,
-        std.ArrayList(u32).empty,
-    };
-    defer for (&batch_toks) |*bt| bt.deinit(allocator);
-
-    for (0..4) |bi| {
-        batch_ids[bi] = try eng.enqueue(&prompt_b, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
-    }
-    while (try eng.step()) {
-        const ds = try eng.takeDeltas(allocator);
-        defer allocator.free(ds);
-        for (ds) |d| {
-            for (0..4) |bi| {
-                if (d.req_id == batch_ids[bi]) try batch_toks[bi].append(allocator, d.token_id);
-            }
-        }
-    }
-    var ts1: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts1);
-    const ms = @as(f64, @floatFromInt((@as(i128, ts1.sec) * 1_000_000_000 + ts1.nsec) - (@as(i128, ts0.sec) * 1_000_000_000 + ts0.nsec))) / 1.0e6;
-
-    const hits_after = eng.total_radix_hits;
-    if (hits_after < hits_before + 4) return error.VerificationFailed;
-    var any_rag_fail = false;
-    for (0..4) |bi| {
-        if (!std.mem.eql(u32, batch_toks[bi].items, cold_b.items)) {
-            any_rag_fail = true;
-            try out.print("FAIL sched_radix_parity stream {d}: cold={any} batch={any}\n", .{
-                bi, cold_b.items, batch_toks[bi].items,
-            });
-        }
-    }
-    if (any_rag_fail) return error.VerificationFailed;
-
-    eng.clearRadixCache();
-    const d0_def = eng.m.packed_experts[0].desc_w13;
-    if (d0_def.w_i3_i8_va != 0 or d0_def.w_i4_i8_va != 0 or d0_def.w_i2_i8_va != 0 or d0_def.row_scale_i8_va == 0 or eng.m.moe_prefill_fp16) {
-        return error.VerificationFailed;
-    }
-    const free_at_end = eng.m.pager.freeBlocksRemaining(5);
-    if (free_at_end != free_at_start) {
-        try out.print("FAIL sched KV block leak: start={d} end={d}\n", .{ free_at_start, free_at_end });
-        return error.VerificationFailed;
-    }
-
-    try out.print(
-        "[PASS] continuous_batch_sched (4x concurrent radix-hit P=256->272 gen=6): exact_parity=24/24 radix_hits={d} saved_tok={d} wall={d:.2} ms kv_leaks=0 hazards_avoided={d}\n",
-        .{ hits_after - hits_before, eng.total_prefill_tokens_saved, ms, eng.hazards.hazards_avoided },
-    );
-
-    // -----------------------------------------------------------------------
-    // Gate S1: Ragged Prefill + Decode Fusion Parity (2x decode + P=128 prefill)
-    // -----------------------------------------------------------------------
-    {
-        eng.clearRadixCache();
-        var p_rag: [128]u32 = undefined;
-        for (0..128) |i| p_rag[i] = @intCast((i * 23 + 311) % (decode.VOCAB_SIZE - 16) + 8);
-        var cold_rag = std.ArrayList(u32).empty;
-        defer cold_rag.deinit(allocator);
-        const cold_rid = try eng.enqueue(&p_rag, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
-        while (try eng.step()) {
-            const ds = try eng.takeDeltas(allocator);
-            defer allocator.free(ds);
-            for (ds) |d| {
-                if (d.req_id == cold_rid) try cold_rag.append(allocator, d.token_id);
-            }
-        }
-        eng.clearRadixCache();
-
-        var d1_toks: [32]u32 = undefined;
-        var d2_toks: [32]u32 = undefined;
-        for (0..32) |i| {
-            d1_toks[i] = @intCast((i * 11 + 501) % (decode.VOCAB_SIZE - 16) + 8);
-            d2_toks[i] = @intCast((i * 13 + 701) % (decode.VOCAB_SIZE - 16) + 8);
-        }
-        const d1_id = try eng.enqueue(&d1_toks, &.{}, .{ .max_tokens = 12, .temperature = 0.0 }, null);
-        const d2_id = try eng.enqueue(&d2_toks, &.{}, .{ .max_tokens = 12, .temperature = 0.0 }, null);
-        while (eng.slots[0].phase != .decoding or eng.slots[1].phase != .decoding) {
-            if (!try eng.step()) break;
-            const ds = try eng.takeDeltas(allocator);
-            allocator.free(ds);
-        }
-
-        const rag_before = eng.total_ragged_steps;
-        const rag_id = try eng.enqueue(&p_rag, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
-        var got_rag = std.ArrayList(u32).empty;
-        defer got_rag.deinit(allocator);
-        while (try eng.step()) {
-            const ds = try eng.takeDeltas(allocator);
-            defer allocator.free(ds);
-            for (ds) |d| {
-                if (d.req_id == rag_id) try got_rag.append(allocator, d.token_id);
-            }
-        }
-        _ = d1_id;
-        _ = d2_id;
-
-        eng.clearRadixCache();
-        if (eng.total_ragged_steps <= rag_before) {
-            try out.print("FAIL Gate S1: expected ragged_steps > {d}, got {d}\n", .{ rag_before, eng.total_ragged_steps });
-            return error.VerificationFailed;
-        }
-        if (!std.mem.eql(u32, got_rag.items, cold_rag.items)) {
-            try out.print("FAIL Gate S1 ragged_fusion_parity: cold={any} got={any}\n", .{ cold_rag.items, got_rag.items });
-            return error.VerificationFailed;
-        }
-        if (eng.m.pager.freeBlocksRemaining(5) != free_at_start) return error.VerificationFailed;
-        try out.print("[PASS] Gate S1 ragged_fusion_parity (D=2+P=128): ragged_steps={d} exact_parity=6/6 kv_leaks=0\n", .{
-            eng.total_ragged_steps - rag_before,
-        });
-    }
     }
 
     // -----------------------------------------------------------------------
@@ -688,4 +688,3 @@ pub fn runServerLoopbackSelfTest(
         .{ bound_port, engine.total_vision_calls, engine.total_vcn_decodes, engine.total_requests_cancelled },
     );
 }
-
