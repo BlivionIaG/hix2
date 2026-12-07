@@ -1,6 +1,6 @@
 # `hix2` User and Operator Manual
 
-`hix2` is a zero-ROCm bare-metal inference engine for AMD RDNA2 (`gfx1030`–`gfx1036`) and RDNA3 (`gfx1100`–`gfx1103`, experimental) GPUs, with x86_64 CPU SIMD support for diagnostics.
+`hix2` is a zero-ROCm bare-metal inference engine for AMD RDNA2 (`gfx1030`–`gfx1036`) and RDNA3 (`gfx1100`–`gfx1103`, experimental, verified on `gfx1100`) GPUs, with x86_64 CPU SIMD support for diagnostics.
 It serves **Inkling-2-Mini**, **Qwen4**, and **LFM3-Omni** over an OpenAI- and Anthropic-compatible HTTP/SSE API with no ROCm runtime libraries required.
 
 ```mermaid
@@ -234,7 +234,7 @@ Run diagnostic or benchmark suites via `hix2 test <suite...> [options]` or `hix2
 | `test qwen4`, `qwen4-e2e`, `qwen4-vision`, `qwen4-megakernel`, `qwen4-tp`, `real-qwen4` | Qwen4 kernel, E2E, vision (`--model <local-hf-dir>`), megakernel, TP (`--gpus <id,id,...>`), and real-weight suites | `--gpus`, `--model`, `--golden-dir`, `--max-seq-len`, `--kv-cache` |
 | `test lfm3` | LFM3-Omni kernel ops and golden fixture verification (golden checks require both `--model` and a golden dir; omitted if `--model` is unset) | `--gpus`, `--backend`, `--model`, `--*-golden-dir` |
 | `test vektor1` | Vektor-1 CPU SIMD self-tests and decode microbenchmark (no GPU required) | `--cpu-isa`, `--cpu-threads` |
-| `bench attn`, `decode-l3`, `sched`, `16k1k` | Fixed-workload attention, shared-prefix decode, scheduler, and 16K/1K throughput benchmarks | `--gpus` |
+| `bench attn`, `decode-l3`, `sched`, `16k1k` | Fixed workloads: `attn` (`16K`/`32K`/`128K`, 5 iters), `decode-l3` (`16K`–`128K`, 10 iters), `sched` (`2K` context), `16k1k` (`16,384` prefill + `1,024` decode) | `--gpus` |
 | `bench lfm3` | LFM3 prefill/decode latency and per-op breakdown benchmark | `--model`, `--prefill-len`, `--iters`, `--profile`, `--backend`, `--gpus` |
 
 ---
