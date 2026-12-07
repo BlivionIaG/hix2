@@ -196,8 +196,8 @@ __device__ __forceinline__ void hix2_qwen4_qsa_gate_store_w32(
     for (int p_i = 0; p_i < 4; ++p_i) {
         float g0, g1;
         hix2_unpack_h2_word(gw[p_i], g0, g1);
-        const float sig0 = __builtin_amdgcn_rcpf(1.0f + expf(-g0));
-        const float sig1 = __builtin_amdgcn_rcpf(1.0f + expf(-g1));
+        const float sig0 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g0 * HIX2_LOG2E));
+        const float sig1 = __builtin_amdgcn_rcpf(1.0f + hw_exp2_f32(-g1 * HIX2_LOG2E));
         ow[p_i] = hix2_pack_h2_bits((acc[2 * p_i + 0] * inv_l) * sig0, (acc[2 * p_i + 1] * inv_l) * sig1);
     }
     reinterpret_cast<G_PTR(uint4)>(reinterpret_cast<G_PTR(uint16_t)>(out_va) + q_elem_off)[lane] =
@@ -342,6 +342,7 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_core_impl(
                         if (s_valid[ti] == 0u) continue;
                         const float score_l2 = hix2_qwen4_qsa_qk_fp16_score_l2_w32(
                             q4, s_kv.fp16.k[ti][lane], attn_scale);
+                        __builtin_amdgcn_sched_barrier(0);
                         hix2_qwen4_qsa_online_accum_fp16_w32(
                             score_l2, s_kv.fp16.v[ti][lane], m_i_log2, l_i, acc);
                     }
@@ -351,6 +352,7 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_core_impl(
                         if (s_valid[ti] == 0u) continue;
                         const float score_l2 = hix2_qwen4_qsa_qk_i8_score_l2_w32(
                             q4, s_kv.i8.k_i8[ti][lane], s_kv.i8.k_meta[ti][grp], attn_scale);
+                        __builtin_amdgcn_sched_barrier(0);
                         hix2_qwen4_qsa_online_accum_i8_w32(
                             score_l2, s_kv.i8.v_i8[ti][lane], s_kv.i8.v_meta[ti][grp], m_i_log2, l_i, acc);
                     }
