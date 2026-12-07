@@ -1,9 +1,19 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
+const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../hal/hal.zig");
 const vpage = @import("vpage.zig");
 const KvPagerMod = @import("kv_pager.zig");
+
+pub const BLIT_DESC_RING_CAP: usize = 8192;
+pub const DISK_WAVE_QD: usize = vpage.DirectIoRing.WAVE_QD;
+
+comptime {
+    if (@sizeOf(abi.Hix2BlitDesc) != 32) @compileError("Hix2BlitDesc must be 32 bytes");
+    if (@sizeOf(abi.Hix2BlitBatchArgs) != 24) @compileError("Hix2BlitBatchArgs must be 24 bytes");
+}
 
 pub const KvOffloadConfig = struct {
     dev_idx: u32 = 0,
@@ -28,9 +38,15 @@ pub const KvOffloadStats = struct {
     bytes_disk_read: u64 = 0,
 };
 
+pub const BatchKind = enum(u8) {
+    promote_h2d,
+    evict_d2h,
+};
+
 pub const PendingBatch = struct {
     sig: hal.Signal,
     slot_count: usize,
+    kind: BatchKind = .promote_h2d,
 };
 
 pub const SwappedSeq = struct {
@@ -40,8 +56,9 @@ pub const SwappedSeq = struct {
 };
 
 /// 3-tier KV-cache offload store (VRAM <-> Pinned Host RAM <-> Disk) backed by `q_copy` async DMA
-/// and hardware cross-queue barriers on `q_compute`. Each slot stores one block-set across all
-/// tracked full-attention layers (`num_tracked_layers * block_bytes`, 256 B aligned).
+/// (`hix2_blit_batch`), hardware cross-queue barriers on `q_compute`, and batched `O_DIRECT` + `io_uring`
+/// Tier-3 disk I/O. Each slot stores one block-set across all tracked full-attention layers
+/// (`num_tracked_layers * block_bytes`, 4 KiB aligned).
 pub const KvOffloadStore = struct {
     allocator: std.mem.Allocator,
     device: ?hal.DeviceHAL,
@@ -54,15 +71,22 @@ pub const KvOffloadStore = struct {
     max_disk_slots: usize,
 
     ram_buf: ?hal.GpuBuf = null,
-    host_ram_emu: ?[]u8 = null,
+    host_ram_emu: ?[]align(vpage.DISK_ALIGN) u8 = null,
     emu_layer_vram: ?[][]u8 = null,
 
+    blit_desc_buf: ?hal.GpuBuf = null,
+    blit_desc_pos: usize = 0,
+    pending_promote_descs: std.ArrayList(abi.Hix2BlitDesc) = .empty,
+
     disk_fd: ?linux.fd_t = null,
+    disk_direct: bool = false,
     owns_disk_fd: bool = false,
     owned_disk_path_z: ?[:0]u8 = null,
+    io_ring: vpage.DirectIoRing,
 
     ram_free: []u32,
     ram_free_len: usize,
+    ram_d2h_inflight: []u16,
     disk_free: []u32,
     disk_free_len: usize,
 
@@ -80,8 +104,9 @@ pub const KvOffloadStore = struct {
         if (cfg.num_tracked_layers == 0 or cfg.num_ram_slots == 0) return error.InvalidArgs;
         if (device != null and q_copy == null) return error.InvalidGpu;
 
-        const slot_bytes = std.mem.alignForward(usize, cfg.num_tracked_layers * cfg.block_bytes, 256);
+        const slot_bytes = vpage.alignDiskSize(cfg.num_tracked_layers * cfg.block_bytes);
         var fd_opt: ?linux.fd_t = cfg.disk_fd;
+        var disk_direct = false;
         var owns_fd = false;
         var path_z_opt: ?[:0]u8 = null;
         errdefer {
@@ -98,9 +123,9 @@ pub const KvOffloadStore = struct {
                 const pz = try allocator.allocSentinel(u8, dp.len, 0);
                 path_z_opt = pz;
                 @memcpy(pz, dp);
-                const rc = linux.open(pz.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
-                if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
-                fd_opt = @intCast(rc);
+                const opened = try vpage.openDirectOrBuffered(pz.ptr);
+                fd_opt = opened.fd;
+                disk_direct = opened.direct;
                 owns_fd = true;
             }
         }
@@ -117,6 +142,10 @@ pub const KvOffloadStore = struct {
             ram_free[i] = @intCast(cfg.num_ram_slots - 1 - i);
         }
 
+        const ram_d2h_inflight = try allocator.alloc(u16, cfg.num_ram_slots);
+        errdefer allocator.free(ram_d2h_inflight);
+        @memset(ram_d2h_inflight, 0);
+
         const disk_free = try allocator.alloc(u32, max_disk);
         errdefer allocator.free(disk_free);
         for (0..max_disk) |i| {
@@ -124,14 +153,34 @@ pub const KvOffloadStore = struct {
         }
 
         var ram_buf_opt: ?hal.GpuBuf = null;
-        var host_ram_emu_opt: ?[]u8 = null;
+        var blit_desc_buf_opt: ?hal.GpuBuf = null;
+        var host_ram_emu_opt: ?[]align(vpage.DISK_ALIGN) u8 = null;
         const ram_total_bytes = cfg.num_ram_slots * slot_bytes;
         if (device) |dev| {
             ram_buf_opt = try dev.allocMem(cfg.dev_idx, ram_total_bytes, .host_pinned);
+            errdefer if (ram_buf_opt) |rb| dev.freeMem(rb);
+            blit_desc_buf_opt = try dev.allocMem(cfg.dev_idx, BLIT_DESC_RING_CAP * @sizeOf(abi.Hix2BlitDesc), .host_pinned);
         } else {
-            const emu = try allocator.alloc(u8, ram_total_bytes);
+            const emu = try allocator.alignedAlloc(u8, .fromByteUnits(vpage.DISK_ALIGN), ram_total_bytes);
             @memset(emu, 0);
             host_ram_emu_opt = emu;
+        }
+        errdefer {
+            if (device) |dev| {
+                if (blit_desc_buf_opt) |bdb| dev.freeMem(bdb);
+                if (ram_buf_opt) |rb| dev.freeMem(rb);
+            } else {
+                if (host_ram_emu_opt) |hr| allocator.free(hr);
+            }
+        }
+
+        var io_ring = vpage.DirectIoRing.init(allocator);
+        if (has_disk) {
+            if (ram_buf_opt) |rb| {
+                if (rb.host_ptr) |hp| io_ring.registerBuffer(hp, ram_total_bytes);
+            } else if (host_ram_emu_opt) |hr| {
+                io_ring.registerBuffer(hr.ptr, ram_total_bytes);
+            }
         }
 
         return .{
@@ -146,11 +195,15 @@ pub const KvOffloadStore = struct {
             .max_disk_slots = max_disk,
             .ram_buf = ram_buf_opt,
             .host_ram_emu = host_ram_emu_opt,
+            .blit_desc_buf = blit_desc_buf_opt,
             .disk_fd = fd_opt,
+            .disk_direct = disk_direct,
             .owns_disk_fd = owns_fd,
             .owned_disk_path_z = path_z_opt,
+            .io_ring = io_ring,
             .ram_free = ram_free,
             .ram_free_len = cfg.num_ram_slots,
+            .ram_d2h_inflight = ram_d2h_inflight,
             .disk_free = disk_free,
             .disk_free_len = max_disk,
         };
@@ -158,8 +211,10 @@ pub const KvOffloadStore = struct {
 
     pub fn deinit(self: *KvOffloadStore) void {
         self.drainAll() catch {};
+        self.pending_promote_descs.deinit(self.allocator);
         self.pending_batches.deinit(self.allocator);
         self.pending_slots.deinit(self.allocator);
+        self.io_ring.deinit();
         if (self.owns_disk_fd) {
             if (self.disk_fd) |fd| _ = linux.close(fd);
         }
@@ -168,11 +223,13 @@ pub const KvOffloadStore = struct {
             self.allocator.free(pz);
         }
         if (self.device) |dev| {
+            if (self.blit_desc_buf) |bdb| dev.freeMem(bdb);
             if (self.ram_buf) |rb| dev.freeMem(rb);
         } else {
             if (self.host_ram_emu) |hr| self.allocator.free(hr);
         }
         self.allocator.free(self.disk_free);
+        self.allocator.free(self.ram_d2h_inflight);
         self.allocator.free(self.ram_free);
     }
 
@@ -213,7 +270,15 @@ pub const KvOffloadStore = struct {
     fn reclaimFrontBatch(self: *KvOffloadStore, dev: hal.DeviceHAL) void {
         const batch = self.pending_batches.orderedRemove(0);
         for (0..batch.slot_count) |si| {
-            self.freeRamSlot(self.pending_slots.items[si]);
+            const slot = self.pending_slots.items[si];
+            switch (batch.kind) {
+                .promote_h2d => self.freeRamSlot(slot),
+                .evict_d2h => {
+                    if (slot < self.num_ram_slots and self.ram_d2h_inflight[slot] > 0) {
+                        self.ram_d2h_inflight[slot] -= 1;
+                    }
+                },
+            }
         }
         if (batch.slot_count > 0) {
             const rem = self.pending_slots.items.len - batch.slot_count;
@@ -240,14 +305,24 @@ pub const KvOffloadStore = struct {
         }
     }
 
+    fn waitRamSlotD2h(self: *KvOffloadStore, ram_slot: u32) !void {
+        if (ram_slot >= self.num_ram_slots or self.ram_d2h_inflight[ram_slot] == 0) return;
+        self.pollCompletions();
+        const dev = self.device orelse return;
+        const q = self.q_copy orelse return error.InvalidGpu;
+        while (self.ram_d2h_inflight[ram_slot] > 0 and self.pending_batches.items.len > 0) {
+            try dev.waitSignal(q, &self.pending_batches.items[0].sig, 30_000_000_000);
+            self.reclaimFrontBatch(dev);
+        }
+    }
+
     pub fn allocRamSlot(self: *KvOffloadStore) !u32 {
         self.pollCompletions();
-        if (self.ram_free_len == 0 and self.pending_batches.items.len > 0) {
-            if (self.device) |dev| {
-                const q = self.q_copy orelse return error.InvalidGpu;
-                try dev.waitSignal(q, &self.pending_batches.items[0].sig, 30_000_000_000);
-                self.reclaimFrontBatch(dev);
-            }
+        while (self.ram_free_len == 0 and self.pending_batches.items.len > 0) {
+            const dev = self.device orelse break;
+            const q = self.q_copy orelse return error.InvalidGpu;
+            try dev.waitSignal(q, &self.pending_batches.items[0].sig, 30_000_000_000);
+            self.reclaimFrontBatch(dev);
         }
         if (self.ram_free_len == 0) return error.OutOfMemory;
         self.ram_free_len -= 1;
@@ -274,8 +349,54 @@ pub const KvOffloadStore = struct {
         self.disk_free_len += 1;
     }
 
-    /// Copies one block-set (`layers.len * block_bytes`) from VRAM to a newly allocated
-    /// pinned Host RAM slot via `q_copy`, waiting for D2H completion before caller frees VRAM.
+    fn submitDescsBatch(
+        self: *KvOffloadStore,
+        descs: []const abi.Hix2BlitDesc,
+        final_signal: ?*hal.Signal,
+    ) !void {
+        if (descs.len == 0) {
+            if (final_signal) |sig| {
+                const dev = self.device orelse return error.InvalidGpu;
+                const q = self.q_copy orelse return error.InvalidGpu;
+                try dev.submitBarrier(q, &.{}, sig);
+            }
+            return;
+        }
+        const dev = self.device orelse return error.InvalidGpu;
+        const q = self.q_copy orelse return error.InvalidGpu;
+        const desc_buf = self.blit_desc_buf orelse return error.OutOfMemory;
+        const hp = desc_buf.host_ptr orelse return error.Unsupported;
+        const ring: [*]abi.Hix2BlitDesc = @ptrCast(@alignCast(hp));
+
+        var pos: usize = 0;
+        while (pos < descs.len) {
+            const take = @min(descs.len - pos, BLIT_DESC_RING_CAP);
+            if (self.blit_desc_pos + take > BLIT_DESC_RING_CAP) {
+                try self.drainAll();
+                self.blit_desc_pos = 0;
+            }
+            const start = self.blit_desc_pos;
+            @memcpy(ring[start .. start + take], descs[pos .. pos + take]);
+            if (comptime builtin.cpu.arch == .x86_64) {
+                asm volatile ("sfence" ::: .{ .memory = true });
+            }
+            const descs_va = desc_buf.va + @as(u64, start) * @sizeOf(abi.Hix2BlitDesc);
+            self.blit_desc_pos = start + take;
+            const is_last = (pos + take == descs.len);
+            try dev.submitCopyBatchAsync(
+                q,
+                descs_va,
+                0,
+                @intCast(take),
+                if (is_last) final_signal else null,
+            );
+            pos += take;
+        }
+    }
+
+    /// Submits a non-blocking batched D2H copy for one block-set (`layers.len * block_bytes`)
+    /// from VRAM to a newly allocated pinned Host RAM slot via 1 `submitCopyBatchAsync` launch
+    /// + 1 completion signal, deferring signal reclamation to `pollCompletions()` / `drainAll()`.
     pub fn offloadBlockSet(
         self: *KvOffloadStore,
         pager: *const KvPagerMod.KvPager,
@@ -287,19 +408,37 @@ pub const KvOffloadStore = struct {
         errdefer self.freeRamSlot(rslot);
 
         if (self.device) |dev| {
-            const q = self.q_copy orelse return error.InvalidGpu;
+            var stack_descs: [64]abi.Hix2BlitDesc = undefined;
+            const heap_descs: ?[]abi.Hix2BlitDesc = if (layers.len > stack_descs.len)
+                try self.allocator.alloc(abi.Hix2BlitDesc, layers.len)
+            else
+                null;
+            defer if (heap_descs) |hd| self.allocator.free(hd);
+            const descs = if (heap_descs) |hd| hd else stack_descs[0..layers.len];
+
             const dst_base = self.ramSlotVa(rslot);
             for (layers, 0..) |fv, fi| {
                 const pb = phys_blocks[fi];
                 if (pb == KvPagerMod.TAP_NONE) return error.InvalidArgs;
-                const src_va = pager.kv_pool_slices[fv].va + @as(u64, pb) * self.block_bytes;
-                const dst_va = dst_base + @as(u64, fi) * self.block_bytes;
-                try dev.submitCopyAsync(q, dst_va, src_va, self.block_bytes, null);
+                descs[fi] = .{
+                    .dst_va = dst_base + @as(u64, fi) * self.block_bytes,
+                    .src_va = pager.kv_pool_slices[fv].va + @as(u64, pb) * self.block_bytes,
+                    .nbytes = self.block_bytes,
+                    .flags = 0,
+                };
             }
             var sig = try dev.allocSignal(self.dev_idx);
-            defer dev.freeSignal(self.dev_idx, sig);
-            try dev.submitBarrier(q, &.{}, &sig);
-            try dev.waitSignal(q, &sig, 30_000_000_000);
+            errdefer dev.freeSignal(self.dev_idx, sig);
+            try self.submitDescsBatch(descs, &sig);
+
+            try self.pending_slots.append(self.allocator, rslot);
+            errdefer _ = self.pending_slots.pop();
+            try self.pending_batches.append(self.allocator, .{
+                .sig = sig,
+                .slot_count = 1,
+                .kind = .evict_d2h,
+            });
+            self.ram_d2h_inflight[rslot] += 1;
         } else {
             const emu = self.emu_layer_vram orelse return error.Unsupported;
             const dst_base = self.ramSlotSlice(rslot) orelse return error.Unsupported;
@@ -319,12 +458,19 @@ pub const KvOffloadStore = struct {
 
     pub fn spillRamToDisk(self: *KvOffloadStore, ram_slot: u32) !u32 {
         const fd = self.disk_fd orelse return error.Unsupported;
+        try self.waitRamSlotD2h(ram_slot);
         const rslice = self.ramSlotSlice(ram_slot) orelse return error.InvalidArgs;
         const dslot = try self.allocDiskSlot();
         errdefer self.freeDiskSlot(dslot);
 
         const off = @as(u64, dslot) * self.slot_bytes;
-        try vpage.pwriteExactFd(fd, rslice, off);
+        const op = [_]vpage.DirectIoRing.IoOp{.{
+            .op = .write,
+            .buf = rslice.ptr,
+            .len = rslice.len,
+            .offset = off,
+        }};
+        try self.io_ring.submitAndWaitBatch(fd, &op);
         self.freeRamSlot(ram_slot);
         self.stats.spills_to_disk += 1;
         self.stats.bytes_disk_write += self.slot_bytes;
@@ -338,15 +484,56 @@ pub const KvOffloadStore = struct {
         const rslice = self.ramSlotSlice(rslot) orelse return error.Unsupported;
 
         const off = @as(u64, disk_slot) * self.slot_bytes;
-        try util.common.preadExactFd(fd, rslice, off);
+        const op = [_]vpage.DirectIoRing.IoOp{.{
+            .op = .read,
+            .buf = rslice.ptr,
+            .len = rslice.len,
+            .offset = off,
+        }};
+        try self.io_ring.submitAndWaitBatch(fd, &op);
         self.freeDiskSlot(disk_slot);
         self.stats.loads_from_disk += 1;
         self.stats.bytes_disk_read += self.slot_bytes;
         return rslot;
     }
 
-    /// Enqueues async H2D restoration of one block-set from `ram_slot` into VRAM on `q_copy`.
-    /// Must be followed by `finishPromoteBatch` before `q_compute` reads the restored blocks.
+    pub fn stageDiskSlotsToRam(self: *KvOffloadStore, disk_slots: []const u32, out_ram_slots: []u32) !void {
+        std.debug.assert(disk_slots.len == out_ram_slots.len);
+        if (disk_slots.len == 0) return;
+        const fd = self.disk_fd orelse return error.Unsupported;
+
+        const ops = try self.allocator.alloc(vpage.DirectIoRing.IoOp, disk_slots.len);
+        defer self.allocator.free(ops);
+
+        var allocated: usize = 0;
+        errdefer for (0..allocated) |i| {
+            self.freeRamSlot(out_ram_slots[i]);
+        };
+
+        for (disk_slots, 0..) |dslot, i| {
+            const rslot = try self.allocRamSlot();
+            out_ram_slots[i] = rslot;
+            allocated = i + 1;
+            const rslice = self.ramSlotSlice(rslot) orelse return error.Unsupported;
+            ops[i] = .{
+                .op = .read,
+                .buf = rslice.ptr,
+                .len = rslice.len,
+                .offset = @as(u64, dslot) * self.slot_bytes,
+            };
+        }
+
+        try self.io_ring.submitAndWaitBatch(fd, ops);
+        for (disk_slots) |dslot| {
+            self.freeDiskSlot(dslot);
+            self.stats.loads_from_disk += 1;
+            self.stats.bytes_disk_read += self.slot_bytes;
+        }
+    }
+
+    /// Stages H2D copy descriptors for one block-set from `ram_slot` into VRAM.
+    /// Must be followed by `finishPromoteBatch` to submit 1 `submitCopyBatchAsync` launch
+    /// + 1 completion signal and barrier `q_compute`.
     pub fn enqueuePromoteBlockSet(
         self: *KvOffloadStore,
         pager: *const KvPagerMod.KvPager,
@@ -355,15 +542,17 @@ pub const KvOffloadStore = struct {
         ram_slot: u32,
     ) !void {
         std.debug.assert(layers.len == self.num_tracked_layers and phys_blocks.len == layers.len);
-        if (self.device) |dev| {
-            const q = self.q_copy orelse return error.InvalidGpu;
+        if (self.device != null) {
             const src_base = self.ramSlotVa(ram_slot);
             for (layers, 0..) |fv, fi| {
                 const pb = phys_blocks[fi];
                 if (pb == KvPagerMod.TAP_NONE) return error.InvalidArgs;
-                const dst_va = pager.kv_pool_slices[fv].va + @as(u64, pb) * self.block_bytes;
-                const src_va = src_base + @as(u64, fi) * self.block_bytes;
-                try dev.submitCopyAsync(q, dst_va, src_va, self.block_bytes, null);
+                try self.pending_promote_descs.append(self.allocator, .{
+                    .dst_va = pager.kv_pool_slices[fv].va + @as(u64, pb) * self.block_bytes,
+                    .src_va = src_base + @as(u64, fi) * self.block_bytes,
+                    .nbytes = self.block_bytes,
+                    .flags = 0,
+                });
             }
         } else {
             const emu = self.emu_layer_vram orelse return error.Unsupported;
@@ -380,20 +569,23 @@ pub const KvOffloadStore = struct {
         self.stats.bytes_h2d += layers.len * self.block_bytes;
     }
 
-    /// Emits a zero-CPU-wait hardware barrier on `q_compute` after all queued `q_copy`
-    /// H2D promotions and defers freeing `ram_slots` until the copy signal completes.
+    /// Launches all staged `enqueuePromoteBlockSet` descriptors in 1 `submitCopyBatchAsync` call
+    /// + 1 completion signal, emits a zero-CPU-wait hardware barrier on `q_compute`, and defers
+    /// freeing `ram_slots` until the copy signal completes.
     pub fn finishPromoteBatch(
         self: *KvOffloadStore,
         q_compute: ?hal.QueueHandle,
         ram_slots: []const u32,
     ) !void {
-        if (ram_slots.len == 0) return;
+        if (ram_slots.len == 0 and self.pending_promote_descs.items.len == 0) return;
         if (self.device) |dev| {
-            const qc = self.q_copy orelse return error.InvalidGpu;
             const qcomp = q_compute orelse return error.InvalidGpu;
             var sig = try dev.allocSignal(self.dev_idx);
             errdefer dev.freeSignal(self.dev_idx, sig);
-            try dev.submitBarrier(qc, &.{}, &sig);
+
+            try self.submitDescsBatch(self.pending_promote_descs.items, &sig);
+            self.pending_promote_descs.clearRetainingCapacity();
+
             try dev.submitBarrier(qcomp, &.{sig}, null);
 
             const prev_len = self.pending_slots.items.len;
@@ -402,14 +594,29 @@ pub const KvOffloadStore = struct {
             try self.pending_batches.append(self.allocator, .{
                 .sig = sig,
                 .slot_count = ram_slots.len,
+                .kind = .promote_h2d,
             });
         } else {
+            self.pending_promote_descs.clearRetainingCapacity();
             for (ram_slots) |rs| self.freeRamSlot(rs);
         }
     }
 
+    fn flushStagedD2hAndWait(self: *KvOffloadStore, descs: *std.ArrayList(abi.Hix2BlitDesc)) !void {
+        if (descs.items.len == 0) return;
+        if (self.device) |dev| {
+            const q = self.q_copy orelse return error.InvalidGpu;
+            var sig = try dev.allocSignal(self.dev_idx);
+            defer dev.freeSignal(self.dev_idx, sig);
+            try self.submitDescsBatch(descs.items, &sig);
+            try dev.waitSignal(q, &sig, 30_000_000_000);
+        }
+        descs.clearRetainingCapacity();
+    }
+
     /// Swaps `num_blocks` of an active sequence's full-attention KV blocks out of VRAM into
-    /// Host RAM (spilling to Disk if RAM fills and disk is enabled), then frees `seq_idx` VRAM.
+    /// Host RAM (spilling to Disk if RAM fills and disk is enabled) using 1 `submitCopyBatchAsync`
+    /// launch + 1 completion signal, then frees `seq_idx` VRAM.
     pub fn offloadSeqToRam(
         self: *KvOffloadStore,
         allocator: std.mem.Allocator,
@@ -429,6 +636,9 @@ pub const KvOffloadStore = struct {
         errdefer allocator.free(tiers);
         @memset(tiers, .none);
 
+        var staged_descs = std.ArrayList(abi.Hix2BlitDesc).empty;
+        defer staged_descs.deinit(allocator);
+
         var allocated: usize = 0;
         errdefer {
             for (0..allocated) |i| {
@@ -444,14 +654,8 @@ pub const KvOffloadStore = struct {
         for (0..num_blocks) |lb| {
             const rslot = self.allocRamSlot() catch |err| blk: {
                 if (err != error.OutOfMemory or !self.hasDisk()) return err;
-                // Wait for any D2H queued so far before spilling a previously saved block.
-                if (self.device) |dev| {
-                    const q = self.q_copy orelse return error.InvalidGpu;
-                    var flush_sig = try dev.allocSignal(self.dev_idx);
-                    defer dev.freeSignal(self.dev_idx, flush_sig);
-                    try dev.submitBarrier(q, &.{}, &flush_sig);
-                    try dev.waitSignal(q, &flush_sig, 30_000_000_000);
-                }
+                try self.flushStagedD2hAndWait(&staged_descs);
+                try self.drainAll();
                 var spilled = false;
                 var picked: u32 = 0;
                 for (0..lb) |j| {
@@ -471,16 +675,19 @@ pub const KvOffloadStore = struct {
             tiers[lb] = .ram;
             allocated = lb + 1;
 
-            if (self.device) |dev| {
-                const q = self.q_copy orelse return error.InvalidGpu;
+            if (self.device != null) {
                 const dst_base = self.ramSlotVa(rslot);
                 for (layers, 0..) |fv, fi| {
                     const max_l = pager.maxLogicalBlocksForLayer(fv);
                     if (lb >= max_l) return error.OutOfMemory;
                     const pb = pager.host_tables[fv][seq_idx * max_l + lb];
                     if (pb == KvPagerMod.TAP_NONE) return error.InvalidArgs;
-                    const src_va = pager.kv_pool_slices[fv].va + @as(u64, pb) * self.block_bytes;
-                    try dev.submitCopyAsync(q, dst_base + @as(u64, fi) * self.block_bytes, src_va, self.block_bytes, null);
+                    try staged_descs.append(allocator, .{
+                        .dst_va = dst_base + @as(u64, fi) * self.block_bytes,
+                        .src_va = pager.kv_pool_slices[fv].va + @as(u64, pb) * self.block_bytes,
+                        .nbytes = self.block_bytes,
+                        .flags = 0,
+                    });
                 }
             } else {
                 const emu = self.emu_layer_vram orelse return error.Unsupported;
@@ -499,21 +706,96 @@ pub const KvOffloadStore = struct {
             self.stats.bytes_d2h += layers.len * self.block_bytes;
         }
 
-        if (self.device) |dev| {
-            const q = self.q_copy orelse return error.InvalidGpu;
-            var sig = try dev.allocSignal(self.dev_idx);
-            defer dev.freeSignal(self.dev_idx, sig);
-            try dev.submitBarrier(q, &.{}, &sig);
-            try dev.waitSignal(q, &sig, 30_000_000_000);
-        }
+        try self.flushStagedD2hAndWait(&staged_descs);
 
         pager.freeSequence(seq_idx);
         self.stats.seq_swaps_out += 1;
         return .{ .num_blocks = num_blocks, .slots = slots, .tiers = tiers };
     }
 
-    /// Restores a previously swapped-out sequence back into fresh VRAM blocks via async H2D
-    /// followed by a single hardware cross-queue barrier on `q_compute`.
+    const DiskWaveItem = struct {
+        lb: usize,
+        disk_slot: u32,
+        ram_slot: u32,
+    };
+
+    fn prepareDiskWaveOps(
+        self: *KvOffloadStore,
+        allocator: std.mem.Allocator,
+        swapped: *const SwappedSeq,
+        disk_lbs: []const usize,
+        ops: *std.ArrayList(vpage.DirectIoRing.IoOp),
+        items: *std.ArrayList(DiskWaveItem),
+    ) !void {
+        ops.clearRetainingCapacity();
+        items.clearRetainingCapacity();
+        var alloc_ok: usize = 0;
+        errdefer for (0..alloc_ok) |i| {
+            self.freeRamSlot(items.items[i].ram_slot);
+        };
+        for (disk_lbs) |lb| {
+            std.debug.assert(swapped.tiers[lb] == .disk);
+            const rslot = try self.allocRamSlot();
+            const rslice = self.ramSlotSlice(rslot) orelse {
+                self.freeRamSlot(rslot);
+                return error.Unsupported;
+            };
+            const dslot = swapped.slots[lb];
+            try items.append(allocator, .{ .lb = lb, .disk_slot = dslot, .ram_slot = rslot });
+            alloc_ok = items.items.len;
+            try ops.append(allocator, .{
+                .op = .read,
+                .buf = rslice.ptr,
+                .len = rslice.len,
+                .offset = @as(u64, dslot) * self.slot_bytes,
+            });
+        }
+    }
+
+    fn commitDiskWaveDone(
+        self: *KvOffloadStore,
+        swapped: *SwappedSeq,
+        items: []const DiskWaveItem,
+    ) void {
+        for (items) |it| {
+            self.freeDiskSlot(it.disk_slot);
+            swapped.slots[it.lb] = it.ram_slot;
+            swapped.tiers[it.lb] = .ram;
+            self.stats.loads_from_disk += 1;
+            self.stats.bytes_disk_read += self.slot_bytes;
+        }
+    }
+
+    fn enqueueListH2d(
+        self: *KvOffloadStore,
+        allocator: std.mem.Allocator,
+        pager: *KvPagerMod.KvPager,
+        layers: []const usize,
+        q_compute: ?hal.QueueHandle,
+        seq_idx: usize,
+        swapped: *SwappedSeq,
+        lbs: []const usize,
+        wave_ram_slots: *std.ArrayList(u32),
+    ) !void {
+        if (lbs.len == 0) return;
+        var phys_tmp: [64]u32 = undefined;
+        std.debug.assert(layers.len <= phys_tmp.len);
+        wave_ram_slots.clearRetainingCapacity();
+        for (lbs) |lb| {
+            const rslot = swapped.slots[lb];
+            for (layers, 0..) |fv, fi| {
+                phys_tmp[fi] = try pager.ensureSlot(seq_idx, fv, lb * KvPagerMod.BLOCK_SIZE);
+            }
+            try self.enqueuePromoteBlockSet(pager, layers, phys_tmp[0..layers.len], rslot);
+            try wave_ram_slots.append(allocator, rslot);
+            swapped.tiers[lb] = .none;
+        }
+        try self.finishPromoteBatch(q_compute, wave_ram_slots.items);
+    }
+
+    /// Restores a previously swapped-out sequence back into fresh VRAM blocks via wave-pipelined
+    /// `DirectIoRing` NVMe reads (wave k+1) overlapped with `q_copy` batched H2D DMA (wave k)
+    /// and hardware cross-queue barriers on `q_compute`.
     pub fn restoreSeqFromRam(
         self: *KvOffloadStore,
         allocator: std.mem.Allocator,
@@ -531,27 +813,91 @@ pub const KvOffloadStore = struct {
             return;
         }
 
-        var phys_tmp: [64]u32 = undefined;
-        std.debug.assert(layers.len <= phys_tmp.len);
-        var ram_slots = std.ArrayList(u32).empty;
-        defer ram_slots.deinit(allocator);
-
+        var ram_lbs = std.ArrayList(usize).empty;
+        defer ram_lbs.deinit(allocator);
+        var disk_lbs = std.ArrayList(usize).empty;
+        defer disk_lbs.deinit(allocator);
         for (0..swapped.num_blocks) |lb| {
-            var rslot = swapped.slots[lb];
-            if (swapped.tiers[lb] == .disk) {
-                rslot = try self.stageDiskToRam(rslot);
-                swapped.slots[lb] = rslot;
-                swapped.tiers[lb] = .ram;
+            switch (swapped.tiers[lb]) {
+                .ram => try ram_lbs.append(allocator, lb),
+                .disk => try disk_lbs.append(allocator, lb),
+                else => {},
             }
-            for (layers, 0..) |fv, fi| {
-                phys_tmp[fi] = try pager.ensureSlot(seq_idx, fv, lb * KvPagerMod.BLOCK_SIZE);
-            }
-            try self.enqueuePromoteBlockSet(pager, layers, phys_tmp[0..layers.len], rslot);
-            try ram_slots.append(allocator, rslot);
-            swapped.tiers[lb] = .none;
         }
 
-        try self.finishPromoteBatch(q_compute, ram_slots.items);
+        var wave_ram_slots = std.ArrayList(u32).empty;
+        defer wave_ram_slots.deinit(allocator);
+
+        // Pass 1: Promote all RAM-resident blocks first so their RAM slots become free
+        // for wave-pipelined disk reads (critical when swapped blocks fill RAM).
+        if (ram_lbs.items.len > 0) {
+            try self.enqueueListH2d(allocator, pager, layers, q_compute, seq_idx, swapped, ram_lbs.items, &wave_ram_slots);
+        }
+
+        if (disk_lbs.items.len > 0) {
+            const fd = self.disk_fd orelse return error.Unsupported;
+            try self.drainAll();
+            const avail_ram = self.freeRamSlots();
+            if (avail_ram == 0) return error.OutOfMemory;
+            const wave_size: usize = if (avail_ram >= 2) @min(DISK_WAVE_QD, avail_ram / 2) else 1;
+
+            var cur_ops = std.ArrayList(vpage.DirectIoRing.IoOp).empty;
+            defer cur_ops.deinit(allocator);
+            var cur_items = std.ArrayList(DiskWaveItem).empty;
+            defer cur_items.deinit(allocator);
+
+            const d_items = disk_lbs.items;
+            const w0_end = @min(wave_size, d_items.len);
+            try self.prepareDiskWaveOps(allocator, swapped, d_items[0..w0_end], &cur_ops, &cur_items);
+            if (cur_ops.items.len > 0) {
+                errdefer for (cur_items.items) |it| self.freeRamSlot(it.ram_slot);
+                try self.io_ring.submitAndWaitBatch(fd, cur_ops.items);
+                self.commitDiskWaveDone(swapped, cur_items.items);
+            }
+
+            var w_start: usize = 0;
+            while (w_start < d_items.len) {
+                const w_end = @min(w_start + wave_size, d_items.len);
+                const cur_lbs = d_items[w_start..w_end];
+                if (w_end < d_items.len) {
+                    const n_start = w_end;
+                    const n_end = @min(n_start + wave_size, d_items.len);
+                    const next_lbs = d_items[n_start..n_end];
+
+                    self.pollCompletions();
+                    if (self.freeRamSlots() < next_lbs.len) {
+                        try self.enqueueListH2d(allocator, pager, layers, q_compute, seq_idx, swapped, cur_lbs, &wave_ram_slots);
+                        try self.drainAll();
+                        try self.prepareDiskWaveOps(allocator, swapped, next_lbs, &cur_ops, &cur_items);
+                        if (cur_ops.items.len > 0) {
+                            errdefer for (cur_items.items) |it| self.freeRamSlot(it.ram_slot);
+                            try self.io_ring.submitAndWaitBatch(fd, cur_ops.items);
+                            self.commitDiskWaveDone(swapped, cur_items.items);
+                        }
+                        w_start = w_end;
+                        continue;
+                    }
+
+                    // Double-buffered overlap: submit wave k+1 NVMe DirectIoRing reads,
+                    // then launch wave k q_copy H2D while NVMe reads are in flight.
+                    try self.prepareDiskWaveOps(allocator, swapped, next_lbs, &cur_ops, &cur_items);
+                    const pending = try self.io_ring.submitBatchAsync(fd, cur_ops.items);
+                    errdefer {
+                        self.io_ring.waitBatch(fd, cur_ops.items, pending) catch {};
+                        for (cur_items.items) |it| self.freeRamSlot(it.ram_slot);
+                    }
+                    try self.enqueueListH2d(allocator, pager, layers, q_compute, seq_idx, swapped, cur_lbs, &wave_ram_slots);
+                    try self.io_ring.waitBatch(fd, cur_ops.items, pending);
+                    self.commitDiskWaveDone(swapped, cur_items.items);
+                    w_start = w_end;
+                    continue;
+                }
+
+                try self.enqueueListH2d(allocator, pager, layers, q_compute, seq_idx, swapped, cur_lbs, &wave_ram_slots);
+                w_start = w_end;
+            }
+        }
+
         self.stats.seq_swaps_in += 1;
 
         allocator.free(swapped.slots);
@@ -807,4 +1153,79 @@ test "KvOffloadStore active sequence swap-out and swap-in preserves KV bit-exact
     }
     pager.freeSequence(0);
     try std.testing.expectEqual(@as(usize, 6), pager.freeBlocksRemaining(0));
+}
+
+test "KvOffloadStore ABI struct sizes, 4KiB alignment, and wave-pipelined disk restore" {
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(abi.Hix2BlitDesc));
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(abi.Hix2BlitBatchArgs));
+
+    const allocator = std.testing.allocator;
+    const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_kvo_wave_ut");
+    defer {
+        const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
+        if (dz) |d| {
+            @memcpy(d, tmp_dir);
+            _ = linux.rmdir(d.ptr);
+            allocator.free(d);
+        }
+        allocator.free(tmp_dir);
+    }
+    const disk_path = try std.fmt.allocPrint(allocator, "{s}/wave_spill.bin", .{tmp_dir});
+    defer allocator.free(disk_path);
+
+    const blk_bytes: usize = 256;
+    const n_blocks: usize = 40;
+    const specs: [4]KvPagerMod.KvLayerSpec = @splat(.{ .window = 0 });
+    var pager = try KvPagerMod.KvPager.init(allocator, null, null, .int8_per32, &specs, 2, n_blocks + 4, (n_blocks + 4) * 16, 1, 16);
+    defer pager.deinit();
+    pager.block_bytes = blk_bytes;
+
+    var layer_vram: [4][]u8 = undefined;
+    for (0..4) |l| {
+        layer_vram[l] = try allocator.alloc(u8, (n_blocks + 4) * blk_bytes);
+        @memset(layer_vram[l], 0);
+    }
+    defer for (layer_vram) |b| allocator.free(b);
+
+    // 8 RAM slots (< 40 blocks) forces 32 disk spills and multi-wave pipelined restore!
+    var store = try KvOffloadStore.init(allocator, null, null, .{
+        .block_bytes = blk_bytes,
+        .num_tracked_layers = 4,
+        .num_ram_slots = 8,
+        .disk_path = disk_path,
+    });
+    defer store.deinit();
+    store.attachHostEmuVram(&layer_vram);
+
+    try std.testing.expectEqual(@as(usize, vpage.DISK_ALIGN), store.slot_bytes);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(store.host_ram_emu.?.ptr) & (vpage.DISK_ALIGN - 1));
+
+    const tracked = [_]usize{ 0, 1, 2, 3 };
+    try pager.ensureRangeAllLayers(0, 0, n_blocks * 16);
+    for (0..n_blocks) |lb| {
+        for (tracked) |l| {
+            const pb = pager.host_tables[l][lb];
+            testFillBlock(layer_vram[l][@as(usize, pb) * blk_bytes ..][0..blk_bytes], l, lb, 0x9999);
+        }
+    }
+
+    var swapped = try store.offloadSeqToRam(allocator, &pager, &tracked, 0, n_blocks);
+    errdefer store.freeSwappedSeq(allocator, &swapped);
+    try std.testing.expectEqual(@as(u64, 32), store.stats.spills_to_disk);
+    try std.testing.expectEqual(@as(usize, n_blocks + 4), pager.freeBlocksRemaining(0));
+
+    for (layer_vram) |b| @memset(b, 0xCC);
+
+    try store.restoreSeqFromRam(allocator, &pager, &tracked, null, 0, &swapped);
+    try std.testing.expectEqual(@as(u64, 32), store.stats.loads_from_disk);
+    try std.testing.expectEqual(@as(usize, 8), store.freeRamSlots());
+
+    const max_l = pager.maxLogicalBlocksForLayer(0);
+    for (0..n_blocks) |lb| {
+        for (tracked) |l| {
+            const pb = pager.host_tables[l][lb % max_l];
+            try testExpectBlock(layer_vram[l][@as(usize, pb) * blk_bytes ..][0..blk_bytes], l, lb, 0x9999);
+        }
+    }
+    pager.freeSequence(0);
 }

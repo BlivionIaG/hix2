@@ -1,6 +1,19 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const hal = @import("hal.zig");
+const BLIT_COPY_HSACO: []const u8 = @embedFile("blit_copy_hsaco");
+const BlitDesc = extern struct {
+    dst_va: u64,
+    src_va: u64,
+    nbytes: u64,
+    flags: u64,
+};
+const BlitBatchArgs = extern struct {
+    descs_va: u64,
+    count_va: u64,
+    max_descs: u32,
+    pad: u32 = 0,
+};
 
 const hipError_t = c_int;
 const hipSuccess: hipError_t = 0;
@@ -109,6 +122,7 @@ pub const HipThin = struct {
     functions: std.ArrayList(HipFunction) = .empty,
     streams: std.ArrayList(HipStream) = .empty,
     capture_graphs: std.ArrayList(?*hal.AqlGraph) = .empty,
+    blit_batch_kernels: [8]?hal.KernelDesc = @splat(null),
 
     pub fn create(allocator: std.mem.Allocator) hal.Error!*HipThin {
         if (comptime @import("builtin").abi == .musl) {
@@ -177,6 +191,7 @@ pub const HipThin = struct {
         .waitSignal = waitSignal,
         .pollSignal = pollSignal,
         .submitCopyAsync = submitCopyAsync,
+        .submitCopyBatchAsync = submitCopyBatchAsync,
         .copyH2D = copyH2D,
         .copyD2H = copyD2H,
         .allocSignal = allocSignal,
@@ -541,6 +556,75 @@ pub const HipThin = struct {
                 if (mc_async(dst, src, nbytes, hipMemcpyDefault, st) != hipSuccess) return error.HipError;
             } else {
                 if (self.api.hipMemcpy(dst, src.?, nbytes, hipMemcpyDefault) != hipSuccess) return error.HipError;
+            }
+        }
+        if (signal) |sig| {
+            if (sig.hip_event) |ev| {
+                if (self.api.hipEventRecord(ev, st) != hipSuccess) return error.HipError;
+            }
+        }
+    }
+
+    fn submitCopyBatchAsync(
+        ctx: *anyopaque,
+        q: hal.QueueHandle,
+        descs_va: u64,
+        count_va: u64,
+        max_descs: u32,
+        signal: ?*hal.Signal,
+    ) hal.Error!void {
+        const self = fromCtx(ctx);
+        if (q.idx >= self.streams.items.len or q.dev_idx >= self.num_devs) return error.HipError;
+        if (self.api.hipSetDevice(self.devs[q.dev_idx]) != hipSuccess) return error.HipError;
+        const st = self.streams.items[q.idx];
+        if (max_descs == 0 or descs_va == 0) {
+            if (signal) |sig| {
+                if (sig.hip_event) |ev| {
+                    if (self.api.hipEventRecord(ev, st) != hipSuccess) return error.HipError;
+                }
+            }
+            return;
+        }
+        if (BLIT_COPY_HSACO.len > 0) {
+            const k = self.blit_batch_kernels[q.dev_idx] orelse blk: {
+                const mod = try loadHsaco(ctx, q.dev_idx, BLIT_COPY_HSACO);
+                const kern = try getKernel(ctx, mod, "hix2_blit_batch");
+                self.blit_batch_kernels[q.dev_idx] = kern;
+                break :blk kern;
+            };
+            const args = BlitBatchArgs{
+                .descs_va = descs_va,
+                .count_va = count_va,
+                .max_descs = max_descs,
+                .pad = 0,
+            };
+            const blocks: u32 = @min(max_descs, 256);
+            try submitKernel(ctx, q, k, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), signal);
+            return;
+        }
+
+        var count: u32 = max_descs;
+        if (count_va != 0) {
+            var dev_cnt: u32 = 0;
+            if (self.api.hipMemcpyDtoH(&dev_cnt, @ptrFromInt(count_va), @sizeOf(u32), hipMemcpyDefault) != hipSuccess) {
+                return error.HipError;
+            }
+            if (dev_cnt < count) count = dev_cnt;
+        }
+        for (0..count) |i| {
+            var d: BlitDesc = undefined;
+            const d_ptr: ?*anyopaque = @ptrFromInt(descs_va + @as(u64, i) * @sizeOf(BlitDesc));
+            if (self.api.hipMemcpyDtoH(&d, d_ptr, @sizeOf(BlitDesc), hipMemcpyDefault) != hipSuccess) {
+                return error.HipError;
+            }
+            if (d.nbytes > 0) {
+                const dst: ?*anyopaque = @ptrFromInt(d.dst_va);
+                const src: ?*const anyopaque = @ptrFromInt(d.src_va);
+                if (self.api.hipMemcpyAsync) |mc_async| {
+                    if (mc_async(dst, src, @intCast(d.nbytes), hipMemcpyDefault, st) != hipSuccess) return error.HipError;
+                } else {
+                    if (self.api.hipMemcpy(dst, src.?, @intCast(d.nbytes), hipMemcpyDefault) != hipSuccess) return error.HipError;
+                }
             }
         }
         if (signal) |sig| {

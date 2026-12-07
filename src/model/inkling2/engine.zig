@@ -146,7 +146,7 @@ pub const KvOffloadRuntime = struct {
     ) !?KvOffloadRuntime {
         if (ram_mb == 0) return null;
         const n_layers = PagerMod.FULL_VISIT_INDICES.len;
-        const slot_bytes = std.mem.alignForward(usize, n_layers * kv_pager.block_bytes, 256);
+        const slot_bytes = std.mem.alignForward(usize, n_layers * kv_pager.block_bytes, 4096);
         const raw_slots = (ram_mb * 1024 * 1024) / slot_bytes;
         const num_ram_slots = @max(@as(usize, 4), raw_slots);
         const q_copy = try device.createQueue(dev_idx, .normal);

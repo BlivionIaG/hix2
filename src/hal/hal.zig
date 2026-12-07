@@ -149,6 +149,14 @@ pub const DeviceHAL = struct {
             nbytes: usize,
             signal: ?*Signal,
         ) Error!void,
+        submitCopyBatchAsync: *const fn (
+            ctx: *anyopaque,
+            q: QueueHandle,
+            descs_va: u64,
+            count_va: u64,
+            max_descs: u32,
+            signal: ?*Signal,
+        ) Error!void,
         copyH2D: *const fn (ctx: *anyopaque, buf: GpuBuf, offset: usize, src: []const u8) Error!void,
         copyD2H: *const fn (ctx: *anyopaque, dst: []u8, buf: GpuBuf, offset: usize) Error!void,
         allocSignal: *const fn (ctx: *anyopaque, dev: u32) Error!Signal,
@@ -249,6 +257,16 @@ pub const DeviceHAL = struct {
         signal: ?*Signal,
     ) Error!void {
         return self.vtable.submitCopyAsync(self.ctx, q, dst_va, src_va, nbytes, signal);
+    }
+    pub fn submitCopyBatchAsync(
+        self: DeviceHAL,
+        q: QueueHandle,
+        descs_va: u64,
+        count_va: u64,
+        max_descs: u32,
+        signal: ?*Signal,
+    ) Error!void {
+        return self.vtable.submitCopyBatchAsync(self.ctx, q, descs_va, count_va, max_descs, signal);
     }
     pub fn copyH2D(self: DeviceHAL, buf: GpuBuf, offset: usize, src: []const u8) Error!void {
         return self.vtable.copyH2D(self.ctx, buf, offset, src);

@@ -240,6 +240,20 @@ struct Hix2ZeroU32Args {
     uint32_t pad;
 };
 
+typedef struct {
+    uint64_t dst_va;
+    uint64_t src_va;
+    uint64_t nbytes;
+    uint64_t flags;   /* reserved (0) */
+} Hix2BlitDesc; /* 32 bytes */
+
+typedef struct {
+    uint64_t descs_va;   /* pointer to Hix2BlitDesc[max_descs] */
+    uint64_t count_va;   /* 0 => copy max_descs entries; non-zero => device reads uint32_t count = min(*count_va, max_descs) */
+    uint32_t max_descs;
+    uint32_t pad;
+} Hix2BlitBatchArgs; /* 24 bytes */
+
 #ifdef __cplusplus
 }
 #endif

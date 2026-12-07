@@ -1776,7 +1776,7 @@ pub const Qwen4Engine = struct {
                     kv_q_copy = try device.createQueue(0, .normal);
                     owns_kv_q_copy = true;
                 }
-                const slot_bytes = std.mem.alignForward(usize, weights.num_qsa_layers * kp.block_bytes, 256);
+                const slot_bytes = std.mem.alignForward(usize, weights.num_qsa_layers * kp.block_bytes, 4096);
                 const n_ram = if (cfg.kv_offload_ram_slots > 0)
                     cfg.kv_offload_ram_slots
                 else

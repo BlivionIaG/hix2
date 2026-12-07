@@ -13,6 +13,7 @@ pub const RadixNode = struct {
     tokens: [BLOCK_SIZE]u32,
     block_hash: u64,
     child_count: u32,
+    vram_child_count: u32 = 0,
     last_used_tick: u64,
     pinned_snapshot_slot: ?u32,
     tier: vpage.Tier = .vram,
@@ -21,6 +22,13 @@ pub const RadixNode = struct {
     hit_count: u32 = 1,
     depth: u16 = 0,
     alive: bool,
+    slru_seg: vpage.SlruSeg = .none,
+    slru_prev: u32 = vpage.NONE,
+    slru_next: u32 = vpage.NONE,
+    frontier_seg: vpage.SlruSeg = .none,
+    frontier_prev: u32 = vpage.NONE,
+    frontier_next: u32 = vpage.NONE,
+    gen: u32 = 0,
 };
 
 pub const MatchResult = struct {
@@ -48,6 +56,18 @@ pub const RadixTree = struct {
     offloaded_disk_blocks: usize = 0,
     protected_vram_count: usize = 0,
     protected_vram_pct: u8 = 75,
+    prob_head: u32 = vpage.NONE,
+    prob_tail: u32 = vpage.NONE,
+    prob_len: usize = 0,
+    prot_head: u32 = vpage.NONE,
+    prot_tail: u32 = vpage.NONE,
+    prot_len: usize = 0,
+    f_prob_head: u32 = vpage.NONE,
+    f_prob_tail: u32 = vpage.NONE,
+    f_prob_len: usize = 0,
+    f_prot_head: u32 = vpage.NONE,
+    f_prot_tail: u32 = vpage.NONE,
+    f_prot_len: usize = 0,
 
     pub fn initWithLayers(allocator: std.mem.Allocator, layers: []const usize) RadixTree {
         std.debug.assert(layers.len > 0 and layers.len <= MAX_TRACKED_LAYERS);
@@ -172,34 +192,173 @@ pub const RadixTree = struct {
         return cand.hit_count < best.hit_count;
     }
 
+    const ListKind = enum { slru, frontier };
+
+    fn listSlot(self: *RadixTree, comptime kind: ListKind, seg: vpage.SlruSeg) struct {
+        head: *u32,
+        tail: *u32,
+        len: *usize,
+    } {
+        return switch (kind) {
+            .slru => switch (seg) {
+                .probationary => .{ .head = &self.prob_head, .tail = &self.prob_tail, .len = &self.prob_len },
+                .protected => .{ .head = &self.prot_head, .tail = &self.prot_tail, .len = &self.prot_len },
+                .none => unreachable,
+            },
+            .frontier => switch (seg) {
+                .probationary => .{ .head = &self.f_prob_head, .tail = &self.f_prob_tail, .len = &self.f_prob_len },
+                .protected => .{ .head = &self.f_prot_head, .tail = &self.f_prot_tail, .len = &self.f_prot_len },
+                .none => unreachable,
+            },
+        };
+    }
+
+    fn listUnlink(self: *RadixTree, comptime kind: ListKind, nid: u32) void {
+        const node = &self.nodes.items[nid];
+        const seg = if (kind == .slru) node.slru_seg else node.frontier_seg;
+        if (seg == .none) return;
+        const slot = self.listSlot(kind, seg);
+        const prev = if (kind == .slru) node.slru_prev else node.frontier_prev;
+        const next = if (kind == .slru) node.slru_next else node.frontier_next;
+
+        if (prev != vpage.NONE) {
+            if (kind == .slru) {
+                self.nodes.items[prev].slru_next = next;
+            } else {
+                self.nodes.items[prev].frontier_next = next;
+            }
+        } else {
+            slot.head.* = next;
+        }
+        if (next != vpage.NONE) {
+            if (kind == .slru) {
+                self.nodes.items[next].slru_prev = prev;
+            } else {
+                self.nodes.items[next].frontier_prev = prev;
+            }
+        } else {
+            slot.tail.* = prev;
+        }
+        if (kind == .slru) {
+            node.slru_prev = vpage.NONE;
+            node.slru_next = vpage.NONE;
+            node.slru_seg = .none;
+        } else {
+            node.frontier_prev = vpage.NONE;
+            node.frontier_next = vpage.NONE;
+            node.frontier_seg = .none;
+        }
+        slot.len.* -= 1;
+    }
+
+    fn listInsertHead(self: *RadixTree, comptime kind: ListKind, nid: u32, seg: vpage.SlruSeg) void {
+        std.debug.assert(seg != .none);
+        const node = &self.nodes.items[nid];
+        const slot = self.listSlot(kind, seg);
+        const old_head = slot.head.*;
+        if (kind == .slru) {
+            std.debug.assert(node.slru_seg == .none);
+            node.slru_seg = seg;
+            node.slru_prev = vpage.NONE;
+            node.slru_next = old_head;
+        } else {
+            std.debug.assert(node.frontier_seg == .none);
+            node.frontier_seg = seg;
+            node.frontier_prev = vpage.NONE;
+            node.frontier_next = old_head;
+        }
+        if (old_head != vpage.NONE) {
+            if (kind == .slru) {
+                self.nodes.items[old_head].slru_prev = nid;
+            } else {
+                self.nodes.items[old_head].frontier_prev = nid;
+            }
+        } else {
+            slot.tail.* = nid;
+        }
+        slot.head.* = nid;
+        slot.len.* += 1;
+    }
+
+    fn syncNodeLists(self: *RadixTree, nid: u32) void {
+        const node = &self.nodes.items[nid];
+        const want_slru = node.alive and node.tier == .vram and node.child_count == 0;
+        const want_frontier = node.alive and node.tier == .vram and node.child_count > 0 and node.vram_child_count == 0;
+        const seg: vpage.SlruSeg = if (node.protected) .protected else .probationary;
+
+        if (!want_slru and node.slru_seg != .none) self.listUnlink(.slru, nid);
+        if (!want_frontier and node.frontier_seg != .none) self.listUnlink(.frontier, nid);
+
+        if (want_slru) {
+            if (node.slru_seg != seg) {
+                if (node.slru_seg != .none) self.listUnlink(.slru, nid);
+                self.listInsertHead(.slru, nid, seg);
+            }
+        } else if (want_frontier) {
+            if (node.frontier_seg != seg) {
+                if (node.frontier_seg != .none) self.listUnlink(.frontier, nid);
+                self.listInsertHead(.frontier, nid, seg);
+            }
+        }
+    }
+
     fn enforceProtectedVramCap(self: *RadixTree, exclude_nid: ?u32) void {
         const vram_nodes = self.cached_blocks -| (self.offloaded_ram_blocks + self.offloaded_disk_blocks);
         const cap = @max(@as(usize, 1), (vram_nodes * self.protected_vram_pct) / 100);
         while (self.protected_vram_count > cap) {
             var victim: ?u32 = null;
-            for (self.nodes.items, 0..) |n, idx| {
-                const nid: u32 = @intCast(idx);
-                if (!n.alive or n.tier != .vram or !n.protected) continue;
-                if (exclude_nid != null and exclude_nid.? == nid) continue;
-                if (victim == null or isColderCandidate(n, self.nodes.items[victim.?])) {
-                    victim = nid;
+            var cur = self.prot_tail;
+            while (cur != vpage.NONE) {
+                if (exclude_nid == null or exclude_nid.? != cur) {
+                    victim = cur;
+                    break;
+                }
+                cur = self.nodes.items[cur].slru_prev;
+            }
+            if (victim == null) {
+                cur = self.f_prot_tail;
+                while (cur != vpage.NONE) {
+                    if (exclude_nid == null or exclude_nid.? != cur) {
+                        victim = cur;
+                        break;
+                    }
+                    cur = self.nodes.items[cur].frontier_prev;
                 }
             }
             const v_id = victim orelse break;
             self.nodes.items[v_id].protected = false;
             self.protected_vram_count -= 1;
+            self.syncNodeLists(v_id);
         }
     }
 
     fn touchNode(self: *RadixTree, nid: u32) void {
-        var node = &self.nodes.items[nid];
+        const node = &self.nodes.items[nid];
         node.last_used_tick = self.tick;
         node.hit_count = node.hit_count +| 1;
+        node.gen +%= 1;
         if (!node.protected and node.hit_count >= 2) {
             node.protected = true;
             if (node.tier == .vram) {
                 self.protected_vram_count += 1;
                 self.enforceProtectedVramCap(nid);
+            }
+        }
+        const refreshed = &self.nodes.items[nid];
+        if (refreshed.alive and refreshed.tier == .vram) {
+            const seg: vpage.SlruSeg = if (refreshed.protected) .protected else .probationary;
+            if (refreshed.child_count == 0) {
+                const head = if (seg == .protected) self.prot_head else self.prob_head;
+                if (refreshed.slru_seg != seg or head != nid) {
+                    if (refreshed.slru_seg != .none) self.listUnlink(.slru, nid);
+                    self.listInsertHead(.slru, nid, seg);
+                }
+            } else if (refreshed.vram_child_count == 0) {
+                const head = if (seg == .protected) self.f_prot_head else self.f_prob_head;
+                if (refreshed.frontier_seg != seg or head != nid) {
+                    if (refreshed.frontier_seg != .none) self.listUnlink(.frontier, nid);
+                    self.listInsertHead(.frontier, nid, seg);
+                }
             }
         }
     }
@@ -398,12 +557,47 @@ pub const RadixTree = struct {
                         }
                     }
                 }
-                const dslot = self.nodes.items[nid].offload_slot;
-                const rslot = try store.stageDiskToRam(dslot);
-                self.nodes.items[nid].tier = .ram;
-                self.nodes.items[nid].offload_slot = rslot;
-                if (self.offloaded_disk_blocks > 0) self.offloaded_disk_blocks -= 1;
-                self.offloaded_ram_blocks += 1;
+                var min_free_vram: usize = std.math.maxInt(usize);
+                for (layers) |fv| {
+                    min_free_vram = @min(min_free_vram, pager.freeBlocksRemaining(fv));
+                }
+                const batch_cap = @min(KvOffloadMod.DISK_WAVE_QD, @min(min_free_vram, store.freeRamSlots()));
+                if (batch_cap >= 2) {
+                    var d_buf: [KvOffloadMod.DISK_WAVE_QD]u32 = undefined;
+                    var r_buf: [KvOffloadMod.DISK_WAVE_QD]u32 = undefined;
+                    var n_buf: [KvOffloadMod.DISK_WAVE_QD]u32 = undefined;
+                    var b_cnt: usize = 0;
+                    for (matched_nids.items[lb..]) |cand_nid| {
+                        if (self.nodes.items[cand_nid].tier != .disk) break;
+                        d_buf[b_cnt] = self.nodes.items[cand_nid].offload_slot;
+                        n_buf[b_cnt] = cand_nid;
+                        b_cnt += 1;
+                        if (b_cnt == batch_cap) break;
+                    }
+                    if (b_cnt >= 2) {
+                        try store.stageDiskSlotsToRam(d_buf[0..b_cnt], r_buf[0..b_cnt]);
+                        for (n_buf[0..b_cnt], 0..) |bnid, bi| {
+                            self.nodes.items[bnid].tier = .ram;
+                            self.nodes.items[bnid].offload_slot = r_buf[bi];
+                            if (self.offloaded_disk_blocks > 0) self.offloaded_disk_blocks -= 1;
+                            self.offloaded_ram_blocks += 1;
+                        }
+                    } else {
+                        const dslot = self.nodes.items[nid].offload_slot;
+                        const rslot = try store.stageDiskToRam(dslot);
+                        self.nodes.items[nid].tier = .ram;
+                        self.nodes.items[nid].offload_slot = rslot;
+                        if (self.offloaded_disk_blocks > 0) self.offloaded_disk_blocks -= 1;
+                        self.offloaded_ram_blocks += 1;
+                    }
+                } else {
+                    const dslot = self.nodes.items[nid].offload_slot;
+                    const rslot = try store.stageDiskToRam(dslot);
+                    self.nodes.items[nid].tier = .ram;
+                    self.nodes.items[nid].offload_slot = rslot;
+                    if (self.offloaded_disk_blocks > 0) self.offloaded_disk_blocks -= 1;
+                    self.offloaded_ram_blocks += 1;
+                }
             }
 
             const pblocks = self.nodePhysBlocksMut(nid);
@@ -430,11 +624,17 @@ pub const RadixTree = struct {
             try promoted_ram_slots.append(self.allocator, rslot);
             self.nodes.items[nid].tier = .vram;
             self.nodes.items[nid].offload_slot = vpage.NONE;
+            self.nodes.items[nid].gen +%= 1;
             if (self.offloaded_ram_blocks > 0) self.offloaded_ram_blocks -= 1;
+            if (self.nodes.items[nid].parent) |pid| {
+                self.nodes.items[pid].vram_child_count += 1;
+                self.syncNodeLists(pid);
+            }
             if (self.nodes.items[nid].protected) {
                 self.protected_vram_count += 1;
                 self.enforceProtectedVramCap(nid);
             }
+            self.syncNodeLists(nid);
         }
 
         try store.finishPromoteBatch(q_compute, promoted_ram_slots.items);
@@ -505,8 +705,26 @@ pub const RadixTree = struct {
         return true;
     }
 
-    /// Demotes coldest unpinned VRAM RadixTree nodes to `store` (SLRU probationary first,
-    /// then oldest LRU -> leaf -> deeper depth -> lower hit count), freeing VRAM blocks.
+    fn findTailDemoteCandidate(self: *const RadixTree, pager: *const KvPagerMod.KvPager) ?u32 {
+        const starts = [_]struct { tail: u32, kind: ListKind }{
+            .{ .tail = self.prob_tail, .kind = .slru },
+            .{ .tail = self.f_prob_tail, .kind = .frontier },
+            .{ .tail = self.prot_tail, .kind = .slru },
+            .{ .tail = self.f_prot_tail, .kind = .frontier },
+        };
+        for (starts) |st| {
+            var cur = st.tail;
+            while (cur != vpage.NONE) {
+                if (self.nodeCanDemote(pager, cur)) return cur;
+                cur = if (st.kind == .slru) self.nodes.items[cur].slru_prev else self.nodes.items[cur].frontier_prev;
+            }
+        }
+        return null;
+    }
+
+    /// Demotes coldest unpinned VRAM RadixTree nodes to `store` via O(1) SLRU tail pops
+    /// (probationary leaves -> probationary frontier -> protected leaves -> protected frontier),
+    /// freeing VRAM blocks.
     pub fn demoteLruToOffload(
         self: *RadixTree,
         pager: *KvPagerMod.KvPager,
@@ -516,15 +734,7 @@ pub const RadixTree = struct {
         const layers = self.trackedLayers();
         var demoted: usize = 0;
         while (demoted < target_blocks) {
-            var best_id: ?u32 = null;
-            for (self.nodes.items, 0..) |n, idx| {
-                const nid: u32 = @intCast(idx);
-                if (!self.nodeCanDemote(pager, nid)) continue;
-                if (best_id == null or isColderCandidate(n, self.nodes.items[best_id.?])) {
-                    best_id = nid;
-                }
-            }
-            const dem_id = best_id orelse break;
+            const dem_id = self.findTailDemoteCandidate(pager) orelse break;
 
             if (store.freeRamSlots() == 0) {
                 store.pollCompletions();
@@ -543,6 +753,14 @@ pub const RadixTree = struct {
             }
             self.nodes.items[dem_id].tier = .ram;
             self.nodes.items[dem_id].offload_slot = rslot;
+            self.nodes.items[dem_id].gen +%= 1;
+            self.syncNodeLists(dem_id);
+            if (self.nodes.items[dem_id].parent) |pid| {
+                if (self.nodes.items[pid].vram_child_count > 0) {
+                    self.nodes.items[pid].vram_child_count -= 1;
+                }
+                self.syncNodeLists(pid);
+            }
             self.offloaded_ram_blocks += 1;
 
             for (layers, 0..) |fv, fi| {
@@ -551,6 +769,7 @@ pub const RadixTree = struct {
             }
             demoted += 1;
         }
+        if (demoted > 0) try store.drainAll();
         return demoted;
     }
 
@@ -612,7 +831,10 @@ pub const RadixTree = struct {
 
             if (parent) |pid| {
                 self.nodes.items[pid].child_count += 1;
+                self.nodes.items[pid].vram_child_count += 1;
+                self.syncNodeLists(pid);
             }
+            self.syncNodeLists(new_id);
             for (layers, 0..) |fv, fi| {
                 pager.ref_counts[fv][phys_tmp[fi]] += 1;
             }
@@ -647,6 +869,29 @@ pub const RadixTree = struct {
         }
     }
 
+    fn findTailEvictCandidate(self: *const RadixTree, pager: *const KvPagerMod.KvPager, include_offloaded: bool) ?u32 {
+        const tails = [_]u32{ self.prob_tail, self.prot_tail };
+        for (tails) |start| {
+            var cur = start;
+            while (cur != vpage.NONE) {
+                if (self.nodeCanEvict(pager, cur, include_offloaded)) return cur;
+                cur = self.nodes.items[cur].slru_prev;
+            }
+        }
+        if (include_offloaded) {
+            var best_id: ?u32 = null;
+            for (self.nodes.items, 0..) |n, idx| {
+                const nid: u32 = @intCast(idx);
+                if (!self.nodeCanEvict(pager, nid, true)) continue;
+                if (best_id == null or isColderCandidate(n, self.nodes.items[best_id.?])) {
+                    best_id = nid;
+                }
+            }
+            return best_id;
+        }
+        return null;
+    }
+
     pub fn evictLruWithSnapsEx(
         self: *RadixTree,
         pager: *KvPagerMod.KvPager,
@@ -659,16 +904,9 @@ pub const RadixTree = struct {
         const layers = self.trackedLayers();
         var freed: usize = 0;
         while (freed < target_blocks) {
-            var best_id: ?u32 = null;
-            for (self.nodes.items, 0..) |n, idx| {
-                const nid: u32 = @intCast(idx);
-                if (!self.nodeCanEvict(pager, nid, include_offloaded)) continue;
-                if (best_id == null or isColderCandidate(n, self.nodes.items[best_id.?])) {
-                    best_id = nid;
-                }
-            }
-            const ev_id = best_id orelse break;
+            const ev_id = self.findTailEvictCandidate(pager, include_offloaded) orelse break;
             const node = &self.nodes.items[ev_id];
+            const was_vram = (node.tier == .vram);
             if (node.pinned_snapshot_slot) |ss| {
                 if (freed_snaps) |fs| {
                     if (snap_alloc) |sa| {
@@ -678,11 +916,7 @@ pub const RadixTree = struct {
                 node.pinned_snapshot_slot = null;
             }
             node.alive = false;
-            if (node.parent) |pid| {
-                if (self.nodes.items[pid].child_count > 0) {
-                    self.nodes.items[pid].child_count -= 1;
-                }
-            }
+            node.gen +%= 1;
             switch (node.tier) {
                 .vram => {
                     if (node.protected and self.protected_vram_count > 0) {
@@ -708,6 +942,16 @@ pub const RadixTree = struct {
             }
             node.protected = false;
             node.tier = .none;
+            self.syncNodeLists(ev_id);
+            if (self.nodes.items[ev_id].parent) |pid| {
+                if (self.nodes.items[pid].child_count > 0) {
+                    self.nodes.items[pid].child_count -= 1;
+                }
+                if (was_vram and self.nodes.items[pid].vram_child_count > 0) {
+                    self.nodes.items[pid].vram_child_count -= 1;
+                }
+                self.syncNodeLists(pid);
+            }
             if (self.cached_blocks > 0) self.cached_blocks -= 1;
             freed += 1;
         }
@@ -976,4 +1220,78 @@ test "RadixTree SLRU RAM->Disk spill evicts probationary 1-hit blocks before pro
     try std.testing.expectEqual(vpage.Tier.disk, tree.nodes.items[c1_id].tier);
     try std.testing.expectEqual(vpage.Tier.ram, tree.nodes.items[c2_id].tier);
     try std.testing.expectEqual(vpage.Tier.ram, tree.nodes.items[hot_id].tier);
+}
+
+test "RadixTree O(1) SLRU tracks evictable VRAM leaves, tail pops, and generation counters" {
+    const allocator = std.testing.allocator;
+    const specs = [_]KvPagerMod.KvLayerSpec{.{ .window = 0 }};
+    var pager = try KvPagerMod.KvPager.init(allocator, null, null, .int8_per32, &specs, 2, 16, 256, 1, 16);
+    defer pager.deinit();
+
+    var tree = RadixTree.initWithLayers(allocator, &.{0});
+    defer tree.deinit();
+    defer _ = tree.clearAll(&pager);
+
+    var p1: [32]u32 = undefined; // 2 blocks: n0 -> n1
+    var p2: [16]u32 = undefined; // 1 block:  n2
+    var p3: [16]u32 = undefined; // 1 block:  n3
+    for (0..32) |i| p1[i] = @intCast(100 + i);
+    for (0..16) |i| {
+        p2[i] = @intCast(200 + i);
+        p3[i] = @intCast(300 + i);
+    }
+
+    try pager.ensureRangeAllLayers(0, 0, 32);
+    const n1_id = (try tree.insertFromSeq(&pager, 0, &p1, null)).?;
+    pager.freeSequence(0);
+    const n0_id = tree.nodes.items[n1_id].parent.?;
+
+    // Only leaf n1 is in probationary SLRU list; internal node n0 is not.
+    try std.testing.expectEqual(@as(usize, 1), tree.prob_len);
+    try std.testing.expectEqual(@as(usize, 0), tree.prot_len);
+    try std.testing.expectEqual(n1_id, tree.prob_tail);
+    try std.testing.expectEqual(vpage.SlruSeg.none, tree.nodes.items[n0_id].slru_seg);
+    try std.testing.expectEqual(vpage.SlruSeg.probationary, tree.nodes.items[n1_id].slru_seg);
+
+    const g0_init = tree.nodes.items[n0_id].gen;
+    const g1_init = tree.nodes.items[n1_id].gen;
+
+    try pager.ensureRangeAllLayers(0, 0, 16);
+    const n2_id = (try tree.insertFromSeq(&pager, 0, &p2, null)).?;
+    pager.freeSequence(0);
+    try pager.ensureRangeAllLayers(0, 0, 16);
+    const n3_id = (try tree.insertFromSeq(&pager, 0, &p3, null)).?;
+    pager.freeSequence(0);
+
+    // Order in prob: head=n3 -> n2 -> tail=n1
+    try std.testing.expectEqual(@as(usize, 3), tree.prob_len);
+    try std.testing.expectEqual(n3_id, tree.prob_head);
+    try std.testing.expectEqual(n1_id, tree.prob_tail);
+
+    // Touch p1 -> promotes n1 (leaf) to protected and increments gen on n0 & n1
+    _ = tree.matchPrefix(&p1);
+    try std.testing.expectEqual(g0_init + 1, tree.nodes.items[n0_id].gen);
+    try std.testing.expectEqual(g1_init + 1, tree.nodes.items[n1_id].gen);
+    try std.testing.expectEqual(@as(usize, 2), tree.prob_len);
+    try std.testing.expectEqual(@as(usize, 1), tree.prot_len);
+    try std.testing.expectEqual(n1_id, tree.prot_head);
+    try std.testing.expectEqual(n2_id, tree.prob_tail);
+
+    // Touch p2 once -> promotes n2 to protected; n3 remains sole probationary leaf.
+    _ = tree.matchPrefix(&p2);
+    try std.testing.expectEqual(@as(usize, 1), tree.prob_len);
+    try std.testing.expectEqual(@as(usize, 2), tree.prot_len);
+    try std.testing.expectEqual(n3_id, tree.prob_tail);
+    try std.testing.expectEqual(n1_id, tree.prot_tail);
+
+    // Evicting 1 block pops prob_tail (n3) in O(1), leaving n1 & n2 in protected.
+    try std.testing.expectEqual(@as(usize, 1), tree.evictLru(&pager, 1));
+    try std.testing.expect(!tree.nodes.items[n3_id].alive);
+    try std.testing.expectEqual(@as(usize, 0), tree.prob_len);
+
+    // Evicting 1 more pops prot_tail (n1), which promotes n0 (child_count -> 0) into SLRU!
+    try std.testing.expectEqual(@as(usize, 1), tree.evictLru(&pager, 1));
+    try std.testing.expect(!tree.nodes.items[n1_id].alive);
+    try std.testing.expectEqual(@as(u32, 0), tree.nodes.items[n0_id].child_count);
+    try std.testing.expectEqual(vpage.SlruSeg.protected, tree.nodes.items[n0_id].slru_seg);
 }

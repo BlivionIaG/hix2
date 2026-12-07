@@ -68,6 +68,46 @@ pub const PoolConfig = struct {
     vram_kind: hal.MemKind = .device_cached,
 };
 
+pub const DISK_ALIGN: usize = 4096;
+
+pub fn alignDiskSize(n: usize) usize {
+    return std.mem.alignForward(usize, n, DISK_ALIGN);
+}
+
+pub fn isDiskAligned(ptr: [*]const u8, len: usize, offset: u64) bool {
+    return ((@intFromPtr(ptr) | len | @as(usize, @truncate(offset))) & (DISK_ALIGN - 1)) == 0;
+}
+
+pub const OpenedDiskFile = struct {
+    fd: linux.fd_t,
+    direct: bool,
+};
+
+pub fn openDirectOrBuffered(path_z: [*:0]const u8) !OpenedDiskFile {
+    const direct_rc = linux.open(
+        path_z,
+        .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true, .DIRECT = true },
+        0o600,
+    );
+    const direct_err = linux.errno(direct_rc);
+    if (direct_err == .SUCCESS) {
+        return .{ .fd = @intCast(direct_rc), .direct = true };
+    }
+    if (direct_err != .INVAL) return error.OpenFailed;
+
+    const buf_rc = linux.open(
+        path_z,
+        .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    if (linux.errno(buf_rc) != .SUCCESS) return error.OpenFailed;
+    return .{ .fd = @intCast(buf_rc), .direct = false };
+}
+
+pub fn preadExactFd(fd: linux.fd_t, dst: []u8, offset: u64) !void {
+    return util.common.preadExactFd(fd, dst, offset);
+}
+
 pub fn pwriteExactFd(fd: linux.fd_t, src: []const u8, offset: u64) !void {
     var off: usize = 0;
     while (off < src.len) {
@@ -80,6 +120,194 @@ pub fn pwriteExactFd(fd: linux.fd_t, src: []const u8, offset: u64) !void {
         off += n;
     }
 }
+
+/// Reusable `io_uring` helper (`QD=32..64`) with `IORING_REGISTER_BUFFERS` fixed-buffer support
+/// in <= 1 GiB chunks and automatic fallback to `pread`/`pwrite` if `IoUring.init` fails.
+pub const DirectIoRing = struct {
+    pub const RING_ENTRIES: u16 = 64;
+    pub const WAVE_QD: usize = 32;
+    pub const MAX_BATCH_QD: usize = 64;
+    pub const FIXED_CHUNK_BYTES: usize = 1024 * 1024 * 1024;
+
+    pub const OpKind = enum { read, write };
+    pub const IoOp = struct {
+        op: OpKind,
+        buf: [*]u8,
+        len: usize,
+        offset: u64,
+    };
+
+    allocator: std.mem.Allocator,
+    ring: ?linux.IoUring = null,
+    reg_iovecs: []std.posix.iovec = &.{},
+    buffers_registered: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator) DirectIoRing {
+        const ring_opt: ?linux.IoUring = linux.IoUring.init(RING_ENTRIES, 0) catch null;
+        return .{
+            .allocator = allocator,
+            .ring = ring_opt,
+        };
+    }
+
+    pub fn deinit(self: *DirectIoRing) void {
+        if (self.ring) |*r| {
+            if (self.buffers_registered) {
+                r.unregister_buffers() catch {};
+                self.buffers_registered = false;
+            }
+            r.deinit();
+            self.ring = null;
+        }
+        if (self.reg_iovecs.len > 0) {
+            self.allocator.free(self.reg_iovecs);
+            self.reg_iovecs = &.{};
+        }
+    }
+
+    pub fn registerBuffer(self: *DirectIoRing, base: [*]u8, total_len: usize) void {
+        const r = &(self.ring orelse return);
+        if (total_len == 0 or ((@intFromPtr(base) | total_len) & (DISK_ALIGN - 1)) != 0) return;
+
+        if (self.buffers_registered) {
+            r.unregister_buffers() catch {};
+            self.buffers_registered = false;
+        }
+        if (self.reg_iovecs.len > 0) {
+            self.allocator.free(self.reg_iovecs);
+            self.reg_iovecs = &.{};
+        }
+
+        const n_chunks = (total_len + FIXED_CHUNK_BYTES - 1) / FIXED_CHUNK_BYTES;
+        const iovs = self.allocator.alloc(std.posix.iovec, n_chunks) catch return;
+        var pos: usize = 0;
+        for (0..n_chunks) |i| {
+            const chunk_len = @min(total_len - pos, FIXED_CHUNK_BYTES);
+            iovs[i] = .{
+                .base = base + pos,
+                .len = chunk_len,
+            };
+            pos += chunk_len;
+        }
+        r.register_buffers(iovs) catch {
+            self.allocator.free(iovs);
+            return;
+        };
+        self.reg_iovecs = iovs;
+        self.buffers_registered = true;
+    }
+
+    fn findRegisteredChunk(self: *const DirectIoRing, ptr: [*]const u8, len: usize) ?u16 {
+        if (!self.buffers_registered or len == 0) return null;
+        const addr = @intFromPtr(ptr);
+        const end = addr +% len;
+        if (end < addr) return null;
+        for (self.reg_iovecs, 0..) |iov, idx| {
+            const c_start = @intFromPtr(iov.base);
+            const c_end = c_start + iov.len;
+            if (addr >= c_start and end <= c_end) {
+                return @intCast(idx);
+            }
+        }
+        return null;
+    }
+
+    fn execFallbackOp(fd: linux.fd_t, io_op: IoOp) !void {
+        switch (io_op.op) {
+            .read => try preadExactFd(fd, io_op.buf[0..io_op.len], io_op.offset),
+            .write => try pwriteExactFd(fd, io_op.buf[0..io_op.len], io_op.offset),
+        }
+    }
+
+    /// Submits up to `RING_ENTRIES` ops asynchronously into `io_uring`.
+    /// Returns the number of pending CQEs for `waitBatch` (0 when synchronous fallback ran).
+    pub fn submitBatchAsync(self: *DirectIoRing, fd: linux.fd_t, ops: []const IoOp) !usize {
+        if (ops.len == 0) return 0;
+        const r = &(self.ring orelse {
+            for (ops) |op| try execFallbackOp(fd, op);
+            return 0;
+        });
+        if (ops.len > RING_ENTRIES) return error.BatchTooLarge;
+
+        for (ops, 0..) |op, idx| {
+            if (self.findRegisteredChunk(op.buf, op.len)) |buf_idx| {
+                var iov = std.posix.iovec{ .base = op.buf, .len = op.len };
+                _ = switch (op.op) {
+                    .read => try r.read_fixed(@intCast(idx), fd, &iov, op.offset, buf_idx),
+                    .write => try r.write_fixed(@intCast(idx), fd, &iov, op.offset, buf_idx),
+                };
+            } else {
+                _ = switch (op.op) {
+                    .read => try r.read(@intCast(idx), fd, .{ .buffer = op.buf[0..op.len] }, op.offset),
+                    .write => try r.write(@intCast(idx), fd, op.buf[0..op.len], op.offset),
+                };
+            }
+        }
+        _ = try r.submit();
+        return ops.len;
+    }
+
+    pub fn waitBatch(self: *DirectIoRing, fd: linux.fd_t, ops: []const IoOp, pending_count: usize) !void {
+        if (pending_count == 0) return;
+        const r = &(self.ring orelse return);
+
+        var cqes: [RING_ENTRIES]linux.io_uring_cqe = undefined;
+        var done: usize = 0;
+        var first_err: ?anyerror = null;
+        while (done < pending_count) {
+            const n = r.copy_cqes(&cqes, 1) catch |err| {
+                if (first_err == null) first_err = err;
+                break;
+            };
+            for (cqes[0..n]) |cqe| {
+                done += 1;
+                const idx: usize = @intCast(cqe.user_data);
+                const op = ops[idx];
+                if (cqe.res < 0) {
+                    const neg_err: linux.E = @enumFromInt(@as(u16, @intCast(-cqe.res)));
+                    if (neg_err == .INTR or neg_err == .AGAIN) {
+                        execFallbackOp(fd, op) catch |err| {
+                            if (first_err == null) first_err = err;
+                        };
+                    } else if (first_err == null) {
+                        first_err = if (op.op == .read) error.ReadFailed else error.WriteFailed;
+                    }
+                } else {
+                    const got: usize = @intCast(cqe.res);
+                    if (got < op.len) {
+                        if (got == 0) {
+                            if (first_err == null) {
+                                first_err = if (op.op == .read) error.UnexpectedEof else error.WriteFailed;
+                            }
+                        } else {
+                            const rem = IoOp{
+                                .op = op.op,
+                                .buf = op.buf + got,
+                                .len = op.len - got,
+                                .offset = op.offset + got,
+                            };
+                            execFallbackOp(fd, rem) catch |err| {
+                                if (first_err == null) first_err = err;
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        if (first_err) |err| return err;
+    }
+
+    pub fn submitAndWaitBatch(self: *DirectIoRing, fd: linux.fd_t, ops: []const IoOp) !void {
+        var pos: usize = 0;
+        while (pos < ops.len) {
+            const take = @min(ops.len - pos, MAX_BATCH_QD);
+            const chunk = ops[pos .. pos + take];
+            const pending = try self.submitBatchAsync(fd, chunk);
+            try self.waitBatch(fd, chunk, pending);
+            pos += take;
+        }
+    }
+};
 
 /// Shared 3-tier virtual page pool (VRAM <-> Pinned Host RAM <-> Disk) with scan-resistant
 /// SLRU eviction, AQL/HIP signal pin-guards, and cross-queue async DMA overlap.
@@ -94,7 +322,7 @@ pub const VirtualPagePool = struct {
     vram_buf: ?hal.GpuBuf = null,
     ram_buf: ?hal.GpuBuf = null,
     host_vram_emu: ?[]u8 = null,
-    host_ram_emu: ?[]u8 = null,
+    host_ram_emu: ?[]align(DISK_ALIGN) u8 = null,
 
     entries: []PageEntry,
     vram_slots: []VramSlotMeta,
@@ -169,8 +397,9 @@ pub const VirtualPagePool = struct {
             errdefer if (self.host_vram_emu) |hv| allocator.free(hv);
             @memset(self.host_vram_emu.?, 0);
             if (ram_bytes > 0) {
-                self.host_ram_emu = try allocator.alloc(u8, ram_bytes);
-                @memset(self.host_ram_emu.?, 0);
+                const hre = try allocator.alignedAlloc(u8, .fromByteUnits(DISK_ALIGN), ram_bytes);
+                @memset(hre, 0);
+                self.host_ram_emu = hre;
             }
         }
         return self;
@@ -949,4 +1178,66 @@ test "VirtualPagePool 3-tier read-only oversubscribed RAM reclaims clean disk-ba
     }
     try std.testing.expectEqual(@as(u64, 0), pool.stats.evictions_dirty_d2h);
     try std.testing.expect(pool.stats.bytes_disk_read > 0);
+}
+
+test "DirectIoRing 4KiB O_DIRECT fallback and batched QD=32 write/read round-trip" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 4096), alignDiskSize(1));
+    try std.testing.expectEqual(@as(usize, 4096), alignDiskSize(4096));
+    try std.testing.expectEqual(@as(usize, 8192), alignDiskSize(4097));
+
+    const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_direct_io_ut");
+    defer {
+        const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
+        if (dz) |d| {
+            @memcpy(d, tmp_dir);
+            _ = linux.rmdir(d.ptr);
+            allocator.free(d);
+        }
+        allocator.free(tmp_dir);
+    }
+    const disk_path = try std.fmt.allocPrintSentinel(allocator, "{s}/direct_batch.bin", .{tmp_dir}, 0);
+    defer {
+        _ = linux.unlink(disk_path.ptr);
+        allocator.free(disk_path);
+    }
+    const opened = try openDirectOrBuffered(disk_path.ptr);
+    defer _ = linux.close(opened.fd);
+
+    const n_slots: usize = 36;
+    const slot_bytes: usize = DISK_ALIGN;
+    const wbuf = try allocator.alignedAlloc(u8, .fromByteUnits(DISK_ALIGN), n_slots * slot_bytes);
+    defer allocator.free(wbuf);
+    const rbuf = try allocator.alignedAlloc(u8, .fromByteUnits(DISK_ALIGN), n_slots * slot_bytes);
+    defer allocator.free(rbuf);
+    @memset(rbuf, 0);
+
+    try std.testing.expect(isDiskAligned(wbuf.ptr, slot_bytes, 0));
+    try std.testing.expect(isDiskAligned(rbuf.ptr, slot_bytes, slot_bytes));
+
+    for (0..n_slots) |i| {
+        const sl = wbuf[i * slot_bytes ..][0..slot_bytes];
+        for (sl, 0..) |*b, j| {
+            b.* = @truncate((i * 37) +% (j * 13) +% 0x5A);
+        }
+    }
+
+    var io_ring = DirectIoRing.init(allocator);
+    defer io_ring.deinit();
+    io_ring.registerBuffer(wbuf.ptr, wbuf.len);
+
+    var w_ops: [n_slots]DirectIoRing.IoOp = undefined;
+    var r_ops: [n_slots]DirectIoRing.IoOp = undefined;
+    for (0..n_slots) |i| {
+        const off = @as(u64, i) * slot_bytes;
+        w_ops[i] = .{ .op = .write, .buf = wbuf[i * slot_bytes ..].ptr, .len = slot_bytes, .offset = off };
+        r_ops[i] = .{ .op = .read, .buf = rbuf[i * slot_bytes ..].ptr, .len = slot_bytes, .offset = off };
+    }
+    try io_ring.submitAndWaitBatch(opened.fd, &w_ops);
+
+    io_ring.registerBuffer(rbuf.ptr, rbuf.len);
+    const pending = try io_ring.submitBatchAsync(opened.fd, &r_ops);
+    try io_ring.waitBatch(opened.fd, &r_ops, pending);
+
+    try std.testing.expectEqualSlices(u8, wbuf, rbuf);
 }

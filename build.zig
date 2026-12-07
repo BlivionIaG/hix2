@@ -394,6 +394,7 @@ pub fn build(b: *std.Build) void {
     // Bootstrap small-BAR GPU blit copy module (embedded in hix2 binary)
     const blit_hsaco = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, "kernels/hip/blit_copy.hip", "blit_copy", isa_audit_step, &.{
         .{ .name = "hix2_blit_copy", .max_vgprs = "32" },
+        .{ .name = "hix2_blit_batch", .max_vgprs = "32" },
     });
 
     // Phase 4 Non-BTF eBPF Watchdog Object (ebpf/kfd_watch.bpf.c -> zig-out/ebpf/kfd_watch.bpf.o)
