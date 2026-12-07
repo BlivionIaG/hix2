@@ -8,9 +8,12 @@ pub const RawAqlPacket = aql_graph.RawAqlPacket;
 
 pub const DEFAULT_WAIT_TIMEOUT_NS: u64 = 10_000_000_000;
 
+pub const CPU_GFX_TARGET: u32 = 0xFFFF_FFFF;
+
 pub const BackendKind = enum {
     kfd_aql,
     hip_thin,
+    cpu,
 };
 
 pub const MemKind = enum {
@@ -206,6 +209,9 @@ pub const DeviceHAL = struct {
     ) !ModuleHandle {
         var path_buf: [512]u8 = undefined;
         const gfx = self.gfxTarget(dev);
+        if (gfx == CPU_GFX_TARGET) {
+            return try self.loadHsaco(dev, &.{});
+        }
         const elf = blk_read: {
             if (gfx != 0) {
                 var arch_buf: [16]u8 = undefined;

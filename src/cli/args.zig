@@ -1,5 +1,6 @@
 const std = @import("std");
 const hal = @import("../hal/hal.zig");
+const cpu_isa = @import("../cpu/isa.zig");
 const cfg = @import("../model/inkling2/config.zig").Inkling2Config;
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
 const continuous_batch = @import("../model/inkling2/engine.zig");
@@ -9,6 +10,8 @@ const io_uring_http = @import("../server/io_uring_http.zig");
 pub const CliConfig = struct {
     show_help: bool = false,
     backend_kind: hal.BackendKind = .kfd_aql,
+    cpu_isa_opt: ?cpu_isa.CpuIsa = null,
+    cpu_threads: usize = 0,
     gpu_arch_opt: ?[]const u8 = null,
     gpu_idx: u32 = 0,
     hsaco_dir_opt: ?[]const u8 = null,
@@ -91,6 +94,7 @@ pub const CliConfig = struct {
     run_test_qwen4_tp: bool = false,
     run_test_lfm3: bool = false,
     run_bench_lfm3: bool = false,
+    run_test_vektor1: bool = false,
     lfm3_golden_dir: ?[]const u8 = null,
     lfm3_vision_dir: ?[]const u8 = null,
     lfm3_video_dir: ?[]const u8 = null,
@@ -111,7 +115,7 @@ pub const CliConfig = struct {
     }
 
     pub fn shouldRunSmoke(self: *const CliConfig) bool {
-        return self.explicit_smoke or (!self.hasNonSmokeGpuAction() and !self.run_test_loader and self.pack_model_dir == null and self.test_hf_repo == null);
+        return self.explicit_smoke or (!self.hasNonSmokeGpuAction() and !self.run_test_vektor1 and !self.run_test_loader and self.pack_model_dir == null and self.test_hf_repo == null);
     }
 
     pub fn shouldResolveModel(self: *const CliConfig) bool {
@@ -133,6 +137,7 @@ fn parseEnvTrue(s: []const u8) bool {
 fn parseBackendKind(s: []const u8) !hal.BackendKind {
     if (std.mem.eql(u8, s, "kfd")) return .kfd_aql;
     if (std.mem.eql(u8, s, "hip")) return .hip_thin;
+    if (std.mem.eql(u8, s, "cpu")) return .cpu;
     return error.InvalidArgs;
 }
 
@@ -205,7 +210,9 @@ pub fn printUsage(out: anytype) !void {
         \\  --max-header-kb <4..1024>       Max HTTP header size in KiB (env: HIX2_MAX_HEADER_KB, default: 64)
         \\  --hsaco-dir <dir>               Override offline .hsaco kernel directory (env: HIX2_HSACO_DIR)
         \\  --arch <gfx...>                 Restrict runtime GPU arch selection (env: HIX2_GPU_ARCH)
-        \\  --backend <kfd|hip>             HAL backend (env: HIX2_BACKEND, default: kfd; hip native-only for rocprof/rocgdb)
+        \\  --backend <kfd|hip|cpu>         HAL backend (env: HIX2_BACKEND, default: kfd; cpu uses AVX2/AVX-512 SIMD)
+        \\  --cpu-isa <auto|scalar|avx2|avx512> CPU SIMD ISA (env: HIX2_CPU_ISA, default: auto)
+        \\  --cpu-threads <n>               CPU worker thread count, 0=auto (env: HIX2_CPU_THREADS, default: 0)
         \\  --pack-model <dir>              Repack safetensors directory into .hix2pack
         \\  --pack-out <path>               Output .hix2pack path (default: /tmp/inkling2-mini-hi2v41.hix2pack)
         \\
@@ -217,7 +224,7 @@ pub fn printUsage(out: anytype) !void {
         \\  --concurrency | --bench-attn | --bench-decode-l3 | --vision | --bench-sched
         \\  --test-graphs | --bench-16k1k
         \\  --test-spec [dspark] | --test-loader --model-dir <dir> | --test-real-inkling2 | --test-real-qwen4
-        \\  --test-server | --test-p2p | --test-tp | --test-ebpf | --test-vpage | --test-kv-offload | --test-moe-offload | --test-hi2v5 | --test-qwen4 | --test-qwen4-e2e | --test-qwen4-megakernel | --test-qwen4-tp | --test-lfm3 [--pack-file P --golden-dir D] | --bench-lfm3 --pack-file P
+        \\  --test-server | --test-p2p | --test-tp | --test-ebpf | --test-vpage | --test-kv-offload | --test-moe-offload | --test-hi2v5 | --test-qwen4 | --test-qwen4-e2e | --test-qwen4-megakernel | --test-qwen4-tp | --test-lfm3 [--pack-file P --golden-dir D] | --bench-lfm3 --pack-file P | --test-vektor1
         \\  --prefill-len <n> | --iters <n> | --ref <path>
         \\  -h, --help                      Show this help message
         \\
@@ -250,6 +257,8 @@ pub fn applyEnv(c: *CliConfig, em: anytype) !void {
     if (nonEmptyEnv(em, "HIX2_HSACO_DIR")) |v| c.hsaco_dir_opt = v;
     if (nonEmptyEnv(em, "HIX2_GPU_ARCH")) |v| c.gpu_arch_opt = v;
     if (nonEmptyEnv(em, "HIX2_BACKEND")) |v| c.backend_kind = try parseBackendKind(v);
+    if (nonEmptyEnv(em, "HIX2_CPU_ISA")) |v| c.cpu_isa_opt = try cpu_isa.parseCpuIsa(v);
+    if (nonEmptyEnv(em, "HIX2_CPU_THREADS")) |v| c.cpu_threads = std.fmt.parseInt(usize, v, 10) catch return error.InvalidArgs;
     if (nonEmptyEnv(em, "HIX2_TP")) |v| c.tp_world = std.fmt.parseInt(u32, v, 10) catch return error.InvalidArgs;
     if (nonEmptyEnv(em, "HIX2_GPU")) |v| c.gpu_idx = std.fmt.parseInt(u32, v, 10) catch return error.InvalidArgs;
     if (nonEmptyEnv(em, "HIX2_GPUS")) |v| c.gpus_csv = v;
@@ -289,6 +298,14 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
             return;
         } else if (std.mem.eql(u8, arg, "--backend")) {
             c.backend_kind = try parseBackendKind(arg_it.next() orelse return error.InvalidArgs);
+        } else if (std.mem.eql(u8, arg, "--cpu-isa")) {
+            const raw_isa = arg_it.next() orelse return error.InvalidArgs;
+            c.cpu_isa_opt = cpu_isa.parseCpuIsa(raw_isa) catch {
+                try out.print("Error: unknown --cpu-isa '{s}' (expected auto, scalar, avx2, or avx512)\n", .{raw_isa});
+                return error.InvalidArgs;
+            };
+        } else if (std.mem.eql(u8, arg, "--cpu-threads")) {
+            c.cpu_threads = std.fmt.parseInt(usize, arg_it.next() orelse return error.InvalidArgs, 10) catch return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--gpu")) {
             c.gpu_idx = try std.fmt.parseInt(u32, arg_it.next() orelse return error.InvalidArgs, 10);
         } else if (std.mem.eql(u8, arg, "--hsaco-dir")) {
@@ -501,6 +518,8 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
             c.run_bench_lfm3 = true;
         } else if (std.mem.eql(u8, arg, "--test-lfm3")) {
             c.run_test_lfm3 = true;
+        } else if (std.mem.eql(u8, arg, "--test-vektor1")) {
+            c.run_test_vektor1 = true;
         } else {
             try out.print("Unknown argument: {s} (use --help)\n", .{arg});
             return error.InvalidArgs;
