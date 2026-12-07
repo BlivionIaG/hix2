@@ -3,6 +3,7 @@ const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
+const KvPagerMod = @import("../../mem/kv_pager.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const model_config = @import("../../loader/model_config.zig");
 const qwen4_cfg = @import("config.zig");
@@ -206,6 +207,21 @@ fn denseMatmulF64(x: []const f64, w_f16: []const u16, out: []f64, m: usize, n: u
 
 fn f16SliceToF64(src: []const u16, dst: []f64) void {
     for (src, dst) |u, *d| d.* = util.common.f16BitsToF64(u);
+}
+
+fn cosineSimilarityF16(a: []const u16, b: []const u16) f64 {
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |ua, ub| {
+        const fa = util.common.f16BitsToF64(ua);
+        const fb = util.common.f16BitsToF64(ub);
+        dot += fa * fb;
+        na += fa * fa;
+        nb += fb * fb;
+    }
+    const denom = @sqrt(na) * @sqrt(nb);
+    return if (denom > 0.0) dot / denom else 0.0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1050,7 +1066,7 @@ fn testQsaSuite(
                 .block_size = BlkSz,
                 .rope_theta = theta,
                 .eps = 1.0e-6,
-                .pad = 0,
+                .kv_mode = abi.HIX2_KV_MODE_FP16,
             };
             try device.submitKernel(q, k.qsa_prep, .{ sp.m, H_q + H_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&p_args), null);
 
@@ -1092,7 +1108,7 @@ fn testQsaSuite(
                 .max_sel_blocks = 512,
                 .use_sparse = 0,
                 .attn_scale = 1.0 / 16.0,
-                .pad = 0,
+                .kv_mode = abi.HIX2_KV_MODE_FP16,
             };
             const maybe_sig: ?*hal.Signal = if (si == splits.len - 1) sig else null;
             try device.submitKernel(q, k.qsa_attn, .{ sp.m, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&att_args), maybe_sig);
@@ -1296,7 +1312,7 @@ fn testQsaSuite(
             .max_sel_blocks = MaxSel,
             .use_sparse = 1,
             .attn_scale = 1.0 / 16.0,
-            .pad = 0,
+            .kv_mode = abi.HIX2_KV_MODE_FP16,
         };
         try device.submitKernel(q, k.qsa_attn, .{ M_q, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sa_args), sig);
         try device.waitSignal(q, sig, 10_000_000_000);
@@ -1354,6 +1370,11 @@ fn testQsaSuite(
         var s_vals = try allocator.alloc(f64, S_tot);
         defer allocator.free(s_vals);
 
+        var cpu_sel = try allocator.alloc(u32, MaxSel);
+        defer allocator.free(cpu_sel);
+        var gpu_sel = try allocator.alloc(u32, MaxSel);
+        defer allocator.free(gpu_sel);
+
         for (0..M_q) |t| {
             const p = PosStart + t;
             const n_vis = @min((p + 1) / R_comp, N_vis_max);
@@ -1376,6 +1397,17 @@ fn testQsaSuite(
                     return a.idx < b.idx;
                 }
             }.lessThan);
+
+            for (0..MaxSel) |si| {
+                cpu_sel[si] = @intCast(blk_scores[si].idx);
+                gpu_sel[si] = got_sb1[t * MaxSel + si];
+            }
+            std.mem.sort(u32, cpu_sel, {}, std.sort.asc(u32));
+            std.mem.sort(u32, gpu_sel, {}, std.sort.asc(u32));
+            if (!std.mem.eql(u32, gpu_sel, cpu_sel)) {
+                try out.print("[FAIL] qwen4_qsa_topk_exact_parity: block selection mismatch at tok={d}\n", .{t});
+                return error.VerificationFailed;
+            }
 
             var att_len: usize = 0;
             for (0..MaxSel) |si| {
@@ -1456,6 +1488,8 @@ fn testQsaSuite(
             .use_sparse = 1,
             .num_splits = 8,
             .attn_scale = 1.0 / 16.0,
+            .kv_mode = abi.HIX2_KV_MODE_FP16,
+            .pad = 0,
         };
         try device.submitKernel(q, k.qsa_attn_split, .{ M_q, H_q, 8 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&split_sp), null);
         const red_sp = abi.Hix2Qwen4QsaAttnReduceArgs{
@@ -1498,6 +1532,8 @@ fn testQsaSuite(
             .use_sparse = 0,
             .num_splits = 7,
             .attn_scale = 1.0 / 16.0,
+            .kv_mode = abi.HIX2_KV_MODE_FP16,
+            .pad = 0,
         };
         try device.submitKernel(q, k.qsa_attn_split, .{ 2, H_q, 7 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dense_split), null);
         const red_den = abi.Hix2Qwen4QsaAttnReduceArgs{
@@ -1531,7 +1567,7 @@ fn testQsaSuite(
             .max_sel_blocks = MaxSel,
             .use_sparse = 0,
             .attn_scale = 1.0 / 16.0,
-            .pad = 0,
+            .kv_mode = abi.HIX2_KV_MODE_FP16,
         };
         try device.submitKernel(q, k.qsa_attn, .{ 2, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ref_den_args), sig);
         try device.waitSignal(q, sig, 5_000_000_000);
@@ -1551,6 +1587,250 @@ fn testQsaSuite(
             return error.VerificationFailed;
         }
         try out.print("[PASS] qwen4_qsa_split_parity (sparse_s8={e:.3}, dense_s7={e:.3})\n", .{ st_split_sp.rel_l2, st_split_dn.rel_l2 });
+    }
+
+    // Part C: QSA int8_per32 vs fp16 KV Cache Parity (prep + dense attn + sparse attn + split-KV)
+    arena.reset(saved);
+    {
+        const H_q: usize = 16;
+        const H_kv: usize = 2;
+        const D: usize = 256;
+        const Rdim: usize = 64;
+        const BlkSz: usize = 16;
+        const S_tot: usize = 320;
+        const NumPoolBlks: usize = S_tot / BlkSz; // 20
+        const I_h: usize = 4;
+        const I_d: usize = 128;
+        const R_comp: usize = 4;
+        const N_vis_max: usize = S_tot / R_comp; // 80
+        const MaxSel: usize = 64;
+        const M_pre: usize = 316;
+        const M_q: usize = 4;
+        const theta: f32 = 10_000_000.0;
+
+        const fp16_blk_b = KvPagerMod.bytesPerBlock(.fp16, H_kv, D, BlkSz);
+        const i8_blk_b = KvPagerMod.bytesPerBlock(.int8_per32, H_kv, D, BlkSz);
+        if (fp16_blk_b != 32768 or i8_blk_b != 18432) return error.VerificationFailed;
+
+        const qg_all = try allocator.alloc(u16, S_tot * H_q * 2 * D);
+        defer allocator.free(qg_all);
+        const k_all = try allocator.alloc(u16, S_tot * H_kv * D);
+        defer allocator.free(k_all);
+        const v_all = try allocator.alloc(u16, S_tot * H_kv * D);
+        defer allocator.free(v_all);
+        const qnw = try allocator.alloc(u16, D);
+        defer allocator.free(qnw);
+        const knw = try allocator.alloc(u16, D);
+        defer allocator.free(knw);
+        const q_idx = try allocator.alloc(u16, M_q * I_h * I_d);
+        defer allocator.free(q_idx);
+        const k_comp = try allocator.alloc(u16, N_vis_max * I_d);
+        defer allocator.free(k_comp);
+        const blk_tbl = try allocator.alloc(u32, NumPoolBlks);
+        defer allocator.free(blk_tbl);
+
+        fillDetF16(qg_all, 0x601, 0.02);
+        fillDetF16(k_all, 0x602, 0.02);
+        fillDetF16(v_all, 0x603, 0.02);
+        fillSmallF16(qnw, 0x604, 0.0, 0.004);
+        fillSmallF16(knw, 0x605, 0.0, 0.004);
+        fillDetF16(q_idx, 0x606, 0.03);
+        fillDetF16(k_comp, 0x607, 0.03);
+        for (blk_tbl, 0..) |*bt, bi| bt.* = @intCast(NumPoolBlks - 1 - bi);
+
+        const qg_d = try arena.allocUpload(device, std.mem.sliceAsBytes(qg_all), 128);
+        const k_d = try arena.allocUpload(device, std.mem.sliceAsBytes(k_all), 128);
+        const v_d = try arena.allocUpload(device, std.mem.sliceAsBytes(v_all), 128);
+        const qnw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(qnw), 128);
+        const knw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(knw), 128);
+        const bt_d = try arena.allocUpload(device, std.mem.sliceAsBytes(blk_tbl), 128);
+        const qi_d = try arena.allocUpload(device, std.mem.sliceAsBytes(q_idx), 128);
+        const kc_d = try arena.allocUpload(device, std.mem.sliceAsBytes(k_comp), 128);
+
+        const kv_f16_d = try arena.alloc(NumPoolBlks * fp16_blk_b, 256);
+        const kv_i8_d = try arena.alloc(NumPoolBlks * i8_blk_b, 256);
+        try arena.zeroSlice(allocator, device, kv_f16_d);
+        try arena.zeroSlice(allocator, device, kv_i8_d);
+
+        const q_out_d = try arena.alloc(S_tot * H_q * D * 2, 128);
+        const gate_out_d = try arena.alloc(S_tot * H_q * D * 2, 128);
+        const sc_d = try arena.alloc(M_q * (N_vis_max + 1) * 4, 128);
+        const sb_d = try arena.alloc(M_q * MaxSel * 4, 128);
+        const nsel_d = try arena.alloc(M_q * 4, 128);
+        const out_f16_d = try arena.alloc(S_tot * H_q * D * 2, 128);
+        const out_i8_d = try arena.alloc(S_tot * H_q * D * 2, 128);
+        const out_i8_sp_d = try arena.alloc(M_q * H_q * D * 2, 128);
+        const pml_d = try arena.alloc(M_q * H_q * 8 * 2 * 4, 256);
+        const pacc_d = try arena.alloc(M_q * H_q * 8 * D * 4, 256);
+
+        const prep_chunks = [_]struct { s: u32, m: u32 }{
+            .{ .s = 0, .m = M_pre },
+            .{ .s = M_pre, .m = M_q },
+        };
+        for (prep_chunks) |ch| {
+            const pa_f16 = abi.Hix2Qwen4QsaPrepArgs{
+                .q_gate_va = qg_d.va + ch.s * H_q * 2 * D * 2,
+                .k_va = k_d.va + ch.s * H_kv * D * 2,
+                .v_va = v_d.va + ch.s * H_kv * D * 2,
+                .q_norm_w_va = qnw_d.va,
+                .k_norm_w_va = knw_d.va,
+                .q_out_va = q_out_d.va + ch.s * H_q * D * 2,
+                .gate_out_va = gate_out_d.va + ch.s * H_q * D * 2,
+                .kv_pool_va = kv_f16_d.va,
+                .block_table_va = bt_d.va,
+                .m_tokens = ch.m,
+                .pos_start = ch.s,
+                .num_q_heads = H_q,
+                .num_kv_heads = H_kv,
+                .head_dim = D,
+                .rotary_dim = Rdim,
+                .block_size = BlkSz,
+                .rope_theta = theta,
+                .eps = 1.0e-6,
+                .kv_mode = abi.HIX2_KV_MODE_FP16,
+            };
+            try device.submitKernel(q, k.qsa_prep, .{ ch.m, H_q + H_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&pa_f16), null);
+
+            var pa_i8 = pa_f16;
+            pa_i8.kv_pool_va = kv_i8_d.va;
+            pa_i8.kv_mode = abi.HIX2_KV_MODE_INT8_PER32;
+            try device.submitKernel(q, k.qsa_prep, .{ ch.m, H_q + H_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&pa_i8), null);
+        }
+
+        const tk_i8 = abi.Hix2Qwen4QsaIdxTopkArgs{
+            .q_idx_va = qi_d.va,
+            .k_comp_va = kc_d.va,
+            .scores_scratch_va = sc_d.va,
+            .sel_blocks_va = sb_d.va,
+            .sel_counts_va = nsel_d.va,
+            .m_tokens = M_q,
+            .pos_start = M_pre,
+            .seq_len_total = S_tot,
+            .idx_n_heads = I_h,
+            .idx_head_dim = I_d,
+            .compress_ratio = R_comp,
+            .max_sel_blocks = MaxSel,
+            .idx_scale = @floatCast(1.0 / @sqrt(128.0)),
+        };
+        try device.submitKernel(q, k.qsa_idx_topk, .{ M_q, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_i8), null);
+
+        // 1. Dense prefill [0..M_pre)
+        const den_f16 = abi.Hix2Qwen4QsaAttnArgs{
+            .q_va = q_out_d.va,
+            .gate_va = gate_out_d.va,
+            .kv_pool_va = kv_f16_d.va,
+            .block_table_va = bt_d.va,
+            .sel_blocks_va = 0,
+            .sel_counts_va = 0,
+            .out_va = out_f16_d.va,
+            .m_tokens = M_pre,
+            .pos_start = 0,
+            .seq_len_total = M_pre,
+            .num_q_heads = H_q,
+            .num_kv_heads = H_kv,
+            .head_dim = D,
+            .block_size = BlkSz,
+            .compress_ratio = R_comp,
+            .max_sel_blocks = MaxSel,
+            .use_sparse = 0,
+            .attn_scale = 1.0 / 16.0,
+            .kv_mode = abi.HIX2_KV_MODE_FP16,
+        };
+        try device.submitKernel(q, k.qsa_attn, .{ M_pre, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&den_f16), null);
+
+        var den_i8 = den_f16;
+        den_i8.kv_pool_va = kv_i8_d.va;
+        den_i8.out_va = out_i8_d.va;
+        den_i8.kv_mode = abi.HIX2_KV_MODE_INT8_PER32;
+        try device.submitKernel(q, k.qsa_attn, .{ M_pre, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&den_i8), null);
+
+        // 2. Sparse [M_pre..S_tot) with qsa_attn and qsa_attn_split + reduce
+        const sp_off_b = M_pre * H_q * D * 2;
+        const sp_f16 = abi.Hix2Qwen4QsaAttnArgs{
+            .q_va = q_out_d.va + sp_off_b,
+            .gate_va = gate_out_d.va + sp_off_b,
+            .kv_pool_va = kv_f16_d.va,
+            .block_table_va = bt_d.va,
+            .sel_blocks_va = sb_d.va,
+            .sel_counts_va = nsel_d.va,
+            .out_va = out_f16_d.va + sp_off_b,
+            .m_tokens = M_q,
+            .pos_start = M_pre,
+            .seq_len_total = S_tot,
+            .num_q_heads = H_q,
+            .num_kv_heads = H_kv,
+            .head_dim = D,
+            .block_size = BlkSz,
+            .compress_ratio = R_comp,
+            .max_sel_blocks = MaxSel,
+            .use_sparse = 1,
+            .attn_scale = 1.0 / 16.0,
+            .kv_mode = abi.HIX2_KV_MODE_FP16,
+        };
+        try device.submitKernel(q, k.qsa_attn, .{ M_q, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_f16), null);
+
+        var sp_i8 = sp_f16;
+        sp_i8.kv_pool_va = kv_i8_d.va;
+        sp_i8.out_va = out_i8_d.va + sp_off_b;
+        sp_i8.kv_mode = abi.HIX2_KV_MODE_INT8_PER32;
+        try device.submitKernel(q, k.qsa_attn, .{ M_q, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_i8), null);
+
+        const sp_split_i8 = abi.Hix2Qwen4QsaAttnSplitArgs{
+            .q_va = q_out_d.va + sp_off_b,
+            .kv_pool_va = kv_i8_d.va,
+            .block_table_va = bt_d.va,
+            .sel_blocks_va = sb_d.va,
+            .sel_counts_va = nsel_d.va,
+            .partial_ml_va = pml_d.va,
+            .partial_acc_va = pacc_d.va,
+            .m_tokens = M_q,
+            .pos_start = M_pre,
+            .seq_len_total = S_tot,
+            .num_q_heads = H_q,
+            .num_kv_heads = H_kv,
+            .head_dim = D,
+            .block_size = BlkSz,
+            .compress_ratio = R_comp,
+            .max_sel_blocks = MaxSel,
+            .use_sparse = 1,
+            .num_splits = 8,
+            .attn_scale = 1.0 / 16.0,
+            .kv_mode = abi.HIX2_KV_MODE_INT8_PER32,
+            .pad = 0,
+        };
+        try device.submitKernel(q, k.qsa_attn_split, .{ M_q, H_q, 8 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_split_i8), null);
+        const red_i8 = abi.Hix2Qwen4QsaAttnReduceArgs{
+            .partial_ml_va = pml_d.va,
+            .partial_acc_va = pacc_d.va,
+            .gate_va = gate_out_d.va + sp_off_b,
+            .out_va = out_i8_sp_d.va,
+            .m_tokens = M_q,
+            .num_q_heads = H_q,
+            .head_dim = D,
+            .num_splits = 8,
+        };
+        try device.submitKernel(q, k.qsa_attn_reduce, .{ M_q, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&red_i8), sig);
+        try device.waitSignal(q, sig, 10_000_000_000);
+
+        const got_f16 = try allocator.alloc(u16, S_tot * H_q * D);
+        defer allocator.free(got_f16);
+        const got_i8 = try allocator.alloc(u16, S_tot * H_q * D);
+        defer allocator.free(got_i8);
+        const got_i8_sp = try allocator.alloc(u16, M_q * H_q * D);
+        defer allocator.free(got_i8_sp);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_f16), out_f16_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_i8), out_i8_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_i8_sp), out_i8_sp_d);
+
+        const pre_len = M_pre * H_q * D;
+        const cos_dense = cosineSimilarityF16(got_f16[0..pre_len], got_i8[0..pre_len]);
+        const cos_sparse = cosineSimilarityF16(got_f16[pre_len..], got_i8[pre_len..]);
+        const cos_split = cosineSimilarityF16(got_f16[pre_len..], got_i8_sp);
+        if (cos_dense < 0.995 or cos_sparse < 0.995 or cos_split < 0.995) {
+            try out.print("[FAIL] qwen4_qsa_int8_per32_parity: cos_dense={d:.6} cos_sparse={d:.6} cos_split={d:.6}\n", .{ cos_dense, cos_sparse, cos_split });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] qwen4_qsa_int8_per32_parity (18KiB/blk, cos_dense={d:.6}, cos_sparse={d:.6}, cos_split={d:.6})\n", .{ cos_dense, cos_sparse, cos_split });
     }
 }
 
@@ -2297,9 +2577,9 @@ fn testFourLayerE2E(
                 try submitDenseMatmul(device, q, null, k.dense_gemv, blk_in_d.va, qsa_qgw_d.va, qsa_qg_d.va, bch.m, H_q * 2 * D_qsa, H);
                 try submitDenseMatmul(device, q, null, k.dense_gemv, blk_in_d.va, qsa_kw_d.va, qsa_k_d.va, bch.m, H_kv * D_qsa, H);
                 try submitDenseMatmul(device, q, null, k.dense_gemv, blk_in_d.va, qsa_vw_d.va, qsa_v_d.va, bch.m, H_kv * D_qsa, H);
-                const qpa = abi.Hix2Qwen4QsaPrepArgs{ .q_gate_va = qsa_qg_d.va, .k_va = qsa_k_d.va, .v_va = qsa_v_d.va, .q_norm_w_va = qsa_qnw_d.va, .k_norm_w_va = qsa_knw_d.va, .q_out_va = qsa_q_d.va, .gate_out_va = qsa_g_d.va, .kv_pool_va = qsa_kv_d.va, .block_table_va = bt_d.va, .m_tokens = bch.m, .pos_start = bch.pos, .num_q_heads = H_q, .num_kv_heads = H_kv, .head_dim = D_qsa, .rotary_dim = 64, .block_size = 16, .rope_theta = 10_000_000.0, .eps = 1.0e-6, .pad = 0 };
+                const qpa = abi.Hix2Qwen4QsaPrepArgs{ .q_gate_va = qsa_qg_d.va, .k_va = qsa_k_d.va, .v_va = qsa_v_d.va, .q_norm_w_va = qsa_qnw_d.va, .k_norm_w_va = qsa_knw_d.va, .q_out_va = qsa_q_d.va, .gate_out_va = qsa_g_d.va, .kv_pool_va = qsa_kv_d.va, .block_table_va = bt_d.va, .m_tokens = bch.m, .pos_start = bch.pos, .num_q_heads = H_q, .num_kv_heads = H_kv, .head_dim = D_qsa, .rotary_dim = 64, .block_size = 16, .rope_theta = 10_000_000.0, .eps = 1.0e-6, .kv_mode = abi.HIX2_KV_MODE_FP16 };
                 try device.submitKernel(q, k.qsa_prep, .{ bch.m, H_q + H_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null);
-                const qaa = abi.Hix2Qwen4QsaAttnArgs{ .q_va = qsa_q_d.va, .gate_va = qsa_g_d.va, .kv_pool_va = qsa_kv_d.va, .block_table_va = bt_d.va, .sel_blocks_va = 0, .sel_counts_va = 0, .out_va = qsa_o_d.va, .m_tokens = bch.m, .pos_start = bch.pos, .seq_len_total = bch.pos + bch.m, .num_q_heads = H_q, .num_kv_heads = H_kv, .head_dim = D_qsa, .block_size = 16, .compress_ratio = 4, .max_sel_blocks = 512, .use_sparse = 0, .attn_scale = 1.0 / 16.0, .pad = 0 };
+                const qaa = abi.Hix2Qwen4QsaAttnArgs{ .q_va = qsa_q_d.va, .gate_va = qsa_g_d.va, .kv_pool_va = qsa_kv_d.va, .block_table_va = bt_d.va, .sel_blocks_va = 0, .sel_counts_va = 0, .out_va = qsa_o_d.va, .m_tokens = bch.m, .pos_start = bch.pos, .seq_len_total = bch.pos + bch.m, .num_q_heads = H_q, .num_kv_heads = H_kv, .head_dim = D_qsa, .block_size = 16, .compress_ratio = 4, .max_sel_blocks = 512, .use_sparse = 0, .attn_scale = 1.0 / 16.0, .kv_mode = abi.HIX2_KV_MODE_FP16 };
                 try device.submitKernel(q, k.qsa_attn, .{ bch.m, H_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qaa), null);
                 try submitDenseMatmul(device, q, null, k.dense_gemv, qsa_o_d.va, qsa_ow_d.va, sub_o_d.va, bch.m, H, H_q * D_qsa);
             }

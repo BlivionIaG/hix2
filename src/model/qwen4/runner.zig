@@ -20,6 +20,15 @@ const io_uring_http = @import("../../server/io_uring_http.zig");
 const qwen4_cfg = @import("config.zig");
 const ngram = @import("ngram.zig");
 
+comptime {
+    if (@sizeOf(abi.Hix2Qwen4QsaPrepArgs) != 112) @compileError("Hix2Qwen4QsaPrepArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaIdxPrepArgs) != 80) @compileError("Hix2Qwen4QsaIdxPrepArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaIdxTopkArgs) != 72) @compileError("Hix2Qwen4QsaIdxTopkArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaAttnArgs) != 104) @compileError("Hix2Qwen4QsaAttnArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaAttnSplitArgs) != 112) @compileError("Hix2Qwen4QsaAttnSplitArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4QsaAttnReduceArgs) != 48) @compileError("Hix2Qwen4QsaAttnReduceArgs size mismatch");
+}
+
 pub const PleStorageMode = ngram.PleStorageMode;
 pub const parsePleStorageMode = ngram.parsePleStorageMode;
 
@@ -29,6 +38,7 @@ pub const Qwen4EngineConfig = struct {
     max_active_seqs: usize = 2,
     served_model_name: []const u8 = "qwen4-35b-a3b",
     ple_storage: PleStorageMode = .auto,
+    kv_mode: KvPagerMod.KvCacheMode = .fp16,
     moe_offload_vram_mb: usize = 0,
     moe_offload_ram_mb: usize = 0,
     moe_offload_vram_slots_per_layer: usize = 0,
@@ -266,7 +276,14 @@ fn computeWeightVramBytes(entries: []const hix2pack.Hix2PackEntry, n_routed_expe
     return vram_bytes;
 }
 
-fn computePerSlotStateBytes(mc: *const model_config.ModelConfig, num_ple: usize, num_gdn: usize, num_qsa: usize, max_seq: usize) usize {
+fn computePerSlotStateBytes(
+    mc: *const model_config.ModelConfig,
+    num_ple: usize,
+    num_gdn: usize,
+    num_qsa: usize,
+    max_seq: usize,
+    kv_mode: KvPagerMod.KvCacheMode,
+) usize {
     const H: usize = @intCast(mc.hidden_size);
     const HC: usize = @intCast(mc.hc_count);
     const HCH: usize = HC * H;
@@ -287,7 +304,7 @@ fn computePerSlotStateBytes(mc: *const model_config.ModelConfig, num_ple: usize,
     const ple_st_sz = HCH * ple_k_m1_dil * 2;
     const gdn_cst_sz = c_gdn * gdn_k_m1 * 2;
     const gdn_rec_sz = h_v * d_v * d_k * 4;
-    const qsa_kv_sz = num_blocks * 2 * h_kv * 16 * D * 2;
+    const qsa_kv_sz = num_blocks * KvPagerMod.bytesPerBlock(kv_mode, h_kv, D, 16);
     const qsa_ring_sz = i_comp * i_d * 2;
     const qsa_comp_sz = num_comp_blocks * i_d * 2;
 
@@ -440,7 +457,7 @@ pub fn estimateServingVramFromPack(
     max_seq: u32,
     max_chunk: u32,
 ) !Qwen4VramEstimate {
-    return estimateServingVramFromPackEx(allocator, pack_path, max_seq, max_chunk, 0);
+    return estimateServingVramFromPackEx(allocator, pack_path, max_seq, max_chunk, 0, .fp16);
 }
 
 pub fn estimateServingVramFromPackEx(
@@ -449,6 +466,7 @@ pub fn estimateServingVramFromPackEx(
     max_seq: u32,
     max_chunk: u32,
     moe_offload_vram_mb: usize,
+    kv_mode: KvPagerMod.KvCacheMode,
 ) !Qwen4VramEstimate {
     var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer stream.deinit();
@@ -467,7 +485,7 @@ pub fn estimateServingVramFromPackEx(
     const offload_moe = (moe_offload_vram_mb > 0);
     const w_bytes = computeWeightVramBytes(stream.entries, mc.n_routed_experts, offload_moe) +
         (if (offload_moe) @as(u64, moe_offload_vram_mb) * 1024 * 1024 else 0);
-    const s_bytes = computePerSlotStateBytes(&mc, num_ple, num_gdn, num_qsa, @intCast(max_seq));
+    const s_bytes = computePerSlotStateBytes(&mc, num_ple, num_gdn, num_qsa, @intCast(max_seq), kv_mode);
     const est_scratch = computeScratchVramBytes(&mc, @intCast(max_seq), @intCast(max_chunk));
     return .{
         .weights_bytes = w_bytes,
@@ -1698,7 +1716,7 @@ pub const Qwen4Engine = struct {
         defer allocator.free(qsa_specs);
         @memset(qsa_specs, KvPagerMod.KvLayerSpec{ .window = 0 });
         const kv_arena_bytes = if (weights.num_qsa_layers > 0)
-            KvPagerMod.KvPager.requiredArenaBytes(.fp16, qsa_specs, cfg.max_active_seqs, kv_blocks, max_seq, h_kv, D)
+            KvPagerMod.KvPager.requiredArenaBytes(cfg.kv_mode, qsa_specs, cfg.max_active_seqs, kv_blocks, max_seq, h_kv, D)
         else
             0;
         const state_bytes = cfg.max_active_seqs * non_kv_per_slot + kv_arena_bytes + 16384;
@@ -1751,7 +1769,7 @@ pub const Qwen4Engine = struct {
         }
 
         var kv_pager_opt: ?KvPagerMod.KvPager = if (weights.num_qsa_layers > 0)
-            try KvPagerMod.KvPager.init(allocator, device, &state_arena, .fp16, qsa_specs, cfg.max_active_seqs, kv_blocks, max_seq, h_kv, D)
+            try KvPagerMod.KvPager.init(allocator, device, &state_arena, cfg.kv_mode, qsa_specs, cfg.max_active_seqs, kv_blocks, max_seq, h_kv, D)
         else
             null;
         errdefer if (kv_pager_opt) |*kp| kp.deinit();
@@ -3320,7 +3338,7 @@ pub const Qwen4Engine = struct {
                             .block_size = 16,
                             .rope_theta = mc.rope_theta,
                             .eps = mc.rms_norm_eps,
-                            .pad = 0,
+                            .kv_mode = @intFromEnum(self.cfg.kv_mode),
                         };
                         try self.device.submitKernelEx(self.q, self.k.qsa_prep, .{ len_i, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, if (bi == 0) q_pipe else q_par);
                         if (active_capture) try cap_entry.?.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "pos_start"), .pos_u32);
@@ -3396,6 +3414,8 @@ pub const Qwen4Engine = struct {
                                 .use_sparse = use_sparse_i,
                                 .num_splits = n_splits,
                                 .attn_scale = attn_scale_qsa,
+                                .kv_mode = @intFromEnum(self.cfg.kv_mode),
+                                .pad = 0,
                             };
                             try self.device.submitKernelEx(self.q, self.k.qsa_attn_split, .{ len_i, h_q, n_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qsa_split), null, if (q5_first) q_pipe else q_par);
                             if (active_capture) {
@@ -3424,7 +3444,7 @@ pub const Qwen4Engine = struct {
                                 .max_sel_blocks = max_sel,
                                 .use_sparse = use_sparse_i,
                                 .attn_scale = attn_scale_qsa,
-                                .pad = 0,
+                                .kv_mode = @intFromEnum(self.cfg.kv_mode),
                             };
                             try self.device.submitKernelEx(self.q, self.k.qsa_attn, .{ len_i, h_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qaa), null, if (q5_first) q_pipe else q_par);
                             if (active_capture) {
@@ -4397,3 +4417,76 @@ pub const Qwen4Engine = struct {
         return .{ .ptr = self, .vtable = &BACKEND_VTABLE };
     }
 };
+
+test "Qwen4 QSA ABI struct sizes and int8_per32 KV sizing" {
+    try std.testing.expectEqual(@as(usize, 112), @sizeOf(abi.Hix2Qwen4QsaPrepArgs));
+    try std.testing.expectEqual(@as(usize, 80), @sizeOf(abi.Hix2Qwen4QsaIdxPrepArgs));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(abi.Hix2Qwen4QsaIdxTopkArgs));
+    try std.testing.expectEqual(@as(usize, 104), @sizeOf(abi.Hix2Qwen4QsaAttnArgs));
+    try std.testing.expectEqual(@as(usize, 112), @sizeOf(abi.Hix2Qwen4QsaAttnSplitArgs));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.Hix2Qwen4QsaAttnReduceArgs));
+
+    const default_cfg = Qwen4EngineConfig{};
+    try std.testing.expectEqual(KvPagerMod.KvCacheMode.fp16, default_cfg.kv_mode);
+
+    const fp16_blk = KvPagerMod.bytesPerBlock(.fp16, 2, 256, 16);
+    const i8_blk = KvPagerMod.bytesPerBlock(.int8_per32, 2, 256, 16);
+    try std.testing.expectEqual(@as(usize, 32 * 1024), fp16_blk);
+    try std.testing.expectEqual(@as(usize, 18 * 1024), i8_blk);
+    try std.testing.expectEqual(@as(usize, 180 * 1024), 10 * i8_blk);
+    try std.testing.expectEqual(@as(usize, 45 * 4096), 10 * i8_blk);
+
+    const mc = qwen4_cfg.defaultModelConfig();
+    const fp16_slot = computePerSlotStateBytes(&mc, 40, 30, 10, 1024, .fp16);
+    const i8_slot = computePerSlotStateBytes(&mc, 40, 30, 10, 1024, .int8_per32);
+    try std.testing.expectEqual(10 * 64 * (fp16_blk - i8_blk), fp16_slot - i8_slot);
+
+    var store = try KvOffloadMod.KvOffloadStore.init(std.testing.allocator, null, null, .{
+        .block_bytes = i8_blk,
+        .num_tracked_layers = 10,
+        .num_ram_slots = 4,
+    });
+    defer store.deinit();
+    try std.testing.expectEqual(@as(usize, 180 * 1024), store.slot_bytes);
+}
+
+test "Qwen4 QSA int8_per32 host quant-dequant cosine similarity >= 0.995" {
+    const D: usize = 256;
+    var src: [D]f32 = undefined;
+    var rec: [D]i8 = undefined;
+    var scales: [D / 32]f32 = undefined;
+    var zeros: [D / 32]f32 = undefined;
+    for (0..D) |i| {
+        const x = @sin(@as(f32, @floatFromInt(i)) * 0.173) * 1.4 + @cos(@as(f32, @floatFromInt(i)) * 0.041) * 0.35;
+        src[i] = @floatCast(@as(f16, @floatCast(x)));
+    }
+    for (0..D / 32) |g| {
+        var lo: f32 = src[g * 32];
+        var hi: f32 = src[g * 32];
+        for (1..32) |j| {
+            lo = @min(lo, src[g * 32 + j]);
+            hi = @max(hi, src[g * 32 + j]);
+        }
+        const z_f16: f16 = @floatCast(0.5 * (lo + hi));
+        const s_f16: f16 = @floatCast(@max((hi - lo) / 254.0, 1.0e-6));
+        zeros[g] = @floatCast(z_f16);
+        scales[g] = @floatCast(s_f16);
+        for (0..32) |j| {
+            const qf = @round((src[g * 32 + j] - zeros[g]) / scales[g]);
+            rec[g * 32 + j] = @intFromFloat(std.math.clamp(qf, -127.0, 127.0));
+        }
+    }
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (0..D) |i| {
+        const g = i / 32;
+        const a: f64 = src[i];
+        const b: f64 = @as(f64, @floatFromInt(rec[i])) * scales[g] + zeros[g];
+        dot += a * b;
+        na += a * a;
+        nb += b * b;
+    }
+    const cos_sim = dot / (@sqrt(na) * @sqrt(nb));
+    try std.testing.expect(cos_sim >= 0.995);
+}

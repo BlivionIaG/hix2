@@ -51,6 +51,109 @@ __device__ __forceinline__ uint32_t nonneg_f32_to_u32(float v) {
     return (v <= 0.0f) ? 0u : __builtin_bit_cast(uint32_t, v);
 }
 
+__device__ __forceinline__ void qsa_quant_group32_write(
+    float v,
+    uint32_t grp,
+    uint32_t lane,
+    G_PTR(uint8_t) rec) {
+    float lo = v;
+    float hi = v;
+    lo = fminf(lo, hix2_shfl_xor_f32<16>(lo)); hi = fmaxf(hi, hix2_shfl_xor_f32<16>(hi));
+    lo = fminf(lo, hix2_shfl_xor_f32<8>(lo));  hi = fmaxf(hi, hix2_shfl_xor_f32<8>(hi));
+    lo = fminf(lo, hix2_shfl_xor_f32<4>(lo));  hi = fmaxf(hi, hix2_shfl_xor_f32<4>(hi));
+    lo = fminf(lo, hix2_shfl_xor_f32<2>(lo));  hi = fmaxf(hi, hix2_shfl_xor_f32<2>(hi));
+    lo = fminf(lo, hix2_shfl_xor_f32<1>(lo));  hi = fmaxf(hi, hix2_shfl_xor_f32<1>(hi));
+
+    const float zero = 0.5f * (lo + hi);
+    const float scale = fmaxf((hi - lo) * (1.0f / 254.0f), 1.0e-6f);
+    const uint32_t meta_word = hix2_pack_h2_bits(scale, zero);
+    float s_q = 0.0f, z_q = 0.0f;
+    hix2_unpack_h2_word(meta_word, s_q, z_q);
+    int qi = static_cast<int>(rintf((v - z_q) / s_q));
+    qi = (qi < -127) ? -127 : ((qi > 127) ? 127 : qi);
+    const uint32_t qb = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
+
+    const uint32_t base_l = (lane & 7u) * 4u;
+    const uint32_t packed4 =
+        __shfl(qb, static_cast<int>(base_l + 0u), 32) |
+        (__shfl(qb, static_cast<int>(base_l + 1u), 32) << 8) |
+        (__shfl(qb, static_cast<int>(base_l + 2u), 32) << 16) |
+        (__shfl(qb, static_cast<int>(base_l + 3u), 32) << 24);
+
+    if (lane < 8u) {
+        reinterpret_cast<G_PTR(uint32_t)>(rec + grp * 32u)[lane] = packed4;
+    }
+    if (lane == 0u) {
+        *reinterpret_cast<G_PTR(uint32_t)>(rec + 256u + grp * 4u) = meta_word;
+    }
+}
+
+__device__ __forceinline__ void qsa_attend_pos(
+    uint32_t kp,
+    uint32_t kh,
+    uint32_t tid,
+    int wave,
+    int lane,
+    uint32_t block_size,
+    bool blk16,
+    bool is_fp16,
+    float attn_scale,
+    uint32_t q_u32,
+    float q0,
+    float q1,
+    float q_sum,
+    uint64_t pool_recs,
+    G_CPTR(uint32_t) blk_tbl,
+    G_CPTR(uint8_t) kv_pool_bytes,
+    float* s_red,
+    float& m_i,
+    float& l_i,
+    float& acc0,
+    float& acc1) {
+    const uint32_t pb = blk_tbl[blk16 ? (kp >> 4) : (kp / block_size)];
+    const uint32_t ps = blk16 ? (kp & 15u) : (kp % block_size);
+    const uint64_t rec_idx = static_cast<uint64_t>(pb) * 2u * pool_recs +
+                             static_cast<uint64_t>(kh) * block_size + ps;
+    float score;
+    float v0, v1;
+    if (is_fp16) {
+        G_CPTR(uint16_t) k_src = reinterpret_cast<G_CPTR(uint16_t)>(kv_pool_bytes) + rec_idx * 256u;
+        G_CPTR(uint16_t) v_src = k_src + pool_recs * 256u;
+        const uint32_t k_u32 = reinterpret_cast<G_CPTR(uint32_t)>(k_src)[tid];
+        score = block_sum_128(hix2_dot2_u32(q_u32, k_u32, 0.0f), wave, lane, s_red) * attn_scale;
+        const uint32_t v_u32 = reinterpret_cast<G_CPTR(uint32_t)>(v_src)[tid];
+        v0 = hix2_h_bits2f(static_cast<uint16_t>(v_u32 & 0xFFFFu));
+        v1 = hix2_h_bits2f(static_cast<uint16_t>(v_u32 >> 16));
+    } else {
+        constexpr uint64_t rec_bytes = 288ull; // 256B int8 + 8 * half2(scale, zero)
+        const uint32_t grp = tid >> 4;
+        G_CPTR(uint8_t) k_rec = kv_pool_bytes + rec_idx * rec_bytes;
+        G_CPTR(uint8_t) v_rec = k_rec + pool_recs * rec_bytes;
+        const uint16_t k_i8x2 = reinterpret_cast<G_CPTR(uint16_t)>(k_rec)[tid];
+        const uint32_t k_meta = *reinterpret_cast<G_CPTR(uint32_t)>(k_rec + 256u + grp * 4u);
+        float k_sc = 0.0f, k_zp = 0.0f;
+        hix2_unpack_h2_word(k_meta, k_sc, k_zp);
+        const float k0 = static_cast<float>(static_cast<int8_t>(k_i8x2 & 0xFFu));
+        const float k1 = static_cast<float>(static_cast<int8_t>(k_i8x2 >> 8));
+        const float qk_part = k_sc * (q0 * k0 + q1 * k1) + k_zp * q_sum;
+        score = block_sum_128(qk_part, wave, lane, s_red) * attn_scale;
+
+        const uint16_t v_i8x2 = reinterpret_cast<G_CPTR(uint16_t)>(v_rec)[tid];
+        const uint32_t v_meta = *reinterpret_cast<G_CPTR(uint32_t)>(v_rec + 256u + grp * 4u);
+        float v_sc = 0.0f, v_zp = 0.0f;
+        hix2_unpack_h2_word(v_meta, v_sc, v_zp);
+        v0 = static_cast<float>(static_cast<int8_t>(v_i8x2 & 0xFFu)) * v_sc + v_zp;
+        v1 = static_cast<float>(static_cast<int8_t>(v_i8x2 >> 8)) * v_sc + v_zp;
+    }
+    const float new_m = fmaxf(m_i, score);
+    const float alpha = expf(m_i - new_m);
+    const float w = expf(score - new_m);
+    acc0 = acc0 * alpha + w * v0;
+    acc1 = acc1 * alpha + w * v1;
+    l_i = l_i * alpha + w;
+    m_i = new_m;
+}
+
 } // namespace
 
 extern "C" __global__ __launch_bounds__(128)
@@ -112,16 +215,32 @@ void hix2_qwen4_qsa_prep_f16(Hix2Qwen4QsaPrepArgs args) {
 
         const uint32_t blk = blk_tbl[pos / args.block_size];
         const uint32_t slot = pos % args.block_size;
-        const uint64_t pool_stride = static_cast<uint64_t>(args.num_kv_heads) * args.block_size * 256u;
-        const uint64_t dst_off = static_cast<uint64_t>(blk) * 2u * pool_stride +
-                                 (static_cast<uint64_t>(kh) * args.block_size + slot) * 256u;
-        G_PTR(uint16_t) k_dst = reinterpret_cast<G_PTR(uint16_t)>(args.kv_pool_va) + dst_off;
-        G_PTR(uint16_t) v_dst = k_dst + pool_stride;
+        const uint64_t pool_recs = static_cast<uint64_t>(args.num_kv_heads) * args.block_size;
+        if (args.kv_mode == HIX2_KV_MODE_FP16) {
+            const uint64_t pool_stride = pool_recs * 256u;
+            const uint64_t dst_off = static_cast<uint64_t>(blk) * 2u * pool_stride +
+                                     (static_cast<uint64_t>(kh) * args.block_size + slot) * 256u;
+            G_PTR(uint16_t) k_dst = reinterpret_cast<G_PTR(uint16_t)>(args.kv_pool_va) + dst_off;
+            G_PTR(uint16_t) v_dst = k_dst + pool_stride;
 
-        k_dst[tid] = hix2_f2h_bits(r0);
-        k_dst[tid + 128u] = hix2_f2h_bits(r1);
-        v_dst[tid] = v_ptr[tid];
-        v_dst[tid + 128u] = v_ptr[tid + 128u];
+            k_dst[tid] = hix2_f2h_bits(r0);
+            k_dst[tid + 128u] = hix2_f2h_bits(r1);
+            v_dst[tid] = v_ptr[tid];
+            v_dst[tid + 128u] = v_ptr[tid + 128u];
+        } else {
+            constexpr uint64_t rec_bytes = 288ull;
+            const uint64_t k_rec_idx = static_cast<uint64_t>(blk) * 2u * pool_recs +
+                                       static_cast<uint64_t>(kh) * args.block_size + slot;
+            G_PTR(uint8_t) k_rec = reinterpret_cast<G_PTR(uint8_t)>(args.kv_pool_va) + k_rec_idx * rec_bytes;
+            G_PTR(uint8_t) v_rec = k_rec + pool_recs * rec_bytes;
+
+            qsa_quant_group32_write(r0, static_cast<uint32_t>(wave), static_cast<uint32_t>(lane), k_rec);
+            qsa_quant_group32_write(r1, static_cast<uint32_t>(wave) + 4u, static_cast<uint32_t>(lane), k_rec);
+            const float v0 = hix2_h_bits2f(v_ptr[tid]);
+            const float v1 = hix2_h_bits2f(v_ptr[tid + 128u]);
+            qsa_quant_group32_write(v0, static_cast<uint32_t>(wave), static_cast<uint32_t>(lane), v_rec);
+            qsa_quant_group32_write(v1, static_cast<uint32_t>(wave) + 4u, static_cast<uint32_t>(lane), v_rec);
+        }
     }
 }
 
@@ -245,13 +364,19 @@ void hix2_qwen4_qsa_idx_topk(Hix2Qwen4QsaIdxTopkArgs args) {
 
     // Pass 0: score all visible compressed blocks once into scratch as sortable u32 keys.
     for (uint32_t b = tid; b < n_vis; b += 256u) {
-        G_CPTR(uint16_t) kb = k_comp + static_cast<uint64_t>(b) * 128u;
+        G_CPTR(uint4) kb4 = reinterpret_cast<G_CPTR(uint4)>(k_comp + static_cast<uint64_t>(b) * 128u);
         float sum_relu = 0.0f;
         for (uint32_t h = 0u; h < args.idx_n_heads; ++h) {
-            G_CPTR(uint16_t) qh = q_idx + static_cast<uint64_t>(h) * 128u;
+            G_CPTR(uint4) qh4 = reinterpret_cast<G_CPTR(uint4)>(q_idx + static_cast<uint64_t>(h) * 128u);
             float dot = 0.0f;
-            for (uint32_t d = 0u; d < 128u; ++d) {
-                dot += hix2_h_bits2f(qh[d]) * hix2_h_bits2f(kb[d]);
+            #pragma unroll 2
+            for (uint32_t d = 0u; d < 16u; ++d) {
+                const uint4 qv = qh4[d];
+                const uint4 kv = kb4[d];
+                dot = hix2_dot2_u32(qv.x, kv.x, dot);
+                dot = hix2_dot2_u32(qv.y, kv.y, dot);
+                dot = hix2_dot2_u32(qv.z, kv.z, dot);
+                dot = hix2_dot2_u32(qv.w, kv.w, dot);
             }
             if (dot > 0.0f) sum_relu += dot;
         }
@@ -364,12 +489,16 @@ void hix2_qwen4_qsa_attn_f16(Hix2Qwen4QsaAttnArgs args) {
     G_CPTR(uint16_t) q_ptr = reinterpret_cast<G_CPTR(uint16_t)>(args.q_va) + q_off;
     G_CPTR(uint16_t) gate_ptr = reinterpret_cast<G_CPTR(uint16_t)>(args.gate_va) + q_off;
     G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(args.block_table_va);
-    G_CPTR(uint16_t) kv_pool = reinterpret_cast<G_CPTR(uint16_t)>(args.kv_pool_va);
+    G_CPTR(uint8_t) kv_pool_bytes = reinterpret_cast<G_CPTR(uint8_t)>(args.kv_pool_va);
     G_PTR(uint16_t) out_ptr = reinterpret_cast<G_PTR(uint16_t)>(args.out_va) + q_off;
 
     const uint32_t q_u32 = reinterpret_cast<G_CPTR(uint32_t)>(q_ptr)[tid];
-    const uint64_t pool_stride = static_cast<uint64_t>(args.num_kv_heads) * args.block_size * 256u;
+    const float q0 = hix2_h_bits2f(static_cast<uint16_t>(q_u32 & 0xFFFFu));
+    const float q1 = hix2_h_bits2f(static_cast<uint16_t>(q_u32 >> 16));
+    const float q_sum = q0 + q1;
+    const uint64_t pool_recs = static_cast<uint64_t>(args.num_kv_heads) * args.block_size;
     const bool blk16 = (args.block_size == 16u);
+    const bool is_fp16 = (args.kv_mode == HIX2_KV_MODE_FP16);
 
     float m_i = -1.0e30f;
     float l_i = 0.0f;
@@ -377,26 +506,10 @@ void hix2_qwen4_qsa_attn_f16(Hix2Qwen4QsaAttnArgs args) {
     float acc1 = 0.0f;
 
     auto attend_pos = [&](uint32_t kp) {
-        const uint32_t pb = blk_tbl[blk16 ? (kp >> 4) : (kp / args.block_size)];
-        const uint32_t ps = blk16 ? (kp & 15u) : (kp % args.block_size);
-        const uint64_t kv_off = static_cast<uint64_t>(pb) * 2u * pool_stride +
-                                (static_cast<uint64_t>(kh) * args.block_size + ps) * 256u;
-        G_CPTR(uint16_t) k_src = kv_pool + kv_off;
-        G_CPTR(uint16_t) v_src = k_src + pool_stride;
-
-        const uint32_t k_u32 = reinterpret_cast<G_CPTR(uint32_t)>(k_src)[tid];
-        const float score = block_sum_128(hix2_dot2_u32(q_u32, k_u32, 0.0f), wave, lane, s_red) * args.attn_scale;
-
-        const uint32_t v_u32 = reinterpret_cast<G_CPTR(uint32_t)>(v_src)[tid];
-        const float v0 = hix2_h_bits2f(static_cast<uint16_t>(v_u32 & 0xFFFFu));
-        const float v1 = hix2_h_bits2f(static_cast<uint16_t>(v_u32 >> 16));
-        const float new_m = fmaxf(m_i, score);
-        const float alpha = expf(m_i - new_m);
-        const float w = expf(score - new_m);
-        acc0 = acc0 * alpha + w * v0;
-        acc1 = acc1 * alpha + w * v1;
-        l_i = l_i * alpha + w;
-        m_i = new_m;
+        qsa_attend_pos(
+            kp, kh, tid, wave, lane, args.block_size, blk16, is_fp16, args.attn_scale,
+            q_u32, q0, q1, q_sum, pool_recs, blk_tbl, kv_pool_bytes, s_red,
+            m_i, l_i, acc0, acc1);
     };
 
     if (args.use_sparse == 0u) {
@@ -452,11 +565,15 @@ void hix2_qwen4_qsa_attn_split_f16(Hix2Qwen4QsaAttnSplitArgs args) {
     const uint64_t q_off = (static_cast<uint64_t>(t) * args.num_q_heads + h) * 256u;
     G_CPTR(uint16_t) q_ptr = reinterpret_cast<G_CPTR(uint16_t)>(args.q_va) + q_off;
     G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(args.block_table_va);
-    G_CPTR(uint16_t) kv_pool = reinterpret_cast<G_CPTR(uint16_t)>(args.kv_pool_va);
+    G_CPTR(uint8_t) kv_pool_bytes = reinterpret_cast<G_CPTR(uint8_t)>(args.kv_pool_va);
 
     const uint32_t q_u32 = reinterpret_cast<G_CPTR(uint32_t)>(q_ptr)[tid];
-    const uint64_t pool_stride = static_cast<uint64_t>(args.num_kv_heads) * args.block_size * 256u;
+    const float q0 = hix2_h_bits2f(static_cast<uint16_t>(q_u32 & 0xFFFFu));
+    const float q1 = hix2_h_bits2f(static_cast<uint16_t>(q_u32 >> 16));
+    const float q_sum = q0 + q1;
+    const uint64_t pool_recs = static_cast<uint64_t>(args.num_kv_heads) * args.block_size;
     const bool blk16 = (args.block_size == 16u);
+    const bool is_fp16 = (args.kv_mode == HIX2_KV_MODE_FP16);
 
     float m_i = -1.0e30f;
     float l_i = 0.0f;
@@ -464,26 +581,10 @@ void hix2_qwen4_qsa_attn_split_f16(Hix2Qwen4QsaAttnSplitArgs args) {
     float acc1 = 0.0f;
 
     auto attend_pos = [&](uint32_t kp) {
-        const uint32_t pb = blk_tbl[blk16 ? (kp >> 4) : (kp / args.block_size)];
-        const uint32_t ps = blk16 ? (kp & 15u) : (kp % args.block_size);
-        const uint64_t kv_off = static_cast<uint64_t>(pb) * 2u * pool_stride +
-                                (static_cast<uint64_t>(kh) * args.block_size + ps) * 256u;
-        G_CPTR(uint16_t) k_src = kv_pool + kv_off;
-        G_CPTR(uint16_t) v_src = k_src + pool_stride;
-
-        const uint32_t k_u32 = reinterpret_cast<G_CPTR(uint32_t)>(k_src)[tid];
-        const float score = block_sum_128(hix2_dot2_u32(q_u32, k_u32, 0.0f), wave, lane, s_red) * args.attn_scale;
-
-        const uint32_t v_u32 = reinterpret_cast<G_CPTR(uint32_t)>(v_src)[tid];
-        const float v0 = hix2_h_bits2f(static_cast<uint16_t>(v_u32 & 0xFFFFu));
-        const float v1 = hix2_h_bits2f(static_cast<uint16_t>(v_u32 >> 16));
-        const float new_m = fmaxf(m_i, score);
-        const float alpha = expf(m_i - new_m);
-        const float w = expf(score - new_m);
-        acc0 = acc0 * alpha + w * v0;
-        acc1 = acc1 * alpha + w * v1;
-        l_i = l_i * alpha + w;
-        m_i = new_m;
+        qsa_attend_pos(
+            kp, kh, tid, wave, lane, args.block_size, blk16, is_fp16, args.attn_scale,
+            q_u32, q0, q1, q_sum, pool_recs, blk_tbl, kv_pool_bytes, s_red,
+            m_i, l_i, acc0, acc1);
     };
 
     const uint32_t S = args.num_splits;

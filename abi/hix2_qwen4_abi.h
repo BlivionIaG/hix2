@@ -136,7 +136,7 @@ struct Hix2Qwen4QsaPrepArgs {
     uint32_t block_size;
     float rope_theta;
     float eps;
-    uint32_t pad;
+    uint32_t kv_mode; /* 0 = HIX2_KV_MODE_FP16, 1 = HIX2_KV_MODE_INT8_PER32 */
 };
 
 struct Hix2Qwen4QsaIdxPrepArgs {
@@ -191,7 +191,7 @@ struct Hix2Qwen4QsaAttnArgs {
     uint32_t max_sel_blocks;
     uint32_t use_sparse;
     float attn_scale;
-    uint32_t pad;
+    uint32_t kv_mode; /* 0 = HIX2_KV_MODE_FP16, 1 = HIX2_KV_MODE_INT8_PER32 */
 };
 
 struct Hix2Qwen4RouterTopk8Args {
@@ -325,6 +325,8 @@ struct Hix2Qwen4QsaAttnSplitArgs {
     uint32_t use_sparse;
     uint32_t num_splits;
     float attn_scale;
+    uint32_t kv_mode; /* 0 = HIX2_KV_MODE_FP16, 1 = HIX2_KV_MODE_INT8_PER32 */
+    uint32_t pad;
 };
 
 struct Hix2Qwen4QsaAttnReduceArgs {
@@ -362,7 +364,7 @@ static_assert(sizeof(struct Hix2Qwen4HcUpGateMixArgs) == 56, "Hix2Qwen4HcUpGateM
 static_assert(sizeof(struct Hix2Qwen4MoeHcCombineArgs) == 80, "Hix2Qwen4MoeHcCombineArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnRecurrenceArgs) == 88, "Hix2Qwen4GdnRecurrenceArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnNormGateArgs) == 56, "Hix2Qwen4GdnNormGateArgs size");
-static_assert(sizeof(struct Hix2Qwen4QsaAttnSplitArgs) == 104, "Hix2Qwen4QsaAttnSplitArgs size");
+static_assert(sizeof(struct Hix2Qwen4QsaAttnSplitArgs) == 112, "Hix2Qwen4QsaAttnSplitArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaAttnReduceArgs) == 48, "Hix2Qwen4QsaAttnReduceArgs size");
 #endif
 

@@ -6,6 +6,7 @@ const pack_qwen4 = @import("pack.zig");
 const pack_qwen4_test = @import("pack_test.zig");
 const tokenizer_mod = @import("../../loader/tokenizer.zig");
 const io_uring_http = @import("../../server/io_uring_http.zig");
+const KvPagerMod = @import("../../mem/kv_pager.zig");
 const runner = @import("runner.zig");
 
 const Qwen4Engine = runner.Qwen4Engine;
@@ -789,6 +790,76 @@ pub fn runTestQwen4E2E(
         }
         try out.print("[PASS] qwen4_batched_disk_ple_async_parity (B=4 disk_async_ple exact=4/4)\n", .{});
     }
+
+    // 11. Qwen4 int8_per32 E2E Engine + Radix Prefix Parity Check
+    {
+        var eng_i8 = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+            .max_seq_len = 128,
+            .max_chunk = 32,
+            .max_active_seqs = 2,
+            .served_model_name = "qwen4-e2e-int8kv",
+            .ple_storage = .ram,
+            .kv_mode = .int8_per32,
+            .kv_blocks_per_layer = 16,
+        });
+        defer eng_i8.deinit();
+
+        if (eng_i8.kv_pager.?.mode != .int8_per32 or eng_i8.kv_pager.?.block_bytes != 18432) {
+            return error.VerificationFailed;
+        }
+
+        const sl0 = &eng_i8.slots[0];
+        try eng_i8.zeroSlotState(sl0);
+        sl0.history.clearRetainingCapacity();
+        try sl0.history.appendSlice(allocator, &prompt);
+        _ = try eng_i8.forwardChunk(sl0, &prompt, 0, true, .{ .max_tokens = 3, .temperature = 0.0 });
+        const logits_i8 = try allocator.alloc(f32, eng_i8.w.mc.vocab_size);
+        defer allocator.free(logits_i8);
+        try eng_i8.scratch_arena.copyOut(device, std.mem.sliceAsBytes(logits_i8), eng_i8.scratch.logits);
+        sl0.history.clearRetainingCapacity();
+        eng_i8.kv_pager.?.freeSequence(0);
+
+        var dot: f64 = 0.0;
+        var na: f64 = 0.0;
+        var nb: f64 = 0.0;
+        for (logits_ram, logits_i8) |a, b| {
+            const fa: f64 = a;
+            const fb: f64 = b;
+            dot += fa * fb;
+            na += fa * fa;
+            nb += fb * fb;
+        }
+        const cos_sim = if (na > 0.0 and nb > 0.0) dot / (@sqrt(na) * @sqrt(nb)) else 0.0;
+        if (cos_sim < 0.995) {
+            try out.print("[FAIL] qwen4_e2e_int8_per32_logits: cos_sim={d:.6}\n", .{cos_sim});
+            return error.VerificationFailed;
+        }
+
+        var p_rad: [48]u32 = undefined;
+        for (0..48) |i| p_rad[i] = @intCast(1 + (i * 23 + 11) % 120);
+        const tok_cold = try runQwen4PromptAndCollect(allocator, eng_i8, &p_rad, 4);
+        defer allocator.free(tok_cold);
+        const hits_before = eng_i8.total_radix_hits;
+        const saved_before = eng_i8.total_prefill_tokens_saved;
+        const tok_hot = try runQwen4PromptAndCollect(allocator, eng_i8, &p_rad, 4);
+        defer allocator.free(tok_hot);
+
+        if (eng_i8.total_radix_hits <= hits_before or eng_i8.total_prefill_tokens_saved <= saved_before) {
+            try out.print("[FAIL] qwen4_e2e_int8_per32_radix: expected radix hit\n", .{});
+            return error.VerificationFailed;
+        }
+        if (!std.mem.eql(u32, tok_cold, tok_hot)) {
+            try out.print("[FAIL] qwen4_e2e_int8_per32_radix: cold={any} hot={any}\n", .{ tok_cold, tok_hot });
+            return error.VerificationFailed;
+        }
+        eng_i8.clearRadixCache();
+        if (eng_i8.kv_pager.?.freeBlocksRemaining(0) != 16) {
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] qwen4_e2e_int8_per32_and_radix (blk=18432B, cos={d:.6}, hits={d}, saved={d}): exact=true\n", .{
+            cos_sim, eng_i8.total_radix_hits, eng_i8.total_prefill_tokens_saved,
+        });
+    }
     try out.flush();
 }
 
@@ -807,11 +878,31 @@ pub fn runRealQwen4Suite(
     ple_storage: PleStorageMode,
     out: anytype,
 ) !void {
+    return runRealQwen4SuiteEx(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, tokenizer_path, max_seq_len, max_chunk, ple_storage, .fp16, out);
+}
+
+pub fn runRealQwen4SuiteEx(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    mem_kind: hal.MemKind,
+    pack_path: []const u8,
+    tokenizer_path: ?[]const u8,
+    max_seq_len: u32,
+    max_chunk: u32,
+    ple_storage: PleStorageMode,
+    kv_mode: KvPagerMod.KvCacheMode,
+    out: anytype,
+) !void {
     var eng = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
         .max_seq_len = max_seq_len,
         .max_chunk = max_chunk,
         .max_active_seqs = 2,
         .ple_storage = ple_storage,
+        .kv_mode = kv_mode,
     });
     defer eng.deinit();
 
