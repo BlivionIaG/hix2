@@ -140,12 +140,12 @@ fn computeBatchMaxSplits(seq_pos: []const u32, shared_prefix_tokens: u32) struct
     var full_max: u32 = 1;
     var full_split_kv: u32 = 0;
     var win_max: u32 = 1;
-    const use_l3_mq = (shared_prefix_tokens >= 256) and (seq_pos.len >= 2) and (seq_pos.len <= 8);
+    var max_pos_b: u32 = 0;
+    for (seq_pos) |sp| {
+        if (sp > max_pos_b) max_pos_b = sp;
+    }
+    const use_l3_mq = shouldUseL3Mq(0, shared_prefix_tokens, @intCast(seq_pos.len), max_pos_b);
     if (use_l3_mq) {
-        var max_pos_b: u32 = 0;
-        for (seq_pos) |sp| {
-            if (sp > max_pos_b) max_pos_b = sp;
-        }
         const split_kv = decode.computeSplitKv(max_pos_b, 0);
         full_split_kv = split_kv;
         full_max = max_pos_b / split_kv + 1;
@@ -548,6 +548,11 @@ fn batchedWsVas(ws: *const BatchedDecodeWorkspace) visit_ops.StageWsVas {
     };
 }
 
+pub fn shouldUseL3Mq(window: u32, shared_prefix_tokens: u32, batch_size: u32, max_pos: u32) bool {
+    _ = max_pos;
+    return (window == 0) and (shared_prefix_tokens >= 32768) and (batch_size >= 2) and (batch_size <= 8);
+}
+
 fn submitVisitPreD1(
     m: *const decode.MegaModel,
     ws: *const BatchedDecodeWorkspace,
@@ -610,12 +615,12 @@ fn submitVisitPreD1(
     // Stage C2+C3: Split-KV Paged Attention (Infinity Cache L3 Multi-Query on shared-prefix full attention)
     var max_splits_launch: u32 = 1;
     var override_splits: u32 = 0;
-    const use_l3_mq = (ve.window == 0) and (shared_prefix_tokens >= 256) and (B >= 2) and (B <= 8);
+    var max_pos_b: u32 = 0;
+    for (seq_pos) |sp| {
+        if (sp > max_pos_b) max_pos_b = sp;
+    }
+    const use_l3_mq = shouldUseL3Mq(ve.window, shared_prefix_tokens, B, max_pos_b);
     if (use_l3_mq) {
-        var max_pos_b: u32 = 0;
-        for (seq_pos) |sp| {
-            if (sp > max_pos_b) max_pos_b = sp;
-        }
         const split_kv = decode.computeSplitKv(max_pos_b, 0);
         const num_splits_mq = max_pos_b / split_kv + 1;
         if (num_splits_mq > ws.max_splits) return error.OutOfMemory;
@@ -1730,4 +1735,25 @@ test "batched decode ABI sizes match C header" {
     try std.testing.expectEqual(@as(usize, 400), @sizeOf(abi.Hix2BatchedDenseMultiArgs));
     try std.testing.expectEqual(@as(usize, 160), @sizeOf(abi.Hix2BatchedAttnSplitArgs));
     try std.testing.expectEqual(@as(usize, 176), @sizeOf(abi.Hix2DecodeL3MqSplitArgs));
+}
+
+test "shouldUseL3Mq crossover gate policy" {
+    try std.testing.expect(!shouldUseL3Mq(128, 65536, 4, 65536));
+    try std.testing.expect(!shouldUseL3Mq(0, 16384, 8, 16384));
+    try std.testing.expect(!shouldUseL3Mq(0, 32767, 4, 32768));
+    try std.testing.expect(!shouldUseL3Mq(0, 32768, 1, 32768));
+    try std.testing.expect(!shouldUseL3Mq(0, 32768, 9, 32768));
+    try std.testing.expect(shouldUseL3Mq(0, 32768, 2, 32768));
+    try std.testing.expect(shouldUseL3Mq(0, 65536, 4, 65536));
+    try std.testing.expect(shouldUseL3Mq(0, 131072, 8, 131072));
+
+    const below_cutoff_mix = computeBatchMaxSplits(&.{ 32767, 32768 }, 1000);
+    const below_cutoff_eq = computeBatchMaxSplits(&.{ 32768, 32768 }, 1000);
+    try std.testing.expectEqual(@as(u32, 0), below_cutoff_mix.full_split_kv);
+    try std.testing.expectEqual(@as(u32, 64), below_cutoff_mix.full);
+    try std.testing.expectEqual(@as(u32, 33), below_cutoff_eq.full);
+
+    const mq_splits = computeBatchMaxSplits(&.{ 32767, 32768 }, 32768);
+    try std.testing.expectEqual(@as(u32, 1024), mq_splits.full_split_kv);
+    try std.testing.expectEqual(@as(u32, 33), mq_splits.full);
 }
