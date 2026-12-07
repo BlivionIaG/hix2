@@ -864,6 +864,7 @@ test {
     _ = lfm3_vision_test;
     _ = lfm3_audio_test;
     _ = lfm3_speech_test;
+    _ = @import("model/lfm3/codec.zig");
     _ = lfm3_bench;
     _ = lfm3_engine;
     _ = @import("model/lfm3/config.zig");

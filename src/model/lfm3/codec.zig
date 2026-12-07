@@ -255,8 +255,7 @@ pub const Codec = struct {
                 try self.submit(self.k_conv, .{ (hidden + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, &ca);
             }
             try ops.gemm(self.t1, T, hidden, &.{.{ .w = l.out_proj, .out = self.t2, .n = hidden }});
-            try ops.rms(self.t2, l.post_op_norm, self.t2, T, hidden, eps);
-            try ops.add(self.h, self.t2, @as(u64, T) * hidden);
+            try ops.rmsResid(self.t2, l.post_op_norm, self.h, self.h, T, hidden, eps);
             try ops.mlpPost(self.h, .{ .ffn_norm = l.ffn_norm, .w1 = l.w1, .w3 = l.w3, .w2 = l.w2 }, l.post_ffn_norm, .{ .n = self.n, .ma = self.ma, .mb = self.mb, .ms = self.ms, .t = self.t2 }, T, hidden, inter, eps);
             if (obs) |o| {
                 try ops.sync();
@@ -274,6 +273,89 @@ pub const Codec = struct {
         return self.spec;
     }
 
+    fn ifft256(cos_tab: *const [n_fft]f32, re: *[256]f32, im: *[256]f32) void {
+        var j: usize = 0;
+        for (0..256) |i| {
+            if (i < j) {
+                std.mem.swap(f32, &re[i], &re[j]);
+                std.mem.swap(f32, &im[i], &im[j]);
+            }
+            var bit: usize = 128;
+            while (bit > 0 and (j & bit) != 0) : (bit >>= 1) j &= ~bit;
+            j |= bit;
+        }
+        var len: usize = 2;
+        while (len <= 256) : (len <<= 1) {
+            const half = len >> 1;
+            const step = n_fft / len; // 1280 / len: exact integer since 256 | 1280
+            var base: usize = 0;
+            while (base < 256) : (base += len) {
+                for (0..half) |k| {
+                    const idx = k * step;
+                    const wr = cos_tab[idx];
+                    const wi = cos_tab[(idx + n_fft - n_fft / 4) % n_fft]; // +sin(2*pi*idx/N)
+                    const ur = re[base + k];
+                    const ui = im[base + k];
+                    const pr = re[base + k + half];
+                    const pi = im[base + k + half];
+                    const tr = pr * wr - pi * wi;
+                    const ti = pr * wi + pi * wr;
+                    re[base + k] = ur + tr;
+                    im[base + k] = ui + ti;
+                    re[base + k + half] = ur - tr;
+                    im[base + k + half] = ui - ti;
+                }
+            }
+        }
+    }
+
+    /// 1280-point mixed-radix (5 x 256) real IDFT matching Re(sum_k X[k] * exp(+i*2*pi*k*n/1280)) / 1280.
+    fn idft1280(cos_tab: *const [n_fft]f32, re_half: *const [641]f32, im_half: *const [641]f32, out_time: *[n_fft]f32) void {
+        var yr: [5][256]f32 = undefined;
+        var yi: [5][256]f32 = undefined;
+        for (0..5) |k0| {
+            for (0..256) |k1| {
+                const k = 5 * k1 + k0;
+                if (k <= 640) {
+                    yr[k0][k1] = re_half[k];
+                    yi[k0][k1] = if (k == 0 or k == 640) 0.0 else im_half[k];
+                } else {
+                    const kc = n_fft - k;
+                    yr[k0][k1] = re_half[kc];
+                    yi[k0][k1] = -im_half[kc];
+                }
+            }
+            ifft256(cos_tab, &yr[k0], &yi[k0]);
+        }
+        const a1: f32 = comptime @floatCast(@cos(2.0 * std.math.pi / 5.0));
+        const b1: f32 = comptime @floatCast(@sin(2.0 * std.math.pi / 5.0));
+        const a2: f32 = comptime @floatCast(@cos(4.0 * std.math.pi / 5.0));
+        const b2: f32 = comptime @floatCast(@sin(4.0 * std.math.pi / 5.0));
+        const inv_n: f32 = 1.0 / @as(f32, n_fft);
+        for (0..256) |n1| {
+            var tr: [5]f32 = undefined;
+            var ti: [5]f32 = undefined;
+            tr[0] = yr[0][n1];
+            ti[0] = yi[0][n1];
+            inline for (1..5) |k0| {
+                const idx = k0 * n1;
+                const wr = cos_tab[idx];
+                const wi = cos_tab[(idx + n_fft - n_fft / 4) % n_fft];
+                tr[k0] = yr[k0][n1] * wr - yi[k0][n1] * wi;
+                ti[k0] = yr[k0][n1] * wi + yi[k0][n1] * wr;
+            }
+            const rp1 = tr[1] + tr[4];
+            const ip1 = ti[1] - ti[4];
+            const rp2 = tr[2] + tr[3];
+            const ip2 = ti[2] - ti[3];
+            out_time[n1] = (tr[0] + rp1 + rp2) * inv_n;
+            out_time[256 + n1] = (tr[0] + a1 * rp1 - b1 * ip1 + a2 * rp2 - b2 * ip2) * inv_n;
+            out_time[512 + n1] = (tr[0] + a2 * rp1 - b2 * ip1 + a1 * rp2 + b1 * ip2) * inv_n;
+            out_time[768 + n1] = (tr[0] + a2 * rp1 + b2 * ip1 + a1 * rp2 - b1 * ip2) * inv_n;
+            out_time[1024 + n1] = (tr[0] + a1 * rp1 + b1 * ip1 + a2 * rp2 + b2 * ip2) * inv_n;
+        }
+    }
+
     /// Host iSTFT over tokens `tok_lo..tokens` only. Returns normalised samples for untrimmed indices
     /// [320*(tok_lo+3), 320*tokens) (all four overlapping windows present), as `out[0..]` starting at that index;
     /// `first_u` receives the start index. With `tok_lo == 0` and `full == true` the whole signal is returned with the
@@ -289,6 +371,7 @@ pub const Codec = struct {
         @memset(env, 0);
         var re: [641]f32 = undefined;
         var im: [641]f32 = undefined;
+        var time_buf: [n_fft]f32 = undefined;
         for (tok_lo..tokens) |t| {
             const row = spec_bits[t * spec_dim ..][0..spec_dim];
             for (0..641) |k| {
@@ -299,17 +382,11 @@ pub const Codec = struct {
             }
             im[0] = 0;
             im[640] = 0;
+            idft1280(&self.cos_tab, &re, &im, &time_buf);
             const o: usize = (t - tok_lo) * hop;
             for (0..n_fft) |n| {
-                var acc: f32 = re[0] + (if (n & 1 == 0) re[640] else -re[640]);
-                for (1..640) |k| {
-                    const idx = (k * n) % n_fft;
-                    const c = self.cos_tab[idx];
-                    const s = self.cos_tab[(idx + n_fft - n_fft / 4) % n_fft]; // sin = cos(x - pi/2)
-                    acc += 2.0 * (re[k] * c - im[k] * s);
-                }
                 const w = self.hann[n];
-                audio[o + n] += acc / @as(f32, n_fft) * w;
+                audio[o + n] += time_buf[n] * w;
                 env[o + n] += w * w;
             }
         }
@@ -335,4 +412,32 @@ pub fn f32ToF16Bits(x: f32) u16 {
 }
 pub fn f16BitsToF32(b: u16) f32 {
     return @floatCast(@as(f16, @bitCast(b)));
+}
+
+test "codec idft1280 matches naive DFT reference" {
+    var cos_tab: [n_fft]f32 = undefined;
+    for (0..n_fft) |i| {
+        cos_tab[i] = @floatCast(@cos(2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, n_fft)));
+    }
+    var prng = std.Random.DefaultPrng.init(0xC0DEC1280);
+    const rng = prng.random();
+    var re: [641]f32 = undefined;
+    var im: [641]f32 = undefined;
+    for (0..641) |k| {
+        re[k] = rng.float(f32) * 2.0 - 1.0;
+        im[k] = if (k == 0 or k == 640) 0.0 else rng.float(f32) * 2.0 - 1.0;
+    }
+    var got: [n_fft]f32 = undefined;
+    Codec.idft1280(&cos_tab, &re, &im, &got);
+    var max_abs: f64 = 0.0;
+    for (0..n_fft) |n| {
+        var acc: f64 = @as(f64, re[0]) + (if (n & 1 == 0) @as(f64, re[640]) else -@as(f64, re[640]));
+        for (1..640) |k| {
+            const ang = 2.0 * std.math.pi * @as(f64, @floatFromInt((k * n) % n_fft)) / @as(f64, n_fft);
+            acc += 2.0 * (@as(f64, re[k]) * @cos(ang) - @as(f64, im[k]) * @sin(ang));
+        }
+        const ref = acc / @as(f64, n_fft);
+        max_abs = @max(max_abs, @abs(@as(f64, got[n]) - ref));
+    }
+    try std.testing.expect(max_abs < 1e-5);
 }

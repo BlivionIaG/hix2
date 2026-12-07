@@ -270,57 +270,78 @@ pub const Lfm3Engine = struct {
         self.vcn_pool = try inkling_vision.VcnVisionPool.init(self.device, 0);
     }
 
-    /// Source frame for the vision stage: a VCN-decoded JPEG (NV12 surface, valid until the next decode) or host RGB.
-    fn frameOf(self: *Lfm3Engine, img: *const mm.DecodedImage) !vision_mod.Vision.Frame {
-        if (img.jpeg_bytes) |jb| {
-            const vc = if (self.vcn_ctx) |*c| c else return error.UnsupportedImageFormat;
-            const pool = &self.vcn_pool.?;
-            const view = try vc.submitJpegToSlot(&pool.vcn_slots[0], jb);
-            try vc.waitSlot(&pool.vcn_slots[0]);
-            const buf = try pool.ensureKfdImport(0, view);
-            return .{ .src = .{ .nv12 = .{ .y_va = buf.va, .uv_va = buf.va + view.uv_offset, .y_pitch = view.y_pitch, .uv_pitch = view.uv_pitch, .is_gray = view.is_gray } }, .width = view.width, .height = view.height };
+    const VcnJob = struct { slot: usize, view: vcn.DecodedFrameView };
+
+    fn submitVcn(self: *Lfm3Engine, slot_idx: usize, jb: []const u8) !VcnJob {
+        const vc = if (self.vcn_ctx) |*c| c else return error.UnsupportedImageFormat;
+        const pool = &self.vcn_pool.?;
+        if (pool.q1_pending[slot_idx]) {
+            try self.device.waitSignal(self.rn.q, &pool.q1_sigs[slot_idx], 5_000_000_000);
+            pool.q1_pending[slot_idx] = false;
         }
-        return .{ .src = .{ .rgb = img.rgb }, .width = img.width, .height = img.height };
+        const view = try vc.submitJpegToSlot(&pool.vcn_slots[slot_idx], jb);
+        return .{ .slot = slot_idx, .view = view };
+    }
+
+    fn finishVcn(self: *Lfm3Engine, job: VcnJob) !vision_mod.Vision.Frame {
+        const vc = &self.vcn_ctx.?;
+        const pool = &self.vcn_pool.?;
+        try vc.waitSlot(&pool.vcn_slots[job.slot]);
+        const buf = try pool.ensureKfdImport(job.slot, job.view);
+        return .{ .src = .{ .nv12 = .{ .y_va = buf.va, .uv_va = buf.va + job.view.uv_offset, .y_pitch = job.view.y_pitch, .uv_pitch = job.view.uv_pitch, .is_gray = job.view.is_gray } }, .width = job.view.width, .height = job.view.height };
+    }
+
+    fn markVcnSlotGpuBusy(self: *Lfm3Engine, slot_idx: usize) !void {
+        const pool = &self.vcn_pool.?;
+        try self.device.submitBarrier(self.rn.q, &.{}, &pool.q1_sigs[slot_idx]);
+        pool.q1_pending[slot_idx] = true;
     }
 
     /// Encode image `run.img` into the slot's embedding buffer (once).
     fn encodeRun(self: *Lfm3Engine, sl: *Slot, run: *Run) !void {
+        const t0 = runner.nowNs();
         const img = &sl.images[run.img];
         if (run.audio and img.is_seg) {
             // soundtrack of a video: one encode of the whole clip, then every segment run takes its slice
             const owner = img.audio_owner;
-            const out_va = try self.audio.?.encode(self.allocator, sl.images[owner].audio_f32.?, null);
+            const out_va = try self.audio.?.encodeAsync(self.allocator, sl.images[owner].audio_f32.?);
             for (sl.runs) |*r| {
                 const ri = &sl.images[r.img];
                 if (!r.audio or !ri.is_seg or ri.audio_owner != owner or r.encoded) continue;
                 try self.copyBytes(sl.img_emb.va + @as(u64, r.emb_off) * audio_mod.out_dim * 2, out_va + @as(u64, ri.audio_start) * audio_mod.out_dim * 2, @as(usize, r.len) * audio_mod.out_dim * 2);
                 r.encoded = true;
             }
+            if (runner.prof_enabled) std.debug.print("[lfm3-prof] audio_seg encode submit {d:.2} ms\n", .{@as(f64, @floatFromInt(runner.nowNs() - t0)) / 1e6});
             return;
         }
         if (run.audio) {
-            const out_va = try self.audio.?.encode(self.allocator, img.audio_f32.?, null);
+            const out_va = try self.audio.?.encodeAsync(self.allocator, img.audio_f32.?);
             try self.copyBytes(sl.img_emb.va + @as(u64, run.emb_off) * audio_mod.out_dim * 2, out_va, @as(usize, run.len) * audio_mod.out_dim * 2);
             run.encoded = true;
+            if (runner.prof_enabled) std.debug.print("[lfm3-prof] audio encode submit {d:.2} ms ({d} tok)\n", .{ @as(f64, @floatFromInt(runner.nowNs() - t0)) / 1e6, run.len });
             return;
         }
         const grid = try prep.smartResize(img.height, img.width);
         const vis = &self.vision.?;
-        const first = try self.frameOf(img);
         const out_va = if (img.second) |sec| blk: {
-            const Ctx = struct {
-                eng: *Lfm3Engine,
-                img: *const mm.DecodedImage,
-                fn next(p: *anyopaque) anyerror!vision_mod.Vision.Frame {
-                    const c: *@This() = @ptrCast(@alignCast(p));
-                    return c.eng.frameOf(c.img);
-                }
-            };
-            var ctx = Ctx{ .eng = self, .img = sec };
-            break :blk try vis.encodePair(first, grid, &ctx, Ctx.next);
-        } else try vis.encodeImage(first.src, first.width, first.height, grid);
+            const ja: ?VcnJob = if (img.jpeg_bytes) |jb| try self.submitVcn(0, jb) else null;
+            const jb_job: ?VcnJob = if (sec.jpeg_bytes) |jb2| try self.submitVcn(1, jb2) else null;
+            const fa: vision_mod.Vision.Frame = if (ja) |j| try self.finishVcn(j) else .{ .src = .{ .rgb = img.rgb }, .width = img.width, .height = img.height };
+            const fb: vision_mod.Vision.Frame = if (jb_job) |j| try self.finishVcn(j) else .{ .src = .{ .rgb = sec.rgb }, .width = sec.width, .height = sec.height };
+            const va = try vis.encodePairDualAsync(fa, fb, grid);
+            if (ja != null) try self.markVcnSlotGpuBusy(0);
+            if (jb_job != null) try self.markVcnSlotGpuBusy(1);
+            break :blk va;
+        } else if (img.jpeg_bytes) |jb| blk: {
+            const j = try self.submitVcn(0, jb);
+            const fa = try self.finishVcn(j);
+            const va = try vis.encodeImageAsync(fa.src, fa.width, fa.height, grid);
+            try self.markVcnSlotGpuBusy(0);
+            break :blk va;
+        } else try vis.encodeImageAsync(.{ .rgb = img.rgb }, img.width, img.height, grid);
         try self.copyBytes(sl.img_emb.va + @as(u64, run.emb_off) * vision_mod.out_dim * 2, out_va, @as(usize, run.len) * vision_mod.out_dim * 2);
         run.encoded = true;
+        if (runner.prof_enabled) std.debug.print("[lfm3-prof] vision encode {d:.2} ms ({d} tok, vcn={})\n", .{ @as(f64, @floatFromInt(runner.nowNs() - t0)) / 1e6, run.len, img.jpeg_bytes != null });
     }
 
     /// Overwrite the rows of `self.h` (positions `start_pos..start_pos+m`) that are image placeholders with embeddings.
@@ -503,7 +524,6 @@ pub const Lfm3Engine = struct {
     }
 
     fn admitWaiting(self: *Lfm3Engine) !void {
-        var copied = false;
         while (self.waiting.items.len > 0) {
             const wr0 = self.waiting.items[0];
             const hit = self.findHit(wr0.keys);
@@ -527,7 +547,6 @@ pub const Lfm3Engine = struct {
                     sl.snap_pos.shrinkRetainingCapacity(hit.snap_idx + 1);
                 }
                 try self.copyBytes(sl.state.conv_all.va, sl.snap.va + hit.snap_idx * runner.SeqState.conv_bytes, runner.SeqState.conv_bytes);
-                copied = true;
                 self.total_prefix_hits += 1;
                 self.total_prefix_hit_tokens += hit.pos;
             } else {
@@ -555,7 +574,10 @@ pub const Lfm3Engine = struct {
             self.tick += 1;
             sl.last_used = self.tick;
         }
-        if (copied) try self.rn.sync();
+    }
+
+    fn slotIsSpeaking(sl: *const Slot) bool {
+        return sl.sampling.speech != 0 and (sl.sp.mode == .audio or (sl.sp.mode == .inter and sl.sp.speaking));
     }
 
     fn uniform(sl: *const Slot) f32 {
@@ -567,8 +589,13 @@ pub const Lfm3Engine = struct {
         const m: u32 = @intCast(toks.len);
         try self.rn.embed(&self.arena, toks, self.h.va);
         if (sl.runs.len > 0) try self.spliceImages(sl, start_pos, m);
-        try self.rn.forward(&sl.state, self.h.va, m, start_pos, null);
-        if (!want_tok) return 0;
+        const ref = [_]runner.SeqRef{.{ .st = &sl.state, .start_pos = start_pos, .rows = m }};
+        if (!want_tok) {
+            try self.rn.forwardBatch(&ref, self.h.va, null);
+            return 0;
+        }
+        try self.rn.forwardBatchAsync(&ref, self.h.va, null);
+        if (slotIsSpeaking(sl)) return 0;
         var out: [1]u32 = undefined;
         try self.rn.sampleRows(self.h.va + @as(u64, m - 1) * C.hidden * 2, &.{sl.sampling}, &.{uniform(sl)}, &out);
         return out[0];
@@ -576,16 +603,19 @@ pub const Lfm3Engine = struct {
 
     /// One decode token for every slot in `batch`, as a single batched forward.
     fn decodeBatch(self: *Lfm3Engine, batch: []const *Slot) !void {
+        const t0 = runner.nowNs();
         var ids: [max_batch_slots]u32 = undefined;
         var refs: [max_batch_slots]runner.SeqRef = undefined;
         var sps: [max_batch_slots]api.SamplingParams = undefined;
         var us: [max_batch_slots]f32 = undefined;
-        var out: [max_batch_slots]u32 = undefined;
+        var out: [max_batch_slots]u32 = @splat(0);
+        var all_speaking = true;
         for (batch, 0..) |sl, i| {
             ids[i] = sl.history.items[sl.history.items.len - 1];
             refs[i] = .{ .st = &sl.state, .start_pos = @intCast(sl.processed_pos), .rows = 1 };
             sps[i] = sl.sampling;
             us[i] = uniform(sl);
+            if (!slotIsSpeaking(sl)) all_speaking = false;
         }
         const n = batch.len;
         try self.rn.embed(&self.arena, ids[0..n], self.h.va);
@@ -594,8 +624,11 @@ pub const Lfm3Engine = struct {
             try self.copyBytes(self.h.va + @as(u64, i) * C.hidden * 2, sl.fb.va, C.hidden * 2);
             sl.fb_pending = false;
         }
-        try self.rn.forwardBatch(refs[0..n], self.h.va, null);
-        try self.rn.sampleRows(self.h.va, sps[0..n], us[0..n], out[0..n]);
+        try self.rn.forwardBatchAsync(refs[0..n], self.h.va, null);
+        if (!all_speaking) {
+            try self.rn.sampleRows(self.h.va, sps[0..n], us[0..n], out[0..n]);
+        }
+        self.rn.recordDecodeProf(t0);
         for (batch, 0..) |sl, i| {
             sl.processed_pos += 1;
             self.total_decode_steps += 1;
@@ -690,12 +723,12 @@ pub const Lfm3Engine = struct {
         const inter = sp.mode == .inter;
         const will_len = sl.generated_count + 1 >= sl.sampling.max_tokens or sl.history.items.len + 1 >= self.cfg.max_seq_len;
         if (sp.mode == .audio or (inter and sp.speaking)) {
-            try self.rn.finalNorm(row_va, self.speech_h.va, 1);
+            const t_a = runner.nowNs();
+            try self.rn.finalNormAsync(row_va, self.speech_h.va, 1);
             var perm: [depth_mod.num_codebooks]u8 = undefined;
             for (&perm, 0..) |*p, i| p.* = @intCast(i);
             sp.rng.random().shuffle(u8, &perm);
             var codes: speech_mod.Frame = undefined;
-            const t_a = runner.nowNs();
             try spc.depth.frame(self.speech_h.va, &perm, .{}, &sp.hist, sp.rng.random(), &codes);
             var is_eos = false;
             for (codes) |c| is_eos = is_eos or c == depth_mod.eos_code;

@@ -242,6 +242,16 @@ const Hix2Lfm3RmsNormArgs = extern struct {
     eps: f32,
 };
 
+const Hix2Lfm3PostAddRmsNormArgs = extern struct {
+    x_va: u64,
+    w_post_va: u64,
+    resid_va: u64,
+    w_next_va: u64,
+    out_next_va: u64,
+    hidden: u32,
+    eps: f32,
+};
+
 const Hix2Lfm3SwigluArgs = extern struct {
     a_va: u64,
     b_va: u64,
@@ -560,6 +570,7 @@ pub const CpuKernelId = enum(u64) {
     // lfm3_block
     lfm3_embed_gather_f16,
     lfm3_rmsnorm_f16,
+    lfm3_post_add_rmsnorm_f16,
     lfm3_add_f16,
     lfm3_layernorm_f16,
     lfm3_bias_act_f16,
@@ -597,6 +608,7 @@ const kernel_map = std.StaticStringMap(CpuKernelId).initComptime(.{
     .{ "hix2_blit_batch", .blit_batch },
     .{ "hix2_rms_norm_f32_to_f16", .rms_norm_f32_to_f16 },
     .{ "hix2_dense_gemv_f16", .dense_gemv_f16 },
+    .{ "hix2_gemv_f16_multi", .batched_dense_multi },
     .{ "hix2_batched_dense_multi", .batched_dense_multi },
     .{ "hix2_moe_weighted_accum_f32", .moe_weighted_accum_f32 },
     .{ "hix2_moe_weighted_sum_f32", .moe_weighted_sum_f32 },
@@ -613,6 +625,7 @@ const kernel_map = std.StaticStringMap(CpuKernelId).initComptime(.{
     .{ "hix2_dense_gemm_64x128", .dense_gemm_64x128 },
     .{ "hix2_lfm3_embed_gather_f16", .lfm3_embed_gather_f16 },
     .{ "hix2_lfm3_rmsnorm_f16", .lfm3_rmsnorm_f16 },
+    .{ "hix2_lfm3_post_add_rmsnorm_f16", .lfm3_post_add_rmsnorm_f16 },
     .{ "hix2_lfm3_add_f16", .lfm3_add_f16 },
     .{ "hix2_lfm3_layernorm_f16", .lfm3_layernorm_f16 },
     .{ "hix2_lfm3_bias_act_f16", .lfm3_bias_act_f16 },
@@ -903,7 +916,7 @@ pub const CpuHal = struct {
         const id = kernel_map.get(symbol) orelse return error.KernelNotFound;
         return .{
             .module_idx = mod.idx,
-            .symbol_ptr = @intFromEnum(id),
+            .symbol_ptr = @backingInt(id),
             .kernarg_size = 0,
             .group_segment_size = 0,
             .private_segment_size = 0,
@@ -1263,6 +1276,10 @@ pub const CpuHal = struct {
             .lfm3_rmsnorm_f16 => {
                 const a = try readArgs(Hix2Lfm3RmsNormArgs, ka);
                 self.opLfm3RmsNorm(a, grid[0]);
+            },
+            .lfm3_post_add_rmsnorm_f16 => {
+                const a = try readArgs(Hix2Lfm3PostAddRmsNormArgs, ka);
+                self.opLfm3PostAddRmsNorm(a, grid[0]);
             },
             .lfm3_add_f16 => {
                 const a = try readArgs(Hix2Lfm3AddArgs, ka);
@@ -2129,6 +2146,39 @@ pub const CpuHal = struct {
         }.work);
     }
 
+    fn opLfm3PostAddRmsNorm(self: *CpuHal, a: Hix2Lfm3PostAddRmsNormArgs, rows: u32) void {
+        if (rows == 0 or a.hidden == 0) return;
+        const Ctx = struct {
+            vt: *const cpu_isa.KernelVTable,
+            x: [*]const u16,
+            wp: [*]const u16,
+            resid: [*]u16,
+            wn: [*]const u16,
+            out_next: [*]u16,
+            hidden: usize,
+            eps: f32,
+        };
+        const ctx = Ctx{
+            .vt = self.vt,
+            .x = ptrFromVa([*]const u16, a.x_va),
+            .wp = ptrFromVa([*]const u16, a.w_post_va),
+            .resid = ptrFromVa([*]u16, a.resid_va),
+            .wn = ptrFromVa([*]const u16, a.w_next_va),
+            .out_next = ptrFromVa([*]u16, a.out_next_va),
+            .hidden = a.hidden,
+            .eps = a.eps,
+        };
+        self.pool.parallelFor(rows, 1, ctx, struct {
+            fn work(c: Ctx, start: usize, end: usize) void {
+                for (start..end) |t| {
+                    const off = t * c.hidden;
+                    c.vt.rmsnorm_f16_row(c.x + off, c.wp, c.resid + off, c.resid + off, c.hidden, c.eps);
+                    c.vt.rmsnorm_f16_row(c.resid + off, c.wn, null, c.out_next + off, c.hidden, c.eps);
+                }
+            }
+        }.work);
+    }
+
     fn opLfm3Add(self: *CpuHal, a: Hix2Lfm3AddArgs) void {
         if (a.n == 0) return;
         const Ctx = struct {
@@ -2422,7 +2472,9 @@ pub const CpuHal = struct {
             vt: *const cpu_isa.KernelVTable,
             a: Hix2Lfm3AttnArgs,
             q: [*]const u16,
-            partial: [*]f32,
+            partial: ?[*]f32,
+            gate: ?[*]const u16,
+            out: ?[*]u16,
             descs: ?[*]const Hix2Lfm3SeqDesc,
         };
         const ctx = Ctx{
@@ -2430,7 +2482,9 @@ pub const CpuHal = struct {
             .vt = self.vt,
             .a = a,
             .q = ptrFromVa([*]const u16, a.q_va),
-            .partial = ptrFromVa([*]f32, a.partial_va),
+            .partial = optPtrFromVa([*]f32, a.partial_va),
+            .gate = optPtrFromVa([*]const u16, a.gate_va),
+            .out = optPtrFromVa([*]u16, a.out_va),
             .descs = optPtrFromVa([*]const Hix2Lfm3SeqDesc, a.desc_va),
         };
         self.pool.parallelFor(total, 1, ctx, struct {
@@ -2440,6 +2494,7 @@ pub const CpuHal = struct {
                 const n_kv: usize = c.a.n_kv;
                 const ns: usize = c.a.n_splits;
                 const group = n_q / n_kv;
+                const direct_out = (ns == 1 and c.partial == null);
                 var stack_scores: [4096]f32 = undefined;
                 var heap_scores: ?[]f32 = null;
                 defer if (heap_scores) |hs| c.allocator.free(hs);
@@ -2459,8 +2514,8 @@ pub const CpuHal = struct {
                     const c0 = lo + split * chunk;
                     const c1 = @min(pos + 1, c0 + chunk);
 
-                    const po = c.partial + ((@as(usize, t) * n_q + h) * ns + split) * (hd + 2);
-                    if (c0 >= c1) {
+                    if (!direct_out and c0 >= c1) {
+                        const po = c.partial.? + ((@as(usize, t) * n_q + h) * ns + split) * (hd + 2);
                         po[0] = -std.math.inf(f32);
                         po[1] = 0.0;
                         @memset(po[2 .. 2 + hd], 0.0);
@@ -2492,9 +2547,18 @@ pub const CpuHal = struct {
                         scores,
                         acc[0..hd],
                     );
-                    po[0] = stats.m;
-                    po[1] = stats.l;
-                    @memcpy(po[2 .. 2 + hd], acc[0..hd]);
+                    if (direct_out) {
+                        const sg = sigmoidF16(f16ToF32(c.gate.?[th]));
+                        const op = c.out.? + th * hd;
+                        for (0..hd) |d| {
+                            op[d] = f32ToF16Bits(roundF16(acc[d] / stats.l) * sg);
+                        }
+                    } else {
+                        const po = c.partial.? + ((@as(usize, t) * n_q + h) * ns + split) * (hd + 2);
+                        po[0] = stats.m;
+                        po[1] = stats.l;
+                        @memcpy(po[2 .. 2 + hd], acc[0..hd]);
+                    }
                 }
             }
         }.work);
