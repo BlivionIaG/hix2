@@ -253,6 +253,7 @@ pub const PendingQueueItem = struct {
     eos_token_id: ?u32,
     prior_generated: usize = 0,
     orig_prompt_tokens: usize = 0,
+    preserved_cached_prompt_tokens: ?usize = null,
     swapped: ?SwappedSeqState = null,
 };
 
@@ -1319,6 +1320,7 @@ pub const ContinuousBatchEngine = struct {
             .eos_token_id = sl.eos_token_id,
             .prior_generated = sl.prior_generated + gen_len,
             .orig_prompt_tokens = orig_p,
+            .preserved_cached_prompt_tokens = sl.cached_prompt_tokens,
         };
         try self.waiting.insert(self.allocator, 0, item);
 
@@ -1686,7 +1688,7 @@ pub const ContinuousBatchEngine = struct {
             .generated = std.ArrayList(u32).empty,
             .sampling = item.sampling,
             .shared_prefix_len = start_pos,
-            .cached_prompt_tokens = start_pos,
+            .cached_prompt_tokens = item.preserved_cached_prompt_tokens orelse start_pos,
             .eos_token_id = item.eos_token_id,
             .has_vision = has_vision,
             .vis_pool_slot = vis_slot,

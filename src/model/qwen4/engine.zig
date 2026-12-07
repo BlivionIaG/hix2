@@ -1428,6 +1428,7 @@ pub const Qwen4Engine = struct {
             .rope_delta = sl.rope_delta,
             .sampling = next_samp,
             .eos_token_id = sl.eos_token_id,
+            .preserved_cached_prompt_tokens = sl.cached_prompt_tokens,
         });
         sl.vis_emb = &.{};
         sl.vis_dst_pos = &.{};
@@ -1441,6 +1442,7 @@ pub const Qwen4Engine = struct {
         sl.processed_pos = 0;
         sl.generated_count = 0;
         sl.cached_prefix_len = 0;
+        sl.cached_prompt_tokens = 0;
         self.total_preemptions += 1;
     }
 
@@ -1738,7 +1740,7 @@ pub const Qwen4Engine = struct {
             sl.processed_pos = start_pos;
             sl.generated_count = 0;
             sl.cached_prefix_len = start_pos;
-            sl.cached_prompt_tokens = start_pos;
+            sl.cached_prompt_tokens = wr.preserved_cached_prompt_tokens orelse start_pos;
             sl.vis_emb = wr.vis_emb;
             sl.vis_dst_pos = wr.vis_dst_pos;
             sl.mrope_pos = wr.mrope_pos;

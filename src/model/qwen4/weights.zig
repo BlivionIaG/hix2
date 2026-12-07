@@ -1007,6 +1007,7 @@ pub const Qwen4WaitingReq = struct {
     rope_delta: i32 = 0,
     sampling: api.SamplingParams,
     eos_token_id: ?u32,
+    preserved_cached_prompt_tokens: ?usize = null,
     swapped: ?Qwen4SwappedState = null,
 
     pub fn freeVisionHostState(self: *Qwen4WaitingReq, allocator: std.mem.Allocator) void {
