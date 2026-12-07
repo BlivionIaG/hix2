@@ -79,6 +79,7 @@ pub const EngineConfig = struct {
     moe_offload_ram_mb: usize = 0,
     moe_offload_disk_path: ?[]const u8 = null,
     moe_lookahead: bool = true,
+    image_token_id: u32 = cfg.image_token_id,
 };
 
 pub fn parseSpeculatorMode(s: []const u8) !SpeculatorMode {
@@ -307,7 +308,9 @@ pub const ContinuousBatchEngine = struct {
     vm: ?vision.VisionModel = null,
     q1: ?hal.QueueHandle = null,
     q1_sig: ?hal.Signal = null,
+    q1_vis_pending: bool = false,
     vcn_ctx: ?vcn.VcnContext = null,
+    image_token_id: u32 = cfg.image_token_id,
     vcn_pool: ?vision.VcnVisionPool = null,
     dk: ?dspark.DsparkKernels = null,
     dm: ?dspark.DsparkModel = null,
@@ -501,6 +504,7 @@ pub const ContinuousBatchEngine = struct {
             .q1 = q1_opt,
             .q1_sig = q1_sig_opt,
             .vcn_pool = vcn_pool_opt,
+            .image_token_id = ec.image_token_id,
             .vis_pool_arena = vis_pool.arena,
             .vis_out_slots = vis_pool.slices,
             .radix = RadixMod.RadixTree.initWithLayers(allocator, &PagerMod.FULL_VISIT_INDICES),
@@ -610,7 +614,7 @@ pub const ContinuousBatchEngine = struct {
             if (vk_opt != null and (flags & 1) != 0) {
                 q1_opt = try device.createQueue(0, .normal);
                 q1_sig_opt = try device.allocSignal(0);
-                vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, @intCast(ec.vision_max_cells orelse 1024), @intCast(ec.vision_max_images orelse 32));
+                vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, @intCast(ec.vision_max_cells orelse 2048), @intCast(ec.vision_max_images orelse 32));
                 vcn_pool_opt = try vision.VcnVisionPool.init(device, 0);
                 vis_pool = try initVisOutPool(device, mem_kind, vm_opt);
             }
@@ -654,6 +658,7 @@ pub const ContinuousBatchEngine = struct {
             .q1 = q1_opt,
             .q1_sig = q1_sig_opt,
             .vcn_pool = vcn_pool_opt,
+            .image_token_id = ec.image_token_id,
             .vis_pool_arena = vis_pool.arena,
             .vis_out_slots = vis_pool.slices,
             .dk = dk_opt,
@@ -836,7 +841,7 @@ pub const ContinuousBatchEngine = struct {
                 if (vk_opt != null and (flags & 1) != 0) {
                     q1_opt = try device.createQueue(0, .normal);
                     q1_sig_opt = try device.allocSignal(0);
-                    vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, @intCast(ec.vision_max_cells orelse 1024), @intCast(ec.vision_max_images orelse 32));
+                    vm_opt = try vision.VisionModel.initFromPack(allocator, device, mem_kind, &stream, @intCast(ec.vision_max_cells orelse 2048), @intCast(ec.vision_max_images orelse 32));
                     vcn_pool_opt = try vision.VcnVisionPool.init(device, 0);
                     vis_pool = try initVisOutPool(device, mem_kind, vm_opt);
                 }
@@ -893,6 +898,7 @@ pub const ContinuousBatchEngine = struct {
             .q1 = q1_opt,
             .q1_sig = q1_sig_opt,
             .vcn_pool = vcn_pool_opt,
+            .image_token_id = ec.image_token_id,
             .vis_pool_arena = vis_pool.arena,
             .vis_out_slots = vis_pool.slices,
             .dk = dk_opt,
@@ -952,6 +958,7 @@ pub const ContinuousBatchEngine = struct {
             kvo.deinit();
             self.kv_offload = null;
         }
+        self.waitPendingVision() catch {};
         if (self.dm) |*d| d.deinit();
         if (self.vis_pool_arena) |*va| {
             va.deinit(self.device);
@@ -1060,7 +1067,11 @@ pub const ContinuousBatchEngine = struct {
             .is_real_weights = self.m.is_real_weights,
             .eos_token_ids = self.default_eos_ids,
             .eos_token_count = self.default_eos_count,
-            .image_token_id = cfg.image_token_id,
+            .image_token_id = self.image_token_id,
+            .supports_vision = (self.vm != null),
+            .vision_max_cells = if (self.vm) |*vm| vm.max_cells else 0,
+            .vision_max_images = if (self.vm) |*vm| vm.max_images else 0,
+            .has_vcn = if (self.vcn_ctx) |*vc| vc.hasHardwareJpeg() else false,
         };
     }
 
@@ -1141,6 +1152,13 @@ pub const ContinuousBatchEngine = struct {
         eos_token_id: ?u32,
     ) !u64 {
         if (prompt_tokens.len == 0) return error.InvalidPrompt;
+        if (images.len > 0) {
+            const vm = &(self.vm orelse return error.VisionNotSupportedYet);
+            if (images.len > vm.max_images) return error.VisionBudgetExceeded;
+            var req_cells: usize = 0;
+            for (images) |im| req_cells += im.cellCount();
+            if (req_cells > vm.max_cells) return error.VisionBudgetExceeded;
+        }
         const id = self.next_req_id;
         self.next_req_id += 1;
         const owned = try self.allocator.dupe(u32, prompt_tokens);
@@ -1732,55 +1750,58 @@ pub const ContinuousBatchEngine = struct {
 
         try self.zeroSeqConvStates(s_idx);
 
+        const has_vision = (n_vis_cells > 0 and vis_slot != null);
         var start_pos: usize = 0;
-        const match = if (self.kv_offload) |*kvo| blk: {
-            const probe_len = if (item.prompt_tokens.len > 1) item.prompt_tokens.len - 1 else 0;
-            const probe = self.radix.matchPrefix(item.prompt_tokens[0..probe_len]);
-            if (probe.snapshot_slot != null and probe.snapshot_tokens > 0) {
-                const max_blks = probe.snapshot_tokens / RadixMod.BLOCK_SIZE;
-                const prom_before = kvo.store.stats.promotions_h2d;
-                const m_res = try self.radix.bindPrefixWithOffload(self.m.pager.kvPager(), &kvo.store, self.q, s_idx, item.prompt_tokens, max_blks);
-                self.total_kv_offload_promotions += kvo.store.stats.promotions_h2d - prom_before;
-                break :blk m_res;
-            }
-            break :blk try self.radix.bindPrefixToSeq(self.m.pager.kvPager(), s_idx, item.prompt_tokens);
-        } else try self.radix.bindPrefixToSeq(self.m.pager.kvPager(), s_idx, item.prompt_tokens);
-        if (self.tp) |*tp| {
-            const w: usize = @intCast(tp.world);
-            for (1..w) |r| {
-                const m_r = if (tp.kv_offloads[r]) |*kvo_r| blk: {
-                    if (match.snapshot_slot != null and match.snapshot_tokens > 0) {
-                        const max_blks = match.snapshot_tokens / RadixMod.BLOCK_SIZE;
-                        break :blk try tp.radices[r].bindPrefixWithOffload(tp.models[r].pager.kvPager(), &kvo_r.store, tp.queues[r], s_idx, item.prompt_tokens, max_blks);
-                    }
-                    break :blk try tp.radices[r].bindPrefixToSeq(tp.models[r].pager.kvPager(), s_idx, item.prompt_tokens);
-                } else try tp.radices[r].bindPrefixToSeq(tp.models[r].pager.kvPager(), s_idx, item.prompt_tokens);
-                std.debug.assert(m_r.matched_tokens == match.matched_tokens and m_r.snapshot_slot == match.snapshot_slot);
-            }
-        }
-        // Partial-prefix restoration from deepest snapshot checkpoint <= min(matched, len - 1)
-        const max_resumable = @min(match.matched_tokens, item.prompt_tokens.len - 1);
-        if (match.snapshot_slot) |ss| {
-            if (match.snapshot_tokens > 0 and match.snapshot_tokens <= max_resumable) {
-                if (try self.restorePrefixSnapToSeq(ss, match.snapshot_tokens, s_idx)) {
-                    start_pos = match.snapshot_tokens;
-                    if (match.matched_tokens > start_pos) {
-                        self.m.pager.truncateSequence(s_idx, start_pos);
-                        if (self.tp) |*tp| {
-                            const w: usize = @intCast(tp.world);
-                            for (1..w) |r| tp.models[r].pager.truncateSequence(s_idx, start_pos);
-                        }
-                    }
-                    self.total_radix_hits += 1;
-                    self.total_prefill_tokens_saved += start_pos;
+        if (!has_vision) {
+            const match = if (self.kv_offload) |*kvo| blk: {
+                const probe_len = if (item.prompt_tokens.len > 1) item.prompt_tokens.len - 1 else 0;
+                const probe = self.radix.matchPrefix(item.prompt_tokens[0..probe_len]);
+                if (probe.snapshot_slot != null and probe.snapshot_tokens > 0) {
+                    const max_blks = probe.snapshot_tokens / RadixMod.BLOCK_SIZE;
+                    const prom_before = kvo.store.stats.promotions_h2d;
+                    const m_res = try self.radix.bindPrefixWithOffload(self.m.pager.kvPager(), &kvo.store, self.q, s_idx, item.prompt_tokens, max_blks);
+                    self.total_kv_offload_promotions += kvo.store.stats.promotions_h2d - prom_before;
+                    break :blk m_res;
                 }
-            }
-        }
-        if (start_pos == 0 and match.matched_tokens > 0) {
-            self.m.pager.freeSequence(s_idx);
+                break :blk try self.radix.bindPrefixToSeq(self.m.pager.kvPager(), s_idx, item.prompt_tokens);
+            } else try self.radix.bindPrefixToSeq(self.m.pager.kvPager(), s_idx, item.prompt_tokens);
             if (self.tp) |*tp| {
                 const w: usize = @intCast(tp.world);
-                for (1..w) |r| tp.models[r].pager.freeSequence(s_idx);
+                for (1..w) |r| {
+                    const m_r = if (tp.kv_offloads[r]) |*kvo_r| blk: {
+                        if (match.snapshot_slot != null and match.snapshot_tokens > 0) {
+                            const max_blks = match.snapshot_tokens / RadixMod.BLOCK_SIZE;
+                            break :blk try tp.radices[r].bindPrefixWithOffload(tp.models[r].pager.kvPager(), &kvo_r.store, tp.queues[r], s_idx, item.prompt_tokens, max_blks);
+                        }
+                        break :blk try tp.radices[r].bindPrefixToSeq(tp.models[r].pager.kvPager(), s_idx, item.prompt_tokens);
+                    } else try tp.radices[r].bindPrefixToSeq(tp.models[r].pager.kvPager(), s_idx, item.prompt_tokens);
+                    std.debug.assert(m_r.matched_tokens == match.matched_tokens and m_r.snapshot_slot == match.snapshot_slot);
+                }
+            }
+            // Partial-prefix restoration from deepest snapshot checkpoint <= min(matched, len - 1)
+            const max_resumable = @min(match.matched_tokens, item.prompt_tokens.len - 1);
+            if (match.snapshot_slot) |ss| {
+                if (match.snapshot_tokens > 0 and match.snapshot_tokens <= max_resumable) {
+                    if (try self.restorePrefixSnapToSeq(ss, match.snapshot_tokens, s_idx)) {
+                        start_pos = match.snapshot_tokens;
+                        if (match.matched_tokens > start_pos) {
+                            self.m.pager.truncateSequence(s_idx, start_pos);
+                            if (self.tp) |*tp| {
+                                const w: usize = @intCast(tp.world);
+                                for (1..w) |r| tp.models[r].pager.truncateSequence(s_idx, start_pos);
+                            }
+                        }
+                        self.total_radix_hits += 1;
+                        self.total_prefill_tokens_saved += start_pos;
+                    }
+                }
+            }
+            if (start_pos == 0 and match.matched_tokens > 0) {
+                self.m.pager.freeSequence(s_idx);
+                if (self.tp) |*tp| {
+                    const w: usize = @intCast(tp.world);
+                    for (1..w) |r| tp.models[r].pager.freeSequence(s_idx);
+                }
             }
         }
 
@@ -1791,7 +1812,7 @@ pub const ContinuousBatchEngine = struct {
         var next_cp: usize = 0;
         var snap_step: usize = 0;
         // Support both Turn 1 and multi-turn Turn 2+ snapshotting + intermediate checkpoints on long prompts
-        if (capped_target >= start_pos + RadixMod.BLOCK_SIZE) {
+        if (!has_vision and capped_target >= start_pos + RadixMod.BLOCK_SIZE) {
             snap_target = capped_target;
             const raw_step = @max(self.prefill_chunk, RadixMod.BLOCK_SIZE * 2);
             snap_step = @max(RadixMod.BLOCK_SIZE, (raw_step / RadixMod.BLOCK_SIZE) * RadixMod.BLOCK_SIZE);
@@ -1817,11 +1838,25 @@ pub const ContinuousBatchEngine = struct {
             .sampling = item.sampling,
             .shared_prefix_len = start_pos,
             .eos_token_id = item.eos_token_id,
-            .has_vision = (n_vis_cells > 0 and vis_slot != null),
+            .has_vision = has_vision,
             .vis_pool_slot = vis_slot,
             .vis_cursor = 0,
             .vis_total = n_vis_cells,
         };
+    }
+
+    fn waitPendingVision(self: *ContinuousBatchEngine) !void {
+        if (!self.q1_vis_pending) return;
+        const q1 = self.q1 orelse {
+            self.q1_vis_pending = false;
+            return;
+        };
+        const q1_sig = &(self.q1_sig orelse {
+            self.q1_vis_pending = false;
+            return;
+        });
+        try self.device.waitSignal(q1, q1_sig, 10_000_000_000);
+        self.q1_vis_pending = false;
     }
 
     fn admitVisionBatch(self: *ContinuousBatchEngine, slot_indices: []const usize, vis_slots: []const usize) !void {
@@ -1849,6 +1884,22 @@ pub const ContinuousBatchEngine = struct {
             }
         }
 
+        var fallback_imgs = std.ArrayList(mm.DecodedImage).empty;
+        defer {
+            for (fallback_imgs.items) |*im| im.deinit();
+            fallback_imgs.deinit(self.allocator);
+        }
+        const hw_vcn_ok = (self.vcn_ctx != null and self.vcn_ctx.?.hasHardwareJpeg());
+        if (!hw_vcn_ok) {
+            for (all_imgs.items) |*im| {
+                if (im.rgb.len == 0 and im.jpeg_bytes != null) {
+                    const dec = try mm.decodeBaselineJpegRgb(self.allocator, im.jpeg_bytes.?);
+                    try fallback_imgs.append(self.allocator, dec);
+                    im.* = dec;
+                }
+            }
+        }
+
         const grids = try self.allocator.alloc([2]u32, all_imgs.items.len);
         defer self.allocator.free(grids);
         for (all_imgs.items, 0..) |im, i| {
@@ -1861,6 +1912,7 @@ pub const ContinuousBatchEngine = struct {
         defer plan.deinit();
 
         self.stopAllPersistentWorkers();
+        try self.waitPendingVision();
         if (vk.rgb_to_cells != null and vk.nv12_to_cells != null) {
             try vm.uploadPlanTables(&plan);
             var pool = &(self.vcn_pool orelse return error.Unsupported);
@@ -1891,7 +1943,9 @@ pub const ContinuousBatchEngine = struct {
             cell_off += req_cells[bi];
         }
         try self.device.submitBarrier(self.q, &.{q1_sig.*}, null);
+        self.q1_vis_pending = true;
         if (copy_k == null) {
+            try self.waitPendingVision();
             const host_tmp = try self.allocator.alloc(u8, @as(usize, cell_off) * out_dim * @sizeOf(u16));
             defer self.allocator.free(host_tmp);
             try vm.arena.copyOut(self.device, host_tmp, .{ .va = vm.out_va, .offset = @intCast(vm.out_va - vm.arena.buf.va), .size = host_tmp.len });
@@ -2164,7 +2218,7 @@ pub const ContinuousBatchEngine = struct {
 
     fn savePrefillCheckpointIfReached(self: *ContinuousBatchEngine, si: usize) !void {
         var sl = &self.slots[si];
-        if (sl.next_snap_checkpoint == 0 or sl.prefill_cursor != sl.next_snap_checkpoint) return;
+        if (sl.has_vision or sl.next_snap_checkpoint == 0 or sl.prefill_cursor != sl.next_snap_checkpoint) return;
         const cp_len = sl.next_snap_checkpoint;
         const ss_opt = self.allocOrRecycleSnapSlot();
         if (ss_opt) |ss_idx| {
@@ -2213,7 +2267,7 @@ pub const ContinuousBatchEngine = struct {
         const vp_idx = sl.vis_pool_slot.?;
         const out_dim: usize = @intCast(self.vm.?.cfg.out_dim);
         for (sl.prompt_tokens[sl.prefill_cursor..][0..cur_m], 0..) |tid, local_i| {
-            if (tid == cfg.image_token_id) {
+            if (tid == self.image_token_id) {
                 try vis_positions.append(self.allocator, @intCast(local_i));
             }
         }
@@ -2228,6 +2282,7 @@ pub const ContinuousBatchEngine = struct {
         sl.vis_cursor += v_cnt;
 
         if (self.tp) |*tp| {
+            try self.waitPendingVision();
             const w: usize = @intCast(tp.world);
             const vis_bytes = @as(usize, v_cnt) * out_dim * @sizeOf(u16);
             const vis_host = try self.allocator.alloc(u8, vis_bytes);

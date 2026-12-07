@@ -604,7 +604,7 @@ pub const IoUringHttpServer = struct {
 
     fn handleApiError(self: *IoUringHttpServer, idx: usize, err: anyerror) void {
         switch (err) {
-            error.InvalidJsonBody, error.InvalidPrompt, error.InvalidArgs => {
+            error.InvalidJsonBody, error.InvalidPrompt, error.InvalidPromptLength, error.InvalidArgs => {
                 self.http_err_400 += 1;
                 self.sendErrorResponse(idx, "400 Bad Request", "invalid_request_error", "invalid request JSON or prompt");
             },
@@ -618,11 +618,15 @@ pub const IoUringHttpServer = struct {
             error.UnsupportedBmp,
             error.InvalidPng,
             error.UnsupportedPng,
+            error.InvalidJpeg,
+            error.UnsupportedJpeg,
             error.InvalidImageDimensions,
             error.InvalidMediaPayload,
+            error.VisionNotSupportedYet,
+            error.VisionBudgetExceeded,
             => {
                 self.http_err_422 += 1;
-                self.sendErrorResponse(idx, "422 Unprocessable Entity", "invalid_media_error", "unsupported or malformed media payload");
+                self.sendErrorResponse(idx, "422 Unprocessable Entity", "invalid_media_error", @errorName(err));
             },
             else => {
                 self.http_err_500 += 1;
@@ -689,7 +693,18 @@ pub const IoUringHttpServer = struct {
 
     fn handleCompleteRequest(self: *IoUringHttpServer, idx: usize, parsed: HttpParseResult) !void {
         var c = &self.conns[idx];
-        var req = try api.parseApiRequestWithTemplate(self.allocator, parsed.method, parsed.target, parsed.body, self.served_model_name, self.chat_template);
+        var req = try api.parseApiRequestWithOpts(
+            self.allocator,
+            parsed.method,
+            parsed.target,
+            parsed.body,
+            self.served_model_name,
+            .{
+                .template = self.chat_template,
+                .allow_vcn_defer = self.model_info.has_vcn,
+                .supports_vision = self.model_info.supports_vision,
+            },
+        );
         errdefer req.deinit();
 
         switch (req.route) {
@@ -1257,6 +1272,7 @@ const ClientTestCtx = struct {
     port: u16,
     stop_flag: *std.atomic.Value(bool),
     has_vcn: bool = false,
+    vision_max_images: usize = 16,
     max_body_bytes: usize = MAX_BODY_BYTES,
     served_model_name: []const u8 = "inkling-2-mini",
     default_eos_id: ?u32 = null,
@@ -1608,6 +1624,170 @@ fn clientTestThreadFn(ctx: *ClientTestCtx) void {
         }
         _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
     }
+
+    // 13. Oversized multimodal count (> vision_max_images) -> HTTP 422 without head-of-line deadlock
+    {
+        const over_n = ctx.vision_max_images + 1;
+        var ob_buf = std.ArrayList(u8).empty;
+        defer ob_buf.deinit(alloc);
+        ob_buf.appendSlice(alloc, "{\"model\":\"inkling-2-mini\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"frames\":[") catch {
+            ctx.err_flag.store(26, .release);
+            return;
+        };
+        for (0..over_n) |fi| {
+            if (fi > 0) ob_buf.append(alloc, ',') catch {
+                ctx.err_flag.store(26, .release);
+                return;
+            };
+            ob_buf.appendSlice(alloc, "\"data:image/x-portable-pixmap;base64,") catch {
+                ctx.err_flag.store(26, .release);
+                return;
+            };
+            ob_buf.appendSlice(alloc, b64) catch {
+                ctx.err_flag.store(26, .release);
+                return;
+            };
+            ob_buf.append(alloc, '"') catch {
+                ctx.err_flag.store(26, .release);
+                return;
+            };
+        }
+        ob_buf.appendSlice(alloc, "]}}]}]}") catch {
+            ctx.err_flag.store(26, .release);
+            return;
+        };
+        const over_req = std.fmt.allocPrint(alloc, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ ob_buf.items.len, ob_buf.items }) catch {
+            ctx.err_flag.store(26, .release);
+            return;
+        };
+        defer alloc.free(over_req);
+        const r13 = tcpExchange(alloc, ctx.port, over_req, "HTTP/1.1 422 Unprocessable Entity") catch {
+            ctx.err_flag.store(27, .release);
+            return;
+        };
+        alloc.free(r13);
+        const r13_h = tcpExchange(alloc, ctx.port, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "\"zero_rocm\":true") catch {
+            ctx.err_flag.store(27, .release);
+            return;
+        };
+        alloc.free(r13_h);
+        _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
+    }
+
+    // 14. Radix cache isolation for identical-prompt multimodal requests with distinct images
+    {
+        const rm_pre = tcpExchange(alloc, ctx.port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "hix2_radix_hits_total") catch {
+            ctx.err_flag.store(28, .release);
+            return;
+        };
+        defer alloc.free(rm_pre);
+
+        var img_a_rgb: [320 * 240 * 3]u8 = undefined;
+        var img_b_rgb: [320 * 240 * 3]u8 = undefined;
+        @memset(img_a_rgb[0..], 24);
+        @memset(img_b_rgb[0..], 220);
+        const png_a = mm.encodeStoredRgbPng(alloc, &img_a_rgb, 320, 240) catch {
+            ctx.err_flag.store(28, .release);
+            return;
+        };
+        defer alloc.free(png_a);
+        const png_b = mm.encodeStoredRgbPng(alloc, &img_b_rgb, 320, 240) catch {
+            ctx.err_flag.store(28, .release);
+            return;
+        };
+        defer alloc.free(png_b);
+
+        const pa_b64 = alloc.alloc(u8, std.base64.standard.Encoder.calcSize(png_a.len)) catch {
+            ctx.err_flag.store(28, .release);
+            return;
+        };
+        defer alloc.free(pa_b64);
+        _ = std.base64.standard.Encoder.encode(pa_b64, png_a);
+        const pb_b64 = alloc.alloc(u8, std.base64.standard.Encoder.calcSize(png_b.len)) catch {
+            ctx.err_flag.store(28, .release);
+            return;
+        };
+        defer alloc.free(pb_b64);
+        _ = std.base64.standard.Encoder.encode(pb_b64, png_b);
+
+        for ([_][]const u8{ pa_b64, pb_b64 }) |b64_img| {
+            const body_i = std.fmt.allocPrint(alloc, "{{\"model\":\"inkling-2-mini\",\"stream\":true,\"max_tokens\":2,\"temperature\":0,\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:image/png;base64,{s}\"}}}},{{\"type\":\"text\",\"text\":\"Same question about distinct image\"}}]}}]}}", .{b64_img}) catch {
+                ctx.err_flag.store(28, .release);
+                return;
+            };
+            defer alloc.free(body_i);
+            const req_i = std.fmt.allocPrint(alloc, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body_i.len, body_i }) catch {
+                ctx.err_flag.store(28, .release);
+                return;
+            };
+            defer alloc.free(req_i);
+            const resp_i = tcpExchange(alloc, ctx.port, req_i, "data: [DONE]") catch {
+                ctx.err_flag.store(29, .release);
+                return;
+            };
+            alloc.free(resp_i);
+        }
+        const rm_post = tcpExchange(alloc, ctx.port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "hix2_radix_hits_total 0") catch {
+            ctx.err_flag.store(30, .release);
+            return;
+        };
+        alloc.free(rm_post);
+        _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
+    }
+
+    // 15. Back-to-back 4-socket concurrent JPEG + PPM multimodal batch (verifies q1_vis_pending sync + CPU JPEG fallback on --vcn off)
+    {
+        const j_b64 = alloc.alloc(u8, std.base64.standard.Encoder.calcSize(vcn.TEST_JPEG_64X64.len)) catch {
+            ctx.err_flag.store(31, .release);
+            return;
+        };
+        defer alloc.free(j_b64);
+        _ = std.base64.standard.Encoder.encode(j_b64, &vcn.TEST_JPEG_64X64);
+
+        const jb = std.fmt.allocPrint(alloc, "{{\"model\":\"inkling-2-mini\",\"stream\":true,\"max_tokens\":2,\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:image/jpeg;base64,{s}\"}}}},{{\"type\":\"text\",\"text\":\"Conc jpeg\"}}]}}]}}", .{j_b64}) catch {
+            ctx.err_flag.store(31, .release);
+            return;
+        };
+        defer alloc.free(jb);
+        const jr = std.fmt.allocPrint(alloc, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ jb.len, jb }) catch {
+            ctx.err_flag.store(31, .release);
+            return;
+        };
+        defer alloc.free(jr);
+
+        var fds: [4]linux.fd_t = undefined;
+        var opened: usize = 0;
+        errdefer for (fds[0..opened]) |fd_x| {
+            _ = linux.close(fd_x);
+        };
+        for (0..4) |si| {
+            fds[si] = connectLoopback(ctx.port) catch {
+                ctx.err_flag.store(31, .release);
+                return;
+            };
+            opened += 1;
+            const req_bytes = if ((si & 1) == 0) jr else mm_req;
+            writeAllFd(fds[si], req_bytes) catch {
+                ctx.err_flag.store(31, .release);
+                return;
+            };
+        }
+        var tmp_s: [2048]u8 = undefined;
+        for (fds) |fd_s| {
+            var rb = std.ArrayList(u8).empty;
+            defer rb.deinit(alloc);
+            while (true) {
+                const n = linux.read(fd_s, &tmp_s, tmp_s.len);
+                if (linux.errno(n) != .SUCCESS or n == 0) break;
+                rb.appendSlice(alloc, tmp_s[0..n]) catch {};
+            }
+            if (std.mem.indexOf(u8, rb.items, "data: [DONE]") == null) {
+                ctx.err_flag.store(32, .release);
+                return;
+            }
+        }
+        _ = ctx.passed_checks.fetchAdd(1, .acq_rel);
+    }
 }
 
 pub fn runLoopbackChecks(
@@ -1626,6 +1806,7 @@ pub fn runLoopbackChecks(
         .port = srv.bound_port,
         .stop_flag = &stop_flag,
         .has_vcn = has_vcn,
+        .vision_max_images = if (srv.model_info.vision_max_images > 0) srv.model_info.vision_max_images else 16,
         .max_body_bytes = srv.max_body_bytes,
         .served_model_name = srv_cfg.served_model_name,
     };
@@ -1635,8 +1816,8 @@ pub fn runLoopbackChecks(
 
     const err_code = ctx.err_flag.load(.acquire);
     const checks = ctx.passed_checks.load(.acquire);
-    if (err_code != 0 or checks != 12) {
-        try out.print("FAIL io_uring_server loopback: err={d} checks={d}/12\n", .{ err_code, checks });
+    if (err_code != 0 or checks != 15) {
+        try out.print("FAIL io_uring_server loopback: err={d} checks={d}/15\n", .{ err_code, checks });
         return error.VerificationFailed;
     }
     return srv.bound_port;

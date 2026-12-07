@@ -318,6 +318,17 @@ pub fn runVisionSuite(
     // Gate V0: Zero-ROCm DRM /dev/dri/renderD* VCN 3.0 / 4.0 Probe
     var vctx = try vcn.VcnContext.openForRenderMinor(allocator, topo.gpus[0].drm_render_minor);
     defer vctx.deinit();
+    if (topo.gpus[0].drm_render_minor != 0 and !vctx.hasHardwareJpeg()) {
+        try out.print("FAIL vcn_drm_probe (/dev/dri/renderD{d}): expected hardware VCN JPEG, got vcn_dec={d}.{d} vcn_jpeg={d}.{d} ctx_id={d}\n", .{
+            topo.gpus[0].drm_render_minor,
+            vctx.probe.vcn_dec_major,
+            vctx.probe.vcn_dec_minor,
+            vctx.probe.vcn_jpeg_major,
+            vctx.probe.vcn_jpeg_minor,
+            vctx.ctx_id,
+        });
+        return error.VerificationFailed;
+    }
     try out.print("[PASS] vcn_drm_probe (/dev/dri/renderD{d}): vcn_dec={d}.{d} rings=0x{x} vcn_enc={d}.{d} rings=0x{x} unified={} vcn_jpeg={d}.{d} rings=0x{x} ip_count={d}\n", .{
         vctx.probe.drm_render_minor,
         vctx.probe.vcn_dec_major,
@@ -522,7 +533,7 @@ pub fn runVisionSuite(
         try out.print("[PASS] vision_rgb_to_cells_gpu ({d}x{d} -> {d} cells, -1.0f16 OOB pad): parity=bit_exact\n", .{ w, h, rows * cols });
     }
 
-    if (vctx.probe.hasHardwareJpeg() and vk.nv12_to_cells != null) {
+    if (vctx.hasHardwareJpeg() and vk.nv12_to_cells != null) {
         var dbuf = try vctx.decodeJpegToDmabuf(&vcn.TEST_JPEG_64X64);
         defer dbuf.deinit(&vctx);
 
@@ -604,7 +615,7 @@ pub fn runVisionSuite(
     }
 
     // Gate V4: VCN Pooled Double-Buffered Parity & Head-to-Head VCN vs CPU Vision Ingest Benchmarks
-    if (vctx.probe.hasHardwareJpeg() and vk.nv12_to_cells != null and vk.rgb_to_cells != null) {
+    if (vctx.hasHardwareJpeg() and vk.nv12_to_cells != null and vk.rgb_to_cells != null) {
         const Timer = struct {
             const nowNs = util.common.nowNs;
             fn sortP50Ms(ns: *[5]i64) f64 {
@@ -975,6 +986,310 @@ pub fn runVisionSuite(
                 e2e_png, e2e_vcn, e2e_png / e2e_vcn,
             });
         }
+
+        // Gate V5a: 64x64 1-channel baseline grayscale JPEG via VCN hardware decode + is_gray packing
+        {
+            const gray_jpeg_64 = [_]u8{
+                0xFF, 0xD8,
+                0xFF, 0xDB, 0x00, 0x43, 0x00,
+            } ++ @as([64]u8, @splat(1)) ++ [_]u8{
+                0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x40, 0x00, 0x40, 0x01, 0x01, 0x11, 0x00,
+                0xFF, 0xC4, 0x00, 0x15, 0x00,
+                0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x0A,
+                0xFF, 0xC4, 0x00, 0x14, 0x10,
+                0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00,
+                0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+                0xA4,
+            } ++ @as([16]u8, @splat(0)) ++ [_]u8{
+                0x1F,
+                0xFF, 0xD9,
+            };
+            var dbuf = try vctx.decodeJpegToDmabuf(&gray_jpeg_64);
+            defer dbuf.deinit(&vctx);
+            if (!dbuf.is_gray or dbuf.uv_offset != 0) {
+                try out.print("FAIL vcn_grayscale_64x64: expected is_gray=true uv_offset=0, got is_gray={} uv_offset={d}\n", .{ dbuf.is_gray, dbuf.uv_offset });
+                return error.VerificationFailed;
+            }
+            const kfd_buf = try device.importDmabuf(0, dbuf.dmabuf_fd, dbuf.bo_size);
+            defer device.freeMem(kfd_buf);
+
+            var vm_g = try VisionModel.initSynthetic(allocator, device, mem_kind, .{
+                .dim = 128,
+                .mlp_dim = 256,
+                .proj_dim = 256,
+                .out_dim = 256,
+                .num_layers = 1,
+            }, 4, 1);
+            defer vm_g.deinit();
+
+            try vm_g.packNv12ToCellsAsync(
+                q1,
+                vk,
+                kfd_buf.va,
+                kfd_buf.va + dbuf.uv_offset,
+                dbuf.width,
+                dbuf.height,
+                dbuf.y_pitch,
+                dbuf.uv_pitch,
+                dbuf.is_gray,
+                0,
+                2,
+                2,
+                &vit_sig,
+            );
+            try device.waitSignal(q1, &vit_sig, 5_000_000_000);
+
+            const cells_g = try allocator.alloc(u16, 4 * abi.HIX2_VIT_CELL * abi.HIX2_VIT_CELL * 3);
+            defer allocator.free(cells_g);
+            try vm_g.downloadSliceAt(std.mem.sliceAsBytes(cells_g), vm_g.cells_va);
+
+            const pts = [_][2]usize{ .{ 4, 4 }, .{ 32, 32 }, .{ 60, 60 } };
+            for (pts) |pt| {
+                const px = readPxF.f(cells_g, pt[0], pt[1], 2);
+                if (@abs(px[0] - px[1]) > 0.5 or @abs(px[0] - px[2]) > 0.5 or px[0] < 185.0 or px[0] > 215.0) {
+                    try out.print("FAIL vcn_grayscale_64x64 at ({d},{d}): rgb={any}\n", .{ pt[0], pt[1], px });
+                    return error.VerificationFailed;
+                }
+            }
+            const oob = readPxF.f(cells_g, 64, 0, 2);
+            if (oob[0] != -1.0 or oob[1] != -1.0 or oob[2] != -1.0) {
+                try out.print("FAIL vcn_grayscale_64x64 OOB (64,0): {any}\n", .{oob});
+                return error.VerificationFailed;
+            }
+            try out.print("[PASS] vcn_grayscale_64x64 (1-ch SOF0 -> VCN{d}.{d} -> is_gray packNv12ToCells): Y=200±15 oob_pad=-1.0\n", .{
+                vctx.probe.vcn_jpeg_major, vctx.probe.vcn_jpeg_minor,
+            });
+        }
+
+        // Gate V5b: Odd-dimension 4:2:0 JPEG (333x217) via VCN hardware decode + -1.0 OOB padding
+        {
+            const w: u32 = 333;
+            const h: u32 = 217;
+            const rows: u32 = (h + 39) / 40;
+            const cols: u32 = (w + 39) / 40;
+            const jpg_odd = try vcn.generateTestJpeg420(allocator, w, h, 1);
+            defer allocator.free(jpg_odd);
+
+            var dbuf = try vctx.decodeJpegToDmabuf(jpg_odd);
+            defer dbuf.deinit(&vctx);
+            const kfd_buf = try device.importDmabuf(0, dbuf.dmabuf_fd, dbuf.bo_size);
+            defer device.freeMem(kfd_buf);
+
+            var vm_odd = try VisionModel.initSynthetic(allocator, device, mem_kind, .{
+                .dim = 128,
+                .mlp_dim = 256,
+                .proj_dim = 256,
+                .out_dim = 256,
+                .num_layers = 1,
+            }, rows * cols, 1);
+            defer vm_odd.deinit();
+
+            try vm_odd.packNv12ToCellsAsync(
+                q1,
+                vk,
+                kfd_buf.va,
+                kfd_buf.va + dbuf.uv_offset,
+                dbuf.width,
+                dbuf.height,
+                dbuf.y_pitch,
+                dbuf.uv_pitch,
+                dbuf.is_gray,
+                0,
+                rows,
+                cols,
+                &vit_sig,
+            );
+            try device.waitSignal(q1, &vit_sig, 5_000_000_000);
+
+            const cells_odd = try allocator.alloc(u16, @as(usize, rows) * cols * abi.HIX2_VIT_CELL * abi.HIX2_VIT_CELL * 3);
+            defer allocator.free(cells_odd);
+            try vm_odd.downloadSliceAt(std.mem.sliceAsBytes(cells_odd), vm_odd.cells_va);
+
+            const tl = readPxF.f(cells_odd, 8, 8, cols);
+            const tr = readPxF.f(cells_odd, w - 8, 8, cols);
+            const bl = readPxF.f(cells_odd, 8, h - 8, cols);
+            const br = readPxF.f(cells_odd, w - 8, h - 8, cols);
+            const oob_x = readPxF.f(cells_odd, w, 0, cols);
+            const oob_y = readPxF.f(cells_odd, 0, h, cols);
+            if (!readPxF.matches(tl, vcn.QUADRANT_PALETTE[vcn.quadrantColorIndex(1, false, false)].rgb) or
+                !readPxF.matches(tr, vcn.QUADRANT_PALETTE[vcn.quadrantColorIndex(1, true, false)].rgb) or
+                !readPxF.matches(bl, vcn.QUADRANT_PALETTE[vcn.quadrantColorIndex(1, false, true)].rgb) or
+                !readPxF.matches(br, vcn.QUADRANT_PALETTE[vcn.quadrantColorIndex(1, true, true)].rgb) or
+                oob_x[0] != -1.0 or oob_x[1] != -1.0 or oob_x[2] != -1.0 or
+                oob_y[0] != -1.0 or oob_y[1] != -1.0 or oob_y[2] != -1.0)
+            {
+                try out.print("FAIL vcn_odd_333x217: tl={any} tr={any} bl={any} br={any} oob_x={any} oob_y={any}\n", .{ tl, tr, bl, br, oob_x, oob_y });
+                return error.VerificationFailed;
+            }
+            try out.print("[PASS] vcn_odd_333x217 (9x6={d} cells via VCN{d}.{d}): quadrants=exact oob_x/y=-1.0\n", .{
+                rows * cols, vctx.probe.vcn_jpeg_major, vctx.probe.vcn_jpeg_minor,
+            });
+        }
+
+        // Gate V5c: EXIF APP1 (embedded FF D8 FF D9) inside 2-frame MJPEG + VcnVisionPool decode
+        {
+            const f0_raw = try vcn.generateTestJpeg420(allocator, 64, 64, 0);
+            defer allocator.free(f0_raw);
+            const f1_raw = try vcn.generateTestJpeg420(allocator, 64, 64, 1);
+            defer allocator.free(f1_raw);
+            const exif_app1 = [_]u8{ 0xFF, 0xE1, 0x00, 0x06, 0xFF, 0xD8, 0xFF, 0xD9 };
+            const mjpeg_exif = try std.mem.concat(allocator, u8, &.{
+                f0_raw[0..2], &exif_app1, f0_raw[2..], f1_raw,
+            });
+            defer allocator.free(mjpeg_exif);
+
+            const frames = try vcn.splitMjpegFrames(allocator, mjpeg_exif, 8);
+            defer allocator.free(frames);
+            if (frames.len != 2) {
+                try out.print("FAIL vcn_exif_mjpeg_2f: expected 2 frames, got {d}\n", .{frames.len});
+                return error.VerificationFailed;
+            }
+
+            var vm_ex = try VisionModel.initSynthetic(allocator, device, mem_kind, .{
+                .dim = 128,
+                .mlp_dim = 256,
+                .proj_dim = 256,
+                .out_dim = 256,
+                .num_layers = 1,
+            }, 8, 2);
+            defer vm_ex.deinit();
+
+            var pool_ex = try VcnVisionPool.init(device, 0);
+            defer pool_ex.deinit(&vctx, q1);
+
+            const f0_dup = try allocator.dupe(u8, frames[0]);
+            defer allocator.free(f0_dup);
+            const f1_dup = try allocator.dupe(u8, frames[1]);
+            defer allocator.free(f1_dup);
+            const imgs_ex = [_]mm.DecodedImage{
+                .{ .allocator = allocator, .width = 64, .height = 64, .rgb = &.{}, .jpeg_bytes = f0_dup },
+                .{ .allocator = allocator, .width = 64, .height = 64, .rgb = &.{}, .jpeg_bytes = f1_dup },
+            };
+            const grids_ex = [_][2]u32{ .{ 2, 2 }, .{ 2, 2 } };
+            const n_dec = try pool_ex.ingestImagesAsync(&vctx, &vm_ex, q1, vk, &imgs_ex, &grids_ex);
+            try pool_ex.waitPending(q1);
+            if (n_dec != 2) return error.VerificationFailed;
+
+            const cell_elems = abi.HIX2_VIT_CELL * abi.HIX2_VIT_CELL * 3;
+            const cells_ex = try allocator.alloc(u16, 8 * cell_elems);
+            defer allocator.free(cells_ex);
+            try vm_ex.downloadSliceAt(std.mem.sliceAsBytes(cells_ex), vm_ex.cells_va);
+            for (0..2) |f| {
+                const fc = cells_ex[f * 4 * cell_elems ..][0 .. 4 * cell_elems];
+                const v_idx: u8 = @intCast(f);
+                const tl = readPxF.f(fc, 8, 8, 2);
+                const br = readPxF.f(fc, 56, 56, 2);
+                if (!readPxF.matches(tl, vcn.QUADRANT_PALETTE[vcn.quadrantColorIndex(v_idx, false, false)].rgb) or
+                    !readPxF.matches(br, vcn.QUADRANT_PALETTE[vcn.quadrantColorIndex(v_idx, true, true)].rgb))
+                {
+                    return error.VerificationFailed;
+                }
+            }
+            try out.print("[PASS] vcn_exif_mjpeg_2f (APP1 embedded FF D8/D9 -> 2 frames -> VcnVisionPool): frames=2/2\n", .{});
+        }
+
+        // Gate V5e: Multi-ring 8-frame sweep (64x64 JPEG x 8, variants 0..7) across VcnVisionPool
+        {
+            const n_frames: usize = 8;
+            const cells_per_f: usize = 4;
+            var jpegs: [n_frames][]u8 = undefined;
+            var imgs: [n_frames]mm.DecodedImage = undefined;
+            var grids: [n_frames][2]u32 = undefined;
+            for (0..n_frames) |f| {
+                jpegs[f] = try vcn.generateTestJpeg420(allocator, 64, 64, @intCast(f));
+                imgs[f] = .{ .allocator = allocator, .width = 64, .height = 64, .rgb = &.{}, .jpeg_bytes = jpegs[f] };
+                grids[f] = .{ 2, 2 };
+            }
+            defer for (0..n_frames) |f| allocator.free(jpegs[f]);
+
+            var vm_m = try VisionModel.initSynthetic(allocator, device, mem_kind, .{
+                .dim = 128,
+                .mlp_dim = 256,
+                .proj_dim = 256,
+                .out_dim = 256,
+                .num_layers = 1,
+            }, n_frames * cells_per_f, n_frames);
+            defer vm_m.deinit();
+
+            var pool_m = try VcnVisionPool.init(device, 0);
+            defer pool_m.deinit(&vctx, q1);
+
+            const n_dec = try pool_m.ingestImagesAsync(&vctx, &vm_m, q1, vk, &imgs, &grids);
+            try pool_m.waitPending(q1);
+            if (n_dec != n_frames) return error.VerificationFailed;
+
+            const cell_elems = abi.HIX2_VIT_CELL * abi.HIX2_VIT_CELL * 3;
+            const cells_m = try allocator.alloc(u16, n_frames * cells_per_f * cell_elems);
+            defer allocator.free(cells_m);
+            try vm_m.downloadSliceAt(std.mem.sliceAsBytes(cells_m), vm_m.cells_va);
+
+            for (0..n_frames) |f| {
+                const fc = cells_m[f * cells_per_f * cell_elems ..][0 .. cells_per_f * cell_elems];
+                const v_idx: u8 = @intCast(f);
+                const tl = readPxF.f(fc, 8, 8, 2);
+                const br = readPxF.f(fc, 56, 56, 2);
+                const oob = readPxF.f(fc, 64, 0, 2);
+                if (!readPxF.matches(tl, vcn.QUADRANT_PALETTE[vcn.quadrantColorIndex(v_idx, false, false)].rgb) or
+                    !readPxF.matches(br, vcn.QUADRANT_PALETTE[vcn.quadrantColorIndex(v_idx, true, true)].rgb) or
+                    oob[0] != -1.0)
+                {
+                    return error.VerificationFailed;
+                }
+            }
+            try out.print("[PASS] vcn_multi_ring_8f (8x64x64 variants=0..7 across VCN ring/pool): frames=8/8 oob_pad=-1.0\n", .{});
+        }
+    }
+
+    // Gate V5d: CPU baseline JPEG fallback (allow_vcn_defer=false) -> packRgbToCellsAsync -> ViT encodeDeviceAsync
+    if (vk.rgb_to_cells != null) {
+        const jpg_cpu = try vcn.generateTestJpeg420(allocator, 64, 64, 2);
+        defer allocator.free(jpg_cpu);
+
+        var img_cpu = try mm.decodeImageBytesOpts(allocator, jpg_cpu, false);
+        defer img_cpu.deinit();
+        if (img_cpu.jpeg_bytes != null or img_cpu.rgb.len != 64 * 64 * 3) {
+            return error.VerificationFailed;
+        }
+
+        var plan_cpu = try VisionPlan.build(allocator, &.{.{ 2, 2 }});
+        defer plan_cpu.deinit();
+
+        const vcfg_cpu = VisionConfig{
+            .dim = 128,
+            .mlp_dim = 256,
+            .proj_dim = 256,
+            .out_dim = 256,
+            .num_layers = 1,
+        };
+        var vm_d = try VisionModel.initSynthetic(allocator, device, mem_kind, vcfg_cpu, plan_cpu.num_cells, 1);
+        defer vm_d.deinit();
+        try vm_d.uploadPlanTables(&plan_cpu);
+
+        var pool_d = try VcnVisionPool.init(device, 0);
+        defer pool_d.deinit(null, q1);
+
+        const n_dec = try pool_d.ingestImagesAsync(null, &vm_d, q1, vk, &.{img_cpu}, &.{.{ 2, 2 }});
+        if (n_dec != 0) return error.VerificationFailed;
+
+        try vm_d.encodeDeviceAsync(q1, vk, &plan_cpu, &vit_sig);
+        try device.submitBarrier(q0, &.{vit_sig}, &q0_sig);
+        try device.waitSignal(q0, &q0_sig, 10_000_000_000);
+
+        const got_cpu = try allocator.alloc(u16, plan_cpu.num_cells * vcfg_cpu.out_dim);
+        defer allocator.free(got_cpu);
+        try vm_d.downloadSliceAt(std.mem.sliceAsBytes(got_cpu), vm_d.out_va);
+
+        var any_nonzero = false;
+        for (got_cpu) |hbits| {
+            const v: f32 = @floatCast(@as(f16, @bitCast(hbits)));
+            if (!std.math.isFinite(v)) return error.VerificationFailed;
+            if (@abs(v) > 1.0e-5) any_nonzero = true;
+        }
+        if (!any_nonzero) return error.VerificationFailed;
+
+        try out.print("[PASS] vision_cpu_jpeg_fallback_vit (64x64 JPEG allow_vcn_defer=false -> rgb_to_cells -> ViT q1->q0): finite=true\n", .{});
     }
 }
 

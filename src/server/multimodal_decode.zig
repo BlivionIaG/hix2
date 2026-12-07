@@ -81,16 +81,22 @@ pub fn compositeRgbaCheckerboard(allocator: std.mem.Allocator, rgba: []const u8,
 }
 
 pub fn decodeImageBytes(allocator: std.mem.Allocator, data: []const u8) !DecodedImage {
+    return decodeImageBytesOpts(allocator, data, true);
+}
+
+pub fn decodeImageBytesOpts(allocator: std.mem.Allocator, data: []const u8, allow_vcn_defer: bool) !DecodedImage {
     if (data.len >= 4 and data[0] == 0xFF and data[1] == 0xD8) {
         const jinfo = try vcn.parseJpegHeader(data);
-        if (!jinfo.is_baseline_yuv420 and !jinfo.is_baseline_gray) return error.UnsupportedJpeg;
-        return .{
-            .allocator = allocator,
-            .width = jinfo.width,
-            .height = jinfo.height,
-            .rgb = &.{},
-            .jpeg_bytes = try allocator.dupe(u8, data),
-        };
+        if (allow_vcn_defer and (jinfo.is_baseline_yuv420 or jinfo.is_baseline_gray)) {
+            return .{
+                .allocator = allocator,
+                .width = jinfo.width,
+                .height = jinfo.height,
+                .rgb = &.{},
+                .jpeg_bytes = try allocator.dupe(u8, data),
+            };
+        }
+        return try decodeBaselineJpegRgb(allocator, data);
     }
     if (data.len >= 8 and std.mem.eql(u8, data[0..8], "\x89PNG\r\n\x1a\n")) {
         return try decodePng(allocator, data);
@@ -102,6 +108,473 @@ pub fn decodeImageBytes(allocator: std.mem.Allocator, data: []const u8) !Decoded
         return try decodeBmp(allocator, data);
     }
     return error.UnsupportedImageFormat;
+}
+
+const JPEG_ZIGZAG = [64]u8{
+    0,  1,  8,  16, 9,  2,  3,  10,
+    17, 24, 32, 25, 18, 11, 4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13, 6,  7,  14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+};
+
+const JpegHuffTable = struct {
+    defined: bool = false,
+    min_code: [17]i32 = @splat(0),
+    max_code: [17]i32 = @splat(-1),
+    val_off: [17]usize = @splat(0),
+    syms: [256]u8 = @splat(0),
+    fast: [256]u16 = @splat(0), // non-zero: (len << 8) | sym for codes <= 8 bits
+
+    fn build(bits: []const u8, syms_in: []const u8) JpegHuffTable {
+        var t = JpegHuffTable{ .defined = true };
+        @memcpy(t.syms[0..syms_in.len], syms_in);
+        var code: i32 = 0;
+        var si: usize = 0;
+        for (1..17) |l| {
+            const cnt: usize = bits[l - 1];
+            t.val_off[l] = si;
+            if (cnt > 0) {
+                t.min_code[l] = code;
+                t.max_code[l] = code + @as(i32, @intCast(cnt)) - 1;
+                if (l <= 8) {
+                    const shift: u3 = @intCast(8 - l);
+                    for (0..cnt) |j| {
+                        const c = @as(usize, @intCast(code + @as(i32, @intCast(j)))) << shift;
+                        const rep = @as(usize, 1) << shift;
+                        const packed_v: u16 = (@as(u16, @intCast(l)) << 8) | t.syms[si + j];
+                        for (0..rep) |r| t.fast[c + r] = packed_v;
+                    }
+                }
+                si += cnt;
+                code += @intCast(cnt);
+            } else {
+                t.max_code[l] = -1;
+            }
+            code <<= 1;
+        }
+        return t;
+    }
+};
+
+const JpegBitReader = struct {
+    data: []const u8,
+    pos: usize,
+    buf: u32 = 0,
+    bits: u5 = 0,
+    hit_marker: u8 = 0,
+
+    fn fill(self: *JpegBitReader, need: u5) !void {
+        while (self.bits < need) {
+            var b: u8 = 0;
+            if (self.hit_marker == 0 and self.pos < self.data.len) {
+                b = self.data[self.pos];
+                self.pos += 1;
+                if (b == 0xFF) {
+                    while (self.pos < self.data.len and self.data[self.pos] == 0xFF) {
+                        self.pos += 1;
+                    }
+                    if (self.pos < self.data.len) {
+                        const nm = self.data[self.pos];
+                        self.pos += 1;
+                        if (nm != 0x00) {
+                            self.hit_marker = nm;
+                            b = 0;
+                        }
+                    } else {
+                        self.hit_marker = 0xD9;
+                        b = 0;
+                    }
+                }
+            }
+            self.buf = (self.buf << 8) | b;
+            self.bits += 8;
+        }
+    }
+
+    fn readBits(self: *JpegBitReader, n: u5) !i32 {
+        if (n == 0) return 0;
+        if (self.bits < n) try self.fill(n);
+        self.bits -= n;
+        const mask: u32 = (@as(u32, 1) << n) - 1;
+        return @intCast((self.buf >> self.bits) & mask);
+    }
+
+    fn receiveExtend(self: *JpegBitReader, s: u5) !i32 {
+        if (s == 0) return 0;
+        var v = try self.readBits(s);
+        const half: i32 = @as(i32, 1) << (@as(u5, s) - 1);
+        if (v < half) v -= (@as(i32, 1) << s) - 1;
+        return v;
+    }
+
+    fn decodeHuff(self: *JpegBitReader, t: *const JpegHuffTable) !u8 {
+        if (!t.defined) return error.InvalidJpeg;
+        if (self.bits < 8) try self.fill(8);
+        const top8: usize = @intCast((self.buf >> (self.bits - 8)) & 0xFF);
+        const fv = t.fast[top8];
+        if (fv != 0) {
+            const len: u5 = @intCast(fv >> 8);
+            self.bits -= len;
+            return @intCast(fv & 0xFF);
+        }
+        var code: i32 = 0;
+        for (1..17) |l| {
+            code = (code << 1) | try self.readBits(1);
+            if (code <= t.max_code[l]) {
+                const idx = t.val_off[l] + @as(usize, @intCast(code - t.min_code[l]));
+                if (idx >= t.syms.len) return error.InvalidJpeg;
+                return t.syms[idx];
+            }
+        }
+        return error.InvalidJpeg;
+    }
+
+    fn consumeRestart(self: *JpegBitReader) !void {
+        self.bits = 0;
+        self.buf = 0;
+        if (self.hit_marker >= 0xD0 and self.hit_marker <= 0xD7) {
+            self.hit_marker = 0;
+            return;
+        }
+        if (self.hit_marker != 0) return error.InvalidJpeg;
+        while (self.pos + 1 < self.data.len) {
+            if (self.data[self.pos] == 0xFF) {
+                const m = self.data[self.pos + 1];
+                if (m == 0xFF) {
+                    self.pos += 1;
+                    continue;
+                }
+                if (m >= 0xD0 and m <= 0xD7) {
+                    self.pos += 2;
+                    return;
+                }
+                break;
+            }
+            self.pos += 1;
+        }
+    }
+};
+
+fn idct1d(
+    s0: f32,
+    s1: f32,
+    s2: f32,
+    s3: f32,
+    s4: f32,
+    s5: f32,
+    s6: f32,
+    s7: f32,
+    out: *[8]f32,
+) void {
+    const c_tab = [8][8]f32{
+        .{ 0.35355338, 0.49039264, 0.46193977, 0.41573481, 0.35355338, 0.27778512, 0.19134172, 0.09754516 },
+        .{ 0.35355338, 0.41573481, 0.19134172, -0.09754516, -0.35355338, -0.49039264, -0.46193977, -0.27778512 },
+        .{ 0.35355338, 0.27778512, -0.19134172, -0.49039264, -0.35355338, 0.09754516, 0.46193977, 0.41573481 },
+        .{ 0.35355338, 0.09754516, -0.46193977, -0.27778512, 0.35355338, 0.41573481, -0.19134172, -0.49039264 },
+        .{ 0.35355338, -0.09754516, -0.46193977, 0.27778512, 0.35355338, -0.41573481, -0.19134172, 0.49039264 },
+        .{ 0.35355338, -0.27778512, -0.19134172, 0.49039264, -0.35355338, -0.09754516, 0.46193977, -0.41573481 },
+        .{ 0.35355338, -0.41573481, 0.19134172, 0.09754516, -0.35355338, 0.49039264, -0.46193977, 0.27778512 },
+        .{ 0.35355338, -0.49039264, 0.46193977, -0.41573481, 0.35355338, -0.27778512, 0.19134172, -0.09754516 },
+    };
+    for (0..8) |x| {
+        const r = c_tab[x];
+        out[x] = s0 * r[0] + s1 * r[1] + s2 * r[2] + s3 * r[3] +
+            s4 * r[4] + s5 * r[5] + s6 * r[6] + s7 * r[7];
+    }
+}
+
+fn clampByte(v: f32) u8 {
+    return @intFromFloat(@round(std.math.clamp(v, 0.0, 255.0)));
+}
+
+/// Pure-Zig baseline SOF0 8-bit JPEG decoder (YCbCr 4:2:0 / 4:2:2 / 4:4:4 / 4:4:0 and grayscale).
+/// Used as CPU fallback when hardware VCN is unavailable (`--vcn off` / `--backend hip`) or for 4:4:4 / 4:2:2.
+pub fn decodeBaselineJpegRgb(allocator: std.mem.Allocator, data: []const u8) !DecodedImage {
+    if (data.len < 4 or data[0] != 0xFF or data[1] != 0xD8) return error.InvalidJpeg;
+
+    var qts: [4][64]f32 = @splat(@splat(1.0));
+    var qt_defined: [4]bool = @splat(false);
+    var dc_huff: [4]JpegHuffTable = @splat(.{});
+    var ac_huff: [4]JpegHuffTable = @splat(.{});
+
+    var width: u32 = 0;
+    var height: u32 = 0;
+    var nf: usize = 0;
+    var comp_id: [3]u8 = @splat(0);
+    var h_samp: [3]u32 = @splat(1);
+    var v_samp: [3]u32 = @splat(1);
+    var qt_sel: [3]usize = @splat(0);
+    var max_h: u32 = 1;
+    var max_v: u32 = 1;
+    var restart_interval: u32 = 0;
+
+    var i: usize = 2;
+    while (i < data.len) {
+        if (data[i] != 0xFF) {
+            i += 1;
+            continue;
+        }
+        while (i < data.len and data[i] == 0xFF) i += 1;
+        if (i >= data.len) return error.TruncatedImage;
+        const marker = data[i];
+        i += 1;
+        if (marker == 0x00 or marker == 0x01 or marker == 0xD8 or (marker >= 0xD0 and marker <= 0xD7)) continue;
+        if (marker == 0xD9) break;
+        if (i + 2 > data.len) return error.TruncatedImage;
+        const seg_len: usize = (@as(usize, data[i]) << 8) | @as(usize, data[i + 1]);
+        if (seg_len < 2 or i + seg_len > data.len) return error.TruncatedImage;
+        const seg = data[i + 2 .. i + seg_len];
+        i += seg_len;
+
+        switch (marker) {
+            0xDB => { // DQT
+                var sp: usize = 0;
+                while (sp < seg.len) {
+                    const pq_tq = seg[sp];
+                    sp += 1;
+                    const pq = pq_tq >> 4;
+                    const tq = pq_tq & 0x0F;
+                    if (tq >= 4 or pq > 1) return error.UnsupportedJpeg;
+                    const elem_sz: usize = if (pq == 0) 1 else 2;
+                    if (sp + 64 * elem_sz > seg.len) return error.InvalidJpeg;
+                    for (0..64) |k| {
+                        const qv: f32 = if (pq == 0)
+                            @floatFromInt(seg[sp + k])
+                        else
+                            @floatFromInt((@as(u16, seg[sp + k * 2]) << 8) | seg[sp + k * 2 + 1]);
+                        qts[tq][JPEG_ZIGZAG[k]] = qv;
+                    }
+                    qt_defined[tq] = true;
+                    sp += 64 * elem_sz;
+                }
+            },
+            0xC4 => { // DHT
+                var sp: usize = 0;
+                while (sp < seg.len) {
+                    if (sp + 17 > seg.len) return error.InvalidJpeg;
+                    const tc_th = seg[sp];
+                    const tc = tc_th >> 4;
+                    const th = tc_th & 0x0F;
+                    if (tc > 1 or th >= 4) return error.InvalidJpeg;
+                    const bits = seg[sp + 1 .. sp + 17];
+                    var total_syms: usize = 0;
+                    for (bits) |b| total_syms += b;
+                    sp += 17;
+                    if (total_syms > 256 or sp + total_syms > seg.len) return error.InvalidJpeg;
+                    const tbl = JpegHuffTable.build(bits, seg[sp .. sp + total_syms]);
+                    if (tc == 0) dc_huff[th] = tbl else ac_huff[th] = tbl;
+                    sp += total_syms;
+                }
+            },
+            0xDD => { // DRI
+                if (seg.len != 2) return error.InvalidJpeg;
+                restart_interval = (@as(u32, seg[0]) << 8) | seg[1];
+            },
+            0xC0 => { // SOF0
+                if (seg.len < 6) return error.InvalidJpeg;
+                const precision = seg[0];
+                height = (@as(u32, seg[1]) << 8) | seg[2];
+                width = (@as(u32, seg[3]) << 8) | seg[4];
+                nf = seg[5];
+                if (precision != 8 or (nf != 1 and nf != 3)) return error.UnsupportedJpeg;
+                if (width == 0 or height == 0 or width > 16384 or height > 16384) return error.UnsupportedJpeg;
+                if (@as(u64, width) * @as(u64, height) > 64 * 1024 * 1024) return error.UnsupportedJpeg;
+                if (seg.len < 6 + nf * 3) return error.InvalidJpeg;
+                max_h = 1;
+                max_v = 1;
+                for (0..nf) |c| {
+                    comp_id[c] = seg[6 + c * 3];
+                    const samp = seg[6 + c * 3 + 1];
+                    h_samp[c] = samp >> 4;
+                    v_samp[c] = samp & 0x0F;
+                    qt_sel[c] = seg[6 + c * 3 + 2];
+                    if (h_samp[c] == 0 or h_samp[c] > 4 or v_samp[c] == 0 or v_samp[c] > 4 or qt_sel[c] >= 4) {
+                        return error.UnsupportedJpeg;
+                    }
+                    max_h = @max(max_h, h_samp[c]);
+                    max_v = @max(max_v, v_samp[c]);
+                }
+            },
+            0xC1...0xC3, 0xC5...0xC7, 0xC9...0xCB, 0xCD...0xCF => return error.UnsupportedJpeg,
+            0xDA => { // SOS
+                if (nf == 0 or width == 0 or height == 0) return error.InvalidJpeg;
+                if (seg.len < 1) return error.InvalidJpeg;
+                const ns: usize = seg[0];
+                if (ns != nf or seg.len < 4 + ns * 2) return error.UnsupportedJpeg;
+                var scan_comp: [3]usize = @splat(0);
+                var td_sel: [3]usize = @splat(0);
+                var ta_sel: [3]usize = @splat(0);
+                for (0..ns) |s| {
+                    const cs = seg[1 + s * 2];
+                    const td_ta = seg[2 + s * 2];
+                    var found = false;
+                    for (0..nf) |c| {
+                        if (comp_id[c] == cs) {
+                            scan_comp[s] = c;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) return error.InvalidJpeg;
+                    td_sel[s] = td_ta >> 4;
+                    ta_sel[s] = td_ta & 0x0F;
+                    if (td_sel[s] >= 4 or ta_sel[s] >= 4) return error.InvalidJpeg;
+                }
+                for (0..nf) |c| {
+                    if (!qt_defined[qt_sel[c]]) return error.InvalidJpeg;
+                }
+
+                const mcu_w: usize = max_h * 8;
+                const mcu_h: usize = max_v * 8;
+                const mcu_cols: usize = (width + mcu_w - 1) / mcu_w;
+                const mcu_rows: usize = (height + mcu_h - 1) / mcu_h;
+
+                var planes: [3][]u8 = @splat(&.{});
+                var plane_w: [3]usize = @splat(0);
+                var plane_h: [3]usize = @splat(0);
+                defer for (planes) |pl| if (pl.len > 0) allocator.free(pl);
+                for (0..nf) |c| {
+                    plane_w[c] = mcu_cols * h_samp[c] * 8;
+                    plane_h[c] = mcu_rows * v_samp[c] * 8;
+                    planes[c] = try allocator.alloc(u8, plane_w[c] * plane_h[c]);
+                }
+
+                var br = JpegBitReader{ .data = data, .pos = i };
+                var dc_pred: [3]i32 = @splat(0);
+                var coeff: [64]f32 = undefined;
+                var tmp: [64]f32 = undefined;
+                var mcu_idx: u32 = 0;
+
+                for (0..mcu_rows) |mr| {
+                    for (0..mcu_cols) |mc| {
+                        if (restart_interval > 0 and mcu_idx > 0 and (mcu_idx % restart_interval) == 0) {
+                            try br.consumeRestart();
+                            dc_pred = @splat(0);
+                        }
+                        for (0..ns) |s| {
+                            const c = scan_comp[s];
+                            const qt = &qts[qt_sel[c]];
+                            const dc_t = &dc_huff[td_sel[s]];
+                            const ac_t = &ac_huff[ta_sel[s]];
+                            for (0..v_samp[c]) |bv| {
+                                for (0..h_samp[c]) |bh| {
+                                    @memset(&coeff, 0.0);
+                                    const s_cat = try br.decodeHuff(dc_t);
+                                    if (s_cat > 11) return error.InvalidJpeg;
+                                    dc_pred[c] += try br.receiveExtend(@intCast(s_cat));
+                                    coeff[0] = @as(f32, @floatFromInt(dc_pred[c])) * qt[0];
+
+                                    var k: usize = 1;
+                                    while (k < 64) {
+                                        const rs = try br.decodeHuff(ac_t);
+                                        if (rs == 0) break;
+                                        const run: usize = rs >> 4;
+                                        const sz: u5 = @intCast(rs & 0x0F);
+                                        if (sz == 0) {
+                                            if (run == 15) {
+                                                k += 16;
+                                                continue;
+                                            }
+                                            break;
+                                        }
+                                        if (sz > 10) return error.InvalidJpeg;
+                                        k += run;
+                                        if (k >= 64) return error.InvalidJpeg;
+                                        const zz = JPEG_ZIGZAG[k];
+                                        coeff[zz] = @as(f32, @floatFromInt(try br.receiveExtend(sz))) * qt[zz];
+                                        k += 1;
+                                    }
+
+                                    for (0..8) |r| {
+                                        var row_out: [8]f32 = undefined;
+                                        const ro = r * 8;
+                                        idct1d(
+                                            coeff[ro],
+                                            coeff[ro + 1],
+                                            coeff[ro + 2],
+                                            coeff[ro + 3],
+                                            coeff[ro + 4],
+                                            coeff[ro + 5],
+                                            coeff[ro + 6],
+                                            coeff[ro + 7],
+                                            &row_out,
+                                        );
+                                        @memcpy(tmp[ro .. ro + 8], &row_out);
+                                    }
+                                    const px_base = mc * h_samp[c] * 8 + bh * 8;
+                                    const py_base = mr * v_samp[c] * 8 + bv * 8;
+                                    for (0..8) |col| {
+                                        var col_out: [8]f32 = undefined;
+                                        idct1d(
+                                            tmp[col],
+                                            tmp[8 + col],
+                                            tmp[16 + col],
+                                            tmp[24 + col],
+                                            tmp[32 + col],
+                                            tmp[40 + col],
+                                            tmp[48 + col],
+                                            tmp[56 + col],
+                                            &col_out,
+                                        );
+                                        for (0..8) |r| {
+                                            planes[c][(py_base + r) * plane_w[c] + (px_base + col)] = clampByte(col_out[r] + 128.0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        mcu_idx += 1;
+                    }
+                }
+
+                const rgb = try allocator.alloc(u8, @as(usize, width) * @as(usize, height) * 3);
+                errdefer allocator.free(rgb);
+                if (nf == 1) {
+                    for (0..height) |y| {
+                        const row_src = planes[0][y * plane_w[0] ..];
+                        for (0..width) |x| {
+                            const lum = row_src[x];
+                            const dst = (y * width + x) * 3;
+                            rgb[dst + 0] = lum;
+                            rgb[dst + 1] = lum;
+                            rgb[dst + 2] = lum;
+                        }
+                    }
+                } else {
+                    for (0..height) |y| {
+                        const y0 = (y * v_samp[0]) / max_v;
+                        const y1 = (y * v_samp[1]) / max_v;
+                        const y2 = (y * v_samp[2]) / max_v;
+                        for (0..width) |x| {
+                            const x0 = (x * h_samp[0]) / max_h;
+                            const x1 = (x * h_samp[1]) / max_h;
+                            const x2 = (x * h_samp[2]) / max_h;
+                            const yf: f32 = @floatFromInt(planes[0][y0 * plane_w[0] + x0]);
+                            const cb: f32 = @as(f32, @floatFromInt(planes[1][y1 * plane_w[1] + x1])) - 128.0;
+                            const cr: f32 = @as(f32, @floatFromInt(planes[2][y2 * plane_w[2] + x2])) - 128.0;
+                            const dst = (y * width + x) * 3;
+                            rgb[dst + 0] = clampByte(yf + 1.40200 * cr);
+                            rgb[dst + 1] = clampByte(yf - 0.344136 * cb - 0.714136 * cr);
+                            rgb[dst + 2] = clampByte(yf + 1.77200 * cb);
+                        }
+                    }
+                }
+                return .{
+                    .allocator = allocator,
+                    .width = width,
+                    .height = height,
+                    .rgb = rgb,
+                    .jpeg_bytes = null,
+                };
+            },
+            else => {},
+        }
+    }
+    return error.InvalidJpeg;
 }
 
 fn decodePpm(allocator: std.mem.Allocator, data: []const u8) !DecodedImage {
@@ -405,10 +878,20 @@ pub fn preprocessImages(allocator: std.mem.Allocator, images: []const DecodedIma
     for (images, 0..) |img, i| {
         const rows: usize = @intCast(grid_thw[i][1]);
         const cols: usize = @intCast(grid_thw[i][2]);
-        if (img.rgb.len == 0) {
-            cell_base += rows * cols;
-            continue;
-        }
+        var owned_rgb: ?[]u8 = null;
+        defer if (owned_rgb) |r| allocator.free(r);
+        const rgb_slice: []const u8 = if (img.rgb.len > 0)
+            img.rgb
+        else if (img.jpeg_bytes) |jb| blk: {
+            var dec = try decodeBaselineJpegRgb(allocator, jb);
+            errdefer dec.deinit();
+            if (dec.width != img.width or dec.height != img.height) {
+                dec.deinit();
+                return error.InvalidImageDimensions;
+            }
+            owned_rgb = dec.rgb;
+            break :blk dec.rgb;
+        } else return error.InvalidImageDimensions;
         for (0..img.height) |py| {
             const cr = py / cell_sz;
             const ly = py % cell_sz;
@@ -418,9 +901,9 @@ pub fn preprocessImages(allocator: std.mem.Allocator, images: []const DecodedIma
                 const cidx = cell_base + cr * cols + cc;
                 const dst = ((cidx * cell_sz + ly) * cell_sz + lx) * 3;
                 const src = (py * img.width + px) * 3;
-                pixels_f16[dst + 0] = u8_to_f16[img.rgb[src + 0]];
-                pixels_f16[dst + 1] = u8_to_f16[img.rgb[src + 1]];
-                pixels_f16[dst + 2] = u8_to_f16[img.rgb[src + 2]];
+                pixels_f16[dst + 0] = u8_to_f16[rgb_slice[src + 0]];
+                pixels_f16[dst + 1] = u8_to_f16[rgb_slice[src + 1]];
+                pixels_f16[dst + 2] = u8_to_f16[rgb_slice[src + 2]];
             }
         }
         cell_base += rows * cols;
@@ -538,13 +1021,66 @@ test "base64, checkerboard alpha, PPM decode, and 40x40 -1 cell padding" {
     try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, 60.0))), prep.pixels_f16[5]);
     try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, -1.0))), prep.pixels_f16[6]);
 
-    // Hardware-deferred baseline JPEG detection
+    // Hardware-deferred baseline JPEG detection + pure-Zig CPU fallback parity
     var jimg = try decodeImageBytes(allocator, &vcn.TEST_JPEG_64X64);
     defer jimg.deinit();
     try std.testing.expectEqual(@as(u32, 64), jimg.width);
     try std.testing.expectEqual(@as(u32, 64), jimg.height);
     try std.testing.expectEqual(@as(usize, 4), jimg.cellCount());
     try std.testing.expect(jimg.jpeg_bytes != null);
+
+    var jimg_cpu = try decodeImageBytesOpts(allocator, &vcn.TEST_JPEG_64X64, false);
+    defer jimg_cpu.deinit();
+    try std.testing.expectEqual(@as(u32, 64), jimg_cpu.width);
+    try std.testing.expectEqual(@as(u32, 64), jimg_cpu.height);
+    try std.testing.expect(jimg_cpu.jpeg_bytes == null);
+    try std.testing.expectEqual(@as(usize, 64 * 64 * 3), jimg_cpu.rgb.len);
+    const exp_rgb = try vcn.generateTestRgbQuadrants(allocator, 64, 64, 0);
+    defer allocator.free(exp_rgb);
+    var max_diff: i32 = 0;
+    for (exp_rgb, jimg_cpu.rgb) |e, a| {
+        const d: i32 = @intCast(@abs(@as(i32, e) - @as(i32, a)));
+        if (d > max_diff) max_diff = d;
+    }
+    try std.testing.expect(max_diff <= 8);
+
+    // Grayscale baseline JPEG via pure-Zig CPU fallback
+    const gray_hdr_end: usize = 2;
+    const gray_app1 = [_]u8{ 0xFF, 0xE1, 0x00, 0x06, 0xFF, 0xD8, 0xFF, 0xD9 };
+    const exif_jpeg = try std.mem.concat(allocator, u8, &.{
+        vcn.TEST_JPEG_64X64[0..gray_hdr_end],
+        &gray_app1,
+        vcn.TEST_JPEG_64X64[gray_hdr_end..],
+    });
+    defer allocator.free(exif_jpeg);
+    var ex_img = try decodeImageBytesOpts(allocator, exif_jpeg, false);
+    defer ex_img.deinit();
+    try std.testing.expectEqualSlices(u8, jimg_cpu.rgb, ex_img.rgb);
+
+    // Minimal valid 8x8 1-component DC-only grayscale baseline JPEG (value 200 across all pixels)
+    const min_gray_jpeg = [_]u8{
+        0xFF, 0xD8,
+        0xFF, 0xDB, 0x00, 0x43, 0x00,
+    } ++ @as([64]u8, @splat(1)) ++ [_]u8{
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xC4, 0x00, 0x15, 0x00,
+        0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x0A, // code 0 -> cat 0, code 10 -> cat 10 (576 = 72*8)
+        0xFF, 0xC4, 0x00, 0x14, 0x10,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, // code 0 -> EOB
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+        // DC = 576 = 72 * 8 => +72 => 128 + 72 = 200: bits 1,0 (cat=10), then 1001000000 (10 bits), then 0 (EOB):
+        // bits: 1 0 1 0 0 1 0 0 | 0 0 0 0 0 0 0 0 = 0xA4 0x00
+        0xA4, 0x00,
+        0xFF, 0xD9,
+    };
+    var gimg = try decodeImageBytesOpts(allocator, &min_gray_jpeg, false);
+    defer gimg.deinit();
+    try std.testing.expectEqual(@as(u32, 8), gimg.width);
+    try std.testing.expectEqual(@as(u32, 8), gimg.height);
+    try std.testing.expectEqual(@as(u8, 200), gimg.rgb[0]);
+    try std.testing.expectEqual(@as(u8, 200), gimg.rgb[8 * 8 * 3 - 1]);
 
     // Multi-block PNG round-trip (RGB24 -> stored PNG -> decodeImageBytes)
     const src_rgb = try vcn.generateTestRgbQuadrants(allocator, 320, 240, 2);

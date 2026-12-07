@@ -1,5 +1,6 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_rdna.h"
 #include "hix2_wmma.h"
 
 static constexpr int kHeadDim = 64;
@@ -737,11 +738,11 @@ void hix2_vit_attention(Hix2VitAttnArgs args) {
             mx = fmaxf(mx, __shfl_xor(mx, 2));
             mx = fmaxf(mx, __shfl_xor(mx, 4));
             const float m_new = fmaxf(m[i], mx);
-            const float alpha = __builtin_amdgcn_exp2f(m[i] - m_new);
+            const float alpha = hw_exp2_f32(m[i] - m_new);
             float rs = 0.0f;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                s[i][j] = __builtin_amdgcn_exp2f(s[i][j] - m_new);
+                s[i][j] = hw_exp2_f32(s[i][j] - m_new);
                 rs += s[i][j];
             }
             l[i] = l[i] * alpha + rs;

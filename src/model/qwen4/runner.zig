@@ -6458,6 +6458,11 @@ pub const Qwen4Engine = struct {
             .is_real_weights = self.w.is_real_weights,
             .eos_token_ids = self.default_eos_ids,
             .eos_token_count = self.default_eos_count,
+            .image_token_id = self.w.mc.image_token_id orelse 248_056,
+            .supports_vision = false,
+            .vision_max_cells = 0,
+            .vision_max_images = 0,
+            .has_vcn = false,
         };
     }
 

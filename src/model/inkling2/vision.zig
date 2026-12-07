@@ -388,6 +388,9 @@ pub const VisionModel = struct {
         const m: usize = vcfg.mlp_dim;
         const pr: usize = vcfg.proj_dim;
         const od: usize = vcfg.out_dim;
+        if (d == 0 or (d % 128) != 0 or d > 1024 or (m % 32) != 0 or (pr % 32) != 0) {
+            return error.InvalidArgs;
+        }
         const max_patches: usize = 4 * @as(usize, max_cells);
         const max_tok: usize = max_patches + max_images;
 
@@ -675,6 +678,9 @@ pub const VisionModel = struct {
         const p_patches = plan.num_patches;
         const c_cells = plan.num_cells;
         const d = self.cfg.dim;
+        if (d == 0 or (d % 128) != 0 or d > 1024 or (self.cfg.mlp_dim % 32) != 0 or (self.cfg.proj_dim % 32) != 0) {
+            return error.InvalidArgs;
+        }
         const heads = d / abi.HIX2_VIT_HEAD_DIM;
         const kLog2e: f32 = 1.4426950408889634;
         const attn_scale: f32 = kLog2e / 8.0;
@@ -934,7 +940,7 @@ pub const VcnVisionPool = struct {
         while (i < images.len) {
             if (images[i].jpeg_bytes != null) {
                 const vctx = vctx_opt orelse return error.Unsupported;
-                if (!vctx.probe.hasHardwareJpeg()) return error.Unsupported;
+                if (!vctx.hasHardwareJpeg()) return error.Unsupported;
 
                 var run_end: usize = i + 1;
                 while (run_end < images.len and images[run_end].jpeg_bytes != null) : (run_end += 1) {}

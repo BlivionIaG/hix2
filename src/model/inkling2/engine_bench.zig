@@ -665,7 +665,7 @@ pub fn runServerLoopbackSelfTest(
     out: anytype,
 ) !void {
     const free_before = engine.m.pager.freeBlocksRemaining(5);
-    const has_vcn = if (engine.vcn_ctx) |vc| vc.probe.hasHardwareJpeg() else false;
+    const has_vcn = if (engine.vcn_ctx) |vc| vc.hasHardwareJpeg() else false;
     const bound_port = try io_uring_http.runLoopbackChecks(allocator, engine.backend(), tok, srv_cfg, has_vcn, out);
     engine.clearRadixCache();
     const free_after = engine.m.pager.freeBlocksRemaining(5);
@@ -684,7 +684,7 @@ pub fn runServerLoopbackSelfTest(
     }
 
     try out.print(
-        "[PASS] io_uring_server_e2e (port={d} checks=12/12 health+models+large_rx+img_sse+video_sse+anthropic_sse+400+413+422+cancel_metrics+async_health+conc_sse): vision_calls={d} vcn_decodes={d} cancelled={d} kv_leaks=0\n",
+        "[PASS] io_uring_server_e2e (port={d} checks=15/15 health+models+large_rx+img_sse+video_sse+anthropic_sse+400+413+422+cancel_metrics+async_health+conc_sse+over_vis_422+radix_iso+conc_vis_jpeg): vision_calls={d} vcn_decodes={d} cancelled={d} kv_leaks=0\n",
         .{ bound_port, engine.total_vision_calls, engine.total_vcn_decodes, engine.total_requests_cancelled },
     );
 }

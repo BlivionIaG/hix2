@@ -91,8 +91,10 @@ fn appendImageDataUri(
     uri: []const u8,
     prompt_out: *std.ArrayList(u8),
     imgs_out: *std.ArrayList(mm.DecodedImage),
+    opts: ParseOpts,
 ) !void {
-    if (uri.len == 0) return;
+    if (uri.len == 0) return error.InvalidDataUri;
+    if (!opts.supports_vision) return error.VisionNotSupportedYet;
     if (std.mem.startsWith(u8, uri, "data:video/x-motion-jpeg") or std.mem.startsWith(u8, uri, "data:video/mjpeg")) {
         const raw = mm.parseDataUri(allocator, uri) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -103,7 +105,7 @@ fn appendImageDataUri(
         defer allocator.free(frames);
         if (frames.len == 0) return error.InvalidMediaPayload;
         for (frames) |frame| {
-            const img = mm.decodeImageBytes(allocator, frame) catch |err| switch (err) {
+            const img = mm.decodeImageBytesOpts(allocator, frame, opts.allow_vcn_defer) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.InvalidMediaPayload,
             };
@@ -118,7 +120,7 @@ fn appendImageDataUri(
         else => return error.InvalidMediaPayload,
     };
     defer allocator.free(raw);
-    const img = mm.decodeImageBytes(allocator, raw) catch |err| switch (err) {
+    const img = mm.decodeImageBytesOpts(allocator, raw, opts.allow_vcn_defer) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnsupportedImageFormat,
         error.UnsupportedPpm,
@@ -136,6 +138,7 @@ fn appendMediaFramesFromArray(
     items: []const std.json.Value,
     prompt_out: *std.ArrayList(u8),
     imgs_out: *std.ArrayList(mm.DecodedImage),
+    opts: ParseOpts,
 ) !void {
     for (items) |fv| {
         const uri: []const u8 = switch (fv) {
@@ -143,9 +146,7 @@ fn appendMediaFramesFromArray(
             .object => |fo| if (fo.get("url")) |uv| (if (uv == .string) uv.string else "") else "",
             else => "",
         };
-        if (uri.len > 0) {
-            try appendImageDataUri(allocator, uri, prompt_out, imgs_out);
-        }
+        try appendImageDataUri(allocator, uri, prompt_out, imgs_out, opts);
     }
 }
 
@@ -154,6 +155,7 @@ fn appendContentValue(
     val: std.json.Value,
     prompt_out: *std.ArrayList(u8),
     imgs_out: *std.ArrayList(mm.DecodedImage),
+    opts: ParseOpts,
 ) !void {
     switch (val) {
         .string => |s| try prompt_out.appendSlice(allocator, s),
@@ -173,73 +175,77 @@ fn appendContentValue(
                         if (tx == .string) try prompt_out.appendSlice(allocator, tx.string);
                     }
                 } else if (std.mem.eql(u8, ptype, "image_url")) {
-                    if (obj.get("image_url")) |iu| {
-                        const url = switch (iu) {
-                            .object => |io| if (io.get("url")) |uv| (if (uv == .string) uv.string else "") else "",
-                            .string => |s| s,
-                            else => "",
-                        };
-                        try appendImageDataUri(allocator, url, prompt_out, imgs_out);
-                    }
+                    const iu = obj.get("image_url") orelse return error.InvalidDataUri;
+                    const url = switch (iu) {
+                        .object => |io| if (io.get("url")) |uv| (if (uv == .string) uv.string else "") else "",
+                        .string => |s| s,
+                        else => "",
+                    };
+                    try appendImageDataUri(allocator, url, prompt_out, imgs_out, opts);
                 } else if (std.mem.eql(u8, ptype, "video_url")) {
+                    if (!opts.supports_vision) return error.VisionNotSupportedYet;
                     if (obj.get("video_url")) |vu| {
                         switch (vu) {
-                            .string => |s| try appendImageDataUri(allocator, s, prompt_out, imgs_out),
+                            .string => |s| try appendImageDataUri(allocator, s, prompt_out, imgs_out, opts),
                             .object => |vo| {
                                 if (vo.get("frames")) |fv| {
-                                    if (fv == .array) {
-                                        try appendMediaFramesFromArray(allocator, fv.array.items, prompt_out, imgs_out);
-                                    }
+                                    if (fv != .array or fv.array.items.len == 0) return error.InvalidDataUri;
+                                    try appendMediaFramesFromArray(allocator, fv.array.items, prompt_out, imgs_out, opts);
                                 } else if (vo.get("url")) |uv| {
-                                    if (uv == .string) try appendImageDataUri(allocator, uv.string, prompt_out, imgs_out);
-                                }
+                                    if (uv != .string) return error.InvalidDataUri;
+                                    try appendImageDataUri(allocator, uv.string, prompt_out, imgs_out, opts);
+                                } else return error.InvalidDataUri;
                             },
-                            else => {},
+                            else => return error.InvalidDataUri,
                         }
                     } else if (obj.get("frames")) |fv| {
-                        if (fv == .array) try appendMediaFramesFromArray(allocator, fv.array.items, prompt_out, imgs_out);
-                    }
+                        if (fv != .array or fv.array.items.len == 0) return error.InvalidDataUri;
+                        try appendMediaFramesFromArray(allocator, fv.array.items, prompt_out, imgs_out, opts);
+                    } else return error.InvalidDataUri;
                 } else if (std.mem.eql(u8, ptype, "video")) {
+                    if (!opts.supports_vision) return error.VisionNotSupportedYet;
                     if (obj.get("frames")) |fv| {
-                        if (fv == .array) try appendMediaFramesFromArray(allocator, fv.array.items, prompt_out, imgs_out);
+                        if (fv != .array or fv.array.items.len == 0) return error.InvalidDataUri;
+                        try appendMediaFramesFromArray(allocator, fv.array.items, prompt_out, imgs_out, opts);
                     } else if (obj.get("video")) |vv| {
                         switch (vv) {
-                            .string => |s| try appendImageDataUri(allocator, s, prompt_out, imgs_out),
-                            .array => |va| try appendMediaFramesFromArray(allocator, va.items, prompt_out, imgs_out),
+                            .string => |s| try appendImageDataUri(allocator, s, prompt_out, imgs_out, opts),
+                            .array => |va| try appendMediaFramesFromArray(allocator, va.items, prompt_out, imgs_out, opts),
                             .object => |vo| {
                                 if (vo.get("frames")) |fv| {
-                                    if (fv == .array) {
-                                        try appendMediaFramesFromArray(allocator, fv.array.items, prompt_out, imgs_out);
-                                    }
+                                    if (fv != .array or fv.array.items.len == 0) return error.InvalidDataUri;
+                                    try appendMediaFramesFromArray(allocator, fv.array.items, prompt_out, imgs_out, opts);
                                 } else if (vo.get("url")) |uv| {
-                                    if (uv == .string) try appendImageDataUri(allocator, uv.string, prompt_out, imgs_out);
-                                }
+                                    if (uv != .string) return error.InvalidDataUri;
+                                    try appendImageDataUri(allocator, uv.string, prompt_out, imgs_out, opts);
+                                } else return error.InvalidDataUri;
                             },
-                            else => {},
+                            else => return error.InvalidDataUri,
                         }
-                    }
+                    } else return error.InvalidDataUri;
                 } else if (std.mem.eql(u8, ptype, "image")) {
-                    if (obj.get("source")) |src_v| {
-                        const src_obj = switch (src_v) {
-                            .object => |o| o,
-                            else => continue,
-                        };
-                        if (src_obj.get("data")) |dv| {
-                            if (dv == .string) {
-                                const raw = mm.decodeBase64(allocator, dv.string) catch |err| switch (err) {
-                                    error.OutOfMemory => return error.OutOfMemory,
-                                    else => return error.InvalidMediaPayload,
-                                };
-                                defer allocator.free(raw);
-                                const img = mm.decodeImageBytes(allocator, raw) catch |err| switch (err) {
-                                    error.OutOfMemory => return error.OutOfMemory,
-                                    else => return error.InvalidMediaPayload,
-                                };
-                                try imgs_out.append(allocator, img);
-                                try prompt_out.appendSlice(allocator, "<|content_image|>");
-                            }
-                        }
+                    if (!opts.supports_vision) return error.VisionNotSupportedYet;
+                    const src_v = obj.get("source") orelse return error.InvalidDataUri;
+                    const src_obj = switch (src_v) {
+                        .object => |o| o,
+                        else => return error.InvalidDataUri,
+                    };
+                    if (src_obj.get("type")) |stv| {
+                        if (stv != .string or !std.mem.eql(u8, stv.string, "base64")) return error.InvalidDataUri;
                     }
+                    const dv = src_obj.get("data") orelse return error.InvalidDataUri;
+                    if (dv != .string or dv.string.len == 0) return error.InvalidDataUri;
+                    const raw = mm.decodeBase64(allocator, dv.string) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.InvalidMediaPayload,
+                    };
+                    defer allocator.free(raw);
+                    const img = mm.decodeImageBytesOpts(allocator, raw, opts.allow_vcn_defer) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.InvalidMediaPayload,
+                    };
+                    try imgs_out.append(allocator, img);
+                    try prompt_out.appendSlice(allocator, "<|content_image|>");
                 }
             }
         },
@@ -253,13 +259,13 @@ fn appendChatTurn(
     role: []const u8,
     content_val: ?std.json.Value,
     images: *std.ArrayList(mm.DecodedImage),
-    template: ChatTemplate,
+    opts: ParseOpts,
 ) !void {
-    const start_tag = switch (template) {
+    const start_tag = switch (opts.template) {
         .inkling2 => "<|start|>",
         .chatml => "<|im_start|>",
     };
-    const end_tag = switch (template) {
+    const end_tag = switch (opts.template) {
         .inkling2 => "<|end|>\n",
         .chatml => "<|im_end|>\n",
     };
@@ -267,7 +273,7 @@ fn appendChatTurn(
     try prompt.appendSlice(allocator, role);
     try prompt.append(allocator, '\n');
     if (content_val) |cv| {
-        try appendContentValue(allocator, cv, prompt, images);
+        try appendContentValue(allocator, cv, prompt, images, opts);
     }
     try prompt.appendSlice(allocator, end_tag);
 }
@@ -279,8 +285,14 @@ fn appendChatAssistantPrefix(allocator: std.mem.Allocator, prompt: *std.ArrayLis
     });
 }
 
+pub const ParseOpts = struct {
+    template: ChatTemplate = .inkling2,
+    allow_vcn_defer: bool = true,
+    supports_vision: bool = true,
+};
+
 pub fn parseApiRequest(allocator: std.mem.Allocator, method: []const u8, target: []const u8, body: []const u8) !ParsedApiRequest {
-    return parseApiRequestWithTemplate(allocator, method, target, body, "inkling-2-mini", .inkling2);
+    return parseApiRequestWithOpts(allocator, method, target, body, "inkling-2-mini", .{});
 }
 
 pub fn parseApiRequestWithDefault(
@@ -290,7 +302,7 @@ pub fn parseApiRequestWithDefault(
     body: []const u8,
     default_model_name: []const u8,
 ) !ParsedApiRequest {
-    return parseApiRequestWithTemplate(allocator, method, target, body, default_model_name, .inkling2);
+    return parseApiRequestWithOpts(allocator, method, target, body, default_model_name, .{});
 }
 
 pub fn parseApiRequestWithTemplate(
@@ -301,6 +313,18 @@ pub fn parseApiRequestWithTemplate(
     default_model_name: []const u8,
     template: ChatTemplate,
 ) !ParsedApiRequest {
+    return parseApiRequestWithOpts(allocator, method, target, body, default_model_name, .{ .template = template });
+}
+
+pub fn parseApiRequestWithOpts(
+    allocator: std.mem.Allocator,
+    method: []const u8,
+    target: []const u8,
+    body: []const u8,
+    default_model_name: []const u8,
+    opts: ParseOpts,
+) !ParsedApiRequest {
+    const template = opts.template;
     const route = matchRoute(method, target);
     var model_name: []u8 = try allocator.dupe(u8, default_model_name);
     errdefer allocator.free(model_name);
@@ -382,7 +406,7 @@ pub fn parseApiRequestWithTemplate(
                             else => continue,
                         };
                         const role = if (m_obj.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
-                        try appendChatTurn(allocator, &prompt, role, m_obj.get("content"), &images, template);
+                        try appendChatTurn(allocator, &prompt, role, m_obj.get("content"), &images, opts);
                     }
                     try appendChatAssistantPrefix(allocator, &prompt, template);
                 }
@@ -390,7 +414,7 @@ pub fn parseApiRequestWithTemplate(
         },
         .anthropic_messages => {
             if (root.get("system")) |sys_v| {
-                try appendChatTurn(allocator, &prompt, "system", sys_v, &images, template);
+                try appendChatTurn(allocator, &prompt, "system", sys_v, &images, opts);
             }
             if (root.get("messages")) |msgs_v| {
                 if (msgs_v == .array) {
@@ -400,7 +424,7 @@ pub fn parseApiRequestWithTemplate(
                             else => continue,
                         };
                         const role = if (m_obj.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
-                        try appendChatTurn(allocator, &prompt, role, m_obj.get("content"), &images, template);
+                        try appendChatTurn(allocator, &prompt, role, m_obj.get("content"), &images, opts);
                     }
                     try appendChatAssistantPrefix(allocator, &prompt, template);
                 }
@@ -825,4 +849,39 @@ test "parseApiRequestWithTemplate formats ChatML for OpenAI and Anthropic routes
         "<|im_start|>system\nSys<|im_end|>\n<|im_start|>user\nPing<|im_end|>\n<|im_start|>assistant\n",
         ant_req.prompt_text,
     );
+}
+
+test "parseApiRequestWithOpts rejects vision when unsupported and decodes JPEG CPU fallback when VCN disabled" {
+    const allocator = std.testing.allocator;
+    const vcn_mod = @import("../hal/vcn.zig");
+    const b64_len = std.base64.standard.Encoder.calcSize(vcn_mod.TEST_JPEG_64X64.len);
+    const b64_buf = try allocator.alloc(u8, b64_len);
+    defer allocator.free(b64_buf);
+    _ = std.base64.standard.Encoder.encode(b64_buf, &vcn_mod.TEST_JPEG_64X64);
+
+    const body = try std.fmt.allocPrint(
+        allocator,
+        "{{\"model\":\"test\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:image/jpeg;base64,{s}\"}}}},{{\"type\":\"text\",\"text\":\"describe\"}}]}}]}}",
+        .{b64_buf},
+    );
+    defer allocator.free(body);
+
+    try std.testing.expectError(
+        error.VisionNotSupportedYet,
+        parseApiRequestWithOpts(allocator, "POST", "/v1/chat/completions", body, "test", .{
+            .template = .chatml,
+            .allow_vcn_defer = false,
+            .supports_vision = false,
+        }),
+    );
+
+    var cpu_req = try parseApiRequestWithOpts(allocator, "POST", "/v1/chat/completions", body, "test", .{
+        .template = .chatml,
+        .allow_vcn_defer = false,
+        .supports_vision = true,
+    });
+    defer cpu_req.deinit();
+    try std.testing.expectEqual(@as(usize, 1), cpu_req.images.len);
+    try std.testing.expect(cpu_req.images[0].jpeg_bytes == null);
+    try std.testing.expectEqual(@as(usize, 64 * 64 * 3), cpu_req.images[0].rgb.len);
 }
