@@ -2594,10 +2594,12 @@ pub const ContinuousBatchEngine = struct {
                 for (0..n_dec) |di| {
                     const si = dec_slots[di];
                     const sl = &self.slots[si];
+                    const has_rem = sl.generated.items.len + 1 < sl.max_new_tokens;
+                    const k_r_slot: usize = if (has_rem) @min(@as(usize, k_spec_cfg), @min(sl.max_new_tokens - sl.generated.items.len - 1, 6)) else 0;
                     const ok_slot = (si < self.dm.?.cfg_m.max_reqs) and
                         (sl.last_taps_bf16.len == decode.NUM_TAPS * H) and
-                        (sl.generated.items.len + 1 < sl.max_new_tokens) and
-                        (@as(usize, sl.seq_pos) + k_spec_cfg + 2 < self.m.pager.max_seq_len);
+                        has_rem and
+                        (@as(usize, sl.seq_pos) + k_r_slot + 3 < self.m.pager.max_seq_len);
                     if (!ok_slot) {
                         all_can_spec = false;
                         break;
@@ -2606,8 +2608,11 @@ pub const ContinuousBatchEngine = struct {
                 if (all_can_spec) {
                     const prem_before = self.total_preemptions;
                     for (0..n_dec) |di| {
+                        if (self.total_preemptions != prem_before) break;
                         const si = dec_slots[di];
-                        self.ensureSeqRangeAllRanks(si, self.slots[si].seq_pos, k_spec_cfg + 2) catch |err| {
+                        const sl = &self.slots[si];
+                        const k_r_slot: usize = @min(@as(usize, k_spec_cfg), @min(sl.max_new_tokens - sl.generated.items.len - 1, 6));
+                        self.ensureSeqRangeAllRanks(si, sl.seq_pos, k_r_slot + 3) catch |err| {
                             if (err == error.OutOfMemory) {
                                 all_can_spec = false;
                                 break;
