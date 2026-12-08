@@ -36,7 +36,7 @@ pub const GRAPH_KA_CAPACITY: usize = 2 * 1024 * 1024;
 
 pub const Qwen4GraphKey = struct {
     n_seqs: u16 = 0,
-    ple_mode: u8 = 0, // 0=none, 1=async buf0, 2=async buf1, 3=sync
+    ple_mode: u8 = 0, // 0=none, 1=async (ple_e_va patched), 3=sync
     sampling_mask: u16 = 0,
     sparse_mask: u16 = 0,
     sampling_sig: u64 = 0,

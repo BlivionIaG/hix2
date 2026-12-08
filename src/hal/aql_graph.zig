@@ -7,6 +7,7 @@ pub const PatchKind = enum(u8) {
     pos_u32,
     seq_len_u32,
     rand_f32,
+    ple_e_va_u64,
 };
 
 pub const PatchSlot = struct {
@@ -92,7 +93,8 @@ pub const AqlGraph = struct {
 
     pub fn recordPatch(self: *AqlGraph, seq_idx: u16, field_byte_offset: usize, kind: PatchKind) hal.Error!void {
         const off = @as(usize, self.last_ka_off) + field_byte_offset;
-        if (off + 4 > self.kernarg_cap) return error.OutOfMemory;
+        const sz: usize = if (kind == .ple_e_va_u64) 8 else 4;
+        if (off + sz > self.kernarg_cap) return error.OutOfMemory;
         self.patches.append(self.allocator, .{
             .kernarg_off = @intCast(off),
             .seq_idx = seq_idx,
@@ -101,8 +103,18 @@ pub const AqlGraph = struct {
     }
 
     pub fn applyPatches(self: *const AqlGraph, pos_per_seq: []const u32, rand_per_seq: []const f32) void {
+        self.applyPatchesEx(pos_per_seq, rand_per_seq, 0, 0);
+    }
+
+    pub fn applyPatchesEx(
+        self: *const AqlGraph,
+        pos_per_seq: []const u32,
+        rand_per_seq: []const f32,
+        ple_base_va: u64,
+        ple_stride_bytes: u64,
+    ) void {
         const hp = self.kernarg_buf.host_ptr orelse return;
-        applyPatchesToSlice(hp, self.patches.items, pos_per_seq, rand_per_seq);
+        applyPatchesToSliceEx(hp, self.patches.items, pos_per_seq, rand_per_seq, ple_base_va, ple_stride_bytes);
     }
 };
 
@@ -214,6 +226,17 @@ pub fn applyPatchesToSlice(
     pos_per_seq: []const u32,
     rand_per_seq: []const f32,
 ) void {
+    applyPatchesToSliceEx(hp, patches, pos_per_seq, rand_per_seq, 0, 0);
+}
+
+pub fn applyPatchesToSliceEx(
+    hp: [*]u8,
+    patches: []const PatchSlot,
+    pos_per_seq: []const u32,
+    rand_per_seq: []const f32,
+    ple_base_va: u64,
+    ple_stride_bytes: u64,
+) void {
     if (patches.len == 0) return;
     for (patches) |slot| {
         const si: usize = slot.seq_idx;
@@ -221,6 +244,7 @@ pub fn applyPatchesToSlice(
             .pos_u32 => std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], pos_per_seq[si], .little),
             .seq_len_u32 => std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], pos_per_seq[si] + 1, .little),
             .rand_f32 => std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], @bitCast(rand_per_seq[si]), .little),
+            .ple_e_va_u64 => std.mem.writeInt(u64, hp[slot.kernarg_off..][0..8], ple_base_va + @as(u64, si) * ple_stride_bytes, .little),
         }
     }
     if (@import("builtin").cpu.arch == .x86_64) {
@@ -257,15 +281,17 @@ test "aql_graph kernarg allocation, patching, and reset" {
         .{ .kernarg_off = 12, .seq_idx = 0, .kind = .pos_u32 },
         .{ .kernarg_off = 16, .seq_idx = 0, .kind = .seq_len_u32 },
         .{ .kernarg_off = @intCast(off1 + 8), .seq_idx = 1, .kind = .rand_f32 },
+        .{ .kernarg_off = 24, .seq_idx = 3, .kind = .ple_e_va_u64 },
     };
     const positions = [_]u32{ 41, 99 };
     const rands = [_]f32{ 0.125, 0.75 };
-    applyPatchesToSlice(&backing, &patches, &positions, &rands);
+    applyPatchesToSliceEx(&backing, &patches, &positions, &rands, 0x1000_0000, 0x200);
 
     try std.testing.expectEqual(@as(u32, 41), std.mem.readInt(u32, backing[12..16], .little));
     try std.testing.expectEqual(@as(u32, 42), std.mem.readInt(u32, backing[16..20], .little));
     const got_rand: f32 = @bitCast(std.mem.readInt(u32, backing[off1 + 8 ..][0..4], .little));
     try std.testing.expectApproxEqAbs(@as(f32, 0.75), got_rand, 1e-6);
+    try std.testing.expectEqual(@as(u64, 0x1000_0600), std.mem.readInt(u64, backing[24..32], .little));
 
     // Simulate reset + reuse
     ka_pos = 0;

@@ -989,6 +989,7 @@ pub fn submitLayerPle(
     ple_buf_used: u8,
     ple_e_stride: usize,
     active_capture: bool,
+    graph_cap: ?*types.Qwen4GraphEntry,
 ) !void {
     const pw = &(lw.ple orelse return);
     const mc = &self.w.mc;
@@ -1012,7 +1013,17 @@ pub fn submitLayerPle(
         }
     }
     try submitDenseEx(self, rk, ple_e_va, pw.key_proj.va, rk.scratch.ple_key.va, m_tot, HCH, mc.ple_embed_dim, key_opts);
+    if (graph_cap) |gc| {
+        if (ple_async_active and m_tot <= 32) {
+            try gc.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2DenseGemvArgs, "x_va"), .ple_e_va_u64);
+        }
+    }
     try submitDenseEx(self, rk, ple_e_va, pw.value_proj.va, rk.scratch.ple_val.va, m_tot, H, mc.ple_embed_dim, val_opts);
+    if (graph_cap) |gc| {
+        if (ple_async_active and m_tot <= 32) {
+            try gc.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2DenseGemvArgs, "x_va"), .ple_e_va_u64);
+        }
+    }
 
     const pga = abi.Hix2Qwen4PleGateArgs{
         .h_in_va = rk.scratch.s.va,
@@ -1737,6 +1748,9 @@ pub fn submitFinalLmHeadAndSample(
     tp_entries: *[abi.HIX2_TP_MAX_WORLD]*types.Qwen4GraphEntry,
     pos_arr: *const [types.GRAPH_MAX_BATCH]u32,
     rand_arr: *const [types.GRAPH_MAX_BATCH]f32,
+    ple_async_active: bool,
+    ple_buf_used: u8,
+    ple_e_stride: usize,
 ) !void {
     const mc = &self.w.mc;
     const H: u32 = mc.hidden_size;
@@ -1837,7 +1851,8 @@ pub fn submitFinalLmHeadAndSample(
             try self.device.endGraphCapture(rk.q);
             tp_capturing[0] = false;
             active_capture.* = false;
-            tp_entries[0].graph.applyPatches(pos_arr[0..items.len], rand_arr[0..items.len]);
+            const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[0][ple_buf_used] else 0;
+            tp_entries[0].graph.applyPatchesEx(pos_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride);
             try self.device.replayGraph(rk.q, &tp_entries[0].graph, rk.sig);
             self.graph_captures += 1;
         } else {
@@ -1898,7 +1913,8 @@ pub fn submitFinalLmHeadAndSample(
                 const rk = self.rankAt(r);
                 try self.device.endGraphCapture(rk.q);
                 tp_capturing[r] = false;
-                tp_entries[r].graph.applyPatches(pos_arr[0..items.len], rand_arr[0..items.len]);
+                const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
+                tp_entries[r].graph.applyPatchesEx(pos_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride);
                 try self.device.replayGraph(rk.q, &tp_entries[r].graph, rk.sig);
             }
             active_capture.* = false;
@@ -2178,7 +2194,7 @@ pub fn forwardBatch(
     const ple_mode: u8 = if (self.w.num_ple_layers == 0)
         0
     else if (self.ple_worker.use_async)
-        @as(u8, 1) + self.ple_buf_idx
+        1
     else
         3;
 
@@ -2298,7 +2314,8 @@ pub fn forwardBatch(
         if (all_hit) {
             for (0..w) |r| {
                 const rk = self.rankAt(r);
-                tp_entries[r].graph.applyPatches(pos_arr[0..items.len], rand_arr[0..items.len]);
+                const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
+                tp_entries[r].graph.applyPatchesEx(pos_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride);
                 try self.device.replayGraph(rk.q, &tp_entries[r].graph, rk.sig);
             }
             self.graph_hits += 1;
@@ -2410,7 +2427,7 @@ pub fn forwardBatch(
             for (0..w) |r| {
                 const rk = self.rankAt(r);
                 const lw = &rk.w.layers[l];
-                try submitLayerPle(self, rk, lw, items, m_tot, ple_async_active, ple_buf_used, ple_e_stride, active_capture);
+                try submitLayerPle(self, rk, lw, items, m_tot, ple_async_active, ple_buf_used, ple_e_stride, active_capture, if (active_capture) tp_entries[r] else null);
                 try submitHcSublayerIn(self, rk, lw.attn_hc, m_tot, cur_s_hat_ready);
                 switch (lw.attn) {
                     .gdn => |*gw| try submitLayerGdn(self, rk, lw, gw, items, m_tot),
@@ -2445,7 +2462,7 @@ pub fn forwardBatch(
             return;
         }
 
-        try submitFinalLmHeadAndSample(self, items, n_sample, w, any_stochastic, &active_capture, &tp_capturing, &tp_entries, &pos_arr, &rand_arr);
+        try submitFinalLmHeadAndSample(self, items, n_sample, w, any_stochastic, &active_capture, &tp_capturing, &tp_entries, &pos_arr, &rand_arr, ple_async_active, ple_buf_used, ple_e_stride);
     }
 
     try waitAndReadBatchTokens(self, items, out_tokens, n_sample, w, any_stochastic, &ple_async_active);
