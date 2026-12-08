@@ -2597,7 +2597,7 @@ pub const ContinuousBatchEngine = struct {
                     const ok_slot = (si < self.dm.?.cfg_m.max_reqs) and
                         (sl.last_taps_bf16.len == decode.NUM_TAPS * H) and
                         (sl.generated.items.len + 1 < sl.max_new_tokens) and
-                        (@as(usize, sl.seq_pos) + k_spec_cfg + 2 < self.m.pager.max_seq_len);
+                        (@as(usize, sl.seq_pos) + k_spec_cfg + 3 < self.m.pager.max_seq_len);
                     if (!ok_slot) {
                         all_can_spec = false;
                         break;
@@ -2607,7 +2607,7 @@ pub const ContinuousBatchEngine = struct {
                     const prem_before = self.total_preemptions;
                     for (0..n_dec) |di| {
                         const si = dec_slots[di];
-                        self.ensureSeqRangeAllRanks(si, self.slots[si].seq_pos, k_spec_cfg + 2) catch |err| {
+                        self.ensureSeqRangeAllRanks(si, self.slots[si].seq_pos, k_spec_cfg + 3) catch |err| {
                             if (err == error.OutOfMemory) {
                                 all_can_spec = false;
                                 break;
