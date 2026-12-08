@@ -77,11 +77,16 @@ void hix2_v5_unrot_out_128(Hix2UnrotOut128Args args) {
 // ---------------------------------------------------------------------------
 // 3. Zero-LDS Decode GEMV A8 (R_GROUP=64 uniform blocks, sdot4, plain8 + 2/3/4b)
 // ---------------------------------------------------------------------------
-template <bool UseSlc>
+template <bool UseSlc, bool SplitK = false>
 __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const Hix2V5GemvA8Args& args) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t g = static_cast<uint32_t>(blockIdx.x);
     const bool is_routed = (args.router_ids_va != 0ull);
+    if constexpr (SplitK) {
+        if (is_routed) return;
+    }
+    const uint32_t split_k = SplitK ? static_cast<uint32_t>(gridDim.z) : 1u;
+    const uint32_t sk_idx = SplitK ? static_cast<uint32_t>(blockIdx.z) : 0u;
 
     uint32_t m_base = 0u;
     uint32_t n_m = 1u;
@@ -124,10 +129,12 @@ __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const Hix2V5GemvA8Args& arg
 
     if (nb == 8u) {
         const uint32_t n_it = k_cols >> 4;
+        const uint32_t lo = SplitK ? (n_it * sk_idx) / split_k : 0u;
+        const uint32_t hi = SplitK ? (n_it * (sk_idx + 1u)) / split_k : n_it;
         G_CPTR(uint4) __restrict__ x_v4 = reinterpret_cast<G_CPTR(uint4)>(x_i8);
         if (n_m == 1u) {
-            uint32_t wi = 0u;
-            for (; wi + 2u <= n_it; wi += 2u) {
+            uint32_t wi = lo;
+            for (; wi + 2u <= hi; wi += 2u) {
                 const uint32_t bw0 = wi * 4u;
                 const uint32_t bw1 = bw0 + 4u;
                 const int32_t w0 = static_cast<int32_t>(hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(bw0 + 0u) * 64u + tid));
@@ -149,7 +156,7 @@ __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const Hix2V5GemvA8Args& arg
                 acc0 = sdot4_i8(w6, static_cast<int32_t>(x1.z), acc0);
                 acc0 = sdot4_i8(w7, static_cast<int32_t>(x1.w), acc0);
             }
-            if (wi < n_it) {
+            if (wi < hi) {
                 const uint32_t base_w = wi * 4u;
                 const int32_t w0 = static_cast<int32_t>(hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(base_w + 0u) * 64u + tid));
                 const int32_t w1 = static_cast<int32_t>(hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(base_w + 1u) * 64u + tid));
@@ -162,7 +169,7 @@ __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const Hix2V5GemvA8Args& arg
                 acc0 = sdot4_i8(w3, static_cast<int32_t>(x0.w), acc0);
             }
         } else {
-            for (uint32_t wi = 0u; wi < n_it; ++wi) {
+            for (uint32_t wi = lo; wi < hi; ++wi) {
                 const uint32_t base_w = wi * 4u;
                 const int32_t w0 = static_cast<int32_t>(hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(base_w + 0u) * 64u + tid));
                 const int32_t w1 = static_cast<int32_t>(hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(base_w + 1u) * 64u + tid));
@@ -199,13 +206,15 @@ __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const Hix2V5GemvA8Args& arg
         }
     } else if (nb == 4u) {
         const uint32_t nw = k_cols >> 3;
+        const uint32_t lo = SplitK ? (nw * sk_idx) / split_k : 0u;
+        const uint32_t hi = SplitK ? (nw * (sk_idx + 1u)) / split_k : nw;
         const uint32_t cb0 = desc->cb4_i8[0];
         const uint32_t cb1 = desc->cb4_i8[1];
         const uint32_t cb2 = desc->cb4_i8[2];
         const uint32_t cb3 = desc->cb4_i8[3];
         G_CPTR(uint2) __restrict__ x_v2 = reinterpret_cast<G_CPTR(uint2)>(x_i8);
-        uint32_t wi = 0u;
-        for (; wi + 4u <= nw; wi += 4u) {
+        uint32_t wi = lo;
+        for (; wi + 4u <= hi; wi += 4u) {
             const uint32_t w0 = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(wi + 0u) * 64u + tid);
             const uint32_t w1 = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(wi + 1u) * 64u + tid);
             const uint32_t w2 = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(wi + 2u) * 64u + tid);
@@ -235,7 +244,7 @@ __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const Hix2V5GemvA8Args& arg
                 }
             }
         }
-        for (; wi < nw; ++wi) {
+        for (; wi < hi; ++wi) {
             const uint32_t w = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(wi) * 64u + tid);
             uint32_t q0, q1;
             hix2_v5_unpack_i4_2(w, cb0, cb1, cb2, cb3, q0, q1);
@@ -260,11 +269,13 @@ __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const Hix2V5GemvA8Args& arg
         }
     } else if (nb == 3u) {
         const uint32_t ng = k_cols >> 5;
+        const uint32_t lo = SplitK ? (ng * sk_idx) / split_k : 0u;
+        const uint32_t hi = SplitK ? (ng * (sk_idx + 1u)) / split_k : ng;
         const uint32_t cb3_pos = desc->cb3_i8_pos;
         const uint32_t cb3_neg = desc->cb3_i8_neg;
         G_CPTR(uint4) __restrict__ x_v4 = reinterpret_cast<G_CPTR(uint4)>(x_i8);
         const uint32_t x4_stride = k_cols >> 4;
-        for (uint32_t gi = 0u; gi < ng; ++gi) {
+        for (uint32_t gi = lo; gi < hi; ++gi) {
             const uint32_t w0 = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(gi * 3u + 0u) * 64u + tid);
             const uint32_t w1 = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(gi * 3u + 1u) * 64u + tid);
             const uint32_t w2 = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(gi * 3u + 2u) * 64u + tid);
@@ -319,10 +330,12 @@ __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const Hix2V5GemvA8Args& arg
         }
     } else {
         const uint32_t nw = k_cols >> 4;
+        const uint32_t lo = SplitK ? (nw * sk_idx) / split_k : 0u;
+        const uint32_t hi = SplitK ? (nw * (sk_idx + 1u)) / split_k : nw;
         const uint32_t cb2_i8 = desc->cb2_i8;
         G_CPTR(uint4) __restrict__ x_v4 = reinterpret_cast<G_CPTR(uint4)>(x_i8);
-        uint32_t wi = 0u;
-        for (; wi + 4u <= nw; wi += 4u) {
+        uint32_t wi = lo;
+        for (; wi + 4u <= hi; wi += 4u) {
             const uint32_t w0 = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(wi + 0u) * 64u + tid);
             const uint32_t w1 = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(wi + 1u) * 64u + tid);
             const uint32_t w2 = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(wi + 2u) * 64u + tid);
@@ -360,7 +373,7 @@ __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const Hix2V5GemvA8Args& arg
                 }
             }
         }
-        for (; wi < nw; ++wi) {
+        for (; wi < hi; ++wi) {
             const uint32_t w = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(wi) * 64u + tid);
             uint32_t q[4];
             hix2_v5_unpack_i2_4(w, cb2_i8, q);
@@ -393,8 +406,18 @@ __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const Hix2V5GemvA8Args& arg
         }
     }
 
-    const float rs = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va)[row];
     const uint64_t out_stride = static_cast<uint64_t>(args.out_stride);
+    if constexpr (SplitK) {
+        G_PTR(int32_t) __restrict__ part = reinterpret_cast<G_PTR(int32_t)>(args.out_va) +
+                                           static_cast<uint64_t>(sk_idx) * args.m_tokens * out_stride;
+        part[static_cast<uint64_t>(m_base + 0u) * out_stride + row] = acc0;
+        if (n_m > 1u) part[static_cast<uint64_t>(m_base + 1u) * out_stride + row] = acc1;
+        if (n_m > 2u) part[static_cast<uint64_t>(m_base + 2u) * out_stride + row] = acc2;
+        if (n_m > 3u) part[static_cast<uint64_t>(m_base + 3u) * out_stride + row] = acc3;
+        return;
+    }
+
+    const float rs = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va)[row];
     const uint64_t out_row_base = is_routed ? static_cast<uint64_t>(pid) : static_cast<uint64_t>(m_base);
 
     if (args.out_f32 != 0u) {
@@ -416,9 +439,18 @@ __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const Hix2V5GemvA8Args& arg
 extern "C" __global__ __launch_bounds__(kV5GemvThreads)
 void hix2_v5_gemv_a8(Hix2V5GemvA8Args args) {
     if (hix2_readfirst_u32(args.use_slc) != 0u) {
-        hix2_v5_gemv_a8_impl<true>(args);
+        hix2_v5_gemv_a8_impl<true, false>(args);
     } else {
-        hix2_v5_gemv_a8_impl<false>(args);
+        hix2_v5_gemv_a8_impl<false, false>(args);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(kV5GemvThreads)
+void hix2_v5_gemv_a8_splitk(Hix2V5GemvA8Args args) {
+    if (hix2_readfirst_u32(args.use_slc) != 0u) {
+        hix2_v5_gemv_a8_impl<true, true>(args);
+    } else {
+        hix2_v5_gemv_a8_impl<false, true>(args);
     }
 }
 

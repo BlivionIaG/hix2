@@ -72,6 +72,7 @@ pub const Qwen4EngineConfig = struct {
     qsa_ws_indexer_budget_override: u32 = 0,
     decode_snapshot_interval: usize = 512,
     enable_graphs: bool = true,
+    mixed_prefill_chunk: u32 = 0, // 0=auto (64 on simd>=160, else 32)
 
     pub fn moeOffloadEnabled(self: Qwen4EngineConfig) bool {
         return self.moe_offload_vram_mb > 0 or self.moe_offload_vram_slots_per_layer > 0;
@@ -89,6 +90,7 @@ pub const Qwen4Kernels = struct {
     hc_silu_div: hal.KernelDesc,
     hc_gate_mix: hal.KernelDesc,
     hc_combine: hal.KernelDesc,
+    hc_combine_norm: hal.KernelDesc,
     hc_down_silu_inj: hal.KernelDesc,
     hc_up_gate_mix: hal.KernelDesc,
     // PLE
@@ -111,8 +113,11 @@ pub const Qwen4Kernels = struct {
     qsa_miss_plan: hal.KernelDesc,
     // MoE + Embed
     router_topk8: hal.KernelDesc,
+    router_logits: hal.KernelDesc,
+    router_select: hal.KernelDesc,
     moe_combine: hal.KernelDesc,
     moe_hc_combine: hal.KernelDesc,
+    moe_hc_combine_norm: hal.KernelDesc,
     embed_int8: hal.KernelDesc,
     embed_inject: hal.KernelDesc,
     // Common ops
@@ -129,12 +134,14 @@ pub const Qwen4Kernels = struct {
     v5_fwht_quant: hal.KernelDesc,
     v5_unrot_out128: hal.KernelDesc,
     v5_gemv_a8: hal.KernelDesc,
+    v5_gemv_a8_splitk: hal.KernelDesc,
     v5_gemm_a8: hal.KernelDesc,
     v5_gemm_a8_splitk: hal.KernelDesc,
     v5_splitk_reduce: hal.KernelDesc,
     moe_sort_tiles: hal.KernelDesc,
     // Persistent decode megakernel
     decode_megakernel: hal.KernelDesc,
+    decode_megakernel_prof: hal.KernelDesc,
 };
 
 pub fn loadQwen4KernelsForDev(
@@ -163,6 +170,7 @@ pub fn loadQwen4KernelsForDev(
         .hc_silu_div = try device.getKernel(hc_mod, "hix2_qwen4_hc_silu_div_f16"),
         .hc_gate_mix = try device.getKernel(hc_mod, "hix2_qwen4_hc_gate_mix_f16"),
         .hc_combine = try device.getKernel(hc_mod, "hix2_qwen4_hc_combine_f16"),
+        .hc_combine_norm = try device.getKernel(hc_mod, "hix2_qwen4_hc_combine_norm_f16"),
         .hc_down_silu_inj = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_f16"),
         .hc_up_gate_mix = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_f16"),
         .ple_gate = try device.getKernel(ple_mod, "hix2_qwen4_ple_gate_f16"),
@@ -181,8 +189,11 @@ pub fn loadQwen4KernelsForDev(
         .qsa_tail_warmup = try device.getKernel(qsa_ws_mod, "hix2_qwen4_qsa_tail_union_warmup"),
         .qsa_miss_plan = try device.getKernel(qsa_ws_mod, "hix2_qwen4_qsa_miss_plan"),
         .router_topk8 = try device.getKernel(moe_mod, "hix2_qwen4_router_topk8_f32"),
+        .router_logits = try device.getKernel(moe_mod, "hix2_qwen4_router_logits_f32"),
+        .router_select = try device.getKernel(moe_mod, "hix2_qwen4_router_select_f32"),
         .moe_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_combine_f16"),
         .moe_hc_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_f16"),
+        .moe_hc_combine_norm = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_norm_f16"),
         .embed_int8 = try device.getKernel(moe_mod, "hix2_qwen4_embed_int8_f16"),
         .embed_inject = try device.getKernel(qvis_mod, "hix2_qwen4_embed_inject_f16"),
         .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
@@ -197,11 +208,13 @@ pub fn loadQwen4KernelsForDev(
         .v5_fwht_quant = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8"),
         .v5_unrot_out128 = try device.getKernel(v5_mod, "hix2_v5_unrot_out_128"),
         .v5_gemv_a8 = try device.getKernel(v5_mod, "hix2_v5_gemv_a8"),
+        .v5_gemv_a8_splitk = try device.getKernel(v5_mod, "hix2_v5_gemv_a8_splitk"),
         .v5_gemm_a8 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8"),
         .v5_gemm_a8_splitk = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_splitk"),
         .v5_splitk_reduce = try device.getKernel(v5_mod, "hix2_v5_splitk_reduce"),
         .moe_sort_tiles = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
         .decode_megakernel = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel"),
+        .decode_megakernel_prof = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel_prof"),
     };
 }
 

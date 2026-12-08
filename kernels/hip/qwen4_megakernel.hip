@@ -110,6 +110,25 @@ __device__ __forceinline__ void mega_grid_sync(
     hix2_mega_grid_sync_striped<Hix2Qwen4MegaState, InvVec, InvSmem, 0u, false>(state_va, lds_step_gen);
 }
 
+template <bool EnableProfile>
+__device__ __forceinline__ void mega_prof_mark(
+    uint64_t state_va,
+    uint32_t bucket,
+    uint32_t cta,
+    uint32_t tid) {
+    if constexpr (EnableProfile) {
+        const uint64_t prof_va = hix2_uniform_u64<false>(uniform_st(state_va)->profile_va);
+        if (__builtin_expect(prof_va != 0ull, 0) && cta == 0u && tid == 0u) {
+            const uint64_t now = gpu_wall_clock64();
+            G_PTR(uint64_t) p = reinterpret_cast<G_PTR(uint64_t)>(prof_va);
+            if (bucket < 31u) {
+                p[bucket] += now - p[31];
+            }
+            p[31] = now;
+        }
+    }
+}
+
 template <bool V>
 struct Hix2BoolTag {
     static constexpr bool value = V;
@@ -1235,11 +1254,8 @@ __device__ __forceinline__ void qwen4_qsa_idx_topk_cta0(
     qwen4_qsa_idx_topk_select_cta0(scores_scratch_va, sel_blocks_va, sel_counts_va, n_vis, max_sel, s_hist, s_prefix_ok, s_thresh, s_gt_count);
 }
 
-} // namespace
-
-extern "C" __global__ __launch_bounds__(kMegaThreads)
-__attribute__((amdgpu_waves_per_eu(8, 16)))
-void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
+template <bool EnableProfile>
+__device__ __forceinline__ void qwen4_decode_megakernel_impl(Hix2Qwen4MegaLaunchArgs launch_args) {
     const uint64_t state_va = launch_args.state_va;
 
     __shared__ union {
@@ -1399,6 +1415,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
             if (uniform_u32(s_loop.cmd) == HIX2_QWEN4_STEP_CMD_SHUTDOWN) {
                 break;
             }
+            mega_prof_mark<EnableProfile>(state_va, 31u, cta, tid);
             u_num_layers = uniform_u32(st->num_layers);
 
             // 1. Embed INT8 lookup + HC expand -> s_va
@@ -1419,6 +1436,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                 }
             }
             mega_grid_sync(state_va, &s_loop.step_gen);
+            mega_prof_mark<EnableProfile>(state_va, 0u, cta, tid);
         }
 
         // 2. Transformer Layer Loop
@@ -1525,6 +1543,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                     }
                 }
                 mega_grid_sync(state_va, &s_loop.step_gen);
+                mega_prof_mark<EnableProfile>(state_va, 1u, cta, tid);
             }
 
             // 2b. Attention mHC input -> blk_in_va & hc_inj_va
@@ -1532,6 +1551,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                 state_va, &s_loop.step_gen,
                 lay->attn_hc_norm_va, lay->attn_hc_down_va, lay->attn_hc_up_va, lay->attn_hc_inj_va,
                 st_l->blk_in_va, smem.hc.lds_red, smem.hc.s_x4, smem.hc.s_u16, s_hat_ready);
+            mega_prof_mark<EnableProfile>(state_va, 2u, s_loop.cta, static_cast<uint32_t>(threadIdx.x));
 
             // 2c. Attention: GDN OR QSA
             uint64_t attn_out_desc_va = 0ull;
@@ -1622,6 +1642,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                             m_base = 0u; out_off = 0ull;
                         });
                     mega_grid_sync<true, false>(state_va, &s_loop.step_gen);
+                    mega_prof_mark<EnableProfile>(state_va, 3u, cta, tid);
                 }
 
                 // Wave G3: optional unrots + gdn_conv_silu
@@ -1746,6 +1767,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                         __syncthreads();
                     }
                     mega_grid_sync<true, false>(state_va, &s_loop.step_gen);
+                    mega_prof_mark<EnableProfile>(state_va, 4u, cta, tid);
 
                     // Wave G4b: gdn_norm_gate (+ 8-wave register-fused G5 FWHT on CTA 0 when h_v <= 32 && rot_in == 128)
                     G_CPTR(float) y_raw_c = reinterpret_cast<G_CPTR(float)>(st->gdn_y_raw_va);
@@ -1947,6 +1969,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                         st_l->gdn_out_va, lay->gdn_out_descs_va, st_l->sub_out_va, st_l->hidden_size,
                         smem.fwht.lds_fwht, smem.fwht.s_am, smem.fwht.lds_tiles, fuse_g4b_g5);
 #endif
+                    mega_prof_mark<EnableProfile>(state_va, 5u, cta, tid);
                 }
             } else {
                 // QSA Attention
@@ -2047,6 +2070,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                             m_base = 0u; out_off = 0ull;
                         });
                     mega_grid_sync<true, false>(state_va, &s_loop.step_gen);
+                    mega_prof_mark<EnableProfile>(state_va, 6u, cta, tid);
                 }
 
                 // Wave Q3a: optional Q/K/V unrot + qsa_idx_prep
@@ -2481,6 +2505,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                         run_qsa_wave(Hix2BoolTag<false>{});
                     }
                     mega_grid_sync<true, false>(state_va, &s_loop.step_gen);
+                    mega_prof_mark<EnableProfile>(state_va, 7u, cta, tid);
                 }
 
                 // Wave Q5: qsa_attn_out -> sub_out (or int32 Split-K in logits_va)
@@ -2512,6 +2537,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                     st_l->qsa_attn_out_va, lay->qsa_o_descs_va, st_l->sub_out_va, st_l->hidden_size,
                     smem.fwht.lds_fwht, smem.fwht.s_am, smem.fwht.lds_tiles, false);
 #endif
+                mega_prof_mark<EnableProfile>(state_va, 8u, s_loop.cta, static_cast<uint32_t>(threadIdx.x));
             }
 
             // 2d. Attention HC combine fused with mlp_hc_norm: s_io += alpha * sub_out, s_hat = rms_norm(s_io) * (1 + mlp_hc_norm)
@@ -2634,6 +2660,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                     }
                 }
                 mega_grid_sync<true, false>(state_va, &s_loop.step_gen);
+                mega_prof_mark<EnableProfile>(state_va, 9u, cta, tid);
             }
 
             // 2e. MoE mHC input (norm skipped: already fused into 2d) -> blk_in_va & hc_inj_va
@@ -2641,6 +2668,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                 state_va, &s_loop.step_gen,
                 lay->mlp_hc_norm_va, lay->mlp_hc_down_va, lay->mlp_hc_up_va, lay->mlp_hc_inj_va,
                 st_l->blk_in_va, smem.hc.lds_red, smem.hc.s_x4, smem.hc.s_u16, true);
+            mega_prof_mark<EnableProfile>(state_va, 10u, s_loop.cta, static_cast<uint32_t>(threadIdx.x));
 
             // 2f. MoE: router_topk8 + overlapped shared + routed V5 + moe_hc_combine
             {
@@ -2819,6 +2847,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                     }
                     mega_grid_sync(state_va, &s_loop.step_gen);
                 }
+                mega_prof_mark<EnableProfile>(state_va, 11u, cta, tid);
 
                 // Phase M2: w13 + sh_gate + sh_up GEMV (unified balanced intra-CTA Split-K, zero logits_va traffic)
                 {
@@ -2866,6 +2895,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                         qwen4_v5_gemv_sk_dispatch<2u>(tot_m2, cta, mega_ctas, tid, smem.sk.s_red, resolve_m2);
                     }
                     mega_grid_sync<true, false>(state_va, &s_loop.step_gen);
+                    mega_prof_mark<EnableProfile>(state_va, 12u, cta, tid);
                 }
 
                 // Phase M3: optional unrot for w13 / sh_gate / sh_up
@@ -2924,6 +2954,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                         if (tk + mega_ctas < tot_m4) __syncthreads();
                     }
                     mega_grid_sync(state_va, &s_loop.step_gen);
+                    mega_prof_mark<EnableProfile>(state_va, 13u, cta, tid);
                 }
 
                 // Phase M5: w2 + sh_down GEMV (rotated intra-CTA Split-K, zero logits_va traffic)
@@ -2962,6 +2993,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                         qwen4_v5_gemv_sk_dispatch<1u>(tot_m5, cta, mega_ctas, tid, smem.sk.s_red, resolve_m5);
                     }
                     mega_grid_sync<true, false>(state_va, &s_loop.step_gen);
+                    mega_prof_mark<EnableProfile>(state_va, 14u, cta, tid);
                 }
 
                 // Phase M6: optional unrot for w2 / sh_down
@@ -3154,6 +3186,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                     }
                 }
                 mega_grid_sync<true, false>(state_va, &s_loop.step_gen);
+                mega_prof_mark<EnableProfile>(state_va, 15u, cta, tid);
                 s_hat_ready = (next_norm_va != 0ull);
             }
         } // end layer loop
@@ -3165,6 +3198,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                 state_va, &s_loop.step_gen,
                 st_f->final_hc_norm_va, st_f->final_hc_down_va, st_f->final_hc_up_va, 0ull,
                 st_f->final_h_va, smem.hc.lds_red, smem.hc.s_x4, smem.hc.s_u16, s_hat_ready);
+            mega_prof_mark<EnableProfile>(state_va, 16u, s_loop.cta, static_cast<uint32_t>(threadIdx.x));
         }
 
         // 4. LM Head V5 GEMV + Softcap + Deterministic Argmax
@@ -3262,6 +3296,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                 }
             }
             mega_grid_sync<true, false>(state_va, &s_loop.step_gen);
+            mega_prof_mark<EnableProfile>(state_va, 17u, cta, tid);
         }
 
         if (uniform_u32(s_loop.cta) == 0u) {
@@ -3274,6 +3309,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                     s_loop.temperature, s_loop.top_p, s_loop.top_k, s_loop.rand_u01,
                     &smem.sample);
                 if (static_cast<uint32_t>(threadIdx.x) == 0u) {
+                    mega_prof_mark<EnableProfile>(state_va, 18u, 0u, 0u);
                     G_PTR(Hix2Qwen4StepPacket) pkt = reinterpret_cast<G_PTR(Hix2Qwen4StepPacket)>(st->step_pkt_va);
                     pkt->out_token_id = sampled;
                     pkt->status = HIX2_QWEN4_STEP_STATUS_OK;
@@ -3282,6 +3318,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                     __hip_atomic_store(&pkt->complete_seq, s_loop.seen_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
                 }
             } else if (static_cast<uint32_t>(threadIdx.x) == 0u) {
+                mega_prof_mark<EnableProfile>(state_va, 18u, 0u, 0u);
                 G_PTR(Hix2Qwen4StepPacket) pkt = reinterpret_cast<G_PTR(Hix2Qwen4StepPacket)>(st->step_pkt_va);
                 G_CPTR(float) av = reinterpret_cast<G_CPTR(float)>(st->argmax_val_va);
                 G_CPTR(uint32_t) ai = reinterpret_cast<G_CPTR(uint32_t)>(st->argmax_idx_va);
@@ -3308,4 +3345,18 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
 
 #undef Q4_PHASE_WAVES
 #undef Q4_PHASE_CTA_TID
+}
+
+} // namespace
+
+extern "C" __global__ __launch_bounds__(kMegaThreads)
+__attribute__((amdgpu_waves_per_eu(8, 16)))
+void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
+    qwen4_decode_megakernel_impl<false>(launch_args);
+}
+
+extern "C" __global__ __launch_bounds__(kMegaThreads)
+__attribute__((amdgpu_waves_per_eu(8, 16)))
+void hix2_qwen4_decode_megakernel_prof(Hix2Qwen4MegaLaunchArgs launch_args) {
+    qwen4_decode_megakernel_impl<true>(launch_args);
 }

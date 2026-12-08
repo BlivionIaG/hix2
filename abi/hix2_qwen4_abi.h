@@ -344,6 +344,60 @@ struct Hix2Qwen4MoeHcCombineArgs {
     uint32_t pad;
 };
 
+struct Hix2Qwen4HcCombineNormArgs {
+    uint64_t s_io_va;
+    uint64_t sublayer_out_va;
+    uint64_t inj_logits_va;
+    uint64_t norm_w_va;
+    uint64_t s_hat_out_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t hc_count;
+    float inv_hc;
+    float eps;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4MoeHcCombineNormArgs {
+    uint64_t x_va;
+    uint64_t routed_outs_va;
+    uint64_t shared_out_va;
+    uint64_t shared_gate_w_va;
+    uint64_t router_wts_va;
+    uint64_t inj_logits_va;
+    uint64_t s_io_va;
+    uint64_t next_norm_w_va;
+    uint64_t s_hat_out_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t top_k;
+    uint32_t hc_count;
+    float inv_hc;
+    float eps;
+};
+
+struct Hix2Qwen4RouterLogitsArgs {
+    uint64_t x_va;
+    uint64_t gate_w_va;
+    uint64_t out_logits_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t num_experts;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4RouterSelectArgs {
+    uint64_t logits_va;
+    uint64_t out_ids_va;
+    uint64_t out_weights_va;
+    uint32_t m_tokens;
+    uint32_t num_experts;
+    uint32_t top_k;
+    uint32_t norm_topk_prob;
+    uint32_t pad;
+    uint32_t pad2;
+};
+
 struct Hix2Qwen4GdnRecurrenceArgs {
     uint64_t qkv_va;
     uint64_t a_va;
@@ -646,6 +700,7 @@ struct Hix2Qwen4MegaState {
     float qsa_attn_scale;
     float qsa_idx_scale;
     float inv_hc;
+    uint64_t profile_va;
 };
 
 struct Hix2Qwen4MegaLaunchArgs {
@@ -689,8 +744,12 @@ static_assert(sizeof(struct Hix2Qwen4MegaLayerDesc) == 344, "Hix2Qwen4MegaLayerD
 static_assert(sizeof(struct Hix2Qwen4MegaSlotLayerState) == 48, "Hix2Qwen4MegaSlotLayerState size");
 static_assert(sizeof(struct Hix2Qwen4StepPacket) == 128, "Hix2Qwen4StepPacket size");
 static_assert(__builtin_offsetof(struct Hix2Qwen4StepPacket, complete_seq) == 64, "Hix2Qwen4StepPacket cacheline split");
-static_assert(sizeof(struct Hix2Qwen4MegaState) == 672, "Hix2Qwen4MegaState size");
+static_assert(sizeof(struct Hix2Qwen4MegaState) == 680, "Hix2Qwen4MegaState size");
 static_assert(sizeof(struct Hix2Qwen4MegaLaunchArgs) == 8, "Hix2Qwen4MegaLaunchArgs size");
+static_assert(sizeof(struct Hix2Qwen4HcCombineNormArgs) == 64, "Hix2Qwen4HcCombineNormArgs size");
+static_assert(sizeof(struct Hix2Qwen4MoeHcCombineNormArgs) == 96, "Hix2Qwen4MoeHcCombineNormArgs size");
+static_assert(sizeof(struct Hix2Qwen4RouterLogitsArgs) == 40, "Hix2Qwen4RouterLogitsArgs size");
+static_assert(sizeof(struct Hix2Qwen4RouterSelectArgs) == 48, "Hix2Qwen4RouterSelectArgs size");
 #endif
 
 #endif /* HIX2_QWEN4_ABI_H */
