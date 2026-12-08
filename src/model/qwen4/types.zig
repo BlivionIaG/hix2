@@ -101,6 +101,7 @@ pub const Qwen4Kernels = struct {
     gdn_step: hal.KernelDesc,
     gdn_recurrence: hal.KernelDesc,
     gdn_norm_gate: hal.KernelDesc,
+    gdn_norm_gate_fwht: hal.KernelDesc,
     // QSA
     qsa_prep: hal.KernelDesc,
     qsa_idx_prep: hal.KernelDesc,
@@ -180,6 +181,7 @@ pub fn loadQwen4KernelsForDev(
         .gdn_step = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_step_f32"),
         .gdn_recurrence = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_recurrence_f32"),
         .gdn_norm_gate = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_norm_gate_f16"),
+        .gdn_norm_gate_fwht = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_norm_gate_fwht_i8"),
         .qsa_prep = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_prep_f16"),
         .qsa_idx_prep = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_prep_f16"),
         .qsa_idx_ring_commit = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_ring_commit_f16"),

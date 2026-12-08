@@ -1,5 +1,6 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_hi2_v5.h"
 #include "hix2_qwen4.h"
 
 #define block_sum_128 hix2_block_sum_128_f32
@@ -263,4 +264,88 @@ void hix2_qwen4_gdn_norm_gate_f16(Hix2Qwen4GdnNormGateArgs args) {
     const float zv = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.z_va)[elem_off]);
     reinterpret_cast<G_PTR(uint16_t)>(args.out_va)[elem_off] =
         hix2_qwen4_gdn_norm_gate_elem(yv, inv_rms_y, nw, zv, args.output_gate_type);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_qwen4_gdn_norm_gate_fwht_i8(Hix2Qwen4GdnNormGateFwhtArgs args) {
+    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
+    if (t >= args.m_tokens || args.head_dim != 128u || args.num_v_heads == 0u || args.num_v_heads > 32u) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ float lds_tiles[4096];
+    __shared__ float s_am[8];
+
+    const uint32_t h_v = args.num_v_heads;
+    const uint64_t tok_off = static_cast<uint64_t>(t) * h_v * 128u;
+    G_CPTR(float) y_raw_t = reinterpret_cast<G_CPTR(float)>(args.y_raw_va) + tok_off;
+    G_CPTR(uint16_t) z_t = reinterpret_cast<G_CPTR(uint16_t)>(args.z_va) + tok_off;
+    G_CPTR(uint16_t) nw_p = reinterpret_cast<G_CPTR(uint16_t)>(args.norm_w_va);
+    G_CPTR(uint16_t) ics = reinterpret_cast<G_CPTR(uint16_t)>(args.inv_col_scale_va);
+    G_PTR(int8_t) out_i8_t = reinterpret_cast<G_PTR(int8_t)>(args.out_i8_va) + tok_off;
+    G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(args.out_sc_va);
+
+    const uint2 nw_u2 = *reinterpret_cast<G_CPTR(uint2)>(nw_p + lane * 4u);
+    const uint16_t* nw_h = reinterpret_cast<const uint16_t*>(&nw_u2);
+    float nw4[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) nw4[i] = hix2_h_bits2f(nw_h[i]);
+
+    float am = 0.0f;
+    for (uint32_t hv = wave; hv < h_v; hv += 8u) {
+        const uint32_t hv_base = hv * 128u;
+        const uint32_t base_c = hv_base + lane * 4u;
+        const float4 y4 = *reinterpret_cast<G_CPTR(float4)>(y_raw_t + base_c);
+        lds_tiles[hv_base + lane * 4u + 0u] = y4.x;
+        lds_tiles[hv_base + lane * 4u + 1u] = y4.y;
+        lds_tiles[hv_base + lane * 4u + 2u] = y4.z;
+        lds_tiles[hv_base + lane * 4u + 3u] = y4.w;
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        const float q0 = lds_tiles[hv_base + lane];
+        const float q1 = lds_tiles[hv_base + 32u + lane];
+        const float q2 = lds_tiles[hv_base + 64u + lane];
+        const float q3 = lds_tiles[hv_base + 96u + lane];
+        const float s0 = hix2_wave_sum_f32(q0 * q0);
+        const float s1 = hix2_wave_sum_f32(q1 * q1);
+        const float s2 = hix2_wave_sum_f32(q2 * q2);
+        const float s3 = hix2_wave_sum_f32(q3 * q3);
+        const float sq = s0 + s1 + s2 + s3;
+        const float inv_rms_y = rsqrtf(sq / 128.0f + args.eps);
+
+        const uint2 z_u2 = *reinterpret_cast<G_CPTR(uint2)>(z_t + base_c);
+        const uint16_t* z_h = reinterpret_cast<const uint16_t*>(&z_u2);
+        const float y_arr[4] = { y4.x, y4.y, y4.z, y4.w };
+        float tmp[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint16_t out_h = hix2_qwen4_gdn_norm_gate_elem(
+                y_arr[i], inv_rms_y, nw4[i], hix2_h_bits2f(z_h[i]), args.output_gate_type);
+            float v = hix2_h_bits2f(out_h);
+            const uint32_t c = base_c + static_cast<uint32_t>(i);
+            if (ics != nullptr) v *= hix2_h_bits2f(ics[c]);
+            tmp[i] = v * hix2_rademacher_sign(args.seed, args.col_off + c);
+        }
+        hix2_fwht128_wave32_regs(tmp, lane);
+        *reinterpret_cast<float4*>(lds_tiles + base_c) = make_float4(tmp[0], tmp[1], tmp[2], tmp[3]);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) am = fmaxf(am, fabsf(tmp[i]));
+    }
+    am = hix2_wave_max_f32(am);
+    if (lane == 0u) s_am[wave] = am;
+    __syncthreads();
+
+    float tok_am = s_am[0];
+    #pragma unroll
+    for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, s_am[i]);
+    const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+
+    for (uint32_t hv = wave; hv < h_v; hv += 8u) {
+        const uint32_t base_c = hv * 128u + lane * 4u;
+        const float4 v = *reinterpret_cast<const float4*>(lds_tiles + base_c);
+        *reinterpret_cast<G_PTR(uint32_t)>(out_i8_t + base_c) =
+            hix2_v5_pack_i8x4(v.x, v.y, v.z, v.w, inv);
+    }
+    if (tid == 0u) out_sc[t] = tok_am * (1.0f / 127.0f);
 }

@@ -1133,20 +1133,42 @@ pub fn submitLayerGdn(
         try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence, .{ h_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, if (bi == 0) q_pipe else q_par);
     }
 
-    const gna = abi.Hix2Qwen4GdnNormGateArgs{
-        .y_raw_va = rk.scratch.gdn_y_raw.va,
-        .z_va = rk.scratch.gdn_z.va,
-        .norm_w_va = gw.norm.va,
-        .out_va = rk.scratch.gdn_out.va,
-        .m_tokens = m_tot,
-        .num_v_heads = h_v,
-        .head_dim = d_v,
-        .output_gate_type = @backingInt(mc.output_gate_type),
-        .eps = mc.rms_norm_eps,
-        .pad = 0,
-    };
-    try self.device.submitKernelEx(rk.q, rk.k.gdn_norm_gate, .{ h_v, m_tot, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gna), null, q_pipe);
-    try submitV5Dense(self, rk, rk.scratch.gdn_out.va, gw.out, rk.scratch.sub_out.va, m_tot, H, false);
+    if (gw.out.desc0.rot_in == 128 and vdim <= 4096 and d_v == 128 and gw.out.desc0.k_cols == vdim) {
+        const gnfa = abi.Hix2Qwen4GdnNormGateFwhtArgs{
+            .y_raw_va = rk.scratch.gdn_y_raw.va,
+            .z_va = rk.scratch.gdn_z.va,
+            .norm_w_va = gw.norm.va,
+            .inv_col_scale_va = gw.out.desc0.inv_col_scale_va,
+            .out_i8_va = rk.scratch.x_i8.va,
+            .out_sc_va = rk.scratch.x_sc.va,
+            .m_tokens = m_tot,
+            .num_v_heads = h_v,
+            .head_dim = d_v,
+            .output_gate_type = @backingInt(mc.output_gate_type),
+            .col_off = gw.out.desc0.col_off,
+            .seed = abi.HIX2_SEED_COL,
+            .eps = mc.rms_norm_eps,
+            .pad = 0,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.gdn_norm_gate_fwht, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gnfa), null, q_pipe);
+        try submitV5DenseMatmul(self, rk, rk.scratch.x_i8.va, rk.scratch.x_sc.va, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
+        try submitV5Unrot(self, rk, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
+    } else {
+        const gna = abi.Hix2Qwen4GdnNormGateArgs{
+            .y_raw_va = rk.scratch.gdn_y_raw.va,
+            .z_va = rk.scratch.gdn_z.va,
+            .norm_w_va = gw.norm.va,
+            .out_va = rk.scratch.gdn_out.va,
+            .m_tokens = m_tot,
+            .num_v_heads = h_v,
+            .head_dim = d_v,
+            .output_gate_type = @backingInt(mc.output_gate_type),
+            .eps = mc.rms_norm_eps,
+            .pad = 0,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.gdn_norm_gate, .{ h_v, m_tot, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gna), null, q_pipe);
+        try submitV5Dense(self, rk, rk.scratch.gdn_out.va, gw.out, rk.scratch.sub_out.va, m_tot, H, false);
+    }
 }
 
 pub fn submitLayerQsa(
