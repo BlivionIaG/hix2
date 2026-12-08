@@ -2683,14 +2683,25 @@ pub const ContinuousBatchEngine = struct {
                 const solo_sl = &self.slots[solo_si];
                 try self.m.bindPersistentSeq(solo_si);
                 try self.m.startPersistentWorker(self.q, &self.sig, self.bk.decode_megakernel);
-                const need_w_logits = (solo_sl.sampling.temperature > 0.0);
-                const m_db = try self.m.submitRingDecodeStepOpt(solo_si, solo_sl.seq_pos, solo_sl.last_tok, self.kv_mode, self.dense_mode, false, decode.SOFTCAP, need_w_logits);
+                const sp = solo_sl.sampling;
+                const do_gpu_sample = (sp.temperature > 0.0 and sp.top_k != 1);
+                const rand_u01: f32 = if (do_gpu_sample) @floatCast(util.sampling.nextPrngU01(&self.prng_state, sp.seed)) else 0.0;
+                const m_db = try self.m.submitRingDecodeStepEx(
+                    solo_si,
+                    solo_sl.seq_pos,
+                    solo_sl.last_tok,
+                    self.kv_mode,
+                    self.dense_mode,
+                    false,
+                    decode.SOFTCAP,
+                    false,
+                    if (do_gpu_sample) sp.temperature else 0.0,
+                    sp.top_p,
+                    sp.top_k,
+                    rand_u01,
+                );
                 const m_out = try self.m.waitRingDecodeStep(m_db);
-                var final_tok = m_out.token_id;
-                if (need_w_logits) {
-                    const raw_l = @as([*]const f32, @ptrCast(@alignCast(self.m.out_logits_host_buf.host_ptr.?)))[0..self.m.vocab_size];
-                    final_tok = self.sampleFromLogits(raw_l, solo_sl.sampling, true);
-                }
+                const final_tok = m_out.token_id;
                 self.total_megakernel_steps += 1;
                 self.total_decode_steps += 1;
                 if (solo_sl.in_use) {

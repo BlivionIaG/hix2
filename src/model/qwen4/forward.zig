@@ -1928,6 +1928,9 @@ pub fn forwardMegakernelStep(self: anytype, it: types.BatchSeqItem, out_tok: *u3
     }
     const seq_len_total: u32 = it.pos_start + 1;
     const use_sparse: bool = (seq_len_total > mc.indexer_budget);
+    const sp = it.sampling;
+    const do_gpu_sample = (sp.temperature > 0.0 and sp.top_k != 1);
+    const rand_u01: f32 = if (do_gpu_sample) @floatCast(util.sampling.randU01FromSeed(sp.seed, it.sl.generated_count)) else 0.0;
     const step_seq = try mw.submitStep(
         it.tokens[0],
         it.pos_start,
@@ -1936,6 +1939,11 @@ pub fn forwardMegakernelStep(self: anytype, it: types.BatchSeqItem, out_tok: *u3
         use_sparse,
         mc.final_logit_softcapping,
         it.sl.rope_delta,
+        @backingInt(self.cfg.kv_mode),
+        if (do_gpu_sample) sp.temperature else 0.0,
+        sp.top_p,
+        sp.top_k,
+        rand_u01,
     );
     const res = try mw.waitStep(step_seq);
     if (ple_async_active) {
@@ -1961,8 +1969,7 @@ pub fn forwardBatch(
         items.len == 1 and
         items[0].tokens.len == 1 and
         items[0].do_sample and
-        self.w.expert_pager == null and
-        !(items[0].sampling.temperature > 0.0))
+        self.w.expert_pager == null)
     {
         try forwardMegakernelStep(self, items[0], &out_tokens[0]);
         return;

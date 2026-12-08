@@ -353,6 +353,34 @@ __device__ __forceinline__ void hix2_kv_quant_group32_write(
     }
 }
 
+__device__ __forceinline__ uint32_t hix2_block256_exc_scan_u32(
+    uint32_t val,
+    uint32_t tid,
+    uint32_t* s_wave_Scratch8,
+    uint32_t* out_total) {
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5;
+    uint32_t w_inc = val;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t up = static_cast<uint32_t>(__shfl_up(static_cast<int>(w_inc), off, HIX2_WAVE_SIZE));
+        if (lane >= static_cast<uint32_t>(off)) w_inc += up;
+    }
+    if (lane == 31u) s_wave_Scratch8[wave] = w_inc;
+    __syncthreads();
+    uint32_t base = 0u;
+    uint32_t total = 0u;
+    #pragma unroll
+    for (uint32_t w = 0u; w < 8u; ++w) {
+        const uint32_t wt = s_wave_Scratch8[w];
+        if (w < wave) base += wt;
+        total += wt;
+    }
+    __syncthreads();
+    if (out_total != nullptr) *out_total = total;
+    return base + w_inc - val;
+}
+
 template <typename KeyFn>
 __device__ __forceinline__ uint32_t hix2_radix_select_u32_256(
     KeyFn key_fn,
@@ -368,6 +396,7 @@ __device__ __forceinline__ uint32_t hix2_radix_select_u32_256(
     }
     __syncthreads();
 
+    const uint32_t lane = tid & 31u;
     uint32_t rem_k = top_k;
     uint32_t prefix = 0u;
     for (int pass = 0; pass < 4; ++pass) {
@@ -376,28 +405,41 @@ __device__ __forceinline__ uint32_t hix2_radix_select_u32_256(
         s_hist[tid] = 0u;
         __syncthreads();
 
-        for (uint32_t i = tid; i < n; i += 256u) {
-            const uint32_t key = key_fn(i);
-            if ((key & mask) == prefix) {
-                const uint32_t bkt = (key >> shift) & 0xFFu;
-                atomicAdd(&s_hist[bkt], 1u);
+        const uint32_t n_round = (n + 255u) & ~255u;
+        for (uint32_t i = tid; i < n_round; i += 256u) {
+            bool match = false;
+            uint32_t bkt = 0u;
+            if (i < n) {
+                const uint32_t key = key_fn(i);
+                match = ((key & mask) == prefix);
+                bkt = (key >> shift) & 0xFFu;
+            }
+            uint32_t pending = static_cast<uint32_t>(__ballot(match ? 1 : 0));
+            while (pending != 0u) {
+                const uint32_t lead = static_cast<uint32_t>(__ffs(static_cast<int>(pending)) - 1);
+                const uint32_t target = static_cast<uint32_t>(
+                    __shfl(static_cast<int>(bkt), static_cast<int>(lead), HIX2_WAVE_SIZE));
+                const uint32_t eq_mask = static_cast<uint32_t>(__ballot((match && bkt == target) ? 1 : 0));
+                if (lane == lead) {
+                    atomicAdd(&s_hist[target], static_cast<uint32_t>(__popc(eq_mask)));
+                }
+                pending &= ~eq_mask;
             }
         }
         __syncthreads();
 
-        if (tid == 0u) {
-            uint32_t acc = 0u;
-            uint32_t chosen = 0u;
-            for (int bkt = 255; bkt >= 0; --bkt) {
-                const uint32_t c = s_hist[bkt];
-                if (acc + c >= rem_k) {
-                    chosen = static_cast<uint32_t>(bkt);
-                    *s_prefix_ok = rem_k - acc;
-                    break;
-                }
-                acc += c;
-            }
-            *s_thresh = prefix | (chosen << shift);
+        const uint32_t rev_bkt = 255u - tid;
+        const uint32_t c = s_hist[rev_bkt];
+        __syncthreads();
+        uint32_t total = 0u;
+        const uint32_t exc = hix2_block256_exc_scan_u32(c, tid, s_hist, &total);
+        const uint32_t inc = exc + c;
+        if (exc < rem_k && inc >= rem_k) {
+            *s_thresh = prefix | (rev_bkt << shift);
+            *s_prefix_ok = rem_k - exc;
+        } else if (tid == 255u && inc < rem_k) {
+            *s_thresh = prefix;
+            *s_prefix_ok = 0u;
         }
         __syncthreads();
         prefix = *s_thresh;
@@ -421,42 +463,33 @@ __device__ __forceinline__ void hix2_radix_topk_compact_u32_256(
         [keys](uint32_t i) { return keys[i]; },
         n, top_k, tid, s_hist, s_prefix_ok, s_thresh);
 
-    const uint32_t chunk = (n + 255u) / 256u;
-    const uint32_t b0 = tid * chunk;
-    const uint32_t b1 = (b0 + chunk < n) ? (b0 + chunk) : n;
     uint32_t local_gt = 0u;
-    for (uint32_t b = b0; b < b1; ++b) {
-        if (keys[b] > thresh) ++local_gt;
-    }
-    s_hist[tid] = local_gt;
-    __syncthreads();
-
-    if (tid == 0u) {
-        uint32_t acc = 0u;
-        for (uint32_t i = 0u; i < 256u; ++i) {
-            const uint32_t cnt = s_hist[i];
-            s_hist[i] = acc;
-            acc += cnt;
-        }
-        *s_gt_count = acc;
-        *out_cnt = top_k;
-    }
-    __syncthreads();
-
-    uint32_t pos_out = s_hist[tid];
-    for (uint32_t b = b0; b < b1; ++b) {
-        if (keys[b] > thresh && pos_out < top_k) {
-            out_idx[pos_out++] = b;
+    uint32_t local_eq = 0u;
+    for (uint32_t i = tid; i < n; i += 256u) {
+        const uint32_t k = keys[i];
+        if (k > thresh) {
+            ++local_gt;
+        } else if (k == thresh) {
+            ++local_eq;
         }
     }
+
+    uint32_t total_gt = 0u;
+    uint32_t total_eq = 0u;
+    uint32_t gt_pos = hix2_block256_exc_scan_u32(local_gt, tid, s_hist, &total_gt);
+    uint32_t eq_pos = total_gt + hix2_block256_exc_scan_u32(local_eq, tid, s_hist, &total_eq);
+    if (tid == 0u) {
+        *s_gt_count = total_gt;
+        *out_cnt = (total_gt + total_eq < top_k) ? (total_gt + total_eq) : top_k;
+    }
     __syncthreads();
 
-    if (tid == 0u) {
-        uint32_t cursor = *s_gt_count;
-        for (uint32_t b = 0u; b < n && cursor < top_k; ++b) {
-            if (keys[b] == thresh) {
-                out_idx[cursor++] = b;
-            }
+    for (uint32_t i = tid; i < n; i += 256u) {
+        const uint32_t k = keys[i];
+        if (k > thresh) {
+            if (gt_pos < top_k) out_idx[gt_pos++] = i;
+        } else if (k == thresh) {
+            if (eq_pos < top_k) out_idx[eq_pos++] = i;
         }
     }
 }

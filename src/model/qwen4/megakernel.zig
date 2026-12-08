@@ -542,6 +542,11 @@ pub const Qwen4MegaWorker = struct {
         use_sparse: bool,
         softcap: f32,
         rope_delta: i32,
+        kv_mode: u32,
+        temperature: f32,
+        top_p: f32,
+        top_k: u32,
+        rand_u01: f32,
     ) !u64 {
         if (!self.worker_active) return error.WorkerNotStarted;
         const pkt: *volatile abi.Hix2Qwen4StepPacket = @ptrCast(@alignCast(self.pkt_buf.host_ptr.?));
@@ -552,6 +557,11 @@ pub const Qwen4MegaWorker = struct {
         pkt.use_sparse = if (use_sparse) 1 else 0;
         pkt.softcap = softcap;
         pkt.rope_delta = rope_delta;
+        pkt.kv_mode = kv_mode;
+        pkt.temperature = temperature;
+        pkt.top_p = top_p;
+        pkt.top_k = top_k;
+        pkt.rand_u01 = rand_u01;
         @atomicStore(u32, @as(*u32, @ptrCast(@volatileCast(&pkt.cmd))), abi.HIX2_QWEN4_STEP_CMD_RUN, .release);
 
         const seq = self.next_seq;

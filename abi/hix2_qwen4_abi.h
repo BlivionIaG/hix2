@@ -524,7 +524,12 @@ struct Hix2Qwen4StepPacket {
     uint32_t use_sparse;
     float softcap;
     int32_t rope_delta;
-    uint32_t pad_cl0[6];
+    float temperature;
+    float top_p;
+    float rand_u01;
+    uint32_t top_k;
+    uint32_t kv_mode; /* 0 = HIX2_KV_MODE_FP16, 1 = HIX2_KV_MODE_INT8_PER32 */
+    uint32_t pad_cl0;
     /* Cacheline 1 (64 bytes): GPU -> Host completion & outputs */
     uint64_t complete_seq;
     uint64_t step_cycles;

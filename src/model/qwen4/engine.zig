@@ -509,7 +509,6 @@ pub const Qwen4Engine = struct {
         if (tp_world == 1 and
             cfg.enable_megakernel and
             eng.w.expert_pager == null and
-            cfg.kv_mode == .fp16 and
             eng.qsa_ws == null and
             cfg.qsa_ws_indexer_budget_override == 0)
         {
