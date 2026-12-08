@@ -211,6 +211,11 @@ pub const Qwen4Engine = struct {
                 eff_cfg.enable_megakernel = false;
             }
         }
+        if (std.c.getenv("HIX2_QWEN4_NO_GRAPHS")) |raw| {
+            if (std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")) {
+                eff_cfg.enable_graphs = false;
+            }
+        }
         const auto_mixed_chunk: u32 = if (device.simdCount(0) >= 160) 64 else 32;
         var mixed_chunk: u32 = if (eff_cfg.mixed_prefill_chunk > 0) eff_cfg.mixed_prefill_chunk else auto_mixed_chunk;
         if (std.c.getenv("HIX2_QWEN4_MIXED_PREFILL_CHUNK")) |raw| {

@@ -149,6 +149,7 @@ pub const DeviceHAL = struct {
         ) Error!void,
         flushQueue: *const fn (ctx: *anyopaque, q: QueueHandle) void,
         submitBarrier: *const fn (ctx: *anyopaque, q: QueueHandle, deps: []const Signal, signal: ?*Signal) Error!void,
+        submitBarrierEx: ?*const fn (ctx: *anyopaque, q: QueueHandle, deps: []const Signal, signal: ?*Signal, opts: DispatchOpts) Error!void = null,
         waitSignal: *const fn (ctx: *anyopaque, q: QueueHandle, sig: *Signal, timeout_ns: u64) Error!void,
         pollSignal: *const fn (ctx: *anyopaque, sig: *const Signal) bool,
         submitCopyAsync: *const fn (
@@ -306,6 +307,12 @@ pub const DeviceHAL = struct {
         self.vtable.flushQueue(self.ctx, q);
     }
     pub fn submitBarrier(self: DeviceHAL, q: QueueHandle, deps: []const Signal, signal: ?*Signal) Error!void {
+        return self.vtable.submitBarrier(self.ctx, q, deps, signal);
+    }
+    pub fn submitBarrierEx(self: DeviceHAL, q: QueueHandle, deps: []const Signal, signal: ?*Signal, opts: DispatchOpts) Error!void {
+        if (self.vtable.submitBarrierEx) |f| {
+            return f(self.ctx, q, deps, signal, opts);
+        }
         return self.vtable.submitBarrier(self.ctx, q, deps, signal);
     }
     pub fn waitSignal(self: DeviceHAL, q: QueueHandle, sig: *Signal, timeout_ns: u64) Error!void {

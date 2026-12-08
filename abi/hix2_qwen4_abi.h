@@ -429,6 +429,23 @@ struct Hix2Qwen4GdnNormGateArgs {
     uint32_t pad;
 };
 
+struct Hix2Qwen4GdnNormGateFwhtArgs {
+    uint64_t y_raw_va;
+    uint64_t z_va;
+    uint64_t norm_w_va;
+    uint64_t inv_col_scale_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint32_t m_tokens;
+    uint32_t num_v_heads;
+    uint32_t head_dim;
+    uint32_t output_gate_type;
+    uint32_t col_off;
+    uint32_t seed;
+    float eps;
+    uint32_t pad;
+};
+
 struct Hix2Qwen4QsaAttnSplitArgs {
     uint64_t q_va;
     uint64_t kv_pool_va;
@@ -736,6 +753,7 @@ static_assert(sizeof(struct Hix2Qwen4HcUpGateMixArgs) == 56, "Hix2Qwen4HcUpGateM
 static_assert(sizeof(struct Hix2Qwen4MoeHcCombineArgs) == 80, "Hix2Qwen4MoeHcCombineArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnRecurrenceArgs) == 88, "Hix2Qwen4GdnRecurrenceArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnNormGateArgs) == 56, "Hix2Qwen4GdnNormGateArgs size");
+static_assert(sizeof(struct Hix2Qwen4GdnNormGateFwhtArgs) == 80, "Hix2Qwen4GdnNormGateFwhtArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaAttnSplitArgs) == 112, "Hix2Qwen4QsaAttnSplitArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaAttnReduceArgs) == 48, "Hix2Qwen4QsaAttnReduceArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaTailWarmupArgs) == 56, "Hix2Qwen4QsaTailWarmupArgs size");

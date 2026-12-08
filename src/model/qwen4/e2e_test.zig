@@ -1309,7 +1309,11 @@ pub fn runRealQwen4SuiteTp(
         if (i > 0) try out.print(",", .{});
         try out.print("{d}", .{tid});
     }
-    try out.print("] text=\"{s}\"\n", .{dec_gen1 orelse "<no-tokenizer>"});
+    try out.print("]", .{});
+    if (eng.graph_captures > 0 or eng.graph_hits > 0) {
+        try out.print(" graph_captures={d} graph_hits={d}", .{ eng.graph_captures, eng.graph_hits });
+    }
+    try out.print(" text=\"{s}\"\n", .{dec_gen1 orelse "<no-tokenizer>"});
     try out.flush();
 
     // 2. Chunked prefill parity ([0..split], [split..]) on slot 1
