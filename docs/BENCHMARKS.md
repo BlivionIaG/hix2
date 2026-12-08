@@ -3,7 +3,7 @@
 Measured on AMD **Radeon PRO V620 (`gfx1030`)**, **RX 7900 XTX (`gfx1100`)**, and **x86_64 CPU SIMD (`AVX2`)**.
 All GPU runs use zero-ROCm `/dev/kfd` usermode AQL queues (`zero_rocm_maps=true`, `wave=32`, `scratch=0B`, `kfd_evicted_ms_delta=0 ms`). See [docs/MANUAL.md](MANUAL.md) for CLI syntax and [docs/ARCHITECTURE.md](ARCHITECTURE.md) for design details.
 
-- **Radeon PRO V620 (`gfx1030`):** 72 CUs / 144 SIMDs, 128 MiB Infinity Cache (L3), 512 GB/s peak HBM2e (`par1-cs25` PEX88096 topology), VCN 3.0.
+- **Radeon PRO V620 (`gfx1030`):** 72 CUs / 144 SIMDs, 128 MiB Infinity Cache (L3), 512 GB/s peak GDDR6 (`par1-cs25` PEX88096 topology), VCN 3.0.
 - **RX 7900 XTX (`gfx1100`):** >=96 CUs, 96 MiB L3 (`192.168.1.133`), VCN 4.0, Wave32 WMMA prefill and ViT.
 - **CPU SIMD (`--backend cpu`):** EPYC 7K62 (`AVX2`) and Ryzen 7 5800X3D (`AVX2`).
 
@@ -35,7 +35,17 @@ flowchart LR
 
 GPU sampling and `int8_per32` KV attention execute inside the persistent Wave32 megakernel (`hix2 serve`).
 
-### Live Server Decode (`Qwen4-35B-A3B-HI2-4bpw`)
+### Decode Roofline & Batched Serve (`PR #64` / `perf/qwen4-aql-ring`)
+
+| Workload | Branch / Commit | V620 (`gfx1030`) | RX 7900 XTX (`gfx1100`) | Notes |
+|---|---|---:|---:|---|
+| Megakernel `c=1` decode (`T=0`) | `PR #64` (`5ba8022`) | **`84.78 tok/s`** (`11.80 ms/tok`, `55.6%` peak BW) | **`150.37 tok/s`** (`6.65 ms/tok`, `52.6%` peak BW) | `diffs=0/34`, `rel_l2=0.000e0`, `evicted=0 ms` |
+| Concurrent serve `c=2` | `PR #64` (`ad0a7eb`) | **`102.5 tok/s`** (`+31.7%`) | **`150.7 tok/s`** (`+38.3%`) | Batched decode |
+| Concurrent serve `c=4` | `PR #64` (`ad0a7eb`) | **`158.7 tok/s`** (`+27.8%`) | **`245.2 tok/s`** (`+40.0%`) | Batched decode |
+| Mixed serve `c=3+1` decode `p99` | `PR #64` (`ad0a7eb`) | `70.93 ms` | `44.58 ms` | Mixed-chunk ITL guard |
+| Non-megakernel AQL graph (`HIX2_QWEN4_NO_MEGA=1`) | `perf/qwen4-aql-ring` (`7b8eb4a`) | `71.10 tok/s` (`14.06 ms/tok`) | `—` | `B=4@16K` graph `1,307.0 tok/s` (`warm_radix` TTFT `83.47 ms`, `30.79x`) |
+
+### Live Server Decode — `main` Baseline (pre-PR #64)
 
 | KV Mode | Context (`L`) | Temp (`T`) | V620 (`gfx1030`) | RX 7900 XTX (`gfx1100`) | Notes |
 |---|---:|---:|---:|---:|---|
@@ -158,7 +168,7 @@ RDNA3 uses Q-split Wave32 WMMA (`28,704 B` LDS, `2 WGs/CU`) with cached L3 split
 
 ## 5. LFM3-Omni
 
-Measured on Radeon PRO V620 (`gfx1030`, 512 GB/s peak HBM2e) with `hix2 bench lfm3`, `hix2 serve`, and `hix2 test lfm3`.
+Measured on Radeon PRO V620 (`gfx1030`, 512 GB/s peak GDDR6) with `hix2 bench lfm3`, `hix2 serve`, and `hix2 test lfm3`.
 
 ### Microbenchmarks & Concurrent Serving (V620)
 

@@ -89,17 +89,18 @@ Subcommands: `serve`, `pack`, `test`, `bench`. CLI flags override env vars; see 
 
 ## Measured Performance
 
-Verified on `main` with `0B` register scratch, `0 ms` KFD evictions, and no ROCm libraries loaded.
+Verified with `0B` register scratch, `0 ms` KFD evictions, and no ROCm libraries loaded.
 
 | Workload | V620 (`gfx1030`) | RX 7900 XTX (`gfx1100`) | Notes |
 |---|---:|---:|---|
-| **Qwen4-35B-A3B (`4bpw`)** decode `L=512` `fp16` KV | `62.07` (`T=0`) / `60.35 tok/s` (`T=0.7`) | `83.18` (`T=0`) / `80.67 tok/s` (`T=0.7`) | GPU sampling |
-| **Qwen4-35B-A3B (`4bpw`)** decode `int8` KV `T=0` | `57.55` (`4K`) / `52.56 tok/s` (`98K`) | `76.79` (`4K`) / `69.49 tok/s` (`98K`) | `0/34` diffs |
+| **Qwen4-35B-A3B (`4bpw`)** decode `c=1` (`T=0`) | **`84.78 tok/s`** (`11.80 ms/tok`) | **`150.37 tok/s`** (`6.65 ms/tok`) | PR #64 megakernel, `0/34` diffs (`main`: `62.07` / `83.18`) |
+| **Qwen4-35B-A3B (`4bpw`)** serve `c=2 / c=4` | **`102.5 / 158.7 tok/s`** | **`150.7 / 245.2 tok/s`** | PR #64 batched decode |
+| **Qwen4-35B-A3B (`4bpw`)** decode `int8` KV `T=0` | `57.55` (`4K`) / `52.56 tok/s` (`98K`) | `76.79` (`4K`) / `69.49 tok/s` (`98K`) | `main`, `0/34` diffs |
 | **Inkling-2-Mini (`3.5bpw`)** decode `L=512` `T=0.7` | `56.71 tok/s` | `97.75 tok/s` | `42.03` / `64.04 tok/s` at `98K` `int8` KV |
-| **Inkling-2-Mini (`3.5bpw`)** `TP=1 / 2 / 4` `2K` | `44.2` / `52.1` / `57.8 tok/s` | — | `24.7` / `13.3` / `7.6 GiB` per GPU |
+| **Inkling-2-Mini (`3.5bpw`)** `TP=1 / 2 / 4` `2K` | `44.2` / `52.1` / `57.8 tok/s` | — | `24.1` / `13.0` / `7.4 GiB` per GPU |
 | **Inkling-2-Mini** `128K` shared-prefix `c=8` | `66.30 tok/s` `fp16` / `65.15` `i8` | `75.77 tok/s` `fp16` / `74.55` `i8` | L3 multi-query attention |
 | **Prefill / Attention** `128K` attn & 48v prefill | `38.265 ms`; `1,990.6 tok/s` (`1K`) | `28.365 ms` (`29.02 TF`); `2,741.5 tok/s` (`16K`) | `fp16` |
-| **LFM3-Omni** `1K` ctx & serving | `7,866 tok/s` prefill; `91.2 tok/s` decode | — | `c=8`: `70.8 tok/s/req`; speech `3.11x` RT |
+| **LFM3-Omni** `1K` ctx & serving | `7,866 tok/s` prefill; `91.5 tok/s` decode | — | `c=8`: `71.0 tok/s/req`; speech `3.11x` RT |
 | **DSpark Speculative Draft** `32K` vocab `K=2..7` | `2.774–3.199 ms` (`2K`) / `8.621–9.028 ms` (`128K`) | — | Lossless greedy |
 | **Vision & VCN 3.0** `640×640` JPEG + 23L ViT | `0.64 ms` VCN (`2.79x` vs PNG); `52.48 ms` ViT | Qwen4 ViT `cos=0.999994` | Zero-copy `dma-buf` |
 | **CPU SIMD (`AVX2`)** `Vektor-1-132M` | `209.17 tok/s` (EPYC) / `216.29 tok/s` (5800X3D, 8T) | — | No GPU |
