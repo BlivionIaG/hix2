@@ -812,6 +812,6 @@ void hix2_sample_logits_f32(Hix2SampleLogitsArgs args) {
     const uint32_t tok = hix2_sample_logits_block256<true>(
         reinterpret_cast<G_PTR(float)>(args.logits_va),
         args.vocab_size, args.softcap, args.temperature, args.top_p,
-        args.top_k, args.rand_u01, tid, sm);
+        args.top_k, args.rand_u01, tid, &sm);
     if (tid == 0u) *reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va) = tok;
 }

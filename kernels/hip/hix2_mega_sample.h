@@ -38,7 +38,7 @@ __device__ __forceinline__ void hix2_sample_wave_reduce_step(float& bv, uint32_t
     mv = fminf(mv, hix2_shfl_xor_f32<Mask>(mv));
 }
 
-template <bool ApplySoftcapSanitize = true>
+template <bool ApplySoftcapSanitize = true, typename SmemPtrT = Hix2SampleSmem*>
 __device__ __forceinline__ uint32_t hix2_sample_logits_block256(
     G_PTR(float) logits,
     uint32_t n,
@@ -48,7 +48,8 @@ __device__ __forceinline__ uint32_t hix2_sample_logits_block256(
     uint32_t top_k,
     float rand_u01,
     uint32_t tid,
-    Hix2SampleSmem& sm) {
+    SmemPtrT sm_ptr) {
+    auto& sm = *sm_ptr;
     if (n == 0u) return 0u;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -325,4 +326,17 @@ __device__ __forceinline__ uint32_t hix2_sample_logits_block256(
     }
     __syncthreads();
     return sm.s_out_tok;
+}
+
+static __device__ __attribute__((noinline)) uint32_t hix2_mega_sample_logits_ni(
+    G_PTR(float) logits,
+    uint32_t n,
+    float temperature,
+    float top_p,
+    uint32_t top_k,
+    float rand_u01,
+    Hix2SampleSmem* sm) {
+    return hix2_sample_logits_block256<false>(
+        logits, n, 0.0f, temperature, top_p, top_k, rand_u01,
+        static_cast<uint32_t>(threadIdx.x), sm);
 }

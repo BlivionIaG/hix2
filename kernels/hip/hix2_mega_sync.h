@@ -97,15 +97,10 @@ __device__ __forceinline__ void hix2_mega_barrier_sync(
                 :: "v"(gen), "v"(next_gen) : "memory");
 #endif
         } else {
-            uint32_t spin = 0u;
             while (true) {
                 const uint32_t cur_g = hix2_load_u32_glc(gen);
                 if (static_cast<int32_t>(cur_g - next_gen) >= 0) break;
-                if (++spin > 16u) {
-                    __builtin_amdgcn_s_sleep(1);
-                } else {
-                    __builtin_amdgcn_s_sleep(0);
-                }
+                __builtin_amdgcn_s_sleep(1);
             }
         }
         *lds_gen = next_gen;

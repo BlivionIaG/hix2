@@ -3093,10 +3093,10 @@ void hix2_decode_megakernel(uint64_t state_va) {
             const bool do_sample = (s_loop.temperature > 0.0f && s_loop.top_k != 1u && st->tp_world <= 1u);
             if (do_sample) {
                 const uint32_t vocab_local = (st->vocab_local != 0u) ? st->vocab_local : s_loop.vocab_size;
-                const uint32_t sampled = hix2_sample_logits_block256<false>(
+                const uint32_t sampled = hix2_mega_sample_logits_ni(
                     reinterpret_cast<G_PTR(float)>(st->logits_va),
-                    vocab_local, 0.0f, s_loop.temperature, s_loop.top_p, s_loop.top_k, s_loop.rand_u01,
-                    static_cast<uint32_t>(threadIdx.x), smem.sample);
+                    vocab_local, s_loop.temperature, s_loop.top_p, s_loop.top_k, s_loop.rand_u01,
+                    &smem.sample);
                 if (static_cast<uint32_t>(threadIdx.x) == 0u) {
                     G_PTR(volatile Hix2StepPacket) pkt = reinterpret_cast<G_PTR(volatile Hix2StepPacket)>(st->step_pkt_va);
                     pkt->out_token_id = sampled;
