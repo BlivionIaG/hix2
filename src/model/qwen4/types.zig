@@ -31,7 +31,7 @@ pub const q_par = hal.DispatchOpts{ .barrier = false, .flush_doorbell = false };
 pub const q_sys = hal.DispatchOpts{ .barrier = true, .acquire = .system, .release = .system, .flush_doorbell = false };
 
 pub const GRAPH_MAX_BATCH: usize = 16;
-pub const GRAPH_CACHE_CAP: usize = 16;
+pub const GRAPH_CACHE_CAP: usize = 32;
 pub const GRAPH_KA_CAPACITY: usize = 2 * 1024 * 1024;
 
 pub const Qwen4GraphKey = struct {

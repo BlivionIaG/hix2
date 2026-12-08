@@ -30,12 +30,20 @@ const HSA_PACKET_HEADER_SCRELEASE_SHIFT: u4 = 11;
 const HSA_FENCE_SCOPE_AGENT: u16 = 1;
 const HSA_FENCE_SCOPE_SYSTEM: u16 = 2;
 
-fn buildDispatchHeader(opts: hal.DispatchOpts, acq: hal.FenceScope, rel: hal.FenceScope) u16 {
-    var header: u16 = HSA_PACKET_TYPE_KERNEL_DISPATCH;
+fn buildPacketHeader(pkt_type: u16, opts: hal.DispatchOpts, acq: hal.FenceScope, rel: hal.FenceScope) u16 {
+    var header: u16 = pkt_type;
     if (opts.barrier) header |= @as(u16, 1) << HSA_PACKET_HEADER_BARRIER_SHIFT;
     header |= @as(u16, @backingInt(acq)) << HSA_PACKET_HEADER_SCACQUIRE_SHIFT;
     header |= @as(u16, @backingInt(rel)) << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
     return header;
+}
+
+fn buildDispatchHeader(opts: hal.DispatchOpts, acq: hal.FenceScope, rel: hal.FenceScope) u16 {
+    return buildPacketHeader(HSA_PACKET_TYPE_KERNEL_DISPATCH, opts, acq, rel);
+}
+
+fn buildBarrierHeader(opts: hal.DispatchOpts, acq: hal.FenceScope, rel: hal.FenceScope) u16 {
+    return buildPacketHeader(HSA_PACKET_TYPE_BARRIER_AND, opts, acq, rel);
 }
 
 const QUEUE_PACKETS: u32 = 65536;
@@ -527,6 +535,7 @@ pub const KfdAql = struct {
         .submitKernelEx = submitKernelEx,
         .flushQueue = flushQueue,
         .submitBarrier = submitBarrier,
+        .submitBarrierEx = submitBarrierEx,
         .waitSignal = waitSignal,
         .pollSignal = pollSignal,
         .submitCopyAsync = submitCopyAsync,
@@ -1596,17 +1605,20 @@ pub const KfdAql = struct {
         }
     }
 
-    fn submitBarrier(
+    fn submitBarrierEx(
         ctx: *anyopaque,
         q_handle: hal.QueueHandle,
         deps: []const hal.Signal,
         signal: ?*hal.Signal,
+        opts: hal.DispatchOpts,
     ) hal.Error!void {
         const self = fromCtx(ctx);
         if (q_handle.idx >= self.queues.items.len) return error.InvalidGpu;
         const q = &(self.queues.items[q_handle.idx] orelse return error.InvalidGpu);
 
+        const acq: hal.FenceScope = opts.acquire orelse .system;
         if (q.capture_graph) |g| {
+            const rel: hal.FenceScope = opts.release orelse .none;
             var raw: hal.RawAqlPacket = undefined;
             const pkt: *AqlBarrierPacket = @ptrCast(@alignCast(&raw));
             pkt.reserved0 = 0;
@@ -1616,13 +1628,9 @@ pub const KfdAql = struct {
                 pkt.dep_signal[i] = if (i < deps.len) deps[i].handle_va else 0;
             }
             pkt.completion_signal = 0;
-            var header: u16 = HSA_PACKET_TYPE_BARRIER_AND;
-            header |= @as(u16, 1) << HSA_PACKET_HEADER_BARRIER_SHIFT;
-            header |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCACQUIRE_SHIFT;
-            header |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
-            pkt.header = header;
+            pkt.header = buildBarrierHeader(opts, acq, rel);
             g.packets.append(g.allocator, raw) catch return error.OutOfMemory;
-            g.last_is_barrier_safe = true;
+            g.last_is_barrier_safe = opts.barrier;
             return;
         }
 
@@ -1645,14 +1653,30 @@ pub const KfdAql = struct {
         } else {
             pkt.completion_signal = 0;
         }
-        var header: u16 = HSA_PACKET_TYPE_BARRIER_AND;
-        header |= @as(u16, 1) << HSA_PACKET_HEADER_BARRIER_SHIFT;
-        header |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCACQUIRE_SHIFT;
-        header |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
+        const rel: hal.FenceScope = opts.release orelse if (signal != null) .system else .none;
+        const header = buildBarrierHeader(opts, acq, rel);
         @atomicStore(u16, &pkt.header, header, .release);
 
-        q.seen_host_gen = self.host_write_gen.load(.acquire);
-        flushQueuePtr(q);
+        if (acq == .system) {
+            q.seen_host_gen = self.host_write_gen.load(.acquire);
+        }
+        if (opts.flush_doorbell or signal != null or (q.write_idx - q.last_flushed_idx) >= 64) {
+            flushQueuePtr(q);
+        }
+    }
+
+    fn submitBarrier(
+        ctx: *anyopaque,
+        q_handle: hal.QueueHandle,
+        deps: []const hal.Signal,
+        signal: ?*hal.Signal,
+    ) hal.Error!void {
+        return submitBarrierEx(ctx, q_handle, deps, signal, .{
+            .barrier = true,
+            .acquire = .system,
+            .release = if (signal != null) .system else .none,
+            .flush_doorbell = true,
+        });
     }
 
     fn waitSignal(ctx: *anyopaque, q_handle: hal.QueueHandle, sig: *hal.Signal, timeout_ns: u64) hal.Error!void {
@@ -2039,4 +2063,11 @@ test "buildDispatchHeader encodes barrier and fence scopes" {
     try std.testing.expectEqual(@as(u16, 2 | (1 << 8) | (1 << 9) | (1 << 11)), h_agent);
     const h_nobar = buildDispatchHeader(.{ .barrier = false }, .none, .system);
     try std.testing.expectEqual(@as(u16, 2 | (0 << 8) | (0 << 9) | (2 << 11)), h_nobar);
+}
+
+test "buildBarrierHeader encodes barrier and fence scopes" {
+    const h_none = buildBarrierHeader(.{ .barrier = false }, .none, .none);
+    try std.testing.expectEqual(@as(u16, 3), h_none);
+    const h_sys_acq = buildBarrierHeader(.{ .barrier = true }, .system, .none);
+    try std.testing.expectEqual(@as(u16, 3 | (1 << 8) | (2 << 9)), h_sys_acq);
 }

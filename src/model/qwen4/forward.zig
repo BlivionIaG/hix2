@@ -997,16 +997,19 @@ pub fn submitLayerPle(
     const HCH: u32 = HC * H;
     const ple_e_base_va = if (ple_async_active) self.ple_worker.ple_stage_vas[rk.rank][ple_buf_used] else rk.scratch.ple_e.va;
     const ple_e_va: u64 = ple_e_base_va + @as(u64, lw.ple_idx) * @as(u64, ple_e_stride);
-    var key_opts = q_pipe;
-    var val_opts = q_par;
+    const key_opts = q_pipe;
+    const val_opts = q_par;
     if (ple_async_active) {
         const sig_p = self.ple_worker.pleSig(rk.rank, lw.ple_idx);
         const ready_val = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(sig_p.host_ptr.?))), .acquire);
         if (active_capture or ready_val != 0) {
-            try self.device.submitBarrier(rk.q, &.{sig_p}, null);
+            try self.device.submitBarrierEx(rk.q, &.{sig_p}, null, .{
+                .barrier = false,
+                .acquire = .none,
+                .release = .none,
+                .flush_doorbell = false,
+            });
         }
-        key_opts = .{ .barrier = true, .acquire = .system, .flush_doorbell = false };
-        val_opts = .{ .barrier = false, .acquire = .system, .flush_doorbell = false };
     }
     try submitDenseEx(self, rk, ple_e_va, pw.key_proj.va, rk.scratch.ple_key.va, m_tot, HCH, mc.ple_embed_dim, key_opts);
     try submitDenseEx(self, rk, ple_e_va, pw.value_proj.va, rk.scratch.ple_val.va, m_tot, H, mc.ple_embed_dim, val_opts);
