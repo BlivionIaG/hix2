@@ -151,6 +151,18 @@ struct Hix2Qwen4PleConvAddArgs {
     uint32_t pad;
 };
 
+struct Hix2Qwen4PleKvProjArgs {
+    uint64_t x_va;
+    uint64_t key_w_va;
+    uint64_t val_w_va;
+    uint64_t key_out_va;
+    uint64_t val_out_va;
+    uint32_t m_tokens;
+    uint32_t key_rows;
+    uint32_t val_rows;
+    uint32_t k_cols;
+};
+
 struct Hix2Qwen4GdnConvSiluArgs {
     uint64_t qkv_io_va;
     uint64_t conv_w_va;
@@ -739,6 +751,7 @@ static_assert(sizeof(struct Hix2Qwen4HcGateMixArgs) == 40, "Hix2Qwen4HcGateMixAr
 static_assert(sizeof(struct Hix2Qwen4HcCombineArgs) == 40, "Hix2Qwen4HcCombineArgs size");
 static_assert(sizeof(struct Hix2Qwen4PleGateArgs) == 80, "Hix2Qwen4PleGateArgs size");
 static_assert(sizeof(struct Hix2Qwen4PleConvAddArgs) == 64, "Hix2Qwen4PleConvAddArgs size");
+static_assert(sizeof(struct Hix2Qwen4PleKvProjArgs) == 56, "Hix2Qwen4PleKvProjArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnConvSiluArgs) == 40, "Hix2Qwen4GdnConvSiluArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnStepArgs) == 104, "Hix2Qwen4GdnStepArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaPrepArgs) == 128, "Hix2Qwen4QsaPrepArgs size");

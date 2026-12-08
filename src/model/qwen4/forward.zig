@@ -1012,16 +1012,38 @@ pub fn submitLayerPle(
             });
         }
     }
-    try submitDenseEx(self, rk, ple_e_va, pw.key_proj.va, rk.scratch.ple_key.va, m_tot, HCH, mc.ple_embed_dim, key_opts);
-    if (graph_cap) |gc| {
-        if (ple_async_active and m_tot <= 32) {
-            try gc.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2DenseGemvArgs, "x_va"), .ple_e_va_u64);
+    const ple_dim: u32 = mc.ple_embed_dim;
+    if (m_tot <= 4 and (ple_dim & 7) == 0 and @as(u64, m_tot) * (ple_dim >> 3) <= 256) {
+        const pkva = abi.Hix2Qwen4PleKvProjArgs{
+            .x_va = ple_e_va,
+            .key_w_va = pw.key_proj.va,
+            .val_w_va = pw.value_proj.va,
+            .key_out_va = rk.scratch.ple_key.va,
+            .val_out_va = rk.scratch.ple_val.va,
+            .m_tokens = m_tot,
+            .key_rows = HCH,
+            .val_rows = H,
+            .k_cols = ple_dim,
+        };
+        const ple_grid_x: u32 = @min((HCH + H + 7) / 8, @as(u32, 128));
+        try self.device.submitKernelEx(rk.q, rk.k.ple_kv_proj, .{ ple_grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pkva), null, q_pipe);
+        if (graph_cap) |gc| {
+            if (ple_async_active and m_tot <= 32) {
+                try gc.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2Qwen4PleKvProjArgs, "x_va"), .ple_e_va_u64);
+            }
         }
-    }
-    try submitDenseEx(self, rk, ple_e_va, pw.value_proj.va, rk.scratch.ple_val.va, m_tot, H, mc.ple_embed_dim, val_opts);
-    if (graph_cap) |gc| {
-        if (ple_async_active and m_tot <= 32) {
-            try gc.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2DenseGemvArgs, "x_va"), .ple_e_va_u64);
+    } else {
+        try submitDenseEx(self, rk, ple_e_va, pw.key_proj.va, rk.scratch.ple_key.va, m_tot, HCH, ple_dim, key_opts);
+        if (graph_cap) |gc| {
+            if (ple_async_active and m_tot <= 32) {
+                try gc.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2DenseGemvArgs, "x_va"), .ple_e_va_u64);
+            }
+        }
+        try submitDenseEx(self, rk, ple_e_va, pw.value_proj.va, rk.scratch.ple_val.va, m_tot, H, ple_dim, val_opts);
+        if (graph_cap) |gc| {
+            if (ple_async_active and m_tot <= 32) {
+                try gc.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2DenseGemvArgs, "x_va"), .ple_e_va_u64);
+            }
         }
     }
 
@@ -1621,9 +1643,7 @@ pub fn submitLayerMoe(
                 .pad2 = 0,
             };
             try self.device.submitKernelEx(rk.q, rk.k.router_select, .{ m_tot, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
-            if (!early_fwht_w13[r]) {
-                try advanceSharedExpert(self, rk, &sh_states[r], lw.moe, m_tot, q_par);
-            }
+            try advanceSharedExpert(self, rk, &sh_states[r], lw.moe, m_tot, q_par);
         } else {
             const ra = abi.Hix2Qwen4RouterTopk8Args{
                 .x_va = rk.scratch.blk_in.va,
