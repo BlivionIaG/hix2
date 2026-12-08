@@ -1591,12 +1591,17 @@ pub const Qwen4Engine = struct {
                     sw.num_blocks + 1
                 else blk: {
                     const peek_tok = self.waiting.items[0].prompt_tokens;
-                    if (self.radix) |*rt| {
-                        const probe_end = if (peek_tok.len > 1) peek_tok.len - 1 else peek_tok.len;
-                        _ = rt.matchPrefix(peek_tok[0..probe_end]);
+                    var reusable_blks: usize = 0;
+                    if (self.waiting.items[0].vis_emb.len == 0 and self.waiting.items[0].mrope_pos.len == 0 and peek_tok.len > 1) {
+                        if (self.radix) |*rt| {
+                            const probe = rt.matchPrefix(peek_tok[0 .. peek_tok.len - 1]);
+                            if (probe.snapshot_slot != null) {
+                                reusable_blks = probe.vram_snapshot_blocks;
+                            }
+                        }
                     }
                     const full_blks = (peek_tok.len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
-                    break :blk @max(@as(usize, 1), full_blks);
+                    break :blk @max(@as(usize, 1), full_blks -| reusable_blks);
                 };
                 var free_now = kp.freeBlocksRemaining(0);
                 if (free_now < need_blks) {
@@ -1678,9 +1683,10 @@ pub const Qwen4Engine = struct {
                             const probe = rt.matchPrefix(wr.prompt_tokens[0..probe_len]);
                             if (probe.snapshot_slot != null and probe.snapshot_tokens > 0 and probe.snapshot_tokens <= probe_len) {
                                 const max_blks = probe.snapshot_tokens / RadixMod.BLOCK_SIZE;
+                                const promo_blks = max_blks -| probe.vram_snapshot_blocks;
                                 const m_res = if (self.kv_offload) |*kvo| blk: {
-                                    if (max_blks > kp.freeBlocksRemaining(0)) {
-                                        _ = try self.ensureKvBudgetForSlot(max_blks, sl.slot_idx);
+                                    if (promo_blks > kp.freeBlocksRemaining(0)) {
+                                        _ = try self.ensureKvBudgetForSlot(promo_blks, sl.slot_idx);
                                     }
                                     const prom_before = kvo.stats.promotions_h2d;
                                     const res = try rt.bindPrefixWithOffload(kp, kvo, self.q, sl.slot_idx, wr.prompt_tokens[0..probe.snapshot_tokens], max_blks);
