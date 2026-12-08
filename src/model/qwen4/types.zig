@@ -488,10 +488,15 @@ pub fn computeWeightVramBytesTp(
             (std.mem.endsWith(u8, ent.name, ".moe.w13.hi2v5blob") or std.mem.endsWith(u8, ent.name, ".moe.w2.hi2v5blob"));
         if (!is_routed_moe) {
             const raw_len: usize = @intCast(ent.byte_len);
-            const eff_len: usize = if (w > 1 and isEntryShardedForTp(ent.name, shard_qsa_kv))
-                (raw_len + w - 1) / w + 65536
-            else
-                raw_len;
+            const eff_len: usize = if (w > 1 and isEntryShardedForTp(ent.name, shard_qsa_kv)) blk: {
+                const shard_overhead: usize = if (std.mem.endsWith(u8, ent.name, ".moe.w2.hi2v5blob"))
+                    @as(usize, n_routed_experts) * 16384 + 65536
+                else if (std.mem.endsWith(u8, ent.name, ".moe.w13.hi2v5blob"))
+                    @as(usize, n_routed_experts) * 2048 + 65536
+                else
+                    131072;
+                break :blk (raw_len + w - 1) / w + shard_overhead;
+            } else raw_len;
             vram_bytes += std.mem.alignForward(usize, @max(eff_len, 64), 128) + 256;
         }
         if (std.mem.endsWith(u8, ent.name, ".hi2v5blob")) {
@@ -884,4 +889,18 @@ pub fn dedupU32Into(src: []const u32, dst: []u32) usize {
         n += 1;
     }
     return n;
+}
+
+test "computeWeightVramBytesTp reserves per-expert metadata for TP MoE shards" {
+    var w2_name = "L0.moe.w2.hi2v5blob".*;
+    var w13_name = "L0.moe.w13.hi2v5blob".*;
+    const entries = [_]hix2pack.Hix2PackEntry{
+        .{ .name = &w2_name, .dtype = .u8, .ndim = 1, .shape = @splat(0), .data_offset = 0, .byte_len = 8 * 1024 * 1024 },
+        .{ .name = &w13_name, .dtype = .u8, .ndim = 1, .shape = @splat(0), .data_offset = 0, .byte_len = 16 * 1024 * 1024 },
+    };
+    const tp2 = computeWeightVramBytesTp(&entries, 256, false, 2, true);
+    const naive_tp2 = 64 * 1024 + (4 * 1024 * 1024 + 65536 + 256 + 256 * @sizeOf(abi.Hix2Hi2V5Desc) + 256) +
+        (8 * 1024 * 1024 + 65536 + 256 + 256 * @sizeOf(abi.Hix2Hi2V5Desc) + 256);
+    try std.testing.expect(tp2 > naive_tp2);
+    try std.testing.expect(tp2 >= naive_tp2 + 256 * (16384 + 2048));
 }
