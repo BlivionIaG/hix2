@@ -2,6 +2,7 @@
 #include "hix2_fwht.h"
 #include "hix2_hi2_v4.h"
 #include "hix2_mega_sync.h"
+#include "hix2_mega_sample.h"
 #include "hix2_p2p_common.h"
 
 static constexpr int kWave = 32;
@@ -565,9 +566,9 @@ __device__ __forceinline__ G_CPTR(Hix2LayerDesc) uniform_lay(
     return reinterpret_cast<G_CPTR(Hix2LayerDesc)>(lds_uniform_u64(lay_va));
 }
 
-template <bool InvCaches = true>
+template <bool InvVec = true, bool InvSmem = true>
 __device__ __forceinline__ void mega_grid_sync(uint64_t state_va, uint32_t* lds_step_gen) {
-    hix2_mega_grid_sync<Hix2MegaState, InvCaches, HIX2_MEGA_CTAS>(state_va, lds_step_gen);
+    hix2_mega_grid_sync<Hix2MegaState, InvVec, InvSmem, HIX2_MEGA_CTAS>(state_va, lds_step_gen);
 }
 
 __device__ __forceinline__ void mega_p2p_begin_seq(
@@ -1193,6 +1194,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
             float val[kMegaWaves];
             uint32_t idx[kMegaWaves];
         } lm;
+        Hix2SampleSmem sample;
     } smem;
 
     __shared__ struct {
@@ -1215,6 +1217,10 @@ void hix2_decode_megakernel(uint64_t state_va) {
         uint32_t cta;
         uint32_t mega_ctas;
         float softcap;
+        float temperature;
+        float top_p;
+        float rand_u01;
+        uint32_t top_k;
         uint32_t router_ids[8];
     } s_loop;
 
@@ -1249,6 +1255,10 @@ void hix2_decode_megakernel(uint64_t state_va) {
         s_loop.cta = static_cast<uint32_t>(blockIdx.x);
         s_loop.mega_ctas = (mc != 0u) ? mc : HIX2_MEGA_CTAS;
         s_loop.softcap = 0.0f;
+        s_loop.temperature = 0.0f;
+        s_loop.top_p = 1.0f;
+        s_loop.rand_u01 = 0.0f;
+        s_loop.top_k = 0u;
     }
     __syncthreads();
     const uint32_t total_waves = uniform_u32(s_loop.mega_ctas * kMegaWaves);
@@ -1286,6 +1296,10 @@ void hix2_decode_megakernel(uint64_t state_va) {
                     s_loop.vocab_size = pkt->vocab_size;
                     s_loop.capture_taps = pkt->capture_taps;
                     s_loop.softcap = pkt->softcap;
+                    s_loop.temperature = pkt->temperature;
+                    s_loop.top_p = pkt->top_p;
+                    s_loop.rand_u01 = pkt->rand_u01;
+                    s_loop.top_k = pkt->top_k;
                     s_loop.out_logits_va = pkt->out_logits_va;
                     s_loop.taps_bf16_va = pkt->taps_bf16_va;
                     s_loop.n_blocks = 0u;
@@ -2986,7 +3000,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
             mega_grid_sync(state_va, &s_loop.step_gen);
         }
 
-        // 3. LM Head GEMV (Vocab-Parallel across TP ranks) + Softcap(30) + Deterministic Argmax
+        // 3. LM Head GEMV (Vocab-Parallel across TP ranks) + Softcap(30) + Deterministic Argmax / GPU Sample
         {
             MEGA_PHASE_WAVES;
             G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
@@ -2994,12 +3008,16 @@ void hix2_decode_megakernel(uint64_t state_va) {
             const uint32_t vocab_local = (st->vocab_local != 0u) ? st->vocab_local : s_loop.vocab_size;
             const uint32_t vocab_start = st->vocab_start;
             const float softcap = s_loop.softcap;
+            const bool do_sample = (s_loop.temperature > 0.0f && s_loop.top_k != 1u && st->tp_world <= 1u);
+            const bool write_host = (s_loop.out_logits_va != 0ull);
+            const bool write_logits = write_host || do_sample;
+            const bool need_softcap = (softcap > 0.0f) && write_logits;
             const uint32_t u_nv4 = uniform_u32(H >> 3);
             const uint32_t u_row_bytes = uniform_u32(u_nv4 * 16u);
             stage_x_v4(reinterpret_cast<G_CPTR(uint4)>(st->hq_va), u_nv4, smem.gemv.xs4, tid);
             const uint64_t w_base_va = lds_uniform_u64(st->lm_head_w_va);
             const __amdgpu_buffer_rsrc_t lm_rsrc = make_buf_rsrc(w_base_va, vocab_local * u_row_bytes);
-            G_PTR(float) logits_dst = reinterpret_cast<G_PTR(float)>((s_loop.out_logits_va != 0ull) ? s_loop.out_logits_va : st->logits_va);
+            G_PTR(float) logits_dst = reinterpret_cast<G_PTR(float)>(write_host ? s_loop.out_logits_va : st->logits_va);
             const uint32_t n_quads = uniform_u32((vocab_local + 3u) >> 2);
 
             float best_val = -1.0e30f;
@@ -3010,65 +3028,105 @@ void hix2_decode_megakernel(uint64_t state_va) {
                 float a[4];
                 dot2_f16_lds_r4_rsrc<2>(smem.gemv.xs4, lm_rsrc, uniform_u32(r0 * u_row_bytes), u_row_bytes, u_nv4, lane, a[0], a[1], a[2], a[3]);
                 if (lane == 0u) {
+                    float lg[4];
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        float v = need_softcap ? (tanhf(a[j] / softcap) * softcap) : a[j];
+                        if (write_logits && isnan(v)) v = -1.0e30f;
+                        lg[j] = v;
+                    }
+                    if (write_logits && r0 + 3u < vocab_local) {
+                        if (write_host) {
+                            hix2_store_nt_f4(&logits_dst[r0], lg[0], lg[1], lg[2], lg[3]);
+                        } else {
+                            *reinterpret_cast<G_PTR(float4)>(&logits_dst[r0]) = make_float4(lg[0], lg[1], lg[2], lg[3]);
+                        }
+                    }
                     #pragma unroll
                     for (uint32_t j = 0u; j < 4u; ++j) {
                         const uint32_t ri = r0 + j;
                         if (ri < vocab_local) {
-                            const uint32_t ri_global = vocab_start + ri;
-                            const float lg = (softcap > 0.0f) ? (tanhf(a[j] / softcap) * softcap) : a[j];
-                            if (s_loop.out_logits_va != 0ull) {
-                                store_slc_f32(&logits_dst[ri], lg);
+                            if (write_logits && r0 + 3u >= vocab_local) {
+                                if (write_host) {
+                                    store_slc_f32(&logits_dst[ri], lg[j]);
+                                } else {
+                                    logits_dst[ri] = lg[j];
+                                }
                             }
-                            if (lg > best_val || (lg == best_val && ri_global < best_idx)) {
-                                best_val = lg;
-                                best_idx = ri_global;
+                            if (!do_sample) {
+                                const uint32_t ri_global = vocab_start + ri;
+                                const float bv = lg[j];
+                                if (bv > best_val || (bv == best_val && ri_global < best_idx)) {
+                                    best_val = bv;
+                                    best_idx = ri_global;
+                                }
                             }
                         }
                     }
                 }
             }
-            __syncthreads();
-            if (lane == 0u) {
-                smem.lm.val[wave] = best_val;
-                smem.lm.idx[wave] = best_idx;
-            }
-            __syncthreads();
-            if (tid == 0u) {
-                float c_val = smem.lm.val[0];
-                uint32_t c_idx = smem.lm.idx[0];
-                for (uint32_t w = 1u; w < kMegaWaves; ++w) {
-                    if (smem.lm.val[w] > c_val || (smem.lm.val[w] == c_val && smem.lm.idx[w] < c_idx)) {
-                        c_val = smem.lm.val[w];
-                        c_idx = smem.lm.idx[w];
-                    }
+            if (!do_sample) {
+                __syncthreads();
+                if (lane == 0u) {
+                    smem.lm.val[wave] = best_val;
+                    smem.lm.idx[wave] = best_idx;
                 }
-                reinterpret_cast<G_PTR(float)>(st->argmax_val_va)[cta] = c_val;
-                reinterpret_cast<G_PTR(uint32_t)>(st->argmax_idx_va)[cta] = c_idx;
+                __syncthreads();
+                if (tid == 0u) {
+                    float c_val = smem.lm.val[0];
+                    uint32_t c_idx = smem.lm.idx[0];
+                    for (uint32_t w = 1u; w < kMegaWaves; ++w) {
+                        if (smem.lm.val[w] > c_val || (smem.lm.val[w] == c_val && smem.lm.idx[w] < c_idx)) {
+                            c_val = smem.lm.val[w];
+                            c_idx = smem.lm.idx[w];
+                        }
+                    }
+                    reinterpret_cast<G_PTR(float)>(st->argmax_val_va)[cta] = c_val;
+                    reinterpret_cast<G_PTR(uint32_t)>(st->argmax_idx_va)[cta] = c_idx;
+                }
             }
             mega_grid_sync(state_va, &s_loop.step_gen);
         }
 
-        if (uniform_u32(s_loop.cta) == 0u && static_cast<uint32_t>(threadIdx.x) == 0u) {
+        if (uniform_u32(s_loop.cta) == 0u) {
             G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
-            G_PTR(volatile Hix2StepPacket) pkt = reinterpret_cast<G_PTR(volatile Hix2StepPacket)>(st->step_pkt_va);
-            G_CPTR(float) av = reinterpret_cast<G_CPTR(float)>(st->argmax_val_va);
-            G_CPTR(uint32_t) ai = reinterpret_cast<G_CPTR(uint32_t)>(st->argmax_idx_va);
-            float g_val = av[0];
-            uint32_t g_idx = ai[0];
-            const uint32_t mc = s_loop.mega_ctas;
-            for (uint32_t c = 1u; c < mc; ++c) {
-                if (av[c] > g_val || (av[c] == g_val && ai[c] < g_idx)) {
-                    g_val = av[c];
-                    g_idx = ai[c];
+            const bool do_sample = (s_loop.temperature > 0.0f && s_loop.top_k != 1u && st->tp_world <= 1u);
+            if (do_sample) {
+                const uint32_t vocab_local = (st->vocab_local != 0u) ? st->vocab_local : s_loop.vocab_size;
+                const uint32_t sampled = hix2_mega_sample_logits_ni(
+                    reinterpret_cast<G_PTR(float)>(st->logits_va),
+                    vocab_local, s_loop.temperature, s_loop.top_p, s_loop.top_k, s_loop.rand_u01,
+                    &smem.sample);
+                if (static_cast<uint32_t>(threadIdx.x) == 0u) {
+                    G_PTR(volatile Hix2StepPacket) pkt = reinterpret_cast<G_PTR(volatile Hix2StepPacket)>(st->step_pkt_va);
+                    pkt->out_token_id = sampled;
+                    pkt->step_cycles = gpu_wall_clock64() - s_loop.t0_clk;
+                    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+                    __atomic_store_n(const_cast<G_PTR(uint64_t)>(&pkt->complete_seq), s_loop.seen_seq, __ATOMIC_RELEASE);
                 }
+            } else if (static_cast<uint32_t>(threadIdx.x) == 0u) {
+                G_PTR(volatile Hix2StepPacket) pkt = reinterpret_cast<G_PTR(volatile Hix2StepPacket)>(st->step_pkt_va);
+                G_CPTR(float) av = reinterpret_cast<G_CPTR(float)>(st->argmax_val_va);
+                G_CPTR(uint32_t) ai = reinterpret_cast<G_CPTR(uint32_t)>(st->argmax_idx_va);
+                float g_val = hix2_load_f32_glc(&av[0]);
+                uint32_t g_idx = hix2_load_u32_glc(&ai[0]);
+                const uint32_t mc = s_loop.mega_ctas;
+                for (uint32_t c = 1u; c < mc; ++c) {
+                    const float cv = hix2_load_f32_glc(&av[c]);
+                    const uint32_t ci = hix2_load_u32_glc(&ai[c]);
+                    if (cv > g_val || (cv == g_val && ci < g_idx)) {
+                        g_val = cv;
+                        g_idx = ci;
+                    }
+                }
+                if (st->tp_world > 1u && st->p2p_state_va != 0ull) {
+                    mega_p2p_argmax_cta0(st->p2p_state_va, g_val, g_idx, &g_idx);
+                }
+                pkt->out_token_id = g_idx;
+                pkt->step_cycles = gpu_wall_clock64() - s_loop.t0_clk;
+                asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+                __atomic_store_n(const_cast<G_PTR(uint64_t)>(&pkt->complete_seq), s_loop.seen_seq, __ATOMIC_RELEASE);
             }
-            if (st->tp_world > 1u && st->p2p_state_va != 0ull) {
-                mega_p2p_argmax_cta0(st->p2p_state_va, g_val, g_idx, &g_idx);
-            }
-            pkt->out_token_id = g_idx;
-            pkt->step_cycles = gpu_wall_clock64() - s_loop.t0_clk;
-            asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
-            __atomic_store_n(const_cast<G_PTR(uint64_t)>(&pkt->complete_seq), s_loop.seen_seq, __ATOMIC_RELEASE);
         }
         __syncthreads();
     }

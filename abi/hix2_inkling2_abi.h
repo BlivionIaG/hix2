@@ -309,6 +309,10 @@ struct Hix2StepPacket {
     uint32_t out_token_id;
     float softcap;
     uint32_t dense_mode;
+    float temperature;
+    float top_p;
+    float rand_u01;
+    uint32_t top_k;
 };
 
 struct Hix2MegaState {

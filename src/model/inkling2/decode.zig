@@ -1962,7 +1962,7 @@ pub const MegaModel = struct {
         cycles: u64,
     };
 
-    pub fn submitRingDecodeStepOpt(
+    pub fn submitRingDecodeStepEx(
         self: *MegaModel,
         seq_idx: usize,
         seq_pos: u32,
@@ -1972,6 +1972,10 @@ pub const MegaModel = struct {
         capture_taps: bool,
         softcap: f32,
         write_logits: bool,
+        temperature: f32,
+        top_p: f32,
+        top_k: u32,
+        rand_u01: f32,
     ) !u64 {
         if (!self.worker_active) return error.WorkerNotStarted;
         if (self.worker_bound_seq != seq_idx) {
@@ -1986,6 +1990,10 @@ pub const MegaModel = struct {
         pkt.vocab_size = self.vocab_local;
         pkt.capture_taps = if (capture_taps) 1 else 0;
         pkt.softcap = softcap;
+        pkt.temperature = temperature;
+        pkt.top_p = top_p;
+        pkt.top_k = top_k;
+        pkt.rand_u01 = rand_u01;
         pkt.out_logits_va = if (write_logits) self.out_logits_host_buf.va else 0;
         pkt.taps_bf16_va = self.taps_bf16_host_buf.va;
         @atomicStore(u32, @as(*u32, @ptrCast(@volatileCast(&pkt.cmd))), abi.HIX2_STEP_CMD_DECODE, .release);
@@ -1994,6 +2002,33 @@ pub const MegaModel = struct {
         self.worker_next_seq += 1;
         writeRingDoorbell(pkt, doorbell_id);
         return doorbell_id;
+    }
+
+    pub fn submitRingDecodeStepOpt(
+        self: *MegaModel,
+        seq_idx: usize,
+        seq_pos: u32,
+        token_id: u32,
+        kv_mode: PagerMod.KvCacheMode,
+        dense_mode: u32,
+        capture_taps: bool,
+        softcap: f32,
+        write_logits: bool,
+    ) !u64 {
+        return try self.submitRingDecodeStepEx(
+            seq_idx,
+            seq_pos,
+            token_id,
+            kv_mode,
+            dense_mode,
+            capture_taps,
+            softcap,
+            write_logits,
+            0.0,
+            1.0,
+            0,
+            0.0,
+        );
     }
 
     pub fn submitRingDecodeStep(
