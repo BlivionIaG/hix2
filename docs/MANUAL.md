@@ -5,9 +5,9 @@ It serves **Inkling-2-Mini**, **Qwen4**, and **LFM3-Omni** over an OpenAI- and A
 
 ```mermaid
 flowchart LR
-  Src["Model Source (HF Hub / Local Dir / .hix2pack)"] --> Prep["Auto-Pack & Loader"]
-  Prep --> Exec["Execution Backend (KFD AQL GPU + VCN / CPU SIMD)"]
-  Exec --> Api["HTTP/SSE API (/v1/chat/completions, /v1/completions, /v1/messages, /metrics)"]
+  Src["HF / Local / .hix2pack"] --> Prep["Auto-Pack & Loader"]
+  Prep --> Exec["KFD AQL / CPU Backend"]
+  Exec --> Api["OpenAI / Anthropic API"]
 ```
 
 ---
@@ -54,8 +54,13 @@ Use `--backend cpu` (x86_64 AVX2 / AVX-512 / scalar) to run CPU diagnostic and b
 
 ## 2. Supported Models
 
-`hix2` reads `config.json` and `generation_config.json` (or embedded `.hix2pack` metadata) to detect the model family, stop tokens, and maximum context length.
-Inkling-2-Mini fits context length to `--gpu-memory-utilization` (default `0.90`); Qwen4 defaults to `min(131072, model max)` and LFM3-Omni defaults to `min(32768, model max)`, reporting insufficient VRAM and prompting for `--max-seq-len` if the default does not fit.
+`hix2` reads `config.json` and `generation_config.json` (or `.hix2pack` metadata) to detect model family, stop tokens, and max context length.
+Default context sizing:
+- **Inkling-2-Mini:** fits `--max-seq-len` to `--gpu-memory-utilization` (default `0.90`).
+- **Qwen4:** `min(131072, model max)`.
+- **LFM3-Omni:** `min(32768, model max)`.
+
+If the default exceeds available VRAM, `hix2` reports the shortfall and prompts for `--max-seq-len`.
 
 | Model Family | Serving GPUs (`--gpus`) | CPU SIMD (`--backend cpu`) | Modalities | Memory Offload (`--ram-budget-mb`, `--spill-dir`) | Default `--kv-cache auto` |
 |---|---|---|---|---|---|
@@ -70,10 +75,10 @@ Inkling-2-Mini fits context length to `--gpu-memory-utilization` (default `0.90`
 
 ### Repack Checkpoints (`.hix2pack`)
 
-`hix2` stores a single quantized weight layout on disk and in VRAM instead of separate copies for prefill and decode, saving ~10+ GiB of memory on MoE checkpoints.
-`hix2 serve` downloads prebuilt `.hix2pack` files when present on HuggingFace or auto-packs safetensors on first launch; legacy dual-copy `.hix2pack` files also load cleanly with duplicate weights stripped automatically.
+`hix2` uses a single quantized weight layout on disk and in VRAM for both prefill and decode, saving ~10+ GiB on MoE checkpoints.
+`hix2 serve` fetches prebuilt `.hix2pack` files from HuggingFace when available or auto-packs safetensors on first launch; legacy dual-copy `.hix2pack` files load cleanly with duplicates stripped automatically.
 
-Repack a local checkpoint directory manually into a `128 B`-aligned, SHA-256-verified `.hix2pack` file (defaults to `<model-dir>/model.hix2pack`):
+Repack a local checkpoint into a `128 B`-aligned, SHA-256-verified `.hix2pack` archive (defaults to `<model-dir>/model.hix2pack`):
 
 ```bash
 ./zig-out/bin/hix2 pack /path/to/checkpoint /tmp/model.hix2pack --prune-safetensors
@@ -83,13 +88,13 @@ Repack a local checkpoint directory manually into a `128 B`-aligned, SHA-256-ver
 
 ```mermaid
 flowchart TD
-  VRAM["GPU VRAM (Weights + KV Cache)"] -->|"--ram-budget-mb > 0"| RAM["Host RAM Offload (KV + Experts)"]
-  RAM -->|"--spill-dir (KV spill requires --ram-budget-mb > 0)"| Disk["Private Disk Spill (Inkling-2-Mini / Qwen4)"]
-  VRAM -.->|"Auto MoE offload with --ram-budget-mb 0 (full experts in host RAM)"| RAM
+  VRAM["VRAM Weights & KV"] -->|"--ram-budget-mb > 0"| RAM["Host RAM Offload"]
+  VRAM -.->|"Auto MoE (budget = 0)"| RAM
+  RAM -->|"--spill-dir (budget > 0)"| Disk["Private Disk Spill"]
 ```
 
-KV disk spill requires **both** `--ram-budget-mb` (`> 0`) and `--spill-dir`: passing `--spill-dir` with `--ram-budget-mb 0` disables KV disk spill.
-When VRAM is exceeded on Inkling-2-Mini or Qwen4, automatic MoE offload with `--ram-budget-mb 0` holds the full expert set in host RAM; if `--spill-dir` is also set, it writes a disk copy without reducing that host RAM requirement.
+- **KV disk spill** requires **both** `--ram-budget-mb > 0` and `--spill-dir` (setting `--ram-budget-mb 0` disables KV disk spill).
+- **Auto MoE offload** (Inkling-2-Mini and Qwen4 when VRAM is exceeded with `--ram-budget-mb 0`) holds the full expert set in host RAM; adding `--spill-dir` writes a disk copy without reducing that host RAM requirement.
 
 ```bash
 ./zig-out/bin/hix2 serve BlivionIaG/Qwen3.5-35B-A3B \
@@ -186,14 +191,18 @@ Repacks a safetensors directory into a `.hix2pack` archive (defaults to `<model-
 
 ```mermaid
 flowchart LR
-  In["Image / Video Input"] --> Check{"Baseline YCbCr 4:2:0 or Gray JPEG/MJPEG + VCN?"}
-  Check -->|"Yes (/dev/dri/renderD*)"| VCN["VCN Hardware Zero-Copy Decode"]
-  Check -->|"No (PNG / BMP / PPM / 4:4:4 / CPU Fallback)"| Host["Host Decode + Staging Upload"]
+  In["Image / Video Input"] --> Check{"Baseline JPEG / MJPEG?"}
+  Check -->|"Yes (VCN renderD*)"| VCN["VCN Zero-Copy Decode"]
+  Check -->|"No / Fallback"| Host["Host Decode & Upload"]
+  VCN --> ViT["Model Vision Pipeline"]
+  Host --> ViT
 ```
 
-- **Images:** Supports baseline 8-bit JPEG (hardware-decoded via VCN 3.0/4.0 when `/dev/dri/renderD*` is available under `--backend kfd`, with host fallback), 8-bit PNG (alpha composited over an 8x8 checkerboard), uncompressed 24/32-bit BMP, and binary PPM (`P6`).
-- **Video (`POST /v1/chat/completions`):** Supports MJPEG data URIs (`data:video/x-motion-jpeg`, `data:video/mjpeg`), `frames` arrays of image data URIs, and non-fragmented MP4/MOV (`data:video/mp4`, `data:video/quicktime`, `data:video/x-m4v` on LFM3-Omni with MJPEG or progressive H.264 video—fragmented MP4s and interlaced H.264 are rejected with HTTP `422`—plus AAC-LC audio; HE-AAC decodes the AAC-LC core only).
-- **Audio (`POST /v1/chat/completions` on LFM3-Omni):** Supports WAV input (`input_audio`, `audio_url`, resampled to 16 kHz mono) and spoken 24 kHz mono output via `modalities` (`["text", "audio"]` or `["audio"]`), returned in `message.audio.data` (base64 WAV, with `format`, `sample_rate`, `transcript`) when `stream: false`, and in `delta.audio.data` (base64 little-endian `pcm16`, with `format`, `sample_rate`) inside SSE chunks when `stream: true`.
+- **Images:** Baseline 8-bit JPEG (VCN 3.0/4.0 zero-copy when `/dev/dri/renderD*` is available under `--backend kfd`, with host fallback), 8-bit PNG (alpha composited over an 8x8 checkerboard), uncompressed 24/32-bit BMP, and binary PPM (`P6`).
+- **Video (`POST /v1/chat/completions`):** MJPEG data URIs (`data:video/x-motion-jpeg`, `data:video/mjpeg`), `frames` arrays of image data URIs, and non-fragmented MP4/MOV (`data:video/mp4`, `data:video/quicktime`, `data:video/x-m4v` on LFM3-Omni with MJPEG or progressive H.264 video plus AAC-LC audio; HE-AAC decodes the AAC-LC core only; fragmented MP4s and interlaced H.264 return HTTP `422`).
+- **Audio (`POST /v1/chat/completions` on LFM3-Omni):**
+  - **Input:** WAV (`input_audio`, `audio_url`), resampled to 16 kHz mono.
+  - **Output:** 24 kHz mono speech via `modalities` (`["text", "audio"]` or `["audio"]`). Non-streaming (`stream: false`) returns `message.audio.data` (base64 WAV with `format`, `sample_rate`, `transcript`); SSE streaming (`stream: true`) returns `delta.audio.data` (base64 little-endian `pcm16` with `format`, `sample_rate`).
 
 ### HTTP Limits and Error Codes
 
