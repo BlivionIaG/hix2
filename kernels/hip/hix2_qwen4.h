@@ -487,7 +487,7 @@ __device__ __forceinline__ void hix2_qwen4_idx_score_blocks_256(
     __syncthreads();
 }
 
-template <typename IdPtr, typename WtPtr>
+template <bool UseRegFastPath = true, typename IdPtr, typename WtPtr>
 __device__ __forceinline__ void hix2_qwen4_router_select_wave0_ptrs(
     IdPtr out_ids,
     WtPtr out_wts,
@@ -496,6 +496,75 @@ __device__ __forceinline__ void hix2_qwen4_router_select_wave0_ptrs(
     uint32_t norm_topk_prob,
     uint32_t lane,
     float* s_logits) {
+    if constexpr (UseRegFastPath) {
+        if (ne <= 256u) {
+            const uint32_t n_chunks = (ne + 31u) >> 5;
+            float p_reg[8];
+            float max_v = -1.0e30f;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t e = j * 32u + lane;
+                const float v = (j < n_chunks && e < ne) ? s_logits[e] : -1.0e30f;
+                p_reg[j] = v;
+                max_v = fmaxf(max_v, v);
+            }
+            max_v = hix2_wave_max_f32(max_v);
+
+            float sum_exp = 0.0f;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t e = j * 32u + lane;
+                const float ex = (j < n_chunks && e < ne) ? expf(p_reg[j] - max_v) : 0.0f;
+                p_reg[j] = ex;
+                sum_exp += ex;
+            }
+            sum_exp = hix2_wave_sum_f32(sum_exp);
+            const float inv_exp = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                p_reg[j] *= inv_exp;
+            }
+
+            uint32_t used_mask = 0u;
+            float sum_w = 0.0f;
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                float bv = -1.0e30f;
+                uint32_t be = 0xFFFFFFFFu;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const uint32_t e = j * 32u + lane;
+                    if (j < n_chunks && e < ne && ((used_mask >> j) & 1u) == 0u) {
+                        const float p = p_reg[j];
+                        if (p > bv || (p == bv && e < be)) {
+                            bv = p;
+                            be = e;
+                        }
+                    }
+                }
+                hix2_argmax_step<16>(bv, be);
+                hix2_argmax_step<8>(bv, be);
+                hix2_argmax_step<4>(bv, be);
+                hix2_argmax_step<2>(bv, be);
+                hix2_argmax_step<1>(bv, be);
+                if ((be & 31u) == lane && (be >> 5) < 16u) {
+                    used_mask |= (1u << (be >> 5));
+                }
+                if (lane == 0u) {
+                    out_ids[k] = be;
+                    out_wts[k] = bv;
+                    sum_w += bv;
+                }
+            }
+            if (lane == 0u && norm_topk_prob != 0u) {
+                const float inv = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
+                for (uint32_t k = 0u; k < top_k; ++k) {
+                    out_wts[k] *= inv;
+                }
+            }
+            return;
+        }
+    }
+
     const uint32_t n_chunks = (ne + 31u) >> 5;
     float max_v = -1.0e30f;
     for (uint32_t j = 0u; j < n_chunks; ++j) {
@@ -558,6 +627,7 @@ __device__ __forceinline__ void hix2_qwen4_router_select_wave0_ptrs(
     }
 }
 
+template <bool UseRegFastPath = true>
 __device__ __forceinline__ void hix2_qwen4_router_select_wave0(
     uint64_t out_ids_va,
     uint64_t out_wts_va,
@@ -566,7 +636,7 @@ __device__ __forceinline__ void hix2_qwen4_router_select_wave0(
     uint32_t norm_topk_prob,
     uint32_t lane,
     float* s_logits) {
-    hix2_qwen4_router_select_wave0_ptrs(
+    hix2_qwen4_router_select_wave0_ptrs<UseRegFastPath>(
         reinterpret_cast<G_PTR(uint32_t)>(out_ids_va),
         reinterpret_cast<G_PTR(float)>(out_wts_va),
         ne, top_k, norm_topk_prob, lane, s_logits);

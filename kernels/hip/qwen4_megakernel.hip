@@ -1130,7 +1130,11 @@ __device__ __forceinline__ void qwen4_router_select_wave0(
     uint32_t norm_topk_prob,
     uint32_t lane,
     L_PTR(float) s_logits) {
-    hix2_qwen4_router_select_wave0(out_ids_va, out_wts_va, ne, top_k, norm_topk_prob, lane, s_logits);
+#if defined(HIX2_RDNA2)
+    hix2_qwen4_router_select_wave0<false>(out_ids_va, out_wts_va, ne, top_k, norm_topk_prob, lane, s_logits);
+#else
+    hix2_qwen4_router_select_wave0<true>(out_ids_va, out_wts_va, ne, top_k, norm_topk_prob, lane, s_logits);
+#endif
 }
 
 __device__ __forceinline__ void qwen4_router_select_wave0_lds(
@@ -1141,7 +1145,11 @@ __device__ __forceinline__ void qwen4_router_select_wave0_lds(
     uint32_t norm_topk_prob,
     uint32_t lane,
     L_PTR(float) s_logits) {
-    hix2_qwen4_router_select_wave0_ptrs(out_ids, out_wts, ne, top_k, norm_topk_prob, lane, s_logits);
+#if defined(HIX2_RDNA2)
+    hix2_qwen4_router_select_wave0_ptrs<false>(out_ids, out_wts, ne, top_k, norm_topk_prob, lane, s_logits);
+#else
+    hix2_qwen4_router_select_wave0_ptrs<true>(out_ids, out_wts, ne, top_k, norm_topk_prob, lane, s_logits);
+#endif
 }
 
 __device__ __forceinline__ void qwen4_router_topk8_cta0(
@@ -2987,6 +2995,48 @@ __device__ __forceinline__ void qwen4_decode_megakernel_impl(Hix2Qwen4MegaLaunch
                             resolve_sh_down(gi - tot_r2, x_i8_va, x_sc_va, desc_va, out_va, g, m_base, out_off);
                         }
                     };
+#if defined(HIX2_RDNA3)
+                    const uint32_t w2_ctas = uniform_u32((tot_r2 + 3u) >> 2);
+                    const uint32_t sh_ctas = uniform_u32((gr2 + 1u) >> 1);
+                    const bool m5_bal = (mega_ctas >= w2_ctas + sh_ctas) && ((tot_r2 & 3u) == 0u) && ((gr2 & 1u) == 0u);
+                    if (m5_bal) {
+                        if (cta < w2_ctas) {
+                            const uint32_t sub_id = tid >> 6;
+                            const uint32_t sub_tid = tid & 63u;
+                            const uint32_t gi = cta * 4u + sub_id;
+                            if (gi < tot_r2) {
+                                const uint32_t pid = gi / gr2;
+                                const uint32_t g = gi - pid * gr2;
+                                const uint32_t eid = ((top_k <= 16u) ? s_loop.router_ids[pid] : reinterpret_cast<G_CPTR(uint32_t)>(st->router_ids_va)[pid]) % n_exp;
+                                qwen4_v5_gemv_f16_store(
+                                    st->x_i8_va, st->x_sc_va, reinterpret_cast<uint64_t>(&w2_descs[eid]),
+                                    st->r_out_va, g, sub_tid, pid, static_cast<uint64_t>(pid) * H);
+                            }
+                        } else if (cta < w2_ctas + sh_ctas) {
+                            const uint32_t sh_cta = cta - w2_ctas;
+                            const uint32_t sub_id = tid >> 7;
+                            const uint32_t sk = (tid >> 6) & 1u;
+                            const uint32_t sub_tid = tid & 63u;
+                            const uint32_t g = sh_cta * 2u + sub_id;
+                            G_CPTR(Hix2Hi2V5Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(lay->moe_sh_down_descs_va);
+                            const uint32_t row = g * 64u + sub_tid;
+                            const bool valid = (g < gr2) && (row < desc->r_total);
+                            int32_t part = 0;
+                            if (valid) {
+                                G_CPTR(int32_t) x_i8 = reinterpret_cast<G_CPTR(int32_t)>(st->sh_x_i8_va);
+                                part = qwen4_v5_dot_block64_range(desc, g, x_i8, sub_tid, sk, 2u);
+                            }
+                            smem.sk.s_red[tid] = part;
+                            __syncthreads();
+                            if (sk == 0u && valid) {
+                                const int32_t acc = smem.sk.s_red[tid] + smem.sk.s_red[tid + 64u];
+                                const float rs = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va)[row];
+                                const float xs = reinterpret_cast<G_CPTR(float)>(st->sh_x_sc_va)[0];
+                                reinterpret_cast<G_PTR(uint16_t)>(st->sh_out_va)[row] = hix2_v5_scale_to_f16(acc, rs, xs);
+                            }
+                        }
+                    } else
+#endif
                     if (mega_ctas > 72u) {
                         qwen4_v5_gemv_sk_dispatch<4u>(tot_m5, cta, mega_ctas, tid, smem.sk.s_red, resolve_m5);
                     } else {
