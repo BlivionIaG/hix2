@@ -500,7 +500,7 @@ __device__ __forceinline__ void qwen4_v5_gemv_sk_dispatch(
     if constexpr (Splits <= 1u) {
         const uint32_t sub_id = tid >> 6;
         const uint32_t sub_tid = tid & 63u;
-        for (uint32_t gi = cta * 4u + sub_id; gi < tot; gi += mega_ctas * 4u) {
+        for (uint32_t gi = sub_id * mega_ctas + cta; gi < tot; gi += mega_ctas * 4u) {
             uint64_t x_i8_va = 0ull, x_sc_va = 0ull, desc_va = 0ull, out_va = 0ull, out_off = 0ull;
             uint32_t g = 0u, m_base = 0u;
             resolve_work(gi, x_i8_va, x_sc_va, desc_va, out_va, g, m_base, out_off);
@@ -510,8 +510,9 @@ __device__ __forceinline__ void qwen4_v5_gemv_sk_dispatch(
         const uint32_t sub_id = tid >> 7;
         const uint32_t sk = (tid >> 6) & 1u;
         const uint32_t sub_tid = tid & 63u;
-        for (uint32_t base = cta * 2u; base < tot; base += mega_ctas * 2u) {
-            const uint32_t gi = base + sub_id;
+        const uint32_t sub_off = sub_id * mega_ctas;
+        for (uint32_t gi0 = cta; gi0 < tot; gi0 += mega_ctas * 2u) {
+            const uint32_t gi = gi0 + sub_off;
             uint64_t x_i8_va = 0ull, x_sc_va = 0ull, desc_va = 0ull, out_va = 0ull, out_off = 0ull;
             uint32_t g = 0u, m_base = 0u, row = 0u;
             bool valid = false;
@@ -536,7 +537,7 @@ __device__ __forceinline__ void qwen4_v5_gemv_sk_dispatch(
                 const float xs = reinterpret_cast<G_CPTR(float)>(x_sc_va)[m_base];
                 reinterpret_cast<G_PTR(uint16_t)>(out_va)[out_off + row] = hix2_v5_scale_to_f16(acc, rs, xs);
             }
-            if (base + mega_ctas * 2u < tot) __syncthreads();
+            if (gi0 + mega_ctas * 2u < tot) __syncthreads();
         }
     } else {
         const uint32_t sk = tid >> 6;
