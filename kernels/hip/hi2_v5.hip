@@ -166,7 +166,38 @@ __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const Hix2V5GemvA8Args& arg
         const uint32_t cb2 = desc->cb4_i8[2];
         const uint32_t cb3 = desc->cb4_i8[3];
         G_CPTR(uint2) __restrict__ x_v2 = reinterpret_cast<G_CPTR(uint2)>(x_i8);
-        for (uint32_t wi = 0u; wi < nw; ++wi) {
+        uint32_t wi = 0u;
+        for (; wi + 4u <= nw; wi += 4u) {
+            const uint32_t w0 = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(wi + 0u) * 64u + tid);
+            const uint32_t w1 = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(wi + 1u) * 64u + tid);
+            const uint32_t w2 = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(wi + 2u) * 64u + tid);
+            const uint32_t w3 = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(wi + 3u) * 64u + tid);
+            const uint32_t ws[4] = { w0, w1, w2, w3 };
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                uint32_t q0, q1;
+                hix2_v5_unpack_i4_2(ws[j], cb0, cb1, cb2, cb3, q0, q1);
+                const uint2 x0 = x_v2[wi + j];
+                acc0 = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(x0.x), acc0);
+                acc0 = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(x0.y), acc0);
+                if (n_m > 1u) {
+                    const uint2 x1 = x_v2[1u * nw + wi + j];
+                    acc1 = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(x1.x), acc1);
+                    acc1 = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(x1.y), acc1);
+                }
+                if (n_m > 2u) {
+                    const uint2 x2 = x_v2[2u * nw + wi + j];
+                    acc2 = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(x2.x), acc2);
+                    acc2 = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(x2.y), acc2);
+                }
+                if (n_m > 3u) {
+                    const uint2 x3 = x_v2[3u * nw + wi + j];
+                    acc3 = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(x3.x), acc3);
+                    acc3 = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(x3.y), acc3);
+                }
+            }
+        }
+        for (; wi < nw; ++wi) {
             const uint32_t w = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(wi) * 64u + tid);
             uint32_t q0, q1;
             hix2_v5_unpack_i4_2(w, cb0, cb1, cb2, cb3, q0, q1);
@@ -252,7 +283,46 @@ __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const Hix2V5GemvA8Args& arg
         const uint32_t nw = k_cols >> 4;
         const uint32_t cb2_i8 = desc->cb2_i8;
         G_CPTR(uint4) __restrict__ x_v4 = reinterpret_cast<G_CPTR(uint4)>(x_i8);
-        for (uint32_t wi = 0u; wi < nw; ++wi) {
+        uint32_t wi = 0u;
+        for (; wi + 4u <= nw; wi += 4u) {
+            const uint32_t w0 = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(wi + 0u) * 64u + tid);
+            const uint32_t w1 = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(wi + 1u) * 64u + tid);
+            const uint32_t w2 = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(wi + 2u) * 64u + tid);
+            const uint32_t w3 = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(wi + 3u) * 64u + tid);
+            const uint32_t ws[4] = { w0, w1, w2, w3 };
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                uint32_t q[4];
+                hix2_v5_unpack_i2_4(ws[j], cb2_i8, q);
+                const uint4 x0 = x_v4[wi + j];
+                acc0 = sdot4_i8(static_cast<int32_t>(q[0]), static_cast<int32_t>(x0.x), acc0);
+                acc0 = sdot4_i8(static_cast<int32_t>(q[1]), static_cast<int32_t>(x0.y), acc0);
+                acc0 = sdot4_i8(static_cast<int32_t>(q[2]), static_cast<int32_t>(x0.z), acc0);
+                acc0 = sdot4_i8(static_cast<int32_t>(q[3]), static_cast<int32_t>(x0.w), acc0);
+                if (n_m > 1u) {
+                    const uint4 x1 = x_v4[1u * nw + wi + j];
+                    acc1 = sdot4_i8(static_cast<int32_t>(q[0]), static_cast<int32_t>(x1.x), acc1);
+                    acc1 = sdot4_i8(static_cast<int32_t>(q[1]), static_cast<int32_t>(x1.y), acc1);
+                    acc1 = sdot4_i8(static_cast<int32_t>(q[2]), static_cast<int32_t>(x1.z), acc1);
+                    acc1 = sdot4_i8(static_cast<int32_t>(q[3]), static_cast<int32_t>(x1.w), acc1);
+                }
+                if (n_m > 2u) {
+                    const uint4 x2 = x_v4[2u * nw + wi + j];
+                    acc2 = sdot4_i8(static_cast<int32_t>(q[0]), static_cast<int32_t>(x2.x), acc2);
+                    acc2 = sdot4_i8(static_cast<int32_t>(q[1]), static_cast<int32_t>(x2.y), acc2);
+                    acc2 = sdot4_i8(static_cast<int32_t>(q[2]), static_cast<int32_t>(x2.z), acc2);
+                    acc2 = sdot4_i8(static_cast<int32_t>(q[3]), static_cast<int32_t>(x2.w), acc2);
+                }
+                if (n_m > 3u) {
+                    const uint4 x3 = x_v4[3u * nw + wi + j];
+                    acc3 = sdot4_i8(static_cast<int32_t>(q[0]), static_cast<int32_t>(x3.x), acc3);
+                    acc3 = sdot4_i8(static_cast<int32_t>(q[1]), static_cast<int32_t>(x3.y), acc3);
+                    acc3 = sdot4_i8(static_cast<int32_t>(q[2]), static_cast<int32_t>(x3.z), acc3);
+                    acc3 = sdot4_i8(static_cast<int32_t>(q[3]), static_cast<int32_t>(x3.w), acc3);
+                }
+            }
+        }
+        for (; wi < nw; ++wi) {
             const uint32_t w = hix2_load_u32_slc<UseSlc>(w_blk + static_cast<uint64_t>(wi) * 64u + tid);
             uint32_t q[4];
             hix2_v5_unpack_i2_4(w, cb2_i8, q);

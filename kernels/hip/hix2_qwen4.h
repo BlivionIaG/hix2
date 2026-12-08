@@ -487,9 +487,10 @@ __device__ __forceinline__ void hix2_qwen4_idx_score_blocks_256(
     __syncthreads();
 }
 
-__device__ __forceinline__ void hix2_qwen4_router_select_wave0(
-    uint64_t out_ids_va,
-    uint64_t out_wts_va,
+template <typename IdPtr, typename WtPtr>
+__device__ __forceinline__ void hix2_qwen4_router_select_wave0_ptrs(
+    IdPtr out_ids,
+    WtPtr out_wts,
     uint32_t ne,
     uint32_t top_k,
     uint32_t norm_topk_prob,
@@ -519,8 +520,6 @@ __device__ __forceinline__ void hix2_qwen4_router_select_wave0(
         if (e < ne) s_logits[e] *= inv_exp;
     }
 
-    G_PTR(uint32_t) out_ids = reinterpret_cast<G_PTR(uint32_t)>(out_ids_va);
-    G_PTR(float) out_wts = reinterpret_cast<G_PTR(float)>(out_wts_va);
     uint32_t used_mask = 0u;
     float sum_w = 0.0f;
     for (uint32_t k = 0u; k < top_k; ++k) {
@@ -557,6 +556,20 @@ __device__ __forceinline__ void hix2_qwen4_router_select_wave0(
             out_wts[k] *= inv;
         }
     }
+}
+
+__device__ __forceinline__ void hix2_qwen4_router_select_wave0(
+    uint64_t out_ids_va,
+    uint64_t out_wts_va,
+    uint32_t ne,
+    uint32_t top_k,
+    uint32_t norm_topk_prob,
+    uint32_t lane,
+    float* s_logits) {
+    hix2_qwen4_router_select_wave0_ptrs(
+        reinterpret_cast<G_PTR(uint32_t)>(out_ids_va),
+        reinterpret_cast<G_PTR(float)>(out_wts_va),
+        ne, top_k, norm_topk_prob, lane, s_logits);
 }
 
 __device__ __forceinline__ uint16_t hix2_qwen4_gdn_norm_gate_elem(

@@ -199,7 +199,8 @@ __device__ __forceinline__ void hix2_v5_fwht_quant_row(
     float gate_cap,
     float up_cap,
     float* lds_fwht_flat,
-    float* s_am) {
+    float* s_am,
+    float* lds_tiles = nullptr) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -301,6 +302,37 @@ __device__ __forceinline__ void hix2_v5_fwht_quant_row(
                     *reinterpret_cast<G_PTR(uint32_t)>(row_out + base_c) =
                         hix2_v5_pack_i8x4(regs[slot][0], regs[slot][1], regs[slot][2], regs[slot][3], inv);
                 }
+            }
+        }
+        if (tid == 0u) sc_out[pid] = tok_am * (1.0f / 127.0f);
+    } else if (lds_tiles != nullptr && tiles <= 32u && rot_in == 128u) {
+        for (uint32_t t_base = 0u; t_base < tiles; t_base += 8u) {
+            const uint32_t t = t_base + wave;
+            float tmp[4];
+            load_and_rot_tile(t, tmp);
+            if (t < tiles) {
+                *reinterpret_cast<float4*>(lds_tiles + t * 128u + lane * 4u) =
+                    make_float4(tmp[0], tmp[1], tmp[2], tmp[3]);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) am = fmaxf(am, fabsf(tmp[i]));
+            }
+        }
+        am = hix2_wave_max_f32(am);
+        if (lane == 0u) s_am[wave] = am;
+        __syncthreads();
+
+        float tok_am = s_am[0];
+        #pragma unroll
+        for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, s_am[i]);
+        const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+
+        for (uint32_t t_base = 0u; t_base < tiles; t_base += 8u) {
+            const uint32_t t = t_base + wave;
+            if (t < tiles) {
+                const float4 v = *reinterpret_cast<const float4*>(lds_tiles + t * 128u + lane * 4u);
+                const uint32_t base_c = t * 128u + lane * 4u;
+                *reinterpret_cast<G_PTR(uint32_t)>(row_out + base_c) =
+                    hix2_v5_pack_i8x4(v.x, v.y, v.z, v.w, inv);
             }
         }
         if (tid == 0u) sc_out[pid] = tok_am * (1.0f / 127.0f);

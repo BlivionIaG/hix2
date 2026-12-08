@@ -580,6 +580,8 @@ pub fn moeMaxCtas(pairs: u32, n_exp: u32, bm: u32) u32 {
     return @intCast((@as(u64, pairs) + (@as(u64, bm) - 1) * nonempty) / bm);
 }
 
+pub const qsa_max_splits: usize = 32;
+
 pub fn computeScratchSizesTp(
     mc: *const model_config.ModelConfig,
     max_seq: usize,
@@ -651,8 +653,8 @@ pub fn computeScratchSizesTp(
         max_m * max_sel * 4,
         max_m * 4,
         max_m * h_q * D * 2,
-        max_split_toks * h_q * 8 * 2 * 4, // qsa_split_ml
-        max_split_toks * h_q * 8 * D * 4, // qsa_split_acc
+        max_split_toks * h_q * qsa_max_splits * 2 * 4, // qsa_split_ml
+        max_split_toks * h_q * qsa_max_splits * D * 4, // qsa_split_acc
         max_pairs * 4,
         max_pairs * 4,
         max_pairs * 4,

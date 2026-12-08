@@ -602,8 +602,8 @@ pub fn submitQsaAttnReduce(
 ) !void {
     const h_q: u32 = rk.w.sh.h_q_local;
     const D: u32 = rk.w.mc.head_dim;
-    const split_ml_tok_bytes: u64 = @as(u64, h_q) * 8 * 2 * 4;
-    const split_acc_tok_bytes: u64 = @as(u64, h_q) * 8 * @as(u64, D) * 4;
+    const split_ml_tok_bytes: u64 = @as(u64, h_q) * types.qsa_max_splits * 2 * 4;
+    const split_acc_tok_bytes: u64 = @as(u64, h_q) * types.qsa_max_splits * @as(u64, D) * 4;
     const qsa_red = abi.Hix2Qwen4QsaAttnReduceArgs{
         .partial_ml_va = rk.scratch.qsa_split_ml.va + @as(u64, split_off) * split_ml_tok_bytes,
         .partial_acc_va = rk.scratch.qsa_split_acc.va + @as(u64, split_off) * split_acc_tok_bytes,
@@ -693,9 +693,9 @@ pub fn submitQsaAttnEx(
     const attn_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
 
     if (use_split) {
-        const n_splits: u32 = @min(@as(u32, 8), @max(@as(u32, 2), span_i / 64));
-        const split_ml_tok_bytes: u64 = @as(u64, h_q) * 8 * 2 * 4;
-        const split_acc_tok_bytes: u64 = @as(u64, h_q) * 8 * @as(u64, D) * 4;
+        const n_splits: u32 = @min(@as(u32, types.qsa_max_splits), @max(@as(u32, 2), span_i / 64));
+        const split_ml_tok_bytes: u64 = @as(u64, h_q) * types.qsa_max_splits * 2 * 4;
+        const split_acc_tok_bytes: u64 = @as(u64, h_q) * types.qsa_max_splits * @as(u64, D) * 4;
         const qsa_split = abi.Hix2Qwen4QsaAttnSplitArgs{
             .q_va = rk.scratch.qsa_q.va + tok_off * @as(u64, h_q * D) * 2,
             .kv_pool_va = kv_pool_va,
