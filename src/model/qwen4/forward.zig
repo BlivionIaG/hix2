@@ -688,6 +688,25 @@ pub fn submitQsaAttnReduce(
     try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_reduce, .{ m_tokens, h_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qsa_red), null, opts);
 }
 
+pub fn computeQsaNumSplits(
+    device: hal.DeviceHAL,
+    dev_idx: u32,
+    h_kv: u32,
+    m_tokens: u32,
+    span_i: u32,
+    batch_n: u32,
+) u32 {
+    const simd_cnt = device.simdCount(dev_idx);
+    const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
+    const is_rdna3 = (device.gfxTarget(dev_idx) >= 110000) or (cu_count >= 96);
+    const min_items_per_split: u32 = if (is_rdna3) 32 else 48;
+    const concurrent_heads: u32 = @max(@as(u32, 1), @max(batch_n, 1) * @max(m_tokens, 1) * @max(h_kv, 1));
+    const cu_target_ctas: u32 = cu_count * 2;
+    const cu_splits: u32 = @max(@as(u32, 2), (cu_target_ctas + concurrent_heads - 1) / concurrent_heads);
+    const work_splits: u32 = @max(@as(u32, 2), span_i / min_items_per_split);
+    return @min(@as(u32, types.qsa_max_splits), @min(cu_splits, work_splits));
+}
+
 /// Dispatches split-K or single-pass QSA attention for `m_tokens` starting at `pos_start`.
 /// When `use_split` and `reduce_inline` are true, immediately dispatches `qsa_attn_reduce`;
 /// otherwise returns `n_splits` (> 0) so batched callers can coalesce reductions across items.
@@ -731,6 +750,7 @@ pub fn submitQsaAttn(
         opts,
         graph_cap,
         batch_item_idx,
+        1,
     );
 }
 
@@ -754,6 +774,7 @@ pub fn submitQsaAttnEx(
     opts: hal.DispatchOpts,
     graph_cap: ?*types.Qwen4GraphEntry,
     batch_item_idx: usize,
+    batch_n: u32,
 ) !u32 {
     const mc = &rk.w.mc;
     const sh = rk.w.sh;
@@ -764,7 +785,7 @@ pub fn submitQsaAttnEx(
     const attn_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
 
     if (use_split) {
-        const n_splits: u32 = @min(@as(u32, types.qsa_max_splits), @max(@as(u32, 2), span_i / 64));
+        const n_splits: u32 = computeQsaNumSplits(self.device, @intCast(rk.dev_idx), h_kv, m_tokens, span_i, batch_n);
         const split_ml_tok_bytes: u64 = @as(u64, h_q) * types.qsa_max_splits * 2 * 4;
         const split_acc_tok_bytes: u64 = @as(u64, h_q) * types.qsa_max_splits * @as(u64, D) * 4;
         const qsa_split = abi.Hix2Qwen4QsaAttnSplitArgs{
@@ -1199,8 +1220,87 @@ pub fn submitLayerGdn(
         }
     }
 
-    for (items, 0..) |it, bi| {
-        const toff: u64 = self.batch_tok_offs[bi];
+    const can_fwht_out = (gw.out.desc0.rot_in == 128 and vdim <= 4096 and d_v == 128 and gw.out.desc0.k_cols == vdim);
+    if (can_fwht_out and items.len <= abi.HIX2_QWEN4_GDN_MAX_BATCH and m_tot <= abi.HIX2_QWEN4_GDN_MAX_BATCH and h_v <= 32) {
+        var state_vas: [abi.HIX2_QWEN4_GDN_MAX_BATCH]u64 = @splat(0);
+        var tok_offs: [abi.HIX2_QWEN4_GDN_MAX_BATCH]u32 = @splat(0);
+        var m_toks: [abi.HIX2_QWEN4_GDN_MAX_BATCH]u32 = @splat(0);
+        for (items, 0..) |it, bi| {
+            state_vas[bi] = rk.slots[it.sl.slot_idx].gdn_rec_state[lw.sub_idx].va;
+            tok_offs[bi] = self.batch_tok_offs[bi];
+            m_toks[bi] = @intCast(it.tokens.len);
+        }
+        const rfwa = abi.Hix2Qwen4GdnRecNormGateFwhtArgs{
+            .qkv_va = rk.scratch.gdn_qkv.va,
+            .a_va = rk.scratch.gdn_a.va,
+            .b_va = rk.scratch.gdn_b.va,
+            .a_log_va = gw.a_log.va,
+            .dt_bias_va = gw.dt_bias.va,
+            .y_raw_va = rk.scratch.gdn_y_raw.va,
+            .z_va = rk.scratch.gdn_z.va,
+            .norm_w_va = gw.norm.va,
+            .inv_col_scale_va = gw.out.desc0.inv_col_scale_va,
+            .out_i8_va = rk.scratch.x_i8.va,
+            .out_sc_va = rk.scratch.x_sc.va,
+            .arrive_ctr_va = rk.scratch.gdn_arrive_ctr.va,
+            .state_io_vas = state_vas,
+            .tok_offs = tok_offs,
+            .m_tokens = m_toks,
+            .batch_count = @intCast(items.len),
+            .num_k_heads = h_k,
+            .num_v_heads = h_v,
+            .head_dim = d_v,
+            .update_state = 1,
+            .output_gate_type = @backingInt(mc.output_gate_type),
+            .col_off = gw.out.desc0.col_off,
+            .seed = abi.HIX2_SEED_COL,
+            .eps = mc.rms_norm_eps,
+            .q_scale = q_scale_gdn,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.gdn_rec_norm_gate_fwht, .{ h_v, 4, @intCast(items.len) }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rfwa), null, q_pipe);
+        try submitV5DenseMatmul(self, rk, rk.scratch.x_i8.va, rk.scratch.x_sc.va, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
+        try submitV5Unrot(self, rk, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
+        return;
+    }
+
+    if (items.len > 1) {
+        var b_start: usize = 0;
+        while (b_start < items.len) {
+            const b_end = @min(b_start + abi.HIX2_QWEN4_GDN_MAX_BATCH, items.len);
+            const b_cnt = b_end - b_start;
+            var state_vas: [abi.HIX2_QWEN4_GDN_MAX_BATCH]u64 = @splat(0);
+            var tok_offs: [abi.HIX2_QWEN4_GDN_MAX_BATCH]u32 = @splat(0);
+            var m_toks: [abi.HIX2_QWEN4_GDN_MAX_BATCH]u32 = @splat(0);
+            for (items[b_start..b_end], 0..) |it, local_bi| {
+                state_vas[local_bi] = rk.slots[it.sl.slot_idx].gdn_rec_state[lw.sub_idx].va;
+                tok_offs[local_bi] = self.batch_tok_offs[b_start + local_bi];
+                m_toks[local_bi] = @intCast(it.tokens.len);
+            }
+            const grba = abi.Hix2Qwen4GdnRecurrenceBatchedArgs{
+                .qkv_va = rk.scratch.gdn_qkv.va,
+                .a_va = rk.scratch.gdn_a.va,
+                .b_va = rk.scratch.gdn_b.va,
+                .a_log_va = gw.a_log.va,
+                .dt_bias_va = gw.dt_bias.va,
+                .y_raw_va = rk.scratch.gdn_y_raw.va,
+                .state_io_vas = state_vas,
+                .tok_offs = tok_offs,
+                .m_tokens = m_toks,
+                .batch_count = @intCast(b_cnt),
+                .num_k_heads = h_k,
+                .num_v_heads = h_v,
+                .head_dim = d_v,
+                .update_state = 1,
+                .eps = mc.rms_norm_eps,
+                .q_scale = q_scale_gdn,
+                .pad = 0,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence_batched, .{ h_v, 8, @intCast(b_cnt) }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&grba), null, if (b_start == 0) q_pipe else q_par);
+            b_start = b_end;
+        }
+    } else {
+        const it = items[0];
+        const toff: u64 = self.batch_tok_offs[0];
         const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
             .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
             .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
@@ -1218,10 +1318,10 @@ pub fn submitLayerGdn(
             .q_scale = q_scale_gdn,
             .pad = 0,
         };
-        try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence, .{ h_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, if (bi == 0) q_pipe else q_par);
+        try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence, .{ h_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, q_pipe);
     }
 
-    if (gw.out.desc0.rot_in == 128 and vdim <= 4096 and d_v == 128 and gw.out.desc0.k_cols == vdim) {
+    if (can_fwht_out) {
         const gnfa = abi.Hix2Qwen4GdnNormGateFwhtArgs{
             .y_raw_va = rk.scratch.gdn_y_raw.va,
             .z_va = rk.scratch.gdn_z.va,
@@ -1479,6 +1579,7 @@ pub fn submitLayerQsa(
                 if (bi == 0) q_pipe else q_par,
                 graph_cap,
                 bi,
+                @intCast(items.len),
             );
             if (can_split) {
                 split_offs[bi] = split_tok_cursor;
@@ -2354,6 +2455,9 @@ pub fn forwardBatch(
             .n_seqs = @intCast(items.len),
             .ple_mode = ple_mode,
         };
+        const rk0_g = self.rankAt(0);
+        const h_kv0_g: u32 = rk0_g.w.sh.h_kv_local;
+        const batch_n_g: u32 = @intCast(items.len);
         var split_tok_cursor_g: u32 = 0;
         for (items, 0..) |it, bi| {
             pos_arr[bi] = it.pos_start;
@@ -2371,7 +2475,7 @@ pub fn forwardBatch(
             if (use_sparse_i) g_key.sparse_mask |= @as(u16, 1) << @intCast(bi);
             const span_i: u32 = if (use_sparse_i) @min(seq_len_total_i, eff_budget) else seq_len_total_i;
             if (span_i >= 128 and split_tok_cursor_g + 1 <= self.max_split_toks) {
-                g_key.split_cnts[bi] = @intCast(@min(@as(u32, 8), @max(@as(u32, 2), span_i / 64)));
+                g_key.split_cnts[bi] = @intCast(computeQsaNumSplits(self.device, @intCast(rk0_g.dev_idx), h_kv0_g, 1, span_i, batch_n_g));
                 split_tok_cursor_g += 1;
             }
         }

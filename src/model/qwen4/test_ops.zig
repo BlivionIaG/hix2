@@ -2799,6 +2799,349 @@ fn testFourLayerE2E(
     try out.print("[PASS] qwen4_4layer_e2e (L0=GDN, L1=PLE+GDN, L2=GDN, L3=QSA, M=8+3): rel_l2={e:.3} max_abs={e:.3}\n", .{ st_e2e.rel_l2, st_e2e.max_abs });
 }
 
+fn testGdnBatchedFusedSuite(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: *const Qwen4TestKernels,
+    arena: *arena_mod.VramArena,
+    out: anytype,
+) !void {
+    const saved = arena.mark();
+    defer arena.reset(saved);
+
+    const H_k: usize = 4;
+    const H_v: usize = 8;
+    const D: usize = 128;
+    const Vdim: usize = H_v * D;
+    const C: usize = 2 * H_k * D + Vdim;
+    const B: usize = 4;
+    const m_lens = [B]u32{ 1, 2, 1, 3 };
+    const tok_offs = [B]u32{ 0, 1, 3, 4 };
+    const M_tot: usize = 7;
+
+    const qkv = try allocator.alloc(u16, M_tot * C);
+    defer allocator.free(qkv);
+    const z = try allocator.alloc(u16, M_tot * Vdim);
+    defer allocator.free(z);
+    const a = try allocator.alloc(u16, M_tot * H_v);
+    defer allocator.free(a);
+    const b_arr = try allocator.alloc(u16, M_tot * H_v);
+    defer allocator.free(b_arr);
+    const alog = try allocator.alloc(f32, H_v);
+    defer allocator.free(alog);
+    const dt = try allocator.alloc(u16, H_v);
+    defer allocator.free(dt);
+    const nw = try allocator.alloc(u16, D);
+    defer allocator.free(nw);
+    const ics = try allocator.alloc(u16, Vdim);
+    defer allocator.free(ics);
+
+    fillDetF16(qkv, 0x9101, 0.04);
+    fillDetF16(z, 0x9102, 0.05);
+    fillSmallF16(a, 0x9103, 0.0, 0.01);
+    fillSmallF16(b_arr, 0x9104, 0.0, 0.01);
+    fillSmallF16(dt, 0x9105, 0.0, 0.01);
+    fillSmallF16(nw, 0x9106, 0.1, 0.005);
+    fillSmallF16(ics, 0x9107, 1.0, 0.002);
+    for (alog, 0..) |*v, i| v.* = -0.3 + 0.05 * @as(f32, @floatFromInt(i));
+
+    const qkv_d = try arena.allocUpload(device, std.mem.sliceAsBytes(qkv), 256);
+    const z_d = try arena.allocUpload(device, std.mem.sliceAsBytes(z), 256);
+    const a_d = try arena.allocUpload(device, std.mem.sliceAsBytes(a), 256);
+    const b_d = try arena.allocUpload(device, std.mem.sliceAsBytes(b_arr), 256);
+    const alog_d = try arena.allocUpload(device, std.mem.sliceAsBytes(alog), 256);
+    const dt_d = try arena.allocUpload(device, std.mem.sliceAsBytes(dt), 256);
+    const nw_d = try arena.allocUpload(device, std.mem.sliceAsBytes(nw), 256);
+    const ics_d = try arena.allocUpload(device, std.mem.sliceAsBytes(ics), 256);
+
+    const state_sz = H_v * D * D * 4;
+    var ref_states: [B]arena_mod.VramSlice = undefined;
+    var bat_states: [B]arena_mod.VramSlice = undefined;
+    var fus_states: [B]arena_mod.VramSlice = undefined;
+    for (0..B) |bi| {
+        ref_states[bi] = try arena.alloc(state_sz, 256);
+        bat_states[bi] = try arena.alloc(state_sz, 256);
+        fus_states[bi] = try arena.alloc(state_sz, 256);
+        try arena.zeroSlice(allocator, device, ref_states[bi]);
+        try arena.zeroSlice(allocator, device, bat_states[bi]);
+        try arena.zeroSlice(allocator, device, fus_states[bi]);
+    }
+
+    const y_ref_d = try arena.alloc(M_tot * Vdim * 4, 256);
+    const y_bat_d = try arena.alloc(M_tot * Vdim * 4, 256);
+    const y_fus_d = try arena.alloc(M_tot * Vdim * 4, 256);
+    const i8_ref_d = try arena.alloc(M_tot * Vdim, 256);
+    const sc_ref_d = try arena.alloc(M_tot * 4, 256);
+    const i8_fus_d = try arena.alloc(M_tot * Vdim, 256);
+    const sc_fus_d = try arena.alloc(M_tot * 4, 256);
+    const ctr_d = try arena.alloc(64, 256);
+    try arena.zeroSlice(allocator, device, ctr_d);
+
+    // 1. Reference: serial gdn_recurrence + gdn_norm_gate_fwht
+    for (0..B) |bi| {
+        const toff: u64 = tok_offs[bi];
+        const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
+            .qkv_va = qkv_d.va + toff * C * 2,
+            .a_va = a_d.va + toff * H_v * 2,
+            .b_va = b_d.va + toff * H_v * 2,
+            .a_log_va = alog_d.va,
+            .dt_bias_va = dt_d.va,
+            .state_io_va = ref_states[bi].va,
+            .y_raw_va = y_ref_d.va + toff * Vdim * 4,
+            .m_tokens = m_lens[bi],
+            .num_k_heads = H_k,
+            .num_v_heads = H_v,
+            .head_dim = D,
+            .update_state = 1,
+            .eps = 1.0e-6,
+            .q_scale = 1.0 / @sqrt(@as(f32, D)),
+            .pad = 0,
+        };
+        try device.submitKernel(q, k.gdn_recurrence, .{ H_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null);
+    }
+    const gnfa = abi.Hix2Qwen4GdnNormGateFwhtArgs{
+        .y_raw_va = y_ref_d.va,
+        .z_va = z_d.va,
+        .norm_w_va = nw_d.va,
+        .inv_col_scale_va = ics_d.va,
+        .out_i8_va = i8_ref_d.va,
+        .out_sc_va = sc_ref_d.va,
+        .m_tokens = M_tot,
+        .num_v_heads = H_v,
+        .head_dim = D,
+        .output_gate_type = abi.HIX2_QWEN4_OUTPUT_GATE_SILU,
+        .col_off = 0,
+        .seed = abi.HIX2_SEED_COL,
+        .eps = 1.0e-6,
+        .pad = 0,
+    };
+    try device.submitKernel(q, k.gdn_norm_gate_fwht, .{ M_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gnfa), null);
+
+    // 2. Batched recurrence across B=4
+    var bat_vas: [4]u64 = undefined;
+    var fus_vas: [4]u64 = undefined;
+    for (0..B) |bi| {
+        bat_vas[bi] = bat_states[bi].va;
+        fus_vas[bi] = fus_states[bi].va;
+    }
+    const grba = abi.Hix2Qwen4GdnRecurrenceBatchedArgs{
+        .qkv_va = qkv_d.va,
+        .a_va = a_d.va,
+        .b_va = b_d.va,
+        .a_log_va = alog_d.va,
+        .dt_bias_va = dt_d.va,
+        .y_raw_va = y_bat_d.va,
+        .state_io_vas = bat_vas,
+        .tok_offs = tok_offs,
+        .m_tokens = m_lens,
+        .batch_count = B,
+        .num_k_heads = H_k,
+        .num_v_heads = H_v,
+        .head_dim = D,
+        .update_state = 1,
+        .eps = 1.0e-6,
+        .q_scale = 1.0 / @sqrt(@as(f32, D)),
+        .pad = 0,
+    };
+    try device.submitKernel(q, k.gdn_recurrence_batched, .{ H_v, 8, B }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&grba), null);
+
+    // 3. Fused recurrence + norm_gate_fwht_i8 (test both m=1 and m>1 items across B=4)
+    const rfwa = abi.Hix2Qwen4GdnRecNormGateFwhtArgs{
+        .qkv_va = qkv_d.va,
+        .a_va = a_d.va,
+        .b_va = b_d.va,
+        .a_log_va = alog_d.va,
+        .dt_bias_va = dt_d.va,
+        .y_raw_va = y_fus_d.va,
+        .z_va = z_d.va,
+        .norm_w_va = nw_d.va,
+        .inv_col_scale_va = ics_d.va,
+        .out_i8_va = i8_fus_d.va,
+        .out_sc_va = sc_fus_d.va,
+        .arrive_ctr_va = ctr_d.va,
+        .state_io_vas = fus_vas,
+        .tok_offs = tok_offs,
+        .m_tokens = m_lens,
+        .batch_count = B,
+        .num_k_heads = H_k,
+        .num_v_heads = H_v,
+        .head_dim = D,
+        .update_state = 1,
+        .output_gate_type = abi.HIX2_QWEN4_OUTPUT_GATE_SILU,
+        .col_off = 0,
+        .seed = abi.HIX2_SEED_COL,
+        .eps = 1.0e-6,
+        .q_scale = 1.0 / @sqrt(@as(f32, D)),
+    };
+    try device.submitKernel(q, k.gdn_rec_norm_gate_fwht, .{ H_v, 4, B }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rfwa), sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+
+    const y_ref = try allocator.alloc(f32, M_tot * Vdim);
+    defer allocator.free(y_ref);
+    const y_bat = try allocator.alloc(f32, M_tot * Vdim);
+    defer allocator.free(y_bat);
+    const i8_ref = try allocator.alloc(u8, M_tot * Vdim);
+    defer allocator.free(i8_ref);
+    const i8_fus = try allocator.alloc(u8, M_tot * Vdim);
+    defer allocator.free(i8_fus);
+    const sc_ref = try allocator.alloc(f32, M_tot);
+    defer allocator.free(sc_ref);
+    const sc_fus = try allocator.alloc(f32, M_tot);
+    defer allocator.free(sc_fus);
+
+    try arena.copyOut(device, std.mem.sliceAsBytes(y_ref), y_ref_d);
+    try arena.copyOut(device, std.mem.sliceAsBytes(y_bat), y_bat_d);
+    try arena.copyOut(device, i8_ref, i8_ref_d);
+    try arena.copyOut(device, i8_fus, i8_fus_d);
+    try arena.copyOut(device, std.mem.sliceAsBytes(sc_ref), sc_ref_d);
+    try arena.copyOut(device, std.mem.sliceAsBytes(sc_fus), sc_fus_d);
+
+    for (y_ref, y_bat) |yr, yb| {
+        if (@abs(yr - yb) > 1.0e-6) {
+            try out.print("[FAIL] qwen4_gdn_batched_parity: y mismatch {d} vs {d}\n", .{ yr, yb });
+            return error.VerificationFailed;
+        }
+    }
+    if (!std.mem.eql(u8, i8_ref, i8_fus)) {
+        try out.print("[FAIL] qwen4_gdn_fused_parity: out_i8 mismatch\n", .{});
+        return error.VerificationFailed;
+    }
+    for (sc_ref, sc_fus) |sr, sf| {
+        if (sr != sf) {
+            try out.print("[FAIL] qwen4_gdn_fused_parity: out_sc mismatch {e:.6} vs {e:.6}\n", .{ sr, sf });
+            return error.VerificationFailed;
+        }
+    }
+    var ctr_host: [B]u32 = undefined;
+    try arena.copyOut(device, std.mem.sliceAsBytes(&ctr_host), ctr_d);
+    for (ctr_host, 0..) |cv, bi| {
+        if (cv != 0) {
+            try out.print("[FAIL] qwen4_gdn_fused_parity: arrive_ctr[{d}]={d} != 0\n", .{ bi, cv });
+            return error.VerificationFailed;
+        }
+    }
+    try out.print("[PASS] qwen4_gdn_batched_fused (B=4, M=1+2+1+3, exact i8/sc parity + self-reset)\n", .{});
+}
+
+fn testQsaMissPlanSuite(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: *const Qwen4TestKernels,
+    arena: *arena_mod.VramArena,
+    out: anytype,
+) !void {
+    const saved = arena.mark();
+    defer arena.reset(saved);
+
+    const max_blks_per_seq: usize = 512;
+    const sel_cnt: usize = 1200; // Exercises > CHUNK=1024 multi-chunk path
+    const max_free_slots: usize = 64;
+    const cpl: u32 = 4;
+    const block_bytes: u64 = 4096;
+
+    const sel_blocks = try allocator.alloc(u32, sel_cnt);
+    defer allocator.free(sel_blocks);
+    const ram_to_vram = try allocator.alloc(i32, max_blks_per_seq);
+    defer allocator.free(ram_to_vram);
+    const free_slots = try allocator.alloc(u32, max_free_slots);
+    defer allocator.free(free_slots);
+
+    @memset(ram_to_vram, -1);
+    // Pre-seed resident hits at lb = 5 -> slot 100, lb = 120 -> slot 101
+    ram_to_vram[5] = 100;
+    ram_to_vram[120] = 101;
+    for (0..max_free_slots) |i| free_slots[i] = @intCast(200 + i);
+
+    // Fill sel_blocks with duplicates across cpl=4, hits, cross-chunk repeats, and 1 OOB block
+    for (0..sel_cnt) |i| {
+        if (i == sel_cnt - 1) {
+            sel_blocks[i] = @intCast(max_blks_per_seq * cpl + 1); // OOB -> SLOT_NONE
+        } else if (i % 10 == 0) {
+            sel_blocks[i] = 5 * cpl + @as(u32, @intCast(i % 4)); // hit -> 100
+        } else if (i % 10 == 1) {
+            sel_blocks[i] = 120 * cpl + @as(u32, @intCast(i % 4)); // hit -> 101
+        } else {
+            // Maps to 80 distinct logical blocks (> max_free_slots=64 so clamp is also exercised!)
+            const lb: u32 = @intCast(10 + (i % 80));
+            sel_blocks[i] = lb * cpl + @as(u32, @intCast(i % 4));
+        }
+    }
+
+    const sel_d = try arena.allocUpload(device, std.mem.sliceAsBytes(sel_blocks), 256);
+    const sel_cnt_d = try arena.allocUpload(device, std.mem.sliceAsBytes(&[_]u32{@intCast(sel_cnt)}), 64);
+    const res_d = try arena.allocUpload(device, std.mem.sliceAsBytes(ram_to_vram), 256);
+    const free_d = try arena.allocUpload(device, std.mem.sliceAsBytes(free_slots), 256);
+    const planned_d = try arena.alloc(sel_cnt * 4, 256);
+    const descs_d = try arena.alloc(max_free_slots * @sizeOf(abi.Hix2BlitDesc), 256);
+    const miss_cnt_d = try arena.alloc(64, 256);
+
+    const mpa = abi.Hix2Qwen4QsaMissPlanArgs{
+        .sel_blocks_va = sel_d.va,
+        .sel_count_va = sel_cnt_d.va,
+        .ram_to_vram_slot_va = res_d.va,
+        .free_vram_slots_va = free_d.va,
+        .out_planned_vram_slots_va = planned_d.va,
+        .out_blit_descs_va = descs_d.va,
+        .miss_count_va = miss_cnt_d.va,
+        .ram_pool_va = 0x1000_0000,
+        .vram_pool_va = 0x2000_0000,
+        .block_bytes = block_bytes,
+        .ram_base_slot = 0,
+        .max_blocks_per_seq = max_blks_per_seq,
+        .max_sel_blocks = sel_cnt,
+        .max_free_slots = max_free_slots,
+        .comp_per_logical = cpl,
+        .reset_miss_count = 1,
+    };
+    try device.submitKernel(q, k.qsa_miss_plan, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mpa), sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+
+    var miss_cnt: [1]u32 = .{0};
+    try arena.copyOut(device, std.mem.sliceAsBytes(&miss_cnt), miss_cnt_d);
+    if (miss_cnt[0] != max_free_slots) {
+        try out.print("[FAIL] qwen4_qsa_miss_plan: miss_cnt={d} expected={d}\n", .{ miss_cnt[0], max_free_slots });
+        return error.VerificationFailed;
+    }
+
+    const got_res = try allocator.alloc(i32, max_blks_per_seq);
+    defer allocator.free(got_res);
+    const got_planned = try allocator.alloc(u32, sel_cnt);
+    defer allocator.free(got_planned);
+    const got_descs = try allocator.alloc(abi.Hix2BlitDesc, max_free_slots);
+    defer allocator.free(got_descs);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got_res), res_d);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got_planned), planned_d);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got_descs), descs_d);
+
+    for (0..sel_cnt) |i| {
+        const lb = sel_blocks[i] / cpl;
+        if (lb >= max_blks_per_seq) {
+            if (got_planned[i] != 0xFFFF_FFFF) {
+                try out.print("[FAIL] qwen4_qsa_miss_plan: OOB idx={d} got={d}\n", .{ i, got_planned[i] });
+                return error.VerificationFailed;
+            }
+        } else {
+            const expected_slot: u32 = if (got_res[lb] >= 0) @intCast(got_res[lb]) else 0xFFFF_FFFF;
+            if (got_planned[i] != expected_slot) {
+                try out.print("[FAIL] qwen4_qsa_miss_plan: idx={d} lb={d} planned={d} res={d}\n", .{ i, lb, got_planned[i], got_res[lb] });
+                return error.VerificationFailed;
+            }
+        }
+    }
+    for (got_descs, 0..) |d, di| {
+        const exp_dst = 0x2000_0000 + @as(u64, free_slots[di]) * block_bytes;
+        if (d.dst_va != exp_dst or d.nbytes != block_bytes) {
+            try out.print("[FAIL] qwen4_qsa_miss_plan: desc[{d}] dst=0x{x} expected=0x{x}\n", .{ di, d.dst_va, exp_dst });
+            return error.VerificationFailed;
+        }
+    }
+    try out.print("[PASS] qwen4_qsa_miss_plan (sel=1200 multi-chunk, cpl=4 dedup, hits+overflow clamp)\n", .{});
+}
+
 pub fn runTestQwen4(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2823,7 +3166,9 @@ pub fn runTestQwen4(
     try testPleSuite(allocator, device, q, sig, &k, &arena, out);
     try testGdnCase(allocator, device, q, sig, &k, &arena, .sigmoid, "sigmoid", out);
     try testGdnCase(allocator, device, q, sig, &k, &arena, .silu, "silu", out);
+    try testGdnBatchedFusedSuite(allocator, device, q, sig, &k, &arena, out);
     try testQsaSuite(allocator, device, q, sig, &k, &arena, out);
+    try testQsaMissPlanSuite(allocator, device, q, sig, &k, &arena, out);
     try testMoeAndEmbedSuite(allocator, device, q, sig, &k, &arena, out);
     try testSoftcapArgmaxMultiWgSuite(allocator, device, q, sig, &k, &arena, out);
     try testFourLayerE2E(allocator, device, q, sig, &k, &arena, out);
