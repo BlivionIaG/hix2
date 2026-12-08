@@ -46,6 +46,7 @@ pub const CliConfig = struct {
     max_seq_len_opt: ?usize = null,
     max_active_seqs: usize = continuous_batch.DEFAULT_MAX_ACTIVE_SEQS,
     kv_cache_mode_opt: ?kv_conv_pager.KvCacheMode = null,
+    moe_prefill_act: ?continuous_batch.MoePrefillAct = null,
     gpu_mem_util: f64 = 0.90,
     ram_budget_mb: usize = 0,
     spill_dir: ?[]const u8 = null,
@@ -160,6 +161,12 @@ fn parseKvCacheMode(s: []const u8) !?kv_conv_pager.KvCacheMode {
     return error.InvalidArgs;
 }
 
+fn parseMoeAct(s: []const u8) !continuous_batch.MoePrefillAct {
+    if (std.mem.eql(u8, s, "a8") or std.mem.eql(u8, s, "int8")) return .int8;
+    if (std.mem.eql(u8, s, "a16") or std.mem.eql(u8, s, "fp16")) return .fp16;
+    return error.InvalidArgs;
+}
+
 fn parseIntRange(comptime T: type, s: []const u8, min_v: T, max_v: T) !T {
     const parsed = std.fmt.parseInt(T, s, 10) catch return error.InvalidArgs;
     if (parsed < min_v or parsed > max_v) return error.InvalidArgs;
@@ -189,18 +196,18 @@ fn splitFlagEq(arg: []const u8) FlagEq {
 fn isKnownOption(s: []const u8) bool {
     const sp = splitFlagEq(s);
     const known = [_][]const u8{
-        "-h",                 "--help",              "--model",
-        "--revision",         "--cache-dir",         "--hf-token",
-        "--offline",          "--tokenizer",         "--gpus",
-        "--arch",             "--backend",           "--cpu-isa",
-        "--cpu-threads",      "--hsaco-dir",         "--host",
-        "--port",             "--served-model-name", "--max-seq-len",
-        "--max-active-seqs",  "--kv-cache",          "--gpu-memory-utilization",
-        "--ram-budget-mb",    "--spill-dir",         "--prune-safetensors",
-        "--iters",            "--ref",               "--prefill-len",
-        "--prefill-chunk",    "--golden-dir",        "--vision-golden-dir",
-        "--video-golden-dir", "--audio-golden-dir",  "--speech-golden-dir",
-        "--profile",
+        "-h",                       "--help",              "--model",
+        "--revision",               "--cache-dir",         "--hf-token",
+        "--offline",                "--tokenizer",         "--gpus",
+        "--arch",                   "--backend",           "--cpu-isa",
+        "--cpu-threads",            "--hsaco-dir",         "--host",
+        "--port",                   "--served-model-name", "--max-seq-len",
+        "--max-active-seqs",        "--kv-cache",          "--moe-act",
+        "--gpu-memory-utilization", "--ram-budget-mb",     "--spill-dir",
+        "--prune-safetensors",      "--iters",             "--ref",
+        "--prefill-len",            "--prefill-chunk",     "--golden-dir",
+        "--vision-golden-dir",      "--video-golden-dir",  "--audio-golden-dir",
+        "--speech-golden-dir",      "--profile",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -397,6 +404,12 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         const kv = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.kv_cache_mode_opt = parseKvCacheMode(kv) catch {
             try out.print("Error: unknown --kv-cache '{s}' (expected auto, fp16, or int8)\n", .{kv});
+            return error.InvalidArgs;
+        };
+    } else if (std.mem.eql(u8, sp.flag, "--moe-act")) {
+        const ma = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.moe_prefill_act = parseMoeAct(ma) catch {
+            try out.print("Error: unknown --moe-act '{s}' (expected a8 or a16)\n", .{ma});
             return error.InvalidArgs;
         };
     } else if (std.mem.eql(u8, sp.flag, "--gpu-memory-utilization")) {
@@ -602,6 +615,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --max-seq-len <n>                 Max KV context (default: model max auto-fit to VRAM)
             \\  --max-active-seqs <1..64>         Max concurrent scheduler slots (default: 8)
             \\  --kv-cache <auto|fp16|int8>       KV cache precision (default: auto)
+            \\  --moe-act <a8|a16>                MoE prefill activation precision for Inkling2 (default: a8)
             \\  --gpu-memory-utilization <f>      Fraction of GPU VRAM for auto-sizing (default: 0.90)
             \\  --ram-budget-mb <n>               Host RAM offload MiB (Inkling2/Qwen4; required >0 with --spill-dir for KV disk spill, default: 0)
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
@@ -942,6 +956,28 @@ test "applyArgs review hardening: nan utilization, missing operand, HIX2_MODEL o
         const gpus = try resolveGpuList(&c_ok, std.testing.allocator, &dw);
         defer std.testing.allocator.free(gpus);
         try std.testing.expectEqualSlices(u32, &.{ 2, 3 }, gpus);
+    }
+
+    // --moe-act accepts a8/a16 and rejects unknown values
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "org/repo", "--moe-act", "a16" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(continuous_batch.MoePrefillAct.fp16, c.moe_prefill_act.?);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "org/repo", "--moe-act=a8" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(continuous_batch.MoePrefillAct.int8, c.moe_prefill_act.?);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "org/repo", "--moe-act", "fp8" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
     }
 }
 

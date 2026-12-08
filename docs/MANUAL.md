@@ -159,6 +159,7 @@ Tagged `v*` releases auto-publish the distroless image to `ghcr.io/blivioniag/hi
 | `--max-seq-len <n>` | — | auto-fit (Inkling-2-Mini); `min(131072, max)` (Qwen4); `min(32768, max)` (LFM3-Omni) | `>= 128` (up to model max) | Maximum context length |
 | `--max-active-seqs <n>` | — | `8` | `1..64` (Qwen4 caps at 4; LFM3 caps at 16) | Maximum concurrent scheduler slots |
 | `--kv-cache <mode>` | — | `auto` | `auto` \| `fp16` \| `int8` | KV cache precision |
+| `--moe-act <mode>` | — | `a8` | `a8` \| `a16` | MoE prefill activation precision (Inkling-2-Mini only) |
 | `--gpu-memory-utilization <f>` | — | `0.90` | `0.10..0.98` | Fraction of GPU VRAM used for sizing |
 | `--ram-budget-mb <n>` | — | `0` | `0` or `>= TP world` (MiB) | Host RAM offload budget (Inkling-2-Mini / Qwen4 only; required `> 0` for KV disk spill) |
 | `--spill-dir <dir>` | — | `null` | directory path | Parent directory for private disk spill (Inkling-2-Mini / Qwen4 only; KV spill requires `--ram-budget-mb > 0`, auto MoE offload may still spill experts at `0`) |
