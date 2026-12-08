@@ -360,7 +360,7 @@ fn buildAllHipModulesForArch(
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4_megakernel.hip", "qwen4_megakernel", isa_audit_step, &.{
         .{
             .name = "hix2_qwen4_decode_megakernel",
-            .max_vgprs = "128",
+            .max_vgprs = if (std.mem.startsWith(u8, gpu_arch, "gfx11")) "144" else "128",
             .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },

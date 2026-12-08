@@ -151,3 +151,94 @@ __device__ __forceinline__ void hix2_mega_group_sync(
         group_ctas,
         lds_group_gen);
 }
+
+template <bool InvVec = true, bool InvSmem = true>
+__device__ __forceinline__ void hix2_mega_barrier_sync_striped(
+    G_PTR(uint32_t) ctr,
+    G_PTR(uint32_t) gen,
+    uint32_t cta,
+    uint32_t n_ctas,
+    uint32_t* lds_gen) {
+    if (n_ctas <= 96u) {
+        hix2_mega_barrier_sync<InvVec, InvSmem>(ctr, gen, n_ctas, lds_gen);
+        return;
+    }
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t next_gen = (*lds_gen) + 1u;
+
+    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+    __syncthreads();
+    if (tid == 0u) {
+        const uint32_t g = cta & 7u;
+        const uint32_t grp_sz = (n_ctas + 7u - g) >> 3;
+        G_PTR(uint32_t) g_ctr = ctr + g * 16u;
+        G_PTR(uint32_t) m_ctr = ctr + 128u;
+        G_PTR(uint32_t) g_gen = gen + g * 16u;
+        const uint32_t ticket = __atomic_fetch_add(g_ctr, 1u, __ATOMIC_RELAXED);
+        bool is_last = false;
+        if (ticket + 1u == next_gen * grp_sz) {
+            const uint32_t mt = __atomic_fetch_add(m_ctr, 1u, __ATOMIC_RELAXED);
+            if (mt + 1u == next_gen * 8u) {
+                is_last = true;
+                #pragma unroll
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    G_PTR(uint32_t) gk = gen + k * 16u;
+#if defined(HIX2_RDNA2)
+                    asm volatile(
+                        "global_store_dword %0, %1, off glc"
+                        :: "v"(gk), "v"(next_gen) : "memory");
+#elif defined(HIX2_RDNA3)
+                    asm volatile(
+                        "global_store_b32 %0, %1, off glc"
+                        :: "v"(gk), "v"(next_gen) : "memory");
+#else
+                    *gk = next_gen;
+#endif
+                }
+                asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+            }
+        }
+        if (!is_last) {
+            while (true) {
+                const uint32_t cur_g = hix2_load_u32_glc(g_gen);
+                if (static_cast<int32_t>(cur_g - next_gen) >= 0) break;
+                __builtin_amdgcn_s_sleep(1);
+            }
+        }
+        *lds_gen = next_gen;
+        if constexpr (InvVec) {
+            asm volatile("buffer_gl1_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
+        }
+    }
+    __syncthreads();
+    if constexpr (InvVec && InvSmem) {
+        asm volatile("buffer_gl0_inv\n\ts_dcache_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+    } else if constexpr (InvVec) {
+        asm volatile("buffer_gl0_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
+    } else if constexpr (InvSmem) {
+        asm volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
+    }
+}
+
+template <
+    typename StateT,
+    bool InvVec = true,
+    bool InvSmem = true,
+    uint32_t FallbackCtas = 0u,
+    bool PinSgpr = true>
+__device__ __forceinline__ void hix2_mega_grid_sync_striped(
+    uint64_t state_va,
+    uint32_t* lds_step_gen) {
+    G_CPTR(StateT) st = reinterpret_cast<G_CPTR(StateT)>(hix2_uniform_u64<PinSgpr>(state_va));
+    const uint32_t raw_mc = st->mega_ctas;
+    const uint32_t mega_ctas = (FallbackCtas != 0u)
+        ? hix2_uniform_u32<PinSgpr>((raw_mc != 0u) ? raw_mc : FallbackCtas)
+        : hix2_uniform_u32<PinSgpr>(raw_mc);
+    const uint32_t cta = hix2_uniform_u32<PinSgpr>(static_cast<uint32_t>(blockIdx.x));
+    hix2_mega_barrier_sync_striped<InvVec, InvSmem>(
+        reinterpret_cast<G_PTR(uint32_t)>(st->barrier_ctr_va),
+        reinterpret_cast<G_PTR(uint32_t)>(st->barrier_gen_va),
+        cta,
+        mega_ctas,
+        lds_step_gen);
+}

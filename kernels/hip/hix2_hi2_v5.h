@@ -180,6 +180,12 @@ __device__ __forceinline__ uint32_t hix2_load_u32_slc(
     return (use_slc != 0u) ? hix2_load_u32_slc<true>(p) : hix2_load_u32_slc<false>(p);
 }
 
+typedef uint32_t hix2_u32x4 __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ uint4 hix2_load_u4_slc(G_CPTR(uint4) __restrict__ p) {
+    const hix2_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(hix2_u32x4)>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
 template <bool CacheTiles = true>
 __device__ __forceinline__ void hix2_v5_fwht_quant_row(
     uint64_t x_va,

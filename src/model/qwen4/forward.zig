@@ -430,7 +430,7 @@ pub fn submitRoutedMoe(
     };
     try self.device.submitKernelEx(rk.q, rk.k.v5_fwht_quant, .{ if (pair_q) pairs else m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13), null, q_pipe);
 
-    if (m_tokens == 1) {
+    if (m_tokens <= 8) {
         try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
 
         const gv13 = abi.Hix2V5GemvA8Args{

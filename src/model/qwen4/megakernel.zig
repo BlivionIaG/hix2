@@ -23,7 +23,8 @@ comptime {
 }
 
 pub fn resolveMegaCtas(simd_count: u32) u32 {
-    return hal.resolveMegaCtas(simd_count, DEFAULT_MEGA_CTAS, abi.HIX2_QWEN4_MEGA_MAX_CTAS);
+    const want: u32 = if (simd_count >= 2) simd_count / 2 else DEFAULT_MEGA_CTAS;
+    return @min(want, abi.HIX2_QWEN4_MEGA_MAX_CTAS);
 }
 
 pub const PleLayerInput = struct {
@@ -425,7 +426,18 @@ pub const Qwen4MegaWorker = struct {
         mega_k: hal.KernelDesc,
         cfg: BuildConfig,
     ) !Qwen4MegaWorker {
-        const mega_ctas = resolveMegaCtas(device.simdCount(0));
+        const simd_count = device.simdCount(0);
+        const hw_ctas = resolveMegaCtas(simd_count);
+        const max_hw_ctas: u32 = if (simd_count > 0) @min(simd_count, abi.HIX2_QWEN4_MEGA_MAX_CTAS) else abi.HIX2_QWEN4_MEGA_MAX_CTAS;
+        const mega_ctas: u32 = blk: {
+            if (std.c.getenv("HIX2_QWEN4_MEGA_CTAS")) |raw| {
+                const s = std.mem.sliceTo(raw, 0);
+                if (std.fmt.parseInt(u32, s, 10)) |v| {
+                    if (v >= 1) break :blk @min(v, max_hw_ctas);
+                } else |_| {}
+            }
+            break :blk hw_ctas;
+        };
         const num_layers: usize = cfg.layers.len;
         const n_slot_states: usize = cfg.slot_layer_states.len;
         std.debug.assert(n_slot_states == @as(usize, cfg.max_active_seqs) * num_layers);
@@ -445,7 +457,7 @@ pub const Qwen4MegaWorker = struct {
         const argmax_val_bytes = std.mem.alignForward(usize, @as(usize, mega_ctas) * @sizeOf(f32), 256);
         const argmax_idx_bytes = std.mem.alignForward(usize, @as(usize, mega_ctas) * @sizeOf(u32), 256);
         const state_bytes = std.mem.alignForward(usize, @sizeOf(abi.Hix2Qwen4MegaState), 256);
-        const total_arena_bytes = layers_bytes + slot_states_bytes + ple_sigs_bytes + argmax_val_bytes + argmax_idx_bytes + state_bytes + 4096;
+        const total_arena_bytes = layers_bytes + slot_states_bytes + ple_sigs_bytes + argmax_val_bytes + argmax_idx_bytes + state_bytes + 8192;
 
         var mega_arena = try arena_mod.VramArena.init(device, 0, total_arena_bytes, mem_kind);
         errdefer mega_arena.deinit(device);
@@ -477,8 +489,8 @@ pub const Qwen4MegaWorker = struct {
             break :blk s;
         };
 
-        const barrier_ctr_slice = try mega_arena.alloc(64, 256);
-        const barrier_gen_slice = try mega_arena.alloc(64, 256);
+        const barrier_ctr_slice = try mega_arena.alloc(1024, 256);
+        const barrier_gen_slice = try mega_arena.alloc(1024, 256);
         try mega_arena.zeroSlice(allocator, device, barrier_ctr_slice);
         try mega_arena.zeroSlice(allocator, device, barrier_gen_slice);
 
@@ -632,6 +644,7 @@ test "qwen4 megakernel ABI sizes and cacheline packet alignment" {
 test "qwen4 megakernel resolveMegaCtas handles auto-detect and clamping" {
     try std.testing.expectEqual(@as(u32, 72), resolveMegaCtas(144));
     try std.testing.expectEqual(@as(u32, 96), resolveMegaCtas(192));
+    try std.testing.expectEqual(abi.HIX2_QWEN4_MEGA_MAX_CTAS, resolveMegaCtas(1024));
     try std.testing.expectEqual(DEFAULT_MEGA_CTAS, resolveMegaCtas(0));
 }
 

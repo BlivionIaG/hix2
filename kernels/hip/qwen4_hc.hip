@@ -1,5 +1,5 @@
 #include "hix2_abi.h"
-#include "hix2_common.h"
+#include "hix2_hi2_v5.h"
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_hc_expand_f16(Hix2Qwen4HcExpandArgs args) {
@@ -246,9 +246,35 @@ void hix2_qwen4_hc_down_silu_inj_f16(Hix2Qwen4HcDownSiluInjArgs args) {
                 reinterpret_cast<G_CPTR(uint16_t)>(is_inj ? args.inj_w_va : args.down_w_va) +
                 static_cast<uint64_t>(w_row_idx) * K);
             uint32_t p = htid;
+            for (; p + 384u < n_v4; p += 512u) {
+                const uint4 wv0 = hix2_load_u4_slc(&w_u4[p + 0u]);
+                const uint4 wv1 = hix2_load_u4_slc(&w_u4[p + 128u]);
+                const uint4 wv2 = hix2_load_u4_slc(&w_u4[p + 256u]);
+                const uint4 wv3 = hix2_load_u4_slc(&w_u4[p + 384u]);
+                const uint4 xv0 = s_x4[p + 0u];
+                const uint4 xv1 = s_x4[p + 128u];
+                const uint4 xv2 = s_x4[p + 256u];
+                const uint4 xv3 = s_x4[p + 384u];
+                acc = hix2_dot2_u32(xv0.x, wv0.x, acc);
+                acc = hix2_dot2_u32(xv0.y, wv0.y, acc);
+                acc = hix2_dot2_u32(xv0.z, wv0.z, acc);
+                acc = hix2_dot2_u32(xv0.w, wv0.w, acc);
+                acc = hix2_dot2_u32(xv1.x, wv1.x, acc);
+                acc = hix2_dot2_u32(xv1.y, wv1.y, acc);
+                acc = hix2_dot2_u32(xv1.z, wv1.z, acc);
+                acc = hix2_dot2_u32(xv1.w, wv1.w, acc);
+                acc = hix2_dot2_u32(xv2.x, wv2.x, acc);
+                acc = hix2_dot2_u32(xv2.y, wv2.y, acc);
+                acc = hix2_dot2_u32(xv2.z, wv2.z, acc);
+                acc = hix2_dot2_u32(xv2.w, wv2.w, acc);
+                acc = hix2_dot2_u32(xv3.x, wv3.x, acc);
+                acc = hix2_dot2_u32(xv3.y, wv3.y, acc);
+                acc = hix2_dot2_u32(xv3.z, wv3.z, acc);
+                acc = hix2_dot2_u32(xv3.w, wv3.w, acc);
+            }
             for (; p + 128u < n_v4; p += 256u) {
-                const uint4 wv0 = w_u4[p];
-                const uint4 wv1 = w_u4[p + 128u];
+                const uint4 wv0 = hix2_load_u4_slc(&w_u4[p]);
+                const uint4 wv1 = hix2_load_u4_slc(&w_u4[p + 128u]);
                 const uint4 xv0 = s_x4[p];
                 const uint4 xv1 = s_x4[p + 128u];
                 acc = hix2_dot2_u32(xv0.x, wv0.x, acc);
@@ -261,7 +287,7 @@ void hix2_qwen4_hc_down_silu_inj_f16(Hix2Qwen4HcDownSiluInjArgs args) {
                 acc = hix2_dot2_u32(xv1.w, wv1.w, acc);
             }
             if (p < n_v4) {
-                const uint4 wv = w_u4[p];
+                const uint4 wv = hix2_load_u4_slc(&w_u4[p]);
                 const uint4 xv = s_x4[p];
                 acc = hix2_dot2_u32(xv.x, wv.x, acc);
                 acc = hix2_dot2_u32(xv.y, wv.y, acc);
@@ -372,7 +398,7 @@ void hix2_qwen4_hc_up_gate_mix_f16(Hix2Qwen4HcUpGateMixArgs args) {
             if (can_v4 && ((reinterpret_cast<uint64_t>(up_row) & 15ull) == 0ull)) {
                 G_CPTR(uint4) w_u4 = reinterpret_cast<G_CPTR(uint4)>(up_row);
                 for (uint32_t p = lane; p < r_v4; p += 32u) {
-                    const uint4 wv = w_u4[p];
+                    const uint4 wv = hix2_load_u4_slc(&w_u4[p]);
                     const uint4 xv = su_u4[p];
                     dot_g = hix2_dot2_u32(xv.x, wv.x, dot_g);
                     dot_g = hix2_dot2_u32(xv.y, wv.y, dot_g);
