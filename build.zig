@@ -261,6 +261,11 @@ fn buildAllHipModulesForArch(
             .require_insns = &.{ "v_perm_b32", DOT4_I8, "global_load_.*slc" },
         },
         .{
+            .name = "hix2_v5_gemv_a8_cta_sk4_conv_silu",
+            .max_vgprs = if (is_rdna3) "96" else "80",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8, "global_load_.*slc" },
+        },
+        .{
             .name = "hix2_v5_gemm_a8",
             .max_vgprs = "192",
             .require_insns = if (is_rdna3) &.{ "v_perm_b32", WMMA_IU8 } else &.{ "v_perm_b32", DOT4_I8 },

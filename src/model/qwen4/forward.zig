@@ -1092,37 +1092,84 @@ pub fn submitLayerGdn(
 
     const qkv_sk = v5DenseUsesSplitK(gw.qkv, m_tot);
     const z_sk = v5DenseUsesSplitK(gw.z, m_tot);
-    if (qkv_sk and z_sk) {
-        try submitV5DenseMatmul(self, rk, rk.scratch.x_i8.va, rk.scratch.x_sc.va, gw.qkv, rk.scratch.gdn_qkv.va, m_tot, c_gdn, false, q_pipe);
-        try submitV5DenseMatmul(self, rk, z_i8_va, z_sc_va, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
-    } else if (qkv_sk) {
-        try submitV5DenseMatmul(self, rk, z_i8_va, z_sc_va, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
-        try submitV5DenseMatmul(self, rk, rk.scratch.x_i8.va, rk.scratch.x_sc.va, gw.qkv, rk.scratch.gdn_qkv.va, m_tot, c_gdn, false, q_par);
-    } else {
-        try submitV5DenseMatmul(self, rk, rk.scratch.x_i8.va, rk.scratch.x_sc.va, gw.qkv, rk.scratch.gdn_qkv.va, m_tot, c_gdn, false, q_pipe);
-        try submitV5DenseMatmul(self, rk, z_i8_va, z_sc_va, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_par);
-    }
-
-    const qkv_rot = gw.qkv.desc0.rot_out > 1;
-    const z_rot = gw.z.desc0.rot_out > 1;
-    if (qkv_rot) {
-        try submitGdnQkvUnrot(self, rk, gw.*, m_tot, q_pipe);
-        if (z_rot) try submitV5Unrot(self, rk, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_par);
-    } else if (z_rot) {
-        try submitV5Unrot(self, rk, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
-    }
-    const gca0_opts = if (!qkv_rot and z_rot) q_par else q_pipe;
-    for (items, 0..) |it, bi| {
-        const gca = abi.Hix2Qwen4GdnConvSiluArgs{
-            .qkv_io_va = rk.scratch.gdn_qkv.va + @as(u64, self.batch_tok_offs[bi]) * @as(u64, c_gdn) * 2,
+    const can_fuse_qkv_conv = !qkv_sk and
+        (gw.qkv.desc0.rot_out <= 1) and
+        (gw.qkv.desc0.r_total == c_gdn) and
+        (mc.linear_conv_kernel_dim == 4) and
+        canUseV5CtaSk4(m_tot, gw.qkv.desc0.r_total, gw.qkv.desc0.k_cols) and
+        (items.len == 1 or (items.len <= 4 and blk: {
+            for (items) |it| {
+                if (it.tokens.len != 1) break :blk false;
+            }
+            break :blk true;
+        }));
+    if (can_fuse_qkv_conv) {
+        var conv_vas: [4]u64 = @splat(0);
+        if (items.len > 1) {
+            for (items, 0..) |it, bi| {
+                conv_vas[bi] = rk.slots[it.sl.slot_idx].gdn_conv_state[lw.sub_idx].va;
+            }
+        } else {
+            conv_vas[0] = rk.slots[items[0].sl.slot_idx].gdn_conv_state[lw.sub_idx].va;
+        }
+        const qkv_conv_args = abi.Hix2V5GemvA8ConvSiluArgs{
+            .x_i8_va = rk.scratch.x_i8.va,
+            .x_sc_va = rk.scratch.x_sc.va,
+            .desc_va = gw.qkv.descs.va,
+            .out_va = rk.scratch.gdn_qkv.va,
             .conv_w_va = gw.conv1d.va,
-            .conv_state_io_va = rk.slots[it.sl.slot_idx].gdn_conv_state[lw.sub_idx].va,
-            .m_tokens = @intCast(it.tokens.len),
-            .channels = c_gdn,
+            .conv_state_vas = conv_vas,
+            .m_tokens = m_tot,
+            .out_stride = c_gdn,
             .kernel_size = mc.linear_conv_kernel_dim,
             .update_state = 1,
+            .use_slc = 1,
+            .batched_slots = if (items.len > 1) 1 else 0,
         };
-        try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu, .{ c_gdn / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca), null, if (bi == 0) gca0_opts else q_par);
+        const g_r_qkv = (gw.qkv.desc0.r_total + 63) / 64;
+        if (z_sk) {
+            try submitV5DenseMatmul(self, rk, z_i8_va, z_sc_va, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
+            try self.device.submitKernelEx(rk.q, rk.k.v5_gemv_a8_cta_sk4_conv_silu, .{ g_r_qkv, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qkv_conv_args), null, q_par);
+        } else {
+            try self.device.submitKernelEx(rk.q, rk.k.v5_gemv_a8_cta_sk4_conv_silu, .{ g_r_qkv, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qkv_conv_args), null, q_pipe);
+            try submitV5DenseMatmul(self, rk, z_i8_va, z_sc_va, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_par);
+        }
+        if (gw.z.desc0.rot_out > 1) {
+            try submitV5Unrot(self, rk, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
+        }
+    } else {
+        if (qkv_sk and z_sk) {
+            try submitV5DenseMatmul(self, rk, rk.scratch.x_i8.va, rk.scratch.x_sc.va, gw.qkv, rk.scratch.gdn_qkv.va, m_tot, c_gdn, false, q_pipe);
+            try submitV5DenseMatmul(self, rk, z_i8_va, z_sc_va, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
+        } else if (qkv_sk) {
+            try submitV5DenseMatmul(self, rk, z_i8_va, z_sc_va, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
+            try submitV5DenseMatmul(self, rk, rk.scratch.x_i8.va, rk.scratch.x_sc.va, gw.qkv, rk.scratch.gdn_qkv.va, m_tot, c_gdn, false, q_par);
+        } else {
+            try submitV5DenseMatmul(self, rk, rk.scratch.x_i8.va, rk.scratch.x_sc.va, gw.qkv, rk.scratch.gdn_qkv.va, m_tot, c_gdn, false, q_pipe);
+            try submitV5DenseMatmul(self, rk, z_i8_va, z_sc_va, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_par);
+        }
+
+        const qkv_rot = gw.qkv.desc0.rot_out > 1;
+        const z_rot = gw.z.desc0.rot_out > 1;
+        if (qkv_rot) {
+            try submitGdnQkvUnrot(self, rk, gw.*, m_tot, q_pipe);
+            if (z_rot) try submitV5Unrot(self, rk, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_par);
+        } else if (z_rot) {
+            try submitV5Unrot(self, rk, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
+        }
+        const gca0_opts = if (!qkv_rot and z_rot) q_par else q_pipe;
+        for (items, 0..) |it, bi| {
+            const gca = abi.Hix2Qwen4GdnConvSiluArgs{
+                .qkv_io_va = rk.scratch.gdn_qkv.va + @as(u64, self.batch_tok_offs[bi]) * @as(u64, c_gdn) * 2,
+                .conv_w_va = gw.conv1d.va,
+                .conv_state_io_va = rk.slots[it.sl.slot_idx].gdn_conv_state[lw.sub_idx].va,
+                .m_tokens = @intCast(it.tokens.len),
+                .channels = c_gdn,
+                .kernel_size = mc.linear_conv_kernel_dim,
+                .update_state = 1,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu, .{ c_gdn / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca), null, if (bi == 0) gca0_opts else q_par);
+        }
     }
 
     for (items, 0..) |it, bi| {

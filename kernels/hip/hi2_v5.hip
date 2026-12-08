@@ -100,12 +100,15 @@ __device__ __forceinline__ void hix2_v5_cta_sk4_reduce(
     }
 }
 
-template <bool UseSlc, bool SplitK = false, bool CtaSk4 = false>
-__device__ __forceinline__ void hix2_v5_gemv_a8_impl(const Hix2V5GemvA8Args& args) {
+template <bool UseSlc, bool SplitK = false, bool CtaSk4 = false, bool ConvSilu = false, typename ArgsT = Hix2V5GemvA8Args>
+__device__ __forceinline__ void hix2_v5_gemv_a8_impl(const ArgsT& args) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t sub_tid = CtaSk4 ? (tid & 63u) : tid;
     const uint32_t g = static_cast<uint32_t>(blockIdx.x);
-    const bool is_routed = (args.router_ids_va != 0ull);
+    bool is_routed = false;
+    if constexpr (!ConvSilu) {
+        is_routed = (args.router_ids_va != 0ull);
+    }
     if constexpr (SplitK) {
         if (is_routed) return;
     }
@@ -118,13 +121,20 @@ __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const Hix2V5GemvA8Args& arg
     uint32_t pid = 0u;
     G_CPTR(Hix2Hi2V5Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(args.desc_va);
 
-    if (is_routed) {
-        pid = static_cast<uint32_t>(blockIdx.y);
-        if (pid >= args.m_tokens) return;
-        const uint32_t eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid] % args.expert_mod;
-        desc = &desc[eid];
-        m_base = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
-        n_m = 1u;
+    if constexpr (!ConvSilu) {
+        if (is_routed) {
+            pid = static_cast<uint32_t>(blockIdx.y);
+            if (pid >= args.m_tokens) return;
+            const uint32_t eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid] % args.expert_mod;
+            desc = &desc[eid];
+            m_base = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
+            n_m = 1u;
+        } else {
+            m_base = static_cast<uint32_t>(blockIdx.y) * 4u;
+            if (m_base >= args.m_tokens) return;
+            const uint32_t rem_m = args.m_tokens - m_base;
+            n_m = (rem_m < 4u) ? rem_m : 4u;
+        }
     } else {
         m_base = static_cast<uint32_t>(blockIdx.y) * 4u;
         if (m_base >= args.m_tokens) return;
@@ -449,21 +459,77 @@ __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const Hix2V5GemvA8Args& arg
     }
 
     const float rs = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va)[row];
-    const uint64_t out_row_base = is_routed ? static_cast<uint64_t>(pid) : static_cast<uint64_t>(m_base);
-
-    if (args.out_f32 != 0u) {
-        G_PTR(float) __restrict__ out32 = reinterpret_cast<G_PTR(float)>(args.out_va);
-        out32[(out_row_base + 0ull) * out_stride + row] = static_cast<float>(acc0) * (rs * x_sc[m_base + 0u]);
-        if (n_m > 1u) out32[(out_row_base + 1ull) * out_stride + row] = static_cast<float>(acc1) * (rs * x_sc[m_base + 1u]);
-        if (n_m > 2u) out32[(out_row_base + 2ull) * out_stride + row] = static_cast<float>(acc2) * (rs * x_sc[m_base + 2u]);
-        if (n_m > 3u) out32[(out_row_base + 3ull) * out_stride + row] = static_cast<float>(acc3) * (rs * x_sc[m_base + 3u]);
-    } else {
+    if constexpr (ConvSilu) {
+        if (args.kernel_size != 4u) return;
+        G_CPTR(uint16_t) cw = reinterpret_cast<G_CPTR(uint16_t)>(args.conv_w_va) + static_cast<uint64_t>(row) * 4u;
+        const float w0 = hix2_h_bits2f(cw[0]);
+        const float w1 = hix2_h_bits2f(cw[1]);
+        const float w2 = hix2_h_bits2f(cw[2]);
+        const float w3 = hix2_h_bits2f(cw[3]);
         G_PTR(uint16_t) __restrict__ out16 = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
-        const float xs0 = x_sc[m_base + 0u];
-        out16[(out_row_base + 0ull) * out_stride + row] = v5_scale_to_f16(acc0, rs, xs0);
-        if (n_m > 1u) out16[(out_row_base + 1ull) * out_stride + row] = v5_scale_to_f16(acc1, rs, x_sc[m_base + 1u]);
-        if (n_m > 2u) out16[(out_row_base + 2ull) * out_stride + row] = v5_scale_to_f16(acc2, rs, x_sc[m_base + 2u]);
-        if (n_m > 3u) out16[(out_row_base + 3ull) * out_stride + row] = v5_scale_to_f16(acc3, rs, x_sc[m_base + 3u]);
+        const int32_t accs[4] = { acc0, acc1, acc2, acc3 };
+        if (args.batched_slots != 0u) {
+            #pragma unroll
+            for (uint32_t ti = 0u; ti < 4u; ++ti) {
+                if (ti < n_m) {
+                    const uint16_t x_b = v5_scale_to_f16(accs[ti], rs, x_sc[m_base + ti]);
+                    G_PTR(uint16_t) st = reinterpret_cast<G_PTR(uint16_t)>(args.conv_state_vas[ti]) + static_cast<uint64_t>(row) * 3u;
+                    const uint16_t h0 = st[0];
+                    const uint16_t h1 = st[1];
+                    const uint16_t h2 = st[2];
+                    const float y = w0 * hix2_h_bits2f(h0) + w1 * hix2_h_bits2f(h1) +
+                                    w2 * hix2_h_bits2f(h2) + w3 * hix2_h_bits2f(x_b);
+                    const float act = y / (1.0f + expf(-y));
+                    out16[(static_cast<uint64_t>(m_base) + ti) * out_stride + row] = hix2_f2h_bits(act);
+                    if (args.update_state != 0u) {
+                        st[0] = h1;
+                        st[1] = h2;
+                        st[2] = x_b;
+                    }
+                }
+            }
+        } else {
+            G_PTR(uint16_t) st = reinterpret_cast<G_PTR(uint16_t)>(args.conv_state_vas[0]) + static_cast<uint64_t>(row) * 3u;
+            uint16_t h0 = st[0];
+            uint16_t h1 = st[1];
+            uint16_t h2 = st[2];
+            #pragma unroll
+            for (uint32_t ti = 0u; ti < 4u; ++ti) {
+                if (ti < n_m) {
+                    const uint16_t x_b = v5_scale_to_f16(accs[ti], rs, x_sc[m_base + ti]);
+                    const float y = w0 * hix2_h_bits2f(h0) + w1 * hix2_h_bits2f(h1) +
+                                    w2 * hix2_h_bits2f(h2) + w3 * hix2_h_bits2f(x_b);
+                    h0 = h1;
+                    h1 = h2;
+                    h2 = x_b;
+                    const float act = y / (1.0f + expf(-y));
+                    out16[(static_cast<uint64_t>(m_base) + ti) * out_stride + row] = hix2_f2h_bits(act);
+                }
+            }
+            if (args.update_state != 0u) {
+                st[0] = h0;
+                st[1] = h1;
+                st[2] = h2;
+            }
+        }
+        return;
+    } else {
+        const uint64_t out_row_base = is_routed ? static_cast<uint64_t>(pid) : static_cast<uint64_t>(m_base);
+
+        if (args.out_f32 != 0u) {
+            G_PTR(float) __restrict__ out32 = reinterpret_cast<G_PTR(float)>(args.out_va);
+            out32[(out_row_base + 0ull) * out_stride + row] = static_cast<float>(acc0) * (rs * x_sc[m_base + 0u]);
+            if (n_m > 1u) out32[(out_row_base + 1ull) * out_stride + row] = static_cast<float>(acc1) * (rs * x_sc[m_base + 1u]);
+            if (n_m > 2u) out32[(out_row_base + 2ull) * out_stride + row] = static_cast<float>(acc2) * (rs * x_sc[m_base + 2u]);
+            if (n_m > 3u) out32[(out_row_base + 3ull) * out_stride + row] = static_cast<float>(acc3) * (rs * x_sc[m_base + 3u]);
+        } else {
+            G_PTR(uint16_t) __restrict__ out16 = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
+            const float xs0 = x_sc[m_base + 0u];
+            out16[(out_row_base + 0ull) * out_stride + row] = v5_scale_to_f16(acc0, rs, xs0);
+            if (n_m > 1u) out16[(out_row_base + 1ull) * out_stride + row] = v5_scale_to_f16(acc1, rs, x_sc[m_base + 1u]);
+            if (n_m > 2u) out16[(out_row_base + 2ull) * out_stride + row] = v5_scale_to_f16(acc2, rs, x_sc[m_base + 2u]);
+            if (n_m > 3u) out16[(out_row_base + 3ull) * out_stride + row] = v5_scale_to_f16(acc3, rs, x_sc[m_base + 3u]);
+        }
     }
 }
 
@@ -491,6 +557,15 @@ void hix2_v5_gemv_a8_cta_sk4(Hix2V5GemvA8Args args) {
         hix2_v5_gemv_a8_impl<true, false, true>(args);
     } else {
         hix2_v5_gemv_a8_impl<false, false, true>(args);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_v5_gemv_a8_cta_sk4_conv_silu(Hix2V5GemvA8ConvSiluArgs args) {
+    if (hix2_readfirst_u32(args.use_slc) != 0u) {
+        hix2_v5_gemv_a8_impl<true, false, true, true, Hix2V5GemvA8ConvSiluArgs>(args);
+    } else {
+        hix2_v5_gemv_a8_impl<false, false, true, true, Hix2V5GemvA8ConvSiluArgs>(args);
     }
 }
 
