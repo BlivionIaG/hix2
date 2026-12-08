@@ -753,11 +753,11 @@ __device__ __forceinline__ void qwen4_hc_sublayer_in(
                     const float sig1 = 1.0f / (1.0f + expf(-gl1));
                     const float sig2 = 1.0f / (1.0f + expf(-gl2));
                     const float sig3 = 1.0f / (1.0f + expf(-gl3));
-                    const float mix_acc =
-                        sig0 * hix2_h_bits2f(s_hat_base[static_cast<uint64_t>(0u) * H + i]) +
-                        sig1 * hix2_h_bits2f(s_hat_base[static_cast<uint64_t>(1u) * H + i]) +
-                        sig2 * hix2_h_bits2f(s_hat_base[static_cast<uint64_t>(2u) * H + i]) +
-                        sig3 * hix2_h_bits2f(s_hat_base[static_cast<uint64_t>(3u) * H + i]);
+                    float mix_acc = 0.0f;
+                    mix_acc = fmaf(sig0, hix2_h_bits2f(s_hat_base[static_cast<uint64_t>(0u) * H + i]), mix_acc);
+                    mix_acc = fmaf(sig1, hix2_h_bits2f(s_hat_base[static_cast<uint64_t>(1u) * H + i]), mix_acc);
+                    mix_acc = fmaf(sig2, hix2_h_bits2f(s_hat_base[static_cast<uint64_t>(2u) * H + i]), mix_acc);
+                    mix_acc = fmaf(sig3, hix2_h_bits2f(s_hat_base[static_cast<uint64_t>(3u) * H + i]), mix_acc);
                     out_p[i] = hix2_f2h_bits(mix_acc * inv_hc);
                 }
             }

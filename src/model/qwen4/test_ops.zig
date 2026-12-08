@@ -317,7 +317,7 @@ fn testHcSuite(
         .inv_hc = 0.25,
         .pad = 0,
     };
-    try device.submitKernel(q, k.hc_down_silu_inj, .{ (R_hc + HC + 1) / 2, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&a_dsi1), null);
+    try device.submitKernel(q, k.hc_down_silu_inj, .{ (R_hc + HC + 1) / 2, m_tokens, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_dsi1), null);
     const a_ugm1 = abi.Hix2Qwen4HcUpGateMixArgs{
         .s_hat_va = s_hat_d.va,
         .hc_u_va = u_d.va,
@@ -346,7 +346,7 @@ fn testHcSuite(
         .inv_hc = 0.25,
         .pad = 0,
     };
-    try device.submitKernel(q, k.hc_down_silu_inj, .{ (R_hc + 1) / 2, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&a_dsi2), null);
+    try device.submitKernel(q, k.hc_down_silu_inj, .{ (R_hc + 1) / 2, m_tokens, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a_dsi2), null);
     const a_ugm2 = abi.Hix2Qwen4HcUpGateMixArgs{
         .s_hat_va = s_hat_d.va,
         .hc_u_va = u_d.va,

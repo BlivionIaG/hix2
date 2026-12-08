@@ -853,7 +853,7 @@ pub fn submitHcDownUp(
         .inv_hc = inv_hc,
         .pad = 0,
     };
-    try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ (R_hc + inj_rows + 1) / 2, m, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
+    try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ (R_hc + inj_rows + 1) / 2, m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
 
     const ugm = abi.Hix2Qwen4HcUpGateMixArgs{
         .s_hat_va = rk.scratch.s_hat.va,

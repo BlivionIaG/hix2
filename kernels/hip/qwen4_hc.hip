@@ -207,18 +207,85 @@ void hix2_qwen4_hc_combine_f16(Hix2Qwen4HcCombineArgs args) {
     }
 }
 
-extern "C" __global__ __launch_bounds__(64)
+extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_hc_down_silu_inj_f16(Hix2Qwen4HcDownSiluInjArgs args) {
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t wave = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    const uint32_t row = static_cast<uint32_t>(blockIdx.x) * 2u + wave;
+    alignas(16) __shared__ uint4 s_x4[1024];
+    __shared__ float lds_red[8];
+
     const uint32_t t = static_cast<uint32_t>(blockIdx.y);
+    if (t >= args.m_tokens) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t half = tid >> 7;
+    const uint32_t htid = tid & 127u;
+    const uint32_t hwave = htid >> 5;
+    const uint32_t hlane = htid & 31u;
+    const uint32_t row = static_cast<uint32_t>(blockIdx.x) * 2u + half;
     const uint32_t total_rows = args.r_hc + ((args.inj_w_va != 0ull) ? args.hc_count : 0u);
-    if (t >= args.m_tokens || row >= total_rows) return;
+    const bool active = (row < total_rows);
 
     const uint32_t K = args.hch_cols;
     G_CPTR(uint16_t) x_f16 = reinterpret_cast<G_CPTR(uint16_t)>(args.s_hat_va) + static_cast<uint64_t>(t) * K;
+    const bool can_v4 = ((K & 7u) == 0u) &&
+                        ((reinterpret_cast<uint64_t>(x_f16) | args.down_w_va) & 15ull) == 0ull &&
+                        (args.inj_w_va == 0ull || (args.inj_w_va & 15ull) == 0ull);
+    const uint32_t n_v4 = K >> 3;
+
+    if (can_v4 && n_v4 <= 1024u) {
+        G_CPTR(uint4) x_u4 = reinterpret_cast<G_CPTR(uint4)>(x_f16);
+        for (uint32_t p = tid; p < n_v4; p += 256u) {
+            s_x4[p] = x_u4[p];
+        }
+        __syncthreads();
+
+        float acc = 0.0f;
+        if (active) {
+            const bool is_inj = (row >= args.r_hc);
+            const uint32_t w_row_idx = is_inj ? (row - args.r_hc) : row;
+            G_CPTR(uint4) w_u4 = reinterpret_cast<G_CPTR(uint4)>(
+                reinterpret_cast<G_CPTR(uint16_t)>(is_inj ? args.inj_w_va : args.down_w_va) +
+                static_cast<uint64_t>(w_row_idx) * K);
+            uint32_t p = htid;
+            for (; p + 128u < n_v4; p += 256u) {
+                const uint4 wv0 = w_u4[p];
+                const uint4 wv1 = w_u4[p + 128u];
+                const uint4 xv0 = s_x4[p];
+                const uint4 xv1 = s_x4[p + 128u];
+                acc = hix2_dot2_u32(xv0.x, wv0.x, acc);
+                acc = hix2_dot2_u32(xv0.y, wv0.y, acc);
+                acc = hix2_dot2_u32(xv0.z, wv0.z, acc);
+                acc = hix2_dot2_u32(xv0.w, wv0.w, acc);
+                acc = hix2_dot2_u32(xv1.x, wv1.x, acc);
+                acc = hix2_dot2_u32(xv1.y, wv1.y, acc);
+                acc = hix2_dot2_u32(xv1.z, wv1.z, acc);
+                acc = hix2_dot2_u32(xv1.w, wv1.w, acc);
+            }
+            if (p < n_v4) {
+                const uint4 wv = w_u4[p];
+                const uint4 xv = s_x4[p];
+                acc = hix2_dot2_u32(xv.x, wv.x, acc);
+                acc = hix2_dot2_u32(xv.y, wv.y, acc);
+                acc = hix2_dot2_u32(xv.z, wv.z, acc);
+                acc = hix2_dot2_u32(xv.w, wv.w, acc);
+            }
+        }
+        acc = hix2_block_sum_128_f32(acc, static_cast<int>(hwave), static_cast<int>(hlane), &lds_red[half * 4u]);
+        if (active && htid == 0u) {
+            const float gemv_f16 = hix2_round_f16_f(acc);
+            if (row >= args.r_hc) {
+                reinterpret_cast<G_PTR(uint16_t)>(args.hc_inj_out_va)[static_cast<uint64_t>(t) * args.hc_count + (row - args.r_hc)] =
+                    hix2_f2h_bits(gemv_f16);
+            } else {
+                const float v = gemv_f16 * args.inv_hc;
+                reinterpret_cast<G_PTR(uint16_t)>(args.hc_u_out_va)[static_cast<uint64_t>(t) * args.r_hc + row] =
+                    hix2_f2h_bits(qwen4_hc_silu_f32(v));
+            }
+        }
+        return;
+    }
+
+    if (!active || hwave != 0u) return;
+    const uint32_t lane = hlane;
     const bool is_inj = (row >= args.r_hc);
     const uint32_t w_row_idx = is_inj ? (row - args.r_hc) : row;
     G_CPTR(uint16_t) w_f16 = reinterpret_cast<G_CPTR(uint16_t)>(is_inj ? args.inj_w_va : args.down_w_va) +
@@ -228,7 +295,6 @@ void hix2_qwen4_hc_down_silu_inj_f16(Hix2Qwen4HcDownSiluInjArgs args) {
     if ((K & 7u) == 0u && ((reinterpret_cast<uint64_t>(x_f16) | reinterpret_cast<uint64_t>(w_f16)) & 15ull) == 0ull) {
         G_CPTR(uint4) x_u4 = reinterpret_cast<G_CPTR(uint4)>(x_f16);
         G_CPTR(uint4) w_u4 = reinterpret_cast<G_CPTR(uint4)>(w_f16);
-        const uint32_t n_v4 = K >> 3;
         for (uint32_t p = lane; p < n_v4; p += 32u) {
             const uint4 xv = x_u4[p];
             const uint4 wv = w_u4[p];
