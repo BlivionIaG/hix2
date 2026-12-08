@@ -549,11 +549,12 @@ pub fn submitRoutedMoe(
             .use_slc = 1,
         };
         const use_sk4_2 = (lw.moe.w2.desc0.k_cols >= 1024);
+        const use_sk2_2 = (!use_sk4_2 and lw.moe.w2.desc0.k_cols >= 512);
         try self.device.submitKernelEx(
             rk.q,
-            if (use_sk4_2) rk.k.v5_gemv_a8_cta_sk4 else rk.k.v5_gemv_a8,
+            if (use_sk4_2) rk.k.v5_gemv_a8_cta_sk4 else if (use_sk2_2) rk.k.v5_gemv_a8_cta_sk2 else rk.k.v5_gemv_a8,
             .{ gr2, pairs, 1 },
-            .{ if (use_sk4_2) @as(u32, 256) else 64, 1, 1 },
+            .{ if (use_sk4_2) @as(u32, 256) else if (use_sk2_2) @as(u32, 128) else 64, 1, 1 },
             0,
             std.mem.asBytes(&gv2),
             null,
@@ -937,7 +938,11 @@ pub fn submitHcDownUp(
         .inv_hc = inv_hc,
         .pad = 0,
     };
-    try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ (H + 3) / 4, (m + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
+    const grid_x: u32 = if (m <= 4 and HC == 4 and R_hc <= 256 and (R_hc & 7) == 0)
+        @min((H + 3) / 4, @as(u32, 256))
+    else
+        (H + 3) / 4;
+    try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix, .{ grid_x, (m + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ugm), null, q_pipe);
 }
 
 pub fn submitHcSublayerIn(self: anytype, rk: Qwen4RankView, hc: types.LayerHcWeights, m: u32, s_hat_ready: bool) !void {

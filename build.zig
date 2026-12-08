@@ -256,6 +256,11 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{"ds_write|ds_read"},
         },
         .{
+            .name = "hix2_v5_gemv_a8_cta_sk2",
+            .max_vgprs = if (is_rdna3) "96" else "80",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8, "global_load_.*slc" },
+        },
+        .{
             .name = "hix2_v5_gemv_a8_cta_sk4",
             .max_vgprs = if (is_rdna3) "96" else "80",
             .require_insns = &.{ "v_perm_b32", DOT4_I8, "global_load_.*slc" },
@@ -293,7 +298,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_qwen4_hc_combine_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_hc_combine_norm_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_hc_down_silu_inj_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_qwen4_hc_up_gate_mix_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_hc_up_gate_mix_f16", .max_vgprs = "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/lfm3_block.hip", "lfm3_block", isa_audit_step, &.{

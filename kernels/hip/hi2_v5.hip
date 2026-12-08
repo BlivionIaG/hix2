@@ -77,7 +77,8 @@ void hix2_v5_unrot_out_128(Hix2UnrotOut128Args args) {
 // ---------------------------------------------------------------------------
 // 3. Zero-LDS Decode GEMV A8 (R_GROUP=64 uniform blocks, sdot4, plain8 + 2/3/4b)
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ void hix2_v5_cta_sk4_reduce(
+template <uint32_t CtaSk>
+__device__ __forceinline__ void hix2_v5_cta_sk_reduce(
     uint32_t tid,
     uint32_t sub_tid,
     uint32_t sk_idx,
@@ -86,24 +87,31 @@ __device__ __forceinline__ void hix2_v5_cta_sk4_reduce(
     int32_t& acc1,
     int32_t& acc2,
     int32_t& acc3) {
-    __shared__ int32_t s_red[4][256];
+    __shared__ int32_t s_red[4][CtaSk * 64u];
     s_red[0][tid] = acc0;
     if (n_m > 1u) s_red[1][tid] = acc1;
     if (n_m > 2u) s_red[2][tid] = acc2;
     if (n_m > 3u) s_red[3][tid] = acc3;
     __syncthreads();
     if (sk_idx == 0u) {
-        acc0 += s_red[0][64u + sub_tid] + s_red[0][128u + sub_tid] + s_red[0][192u + sub_tid];
-        if (n_m > 1u) acc1 += s_red[1][64u + sub_tid] + s_red[1][128u + sub_tid] + s_red[1][192u + sub_tid];
-        if (n_m > 2u) acc2 += s_red[2][64u + sub_tid] + s_red[2][128u + sub_tid] + s_red[2][192u + sub_tid];
-        if (n_m > 3u) acc3 += s_red[3][64u + sub_tid] + s_red[3][128u + sub_tid] + s_red[3][192u + sub_tid];
+        if constexpr (CtaSk == 4u) {
+            acc0 += s_red[0][64u + sub_tid] + s_red[0][128u + sub_tid] + s_red[0][192u + sub_tid];
+            if (n_m > 1u) acc1 += s_red[1][64u + sub_tid] + s_red[1][128u + sub_tid] + s_red[1][192u + sub_tid];
+            if (n_m > 2u) acc2 += s_red[2][64u + sub_tid] + s_red[2][128u + sub_tid] + s_red[2][192u + sub_tid];
+            if (n_m > 3u) acc3 += s_red[3][64u + sub_tid] + s_red[3][128u + sub_tid] + s_red[3][192u + sub_tid];
+        } else {
+            acc0 += s_red[0][64u + sub_tid];
+            if (n_m > 1u) acc1 += s_red[1][64u + sub_tid];
+            if (n_m > 2u) acc2 += s_red[2][64u + sub_tid];
+            if (n_m > 3u) acc3 += s_red[3][64u + sub_tid];
+        }
     }
 }
 
-template <bool UseSlc, bool SplitK = false, bool CtaSk4 = false, bool ConvSilu = false, typename ArgsT = Hix2V5GemvA8Args>
+template <bool UseSlc, bool SplitK = false, uint32_t CtaSk = 1u, bool ConvSilu = false, typename ArgsT = Hix2V5GemvA8Args>
 __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const ArgsT& args) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t sub_tid = CtaSk4 ? (tid & 63u) : tid;
+    const uint32_t sub_tid = (CtaSk > 1u) ? (tid & 63u) : tid;
     const uint32_t g = static_cast<uint32_t>(blockIdx.x);
     bool is_routed = false;
     if constexpr (!ConvSilu) {
@@ -112,9 +120,9 @@ __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const ArgsT& args) {
     if constexpr (SplitK) {
         if (is_routed) return;
     }
-    constexpr bool HasSplitK = SplitK || CtaSk4;
-    const uint32_t split_k = CtaSk4 ? 4u : (SplitK ? static_cast<uint32_t>(gridDim.z) : 1u);
-    const uint32_t sk_idx = CtaSk4 ? (tid >> 6) : (SplitK ? static_cast<uint32_t>(blockIdx.z) : 0u);
+    constexpr bool HasSplitK = SplitK || (CtaSk > 1u);
+    const uint32_t split_k = (CtaSk > 1u) ? CtaSk : (SplitK ? static_cast<uint32_t>(gridDim.z) : 1u);
+    const uint32_t sk_idx = (CtaSk > 1u) ? (tid >> 6) : (SplitK ? static_cast<uint32_t>(blockIdx.z) : 0u);
 
     uint32_t m_base = 0u;
     uint32_t n_m = 1u;
@@ -144,7 +152,7 @@ __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const ArgsT& args) {
 
     const uint32_t r_total = desc->r_total;
     const uint32_t row = g * 64u + sub_tid;
-    if constexpr (!CtaSk4) {
+    if constexpr (CtaSk == 1u) {
         if (row >= r_total) return;
     }
 
@@ -453,8 +461,8 @@ __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const ArgsT& args) {
         if (n_m > 3u) part[static_cast<uint64_t>(m_base + 3u) * out_stride + row] = acc3;
         return;
     }
-    if constexpr (CtaSk4) {
-        hix2_v5_cta_sk4_reduce(tid, sub_tid, sk_idx, n_m, acc0, acc1, acc2, acc3);
+    if constexpr (CtaSk > 1u) {
+        hix2_v5_cta_sk_reduce<CtaSk>(tid, sub_tid, sk_idx, n_m, acc0, acc1, acc2, acc3);
         if (sk_idx != 0u || row >= r_total) return;
     }
 
@@ -536,36 +544,45 @@ __device__ __forceinline__ void hix2_v5_gemv_a8_impl(const ArgsT& args) {
 extern "C" __global__ __launch_bounds__(kV5GemvThreads)
 void hix2_v5_gemv_a8(Hix2V5GemvA8Args args) {
     if (hix2_readfirst_u32(args.use_slc) != 0u) {
-        hix2_v5_gemv_a8_impl<true, false, false>(args);
+        hix2_v5_gemv_a8_impl<true, false, 1u>(args);
     } else {
-        hix2_v5_gemv_a8_impl<false, false, false>(args);
+        hix2_v5_gemv_a8_impl<false, false, 1u>(args);
     }
 }
 
 extern "C" __global__ __launch_bounds__(kV5GemvThreads)
 void hix2_v5_gemv_a8_splitk(Hix2V5GemvA8Args args) {
     if (hix2_readfirst_u32(args.use_slc) != 0u) {
-        hix2_v5_gemv_a8_impl<true, true, false>(args);
+        hix2_v5_gemv_a8_impl<true, true, 1u>(args);
     } else {
-        hix2_v5_gemv_a8_impl<false, true, false>(args);
+        hix2_v5_gemv_a8_impl<false, true, 1u>(args);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void hix2_v5_gemv_a8_cta_sk2(Hix2V5GemvA8Args args) {
+    if (hix2_readfirst_u32(args.use_slc) != 0u) {
+        hix2_v5_gemv_a8_impl<true, false, 2u>(args);
+    } else {
+        hix2_v5_gemv_a8_impl<false, false, 2u>(args);
     }
 }
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_v5_gemv_a8_cta_sk4(Hix2V5GemvA8Args args) {
     if (hix2_readfirst_u32(args.use_slc) != 0u) {
-        hix2_v5_gemv_a8_impl<true, false, true>(args);
+        hix2_v5_gemv_a8_impl<true, false, 4u>(args);
     } else {
-        hix2_v5_gemv_a8_impl<false, false, true>(args);
+        hix2_v5_gemv_a8_impl<false, false, 4u>(args);
     }
 }
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_v5_gemv_a8_cta_sk4_conv_silu(Hix2V5GemvA8ConvSiluArgs args) {
     if (hix2_readfirst_u32(args.use_slc) != 0u) {
-        hix2_v5_gemv_a8_impl<true, false, true, true, Hix2V5GemvA8ConvSiluArgs>(args);
+        hix2_v5_gemv_a8_impl<true, false, 4u, true, Hix2V5GemvA8ConvSiluArgs>(args);
     } else {
-        hix2_v5_gemv_a8_impl<false, false, true, true, Hix2V5GemvA8ConvSiluArgs>(args);
+        hix2_v5_gemv_a8_impl<false, false, 4u, true, Hix2V5GemvA8ConvSiluArgs>(args);
     }
 }
 
