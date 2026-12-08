@@ -20,6 +20,16 @@ static constexpr int kMegaWaves = 8;
 
 namespace {
 
+template <bool C, typename T, typename F>
+struct Hix2SelectType {
+    using type = T;
+};
+
+template <typename T, typename F>
+struct Hix2SelectType<false, T, F> {
+    using type = F;
+};
+
 __device__ __forceinline__ G_CPTR(Hix2Qwen4MegaState) uniform_st(uint64_t state_va) {
     return reinterpret_cast<G_CPTR(Hix2Qwen4MegaState)>(hix2_uniform_u64<false>(state_va));
 }
@@ -199,13 +209,76 @@ __device__ __forceinline__ void qwen4_v5_fwht_quant_from_lds_tiles(
     if (tid == 0u) sc_out[0] = tok_am * (1.0f / 127.0f);
 }
 
+#if defined(HIX2_RDNA3)
+__device__ __forceinline__ float qwen4_v5_fwht_quant_to_lds(
+    uint64_t x_va,
+    uint64_t desc_va,
+    L_PTR(float) lds_tiles,
+    L_PTR(float) s_am,
+    L_PTR(int32_t) s_xi8) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    G_CPTR(Hix2Hi2V5Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(desc_va);
+    const uint32_t k_cols = desc->k_cols;
+    const uint32_t tiles = k_cols >> 7;
+    const uint32_t col_off = desc->col_off;
+    G_CPTR(uint16_t) ics = reinterpret_cast<G_CPTR(uint16_t)>(desc->inv_col_scale_va);
+    G_CPTR(uint16_t) x_p = reinterpret_cast<G_CPTR(uint16_t)>(x_va);
+
+    float am = 0.0f;
+    for (uint32_t t_base = 0u; t_base < tiles; t_base += 8u) {
+        const uint32_t t = t_base + wave;
+        if (t < tiles) {
+            const uint32_t base_c = t * 128u + lane * 4u;
+            const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(x_p + base_c);
+            const uint16_t* xh = reinterpret_cast<const uint16_t*>(&xv);
+            float tmp[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t c = base_c + static_cast<uint32_t>(i);
+                float v = hix2_h_bits2f(xh[i]);
+                if (ics != nullptr) v *= hix2_h_bits2f(ics[c]);
+                tmp[i] = v * hix2_rademacher_sign(HIX2_SEED_COL, col_off + c);
+            }
+            hix2_fwht128_wave32_regs(tmp, lane);
+            *reinterpret_cast<float4*>(lds_tiles + base_c) = make_float4(tmp[0], tmp[1], tmp[2], tmp[3]);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) am = fmaxf(am, fabsf(tmp[i]));
+        }
+    }
+    am = hix2_wave_max_f32(am);
+    if (lane == 0u) s_am[wave] = am;
+    __syncthreads();
+
+    float tok_am = s_am[0];
+    #pragma unroll
+    for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, s_am[i]);
+    const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+
+    for (uint32_t t_base = 0u; t_base < tiles; t_base += 8u) {
+        const uint32_t t = t_base + wave;
+        if (t < tiles) {
+            const uint32_t base_c = t * 128u + lane * 4u;
+            const float4 v = *reinterpret_cast<const float4*>(lds_tiles + base_c);
+            s_xi8[t * 32u + lane] = static_cast<int32_t>(hix2_v5_pack_i8x4(v.x, v.y, v.z, v.w, inv));
+        }
+    }
+    __syncthreads();
+    return tok_am * (1.0f / 127.0f);
+}
+#endif
+
+template <bool XInLds = false>
 __device__ __forceinline__ int32_t qwen4_v5_dot_block64_range(
     G_CPTR(Hix2Hi2V5Desc) desc,
     uint32_t g,
-    G_CPTR(int32_t) x_i8,
+    typename Hix2SelectType<XInLds, L_CPTR(int32_t), G_CPTR(int32_t)>::type x_i8,
     uint32_t sub_tid,
     uint32_t split_idx,
     uint32_t n_splits) {
+    using XPtr4 = typename Hix2SelectType<XInLds, L_CPTR(uint4), G_CPTR(uint4)>::type;
+    using XPtr2 = typename Hix2SelectType<XInLds, L_CPTR(uint2), G_CPTR(uint2)>::type;
     const uint32_t k_cols = desc->k_cols;
     const uint32_t nb = hix2_readfirst_u32(
         static_cast<uint32_t>(reinterpret_cast<G_CPTR(uint8_t)>(desc->block_nbits_va)[g]));
@@ -218,7 +291,7 @@ __device__ __forceinline__ int32_t qwen4_v5_dot_block64_range(
         const uint32_t n_it = k_cols >> 4;
         const uint32_t lo = (n_splits <= 1u) ? 0u : (n_it * split_idx) / n_splits;
         const uint32_t hi = (n_splits <= 1u) ? n_it : (n_it * (split_idx + 1u)) / n_splits;
-        G_CPTR(uint4) x_v4 = reinterpret_cast<G_CPTR(uint4)>(x_i8);
+        XPtr4 x_v4 = reinterpret_cast<XPtr4>(x_i8);
         uint32_t wi = lo;
         for (; wi + 2u <= hi; wi += 2u) {
             const uint32_t bw0 = wi * 4u;
@@ -262,7 +335,7 @@ __device__ __forceinline__ int32_t qwen4_v5_dot_block64_range(
         const uint32_t cb1 = desc->cb4_i8[1];
         const uint32_t cb2 = desc->cb4_i8[2];
         const uint32_t cb3 = desc->cb4_i8[3];
-        G_CPTR(uint2) x_v2 = reinterpret_cast<G_CPTR(uint2)>(x_i8);
+        XPtr2 x_v2 = reinterpret_cast<XPtr2>(x_i8);
         uint32_t wi = lo;
         for (; wi + 4u <= hi; wi += 4u) {
             const uint32_t w0 = hix2_load_u32_slc<true>(w_blk + static_cast<uint64_t>(wi + 0u) * 64u + sub_tid);
@@ -297,7 +370,7 @@ __device__ __forceinline__ int32_t qwen4_v5_dot_block64_range(
         const uint32_t hi = (n_splits <= 1u) ? ng : (ng * (split_idx + 1u)) / n_splits;
         const uint32_t cb3_pos = desc->cb3_i8_pos;
         const uint32_t cb3_neg = desc->cb3_i8_neg;
-        G_CPTR(uint4) x_v4 = reinterpret_cast<G_CPTR(uint4)>(x_i8);
+        XPtr4 x_v4 = reinterpret_cast<XPtr4>(x_i8);
         for (uint32_t gi = lo; gi < hi; ++gi) {
             const uint32_t w0 = hix2_load_u32_slc<true>(w_blk + static_cast<uint64_t>(gi * 3u + 0u) * 64u + sub_tid);
             const uint32_t w1 = hix2_load_u32_slc<true>(w_blk + static_cast<uint64_t>(gi * 3u + 1u) * 64u + sub_tid);
@@ -320,7 +393,7 @@ __device__ __forceinline__ int32_t qwen4_v5_dot_block64_range(
         const uint32_t lo = (n_splits <= 1u) ? 0u : (nw * split_idx) / n_splits;
         const uint32_t hi = (n_splits <= 1u) ? nw : (nw * (split_idx + 1u)) / n_splits;
         const uint32_t cb2_i8 = desc->cb2_i8;
-        G_CPTR(uint4) x_v4 = reinterpret_cast<G_CPTR(uint4)>(x_i8);
+        XPtr4 x_v4 = reinterpret_cast<XPtr4>(x_i8);
         uint32_t wi = lo;
         for (; wi + 4u <= hi; wi += 4u) {
             const uint32_t w0 = hix2_load_u32_slc<true>(w_blk + static_cast<uint64_t>(wi + 0u) * 64u + sub_tid);
@@ -765,6 +838,51 @@ __device__ __forceinline__ void qwen4_hc_sublayer_in(
         const bool can_u32 = use_lds && ((R_hc & 1u) == 0u) && ((hc_up_va & 3ull) == 0ull);
         const uint4 xv_reg = (can_v4 && r_v4 <= 32u && lane < r_v4) ? su_u4[lane] : make_uint4(0u, 0u, 0u, 0u);
         if (HC == 4u && can_v4 && r_v4 <= 32u) {
+#if defined(HIX2_RDNA3)
+            const bool lane_act = (lane < r_v4);
+            uint4 wv0 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 wv1 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 wv2 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 wv3 = make_uint4(0u, 0u, 0u, 0u);
+            if (global_wave < H && lane_act) {
+                wv0 = hix2_load_u4_slc(reinterpret_cast<G_CPTR(uint4)>(up_base + (0ull * H + global_wave) * R_hc) + lane);
+                wv1 = hix2_load_u4_slc(reinterpret_cast<G_CPTR(uint4)>(up_base + (1ull * H + global_wave) * R_hc) + lane);
+                wv2 = hix2_load_u4_slc(reinterpret_cast<G_CPTR(uint4)>(up_base + (2ull * H + global_wave) * R_hc) + lane);
+                wv3 = hix2_load_u4_slc(reinterpret_cast<G_CPTR(uint4)>(up_base + (3ull * H + global_wave) * R_hc) + lane);
+            }
+            for (uint32_t i = global_wave; i < H; i += total_waves) {
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                if (lane_act) {
+                    d0 = hix2_dot2_u32(xv_reg.x, wv0.x, d0); d0 = hix2_dot2_u32(xv_reg.y, wv0.y, d0);
+                    d0 = hix2_dot2_u32(xv_reg.z, wv0.z, d0); d0 = hix2_dot2_u32(xv_reg.w, wv0.w, d0);
+                    d1 = hix2_dot2_u32(xv_reg.x, wv1.x, d1); d1 = hix2_dot2_u32(xv_reg.y, wv1.y, d1);
+                    d1 = hix2_dot2_u32(xv_reg.z, wv1.z, d1); d1 = hix2_dot2_u32(xv_reg.w, wv1.w, d1);
+                    d2 = hix2_dot2_u32(xv_reg.x, wv2.x, d2); d2 = hix2_dot2_u32(xv_reg.y, wv2.y, d2);
+                    d2 = hix2_dot2_u32(xv_reg.z, wv2.z, d2); d2 = hix2_dot2_u32(xv_reg.w, wv2.w, d2);
+                    d3 = hix2_dot2_u32(xv_reg.x, wv3.x, d3); d3 = hix2_dot2_u32(xv_reg.y, wv3.y, d3);
+                    d3 = hix2_dot2_u32(xv_reg.z, wv3.z, d3); d3 = hix2_dot2_u32(xv_reg.w, wv3.w, d3);
+                }
+                const uint32_t next_i = i + total_waves;
+                if (next_i < H && lane_act) {
+                    wv0 = hix2_load_u4_slc(reinterpret_cast<G_CPTR(uint4)>(up_base + (0ull * H + next_i) * R_hc) + lane);
+                    wv1 = hix2_load_u4_slc(reinterpret_cast<G_CPTR(uint4)>(up_base + (1ull * H + next_i) * R_hc) + lane);
+                    wv2 = hix2_load_u4_slc(reinterpret_cast<G_CPTR(uint4)>(up_base + (2ull * H + next_i) * R_hc) + lane);
+                    wv3 = hix2_load_u4_slc(reinterpret_cast<G_CPTR(uint4)>(up_base + (3ull * H + next_i) * R_hc) + lane);
+                }
+                hix2_wave_sum4_f32(d0, d1, d2, d3);
+                if (lane == 0u) {
+                    const float ds[4] = { d0, d1, d2, d3 };
+                    float mix_acc = 0.0f;
+                    #pragma unroll
+                    for (uint32_t c = 0u; c < 4u; ++c) {
+                        const float gl = hix2_round_f16_f(ds[c]);
+                        const float sig = 1.0f / (1.0f + expf(-gl));
+                        mix_acc = fmaf(sig, hix2_h_bits2f(s_hat_base[static_cast<uint64_t>(c) * H + i]), mix_acc);
+                    }
+                    out_p[i] = hix2_f2h_bits(mix_acc * inv_hc);
+                }
+            }
+#else
             for (uint32_t i = global_wave; i < H; i += total_waves) {
                 float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
                 if (lane < r_v4) {
@@ -794,6 +912,7 @@ __device__ __forceinline__ void qwen4_hc_sublayer_in(
                     out_p[i] = hix2_f2h_bits(mix_acc * inv_hc);
                 }
             }
+#endif
         } else {
             for (uint32_t i = global_wave; i < H; i += total_waves) {
                 float mix_acc = 0.0f;
@@ -920,6 +1039,69 @@ __device__ __forceinline__ uint32_t qwen4_v5_dense_1_or_grid_sk(
     }
     return 1u;
 }
+
+#if defined(HIX2_RDNA3)
+__device__ __forceinline__ uint32_t qwen4_v5_dense_1_or_grid_sk_lds(
+    uint64_t state_va,
+    L_PTR(uint32_t) lds_step_gen,
+    L_CPTR(int32_t) s_xi8,
+    float local_x_sc,
+    uint64_t desc_va,
+    uint64_t out_va,
+    uint32_t out_cols) {
+    G_CPTR(Hix2Qwen4MegaState) st = uniform_st(state_va);
+    const uint32_t cta = uniform_u32(static_cast<uint32_t>(blockIdx.x));
+    const uint32_t mega_ctas = uniform_u32(st->mega_ctas);
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t sub_id = tid >> 6;
+    const uint32_t sub_tid = tid & 63u;
+    const uint32_t global_wave = uniform_u32(cta * kMegaWaves + wave);
+    const uint32_t total_waves = uniform_u32(mega_ctas * kMegaWaves);
+
+    const uint32_t gr = (out_cols + 63u) >> 6;
+    const uint32_t s_grid = uniform_u32(
+        qwen4_dense1_grid_splits(mega_ctas, out_cols, desc_va, st->vocab_size, st->logits_va));
+    G_CPTR(Hix2Hi2V5Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(desc_va);
+    if (s_grid > 1u) {
+        G_PTR(int32_t) part_p = reinterpret_cast<G_PTR(int32_t)>(st->logits_va);
+        const uint32_t tot_sk = uniform_u32(gr * s_grid);
+        for (uint32_t gi = cta * 4u + sub_id; gi < tot_sk; gi += mega_ctas * 4u) {
+            const uint32_t sk = gi / gr;
+            const uint32_t g = gi - sk * gr;
+            const uint32_t row = g * 64u + sub_tid;
+            if (row < desc->r_total && row < out_cols) {
+                part_p[static_cast<uint64_t>(sk) * out_cols + row] =
+                    qwen4_v5_dot_block64_range<true>(desc, g, s_xi8, sub_tid, sk, s_grid);
+            }
+        }
+        mega_grid_sync<true, false>(state_va, lds_step_gen);
+        return s_grid;
+    }
+
+    const uint32_t r_total = desc->r_total;
+    G_CPTR(float) row_scale_p = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va);
+    G_PTR(uint16_t) out_f16 = reinterpret_cast<G_PTR(uint16_t)>(out_va);
+    for (uint32_t g = cta * 4u + sub_id; g < gr; g += mega_ctas * 4u) {
+        const uint32_t row = g * 64u + sub_tid;
+        if (row < r_total) {
+            const int32_t acc0 = qwen4_v5_dot_block64_range<true>(desc, g, s_xi8, sub_tid, 0u, 1u);
+            float prod = static_cast<float>(acc0) * (row_scale_p[row] * local_x_sc);
+            asm volatile("" : "+v"(prod));
+            out_f16[row] = hix2_f2h_bits(prod);
+        }
+    }
+    mega_grid_sync<true, false>(state_va, lds_step_gen);
+
+    const uint32_t rot_out = static_cast<uint32_t>(desc->rot_out);
+    if (rot_out > 1u) {
+        qwen4_v5_unrot128(out_va, out_cols, desc->row_off, false, global_wave, total_waves, lane);
+        mega_grid_sync<true, false>(state_va, lds_step_gen);
+    }
+    return 1u;
+}
+#endif
 
 __device__ __forceinline__ void qwen4_router_select_wave0(
     uint64_t out_ids_va,
@@ -1069,6 +1251,9 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
             };
             float s_am[8];
             float gdn_s_red[2][4];
+#if defined(HIX2_RDNA3)
+            alignas(16) int32_t s_xi8[1024];
+#endif
         } fwht;
         struct {
             union {
@@ -1351,6 +1536,9 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
             // 2c. Attention: GDN OR QSA
             uint64_t attn_out_desc_va = 0ull;
             uint32_t attn_grid_sk = 1u;
+#if defined(HIX2_RDNA3)
+            float attn_x_sc = 0.0f;
+#endif
             if (uniform_u32(lay->attn_type) == HIX2_QWEN4_ATTN_GDN) {
                 // Wave G1: FWHT quant(s) + in_proj_a + in_proj_b
                 {
@@ -1572,6 +1760,102 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                                              ((st->gdn_y_raw_va & 15ull) == 0ull) &&
                                              (((st->gdn_z_va | lay->gdn_norm_va) & 7ull) == 0ull);
 
+#if defined(HIX2_RDNA3)
+                    if (fuse_g4b_g5) {
+                        const uint32_t wave = tid >> 5;
+                        const uint32_t lane = tid & 31u;
+                        const uint2 nw_u2 = *reinterpret_cast<G_CPTR(uint2)>(nw_p + lane * 4u);
+                        const uint16_t* nw_h = reinterpret_cast<const uint16_t*>(&nw_u2);
+                        float nw4[4];
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) nw4[i] = hix2_h_bits2f(nw_h[i]);
+
+                        G_CPTR(uint16_t) ics = reinterpret_cast<G_CPTR(uint16_t)>(dgdn_out->inv_col_scale_va);
+                        const uint32_t col_off = dgdn_out->col_off;
+                        float am = 0.0f;
+                        for (uint32_t hv = wave; hv < h_v; hv += 8u) {
+                            const uint32_t hv_base = hv * 128u;
+                            const uint32_t base_c = hv_base + lane * 4u;
+                            const float4 y4 = *reinterpret_cast<G_CPTR(float4)>(y_raw_c + base_c);
+                            smem.fwht.lds_tiles[hv_base + lane * 4u + 0u] = y4.x;
+                            smem.fwht.lds_tiles[hv_base + lane * 4u + 1u] = y4.y;
+                            smem.fwht.lds_tiles[hv_base + lane * 4u + 2u] = y4.z;
+                            smem.fwht.lds_tiles[hv_base + lane * 4u + 3u] = y4.w;
+                            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                            const float q0 = smem.fwht.lds_tiles[hv_base + lane];
+                            const float q1 = smem.fwht.lds_tiles[hv_base + 32u + lane];
+                            const float q2 = smem.fwht.lds_tiles[hv_base + 64u + lane];
+                            const float q3 = smem.fwht.lds_tiles[hv_base + 96u + lane];
+                            const float s0 = hix2_wave_sum_f32(q0 * q0);
+                            const float s1 = hix2_wave_sum_f32(q1 * q1);
+                            const float s2 = hix2_wave_sum_f32(q2 * q2);
+                            const float s3 = hix2_wave_sum_f32(q3 * q3);
+                            const float sq = s0 + s1 + s2 + s3;
+                            const float inv_rms_y = rsqrtf(sq / 128.0f + st->rms_eps);
+                            const uint2 z_u2 = *reinterpret_cast<G_CPTR(uint2)>(z_p + base_c);
+                            const uint16_t* z_h = reinterpret_cast<const uint16_t*>(&z_u2);
+                            const float y_arr[4] = { y4.x, y4.y, y4.z, y4.w };
+                            float tmp[4];
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                const uint16_t out_h = hix2_qwen4_gdn_norm_gate_elem(
+                                    y_arr[i], inv_rms_y, nw4[i], hix2_h_bits2f(z_h[i]), gate_type);
+                                float v = hix2_h_bits2f(out_h);
+                                const uint32_t c = base_c + static_cast<uint32_t>(i);
+                                if (ics != nullptr) v *= hix2_h_bits2f(ics[c]);
+                                tmp[i] = v * hix2_rademacher_sign(HIX2_SEED_COL, col_off + c);
+                            }
+                            hix2_fwht128_wave32_regs(tmp, lane);
+                            *reinterpret_cast<float4*>(smem.fwht.lds_tiles + base_c) = make_float4(tmp[0], tmp[1], tmp[2], tmp[3]);
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) am = fmaxf(am, fabsf(tmp[i]));
+                        }
+                        am = hix2_wave_max_f32(am);
+                        if (lane == 0u) smem.fwht.s_am[wave] = am;
+                        __syncthreads();
+
+                        float tok_am = smem.fwht.s_am[0];
+                        #pragma unroll
+                        for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, smem.fwht.s_am[i]);
+                        const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+
+                        for (uint32_t hv = wave; hv < h_v; hv += 8u) {
+                            const uint32_t base_c = hv * 128u + lane * 4u;
+                            const float4 v = *reinterpret_cast<const float4*>(smem.fwht.lds_tiles + base_c);
+                            smem.fwht.s_xi8[hv * 32u + lane] = static_cast<int32_t>(hix2_v5_pack_i8x4(v.x, v.y, v.z, v.w, inv));
+                        }
+                        __syncthreads();
+                        attn_x_sc = tok_am * (1.0f / 127.0f);
+
+                        // Wave G5: local LDS quantized activation -> gdn_out (zero G4b->G5 barrier)
+                        attn_out_desc_va = lay->gdn_out_descs_va;
+                        attn_grid_sk = qwen4_v5_dense_1_or_grid_sk_lds(
+                            state_va, &s_loop.step_gen,
+                            smem.fwht.s_xi8, attn_x_sc, lay->gdn_out_descs_va, st_l->sub_out_va, st_l->hidden_size);
+                    } else {
+                        const float nw = hix2_h_bits2f(nw_p[htid]);
+                        for (uint32_t base = cta * 2u; base < h_v; base += mega_ctas * 2u) {
+                            const uint32_t hv = base + half;
+                            const bool active = (hv < h_v);
+                            const uint64_t elem_off = static_cast<uint64_t>(hv) * 128u + htid;
+                            const float yv = active ? y_raw_c[elem_off] : 0.0f;
+                            const float inv_rms_y = rsqrtf(block_sum_128_half(yv * yv, half, hwave, hlane, smem.gdn_rec.s_red[half]) / 128.0f + st->rms_eps);
+                            if (active) {
+                                const float zv = hix2_h_bits2f(z_p[elem_off]);
+                                out_p[elem_off] = hix2_qwen4_gdn_norm_gate_elem(yv, inv_rms_y, nw, zv, gate_type);
+                            }
+                        }
+                        mega_grid_sync<true, false>(state_va, &s_loop.step_gen);
+
+                        // Wave G5: gdn_out -> sub_out (or int32 Split-K in logits_va)
+                        attn_out_desc_va = lay->gdn_out_descs_va;
+                        attn_grid_sk = qwen4_v5_dense_1_or_grid_sk(
+                            state_va, &s_loop.step_gen,
+                            st_l->gdn_out_va, lay->gdn_out_descs_va, st_l->sub_out_va, st_l->hidden_size,
+                            smem.fwht.lds_fwht, smem.fwht.s_am, smem.fwht.lds_tiles, false);
+                        attn_x_sc = (attn_grid_sk > 1u) ? hix2_load_f32_glc(reinterpret_cast<G_CPTR(float)>(st_l->x_sc_va)) : 0.0f;
+                    }
+#else
                     if (fuse_g4b_g5) {
                         if (cta == 0u) {
                             const uint32_t wave = tid >> 5;
@@ -1662,6 +1946,7 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                         state_va, &s_loop.step_gen,
                         st_l->gdn_out_va, lay->gdn_out_descs_va, st_l->sub_out_va, st_l->hidden_size,
                         smem.fwht.lds_fwht, smem.fwht.s_am, smem.fwht.lds_tiles, fuse_g4b_g5);
+#endif
                 }
             } else {
                 // QSA Attention
@@ -2200,10 +2485,33 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
 
                 // Wave Q5: qsa_attn_out -> sub_out (or int32 Split-K in logits_va)
                 attn_out_desc_va = lay->qsa_o_descs_va;
+#if defined(HIX2_RDNA3)
+                {
+                    G_CPTR(Hix2Hi2V5Desc) dqo = reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(lay->qsa_o_descs_va);
+                    const bool fuse_q5_lds = (static_cast<uint32_t>(dqo->rot_in) == 128u) &&
+                                             (dqo->k_cols <= 4096u) &&
+                                             ((st_l->qsa_attn_out_va & 7ull) == 0ull);
+                    if (fuse_q5_lds) {
+                        attn_x_sc = qwen4_v5_fwht_quant_to_lds(
+                            st_l->qsa_attn_out_va, lay->qsa_o_descs_va,
+                            smem.fwht.lds_tiles, smem.fwht.s_am, smem.fwht.s_xi8);
+                        attn_grid_sk = qwen4_v5_dense_1_or_grid_sk_lds(
+                            state_va, &s_loop.step_gen,
+                            smem.fwht.s_xi8, attn_x_sc, lay->qsa_o_descs_va, st_l->sub_out_va, st_l->hidden_size);
+                    } else {
+                        attn_grid_sk = qwen4_v5_dense_1_or_grid_sk(
+                            state_va, &s_loop.step_gen,
+                            st_l->qsa_attn_out_va, lay->qsa_o_descs_va, st_l->sub_out_va, st_l->hidden_size,
+                            smem.fwht.lds_fwht, smem.fwht.s_am, smem.fwht.lds_tiles, false);
+                        attn_x_sc = (attn_grid_sk > 1u) ? hix2_load_f32_glc(reinterpret_cast<G_CPTR(float)>(st_l->x_sc_va)) : 0.0f;
+                    }
+                }
+#else
                 attn_grid_sk = qwen4_v5_dense_1_or_grid_sk(
                     state_va, &s_loop.step_gen,
                     st_l->qsa_attn_out_va, lay->qsa_o_descs_va, st_l->sub_out_va, st_l->hidden_size,
                     smem.fwht.lds_fwht, smem.fwht.s_am, smem.fwht.lds_tiles, false);
+#endif
             }
 
             // 2d. Attention HC combine fused with mlp_hc_norm: s_io += alpha * sub_out, s_hat = rms_norm(s_io) * (1 + mlp_hc_norm)
@@ -2225,7 +2533,11 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                 G_CPTR(float) attn_rs = (attn_s_grid > 1u)
                     ? reinterpret_cast<G_CPTR(float)>(reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(attn_desc_va)->row_scale_va)
                     : nullptr;
+#if defined(HIX2_RDNA3)
+                const float attn_xs = attn_x_sc;
+#else
                 const float attn_xs = (attn_s_grid > 1u) ? *reinterpret_cast<G_CPTR(float)>(st->x_sc_va) : 0.0f;
+#endif
                 const bool can_v4 = (H <= 2048u) && ((H & 7u) == 0u) &&
                                     (((st->s_va | st->sub_out_va | lay->mlp_hc_norm_va | st->s_hat_va) & 15ull) == 0ull);
                 const uint32_t nv4 = H >> 3;
@@ -2355,34 +2667,95 @@ void hix2_qwen4_decode_megakernel(Hix2Qwen4MegaLaunchArgs launch_args) {
                         } else if (cta == (sh_up_matched ? 1u : 2u) && !pair_q) {
                             qwen4_v5_fwht_quant_desc(st->blk_in_va, lay->moe_w13_descs_va, st->x_i8_va, st->x_sc_va, smem.fwht.lds_fwht, smem.fwht.s_am, smem.fwht.lds_tiles);
                         } else {
-                            const uint32_t rw = uniform_u32((cta - n_fwht) * kMegaWaves + wave);
-                            const uint32_t rtw = uniform_u32((mega_ctas - n_fwht) * kMegaWaves);
                             const uint32_t h_words = H >> 1;
                             const bool can_v4 = ((H & 7u) == 0u) && (((st->blk_in_va | lay->moe_gate_va) & 15ull) == 0ull);
                             const uint32_t h_v4 = H >> 3;
-                            G_CPTR(uint4) x4 = reinterpret_cast<G_CPTR(uint4)>(st->blk_in_va);
-                            G_CPTR(uint32_t) x32 = reinterpret_cast<G_CPTR(uint32_t)>(st->blk_in_va);
                             G_PTR(float) log_p = reinterpret_cast<G_PTR(float)>(st->r_out_va);
-                            for (uint32_t e = rw; e < n_exp; e += rtw) {
-                                float acc = 0.0f;
-                                if (can_v4) {
+#if defined(HIX2_RDNA3)
+                            if (can_v4 && h_v4 <= 512u) {
+                                G_CPTR(uint4) x4 = reinterpret_cast<G_CPTR(uint4)>(st->blk_in_va);
+                                L_PTR(uint4) sx4 = reinterpret_cast<L_PTR(uint4)>(smem.router.sx_u32);
+                                for (uint32_t p = tid; p < h_v4; p += kMegaThreads) sx4[p] = x4[p];
+                                __syncthreads();
+                                const uint32_t rw = uniform_u32((cta - n_fwht) * kMegaWaves + wave);
+                                const uint32_t rtw = uniform_u32((mega_ctas - n_fwht) * kMegaWaves);
+                                for (uint32_t e = rw; e < n_exp; e += rtw) {
                                     G_CPTR(uint4) gw4 = reinterpret_cast<G_CPTR(uint4)>(lay->moe_gate_va) + static_cast<uint64_t>(e) * h_v4;
-                                    for (uint32_t v = lane; v < h_v4; v += 32u) {
-                                        const uint4 xq = x4[v];
-                                        const uint4 gq = gw4[v];
-                                        acc = hix2_dot2_u32(xq.x, gq.x, acc);
-                                        acc = hix2_dot2_u32(xq.y, gq.y, acc);
-                                        acc = hix2_dot2_u32(xq.z, gq.z, acc);
-                                        acc = hix2_dot2_u32(xq.w, gq.w, acc);
+                                    float acc = 0.0f;
+                                    uint32_t p = lane;
+                                    for (; p + 96u < h_v4; p += 128u) {
+                                        const uint4 wv0 = hix2_load_u4_slc(&gw4[p + 0u]);
+                                        const uint4 wv1 = hix2_load_u4_slc(&gw4[p + 32u]);
+                                        const uint4 wv2 = hix2_load_u4_slc(&gw4[p + 64u]);
+                                        const uint4 wv3 = hix2_load_u4_slc(&gw4[p + 96u]);
+                                        {
+                                            const uint4 xv = sx4[p + 0u];
+                                            acc = hix2_dot2_u32(xv.x, wv0.x, acc);
+                                            acc = hix2_dot2_u32(xv.y, wv0.y, acc);
+                                            acc = hix2_dot2_u32(xv.z, wv0.z, acc);
+                                            acc = hix2_dot2_u32(xv.w, wv0.w, acc);
+                                        }
+                                        {
+                                            const uint4 xv = sx4[p + 32u];
+                                            acc = hix2_dot2_u32(xv.x, wv1.x, acc);
+                                            acc = hix2_dot2_u32(xv.y, wv1.y, acc);
+                                            acc = hix2_dot2_u32(xv.z, wv1.z, acc);
+                                            acc = hix2_dot2_u32(xv.w, wv1.w, acc);
+                                        }
+                                        {
+                                            const uint4 xv = sx4[p + 64u];
+                                            acc = hix2_dot2_u32(xv.x, wv2.x, acc);
+                                            acc = hix2_dot2_u32(xv.y, wv2.y, acc);
+                                            acc = hix2_dot2_u32(xv.z, wv2.z, acc);
+                                            acc = hix2_dot2_u32(xv.w, wv2.w, acc);
+                                        }
+                                        {
+                                            const uint4 xv = sx4[p + 96u];
+                                            acc = hix2_dot2_u32(xv.x, wv3.x, acc);
+                                            acc = hix2_dot2_u32(xv.y, wv3.y, acc);
+                                            acc = hix2_dot2_u32(xv.z, wv3.z, acc);
+                                            acc = hix2_dot2_u32(xv.w, wv3.w, acc);
+                                        }
                                     }
-                                } else {
-                                    G_CPTR(uint32_t) gw32 = reinterpret_cast<G_CPTR(uint32_t)>(lay->moe_gate_va) + static_cast<uint64_t>(e) * h_words;
-                                    for (uint32_t w_i = lane; w_i < h_words; w_i += 32u) {
-                                        acc = hix2_dot2_u32(x32[w_i], gw32[w_i], acc);
+                                    for (; p < h_v4; p += 32u) {
+                                        const uint4 wv = hix2_load_u4_slc(&gw4[p]);
+                                        const uint4 xv = sx4[p];
+                                        acc = hix2_dot2_u32(xv.x, wv.x, acc);
+                                        acc = hix2_dot2_u32(xv.y, wv.y, acc);
+                                        acc = hix2_dot2_u32(xv.z, wv.z, acc);
+                                        acc = hix2_dot2_u32(xv.w, wv.w, acc);
                                     }
+                                    acc = hix2_wave_sum_f32(acc);
+                                    if (lane == 0u) log_p[e] = acc;
                                 }
-                                acc = hix2_wave_sum_f32(acc);
-                                if (lane == 0u) log_p[e] = acc;
+                            } else
+#endif
+                            {
+                                const uint32_t rw = uniform_u32((cta - n_fwht) * kMegaWaves + wave);
+                                const uint32_t rtw = uniform_u32((mega_ctas - n_fwht) * kMegaWaves);
+                                G_CPTR(uint4) x4 = reinterpret_cast<G_CPTR(uint4)>(st->blk_in_va);
+                                G_CPTR(uint32_t) x32 = reinterpret_cast<G_CPTR(uint32_t)>(st->blk_in_va);
+                                for (uint32_t e = rw; e < n_exp; e += rtw) {
+                                    float acc = 0.0f;
+                                    if (can_v4) {
+                                        G_CPTR(uint4) gw4 = reinterpret_cast<G_CPTR(uint4)>(lay->moe_gate_va) + static_cast<uint64_t>(e) * h_v4;
+                                        for (uint32_t v = lane; v < h_v4; v += 32u) {
+                                            const uint4 xq = x4[v];
+                                            const uint4 gq = gw4[v];
+                                            acc = hix2_dot2_u32(xq.x, gq.x, acc);
+                                            acc = hix2_dot2_u32(xq.y, gq.y, acc);
+                                            acc = hix2_dot2_u32(xq.z, gq.z, acc);
+                                            acc = hix2_dot2_u32(xq.w, gq.w, acc);
+                                        }
+                                    } else {
+                                        G_CPTR(uint32_t) gw32 = reinterpret_cast<G_CPTR(uint32_t)>(lay->moe_gate_va) + static_cast<uint64_t>(e) * h_words;
+                                        for (uint32_t w_i = lane; w_i < h_words; w_i += 32u) {
+                                            acc = hix2_dot2_u32(x32[w_i], gw32[w_i], acc);
+                                        }
+                                    }
+                                    acc = hix2_wave_sum_f32(acc);
+                                    if (lane == 0u) log_p[e] = acc;
+                                }
                             }
                         }
                         mega_grid_sync(state_va, &s_loop.step_gen);
