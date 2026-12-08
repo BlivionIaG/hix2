@@ -622,6 +622,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
 pub const Inkling2ServeOpts = struct {
     common: CommonServeOpts,
     kv_cache_mode: kv_conv_pager.KvCacheMode,
+    moe_prefill_act: continuous_batch.MoePrefillAct = .int8,
     p3_k: prefill.Phase3Kernels,
     bk_s: batched_decode.BatchedDecodeKernels,
     vk_s: vision.VisionKernels,
@@ -754,7 +755,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const eng_cfg = continuous_batch.EngineConfig{
         .kv_mode = opts.kv_cache_mode,
         .dense_mode = .auto,
-        .moe_prefill_act = .int8,
+        .moe_prefill_act = opts.moe_prefill_act,
         .speculator_mode = .auto,
         .vcn_mode = .auto,
         .enable_megakernel = true,
@@ -822,9 +823,10 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
                 const active_spec: []const u8 = if (eng_ptr.enable_dspark and eng_ptr.dm != null) "dspark" else "none";
                 const active_draft_vocab: usize = if (eng_ptr.dm) |*dm| (if (dm.hot_vocab_len > 0) dm.hot_vocab_len else eng_ptr.m.vocab_size) else 0;
                 const active_dense: []const u8 = if (eng_ptr.dense_mode == abi.HIX2_DENSE_MODE_FP16) "fp16" else "w8a16";
+                const active_moe_act: []const u8 = if (eng_ptr.m.moe_prefill_fp16) "a16" else "a8";
                 const vcn_active = if (eng_ptr.vcn_ctx) |vc| vc.hasHardwareJpeg() else false;
                 try w.print(
-                    "[hix2-serve] model={s} tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} max_seqs={d} chunk={d} megakernel={} mega_ctas={d} speculator={s} draft_vocab={d} vcn={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
+                    "[hix2-serve] model={s} tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} moe_act={s} max_seqs={d} chunk={d} megakernel={} mega_ctas={d} speculator={s} draft_vocab={d} vcn={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
                     .{
                         cmn.served_model_name,
                         cmn.tp_world,
@@ -832,6 +834,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
                         eng_ptr.m.pager.blocks_per_visit,
                         @tagName(eng_ptr.kv_mode),
                         active_dense,
+                        active_moe_act,
                         cmn.max_active_seqs,
                         eng_ptr.prefill_chunk,
                         eng_ptr.enable_megakernel,

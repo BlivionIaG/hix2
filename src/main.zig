@@ -612,6 +612,7 @@ pub fn main(init: std.process.Init) !void {
                         try cli_serve.runInkling2ServeOrLoopback(.{
                             .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
                             .kv_cache_mode = cli.kv_cache_mode_opt orelse .int8_per32,
+                            .moe_prefill_act = cli.moe_prefill_act orelse .int8,
                             .p3_k = p3_k,
                             .bk_s = bk_s,
                             .vk_s = vk_s,
@@ -645,6 +646,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (is_lfm3_serve) {
+        if (cli.moe_prefill_act != null) {
+            try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
+            return error.InvalidArgs;
+        }
         try cli_serve.runLfm3Serve(.{
             .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
             .sig = &sig,
@@ -652,6 +657,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (is_qwen4_serve) {
+        if (cli.moe_prefill_act != null) {
+            try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
+            return error.InvalidArgs;
+        }
         try cli_serve.runQwen4ServeOrLoopback(.{
             .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
             .sig = &sig,
