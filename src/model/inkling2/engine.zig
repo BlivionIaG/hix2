@@ -1903,7 +1903,13 @@ pub const ContinuousBatchEngine = struct {
                 const free_swa = self.m.pager.freeBlocksRemaining(0);
                 if ((eff_free < need_full or free_swa < need_swa) and self.activeSlotCount() > 0) break;
             } else {
-                const peek_blks = @max(@as(usize, 2), (self.waiting.items[0].prompt_tokens.len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE);
+                const peek_tok = self.waiting.items[0].prompt_tokens;
+                const full_blks = (peek_tok.len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+                const reusable_blks: usize = if (self.waiting.items[0].images.len == 0 and peek_tok.len > 1) blk: {
+                    const probe = self.radix.matchPrefix(peek_tok[0 .. peek_tok.len - 1]);
+                    break :blk if (probe.snapshot_slot != null) probe.vram_snapshot_blocks else 0;
+                } else 0;
+                const peek_blks = @max(@as(usize, 2), full_blks -| reusable_blks);
                 var eff_free = self.m.pager.freeBlocksRemaining(5) -| res_blks;
                 if (eff_free < peek_blks) {
                     _ = self.evictRadixLruAllRanks(peek_blks - eff_free);

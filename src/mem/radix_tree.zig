@@ -37,6 +37,7 @@ pub const MatchResult = struct {
     last_node_id: ?u32,
     snapshot_slot: ?u32,
     snapshot_tokens: usize,
+    vram_snapshot_blocks: usize = 0,
 };
 
 /// Block-granular Radix Prefix Hash Tree over runtime-configured full-attention layers of `KvPager`.
@@ -396,6 +397,9 @@ pub const RadixTree = struct {
         var last_nid: ?u32 = null;
         var snap_slot: ?u32 = null;
         var snap_tokens: usize = 0;
+        var vram_contiguous: bool = true;
+        var vram_blks: usize = 0;
+        var vram_snap_blocks: usize = 0;
 
         self.tick += 1;
         for (0..n_full_blks) |lb| {
@@ -406,9 +410,15 @@ pub const RadixTree = struct {
             parent = nid;
             last_nid = nid;
             matched += 1;
+            if (vram_contiguous and self.nodes.items[nid].tier == .vram) {
+                vram_blks += 1;
+            } else {
+                vram_contiguous = false;
+            }
             if (self.nodes.items[nid].pinned_snapshot_slot) |ss| {
                 snap_slot = ss;
                 snap_tokens = matched * BLOCK_SIZE;
+                vram_snap_blocks = vram_blks;
             }
         }
         return .{
@@ -417,6 +427,7 @@ pub const RadixTree = struct {
             .last_node_id = last_nid,
             .snapshot_slot = snap_slot,
             .snapshot_tokens = snap_tokens,
+            .vram_snapshot_blocks = vram_snap_blocks,
         };
     }
 
@@ -835,6 +846,44 @@ pub const RadixTree = struct {
             const h = hashBlock(blk_ptr);
             if (self.findChild(parent, blk_ptr, h)) |existing| {
                 self.touchNode(existing);
+                // Reconcile duplicate physical blocks if an earlier orphaned copy differs from seq_idx.
+                if (self.nodes.items[existing].tier == .vram) {
+                    const dst_pblocks = self.nodePhysBlocksMut(existing);
+                    var can_adopt = true;
+                    var differs = false;
+                    for (layers, 0..) |fv, fi| {
+                        const max_l = pager.maxLogicalBlocksForLayer(fv);
+                        if (lb >= max_l) {
+                            can_adopt = false;
+                            break;
+                        }
+                        const phys = pager.host_tables[fv][seq_idx * max_l + lb];
+                        if (phys == KvPagerMod.TAP_NONE) {
+                            can_adopt = false;
+                            break;
+                        }
+                        phys_tmp[fi] = phys;
+                        const old_pb = dst_pblocks[fi];
+                        if (phys != old_pb) {
+                            differs = true;
+                            if (old_pb == KvPagerMod.TAP_NONE or pager.ref_counts[fv][old_pb] != 1) {
+                                can_adopt = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (can_adopt and differs) {
+                        for (layers, 0..) |fv, fi| {
+                            const new_pb = phys_tmp[fi];
+                            const old_pb = dst_pblocks[fi];
+                            if (new_pb != old_pb) {
+                                pager.ref_counts[fv][new_pb] += 1;
+                                releasePagerSlot(pager, fv, old_pb);
+                                dst_pblocks[fi] = new_pb;
+                            }
+                        }
+                    }
+                }
                 if (lb + 1 == n_full_blks and snapshot_slot != null) {
                     self.nodes.items[existing].pinned_snapshot_slot = snapshot_slot;
                 }
@@ -1411,4 +1460,72 @@ test "RadixTree recycles evicted node IDs and cleans edge_head/edge_next chains"
     try std.testing.expectEqual(@as(usize, 0), tree.free_node_ids.items.len);
     try std.testing.expectEqual(@as(usize, 0), tree.matchPrefix(&p1).matched_blocks);
     try std.testing.expectEqual(@as(usize, 2), tree.matchPrefix(&p2).matched_blocks);
+}
+
+test "RadixTree matchPrefix tracks vram_snapshot_blocks up to non-VRAM nodes" {
+    const allocator = std.testing.allocator;
+    const specs = [_]KvPagerMod.KvLayerSpec{.{ .window = 0 }};
+    var pager = try KvPagerMod.KvPager.init(allocator, null, null, .int8_per32, &specs, 2, 16, 256, 1, 16);
+    defer pager.deinit();
+
+    var tree = RadixTree.initWithLayers(allocator, &.{0});
+    defer tree.deinit();
+    defer _ = tree.clearAll(&pager);
+
+    var p: [48]u32 = undefined;
+    for (0..48) |i| p[i] = @intCast(3000 + i);
+
+    try pager.ensureRangeAllLayers(0, 0, 48);
+    _ = try tree.insertFromSeq(&pager, 0, &p, 0);
+    pager.freeSequence(0);
+
+    const m_vram = tree.matchPrefix(&p);
+    try std.testing.expectEqual(@as(?u32, 0), m_vram.snapshot_slot);
+    try std.testing.expectEqual(@as(usize, 3), m_vram.vram_snapshot_blocks);
+    try std.testing.expectEqual(@as(usize, 48), m_vram.snapshot_tokens);
+
+    // Marking the middle block non-VRAM stops contiguous VRAM counting at block 1.
+    const mid = m_vram.last_node_id.?;
+    const parent_id = tree.nodes.items[mid].parent.?;
+    tree.nodes.items[parent_id].tier = .ram;
+    const m_split = tree.matchPrefix(&p);
+    try std.testing.expectEqual(@as(?u32, 0), m_split.snapshot_slot);
+    try std.testing.expectEqual(@as(usize, 1), m_split.vram_snapshot_blocks);
+    tree.nodes.items[parent_id].tier = .vram;
+}
+
+test "RadixTree insertFromSeq deduplicates orphaned duplicate physical blocks and protects shared blocks" {
+    const allocator = std.testing.allocator;
+    const specs = [_]KvPagerMod.KvLayerSpec{.{ .window = 0 }};
+    var pager = try KvPagerMod.KvPager.init(allocator, null, null, .int8_per32, &specs, 3, 16, 256, 1, 16);
+    defer pager.deinit();
+
+    var tree = RadixTree.initWithLayers(allocator, &.{0});
+    defer tree.deinit();
+    defer _ = tree.clearAll(&pager);
+
+    var p: [32]u32 = undefined;
+    for (0..32) |i| p[i] = @intCast(4000 + i);
+
+    const free_init = pager.freeBlocksRemaining(0);
+    try pager.ensureRangeAllLayers(0, 0, 32);
+    _ = try tree.insertFromSeq(&pager, 0, &p, null);
+    pager.freeSequence(0);
+    try std.testing.expectEqual(free_init - 2, pager.freeBlocksRemaining(0));
+
+    // Re-insert identical tokens from seq 1 with freshly allocated blocks -> adopts seq 1's blocks & frees orphaned blocks.
+    try pager.ensureRangeAllLayers(1, 0, 32);
+    try std.testing.expectEqual(free_init - 4, pager.freeBlocksRemaining(0));
+    _ = try tree.insertFromSeq(&pager, 1, &p, null);
+    try std.testing.expectEqual(free_init - 2, pager.freeBlocksRemaining(0));
+
+    // While seq 1 still holds ref_count >= 2 on those blocks, seq 2 cannot free seq 1's active blocks.
+    try pager.ensureRangeAllLayers(2, 0, 32);
+    try std.testing.expectEqual(free_init - 4, pager.freeBlocksRemaining(0));
+    _ = try tree.insertFromSeq(&pager, 2, &p, null);
+    try std.testing.expectEqual(free_init - 4, pager.freeBlocksRemaining(0));
+
+    pager.freeSequence(1);
+    pager.freeSequence(2);
+    try std.testing.expectEqual(free_init - 2, pager.freeBlocksRemaining(0));
 }
