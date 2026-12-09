@@ -3492,7 +3492,8 @@ fn testMtpKernelsSuite(
         .hc_count = HC,
         .pad = 0,
     };
-    try device.submitKernel(q, k.mtp_broadcast_add, .{ (m * HCH + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ba), sig);
+    const badd_work: u32 = @intCast(if ((H & 7) == 0 and ((norm_v.va | emb_v.va | badd_v.va) & 15) == 0) (m * HCH) >> 3 else (m * HCH));
+    try device.submitKernel(q, k.mtp_broadcast_add, .{ (badd_work + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ba), sig);
     try device.waitSignal(q, sig, 5_000_000_000);
     try arena.copyOut(device, std.mem.sliceAsBytes(out_h), badd_v);
     for (0..m) |ti| {

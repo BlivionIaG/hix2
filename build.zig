@@ -498,9 +498,13 @@ fn buildAllHipModulesForArch(
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4_mtp.hip", "qwen4_mtp", isa_audit_step, &.{
         .{ .name = "hix2_qwen4_mtp_gemma_rmsnorm_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_mtp_broadcast_add_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_qwen4_mtp_swiglu_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_mtp_swiglu_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_mtp_moe_gate_up_swiglu_f16", .max_vgprs = "64", .require_insns = &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_mtp_moe_down_f16", .max_vgprs = "48", .require_insns = &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_mtp_dense_w8a16", .max_vgprs = "64", .require_insns = &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_mtp_moe_gate_up_swiglu_w8a16", .max_vgprs = "64", .require_insns = &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_mtp_moe_down_w8a16", .max_vgprs = "48", .require_insns = &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_mtp_q4_lm_argmax_part", .max_vgprs = "64", .require_insns = &.{ DOT4_I8, "v_perm_b32", "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4_vision.hip", "qwen4_vision", isa_audit_step, &.{
@@ -520,6 +524,14 @@ fn buildAllHipModulesForArch(
         },
         .{
             .name = "hix2_qwen4_decode_megakernel_prof",
+            .max_vgprs = if (std.mem.startsWith(u8, gpu_arch, "gfx11")) "144" else "128",
+            .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+    });
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4_verify_megakernel.hip", "qwen4_verify_megakernel", isa_audit_step, &.{
+        .{
+            .name = "hix2_qwen4_verify_megakernel",
             .max_vgprs = if (std.mem.startsWith(u8, gpu_arch, "gfx11")) "144" else "128",
             .require_insns = &.{ DOT2_F16, DOT4_I8, "v_perm_b32", "global_atomic_add|flat_atomic_add" },
             .forbid_insns = &.{"flat_load_|flat_store_"},

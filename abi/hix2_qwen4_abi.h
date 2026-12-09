@@ -841,6 +841,156 @@ struct Hix2Qwen4MegaLaunchArgs {
     uint64_t state_va;
 };
 
+#define HIX2_QWEN4_VERIFY_MAX_M        4u
+#define HIX2_QWEN4_VERIFY_BANKS        4u
+#define HIX2_QWEN4_VERIFY_CMD_NONE     0u
+#define HIX2_QWEN4_VERIFY_CMD_RUN      1u
+#define HIX2_QWEN4_VERIFY_CMD_SHUTDOWN 2u
+#define HIX2_QWEN4_VERIFY_CMD_RUN_ONCE 3u
+
+struct Hix2Qwen4VerifyStepPacket {
+    /* Cacheline 0 (64 bytes): Host -> GPU command & inputs */
+    uint64_t seq;
+    uint32_t cmd;
+    uint32_t m_tokens;          /* 2 .. 4 */
+    uint32_t slot_idx;
+    uint32_t pos_start;
+    uint32_t base_bank;         /* 0 .. 3 */
+    uint32_t use_sparse;
+    uint32_t need_full_logits;
+    uint32_t kv_mode;           /* 0 = HIX2_KV_MODE_FP16, 1 = HIX2_KV_MODE_INT8_PER32 */
+    uint32_t tokens[4];
+    uint32_t ple_buf_idx;
+    float softcap;
+    /* Cacheline 1 (64 bytes): GPU -> Host completion & outputs */
+    uint64_t done_seq;
+    uint64_t step_cycles;
+    uint32_t status;
+    uint32_t preds[4];
+    uint32_t pad_cl1[7];
+};
+
+struct Hix2Qwen4VerifyState {
+    uint64_t step_pkt_va;
+    uint64_t layers_va;
+    uint64_t slot_layer_states_va[HIX2_QWEN4_VERIFY_BANKS];
+    uint64_t barrier_ctr_va;
+    uint64_t barrier_gen_va;
+    /* Global weights */
+    uint64_t embed_row_i8_va;
+    uint64_t embed_row_scale_va;
+    uint64_t final_hc_norm_va;
+    uint64_t final_hc_down_va;
+    uint64_t final_hc_up_va;
+    uint64_t lm_head_descs_va;
+    /* Async PLE double-buffered stage & KFD/host-pinned ready signals */
+    uint64_t ple_stage_buf_vas[2];
+    uint64_t ple_ready_sigs_va;
+    uint64_t ple_e_stride_bytes;
+    /* Scratch buffers (sized for M <= 4) */
+    uint64_t x_va;
+    uint64_t s_va;
+    uint64_t s_hat_va;
+    uint64_t hc_u_va;
+    uint64_t hc_inj_va;
+    uint64_t blk_in_va;
+    uint64_t sub_out_va;
+    uint64_t ple_e_va;
+    uint64_t ple_key_va;
+    uint64_t ple_val_va;
+    uint64_t ple_gated_va;
+    uint64_t ple_conv_in_va;
+    uint64_t gdn_qkv_va;
+    uint64_t gdn_z_va;
+    uint64_t gdn_a_va;
+    uint64_t gdn_b_va;
+    uint64_t gdn_y_raw_va;
+    uint64_t gdn_out_va;
+    uint64_t qsa_q_gate_va;
+    uint64_t qsa_k_va;
+    uint64_t qsa_v_va;
+    uint64_t qsa_q_va;
+    uint64_t qsa_gate_va;
+    uint64_t qsa_idx_qk_va;
+    uint64_t qsa_idx_q_va;
+    uint64_t qsa_scores_va;
+    uint64_t qsa_sel_blocks_va;
+    uint64_t qsa_sel_counts_va;
+    uint64_t qsa_split_ml_va;
+    uint64_t qsa_split_acc_va;
+    uint64_t qsa_attn_out_va;
+    uint64_t router_ids_va;
+    uint64_t router_wts_va;
+    uint64_t x_i8_va;
+    uint64_t x_sc_va;
+    uint64_t aux_x_i8_0_va;
+    uint64_t aux_x_i8_1_va;
+    uint64_t aux_x_sc_0_va;
+    uint64_t aux_x_sc_1_va;
+    uint64_t sh_x_i8_va;
+    uint64_t sh_x_sc_va;
+    uint64_t gu_va;
+    uint64_t r_out_va;
+    uint64_t sh_gu_va;
+    uint64_t sh_out_va;
+    uint64_t final_h_va;
+    uint64_t verify_logits_va;
+    uint64_t argmax_val_va;
+    uint64_t argmax_idx_va;
+    /* Dedicated workspace for MoE M=2..4 unique active expert deduplication */
+    uint64_t moe_uniq_eids_va;
+    uint64_t moe_uniq_masks_va;
+    uint64_t moe_uniq_pairs_va;
+    uint64_t moe_uniq_cnt_va;
+    /* Global model dimensions & hyperparameters */
+    uint32_t hidden_size;
+    uint32_t hc_count;
+    uint32_t hc_lowrank;
+    uint32_t num_layers;
+    uint32_t num_ple_layers;
+    uint32_t ple_embed_dim;
+    uint32_t ple_conv_kernel_size;
+    uint32_t ple_dilation;
+    uint32_t linear_num_key_heads;
+    uint32_t linear_key_head_dim;
+    uint32_t linear_num_value_heads;
+    uint32_t linear_value_head_dim;
+    uint32_t linear_conv_kernel_dim;
+    uint32_t output_gate_type;
+    uint32_t num_attention_heads;
+    uint32_t num_key_value_heads;
+    uint32_t head_dim;
+    uint32_t rotary_dim;
+    uint32_t indexer_n_heads;
+    uint32_t indexer_head_dim;
+    uint32_t indexer_compress_ratio;
+    uint32_t indexer_budget;
+    uint32_t max_sel_blocks;
+    uint32_t max_seq_len;
+    uint32_t qsa_score_stride;
+    uint32_t block_size;
+    uint32_t n_routed_experts;
+    uint32_t top_k;
+    uint32_t intermediate_size;
+    uint32_t shared_expert_intermediate_size;
+    uint32_t norm_topk_prob;
+    uint32_t vocab_size;
+    uint32_t max_active_seqs;
+    uint32_t mega_ctas;
+    uint32_t use_async_ple;
+    float rms_eps;
+    float rope_theta;
+    float gdn_q_scale;
+    float qsa_attn_scale;
+    float qsa_idx_scale;
+    float inv_hc;
+    uint32_t pad_end;
+};
+
+struct Hix2Qwen4VerifyLaunchArgs {
+    uint64_t state_va;
+};
+
 struct Hix2Qwen4MoeSortParArgs {
     uint64_t router_ids_va;
     uint64_t sorted_ids_va;
@@ -921,6 +1071,55 @@ struct Hix2Qwen4MtpMoeDownArgs {
     uint32_t inter_size;
 };
 
+struct Hix2Qwen4MtpDenseW8Args {
+    uint64_t x_va;
+    uint64_t w_u8_va;
+    uint64_t w_scale_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4MtpMoeGateUpW8Args {
+    uint64_t x_va;
+    uint64_t w13_u8_va;
+    uint64_t w13_scale_va;
+    uint64_t router_ids_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t top_k;
+    uint32_t hidden_size;
+    uint32_t inter_size;
+};
+
+struct Hix2Qwen4MtpMoeDownW8Args {
+    uint64_t x_va;
+    uint64_t w2_u8_va;
+    uint64_t w2_scale_va;
+    uint64_t router_ids_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t top_k;
+    uint32_t hidden_size;
+    uint32_t inter_size;
+};
+
+struct Hix2Qwen4MtpQ4LmArgmaxArgs {
+    uint64_t x_va;
+    uint64_t w_q4_va;
+    uint64_t w_scale_va;
+    uint64_t part_val_va;
+    uint64_t part_idx_va;
+    uint32_t vocab_local;
+    uint32_t hidden_size;
+    uint32_t col_off;
+    uint32_t seed;
+    uint32_t rot_in;
+    uint32_t pad;
+};
+
 #ifdef __cplusplus
 }
 
@@ -964,6 +1163,10 @@ static_assert(sizeof(struct Hix2Qwen4StepPacket) == 128, "Hix2Qwen4StepPacket si
 static_assert(__builtin_offsetof(struct Hix2Qwen4StepPacket, complete_seq) == 64, "Hix2Qwen4StepPacket cacheline split");
 static_assert(sizeof(struct Hix2Qwen4MegaState) == 680, "Hix2Qwen4MegaState size");
 static_assert(sizeof(struct Hix2Qwen4MegaLaunchArgs) == 8, "Hix2Qwen4MegaLaunchArgs size");
+static_assert(sizeof(struct Hix2Qwen4VerifyStepPacket) == 128, "Hix2Qwen4VerifyStepPacket size");
+static_assert(__builtin_offsetof(struct Hix2Qwen4VerifyStepPacket, done_seq) == 64, "Hix2Qwen4VerifyStepPacket cacheline split");
+static_assert(sizeof(struct Hix2Qwen4VerifyState) == 736, "Hix2Qwen4VerifyState size");
+static_assert(sizeof(struct Hix2Qwen4VerifyLaunchArgs) == 8, "Hix2Qwen4VerifyLaunchArgs size");
 static_assert(sizeof(struct Hix2Qwen4HcCombineNormArgs) == 64, "Hix2Qwen4HcCombineNormArgs size");
 static_assert(sizeof(struct Hix2Qwen4MoeHcCombineNormArgs) == 96, "Hix2Qwen4MoeHcCombineNormArgs size");
 static_assert(sizeof(struct Hix2Qwen4RouterLogitsArgs) == 40, "Hix2Qwen4RouterLogitsArgs size");
@@ -979,6 +1182,10 @@ static_assert(sizeof(struct Hix2Qwen4MtpBroadcastAddArgs) == 40, "Hix2Qwen4MtpBr
 static_assert(sizeof(struct Hix2Qwen4MtpSwigluArgs) == 32, "Hix2Qwen4MtpSwigluArgs size");
 static_assert(sizeof(struct Hix2Qwen4MtpMoeGateUpArgs) == 48, "Hix2Qwen4MtpMoeGateUpArgs size");
 static_assert(sizeof(struct Hix2Qwen4MtpMoeDownArgs) == 48, "Hix2Qwen4MtpMoeDownArgs size");
+static_assert(sizeof(struct Hix2Qwen4MtpDenseW8Args) == 48, "Hix2Qwen4MtpDenseW8Args size");
+static_assert(sizeof(struct Hix2Qwen4MtpMoeGateUpW8Args) == 56, "Hix2Qwen4MtpMoeGateUpW8Args size");
+static_assert(sizeof(struct Hix2Qwen4MtpMoeDownW8Args) == 56, "Hix2Qwen4MtpMoeDownW8Args size");
+static_assert(sizeof(struct Hix2Qwen4MtpQ4LmArgmaxArgs) == 64, "Hix2Qwen4MtpQ4LmArgmaxArgs size");
 #endif
 
 #endif /* HIX2_QWEN4_ABI_H */
