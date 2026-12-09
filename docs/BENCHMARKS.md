@@ -107,7 +107,7 @@ GPU sampling and `int8_per32` KV attention execute inside the persistent Wave32 
 - **`hix2 test qwen4-e2e` (`cd0e1eb`, V620):** 100% PASS (`B=4 exact=4/4`, `ragged_mix=3/3`, `disk_async_ple exact=4/4`, `int8_per32 exact=true`, `sparse_working_set exact=14/14`, `kfd_evicted_ms_delta=0 ms`; prior `main` `int8_per32` cosine `0.999640` on V620, `0.999942` on XTX).
 - **`hix2 test qwen4` (Cooperative 8-wave LDS KV staging):** PASS on `cd0e1eb` (V620 `qsa_dense=1.967e-5`, `qsa_sparse=1.931e-5`, `qsa_split=1.911e-6 / 4.267e-6`; XTX `qsa_dense=2.055e-5`, `qsa_sparse=1.574e-5`, `qsa_split=1.910e-6 / 4.159e-9`; `int8_per32 cos >= 0.999987`).
 - **`hix2 test qwen4-tp --gpus 4,5` (`TP=2`, V620):** `pf_cos=0.999083`, `dc_cos=0.998042`, `4/4` greedy tokens match.
-- **`hix2 bench 16k1k` (`16K` `B=4`):** V620 (`e283c25`) Qwen4 `25.67x` warm (`saved=15872`, `parity=exact`), Inkling2 `25.07x` warm (`parity=exact`); historical `main` baseline V620 cold TTFT `15,325.82 ms` vs warm radix TTFT `521.00 ms` (`29.42x`, `15,872` saved tokens) and XTX cold TTFT `9,467.79 ms` vs warm radix TTFT `289.07 ms` (`32.75x`).
+- **`hix2 bench 16k1k` (synthetic `16K`):** V620 (`e283c25`) synthetic Qwen4 `B=1` `25.67x` warm radix TTFT (`saved=15872`; `B=4@16K` eager-vs-graph `parity=exact`), synthetic Inkling2 `B=1` `25.07x` warm radix TTFT (`B=4@16K` eager-vs-graph `parity=exact`); historical `main` baseline V620 cold TTFT `15,325.82 ms` vs warm radix TTFT `521.00 ms` (`29.42x`, `15,872` saved tokens) and XTX cold TTFT `9,467.79 ms` vs warm radix TTFT `289.07 ms` (`32.75x`).
 
 ---
 
