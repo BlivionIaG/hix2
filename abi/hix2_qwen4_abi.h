@@ -1071,6 +1071,55 @@ struct Hix2Qwen4MtpMoeDownArgs {
     uint32_t inter_size;
 };
 
+struct Hix2Qwen4MtpDenseW8Args {
+    uint64_t x_va;
+    uint64_t w_u8_va;
+    uint64_t w_scale_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4MtpMoeGateUpW8Args {
+    uint64_t x_va;
+    uint64_t w13_u8_va;
+    uint64_t w13_scale_va;
+    uint64_t router_ids_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t top_k;
+    uint32_t hidden_size;
+    uint32_t inter_size;
+};
+
+struct Hix2Qwen4MtpMoeDownW8Args {
+    uint64_t x_va;
+    uint64_t w2_u8_va;
+    uint64_t w2_scale_va;
+    uint64_t router_ids_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t top_k;
+    uint32_t hidden_size;
+    uint32_t inter_size;
+};
+
+struct Hix2Qwen4MtpQ4LmArgmaxArgs {
+    uint64_t x_va;
+    uint64_t w_q4_va;
+    uint64_t w_scale_va;
+    uint64_t part_val_va;
+    uint64_t part_idx_va;
+    uint32_t vocab_local;
+    uint32_t hidden_size;
+    uint32_t col_off;
+    uint32_t seed;
+    uint32_t rot_in;
+    uint32_t pad;
+};
+
 #ifdef __cplusplus
 }
 
@@ -1133,6 +1182,10 @@ static_assert(sizeof(struct Hix2Qwen4MtpBroadcastAddArgs) == 40, "Hix2Qwen4MtpBr
 static_assert(sizeof(struct Hix2Qwen4MtpSwigluArgs) == 32, "Hix2Qwen4MtpSwigluArgs size");
 static_assert(sizeof(struct Hix2Qwen4MtpMoeGateUpArgs) == 48, "Hix2Qwen4MtpMoeGateUpArgs size");
 static_assert(sizeof(struct Hix2Qwen4MtpMoeDownArgs) == 48, "Hix2Qwen4MtpMoeDownArgs size");
+static_assert(sizeof(struct Hix2Qwen4MtpDenseW8Args) == 48, "Hix2Qwen4MtpDenseW8Args size");
+static_assert(sizeof(struct Hix2Qwen4MtpMoeGateUpW8Args) == 56, "Hix2Qwen4MtpMoeGateUpW8Args size");
+static_assert(sizeof(struct Hix2Qwen4MtpMoeDownW8Args) == 56, "Hix2Qwen4MtpMoeDownW8Args size");
+static_assert(sizeof(struct Hix2Qwen4MtpQ4LmArgmaxArgs) == 64, "Hix2Qwen4MtpQ4LmArgmaxArgs size");
 #endif
 
 #endif /* HIX2_QWEN4_ABI_H */

@@ -701,6 +701,10 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
         \\hix2_spec_proposed_total {d}
         \\# TYPE hix2_spec_accepted_total counter
         \\hix2_spec_accepted_total {d}
+        \\# TYPE hix2_spec_accept_rate gauge
+        \\hix2_spec_accept_rate {d:.6}
+        \\# TYPE hix2_spec_tokens_per_step gauge
+        \\hix2_spec_tokens_per_step {d:.6}
         \\# TYPE hix2_vision_calls_total counter
         \\hix2_vision_calls_total {d}
         \\# TYPE hix2_vcn_decodes_total counter
@@ -734,6 +738,8 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
             e.total_spec_steps,
             e.total_spec_proposed,
             e.total_spec_accepted,
+            if (e.total_spec_proposed > 0) @as(f64, @floatFromInt(e.total_spec_accepted)) / @as(f64, @floatFromInt(e.total_spec_proposed)) else 0.0,
+            if (e.total_spec_steps > 0) @as(f64, @floatFromInt(e.total_spec_steps + e.total_spec_accepted)) / @as(f64, @floatFromInt(e.total_spec_steps)) else 0.0,
             e.total_vision_calls,
             e.total_vcn_decodes,
             e.total_preemptions,

@@ -394,6 +394,11 @@ pub const AdaptiveSpecSchedule = struct {
     cooldown_interval: u32 = 64,
     cooldown_steps: u32 = 0,
     probe_k: u32 = 1,
+    k7_ema: f64 = 0.82,
+    k5_ema: f64 = 0.68,
+    k4_ema: f64 = 0.52,
+    k3_ema: f64 = 2.0,
+    k2_ema: f64 = 0.35,
 
     pub fn selectK(self: *const AdaptiveSpecSchedule, batch_size: u32) u32 {
         if (batch_size == 0 or batch_size >= 4) return 0;
@@ -403,10 +408,12 @@ pub const AdaptiveSpecSchedule = struct {
             if (self.ema_accept >= 0.45) return @min(self.max_draft, 2);
             return 0;
         }
-        if (self.ema_accept >= 0.82) return @min(self.max_draft, 7);
-        if (self.ema_accept >= 0.68) return @min(self.max_draft, 5);
-        if (self.ema_accept >= 0.52) return @min(self.max_draft, 4);
-        if (self.ema_accept >= self.min_ema) return @min(self.max_draft, 2);
+        if (self.ema_accept >= self.k7_ema) return @min(self.max_draft, 7);
+        if (self.ema_accept >= self.k5_ema) return @min(self.max_draft, 5);
+        if (self.ema_accept >= self.k4_ema) return @min(self.max_draft, 4);
+        if (self.ema_accept >= self.k3_ema) return @min(self.max_draft, 3);
+        if (self.ema_accept >= self.k2_ema) return @min(self.max_draft, 2);
+        if (self.ema_accept >= self.min_ema) return @min(self.max_draft, 1);
         return 0;
     }
 
@@ -483,6 +490,26 @@ test "spec AdaptiveSpecSchedule recovers via cooldown and request reset" {
     try std.testing.expectEqual(@as(u32, 0), mtp_sched.selectK(1));
     for (0..3) |_| try std.testing.expectEqual(@as(u32, 0), mtp_sched.stepSelectK(1));
     try std.testing.expectEqual(@as(u32, 1), mtp_sched.stepSelectK(1));
+
+    var q4_sched = AdaptiveSpecSchedule{
+        .max_draft = 3,
+        .ema_accept = 0.65,
+        .initial_ema = 0.65,
+        .decay = 0.85,
+        .min_ema = 0.42,
+        .k2_ema = 0.74,
+        .k3_ema = 0.88,
+        .k4_ema = 2.0,
+        .k5_ema = 2.0,
+        .k7_ema = 2.0,
+        .cooldown_interval = 24,
+        .probe_k = 1,
+    };
+    try std.testing.expectEqual(@as(u32, 1), q4_sched.selectK(1));
+    for (0..12) |_| q4_sched.observe(1, 1);
+    try std.testing.expectEqual(@as(u32, 3), q4_sched.selectK(1));
+    for (0..10) |_| q4_sched.observe(0, 3);
+    try std.testing.expectEqual(@as(u32, 0), q4_sched.selectK(1));
 }
 
 test "spec verifyGreedy and verifyStochasticF32WithScratch preserve target distribution" {

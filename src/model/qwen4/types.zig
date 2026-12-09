@@ -21,6 +21,10 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4MtpSwigluArgs) != 32) @compileError("Hix2Qwen4MtpSwigluArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MtpMoeGateUpArgs) != 48) @compileError("Hix2Qwen4MtpMoeGateUpArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MtpMoeDownArgs) != 48) @compileError("Hix2Qwen4MtpMoeDownArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MtpDenseW8Args) != 48) @compileError("Hix2Qwen4MtpDenseW8Args size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MtpMoeGateUpW8Args) != 56) @compileError("Hix2Qwen4MtpMoeGateUpW8Args size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MtpMoeDownW8Args) != 56) @compileError("Hix2Qwen4MtpMoeDownW8Args size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MtpQ4LmArgmaxArgs) != 64) @compileError("Hix2Qwen4MtpQ4LmArgmaxArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaPrepArgs) != 128) @compileError("Hix2Qwen4QsaPrepArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaIdxPrepArgs) != 96) @compileError("Hix2Qwen4QsaIdxPrepArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4VitGemmArgs) != 64) @compileError("Hix2Qwen4VitGemmArgs size mismatch");
@@ -205,6 +209,10 @@ pub const Qwen4Kernels = struct {
     mtp_swiglu: hal.KernelDesc,
     mtp_moe_gate_up: hal.KernelDesc,
     mtp_moe_down: hal.KernelDesc,
+    mtp_dense_w8a16: hal.KernelDesc,
+    mtp_moe_gate_up_w8a16: hal.KernelDesc,
+    mtp_moe_down_w8a16: hal.KernelDesc,
+    mtp_q4_lm_argmax_part: hal.KernelDesc,
 };
 
 pub fn loadQwen4KernelsForDev(
@@ -323,6 +331,10 @@ pub fn loadQwen4KernelsForDev(
         .mtp_swiglu = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_swiglu_f16"),
         .mtp_moe_gate_up = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_gate_up_swiglu_f16"),
         .mtp_moe_down = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_down_f16"),
+        .mtp_dense_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_dense_w8a16"),
+        .mtp_moe_gate_up_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_gate_up_swiglu_w8a16"),
+        .mtp_moe_down_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_down_w8a16"),
+        .mtp_q4_lm_argmax_part = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_q4_lm_argmax_part"),
     };
 }
 
@@ -585,39 +597,103 @@ pub fn mtpExpectedDims(mc: *const model_config.ModelConfig, kind: anytype, out_b
     }
 }
 
+pub const MtpW8Weight = struct {
+    q_u8: arena_mod.VramSlice,      // [rows, cols] uint8 = i8 + 128
+    row_scale: arena_mod.VramSlice, // [rows] f32
+    rows: u32,
+    cols: u32,
+};
+
+pub const MtpQ4Weight = struct {
+    w_q4: arena_mod.VramSlice,      // [vocab_local, H / 2] u8 packed nibbles
+    w_scale: arena_mod.VramSlice,   // [vocab_local, H / 128] u16 fp16
+    vocab_local: u32,
+    hidden_size: u32,
+    col_off: u32,
+    rot_in: u32,
+};
+
 pub const Qwen4MtpWeights = struct {
     pre_fc_norm_embedding: arena_mod.VramSlice,
     pre_fc_norm_hidden: arena_mod.VramSlice,
-    fc_embedding: arena_mod.VramSlice,
-    fc_hidden: arena_mod.VramSlice,
+    fc_embedding: MtpW8Weight,
+    fc_hidden: MtpW8Weight,
     final_hc: LayerHcWeights,
     attn_hc: LayerHcWeights,
     mlp_hc: LayerHcWeights,
-    q_proj: arena_mod.VramSlice,
-    k_proj: arena_mod.VramSlice,
-    v_proj: arena_mod.VramSlice,
-    o_proj: arena_mod.VramSlice,
+    q_proj: MtpW8Weight,
+    k_proj: MtpW8Weight,
+    v_proj: MtpW8Weight,
+    o_proj: MtpW8Weight,
     q_norm: arena_mod.VramSlice,
     k_norm: arena_mod.VramSlice,
-    idx_qk: arena_mod.VramSlice,
+    idx_qk: MtpW8Weight,
     idx_q_ln: arena_mod.VramSlice,
     idx_k_ln: arena_mod.VramSlice,
     moe_gate: arena_mod.VramSlice,
     sh_gate_w: arena_mod.VramSlice,
-    sh_gate: arena_mod.VramSlice,
-    sh_up: arena_mod.VramSlice,
-    sh_down: arena_mod.VramSlice,
-    experts_w13: arena_mod.VramSlice,
-    experts_w2: arena_mod.VramSlice,
+    sh_gate: MtpW8Weight,
+    sh_up: MtpW8Weight,
+    sh_down: MtpW8Weight,
+    experts_w13: MtpW8Weight,
+    experts_w2: MtpW8Weight,
+    lm_head_q4: ?MtpQ4Weight = null,
 
-    pub fn computeWeightVramBytes(mc: *const model_config.ModelConfig) u64 {
+    fn w8Bytes(rows: u64, cols: u64) u64 {
+        return std.mem.alignForward(u64, rows * cols, 256) + 256 +
+            std.mem.alignForward(u64, rows * 4, 256) + 256;
+    }
+
+    pub fn computeWeightVramBytes(mc: *const model_config.ModelConfig, tp_world: u32) u64 {
+        const w_eff: u32 = @max(@as(u32, 1), tp_world);
+        const sh = Qwen4ShardingPlan.init(mc, w_eff, 0) catch Qwen4ShardingPlan.init(mc, 1, 0) catch unreachable;
+        const H: u64 = @intCast(mc.hidden_size);
+        const HC: u64 = @intCast(mc.hc_count);
+        const HCH: u64 = HC * H;
+        const R_hc: u64 = @intCast(mc.hc_lowrank);
+        const h_q_loc: u64 = @intCast(sh.h_q_local);
+        const h_kv_loc: u64 = @intCast(sh.h_kv_local);
+        const D: u64 = @intCast(mc.head_dim);
+        const i_h: u64 = @intCast(mc.indexer_n_heads);
+        const i_d: u64 = @intCast(mc.indexer_head_dim);
+        const n_exp: u64 = @intCast(mc.n_routed_experts);
+        const inter_loc: u64 = @intCast(sh.inter_local);
+        const sh_inter_loc: u64 = @intCast(sh.sh_inter_local);
+        const v_loc: u64 = @intCast(sh.vocab_local);
+
         var total: u64 = 0;
-        var tmp: [4]usize = undefined;
-        for (QWEN4_MTP_TENSOR_MAP) |entry| {
-            const shp = mtpExpectedDims(mc, entry.shape_kind, &tmp);
-            var n: u64 = 1;
-            for (shp) |d| n *= @intCast(d);
-            total += std.mem.alignForward(u64, n * 2, 256);
+        // FP16 norms, HC adapters, router gate & shared gate weight
+        const f16_elems = [_]u64{
+            H, // pre_fc_norm_embedding
+            HCH, // pre_fc_norm_hidden
+            HCH, R_hc * HCH, HCH * R_hc, // final_hc
+            HCH, R_hc * HCH, HCH * R_hc, HC * HCH, // attn_hc
+            HCH, R_hc * HCH, HCH * R_hc, HC * HCH, // mlp_hc
+            D, D, // q_norm, k_norm
+            i_d, i_d, // idx_q_ln, idx_k_ln
+            n_exp * H, // moe_gate
+            H, // sh_gate_w
+        };
+        for (f16_elems) |n| {
+            total += std.mem.alignForward(u64, n * 2, 256) + 256;
+        }
+        // W8A16 matrix weights (per-row f32 scale)
+        total += w8Bytes(H, H); // fc_embedding
+        total += w8Bytes(H, H); // fc_hidden
+        total += w8Bytes(2 * h_q_loc * D, H); // q_proj
+        total += w8Bytes(h_kv_loc * D, H); // k_proj
+        total += w8Bytes(h_kv_loc * D, H); // v_proj
+        total += w8Bytes(H, h_q_loc * D); // o_proj
+        total += w8Bytes((i_h + 1) * i_d, H); // idx_qk
+        total += w8Bytes(sh_inter_loc, H); // sh_gate
+        total += w8Bytes(sh_inter_loc, H); // sh_up
+        total += w8Bytes(H, sh_inter_loc); // sh_down
+        total += w8Bytes(n_exp * 2 * inter_loc, H); // experts_w13
+        total += w8Bytes(n_exp * H, inter_loc); // experts_w2
+        // Draft-only Q4 shadow lm_head
+        if ((H & 127) == 0 and H <= 4096) {
+            total += std.mem.alignForward(u64, v_loc * (H / 2), 256) + 256;
+            total += std.mem.alignForward(u64, v_loc * (H / 128) * 2, 256) + 256;
         }
         return total;
     }

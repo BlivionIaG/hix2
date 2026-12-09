@@ -16,12 +16,14 @@ const weights = @import("weights.zig");
 const forward = @import("forward.zig");
 const megakernel = @import("megakernel.zig");
 const ngram = @import("ngram.zig");
+const prof_mod = @import("../../sched/prof.zig");
 
 const q_pipe = types.q_pipe;
 const q_par = types.q_par;
 
 pub const MAX_MTP_DRAFT: usize = 4;
 pub const MAX_VERIFY_ROWS: usize = MAX_MTP_DRAFT + 1;
+pub const COOLDOWN_S_CAP: usize = 32;
 const AUX_DESC_SLOTS: usize = 8;
 const SNAP_COPY_CHUNK_BYTES: usize = 256 * 1024;
 const MTP_GRAPH_CAP: usize = 16;
@@ -30,7 +32,7 @@ const MTP_GRAPH_KA_CAP: usize = 256 * 1024;
 pub const MtpGraphKey = struct {
     slot_idx: u8,
     m_tokens: u8,
-    use_target_s: u8,
+    src_mode: u8,
     do_sample_last: u8,
     use_sparse: u8,
     split_cnt: u8,
@@ -42,21 +44,28 @@ pub const MtpSlotState = struct {
     synced_pos: usize = 0,
     next_draft_valid: bool = false,
     first_draft_tok: u32 = 0,
+    cooldown_pending: u32 = 0,
     last_req_id: u64 = 0,
     sched: spec.AdaptiveSpecSchedule = .{
-        .max_draft = 1,
-        .ema_accept = 0.70,
-        .initial_ema = 0.70,
+        .max_draft = 3,
+        .ema_accept = 0.65,
+        .initial_ema = 0.65,
         .decay = 0.85,
-        .min_ema = 0.35,
-        .cooldown_interval = 32,
+        .min_ema = 0.42,
+        .cooldown_interval = 24,
         .probe_k = 1,
+        .k7_ema = 2.0,
+        .k5_ema = 2.0,
+        .k4_ema = 2.0,
+        .k3_ema = 0.88,
+        .k2_ema = 0.74,
     },
 
     pub fn reset(self: *MtpSlotState) void {
         self.synced_pos = 0;
         self.next_draft_valid = false;
         self.first_draft_tok = 0;
+        self.cooldown_pending = 0;
     }
 };
 
@@ -76,6 +85,12 @@ pub const MtpRankRuntime = struct {
     verify_tp_idx: arena_mod.VramSlice,
     verify_argmax_val: arena_mod.VramSlice,
     verify_argmax_idx: arena_mod.VramSlice,
+    q4_part_val: arena_mod.VramSlice,
+    q4_part_idx: arena_mod.VramSlice,
+    cooldown_s: []arena_mod.VramSlice,
+    dev_idx: u32 = 0,
+    cd_q: ?hal.QueueHandle = null,
+    cd_sig: ?hal.Signal = null,
     kv_pager: KvPagerMod.KvPager,
     idx_k_ring: []arena_mod.VramSlice,
     idx_ring_save: []arena_mod.VramSlice,
@@ -154,6 +169,8 @@ pub const MtpRankRuntime = struct {
         const sz_vlogits = MAX_VERIFY_ROWS * @as(usize, sh.vocab_local) * 4;
         const sz_vpreds = MAX_VERIFY_ROWS * 4;
         const sz_vargmax = MAX_VERIFY_ROWS * 64 * 4;
+        const sz_q4_part = 256 * 4;
+        const cooldown_s_sz = COOLDOWN_S_CAP * HCH * 2;
 
         var arena_bytes: usize = 64 * 1024 + kv_arena_bytes +
             3 * (std.mem.alignForward(usize, fixed_snap_stride, 256) + 256);
@@ -172,9 +189,13 @@ pub const MtpRankRuntime = struct {
             sz_vpreds,
             sz_vargmax,
             sz_vargmax,
+            sz_q4_part,
+            sz_q4_part,
         };
         for (slices_sz) |sz| arena_bytes += std.mem.alignForward(usize, @max(sz, 64), 256) + 256;
-        arena_bytes += max_slots * (std.mem.alignForward(usize, ring_sz, 256) * 2 + std.mem.alignForward(usize, comp_sz, 256) + 1024);
+        arena_bytes += max_slots * (std.mem.alignForward(usize, ring_sz, 256) * 2 +
+            std.mem.alignForward(usize, comp_sz, 256) +
+            std.mem.alignForward(usize, cooldown_s_sz, 256) + 1280);
 
         var arena = try arena_mod.VramArena.init(device, dev_idx, arena_bytes, mem_kind);
         errdefer arena.deinit(device);
@@ -193,6 +214,8 @@ pub const MtpRankRuntime = struct {
         const verify_tp_idx = try arena.alloc(@max(sz_vpreds, 64), 256);
         const verify_argmax_val = try arena.alloc(@max(sz_vargmax, 64), 256);
         const verify_argmax_idx = try arena.alloc(@max(sz_vargmax, 64), 256);
+        const q4_part_val = try arena.alloc(sz_q4_part, 256);
+        const q4_part_idx = try arena.alloc(sz_q4_part, 256);
         const snap_pool = try arena.alloc(@max(fixed_snap_stride, 64), 256);
         const snap_pool_b2 = try arena.alloc(@max(fixed_snap_stride, 64), 256);
         const snap_pool_b3 = try arena.alloc(@max(fixed_snap_stride, 64), 256);
@@ -217,10 +240,13 @@ pub const MtpRankRuntime = struct {
         errdefer allocator.free(idx_ring_save);
         const idx_k_comp = try allocator.alloc(arena_mod.VramSlice, max_slots);
         errdefer allocator.free(idx_k_comp);
+        const cooldown_s = try allocator.alloc(arena_mod.VramSlice, max_slots);
+        errdefer allocator.free(cooldown_s);
         for (0..max_slots) |si| {
             idx_k_ring[si] = try arena.alloc(ring_sz, 256);
             idx_ring_save[si] = try arena.alloc(ring_sz, 256);
             idx_k_comp[si] = try arena.alloc(comp_sz, 256);
+            cooldown_s[si] = try arena.alloc(cooldown_s_sz, 256);
         }
 
         const desc_cnt = @max(@as(usize, 1), max_snap_descs);
@@ -241,6 +267,14 @@ pub const MtpRankRuntime = struct {
         const out_tok_host = try device.allocMem(dev_idx, 64, .host_pinned);
         errdefer device.freeMem(out_tok_host);
 
+        var cd_q: ?hal.QueueHandle = null;
+        var cd_sig: ?hal.Signal = null;
+        if (cfg.enable_megakernel) {
+            cd_q = try device.createQueue(dev_idx, .normal);
+            errdefer if (cd_q) |cq| device.destroyQueue(cq);
+            cd_sig = try device.allocSignal(dev_idx);
+        }
+
         return .{
             .arena = arena,
             .norm_emb = norm_emb,
@@ -257,6 +291,12 @@ pub const MtpRankRuntime = struct {
             .verify_tp_idx = verify_tp_idx,
             .verify_argmax_val = verify_argmax_val,
             .verify_argmax_idx = verify_argmax_idx,
+            .q4_part_val = q4_part_val,
+            .q4_part_idx = q4_part_idx,
+            .cooldown_s = cooldown_s,
+            .dev_idx = dev_idx,
+            .cd_q = cd_q,
+            .cd_sig = cd_sig,
             .kv_pager = kv_pager,
             .idx_k_ring = idx_k_ring,
             .idx_ring_save = idx_ring_save,
@@ -275,12 +315,15 @@ pub const MtpRankRuntime = struct {
 
     pub fn deinit(self: *MtpRankRuntime, allocator: std.mem.Allocator, device: hal.DeviceHAL) void {
         self.graph_cache.deinit();
+        if (self.cd_sig) |cs| device.freeSignal(self.dev_idx, cs);
+        if (self.cd_q) |cq| device.destroyQueue(cq);
         device.freeMem(self.out_tok_host);
         device.freeMem(self.tok_ids_host);
         device.freeMem(self.verify_preds_host);
         device.freeMem(self.aux_descs_buf);
         allocator.free(self.snap_descs_host);
         device.freeMem(self.snap_descs_buf);
+        allocator.free(self.cooldown_s);
         allocator.free(self.idx_k_comp);
         allocator.free(self.idx_ring_save);
         allocator.free(self.idx_k_ring);
@@ -558,9 +601,9 @@ pub const MtpRuntime = struct {
 
         const n_slots = @max(@as(usize, 1), engine.slots.len);
         const slots = try allocator.alloc(MtpSlotState, n_slots);
-        var max_draft_eff: u32 = 1;
+        var max_draft_eff: u32 = 3;
         if (std.c.getenv("HIX2_MTP_MAX_DRAFT")) |raw_md| {
-            const parsed = std.fmt.parseInt(u32, std.mem.sliceTo(raw_md, 0), 10) catch 1;
+            const parsed = std.fmt.parseInt(u32, std.mem.sliceTo(raw_md, 0), 10) catch 3;
             max_draft_eff = @min(@as(u32, MAX_MTP_DRAFT), @max(@as(u32, 1), parsed));
         }
         for (slots) |*sl| {
@@ -606,6 +649,8 @@ pub const MtpRuntime = struct {
     pub fn syncSlotBankToLive(self: *MtpRuntime, engine: anytype, sl_idx: usize) !void {
         if (self.active_bank_slot) |abs| {
             if (abs == sl_idx and self.active_bank != 0) {
+                engine.stopMegaWorker();
+                engine.stopVerifyMegaWorker();
                 const bank = self.active_bank;
                 const w: usize = @intCast(engine.tp_world);
                 for (0..w) |r| {
@@ -683,6 +728,37 @@ pub const MtpRuntime = struct {
         }
     }
 
+    fn submitMtpDenseW8(
+        engine: anytype,
+        rk: anytype,
+        x_va: u64,
+        w_w8: types.MtpW8Weight,
+        out_va: u64,
+        m_tokens: u32,
+        opts: hal.DispatchOpts,
+    ) !void {
+        const args = abi.Hix2Qwen4MtpDenseW8Args{
+            .x_va = x_va,
+            .w_u8_va = w_w8.q_u8.va,
+            .w_scale_va = w_w8.row_scale.va,
+            .out_va = out_va,
+            .m_tokens = m_tokens,
+            .n_rows = w_w8.rows,
+            .k_cols = w_w8.cols,
+            .pad = 0,
+        };
+        try engine.device.submitKernelEx(
+            rk.q,
+            rk.k.mtp_dense_w8a16,
+            .{ (w_w8.rows + 3) / 4, (m_tokens + 3) / 4, 1 },
+            .{ 128, 1, 1 },
+            0,
+            std.mem.asBytes(&args),
+            null,
+            opts,
+        );
+    }
+
     /// Runs MTP forward pass over `tokens` (`m_tokens <= max_chunk`) at MTP KV positions
     /// `[pos_start .. pos_start + m_tokens)`. When `target_s_vas` is non-null, reads
     /// `[m_tokens, HCH]` target hidden states per rank; otherwise reads `last_s_mtp[sl_idx]`
@@ -698,6 +774,8 @@ pub const MtpRuntime = struct {
         sampling: api.SamplingParams,
         out_logits_row: ?[]f32,
     ) !u32 {
+        engine.stopMegaWorker();
+        engine.stopVerifyMegaWorker();
         const w: usize = @intCast(engine.tp_world);
         const mc = &engine.w.mc;
         const m_tokens: u32 = @intCast(tokens.len);
@@ -723,7 +801,8 @@ pub const MtpRuntime = struct {
 
         const last_off: u64 = @as(u64, m_tokens - 1) * @as(u64, HCH) * 2;
         var used_tok_pinned = true;
-        var target_s_is_stage = true;
+        var src_mode: u8 = if (target_s_vas == null) 0 else 1;
+        var src_is_graphable = true;
         for (0..w) |r| {
             const rk = engine.rankAt(r);
             const rr = &self.ranks[r];
@@ -744,15 +823,27 @@ pub const MtpRuntime = struct {
                 HCH * 2,
             );
             if (target_s_vas) |vas| {
-                if (vas[r] != rr.target_s_stage.va) target_s_is_stage = false;
+                const mode_r: u8 = if (vas[r] == rr.target_s_stage.va)
+                    1
+                else if (vas[r] == rk.scratch.s.va)
+                    2
+                else
+                    255;
+                if (r == 0) {
+                    src_mode = mode_r;
+                } else if (mode_r != src_mode) {
+                    src_mode = 255;
+                }
+                if (mode_r == 255) src_is_graphable = false;
             }
         }
+        if (src_mode == 255) src_is_graphable = false;
         if (used_tok_pinned) {
             asm volatile ("sfence" ::: .{ .memory = true });
         }
 
         const is_stoch = (sampling.temperature > 0.0);
-        const can_use_graph = engine.cfg.enable_graphs and (m_tokens <= 4) and (!is_stoch) and (out_logits_row == null) and target_s_is_stage;
+        const can_use_graph = engine.cfg.enable_graphs and (m_tokens <= 4) and (!is_stoch) and (out_logits_row == null) and src_is_graphable;
         var graph_replayed = false;
         var active_capture = false;
         var tp_entries: [abi.HIX2_TP_MAX_WORLD]*MtpGraphCache.Entry = undefined;
@@ -779,7 +870,7 @@ pub const MtpRuntime = struct {
             const g_key: MtpGraphKey = .{
                 .slot_idx = @intCast(sl_idx),
                 .m_tokens = @intCast(m_tokens),
-                .use_target_s = if (target_s_vas != null) 1 else 0,
+                .src_mode = src_mode,
                 .do_sample_last = if (do_sample_last) 1 else 0,
                 .use_sparse = @intCast(use_sparse_g),
                 .split_cnt = split_cnt_g,
@@ -860,8 +951,8 @@ pub const MtpRuntime = struct {
                 };
                 try engine.device.submitKernelEx(rk.q, rk.k.mtp_gemma_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&n_hid), null, q_par);
 
-                try forward.submitDenseEx(engine, rk, rr.norm_emb.va, mw.fc_embedding.va, rr.fc_emb_out.va, m_tokens, H, H, q_pipe);
-                try forward.submitDenseEx(engine, rk, rr.norm_hid.va, mw.fc_hidden.va, rr.fc_hid_out.va, m_tokens * HC, H, H, q_par);
+                try submitMtpDenseW8(engine, rk, rr.norm_emb.va, mw.fc_embedding, rr.fc_emb_out.va, m_tokens, q_pipe);
+                try submitMtpDenseW8(engine, rk, rr.norm_hid.va, mw.fc_hidden, rr.fc_hid_out.va, m_tokens * HC, q_par);
 
                 const tot_elems: u32 = m_tokens * HCH;
                 const ba = abi.Hix2Qwen4MtpBroadcastAddArgs{
@@ -879,10 +970,10 @@ pub const MtpRuntime = struct {
 
                 // MTP Layer 0 QSA
                 try forward.submitHcSublayerIn(engine, rk, mw.attn_hc, m_tokens, false);
-                try forward.submitDenseEx(engine, rk, rk.scratch.blk_in.va, mw.q_proj.va, rk.scratch.qsa_q_gate.va, m_tokens, h_q * 2 * D, H, q_pipe);
-                try forward.submitDenseEx(engine, rk, rk.scratch.blk_in.va, mw.k_proj.va, rk.scratch.qsa_k.va, m_tokens, h_kv * D, H, q_par);
-                try forward.submitDenseEx(engine, rk, rk.scratch.blk_in.va, mw.v_proj.va, rk.scratch.qsa_v.va, m_tokens, h_kv * D, H, q_par);
-                try forward.submitDenseEx(engine, rk, rk.scratch.blk_in.va, mw.idx_qk.va, rk.scratch.qsa_idx_qk.va, m_tokens, (i_h + 1) * i_d, H, q_par);
+                try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.q_proj, rk.scratch.qsa_q_gate.va, m_tokens, q_pipe);
+                try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.k_proj, rk.scratch.qsa_k.va, m_tokens, q_par);
+                try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.v_proj, rk.scratch.qsa_v.va, m_tokens, q_par);
+                try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.idx_qk, rk.scratch.qsa_idx_qk.va, m_tokens, q_par);
 
                 const prefill_threads: u32 = if (engine.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) 128 else 256;
                 const cu_count: u32 = prefill_heuristics.cuCount(engine.device, @intCast(rk.dev_idx));
@@ -1041,7 +1132,7 @@ pub const MtpRuntime = struct {
                     );
                 }
 
-                try forward.submitDenseEx(engine, rk, rk.scratch.qsa_attn_out.va, mw.o_proj.va, rk.scratch.sub_out.va, m_tokens, H, h_q * D, q_pipe);
+                try submitMtpDenseW8(engine, rk, rk.scratch.qsa_attn_out.va, mw.o_proj, rk.scratch.sub_out.va, m_tokens, q_pipe);
                 _ = r_sl;
             }
 
@@ -1123,9 +1214,9 @@ pub const MtpRuntime = struct {
                 try engine.device.submitKernelEx(rk.q, rk.k.router_select_batch, .{ (m_tokens + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
             }
 
-            // Shared expert (FP16)
-            try forward.submitDenseEx(engine, rk, rk.scratch.blk_in.va, mw.sh_gate.va, rk.scratch.sh_gu.va, m_tokens, sh_inter_loc, H, q_par);
-            try forward.submitDenseEx(engine, rk, rk.scratch.blk_in.va, mw.sh_up.va, rr.sh_up_tmp.va, m_tokens, sh_inter_loc, H, q_par);
+            // Shared expert (W8A16)
+            try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.sh_gate, rk.scratch.sh_gu.va, m_tokens, q_par);
+            try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.sh_up, rr.sh_up_tmp.va, m_tokens, q_par);
             const sw_n: u32 = m_tokens * sh_inter_loc;
             const sw_args = abi.Hix2Qwen4MtpSwigluArgs{
                 .gate_va = rk.scratch.sh_gu.va,
@@ -1137,12 +1228,13 @@ pub const MtpRuntime = struct {
             const sw_vec_ok = ((sw_n & 3) == 0) and (((rk.scratch.sh_gu.va | rr.sh_up_tmp.va) & 7) == 0);
             const sw_threads: u32 = if (sw_vec_ok) (sw_n >> 2) else sw_n;
             try engine.device.submitKernelEx(rk.q, rk.k.mtp_swiglu, .{ (sw_threads + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
-            try forward.submitDenseEx(engine, rk, rk.scratch.sh_gu.va, mw.sh_down.va, rk.scratch.sh_out.va, m_tokens, H, sh_inter_loc, q_pipe);
+            try submitMtpDenseW8(engine, rk, rk.scratch.sh_gu.va, mw.sh_down, rk.scratch.sh_out.va, m_tokens, q_pipe);
 
-            // Routed experts (FP16)
-            const gu_args = abi.Hix2Qwen4MtpMoeGateUpArgs{
+            // Routed experts (W8A16)
+            const gu_args = abi.Hix2Qwen4MtpMoeGateUpW8Args{
                 .x_va = rk.scratch.blk_in.va,
-                .w13_va = mw.experts_w13.va,
+                .w13_u8_va = mw.experts_w13.q_u8.va,
+                .w13_scale_va = mw.experts_w13.row_scale.va,
                 .router_ids_va = rk.scratch.rids.va,
                 .out_va = rk.scratch.gu.va,
                 .m_tokens = m_tokens,
@@ -1150,10 +1242,11 @@ pub const MtpRuntime = struct {
                 .hidden_size = H,
                 .inter_size = inter_loc,
             };
-            try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_gate_up, .{ (inter_loc + 1) / 2, m_tokens * top_k, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gu_args), null, q_par);
-            const dn_args = abi.Hix2Qwen4MtpMoeDownArgs{
+            try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_gate_up_w8a16, .{ (inter_loc + 1) / 2, m_tokens * top_k, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gu_args), null, q_par);
+            const dn_args = abi.Hix2Qwen4MtpMoeDownW8Args{
                 .x_va = rk.scratch.gu.va,
-                .w2_va = mw.experts_w2.va,
+                .w2_u8_va = mw.experts_w2.q_u8.va,
+                .w2_scale_va = mw.experts_w2.row_scale.va,
                 .router_ids_va = rk.scratch.rids.va,
                 .out_va = rk.scratch.r_out.va,
                 .m_tokens = m_tokens,
@@ -1161,7 +1254,7 @@ pub const MtpRuntime = struct {
                 .hidden_size = H,
                 .inter_size = inter_loc,
             };
-            try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_down, .{ (H + 1) / 2, m_tokens * top_k, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dn_args), null, q_pipe);
+            try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_down_w8a16, .{ (H + 1) / 2, m_tokens * top_k, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dn_args), null, q_pipe);
 
             if (w == 1) {
                 const mhcna = abi.Hix2Qwen4MoeHcCombineNormArgs{
@@ -1227,6 +1320,14 @@ pub const MtpRuntime = struct {
             }
         }
 
+            var all_q4_lm = (!is_stoch);
+            for (0..w) |r| {
+                if (engine.rankAt(r).w.mtp.?.lm_head_q4 == null) {
+                    all_q4_lm = false;
+                    break;
+                }
+            }
+
             // Save last token's multi_hidden for chained speculative steps & optionally compute logits.
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
@@ -1235,7 +1336,9 @@ pub const MtpRuntime = struct {
                 try rr.launchD2DCopySlot(engine.device, rk.q, rk.k.batch_copy_u32, 0, HCH * 2, q_pipe);
                 if (do_sample_last) {
                     try forward.submitHcDownUpFrom(engine, rk, rk.scratch.s_hat.va + last_off, mw.final_hc.down.va, 0, mw.final_hc.up.va, rk.scratch.final_h.va, 1);
-                    try forward.submitV5Dense(engine, rk, rk.scratch.final_h.va, rk.w.lm_head, rk.scratch.logits.va, 1, rk.w.sh.vocab_local, true);
+                    if (!all_q4_lm) {
+                        try forward.submitV5Dense(engine, rk, rk.scratch.final_h.va, rk.w.lm_head, rk.scratch.logits.va, 1, rk.w.sh.vocab_local, true);
+                    }
                 } else if (!active_capture) {
                     try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
                 }
@@ -1251,6 +1354,99 @@ pub const MtpRuntime = struct {
                         try engine.device.replayGraph(rk.q, &tp_entries[r].graph, rk.sig);
                     }
                     active_capture = false;
+                }
+            } else if (all_q4_lm) {
+                if (w == 1) {
+                    const rk = engine.rankAt(0);
+                    const rr = &self.ranks[0];
+                    const q4 = rk.w.mtp.?.lm_head_q4.?;
+                    const n_parts: u32 = @min(@as(u32, 256), @max(@as(u32, 1), (q4.vocab_local + 255) / 256));
+                    const out_tok_va = if (rr.out_tok_host.host_ptr != null) rr.out_tok_host.va else engine.stepOutTokVa(0, rk);
+                    const q_args = abi.Hix2Qwen4MtpQ4LmArgmaxArgs{
+                        .x_va = rk.scratch.final_h.va,
+                        .w_q4_va = q4.w_q4.va,
+                        .w_scale_va = q4.w_scale.va,
+                        .part_val_va = rr.q4_part_val.va,
+                        .part_idx_va = rr.q4_part_idx.va,
+                        .vocab_local = q4.vocab_local,
+                        .hidden_size = q4.hidden_size,
+                        .col_off = q4.col_off,
+                        .seed = abi.HIX2_SEED_COL,
+                        .rot_in = q4.rot_in,
+                        .pad = 0,
+                    };
+                    try engine.device.submitKernelEx(rk.q, rk.k.mtp_q4_lm_argmax_part, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q_args), null, q_pipe);
+                    const f_args = abi.Hix2SoftcapArgmaxFinalArgs{
+                        .part_val_va = rr.q4_part_val.va,
+                        .part_idx_va = rr.q4_part_idx.va,
+                        .out_tok_va = out_tok_va,
+                        .out_val_va = 0,
+                        .num_parts = n_parts,
+                        .pad = 0,
+                    };
+                    try engine.device.submitKernelEx(rk.q, rk.k.softcap_argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_args), null, q_pipe);
+                    if (active_capture) {
+                        try engine.device.endGraphCapture(rk.q);
+                        tp_capturing[0] = false;
+                        active_capture = false;
+                        tp_entries[0].graph.applyPatchesExWithLen(&.{pos_start}, &.{m_tokens}, &.{0.0}, 0, 0);
+                        try engine.device.replayGraph(rk.q, &tp_entries[0].graph, rk.sig);
+                    } else {
+                        try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+                    }
+                } else {
+                    var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                    var idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                    var out_tok_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                    var vocab_offs: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
+                    var tp_sigs_val: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined;
+                    for (0..w) |r| {
+                        const rk = engine.rankAt(r);
+                        const rr = &self.ranks[r];
+                        const q4 = rk.w.mtp.?.lm_head_q4.?;
+                        const n_parts_tp: u32 = @min(@as(u32, 256), @max(@as(u32, 1), (q4.vocab_local + 255) / 256));
+                        val_vas[r] = rk.scratch.argmax_tp_val.va;
+                        idx_vas[r] = rk.scratch.argmax_tp_idx.va;
+                        out_tok_vas[r] = if (r == 0 and rr.out_tok_host.host_ptr != null) rr.out_tok_host.va else engine.stepOutTokVa(r, rk);
+                        vocab_offs[r] = rk.w.sh.vocab_start;
+                        tp_sigs_val[r] = rk.sig.*;
+                        const q_args = abi.Hix2Qwen4MtpQ4LmArgmaxArgs{
+                            .x_va = rk.scratch.final_h.va,
+                            .w_q4_va = q4.w_q4.va,
+                            .w_scale_va = q4.w_scale.va,
+                            .part_val_va = rr.q4_part_val.va,
+                            .part_idx_va = rr.q4_part_idx.va,
+                            .vocab_local = q4.vocab_local,
+                            .hidden_size = q4.hidden_size,
+                            .col_off = q4.col_off,
+                            .seed = abi.HIX2_SEED_COL,
+                            .rot_in = q4.rot_in,
+                            .pad = 0,
+                        };
+                        try engine.device.submitKernelEx(rk.q, rk.k.mtp_q4_lm_argmax_part, .{ n_parts_tp, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q_args), null, q_pipe);
+                        const f_args = abi.Hix2SoftcapArgmaxFinalArgs{
+                            .part_val_va = rr.q4_part_val.va,
+                            .part_idx_va = rr.q4_part_idx.va,
+                            .out_tok_va = rk.scratch.argmax_tp_idx.va,
+                            .out_val_va = rk.scratch.argmax_tp_val.va,
+                            .num_parts = n_parts_tp,
+                            .pad = 0,
+                        };
+                        try engine.device.submitKernelEx(rk.q, rk.k.softcap_argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_args), null, q_pipe);
+                    }
+                    if (active_capture) {
+                        try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], 1, engine.tp_queues[0..w], null);
+                        for (0..w) |r| {
+                            const rk = engine.rankAt(r);
+                            try engine.device.endGraphCapture(rk.q);
+                            tp_capturing[r] = false;
+                            tp_entries[r].graph.applyPatchesExWithLen(&.{pos_start}, &.{m_tokens}, &.{0.0}, 0, 0);
+                            try engine.device.replayGraph(rk.q, &tp_entries[r].graph, rk.sig);
+                        }
+                        active_capture = false;
+                    } else {
+                        try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], 1, engine.tp_queues[0..w], tp_sigs_val[0..w]);
+                    }
                 }
             } else if (!is_stoch) {
                 if (w == 1) {
@@ -1425,17 +1621,21 @@ pub const MtpRuntime = struct {
         for (0..w) |r| {
             const rk = engine.rankAt(r);
             const rr = &self.ranks[r];
-            try rr.submitD2DCopy(
-                engine.device,
-                rk.q,
-                rk.k.batch_copy_u32,
-                2,
-                rk.scratch.s.va + src_tok_off * HCH * 2,
-                rr.target_s_stage.va,
-                n_toks * HCH * 2,
-                q_pipe,
-            );
-            vas[r] = rr.target_s_stage.va;
+            if (src_tok_off == 0) {
+                vas[r] = rk.scratch.s.va;
+            } else {
+                try rr.submitD2DCopy(
+                    engine.device,
+                    rk.q,
+                    rk.k.batch_copy_u32,
+                    2,
+                    rk.scratch.s.va + src_tok_off * HCH * 2,
+                    rr.target_s_stage.va,
+                    n_toks * HCH * 2,
+                    q_pipe,
+                );
+                vas[r] = rr.target_s_stage.va;
+            }
         }
         return vas;
     }
@@ -1490,6 +1690,7 @@ pub const MtpRuntime = struct {
             out_lg,
         );
         ms.synced_pos += next_tokens.len;
+        ms.cooldown_pending = 0;
         if (is_last) {
             ms.first_draft_tok = d0;
             ms.next_draft_valid = true;
@@ -1508,7 +1709,8 @@ pub const MtpRuntime = struct {
             engine.cfg.enable_megakernel and
             engine.verify_mega_worker != null and
             engine.tp_world == 1;
-        if (!k0_verify and (ms.synced_pos != sl.processed_pos or !ms.next_draft_valid)) return false;
+        const can_continue_cooldown = (ms.cooldown_pending > 0 and ms.synced_pos + ms.cooldown_pending == sl.processed_pos);
+        if (!k0_verify and !can_continue_cooldown and (ms.synced_pos != sl.processed_pos or !ms.next_draft_valid)) return false;
 
         const rem_toks: usize = sl.sampling.max_tokens -| sl.generated_count;
         const rem_seq: usize = engine.cfg.max_seq_len -| (sl.history.items.len + 1);
@@ -1534,12 +1736,100 @@ pub const MtpRuntime = struct {
             const k_sched = ms.sched.stepSelectK(1);
             break :blk @min(@as(usize, k_sched), @min(max_room - 1, MAX_MTP_DRAFT));
         };
+        const w: usize = @intCast(engine.tp_world);
+        const vocab_size: usize = @intCast(engine.w.mc.vocab_size);
+        const is_stoch = (sl.sampling.temperature > 0.0);
+        if (is_stoch) try self.ensureStochasticHostBuffers(vocab_size);
+
         if (k_draft == 0 and !k0_verify and !can_k0_verify_tail) {
-            // Cooldown pause: run 1 standard forwardBatch decode step and keep MTP synced
-            // so periodic cooldown re-probes can cleanly resume drafting.
             const pos_before = sl.processed_pos;
             const prev_tok = sl.history.items[sl.history.items.len - 1 .. sl.history.items.len];
             var out_tok: [1]u32 = .{0};
+            const use_solo_mega_cd = (w == 1 and
+                engine.cfg.enable_megakernel and
+                engine.mega_worker != null and
+                engine.w.mc.quant_format == .hi2_v5_0 and
+                engine.w.expert_pager == null);
+
+            if (use_solo_mega_cd) {
+                engine.batch_items[0] = .{
+                    .sl = sl,
+                    .tokens = prev_tok,
+                    .pos_start = @intCast(pos_before),
+                    .do_sample = true,
+                    .sampling = sl.sampling,
+                };
+                try engine.forwardBatch(engine.batch_items[0..1], &out_tok);
+                sl.processed_pos += 1;
+                engine.total_decode_steps += 1;
+                if (engine.cfg.decode_snapshot_interval > 0 and sl.processed_pos % engine.cfg.decode_snapshot_interval == 0) {
+                    try engine.captureRadixPrefix(sl);
+                }
+                const next_tok = out_tok[0];
+                try engine.recordGeneratedToken(sl, next_tok);
+                if (sl.in_use and sl.req_id == ms.last_req_id) {
+                    const HCH: usize = @as(usize, engine.w.mc.hc_count) * @as(usize, engine.w.mc.hidden_size);
+                    const rk0 = engine.rankAt(0);
+                    const rr0 = &self.ranks[0];
+                    const pend_idx: usize = ms.cooldown_pending;
+                    const copy_q = rr0.cd_q orelse blk_cq: {
+                        engine.stopMegaWorker();
+                        break :blk_cq rk0.q;
+                    };
+                    try rr0.submitD2DCopy(
+                        engine.device,
+                        copy_q,
+                        rk0.k.batch_copy_u32,
+                        2,
+                        rk0.scratch.s.va,
+                        rr0.cooldown_s[sl.slot_idx].va + pend_idx * HCH * 2,
+                        HCH * 2,
+                        q_pipe,
+                    );
+                    if (rr0.cd_q != null) {
+                        if (rr0.cd_sig) |*cs| {
+                            try engine.device.submitBarrier(copy_q, &.{}, cs);
+                            try engine.device.waitSignal(copy_q, cs, 10_000_000_000);
+                        }
+                    }
+                    ms.cooldown_pending += 1;
+                    ms.next_draft_valid = false;
+                    const flush_cap: usize = @min(COOLDOWN_S_CAP, @max(@as(usize, 1), engine.cfg.max_chunk));
+                    if (ms.cooldown_pending >= flush_cap) {
+                        const n_pend: usize = ms.cooldown_pending;
+                        const tok_slice = sl.history.items[ms.synced_pos + 1 .. ms.synced_pos + 1 + n_pend];
+                        const out_lg: ?[]f32 = if (is_stoch) self.draft_logits_host[0..vocab_size] else null;
+                        const d0 = try self.mtpForwardTokens(
+                            engine,
+                            sl.slot_idx,
+                            tok_slice,
+                            &[_]u64{rr0.cooldown_s[sl.slot_idx].va},
+                            @intCast(ms.synced_pos),
+                            true,
+                            sl.sampling,
+                            out_lg,
+                        );
+                        ms.synced_pos += n_pend;
+                        ms.cooldown_pending = 0;
+                        ms.first_draft_tok = d0;
+                        ms.next_draft_valid = true;
+                    }
+                } else {
+                    ms.reset();
+                }
+                return true;
+            }
+
+            // Non-megakernel or TP fallback: sync MTP every step.
+            if (ms.cooldown_pending > 0) {
+                const n_pend: usize = ms.cooldown_pending;
+                const tok_slice = sl.history.items[ms.synced_pos + 1 .. ms.synced_pos + 1 + n_pend];
+                var cd_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                for (0..w) |r| cd_vas[r] = self.ranks[r].cooldown_s[sl.slot_idx].va;
+                _ = try self.mtpForwardTokens(engine, sl.slot_idx, tok_slice, cd_vas[0..w], @intCast(ms.synced_pos), false, sl.sampling, null);
+                ms.synced_pos += n_pend;
+                ms.cooldown_pending = 0;
+            }
             engine.mtp_capture_sync = true;
             defer engine.mtp_capture_sync = false;
             engine.batch_items[0] = .{
@@ -1558,16 +1848,13 @@ pub const MtpRuntime = struct {
             const next_tok = out_tok[0];
             try engine.recordGeneratedToken(sl, next_tok);
             if (sl.in_use and sl.req_id == ms.last_req_id) {
-                const is_stoch = (sl.sampling.temperature > 0.0);
-                const vocab_size: usize = @intCast(engine.w.mc.vocab_size);
-                if (is_stoch) try self.ensureStochasticHostBuffers(vocab_size);
                 const vas = try self.stageTargetSFromScratch(engine, 0, 1);
                 const out_lg: ?[]f32 = if (is_stoch) self.draft_logits_host[0..vocab_size] else null;
                 const d0 = try self.mtpForwardTokens(
                     engine,
                     sl.slot_idx,
                     &[_]u32{next_tok},
-                    vas[0..@intCast(engine.tp_world)],
+                    vas[0..w],
                     @intCast(pos_before),
                     true,
                     sl.sampling,
@@ -1576,14 +1863,34 @@ pub const MtpRuntime = struct {
                 ms.synced_pos = pos_before + 1;
                 ms.first_draft_tok = d0;
                 ms.next_draft_valid = true;
+            } else {
+                ms.reset();
             }
             return true;
         }
 
-        const w: usize = @intCast(engine.tp_world);
-        const vocab_size: usize = @intCast(engine.w.mc.vocab_size);
-        const is_stoch = (sl.sampling.temperature > 0.0);
-        if (is_stoch) try self.ensureStochasticHostBuffers(vocab_size);
+        if (ms.cooldown_pending > 0 and !k0_verify and !can_k0_verify_tail) {
+            const n_pend: usize = ms.cooldown_pending;
+            const tok_slice = sl.history.items[ms.synced_pos + 1 .. ms.synced_pos + 1 + n_pend];
+            const out_lg_cd: ?[]f32 = if (is_stoch) self.draft_logits_host[0..vocab_size] else null;
+            var cd_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            for (0..w) |r| cd_vas[r] = self.ranks[r].cooldown_s[sl.slot_idx].va;
+            const d0_cd = try self.mtpForwardTokens(
+                engine,
+                sl.slot_idx,
+                tok_slice,
+                cd_vas[0..w],
+                @intCast(ms.synced_pos),
+                true,
+                sl.sampling,
+                out_lg_cd,
+            );
+            ms.synced_pos += n_pend;
+            ms.cooldown_pending = 0;
+            ms.first_draft_tok = d0_cd;
+            ms.next_draft_valid = true;
+        }
+
         const prof_mtp = self.prof_mtp;
         const t_step0 = if (prof_mtp) util.common.nowNs() else 0;
 
@@ -1758,6 +2065,7 @@ pub const MtpRuntime = struct {
             var toks4: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32 = @splat(0);
             @memcpy(toks4[0..ver_n], ver_in[0..ver_n]);
             const use_sparse: bool = (pos_before + ver_n > mc.indexer_budget);
+            const t_mega_prof0: u64 = if (engine.prof != null) prof_mod.nowMonotonicNs() else 0;
             const vres_mega = try vmw.runOnceStep(
                 @intCast(ver_n),
                 @intCast(sl.slot_idx),
@@ -1771,9 +2079,17 @@ pub const MtpRuntime = struct {
                 toks4,
             );
             v_cycles = vres_mega.cycles;
+            engine.total_megakernel_steps += 1;
+            var ple_ns_mega: u64 = 0;
             if (ple_async_active) {
+                const t_ple0: u64 = if (engine.prof != null) prof_mod.nowMonotonicNs() else 0;
                 try engine.ple_worker.waitDone();
+                if (engine.prof != null) ple_ns_mega = prof_mod.nowMonotonicNs() -| t_ple0;
                 ple_async_active = false;
+            }
+            if (engine.prof) |p| {
+                const t_mega_now = prof_mod.nowMonotonicNs();
+                p.recordStepEx(t_mega_now -| t_mega_prof0, v_cycles, 1, 0, 0, true, false, false, ple_ns_mega);
             }
             t_after_vfwd = if (prof_mtp) util.common.nowNs() else 0;
 
@@ -1928,11 +2244,13 @@ pub const MtpRuntime = struct {
 
             commit_n = n_accepted + 1;
             t_after_vhead = if (prof_mtp) util.common.nowNs() else 0;
-            engine.total_spec_steps += 1;
-            engine.total_spec_proposed += k_draft;
-            engine.total_spec_accepted += n_accepted;
-            if (engine.prof) |p| p.onSpecStep(sl.req_id, k_draft, n_accepted);
-            ms.sched.observe(@intCast(n_accepted), @intCast(k_draft));
+            if (k_draft > 0) {
+                engine.total_spec_steps += 1;
+                engine.total_spec_proposed += k_draft;
+                engine.total_spec_accepted += n_accepted;
+                if (engine.prof) |p| p.onSpecStep(sl.req_id, k_draft, n_accepted);
+                ms.sched.observe(@intCast(n_accepted), @intCast(k_draft));
+            }
 
             // 7. Commit or rollback target state + capture committed target hidden states `S[pos_before .. pos_before+commit_n)`.
             if (commit_n == ver_n) {

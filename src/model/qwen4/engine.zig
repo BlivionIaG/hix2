@@ -1809,6 +1809,8 @@ pub const Qwen4Engine = struct {
         }
 
         const ss = self.allocOrRecycleSnapSlot() orelse return;
+        self.stopMegaWorker();
+        self.stopVerifyMegaWorker();
         if (self.mtp) |*mt| try mt.syncSlotBankToLive(self, sl.slot_idx);
         const comp_bytes = weights.Qwen4PrefixSnapshot.compBytesForPrefix(&self.w.mc, sl.processed_pos);
         const use_vram = self.allRanksHaveVramSnap() and comp_bytes <= self.effectiveMaxCompBytes();
@@ -2370,6 +2372,12 @@ pub const Qwen4Engine = struct {
                 inline for (.{ sn.snap.ple_states, sn.snap.gdn_cstates, sn.snap.gdn_rstates, sn.snap.qsa_rings, sn.snap.qsa_comps }) |arr| {
                     for (arr) |buf| m.ram_radix_snap_bytes += buf.len;
                 }
+            }
+        }
+        if (self.mtp) |*mt| {
+            for (mt.ranks) |*rr| {
+                m.vram_state_bytes += rr.arena.offset;
+                m.vram_aql_graph_bytes += rr.graph_cache.totalVramBytes();
             }
         }
         p.updateMem(m);
