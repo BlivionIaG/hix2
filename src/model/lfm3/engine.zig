@@ -21,6 +21,7 @@ const depth_mod = @import("depth.zig");
 const prep = @import("image_prep.zig");
 const vcn = @import("../../hal/vcn.zig");
 const vcn_pool_mod = @import("../vcn_vision_pool.zig");
+const chunk_policy = @import("../../sched/chunk_policy.zig");
 
 const C = cfgm.Lfm3Config;
 
@@ -149,6 +150,7 @@ pub const Lfm3Engine = struct {
     total_prefix_hits: u64 = 0,
     total_prefix_hit_tokens: u64 = 0,
     tick: u64 = 0,
+    mixed_policy: chunk_policy.MixedBatchPolicy,
 
     pub fn initFromPack(
         allocator: std.mem.Allocator,
@@ -178,6 +180,15 @@ pub const Lfm3Engine = struct {
         eng.total_prefix_hits = 0;
         eng.total_prefix_hit_tokens = 0;
         eng.tick = 0;
+        const simd_cnt = device.simdCount(0);
+        const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
+        eng.mixed_policy = chunk_policy.MixedBatchPolicy.init(.{
+            .cu_count = cu_count,
+            .tp_world = 1,
+            .tile_bm = 64,
+            .fast_path_max_m = cfg.max_chunk,
+            .max_chunk = cfg.max_chunk,
+        });
 
         const k = try runner.loadKernels(allocator, io, device, hsaco_dir);
         eng.arena = try arena_mod.VramArena.init(device, 0, estimateVramBytes(cfg), mem_kind);
@@ -673,8 +684,11 @@ pub const Lfm3Engine = struct {
         var total_rows: usize = n;
         var n_refs: usize = n;
 
+        var ts0: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts0);
         if (pf_opt) |pf| {
-            const avail: usize = self.cfg.max_chunk - n;
+            const mixed_cap = @min(@as(usize, self.cfg.max_chunk), self.mixed_policy.mixedTotalCap(n));
+            const avail: usize = mixed_cap -| n;
             pf_chunk = computePrefillChunkLen(pf, avail);
             pf_is_last = pf.processed_pos + pf_chunk == pf.prompt_len;
             pf_want_tok = pf_is_last and pf.sampling.max_tokens > 0;
@@ -724,6 +738,13 @@ pub const Lfm3Engine = struct {
         if (need_sync_after and !synced) {
             try self.rn.sync();
         }
+        var ts1: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts1);
+        const step_ns: i128 = (@as(i128, ts1.sec) - @as(i128, ts0.sec)) * 1_000_000_000 +
+            (@as(i128, ts1.nsec) - @as(i128, ts0.nsec));
+        if (step_ns > 0) {
+            self.mixed_policy.observeStep(n, pf_chunk, @as(f64, @floatFromInt(step_ns)) / 1.0e6);
+        }
 
         if (pf_opt) |pf| {
             const pf_last_va = self.h.va + @as(u64, n + pf_chunk - 1) * C.hidden * 2;
@@ -759,19 +780,23 @@ pub const Lfm3Engine = struct {
         }
         if (nb == 0 and npf == 0) return false;
 
+        const had_decode = (nb > 0);
+        const mixed_cap = @min(@as(usize, self.cfg.max_chunk), self.mixed_policy.mixedTotalCap(nb));
         var pf_idx: usize = 0;
-        if (nb > 0 and npf > 0 and self.cfg.max_chunk > nb) {
+        if (nb > 0 and npf > 0 and mixed_cap > nb) {
             // Fuse the decode batch with the first prefill slot's chunk in one backbone pass.
-            try self.runDecodeAndOptionalPrefill(batch[0..nb], pf_slots[0], npf > 1);
+            try self.runDecodeAndOptionalPrefill(batch[0..nb], pf_slots[0], false);
             pf_idx = 1;
             nb = 0;
         }
-        while (pf_idx < npf) : (pf_idx += 1) {
-            const sl = pf_slots[pf_idx];
-            const chunk_len = computePrefillChunkLen(sl, self.cfg.max_chunk);
-            const is_last = sl.processed_pos + chunk_len == sl.prompt_len;
-            const tok = try self.prefillChunk(sl, sl.history.items[sl.processed_pos..][0..chunk_len], @intCast(sl.processed_pos), is_last and sl.sampling.max_tokens > 0);
-            try self.finishPrefillChunk(sl, chunk_len, is_last, tok, self.h.va + @as(u64, chunk_len - 1) * C.hidden * 2);
+        if (!had_decode) {
+            while (pf_idx < npf) : (pf_idx += 1) {
+                const sl = pf_slots[pf_idx];
+                const chunk_len = computePrefillChunkLen(sl, self.cfg.max_chunk);
+                const is_last = sl.processed_pos + chunk_len == sl.prompt_len;
+                const tok = try self.prefillChunk(sl, sl.history.items[sl.processed_pos..][0..chunk_len], @intCast(sl.processed_pos), is_last and sl.sampling.max_tokens > 0);
+                try self.finishPrefillChunk(sl, chunk_len, is_last, tok, self.h.va + @as(u64, chunk_len - 1) * C.hidden * 2);
+            }
         }
         if (nb > 0) try self.runDecodeAndOptionalPrefill(batch[0..nb], null, false);
         return true;
@@ -945,3 +970,17 @@ pub const Lfm3Engine = struct {
         return backend_mod.EngineBackend.from(Lfm3Engine, self);
     }
 };
+
+test "Lfm3 MixedBatchPolicy caps total decode+prefill tokens to dense tile_bm=64" {
+    var mp = chunk_policy.MixedBatchPolicy.init(.{
+        .cu_count = 72,
+        .tp_world = 1,
+        .tile_bm = 64,
+        .fast_path_max_m = 576,
+        .max_chunk = 576,
+    });
+    const cap_c2 = mp.mixedTotalCap(2);
+    try std.testing.expectEqual(@as(usize, 64), cap_c2);
+    try std.testing.expectEqual(@as(usize, 62), cap_c2 -| 2);
+    try std.testing.expectEqual(@as(usize, 0), mp.prefillBudget(64));
+}

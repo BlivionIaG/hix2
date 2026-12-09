@@ -15,6 +15,7 @@ const qwen4_cfg = @import("config.zig");
 const ngram = @import("ngram.zig");
 const megakernel = @import("megakernel.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
+const chunk_policy = @import("../../sched/chunk_policy.zig");
 const types = @import("types.zig");
 const weights = @import("weights.zig");
 const qsa_ws = @import("qsa_ws.zig");
@@ -95,7 +96,49 @@ pub const Qwen4Engine = struct {
     graph_cache: types.Qwen4GraphCache = .{},
     graph_hits: u64 = 0,
     graph_captures: u64 = 0,
-    mixed_prefill_chunk: u32 = 32,
+    mixed_policy: chunk_policy.MixedBatchPolicy,
+    mixed_prefill_override: u32 = 0,
+    step_io_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null),
+    step_io_tok_stride: usize = 0,
+    step_io_out_off: usize = 0,
+    step_io_slot: u8 = 0,
+    chunk_sigs: [abi.HIX2_TP_MAX_WORLD][2]hal.Signal = undefined,
+    chunk_sigs_inited: bool = false,
+    chunk_inflight: [2]bool = .{ false, false },
+    ple_job_pending: bool = false,
+
+    pub fn stepTokIdsVa(self: *const Qwen4Engine, r: usize, io_slot: u8, rk: weights.Qwen4RankView) u64 {
+        if (self.step_io_bufs[r]) |b| {
+            if (b.host_ptr != null) return b.va + @as(u64, io_slot) * self.step_io_tok_stride;
+        }
+        return rk.scratch.tok_ids.va;
+    }
+
+    pub fn stepOutTokVa(self: *const Qwen4Engine, r: usize, rk: weights.Qwen4RankView) u64 {
+        if (self.step_io_bufs[r]) |b| {
+            if (b.host_ptr != null) return b.va + self.step_io_out_off;
+        }
+        return rk.scratch.out_tok.va;
+    }
+
+    pub fn drainChunkSlot(self: *Qwen4Engine, io_slot: u8) !void {
+        if (!self.chunk_inflight[io_slot]) return;
+        const w: usize = @intCast(self.tp_world);
+        for (0..w) |r| {
+            const rk = self.rankAt(r);
+            try self.device.waitSignal(rk.q, &self.chunk_sigs[r][io_slot], 10_000_000_000);
+        }
+        self.chunk_inflight[io_slot] = false;
+    }
+
+    pub fn drainInflightPrefill(self: *Qwen4Engine) !void {
+        if (self.chunk_inflight[0]) try self.drainChunkSlot(0);
+        if (self.chunk_inflight[1]) try self.drainChunkSlot(1);
+        if (self.ple_job_pending) {
+            self.ple_job_pending = false;
+            try self.ple_worker.waitDone();
+        }
+    }
 
     pub fn rankGraphCache(self: *Qwen4Engine, r: usize) *types.Qwen4GraphCache {
         return if (r == 0) &self.graph_cache else &self.peer_ranks[r - 1].graph_cache;
@@ -216,14 +259,24 @@ pub const Qwen4Engine = struct {
                 eff_cfg.enable_graphs = false;
             }
         }
-        const auto_mixed_chunk: u32 = if (device.simdCount(0) >= 160) 64 else 32;
-        var mixed_chunk: u32 = if (eff_cfg.mixed_prefill_chunk > 0) eff_cfg.mixed_prefill_chunk else auto_mixed_chunk;
+        const simd_cnt = device.simdCount(0);
+        const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
+        const mixed_policy = chunk_policy.MixedBatchPolicy.init(.{
+            .cu_count = cu_count,
+            .tp_world = tp_world,
+            .tile_bm = 32,
+            .fast_path_max_m = 32,
+            .max_chunk = eff_cfg.max_chunk,
+        });
+        var mixed_override: u32 = if (eff_cfg.mixed_prefill_chunk > 0)
+            @min(@max(eff_cfg.mixed_prefill_chunk, 1), eff_cfg.max_chunk)
+        else
+            0;
         if (std.c.getenv("HIX2_QWEN4_MIXED_PREFILL_CHUNK")) |raw| {
             if (std.fmt.parseInt(u32, std.mem.sliceTo(raw, 0), 10)) |v| {
-                if (v > 0) mixed_chunk = v;
+                if (v > 0) mixed_override = @min(v, eff_cfg.max_chunk);
             } else |_| {}
         }
-        mixed_chunk = @min(@max(mixed_chunk, 1), eff_cfg.max_chunk);
 
         const eng = try allocator.create(Qwen4Engine);
         errdefer allocator.destroy(eng);
@@ -459,6 +512,41 @@ pub const Qwen4Engine = struct {
             }
         }
 
+        const step_io_tok_stride = std.mem.alignForward(usize, @max(max_m, 1) * 4, 256);
+        const step_io_out_off = 2 * step_io_tok_stride;
+        const step_io_total = step_io_out_off + std.mem.alignForward(usize, @max(max_s * 4, 64), 256);
+        var step_io_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
+        errdefer for (&step_io_bufs) |*ob| {
+            if (ob.*) |b| device.freeMem(b);
+        };
+        for (0..tp_world) |r| {
+            step_io_bufs[r] = device.allocMem(@intCast(r), step_io_total, .host_pinned) catch null;
+        }
+        var chunk_sigs: [abi.HIX2_TP_MAX_WORLD][2]hal.Signal = undefined;
+        var chunk_sigs_inited = true;
+        var sigs_alloced: usize = 0;
+        errdefer if (sigs_alloced > 0) {
+            for (0..sigs_alloced) |si| {
+                device.freeSignal(@intCast(si / 2), chunk_sigs[si / 2][si % 2]);
+            }
+        };
+        for (0..tp_world) |r| {
+            for (0..2) |bi| {
+                chunk_sigs[r][bi] = device.allocSignal(@intCast(r)) catch {
+                    chunk_sigs_inited = false;
+                    break;
+                };
+                sigs_alloced += 1;
+            }
+            if (!chunk_sigs_inited) break;
+        }
+        if (!chunk_sigs_inited) {
+            for (0..sigs_alloced) |si| {
+                device.freeSignal(@intCast(si / 2), chunk_sigs[si / 2][si % 2]);
+            }
+            sigs_alloced = 0;
+        }
+
         eng.* = .{
             .allocator = allocator,
             .device = device,
@@ -466,7 +554,13 @@ pub const Qwen4Engine = struct {
             .sig = sig,
             .drain_sig = drain_sig,
             .cfg = eff_cfg,
-            .mixed_prefill_chunk = mixed_chunk,
+            .mixed_policy = mixed_policy,
+            .mixed_prefill_override = mixed_override,
+            .step_io_bufs = step_io_bufs,
+            .step_io_tok_stride = step_io_tok_stride,
+            .step_io_out_off = step_io_out_off,
+            .chunk_sigs = chunk_sigs,
+            .chunk_sigs_inited = chunk_sigs_inited,
             .k = kernels,
             .w = w_r0,
             .tp_world = tp_world,
@@ -790,6 +884,7 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn clearRadixCache(self: *Qwen4Engine) void {
+        self.drainInflightPrefill() catch {};
         for (0..self.tp_world) |r| {
             const rk = self.rankAt(r);
             if (rk.kv_offload.*) |*kvo| kvo.drainAll() catch {};
@@ -807,6 +902,7 @@ pub const Qwen4Engine = struct {
                     pr.snaps[si].deinit(self.allocator);
                 }
                 ss.used = false;
+                ss.in_vram = false;
                 ss.last_used_seq = 0;
                 ss.comp_bytes = 0;
             }
@@ -815,6 +911,7 @@ pub const Qwen4Engine = struct {
 
     pub fn deinit(self: *Qwen4Engine) void {
         self.stopMegaWorker();
+        self.drainInflightPrefill() catch {};
         self.ple_worker.stopAndJoin();
         var gpu_idle = true;
         for (0..self.tp_world) |r| {
@@ -934,6 +1031,19 @@ pub const Qwen4Engine = struct {
             self.graph_cache.deinit();
             if (self.tp_logits_stage) |b| self.device.freeMem(b);
             if (self.vram_snap) |*vs| vs.deinit(self.device);
+            for (&self.step_io_bufs) |*ob| {
+                if (ob.*) |b| {
+                    self.device.freeMem(b);
+                    ob.* = null;
+                }
+            }
+            if (self.chunk_sigs_inited) {
+                for (0..self.tp_world) |r| {
+                    self.device.freeSignal(@intCast(r), self.chunk_sigs[r][0]);
+                    self.device.freeSignal(@intCast(r), self.chunk_sigs[r][1]);
+                }
+                self.chunk_sigs_inited = false;
+            }
             self.device.freeMem(self.zero_descs_buf);
             self.scratch_arena.deinit(self.device);
             self.state_arena.deinit(self.device);
@@ -996,8 +1106,15 @@ pub const Qwen4Engine = struct {
     }
 
     pub fn syncComputeQueue(self: *Qwen4Engine) !void {
-        try self.device.submitBarrier(self.q, &.{}, self.sig);
-        try self.device.waitSignal(self.q, self.sig, 10_000_000_000);
+        try self.drainInflightPrefill();
+        for (0..self.tp_world) |r| {
+            const rk = self.rankAt(r);
+            try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+        }
+        for (0..self.tp_world) |r| {
+            const rk = self.rankAt(r);
+            try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+        }
     }
 
     pub fn forwardBatch(
@@ -1209,6 +1326,32 @@ pub const Qwen4Engine = struct {
         }
     }
 
+    fn effectiveSnapCap(self: *const Qwen4Engine) usize {
+        var cap = self.snaps.len;
+        if (self.vram_snap) |*vs| cap = @min(cap, vs.num_slots);
+        for (self.peer_ranks) |*pr| {
+            if (pr.vram_snap) |*pvs| cap = @min(cap, pvs.num_slots);
+        }
+        return cap;
+    }
+
+    fn effectiveMaxCompBytes(self: *const Qwen4Engine) usize {
+        var cap: usize = std.math.maxInt(usize);
+        if (self.vram_snap) |*vs| cap = @min(cap, vs.max_comp_bytes);
+        for (self.peer_ranks) |*pr| {
+            if (pr.vram_snap) |*pvs| cap = @min(cap, pvs.max_comp_bytes);
+        }
+        return cap;
+    }
+
+    fn allRanksHaveVramSnap(self: *const Qwen4Engine) bool {
+        if (self.vram_snap == null) return false;
+        for (self.peer_ranks) |*pr| {
+            if (pr.vram_snap == null) return false;
+        }
+        return true;
+    }
+
     fn freeSnapSlot(self: *Qwen4Engine, ss_idx: u32) void {
         const idx: usize = @intCast(ss_idx);
         if (idx >= self.snaps.len) return;
@@ -1218,18 +1361,20 @@ pub const Qwen4Engine = struct {
                 pr.snaps[idx].deinit(self.allocator);
             }
             self.snaps[idx].used = false;
+            self.snaps[idx].in_vram = false;
             self.snaps[idx].last_used_seq = 0;
             self.snaps[idx].comp_bytes = 0;
         }
     }
 
     fn allocOrRecycleSnapSlot(self: *Qwen4Engine) ?u32 {
-        for (self.snaps, 0..) |*ss, i| {
+        const cap = self.effectiveSnapCap();
+        for (self.snaps[0..cap], 0..) |*ss, i| {
             if (!ss.used) return @intCast(i);
         }
         var lru_idx: usize = 0;
         var min_seq: u64 = std.math.maxInt(u64);
-        for (self.snaps, 0..) |*ss, i| {
+        for (self.snaps[0..cap], 0..) |*ss, i| {
             if (ss.used and ss.last_used_seq < min_seq) {
                 min_seq = ss.last_used_seq;
                 lru_idx = i;
@@ -1324,6 +1469,7 @@ pub const Qwen4Engine = struct {
         }
 
         if (can_live_swap) {
+            try self.syncComputeQueue();
             const kp = &(self.kv_pager.?);
             const rt = &(self.radix.?);
             const kvo = &(self.kv_offload.?);
@@ -1504,6 +1650,43 @@ pub const Qwen4Engine = struct {
         return true;
     }
 
+    fn nextPrefillCheckpoint(self: *const Qwen4Engine, sl: *const types.Qwen4SeqSlot) ?usize {
+        if (sl.vis_emb.len > 0 or sl.mrope_pos.len > 0 or sl.rope_delta != 0) return null;
+        if (sl.prompt_len <= RadixMod.BLOCK_SIZE) return null;
+        const end_boundary = ((sl.prompt_len - 1) / RadixMod.BLOCK_SIZE) * RadixMod.BLOCK_SIZE;
+        if (sl.processed_pos >= end_boundary) return null;
+
+        const stride: usize = @max(@as(usize, 2048), 4 * @as(usize, self.cfg.max_chunk));
+        var best: usize = end_boundary;
+        const next_stride = ((sl.processed_pos / stride) + 1) * stride;
+        if (next_stride > sl.processed_pos and next_stride < best) best = next_stride;
+        if (sl.prompt_len > 512) {
+            const t512 = ((sl.prompt_len - 512) / 256) * 256;
+            if (t512 > sl.processed_pos and t512 < best) best = t512;
+        }
+        if (sl.prompt_len > 256) {
+            const t256 = ((sl.prompt_len - 256) / 256) * 256;
+            if (t256 > sl.processed_pos and t256 < best) best = t256;
+        }
+        return best;
+    }
+
+    fn shouldCapturePrefillCheckpoint(self: *const Qwen4Engine, sl: *const types.Qwen4SeqSlot, is_last: bool) bool {
+        if (sl.vis_emb.len > 0 or sl.mrope_pos.len > 0 or sl.rope_delta != 0) return false;
+        if (sl.processed_pos <= sl.cached_prefix_len) return false;
+        if (sl.processed_pos % RadixMod.BLOCK_SIZE != 0) return false;
+        if (is_last) return true;
+        if (sl.prompt_len > RadixMod.BLOCK_SIZE) {
+            const end_boundary = ((sl.prompt_len - 1) / RadixMod.BLOCK_SIZE) * RadixMod.BLOCK_SIZE;
+            if (sl.processed_pos == end_boundary) return true;
+        }
+        const stride: usize = @max(@as(usize, 2048), 4 * @as(usize, self.cfg.max_chunk));
+        if (sl.processed_pos % stride == 0) return true;
+        if (sl.prompt_len > 512 and sl.processed_pos == ((sl.prompt_len - 512) / 256) * 256) return true;
+        if (sl.prompt_len > 256 and sl.processed_pos == ((sl.prompt_len - 256) / 256) * 256) return true;
+        return false;
+    }
+
     fn captureRadixPrefix(self: *Qwen4Engine, sl: *types.Qwen4SeqSlot) !void {
         if (sl.vis_emb.len > 0 or sl.mrope_pos.len > 0 or sl.rope_delta != 0) return;
         if (sl.processed_pos <= sl.cached_prefix_len) return;
@@ -1527,8 +1710,12 @@ pub const Qwen4Engine = struct {
 
         const ss = self.allocOrRecycleSnapSlot() orelse return;
         const comp_bytes = weights.Qwen4PrefixSnapshot.compBytesForPrefix(&self.w.mc, sl.processed_pos);
-        if (self.vram_snap) |*vs| {
-            try vs.submitSlotCopyAsync(self.device, self.q, self.k.batch_copy_u32, ss, sl, comp_bytes, true);
+        const use_vram = self.allRanksHaveVramSnap() and comp_bytes <= self.effectiveMaxCompBytes();
+        if (!use_vram) {
+            try self.syncComputeQueue();
+        }
+        if (use_vram) {
+            try self.vram_snap.?.submitSlotCopyAsync(self.device, self.q, self.k.batch_copy_u32, ss, sl, comp_bytes, true);
         } else {
             self.snaps[ss].snap = try weights.Qwen4PrefixSnapshot.saveFromArenaSlot(
                 self.allocator,
@@ -1540,14 +1727,15 @@ pub const Qwen4Engine = struct {
             );
         }
         self.snaps[ss].used = true;
+        self.snaps[ss].in_vram = use_vram;
         self.snaps[ss].comp_bytes = comp_bytes;
         self.snap_lru_clock += 1;
         self.snaps[ss].last_used_seq = self.snap_lru_clock;
         errdefer self.freeSnapSlot(ss);
 
         for (self.peer_ranks) |*pr| {
-            if (pr.vram_snap) |*pvs| {
-                try pvs.submitSlotCopyAsync(self.device, pr.q, pr.k.batch_copy_u32, ss, &pr.slots[sl.slot_idx], comp_bytes, true);
+            if (use_vram) {
+                try pr.vram_snap.?.submitSlotCopyAsync(self.device, pr.q, pr.k.batch_copy_u32, ss, &pr.slots[sl.slot_idx], comp_bytes, true);
             } else {
                 pr.snaps[ss] = try weights.Qwen4PrefixSnapshot.saveFromArenaSlot(
                     self.allocator,
@@ -1578,6 +1766,7 @@ pub const Qwen4Engine = struct {
         }
         for (self.slots) |*sl| {
             if (sl.in_use and sl.req_id == req_id) {
+                self.drainInflightPrefill() catch {};
                 self.deltas.append(self.allocator, .{
                     .req_id = req_id,
                     .token_id = 0,
@@ -1730,14 +1919,15 @@ pub const Qwen4Engine = struct {
 
                                 if (m_res.snapshot_slot) |ss| {
                                     if (m_res.snapshot_tokens > 0 and m_res.snapshot_tokens <= probe_len and ss < self.snaps.len and self.snaps[ss].used) {
-                                        if (self.vram_snap) |*vs| {
-                                            try vs.submitSlotCopyAsync(self.device, self.q, self.k.batch_copy_u32, ss, sl, self.snaps[ss].comp_bytes, false);
+                                        if (self.snaps[ss].in_vram and self.allRanksHaveVramSnap()) {
+                                            try self.vram_snap.?.submitSlotCopyAsync(self.device, self.q, self.k.batch_copy_u32, ss, sl, self.snaps[ss].comp_bytes, false);
                                         } else {
+                                            try self.syncComputeQueue();
                                             try self.snaps[ss].snap.restoreToArenaSlot(self.device, &self.state_arena, sl);
                                         }
                                         for (self.peer_ranks) |*pr| {
-                                            if (pr.vram_snap) |*pvs| {
-                                                try pvs.submitSlotCopyAsync(self.device, pr.q, pr.k.batch_copy_u32, ss, &pr.slots[sl.slot_idx], self.snaps[ss].comp_bytes, false);
+                                            if (self.snaps[ss].in_vram and self.allRanksHaveVramSnap()) {
+                                                try pr.vram_snap.?.submitSlotCopyAsync(self.device, pr.q, pr.k.batch_copy_u32, ss, &pr.slots[sl.slot_idx], self.snaps[ss].comp_bytes, false);
                                             } else {
                                                 try pr.snaps[ss].restoreToArenaSlot(self.device, &pr.state_arena, &pr.slots[sl.slot_idx]);
                                             }
@@ -1809,16 +1999,25 @@ pub const Qwen4Engine = struct {
         }
         const n_decode = n_cand;
         if (n_decode > 0) {
-            budget = @min(budget, @as(usize, self.mixed_prefill_chunk));
+            const prefill_cap: usize = if (self.mixed_prefill_override > 0)
+                @as(usize, self.mixed_prefill_override)
+            else
+                self.mixed_policy.prefillBudget(n_decode);
+            budget = @min(budget, prefill_cap);
         }
 
         var has_mm_prefill = false;
+        var pf_toks_this_step: usize = 0;
         for (self.slots) |*sl| {
             if (!sl.in_use or sl.processed_pos >= sl.prompt_len) continue;
             if (sl.mrope_pos.len > 0 and has_mm_prefill) continue;
             if (budget == 0) break;
             if (sl.mrope_pos.len > 0) has_mm_prefill = true;
-            const rem = sl.prompt_len - sl.processed_pos;
+            var target_end: usize = sl.prompt_len;
+            if (self.nextPrefillCheckpoint(sl)) |cp| {
+                if (cp > sl.processed_pos and cp < target_end) target_end = cp;
+            }
+            const rem = target_end - sl.processed_pos;
             const chunk_len = @min(budget, rem);
             const is_last = (sl.processed_pos + chunk_len == sl.prompt_len);
             const want_tok = is_last and sl.sampling.max_tokens > 0;
@@ -1834,6 +2033,7 @@ pub const Qwen4Engine = struct {
             };
             n_cand += 1;
             budget -= chunk_len;
+            pf_toks_this_step += chunk_len;
         }
 
         if (n_cand == 0) return false;
@@ -1880,14 +2080,25 @@ pub const Qwen4Engine = struct {
             return false;
         }
 
+        var ts0: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts0);
         try self.forwardBatch(self.batch_items[0..n_batch], self.host_batch_out_toks[0..n_batch]);
+        var ts1: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts1);
+        const step_ns: i128 = (@as(i128, ts1.sec) - @as(i128, ts0.sec)) * 1_000_000_000 +
+            (@as(i128, ts1.nsec) - @as(i128, ts0.nsec));
+        if (step_ns > 0) {
+            self.mixed_policy.observeStep(n_decode, pf_toks_this_step, @as(f64, @floatFromInt(step_ns)) / 1.0e6);
+        }
 
         for (self.batch_cands[0..n_batch], 0..) |c, bi| {
             const sl = &self.slots[c.slot_idx];
             sl.processed_pos += c.len;
             if (!c.is_decode) {
                 self.total_prefill_tokens_computed += c.len;
-                try self.captureRadixPrefix(sl);
+                if (self.shouldCapturePrefillCheckpoint(sl, c.is_last)) {
+                    try self.captureRadixPrefix(sl);
+                }
                 if (c.is_last) {
                     if (sl.sampling.max_tokens == 0) {
                         try self.deltas.append(self.allocator, .{
@@ -1910,7 +2121,7 @@ pub const Qwen4Engine = struct {
                 }
             } else {
                 self.total_decode_steps += 1;
-                if (self.cfg.decode_snapshot_interval > 0 and (sl.processed_pos - sl.prompt_len) % self.cfg.decode_snapshot_interval == 0) {
+                if (self.cfg.decode_snapshot_interval > 0 and sl.processed_pos % self.cfg.decode_snapshot_interval == 0) {
                     try self.captureRadixPrefix(sl);
                 }
                 try self.recordGeneratedToken(sl, self.host_batch_out_toks[bi]);
@@ -1949,6 +2160,9 @@ pub const Qwen4Engine = struct {
             .cached_prompt_tokens = sl.cached_prompt_tokens,
         });
         if (finished) {
+            if (sl.processed_pos % RadixMod.BLOCK_SIZE == 0 and sl.processed_pos > sl.cached_prefix_len) {
+                self.captureRadixPrefix(sl) catch {};
+            }
             self.freeSequenceAllRanks(sl.slot_idx);
             sl.in_use = false;
             sl.cached_prefix_len = 0;

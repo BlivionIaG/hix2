@@ -44,7 +44,9 @@ pub fn estimateServingVramFromPackTp(
     const w_bytes = types.computeWeightVramBytesTp(stream.entries, mc.n_routed_experts, offload_moe, w, sh.shard_qsa_kv) +
         (if (offload_moe) @as(u64, moe_offload_vram_mb) * 1024 * 1024 else 0);
     const s_bytes = types.computePerSlotStateBytesTp(&mc, num_ple, num_gdn, num_qsa, @intCast(max_seq), kv_mode, w);
-    const est_scratch = types.computeScratchVramBytesTp(&mc, @intCast(max_seq), @intCast(max_chunk), 1, w);
+    const snap_est = VramQwen4PrefixSnapshot.estimatePoolBytesTp(&mc, num_ple, num_gdn, num_qsa, @intCast(max_seq), 16, w);
+    const est_scratch = types.computeScratchVramBytesTp(&mc, @intCast(max_seq), @intCast(max_chunk), 1, w) +
+        (if (num_qsa > 0) snap_est.fit_bytes else 0);
     return .{
         .weights_bytes = w_bytes,
         .per_slot_bytes = s_bytes,
@@ -842,8 +844,61 @@ pub const VramQwen4PrefixSnapshot = struct {
     descs_buf: hal.GpuBuf,
     slot_stride: usize,
     descs_per_slot: usize,
+    num_slots: usize,
+    max_comp_bytes: usize,
     ring_cap: usize,
     ring_cursor: usize = 0,
+
+    pub const PoolEstimate = struct {
+        full_bytes: u64,
+        fit_bytes: u64,
+        slot_stride_full: u64,
+    };
+
+    pub fn estimatePoolBytesTp(
+        mc: *const model_config.ModelConfig,
+        num_ple: usize,
+        num_gdn: usize,
+        num_qsa: usize,
+        max_seq: usize,
+        snap_n: usize,
+        tp_world: u32,
+    ) PoolEstimate {
+        if (num_qsa == 0 or snap_n == 0) return .{ .full_bytes = 0, .fit_bytes = 0, .slot_stride_full = 0 };
+        const sh = types.Qwen4ShardingPlan.init(mc, tp_world, 0) catch types.Qwen4ShardingPlan.init(mc, 1, 0) catch unreachable;
+        const H: usize = @intCast(mc.hidden_size);
+        const HC: usize = @intCast(mc.hc_count);
+        const HCH: usize = HC * H;
+        const c_gdn: usize = @intCast(sh.c_gdn_local);
+        const h_v: usize = @intCast(sh.h_v_local);
+        const d_k: usize = @intCast(sh.d_k);
+        const d_v: usize = @intCast(sh.d_v);
+        const i_d: usize = @intCast(mc.indexer_head_dim);
+        const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
+        const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) - 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
+        const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) - 1);
+
+        const ple_st_sz = HCH * ple_k_m1_dil * 2;
+        const gdn_cst_sz = c_gdn * gdn_k_m1 * 2;
+        const gdn_rec_sz = h_v * d_v * d_k * 4;
+        const qsa_ring_sz = i_comp * i_d * 2;
+        const fixed_stride: u64 = @intCast(num_ple * std.mem.alignForward(usize, ple_st_sz, 256) +
+            num_gdn * (std.mem.alignForward(usize, gdn_cst_sz, 256) + std.mem.alignForward(usize, gdn_rec_sz, 256)) +
+            num_qsa * std.mem.alignForward(usize, qsa_ring_sz, 256));
+
+        const comp_full = ((max_seq + i_comp - 1) / i_comp) * i_d * 2;
+        const fit_seq = @min(max_seq, 65536);
+        const comp_fit = ((fit_seq + i_comp - 1) / i_comp) * i_d * 2;
+
+        const stride_full = fixed_stride + @as(u64, num_qsa * std.mem.alignForward(usize, comp_full, 256));
+        const stride_fit = fixed_stride + @as(u64, num_qsa * std.mem.alignForward(usize, comp_fit, 256));
+        const n64: u64 = @intCast(snap_n);
+        return .{
+            .full_bytes = n64 * stride_full,
+            .fit_bytes = n64 * stride_fit,
+            .slot_stride_full = stride_full,
+        };
+    }
 
     pub fn tryInit(
         device: hal.DeviceHAL,
@@ -851,6 +906,19 @@ pub const VramQwen4PrefixSnapshot = struct {
         mem_kind: hal.MemKind,
         snap_n: usize,
         slot_stride: usize,
+        descs_per_slot: usize,
+        max_active_seqs: usize,
+    ) ?VramQwen4PrefixSnapshot {
+        return tryInitWithComp(device, dev_idx, mem_kind, snap_n, slot_stride, std.math.maxInt(usize), descs_per_slot, max_active_seqs);
+    }
+
+    fn tryInitWithComp(
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        mem_kind: hal.MemKind,
+        snap_n: usize,
+        slot_stride: usize,
+        max_comp_bytes: usize,
         descs_per_slot: usize,
         max_active_seqs: usize,
     ) ?VramQwen4PrefixSnapshot {
@@ -876,8 +944,49 @@ pub const VramQwen4PrefixSnapshot = struct {
             .descs_buf = descs_buf,
             .slot_stride = slot_stride,
             .descs_per_slot = descs_per_slot,
+            .num_slots = snap_n,
+            .max_comp_bytes = max_comp_bytes,
             .ring_cap = ring_cap,
         };
+    }
+
+    /// Attempts full VRAM snapshot pool first, then right-sizes `max_comp_bytes` and
+    /// `num_slots` on OOM so tight-VRAM GPUs keep VRAM-to-VRAM snapshots without falling
+    /// back to synchronous PCIe BAR `copyD2H`.
+    pub fn tryInitFit(
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        mem_kind: hal.MemKind,
+        snap_n: usize,
+        fixed_stride: usize,
+        num_qsa_layers: usize,
+        full_comp_sz: usize,
+        descs_per_slot: usize,
+        max_active_seqs: usize,
+    ) ?VramQwen4PrefixSnapshot {
+        if (snap_n == 0 or descs_per_slot == 0) return null;
+        const comp_candidates = [_]usize{
+            full_comp_sz,
+            std.mem.alignForward(usize, full_comp_sz / 2, 256),
+            std.mem.alignForward(usize, full_comp_sz / 4, 256),
+            std.mem.alignForward(usize, full_comp_sz / 8, 256),
+        };
+        for (comp_candidates) |c_raw| {
+            const c_cap = @min(full_comp_sz, c_raw);
+            const stride = fixed_stride + num_qsa_layers * std.mem.alignForward(usize, c_cap, 256);
+            if (tryInitWithComp(device, dev_idx, mem_kind, snap_n, stride, c_cap, descs_per_slot, max_active_seqs)) |vs| {
+                return vs;
+            }
+        }
+        var n = snap_n / 2;
+        const small_comp = @min(full_comp_sz, std.mem.alignForward(usize, full_comp_sz / 4, 256));
+        const small_stride = fixed_stride + num_qsa_layers * std.mem.alignForward(usize, small_comp, 256);
+        while (n >= 2) : (n /= 2) {
+            if (tryInitWithComp(device, dev_idx, mem_kind, n, small_stride, small_comp, descs_per_slot, max_active_seqs)) |vs| {
+                return vs;
+            }
+        }
+        return null;
     }
 
     pub fn deinit(self: *VramQwen4PrefixSnapshot, device: hal.DeviceHAL) void {
@@ -889,6 +998,17 @@ pub const VramQwen4PrefixSnapshot = struct {
         sl: *const types.Qwen4SeqSlot,
         snap_base_va: u64,
         comp_bytes: usize,
+        is_save: bool,
+        out_descs: []abi.Hix2BatchCopyDesc,
+    ) usize {
+        return buildSlotCopyDescsBounded(sl, snap_base_va, comp_bytes, std.math.maxInt(usize), is_save, out_descs);
+    }
+
+    pub fn buildSlotCopyDescsBounded(
+        sl: *const types.Qwen4SeqSlot,
+        snap_base_va: u64,
+        comp_bytes: usize,
+        max_comp_bytes: usize,
         is_save: bool,
         out_descs: []abi.Hix2BatchCopyDesc,
     ) usize {
@@ -916,7 +1036,8 @@ pub const VramQwen4PrefixSnapshot = struct {
             }
         }
         for (sl.qsa_idx_k_comp) |s| {
-            const copy_bytes = @min(s.size, comp_bytes);
+            const cap = @min(s.size, max_comp_bytes);
+            const copy_bytes = @min(cap, comp_bytes);
             if (copy_bytes > 0) {
                 const snap_va = snap_base_va + off;
                 out_descs[n_descs] = .{
@@ -927,7 +1048,7 @@ pub const VramQwen4PrefixSnapshot = struct {
                 };
                 n_descs += 1;
             }
-            off += std.mem.alignForward(usize, s.size, 256);
+            off += std.mem.alignForward(usize, cap, 256);
         }
         return n_descs;
     }
@@ -942,15 +1063,17 @@ pub const VramQwen4PrefixSnapshot = struct {
         comp_bytes: usize,
         is_save: bool,
     ) !void {
+        if (snap_idx >= self.num_slots or comp_bytes > self.max_comp_bytes) return error.OutOfMemory;
         const ring_slot = self.ring_cursor % self.ring_cap;
         self.ring_cursor +%= 1;
         const base_idx = ring_slot * self.descs_per_slot;
         const descs: [*]abi.Hix2BatchCopyDesc = @ptrCast(@alignCast(self.descs_buf.host_ptr.?));
         const snap_base_va = self.pool_buf.va + snap_idx * self.slot_stride;
-        const n_descs = buildSlotCopyDescs(
+        const n_descs = buildSlotCopyDescsBounded(
             sl,
             snap_base_va,
             comp_bytes,
+            self.max_comp_bytes,
             is_save,
             descs[base_idx .. base_idx + self.descs_per_slot],
         );
@@ -975,6 +1098,7 @@ pub const VramQwen4PrefixSnapshot = struct {
 
 pub const Qwen4SnapSlot = struct {
     used: bool = false,
+    in_vram: bool = false,
     last_used_seq: u64 = 0,
     comp_bytes: usize = 0,
     snap: Qwen4PrefixSnapshot = .{},
@@ -1569,12 +1693,12 @@ pub fn initRankResources(
     errdefer if (kv_offload_opt) |*kvo| kvo.deinit();
 
     const snap_n = @max(@as(usize, 1), cfg.max_snapshots);
-    const snap_slot_stride =
+    const snap_fixed_stride =
         weights.num_ple_layers * std.mem.alignForward(usize, ple_st_sz, 256) +
         weights.num_gdn_layers * (std.mem.alignForward(usize, gdn_cst_sz, 256) + std.mem.alignForward(usize, gdn_rec_sz, 256)) +
-        weights.num_qsa_layers * (std.mem.alignForward(usize, qsa_ring_sz, 256) + std.mem.alignForward(usize, qsa_comp_sz, 256));
+        weights.num_qsa_layers * std.mem.alignForward(usize, qsa_ring_sz, 256);
     var vram_snap_opt: ?VramQwen4PrefixSnapshot = if (radix_opt != null)
-        VramQwen4PrefixSnapshot.tryInit(device, dev_idx, mem_kind, snap_n, snap_slot_stride, snap_descs_per_slot, cfg.max_active_seqs)
+        VramQwen4PrefixSnapshot.tryInitFit(device, dev_idx, mem_kind, snap_n, snap_fixed_stride, weights.num_qsa_layers, qsa_comp_sz, snap_descs_per_slot, cfg.max_active_seqs)
     else
         null;
     errdefer if (vram_snap_opt) |*vs| vs.deinit(device);

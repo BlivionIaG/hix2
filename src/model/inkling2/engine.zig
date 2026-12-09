@@ -21,6 +21,7 @@ const KvOffloadMod = @import("../../mem/kv_offload.zig");
 const inkling2_expert_pager = @import("../../mem/inkling2_expert_pager.zig");
 const HazardsMod = @import("../../mem/hazards.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
+const chunk_policy = @import("../../sched/chunk_policy.zig");
 
 pub const DEFAULT_MAX_ACTIVE_SEQS: usize = 8;
 pub const MAX_ACTIVE_SEQS: usize = DEFAULT_MAX_ACTIVE_SEQS;
@@ -329,6 +330,7 @@ pub const ContinuousBatchEngine = struct {
     prng_state: u64 = 0x9E37_79B9_7F4A_7C15,
     eos: backend_mod.EosSet = .{},
     tp: ?TpRuntime = null,
+    mixed_policy: chunk_policy.MixedBatchPolicy,
 
     fn allocEngineSlices(allocator: std.mem.Allocator, max_active_seqs: usize, max_snapshots: usize) !struct {
         slots: []ActiveRequest,
@@ -538,6 +540,9 @@ pub const ContinuousBatchEngine = struct {
         errdefer if (kv_offload_opt) |*kvo| kvo.deinit();
 
         const is_real = (pack_path != null);
+        const simd_cnt = device.simdCount(0);
+        const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
+        const tp_w: u32 = if (tp) |t| t.world else 1;
         return .{
             .allocator = allocator,
             .device = device,
@@ -546,6 +551,13 @@ pub const ContinuousBatchEngine = struct {
             .kv_mode = ec.kv_mode,
             .dense_mode = resolveDenseMode(ec.dense_mode, is_real),
             .prefill_chunk = ec.prefill_chunk,
+            .mixed_policy = chunk_policy.MixedBatchPolicy.init(.{
+                .cu_count = cu_count,
+                .tp_world = tp_w,
+                .tile_bm = 64,
+                .fast_path_max_m = @intCast(ec.prefill_chunk),
+                .max_chunk = @intCast(ec.prefill_chunk),
+            }),
             .m = m0,
             .p_ws = p_ws,
             .b_ws = b_ws,
@@ -2471,8 +2483,9 @@ pub const ContinuousBatchEngine = struct {
         const pref_si_opt = self.firstPrefillSlot();
 
         // Ragged prefill + decode fusion when both active decode slots and a waiting prefill chunk coexist.
+        const mixed_cap = @min(self.p_ws.max_chunk, self.mixed_policy.mixedTotalCap(n_dec));
         const can_ragged = (n_dec > 0) and (pref_si_opt != null) and
-            (self.p_ws.max_chunk > n_dec) and (n_dec <= self.b_ws.max_batch) and
+            (mixed_cap > n_dec) and (n_dec <= self.b_ws.max_batch) and
             (self.bk.sconv_res_f32 != null) and
             (self.p3_k.moe_weighted_sum_f32 != null) and
             (self.p3_k.sconv_residual_f32 != null) and
@@ -2484,7 +2497,7 @@ pub const ContinuousBatchEngine = struct {
             if (psl.next_snap_checkpoint > psl.prefill_cursor and psl.next_snap_checkpoint < target_end) {
                 target_end = psl.next_snap_checkpoint;
             }
-            const max_p = self.p_ws.max_chunk - n_dec;
+            const max_p = mixed_cap - n_dec;
             const cur_m = @min(max_p, target_end - psl.prefill_cursor);
             if (cur_m > 0) {
                 const prem_before = self.total_preemptions;
@@ -2522,6 +2535,8 @@ pub const ContinuousBatchEngine = struct {
 
                     var first_tok: u32 = 0;
                     const tp_grp: ?*p2p_tp.TpGroup = if (self.tp) |*tp| &tp.group else null;
+                    var rag_ts0: linux.timespec = undefined;
+                    _ = linux.clock_gettime(.MONOTONIC, &rag_ts0);
                     _ = self.hazards.recordWrite(self.p_ws.hidden_s.va, (n_dec + cur_m) * cfg.hidden_size * 4);
                     try prefill.runRaggedStep48VisitTp(
                         h.m_ptrs[0..h.w],
@@ -2552,6 +2567,13 @@ pub const ContinuousBatchEngine = struct {
                     );
                     self.hazards.flushBarrier();
                     try self.commitExecSignals(&h);
+                    var rag_ts1: linux.timespec = undefined;
+                    _ = linux.clock_gettime(.MONOTONIC, &rag_ts1);
+                    const rag_ns: i128 = (@as(i128, rag_ts1.sec) - @as(i128, rag_ts0.sec)) * 1_000_000_000 +
+                        (@as(i128, rag_ts1.nsec) - @as(i128, rag_ts0.nsec));
+                    if (rag_ns > 0) {
+                        self.mixed_policy.observeStep(n_dec, cur_m, @as(f64, @floatFromInt(rag_ns)) / 1.0e6);
+                    }
 
                     self.total_ragged_steps += 1;
                     self.total_decode_steps += 1;
@@ -2718,6 +2740,8 @@ pub const ContinuousBatchEngine = struct {
                     }
                 }
                 const l3_prefix: u32 = if (n_dec >= 4 and min_shared >= 256 and min_shared != std.math.maxInt(u32)) min_shared else 0;
+                var dec_ts0: linux.timespec = undefined;
+                _ = linux.clock_gettime(.MONOTONIC, &dec_ts0);
                 if (self.tp) |*tp| {
                     _ = self.hazards.recordWrite(self.b_ws.logits_s.va, @intCast(n_dec * @as(usize, self.m.vocab_local) * 4));
                     try batched_decode.runBatchedDecodeStepTp(
@@ -2786,6 +2810,13 @@ pub const ContinuousBatchEngine = struct {
                             try self.recordCompletedRequest(si, tok);
                         }
                     }
+                }
+                var dec_ts1: linux.timespec = undefined;
+                _ = linux.clock_gettime(.MONOTONIC, &dec_ts1);
+                const dec_ns: i128 = (@as(i128, dec_ts1.sec) - @as(i128, dec_ts0.sec)) * 1_000_000_000 +
+                    (@as(i128, dec_ts1.nsec) - @as(i128, dec_ts0.nsec));
+                if (dec_ns > 0) {
+                    self.mixed_policy.observeStep(n_dec, 0, @as(f64, @floatFromInt(dec_ns)) / 1.0e6);
                 }
                 self.total_decode_steps += 1;
             }
@@ -2921,4 +2952,20 @@ test "resolveDenseMode and EngineConfig validation" {
     try std.testing.expect(!off_valid.enable_megakernel);
     try std.testing.expectEqual(@as(usize, 256), off_valid.moe_offload_vram_mb);
     try std.testing.expect(off_valid.moe_lookahead);
+}
+
+test "Inkling2 MixedBatchPolicy aligns ragged prefill cap to dense tile_bm=64" {
+    var mp = chunk_policy.MixedBatchPolicy.init(.{
+        .cu_count = 72,
+        .tp_world = 1,
+        .tile_bm = 64,
+        .fast_path_max_m = 576,
+        .max_chunk = 576,
+    });
+    const cap1 = mp.mixedTotalCap(2);
+    try std.testing.expectEqual(@as(usize, 64), cap1);
+    try std.testing.expectEqual(@as(usize, 62), cap1 - 2);
+    mp.observeStep(2, 0, 8.0);
+    for (0..4) |_| mp.observeStep(2, 62, 11.0);
+    try std.testing.expectEqual(@as(usize, 128), mp.mixedTotalCap(2));
 }
