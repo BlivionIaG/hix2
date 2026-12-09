@@ -2232,9 +2232,7 @@ pub fn submitLayerMoe(
             }
             self.device.flushQueue(rk.q);
         } else if (n_exp <= 512 and @as(u64, m_tot) * n_exp * 4 <= rk.scratch.r_out.size and (m_tot <= 16 or (H & 7) == 0)) {
-            const cu_count = dense_gemm.cuCountForDevice(self.device, rk.dev_idx);
-            const rtr_cutoff: u32 = if (n_exp >= cu_count) 16 else @min(@as(u32, 16), @max(@as(u32, 8), 16 / 2));
-            if (m_tot <= rtr_cutoff or (H & 7) != 0) {
+            if (m_tot <= 32 or (H & 7) != 0) {
                 const rl = abi.Hix2Qwen4RouterLogitsArgs{
                     .x_va = rk.scratch.blk_in.va,
                     .gate_w_va = lw.moe.gate.va,
