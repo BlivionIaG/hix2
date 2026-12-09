@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-/* LFM block primitives (kernels/hip/lfm3_block.hip), shared by every LFM3-Omni stack. */
+/* LFM block primitives (kernels/hip/lfm3/lfm3_block.hip), shared by every LFM3-Omni stack. */
 
 struct Hix2Lfm3RmsNormArgs {
     uint64_t x_va;
@@ -137,7 +137,7 @@ struct Hix2Lfm3BiasActArgs {
     uint32_t act;     /* 0 = none, 1 = GELU (erf), 2 = SiLU */
 };
 
-/* Vision tower (kernels/hip/lfm3_vision.hip). Tokens are in 2x2 merge-block order, grid_h x grid_w patches per frame. */
+/* Vision tower (kernels/hip/lfm3/lfm3_vision.hip). Tokens are in 2x2 merge-block order, grid_h x grid_w patches per frame. */
 struct Hix2Lfm3VConvArgs {
     uint64_t bcx_va; /* [tokens, 3*channels] = [B | C | x] */
     uint64_t w_va;   /* [channels, 3, 3] depthwise */
@@ -200,7 +200,7 @@ struct Hix2Lfm3ResizeArgs {
     uint32_t pad;
 };
 
-/* Audio encoder front end (kernels/hip/lfm3_audio.hip). */
+/* Audio encoder front end (kernels/hip/lfm3/lfm3_audio.hip). */
 struct Hix2Lfm3MelArgs {
     uint64_t pcm_va;  /* f32 samples, already right-padded to (n_frames-1)*hop + win */
     uint64_t dft_va;  /* f32 [win][2*n_bins]: hann(i)*cos(2*pi*i*b/win) | hann(i)*sin(..) */

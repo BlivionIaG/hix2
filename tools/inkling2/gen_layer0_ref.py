@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate PyTorch/NumPy eager reference outputs for hix2 Phase 1B (--ref).
 
-Uses the exact same SplitMix64 integer-fraction generator as src/model/inkling2_layer0.zig
+Uses the exact same SplitMix64 integer-fraction generator as src/model/inkling2/layer0.zig
 and the normative Inkling-2-Mini math from vllm/models/inkling2_loop/amd/{blocks,attention,moe,model}.py.
 Writes a compact HIX2TOR1 binary fixture containing expected FP32 layer outputs for:
   1. Layer 0 (TP=1, M=2, pos=12, sliding W=1024, StaticSconv, is_block_boundary=True, HI2 MoE)

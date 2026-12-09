@@ -1,9 +1,9 @@
 const std = @import("std");
 const abi = @import("abi");
-const hal = @import("../hal/hal.zig");
-const hi2 = @import("../loader/hi2_repack.zig");
-const hi2_blob = @import("../loader/hi2_blob.zig");
-const expert_pager = @import("expert_pager.zig");
+const hal = @import("../../hal/hal.zig");
+const hi2 = @import("../../loader/hi2_repack.zig");
+const hi2_blob = @import("../../loader/hi2_blob.zig");
+const expert_pager = @import("../../mem/expert_pager.zig");
 
 pub const Inkling2OffloadConfig = expert_pager.MoeOffloadConfig;
 pub const Inkling2OffloadStats = expert_pager.MoeOffloadStats;

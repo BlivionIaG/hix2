@@ -367,7 +367,7 @@ Source legend: **[ISA]** = RDNA3.5 ISA PDF / XML; **[LLVM]** = `AMDGPUUsage.html
 | Scalar float (SALU F32/F16) | Not available [LLVM] | **Available** (60 new `S_*_F32/F16` ops, section 4) [ISA][LLVM] | Optional: uniform scale/softcap math can move off VALU; compiler emits them automatically under `-mcpu=gfx1151`; do not hand-write (4-cycle latency, no modifiers) |
 | DPP `src1` as SGPR | Not supported on `gfx1100`-`1103` [LLVM] | Supported [LLVM] | None for current kernels; relevant only for hand-written DPP |
 | Matrix / dot ISA | WMMA 16x16x16 (F16/BF16/IU8/IU4), `V_DOT2_F32_BF16`, `V_DOT4_I32_IU8`, `V_DUAL_DOT2ACC_*` | Identical encodings and opcodes (section 4). WMMA scheduling rule unchanged: 1 `V_NOP`/unrelated VALU between WMMAs when the first `D` overlaps the next `A`/`B` [ISA 7.9.1] | Prefill GEMM fast path (`M >= 16`) written for `gfx1100` ports to `gfx1151` unchanged |
-| INT8 dot | `V_DOT4_I32_IU8` (`__builtin_amdgcn_sudot4`) | Same | `sdot4_i8()` in `kernels/hip/hix2_rdna.h` takes the RDNA3 path |
+| INT8 dot | `V_DOT4_I32_IU8` (`__builtin_amdgcn_sudot4`) | Same | `sdot4_i8()` in `kernels/hip/common/hix2_rdna.h` takes the RDNA3 path |
 | Wall-clock timer | `S_SENDMSG_RTN_B64` | Same (no `S_MEMREALTIME`) | `gpu_wall_clock64()` RDNA3 path |
 | Memory mnemonics | `global_{load,store}_b*`, `ds_{load,store}_b128` | Same | `HIX2_RDNA3` inline-asm guards apply |
 | Cache coherence bits | `GLC`/`SLC`/`DLC`; `DLC` also steers the MALL when present [ISA] | Same encoding. A MALL (memory-attached last-level cache) is present on Strix Halo [HW], so `DLC` is meaningful rather than ignored | Stream-once weight loads could try `DLC`/`SLC` hints; unmeasured |
