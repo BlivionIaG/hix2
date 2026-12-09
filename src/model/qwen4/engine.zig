@@ -22,6 +22,7 @@ const weights = @import("weights.zig");
 const qsa_ws = @import("qsa_ws.zig");
 const forward = @import("forward.zig");
 const mtp_mod = @import("mtp.zig");
+const dflash2_mod = @import("dflash2.zig");
 const vision_mod = @import("vision.zig");
 
 pub const Qwen4Engine = struct {
@@ -116,6 +117,11 @@ pub const Qwen4Engine = struct {
     ple_job_pending: bool = false,
     mtp: ?mtp_mod.MtpRuntime = null,
     mtp_capture_sync: bool = false,
+    dflash2: ?dflash2_mod.DFlash2Runtime = null,
+    dflash2_capture_active: bool = false,
+    dflash2_num_aux: u32 = 0,
+    dflash2_target_layers: [16]u32 = @splat(0),
+    dflash2_aux_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     prof: ?*prof_mod.ProfSession = null,
 
     pub fn stepTokIdsVa(self: *const Qwen4Engine, r: usize, io_slot: u8, rk: weights.Qwen4RankView) u64 {
@@ -636,9 +642,13 @@ pub const Qwen4Engine = struct {
         }
         errdefer if (eng.vision) |*v| v.deinit();
         eng.setEosTokens(mc.eosTokenSlice());
-        if (eng.w.mtp != null) {
+        if (eff_cfg.speculator_mode == .dflash2) {
+            const df_path = eff_cfg.dflash2_model_path orelse eff_cfg.mtp_model_path orelse return error.MissingDFlash2Weights;
+            eng.dflash2 = try dflash2_mod.DFlash2Runtime.init(allocator, eng, df_path);
+        } else if (eng.w.mtp != null) {
             eng.mtp = try mtp_mod.MtpRuntime.init(allocator, eng);
         }
+        errdefer if (eng.dflash2) |*df| df.deinit(eng.device);
         errdefer if (eng.mtp) |*mt| mt.deinit(eng.device);
         if (tp_world == 1 and
             eff_cfg.enable_megakernel and
@@ -1110,6 +1120,10 @@ pub const Qwen4Engine = struct {
             self.qsa_ws = null;
         }
         if (gpu_idle) {
+            if (self.dflash2) |*df| {
+                df.deinit(self.device);
+                self.dflash2 = null;
+            }
             if (self.mtp) |*mt| {
                 mt.deinit(self.device);
                 self.mtp = null;
@@ -1403,6 +1417,7 @@ pub const Qwen4Engine = struct {
 
     fn freeSequenceAllRanks(self: *Qwen4Engine, slot_idx: usize) void {
         self.slots[slot_idx].freeVisionHostState(self.allocator);
+        if (self.dflash2) |*df| df.resetSlot(slot_idx);
         if (self.mtp) |*mt| mt.resetSlot(slot_idx);
         if (self.qsa_ws) |*ws| _ = ws.pool.releaseSeq(@intCast(slot_idx));
         for (0..self.tp_world) |r| {
@@ -2145,7 +2160,29 @@ pub const Qwen4Engine = struct {
 
         if (n_cand == 0) return false;
 
-        if (self.mtp) |*mt| {
+        if (self.dflash2) |*df| {
+            if (n_decode == 1 and pf_toks_this_step == 0) {
+                const dec_sl = &self.slots[self.batch_cands[0].slot_idx];
+                if (try df.runDecodeSpecStep(self, dec_sl)) {
+                    var any_active_spec = self.waiting.items.len > 0;
+                    for (self.slots) |sl| {
+                        if (sl.in_use) {
+                            any_active_spec = true;
+                            if (self.prof) |p| {
+                                const r_blks = if (sl.cached_prefix_len > 0) (sl.cached_prefix_len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE else 0;
+                                p.onReqContext(sl.req_id, sl.prompt_len + sl.generated_count, r_blks);
+                            }
+                        }
+                    }
+                    if (self.prof != null) self.syncProfMem();
+                    if (!any_active_spec) {
+                        self.stopMegaWorker();
+                        self.stopVerifyMegaWorker();
+                    }
+                    return true;
+                }
+            }
+        } else if (self.mtp) |*mt| {
             if (n_decode == 1 and pf_toks_this_step == 0) {
                 const dec_sl = &self.slots[self.batch_cands[0].slot_idx];
                 if (try mt.runDecodeSpecStep(self, dec_sl)) {
@@ -2215,10 +2252,14 @@ pub const Qwen4Engine = struct {
         var ts0: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts0);
         const need_mtp_prefill_sync = (self.mtp != null and pf_toks_this_step > 0);
+        const need_df2_prefill_sync = (self.dflash2 != null and pf_toks_this_step > 0);
         self.mtp_capture_sync = need_mtp_prefill_sync;
+        self.dflash2_capture_active = need_df2_prefill_sync;
         defer self.mtp_capture_sync = false;
+        defer self.dflash2_capture_active = false;
         try self.forwardBatch(self.batch_items[0..n_batch], self.host_batch_out_toks[0..n_batch]);
         self.mtp_capture_sync = false;
+        self.dflash2_capture_active = false;
         if (n_decode > 0 and pf_toks_this_step > 0) {
             self.total_ragged_steps += 1;
         }
@@ -2264,6 +2305,17 @@ pub const Qwen4Engine = struct {
                     try self.captureRadixPrefix(sl);
                 }
                 try self.recordGeneratedToken(sl, self.host_batch_out_toks[bi]);
+            }
+        }
+        if (need_df2_prefill_sync) {
+            if (self.dflash2) |*df| {
+                for (self.batch_cands[0..n_batch], 0..) |c, bi| {
+                    if (c.is_decode) continue;
+                    const sl = &self.slots[c.slot_idx];
+                    if (sl.in_use and sl.req_id == c.req_id) {
+                        try df.syncPrefillChunk(self, sl, self.batch_tok_offs[bi], c.pos_start, c.len);
+                    }
+                }
             }
         }
         if (need_mtp_prefill_sync) {
@@ -2374,7 +2426,12 @@ pub const Qwen4Engine = struct {
                 }
             }
         }
-        if (self.mtp) |*mt| {
+        if (self.dflash2) |*df| {
+            m.vram_weights_bytes += df.weights.arena.offset;
+            for (df.ranks) |*rr| {
+                m.vram_state_bytes += rr.arena.offset;
+            }
+        } else if (self.mtp) |*mt| {
             for (mt.ranks) |*rr| {
                 m.vram_state_bytes += rr.arena.offset;
                 m.vram_aql_graph_bytes += rr.graph_cache.totalVramBytes();

@@ -1215,6 +1215,194 @@ struct Hix2Qwen4MoeGroupSmallMArgs {
     uint32_t pad;
 };
 
+struct Hix2Dflash2HcMeanArgs {
+    uint64_t s_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t hc_count;
+    uint32_t num_aux;
+    uint32_t aux_slot;
+    uint32_t pad;
+};
+
+struct Hix2Dflash2EmbedRmsNormArgs {
+    uint64_t embed_va;
+    uint64_t norm_w_va;
+    uint64_t resid_f32_va;
+    uint64_t out_f16_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    float eps;
+    float scale;
+};
+
+struct Hix2Dflash2RmsNormArgs {
+    uint64_t x_va;
+    uint64_t norm_w_va;
+    uint64_t out_f16_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t x_is_f32;
+    float eps;
+};
+
+struct Hix2Dflash2AddRmsNormArgs {
+    uint64_t delta_f32_va;
+    uint64_t resid_f32_va;
+    uint64_t norm_w_va;
+    uint64_t out_f16_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    float eps;
+    uint32_t pad;
+};
+
+struct Hix2Dflash2W8GemmArgs {
+    uint64_t x_va;
+    uint64_t w_u8_va;
+    uint64_t w_scale_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t ldx;
+    uint32_t ldo;
+    uint32_t out_is_f32;
+};
+
+struct Hix2Dflash2F16GemmArgs {
+    uint64_t x_va;
+    uint64_t w_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t ldx;
+    uint32_t ldo;
+    uint32_t out_is_f32;
+    uint32_t pad;
+};
+
+struct Hix2Dflash2GroupedConvArgs {
+    uint64_t x_va;
+    uint64_t delta_va;
+    uint64_t base_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t block_size;
+    uint32_t group_size;
+    uint32_t delta_stride;
+    uint32_t delta_side_off;
+    uint32_t out_is_f32;
+    uint32_t pad;
+};
+
+struct Hix2Dflash2CtxKvPrepArgs {
+    uint64_t k_in_va;
+    uint64_t v_in_va;
+    uint64_t k_norm_w_va;
+    uint64_t kv_pool_va;
+    uint64_t block_table_va;
+    uint32_t m_tokens;
+    uint32_t pos_start;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t block_size;
+    uint32_t window_size;
+    float rope_theta;
+    float eps;
+};
+
+struct Hix2Dflash2QkPrepArgs {
+    uint64_t q_in_va;
+    uint64_t k_in_va;
+    uint64_t v_in_va;
+    uint64_t q_norm_w_va;
+    uint64_t k_norm_w_va;
+    uint64_t q_out_va;
+    uint64_t kv_pool_va;
+    uint64_t block_table_va;
+    uint32_t m_tokens;
+    uint32_t pos_start;
+    uint32_t num_q_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t block_size;
+    uint32_t window_size;
+    float rope_theta;
+    float eps;
+    uint32_t pad;
+};
+
+struct Hix2Dflash2AttnArgs {
+    uint64_t q_va;
+    uint64_t kv_pool_va;
+    uint64_t block_table_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t pos_start;
+    uint32_t num_q_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t block_size;
+    uint32_t window_size;
+    uint32_t is_causal;
+    float attn_scale;
+    uint32_t pad;
+};
+
+struct Hix2Dflash2SwigluArgs {
+    uint64_t gate_va;
+    uint64_t up_va;
+    uint64_t out_va;
+    uint32_t n_elems;
+    uint32_t pad;
+};
+
+struct Hix2Dflash2TopkArgs {
+    uint64_t logits_va;
+    uint64_t part_val_va;
+    uint64_t part_idx_va;
+    uint64_t out_ids_va;
+    uint64_t out_vals_va;
+    uint32_t vocab_size;
+    uint32_t num_steps;
+    uint32_t num_parts;
+    uint32_t top_k;
+    float output_multiplier;
+    float softcap;
+};
+
+struct Hix2Dflash2ScoreEdgesArgs {
+    uint64_t pred_cb_va;
+    uint64_t pred_scale_va;
+    uint64_t succ_cb_va;
+    uint64_t succ_scale_va;
+    uint64_t cand_ids_va;
+    uint64_t unary_va;
+    uint64_t hidden_va;
+    uint64_t out_scores_va;
+    uint32_t vocab_size;
+    uint32_t num_steps;
+    uint32_t top_k;
+    uint32_t rank;
+    uint32_t anchor_tok;
+    uint32_t pad;
+};
+
+struct Hix2Dflash2SelectorWalkArgs {
+    uint64_t scores_va;
+    uint64_t cand_ids_va;
+    uint64_t out_tokens_va;
+    uint64_t out_realized_va;
+    uint32_t num_steps;
+    uint32_t top_k;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
 #ifdef __cplusplus
 }
 
@@ -1287,6 +1475,20 @@ static_assert(sizeof(struct Hix2Qwen4GdnRecNormGateFwhtBankedArgs) == 208, "Hix2
 static_assert(sizeof(struct Hix2Qwen4GdnRecurrenceBankedArgs) == 144, "Hix2Qwen4GdnRecurrenceBankedArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaIdxRingCommitBankedArgs) == 104, "Hix2Qwen4QsaIdxRingCommitBankedArgs size");
 static_assert(sizeof(struct Hix2Qwen4MoeGroupSmallMArgs) == 40, "Hix2Qwen4MoeGroupSmallMArgs size");
+static_assert(sizeof(struct Hix2Dflash2HcMeanArgs) == 40, "Hix2Dflash2HcMeanArgs size");
+static_assert(sizeof(struct Hix2Dflash2EmbedRmsNormArgs) == 48, "Hix2Dflash2EmbedRmsNormArgs size");
+static_assert(sizeof(struct Hix2Dflash2RmsNormArgs) == 40, "Hix2Dflash2RmsNormArgs size");
+static_assert(sizeof(struct Hix2Dflash2AddRmsNormArgs) == 48, "Hix2Dflash2AddRmsNormArgs size");
+static_assert(sizeof(struct Hix2Dflash2W8GemmArgs) == 56, "Hix2Dflash2W8GemmArgs size");
+static_assert(sizeof(struct Hix2Dflash2F16GemmArgs) == 56, "Hix2Dflash2F16GemmArgs size");
+static_assert(sizeof(struct Hix2Dflash2GroupedConvArgs) == 64, "Hix2Dflash2GroupedConvArgs size");
+static_assert(sizeof(struct Hix2Dflash2CtxKvPrepArgs) == 72, "Hix2Dflash2CtxKvPrepArgs size");
+static_assert(sizeof(struct Hix2Dflash2QkPrepArgs) == 104, "Hix2Dflash2QkPrepArgs size");
+static_assert(sizeof(struct Hix2Dflash2AttnArgs) == 72, "Hix2Dflash2AttnArgs size");
+static_assert(sizeof(struct Hix2Dflash2SwigluArgs) == 32, "Hix2Dflash2SwigluArgs size");
+static_assert(sizeof(struct Hix2Dflash2TopkArgs) == 64, "Hix2Dflash2TopkArgs size");
+static_assert(sizeof(struct Hix2Dflash2ScoreEdgesArgs) == 88, "Hix2Dflash2ScoreEdgesArgs size");
+static_assert(sizeof(struct Hix2Dflash2SelectorWalkArgs) == 48, "Hix2Dflash2SelectorWalkArgs size");
 #endif
 
 #endif /* HIX2_QWEN4_ABI_H */

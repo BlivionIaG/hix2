@@ -3959,6 +3959,7 @@ fn forwardBatchImpl(
     if (verify_opt == null and
         self.tp_world == 1 and
         !self.mtp_capture_sync and
+        !self.dflash2_capture_active and
         self.cfg.enable_megakernel and
         self.w.mc.quant_format == .hi2_v5_0 and
         self.mega_worker != null and
@@ -4139,7 +4140,7 @@ fn forwardBatchImpl(
         var g_key: types.Qwen4GraphKey = .{
             .n_seqs = @intCast(items.len),
             .m_tokens = if (verify_opt != null) @intCast(items[0].tokens.len) else 1,
-            .is_verify = if (verify_opt != null) 1 else 0,
+            .is_verify = if (verify_opt != null) (if (self.dflash2_capture_active) @as(u8, 2) else @as(u8, 1)) else if (self.dflash2_capture_active) @as(u8, 3) else 0,
             .base_bank = if (verify_opt) |vo| if (vo.num_banks > 0) vo.base_bank else 0 else 0,
             .ple_mode = ple_mode,
         };
@@ -4357,6 +4358,26 @@ fn forwardBatchImpl(
             else
                 0;
             s_hat_ready = try submitLayerMoe(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va);
+            if (self.dflash2_capture_active) {
+                for (0..self.dflash2_num_aux) |ai| {
+                    if (l == self.dflash2_target_layers[ai]) {
+                        for (0..w) |r| {
+                            const rk = self.rankAt(r);
+                            const hm_args = abi.Hix2Dflash2HcMeanArgs{
+                                .s_va = rk.scratch.s.va,
+                                .out_va = self.dflash2_aux_vas[r],
+                                .m_tokens = m_tot,
+                                .hidden_size = H,
+                                .hc_count = HC,
+                                .num_aux = self.dflash2_num_aux,
+                                .aux_slot = @intCast(ai),
+                                .pad = 0,
+                            };
+                            try self.device.submitKernelEx(rk.q, rk.k.dflash2.hc_mean, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&hm_args), null, q_pipe);
+                        }
+                    }
+                }
+            }
             if (emit_phase) {
                 if (prof_opt.?.allocPhaseSignal(.moe)) |ps| {
                     try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
@@ -4384,7 +4405,7 @@ fn forwardBatchImpl(
                 ple_e_stride,
             );
         } else if (n_sample == 0) {
-            const can_defer_wait = (!self.mtp_capture_sync) and
+            const can_defer_wait = (!self.mtp_capture_sync) and (!self.dflash2_capture_active) and
                 (self.w.expert_pager == null) and
                 (vis_cnt == 0) and
                 (mrope_src == null) and

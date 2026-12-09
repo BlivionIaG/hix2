@@ -1320,7 +1320,7 @@ pub fn runRealQwen4SuiteTp(
     gpu_ids: []const u32,
     out: anytype,
 ) !void {
-    return runRealQwen4SuiteTpWithSpec(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, tokenizer_path, max_seq_len, max_chunk, ple_storage, kv_mode, tp_world, topo, gpu_ids, .auto, null, out);
+    return runRealQwen4SuiteTpWithSpec(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, tokenizer_path, max_seq_len, max_chunk, ple_storage, kv_mode, tp_world, topo, gpu_ids, .auto, null, null, out);
 }
 
 pub fn runRealQwen4SuiteTpWithSpec(
@@ -1342,6 +1342,7 @@ pub fn runRealQwen4SuiteTpWithSpec(
     gpu_ids: []const u32,
     speculator_mode: spec.SpeculatorMode,
     mtp_model_path: ?[]const u8,
+    dflash2_model_path: ?[]const u8,
     out: anytype,
 ) !void {
     var eng = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
@@ -1352,6 +1353,7 @@ pub fn runRealQwen4SuiteTpWithSpec(
         .kv_mode = kv_mode,
         .speculator_mode = speculator_mode,
         .mtp_model_path = mtp_model_path,
+        .dflash2_model_path = dflash2_model_path,
     }, tp_world, topo, gpu_ids, null);
     defer eng.deinit();
 
@@ -1587,6 +1589,38 @@ pub fn runRealQwen4SuiteTpWithSpec(
         try out.print(
             "[PASS] real_qwen4_mtp_parity (exact={d}/{d}, mega_prefix={d}/{d}, steps={d}, acc={d}/{d}, alpha={d:.3}, tok/step={d:.2}, e2e={d:.2} ms/tok {d:.2} tok/s)\n",
             .{ mtp_gen1.len, gen_n, mega_prefix, gen_n, eng.total_spec_steps, eng.total_spec_accepted, eng.total_spec_proposed, alpha, avg_tok_step, mtp_ms_tok, mtp_tok_s },
+        );
+        try out.flush();
+    }
+
+    if (eng.dflash2 != null) {
+        eng.clearRadixCache();
+        eng.total_spec_steps = 0;
+        eng.total_spec_proposed = 0;
+        eng.total_spec_accepted = 0;
+        const t_df0 = util.common.nowNs();
+        const df_gen1 = try runQwen4PromptAndCollect(allocator, eng, p1_ids, @intCast(gen_n));
+        const t_df1 = util.common.nowNs();
+        defer allocator.free(df_gen1);
+
+        if (df_gen1.len != gen_n or !std.mem.eql(u32, gen1, df_gen1)) {
+            try out.print("[FAIL] real_qwen4_dflash2_parity: base={any} dflash2={any}\n", .{ gen1, df_gen1 });
+            return error.VerificationFailed;
+        }
+        const df_ms: f64 = @as(f64, @floatFromInt(t_df1 - t_df0)) / 1.0e6;
+        const df_ms_tok: f64 = df_ms / @as(f64, @floatFromInt(gen_n));
+        const df_tok_s: f64 = 1000.0 / df_ms_tok;
+        const alpha: f64 = if (eng.total_spec_proposed > 0)
+            @as(f64, @floatFromInt(eng.total_spec_accepted)) / @as(f64, @floatFromInt(eng.total_spec_proposed))
+        else
+            0.0;
+        const avg_tok_step: f64 = if (eng.total_spec_steps > 0)
+            @as(f64, @floatFromInt(eng.total_spec_accepted + eng.total_spec_steps)) / @as(f64, @floatFromInt(eng.total_spec_steps))
+        else
+            1.0;
+        try out.print(
+            "[PASS] real_qwen4_dflash2_parity (exact={d}/{d}, steps={d}, acc={d}/{d}, alpha={d:.3}, tok/step={d:.2}, e2e={d:.2} ms/tok {d:.2} tok/s)\n",
+            .{ df_gen1.len, gen_n, eng.total_spec_steps, eng.total_spec_accepted, eng.total_spec_proposed, alpha, avg_tok_step, df_ms_tok, df_tok_s },
         );
         try out.flush();
     }

@@ -153,6 +153,7 @@ fn makeCommonServeOpts(
         .spill_dir = cli.spill_dir,
         .speculator_mode = cli.speculator_mode,
         .mtp_model_spec = cli.mtp_model_spec,
+        .dflash2_model_spec = cli.dflash2_model_spec,
         .serve_host = cli.serve_host,
         .serve_port = cli.serve_port,
         .run_test_server = cli.run_test_server,
@@ -645,11 +646,20 @@ pub fn main(init: std.process.Init) !void {
         const q4_max_seq: u32 = @intCast(cli.max_seq_len_opt orelse @min(@as(usize, 8192), active_model_cfg.max_position_embeddings));
         const q4_chunk: u32 = @intCast(cli.prefill_chunk_opt orelse 256);
         const q4_kv_mode = cli.kv_cache_mode_opt orelse .fp16;
+        const want_q4_df2: bool = (cli.speculator_mode == .dflash2);
+        const df2_spec_path: ?[]const u8 = cli.dflash2_model_spec orelse cli.mtp_model_spec;
+        if (want_q4_df2 and df2_spec_path == null) {
+            try out.print("Error: --speculator dflash2 requires --dflash2-model <dir|file>\n", .{});
+            return error.InvalidArgs;
+        }
         const want_q4_mtp: bool = (cli.speculator_mode == .auto or cli.speculator_mode == .mtp) and
             (cli.mtp_model_spec != null or try qwen4_runner.weights.packHasMtp(allocator, pfp));
-        const q4_est_t = try qwen4_runner.weights.estimateServingVramFromPackTpWithSpec(allocator, pfp, q4_max_seq, q4_chunk, 0, q4_kv_mode, cli.tp_world, want_q4_mtp);
+        var q4_est_t = try qwen4_runner.weights.estimateServingVramFromPackTpWithSpec(allocator, pfp, q4_max_seq, q4_chunk, 0, q4_kv_mode, cli.tp_world, want_q4_mtp);
+        if (want_q4_df2) {
+            try qwen4_runner.weights.addDFlash2VramEstimate(allocator, &q4_est_t, pfp, q4_max_seq, q4_chunk, cli.tp_world, df2_spec_path);
+        }
         _ = cli_serve.computeMinAvailVram(io, allocator, topo, @intCast(cli.tp_world), cli.gpu_mem_util, q4_est_t.weights_bytes + q4_est_t.scratch_bytes + q4_est_t.per_slot_bytes);
-        try qwen4_e2e_test.runRealQwen4SuiteTpWithSpec(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, .auto, q4_kv_mode, cli.tp_world, topo, gpu_list, cli.speculator_mode, cli.mtp_model_spec, out);
+        try qwen4_e2e_test.runRealQwen4SuiteTpWithSpec(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, .auto, q4_kv_mode, cli.tp_world, topo, gpu_list, cli.speculator_mode, cli.mtp_model_spec, df2_spec_path, out);
     }
 
     if (is_lfm3_serve) {
