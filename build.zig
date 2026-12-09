@@ -392,12 +392,18 @@ fn buildAllHipModulesForArch(
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4_gdn.hip", "qwen4_gdn", isa_audit_step, &.{
         .{ .name = "hix2_qwen4_gdn_conv_silu_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_gdn_conv_silu_2d_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_gdn_conv_state_commit_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_step_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_recurrence_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_recurrence_batched_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_norm_gate_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_norm_gate_fwht_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_rec_norm_gate_fwht_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_gdn_chunk_prep_16_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_gdn_chunk_prep_32_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_gdn_chunk_scan_16_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_gdn_chunk_scan_32_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4_qsa.hip", "qwen4_qsa", isa_audit_step, &.{

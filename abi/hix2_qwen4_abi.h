@@ -507,6 +507,61 @@ struct Hix2Qwen4GdnRecNormGateFwhtArgs {
     float q_scale;
 };
 
+struct Hix2Qwen4GdnConvSilu2dArgs {
+    uint64_t src_va;
+    uint64_t dst_va;
+    uint64_t conv_w_va;
+    uint64_t conv_state_va;
+    uint32_t m_tokens;
+    uint32_t channels;
+    uint32_t kernel_size;
+    uint32_t chunk_t;
+};
+
+struct Hix2Qwen4GdnConvStateCommitArgs {
+    uint64_t src_va;
+    uint64_t conv_state_io_va;
+    uint32_t m_tokens;
+    uint32_t channels;
+    uint32_t kernel_size;
+    uint32_t dilation;
+};
+
+struct Hix2Qwen4GdnChunkPrepArgs {
+    uint64_t qkv_va;
+    uint64_t a_va;
+    uint64_t b_va;
+    uint64_t a_log_va;
+    uint64_t dt_bias_va;
+    uint64_t w_out_va;
+    uint64_t uv_out_va;
+    uint64_t kend_out_va;
+    uint64_t qeff_out_va;
+    uint64_t ointra_out_va;
+    uint64_t decay_out_va;
+    uint32_t m_tokens;
+    uint32_t num_k_heads;
+    uint32_t num_v_heads;
+    uint32_t head_dim;
+    float eps;
+    float q_scale;
+};
+
+struct Hix2Qwen4GdnChunkScanArgs {
+    uint64_t w_va;
+    uint64_t uv_va;
+    uint64_t kend_va;
+    uint64_t qeff_va;
+    uint64_t ointra_va;
+    uint64_t decay_va;
+    uint64_t state_io_va;
+    uint64_t y_raw_va;
+    uint32_t m_tokens;
+    uint32_t num_v_heads;
+    uint32_t head_dim;
+    uint32_t update_state;
+};
+
 struct Hix2Qwen4QsaAttnSplitArgs {
     uint64_t q_va;
     uint64_t kv_pool_va;
@@ -832,6 +887,10 @@ static_assert(sizeof(struct Hix2Qwen4HcCombineNormArgs) == 64, "Hix2Qwen4HcCombi
 static_assert(sizeof(struct Hix2Qwen4MoeHcCombineNormArgs) == 96, "Hix2Qwen4MoeHcCombineNormArgs size");
 static_assert(sizeof(struct Hix2Qwen4RouterLogitsArgs) == 40, "Hix2Qwen4RouterLogitsArgs size");
 static_assert(sizeof(struct Hix2Qwen4RouterSelectArgs) == 48, "Hix2Qwen4RouterSelectArgs size");
+static_assert(sizeof(struct Hix2Qwen4GdnConvSilu2dArgs) == 48, "Hix2Qwen4GdnConvSilu2dArgs size");
+static_assert(sizeof(struct Hix2Qwen4GdnConvStateCommitArgs) == 32, "Hix2Qwen4GdnConvStateCommitArgs size");
+static_assert(sizeof(struct Hix2Qwen4GdnChunkPrepArgs) == 112, "Hix2Qwen4GdnChunkPrepArgs size");
+static_assert(sizeof(struct Hix2Qwen4GdnChunkScanArgs) == 80, "Hix2Qwen4GdnChunkScanArgs size");
 #endif
 
 #endif /* HIX2_QWEN4_ABI_H */

@@ -70,6 +70,43 @@ pub fn computeAttnSplits(
     );
 }
 
+/// Minimum sequence token count for chunkwise WY GDN recurrence and 2D conv+SiLU.
+/// Below this threshold, serial VGPR-resident recurrence (`gdn_recurrence`) and
+/// single-pass `gdn_conv_silu` avoid intermediate scratch traffic.
+pub const gdn_chunk_min_tokens: u32 = 16;
+
+/// Computes token chunk height `chunk_t` for 2D causal GDN conv+SiLU so the 2D grid
+/// targets ~4 waves/CU across `(ceil(channels / 512), ceil(m_tokens / chunk_t))`.
+pub fn computeGdnConvChunkT(cu_count: u32, channels: u32, m_tokens: u32) u32 {
+    if (m_tokens <= 4) return @max(@as(u32, 1), m_tokens);
+    const eff_cu: u32 = if (cu_count > 0) cu_count else 72;
+    const grid_x: u32 = @max(@as(u32, 1), (channels + 511) / 512);
+    const target_ctas: u32 = eff_cu * 4;
+    const target_gy: u32 = @max(@as(u32, 1), (target_ctas + grid_x - 1) / grid_x);
+    const raw_bt: u32 = (m_tokens + target_gy - 1) / target_gy;
+    return std.math.clamp(raw_bt, 4, 32);
+}
+
+/// Selects chunkwise WY GDN prep+scan vs VGPR-resident `k_grp=8` serial recurrence.
+/// On Wave32 RDNA2/RDNA3 without FP32 matrix cores, `k_grp=8` VGPR-resident recurrence
+/// is ~3.2x-4.6x faster than WY (`14.97ms` vs `47.58ms`/`69.21ms` at M=576) with zero
+/// intermediate global scratch traffic and bit-exact parity with decode.
+pub fn useGdnChunkWy(cu_count: u32, h_v: u32, m_tokens: u32) bool {
+    _ = cu_count;
+    _ = h_v;
+    _ = m_tokens;
+    return false;
+}
+
+/// Selects chunk tile `BT` (16 or 32) for chunkwise WY GDN prep/scan from CU count,
+/// local value-head count, and token count. Uses `BT=32` once `h_v * ceil(m / 32) >= 2 * cu_count`.
+pub fn chooseGdnChunkBt(cu_count: u32, h_v: u32, m_tokens: u32) u32 {
+    const eff_cu: u32 = if (cu_count > 0) cu_count else 72;
+    const ctas_32: u32 = h_v * ((m_tokens + 31) / 32);
+    if (m_tokens >= 64 and ctas_32 >= eff_cu * 2) return 32;
+    return 16;
+}
+
 test "computeAttnSplits scales with CU count and suppresses split when Q-tiles saturate CUs" {
     // Qwen4 V620 (72 CUs), BR=4, h_kv=2, block_size=16, min_blocks_per_split=4 (64 keys), max_splits=32
     // M=8 -> q_tiles=2, base_ctas=4 < 72, span=2048 (128 blocks): cu_splits=18, work_splits=32 -> 18
@@ -88,4 +125,25 @@ test "computeAttnSplits scales with CU count and suppresses split when Q-tiles s
     try std.testing.expectEqual(@as(u32, 1), computeAttnSplits(72, 8, 4, 2, 96, 16, 4, 32));
     // Target 2 waves doubles target CTAs
     try std.testing.expectEqual(@as(u32, 18), computeAttnSplitsWithTarget(72, 16, 4, 2, 2048, 16, 4, 32, 2));
+}
+
+test "GDN chunkwise heuristics adapt cleanly across V620, XTX, and TP=2" {
+    // V620 (72 CUs), channels=8192 (gx=16) -> target_gy=18
+    try std.testing.expectEqual(@as(u32, 1), computeGdnConvChunkT(72, 8192, 1));
+    try std.testing.expectEqual(@as(u32, 4), computeGdnConvChunkT(72, 8192, 32));
+    try std.testing.expectEqual(@as(u32, 15), computeGdnConvChunkT(72, 8192, 256));
+    try std.testing.expectEqual(@as(u32, 32), computeGdnConvChunkT(72, 8192, 1024));
+    // XTX (96 CUs), channels=8192 (gx=16) -> target_gy=24 -> smaller chunk_t for more CTAs
+    try std.testing.expectEqual(@as(u32, 11), computeGdnConvChunkT(96, 8192, 256));
+
+    // Chunk BT selection: V620 (72 CUs), h_v=32 -> BT=16 at M=128 (128 CTAs < 144), BT=32 at M=256 (256 CTAs >= 144)
+    try std.testing.expectEqual(@as(u32, 16), chooseGdnChunkBt(72, 32, 128));
+    try std.testing.expectEqual(@as(u32, 32), chooseGdnChunkBt(72, 32, 256));
+    // XTX (96 CUs), h_v=32 -> BT=16 at M=160 (160 CTAs < 192), BT=32 at M=192 (192 CTAs >= 192)
+    try std.testing.expectEqual(@as(u32, 16), chooseGdnChunkBt(96, 32, 160));
+    try std.testing.expectEqual(@as(u32, 32), chooseGdnChunkBt(96, 32, 192));
+    // TP=2 (h_v=16) on V620 -> stays at BT=16 up to M=256 (128 CTAs < 144)
+    try std.testing.expectEqual(@as(u32, 16), chooseGdnChunkBt(72, 16, 256));
+    try std.testing.expectEqual(@as(u32, 32), chooseGdnChunkBt(72, 16, 288));
+    try std.testing.expect(!useGdnChunkWy(72, 32, 576));
 }

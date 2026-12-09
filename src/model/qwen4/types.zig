@@ -28,6 +28,10 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4QsaAttnReduceArgs) != 48) @compileError("Hix2Qwen4QsaAttnReduceArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4GdnRecurrenceBatchedArgs) != 144) @compileError("Hix2Qwen4GdnRecurrenceBatchedArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4GdnRecNormGateFwhtArgs) != 200) @compileError("Hix2Qwen4GdnRecNormGateFwhtArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4GdnConvSilu2dArgs) != 48) @compileError("Hix2Qwen4GdnConvSilu2dArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4GdnConvStateCommitArgs) != 32) @compileError("Hix2Qwen4GdnConvStateCommitArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4GdnChunkPrepArgs) != 112) @compileError("Hix2Qwen4GdnChunkPrepArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4GdnChunkScanArgs) != 80) @compileError("Hix2Qwen4GdnChunkScanArgs size mismatch");
 }
 
 pub const q_pipe = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
@@ -107,12 +111,18 @@ pub const Qwen4Kernels = struct {
     ple_kv_proj: hal.KernelDesc,
     // GDN
     gdn_conv_silu: hal.KernelDesc,
+    gdn_conv_silu_2d: hal.KernelDesc,
+    gdn_conv_state_commit: hal.KernelDesc,
     gdn_step: hal.KernelDesc,
     gdn_recurrence: hal.KernelDesc,
     gdn_recurrence_batched: hal.KernelDesc,
     gdn_norm_gate: hal.KernelDesc,
     gdn_norm_gate_fwht: hal.KernelDesc,
     gdn_rec_norm_gate_fwht: hal.KernelDesc,
+    gdn_chunk_prep_16: hal.KernelDesc,
+    gdn_chunk_prep_32: hal.KernelDesc,
+    gdn_chunk_scan_16: hal.KernelDesc,
+    gdn_chunk_scan_32: hal.KernelDesc,
     // QSA
     qsa_prep: hal.KernelDesc,
     qsa_idx_prep: hal.KernelDesc,
@@ -211,12 +221,18 @@ pub fn loadQwen4KernelsForDev(
         .ple_conv_update_state = try device.getKernel(ple_mod, "hix2_qwen4_ple_conv_update_state_f16"),
         .ple_kv_proj = try device.getKernel(ple_mod, "hix2_qwen4_ple_kv_proj_f16"),
         .gdn_conv_silu = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_conv_silu_f16"),
+        .gdn_conv_silu_2d = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_conv_silu_2d_f16"),
+        .gdn_conv_state_commit = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_conv_state_commit_f16"),
         .gdn_step = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_step_f32"),
         .gdn_recurrence = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_recurrence_f32"),
         .gdn_recurrence_batched = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_recurrence_batched_f32"),
         .gdn_norm_gate = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_norm_gate_f16"),
         .gdn_norm_gate_fwht = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_norm_gate_fwht_i8"),
         .gdn_rec_norm_gate_fwht = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_rec_norm_gate_fwht_i8"),
+        .gdn_chunk_prep_16 = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_chunk_prep_16_f32"),
+        .gdn_chunk_prep_32 = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_chunk_prep_32_f32"),
+        .gdn_chunk_scan_16 = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_chunk_scan_16_f32"),
+        .gdn_chunk_scan_32 = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_chunk_scan_32_f32"),
         .qsa_prep = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_prep_f16"),
         .qsa_idx_prep = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_prep_f16"),
         .qsa_idx_prep_prefill = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_prep_prefill_f16"),
