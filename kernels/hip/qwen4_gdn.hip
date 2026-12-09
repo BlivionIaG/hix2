@@ -1044,46 +1044,21 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunk
         }
         __syncthreads();
 
-        for (uint32_t t0 = 0u; t0 < c_len; t0 += 2u) {
-            if (t0 + 2u <= c_len) {
-                const f32x4 w0a = *reinterpret_cast<const f32x4*>(&s_mat[t0 + 0u][k_off + 0u]);
-                const f32x4 w1a = *reinterpret_cast<const f32x4*>(&s_mat[t0 + 0u][k_off + 4u]);
-                const f32x4 w2a = *reinterpret_cast<const f32x4*>(&s_mat[t0 + 0u][k_off + 8u]);
-                const f32x4 w3a = *reinterpret_cast<const f32x4*>(&s_mat[t0 + 0u][k_off + 12u]);
-                float d0 = s0[0] * w0a[0] + s0[1] * w0a[1] + s0[2] * w0a[2] + s0[3] * w0a[3] +
-                           s1[0] * w1a[0] + s1[1] * w1a[1] + s1[2] * w1a[2] + s1[3] * w1a[3] +
-                           s2[0] * w2a[0] + s2[1] * w2a[1] + s2[2] * w2a[2] + s2[3] * w2a[3] +
-                           s3[0] * w3a[0] + s3[1] * w3a[1] + s3[2] * w3a[2] + s3[3] * w3a[3];
-                const f32x4 w0b = *reinterpret_cast<const f32x4*>(&s_mat[t0 + 1u][k_off + 0u]);
-                const f32x4 w1b = *reinterpret_cast<const f32x4*>(&s_mat[t0 + 1u][k_off + 4u]);
-                const f32x4 w2b = *reinterpret_cast<const f32x4*>(&s_mat[t0 + 1u][k_off + 8u]);
-                const f32x4 w3b = *reinterpret_cast<const f32x4*>(&s_mat[t0 + 1u][k_off + 12u]);
-                float d1 = s0[0] * w0b[0] + s0[1] * w0b[1] + s0[2] * w0b[2] + s0[3] * w0b[3] +
-                           s1[0] * w1b[0] + s1[1] * w1b[1] + s1[2] * w1b[2] + s1[3] * w1b[3] +
-                           s2[0] * w2b[0] + s2[1] * w2b[1] + s2[2] * w2b[2] + s2[3] * w2b[3] +
-                           s3[0] * w3b[0] + s3[1] * w3b[1] + s3[2] * w3b[2] + s3[3] * w3b[3];
-                d0 += hix2_shfl_xor_f32<4>(d0); d1 += hix2_shfl_xor_f32<4>(d1);
-                d0 += hix2_shfl_xor_f32<2>(d0); d1 += hix2_shfl_xor_f32<2>(d1);
-                d0 += hix2_shfl_xor_f32<1>(d0); d1 += hix2_shfl_xor_f32<1>(d1);
-                if (k_grp == 0u) {
-                    s_uv[t0 + 0u][j_loc] -= d0;
-                    s_uv[t0 + 1u][j_loc] -= d1;
-                }
-            } else {
-                const f32x4 w0 = *reinterpret_cast<const f32x4*>(&s_mat[t0][k_off + 0u]);
-                const f32x4 w1 = *reinterpret_cast<const f32x4*>(&s_mat[t0][k_off + 4u]);
-                const f32x4 w2 = *reinterpret_cast<const f32x4*>(&s_mat[t0][k_off + 8u]);
-                const f32x4 w3 = *reinterpret_cast<const f32x4*>(&s_mat[t0][k_off + 12u]);
-                float d = s0[0] * w0[0] + s0[1] * w0[1] + s0[2] * w0[2] + s0[3] * w0[3] +
-                          s1[0] * w1[0] + s1[1] * w1[1] + s1[2] * w1[2] + s1[3] * w1[3] +
-                          s2[0] * w2[0] + s2[1] * w2[1] + s2[2] * w2[2] + s2[3] * w2[3] +
-                          s3[0] * w3[0] + s3[1] * w3[1] + s3[2] * w3[2] + s3[3] * w3[3];
-                d += hix2_shfl_xor_f32<4>(d);
-                d += hix2_shfl_xor_f32<2>(d);
-                d += hix2_shfl_xor_f32<1>(d);
-                if (k_grp == 0u) {
-                    s_uv[t0][j_loc] -= d;
-                }
+        #pragma nounroll
+        for (uint32_t t0 = 0u; t0 < c_len; ++t0) {
+            const f32x4 w0 = *reinterpret_cast<const f32x4*>(&s_mat[t0][k_off + 0u]);
+            const f32x4 w1 = *reinterpret_cast<const f32x4*>(&s_mat[t0][k_off + 4u]);
+            const f32x4 w2 = *reinterpret_cast<const f32x4*>(&s_mat[t0][k_off + 8u]);
+            const f32x4 w3 = *reinterpret_cast<const f32x4*>(&s_mat[t0][k_off + 12u]);
+            float d = s0[0] * w0[0] + s0[1] * w0[1] + s0[2] * w0[2] + s0[3] * w0[3] +
+                      s1[0] * w1[0] + s1[1] * w1[1] + s1[2] * w1[2] + s1[3] * w1[3] +
+                      s2[0] * w2[0] + s2[1] * w2[1] + s2[2] * w2[2] + s2[3] * w2[3] +
+                      s3[0] * w3[0] + s3[1] * w3[1] + s3[2] * w3[2] + s3[3] * w3[3];
+            d += hix2_shfl_xor_f32<4>(d);
+            d += hix2_shfl_xor_f32<2>(d);
+            d += hix2_shfl_xor_f32<1>(d);
+            if (k_grp == 0u) {
+                s_uv[t0][j_loc] -= d;
             }
         }
         __syncthreads();
@@ -1096,49 +1071,22 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunk
         }
         __syncthreads();
 
-        for (uint32_t t0 = 0u; t0 < c_len; t0 += 2u) {
-            if (t0 + 2u <= c_len) {
-                const f32x4 q0a = *reinterpret_cast<const f32x4*>(&s_mat[t0 + 0u][k_off + 0u]);
-                const f32x4 q1a = *reinterpret_cast<const f32x4*>(&s_mat[t0 + 0u][k_off + 4u]);
-                const f32x4 q2a = *reinterpret_cast<const f32x4*>(&s_mat[t0 + 0u][k_off + 8u]);
-                const f32x4 q3a = *reinterpret_cast<const f32x4*>(&s_mat[t0 + 0u][k_off + 12u]);
-                float d0 = s0[0] * q0a[0] + s0[1] * q0a[1] + s0[2] * q0a[2] + s0[3] * q0a[3] +
-                           s1[0] * q1a[0] + s1[1] * q1a[1] + s1[2] * q1a[2] + s1[3] * q1a[3] +
-                           s2[0] * q2a[0] + s2[1] * q2a[1] + s2[2] * q2a[2] + s2[3] * q2a[3] +
-                           s3[0] * q3a[0] + s3[1] * q3a[1] + s3[2] * q3a[2] + s3[3] * q3a[3];
-                const f32x4 q0b = *reinterpret_cast<const f32x4*>(&s_mat[t0 + 1u][k_off + 0u]);
-                const f32x4 q1b = *reinterpret_cast<const f32x4*>(&s_mat[t0 + 1u][k_off + 4u]);
-                const f32x4 q2b = *reinterpret_cast<const f32x4*>(&s_mat[t0 + 1u][k_off + 8u]);
-                const f32x4 q3b = *reinterpret_cast<const f32x4*>(&s_mat[t0 + 1u][k_off + 12u]);
-                float d1 = s0[0] * q0b[0] + s0[1] * q0b[1] + s0[2] * q0b[2] + s0[3] * q0b[3] +
-                           s1[0] * q1b[0] + s1[1] * q1b[1] + s1[2] * q1b[2] + s1[3] * q1b[3] +
-                           s2[0] * q2b[0] + s2[1] * q2b[1] + s2[2] * q2b[2] + s2[3] * q2b[3] +
-                           s3[0] * q3b[0] + s3[1] * q3b[1] + s3[2] * q3b[2] + s3[3] * q3b[3];
-                d0 += hix2_shfl_xor_f32<4>(d0); d1 += hix2_shfl_xor_f32<4>(d1);
-                d0 += hix2_shfl_xor_f32<2>(d0); d1 += hix2_shfl_xor_f32<2>(d1);
-                d0 += hix2_shfl_xor_f32<1>(d0); d1 += hix2_shfl_xor_f32<1>(d1);
-                if (k_grp == 0u) {
-                    const uint64_t tok0 = (static_cast<uint64_t>(c_start + t0) * args.num_v_heads + hv) * 128u + j;
-                    const uint64_t tok_step = static_cast<uint64_t>(args.num_v_heads) * 128u;
-                    y_raw_base[tok0 + 0ull * tok_step] = s_oi[t0 + 0u][j_loc] + d0;
-                    y_raw_base[tok0 + 1ull * tok_step] = s_oi[t0 + 1u][j_loc] + d1;
-                }
-            } else {
-                const f32x4 q0 = *reinterpret_cast<const f32x4*>(&s_mat[t0][k_off + 0u]);
-                const f32x4 q1 = *reinterpret_cast<const f32x4*>(&s_mat[t0][k_off + 4u]);
-                const f32x4 q2 = *reinterpret_cast<const f32x4*>(&s_mat[t0][k_off + 8u]);
-                const f32x4 q3 = *reinterpret_cast<const f32x4*>(&s_mat[t0][k_off + 12u]);
-                float d = s0[0] * q0[0] + s0[1] * q0[1] + s0[2] * q0[2] + s0[3] * q0[3] +
-                          s1[0] * q1[0] + s1[1] * q1[1] + s1[2] * q1[2] + s1[3] * q1[3] +
-                          s2[0] * q2[0] + s2[1] * q2[1] + s2[2] * q2[2] + s2[3] * q2[3] +
-                          s3[0] * q3[0] + s3[1] * q3[1] + s3[2] * q3[2] + s3[3] * q3[3];
-                d += hix2_shfl_xor_f32<4>(d);
-                d += hix2_shfl_xor_f32<2>(d);
-                d += hix2_shfl_xor_f32<1>(d);
-                if (k_grp == 0u) {
-                    y_raw_base[(static_cast<uint64_t>(c_start + t0) * args.num_v_heads + hv) * 128u + j] =
-                        s_oi[t0][j_loc] + d;
-                }
+        #pragma nounroll
+        for (uint32_t t0 = 0u; t0 < c_len; ++t0) {
+            const f32x4 q0 = *reinterpret_cast<const f32x4*>(&s_mat[t0][k_off + 0u]);
+            const f32x4 q1 = *reinterpret_cast<const f32x4*>(&s_mat[t0][k_off + 4u]);
+            const f32x4 q2 = *reinterpret_cast<const f32x4*>(&s_mat[t0][k_off + 8u]);
+            const f32x4 q3 = *reinterpret_cast<const f32x4*>(&s_mat[t0][k_off + 12u]);
+            float d = s0[0] * q0[0] + s0[1] * q0[1] + s0[2] * q0[2] + s0[3] * q0[3] +
+                      s1[0] * q1[0] + s1[1] * q1[1] + s1[2] * q1[2] + s1[3] * q1[3] +
+                      s2[0] * q2[0] + s2[1] * q2[1] + s2[2] * q2[2] + s2[3] * q2[3] +
+                      s3[0] * q3[0] + s3[1] * q3[1] + s3[2] * q3[2] + s3[3] * q3[3];
+            d += hix2_shfl_xor_f32<4>(d);
+            d += hix2_shfl_xor_f32<2>(d);
+            d += hix2_shfl_xor_f32<1>(d);
+            if (k_grp == 0u) {
+                y_raw_base[(static_cast<uint64_t>(c_start + t0) * args.num_v_heads + hv) * 128u + j] =
+                    s_oi[t0][j_loc] + d;
             }
         }
         __syncthreads();
@@ -1156,6 +1104,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunk
         s1 *= dec_c;
         s2 *= dec_c;
         s3 *= dec_c;
+        #pragma nounroll
         for (uint32_t t = 0u; t < c_len; ++t) {
             const float ut = s_uv[t][j_loc];
             const f32x4 k0 = *reinterpret_cast<const f32x4*>(&s_mat[t][k_off + 0u]);
