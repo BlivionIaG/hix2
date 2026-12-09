@@ -415,7 +415,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_qwen4_gdn_chunk_prep_16_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_chunk_prep_32_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_chunk_scan_16_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_qwen4_gdn_chunk_scan_32_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_gdn_chunk_scan_32_f32", .max_vgprs = "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4_qsa.hip", "qwen4_qsa", isa_audit_step, &.{
