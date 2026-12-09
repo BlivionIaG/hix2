@@ -567,9 +567,13 @@ fn buildAllHipModulesForArch(
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/hi2_prefill_a8.hip", "hi2_prefill_a8", isa_audit_step, &.{
         .{ .name = "hix2_moe_router_topk8_prefill", .max_vgprs = "48" },
-        .{ .name = "hix2_moe_sort_tiles_prefill", .max_vgprs = "48" },
+        .{ .name = "hix2_moe_router_logits_prefill", .max_vgprs = "48" },
+        .{ .name = "hix2_moe_router_logits_bm64_prefill", .max_vgprs = "48" },
+        .{ .name = "hix2_moe_router_select_prefill", .max_vgprs = "48" },
+        .{ .name = "hix2_moe_sort_tiles_prefill", .max_vgprs = "64" },
         .{ .name = "hix2_moe_fwht_i8_prefill", .max_vgprs = "64" },
         .{ .name = "hix2_moe_prefill_a8_v8", .max_vgprs = "256", .require_insns = if (is_rdna3) &.{ WMMA_IU8, "v_perm_b32" } else &.{ DOT4_I8, "v_perm_b32" } },
+        .{ .name = "hix2_moe_prefill_a8_bm16", .max_vgprs = "128", .require_insns = if (is_rdna3) &.{ WMMA_IU8, "v_perm_b32" } else &.{ DOT4_I8, "v_perm_b32" } },
     });
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/hi2_prefill_a16.hip", "hi2_prefill_a16", isa_audit_step, &.{
@@ -591,6 +595,8 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_attn_res_prefill", .max_vgprs = "64" },
         .{ .name = "hix2_msg_gate_prep_prefill", .max_vgprs = "32" },
         .{ .name = "hix2_msg_gate_mix_norm_prefill", .max_vgprs = "48" },
+        .{ .name = "hix2_msg_gate_mix_gv_prefill", .max_vgprs = "48" },
+        .{ .name = "hix2_msg_gate_norm_f16_prefill", .max_vgprs = "48" },
         .{ .name = "hix2_sconv_residual_prefill", .max_vgprs = "48" },
         .{ .name = "hix2_sconv_residual_f32_prefill", .max_vgprs = "48" },
         .{ .name = "hix2_sconv_state_commit_f16", .max_vgprs = "32" },
