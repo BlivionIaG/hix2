@@ -13,10 +13,8 @@ Serves **Inkling-2-Mini**, **Qwen4**, and **LFM3-Omni** over OpenAI- and Anthrop
 
 ## Architecture
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hix2-architecture-dark.svg">
-  <img src="docs/assets/hix2-architecture-light.svg" width="1060" alt="hix2 architecture. OpenAI and Anthropic clients reach the io_uring HTTP server, which owns the OpenAI/Anthropic adapter and feeds the continuous batch engine. The engine works with the RadixTree prefix cache, paged KV cache, DSpark speculator, P2P TP group and eBPF KFD watchdog, then the KFD AQL device HAL dispatches Wave32 .hsaco kernels and VCN JPEG/MJPEG media decode inside one process with no ROCm runtime.">
-</picture>
+![hix2 architecture: OpenAI/Anthropic clients reach the io_uring HTTP server and continuous batch engine, which own the RadixTree and paged KV caches, DSpark speculator, P2P TP group and eBPF KFD watchdog before the KFD AQL device HAL dispatches Wave32 .hsaco kernels and VCN media decode in one process without ROCm](docs/assets/hix2-architecture-light.svg#gh-light-mode-only)
+![hix2 architecture: OpenAI/Anthropic clients reach the io_uring HTTP server and continuous batch engine, which own the RadixTree and paged KV caches, DSpark speculator, P2P TP group and eBPF KFD watchdog before the KFD AQL device HAL dispatches Wave32 .hsaco kernels and VCN media decode in one process without ROCm](docs/assets/hix2-architecture-dark.svg#gh-dark-mode-only)
 
 The full component map, including the eBPF watchdog, weight loader, prefix and KV caches, speculator and media path. Execution sequences are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
