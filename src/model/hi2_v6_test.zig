@@ -88,17 +88,52 @@ fn buildSynthV6Slices(
         const cid = tile_cid[ti];
         const w0 = tile_off[ti];
         const w1 = tile_off[ti + 1];
-        for (w0..w1) |wi| {
-            if (cid == hi2_v6.PLAIN8_CODE_ID) {
+        if (cid == hi2_v6.PLAIN8_CODE_ID) {
+            for (w0..w1) |wi| {
                 var pw: u32 = 0;
                 for (0..4) |bi| {
                     const sv: i8 = @intCast(@as(i32, @intCast(xs32(&rng) % 121)) - 60);
                     pw |= @as(u32, @as(u8, @bitCast(sv))) << @intCast(bi * 8);
                 }
                 codes[wi] = pw;
-            } else {
-                codes[wi] = xs32(&rng);
             }
+        } else if (cid == hi2_v6.PLAIN6_CODE_ID) {
+            for (0..16) |r| {
+                var u: [4]u32 = undefined;
+                for (0..4) |p| {
+                    var packed_u: u32 = 0;
+                    for (0..4) |bi| {
+                        const qv: u32 = (xs32(&rng) % 63) + 1; // [1..63], avoids 0 (-32 sentinel)
+                        packed_u |= qv << @intCast(bi * 8);
+                    }
+                    u[p] = packed_u;
+                }
+                codes[w0 + r * 3 + 0] = u[0] | ((u[1] & 0x03030303) << 6);
+                codes[w0 + r * 3 + 1] = ((u[1] >> 2) & 0x0F0F0F0F) | ((u[2] & 0x0F0F0F0F) << 4);
+                codes[w0 + r * 3 + 2] = ((u[2] >> 4) & 0x03030303) | (u[3] << 2);
+            }
+        } else if (cid == hi2_v6.PLAIN7_CODE_ID) {
+            for (0..8) |g| {
+                var u: [8]u32 = undefined;
+                for (0..8) |p| {
+                    var packed_u: u32 = 0;
+                    for (0..4) |bi| {
+                        const qv: u32 = (xs32(&rng) % 127) + 1; // [1..127], avoids 0 (-64 sentinel)
+                        packed_u |= qv << @intCast(bi * 8);
+                    }
+                    u[p] = packed_u;
+                }
+                const b = w0 + g * 7;
+                codes[b + 0] = u[0] | ((u[1] & 0x01010101) << 7);
+                codes[b + 1] = ((u[1] >> 1) & 0x3F3F3F3F) | ((u[2] & 0x03030303) << 6);
+                codes[b + 2] = ((u[2] >> 2) & 0x1F1F1F1F) | ((u[3] & 0x07070707) << 5);
+                codes[b + 3] = ((u[3] >> 3) & 0x0F0F0F0F) | ((u[4] & 0x0F0F0F0F) << 4);
+                codes[b + 4] = ((u[4] >> 4) & 0x07070707) | ((u[5] & 0x1F1F1F1F) << 3);
+                codes[b + 5] = ((u[5] >> 5) & 0x03030303) | ((u[6] & 0x3F3F3F3F) << 2);
+                codes[b + 6] = ((u[6] >> 6) & 0x01010101) | (u[7] << 1);
+            }
+        } else {
+            for (w0..w1) |wi| codes[wi] = xs32(&rng);
         }
     }
 
