@@ -16,6 +16,7 @@ const lfm3_engine = @import("../model/lfm3/engine.zig");
 const qwen4_runner = @import("../model/qwen4/runner.zig");
 const qwen4_e2e_test = @import("../model/qwen4/e2e_test.zig");
 const backend_mod = @import("../model/backend.zig");
+const spec = @import("../spec/spec.zig");
 const io_uring_http = @import("../server/io_uring_http.zig");
 const continuous_batch = @import("../model/inkling2/engine.zig");
 const inkling2_engine_bench = @import("../model/inkling2/engine_bench.zig");
@@ -439,6 +440,8 @@ pub const CommonServeOpts = struct {
     max_active_seqs: usize,
     ram_budget_mb: usize = 0,
     spill_dir: ?[]const u8 = null,
+    speculator_mode: spec.SpeculatorMode = .auto,
+    mtp_model_spec: ?[]const u8 = null,
     serve_host: []const u8,
     serve_port: u16,
     run_test_server: bool,
@@ -472,9 +475,23 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     }
     const q4_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 131_072), c.active_model_cfg.max_position_embeddings));
     const q4_probe_chunk: u32 = 256;
-    const q4_est_full = try qwen4_runner.estimateServingVramFromPackTp(c.allocator, pfp, q4_max_seq, q4_probe_chunk, 0, opts.kv_cache_mode, c.tp_world);
-    const q4_est_512 = try qwen4_runner.estimateServingVramFromPackTp(c.allocator, pfp, q4_max_seq, 512, 0, opts.kv_cache_mode, c.tp_world);
-    const q4_est_off = try qwen4_runner.estimateServingVramFromPackTp(c.allocator, pfp, q4_max_seq, q4_probe_chunk, 1, opts.kv_cache_mode, c.tp_world);
+    const want_q4_mtp: bool = (c.speculator_mode == .auto or c.speculator_mode == .mtp) and
+        (c.mtp_model_spec != null or try qwen4_runner.weights.packHasMtp(c.allocator, pfp));
+    if (c.speculator_mode == .dflash2) {
+        try out.print("Error: --speculator dflash2 is not yet implemented for qwen4_moe (use auto, mtp, or none)\n", .{});
+        return error.UnsupportedSpeculator;
+    }
+    if (c.speculator_mode == .dspark) {
+        try out.print("Error: --speculator dspark is only supported on Inkling-2-Mini (use auto, mtp, or none on qwen4_moe)\n", .{});
+        return error.UnsupportedSpeculator;
+    }
+    if (c.speculator_mode == .mtp and !want_q4_mtp) {
+        try out.print("Error: --speculator mtp requested but pack has no mtp.* entries and --mtp-model was not supplied\n", .{});
+        return error.MissingMtpWeights;
+    }
+    const q4_est_full = try qwen4_runner.weights.estimateServingVramFromPackTpWithSpec(c.allocator, pfp, q4_max_seq, q4_probe_chunk, 0, opts.kv_cache_mode, c.tp_world, want_q4_mtp);
+    const q4_est_512 = try qwen4_runner.weights.estimateServingVramFromPackTpWithSpec(c.allocator, pfp, q4_max_seq, 512, 0, opts.kv_cache_mode, c.tp_world, want_q4_mtp);
+    const q4_est_off = try qwen4_runner.weights.estimateServingVramFromPackTpWithSpec(c.allocator, pfp, q4_max_seq, q4_probe_chunk, 1, opts.kv_cache_mode, c.tp_world, want_q4_mtp);
     const q4_per_tok_scratch: u64 = (q4_est_512.scratch_bytes -| q4_est_full.scratch_bytes) / 256;
     const q4_base_scratch: u64 = q4_est_full.scratch_bytes -| (256 * q4_per_tok_scratch);
     const off_weights = q4_est_off.weights_bytes -| (1024 * 1024);
@@ -561,6 +578,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .moe_lookahead = true,
         .enable_graphs = true,
         .enable_megakernel = true,
+        .speculator_mode = c.speculator_mode,
+        .mtp_model_path = c.mtp_model_spec,
     }, c.tp_world, c.topo, c.gpu_ids, null);
     defer q4_eng.deinit();
     if (q4_eng.vision != null) {
@@ -578,7 +597,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                 const integ = ebpf_monitor.checkHostIntegrity(null, false);
                 const vm_t = ebpf_monitor.snapshotTelemetry(cmn.io, cmn.allocator);
                 try w.print(
-                    "[hix2-serve] arch=qwen4_moe model={s} tp={d} layers={d} max_seq_len={d} chunk={d} max_seqs={d} kv={s} ple_storage={s} moe_offload_vram_mb={d} megakernel={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
+                    "[hix2-serve] arch=qwen4_moe model={s} tp={d} layers={d} max_seq_len={d} chunk={d} max_seqs={d} kv={s} ple_storage={s} moe_offload_vram_mb={d} megakernel={} speculator={s} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
                     .{
                         cmn.served_model_name,
                         cmn.tp_world,
@@ -590,6 +609,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                         @tagName(eng_ptr.w.ple_storage),
                         eng_ptr.cfg.moe_offload_vram_mb,
                         eng_ptr.mega_worker != null,
+                        if (eng_ptr.mtp != null) "mtp" else "none",
                         integ.memlock_unlimited,
                         integ.compact_unevictable_allowed,
                         vm_t.evicted_ms,
@@ -801,7 +821,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .rank0_vram_bytes = min_vram_bytes,
         .gpu_mem_utilization = c.gpu_mem_util,
         .kv_mode = opts.kv_cache_mode,
-        .speculator_mode = .auto,
+        .speculator_mode = c.speculator_mode,
         .max_active_seqs = c.max_active_seqs,
         .explicit_max_seq_len = c.max_seq_len_opt,
         .moe_offload_vram_mb = offload_plan.moe_offload_vram_mb,
@@ -842,7 +862,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .kv_mode = opts.kv_cache_mode,
         .dense_mode = .auto,
         .moe_prefill_act = opts.moe_prefill_act,
-        .speculator_mode = .auto,
+        .speculator_mode = c.speculator_mode,
         .vcn_mode = .auto,
         .enable_megakernel = true,
         .enable_graphs = true,

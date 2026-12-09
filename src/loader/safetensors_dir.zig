@@ -137,15 +137,15 @@ pub const SafetensorsDir = struct {
     }
 
     pub fn getTensor(self: *SafetensorsDir, name: []const u8) !?LookupResult {
+        if (self.mtp_file) |*mf| {
+            if (mf.getTensor(name)) |tm| {
+                return .{ .meta = tm, .bytes = mf.tensorBytes(tm) };
+            }
+        }
         if (self.key_to_shard.get(name)) |shard_idx| {
             const sf = try self.openShard(shard_idx);
             if (sf.getTensor(name)) |tm| {
                 return .{ .meta = tm, .bytes = sf.tensorBytes(tm) };
-            }
-        }
-        if (self.mtp_file) |*mf| {
-            if (mf.getTensor(name)) |tm| {
-                return .{ .meta = tm, .bytes = mf.tensorBytes(tm) };
             }
         }
         return null;
@@ -215,3 +215,45 @@ pub fn loadTensorAsF16U16(allocator: std.mem.Allocator, dir: *SafetensorsDir, na
         else => error.UnsupportedDType,
     };
 }
+
+/// Unified lookup wrapper for either a standalone `.safetensors` file (e.g. `mtp.safetensors`)
+/// or a full checkpoint directory (`SafetensorsDir`).
+pub const MtpTensorSource = union(enum) {
+    file: st.SafetensorsFile,
+    dir: SafetensorsDir,
+
+    pub fn open(allocator: std.mem.Allocator, path: []const u8) !MtpTensorSource {
+        if (std.mem.endsWith(u8, path, ".safetensors")) {
+            return .{ .file = try st.SafetensorsFile.open(allocator, path) };
+        }
+        return .{ .dir = try SafetensorsDir.open(allocator, path) };
+    }
+
+    pub fn deinit(self: *MtpTensorSource) void {
+        switch (self.*) {
+            .file => |*f| f.deinit(),
+            .dir => |*d| d.deinit(),
+        }
+    }
+
+    pub fn getTensor(self: *MtpTensorSource, name: []const u8) !?SafetensorsDir.LookupResult {
+        return switch (self.*) {
+            .file => |*f| if (f.getTensor(name)) |tm| .{ .meta = tm, .bytes = f.tensorBytes(tm) } else null,
+            .dir => |*d| try d.getTensor(name),
+        };
+    }
+
+    pub fn loadTensorAsF16U16(self: *MtpTensorSource, allocator: std.mem.Allocator, name: []const u8) ![]u16 {
+        const res = (try self.getTensor(name)) orelse return error.MissingRequiredTensor;
+        return switch (res.meta.dtype) {
+            .f16 => blk: {
+                if (res.bytes.len % 2 != 0) return error.InvalidTensorSize;
+                const out = try allocator.alloc(u16, res.bytes.len / 2);
+                @memcpy(std.mem.sliceAsBytes(out), res.bytes);
+                break :blk out;
+            },
+            .bf16 => try util.common.bf16BytesToF16(allocator, res.bytes),
+            else => error.UnsupportedDType,
+        };
+    }
+};

@@ -7,6 +7,7 @@ const pack_qwen4_test = @import("pack_test.zig");
 const tokenizer_mod = @import("../../loader/tokenizer.zig");
 const io_uring_http = @import("../../server/io_uring_http.zig");
 const KvPagerMod = @import("../../mem/kv_pager.zig");
+const spec = @import("../../spec/spec.zig");
 const runner = @import("runner.zig");
 
 const Qwen4Engine = runner.Qwen4Engine;
@@ -1047,6 +1048,74 @@ pub fn runTestQwen4E2E(
             .{ total_hits, total_misses, total_evictions, total_warmups, total_blits },
         );
     }
+
+    // 12. Qwen4 MTP Speculative Decoding Parity & State Rollback (HI2 v5 packed + HI2 v6 --mtp-model override)
+    {
+        const mtp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_q4_mtp_e2e");
+        defer {
+            inline for (.{ "config.json", "model.safetensors", "mtp.safetensors", "model.hix2pack" }) |fname| {
+                if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ mtp_dir, fname }, 0)) |p| {
+                    defer allocator.free(p);
+                    _ = linux.unlink(p.ptr);
+                } else |_| {}
+            }
+            if (allocator.allocSentinel(u8, mtp_dir.len, 0)) |dz| {
+                defer allocator.free(dz);
+                @memcpy(dz, mtp_dir);
+                _ = linux.rmdir(dz.ptr);
+            } else |_| {}
+            allocator.free(mtp_dir);
+        }
+        const v6_pack_path = try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{mtp_dir});
+        defer allocator.free(v6_pack_path);
+        const mtp_st_path = try std.fmt.allocPrint(allocator, "{s}/mtp.safetensors", .{mtp_dir});
+        defer allocator.free(mtp_st_path);
+
+        try pack_qwen4_test.writeSyntheticQwen4V6Safetensors(allocator, mtp_dir, 128, 256, 16, 4);
+        _ = try pack_qwen4.packQwen4CheckpointAtomicOpts(allocator, mtp_dir, v6_pack_path, false, out);
+        try pack_qwen4_test.writeSyntheticQwen4MtpSafetensors(allocator, mtp_dir, "mtp.safetensors", 256, 16, 0x6421);
+
+        var eng_v6_ref = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, v6_pack_path, .{
+            .max_seq_len = 128,
+            .max_chunk = 16,
+            .max_active_seqs = 2,
+            .served_model_name = "qwen4-v6-none",
+            .ple_storage = .ram,
+            .speculator_mode = .none,
+        });
+        defer eng_v6_ref.deinit();
+        if (eng_v6_ref.mtp != null) return error.VerificationFailed;
+
+        var eng_v6_mtp = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, v6_pack_path, .{
+            .max_seq_len = 128,
+            .max_chunk = 16,
+            .max_active_seqs = 2,
+            .served_model_name = "qwen4-v6-mtp",
+            .ple_storage = .ram,
+            .speculator_mode = .mtp,
+            .mtp_model_path = mtp_st_path,
+        });
+        defer eng_v6_mtp.deinit();
+        if (eng_v6_mtp.mtp == null) return error.VerificationFailed;
+
+        var long_prompt: [24]u32 = undefined;
+        for (0..long_prompt.len) |pi| long_prompt[pi] = @intCast((pi * 17 + 5) % 128);
+        const ref_out = try runQwen4PromptAndCollect(allocator, eng_v6_ref, &long_prompt, 24);
+        defer allocator.free(ref_out);
+        const mtp_out = try runQwen4PromptAndCollect(allocator, eng_v6_mtp, &long_prompt, 24);
+        defer allocator.free(mtp_out);
+
+        if (ref_out.len != 24 or mtp_out.len != 24 or !std.mem.eql(u32, ref_out, mtp_out) or eng_v6_mtp.total_spec_steps == 0) {
+            try out.print("[FAIL] qwen4_mtp_e2e_parity: spec_steps={d} ref={any} mtp={any}\n", .{
+                eng_v6_mtp.total_spec_steps, ref_out, mtp_out,
+            });
+            return error.VerificationFailed;
+        }
+        try out.print(
+            "[PASS] qwen4_mtp_e2e_parity (v6+mtp.safetensors chunk16+decode24 exact=24/24, spec_steps={d}, acc={d}/{d})\n",
+            .{ eng_v6_mtp.total_spec_steps, eng_v6_mtp.total_spec_accepted, eng_v6_mtp.total_spec_proposed },
+        );
+    }
     try out.flush();
 }
 
@@ -1207,12 +1276,38 @@ pub fn runRealQwen4SuiteTp(
     gpu_ids: []const u32,
     out: anytype,
 ) !void {
+    return runRealQwen4SuiteTpWithSpec(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, tokenizer_path, max_seq_len, max_chunk, ple_storage, kv_mode, tp_world, topo, gpu_ids, .auto, null, out);
+}
+
+pub fn runRealQwen4SuiteTpWithSpec(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    mem_kind: hal.MemKind,
+    pack_path: []const u8,
+    tokenizer_path: ?[]const u8,
+    max_seq_len: u32,
+    max_chunk: u32,
+    ple_storage: PleStorageMode,
+    kv_mode: KvPagerMod.KvCacheMode,
+    tp_world: u32,
+    topo: ?hal.TopologyInfo,
+    gpu_ids: []const u32,
+    speculator_mode: spec.SpeculatorMode,
+    mtp_model_path: ?[]const u8,
+    out: anytype,
+) !void {
     var eng = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
         .max_seq_len = max_seq_len,
         .max_chunk = max_chunk,
         .max_active_seqs = 2,
         .ple_storage = ple_storage,
         .kv_mode = kv_mode,
+        .speculator_mode = speculator_mode,
+        .mtp_model_path = mtp_model_path,
     }, tp_world, topo, gpu_ids, null);
     defer eng.deinit();
 
@@ -1399,6 +1494,55 @@ pub fn runRealQwen4SuiteTp(
         try out.print("[PASS] real_qwen4_chat (in_tok={d}, out_tok={d}): \"{s}\"\n", .{
             c_ids.len, chat_gen.items.len, chat_out,
         });
+        try out.flush();
+    }
+
+    if (eng.mtp != null) {
+        eng.clearRadixCache();
+        const saved_mega = eng.cfg.enable_megakernel;
+        const saved_mtp = eng.mtp;
+        var base_batch_buf: ?[]u32 = null;
+        defer if (base_batch_buf) |b| allocator.free(b);
+        const ref_tokens: []const u32 = if (eng.mega_worker != null) blk: {
+            eng.mtp = null;
+            eng.cfg.enable_megakernel = false;
+            defer {
+                eng.mtp = saved_mtp;
+                eng.cfg.enable_megakernel = saved_mega;
+            }
+            const b = try runQwen4PromptAndCollect(allocator, eng, p1_ids, @intCast(gen_n));
+            base_batch_buf = b;
+            eng.clearRadixCache();
+            break :blk b;
+        } else gen1;
+
+        eng.total_spec_steps = 0;
+        eng.total_spec_proposed = 0;
+        eng.total_spec_accepted = 0;
+        const t_mtp0 = util.common.nowNs();
+        const mtp_gen1 = try runQwen4PromptAndCollect(allocator, eng, p1_ids, @intCast(gen_n));
+        const t_mtp1 = util.common.nowNs();
+        defer allocator.free(mtp_gen1);
+
+        if (mtp_gen1.len != gen_n or !std.mem.eql(u32, ref_tokens, mtp_gen1)) {
+            try out.print("[FAIL] real_qwen4_mtp_parity: base={any} mtp={any}\n", .{ ref_tokens, mtp_gen1 });
+            return error.VerificationFailed;
+        }
+        const mtp_ms: f64 = @as(f64, @floatFromInt(t_mtp1 - t_mtp0)) / 1.0e6;
+        const mtp_ms_tok: f64 = mtp_ms / @as(f64, @floatFromInt(gen_n));
+        const mtp_tok_s: f64 = 1000.0 / mtp_ms_tok;
+        const alpha: f64 = if (eng.total_spec_proposed > 0)
+            @as(f64, @floatFromInt(eng.total_spec_accepted)) / @as(f64, @floatFromInt(eng.total_spec_proposed))
+        else
+            0.0;
+        const avg_tok_step: f64 = if (eng.total_spec_steps > 0)
+            @as(f64, @floatFromInt(eng.total_spec_accepted + eng.total_spec_steps)) / @as(f64, @floatFromInt(eng.total_spec_steps))
+        else
+            1.0;
+        try out.print(
+            "[PASS] real_qwen4_mtp_parity (exact={d}/{d}, steps={d}, acc={d}/{d}, alpha={d:.3}, tok/step={d:.2}, e2e={d:.2} ms/tok {d:.2} tok/s)\n",
+            .{ mtp_gen1.len, gen_n, eng.total_spec_steps, eng.total_spec_accepted, eng.total_spec_proposed, alpha, avg_tok_step, mtp_ms_tok, mtp_tok_s },
+        );
         try out.flush();
     }
 

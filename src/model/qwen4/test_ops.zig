@@ -3415,6 +3415,187 @@ pub fn runTestQwen4(
     try testQsaMissPlanSuite(allocator, device, q, sig, &k, &arena, out);
     try testMoeAndEmbedSuite(allocator, device, q, sig, &k, &arena, out);
     try testSoftcapArgmaxMultiWgSuite(allocator, device, q, sig, &k, &arena, out);
+    try testMtpKernelsSuite(allocator, device, q, sig, &k, &arena, out);
     try testFourLayerE2E(allocator, device, q, sig, &k, &arena, out);
     try out.flush();
+}
+
+fn testMtpKernelsSuite(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    k: *const Qwen4TestKernels,
+    arena: *arena_mod.VramArena,
+    out: anytype,
+) !void {
+    const H: usize = 2048;
+    const HC: usize = 4;
+    const HCH: usize = HC * H;
+    const m: usize = 3;
+    const top_k: usize = 8;
+    const n_exp: usize = 16;
+    const inter: usize = 256;
+
+    // 1. Full-8192 GemmaRMSNorm + BroadcastAdd + SwiGLU
+    const x_h = try allocator.alloc(u16, m * HCH);
+    defer allocator.free(x_h);
+    const w_h = try allocator.alloc(u16, HCH);
+    defer allocator.free(w_h);
+    const emb_h = try allocator.alloc(u16, m * H);
+    defer allocator.free(emb_h);
+    const out_h = try allocator.alloc(u16, m * HCH);
+    defer allocator.free(out_h);
+    fillDetF16(x_h, 0x9101, 0.25);
+    fillDetF16(w_h, 0x9102, 0.08);
+    fillDetF16(emb_h, 0x9103, 0.20);
+
+    const x_v = try arena.allocUpload(device, std.mem.sliceAsBytes(x_h), 256);
+    const w_v = try arena.allocUpload(device, std.mem.sliceAsBytes(w_h), 256);
+    const emb_v = try arena.allocUpload(device, std.mem.sliceAsBytes(emb_h), 256);
+    const norm_v = try arena.alloc(m * HCH * 2, 256);
+    const badd_v = try arena.alloc(m * HCH * 2, 256);
+
+    const na = abi.Hix2Qwen4MtpGemmaNormArgs{
+        .x_va = x_v.va,
+        .weight_va = w_v.va,
+        .out_va = norm_v.va,
+        .m_tokens = m,
+        .dim = HCH,
+        .eps = 1.0e-6,
+        .pad = 0,
+    };
+    try device.submitKernel(q, k.mtp_gemma_rmsnorm, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&na), sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+    try arena.copyOut(device, std.mem.sliceAsBytes(out_h), norm_v);
+
+    const norm_ref = try allocator.alloc(f64, m * HCH);
+    defer allocator.free(norm_ref);
+    const row_f64 = try allocator.alloc(f64, HCH);
+    defer allocator.free(row_f64);
+    for (0..m) |ti| {
+        for (0..HCH) |ci| row_f64[ci] = util.common.f16BitsToF64(x_h[ti * HCH + ci]);
+        gemmaRmsNormF64(row_f64, w_h, norm_ref[ti * HCH ..][0..HCH], 1.0e-6);
+    }
+    const norm_st = compareF16VsF64(out_h, norm_ref);
+    if (norm_st.exceedsRel(5.0e-3)) {
+        try out.print("[FAIL] qwen4_mtp_gemma_rmsnorm: rel_l2={e:.3}\n", .{norm_st.rel_l2});
+        return error.VerificationFailed;
+    }
+
+    const ba = abi.Hix2Qwen4MtpBroadcastAddArgs{
+        .hidden_proj_va = norm_v.va,
+        .embed_proj_va = emb_v.va,
+        .out_va = badd_v.va,
+        .m_tokens = m,
+        .hidden_size = H,
+        .hc_count = HC,
+        .pad = 0,
+    };
+    try device.submitKernel(q, k.mtp_broadcast_add, .{ (m * HCH + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ba), sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+    try arena.copyOut(device, std.mem.sliceAsBytes(out_h), badd_v);
+    for (0..m) |ti| {
+        for (0..HC) |c| {
+            for (0..H) |j| {
+                const idx = (ti * HC + c) * H + j;
+                norm_ref[idx] = roundF16F64(norm_ref[idx] + util.common.f16BitsToF64(emb_h[ti * H + j]));
+            }
+        }
+    }
+    const ba_st = compareF16VsF64(out_h, norm_ref);
+    if (ba_st.exceedsRel(5.0e-3)) {
+        try out.print("[FAIL] qwen4_mtp_broadcast_add: rel_l2={e:.3}\n", .{ba_st.rel_l2});
+        return error.VerificationFailed;
+    }
+
+    // 2. FP16 MoE gate_up_swiglu + down
+    const moe_m: usize = 2;
+    const pairs: usize = moe_m * top_k;
+    const moe_x = try allocator.alloc(u16, moe_m * H);
+    defer allocator.free(moe_x);
+    const w13 = try allocator.alloc(u16, n_exp * 2 * inter * H);
+    defer allocator.free(w13);
+    const w2 = try allocator.alloc(u16, n_exp * H * inter);
+    defer allocator.free(w2);
+    const rids = try allocator.alloc(u32, pairs);
+    defer allocator.free(rids);
+    const moe_out = try allocator.alloc(u16, pairs * H);
+    defer allocator.free(moe_out);
+
+    fillDetF16(moe_x, 0x9201, 0.0025);
+    fillDetF16(w13, 0x9202, 0.001);
+    fillDetF16(w2, 0x9203, 0.001);
+    for (0..pairs) |pi| rids[pi] = @intCast((pi * 5 + 3) % n_exp);
+
+    const mx_v = try arena.allocUpload(device, std.mem.sliceAsBytes(moe_x), 256);
+    const w13_v = try arena.allocUpload(device, std.mem.sliceAsBytes(w13), 256);
+    const w2_v = try arena.allocUpload(device, std.mem.sliceAsBytes(w2), 256);
+    const rids_v = try arena.allocUpload(device, std.mem.sliceAsBytes(rids), 256);
+    const gu_v = try arena.alloc(pairs * inter * 2, 256);
+    const dn_v = try arena.alloc(pairs * H * 2, 256);
+
+    const gua = abi.Hix2Qwen4MtpMoeGateUpArgs{
+        .x_va = mx_v.va,
+        .w13_va = w13_v.va,
+        .router_ids_va = rids_v.va,
+        .out_va = gu_v.va,
+        .m_tokens = moe_m,
+        .top_k = top_k,
+        .hidden_size = H,
+        .inter_size = inter,
+    };
+    try device.submitKernel(q, k.mtp_moe_gate_up, .{ (inter + 1) / 2, pairs, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gua), sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+    const dna = abi.Hix2Qwen4MtpMoeDownArgs{
+        .x_va = gu_v.va,
+        .w2_va = w2_v.va,
+        .router_ids_va = rids_v.va,
+        .out_va = dn_v.va,
+        .m_tokens = moe_m,
+        .top_k = top_k,
+        .hidden_size = H,
+        .inter_size = inter,
+    };
+    try device.submitKernel(q, k.mtp_moe_down, .{ (H + 1) / 2, pairs, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dna), sig);
+    try device.waitSignal(q, sig, 5_000_000_000);
+    try arena.copyOut(device, std.mem.sliceAsBytes(moe_out), dn_v);
+
+    const dn_ref = try allocator.alloc(f64, pairs * H);
+    defer allocator.free(dn_ref);
+    const gu_tmp = try allocator.alloc(f64, inter);
+    defer allocator.free(gu_tmp);
+    for (0..pairs) |pi| {
+        const tok = pi / top_k;
+        const eid = rids[pi];
+        const e13 = eid * 2 * inter * H;
+        for (0..inter) |ri| {
+            var sg: f64 = 0.0;
+            var su: f64 = 0.0;
+            for (0..H) |ci| {
+                const xv = util.common.f16BitsToF64(moe_x[tok * H + ci]);
+                sg += xv * util.common.f16BitsToF64(w13[e13 + ri * H + ci]);
+                su += xv * util.common.f16BitsToF64(w13[e13 + (inter + ri) * H + ci]);
+            }
+            const silu_g = sg / (1.0 + @exp(-sg));
+            gu_tmp[ri] = roundF16F64(silu_g * su);
+        }
+        const e2 = eid * H * inter;
+        for (0..H) |ri| {
+            var sd: f64 = 0.0;
+            for (0..inter) |ci| {
+                sd += gu_tmp[ci] * util.common.f16BitsToF64(w2[e2 + ri * inter + ci]);
+            }
+            dn_ref[pi * H + ri] = roundF16F64(sd);
+        }
+    }
+    const moe_st = compareF16VsF64(moe_out, dn_ref);
+    if (moe_st.exceedsRel(5.0e-3)) {
+        try out.print("[FAIL] qwen4_mtp_moe_f16: rel_l2={e:.3}\n", .{moe_st.rel_l2});
+        return error.VerificationFailed;
+    }
+
+    try out.print("[PASS] qwen4_mtp_kernels (norm8192={e:.2}, badd={e:.2}, moe_f16={e:.2})\n", .{
+        norm_st.rel_l2, ba_st.rel_l2, moe_st.rel_l2,
+    });
 }

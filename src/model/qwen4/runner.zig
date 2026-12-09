@@ -4,7 +4,7 @@ const KvPagerMod = @import("../../mem/kv_pager.zig");
 const KvOffloadMod = @import("../../mem/kv_offload.zig");
 const qwen4_cfg = @import("config.zig");
 const types = @import("types.zig");
-const weights = @import("weights.zig");
+pub const weights = @import("weights.zig");
 const engine = @import("engine.zig");
 
 pub const PleStorageMode = types.PleStorageMode;

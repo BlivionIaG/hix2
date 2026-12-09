@@ -456,6 +456,7 @@ pub fn defaultsForArch(arch: ModelArch) ModelConfig {
             .loop_end = 0,
             .loop_num_passes = 1,
             .local_layer_mask = 0,
+            .mtp_num_hidden_layers = 1,
         },
         .qwen4_moe => .{
             .arch = .qwen4_moe,
@@ -468,6 +469,7 @@ pub fn defaultsForArch(arch: ModelArch) ModelConfig {
             .loop_end = 0,
             .loop_num_passes = 1,
             .local_layer_mask = 0,
+            .mtp_num_hidden_layers = 1,
         },
     };
 }
@@ -915,6 +917,12 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
             };
         }
     }
+    if (text_obj.get("mtp_num_hidden_layers")) |v| if (jsonIntU32(v)) |x| {
+        mc.mtp_num_hidden_layers = x;
+    };
+    if (text_obj.get("num_nextn_predict_layers")) |v| if (jsonIntU32(v)) |x| {
+        mc.mtp_num_hidden_layers = x;
+    };
 
     if (obj.get("vision_config")) |vv| {
         if (vv == .object) {

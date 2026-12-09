@@ -21,6 +21,7 @@ const types = @import("types.zig");
 const weights = @import("weights.zig");
 const qsa_ws = @import("qsa_ws.zig");
 const forward = @import("forward.zig");
+const mtp_mod = @import("mtp.zig");
 const vision_mod = @import("vision.zig");
 
 pub const Qwen4Engine = struct {
@@ -87,6 +88,9 @@ pub const Qwen4Engine = struct {
     total_prefill_tokens_computed: u64 = 0,
     total_decode_steps: u64 = 0,
     total_megakernel_steps: u64 = 0,
+    total_spec_steps: u64 = 0,
+    total_spec_proposed: u64 = 0,
+    total_spec_accepted: u64 = 0,
     total_ragged_steps: u64 = 0,
     total_preemptions: u64 = 0,
     total_radix_evictions: u64 = 0,
@@ -109,6 +113,8 @@ pub const Qwen4Engine = struct {
     chunk_sigs_inited: bool = false,
     chunk_inflight: [2]bool = .{ false, false },
     ple_job_pending: bool = false,
+    mtp: ?mtp_mod.MtpRuntime = null,
+    mtp_capture_sync: bool = false,
     prof: ?*prof_mod.ProfSession = null,
 
     pub fn stepTokIdsVa(self: *const Qwen4Engine, r: usize, io_slot: u8, rk: weights.Qwen4RankView) u64 {
@@ -629,6 +635,10 @@ pub const Qwen4Engine = struct {
         }
         errdefer if (eng.vision) |*v| v.deinit();
         eng.setEosTokens(mc.eosTokenSlice());
+        if (eng.w.mtp != null) {
+            eng.mtp = try mtp_mod.MtpRuntime.init(allocator, eng);
+        }
+        errdefer if (eng.mtp) |*mt| mt.deinit(eng.device);
         if (tp_world == 1 and
             eff_cfg.enable_megakernel and
             mc.quant_format == .hi2_v5_0 and
@@ -831,7 +841,7 @@ pub const Qwen4Engine = struct {
         );
     }
 
-    fn weightsMemKind(self: *const Qwen4Engine) hal.MemKind {
+    pub fn weightsMemKind(self: *const Qwen4Engine) hal.MemKind {
         return if (self.state_arena.buf.kind == .host_vram_bar) .host_vram_bar else .device_cached;
     }
 
@@ -1040,6 +1050,10 @@ pub const Qwen4Engine = struct {
             self.qsa_ws = null;
         }
         if (gpu_idle) {
+            if (self.mtp) |*mt| {
+                mt.deinit(self.device);
+                self.mtp = null;
+            }
             if (self.vcn_pool) |*vp| vp.deinit(if (self.vcn_ctx) |*vc| vc else null, null);
             if (self.vcn_ctx) |*vc| vc.deinit();
             if (self.vision) |*v| v.deinit();
@@ -1328,6 +1342,7 @@ pub const Qwen4Engine = struct {
 
     fn freeSequenceAllRanks(self: *Qwen4Engine, slot_idx: usize) void {
         self.slots[slot_idx].freeVisionHostState(self.allocator);
+        if (self.mtp) |*mt| mt.resetSlot(slot_idx);
         if (self.qsa_ws) |*ws| _ = ws.pool.releaseSeq(@intCast(slot_idx));
         for (0..self.tp_world) |r| {
             const rk = self.rankAt(r);
@@ -1335,14 +1350,14 @@ pub const Qwen4Engine = struct {
         }
     }
 
-    fn truncateSequenceAllRanks(self: *Qwen4Engine, slot_idx: usize, pos: usize) void {
+    pub fn truncateSequenceAllRanks(self: *Qwen4Engine, slot_idx: usize, pos: usize) void {
         for (0..self.tp_world) |r| {
             const rk = self.rankAt(r);
             if (rk.kv_pager.*) |*kp| kp.truncateSequence(slot_idx, pos);
         }
     }
 
-    fn ensureRangeAllRanks(self: *Qwen4Engine, slot_idx: usize, pos: usize, len: usize) !void {
+    pub fn ensureRangeAllRanks(self: *Qwen4Engine, slot_idx: usize, pos: usize, len: usize) !void {
         for (0..self.tp_world) |r| {
             const rk = self.rankAt(r);
             if (rk.kv_pager.*) |*kp| try kp.ensureRangeAllLayers(slot_idx, pos, len);
@@ -1643,7 +1658,7 @@ pub const Qwen4Engine = struct {
         self.total_preemptions += 1;
     }
 
-    fn ensureKvBudgetForSlot(self: *Qwen4Engine, min_free_blocks: usize, exclude_slot: ?usize) !bool {
+    pub fn ensureKvBudgetForSlot(self: *Qwen4Engine, min_free_blocks: usize, exclude_slot: ?usize) !bool {
         const kp = if (self.kv_pager) |*k| k else return true;
         if (min_free_blocks == 0) return true;
         var free_now = kp.freeBlocksRemaining(0);
@@ -1711,7 +1726,7 @@ pub const Qwen4Engine = struct {
         return false;
     }
 
-    fn captureRadixPrefix(self: *Qwen4Engine, sl: *types.Qwen4SeqSlot) !void {
+    pub fn captureRadixPrefix(self: *Qwen4Engine, sl: *types.Qwen4SeqSlot) !void {
         if (sl.vis_emb.len > 0 or sl.mrope_pos.len > 0 or sl.rope_delta != 0) return;
         if (sl.processed_pos <= sl.cached_prefix_len) return;
         if (sl.processed_pos % RadixMod.BLOCK_SIZE != 0) return;
@@ -2066,6 +2081,27 @@ pub const Qwen4Engine = struct {
 
         if (n_cand == 0) return false;
 
+        if (self.mtp) |*mt| {
+            if (n_decode == 1 and pf_toks_this_step == 0) {
+                const dec_sl = &self.slots[self.batch_cands[0].slot_idx];
+                if (try mt.runDecodeSpecStep(self, dec_sl)) {
+                    var any_active_spec = self.waiting.items.len > 0;
+                    for (self.slots) |sl| {
+                        if (sl.in_use) {
+                            any_active_spec = true;
+                            if (self.prof) |p| {
+                                const r_blks = if (sl.cached_prefix_len > 0) (sl.cached_prefix_len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE else 0;
+                                p.onReqContext(sl.req_id, sl.prompt_len + sl.generated_count, r_blks);
+                            }
+                        }
+                    }
+                    if (self.prof != null) self.syncProfMem();
+                    if (!any_active_spec) self.stopMegaWorker();
+                    return true;
+                }
+            }
+        }
+
         var kv_ok_count: usize = 0;
         for (self.batch_cands[0..n_cand]) |c| {
             const sl = &self.slots[c.slot_idx];
@@ -2111,7 +2147,11 @@ pub const Qwen4Engine = struct {
         const had_inflight_prefill = self.chunk_inflight[0] or self.chunk_inflight[1];
         var ts0: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts0);
+        const need_mtp_prefill_sync = (self.mtp != null and pf_toks_this_step > 0);
+        self.mtp_capture_sync = need_mtp_prefill_sync;
+        defer self.mtp_capture_sync = false;
         try self.forwardBatch(self.batch_items[0..n_batch], self.host_batch_out_toks[0..n_batch]);
+        self.mtp_capture_sync = false;
         if (n_decode > 0 and pf_toks_this_step > 0) {
             self.total_ragged_steps += 1;
         }
@@ -2157,6 +2197,24 @@ pub const Qwen4Engine = struct {
                     try self.captureRadixPrefix(sl);
                 }
                 try self.recordGeneratedToken(sl, self.host_batch_out_toks[bi]);
+            }
+        }
+        if (need_mtp_prefill_sync) {
+            if (self.mtp) |*mt| {
+                for (self.batch_cands[0..n_batch], 0..) |c, bi| {
+                    if (c.is_decode) continue;
+                    const sl = &self.slots[c.slot_idx];
+                    if (sl.in_use and sl.req_id == c.req_id and sl.history.items.len >= c.pos_start + 1 + c.len) {
+                        try mt.syncPrefillChunk(
+                            self,
+                            sl,
+                            self.batch_tok_offs[bi],
+                            c.pos_start,
+                            sl.history.items[c.pos_start + 1 .. c.pos_start + 1 + c.len],
+                            c.is_last,
+                        );
+                    }
+                }
             }
         }
         var any_active = self.waiting.items.len > 0;
@@ -2258,7 +2316,7 @@ pub const Qwen4Engine = struct {
         return if (self.prof) |p| @ptrCast(p) else null;
     }
 
-    fn recordGeneratedToken(self: *Qwen4Engine, sl: *types.Qwen4SeqSlot, tok: u32) !void {
+    pub fn recordGeneratedToken(self: *Qwen4Engine, sl: *types.Qwen4SeqSlot, tok: u32) !void {
         sl.generated_count += 1;
         const hit_eos = self.eos.contains(sl.eos_token_id, tok);
         const hit_len = sl.generated_count >= sl.sampling.max_tokens or (sl.history.items.len + 1) >= self.cfg.max_seq_len;
@@ -2323,6 +2381,9 @@ pub const Qwen4Engine = struct {
             .total_prefill_tokens_computed = self.total_prefill_tokens_computed,
             .total_decode_steps = self.total_decode_steps,
             .total_megakernel_steps = self.total_megakernel_steps,
+            .total_spec_steps = self.total_spec_steps,
+            .total_spec_proposed = self.total_spec_proposed,
+            .total_spec_accepted = self.total_spec_accepted,
             .total_preemptions = self.total_preemptions,
             .total_radix_evictions = self.total_radix_evictions,
             .total_ragged_steps = self.total_ragged_steps,

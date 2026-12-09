@@ -12,9 +12,15 @@ const model_config = @import("../../loader/model_config.zig");
 const backend_mod = @import("../backend.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const dense_gemm = @import("../dense_gemm.zig");
+const spec = @import("../../spec/spec.zig");
 const ngram = @import("ngram.zig");
 
 comptime {
+    if (@sizeOf(abi.Hix2Qwen4MtpGemmaNormArgs) != 40) @compileError("Hix2Qwen4MtpGemmaNormArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MtpBroadcastAddArgs) != 40) @compileError("Hix2Qwen4MtpBroadcastAddArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MtpSwigluArgs) != 32) @compileError("Hix2Qwen4MtpSwigluArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MtpMoeGateUpArgs) != 48) @compileError("Hix2Qwen4MtpMoeGateUpArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MtpMoeDownArgs) != 48) @compileError("Hix2Qwen4MtpMoeDownArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaPrepArgs) != 128) @compileError("Hix2Qwen4QsaPrepArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaIdxPrepArgs) != 96) @compileError("Hix2Qwen4QsaIdxPrepArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4VitGemmArgs) != 64) @compileError("Hix2Qwen4VitGemmArgs size mismatch");
@@ -81,6 +87,8 @@ pub const Qwen4EngineConfig = struct {
     decode_snapshot_interval: usize = 512,
     enable_graphs: bool = true,
     mixed_prefill_chunk: u32 = 0, // 0=auto (64 on simd>=160, else 32)
+    speculator_mode: spec.SpeculatorMode = .auto,
+    mtp_model_path: ?[]const u8 = null,
 
     pub fn moeOffloadEnabled(self: Qwen4EngineConfig) bool {
         return self.moe_offload_vram_mb > 0 or self.moe_offload_vram_slots_per_layer > 0;
@@ -188,6 +196,12 @@ pub const Qwen4Kernels = struct {
     v5_gemm_a8_bm64: hal.KernelDesc,
     v5_gemm_a8_bm64_splitk: hal.KernelDesc,
     moe_unrot_swiglu_fwht_i8: hal.KernelDesc,
+    // MTP speculative drafter kernels
+    mtp_gemma_rmsnorm: hal.KernelDesc,
+    mtp_broadcast_add: hal.KernelDesc,
+    mtp_swiglu: hal.KernelDesc,
+    mtp_moe_gate_up: hal.KernelDesc,
+    mtp_moe_down: hal.KernelDesc,
 };
 
 pub fn loadQwen4KernelsForDev(
@@ -210,6 +224,7 @@ pub fn loadQwen4KernelsForDev(
     const pa8_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_prefill_a8.hsaco");
     const mega_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_megakernel.hsaco");
     const qvis_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_vision.hsaco");
+    const mtp_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_mtp.hsaco");
 
     return .{
         .hc_expand = try device.getKernel(hc_mod, "hix2_qwen4_hc_expand_f16"),
@@ -298,6 +313,11 @@ pub fn loadQwen4KernelsForDev(
         .v5_gemm_a8_bm64 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bm64"),
         .v5_gemm_a8_bm64_splitk = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bm64_splitk"),
         .moe_unrot_swiglu_fwht_i8 = try device.getKernel(moe_mod, "hix2_qwen4_moe_unrot_swiglu_fwht_i8"),
+        .mtp_gemma_rmsnorm = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_gemma_rmsnorm_f16"),
+        .mtp_broadcast_add = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_broadcast_add_f16"),
+        .mtp_swiglu = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_swiglu_f16"),
+        .mtp_moe_gate_up = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_gate_up_swiglu_f16"),
+        .mtp_moe_down = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_down_f16"),
     };
 }
 
@@ -400,6 +420,202 @@ pub const LayerWeights = struct {
     attn: LayerAttentionWeights,
     sub_idx: usize = 0, // GDN layer index or QSA layer index
     moe: LayerMoeWeights,
+};
+
+pub const MtpTensorEntry = struct {
+    hf_name: []const u8,
+    pack_name: []const u8,
+    shape_kind: enum {
+        h,
+        hch,
+        h_h,
+        r_hch,
+        hch_r,
+        hc_hch,
+        q_proj,
+        kv_proj,
+        o_proj,
+        d,
+        idx_qk,
+        i_d,
+        gate,
+        sh_inter_h,
+        h_sh_inter,
+        experts_w13,
+        experts_w2,
+    },
+};
+
+pub const QWEN4_MTP_TENSOR_MAP = [_]MtpTensorEntry{
+    .{ .hf_name = "mtp.pre_fc_norm_embedding.weight", .pack_name = "mtp.pre_fc_norm_embedding", .shape_kind = .h },
+    .{ .hf_name = "mtp.pre_fc_norm_hidden.weight", .pack_name = "mtp.pre_fc_norm_hidden", .shape_kind = .hch },
+    .{ .hf_name = "mtp.fc_embedding.weight", .pack_name = "mtp.fc_embedding", .shape_kind = .h_h },
+    .{ .hf_name = "mtp.fc_hidden.weight", .pack_name = "mtp.fc_hidden", .shape_kind = .h_h },
+    .{ .hf_name = "mtp.hyper_connection_mixer.hc_norm.weight", .pack_name = "mtp.final_hc.norm", .shape_kind = .hch },
+    .{ .hf_name = "mtp.hyper_connection_mixer.input_mix_weight_down.weight", .pack_name = "mtp.final_hc.down", .shape_kind = .r_hch },
+    .{ .hf_name = "mtp.hyper_connection_mixer.input_mix_weight_up.weight", .pack_name = "mtp.final_hc.up", .shape_kind = .hch_r },
+    .{ .hf_name = "mtp.layers.0.attn_hyper_connection.hc_norm.weight", .pack_name = "mtp.L0.attn_hc.norm", .shape_kind = .hch },
+    .{ .hf_name = "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight", .pack_name = "mtp.L0.attn_hc.down", .shape_kind = .r_hch },
+    .{ .hf_name = "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight", .pack_name = "mtp.L0.attn_hc.up", .shape_kind = .hch_r },
+    .{ .hf_name = "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight", .pack_name = "mtp.L0.attn_hc.inj", .shape_kind = .hc_hch },
+    .{ .hf_name = "mtp.layers.0.mlp_hyper_connection.hc_norm.weight", .pack_name = "mtp.L0.mlp_hc.norm", .shape_kind = .hch },
+    .{ .hf_name = "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight", .pack_name = "mtp.L0.mlp_hc.down", .shape_kind = .r_hch },
+    .{ .hf_name = "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight", .pack_name = "mtp.L0.mlp_hc.up", .shape_kind = .hch_r },
+    .{ .hf_name = "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight", .pack_name = "mtp.L0.mlp_hc.inj", .shape_kind = .hc_hch },
+    .{ .hf_name = "mtp.layers.0.self_attn.q_proj.weight", .pack_name = "mtp.L0.qsa.q", .shape_kind = .q_proj },
+    .{ .hf_name = "mtp.layers.0.self_attn.k_proj.weight", .pack_name = "mtp.L0.qsa.k", .shape_kind = .kv_proj },
+    .{ .hf_name = "mtp.layers.0.self_attn.v_proj.weight", .pack_name = "mtp.L0.qsa.v", .shape_kind = .kv_proj },
+    .{ .hf_name = "mtp.layers.0.self_attn.o_proj.weight", .pack_name = "mtp.L0.qsa.o", .shape_kind = .o_proj },
+    .{ .hf_name = "mtp.layers.0.self_attn.q_norm.weight", .pack_name = "mtp.L0.qsa.q_norm", .shape_kind = .d },
+    .{ .hf_name = "mtp.layers.0.self_attn.k_norm.weight", .pack_name = "mtp.L0.qsa.k_norm", .shape_kind = .d },
+    .{ .hf_name = "mtp.layers.0.self_attn.indexer.index_qk_proj.weight", .pack_name = "mtp.L0.qsa.idx_qk", .shape_kind = .idx_qk },
+    .{ .hf_name = "mtp.layers.0.self_attn.indexer.q_layernorm.weight", .pack_name = "mtp.L0.qsa.idx_q_ln", .shape_kind = .i_d },
+    .{ .hf_name = "mtp.layers.0.self_attn.indexer.k_layernorm.weight", .pack_name = "mtp.L0.qsa.idx_k_ln", .shape_kind = .i_d },
+    .{ .hf_name = "mtp.layers.0.mlp.gate.weight", .pack_name = "mtp.L0.moe.gate", .shape_kind = .gate },
+    .{ .hf_name = "mtp.layers.0.mlp.shared_expert_gate.weight", .pack_name = "mtp.L0.moe.sh_gate_w", .shape_kind = .h },
+    .{ .hf_name = "mtp.layers.0.mlp.shared_expert.gate_proj.weight", .pack_name = "mtp.L0.moe.sh_gate", .shape_kind = .sh_inter_h },
+    .{ .hf_name = "mtp.layers.0.mlp.shared_expert.up_proj.weight", .pack_name = "mtp.L0.moe.sh_up", .shape_kind = .sh_inter_h },
+    .{ .hf_name = "mtp.layers.0.mlp.shared_expert.down_proj.weight", .pack_name = "mtp.L0.moe.sh_down", .shape_kind = .h_sh_inter },
+    .{ .hf_name = "mtp.layers.0.mlp.experts.gate_up_proj", .pack_name = "mtp.L0.moe.w13", .shape_kind = .experts_w13 },
+    .{ .hf_name = "mtp.layers.0.mlp.experts.down_proj", .pack_name = "mtp.L0.moe.w2", .shape_kind = .experts_w2 },
+};
+
+pub fn mtpExpectedDims(mc: *const model_config.ModelConfig, kind: anytype, out_buf: *[4]usize) []const usize {
+    const H: usize = @intCast(mc.hidden_size);
+    const HC: usize = @intCast(mc.hc_count);
+    const HCH: usize = HC * H;
+    const R_hc: usize = @intCast(mc.hc_lowrank);
+    const h_q: usize = @intCast(mc.num_attention_heads);
+    const h_kv: usize = @intCast(mc.num_key_value_heads);
+    const D: usize = @intCast(mc.head_dim);
+    const i_h: usize = @intCast(mc.indexer_n_heads);
+    const i_d: usize = @intCast(mc.indexer_head_dim);
+    const n_exp: usize = @intCast(mc.n_routed_experts);
+    const inter: usize = @intCast(mc.intermediate_size);
+    const sh_inter: usize = @intCast(mc.shared_expert_intermediate_size);
+    switch (kind) {
+        .h => {
+            out_buf[0] = H;
+            return out_buf[0..1];
+        },
+        .hch => {
+            out_buf[0] = HCH;
+            return out_buf[0..1];
+        },
+        .h_h => {
+            out_buf[0] = H;
+            out_buf[1] = H;
+            return out_buf[0..2];
+        },
+        .r_hch => {
+            out_buf[0] = R_hc;
+            out_buf[1] = HCH;
+            return out_buf[0..2];
+        },
+        .hch_r => {
+            out_buf[0] = HCH;
+            out_buf[1] = R_hc;
+            return out_buf[0..2];
+        },
+        .hc_hch => {
+            out_buf[0] = HC;
+            out_buf[1] = HCH;
+            return out_buf[0..2];
+        },
+        .q_proj => {
+            out_buf[0] = 2 * h_q * D;
+            out_buf[1] = H;
+            return out_buf[0..2];
+        },
+        .kv_proj => {
+            out_buf[0] = h_kv * D;
+            out_buf[1] = H;
+            return out_buf[0..2];
+        },
+        .o_proj => {
+            out_buf[0] = H;
+            out_buf[1] = h_q * D;
+            return out_buf[0..2];
+        },
+        .d => {
+            out_buf[0] = D;
+            return out_buf[0..1];
+        },
+        .idx_qk => {
+            out_buf[0] = (i_h + 1) * i_d;
+            out_buf[1] = H;
+            return out_buf[0..2];
+        },
+        .i_d => {
+            out_buf[0] = i_d;
+            return out_buf[0..1];
+        },
+        .gate => {
+            out_buf[0] = n_exp;
+            out_buf[1] = H;
+            return out_buf[0..2];
+        },
+        .sh_inter_h => {
+            out_buf[0] = sh_inter;
+            out_buf[1] = H;
+            return out_buf[0..2];
+        },
+        .h_sh_inter => {
+            out_buf[0] = H;
+            out_buf[1] = sh_inter;
+            return out_buf[0..2];
+        },
+        .experts_w13 => {
+            out_buf[0] = n_exp;
+            out_buf[1] = 2 * inter;
+            out_buf[2] = H;
+            return out_buf[0..3];
+        },
+        .experts_w2 => {
+            out_buf[0] = n_exp;
+            out_buf[1] = H;
+            out_buf[2] = inter;
+            return out_buf[0..3];
+        },
+    }
+}
+
+pub const Qwen4MtpWeights = struct {
+    pre_fc_norm_embedding: arena_mod.VramSlice,
+    pre_fc_norm_hidden: arena_mod.VramSlice,
+    fc_embedding: arena_mod.VramSlice,
+    fc_hidden: arena_mod.VramSlice,
+    final_hc: LayerHcWeights,
+    attn_hc: LayerHcWeights,
+    mlp_hc: LayerHcWeights,
+    q_proj: arena_mod.VramSlice,
+    k_proj: arena_mod.VramSlice,
+    v_proj: arena_mod.VramSlice,
+    o_proj: arena_mod.VramSlice,
+    q_norm: arena_mod.VramSlice,
+    k_norm: arena_mod.VramSlice,
+    idx_qk: arena_mod.VramSlice,
+    idx_q_ln: arena_mod.VramSlice,
+    idx_k_ln: arena_mod.VramSlice,
+    moe_gate: arena_mod.VramSlice,
+    sh_gate_w: arena_mod.VramSlice,
+    sh_gate: arena_mod.VramSlice,
+    sh_up: arena_mod.VramSlice,
+    sh_down: arena_mod.VramSlice,
+    experts_w13: arena_mod.VramSlice,
+    experts_w2: arena_mod.VramSlice,
+
+    pub fn computeWeightVramBytes(mc: *const model_config.ModelConfig) u64 {
+        var total: u64 = 0;
+        var tmp: [4]usize = undefined;
+        for (QWEN4_MTP_TENSOR_MAP) |entry| {
+            const shp = mtpExpectedDims(mc, entry.shape_kind, &tmp);
+            var n: u64 = 1;
+            for (shp) |d| n *= @intCast(d);
+            total += std.mem.alignForward(u64, n * 2, 256);
+        }
+        return total;
+    }
 };
 
 pub const Qwen4ShardingPlan = struct {
@@ -606,7 +822,7 @@ pub fn computeWeightVramBytesTp(
     const w: usize = @max(@as(usize, 1), @as(usize, tp_world));
     var vram_bytes: usize = 64 * 1024;
     for (entries) |ent| {
-        if (std.mem.startsWith(u8, ent.name, "meta.") or std.mem.startsWith(u8, ent.name, "vis.")) continue;
+        if (std.mem.startsWith(u8, ent.name, "meta.") or std.mem.startsWith(u8, ent.name, "vis.") or std.mem.startsWith(u8, ent.name, "mtp.")) continue;
         if (std.mem.indexOf(u8, ent.name, ".ple.ngram.") != null) continue;
         if (std.mem.endsWith(u8, ent.name, ".ple.layer_multipliers") or
             std.mem.endsWith(u8, ent.name, ".ple.ngram_offsets") or
