@@ -85,9 +85,9 @@ jobs:
           file dist/hix2/bin/hix2
           ! ldd dist/hix2/bin/hix2 2>&1 | grep -qE 'amdhip|hsa-runtime|rocblas|rocm'
           ls -lh dist/hix2/bin/hix2 dist/hix2/ebpf/kfd_watch.bpf.o
-          ls dist/hix2/hsaco/*.hsaco | wc -l
+          find dist/hix2/hsaco -name '*.hsaco' | wc -l
 
-          TAR_NAME="hix2-${{ github.ref_name }}-linux-x86_64-gfx1030.tar.gz"
+          TAR_NAME="hix2-${{ github.ref_name }}-linux-x86_64-rdna.tar.gz"
           tar -C dist -czf "${TAR_NAME}" hix2
           sha256sum "${TAR_NAME}" dist/hix2/bin/hix2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -97,12 +97,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            hix2-${{ github.ref_name }}-linux-x86_64-gfx1030.tar.gz
+            hix2-${{ github.ref_name }}-linux-x86_64-rdna.tar.gz
             SHA256SUMS.txt
           body: |
-            ## hix2 ${{ github.ref_name }} (gfx1030 Bare-Metal KFD/AQL Engine)
+            ## hix2 ${{ github.ref_name }} (gfx1030/gfx1100 Bare-Metal KFD/AQL Engine)
 
-            Zero-ROCm inference engine (`gcr.io/distroless/static-debian13:nonroot`) + offline-compiled gfx1030 Wave32 HSACO kernels + eBPF KFD/vmscan watchdog.
+            Zero-ROCm inference engine (`gcr.io/distroless/static-debian13:nonroot`) + offline-compiled gfx1030/gfx1100 Wave32 HSACO kernels + eBPF KFD/vmscan watchdog.
 
             ### Run Distroless Container (no ROCm inside container)
             ```bash
@@ -119,4 +119,4 @@ jobs:
             ```
 
             ### Standalone Static Tarball
-            Extract `hix2-${{ github.ref_name }}-linux-x86_64-gfx1030.tar.gz` and run `./hix2/bin/hix2 serve <MODEL> --hsaco-dir ./hix2/hsaco --gpus 0` on any Linux x86_64 host with `/dev/kfd`.
+            Extract `hix2-${{ github.ref_name }}-linux-x86_64-rdna.tar.gz` and run `./hix2/bin/hix2 serve <MODEL> --hsaco-dir ./hix2/hsaco --gpus 0` on any Linux x86_64 host with `/dev/kfd`.
