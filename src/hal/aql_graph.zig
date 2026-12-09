@@ -36,6 +36,11 @@ pub const FallbackOp = union(enum) {
 /// and pinned host kernarg slices once, then replays them in a single queue
 /// write + single doorbell ring (`O(1)` host dispatch overhead).
 pub const AqlGraph = struct {
+    pub const PhaseMark = struct {
+        pkt_idx: u32,
+        phase_id: u8,
+    };
+
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
     dev_idx: u32,
@@ -45,6 +50,7 @@ pub const AqlGraph = struct {
     packets: std.ArrayList(RawAqlPacket) = .empty,
     patches: std.ArrayList(PatchSlot) = .empty,
     fallback_ops: std.ArrayList(FallbackOp) = .empty,
+    phase_marks: std.ArrayList(PhaseMark) = .empty,
     last_is_barrier_safe: bool = true,
     last_ka_off: u32 = 0,
 
@@ -69,6 +75,7 @@ pub const AqlGraph = struct {
         self.packets.deinit(self.allocator);
         self.patches.deinit(self.allocator);
         self.fallback_ops.deinit(self.allocator);
+        self.phase_marks.deinit(self.allocator);
         self.device.freeMem(self.kernarg_buf);
     }
 
@@ -77,8 +84,29 @@ pub const AqlGraph = struct {
         self.packets.clearRetainingCapacity();
         self.patches.clearRetainingCapacity();
         self.fallback_ops.clearRetainingCapacity();
+        self.phase_marks.clearRetainingCapacity();
         self.last_is_barrier_safe = true;
         self.last_ka_off = 0;
+    }
+
+    pub fn markPhase(self: *AqlGraph, phase_id: u8) hal.Error!void {
+        if (self.packets.items.len == 0) return;
+        const pkt_idx: u32 = @intCast(self.packets.items.len - 1);
+        if (self.phase_marks.items.len > 0) {
+            const last = &self.phase_marks.items[self.phase_marks.items.len - 1];
+            if (last.pkt_idx == pkt_idx) {
+                last.phase_id = phase_id;
+                return;
+            }
+        }
+        try self.phase_marks.append(self.allocator, .{
+            .pkt_idx = pkt_idx,
+            .phase_id = phase_id,
+        });
+    }
+
+    pub fn vramBytes(self: *const AqlGraph) u64 {
+        return self.kernarg_buf.size;
     }
 
     pub fn allocKernarg(self: *AqlGraph, size: usize) hal.Error!usize {
@@ -165,6 +193,14 @@ pub fn AqlGraphCache(comptime Key: type, comptime cap: usize, comptime ka_cap: u
                 }
             }
             return null;
+        }
+
+        pub fn totalVramBytes(self: *const Self) u64 {
+            var total: u64 = 0;
+            for (&self.entries) |*e| {
+                if (e.initialized) total += e.graph.vramBytes();
+            }
+            return total;
         }
 
         pub fn acquire(
@@ -462,4 +498,31 @@ test "AqlGraphCache reuses graph.reset on LRU eviction and invalidation" {
 
     cache.deinit();
     try std.testing.expectEqual(@as(usize, 2), mock.free_calls);
+
+    // Phase marks & totalVramBytes check reusing mock HAL
+    {
+        const PhaseCache = AqlGraphCache(u32, 2, 1024);
+        var pcache: PhaseCache = .{};
+        defer pcache.deinit();
+        var phit = false;
+        const pent = try pcache.acquire(std.testing.allocator, dev, 0, 7, &phit);
+        try std.testing.expectEqual(@as(u64, 4096), pcache.totalVramBytes());
+        try pent.graph.markPhase(1); // no packets yet -> ignored
+        try std.testing.expectEqual(@as(usize, 0), pent.graph.phase_marks.items.len);
+
+        const zero_pkt: RawAqlPacket = @splat(0);
+        try pent.graph.packets.append(std.testing.allocator, zero_pkt);
+        try pent.graph.markPhase(2);
+        try pent.graph.markPhase(3); // same pkt_idx=0 overwrites
+        try pent.graph.packets.append(std.testing.allocator, zero_pkt);
+        try pent.graph.markPhase(5);
+        try std.testing.expectEqual(@as(usize, 2), pent.graph.phase_marks.items.len);
+        try std.testing.expectEqual(@as(u32, 0), pent.graph.phase_marks.items[0].pkt_idx);
+        try std.testing.expectEqual(@as(u8, 3), pent.graph.phase_marks.items[0].phase_id);
+        try std.testing.expectEqual(@as(u32, 1), pent.graph.phase_marks.items[1].pkt_idx);
+        try std.testing.expectEqual(@as(u8, 5), pent.graph.phase_marks.items[1].phase_id);
+
+        pent.graph.reset();
+        try std.testing.expectEqual(@as(usize, 0), pent.graph.phase_marks.items.len);
+    }
 }

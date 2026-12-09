@@ -10,6 +10,7 @@ const weights = @import("weights.zig");
 const qsa_ws = @import("qsa_ws.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const prefill_heuristics = @import("../prefill_heuristics.zig");
+const prof_mod = @import("../../sched/prof.zig");
 
 const q_pipe = types.q_pipe;
 const q_par = types.q_par;
@@ -2555,7 +2556,59 @@ pub fn submitLayerMoe(
     }
 }
 
-pub fn submitFinalLmHeadAndSample(
+pub fn waitPleTimed(self: anytype, ple_async_active: *bool) !u64 {
+    if (!ple_async_active.*) return 0;
+    ple_async_active.* = false;
+    self.ple_job_pending = false;
+    const pw0: u64 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
+    try self.ple_worker.waitDone();
+    return if (self.prof != null) (prof_mod.nowMonotonicNs() -| pw0) else 0;
+}
+
+fn finishProfBatchStep(
+    p: *prof_mod.ProfSession,
+    self: anytype,
+    items: []const types.BatchSeqItem,
+    t0_ns: u64,
+    gpu_dt: u64,
+    graph_replayed: bool,
+    ple_ns: u64,
+) void {
+    var n_dec: usize = 0;
+    var n_pf: usize = 0;
+    var pf_toks: usize = 0;
+    for (items) |it| {
+        if (it.tokens.len == 1 and it.do_sample) {
+            n_dec += 1;
+        } else {
+            n_pf += 1;
+            pf_toks += it.tokens.len;
+        }
+    }
+    _ = self;
+    p.recordStepEx(prof_mod.nowMonotonicNs() -| t0_ns, gpu_dt, n_dec, n_pf, pf_toks, false, graph_replayed, false, ple_ns);
+}
+
+fn replayGraphRank(
+    self: anytype,
+    r: usize,
+    q: hal.QueueHandle,
+    graph: *const hal.AqlGraph,
+    sig: ?*hal.Signal,
+) hal.Error!void {
+    if (r == 0) {
+        if (self.prof) |p| {
+            var patch_buf: [prof_mod.MAX_PHASE_SIGNALS]hal.PhaseSignalPatch = undefined;
+            const patches = p.buildGraphPhasePatches(graph.phase_marks.items, &patch_buf);
+            if (patches.len > 0) {
+                return self.device.replayGraphPhases(q, graph, sig, patches);
+            }
+        }
+    }
+    return self.device.replayGraph(q, graph, sig);
+}
+
+fn submitFinalLmHeadAndSample(
     self: anytype,
     items: []const types.BatchSeqItem,
     n_sample: u32,
@@ -2672,7 +2725,7 @@ pub fn submitFinalLmHeadAndSample(
             active_capture.* = false;
             const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[0][ple_buf_used] else 0;
             tp_entries[0].graph.applyPatchesEx(pos_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride);
-            try self.device.replayGraph(rk.q, &tp_entries[0].graph, rk.sig);
+            try replayGraphRank(self, 0, rk.q, &tp_entries[0].graph, rk.sig);
             self.graph_captures += 1;
         } else {
             try self.device.submitBarrier(rk.q, &.{}, rk.sig);
@@ -2734,7 +2787,7 @@ pub fn submitFinalLmHeadAndSample(
                 tp_capturing[r] = false;
                 const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
                 tp_entries[r].graph.applyPatchesEx(pos_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride);
-                try self.device.replayGraph(rk.q, &tp_entries[r].graph, rk.sig);
+                try replayGraphRank(self, r, rk.q, &tp_entries[r].graph, rk.sig);
             }
             active_capture.* = false;
             self.graph_captures += 1;
@@ -2750,7 +2803,7 @@ pub fn submitFinalLmHeadAndSample(
             tp_capturing[r] = false;
             const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
             tp_entries[r].graph.applyPatchesEx(pos_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride);
-            try self.device.replayGraph(rk.q, &tp_entries[r].graph, null);
+            try replayGraphRank(self, r, rk.q, &tp_entries[r].graph, null);
         }
         active_capture.* = false;
         self.graph_captures += 1;
@@ -2888,6 +2941,8 @@ pub fn waitAndReadBatchTokens(
 }
 
 pub fn forwardMegakernelStep(self: anytype, it: types.BatchSeqItem, out_tok: *u32) !void {
+    const prof_opt = self.prof;
+    const t0_ns: u64 = if (prof_opt != null) prof_mod.nowMonotonicNs() else 0;
     const mc = &self.w.mc;
     if (self.kv_pager) |*kp| {
         try kp.ensureRangeAllLayers(it.sl.slot_idx, it.pos_start, 1);
@@ -2975,11 +3030,13 @@ pub fn forwardMegakernelStep(self: anytype, it: types.BatchSeqItem, out_tok: *u3
         rand_u01,
     );
     const res = try mw.waitStep(step_seq);
-    if (ple_async_active) {
-        ple_async_active = false;
-        try self.ple_worker.waitDone();
-    }
+    const ple_wait_ns = try waitPleTimed(self, &ple_async_active);
     out_tok.* = res.token_id;
+    self.total_megakernel_steps += 1;
+    prof_mod.usdtProbe2("hix2", "step_mega", it.pos_start, res.cycles);
+    if (prof_opt) |p| {
+        p.recordStep(prof_mod.nowMonotonicNs() -| t0_ns, res.cycles, 1, 0, true, false, ple_wait_ns);
+    }
 }
 
 pub fn forwardBatch(
@@ -3007,6 +3064,8 @@ pub fn forwardBatch(
     }
     self.stopMegaWorker();
 
+    const prof_opt = self.prof;
+    const t0_ns: u64 = if (prof_opt != null) prof_mod.nowMonotonicNs() else 0;
     const w: usize = @intCast(self.tp_world);
     const mc = &self.w.mc;
     var m_tot: u32 = 0;
@@ -3195,11 +3254,19 @@ pub fn forwardBatch(
             }
         }
         if (all_hit) {
+            if (prof_opt) |p| {
+                p.resetStepPhaseMarks();
+                if (!p.wantPhases() or tp_entries[0].graph.phase_marks.items.len == 0) {
+                    if (p.allocPhaseSignal(.step_total)) |ssig| {
+                        try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ssig, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+                    }
+                }
+            }
             for (0..w) |r| {
                 const rk = self.rankAt(r);
                 const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
                 tp_entries[r].graph.applyPatchesEx(pos_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride);
-                try self.device.replayGraph(rk.q, &tp_entries[r].graph, if (w > 1 and any_stochastic) null else rk.sig);
+                try replayGraphRank(self, r, rk.q, &tp_entries[r].graph, if (w > 1 and any_stochastic) null else rk.sig);
             }
             self.graph_hits += 1;
             graph_replayed = true;
@@ -3255,6 +3322,14 @@ pub fn forwardBatch(
             }
         }
 
+        if (prof_opt) |p| {
+            p.resetStepPhaseMarks();
+            if (!active_capture) {
+                if (p.allocPhaseSignal(.step_total)) |ssig| {
+                    try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ssig, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+                }
+            }
+        }
         for (0..w) |r| {
             const rk = self.rankAt(r);
             if (mrope_src) |mp| {
@@ -3304,6 +3379,14 @@ pub fn forwardBatch(
         }
 
         var s_hat_ready = false;
+        const emit_phase = (prof_opt != null and prof_opt.?.wantPhases() and !active_capture);
+        if (emit_phase) {
+            if (prof_opt.?.allocPhaseSignal(.embed_hc)) |ps| {
+                try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+            }
+        } else if (active_capture) {
+            try tp_entries[0].graph.markPhase(@intFromEnum(prof_mod.PhaseId.embed_hc));
+        }
         const num_layers = self.w.layers.len;
         for (0..num_layers) |l| {
             const cur_s_hat_ready = s_hat_ready and (self.w.layers[l].ple == null);
@@ -3312,9 +3395,28 @@ pub fn forwardBatch(
                 const lw = &rk.w.layers[l];
                 try submitLayerPle(self, rk, lw, items, m_tot, ple_async_active, ple_buf_used, ple_e_stride, active_capture, if (active_capture) tp_entries[r] else null);
                 try submitHcSublayerIn(self, rk, lw.attn_hc, m_tot, cur_s_hat_ready);
+                if (r == 0) {
+                    if (emit_phase) {
+                        if (prof_opt.?.allocPhaseSignal(.hc_in)) |ps| {
+                            try self.device.submitBarrierEx(rk.q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+                        }
+                    } else if (active_capture) {
+                        try tp_entries[0].graph.markPhase(@intFromEnum(prof_mod.PhaseId.hc_in));
+                    }
+                }
                 switch (lw.attn) {
                     .gdn => |*gw| try submitLayerGdn(self, rk, lw, gw, items, m_tot),
                     .qsa => |*qw| try submitLayerQsa(self, rk, lw, qw, items, m_tot, r, if (active_capture) tp_entries[r] else null),
+                }
+                if (r == 0) {
+                    const p_id: prof_mod.PhaseId = if (lw.attn == .gdn) .gdn else .qsa;
+                    if (emit_phase) {
+                        if (prof_opt.?.allocPhaseSignal(p_id)) |ps| {
+                            try self.device.submitBarrierEx(rk.q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+                        }
+                    } else if (active_capture) {
+                        try tp_entries[0].graph.markPhase(@intFromEnum(p_id));
+                    }
                 }
             }
 
@@ -3326,6 +3428,13 @@ pub fn forwardBatch(
             const next_has_ple = if (!is_last_layer) (self.w.layers[l + 1].ple != null) else false;
             const next_attn_norm_va: u64 = if (!is_last_layer and !next_has_ple) self.rankAt(0).w.layers[l + 1].attn_hc.norm.va else 0;
             s_hat_ready = try submitLayerMoe(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va);
+            if (emit_phase) {
+                if (prof_opt.?.allocPhaseSignal(.moe)) |ps| {
+                    try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+                }
+            } else if (active_capture) {
+                try tp_entries[0].graph.markPhase(@intFromEnum(prof_mod.PhaseId.moe));
+            }
         }
 
         if (n_sample == 0) {
@@ -3343,6 +3452,7 @@ pub fn forwardBatch(
                 self.chunk_inflight[io_slot] = true;
                 self.ple_job_pending = ple_async_active;
                 ple_async_active = false;
+                if (prof_opt) |p| finishProfBatchStep(p, self, items, t0_ns, 0, graph_replayed, 0);
                 return;
             }
             for (0..w) |r| {
@@ -3355,10 +3465,12 @@ pub fn forwardBatch(
                 if (rk.w.expert_pager) |*ep| ep.unpinAllLayers();
             }
             self.chunk_inflight = .{ false, false };
-            if (ple_async_active) {
-                ple_async_active = false;
-                self.ple_job_pending = false;
-                try self.ple_worker.waitDone();
+            const ple_ns_chunk = try waitPleTimed(self, &ple_async_active);
+            if (prof_opt) |p| {
+                const sig_ts = self.device.readSignalTs(self.rankAt(0).sig);
+                const step_end_ts = if (sig_ts.end_ts != 0) sig_ts.end_ts else sig_ts.start_ts;
+                const gpu_dt = p.harvestPhaseSignals(step_end_ts);
+                finishProfBatchStep(p, self, items, t0_ns, gpu_dt, graph_replayed, ple_ns_chunk);
             }
             return;
         }
@@ -3367,6 +3479,28 @@ pub fn forwardBatch(
     }
 
     try waitAndReadBatchTokens(self, items, out_tokens, n_sample, w, any_stochastic, &ple_async_active);
+    prof_mod.usdtProbe2("hix2", "step_batch", items.len, m_tot);
+    if (prof_opt) |p| {
+        const sig_ts = self.device.readSignalTs(self.rankAt(0).sig);
+        const step_end_ts = if (sig_ts.end_ts != 0) sig_ts.end_ts else sig_ts.start_ts;
+        const gpu_dt = p.harvestPhaseSignals(step_end_ts);
+        if (w > 1) {
+            var min_ts: u64 = std.math.maxInt(u64);
+            var max_ts: u64 = 0;
+            for (0..w) |r| {
+                const rts = self.device.readSignalTs(self.rankAt(r).sig);
+                const end_r = if (rts.end_ts != 0) rts.end_ts else rts.start_ts;
+                if (end_r != 0) {
+                    if (end_r < min_ts) min_ts = end_r;
+                    if (end_r > max_ts) max_ts = end_r;
+                }
+            }
+            if (max_ts >= min_ts and min_ts != std.math.maxInt(u64)) {
+                p.onTpSkew((max_ts - min_ts) * 10);
+            }
+        }
+        finishProfBatchStep(p, self, items, t0_ns, gpu_dt, graph_replayed, 0);
+    }
 }
 
 test {

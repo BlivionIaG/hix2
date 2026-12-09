@@ -8,6 +8,7 @@ const tok_mod = @import("../loader/tokenizer.zig");
 const backend_mod = @import("../model/backend.zig");
 const mm = @import("multimodal_decode.zig");
 const vcn = @import("../hal/vcn.zig");
+const prof_mod = @import("../sched/prof.zig");
 
 pub const DEFAULT_IMAGE_TOKEN_ID: u32 = 200_054;
 
@@ -301,6 +302,7 @@ pub const IoUringHttpServer = struct {
     http_err_413: u64 = 0,
     http_err_422: u64 = 0,
     http_err_500: u64 = 0,
+    prof: ?*prof_mod.ProfSession = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -391,6 +393,7 @@ pub const IoUringHttpServer = struct {
             .wake_fd = wfd,
             .dirty_flags = dirty_flags,
             .metrics_cache = engine.snapshotMetrics(),
+            .prof = if (engine.profSessionOpaque()) |op| @ptrCast(@alignCast(op)) else null,
         };
     }
 
@@ -499,10 +502,13 @@ pub const IoUringHttpServer = struct {
     }
 
     fn flushDirtySends(self: *IoUringHttpServer) void {
+        const t0 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
+        var bytes_queued: usize = 0;
         for (self.dirty_conns.items) |ci| {
             self.dirty_flags[ci] = false;
             const c = &self.conns[ci];
             if (!c.in_use or c.closing) continue;
+            if (self.prof != null) bytes_queued += c.tx_pending.items.len;
             self.armSend(ci) catch {
                 self.beginCloseConn(ci);
                 continue;
@@ -512,6 +518,9 @@ pub const IoUringHttpServer = struct {
             }
         }
         self.dirty_conns.clearRetainingCapacity();
+        if (self.prof) |p| {
+            if (bytes_queued > 0) p.onIoUringFlush(bytes_queued, prof_mod.nowMonotonicNs() -| t0);
+        }
     }
 
     fn forceFreeConn(self: *IoUringHttpServer, idx: usize) void {
@@ -863,6 +872,24 @@ pub const IoUringHttpServer = struct {
                 req.deinit();
                 try self.armSend(idx);
             },
+            .debug_profile => {
+                req.deinit();
+                if (try self.engine.formatProfileJson(self.allocator)) |prof_json| {
+                    defer self.allocator.free(prof_json);
+                    const resp = try formatHttpJsonResponse(self.allocator, "200 OK", prof_json, parsed.keep_alive);
+                    defer self.allocator.free(resp);
+                    try c.tx_pending.appendSlice(self.allocator, resp);
+                    c.close_after_send = !parsed.keep_alive;
+                } else {
+                    const body = try api.formatApiErrorJson(self.allocator, "profiling_disabled", "profiling disabled; start with --profile <step|phase|full> or HIX2_PROF=step|phase|full");
+                    defer self.allocator.free(body);
+                    const resp = try formatHttpJsonResponse(self.allocator, "404 Not Found", body, false);
+                    defer self.allocator.free(resp);
+                    try c.tx_pending.appendSlice(self.allocator, resp);
+                    c.close_after_send = true;
+                }
+                try self.armSend(idx);
+            },
             .not_found => {
                 const body = try api.formatApiErrorJson(self.allocator, "not_found_error", "unknown endpoint");
                 defer self.allocator.free(body);
@@ -1055,6 +1082,7 @@ pub const IoUringHttpServer = struct {
                 },
                 else => {},
             }
+            if (self.prof) |p| p.onSseEnqueue(d.req_id, c.tx_pending.items.len);
             try self.markDirty(ci);
         } else {
             try c.stream_text_acc.appendSlice(self.allocator, piece);
@@ -1080,6 +1108,7 @@ pub const IoUringHttpServer = struct {
                 c.close_after_send = !c.keep_alive;
                 self.clearConnReq(c);
                 self.cancelDisconnectPoll(ci);
+                if (self.prof) |p| p.onSseEnqueue(d.req_id, c.tx_pending.items.len);
                 try self.markDirty(ci);
             }
         }

@@ -22,6 +22,7 @@ const inkling2_expert_pager = @import("../../mem/inkling2_expert_pager.zig");
 const HazardsMod = @import("../../mem/hazards.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
 const chunk_policy = @import("../../sched/chunk_policy.zig");
+const prof_mod = @import("../../sched/prof.zig");
 
 pub const DEFAULT_MAX_ACTIVE_SEQS: usize = 8;
 pub const MAX_ACTIVE_SEQS: usize = DEFAULT_MAX_ACTIVE_SEQS;
@@ -331,6 +332,7 @@ pub const ContinuousBatchEngine = struct {
     eos: backend_mod.EosSet = .{},
     tp: ?TpRuntime = null,
     mixed_policy: chunk_policy.MixedBatchPolicy,
+    prof: ?*prof_mod.ProfSession = null,
 
     fn allocEngineSlices(allocator: std.mem.Allocator, max_active_seqs: usize, max_snapshots: usize) !struct {
         slots: []ActiveRequest,
@@ -543,7 +545,7 @@ pub const ContinuousBatchEngine = struct {
         const simd_cnt = device.simdCount(0);
         const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
         const tp_w: u32 = if (tp) |t| t.world else 1;
-        return .{
+        var out = ContinuousBatchEngine{
             .allocator = allocator,
             .device = device,
             .q = q,
@@ -586,6 +588,14 @@ pub const ContinuousBatchEngine = struct {
             .enable_megakernel = ec.enable_megakernel,
             .tp = tp,
         };
+        const prof_mode = prof_mod.parseProfModeEnv();
+        if (prof_mode != .off) {
+            if (prof_mod.ProfSession.init(allocator, device, q, prof_mode)) |p| {
+                out.prof = p;
+                out.syncProfMem();
+            } else |_| {}
+        }
+        return out;
     }
 
     pub fn initFromPack(
@@ -831,6 +841,12 @@ pub const ContinuousBatchEngine = struct {
 
     pub fn deinit(self: *ContinuousBatchEngine) void {
         self.stopAllPersistentWorkers();
+        if (self.prof) |p| {
+            self.syncProfMem();
+            p.printSummaryDebug();
+            p.deinit(true);
+            self.prof = null;
+        }
         self.clearRadixCache();
         for (&self.conv_zero_descs) |*cz_opt| {
             if (cz_opt.*) |buf| {
@@ -1000,6 +1016,8 @@ pub const ContinuousBatchEngine = struct {
             .sampling = sampling,
             .eos_token_id = eos_token_id,
         });
+        prof_mod.usdtProbe2("hix2", "req_enqueue", id, owned.len);
+        if (self.prof) |p| p.onEnqueue(id, owned.len);
         return id;
     }
 
@@ -1062,6 +1080,8 @@ pub const ContinuousBatchEngine = struct {
                 self.allocator.free(removed.images);
                 self.purgeDeltasForReq(req_id);
                 self.total_requests_cancelled += 1;
+                prof_mod.usdtProbe2("hix2", "req_cancel", req_id, 0);
+                if (self.prof) |p| p.onCancel(req_id);
                 return true;
             }
         }
@@ -1080,6 +1100,8 @@ pub const ContinuousBatchEngine = struct {
                 sl.* = .{};
                 self.purgeDeltasForReq(req_id);
                 self.total_requests_cancelled += 1;
+                prof_mod.usdtProbe2("hix2", "req_cancel", req_id, 0);
+                if (self.prof) |p| p.onCancel(req_id);
                 return true;
             }
         }
@@ -1301,6 +1323,7 @@ pub const ContinuousBatchEngine = struct {
                 .swapped = sw,
             };
             try self.waiting.insert(self.allocator, 0, item);
+            if (self.prof) |p| p.onPreempt(sl.req_id);
             self.releaseSlotVisPool(sl);
             sl.* = .{};
             self.total_preemptions += 1;
@@ -1343,6 +1366,7 @@ pub const ContinuousBatchEngine = struct {
         self.allocator.free(sl.prompt_tokens);
         if (sl.last_taps_bf16.len > 0) self.allocator.free(sl.last_taps_bf16);
         sl.generated.deinit(self.allocator);
+        if (self.prof) |p| p.onPreempt(sl.req_id);
         self.releaseSlotVisPool(sl);
         sl.* = .{};
         self.total_preemptions += 1;
@@ -1707,6 +1731,8 @@ pub const ContinuousBatchEngine = struct {
             .vis_cursor = 0,
             .vis_total = n_vis_cells,
         };
+        prof_mod.usdtProbe2("hix2", "req_admit", item.req_id, start_pos);
+        if (self.prof) |p| p.onAdmit(item.req_id, item.preserved_cached_prompt_tokens orelse start_pos);
     }
 
     fn waitPendingVision(self: *ContinuousBatchEngine) !void {
@@ -1978,6 +2004,8 @@ pub const ContinuousBatchEngine = struct {
             sl.in_use = false;
             self.total_requests_completed += 1;
         }
+        prof_mod.usdtProbe2("hix2", "req_token", sl.req_id, tok);
+        if (self.prof) |p| p.onToken(sl.req_id, tok, done);
     }
 
     const ExecHandles = struct {
@@ -2464,6 +2492,15 @@ pub const ContinuousBatchEngine = struct {
         try self.admitWaiting();
         if (!self.hasActiveWork()) return false;
 
+        const prof_opt = self.prof;
+        const prof_t0_ns: u64 = if (prof_opt != null) prof_mod.nowMonotonicNs() else 0;
+        const prof_dec0 = self.total_decode_steps;
+        const prof_pf0 = self.total_prefill_tokens_computed;
+        const prof_mega0 = self.total_megakernel_steps;
+        const prof_spec0 = self.total_spec_steps;
+        const prof_rag0 = self.total_ragged_steps;
+        const prof_ghit0 = self.b_ws.graph_hits;
+
         // Pre-ensure +2 KV blocks for each currently decoding slot (preemption-safe before building batch lists).
         for (0..self.slots.len) |si| {
             const sl = &self.slots[si];
@@ -2604,6 +2641,7 @@ pub const ContinuousBatchEngine = struct {
                     if (is_prompt_end) {
                         try self.finishPrefillSlot(pref_si, first_tok, want_taps);
                     }
+                    self.finishProfStep(prof_t0_ns, prof_dec0, prof_pf0, prof_mega0, prof_spec0, prof_rag0, prof_ghit0, n_dec, 1);
                     return true;
                 }
             }
@@ -2923,7 +2961,151 @@ pub const ContinuousBatchEngine = struct {
                 try self.finishPrefillSlot(si, first_tok, want_taps);
             }
         }
+        var dec_cnt: usize = 0;
+        var pf_cnt: usize = 0;
+        for (self.slots) |sl| {
+            if (!sl.in_use) continue;
+            if (sl.phase == .decoding) dec_cnt += 1 else pf_cnt += 1;
+        }
+        self.finishProfStep(prof_t0_ns, prof_dec0, prof_pf0, prof_mega0, prof_spec0, prof_rag0, prof_ghit0, dec_cnt, pf_cnt);
         return true;
+    }
+
+    fn finishProfStep(
+        self: *ContinuousBatchEngine,
+        t0_ns: u64,
+        dec0: u64,
+        pf0: u64,
+        mega0: u64,
+        spec0: u64,
+        rag0: u64,
+        ghit0: u64,
+        n_dec_slots: usize,
+        n_pf_slots: usize,
+    ) void {
+        const p = self.prof orelse return;
+        const pf_toks: usize = @intCast(self.total_prefill_tokens_computed -| pf0);
+        const is_mega = (self.total_megakernel_steps > mega0);
+        const is_dspark = (self.total_spec_steps > spec0);
+        const is_ragged = (self.total_ragged_steps > rag0);
+        const graph_hit = (self.b_ws.graph_hits > ghit0);
+        const sig_ts = self.device.readSignalTs(&self.sig);
+        const gpu_ticks = sig_ts.end_ts -| sig_ts.start_ts;
+        if (self.tp) |*tp| {
+            const w: usize = @intCast(tp.world);
+            if (w > 1) {
+                var min_ts: u64 = std.math.maxInt(u64);
+                var max_ts: u64 = 0;
+                const ts0 = sig_ts;
+                const e0 = if (ts0.end_ts != 0) ts0.end_ts else ts0.start_ts;
+                if (e0 != 0) {
+                    min_ts = @min(min_ts, e0);
+                    max_ts = @max(max_ts, e0);
+                }
+                for (1..w) |r| {
+                    const rts = self.device.readSignalTs(&tp.sigs[r]);
+                    const er = if (rts.end_ts != 0) rts.end_ts else rts.start_ts;
+                    if (er != 0) {
+                        min_ts = @min(min_ts, er);
+                        max_ts = @max(max_ts, er);
+                    }
+                }
+                if (max_ts >= min_ts and min_ts != std.math.maxInt(u64)) {
+                    p.onTpSkew((max_ts - min_ts) * 10);
+                }
+            }
+        }
+        const dec_n: usize = @max(n_dec_slots, @as(usize, @intCast(self.total_decode_steps -| dec0)));
+        prof_mod.usdtProbe2("hix2", "inkling2_step", dec_n, pf_toks);
+        p.recordStepEx(
+            prof_mod.nowMonotonicNs() -| t0_ns,
+            gpu_ticks,
+            if (is_ragged) dec_n else if (pf_toks == 0 or is_mega or is_dspark) dec_n else 0,
+            if (is_ragged) n_pf_slots else if (pf_toks > 0) 1 else 0,
+            pf_toks,
+            is_mega,
+            graph_hit,
+            is_dspark,
+            0,
+        );
+        for (self.slots) |sl| {
+            if (!sl.in_use) continue;
+            const r_blks = if (sl.shared_prefix_len > 0) (sl.shared_prefix_len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE else 0;
+            p.onReqContext(sl.req_id, sl.prompt_tokens.len + sl.generated.items.len, r_blks);
+        }
+        self.syncProfMem();
+    }
+
+    pub fn syncProfMem(self: *ContinuousBatchEngine) void {
+        const p = self.prof orelse return;
+        var kv_b: u64 = 0;
+        for (self.m.pager.kv.kv_pool_slices) |s| kv_b += s.size;
+        var w_arena_b: u64 = self.m.arena.offset;
+        var scr_b: u64 = self.p_ws.arena.offset + self.b_ws.arena.offset;
+        var aql_b: u64 = self.b_ws.graph_cache.totalVramBytes();
+        var moe_off_b: u64 = 0;
+        if (self.m.expert_pager) |*ep| {
+            for (ep.core.layers) |lp| {
+                if (lp.pool.vram_buf) |vb| moe_off_b += vb.size;
+            }
+        }
+        var gtt_kv_b: u64 = 0;
+        var disk_b: u64 = 0;
+        if (self.kv_offload) |*kvo| {
+            if (kvo.store.ram_buf) |rb| gtt_kv_b += rb.size;
+            disk_b += kvo.store.stats.bytes_disk_write;
+        }
+        if (self.tp) |*tp| {
+            const w: usize = @intCast(tp.world);
+            for (1..w) |r| {
+                w_arena_b += tp.models[r].arena.offset;
+                scr_b += tp.workspaces[r].arena.offset + tp.b_workspaces[r].arena.offset;
+                aql_b += tp.b_workspaces[r].graph_cache.totalVramBytes();
+                for (tp.models[r].pager.kv.kv_pool_slices) |s| kv_b += s.size;
+                if (tp.models[r].expert_pager) |*ep| {
+                    for (ep.core.layers) |lp| {
+                        if (lp.pool.vram_buf) |vb| moe_off_b += vb.size;
+                    }
+                }
+                if (tp.kv_offloads[r]) |*kvo| {
+                    if (kvo.store.ram_buf) |rb| gtt_kv_b += rb.size;
+                    disk_b += kvo.store.stats.bytes_disk_write;
+                }
+            }
+        }
+        var active_blks: usize = 0;
+        for (self.slots) |sl| {
+            if (sl.in_use and sl.prefill_cursor > 0) {
+                active_blks += (sl.seq_pos + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+            }
+        }
+        const tot_b = @max(@as(usize, 1), self.m.pager.blocks_per_visit);
+        const free_b = @min(self.m.pager.freeBlocksRemaining(5), tot_b);
+        const used_b = tot_b -| free_b;
+        const act_b = @min(active_blks, used_b);
+        const radix_b = used_b -| act_b;
+
+        p.updateMem(.{
+            .vram_weights_bytes = w_arena_b -| kv_b,
+            .vram_scratch_bytes = scr_b,
+            .vram_kv_bytes = kv_b,
+            .vram_kv_free_bytes = (kv_b * free_b) / tot_b,
+            .vram_kv_active_bytes = (kv_b * act_b) / tot_b,
+            .vram_kv_radix_bytes = (kv_b * radix_b) / tot_b,
+            .vram_moe_offload_bytes = moe_off_b,
+            .vram_aql_graph_bytes = aql_b,
+            .gtt_kv_offload_bytes = gtt_kv_b,
+            .disk_spill_bytes = disk_b,
+        });
+    }
+
+    pub fn formatProfileJson(self: *const ContinuousBatchEngine, allocator: std.mem.Allocator) !?[]u8 {
+        const p = self.prof orelse return null;
+        return try p.formatJsonAlloc(allocator);
+    }
+
+    pub fn profSessionOpaque(self: *const ContinuousBatchEngine) ?*anyopaque {
+        return if (self.prof) |p| @ptrCast(p) else null;
     }
 };
 

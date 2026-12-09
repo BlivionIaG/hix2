@@ -168,6 +168,7 @@ Tagged `v*` releases auto-publish the distroless image to `ghcr.io/blivioniag/hi
 | `--gpu-memory-utilization <f>` | — | `0.90` | `0.10..0.98` | Fraction of GPU VRAM used for sizing |
 | `--ram-budget-mb <n>` | — | `0` | `0` or `>= TP world` (MiB) | Host RAM offload budget (Inkling-2-Mini / Qwen4 only; required `> 0` for KV disk spill) |
 | `--spill-dir <dir>` | — | `null` | directory path | Parent directory for private disk spill (Inkling-2-Mini / Qwen4 only; KV spill requires `--ram-budget-mb > 0`, auto MoE offload may still spill experts at `0`) |
+| `--profile <mode>` | `HIX2_PROF` | `off` | `off` \| `step` \| `phase` \| `full` | Opt-in zero-ROCm AQL/KFD/USDT profiler & `/debug/profile` (`0.00%` overhead when `off`) |
 | `-h`, `--help` | — | — | flag | Print command usage and exit |
 
 ### `hix2 pack <model-dir> [out.hix2pack]`
@@ -182,6 +183,7 @@ Repacks a safetensors directory into a `.hix2pack` archive (defaults to `<model-
 
 - `GET /health`: Returns runtime status JSON (`status`, `engine`, `backend`, `zero_rocm`).
 - `GET /metrics`: Exports Prometheus gauges and counters (`text/plain; version=0.0.4`).
+- `GET /debug/profile`: Opt-in JSON telemetry (per-request timelines, concurrency/async overlap, non-stalling AQL phase GPU durations, live/peak subsystem memory & radix context attribution, KFD SMI events, `io_uring` & TP skew). Returns `404 Not Found` unless started with `--profile <step|phase|full>` or `HIX2_PROF=step|phase|full`.
 - `GET /v1/models`: Returns the active served model ID in OpenAI list format.
 - `POST /v1/completions`: OpenAI text completions (`stream: false | true` SSE).
 - `POST /v1/chat/completions`: OpenAI chat completions (`stream: false | true` SSE, multimodal text, image, video, and audio).
@@ -221,6 +223,16 @@ flowchart LR
 - **Prefix Cache Counters:** `hix2_radix_hits_total`, `hix2_radix_blocks_evicted_total`, `hix2_prefill_tokens_saved_total`, `hix2_prefill_tokens_computed_total`.
 - **Execution and Speculation Counters:** `hix2_decode_steps_total`, `hix2_ragged_steps_total`, `hix2_megakernel_steps_total`, `hix2_spec_steps_total`, `hix2_spec_proposed_total`, `hix2_spec_accepted_total`.
 - **Vision Counters:** `hix2_vision_calls_total`, `hix2_vcn_decodes_total`.
+
+### Opt-In Profiling (`--profile`, `HIX2_PROF`, and eBPF Watchdog)
+
+- **Default (`off`):** Only `.note.stapsdt` single-byte `0x90 nop` USDT markers remain in the binary (`0.00%` runtime overhead, `GET /debug/profile` returns `404`).
+- **Modes (`--profile <mode>` on `serve`/`test` or `HIX2_PROF=<mode>`):**
+  - `step`: Queue/TTFT/ITL timelines, step host/GPU latency (`AMDKFD_IOC_GET_CLOCK_COUNTERS` + `AmdSignal.start_ts`/`end_ts`), concurrency/ragged/`PleWorker`/`io_uring`/TP-skew stats, live+peak subsystem memory, and KFD SMI events (unprivileged).
+  - `phase`: Adds non-stalling per-phase GPU durations (`embed_hc`, `hc_in`, `gdn`, `qsa`, `moe`, `lm_head`) via direct `CompletionSignal`s and interior `AqlGraph` signal patching (`replayGraphPhases`, zero extra barriers).
+  - `full`: Enables all timelines, phase timestamps, `io_uring` flush ring entries, and full JSON snapshots via `GET /debug/profile` plus shutdown summary on `SIGINT`/`SIGTERM`.
+  - `HIX2_QWEN4_MEGA_PROFILE=1`: Selects the profiled Qwen4 megakernel variant (`[MEGA-PROFILE]` per-block GPU cycle breakdown).
+- **Kernel eBPF Probes (`zig build ebpf` -> `zig-out/ebpf/kfd_watch.bpf.o`):** Non-BTF tracepoints/kprobes (`vmscan`, `compaction`, `amdgpu_bo_*`, `io_uring_*`, `evict_process_queues_cpsch`, `ttm_bo_evict`) verified at compile/test time (`test ebpf`), with zero `libbpf` or ROCm runtime dependencies in `hix2`. Unprivileged userspace mode works with `CapEff=0`; attaching kernel eBPF programs externally (`bpftrace`/`bpftool`) requires `CAP_BPF` + `CAP_PERFMON` (or `CAP_SYS_ADMIN`). See [`docs/EBPF_PROFILER_STUDY.md`](EBPF_PROFILER_STUDY.md).
 
 ---
 

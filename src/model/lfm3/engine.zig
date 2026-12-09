@@ -22,6 +22,7 @@ const prep = @import("image_prep.zig");
 const vcn = @import("../../hal/vcn.zig");
 const vcn_pool_mod = @import("../vcn_vision_pool.zig");
 const chunk_policy = @import("../../sched/chunk_policy.zig");
+const prof_mod = @import("../../sched/prof.zig");
 
 const C = cfgm.Lfm3Config;
 
@@ -151,6 +152,7 @@ pub const Lfm3Engine = struct {
     total_prefix_hit_tokens: u64 = 0,
     tick: u64 = 0,
     mixed_policy: chunk_policy.MixedBatchPolicy,
+    prof: ?*prof_mod.ProfSession = null,
 
     pub fn initFromPack(
         allocator: std.mem.Allocator,
@@ -233,10 +235,23 @@ pub const Lfm3Engine = struct {
             sl.kv_copy_descs = try eng.arena.alloc(32 * @sizeOf(abi.Hix2BlitDesc), 64);
             try sl.snap_pos.ensureTotalCapacity(allocator, snapCap(cfg));
         }
+        const prof_mode = prof_mod.parseProfModeEnv();
+        if (prof_mode != .off) {
+            if (prof_mod.ProfSession.init(allocator, device, q, prof_mode)) |p| {
+                eng.prof = p;
+                eng.syncProfMem();
+            } else |_| {}
+        }
         return eng;
     }
 
     pub fn deinit(self: *Lfm3Engine) void {
+        if (self.prof) |p| {
+            self.syncProfMem();
+            p.printSummaryDebug();
+            p.deinit(true);
+            self.prof = null;
+        }
         self.rn.deinit();
         if (self.audio) |*a| a.deinit();
         for (self.waiting.items) |wr| {
@@ -432,6 +447,8 @@ pub const Lfm3Engine = struct {
         const req_id = self.next_req_id;
         self.next_req_id += 1;
         try self.waiting.append(self.allocator, .{ .req_id = req_id, .prompt_tokens = copy, .keys = keys, .images = images, .runs = run_slice, .sampling = sampling, .eos_token_id = eos_token_id });
+        prof_mod.usdtProbe2("hix2", "req_enqueue", req_id, copy.len);
+        if (self.prof) |p| p.onEnqueue(req_id, copy.len);
         return req_id;
     }
 
@@ -442,6 +459,8 @@ pub const Lfm3Engine = struct {
                 self.freeWaitingMedia(wr);
                 _ = self.waiting.orderedRemove(i);
                 self.total_requests_cancelled += 1;
+                prof_mod.usdtProbe2("hix2", "req_cancel", req_id, 0);
+                if (self.prof) |p| p.onCancel(req_id);
                 return true;
             }
         }
@@ -459,6 +478,8 @@ pub const Lfm3Engine = struct {
                 sl.in_use = false;
                 self.releaseImages(sl);
                 self.total_requests_cancelled += 1;
+                prof_mod.usdtProbe2("hix2", "req_cancel", req_id, 0);
+                if (self.prof) |p| p.onCancel(req_id);
                 return true;
             }
         }
@@ -596,6 +617,11 @@ pub const Lfm3Engine = struct {
             }
             self.tick += 1;
             sl.last_used = self.tick;
+            prof_mod.usdtProbe2("hix2", "req_admit", sl.req_id, sl.cached_prompt_tokens);
+            if (self.prof) |p| {
+                p.onAdmit(sl.req_id, sl.cached_prompt_tokens);
+                p.onReqContext(sl.req_id, sl.prompt_len, sl.snap_pos.items.len);
+            }
         }
     }
 
@@ -780,6 +806,9 @@ pub const Lfm3Engine = struct {
         }
         if (nb == 0 and npf == 0) return false;
 
+        const t0_ns: u64 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
+        const dec_before = self.total_decode_steps;
+        const pf_tok_before = self.total_prefill_tokens_computed;
         const had_decode = (nb > 0);
         const mixed_cap = @min(@as(usize, self.cfg.max_chunk), self.mixed_policy.mixedTotalCap(nb));
         var pf_idx: usize = 0;
@@ -799,6 +828,18 @@ pub const Lfm3Engine = struct {
             }
         }
         if (nb > 0) try self.runDecodeAndOptionalPrefill(batch[0..nb], null, false);
+        prof_mod.usdtProbe2("hix2", "lfm3_step", nb + npf, self.total_prefill_tokens_computed -| pf_tok_before);
+        if (self.prof) |p| {
+            const sig_ts = self.device.readSignalTs(self.rn.sig);
+            const gpu_ticks = sig_ts.end_ts -| sig_ts.start_ts;
+            const dec_n: usize = @intCast(self.total_decode_steps -| dec_before);
+            const pf_toks: usize = @intCast(self.total_prefill_tokens_computed -| pf_tok_before);
+            p.recordStepEx(prof_mod.nowMonotonicNs() -| t0_ns, gpu_ticks, dec_n, npf, pf_toks, false, self.rn.batched, false, 0);
+            for (self.slots) |sl| {
+                if (sl.in_use) p.onReqContext(sl.req_id, sl.prompt_len + sl.generated_count, sl.snap_pos.items.len);
+            }
+            self.syncProfMem();
+        }
         return true;
     }
 
@@ -835,6 +876,8 @@ pub const Lfm3Engine = struct {
             self.releaseImages(sl);
             self.total_requests_completed += 1;
         }
+        prof_mod.usdtProbe2("hix2", "req_token", sl.req_id, tok);
+        if (self.prof) |p| p.onToken(sl.req_id, tok, finished);
     }
 
     /// Speech request: decide what the slot just computed (hidden row at `row_va`, text token `tok` sampled from it)
@@ -968,6 +1011,33 @@ pub const Lfm3Engine = struct {
 
     pub fn backend(self: *Lfm3Engine) backend_mod.EngineBackend {
         return backend_mod.EngineBackend.from(Lfm3Engine, self);
+    }
+
+    pub fn syncProfMem(self: *Lfm3Engine) void {
+        const p = self.prof orelse return;
+        const kv_tot: u64 = self.slots.len * runner.SeqState.bytes(self.cfg.max_seq_len);
+        const scratch_tot: u64 = runner.Runner.bytes(self.cfg.max_chunk, @intCast(self.cfg.max_active_seqs));
+        var kv_used_bytes: u64 = 0;
+        for (self.slots) |sl| {
+            if (sl.in_use) kv_used_bytes += runner.SeqState.bytes(self.cfg.max_seq_len);
+        }
+        p.updateMem(.{
+            .vram_weights_bytes = self.arena.offset -| kv_tot -| scratch_tot,
+            .vram_kv_bytes = kv_tot,
+            .vram_kv_active_bytes = kv_used_bytes,
+            .vram_kv_free_bytes = kv_tot -| kv_used_bytes,
+            .vram_scratch_bytes = scratch_tot,
+            .vram_aql_graph_bytes = self.rn.graph_cache.totalVramBytes(),
+        });
+    }
+
+    pub fn formatProfileJson(self: *const Lfm3Engine, allocator: std.mem.Allocator) !?[]u8 {
+        const p = self.prof orelse return null;
+        return try p.formatJsonAlloc(allocator);
+    }
+
+    pub fn profSessionOpaque(self: *const Lfm3Engine) ?*anyopaque {
+        return if (self.prof) |p| @ptrCast(p) else null;
     }
 };
 

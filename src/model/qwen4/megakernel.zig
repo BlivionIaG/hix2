@@ -420,6 +420,7 @@ pub const Qwen4MegaWorker = struct {
     profile_enabled: bool = false,
     next_seq: u64 = 1,
     steps_executed: u64 = 0,
+    session_steps_executed: u64 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -547,6 +548,7 @@ pub const Qwen4MegaWorker = struct {
         if (self.profile_enabled) {
             @memset(self.pkt_buf.host_ptr.?[256..512], 0);
         }
+        self.session_steps_executed = 0;
         try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice);
         try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice);
         self.next_seq = 1;
@@ -614,6 +616,7 @@ pub const Qwen4MegaWorker = struct {
         asm volatile ("lfence" ::: .{ .memory = true });
         if (pkt.status != abi.HIX2_QWEN4_STEP_STATUS_OK) return error.KernelFailed;
         self.steps_executed += 1;
+        self.session_steps_executed += 1;
         return .{
             .token_id = pkt.out_token_id,
             .status = pkt.status,
@@ -630,7 +633,7 @@ pub const Qwen4MegaWorker = struct {
         @atomicStore(u64, @as(*u64, @ptrCast(@volatileCast(&pkt.seq))), seq, .release);
         self.device.waitSignal(self.q, &self.worker_sig, 5_000_000_000) catch {};
         self.worker_active = false;
-        if (self.profile_enabled and self.steps_executed > 0) {
+        if (self.profile_enabled and self.session_steps_executed > 0) {
             asm volatile ("lfence" ::: .{ .memory = true });
             const names = [_][]const u8{
                 "embed",      "ple",         "attn_hc_in", "gdn_g1_g2",
@@ -640,12 +643,12 @@ pub const Qwen4MegaWorker = struct {
                 "final_hc",   "lm_head",     "argmax",
             };
             const base: [*]const u64 = @ptrCast(@alignCast(self.pkt_buf.host_ptr.? + 256));
-            const steps_f: f64 = @floatFromInt(self.steps_executed);
+            const steps_f: f64 = @floatFromInt(self.session_steps_executed);
             var sum_ticks: u64 = 0;
             for (0..names.len) |i| sum_ticks += base[i];
             std.debug.print(
                 "[MEGA-PROFILE] ctas={d} steps={d} total_ticks_per_step={d:.0} (~{d:.3} ms @100MHz):\n",
-                .{ self.mega_ctas, self.steps_executed, @as(f64, @floatFromInt(sum_ticks)) / steps_f, @as(f64, @floatFromInt(sum_ticks)) / (steps_f * 100_000.0) },
+                .{ self.mega_ctas, self.session_steps_executed, @as(f64, @floatFromInt(sum_ticks)) / steps_f, @as(f64, @floatFromInt(sum_ticks)) / (steps_f * 100_000.0) },
             );
             for (names, 0..) |nm, i| {
                 const ms = @as(f64, @floatFromInt(base[i])) / (steps_f * 100_000.0);

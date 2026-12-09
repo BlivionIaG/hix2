@@ -10,6 +10,9 @@ pub const BpfElfSummary = struct {
     has_compaction_tp: bool,
     has_kfd_evict_kp: bool,
     has_kfd_restore_kp: bool,
+    has_amdgpu_bo_tp: bool = false,
+    has_io_uring_tp: bool = false,
+    has_ttm_kfd_kp: bool = false,
 };
 
 pub const HostIntegrity = struct {
@@ -95,6 +98,9 @@ pub fn validateBpfElf(elf: []const u8) !BpfElfSummary {
             if (std.mem.indexOf(u8, name, "mm_compaction_begin") != null) summary.has_compaction_tp = true;
             if (std.mem.indexOf(u8, name, "evict_process_queues_cpsch") != null) summary.has_kfd_evict_kp = true;
             if (std.mem.indexOf(u8, name, "restore_process_queues_cpsch") != null) summary.has_kfd_restore_kp = true;
+            if (std.mem.indexOf(u8, name, "amdgpu_bo_") != null) summary.has_amdgpu_bo_tp = true;
+            if (std.mem.indexOf(u8, name, "io_uring_") != null) summary.has_io_uring_tp = true;
+            if (std.mem.indexOf(u8, name, "ttm_bo_evict") != null or std.mem.indexOf(u8, name, "kfd_ioctl_alloc_memory_of_gpu") != null) summary.has_ttm_kfd_kp = true;
         }
     }
     return summary;
@@ -138,7 +144,7 @@ fn readProcFileSmall(path: [*:0]const u8, buf: []u8) ?[]const u8 {
     return buf[0..@intCast(n_rc)];
 }
 
-pub fn readEvictedMsSelf(io: std.Io, allocator: std.mem.Allocator) u64 {
+fn readEvictedMsNoAlloc(io: std.Io) u64 {
     const pid = linux.getpid();
     var total: u64 = 0;
     var path_buf: [256]u8 = undefined;
@@ -148,15 +154,26 @@ pub fn readEvictedMsSelf(io: std.Io, allocator: std.mem.Allocator) u64 {
     var it = dir.iterate();
     while (it.next(io) catch null) |ent| {
         if (!std.mem.startsWith(u8, ent.name, "stats_")) continue;
-        var fpath_buf: [320]u8 = undefined;
-        const ev_path = std.fmt.bufPrint(&fpath_buf, "{s}/{s}/evicted_ms", .{ dir_path, ent.name }) catch continue;
-        const data = std.Io.Dir.readFileAlloc(.cwd(), io, ev_path, allocator, .limited(1024)) catch continue;
-        defer allocator.free(data);
-        const trimmed = std.mem.trim(u8, data, " \t\r\n");
+        var fpath_buf: [320:0]u8 = undefined;
+        const ev_s = std.fmt.bufPrint(fpath_buf[0 .. fpath_buf.len - 1], "{s}/{s}/evicted_ms", .{ dir_path, ent.name }) catch continue;
+        fpath_buf[ev_s.len] = 0;
+        const ev_path: [*:0]const u8 = @ptrCast(fpath_buf[0..ev_s.len :0]);
+        var val_buf: [64]u8 = undefined;
+        const raw = readProcFileSmall(ev_path, &val_buf) orelse continue;
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
         const val = std.fmt.parseInt(u64, trimmed, 10) catch 0;
         total += val;
     }
     return total;
+}
+
+pub fn readKfdEvictedMs() u64 {
+    return readEvictedMsNoAlloc(std.Io.Threaded.global_single_threaded.io());
+}
+
+pub fn readEvictedMsSelf(io: std.Io, allocator: std.mem.Allocator) u64 {
+    _ = allocator;
+    return readEvictedMsNoAlloc(io);
 }
 
 pub fn snapshotTelemetry(io: std.Io, allocator: std.mem.Allocator) VmStatSnapshot {
@@ -246,7 +263,7 @@ pub fn runEbpfWatchdogTest(
     if (!summary.has_maps_section or !summary.has_reclaim_tp or !summary.has_compaction_tp or !summary.has_kfd_evict_kp or !summary.has_kfd_restore_kp) {
         return error.InvalidBpfElf;
     }
-    try out.print("[PASS] ebpf_elf ({s}): em_bpf={} sections={d} maps={} probes={d} (reclaim={},compact={},kfd_evict={},kfd_restore={})\n", .{
+    try out.print("[PASS] ebpf_elf ({s}): em_bpf={} sections={d} maps={} probes={d} (reclaim={},compact={},kfd_evict={},kfd_restore={},amdgpu_bo={},io_uring={},ttm_kfd={})\n", .{
         bpf_obj_path,
         summary.valid_em_bpf,
         summary.num_sections,
@@ -256,6 +273,9 @@ pub fn runEbpfWatchdogTest(
         summary.has_compaction_tp,
         summary.has_kfd_evict_kp,
         summary.has_kfd_restore_kp,
+        summary.has_amdgpu_bo_tp,
+        summary.has_io_uring_tp,
+        summary.has_ttm_kfd_kp,
     });
 
     const t0 = snapshotTelemetry(io, allocator);
@@ -337,4 +357,45 @@ test "validateBpfElf parses synthetic EM_BPF section table" {
     try std.testing.expect(s.has_maps_section);
     try std.testing.expectEqual(@as(u32, 4), s.probe_sections);
     try std.testing.expect(s.has_reclaim_tp and s.has_compaction_tp and s.has_kfd_evict_kp and s.has_kfd_restore_kp);
+    try std.testing.expect(!s.has_amdgpu_bo_tp and !s.has_io_uring_tp and !s.has_ttm_kfd_kp);
+}
+
+test "validateBpfElf detects extended amdgpu, io_uring, and ttm/kfd sections" {
+    const shstr = "\x00.shstrtab\x00.maps\x00tracepoint/amdgpu/amdgpu_bo_create\x00tracepoint/io_uring/io_uring_submit_req\x00kprobe/ttm_bo_evict\x00kprobe/kfd_ioctl_alloc_memory_of_gpu\x00";
+    var buf: [64 + shstr.len + 7 * 64]u8 = @splat(0);
+    @memcpy(buf[0..4], "\x7fELF");
+    buf[4] = 2;
+    buf[5] = 1;
+    buf[6] = 1;
+    std.mem.writeInt(u16, buf[16..18], 1, .little);
+    std.mem.writeInt(u16, buf[18..20], 247, .little);
+    std.mem.writeInt(u32, buf[20..24], 1, .little);
+    std.mem.writeInt(u64, buf[40..48], 64 + shstr.len, .little);
+    std.mem.writeInt(u16, buf[58..60], 64, .little);
+    std.mem.writeInt(u16, buf[60..62], 7, .little);
+    std.mem.writeInt(u16, buf[62..64], 1, .little);
+    @memcpy(buf[64 .. 64 + shstr.len], shstr);
+    const names = [_][]const u8{
+        "",
+        ".shstrtab",
+        ".maps",
+        "tracepoint/amdgpu/amdgpu_bo_create",
+        "tracepoint/io_uring/io_uring_submit_req",
+        "kprobe/ttm_bo_evict",
+        "kprobe/kfd_ioctl_alloc_memory_of_gpu",
+    };
+    var off_in_str: u32 = 0;
+    for (names, 0..) |nm, idx| {
+        const sh = buf[64 + shstr.len + idx * 64 ..][0..64];
+        std.mem.writeInt(u32, sh[0..4], off_in_str, .little);
+        if (idx == 1) {
+            std.mem.writeInt(u64, sh[24..32], 64, .little);
+            std.mem.writeInt(u64, sh[32..40], shstr.len, .little);
+        }
+        off_in_str += @intCast(nm.len + 1);
+    }
+    const s = try validateBpfElf(&buf);
+    try std.testing.expect(s.has_maps_section);
+    try std.testing.expectEqual(@as(u32, 4), s.probe_sections);
+    try std.testing.expect(s.has_amdgpu_bo_tp and s.has_io_uring_tp and s.has_ttm_kfd_kp);
 }

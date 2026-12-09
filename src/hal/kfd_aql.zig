@@ -194,6 +194,20 @@ const KfdSetTrapHandlerArgs = extern struct {
     pad: u32 = 0,
 };
 
+const KfdClockCountersArgs = extern struct {
+    gpu_clock_counter: u64 = 0,
+    cpu_clock_counter: u64 = 0,
+    system_clock_counter: u64 = 0,
+    system_clock_freq: u64 = 0,
+    gpu_id: u32 = 0,
+    pad: u32 = 0,
+};
+
+const KfdSmiEventsArgs = extern struct {
+    gpuid: u32 = 0,
+    anon_fd: u32 = 0,
+};
+
 const DrmAmdgpuGemCreateIn = extern struct {
     bo_size: u64,
     alignment: u64,
@@ -232,6 +246,7 @@ const IOC_GET_VERSION = kfdIor(0x01, KfdGetVersionArgs);
 const IOC_CREATE_QUEUE = kfdIowr(0x02, KfdCreateQueueArgs);
 const IOC_DESTROY_QUEUE = kfdIowr(0x03, KfdDestroyQueueArgs);
 const IOC_SET_MEMORY_POLICY = kfdIow(0x04, KfdSetMemoryPolicyArgs);
+const IOC_GET_CLOCK_COUNTERS = kfdIowr(0x05, KfdClockCountersArgs);
 const IOC_SET_SCRATCH_BACKING_VA = kfdIowr(0x11, KfdSetScratchBackingVaArgs);
 const IOC_SET_TRAP_HANDLER = kfdIow(0x13, KfdSetTrapHandlerArgs);
 const IOC_GET_PROCESS_APERTURES_NEW = kfdIowr(0x14, KfdGetProcessAperturesNewArgs);
@@ -241,6 +256,7 @@ const IOC_FREE_MEMORY_OF_GPU = kfdIow(0x17, KfdFreeMemoryOfGpuArgs);
 const IOC_MAP_MEMORY_TO_GPU = kfdIowr(0x18, KfdMapMemoryToGpuArgs);
 const IOC_UNMAP_MEMORY_FROM_GPU = kfdIowr(0x19, KfdMapMemoryToGpuArgs);
 const IOC_IMPORT_DMABUF = kfdIowr(0x1D, KfdImportDmabufArgs);
+const IOC_SMI_EVENTS = kfdIowr(0x1F, KfdSmiEventsArgs);
 const IOC_SVM_6 = kfdIowr(0x20, KfdSvmArgs6); // 0xc048_4b20
 
 pub const AqlDispatchPacket = extern struct {
@@ -549,6 +565,11 @@ pub const KfdAql = struct {
         .beginGraphCapture = beginGraphCapture,
         .endGraphCapture = endGraphCapture,
         .replayGraph = replayGraph,
+        .replayGraphPhases = replayGraphPhases,
+        .setQueueProfiling = setQueueProfiling,
+        .getClockCounters = getClockCounters,
+        .readSignalTs = readSignalTs,
+        .openSmiEvents = openSmiEvents,
     };
 
     fn simdCount(ctx: *anyopaque, dev: u32) u32 {
@@ -1402,6 +1423,16 @@ pub const KfdAql = struct {
         graph: *const hal.AqlGraph,
         signal: ?*hal.Signal,
     ) hal.Error!void {
+        return replayGraphPhases(ctx, q_handle, graph, signal, &.{});
+    }
+
+    fn replayGraphPhases(
+        ctx: *anyopaque,
+        q_handle: hal.QueueHandle,
+        graph: *const hal.AqlGraph,
+        signal: ?*hal.Signal,
+        phase_patches: []const hal.PhaseSignalPatch,
+    ) hal.Error!void {
         const self = fromCtx(ctx);
         if (q_handle.idx >= self.queues.items.len) return error.InvalidGpu;
         const q = &(self.queues.items[q_handle.idx] orelse return error.InvalidGpu);
@@ -1426,6 +1457,7 @@ pub const KfdAql = struct {
 
         const ring_pkts: [*]AqlDispatchPacket = @ptrCast(@alignCast(q.ring_buf.host_ptr.?));
         const base_idx = q.write_idx;
+        var patch_i: usize = 0;
         for (graph.packets.items, 0..) |raw_pkt, i| {
             const slot: usize = @intCast((base_idx + i) & (QUEUE_PACKETS - 1));
             const dst_bytes: [*]u8 = @ptrCast(&ring_pkts[slot]);
@@ -1436,10 +1468,23 @@ pub const KfdAql = struct {
                 hdr &= ~(@as(u16, 3) << HSA_PACKET_HEADER_SCACQUIRE_SHIFT);
                 hdr |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCACQUIRE_SHIFT;
             }
-            if (i + 1 == n_pkts and signal != null and !need_trailing_barrier) {
+            const is_end_sig_pkt = (i + 1 == n_pkts and signal != null and !need_trailing_barrier);
+            if (is_end_sig_pkt) {
                 hdr &= ~(@as(u16, 3) << HSA_PACKET_HEADER_SCRELEASE_SHIFT);
                 hdr |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
                 ring_pkts[slot].completion_signal = signal.?.handle_va;
+            } else if (phase_patches.len > 0) {
+                while (patch_i < phase_patches.len and phase_patches[patch_i].pkt_idx < i) : (patch_i += 1) {}
+                if (patch_i < phase_patches.len and phase_patches[patch_i].pkt_idx == i) {
+                    const p_sig = phase_patches[patch_i].signal;
+                    if (p_sig.host_ptr) |hp| {
+                        @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(hp))), 1, .release);
+                    }
+                    hdr &= ~(@as(u16, 3) << HSA_PACKET_HEADER_SCRELEASE_SHIFT);
+                    hdr |= HSA_FENCE_SCOPE_AGENT << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
+                    ring_pkts[slot].completion_signal = p_sig.handle_va;
+                    patch_i += 1;
+                }
             }
             @atomicStore(u16, &ring_pkts[slot].header, hdr, .release);
         }
@@ -1600,7 +1645,7 @@ pub const KfdAql = struct {
         const header = buildDispatchHeader(opts, acq, rel);
         @atomicStore(u16, &pkt.header, header, .release);
 
-        if (opts.flush_doorbell or signal != null or (q.write_idx - q.last_flushed_idx) >= 64) {
+        if (opts.flush_doorbell or (signal != null and !opts.suppress_doorbell) or (q.write_idx - q.last_flushed_idx) >= 64) {
             flushQueuePtr(q);
         }
     }
@@ -1660,7 +1705,7 @@ pub const KfdAql = struct {
         if (acq == .system) {
             q.seen_host_gen = self.host_write_gen.load(.acquire);
         }
-        if (opts.flush_doorbell or signal != null or (q.write_idx - q.last_flushed_idx) >= 64) {
+        if (opts.flush_doorbell or (signal != null and !opts.suppress_doorbell) or (q.write_idx - q.last_flushed_idx) >= 64) {
             flushQueuePtr(q);
         }
     }
@@ -2055,6 +2100,58 @@ pub const KfdAql = struct {
             d.sig_free_stack[d.sig_free_len] = @intCast(off / 64);
             d.sig_free_len += 1;
         }
+    }
+
+    fn setQueueProfiling(ctx: *anyopaque, q_handle: hal.QueueHandle, enable: bool) void {
+        const self = fromCtx(ctx);
+        if (q_handle.idx >= self.queues.items.len) return;
+        const q = &(self.queues.items[q_handle.idx] orelse return);
+        const props_ptr: *volatile u32 = @ptrCast(@alignCast(q.ctrl_buf.host_ptr.? + 0xb4));
+        const bit: u32 = 1 << 3; // AMD_QUEUE_PROPERTIES_ENABLE_PROFILING
+        props_ptr.* = if (enable) (props_ptr.* | bit) else (props_ptr.* & ~bit);
+        asm volatile ("mfence" ::: .{ .memory = true });
+    }
+
+    fn getClockCounters(ctx: *anyopaque, dev: u32) hal.Error!hal.ClockCounters {
+        const self = fromCtx(ctx);
+        if (dev >= self.num_devs or self.kfd_fd < 0) return error.InvalidGpu;
+        var args = KfdClockCountersArgs{ .gpu_id = self.devs[dev].topo.gpu_id };
+        try kfdIoctl(self.kfd_fd, IOC_GET_CLOCK_COUNTERS, &args);
+        return .{
+            .gpu_clock = args.gpu_clock_counter,
+            .cpu_clock = args.cpu_clock_counter,
+            .system_clock = args.system_clock_counter,
+            .system_freq = args.system_clock_freq,
+        };
+    }
+
+    fn readSignalTs(_: *anyopaque, sig: *const hal.Signal) hal.SignalTimestamps {
+        const val_ptr = sig.host_ptr orelse return .{};
+        const base_addr = @intFromPtr(val_ptr) - @offsetOf(AmdSignal, "value");
+        const full: *const volatile AmdSignal = @ptrFromInt(base_addr);
+        asm volatile ("lfence" ::: .{ .memory = true });
+        return .{
+            .start_ts = full.start_ts,
+            .end_ts = full.end_ts,
+        };
+    }
+
+    fn openSmiEvents(ctx: *anyopaque, dev: u32, mask: u64) hal.Error!i32 {
+        const self = fromCtx(ctx);
+        if (dev >= self.num_devs or self.kfd_fd < 0) return error.InvalidGpu;
+        var args = KfdSmiEventsArgs{ .gpuid = self.devs[dev].topo.gpu_id };
+        try kfdIoctl(self.kfd_fd, IOC_SMI_EVENTS, &args);
+        const fd: linux.fd_t = @intCast(args.anon_fd);
+        errdefer _ = linux.close(fd);
+        var m = mask;
+        const w_rc = linux.write(fd, std.mem.asBytes(&m).ptr, @sizeOf(u64));
+        if (linux.errno(w_rc) != .SUCCESS) return error.IoctlFailed;
+        const get_rc = linux.fcntl(fd, linux.F.GETFL, 0);
+        if (linux.errno(get_rc) == .SUCCESS) {
+            const nb: u32 = @bitCast(linux.O{ .NONBLOCK = true });
+            _ = linux.fcntl(fd, linux.F.SETFL, get_rc | @as(usize, nb));
+        }
+        return fd;
     }
 };
 

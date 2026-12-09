@@ -3,6 +3,7 @@ const hal = @import("../hal/hal.zig");
 const cpu_isa = @import("../cpu/isa.zig");
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
 const continuous_batch = @import("../model/inkling2/engine.zig");
+const prof_mod = @import("../sched/prof.zig");
 
 pub const Command = enum {
     help,
@@ -50,6 +51,7 @@ pub const CliConfig = struct {
     gpu_mem_util: f64 = 0.90,
     ram_budget_mb: usize = 0,
     spill_dir: ?[]const u8 = null,
+    prof_mode: prof_mod.ProfMode = .off,
 
     // Test & bench suites
     run_smoke: bool = false,
@@ -419,6 +421,12 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.ram_budget_mb = std.fmt.parseInt(usize, raw_ram, 10) catch return error.InvalidArgs;
     } else if (std.mem.eql(u8, sp.flag, "--spill-dir")) {
         c.spill_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--profile")) {
+        const pm_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.prof_mode = prof_mod.parseProfModeStr(pm_s) orelse {
+            try out.print("Error: unknown --profile '{s}' (expected off, step, phase, or full)\n", .{pm_s});
+            return error.InvalidArgs;
+        };
     } else if (std.mem.eql(u8, sp.flag, "--prune-safetensors")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.prune_safetensors = true;
@@ -619,6 +627,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --gpu-memory-utilization <f>      Fraction of GPU VRAM for auto-sizing (default: 0.90)
             \\  --ram-budget-mb <n>               Host RAM offload MiB (Inkling2/Qwen4; required >0 with --spill-dir for KV disk spill, default: 0)
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
+            \\  --profile <off|step|phase|full>   Opt-in eBPF/AQL profiler + /debug/profile (default: off)
             \\  -h, --help                        Show this help message
             \\
         , .{}),
@@ -976,6 +985,32 @@ test "applyArgs review hardening: nan utilization, missing operand, HIX2_MODEL o
     {
         var c = CliConfig{};
         const argv = [_][]const u8{ "serve", "org/repo", "--moe-act", "fp8" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
+}
+
+test "applyArgs supports --profile <mode> on serve/test and rejects invalid values" {
+    var discard_buf: [256]u8 = undefined;
+    var dw = std.Io.Writer.fixed(&discard_buf);
+
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "org/repo", "--profile", "full" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(prof_mod.ProfMode.full, c.prof_mode);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "test", "real-qwen4", "--profile=phase" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &dw);
+        try std.testing.expectEqual(prof_mod.ProfMode.phase, c.prof_mode);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "org/repo", "--profile", "bogus" };
         var it = SliceArgIter{ .items = &argv };
         try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
     }
