@@ -19,19 +19,21 @@ pub const PrefillChunkInput = struct {
     min_chunk: u32 = 256,
     max_chunk_cap: u32 = 1024,
     align_step: u32 = 64,
+    cu_tok_mult: u32 = 8,
 };
 
 /// Selects a hardware- and VRAM-bounded prefill `max_chunk`:
-///   target_m = alignUp(clamp(cu * 8, min_chunk, max_chunk_cap), align_step)
+///   target_m = alignUp(clamp(cu * cu_tok_mult, min_chunk, max_chunk_cap), align_step)
 ///   fit_m    = alignDown((avail_scratch_vram -| scratch_base_bytes) / scratch_bytes_per_tok, align_step)
 /// Returns `min(target_m, fit_m)` clamped to `>= align_step` so tight-VRAM GPUs
 /// never OOM while high-CU / high-VRAM GPUs saturate compute.
 pub fn selectPrefillChunk(in: PrefillChunkInput) u32 {
     const step = @max(@as(u32, 1), in.align_step);
     const cu = @max(@as(u32, 1), in.cu_count);
+    const mult = @max(@as(u32, 1), in.cu_tok_mult);
     const min_c = alignUpU32(@max(in.min_chunk, step), step);
     const max_c = @max(min_c, alignDownU32(in.max_chunk_cap, step));
-    const raw_target = std.math.clamp(cu *| 8, min_c, max_c);
+    const raw_target = std.math.clamp(cu *| mult, min_c, max_c);
     const target_m = @min(max_c, alignUpU32(raw_target, step));
 
     if (in.avail_scratch_vram > 0 and in.scratch_bytes_per_tok > 0) {
@@ -48,10 +50,24 @@ pub const MixedPolicyConfig = struct {
     tp_world: u32 = 1,
     /// Matrix tile M-granularity (e.g. 32 for HI2 v5 / Qwen4, 64 for FP16 dense GEMM).
     tile_bm: u32,
-    /// Maximum total batch tokens `M_tot` before a slower fallback path kicks in
-    /// (e.g. 32 for Qwen4 fused HC, or `max_chunk` for FP16 dense models).
+    /// Minimum total batch tokens `M_tot` to stay on the fused-GEMM fast path
+    /// (e.g. 64 on Qwen4 where `M <= 32` hits `dense_gemv` fallback; 0 = `tile_bm`).
+    min_fast_m: u32 = 0,
+    /// Optional initial total batch token cap when mixed prefill+decode starts
+    /// (0 = legacy heuristic: `2 * tile_bm` if `eff_cus >= 160` else `tile_bm`).
+    init_fast_m: u32 = 0,
+    /// Maximum total batch tokens `M_tot` before a slower fallback path or ITL cap kicks in
+    /// (e.g. 128 for Qwen4 mixed ITL headroom, or `max_chunk` for FP16 dense models).
     fast_path_max_m: u32,
     max_chunk: u32,
+    /// Optional absolute mixed-step ITL target in ms (`0.0` = ratio-only mode).
+    /// When > 0, `observeStep` adapts `cap_mult` within `[min_mult, max_mult]`
+    /// against `max(target_mixed_itl_ms, ema_decode_ms * max_itl_ratio)` so fast
+    /// B=1 decode (e.g. 12ms megakernel) does not collapse mixed batches below `min_fast_m`.
+    target_mixed_itl_ms: f64 = 0.0,
+    max_itl_ratio: f64 = 2.5,
+    spike_itl_ratio: f64 = 3.0,
+    upscale_itl_ratio: f64 = 1.6,
 };
 
 /// Dynamic total-token cap for mixed prefill + decode steps.
@@ -60,6 +76,7 @@ pub const MixedPolicyConfig = struct {
 pub const MixedBatchPolicy = struct {
     cfg: MixedPolicyConfig,
     cap_mult: u32,
+    min_mult: u32,
     max_mult: u32,
     ema_decode_ms: f64 = 0.0,
     ema_mixed_ms: f64 = 0.0,
@@ -71,11 +88,20 @@ pub const MixedBatchPolicy = struct {
         const bm = @max(@as(u32, 1), cfg.tile_bm);
         const max_m = @min(@max(cfg.max_chunk, bm), @max(bm, cfg.fast_path_max_m));
         const max_mult = @max(@as(u32, 1), max_m / bm);
+        const min_m_req = if (cfg.min_fast_m > 0) @min(cfg.min_fast_m, max_m) else bm;
+        const min_mult = std.math.clamp((min_m_req + bm - 1) / bm, 1, max_mult);
         const eff_cus = @max(@as(u32, 1), cfg.cu_count) *| @max(@as(u32, 1), cfg.tp_world);
-        const init_mult: u32 = if (max_mult >= 2 and eff_cus >= 160) 2 else 1;
+        const raw_init: u32 = if (cfg.init_fast_m > 0)
+            @max(@as(u32, 1), cfg.init_fast_m / bm)
+        else if (max_mult >= 2 and eff_cus >= 160)
+            2
+        else
+            1;
+        const init_mult = std.math.clamp(raw_init, min_mult, max_mult);
         return .{
             .cfg = cfg,
-            .cap_mult = @min(init_mult, max_mult),
+            .cap_mult = init_mult,
+            .min_mult = min_mult,
             .max_mult = max_mult,
         };
     }
@@ -94,7 +120,7 @@ pub const MixedBatchPolicy = struct {
         return cap -| n_decode;
     }
 
-    /// Updates decode/mixed step EMAs and adapts `cap_mult` within `[1, max_mult]`.
+    /// Updates decode/mixed step EMAs and adapts `cap_mult` within `[min_mult, max_mult]`.
     pub fn observeStep(self: *MixedBatchPolicy, n_decode: usize, n_prefill: usize, step_ms: f64) void {
         if (n_decode == 0 or step_ms <= 0.0 or !std.math.isFinite(step_ms)) return;
         const alpha: f64 = 0.25;
@@ -106,18 +132,53 @@ pub const MixedBatchPolicy = struct {
             self.decode_samples +|= 1;
             return;
         }
-        self.ema_mixed_ms = if (self.mixed_samples == 0)
-            step_ms
-        else
-            (1.0 - alpha) * self.ema_mixed_ms + alpha * step_ms;
-        self.mixed_samples +|= 1;
+
+        const full_cap = self.mixedTotalCap(n_decode);
+        const bm: usize = @max(@as(usize, 1), self.cfg.tile_bm);
+        const is_substantial = (n_decode + n_prefill) >= @min(full_cap, @max(bm, (full_cap * 3) / 4));
+        if (is_substantial) {
+            self.ema_mixed_ms = if (self.mixed_samples == 0)
+                step_ms
+            else
+                (1.0 - alpha) * self.ema_mixed_ms + alpha * step_ms;
+            self.mixed_samples +|= 1;
+        }
+
+        if (self.cfg.target_mixed_itl_ms > 0.0) {
+            const ceil_ms = if (self.ema_decode_ms > 0.0)
+                @max(self.cfg.target_mixed_itl_ms, self.ema_decode_ms * self.cfg.max_itl_ratio)
+            else
+                self.cfg.target_mixed_itl_ms;
+            const spike_ms = ceil_ms * 1.25;
+            const ema_over = is_substantial and self.mixed_samples >= 3 and self.ema_mixed_ms > ceil_ms;
+            if ((ema_over or step_ms > spike_ms) and self.cap_mult > self.min_mult) {
+                self.cap_mult -= 1;
+                self.mixed_samples = 0;
+                self.ema_mixed_ms = 0.0;
+                self.probe_cooldown = 16;
+                return;
+            }
+            if (self.probe_cooldown > 0) {
+                self.probe_cooldown -= 1;
+                return;
+            }
+            if (is_substantial and self.mixed_samples >= 4 and self.ema_mixed_ms < ceil_ms * 0.80 and self.cap_mult < self.max_mult) {
+                self.cap_mult += 1;
+                self.mixed_samples = 0;
+                self.ema_mixed_ms = 0.0;
+                self.probe_cooldown = 8;
+            }
+            return;
+        }
 
         if (self.ema_decode_ms <= 0.0) return;
-        const ema_ratio = self.ema_mixed_ms / self.ema_decode_ms;
+        const ema_ratio = if (self.mixed_samples > 0) self.ema_mixed_ms / self.ema_decode_ms else 0.0;
         const inst_ratio = step_ms / self.ema_decode_ms;
 
-        if ((ema_ratio > 2.5 or inst_ratio > 3.0) and self.cap_mult > 1) {
+        if (((is_substantial and self.mixed_samples > 0 and ema_ratio > self.cfg.max_itl_ratio) or inst_ratio > self.cfg.spike_itl_ratio) and self.cap_mult > self.min_mult) {
             self.cap_mult -= 1;
+            self.mixed_samples = 0;
+            self.ema_mixed_ms = 0.0;
             self.probe_cooldown = 16;
             return;
         }
@@ -125,15 +186,17 @@ pub const MixedBatchPolicy = struct {
             self.probe_cooldown -= 1;
             return;
         }
-        if (self.mixed_samples >= 4 and ema_ratio < 1.6 and self.cap_mult < self.max_mult) {
+        if (is_substantial and self.mixed_samples >= 4 and ema_ratio < self.cfg.upscale_itl_ratio and self.cap_mult < self.max_mult) {
             self.cap_mult += 1;
+            self.mixed_samples = 0;
+            self.ema_mixed_ms = 0.0;
             self.probe_cooldown = 8;
         }
     }
 };
 
 test "selectPrefillChunk scales by CU count and respects VRAM cap" {
-    // V620 (72 CUs) with ample scratch budget -> 72 * 8 = 576 (aligned to 64)
+    // V620 (72 CUs) with ample scratch budget -> 72 * 8 = 576 (default), or 768 with cu_tok_mult=11
     const v620 = selectPrefillChunk(.{
         .cu_count = 72,
         .avail_scratch_vram = 512 * 1024 * 1024,
@@ -141,6 +204,16 @@ test "selectPrefillChunk scales by CU count and respects VRAM cap" {
         .scratch_bytes_per_tok = 480 * 1024,
     });
     try std.testing.expectEqual(@as(u32, 576), v620);
+
+    const v620_q4 = selectPrefillChunk(.{
+        .cu_count = 72,
+        .avail_scratch_vram = 512 * 1024 * 1024,
+        .scratch_base_bytes = 16 * 1024 * 1024,
+        .scratch_bytes_per_tok = 480 * 1024,
+        .max_chunk_cap = 768,
+        .cu_tok_mult = 11,
+    });
+    try std.testing.expectEqual(@as(u32, 768), v620_q4);
 
     // Tight 24 GB XTX (96 CUs, raw target 768) bounded by ~260 MiB scratch budget -> 512 (never 1024)
     const xtx_tight = selectPrefillChunk(.{
@@ -161,19 +234,52 @@ test "selectPrefillChunk scales by CU count and respects VRAM cap" {
 }
 
 test "MixedBatchPolicy prevents BM=32 tile spill and adapts on EMA latency" {
-    // Qwen4 HI2 v5: tile_bm=32, fast_path_max_m=32 -> total batch capped strictly at 32
+    // Qwen4 HI2 v5: tile_bm=32, min_fast_m=64 avoids M=32 dense_gemv cliff, adapts within [64, 128]
     var q4 = MixedBatchPolicy.init(.{
         .cu_count = 72,
         .tp_world = 1,
         .tile_bm = 32,
-        .fast_path_max_m = 32,
+        .min_fast_m = 64,
+        .init_fast_m = 128,
+        .fast_path_max_m = 128,
         .max_chunk = 576,
+        .target_mixed_itl_ms = 78.0,
     });
-    try std.testing.expectEqual(@as(usize, 32), q4.mixedTotalCap(1));
-    try std.testing.expectEqual(@as(usize, 31), q4.prefillBudget(1));
-    try std.testing.expectEqual(@as(usize, 30), q4.prefillBudget(2));
-    try std.testing.expectEqual(@as(usize, 28), q4.prefillBudget(4));
+    try std.testing.expectEqual(@as(usize, 128), q4.mixedTotalCap(1));
+    try std.testing.expectEqual(@as(usize, 127), q4.prefillBudget(1));
+    try std.testing.expectEqual(@as(usize, 126), q4.prefillBudget(2));
+    try std.testing.expectEqual(@as(usize, 124), q4.prefillBudget(4));
     try std.testing.expectEqual(@as(usize, 576), q4.prefillBudget(0));
+
+    // Fast B=1 decode (12ms) + sustained M=128 > 78ms (3+ substantial steps) steps down to 96
+    q4.observeStep(1, 0, 12.0);
+    q4.observeStep(1, 127, 82.0);
+    q4.observeStep(1, 127, 82.0);
+    try std.testing.expectEqual(@as(usize, 128), q4.mixedTotalCap(1));
+    q4.observeStep(1, 127, 82.0);
+    try std.testing.expectEqual(@as(usize, 96), q4.mixedTotalCap(1));
+    // Partial remainder chunk (e.g. 14 tokens) must not upscale cap_mult
+    for (0..6) |_| q4.observeStep(1, 14, 42.0);
+    try std.testing.expectEqual(@as(usize, 96), q4.mixedTotalCap(1));
+    // Sustained 96-token overload steps down to 64, and stays floored at min_fast_m=64
+    for (0..20) |_| q4.observeStep(1, 95, 95.0);
+    try std.testing.expectEqual(@as(usize, 64), q4.mixedTotalCap(1));
+    for (0..20) |_| q4.observeStep(1, 63, 95.0);
+    try std.testing.expectEqual(@as(usize, 64), q4.mixedTotalCap(1));
+
+    // Small unit-test max_chunk=32 safely clamps min_fast_m=64 down to 32
+    var q4_small = MixedBatchPolicy.init(.{
+        .cu_count = 72,
+        .tp_world = 1,
+        .tile_bm = 32,
+        .min_fast_m = 64,
+        .init_fast_m = 128,
+        .fast_path_max_m = 128,
+        .max_chunk = 32,
+        .target_mixed_itl_ms = 78.0,
+    });
+    try std.testing.expectEqual(@as(usize, 32), q4_small.mixedTotalCap(1));
+    try std.testing.expectEqual(@as(usize, 31), q4_small.prefillBudget(1));
 
     // Dense FP16 model (Inkling2 / LFM3): tile_bm=64, fast_path_max_m=576
     var dense = MixedBatchPolicy.init(.{
