@@ -2304,7 +2304,7 @@ pub fn submitLayerQsa(
                         try self.device.submitKernelEx(
                             rk.q,
                             rk.k.qsa_idx_score_gemm,
-                            .{ (n_vis_max + 63) / 64, (len_i + 15) / 16, 1 },
+                            .{ (n_vis_max + 63) / 64, (len_i + 31) / 32, 1 },
                             .{ prefill_threads, 1, 1 },
                             0,
                             std.mem.asBytes(&tka),
@@ -2376,15 +2376,18 @@ pub fn submitLayerQsa(
             const br4_sparse_limit: u32 = if (self.cfg.kv_mode == .fp16) eff_budget *| 8 else eff_budget *| 4;
 
             if (len_i > 8 and graph_cap == null and h_q == h_kv * 8 and D == 256 and (use_sparse_i == 0 or seq_len_total_i <= br4_sparse_limit)) {
-                const n_splits = prefill_heuristics.computeAttnSplits(
+                const min_blks_per_split: u32 = if (use_sparse_i != 0) 8 else 4;
+                const target_waves: u32 = if (span_i >= 512) 2 else 1;
+                const n_splits = prefill_heuristics.computeAttnSplitsWithTarget(
                     cu_count,
                     len_i,
                     4,
                     h_kv,
                     span_i,
                     16,
-                    4,
+                    min_blks_per_split,
                     @intCast(types.qsa_max_splits),
+                    target_waves,
                 );
                 if (n_splits <= 1) {
                     try submitQsaAttnPrefill(
@@ -2474,15 +2477,16 @@ pub fn submitLayerQsa(
                     var sub_off: u32 = 0;
                     while (sub_off < len_i) {
                         const sub_m: u32 = @min(len_i - sub_off, self.max_split_toks);
-                        const sub_splits = prefill_heuristics.computeAttnSplits(
+                        const sub_splits = prefill_heuristics.computeAttnSplitsWithTarget(
                             cu_count,
                             sub_m,
                             4,
                             h_kv,
                             span_i,
                             16,
-                            4,
+                            min_blks_per_split,
                             @intCast(types.qsa_max_splits),
+                            target_waves,
                         );
                         try submitQsaAttnPrefill(
                             self,
