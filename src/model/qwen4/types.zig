@@ -24,6 +24,8 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4QsaAttnArgs) != 104) @compileError("Hix2Qwen4QsaAttnArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaAttnSplitArgs) != 112) @compileError("Hix2Qwen4QsaAttnSplitArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaAttnReduceArgs) != 48) @compileError("Hix2Qwen4QsaAttnReduceArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4GdnRecurrenceBatchedArgs) != 144) @compileError("Hix2Qwen4GdnRecurrenceBatchedArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4GdnRecNormGateFwhtArgs) != 200) @compileError("Hix2Qwen4GdnRecNormGateFwhtArgs size mismatch");
 }
 
 pub const q_pipe = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
@@ -31,12 +33,12 @@ pub const q_par = hal.DispatchOpts{ .barrier = false, .flush_doorbell = false };
 pub const q_sys = hal.DispatchOpts{ .barrier = true, .acquire = .system, .release = .system, .flush_doorbell = false };
 
 pub const GRAPH_MAX_BATCH: usize = 16;
-pub const GRAPH_CACHE_CAP: usize = 16;
+pub const GRAPH_CACHE_CAP: usize = 32;
 pub const GRAPH_KA_CAPACITY: usize = 2 * 1024 * 1024;
 
 pub const Qwen4GraphKey = struct {
     n_seqs: u16 = 0,
-    ple_mode: u8 = 0, // 0=none, 1=async buf0, 2=async buf1, 3=sync
+    ple_mode: u8 = 0, // 0=none, 1=async (ple_e_va patched), 3=sync
     sampling_mask: u16 = 0,
     sparse_mask: u16 = 0,
     sampling_sig: u64 = 0,
@@ -72,6 +74,7 @@ pub const Qwen4EngineConfig = struct {
     qsa_ws_indexer_budget_override: u32 = 0,
     decode_snapshot_interval: usize = 512,
     enable_graphs: bool = true,
+    mixed_prefill_chunk: u32 = 0, // 0=auto (64 on simd>=160, else 32)
 
     pub fn moeOffloadEnabled(self: Qwen4EngineConfig) bool {
         return self.moe_offload_vram_mb > 0 or self.moe_offload_vram_slots_per_layer > 0;
@@ -89,16 +92,21 @@ pub const Qwen4Kernels = struct {
     hc_silu_div: hal.KernelDesc,
     hc_gate_mix: hal.KernelDesc,
     hc_combine: hal.KernelDesc,
+    hc_combine_norm: hal.KernelDesc,
     hc_down_silu_inj: hal.KernelDesc,
     hc_up_gate_mix: hal.KernelDesc,
     // PLE
     ple_gate: hal.KernelDesc,
     ple_conv_add: hal.KernelDesc,
+    ple_kv_proj: hal.KernelDesc,
     // GDN
     gdn_conv_silu: hal.KernelDesc,
     gdn_step: hal.KernelDesc,
     gdn_recurrence: hal.KernelDesc,
+    gdn_recurrence_batched: hal.KernelDesc,
     gdn_norm_gate: hal.KernelDesc,
+    gdn_norm_gate_fwht: hal.KernelDesc,
+    gdn_rec_norm_gate_fwht: hal.KernelDesc,
     // QSA
     qsa_prep: hal.KernelDesc,
     qsa_idx_prep: hal.KernelDesc,
@@ -111,8 +119,11 @@ pub const Qwen4Kernels = struct {
     qsa_miss_plan: hal.KernelDesc,
     // MoE + Embed
     router_topk8: hal.KernelDesc,
+    router_logits: hal.KernelDesc,
+    router_select: hal.KernelDesc,
     moe_combine: hal.KernelDesc,
     moe_hc_combine: hal.KernelDesc,
+    moe_hc_combine_norm: hal.KernelDesc,
     embed_int8: hal.KernelDesc,
     embed_inject: hal.KernelDesc,
     // Common ops
@@ -129,12 +140,17 @@ pub const Qwen4Kernels = struct {
     v5_fwht_quant: hal.KernelDesc,
     v5_unrot_out128: hal.KernelDesc,
     v5_gemv_a8: hal.KernelDesc,
+    v5_gemv_a8_splitk: hal.KernelDesc,
+    v5_gemv_a8_cta_sk2: hal.KernelDesc,
+    v5_gemv_a8_cta_sk4: hal.KernelDesc,
+    v5_gemv_a8_cta_sk4_conv_silu: hal.KernelDesc,
     v5_gemm_a8: hal.KernelDesc,
     v5_gemm_a8_splitk: hal.KernelDesc,
     v5_splitk_reduce: hal.KernelDesc,
     moe_sort_tiles: hal.KernelDesc,
     // Persistent decode megakernel
     decode_megakernel: hal.KernelDesc,
+    decode_megakernel_prof: hal.KernelDesc,
 };
 
 pub fn loadQwen4KernelsForDev(
@@ -163,14 +179,19 @@ pub fn loadQwen4KernelsForDev(
         .hc_silu_div = try device.getKernel(hc_mod, "hix2_qwen4_hc_silu_div_f16"),
         .hc_gate_mix = try device.getKernel(hc_mod, "hix2_qwen4_hc_gate_mix_f16"),
         .hc_combine = try device.getKernel(hc_mod, "hix2_qwen4_hc_combine_f16"),
+        .hc_combine_norm = try device.getKernel(hc_mod, "hix2_qwen4_hc_combine_norm_f16"),
         .hc_down_silu_inj = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_f16"),
         .hc_up_gate_mix = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_f16"),
         .ple_gate = try device.getKernel(ple_mod, "hix2_qwen4_ple_gate_f16"),
         .ple_conv_add = try device.getKernel(ple_mod, "hix2_qwen4_ple_conv_add_f16"),
+        .ple_kv_proj = try device.getKernel(ple_mod, "hix2_qwen4_ple_kv_proj_f16"),
         .gdn_conv_silu = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_conv_silu_f16"),
         .gdn_step = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_step_f32"),
         .gdn_recurrence = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_recurrence_f32"),
+        .gdn_recurrence_batched = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_recurrence_batched_f32"),
         .gdn_norm_gate = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_norm_gate_f16"),
+        .gdn_norm_gate_fwht = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_norm_gate_fwht_i8"),
+        .gdn_rec_norm_gate_fwht = try device.getKernel(gdn_mod, "hix2_qwen4_gdn_rec_norm_gate_fwht_i8"),
         .qsa_prep = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_prep_f16"),
         .qsa_idx_prep = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_prep_f16"),
         .qsa_idx_ring_commit = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_idx_ring_commit_f16"),
@@ -181,8 +202,11 @@ pub fn loadQwen4KernelsForDev(
         .qsa_tail_warmup = try device.getKernel(qsa_ws_mod, "hix2_qwen4_qsa_tail_union_warmup"),
         .qsa_miss_plan = try device.getKernel(qsa_ws_mod, "hix2_qwen4_qsa_miss_plan"),
         .router_topk8 = try device.getKernel(moe_mod, "hix2_qwen4_router_topk8_f32"),
+        .router_logits = try device.getKernel(moe_mod, "hix2_qwen4_router_logits_f32"),
+        .router_select = try device.getKernel(moe_mod, "hix2_qwen4_router_select_f32"),
         .moe_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_combine_f16"),
         .moe_hc_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_f16"),
+        .moe_hc_combine_norm = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_norm_f16"),
         .embed_int8 = try device.getKernel(moe_mod, "hix2_qwen4_embed_int8_f16"),
         .embed_inject = try device.getKernel(qvis_mod, "hix2_qwen4_embed_inject_f16"),
         .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
@@ -197,11 +221,16 @@ pub fn loadQwen4KernelsForDev(
         .v5_fwht_quant = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8"),
         .v5_unrot_out128 = try device.getKernel(v5_mod, "hix2_v5_unrot_out_128"),
         .v5_gemv_a8 = try device.getKernel(v5_mod, "hix2_v5_gemv_a8"),
+        .v5_gemv_a8_splitk = try device.getKernel(v5_mod, "hix2_v5_gemv_a8_splitk"),
+        .v5_gemv_a8_cta_sk2 = try device.getKernel(v5_mod, "hix2_v5_gemv_a8_cta_sk2"),
+        .v5_gemv_a8_cta_sk4 = try device.getKernel(v5_mod, "hix2_v5_gemv_a8_cta_sk4"),
+        .v5_gemv_a8_cta_sk4_conv_silu = try device.getKernel(v5_mod, "hix2_v5_gemv_a8_cta_sk4_conv_silu"),
         .v5_gemm_a8 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8"),
         .v5_gemm_a8_splitk = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_splitk"),
         .v5_splitk_reduce = try device.getKernel(v5_mod, "hix2_v5_splitk_reduce"),
         .moe_sort_tiles = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
         .decode_megakernel = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel"),
+        .decode_megakernel_prof = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel_prof"),
     };
 }
 
@@ -580,13 +609,15 @@ pub fn moeMaxCtas(pairs: u32, n_exp: u32, bm: u32) u32 {
     return @intCast((@as(u64, pairs) + (@as(u64, bm) - 1) * nonempty) / bm);
 }
 
+pub const qsa_max_splits: usize = 32;
+
 pub fn computeScratchSizesTp(
     mc: *const model_config.ModelConfig,
     max_seq: usize,
     max_m: usize,
     max_active_seqs: usize,
     tp_world: u32,
-) [62]usize {
+) [63]usize {
     const sh = Qwen4ShardingPlan.init(mc, tp_world, 0) catch Qwen4ShardingPlan.init(mc, 1, 0) catch unreachable;
     const max_s: usize = @max(max_active_seqs, 1);
     const max_split_toks: usize = @max(@min(max_m, max_s * 4), 4);
@@ -640,6 +671,7 @@ pub fn computeScratchSizesTp(
         max_m * h_v * 2,
         max_m * vdim * 2,
         max_m * vdim * 4, // gdn_y_raw
+        64, // gdn_arrive_ctr
         max_m * h_q * 2 * D * 2,
         max_m * h_kv * D * 2,
         max_m * h_kv * D * 2,
@@ -651,8 +683,8 @@ pub fn computeScratchSizesTp(
         max_m * max_sel * 4,
         max_m * 4,
         max_m * h_q * D * 2,
-        max_split_toks * h_q * 8 * 2 * 4, // qsa_split_ml
-        max_split_toks * h_q * 8 * D * 4, // qsa_split_acc
+        max_split_toks * h_q * qsa_max_splits * 2 * 4, // qsa_split_ml
+        max_split_toks * h_q * qsa_max_splits * D * 4, // qsa_split_acc
         max_pairs * 4,
         max_pairs * 4,
         max_pairs * 4,
@@ -761,6 +793,7 @@ pub const Qwen4Scratch = struct {
     gdn_b: arena_mod.VramSlice,
     gdn_out: arena_mod.VramSlice,
     gdn_y_raw: arena_mod.VramSlice,
+    gdn_arrive_ctr: arena_mod.VramSlice,
 
     qsa_q_gate: arena_mod.VramSlice,
     qsa_k: arena_mod.VramSlice,

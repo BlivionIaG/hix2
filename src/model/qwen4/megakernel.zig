@@ -14,7 +14,7 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4MegaSlotLayerState) != 48) @compileError("Hix2Qwen4MegaSlotLayerState size mismatch");
     if (@sizeOf(abi.Hix2Qwen4StepPacket) != 128) @compileError("Hix2Qwen4StepPacket size mismatch");
     if (@offsetOf(abi.Hix2Qwen4StepPacket, "complete_seq") != 64) @compileError("Hix2Qwen4StepPacket cacheline split mismatch");
-    if (@sizeOf(abi.Hix2Qwen4MegaState) != 672) @compileError("Hix2Qwen4MegaState size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MegaState) != 680) @compileError("Hix2Qwen4MegaState size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MegaLaunchArgs) != 8) @compileError("Hix2Qwen4MegaLaunchArgs size mismatch");
     if (@alignOf(abi.Hix2Qwen4MegaLayerDesc) != 8) @compileError("Hix2Qwen4MegaLayerDesc align mismatch");
     if (@alignOf(abi.Hix2Qwen4MegaSlotLayerState) != 8) @compileError("Hix2Qwen4MegaSlotLayerState align mismatch");
@@ -23,7 +23,8 @@ comptime {
 }
 
 pub fn resolveMegaCtas(simd_count: u32) u32 {
-    return hal.resolveMegaCtas(simd_count, DEFAULT_MEGA_CTAS, abi.HIX2_QWEN4_MEGA_MAX_CTAS);
+    const want: u32 = if (simd_count >= 2) simd_count / 2 else DEFAULT_MEGA_CTAS;
+    return @min(want, abi.HIX2_QWEN4_MEGA_MAX_CTAS);
 }
 
 pub const PleLayerInput = struct {
@@ -170,6 +171,7 @@ pub const BuildConfig = struct {
     layers: []const LayerBuildInput,
     slot_layer_states: []const SlotLayerStateInput, // [max_active_seqs * num_layers]
     scratch: ScratchBuildInput,
+    profile_va: u64 = 0,
 };
 
 pub const StepOut = struct {
@@ -398,6 +400,7 @@ pub fn buildMegaState(
         .qsa_attn_scale = attn_scale_qsa,
         .qsa_idx_scale = idx_scale_qsa,
         .inv_hc = inv_hc,
+        .profile_va = cfg.profile_va,
     };
 }
 
@@ -414,6 +417,7 @@ pub const Qwen4MegaWorker = struct {
     barrier_gen_slice: arena_mod.VramSlice,
     state_slice: arena_mod.VramSlice,
     worker_active: bool = false,
+    profile_enabled: bool = false,
     next_seq: u64 = 1,
     steps_executed: u64 = 0,
 
@@ -425,7 +429,18 @@ pub const Qwen4MegaWorker = struct {
         mega_k: hal.KernelDesc,
         cfg: BuildConfig,
     ) !Qwen4MegaWorker {
-        const mega_ctas = resolveMegaCtas(device.simdCount(0));
+        const simd_count = device.simdCount(0);
+        const hw_ctas = resolveMegaCtas(simd_count);
+        const max_hw_ctas: u32 = if (simd_count > 0) @min(simd_count, abi.HIX2_QWEN4_MEGA_MAX_CTAS) else abi.HIX2_QWEN4_MEGA_MAX_CTAS;
+        const mega_ctas: u32 = blk: {
+            if (std.c.getenv("HIX2_QWEN4_MEGA_CTAS")) |raw| {
+                const s = std.mem.sliceTo(raw, 0);
+                if (std.fmt.parseInt(u32, s, 10)) |v| {
+                    if (v >= 1) break :blk @min(v, max_hw_ctas);
+                } else |_| {}
+            }
+            break :blk hw_ctas;
+        };
         const num_layers: usize = cfg.layers.len;
         const n_slot_states: usize = cfg.slot_layer_states.len;
         std.debug.assert(n_slot_states == @as(usize, cfg.max_active_seqs) * num_layers);
@@ -435,6 +450,15 @@ pub const Qwen4MegaWorker = struct {
         const pkt_ptr = pkt_buf.host_ptr orelse return error.InvalidGpu;
         std.debug.assert((@intFromPtr(pkt_ptr) & 63) == 0);
         @memset(pkt_ptr[0..@sizeOf(abi.Hix2Qwen4StepPacket)], 0);
+        const profile_enabled = blk: {
+            if (std.c.getenv("HIX2_QWEN4_MEGA_PROFILE")) |raw| {
+                break :blk std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1");
+            }
+            break :blk false;
+        };
+        if (profile_enabled) {
+            @memset(pkt_ptr[256..512], 0);
+        }
 
         const worker_sig = try device.allocSignal(0);
         errdefer device.freeSignal(0, worker_sig);
@@ -445,7 +469,7 @@ pub const Qwen4MegaWorker = struct {
         const argmax_val_bytes = std.mem.alignForward(usize, @as(usize, mega_ctas) * @sizeOf(f32), 256);
         const argmax_idx_bytes = std.mem.alignForward(usize, @as(usize, mega_ctas) * @sizeOf(u32), 256);
         const state_bytes = std.mem.alignForward(usize, @sizeOf(abi.Hix2Qwen4MegaState), 256);
-        const total_arena_bytes = layers_bytes + slot_states_bytes + ple_sigs_bytes + argmax_val_bytes + argmax_idx_bytes + state_bytes + 4096;
+        const total_arena_bytes = layers_bytes + slot_states_bytes + ple_sigs_bytes + argmax_val_bytes + argmax_idx_bytes + state_bytes + 8192;
 
         var mega_arena = try arena_mod.VramArena.init(device, 0, total_arena_bytes, mem_kind);
         errdefer mega_arena.deinit(device);
@@ -477,16 +501,18 @@ pub const Qwen4MegaWorker = struct {
             break :blk s;
         };
 
-        const barrier_ctr_slice = try mega_arena.alloc(64, 256);
-        const barrier_gen_slice = try mega_arena.alloc(64, 256);
+        const barrier_ctr_slice = try mega_arena.alloc(1024, 256);
+        const barrier_gen_slice = try mega_arena.alloc(1024, 256);
         try mega_arena.zeroSlice(allocator, device, barrier_ctr_slice);
         try mega_arena.zeroSlice(allocator, device, barrier_gen_slice);
 
         const argmax_val_slice = try mega_arena.alloc(@as(usize, mega_ctas) * @sizeOf(f32), 256);
         const argmax_idx_slice = try mega_arena.alloc(@as(usize, mega_ctas) * @sizeOf(u32), 256);
 
+        var cfg_mut = cfg;
+        cfg_mut.profile_va = if (profile_enabled) pkt_buf.va + 256 else 0;
         const state_struct = buildMegaState(
-            cfg,
+            cfg_mut,
             pkt_buf.va,
             layers_slice.va,
             slot_states_slice.va,
@@ -511,12 +537,16 @@ pub const Qwen4MegaWorker = struct {
             .barrier_ctr_slice = barrier_ctr_slice,
             .barrier_gen_slice = barrier_gen_slice,
             .state_slice = state_slice,
+            .profile_enabled = profile_enabled,
         };
     }
 
     pub fn startWorker(self: *Qwen4MegaWorker) !void {
         if (self.worker_active) return;
         @memset(self.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2Qwen4StepPacket)], 0);
+        if (self.profile_enabled) {
+            @memset(self.pkt_buf.host_ptr.?[256..512], 0);
+        }
         try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice);
         try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice);
         self.next_seq = 1;
@@ -600,6 +630,29 @@ pub const Qwen4MegaWorker = struct {
         @atomicStore(u64, @as(*u64, @ptrCast(@volatileCast(&pkt.seq))), seq, .release);
         self.device.waitSignal(self.q, &self.worker_sig, 5_000_000_000) catch {};
         self.worker_active = false;
+        if (self.profile_enabled and self.steps_executed > 0) {
+            asm volatile ("lfence" ::: .{ .memory = true });
+            const names = [_][]const u8{
+                "embed",      "ple",         "attn_hc_in", "gdn_g1_g2",
+                "gdn_g3_g4",  "gdn_g4b_g5",  "qsa_q1_q2",  "qsa_q3_q4",
+                "qsa_q5",     "attn_hc_out", "mlp_hc_in",  "moe_m1",
+                "moe_m2",     "moe_m3_m4",   "moe_m5",     "moe_m6_m7",
+                "final_hc",   "lm_head",     "argmax",
+            };
+            const base: [*]const u64 = @ptrCast(@alignCast(self.pkt_buf.host_ptr.? + 256));
+            const steps_f: f64 = @floatFromInt(self.steps_executed);
+            var sum_ticks: u64 = 0;
+            for (0..names.len) |i| sum_ticks += base[i];
+            std.debug.print(
+                "[MEGA-PROFILE] ctas={d} steps={d} total_ticks_per_step={d:.0} (~{d:.3} ms @100MHz):\n",
+                .{ self.mega_ctas, self.steps_executed, @as(f64, @floatFromInt(sum_ticks)) / steps_f, @as(f64, @floatFromInt(sum_ticks)) / (steps_f * 100_000.0) },
+            );
+            for (names, 0..) |nm, i| {
+                const ms = @as(f64, @floatFromInt(base[i])) / (steps_f * 100_000.0);
+                const pct = if (sum_ticks > 0) (@as(f64, @floatFromInt(base[i])) * 100.0) / @as(f64, @floatFromInt(sum_ticks)) else 0.0;
+                std.debug.print("  [{d:2}] {s:12}: {d:6.3} ms/step ({d:5.1}%)\n", .{ i, nm, ms, pct });
+            }
+        }
     }
 
     pub fn deinit(self: *Qwen4MegaWorker, gpu_idle: bool) void {
@@ -617,7 +670,7 @@ test "qwen4 megakernel ABI sizes and cacheline packet alignment" {
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.Hix2Qwen4MegaSlotLayerState));
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(abi.Hix2Qwen4StepPacket));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(abi.Hix2Qwen4StepPacket, "complete_seq"));
-    try std.testing.expectEqual(@as(usize, 672), @sizeOf(abi.Hix2Qwen4MegaState));
+    try std.testing.expectEqual(@as(usize, 680), @sizeOf(abi.Hix2Qwen4MegaState));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(abi.Hix2Qwen4MegaLaunchArgs));
 
     var pkt_mem: [128]u8 align(64) = std.mem.zeroes([128]u8);
@@ -632,6 +685,7 @@ test "qwen4 megakernel ABI sizes and cacheline packet alignment" {
 test "qwen4 megakernel resolveMegaCtas handles auto-detect and clamping" {
     try std.testing.expectEqual(@as(u32, 72), resolveMegaCtas(144));
     try std.testing.expectEqual(@as(u32, 96), resolveMegaCtas(192));
+    try std.testing.expectEqual(abi.HIX2_QWEN4_MEGA_MAX_CTAS, resolveMegaCtas(1024));
     try std.testing.expectEqual(DEFAULT_MEGA_CTAS, resolveMegaCtas(0));
 }
 

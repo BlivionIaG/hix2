@@ -94,9 +94,14 @@ void hix2_qwen4_qsa_miss_plan(Hix2Qwen4QsaMissPlanArgs args) {
         return;
     }
 
+    __shared__ uint32_t s_base_miss;
+    __shared__ uint32_t s_chunk_miss;
+
     G_PTR(uint32_t) miss_count_ptr = reinterpret_cast<G_PTR(uint32_t)>(args.miss_count_va);
-    if (args.reset_miss_count != 0u && tid == 0u) {
-        *miss_count_ptr = 0u;
+    if (tid == 0u) {
+        const uint32_t cur = (args.reset_miss_count != 0u) ? 0u : *miss_count_ptr;
+        if (args.reset_miss_count != 0u) *miss_count_ptr = 0u;
+        s_base_miss = cur;
     }
     __syncthreads();
 
@@ -115,15 +120,24 @@ void hix2_qwen4_qsa_miss_plan(Hix2Qwen4QsaMissPlanArgs args) {
     G_PTR(Hix2BlitDesc) out_descs = reinterpret_cast<G_PTR(Hix2BlitDesc)>(args.out_blit_descs_va);
 
     constexpr uint32_t CHUNK = 1024u;
+    constexpr uint32_t HT_SIZE = 2048u;
     constexpr uint32_t SLOT_NONE = 0xFFFFFFFFu;
     __shared__ uint32_t s_lb[CHUNK];
     __shared__ int32_t s_res[CHUNK];
     __shared__ uint32_t s_first_idx[CHUNK];
     __shared__ uint32_t s_alloc_slot[CHUNK];
+    __shared__ uint32_t s_ht_key[HT_SIZE];
+    __shared__ uint32_t s_ht_val[HT_SIZE];
 
     for (uint32_t base = 0u; base < sel_cnt; base += CHUNK) {
         const uint32_t rem = sel_cnt - base;
         const uint32_t n = (rem < CHUNK) ? rem : CHUNK;
+
+        for (uint32_t k = tid; k < HT_SIZE; k += 256u) {
+            s_ht_key[k] = SLOT_NONE;
+            s_ht_val[k] = SLOT_NONE;
+        }
+        if (tid == 0u) s_chunk_miss = 0u;
 
         for (uint32_t i = tid; i < n; i += 256u) {
             const uint32_t raw_b = sel_blocks[base + i];
@@ -142,22 +156,35 @@ void hix2_qwen4_qsa_miss_plan(Hix2Qwen4QsaMissPlanArgs args) {
         for (uint32_t i = tid; i < n; i += 256u) {
             if (s_res[i] == -1) {
                 const uint32_t lb = s_lb[i];
-                uint32_t first = i;
-                for (uint32_t j = 0u; j < i; ++j) {
-                    if (s_res[j] == -1 && s_lb[j] == lb) {
-                        first = j;
+                uint32_t slot = (lb * 2654435761u) & (HT_SIZE - 1u);
+                while (true) {
+                    const uint32_t old = atomicCAS(&s_ht_key[slot], SLOT_NONE, lb);
+                    if (old == SLOT_NONE || old == lb) {
+                        atomicMin(&s_ht_val[slot], i);
                         break;
                     }
+                    slot = (slot + 1u) & (HT_SIZE - 1u);
                 }
-                s_first_idx[i] = first;
+            }
+        }
+        __syncthreads();
+
+        for (uint32_t i = tid; i < n; i += 256u) {
+            if (s_res[i] == -1) {
+                const uint32_t lb = s_lb[i];
+                uint32_t slot = (lb * 2654435761u) & (HT_SIZE - 1u);
+                while (s_ht_key[slot] != lb) {
+                    slot = (slot + 1u) & (HT_SIZE - 1u);
+                }
+                s_first_idx[i] = s_ht_val[slot];
             }
         }
         __syncthreads();
 
         for (uint32_t i = tid; i < n; i += 256u) {
             if (s_res[i] == -1 && s_first_idx[i] == i) {
-                const uint32_t miss_idx = __hip_atomic_fetch_add(
-                    miss_count_ptr, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                const uint32_t local_miss = atomicAdd(&s_chunk_miss, 1u);
+                const uint32_t miss_idx = s_base_miss + local_miss;
                 if (miss_idx < args.max_free_slots && free_slots != nullptr) {
                     const uint32_t dst_slot = free_slots[miss_idx];
                     const uint32_t lb = s_lb[i];
@@ -187,13 +214,13 @@ void hix2_qwen4_qsa_miss_plan(Hix2Qwen4QsaMissPlanArgs args) {
                 }
             }
         }
+        if (tid == 0u) {
+            s_base_miss += s_chunk_miss;
+        }
         __syncthreads();
     }
 
     if (tid == 0u) {
-        const uint32_t cnt = *miss_count_ptr;
-        if (cnt > args.max_free_slots) {
-            *miss_count_ptr = args.max_free_slots;
-        }
+        *miss_count_ptr = (s_base_miss > args.max_free_slots) ? args.max_free_slots : s_base_miss;
     }
 }

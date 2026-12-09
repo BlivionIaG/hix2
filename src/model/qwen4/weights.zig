@@ -1620,6 +1620,7 @@ pub fn initRankResources(
         .gdn_b = try scratch_arena.alloc(max_m * h_v * 2, 256),
         .gdn_out = try scratch_arena.alloc(max_m * vdim * 2, 256),
         .gdn_y_raw = try scratch_arena.alloc(max_m * vdim * 4, 256),
+        .gdn_arrive_ctr = try scratch_arena.alloc(64, 256),
         .qsa_q_gate = try scratch_arena.alloc(max_m * h_q * 2 * D * 2, 256),
         .qsa_k = try scratch_arena.alloc(max_m * h_kv * D * 2, 256),
         .qsa_v = try scratch_arena.alloc(max_m * h_kv * D * 2, 256),
@@ -1631,8 +1632,8 @@ pub fn initRankResources(
         .qsa_sel_blocks = try scratch_arena.alloc(max_m * max_sel * 4, 256),
         .qsa_sel_counts = try scratch_arena.alloc(max_m * 4, 256),
         .qsa_attn_out = try scratch_arena.alloc(max_m * h_q * D * 2, 256),
-        .qsa_split_ml = try scratch_arena.alloc(max_split_toks * h_q * 8 * 2 * 4, 256),
-        .qsa_split_acc = try scratch_arena.alloc(max_split_toks * h_q * 8 * D * 4, 256),
+        .qsa_split_ml = try scratch_arena.alloc(max_split_toks * h_q * types.qsa_max_splits * 2 * 4, 256),
+        .qsa_split_acc = try scratch_arena.alloc(max_split_toks * h_q * types.qsa_max_splits * D * 4, 256),
         .rids = try scratch_arena.alloc(max_pairs * 4, 256),
         .rwts = try scratch_arena.alloc(max_pairs * 4, 256),
         .srt = try scratch_arena.alloc(max_pairs * 4, 256),
@@ -1661,6 +1662,7 @@ pub fn initRankResources(
         .pred_rids = try scratch_arena.alloc(@max(top_k, 8) * 4, 256),
         .pred_rwts = try scratch_arena.alloc(@max(top_k, 8) * 4, 256),
     };
+    try scratch_arena.zeroSlice(allocator, device, scratch.gdn_arrive_ctr);
 
     return .{
         .state_arena = state_arena,

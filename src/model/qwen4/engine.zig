@@ -95,6 +95,7 @@ pub const Qwen4Engine = struct {
     graph_cache: types.Qwen4GraphCache = .{},
     graph_hits: u64 = 0,
     graph_captures: u64 = 0,
+    mixed_prefill_chunk: u32 = 32,
 
     pub fn rankGraphCache(self: *Qwen4Engine, r: usize) *types.Qwen4GraphCache {
         return if (r == 0) &self.graph_cache else &self.peer_ranks[r - 1].graph_cache;
@@ -204,6 +205,26 @@ pub const Qwen4Engine = struct {
         if (tp_world != 1 and tp_world != 2 and tp_world != 4) return error.InvalidTpWorld;
         if (tp_world > 1 and gpu_ids.len < tp_world) return error.InvalidGpu;
 
+        var eff_cfg = cfg;
+        if (std.c.getenv("HIX2_QWEN4_NO_MEGA")) |raw| {
+            if (std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")) {
+                eff_cfg.enable_megakernel = false;
+            }
+        }
+        if (std.c.getenv("HIX2_QWEN4_NO_GRAPHS")) |raw| {
+            if (std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")) {
+                eff_cfg.enable_graphs = false;
+            }
+        }
+        const auto_mixed_chunk: u32 = if (device.simdCount(0) >= 160) 64 else 32;
+        var mixed_chunk: u32 = if (eff_cfg.mixed_prefill_chunk > 0) eff_cfg.mixed_prefill_chunk else auto_mixed_chunk;
+        if (std.c.getenv("HIX2_QWEN4_MIXED_PREFILL_CHUNK")) |raw| {
+            if (std.fmt.parseInt(u32, std.mem.sliceTo(raw, 0), 10)) |v| {
+                if (v > 0) mixed_chunk = v;
+            } else |_| {}
+        }
+        mixed_chunk = @min(@max(mixed_chunk, 1), eff_cfg.max_chunk);
+
         const eng = try allocator.create(Qwen4Engine);
         errdefer allocator.destroy(eng);
 
@@ -220,7 +241,7 @@ pub const Qwen4Engine = struct {
         else
             null;
         defer if (kv_dp_r0) |p| allocator.free(p);
-        var cfg_r0 = cfg;
+        var cfg_r0 = eff_cfg;
         if (moe_dp_r0) |p| cfg_r0.moe_offload_disk_path = p;
         if (kv_dp_r0) |p| cfg_r0.kv_offload_disk_path = p;
 
@@ -444,7 +465,8 @@ pub const Qwen4Engine = struct {
             .q = q,
             .sig = sig,
             .drain_sig = drain_sig,
-            .cfg = cfg,
+            .cfg = eff_cfg,
+            .mixed_prefill_chunk = mixed_chunk,
             .k = kernels,
             .w = w_r0,
             .tp_world = tp_world,
@@ -507,10 +529,10 @@ pub const Qwen4Engine = struct {
         errdefer if (eng.vision) |*v| v.deinit();
         eng.setEosTokens(mc.eosTokenSlice());
         if (tp_world == 1 and
-            cfg.enable_megakernel and
+            eff_cfg.enable_megakernel and
             eng.w.expert_pager == null and
             eng.qsa_ws == null and
-            cfg.qsa_ws_indexer_budget_override == 0)
+            eff_cfg.qsa_ws_indexer_budget_override == 0)
         {
             errdefer if (eng.mega_worker) |*mw| mw.deinit(true);
             try eng.initMegaWorker();
@@ -619,12 +641,17 @@ pub const Qwen4Engine = struct {
         }
 
         const ple_e_stride: u64 = @intCast(types.pleEStrideBytes(1, mc.ple_embed_dim));
+        const mega_prof = if (std.c.getenv("HIX2_QWEN4_MEGA_PROFILE")) |raw|
+            std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
+        else
+            false;
+        const mega_k = if (mega_prof) self.k.decode_megakernel_prof else self.k.decode_megakernel;
         self.mega_worker = try megakernel.Qwen4MegaWorker.init(
             self.allocator,
             self.device,
             self.q,
             self.weightsMemKind(),
-            self.k.decode_megakernel,
+            mega_k,
             .{
                 .mc = mc,
                 .max_seq_len = self.cfg.max_seq_len,
@@ -1779,6 +1806,10 @@ pub const Qwen4Engine = struct {
             };
             n_cand += 1;
             budget -= 1;
+        }
+        const n_decode = n_cand;
+        if (n_decode > 0) {
+            budget = @min(budget, @as(usize, self.mixed_prefill_chunk));
         }
 
         var has_mm_prefill = false;
