@@ -3,6 +3,7 @@ const linux = std.os.linux;
 const abi = @import("abi");
 const hal = @import("../hal/hal.zig");
 const hi2_v5 = @import("../loader/hi2_v5.zig");
+const hi2_v6 = @import("../loader/hi2_v6.zig");
 const vpage = @import("vpage.zig");
 
 pub const MoeOffloadConfig = struct {
@@ -454,6 +455,11 @@ const SliceRelMeta = struct {
     flags: u32,
     col_off: u32,
     row_off: u32,
+    is_v6: bool = false,
+    uniform_cid: i32 = -1,
+    n_words: u32 = 0,
+    col_seed: u32 = hi2_v6.SEED_COL,
+    row_seed: u32 = hi2_v6.SEED_ROW_V6,
 
     fn parse(blob_bytes: []const u8, rec: hi2_v5.Hi2V5BlobRecord, base_rel: u64) !SliceRelMeta {
         const g_r: usize = (rec.r_total + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP;
@@ -520,14 +526,124 @@ const SliceRelMeta = struct {
         };
     }
 
+    fn parseV6(blob_bytes: []const u8, hdr: *const hi2_v6.Hi2V6BlobHeader, s_idx: usize, base_rel: u64) !SliceRelMeta {
+        const is_soa = (hdr.flags & hi2_v6.BLOB_FLAG_SOA) != 0;
+        const has_cb3 = (hdr.flags & hi2_v6.BLOB_FLAG_HAS_CB3) != 0;
+        const outer_svh = (hdr.flags & hi2_v6.BLOB_FLAG_OUTER_SVH) != 0;
+        const apply_rs = (!outer_svh) or (hdr.rot_out <= 1);
+        const n_rt: usize = hdr.r_slice / hi2_v6.TILE_H_V6;
+        const n_kt: usize = hdr.k_pad / hi2_v6.TILE_W_V6;
+        const tiles_per_slice: usize = n_rt * n_kt;
+
+        const to_len: usize = if (is_soa) 0 else (tiles_per_slice + 1) * 4;
+        const to_off: usize = if (is_soa) 0 else @as(usize, @intCast(hdr.tile_off_off)) + s_idx * to_len;
+        const tc_len: usize = if (is_soa) 0 else tiles_per_slice;
+        const tc_off: usize = if (is_soa) 0 else @as(usize, @intCast(hdr.tile_cid_off)) + s_idx * tc_len;
+        if (!is_soa and (to_off + to_len > blob_bytes.len or tc_off + tc_len > blob_bytes.len)) return error.InvalidBlob;
+
+        const codes_len: usize = if (is_soa)
+            tiles_per_slice * hdr.n_words * 4
+        else blk: {
+            const s_to: [*]const u32 = @ptrCast(@alignCast(blob_bytes.ptr + to_off));
+            break :blk @as(usize, s_to[tiles_per_slice]) * 4;
+        };
+        const codes_off: usize = if (is_soa)
+            @as(usize, @intCast(hdr.codes_off)) + s_idx * codes_len
+        else blk: {
+            const sco: [*]const u64 = @ptrCast(@alignCast(blob_bytes.ptr + @as(usize, @intCast(hdr.slice_codes_off_off))));
+            break :blk @as(usize, @intCast(hdr.codes_off + sco[s_idx] * 4));
+        };
+        const rs_len: usize = @as(usize, hdr.r_slice) * 4;
+        const rs_off: usize = @as(usize, @intCast(hdr.row_scale_off)) + s_idx * rs_len;
+        if (codes_off + codes_len > blob_bytes.len or rs_off + rs_len > blob_bytes.len) return error.InvalidBlob;
+
+        const cb_pct: u16 = if (hdr.uniform_cid >= 0) hi2_v6.CODES_V6[@intCast(hdr.uniform_cid)].cb_pct else 100;
+        const cb4: [4]u32 = if (has_cb3) blk: {
+            const cb_ptr: [*]const u32 = @ptrCast(@alignCast(blob_bytes.ptr + @as(usize, @intCast(hdr.cb3_words_off)) + s_idx * 16));
+            break :blk cb_ptr[0..4].*;
+        } else hi2_v6.packCb3PairWords(null, null, cb_pct);
+
+        var cur: u64 = 0;
+        const codes_rel = base_rel + cur;
+        cur += std.mem.alignForward(u64, codes_len, 64);
+        const to_rel = if (to_len > 0) base_rel + cur else 0;
+        cur += std.mem.alignForward(u64, to_len, 64);
+        const tc_rel = if (tc_len > 0) base_rel + cur else 0;
+        cur += std.mem.alignForward(u64, tc_len, 64);
+        const rs_rel = base_rel + cur;
+        cur += std.mem.alignForward(u64, rs_len, 64);
+
+        return .{
+            .codes_copy_len = codes_len,
+            .block_off_copy_len = to_len,
+            .block_nbits_copy_len = tc_len,
+            .row_scale_copy_len = rs_len,
+            .inv_col_scale_copy_len = 0,
+            .codes_rel = codes_rel,
+            .block_off_rel = to_rel,
+            .block_nbits_rel = tc_rel,
+            .row_scale_rel = rs_rel,
+            .inv_col_scale_rel = 0,
+            .has_inv_col_scale = false,
+            .total_bytes = @intCast(cur),
+            .codes_src_off = codes_off,
+            .block_off_src_off = to_off,
+            .block_nbits_src_off = tc_off,
+            .row_scale_src_off = rs_off,
+            .inv_col_scale_src_off = 0,
+            .cb2_i8 = 0,
+            .cb3_i8_pos = 0,
+            .cb3_i8_neg = 0,
+            .cb4_i8 = cb4,
+            .r_total = hdr.r_slice,
+            .k_cols = hdr.k_pad,
+            .rot_in = hdr.rot_in,
+            .rot_out = hdr.rot_out,
+            .flags = hdr.flags | (if (apply_rs) abi.HIX2_HI2V6_FLAG_APPLY_RS else 0),
+            .col_off = hdr.col_off,
+            .row_off = hdr.row_off,
+            .is_v6 = true,
+            .uniform_cid = hdr.uniform_cid,
+            .n_words = hdr.n_words,
+            .col_seed = hdr.col_seed,
+            .row_seed = hdr.row_seed,
+        };
+    }
+
     fn copyIntoSlab(self: *const SliceRelMeta, dst_slab: []u8, blob_bytes: []const u8) void {
         @memcpy(dst_slab[@intCast(self.codes_rel)..][0..self.codes_copy_len], blob_bytes[self.codes_src_off..][0..self.codes_copy_len]);
-        @memcpy(dst_slab[@intCast(self.block_off_rel)..][0..self.block_off_copy_len], blob_bytes[self.block_off_src_off..][0..self.block_off_copy_len]);
-        @memcpy(dst_slab[@intCast(self.block_nbits_rel)..][0..self.block_nbits_copy_len], blob_bytes[self.block_nbits_src_off..][0..self.block_nbits_copy_len]);
+        if (self.block_off_copy_len > 0) {
+            @memcpy(dst_slab[@intCast(self.block_off_rel)..][0..self.block_off_copy_len], blob_bytes[self.block_off_src_off..][0..self.block_off_copy_len]);
+        }
+        if (self.block_nbits_copy_len > 0) {
+            @memcpy(dst_slab[@intCast(self.block_nbits_rel)..][0..self.block_nbits_copy_len], blob_bytes[self.block_nbits_src_off..][0..self.block_nbits_copy_len]);
+        }
         @memcpy(dst_slab[@intCast(self.row_scale_rel)..][0..self.row_scale_copy_len], blob_bytes[self.row_scale_src_off..][0..self.row_scale_copy_len]);
         if (self.has_inv_col_scale) {
             @memcpy(dst_slab[@intCast(self.inv_col_scale_rel)..][0..self.inv_col_scale_copy_len], blob_bytes[self.inv_col_scale_src_off..][0..self.inv_col_scale_copy_len]);
         }
+    }
+
+    fn toDescV6(self: *const SliceRelMeta, slot_va: u64) abi.Hix2Hi2V6Desc {
+        return .{
+            .codes_va = slot_va + self.codes_rel,
+            .tile_off_va = if (self.block_off_copy_len > 0) slot_va + self.block_off_rel else 0,
+            .tile_cid_va = if (self.block_nbits_copy_len > 0) slot_va + self.block_nbits_rel else 0,
+            .row_scale_va = slot_va + self.row_scale_rel,
+            .cb3_a_words = .{ self.cb4_i8[0], self.cb4_i8[1] },
+            .cb3_b_words = .{ self.cb4_i8[2], self.cb4_i8[3] },
+            .r_total = self.r_total,
+            .k_cols = self.k_cols,
+            .uniform_cid = self.uniform_cid,
+            .n_words = self.n_words,
+            .rot_in = self.rot_in,
+            .rot_out = self.rot_out,
+            .flags = self.flags,
+            .col_off = self.col_off,
+            .row_off = self.row_off,
+            .col_seed = self.col_seed,
+            .row_seed = self.row_seed,
+        };
     }
 
     fn toDesc(self: *const SliceRelMeta, slot_va: u64) abi.Hix2Hi2V5Desc {
@@ -584,8 +700,13 @@ const Qwen4Format = struct {
 
     fn validateAndCount(blobs: BlobSet) !struct { n_layers: usize, n_exp: usize } {
         if (blobs.w13_blobs.len == 0 or blobs.w13_blobs.len != blobs.w2_blobs.len) return error.InvalidArgs;
-        const first: *const hi2_v5.Hi2V5BlobHeader = if (blobs.w13_blobs[0].len >= @sizeOf(hi2_v5.Hi2V5BlobHeader))
-            @ptrCast(@alignCast(blobs.w13_blobs[0].ptr))
+        const b0 = blobs.w13_blobs[0];
+        if (b0.len >= @sizeOf(hi2_v6.Hi2V6BlobHeader) and std.mem.eql(u8, b0[0..8], &hi2_v6.HI2_V6_BLOB_MAGIC)) {
+            const h6: *const hi2_v6.Hi2V6BlobHeader = @ptrCast(@alignCast(b0.ptr));
+            return .{ .n_layers = blobs.w13_blobs.len, .n_exp = h6.num_slices };
+        }
+        const first: *const hi2_v5.Hi2V5BlobHeader = if (b0.len >= @sizeOf(hi2_v5.Hi2V5BlobHeader))
+            @ptrCast(@alignCast(b0.ptr))
         else
             return error.InvalidBlob;
         return .{ .n_layers = blobs.w13_blobs.len, .n_exp = first.num_experts };
@@ -594,6 +715,23 @@ const Qwen4Format = struct {
     fn parseLayerMetas(allocator: std.mem.Allocator, blobs: BlobSet, l: usize, n_exp: usize) !struct { metas: []ExpertRelMeta, page_bytes: usize } {
         const b13 = blobs.w13_blobs[l];
         const b2 = blobs.w2_blobs[l];
+        if (b13.len >= @sizeOf(hi2_v6.Hi2V6BlobHeader) and std.mem.eql(u8, b13[0..8], &hi2_v6.HI2_V6_BLOB_MAGIC)) {
+            const h13 = try hi2_v6.parseBlobHeader(b13);
+            const h2 = try hi2_v6.parseBlobHeader(b2);
+            if (h13.num_slices == 0 or h13.num_slices != h2.num_slices) return error.InvalidBlobMagic;
+            if (h13.num_slices != n_exp) return error.LengthMismatch;
+            const metas_l = try allocator.alloc(ExpertRelMeta, n_exp);
+            errdefer allocator.free(metas_l);
+            var max_slab_l: usize = 256;
+            for (0..n_exp) |e| {
+                const m13 = try SliceRelMeta.parseV6(b13, h13, e, 0);
+                const w2_base = std.mem.alignForward(u64, m13.total_bytes, 64);
+                const m2 = try SliceRelMeta.parseV6(b2, h2, e, w2_base);
+                metas_l[e] = .{ .w13 = m13, .w2 = m2 };
+                max_slab_l = @max(max_slab_l, @as(usize, @intCast(w2_base)) + m2.total_bytes);
+            }
+            return .{ .metas = metas_l, .page_bytes = std.mem.alignForward(usize, max_slab_l, 256) };
+        }
         if (b13.len < @sizeOf(hi2_v5.Hi2V5BlobHeader) or b2.len < @sizeOf(hi2_v5.Hi2V5BlobHeader)) return error.InvalidBlob;
         const h13: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(b13.ptr));
         const h2: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(b2.ptr));
@@ -639,6 +777,21 @@ const Qwen4Format = struct {
         slot_va: u64,
         last_write: *?LastDescWrite,
     ) !void {
+        if (em.w13.is_v6) {
+            const d13 = em.w13.toDescV6(slot_va);
+            const d2 = em.w2.toDescV6(slot_va);
+            if (dev_opt) |dev| {
+                if (t.descs_w13_buf) |b13| {
+                    const off = t.descs_w13_offset + @as(usize, eid) * @sizeOf(abi.Hix2Hi2V6Desc);
+                    try writeDescTable(dev, b13, off, std.mem.asBytes(&d13), last_write);
+                }
+                if (t.descs_w2_buf) |b2| {
+                    const off = t.descs_w2_offset + @as(usize, eid) * @sizeOf(abi.Hix2Hi2V6Desc);
+                    try writeDescTable(dev, b2, off, std.mem.asBytes(&d2), last_write);
+                }
+            }
+            return;
+        }
         const d13 = em.makeDescW13(slot_va);
         const d2 = em.makeDescW2(slot_va);
         if (dev_opt) |dev| {

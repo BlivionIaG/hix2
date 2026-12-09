@@ -1,4 +1,5 @@
 const std = @import("std");
+const hi2_v6_test = @import("hi2_v6_test.zig");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../hal/hal.zig");
@@ -1047,5 +1048,6 @@ pub fn runTestHi2V5(
     try runRoutedMoeV5Case(allocator, device, q, sig, k, &arena, 16, 8, 256, 1024, 2048, 8, 1, &i4_pat, true, "gemm_routed_e256_w13", out);
     try runRoutedMoeV5Case(allocator, device, q, sig, k, &arena, 8, 8, 512, 512, 512, 8, 1, &mixed_pat, true, "gemm_routed_e512_w13", out);
 
+    try hi2_v6_test.runTestHi2V6Suite(allocator, io, device, q, sig, hsaco_dir, k, &arena, out);
     try out.flush();
 }

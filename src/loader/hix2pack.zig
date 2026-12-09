@@ -10,6 +10,7 @@ pub const PACK_FLAG_SINGLE_COPY_MOE: u32 = 8;
 pub const PACK_FLAG_ARCH_QWEN4: u32 = 16;
 pub const PACK_FLAG_HI2_V5: u32 = 32;
 pub const PACK_FLAG_ARCH_LFM3: u32 = 64;
+pub const PACK_FLAG_HI2_V6: u32 = 128;
 pub const HEADER_SIZE: usize = 104;
 pub const TOC_FIXED_SIZE: usize = 88;
 pub const PAYLOAD_START_ALIGN: usize = 4096;

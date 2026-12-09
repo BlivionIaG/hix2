@@ -8,6 +8,8 @@ const KvOffloadMod = @import("../../mem/kv_offload.zig");
 const RadixMod = @import("../../mem/radix_tree.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
+const hi2_v6 = @import("../../loader/hi2_v6.zig");
+const hi2_blob = @import("../../loader/hi2_blob.zig");
 const model_config = @import("../../loader/model_config.zig");
 const pack_qwen4 = @import("pack.zig");
 const api = @import("../../server/openai_anthropic.zig");
@@ -121,7 +123,41 @@ pub const Qwen4Weights = struct {
         return try self.weights_arena.allocUpload(self.device, dst, 128);
     }
 
+    fn v5MirrorFromV6Desc(d6: abi.Hix2Hi2V6Desc) abi.Hix2Hi2V5Desc {
+        var d5 = std.mem.zeroes(abi.Hix2Hi2V5Desc);
+        d5.row_scale_va = d6.row_scale_va;
+        d5.r_total = d6.r_total;
+        d5.k_cols = d6.k_cols;
+        d5.rot_in = d6.rot_in;
+        d5.rot_out = d6.rot_out;
+        d5.col_off = d6.col_off;
+        d5.row_off = d6.row_off;
+        return d5;
+    }
+
     fn uploadV5BlobBytes(self: *Qwen4Weights, blob_bytes: []const u8) !types.V5WeightHandle {
+        if (blob_bytes.len >= @sizeOf(hi2_v6.Hi2V6BlobHeader) and
+            std.mem.eql(u8, blob_bytes[0..8], &hi2_v6.HI2_V6_BLOB_MAGIC))
+        {
+            const hdr = try hi2_v6.parseBlobHeader(blob_bytes);
+            if (hdr.num_slices == 0) return error.InvalidBlobMagic;
+            const n_slices: usize = hdr.num_slices;
+            const blob_slice = try self.weights_arena.allocUpload(self.device, blob_bytes, 128);
+            const descs_host = try self.allocator.alloc(abi.Hix2Hi2V6Desc, n_slices);
+            defer self.allocator.free(descs_host);
+            try hi2_blob.fillV6DescsFromBlob(blob_bytes, blob_slice.va, descs_host);
+            const descs_slice = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(descs_host), 128);
+            const d6 = descs_host[0];
+            return .{
+                .version = .v6,
+                .blob = blob_slice,
+                .descs = descs_slice,
+                .desc0 = v5MirrorFromV6Desc(d6),
+                .v6_desc0 = d6,
+                .num_slices = hdr.num_slices,
+                .needs_pair_quant = false,
+            };
+        }
         if (blob_bytes.len < @sizeOf(hi2_v5.Hi2V5BlobHeader)) return error.InvalidBlob;
         const hdr: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(blob_bytes.ptr));
         if (!std.mem.eql(u8, &hdr.magic, &hi2_v5.HI2_V5_BLOB_MAGIC) or hdr.num_experts == 0) {
@@ -144,6 +180,7 @@ pub const Qwen4Weights = struct {
             }
         }
         return .{
+            .version = .v5,
             .blob = blob_slice,
             .descs = descs_slice,
             .desc0 = d0,
@@ -158,20 +195,41 @@ pub const Qwen4Weights = struct {
         return self.uploadV5BlobBytes(blob_bytes);
     }
 
-    fn uploadV5BlobRowShard(self: *Qwen4Weights, name: []const u8, block_lo: u32, block_hi: u32, r_slice: u32) !types.V5WeightHandle {
+    fn uploadQuantBlobRowShard(self: *Qwen4Weights, name: []const u8, row_lo: u32, row_count: u32) !types.V5WeightHandle {
         if (self.tp_world == 1) return self.uploadV5Blob(name);
         const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
         defer self.allocator.free(raw);
-        const sliced = try hi2_v5.sliceRowShardedV5Blob(self.allocator, raw, block_lo, block_hi, r_slice);
+        if (self.mc.quant_format == .hi2_v6_0) {
+            const sliced = try hi2_v6.sliceHi2V6BlobRowSharded(self.allocator, raw, row_lo, row_count);
+            defer self.allocator.free(sliced);
+            return self.uploadV5BlobBytes(sliced);
+        }
+        const b_lo = row_lo / hi2_v5.ROW_GROUP;
+        const b_hi = (row_lo + row_count) / hi2_v5.ROW_GROUP;
+        const sliced = try hi2_v5.sliceRowShardedV5Blob(self.allocator, raw, b_lo, b_hi, row_count);
         defer self.allocator.free(sliced);
         return self.uploadV5BlobBytes(sliced);
     }
 
-    fn uploadV5BlobRowRanges(self: *Qwen4Weights, name: []const u8, ranges: []const hi2_v5.RowBlockRange) !types.V5WeightHandle {
+    fn uploadQuantBlobRowRanges(self: *Qwen4Weights, name: []const u8, ranges: []const hi2_v6.RowRange) !types.V5WeightHandle {
         if (self.tp_world == 1) return self.uploadV5Blob(name);
         const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
         defer self.allocator.free(raw);
-        const sliced = try hi2_v5.sliceRowRangesV5Blob(self.allocator, raw, ranges);
+        if (self.mc.quant_format == .hi2_v6_0) {
+            const sliced = try hi2_v6.sliceHi2V6BlobRowRanges(self.allocator, raw, ranges);
+            defer self.allocator.free(sliced);
+            return self.uploadV5BlobBytes(sliced);
+        }
+        var v5_ranges: [8]hi2_v5.RowBlockRange = undefined;
+        if (ranges.len > v5_ranges.len) return error.InvalidRowSlice;
+        for (ranges, 0..) |rg, idx| {
+            v5_ranges[idx] = .{
+                .block_lo = rg.row_start / hi2_v5.ROW_GROUP,
+                .block_hi = (rg.row_start + rg.row_count) / hi2_v5.ROW_GROUP,
+                .r_slice = rg.row_count,
+            };
+        }
+        const sliced = try hi2_v5.sliceRowRangesV5Blob(self.allocator, raw, v5_ranges[0..ranges.len]);
         defer self.allocator.free(sliced);
         return self.uploadV5BlobBytes(sliced);
     }
@@ -180,6 +238,11 @@ pub const Qwen4Weights = struct {
         if (self.tp_world == 1) return self.uploadV5Blob(name);
         const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
         defer self.allocator.free(raw);
+        if (self.mc.quant_format == .hi2_v6_0) {
+            const sliced = try hi2_v6.sliceHi2V6BlobKShard(self.allocator, raw, k_lo, k_slice);
+            defer self.allocator.free(sliced);
+            return self.uploadV5BlobBytes(sliced);
+        }
         const sliced = try hi2_v5.sliceKShardedV5Blob(self.allocator, raw, k_lo, k_slice);
         defer self.allocator.free(sliced);
         return self.uploadV5BlobBytes(sliced);
@@ -189,6 +252,11 @@ pub const Qwen4Weights = struct {
         if (self.tp_world == 1) return self.uploadV5Blob(name);
         const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
         defer self.allocator.free(raw);
+        if (self.mc.quant_format == .hi2_v6_0) {
+            const sliced = try hi2_v6.sliceHi2V6BlobSplitHalfRowSharded(self.allocator, raw, half_rows, part_off, part_len);
+            defer self.allocator.free(sliced);
+            return self.uploadV5BlobBytes(sliced);
+        }
         const sliced = try hi2_v5.sliceSplitHalfRowShardedV5Blob(
             self.allocator,
             raw,
@@ -205,6 +273,13 @@ pub const Qwen4Weights = struct {
         const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
         const blob_bytes: []align(64) u8 = if (self.tp_world == 1 or shard_kind == .none) raw else blk: {
             defer self.allocator.free(raw);
+            if (self.mc.quant_format == .hi2_v6_0) {
+                break :blk switch (shard_kind) {
+                    .none => unreachable,
+                    .w13 => try hi2_v6.sliceHi2V6BlobSplitHalfRowSharded(self.allocator, raw, self.mc.intermediate_size, self.sh.moe_w13_part_off, self.sh.inter_local),
+                    .w2 => try hi2_v6.sliceHi2V6BlobKShard(self.allocator, raw, self.sh.moe_w2_k_lo, self.sh.inter_local),
+                };
+            }
             const sliced = switch (shard_kind) {
                 .none => unreachable,
                 .w13 => try hi2_v5.sliceSplitHalfRowShardedV5Blob(
@@ -223,6 +298,30 @@ pub const Qwen4Weights = struct {
             break :blk aligned;
         };
         errdefer self.allocator.free(blob_bytes);
+        if (blob_bytes.len >= @sizeOf(hi2_v6.Hi2V6BlobHeader) and
+            std.mem.eql(u8, blob_bytes[0..8], &hi2_v6.HI2_V6_BLOB_MAGIC))
+        {
+            const hdr = try hi2_v6.parseBlobHeader(blob_bytes);
+            if (hdr.num_slices == 0) return error.InvalidBlobMagic;
+            const n_slices: usize = hdr.num_slices;
+            const descs_host = try self.allocator.alloc(abi.Hix2Hi2V6Desc, n_slices);
+            defer self.allocator.free(descs_host);
+            try hi2_blob.fillV6DescsFromBlob(blob_bytes, 0, descs_host);
+            const descs_slice = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(descs_host), 128);
+            const d6 = descs_host[0];
+            return .{
+                .handle = .{
+                    .version = .v6,
+                    .blob = .{ .va = 0, .offset = 0, .size = 0 },
+                    .descs = descs_slice,
+                    .desc0 = v5MirrorFromV6Desc(d6),
+                    .v6_desc0 = d6,
+                    .num_slices = hdr.num_slices,
+                    .needs_pair_quant = false,
+                },
+                .blob_bytes = blob_bytes,
+            };
+        }
         if (blob_bytes.len < @sizeOf(hi2_v5.Hi2V5BlobHeader)) return error.InvalidBlob;
         const hdr: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(blob_bytes.ptr));
         if (!std.mem.eql(u8, &hdr.magic, &hi2_v5.HI2_V5_BLOB_MAGIC) or hdr.num_experts == 0) {
@@ -245,6 +344,7 @@ pub const Qwen4Weights = struct {
         }
         return .{
             .handle = .{
+                .version = .v5,
                 .blob = .{ .va = 0, .offset = 0, .size = 0 },
                 .descs = descs_slice,
                 .desc0 = d0,
@@ -314,9 +414,9 @@ pub const Qwen4Weights = struct {
         var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, true, false);
         var stream_owned = true;
         errdefer if (stream_owned) stream.deinit();
-        if ((stream.header.meta.flags & hix2pack.PACK_FLAG_ARCH_QWEN4) == 0 or
-            (stream.header.meta.flags & hix2pack.PACK_FLAG_HI2_V5) == 0)
-        {
+        const has_v5_flag = (stream.header.meta.flags & hix2pack.PACK_FLAG_HI2_V5) != 0;
+        const has_v6_flag = (stream.header.meta.flags & hix2pack.PACK_FLAG_HI2_V6) != 0;
+        if ((stream.header.meta.flags & hix2pack.PACK_FLAG_ARCH_QWEN4) == 0 or (!has_v5_flag and !has_v6_flag)) {
             return error.UnsupportedPackFormat;
         }
 
@@ -328,6 +428,10 @@ pub const Qwen4Weights = struct {
             mc.applyGenerationConfigJson(allocator, gb);
         }
         try pack_qwen4.validateQwen4KernelInvariants(&mc);
+        if ((mc.quant_format == .hi2_v6_0 and !has_v6_flag) or (mc.quant_format == .hi2_v5_0 and !has_v5_flag)) {
+            return error.UnsupportedPackFormat;
+        }
+        const blob_ext: []const u8 = if (mc.quant_format == .hi2_v6_0) "hi2v6blob" else "hi2v5blob";
 
         const sh = try types.Qwen4ShardingPlan.init(&mc, tp_world, tp_rank);
 
@@ -407,7 +511,12 @@ pub const Qwen4Weights = struct {
         self.final_hc_norm = try self.uploadEntry("final_hc.norm");
         self.final_hc_down = try self.uploadEntry("final_hc.down");
         self.final_hc_up = try self.uploadEntry("final_hc.up");
-        self.lm_head = try self.uploadV5BlobRowShard("lm_head.hi2v5blob", sh.lm_block_lo, sh.lm_block_hi, sh.vocab_local);
+        var nbuf: [256]u8 = undefined;
+        self.lm_head = try self.uploadQuantBlobRowShard(
+            try std.fmt.bufPrint(&nbuf, "lm_head.{s}", .{blob_ext}),
+            sh.lm_block_lo * hi2_v5.ROW_GROUP,
+            sh.vocab_local,
+        );
 
         var loaded_layers: usize = 0;
         errdefer {
@@ -421,7 +530,6 @@ pub const Qwen4Weights = struct {
             }
         }
 
-        var nbuf: [256]u8 = undefined;
         const n_parts: usize = @intCast(mc.split_ngram_parts);
         const H: usize = @intCast(mc.hidden_size);
         for (0..num_layers) |l| {
@@ -538,34 +646,21 @@ pub const Qwen4Weights = struct {
             };
 
             if (!mc.isFullAttnLayer(@intCast(l))) {
-                const qkv_ranges = [_]hi2_v5.RowBlockRange{
-                    .{
-                        .block_lo = sh.gdn_q_row_off / hi2_v5.ROW_GROUP,
-                        .block_hi = (sh.gdn_q_row_off + sh.k_dim_local) / hi2_v5.ROW_GROUP,
-                        .r_slice = sh.k_dim_local,
-                    },
-                    .{
-                        .block_lo = sh.gdn_k_row_off / hi2_v5.ROW_GROUP,
-                        .block_hi = (sh.gdn_k_row_off + sh.k_dim_local) / hi2_v5.ROW_GROUP,
-                        .r_slice = sh.k_dim_local,
-                    },
-                    .{
-                        .block_lo = sh.gdn_v_row_off / hi2_v5.ROW_GROUP,
-                        .block_hi = (sh.gdn_v_row_off + sh.v_dim_local) / hi2_v5.ROW_GROUP,
-                        .r_slice = sh.v_dim_local,
-                    },
+                const qkv_ranges = [_]hi2_v6.RowRange{
+                    .{ .row_start = sh.gdn_q_row_off, .row_count = sh.k_dim_local },
+                    .{ .row_start = sh.gdn_k_row_off, .row_count = sh.k_dim_local },
+                    .{ .row_start = sh.gdn_v_row_off, .row_count = sh.v_dim_local },
                 };
                 const hv_off: usize = sh.gdn_hv_lo;
                 const hv_loc: usize = sh.h_v_local;
                 lw.attn = .{ .gdn = .{
-                    .qkv = try self.uploadV5BlobRowRanges(try std.fmt.bufPrint(&nbuf, "L{d}.gdn.qkv.hi2v5blob", .{l}), &qkv_ranges),
-                    .z = try self.uploadV5BlobRowShard(
-                        try std.fmt.bufPrint(&nbuf, "L{d}.gdn.z.hi2v5blob", .{l}),
-                        sh.gdn_z_row_off / hi2_v5.ROW_GROUP,
-                        (sh.gdn_z_row_off + sh.v_dim_local) / hi2_v5.ROW_GROUP,
+                    .qkv = try self.uploadQuantBlobRowRanges(try std.fmt.bufPrint(&nbuf, "L{d}.gdn.qkv.{s}", .{ l, blob_ext }), &qkv_ranges),
+                    .z = try self.uploadQuantBlobRowShard(
+                        try std.fmt.bufPrint(&nbuf, "L{d}.gdn.z.{s}", .{ l, blob_ext }),
+                        sh.gdn_z_row_off,
                         sh.v_dim_local,
                     ),
-                    .out = try self.uploadV5BlobKShard(try std.fmt.bufPrint(&nbuf, "L{d}.gdn.out.hi2v5blob", .{l}), sh.gdn_out_k_lo, sh.v_dim_local),
+                    .out = try self.uploadV5BlobKShard(try std.fmt.bufPrint(&nbuf, "L{d}.gdn.out.{s}", .{ l, blob_ext }), sh.gdn_out_k_lo, sh.v_dim_local),
                     .in_proj_a = try self.uploadEntryByteRange(try std.fmt.bufPrint(&nbuf, "L{d}.gdn.in_proj_a", .{l}), hv_off * H * 2, hv_loc * H * 2),
                     .in_proj_b = try self.uploadEntryByteRange(try std.fmt.bufPrint(&nbuf, "L{d}.gdn.in_proj_b", .{l}), hv_off * H * 2, hv_loc * H * 2),
                     .conv1d = try self.uploadGdnConv1dShard(try std.fmt.bufPrint(&nbuf, "L{d}.gdn.conv1d", .{l}), mc.linear_conv_kernel_dim),
@@ -576,37 +671,30 @@ pub const Qwen4Weights = struct {
                 lw.sub_idx = self.num_gdn_layers;
                 self.num_gdn_layers += 1;
             } else {
-                const q_name = try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q.hi2v5blob", .{l});
-                const q_vh = try self.uploadV5BlobRowShard(
-                    q_name,
-                    sh.qsa_q_row_off / hi2_v5.ROW_GROUP,
-                    (sh.qsa_q_row_off + sh.qsa_q_rows_local) / hi2_v5.ROW_GROUP,
-                    sh.qsa_q_rows_local,
-                );
+                const q_name = try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q.{s}", .{ l, blob_ext });
+                const q_vh = try self.uploadQuantBlobRowShard(q_name, sh.qsa_q_row_off, sh.qsa_q_rows_local);
                 const k_vh = if (sh.shard_qsa_kv)
-                    try self.uploadV5BlobRowShard(
-                        try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k.hi2v5blob", .{l}),
-                        sh.qsa_kv_row_off / hi2_v5.ROW_GROUP,
-                        (sh.qsa_kv_row_off + sh.qsa_kv_rows_local) / hi2_v5.ROW_GROUP,
+                    try self.uploadQuantBlobRowShard(
+                        try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k.{s}", .{ l, blob_ext }),
+                        sh.qsa_kv_row_off,
                         sh.qsa_kv_rows_local,
                     )
                 else
-                    try self.uploadV5Blob(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k.hi2v5blob", .{l}));
+                    try self.uploadV5Blob(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k.{s}", .{ l, blob_ext }));
                 const v_vh = if (sh.shard_qsa_kv)
-                    try self.uploadV5BlobRowShard(
-                        try std.fmt.bufPrint(&nbuf, "L{d}.qsa.v.hi2v5blob", .{l}),
-                        sh.qsa_kv_row_off / hi2_v5.ROW_GROUP,
-                        (sh.qsa_kv_row_off + sh.qsa_kv_rows_local) / hi2_v5.ROW_GROUP,
+                    try self.uploadQuantBlobRowShard(
+                        try std.fmt.bufPrint(&nbuf, "L{d}.qsa.v.{s}", .{ l, blob_ext }),
+                        sh.qsa_kv_row_off,
                         sh.qsa_kv_rows_local,
                     )
                 else
-                    try self.uploadV5Blob(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.v.hi2v5blob", .{l}));
+                    try self.uploadV5Blob(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.v.{s}", .{ l, blob_ext }));
 
                 lw.attn = .{ .qsa = .{
                     .q = q_vh,
                     .k = k_vh,
                     .v = v_vh,
-                    .o = try self.uploadV5BlobKShard(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.o.hi2v5blob", .{l}), sh.qsa_o_k_lo, sh.qsa_o_k_slice),
+                    .o = try self.uploadV5BlobKShard(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.o.{s}", .{ l, blob_ext }), sh.qsa_o_k_lo, sh.qsa_o_k_slice),
                     .q_norm = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q_norm", .{l})),
                     .k_norm = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k_norm", .{l})),
                     .idx_qk = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.qsa.idx_qk", .{l})),
@@ -618,22 +706,22 @@ pub const Qwen4Weights = struct {
             }
 
             const w13_res = if (offload_moe) blk: {
-                const r = try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.hi2v5blob", .{l}), .w13);
+                const r = try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }), .w13);
                 moe_w13_blobs.?[l] = r.blob_bytes;
                 break :blk r.handle;
             } else try self.uploadV5BlobSplitHalfRowShard(
-                try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.hi2v5blob", .{l}),
+                try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }),
                 mc.intermediate_size,
                 sh.moe_w13_part_off,
                 sh.inter_local,
             );
 
             const w2_res = if (offload_moe) blk: {
-                const r = try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.hi2v5blob", .{l}), .w2);
+                const r = try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }), .w2);
                 moe_w2_blobs.?[l] = r.blob_bytes;
                 break :blk r.handle;
             } else try self.uploadV5BlobKShard(
-                try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.hi2v5blob", .{l}),
+                try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }),
                 sh.moe_w2_k_lo,
                 sh.inter_local,
             );
@@ -643,20 +731,18 @@ pub const Qwen4Weights = struct {
                 .sh_gate_w = try self.uploadEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate_w", .{l})),
                 .w13 = w13_res,
                 .w2 = w2_res,
-                .sh_gate = try self.uploadV5BlobRowShard(
-                    try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate.hi2v5blob", .{l}),
-                    sh.moe_sh_off / hi2_v5.ROW_GROUP,
-                    (sh.moe_sh_off + sh.sh_inter_local) / hi2_v5.ROW_GROUP,
+                .sh_gate = try self.uploadQuantBlobRowShard(
+                    try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate.{s}", .{ l, blob_ext }),
+                    sh.moe_sh_off,
                     sh.sh_inter_local,
                 ),
-                .sh_up = try self.uploadV5BlobRowShard(
-                    try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_up.hi2v5blob", .{l}),
-                    sh.moe_sh_off / hi2_v5.ROW_GROUP,
-                    (sh.moe_sh_off + sh.sh_inter_local) / hi2_v5.ROW_GROUP,
+                .sh_up = try self.uploadQuantBlobRowShard(
+                    try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_up.{s}", .{ l, blob_ext }),
+                    sh.moe_sh_off,
                     sh.sh_inter_local,
                 ),
                 .sh_down = try self.uploadV5BlobKShard(
-                    try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_down.hi2v5blob", .{l}),
+                    try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_down.{s}", .{ l, blob_ext }),
                     sh.moe_sh_off,
                     sh.sh_inter_local,
                 ),

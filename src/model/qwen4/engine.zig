@@ -624,6 +624,7 @@ pub const Qwen4Engine = struct {
         eng.setEosTokens(mc.eosTokenSlice());
         if (tp_world == 1 and
             eff_cfg.enable_megakernel and
+            mc.quant_format == .hi2_v5_0 and
             eng.w.expert_pager == null and
             eng.qsa_ws == null and
             eff_cfg.qsa_ws_indexer_budget_override == 0)

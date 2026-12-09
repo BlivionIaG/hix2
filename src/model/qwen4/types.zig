@@ -7,6 +7,7 @@ const KvPagerMod = @import("../../mem/kv_pager.zig");
 const KvOffloadMod = @import("../../mem/kv_offload.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
+const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const model_config = @import("../../loader/model_config.zig");
 const backend_mod = @import("../backend.zig");
 const api = @import("../../server/openai_anthropic.zig");
@@ -162,6 +163,11 @@ pub const Qwen4Kernels = struct {
     v5_gemm_a8_bm16_splitk: hal.KernelDesc,
     v5_splitk_reduce: hal.KernelDesc,
     moe_sort_tiles: hal.KernelDesc,
+    // HI2 v6.0 kernels
+    v6_gemv_a8: hal.KernelDesc,
+    v6_gemm_a8: hal.KernelDesc,
+    v6_gemm_a8_bm16: hal.KernelDesc,
+    v6_mul_row_scale: hal.KernelDesc,
     // Persistent decode megakernel
     decode_megakernel: hal.KernelDesc,
     decode_megakernel_prof: hal.KernelDesc,
@@ -183,6 +189,7 @@ pub fn loadQwen4KernelsForDev(
     const common_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "common_ops.hsaco");
     const dgemm_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dense_gemm.hsaco");
     const v5_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v5.hsaco");
+    const v6_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v6.hsaco");
     const pa8_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_prefill_a8.hsaco");
     const mega_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_megakernel.hsaco");
     const qvis_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_vision.hsaco");
@@ -256,17 +263,35 @@ pub fn loadQwen4KernelsForDev(
         .v5_gemm_a8_bm16_splitk = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bm16_splitk"),
         .v5_splitk_reduce = try device.getKernel(v5_mod, "hix2_v5_splitk_reduce"),
         .moe_sort_tiles = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
+        .v6_gemv_a8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8"),
+        .v6_gemm_a8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8"),
+        .v6_gemm_a8_bm16 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16"),
+        .v6_mul_row_scale = try device.getKernel(v6_mod, "hix2_v6_mul_row_scale"),
         .decode_megakernel = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel"),
         .decode_megakernel_prof = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel_prof"),
     };
 }
 
+pub const QuantVersion = enum { v5, v6 };
+
 pub const V5WeightHandle = struct {
+    version: QuantVersion = .v5,
     blob: arena_mod.VramSlice,
     descs: arena_mod.VramSlice,
     desc0: abi.Hix2Hi2V5Desc,
+    v6_desc0: abi.Hix2Hi2V6Desc = std.mem.zeroes(abi.Hix2Hi2V6Desc),
     num_slices: u32,
     needs_pair_quant: bool,
+
+    pub fn isV6(self: V5WeightHandle) bool {
+        return self.version == .v6;
+    }
+
+    pub fn needsPostUnrotRowScale(self: V5WeightHandle) bool {
+        return self.version == .v6 and
+            self.v6_desc0.rot_out > 1 and
+            (self.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_APPLY_RS) == 0;
+    }
 };
 
 pub const PleShardBacking = union(enum) {
@@ -506,16 +531,36 @@ pub const Qwen4ShardingPlan = struct {
     }
 };
 
+fn endsWithQuantBlob(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".hi2v5blob") or std.mem.endsWith(u8, name, ".hi2v6blob");
+}
+
+fn matchQuantBlobName(name: []const u8, stem: []const u8) bool {
+    if (!std.mem.startsWith(u8, name, stem)) return false;
+    return std.mem.eql(u8, name[stem.len..], ".hi2v5blob") or std.mem.eql(u8, name[stem.len..], ".hi2v6blob");
+}
+
+fn endsWithQuantBlobSub(name: []const u8, sub: []const u8) bool {
+    const ext: []const u8 = if (std.mem.endsWith(u8, name, ".hi2v5blob"))
+        ".hi2v5blob"
+    else if (std.mem.endsWith(u8, name, ".hi2v6blob"))
+        ".hi2v6blob"
+    else
+        return false;
+    const prefix = name[0 .. name.len - ext.len];
+    return std.mem.endsWith(u8, prefix, sub);
+}
+
 pub fn isEntryShardedForTp(name: []const u8, shard_qsa_kv: bool) bool {
-    if (std.mem.eql(u8, name, "lm_head.hi2v5blob")) return true;
+    if (matchQuantBlobName(name, "lm_head")) return true;
     if (std.mem.indexOf(u8, name, ".gdn.") != null and !std.mem.endsWith(u8, name, ".gdn.norm")) return true;
-    if (std.mem.endsWith(u8, name, ".qsa.q.hi2v5blob") or std.mem.endsWith(u8, name, ".qsa.o.hi2v5blob")) return true;
-    if (shard_qsa_kv and (std.mem.endsWith(u8, name, ".qsa.k.hi2v5blob") or std.mem.endsWith(u8, name, ".qsa.v.hi2v5blob"))) return true;
-    if (std.mem.endsWith(u8, name, ".moe.w13.hi2v5blob") or
-        std.mem.endsWith(u8, name, ".moe.w2.hi2v5blob") or
-        std.mem.endsWith(u8, name, ".moe.sh_gate.hi2v5blob") or
-        std.mem.endsWith(u8, name, ".moe.sh_up.hi2v5blob") or
-        std.mem.endsWith(u8, name, ".moe.sh_down.hi2v5blob"))
+    if (endsWithQuantBlobSub(name, ".qsa.q") or endsWithQuantBlobSub(name, ".qsa.o")) return true;
+    if (shard_qsa_kv and (endsWithQuantBlobSub(name, ".qsa.k") or endsWithQuantBlobSub(name, ".qsa.v"))) return true;
+    if (endsWithQuantBlobSub(name, ".moe.w13") or
+        endsWithQuantBlobSub(name, ".moe.w2") or
+        endsWithQuantBlobSub(name, ".moe.sh_gate") or
+        endsWithQuantBlobSub(name, ".moe.sh_up") or
+        endsWithQuantBlobSub(name, ".moe.sh_down"))
     {
         return true;
     }
@@ -541,13 +586,13 @@ pub fn computeWeightVramBytesTp(
             continue;
         }
         const is_routed_moe = offload_moe and
-            (std.mem.endsWith(u8, ent.name, ".moe.w13.hi2v5blob") or std.mem.endsWith(u8, ent.name, ".moe.w2.hi2v5blob"));
+            (endsWithQuantBlobSub(ent.name, ".moe.w13") or endsWithQuantBlobSub(ent.name, ".moe.w2"));
         if (!is_routed_moe) {
             const raw_len: usize = @intCast(ent.byte_len);
             const eff_len: usize = if (w > 1 and isEntryShardedForTp(ent.name, shard_qsa_kv)) blk: {
-                const shard_overhead: usize = if (std.mem.endsWith(u8, ent.name, ".moe.w2.hi2v5blob"))
+                const shard_overhead: usize = if (endsWithQuantBlobSub(ent.name, ".moe.w2"))
                     @as(usize, n_routed_experts) * 16384 + 65536
-                else if (std.mem.endsWith(u8, ent.name, ".moe.w13.hi2v5blob"))
+                else if (endsWithQuantBlobSub(ent.name, ".moe.w13"))
                     @as(usize, n_routed_experts) * 2048 + 65536
                 else
                     131072;
@@ -555,8 +600,9 @@ pub fn computeWeightVramBytesTp(
             } else raw_len;
             vram_bytes += std.mem.alignForward(usize, @max(eff_len, 64), 128) + 256;
         }
-        if (std.mem.endsWith(u8, ent.name, ".hi2v5blob")) {
-            const desc_bytes = @as(usize, n_routed_experts) * @sizeOf(abi.Hix2Hi2V5Desc);
+        if (endsWithQuantBlob(ent.name)) {
+            const desc_sz: usize = if (std.mem.endsWith(u8, ent.name, ".hi2v6blob")) @sizeOf(abi.Hix2Hi2V6Desc) else @sizeOf(abi.Hix2Hi2V5Desc);
+            const desc_bytes = @as(usize, n_routed_experts) * desc_sz;
             vram_bytes += std.mem.alignForward(usize, @max(desc_bytes, 64), 128) + 256;
         }
     }
@@ -967,6 +1013,19 @@ test "computeWeightVramBytesTp reserves per-expert metadata for TP MoE shards" {
         (8 * 1024 * 1024 + 65536 + 256 + 256 * @sizeOf(abi.Hix2Hi2V5Desc) + 256);
     try std.testing.expect(tp2 > naive_tp2);
     try std.testing.expect(tp2 >= naive_tp2 + 256 * (16384 + 2048));
+
+    var w2_v6 = "L0.moe.w2.hi2v6blob".*;
+    var w13_v6 = "L0.moe.w13.hi2v6blob".*;
+    const entries_v6 = [_]hix2pack.Hix2PackEntry{
+        .{ .name = &w2_v6, .dtype = .u8, .ndim = 1, .shape = @splat(0), .data_offset = 0, .byte_len = 8 * 1024 * 1024 },
+        .{ .name = &w13_v6, .dtype = .u8, .ndim = 1, .shape = @splat(0), .data_offset = 0, .byte_len = 16 * 1024 * 1024 },
+    };
+    const tp2_v6 = computeWeightVramBytesTp(&entries_v6, 256, false, 2, true);
+    const naive_tp2_v6 = 64 * 1024 + (4 * 1024 * 1024 + 65536 + 256 + 256 * @sizeOf(abi.Hix2Hi2V6Desc) + 256) +
+        (8 * 1024 * 1024 + 65536 + 256 + 256 * @sizeOf(abi.Hix2Hi2V6Desc) + 256);
+    try std.testing.expect(tp2_v6 >= naive_tp2_v6 + 256 * (16384 + 2048));
+    try std.testing.expect(isEntryShardedForTp(&w2_v6, false));
+    try std.testing.expect(isEntryShardedForTp("lm_head.hi2v6blob", false));
 }
 
 test {

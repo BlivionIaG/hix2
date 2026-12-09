@@ -3,6 +3,7 @@ const abi = @import("abi");
 const util = @import("util");
 const hi2 = @import("hi2_repack.zig");
 const hi2_v5 = @import("hi2_v5.zig");
+const hi2_v6 = @import("hi2_v6.zig");
 const st_dir = @import("safetensors_dir.zig");
 
 const SafetensorsDir = st_dir.SafetensorsDir;
@@ -1381,4 +1382,282 @@ test "readNonNegI32 validates alignment and non-negative i32 offsets" {
     try std.testing.expectEqual(@as(usize, 0), try readNonNegI32(&buf, 0));
     try std.testing.expectError(error.InvalidRowSlice, readNonNegI32(&buf, 1));
     try std.testing.expectError(error.InvalidRowSlice, readNonNegI32(&buf, 2));
+}
+
+// ---------------------------------------------------------------------------
+// HI2 v6.0 (HI2BLOB3) Safetensors measurement, packing, and descriptor fill
+// ---------------------------------------------------------------------------
+
+fn readU32TensorAlloc(allocator: std.mem.Allocator, res: SafetensorsDir.LookupResult) ![]u32 {
+    const n = res.meta.numel();
+    if (res.bytes.len < n * 4) return error.LengthMismatch;
+    const out = try allocator.alloc(u32, n);
+    for (0..n) |i| {
+        out[i] = std.mem.readInt(u32, res.bytes[i * 4 ..][0..4], .little);
+    }
+    return out;
+}
+
+pub fn fillV6DescsFromBlob(
+    blob_bytes: []const u8,
+    base_va: u64,
+    out_descs: []abi.Hix2Hi2V6Desc,
+) !void {
+    const hdr = try hi2_v6.parseBlobHeader(blob_bytes);
+    if (hdr.num_slices != out_descs.len) return error.LengthMismatch;
+    const is_soa = (hdr.flags & hi2_v6.BLOB_FLAG_SOA) != 0;
+    const has_cb3 = (hdr.flags & hi2_v6.BLOB_FLAG_HAS_CB3) != 0;
+    const outer_svh = (hdr.flags & hi2_v6.BLOB_FLAG_OUTER_SVH) != 0;
+    const apply_rs = (!outer_svh) or (hdr.rot_out <= 1);
+    var desc_flags: u32 = hdr.flags;
+    if (apply_rs) desc_flags |= abi.HIX2_HI2V6_FLAG_APPLY_RS;
+
+    const n_rt: usize = hdr.r_slice / hi2_v6.TILE_H_V6;
+    const n_kt: usize = hdr.k_pad / hi2_v6.TILE_W_V6;
+    const tiles_per_slice: usize = n_rt * n_kt;
+    const cb3_pct: u16 = if (hdr.uniform_cid >= 0) hi2_v6.CODES_V6[@intCast(hdr.uniform_cid)].cb_pct else 100;
+    const default_cb3 = hi2_v6.packCb3PairWords(null, null, cb3_pct);
+    const cb3_ptr: ?[*]const u32 = if (has_cb3) @ptrCast(@alignCast(blob_bytes.ptr + hdr.cb3_words_off)) else null;
+    const sco_ptr: ?[*]const u64 = if (!is_soa) @ptrCast(@alignCast(blob_bytes.ptr + hdr.slice_codes_off_off)) else null;
+
+    for (0..out_descs.len) |s| {
+        const codes_va: u64 = if (is_soa)
+            base_va + hdr.codes_off + @as(u64, s * tiles_per_slice * hdr.n_words) * 4
+        else
+            base_va + hdr.codes_off + sco_ptr.?[s] * 4;
+        const tile_off_va: u64 = if (is_soa)
+            0
+        else
+            base_va + hdr.tile_off_off + @as(u64, s * (tiles_per_slice + 1)) * 4;
+        const tile_cid_va: u64 = if (is_soa)
+            0
+        else
+            base_va + hdr.tile_cid_off + @as(u64, s * tiles_per_slice);
+        const cb4 = if (cb3_ptr) |p| p[s * 4 ..][0..4].* else default_cb3;
+
+        out_descs[s] = .{
+            .codes_va = codes_va,
+            .tile_off_va = tile_off_va,
+            .tile_cid_va = tile_cid_va,
+            .row_scale_va = base_va + hdr.row_scale_off + @as(u64, s * hdr.r_slice) * 4,
+            .cb3_a_words = .{ cb4[0], cb4[1] },
+            .cb3_b_words = .{ cb4[2], cb4[3] },
+            .r_total = hdr.r_slice,
+            .k_cols = hdr.k_pad,
+            .uniform_cid = hdr.uniform_cid,
+            .n_words = hdr.n_words,
+            .rot_in = hdr.rot_in,
+            .rot_out = hdr.rot_out,
+            .flags = desc_flags,
+            .col_off = hdr.col_off,
+            .row_off = hdr.row_off,
+            .col_seed = hdr.col_seed,
+            .row_seed = hdr.row_seed,
+        };
+    }
+}
+
+pub fn measureSingleHi2V6BlobBytes(
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+) !u64 {
+    var name_buf: [256]u8 = undefined;
+    const to_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_off", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const tc_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_code_id", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const rs_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_row_scale", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const has_cb3 = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_cb3_a", .{prefix}))) != null or
+        (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_cb3_b", .{prefix}))) != null;
+
+    const r_total: u32 = @intCast(rs_res.meta.numel());
+    if (r_total == 0 or (r_total % hi2_v6.TILE_H_V6) != 0) return error.InvalidHi2V6Shape;
+    const n_rt: usize = r_total / hi2_v6.TILE_H_V6;
+    const n_tiles: usize = tc_res.meta.numel();
+    if (n_tiles == 0 or (n_tiles % n_rt) != 0 or to_res.meta.numel() != n_tiles + 1) return error.LengthMismatch;
+    const k_cols: u32 = @intCast((n_tiles / n_rt) * hi2_v6.TILE_W_V6);
+    const total_words = try readNonNegI32(to_res.bytes, n_tiles);
+
+    const layout = try hi2_v6.computeV6BlobLayout(1, r_total, k_cols, tc_res.bytes, total_words, has_cb3);
+    return @intCast(layout.total_bytes);
+}
+
+pub fn packSingleHi2V6BlobFromDir(
+    allocator: std.mem.Allocator,
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+    rot_in: u16,
+    rot_out: u16,
+    outer_svh: bool,
+    col_seed: u32,
+    row_seed: u32,
+) ![]align(64) u8 {
+    var name_buf: [256]u8 = undefined;
+    const codes_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_codes", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const to_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_off", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const tc_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_code_id", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const rs_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_row_scale", .{prefix}))) orelse return error.MissingHi2Tensor;
+
+    const r_total: u32 = @intCast(rs_res.meta.numel());
+    if (r_total == 0 or (r_total % hi2_v6.TILE_H_V6) != 0) return error.InvalidHi2V6Shape;
+    const n_rt: usize = r_total / hi2_v6.TILE_H_V6;
+    const n_tiles: usize = tc_res.meta.numel();
+    if (n_tiles == 0 or (n_tiles % n_rt) != 0 or to_res.meta.numel() != n_tiles + 1) return error.LengthMismatch;
+    const k_cols: u32 = @intCast((n_tiles / n_rt) * hi2_v6.TILE_W_V6);
+
+    const codes = try readU32TensorAlloc(allocator, codes_res);
+    defer allocator.free(codes);
+    const tile_off = try readU32TensorAlloc(allocator, to_res);
+    defer allocator.free(tile_off);
+    const row_scale = try readV5RowScale(allocator, rs_res, 0, r_total);
+    defer allocator.free(row_scale);
+
+    var cb3_a_opt: ?[]const i8 = null;
+    if (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_cb3_a", .{prefix}))) |r| {
+        if (r.bytes.len >= 8) cb3_a_opt = @as([*]const i8, @ptrCast(r.bytes.ptr))[0..r.bytes.len];
+    }
+    var cb3_b_opt: ?[]const i8 = null;
+    if (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_cb3_b", .{prefix}))) |r| {
+        if (r.bytes.len >= 8) cb3_b_opt = @as([*]const i8, @ptrCast(r.bytes.ptr))[0..r.bytes.len];
+    }
+
+    return try hi2_v6.buildHi2V6Blob(allocator, .{
+        .num_slices = 1,
+        .r_slice = r_total,
+        .k_pad = k_cols,
+        .codes = codes,
+        .tile_off = tile_off,
+        .tile_code_id = tc_res.bytes,
+        .row_scale = row_scale,
+        .cb3_a = cb3_a_opt,
+        .cb3_b = cb3_b_opt,
+        .rot_in = rot_in,
+        .rot_out = rot_out,
+        .outer_svh = outer_svh,
+        .col_seed = col_seed,
+        .row_seed = row_seed,
+    });
+}
+
+pub fn measureStackedHi2V6MergedPartsBytes(
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+    num_experts: usize,
+    num_parts: usize,
+    expected_part_rows: usize,
+    k_cols: u32,
+) !u64 {
+    if (num_experts == 0 or num_parts == 0) return error.LengthMismatch;
+    var name_buf: [256]u8 = undefined;
+    const to_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_off", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const tc_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_code_id", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const po_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_part_off", .{prefix}))) orelse return error.MissingHi2Tensor;
+    if (po_res.meta.numel() != num_experts * num_parts + 1) return error.LengthMismatch;
+    const has_cb3 = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_cb3_a", .{prefix}))) != null or
+        (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_cb3_b", .{prefix}))) != null;
+
+    const r_slice: u32 = @intCast(num_parts * expected_part_rows);
+    for (0..num_experts) |e| {
+        const idx0 = e * num_parts;
+        for (0..num_parts) |p| {
+            const pa = try readNonNegI32(po_res.bytes, idx0 + p);
+            const pb = try readNonNegI32(po_res.bytes, idx0 + p + 1);
+            if (pb <= pa or (pb - pa) != expected_part_rows) return error.InvalidRowSlice;
+        }
+    }
+    const n_tiles = tc_res.meta.numel();
+    if (to_res.meta.numel() != n_tiles + 1) return error.LengthMismatch;
+    const total_words = try readNonNegI32(to_res.bytes, n_tiles);
+    const layout = try hi2_v6.computeV6BlobLayout(@intCast(num_experts), r_slice, k_cols, tc_res.bytes, total_words, has_cb3);
+    return @intCast(layout.total_bytes);
+}
+
+pub fn packStackedHi2V6MergedPartsFromDir(
+    allocator: std.mem.Allocator,
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+    num_experts: usize,
+    num_parts: usize,
+    expected_part_rows: usize,
+    k_cols: u32,
+    rot_in: u16,
+    rot_out: u16,
+    outer_svh: bool,
+    col_seed: u32,
+    row_seed: u32,
+) ![]align(64) u8 {
+    if (num_experts == 0 or num_parts == 0) return error.LengthMismatch;
+    var name_buf: [256]u8 = undefined;
+    const codes_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_codes", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const to_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_off", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const tc_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_code_id", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const rs_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_row_scale", .{prefix}))) orelse return error.MissingHi2Tensor;
+    const po_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_part_off", .{prefix}))) orelse return error.MissingHi2Tensor;
+    if (po_res.meta.numel() != num_experts * num_parts + 1) return error.LengthMismatch;
+
+    const r_slice: u32 = @intCast(num_parts * expected_part_rows);
+    for (0..num_experts) |e| {
+        const idx0 = e * num_parts;
+        for (0..num_parts) |p| {
+            const pa = try readNonNegI32(po_res.bytes, idx0 + p);
+            const pb = try readNonNegI32(po_res.bytes, idx0 + p + 1);
+            if (pb <= pa or (pb - pa) != expected_part_rows) return error.InvalidRowSlice;
+        }
+    }
+    if (rs_res.meta.numel() != num_experts * r_slice) return error.LengthMismatch;
+
+    const codes = try readU32TensorAlloc(allocator, codes_res);
+    defer allocator.free(codes);
+    const tile_off = try readU32TensorAlloc(allocator, to_res);
+    defer allocator.free(tile_off);
+    const row_scale = try readV5RowScale(allocator, rs_res, 0, num_experts * r_slice);
+    defer allocator.free(row_scale);
+
+    var cb3_a_buf: ?[]i8 = null;
+    defer if (cb3_a_buf) |b| allocator.free(b);
+    if (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_cb3_a", .{prefix}))) |r| {
+        if (r.bytes.len == 8) {
+            cb3_a_buf = try allocator.alloc(i8, 8);
+            @memcpy(cb3_a_buf.?, @as([*]const i8, @ptrCast(r.bytes.ptr))[0..8]);
+        } else if (r.bytes.len == num_experts * num_parts * 8) {
+            cb3_a_buf = try allocator.alloc(i8, num_experts * 8);
+            for (0..num_experts) |e| {
+                const c = (try readCodebookForPart(8, r, num_experts, num_parts, e)).?;
+                cb3_a_buf.?[e * 8 ..][0..8].* = c;
+            }
+        } else {
+            return error.IncompatibleMergedCodebooks;
+        }
+    }
+    var cb3_b_buf: ?[]i8 = null;
+    defer if (cb3_b_buf) |b| allocator.free(b);
+    if (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_cb3_b", .{prefix}))) |r| {
+        if (r.bytes.len == 8) {
+            cb3_b_buf = try allocator.alloc(i8, 8);
+            @memcpy(cb3_b_buf.?, @as([*]const i8, @ptrCast(r.bytes.ptr))[0..8]);
+        } else if (r.bytes.len == num_experts * num_parts * 8) {
+            cb3_b_buf = try allocator.alloc(i8, num_experts * 8);
+            for (0..num_experts) |e| {
+                const c = (try readCodebookForPart(8, r, num_experts, num_parts, e)).?;
+                cb3_b_buf.?[e * 8 ..][0..8].* = c;
+            }
+        } else {
+            return error.IncompatibleMergedCodebooks;
+        }
+    }
+
+    return try hi2_v6.buildHi2V6Blob(allocator, .{
+        .num_slices = @intCast(num_experts),
+        .r_slice = r_slice,
+        .k_pad = k_cols,
+        .codes = codes,
+        .tile_off = tile_off,
+        .tile_code_id = tc_res.bytes,
+        .row_scale = row_scale,
+        .cb3_a = cb3_a_buf,
+        .cb3_b = cb3_b_buf,
+        .rot_in = rot_in,
+        .rot_out = rot_out,
+        .outer_svh = outer_svh,
+        .col_seed = col_seed,
+        .row_seed = row_seed,
+    });
 }

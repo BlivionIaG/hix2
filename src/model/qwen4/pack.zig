@@ -73,11 +73,123 @@ fn computePackSourceId(
     return out;
 }
 
-fn checkWriteFileAlreadyOk(allocator: std.mem.Allocator, path: []const u8, expected_src_id: *const [32]u8) ?hix2pack.Hix2PackHeader {
+fn packQuantFlag(fmt: model_config.QuantFormat) !u32 {
+    return switch (fmt) {
+        .hi2_v5_0 => hix2pack.PACK_FLAG_HI2_V5,
+        .hi2_v6_0 => hix2pack.PACK_FLAG_HI2_V6,
+        else => error.UnsupportedQuantMethod,
+    };
+}
+
+fn quantBlobExt(fmt: model_config.QuantFormat) ![]const u8 {
+    return switch (fmt) {
+        .hi2_v5_0 => "hi2v5blob",
+        .hi2_v6_0 => "hi2v6blob",
+        else => error.UnsupportedQuantMethod,
+    };
+}
+
+fn measureSingleBlob(dir: *st_dir.SafetensorsDir, prefix: []const u8, fmt: model_config.QuantFormat) !u64 {
+    return switch (fmt) {
+        .hi2_v5_0 => try hi2_blob.measureSingleHi2V5BlobBytes(dir, prefix),
+        .hi2_v6_0 => try hi2_blob.measureSingleHi2V6BlobBytes(dir, prefix),
+        else => error.UnsupportedQuantMethod,
+    };
+}
+
+fn measureStackedBlob(
+    dir: *st_dir.SafetensorsDir,
+    prefix: []const u8,
+    num_experts: usize,
+    num_parts: usize,
+    expected_part_rows: usize,
+    k_cols: u32,
+    fmt: model_config.QuantFormat,
+) !u64 {
+    return switch (fmt) {
+        .hi2_v5_0 => try hi2_blob.measureStackedHi2V5MergedPartsBytes(dir, prefix, num_experts, num_parts, expected_part_rows, k_cols),
+        .hi2_v6_0 => try hi2_blob.measureStackedHi2V6MergedPartsBytes(dir, prefix, num_experts, num_parts, expected_part_rows, k_cols),
+        else => error.UnsupportedQuantMethod,
+    };
+}
+
+fn writeSingleBlob(
+    allocator: std.mem.Allocator,
+    writer: *hix2pack.PackStreamWriter,
+    dir: *st_dir.SafetensorsDir,
+    prefix: []const u8,
+    dst_k: []const u8,
+    mc: *const model_config.ModelConfig,
+) !void {
+    switch (mc.quant_format) {
+        .hi2_v5_0 => {
+            const blob = try hi2_blob.packSingleHi2V5BlobFromDir(allocator, dir, prefix, mc.hi2_rot_in, mc.hi2_rot_out);
+            defer allocator.free(blob);
+            try writer.writeNextEntry(dst_k, blob);
+        },
+        .hi2_v6_0 => {
+            const blob = try hi2_blob.packSingleHi2V6BlobFromDir(
+                allocator,
+                dir,
+                prefix,
+                mc.hi2_rot_in,
+                mc.hi2_rot_out,
+                mc.hi2_outer_svh,
+                mc.hi2_col_seed,
+                mc.hi2_row_seed,
+            );
+            defer allocator.free(blob);
+            try writer.writeNextEntry(dst_k, blob);
+        },
+        else => return error.UnsupportedQuantMethod,
+    }
+}
+
+fn writeStackedBlob(
+    allocator: std.mem.Allocator,
+    writer: *hix2pack.PackStreamWriter,
+    dir: *st_dir.SafetensorsDir,
+    prefix: []const u8,
+    dst_k: []const u8,
+    num_experts: usize,
+    num_parts: usize,
+    expected_part_rows: usize,
+    k_cols: u32,
+    mc: *const model_config.ModelConfig,
+) !void {
+    switch (mc.quant_format) {
+        .hi2_v5_0 => {
+            const b = try hi2_blob.packStackedHi2V5MergedPartsFromDir(allocator, dir, prefix, num_experts, num_parts, expected_part_rows, k_cols, mc.hi2_rot_in, mc.hi2_rot_out);
+            defer allocator.free(b);
+            try writer.writeNextEntry(dst_k, b);
+        },
+        .hi2_v6_0 => {
+            const b = try hi2_blob.packStackedHi2V6MergedPartsFromDir(
+                allocator,
+                dir,
+                prefix,
+                num_experts,
+                num_parts,
+                expected_part_rows,
+                k_cols,
+                mc.hi2_rot_in,
+                mc.hi2_rot_out,
+                mc.hi2_outer_svh,
+                mc.hi2_col_seed,
+                mc.hi2_row_seed,
+            );
+            defer allocator.free(b);
+            try writer.writeNextEntry(dst_k, b);
+        },
+        else => return error.UnsupportedQuantMethod,
+    }
+}
+
+fn checkWriteFileAlreadyOk(allocator: std.mem.Allocator, path: []const u8, quant_flag: u32, expected_src_id: *const [32]u8) ?hix2pack.Hix2PackHeader {
     return model_pack.checkExistingPack(
         allocator,
         path,
-        hix2pack.PACK_FLAG_ARCH_QWEN4 | hix2pack.PACK_FLAG_HI2_V5,
+        hix2pack.PACK_FLAG_ARCH_QWEN4 | quant_flag,
         expected_src_id,
     );
 }
@@ -128,11 +240,14 @@ pub fn packQwen4CheckpointAtomicOpts(
     const cfg_json_bytes = cfgs.cfg_json.?;
     const gen_json_bytes = cfgs.gen_json;
 
+    const mc_peek = try model_config.parseConfigJson(allocator, cfg_json_bytes);
+    const quant_flag = try packQuantFlag(mc_peek.quant_format);
+
     var dir = try st_dir.SafetensorsDir.open(allocator, model_dir);
     defer dir.deinit();
 
     const src_id = try computePackSourceId(allocator, &dir, validate_prod_dims, cfg_json_bytes, gen_json_bytes);
-    if (checkWriteFileAlreadyOk(allocator, out_pack_path, &src_id)) |hdr| {
+    if (checkWriteFileAlreadyOk(allocator, out_pack_path, quant_flag, &src_id)) |hdr| {
         return hdr;
     }
 
@@ -153,6 +268,7 @@ pub fn packQwen4CheckpointAtomicOpts(
 
 pub fn validateQwen4KernelInvariants(mc: *const model_config.ModelConfig) !void {
     if (mc.arch != .qwen4_moe) return error.UnsupportedModelArchitecture;
+    if (mc.quant_format != .hi2_v5_0 and mc.quant_format != .hi2_v6_0) return error.UnsupportedQuantMethod;
     if (mc.hidden_size != 2048 or
         mc.hc_count != 4 or
         mc.hc_lowrank != 256 or
@@ -214,6 +330,10 @@ fn packQwen4CheckpointInternal(
     const rot_in: u16 = mc.hi2_rot_in;
     const rot_out: u16 = mc.hi2_rot_out;
 
+    const blob_ext = try quantBlobExt(mc.quant_format);
+    const quant_flag = try packQuantFlag(mc.quant_format);
+    _ = .{ rot_in, rot_out };
+
     var specs = std.ArrayList(model_pack.PlanSpec).empty;
     defer model_pack.deinitPlanSpecs(allocator, &specs);
     const addPlan = model_pack.pushPlanSpec;
@@ -233,7 +353,7 @@ fn packQwen4CheckpointInternal(
     try addPlan(allocator, &specs, "final_hc.norm", .f16, &.{HCH});
     try addPlan(allocator, &specs, "final_hc.down", .f16, &.{ R_hc, HCH });
     try addPlan(allocator, &specs, "final_hc.up", .f16, &.{ HCH, R_hc });
-    try addPlan(allocator, &specs, "lm_head.hi2v5blob", .u8, &.{@intCast(try hi2_blob.measureSingleHi2V5BlobBytes(dir, "lm_head"))});
+    try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "lm_head.{s}", .{blob_ext}), .u8, &.{@intCast(try measureSingleBlob(dir, "lm_head", mc.quant_format))});
 
     // 2. Per-layer plans
     for (0..num_layers) |l| {
@@ -277,9 +397,9 @@ fn packQwen4CheckpointInternal(
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.inj", .{l}), .f16, &.{ HC, HCH });
 
         if (!mc.isFullAttnLayer(@intCast(l))) {
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.gdn.qkv.hi2v5blob", .{l}), .u8, &.{@intCast(try hi2_blob.measureSingleHi2V5BlobBytes(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_qkv", .{l})))});
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.gdn.z.hi2v5blob", .{l}), .u8, &.{@intCast(try hi2_blob.measureSingleHi2V5BlobBytes(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_z", .{l})))});
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.gdn.out.hi2v5blob", .{l}), .u8, &.{@intCast(try hi2_blob.measureSingleHi2V5BlobBytes(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.out_proj", .{l})))});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.gdn.qkv.{s}", .{ l, blob_ext }), .u8, &.{@intCast(try measureSingleBlob(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_qkv", .{l}), mc.quant_format))});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.gdn.z.{s}", .{ l, blob_ext }), .u8, &.{@intCast(try measureSingleBlob(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_z", .{l}), mc.quant_format))});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.gdn.out.{s}", .{ l, blob_ext }), .u8, &.{@intCast(try measureSingleBlob(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.out_proj", .{l}), mc.quant_format))});
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.gdn.in_proj_a", .{l}), .f16, &.{ h_v, H });
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.gdn.in_proj_b", .{l}), .f16, &.{ h_v, H });
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.gdn.conv1d", .{l}), .f16, &.{ c_gdn, @intCast(mc.linear_conv_kernel_dim) });
@@ -287,10 +407,10 @@ fn packQwen4CheckpointInternal(
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.gdn.dt_bias", .{l}), .f16, &.{h_v});
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.gdn.norm", .{l}), .f16, &.{d_v});
         } else {
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q.hi2v5blob", .{l}), .u8, &.{@intCast(try hi2_blob.measureSingleHi2V5BlobBytes(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.q_proj", .{l})))});
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k.hi2v5blob", .{l}), .u8, &.{@intCast(try hi2_blob.measureSingleHi2V5BlobBytes(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.k_proj", .{l})))});
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.v.hi2v5blob", .{l}), .u8, &.{@intCast(try hi2_blob.measureSingleHi2V5BlobBytes(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.v_proj", .{l})))});
-            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.o.hi2v5blob", .{l}), .u8, &.{@intCast(try hi2_blob.measureSingleHi2V5BlobBytes(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.o_proj", .{l})))});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q.{s}", .{ l, blob_ext }), .u8, &.{@intCast(try measureSingleBlob(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.q_proj", .{l}), mc.quant_format))});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k.{s}", .{ l, blob_ext }), .u8, &.{@intCast(try measureSingleBlob(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.k_proj", .{l}), mc.quant_format))});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.v.{s}", .{ l, blob_ext }), .u8, &.{@intCast(try measureSingleBlob(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.v_proj", .{l}), mc.quant_format))});
+            try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.o.{s}", .{ l, blob_ext }), .u8, &.{@intCast(try measureSingleBlob(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.o_proj", .{l}), mc.quant_format))});
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q_norm", .{l}), .f16, &.{D});
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k_norm", .{l}), .f16, &.{D});
             try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.qsa.idx_qk", .{l}), .f16, &.{ (i_h + 1) * i_d, H });
@@ -302,13 +422,13 @@ fn packQwen4CheckpointInternal(
         // MoE + Shared expert
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.moe.gate", .{l}), .f16, &.{ n_exp, H });
         try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate_w", .{l}), .f16, &.{H});
-        const w13_b = try hi2_blob.measureStackedHi2V5MergedPartsBytes(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.experts.gate_up", .{l}), n_exp, 2, inter, @intCast(H));
-        const w2_b = try hi2_blob.measureStackedHi2V5MergedPartsBytes(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.experts.down", .{l}), n_exp, 1, H, @intCast(inter));
-        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.hi2v5blob", .{l}), .u8, &.{@intCast(w13_b)});
-        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.hi2v5blob", .{l}), .u8, &.{@intCast(w2_b)});
-        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate.hi2v5blob", .{l}), .u8, &.{@intCast(try hi2_blob.measureSingleHi2V5BlobBytes(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj", .{l})))});
-        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_up.hi2v5blob", .{l}), .u8, &.{@intCast(try hi2_blob.measureSingleHi2V5BlobBytes(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.up_proj", .{l})))});
-        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_down.hi2v5blob", .{l}), .u8, &.{@intCast(try hi2_blob.measureSingleHi2V5BlobBytes(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.down_proj", .{l})))});
+        const w13_b = try measureStackedBlob(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.experts.gate_up", .{l}), n_exp, 2, inter, @intCast(H), mc.quant_format);
+        const w2_b = try measureStackedBlob(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.experts.down", .{l}), n_exp, 1, H, @intCast(inter), mc.quant_format);
+        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }), .u8, &.{@intCast(w13_b)});
+        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }), .u8, &.{@intCast(w2_b)});
+        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate.{s}", .{ l, blob_ext }), .u8, &.{@intCast(try measureSingleBlob(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj", .{l}), mc.quant_format))});
+        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_up.{s}", .{ l, blob_ext }), .u8, &.{@intCast(try measureSingleBlob(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.up_proj", .{l}), mc.quant_format))});
+        try addPlan(allocator, &specs, try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_down.{s}", .{ l, blob_ext }), .u8, &.{@intCast(try measureSingleBlob(dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.down_proj", .{l}), mc.quant_format))});
         _ = sh_inter;
     }
 
@@ -363,7 +483,7 @@ fn packQwen4CheckpointInternal(
         .vocab_size = @intCast(vocab_size),
         .n_experts = @intCast(n_exp),
         .intermediate_size = @intCast(inter),
-        .flags = hix2pack.PACK_FLAG_ARCH_QWEN4 | hix2pack.PACK_FLAG_HI2_V5 | hix2pack.PACK_FLAG_SINGLE_COPY_MOE,
+        .flags = hix2pack.PACK_FLAG_ARCH_QWEN4 | quant_flag | hix2pack.PACK_FLAG_SINGLE_COPY_MOE,
     };
 
     const out_path_z = try allocator.allocSentinel(u8, out_pack_path.len, 0);
@@ -390,15 +510,7 @@ fn packQwen4CheckpointInternal(
         }
     }.go;
 
-    const writeSingleV5 = struct {
-        fn go(al: std.mem.Allocator, writer: *hix2pack.PackStreamWriter, sd: *st_dir.SafetensorsDir, prefix: []const u8, dst_k: []const u8, ri: u16, ro: u16) !void {
-            const blob = try hi2_blob.packSingleHi2V5BlobFromDir(al, sd, prefix, ri, ro);
-            defer al.free(blob);
-            try writer.writeNextEntry(dst_k, blob);
-        }
-    }.go;
-
-    try out.print("[pack-qwen4] streaming {d} entries -> {s}\n", .{ specs.items.len, out_pack_path });
+    try out.print("[pack-qwen4] streaming {d} entries ({s}) -> {s}\n", .{ specs.items.len, blob_ext, out_pack_path });
     try out.flush();
 
     try writeConv(allocator, &sw, dir, "model.language_model.embed_tokens.hi2v5_row_i8", "embed.row_i8", .i8, &.{ emb_rows, H });
@@ -406,7 +518,7 @@ fn packQwen4CheckpointInternal(
     try writeConv(allocator, &sw, dir, "model.language_model.hyper_connection_mixer.hc_norm.weight", "final_hc.norm", .f16, &.{HCH});
     try writeConv(allocator, &sw, dir, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", "final_hc.down", .f16, &.{ R_hc, HCH });
     try writeConv(allocator, &sw, dir, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", "final_hc.up", .f16, &.{ HCH, R_hc });
-    try writeSingleV5(allocator, &sw, dir, "lm_head", "lm_head.hi2v5blob", rot_in, rot_out);
+    try writeSingleBlob(allocator, &sw, dir, "lm_head", try std.fmt.bufPrint(&nbuf, "lm_head.{s}", .{blob_ext}), &mc);
 
     for (0..num_layers) |l| {
         if (mc.isPleLayer(@intCast(l))) {
@@ -445,9 +557,9 @@ fn packQwen4CheckpointInternal(
         try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp_hyper_connection.block_inject_weight.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.mlp_hc.inj", .{l}), .f16, &.{ HC, HCH });
 
         if (!mc.isFullAttnLayer(@intCast(l))) {
-            try writeSingleV5(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_qkv", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.qkv.hi2v5blob", .{l}), rot_in, rot_out);
-            try writeSingleV5(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_z", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.z.hi2v5blob", .{l}), rot_in, rot_out);
-            try writeSingleV5(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.out_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.out.hi2v5blob", .{l}), rot_in, rot_out);
+            try writeSingleBlob(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_qkv", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.qkv.{s}", .{ l, blob_ext }), &mc);
+            try writeSingleBlob(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_z", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.z.{s}", .{ l, blob_ext }), &mc);
+            try writeSingleBlob(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.out_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.out.{s}", .{ l, blob_ext }), &mc);
             try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_a.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.in_proj_a", .{l}), .f16, &.{ h_v, H });
             try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.in_proj_b.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.in_proj_b", .{l}), .f16, &.{ h_v, H });
             try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.conv1d.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.conv1d", .{l}), .f16, &.{ c_gdn, @intCast(mc.linear_conv_kernel_dim) });
@@ -455,10 +567,10 @@ fn packQwen4CheckpointInternal(
             try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.dt_bias", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.dt_bias", .{l}), .f16, &.{h_v});
             try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.linear_attn.norm.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.gdn.norm", .{l}), .f16, &.{d_v});
         } else {
-            try writeSingleV5(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.q_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q.hi2v5blob", .{l}), rot_in, rot_out);
-            try writeSingleV5(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.k_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k.hi2v5blob", .{l}), rot_in, rot_out);
-            try writeSingleV5(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.v_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.v.hi2v5blob", .{l}), rot_in, rot_out);
-            try writeSingleV5(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.o_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.o.hi2v5blob", .{l}), rot_in, rot_out);
+            try writeSingleBlob(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.q_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q.{s}", .{ l, blob_ext }), &mc);
+            try writeSingleBlob(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.k_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k.{s}", .{ l, blob_ext }), &mc);
+            try writeSingleBlob(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.v_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.v.{s}", .{ l, blob_ext }), &mc);
+            try writeSingleBlob(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.o_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.o.{s}", .{ l, blob_ext }), &mc);
             try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.q_norm.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q_norm", .{l}), .f16, &.{D});
             try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.k_norm.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k_norm", .{l}), .f16, &.{D});
             try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.indexer.index_qk_proj.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.idx_qk", .{l}), .f16, &.{ (i_h + 1) * i_d, H });
@@ -468,19 +580,11 @@ fn packQwen4CheckpointInternal(
 
         try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.gate.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.gate", .{l}), .f16, &.{ n_exp, H });
         try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert_gate.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate_w", .{l}), .f16, &.{H});
-        {
-            const b13 = try hi2_blob.packStackedHi2V5MergedPartsFromDir(allocator, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.experts.gate_up", .{l}), n_exp, 2, inter, @intCast(H), rot_in, rot_out);
-            defer allocator.free(b13);
-            try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.hi2v5blob", .{l}), b13);
-        }
-        {
-            const b2 = try hi2_blob.packStackedHi2V5MergedPartsFromDir(allocator, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.experts.down", .{l}), n_exp, 1, H, @intCast(inter), rot_in, rot_out);
-            defer allocator.free(b2);
-            try sw.writeNextEntry(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.hi2v5blob", .{l}), b2);
-        }
-        try writeSingleV5(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate.hi2v5blob", .{l}), rot_in, rot_out);
-        try writeSingleV5(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.up_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_up.hi2v5blob", .{l}), rot_in, rot_out);
-        try writeSingleV5(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.down_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_down.hi2v5blob", .{l}), rot_in, rot_out);
+        try writeStackedBlob(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.experts.gate_up", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }), n_exp, 2, inter, @intCast(H), &mc);
+        try writeStackedBlob(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.experts.down", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }), n_exp, 1, H, @intCast(inter), &mc);
+        try writeSingleBlob(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate.{s}", .{ l, blob_ext }), &mc);
+        try writeSingleBlob(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.up_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_up.{s}", .{ l, blob_ext }), &mc);
+        try writeSingleBlob(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.mlp.shared_expert.down_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_down.{s}", .{ l, blob_ext }), &mc);
     }
 
     if (has_vision) {
