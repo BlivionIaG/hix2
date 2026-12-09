@@ -641,7 +641,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
             \\  --speculator <auto|mtp|dflash2|dspark|none>
             \\                                    Speculative decoding mode (default: auto)
-            \\  --mtp-model <dir|file|repo>       Override/companion MTP weights (safetensors file or dir)
+            \\  --mtp-model <dir|file>            Override/companion MTP weights (safetensors file or dir)
             \\  --profile <off|step|phase|full>   Opt-in eBPF/AQL profiler + /debug/profile (default: off)
             \\  -h, --help                        Show this help message
             \\

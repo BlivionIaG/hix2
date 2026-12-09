@@ -64,6 +64,57 @@ pub fn packHasMtp(allocator: std.mem.Allocator, pack_path: []const u8) !bool {
     return stream.getEntry("mtp.fc_embedding") != null;
 }
 
+pub const MtpVramExtra = struct {
+    per_slot_bytes: u64,
+    scratch_bytes: u64,
+};
+
+pub fn computeMtpVramExtra(
+    mc: *const model_config.ModelConfig,
+    max_seq: u32,
+    max_chunk: u32,
+    kv_mode: KvPagerMod.KvCacheMode,
+    tp_world: u32,
+) !MtpVramExtra {
+    const w: u32 = @max(@as(u32, 1), tp_world);
+    const sh = try types.Qwen4ShardingPlan.init(mc, w, 0);
+    const H: usize = @intCast(mc.hidden_size);
+    const HC: usize = @intCast(mc.hc_count);
+    const HCH: usize = HC * H;
+    const D: usize = @intCast(mc.head_dim);
+    const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
+    const i_d: usize = @intCast(mc.indexer_head_dim);
+    const max_chunk_eff: usize = @max(@as(usize, 5), @as(usize, max_chunk));
+    const max_seq_us: usize = @intCast(max_seq);
+    const num_blks_per_seq: usize = (max_seq_us + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE + 2;
+    const qsa_specs = [_]KvPagerMod.KvLayerSpec{.{ .window = 0 }};
+
+    const per_slot_kv = KvPagerMod.KvPager.requiredArenaBytes(
+        kv_mode,
+        &qsa_specs,
+        1,
+        num_blks_per_seq,
+        max_seq_us,
+        sh.h_kv_local,
+        D,
+    );
+    const ring_sz = i_comp * i_d * 2;
+    const comp_sz = (max_seq_us / i_comp + 2) * i_d * 2;
+    const per_slot_extra =
+        std.mem.alignForward(usize, HCH * 2, 256) + 256 +
+        std.mem.alignForward(usize, ring_sz, 256) * 2 +
+        std.mem.alignForward(usize, comp_sz, 256) + 1024;
+
+    const chunk_scratch = max_chunk_eff * (2 * H + 3 * HCH + @as(usize, sh.sh_inter_local)) * 2;
+    const verify_scratch = 5 * (H * 2 + @as(usize, sh.vocab_local) * 4 + 12 + 64 * 8);
+    // Single shared pre-verify target rollback snapshot buffer (~62 MiB).
+    const rollback_snap_bytes: usize = 64 * 1024 * 1024;
+    return .{
+        .per_slot_bytes = @intCast(per_slot_kv + per_slot_extra),
+        .scratch_bytes = @intCast(64 * 1024 + chunk_scratch + verify_scratch + rollback_snap_bytes + 4096),
+    };
+}
+
 pub fn estimateServingVramFromPackTpWithSpec(
     allocator: std.mem.Allocator,
     pack_path: []const u8,
@@ -82,10 +133,29 @@ pub fn estimateServingVramFromPackTpWithSpec(
         defer allocator.free(cfg_bytes);
         const mc = try model_config.parseConfigJson(allocator, cfg_bytes);
         est.weights_bytes += types.Qwen4MtpWeights.computeWeightVramBytes(&mc) + 128 * 1024;
-        // 1-layer MTP QSA KV + state rollback snapshot (~62 MiB)
-        est.scratch_bytes += 96 * 1024 * 1024;
+        const extra = try computeMtpVramExtra(&mc, max_seq, max_chunk, kv_mode, tp_world);
+        est.per_slot_bytes += extra.per_slot_bytes;
+        est.scratch_bytes += extra.scratch_bytes;
     }
     return est;
+}
+
+test "computeMtpVramExtra scales per_slot_bytes with context length" {
+    const mc = model_config.ModelConfig{
+        .hidden_size = 2048,
+        .hc_count = 4,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .indexer_compress_ratio = 4,
+        .indexer_head_dim = 128,
+        .shared_expert_intermediate_size = 512,
+        .vocab_size = 248320,
+    };
+    const e16 = try computeMtpVramExtra(&mc, 16384, 512, .fp16, 1);
+    const e128 = try computeMtpVramExtra(&mc, 131072, 512, .fp16, 1);
+    try std.testing.expect(e128.per_slot_bytes > e16.per_slot_bytes + 128 * 1024 * 1024);
+    try std.testing.expectEqual(e16.scratch_bytes, e128.scratch_bytes);
 }
 
 pub const Qwen4Weights = struct {
