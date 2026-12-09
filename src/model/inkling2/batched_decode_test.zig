@@ -490,9 +490,12 @@ fn verifyAndBenchAttnPair(
     for (sp_buf[0..m_queries]) |sp| {
         if (sp > max_pos_b) max_pos_b = sp;
     }
-    const split_kv = decode.computeSplitKv(max_pos_b, 0);
+    const base_split_kv = decode.computeSplitKv(max_pos_b, 0);
+    const num_splits_base = max_pos_b / base_split_kv + 1;
+    const target = batched_decode.L3MqTarget.fromGpuInfo(m.device.gpuInfo(m.dev_idx));
+    const split_kv = batched_decode.computeL3MqSplitKv(max_pos_b, target);
     const num_splits_mq = max_pos_b / split_kv + 1;
-    if (num_splits_mq > ws.max_splits) return error.OutOfMemory;
+    if (num_splits_base > ws.max_splits or num_splits_mq > ws.max_splits) return error.OutOfMemory;
 
     const base_sp_args = abi.Hix2BatchedAttnSplitArgs{
         .q_raw_va = ws.q_raw_s.va,
@@ -604,7 +607,7 @@ fn verifyAndBenchAttnPair(
         const got_f = try allocator.alloc(f32, n_q);
         defer allocator.free(got_f);
 
-        try m.device.submitKernel(q, k.rel_attn_split, .{ nh, num_splits_mq, m_queries }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&base_sp_args), null);
+        try m.device.submitKernel(q, k.rel_attn_split, .{ nh, num_splits_base, m_queries }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&base_sp_args), null);
         try m.device.submitKernel(q, k.rel_attn_reduce, .{ nh, m_queries, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&base_rd_args), sig);
         try m.device.waitSignal(q, sig, 10_000_000_000);
         try ws.arena.copyOut(m.device, std.mem.sliceAsBytes(ref_u16), .{ .va = ws.attn_out_s.va, .offset = ws.attn_out_s.offset, .size = n_q * @sizeOf(u16) });
@@ -639,7 +642,7 @@ fn verifyAndBenchAttnPair(
 
     for (0..(warmup + iters)) |it| {
         const t0 = decode.nowNs();
-        try m.device.submitKernel(q, k.rel_attn_split, .{ nh, num_splits_mq, m_queries }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&base_sp_args), null);
+        try m.device.submitKernel(q, k.rel_attn_split, .{ nh, num_splits_base, m_queries }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&base_sp_args), null);
         try m.device.submitKernel(q, k.rel_attn_reduce, .{ nh, m_queries, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&base_rd_args), sig);
         try m.device.waitSignal(q, sig, 10_000_000_000);
         const dt: i64 = @intCast(decode.nowNs() - t0);
@@ -702,6 +705,7 @@ pub fn benchDecodeL3MultiQuerySuite(
             try verifyAndBenchAttnPair(allocator, &model, &ws, q, sig, k, km, 4, clen, clen, false, clen == 131072, out, "shared_pure");
             try verifyAndBenchAttnPair(allocator, &model, &ws, q, sig, k, km, 8, clen, clen, false, false, out, "shared_pure");
             try verifyAndBenchAttnPair(allocator, &model, &ws, q, sig, k, km, 2, clen, clen, true, false, out, "dspark");
+            try verifyAndBenchAttnPair(allocator, &model, &ws, q, sig, k, km, 3, clen, clen, true, clen == 131072, out, "dspark");
             try verifyAndBenchAttnPair(allocator, &model, &ws, q, sig, k, km, 4, clen, clen, true, clen == 131072, out, "dspark");
         }
     }
@@ -772,4 +776,53 @@ pub fn benchDecodeL3MultiQuerySuite(
             }
         }
     }
+}
+
+test "L3 MQ target parameterization and split_kv alignment" {
+    const gfx1030 = batched_decode.L3MqTarget.fromGpuInfo(.{
+        .dev_idx = 0,
+        .gpu_id = 0,
+        .drm_render_minor = 128,
+        .simd_count = 144,
+        .gfx_target = hal.parseGfxTarget("gfx1030"),
+        .simd_per_cu = 2,
+    });
+    const gfx1100 = batched_decode.L3MqTarget.fromGpuInfo(.{
+        .dev_idx = 0,
+        .gpu_id = 0,
+        .drm_render_minor = 128,
+        .simd_count = 192,
+        .gfx_target = hal.parseGfxTarget("gfx1100"),
+        .simd_per_cu = 2,
+    });
+
+    try std.testing.expectEqual(@as(u32, 72), gfx1030.cu_count);
+    try std.testing.expect(!gfx1030.isRdna3());
+    try std.testing.expectEqual(@as(u32, 96), gfx1100.cu_count);
+    try std.testing.expect(gfx1100.isRdna3());
+
+    // Verify 16K/32K/128K split_kv alignment (multiple of 16) and >= 96 splits across 2^k cliffs
+    for ([_]u32{ 16383, 16384, 16387, 32767, 32768, 32771, 131071, 131072, 131075 }) |pos| {
+        const sk_30 = batched_decode.computeL3MqSplitKv(pos, gfx1030);
+        const ns_30 = pos / sk_30 + 1;
+        try std.testing.expectEqual(@as(u32, 0), sk_30 % PagerMod.BLOCK_SIZE);
+        try std.testing.expect(ns_30 >= 96 and ns_30 <= 193);
+
+        const sk_11 = batched_decode.computeL3MqSplitKv(pos, gfx1100);
+        const ns_11 = pos / sk_11 + 1;
+        try std.testing.expectEqual(@as(u32, 0), sk_11 % PagerMod.BLOCK_SIZE);
+        try std.testing.expect(ns_11 >= 96 and ns_11 <= 193);
+    }
+
+    // Verify arch/batch crossover gate matches E2E and DSpark expectations
+    try std.testing.expect(batched_decode.shouldUseL3Mq(0, 16384, 2, 16385, gfx1030));
+    try std.testing.expect(batched_decode.shouldUseL3Mq(0, 16384, 3, 16386, gfx1030));
+    try std.testing.expect(batched_decode.shouldUseL3Mq(0, 16384, 4, 16387, gfx1030));
+    try std.testing.expect(batched_decode.shouldUseL3Mq(0, 16384, 8, 16384, gfx1030));
+
+    try std.testing.expect(!batched_decode.shouldUseL3Mq(0, 16384, 2, 16385, gfx1100));
+    try std.testing.expect(batched_decode.shouldUseL3Mq(0, 32768, 2, 32769, gfx1100));
+    try std.testing.expect(batched_decode.shouldUseL3Mq(0, 16384, 3, 16386, gfx1100));
+    try std.testing.expect(batched_decode.shouldUseL3Mq(0, 16384, 4, 16387, gfx1100));
+    try std.testing.expect(batched_decode.shouldUseL3Mq(0, 131072, 4, 131075, gfx1100));
 }

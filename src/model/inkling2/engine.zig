@@ -2475,6 +2475,14 @@ pub const ContinuousBatchEngine = struct {
         return n_dec;
     }
 
+    fn computeVerifiedSharedPrefix(
+        self: *const ContinuousBatchEngine,
+        dec_slots: []const usize,
+        min_shared: u32,
+    ) u32 {
+        return verifiedCommonPrefixTokens(self.m.pager.kvPagerConst(), dec_slots, min_shared);
+    }
+
     fn firstPrefillSlot(self: *const ContinuousBatchEngine) ?usize {
         for (self.slots, 0..) |sl, si| {
             if (sl.in_use and sl.phase == .needs_prefill) return si;
@@ -2776,7 +2784,7 @@ pub const ContinuousBatchEngine = struct {
                         samp_arr[di] = self.slots[dec_slots[di]].sampling;
                     }
                 }
-                const l3_prefix: u32 = if (n_dec >= 4 and min_shared >= 256 and min_shared != std.math.maxInt(u32)) min_shared else 0;
+                const l3_prefix: u32 = self.computeVerifiedSharedPrefix(dec_slots[0..n_dec], min_shared);
                 var dec_ts0: linux.timespec = undefined;
                 _ = linux.clock_gettime(.MONOTONIC, &dec_ts0);
                 if (self.tp) |*tp| {
@@ -3107,6 +3115,69 @@ pub const ContinuousBatchEngine = struct {
         return if (self.prof) |p| @ptrCast(p) else null;
     }
 };
+
+pub fn verifiedCommonPrefixTokens(
+    pager: *const PagerMod.KvPager,
+    slot_ids: []const usize,
+    min_shared: u32,
+) u32 {
+    if (slot_ids.len < 2 or min_shared < 256 or min_shared == std.math.maxInt(u32)) return 0;
+    const max_blks: usize = @as(usize, min_shared) / RadixMod.BLOCK_SIZE;
+    if (max_blks == 0) return 0;
+
+    var common_blks: usize = max_blks;
+    var has_full_layer = false;
+    for (0..pager.num_layers) |l| {
+        if (pager.layer_specs[l].window > 0) continue;
+        has_full_layer = true;
+        const max_l = pager.maxLogicalBlocksForLayer(l);
+        const limit = @min(common_blks, max_l);
+        var layer_common: usize = 0;
+        while (layer_common < limit) : (layer_common += 1) {
+            const p0 = pager.host_tables[l][slot_ids[0] * max_l + layer_common];
+            if (p0 == PagerMod.TAP_NONE) break;
+            var all_match = true;
+            for (slot_ids[1..]) |si| {
+                if (pager.host_tables[l][si * max_l + layer_common] != p0) {
+                    all_match = false;
+                    break;
+                }
+            }
+            if (!all_match) break;
+        }
+        common_blks = layer_common;
+        if (common_blks * RadixMod.BLOCK_SIZE < 256) return 0;
+    }
+    if (!has_full_layer) return 0;
+    const verified_toks = common_blks * RadixMod.BLOCK_SIZE;
+    return if (verified_toks >= 256) @intCast(verified_toks) else 0;
+}
+
+test "verifiedCommonPrefixTokens requires identical physical prefix blocks" {
+    const specs = [_]PagerMod.KvLayerSpec{
+        .{ .window = 128 },
+        .{ .window = 0 },
+    };
+    var pager = try PagerMod.KvPager.init(std.testing.allocator, null, null, .fp16, &specs, 4, 256, 1024, 2, 64);
+    defer pager.deinit();
+
+    // Slots 0 & 1 share 256 prefix tokens physically via sharePrefixBlocks.
+    try pager.ensureRangeAllLayers(0, 0, 272);
+    try pager.sharePrefixBlocks(0, 1, 256);
+    try pager.ensureRangeAllLayers(1, 256, 16);
+    try std.testing.expectEqual(@as(u32, 256), verifiedCommonPrefixTokens(&pager, &.{ 0, 1 }, 256));
+
+    // Slot 2 independently allocates its own 272 tokens -> different physical blocks despite shared_prefix_len >= 256.
+    try pager.ensureRangeAllLayers(2, 0, 272);
+    try std.testing.expectEqual(@as(u32, 0), verifiedCommonPrefixTokens(&pager, &.{ 0, 2 }, 256));
+    try std.testing.expectEqual(@as(u32, 0), verifiedCommonPrefixTokens(&pager, &.{ 0, 1, 2 }, 256));
+
+    // Slots 0 & 1 with inflated min_shared=512 (only 256 tokens match) clamp to verified 256.
+    try std.testing.expectEqual(@as(u32, 256), verifiedCommonPrefixTokens(&pager, &.{ 0, 1 }, 512));
+
+    // Single slot returns 0.
+    try std.testing.expectEqual(@as(u32, 0), verifiedCommonPrefixTokens(&pager, &.{0}, 256));
+}
 
 test "ContinuousBatchEngine basic state sizes" {
     try std.testing.expectEqual(@as(usize, 8), MAX_ACTIVE_SEQS);

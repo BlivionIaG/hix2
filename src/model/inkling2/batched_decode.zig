@@ -118,6 +118,24 @@ pub fn loadBatchedDecodeKernelsForDev(
 
 pub const GRAPH_CACHE_CAP: usize = 16;
 
+pub const L3MqTarget = struct {
+    gfx_target: u32 = 100300,
+    cu_count: u32 = 72,
+
+    pub fn fromGpuInfo(gpu: hal.GpuInfo) L3MqTarget {
+        const simd_per_cu = @max(@as(u32, 1), gpu.simd_per_cu);
+        const cu = if (gpu.simd_count > 0) @max(@as(u32, 1), gpu.simd_count / simd_per_cu) else 72;
+        return .{
+            .gfx_target = gpu.gfx_target,
+            .cu_count = cu,
+        };
+    }
+
+    pub fn isRdna3(self: L3MqTarget) bool {
+        return self.gfx_target >= 110000 and self.gfx_target != hal.CPU_GFX_TARGET;
+    }
+};
+
 pub const BatchedGraphKey = struct {
     batch_size: u32,
     kv_mode: PagerMod.KvCacheMode,
@@ -126,6 +144,9 @@ pub const BatchedGraphKey = struct {
     tp_world: u32,
     need_full_logits: bool,
     shared_prefix_tokens: u32,
+    l3_mq_active: bool,
+    gfx_target: u32,
+    cu_count: u32,
     full_max_splits: u32,
     full_split_kv: u32,
     win_max_splits: u32,
@@ -136,7 +157,18 @@ pub const BatchedGraphKey = struct {
 pub const BatchedGraphCache = aql_graph.AqlGraphCache(BatchedGraphKey, GRAPH_CACHE_CAP, 1024 * 1024);
 pub const BatchedGraphEntry = BatchedGraphCache.Entry;
 
-fn computeBatchMaxSplits(seq_pos: []const u32, shared_prefix_tokens: u32) struct { full: u32, full_split_kv: u32, win: u32 } {
+pub fn computeL3MqSplitKv(max_pos: u32, target: L3MqTarget) u32 {
+    const span: u64 = @as(u64, max_pos) + 1;
+    // L3 MQ launches (num_kv_heads=8) x num_splits CTAs (96 threads = 3 waves).
+    // Target 97..193 splits (776..1544 CTAs, < ws.max_splits=256) so both 72-CU
+    // gfx1030 and 96-CU gfx1100 stay saturated across 2^k context boundaries.
+    const max_target_splits: u64 = if (target.cu_count >= 72) 192 else 128;
+    var sh: u5 = 4;
+    while (sh < 14 and span > (max_target_splits << sh)) : (sh += 1) {}
+    return @as(u32, 1) << sh;
+}
+
+fn computeBatchMaxSplits(seq_pos: []const u32, shared_prefix_tokens: u32, target: L3MqTarget) struct { use_l3_mq: bool, full: u32, full_split_kv: u32, win: u32 } {
     var full_max: u32 = 1;
     var full_split_kv: u32 = 0;
     var win_max: u32 = 1;
@@ -144,9 +176,9 @@ fn computeBatchMaxSplits(seq_pos: []const u32, shared_prefix_tokens: u32) struct
     for (seq_pos) |sp| {
         if (sp > max_pos_b) max_pos_b = sp;
     }
-    const use_l3_mq = shouldUseL3Mq(0, shared_prefix_tokens, @intCast(seq_pos.len), max_pos_b);
+    const use_l3_mq = shouldUseL3Mq(0, shared_prefix_tokens, @intCast(seq_pos.len), max_pos_b, target);
     if (use_l3_mq) {
-        const split_kv = decode.computeSplitKv(max_pos_b, 0);
+        const split_kv = computeL3MqSplitKv(max_pos_b, target);
         full_split_kv = split_kv;
         full_max = max_pos_b / split_kv + 1;
     } else {
@@ -164,7 +196,7 @@ fn computeBatchMaxSplits(seq_pos: []const u32, shared_prefix_tokens: u32) struct
         const ns = if (sp >= base_lo) ((sp - base_lo) / sk + 1) else 1;
         if (ns > win_max) win_max = ns;
     }
-    return .{ .full = full_max, .full_split_kv = full_split_kv, .win = win_max };
+    return .{ .use_l3_mq = use_l3_mq, .full = full_max, .full_split_kv = full_split_kv, .win = win_max };
 }
 
 fn computeStochasticMask(sampling_per_slot: ?[]const prefill.SamplingParams, n: usize) u32 {
@@ -548,9 +580,16 @@ fn batchedWsVas(ws: *const BatchedDecodeWorkspace) visit_ops.StageWsVas {
     };
 }
 
-pub fn shouldUseL3Mq(window: u32, shared_prefix_tokens: u32, batch_size: u32, max_pos: u32) bool {
-    _ = max_pos;
-    return (window == 0) and (shared_prefix_tokens >= 32768) and (batch_size >= 2) and (batch_size <= 8);
+pub fn shouldUseL3Mq(window: u32, shared_prefix_tokens: u32, batch_size: u32, max_pos: u32, target: L3MqTarget) bool {
+    if (window != 0) return false;
+    if (batch_size < 2 or batch_size > 8) return false;
+    if (@as(u64, shared_prefix_tokens) * 2 < @as(u64, max_pos) + 1) return false;
+
+    const min_prefix: u32 = if (target.isRdna3() or target.cu_count >= 90)
+        (if (batch_size == 2) 32768 else 16384)
+    else
+        16384;
+    return shared_prefix_tokens >= min_prefix;
 }
 
 fn submitVisitPreD1(
@@ -619,9 +658,10 @@ fn submitVisitPreD1(
     for (seq_pos) |sp| {
         if (sp > max_pos_b) max_pos_b = sp;
     }
-    const use_l3_mq = shouldUseL3Mq(ve.window, shared_prefix_tokens, B, max_pos_b);
+    const target = L3MqTarget.fromGpuInfo(m.device.gpuInfo(m.dev_idx));
+    const use_l3_mq = shouldUseL3Mq(ve.window, shared_prefix_tokens, B, max_pos_b, target);
     if (use_l3_mq) {
-        const split_kv = decode.computeSplitKv(max_pos_b, 0);
+        const split_kv = computeL3MqSplitKv(max_pos_b, target);
         const num_splits_mq = max_pos_b / split_kv + 1;
         if (num_splits_mq > ws.max_splits) return error.OutOfMemory;
         override_splits = num_splits_mq;
@@ -1217,7 +1257,8 @@ fn runBatchedDecodeStepCore(
     var tp_all_hit = use_graphs;
     var tp_capturing: [8]bool = @splat(false);
     if (use_graphs) {
-        const splits = computeBatchMaxSplits(seq_pos, shared_prefix_tokens);
+        const target = L3MqTarget.fromGpuInfo(models[0].device.gpuInfo(models[0].dev_idx));
+        const splits = computeBatchMaxSplits(seq_pos, shared_prefix_tokens, target);
         const tp_key = BatchedGraphKey{
             .batch_size = B,
             .kv_mode = kv_mode,
@@ -1226,6 +1267,9 @@ fn runBatchedDecodeStepCore(
             .tp_world = @intCast(w),
             .need_full_logits = host_sample_tp,
             .shared_prefix_tokens = shared_prefix_tokens,
+            .l3_mq_active = splits.use_l3_mq,
+            .gfx_target = target.gfx_target,
+            .cu_count = target.cu_count,
             .full_max_splits = splits.full,
             .full_split_kv = splits.full_split_kv,
             .win_max_splits = splits.win,
@@ -1738,22 +1782,52 @@ test "batched decode ABI sizes match C header" {
 }
 
 test "shouldUseL3Mq crossover gate policy" {
-    try std.testing.expect(!shouldUseL3Mq(128, 65536, 4, 65536));
-    try std.testing.expect(!shouldUseL3Mq(0, 16384, 8, 16384));
-    try std.testing.expect(!shouldUseL3Mq(0, 32767, 4, 32768));
-    try std.testing.expect(!shouldUseL3Mq(0, 32768, 1, 32768));
-    try std.testing.expect(!shouldUseL3Mq(0, 32768, 9, 32768));
-    try std.testing.expect(shouldUseL3Mq(0, 32768, 2, 32768));
-    try std.testing.expect(shouldUseL3Mq(0, 65536, 4, 65536));
-    try std.testing.expect(shouldUseL3Mq(0, 131072, 8, 131072));
+    const gfx1030_72 = L3MqTarget{ .gfx_target = 100300, .cu_count = 72 };
+    const gfx1100_96 = L3MqTarget{ .gfx_target = 110000, .cu_count = 96 };
 
-    const below_cutoff_mix = computeBatchMaxSplits(&.{ 32767, 32768 }, 1000);
-    const below_cutoff_eq = computeBatchMaxSplits(&.{ 32768, 32768 }, 1000);
+    // Windowed attention, batch=1, batch>8, and low shared-prefix ratio stay disabled on all GPUs
+    try std.testing.expect(!shouldUseL3Mq(128, 65536, 4, 65536, gfx1030_72));
+    try std.testing.expect(!shouldUseL3Mq(0, 32768, 1, 32768, gfx1030_72));
+    try std.testing.expect(!shouldUseL3Mq(0, 32768, 9, 32768, gfx1030_72));
+    try std.testing.expect(!shouldUseL3Mq(0, 16384, 4, 65536, gfx1030_72));
+
+    // gfx1030 (72 CUs): engages at >=16K for q=2..8, disabled below 16K
+    try std.testing.expect(!shouldUseL3Mq(0, 16383, 4, 16384, gfx1030_72));
+    try std.testing.expect(shouldUseL3Mq(0, 16384, 2, 16384, gfx1030_72));
+    try std.testing.expect(shouldUseL3Mq(0, 16384, 3, 16384, gfx1030_72));
+    try std.testing.expect(shouldUseL3Mq(0, 16384, 4, 16384, gfx1030_72));
+    try std.testing.expect(shouldUseL3Mq(0, 16384, 8, 16384, gfx1030_72));
+    try std.testing.expect(shouldUseL3Mq(0, 65536, 4, 65536, gfx1030_72));
+    try std.testing.expect(shouldUseL3Mq(0, 131072, 8, 131072, gfx1030_72));
+
+    // gfx1100 (96 CUs): q=2 requires >=32K, while q=3..8 engage at >=16K
+    try std.testing.expect(!shouldUseL3Mq(0, 16384, 2, 16384, gfx1100_96));
+    try std.testing.expect(shouldUseL3Mq(0, 32768, 2, 32768, gfx1100_96));
+    try std.testing.expect(shouldUseL3Mq(0, 16384, 3, 16384, gfx1100_96));
+    try std.testing.expect(shouldUseL3Mq(0, 16384, 4, 16384, gfx1100_96));
+    try std.testing.expect(shouldUseL3Mq(0, 131072, 4, 131072, gfx1100_96));
+
+    // Split-KV tuning: shared_prefix below threshold falls back to decode.computeSplitKv
+    const below_cutoff_mix = computeBatchMaxSplits(&.{ 32767, 32768 }, 1000, gfx1030_72);
+    const below_cutoff_eq = computeBatchMaxSplits(&.{ 32768, 32768 }, 1000, gfx1030_72);
+    try std.testing.expect(!below_cutoff_mix.use_l3_mq);
     try std.testing.expectEqual(@as(u32, 0), below_cutoff_mix.full_split_kv);
     try std.testing.expectEqual(@as(u32, 64), below_cutoff_mix.full);
     try std.testing.expectEqual(@as(u32, 33), below_cutoff_eq.full);
 
-    const mq_splits = computeBatchMaxSplits(&.{ 32767, 32768 }, 32768);
-    try std.testing.expectEqual(@as(u32, 1024), mq_splits.full_split_kv);
-    try std.testing.expectEqual(@as(u32, 33), mq_splits.full);
+    // L3 MQ active: avoids 2^k cliff at 16K/32K/128K (128..129 splits instead of 33)
+    const mq_splits_32k = computeBatchMaxSplits(&.{ 32767, 32768 }, 32768, gfx1030_72);
+    try std.testing.expect(mq_splits_32k.use_l3_mq);
+    try std.testing.expectEqual(@as(u32, 256), mq_splits_32k.full_split_kv);
+    try std.testing.expectEqual(@as(u32, 129), mq_splits_32k.full);
+
+    const mq_splits_16k = computeBatchMaxSplits(&.{ 16384, 16386 }, 16384, gfx1030_72);
+    try std.testing.expect(mq_splits_16k.use_l3_mq);
+    try std.testing.expectEqual(@as(u32, 128), mq_splits_16k.full_split_kv);
+    try std.testing.expectEqual(@as(u32, 129), mq_splits_16k.full);
+
+    const mq_splits_128k_1100 = computeBatchMaxSplits(&.{ 131072, 131075 }, 131072, gfx1100_96);
+    try std.testing.expect(mq_splits_128k_1100.use_l3_mq);
+    try std.testing.expectEqual(@as(u32, 1024), mq_splits_128k_1100.full_split_kv);
+    try std.testing.expectEqual(@as(u32, 129), mq_splits_128k_1100.full);
 }
