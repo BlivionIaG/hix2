@@ -846,6 +846,7 @@ struct Hix2Qwen4MegaLaunchArgs {
 #define HIX2_QWEN4_VERIFY_CMD_NONE     0u
 #define HIX2_QWEN4_VERIFY_CMD_RUN      1u
 #define HIX2_QWEN4_VERIFY_CMD_SHUTDOWN 2u
+#define HIX2_QWEN4_VERIFY_CMD_RUN_ONCE 3u
 
 struct Hix2Qwen4VerifyStepPacket {
     /* Cacheline 0 (64 bytes): Host -> GPU command & inputs */

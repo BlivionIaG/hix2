@@ -1060,6 +1060,64 @@ pub const Qwen4VerifyMegaWorker = struct {
         return seq;
     }
 
+    /// Launches a single one-shot verify megakernel invocation (`CMD_RUN_ONCE`) without
+    /// per-step `barrier_ctr`/`barrier_gen` H2D zeroes or `CMD_SHUTDOWN` barrier roundtrips.
+    pub fn runOnceStep(
+        self: *Qwen4VerifyMegaWorker,
+        m_tokens: u32,
+        slot_idx: u32,
+        pos_start: u32,
+        base_bank: u32,
+        use_sparse: bool,
+        need_full_logits: bool,
+        kv_mode: u32,
+        ple_buf_idx: u32,
+        softcap: f32,
+        tokens: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32,
+    ) !VerifyStepOut {
+        if (self.worker_active) self.stopWorker();
+        if (self.steps_executed > 0 and (self.steps_executed & 0xFFFF) == 0) {
+            try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice);
+            try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice);
+        }
+        const pkt: *volatile abi.Hix2Qwen4VerifyStepPacket = @ptrCast(@alignCast(self.pkt_buf.host_ptr.?));
+        pkt.m_tokens = m_tokens;
+        pkt.slot_idx = slot_idx;
+        pkt.pos_start = pos_start;
+        pkt.base_bank = base_bank;
+        pkt.use_sparse = if (use_sparse) 1 else 0;
+        pkt.need_full_logits = if (need_full_logits) 1 else 0;
+        pkt.kv_mode = kv_mode;
+        pkt.ple_buf_idx = ple_buf_idx;
+        pkt.softcap = softcap;
+        for (0..abi.HIX2_QWEN4_VERIFY_MAX_M) |ti| {
+            pkt.tokens[ti] = tokens[ti];
+        }
+        @atomicStore(u32, @as(*u32, @ptrCast(@volatileCast(&pkt.cmd))), abi.HIX2_QWEN4_VERIFY_CMD_RUN_ONCE, .release);
+
+        const seq = self.next_seq;
+        self.next_seq += 1;
+        @atomicStore(u64, @as(*u64, @ptrCast(@volatileCast(&pkt.seq))), seq, .release);
+
+        const launch_args = abi.Hix2Qwen4VerifyLaunchArgs{ .state_va = self.state_slice.va };
+        try self.device.submitKernel(
+            self.q,
+            self.verify_k,
+            .{ self.mega_ctas, 1, 1 },
+            .{ 256, 1, 1 },
+            0,
+            std.mem.asBytes(&launch_args),
+            &self.worker_sig,
+        );
+        errdefer {
+            self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice) catch {};
+            self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice) catch {};
+        }
+        const out = try self.waitStep(seq);
+        try self.device.waitSignal(self.q, &self.worker_sig, 10_000_000_000);
+        return out;
+    }
+
     pub fn readBarrierAbort(self: *const Qwen4VerifyMegaWorker) bool {
         var buf: [abi.HIX2_MEGA_SYNC_BYTES]u8 = @splat(0);
         if (self.barrier_gen_slice.size < buf.len) return false;

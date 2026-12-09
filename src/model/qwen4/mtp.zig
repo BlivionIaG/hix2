@@ -1513,15 +1513,28 @@ pub const MtpRuntime = struct {
         const rem_toks: usize = sl.sampling.max_tokens -| sl.generated_count;
         const rem_seq: usize = engine.cfg.max_seq_len -| (sl.history.items.len + 1);
         const max_room: usize = @min(rem_toks, rem_seq);
-        if (max_room == 0 or (!k0_verify and max_room <= 1) or sl.processed_pos + MAX_VERIFY_ROWS + 2 >= engine.cfg.max_seq_len) return false;
+        const can_k0_verify_tail = (!k0_verify and
+            max_room == 1 and
+            engine.tp_world == 1 and
+            engine.cfg.enable_megakernel and
+            engine.verify_mega_worker != null and
+            engine.cfg.max_chunk >= 1 and
+            engine.w.mc.quant_format == .hi2_v5_0 and
+            engine.w.mc.num_experts_per_tok <= 8 and
+            engine.w.expert_pager == null and
+            engine.qsa_ws == null and
+            sl.mrope_pos.len == 0 and
+            sl.vis_emb.len == 0 and
+            sl.rope_delta == 0);
+        if (max_room == 0 or (!k0_verify and max_room <= 1 and !can_k0_verify_tail) or sl.processed_pos + MAX_VERIFY_ROWS + 2 >= engine.cfg.max_seq_len) return false;
 
-        const k_draft: usize = if (k0_verify)
+        const k_draft: usize = if (k0_verify or max_room <= 1)
             0
         else blk: {
             const k_sched = ms.sched.stepSelectK(1);
             break :blk @min(@as(usize, k_sched), @min(max_room - 1, MAX_MTP_DRAFT));
         };
-        if (k_draft == 0 and !k0_verify) {
+        if (k_draft == 0 and !k0_verify and !can_k0_verify_tail) {
             // Cooldown pause: run 1 standard forwardBatch decode step and keep MTP synced
             // so periodic cooldown re-probes can cleanly resume drafting.
             const pos_before = sl.processed_pos;
@@ -1634,7 +1647,7 @@ pub const MtpRuntime = struct {
             engine.cfg.enable_megakernel and
             engine.verify_mega_worker != null and
             engine.cfg.max_chunk >= ver_n and
-            ver_n >= (if (k0_verify) @as(usize, 1) else @as(usize, 2)) and
+            ver_n >= (if (k0_verify or can_k0_verify_tail) @as(usize, 1) else @as(usize, 2)) and
             ver_n <= abi.HIX2_QWEN4_VERIFY_MAX_M and
             engine.w.mc.quant_format == .hi2_v5_0 and
             engine.w.mc.num_experts_per_tok <= 8 and
@@ -1742,14 +1755,10 @@ pub const MtpRuntime = struct {
             try engine.drainInflightPrefill();
 
             const vmw = &(engine.verify_mega_worker.?);
-            if (!vmw.worker_active) {
-                try vmw.startWorker();
-            }
-            errdefer vmw.stopWorker();
             var toks4: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32 = @splat(0);
             @memcpy(toks4[0..ver_n], ver_in[0..ver_n]);
             const use_sparse: bool = (pos_before + ver_n > mc.indexer_budget);
-            const vseq = try vmw.submitStep(
+            const vres_mega = try vmw.runOnceStep(
                 @intCast(ver_n),
                 @intCast(sl.slot_idx),
                 @intCast(pos_before),
@@ -1761,8 +1770,6 @@ pub const MtpRuntime = struct {
                 mc.final_logit_softcapping,
                 toks4,
             );
-            const vres_mega = try vmw.waitStep(vseq);
-            vmw.stopWorker();
             v_cycles = vres_mega.cycles;
             if (ple_async_active) {
                 try engine.ple_worker.waitDone();
@@ -1809,7 +1816,7 @@ pub const MtpRuntime = struct {
             }
 
             // Capture committed S[pos_before .. pos_before+commit_n) before any optional t=2 replay overwrites scratch.s.
-            if (!k0_verify) {
+            if (!k0_verify and !can_k0_verify_tail) {
                 target_s_vas = try self.stageTargetSFromScratch(engine, 0, commit_n);
             }
             sl.processed_pos = pos_before + commit_n;
@@ -1995,7 +2002,7 @@ pub const MtpRuntime = struct {
         for (self.ranks) |*rr| rr.kv_pager.truncateSequence(sl.slot_idx, pos_before);
 
         if (sl.in_use and sl.req_id == saved_req_id) {
-            if (!k0_verify) {
+            if (!k0_verify and !can_k0_verify_tail) {
                 const out_lg: ?[]f32 = if (is_stoch) self.draft_logits_host[0..vocab_size] else null;
                 const d0 = try self.mtpForwardTokens(
                     engine,
@@ -2032,6 +2039,8 @@ pub const MtpRuntime = struct {
                         },
                     );
                 }
+            } else if (can_k0_verify_tail) {
+                ms.next_draft_valid = false;
             }
             if (engine.cfg.decode_snapshot_interval > 0 and
                 (sl.processed_pos / engine.cfg.decode_snapshot_interval) > (pos_before / engine.cfg.decode_snapshot_interval))
