@@ -141,6 +141,8 @@ struct Hix2SwiGluArgs {
 #define HIX2_STEP_CMD_NONE      0u
 #define HIX2_STEP_CMD_DECODE    1u
 #define HIX2_STEP_CMD_SHUTDOWN  2u
+#define HIX2_STEP_STATUS_OK     0u
+#define HIX2_STEP_STATUS_ABORT  1u
 #define HIX2_TAP_NONE           0xFFFFFFFFu
 
 struct Hix2KvPrepPagedArgs {
@@ -313,6 +315,7 @@ struct Hix2StepPacket {
     float top_p;
     float rand_u01;
     uint32_t top_k;
+    uint32_t status;
 };
 
 struct Hix2MegaState {

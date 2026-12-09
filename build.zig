@@ -23,6 +23,42 @@ fn isSupportedRdnaArch(arch: []const u8) bool {
     return false;
 }
 
+fn pathExists(b: *std.Build, path: []const u8) bool {
+    std.Io.Dir.cwd().access(b.graph.io, path, .{}) catch return false;
+    return true;
+}
+
+fn isRocm72Root(b: *std.Build, root: []const u8) bool {
+    const ver_path = b.fmt("{s}/.info/version", .{root});
+    const ver = std.Io.Dir.cwd().readFileAlloc(b.graph.io, ver_path, b.allocator, .limited(64)) catch return false;
+    const trimmed = std.mem.trim(u8, ver, " \t\r\n");
+    return std.mem.startsWith(u8, trimmed, "7.2.") and pathExists(b, b.fmt("{s}/llvm/bin/clang", .{root}));
+}
+
+fn resolveDefaultRocmPath(b: *std.Build) []const u8 {
+    // Prefer CI-matching ROCm 7.2.x (7.2.4..7.2.1) before falling back to /opt/rocm/core-7.14.
+    const ci_roots = [_][]const u8{
+        "/opt/rocm-7.2.4",
+        "/opt/rocm-7.2.3",
+        "/opt/rocm-7.2.2",
+        "/opt/rocm-7.2.1",
+    };
+    for (ci_roots) |root| {
+        if (pathExists(b, b.fmt("{s}/llvm/bin/clang", .{root}))) return root;
+    }
+    if (isRocm72Root(b, "/opt/rocm")) return "/opt/rocm";
+    if (pathExists(b, "/opt/rocm/core-7.14/llvm/bin/clang")) return "/opt/rocm/core-7.14";
+    if (pathExists(b, "/opt/rocm/llvm/bin/clang")) return "/opt/rocm";
+    return "/opt/rocm/core-7.14";
+}
+
+fn resolveDefaultLlvmBin(b: *std.Build, rocm_path: []const u8) []const u8 {
+    const derived = b.fmt("{s}/llvm/bin", .{rocm_path});
+    if (pathExists(b, b.fmt("{s}/clang", .{derived}))) return derived;
+    const default_root = resolveDefaultRocmPath(b);
+    return b.fmt("{s}/llvm/bin", .{default_root});
+}
+
 fn detectHostGpuArch(b: *std.Build) ?[]const u8 {
     for (0..32) |node| {
         const gid_path = b.fmt("/sys/class/kfd/kfd/topology/nodes/{d}/gpu_id", .{node});
@@ -619,8 +655,8 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const llvm_bin = b.option([]const u8, "llvm-bin", "Path to ROCm LLVM bin dir") orelse "/opt/rocm/core-7.14/llvm/bin";
-    const rocm_path = b.option([]const u8, "rocm-path", "Path to ROCm root for HIP headers") orelse "/opt/rocm/core-7.14";
+    const rocm_path = b.option([]const u8, "rocm-path", "Path to ROCm root for HIP headers") orelse resolveDefaultRocmPath(b);
+    const llvm_bin = b.option([]const u8, "llvm-bin", "Path to ROCm LLVM bin dir") orelse resolveDefaultLlvmBin(b, rocm_path);
     const bpf_clang = b.option([]const u8, "bpf-clang", "Host clang binary for eBPF compilation") orelse "/usr/bin/clang";
     const raw_arch = b.option([]const u8, "gpu-arch", "Target AMD GPU arch (auto, both, or comma-separated gfx1030..gfx1036, gfx1100..gfx1103; default: auto)") orelse "auto";
     const gpu_arches = resolveTargetArches(b, raw_arch);
@@ -875,6 +911,8 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const check_isa_tests = b.addSystemCommand(&.{ "python3", "kernels/test_check_isa.py" });
+    test_step.dependOn(&check_isa_tests.step);
     test_step.dependOn(&b.addRunArtifact(main_tests).step);
     test_step.dependOn(&b.addRunArtifact(elf_tests).step);
     test_step.dependOn(&b.addRunArtifact(st_tests).step);

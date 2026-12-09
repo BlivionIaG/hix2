@@ -1033,8 +1033,8 @@ pub const MegaModel = struct {
         self.visits_va = visits_s.va;
         self.visits_slice = visits_s;
 
-        self.barrier_ctr_slice = try self.arena.alloc(64, 64);
-        self.barrier_gen_slice = try self.arena.alloc(64, 64);
+        self.barrier_ctr_slice = try self.arena.alloc(abi.HIX2_MEGA_SYNC_BYTES, 256);
+        self.barrier_gen_slice = try self.arena.alloc(abi.HIX2_MEGA_SYNC_BYTES, 256);
         try self.arena.zeroSlice(allocator, device, self.barrier_ctr_slice);
         try self.arena.zeroSlice(allocator, device, self.barrier_gen_slice);
 
@@ -1939,6 +1939,24 @@ pub const MegaModel = struct {
         self.worker_bound_seq = seq_idx;
     }
 
+    pub fn readBarrierAbort(self: *const MegaModel) bool {
+        var buf: [abi.HIX2_MEGA_SYNC_BYTES]u8 = @splat(0);
+        if (self.barrier_gen_slice.size < buf.len) return false;
+        self.arena.copyOut(self.device, &buf, self.barrier_gen_slice) catch return false;
+        return std.mem.readInt(u32, buf[abi.HIX2_MEGA_ABORT_BYTE_OFF..][0..4], .little) != 0;
+    }
+
+    pub fn submitMegakernel(
+        self: *const MegaModel,
+        q: hal.QueueHandle,
+        sig: *hal.Signal,
+        mega_k: hal.KernelDesc,
+    ) !void {
+        _ = try hal.checkMegakernelResidency(self.device.gpuInfo(self.dev_idx), self.mega_ctas, 256, 0, mega_k);
+        const launch_args = abi.Hix2MegaLaunchArgs{ .state_va = self.state_slice.va };
+        try self.device.submitKernel(q, mega_k, .{ self.mega_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+    }
+
     pub fn startPersistentWorker(
         self: *MegaModel,
         q: hal.QueueHandle,
@@ -1952,8 +1970,7 @@ pub const MegaModel = struct {
         self.worker_q = q;
         self.worker_sig = sig;
         self.worker_next_seq = 1;
-        const launch_args = abi.Hix2MegaLaunchArgs{ .state_va = self.state_slice.va };
-        try self.device.submitKernel(q, mega_k, .{ self.mega_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+        try self.submitMegakernel(q, sig, mega_k);
         self.worker_active = true;
     }
 
@@ -2046,8 +2063,10 @@ pub const MegaModel = struct {
 
     pub fn waitRingDecodeStep(self: *MegaModel, doorbell_id: u64) !PersistentDecodeOut {
         const pkt: *volatile abi.Hix2StepPacket = @ptrCast(@alignCast(self.pkt_buf.host_ptr.?));
-        try pollRingComplete(pkt, doorbell_id, 10_000_000_000);
-        asm volatile ("lfence" ::: .{ .memory = true });
+        pollRingComplete(pkt, doorbell_id, 10_000_000_000) catch |err| {
+            if (self.readBarrierAbort()) return error.BarrierAborted;
+            return err;
+        };
         return .{
             .token_id = pkt.out_token_id,
             .cycles = pkt.step_cycles,
@@ -2207,7 +2226,12 @@ pub fn pollRingComplete(pkt: *const volatile abi.Hix2StepPacket, expected: u64, 
     var spin_i: u32 = 0;
     while (true) {
         const cur = @atomicLoad(u64, @as(*const u64, @ptrCast(@volatileCast(&pkt.complete_seq))), .acquire);
-        if (cur >= expected) return;
+        if (cur >= expected) {
+            asm volatile ("lfence" ::: .{ .memory = true });
+            if (pkt.status == abi.HIX2_STEP_STATUS_ABORT) return error.BarrierAborted;
+            if (pkt.status != abi.HIX2_STEP_STATUS_OK) return error.KernelFailed;
+            return;
+        }
         if ((spin_i & 255) == 0 and nowNs() - t0 > timeout_ns) return error.Timeout;
         spin_i +%= 1;
         std.atomic.spinLoopHint();
@@ -2249,4 +2273,17 @@ test "computeSplitKv dynamically caps num_splits <= 65 from 1K through 1M" {
     try std.testing.expectEqual(@as(u32, 16384), computeSplitKv(1_048_575, 0));
     const sk_1m = computeSplitKv(1_048_575, 0);
     try std.testing.expectEqual(@as(u32, 64), 1_048_575 / sk_1m + 1);
+}
+
+test "pollRingComplete detects BarrierAborted and KernelFailed statuses" {
+    var pkt: abi.Hix2StepPacket = std.mem.zeroes(abi.Hix2StepPacket);
+    pkt.complete_seq = 1;
+    pkt.status = abi.HIX2_STEP_STATUS_OK;
+    try pollRingComplete(&pkt, 1, 1_000_000);
+
+    pkt.status = abi.HIX2_STEP_STATUS_ABORT;
+    try std.testing.expectError(error.BarrierAborted, pollRingComplete(&pkt, 1, 1_000_000));
+
+    pkt.status = 7;
+    try std.testing.expectError(error.KernelFailed, pollRingComplete(&pkt, 1, 1_000_000));
 }

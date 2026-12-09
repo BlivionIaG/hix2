@@ -13,47 +13,49 @@ struct V6CodeMeta {
     int cb_pct;
 };
 
+static __constant__ const V6CodeMeta kV6CodeMeta[33] = {
+    {12, 6, 0, 0, 0, 100},
+    {16, 8, 0, 0, 0, 100},
+    {20, 10, 0, 0, 0, 100},
+    {20, 6, 1, 0, 4, 100},
+    {20, 6, 1, 0, 6, 100},
+    {22, 7, 1, 0, 4, 100},
+    {24, 8, 1, 0, 3, 100},
+    {24, 8, 1, 0, 6, 100},
+    {24, 12, 0, 0, 0, 100},
+    {32, 8, 2, 0, 2, 100},
+    {34, 9, 2, 0, 2, 100},
+    {28, 6, 2, 1, 3, 100},
+    {28, 6, 2, 1, 4, 100},
+    {32, 8, 2, 2, 4, 100},
+    {16, 8, 0, 3, 0, 100},
+    {22, 7, 1, 3, 16, 100},
+    {24, 8, 1, 3, 20, 100},
+    {26, 9, 1, 3, 16, 100},
+    {30, 7, 2, 3, 10, 100},
+    {24, 8, 1, 4, 20, 100},
+    {26, 9, 1, 4, 16, 100},
+    {34, 9, 2, 4, 10, 100},
+    {48, 0, 0, 5, 0, 100},
+    {64, 0, 0, 6, 0, 100},
+    {40, 8, 3, 3, 6, 100},
+    {40, 8, 3, 4, 8, 100},
+    {42, 9, 3, 3, 6, 125},
+    {42, 9, 3, 4, 8, 100},
+    {48, 8, 4, 3, 3, 100},
+    {48, 8, 4, 4, 4, 100},
+    {56, 8, 5, 3, 2, 150},
+    {56, 8, 5, 4, 2, 100},
+    {56, 0, 0, 7, 0, 100},
+};
+
 __device__ __forceinline__ V6CodeMeta get_v6_code_meta(int cid) {
-    switch (cid) {
-        case 0:  return {12, 6, 0, 0, 0, 100};
-        case 1:  return {16, 8, 0, 0, 0, 100};
-        case 2:  return {20, 10, 0, 0, 0, 100};
-        case 3:  return {20, 6, 1, 0, 4, 100};
-        case 4:  return {20, 6, 1, 0, 6, 100};
-        case 5:  return {22, 7, 1, 0, 4, 100};
-        case 6:  return {24, 8, 1, 0, 3, 100};
-        case 7:  return {24, 8, 1, 0, 6, 100};
-        case 8:  return {24, 12, 0, 0, 0, 100};
-        case 9:  return {32, 8, 2, 0, 2, 100};
-        case 10: return {34, 9, 2, 0, 2, 100};
-        case 11: return {28, 6, 2, 1, 3, 100};
-        case 12: return {28, 6, 2, 1, 4, 100};
-        case 13: return {32, 8, 2, 2, 4, 100};
-        case 14: return {16, 8, 0, 3, 0, 100};
-        case 15: return {22, 7, 1, 3, 16, 100};
-        case 16: return {24, 8, 1, 3, 20, 100};
-        case 17: return {26, 9, 1, 3, 16, 100};
-        case 18: return {30, 7, 2, 3, 10, 100};
-        case 19: return {24, 8, 1, 4, 20, 100};
-        case 20: return {26, 9, 1, 4, 16, 100};
-        case 21: return {34, 9, 2, 4, 10, 100};
-        case 22: return {48, 0, 0, 5, 0, 100};
-        case 23: return {64, 0, 0, 6, 0, 100};
-        case 24: return {40, 8, 3, 3, 6, 100};
-        case 25: return {40, 8, 3, 4, 8, 100};
-        case 26: return {42, 9, 3, 3, 6, 125};
-        case 27: return {42, 9, 3, 4, 8, 100};
-        case 28: return {48, 8, 4, 3, 3, 100};
-        case 29: return {48, 8, 4, 4, 4, 100};
-        case 30: return {56, 8, 5, 3, 2, 150};
-        case 31: return {56, 8, 5, 4, 2, 100};
-        case 32: return {56, 0, 0, 7, 0, 100};
-        default: return {64, 0, 0, 6, 0, 100};
-    }
+    if (cid >= 0 && cid < 33) return kV6CodeMeta[cid];
+    return {64, 0, 0, 6, 0, 100};
 }
 
-static constexpr uint32_t kU24K0[4] = {0x9C08B7u, 0x21C301u, 0xBE79B1u, 0x93FDEDu};
-static constexpr uint32_t kU24K1[4] = {0xA3BAE7u, 0x541CA5u, 0x64AA37u, 0xB0A0D3u};
+static __constant__ const uint32_t kU24K0[4] = {0x9C08B7u, 0x21C301u, 0xBE79B1u, 0x93FDEDu};
+static __constant__ const uint32_t kU24K1[4] = {0xA3BAE7u, 0x541CA5u, 0x64AA37u, 0xB0A0D3u};
 
 static constexpr uint32_t kP3A_100_W0 = 0x3D362C1Au;
 static constexpr uint32_t kP3A_100_W1 = 0x66544A43u;
@@ -70,8 +72,8 @@ static constexpr uint32_t kP3A_150_W1 = 0x795E4F44u;
 static constexpr uint32_t kP3B_150_W0 = 0x3E383020u;
 static constexpr uint32_t kP3B_150_W1 = 0x60504842u;
 
-static constexpr int8_t kCb4A_Vals[16] = {-54, -40, -30, -23, -17, -12, -7, -2, 2, 7, 12, 17, 23, 30, 40, 54};
-static constexpr int8_t kCb4B_Vals[16] = {-26, -18, -14, -10, -7, -5, -3, -1, 1, 3, 5, 7, 10, 14, 18, 26};
+static __constant__ const int8_t kCb4A_Vals[16] = {-54, -40, -30, -23, -17, -12, -7, -2, 2, 7, 12, 17, 23, 30, 40, 54};
+static __constant__ const int8_t kCb4B_Vals[16] = {-26, -18, -14, -10, -7, -5, -3, -1, 1, 3, 5, 7, 10, 14, 18, 26};
 
 __device__ __forceinline__ uint32_t v6_umul24(uint32_t x, uint32_t k) {
     return (x & 0xFFFFFFu) * k;
@@ -212,17 +214,33 @@ __device__ __forceinline__ void dot_tile_plain8_soa(
     uint32_t x3,
     int32_t (&acc)[16]) {
     G_CPTR(uint32_t) base = codes + static_cast<size_t>(rt) * 64 * n_kt + kt;
-    #pragma unroll
+    #pragma nounroll
     for (int r = 0; r < 16; ++r) {
         const uint32_t w0 = base[(4 * r + 0) * n_kt];
         const uint32_t w1 = base[(4 * r + 1) * n_kt];
         const uint32_t w2 = base[(4 * r + 2) * n_kt];
         const uint32_t w3 = base[(4 * r + 3) * n_kt];
-        acc[r] = v6_sdot4(w0, x0, acc[r]);
-        acc[r] = v6_sdot4(w1, x1, acc[r]);
-        acc[r] = v6_sdot4(w2, x2, acc[r]);
-        acc[r] = v6_sdot4(w3, x3, acc[r]);
-        if ((r & 1) == 1) __builtin_amdgcn_sched_barrier(0);
+        int32_t r_acc = 0;
+        r_acc = v6_sdot4(w0, x0, r_acc);
+        r_acc = v6_sdot4(w1, x1, r_acc);
+        r_acc = v6_sdot4(w2, x2, r_acc);
+        r_acc = v6_sdot4(w3, x3, r_acc);
+        acc[0] += (r == 0) ? r_acc : 0;
+        acc[1] += (r == 1) ? r_acc : 0;
+        acc[2] += (r == 2) ? r_acc : 0;
+        acc[3] += (r == 3) ? r_acc : 0;
+        acc[4] += (r == 4) ? r_acc : 0;
+        acc[5] += (r == 5) ? r_acc : 0;
+        acc[6] += (r == 6) ? r_acc : 0;
+        acc[7] += (r == 7) ? r_acc : 0;
+        acc[8] += (r == 8) ? r_acc : 0;
+        acc[9] += (r == 9) ? r_acc : 0;
+        acc[10] += (r == 10) ? r_acc : 0;
+        acc[11] += (r == 11) ? r_acc : 0;
+        acc[12] += (r == 12) ? r_acc : 0;
+        acc[13] += (r == 13) ? r_acc : 0;
+        acc[14] += (r == 14) ? r_acc : 0;
+        acc[15] += (r == 15) ? r_acc : 0;
     }
 }
 
@@ -238,7 +256,7 @@ __device__ __forceinline__ void dot_tile_cid9_soa(
     int32_t (&acc)[16]) {
     G_CPTR(uint32_t) base = codes + static_cast<size_t>(rt) * 32 * n_kt + kt;
     uint32_t prev = base[15 * n_kt];
-    #pragma unroll
+    #pragma nounroll
     for (int r = 0; r < 16; ++r) {
         const uint32_t cw = base[r * n_kt];
         const uint32_t fw = base[(16 + r) * n_kt];
@@ -247,11 +265,27 @@ __device__ __forceinline__ void dot_tile_cid9_soa(
         const uint32_t s2 = cw >> 8;
         const uint32_t s3 = cw;
         prev = cw;
-        acc[r] = v6_sdot4(decode_u24_cid9_step<0>(s0, fw), x0, acc[r]);
-        acc[r] = v6_sdot4(decode_u24_cid9_step<1>(s1, fw), x1, acc[r]);
-        acc[r] = v6_sdot4(decode_u24_cid9_step<2>(s2, fw), x2, acc[r]);
-        acc[r] = v6_sdot4(decode_u24_cid9_step<3>(s3, fw), x3, acc[r]);
-        if ((r & 1) == 1) __builtin_amdgcn_sched_barrier(0);
+        int32_t r_acc = 0;
+        r_acc = v6_sdot4(decode_u24_cid9_step<0>(s0, fw), x0, r_acc);
+        r_acc = v6_sdot4(decode_u24_cid9_step<1>(s1, fw), x1, r_acc);
+        r_acc = v6_sdot4(decode_u24_cid9_step<2>(s2, fw), x2, r_acc);
+        r_acc = v6_sdot4(decode_u24_cid9_step<3>(s3, fw), x3, r_acc);
+        acc[0] += (r == 0) ? r_acc : 0;
+        acc[1] += (r == 1) ? r_acc : 0;
+        acc[2] += (r == 2) ? r_acc : 0;
+        acc[3] += (r == 3) ? r_acc : 0;
+        acc[4] += (r == 4) ? r_acc : 0;
+        acc[5] += (r == 5) ? r_acc : 0;
+        acc[6] += (r == 6) ? r_acc : 0;
+        acc[7] += (r == 7) ? r_acc : 0;
+        acc[8] += (r == 8) ? r_acc : 0;
+        acc[9] += (r == 9) ? r_acc : 0;
+        acc[10] += (r == 10) ? r_acc : 0;
+        acc[11] += (r == 11) ? r_acc : 0;
+        acc[12] += (r == 12) ? r_acc : 0;
+        acc[13] += (r == 13) ? r_acc : 0;
+        acc[14] += (r == 14) ? r_acc : 0;
+        acc[15] += (r == 15) ? r_acc : 0;
     }
 }
 
@@ -386,7 +420,7 @@ __device__ __forceinline__ void dot_tile_generic_g(
     #pragma nounroll
     for (int r = 0; r < 16; ++r) {
         int32_t r_acc = 0;
-        #pragma unroll
+        #pragma nounroll
         for (int p = 0; p < 4; ++p) {
             const int t = r * 4 + p;
             int s = (t + 1) * meta.ks_c - 24;
@@ -880,64 +914,14 @@ __device__ __forceinline__ void v6_gemm_a8_impl(Hix2V5GemmA8Args args) {
 // ---------------------------------------------------------------------------
 // 1. Wave32 Decode GEMV (M <= 8, dense & MoE direct): zero LDS, zero flat
 // ---------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(32, 8)
-void hix2_v6_gemv_a8(Hix2V5GemvA8Args args) {
-    const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
-    const uint32_t pid = static_cast<uint32_t>(blockIdx.y);
-    const uint32_t lane = static_cast<uint32_t>(threadIdx.x) & 31u;
-    if (pid >= args.m_tokens) return;
-
-    G_CPTR(Hix2Hi2V6Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.desc_va);
-    uint32_t xrow = pid;
-    if (args.router_ids_va != 0ull) {
-        const uint32_t eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid] % args.expert_mod;
-        desc = &desc[eid];
-        xrow = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
-    }
-
-    const int n_rt = static_cast<int>(desc->r_total / HIX2_HI2V6_TILE_H);
-    const int n_kt = static_cast<int>(desc->k_cols / HIX2_HI2V6_TILE_W);
-    if (static_cast<int>(rt) >= n_rt) return;
-
-    G_CPTR(uint32_t) x_i8x4 = reinterpret_cast<G_CPTR(uint32_t)>(
-        reinterpret_cast<G_CPTR(int8_t)>(args.x_i8_va) + static_cast<uint64_t>(xrow) * desc->k_cols);
-    G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
-
-    int32_t acc[16];
-    #pragma unroll
-    for (int r = 0; r < 16; ++r) acc[r] = 0;
-
-    const int ucid = desc->uniform_cid;
-    const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
-    if (is_soa && ucid == 23) {
-        for (int kt = static_cast<int>(lane); kt < n_kt; kt += 32) {
-            G_CPTR(uint32_t) xp = x_i8x4 + kt * 4;
-            dot_tile_plain8_soa(codes, static_cast<int>(rt), kt, n_kt, xp[0], xp[1], xp[2], xp[3], acc);
-        }
-    } else if (is_soa && ucid == 9) {
-        for (int kt = static_cast<int>(lane); kt < n_kt; kt += 32) {
-            G_CPTR(uint32_t) xp = x_i8x4 + kt * 4;
-            dot_tile_cid9_soa(codes, static_cast<int>(rt), kt, n_kt, xp[0], xp[1], xp[2], xp[3], acc);
-        }
-    } else {
-        const bool has_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
-        G_CPTR(uint32_t) tile_off = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
-        G_CPTR(uint8_t) tile_cid = reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
-        for (int kt = static_cast<int>(lane); kt < n_kt; kt += 32) {
-            G_CPTR(uint32_t) xp = x_i8x4 + kt * 4;
-            const int tid_tile = static_cast<int>(rt) * n_kt + kt;
-            G_CPTR(uint32_t) tile_ptr = is_soa
-                ? (codes + (static_cast<size_t>(rt) * desc->n_words) * n_kt + kt)
-                : (codes + tile_off[tid_tile]);
-            const int cid_t = is_soa ? ucid : static_cast<int>(tile_cid[tid_tile]);
-            dot_tile_generic_g(
-                tile_ptr, is_soa ? n_kt : 1, cid_t, has_cb3,
-                desc->cb3_a_words[0], desc->cb3_a_words[1],
-                desc->cb3_b_words[0], desc->cb3_b_words[1],
-                xp[0], xp[1], xp[2], xp[3], acc);
-        }
-    }
-
+__device__ __forceinline__ void v6_gemv_a8_epilogue(
+    Hix2V5GemvA8Args args,
+    G_CPTR(Hix2Hi2V6Desc) desc,
+    uint32_t rt,
+    uint32_t pid,
+    uint32_t xrow,
+    uint32_t lane,
+    int32_t (&acc)[16]) {
     int32_t my_row_acc = 0;
     #pragma unroll
     for (int r = 0; r < 16; ++r) {
@@ -963,6 +947,95 @@ void hix2_v6_gemv_a8(Hix2V5GemvA8Args args) {
             reinterpret_cast<G_PTR(uint16_t)>(args.out_va)[dst_idx] = hix2_f2h_bits(val);
         }
     }
+}
+
+__device__ __forceinline__ void v6_gemv_a8_generic(Hix2V5GemvA8Args args) {
+    const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t pid = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x) & 31u;
+    G_CPTR(Hix2Hi2V6Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.desc_va);
+    uint32_t xrow = pid;
+    if (args.router_ids_va != 0ull) {
+        const uint32_t eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid] % args.expert_mod;
+        desc = &desc[eid];
+        xrow = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
+    }
+    const int n_kt = static_cast<int>(desc->k_cols / HIX2_HI2V6_TILE_W);
+    G_CPTR(uint32_t) x_i8x4 = reinterpret_cast<G_CPTR(uint32_t)>(
+        reinterpret_cast<G_CPTR(int8_t)>(args.x_i8_va) + static_cast<uint64_t>(xrow) * desc->k_cols);
+    G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
+    int32_t acc[16];
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) acc[r] = 0;
+
+    const int ucid = desc->uniform_cid;
+    const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
+    const bool has_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
+    G_CPTR(uint32_t) tile_off = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
+    G_CPTR(uint8_t) tile_cid = reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
+    #pragma nounroll
+    for (int kt = static_cast<int>(lane); kt < n_kt; kt += 32) {
+        G_CPTR(uint32_t) xp = x_i8x4 + kt * 4;
+        const int tid_tile = static_cast<int>(rt) * n_kt + kt;
+        G_CPTR(uint32_t) tile_ptr = is_soa
+            ? (codes + (static_cast<size_t>(rt) * desc->n_words) * n_kt + kt)
+            : (codes + tile_off[tid_tile]);
+        const int cid_t = is_soa ? ucid : static_cast<int>(tile_cid[tid_tile]);
+        dot_tile_generic_g(
+            tile_ptr, is_soa ? n_kt : 1, cid_t, has_cb3,
+            desc->cb3_a_words[0], desc->cb3_a_words[1],
+            desc->cb3_b_words[0], desc->cb3_b_words[1],
+            xp[0], xp[1], xp[2], xp[3], acc);
+    }
+    v6_gemv_a8_epilogue(args, desc, rt, pid, xrow, lane, acc);
+}
+
+extern "C" __global__ __launch_bounds__(32, 8)
+void hix2_v6_gemv_a8(Hix2V5GemvA8Args args) {
+    const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t pid = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x) & 31u;
+    if (pid >= args.m_tokens) return;
+
+    G_CPTR(Hix2Hi2V6Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.desc_va);
+    uint32_t xrow = pid;
+    if (args.router_ids_va != 0ull) {
+        const uint32_t eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid] % args.expert_mod;
+        desc = &desc[eid];
+        xrow = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
+    }
+
+    const int n_rt = static_cast<int>(desc->r_total / HIX2_HI2V6_TILE_H);
+    const int n_kt = static_cast<int>(desc->k_cols / HIX2_HI2V6_TILE_W);
+    if (static_cast<int>(rt) >= n_rt) return;
+
+    const int ucid = desc->uniform_cid;
+    const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
+    if (!is_soa || (ucid != 23 && ucid != 9)) {
+        v6_gemv_a8_generic(args);
+        return;
+    }
+
+    G_CPTR(uint32_t) x_i8x4 = reinterpret_cast<G_CPTR(uint32_t)>(
+        reinterpret_cast<G_CPTR(int8_t)>(args.x_i8_va) + static_cast<uint64_t>(xrow) * desc->k_cols);
+    G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
+
+    int32_t acc[16];
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) acc[r] = 0;
+
+    if (ucid == 23) {
+        for (int kt = static_cast<int>(lane); kt < n_kt; kt += 32) {
+            G_CPTR(uint32_t) xp = x_i8x4 + kt * 4;
+            dot_tile_plain8_soa(codes, static_cast<int>(rt), kt, n_kt, xp[0], xp[1], xp[2], xp[3], acc);
+        }
+    } else {
+        for (int kt = static_cast<int>(lane); kt < n_kt; kt += 32) {
+            G_CPTR(uint32_t) xp = x_i8x4 + kt * 4;
+            dot_tile_cid9_soa(codes, static_cast<int>(rt), kt, n_kt, xp[0], xp[1], xp[2], xp[3], acc);
+        }
+    }
+    v6_gemv_a8_epilogue(args, desc, rt, pid, xrow, lane, acc);
 }
 
 // ---------------------------------------------------------------------------

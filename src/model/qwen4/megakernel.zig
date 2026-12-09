@@ -430,7 +430,8 @@ pub const Qwen4MegaWorker = struct {
         mega_k: hal.KernelDesc,
         cfg: BuildConfig,
     ) !Qwen4MegaWorker {
-        const simd_count = device.simdCount(0);
+        const gpu_info = device.gpuInfo(0);
+        const simd_count = gpu_info.simd_count;
         const hw_ctas = resolveMegaCtas(simd_count);
         const max_hw_ctas: u32 = if (simd_count > 0) @min(simd_count, abi.HIX2_QWEN4_MEGA_MAX_CTAS) else abi.HIX2_QWEN4_MEGA_MAX_CTAS;
         const mega_ctas: u32 = blk: {
@@ -442,6 +443,7 @@ pub const Qwen4MegaWorker = struct {
             }
             break :blk hw_ctas;
         };
+        _ = try hal.checkMegakernelResidency(gpu_info, mega_ctas, 256, 0, mega_k);
         const num_layers: usize = cfg.layers.len;
         const n_slot_states: usize = cfg.slot_layer_states.len;
         std.debug.assert(n_slot_states == @as(usize, cfg.max_active_seqs) * num_layers);
@@ -552,6 +554,7 @@ pub const Qwen4MegaWorker = struct {
         try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice);
         try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice);
         self.next_seq = 1;
+        _ = try hal.checkMegakernelResidency(self.device.gpuInfo(0), self.mega_ctas, 256, 0, self.mega_k);
         const launch_args = abi.Hix2Qwen4MegaLaunchArgs{ .state_va = self.state_slice.va };
         try self.device.submitKernel(
             self.q,
@@ -602,6 +605,18 @@ pub const Qwen4MegaWorker = struct {
         return seq;
     }
 
+    pub fn readBarrierAbort(self: *const Qwen4MegaWorker) bool {
+        var buf: [abi.HIX2_MEGA_SYNC_BYTES]u8 = @splat(0);
+        if (self.barrier_gen_slice.size < buf.len) return false;
+        self.mega_arena.copyOut(self.device, &buf, self.barrier_gen_slice) catch return false;
+        return std.mem.readInt(u32, buf[abi.HIX2_MEGA_ABORT_BYTE_OFF..][0..4], .little) != 0;
+    }
+
+    pub fn checkStepPacketStatus(status: u32, barrier_aborted: bool) !void {
+        if (status == abi.HIX2_QWEN4_STEP_STATUS_ABORT or barrier_aborted) return error.BarrierAborted;
+        if (status != abi.HIX2_QWEN4_STEP_STATUS_OK) return error.KernelFailed;
+    }
+
     pub fn waitStep(self: *Qwen4MegaWorker, seq: u64) !StepOut {
         const pkt: *const volatile abi.Hix2Qwen4StepPacket = @ptrCast(@alignCast(self.pkt_buf.host_ptr.?));
         const t0 = nowNs();
@@ -609,12 +624,17 @@ pub const Qwen4MegaWorker = struct {
         while (true) {
             const cur = @atomicLoad(u64, @as(*const u64, @ptrCast(@volatileCast(&pkt.complete_seq))), .acquire);
             if (cur >= seq) break;
-            if ((spin_i & 255) == 0 and (nowNs() - t0) > 10_000_000_000) return error.Timeout;
+            if ((spin_i & 255) == 0 and (nowNs() - t0) > 10_000_000_000) {
+                if (self.readBarrierAbort()) return error.BarrierAborted;
+                return error.Timeout;
+            }
             spin_i +%= 1;
             std.atomic.spinLoopHint();
         }
         asm volatile ("lfence" ::: .{ .memory = true });
-        if (pkt.status != abi.HIX2_QWEN4_STEP_STATUS_OK) return error.KernelFailed;
+        if (pkt.status != abi.HIX2_QWEN4_STEP_STATUS_OK) {
+            try checkStepPacketStatus(pkt.status, self.readBarrierAbort());
+        }
         self.steps_executed += 1;
         self.session_steps_executed += 1;
         return .{
@@ -795,4 +815,11 @@ test "qwen4 megakernel buildLayerDescs and buildMegaState populate GDN/QSA/PLE f
     try std.testing.expectEqual(@as(u32, 1), st.use_async_ple);
     try std.testing.expectEqual(@as(u32, 64), st.rotary_dim);
     try std.testing.expectEqual(@as(u32, 512), st.max_sel_blocks);
+}
+
+test "Qwen4MegaWorker checkStepPacketStatus distinguishes OK, ABORT, and KernelFailed" {
+    try Qwen4MegaWorker.checkStepPacketStatus(abi.HIX2_QWEN4_STEP_STATUS_OK, false);
+    try std.testing.expectError(error.BarrierAborted, Qwen4MegaWorker.checkStepPacketStatus(abi.HIX2_QWEN4_STEP_STATUS_ABORT, false));
+    try std.testing.expectError(error.BarrierAborted, Qwen4MegaWorker.checkStepPacketStatus(abi.HIX2_QWEN4_STEP_STATUS_OK, true));
+    try std.testing.expectError(error.KernelFailed, Qwen4MegaWorker.checkStepPacketStatus(99, false));
 }

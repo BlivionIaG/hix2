@@ -12,6 +12,18 @@ extern "C" {
 #define HIX2_DENSE_MODE_FP16  0u
 #define HIX2_DENSE_MODE_W8A16 1u
 
+/*
+ * Megakernel cross-CTA barrier buffer geometry & bounded-spin abort contract.
+ * Striped barrier uses ctr[0..255] (256 u32s = 1024 B) and gen[0..112].
+ * Word 128 in gen (byte offset 512) sits on its own cacheline and holds the
+ * persistent abort flag (0 = ok, 1 = timeout/abort).
+ */
+#define HIX2_MEGA_SYNC_WORDS        256u
+#define HIX2_MEGA_SYNC_BYTES        (HIX2_MEGA_SYNC_WORDS * 4u)
+#define HIX2_MEGA_ABORT_WORD_OFF    128u
+#define HIX2_MEGA_ABORT_BYTE_OFF    (HIX2_MEGA_ABORT_WORD_OFF * 4u)
+#define HIX2_MEGA_BARRIER_MAX_SPINS 50000000u
+
 struct Hix2PingArgs {
     uint64_t out_va;
     uint64_t val;

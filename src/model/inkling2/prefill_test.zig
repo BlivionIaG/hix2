@@ -677,10 +677,9 @@ fn testPrefillParityAndHandoff(
     // Seamless Decode Handoff at seq_pos = 64 using persistent KV + SConv state from L=64 prefill
     const handoff_in_tok: u32 = if (tref_opt) |tr| tr.in_tok[1] else tok_64;
     const pkt: *volatile abi.Hix2StepPacket = @ptrCast(@alignCast(m.pkt_buf.host_ptr.?));
-    const launch_args = abi.Hix2MegaLaunchArgs{ .state_va = m.state_slice.va };
     @memset(m.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
     var active = true;
-    try m.device.submitKernel(q, k.decode_megakernel, .{ m.mega_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+    try m.submitMegakernel(q, sig, k.decode_megakernel);
     defer if (active) decode.shutdownAndWaitMegakernel(m.device, q, sig, pkt, 1);
 
     pkt.seq_pos = 64;

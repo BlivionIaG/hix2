@@ -1178,7 +1178,6 @@ fn testMegakernel48VisitGreedy(
     const H = cfg.hidden_size;
 
     const pkt: *volatile abi.Hix2StepPacket = @ptrCast(@alignCast(m.pkt_buf.host_ptr.?));
-    const launch_args = abi.Hix2MegaLaunchArgs{ .state_va = m.state_slice.va };
 
     const gpu_logits = try a.alloc(f32, VOCAB_SIZE);
     defer a.free(gpu_logits);
@@ -1253,7 +1252,7 @@ fn testMegakernel48VisitGreedy(
         @memset(m.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
         var next_seq: u64 = 1;
         var active = true;
-        try m.device.submitKernel(q, mega_k, .{ m.mega_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+        try m.submitMegakernel(q, sig, mega_k);
         defer if (active) shutdownAndWaitMegakernel(m.device, q, sig, pkt, next_seq);
 
         var gpu_tok: u32 = INIT_TOKEN_ID;
@@ -1736,7 +1735,6 @@ fn benchItlSpeedupCtx2048(
 
     // 2. Persistent 72-CU Decode Megakernel (`StepPacket` ring, 0 AQL dispatches/step) in both FP16 & INT8 KV
     const pkt: *volatile abi.Hix2StepPacket = @ptrCast(@alignCast(m.pkt_buf.host_ptr.?));
-    const launch_args = abi.Hix2MegaLaunchArgs{ .state_va = m.state_slice.va };
 
     const BenchCfg = struct { label: []const u8, kv_mode: PagerMod.KvCacheMode, dense_mode: u32 };
     const bench_cfgs = [_]BenchCfg{
@@ -1767,7 +1765,7 @@ fn benchItlSpeedupCtx2048(
         @memset(m.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
         var next_seq: u64 = 1;
         var active = true;
-        try m.device.submitKernel(q, k.decode_megakernel, .{ m.mega_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+        try m.submitMegakernel(q, sig, k.decode_megakernel);
         defer if (active) shutdownAndWaitMegakernel(m.device, q, sig, pkt, next_seq);
 
         var mega_ns: [n_mega_iters]i64 = undefined;
@@ -2176,12 +2174,11 @@ fn runMegakernelStepsCapture(
     last_logits_out: []f32,
 ) !void {
     const pkt: *volatile abi.Hix2StepPacket = @ptrCast(@alignCast(m.pkt_buf.host_ptr.?));
-    const launch_args = abi.Hix2MegaLaunchArgs{ .state_va = m.state_slice.va };
 
     @memset(m.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
     var next_seq: u64 = 1;
     var active = true;
-    try m.device.submitKernel(q, mega_k, .{ m.mega_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+    try m.submitMegakernel(q, sig, mega_k);
     defer if (active) shutdownAndWaitMegakernel(m.device, q, sig, pkt, next_seq);
 
     var tok: u32 = INIT_TOKEN_ID;
@@ -2271,7 +2268,6 @@ pub fn runContractSuite(
 
     var aql_ref_tok: u32 = 0;
     const pkt: *volatile abi.Hix2StepPacket = @ptrCast(@alignCast(model.pkt_buf.host_ptr.?));
-    const launch_args = abi.Hix2MegaLaunchArgs{ .state_va = model.state_slice.va };
 
     for (kv_groups) |grp| {
         try model.resetForKvMode(grp.kv_mode);
@@ -2347,7 +2343,7 @@ pub fn runContractSuite(
                 @memset(model.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
                 var next_seq: u64 = 1;
                 var active = true;
-                try model.device.submitKernel(q, k.decode_megakernel, .{ model.mega_ctas, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&launch_args), sig);
+                try model.submitMegakernel(q, sig, k.decode_megakernel);
                 defer if (active) shutdownAndWaitMegakernel(model.device, q, sig, pkt, next_seq);
 
                 var mega_ns: [n_iters]i64 = undefined;

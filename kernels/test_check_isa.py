@@ -200,6 +200,94 @@ def test_llvm_probes(llvm_bin: Path, rocm_path: Path) -> None:
         print(f"[TEST-CHECK-ISA PASS] Verified all {len(ALL_RDNA_TARGETS)} RDNA targets against {llvm_bin}")
 
 
+def make_notes(
+    kernel: str = "test_k",
+    scratch: int = 0,
+    vgpr: int = 64,
+    sgpr: int = 107,
+    vgpr_spill: int = 0,
+    sgpr_spill: int = 0,
+    wave: int = 32,
+    lds: int = 1024,
+) -> str:
+    return f"""---
+amdhsa.kernels:
+  - .agpr_count:     0
+    .group_segment_fixed_size: {lds}
+    .kernarg_segment_align: 8
+    .kernarg_segment_size: 256
+    .max_flat_workgroup_size: 256
+    .name:           other_clean_kernel
+    .private_segment_fixed_size: 0
+    .sgpr_count:     32
+    .sgpr_spill_count: 0
+    .symbol:         other_clean_kernel.kd
+    .vgpr_count:     24
+    .vgpr_spill_count: 0
+    .wavefront_size: 32
+  - .agpr_count:     0
+    .group_segment_fixed_size: {lds}
+    .kernarg_segment_align: 8
+    .kernarg_segment_size: 264
+    .max_flat_workgroup_size: 256
+    .name:           {kernel}
+    .private_segment_fixed_size: {scratch}
+    .sgpr_count:     {sgpr}
+    .sgpr_spill_count: {sgpr_spill}
+    .symbol:         {kernel}.kd
+    .vgpr_count:     {vgpr}
+    .vgpr_spill_count: {vgpr_spill}
+    .wavefront_size: {wave}
+amdhsa.target:   amdgcn-amd-amdhsa--gfx1030
+...
+"""
+
+
+def test_spill_gates() -> None:
+    # 0-spill kernel must pass even at SGPR=107 (and other kernel in same notes must not interfere)
+    clean_meta = check_isa.parse_kernel_metadata(
+        make_notes(kernel="hix2_decode_megakernel", vgpr=96, sgpr=107, vgpr_spill=0, sgpr_spill=0),
+        "hix2_decode_megakernel",
+    )
+    check_isa.validate_kernel_metadata("hix2_decode_megakernel", clean_meta, max_vgprs=128)
+
+    # Non-zero vgpr_spill_count must fail even when scratch == 0
+    vgpr_spill_meta = check_isa.parse_kernel_metadata(
+        make_notes(kernel="k_vgpr_spill", scratch=0, vgpr_spill=3, sgpr_spill=0),
+        "k_vgpr_spill",
+    )
+    try:
+        check_isa.validate_kernel_metadata("k_vgpr_spill", vgpr_spill_meta, max_vgprs=128)
+    except AssertionError as exc:
+        assert "vgpr_spill_count=3" in str(exc), str(exc)
+    else:
+        raise AssertionError("Expected non-zero vgpr_spill_count to fail validation")
+
+    # Non-zero sgpr_spill_count (silent SGPR->VGPR spill with scratch=0B) must fail
+    sgpr_spill_meta = check_isa.parse_kernel_metadata(
+        make_notes(kernel="k_sgpr_spill", scratch=0, sgpr=107, vgpr_spill=0, sgpr_spill=2),
+        "k_sgpr_spill",
+    )
+    try:
+        check_isa.validate_kernel_metadata("k_sgpr_spill", sgpr_spill_meta, max_vgprs=128)
+    except AssertionError as exc:
+        assert "sgpr_spill_count=2" in str(exc), str(exc)
+    else:
+        raise AssertionError("Expected non-zero sgpr_spill_count to fail validation")
+
+    # Scratch spill must still fail
+    scratch_meta = check_isa.parse_kernel_metadata(
+        make_notes(kernel="k_scratch", scratch=16, vgpr_spill=0, sgpr_spill=0),
+        "k_scratch",
+    )
+    try:
+        check_isa.validate_kernel_metadata("k_scratch", scratch_meta, max_vgprs=128)
+    except AssertionError as exc:
+        assert "private_segment_fixed_size=16" in str(exc), str(exc)
+    else:
+        raise AssertionError("Expected non-zero private_segment_fixed_size to fail validation")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--llvm-bin", type=Path, default=None)
@@ -208,10 +296,11 @@ def main() -> int:
 
     test_occupancy_tables()
     test_forbid_and_require_insns()
+    test_spill_gates()
     if args.llvm_bin is not None:
         test_llvm_probes(args.llvm_bin, args.rocm_path)
     else:
-        print("[TEST-CHECK-ISA PASS] Pure Python occupancy & ISA rule assertions passed")
+        print("[TEST-CHECK-ISA PASS] Pure Python occupancy, spill & ISA rule assertions passed")
     return 0
 
 
