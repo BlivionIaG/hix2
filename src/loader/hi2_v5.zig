@@ -1039,6 +1039,111 @@ pub fn evalHi2V5LinearCpuF64(
     }
 }
 
+/// Dequantizes an HI2 v5.0 linear weight tensor into row-major `[r_total, k_cols]` FP16 bits (`u16`).
+pub fn dequantHi2V5ToF16(
+    allocator: std.mem.Allocator,
+    raw: RawHi2V5Tensor,
+) ![]u16 {
+    try validateRotParams(raw.r_total, raw.k_cols, raw.rot_in, raw.rot_out);
+    const k_len: usize = raw.k_cols;
+    const r_tot: usize = raw.r_total;
+    const g_r: usize = (r_tot + ROW_GROUP - 1) / ROW_GROUP;
+    if (raw.block_nbits.len != g_r or raw.block_off.len != g_r + 1) return error.LengthMismatch;
+    if (raw.row_scale.len != r_tot) return error.LengthMismatch;
+
+    const inv_cs: ?[]f16 = if (raw.col_scale) |cs| blk: {
+        if (cs.len != k_len) return error.LengthMismatch;
+        const buf = try allocator.alloc(f16, cs.len);
+        for (cs, 0..) |bits, i| {
+            const v = util.common.f16BitsToF64(bits);
+            buf[i] = if (v == 0.0) 0.0 else @floatCast(1.0 / v);
+        }
+        break :blk buf;
+    } else null;
+    defer if (inv_cs) |b| allocator.free(b);
+
+    const cb2 = raw.cb2_i8 orelse GAUSS_LM_I8_2;
+    const cb3 = raw.cb3_i8 orelse GAUSS_LM_I8_3;
+    const cb4 = raw.cb4_i8 orelse GAUSS_LM_I8_4;
+
+    const w_buf = try allocator.alloc(f64, r_tot * k_len);
+    defer allocator.free(w_buf);
+    const row_codes = try allocator.alloc(u8, k_len);
+    defer allocator.free(row_codes);
+    const tile_in = try allocator.alloc(f64, raw.rot_in);
+    defer allocator.free(tile_in);
+
+    const num_in_tiles = k_len / raw.rot_in;
+
+    for (0..g_r) |g| {
+        const nb = raw.block_nbits[g];
+        const wr = try rowWordsV5(raw.k_cols, nb);
+        const r0 = g * ROW_GROUP;
+        const br = @min(ROW_GROUP, r_tot - r0);
+        const blk_words = raw.codes[raw.block_off[g]..raw.block_off[g + 1]];
+
+        for (0..br) |lr| {
+            const r = r0 + lr;
+            try unpackCodesV5(blk_words[lr * wr ..][0..wr], nb, row_codes);
+            const rs: f64 = @floatCast(raw.row_scale[r]);
+            const row = w_buf[r * k_len ..][0..k_len];
+
+            for (0..k_len) |k| {
+                const w_i8: i8 = switch (nb) {
+                    2 => cb2[row_codes[k]],
+                    3 => cb3[row_codes[k]],
+                    4 => cb4[row_codes[k]],
+                    8 => blk: {
+                        const qv: i8 = @bitCast(row_codes[k]);
+                        if (qv == -128) return error.ForbiddenPlain8Code;
+                        break :blk qv;
+                    },
+                    else => return error.UnsupportedNbits,
+                };
+                row[k] = @as(f64, @floatFromInt(w_i8)) * rs;
+            }
+
+            for (0..num_in_tiles) |t| {
+                const off = t * raw.rot_in;
+                @memcpy(tile_in, row[off..][0..raw.rot_in]);
+                fwhtOrthoInplaceF64(tile_in);
+                @memcpy(row[off..][0..raw.rot_in], tile_in);
+            }
+
+            for (0..k_len) |c| {
+                var s = pwSignF64(abi.HIX2_SEED_COL, raw.col_off + @as(u32, @intCast(c)));
+                if (inv_cs) |ics| s *= @as(f64, @floatCast(ics[c]));
+                row[c] *= s;
+            }
+        }
+    }
+
+    if (raw.rot_out > 1) {
+        const tile_out = try allocator.alloc(f64, raw.rot_out);
+        defer allocator.free(tile_out);
+        const num_out_tiles = r_tot / raw.rot_out;
+        for (0..k_len) |c| {
+            for (0..num_out_tiles) |t| {
+                for (0..raw.rot_out) |j| {
+                    tile_out[j] = w_buf[(t * raw.rot_out + j) * k_len + c];
+                }
+                fwhtOrthoInplaceF64(tile_out);
+                for (0..raw.rot_out) |j| {
+                    const r_idx: u32 = @intCast(t * raw.rot_out + j);
+                    w_buf[r_idx * k_len + c] = tile_out[j] * pwSignF64(abi.HIX2_SEED_ROW, raw.row_off + r_idx);
+                }
+            }
+        }
+    }
+
+    const out_f16 = try allocator.alloc(u16, r_tot * k_len);
+    for (w_buf, 0..) |v, i| {
+        const h: f16 = @floatCast(v);
+        out_f16[i] = @bitCast(h);
+    }
+    return out_f16;
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic xorshift32 Conformance & Host Unit Tests
 // ---------------------------------------------------------------------------
@@ -1355,4 +1460,88 @@ test "HI2 v5.0 conformance vectors, HI2BLOB2, TP row/K sharding, and int8row gat
     try std.testing.expectEqualSlices(f32, &.{ 0.0, 63.5, -0.5, 0.5 }, &gathered);
     const bad_row_i8 = [_]i8{ 10, -128, 30, 40 };
     try std.testing.expectError(error.ForbiddenInt8RowCode, dequantInt8RowSlice(&bad_row_i8, &row_sc16, 4, 0, &gathered));
+}
+
+test "dequantHi2V5ToF16 matches evalHi2V5LinearCpuF64 for rot_out=1 and rot_out=128" {
+    const allocator = std.testing.allocator;
+    const r_total: u32 = 128;
+    const k_cols: u32 = 256;
+    const g_r: usize = r_total / ROW_GROUP;
+    const blk_nb = [_]u8{ 4, 4 };
+    var blk_off = [_]u32{ 0, 0, 0 };
+    var tot_words: usize = 0;
+    for (blk_nb, 0..) |nb, g| {
+        blk_off[g] = @intCast(tot_words);
+        tot_words += ROW_GROUP * try rowWordsV5(k_cols, nb);
+    }
+    blk_off[g_r] = @intCast(tot_words);
+
+    const codes = try allocator.alloc(u32, tot_words);
+    defer allocator.free(codes);
+    const row_codes = try allocator.alloc(u8, k_cols);
+    defer allocator.free(row_codes);
+    var rng: u32 = 0x1357_9BDF;
+    for (0..g_r) |g| {
+        const nb = blk_nb[g];
+        const wr = try rowWordsV5(k_cols, nb);
+        const bw = codes[blk_off[g]..blk_off[g + 1]];
+        for (0..ROW_GROUP) |lr| {
+            for (row_codes) |*c| c.* = @intCast(xorshift32Step(&rng) & 15);
+            try packCodesV5(row_codes, nb, bw[lr * wr ..][0..wr]);
+        }
+    }
+
+    var row_scale: [r_total]f32 = undefined;
+    for (&row_scale) |*rs| {
+        rs.* = 0.01 + (@as(f32, @floatFromInt(xorshift32Step(&rng) % 400)) * 0.0001);
+    }
+    var col_scale: [k_cols]u16 = undefined;
+    for (&col_scale) |*cs| {
+        const f: f16 = @floatCast(0.5 + @as(f64, @floatFromInt(xorshift32Step(&rng) % 500)) * 0.002);
+        cs.* = @bitCast(f);
+    }
+    const cb4_custom = [16]i8{ -96, -72, -55, -40, -28, -18, -10, -3, 3, 10, 18, 28, 40, 55, 72, 96 };
+
+    const x_f16 = try allocator.alloc(u16, 2 * k_cols);
+    defer allocator.free(x_f16);
+    for (x_f16) |*dst| {
+        const f: f16 = @floatCast((@as(f64, @floatFromInt(xorshift32Step(&rng) % 2001)) - 1000.0) * 0.001);
+        dst.* = @bitCast(f);
+    }
+
+    for ([_]u16{ 1, 128 }) |rot_out| {
+        const raw = RawHi2V5Tensor{
+            .r_total = r_total,
+            .k_cols = k_cols,
+            .rot_in = 128,
+            .rot_out = rot_out,
+            .codes = codes,
+            .block_off = &blk_off,
+            .block_nbits = &blk_nb,
+            .row_scale = &row_scale,
+            .col_scale = &col_scale,
+            .cb4_i8 = cb4_custom,
+        };
+        const ref_out = try allocator.alloc(u16, 2 * r_total);
+        defer allocator.free(ref_out);
+        try evalHi2V5LinearCpuF64(allocator, raw, x_f16, 2, .a16, ref_out, null);
+
+        const w_f16 = try dequantHi2V5ToF16(allocator, raw);
+        defer allocator.free(w_f16);
+
+        var diff_sq: f64 = 0.0;
+        var ref_sq: f64 = 0.0;
+        for (0..2) |m| {
+            for (0..r_total) |r| {
+                var dot: f64 = 0.0;
+                for (0..k_cols) |c| {
+                    dot += util.common.f16BitsToF64(x_f16[m * k_cols + c]) * util.common.f16BitsToF64(w_f16[r * k_cols + c]);
+                }
+                const rv = util.common.f16BitsToF64(ref_out[m * r_total + r]);
+                diff_sq += (dot - rv) * (dot - rv);
+                ref_sq += rv * rv;
+            }
+        }
+        try std.testing.expect(@sqrt(diff_sq / @max(ref_sq, 1e-12)) < 0.02);
+    }
 }
