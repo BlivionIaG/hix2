@@ -20,8 +20,8 @@ flowchart LR
     Parity --> Receipts["Latency and Throughput Receipts"]
 ```
 
-- **Build & Test (`zig build test --summary all`):** `26/26` steps succeeded, `230/230` tests passed (`214/214` with `-Dgpu-arch=both`), `kernels/test_check_isa.py` verified across all `11` RDNA targets against `/opt/rocm/llvm/bin`, and GitHub Actions CI (`6/6` checks green on `PR #77` / `093556f`, run `48306886238`, ROCm `7.2.4` LLVM; `vgpr-and-host-tests` + 5-target `isa-audit-matrix`).
-- **GPU ISA Audit (`zig build isa-audit`, `PR #77` CI run `48306886238`):** Passes across all `212` audited kernels per architecture (`gfx1030`, `gfx1033`, `gfx1100`, `gfx1102`, `both`) with `wave=32`, `scratch=0B`, and zero `flat_load_`/`flat_store_`:
+- **Build & Test (`zig build test --summary all`):** `27/27` steps succeeded, `239/239` tests passed (`213` main + sub-suites), `kernels/test_check_isa.py` verified across all `11` RDNA targets against `/opt/rocm/llvm/bin`, and GitHub Actions CI (`hix2-ci:rocm10.2.0-zig0.17.1` with `ROCm 10.2.0` / `clang 24` + `Zig 0.17.1` + `actions/cache@v4`, `PR #81` + `PR #84`) enforces zero `0v/0s` VGPR/SGPR spills (`PR #80`) across all 5 matrix targets (`gfx1030`, `gfx1033`, `gfx1100`, `gfx1102`, `both`) in `1m27s–3m30s` per single-arch job.
+- **GPU ISA Audit (`zig build isa-audit`, `PR #84` + `PR #82` / `PR #83` / `PR #79`):** Passes across all audited kernels per architecture (`gfx1030`, `gfx1033`, `gfx1100`, `gfx1102`, `both`) with `wave=32`, `spill=0v/0s`, `scratch=0B`, and zero `flat_load_`/`flat_store_`:
   - `hix2_decode_megakernel`: `gfx1030` `vgpr=104/128 (kd=104, 9w/simd) sgpr=107 lds=13968B scratch=0B` | `gfx1100` `vgpr=103/128 (kd=104, 12w/simd) sgpr=107 lds=13968B scratch=0B`.
   - `hix2_qwen4_decode_megakernel`: `gfx1030` `vgpr=109/128 (kd=112, 9w/simd) sgpr=107 lds=20752B scratch=0B` | `gfx1100` `vgpr=111/144 (kd=112, 12w/simd) sgpr=107 lds=20752B scratch=0B`.
   - `hix2_sample_logits_f32`: `vgpr=30/64 (kd=32, 16w/simd) sgpr=40 lds=9304B scratch=0B` (`gfx1030` and `gfx1100`).
@@ -149,6 +149,19 @@ GPU sampling and `int8_per32` KV attention execute inside the persistent Wave32 
 - **`hix2 test qwen4-tp --gpus 4,5` (`TP=2`, V620):** `pf_cos=0.999083`, `dc_cos=0.998042`, `4/4` greedy tokens match.
 - **`hix2 bench 16k1k` (synthetic `16K`):** V620 (`e283c25`) synthetic Qwen4 `B=1` `25.67x` warm radix TTFT (`saved=15872`; `B=4@16K` eager-vs-graph `parity=exact`), synthetic Inkling2 `B=1` `25.07x` warm radix TTFT (`B=4@16K` eager-vs-graph `parity=exact`); historical `main` baseline V620 cold TTFT `15,325.82 ms` vs warm radix TTFT `521.00 ms` (`29.42x`, `15,872` saved tokens) and XTX cold TTFT `9,467.79 ms` vs warm radix TTFT `289.07 ms` (`32.75x`).
 
+### MTP Speculative Decoding (`PR #79`, `cd24ddc`, V620 `GPU 6`)
+
+- **`hix2 test spec qwen4 qwen4-e2e qwen4-megakernel --gpus 6`:** PASS (`qwen4_mtp_kernels`, `qwen4_mtp_e2e_parity` `24/24` exact greedy match, `qwen4_megakernel` `0/34` diff, `kfd_evicted_ms_delta=0 ms`).
+- **`hix2 test real-qwen4` (`64` tokens, `kfd_evicted_ms_delta=0 ms`):**
+  - `HI2 v5` (`--speculator none`): `total_vram=19164 MiB`, `11.33 ms/tok` (`88.25 tok/s`).
+  - `HI2 v5` (`--speculator mtp --mtp-model /home/chenco_adm/models/Qwen4-35B-A3B`): `total_vram=20801 MiB`, `exact=64/64`, `steps=32`, `acc=30/32` (`alpha=0.938`, `1.94 tok/step`), **`10.66 ms/tok` (`93.85 tok/s` vs `87.95 tok/s` megakernel)**.
+  - `HI2 v6` (`--speculator none`): `total_vram=19146 MiB`, `17.76 ms/tok` (`56.30 tok/s`).
+  - `HI2 v6` (`--speculator auto`, embedded `mtp.*`): `total_vram=20784 MiB`, `exact=64/64`, `steps=31`, `acc=31/31` (`alpha=1.000`, `2.00 tok/step`), **`13.35 ms/tok` (`74.92 tok/s`, `+33.1%` vs baseline)**.
+- **Live `hix2 serve` (`128` tokens × 2 prompts, `kfd_evicted_ms_delta=0 ms`):**
+  - `HI2 v6`: `--speculator none` `53.20 / 53.49 tok/s` → `--speculator auto` **`66.21 (+24.5%) / 68.36 tok/s (+27.8%)`** (`alpha=0.939`).
+  - `HI2 v5`: `--speculator none` `82.80 / 82.87 tok/s` → `--speculator mtp` **`88.04 (+6.3%) / 87.90 tok/s (+6.1%)`** (`alpha=0.938`).
+- Architecture & future DFlash2 integration notes: [docs/DFLASH2_FEASIBILITY.md](DFLASH2_FEASIBILITY.md).
+
 ---
 
 ## 3. Inkling-2-Mini (`HI2 v4.1 3.5bpw`)
@@ -202,19 +215,26 @@ Single-GPU persistent 48-visit megakernel sweep (`hix2 test decode contract`, V6
 On RX 7900 XTX (`gfx1100`), `hix2 test decode` reaches `110.21 tok/s` (`fp16`) and `142.02 tok/s` (`w8a16_fp16kv`).
 Standalone `128K` split-KV needle (`pos=131,072`): `fp16` `needle_cos=1.000000`, `int8_per32` `needle_cos=0.999995`.
 
-### `128K` L3 Multi-Query Shared-Prefix Decode (`hix2 bench decode-l3`, `hix2 test concurrency`)
+### `128K` L3 Multi-Query Shared-Prefix Decode (`PR #83`, `637a582`, `hix2 bench decode-l3`, `hix2 test concurrency`)
 
-The `decode_l3_mq` kernel activates for shared prefixes `>= 32,768` tokens (`16K` stays on `rel_attn_split` at `0.99x–1.02x` on V620 and `1.00x` on XTX). On V620 (`rocprofv3`), `SQ_INSTS_VALU` dropped `-40%` to `-51%` and `SQ_WAIT_ANY` dropped `-33%` to `-34%`.
+`PR #83` replaces sequential LDS `ds_swizzle` stalls with DPP `row_xmask`, hoists `seq_pos` into SGPRs, removes `2^k` split cliffs, verifies physical KV block identity across slots (`verifiedCommonPrefixTokens`), and tunes architecture/batch crossovers.
 
-| Workload (`L=128K`) | V620 (`gfx1030`) | RX 7900 XTX (`gfx1100`) | Notes |
-|---|---:|---:|---|
-| Micro `shared_pure fp16` (`q=4` / `q=8`) | `4.055 ms` (`1.44x`, `132.4 GB/s`) / `7.629 ms` (`1.46x`) | `2.524 ms` (`1.44x`, `212.7 GB/s`) / `4.684 ms` (`1.61x`) | Isolated L3 MQ |
-| Micro `shared_pure int8` (`q=4` / `q=8`) | `3.439 ms` (`1.81x`) / `7.890 ms` (`1.51x`) | `2.616 ms` (`1.49x`) / `4.894 ms` (`1.66x`) | Vectorized i8 LDS |
-| Micro `dspark fp16` (`q=2` / `q=4`) | `2.476 ms` (`1.42x`, `216.8 GB/s`) / `4.339 ms` (`1.54x`) | `2.104 ms` (`1.43x`, `255.1 GB/s`) / `—` | Speculative verify |
-| 48v E2E `w8a16_fp16kv` `c=4` / `c=8` | `78.78 ms` (`1.22x`) / `120.67 ms` (`1.17x`, `66.30 tok/s`) | `—` / `105.58 ms` (`1.14x`, `75.77 tok/s`) | Shared-prefix decode |
-| 48v E2E `w8a16_i8kv` `c=4` / `c=8` | `79.37 ms` (`1.25x`) / `122.79 ms` (`1.19x`, `65.15 tok/s`) | `—` / `107.31 ms` (`1.18x`, `74.55 tok/s`) | Shared-prefix decode |
+- **V620 (`gfx1030`, `GPU 1`, `rel_l2 <= 1.210e-4`, `kfd_evicted_ms_delta=0 ms`):**
+  - `16K dspark`: `fp16` `q=2/3/4` **`0.205 / 0.257 / 0.303 ms`** (**`2.11x / 1.75x / 2.35x`**, `q=3/4` up from `0.74x/0.87x`); `int8_per32` `q=2/3/4` **`0.211 / 0.279 / 0.338 ms`** (**`2.15x / 1.74x / 2.41x`**).
+  - `16K shared_pure`: `fp16 q=4/8` **`2.00x / 1.65x`**; `int8_per32 q=4/8` **`1.86x / 1.86x`**.
+  - `32K`: `dspark q=2/3/4` **`2.54x / 2.01x / 2.57x`** (`fp16`) & **`2.52x / 1.71x / 2.21x`** (`int8_per32`); `shared_pure q=4/8` **`2.16x / 1.92x`** (`fp16`) & **`1.88x / 1.98x`** (`int8_per32`).
+  - `128K`: `dspark q=2/3/4` **`2.07x / 1.92x / 2.74x`** (`fp16`) & **`2.41x / 2.03x / 2.77x`** (`int8_per32`); `shared_pure q=4/8` **`2.41x / 2.53x`** (`fp16`) & **`2.46x / 2.60x`** (`int8_per32`).
+  - **48v E2E (`DECODE_L3_E2E`, exact token parity):** `ctx=16K c=4/8` **`85.01 / 128.99 tok/s`** (`1.09x / 1.08x`, `fp16`) & **`82.75 / 126.98 tok/s`** (`1.08x / 1.08x`, `i8`); `ctx=131K c=4/8` **`65.23 / 87.91 tok/s`** (**`1.57x / 1.56x`**, `fp16`) & **`63.38 / 87.91 tok/s`** (**`1.57x / 1.61x`**, `i8`).
+- **RX 7900 XTX (`gfx1100`, pre-`#83` `128K` L3 MQ baseline):** `shared_pure fp16 q=4/8` `2.524 ms` (`1.44x`, `212.7 GB/s`) / `4.684 ms` (`1.61x`), `shared_pure int8 q=4/8` `2.616 ms` (`1.49x`) / `4.894 ms` (`1.66x`), 48v E2E `c=8` `75.77 tok/s` (`fp16`) / `74.55 tok/s` (`i8`).
+- **Batched concurrency (`hix2 test concurrency`, V620):** `w8a16_fp16kv c=4/8` `ctx=2,048` **`87.38 / 133.42 tok/s`** (`ctx=16,384`: **`75.32 / 114.66 tok/s`**); `batched_wide_c12` `0` differing tokens and `0` differing logit bytes (`kfd_evicted_ms_delta=0 ms`).
 
-- **Batched concurrency (`hix2 test concurrency`, V620):** `w8a16_fp16kv` `c=8` `115.26 tok/s` (`ctx=2,048`; `126.10 tok/s` on `--gpus 2`) and `96.03 tok/s` (`ctx=16,384`; `101.48 tok/s` on `--gpus 2`); `w8a16_i8kv` `c=8` `115.18 tok/s` (`ctx=2,048`; `126.19 tok/s` on `--gpus 2`); `batched_wide_c12` `0` differing tokens and `0` differing logit bytes (`cos >= 0.999905` across modes on both V620 and XTX).
+### Tiled `W3.5A16` MoE Prefill GEMM (`--moe-act a16`, `PR #82`, `08774f5`, V620 `GPU 2`)
+
+Wave32 tiled `BM=32, BN=256, BK=128, NT=128` `hi2_prefill_a16` (`v_dot2_f32_f16` RDNA2 / `WMMA_F16` RDNA3, `vgpr=116/128` `gfx1030` & `164/256` `gfx1100`, `spill=0v/0s`, `scratch=0B`):
+- **Real `Inkling-2-Mini-HI2-3.5bpw` Serve (`chunk=576`, exact parity, `kfd_evicted_ms_delta=0 ms`):**
+  - `cold_4K` (`--moe-act a16`): `386.40 tok/s` (batched `dd5a578`) → **`1,206.61 tok/s`** (**`3.12x`**, `3.39s` TTFT, `71.9%` of `--moe-act a8` `1,677.06 tok/s`).
+  - `cold_16K` (`--moe-act a16`): `376.84 tok/s` (batched `dd5a578`) → **`1,184.82 tok/s`** (**`3.14x`**, `13.83s` TTFT, `72.8%` of `--moe-act a8` `1,627.21 tok/s`).
+- **`hix2 test prefill --gpus 2`:** `hi2_moe_w13 (M=512, P=4096)` `a16_batched=8.630 ms` → **`a16_tiled=2.998 ms` (`2.88x`, `48.3%` of `a8` `1.447 ms`)**; `prefill_48v L=64` exact token parity (`tok_a16=749 == a8`, `cos_sim=0.992041`).
 
 ### DSpark / MTP Speculative Engine (`hix2 test spec`)
 
