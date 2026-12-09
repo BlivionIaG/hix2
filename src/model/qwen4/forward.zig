@@ -704,7 +704,9 @@ pub fn computeQsaNumSplits(
     const cu_target_ctas: u32 = cu_count * 2;
     const cu_splits: u32 = @max(@as(u32, 2), (cu_target_ctas + concurrent_heads - 1) / concurrent_heads);
     const work_splits: u32 = @max(@as(u32, 2), span_i / min_items_per_split);
-    return @min(@as(u32, types.qsa_max_splits), @min(cu_splits, work_splits));
+    const raw = @min(@as(u32, types.qsa_max_splits), @min(cu_splits, work_splits));
+    const pow2: u32 = @as(u32, 1) << @intCast(std.math.log2_int(u32, @max(@as(u32, 2), raw)));
+    return @min(@as(u32, types.qsa_max_splits), @max(@as(u32, 2), pow2));
 }
 
 /// Dispatches split-K or single-pass QSA attention for `m_tokens` starting at `pos_start`.
@@ -1961,12 +1963,13 @@ pub fn submitFinalLmHeadAndSample(
         const use_two_stage = (vocab_size >= 4096);
         const n_parts: u32 = if (use_two_stage) @min(@as(u32, 64), (vocab_size + 1023) / 1024) else 0;
         var any_two_stage = false;
+        const out_tok_base_va = self.stepOutTokVa(0, rk);
 
         for (0..n_sample) |s_idx| {
             const bi = self.batch_sample_idx[s_idx];
             const it = items[bi];
             const logits_va_i: u64 = rk.scratch.logits.va + @as(u64, s_idx) * @as(u64, vocab_size) * 4;
-            const out_tok_va_i: u64 = rk.scratch.out_tok.va + @as(u64, s_idx) * 4;
+            const out_tok_va_i: u64 = out_tok_base_va + @as(u64, s_idx) * 4;
             const s1_opts = if (s_idx == 0) q_pipe else q_par;
 
             if (it.sampling.temperature > 0.0) {
@@ -2007,7 +2010,7 @@ pub fn submitFinalLmHeadAndSample(
             for (0..n_sample) |s_idx| {
                 const bi = self.batch_sample_idx[s_idx];
                 if (items[bi].sampling.temperature > 0.0) continue;
-                const out_tok_va_i: u64 = rk.scratch.out_tok.va + @as(u64, s_idx) * 4;
+                const out_tok_va_i: u64 = out_tok_base_va + @as(u64, s_idx) * 4;
                 const f_args = abi.Hix2SoftcapArgmaxFinalArgs{
                     .part_val_va = rk.scratch.argmax_part_val.va + @as(u64, s_idx) * 64 * 4,
                     .part_idx_va = rk.scratch.argmax_part_idx.va + @as(u64, s_idx) * 64 * 4,
@@ -2042,7 +2045,7 @@ pub fn submitFinalLmHeadAndSample(
             const v_loc: u32 = rk.w.sh.vocab_local;
             val_vas[r] = rk.scratch.argmax_tp_val.va;
             idx_vas[r] = rk.scratch.argmax_tp_idx.va;
-            out_tok_vas[r] = rk.scratch.out_tok.va;
+            out_tok_vas[r] = self.stepOutTokVa(r, rk);
             vocab_offs[r] = rk.w.sh.vocab_start;
             if (v_loc >= 4096) {
                 const n_parts_tp: u32 = @min(@as(u32, 64), (v_loc + 1023) / 1024);
@@ -2097,6 +2100,17 @@ pub fn submitFinalLmHeadAndSample(
             for (0..w) |r| tp_sigs_val[r] = self.rankAt(r).sig.*;
             try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], n_sample, self.tp_queues[0..w], tp_sigs_val[0..w]);
         }
+    } else if (active_capture.*) {
+        for (0..w) |r| {
+            const rk = self.rankAt(r);
+            try self.device.endGraphCapture(rk.q);
+            tp_capturing[r] = false;
+            const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
+            tp_entries[r].graph.applyPatchesEx(pos_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride);
+            try self.device.replayGraph(rk.q, &tp_entries[r].graph, null);
+        }
+        active_capture.* = false;
+        self.graph_captures += 1;
     }
 }
 
@@ -2114,12 +2128,24 @@ pub fn waitAndReadBatchTokens(
     if (w == 1) {
         const rk = self.rankAt(0);
         try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+        self.chunk_inflight = .{ false, false };
         if (rk.w.expert_pager) |*ep| ep.unpinAllLayers();
         if (ple_async_active.*) {
             ple_async_active.* = false;
+            self.ple_job_pending = false;
             try self.ple_worker.waitDone();
         }
 
+        if (self.step_io_bufs[0]) |io_buf| {
+            if (io_buf.host_ptr) |hp| {
+                asm volatile ("lfence" ::: .{ .memory = true });
+                const out_ptr: [*]const u32 = @ptrCast(@alignCast(hp + self.step_io_out_off));
+                for (0..n_sample) |s_idx| {
+                    out_tokens[self.batch_sample_idx[s_idx]] = out_ptr[s_idx];
+                }
+                return;
+            }
+        }
         try self.device.copyD2H(
             std.mem.sliceAsBytes(self.host_batch_out_toks[0..n_sample]),
             rk.scratch_arena.buf,
@@ -2134,12 +2160,24 @@ pub fn waitAndReadBatchTokens(
             try self.device.waitSignal(rk.q, rk.sig, 65_000_000_000);
             if (rk.w.expert_pager) |*ep| ep.unpinAllLayers();
         }
+        self.chunk_inflight = .{ false, false };
         try self.tp_group.?.checkAbort();
         if (ple_async_active.*) {
             ple_async_active.* = false;
+            self.ple_job_pending = false;
             try self.ple_worker.waitDone();
         }
 
+        if (self.step_io_bufs[0]) |io_buf| {
+            if (io_buf.host_ptr) |hp| {
+                asm volatile ("lfence" ::: .{ .memory = true });
+                const out_ptr: [*]const u32 = @ptrCast(@alignCast(hp + self.step_io_out_off));
+                for (0..n_sample) |s_idx| {
+                    out_tokens[self.batch_sample_idx[s_idx]] = out_ptr[s_idx];
+                }
+                return;
+            }
+        }
         try self.device.copyD2H(
             std.mem.sliceAsBytes(self.host_batch_out_toks[0..n_sample]),
             self.scratch_arena.buf,
@@ -2170,8 +2208,10 @@ pub fn waitAndReadBatchTokens(
             try self.device.waitSignal(rk.q, rk.sig, 65_000_000_000);
             if (rk.w.expert_pager) |*ep| ep.unpinAllLayers();
         }
+        self.chunk_inflight = .{ false, false };
         if (ple_async_active.*) {
             ple_async_active.* = false;
+            self.ple_job_pending = false;
             try self.ple_worker.waitDone();
         }
         if (all_staged) {
@@ -2317,6 +2357,7 @@ pub fn forwardBatch(
         items[0].do_sample and
         self.w.expert_pager == null)
     {
+        try self.drainInflightPrefill();
         try forwardMegakernelStep(self, items[0], &out_tokens[0]);
         return;
     }
@@ -2340,12 +2381,27 @@ pub fn forwardBatch(
         }
     }
 
+    const can_use_graph = self.cfg.enable_graphs and self.w.expert_pager == null and self.qsa_ws == null and
+        items.len > 0 and items.len <= types.GRAPH_MAX_BATCH and n_sample == items.len and
+        blk: {
+            for (items) |it| {
+                if (it.tokens.len != 1 or it.sl.slot_idx >= 256 or it.sl.rope_delta != 0 or it.sl.mrope_pos.len > 0) break :blk false;
+            }
+            break :blk true;
+        };
+    const io_slot: u8 = if (can_use_graph) 0 else self.step_io_slot;
+    if (!can_use_graph) self.step_io_slot ^= 1;
+    if (self.chunk_inflight[io_slot]) {
+        try self.drainChunkSlot(io_slot);
+    }
+
     const H: u32 = mc.hidden_size;
     const HC: u32 = mc.hc_count;
     const eff_budget: u32 = self.effectiveIndexerBudget();
     const vocab_size: u32 = mc.vocab_size;
     const ng_eos: u32 = self.w.mc.eos_token_id orelse qwen4_cfg.Qwen4Defaults.eos_token_id;
 
+    var used_pinned_tok = true;
     for (0..w) |r| {
         const rk = self.rankAt(r);
         if (rk.kv_pager.*) |*kp| {
@@ -2354,15 +2410,27 @@ pub fn forwardBatch(
             }
             try kp.syncTablesToDevice(self.device, rk.state_arena);
         }
+        if (self.step_io_bufs[r]) |io_buf| {
+            if (io_buf.host_ptr) |hp| {
+                const dst: [*]u32 = @ptrCast(@alignCast(hp + @as(usize, io_slot) * self.step_io_tok_stride));
+                @memcpy(dst[0..m_tot], self.host_batch_toks[0..m_tot]);
+                continue;
+            }
+        }
+        used_pinned_tok = false;
         try rk.scratch_arena.copyIn(self.device, rk.scratch.tok_ids, std.mem.sliceAsBytes(self.host_batch_toks[0..m_tot]));
+    }
+    if (used_pinned_tok) {
+        asm volatile ("sfence" ::: .{ .memory = true });
     }
 
     const ple_dim: usize = mc.ple_embed_dim;
     const ple_e_stride: usize = types.pleEStrideBytes(m_tot, ple_dim);
-    var ple_buf_used: u8 = 0;
+    var ple_buf_used: u8 = io_slot;
     var ple_async_active = false;
     defer if (ple_async_active) {
         self.ple_worker.waitDone() catch {};
+        self.ple_job_pending = false;
     };
     const ple_mode: u8 = if (self.w.num_ple_layers == 0)
         0
@@ -2373,9 +2441,12 @@ pub fn forwardBatch(
 
     if (self.w.num_ple_layers > 0) {
         if (self.ple_worker.use_async) {
-            const buf_idx = self.ple_buf_idx;
-            self.ple_buf_idx ^= 1;
-            ple_buf_used = buf_idx;
+            if (self.ple_job_pending) {
+                self.ple_job_pending = false;
+                try self.ple_worker.waitDone();
+            }
+            ple_buf_used = io_slot;
+            self.ple_buf_idx = io_slot ^ 1;
             for (items, 0..) |it, bi| {
                 self.batch_ple_slices[bi] = .{
                     .history_ptr = it.sl.history.items.ptr,
@@ -2385,7 +2456,7 @@ pub fn forwardBatch(
                     .len = @intCast(it.tokens.len),
                 };
             }
-            try self.ple_worker.startJob(buf_idx, m_tot, ple_e_stride, ng_eos, self.batch_ple_slices[0..items.len]);
+            try self.ple_worker.startJob(io_slot, m_tot, ple_e_stride, ng_eos, self.batch_ple_slices[0..items.len]);
             ple_async_active = true;
         } else {
             const rid_stride: usize = @as(usize, m_tot) * @as(usize, mc.ngram_size) * @as(usize, mc.heads_per_ngram);
@@ -2427,14 +2498,6 @@ pub fn forwardBatch(
         }
     }
 
-    const can_use_graph = self.cfg.enable_graphs and (self.tp_world == 1 or !any_stochastic) and self.w.expert_pager == null and self.qsa_ws == null and
-        items.len > 0 and items.len <= types.GRAPH_MAX_BATCH and n_sample == items.len and
-        blk: {
-            for (items) |it| {
-                if (it.tokens.len != 1 or it.sl.slot_idx >= 256 or it.sl.rope_delta != 0 or it.sl.mrope_pos.len > 0) break :blk false;
-            }
-            break :blk true;
-        };
     var pos_arr: [types.GRAPH_MAX_BATCH]u32 = @splat(0);
     var rand_arr: [types.GRAPH_MAX_BATCH]f32 = @splat(0);
     var graph_replayed = false;
@@ -2492,7 +2555,7 @@ pub fn forwardBatch(
                 const rk = self.rankAt(r);
                 const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
                 tp_entries[r].graph.applyPatchesEx(pos_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride);
-                try self.device.replayGraph(rk.q, &tp_entries[r].graph, rk.sig);
+                try self.device.replayGraph(rk.q, &tp_entries[r].graph, if (w > 1 and any_stochastic) null else rk.sig);
             }
             self.graph_hits += 1;
             graph_replayed = true;
@@ -2556,7 +2619,7 @@ pub fn forwardBatch(
                 try rk.scratch_arena.copyIn(self.device, rk.scratch.mrope_pos, bytes);
             }
             const em_args = abi.Hix2Qwen4EmbedInt8Args{
-                .tok_ids_va = rk.scratch.tok_ids.va,
+                .tok_ids_va = self.stepTokIdsVa(r, io_slot, rk),
                 .row_i8_va = rk.w.embed_row_i8.va,
                 .row_scale_va = rk.w.embed_row_scale.va,
                 .out_f16_va = rk.scratch.x.va,
@@ -2622,6 +2685,22 @@ pub fn forwardBatch(
         }
 
         if (n_sample == 0) {
+            const can_defer_wait = (self.w.expert_pager == null) and
+                (vis_cnt == 0) and
+                (mrope_src == null) and
+                (self.w.num_ple_layers == 0 or self.ple_worker.use_async) and
+                self.chunk_sigs_inited and
+                (self.step_io_bufs[0] != null);
+            if (can_defer_wait) {
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    try self.device.submitBarrier(rk.q, &.{}, &self.chunk_sigs[r][io_slot]);
+                }
+                self.chunk_inflight[io_slot] = true;
+                self.ple_job_pending = ple_async_active;
+                ple_async_active = false;
+                return;
+            }
             for (0..w) |r| {
                 const rk = self.rankAt(r);
                 try self.device.submitBarrier(rk.q, &.{}, rk.sig);
@@ -2631,8 +2710,10 @@ pub fn forwardBatch(
                 try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
                 if (rk.w.expert_pager) |*ep| ep.unpinAllLayers();
             }
+            self.chunk_inflight = .{ false, false };
             if (ple_async_active) {
                 ple_async_active = false;
+                self.ple_job_pending = false;
                 try self.ple_worker.waitDone();
             }
             return;
