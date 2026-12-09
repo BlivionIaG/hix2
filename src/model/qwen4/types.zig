@@ -10,6 +10,7 @@ const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const model_config = @import("../../loader/model_config.zig");
 const backend_mod = @import("../backend.zig");
 const api = @import("../../server/openai_anthropic.zig");
+const dense_gemm = @import("../dense_gemm.zig");
 const ngram = @import("ngram.zig");
 
 comptime {
@@ -95,6 +96,9 @@ pub const Qwen4Kernels = struct {
     hc_combine_norm: hal.KernelDesc,
     hc_down_silu_inj: hal.KernelDesc,
     hc_up_gate_mix: hal.KernelDesc,
+    hc_inj: hal.KernelDesc,
+    hc_up_gate_mix_32x64: hal.KernelDesc,
+    hc_up_gate_mix_64x64: hal.KernelDesc,
     // PLE
     ple_gate: hal.KernelDesc,
     ple_conv_add: hal.KernelDesc,
@@ -122,6 +126,7 @@ pub const Qwen4Kernels = struct {
     router_topk8: hal.KernelDesc,
     router_logits: hal.KernelDesc,
     router_select: hal.KernelDesc,
+    router_select_batch: hal.KernelDesc,
     moe_combine: hal.KernelDesc,
     moe_hc_combine: hal.KernelDesc,
     moe_hc_combine_norm: hal.KernelDesc,
@@ -130,8 +135,7 @@ pub const Qwen4Kernels = struct {
     embed_inject: hal.KernelDesc,
     // Common ops
     dense_gemv: hal.KernelDesc,
-    dense_gemm_128x128: hal.KernelDesc,
-    dense_gemm_64x128: hal.KernelDesc,
+    dense_gemm: dense_gemm.Kernels,
     softcap_argmax: hal.KernelDesc,
     softcap_argmax_val: hal.KernelDesc,
     softcap_argmax_part: hal.KernelDesc,
@@ -187,6 +191,9 @@ pub fn loadQwen4KernelsForDev(
         .hc_combine_norm = try device.getKernel(hc_mod, "hix2_qwen4_hc_combine_norm_f16"),
         .hc_down_silu_inj = try device.getKernel(hc_mod, "hix2_qwen4_hc_down_silu_inj_f16"),
         .hc_up_gate_mix = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_f16"),
+        .hc_inj = try device.getKernel(hc_mod, "hix2_qwen4_hc_inj_f16"),
+        .hc_up_gate_mix_32x64 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_32x64_f16"),
+        .hc_up_gate_mix_64x64 = try device.getKernel(hc_mod, "hix2_qwen4_hc_up_gate_mix_64x64_f16"),
         .ple_gate = try device.getKernel(ple_mod, "hix2_qwen4_ple_gate_f16"),
         .ple_conv_add = try device.getKernel(ple_mod, "hix2_qwen4_ple_conv_add_f16"),
         .ple_conv_update_state = try device.getKernel(ple_mod, "hix2_qwen4_ple_conv_update_state_f16"),
@@ -210,6 +217,7 @@ pub fn loadQwen4KernelsForDev(
         .router_topk8 = try device.getKernel(moe_mod, "hix2_qwen4_router_topk8_f32"),
         .router_logits = try device.getKernel(moe_mod, "hix2_qwen4_router_logits_f32"),
         .router_select = try device.getKernel(moe_mod, "hix2_qwen4_router_select_f32"),
+        .router_select_batch = try device.getKernel(moe_mod, "hix2_qwen4_router_select_batch_f32"),
         .moe_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_combine_f16"),
         .moe_hc_combine = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_f16"),
         .moe_hc_combine_norm = try device.getKernel(moe_mod, "hix2_qwen4_moe_hc_combine_norm_f16"),
@@ -217,8 +225,7 @@ pub fn loadQwen4KernelsForDev(
         .embed_int8 = try device.getKernel(moe_mod, "hix2_qwen4_embed_int8_f16"),
         .embed_inject = try device.getKernel(qvis_mod, "hix2_qwen4_embed_inject_f16"),
         .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
-        .dense_gemm_128x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_128x128"),
-        .dense_gemm_64x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_64x128"),
+        .dense_gemm = try dense_gemm.Kernels.load(device, dgemm_mod),
         .softcap_argmax = try device.getKernel(common_mod, "hix2_softcap_argmax_f32"),
         .softcap_argmax_val = try device.getKernel(common_mod, "hix2_softcap_argmax_val_f32"),
         .softcap_argmax_part = try device.getKernel(common_mod, "hix2_softcap_argmax_part_f32"),
@@ -628,7 +635,7 @@ pub fn computeScratchSizesTp(
     max_m: usize,
     max_active_seqs: usize,
     tp_world: u32,
-) [62 + v5_splitk_slots]usize {
+) [63 + v5_splitk_slots]usize {
     const sh = Qwen4ShardingPlan.init(mc, tp_world, 0) catch Qwen4ShardingPlan.init(mc, 1, 0) catch unreachable;
     const max_s: usize = @max(max_active_seqs, 1);
     const max_split_toks: usize = @max(@min(max_m, max_s * 4), 4);
@@ -723,6 +730,7 @@ pub fn computeScratchSizesTp(
         hi2_v5.V5_SPLITK_MAX_ELEMS * 4,
         hi2_v5.V5_SPLITK_MAX_ELEMS * 4,
         hi2_v5.V5_SPLITK_MAX_ELEMS * 4,
+        4 * 1024 * 1024, // dense_sk_partial
         @max(top_k, 8) * 4,
         @max(top_k, 8) * 4,
     };
@@ -847,6 +855,7 @@ pub const Qwen4Scratch = struct {
     argmax_tp_val: arena_mod.VramSlice,
     argmax_tp_idx: arena_mod.VramSlice,
     v5_splitk_partials: [v5_splitk_slots]arena_mod.VramSlice,
+    dense_sk_partial: arena_mod.VramSlice,
     pred_rids: arena_mod.VramSlice,
     pred_rwts: arena_mod.VramSlice,
 };
@@ -948,4 +957,8 @@ test "computeWeightVramBytesTp reserves per-expert metadata for TP MoE shards" {
         (8 * 1024 * 1024 + 65536 + 256 + 256 * @sizeOf(abi.Hix2Hi2V5Desc) + 256);
     try std.testing.expect(tp2 > naive_tp2);
     try std.testing.expect(tp2 >= naive_tp2 + 256 * (16384 + 2048));
+}
+
+test {
+    _ = dense_gemm;
 }

@@ -5,8 +5,10 @@
 
 using D128x128 = hix2_gemm_detail::GemmDesign<128, 128, 32, 8, 16, 2, 0, 8, true, 1>;
 using D64x128  = hix2_gemm_detail::GemmDesign<64, 128, 64, 8, 8, 2, 0, 0, true, 0>;
+using D64x64   = hix2_gemm_detail::GemmDesign<64, 64, 64, 8, 4, 2, 0, 0, true, 0>;
+using D32x64   = hix2_gemm_detail::GemmDesign<32, 64, 64, 4, 4, 2, 0, 0, true, 0>;
 
-template <class P>
+template <class P, bool SplitK = false>
 __device__ __forceinline__ void dense_gemm_impl(const Hix2DenseGemmArgs& p) {
     const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
     uint32_t s = 0u;
@@ -44,13 +46,27 @@ __device__ __forceinline__ void dense_gemm_impl(const Hix2DenseGemmArgs& p) {
         tn = (lb % per_group) / gsz;
     }
 
+    int kt0 = 0;
+    int kt1 = -1;
+    uint64_t out_va = sg.out_va;
+    bool out_f32 = (sg.out_f32 != 0u);
+    if constexpr (SplitK) {
+        const int split_k = static_cast<int>(gridDim.y);
+        const int z = static_cast<int>(blockIdx.y);
+        const int nk_total = (K + P::BK - 1) / P::BK;
+        kt0 = (z * nk_total) / split_k;
+        kt1 = ((z + 1) * nk_total) / split_k;
+        out_va = sg.out_va + static_cast<uint64_t>(z) * static_cast<uint64_t>(M) * static_cast<uint64_t>(ldo) * sizeof(float);
+        out_f32 = true;
+    }
+
     const hix2_gemm_detail::DenseGemmStoreEpilogue ep{
-        reinterpret_cast<G_PTR(float)>(sg.out_va),
-        reinterpret_cast<G_PTR(uint16_t)>(sg.out_va),
+        reinterpret_cast<G_PTR(float)>(out_va),
+        reinterpret_cast<G_PTR(uint16_t)>(out_va),
         ldo,
-        sg.out_f32 != 0u,
+        out_f32,
     };
-    hix2_gemm_detail::hix2_dense_gemm_run<P, true>(M, N, K, lda, ldw, tm, tn, sg.x_va, sg.w_va, ep);
+    hix2_gemm_detail::hix2_dense_gemm_run<P, true>(M, N, K, lda, ldw, tm, tn, sg.x_va, sg.w_va, ep, kt0, kt1);
 }
 
 extern "C" __global__ __launch_bounds__(D128x128::T)
@@ -61,4 +77,52 @@ void hix2_dense_gemm_128x128(Hix2DenseGemmArgs p) {
 extern "C" __global__ __launch_bounds__(D64x128::T)
 void hix2_dense_gemm_64x128(Hix2DenseGemmArgs p) {
     dense_gemm_impl<D64x128>(p);
+}
+
+extern "C" __global__ __launch_bounds__(D64x64::T)
+void hix2_dense_gemm_64x64(Hix2DenseGemmArgs p) {
+    dense_gemm_impl<D64x64>(p);
+}
+
+extern "C" __global__ __launch_bounds__(D32x64::T)
+void hix2_dense_gemm_32x64(Hix2DenseGemmArgs p) {
+    dense_gemm_impl<D32x64>(p);
+}
+
+extern "C" __global__ __launch_bounds__(D64x64::T)
+void hix2_dense_gemm_64x64_sk(Hix2DenseGemmArgs p) {
+    dense_gemm_impl<D64x64, true>(p);
+}
+
+extern "C" __global__ __launch_bounds__(D32x64::T)
+void hix2_dense_gemm_32x64_sk(Hix2DenseGemmArgs p) {
+    dense_gemm_impl<D32x64, true>(p);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_dense_gemm_sk_reduce(hix2_gemm_detail::Hix2DenseGemmSkReduceArgs args) {
+    const uint32_t col = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    const uint32_t m = static_cast<uint32_t>(blockIdx.y);
+    if (col >= args.n_rows || m >= args.m_tokens) return;
+
+    G_CPTR(float) part = reinterpret_cast<G_CPTR(float)>(args.partial_va);
+    const uint64_t plane_stride = static_cast<uint64_t>(args.m_tokens) * args.n_rows;
+    const uint64_t elem_off = static_cast<uint64_t>(m) * args.n_rows + col;
+
+    float acc = 0.0f;
+    for (uint32_t z = 0u; z < args.split_k; ++z) {
+        acc += part[static_cast<uint64_t>(z) * plane_stride + elem_off];
+    }
+
+    if (args.apply_silu_scale != 0u) {
+        const float v = hix2_round_f16_f(acc) * args.inv_scale;
+        acc = v / (1.0f + hw_exp2_f32(-v * HIX2_LOG2E));
+    }
+
+    const uint64_t out_off = static_cast<uint64_t>(m) * args.ldo + col;
+    if (args.out_f32 != 0u) {
+        reinterpret_cast<G_PTR(float)>(args.out_va)[out_off] = acc;
+    } else {
+        reinterpret_cast<G_PTR(uint16_t)>(args.out_va)[out_off] = hix2_f2h_bits(acc);
+    }
 }
