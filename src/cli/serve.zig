@@ -543,6 +543,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .avail_scratch_vram = q4_rem_vram,
         .scratch_base_bytes = q4_base_scratch,
         .scratch_bytes_per_tok = q4_per_tok_scratch,
+        .max_chunk_cap = 768,
+        .cu_tok_mult = 11,
     });
     var q4_eng = try qwen4_runner.Qwen4Engine.initFromPackTp(c.allocator, c.io, c.device, c.q, opts.sig, c.hsaco_dir, c.mem_kind, pfp, .{
         .max_seq_len = q4_max_seq,
@@ -1154,4 +1156,5 @@ test {
     std.testing.refAllDecls(chunk_policy);
     std.testing.refAllDecls(continuous_batch);
     std.testing.refAllDecls(lfm3_engine);
+    std.testing.refAllDecls(qwen4_runner.Qwen4Engine);
 }

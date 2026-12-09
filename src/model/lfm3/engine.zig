@@ -713,8 +713,7 @@ pub const Lfm3Engine = struct {
         var ts0: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts0);
         if (pf_opt) |pf| {
-            const mixed_cap = @min(@as(usize, self.cfg.max_chunk), self.mixed_policy.mixedTotalCap(n));
-            const avail: usize = mixed_cap -| n;
+            const avail: usize = self.mixed_policy.prefillBudget(n);
             pf_chunk = computePrefillChunkLen(pf, avail);
             pf_is_last = pf.processed_pos + pf_chunk == pf.prompt_len;
             pf_want_tok = pf_is_last and pf.sampling.max_tokens > 0;
@@ -810,9 +809,9 @@ pub const Lfm3Engine = struct {
         const dec_before = self.total_decode_steps;
         const pf_tok_before = self.total_prefill_tokens_computed;
         const had_decode = (nb > 0);
-        const mixed_cap = @min(@as(usize, self.cfg.max_chunk), self.mixed_policy.mixedTotalCap(nb));
+        const pf_budget = self.mixed_policy.prefillBudget(nb);
         var pf_idx: usize = 0;
-        if (nb > 0 and npf > 0 and mixed_cap > nb) {
+        if (nb > 0 and npf > 0 and pf_budget > 0) {
             // Fuse the decode batch with the first prefill slot's chunk in one backbone pass.
             try self.runDecodeAndOptionalPrefill(batch[0..nb], pf_slots[0], false);
             pf_idx = 1;

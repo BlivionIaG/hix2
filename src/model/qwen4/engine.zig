@@ -269,8 +269,11 @@ pub const Qwen4Engine = struct {
             .cu_count = cu_count,
             .tp_world = tp_world,
             .tile_bm = 32,
-            .fast_path_max_m = 32,
+            .min_fast_m = 64,
+            .init_fast_m = 128,
+            .fast_path_max_m = 128,
             .max_chunk = eff_cfg.max_chunk,
+            .target_mixed_itl_ms = 78.0,
         });
         var mixed_override: u32 = if (eff_cfg.mixed_prefill_chunk > 0)
             @min(@max(eff_cfg.mixed_prefill_chunk, 1), eff_cfg.max_chunk)
@@ -1672,7 +1675,7 @@ pub const Qwen4Engine = struct {
         return true;
     }
 
-    fn nextPrefillCheckpoint(self: *const Qwen4Engine, sl: *const types.Qwen4SeqSlot) ?usize {
+    fn nextPrefillCheckpoint(self: *const Qwen4Engine, sl: *const types.Qwen4SeqSlot, is_mixed: bool) ?usize {
         if (sl.vis_emb.len > 0 or sl.mrope_pos.len > 0 or sl.rope_delta != 0) return null;
         if (sl.prompt_len <= RadixMod.BLOCK_SIZE) return null;
         const end_boundary = ((sl.prompt_len - 1) / RadixMod.BLOCK_SIZE) * RadixMod.BLOCK_SIZE;
@@ -1681,10 +1684,10 @@ pub const Qwen4Engine = struct {
         const stride: usize = @max(@as(usize, 2048), 4 * @as(usize, self.cfg.max_chunk));
         var best: usize = end_boundary;
         const next_stride = ((sl.processed_pos / stride) + 1) * stride;
-        if (next_stride > sl.processed_pos and next_stride < best) best = next_stride;
-        if (sl.prompt_len > 512) {
-            const t512 = ((sl.prompt_len - 512) / 256) * 256;
-            if (t512 > sl.processed_pos and t512 < best) best = t512;
+        if (next_stride > sl.processed_pos and next_stride < best) {
+            if (!is_mixed or (next_stride - sl.processed_pos) > 32) {
+                best = next_stride;
+            }
         }
         if (sl.prompt_len > 256) {
             const t256 = ((sl.prompt_len - 256) / 256) * 256;
@@ -1704,7 +1707,6 @@ pub const Qwen4Engine = struct {
         }
         const stride: usize = @max(@as(usize, 2048), 4 * @as(usize, self.cfg.max_chunk));
         if (sl.processed_pos % stride == 0) return true;
-        if (sl.prompt_len > 512 and sl.processed_pos == ((sl.prompt_len - 512) / 256) * 256) return true;
         if (sl.prompt_len > 256 and sl.processed_pos == ((sl.prompt_len - 256) / 256) * 256) return true;
         return false;
     }
@@ -2040,7 +2042,7 @@ pub const Qwen4Engine = struct {
             if (budget == 0) break;
             if (sl.mrope_pos.len > 0) has_mm_prefill = true;
             var target_end: usize = sl.prompt_len;
-            if (self.nextPrefillCheckpoint(sl)) |cp| {
+            if (self.nextPrefillCheckpoint(sl, n_decode > 0)) |cp| {
                 if (cp > sl.processed_pos and cp < target_end) target_end = cp;
             }
             const rem = target_end - sl.processed_pos;
@@ -2106,6 +2108,7 @@ pub const Qwen4Engine = struct {
             return false;
         }
 
+        const had_inflight_prefill = self.chunk_inflight[0] or self.chunk_inflight[1];
         var ts0: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts0);
         try self.forwardBatch(self.batch_items[0..n_batch], self.host_batch_out_toks[0..n_batch]);
@@ -2116,7 +2119,7 @@ pub const Qwen4Engine = struct {
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts1);
         const step_ns: i128 = (@as(i128, ts1.sec) - @as(i128, ts0.sec)) * 1_000_000_000 +
             (@as(i128, ts1.nsec) - @as(i128, ts0.nsec));
-        if (step_ns > 0) {
+        if (step_ns > 0 and !(n_decode > 0 and had_inflight_prefill)) {
             self.mixed_policy.observeStep(n_decode, pf_toks_this_step, @as(f64, @floatFromInt(step_ns)) / 1.0e6);
         }
 
@@ -2353,3 +2356,36 @@ pub const Qwen4Engine = struct {
         return backend_mod.EngineBackend.from(@This(), self);
     }
 };
+
+test "Qwen4Engine.nextPrefillCheckpoint preserves t256/end_boundary and avoids mixed tiny stride splits" {
+    var eng: Qwen4Engine = undefined;
+    eng.cfg = .{ .max_chunk = 576 };
+
+    var sl: types.Qwen4SeqSlot = .{
+        .slot_idx = 0,
+        .in_use = true,
+        .prompt_len = 3998,
+        .processed_pos = 0,
+        .ple_conv_state = &.{},
+        .gdn_conv_state = &.{},
+        .gdn_rec_state = &.{},
+        .qsa_idx_k_ring = &.{},
+        .qsa_idx_k_comp = &.{},
+    };
+    // stride = max(2048, 4 * 576) = 2304
+    try std.testing.expectEqual(@as(?usize, 2304), eng.nextPrefillCheckpoint(&sl, false));
+
+    // When mixed and stride is <= 32 tokens away, skip stride split and advance to t256 (3584)
+    sl.processed_pos = 2270;
+    try std.testing.expectEqual(@as(?usize, 2304), eng.nextPrefillCheckpoint(&sl, true));
+    sl.processed_pos = 2272;
+    try std.testing.expectEqual(@as(?usize, 3584), eng.nextPrefillCheckpoint(&sl, true));
+
+    // t256 is preserved (critical for multi-turn agentic radix hits) and end_boundary=3984
+    sl.processed_pos = 2304;
+    try std.testing.expectEqual(@as(?usize, 3584), eng.nextPrefillCheckpoint(&sl, false));
+    sl.processed_pos = 3584;
+    try std.testing.expectEqual(@as(?usize, 3984), eng.nextPrefillCheckpoint(&sl, false));
+    sl.processed_pos = 3984;
+    try std.testing.expectEqual(@as(?usize, null), eng.nextPrefillCheckpoint(&sl, false));
+}

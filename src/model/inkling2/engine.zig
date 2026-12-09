@@ -2520,9 +2520,9 @@ pub const ContinuousBatchEngine = struct {
         const pref_si_opt = self.firstPrefillSlot();
 
         // Ragged prefill + decode fusion when both active decode slots and a waiting prefill chunk coexist.
-        const mixed_cap = @min(self.p_ws.max_chunk, self.mixed_policy.mixedTotalCap(n_dec));
+        const max_p = @min(self.p_ws.max_chunk -| n_dec, self.mixed_policy.prefillBudget(n_dec));
         const can_ragged = (n_dec > 0) and (pref_si_opt != null) and
-            (mixed_cap > n_dec) and (n_dec <= self.b_ws.max_batch) and
+            (max_p > 0) and (n_dec <= self.b_ws.max_batch) and
             (self.bk.sconv_res_f32 != null) and
             (self.p3_k.moe_weighted_sum_f32 != null) and
             (self.p3_k.sconv_residual_f32 != null) and
@@ -2534,7 +2534,6 @@ pub const ContinuousBatchEngine = struct {
             if (psl.next_snap_checkpoint > psl.prefill_cursor and psl.next_snap_checkpoint < target_end) {
                 target_end = psl.next_snap_checkpoint;
             }
-            const max_p = mixed_cap - n_dec;
             const cur_m = @min(max_p, target_end - psl.prefill_cursor);
             if (cur_m > 0) {
                 const prem_before = self.total_preemptions;
