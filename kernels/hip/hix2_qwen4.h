@@ -1597,32 +1597,25 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_prefill_core_impl(
                     hix2_qwen4_dequant_i8x8_to_fp16x8_hilo(b, m, hi_v, lo_out);
                     return hi_v;
                 };
-                const uint32_t ka0 = 2u * tp;
-                v4u32 va0_lo, va1_lo, vb0_lo, vb1_lo;
-                const v4u32 va0 = load_v_half_hilo(ka0, va0_lo);
-                const v4u32 va1 = load_v_half_hilo(ka0 + 1u, va1_lo);
-                const v4u32 vb0 = load_v_half_hilo(16u + ka0, vb0_lo);
-                const v4u32 vb1 = load_v_half_hilo(16u + ka0 + 1u, vb1_lo);
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const uint32_t d0 = cc * 8u + static_cast<uint32_t>(j) * 2u;
-                    *reinterpret_cast<uint32_t*>(&sKV.sVt_half[d0 * kVtStride + 2u * tp]) =
-                        __builtin_amdgcn_perm(va1[j], va0[j], 0x05040100u);
-                    *reinterpret_cast<uint32_t*>(&sKV.sVt_half[(d0 + 1u) * kVtStride + 2u * tp]) =
-                        __builtin_amdgcn_perm(va1[j], va0[j], 0x07060302u);
-                    *reinterpret_cast<uint32_t*>(&sKV.sVt_half[d0 * kVtStride + 16u + 2u * tp]) =
-                        __builtin_amdgcn_perm(vb1[j], vb0[j], 0x05040100u);
-                    *reinterpret_cast<uint32_t*>(&sKV.sVt_half[(d0 + 1u) * kVtStride + 16u + 2u * tp]) =
-                        __builtin_amdgcn_perm(vb1[j], vb0[j], 0x07060302u);
+                #pragma nounroll
+                for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                    const uint32_t col_off = sub * 16u + 2u * tp;
+                    v4u32 v0_lo, v1_lo;
+                    const v4u32 v0 = load_v_half_hilo(col_off, v0_lo);
+                    const v4u32 v1 = load_v_half_hilo(col_off + 1u, v1_lo);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t d0 = cc * 8u + static_cast<uint32_t>(j) * 2u;
+                        *reinterpret_cast<uint32_t*>(&sKV.sVt_half[d0 * kVtStride + col_off]) =
+                            __builtin_amdgcn_perm(v1[j], v0[j], 0x05040100u);
+                        *reinterpret_cast<uint32_t*>(&sKV.sVt_half[(d0 + 1u) * kVtStride + col_off]) =
+                            __builtin_amdgcn_perm(v1[j], v0[j], 0x07060302u);
 
-                    *reinterpret_cast<uint32_t*>(&sKV.sVt_half_lo[d0 * kVtStride + 2u * tp]) =
-                        __builtin_amdgcn_perm(va1_lo[j], va0_lo[j], 0x05040100u);
-                    *reinterpret_cast<uint32_t*>(&sKV.sVt_half_lo[(d0 + 1u) * kVtStride + 2u * tp]) =
-                        __builtin_amdgcn_perm(va1_lo[j], va0_lo[j], 0x07060302u);
-                    *reinterpret_cast<uint32_t*>(&sKV.sVt_half_lo[d0 * kVtStride + 16u + 2u * tp]) =
-                        __builtin_amdgcn_perm(vb1_lo[j], vb0_lo[j], 0x05040100u);
-                    *reinterpret_cast<uint32_t*>(&sKV.sVt_half_lo[(d0 + 1u) * kVtStride + 16u + 2u * tp]) =
-                        __builtin_amdgcn_perm(vb1_lo[j], vb0_lo[j], 0x07060302u);
+                        *reinterpret_cast<uint32_t*>(&sKV.sVt_half_lo[d0 * kVtStride + col_off]) =
+                            __builtin_amdgcn_perm(v1_lo[j], v0_lo[j], 0x05040100u);
+                        *reinterpret_cast<uint32_t*>(&sKV.sVt_half_lo[(d0 + 1u) * kVtStride + col_off]) =
+                            __builtin_amdgcn_perm(v1_lo[j], v0_lo[j], 0x07060302u);
+                    }
                 }
                 __syncthreads();
 
@@ -1641,12 +1634,11 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_prefill_core_impl(
                             const v4u32 v_lo = *reinterpret_cast<const v4u32*>(&sKV.sVt_half[d_row * kVtStride + ki * 16u]);
                             const v4u32 v_hi = *reinterpret_cast<const v4u32*>(&sKV.sVt_half[d_row * kVtStride + ki * 16u + 8u]);
                             const hix2_f16x16 v_frag = hix2_wmma_pack_f16x16(v_lo, v_hi);
+                            o_acc[ni] = hix2_wmma_f32_f16(p_frag, v_frag, o_acc[ni]);
+                            o_acc[ni] = hix2_wmma_f32_f16(plo_frag, v_frag, o_acc[ni]);
                             const v4u32 vlo_lo = *reinterpret_cast<const v4u32*>(&sKV.sVt_half_lo[d_row * kVtStride + ki * 16u]);
                             const v4u32 vlo_hi = *reinterpret_cast<const v4u32*>(&sKV.sVt_half_lo[d_row * kVtStride + ki * 16u + 8u]);
-                            const hix2_f16x16 vlo_frag = hix2_wmma_pack_f16x16(vlo_lo, vlo_hi);
-                            o_acc[ni] = hix2_wmma_f32_f16(p_frag, v_frag, o_acc[ni]);
-                            o_acc[ni] = hix2_wmma_f32_f16(p_frag, vlo_frag, o_acc[ni]);
-                            o_acc[ni] = hix2_wmma_f32_f16(plo_frag, v_frag, o_acc[ni]);
+                            o_acc[ni] = hix2_wmma_f32_f16(p_frag, hix2_wmma_pack_f16x16(vlo_lo, vlo_hi), o_acc[ni]);
                             __builtin_amdgcn_sched_barrier(0);
                         }
                     }
@@ -1722,9 +1714,12 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_prefill_core_impl(
                 return hi_v;
             }
         };
-        v4u32 va0_lo = {0u, 0u, 0u, 0u}, vb0_lo = {0u, 0u, 0u, 0u};
-        const v4u32 va0 = load_v_half(m_v, 0u, va0_lo);
-        const v4u32 vb0 = load_v_half(m_v + 16u, 0u, vb0_lo);
+        v4u32 va0 = {0u, 0u, 0u, 0u}, vb0 = {0u, 0u, 0u, 0u};
+        if constexpr (IsFp16) {
+            v4u32 va0_lo_unused = {0u, 0u, 0u, 0u}, vb0_lo_unused = {0u, 0u, 0u, 0u};
+            va0 = load_v_half(m_v, 0u, va0_lo_unused);
+            vb0 = load_v_half(m_v + 16u, 0u, vb0_lo_unused);
+        }
 
         // QK^T via fdot2: 16 half-waves x 2 rows, 16 lanes x 2 keys (kg, kg+16)
         float sacc[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
@@ -1774,11 +1769,11 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_prefill_core_impl(
         }
         __syncthreads(); // All waves finished reading sK/sK_lo before unioned sV/sV_lo write
 
-        // Load second half of V (dims 128..255) and store both halves into sV[16][264] (+ sV_lo for INT8)
-        v4u32 va1_lo = {0u, 0u, 0u, 0u}, vb1_lo = {0u, 0u, 0u, 0u};
-        const v4u32 va1 = load_v_half(m_v, 1u, va1_lo);
-        const v4u32 vb1 = load_v_half(m_v + 16u, 1u, vb1_lo);
-        {
+        if constexpr (IsFp16) {
+            // Load second half of V (dims 128..255) and store both halves into sV[16][264]
+            v4u32 va1_lo_unused = {0u, 0u, 0u, 0u}, vb1_lo_unused = {0u, 0u, 0u, 0u};
+            const v4u32 va1 = load_v_half(m_v, 1u, va1_lo_unused);
+            const v4u32 vb1 = load_v_half(m_v + 16u, 1u, vb1_lo_unused);
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 sV[m_v * kQKStride + kg * 8u + 2u * static_cast<uint32_t>(j)] =
@@ -1789,15 +1784,24 @@ __device__ __forceinline__ void hix2_qwen4_qsa_attn_prefill_core_impl(
                     __builtin_amdgcn_perm(vb1[j], va1[j], 0x05040100u);
                 sV[m_v * kQKStride + 128u + kg * 8u + 2u * static_cast<uint32_t>(j) + 1u] =
                     __builtin_amdgcn_perm(vb1[j], va1[j], 0x07060302u);
-                if constexpr (!IsFp16) {
-                    sV_lo[m_v * kQKStride + kg * 8u + 2u * static_cast<uint32_t>(j)] =
-                        __builtin_amdgcn_perm(vb0_lo[j], va0_lo[j], 0x05040100u);
-                    sV_lo[m_v * kQKStride + kg * 8u + 2u * static_cast<uint32_t>(j) + 1u] =
-                        __builtin_amdgcn_perm(vb0_lo[j], va0_lo[j], 0x07060302u);
-                    sV_lo[m_v * kQKStride + 128u + kg * 8u + 2u * static_cast<uint32_t>(j)] =
-                        __builtin_amdgcn_perm(vb1_lo[j], va1_lo[j], 0x05040100u);
-                    sV_lo[m_v * kQKStride + 128u + kg * 8u + 2u * static_cast<uint32_t>(j) + 1u] =
-                        __builtin_amdgcn_perm(vb1_lo[j], va1_lo[j], 0x07060302u);
+            }
+        } else {
+            #pragma nounroll
+            for (uint32_t half_d = 0u; half_d < 2u; ++half_d) {
+                v4u32 vh0_lo = {0u, 0u, 0u, 0u}, vh1_lo = {0u, 0u, 0u, 0u};
+                const v4u32 vh0 = load_v_half(m_v, half_d, vh0_lo);
+                const v4u32 vh1 = load_v_half(m_v + 16u, half_d, vh1_lo);
+                const uint32_t d_base = half_d * 128u + kg * 8u;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    sV[m_v * kQKStride + d_base + 2u * static_cast<uint32_t>(j)] =
+                        __builtin_amdgcn_perm(vh1[j], vh0[j], 0x05040100u);
+                    sV[m_v * kQKStride + d_base + 2u * static_cast<uint32_t>(j) + 1u] =
+                        __builtin_amdgcn_perm(vh1[j], vh0[j], 0x07060302u);
+                    sV_lo[m_v * kQKStride + d_base + 2u * static_cast<uint32_t>(j)] =
+                        __builtin_amdgcn_perm(vh1_lo[j], vh0_lo[j], 0x05040100u);
+                    sV_lo[m_v * kQKStride + d_base + 2u * static_cast<uint32_t>(j) + 1u] =
+                        __builtin_amdgcn_perm(vh1_lo[j], vh0_lo[j], 0x07060302u);
                 }
             }
         }
