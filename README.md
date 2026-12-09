@@ -30,12 +30,13 @@ flowchart LR
 | Model | Modalities | GPU Serve | CPU Diagnostics |
 |---|---|---|---|
 | **Inkling-2-Mini** (`HI2 v4.1` + DSpark) | Text, Image, MJPEG | 1–8 GPUs (`TP=1, 2, 4` P2P) | — |
-| **Qwen4** (`HI2 v5` + Vision) | Text, Image, MJPEG | 1, 2, or 4 GPUs | — |
+| **Qwen4** (`HI2 v5` / `v6.0` + Vision) | Text, Image, MJPEG | 1, 2, or 4 GPUs | — |
 | **LFM3-Omni** | Text, Image, Video, Audio, Speech | 1 GPU | `test` / `bench` |
 | **Vektor-1** | Text self-test | — | `test vektor1` |
 
 - **RDNA2 (qualified):** `gfx1030`–`gfx1036` — verified on Radeon PRO V620 (`TP=1, 2, 4`, VCN 3.0).
 - **RDNA3 (experimental):** `gfx1100`–`gfx1103` — verified on RX 7900 XTX (WMMA prefill/ViT, VCN 4.0).
+- **Observability:** Opt-in `--profile <step|phase|full>` + `/debug/profile` JSON telemetry and 13-probe zero-overhead eBPF KFD/vmscan watchdog (`0.00%` impact when `off`).
 - **Host OS:** Linux `x86_64` with `/dev/kfd`, `/dev/dri`, and `RLIMIT_MEMLOCK=unlimited`.
 - **Build deps:** Zig `0.17.1`, AMDGPU LLVM/clang toolchain, Python 3.
 
@@ -93,10 +94,10 @@ Verified with `0B` register scratch, `0 ms` KFD evictions, and no ROCm libraries
 
 | Workload | V620 (`gfx1030`) | RX 7900 XTX (`gfx1100`) | Notes |
 |---|---:|---:|---|
-| **Qwen4-35B-A3B (`HI2 v5 4bpw`)** decode `c=1` (`T=0`) | **`88.1 tok/s`** (`11.35 ms/tok`) | **`161.2 tok/s`** (`6.20 ms/tok`) | `PR #73` (`f15815c`), `0/34` diffs, `evicted=0 ms` (pre-#64: `62.07` / `83.18`) |
-| **Qwen4-35B-A3B (`4bpw`)** cold prefill `4K / 16K / 32K` | **`2,388 / 2,210 / 2,144 tok/s`** (`1.67s / 7.19s / 14.84s` TTFT) | **`4,295 / 3,938 / 3,782 tok/s`** (`0.93s / 4.04s / 8.41s` TTFT) | `int8` KV, `+65–75%` vs pre-Wave-1 (`V620`) |
-| **Qwen4-35B-A3B (`4bpw`)** warm Radix `16K` | **`0.175s` TTFT** (`92,034 tok/s` eff) | **`0.106s` TTFT** (`152,278 tok/s` eff) | `15,872+256` tokens, `int8` KV |
-| **Qwen4-35B-A3B (`4bpw`)** serve `warm4k c=2 / c=4` | **`108.0 / 175.8 tok/s`** | **`182.0 / 289.0 tok/s`** | `int8` KV, `2dec_4k+1cold_4k stalls=0` |
+| **Qwen4-35B-A3B (`HI2 v5 4bpw`)** decode `c=1` (`T=0`) | **`87.9 tok/s`** (`11.38 ms/tok`; `14.18 ms/tok` `NO_MEGA`) | **`160.7 tok/s`** (`6.22 ms/tok`; `8.47 ms/tok` `NO_MEGA`) | `PR #77` (`093556f`), `0/34` diffs, `evicted=0 ms` (pre-#64: `62.07` / `83.18`) |
+| **Qwen4-35B-A3B (`4bpw`)** cold prefill `4K / 16K / 32K` | **`2,910 / 2,744 / 2,712 tok/s`** (`1.37s / 5.79s / 11.73s` TTFT) | **`5,963 / 5,527 / 5,347 tok/s`** (`0.67s / 2.88s / 5.95s` TTFT) | `Wave 2` (`093556f`), `int8` KV, `+21.8–26.5%` V620 / `+38.8–41.4%` XTX vs Wave 1 (`2.1–2.4x` vs pre-Wave-1) |
+| **Qwen4-35B-A3B (`4bpw`)** warm Radix `16K` | **`0.148s` TTFT** (`108,685 tok/s` eff) | **`0.085s` TTFT** (`190,845 tok/s` eff) | `15,872+256` tokens, `int8` KV |
+| **Qwen4-35B-A3B (`4bpw`)** serve `warm4k c=2 / c=4` agg | **`109.6 / 185.6 tok/s`** (`18.65 / 36.56 ms` p95) | **`185.9 / 309.5 tok/s`** (`10.87 / 15.17 ms` p95) | `int8` KV; mixed `1dec/2dec` prefill **`1,382 / 1,329`** V620 (`2.5x`) & **`3,073 / 3,006 tok/s`** XTX (`3.4x`) |
 | **Qwen4-35B-A3B (`4bpw`)** decode `int8` KV `4K / 98K` | `57.55` / `52.56 tok/s` | `76.79` / `69.49 tok/s` | pre-#64 baseline (`T=0`), `0/34` diffs |
 | **Inkling-2-Mini (`3.5bpw`)** decode `L=512` `T=0.7` | `56.71 tok/s` | `97.75 tok/s` | `42.03` / `64.04 tok/s` at `98K` `int8` KV |
 | **Inkling-2-Mini (`3.5bpw`)** `TP=1 / 2 / 4` `2K` | `44.2` / `52.1` / `57.8 tok/s` | — | `24.1` / `13.0` / `7.4 GiB` per GPU |
