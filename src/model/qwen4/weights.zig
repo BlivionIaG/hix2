@@ -1840,7 +1840,7 @@ pub fn initRankResources(
     errdefer if (vram_snap_opt) |*vs| vs.deinit(device);
 
     const max_s: usize = @max(cfg.max_active_seqs, 1);
-    const max_split_toks: usize = @max(@min(max_m, max_s * 4), 4);
+    const max_split_toks: usize = @max(@min(max_m, @max(max_s * 4, 32)), 4);
     const num_ple_slices: usize = @max(@as(usize, 1), weights.num_ple_layers);
     const ple_emb_dim: usize = @max(H, @as(usize, @intCast(mc.ple_embed_dim)));
     const qsa_score_stride = max_seq / i_comp + 1;

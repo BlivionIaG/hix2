@@ -9,6 +9,7 @@ const types = @import("types.zig");
 const weights = @import("weights.zig");
 const qsa_ws = @import("qsa_ws.zig");
 const dense_gemm = @import("../dense_gemm.zig");
+const prefill_heuristics = @import("../prefill_heuristics.zig");
 
 const q_pipe = types.q_pipe;
 const q_par = types.q_par;
@@ -900,6 +901,87 @@ pub fn submitQsaAttnEx(
     return 0;
 }
 
+pub fn submitQsaAttnPrefill(
+    self: anytype,
+    rk: Qwen4RankView,
+    kv_pool_va: u64,
+    block_table_va: u64,
+    sel_blocks_va: u64,
+    sel_counts_va: u64,
+    tok_off: u64,
+    m_tokens: u32,
+    pos_start: u32,
+    seq_len_total: u32,
+    use_sparse_i: u32,
+    max_sel: u32,
+    n_splits: u32,
+    split_off: u32,
+    prefill_threads: u32,
+    opts: hal.DispatchOpts,
+) !void {
+    const mc = &rk.w.mc;
+    const sh = rk.w.sh;
+    const h_q: u32 = sh.h_q_local;
+    const h_kv: u32 = sh.h_kv_local;
+    const D: u32 = mc.head_dim;
+    const i_comp: u32 = mc.indexer_compress_ratio;
+    const attn_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
+    const gx: u32 = (m_tokens + 3) / 4;
+
+    if (n_splits > 1) {
+        const split_ml_tok_bytes: u64 = @as(u64, h_q) * types.qsa_max_splits * 2 * 4;
+        const split_acc_tok_bytes: u64 = @as(u64, h_q) * types.qsa_max_splits * @as(u64, D) * 4;
+        const qsa_split = abi.Hix2Qwen4QsaAttnSplitArgs{
+            .q_va = rk.scratch.qsa_q.va + tok_off * @as(u64, h_q * D) * 2,
+            .kv_pool_va = kv_pool_va,
+            .block_table_va = block_table_va,
+            .sel_blocks_va = sel_blocks_va,
+            .sel_counts_va = sel_counts_va,
+            .partial_ml_va = rk.scratch.qsa_split_ml.va + @as(u64, split_off) * split_ml_tok_bytes,
+            .partial_acc_va = rk.scratch.qsa_split_acc.va + @as(u64, split_off) * split_acc_tok_bytes,
+            .m_tokens = m_tokens,
+            .pos_start = pos_start,
+            .seq_len_total = seq_len_total,
+            .num_q_heads = h_q,
+            .num_kv_heads = h_kv,
+            .head_dim = D,
+            .block_size = 16,
+            .compress_ratio = i_comp,
+            .max_sel_blocks = max_sel,
+            .use_sparse = use_sparse_i,
+            .num_splits = n_splits,
+            .attn_scale = attn_scale_qsa,
+            .kv_mode = @backingInt(self.cfg.kv_mode),
+            .pad = 0,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_prefill_split, .{ gx, h_kv, n_splits }, .{ prefill_threads, 1, 1 }, 0, std.mem.asBytes(&qsa_split), null, opts);
+        return;
+    }
+
+    const qaa = abi.Hix2Qwen4QsaAttnArgs{
+        .q_va = rk.scratch.qsa_q.va + tok_off * @as(u64, h_q * D) * 2,
+        .gate_va = rk.scratch.qsa_gate.va + tok_off * @as(u64, h_q * D) * 2,
+        .kv_pool_va = kv_pool_va,
+        .block_table_va = block_table_va,
+        .sel_blocks_va = sel_blocks_va,
+        .sel_counts_va = sel_counts_va,
+        .out_va = rk.scratch.qsa_attn_out.va + tok_off * @as(u64, h_q * D) * 2,
+        .m_tokens = m_tokens,
+        .pos_start = pos_start,
+        .seq_len_total = seq_len_total,
+        .num_q_heads = h_q,
+        .num_kv_heads = h_kv,
+        .head_dim = D,
+        .block_size = 16,
+        .compress_ratio = i_comp,
+        .max_sel_blocks = max_sel,
+        .use_sparse = use_sparse_i,
+        .attn_scale = attn_scale_qsa,
+        .kv_mode = @backingInt(self.cfg.kv_mode),
+    };
+    try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_prefill, .{ gx, h_kv, 1 }, .{ prefill_threads, 1, 1 }, 0, std.mem.asBytes(&qaa), null, opts);
+}
+
 pub fn submitHcDownUp(
     self: anytype,
     rk: Qwen4RankView,
@@ -1592,6 +1674,8 @@ pub fn submitLayerQsa(
     const max_sel: u32 = @max(@as(u32, 1), eff_budget / i_comp);
     const qsa_score_stride: u64 = @as(u64, self.cfg.max_seq_len) / @as(u64, @max(@as(u32, 1), i_comp)) + 1;
     const idx_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(i_d))));
+    const prefill_threads: u32 = if (self.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) 128 else 256;
+    const cu_count: u32 = prefill_heuristics.cuCount(self.device, @intCast(rk.dev_idx));
 
     const k_match_q = v5InputQuantMatches(qw.q, qw.k);
     const k_i8_va = if (k_match_q) rk.scratch.x_i8.va else rk.scratch.aux_x_i8_0.va;
@@ -1639,8 +1723,12 @@ pub fn submitLayerQsa(
             .mrope_len = @intCast(it.sl.mrope_pos.len / 3),
             .rope_delta = it.sl.rope_delta,
         };
-        try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep, .{ len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
-        if (graph_cap) |gc| try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
+        if (len_i > 4 and graph_cap == null and i_h == 4 and i_d == 128) {
+            try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep_prefill, .{ len_i, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
+        } else {
+            try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep, .{ len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
+            if (graph_cap) |gc| try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
+        }
     }
 
     var q3_first = true;
@@ -1656,10 +1744,14 @@ pub fn submitLayerQsa(
         try submitV5Unrot(self, rk, qw.v, rk.scratch.qsa_v.va, m_tot, h_kv * D, false, if (q3_first) q_pipe else q_par);
         q3_first = false;
     }
+    var first_rc = true;
     for (items, 0..) |it, bi| {
         const toff: u64 = self.batch_tok_offs[bi];
         const len_i: u32 = @intCast(it.tokens.len);
         const r_sl = &rk.slots[it.sl.slot_idx];
+        if (len_i > 4 and graph_cap == null and ((it.pos_start + len_i) % i_comp) == 0) {
+            continue;
+        }
         const rc_ipa = abi.Hix2Qwen4QsaIdxPrepArgs{
             .qk_idx_va = rk.scratch.qsa_idx_qk.va + toff * @as(u64, (i_h + 1) * i_d) * 2,
             .q_ln_w_va = qw.idx_q_ln.va,
@@ -1679,7 +1771,8 @@ pub fn submitLayerQsa(
             .mrope_len = @intCast(it.sl.mrope_pos.len / 3),
             .rope_delta = it.sl.rope_delta,
         };
-        try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_ring_commit, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rc_ipa), null, if (q3_first and bi == 0) q_pipe else q_par);
+        try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_ring_commit, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rc_ipa), null, if (q3_first and first_rc) q_pipe else q_par);
+        first_rc = false;
         if (graph_cap) |gc| try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
     }
 
@@ -1740,11 +1833,64 @@ pub fn submitLayerQsa(
                     .max_sel_blocks = max_sel,
                     .idx_scale = idx_scale_qsa,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_par);
-                if (graph_cap) |gc| {
-                    try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), .pos_u32);
-                    try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
+                if (len_i > 4 and graph_cap == null and i_d == 128 and i_h <= 8) {
+                    const n_vis_max: u32 = @min(seq_len_total_i / i_comp, (it.pos_start + len_i) / i_comp);
+                    if (n_vis_max > max_sel) {
+                        try self.device.submitKernelEx(
+                            rk.q,
+                            rk.k.qsa_idx_score_gemm,
+                            .{ (n_vis_max + 63) / 64, (len_i + 15) / 16, 1 },
+                            .{ prefill_threads, 1, 1 },
+                            0,
+                            std.mem.asBytes(&tka),
+                            null,
+                            q_par,
+                        );
+                    }
+                } else {
+                    try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_topk, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, q_par);
+                    if (graph_cap) |gc| {
+                        try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), .pos_u32);
+                        try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "seq_len_total"), .seq_len_u32);
+                    }
                 }
+            }
+        }
+
+        if (graph_cap == null and i_d == 128 and i_h <= 8) {
+            var first_topk_sel = true;
+            for (items, 0..) |it, bi| {
+                const toff: u64 = self.batch_tok_offs[bi];
+                const len_i: u32 = @intCast(it.tokens.len);
+                const seq_len_total_i: u32 = it.pos_start + len_i;
+                if (len_i <= 4 or seq_len_total_i <= eff_budget) continue;
+                const r_sl = &rk.slots[it.sl.slot_idx];
+                const tka = abi.Hix2Qwen4QsaIdxTopkArgs{
+                    .q_idx_va = rk.scratch.qsa_idx_q.va + toff * @as(u64, i_h * i_d) * 2,
+                    .k_comp_va = r_sl.qsa_idx_k_comp[lw.sub_idx].va,
+                    .scores_scratch_va = rk.scratch.qsa_scores.va + toff * qsa_score_stride * 4,
+                    .sel_blocks_va = rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4,
+                    .sel_counts_va = rk.scratch.qsa_sel_counts.va + toff * 4,
+                    .m_tokens = len_i,
+                    .pos_start = it.pos_start,
+                    .seq_len_total = seq_len_total_i,
+                    .idx_n_heads = i_h,
+                    .idx_head_dim = i_d,
+                    .compress_ratio = i_comp,
+                    .max_sel_blocks = max_sel,
+                    .idx_scale = idx_scale_qsa,
+                };
+                try self.device.submitKernelEx(
+                    rk.q,
+                    rk.k.qsa_idx_topk_select,
+                    .{ len_i, 1, 1 },
+                    .{ 256, 1, 1 },
+                    0,
+                    std.mem.asBytes(&tka),
+                    null,
+                    if (first_topk_sel) q_pipe else q_par,
+                );
+                first_topk_sel = false;
             }
         }
 
@@ -1752,6 +1898,7 @@ pub fn submitLayerQsa(
         var split_cnts: [128]u32 = undefined;
         var split_tok_cursor: u32 = 0;
         var any_split = false;
+        var first_attn = true;
 
         for (items, 0..) |it, bi| {
             const toff: u64 = self.batch_tok_offs[bi];
@@ -1761,7 +1908,166 @@ pub fn submitLayerQsa(
             const qsa_bt_va = kp.block_table_slices[lw.sub_idx].va +
                 @as(u64, it.sl.slot_idx) * max_blks_per_seq * 4;
             const span_i: u32 = if (use_sparse_i != 0) @min(seq_len_total_i, eff_budget) else seq_len_total_i;
-            const can_split = (len_i <= 4 and span_i >= 128 and bi < split_offs.len and split_tok_cursor + len_i <= self.max_split_toks);
+            const br4_sparse_limit: u32 = if (self.cfg.kv_mode == .fp16) eff_budget *| 8 else eff_budget *| 4;
+
+            if (len_i > 8 and graph_cap == null and h_q == h_kv * 8 and D == 256 and (use_sparse_i == 0 or seq_len_total_i <= br4_sparse_limit)) {
+                const n_splits = prefill_heuristics.computeAttnSplits(
+                    cu_count,
+                    len_i,
+                    4,
+                    h_kv,
+                    span_i,
+                    16,
+                    4,
+                    @intCast(types.qsa_max_splits),
+                );
+                if (n_splits <= 1) {
+                    try submitQsaAttnPrefill(
+                        self,
+                        rk,
+                        qsa_kv_va,
+                        qsa_bt_va,
+                        if (use_sparse_i != 0) rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4 else 0,
+                        if (use_sparse_i != 0) rk.scratch.qsa_sel_counts.va + toff * 4 else 0,
+                        toff,
+                        len_i,
+                        it.pos_start,
+                        seq_len_total_i,
+                        use_sparse_i,
+                        max_sel,
+                        1,
+                        0,
+                        prefill_threads,
+                        if (first_attn) q_pipe else q_par,
+                    );
+                    first_attn = false;
+                    if (bi < split_cnts.len) split_cnts[bi] = 0;
+                } else if (len_i <= self.max_split_toks and bi < split_offs.len) {
+                    if (any_split and split_tok_cursor + len_i > self.max_split_toks) {
+                        var first_red = true;
+                        for (items[0..bi], 0..) |it_r, bi_r| {
+                            if (bi_r >= split_cnts.len or split_cnts[bi_r] == 0) continue;
+                            try submitQsaAttnReduce(
+                                self,
+                                rk,
+                                self.batch_tok_offs[bi_r],
+                                @intCast(it_r.tokens.len),
+                                split_offs[bi_r],
+                                split_cnts[bi_r],
+                                if (first_red) q_pipe else q_par,
+                            );
+                            split_cnts[bi_r] = 0;
+                            first_red = false;
+                        }
+                        split_tok_cursor = 0;
+                        any_split = false;
+                        first_attn = true;
+                    }
+                    try submitQsaAttnPrefill(
+                        self,
+                        rk,
+                        qsa_kv_va,
+                        qsa_bt_va,
+                        if (use_sparse_i != 0) rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4 else 0,
+                        if (use_sparse_i != 0) rk.scratch.qsa_sel_counts.va + toff * 4 else 0,
+                        toff,
+                        len_i,
+                        it.pos_start,
+                        seq_len_total_i,
+                        use_sparse_i,
+                        max_sel,
+                        n_splits,
+                        split_tok_cursor,
+                        prefill_threads,
+                        if (first_attn) q_pipe else q_par,
+                    );
+                    first_attn = false;
+                    split_offs[bi] = split_tok_cursor;
+                    split_cnts[bi] = n_splits;
+                    split_tok_cursor += len_i;
+                    any_split = true;
+                } else {
+                    if (any_split) {
+                        var first_red = true;
+                        for (items[0..bi], 0..) |it_r, bi_r| {
+                            if (bi_r >= split_cnts.len or split_cnts[bi_r] == 0) continue;
+                            try submitQsaAttnReduce(
+                                self,
+                                rk,
+                                self.batch_tok_offs[bi_r],
+                                @intCast(it_r.tokens.len),
+                                split_offs[bi_r],
+                                split_cnts[bi_r],
+                                if (first_red) q_pipe else q_par,
+                            );
+                            split_cnts[bi_r] = 0;
+                            first_red = false;
+                        }
+                        split_tok_cursor = 0;
+                        any_split = false;
+                    }
+                    var sub_off: u32 = 0;
+                    while (sub_off < len_i) {
+                        const sub_m: u32 = @min(len_i - sub_off, self.max_split_toks);
+                        const sub_splits = prefill_heuristics.computeAttnSplits(
+                            cu_count,
+                            sub_m,
+                            4,
+                            h_kv,
+                            span_i,
+                            16,
+                            4,
+                            @intCast(types.qsa_max_splits),
+                        );
+                        try submitQsaAttnPrefill(
+                            self,
+                            rk,
+                            qsa_kv_va,
+                            qsa_bt_va,
+                            if (use_sparse_i != 0) rk.scratch.qsa_sel_blocks.va + (toff + sub_off) * @as(u64, max_sel) * 4 else 0,
+                            if (use_sparse_i != 0) rk.scratch.qsa_sel_counts.va + (toff + sub_off) * 4 else 0,
+                            toff + sub_off,
+                            sub_m,
+                            it.pos_start + sub_off,
+                            seq_len_total_i,
+                            use_sparse_i,
+                            max_sel,
+                            sub_splits,
+                            0,
+                            prefill_threads,
+                            q_pipe,
+                        );
+                        if (sub_splits > 1) {
+                            try submitQsaAttnReduce(
+                                self,
+                                rk,
+                                toff + sub_off,
+                                sub_m,
+                                0,
+                                sub_splits,
+                                q_pipe,
+                            );
+                        }
+                        sub_off += sub_m;
+                    }
+                    first_attn = true;
+                    if (bi < split_cnts.len) split_cnts[bi] = 0;
+                }
+                continue;
+            }
+
+            const can_split = (bi < split_offs.len and split_tok_cursor + len_i <= self.max_split_toks) and
+                ((len_i <= 4 and span_i >= 128) or
+                (len_i > 4 and graph_cap == null and prefill_heuristics.computeAttnSplits(
+                    cu_count,
+                    len_i,
+                    1,
+                    h_kv,
+                    span_i,
+                    16,
+                    4,
+                    @intCast(types.qsa_max_splits),
+                ) > 1));
             const n_splits = try submitQsaAttnEx(
                 self,
                 rk,
@@ -1779,11 +2085,12 @@ pub fn submitLayerQsa(
                 can_split,
                 false,
                 split_tok_cursor,
-                if (bi == 0) q_pipe else q_par,
+                if (first_attn) q_pipe else q_par,
                 graph_cap,
                 bi,
                 @intCast(items.len),
             );
+            first_attn = false;
             if (can_split) {
                 split_offs[bi] = split_tok_cursor;
                 split_cnts[bi] = n_splits;
@@ -2969,4 +3276,8 @@ pub fn forwardBatch(
     }
 
     try waitAndReadBatchTokens(self, items, out_tokens, n_sample, w, any_stochastic, &ple_async_active);
+}
+
+test {
+    _ = prefill_heuristics;
 }
