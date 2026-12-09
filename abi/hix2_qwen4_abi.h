@@ -1120,6 +1120,101 @@ struct Hix2Qwen4MtpQ4LmArgmaxArgs {
     uint32_t pad;
 };
 
+struct Hix2Qwen4PleConvAddBankedArgs {
+    uint64_t h_io_va;
+    uint64_t gated_va;
+    uint64_t conv_in_va;
+    uint64_t conv_w_va;
+    uint64_t conv_state_bank_vas[8];
+    uint32_t m_tokens;
+    uint32_t total_dim;
+    uint32_t kernel_size;
+    uint32_t dilation;
+    uint32_t base_bank;
+    uint32_t num_banks;
+};
+
+struct Hix2Qwen4GdnConvSiluBankedArgs {
+    uint64_t qkv_io_va;
+    uint64_t conv_w_va;
+    uint64_t conv_state_bank_vas[8];
+    uint32_t m_tokens;
+    uint32_t channels;
+    uint32_t kernel_size;
+    uint32_t base_bank;
+    uint32_t num_banks;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4GdnRecNormGateFwhtBankedArgs {
+    uint64_t qkv_va;
+    uint64_t a_va;
+    uint64_t b_va;
+    uint64_t a_log_va;
+    uint64_t dt_bias_va;
+    uint64_t y_raw_va;
+    uint64_t z_va;
+    uint64_t norm_w_va;
+    uint64_t inv_col_scale_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint64_t arrive_ctr_va;
+    uint64_t state_bank_vas[8];
+    uint32_t m_tokens;
+    uint32_t base_bank;
+    uint32_t num_banks;
+    uint32_t num_k_heads;
+    uint32_t num_v_heads;
+    uint32_t head_dim;
+    uint32_t output_gate_type;
+    uint32_t col_off;
+    uint32_t seed;
+    float eps;
+    float q_scale;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4GdnRecurrenceBankedArgs {
+    uint64_t qkv_va;
+    uint64_t a_va;
+    uint64_t b_va;
+    uint64_t a_log_va;
+    uint64_t dt_bias_va;
+    uint64_t y_raw_va;
+    uint64_t state_bank_vas[8];
+    uint32_t m_tokens;
+    uint32_t base_bank;
+    uint32_t num_banks;
+    uint32_t num_k_heads;
+    uint32_t num_v_heads;
+    uint32_t head_dim;
+    float eps;
+    float q_scale;
+};
+
+struct Hix2Qwen4QsaIdxRingCommitBankedArgs {
+    uint64_t qk_idx_va;
+    uint64_t ring_vas[8];
+    uint32_t m_tokens;
+    uint32_t pos_start;
+    uint32_t idx_n_heads;
+    uint32_t idx_head_dim;
+    uint32_t compress_ratio;
+    uint32_t base_bank;
+    uint32_t num_banks;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4MoeGroupSmallMArgs {
+    uint64_t router_ids_va;
+    uint64_t groups_va;
+    uint64_t num_uniq_va;
+    uint32_t pairs;
+    uint32_t top_k;
+    uint32_t expert_mod;
+    uint32_t pad;
+};
+
 #ifdef __cplusplus
 }
 
@@ -1186,6 +1281,12 @@ static_assert(sizeof(struct Hix2Qwen4MtpDenseW8Args) == 48, "Hix2Qwen4MtpDenseW8
 static_assert(sizeof(struct Hix2Qwen4MtpMoeGateUpW8Args) == 56, "Hix2Qwen4MtpMoeGateUpW8Args size");
 static_assert(sizeof(struct Hix2Qwen4MtpMoeDownW8Args) == 56, "Hix2Qwen4MtpMoeDownW8Args size");
 static_assert(sizeof(struct Hix2Qwen4MtpQ4LmArgmaxArgs) == 64, "Hix2Qwen4MtpQ4LmArgmaxArgs size");
+static_assert(sizeof(struct Hix2Qwen4PleConvAddBankedArgs) == 120, "Hix2Qwen4PleConvAddBankedArgs size");
+static_assert(sizeof(struct Hix2Qwen4GdnConvSiluBankedArgs) == 104, "Hix2Qwen4GdnConvSiluBankedArgs size");
+static_assert(sizeof(struct Hix2Qwen4GdnRecNormGateFwhtBankedArgs) == 208, "Hix2Qwen4GdnRecNormGateFwhtBankedArgs size");
+static_assert(sizeof(struct Hix2Qwen4GdnRecurrenceBankedArgs) == 144, "Hix2Qwen4GdnRecurrenceBankedArgs size");
+static_assert(sizeof(struct Hix2Qwen4QsaIdxRingCommitBankedArgs) == 104, "Hix2Qwen4QsaIdxRingCommitBankedArgs size");
+static_assert(sizeof(struct Hix2Qwen4MoeGroupSmallMArgs) == 40, "Hix2Qwen4MoeGroupSmallMArgs size");
 #endif
 
 #endif /* HIX2_QWEN4_ABI_H */

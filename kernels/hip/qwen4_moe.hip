@@ -1030,6 +1030,56 @@ void hix2_qwen4_moe_sort_tiles_1cta(Hix2MoeSortTilesArgs args) {
     hix2_moe_sort_tiles_1cta_impl(args);
 }
 
+extern "C" __global__ __launch_bounds__(64)
+void hix2_qwen4_moe_group_small_m(Hix2Qwen4MoeGroupSmallMArgs args) {
+    __shared__ Hix2MoeUniqueGroup s_groups[64];
+    __shared__ uint32_t s_n_uniq;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    if (blockIdx.x != 0u) return;
+
+    if (tid == 0u) {
+        const uint32_t pairs = (args.pairs <= 64u) ? args.pairs : 64u;
+        const uint32_t top_k = args.top_k;
+        const uint32_t emod = args.expert_mod;
+        G_CPTR(uint32_t) rids = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va);
+        uint32_t n_uniq = 0u;
+        for (uint32_t p = 0u; p < pairs; ++p) {
+            const uint32_t eid = rids[p] % emod;
+            const uint8_t xr = static_cast<uint8_t>((top_k > 1u) ? (p / top_k) : p);
+            const uint8_t op = static_cast<uint8_t>(p);
+            uint32_t found = n_uniq;
+            for (uint32_t g = 0u; g < n_uniq; ++g) {
+                if (s_groups[g].eid == eid && s_groups[g].count < 8u) {
+                    found = g;
+                    break;
+                }
+            }
+            if (found == n_uniq) {
+                s_groups[n_uniq].eid = eid;
+                s_groups[n_uniq].count = 1u;
+                s_groups[n_uniq].xrow[0] = xr;
+                s_groups[n_uniq].out_pid[0] = op;
+                for (uint32_t z = 1u; z < 8u; ++z) {
+                    s_groups[n_uniq].xrow[z] = 0u;
+                    s_groups[n_uniq].out_pid[z] = 0u;
+                }
+                n_uniq += 1u;
+            } else {
+                const uint32_t c = s_groups[found].count;
+                s_groups[found].xrow[c] = xr;
+                s_groups[found].out_pid[c] = op;
+                s_groups[found].count = c + 1u;
+            }
+        }
+        s_n_uniq = n_uniq;
+        *reinterpret_cast<G_PTR(uint32_t)>(args.num_uniq_va) = n_uniq;
+    }
+    __syncthreads();
+    if (tid < s_n_uniq) {
+        reinterpret_cast<G_PTR(Hix2MoeUniqueGroup)>(args.groups_va)[tid] = s_groups[tid];
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_moe_unrot_swiglu_fwht_i8(Hix2Qwen4MoeSwigluFwhtArgs args) {
     const uint32_t tiles = args.k_cols >> 7;

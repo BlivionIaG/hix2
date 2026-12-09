@@ -2144,20 +2144,47 @@ pub const MtpRuntime = struct {
             sl.history.items.len = orig_hist_len;
             t_after_rerun = if (prof_mtp) util.common.nowNs() else 0;
         } else {
-            try self.syncSlotBankToLive(engine, sl.slot_idx);
+            const mc = &engine.w.mc;
+            const use_banked_verify: bool = (ver_n <= abi.HIX2_QWEN4_VERIFY_BANKS and
+                engine.w.expert_pager == null and
+                engine.qsa_ws == null and
+                sl.mrope_pos.len == 0 and
+                sl.vis_emb.len == 0 and
+                sl.rope_delta == 0 and
+                (engine.w.num_ple_layers == 0 or (mc.ple_conv_kernel_size -| 1) * @max(@as(u32, 1), mc.ngram_size) <= 16) and
+                mc.indexer_compress_ratio <= 16);
 
-            // 4. Snapshot target non-KV slot state (PLE conv, GDN conv/rec, QSA idx ring) in VRAM.
-            // Queue barrier (`q_pipe`) orders this snapshot strictly before Step 5 on `rk.q`.
-            for (0..w) |r| {
-                const rk = engine.rankAt(r);
-                const rr = &self.ranks[r];
-                try rr.submitTargetStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], true, q_pipe);
-                if (prof_mtp) try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
-            }
-            if (prof_mtp) {
+            var base_bank: u8 = 0;
+            var snap_pool_vas: [abi.HIX2_TP_MAX_WORLD][3]u64 = @splat(.{ 0, 0, 0 });
+            if (use_banked_verify) {
+                if (self.active_bank_slot) |abs| {
+                    if (abs != sl.slot_idx) {
+                        try self.syncSlotBankToLive(engine, abs);
+                    }
+                }
+                self.active_bank_slot = sl.slot_idx;
+                base_bank = self.active_bank;
+                prof_bb = base_bank;
+                for (0..w) |r| {
+                    const rr = &self.ranks[r];
+                    snap_pool_vas[r] = .{ rr.snap_pool.va, rr.snap_pool_b2.va, rr.snap_pool_b3.va };
+                }
+            } else {
+                try self.syncSlotBankToLive(engine, sl.slot_idx);
+
+                // 4. Snapshot target non-KV slot state (PLE conv, GDN conv/rec, QSA idx ring) in VRAM.
+                // Queue barrier (`q_pipe`) orders this snapshot strictly before Step 5 on `rk.q`.
                 for (0..w) |r| {
                     const rk = engine.rankAt(r);
-                    try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                    const rr = &self.ranks[r];
+                    try rr.submitTargetStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], true, q_pipe);
+                    if (prof_mtp) try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+                }
+                if (prof_mtp) {
+                    for (0..w) |r| {
+                        const rk = engine.rankAt(r);
+                        try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                    }
                 }
             }
 
@@ -2199,6 +2226,9 @@ pub const MtpRuntime = struct {
                 .argmax_part_idx_vas = v_ap_idx_vas,
                 .tp_val_vas = v_tp_val_vas,
                 .tp_idx_vas = v_tp_idx_vas,
+                .base_bank = base_bank,
+                .num_banks = if (use_banked_verify) abi.HIX2_QWEN4_VERIFY_BANKS else 0,
+                .snap_pool_vas = snap_pool_vas,
             });
             t_after_vfwd = if (prof_mtp) util.common.nowNs() else 0;
 
@@ -2253,7 +2283,14 @@ pub const MtpRuntime = struct {
             }
 
             // 7. Commit or rollback target state + capture committed target hidden states `S[pos_before .. pos_before+commit_n)`.
-            if (commit_n == ver_n) {
+            if (use_banked_verify) {
+                target_s_vas = try self.stageTargetSFromScratch(engine, 0, commit_n);
+                sl.processed_pos = pos_before + commit_n;
+                if (commit_n < ver_n) {
+                    engine.truncateSequenceAllRanks(sl.slot_idx, pos_before + commit_n);
+                }
+                self.active_bank = @intCast((@as(u16, base_bank) + @as(u16, @intCast(n_accepted))) % abi.HIX2_QWEN4_VERIFY_BANKS);
+            } else if (commit_n == ver_n) {
                 target_s_vas = try self.stageTargetSFromScratch(engine, 0, commit_n);
                 sl.processed_pos = pos_before + commit_n;
             } else {

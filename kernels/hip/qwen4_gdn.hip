@@ -45,6 +45,46 @@ void hix2_qwen4_gdn_conv_silu_f16(Hix2Qwen4GdnConvSiluArgs args) {
     }
 }
 
+extern "C" __global__ __launch_bounds__(256)
+void hix2_qwen4_gdn_conv_silu_banked_f16(Hix2Qwen4GdnConvSiluBankedArgs args) {
+    const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    if (c >= args.channels || args.kernel_size != 4u || args.num_banks == 0u) return;
+
+    const uint32_t C = args.channels;
+    const uint32_t M = args.m_tokens;
+    G_PTR(uint16_t) qkv = reinterpret_cast<G_PTR(uint16_t)>(args.qkv_io_va);
+    G_CPTR(uint16_t) cw = reinterpret_cast<G_CPTR(uint16_t)>(args.conv_w_va) + static_cast<uint64_t>(c) * 4u;
+    G_CPTR(uint16_t) st_init = reinterpret_cast<G_CPTR(uint16_t)>(args.conv_state_bank_vas[args.base_bank]) +
+                               static_cast<uint64_t>(c) * 3u;
+
+    const float w0 = hix2_h_bits2f(cw[0]);
+    const float w1 = hix2_h_bits2f(cw[1]);
+    const float w2 = hix2_h_bits2f(cw[2]);
+    const float w3 = hix2_h_bits2f(cw[3]);
+
+    uint16_t h0 = st_init[0];
+    uint16_t h1 = st_init[1];
+    uint16_t h2 = st_init[2];
+
+    for (uint32_t t = 0u; t < M; ++t) {
+        const uint64_t idx = static_cast<uint64_t>(t) * C + c;
+        const uint16_t x_b = qkv[idx];
+        const float y = w0 * hix2_h_bits2f(h0) + w1 * hix2_h_bits2f(h1) +
+                        w2 * hix2_h_bits2f(h2) + w3 * hix2_h_bits2f(x_b);
+        h0 = h1;
+        h1 = h2;
+        h2 = x_b;
+        const float act = y / (1.0f + expf(-y));
+        qkv[idx] = hix2_f2h_bits(act);
+        const uint32_t dst_bank = (args.base_bank + t) % args.num_banks;
+        G_PTR(uint16_t) st_dst = reinterpret_cast<G_PTR(uint16_t)>(args.conv_state_bank_vas[dst_bank]) +
+                                 static_cast<uint64_t>(c) * 3u;
+        st_dst[0] = h0;
+        st_dst[1] = h1;
+        st_dst[2] = h2;
+    }
+}
+
 extern "C" __global__ __launch_bounds__(128)
 void hix2_qwen4_gdn_step_f32(Hix2Qwen4GdnStepArgs args) {
     const uint32_t hv = static_cast<uint32_t>(blockIdx.x);
@@ -193,7 +233,8 @@ __device__ __forceinline__ float hix2_gdn_sum128_exact(float v0, float v1, float
     return ((q0 + q1) + q2) + q3;
 }
 
-__device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128(
+template <bool Banked>
+__device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128_impl(
     uint32_t hv,
     uint32_t tile,
     int tid,
@@ -209,6 +250,9 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128(
     G_CPTR(float) a_log_p,
     G_CPTR(uint16_t) dt_bias_p,
     G_PTR(float) state_base,
+    const uint64_t* state_bank_vas,
+    uint32_t base_bank,
+    uint32_t num_banks,
     G_PTR(float) y_raw_base,
     GdnRecSmem& smem) {
     const int wave = tid >> 5;
@@ -318,6 +362,16 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128(
             s3 += delta * k3;
             __builtin_amdgcn_sched_barrier(0);
 
+            if constexpr (Banked) {
+                const uint32_t dst_bank = (base_bank + t0 + u) % num_banks;
+                G_PTR(float) dst_b = reinterpret_cast<G_PTR(float)>(state_bank_vas[dst_bank]) +
+                                     (static_cast<uint64_t>(hv) * 128u + j) * 128u + k_col_off;
+                *reinterpret_cast<G_PTR(f32x4)>(dst_b + 0u) = s0;
+                *reinterpret_cast<G_PTR(f32x4)>(dst_b + 32u) = s1;
+                *reinterpret_cast<G_PTR(f32x4)>(dst_b + 64u) = s2;
+                *reinterpret_cast<G_PTR(f32x4)>(dst_b + 96u) = s3;
+            }
+
             const f32x4 q0 = *reinterpret_cast<const f32x4*>(&smem.s_q4[u][k_col_off + 0u]);
             const f32x4 q2 = *reinterpret_cast<const f32x4*>(&smem.s_q4[u][k_col_off + 64u]);
             float y = (s0[0] * q0[0] + s0[1] * q0[1] + s0[2] * q0[2] + s0[3] * q0[3]) +
@@ -338,21 +392,23 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128(
         if (t0 + 4u < m_tokens) __syncthreads();
     }
 
-    if (update_state != 0u) {
-        __syncthreads();
-        float* dst_row_ptr = &smem.s_tile[j_loc][k_col_off];
-        *reinterpret_cast<f32x4*>(dst_row_ptr + 0u) = s0;
-        *reinterpret_cast<f32x4*>(dst_row_ptr + 32u) = s1;
-        *reinterpret_cast<f32x4*>(dst_row_ptr + 64u) = s2;
-        *reinterpret_cast<f32x4*>(dst_row_ptr + 96u) = s3;
-        __syncthreads();
-        for (uint32_t p = static_cast<uint32_t>(tid); p < 8u * 32u; p += 128u) {
-            const uint32_t r = p >> 5;
-            const uint32_t c4 = (p & 31u) * 4u;
-            *reinterpret_cast<G_PTR(f32x4)>(state_tile + static_cast<uint64_t>(r) * 128u + c4) =
-                *reinterpret_cast<const f32x4*>(&smem.s_tile[r][c4]);
-            *reinterpret_cast<G_PTR(f32x4)>(state_tile + static_cast<uint64_t>(r + 8u) * 128u + c4) =
-                *reinterpret_cast<const f32x4*>(&smem.s_tile[r + 8u][c4]);
+    if constexpr (!Banked) {
+        if (update_state != 0u) {
+            __syncthreads();
+            float* dst_row_ptr = &smem.s_tile[j_loc][k_col_off];
+            *reinterpret_cast<f32x4*>(dst_row_ptr + 0u) = s0;
+            *reinterpret_cast<f32x4*>(dst_row_ptr + 32u) = s1;
+            *reinterpret_cast<f32x4*>(dst_row_ptr + 64u) = s2;
+            *reinterpret_cast<f32x4*>(dst_row_ptr + 96u) = s3;
+            __syncthreads();
+            for (uint32_t p = static_cast<uint32_t>(tid); p < 8u * 32u; p += 128u) {
+                const uint32_t r = p >> 5;
+                const uint32_t c4 = (p & 31u) * 4u;
+                *reinterpret_cast<G_PTR(f32x4)>(state_tile + static_cast<uint64_t>(r) * 128u + c4) =
+                    *reinterpret_cast<const f32x4*>(&smem.s_tile[r][c4]);
+                *reinterpret_cast<G_PTR(f32x4)>(state_tile + static_cast<uint64_t>(r + 8u) * 128u + c4) =
+                    *reinterpret_cast<const f32x4*>(&smem.s_tile[r + 8u][c4]);
+            }
         }
     }
 }
@@ -365,7 +421,7 @@ void hix2_qwen4_gdn_recurrence_f32(Hix2Qwen4GdnRecurrenceArgs args) {
 
     __shared__ GdnRecSmem smem;
 
-    hix2_qwen4_gdn_recurrence_tile_128(
+    hix2_qwen4_gdn_recurrence_tile_128_impl<false>(
         hv, tile, static_cast<int>(threadIdx.x),
         args.m_tokens, args.num_k_heads, args.num_v_heads, args.update_state,
         args.eps, args.q_scale,
@@ -375,6 +431,7 @@ void hix2_qwen4_gdn_recurrence_f32(Hix2Qwen4GdnRecurrenceArgs args) {
         reinterpret_cast<G_CPTR(float)>(args.a_log_va),
         reinterpret_cast<G_CPTR(uint16_t)>(args.dt_bias_va),
         reinterpret_cast<G_PTR(float)>(args.state_io_va) + static_cast<uint64_t>(hv) * 128u * 128u,
+        nullptr, 0u, 1u,
         reinterpret_cast<G_PTR(float)>(args.y_raw_va),
         smem);
 }
@@ -393,7 +450,7 @@ void hix2_qwen4_gdn_recurrence_batched_f32(Hix2Qwen4GdnRecurrenceBatchedArgs arg
 
     const uint64_t toff_b = static_cast<uint64_t>(args.tok_offs[bi]);
     const uint64_t qkv_stride = (static_cast<uint64_t>(args.num_k_heads) * 2u + args.num_v_heads) * 128u;
-    hix2_qwen4_gdn_recurrence_tile_128(
+    hix2_qwen4_gdn_recurrence_tile_128_impl<false>(
         hv, tile, static_cast<int>(threadIdx.x),
         m_b, args.num_k_heads, args.num_v_heads, args.update_state,
         args.eps, args.q_scale,
@@ -403,7 +460,32 @@ void hix2_qwen4_gdn_recurrence_batched_f32(Hix2Qwen4GdnRecurrenceBatchedArgs arg
         reinterpret_cast<G_CPTR(float)>(args.a_log_va),
         reinterpret_cast<G_CPTR(uint16_t)>(args.dt_bias_va),
         reinterpret_cast<G_PTR(float)>(args.state_io_vas[bi]) + static_cast<uint64_t>(hv) * 128u * 128u,
+        nullptr, 0u, 1u,
         reinterpret_cast<G_PTR(float)>(args.y_raw_va) + toff_b * args.num_v_heads * 128u,
+        smem);
+}
+
+extern "C" __global__ __launch_bounds__(128, 16)
+void hix2_qwen4_gdn_recurrence_banked_f32(Hix2Qwen4GdnRecurrenceBankedArgs args) {
+    const uint32_t hv = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t tile = static_cast<uint32_t>(blockIdx.y);
+    if (hv >= args.num_v_heads || tile >= 8u || args.head_dim != 128u ||
+        args.m_tokens == 0u || args.num_banks == 0u) return;
+
+    __shared__ GdnRecSmem smem;
+
+    hix2_qwen4_gdn_recurrence_tile_128_impl<true>(
+        hv, tile, static_cast<int>(threadIdx.x),
+        args.m_tokens, args.num_k_heads, args.num_v_heads, 1u,
+        args.eps, args.q_scale,
+        reinterpret_cast<G_CPTR(uint16_t)>(args.qkv_va),
+        reinterpret_cast<G_CPTR(uint16_t)>(args.a_va),
+        reinterpret_cast<G_CPTR(uint16_t)>(args.b_va),
+        reinterpret_cast<G_CPTR(float)>(args.a_log_va),
+        reinterpret_cast<G_CPTR(uint16_t)>(args.dt_bias_va),
+        reinterpret_cast<G_PTR(float)>(args.state_bank_vas[args.base_bank]) + static_cast<uint64_t>(hv) * 128u * 128u,
+        args.state_bank_vas, args.base_bank, args.num_banks,
+        reinterpret_cast<G_PTR(float)>(args.y_raw_va),
         smem);
 }
 
@@ -521,18 +603,36 @@ void hix2_qwen4_gdn_norm_gate_fwht_i8(Hix2Qwen4GdnNormGateFwhtArgs args) {
         args.out_i8_va, args.out_sc_va, lds_tiles, s_am);
 }
 
-extern "C" __global__ __launch_bounds__(256)
-void hix2_qwen4_gdn_rec_norm_gate_fwht_i8(Hix2Qwen4GdnRecNormGateFwhtArgs args) {
-    const uint32_t hv = static_cast<uint32_t>(blockIdx.x);
-    const uint32_t by = static_cast<uint32_t>(blockIdx.y);
-    const uint32_t bi = static_cast<uint32_t>(blockIdx.z);
-    if (hv >= args.num_v_heads || by >= 4u || bi >= args.batch_count ||
-        bi >= HIX2_QWEN4_GDN_MAX_BATCH || args.head_dim != 128u ||
-        args.num_v_heads == 0u || args.num_v_heads > 32u) return;
-
-    const uint32_t m_b = args.m_tokens[bi];
-    if (m_b == 0u) return;
-
+template <bool Banked>
+__device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_impl(
+    uint32_t hv,
+    uint32_t by,
+    uint32_t bi,
+    uint32_t m_b,
+    uint64_t toff_b,
+    uint32_t base_bank,
+    uint32_t num_banks,
+    const uint64_t* state_bank_vas,
+    uint64_t qkv_va,
+    uint64_t a_va,
+    uint64_t b_va,
+    uint64_t a_log_va,
+    uint64_t dt_bias_va,
+    uint64_t y_raw_va,
+    uint64_t z_va,
+    uint64_t norm_w_va,
+    uint64_t inv_col_scale_va,
+    uint64_t out_i8_va,
+    uint64_t out_sc_va,
+    uint64_t arrive_ctr_va,
+    uint32_t num_k_heads,
+    uint32_t num_v_heads,
+    uint32_t update_state,
+    uint32_t output_gate_type,
+    uint32_t col_off,
+    uint32_t seed,
+    float eps,
+    float q_scale) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t half = tid >> 7;
     const uint32_t htid = tid & 127u;
@@ -554,20 +654,19 @@ void hix2_qwen4_gdn_rec_norm_gate_fwht_i8(Hix2Qwen4GdnRecNormGateFwhtArgs args) 
     alignas(16) __shared__ GdnFusedSmem smem;
     __shared__ uint32_t s_is_last;
 
-    const uint64_t toff_b = static_cast<uint64_t>(args.tok_offs[bi]);
-    const uint32_t hk = hv / (args.num_v_heads / args.num_k_heads);
-    const uint32_t k_off = args.num_k_heads * 128u;
+    const uint32_t hk = hv / (num_v_heads / num_k_heads);
+    const uint32_t k_off = num_k_heads * 128u;
     const uint32_t v_off = 2u * k_off;
-    const uint32_t qkv_stride = v_off + args.num_v_heads * 128u;
+    const uint32_t qkv_stride = v_off + num_v_heads * 128u;
 
-    G_CPTR(uint16_t) qkv_base = reinterpret_cast<G_CPTR(uint16_t)>(args.qkv_va) + toff_b * qkv_stride;
-    G_CPTR(uint16_t) a_base = reinterpret_cast<G_CPTR(uint16_t)>(args.a_va) + toff_b * args.num_v_heads;
-    G_CPTR(uint16_t) b_base = reinterpret_cast<G_CPTR(uint16_t)>(args.b_va) + toff_b * args.num_v_heads;
-    G_CPTR(float) a_log_p = reinterpret_cast<G_CPTR(float)>(args.a_log_va);
-    G_CPTR(uint16_t) dt_bias_p = reinterpret_cast<G_CPTR(uint16_t)>(args.dt_bias_va);
-    G_PTR(float) state_base = reinterpret_cast<G_PTR(float)>(args.state_io_vas[bi]) +
-                              static_cast<uint64_t>(hv) * 128u * 128u;
-    G_PTR(float) y_raw_base = reinterpret_cast<G_PTR(float)>(args.y_raw_va) + toff_b * args.num_v_heads * 128u;
+    G_CPTR(uint16_t) qkv_base = reinterpret_cast<G_CPTR(uint16_t)>(qkv_va) + toff_b * qkv_stride;
+    G_CPTR(uint16_t) a_base = reinterpret_cast<G_CPTR(uint16_t)>(a_va) + toff_b * num_v_heads;
+    G_CPTR(uint16_t) b_base = reinterpret_cast<G_CPTR(uint16_t)>(b_va) + toff_b * num_v_heads;
+    G_CPTR(float) a_log_p = reinterpret_cast<G_CPTR(float)>(a_log_va);
+    G_CPTR(uint16_t) dt_bias_p = reinterpret_cast<G_CPTR(uint16_t)>(dt_bias_va);
+    const uint64_t hv_off = static_cast<uint64_t>(hv) * 128u * 128u;
+    G_PTR(float) state_base = reinterpret_cast<G_PTR(float)>(Banked ? state_bank_vas[base_bank] : state_bank_vas[bi]) + hv_off;
+    G_PTR(float) y_raw_base = reinterpret_cast<G_PTR(float)>(y_raw_va) + toff_b * num_v_heads * 128u;
 
     const float neg_exp_a_log = -expf(a_log_p[hv]);
     const float dt_b = hix2_h_bits2f(dt_bias_p[hv]);
@@ -597,16 +696,16 @@ void hix2_qwen4_gdn_rec_norm_gate_fwht_i8(Hix2Qwen4GdnRecNormGateFwhtArgs args) 
         }
         __syncthreads();
         if (half == 0u) {
-            const float inv_q = rsqrtf((smem.rec.s_red[0] + smem.rec.s_red[1] + smem.rec.s_red[2] + smem.rec.s_red[3]) + args.eps) * args.q_scale;
+            const float inv_q = rsqrtf((smem.rec.s_red[0] + smem.rec.s_red[1] + smem.rec.s_red[2] + smem.rec.s_red[3]) + eps) * q_scale;
             smem.rec.s_q[htid] = qkf * inv_q;
         } else {
-            const float inv_k = rsqrtf((smem.rec.s_red[4] + smem.rec.s_red[5] + smem.rec.s_red[6] + smem.rec.s_red[7]) + args.eps);
+            const float inv_k = rsqrtf((smem.rec.s_red[4] + smem.rec.s_red[5] + smem.rec.s_red[6] + smem.rec.s_red[7]) + eps);
             smem.rec.s_k[htid] = qkf * inv_k;
         }
         __syncthreads();
 
-        const float av = hix2_h_bits2f(a_base[static_cast<uint64_t>(t) * args.num_v_heads + hv]);
-        const float bv = hix2_h_bits2f(b_base[static_cast<uint64_t>(t) * args.num_v_heads + hv]);
+        const float av = hix2_h_bits2f(a_base[static_cast<uint64_t>(t) * num_v_heads + hv]);
+        const float bv = hix2_h_bits2f(b_base[static_cast<uint64_t>(t) * num_v_heads + hv]);
         const float x_dt = av + dt_b;
         const float sp = (x_dt > 20.0f) ? x_dt : log1pf(expf(x_dt));
         const float decay = expf(neg_exp_a_log * sp);
@@ -615,27 +714,37 @@ void hix2_qwen4_gdn_rec_norm_gate_fwht_i8(Hix2Qwen4GdnRecNormGateFwhtArgs args) 
         const f32x4 k4 = *reinterpret_cast<const f32x4*>(&smem.rec.s_k[hlane * 4]);
         const f32x4 q4 = *reinterpret_cast<const f32x4*>(&smem.rec.s_q[hlane * 4]);
         G_CPTR(uint16_t) v_row = qkv_row + v_off + hv * 128u;
-        G_PTR(float) y_row = y_raw_base + (static_cast<uint64_t>(t) * args.num_v_heads + hv) * 128u;
+        G_PTR(float) y_row = y_raw_base + (static_cast<uint64_t>(t) * num_v_heads + hv) * 128u;
 
         hix2_qwen4_gdn_step_row_f32(s0, j0, hlane, v_row, y_row, k4, q4, decay, beta);
         hix2_qwen4_gdn_step_row_f32(s1, j1, hlane, v_row, y_row, k4, q4, decay, beta);
         hix2_qwen4_gdn_step_row_f32(s2, j2, hlane, v_row, y_row, k4, q4, decay, beta);
         hix2_qwen4_gdn_step_row_f32(s3, j3, hlane, v_row, y_row, k4, q4, decay, beta);
+        if constexpr (Banked) {
+            const uint32_t dst_bank = (base_bank + t) % num_banks;
+            G_PTR(float) dst_b = reinterpret_cast<G_PTR(float)>(state_bank_vas[dst_bank]) + hv_off;
+            *(reinterpret_cast<G_PTR(f32x4)>(dst_b + static_cast<uint64_t>(j0) * 128u) + hlane) = s0;
+            *(reinterpret_cast<G_PTR(f32x4)>(dst_b + static_cast<uint64_t>(j1) * 128u) + hlane) = s1;
+            *(reinterpret_cast<G_PTR(f32x4)>(dst_b + static_cast<uint64_t>(j2) * 128u) + hlane) = s2;
+            *(reinterpret_cast<G_PTR(f32x4)>(dst_b + static_cast<uint64_t>(j3) * 128u) + hlane) = s3;
+        }
         if (t + 1u < m_b) __syncthreads();
     }
 
-    if (args.update_state != 0u) {
-        *p0 = s0;
-        *p1 = s1;
-        *p2 = s2;
-        *p3 = s3;
+    if constexpr (!Banked) {
+        if (update_state != 0u) {
+            *p0 = s0;
+            *p1 = s1;
+            *p2 = s2;
+            *p3 = s3;
+        }
     }
 
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
     __syncthreads();
     if (tid == 0u) {
-        G_PTR(uint32_t) ctr = reinterpret_cast<G_PTR(uint32_t)>(args.arrive_ctr_va) + bi;
-        const uint32_t total_ctas = args.num_v_heads * 4u;
+        G_PTR(uint32_t) ctr = reinterpret_cast<G_PTR(uint32_t)>(arrive_ctr_va) + (Banked ? 0u : bi);
+        const uint32_t total_ctas = num_v_heads * 4u;
         const uint32_t ticket = __atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED);
         const bool last = (ticket + 1u == total_ctas);
         if (last) {
@@ -658,11 +767,51 @@ void hix2_qwen4_gdn_rec_norm_gate_fwht_i8(Hix2Qwen4GdnRecNormGateFwhtArgs args) 
     for (uint32_t ti = 0u; ti < m_b; ++ti) {
         hix2_qwen4_gdn_norm_gate_fwht_tok_256(
             static_cast<uint32_t>(toff_b) + ti, tid,
-            args.num_v_heads, args.output_gate_type, args.col_off, args.seed, args.eps,
-            args.y_raw_va, args.z_va, args.norm_w_va, args.inv_col_scale_va,
-            args.out_i8_va, args.out_sc_va, smem.fwht.lds_tiles, smem.fwht.s_am);
+            num_v_heads, output_gate_type, col_off, seed, eps,
+            y_raw_va, z_va, norm_w_va, inv_col_scale_va,
+            out_i8_va, out_sc_va, smem.fwht.lds_tiles, smem.fwht.s_am);
         if (ti + 1u < m_b) __syncthreads();
     }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_qwen4_gdn_rec_norm_gate_fwht_i8(Hix2Qwen4GdnRecNormGateFwhtArgs args) {
+    const uint32_t hv = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t by = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t bi = static_cast<uint32_t>(blockIdx.z);
+    if (hv >= args.num_v_heads || by >= 4u || bi >= args.batch_count ||
+        bi >= HIX2_QWEN4_GDN_MAX_BATCH || args.head_dim != 128u ||
+        args.num_v_heads == 0u || args.num_v_heads > 32u) return;
+
+    const uint32_t m_b = args.m_tokens[bi];
+    if (m_b == 0u) return;
+
+    hix2_qwen4_gdn_rec_norm_gate_fwht_impl<false>(
+        hv, by, bi, m_b, static_cast<uint64_t>(args.tok_offs[bi]),
+        0u, 1u, args.state_io_vas,
+        args.qkv_va, args.a_va, args.b_va, args.a_log_va, args.dt_bias_va,
+        args.y_raw_va, args.z_va, args.norm_w_va, args.inv_col_scale_va,
+        args.out_i8_va, args.out_sc_va, args.arrive_ctr_va,
+        args.num_k_heads, args.num_v_heads, args.update_state, args.output_gate_type,
+        args.col_off, args.seed, args.eps, args.q_scale);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_qwen4_gdn_rec_norm_gate_fwht_banked_i8(Hix2Qwen4GdnRecNormGateFwhtBankedArgs args) {
+    const uint32_t hv = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t by = static_cast<uint32_t>(blockIdx.y);
+    if (hv >= args.num_v_heads || by >= 4u || args.m_tokens == 0u ||
+        args.num_banks == 0u || args.head_dim != 128u ||
+        args.num_v_heads == 0u || args.num_v_heads > 32u) return;
+
+    hix2_qwen4_gdn_rec_norm_gate_fwht_impl<true>(
+        hv, by, 0u, args.m_tokens, 0ull,
+        args.base_bank, args.num_banks, args.state_bank_vas,
+        args.qkv_va, args.a_va, args.b_va, args.a_log_va, args.dt_bias_va,
+        args.y_raw_va, args.z_va, args.norm_w_va, args.inv_col_scale_va,
+        args.out_i8_va, args.out_sc_va, args.arrive_ctr_va,
+        args.num_k_heads, args.num_v_heads, 1u, args.output_gate_type,
+        args.col_off, args.seed, args.eps, args.q_scale);
 }
 
 extern "C" __global__ __launch_bounds__(256)

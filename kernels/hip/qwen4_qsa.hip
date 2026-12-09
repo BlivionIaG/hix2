@@ -181,6 +181,36 @@ void hix2_qwen4_qsa_idx_ring_commit_f16(Hix2Qwen4QsaIdxPrepArgs args) {
     }
 }
 
+extern "C" __global__ __launch_bounds__(128)
+void hix2_qwen4_qsa_idx_ring_commit_banked_f16(Hix2Qwen4QsaIdxRingCommitBankedArgs args) {
+    if (blockIdx.x != 0 || args.idx_head_dim != 128u || args.num_banks == 0u) return;
+    __shared__ uint16_t s_old[16][128];
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t R = args.compress_ratio;
+    if (R == 0u || R > 16u) return;
+
+    const uint64_t in_row_stride = static_cast<uint64_t>(args.idx_n_heads + 1u) * 128u;
+    G_CPTR(uint16_t) qk_base = reinterpret_cast<G_CPTR(uint16_t)>(args.qk_idx_va) + static_cast<uint64_t>(args.idx_n_heads) * 128u;
+    G_CPTR(uint16_t) ring_init = reinterpret_cast<G_CPTR(uint16_t)>(args.ring_vas[args.base_bank]);
+
+    for (uint32_t u = 0u; u < R; ++u) {
+        s_old[u][tid] = ring_init[static_cast<uint64_t>(u) * 128u + tid];
+    }
+
+    for (uint32_t t = 0u; t < args.m_tokens; ++t) {
+        const uint32_t pos_end_t = args.pos_start + t + 1u;
+        const uint32_t tail_start_t = (pos_end_t / R) * R;
+        const uint32_t dst_bank = (args.base_bank + t) % args.num_banks;
+        G_PTR(uint16_t) ring_dst = reinterpret_cast<G_PTR(uint16_t)>(args.ring_vas[dst_bank]);
+        for (uint32_t pu = tail_start_t; pu < pos_end_t; ++pu) {
+            const uint16_t val = (pu >= args.pos_start)
+                ? qk_base[static_cast<uint64_t>(pu - args.pos_start) * in_row_stride + tid]
+                : s_old[pu % R][tid];
+            ring_dst[static_cast<uint64_t>(pu % R) * 128u + tid] = val;
+        }
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_qsa_idx_topk(Hix2Qwen4QsaIdxTopkArgs args) {
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
