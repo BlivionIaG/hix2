@@ -1448,7 +1448,7 @@ pub fn initRankResources(
     const num_comp_blocks: usize = (max_seq + i_comp - 1) / i_comp;
     const max_sel: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_budget)) / i_comp);
     const max_pairs: usize = max_m * top_k;
-    const max_ctas: usize = (max_pairs + 31) / 32 + n_exp;
+    const max_ctas: usize = types.moeMaxCtas(@intCast(max_pairs), @intCast(n_exp), 16);
 
     const ple_st_sz = HCH * ple_k_m1_dil * 2;
     const gdn_cst_sz = c_gdn * gdn_k_m1 * 2;
@@ -1596,6 +1596,11 @@ pub fn initRankResources(
         null;
     errdefer if (tp_logits_stage) |b| device.freeMem(b);
 
+    var v5_partials: [types.v5_splitk_slots]arena_mod.VramSlice = undefined;
+    for (&v5_partials) |*slot| {
+        slot.* = try scratch_arena.alloc(hi2_v5.V5_SPLITK_MAX_ELEMS * 4, 256);
+    }
+
     const max_mrope = @min(max_seq, 65536);
     const scratch = types.Qwen4Scratch{
         .tok_ids = try scratch_arena.alloc(max_m * 4, 256),
@@ -1658,7 +1663,7 @@ pub fn initRankResources(
         .argmax_part_idx = try scratch_arena.alloc(max_s * 64 * 4, 256),
         .argmax_tp_val = try scratch_arena.alloc(max_s * 4, 256),
         .argmax_tp_idx = try scratch_arena.alloc(max_s * 4, 256),
-        .v5_splitk_partial = try scratch_arena.alloc(hi2_v5.V5_SPLITK_MAX_ELEMS * 4, 256),
+        .v5_splitk_partials = v5_partials,
         .pred_rids = try scratch_arena.alloc(@max(top_k, 8) * 4, 256),
         .pred_rwts = try scratch_arena.alloc(@max(top_k, 8) * 4, 256),
     };

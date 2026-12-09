@@ -25,6 +25,70 @@ void hix2_v5_fwht_quant_i8(Hix2FwhtQuantI8Args args) {
         args.gate_cap, args.up_cap, &lds_fwht[0][0], s_am);
 }
 
+// Multi-row small-K prefill FWHT+quant (K <= 512, tiles <= 4): packs rows_per_cta = 8 / tiles rows/CTA.
+extern "C" __global__ __launch_bounds__(256)
+void hix2_v5_fwht_quant_i8_multirow(Hix2FwhtQuantI8Args args) {
+    const uint32_t tiles = args.k_cols >> 7;
+    if (tiles == 0u || tiles > 4u) return;
+    const uint32_t rows_per_cta = 8u / tiles;
+    const uint32_t row_base = static_cast<uint32_t>(blockIdx.x) * rows_per_cta;
+    if (row_base >= args.n_rows) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t local_row = wave / tiles;
+    const uint32_t t = wave - local_row * tiles;
+    const uint32_t pid = row_base + local_row;
+    const bool active = (local_row < rows_per_cta) && (pid < args.n_rows);
+
+    __shared__ float lds_fwht[8][128];
+    __shared__ float s_am[8];
+
+    const uint32_t xrow = active ? ((args.x_src_div > 1u) ? (pid / args.x_src_div) : pid) : 0u;
+    G_CPTR(uint16_t) ics = reinterpret_cast<G_CPTR(uint16_t)>(args.inv_col_scale_va);
+    uint32_t col_off = args.col_off;
+    if (active && args.experts_desc_va != 0ull) {
+        const uint32_t eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid] % args.expert_mod;
+        G_CPTR(Hix2Hi2V5Desc) desc = &reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(args.experts_desc_va)[eid];
+        ics = reinterpret_cast<G_CPTR(uint16_t)>(desc->inv_col_scale_va);
+        col_off = desc->col_off;
+    }
+
+    float a[4];
+    hix2_v5_fwht_load_and_rot_tile(
+        args.x_va, ics, xrow, active ? t : tiles, tiles, wave, lane,
+        args.k_cols, args.rot_in, args.swiglu_mode, col_off, args.seed,
+        args.gate_cap, args.up_cap, &lds_fwht[0][0], a);
+
+    float am = 0.0f;
+    if (active) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            am = fmaxf(am, fabsf(a[i]));
+        }
+    }
+    am = hix2_wave_max_f32(am);
+    if (lane == 0u) s_am[wave] = am;
+    __syncthreads();
+
+    if (active) {
+        const uint32_t base_w = local_row * tiles;
+        float tok_am = s_am[base_w];
+        for (uint32_t j = 1u; j < tiles; ++j) {
+            tok_am = fmaxf(tok_am, s_am[base_w + j]);
+        }
+        const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+        const uint32_t base_c = t * 128u + lane * 4u;
+        G_PTR(int8_t) row_out = reinterpret_cast<G_PTR(int8_t)>(args.out_i8_va) + static_cast<uint64_t>(pid) * args.k_cols;
+        *reinterpret_cast<G_PTR(uint32_t)>(row_out + base_c) =
+            hix2_v5_pack_i8x4(a[0], a[1], a[2], a[3], inv);
+        if (t == 0u && lane == 0u) {
+            reinterpret_cast<G_PTR(float)>(args.out_sc_va)[pid] = tok_am * (1.0f / 127.0f);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. Shared Output Unrotation (D_out * H_128): 0 LDS, supports in-place
 // ---------------------------------------------------------------------------
@@ -587,11 +651,12 @@ void hix2_v5_gemv_a8_cta_sk4_conv_silu(Hix2V5GemvA8ConvSiluArgs args) {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Zero-LUT Prefill GEMM A8: BM=32, BN=256 (4x64B), BK=128, NT=128 (sdot4)
+// 4. Zero-LUT Prefill GEMM A8: BM={16,32}, BN=256 (4x64B), BK=128, NT=128 (sdot4 / wmma)
 //    Dense (cta_info_va==0) and Routed MoE (cta_info_va!=0) unified!
 // ---------------------------------------------------------------------------
-template <bool SPLIT_K>
+template <bool SPLIT_K, int BM = 32, bool USE_SLC = (BM == 16)>
 __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
+    static_assert(BM == 16 || BM == 32, "BM must be 16 or 32");
     const bool is_routed = (args.cta_info_va != 0ull);
     const uint32_t bx = static_cast<uint32_t>(blockIdx.x);
     const uint32_t by = static_cast<uint32_t>(blockIdx.y);
@@ -610,11 +675,11 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
         const uint32_t eid = static_cast<uint32_t>(ci.eid) % args.expert_mod;
         desc = &desc[eid];
     } else {
-        const uint32_t m_start = bx * static_cast<uint32_t>(kV5GemmBM);
+        const uint32_t m_start = bx * static_cast<uint32_t>(BM);
         if (m_start >= args.pairs) return;
         const uint32_t rem = args.pairs - m_start;
         ci_start = static_cast<int32_t>(m_start);
-        ci_count = static_cast<int32_t>((rem < static_cast<uint32_t>(kV5GemmBM)) ? rem : static_cast<uint32_t>(kV5GemmBM));
+        ci_count = static_cast<int32_t>((rem < static_cast<uint32_t>(BM)) ? rem : static_cast<uint32_t>(BM));
     }
 
     const uint32_t r_total = desc->r_total;
@@ -628,15 +693,15 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
     const uint32_t g = by * 4u + wave;
     const bool wave_active = (g < g_r);
 
-    constexpr int kCPR = kV5GemmBK / 16;                 // 8 uint4s/row
-    constexpr int kNS = (kV5GemmBM * kCPR) / kV5GemmNT;  // 2 loads/thread
-    __shared__ __attribute__((aligned(16))) int8_t lds_a[kV5GemmBM * kV5GemmBK];
-    __shared__ int32_t sh_id[kV5GemmBM];
-    __shared__ int32_t sh_xrow[kV5GemmBM];
-    __shared__ float sh_xsc[kV5GemmBM];
+    constexpr int kCPR = kV5GemmBK / 16;          // 8 uint4s/row
+    constexpr int kNS = (BM * kCPR) / kV5GemmNT;  // 1 (BM=16) or 2 (BM=32) loads/thread
+    __shared__ __attribute__((aligned(16))) int8_t lds_a[2][BM * kV5GemmBK];
+    __shared__ int32_t sh_id[BM];
+    __shared__ int32_t sh_xrow[BM];
+    __shared__ float sh_xsc[BM];
 
     G_CPTR(float) x_sc = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
-    if (tid < kV5GemmBM) {
+    if (tid < BM) {
         int32_t pid = -1;
         if (tid < ci_count) {
             pid = is_routed
@@ -673,7 +738,7 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
     const uint32_t cb4_3 = desc->cb4_i8[3];
 
     const int nrg = hix2_readfirst_u32(static_cast<uint32_t>((ci_count + 7) >> 3));
-    const int nrows = (kV5GemmBM < (nrg * 8)) ? kV5GemmBM : (nrg * 8);
+    const int nrows = (BM < (nrg * 8)) ? BM : (nrg * 8);
     const int nchunks = static_cast<int>(k_cols) / kV5GemmBK;
     int ck_start = 0;
     int ck_end = nchunks;
@@ -687,16 +752,18 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
     }
 
 #if defined(HIX2_RDNA3)
-    hix2_i32x8 acc[2][4];
+    constexpr int kMTiles = BM / 16;
+    hix2_i32x8 acc[kMTiles][4];
     #pragma unroll
-    for (int mi = 0; mi < 2; ++mi) {
+    for (int mi = 0; mi < kMTiles; ++mi) {
         #pragma unroll
         for (int ni = 0; ni < 4; ++ni) acc[mi][ni] = hix2_i32x8{0, 0, 0, 0, 0, 0, 0, 0};
     }
 #else
-    int32_t acc[kV5GemmBM][2];
+    constexpr int kRGs = BM / 8;
+    int32_t acc[BM][2];
     #pragma unroll
-    for (int m = 0; m < kV5GemmBM; ++m) {
+    for (int m = 0; m < BM; ++m) {
         acc[m][0] = 0;
         acc[m][1] = 0;
     }
@@ -704,22 +771,49 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
 
     G_CPTR(int8_t) x_i8 = reinterpret_cast<G_CPTR(int8_t)>(args.x_i8_va);
     const uint32_t k_i64 = k_cols;
-    for (int ck = ck_start; ck < ck_end; ++ck) {
-        const int64_t k0 = static_cast<int64_t>(ck) * kV5GemmBK;
+
+    auto prefetch_x_tile = [&](int ck_idx, uint4 (&vx)[kNS]) {
+        const int64_t k0 = static_cast<int64_t>(ck_idx) * kV5GemmBK;
         #pragma unroll
         for (int i = 0; i < kNS; ++i) {
             const int idx = tid + i * kV5GemmNT;
             const int r = idx / kCPR;
             const int ch = idx - r * kCPR;
             const int xrow = sh_xrow[r];
-            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            vx[i] = make_uint4(0u, 0u, 0u, 0u);
             if (xrow >= 0 && r < nrows) {
-                v = *reinterpret_cast<G_CPTR(uint4)>(
+                vx[i] = *reinterpret_cast<G_CPTR(uint4)>(
                     x_i8 + static_cast<int64_t>(xrow) * static_cast<int64_t>(k_i64) + k0 + ch * 16);
             }
-            *reinterpret_cast<uint4*>(lds_a + r * kV5GemmBK + ch * 16) = v;
         }
+    };
+    auto store_x_tile = [&](const uint4 (&vx)[kNS], int buf_idx) {
+        #pragma unroll
+        for (int i = 0; i < kNS; ++i) {
+            const int idx = tid + i * kV5GemmNT;
+            const int r = idx / kCPR;
+            const int ch = idx - r * kCPR;
+            *reinterpret_cast<uint4*>(lds_a[buf_idx] + r * kV5GemmBK + ch * 16) = vx[i];
+        }
+    };
+
+    if (ck_start < ck_end) {
+        uint4 x0[kNS];
+        prefetch_x_tile(ck_start, x0);
+        store_x_tile(x0, 0);
         __syncthreads();
+    }
+
+    for (int ck = ck_start; ck < ck_end; ++ck) {
+        const int buf = (ck - ck_start) & 1;
+        const bool has_next_ck = (ck + 1 < ck_end);
+        uint4 next_x[kNS];
+        if (has_next_ck) {
+            prefetch_x_tile(ck + 1, next_x);
+            if constexpr (BM != 16) {
+                store_x_tile(next_x, buf ^ 1);
+            }
+        }
 
         if (wave_active) {
             uint32_t w1_r0_save = 0u, w2_r0_save = 0u;
@@ -732,15 +826,15 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
                     const uint64_t step_off = static_cast<uint64_t>(ck * 8 + step) * 4u * 64u;
                     #pragma unroll
                     for (int s = 0; s < 4; ++s) {
-                        q[0][s] = w_blk[step_off + static_cast<uint64_t>(s) * 64u + lane];
-                        q[1][s] = w_blk[step_off + static_cast<uint64_t>(s) * 64u + 32u + lane];
+                        q[0][s] = hix2_load_u32_slc<USE_SLC>(w_blk + step_off + static_cast<uint64_t>(s) * 64u + lane);
+                        q[1][s] = hix2_load_u32_slc<USE_SLC>(w_blk + step_off + static_cast<uint64_t>(s) * 64u + 32u + lane);
                     }
                 } else if (nb == 4u) {
                     const uint64_t step_off = static_cast<uint64_t>(ck * 8 + step) * 2u * 64u;
-                    const uint32_t w0_r0 = w_blk[step_off + 0u + lane];
-                    const uint32_t w1_r0 = w_blk[step_off + 64u + lane];
-                    const uint32_t w0_r1 = w_blk[step_off + 32u + lane];
-                    const uint32_t w1_r1 = w_blk[step_off + 96u + lane];
+                    const uint32_t w0_r0 = hix2_load_u32_slc<USE_SLC>(w_blk + step_off + 0u + lane);
+                    const uint32_t w1_r0 = hix2_load_u32_slc<USE_SLC>(w_blk + step_off + 64u + lane);
+                    const uint32_t w0_r1 = hix2_load_u32_slc<USE_SLC>(w_blk + step_off + 32u + lane);
+                    const uint32_t w1_r1 = hix2_load_u32_slc<USE_SLC>(w_blk + step_off + 96u + lane);
                     hix2_v5_unpack_i4_2(w0_r0, cb4_0, cb4_1, cb4_2, cb4_3, q[0][0], q[0][1]);
                     hix2_v5_unpack_i4_2(w1_r0, cb4_0, cb4_1, cb4_2, cb4_3, q[0][2], q[0][3]);
                     hix2_v5_unpack_i4_2(w0_r1, cb4_0, cb4_1, cb4_2, cb4_3, q[1][0], q[1][1]);
@@ -749,12 +843,12 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
                     if ((step & 1) == 0) {
                         const uint32_t g3 = static_cast<uint32_t>(ck * 4 + (step >> 1));
                         const uint64_t goff = static_cast<uint64_t>(g3 * 3u) * 64u;
-                        const uint32_t w0_r0 = bp[goff + 0u + lane];
-                        w1_r0_save = bp[goff + 64u + lane];
-                        w2_r0_save = bp[goff + 128u + lane];
-                        const uint32_t w0_r1 = bp[goff + 32u + lane];
-                        w1_r1_save = bp[goff + 96u + lane];
-                        w2_r1_save = bp[goff + 160u + lane];
+                        const uint32_t w0_r0 = hix2_load_u32_slc<USE_SLC>(bp + goff + 0u + lane);
+                        w1_r0_save = hix2_load_u32_slc<USE_SLC>(bp + goff + 64u + lane);
+                        w2_r0_save = hix2_load_u32_slc<USE_SLC>(bp + goff + 128u + lane);
+                        const uint32_t w0_r1 = hix2_load_u32_slc<USE_SLC>(bp + goff + 32u + lane);
+                        w1_r1_save = hix2_load_u32_slc<USE_SLC>(bp + goff + 96u + lane);
+                        w2_r1_save = hix2_load_u32_slc<USE_SLC>(bp + goff + 160u + lane);
                         hix2_v5_unpack_i3_4_lo(w0_r0, w1_r0_save, cb3_pos, cb3_neg, q[0]);
                         hix2_v5_unpack_i3_4_lo(w0_r1, w1_r1_save, cb3_pos, cb3_neg, q[1]);
                     } else {
@@ -763,39 +857,46 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
                     }
                 } else {
                     const uint64_t step_off = static_cast<uint64_t>(ck * 8 + step) * 64u;
-                    const uint32_t w0_r0 = w_blk[step_off + lane];
-                    const uint32_t w0_r1 = w_blk[step_off + 32u + lane];
+                    const uint32_t w0_r0 = hix2_load_u32_slc<USE_SLC>(w_blk + step_off + lane);
+                    const uint32_t w0_r1 = hix2_load_u32_slc<USE_SLC>(w_blk + step_off + 32u + lane);
                     hix2_v5_unpack_i2_4(w0_r0, cb2_i8, q[0]);
                     hix2_v5_unpack_i2_4(w0_r1, cb2_i8, q[1]);
                 }
 
-                const int8_t* a_step = lds_a + step * 16;
+                const int8_t* a_step = lds_a[buf] + step * 16;
 #if defined(HIX2_RDNA3)
                 const uint32_t l16 = lane & 15u;
                 const uint4 av0 = *reinterpret_cast<const uint4*>(a_step + l16 * kV5GemmBK);
-                const hix2_i32x4 a0 = {
-                    static_cast<int>(av0.x), static_cast<int>(av0.y),
-                    static_cast<int>(av0.z), static_cast<int>(av0.w)};
+                uint4 av1 = make_uint4(0u, 0u, 0u, 0u);
+                if constexpr (kMTiles > 1) {
+                    if (nrg > 2) {
+                        av1 = *reinterpret_cast<const uint4*>(a_step + (16u + l16) * kV5GemmBK);
+                    }
+                }
                 hix2_i32x4 b0, b1, b2, b3;
                 hix2_wmma_split32_i8(q[0], lane, b0, b1);
                 hix2_wmma_split32_i8(q[1], lane, b2, b3);
+                const hix2_i32x4 a0 = {
+                    static_cast<int>(av0.x), static_cast<int>(av0.y),
+                    static_cast<int>(av0.z), static_cast<int>(av0.w)};
                 acc[0][0] = hix2_wmma_i32_s8(a0, b0, acc[0][0]);
                 acc[0][1] = hix2_wmma_i32_s8(a0, b1, acc[0][1]);
                 acc[0][2] = hix2_wmma_i32_s8(a0, b2, acc[0][2]);
                 acc[0][3] = hix2_wmma_i32_s8(a0, b3, acc[0][3]);
-                if (nrg > 2) {
-                    const uint4 av1 = *reinterpret_cast<const uint4*>(a_step + (16u + l16) * kV5GemmBK);
-                    const hix2_i32x4 a1 = {
-                        static_cast<int>(av1.x), static_cast<int>(av1.y),
-                        static_cast<int>(av1.z), static_cast<int>(av1.w)};
-                    acc[1][0] = hix2_wmma_i32_s8(a1, b0, acc[1][0]);
-                    acc[1][1] = hix2_wmma_i32_s8(a1, b1, acc[1][1]);
-                    acc[1][2] = hix2_wmma_i32_s8(a1, b2, acc[1][2]);
-                    acc[1][3] = hix2_wmma_i32_s8(a1, b3, acc[1][3]);
+                if constexpr (kMTiles > 1) {
+                    if (nrg > 2) {
+                        const hix2_i32x4 a1 = {
+                            static_cast<int>(av1.x), static_cast<int>(av1.y),
+                            static_cast<int>(av1.z), static_cast<int>(av1.w)};
+                        acc[1][0] = hix2_wmma_i32_s8(a1, b0, acc[1][0]);
+                        acc[1][1] = hix2_wmma_i32_s8(a1, b1, acc[1][1]);
+                        acc[1][2] = hix2_wmma_i32_s8(a1, b2, acc[1][2]);
+                        acc[1][3] = hix2_wmma_i32_s8(a1, b3, acc[1][3]);
+                    }
                 }
 #else
                 #pragma unroll
-                for (int rg = 0; rg < 4; ++rg) {
+                for (int rg = 0; rg < kRGs; ++rg) {
                     if (rg < nrg) {
                         #pragma unroll
                         for (int mi = 0; mi < 8; ++mi) {
@@ -819,7 +920,12 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
 #endif
             }
         }
-        __syncthreads();
+        if (has_next_ck) {
+            if constexpr (BM == 16) {
+                store_x_tile(next_x, buf ^ 1);
+            }
+            __syncthreads();
+        }
     }
 
     if (!wave_active) return;
@@ -835,13 +941,13 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
         valid[ni] = (rows[ni] < r_total);
     }
 
-    const int n_m_tiles = (nrg > 2) ? 2 : 1;
+    const int n_m_tiles = (kMTiles > 1 && nrg > 2) ? 2 : 1;
     if constexpr (SPLIT_K) {
         G_PTR(int32_t) part = reinterpret_cast<G_PTR(int32_t)>(args.out_va)
             + static_cast<int64_t>(blockIdx.z) * static_cast<int64_t>(args.pairs) * out_stride;
         #pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
-            if (mi < n_m_tiles) {
+        for (int mi = 0; mi < kMTiles; ++mi) {
+            if (kMTiles == 1 || mi < n_m_tiles) {
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const int m = mi * 16 + hix2_wmma_row(static_cast<int>(lane), i);
@@ -866,8 +972,8 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
         if (args.out_f32 != 0u) {
             G_PTR(float) out32 = reinterpret_cast<G_PTR(float)>(args.out_va);
             #pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
-                if (mi < n_m_tiles) {
+            for (int mi = 0; mi < kMTiles; ++mi) {
+                if (kMTiles == 1 || mi < n_m_tiles) {
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         const int m = mi * 16 + hix2_wmma_row(static_cast<int>(lane), i);
@@ -886,8 +992,8 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
         } else {
             G_PTR(uint16_t) out16 = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
             #pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
-                if (mi < n_m_tiles) {
+            for (int mi = 0; mi < kMTiles; ++mi) {
+                if (kMTiles == 1 || mi < n_m_tiles) {
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         const int m = mi * 16 + hix2_wmma_row(static_cast<int>(lane), i);
@@ -915,7 +1021,7 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
         G_PTR(int32_t) part = reinterpret_cast<G_PTR(int32_t)>(args.out_va)
             + static_cast<int64_t>(blockIdx.z) * static_cast<int64_t>(args.pairs) * out_stride;
         #pragma unroll
-        for (int rg = 0; rg < 4; ++rg) {
+        for (int rg = 0; rg < kRGs; ++rg) {
             if (rg < nrg) {
                 #pragma unroll
                 for (int mi = 0; mi < 8; ++mi) {
@@ -936,7 +1042,7 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
         if (args.out_f32 != 0u) {
             G_PTR(float) out32 = reinterpret_cast<G_PTR(float)>(args.out_va);
             #pragma unroll
-            for (int rg = 0; rg < 4; ++rg) {
+            for (int rg = 0; rg < kRGs; ++rg) {
                 if (rg < nrg) {
                     #pragma unroll
                     for (int mi = 0; mi < 8; ++mi) {
@@ -954,7 +1060,7 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
         } else {
             G_PTR(uint16_t) out16 = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
             #pragma unroll
-            for (int rg = 0; rg < 4; ++rg) {
+            for (int rg = 0; rg < kRGs; ++rg) {
                 if (rg < nrg) {
                     #pragma unroll
                     for (int mi = 0; mi < 8; ++mi) {
@@ -976,12 +1082,22 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
 
 extern "C" __global__ __launch_bounds__(kV5GemmNT)
 void hix2_v5_gemm_a8(Hix2V5GemmA8Args args) {
-    v5_gemm_a8_impl<false>(args);
+    v5_gemm_a8_impl<false, 32, false>(args);
 }
 
 extern "C" __global__ __launch_bounds__(kV5GemmNT)
 void hix2_v5_gemm_a8_splitk(Hix2V5GemmA8Args args) {
-    v5_gemm_a8_impl<true>(args);
+    v5_gemm_a8_impl<true, 32, false>(args);
+}
+
+extern "C" __global__ __launch_bounds__(kV5GemmNT)
+void hix2_v5_gemm_a8_bm16(Hix2V5GemmA8Args args) {
+    v5_gemm_a8_impl<false, 16, true>(args);
+}
+
+extern "C" __global__ __launch_bounds__(kV5GemmNT)
+void hix2_v5_gemm_a8_bm16_splitk(Hix2V5GemmA8Args args) {
+    v5_gemm_a8_impl<true, 16, true>(args);
 }
 
 extern "C" __global__ __launch_bounds__(256)

@@ -125,7 +125,7 @@ void hix2_moe_sort_tiles_prefill(Hix2MoeSortTilesArgs args) {
     const uint32_t pairs = args.m_tokens * args.top_k;
     const uint32_t emod = args.expert_mod;
     if (emod == 0u || emod > 512u) return;
-    const uint32_t bm = args.tile_bm;
+    const uint32_t bm = (args.tile_bm != 0u) ? args.tile_bm : 32u;
     G_CPTR(uint32_t) rids = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va);
     G_PTR(int32_t) sorted_ids = reinterpret_cast<G_PTR(int32_t)>(args.sorted_ids_va);
     G_PTR(Hix2MoeCtaInfo) cta_info = reinterpret_cast<G_PTR(Hix2MoeCtaInfo)>(args.cta_info_va);

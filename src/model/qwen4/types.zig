@@ -138,6 +138,7 @@ pub const Qwen4Kernels = struct {
     batch_copy_u32: hal.KernelDesc,
     // HI2 v5.0 & MoE sort
     v5_fwht_quant: hal.KernelDesc,
+    v5_fwht_quant_multirow: hal.KernelDesc,
     v5_unrot_out128: hal.KernelDesc,
     v5_gemv_a8: hal.KernelDesc,
     v5_gemv_a8_splitk: hal.KernelDesc,
@@ -146,6 +147,8 @@ pub const Qwen4Kernels = struct {
     v5_gemv_a8_cta_sk4_conv_silu: hal.KernelDesc,
     v5_gemm_a8: hal.KernelDesc,
     v5_gemm_a8_splitk: hal.KernelDesc,
+    v5_gemm_a8_bm16: hal.KernelDesc,
+    v5_gemm_a8_bm16_splitk: hal.KernelDesc,
     v5_splitk_reduce: hal.KernelDesc,
     moe_sort_tiles: hal.KernelDesc,
     // Persistent decode megakernel
@@ -219,6 +222,7 @@ pub fn loadQwen4KernelsForDev(
         .sample_logits = try device.getKernel(common_mod, "hix2_sample_logits_f32"),
         .batch_copy_u32 = try device.getKernel(common_mod, "hix2_batch_copy_u32"),
         .v5_fwht_quant = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8"),
+        .v5_fwht_quant_multirow = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8_multirow"),
         .v5_unrot_out128 = try device.getKernel(v5_mod, "hix2_v5_unrot_out_128"),
         .v5_gemv_a8 = try device.getKernel(v5_mod, "hix2_v5_gemv_a8"),
         .v5_gemv_a8_splitk = try device.getKernel(v5_mod, "hix2_v5_gemv_a8_splitk"),
@@ -227,6 +231,8 @@ pub fn loadQwen4KernelsForDev(
         .v5_gemv_a8_cta_sk4_conv_silu = try device.getKernel(v5_mod, "hix2_v5_gemv_a8_cta_sk4_conv_silu"),
         .v5_gemm_a8 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8"),
         .v5_gemm_a8_splitk = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_splitk"),
+        .v5_gemm_a8_bm16 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bm16"),
+        .v5_gemm_a8_bm16_splitk = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bm16_splitk"),
         .v5_splitk_reduce = try device.getKernel(v5_mod, "hix2_v5_splitk_reduce"),
         .moe_sort_tiles = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
         .decode_megakernel = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel"),
@@ -610,6 +616,7 @@ pub fn moeMaxCtas(pairs: u32, n_exp: u32, bm: u32) u32 {
 }
 
 pub const qsa_max_splits: usize = 32;
+pub const v5_splitk_slots: usize = 3;
 
 pub fn computeScratchSizesTp(
     mc: *const model_config.ModelConfig,
@@ -617,7 +624,7 @@ pub fn computeScratchSizesTp(
     max_m: usize,
     max_active_seqs: usize,
     tp_world: u32,
-) [63]usize {
+) [62 + v5_splitk_slots]usize {
     const sh = Qwen4ShardingPlan.init(mc, tp_world, 0) catch Qwen4ShardingPlan.init(mc, 1, 0) catch unreachable;
     const max_s: usize = @max(max_active_seqs, 1);
     const max_split_toks: usize = @max(@min(max_m, max_s * 4), 4);
@@ -642,7 +649,7 @@ pub fn computeScratchSizesTp(
     const ple_emb_dim: usize = @max(H, @as(usize, @intCast(mc.ple_embed_dim)));
     const max_sel: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_budget)) / i_comp);
     const max_pairs: usize = max_m * top_k;
-    const max_ctas: usize = (max_pairs + 31) / 32 + n_exp;
+    const max_ctas: usize = moeMaxCtas(@intCast(max_pairs), @intCast(n_exp), 16);
     const qsa_score_stride = max_seq / i_comp + 1;
     const x_i8_max_cols = @max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, @max(inter, sh_inter)))));
     const num_ple = @max(@as(usize, 1), countPleLayers(mc));
@@ -709,6 +716,8 @@ pub fn computeScratchSizesTp(
         max_s * 64 * 4, // argmax_part_idx
         max_s * 4, // argmax_tp_val
         max_s * 4, // argmax_tp_idx
+        hi2_v5.V5_SPLITK_MAX_ELEMS * 4,
+        hi2_v5.V5_SPLITK_MAX_ELEMS * 4,
         hi2_v5.V5_SPLITK_MAX_ELEMS * 4,
         @max(top_k, 8) * 4,
         @max(top_k, 8) * 4,
@@ -833,7 +842,7 @@ pub const Qwen4Scratch = struct {
     argmax_part_idx: arena_mod.VramSlice,
     argmax_tp_val: arena_mod.VramSlice,
     argmax_tp_idx: arena_mod.VramSlice,
-    v5_splitk_partial: arena_mod.VramSlice,
+    v5_splitk_partials: [v5_splitk_slots]arena_mod.VramSlice,
     pred_rids: arena_mod.VramSlice,
     pred_rwts: arena_mod.VramSlice,
 };
@@ -868,7 +877,6 @@ pub const StepCandidate = struct {
 pub const SharedStage = enum {
     fwht_in,
     gate_up_mm,
-    up_mm,
     gate_up_unrot,
     fwht_down,
     down_mm,
