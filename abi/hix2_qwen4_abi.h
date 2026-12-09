@@ -636,6 +636,7 @@ struct Hix2Qwen4QsaMissPlanArgs {
 #define HIX2_QWEN4_ATTN_GDN          0u
 #define HIX2_QWEN4_ATTN_QSA          1u
 #define HIX2_QWEN4_STEP_STATUS_OK    0u
+#define HIX2_QWEN4_STEP_STATUS_ABORT 1u
 
 struct Hix2Qwen4MegaLayerDesc {
     uint32_t has_ple;

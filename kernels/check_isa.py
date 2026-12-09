@@ -106,9 +106,86 @@ def check_disasm_insns(
             raise AssertionError(f"{kernel_name}: forbidden ISA pattern {pat!r} found in:\n{k_dis}")
 
 
+def default_llvm_bin() -> str:
+    """Prefer CI-matching ROCm 7.2.x LLVM bin dir before falling back to /opt/rocm/core-7.14."""
+    for ver in ("7.2.4", "7.2.3", "7.2.2", "7.2.1"):
+        cand = Path(f"/opt/rocm-{ver}/llvm/bin")
+        if (cand / "clang").is_file():
+            return str(cand)
+    rocm_ver = Path("/opt/rocm/.info/version")
+    if rocm_ver.is_file():
+        ver_text = rocm_ver.read_text(encoding="utf-8", errors="ignore").strip()
+        if ver_text.startswith("7.2.") and Path("/opt/rocm/llvm/bin/clang").is_file():
+            return "/opt/rocm/llvm/bin"
+    if Path("/opt/rocm/core-7.14/llvm/bin/clang").is_file():
+        return "/opt/rocm/core-7.14/llvm/bin"
+    if Path("/opt/rocm/llvm/bin/clang").is_file():
+        return "/opt/rocm/llvm/bin"
+    return "/opt/rocm/core-7.14/llvm/bin"
+
+
+def extract_kernel_metadata_block(notes: str, kernel_name: str) -> str:
+    """Extract the NT_AMDGPU_METADATA YAML block for `kernel_name`."""
+    kpat = re.compile(
+        r"-\s+\.agpr_count:.*?(?=\n\s*-\s+\.agpr_count:|\n\s*amdhsa\.target:|\Z)",
+        re.S,
+    )
+    for m in kpat.finditer(notes):
+        chunk = m.group(0)
+        if (
+            f".name:           {kernel_name}" in chunk
+            or f".name: {kernel_name}" in chunk
+            or re.search(rf"\.name:\s+{re.escape(kernel_name)}\b", chunk)
+        ):
+            return chunk
+    # Fallback if keys are ordered differently
+    idx = notes.find(kernel_name)
+    if idx < 0:
+        raise AssertionError(f"Kernel {kernel_name!r} missing from NT_AMDGPU_METADATA")
+    lo = notes.rfind("- .", 0, idx)
+    hi = notes.find("\n  - .", idx)
+    return notes[lo if lo >= 0 else 0 : hi if hi >= 0 else len(notes)]
+
+
+def parse_kernel_metadata(notes: str, kernel_name: str) -> dict[str, int]:
+    """Parse key AMDHSA metadata integer fields for `kernel_name` from `llvm-readelf --notes`."""
+    block = extract_kernel_metadata_block(notes, kernel_name)
+
+    def get_int(key: str) -> int:
+        m = re.search(rf"\.{re.escape(key)}:\s+(\d+)", block)
+        if not m:
+            raise AssertionError(f"Missing .{key} in metadata for {kernel_name}:\n{block}")
+        return int(m.group(1))
+
+    return {
+        "private_segment_fixed_size": get_int("private_segment_fixed_size"),
+        "vgpr_count": get_int("vgpr_count"),
+        "sgpr_count": get_int("sgpr_count"),
+        "vgpr_spill_count": get_int("vgpr_spill_count"),
+        "sgpr_spill_count": get_int("sgpr_spill_count"),
+        "wavefront_size": get_int("wavefront_size"),
+        "group_segment_fixed_size": get_int("group_segment_fixed_size"),
+    }
+
+
+def validate_kernel_metadata(kernel_name: str, meta: dict[str, int], max_vgprs: int) -> None:
+    """Enforce zero scratch, zero VGPR/SGPR spills, Wave32, and VGPR budget."""
+    private_sz = meta["private_segment_fixed_size"]
+    vgpr_spill = meta["vgpr_spill_count"]
+    sgpr_spill = meta["sgpr_spill_count"]
+    vgprs = meta["vgpr_count"]
+    wave_sz = meta["wavefront_size"]
+
+    assert private_sz == 0, f"{kernel_name}: scratch spill detected (private_segment_fixed_size={private_sz})"
+    assert vgpr_spill == 0, f"{kernel_name}: VGPR spill detected (vgpr_spill_count={vgpr_spill})"
+    assert sgpr_spill == 0, f"{kernel_name}: SGPR spill detected (sgpr_spill_count={sgpr_spill})"
+    assert wave_sz == 32, f"{kernel_name}: expected wave32, got wavefront_size={wave_sz}"
+    assert vgprs <= max_vgprs, f"{kernel_name}: vgpr_count={vgprs} exceeds max {max_vgprs}"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--llvm-bin", default="/opt/rocm/core-7.14/llvm/bin")
+    ap.add_argument("--llvm-bin", default=default_llvm_bin())
     ap.add_argument("--mcpu", default="gfx1030")
     ap.add_argument("--hsaco", required=True)
     ap.add_argument("--kernel", required=True)
@@ -121,45 +198,17 @@ def main() -> int:
     notes = run_tool([str(llvm_bin / "llvm-readelf"), "--notes", args.hsaco])
     disasm = run_tool([str(llvm_bin / "llvm-objdump"), f"--mcpu={args.mcpu}", "-d", args.hsaco])
 
-    # Extract kernel metadata block from NT_AMDGPU_METADATA YAML.
-    # Look for the block mentioning .name: <kernel> or .symbol: <kernel>.kd
-    kpat = re.compile(
-        rf"-\s+\.agpr_count:.*?(?=\n\s*-\s+\.agpr_count:|\n\s*amdhsa\.target:|\Z)",
-        re.S,
-    )
-    block = None
-    for m in kpat.finditer(notes):
-        chunk = m.group(0)
-        if f".name:           {args.kernel}" in chunk or f".name: {args.kernel}" in chunk or re.search(
-            rf"\.name:\s+{re.escape(args.kernel)}\b", chunk
-        ):
-            block = chunk
-            break
-    if block is None:
-        # Fallback if keys are ordered differently
-        idx = notes.find(args.kernel)
-        if idx < 0:
-            raise AssertionError(f"Kernel {args.kernel!r} missing from NT_AMDGPU_METADATA")
-        lo = notes.rfind("- .", 0, idx)
-        hi = notes.find("\n  - .", idx)
-        block = notes[lo if lo >= 0 else 0 : hi if hi >= 0 else len(notes)]
+    meta = parse_kernel_metadata(notes, args.kernel)
+    validate_kernel_metadata(args.kernel, meta, args.max_vgprs)
 
-    def get_int(key: str) -> int:
-        m = re.search(rf"\.{re.escape(key)}:\s+(\d+)", block)
-        if not m:
-            raise AssertionError(f"Missing .{key} in metadata for {args.kernel}:\n{block}")
-        return int(m.group(1))
-
-    private_sz = get_int("private_segment_fixed_size")
-    vgprs = get_int("vgpr_count")
-    sgprs = get_int("sgpr_count")
-    wave_sz = get_int("wavefront_size")
-    lds_sz = get_int("group_segment_fixed_size")
-
-    assert private_sz == 0, f"{args.kernel}: scratch spill detected (private_segment_fixed_size={private_sz})"
-    assert wave_sz == 32, f"{args.kernel}: expected wave32, got wavefront_size={wave_sz}"
+    private_sz = meta["private_segment_fixed_size"]
+    vgprs = meta["vgpr_count"]
+    sgprs = meta["sgpr_count"]
+    vgpr_spill = meta["vgpr_spill_count"]
+    sgpr_spill = meta["sgpr_spill_count"]
+    wave_sz = meta["wavefront_size"]
+    lds_sz = meta["group_segment_fixed_size"]
     kd_vgprs = read_kd_allocated_vgprs(args.hsaco, args.kernel, wave_sz)
-    assert vgprs <= args.max_vgprs, f"{args.kernel}: vgpr_count={vgprs} exceeds max {args.max_vgprs}"
 
     # Slice disassembly for this kernel symbol if multiple exist
     k_dis = extract_kernel_disasm(disasm, args.kernel)
@@ -169,7 +218,8 @@ def main() -> int:
     _, waves_per_simd = calc_wave32_occupancy(args.mcpu, eff_vgprs)
     print(
         f"[ISA-AUDIT PASS] {args.kernel}: wave={wave_sz} vgpr={vgprs}/{args.max_vgprs} "
-        f"(kd={kd_vgprs}, {waves_per_simd}w/simd) sgpr={sgprs} lds={lds_sz}B scratch={private_sz}B"
+        f"(kd={kd_vgprs}, {waves_per_simd}w/simd) sgpr={sgprs} "
+        f"spill={vgpr_spill}v/{sgpr_spill}s lds={lds_sz}B scratch={private_sz}B"
     )
     return 0
 

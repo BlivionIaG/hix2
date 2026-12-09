@@ -556,7 +556,7 @@ __device__ __forceinline__ void fwht128_wave(
 #define partition_ctas hix2_partition_ctas
 
 __device__ __forceinline__ G_CPTR(Hix2MegaState) uniform_st(uint64_t state_va) {
-    return reinterpret_cast<G_CPTR(Hix2MegaState)>(hix2_uniform_u64(state_va));
+    return reinterpret_cast<G_CPTR(Hix2MegaState)>(lds_uniform_u64(state_va));
 }
 
 __device__ __forceinline__ G_CPTR(Hix2LayerDesc) uniform_lay(
@@ -566,9 +566,9 @@ __device__ __forceinline__ G_CPTR(Hix2LayerDesc) uniform_lay(
     return reinterpret_cast<G_CPTR(Hix2LayerDesc)>(lds_uniform_u64(lay_va));
 }
 
-template <bool InvVec = true, bool InvSmem = true>
+template <bool InvVec = true, bool InvSmem = true, bool IsIdleSync = false>
 __device__ __forceinline__ void mega_grid_sync(uint64_t state_va, uint32_t* lds_step_gen) {
-    hix2_mega_grid_sync<Hix2MegaState, InvVec, InvSmem, HIX2_MEGA_CTAS>(state_va, lds_step_gen);
+    hix2_mega_grid_sync<Hix2MegaState, InvVec, InvSmem, HIX2_MEGA_CTAS, true, IsIdleSync>(state_va, lds_step_gen);
 }
 
 __device__ __forceinline__ void mega_p2p_begin_seq(
@@ -593,7 +593,8 @@ __device__ __forceinline__ void mega_p2p_sync_and_wait(
     uint32_t* lds_step_gen) {
     mega_grid_sync<false>(state_va, lds_step_gen);
 
-    if (static_cast<uint32_t>(blockIdx.x) == 0u && static_cast<uint32_t>(threadIdx.x) == 0u) {
+    if (hix2_uniform_u32<false>(phase_u32(static_cast<uint32_t>(blockIdx.x))) == 0u &&
+        phase_u32(static_cast<uint32_t>(threadIdx.x)) == 0u) {
         const uint32_t rank = ps->rank;
         const uint32_t world = ps->world;
         G_PTR(uint32_t) seq_p = reinterpret_cast<G_PTR(uint32_t)>(ps->seq_va);
@@ -1232,7 +1233,8 @@ void hix2_decode_megakernel(uint64_t state_va) {
     MEGA_PHASE_CTA_TID; \
     const uint32_t wave = uniform_u32(tid >> 5); \
     const uint32_t lane = tid & 31u; \
-    const uint32_t global_wave = uniform_u32(cta * kMegaWaves + wave)
+    const uint32_t global_wave = uniform_u32(cta * kMegaWaves + wave); \
+    const uint32_t total_waves = uniform_u32(s_loop.mega_ctas * kMegaWaves)
 
     if (static_cast<uint32_t>(threadIdx.x) == 0u) {
         const uint32_t mc = uniform_st(state_va)->mega_ctas;
@@ -1261,11 +1263,10 @@ void hix2_decode_megakernel(uint64_t state_va) {
         s_loop.top_k = 0u;
     }
     __syncthreads();
-    const uint32_t total_waves = uniform_u32(s_loop.mega_ctas * kMegaWaves);
 
     #pragma nounroll
     while (true) {
-        if (uniform_u32(s_loop.cta) == 0u && static_cast<uint32_t>(threadIdx.x) == 0u) {
+        if (uniform_u32(phase_u32(s_loop.cta)) == 0u && phase_u32(static_cast<uint32_t>(threadIdx.x)) == 0u) {
             G_PTR(volatile Hix2StepPacket) pkt = reinterpret_cast<G_PTR(volatile Hix2StepPacket)>(uniform_st(state_va)->step_pkt_va);
             const uint64_t cur_seen = s_loop.seen_seq;
             do {
@@ -1275,9 +1276,19 @@ void hix2_decode_megakernel(uint64_t state_va) {
             } while (true);
             s_loop.t0_clk = gpu_wall_clock64();
         }
-        mega_grid_sync(state_va, &s_loop.step_gen);
+        mega_grid_sync<true, true, true>(state_va, &s_loop.step_gen);
+        if (__builtin_expect(hix2_mega_sync_aborted(s_loop.step_gen), 0)) {
+            if (uniform_u32(phase_u32(s_loop.cta)) == 0u && phase_u32(static_cast<uint32_t>(threadIdx.x)) == 0u) {
+                G_PTR(volatile Hix2StepPacket) pkt = reinterpret_cast<G_PTR(volatile Hix2StepPacket)>(uniform_st(state_va)->step_pkt_va);
+                const uint64_t abort_seq = __atomic_load_n(const_cast<G_PTR(uint64_t)>(&pkt->doorbell_seq), __ATOMIC_ACQUIRE);
+                pkt->status = HIX2_STEP_STATUS_ABORT;
+                pkt->step_cycles = gpu_wall_clock64() - s_loop.t0_clk;
+                asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+                __atomic_store_n(const_cast<G_PTR(uint64_t)>(&pkt->complete_seq), abort_seq, __ATOMIC_RELEASE);
+            }
+            break;
+        }
 
-        uint32_t step_num_visits = HIX2_NUM_VISITS;
         {
             MEGA_PHASE_CTA_TID;
             G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
@@ -1309,7 +1320,6 @@ void hix2_decode_megakernel(uint64_t state_va) {
             }
             __syncthreads();
             const uint32_t u_cmd = __builtin_amdgcn_readfirstlane(s_loop.cmd);
-            step_num_visits = __builtin_amdgcn_readfirstlane(s_loop.num_visits);
             if (u_cmd == HIX2_STEP_CMD_SHUTDOWN) {
                 break;
             }
@@ -1334,7 +1344,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
         }
 
         #pragma nounroll
-        for (uint32_t v = 0u; v < step_num_visits; v = uniform_u32(v + 1u)) {
+        for (uint32_t v = 0u; v < uniform_u32(s_loop.num_visits); v = uniform_u32(v + 1u)) {
             {
                 MEGA_PHASE_CTA_TID;
                 G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
@@ -3088,7 +3098,18 @@ void hix2_decode_megakernel(uint64_t state_va) {
             mega_grid_sync(state_va, &s_loop.step_gen);
         }
 
-        if (uniform_u32(s_loop.cta) == 0u) {
+        if (__builtin_expect(hix2_mega_sync_aborted(s_loop.step_gen), 0)) {
+            if (uniform_u32(phase_u32(s_loop.cta)) == 0u && phase_u32(static_cast<uint32_t>(threadIdx.x)) == 0u) {
+                G_PTR(volatile Hix2StepPacket) pkt = reinterpret_cast<G_PTR(volatile Hix2StepPacket)>(uniform_st(state_va)->step_pkt_va);
+                pkt->status = HIX2_STEP_STATUS_ABORT;
+                pkt->step_cycles = gpu_wall_clock64() - s_loop.t0_clk;
+                asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+                __atomic_store_n(const_cast<G_PTR(uint64_t)>(&pkt->complete_seq), s_loop.seen_seq, __ATOMIC_RELEASE);
+            }
+            break;
+        }
+
+        if (uniform_u32(phase_u32(s_loop.cta)) == 0u) {
             G_CPTR(Hix2MegaState) __restrict__ st = uniform_st(state_va);
             const bool do_sample = (s_loop.temperature > 0.0f && s_loop.top_k != 1u && st->tp_world <= 1u);
             if (do_sample) {
@@ -3100,6 +3121,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                 if (static_cast<uint32_t>(threadIdx.x) == 0u) {
                     G_PTR(volatile Hix2StepPacket) pkt = reinterpret_cast<G_PTR(volatile Hix2StepPacket)>(st->step_pkt_va);
                     pkt->out_token_id = sampled;
+                    pkt->status = HIX2_STEP_STATUS_OK;
                     pkt->step_cycles = gpu_wall_clock64() - s_loop.t0_clk;
                     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
                     __atomic_store_n(const_cast<G_PTR(uint64_t)>(&pkt->complete_seq), s_loop.seen_seq, __ATOMIC_RELEASE);
@@ -3123,6 +3145,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                     mega_p2p_argmax_cta0(st->p2p_state_va, g_val, g_idx, &g_idx);
                 }
                 pkt->out_token_id = g_idx;
+                pkt->status = HIX2_STEP_STATUS_OK;
                 pkt->step_cycles = gpu_wall_clock64() - s_loop.t0_clk;
                 asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
                 __atomic_store_n(const_cast<G_PTR(uint64_t)>(&pkt->complete_seq), s_loop.seen_seq, __ATOMIC_RELEASE);

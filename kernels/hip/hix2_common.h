@@ -180,7 +180,9 @@ __device__ __forceinline__ uint4 hix2_load_uint4_slc(G_CPTR(uint4) __restrict__ 
 
 __device__ __forceinline__ float hix2_block_sum_256_f32(float v, float* lds_red) {
     v = hix2_wave_sum_f32(v);
-    const int tid = static_cast<int>(threadIdx.x);
+    uint32_t tid_u = static_cast<uint32_t>(threadIdx.x);
+    asm volatile("" : "+v"(tid_u));
+    const int tid = static_cast<int>(tid_u);
     const int lane = tid & (HIX2_WAVE_SIZE - 1);
     const int wave = tid >> 5;
     __syncthreads();

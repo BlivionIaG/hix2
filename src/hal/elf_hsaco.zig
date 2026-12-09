@@ -21,6 +21,10 @@ pub const ParsedKernel = struct {
     group_segment_fixed_size: u32,
     private_segment_fixed_size: u32,
     hidden_offset: ?u32,
+    vgpr_count: u32 = 0,
+    kd_vgprs: u32 = 0,
+    sgpr_count: u32 = 0,
+    wavefront_size: u32 = 32,
 };
 
 pub const ParsedElf = struct {
@@ -244,6 +248,28 @@ fn mpDecode(alloc: std.mem.Allocator, b: []const u8, pos: *usize) anyerror!MpVal
     };
 }
 
+fn readKdVgprs(
+    elf_bytes: []const u8,
+    min_vaddr: u64,
+    segs: []const LoadSegment,
+    kd_sym_off: u64,
+    wavefront_size: u32,
+) u32 {
+    const vaddr = min_vaddr + kd_sym_off;
+    for (segs) |seg| {
+        if (vaddr >= seg.vaddr and (vaddr - seg.vaddr) + 0x34 <= seg.filesz) {
+            const off = seg.file_off + @as(usize, @intCast(vaddr - seg.vaddr));
+            if (off + 0x34 <= elf_bytes.len) {
+                const rsrc1 = readU32(elf_bytes, off + 0x30);
+                const gran_vgpr = rsrc1 & 0x3F;
+                const step: u32 = if (wavefront_size == 64) 4 else 8;
+                return (gran_vgpr + 1) * step;
+            }
+        }
+    }
+    return 0;
+}
+
 /// Parses an ELF64 AMDGCN `.hsaco` byte slice; owns kernel name strings freed by `deinit`.
 pub fn parseHsaco(allocator: std.mem.Allocator, elf_bytes: []const u8) !ParsedElf {
     if (elf_bytes.len < 64) return error.InvalidElf;
@@ -368,6 +394,13 @@ pub fn parseHsaco(allocator: std.mem.Allocator, elf_bytes: []const u8) !ParsedEl
                         const ka_sz = if (item.get(".kernarg_segment_size")) |v| v.asU32() orelse 256 else 256;
                         const grp_sz = if (item.get(".group_segment_fixed_size")) |v| v.asU32() orelse 0 else 0;
                         const prv_sz = if (item.get(".private_segment_fixed_size")) |v| v.asU32() orelse 0 else 0;
+                        const vgpr_cnt = if (item.get(".vgpr_count")) |v| v.asU32() orelse 0 else 0;
+                        const sgpr_cnt = if (item.get(".sgpr_count")) |v| v.asU32() orelse 0 else 0;
+                        const wave_sz = if (item.get(".wavefront_size")) |v| v.asU32() orelse 32 else 32;
+                        const kd_vgprs = if (std.mem.endsWith(u8, sym_name, ".kd"))
+                            readKdVgprs(elf_bytes, min_vaddr, segs.items, sym_off, wave_sz)
+                        else
+                            vgpr_cnt;
 
                         var hid_off: ?u32 = null;
                         if (item.get(".args")) |args_val| {
@@ -394,6 +427,10 @@ pub fn parseHsaco(allocator: std.mem.Allocator, elf_bytes: []const u8) !ParsedEl
                             .group_segment_fixed_size = grp_sz,
                             .private_segment_fixed_size = prv_sz,
                             .hidden_offset = hid_off,
+                            .vgpr_count = vgpr_cnt,
+                            .kd_vgprs = kd_vgprs,
+                            .sgpr_count = sgpr_cnt,
+                            .wavefront_size = wave_sz,
                         });
                     }
                 },
@@ -430,4 +467,18 @@ test "msgpack map/array decode" {
     try std.testing.expectEqual(@as(usize, 1), arr.len);
     try std.testing.expectEqualStrings("x", arr[0].get("name").?.asStr().?);
     try std.testing.expectEqual(@as(u32, 16), arr[0].get("sz").?.asU32().?);
+}
+
+test "readKdVgprs wave32 and wave64 granules" {
+    var kd_bytes: [64]u8 = @splat(0);
+    // gran_vgpr = 15 (bits [5:0] of rsrc1 at +0x30): wave32 -> 128, wave64 -> 64
+    std.mem.writeInt(u32, kd_bytes[0x30..0x34], 15, .little);
+    const segs = [_]LoadSegment{.{
+        .file_off = 0,
+        .vaddr = 0x1000,
+        .filesz = kd_bytes.len,
+        .memsz = kd_bytes.len,
+    }};
+    try std.testing.expectEqual(@as(u32, 128), readKdVgprs(&kd_bytes, 0x1000, &segs, 0, 32));
+    try std.testing.expectEqual(@as(u32, 64), readKdVgprs(&kd_bytes, 0x1000, &segs, 0, 64));
 }

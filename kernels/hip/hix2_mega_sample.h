@@ -328,7 +328,7 @@ __device__ __forceinline__ uint32_t hix2_sample_logits_block256(
     return sm.s_out_tok;
 }
 
-static __device__ __attribute__((noinline)) uint32_t hix2_mega_sample_logits_ni(
+__device__ __forceinline__ uint32_t hix2_mega_sample_logits_ni(
     G_PTR(float) logits,
     uint32_t n,
     float temperature,
@@ -336,7 +336,9 @@ static __device__ __attribute__((noinline)) uint32_t hix2_mega_sample_logits_ni(
     uint32_t top_k,
     float rand_u01,
     Hix2SampleSmem* sm) {
+    uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    asm volatile("" : "+v"(tid));
     return hix2_sample_logits_block256<false>(
         logits, n, 0.0f, temperature, top_p, top_k, rand_u01,
-        static_cast<uint32_t>(threadIdx.x), sm);
+        tid, sm);
 }

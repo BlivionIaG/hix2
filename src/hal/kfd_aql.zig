@@ -396,6 +396,10 @@ const TopoGpu = struct {
     ctl_stack_size: u32,
     location_id: u32,
     vram_bytes: u64 = 0,
+    simd_per_cu: u32 = 2,
+    max_waves_per_simd: u32 = 16,
+    lds_size_bytes: u32 = 64 * 1024,
+    wave_size: u32 = 32,
 };
 
 fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
@@ -434,6 +438,10 @@ fn discoverRdnaGpus(out: *[16]TopoGpu, arch_filter_gfx: ?u32) usize {
 
         const drm = parsePropU32(props, "drm_render_minor") orelse continue;
         const simd = parsePropU32(props, "simd_count") orelse 144;
+        const simd_per_cu = parsePropU32(props, "simd_per_cu") orelse 2;
+        const max_waves_per_simd = parsePropU32(props, "max_waves_per_simd") orelse 16;
+        const lds_kb = parsePropU32(props, "lds_size_in_kb") orelse 64;
+        const wave_sz = parsePropU32(props, "wave_front_size") orelse 32;
         const cwsr = parsePropU32(props, "cwsr_size") orelse DEFAULT_CWSR_SIZE;
         const ctl = parsePropU32(props, "ctl_stack_size") orelse DEFAULT_CTL_STACK_SIZE;
         const loc = parsePropU32(props, "location_id") orelse 0;
@@ -453,6 +461,10 @@ fn discoverRdnaGpus(out: *[16]TopoGpu, arch_filter_gfx: ?u32) usize {
                 .ctl_stack_size = ctl,
                 .location_id = loc,
                 .vram_bytes = vram_bytes,
+                .simd_per_cu = simd_per_cu,
+                .max_waves_per_simd = max_waves_per_simd,
+                .lds_size_bytes = lds_kb * 1024,
+                .wave_size = wave_sz,
             };
             count += 1;
         }
@@ -562,6 +574,7 @@ pub const KfdAql = struct {
         .freeSignal = freeSignal,
         .simdCount = simdCount,
         .gfxTarget = gfxTarget,
+        .gpuInfo = gpuInfo,
         .beginGraphCapture = beginGraphCapture,
         .endGraphCapture = endGraphCapture,
         .replayGraph = replayGraph,
@@ -582,6 +595,33 @@ pub const KfdAql = struct {
         const self = fromCtx(ctx);
         if (dev >= self.num_devs) return 0;
         return self.devs[dev].topo.gfx_target;
+    }
+
+    fn gpuInfo(ctx: *anyopaque, dev: u32) hal.GpuInfo {
+        const self = fromCtx(ctx);
+        if (dev >= self.num_devs) {
+            return .{
+                .dev_idx = dev,
+                .gpu_id = 0,
+                .drm_render_minor = 0,
+                .simd_count = 0,
+                .gfx_target = 0,
+            };
+        }
+        const topo = self.devs[dev].topo;
+        return .{
+            .dev_idx = dev,
+            .gpu_id = topo.gpu_id,
+            .drm_render_minor = topo.drm_render_minor,
+            .simd_count = topo.simd_count,
+            .gfx_target = topo.gfx_target,
+            .location_id = topo.location_id,
+            .vram_bytes = topo.vram_bytes,
+            .simd_per_cu = topo.simd_per_cu,
+            .max_waves_per_simd = topo.max_waves_per_simd,
+            .lds_size_bytes = topo.lds_size_bytes,
+            .wave_size = topo.wave_size,
+        };
     }
 
     fn fromCtx(ctx: *anyopaque) *KfdAql {
@@ -774,6 +814,10 @@ pub const KfdAql = struct {
                 .gfx_target = topo.gfx_target,
                 .location_id = topo.location_id,
                 .vram_bytes = topo.vram_bytes,
+                .simd_per_cu = topo.simd_per_cu,
+                .max_waves_per_simd = topo.max_waves_per_simd,
+                .lds_size_bytes = topo.lds_size_bytes,
+                .wave_size = topo.wave_size,
             };
         }
         return info;
@@ -1201,6 +1245,10 @@ pub const KfdAql = struct {
                     .group_segment_size = k.group_segment_fixed_size,
                     .private_segment_size = k.private_segment_fixed_size,
                     .hidden_offset = k.hidden_offset,
+                    .vgpr_count = k.vgpr_count,
+                    .kd_vgprs = k.kd_vgprs,
+                    .sgpr_count = k.sgpr_count,
+                    .wavefront_size = k.wavefront_size,
                 };
             }
         }

@@ -306,6 +306,7 @@ pub const CpuHal = struct {
         if (@hasField(hal.DeviceHAL.VTable, "gfxTarget")) {
             vt.gfxTarget = gfxTarget;
         }
+        vt.gpuInfo = null;
         vt.beginGraphCapture = beginGraphCapture;
         vt.endGraphCapture = endGraphCapture;
         vt.replayGraph = replayGraph;

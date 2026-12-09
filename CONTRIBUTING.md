@@ -45,7 +45,8 @@ zig build test --summary all
 ldd ./zig-out/bin/hix2-smoke   # no libamdhip64 / libhsa-runtime64 / librocblas / librccl
 ```
 
-- All host unit tests and offline ISA audits (`wave=32`, `scratch=0B`, zero `flat_load_` on audited prefill attention, L3 combine, L3 multi-query decode, P2P collective, and ViT cell-packing kernels) must pass.
+- All host unit tests and offline ISA audits (`wave=32`, `scratch=0B`, zero `vgpr_spill_count` / `sgpr_spill_count`, zero `flat_load_` on audited prefill attention, L3 combine, L3 multi-query decode, P2P collective, and ViT cell-packing kernels) must pass.
+- **Compiler parity (`-Drocm-path` / `-Dllvm-bin`):** CI builds inside `rocm/dev-ubuntu-24.04:7.2.4` (`-Drocm-path=/opt/rocm -Dllvm-bin=/opt/rocm/llvm/bin`, LLVM 22). `build.zig` automatically prefers an installed ROCm `7.2.4`..`7.2.1` toolchain (or `/opt/rocm` when its `.info/version` is `7.2.x`) before falling back to `/opt/rocm/core-7.14` (LLVM 23 on `par1-cs25`). Pass `-Drocm-path=<root> -Dllvm-bin=<root>/llvm/bin` explicitly when reproducing CI register allocation locally.
 - Static `x86_64-linux-musl` builds (`zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3`) must produce a statically linked `hix2` binary and `hix2:distroless` container ([Dockerfile](Dockerfile), `gcr.io/distroless/static-debian13:nonroot`; published to GHCR on `v*` tags via [release.yml](.github/workflows/release.yml)) with zero ROCm libraries.
 - `--backend hip` is strictly for profiler (`rocprofv3`/`rocprof`) and debugger (`rocgdb`) compatibility until a native `hix2` profiler/debugger exists, and is disabled in static `musl`/distroless builds.
 

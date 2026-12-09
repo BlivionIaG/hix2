@@ -103,11 +103,11 @@ __device__ __forceinline__ void dense_gemv_f16_lds(
     }
 }
 
-template <bool InvVec = true, bool InvSmem = true>
+template <bool InvVec = true, bool InvSmem = true, bool IsIdleSync = false>
 __device__ __forceinline__ void mega_grid_sync(
     uint64_t state_va,
     L_PTR(uint32_t) lds_step_gen) {
-    hix2_mega_grid_sync_striped<Hix2Qwen4MegaState, InvVec, InvSmem, 0u, false>(state_va, lds_step_gen);
+    hix2_mega_grid_sync_striped<Hix2Qwen4MegaState, InvVec, InvSmem, 0u, false, IsIdleSync>(state_va, lds_step_gen);
 }
 
 template <bool EnableProfile>
@@ -117,14 +117,16 @@ __device__ __forceinline__ void mega_prof_mark(
     uint32_t cta,
     uint32_t tid) {
     if constexpr (EnableProfile) {
-        const uint64_t prof_va = hix2_uniform_u64<false>(uniform_st(state_va)->profile_va);
-        if (__builtin_expect(prof_va != 0ull, 0) && cta == 0u && tid == 0u) {
-            const uint64_t now = gpu_wall_clock64();
-            G_PTR(uint64_t) p = reinterpret_cast<G_PTR(uint64_t)>(prof_va);
-            if (bucket < 31u) {
-                p[bucket] += now - p[31];
+        if (hix2_uniform_u32<true>(hix2_phase_u32(cta)) == 0u && hix2_phase_u32(tid) == 0u) {
+            const uint64_t prof_va = reinterpret_cast<G_CPTR(Hix2Qwen4MegaState)>(hix2_uniform_u64<true>(state_va))->profile_va;
+            if (__builtin_expect(prof_va != 0ull, 0)) {
+                const uint64_t now = gpu_wall_clock64();
+                G_PTR(uint64_t) p = reinterpret_cast<G_PTR(uint64_t)>(prof_va);
+                if (bucket < 31u) {
+                    p[bucket] += now - p[31];
+                }
+                p[31] = now;
             }
-            p[31] = now;
         }
     }
 }
@@ -1364,7 +1366,7 @@ __device__ __forceinline__ void qwen4_qsa_idx_topk_cta0(
 
 template <bool EnableProfile>
 __device__ __forceinline__ void qwen4_decode_megakernel_impl(Hix2Qwen4MegaLaunchArgs launch_args) {
-    const uint64_t state_va = launch_args.state_va;
+    uint64_t state_va = launch_args.state_va;
 
     __shared__ union {
         float red[8];
@@ -1503,10 +1505,23 @@ __device__ __forceinline__ void qwen4_decode_megakernel_impl(Hix2Qwen4MegaLaunch
             } while (true);
             s_loop.t0_clk = gpu_wall_clock64();
         }
-        mega_grid_sync<true>(state_va, &s_loop.step_gen);
+        mega_grid_sync<true, true, true>(state_va, &s_loop.step_gen);
+        if (__builtin_expect(hix2_mega_sync_aborted(s_loop.step_gen), 0)) {
+            if (uniform_u32(s_loop.cta) == 0u && static_cast<uint32_t>(threadIdx.x) == 0u) {
+                G_CPTR(Hix2Qwen4MegaState) st = uniform_st(state_va);
+                G_PTR(Hix2Qwen4StepPacket) pkt = reinterpret_cast<G_PTR(Hix2Qwen4StepPacket)>(st->step_pkt_va);
+                const uint64_t abort_seq = __hip_atomic_load(&pkt->seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+                pkt->status = HIX2_QWEN4_STEP_STATUS_ABORT;
+                pkt->step_cycles = gpu_wall_clock64() - s_loop.t0_clk;
+                asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+                __hip_atomic_store(&pkt->complete_seq, abort_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
+            break;
+        }
 
         uint32_t u_num_layers = 0u;
         {
+            state_va = hix2_uniform_u64<true>(launch_args.state_va);
             Q4_PHASE_CTA_TID;
             G_CPTR(Hix2Qwen4MegaState) st = uniform_st(state_va);
             G_PTR(Hix2Qwen4StepPacket) pkt = reinterpret_cast<G_PTR(Hix2Qwen4StepPacket)>(st->step_pkt_va);
@@ -1561,6 +1576,7 @@ __device__ __forceinline__ void qwen4_decode_megakernel_impl(Hix2Qwen4MegaLaunch
         bool s_hat_ready = false;
         #pragma nounroll
         for (uint32_t l = 0u; l < u_num_layers; l = uniform_u32(l + 1u)) {
+            state_va = hix2_uniform_u64<true>(launch_args.state_va);
             G_CPTR(Hix2Qwen4MegaState) st_l = uniform_st(state_va);
             G_CPTR(Hix2Qwen4MegaLayerDesc) lay = reinterpret_cast<G_CPTR(Hix2Qwen4MegaLayerDesc)>(
                 uniform_u64(reinterpret_cast<uint64_t>(
@@ -3479,6 +3495,7 @@ __device__ __forceinline__ void qwen4_decode_megakernel_impl(Hix2Qwen4MegaLaunch
 
         // 3. Final HC norm (if not already fused into last layer M7) + down_silu + up_gate_mix -> final_h_va
         {
+            state_va = hix2_uniform_u64<true>(launch_args.state_va);
             G_CPTR(Hix2Qwen4MegaState) st_f = uniform_st(state_va);
             qwen4_hc_sublayer_in(
                 state_va, &s_loop.step_gen,
@@ -3677,6 +3694,18 @@ __device__ __forceinline__ void qwen4_decode_megakernel_impl(Hix2Qwen4MegaLaunch
             }
             mega_grid_sync<true, false>(state_va, &s_loop.step_gen);
             mega_prof_mark<EnableProfile>(state_va, 17u, cta, tid);
+        }
+
+        if (__builtin_expect(hix2_mega_sync_aborted(s_loop.step_gen), 0)) {
+            if (uniform_u32(s_loop.cta) == 0u && static_cast<uint32_t>(threadIdx.x) == 0u) {
+                G_CPTR(Hix2Qwen4MegaState) st = uniform_st(state_va);
+                G_PTR(Hix2Qwen4StepPacket) pkt = reinterpret_cast<G_PTR(Hix2Qwen4StepPacket)>(st->step_pkt_va);
+                pkt->status = HIX2_QWEN4_STEP_STATUS_ABORT;
+                pkt->step_cycles = gpu_wall_clock64() - s_loop.t0_clk;
+                asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+                __hip_atomic_store(&pkt->complete_seq, s_loop.seen_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
+            break;
         }
 
         if (uniform_u32(s_loop.cta) == 0u) {
