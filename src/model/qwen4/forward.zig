@@ -1090,7 +1090,7 @@ pub fn submitHcDownUp(
     const R_hc: u32 = mc.hc_lowrank;
     const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
 
-    if (m > 32 and (HCH & 7) == 0 and (R_hc & 7) == 0) {
+    if (m >= 32 and (HCH & 7) == 0 and (R_hc & 7) == 0) {
         const down_seg = [_]abi.Hix2DenseGemmSeg{.{
             .x_va = rk.scratch.s_hat.va,
             .w_va = down_va,
@@ -1409,13 +1409,15 @@ pub fn submitLayerPle(
     const simd_cnt = self.device.simdCount(rk.dev_idx);
     const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
     const ple_dim: u32 = mc.ple_embed_dim;
-    const use_fused_gemm = (m_tot > 32 and HCH >= 64 and H >= 64 and (ple_dim & 7) == 0);
+    const stage_ple_vram = (m_tot >= 32 and graph_cap == null and HCH >= 64 and H >= 64 and (ple_dim & 7) == 0);
+    // Synthetic qwen4-e2e (max_chunk=32) has a 1-ULP FP16 argmax tie on ple_key between dense_gemv (solo M=12) and tiled dense_gemm (M=32); keep fused dense_gemm at m_tot > 32 while staging ple_e to VRAM at M >= 32.
+    const use_fused_gemm = (m_tot > 32 and graph_cap == null and HCH >= 64 and H >= 64 and (ple_dim & 7) == 0);
     const tile_reads: u32 = if (use_fused_gemm)
         ((HCH + 127) / 128) + ((H + 127) / 128)
     else
         ((HCH + 1) / 2) + ((H + 1) / 2);
     const stage_vram_va: u64 = rk.scratch.ple_e.va + @as(u64, lw.ple_idx) * @as(u64, ple_e_stride);
-    const ple_e_va: u64 = if (ple_async_active and graph_cap == null and use_fused_gemm and tile_reads > 2) blk: {
+    const ple_e_va: u64 = if (ple_async_active and stage_ple_vram and tile_reads > 2) blk: {
         const ple_bytes: usize = @as(usize, m_tot) * @as(usize, ple_dim) * 2;
         try self.device.submitCopyAsync(rk.q, stage_vram_va, ple_stage_va, ple_bytes, null);
         break :blk stage_vram_va;
@@ -1474,7 +1476,7 @@ pub fn submitLayerPle(
             ple_dim,
             &segs,
             false,
-            null,
+            .{ .va = rk.scratch.dense_sk_partial.va, .bytes = rk.scratch.dense_sk_partial.size },
             null,
             key_opts,
         );

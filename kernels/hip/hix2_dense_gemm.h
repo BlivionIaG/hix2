@@ -380,17 +380,39 @@ __device__ __forceinline__ void hix2_dense_gemm_run(
             lstore(0);
             __syncthreads();
             int kt = kt0;
-            for (; kt + 1 < kt1; kt += 2) {
-                gload(kt + 1);
-                run(0);
-                lstore(1);
-                __syncthreads();
-                if (kt + 2 < kt1) gload(kt + 2);
-                run(1);
-                if (kt + 2 < kt1) lstore(0);
-                __syncthreads();
+            if constexpr (BM >= 128) {
+                for (; kt + 1 < kt1; kt += 2) {
+                    gload(kt + 1);
+                    run(0);
+                    lstore(1);
+                    __syncthreads();
+                    if (kt + 2 < kt1) gload(kt + 2);
+                    run(1);
+                    if (kt + 2 < kt1) lstore(0);
+                    __syncthreads();
+                }
+                if (kt < kt1) run(0);
+            } else {
+                for (; kt + 2 < kt1; kt += 2) {
+                    gload(kt + 1);
+                    run(0);
+                    lstore(1);
+                    __syncthreads();
+                    gload(kt + 2);
+                    run(1);
+                    lstore(0);
+                    __syncthreads();
+                }
+                if (kt + 1 < kt1) {
+                    gload(kt + 1);
+                    run(0);
+                    lstore(1);
+                    __syncthreads();
+                    run(1);
+                } else {
+                    run(0);
+                }
             }
-            if (kt < kt1) run(0);
         }
     }
 
@@ -434,7 +456,7 @@ __device__ __forceinline__ void hix2_dense_gemm_run(
 #endif
 }
 
-template <class P, int MAX_K_CHUNKS = 4>
+template <class P, int = 4>
 __device__ __forceinline__ void hix2_hc_up_gate_mix_tiled_run(
     const Hix2Qwen4HcUpGateMixArgs& args) {
     constexpr int BM = P::BM;
@@ -450,9 +472,6 @@ __device__ __forceinline__ void hix2_hc_up_gate_mix_tiled_run(
     constexpr int CPR = P::CPR;
     constexpr int A_PER_T = P::A_PER_T;
     constexpr int B_PER_T = P::B_PER_T;
-    constexpr int A_STAGE_BYTES = BM * LD * 2;
-    constexpr int B_STAGE_BYTES = BN * LD * 2;
-    static_assert(MAX_K_CHUNKS * A_STAGE_BYTES + 2 * B_STAGE_BYTES <= 65536, "HC up_gate_mix LDS <= 64 KiB");
 
     const int M = static_cast<int>(args.m_tokens);
     const int H = static_cast<int>(args.hidden_size);
@@ -467,11 +486,10 @@ __device__ __forceinline__ void hix2_hc_up_gate_mix_tiled_run(
     if (m0 >= M || n0 >= H) return;
 
     const int nk = (K + BK - 1) / BK;
-    if (nk > MAX_K_CHUNKS) return;
     const bool k_tail = (K & (BK - 1)) != 0;
 
-    __shared__ __attribute__((aligned(16))) char lds_a[MAX_K_CHUNKS * A_STAGE_BYTES];
-    __shared__ __attribute__((aligned(16))) char lds_b[2 * B_STAGE_BYTES];
+    // Double-buffered A + B in LDS keeps footprint <= 16 KiB for higher CU occupancy.
+    __shared__ __attribute__((aligned(16))) char lds[P::LDS_BYTES];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int tx = tid % TX;
@@ -536,27 +554,21 @@ __device__ __forceinline__ void hix2_hc_up_gate_mix_tiled_run(
         static_cast<int>(static_cast<uint32_t>(M) * static_cast<uint32_t>(K) * 2u),
         0x31014000);
 
-    for (int kt = 0; kt < nk; ++kt) {
+    u32x4 ra[A_PER_T], rb[B_PER_T];
+    auto gload = [&](const __amdgpu_buffer_rsrc_t& rsw, int kt) {
         const uint32_t kb = static_cast<uint32_t>(kt * BK * 2);
-        char* as = lds_a + kt * A_STAGE_BYTES;
         #pragma unroll
         for (int v = 0; v < A_PER_T; ++v) {
-            const int c = tid + v * T;
-            if (A_PER_T * T == P::A_CHUNKS || c < P::A_CHUNKS) {
-                u32x4 q = __builtin_amdgcn_raw_buffer_load_b128(rsa, aoff[v], kb, 0);
+            if (A_PER_T * T == P::A_CHUNKS || tid + v * T < P::A_CHUNKS) {
+                const u32x4 q = __builtin_amdgcn_raw_buffer_load_b128(rsa, aoff[v], kb, 0);
                 if (k_tail) {
-                    const int kc = (c % CPR) * CH;
-                    if (kt * BK + kc >= K) q = u32x4{0u, 0u, 0u, 0u};
+                    const int kc = ((tid + v * T) % CPR) * CH;
+                    ra[v] = (kt * BK + kc < K) ? q : u32x4{0u, 0u, 0u, 0u};
+                } else {
+                    ra[v] = q;
                 }
-                *reinterpret_cast<u32x4*>(as + store_off(c / CPR, c % CPR)) = q;
             }
         }
-    }
-    __syncthreads();
-
-    u32x4 rb[B_PER_T];
-    auto gload_b = [&](const __amdgpu_buffer_rsrc_t& rsw, int kt) {
-        const uint32_t kb = static_cast<uint32_t>(kt * BK * 2);
         #pragma unroll
         for (int v = 0; v < B_PER_T; ++v) {
             if (B_PER_T * T == P::B_CHUNKS || tid + v * T < P::B_CHUNKS) {
@@ -570,8 +582,16 @@ __device__ __forceinline__ void hix2_hc_up_gate_mix_tiled_run(
             }
         }
     };
-    auto lstore_b = [&](int buf) {
-        char* bs = lds_b + buf * B_STAGE_BYTES;
+    auto lstore = [&](int buf) {
+        char* as = lds + buf * P::STAGE * 2;
+        char* bs = as + P::A_LDS * 2;
+        #pragma unroll
+        for (int v = 0; v < A_PER_T; ++v) {
+            const int c = tid + v * T;
+            if (A_PER_T * T == P::A_CHUNKS || c < P::A_CHUNKS) {
+                *reinterpret_cast<u32x4*>(as + store_off(c / CPR, c % CPR)) = ra[v];
+            }
+        }
         #pragma unroll
         for (int v = 0; v < B_PER_T; ++v) {
             const int c = tid + v * T;
@@ -600,10 +620,10 @@ __device__ __forceinline__ void hix2_hc_up_gate_mix_tiled_run(
         for (int ni = 0; ni < WN; ++ni) mix_acc[mi][ni] = hix2_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
     }
 
-    auto compute_ab = [&](int akt, int bbuf) {
+    auto compute = [&](int buf) {
         if (!wave_live) return;
-        const char* as = lds_a + akt * A_STAGE_BYTES;
-        const char* bs = lds_b + bbuf * B_STAGE_BYTES;
+        const char* as = lds + buf * P::STAGE * 2;
+        const char* bs = as + P::A_LDS * 2;
         const int m_base = wm * (BM / P::MWAVES) + l16;
         const int n_base = wn * (BN / P::NWAVES) + l16;
         #pragma unroll 1
@@ -640,31 +660,54 @@ __device__ __forceinline__ void hix2_hc_up_gate_mix_tiled_run(
         for (int j = 0; j < TN; ++j) mix_acc[i][j] = 0.0f;
     }
 
-    auto compute_ab = [&](int akt, int bbuf) {
+    auto compute = [&](int buf) {
         if (!wave_live) return;
-        const char* as = lds_a + akt * A_STAGE_BYTES;
-        const char* bs = lds_b + bbuf * B_STAGE_BYTES;
+        const char* as = lds + buf * P::STAGE * 2;
+        const char* bs = as + P::A_LDS * 2;
         #pragma unroll 1
         for (int kk = 0; kk < BK; kk += P::KSTEP) {
-            Frag af[TM], bf[TN];
-            #pragma unroll
-            for (int i = 0; i < TM; ++i) {
-                af[i] = *reinterpret_cast<const Frag*>(as + (ty + TY * i) * LD * 2 + frag_off(kk, swa));
-            }
-            #pragma unroll
-            for (int j = 0; j < TN; ++j) {
-                bf[j] = *reinterpret_cast<const Frag*>(bs + (tx + TX * j) * LD * 2 + frag_off(kk, swb));
-            }
-            #pragma unroll
-            for (int i = 0; i < TM; ++i) {
+            if constexpr (BM <= 32) {
+                Frag bf[TN];
                 #pragma unroll
                 for (int j = 0; j < TN; ++j) {
+                    bf[j] = *reinterpret_cast<const Frag*>(bs + (tx + TX * j) * LD * 2 + frag_off(kk, swb));
+                }
+                #pragma unroll
+                for (int i = 0; i < TM; ++i) {
+                    const Frag af = *reinterpret_cast<const Frag*>(as + (ty + TY * i) * LD * 2 + frag_off(kk, swa));
                     #pragma unroll
-                    for (int t = 0; t < P::ND; ++t) {
-                        acc[i][j] = hix2_dot2_u32(
-                            af[i][t],
-                            bf[j][P::BROT ? ((P::ND == 2) ? (1 - t) : (t ^ 1)) : t],
-                            acc[i][j]);
+                    for (int j = 0; j < TN; ++j) {
+                        #pragma unroll
+                        for (int t = 0; t < P::ND; ++t) {
+                            acc[i][j] = hix2_dot2_u32(
+                                af[t],
+                                bf[j][P::BROT ? ((P::ND == 2) ? (1 - t) : (t ^ 1)) : t],
+                                acc[i][j]);
+                        }
+                    }
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+            } else {
+                Frag af[TM], bf[TN];
+                #pragma unroll
+                for (int i = 0; i < TM; ++i) {
+                    af[i] = *reinterpret_cast<const Frag*>(as + (ty + TY * i) * LD * 2 + frag_off(kk, swa));
+                }
+                #pragma unroll
+                for (int j = 0; j < TN; ++j) {
+                    bf[j] = *reinterpret_cast<const Frag*>(bs + (tx + TX * j) * LD * 2 + frag_off(kk, swb));
+                }
+                #pragma unroll
+                for (int i = 0; i < TM; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < TN; ++j) {
+                        #pragma unroll
+                        for (int t = 0; t < P::ND; ++t) {
+                            acc[i][j] = hix2_dot2_u32(
+                                af[i][t],
+                                bf[j][P::BROT ? ((P::ND == 2) ? (1 - t) : (t ^ 1)) : t],
+                                acc[i][j]);
+                        }
                     }
                 }
             }
@@ -696,23 +739,28 @@ __device__ __forceinline__ void hix2_hc_up_gate_mix_tiled_run(
             static_cast<int>(static_cast<uint32_t>(H) * static_cast<uint32_t>(K) * 2u),
             0x31014000);
 
-        gload_b(rsw, 0);
-        lstore_b(0);
+        gload(rsw, 0);
+        lstore(0);
         __syncthreads();
         int kt = 0;
-        for (; kt + 1 < nk; kt += 2) {
-            gload_b(rsw, kt + 1);
-            compute_ab(kt, 0);
-            lstore_b(1);
+        for (; kt + 2 < nk; kt += 2) {
+            gload(rsw, kt + 1);
+            compute(0);
+            lstore(1);
             __syncthreads();
-            if (kt + 2 < nk) gload_b(rsw, kt + 2);
-            compute_ab(kt + 1, 1);
-            if (kt + 2 < nk) lstore_b(0);
+            gload(rsw, kt + 2);
+            compute(1);
+            lstore(0);
             __syncthreads();
         }
-        if (kt < nk) {
-            compute_ab(kt, 0);
-            if (hc + 1 < HC) __syncthreads();
+        if (kt + 1 < nk) {
+            gload(rsw, kt + 1);
+            compute(0);
+            lstore(1);
+            __syncthreads();
+            compute(1);
+        } else {
+            compute(0);
         }
 
 #if defined(HIX2_RDNA3)
@@ -755,6 +803,7 @@ __device__ __forceinline__ void hix2_hc_up_gate_mix_tiled_run(
             }
         }
 #endif
+        if (hc + 1 < HC) __syncthreads();
     }
 
 #if defined(HIX2_RDNA3)

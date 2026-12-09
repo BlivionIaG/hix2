@@ -9,6 +9,7 @@ pub const Kernels = struct {
     g64: hal.KernelDesc,
     g64x64: ?hal.KernelDesc = null,
     g32x64: ?hal.KernelDesc = null,
+    g64x128_sk: ?hal.KernelDesc = null,
     g64x64_sk: ?hal.KernelDesc = null,
     g32x64_sk: ?hal.KernelDesc = null,
     sk_reduce: ?hal.KernelDesc = null,
@@ -19,6 +20,7 @@ pub const Kernels = struct {
             .g64 = try device.getKernel(module, "hix2_dense_gemm_64x128"),
             .g64x64 = device.getKernel(module, "hix2_dense_gemm_64x64") catch null,
             .g32x64 = device.getKernel(module, "hix2_dense_gemm_32x64") catch null,
+            .g64x128_sk = device.getKernel(module, "hix2_dense_gemm_64x128_sk") catch null,
             .g64x64_sk = device.getKernel(module, "hix2_dense_gemm_64x64_sk") catch null,
             .g32x64_sk = device.getKernel(module, "hix2_dense_gemm_32x64_sk") catch null,
             .sk_reduce = device.getKernel(module, "hix2_dense_gemm_sk_reduce") catch null,
@@ -52,27 +54,28 @@ pub const SkReduceArgs = extern struct {
 pub const TileKind = enum {
     t128x128,
     t64x128,
+    t64x128_sk,
     t64x64,
     t32x64,
 
     pub fn bm(self: TileKind) u32 {
         return switch (self) {
             .t128x128 => 128,
-            .t64x128, .t64x64 => 64,
+            .t64x128, .t64x128_sk, .t64x64 => 64,
             .t32x64 => 32,
         };
     }
 
     pub fn bn(self: TileKind) u32 {
         return switch (self) {
-            .t128x128, .t64x128 => 128,
+            .t128x128, .t64x128, .t64x128_sk => 128,
             .t64x64, .t32x64 => 64,
         };
     }
 
     pub fn bk(self: TileKind) u32 {
         return switch (self) {
-            .t128x128 => 32,
+            .t128x128, .t64x128_sk => 32,
             .t64x128, .t64x64, .t32x64 => 64,
         };
     }
@@ -81,7 +84,7 @@ pub const TileKind = enum {
         return switch (self) {
             .t128x128, .t64x64 => 32768,
             .t64x128 => 49152,
-            .t32x64 => 24576,
+            .t64x128_sk, .t32x64 => 24576,
         };
     }
 };
@@ -116,28 +119,30 @@ pub fn selectConfig(
         return .{ .tile = if (force_64x128 or m_tokens < 128) .t64x128 else .t128x128, .split_k = 1 };
     }
 
-    const candidates = [_]TileKind{ .t128x128, .t64x128, .t64x64, .t32x64 };
+    const candidates = [_]TileKind{ .t128x128, .t64x128, .t64x128_sk, .t64x64, .t32x64 };
     var best_cost: f64 = std.math.inf(f64);
     var best_cfg: GemmConfig = .{ .tile = if (force_64x128 or m_tokens < 128) .t64x128 else .t128x128, .split_k = 1 };
 
     const total_out_elems: u64 = @as(u64, m_tokens) * n_total;
     const cu_f: f64 = @floatFromInt(cu_count);
     const k_f: f64 = @floatFromInt(k_cols);
+    const large_a_ws = (@as(u64, m_tokens) * @as(u64, k_cols) * 2 > 4 * 1024 * 1024);
 
     for (candidates) |tile| {
         if (force_64x128 and tile == .t128x128) continue;
         const has_normal = switch (tile) {
             .t128x128, .t64x128 => true,
+            .t64x128_sk => false,
             .t64x64 => k.g64x64 != null,
             .t32x64 => k.g32x64 != null,
         };
-        if (!has_normal) continue;
-
         const has_sk = switch (tile) {
+            .t64x128_sk => k.g64x128_sk != null and k.sk_reduce != null,
             .t64x64 => k.g64x64_sk != null and k.sk_reduce != null,
             .t32x64 => k.g32x64_sk != null and k.sk_reduce != null,
             else => false,
         };
+        if (!has_normal and !has_sk) continue;
 
         const bm = tile.bm();
         const bn = tile.bn();
@@ -147,6 +152,7 @@ pub fn selectConfig(
         for (segs_in) |sg| ntn_sum += (sg.n_rows + bn - 1) / bn;
         const spatial = ntm * ntn_sum;
         if (spatial == 0) continue;
+        if (tile == .t64x128_sk and spatial < 12) continue;
 
         const nk = (k_cols + bk - 1) / bk;
         const m_pad: f64 = @floatFromInt(ntm * bm);
@@ -165,6 +171,7 @@ pub fn selectConfig(
 
         var sk: u32 = 1;
         while (sk <= max_sk) : (sk += 1) {
+            if (sk == 1 and !has_normal) continue;
             if (sk > 1 and spatial >= 2 * cu_count) break;
             const total_ctas = spatial * sk;
             const waves = (total_ctas + cu_count - 1) / cu_count;
@@ -172,8 +179,14 @@ pub fn selectConfig(
             const imbal: f64 = @as(f64, @floatFromInt(k_per * sk)) / @as(f64, @floatFromInt(nk));
             const occ_factor: f64 = (@as(f64, @floatFromInt(waves)) * cu_f) / @as(f64, @floatFromInt(total_ctas));
             const lat_factor: f64 = if (@as(f64, @floatFromInt(total_ctas)) >= 1.5 * cu_f and tile.ldsBytes() <= 32768) 0.90 else 1.0;
+            // In WGP mode (64 KiB LDS per 2 CUs), kernels with >16 KiB LDS are capped at 1 CTA/CU.
+            const max_conc: u32 = if (tile.ldsBytes() <= 16384) 2 * cu_count else cu_count;
+            const l2_factor: f64 = if (sk > 1 and large_a_ws and total_ctas > max_conc and (total_ctas * 3 >= max_conc * 4)) 0.85 else 1.0;
+            // Avoid exact 4 KiB-aligned K-split strides that alias DRAM channels/L2 sets across concurrent splits.
+            const k_split_bytes: u32 = (k_cols * 2) / sk;
+            const stride_alias: f64 = if (sk > 1 and large_a_ws and k_split_bytes >= 4096 and (k_split_bytes & 4095) == 0) 1.25 else 1.0;
 
-            var cost: f64 = base_work * imbal * occ_factor * lat_factor;
+            var cost: f64 = base_work * imbal * occ_factor * lat_factor * l2_factor * stride_alias;
             if (sk > 1) {
                 const out_f: f64 = @floatFromInt(total_out_elems);
                 cost += (@as(f64, @floatFromInt(sk)) * out_f * 8.0 + out_f * 2.0) + 512.0 * 1024.0;
@@ -264,6 +277,7 @@ pub fn submitExWithSplitK(
 
     if (cfg.split_k > 1) {
         const sk_kernel = switch (cfg.tile) {
+            .t64x128_sk => k.g64x128_sk.?,
             .t64x64 => k.g64x64_sk.?,
             .t32x64 => k.g32x64_sk.?,
             else => unreachable,
@@ -274,8 +288,10 @@ pub fn submitExWithSplitK(
         const apply_silu: u32 = if (silu_scale != null) 1 else 0;
         const inv_sc: f32 = silu_scale orelse 1.0;
         for (segs_in, 0..) |sg, i| {
+            const p_va = partial_opt.?.va + red_off;
+            const use_v4 = ((sg.n_rows & 3) == 0) and ((sg.ldo & 3) == 0) and (((p_va | sg.out_va) & 15) == 0);
             const r_args = SkReduceArgs{
-                .partial_va = partial_opt.?.va + red_off,
+                .partial_va = p_va,
                 .out_va = sg.out_va,
                 .m_tokens = m_tokens,
                 .n_rows = sg.n_rows,
@@ -284,16 +300,17 @@ pub fn submitExWithSplitK(
                 .out_f32 = sg.out_f32,
                 .apply_silu_scale = apply_silu,
                 .inv_scale = inv_sc,
-                .pad = 0,
+                .pad = if (use_v4) 1 else 0,
             };
             const r_opts: hal.DispatchOpts = if (i == 0)
                 .{ .barrier = true, .flush_doorbell = opts.flush_doorbell }
             else
                 .{ .barrier = false, .flush_doorbell = opts.flush_doorbell };
+            const gx_red: u32 = if (use_v4) (sg.n_rows + 1023) / 1024 else (sg.n_rows + 255) / 256;
             try device.submitKernelEx(
                 q,
                 k.sk_reduce.?,
-                .{ (sg.n_rows + 255) / 256, m_tokens, 1 },
+                .{ gx_red, m_tokens, 1 },
                 .{ 256, 1, 1 },
                 0,
                 std.mem.asBytes(&r_args),
@@ -308,6 +325,7 @@ pub fn submitExWithSplitK(
     const kernel = switch (cfg.tile) {
         .t128x128 => k.g128,
         .t64x128 => k.g64,
+        .t64x128_sk => unreachable,
         .t64x64 => k.g64x64.?,
         .t32x64 => k.g32x64.?,
     };
@@ -322,6 +340,7 @@ test "selectConfig dynamically adapts tile and split_k across CU counts and shap
         .g64 = dummy_k,
         .g64x64 = dummy_k,
         .g32x64 = dummy_k,
+        .g64x128_sk = dummy_k,
         .g64x64_sk = dummy_k,
         .g32x64_sk = dummy_k,
         .sk_reduce = dummy_k,
@@ -360,6 +379,17 @@ test "selectConfig dynamically adapts tile and split_k across CU counts and shap
     const c_rtr = selectConfig(72, 256, 2048, &mkSeg(256), full_k, partial_sz, false);
     try std.testing.expect(c_rtr.split_k >= 2);
     try std.testing.expect(c_rtr.tile == .t64x64 or c_rtr.tile == .t32x64);
+
+    // Prefill M=576 hc_down [576, 8192] x [256, 8192]^T uses L2-friendly Split-K >= 6
+    const c_hc_down_576 = selectConfig(72, 576, 8192, &mkSeg(256), full_k, partial_sz, false);
+    try std.testing.expect(c_hc_down_576.tile == .t64x128_sk or c_hc_down_576.tile == .t64x64);
+    try std.testing.expect(c_hc_down_576.split_k >= 6);
+
+    // Mixed batch M=32 PLE kv_proj selects 32x64 tile
+    const ple_segs = [_]abi.Hix2DenseGemmSeg{ mkSeg(8192)[0], mkSeg(2048)[0] };
+    const c_ple_32 = selectConfig(72, 32, 2048, &ple_segs, full_k, 0, false);
+    try std.testing.expect(c_ple_32.tile == .t32x64);
+    try std.testing.expectEqual(@as(u32, 1), c_ple_32.split_k);
 
     // Backward-compatible Kernels without optional skinny/sk fields falls back to g128/g64
     const legacy_k = Kernels{ .g128 = dummy_k, .g64 = dummy_k };
