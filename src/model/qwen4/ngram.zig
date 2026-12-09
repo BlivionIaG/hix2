@@ -430,8 +430,18 @@ pub fn gatherInt8ShardsToF16(
         const sc: f32 = @floatCast(@as(f16, @bitCast(sh.row_scale_f16[loc.local_row])));
         const src_row = sh.row_i8[loc.local_row * hd .. (loc.local_row + 1) * hd];
         const dst_row = out_f16[idx * hd .. (idx + 1) * hd];
-        for (src_row, dst_row) |qv, *dst| {
-            dst.* = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(qv)) * sc)));
+        var i: usize = 0;
+        if (hd >= 16) {
+            const sc_vec: @Vector(16, f32) = @splat(sc);
+            while (i + 16 <= hd) : (i += 16) {
+                const qv: @Vector(16, i8) = src_row[i..][0..16].*;
+                const fv: @Vector(16, f32) = @floatFromInt(qv);
+                const hv: @Vector(16, f16) = @floatCast(fv * sc_vec);
+                dst_row[i..][0..16].* = @as([16]u16, @bitCast(hv));
+            }
+        }
+        while (i < hd) : (i += 1) {
+            dst_row[i] = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(src_row[i])) * sc)));
         }
     }
 }
@@ -589,5 +599,28 @@ fn expectMultiLayerGatherMatchesRam(
     try reader.gatherManyToF16(&jobs);
     for (lens, 0..) |n, li| {
         try std.testing.expectEqualSlices(u16, ram_out[li][0 .. n * 4], disk_out[li][0 .. n * 4]);
+    }
+}
+
+test "gatherInt8ShardsToF16 SIMD path matches scalar for head_dim=133" {
+    const hd: usize = 133; // exercises 16-wide SIMD loop + scalar tail
+    const tiny_sizes = [_]i64{ 4, 4 };
+    const spec = computeTableSpec(&tiny_sizes, 1, 1, hd);
+    var s0_i8: [8 * hd]i8 = undefined;
+    for (&s0_i8, 0..) |*v, i| v.* = @intCast(@as(isize, @intCast(i % 251)) - 125);
+    var s0_sc: [8]u16 = undefined;
+    for (&s0_sc, 0..) |*s, r| s.* = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(r + 1)) * 0.125)));
+
+    const views = [_]ShardInt8View{.{ .rows = 8, .row_i8 = &s0_i8, .row_scale_f16 = &s0_sc }};
+    const rids = [_]u64{ 0, 3, 7 };
+    var out: [3 * hd]u16 = undefined;
+    try gatherInt8ShardsToF16(&rids, &views, spec, &out);
+
+    for (rids, 0..) |rid, ri| {
+        const sc: f32 = @floatCast(@as(f16, @bitCast(s0_sc[rid])));
+        for (0..hd) |c| {
+            const exp: u16 = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(s0_i8[rid * hd + c])) * sc)));
+            try std.testing.expectEqual(exp, out[ri * hd + c]);
+        }
     }
 }

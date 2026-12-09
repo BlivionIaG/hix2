@@ -638,7 +638,9 @@ pub fn submitRoutedMoe(
         };
         const sa_opts = if (!early_fwht_w13 and sh_state != null) q_par else q_pipe;
         try self.device.submitKernelEx(rk.q, rk.k.moe_sort_tiles, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null, sa_opts);
-        try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
+        if (!early_fwht_w13 or m_tokens < 64) {
+            try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
+        }
         const moe_grid_x: u32 = types.moeMaxCtas(pairs, n_exp, tile_bm);
         const moe_gemm = if (tile_bm == 16) rk.k.v5_gemm_a8_bm16 else rk.k.v5_gemm_a8;
 
@@ -1089,8 +1091,8 @@ pub fn submitLayerPle(
     const H: u32 = mc.hidden_size;
     const HC: u32 = mc.hc_count;
     const HCH: u32 = HC * H;
-    const ple_e_base_va = if (ple_async_active) self.ple_worker.ple_stage_vas[rk.rank][ple_buf_used] else rk.scratch.ple_e.va;
-    const ple_e_va: u64 = ple_e_base_va + @as(u64, lw.ple_idx) * @as(u64, ple_e_stride);
+    const ple_stage_base_va = if (ple_async_active) self.ple_worker.ple_stage_vas[rk.rank][ple_buf_used] else rk.scratch.ple_e.va;
+    const ple_stage_va: u64 = ple_stage_base_va + @as(u64, lw.ple_idx) * @as(u64, ple_e_stride);
     const key_opts = q_pipe;
     const val_opts = q_par;
     if (ple_async_active) {
@@ -1105,7 +1107,22 @@ pub fn submitLayerPle(
             });
         }
     }
+    const simd_cnt = self.device.simdCount(rk.dev_idx);
+    const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
     const ple_dim: u32 = mc.ple_embed_dim;
+    const use_fused_gemm = (m_tot > 32 and HCH >= 64 and H >= 64 and (ple_dim & 7) == 0);
+    const tile_reads: u32 = if (use_fused_gemm)
+        ((HCH + 127) / 128) + ((H + 127) / 128)
+    else
+        ((HCH + 1) / 2) + ((H + 1) / 2);
+    const min_stage_m: u32 = 5;
+    const stage_vram_va: u64 = rk.scratch.ple_e.va + @as(u64, lw.ple_idx) * @as(u64, ple_e_stride);
+    const ple_e_va: u64 = if (ple_async_active and graph_cap == null and m_tot >= min_stage_m and tile_reads > 2) blk: {
+        const ple_bytes: usize = @as(usize, m_tot) * @as(usize, ple_dim) * 2;
+        try self.device.submitCopyAsync(rk.q, stage_vram_va, ple_stage_va, ple_bytes, null);
+        break :blk stage_vram_va;
+    } else ple_stage_va;
+
     if (m_tot <= 4 and (ple_dim & 7) == 0 and @as(u64, m_tot) * (ple_dim >> 3) <= 256) {
         const pkva = abi.Hix2Qwen4PleKvProjArgs{
             .x_va = ple_e_va,
@@ -1125,6 +1142,32 @@ pub fn submitLayerPle(
                 try gc.graph.recordPatch(@intCast(lw.ple_idx), @offsetOf(abi.Hix2Qwen4PleKvProjArgs, "x_va"), .ple_e_va_u64);
             }
         }
+    } else if (use_fused_gemm) {
+        const segs = [_]abi.Hix2DenseGemmSeg{
+            .{
+                .x_va = ple_e_va,
+                .w_va = pw.key_proj.va,
+                .out_va = rk.scratch.ple_key.va,
+                .g_begin = 0,
+                .g_end = 0,
+                .n_rows = HCH,
+                .ldx = ple_dim,
+                .ldo = HCH,
+                .out_f32 = 0,
+            },
+            .{
+                .x_va = ple_e_va,
+                .w_va = pw.value_proj.va,
+                .out_va = rk.scratch.ple_val.va,
+                .g_begin = 0,
+                .g_end = 0,
+                .n_rows = H,
+                .ldx = ple_dim,
+                .ldo = H,
+                .out_f32 = 0,
+            },
+        };
+        try submitDenseGemmEx(self, rk, m_tot, ple_dim, &segs, false, key_opts);
     } else {
         try submitDenseEx(self, rk, ple_e_va, pw.key_proj.va, rk.scratch.ple_key.va, m_tot, HCH, ple_dim, key_opts);
         if (graph_cap) |gc| {
@@ -1156,7 +1199,16 @@ pub fn submitLayerPle(
     };
     try self.device.submitKernelEx(rk.q, rk.k.ple_gate, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pga), null, q_pipe);
 
+    const conv_gx: u32 = (HCH + 255) / 256;
+    const target_ctas: u32 = cu_count * 4;
+    const target_gy: u32 = @max(@as(u32, 1), (target_ctas + conv_gx - 1) / conv_gx);
+    const min_tokens_per_cta: u32 = 8;
+    const conv_dil: u32 = @max(@as(u32, 1), mc.ngram_size);
+    const state_len: u32 = (mc.ple_conv_kernel_size -| 1) * conv_dil;
     for (items, 0..) |it, bi| {
+        const m_i: u32 = @intCast(it.tokens.len);
+        const max_gy: u32 = @max(@as(u32, 1), (m_i + min_tokens_per_cta - 1) / min_tokens_per_cta);
+        const conv_gy: u32 = if (m_i > 16 and m_i > state_len) @min(target_gy, max_gy) else 1;
         const row_off: u64 = @as(u64, self.batch_tok_offs[bi]) * @as(u64, HCH) * 2;
         const pca = abi.Hix2Qwen4PleConvAddArgs{
             .h_io_va = rk.scratch.s.va + row_off,
@@ -1164,14 +1216,19 @@ pub fn submitLayerPle(
             .conv_in_va = rk.scratch.ple_conv_in.va + row_off,
             .conv_w_va = pw.conv1d.va,
             .conv_state_io_va = rk.slots[it.sl.slot_idx].ple_conv_state[lw.ple_idx].va,
-            .m_tokens = @intCast(it.tokens.len),
+            .m_tokens = m_i,
             .total_dim = HCH,
             .kernel_size = mc.ple_conv_kernel_size,
-            .dilation = @max(@as(u32, 1), mc.ngram_size),
-            .update_state = 1,
+            .dilation = conv_dil,
+            .update_state = if (conv_gy > 1) 0 else 1,
             .pad = 0,
         };
-        try self.device.submitKernelEx(rk.q, rk.k.ple_conv_add, .{ HCH / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pca), null, if (bi == 0) q_pipe else q_par);
+        try self.device.submitKernelEx(rk.q, rk.k.ple_conv_add, .{ conv_gx, conv_gy, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pca), null, if (bi == 0) q_pipe else q_par);
+        if (conv_gy > 1) {
+            var pca_st = pca;
+            pca_st.update_state = 1;
+            try self.device.submitKernelEx(rk.q, rk.k.ple_conv_update_state, .{ conv_gx, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pca_st), null, q_pipe);
+        }
     }
 }
 
@@ -1927,7 +1984,19 @@ pub fn submitLayerMoe(
             .inv_hc = inv_hc,
             .eps = mc.rms_norm_eps,
         };
-        try self.device.submitKernelEx(rk.q, rk.k.moe_hc_combine_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mhcna), null, q_pipe);
+        const simd_cnt = self.device.simdCount(rk.dev_idx);
+        const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
+        const waves_per_cta: u32 = 8;
+        const min_waves: u32 = 3;
+        const tiles: u32 = 1;
+        const use_prefill_combine = (m_tot > 4) and
+            (H <= 2048 and (H & 7) == 0 and top_k <= 16 and HC <= 4) and
+            (@as(u64, m_tot) * tiles * waves_per_cta >= @as(u64, cu_count) * min_waves);
+        if (use_prefill_combine) {
+            try self.device.submitKernelEx(rk.q, rk.k.moe_hc_combine_norm_prefill, .{ m_tot * tiles, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mhcna), null, q_pipe);
+        } else {
+            try self.device.submitKernelEx(rk.q, rk.k.moe_hc_combine_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mhcna), null, q_pipe);
+        }
         return next_norm != 0;
     } else {
         for (0..w) |r| {

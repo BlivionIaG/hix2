@@ -13,6 +13,7 @@ const pack_qwen4 = @import("pack.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const ngram = @import("ngram.zig");
 const types = @import("types.zig");
+const cpu_pool = @import("../../cpu/pool.zig");
 
 pub fn estimateServingVramFromPackTp(
     allocator: std.mem.Allocator,
@@ -1171,6 +1172,7 @@ pub const PleWorker = struct {
     job_n_items: usize = 0,
     last_err: ?anyerror = null,
     thread: ?std.Thread = null,
+    pool: ?*cpu_pool.ThreadPool = null,
 
     pub fn pleSig(self: *const PleWorker, rank: usize, ple_idx: usize) hal.Signal {
         return self.ple_ready_sigs[ple_idx * @max(@as(usize, 1), self.tp_world) + rank];
@@ -1288,6 +1290,10 @@ pub const PleWorker = struct {
 
     pub fn freeGpuAndDestroy(self: *PleWorker, device: hal.DeviceHAL, gpu_idle: bool) void {
         self.stopAndJoin();
+        if (self.pool) |p| {
+            p.deinit();
+            self.pool = null;
+        }
         if (gpu_idle) {
             if (self.ple_stage_bufs[1].size > 0) device.freeMem(self.ple_stage_bufs[1]);
             if (self.ple_stage_bufs[0].size > 0) device.freeMem(self.ple_stage_bufs[0]);
@@ -1339,6 +1345,139 @@ pub const PleWorker = struct {
         if (err) |e| return e;
     }
 
+    fn computeItemRowIds(
+        self: *PleWorker,
+        pw: *const types.LayerPleWeights,
+        it: types.PleSeqSlice,
+        m_tot: u32,
+        ng_eos: u32,
+        n_ng_heads: usize,
+        it_rids: []u64,
+    ) !void {
+        const mc = &self.w.mc;
+        const history = it.history_ptr[0..it.history_len];
+        if (m_tot > 4 and it.len >= 64) {
+            if (self.pool) |pool| {
+                const HashCtx = struct {
+                    history: []const u32,
+                    pos_start: usize,
+                    ng_eos: u32,
+                    ngram_size: u32,
+                    heads_per_ngram: u32,
+                    n_ng_heads: usize,
+                    mults: []const i64,
+                    vsizes: []const i64,
+                    offs: []const i64,
+                    out_rids: []u64,
+                    err_flag: std.atomic.Value(u32),
+                };
+                var hctx = HashCtx{
+                    .history = history,
+                    .pos_start = it.pos_start,
+                    .ng_eos = ng_eos,
+                    .ngram_size = mc.ngram_size,
+                    .heads_per_ngram = mc.heads_per_ngram,
+                    .n_ng_heads = n_ng_heads,
+                    .mults = pw.layer_multipliers,
+                    .vsizes = pw.ngram_vocab_sizes,
+                    .offs = pw.ngram_offsets,
+                    .out_rids = it_rids,
+                    .err_flag = .init(0),
+                };
+                const hashWork = struct {
+                    fn run(ctx: *const HashCtx, start: usize, end: usize) void {
+                        if (start >= end) return;
+                        ngram.computeNgramRowIdsFromHistory(
+                            ctx.history,
+                            ctx.pos_start + start,
+                            end - start,
+                            ctx.ng_eos,
+                            ctx.ngram_size,
+                            ctx.heads_per_ngram,
+                            ctx.mults,
+                            ctx.vsizes,
+                            ctx.offs,
+                            ctx.out_rids[start * ctx.n_ng_heads .. end * ctx.n_ng_heads],
+                        ) catch {
+                            @constCast(&ctx.err_flag).store(1, .release);
+                        };
+                    }
+                }.run;
+                pool.parallelForStatic(it.len, &hctx, hashWork);
+                if (hctx.err_flag.load(.acquire) != 0) return error.OutOfBounds;
+                return;
+            }
+        }
+        try ngram.computeNgramRowIdsFromHistory(
+            history,
+            it.pos_start,
+            it.len,
+            ng_eos,
+            mc.ngram_size,
+            mc.heads_per_ngram,
+            pw.layer_multipliers,
+            pw.ngram_vocab_sizes,
+            pw.ngram_offsets,
+            it_rids,
+        );
+    }
+
+    fn gatherRamShards(
+        self: *PleWorker,
+        pw: *const types.LayerPleWeights,
+        views: []const ngram.ShardInt8View,
+        m_tot: u32,
+        rids_slice: []const u64,
+        e_slice: []u16,
+    ) !void {
+        if (m_tot > 4 and rids_slice.len > 64) {
+            if (self.pool) |pool| {
+                const GatherCtx = struct {
+                    rids: []const u64,
+                    views: []const ngram.ShardInt8View,
+                    spec: ngram.NgramTableSpec,
+                    out_f16: []u16,
+                    hd: usize,
+                    err_code: std.atomic.Value(u32),
+                };
+                var gctx = GatherCtx{
+                    .rids = rids_slice,
+                    .views = views,
+                    .spec = pw.ngram_spec,
+                    .out_f16 = e_slice,
+                    .hd = @intCast(pw.ngram_spec.head_dim),
+                    .err_code = .init(0),
+                };
+                const gatherWork = struct {
+                    fn run(ctx: *const GatherCtx, start: usize, end: usize) void {
+                        if (start >= end) return;
+                        ngram.gatherInt8ShardsToF16(
+                            ctx.rids[start..end],
+                            ctx.views,
+                            ctx.spec,
+                            ctx.out_f16[start * ctx.hd .. end * ctx.hd],
+                        ) catch |e| {
+                            const code: u32 = switch (e) {
+                                error.InvalidShardIndex => 1,
+                                error.InvalidRowIndex => 2,
+                                else => 3,
+                            };
+                            @constCast(&ctx.err_code).store(code, .release);
+                        };
+                    }
+                }.run;
+                pool.parallelForStatic(rids_slice.len, &gctx, gatherWork);
+                return switch (gctx.err_code.load(.acquire)) {
+                    0 => {},
+                    1 => error.InvalidShardIndex,
+                    2 => error.InvalidRowIndex,
+                    else => error.LengthMismatch,
+                };
+            }
+        }
+        try ngram.gatherInt8ShardsToF16(rids_slice, views, pw.ngram_spec, e_slice);
+    }
+
     fn gatherForJob(
         self: *PleWorker,
         buf_idx: u8,
@@ -1367,6 +1506,14 @@ pub const PleWorker = struct {
             self.mutex.unlock(self.io);
         }
 
+        if (m_tot > 4 and self.pool == null) {
+            const cpu_cnt = std.Thread.getCpuCount() catch 1;
+            const n_thr = @max(@as(usize, 1), @min(cpu_cnt, 8));
+            if (n_thr > 1) {
+                self.pool = cpu_pool.ThreadPool.init(self.allocator, n_thr) catch null;
+            }
+        }
+
         for (self.w.layers) |*lw| {
             const pw = if (lw.ple) |*p| p else continue;
             const n_ng_heads: usize = pw.ngram_offsets.len;
@@ -1376,25 +1523,14 @@ pub const PleWorker = struct {
 
             for (items) |it| {
                 const it_rids = rids_slice[@as(usize, it.tok_off) * n_ng_heads ..][0 .. @as(usize, it.len) * n_ng_heads];
-                ngram.computeNgramRowIdsFromHistory(
-                    it.history_ptr[0..it.history_len],
-                    it.pos_start,
-                    it.len,
-                    ng_eos,
-                    mc.ngram_size,
-                    mc.heads_per_ngram,
-                    pw.layer_multipliers,
-                    pw.ngram_vocab_sizes,
-                    pw.ngram_offsets,
-                    it_rids,
-                ) catch |e| {
+                self.computeItemRowIds(pw, it, m_tot, ng_eos, n_ng_heads, it_rids) catch |e| {
                     run_err = e;
                     return;
                 };
             }
 
             switch (pw.ngram_backing) {
-                .ram => |rb| ngram.gatherInt8ShardsToF16(rids_slice, rb.views, pw.ngram_spec, e_slice) catch |e| {
+                .ram => |rb| self.gatherRamShards(pw, rb.views, m_tot, rids_slice, e_slice) catch |e| {
                     run_err = e;
                     return;
                 },
