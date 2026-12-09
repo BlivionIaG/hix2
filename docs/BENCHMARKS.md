@@ -20,20 +20,59 @@ flowchart LR
     Parity --> Receipts["Latency and Throughput Receipts"]
 ```
 
-- **Build & Test (`zig build -Doptimize=ReleaseFast -Dgpu-arch=both`):** `zig build test --summary all` (`188/188` across 22 steps in PR #48; `191/191` unit tests in PR #54) and GitHub Actions CI (`6/6` checks green).
-- **GPU ISA Audit (`zig build isa-audit`):** Passes across all kernels on `gfx1030` and `gfx1100` with `scratch=0B` and zero `flat_load_`/`flat_store_` (PR #63):
-  - `hix2_decode_megakernel`: `vgpr=97/128` (`9w/simd` `gfx1030`, `12w/simd` `gfx1100`), `lds=13968B`, `scratch=0B`.
-  - `hix2_qwen4_decode_megakernel`: `vgpr=106/128`, `lds=16464B`, `scratch=0B`.
-  - `hix2_sample_logits_f32`: `vgpr=32/64`, `lds=9304B`, `scratch=0B`.
-  - `hix2_qwen4_qsa_idx_topk`: `vgpr=23/64`, `lds=2056B`, `scratch=0B`.
-  - `hix2_qwen4_qsa_attn_f16`: `vgpr=50/64` (`16w/simd`), `lds=8200B`, `scratch=0B` (PR #54).
-- **CPU ISA Audit (`zig build cpu-isa-audit`):** `cpu_avx2.o` (`18` kernels, `ymm=2308`, `zmm=0`), `cpu_avx512.o` (`18` kernels, `zmm=2103`), `non_avx512_zmm=0` across `2,189` scanned functions (PR #48).
+- **Build & Test (`zig build test --summary all`):** `22/22` steps succeeded, `209/209` tests passed including `193/193` core host unit tests (`202/202` with `-Dgpu-arch=both`, `193/193` core unit tests), `kernels/test_check_isa.py` verified across all `11` RDNA targets against `/opt/rocm/llvm/bin`, and GitHub Actions CI (`6/6` checks green on `f15815c`, run `48250572734`, ROCm `7.2.4` LLVM; resolving `#71` item 3).
+- **GPU ISA Audit (`zig build isa-audit`, `f15815c` CI run `48250572734`):** Passes across all `195` audited kernels per architecture (`gfx1030`, `gfx1033`, `gfx1100`, `gfx1102`, `both`) with `wave=32`, `scratch=0B`, and zero `flat_load_`/`flat_store_`:
+  - `hix2_decode_megakernel`: `gfx1030` `vgpr=104/128 (kd=104, 9w/simd) sgpr=107 lds=13968B scratch=0B` | `gfx1100` `vgpr=103/128 (kd=104, 12w/simd) sgpr=107 lds=13968B scratch=0B`.
+  - `hix2_qwen4_decode_megakernel`: `gfx1030` `vgpr=109/128 (kd=112, 9w/simd) sgpr=107 lds=20752B scratch=0B` | `gfx1100` `vgpr=111/144 (kd=112, 12w/simd) sgpr=107 lds=20752B scratch=0B`.
+  - `hix2_sample_logits_f32`: `vgpr=30/64 (kd=32, 16w/simd) sgpr=40 lds=9304B scratch=0B` (`gfx1030` and `gfx1100`).
+  - `hix2_qwen4_qsa_idx_topk`: `vgpr=23/64 (kd=24, 16w/simd) sgpr=36 lds=2056B scratch=0B` (`gfx1030` and `gfx1100`).
+  - `hix2_qwen4_qsa_attn_f16`: `gfx1030` `vgpr=54/64 (kd=56, 16w/simd) sgpr=68 lds=8200B scratch=0B` | `gfx1100` `vgpr=52/64 (kd=56, 16w/simd) sgpr=68 lds=8200B scratch=0B`.
+  - `hix2_qwen4_qsa_attn_prefill_f16`: `gfx1030` `vgpr=145/160 (kd=200, 4w/simd) sgpr=107 lds=59152B scratch=0B` | `gfx1100` `vgpr=255/256 (kd=256, 5w/simd) sgpr=107 lds=62720B scratch=0B`.
+- **CPU ISA Audit (`zig build cpu-isa-audit`, `f15815c` CI run `48250572734`):** `cpu_avx2.o` (`18` AVX2 kernels, `ymm=2308`, `vfmadd=626`, `zmm=0`), `cpu_avx512.o` (`18` AVX-512 kernels, `zmm=2103`, `vfmadd=629`), `non_avx512_zmm=0` across `2,661` scanned functions.
 
 ---
 
 ## 2. Qwen4-35B-A3B (`HI2 v5 4bpw`)
 
 GPU sampling and `int8_per32` KV attention execute inside the persistent Wave32 megakernel (`hix2 serve`).
+
+### Prefill & Mixed-Serving Wave 1 (`PR #73`, `f15815c` / `cd0e1eb`)
+
+#### Radeon PRO V620 (`gfx1030`, solo `GPU 0` on `par1-cs25`, `--max-seq-len 131072 --kv-cache int8 --max-active-seqs 4`, `kfd_evicted_ms_delta=0 ms`)
+
+| Workload / Metric | `main` (`fb389cf`) | Wave 1 (`cd0e1eb`) | Delta |
+|---|---:|---:|---|
+| Cold `4K` (`3998 tok`) prefill / TTFT | `1365.32 tok/s` / `2.928s` | **`2387.82 tok/s`** / **`1.674s`** | **+74.9%** (`-42.8%` TTFT) |
+| Cold `16K` (`15892 tok`) prefill / TTFT | `1324.45 tok/s` / `11.999s` | **`2210.49 tok/s`** / **`7.189s`** | **+66.9%** (`-40.1%` TTFT) |
+| Cold `32K` (`31814 tok`) prefill / TTFT | `1297.72 tok/s` / `24.515s` | **`2143.52 tok/s`** / **`14.842s`** | **+65.2%** (`-39.5%` TTFT) |
+| Warm Radix `16K` (`15872+256`) TTFT / uncached / eff | `0.206s` / `1243.37` / `78332 tok/s` | **`0.175s`** / **`1460.85`** / **`92034 tok/s`** | **+17.5% uncached** |
+| `warm4k_c1` per-req / e2e / TTFT / p95 | `84.69` / `68.02` / `0.200s` / `12.01ms` | `83.51` / `69.69` / `0.166s` / `12.20ms` | parity (`+2.5%` e2e) |
+| `warm4k_c2` per-req / agg / e2e / TTFT_max / p95 | `48.24` / `107.90` / `67.25` / `0.817s` / `75.92ms` | **`50.47`** / **`108.00`** / **`74.08`** / **`0.644s`** / **`51.88ms`** | **+10.2% e2e**, `-31.7%` p95 |
+| `warm4k_c4` per-req / agg / e2e / TTFT_max / p95 | `34.35` / `178.82` / `77.67` / `2.083s` / `80.01ms` | **`37.35`** / `175.75` / **`89.20`** / **`1.638s`** / **`58.50ms`** | **+14.8% e2e**, `-26.9%` p95 |
+| `cold4k_c2` agg / e2e / TTFT_max / p95 | `98.65` / `13.16` / `9.124s` / `76.19ms` | **`102.00`** / **`19.23`** / **`5.995s`** / **`56.53ms`** | **+46.1% e2e** |
+| `cold4k_c4` agg / e2e / TTFT_max / p95 | `126.07` / `11.72` / `21.419s` / `76.45ms` | **`138.21`** / **`16.83`** / **`14.680s`** / **`57.13ms`** | **+43.6% e2e** |
+| Mixed `1dec_4k+1cold_4k` `pf_rate` / `during_pf p50` | `426.58 tok/s` / `75.78ms` | **`553.75 tok/s`** / **`55.44ms`** | **+29.8%**, `-26.8%` ITL |
+| Mixed `2dec_4k+1cold_4k` `pf_rate` / `during_pf p50` / stalls | `420.67 tok/s` / `76.20ms` / `stalls=0` | **`530.30 tok/s`** / **`56.45ms`** / **`stalls=0`** | **+26.1%**, `stalls=0` |
+| Mixed `1dec_4k+1cold_16k` `pf_rate` / `during_pf p50` | `414.74 tok/s` / `77.38ms` | **`536.24 tok/s`** / **`57.89ms`** | **+29.3%**, `-25.2%` ITL |
+| `test real-qwen4` mega (`M=5`, 3×) | `11.35 ms/tok` (`88.1 tok/s`) | `27.08–27.32 ms` pf, `11.31 / 11.36 / 11.37 ms/tok` (`88.38–87.94 tok/s`) | `rel_l2=0.000e0`, `4/4` exact, `"15 * 17 = 255.255"` |
+| `test real-qwen4 NO_MEGA=1` (`M=5`) | `<= 14.37 ms/tok` | `27.50 ms` pf, **`14.31 ms/tok`** (`69.90 tok/s`) | `rel_l2=0.000e0`, `4/4` exact |
+
+#### Radeon RX 7900 XTX (`gfx1100`, solo `GPU 0` on `192.168.1.133`, `kfd_evicted_ms_delta=0 ms`)
+
+- **`test real-qwen4` (w/ tokenizer):** **`prefill=19.29 ms`**, **`decode=6.20 ms/tok` (`161.23 tok/s`)**, `rel_l2=0.000e0`, `4/4` exact, `"15 * 17 = 255.255"` (vs live `main`: `6.64 ms/tok`, `150.69 tok/s`, **+7.0%**).
+- **`test real-qwen4 NO_MEGA=1`:** **`prefill=20.42 ms`**, **`decode=8.62 ms/tok` (`116.02 tok/s`)**, `graph_captures=1`, `graph_hits=14` (vs live `main`: `9.08 ms/tok`, `110.15 tok/s`, **+5.3%**).
+- **`serve --max-seq-len 131072 --kv-cache int8 --max-active-seqs 1` (`chunk=576`, `c1_only`):**
+  - Cold `4K` (`3998 tok`): **`4295.06 tok/s`** (`ttft=0.931s`, `dec=151.92 tok/s`, `p50=6.68ms`, `p95=6.75ms`)
+  - Cold `16K` (`15892 tok`): **`3937.55 tok/s`** (`ttft=4.036s`, `dec=147.56 tok/s`, `p50=6.97ms`, `p95=7.02ms`)
+  - Cold `32K` (`31814 tok`): **`3782.13 tok/s`** (`ttft=8.412s`, `dec=141.21 tok/s`, `p50=7.31ms`, `p95=7.37ms`)
+  - Warm Radix `16K` (`15872+256`): `ttft=0.106s`, eff **`152278.00 tok/s`**, uncached **`2417.11 tok/s`**, `dec=148.03 tok/s`
+- **`serve --max-seq-len 16384 --kv-cache int8 --max-active-seqs 4` (`chunk=768`, `c24_mixed`; live `main` could not boot `max_active_seqs=4`):**
+  - `warm4k_c1`: `dec=151.86 tok/s`, `ttft=0.096s`, `p50=6.68ms`, `p95=6.73ms`
+  - `warm4k_c2`: `per_req=91.81`, **`agg=182.02 tok/s`**, `e2e=150.12 tok/s`, `ttft_max=0.178s`, `p50=10.95ms`, `p95=11.12ms`
+  - `warm4k_c4`: `per_req=61.87`, **`agg=289.03 tok/s`**, `e2e=163.72 tok/s`, `ttft_max=0.804s`, `p50=13.84ms`, `p95=35.23ms`
+  - `cold4k_c2`: `per_req=90.60`, `agg=185.85 tok/s`, `ttft_max=3.349s`, `p50=8.76ms`, `p95=34.97ms`
+  - `cold4k_c4`: `per_req=57.20`, `agg=228.79 tok/s`, `ttft_max=7.979s`, `p50=33.13ms`, `p95=34.97ms`
+  - `2dec_4k+1cold_4k`: `pf_rate=868.6 tok/s`, `ttft=4.603s`, `during_pf p50=34.21ms`, **`stalls=0`**
 
 ### Decode Roofline & Batched Serve (`PR #64` / `perf/qwen4-aql-ring`)
 
@@ -45,7 +84,7 @@ GPU sampling and `int8_per32` KV attention execute inside the persistent Wave32 
 | Mixed serve `c=3+1` decode `p99` | `PR #64` (`ad0a7eb`) | `70.93 ms` | `44.58 ms` | Mixed-chunk ITL guard |
 | Non-megakernel AQL graph (`HIX2_QWEN4_NO_MEGA=1`) | `perf/qwen4-aql-ring` (`7b8eb4a`) | `71.10 tok/s` (`14.06 ms/tok`) | `—` | `B=4@16K` graph `1,307.0 tok/s` (`warm_radix` TTFT `83.47 ms`, `30.79x`) |
 
-### Live Server Decode — `main` Baseline (pre-PR #64)
+### Live Server Decode — Historical Baseline (pre-PR #64)
 
 | KV Mode | Context (`L`) | Temp (`T`) | V620 (`gfx1030`) | RX 7900 XTX (`gfx1100`) | Notes |
 |---|---:|---:|---:|---:|---|
@@ -64,11 +103,11 @@ GPU sampling and `int8_per32` KV attention execute inside the persistent Wave32 
 
 ### Parity & Kernel Receipts
 
-- **`hix2 test qwen4-megakernel`:** PASS (`prefill+16_decode x2`, `steps=32`, `diffs=0/34`) on both V620 and XTX.
-- **`hix2 test qwen4-e2e`:** PASS (`int8_per32` `cos=0.999640` on V620, `0.999942` on XTX).
-- **`hix2 test qwen4` (Cooperative 8-wave LDS KV staging):** V620 `qsa_dense=1.967e-5`, `qsa_sparse=1.931e-5`, `qsa_split=1.911e-6 / 4.267e-6`; XTX `qsa_dense=2.055e-5`, `qsa_sparse=1.574e-5`, `qsa_split=1.910e-6 / 4.159e-9`; `int8_per32 cos >= 0.999987`.
+- **`hix2 test qwen4-megakernel`:** PASS (`prefill+16_decode x2`, `steps=32`, `diffs=0/34`, `kfd_evicted_ms_delta=0 ms`) on both V620 and XTX (`cd0e1eb`).
+- **`hix2 test qwen4-e2e` (`cd0e1eb`, V620):** 100% PASS (`B=4 exact=4/4`, `ragged_mix=3/3`, `disk_async_ple exact=4/4`, `int8_per32 exact=true`, `sparse_working_set exact=14/14`, `kfd_evicted_ms_delta=0 ms`; prior `main` `int8_per32` cosine `0.999640` on V620, `0.999942` on XTX).
+- **`hix2 test qwen4` (Cooperative 8-wave LDS KV staging):** PASS on `cd0e1eb` (V620 `qsa_dense=1.967e-5`, `qsa_sparse=1.931e-5`, `qsa_split=1.911e-6 / 4.267e-6`; XTX `qsa_dense=2.055e-5`, `qsa_sparse=1.574e-5`, `qsa_split=1.910e-6 / 4.159e-9`; `int8_per32 cos >= 0.999987`).
 - **`hix2 test qwen4-tp --gpus 4,5` (`TP=2`, V620):** `pf_cos=0.999083`, `dc_cos=0.998042`, `4/4` greedy tokens match.
-- **`hix2 bench 16k1k` (`16K` `B=4`):** V620 cold TTFT `15,325.82 ms` vs warm radix TTFT `521.00 ms` (`29.42x`, `15,872` saved tokens); XTX cold TTFT `9,467.79 ms` vs warm radix TTFT `289.07 ms` (`32.75x`).
+- **`hix2 bench 16k1k` (synthetic `16K`):** V620 (`e283c25`) synthetic Qwen4 `B=1` `25.67x` warm radix TTFT (`saved=15872`; `B=4@16K` eager-vs-graph `parity=exact`), synthetic Inkling2 `B=1` `25.07x` warm radix TTFT (`B=4@16K` eager-vs-graph `parity=exact`); historical `main` baseline V620 cold TTFT `15,325.82 ms` vs warm radix TTFT `521.00 ms` (`29.42x`, `15,872` saved tokens) and XTX cold TTFT `9,467.79 ms` vs warm radix TTFT `289.07 ms` (`32.75x`).
 
 ---
 
