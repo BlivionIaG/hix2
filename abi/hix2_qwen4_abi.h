@@ -840,6 +840,36 @@ struct Hix2Qwen4MegaLaunchArgs {
     uint64_t state_va;
 };
 
+struct Hix2Qwen4MoeSortParArgs {
+    uint64_t router_ids_va;
+    uint64_t sorted_ids_va;
+    uint64_t cta_info_va;
+    uint64_t num_ctas_va;
+    uint64_t cta_hist_va;
+    uint32_t m_tokens;
+    uint32_t top_k;
+    uint32_t expert_mod;
+    uint32_t tile_bm;
+    uint32_t num_ctas_sort;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4MoeSwigluFwhtArgs {
+    uint64_t gu_va;
+    uint64_t experts_desc_va;
+    uint64_t router_ids_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint32_t pairs;
+    uint32_t expert_mod;
+    uint32_t k_cols;
+    uint32_t row_off_gate;
+    uint32_t row_off_up;
+    uint32_t col_off;
+    uint32_t rot_out;
+    uint32_t pad;
+};
+
 #ifdef __cplusplus
 }
 
@@ -891,6 +921,8 @@ static_assert(sizeof(struct Hix2Qwen4GdnConvSilu2dArgs) == 48, "Hix2Qwen4GdnConv
 static_assert(sizeof(struct Hix2Qwen4GdnConvStateCommitArgs) == 32, "Hix2Qwen4GdnConvStateCommitArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnChunkPrepArgs) == 112, "Hix2Qwen4GdnChunkPrepArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnChunkScanArgs) == 80, "Hix2Qwen4GdnChunkScanArgs size");
+static_assert(sizeof(struct Hix2Qwen4MoeSortParArgs) == 64, "Hix2Qwen4MoeSortParArgs size");
+static_assert(sizeof(struct Hix2Qwen4MoeSwigluFwhtArgs) == 72, "Hix2Qwen4MoeSwigluFwhtArgs size");
 #endif
 
 #endif /* HIX2_QWEN4_ABI_H */

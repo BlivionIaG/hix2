@@ -208,35 +208,33 @@ __device__ __forceinline__ void hix2_v5_fwht_load_and_rot_tile(
         if (sw_mode == HIX2_ACT_SWIGLU_NONE) {
             G_CPTR(uint16_t) xp = reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(xrow) * k_cols;
             const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(xp + base_c);
-            const uint16_t* xh = reinterpret_cast<const uint16_t*>(&xv);
+            hix2_unpack_h2_word(xv.x, a[0], a[1]);
+            hix2_unpack_h2_word(xv.y, a[2], a[3]);
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint32_t c = base_c + static_cast<uint32_t>(i);
-                float v = hix2_h_bits2f(xh[i]);
-                if (ics != nullptr) v *= hix2_h_bits2f(ics[c]);
-                a[i] = v * hix2_rademacher_sign(seed, col_off + c);
+                if (ics != nullptr) a[i] *= hix2_h_bits2f(ics[c]);
+                a[i] *= hix2_rademacher_sign(seed, col_off + c);
             }
         } else {
             G_CPTR(uint16_t) gp = reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(xrow) * (2u * k_cols);
             G_CPTR(uint16_t) up = gp + k_cols;
-            const uint2 gv = *reinterpret_cast<G_CPTR(uint2)>(gp + base_c);
-            const uint2 uv = *reinterpret_cast<G_CPTR(uint2)>(up + base_c);
-            const uint16_t* gh = reinterpret_cast<const uint16_t*>(&gv);
-            const uint16_t* uh = reinterpret_cast<const uint16_t*>(&uv);
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint32_t c = base_c + static_cast<uint32_t>(i);
-                const float g = hix2_h_bits2f(gh[i]);
-                const float u = hix2_h_bits2f(uh[i]);
+                const float g = hix2_h_bits2f(gp[c]);
+                const float u = hix2_h_bits2f(up[c]);
                 const float sig = 1.0f / (1.0f + expf(-g));
                 float v;
                 if (sw_mode == HIX2_ACT_SWIGLU_SOFTCAPPED) {
                     v = hix2_round_f16_f((tanhf(g / gate_cap) * gate_cap) * sig *
                                          (tanhf(u / up_cap) * up_cap));
                 } else {
-                    float sw = (g * sig) * u;
-                    asm volatile("" : "+v"(sw));
-                    v = hix2_round_f16_f(sw);
+                    float prod = (g * sig) * u;
+                    // Prevent LLVM from fusing mul+cvt_f16 into single-rounded v_fma_mixlo_f16
+                    // when sw_mode is specialized at compile time, keeping runtime-mode parity.
+                    asm volatile("" : "+v"(prod));
+                    v = hix2_round_f16_f(prod);
                 }
                 if (ics != nullptr) v *= hix2_h_bits2f(ics[c]);
                 a[i] = v * hix2_rademacher_sign(seed, col_off + c);

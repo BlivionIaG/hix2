@@ -46,6 +46,69 @@ fn deviceCuCount(device: hal.DeviceHAL, dev_idx: u32) u32 {
     return if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
 }
 
+fn chooseV5SplitKForBm(
+    bm: u32,
+    m_tokens: u32,
+    r_total: u32,
+    k_cols: u32,
+    cu_count: u32,
+    max_partial_elems: usize,
+) u32 {
+    const nchunks = k_cols / 128;
+    if (nchunks < 8) return 1;
+    const gx = (m_tokens + bm - 1) / bm;
+    const gy = ((r_total + 63) / 64 + 3) / 4;
+    const ctas = gx * gy;
+    const eff_cu: u32 = if (cu_count > 0) cu_count else 72;
+    if (ctas == 0 or ctas >= eff_cu) return 1;
+    const target_ctas: u32 = eff_cu * 2;
+    var max_sk: u32 = 1;
+    while (max_sk * 2 <= 8 and ctas * max_sk * 2 <= target_ctas) {
+        max_sk *= 2;
+    }
+    var sk: u32 = max_sk;
+    while (sk > 1) : (sk /= 2) {
+        if (nchunks >= sk * 4 and @as(usize, sk) * @as(usize, m_tokens) * @as(usize, r_total) <= max_partial_elems) {
+            return sk;
+        }
+    }
+    return 1;
+}
+
+const V5GemmCfg = struct {
+    bm: u32,
+    sk: u32,
+};
+
+fn chooseV5DenseGemmConfig(
+    m_tokens: u32,
+    r_total: u32,
+    k_cols: u32,
+    cu_count: u32,
+    max_partial_elems: usize,
+) V5GemmCfg {
+    if (m_tokens <= 16) {
+        return .{
+            .bm = 16,
+            .sk = chooseV5SplitKForBm(16, m_tokens, r_total, k_cols, cu_count, max_partial_elems),
+        };
+    }
+    if (m_tokens >= 48) {
+        const g_r = (r_total + 63) / 64;
+        const gy = (g_r + 3) / 4;
+        const gx64 = (m_tokens + 63) / 64;
+        const ctas64 = gx64 * gy;
+        const sk64 = chooseV5SplitKForBm(64, m_tokens, r_total, k_cols, cu_count, max_partial_elems);
+        if (ctas64 * sk64 >= cu_count) {
+            return .{ .bm = 64, .sk = sk64 };
+        }
+    }
+    return .{
+        .bm = 32,
+        .sk = chooseV5SplitKForBm(32, m_tokens, r_total, k_cols, cu_count, max_partial_elems),
+    };
+}
+
 fn v5DenseUsesSplitK(device: hal.DeviceHAL, dev_idx: u32, vh: types.V5WeightHandle, m_tokens: u32) bool {
     if (vh.isV6()) return false;
     const d0 = vh.desc0;
@@ -53,13 +116,14 @@ fn v5DenseUsesSplitK(device: hal.DeviceHAL, dev_idx: u32, vh: types.V5WeightHand
         if (canUseV5CtaSk4(m_tokens, d0.r_total, d0.k_cols)) return false;
         return chooseV5GemvSplitK(m_tokens, d0.r_total, d0.k_cols) > 1;
     }
-    return hi2_v5.chooseV5SplitKForDevice(
+    const cfg = chooseV5DenseGemmConfig(
         m_tokens,
         d0.r_total,
         d0.k_cols,
         deviceCuCount(device, dev_idx),
         hi2_v5.V5_SPLITK_MAX_ELEMS,
-    ) > 1;
+    );
+    return cfg.sk > 1;
 }
 
 pub fn submitDenseEx(
@@ -243,10 +307,11 @@ pub fn submitV5DenseMatmulGroup(
             try self.device.submitKernelEx(rk.q, rk.k.v5_gemv_a8_cta_sk4, .{ g_r, (m_tokens + 3) / 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dv_args), null, opts);
             continue;
         }
-        const sk: u32 = if (m_tokens <= 4)
-            chooseV5GemvSplitK(m_tokens, d0.r_total, d0.k_cols)
+        const cfg: V5GemmCfg = if (m_tokens <= 4)
+            .{ .bm = 1, .sk = chooseV5GemvSplitK(m_tokens, d0.r_total, d0.k_cols) }
         else
-            hi2_v5.chooseV5SplitKForDevice(m_tokens, d0.r_total, d0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS);
+            chooseV5DenseGemmConfig(m_tokens, d0.r_total, d0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS);
+        const sk: u32 = cfg.sk;
         sks[i] = sk;
         if (sk > 1) any_splitk = true;
 
@@ -267,8 +332,7 @@ pub fn submitV5DenseMatmulGroup(
             const kern = if (sk > 1) rk.k.v5_gemv_a8_splitk else rk.k.v5_gemv_a8;
             try self.device.submitKernelEx(rk.q, kern, .{ g_r, (m_tokens + 3) / 4, sk }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dv_args), null, opts);
         } else {
-            const use_bm16 = (m_tokens <= 16);
-            const bm: u32 = if (use_bm16) 16 else 32;
+            const bm: u32 = cfg.bm;
             const gx = (m_tokens + bm - 1) / bm;
             const gy = (g_r + 3) / 4;
             const mm_args = abi.Hix2V5GemmA8Args{
@@ -286,10 +350,11 @@ pub fn submitV5DenseMatmulGroup(
                 .out_f32 = if (op.out_f32) 1 else 0,
                 .split_k = sk,
             };
-            const kern = if (use_bm16)
-                (if (sk > 1) rk.k.v5_gemm_a8_bm16_splitk else rk.k.v5_gemm_a8_bm16)
-            else
-                (if (sk > 1) rk.k.v5_gemm_a8_splitk else rk.k.v5_gemm_a8);
+            const kern = switch (bm) {
+                16 => if (sk > 1) rk.k.v5_gemm_a8_bm16_splitk else rk.k.v5_gemm_a8_bm16,
+                64 => if (sk > 1) rk.k.v5_gemm_a8_bm64_splitk else rk.k.v5_gemm_a8_bm64,
+                else => if (sk > 1) rk.k.v5_gemm_a8_splitk else rk.k.v5_gemm_a8,
+            };
             try self.device.submitKernelEx(rk.q, kern, .{ gx, gy, sk }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_args), null, opts);
         }
     }
@@ -537,6 +602,81 @@ fn maybeAdvanceShared(
     }
 }
 
+fn submitMoeW13SwigluFwht(
+    self: anytype,
+    rk: Qwen4RankView,
+    lw: *const types.LayerWeights,
+    rids_va: u64,
+    pairs: u32,
+    m_tokens: u32,
+    sh_state: ?*SharedStage,
+) !void {
+    const inter: u32 = rk.w.sh.inter_local;
+    const n_exp: u32 = rk.w.mc.n_routed_experts;
+    const tiles: u32 = inter >> 7;
+    const is_v6_moe = lw.moe.w13.isV6() or lw.moe.w2.isV6();
+    if (!is_v6_moe and lw.moe.w2.desc0.rot_in == 128 and (inter & 127) == 0 and tiles >= 1 and tiles <= 4 and
+        (lw.moe.w13.desc0.rot_out <= 1 or lw.moe.w13.desc0.rot_out == 128))
+    {
+        const rows_per_cta: u32 = switch (tiles) {
+            4 => 2,
+            2 => 4,
+            1 => 8,
+            else => 2,
+        };
+        const row_off_gate: u32 = if (self.tp_world == 1) lw.moe.w13.desc0.row_off else rk.w.sh.moe_w13_part_off;
+        const row_off_up: u32 = if (self.tp_world == 1)
+            (lw.moe.w13.desc0.row_off + inter)
+        else
+            (rk.w.mc.intermediate_size + rk.w.sh.moe_w13_part_off);
+        const sf_args = abi.Hix2Qwen4MoeSwigluFwhtArgs{
+            .gu_va = rk.scratch.gu.va,
+            .experts_desc_va = lw.moe.w2.descs.va,
+            .router_ids_va = rids_va,
+            .out_i8_va = rk.scratch.x_i8.va,
+            .out_sc_va = rk.scratch.x_sc.va,
+            .pairs = pairs,
+            .expert_mod = n_exp,
+            .k_cols = inter,
+            .row_off_gate = row_off_gate,
+            .row_off_up = row_off_up,
+            .col_off = lw.moe.w2.desc0.col_off,
+            .rot_out = lw.moe.w13.desc0.rot_out,
+            .pad = 0,
+        };
+        const gx: u32 = (pairs + rows_per_cta - 1) / rows_per_cta;
+        try self.device.submitKernelEx(rk.q, rk.k.moe_unrot_swiglu_fwht_i8, .{ gx, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sf_args), null, q_pipe);
+        try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
+        return;
+    }
+
+    if (lw.moe.w13.desc0.rot_out > 1) {
+        try submitW13Unrot(self, rk, lw.moe.w13, rk.scratch.gu.va, pairs, q_pipe);
+        try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
+    }
+
+    const fw2 = abi.Hix2FwhtQuantI8Args{
+        .x_va = rk.scratch.gu.va,
+        .inv_col_scale_va = 0,
+        .experts_desc_va = if (is_v6_moe) 0 else lw.moe.w2.descs.va,
+        .router_ids_va = if (is_v6_moe) 0 else rids_va,
+        .out_i8_va = rk.scratch.x_i8.va,
+        .out_sc_va = rk.scratch.x_sc.va,
+        .n_rows = pairs,
+        .x_src_div = 1,
+        .expert_mod = if (is_v6_moe) 1 else n_exp,
+        .k_cols = inter,
+        .rot_in = lw.moe.w2.desc0.rot_in,
+        .swiglu_mode = abi.HIX2_ACT_SWIGLU_PLAIN,
+        .gate_cap = 0.0,
+        .up_cap = 0.0,
+        .col_off = lw.moe.w2.desc0.col_off,
+        .seed = if (lw.moe.w2.isV6()) lw.moe.w2.v6_desc0.col_seed else abi.HIX2_SEED_COL,
+    };
+    try submitV5FwhtQuantArgs(self, rk, fw2, q_pipe);
+    try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
+}
+
 pub fn submitRoutedMoe(
     self: anytype,
     rk: Qwen4RankView,
@@ -626,31 +766,7 @@ pub fn submitRoutedMoe(
         }
         try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
 
-        if (lw.moe.w13.desc0.rot_out > 1) {
-            try submitW13Unrot(self, rk, lw.moe.w13, rk.scratch.gu.va, pairs, q_pipe);
-            try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
-        }
-
-        const fw2 = abi.Hix2FwhtQuantI8Args{
-            .x_va = rk.scratch.gu.va,
-            .inv_col_scale_va = 0,
-            .experts_desc_va = if (is_v6_moe) 0 else lw.moe.w2.descs.va,
-            .router_ids_va = if (is_v6_moe) 0 else rids_va,
-            .out_i8_va = rk.scratch.x_i8.va,
-            .out_sc_va = rk.scratch.x_sc.va,
-            .n_rows = pairs,
-            .x_src_div = 1,
-            .expert_mod = if (is_v6_moe) 1 else n_exp,
-            .k_cols = inter,
-            .rot_in = lw.moe.w2.desc0.rot_in,
-            .swiglu_mode = abi.HIX2_ACT_SWIGLU_PLAIN,
-            .gate_cap = 0.0,
-            .up_cap = 0.0,
-            .col_off = lw.moe.w2.desc0.col_off,
-            .seed = if (lw.moe.w2.isV6()) lw.moe.w2.v6_desc0.col_seed else abi.HIX2_SEED_COL,
-        };
-        try submitV5FwhtQuantArgs(self, rk, fw2, q_pipe);
-        try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
+        try submitMoeW13SwigluFwht(self, rk, lw, rids_va, pairs, m_tokens, sh_state);
 
         const gv2 = abi.Hix2V5GemvA8Args{
             .x_i8_va = rk.scratch.x_i8.va,
@@ -692,19 +808,45 @@ pub fn submitRoutedMoe(
         }
         try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
     } else {
-        const tile_bm: u32 = if (pairs <= n_exp * 24) 16 else 32;
-        const sa = abi.Hix2MoeSortTilesArgs{
-            .router_ids_va = rids_va,
-            .sorted_ids_va = rk.scratch.srt.va,
-            .cta_info_va = rk.scratch.cta.va,
-            .num_ctas_va = rk.scratch.ncta.va,
-            .m_tokens = m_tokens,
-            .top_k = top_k,
-            .expert_mod = n_exp,
-            .tile_bm = tile_bm,
-        };
+        const tile_bm: u32 = if (pairs <= n_exp * 12) 16 else 32;
         const sa_opts = if (!early_fwht_w13 and sh_state != null) q_par else q_pipe;
-        try self.device.submitKernelEx(rk.q, rk.k.moe_sort_tiles, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null, sa_opts);
+        const max_g_mem: u32 = if (n_exp > 0 and n_exp <= 512)
+            @intCast(@min(@as(usize, 32), rk.scratch.gu.size / (@as(usize, n_exp) * 4)))
+        else
+            0;
+        const pairs_ctas: u32 = (pairs + 255) / 256;
+        const cu_count: u32 = deviceCuCount(self.device, rk.dev_idx);
+        const g_sort: u32 = @min(pairs_ctas, @min(cu_count, max_g_mem));
+        if (n_exp <= 512 and g_sort > 1) {
+            const spa = abi.Hix2Qwen4MoeSortParArgs{
+                .router_ids_va = rids_va,
+                .sorted_ids_va = rk.scratch.srt.va,
+                .cta_info_va = rk.scratch.cta.va,
+                .num_ctas_va = rk.scratch.ncta.va,
+                .cta_hist_va = rk.scratch.gu.va,
+                .m_tokens = m_tokens,
+                .top_k = top_k,
+                .expert_mod = n_exp,
+                .tile_bm = tile_bm,
+                .num_ctas_sort = g_sort,
+                .pad = 0,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.moe_sort_hist, .{ g_sort, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, sa_opts);
+            try self.device.submitKernelEx(rk.q, rk.k.moe_sort_scatter, .{ g_sort, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, q_pipe);
+        } else {
+            const sa = abi.Hix2MoeSortTilesArgs{
+                .router_ids_va = rids_va,
+                .sorted_ids_va = rk.scratch.srt.va,
+                .cta_info_va = rk.scratch.cta.va,
+                .num_ctas_va = rk.scratch.ncta.va,
+                .m_tokens = m_tokens,
+                .top_k = top_k,
+                .expert_mod = n_exp,
+                .tile_bm = tile_bm,
+            };
+            const sort_kern = if (n_exp <= 512) rk.k.moe_sort_tiles_1cta else rk.k.moe_sort_tiles;
+            try self.device.submitKernelEx(rk.q, sort_kern, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null, sa_opts);
+        }
         if (!early_fwht_w13 or m_tokens < 64) {
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
@@ -735,31 +877,7 @@ pub fn submitRoutedMoe(
         try self.device.submitKernelEx(rk.q, moe_gemm, .{ moe_grid_x, moe_gy13, 1 }, .{ moe_nt, 1, 1 }, 0, std.mem.asBytes(&mm1), null, q_pipe);
         try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
 
-        if (lw.moe.w13.desc0.rot_out > 1) {
-            try submitW13Unrot(self, rk, lw.moe.w13, rk.scratch.gu.va, pairs, q_pipe);
-            try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
-        }
-
-        const fw2 = abi.Hix2FwhtQuantI8Args{
-            .x_va = rk.scratch.gu.va,
-            .inv_col_scale_va = 0,
-            .experts_desc_va = if (is_v6_moe) 0 else lw.moe.w2.descs.va,
-            .router_ids_va = if (is_v6_moe) 0 else rids_va,
-            .out_i8_va = rk.scratch.x_i8.va,
-            .out_sc_va = rk.scratch.x_sc.va,
-            .n_rows = pairs,
-            .x_src_div = 1,
-            .expert_mod = if (is_v6_moe) 1 else n_exp,
-            .k_cols = inter,
-            .rot_in = lw.moe.w2.desc0.rot_in,
-            .swiglu_mode = abi.HIX2_ACT_SWIGLU_PLAIN,
-            .gate_cap = 0.0,
-            .up_cap = 0.0,
-            .col_off = lw.moe.w2.desc0.col_off,
-            .seed = if (lw.moe.w2.isV6()) lw.moe.w2.v6_desc0.col_seed else abi.HIX2_SEED_COL,
-        };
-        try submitV5FwhtQuantArgs(self, rk, fw2, q_pipe);
-        try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
+        try submitMoeW13SwigluFwht(self, rk, lw, rids_va, pairs, m_tokens, sh_state);
 
         const mm2 = abi.Hix2V5GemmA8Args{
             .x_i8_va = rk.scratch.x_i8.va,

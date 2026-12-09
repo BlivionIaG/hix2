@@ -181,6 +181,13 @@ pub const Qwen4Kernels = struct {
     // Persistent decode megakernel
     decode_megakernel: hal.KernelDesc,
     decode_megakernel_prof: hal.KernelDesc,
+    // Wave 2 HI2v5 & MoE sort additions
+    moe_sort_hist: hal.KernelDesc,
+    moe_sort_scatter: hal.KernelDesc,
+    moe_sort_tiles_1cta: hal.KernelDesc,
+    v5_gemm_a8_bm64: hal.KernelDesc,
+    v5_gemm_a8_bm64_splitk: hal.KernelDesc,
+    moe_unrot_swiglu_fwht_i8: hal.KernelDesc,
 };
 
 pub fn loadQwen4KernelsForDev(
@@ -285,6 +292,12 @@ pub fn loadQwen4KernelsForDev(
         .v6_mul_row_scale = try device.getKernel(v6_mod, "hix2_v6_mul_row_scale"),
         .decode_megakernel = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel"),
         .decode_megakernel_prof = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel_prof"),
+        .moe_sort_hist = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_hist"),
+        .moe_sort_scatter = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_scatter"),
+        .moe_sort_tiles_1cta = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_tiles_1cta"),
+        .v5_gemm_a8_bm64 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bm64"),
+        .v5_gemm_a8_bm64_splitk = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bm64_splitk"),
+        .moe_unrot_swiglu_fwht_i8 = try device.getKernel(moe_mod, "hix2_qwen4_moe_unrot_swiglu_fwht_i8"),
     };
 }
 
