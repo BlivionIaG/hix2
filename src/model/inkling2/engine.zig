@@ -554,9 +554,12 @@ pub const ContinuousBatchEngine = struct {
             .mixed_policy = chunk_policy.MixedBatchPolicy.init(.{
                 .cu_count = cu_count,
                 .tp_world = tp_w,
-                .tile_bm = 64,
+                .tile_bm = 32,
+                .min_fast_m = 64,
+                .init_fast_m = 96,
                 .fast_path_max_m = @intCast(ec.prefill_chunk),
                 .max_chunk = @intCast(ec.prefill_chunk),
+                .target_mixed_itl_ms = 100.0,
             }),
             .m = m0,
             .p_ws = p_ws,
@@ -593,6 +596,10 @@ pub const ContinuousBatchEngine = struct {
         if (prof_mode != .off) {
             if (prof_mod.ProfSession.init(allocator, device, q, prof_mode)) |p| {
                 out.prof = p;
+                out.p_ws.prof = p;
+                if (out.tp) |*tp_rt| {
+                    for (0..tp_rt.world) |r| tp_rt.workspaces[r].prof = p;
+                }
                 out.syncProfMem();
             } else |_| {}
         }
@@ -3006,7 +3013,8 @@ pub const ContinuousBatchEngine = struct {
         const is_ragged = (self.total_ragged_steps > rag0);
         const graph_hit = (self.b_ws.graph_hits > ghit0);
         const sig_ts = self.device.readSignalTs(&self.sig);
-        const gpu_ticks = sig_ts.end_ts -| sig_ts.start_ts;
+        const harvested_ticks = if (p.wantPhases()) p.harvestPhaseSignals(sig_ts.end_ts) else 0;
+        const gpu_ticks = if (harvested_ticks > 0) harvested_ticks else (sig_ts.end_ts -| sig_ts.start_ts);
         if (self.tp) |*tp| {
             const w: usize = @intCast(tp.world);
             if (w > 1) {

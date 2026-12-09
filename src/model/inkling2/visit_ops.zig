@@ -31,6 +31,13 @@ pub const StageOps = struct {
     moe_router_topk8_prefill: hal.KernelDesc,
     dense_gemm_k: ?dense_gemm.Kernels = null,
     batched_dense_multi: ?hal.KernelDesc = null,
+    msg_gate_mix_gv: ?hal.KernelDesc = null,
+    msg_gate_norm_f16: ?hal.KernelDesc = null,
+    moe_router_logits: ?hal.KernelDesc = null,
+    moe_router_logits_bm64: ?hal.KernelDesc = null,
+    moe_router_select: ?hal.KernelDesc = null,
+    dense_partial_va: u64 = 0,
+    dense_partial_bytes: usize = 0,
 };
 
 pub const StageWsVas = struct {
@@ -101,7 +108,11 @@ pub fn submitDenseSegs(
                 };
             }
             const gk = ops.dense_gemm_k orelse return error.KernelNotLoaded;
-            try dense_gemm.submitEx(device, q, gk, m_tokens, k_cols, gemm_segs[0..segs.len], force_64x128, opts);
+            const partial_opt: ?dense_gemm.PartialBuf = if (ops.dense_partial_va != 0 and ops.dense_partial_bytes > 0)
+                .{ .va = ops.dense_partial_va, .bytes = ops.dense_partial_bytes }
+            else
+                null;
+            _ = try dense_gemm.submitExWithSplitK(device, q, 0, gk, m_tokens, k_cols, gemm_segs[0..segs.len], force_64x128, partial_opt, null, opts);
         },
         .batched => {
             _ = w8;
@@ -275,22 +286,53 @@ pub fn submitVisitStageAandB(
             }
             try submitDenseSegs(mode, device, q, ops, m_tokens, 2 * H, w8, true, q_pipe, &wd_segs);
 
-            const mix = abi.Hix2PrefillMsgMixArgs{
-                .ar_qkv_va = ws.ar_qkv_va,
-                .messages_va = ws.messages_va,
-                .g_low_va = ws.msg_glow_va,
-                .w_forget_va = lay.qkv_msg_wf_va,
-                .w_msg_va = lay.qkv_msg_wg_va,
-                .norm_w_va = lay.attn_norm_w_va,
-                .out_f16_va = ws.hq_va,
-                .m_tokens = m_tokens,
-                .hidden_size = H,
-                .gate_rank = cfg.loop_gate_rank,
-                .num_streams = 3,
-                .is_sliding = lay.is_sliding,
-                .rms_eps = cfg.rms_norm_eps,
-            };
-            try device.submitKernelEx(q, ops.msg_gate_mix_norm, .{ m_tokens, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix), null, q_pipe);
+            if (ops.msg_gate_mix_gv != null and ops.msg_gate_norm_f16 != null) {
+                const gv_a = abi.Hix2PrefillMsgMixGvArgs{
+                    .ar_qkv_va = ws.ar_qkv_va,
+                    .messages_va = ws.messages_va,
+                    .g_low_va = ws.msg_glow_va,
+                    .w_forget_va = lay.qkv_msg_wf_va,
+                    .w_msg_va = lay.qkv_msg_wg_va,
+                    .out_gv_f32_va = ws.cat_va,
+                    .m_tokens = m_tokens,
+                    .hidden_size = H,
+                    .gate_rank = cfg.loop_gate_rank,
+                    .num_streams = 3,
+                    .is_sliding = lay.is_sliding,
+                    .pad = 0,
+                };
+                try device.submitKernelEx(q, ops.msg_gate_mix_gv.?, .{ (H + 31) / 32, (m_tokens + 31) / 32, 3 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gv_a), null, q_pipe);
+
+                const nm_a = abi.Hix2PrefillMsgNormArgs{
+                    .gv_f32_va = ws.cat_va,
+                    .norm_w_va = lay.attn_norm_w_va,
+                    .out_f16_va = ws.hq_va,
+                    .m_tokens = m_tokens,
+                    .hidden_size = H,
+                    .num_streams = 3,
+                    .is_sliding = lay.is_sliding,
+                    .rms_eps = cfg.rms_norm_eps,
+                    .pad = 0,
+                };
+                try device.submitKernelEx(q, ops.msg_gate_norm_f16.?, .{ m_tokens, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&nm_a), null, q_pipe);
+            } else {
+                const mix = abi.Hix2PrefillMsgMixArgs{
+                    .ar_qkv_va = ws.ar_qkv_va,
+                    .messages_va = ws.messages_va,
+                    .g_low_va = ws.msg_glow_va,
+                    .w_forget_va = lay.qkv_msg_wf_va,
+                    .w_msg_va = lay.qkv_msg_wg_va,
+                    .norm_w_va = lay.attn_norm_w_va,
+                    .out_f16_va = ws.hq_va,
+                    .m_tokens = m_tokens,
+                    .hidden_size = H,
+                    .gate_rank = cfg.loop_gate_rank,
+                    .num_streams = 3,
+                    .is_sliding = lay.is_sliding,
+                    .rms_eps = cfg.rms_norm_eps,
+                };
+                try device.submitKernelEx(q, ops.msg_gate_mix_norm, .{ m_tokens, 3, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix), null, q_pipe);
+            }
         }
     }
 
@@ -380,38 +422,97 @@ pub fn submitVisitD3AndRouter(
         }};
         try submitDenseSegs(mode, device, q, ops, m_tokens, 2 * H, w8, true, q_pipe, &mwd_seg);
 
-        const mix_m = abi.Hix2PrefillMsgMixArgs{
-            .ar_qkv_va = ws.ar_qkv_va,
-            .messages_va = m3_va,
-            .g_low_va = ws.msg_glow_va,
-            .w_forget_va = lay.mlp_msg_wf_va,
-            .w_msg_va = lay.mlp_msg_wg_va,
-            .norm_w_va = lay.post_attn_norm_w_va,
-            .out_f16_va = ws.ln2_va,
-            .m_tokens = m_tokens,
-            .hidden_size = H,
-            .gate_rank = cfg.loop_gate_rank,
-            .num_streams = 1,
-            .is_sliding = 0,
-            .rms_eps = cfg.rms_norm_eps,
-        };
-        try device.submitKernelEx(q, ops.msg_gate_mix_norm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix_m), null, q_pipe);
+        if (ops.msg_gate_mix_gv != null and ops.msg_gate_norm_f16 != null) {
+            const gv_m = abi.Hix2PrefillMsgMixGvArgs{
+                .ar_qkv_va = ws.ar_qkv_va,
+                .messages_va = m3_va,
+                .g_low_va = ws.msg_glow_va,
+                .w_forget_va = lay.mlp_msg_wf_va,
+                .w_msg_va = lay.mlp_msg_wg_va,
+                .out_gv_f32_va = ws.cat_va,
+                .m_tokens = m_tokens,
+                .hidden_size = H,
+                .gate_rank = cfg.loop_gate_rank,
+                .num_streams = 1,
+                .is_sliding = 0,
+                .pad = 0,
+            };
+            try device.submitKernelEx(q, ops.msg_gate_mix_gv.?, .{ (H + 31) / 32, (m_tokens + 31) / 32, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gv_m), null, q_pipe);
+
+            const nm_m = abi.Hix2PrefillMsgNormArgs{
+                .gv_f32_va = ws.cat_va,
+                .norm_w_va = lay.post_attn_norm_w_va,
+                .out_f16_va = ws.ln2_va,
+                .m_tokens = m_tokens,
+                .hidden_size = H,
+                .num_streams = 1,
+                .is_sliding = 0,
+                .rms_eps = cfg.rms_norm_eps,
+                .pad = 0,
+            };
+            try device.submitKernelEx(q, ops.msg_gate_norm_f16.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&nm_m), null, q_pipe);
+        } else {
+            const mix_m = abi.Hix2PrefillMsgMixArgs{
+                .ar_qkv_va = ws.ar_qkv_va,
+                .messages_va = m3_va,
+                .g_low_va = ws.msg_glow_va,
+                .w_forget_va = lay.mlp_msg_wf_va,
+                .w_msg_va = lay.mlp_msg_wg_va,
+                .norm_w_va = lay.post_attn_norm_w_va,
+                .out_f16_va = ws.ln2_va,
+                .m_tokens = m_tokens,
+                .hidden_size = H,
+                .gate_rank = cfg.loop_gate_rank,
+                .num_streams = 1,
+                .is_sliding = 0,
+                .rms_eps = cfg.rms_norm_eps,
+            };
+            try device.submitKernelEx(q, ops.msg_gate_mix_norm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mix_m), null, q_pipe);
+        }
     }
 
-    const rtr = abi.Hix2RouterPrefillArgs{
-        .x_va = ws.ln2_va,
-        .w_router_va = lay.w_router_va,
-        .bias_va = lay.router_bias_va,
-        .out_ids_va = ws.router_ids_va,
-        .out_weights_va = ws.router_wts_va,
-        .m_tokens = m_tokens,
-        .hidden_size = H,
-        .num_experts = cfg.n_routed_experts,
-        .top_k = top_k,
-        .route_scale = cfg.route_scale,
-        .pad = 0,
-    };
-    try device.submitKernelEx(q, ops.moe_router_topk8_prefill, .{ m_tokens, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rtr), null, q_pipe);
+    if (ops.moe_router_logits != null and ops.moe_router_select != null) {
+        const use_bm64 = (m_tokens >= 128) and (ops.moe_router_logits_bm64 != null);
+        const rtr_k = if (use_bm64) ops.moe_router_logits_bm64.? else ops.moe_router_logits.?;
+        const gy_m: u32 = if (use_bm64) ((m_tokens + 63) / 64) else ((m_tokens + 31) / 32);
+        const rl = abi.Hix2RouterLogitsArgs{
+            .x_va = ws.ln2_va,
+            .w_router_va = lay.w_router_va,
+            .out_scores_va = ws.cat_va,
+            .m_tokens = m_tokens,
+            .hidden_size = H,
+            .num_experts = cfg.n_routed_experts,
+            .pad = 0,
+        };
+        try device.submitKernelEx(q, rtr_k, .{ (cfg.n_routed_experts + 7) / 8, gy_m, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rl), null, q_pipe);
+
+        const rs = abi.Hix2RouterSelectArgs{
+            .scores_va = ws.cat_va,
+            .bias_va = lay.router_bias_va,
+            .out_ids_va = ws.router_ids_va,
+            .out_weights_va = ws.router_wts_va,
+            .m_tokens = m_tokens,
+            .num_experts = cfg.n_routed_experts,
+            .top_k = top_k,
+            .route_scale = cfg.route_scale,
+        };
+        try device.submitKernelEx(q, ops.moe_router_select.?, .{ (m_tokens + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
+    } else {
+        const rtr = abi.Hix2RouterPrefillArgs{
+            .x_va = ws.ln2_va,
+            .w_router_va = lay.w_router_va,
+            .bias_va = lay.router_bias_va,
+            .out_ids_va = ws.router_ids_va,
+            .out_weights_va = ws.router_wts_va,
+            .m_tokens = m_tokens,
+            .hidden_size = H,
+            .num_experts = cfg.n_routed_experts,
+            .top_k = top_k,
+            .route_scale = cfg.route_scale,
+            .pad = 0,
+        };
+        try device.submitKernelEx(q, ops.moe_router_topk8_prefill, .{ m_tokens, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rtr), null, q_pipe);
+    }
 }
 
 pub fn submitFinalAttnResAndNorm(

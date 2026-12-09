@@ -614,6 +614,39 @@ __device__ __forceinline__ void hix2_compute_attn_res_256(
     }
     __syncthreads();
 
+    if (norm_w == nullptr && out_f32 != nullptr && num_queries > 1u && num_queries <= 4u) {
+        for (uint32_t h4 = tid; h4 < h4_cnt; h4 += kThreads) {
+            float4 acc0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 acc1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 acc2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 acc3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (uint32_t s = 0u; s < n_states; ++s) {
+                G_CPTR(float4) st_ptr = reinterpret_cast<G_CPTR(float4)>((s < n_blocks)
+                    ? (block_states + static_cast<uint64_t>(s) * state_stride_elems)
+                    : partial);
+                const float inv_s = lds_inv[s];
+                const float w0 = lds_w[0u * MaxStates + s] * inv_s;
+                const float w1 = lds_w[1u * MaxStates + s] * inv_s;
+                const float w2 = (num_queries > 2u) ? (lds_w[2u * MaxStates + s] * inv_s) : 0.0f;
+                const float w3 = (num_queries > 3u) ? (lds_w[3u * MaxStates + s] * inv_s) : 0.0f;
+                const float4 v = st_ptr[h4];
+                acc0.x += w0 * v.x; acc0.y += w0 * v.y; acc0.z += w0 * v.z; acc0.w += w0 * v.w;
+                acc1.x += w1 * v.x; acc1.y += w1 * v.y; acc1.z += w1 * v.z; acc1.w += w1 * v.w;
+                if (num_queries > 2u) {
+                    acc2.x += w2 * v.x; acc2.y += w2 * v.y; acc2.z += w2 * v.z; acc2.w += w2 * v.w;
+                }
+                if (num_queries > 3u) {
+                    acc3.x += w3 * v.x; acc3.y += w3 * v.y; acc3.z += w3 * v.z; acc3.w += w3 * v.w;
+                }
+            }
+            reinterpret_cast<G_PTR(float4)>(out_f32 + 0u * out_q_stride_elems)[h4] = acc0;
+            reinterpret_cast<G_PTR(float4)>(out_f32 + 1u * out_q_stride_elems)[h4] = acc1;
+            if (num_queries > 2u) reinterpret_cast<G_PTR(float4)>(out_f32 + 2u * out_q_stride_elems)[h4] = acc2;
+            if (num_queries > 3u) reinterpret_cast<G_PTR(float4)>(out_f32 + 3u * out_q_stride_elems)[h4] = acc3;
+        }
+        return;
+    }
+
     #pragma nounroll
     for (uint32_t q = 0u; q < num_queries; ++q) {
         const uint64_t q_out_off = static_cast<uint64_t>(q) * out_q_stride_elems;

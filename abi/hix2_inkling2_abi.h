@@ -1116,6 +1116,54 @@ struct Hix2VitNv12ToCellsArgs {
     uint32_t pad;
 };
 
+struct Hix2PrefillMsgMixGvArgs {
+    uint64_t ar_qkv_va;
+    uint64_t messages_va;
+    uint64_t g_low_va;
+    uint64_t w_forget_va;
+    uint64_t w_msg_va;
+    uint64_t out_gv_f32_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t gate_rank;
+    uint32_t num_streams;
+    uint32_t is_sliding;
+    uint32_t pad;
+};
+
+struct Hix2PrefillMsgNormArgs {
+    uint64_t gv_f32_va;
+    uint64_t norm_w_va;
+    uint64_t out_f16_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t num_streams;
+    uint32_t is_sliding;
+    float rms_eps;
+    uint32_t pad;
+};
+
+struct Hix2RouterLogitsArgs {
+    uint64_t x_va;
+    uint64_t w_router_va;
+    uint64_t out_scores_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t num_experts;
+    uint32_t pad;
+};
+
+struct Hix2RouterSelectArgs {
+    uint64_t scores_va;
+    uint64_t bias_va;
+    uint64_t out_ids_va;
+    uint64_t out_weights_va;
+    uint32_t m_tokens;
+    uint32_t num_experts;
+    uint32_t top_k;
+    float route_scale;
+};
+
 #ifdef __cplusplus
 }
 #endif

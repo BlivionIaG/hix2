@@ -7,6 +7,7 @@ const PagerMod = @import("kv_conv_pager.zig");
 const cfg = @import("config.zig").Inkling2Config;
 const decode = @import("decode.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
+const prof_mod = @import("../../sched/prof.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const visit_ops = @import("visit_ops.zig");
 
@@ -101,6 +102,13 @@ pub const Phase3Kernels = struct {
     hi2_moe: ?hal.KernelDesc = null,
     batched_dense_multi: ?hal.KernelDesc = null,
     batched_softcap_argmax: ?hal.KernelDesc = null,
+    dense_gemm_k: ?dense_gemm.Kernels = null,
+    moe_prefill_a8_bm16: ?hal.KernelDesc = null,
+    msg_gate_mix_gv: ?hal.KernelDesc = null,
+    msg_gate_norm_f16: ?hal.KernelDesc = null,
+    moe_router_logits: ?hal.KernelDesc = null,
+    moe_router_logits_bm64: ?hal.KernelDesc = null,
+    moe_router_select: ?hal.KernelDesc = null,
 };
 
 pub fn loadPhase3KernelsForDev(
@@ -129,10 +137,15 @@ pub fn loadPhase3KernelsForDev(
     return .{
         .dense_gemm_128x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_128x128"),
         .dense_gemm_64x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_64x128"),
+        .dense_gemm_k = try dense_gemm.Kernels.load(device, dgemm_mod),
         .moe_router_topk8_prefill = try device.getKernel(pa8_mod, "hix2_moe_router_topk8_prefill"),
+        .moe_router_logits = device.getKernel(pa8_mod, "hix2_moe_router_logits_prefill") catch null,
+        .moe_router_logits_bm64 = device.getKernel(pa8_mod, "hix2_moe_router_logits_bm64_prefill") catch null,
+        .moe_router_select = device.getKernel(pa8_mod, "hix2_moe_router_select_prefill") catch null,
         .moe_sort_tiles_prefill = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
         .moe_fwht_i8_prefill = try device.getKernel(pa8_mod, "hix2_moe_fwht_i8_prefill"),
         .moe_prefill_a8_v8 = try device.getKernel(pa8_mod, "hix2_moe_prefill_a8_v8"),
+        .moe_prefill_a8_bm16 = device.getKernel(pa8_mod, "hix2_moe_prefill_a8_bm16") catch null,
         .moe_prefill_a16 = try device.getKernel(pa16_mod, "hix2_moe_prefill_a16"),
         .kv_prep_paged = try device.getKernel(pattn_mod, "hix2_prefill_kv_prep_paged"),
         .kv_state_commit = try device.getKernel(pattn_mod, "hix2_prefill_kv_state_commit"),
@@ -145,6 +158,8 @@ pub fn loadPhase3KernelsForDev(
         .attn_res = try device.getKernel(pglue_mod, "hix2_attn_res_prefill"),
         .msg_gate_prep = try device.getKernel(pglue_mod, "hix2_msg_gate_prep_prefill"),
         .msg_gate_mix_norm = try device.getKernel(pglue_mod, "hix2_msg_gate_mix_norm_prefill"),
+        .msg_gate_mix_gv = device.getKernel(pglue_mod, "hix2_msg_gate_mix_gv_prefill") catch null,
+        .msg_gate_norm_f16 = device.getKernel(pglue_mod, "hix2_msg_gate_norm_f16_prefill") catch null,
         .sconv_residual = try device.getKernel(pglue_mod, "hix2_sconv_residual_prefill"),
         .sconv_state_commit_f16 = try device.getKernel(pglue_mod, "hix2_sconv_state_commit_f16"),
         .moe_accum = try device.getKernel(pglue_mod, "hix2_moe_accum_prefill"),
@@ -232,6 +247,7 @@ pub const PrefillWorkspace = struct {
     max_tiles_w2: u32,
     max_tiles_dec_w13: u32,
     max_tiles_dec_w2: u32,
+    prof: ?*prof_mod.ProfSession = null,
 
     pub fn init(device: hal.DeviceHAL, kind: hal.MemKind, max_chunk: usize, m: *const decode.MegaModel) !PrefillWorkspace {
         const H = cfg.hidden_size;
@@ -245,7 +261,7 @@ pub const PrefillWorkspace = struct {
         const top_k = cfg.num_experts_per_tok;
         const pairs = max_chunk * top_k;
         const emod: usize = m.expert_mod;
-        const max_ctas = (pairs + 31) / 32 + emod;
+        const max_ctas = (pairs + 15) / 16 + emod;
         const v_size: usize = m.vocab_local;
 
         const max_rot_cols: usize = @max(@as(usize, H), @as(usize, m.tp_k_pad));
@@ -352,7 +368,20 @@ pub const PrefillWorkspace = struct {
             .max_tiles_w2 = mt_w2,
             .max_tiles_dec_w13 = mt_dec_w13,
             .max_tiles_dec_w2 = mt_dec_w2,
+            .prof = null,
         };
+    }
+
+    fn emitProfPhase(
+        prof_opt: ?*prof_mod.ProfSession,
+        dev: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        phase: prof_mod.PhaseId,
+    ) !void {
+        const p = prof_opt orelse return;
+        if (!p.wantPhases()) return;
+        const ps = p.allocPhaseSignal(phase) orelse return;
+        try dev.submitBarrierEx(q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
     }
 
     pub fn deinit(self: *PrefillWorkspace, device: hal.DeviceHAL) void {
@@ -407,7 +436,24 @@ pub fn submitDenseGemmEx(
     force_64x128: bool,
     opts: hal.DispatchOpts,
 ) !void {
-    try dense_gemm.submitEx(device, q, .{ .g128 = k.dense_gemm_128x128, .g64 = k.dense_gemm_64x128 }, m_tokens, k_cols, segs_in, force_64x128, opts);
+    const gk = k.dense_gemm_k orelse dense_gemm.Kernels{ .g128 = k.dense_gemm_128x128, .g64 = k.dense_gemm_64x128 };
+    try dense_gemm.submitEx(device, q, gk, m_tokens, k_cols, segs_in, force_64x128, opts);
+}
+
+pub fn submitDenseGemmWithPartial(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    dev_idx: u32,
+    k: Phase3Kernels,
+    m_tokens: u32,
+    k_cols: u32,
+    segs_in: []const abi.Hix2DenseGemmSeg,
+    force_64x128: bool,
+    partial_opt: ?dense_gemm.PartialBuf,
+    opts: hal.DispatchOpts,
+) !void {
+    const gk = k.dense_gemm_k orelse dense_gemm.Kernels{ .g128 = k.dense_gemm_128x128, .g64 = k.dense_gemm_64x128 };
+    _ = try dense_gemm.submitExWithSplitK(device, q, dev_idx, gk, m_tokens, k_cols, segs_in, force_64x128, partial_opt, null, opts);
 }
 
 // ---------------------------------------------------------------------------
@@ -532,8 +578,20 @@ fn prefillStageOps(k: Phase3Kernels) visit_ops.StageOps {
         .msg_gate_mix_norm = k.msg_gate_mix_norm,
         .final_norm_tap = k.final_norm_tap,
         .moe_router_topk8_prefill = k.moe_router_topk8_prefill,
-        .dense_gemm_k = .{ .g128 = k.dense_gemm_128x128, .g64 = k.dense_gemm_64x128 },
+        .dense_gemm_k = k.dense_gemm_k orelse .{ .g128 = k.dense_gemm_128x128, .g64 = k.dense_gemm_64x128 },
+        .msg_gate_mix_gv = k.msg_gate_mix_gv,
+        .msg_gate_norm_f16 = k.msg_gate_norm_f16,
+        .moe_router_logits = k.moe_router_logits,
+        .moe_router_logits_bm64 = k.moe_router_logits_bm64,
+        .moe_router_select = k.moe_router_select,
     };
+}
+
+fn prefillStageOpsWithPartial(k: Phase3Kernels, ws: *const PrefillWorkspace) visit_ops.StageOps {
+    var ops = prefillStageOps(k);
+    ops.dense_partial_va = ws.expert_outs_s.va;
+    ops.dense_partial_bytes = ws.expert_outs_s.size;
+    return ops;
 }
 
 fn prefillWsVas(ws: *const PrefillWorkspace) visit_ops.StageWsVas {
@@ -583,7 +641,7 @@ fn submitVisitStageAandB(
     const h_grid: u32 = (H + 255) / 256;
     const ve = PagerMod.VISIT_TABLE[v];
     const lay = &m.layer_descs[ve.layer_idx];
-    const ops = prefillStageOps(k);
+    const ops = prefillStageOpsWithPartial(k, ws);
     const ws_vas = prefillWsVas(ws);
 
     try visit_ops.submitPreLoopMessages(
@@ -782,7 +840,7 @@ fn submitVisitPreD1(
     const o_seg = [_]abi.Hix2DenseGemmSeg{
         .{ .x_va = ws.attn_out_s.va, .w_va = lay.w_o_va, .out_va = ws.o_out_s.va, .g_begin = 0, .g_end = 0, .n_rows = H, .ldx = q_ch, .ldo = H, .out_f32 = 0 },
     };
-    try submitDenseGemm(m.device, q, k, cur_m_u32, q_ch, &o_seg, false);
+    try submitDenseGemmWithPartial(m.device, q, m.dev_idx, k, cur_m_u32, q_ch, &o_seg, false, .{ .va = ws.expert_outs_s.va, .bytes = ws.expert_outs_s.size }, q_pipe);
 }
 
 fn submitVisitD2ToRouter(
@@ -909,7 +967,7 @@ fn submitVisitD3AndRouter(
 ) !void {
     const ve = PagerMod.VISIT_TABLE[v];
     const lay = &m.layer_descs[ve.layer_idx];
-    try visit_ops.submitVisitD3AndRouter(.prefill, m.device, q, prefillStageOps(k), prefillWsVas(ws), lay, v, @intCast(cur_m), false, n_blocks);
+    try visit_ops.submitVisitD3AndRouter(.prefill, m.device, q, prefillStageOpsWithPartial(k, ws), prefillWsVas(ws), lay, v, @intCast(cur_m), false, n_blocks);
 }
 
 fn readRouterIdsHost(
@@ -1225,7 +1283,12 @@ fn submitVisitMoEA8PrefillCore(
         return;
     }
 
-    const max_ctas: u32 = (pairs_u32 + 31) / 32 + emod;
+    const use_bm16 = (count <= 96) and (k.moe_prefill_a8_bm16 != null);
+    const tile_bm: u32 = if (use_bm16) 16 else 32;
+    const moe_k: hal.KernelDesc = if (use_bm16) k.moe_prefill_a8_bm16.? else k.moe_prefill_a8_v8;
+    const tiles_w13: u32 = ws.max_tiles_w13;
+    const tiles_w2: u32 = ws.max_tiles_w2;
+    const max_ctas: u32 = (pairs_u32 + tile_bm - 1) / tile_bm + emod;
     const sort_a = abi.Hix2MoeSortTilesArgs{
         .router_ids_va = rids_off_va,
         .sorted_ids_va = ws.sorted_ids_s.va,
@@ -1234,7 +1297,7 @@ fn submitVisitMoEA8PrefillCore(
         .m_tokens = count_u32,
         .top_k = top_k,
         .expert_mod = emod,
-        .tile_bm = 32,
+        .tile_bm = tile_bm,
     };
     try m.device.submitKernelEx(q, k.moe_sort_tiles_prefill, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sort_a), null, first_opts);
 
@@ -1270,11 +1333,11 @@ fn submitVisitMoEA8PrefillCore(
         .out_stride = 2 * inter,
         .expert_mod = emod,
     };
-    try m.device.submitKernelEx(q, k.moe_prefill_a8_v8, .{ max_ctas, ws.max_tiles_w13, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1), null, q_pipe);
+    try m.device.submitKernelEx(q, moe_k, .{ max_ctas, tiles_w13, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1), null, q_pipe);
     if (lay.experts_w3_va != 0) {
         var mm1_w3 = mm1;
         mm1_w3.experts_desc_va = lay.experts_w3_va;
-        try m.device.submitKernelEx(q, k.moe_prefill_a8_v8, .{ max_ctas, ws.max_tiles_w13, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1_w3), null, q_par);
+        try m.device.submitKernelEx(q, moe_k, .{ max_ctas, tiles_w13, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1_w3), null, q_par);
     }
 
     const fw2 = abi.Hix2MoeFwhtI8Args{
@@ -1309,7 +1372,7 @@ fn submitVisitMoEA8PrefillCore(
         .out_stride = H,
         .expert_mod = emod,
     };
-    try m.device.submitKernelEx(q, k.moe_prefill_a8_v8, .{ max_ctas, ws.max_tiles_w2, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2), null, q_pipe);
+    try m.device.submitKernelEx(q, moe_k, .{ max_ctas, tiles_w2, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2), null, q_pipe);
 }
 
 fn submitVisitD3ToMoE(
@@ -1525,6 +1588,8 @@ fn runPrefillChunkMulti(
     var verify_out_tok_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var vocab_offsets: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
     var lst: [abi.HIX2_TP_MAX_WORLD]PrefillLoopState = @splat(PrefillLoopState{});
+    const prof_opt = workspaces[0].prof;
+    try PrefillWorkspace.emitProfPhase(prof_opt, models[0].device, queues[0], .step_total);
 
     for (0..w) |r| {
         const m = models[r];
@@ -1563,6 +1628,7 @@ fn runPrefillChunkMulti(
             try m.device.submitKernelEx(queues[r], inj_k, .{ vis_count, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&inj_args), null, q_pipe);
         }
     }
+    try PrefillWorkspace.emitProfPhase(prof_opt, models[0].device, queues[0], .embed_hc);
 
     for (0..PagerMod.NUM_VISITS) |v| {
         const ve = PagerMod.VISIT_TABLE[v];
@@ -1574,6 +1640,7 @@ fn runPrefillChunkMulti(
         if (w > 1) {
             try tp_group.?.allReduceF16Async(o_out_vas[0..w], o_out_vas[0..w], cur_m * H, queues[0..w]);
         }
+        try PrefillWorkspace.emitProfPhase(prof_opt, models[0].device, queues[0], .attn);
 
         if (use_f32_sconv) {
             if (w > 1 and models[0].expert_pager != null) {
@@ -1709,6 +1776,9 @@ fn runPrefillChunkMulti(
                 .pad = 0,
             };
             try m.device.submitKernelEx(queues[0], k.moe_state_commit, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mcom), if (wait_this_visit) &sigs[0] else null, if (wait_this_visit) q_sync else q_pipe);
+        }
+        if (!wait_this_visit) {
+            try PrefillWorkspace.emitProfPhase(prof_opt, models[0].device, queues[0], .moe);
         }
     }
 
@@ -3134,6 +3204,8 @@ pub fn runRaggedStep48VisitTp(
     var out_tok_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var vocab_offsets: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
     var lst: [abi.HIX2_TP_MAX_WORLD]PrefillLoopState = @splat(PrefillLoopState{});
+    const prof_opt = workspaces[0].prof;
+    try PrefillWorkspace.emitProfPhase(prof_opt, models[0].device, queues[0], .step_total);
 
     for (0..w) |r| {
         const m = models[r];
@@ -3182,6 +3254,7 @@ pub fn runRaggedStep48VisitTp(
             try m.device.submitKernelEx(queues[r], inj_k, .{ pref_vis_count, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&inj_args), null, q_pipe);
         }
     }
+    try PrefillWorkspace.emitProfPhase(prof_opt, models[0].device, queues[0], .embed_hc);
 
     const pref_q_off_u16: u64 = @as(u64, D_len) * q_ch * @sizeOf(u16);
     const pref_kv_off_u16: u64 = @as(u64, D_len) * kv_ch * @sizeOf(u16);
@@ -3426,12 +3499,13 @@ pub fn runRaggedStep48VisitTp(
             const o_seg = [_]abi.Hix2DenseGemmSeg{
                 .{ .x_va = ws.attn_out_s.va, .w_va = lay.w_o_va, .out_va = ws.o_out_s.va, .g_begin = 0, .g_end = 0, .n_rows = H, .ldx = q_ch, .ldo = H, .out_f32 = 0 },
             };
-            try submitDenseGemm(m.device, queues[r], k, M_u32, q_ch, &o_seg, false);
+            try submitDenseGemmWithPartial(m.device, queues[r], m.dev_idx, k, M_u32, q_ch, &o_seg, false, .{ .va = ws.expert_outs_s.va, .bytes = ws.expert_outs_s.size }, q_pipe);
         }
 
         if (w > 1) {
             try tp_group.?.allReduceF16Async(o_out_vas[0..w], o_out_vas[0..w], M_tot * H, queues[0..w]);
         }
+        try PrefillWorkspace.emitProfPhase(prof_opt, models[0].device, queues[0], .attn);
 
         for (0..w) |r| {
             const m = models[r];
@@ -3613,6 +3687,7 @@ pub fn runRaggedStep48VisitTp(
             };
             try m.device.submitKernelEx(queues[r], scom_k, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pscom_f32), null, q_pipe);
         }
+        try PrefillWorkspace.emitProfPhase(prof_opt, models[0].device, queues[0], .moe);
     }
 
     // Final AttnRes + RMSNorm + Unified LM Head for D decode tokens (+ last prefill token if pref_capture_last)

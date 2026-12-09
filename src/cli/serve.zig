@@ -856,6 +856,8 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .avail_scratch_vram = ink_rem_vram,
         .scratch_base_bytes = 32 * 1024 * 1024,
         .scratch_bytes_per_tok = ink_per_tok_scratch,
+        .max_chunk_cap = 768,
+        .cu_tok_mult = 11,
     });
 
     const eng_cfg = continuous_batch.EngineConfig{
