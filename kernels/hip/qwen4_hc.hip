@@ -1,5 +1,6 @@
 #include "hix2_abi.h"
 #include "hix2_hi2_v5.h"
+#include "hix2_dense_gemm.h"
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_hc_expand_f16(Hix2Qwen4HcExpandArgs args) {
@@ -106,13 +107,28 @@ __device__ __forceinline__ uint32_t qwen4_hc_silu_div_h2(uint32_t word, float in
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_hc_silu_div_f16(Hix2Qwen4HcSiluDivArgs args) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t D = args.dim;
+    const float inv_sc = args.inv_scale;
+    if (args.pad == 1u && (D & 7u) == 0u && (args.x_io_va & 15ull) == 0ull) {
+        const uint64_t nv4 = (static_cast<uint64_t>(args.m_tokens) * D) >> 3;
+        const uint64_t gid = static_cast<uint64_t>(blockIdx.x) * 256ull + tid;
+        if (gid < nv4) {
+            G_PTR(uint4) x4_io = reinterpret_cast<G_PTR(uint4)>(args.x_io_va);
+            uint4 xv = x4_io[gid];
+            xv.x = qwen4_hc_silu_div_h2(xv.x, inv_sc);
+            xv.y = qwen4_hc_silu_div_h2(xv.y, inv_sc);
+            xv.z = qwen4_hc_silu_div_h2(xv.z, inv_sc);
+            xv.w = qwen4_hc_silu_div_h2(xv.w, inv_sc);
+            x4_io[gid] = xv;
+        }
+        return;
+    }
+
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     if (t >= args.m_tokens) return;
 
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t D = args.dim;
     G_PTR(uint16_t) x_io = reinterpret_cast<G_PTR(uint16_t)>(args.x_io_va) + static_cast<uint64_t>(t) * D;
-    const float inv_sc = args.inv_scale;
     if ((D & 7u) == 0u && (args.x_io_va & 15ull) == 0ull) {
         G_PTR(uint4) x4_io = reinterpret_cast<G_PTR(uint4)>(x_io);
         const uint32_t nv4 = D >> 3;
@@ -153,7 +169,7 @@ void hix2_qwen4_hc_gate_mix_f16(Hix2Qwen4HcGateMixArgs args) {
     for (uint32_t c = 0u; c < HC; ++c) {
         const uint64_t off = static_cast<uint64_t>(c) * H;
         const float gl = hix2_h_bits2f(g_log[off]);
-        const float sig = 1.0f / (1.0f + expf(-gl));
+        const float sig = 1.0f / (1.0f + hw_exp2_f32(-gl * HIX2_LOG2E));
         acc += sig * hix2_h_bits2f(s_hat[off]);
     }
     *out = hix2_f2h_bits(acc * args.inv_hc);
@@ -716,4 +732,83 @@ void hix2_qwen4_hc_up_gate_mix_f16(Hix2Qwen4HcUpGateMixArgs args) {
             }
         }
     }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_qwen4_hc_inj_f16(Hix2Qwen4HcDownSiluInjArgs args) {
+    __shared__ float lds_red[4][8];
+    __shared__ float lds_one[8];
+    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
+    if (t >= args.m_tokens || args.inj_w_va == 0ull || args.hc_inj_out_va == 0ull) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t K = args.hch_cols;
+    const uint32_t HC = args.hc_count;
+    G_CPTR(uint16_t) x_f16 = reinterpret_cast<G_CPTR(uint16_t)>(args.s_hat_va) + static_cast<uint64_t>(t) * K;
+    G_PTR(uint16_t) out_f16 = reinterpret_cast<G_PTR(uint16_t)>(args.hc_inj_out_va) + static_cast<uint64_t>(t) * HC;
+
+    if (HC == 4u && (K & 7u) == 0u && ((reinterpret_cast<uint64_t>(x_f16) | args.inj_w_va) & 15ull) == 0ull) {
+        const uint32_t nv4 = K >> 3;
+        G_CPTR(uint4) x4 = reinterpret_cast<G_CPTR(uint4)>(x_f16);
+        G_CPTR(uint4) w0 = reinterpret_cast<G_CPTR(uint4)>(args.inj_w_va) + 0ull * nv4;
+        G_CPTR(uint4) w1 = reinterpret_cast<G_CPTR(uint4)>(args.inj_w_va) + 1ull * nv4;
+        G_CPTR(uint4) w2 = reinterpret_cast<G_CPTR(uint4)>(args.inj_w_va) + 2ull * nv4;
+        G_CPTR(uint4) w3 = reinterpret_cast<G_CPTR(uint4)>(args.inj_w_va) + 3ull * nv4;
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        for (uint32_t p = tid; p < nv4; p += 256u) {
+            const uint4 xv = x4[p];
+            const uint4 v0 = w0[p];
+            const uint4 v1 = w1[p];
+            const uint4 v2 = w2[p];
+            const uint4 v3 = w3[p];
+            d0 = hix2_dot2_u32(xv.x, v0.x, d0); d0 = hix2_dot2_u32(xv.y, v0.y, d0);
+            d0 = hix2_dot2_u32(xv.z, v0.z, d0); d0 = hix2_dot2_u32(xv.w, v0.w, d0);
+            d1 = hix2_dot2_u32(xv.x, v1.x, d1); d1 = hix2_dot2_u32(xv.y, v1.y, d1);
+            d1 = hix2_dot2_u32(xv.z, v1.z, d1); d1 = hix2_dot2_u32(xv.w, v1.w, d1);
+            d2 = hix2_dot2_u32(xv.x, v2.x, d2); d2 = hix2_dot2_u32(xv.y, v2.y, d2);
+            d2 = hix2_dot2_u32(xv.z, v2.z, d2); d2 = hix2_dot2_u32(xv.w, v2.w, d2);
+            d3 = hix2_dot2_u32(xv.x, v3.x, d3); d3 = hix2_dot2_u32(xv.y, v3.y, d3);
+            d3 = hix2_dot2_u32(xv.z, v3.z, d3); d3 = hix2_dot2_u32(xv.w, v3.w, d3);
+        }
+        hix2_wave_sum4_f32(d0, d1, d2, d3);
+        if (lane == 0u) {
+            lds_red[0][wave] = d0;
+            lds_red[1][wave] = d1;
+            lds_red[2][wave] = d2;
+            lds_red[3][wave] = d3;
+        }
+        __syncthreads();
+        if (tid < 4u) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) sum += lds_red[tid][w];
+            out_f16[tid] = hix2_f2h_bits(sum);
+        }
+        return;
+    }
+
+    for (uint32_t c = 0u; c < HC; ++c) {
+        G_CPTR(uint16_t) w_f16 = reinterpret_cast<G_CPTR(uint16_t)>(args.inj_w_va) + static_cast<uint64_t>(c) * K;
+        float acc = 0.0f;
+        for (uint32_t i = tid; i < K; i += 256u) {
+            acc += hix2_h_bits2f(x_f16[i]) * hix2_h_bits2f(w_f16[i]);
+        }
+        const float sum = hix2_block_sum_256_f32(acc, lds_one);
+        if (tid == 0u) out_f16[c] = hix2_f2h_bits(sum);
+    }
+}
+
+using HcUp32x64 = hix2_gemm_detail::GemmDesign<32, 64, 64, 4, 4, 2, 0, 0, true, 0>;
+using HcUp64x64 = hix2_gemm_detail::GemmDesign<64, 64, 64, 8, 4, 2, 0, 0, true, 0>;
+
+extern "C" __global__ __launch_bounds__(HcUp32x64::T)
+void hix2_qwen4_hc_up_gate_mix_32x64_f16(Hix2Qwen4HcUpGateMixArgs args) {
+    hix2_gemm_detail::hix2_hc_up_gate_mix_tiled_run<HcUp32x64>(args);
+}
+
+extern "C" __global__ __launch_bounds__(HcUp64x64::T)
+void hix2_qwen4_hc_up_gate_mix_64x64_f16(Hix2Qwen4HcUpGateMixArgs args) {
+    hix2_gemm_detail::hix2_hc_up_gate_mix_tiled_run<HcUp64x64>(args);
 }

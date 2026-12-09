@@ -1109,17 +1109,30 @@ test "packCodesV5 / unpackCodesV5 exact round-trip for 2, 3, 4, plain8 + -128 re
     try std.testing.expectError(error.ForbiddenPlain8Code, unpackCodesV5(w8, 8, decoded));
 }
 
-pub const V5_SPLITK_MAX_ELEMS: usize = 1024 * 1024; // 4 MiB int32 partial buffer
+pub const V5_SPLITK_MAX_ELEMS: usize = 2 * 1024 * 1024; // 8 MiB int32 partial buffer per slot
 
 /// Choose Split-K factor for dense HI2 v5 GEMM when N*M tiles underfill GPU CUs.
-pub fn chooseV5SplitK(m_tokens: u32, r_total: u32, k_cols: u32, max_partial_elems: usize) u32 {
+pub fn chooseV5SplitKForDevice(
+    m_tokens: u32,
+    r_total: u32,
+    k_cols: u32,
+    cu_count: u32,
+    max_partial_elems: usize,
+) u32 {
     const nchunks = k_cols / 128;
     if (nchunks < 8) return 1;
-    const gx = (m_tokens + 31) / 32;
+    const bm: u32 = if (m_tokens <= 16) 16 else 32;
+    const gx = (m_tokens + bm - 1) / bm;
     const gy = ((r_total + 63) / 64 + 3) / 4;
     const ctas = gx * gy;
-    if (ctas == 0 or ctas >= 48) return 1;
-    var sk: u32 = if (ctas <= 16 and nchunks >= 16) 4 else 2;
+    const eff_cu: u32 = if (cu_count > 0) cu_count else 72;
+    if (ctas == 0 or ctas >= eff_cu) return 1;
+    const target_ctas: u32 = eff_cu * 2;
+    var max_sk: u32 = 1;
+    while (max_sk * 2 <= 8 and ctas * max_sk * 2 <= target_ctas) {
+        max_sk *= 2;
+    }
+    var sk: u32 = max_sk;
     while (sk > 1) : (sk /= 2) {
         if (nchunks >= sk * 4 and @as(usize, sk) * @as(usize, m_tokens) * @as(usize, r_total) <= max_partial_elems) {
             return sk;
@@ -1128,16 +1141,27 @@ pub fn chooseV5SplitK(m_tokens: u32, r_total: u32, k_cols: u32, max_partial_elem
     return 1;
 }
 
+pub fn chooseV5SplitK(m_tokens: u32, r_total: u32, k_cols: u32, max_partial_elems: usize) u32 {
+    return chooseV5SplitKForDevice(m_tokens, r_total, k_cols, 72, max_partial_elems);
+}
+
 test "hi2_v5 splitk dispatch" {
     try std.testing.expectEqual(@as(u32, 4), chooseV5SplitK(64, 2048, 2048, V5_SPLITK_MAX_ELEMS));
+    try std.testing.expectEqual(@as(u32, 8), chooseV5SplitK(64, 2048, 4096, V5_SPLITK_MAX_ELEMS));
     try std.testing.expectEqual(@as(u32, 4), chooseV5SplitK(32, 2048, 2048, V5_SPLITK_MAX_ELEMS));
-    try std.testing.expectEqual(@as(u32, 2), chooseV5SplitK(64, 4096, 2048, V5_SPLITK_MAX_ELEMS));
-    try std.testing.expectEqual(@as(u32, 2), chooseV5SplitK(128, 2048, 2048, V5_SPLITK_MAX_ELEMS));
-    try std.testing.expectEqual(@as(u32, 1), chooseV5SplitK(256, 2048, 2048, V5_SPLITK_MAX_ELEMS));
+    try std.testing.expectEqual(@as(u32, 4), chooseV5SplitK(64, 4096, 2048, V5_SPLITK_MAX_ELEMS));
+    try std.testing.expectEqual(@as(u32, 4), chooseV5SplitK(128, 2048, 2048, V5_SPLITK_MAX_ELEMS));
+    try std.testing.expectEqual(@as(u32, 2), chooseV5SplitK(256, 2048, 2048, V5_SPLITK_MAX_ELEMS));
     try std.testing.expectEqual(@as(u32, 1), chooseV5SplitK(512, 2048, 2048, V5_SPLITK_MAX_ELEMS));
     try std.testing.expectEqual(@as(u32, 1), chooseV5SplitK(64, 512, 512, V5_SPLITK_MAX_ELEMS));
     try std.testing.expectEqual(@as(u32, 2), chooseV5SplitK(64, 288, 1024, V5_SPLITK_MAX_ELEMS));
     try std.testing.expectEqual(@as(u32, 1), chooseV5SplitK(64, 2048, 2048, 64 * 2048));
+    // RDNA3 96-CU saturation checks
+    try std.testing.expectEqual(@as(u32, 2), chooseV5SplitKForDevice(256, 2048, 4096, 96, V5_SPLITK_MAX_ELEMS));
+    try std.testing.expectEqual(@as(u32, 2), chooseV5SplitKForDevice(128, 4096, 2048, 96, V5_SPLITK_MAX_ELEMS));
+    try std.testing.expectEqual(@as(u32, 1), chooseV5SplitKForDevice(256, 4096, 2048, 96, V5_SPLITK_MAX_ELEMS));
+    try std.testing.expectEqual(@as(u32, 2), chooseV5SplitKForDevice(160, 4096, 2048, 96, V5_SPLITK_MAX_ELEMS));
+    try std.testing.expectEqual(@as(u32, 1), chooseV5SplitKForDevice(160, 4096, 2048, 72, V5_SPLITK_MAX_ELEMS));
 }
 
 test "v5 zero-LDS v_perm_b32 unpack matches normative codebooks for 2, 3 (asym), 4, and plain8" {

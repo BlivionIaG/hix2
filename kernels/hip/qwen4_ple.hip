@@ -28,6 +28,27 @@ void hix2_qwen4_ple_gate_f16(Hix2Qwen4PleGateArgs args) {
         H, args.eps, tid, lds_red);
 }
 
+__device__ __forceinline__ void hix2_qwen4_ple_conv_write_state(
+    G_CPTR(uint16_t) conv_in,
+    G_PTR(uint16_t) conv_st,
+    uint32_t c,
+    uint32_t M,
+    uint32_t D,
+    uint32_t state_len) {
+    // Ascending j reads old_idx = j + M >= j + 1 when reading from conv_st, so zero overwrite hazard.
+    for (uint32_t j = 0u; j < state_len; ++j) {
+        const int32_t src_t = static_cast<int32_t>(M) - static_cast<int32_t>(state_len) + static_cast<int32_t>(j);
+        uint16_t next_b = 0u;
+        if (src_t < 0) {
+            const int32_t old_idx = static_cast<int32_t>(state_len) + src_t;
+            if (old_idx >= 0) next_b = conv_st[old_idx];
+        } else {
+            next_b = conv_in[static_cast<uint64_t>(src_t) * D + c];
+        }
+        conv_st[j] = next_b;
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_ple_conv_add_f16(Hix2Qwen4PleConvAddArgs args) {
     const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
@@ -38,6 +59,11 @@ void hix2_qwen4_ple_conv_add_f16(Hix2Qwen4PleConvAddArgs args) {
     const uint32_t K = args.kernel_size;
     const uint32_t dil = args.dilation;
     const uint32_t state_len = (K - 1u) * dil;
+    const uint32_t gy = static_cast<uint32_t>(gridDim.y);
+    const uint32_t by = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t chunk_t = (gy <= 1u) ? M : ((M + gy - 1u) / gy);
+    const uint32_t t_begin = (gy <= 1u) ? 0u : (by * chunk_t);
+    const uint32_t t_end = (gy <= 1u) ? M : ((t_begin + chunk_t < M) ? (t_begin + chunk_t) : M);
 
     G_PTR(uint16_t) h_io = reinterpret_cast<G_PTR(uint16_t)>(args.h_io_va);
     G_CPTR(uint16_t) gated = reinterpret_cast<G_CPTR(uint16_t)>(args.gated_va);
@@ -45,41 +71,88 @@ void hix2_qwen4_ple_conv_add_f16(Hix2Qwen4PleConvAddArgs args) {
     G_CPTR(uint16_t) conv_w = reinterpret_cast<G_CPTR(uint16_t)>(args.conv_w_va) + static_cast<uint64_t>(c) * K;
     G_PTR(uint16_t) conv_st = reinterpret_cast<G_PTR(uint16_t)>(args.conv_state_io_va) + static_cast<uint64_t>(c) * state_len;
 
-    for (uint32_t t = 0u; t < M; ++t) {
-        float y = 0.0f;
-        for (uint32_t k = 0u; k < K; ++k) {
-            const int32_t src_t = static_cast<int32_t>(t) - static_cast<int32_t>((K - 1u - k) * dil);
-            float xv = 0.0f;
-            if (src_t < 0) {
-                const int32_t st_idx = static_cast<int32_t>(state_len) + src_t;
-                if (st_idx >= 0) xv = hix2_h_bits2f(conv_st[st_idx]);
+    if (t_begin < t_end) {
+        if (K == 4u) {
+            float cw0, cw1, cw2, cw3;
+            if ((reinterpret_cast<uint64_t>(conv_w) & 7ull) == 0ull) {
+                const uint2 w2 = *reinterpret_cast<G_CPTR(uint2)>(conv_w);
+                hix2_unpack_h2_word(w2.x, cw0, cw1);
+                hix2_unpack_h2_word(w2.y, cw2, cw3);
             } else {
-                xv = hix2_h_bits2f(conv_in[static_cast<uint64_t>(src_t) * D + c]);
+                cw0 = hix2_h_bits2f(conv_w[0]);
+                cw1 = hix2_h_bits2f(conv_w[1]);
+                cw2 = hix2_h_bits2f(conv_w[2]);
+                cw3 = hix2_h_bits2f(conv_w[3]);
             }
-            y += hix2_h_bits2f(conv_w[k]) * xv;
+            const uint64_t d_step = static_cast<uint64_t>(dil) * D;
+            for (uint32_t t = t_begin; t < t_end; ++t) {
+                float y = 0.0f;
+                if (t >= state_len) {
+                    const uint64_t t_off = static_cast<uint64_t>(t) * D + c;
+                    y += cw0 * hix2_h_bits2f(conv_in[t_off - 3ull * d_step]);
+                    y += cw1 * hix2_h_bits2f(conv_in[t_off - 2ull * d_step]);
+                    y += cw2 * hix2_h_bits2f(conv_in[t_off - d_step]);
+                    y += cw3 * hix2_h_bits2f(conv_in[t_off]);
+                } else {
+                    const float cws[4] = { cw0, cw1, cw2, cw3 };
+                    #pragma unroll
+                    for (uint32_t k = 0u; k < 4u; ++k) {
+                        const int32_t src_t = static_cast<int32_t>(t) - static_cast<int32_t>((3u - k) * dil);
+                        float xv = 0.0f;
+                        if (src_t < 0) {
+                            const int32_t st_idx = static_cast<int32_t>(state_len) + src_t;
+                            if (st_idx >= 0) xv = hix2_h_bits2f(conv_st[st_idx]);
+                        } else {
+                            xv = hix2_h_bits2f(conv_in[static_cast<uint64_t>(src_t) * D + c]);
+                        }
+                        y += cws[k] * xv;
+                    }
+                }
+                const float yr = hix2_round_f16_f(y);
+                const float act = yr / (1.0f + expf(-yr));
+                const uint64_t idx = static_cast<uint64_t>(t) * D + c;
+                const float cur = hix2_h_bits2f(h_io[idx]);
+                const float gv = hix2_h_bits2f(gated[idx]);
+                h_io[idx] = hix2_f2h_bits(cur + gv + act);
+            }
+        } else {
+            for (uint32_t t = t_begin; t < t_end; ++t) {
+                float y = 0.0f;
+                for (uint32_t k = 0u; k < K; ++k) {
+                    const int32_t src_t = static_cast<int32_t>(t) - static_cast<int32_t>((K - 1u - k) * dil);
+                    float xv = 0.0f;
+                    if (src_t < 0) {
+                        const int32_t st_idx = static_cast<int32_t>(state_len) + src_t;
+                        if (st_idx >= 0) xv = hix2_h_bits2f(conv_st[st_idx]);
+                    } else {
+                        xv = hix2_h_bits2f(conv_in[static_cast<uint64_t>(src_t) * D + c]);
+                    }
+                    y += hix2_h_bits2f(conv_w[k]) * xv;
+                }
+                const float yr = hix2_round_f16_f(y);
+                const float act = yr / (1.0f + expf(-yr));
+                const uint64_t idx = static_cast<uint64_t>(t) * D + c;
+                const float cur = hix2_h_bits2f(h_io[idx]);
+                const float gv = hix2_h_bits2f(gated[idx]);
+                h_io[idx] = hix2_f2h_bits(cur + gv + act);
+            }
         }
-        const float yr = hix2_round_f16_f(y);
-        const float act = yr / (1.0f + expf(-yr));
-        const uint64_t idx = static_cast<uint64_t>(t) * D + c;
-        const float cur = hix2_h_bits2f(h_io[idx]);
-        const float gv = hix2_h_bits2f(gated[idx]);
-        h_io[idx] = hix2_f2h_bits(cur + gv + act);
     }
 
-    if (args.update_state != 0u && state_len > 0u) {
-        // Ascending j reads old_idx = j + M >= j + 1 when reading from conv_st, so zero overwrite hazard.
-        for (uint32_t j = 0u; j < state_len; ++j) {
-            const int32_t src_t = static_cast<int32_t>(M) - static_cast<int32_t>(state_len) + static_cast<int32_t>(j);
-            uint16_t next_b = 0u;
-            if (src_t < 0) {
-                const int32_t old_idx = static_cast<int32_t>(state_len) + src_t;
-                if (old_idx >= 0) next_b = conv_st[old_idx];
-            } else {
-                next_b = conv_in[static_cast<uint64_t>(src_t) * D + c];
-            }
-            conv_st[j] = next_b;
-        }
+    if (args.update_state != 0u && state_len > 0u && gy <= 1u) {
+        hix2_qwen4_ple_conv_write_state(conv_in, conv_st, c, M, D, state_len);
     }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_qwen4_ple_conv_update_state_f16(Hix2Qwen4PleConvAddArgs args) {
+    const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    if (c >= args.total_dim) return;
+    const uint32_t state_len = (args.kernel_size - 1u) * args.dilation;
+    if (args.update_state == 0u || state_len == 0u) return;
+    G_CPTR(uint16_t) conv_in = reinterpret_cast<G_CPTR(uint16_t)>(args.conv_in_va);
+    G_PTR(uint16_t) conv_st = reinterpret_cast<G_PTR(uint16_t)>(args.conv_state_io_va) + static_cast<uint64_t>(c) * state_len;
+    hix2_qwen4_ple_conv_write_state(conv_in, conv_st, c, args.m_tokens, args.total_dim, state_len);
 }
 
 extern "C" __global__ __launch_bounds__(256)

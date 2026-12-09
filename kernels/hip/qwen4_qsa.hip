@@ -302,3 +302,185 @@ void hix2_qwen4_qsa_attn_reduce_f16(Hix2Qwen4QsaAttnReduceArgs args) {
     const uint32_t o1 = static_cast<uint32_t>(hix2_f2h_bits((a1 * inv_l) * sig1));
     reinterpret_cast<G_PTR(uint32_t)>(args.out_va + q_off * 2ull)[tid] = o0 | (o1 << 16);
 }
+
+#if defined(HIX2_RDNA3)
+#define HIX2_QSA_PREFILL_THREADS 128
+#else
+#define HIX2_QSA_PREFILL_THREADS 256
+#endif
+
+extern "C" __global__ __launch_bounds__(128)
+void hix2_qwen4_qsa_idx_prep_prefill_f16(Hix2Qwen4QsaIdxPrepArgs args) {
+    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
+    if (t >= args.m_tokens || args.idx_n_heads != 4u || args.idx_head_dim != 128u ||
+        args.rotary_dim > 128u || (args.rotary_dim & 1u) != 0u) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const int wave = static_cast<int>(tid >> 5);
+    const int lane = static_cast<int>(tid & 31u);
+    const uint32_t pos = args.pos_start + t;
+    const uint32_t R = args.compress_ratio;
+    const uint64_t in_row_stride = static_cast<uint64_t>(args.idx_n_heads + 1u) * 128u;
+    const uint32_t half = args.rotary_dim >> 1;
+
+    // 4 waves each process 1 indexer Q head (wave 0..3) with wave-local DPP reduction (no LDS barriers).
+    {
+        const uint32_t h = static_cast<uint32_t>(wave);
+        G_CPTR(uint16_t) q_ptr = reinterpret_cast<G_CPTR(uint16_t)>(args.qk_idx_va) +
+                                 static_cast<uint64_t>(t) * in_row_stride + static_cast<uint64_t>(h) * 128u;
+        G_CPTR(uint16_t) nw = reinterpret_cast<G_CPTR(uint16_t)>(args.q_ln_w_va);
+        G_PTR(uint16_t) q_out = reinterpret_cast<G_PTR(uint16_t)>(args.q_out_va) +
+                                (static_cast<uint64_t>(t) * args.idx_n_heads + h) * 128u;
+
+        float x0[4], x1[4];
+        bool a0[4], a1[4];
+        uint32_t idx0[4], idx1[4], vt[4];
+        float sq = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint32_t tv = static_cast<uint32_t>(lane) + k * 32u;
+            vt[k] = tv;
+            a0[k] = (tv < half) || (tv >= args.rotary_dim);
+            a1[k] = (tv < half);
+            idx0[k] = tv;
+            idx1[k] = tv + half;
+            x0[k] = a0[k] ? hix2_h_bits2f(q_ptr[idx0[k]]) : 0.0f;
+            x1[k] = a1[k] ? hix2_h_bits2f(q_ptr[idx1[k]]) : 0.0f;
+            sq += x0[k] * x0[k] + x1[k] * x1[k];
+        }
+        const float inv_rms = rsqrtf(hix2_wave_sum_f32(sq) / 128.0f + args.eps);
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            float r0 = a0[k] ? hix2_round_f16_f((x0[k] * inv_rms) * (1.0f + hix2_h_bits2f(nw[idx0[k]]))) : 0.0f;
+            float r1 = a1[k] ? hix2_round_f16_f((x1[k] * inv_rms) * (1.0f + hix2_h_bits2f(nw[idx1[k]]))) : 0.0f;
+            apply_partial_neox_mrope_128(vt[k], pos, args.mrope_pos_va, args.mrope_len, args.rope_delta,
+                                         args.rotary_dim, args.rope_theta, r0, r1);
+            if (a0[k]) q_out[idx0[k]] = hix2_f2h_bits(r0);
+            if (a1[k]) q_out[idx1[k]] = hix2_f2h_bits(r1);
+        }
+    }
+
+    if ((pos % R) != (R - 1u)) return;
+
+    __shared__ float s_red[4];
+    const uint32_t blk = pos / R;
+    const uint32_t blk_start_pos = blk * R;
+    const bool ka0 = (tid < half) || (tid >= args.rotary_dim);
+    const bool ka1 = (tid < half);
+    const uint32_t kidx0 = tid;
+    const uint32_t kidx1 = tid + half;
+    G_CPTR(uint16_t) qk_base = reinterpret_cast<G_CPTR(uint16_t)>(args.qk_idx_va) + static_cast<uint64_t>(args.idx_n_heads) * 128u;
+    G_CPTR(uint16_t) ring_base = reinterpret_cast<G_CPTR(uint16_t)>(args.k_raw_ring_va);
+    G_CPTR(uint16_t) kw = reinterpret_cast<G_CPTR(uint16_t)>(args.k_ln_w_va);
+    G_PTR(uint16_t) k_comp = reinterpret_cast<G_PTR(uint16_t)>(args.k_comp_va) + static_cast<uint64_t>(blk) * 128u;
+
+    float mean0 = 0.0f;
+    float mean1 = 0.0f;
+    for (uint32_t u = 0u; u < R; ++u) {
+        const uint32_t pu = blk_start_pos + u;
+        if (pu >= args.pos_start) {
+            G_CPTR(uint16_t) row = qk_base + static_cast<uint64_t>(pu - args.pos_start) * in_row_stride;
+            if (ka0) mean0 += hix2_h_bits2f(row[kidx0]);
+            if (ka1) mean1 += hix2_h_bits2f(row[kidx1]);
+        } else {
+            G_CPTR(uint16_t) row = ring_base + static_cast<uint64_t>(u) * 128u;
+            if (ka0) mean0 += hix2_h_bits2f(row[kidx0]);
+            if (ka1) mean1 += hix2_h_bits2f(row[kidx1]);
+        }
+    }
+    const float k0 = ka0 ? hix2_round_f16_f(mean0 / static_cast<float>(R)) : 0.0f;
+    const float k1 = ka1 ? hix2_round_f16_f(mean1 / static_cast<float>(R)) : 0.0f;
+    const float inv_rms = rsqrtf(block_sum_128(k0 * k0 + k1 * k1, wave, lane, s_red) / 128.0f + args.eps);
+    float r0 = ka0 ? hix2_round_f16_f((k0 * inv_rms) * (1.0f + hix2_h_bits2f(kw[kidx0]))) : 0.0f;
+    float r1 = ka1 ? hix2_round_f16_f((k1 * inv_rms) * (1.0f + hix2_h_bits2f(kw[kidx1]))) : 0.0f;
+    apply_partial_neox_mrope_128(tid, blk_start_pos, args.mrope_pos_va, args.mrope_len, args.rope_delta,
+                                 args.rotary_dim, args.rope_theta, r0, r1);
+    if (ka0) k_comp[kidx0] = hix2_f2h_bits(r0);
+    if (ka1) k_comp[kidx1] = hix2_f2h_bits(r1);
+}
+
+extern "C" __global__ __launch_bounds__(HIX2_QSA_PREFILL_THREADS)
+void hix2_qwen4_qsa_idx_score_gemm(Hix2Qwen4QsaIdxTopkArgs args) {
+    if (args.idx_head_dim != 128u || args.idx_n_heads == 0u) return;
+    hix2_qwen4_idx_score_gemm_impl(
+        args.q_idx_va,
+        args.k_comp_va,
+        args.scores_scratch_va,
+        args.m_tokens,
+        args.pos_start,
+        args.seq_len_total,
+        args.idx_n_heads,
+        args.compress_ratio,
+        args.max_sel_blocks,
+        args.idx_scale);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_qwen4_qsa_idx_topk_select(Hix2Qwen4QsaIdxTopkArgs args) {
+    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
+    if (t >= args.m_tokens || args.idx_head_dim != 128u) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t p = args.pos_start + t;
+    const uint32_t n_vis_q = (p + 1u) / args.compress_ratio;
+    const uint32_t n_vis_tot = args.seq_len_total / args.compress_ratio;
+    const uint32_t n_vis = (n_vis_q < n_vis_tot) ? n_vis_q : n_vis_tot;
+    const uint32_t max_sel = args.max_sel_blocks;
+
+    G_PTR(uint32_t) sel_blocks = reinterpret_cast<G_PTR(uint32_t)>(args.sel_blocks_va) + static_cast<uint64_t>(t) * max_sel;
+    G_PTR(uint32_t) sel_counts = reinterpret_cast<G_PTR(uint32_t)>(args.sel_counts_va);
+
+    if (n_vis <= max_sel) {
+        for (uint32_t b = tid; b < n_vis; b += 256u) {
+            sel_blocks[b] = b;
+        }
+        if (tid == 0u) sel_counts[t] = n_vis;
+        return;
+    }
+
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_prefix_ok;
+    __shared__ uint32_t s_thresh;
+    __shared__ uint32_t s_gt_count;
+
+    const uint32_t scratch_stride = args.seq_len_total / args.compress_ratio + 1u;
+    G_CPTR(uint32_t) scores_u32 = reinterpret_cast<G_CPTR(uint32_t)>(args.scores_scratch_va) +
+                                  static_cast<uint64_t>(t) * scratch_stride;
+
+    hix2_radix_topk_compact_u32_256(
+        scores_u32, n_vis, max_sel, tid, sel_blocks, sel_counts + t,
+        s_hist, &s_prefix_ok, &s_thresh, &s_gt_count);
+}
+
+extern "C" __global__ __launch_bounds__(HIX2_QSA_PREFILL_THREADS, 1)
+void hix2_qwen4_qsa_attn_prefill_f16(Hix2Qwen4QsaAttnArgs args) {
+    const uint32_t t0 = static_cast<uint32_t>(blockIdx.x) * 4u;
+    const uint32_t kh = static_cast<uint32_t>(blockIdx.y);
+    if (t0 >= args.m_tokens || kh >= args.num_kv_heads || args.head_dim != 256u ||
+        args.num_kv_heads == 0u || args.num_q_heads != args.num_kv_heads * 8u) return;
+
+    hix2_qwen4_qsa_attn_prefill_impl<false>(
+        t0, kh, 0u, 1u,
+        args.m_tokens, args.pos_start, args.seq_len_total, args.num_q_heads, args.num_kv_heads,
+        args.block_size, args.compress_ratio, args.max_sel_blocks, args.use_sparse,
+        args.attn_scale, args.kv_mode,
+        args.q_va, args.gate_va, args.kv_pool_va, args.block_table_va,
+        args.sel_blocks_va, args.sel_counts_va, args.out_va, 0ull, 0ull);
+}
+
+extern "C" __global__ __launch_bounds__(HIX2_QSA_PREFILL_THREADS, 1)
+void hix2_qwen4_qsa_attn_prefill_split_f16(Hix2Qwen4QsaAttnSplitArgs args) {
+    const uint32_t t0 = static_cast<uint32_t>(blockIdx.x) * 4u;
+    const uint32_t kh = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t sp = static_cast<uint32_t>(blockIdx.z);
+    if (t0 >= args.m_tokens || kh >= args.num_kv_heads || sp >= args.num_splits ||
+        args.head_dim != 256u || args.num_kv_heads == 0u || args.num_q_heads != args.num_kv_heads * 8u) return;
+
+    hix2_qwen4_qsa_attn_prefill_impl<true>(
+        t0, kh, sp, args.num_splits,
+        args.m_tokens, args.pos_start, args.seq_len_total, args.num_q_heads, args.num_kv_heads,
+        args.block_size, args.compress_ratio, args.max_sel_blocks, args.use_sparse,
+        args.attn_scale, args.kv_mode,
+        args.q_va, 0ull, args.kv_pool_va, args.block_table_va,
+        args.sel_blocks_va, args.sel_counts_va, 0ull, args.partial_ml_va, args.partial_acc_va);
+}

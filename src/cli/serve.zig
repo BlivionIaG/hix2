@@ -20,6 +20,7 @@ const io_uring_http = @import("../server/io_uring_http.zig");
 const continuous_batch = @import("../model/inkling2/engine.zig");
 const inkling2_engine_bench = @import("../model/inkling2/engine_bench.zig");
 const ebpf_monitor = @import("../sched/ebpf_monitor.zig");
+const chunk_policy = @import("../sched/chunk_policy.zig");
 
 pub fn readDrmVramUsedBytes(io: std.Io, allocator: std.mem.Allocator, drm_render_minor: u32) ?u64 {
     var path_buf: [128]u8 = undefined;
@@ -446,9 +447,12 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         return error.InvalidArgs;
     }
     const q4_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 131_072), c.active_model_cfg.max_position_embeddings));
-    const q4_chunk: u32 = 256;
-    const q4_est_full = try qwen4_runner.estimateServingVramFromPackTp(c.allocator, pfp, q4_max_seq, q4_chunk, 0, opts.kv_cache_mode, c.tp_world);
-    const q4_est_off = try qwen4_runner.estimateServingVramFromPackTp(c.allocator, pfp, q4_max_seq, q4_chunk, 1, opts.kv_cache_mode, c.tp_world);
+    const q4_probe_chunk: u32 = 256;
+    const q4_est_full = try qwen4_runner.estimateServingVramFromPackTp(c.allocator, pfp, q4_max_seq, q4_probe_chunk, 0, opts.kv_cache_mode, c.tp_world);
+    const q4_est_512 = try qwen4_runner.estimateServingVramFromPackTp(c.allocator, pfp, q4_max_seq, 512, 0, opts.kv_cache_mode, c.tp_world);
+    const q4_est_off = try qwen4_runner.estimateServingVramFromPackTp(c.allocator, pfp, q4_max_seq, q4_probe_chunk, 1, opts.kv_cache_mode, c.tp_world);
+    const q4_per_tok_scratch: u64 = (q4_est_512.scratch_bytes -| q4_est_full.scratch_bytes) / 256;
+    const q4_base_scratch: u64 = q4_est_full.scratch_bytes -| (256 * q4_per_tok_scratch);
     const off_weights = q4_est_off.weights_bytes -| (1024 * 1024);
     const fixed_overhead = q4_est_full.scratch_bytes + q4_est_full.per_slot_bytes;
     const min_moe_pool: u64 = 512 * 1024 * 1024;
@@ -494,15 +498,28 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         SpillPaths{ .allocator = c.allocator };
     defer spill.deinit();
 
-    const q4_fixed = if (offload_plan.moe_offload_vram_mb > 0)
-        off_weights + @as(u64, offload_plan.moe_offload_vram_mb) * 1024 * 1024 + q4_est_full.scratch_bytes
+    const q4_weights_active = if (offload_plan.moe_offload_vram_mb > 0)
+        off_weights + @as(u64, offload_plan.moe_offload_vram_mb) * 1024 * 1024
     else
-        q4_est_full.weights_bytes + q4_est_full.scratch_bytes;
+        q4_est_full.weights_bytes;
+    const q4_fixed = q4_weights_active + q4_est_full.scratch_bytes;
     const q4_fitting_slots: usize = if (q4_est_full.per_slot_bytes > 0)
         @intCast((q4_avail_vram -| q4_fixed) / q4_est_full.per_slot_bytes)
     else
         4;
     const q4_max_seqs: usize = @max(@as(usize, 1), @min(@min(c.max_active_seqs, 4), q4_fitting_slots));
+    const q4_cu_count: u32 = if (c.topo.num_gpus > 0 and c.topo.gpus[0].simd_count > 0)
+        @max(@as(u32, 1), c.topo.gpus[0].simd_count / 2)
+    else
+        72;
+    const q4_rem_vram: u64 = q4_avail_vram -| (q4_weights_active + @as(u64, q4_max_seqs) * q4_est_full.per_slot_bytes);
+    const q4_chunk: u32 = chunk_policy.selectPrefillChunk(.{
+        .cu_count = q4_cu_count,
+        .tp_world = c.tp_world,
+        .avail_scratch_vram = q4_rem_vram,
+        .scratch_base_bytes = q4_base_scratch,
+        .scratch_bytes_per_tok = q4_per_tok_scratch,
+    });
     var q4_eng = try qwen4_runner.Qwen4Engine.initFromPackTp(c.allocator, c.io, c.device, c.q, opts.sig, c.hsaco_dir, c.mem_kind, pfp, .{
         .max_seq_len = q4_max_seq,
         .max_chunk = q4_chunk,
@@ -577,9 +594,14 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         try out.print("Error: lfm3_omni does not support --ram-budget-mb or --spill-dir\n", .{});
         return error.InvalidArgs;
     }
+    const lfm3_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 32768), c.active_model_cfg.max_position_embeddings));
+    const lfm3_cu_count: u32 = if (c.topo.num_gpus > 0 and c.topo.gpus[0].simd_count > 0)
+        @max(@as(u32, 1), c.topo.gpus[0].simd_count / 2)
+    else
+        72;
     var ecfg = lfm3_engine.EngineConfig{
-        .max_seq_len = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 32768), c.active_model_cfg.max_position_embeddings)),
-        .max_chunk = 512,
+        .max_seq_len = lfm3_max_seq,
+        .max_chunk = 256,
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, lfm3_engine.max_batch_slots),
         .served_model_name = c.served_model_name,
     };
@@ -593,6 +615,18 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         });
         return error.OutOfMemory;
     }
+    const lfm3_est_256 = lfm3_engine.estimateVramBytes(ecfg);
+    var lfm3_cfg_512 = ecfg;
+    lfm3_cfg_512.max_chunk = 512;
+    const lfm3_est_512 = lfm3_engine.estimateVramBytes(lfm3_cfg_512);
+    const lfm3_per_tok: u64 = (lfm3_est_512 -| lfm3_est_256) / 256;
+    const lfm3_rem: u64 = budget -| (lfm3_est_256 -| (256 * lfm3_per_tok));
+    ecfg.max_chunk = chunk_policy.selectPrefillChunk(.{
+        .cu_count = lfm3_cu_count,
+        .tp_world = 1,
+        .avail_scratch_vram = lfm3_rem,
+        .scratch_bytes_per_tok = lfm3_per_tok,
+    });
     const eng = try lfm3_engine.Lfm3Engine.initFromPack(c.allocator, c.io, c.device, c.q, opts.sig, c.hsaco_dir, c.mem_kind, pfp, ecfg);
     defer eng.deinit();
     attachVcnAuto(eng, c.backend_kind, c.topo, "LFM3", out);
@@ -752,6 +786,32 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
     const resolved_image_tok_id: u32 = (if (tok_ptr) |t| t.image_token_id else null) orelse c.active_model_cfg.image_token_id orelse cfg.image_token_id;
 
+    const ink_cu_count: u32 = if (active_gpus > 0 and c.topo.gpus[0].simd_count > 0)
+        @max(@as(u32, 1), c.topo.gpus[0].simd_count / 2)
+    else
+        72;
+    const ink_weights_active = if (offload_plan.moe_offload_vram_mb > 0)
+        offloaded_per_rank + @as(u64, offload_plan.moe_offload_vram_mb) * 1024 * 1024
+    else
+        full_weights_per_rank;
+    const ink_mc = c.active_model_cfg;
+    const ink_nkv_loc: u64 = @max(@as(u64, 1), @as(u64, ink_mc.num_key_value_heads) / w64);
+    const ink_full_visits: u64 = @max(@as(u64, 1), @as(u64, ink_mc.fullAttnVisits()));
+    const ink_kv_bytes: u64 = @as(u64, sizing.blocks_per_visit) * ink_full_visits *
+        @as(u64, kv_conv_pager.bytesPerBlock(opts.kv_cache_mode, @intCast(ink_nkv_loc), ink_mc.head_dim, kv_conv_pager.BLOCK_SIZE));
+    const ink_rem_vram: u64 = avail_budget -| (ink_weights_active + ink_kv_bytes + computeInkling2RuntimeHeadroom(ink_mc, opts.kv_cache_mode, c.tp_world, c.max_active_seqs, null));
+    const ink_inter_loc: u64 = @max(@as(u64, 1), @as(u64, ink_mc.intermediate_size) / w64);
+    const ink_per_tok_scratch: u64 = @as(u64, ink_mc.hidden_size) * 16 +
+        @as(u64, ink_mc.num_experts_per_tok) * (ink_inter_loc * 4 + @as(u64, ink_mc.hidden_size) * 4) +
+        @as(u64, ink_mc.num_attention_heads) * @as(u64, ink_mc.head_dim) * 16;
+    const ink_prefill_chunk: usize = chunk_policy.selectPrefillChunk(.{
+        .cu_count = ink_cu_count,
+        .tp_world = c.tp_world,
+        .avail_scratch_vram = ink_rem_vram,
+        .scratch_base_bytes = 32 * 1024 * 1024,
+        .scratch_bytes_per_tok = ink_per_tok_scratch,
+    });
+
     const eng_cfg = continuous_batch.EngineConfig{
         .kv_mode = opts.kv_cache_mode,
         .dense_mode = .auto,
@@ -761,7 +821,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .enable_megakernel = true,
         .enable_graphs = true,
         .max_active_seqs = c.max_active_seqs,
-        .prefill_chunk = 256,
+        .prefill_chunk = ink_prefill_chunk,
         .blocks_per_visit = sizing.blocks_per_visit,
         .max_seq_len = sizing.max_seq_len,
         .kv_offload_ram_mb = offload_plan.kv_offload_ram_mb,
@@ -1064,4 +1124,10 @@ test "serve review fixes: perRankRamBudgetMb, runtime headroom SWA scaling, lega
     try std.testing.expect(std.mem.endsWith(u8, sp.kv_path.?, "/kv_spill.bin"));
     try std.testing.expect(std.mem.endsWith(u8, sp.moe_path.?, "/moe_spill.bin"));
     sp.deinit();
+}
+
+test {
+    std.testing.refAllDecls(chunk_policy);
+    std.testing.refAllDecls(continuous_batch);
+    std.testing.refAllDecls(lfm3_engine);
 }

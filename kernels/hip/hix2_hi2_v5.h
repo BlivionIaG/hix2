@@ -186,6 +186,71 @@ __device__ __forceinline__ uint4 hix2_load_u4_slc(G_CPTR(uint4) __restrict__ p) 
     return make_uint4(v[0], v[1], v[2], v[3]);
 }
 
+__device__ __forceinline__ void hix2_v5_fwht_load_and_rot_tile(
+    uint64_t x_va,
+    G_CPTR(uint16_t) ics,
+    uint32_t xrow,
+    uint32_t t,
+    uint32_t tiles,
+    uint32_t wave,
+    uint32_t lane,
+    uint32_t k_cols,
+    uint32_t rot_in,
+    uint32_t sw_mode,
+    uint32_t col_off,
+    uint32_t seed,
+    float gate_cap,
+    float up_cap,
+    float* lds_fwht_flat,
+    float (&a)[4]) {
+    if (t < tiles) {
+        const uint32_t base_c = t * 128u + lane * 4u;
+        if (sw_mode == HIX2_ACT_SWIGLU_NONE) {
+            G_CPTR(uint16_t) xp = reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(xrow) * k_cols;
+            const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(xp + base_c);
+            const uint16_t* xh = reinterpret_cast<const uint16_t*>(&xv);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t c = base_c + static_cast<uint32_t>(i);
+                float v = hix2_h_bits2f(xh[i]);
+                if (ics != nullptr) v *= hix2_h_bits2f(ics[c]);
+                a[i] = v * hix2_rademacher_sign(seed, col_off + c);
+            }
+        } else {
+            G_CPTR(uint16_t) gp = reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(xrow) * (2u * k_cols);
+            G_CPTR(uint16_t) up = gp + k_cols;
+            const uint2 gv = *reinterpret_cast<G_CPTR(uint2)>(gp + base_c);
+            const uint2 uv = *reinterpret_cast<G_CPTR(uint2)>(up + base_c);
+            const uint16_t* gh = reinterpret_cast<const uint16_t*>(&gv);
+            const uint16_t* uh = reinterpret_cast<const uint16_t*>(&uv);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t c = base_c + static_cast<uint32_t>(i);
+                const float g = hix2_h_bits2f(gh[i]);
+                const float u = hix2_h_bits2f(uh[i]);
+                const float sig = 1.0f / (1.0f + expf(-g));
+                float v;
+                if (sw_mode == HIX2_ACT_SWIGLU_SOFTCAPPED) {
+                    v = hix2_round_f16_f((tanhf(g / gate_cap) * gate_cap) * sig *
+                                         (tanhf(u / up_cap) * up_cap));
+                } else {
+                    float sw = (g * sig) * u;
+                    asm volatile("" : "+v"(sw));
+                    v = hix2_round_f16_f(sw);
+                }
+                if (ics != nullptr) v *= hix2_h_bits2f(ics[c]);
+                a[i] = v * hix2_rademacher_sign(seed, col_off + c);
+            }
+        }
+    } else {
+        a[0] = 0.0f;
+        a[1] = 0.0f;
+        a[2] = 0.0f;
+        a[3] = 0.0f;
+    }
+    hix2_fwht_rot_in_256_512(a, wave, lane, rot_in, lds_fwht_flat);
+}
+
 template <bool CacheTiles = true>
 __device__ __forceinline__ void hix2_v5_fwht_quant_row(
     uint64_t x_va,
@@ -223,52 +288,9 @@ __device__ __forceinline__ void hix2_v5_fwht_quant_row(
 
     const uint32_t tiles = k_cols >> 7;
     auto load_and_rot_tile = [&](uint32_t t, float (&a)[4]) {
-        if (t < tiles) {
-            const uint32_t base_c = t * 128u + lane * 4u;
-            if (sw_mode == HIX2_ACT_SWIGLU_NONE) {
-                G_CPTR(uint16_t) xp = reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(xrow) * k_cols;
-                const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(xp + base_c);
-                const uint16_t* xh = reinterpret_cast<const uint16_t*>(&xv);
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const uint32_t c = base_c + static_cast<uint32_t>(i);
-                    float v = hix2_h_bits2f(xh[i]);
-                    if (ics != nullptr) v *= hix2_h_bits2f(ics[c]);
-                    a[i] = v * hix2_rademacher_sign(seed, col_off + c);
-                }
-            } else {
-                G_CPTR(uint16_t) gp = reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(xrow) * (2u * k_cols);
-                G_CPTR(uint16_t) up = gp + k_cols;
-                const uint2 gv = *reinterpret_cast<G_CPTR(uint2)>(gp + base_c);
-                const uint2 uv = *reinterpret_cast<G_CPTR(uint2)>(up + base_c);
-                const uint16_t* gh = reinterpret_cast<const uint16_t*>(&gv);
-                const uint16_t* uh = reinterpret_cast<const uint16_t*>(&uv);
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const uint32_t c = base_c + static_cast<uint32_t>(i);
-                    const float g = hix2_h_bits2f(gh[i]);
-                    const float u = hix2_h_bits2f(uh[i]);
-                    const float sig = 1.0f / (1.0f + expf(-g));
-                    float v;
-                    if (sw_mode == HIX2_ACT_SWIGLU_SOFTCAPPED) {
-                        v = hix2_round_f16_f((tanhf(g / gate_cap) * gate_cap) * sig *
-                                             (tanhf(u / up_cap) * up_cap));
-                    } else {
-                        float sw = (g * sig) * u;
-                        asm volatile("" : "+v"(sw));
-                        v = hix2_round_f16_f(sw);
-                    }
-                    if (ics != nullptr) v *= hix2_h_bits2f(ics[c]);
-                    a[i] = v * hix2_rademacher_sign(seed, col_off + c);
-                }
-            }
-        } else {
-            a[0] = 0.0f;
-            a[1] = 0.0f;
-            a[2] = 0.0f;
-            a[3] = 0.0f;
-        }
-        hix2_fwht_rot_in_256_512(a, wave, lane, rot_in, lds_fwht_flat);
+        hix2_v5_fwht_load_and_rot_tile(
+            x_va, ics, xrow, t, tiles, wave, lane, k_cols, rot_in,
+            sw_mode, col_off, seed, gate_cap, up_cap, lds_fwht_flat, a);
     };
 
     G_PTR(int8_t) row_out = reinterpret_cast<G_PTR(int8_t)>(out_i8_va) + static_cast<uint64_t>(pid) * k_cols;
