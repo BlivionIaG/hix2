@@ -1,7 +1,7 @@
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
-const QsaWsMod = @import("../../mem/qsa_working_set.zig");
+const QsaWsMod = @import("qsa_working_set.zig");
 const types = @import("types.zig");
 const forward = @import("forward.zig");
 

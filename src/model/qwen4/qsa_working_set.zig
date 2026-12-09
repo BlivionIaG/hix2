@@ -1,6 +1,6 @@
 const std = @import("std");
 const abi = @import("abi");
-const hal = @import("../hal/hal.zig");
+const hal = @import("../../hal/hal.zig");
 
 comptime {
     if (@sizeOf(abi.Hix2BlitDesc) != 32) @compileError("Hix2BlitDesc must be 32 bytes");

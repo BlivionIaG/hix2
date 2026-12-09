@@ -1,4 +1,4 @@
-//! Shared launcher for the tiled prefill dense GEMM (`kernels/hip/dense_gemm.hip`):
+//! Shared launcher for the tiled prefill dense GEMM (`kernels/hip/common/dense_gemm.hip`):
 //! out[M, N_i] = x[M, K] * W_i[N_i, K]^T for up to `abi.HIX2_PREFILL_MAX_GEMM_SEG` segments in one launch.
 const std = @import("std");
 const abi = @import("abi");

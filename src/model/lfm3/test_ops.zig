@@ -1,4 +1,4 @@
-//! GPU-vs-CPU(f64) self-tests for the shared LFM block kernels (`kernels/hip/lfm3_block.hip`).
+//! GPU-vs-CPU(f64) self-tests for the shared LFM block kernels (`kernels/hip/lfm3/lfm3_block.hip`).
 const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");

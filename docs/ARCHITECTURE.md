@@ -41,7 +41,7 @@ flowchart LR
 | **HIP Thin** (`--backend hip`) | [`src/hal/hip_thin.zig`](../src/hal/hip_thin.zig) | `dlopen("libamdhip64.so")` | Native glibc parity and `rocprofv3` / `rocgdb` profiling |
 | **CPU SIMD** (`--backend cpu`) | [`src/hal/cpu_hal.zig`](../src/hal/cpu_hal.zig) | Host x86_64 CPU | GPU-free `test` and `bench` suites |
 
-`KfdAql` opens `/dev/kfd` and `/dev/dri/renderD*`, acquires GPU VMs, maps 64-byte AQL packet rings (`QUEUE_PACKETS = 65536`) and kernarg rings (`64 MiB`), and submits work by ringing 64-bit PCIe doorbells. It loads offline-compiled `.hsaco` ELF64 code objects through [`src/hal/elf_hsaco.zig`](../src/hal/elf_hsaco.zig). All H2D/D2D copies use GPU compute blit kernels (`hix2_blit_copy` and `hix2_blit_batch` in [`kernels/hip/blit_copy.hip`](../kernels/hip/blit_copy.hip)) rather than hardware SDMA engines.
+`KfdAql` opens `/dev/kfd` and `/dev/dri/renderD*`, acquires GPU VMs, maps 64-byte AQL packet rings (`QUEUE_PACKETS = 65536`) and kernarg rings (`64 MiB`), and submits work by ringing 64-bit PCIe doorbells. It loads offline-compiled `.hsaco` ELF64 code objects through [`src/hal/elf_hsaco.zig`](../src/hal/elf_hsaco.zig). All H2D/D2D copies use GPU compute blit kernels (`hix2_blit_copy` and `hix2_blit_batch` in [`kernels/hip/common/blit_copy.hip`](../kernels/hip/common/blit_copy.hip)) rather than hardware SDMA engines.
 
 ### 2.2 Dual-Arch Offline Kernels and ISA Audits
 
@@ -73,15 +73,15 @@ flowchart TD
 `hix2` uses two low-overhead decode dispatch mechanisms depending on batch size and tensor parallelism:
 
 1. **Persistent Decode Megakernel (`TP=1`, single sequence):**
-   - **Inkling-2-Mini ([`kernels/hip/inkling2_megakernel.hip`](../kernels/hip/inkling2_megakernel.hip)):** Launches a resident grid sized by `resolveMegaCtas` across all 48 layer visits and polls a host-pinned `Hix2StepPacket` (`doorbell_seq` / `complete_seq`).
-   - **Qwen4 ([`kernels/hip/qwen4_megakernel.hip`](../kernels/hip/qwen4_megakernel.hip), [`src/model/qwen4/megakernel.zig`](../src/model/qwen4/megakernel.zig)):** `Qwen4MegaWorker` drives a cacheline-split 128-byte `Hix2Qwen4StepPacket` (`seq` in cacheline 0, `complete_seq` in cacheline 1) for `int8_per32` / `fp16` decode with async PLE staging.
+   - **Inkling-2-Mini ([`kernels/hip/inkling2/inkling2_megakernel.hip`](../kernels/hip/inkling2/inkling2_megakernel.hip)):** Launches a resident grid sized by `resolveMegaCtas` across all 48 layer visits and polls a host-pinned `Hix2StepPacket` (`doorbell_seq` / `complete_seq`).
+   - **Qwen4 ([`kernels/hip/qwen4/qwen4_megakernel.hip`](../kernels/hip/qwen4/qwen4_megakernel.hip), [`src/model/qwen4/megakernel.zig`](../src/model/qwen4/megakernel.zig)):** `Qwen4MegaWorker` drives a cacheline-split 128-byte `Hix2Qwen4StepPacket` (`seq` in cacheline 0, `complete_seq` in cacheline 1) for `int8_per32` / `fp16` decode with async PLE staging.
 2. **`AqlGraph` and `AqlGraphCache` ([`src/hal/aql_graph.zig`](../src/hal/aql_graph.zig)):**
    - Used for batched decode, `TP > 1` decode, and LFM3-Omni decode (`BatchedGraphCache`, `Qwen4GraphCache`, `Lfm3GraphCache`).
    - Captures raw 64-byte AQL packets and host-pinned kernarg slices once, tracks dynamic offsets via `PatchSlot` (`pos_u32`, `seq_len_u32`, `rand_f32`), and replays the entire step with a single queue write and doorbell ring.
    - Fixed-capacity LRU eviction reuses `graph.reset()` to avoid KFD GTT BO teardown and remap ioctls.
 3. **Single-Process Peer BAR `TP=1, 2, 4` ([`src/sched/p2p_tp.zig`](../src/sched/p2p_tp.zig)):**
    - `TpGroup` calls `DeviceHAL.enablePeerAccess` (`AMDKFD_IOC_MAP_MEMORY_TO_GPU`) to cross-map each rank's uncached VRAM staging and flag buffer across all peer GPUs within one process.
-   - Collectives in [`kernels/hip/p2p_allreduce.hip`](../kernels/hip/p2p_allreduce.hip) (`hix2_p2p_allreduce_f16`, `hix2_p2p_allreduce_f32`, `hix2_p2p_argmax_f32`) use push-only peer writes and local flag polling (`s_waitcnt_vscnt` + `s_sleep`).
+   - Collectives in [`kernels/hip/common/p2p_allreduce.hip`](../kernels/hip/common/p2p_allreduce.hip) (`hix2_p2p_allreduce_f16`, `hix2_p2p_allreduce_f32`, `hix2_p2p_argmax_f32`) use push-only peer writes and local flag polling (`s_waitcnt_vscnt` + `s_sleep`).
 
 ### 2.4 x86_64 CPU SIMD Backend (`--backend cpu`)
 
@@ -104,8 +104,8 @@ The CPU backend executes compute kernels directly on host memory with zero GPU o
 | **`RadixTree`** | [`src/mem/radix_tree.zig`](../src/mem/radix_tree.zig) | 16-token block prefix cache with exact `[16]u32` verification, SLRU eviction, and RAM/disk tiers |
 | **`KvPager`** | [`src/mem/kv_pager.zig`](../src/mem/kv_pager.zig) | Block-paged KV allocator supporting `fp16` and `int8_per32` KV caches |
 | **`KvOffloadStore`** | [`src/mem/kv_offload.zig`](../src/mem/kv_offload.zig) | 3-tier KV offload (VRAM <-> pinned RAM via `hix2_blit_batch` <-> `O_DIRECT` + `io_uring` disk) |
-| **`ExpertPager`** | [`src/mem/expert_pager.zig`](../src/mem/expert_pager.zig), [`src/mem/inkling2_expert_pager.zig`](../src/mem/inkling2_expert_pager.zig) | 3-tier MoE expert paging with knapsack per-layer slot sizing and lookahead prefetch |
-| **`QsaWsRuntime`** | [`src/model/qwen4/qsa_ws.zig`](../src/model/qwen4/qsa_ws.zig), [`src/mem/qsa_working_set.zig`](../src/mem/qsa_working_set.zig) | Sparse attention working-set pool and miss planner for Qwen4 QSA blocks |
+| **`ExpertPager`** | [`src/mem/expert_pager.zig`](../src/mem/expert_pager.zig), [`src/model/inkling2/expert_pager.zig`](../src/model/inkling2/expert_pager.zig) | 3-tier MoE expert paging with knapsack per-layer slot sizing and lookahead prefetch |
+| **`QsaWsRuntime`** | [`src/model/qwen4/qsa_ws.zig`](../src/model/qwen4/qsa_ws.zig), [`src/model/qwen4/qsa_working_set.zig`](../src/model/qwen4/qsa_working_set.zig) | Sparse attention working-set pool and miss planner for Qwen4 QSA blocks |
 
 KV disk spill requires both `--ram-budget-mb > 0` and `--spill-dir`. On Inkling-2-Mini and Qwen4, automatic MoE offload with `--ram-budget-mb 0` retains the full expert set in host RAM.
 
@@ -158,16 +158,25 @@ flowchart LR
 ├── build.zig                      # Zig build, offline HIP->HSACO pipeline, eBPF, ISA & CPU audits
 ├── abi/                           # C ABI headers shared between Zig host and HIP kernels
 │   ├── hix2_abi.h                 # Umbrella ABI header
-│   ├── hix2_common_abi.h          # Common ops, dense GEMM, blit, and P2P structs
-│   ├── hix2_quant_abi.h           # HI2 v4/v5 FWHT, MoE, and codebook structs
-│   ├── hix2_inkling2_abi.h        # Inkling-2 megakernel, DSpark, and ViT args
-│   ├── hix2_qwen4_abi.h           # Qwen4 GDN, QSA, HC, PLE, ViT, and megakernel args
-│   └── hix2_lfm3_abi.h            # LFM3 backbone, vision, and audio args
+│   ├── common/
+│   │   ├── hix2_common_abi.h      # Common ops, dense GEMM, blit, and P2P structs
+│   │   └── hix2_quant_abi.h       # HI2 v4/v5 FWHT, MoE, and codebook structs
+│   ├── inkling2/
+│   │   └── hix2_inkling2_abi.h    # Inkling-2 megakernel, DSpark, and ViT args
+│   ├── qwen4/
+│   │   └── hix2_qwen4_abi.h       # Qwen4 GDN, QSA, HC, PLE, ViT, and megakernel args
+│   └── lfm3/
+│       └── hix2_lfm3_abi.h        # LFM3 backbone, vision, and audio args
 ├── ebpf/
 │   └── kfd_watch.bpf.c            # GPL-2.0-only eBPF KFD eviction & reclaim watchdog
 ├── kernels/
 │   ├── check_isa.py               # Build-time VGPR, required/forbidden ISA gate
 │   └── hip/                       # RDNA2/RDNA3 HIP kernels compiled offline to .hsaco
+│       ├── common/                # Shared primitives, dense GEMM, blit, P2P collectives
+│       ├── quant/                 # HI2 v4/v5/v6 quantized GEMV/GEMM and prefill kernels
+│       ├── inkling2/              # Inkling-2 megakernel, attention, batched decode, DSpark, ViT
+│       ├── qwen4/                 # Qwen4 GDN, QSA, HC, PLE, MTP, ViT, and megakernel
+│       └── lfm3/                  # LFM3 backbone, vision, and audio kernels
 ├── specs/                         # Official AMD RDNA ISA XML/PDF manifest and query instructions
 ├── tools/                         # ISA query, CPU ISA audit, golden generators, PR receipt scripts
 └── src/
@@ -177,7 +186,7 @@ flowchart LR
     ├── hal/                       # DeviceHAL, KfdAql, HipThin, CpuHal, AqlGraphCache, ELF loader, VCN
     ├── loader/                    # .hix2pack, HI2 v4/v5 packers, safetensors, tokenizer, HF Hub
     ├── media/                     # MP4/MOV, H.264, and AAC-LC container/stream decoders
-    ├── mem/                       # VramArena, HazardTracker, RadixTree, KvPager, KV/MoE offload, QSA WS
+    ├── mem/                       # VramArena, HazardTracker, RadixTree, KvPager, KV/MoE offload
     ├── model/
     │   ├── backend.zig            # EngineBackend vtable interface
     │   ├── dense_gemm.zig         # Shared dense prefill GEMM launcher

@@ -3,7 +3,7 @@
 
 Matches the exact 48-visit Inkling-2-Mini (inkling2_loop) architecture from
 vllm/models/inkling2_loop/amd/model.py and the exact SplitMix64 deterministic PRNG
-weight synthesis from src/model/inkling2_decode.zig.
+weight synthesis from src/model/inkling2/decode.zig.
 
 Runs 4 autoregressive greedy decode steps (FP16 KV mode, starting at token_id=42,
 seq_pos=0..3) and writes HIX2P2R1:
