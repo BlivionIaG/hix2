@@ -865,51 +865,64 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
     G_CPTR(int8_t) x_i8 = reinterpret_cast<G_CPTR(int8_t)>(args.x_i8_va);
     const uint32_t k_i64 = k_cols;
 
-    auto prefetch_x_tile = [&](int ck_idx, uint4 (&vx)[kNS]) {
+    auto load_x_elem = [&](int ck_idx, int i) -> uint4 {
         const int64_t k0 = static_cast<int64_t>(ck_idx) * kV5GemmBK;
-        #pragma unroll
-        for (int i = 0; i < kNS; ++i) {
-            const int idx = tid + i * kV5GemmNT;
-            const int r = idx / kCPR;
-            const int ch = idx - r * kCPR;
-            const int xrow = sh_xrow[r];
-            vx[i] = make_uint4(0u, 0u, 0u, 0u);
-            if (xrow >= 0 && r < nrows) {
-                vx[i] = *reinterpret_cast<G_CPTR(uint4)>(
-                    x_i8 + static_cast<int64_t>(xrow) * static_cast<int64_t>(k_i64) + k0 + ch * 16);
-            }
+        const int idx = tid + i * kV5GemmNT;
+        const int r = idx / kCPR;
+        const int ch = idx - r * kCPR;
+        const int xrow = sh_xrow[r];
+        if (xrow >= 0 && r < nrows) {
+            return *reinterpret_cast<G_CPTR(uint4)>(
+                x_i8 + static_cast<int64_t>(xrow) * static_cast<int64_t>(k_i64) + k0 + ch * 16);
         }
+        return make_uint4(0u, 0u, 0u, 0u);
     };
-    auto store_x_tile = [&](const uint4 (&vx)[kNS], int buf_idx) {
-        #pragma unroll
-        for (int i = 0; i < kNS; ++i) {
-            const int idx = tid + i * kV5GemmNT;
-            const int r = idx / kCPR;
-            const int ch = idx - r * kCPR;
+    auto store_x_elem = [&](uint4 v, int buf_idx, int i) {
+        const int idx = tid + i * kV5GemmNT;
+        const int r = idx / kCPR;
+        const int ch = idx - r * kCPR;
 #if defined(HIX2_RDNA3)
-            const int sw_ch = ch ^ (r & 7);
+        const int sw_ch = ch ^ (r & 7);
 #else
-            const int sw_ch = ch;
+        const int sw_ch = ch;
 #endif
-            *reinterpret_cast<uint4*>(lds_a[buf_idx] + r * kV5GemmBK + sw_ch * 16) = vx[i];
+        *reinterpret_cast<uint4*>(lds_a[buf_idx] + r * kV5GemmBK + sw_ch * 16) = v;
+    };
+    auto load_and_store_x_tile = [&](int ck_idx, int buf_idx) {
+        if constexpr (kNS == 1) {
+            store_x_elem(load_x_elem(ck_idx, 0), buf_idx, 0);
+        } else if constexpr (kNS == 2) {
+            const uint4 v0 = load_x_elem(ck_idx, 0);
+            const uint4 v1 = load_x_elem(ck_idx, 1);
+            store_x_elem(v0, buf_idx, 0);
+            store_x_elem(v1, buf_idx, 1);
+        } else {
+            static_assert(kNS == 4, "Expected kNS == 1, 2, or 4");
+            const uint4 v0 = load_x_elem(ck_idx, 0);
+            const uint4 v1 = load_x_elem(ck_idx, 1);
+            const uint4 v2 = load_x_elem(ck_idx, 2);
+            const uint4 v3 = load_x_elem(ck_idx, 3);
+            store_x_elem(v0, buf_idx, 0);
+            store_x_elem(v1, buf_idx, 1);
+            store_x_elem(v2, buf_idx, 2);
+            store_x_elem(v3, buf_idx, 3);
         }
     };
 
     if (ck_start < ck_end) {
-        uint4 x0[kNS];
-        prefetch_x_tile(ck_start, x0);
-        store_x_tile(x0, 0);
+        load_and_store_x_tile(ck_start, 0);
         __syncthreads();
     }
 
     for (int ck = ck_start; ck < ck_end; ++ck) {
         const int buf = (ck - ck_start) & 1;
         const bool has_next_ck = (ck + 1 < ck_end);
-        uint4 next_x[kNS];
+        uint4 next_x0 = make_uint4(0u, 0u, 0u, 0u);
         if (has_next_ck) {
-            prefetch_x_tile(ck + 1, next_x);
-            if constexpr (BM != 16) {
-                store_x_tile(next_x, buf ^ 1);
+            if constexpr (BM == 16) {
+                next_x0 = load_x_elem(ck + 1, 0);
+            } else {
+                load_and_store_x_tile(ck + 1, buf ^ 1);
             }
         }
 
@@ -978,7 +991,7 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
         }
         if (has_next_ck) {
             if constexpr (BM == 16) {
-                store_x_tile(next_x, buf ^ 1);
+                store_x_elem(next_x0, buf ^ 1, 0);
             }
             __syncthreads();
         }

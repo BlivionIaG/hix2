@@ -205,7 +205,7 @@ __device__ __forceinline__ bool hix2_mega_barrier_sync_striped_slow(
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     bool aborted = false;
     if (tid == 0u) {
-        const uint32_t g = cta & 7u;
+        const uint32_t g = hix2_uniform_u32<true>(cta & 7u);
         const uint32_t grp_sz = (n_ctas + 7u - g) >> 3;
         G_PTR(uint32_t) g_ctr = ctr + g * 16u;
         G_PTR(uint32_t) m_ctr = ctr + 128u;

@@ -1,4 +1,4 @@
-ARG ROCM_BUILDER_IMAGE=rocm/dev-ubuntu-24.04:7.2.4
+ARG ROCM_BUILDER_IMAGE=ghcr.io/blivioniag/hix2-ci:rocm10.2.0-zig0.17.1
 ARG ZIG_VERSION=0.17.1
 ARG ROCM_PATH=/opt/rocm
 ARG GPU_ARCH=gfx1030
@@ -13,18 +13,20 @@ ARG ZIG_VERSION
 ARG ROCM_PATH
 ARG GPU_ARCH
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    clang \
-    curl \
-    libbpf-dev \
-    linux-libc-dev \
-    python3 \
-    xz-utils \
- && rm -rf /var/lib/apt/lists/* \
- && curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
-    | tar -xJ -C /usr/local \
- && ln -s "/usr/local/zig-x86_64-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig
+RUN if ! command -v zig >/dev/null 2>&1 || ! command -v /usr/bin/clang >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        clang \
+        curl \
+        libbpf-dev \
+        linux-libc-dev \
+        python3 \
+        xz-utils \
+      && rm -rf /var/lib/apt/lists/* \
+      && curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+         | tar -xJ -C /usr/local \
+      && ln -sf "/usr/local/zig-x86_64-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig; \
+    fi
 
 WORKDIR /src
 COPY . .
