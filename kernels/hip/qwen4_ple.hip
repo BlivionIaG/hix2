@@ -109,7 +109,7 @@ void hix2_qwen4_ple_conv_add_f16(Hix2Qwen4PleConvAddArgs args) {
                     }
                 }
                 const float yr = hix2_round_f16_f(y);
-                const float act = yr / (1.0f + hw_exp2_f32(-yr * HIX2_LOG2E));
+                const float act = yr / (1.0f + expf(-yr));
                 const uint64_t idx = static_cast<uint64_t>(t) * D + c;
                 const float cur = hix2_h_bits2f(h_io[idx]);
                 const float gv = hix2_h_bits2f(gated[idx]);
@@ -130,7 +130,7 @@ void hix2_qwen4_ple_conv_add_f16(Hix2Qwen4PleConvAddArgs args) {
                     y += hix2_h_bits2f(conv_w[k]) * xv;
                 }
                 const float yr = hix2_round_f16_f(y);
-                const float act = yr / (1.0f + hw_exp2_f32(-yr * HIX2_LOG2E));
+                const float act = yr / (1.0f + expf(-yr));
                 const uint64_t idx = static_cast<uint64_t>(t) * D + c;
                 const float cur = hix2_h_bits2f(h_io[idx]);
                 const float gv = hix2_h_bits2f(gated[idx]);

@@ -2418,7 +2418,7 @@ pub fn submitLayerMoe(
         const waves_per_cta: u32 = 8;
         const min_waves: u32 = 3;
         const tiles: u32 = 1;
-        const use_prefill_combine = (m_tot > 4) and
+        const use_prefill_combine = (m_tot > 32) and
             (H <= 2048 and (H & 7) == 0 and top_k <= 16 and HC <= 4) and
             (@as(u64, m_tot) * tiles * waves_per_cta >= @as(u64, cu_count) * min_waves);
         if (use_prefill_combine) {
