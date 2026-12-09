@@ -23,7 +23,7 @@ The full component map, including the eBPF watchdog, weight loader, prefix and K
 | Model | Modalities | GPU Serve | CPU Diagnostics |
 |---|---|---|---|
 | **Inkling-2-Mini** (`HI2 v4.1` + DSpark) | Text, Image, MJPEG | 1–8 GPUs (`TP=1, 2, 4` P2P) | — |
-| **Qwen4** (`HI2 v5` / `v6.0` + Vision) | Text, Image, MJPEG | 1, 2, or 4 GPUs | — |
+| **Qwen4** (`HI2 v5` / `v6.0` + MTP + Vision) | Text, Image, MJPEG | 1, 2, or 4 GPUs | — |
 | **LFM3-Omni** | Text, Image, Video, Audio, Speech | 1 GPU | `test` / `bench` |
 | **Vektor-1** | Text self-test | — | `test vektor1` |
 
@@ -88,13 +88,15 @@ Verified with `0B` register scratch, `0 ms` KFD evictions, and no ROCm libraries
 | Workload | V620 (`gfx1030`) | RX 7900 XTX (`gfx1100`) | Notes |
 |---|---:|---:|---|
 | **Qwen4-35B-A3B (`HI2 v5 4bpw`)** decode `c=1` (`T=0`) | **`87.9 tok/s`** (`11.38 ms/tok`; `14.18 ms/tok` `NO_MEGA`) | **`160.7 tok/s`** (`6.22 ms/tok`; `8.47 ms/tok` `NO_MEGA`) | `PR #77` (`093556f`), `0/34` diffs, `evicted=0 ms` (pre-#64: `62.07` / `83.18`) |
+| **Qwen4-35B-A3B** MTP Spec Decode (`v5` / `v6.0`) | **`93.85 tok/s`** `v5` (`10.66 ms/tok`) / **`74.92 tok/s`** `v6` (`+33.1%`) | — | `PR #79` (`cd24ddc`), `64/64` exact greedy (`alpha=0.938–1.000`); live serve `+6.1–6.3%` `v5` / `+24.5–27.8%` `v6` |
 | **Qwen4-35B-A3B (`4bpw`)** cold prefill `4K / 16K / 32K` | **`2,910 / 2,744 / 2,712 tok/s`** (`1.37s / 5.79s / 11.73s` TTFT) | **`5,963 / 5,527 / 5,347 tok/s`** (`0.67s / 2.88s / 5.95s` TTFT) | `Wave 2` (`093556f`), `int8` KV, `+21.8–26.5%` V620 / `+38.8–41.4%` XTX vs Wave 1 (`2.1–2.4x` vs pre-Wave-1) |
 | **Qwen4-35B-A3B (`4bpw`)** warm Radix `16K` | **`0.148s` TTFT** (`108,685 tok/s` eff) | **`0.085s` TTFT** (`190,845 tok/s` eff) | `15,872+256` tokens, `int8` KV |
 | **Qwen4-35B-A3B (`4bpw`)** serve `warm4k c=2 / c=4` agg | **`109.6 / 185.6 tok/s`** (`18.65 / 36.56 ms` p95) | **`185.9 / 309.5 tok/s`** (`10.87 / 15.17 ms` p95) | `int8` KV; mixed `1dec/2dec` prefill **`1,382 / 1,329`** V620 (`2.5x`) & **`3,073 / 3,006 tok/s`** XTX (`3.4x`) |
 | **Qwen4-35B-A3B (`4bpw`)** decode `int8` KV `4K / 98K` | `57.55` / `52.56 tok/s` | `76.79` / `69.49 tok/s` | pre-#64 baseline (`T=0`), `0/34` diffs |
 | **Inkling-2-Mini (`3.5bpw`)** decode `L=512` `T=0.7` | `56.71 tok/s` | `97.75 tok/s` | `42.03` / `64.04 tok/s` at `98K` `int8` KV |
 | **Inkling-2-Mini (`3.5bpw`)** `TP=1 / 2 / 4` `2K` | `44.2` / `52.1` / `57.8 tok/s` | — | `24.1` / `13.0` / `7.4 GiB` per GPU |
-| **Inkling-2-Mini** `128K` shared-prefix `c=8` | `66.30 tok/s` `fp16` / `65.15` `i8` | `75.77 tok/s` `fp16` / `74.55` `i8` | L3 multi-query attention |
+| **Inkling-2-Mini** `128K` shared-prefix `c=8` | **`87.91 tok/s`** `fp16` (`1.56x`) / **`87.91`** `i8` (`1.61x`) | `75.77 tok/s` `fp16` / `74.55` `i8` | `PR #83` (`637a582`) L3 MQ; `c=4`: `65.23 / 63.38 tok/s` (`1.57x`); `16K dspark` `1.74–2.41x` |
+| **Inkling-2-Mini (`3.5bpw`)** `--moe-act a16` cold prefill | **`1,206.6 / 1,184.8 tok/s`** (`4K / 16K`) | — | `PR #82` (`08774f5`) tiled `W3.5A16` MoE GEMM, `3.12–3.14x` vs batched A16 (`72–73%` of `W3.5A8`) |
 | **Prefill / Attention** `128K` attn & 48v prefill | `38.265 ms`; `1,990.6 tok/s` (`1K`) | `28.365 ms` (`29.02 TF`); `2,741.5 tok/s` (`16K`) | `fp16` |
 | **LFM3-Omni** `1K` ctx & serving | `7,866 tok/s` prefill; `91.5 tok/s` decode | — | `c=8`: `71.0 tok/s/req`; speech `3.11x` RT |
 | **DSpark Speculative Draft** `32K` vocab `K=2..7` | `2.774–3.199 ms` (`2K`) / `8.621–9.028 ms` (`128K`) | — | Lossless greedy |
@@ -108,6 +110,7 @@ Full receipts and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - [docs/MANUAL.md](docs/MANUAL.md) — CLI flags, env vars, API endpoints, metrics, troubleshooting
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — HAL, `/dev/kfd` AQL, HI2 layout, megakernel, P2P TP
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Full benchmark matrices and parity receipts
+- [docs/DFLASH2_FEASIBILITY.md](docs/DFLASH2_FEASIBILITY.md) — Qwen4 MTP & DFlash2 speculative decoding architecture and tradeoffs
 - [docs/LFM3_OMNI.md](docs/LFM3_OMNI.md) — LFM3-Omni multimodal and speech pipeline
 - [docs/RDNA1_ISA_QUICKREF.md](docs/RDNA1_ISA_QUICKREF.md) · [RDNA2](docs/RDNA2_ISA_QUICKREF.md) · [RDNA3](docs/RDNA3_ISA_QUICKREF.md) · [RDNA3.5](docs/RDNA35_ISA_QUICKREF.md) — ISA quick references
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md)
