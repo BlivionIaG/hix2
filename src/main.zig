@@ -151,6 +151,8 @@ fn makeCommonServeOpts(
         .max_active_seqs = cli.max_active_seqs,
         .ram_budget_mb = cli.ram_budget_mb,
         .spill_dir = cli.spill_dir,
+        .speculator_mode = cli.speculator_mode,
+        .mtp_model_spec = cli.mtp_model_spec,
         .serve_host = cli.serve_host,
         .serve_port = cli.serve_port,
         .run_test_server = cli.run_test_server,
@@ -643,9 +645,11 @@ pub fn main(init: std.process.Init) !void {
         const q4_max_seq: u32 = @intCast(cli.max_seq_len_opt orelse @min(@as(usize, 8192), active_model_cfg.max_position_embeddings));
         const q4_chunk: u32 = @intCast(cli.prefill_chunk_opt orelse 256);
         const q4_kv_mode = cli.kv_cache_mode_opt orelse .fp16;
-        const q4_est_t = try qwen4_runner.estimateServingVramFromPackTp(allocator, pfp, q4_max_seq, q4_chunk, 0, q4_kv_mode, cli.tp_world);
+        const want_q4_mtp: bool = (cli.speculator_mode == .auto or cli.speculator_mode == .mtp) and
+            (cli.mtp_model_spec != null or try qwen4_runner.weights.packHasMtp(allocator, pfp));
+        const q4_est_t = try qwen4_runner.weights.estimateServingVramFromPackTpWithSpec(allocator, pfp, q4_max_seq, q4_chunk, 0, q4_kv_mode, cli.tp_world, want_q4_mtp);
         _ = cli_serve.computeMinAvailVram(io, allocator, topo, @intCast(cli.tp_world), cli.gpu_mem_util, q4_est_t.weights_bytes + q4_est_t.scratch_bytes + q4_est_t.per_slot_bytes);
-        try qwen4_e2e_test.runRealQwen4SuiteTp(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, .auto, q4_kv_mode, cli.tp_world, topo, gpu_list, out);
+        try qwen4_e2e_test.runRealQwen4SuiteTpWithSpec(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, .auto, q4_kv_mode, cli.tp_world, topo, gpu_list, cli.speculator_mode, cli.mtp_model_spec, out);
     }
 
     if (is_lfm3_serve) {

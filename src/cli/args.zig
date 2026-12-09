@@ -3,6 +3,7 @@ const hal = @import("../hal/hal.zig");
 const cpu_isa = @import("../cpu/isa.zig");
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
 const continuous_batch = @import("../model/inkling2/engine.zig");
+const spec = @import("../spec/spec.zig");
 const prof_mod = @import("../sched/prof.zig");
 
 pub const Command = enum {
@@ -51,6 +52,8 @@ pub const CliConfig = struct {
     gpu_mem_util: f64 = 0.90,
     ram_budget_mb: usize = 0,
     spill_dir: ?[]const u8 = null,
+    speculator_mode: spec.SpeculatorMode = .auto,
+    mtp_model_spec: ?[]const u8 = null,
     prof_mode: prof_mod.ProfMode = .off,
 
     // Test & bench suites
@@ -206,10 +209,11 @@ fn isKnownOption(s: []const u8) bool {
         "--port",                   "--served-model-name", "--max-seq-len",
         "--max-active-seqs",        "--kv-cache",          "--moe-act",
         "--gpu-memory-utilization", "--ram-budget-mb",     "--spill-dir",
-        "--prune-safetensors",      "--iters",             "--ref",
-        "--prefill-len",            "--prefill-chunk",     "--golden-dir",
-        "--vision-golden-dir",      "--video-golden-dir",  "--audio-golden-dir",
-        "--speech-golden-dir",      "--profile",
+        "--speculator",             "--mtp-model",         "--prune-safetensors",
+        "--iters",                  "--ref",               "--prefill-len",
+        "--prefill-chunk",          "--golden-dir",        "--vision-golden-dir",
+        "--video-golden-dir",       "--audio-golden-dir",  "--speech-golden-dir",
+        "--profile",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -421,6 +425,14 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.ram_budget_mb = std.fmt.parseInt(usize, raw_ram, 10) catch return error.InvalidArgs;
     } else if (std.mem.eql(u8, sp.flag, "--spill-dir")) {
         c.spill_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--speculator")) {
+        const sm_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.speculator_mode = spec.parseSpeculatorMode(sm_s) catch {
+            try out.print("Error: unknown --speculator '{s}' (expected auto, mtp, dflash2, dspark, or none)\n", .{sm_s});
+            return error.InvalidArgs;
+        };
+    } else if (std.mem.eql(u8, sp.flag, "--mtp-model")) {
+        c.mtp_model_spec = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--profile")) {
         const pm_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.prof_mode = prof_mod.parseProfModeStr(pm_s) orelse {
@@ -627,6 +639,9 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --gpu-memory-utilization <f>      Fraction of GPU VRAM for auto-sizing (default: 0.90)
             \\  --ram-budget-mb <n>               Host RAM offload MiB (Inkling2/Qwen4; required >0 with --spill-dir for KV disk spill, default: 0)
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
+            \\  --speculator <auto|mtp|dflash2|dspark|none>
+            \\                                    Speculative decoding mode (default: auto)
+            \\  --mtp-model <dir|file|repo>       Override/companion MTP weights (safetensors file or dir)
             \\  --profile <off|step|phase|full>   Opt-in eBPF/AQL profiler + /debug/profile (default: off)
             \\  -h, --help                        Show this help message
             \\
@@ -1013,6 +1028,26 @@ test "applyArgs supports --profile <mode> on serve/test and rejects invalid valu
         const argv = [_][]const u8{ "serve", "org/repo", "--profile", "bogus" };
         var it = SliceArgIter{ .items = &argv };
         try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
+    }
+}
+
+test "applyArgs supports --speculator and --mtp-model and rejects invalid values" {
+    var discard_buf: [256]u8 = undefined;
+    var disc = std.Io.Writer.Discarding.init(&discard_buf);
+
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--speculator=mtp", "--mtp-model", "/tmp/mtp.safetensors" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(spec.SpeculatorMode.mtp, c.speculator_mode);
+        try std.testing.expectEqualStrings("/tmp/mtp.safetensors", c.mtp_model_spec.?);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--speculator", "bogus" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
     }
 }
 

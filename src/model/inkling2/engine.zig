@@ -9,6 +9,7 @@ const decode = @import("decode.zig");
 const prefill = @import("prefill.zig");
 const batched_decode = @import("batched_decode.zig");
 const dspark = @import("dspark.zig");
+const spec = @import("../../spec/spec.zig");
 const vision = @import("vision.zig");
 const mm = @import("../../server/multimodal_decode.zig");
 const api = @import("../../server/openai_anthropic.zig");
@@ -49,11 +50,7 @@ pub const VcnMode = enum {
     off,
 };
 
-pub const SpeculatorMode = enum {
-    auto,
-    none,
-    dspark,
-};
+pub const SpeculatorMode = spec.SpeculatorMode;
 
 pub const EngineConfig = struct {
     kv_mode: PagerMod.KvCacheMode = .int8_per32,
@@ -325,7 +322,8 @@ pub const ContinuousBatchEngine = struct {
     total_requests_cancelled: u64 = 0,
     spec_k_r: u32 = 3,
     spec_ema: f32 = 0.6,
-    dspark_sched: dspark.AdaptiveDsparkSchedule = .{ .max_draft = 6, .ema_accept = 0.72 },
+    dspark_sched: spec.AdaptiveSpecSchedule = .{ .max_draft = 6, .ema_accept = 0.72, .initial_ema = 0.72 },
+    dspark_last_req_id: u64 = 0,
     enable_dspark: bool = true,
     enable_megakernel: bool = true,
     prng_state: u64 = 0x9E37_79B9_7F4A_7C15,
@@ -584,7 +582,10 @@ pub const ContinuousBatchEngine = struct {
             .waiting = std.ArrayList(PendingQueueItem).empty,
             .deltas = std.ArrayList(TokenDelta).empty,
             .spec_k_r = ec.spec_k_r,
-            .enable_dspark = if (is_real) (dm_opt != null and ec.speculator_mode != .none) else (ec.speculator_mode != .none),
+            .enable_dspark = if (is_real)
+                (dm_opt != null and (ec.speculator_mode == .auto or ec.speculator_mode == .dspark))
+            else
+                (ec.speculator_mode == .auto or ec.speculator_mode == .dspark),
             .enable_megakernel = ec.enable_megakernel,
             .tp = tp,
         };
@@ -2651,10 +2652,18 @@ pub const ContinuousBatchEngine = struct {
             try self.syncAllPagerTables();
             var h = try self.gatherExecHandles(false);
 
-            const k_spec_cfg = self.dspark_sched.selectK(@intCast(n_dec));
-            var all_can_spec = self.enable_dspark and (k_spec_cfg > 0) and
+            var all_can_spec = self.enable_dspark and
                 (n_dec <= 3) and (self.dm != null) and (self.dk != null) and
                 (self.p3_k.batch_copy_u32 != null);
+            if (all_can_spec and n_dec == 1) {
+                const solo_req_id = self.slots[dec_slots[0]].req_id;
+                if (self.dspark_last_req_id != solo_req_id) {
+                    self.dspark_last_req_id = solo_req_id;
+                    self.dspark_sched.resetForRequest();
+                }
+            }
+            const k_spec_cfg: u32 = if (all_can_spec) self.dspark_sched.stepSelectK(@intCast(n_dec)) else 0;
+            if (k_spec_cfg == 0) all_can_spec = false;
             if (all_can_spec) {
                 for (0..n_dec) |di| {
                     const si = dec_slots[di];
