@@ -10,6 +10,7 @@ const weights = @import("weights.zig");
 const qsa_ws = @import("qsa_ws.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const prefill_heuristics = @import("../prefill_heuristics.zig");
+const prof_mod = @import("../../sched/prof.zig");
 
 const q_pipe = types.q_pipe;
 const q_par = types.q_par;
@@ -2795,6 +2796,8 @@ pub fn waitAndReadBatchTokens(
 }
 
 pub fn forwardMegakernelStep(self: anytype, it: types.BatchSeqItem, out_tok: *u32) !void {
+    const prof_opt = self.prof;
+    const t0_ns: u64 = if (prof_opt != null) prof_mod.nowMonotonicNs() else 0;
     const mc = &self.w.mc;
     if (self.kv_pager) |*kp| {
         try kp.ensureRangeAllLayers(it.sl.slot_idx, it.pos_start, 1);
@@ -2882,11 +2885,18 @@ pub fn forwardMegakernelStep(self: anytype, it: types.BatchSeqItem, out_tok: *u3
         rand_u01,
     );
     const res = try mw.waitStep(step_seq);
+    var ple_wait_ns: u64 = 0;
     if (ple_async_active) {
         ple_async_active = false;
+        const pw0: u64 = if (prof_opt != null) prof_mod.nowMonotonicNs() else 0;
         try self.ple_worker.waitDone();
+        if (prof_opt != null) ple_wait_ns = prof_mod.nowMonotonicNs() -| pw0;
     }
     out_tok.* = res.token_id;
+    prof_mod.usdtProbe2("hix2", "step_mega", it.pos_start, res.cycles);
+    if (prof_opt) |p| {
+        p.recordStep(prof_mod.nowMonotonicNs() -| t0_ns, res.cycles, 1, 0, true, false, ple_wait_ns);
+    }
 }
 
 pub fn forwardBatch(
@@ -2913,6 +2923,8 @@ pub fn forwardBatch(
     }
     self.stopMegaWorker();
 
+    const prof_opt = self.prof;
+    const t0_ns: u64 = if (prof_opt != null) prof_mod.nowMonotonicNs() else 0;
     const w: usize = @intCast(self.tp_world);
     const mc = &self.w.mc;
     var m_tot: u32 = 0;
@@ -3101,6 +3113,12 @@ pub fn forwardBatch(
             }
         }
         if (all_hit) {
+            if (prof_opt) |p| {
+                p.resetStepPhaseMarks();
+                if (p.allocPhaseSignal(.step_total)) |ssig| {
+                    try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ssig, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+                }
+            }
             for (0..w) |r| {
                 const rk = self.rankAt(r);
                 const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
@@ -3161,6 +3179,14 @@ pub fn forwardBatch(
             }
         }
 
+        if (prof_opt) |p| {
+            p.resetStepPhaseMarks();
+            if (!active_capture) {
+                if (p.allocPhaseSignal(.step_total)) |ssig| {
+                    try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ssig, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+                }
+            }
+        }
         for (0..w) |r| {
             const rk = self.rankAt(r);
             if (mrope_src) |mp| {
@@ -3210,6 +3236,12 @@ pub fn forwardBatch(
         }
 
         var s_hat_ready = false;
+        const emit_phase = (prof_opt != null and prof_opt.?.mode == .phase and !active_capture);
+        if (emit_phase) {
+            if (prof_opt.?.allocPhaseSignal(.embed_hc)) |ps| {
+                try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ps, .{ .barrier = true, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+            }
+        }
         const num_layers = self.w.layers.len;
         for (0..num_layers) |l| {
             const cur_s_hat_ready = s_hat_ready and (self.w.layers[l].ple == null);
@@ -3218,9 +3250,20 @@ pub fn forwardBatch(
                 const lw = &rk.w.layers[l];
                 try submitLayerPle(self, rk, lw, items, m_tot, ple_async_active, ple_buf_used, ple_e_stride, active_capture, if (active_capture) tp_entries[r] else null);
                 try submitHcSublayerIn(self, rk, lw.attn_hc, m_tot, cur_s_hat_ready);
+                if (emit_phase and r == 0) {
+                    if (prof_opt.?.allocPhaseSignal(.hc_in)) |ps| {
+                        try self.device.submitBarrierEx(rk.q, &.{}, ps, .{ .barrier = true, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+                    }
+                }
                 switch (lw.attn) {
                     .gdn => |*gw| try submitLayerGdn(self, rk, lw, gw, items, m_tot),
                     .qsa => |*qw| try submitLayerQsa(self, rk, lw, qw, items, m_tot, r, if (active_capture) tp_entries[r] else null),
+                }
+                if (emit_phase and r == 0) {
+                    const p_id: prof_mod.PhaseId = if (lw.attn == .gdn) .gdn else .qsa;
+                    if (prof_opt.?.allocPhaseSignal(p_id)) |ps| {
+                        try self.device.submitBarrierEx(rk.q, &.{}, ps, .{ .barrier = true, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+                    }
                 }
             }
 
@@ -3232,6 +3275,11 @@ pub fn forwardBatch(
             const next_has_ple = if (!is_last_layer) (self.w.layers[l + 1].ple != null) else false;
             const next_attn_norm_va: u64 = if (!is_last_layer and !next_has_ple) self.rankAt(0).w.layers[l + 1].attn_hc.norm.va else 0;
             s_hat_ready = try submitLayerMoe(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va);
+            if (emit_phase) {
+                if (prof_opt.?.allocPhaseSignal(.moe)) |ps| {
+                    try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ps, .{ .barrier = true, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+                }
+            }
         }
 
         if (n_sample == 0) {
@@ -3273,6 +3321,22 @@ pub fn forwardBatch(
     }
 
     try waitAndReadBatchTokens(self, items, out_tokens, n_sample, w, any_stochastic, &ple_async_active);
+    prof_mod.usdtProbe2("hix2", "step_batch", items.len, m_tot);
+    if (prof_opt) |p| {
+        const sig_ts = self.device.readSignalTs(self.rankAt(0).sig);
+        const step_end_ts = if (sig_ts.end_ts != 0) sig_ts.end_ts else sig_ts.start_ts;
+        const gpu_dt = p.harvestPhaseSignals(step_end_ts);
+        var n_dec: usize = 0;
+        var pf_toks: usize = 0;
+        for (items) |it| {
+            if (it.tokens.len == 1 and it.do_sample) {
+                n_dec += 1;
+            } else {
+                pf_toks += it.tokens.len;
+            }
+        }
+        p.recordStep(prof_mod.nowMonotonicNs() -| t0_ns, gpu_dt, n_dec, pf_toks, false, graph_replayed, 0);
+    }
 }
 
 test {

@@ -39,6 +39,19 @@ pub const DispatchOpts = struct {
     acquire: ?FenceScope = null,
     release: ?FenceScope = null,
     flush_doorbell: bool = false,
+    suppress_doorbell: bool = false,
+};
+
+pub const ClockCounters = struct {
+    gpu_clock: u64 = 0,
+    cpu_clock: u64 = 0,
+    system_clock: u64 = 0,
+    system_freq: u64 = 0,
+};
+
+pub const SignalTimestamps = struct {
+    start_ts: u64 = 0,
+    end_ts: u64 = 0,
 };
 
 pub const GpuBuf = struct {
@@ -177,6 +190,10 @@ pub const DeviceHAL = struct {
         beginGraphCapture: *const fn (ctx: *anyopaque, q: QueueHandle, graph: *AqlGraph) Error!void,
         endGraphCapture: *const fn (ctx: *anyopaque, q: QueueHandle) Error!void,
         replayGraph: *const fn (ctx: *anyopaque, q: QueueHandle, graph: *const AqlGraph, signal: ?*Signal) Error!void,
+        setQueueProfiling: ?*const fn (ctx: *anyopaque, q: QueueHandle, enable: bool) void = null,
+        getClockCounters: ?*const fn (ctx: *anyopaque, dev: u32) Error!ClockCounters = null,
+        readSignalTs: ?*const fn (ctx: *anyopaque, sig: *const Signal) SignalTimestamps = null,
+        openSmiEvents: ?*const fn (ctx: *anyopaque, dev: u32, mask: u64) Error!i32 = null,
     };
 
     pub fn initDevices(self: DeviceHAL, gpu_indices: []const u32) Error!TopologyInfo {
@@ -367,6 +384,21 @@ pub const DeviceHAL = struct {
     }
     pub fn replayGraph(self: DeviceHAL, q: QueueHandle, graph: *const AqlGraph, signal: ?*Signal) Error!void {
         return self.vtable.replayGraph(self.ctx, q, graph, signal);
+    }
+    pub fn setQueueProfiling(self: DeviceHAL, q: QueueHandle, enable: bool) void {
+        if (self.vtable.setQueueProfiling) |f| f(self.ctx, q, enable);
+    }
+    pub fn getClockCounters(self: DeviceHAL, dev: u32) Error!ClockCounters {
+        if (self.vtable.getClockCounters) |f| return f(self.ctx, dev);
+        return error.Unsupported;
+    }
+    pub fn readSignalTs(self: DeviceHAL, sig: *const Signal) SignalTimestamps {
+        if (self.vtable.readSignalTs) |f| return f(self.ctx, sig);
+        return .{};
+    }
+    pub fn openSmiEvents(self: DeviceHAL, dev: u32, mask: u64) Error!i32 {
+        if (self.vtable.openSmiEvents) |f| return f(self.ctx, dev, mask);
+        return error.Unsupported;
     }
 };
 

@@ -16,6 +16,7 @@ const ngram = @import("ngram.zig");
 const megakernel = @import("megakernel.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
 const chunk_policy = @import("../../sched/chunk_policy.zig");
+const prof_mod = @import("../../sched/prof.zig");
 const types = @import("types.zig");
 const weights = @import("weights.zig");
 const qsa_ws = @import("qsa_ws.zig");
@@ -106,6 +107,7 @@ pub const Qwen4Engine = struct {
     chunk_sigs_inited: bool = false,
     chunk_inflight: [2]bool = .{ false, false },
     ple_job_pending: bool = false,
+    prof: ?*prof_mod.ProfSession = null,
 
     pub fn stepTokIdsVa(self: *const Qwen4Engine, r: usize, io_slot: u8, rk: weights.Qwen4RankView) u64 {
         if (self.step_io_bufs[r]) |b| {
@@ -631,6 +633,41 @@ pub const Qwen4Engine = struct {
             errdefer if (eng.mega_worker) |*mw| mw.deinit(true);
             try eng.initMegaWorker();
         }
+        const prof_mode = prof_mod.parseProfModeEnv();
+        if (prof_mode != .off) {
+            if (prof_mod.ProfSession.init(allocator, device, q, prof_mode)) |p| {
+                p.mem.vram_weights_bytes = eng.w.weights_arena.offset;
+                p.mem.vram_state_bytes = eng.state_arena.offset;
+                p.mem.vram_scratch_bytes = eng.scratch_arena.offset;
+                if (eng.kv_pager) |*kp| {
+                    var kv_b: u64 = 0;
+                    for (kp.kv_pool_slices) |s| kv_b += s.size;
+                    p.mem.vram_kv_bytes = kv_b;
+                }
+                if (eng.qsa_ws) |*ws| {
+                    if (ws.pool.vram_buf) |vb| p.mem.vram_qsa_ws_bytes = vb.size;
+                }
+                if (eng.w.expert_pager) |*ep| {
+                    for (ep.core.layers) |lp| {
+                        if (lp.pool.vram_buf) |vb| p.mem.vram_moe_offload_bytes += vb.size;
+                    }
+                }
+                if (eng.ple_worker.use_async) {
+                    p.mem.gtt_ple_stage_bytes = eng.ple_worker.ple_stage_bufs[0].size + eng.ple_worker.ple_stage_bufs[1].size;
+                }
+                for (eng.step_io_bufs) |ob| {
+                    if (ob) |b| p.mem.gtt_step_io_bytes += b.size;
+                }
+                if (eng.kv_offload) |*kvo| {
+                    if (kvo.ram_buf) |rb| p.mem.gtt_kv_offload_bytes = rb.size;
+                    p.mem.disk_spill_bytes = kvo.stats.bytes_disk_write;
+                }
+                if (eng.w.ple_storage == .ram) {
+                    p.mem.ram_ple_bytes = eng.w.ple_total_bytes;
+                }
+                eng.prof = p;
+            } else |_| {}
+        }
         return eng;
     }
 
@@ -1052,6 +1089,12 @@ pub const Qwen4Engine = struct {
         } else {
             std.debug.print("[ERROR] Qwen4Engine.deinit: GPU queue failed to drain; retaining VRAM arenas to avoid UAF\n", .{});
         }
+        if (self.prof) |p| {
+            if (self.kv_offload) |*kvo| p.mem.disk_spill_bytes = kvo.stats.bytes_disk_write;
+            p.printSummaryDebug();
+            p.deinit(gpu_idle);
+            self.prof = null;
+        }
         self.allocator.destroy(self);
     }
 
@@ -1292,6 +1335,8 @@ pub const Qwen4Engine = struct {
             .eos_token_id = eos_token_id,
         });
         for (images) |*im| im.deinit();
+        prof_mod.usdtProbe2("hix2", "req_enqueue", req_id, prompt_copy.len);
+        if (self.prof) |p| p.onEnqueue(req_id, prompt_copy.len);
         return req_id;
     }
 
@@ -1784,6 +1829,8 @@ pub const Qwen4Engine = struct {
                 sl.cached_prefix_len = 0;
                 sl.cached_prompt_tokens = 0;
                 self.total_requests_cancelled += 1;
+                prof_mod.usdtProbe2("hix2", "req_cancel", req_id, 0);
+                if (self.prof) |p| p.onCancel(req_id);
                 return true;
             }
         }
@@ -1972,6 +2019,8 @@ pub const Qwen4Engine = struct {
             wr.vis_dst_pos = &.{};
             wr.mrope_pos = &.{};
             wr.rope_delta = 0;
+            prof_mod.usdtProbe2("hix2", "req_admit", sl.req_id, sl.cached_prompt_tokens);
+            if (self.prof) |p| p.onAdmit(sl.req_id, sl.cached_prompt_tokens);
         }
     }
 
@@ -2159,6 +2208,8 @@ pub const Qwen4Engine = struct {
             .completion_tokens = sl.generated_count,
             .cached_prompt_tokens = sl.cached_prompt_tokens,
         });
+        prof_mod.usdtProbe2("hix2", "req_token", sl.req_id, tok);
+        if (self.prof) |p| p.onToken(sl.req_id, tok, finished);
         if (finished) {
             if (sl.processed_pos % RadixMod.BLOCK_SIZE == 0 and sl.processed_pos > sl.cached_prefix_len) {
                 self.captureRadixPrefix(sl) catch {};

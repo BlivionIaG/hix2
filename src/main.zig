@@ -783,6 +783,7 @@ test {
     _ = hip_thin;
     _ = arena;
     _ = hazards;
+    _ = @import("sched/prof.zig");
     _ = vpage;
     _ = vpage_test;
     _ = kv_offload;
