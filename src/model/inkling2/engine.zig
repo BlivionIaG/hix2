@@ -2776,7 +2776,7 @@ pub const ContinuousBatchEngine = struct {
                         samp_arr[di] = self.slots[dec_slots[di]].sampling;
                     }
                 }
-                const l3_prefix: u32 = if (n_dec >= 4 and min_shared >= 256 and min_shared != std.math.maxInt(u32)) min_shared else 0;
+                const l3_prefix: u32 = if (n_dec >= 2 and min_shared >= 256 and min_shared != std.math.maxInt(u32)) min_shared else 0;
                 var dec_ts0: linux.timespec = undefined;
                 _ = linux.clock_gettime(.MONOTONIC, &dec_ts0);
                 if (self.tp) |*tp| {

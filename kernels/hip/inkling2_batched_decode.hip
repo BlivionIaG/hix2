@@ -455,6 +455,66 @@ void hix2_batched_moe_accum_sconv_res(Hix2BatchedMoeAccumSconvResArgs args) {
 // 11. Infinity Cache L3 Multi-Query Decode Split-KV (Shared-Prefix c=4..8 & DSpark K=2..4)
 //     grid=(num_kv_heads=8, num_splits, 1), block=(96=3*32, 1, 1)
 // ---------------------------------------------------------------------------
+template <int Mask>
+__device__ __forceinline__ float decode_l3_dpp_row_xor_f32(float v) {
+    return __builtin_bit_cast(
+        float,
+        __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x160 + Mask, 0xF, 0xF, false));
+}
+
+template <int Mask>
+__device__ __forceinline__ int decode_l3_dpp_row_xor_i32(int v) {
+    return __builtin_amdgcn_update_dpp(0, v, 0x160 + Mask, 0xF, 0xF, false);
+}
+
+template <int N>
+__device__ __forceinline__ void decode_l3_wave_sum_batch(float* d) {
+    #pragma unroll
+    for (int i = 0; i < N; ++i) d[i] += decode_l3_dpp_row_xor_f32<1>(d[i]);
+    #pragma unroll
+    for (int i = 0; i < N; ++i) d[i] += decode_l3_dpp_row_xor_f32<2>(d[i]);
+    #pragma unroll
+    for (int i = 0; i < N; ++i) d[i] += decode_l3_dpp_row_xor_f32<4>(d[i]);
+    #pragma unroll
+    for (int i = 0; i < N; ++i) d[i] += decode_l3_dpp_row_xor_f32<8>(d[i]);
+    float sw[N];
+    #pragma unroll
+    for (int i = 0; i < N; ++i) sw[i] = shfl_xor_f32<16>(d[i]);
+    #pragma unroll
+    for (int i = 0; i < N; ++i) d[i] += sw[i];
+}
+
+template <int N>
+__device__ __forceinline__ void decode_l3_i8_dot_batch(
+    const int32_t* q_i8x4,
+    const float* q_sc_g,
+    const float* q_fsum_g,
+    int32_t k_i8x4,
+    float k_sc,
+    float k_zp,
+    float* out_dot) {
+    int gd[N];
+    #pragma unroll
+    for (int i = 0; i < N; ++i) gd[i] = sdot4_i8(q_i8x4[i], k_i8x4, 0);
+    #pragma unroll
+    for (int i = 0; i < N; ++i) gd[i] += decode_l3_dpp_row_xor_i32<1>(gd[i]);
+    #pragma unroll
+    for (int i = 0; i < N; ++i) gd[i] += decode_l3_dpp_row_xor_i32<2>(gd[i]);
+    #pragma unroll
+    for (int i = 0; i < N; ++i) gd[i] += decode_l3_dpp_row_xor_i32<4>(gd[i]);
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {
+        out_dot[i] = fmaf(k_zp, q_fsum_g[i], (q_sc_g[i] * k_sc) * static_cast<float>(gd[i]));
+    }
+    #pragma unroll
+    for (int i = 0; i < N; ++i) out_dot[i] += decode_l3_dpp_row_xor_f32<8>(out_dot[i]);
+    float sw[N];
+    #pragma unroll
+    for (int i = 0; i < N; ++i) sw[i] = shfl_xor_f32<16>(out_dot[i]);
+    #pragma unroll
+    for (int i = 0; i < N; ++i) out_dot[i] += sw[i];
+}
+
 __device__ __forceinline__ float decode_l3_fp16_dot_qk(
     uint32_t q_p0,
     uint32_t q_p1,
@@ -463,7 +523,11 @@ __device__ __forceinline__ float decode_l3_fp16_dot_qk(
     float d_part = 0.0f;
     d_part = dot2_u32(q_p0, kp0, d_part);
     d_part = dot2_u32(q_p1, kp1, d_part);
-    return wave_sum(d_part);
+    d_part += decode_l3_dpp_row_xor_f32<1>(d_part);
+    d_part += decode_l3_dpp_row_xor_f32<2>(d_part);
+    d_part += decode_l3_dpp_row_xor_f32<4>(d_part);
+    d_part += decode_l3_dpp_row_xor_f32<8>(d_part);
+    return d_part + shfl_xor_f32<16>(d_part);
 }
 
 __device__ __forceinline__ float decode_l3_i8_dot_qk(
@@ -474,12 +538,46 @@ __device__ __forceinline__ float decode_l3_i8_dot_qk(
     float k_sc,
     float k_zp) {
     int g_dot = sdot4_i8(q_i8x4, k_i8x4, 0);
-    g_dot += hix2_shfl_xor_i32<4>(g_dot);
-    g_dot += hix2_shfl_xor_i32<2>(g_dot);
-    g_dot += hix2_shfl_xor_i32<1>(g_dot);
+    g_dot += decode_l3_dpp_row_xor_i32<1>(g_dot);
+    g_dot += decode_l3_dpp_row_xor_i32<2>(g_dot);
+    g_dot += decode_l3_dpp_row_xor_i32<4>(g_dot);
     float g_val = fmaf(k_zp, q_fsum_g, (q_sc_g * k_sc) * static_cast<float>(g_dot));
-    g_val += shfl_xor_f32<8>(g_val);
+    g_val += decode_l3_dpp_row_xor_f32<8>(g_val);
     return g_val + shfl_xor_f32<16>(g_val);
+}
+
+template <int MaxQ>
+__device__ __forceinline__ float decode_l3_rel_score(
+    float dot_qk,
+    float attn_scale_l2,
+    bool check_rel,
+    uint32_t pos_b,
+    uint32_t p,
+    uint32_t g,
+    uint32_t lane,
+    uint32_t d_rel,
+    uint32_t rel_extent,
+    const uint32_t (&sRel)[3][MaxQ][8],
+    G_CPTR(uint32_t) rel_proj_u32,
+    int b) {
+    float score_l2 = dot_qk * attn_scale_l2;
+    if (check_rel) {
+        const uint32_t dist = pos_b - p;
+        if (dist < rel_extent) {
+            float rb_part = 0.0f;
+            if (lane < (d_rel >> 1)) {
+                const uint32_t r_w = sRel[g][b][lane];
+                const uint32_t p_w = rel_proj_u32[static_cast<uint64_t>(dist) * (d_rel >> 1) + lane];
+                rb_part = dot2_u32(r_w, p_w, 0.0f);
+            }
+            rb_part += decode_l3_dpp_row_xor_f32<1>(rb_part);
+            rb_part += decode_l3_dpp_row_xor_f32<2>(rb_part);
+            rb_part += decode_l3_dpp_row_xor_f32<4>(rb_part);
+            const float rb = __builtin_bit_cast(float, readfirst_u32(__builtin_bit_cast(uint32_t, rb_part)));
+            score_l2 = fmaf(rb, HIX2_LOG2E, score_l2);
+        }
+    }
+    return score_l2;
 }
 
 template <int MaxQ>
@@ -506,24 +604,10 @@ __device__ __forceinline__ void decode_l3_update_query(
     float& o1,
     float& o2,
     float& o3) {
-    float score_l2 = dot_qk * attn_scale_l2;
-    if (check_rel) {
-        const uint32_t dist = pos_b - p;
-        if (dist < rel_extent) {
-            float rb_part = 0.0f;
-            if (lane < (d_rel >> 1)) {
-                const uint32_t r_w = sRel[g][b][lane];
-                const uint32_t p_w = rel_proj_u32[static_cast<uint64_t>(dist) * (d_rel >> 1) + lane];
-                rb_part = dot2_u32(r_w, p_w, 0.0f);
-            }
-            rb_part += shfl_xor_f32<1>(rb_part);
-            rb_part += shfl_xor_f32<2>(rb_part);
-            rb_part += shfl_xor_f32<4>(rb_part);
-            score_l2 = fmaf(__shfl(rb_part, 0, kWave), HIX2_LOG2E, score_l2);
-        }
-    }
+    const float score_l2 = decode_l3_rel_score<MaxQ>(
+        dot_qk, attn_scale_l2, check_rel, pos_b, p, g, lane, d_rel, rel_extent, sRel, rel_proj_u32, b);
     const float new_m = fmaxf(m_max, score_l2);
-    const float alpha = (l_sum > 0.0f) ? hw_exp2_f32(m_max - new_m) : 0.0f;
+    const float alpha = hw_exp2_f32(m_max - new_m);
     const float pv = hw_exp2_f32(score_l2 - new_m);
     l_sum = l_sum * alpha + pv;
     o0 = fmaf(o0, alpha, pv * vf0);
@@ -534,13 +618,113 @@ __device__ __forceinline__ void decode_l3_update_query(
 }
 
 template <bool IsFp16, int MaxQ>
+__device__ __forceinline__ void decode_l3_phase_a_token(
+    const uint32_t* sK,
+    const uint32_t* sV,
+    uint32_t t,
+    uint32_t mq,
+    uint32_t lane,
+    uint32_t g_idx,
+    uint32_t g,
+    uint32_t p,
+    uint32_t win,
+    bool all_vis_blk,
+    bool check_rel,
+    uint32_t d_rel,
+    uint32_t rel_extent,
+    float attn_scale_l2,
+    const uint32_t (&sRel)[3][MaxQ][8],
+    G_CPTR(uint32_t) rel_proj_u32,
+    const uint32_t* pos_reg,
+    const uint32_t* q_p0,
+    const uint32_t* q_p1,
+    const int32_t* q_i8x4,
+    const float* q_sc_g,
+    const float* q_fsum_g,
+    float* m_max,
+    float* l_sum,
+    float* o0,
+    float* o1,
+    float* o2,
+    float* o3) {
+    float dot_qk[MaxQ];
+    if constexpr (IsFp16) {
+        const uint2 ku = *reinterpret_cast<const uint2*>(&sK[t * 64u + lane * 2u]);
+        #pragma unroll
+        for (int b = 0; b < MaxQ; ++b) {
+            if (static_cast<uint32_t>(b) < mq) {
+                float dp = dot2_u32(q_p0[b], ku.x, 0.0f);
+                dot_qk[b] = dot2_u32(q_p1[b], ku.y, dp);
+            } else {
+                dot_qk[b] = 0.0f;
+            }
+        }
+        if constexpr (MaxQ == 4) {
+            if (mq <= 2u) {
+                decode_l3_wave_sum_batch<2>(dot_qk);
+            } else if (mq == 3u) {
+                decode_l3_wave_sum_batch<3>(dot_qk);
+            } else {
+                decode_l3_wave_sum_batch<4>(dot_qk);
+            }
+        } else {
+            decode_l3_wave_sum_batch<MaxQ>(dot_qk);
+        }
+    } else {
+        const int32_t k_i8x4 = static_cast<int32_t>(sK[t * 36u + lane]);
+        float k_sc, k_zp;
+        unpack_h2_word(sK[t * 36u + 32u + g_idx], k_sc, k_zp);
+        if constexpr (MaxQ == 4) {
+            if (mq <= 2u) {
+                decode_l3_i8_dot_batch<2>(q_i8x4, q_sc_g, q_fsum_g, k_i8x4, k_sc, k_zp, dot_qk);
+            } else if (mq == 3u) {
+                decode_l3_i8_dot_batch<3>(q_i8x4, q_sc_g, q_fsum_g, k_i8x4, k_sc, k_zp, dot_qk);
+            } else {
+                decode_l3_i8_dot_batch<4>(q_i8x4, q_sc_g, q_fsum_g, k_i8x4, k_sc, k_zp, dot_qk);
+            }
+        } else {
+            decode_l3_i8_dot_batch<MaxQ>(q_i8x4, q_sc_g, q_fsum_g, k_i8x4, k_sc, k_zp, dot_qk);
+        }
+    }
+
+    float vf0, vf1, vf2, vf3;
+    if constexpr (IsFp16) {
+        const uint2 vu = *reinterpret_cast<const uint2*>(&sV[t * 64u + lane * 2u]);
+        vf0 = h_bits2f(static_cast<uint16_t>(vu.x & 0xFFFFu));
+        vf1 = h_bits2f(static_cast<uint16_t>(vu.x >> 16));
+        vf2 = h_bits2f(static_cast<uint16_t>(vu.y & 0xFFFFu));
+        vf3 = h_bits2f(static_cast<uint16_t>(vu.y >> 16));
+    } else {
+        const uint32_t v_i8x4 = sV[t * 36u + lane];
+        float v_sc, v_zp;
+        unpack_h2_word(sV[t * 36u + 32u + g_idx], v_sc, v_zp);
+        vf0 = static_cast<float>(static_cast<int8_t>(v_i8x4 & 0xFFu)) * v_sc + v_zp;
+        vf1 = static_cast<float>(static_cast<int8_t>((v_i8x4 >> 8) & 0xFFu)) * v_sc + v_zp;
+        vf2 = static_cast<float>(static_cast<int8_t>((v_i8x4 >> 16) & 0xFFu)) * v_sc + v_zp;
+        vf3 = static_cast<float>(static_cast<int8_t>((v_i8x4 >> 24) & 0xFFu)) * v_sc + v_zp;
+    }
+
+    #pragma unroll
+    for (int b = 0; b < MaxQ; ++b) {
+        if (static_cast<uint32_t>(b) >= mq) break;
+        const uint32_t pos_b = (!all_vis_blk || check_rel) ? pos_reg[b] : 0u;
+        if (!all_vis_blk) {
+            const uint32_t lo_b = (win > 0u && pos_b >= win) ? (pos_b - win + 1u) : 0u;
+            if (p < lo_b || p > pos_b) continue;
+        }
+        decode_l3_update_query<MaxQ>(
+            dot_qk[b], attn_scale_l2, check_rel, pos_b, p, g, lane, d_rel, rel_extent,
+            sRel, rel_proj_u32, b, vf0, vf1, vf2, vf3,
+            m_max[b], l_sum[b], o0[b], o1[b], o2[b], o3[b]);
+    }
+}
+
+template <bool IsFp16, int MaxQ>
 __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSplitArgs& args) {
     constexpr uint32_t kKvWords = IsFp16 ? 64u : 36u;
     __shared__ __attribute__((aligned(16))) uint32_t sK[16u * kKvWords];
     __shared__ __attribute__((aligned(16))) uint32_t sV[16u * kKvWords];
     __shared__ uint32_t sRel[3][MaxQ][8];
-    __shared__ uint32_t s_pos[MaxQ];
-    __shared__ uint32_t s_sid[MaxQ];
 
     const uint32_t kv_h = static_cast<uint32_t>(blockIdx.x);
     const uint32_t s_idx = static_cast<uint32_t>(blockIdx.y);
@@ -550,11 +734,6 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
     const uint32_t mq = (args.m_queries < static_cast<uint32_t>(MaxQ)) ? args.m_queries : static_cast<uint32_t>(MaxQ);
     G_CPTR(uint32_t) seq_pos_ptr = reinterpret_cast<G_CPTR(uint32_t)>(args.seq_pos_va);
     G_CPTR(uint32_t) seq_ids_ptr = reinterpret_cast<G_CPTR(uint32_t)>(args.seq_ids_va);
-    if (tid < mq) {
-        s_pos[tid] = seq_pos_ptr[tid];
-        s_sid[tid] = seq_ids_ptr[tid];
-    }
-    __syncthreads();
 
     const uint32_t g = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -572,6 +751,7 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
     G_CPTR(uint32_t) blk_tbl_base = reinterpret_cast<G_CPTR(uint32_t)>(args.block_table_va);
     const uint64_t kv_pool_va = args.kv_pool_va;
 
+    uint32_t pos_reg[MaxQ];
     uint32_t q_p0[MaxQ], q_p1[MaxQ];
     int32_t q_i8x4[MaxQ];
     float q_sc_g[MaxQ], q_fsum_g[MaxQ];
@@ -582,6 +762,7 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
     uint32_t max_lo = 0u;
     #pragma unroll
     for (int b = 0; b < MaxQ; ++b) {
+        pos_reg[b] = 0u;
         q_p0[b] = 0u;
         q_p1[b] = 0u;
         q_i8x4[b] = 0;
@@ -594,7 +775,8 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
         o2[b] = 0.0f;
         o3[b] = 0.0f;
         if (static_cast<uint32_t>(b) < mq) {
-            const uint32_t pos_b = s_pos[b];
+            const uint32_t pos_b = readfirst_u32(seq_pos_ptr[b]);
+            pos_reg[b] = pos_b;
             if (pos_b > max_pos) max_pos = pos_b;
             if (pos_b < min_pos) min_pos = pos_b;
             const uint32_t lo_b = (win > 0u && pos_b >= win) ? (pos_b - win + 1u) : 0u;
@@ -655,7 +837,8 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
 
     const uint32_t shared_end_raw = (args.shared_prefix_tokens < (max_pos + 1u)) ? args.shared_prefix_tokens : (max_pos + 1u);
     const uint32_t shared_end = (shared_end_raw < chunk_hi) ? shared_end_raw : chunk_hi;
-    G_CPTR(uint32_t) blk_tbl_0 = blk_tbl_base + static_cast<uint64_t>(s_sid[0]) * args.max_l_blocks;
+    const uint32_t sid0 = readfirst_u32(seq_ids_ptr[0]);
+    G_CPTR(uint32_t) blk_tbl_0 = blk_tbl_base + static_cast<uint64_t>(sid0) * args.max_l_blocks;
 
     // Phase A: Cooperative 16-token block loads into LDS reused across all m_queries in L3/LDS
     for (uint32_t blk_start = chunk_lo; blk_start < shared_end; blk_start += 16u) {
@@ -674,14 +857,21 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
                 *reinterpret_cast<uint4*>(&sV[sl * 64u + c4 * 4u]) = *reinterpret_cast<G_CPTR(uint4)>(bv_ptr + boff);
             }
         } else {
-            for (uint32_t i = tid; i < 128u; i += 96u) {
+            {
+                const uint32_t sl = tid >> 3;
+                const uint32_t c4 = tid & 7u;
+                const uint32_t boff = sl * slot_stride + c4 * 16u;
+                *reinterpret_cast<uint4*>(&sK[sl * 36u + c4 * 4u]) = *reinterpret_cast<G_CPTR(uint4)>(bk_ptr + boff);
+                *reinterpret_cast<uint4*>(&sV[sl * 36u + c4 * 4u]) = *reinterpret_cast<G_CPTR(uint4)>(bv_ptr + boff);
+            }
+            if (tid < 32u) {
+                const uint32_t i = tid + 96u;
                 const uint32_t sl = i >> 3;
                 const uint32_t c4 = i & 7u;
                 const uint32_t boff = sl * slot_stride + c4 * 16u;
                 *reinterpret_cast<uint4*>(&sK[sl * 36u + c4 * 4u]) = *reinterpret_cast<G_CPTR(uint4)>(bk_ptr + boff);
                 *reinterpret_cast<uint4*>(&sV[sl * 36u + c4 * 4u]) = *reinterpret_cast<G_CPTR(uint4)>(bv_ptr + boff);
-            }
-            if (tid >= 32u && tid < 48u) {
+            } else if (tid < 48u) {
                 const uint32_t sl = tid - 32u;
                 const uint32_t boff = sl * slot_stride + 128u;
                 *reinterpret_cast<uint4*>(&sK[sl * 36u + 32u]) = *reinterpret_cast<G_CPTR(uint4)>(bk_ptr + boff);
@@ -692,58 +882,14 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
 
         const uint32_t t_lim = ((shared_end - blk_start) < 16u) ? (shared_end - blk_start) : 16u;
         const bool all_vis_blk = (win == 0u || blk_start >= max_lo) && (blk_start + t_lim <= min_pos + 1u);
-        const bool no_rel_blk = (blk_start + t_lim + args.rel_extent <= min_pos + 1u);
+        const bool check_rel = (blk_start + t_lim + args.rel_extent > min_pos + 1u);
         #pragma unroll 1
         for (uint32_t t = 0u; t < t_lim; ++t) {
             const uint32_t p = blk_start + t;
-            uint32_t kp0 = 0u, kp1 = 0u;
-            int32_t k_i8x4 = 0;
-            float k_sc = 0.0f, k_zp = 0.0f;
-            float vf0, vf1, vf2, vf3;
-
-            if constexpr (IsFp16) {
-                const uint2 ku = *reinterpret_cast<const uint2*>(&sK[t * 64u + lane * 2u]);
-                const uint2 vu = *reinterpret_cast<const uint2*>(&sV[t * 64u + lane * 2u]);
-                kp0 = ku.x;
-                kp1 = ku.y;
-                vf0 = h_bits2f(static_cast<uint16_t>(vu.x & 0xFFFFu));
-                vf1 = h_bits2f(static_cast<uint16_t>(vu.x >> 16));
-                vf2 = h_bits2f(static_cast<uint16_t>(vu.y & 0xFFFFu));
-                vf3 = h_bits2f(static_cast<uint16_t>(vu.y >> 16));
-            } else {
-                k_i8x4 = static_cast<int32_t>(sK[t * 36u + lane]);
-                unpack_h2_word(sK[t * 36u + 32u + g_idx], k_sc, k_zp);
-                const uint32_t v_i8x4 = sV[t * 36u + lane];
-                float v_sc, v_zp;
-                unpack_h2_word(sV[t * 36u + 32u + g_idx], v_sc, v_zp);
-                vf0 = static_cast<float>(static_cast<int8_t>(v_i8x4 & 0xFFu)) * v_sc + v_zp;
-                vf1 = static_cast<float>(static_cast<int8_t>((v_i8x4 >> 8) & 0xFFu)) * v_sc + v_zp;
-                vf2 = static_cast<float>(static_cast<int8_t>((v_i8x4 >> 16) & 0xFFu)) * v_sc + v_zp;
-                vf3 = static_cast<float>(static_cast<int8_t>((v_i8x4 >> 24) & 0xFFu)) * v_sc + v_zp;
-            }
-
-            #pragma unroll
-            for (int b = 0; b < MaxQ; ++b) {
-                if (static_cast<uint32_t>(b) >= mq) break;
-                uint32_t pos_b = 0u;
-                if (!all_vis_blk || !no_rel_blk) {
-                    pos_b = s_pos[b];
-                }
-                if (!all_vis_blk) {
-                    const uint32_t lo_b = (win > 0u && pos_b >= win) ? (pos_b - win + 1u) : 0u;
-                    if (p < lo_b || p > pos_b) continue;
-                }
-                const float dot_qk = IsFp16
-                    ? decode_l3_fp16_dot_qk(q_p0[b], q_p1[b], kp0, kp1)
-                    : decode_l3_i8_dot_qk(q_i8x4[b], q_sc_g[b], q_fsum_g[b], k_i8x4, k_sc, k_zp);
-                decode_l3_update_query<MaxQ>(
-                    dot_qk, attn_scale_l2, !no_rel_blk, pos_b, p, g, lane, args.d_rel, args.rel_extent,
-                    sRel, rel_proj_u32, b, vf0, vf1, vf2, vf3,
-                    m_max[b], l_sum[b], o0[b], o1[b], o2[b], o3[b]);
-#if defined(HIX2_RDNA)
-                __builtin_amdgcn_sched_barrier(0);
-#endif
-            }
+            decode_l3_phase_a_token<IsFp16, MaxQ>(
+                sK, sV, t, mq, lane, g_idx, g, p, win, all_vis_blk, check_rel,
+                args.d_rel, args.rel_extent, attn_scale_l2, sRel, rel_proj_u32, pos_reg,
+                q_p0, q_p1, q_i8x4, q_sc_g, q_fsum_g, m_max, l_sum, o0, o1, o2, o3);
         }
         __syncthreads();
     }
@@ -754,13 +900,14 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
         #pragma unroll
         for (int b = 0; b < MaxQ; ++b) {
             if (static_cast<uint32_t>(b) >= mq) break;
-            const uint32_t pos_b = s_pos[b];
+            const uint32_t pos_b = pos_reg[b];
             const uint32_t lo_b = (win > 0u && pos_b >= win) ? (pos_b - win + 1u) : 0u;
             const uint32_t p_lo = (priv_lo_split > lo_b) ? priv_lo_split : lo_b;
             const uint32_t p_hi = ((pos_b + 1u) < chunk_hi) ? (pos_b + 1u) : chunk_hi;
             if (p_lo >= p_hi) continue;
 
-            G_CPTR(uint32_t) blk_tbl_b = blk_tbl_base + static_cast<uint64_t>(s_sid[b]) * args.max_l_blocks;
+            const uint32_t sid_b = readfirst_u32(seq_ids_ptr[b]);
+            G_CPTR(uint32_t) blk_tbl_b = blk_tbl_base + static_cast<uint64_t>(sid_b) * args.max_l_blocks;
             for (uint32_t p = p_lo; p < p_hi; ++p) {
                 const uint32_t eff_p = (win > 0u) ? (p & (win - 1u)) : p;
                 const uint32_t phys_blk = readfirst_u32(blk_tbl_b[eff_p >> 4]);
@@ -819,12 +966,12 @@ __device__ __forceinline__ void decode_l3_mq_split_impl(const Hix2DecodeL3MqSpli
     }
 }
 
-extern "C" __global__ __launch_bounds__(96, 4)
+extern "C" __global__ __launch_bounds__(96, 6)
 void hix2_decode_l3_mq4_fp16(Hix2DecodeL3MqSplitArgs args) {
     decode_l3_mq_split_impl<true, 4>(args);
 }
 
-extern "C" __global__ __launch_bounds__(96, 4)
+extern "C" __global__ __launch_bounds__(96, 6)
 void hix2_decode_l3_mq4_i8(Hix2DecodeL3MqSplitArgs args) {
     decode_l3_mq_split_impl<false, 4>(args);
 }
@@ -834,7 +981,7 @@ void hix2_decode_l3_mq8_fp16(Hix2DecodeL3MqSplitArgs args) {
     decode_l3_mq_split_impl<true, 8>(args);
 }
 
-extern "C" __global__ __launch_bounds__(96, 2)
+extern "C" __global__ __launch_bounds__(96, 3)
 void hix2_decode_l3_mq8_i8(Hix2DecodeL3MqSplitArgs args) {
     decode_l3_mq_split_impl<false, 8>(args);
 }
