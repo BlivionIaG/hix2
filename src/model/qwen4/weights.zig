@@ -1174,6 +1174,8 @@ pub const PleWorker = struct {
     thread: ?std.Thread = null,
     pool: ?*cpu_pool.ThreadPool = null,
 
+    const min_mt_tokens: u32 = 32;
+
     pub fn pleSig(self: *const PleWorker, rank: usize, ple_idx: usize) hal.Signal {
         return self.ple_ready_sigs[ple_idx * @max(@as(usize, 1), self.tp_world) + rank];
     }
@@ -1356,7 +1358,7 @@ pub const PleWorker = struct {
     ) !void {
         const mc = &self.w.mc;
         const history = it.history_ptr[0..it.history_len];
-        if (m_tot > 4 and it.len >= 64) {
+        if (m_tot >= min_mt_tokens and it.len >= 64) {
             if (self.pool) |pool| {
                 const HashCtx = struct {
                     history: []const u32,
@@ -1430,7 +1432,7 @@ pub const PleWorker = struct {
         rids_slice: []const u64,
         e_slice: []u16,
     ) !void {
-        if (m_tot > 4 and rids_slice.len > 64) {
+        if (m_tot >= min_mt_tokens and rids_slice.len >= 512) {
             if (self.pool) |pool| {
                 const GatherCtx = struct {
                     rids: []const u64,
@@ -1506,7 +1508,7 @@ pub const PleWorker = struct {
             self.mutex.unlock(self.io);
         }
 
-        if (m_tot > 4 and self.pool == null) {
+        if (m_tot >= min_mt_tokens and self.pool == null) {
             const cpu_cnt = std.Thread.getCpuCount() catch 1;
             const n_thr = @max(@as(usize, 1), @min(cpu_cnt, 8));
             if (n_thr > 1) {

@@ -1236,9 +1236,8 @@ pub fn submitLayerPle(
         ((HCH + 127) / 128) + ((H + 127) / 128)
     else
         ((HCH + 1) / 2) + ((H + 1) / 2);
-    const min_stage_m: u32 = 5;
     const stage_vram_va: u64 = rk.scratch.ple_e.va + @as(u64, lw.ple_idx) * @as(u64, ple_e_stride);
-    const ple_e_va: u64 = if (ple_async_active and graph_cap == null and m_tot >= min_stage_m and tile_reads > 2) blk: {
+    const ple_e_va: u64 = if (ple_async_active and graph_cap == null and use_fused_gemm and tile_reads > 2) blk: {
         const ple_bytes: usize = @as(usize, m_tot) * @as(usize, ple_dim) * 2;
         try self.device.submitCopyAsync(rk.q, stage_vram_va, ple_stage_va, ple_bytes, null);
         break :blk stage_vram_va;
