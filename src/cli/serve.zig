@@ -195,6 +195,30 @@ fn serveHttpLoop(
     try out.print("[hix2-serve] OpenAI + Anthropic io_uring HTTP/SSE listening on {s}:{d}\n", .{ serve_host, srv.bound_port });
     try out.flush();
     var stop_flag = std.atomic.Value(bool).init(false);
+    const StopSig = struct {
+        var flag: ?*std.atomic.Value(bool) = null;
+        fn handle(_: linux.SIG) callconv(.c) void {
+            if (flag) |f| f.store(true, .release);
+        }
+    };
+    StopSig.flag = &stop_flag;
+    defer StopSig.flag = null;
+    const sa = linux.Sigaction{
+        .handler = .{ .handler = StopSig.handle },
+        .mask = linux.sigemptyset(),
+        .flags = 0,
+    };
+    const sa_dfl = linux.Sigaction{
+        .handler = .{ .handler = linux.SIG.DFL },
+        .mask = linux.sigemptyset(),
+        .flags = 0,
+    };
+    _ = linux.sigaction(.INT, &sa, null);
+    _ = linux.sigaction(.TERM, &sa, null);
+    defer {
+        _ = linux.sigaction(.INT, &sa_dfl, null);
+        _ = linux.sigaction(.TERM, &sa_dfl, null);
+    }
     try srv.run(&stop_flag);
 }
 

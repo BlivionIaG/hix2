@@ -62,6 +62,8 @@ pub const EngineBackend = struct {
         snapshotMetrics: *const fn (ptr: *const anyopaque) api.EngineMetricsSnapshot,
         modelInfo: *const fn (ptr: *const anyopaque) ModelInfo,
         clearRadixCache: *const fn (ptr: *anyopaque) void,
+        formatProfileJson: ?*const fn (ptr: *const anyopaque, allocator: std.mem.Allocator) anyerror!?[]u8 = null,
+        profSessionOpaque: ?*const fn (ptr: *const anyopaque) ?*anyopaque = null,
     };
 
     pub fn enqueue(
@@ -102,9 +104,19 @@ pub const EngineBackend = struct {
         self.vtable.clearRadixCache(self.ptr);
     }
 
+    pub fn formatProfileJson(self: EngineBackend, allocator: std.mem.Allocator) !?[]u8 {
+        if (self.vtable.formatProfileJson) |f| return f(self.ptr, allocator);
+        return null;
+    }
+
+    pub fn profSessionOpaque(self: EngineBackend) ?*anyopaque {
+        if (self.vtable.profSessionOpaque) |f| return f(self.ptr);
+        return null;
+    }
+
     /// Generates an `EngineBackend` vtable shim for any engine type `T` implementing
     /// `enqueue`, `cancelRequest`, `step`, `takeDeltas`, `hasActiveWork`,
-    /// `snapshotMetrics`, `modelInfo`, and `clearRadixCache`.
+    /// `snapshotMetrics`, `modelInfo`, and `clearRadixCache` (plus optional profiling hooks).
     pub fn from(comptime T: type, ptr: *T) EngineBackend {
         const Shim = struct {
             fn sEnqueue(p: *anyopaque, prompt_tokens: []const u32, images: []mm.DecodedImage, sampling: api.SamplingParams, eos_token_id: ?u32) anyerror!u64 {
@@ -131,6 +143,18 @@ pub const EngineBackend = struct {
             fn sClearRadixCache(p: *anyopaque) void {
                 @as(*T, @ptrCast(@alignCast(p))).clearRadixCache();
             }
+            fn sFormatProfileJson(p: *const anyopaque, allocator: std.mem.Allocator) anyerror!?[]u8 {
+                if (comptime @hasDecl(T, "formatProfileJson")) {
+                    return @as(*const T, @ptrCast(@alignCast(p))).formatProfileJson(allocator);
+                }
+                return null;
+            }
+            fn sProfSessionOpaque(p: *const anyopaque) ?*anyopaque {
+                if (comptime @hasDecl(T, "profSessionOpaque")) {
+                    return @as(*const T, @ptrCast(@alignCast(p))).profSessionOpaque();
+                }
+                return null;
+            }
             const vtable = VTable{
                 .enqueue = sEnqueue,
                 .cancelRequest = sCancelRequest,
@@ -140,6 +164,8 @@ pub const EngineBackend = struct {
                 .snapshotMetrics = sSnapshotMetrics,
                 .modelInfo = sModelInfo,
                 .clearRadixCache = sClearRadixCache,
+                .formatProfileJson = sFormatProfileJson,
+                .profSessionOpaque = sProfSessionOpaque,
             };
         };
         return .{ .ptr = ptr, .vtable = &Shim.vtable };

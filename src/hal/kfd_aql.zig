@@ -565,6 +565,7 @@ pub const KfdAql = struct {
         .beginGraphCapture = beginGraphCapture,
         .endGraphCapture = endGraphCapture,
         .replayGraph = replayGraph,
+        .replayGraphPhases = replayGraphPhases,
         .setQueueProfiling = setQueueProfiling,
         .getClockCounters = getClockCounters,
         .readSignalTs = readSignalTs,
@@ -1422,6 +1423,16 @@ pub const KfdAql = struct {
         graph: *const hal.AqlGraph,
         signal: ?*hal.Signal,
     ) hal.Error!void {
+        return replayGraphPhases(ctx, q_handle, graph, signal, &.{});
+    }
+
+    fn replayGraphPhases(
+        ctx: *anyopaque,
+        q_handle: hal.QueueHandle,
+        graph: *const hal.AqlGraph,
+        signal: ?*hal.Signal,
+        phase_patches: []const hal.PhaseSignalPatch,
+    ) hal.Error!void {
         const self = fromCtx(ctx);
         if (q_handle.idx >= self.queues.items.len) return error.InvalidGpu;
         const q = &(self.queues.items[q_handle.idx] orelse return error.InvalidGpu);
@@ -1446,6 +1457,7 @@ pub const KfdAql = struct {
 
         const ring_pkts: [*]AqlDispatchPacket = @ptrCast(@alignCast(q.ring_buf.host_ptr.?));
         const base_idx = q.write_idx;
+        var patch_i: usize = 0;
         for (graph.packets.items, 0..) |raw_pkt, i| {
             const slot: usize = @intCast((base_idx + i) & (QUEUE_PACKETS - 1));
             const dst_bytes: [*]u8 = @ptrCast(&ring_pkts[slot]);
@@ -1456,10 +1468,23 @@ pub const KfdAql = struct {
                 hdr &= ~(@as(u16, 3) << HSA_PACKET_HEADER_SCACQUIRE_SHIFT);
                 hdr |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCACQUIRE_SHIFT;
             }
-            if (i + 1 == n_pkts and signal != null and !need_trailing_barrier) {
+            const is_end_sig_pkt = (i + 1 == n_pkts and signal != null and !need_trailing_barrier);
+            if (is_end_sig_pkt) {
                 hdr &= ~(@as(u16, 3) << HSA_PACKET_HEADER_SCRELEASE_SHIFT);
                 hdr |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
                 ring_pkts[slot].completion_signal = signal.?.handle_va;
+            } else if (phase_patches.len > 0) {
+                while (patch_i < phase_patches.len and phase_patches[patch_i].pkt_idx < i) : (patch_i += 1) {}
+                if (patch_i < phase_patches.len and phase_patches[patch_i].pkt_idx == i) {
+                    const p_sig = phase_patches[patch_i].signal;
+                    if (p_sig.host_ptr) |hp| {
+                        @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(hp))), 1, .release);
+                    }
+                    hdr &= ~(@as(u16, 3) << HSA_PACKET_HEADER_SCRELEASE_SHIFT);
+                    hdr |= HSA_FENCE_SCOPE_AGENT << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
+                    ring_pkts[slot].completion_signal = p_sig.handle_va;
+                    patch_i += 1;
+                }
             }
             @atomicStore(u16, &ring_pkts[slot].header, hdr, .release);
         }

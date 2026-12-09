@@ -174,6 +174,9 @@ pub fn main(init: std.process.Init) !void {
     var arg_it = std.process.Args.iterate(init.minimal.args);
     _ = arg_it.next(); // argv[0]
     try cli_args.applyArgs(&cli, &arg_it, out);
+    if (cli.prof_mode != .off) {
+        @import("sched/prof.zig").setCliProfMode(cli.prof_mode);
+    }
     if (cli.show_help) {
         try cli_args.printUsage(cli.command, out);
         return;

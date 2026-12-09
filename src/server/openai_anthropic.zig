@@ -13,6 +13,7 @@ pub const RouteKind = enum {
     health,
     models,
     metrics,
+    debug_profile,
     completions,
     chat_completions,
     anthropic_messages,
@@ -75,6 +76,7 @@ pub fn matchRoute(method: []const u8, target: []const u8) RouteKind {
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/health")) return .health;
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/models")) return .models;
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/metrics")) return .metrics;
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/debug/profile")) return .debug_profile;
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/completions")) return .completions;
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/chat/completions")) return .chat_completions;
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/messages")) return .anthropic_messages;
@@ -452,7 +454,7 @@ pub fn parseApiRequestWithOpts(
 
     var sampling = SamplingParams{ .seed = 0x1234_5678_9ABC_DEF0 };
     var include_usage = false;
-    if (route == .health or route == .models or route == .metrics or route == .not_found or body.len == 0) {
+    if (route == .health or route == .models or route == .metrics or route == .debug_profile or route == .not_found or body.len == 0) {
         return .{
             .allocator = allocator,
             .route = route,
@@ -1110,6 +1112,8 @@ test "Prometheus /metrics, error JSON formatting, and video_url frame-list parsi
 
     try std.testing.expectEqual(RouteKind.metrics, matchRoute("GET", "/metrics"));
     try std.testing.expectEqual(RouteKind.metrics, matchRoute("GET", "/metrics?format=prom"));
+    try std.testing.expectEqual(RouteKind.debug_profile, matchRoute("GET", "/debug/profile"));
+    try std.testing.expectEqual(RouteKind.not_found, matchRoute("POST", "/debug/profile"));
 
     const prom = try formatPrometheusMetrics(allocator, .{
         .engine = .{

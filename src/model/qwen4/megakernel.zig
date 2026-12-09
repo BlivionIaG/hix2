@@ -547,6 +547,7 @@ pub const Qwen4MegaWorker = struct {
         if (self.profile_enabled) {
             @memset(self.pkt_buf.host_ptr.?[256..512], 0);
         }
+        self.steps_executed = 0;
         try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice);
         try self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice);
         self.next_seq = 1;

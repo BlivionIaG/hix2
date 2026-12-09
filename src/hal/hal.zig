@@ -54,6 +54,11 @@ pub const SignalTimestamps = struct {
     end_ts: u64 = 0,
 };
 
+pub const PhaseSignalPatch = struct {
+    pkt_idx: u32,
+    signal: *Signal,
+};
+
 pub const GpuBuf = struct {
     va: u64,
     size: u64,
@@ -190,6 +195,7 @@ pub const DeviceHAL = struct {
         beginGraphCapture: *const fn (ctx: *anyopaque, q: QueueHandle, graph: *AqlGraph) Error!void,
         endGraphCapture: *const fn (ctx: *anyopaque, q: QueueHandle) Error!void,
         replayGraph: *const fn (ctx: *anyopaque, q: QueueHandle, graph: *const AqlGraph, signal: ?*Signal) Error!void,
+        replayGraphPhases: ?*const fn (ctx: *anyopaque, q: QueueHandle, graph: *const AqlGraph, signal: ?*Signal, phase_patches: []const PhaseSignalPatch) Error!void = null,
         setQueueProfiling: ?*const fn (ctx: *anyopaque, q: QueueHandle, enable: bool) void = null,
         getClockCounters: ?*const fn (ctx: *anyopaque, dev: u32) Error!ClockCounters = null,
         readSignalTs: ?*const fn (ctx: *anyopaque, sig: *const Signal) SignalTimestamps = null,
@@ -383,6 +389,20 @@ pub const DeviceHAL = struct {
         return self.vtable.endGraphCapture(self.ctx, q);
     }
     pub fn replayGraph(self: DeviceHAL, q: QueueHandle, graph: *const AqlGraph, signal: ?*Signal) Error!void {
+        return self.vtable.replayGraph(self.ctx, q, graph, signal);
+    }
+    pub fn replayGraphPhases(
+        self: DeviceHAL,
+        q: QueueHandle,
+        graph: *const AqlGraph,
+        signal: ?*Signal,
+        phase_patches: []const PhaseSignalPatch,
+    ) Error!void {
+        if (phase_patches.len > 0) {
+            if (self.vtable.replayGraphPhases) |f| {
+                return f(self.ctx, q, graph, signal, phase_patches);
+            }
+        }
         return self.vtable.replayGraph(self.ctx, q, graph, signal);
     }
     pub fn setQueueProfiling(self: DeviceHAL, q: QueueHandle, enable: bool) void {

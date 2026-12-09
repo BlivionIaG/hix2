@@ -86,6 +86,8 @@ pub const Qwen4Engine = struct {
     total_prefill_tokens_saved: u64 = 0,
     total_prefill_tokens_computed: u64 = 0,
     total_decode_steps: u64 = 0,
+    total_megakernel_steps: u64 = 0,
+    total_ragged_steps: u64 = 0,
     total_preemptions: u64 = 0,
     total_radix_evictions: u64 = 0,
     total_kv_offload_demotions: u64 = 0,
@@ -636,36 +638,8 @@ pub const Qwen4Engine = struct {
         const prof_mode = prof_mod.parseProfModeEnv();
         if (prof_mode != .off) {
             if (prof_mod.ProfSession.init(allocator, device, q, prof_mode)) |p| {
-                p.mem.vram_weights_bytes = eng.w.weights_arena.offset;
-                p.mem.vram_state_bytes = eng.state_arena.offset;
-                p.mem.vram_scratch_bytes = eng.scratch_arena.offset;
-                if (eng.kv_pager) |*kp| {
-                    var kv_b: u64 = 0;
-                    for (kp.kv_pool_slices) |s| kv_b += s.size;
-                    p.mem.vram_kv_bytes = kv_b;
-                }
-                if (eng.qsa_ws) |*ws| {
-                    if (ws.pool.vram_buf) |vb| p.mem.vram_qsa_ws_bytes = vb.size;
-                }
-                if (eng.w.expert_pager) |*ep| {
-                    for (ep.core.layers) |lp| {
-                        if (lp.pool.vram_buf) |vb| p.mem.vram_moe_offload_bytes += vb.size;
-                    }
-                }
-                if (eng.ple_worker.use_async) {
-                    p.mem.gtt_ple_stage_bytes = eng.ple_worker.ple_stage_bufs[0].size + eng.ple_worker.ple_stage_bufs[1].size;
-                }
-                for (eng.step_io_bufs) |ob| {
-                    if (ob) |b| p.mem.gtt_step_io_bytes += b.size;
-                }
-                if (eng.kv_offload) |*kvo| {
-                    if (kvo.ram_buf) |rb| p.mem.gtt_kv_offload_bytes = rb.size;
-                    p.mem.disk_spill_bytes = kvo.stats.bytes_disk_write;
-                }
-                if (eng.w.ple_storage == .ram) {
-                    p.mem.ram_ple_bytes = eng.w.ple_total_bytes;
-                }
                 eng.prof = p;
+                eng.syncProfMem();
             } else |_| {}
         }
         return eng;
@@ -1615,7 +1589,8 @@ pub const Qwen4Engine = struct {
                 .eos_token_id = sl.eos_token_id,
                 .swapped = sw,
             });
-            sl.in_use = false;
+        if (self.prof) |p| p.onPreempt(sl.req_id);
+        sl.in_use = false;
             sl.req_id = 0;
             sl.prompt_len = 0;
             sl.processed_pos = 0;
@@ -1653,6 +1628,7 @@ pub const Qwen4Engine = struct {
         sl.rope_delta = 0;
         self.freeSequenceAllRanks(sl.slot_idx);
         sl.history.clearRetainingCapacity();
+        if (self.prof) |p| p.onPreempt(sl.req_id);
         sl.in_use = false;
         sl.req_id = 0;
         sl.prompt_len = 0;
@@ -2132,6 +2108,9 @@ pub const Qwen4Engine = struct {
         var ts0: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts0);
         try self.forwardBatch(self.batch_items[0..n_batch], self.host_batch_out_toks[0..n_batch]);
+        if (n_decode > 0 and pf_toks_this_step > 0) {
+            self.total_ragged_steps += 1;
+        }
         var ts1: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts1);
         const step_ns: i128 = (@as(i128, ts1.sec) - @as(i128, ts0.sec)) * 1_000_000_000 +
@@ -2177,16 +2156,102 @@ pub const Qwen4Engine = struct {
             }
         }
         var any_active = self.waiting.items.len > 0;
-        if (!any_active) {
-            for (self.slots) |sl| {
-                if (sl.in_use) {
-                    any_active = true;
-                    break;
+        for (self.slots) |sl| {
+            if (sl.in_use) {
+                any_active = true;
+                if (self.prof) |p| {
+                    const r_blks = if (sl.cached_prefix_len > 0) (sl.cached_prefix_len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE else 0;
+                    p.onReqContext(sl.req_id, sl.prompt_len + sl.generated_count, r_blks);
                 }
             }
         }
+        if (self.prof != null) self.syncProfMem();
         if (!any_active) self.stopMegaWorker();
         return true;
+    }
+
+    pub fn syncProfMem(self: *Qwen4Engine) void {
+        const p = self.prof orelse return;
+        var m = prof_mod.SubsystemMem{
+            .vram_weights_bytes = self.w.weights_arena.offset,
+            .vram_state_bytes = self.state_arena.offset,
+            .vram_scratch_bytes = self.scratch_arena.offset,
+            .vram_aql_graph_bytes = self.graph_cache.totalVramBytes(),
+        };
+        for (self.peer_ranks) |*pr| {
+            m.vram_weights_bytes += pr.w.weights_arena.offset;
+            m.vram_state_bytes += pr.state_arena.offset;
+            m.vram_scratch_bytes += pr.scratch_arena.offset;
+            m.vram_aql_graph_bytes += pr.graph_cache.totalVramBytes();
+        }
+        var active_blks: usize = 0;
+        for (self.slots) |sl| {
+            if (sl.in_use and sl.processed_pos > 0) {
+                active_blks += (sl.processed_pos + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+            }
+        }
+        if (self.kv_pager) |*kp| {
+            var kv_b: u64 = 0;
+            for (kp.kv_pool_slices) |s| kv_b += s.size;
+            for (self.peer_ranks) |*pr| {
+                if (pr.kv_pager) |*pkp| {
+                    for (pkp.kv_pool_slices) |s| kv_b += s.size;
+                }
+            }
+            m.vram_kv_bytes = kv_b;
+            const tot_b = @max(@as(usize, 1), kp.blocks_per_layer);
+            const free_b = @min(kp.freeBlocksRemaining(0), tot_b);
+            const used_b = tot_b -| free_b;
+            const act_b = @min(active_blks, used_b);
+            const radix_b = used_b -| act_b;
+            m.vram_kv_free_bytes = (kv_b * free_b) / tot_b;
+            m.vram_kv_active_bytes = (kv_b * act_b) / tot_b;
+            m.vram_kv_radix_bytes = (kv_b * radix_b) / tot_b;
+        }
+        if (self.qsa_ws) |*ws| {
+            if (ws.pool.vram_buf) |vb| m.vram_qsa_ws_bytes = vb.size;
+        }
+        if (self.w.expert_pager) |*ep| {
+            for (ep.core.layers) |lp| {
+                if (lp.pool.vram_buf) |vb| m.vram_moe_offload_bytes += vb.size;
+            }
+        }
+        if (self.ple_worker.use_async) {
+            m.gtt_ple_stage_bytes = self.ple_worker.ple_stage_bufs[0].size + self.ple_worker.ple_stage_bufs[1].size;
+        }
+        for (self.step_io_bufs) |ob| {
+            if (ob) |b| m.gtt_step_io_bytes += b.size;
+        }
+        if (self.kv_offload) |*kvo| {
+            if (kvo.ram_buf) |rb| m.gtt_kv_offload_bytes += rb.size;
+            m.disk_spill_bytes += kvo.stats.bytes_disk_write;
+        }
+        for (self.peer_ranks) |*pr| {
+            if (pr.kv_offload) |*pkvo| {
+                if (pkvo.ram_buf) |rb| m.gtt_kv_offload_bytes += rb.size;
+                m.disk_spill_bytes += pkvo.stats.bytes_disk_write;
+            }
+        }
+        if (self.w.ple_storage == .ram) {
+            m.ram_ple_bytes = self.w.ple_total_bytes;
+        }
+        for (self.snaps) |sn| {
+            if (sn.used and !sn.in_vram) {
+                inline for (.{ sn.snap.ple_states, sn.snap.gdn_cstates, sn.snap.gdn_rstates, sn.snap.qsa_rings, sn.snap.qsa_comps }) |arr| {
+                    for (arr) |buf| m.ram_radix_snap_bytes += buf.len;
+                }
+            }
+        }
+        p.updateMem(m);
+    }
+
+    pub fn formatProfileJson(self: *const Qwen4Engine, allocator: std.mem.Allocator) !?[]u8 {
+        const p = self.prof orelse return null;
+        return try p.formatJsonAlloc(allocator);
+    }
+
+    pub fn profSessionOpaque(self: *const Qwen4Engine) ?*anyopaque {
+        return if (self.prof) |p| @ptrCast(p) else null;
     }
 
     fn recordGeneratedToken(self: *Qwen4Engine, sl: *types.Qwen4SeqSlot, tok: u32) !void {
@@ -2253,8 +2318,10 @@ pub const Qwen4Engine = struct {
             .total_prefill_tokens_saved = self.total_prefill_tokens_saved,
             .total_prefill_tokens_computed = self.total_prefill_tokens_computed,
             .total_decode_steps = self.total_decode_steps,
+            .total_megakernel_steps = self.total_megakernel_steps,
             .total_preemptions = self.total_preemptions,
             .total_radix_evictions = self.total_radix_evictions,
+            .total_ragged_steps = self.total_ragged_steps,
             .total_requests_completed = self.total_requests_completed,
             .total_requests_cancelled = self.total_requests_cancelled,
         };
