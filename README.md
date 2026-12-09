@@ -93,9 +93,11 @@ Verified with `0B` register scratch, `0 ms` KFD evictions, and no ROCm libraries
 
 | Workload | V620 (`gfx1030`) | RX 7900 XTX (`gfx1100`) | Notes |
 |---|---:|---:|---|
-| **Qwen4-35B-A3B (`4bpw`)** decode `c=1` (`T=0`) | **`84.78 tok/s`** (`11.80 ms/tok`) | **`150.37 tok/s`** (`6.65 ms/tok`) | PR #64 megakernel, `0/34` diffs (`main`: `62.07` / `83.18`) |
-| **Qwen4-35B-A3B (`4bpw`)** serve `c=2 / c=4` | **`102.5 / 158.7 tok/s`** | **`150.7 / 245.2 tok/s`** | PR #64 batched decode |
-| **Qwen4-35B-A3B (`4bpw`)** decode `int8` KV `T=0` | `57.55` (`4K`) / `52.56 tok/s` (`98K`) | `76.79` (`4K`) / `69.49 tok/s` (`98K`) | `main`, `0/34` diffs |
+| **Qwen4-35B-A3B (`HI2 v5 4bpw`)** decode `c=1` (`T=0`) | **`88.1 tok/s`** (`11.35 ms/tok`) | **`161.2 tok/s`** (`6.20 ms/tok`) | `PR #73` (`f15815c`), `0/34` diffs, `evicted=0 ms` (pre-#64: `62.07` / `83.18`) |
+| **Qwen4-35B-A3B (`4bpw`)** cold prefill `4K / 16K / 32K` | **`2,388 / 2,210 / 2,144 tok/s`** (`1.67s / 7.19s / 14.84s` TTFT) | **`4,295 / 3,938 / 3,782 tok/s`** (`0.93s / 4.04s / 8.41s` TTFT) | `int8` KV, `+65–75%` vs pre-Wave-1 (`V620`) |
+| **Qwen4-35B-A3B (`4bpw`)** warm Radix `16K` | **`0.175s` TTFT** (`92,034 tok/s` eff) | **`0.106s` TTFT** (`152,278 tok/s` eff) | `15,872+256` tokens, `int8` KV |
+| **Qwen4-35B-A3B (`4bpw`)** serve `warm4k c=2 / c=4` | **`108.0 / 175.8 tok/s`** | **`182.0 / 289.0 tok/s`** | `int8` KV, `2dec_4k+1cold_4k stalls=0` |
+| **Qwen4-35B-A3B (`4bpw`)** decode `int8` KV `4K / 98K` | `57.55` / `52.56 tok/s` | `76.79` / `69.49 tok/s` | pre-#64 baseline (`T=0`), `0/34` diffs |
 | **Inkling-2-Mini (`3.5bpw`)** decode `L=512` `T=0.7` | `56.71 tok/s` | `97.75 tok/s` | `42.03` / `64.04 tok/s` at `98K` `int8` KV |
 | **Inkling-2-Mini (`3.5bpw`)** `TP=1 / 2 / 4` `2K` | `44.2` / `52.1` / `57.8 tok/s` | — | `24.1` / `13.0` / `7.4 GiB` per GPU |
 | **Inkling-2-Mini** `128K` shared-prefix `c=8` | `66.30 tok/s` `fp16` / `65.15` `i8` | `75.77 tok/s` `fp16` / `74.55` `i8` | L3 multi-query attention |
