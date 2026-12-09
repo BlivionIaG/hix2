@@ -8,6 +8,8 @@ The engine removes Python, PyTorch, HIP-CLR, `rocBLAS`, `RCCL`, and Triton from 
 
 ## 1. System Overview
 
+The one-page component map (adapters, watchdog, weight loader, caches, speculator, media path) is embedded in the [project README](../README.md#architecture) and available full size as [docs/assets/hix2-architecture-light.svg](assets/hix2-architecture-light.svg).
+
 ```mermaid
 flowchart LR
     Client["OpenAI or Anthropic Client"] -->|"HTTP or SSE"| Server["io_uring HTTP Server"]
