@@ -277,8 +277,25 @@ struct Hix2V5SplitKReduceArgs {
     uint32_t pad;
 };
 
+struct Hix2V5GemvA8ConvSiluArgs {
+    uint64_t x_i8_va;
+    uint64_t x_sc_va;
+    uint64_t desc_va;
+    uint64_t out_va;
+    uint64_t conv_w_va;
+    uint64_t conv_state_vas[4];
+    uint32_t m_tokens;
+    uint32_t out_stride;
+    uint32_t kernel_size;
+    uint32_t update_state;
+    uint32_t use_slc;
+    uint32_t batched_slots;
+};
+
 #ifdef __cplusplus
 }
+
+static_assert(sizeof(struct Hix2V5GemvA8ConvSiluArgs) == 96, "Hix2V5GemvA8ConvSiluArgs size");
 #endif
 
 #endif /* HIX2_QUANT_ABI_H */

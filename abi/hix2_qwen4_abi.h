@@ -10,6 +10,7 @@ extern "C" {
 #define HIX2_QWEN4_HC_COUNT          4u
 #define HIX2_QWEN4_OUTPUT_GATE_SIG   0u
 #define HIX2_QWEN4_OUTPUT_GATE_SILU  1u
+#define HIX2_QWEN4_GDN_MAX_BATCH     4u
 
 #define HIX2_QWEN4_VIT_EPI_F16            0u
 #define HIX2_QWEN4_VIT_EPI_F16_BIAS       1u
@@ -149,6 +150,18 @@ struct Hix2Qwen4PleConvAddArgs {
     uint32_t dilation;
     uint32_t update_state;
     uint32_t pad;
+};
+
+struct Hix2Qwen4PleKvProjArgs {
+    uint64_t x_va;
+    uint64_t key_w_va;
+    uint64_t val_w_va;
+    uint64_t key_out_va;
+    uint64_t val_out_va;
+    uint32_t m_tokens;
+    uint32_t key_rows;
+    uint32_t val_rows;
+    uint32_t k_cols;
 };
 
 struct Hix2Qwen4GdnConvSiluArgs {
@@ -446,6 +459,54 @@ struct Hix2Qwen4GdnNormGateFwhtArgs {
     uint32_t pad;
 };
 
+struct Hix2Qwen4GdnRecurrenceBatchedArgs {
+    uint64_t qkv_va;
+    uint64_t a_va;
+    uint64_t b_va;
+    uint64_t a_log_va;
+    uint64_t dt_bias_va;
+    uint64_t y_raw_va;
+    uint64_t state_io_vas[HIX2_QWEN4_GDN_MAX_BATCH];
+    uint32_t tok_offs[HIX2_QWEN4_GDN_MAX_BATCH];
+    uint32_t m_tokens[HIX2_QWEN4_GDN_MAX_BATCH];
+    uint32_t batch_count;
+    uint32_t num_k_heads;
+    uint32_t num_v_heads;
+    uint32_t head_dim;
+    uint32_t update_state;
+    float eps;
+    float q_scale;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4GdnRecNormGateFwhtArgs {
+    uint64_t qkv_va;
+    uint64_t a_va;
+    uint64_t b_va;
+    uint64_t a_log_va;
+    uint64_t dt_bias_va;
+    uint64_t y_raw_va;
+    uint64_t z_va;
+    uint64_t norm_w_va;
+    uint64_t inv_col_scale_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint64_t arrive_ctr_va;
+    uint64_t state_io_vas[HIX2_QWEN4_GDN_MAX_BATCH];
+    uint32_t tok_offs[HIX2_QWEN4_GDN_MAX_BATCH];
+    uint32_t m_tokens[HIX2_QWEN4_GDN_MAX_BATCH];
+    uint32_t batch_count;
+    uint32_t num_k_heads;
+    uint32_t num_v_heads;
+    uint32_t head_dim;
+    uint32_t update_state;
+    uint32_t output_gate_type;
+    uint32_t col_off;
+    uint32_t seed;
+    float eps;
+    float q_scale;
+};
+
 struct Hix2Qwen4QsaAttnSplitArgs {
     uint64_t q_va;
     uint64_t kv_pool_va;
@@ -739,6 +800,7 @@ static_assert(sizeof(struct Hix2Qwen4HcGateMixArgs) == 40, "Hix2Qwen4HcGateMixAr
 static_assert(sizeof(struct Hix2Qwen4HcCombineArgs) == 40, "Hix2Qwen4HcCombineArgs size");
 static_assert(sizeof(struct Hix2Qwen4PleGateArgs) == 80, "Hix2Qwen4PleGateArgs size");
 static_assert(sizeof(struct Hix2Qwen4PleConvAddArgs) == 64, "Hix2Qwen4PleConvAddArgs size");
+static_assert(sizeof(struct Hix2Qwen4PleKvProjArgs) == 56, "Hix2Qwen4PleKvProjArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnConvSiluArgs) == 40, "Hix2Qwen4GdnConvSiluArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnStepArgs) == 104, "Hix2Qwen4GdnStepArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaPrepArgs) == 128, "Hix2Qwen4QsaPrepArgs size");
@@ -754,6 +816,8 @@ static_assert(sizeof(struct Hix2Qwen4MoeHcCombineArgs) == 80, "Hix2Qwen4MoeHcCom
 static_assert(sizeof(struct Hix2Qwen4GdnRecurrenceArgs) == 88, "Hix2Qwen4GdnRecurrenceArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnNormGateArgs) == 56, "Hix2Qwen4GdnNormGateArgs size");
 static_assert(sizeof(struct Hix2Qwen4GdnNormGateFwhtArgs) == 80, "Hix2Qwen4GdnNormGateFwhtArgs size");
+static_assert(sizeof(struct Hix2Qwen4GdnRecurrenceBatchedArgs) == 144, "Hix2Qwen4GdnRecurrenceBatchedArgs size");
+static_assert(sizeof(struct Hix2Qwen4GdnRecNormGateFwhtArgs) == 200, "Hix2Qwen4GdnRecNormGateFwhtArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaAttnSplitArgs) == 112, "Hix2Qwen4QsaAttnSplitArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaAttnReduceArgs) == 48, "Hix2Qwen4QsaAttnReduceArgs size");
 static_assert(sizeof(struct Hix2Qwen4QsaTailWarmupArgs) == 56, "Hix2Qwen4QsaTailWarmupArgs size");

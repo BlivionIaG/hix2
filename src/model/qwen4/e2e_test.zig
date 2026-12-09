@@ -1269,8 +1269,14 @@ pub fn runRealQwen4SuiteTp(
     }
 
     const vocab: usize = eng.w.mc.vocab_size;
-    const gen_n: usize = 16;
-    var gen1: [16]u32 = undefined;
+    var gen_n: usize = 16;
+    if (std.c.getenv("HIX2_QWEN4_GEN_TOKENS")) |raw| {
+        if (std.fmt.parseInt(usize, std.mem.sliceTo(raw, 0), 10)) |v| {
+            if (v >= 4 and v <= 1024) gen_n = v;
+        } else |_| {}
+    }
+    const gen1 = try allocator.alloc(u32, gen_n);
+    defer allocator.free(gen1);
 
     // 1. Single-pass prefill + 16 greedy decode steps on slot 0
     const sl0 = &eng.slots[0];
@@ -1300,10 +1306,10 @@ pub fn runRealQwen4SuiteTp(
     const ms_per_tok: f64 = dc_ms / @as(f64, @floatFromInt(gen_n - 1));
     const tok_s: f64 = 1000.0 / ms_per_tok;
 
-    const dec_gen1: ?[]u8 = if (opt_tok) |*tok| try tok.decode(allocator, &gen1, false) else null;
+    const dec_gen1: ?[]u8 = if (opt_tok) |*tok| try tok.decode(allocator, gen1, false) else null;
     defer if (dec_gen1) |d| allocator.free(d);
-    try out.print("[PASS] real_qwen4_gen (16 tok, prefill={d:.2} ms, decode={d:.2} ms/tok {d:.2} tok/s): ids=[", .{
-        pf_ms, ms_per_tok, tok_s,
+    try out.print("[PASS] real_qwen4_gen ({d} tok, prefill={d:.2} ms, decode={d:.2} ms/tok {d:.2} tok/s): ids=[", .{
+        gen_n, pf_ms, ms_per_tok, tok_s,
     });
     for (gen1, 0..) |tid, i| {
         if (i > 0) try out.print(",", .{});

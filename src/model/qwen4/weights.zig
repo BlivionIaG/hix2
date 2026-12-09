@@ -1620,6 +1620,7 @@ pub fn initRankResources(
         .gdn_b = try scratch_arena.alloc(max_m * h_v * 2, 256),
         .gdn_out = try scratch_arena.alloc(max_m * vdim * 2, 256),
         .gdn_y_raw = try scratch_arena.alloc(max_m * vdim * 4, 256),
+        .gdn_arrive_ctr = try scratch_arena.alloc(64, 256),
         .qsa_q_gate = try scratch_arena.alloc(max_m * h_q * 2 * D * 2, 256),
         .qsa_k = try scratch_arena.alloc(max_m * h_kv * D * 2, 256),
         .qsa_v = try scratch_arena.alloc(max_m * h_kv * D * 2, 256),
@@ -1661,6 +1662,7 @@ pub fn initRankResources(
         .pred_rids = try scratch_arena.alloc(@max(top_k, 8) * 4, 256),
         .pred_rwts = try scratch_arena.alloc(@max(top_k, 8) * 4, 256),
     };
+    try scratch_arena.zeroSlice(allocator, device, scratch.gdn_arrive_ctr);
 
     return .{
         .state_arena = state_arena,
