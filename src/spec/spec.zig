@@ -466,6 +466,23 @@ test "spec AdaptiveSpecSchedule recovers via cooldown and request reset" {
     try std.testing.expectEqual(@as(u32, 0), sched.selectK(1));
     sched.resetForRequest();
     try std.testing.expect(sched.selectK(1) >= 4);
+
+    // 1-step MTP mode (max_draft = 1): selects K=1 until EMA drops below min_ema,
+    // then cools down and re-probes.
+    var mtp_sched = AdaptiveSpecSchedule{
+        .max_draft = 1,
+        .ema_accept = 0.70,
+        .initial_ema = 0.70,
+        .min_ema = 0.35,
+        .cooldown_interval = 4,
+        .probe_k = 1,
+    };
+    try std.testing.expectEqual(@as(u32, 1), mtp_sched.selectK(1));
+    try std.testing.expectEqual(@as(u32, 1), mtp_sched.selectK(2));
+    for (0..25) |_| mtp_sched.observe(0, 1);
+    try std.testing.expectEqual(@as(u32, 0), mtp_sched.selectK(1));
+    for (0..3) |_| try std.testing.expectEqual(@as(u32, 0), mtp_sched.stepSelectK(1));
+    try std.testing.expectEqual(@as(u32, 1), mtp_sched.stepSelectK(1));
 }
 
 test "spec verifyGreedy and verifyStochasticF32WithScratch preserve target distribution" {

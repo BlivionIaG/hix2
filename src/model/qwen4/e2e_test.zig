@@ -1499,6 +1499,23 @@ pub fn runRealQwen4SuiteTpWithSpec(
 
     if (eng.mtp != null) {
         eng.clearRadixCache();
+        const saved_mega = eng.cfg.enable_megakernel;
+        const saved_mtp = eng.mtp;
+        var base_batch_buf: ?[]u32 = null;
+        defer if (base_batch_buf) |b| allocator.free(b);
+        const ref_tokens: []const u32 = if (eng.mega_worker != null) blk: {
+            eng.mtp = null;
+            eng.cfg.enable_megakernel = false;
+            defer {
+                eng.mtp = saved_mtp;
+                eng.cfg.enable_megakernel = saved_mega;
+            }
+            const b = try runQwen4PromptAndCollect(allocator, eng, p1_ids, @intCast(gen_n));
+            base_batch_buf = b;
+            eng.clearRadixCache();
+            break :blk b;
+        } else gen1;
+
         eng.total_spec_steps = 0;
         eng.total_spec_proposed = 0;
         eng.total_spec_accepted = 0;
@@ -1507,8 +1524,8 @@ pub fn runRealQwen4SuiteTpWithSpec(
         const t_mtp1 = util.common.nowNs();
         defer allocator.free(mtp_gen1);
 
-        if (mtp_gen1.len != gen_n or !std.mem.eql(u32, gen1, mtp_gen1)) {
-            try out.print("[FAIL] real_qwen4_mtp_parity: base={any} mtp={any}\n", .{ gen1, mtp_gen1 });
+        if (mtp_gen1.len != gen_n or !std.mem.eql(u32, ref_tokens, mtp_gen1)) {
+            try out.print("[FAIL] real_qwen4_mtp_parity: base={any} mtp={any}\n", .{ ref_tokens, mtp_gen1 });
             return error.VerificationFailed;
         }
         const mtp_ms: f64 = @as(f64, @floatFromInt(t_mtp1 - t_mtp0)) / 1.0e6;

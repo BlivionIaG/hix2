@@ -27,11 +27,11 @@ pub const MtpSlotState = struct {
     first_draft_tok: u32 = 0,
     last_req_id: u64 = 0,
     sched: spec.AdaptiveSpecSchedule = .{
-        .max_draft = 3,
+        .max_draft = 1,
         .ema_accept = 0.70,
         .initial_ema = 0.70,
         .decay = 0.85,
-        .min_ema = 0.25,
+        .min_ema = 0.35,
         .cooldown_interval = 32,
         .probe_k = 1,
     },
@@ -334,6 +334,7 @@ pub const MtpRuntime = struct {
     draft_logits_host: []f32 = &.{},
     target_logits_host: []f32 = &.{},
     prng_state: u64 = 0x51A7_E9F1_23C4_8B07,
+    prof_mtp: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, engine: anytype) !MtpRuntime {
         const w: usize = @intCast(engine.tp_world);
@@ -359,12 +360,22 @@ pub const MtpRuntime = struct {
 
         const n_slots = @max(@as(usize, 1), engine.slots.len);
         const slots = try allocator.alloc(MtpSlotState, n_slots);
-        for (slots) |*sl| sl.* = .{};
+        var max_draft_eff: u32 = 1;
+        if (std.c.getenv("HIX2_MTP_MAX_DRAFT")) |raw_md| {
+            const parsed = std.fmt.parseInt(u32, std.mem.sliceTo(raw_md, 0), 10) catch 1;
+            max_draft_eff = @min(@as(u32, MAX_MTP_DRAFT), @max(@as(u32, 1), parsed));
+        }
+        for (slots) |*sl| {
+            sl.* = .{};
+            sl.sched.max_draft = max_draft_eff;
+        }
+        const prof_mtp = (std.c.getenv("HIX2_MTP_PROF") != null);
 
         return .{
             .allocator = allocator,
             .ranks = ranks,
             .slots = slots,
+            .prof_mtp = prof_mtp,
         };
     }
 
@@ -1241,12 +1252,7 @@ pub const MtpRuntime = struct {
                 n_toks * HCH * 2,
                 q_pipe,
             );
-            try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
             vas[r] = rr.target_s_stage.va;
-        }
-        for (0..w) |r| {
-            const rk = engine.rankAt(r);
-            try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
         }
         return vas;
     }
@@ -1368,6 +1374,8 @@ pub const MtpRuntime = struct {
         const vocab_size: usize = @intCast(engine.w.mc.vocab_size);
         const is_stoch = (sl.sampling.temperature > 0.0);
         if (is_stoch) try self.ensureStochasticHostBuffers(vocab_size);
+        const prof_mtp = self.prof_mtp;
+        const t_step0 = if (prof_mtp) util.common.nowNs() else 0;
 
         const pos_before = sl.processed_pos;
 
@@ -1413,6 +1421,8 @@ pub const MtpRuntime = struct {
             );
         }
 
+        const t_after_draft = if (prof_mtp) util.common.nowNs() else 0;
+
         // 3. Ensure target KV capacity for `ver_n = k_draft + 1` tokens at `pos_before`.
         const ver_n: usize = k_draft + 1;
         if (engine.kv_pager) |_| {
@@ -1427,21 +1437,32 @@ pub const MtpRuntime = struct {
         }
 
         // 4. Snapshot target non-KV slot state (PLE conv, GDN conv/rec, QSA idx ring) in VRAM.
+        // Queue barrier (`q_pipe`) orders this snapshot strictly before Step 5 on `rk.q`.
         for (0..w) |r| {
             const rk = engine.rankAt(r);
             const rr = &self.ranks[r];
             try rr.submitTargetStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], true, q_pipe);
-            try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+            if (prof_mtp) try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
         }
-        for (0..w) |r| {
-            const rk = engine.rankAt(r);
-            try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+        if (prof_mtp) {
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+            }
         }
 
+        const t_after_save = if (prof_mtp) util.common.nowNs() else 0;
+
         // 5. Target batched forward over `ver_in = [last_tok, d_0 .. d_{k_draft-1}]`.
+        // Temporarily append draft tokens to `sl.history` so PLE n-gram hashing
+        // in `forwardBatch` / `PleWorker` can index `pos_before .. pos_before + ver_n`.
         var ver_in: [MAX_VERIFY_ROWS]u32 = undefined;
         ver_in[0] = sl.history.items[sl.history.items.len - 1];
         @memcpy(ver_in[1..ver_n], draft_toks[0..k_draft]);
+
+        const orig_hist_len = sl.history.items.len;
+        try sl.history.appendSlice(engine.allocator, draft_toks[0..k_draft]);
+        errdefer sl.history.items.len = orig_hist_len;
 
         var dummy_out: [1]u32 = .{0};
         engine.mtp_capture_sync = true;
@@ -1454,6 +1475,7 @@ pub const MtpRuntime = struct {
             .sampling = sl.sampling,
         };
         try engine.forwardBatch(engine.batch_items[0..1], &dummy_out);
+        const t_after_vfwd = if (prof_mtp) util.common.nowNs() else 0;
 
         // 6. Evaluate target LM head on all `ver_n` rows and verify losslessly.
         var ver_preds: [MAX_VERIFY_ROWS]u32 = @splat(0);
@@ -1488,6 +1510,7 @@ pub const MtpRuntime = struct {
         }
 
         const commit_n: usize = n_accepted + 1;
+        const t_after_vhead = if (prof_mtp) util.common.nowNs() else 0;
         engine.total_spec_steps += 1;
         engine.total_spec_proposed += k_draft;
         engine.total_spec_accepted += n_accepted;
@@ -1499,6 +1522,7 @@ pub const MtpRuntime = struct {
             target_s_vas = try self.stageTargetSFromScratch(engine, 0, commit_n);
             sl.processed_pos = pos_before + commit_n;
         } else {
+            sl.history.items.len = orig_hist_len + n_accepted;
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 const rr = &self.ranks[r];
@@ -1522,6 +1546,8 @@ pub const MtpRuntime = struct {
             target_s_vas = try self.stageTargetSFromScratch(engine, 0, commit_n);
             sl.processed_pos = pos_before + commit_n;
         }
+        sl.history.items.len = orig_hist_len;
+        const t_after_rerun = if (prof_mtp) util.common.nowNs() else 0;
 
         engine.total_decode_steps += commit_n;
 
@@ -1576,6 +1602,23 @@ pub const MtpRuntime = struct {
             ms.synced_pos = pos_before + commit_n;
             ms.first_draft_tok = d0;
             ms.next_draft_valid = true;
+            if (prof_mtp) {
+                const t_end = util.common.nowNs();
+                std.debug.print(
+                    "[MTP_PROF] k={d} acc={d} draft={d:.2}ms save={d:.2}ms vfwd={d:.2}ms vhead={d:.2}ms rerun={d:.2}ms post={d:.2}ms tot={d:.2}ms\n",
+                    .{
+                        k_draft,
+                        n_accepted,
+                        @as(f64, @floatFromInt(t_after_draft -| t_step0)) / 1.0e6,
+                        @as(f64, @floatFromInt(t_after_save -| t_after_draft)) / 1.0e6,
+                        @as(f64, @floatFromInt(t_after_vfwd -| t_after_save)) / 1.0e6,
+                        @as(f64, @floatFromInt(t_after_vhead -| t_after_vfwd)) / 1.0e6,
+                        @as(f64, @floatFromInt(t_after_rerun -| t_after_vhead)) / 1.0e6,
+                        @as(f64, @floatFromInt(t_end -| t_after_rerun)) / 1.0e6,
+                        @as(f64, @floatFromInt(t_end -| t_step0)) / 1.0e6,
+                    },
+                );
+            }
             if (engine.cfg.decode_snapshot_interval > 0 and
                 (sl.processed_pos / engine.cfg.decode_snapshot_interval) > (pos_before / engine.cfg.decode_snapshot_interval))
             {

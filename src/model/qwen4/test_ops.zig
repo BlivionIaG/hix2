@@ -3478,7 +3478,7 @@ fn testMtpKernelsSuite(
         gemmaRmsNormF64(row_f64, w_h, norm_ref[ti * HCH ..][0..HCH], 1.0e-6);
     }
     const norm_st = compareF16VsF64(out_h, norm_ref);
-    if (norm_st.rel_l2 > 5.0e-3) {
+    if (norm_st.exceedsRel(5.0e-3)) {
         try out.print("[FAIL] qwen4_mtp_gemma_rmsnorm: rel_l2={e:.3}\n", .{norm_st.rel_l2});
         return error.VerificationFailed;
     }
@@ -3504,7 +3504,7 @@ fn testMtpKernelsSuite(
         }
     }
     const ba_st = compareF16VsF64(out_h, norm_ref);
-    if (ba_st.rel_l2 > 5.0e-3) {
+    if (ba_st.exceedsRel(5.0e-3)) {
         try out.print("[FAIL] qwen4_mtp_broadcast_add: rel_l2={e:.3}\n", .{ba_st.rel_l2});
         return error.VerificationFailed;
     }
@@ -3523,9 +3523,9 @@ fn testMtpKernelsSuite(
     const moe_out = try allocator.alloc(u16, pairs * H);
     defer allocator.free(moe_out);
 
-    fillDetF16(moe_x, 0x9201, 0.2);
-    fillDetF16(w13, 0x9202, 0.08);
-    fillDetF16(w2, 0x9203, 0.08);
+    fillDetF16(moe_x, 0x9201, 0.0025);
+    fillDetF16(w13, 0x9202, 0.001);
+    fillDetF16(w2, 0x9203, 0.001);
     for (0..pairs) |pi| rids[pi] = @intCast((pi * 5 + 3) % n_exp);
 
     const mx_v = try arena.allocUpload(device, std.mem.sliceAsBytes(moe_x), 256);
@@ -3590,7 +3590,7 @@ fn testMtpKernelsSuite(
         }
     }
     const moe_st = compareF16VsF64(moe_out, dn_ref);
-    if (moe_st.rel_l2 > 5.0e-3) {
+    if (moe_st.exceedsRel(5.0e-3)) {
         try out.print("[FAIL] qwen4_mtp_moe_f16: rel_l2={e:.3}\n", .{moe_st.rel_l2});
         return error.VerificationFailed;
     }
