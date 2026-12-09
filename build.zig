@@ -306,6 +306,32 @@ fn buildAllHipModulesForArch(
         },
     });
 
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/hi2_v6.hip", "hi2_v6", isa_audit_step, &.{
+        .{
+            .name = "hix2_v6_gemv_a8",
+            .max_vgprs = if (is_rdna3) "128" else "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_gemm_a8",
+            .max_vgprs = "160",
+            .require_insns = if (is_rdna3) &.{ "v_perm_b32", WMMA_IU8 } else &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_gemm_a8_bm16",
+            .max_vgprs = "128",
+            .require_insns = if (is_rdna3) &.{ "v_perm_b32", WMMA_IU8 } else &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_mul_row_scale",
+            .max_vgprs = "32",
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+    });
+
     // Qwen4-35B-A3B Kernel Modules
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4_hc.hip", "qwen4_hc", isa_audit_step, &.{
         .{ .name = "hix2_qwen4_hc_expand_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
@@ -794,6 +820,20 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const hi2_v6_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/loader/hi2_v6.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const model_config_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/loader/model_config.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
     const util_tests = b.addTest(.{
         .root_module = util_mod,
     });
@@ -812,6 +852,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(st_tests).step);
     test_step.dependOn(&b.addRunArtifact(hi2_tests).step);
     test_step.dependOn(&b.addRunArtifact(hi2_v5_tests).step);
+    test_step.dependOn(&b.addRunArtifact(hi2_v6_tests).step);
+    test_step.dependOn(&b.addRunArtifact(model_config_tests).step);
     test_step.dependOn(&b.addRunArtifact(util_tests).step);
     test_step.dependOn(&b.addRunArtifact(qwen4_ngram_tests).step);
 }

@@ -292,10 +292,51 @@ struct Hix2V5GemvA8ConvSiluArgs {
     uint32_t batched_slots;
 };
 
+/* -------------------------------------------------------------------------
+ * HI2 v6.0 (hi2v6) ABI (16x16 tiles, 33 u24_trellis/plain codecs, outer_svh)
+ * ------------------------------------------------------------------------- */
+#define HIX2_HI2V6_TILE_H           16u
+#define HIX2_HI2V6_TILE_W           16u
+#define HIX2_HI2V6_FLAG_SOA         (1u << 0)
+#define HIX2_HI2V6_FLAG_HAS_CB3     (1u << 1)
+#define HIX2_HI2V6_FLAG_OUTER_SVH   (1u << 2)
+#define HIX2_HI2V6_FLAG_APPLY_RS    (1u << 3) /* apply row_scale in GEMV/GEMM epilogue */
+
+struct Hix2Hi2V6Desc {
+    uint64_t codes_va;       /* SoA int32[n_rt, n_words, n_kt] or AoS tile words */
+    uint64_t tile_off_va;    /* 0 if SoA; else uint32_t[n_rt * n_kt + 1] */
+    uint64_t tile_cid_va;    /* 0 if SoA; else uint8_t[n_rt * n_kt] */
+    uint64_t row_scale_va;   /* float[r_total] */
+    uint32_t cb3_a_words[2]; /* 8x int8 packed LE */
+    uint32_t cb3_b_words[2]; /* 8x int8 packed LE */
+    uint32_t r_total;        /* logical output rows R (multiple of 16) */
+    uint32_t k_cols;         /* logical input cols K (multiple of 16 and rot_in) */
+    int32_t  uniform_cid;    /* 0..32 if uniform SoA, -1 if mixed */
+    uint32_t n_words;        /* words per tile if uniform_cid >= 0, else 0 */
+    uint16_t rot_in;         /* 128, 256, or 512 */
+    uint16_t rot_out;        /* 1 or 128 */
+    uint32_t flags;          /* HIX2_HI2V6_FLAG_* */
+    uint32_t col_off;        /* global K shard offset for SEED_COL */
+    uint32_t row_off;        /* global R shard offset for SEED_ROW */
+    uint32_t col_seed;       /* column sign-flip PRNG seed (default HIX2_SEED_COL) */
+    uint32_t row_seed;       /* row sign-flip PRNG seed (default HIX2_SEED_ROW) */
+};
+
+struct Hix2V6MulRowScaleArgs {
+    uint64_t inout_va;     /* f16 or f32 [m_tokens, out_stride] */
+    uint64_t row_scale_va; /* float[n_cols] */
+    uint32_t m_tokens;
+    uint32_t n_cols;
+    uint32_t out_stride;
+    uint32_t is_f32;
+};
+
 #ifdef __cplusplus
 }
 
 static_assert(sizeof(struct Hix2V5GemvA8ConvSiluArgs) == 96, "Hix2V5GemvA8ConvSiluArgs size");
+static_assert(sizeof(struct Hix2Hi2V6Desc) == 88, "Hix2Hi2V6Desc size");
+static_assert(sizeof(struct Hix2V6MulRowScaleArgs) == 32, "Hix2V6MulRowScaleArgs size");
 #endif
 
 #endif /* HIX2_QUANT_ABI_H */
