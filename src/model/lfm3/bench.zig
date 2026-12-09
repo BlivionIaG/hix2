@@ -28,7 +28,12 @@ pub fn runBench(
     out: *std.Io.Writer,
 ) !void {
     const k = try runner.loadKernels(allocator, io, device, hsaco_dir);
-    var arena = try arena_mod.VramArena.init(device, 0, 12 * 1024 * 1024 * 1024, mem_kind);
+    const arena_bytes: usize = 3584 * 1024 * 1024 +
+        runner.Runner.bytes(tokens, 1) +
+        runner.SeqState.bytes(tokens + 64) +
+        @as(usize, tokens) * C.hidden * 2 +
+        64 * 1024 * 1024;
+    var arena = try arena_mod.VramArena.init(device, 0, arena_bytes, mem_kind);
     defer arena.deinit(device);
     var pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer pack.deinit();
