@@ -357,7 +357,7 @@ pub fn submitVisitStageAandB(
             .{ .x_va = hk_ptr, .w_va = if (w8) lay.w_dyn_k_i8_va else lay.w_dyn_k_va, .w_scale_va = if (w8) lay.w_dyn_k_scale_va else 0, .out_va = ws.dyn_k_va, .n_rows = num_kv_heads * 4, .ldx = H, .ldo = num_kv_heads * 4, .out_f32 = 1 },
             .{ .x_va = hv_ptr, .w_va = if (w8) lay.w_dyn_v_i8_va else lay.w_dyn_v_va, .w_scale_va = if (w8) lay.w_dyn_v_scale_va else 0, .out_va = ws.dyn_v_va, .n_rows = num_kv_heads * 4, .ldx = H, .ldo = num_kv_heads * 4, .out_f32 = 1 },
         };
-        try submitDenseSegs(mode, device, q, ops, m_tokens, H, w8, true, q_par, &dyn_segs);
+        try submitDenseSegs(mode, device, q, ops, m_tokens, H, w8, true, q_pipe, &dyn_segs);
     }
 }
 

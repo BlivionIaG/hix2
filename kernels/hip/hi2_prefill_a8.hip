@@ -169,7 +169,11 @@ __device__ __forceinline__ void moe_router_logits_impl(Hix2RouterLogitsArgs args
                 if (r < m_cnt) {
                     xv = *reinterpret_cast<G_CPTR(uint4)>(x_base + static_cast<uint64_t>(m0 + r) * H + k0 + kc);
                 }
-                *reinterpret_cast<uint4*>(&s_x[r][kc >> 1]) = xv;
+                uint32_t* dst = &s_x[r][kc >> 1];
+                dst[0] = xv.x;
+                dst[1] = xv.y;
+                dst[2] = xv.z;
+                dst[3] = xv.w;
             }
         } else {
             #pragma unroll
@@ -183,7 +187,11 @@ __device__ __forceinline__ void moe_router_logits_impl(Hix2RouterLogitsArgs args
                     const uint32_t c = kc + static_cast<uint32_t>(i);
                     tmp[i] = (r < m_cnt && c < k_rem) ? x_base[static_cast<uint64_t>(m0 + r) * H + k0 + c] : 0u;
                 }
-                *reinterpret_cast<uint4*>(&s_x[r][kc >> 1]) = *reinterpret_cast<const uint4*>(tmp);
+                uint32_t* dst = &s_x[r][kc >> 1];
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    dst[w] = static_cast<uint32_t>(tmp[w * 2]) | (static_cast<uint32_t>(tmp[w * 2 + 1]) << 16);
+                }
             }
         }
 

@@ -381,7 +381,7 @@ pub const PrefillWorkspace = struct {
         const p = prof_opt orelse return;
         if (!p.wantPhases()) return;
         const ps = p.allocPhaseSignal(phase) orelse return;
-        try dev.submitBarrierEx(q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
+        try dev.submitBarrierEx(q, &.{}, ps, .{ .barrier = true, .acquire = .none, .release = .agent, .suppress_doorbell = true });
     }
 
     pub fn deinit(self: *PrefillWorkspace, device: hal.DeviceHAL) void {
@@ -1589,6 +1589,7 @@ fn runPrefillChunkMulti(
     var vocab_offsets: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
     var lst: [abi.HIX2_TP_MAX_WORLD]PrefillLoopState = @splat(PrefillLoopState{});
     const prof_opt = workspaces[0].prof;
+    const want_phases = if (prof_opt) |p| p.wantPhases() else false;
     try PrefillWorkspace.emitProfPhase(prof_opt, models[0].device, queues[0], .step_total);
 
     for (0..w) |r| {
@@ -1633,6 +1634,7 @@ fn runPrefillChunkMulti(
     for (0..PagerMod.NUM_VISITS) |v| {
         const ve = PagerMod.VISIT_TABLE[v];
         const wait_this_visit = (!capture_last and !verify_all_logits) and (v + 1 == PagerMod.NUM_VISITS);
+        const sig_on_commit = wait_this_visit and !want_phases;
 
         for (0..w) |r| {
             try submitVisitPreD1(models[r], workspaces[r], queues[r], kernels[r], kv_mode, seq_idx, v, pos_u32, cur_m, capture_last, (r == 0) and want_last_taps, (r == 0) and verify_all_taps, &lst[r]);
@@ -1743,7 +1745,7 @@ fn runPrefillChunkMulti(
                     .m_tokens = cur_m_u32,
                     .hidden_size = H,
                 };
-                try m.device.submitKernelEx(queues[r], scom_k, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scom), if (wait_this_visit) &sigs[r] else null, if (wait_this_visit) q_sync else q_pipe);
+                try m.device.submitKernelEx(queues[r], scom_k, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scom), if (sig_on_commit) &sigs[r] else null, if (sig_on_commit) q_sync else q_pipe);
             }
         } else {
             const m = models[0];
@@ -1775,10 +1777,13 @@ fn runPrefillChunkMulti(
                 .top_k = top_k,
                 .pad = 0,
             };
-            try m.device.submitKernelEx(queues[0], k.moe_state_commit, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mcom), if (wait_this_visit) &sigs[0] else null, if (wait_this_visit) q_sync else q_pipe);
+            try m.device.submitKernelEx(queues[0], k.moe_state_commit, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mcom), if (sig_on_commit) &sigs[0] else null, if (sig_on_commit) q_sync else q_pipe);
         }
-        if (!wait_this_visit) {
-            try PrefillWorkspace.emitProfPhase(prof_opt, models[0].device, queues[0], .moe);
+        try PrefillWorkspace.emitProfPhase(prof_opt, models[0].device, queues[0], .moe);
+        if (wait_this_visit and want_phases) {
+            for (0..w) |r| {
+                try models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]);
+            }
         }
     }
 

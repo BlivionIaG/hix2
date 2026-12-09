@@ -103,7 +103,7 @@ void hix2_msg_gate_mix_norm_prefill(Hix2PrefillMsgMixArgs args) {
     const uint32_t s = static_cast<uint32_t>(blockIdx.y);
     if (m >= args.m_tokens || s >= args.num_streams) return;
 
-    __shared__ float s_glow[64];
+    __shared__ alignas(16) float s_glow[64];
     __shared__ float s_gv[2304];
     __shared__ float lds_w[8];
 
@@ -204,7 +204,7 @@ void hix2_msg_gate_mix_gv_prefill(Hix2PrefillMsgMixGvArgs args) {
     const uint32_t rank = args.gate_rank;
     if (h0 >= H || m0 >= M || s >= args.num_streams) return;
 
-    __shared__ float s_g[32][64];
+    __shared__ alignas(16) float s_g[32][64];
     __shared__ float s_wf[32][65];
     __shared__ float s_wm[32][65];
 
