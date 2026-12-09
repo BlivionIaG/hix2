@@ -121,14 +121,30 @@ fn readV5RowScale(allocator: std.mem.Allocator, res: SafetensorsDir.LookupResult
     return out;
 }
 
-/// Loads and repacks a single HI2 v5.0 linear matrix (`<prefix>.hi2v5_*`) from `SafetensorsDir`.
-pub fn loadSingleHi2V5FromDir(
+const OwnedSingleHi2V5 = struct {
+    allocator: std.mem.Allocator,
+    raw: hi2_v5.RawHi2V5Tensor,
+    codes: []u32,
+    block_off: []u32,
+    block_nbits: []const u8,
+    row_scale: []f32,
+    col_scale_opt: ?[]u16,
+
+    fn deinit(self: *OwnedSingleHi2V5) void {
+        if (self.col_scale_opt) |cs| self.allocator.free(cs);
+        self.allocator.free(self.row_scale);
+        self.allocator.free(self.block_off);
+        self.allocator.free(self.codes);
+    }
+};
+
+fn readSingleHi2V5FromDir(
     allocator: std.mem.Allocator,
     dir: *SafetensorsDir,
     prefix: []const u8,
     rot_in: u16,
     rot_out: u16,
-) !hi2_v5.RepackedV5Slice {
+) !OwnedSingleHi2V5 {
     var name_buf: [256]u8 = undefined;
     const codes_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_codes", .{prefix}))) orelse return error.MissingHi2Tensor;
     const bo_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_block_off", .{prefix}))) orelse return error.MissingHi2Tensor;
@@ -140,11 +156,11 @@ pub fn loadSingleHi2V5FromDir(
     if (bnb_res.meta.numel() != g_r or bo_res.meta.numel() != g_r + 1) return error.LengthMismatch;
 
     const codes = try allocator.alloc(u32, codes_res.meta.numel());
-    defer allocator.free(codes);
+    errdefer allocator.free(codes);
     for (0..codes.len) |i| codes[i] = std.mem.readInt(u32, codes_res.bytes[i * 4 ..][0..4], .little);
 
     const block_off = try allocator.alloc(u32, bo_res.meta.numel());
-    defer allocator.free(block_off);
+    errdefer allocator.free(block_off);
     for (0..block_off.len) |i| block_off[i] = std.mem.readInt(u32, bo_res.bytes[i * 4 ..][0..4], .little);
 
     const br0: u32 = @min(hi2_v5.ROW_GROUP, r_total);
@@ -153,10 +169,10 @@ pub fn loadSingleHi2V5FromDir(
     const k_cols: u32 = ((w_blk0 / br0) * 32) / bnb_res.bytes[0];
 
     const row_scale = try readV5RowScale(allocator, rs_res, 0, r_total);
-    defer allocator.free(row_scale);
+    errdefer allocator.free(row_scale);
 
     var col_scale_opt: ?[]u16 = null;
-    defer if (col_scale_opt) |cs| allocator.free(cs);
+    errdefer if (col_scale_opt) |cs| allocator.free(cs);
     if (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v5_col_scale", .{prefix}))) |cs_res| {
         const cs = try allocator.alloc(u16, cs_res.meta.numel());
         for (0..cs.len) |i| cs[i] = std.mem.readInt(u16, cs_res.bytes[i * 2 ..][0..2], .little);
@@ -176,20 +192,54 @@ pub fn loadSingleHi2V5FromDir(
         if (r4.bytes.len >= 16) cb4_opt = @as(*const [16]i8, @ptrCast(r4.bytes.ptr)).*;
     }
 
-    return try hi2_v5.repackHi2V5Slice(allocator, .{
-        .r_total = r_total,
-        .k_cols = k_cols,
-        .rot_in = rot_in,
-        .rot_out = rot_out,
+    return .{
+        .allocator = allocator,
         .codes = codes,
         .block_off = block_off,
         .block_nbits = bnb_res.bytes,
         .row_scale = row_scale,
-        .col_scale = col_scale_opt,
-        .cb2_i8 = cb2_opt,
-        .cb3_i8 = cb3_opt,
-        .cb4_i8 = cb4_opt,
-    });
+        .col_scale_opt = col_scale_opt,
+        .raw = .{
+            .r_total = r_total,
+            .k_cols = k_cols,
+            .rot_in = rot_in,
+            .rot_out = rot_out,
+            .codes = codes,
+            .block_off = block_off,
+            .block_nbits = bnb_res.bytes,
+            .row_scale = row_scale,
+            .col_scale = col_scale_opt,
+            .cb2_i8 = cb2_opt,
+            .cb3_i8 = cb3_opt,
+            .cb4_i8 = cb4_opt,
+        },
+    };
+}
+
+/// Loads and repacks a single HI2 v5.0 linear matrix (`<prefix>.hi2v5_*`) from `SafetensorsDir`.
+pub fn loadSingleHi2V5FromDir(
+    allocator: std.mem.Allocator,
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+    rot_in: u16,
+    rot_out: u16,
+) !hi2_v5.RepackedV5Slice {
+    var owned = try readSingleHi2V5FromDir(allocator, dir, prefix, rot_in, rot_out);
+    defer owned.deinit();
+    return try hi2_v5.repackHi2V5Slice(allocator, owned.raw);
+}
+
+/// Dequantizes a single HI2 v5.0 linear matrix (`<prefix>.hi2v5_*`) to `[r_total, k_cols]` FP16 (`u16`).
+pub fn dequantSingleHi2V5FromDirToF16(
+    allocator: std.mem.Allocator,
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+    rot_in: u16,
+    rot_out: u16,
+) ![]u16 {
+    var owned = try readSingleHi2V5FromDir(allocator, dir, prefix, rot_in, rot_out);
+    defer owned.deinit();
+    return try hi2_v5.dequantHi2V5ToF16(allocator, owned.raw);
 }
 
 pub fn measureSingleHi2V5BlobBytes(
@@ -1480,16 +1530,29 @@ pub fn measureSingleHi2V6BlobBytes(
     return @intCast(layout.total_bytes);
 }
 
-pub fn packSingleHi2V6BlobFromDir(
+const OwnedSingleHi2V6 = struct {
+    allocator: std.mem.Allocator,
+    r_total: u32,
+    k_cols: u32,
+    codes: []u32,
+    tile_off: []u32,
+    tile_code_id: []const u8,
+    row_scale: []f32,
+    cb3_a_opt: ?[]const i8,
+    cb3_b_opt: ?[]const i8,
+
+    fn deinit(self: *OwnedSingleHi2V6) void {
+        self.allocator.free(self.row_scale);
+        self.allocator.free(self.tile_off);
+        self.allocator.free(self.codes);
+    }
+};
+
+fn readSingleHi2V6FromDir(
     allocator: std.mem.Allocator,
     dir: *SafetensorsDir,
     prefix: []const u8,
-    rot_in: u16,
-    rot_out: u16,
-    outer_svh: bool,
-    col_seed: u32,
-    row_seed: u32,
-) ![]align(64) u8 {
+) !OwnedSingleHi2V6 {
     var name_buf: [256]u8 = undefined;
     const codes_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_codes", .{prefix}))) orelse return error.MissingHi2Tensor;
     const to_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_off", .{prefix}))) orelse return error.MissingHi2Tensor;
@@ -1504,11 +1567,11 @@ pub fn packSingleHi2V6BlobFromDir(
     const k_cols: u32 = @intCast((n_tiles / n_rt) * hi2_v6.TILE_W_V6);
 
     const codes = try readU32TensorAlloc(allocator, codes_res);
-    defer allocator.free(codes);
+    errdefer allocator.free(codes);
     const tile_off = try readU32TensorAlloc(allocator, to_res);
-    defer allocator.free(tile_off);
+    errdefer allocator.free(tile_off);
     const row_scale = try readV5RowScale(allocator, rs_res, 0, r_total);
-    defer allocator.free(row_scale);
+    errdefer allocator.free(row_scale);
 
     var cb3_a_opt: ?[]const i8 = null;
     if (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_cb3_a", .{prefix}))) |r| {
@@ -1519,22 +1582,88 @@ pub fn packSingleHi2V6BlobFromDir(
         if (r.bytes.len >= 8) cb3_b_opt = @as([*]const i8, @ptrCast(r.bytes.ptr))[0..r.bytes.len];
     }
 
-    return try hi2_v6.buildHi2V6Blob(allocator, .{
-        .num_slices = 1,
-        .r_slice = r_total,
-        .k_pad = k_cols,
+    return .{
+        .allocator = allocator,
+        .r_total = r_total,
+        .k_cols = k_cols,
         .codes = codes,
         .tile_off = tile_off,
         .tile_code_id = tc_res.bytes,
         .row_scale = row_scale,
-        .cb3_a = cb3_a_opt,
-        .cb3_b = cb3_b_opt,
+        .cb3_a_opt = cb3_a_opt,
+        .cb3_b_opt = cb3_b_opt,
+    };
+}
+
+pub fn packSingleHi2V6BlobFromDir(
+    allocator: std.mem.Allocator,
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+    rot_in: u16,
+    rot_out: u16,
+    outer_svh: bool,
+    col_seed: u32,
+    row_seed: u32,
+) ![]align(64) u8 {
+    var owned = try readSingleHi2V6FromDir(allocator, dir, prefix);
+    defer owned.deinit();
+
+    return try hi2_v6.buildHi2V6Blob(allocator, .{
+        .num_slices = 1,
+        .r_slice = owned.r_total,
+        .k_pad = owned.k_cols,
+        .codes = owned.codes,
+        .tile_off = owned.tile_off,
+        .tile_code_id = owned.tile_code_id,
+        .row_scale = owned.row_scale,
+        .cb3_a = owned.cb3_a_opt,
+        .cb3_b = owned.cb3_b_opt,
         .rot_in = rot_in,
         .rot_out = rot_out,
         .outer_svh = outer_svh,
         .col_seed = col_seed,
         .row_seed = row_seed,
     });
+}
+
+/// Dequantizes a single HI2 v6.0 linear matrix (`<prefix>.hi2v6_*`) to `[r_total, k_cols]` FP16 (`u16`).
+pub fn dequantSingleHi2V6FromDirToF16(
+    allocator: std.mem.Allocator,
+    dir: *SafetensorsDir,
+    prefix: []const u8,
+    rot_in: u16,
+    rot_out: u16,
+    outer_svh: bool,
+    col_seed: u32,
+    row_seed: u32,
+) ![]u16 {
+    var owned = try readSingleHi2V6FromDir(allocator, dir, prefix);
+    defer owned.deinit();
+    const w_f64 = try hi2_v6.dequantizeLinearV6F64(
+        allocator,
+        owned.codes,
+        owned.tile_off,
+        owned.tile_code_id,
+        owned.row_scale,
+        owned.r_total,
+        owned.k_cols,
+        .{
+            .rot_in = rot_in,
+            .rot_out = rot_out,
+            .outer_svh = outer_svh,
+            .col_seed = col_seed,
+            .row_seed = row_seed,
+            .cb3_a = if (owned.cb3_a_opt) |a| a[0..8].* else null,
+            .cb3_b = if (owned.cb3_b_opt) |b| b[0..8].* else null,
+        },
+    );
+    defer allocator.free(w_f64);
+    const out_f16 = try allocator.alloc(u16, w_f64.len);
+    for (w_f64, 0..) |v, i| {
+        const h: f16 = @floatCast(v);
+        out_f16[i] = @bitCast(h);
+    }
+    return out_f16;
 }
 
 pub fn measureStackedHi2V6MergedPartsBytes(

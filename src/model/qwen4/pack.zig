@@ -594,7 +594,30 @@ fn packQwen4CheckpointInternal(
             try writeSingleBlob(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.o_proj", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.o.{s}", .{ l, blob_ext }), &mc);
             try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.q_norm.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.q_norm", .{l}), .f16, &.{D});
             try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.k_norm.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.k_norm", .{l}), .f16, &.{D});
-            try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.indexer.index_qk_proj.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.idx_qk", .{l}), .f16, &.{ (i_h + 1) * i_d, H });
+            const idx_qk_w_k = try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.indexer.index_qk_proj.weight", .{l});
+            const idx_qk_dst_k = try std.fmt.bufPrint(&nbuf, "L{d}.qsa.idx_qk", .{l});
+            if ((try dir.getTensor(idx_qk_w_k)) != null) {
+                try writeConv(allocator, &sw, dir, idx_qk_w_k, idx_qk_dst_k, .f16, &.{ (i_h + 1) * i_d, H });
+            } else {
+                const idx_qk_pfx = try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.indexer.index_qk_proj", .{l});
+                const f16_vals = switch (mc.quant_format) {
+                    .hi2_v5_0 => try hi2_blob.dequantSingleHi2V5FromDirToF16(allocator, dir, idx_qk_pfx, mc.hi2_rot_in, mc.hi2_rot_out),
+                    .hi2_v6_0 => try hi2_blob.dequantSingleHi2V6FromDirToF16(
+                        allocator,
+                        dir,
+                        idx_qk_pfx,
+                        mc.hi2_rot_in,
+                        mc.hi2_rot_out,
+                        mc.hi2_outer_svh,
+                        mc.hi2_col_seed,
+                        mc.hi2_row_seed,
+                    ),
+                    else => return error.UnsupportedQuantMethod,
+                };
+                defer allocator.free(f16_vals);
+                if (f16_vals.len != (i_h + 1) * i_d * H) return error.ShapeMismatch;
+                try sw.writeNextEntry(idx_qk_dst_k, std.mem.sliceAsBytes(f16_vals));
+            }
             try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.indexer.q_layernorm.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.idx_q_ln", .{l}), .f16, &.{i_d});
             try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.language_model.layers.{d}.self_attn.indexer.k_layernorm.weight", .{l}), try std.fmt.bufPrint(&nbuf, "L{d}.qsa.idx_k_ln", .{l}), .f16, &.{i_d});
         }
