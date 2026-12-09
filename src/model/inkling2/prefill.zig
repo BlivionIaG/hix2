@@ -1078,7 +1078,7 @@ fn submitVisitMoEA8PrefillCore(
             };
             try m.device.submitKernelEx(q, moe_fwht, .{ pairs_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw1), null, q_par);
 
-            // RDNA2 tiles BN=256 (<= 2 * max_tiles_w13) while RDNA3 tiles BN=512 (<= max_tiles_w13).
+            // Both RDNA2 and RDNA3 tile BN=256 (<= 2 * max_tiles_w13).
             const nt_w13_a16: u32 = ws.max_tiles_w13 * 2;
             const mm1 = abi.Hix2MoePrefillA8Args{
                 .x_i8_va = ws.moe_x_f16_s.va,

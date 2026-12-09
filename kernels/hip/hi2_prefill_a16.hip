@@ -4,22 +4,17 @@
 #include "hix2_wmma.h"
 
 static constexpr int kPrefillA16BM = 32;
+static constexpr int kPrefillA16BN = 256;
 static constexpr int kPrefillA16BK = 128;
 static constexpr int kPrefillA16NT = 128;
 static constexpr int kPrefillA16LdsStride = kPrefillA16BK + 8;  // 136 FP16s = 272 B (avoids RDNA3 bank conflicts)
-
-#if defined(HIX2_RDNA3)
-static constexpr int kPrefillA16BN = 512;
-#else
-static constexpr int kPrefillA16BN = 256;
-#endif
 
 // ---------------------------------------------------------------------------
 // HI2 A16 Single-Copy Tiled Prefill GEMM:
 //   - Reuses hix2_moe_sort_tiles_prefill (sorted_ids, cta_info, num_ctas)
 //   - Takes FP16 rotated activations x_rot[pairs, k_pad] (passed in args.x_i8_va)
-//   - RDNA3 (gfx1100): BM=32, BN=512, BK=128, NT=128, Wave32 WMMA f32_16x16x16_f16
-//   - RDNA2 (gfx1030): BM=32, BN=256, BK=128, NT=128, Wave32 v_dot2_f32_f16
+//   - RDNA3 (gfx11xx): BM=32, BN=256, BK=128, NT=128, Wave32 WMMA f32_16x16x16_f16
+//   - RDNA2 (gfx103x): BM=32, BN=256, BK=128, NT=128, Wave32 v_dot2_f32_f16
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(kPrefillA16NT)
 void hix2_moe_prefill_a16(Hix2MoePrefillA8Args args) {
@@ -36,15 +31,9 @@ void hix2_moe_prefill_a16(Hix2MoePrefillA8Args args) {
     const uint32_t c3 = desc->c3;
     const uint32_t c4 = desc->c4;
     const uint32_t c2 = desc->c2;
-#if defined(HIX2_RDNA3)
-    const uint32_t t3 = (c3 + 511u) >> 9;
-    const uint32_t t4 = (c4 + 511u) >> 9;
-    const uint32_t t2 = (c2 + 511u) >> 9;
-#else
     const uint32_t t3 = (c3 + 255u) >> 8;
     const uint32_t t4 = (c4 + 255u) >> 8;
     const uint32_t t2 = (c2 + 255u) >> 8;
-#endif
     const uint32_t by = static_cast<uint32_t>(blockIdx.y);
     if (by >= t3 + t4 + t2) return;
 
@@ -87,10 +76,10 @@ void hix2_moe_prefill_a16(Hix2MoePrefillA8Args args) {
         sh_id[tid] = ok ? pid : -1;
     }
 
-    const uint32_t cb3_pos_lo = desc->cb3_pack[0];
-    const uint32_t cb3_pos_hi = desc->cb3_pack[1];
-    const uint32_t cb3_neg_lo = desc->cb3_pack[2];
-    const uint32_t cb3_neg_hi = desc->cb3_pack[3];
+    const uint32_t cb3_pos_lo = __builtin_amdgcn_readfirstlane(desc->cb3_pack[0]);
+    const uint32_t cb3_pos_hi = __builtin_amdgcn_readfirstlane(desc->cb3_pack[1]);
+    const uint32_t cb3_neg_lo = __builtin_amdgcn_readfirstlane(desc->cb3_pack[2]);
+    const uint32_t cb3_neg_hi = __builtin_amdgcn_readfirstlane(desc->cb3_pack[3]);
     const bool sym = (cb3_neg_lo == cb3_pos_lo) && (cb3_neg_hi == (cb3_pos_hi ^ 0x80808080u));
 
     if (mode == 1) {
@@ -115,10 +104,15 @@ void hix2_moe_prefill_a16(Hix2MoePrefillA8Args args) {
     __syncthreads();
 
     const int nrg = __builtin_amdgcn_readfirstlane((ci.count + 7) >> 3);
-    const int nrows = (kPrefillA16BM < (nrg * 8)) ? kPrefillA16BM : (nrg * 8);
-    const int b_pad = (b_count + 3) & ~3;
-    const int k = static_cast<int>(desc->k_pad);
-    const int nchunks = k / kPrefillA16BK;
+    const int nrows = __builtin_amdgcn_readfirstlane((kPrefillA16BM < (nrg * 8)) ? kPrefillA16BM : (nrg * 8));
+    const int u_mode = __builtin_amdgcn_readfirstlane(mode);
+    const int u_b_start = __builtin_amdgcn_readfirstlane(b_start);
+    const int u_b_count = __builtin_amdgcn_readfirstlane(b_count);
+    const int u_local_tile = __builtin_amdgcn_readfirstlane(local_tile);
+    const bool u_sym = (__builtin_amdgcn_readfirstlane(sym ? 1 : 0) != 0);
+    const int b_pad = __builtin_amdgcn_readfirstlane((u_b_count + 3) & ~3);
+    const int k = __builtin_amdgcn_readfirstlane(static_cast<int>(desc->k_pad));
+    const int nchunks = __builtin_amdgcn_readfirstlane(k / kPrefillA16BK);
     G_CPTR(uint16_t) x_rot = reinterpret_cast<G_CPTR(uint16_t)>(args.x_i8_va);
 
 #if defined(HIX2_RDNA3)
@@ -126,22 +120,15 @@ void hix2_moe_prefill_a16(Hix2MoePrefillA8Args args) {
     const int lane = tid & 31;
     const int l16 = lane & 15;
     const bool lo_half = (lane < 16);
-    const int wave_n0 = local_tile * kPrefillA16BN + wave * 128;
-    const bool wave_active = (wave_n0 < b_count);
-    int row_j[4];
-    bool valid_j[4];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        row_j[j] = wave_n0 + j * 32 + lane;
-        valid_j[j] = (row_j[j] < b_count);
-    }
+    const int wave_n0 = u_local_tile * kPrefillA16BN + wave * 64;
+    const bool wave_active = (wave_n0 < u_b_count);
     G_CPTR(uint32_t) bp = w_base_va;
 
-    hix2_f32x8 acc[2][8];
+    hix2_f32x8 acc[2][4];
     #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
         #pragma unroll
-        for (int ni = 0; ni < 8; ++ni) acc[mi][ni] = hix2_f32x8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int ni = 0; ni < 4; ++ni) acc[mi][ni] = hix2_f32x8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     }
 
     for (int ck = 0; ck < nchunks; ++ck) {
@@ -161,8 +148,8 @@ void hix2_moe_prefill_a16(Hix2MoePrefillA8Args args) {
         __syncthreads();
 
         if (wave_active) {
-            uint32_t w1_save[4] = {0u, 0u, 0u, 0u};
-            uint32_t w2_save[4] = {0u, 0u, 0u, 0u};
+            uint32_t w1_save[2] = {0u, 0u};
+            uint32_t w2_save[2] = {0u, 0u};
             #pragma unroll 1
             for (int step = 0; step < 8; ++step) {
                 const uint16_t* a_step = lds_a + step * 16;
@@ -177,20 +164,20 @@ void hix2_moe_prefill_a16(Hix2MoePrefillA8Args args) {
                 }
 
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
+                for (int j = 0; j < 2; ++j) {
                     uint32_t q[8];
-                    const int r = row_j[j];
-                    const bool ok = valid_j[j];
-                    if (mode == 0) {
+                    const int r = wave_n0 + j * 32 + lane;
+                    const bool ok = (r < u_b_count);
+                    if (u_mode == 0) {
                         if ((step & 1) == 0) {
                             const uint32_t w0 = ok ? bp[r] : 0u;
                             w1_save[j] = ok ? bp[r + b_pad] : 0u;
                             w2_save[j] = ok ? bp[r + 2 * b_pad] : 0u;
-                            hix2_decode8_i3(w0, w2_save[j], sym, cb3_pos_lo, cb3_pos_hi, cb3_neg_lo, cb3_neg_hi, q);
+                            hix2_decode8_i3(w0, w2_save[j], u_sym, cb3_pos_lo, cb3_pos_hi, cb3_neg_lo, cb3_neg_hi, q);
                         } else {
-                            hix2_decode8_i3(w1_save[j], w2_save[j] >> 16, sym, cb3_pos_lo, cb3_pos_hi, cb3_neg_lo, cb3_neg_hi, q);
+                            hix2_decode8_i3(w1_save[j], w2_save[j] >> 16, u_sym, cb3_pos_lo, cb3_pos_hi, cb3_neg_lo, cb3_neg_hi, q);
                         }
-                    } else if (mode == 1) {
+                    } else if (u_mode == 1) {
                         const uint32_t w0 = ok ? bp[r] : 0u;
                         const uint32_t w1 = ok ? bp[r + b_pad] : 0u;
                         q[0] = lds_lut.i4_pair[w0 & 0xFFu];
@@ -228,11 +215,12 @@ void hix2_moe_prefill_a16(Hix2MoePrefillA8Args args) {
                         acc[1][2 * j] = hix2_wmma_f32_f16(a1, b_lo, acc[1][2 * j]);
                         acc[1][2 * j + 1] = hix2_wmma_f32_f16(a1, b_hi, acc[1][2 * j + 1]);
                     }
+                    __builtin_amdgcn_sched_barrier(0);
                 }
 
-                if (mode == 0) {
+                if (u_mode == 0) {
                     if ((step & 1) == 0) bp += 3 * b_pad;
-                } else if (mode == 1) {
+                } else if (u_mode == 1) {
                     bp += 2 * b_pad;
                 } else {
                     bp += b_pad;
@@ -248,21 +236,19 @@ void hix2_moe_prefill_a16(Hix2MoePrefillA8Args args) {
     G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(args.out_f16_va);
     const int64_t out_stride = static_cast<int64_t>(args.out_stride);
 
-    float sc[8];
-    int64_t dst_col[8];
-    bool valid_n[8];
+    float sc[4];
+    int32_t dst_col[4];
     const int col16 = hix2_wmma_col(lane);
     #pragma unroll
-    for (int ni = 0; ni < 8; ++ni) {
+    for (int ni = 0; ni < 4; ++ni) {
         const int r = wave_n0 + ni * 16 + col16;
-        valid_n[ni] = (r < b_count);
-        if (valid_n[ni]) {
-            const int grow = b_start + r;
+        if (r < u_b_count) {
+            const int grow = u_b_start + r;
             sc[ni] = hix2_h_bits2f(rsc_f16[grow]);
-            dst_col[ni] = static_cast<int64_t>(row_id[grow]);
+            dst_col[ni] = static_cast<int32_t>(row_id[grow]);
         } else {
             sc[ni] = 0.0f;
-            dst_col[ni] = 0;
+            dst_col[ni] = -1;
         }
     }
 
@@ -277,9 +263,10 @@ void hix2_moe_prefill_a16(Hix2MoePrefillA8Args args) {
                 if (pid >= 0) {
                     const int64_t row_off = static_cast<int64_t>(pid) * out_stride;
                     #pragma unroll
-                    for (int ni = 0; ni < 8; ++ni) {
-                        if (valid_n[ni]) {
-                            out[row_off + dst_col[ni]] = hix2_f2h_bits(acc[mi][ni][i] * sc[ni]);
+                    for (int ni = 0; ni < 4; ++ni) {
+                        const int32_t col = dst_col[ni];
+                        if (col >= 0) {
+                            out[row_off + col] = hix2_f2h_bits(acc[mi][ni][i] * sc[ni]);
                         }
                     }
                 }
@@ -287,8 +274,8 @@ void hix2_moe_prefill_a16(Hix2MoePrefillA8Args args) {
         }
     }
 #else
-    const int n = local_tile * kPrefillA16BN + tid * 2;
-    const bool active = n < b_count;
+    const int n = u_local_tile * kPrefillA16BN + tid * 2;
+    const bool active = n < u_b_count;
     G_CPTR(uint32_t) bp = w_base_va + n;
 
     float acc[kPrefillA16BM][2];
@@ -316,20 +303,20 @@ void hix2_moe_prefill_a16(Hix2MoePrefillA8Args args) {
 
         if (active) {
             uint2 w0_save = make_uint2(0u, 0u);
-            uint2 w1_save = make_uint2(0u, 0u);
             uint2 w2_save = make_uint2(0u, 0u);
             #pragma unroll 1
             for (int step = 0; step < 8; ++step) {
-                if (mode == 0) {
+                if (u_mode == 0) {
                     if ((step & 1) == 0) {
                         w0_save = *reinterpret_cast<G_CPTR(uint2)>(bp);
-                        w1_save = *reinterpret_cast<G_CPTR(uint2)>(bp + b_pad);
                         w2_save = *reinterpret_cast<G_CPTR(uint2)>(bp + 2 * b_pad);
+                    } else {
+                        w0_save = *reinterpret_cast<G_CPTR(uint2)>(bp + b_pad);
                         bp += 3 * b_pad;
                     }
-                } else if (mode == 1) {
+                } else if (u_mode == 1) {
                     w0_save = *reinterpret_cast<G_CPTR(uint2)>(bp);
-                    w1_save = *reinterpret_cast<G_CPTR(uint2)>(bp + b_pad);
+                    w2_save = *reinterpret_cast<G_CPTR(uint2)>(bp + b_pad);
                     bp += 2 * b_pad;
                 } else {
                     w0_save = *reinterpret_cast<G_CPTR(uint2)>(bp);
@@ -339,16 +326,14 @@ void hix2_moe_prefill_a16(Hix2MoePrefillA8Args args) {
                 #pragma unroll 1
                 for (int sub = 0; sub < 2; ++sub) {
                     uint32_t q[2][4];
-                    if (mode == 0) {
-                        const uint32_t wx0 = ((step & 1) == 0) ? w0_save.x : w1_save.x;
-                        const uint32_t wx1 = ((step & 1) == 0) ? w0_save.y : w1_save.y;
+                    if (u_mode == 0) {
                         const uint32_t s_shift = static_cast<uint32_t>(((step & 1) * 16) + (sub * 8));
                         const uint32_t w_shift = static_cast<uint32_t>(sub * 16);
-                        const uint32_t wa[2] = {wx0 >> w_shift, wx1 >> w_shift};
+                        const uint32_t wa[2] = {w0_save.x >> w_shift, w0_save.y >> w_shift};
                         const uint32_t sa[2] = {w2_save.x >> s_shift, w2_save.y >> s_shift};
                         #pragma unroll
                         for (int j = 0; j < 2; ++j) {
-                            if (sym) {
+                            if (u_sym) {
                                 #pragma unroll
                                 for (int i = 0; i < 4; ++i) {
                                     q[j][i] = hix2_decode_i3_pair_sym(wa[j] >> (4 * i), sa[j] >> (2 * i), cb3_pos_lo, cb3_pos_hi);
@@ -360,8 +345,8 @@ void hix2_moe_prefill_a16(Hix2MoePrefillA8Args args) {
                                 }
                             }
                         }
-                    } else if (mode == 1) {
-                        const uint32_t wa[2] = {(sub == 0) ? w0_save.x : w1_save.x, (sub == 0) ? w0_save.y : w1_save.y};
+                    } else if (u_mode == 1) {
+                        const uint32_t wa[2] = {(sub == 0) ? w0_save.x : w2_save.x, (sub == 0) ? w0_save.y : w2_save.y};
                         #pragma unroll
                         for (int j = 0; j < 2; ++j) {
                             q[j][0] = lds_lut.i4_pair[wa[j] & 0xFFu];
@@ -400,6 +385,7 @@ void hix2_moe_prefill_a16(Hix2MoePrefillA8Args args) {
                                     c = hix2_dot2_u32(q[j][3], av.w, c);
                                     acc[m][j] = c;
                                 }
+                                if ((mi & 3) == 3) __builtin_amdgcn_sched_barrier(0);
                             }
                         }
                     }
@@ -416,18 +402,18 @@ void hix2_moe_prefill_a16(Hix2MoePrefillA8Args args) {
     const int64_t out_stride = static_cast<int64_t>(args.out_stride);
 
     float sc[2] = {0.0f, 0.0f};
-    int64_t dst_col[2] = {0, 0};
-    if (n < b_count) {
-        const int grow = b_start + n;
+    int32_t dst_col[2] = {-1, -1};
+    if (n < u_b_count) {
+        const int grow = u_b_start + n;
         sc[0] = hix2_h_bits2f(rsc_f16[grow]);
-        dst_col[0] = static_cast<int64_t>(row_id[grow]);
+        dst_col[0] = static_cast<int32_t>(row_id[grow]);
     }
-    if (n + 1 < b_count) {
-        const int grow = b_start + n + 1;
+    if (n + 1 < u_b_count) {
+        const int grow = u_b_start + n + 1;
         sc[1] = hix2_h_bits2f(rsc_f16[grow]);
-        dst_col[1] = static_cast<int64_t>(row_id[grow]);
+        dst_col[1] = static_cast<int32_t>(row_id[grow]);
     }
-    const bool contig2 = (n + 1 < b_count) && ((out_stride & 1) == 0) && ((dst_col[0] & 1) == 0) &&
+    const bool contig2 = (n + 1 < u_b_count) && ((out_stride & 1) == 0) && ((dst_col[0] & 1) == 0) &&
         (dst_col[1] == dst_col[0] + 1);
 
     #pragma unroll
@@ -443,8 +429,8 @@ void hix2_moe_prefill_a16(Hix2MoePrefillA8Args args) {
                         const uint32_t p01 = hix2_pack_h2_bits(acc[m][0] * sc[0], acc[m][1] * sc[1]);
                         *reinterpret_cast<G_PTR(uint32_t)>(out + row_off + dst_col[0]) = p01;
                     } else {
-                        if (n < b_count) out[row_off + dst_col[0]] = hix2_f2h_bits(acc[m][0] * sc[0]);
-                        if (n + 1 < b_count) out[row_off + dst_col[1]] = hix2_f2h_bits(acc[m][1] * sc[1]);
+                        if (dst_col[0] >= 0) out[row_off + dst_col[0]] = hix2_f2h_bits(acc[m][0] * sc[0]);
+                        if (dst_col[1] >= 0) out[row_off + dst_col[1]] = hix2_f2h_bits(acc[m][1] * sc[1]);
                     }
                 }
             }
