@@ -64,6 +64,7 @@ pub const Phase3Kernels = struct {
     moe_sort_tiles_prefill: hal.KernelDesc,
     moe_fwht_i8_prefill: hal.KernelDesc,
     moe_prefill_a8_v8: hal.KernelDesc,
+    moe_prefill_a16: ?hal.KernelDesc = null,
     kv_prep_paged: hal.KernelDesc,
     kv_state_commit: hal.KernelDesc,
     attn_tiled_fp16: hal.KernelDesc,
@@ -113,6 +114,7 @@ pub fn loadPhase3KernelsForDev(
     const common_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "common_ops.hsaco");
     const dgemm_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dense_gemm.hsaco");
     const pa8_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_prefill_a8.hsaco");
+    const pa16_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_prefill_a16.hsaco");
     const pattn_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "inkling2_prefill_attn.hsaco");
     const pglue_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "inkling2_prefill_glue.hsaco");
     const mega_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "inkling2_megakernel.hsaco");
@@ -131,6 +133,7 @@ pub fn loadPhase3KernelsForDev(
         .moe_sort_tiles_prefill = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
         .moe_fwht_i8_prefill = try device.getKernel(pa8_mod, "hix2_moe_fwht_i8_prefill"),
         .moe_prefill_a8_v8 = try device.getKernel(pa8_mod, "hix2_moe_prefill_a8_v8"),
+        .moe_prefill_a16 = try device.getKernel(pa16_mod, "hix2_moe_prefill_a16"),
         .kv_prep_paged = try device.getKernel(pattn_mod, "hix2_prefill_kv_prep_paged"),
         .kv_state_commit = try device.getKernel(pattn_mod, "hix2_prefill_kv_state_commit"),
         .attn_tiled_fp16 = try device.getKernel(pattn_mod, "hix2_prefill_attn_tiled_fp16"),
@@ -1040,8 +1043,100 @@ fn submitVisitMoEA8PrefillCore(
 
     const pairs_u32: u32 = count_u32 * top_k;
     if (m.moe_prefill_fp16) {
-        const moe_grp = k.moe_group orelse return error.KernelNotLoaded;
         const moe_fwht = k.moe_fwht_scale orelse return error.KernelNotLoaded;
+        const moe_a16_crossover: u32 = 32;
+        if (count_u32 > moe_a16_crossover and k.moe_prefill_a16 != null) {
+            const a16_k = k.moe_prefill_a16.?;
+            const max_ctas: u32 = (pairs_u32 + 31) / 32 + emod;
+            const sort_a = abi.Hix2MoeSortTilesArgs{
+                .router_ids_va = rids_off_va,
+                .sorted_ids_va = ws.sorted_ids_s.va,
+                .cta_info_va = ws.cta_info_s.va,
+                .num_ctas_va = ws.num_ctas_s.va,
+                .m_tokens = count_u32,
+                .top_k = top_k,
+                .expert_mod = emod,
+                .tile_bm = 32,
+            };
+            try m.device.submitKernelEx(q, k.moe_sort_tiles_prefill, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sort_a), null, first_opts);
+
+            const fw1 = abi.Hix2BatchedMoeFwhtArgs{
+                .x_va = ln2_off_va,
+                .experts_desc_va = lay.experts_w13_va,
+                .router_ids_va = rids_off_va,
+                .y_rot_va = ws.moe_x_f16_s.va,
+                .pairs = pairs_u32,
+                .x_src_div = top_k,
+                .expert_mod = emod,
+                .k_len = H,
+                .k_pad = H,
+                .use_swiglu = 0,
+                .gate_cap = cfg.mlp_gate_softcap,
+                .up_cap = cfg.mlp_up_softcap,
+                .col_off = 0,
+                .act_off = 0,
+            };
+            try m.device.submitKernelEx(q, moe_fwht, .{ pairs_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw1), null, q_par);
+
+            // Both RDNA2 and RDNA3 tile BN=256 (<= 2 * max_tiles_w13).
+            const nt_w13_a16: u32 = ws.max_tiles_w13 * 2;
+            const mm1 = abi.Hix2MoePrefillA8Args{
+                .x_i8_va = ws.moe_x_f16_s.va,
+                .x_sc_va = 0,
+                .sorted_ids_va = ws.sorted_ids_s.va,
+                .cta_info_va = ws.cta_info_s.va,
+                .num_ctas_va = ws.num_ctas_s.va,
+                .experts_desc_va = lay.experts_w13_va,
+                .out_f16_va = ws.gu_s.va,
+                .pairs = pairs_u32,
+                .x_src_div = top_k,
+                .out_stride = 2 * inter,
+                .expert_mod = emod,
+            };
+            try m.device.submitKernelEx(q, a16_k, .{ max_ctas, nt_w13_a16, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1), null, q_pipe);
+            if (lay.experts_w3_va != 0) {
+                var mm1_w3 = mm1;
+                mm1_w3.experts_desc_va = lay.experts_w3_va;
+                try m.device.submitKernelEx(q, a16_k, .{ max_ctas, nt_w13_a16, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm1_w3), null, q_par);
+            }
+
+            const fw2 = abi.Hix2BatchedMoeFwhtArgs{
+                .x_va = ws.gu_s.va,
+                .experts_desc_va = lay.experts_w2_va,
+                .router_ids_va = rids_off_va,
+                .y_rot_va = ws.moe_x_f16_s.va,
+                .pairs = pairs_u32,
+                .x_src_div = 1,
+                .expert_mod = emod,
+                .k_len = inter,
+                .k_pad = m.tp_k_pad,
+                .use_swiglu = 1,
+                .gate_cap = cfg.mlp_gate_softcap,
+                .up_cap = cfg.mlp_up_softcap,
+                .col_off = m.tp_col_off,
+                .act_off = m.tp_act_off,
+            };
+            try m.device.submitKernelEx(q, moe_fwht, .{ pairs_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null, q_pipe);
+
+            const nt_w2_a16: u32 = ws.max_tiles_w2 * 2;
+            const mm2 = abi.Hix2MoePrefillA8Args{
+                .x_i8_va = ws.moe_x_f16_s.va,
+                .x_sc_va = 0,
+                .sorted_ids_va = ws.sorted_ids_s.va,
+                .cta_info_va = ws.cta_info_s.va,
+                .num_ctas_va = ws.num_ctas_s.va,
+                .experts_desc_va = lay.experts_w2_va,
+                .out_f16_va = exp_out_off_va,
+                .pairs = pairs_u32,
+                .x_src_div = 1,
+                .out_stride = H,
+                .expert_mod = emod,
+            };
+            try m.device.submitKernelEx(q, a16_k, .{ max_ctas, nt_w2_a16, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2), null, q_pipe);
+            return;
+        }
+
+        const moe_grp = k.moe_group orelse return error.KernelNotLoaded;
         const hi2_moe = k.hi2_moe orelse return error.KernelNotLoaded;
 
         const grp_a = abi.Hix2BatchedMoeGroupArgs{
