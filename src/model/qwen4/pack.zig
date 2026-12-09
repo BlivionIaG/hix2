@@ -9,6 +9,7 @@ const st_dir = @import("../../loader/safetensors_dir.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const qwen4_ngram = @import("ngram.zig");
+const types = @import("types.zig");
 const model_pack = @import("../pack.zig");
 
 const readExactFd = util.common.readExactFd;
@@ -66,6 +67,17 @@ fn computePackSourceId(
         const fd: linux.fd_t = @intCast(rc);
         defer _ = linux.close(fd);
         _ = try hashFileSample(&h, fd);
+    }
+    if (dir.mtp_file != null) {
+        h.update("mtp.safetensors\x00");
+        const mp = try std.fmt.allocPrintSentinel(allocator, "{s}/mtp.safetensors", .{dir.dir_path}, 0);
+        defer allocator.free(mp);
+        const mrc = linux.open(mp.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(mrc) == .SUCCESS) {
+            const mfd: linux.fd_t = @intCast(mrc);
+            defer _ = linux.close(mfd);
+            _ = try hashFileSample(&h, mfd);
+        }
     }
 
     var out: [32]u8 = undefined;
@@ -468,6 +480,15 @@ fn packQwen4CheckpointInternal(
         }
     }
 
+    const has_mtp = (try dir.getTensor("mtp.fc_embedding.weight")) != null;
+    if (has_mtp) {
+        var mtp_dims_buf: [4]usize = undefined;
+        for (types.QWEN4_MTP_TENSOR_MAP) |entry| {
+            const shp = types.mtpExpectedDims(&mc, entry.shape_kind, &mtp_dims_buf);
+            try addPlan(allocator, &specs, entry.pack_name, .f16, shp);
+        }
+    }
+
     try addPlan(allocator, &specs, "meta.config_json", .u8, &.{cfg_json_bytes.len});
     try addPlan(allocator, &specs, "meta.source_id", .u8, &.{src_id.len});
     if (gen_json_bytes) |gb| try addPlan(allocator, &specs, "meta.generation_config_json", .u8, &.{gb.len});
@@ -619,6 +640,14 @@ fn packQwen4CheckpointInternal(
             try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.visual.blocks.{d}.mlp.linear_fc1.bias", .{vi}), try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.fc1_b", .{vi}), .f16, &.{vmlp});
             try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.visual.blocks.{d}.mlp.linear_fc2.weight", .{vi}), try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.fc2_w", .{vi}), .f16, &.{ vh, vmlp });
             try writeConv(allocator, &sw, dir, try std.fmt.bufPrint(&kbuf, "model.visual.blocks.{d}.mlp.linear_fc2.bias", .{vi}), try std.fmt.bufPrint(&nbuf, "vis.blk.{d}.fc2_b", .{vi}), .f16, &.{vh});
+        }
+    }
+
+    if (has_mtp) {
+        var mtp_dims_buf: [4]usize = undefined;
+        for (types.QWEN4_MTP_TENSOR_MAP) |entry| {
+            const shp = types.mtpExpectedDims(&mc, entry.shape_kind, &mtp_dims_buf);
+            try writeConv(allocator, &sw, dir, entry.hf_name, entry.pack_name, .f16, shp);
         }
     }
 

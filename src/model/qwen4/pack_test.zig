@@ -6,7 +6,10 @@ const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
+const st = @import("../../loader/safetensors.zig");
 const qwen4_ngram = @import("ngram.zig");
+const model_config = @import("../../loader/model_config.zig");
+const types = @import("types.zig");
 const pack_qwen4 = @import("pack.zig");
 
 // ---------------------------------------------------------------------------
@@ -614,4 +617,151 @@ test "pack_qwen4 builds valid SHA256 HI2 v6 pack and mmap" {
     try std.testing.expectEqual(@as(u32, 512), descs[0].r_total);
     try std.testing.expectEqual(@as(u32, 2048), descs[0].k_cols);
     try std.testing.expectEqual(@as(i32, 9), descs[0].uniform_cid);
+}
+
+pub fn writeSyntheticQwen4MtpSafetensors(
+    allocator: std.mem.Allocator,
+    dir_path: []const u8,
+    file_name: []const u8,
+    inter: usize,
+    n_exp: usize,
+    seed_base: u32,
+) !void {
+    var mc: model_config.ModelConfig = .{ .arch = .qwen4_moe };
+    mc.hidden_size = 2048;
+    mc.hc_count = 4;
+    mc.hc_lowrank = 256;
+    mc.num_attention_heads = 16;
+    mc.num_key_value_heads = 2;
+    mc.head_dim = 256;
+    mc.indexer_n_heads = 4;
+    mc.indexer_head_dim = 128;
+    mc.n_routed_experts = @intCast(n_exp);
+    mc.intermediate_size = @intCast(inter);
+    mc.shared_expert_intermediate_size = @intCast(inter);
+
+    var specs = std.ArrayList(SynthTensorSpec).empty;
+    defer {
+        for (specs.items) |sp| {
+            allocator.free(sp.name);
+            allocator.free(sp.data);
+        }
+        specs.deinit(allocator);
+    }
+
+    var s: u32 = seed_base;
+    var tmp_dims: [4]usize = undefined;
+    for (types.QWEN4_MTP_TENSOR_MAP, 0..) |entry, ei| {
+        const dims = types.mtpExpectedDims(&mc, entry.shape_kind, &tmp_dims);
+        var nel: usize = 1;
+        var sa: [4]usize = .{ 0, 0, 0, 0 };
+        for (dims, 0..) |d, di| {
+            nel *= d;
+            sa[di] = d;
+        }
+        const raw = try allocator.alloc(u8, nel * 2);
+        errdefer allocator.free(raw);
+        const scale: f64 = if (std.mem.endsWith(u8, entry.hf_name, "norm.weight") or
+            std.mem.endsWith(u8, entry.hf_name, "layernorm.weight") or
+            std.mem.endsWith(u8, entry.hf_name, "norm_embedding.weight") or
+            std.mem.endsWith(u8, entry.hf_name, "norm_hidden.weight")) 0.01 else 0.025;
+        for (0..nel) |i| {
+            const x = (@as(f64, @floatFromInt(xs32(&s) % 2001)) / 1000.0 - 1.0) * scale;
+            const f: f32 = @floatCast(x + 0.001 * @as(f64, @floatFromInt(ei % 5)));
+            const u: u32 = @bitCast(f);
+            const bf: u16 = @truncate(u >> 16);
+            std.mem.writeInt(u16, raw[i * 2 ..][0..2], bf, .little);
+        }
+        try specs.append(allocator, .{
+            .name = try allocator.dupe(u8, entry.hf_name),
+            .dtype_str = "BF16",
+            .shape = sa,
+            .ndim = @intCast(dims.len),
+            .data = raw,
+        });
+    }
+
+    var hdr = std.ArrayList(u8).empty;
+    defer hdr.deinit(allocator);
+    try hdr.appendSlice(allocator, "{\"__metadata__\":{\"mtp\":\"1\"}");
+    var off: usize = 0;
+    for (specs.items) |sp| {
+        try hdr.appendSlice(allocator, ",\"");
+        try hdr.appendSlice(allocator, sp.name);
+        try hdr.appendSlice(allocator, "\":{\"dtype\":\"");
+        try hdr.appendSlice(allocator, sp.dtype_str);
+        try hdr.appendSlice(allocator, "\",\"shape\":[");
+        for (0..sp.ndim) |si| {
+            if (si > 0) try hdr.append(allocator, ',');
+            var tb: [32]u8 = undefined;
+            try hdr.appendSlice(allocator, try std.fmt.bufPrint(&tb, "{d}", .{sp.shape[si]}));
+        }
+        try hdr.appendSlice(allocator, "],\"data_offsets\":[");
+        var b0: [32]u8 = undefined;
+        var b1: [32]u8 = undefined;
+        try hdr.appendSlice(allocator, try std.fmt.bufPrint(&b0, "{d}", .{off}));
+        try hdr.append(allocator, ',');
+        off += sp.data.len;
+        try hdr.appendSlice(allocator, try std.fmt.bufPrint(&b1, "{d}", .{off}));
+        try hdr.appendSlice(allocator, "]}");
+    }
+    try hdr.append(allocator, '}');
+
+    const st_p = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir_path, file_name }, 0);
+    defer allocator.free(st_p);
+    const fd_rc = linux.open(st_p.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.OpenFailed;
+    const fd: linux.fd_t = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    var lbuf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &lbuf, @intCast(hdr.items.len), .little);
+    try util.common.writeAllFd(fd, &lbuf);
+    try util.common.writeAllFd(fd, hdr.items);
+    for (specs.items) |sp| try util.common.writeAllFd(fd, sp.data);
+}
+
+test "pack_qwen4 packs and updates companion mtp.safetensors (BF16->F16)" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_q4mtp_pack_test");
+    defer {
+        inline for (.{ "config.json", "model.safetensors", "mtp.safetensors", "model.hix2pack" }) |fname| {
+            if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_dir, fname }, 0)) |p| {
+                defer allocator.free(p);
+                _ = linux.unlink(p.ptr);
+            } else |_| {}
+        }
+        if (allocator.allocSentinel(u8, tmp_dir.len, 0)) |dz| {
+            defer allocator.free(dz);
+            @memcpy(dz, tmp_dir);
+            _ = linux.rmdir(dz.ptr);
+        } else |_| {}
+        allocator.free(tmp_dir);
+    }
+    const pack_path = try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{tmp_dir});
+    defer allocator.free(pack_path);
+
+    try writeSyntheticQwen4V5Safetensors(allocator, tmp_dir, 128, 256, 16, 4);
+    try writeSyntheticQwen4MtpSafetensors(allocator, tmp_dir, "mtp.safetensors", 256, 16, 0x7711);
+
+    var discard_buf: [256]u8 = undefined;
+    var disc = std.Io.Writer.Discarding.init(&discard_buf);
+    _ = try pack_qwen4.packQwen4CheckpointAtomicOpts(allocator, tmp_dir, pack_path, false, &disc.writer);
+
+    var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, true);
+    defer stream.deinit();
+    for (types.QWEN4_MTP_TENSOR_MAP) |entry| {
+        const ent = stream.getEntry(entry.pack_name) orelse return error.MissingPackEntry;
+        try std.testing.expectEqual(st.DType.f16, ent.dtype);
+    }
+    const old_id = try stream.readEntryAlloc(allocator, "meta.source_id");
+    defer allocator.free(old_id);
+
+    // Updating mtp.safetensors must invalidate source_id and trigger repack.
+    try writeSyntheticQwen4MtpSafetensors(allocator, tmp_dir, "mtp.safetensors", 256, 16, 0x9922);
+    _ = try pack_qwen4.packQwen4CheckpointAtomicOpts(allocator, tmp_dir, pack_path, false, &disc.writer);
+    var stream2 = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, true);
+    defer stream2.deinit();
+    const new_id = try stream2.readEntryAlloc(allocator, "meta.source_id");
+    defer allocator.free(new_id);
+    try std.testing.expect(!std.mem.eql(u8, old_id, new_id));
 }

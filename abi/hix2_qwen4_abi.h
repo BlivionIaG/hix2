@@ -871,6 +871,56 @@ struct Hix2Qwen4MoeSwigluFwhtArgs {
     uint32_t pad;
 };
 
+struct Hix2Qwen4MtpGemmaNormArgs {
+    uint64_t x_va;
+    uint64_t weight_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t dim;
+    float eps;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4MtpBroadcastAddArgs {
+    uint64_t hidden_proj_va;
+    uint64_t embed_proj_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t hc_count;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4MtpSwigluArgs {
+    uint64_t gate_va;
+    uint64_t up_va;
+    uint64_t out_va;
+    uint32_t n_elems;
+    uint32_t pad;
+};
+
+struct Hix2Qwen4MtpMoeGateUpArgs {
+    uint64_t x_va;
+    uint64_t w13_va;
+    uint64_t router_ids_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t top_k;
+    uint32_t hidden_size;
+    uint32_t inter_size;
+};
+
+struct Hix2Qwen4MtpMoeDownArgs {
+    uint64_t x_va;
+    uint64_t w2_va;
+    uint64_t router_ids_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t top_k;
+    uint32_t hidden_size;
+    uint32_t inter_size;
+};
+
 #ifdef __cplusplus
 }
 
@@ -924,6 +974,11 @@ static_assert(sizeof(struct Hix2Qwen4GdnChunkPrepArgs) == 112, "Hix2Qwen4GdnChun
 static_assert(sizeof(struct Hix2Qwen4GdnChunkScanArgs) == 80, "Hix2Qwen4GdnChunkScanArgs size");
 static_assert(sizeof(struct Hix2Qwen4MoeSortParArgs) == 64, "Hix2Qwen4MoeSortParArgs size");
 static_assert(sizeof(struct Hix2Qwen4MoeSwigluFwhtArgs) == 72, "Hix2Qwen4MoeSwigluFwhtArgs size");
+static_assert(sizeof(struct Hix2Qwen4MtpGemmaNormArgs) == 40, "Hix2Qwen4MtpGemmaNormArgs size");
+static_assert(sizeof(struct Hix2Qwen4MtpBroadcastAddArgs) == 40, "Hix2Qwen4MtpBroadcastAddArgs size");
+static_assert(sizeof(struct Hix2Qwen4MtpSwigluArgs) == 32, "Hix2Qwen4MtpSwigluArgs size");
+static_assert(sizeof(struct Hix2Qwen4MtpMoeGateUpArgs) == 48, "Hix2Qwen4MtpMoeGateUpArgs size");
+static_assert(sizeof(struct Hix2Qwen4MtpMoeDownArgs) == 48, "Hix2Qwen4MtpMoeDownArgs size");
 #endif
 
 #endif /* HIX2_QWEN4_ABI_H */

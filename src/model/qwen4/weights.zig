@@ -7,6 +7,7 @@ const KvPagerMod = @import("../../mem/kv_pager.zig");
 const KvOffloadMod = @import("../../mem/kv_offload.zig");
 const RadixMod = @import("../../mem/radix_tree.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
+const st_dir = @import("../../loader/safetensors_dir.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
@@ -57,6 +58,36 @@ pub fn estimateServingVramFromPackTp(
     };
 }
 
+pub fn packHasMtp(allocator: std.mem.Allocator, pack_path: []const u8) !bool {
+    var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
+    defer stream.deinit();
+    return stream.getEntry("mtp.fc_embedding") != null;
+}
+
+pub fn estimateServingVramFromPackTpWithSpec(
+    allocator: std.mem.Allocator,
+    pack_path: []const u8,
+    max_seq: u32,
+    max_chunk: u32,
+    moe_offload_vram_mb: usize,
+    kv_mode: KvPagerMod.KvCacheMode,
+    tp_world: u32,
+    want_mtp: bool,
+) !types.Qwen4VramEstimate {
+    var est = try estimateServingVramFromPackTp(allocator, pack_path, max_seq, max_chunk, moe_offload_vram_mb, kv_mode, tp_world);
+    if (want_mtp) {
+        var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
+        defer stream.deinit();
+        const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
+        defer allocator.free(cfg_bytes);
+        const mc = try model_config.parseConfigJson(allocator, cfg_bytes);
+        est.weights_bytes += types.Qwen4MtpWeights.computeWeightVramBytes(&mc) + 128 * 1024;
+        // 1-layer MTP QSA KV + state rollback snapshot (~62 MiB)
+        est.scratch_bytes += 96 * 1024 * 1024;
+    }
+    return est;
+}
+
 pub const Qwen4Weights = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -71,6 +102,7 @@ pub const Qwen4Weights = struct {
     weights_arena: arena_mod.VramArena,
     is_real_weights: bool,
     has_vision: bool = false,
+    mtp: ?types.Qwen4MtpWeights = null,
 
     embed_row_i8: arena_mod.VramSlice,
     embed_row_scale: arena_mod.VramSlice,
@@ -90,6 +122,143 @@ pub const Qwen4Weights = struct {
         const bytes = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
         defer self.allocator.free(bytes);
         return try self.weights_arena.allocUpload(self.device, bytes, 128);
+    }
+
+    fn readMtpRawF16Bytes(
+        self: *Qwen4Weights,
+        src_opt: ?*st_dir.MtpTensorSource,
+        hf_name: []const u8,
+        pack_name: []const u8,
+        expected_elems: usize,
+    ) ![]u16 {
+        if (src_opt) |ms| {
+            const vals = try ms.loadTensorAsF16U16(self.allocator, hf_name);
+            errdefer self.allocator.free(vals);
+            if (vals.len != expected_elems) return error.ShapeMismatch;
+            return vals;
+        }
+        const ent = self.stream.?.getEntry(pack_name) orelse return error.MissingPackEntry;
+        if (ent.byte_len != expected_elems * 2) return error.ShapeMismatch;
+        const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, pack_name);
+        errdefer self.allocator.free(raw);
+        const out = try self.allocator.alloc(u16, expected_elems);
+        @memcpy(std.mem.sliceAsBytes(out), raw);
+        self.allocator.free(raw);
+        return out;
+    }
+
+    fn uploadMtpTensor(
+        self: *Qwen4Weights,
+        src_opt: ?*st_dir.MtpTensorSource,
+        hf_name: []const u8,
+        pack_name: []const u8,
+        expected_elems: usize,
+    ) !arena_mod.VramSlice {
+        if (src_opt == null) {
+            const ent = self.stream.?.getEntry(pack_name) orelse return error.MissingPackEntry;
+            if (ent.byte_len != expected_elems * 2) return error.ShapeMismatch;
+            return try self.uploadEntry(pack_name);
+        }
+        const vals = try self.readMtpRawF16Bytes(src_opt, hf_name, pack_name, expected_elems);
+        defer self.allocator.free(vals);
+        return try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(vals), 128);
+    }
+
+    fn uploadMtpTensorRowSlice(
+        self: *Qwen4Weights,
+        src_opt: ?*st_dir.MtpTensorSource,
+        hf_name: []const u8,
+        pack_name: []const u8,
+        total_rows: usize,
+        cols: usize,
+        row_off: usize,
+        row_cnt: usize,
+    ) !arena_mod.VramSlice {
+        if (row_off == 0 and row_cnt == total_rows) {
+            return try self.uploadMtpTensor(src_opt, hf_name, pack_name, total_rows * cols);
+        }
+        if (src_opt == null) {
+            const ent = self.stream.?.getEntry(pack_name) orelse return error.MissingPackEntry;
+            if (ent.byte_len != total_rows * cols * 2) return error.ShapeMismatch;
+            return try self.uploadEntryByteRange(pack_name, row_off * cols * 2, row_cnt * cols * 2);
+        }
+        const vals = try self.readMtpRawF16Bytes(src_opt, hf_name, pack_name, total_rows * cols);
+        defer self.allocator.free(vals);
+        return try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(vals[row_off * cols .. (row_off + row_cnt) * cols]), 128);
+    }
+
+    fn uploadMtpTensorColSlice(
+        self: *Qwen4Weights,
+        src_opt: ?*st_dir.MtpTensorSource,
+        hf_name: []const u8,
+        pack_name: []const u8,
+        rows: usize,
+        total_cols: usize,
+        col_off: usize,
+        col_cnt: usize,
+    ) !arena_mod.VramSlice {
+        if (col_off == 0 and col_cnt == total_cols) {
+            return try self.uploadMtpTensor(src_opt, hf_name, pack_name, rows * total_cols);
+        }
+        const vals = try self.readMtpRawF16Bytes(src_opt, hf_name, pack_name, rows * total_cols);
+        defer self.allocator.free(vals);
+        const sliced = try self.allocator.alloc(u16, rows * col_cnt);
+        defer self.allocator.free(sliced);
+        for (0..rows) |r_i| {
+            @memcpy(sliced[r_i * col_cnt ..][0..col_cnt], vals[r_i * total_cols + col_off ..][0..col_cnt]);
+        }
+        return try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(sliced), 128);
+    }
+
+    fn uploadMtpExpertsW13(
+        self: *Qwen4Weights,
+        src_opt: ?*st_dir.MtpTensorSource,
+        n_exp: usize,
+        inter: usize,
+        H: usize,
+        part_off: usize,
+        inter_local: usize,
+    ) !arena_mod.VramSlice {
+        if (part_off == 0 and inter_local == inter) {
+            return try self.uploadMtpTensor(src_opt, "mtp.layers.0.mlp.experts.gate_up_proj", "mtp.L0.moe.w13", n_exp * 2 * inter * H);
+        }
+        const vals = try self.readMtpRawF16Bytes(src_opt, "mtp.layers.0.mlp.experts.gate_up_proj", "mtp.L0.moe.w13", n_exp * 2 * inter * H);
+        defer self.allocator.free(vals);
+        const sliced = try self.allocator.alloc(u16, n_exp * 2 * inter_local * H);
+        defer self.allocator.free(sliced);
+        for (0..n_exp) |e| {
+            const src_e = vals[e * 2 * inter * H ..][0 .. 2 * inter * H];
+            const dst_e = sliced[e * 2 * inter_local * H ..][0 .. 2 * inter_local * H];
+            @memcpy(dst_e[0 .. inter_local * H], src_e[part_off * H ..][0 .. inter_local * H]);
+            @memcpy(dst_e[inter_local * H .. 2 * inter_local * H], src_e[(inter + part_off) * H ..][0 .. inter_local * H]);
+        }
+        return try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(sliced), 128);
+    }
+
+    fn uploadMtpExpertsW2(
+        self: *Qwen4Weights,
+        src_opt: ?*st_dir.MtpTensorSource,
+        n_exp: usize,
+        H: usize,
+        inter: usize,
+        k_lo: usize,
+        inter_local: usize,
+    ) !arena_mod.VramSlice {
+        if (k_lo == 0 and inter_local == inter) {
+            return try self.uploadMtpTensor(src_opt, "mtp.layers.0.mlp.experts.down_proj", "mtp.L0.moe.w2", n_exp * H * inter);
+        }
+        const vals = try self.readMtpRawF16Bytes(src_opt, "mtp.layers.0.mlp.experts.down_proj", "mtp.L0.moe.w2", n_exp * H * inter);
+        defer self.allocator.free(vals);
+        const sliced = try self.allocator.alloc(u16, n_exp * H * inter_local);
+        defer self.allocator.free(sliced);
+        for (0..n_exp) |e| {
+            for (0..H) |r_i| {
+                const src_off = (e * H + r_i) * inter + k_lo;
+                const dst_off = (e * H + r_i) * inter_local;
+                @memcpy(sliced[dst_off..][0..inter_local], vals[src_off..][0..inter_local]);
+            }
+        }
+        return try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(sliced), 128);
     }
 
     fn uploadEntryByteRange(self: *Qwen4Weights, name: []const u8, byte_off: usize, byte_len: usize) !arena_mod.VramSlice {
@@ -443,8 +612,17 @@ pub const Qwen4Weights = struct {
         }
         const ple_mode = ngram.resolvePleStorageMode(cfg.ple_storage, ple_total_bytes);
 
+        if (cfg.speculator_mode == .dflash2) return error.UnsupportedSpeculator;
+        const has_mtp_pack = (stream.getEntry("mtp.fc_embedding") != null);
+        if (cfg.speculator_mode == .mtp and cfg.mtp_model_path == null and !has_mtp_pack) {
+            return error.MissingMtpWeights;
+        }
+        const load_mtp = (cfg.speculator_mode == .auto or cfg.speculator_mode == .mtp) and
+            (cfg.mtp_model_path != null or has_mtp_pack);
+
         const offload_moe = cfg.moeOffloadEnabled();
-        const vram_bytes = types.computeWeightVramBytesTp(stream.entries, mc.n_routed_experts, offload_moe, tp_world, sh.shard_qsa_kv);
+        const vram_bytes = types.computeWeightVramBytesTp(stream.entries, mc.n_routed_experts, offload_moe, tp_world, sh.shard_qsa_kv) +
+            (if (load_mtp) types.Qwen4MtpWeights.computeWeightVramBytes(&mc) + 64 * 1024 else 0);
 
         var weights_arena = try arena_mod.VramArena.init(device, dev_idx, vram_bytes, mem_kind);
         errdefer weights_arena.deinit(device);
@@ -750,6 +928,68 @@ pub const Qwen4Weights = struct {
 
             self.layers[l] = lw;
             loaded_layers = l + 1;
+        }
+
+        if (load_mtp) {
+            var mtp_src_opt: ?st_dir.MtpTensorSource = if (cfg.mtp_model_path) |mp|
+                try st_dir.MtpTensorSource.open(allocator, mp)
+            else
+                null;
+            defer if (mtp_src_opt) |*ms| ms.deinit();
+            const ms_ptr: ?*st_dir.MtpTensorSource = if (mtp_src_opt) |*ms| ms else null;
+
+            const HC_mtp: usize = @intCast(mc.hc_count);
+            const HCH_mtp: usize = HC_mtp * H;
+            const R_hc_mtp: usize = @intCast(mc.hc_lowrank);
+            const h_q_mtp: usize = @intCast(mc.num_attention_heads);
+            const h_kv_mtp: usize = @intCast(mc.num_key_value_heads);
+            const D_mtp: usize = @intCast(mc.head_dim);
+            const i_h_mtp: usize = @intCast(mc.indexer_n_heads);
+            const i_d_mtp: usize = @intCast(mc.indexer_head_dim);
+            const n_exp_mtp: usize = @intCast(mc.n_routed_experts);
+            const inter_mtp: usize = @intCast(mc.intermediate_size);
+            const sh_inter_mtp: usize = @intCast(mc.shared_expert_intermediate_size);
+
+            self.mtp = .{
+                .pre_fc_norm_embedding = try self.uploadMtpTensor(ms_ptr, "mtp.pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_embedding", H),
+                .pre_fc_norm_hidden = try self.uploadMtpTensor(ms_ptr, "mtp.pre_fc_norm_hidden.weight", "mtp.pre_fc_norm_hidden", HCH_mtp),
+                .fc_embedding = try self.uploadMtpTensor(ms_ptr, "mtp.fc_embedding.weight", "mtp.fc_embedding", H * H),
+                .fc_hidden = try self.uploadMtpTensor(ms_ptr, "mtp.fc_hidden.weight", "mtp.fc_hidden", H * H),
+                .final_hc = .{
+                    .norm = try self.uploadMtpTensor(ms_ptr, "mtp.hyper_connection_mixer.hc_norm.weight", "mtp.final_hc.norm", HCH_mtp),
+                    .down = try self.uploadMtpTensor(ms_ptr, "mtp.hyper_connection_mixer.input_mix_weight_down.weight", "mtp.final_hc.down", R_hc_mtp * HCH_mtp),
+                    .up = try self.uploadMtpTensor(ms_ptr, "mtp.hyper_connection_mixer.input_mix_weight_up.weight", "mtp.final_hc.up", HCH_mtp * R_hc_mtp),
+                    .inj = .{ .va = 0, .offset = 0, .size = 0 },
+                },
+                .attn_hc = .{
+                    .norm = try self.uploadMtpTensor(ms_ptr, "mtp.layers.0.attn_hyper_connection.hc_norm.weight", "mtp.L0.attn_hc.norm", HCH_mtp),
+                    .down = try self.uploadMtpTensor(ms_ptr, "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight", "mtp.L0.attn_hc.down", R_hc_mtp * HCH_mtp),
+                    .up = try self.uploadMtpTensor(ms_ptr, "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight", "mtp.L0.attn_hc.up", HCH_mtp * R_hc_mtp),
+                    .inj = try self.uploadMtpTensor(ms_ptr, "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight", "mtp.L0.attn_hc.inj", HC_mtp * HCH_mtp),
+                },
+                .mlp_hc = .{
+                    .norm = try self.uploadMtpTensor(ms_ptr, "mtp.layers.0.mlp_hyper_connection.hc_norm.weight", "mtp.L0.mlp_hc.norm", HCH_mtp),
+                    .down = try self.uploadMtpTensor(ms_ptr, "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight", "mtp.L0.mlp_hc.down", R_hc_mtp * HCH_mtp),
+                    .up = try self.uploadMtpTensor(ms_ptr, "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight", "mtp.L0.mlp_hc.up", HCH_mtp * R_hc_mtp),
+                    .inj = try self.uploadMtpTensor(ms_ptr, "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight", "mtp.L0.mlp_hc.inj", HC_mtp * HCH_mtp),
+                },
+                .q_proj = try self.uploadMtpTensorRowSlice(ms_ptr, "mtp.layers.0.self_attn.q_proj.weight", "mtp.L0.qsa.q", 2 * h_q_mtp * D_mtp, H, sh.qsa_q_row_off, sh.qsa_q_rows_local),
+                .k_proj = try self.uploadMtpTensorRowSlice(ms_ptr, "mtp.layers.0.self_attn.k_proj.weight", "mtp.L0.qsa.k", h_kv_mtp * D_mtp, H, sh.qsa_kv_row_off, sh.qsa_kv_rows_local),
+                .v_proj = try self.uploadMtpTensorRowSlice(ms_ptr, "mtp.layers.0.self_attn.v_proj.weight", "mtp.L0.qsa.v", h_kv_mtp * D_mtp, H, sh.qsa_kv_row_off, sh.qsa_kv_rows_local),
+                .o_proj = try self.uploadMtpTensorColSlice(ms_ptr, "mtp.layers.0.self_attn.o_proj.weight", "mtp.L0.qsa.o", H, h_q_mtp * D_mtp, sh.qsa_o_k_lo, sh.qsa_o_k_slice),
+                .q_norm = try self.uploadMtpTensor(ms_ptr, "mtp.layers.0.self_attn.q_norm.weight", "mtp.L0.qsa.q_norm", D_mtp),
+                .k_norm = try self.uploadMtpTensor(ms_ptr, "mtp.layers.0.self_attn.k_norm.weight", "mtp.L0.qsa.k_norm", D_mtp),
+                .idx_qk = try self.uploadMtpTensor(ms_ptr, "mtp.layers.0.self_attn.indexer.index_qk_proj.weight", "mtp.L0.qsa.idx_qk", (i_h_mtp + 1) * i_d_mtp * H),
+                .idx_q_ln = try self.uploadMtpTensor(ms_ptr, "mtp.layers.0.self_attn.indexer.q_layernorm.weight", "mtp.L0.qsa.idx_q_ln", i_d_mtp),
+                .idx_k_ln = try self.uploadMtpTensor(ms_ptr, "mtp.layers.0.self_attn.indexer.k_layernorm.weight", "mtp.L0.qsa.idx_k_ln", i_d_mtp),
+                .moe_gate = try self.uploadMtpTensor(ms_ptr, "mtp.layers.0.mlp.gate.weight", "mtp.L0.moe.gate", n_exp_mtp * H),
+                .sh_gate_w = try self.uploadMtpTensor(ms_ptr, "mtp.layers.0.mlp.shared_expert_gate.weight", "mtp.L0.moe.sh_gate_w", H),
+                .sh_gate = try self.uploadMtpTensorRowSlice(ms_ptr, "mtp.layers.0.mlp.shared_expert.gate_proj.weight", "mtp.L0.moe.sh_gate", sh_inter_mtp, H, sh.moe_sh_off, sh.sh_inter_local),
+                .sh_up = try self.uploadMtpTensorRowSlice(ms_ptr, "mtp.layers.0.mlp.shared_expert.up_proj.weight", "mtp.L0.moe.sh_up", sh_inter_mtp, H, sh.moe_sh_off, sh.sh_inter_local),
+                .sh_down = try self.uploadMtpTensorColSlice(ms_ptr, "mtp.layers.0.mlp.shared_expert.down_proj.weight", "mtp.L0.moe.sh_down", H, sh_inter_mtp, sh.moe_sh_off, sh.sh_inter_local),
+                .experts_w13 = try self.uploadMtpExpertsW13(ms_ptr, n_exp_mtp, inter_mtp, H, sh.moe_w13_part_off, sh.inter_local),
+                .experts_w2 = try self.uploadMtpExpertsW2(ms_ptr, n_exp_mtp, H, inter_mtp, sh.moe_w2_k_lo, sh.inter_local),
+            };
         }
 
         if (offload_moe) {

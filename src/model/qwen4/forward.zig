@@ -3426,6 +3426,7 @@ pub fn forwardBatch(
     @memset(out_tokens[0..items.len], 0);
 
     if (self.tp_world == 1 and
+        !self.mtp_capture_sync and
         self.cfg.enable_megakernel and
         self.w.mc.quant_format == .hi2_v5_0 and
         self.mega_worker != null and
@@ -3814,7 +3815,8 @@ pub fn forwardBatch(
         }
 
         if (n_sample == 0) {
-            const can_defer_wait = (self.w.expert_pager == null) and
+            const can_defer_wait = (!self.mtp_capture_sync) and
+                (self.w.expert_pager == null) and
                 (vis_cnt == 0) and
                 (mrope_src == null) and
                 (self.w.num_ple_layers == 0 or self.ple_worker.use_async) and
