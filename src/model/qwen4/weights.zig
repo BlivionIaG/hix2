@@ -107,8 +107,8 @@ pub fn computeMtpVramExtra(
 
     const chunk_scratch = max_chunk_eff * (2 * H + 3 * HCH + @as(usize, sh.sh_inter_local)) * 2;
     const verify_scratch = 5 * (H * 2 + @as(usize, sh.vocab_local) * 4 + 12 + 64 * 8);
-    // Single shared pre-verify target rollback snapshot buffer (~62 MiB).
-    const rollback_snap_bytes: usize = 64 * 1024 * 1024;
+    // Two shared target recurrent state banks (bank 1 + bank 2) for MTP rollback / zero-rerun verify (~124 MiB).
+    const rollback_snap_bytes: usize = 128 * 1024 * 1024;
     return .{
         .per_slot_bytes = @intCast(per_slot_kv + per_slot_extra),
         .scratch_bytes = @intCast(64 * 1024 + chunk_scratch + verify_scratch + rollback_snap_bytes + 4096),

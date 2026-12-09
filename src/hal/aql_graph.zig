@@ -144,6 +144,18 @@ pub const AqlGraph = struct {
         const hp = self.kernarg_buf.host_ptr orelse return;
         applyPatchesToSliceEx(hp, self.patches.items, pos_per_seq, rand_per_seq, ple_base_va, ple_stride_bytes);
     }
+
+    pub fn applyPatchesExWithLen(
+        self: *const AqlGraph,
+        pos_per_seq: []const u32,
+        tok_len_per_seq: ?[]const u32,
+        rand_per_seq: []const f32,
+        ple_base_va: u64,
+        ple_stride_bytes: u64,
+    ) void {
+        const hp = self.kernarg_buf.host_ptr orelse return;
+        applyPatchesToSliceExWithLen(hp, self.patches.items, pos_per_seq, tok_len_per_seq, rand_per_seq, ple_base_va, ple_stride_bytes);
+    }
 };
 
 /// Fixed-capacity LRU cache of `AqlGraph` instances keyed by `Key`.
@@ -273,12 +285,27 @@ pub fn applyPatchesToSliceEx(
     ple_base_va: u64,
     ple_stride_bytes: u64,
 ) void {
+    applyPatchesToSliceExWithLen(hp, patches, pos_per_seq, null, rand_per_seq, ple_base_va, ple_stride_bytes);
+}
+
+pub fn applyPatchesToSliceExWithLen(
+    hp: [*]u8,
+    patches: []const PatchSlot,
+    pos_per_seq: []const u32,
+    tok_len_per_seq: ?[]const u32,
+    rand_per_seq: []const f32,
+    ple_base_va: u64,
+    ple_stride_bytes: u64,
+) void {
     if (patches.len == 0) return;
     for (patches) |slot| {
         const si: usize = slot.seq_idx;
         switch (slot.kind) {
             .pos_u32 => std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], pos_per_seq[si], .little),
-            .seq_len_u32 => std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], pos_per_seq[si] + 1, .little),
+            .seq_len_u32 => {
+                const len_i: u32 = if (tok_len_per_seq) |tl| tl[si] else 1;
+                std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], pos_per_seq[si] + len_i, .little);
+            },
             .rand_f32 => std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], @bitCast(rand_per_seq[si]), .little),
             .ple_e_va_u64 => std.mem.writeInt(u64, hp[slot.kernarg_off..][0..8], ple_base_va + @as(u64, si) * ple_stride_bytes, .little),
         }
@@ -328,6 +355,11 @@ test "aql_graph kernarg allocation, patching, and reset" {
     const got_rand: f32 = @bitCast(std.mem.readInt(u32, backing[off1 + 8 ..][0..4], .little));
     try std.testing.expectApproxEqAbs(@as(f32, 0.75), got_rand, 1e-6);
     try std.testing.expectEqual(@as(u64, 0x1000_0600), std.mem.readInt(u64, backing[24..32], .little));
+
+    const tok_lens = [_]u32{ 3, 2 };
+    applyPatchesToSliceExWithLen(&backing, &patches, &positions, &tok_lens, &rands, 0x1000_0000, 0x200);
+    try std.testing.expectEqual(@as(u32, 41), std.mem.readInt(u32, backing[12..16], .little));
+    try std.testing.expectEqual(@as(u32, 44), std.mem.readInt(u32, backing[16..20], .little));
 
     // Simulate reset + reuse
     ka_pos = 0;

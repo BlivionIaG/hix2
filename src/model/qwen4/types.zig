@@ -50,6 +50,8 @@ pub const GRAPH_KA_CAPACITY: usize = 2 * 1024 * 1024;
 
 pub const Qwen4GraphKey = struct {
     n_seqs: u16 = 0,
+    m_tokens: u8 = 1,
+    is_verify: u8 = 0,
     ple_mode: u8 = 0, // 0=none, 1=async (ple_e_va patched), 3=sync
     sampling_mask: u16 = 0,
     sparse_mask: u16 = 0,
@@ -189,6 +191,7 @@ pub const Qwen4Kernels = struct {
     // Persistent decode megakernel
     decode_megakernel: hal.KernelDesc,
     decode_megakernel_prof: hal.KernelDesc,
+    verify_megakernel: hal.KernelDesc,
     // Wave 2 HI2v5 & MoE sort additions
     moe_sort_hist: hal.KernelDesc,
     moe_sort_scatter: hal.KernelDesc,
@@ -223,6 +226,7 @@ pub fn loadQwen4KernelsForDev(
     const v6_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v6.hsaco");
     const pa8_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_prefill_a8.hsaco");
     const mega_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_megakernel.hsaco");
+    const verify_mega_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_verify_megakernel.hsaco");
     const qvis_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_vision.hsaco");
     const mtp_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_mtp.hsaco");
 
@@ -307,6 +311,7 @@ pub fn loadQwen4KernelsForDev(
         .v6_mul_row_scale = try device.getKernel(v6_mod, "hix2_v6_mul_row_scale"),
         .decode_megakernel = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel"),
         .decode_megakernel_prof = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel_prof"),
+        .verify_megakernel = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel"),
         .moe_sort_hist = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_hist"),
         .moe_sort_scatter = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_scatter"),
         .moe_sort_tiles_1cta = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_tiles_1cta"),

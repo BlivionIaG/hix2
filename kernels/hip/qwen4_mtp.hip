@@ -92,37 +92,80 @@ void hix2_qwen4_mtp_gemma_rmsnorm_f16(Hix2Qwen4MtpGemmaNormArgs args) {
 }
 
 // Combines fc_hidden([m_tokens, hc_count, H]) + broadcast(fc_embedding([m_tokens, H])).
-// Grid: ((m_tokens * hc_count * H + 255) / 256, 1, 1), Block: (256, 1, 1).
+// Grid: ((m_tokens * hc_count * H / 8 + 255) / 256, 1, 1) when aligned, else elementwise, Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_mtp_broadcast_add_f16(Hix2Qwen4MtpBroadcastAddArgs args) {
-    const uint64_t total = static_cast<uint64_t>(args.m_tokens) * args.hc_count * args.hidden_size;
-    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * 256ull + threadIdx.x;
-    if (idx >= total || args.hidden_size == 0u || args.hc_count == 0u) return;
-
     const uint32_t H = args.hidden_size;
-    const uint64_t stream_stride = static_cast<uint64_t>(args.hc_count) * H;
-    const uint64_t t = idx / stream_stride;
-    const uint32_t col = static_cast<uint32_t>(idx % H);
+    const uint32_t HC = args.hc_count;
+    if (H == 0u || HC == 0u || args.m_tokens == 0u) return;
+    const uint64_t total = static_cast<uint64_t>(args.m_tokens) * HC * H;
 
     G_CPTR(uint16_t) hp = reinterpret_cast<G_CPTR(uint16_t)>(args.hidden_proj_va);
     G_CPTR(uint16_t) ep = reinterpret_cast<G_CPTR(uint16_t)>(args.embed_proj_va);
     G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
 
-    const float v = hix2_h_bits2f(hp[idx]) + hix2_h_bits2f(ep[t * H + col]);
-    out[idx] = hix2_f2h_bits(v);
+    const uint64_t gid = static_cast<uint64_t>(blockIdx.x) * 256ull + threadIdx.x;
+    const bool vec_ok = ((H & 7u) == 0u) &&
+        (((args.hidden_proj_va | args.embed_proj_va | args.out_va) & 15ull) == 0ull);
+    if (vec_ok) {
+        const uint64_t total_v4 = total >> 3;
+        if (gid >= total_v4) return;
+        const uint32_t hv4 = H >> 3;
+        const uint64_t stream_v4 = static_cast<uint64_t>(HC) * hv4;
+        const uint64_t t = gid / stream_v4;
+        const uint32_t rem = static_cast<uint32_t>(gid - t * stream_v4);
+        const uint32_t col_v4 = rem % hv4;
+        const uint4 hv = reinterpret_cast<G_CPTR(uint4)>(hp)[gid];
+        const uint4 ev = reinterpret_cast<G_CPTR(uint4)>(ep)[t * hv4 + col_v4];
+        const uint32_t hw[4] = { hv.x, hv.y, hv.z, hv.w };
+        const uint32_t ew[4] = { ev.x, ev.y, ev.z, ev.w };
+        uint32_t ow[4];
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            float a0, a1, b0, b1;
+            hix2_unpack_h2_word(hw[p], a0, a1);
+            hix2_unpack_h2_word(ew[p], b0, b1);
+            ow[p] = hix2_pack_h2_bits(a0 + b0, a1 + b1);
+        }
+        reinterpret_cast<G_PTR(uint4)>(out)[gid] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+        return;
+    }
+
+    if (gid >= total) return;
+    const uint64_t stream_stride = static_cast<uint64_t>(HC) * H;
+    const uint64_t t = gid / stream_stride;
+    const uint32_t col = static_cast<uint32_t>(gid % H);
+    out[gid] = hix2_f2h_bits(hix2_h_bits2f(hp[gid]) + hix2_h_bits2f(ep[t * H + col]));
 }
 
 // Elementwise FP16 SwiGLU: out[i] = silu(gate[i]) * up[i].
-// Grid: ((n_elems + 255) / 256, 1, 1), Block: (256, 1, 1).
+// Grid: ((n_elems / 4 + 255) / 256, 1, 1) when aligned, else elementwise, Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_mtp_swiglu_f16(Hix2Qwen4MtpSwigluArgs args) {
     const uint32_t idx = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
-    if (idx >= args.n_elems) return;
-
     G_CPTR(uint16_t) g_ptr = reinterpret_cast<G_CPTR(uint16_t)>(args.gate_va);
     G_CPTR(uint16_t) u_ptr = reinterpret_cast<G_CPTR(uint16_t)>(args.up_va);
     G_PTR(uint16_t) out_ptr = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
 
+    const bool vec_ok = ((args.n_elems & 3u) == 0u) &&
+        (((args.gate_va | args.up_va | args.out_va) & 7ull) == 0ull);
+    if (vec_ok) {
+        const uint32_t n_v2 = args.n_elems >> 2;
+        if (idx >= n_v2) return;
+        const uint2 gv = reinterpret_cast<G_CPTR(uint2)>(g_ptr)[idx];
+        const uint2 uv = reinterpret_cast<G_CPTR(uint2)>(u_ptr)[idx];
+        float g0, g1, u0, u1;
+        hix2_unpack_h2_word(gv.x, g0, g1);
+        hix2_unpack_h2_word(uv.x, u0, u1);
+        const uint32_t o0 = hix2_pack_h2_bits(mtp_silu_f32(g0) * u0, mtp_silu_f32(g1) * u1);
+        hix2_unpack_h2_word(gv.y, g0, g1);
+        hix2_unpack_h2_word(uv.y, u0, u1);
+        const uint32_t o1 = hix2_pack_h2_bits(mtp_silu_f32(g0) * u0, mtp_silu_f32(g1) * u1);
+        reinterpret_cast<G_PTR(uint2)>(out_ptr)[idx] = make_uint2(o0, o1);
+        return;
+    }
+
+    if (idx >= args.n_elems) return;
     const float g = hix2_h_bits2f(g_ptr[idx]);
     const float u = hix2_h_bits2f(u_ptr[idx]);
     out_ptr[idx] = hix2_f2h_bits(mtp_silu_f32(g) * u);

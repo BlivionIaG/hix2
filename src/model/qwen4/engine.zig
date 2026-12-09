@@ -80,6 +80,7 @@ pub const Qwen4Engine = struct {
     disk_ple_jobs: []ngram.DiskPleReader.GatherJob,
     disk_ple_reader: ?ngram.DiskPleReader = null,
     mega_worker: ?megakernel.Qwen4MegaWorker = null,
+    verify_mega_worker: ?megakernel.Qwen4VerifyMegaWorker = null,
     vision: ?vision_mod.Qwen4Vision = null,
     vcn_ctx: ?vcn.VcnContext = null,
     vcn_pool: ?vcn_pool_mod.VcnVisionPool = null,
@@ -647,6 +648,7 @@ pub const Qwen4Engine = struct {
             eff_cfg.qsa_ws_indexer_budget_override == 0)
         {
             errdefer if (eng.mega_worker) |*mw| mw.deinit(true);
+            errdefer if (eng.verify_mega_worker) |*vmw| vmw.deinit(true);
             try eng.initMegaWorker();
         }
         const prof_mode = prof_mod.parseProfModeEnv();
@@ -765,6 +767,55 @@ pub const Qwen4Engine = struct {
         else
             false;
         const mega_k = if (mega_prof) self.k.decode_megakernel_prof else self.k.decode_megakernel;
+        const scratch_in = megakernel.ScratchBuildInput{
+            .x_va = self.scratch.x.va,
+            .s_va = self.scratch.s.va,
+            .s_hat_va = self.scratch.s_hat.va,
+            .hc_u_va = self.scratch.hc_u.va,
+            .hc_inj_va = self.scratch.hc_inj.va,
+            .blk_in_va = self.scratch.blk_in.va,
+            .sub_out_va = self.scratch.sub_out.va,
+            .ple_e_va = self.scratch.ple_e.va,
+            .ple_key_va = self.scratch.ple_key.va,
+            .ple_val_va = self.scratch.ple_val.va,
+            .ple_gated_va = self.scratch.ple_gated.va,
+            .ple_conv_in_va = self.scratch.ple_conv_in.va,
+            .gdn_qkv_va = self.scratch.gdn_qkv.va,
+            .gdn_z_va = self.scratch.gdn_z.va,
+            .gdn_a_va = self.scratch.gdn_a.va,
+            .gdn_b_va = self.scratch.gdn_b.va,
+            .gdn_y_raw_va = self.scratch.gdn_y_raw.va,
+            .gdn_out_va = self.scratch.gdn_out.va,
+            .qsa_q_gate_va = self.scratch.qsa_q_gate.va,
+            .qsa_k_va = self.scratch.qsa_k.va,
+            .qsa_v_va = self.scratch.qsa_v.va,
+            .qsa_q_va = self.scratch.qsa_q.va,
+            .qsa_gate_va = self.scratch.qsa_gate.va,
+            .qsa_idx_qk_va = self.scratch.qsa_idx_qk.va,
+            .qsa_idx_q_va = self.scratch.qsa_idx_q.va,
+            .qsa_scores_va = self.scratch.qsa_scores.va,
+            .qsa_sel_blocks_va = self.scratch.qsa_sel_blocks.va,
+            .qsa_sel_counts_va = self.scratch.qsa_sel_counts.va,
+            .qsa_split_ml_va = self.scratch.qsa_split_ml.va,
+            .qsa_split_acc_va = self.scratch.qsa_split_acc.va,
+            .qsa_attn_out_va = self.scratch.qsa_attn_out.va,
+            .router_ids_va = self.scratch.rids.va,
+            .router_wts_va = self.scratch.rwts.va,
+            .x_i8_va = self.scratch.x_i8.va,
+            .x_sc_va = self.scratch.x_sc.va,
+            .aux_x_i8_0_va = self.scratch.aux_x_i8_0.va,
+            .aux_x_i8_1_va = self.scratch.aux_x_i8_1.va,
+            .aux_x_sc_0_va = self.scratch.aux_x_sc_0.va,
+            .aux_x_sc_1_va = self.scratch.aux_x_sc_1.va,
+            .sh_x_i8_va = self.scratch.sh_x_i8.va,
+            .sh_x_sc_va = self.scratch.sh_x_sc.va,
+            .gu_va = self.scratch.gu.va,
+            .r_out_va = self.scratch.r_out.va,
+            .sh_gu_va = self.scratch.sh_gu.va,
+            .sh_out_va = self.scratch.sh_out.va,
+            .final_h_va = self.scratch.final_h.va,
+            .logits_va = self.scratch.logits.va,
+        };
         self.mega_worker = try megakernel.Qwen4MegaWorker.init(
             self.allocator,
             self.device,
@@ -788,57 +839,55 @@ pub const Qwen4Engine = struct {
                 .lm_head_descs_va = self.w.lm_head.descs.va,
                 .layers = layers_in,
                 .slot_layer_states = sls_in,
-                .scratch = .{
-                    .x_va = self.scratch.x.va,
-                    .s_va = self.scratch.s.va,
-                    .s_hat_va = self.scratch.s_hat.va,
-                    .hc_u_va = self.scratch.hc_u.va,
-                    .hc_inj_va = self.scratch.hc_inj.va,
-                    .blk_in_va = self.scratch.blk_in.va,
-                    .sub_out_va = self.scratch.sub_out.va,
-                    .ple_e_va = self.scratch.ple_e.va,
-                    .ple_key_va = self.scratch.ple_key.va,
-                    .ple_val_va = self.scratch.ple_val.va,
-                    .ple_gated_va = self.scratch.ple_gated.va,
-                    .ple_conv_in_va = self.scratch.ple_conv_in.va,
-                    .gdn_qkv_va = self.scratch.gdn_qkv.va,
-                    .gdn_z_va = self.scratch.gdn_z.va,
-                    .gdn_a_va = self.scratch.gdn_a.va,
-                    .gdn_b_va = self.scratch.gdn_b.va,
-                    .gdn_y_raw_va = self.scratch.gdn_y_raw.va,
-                    .gdn_out_va = self.scratch.gdn_out.va,
-                    .qsa_q_gate_va = self.scratch.qsa_q_gate.va,
-                    .qsa_k_va = self.scratch.qsa_k.va,
-                    .qsa_v_va = self.scratch.qsa_v.va,
-                    .qsa_q_va = self.scratch.qsa_q.va,
-                    .qsa_gate_va = self.scratch.qsa_gate.va,
-                    .qsa_idx_qk_va = self.scratch.qsa_idx_qk.va,
-                    .qsa_idx_q_va = self.scratch.qsa_idx_q.va,
-                    .qsa_scores_va = self.scratch.qsa_scores.va,
-                    .qsa_sel_blocks_va = self.scratch.qsa_sel_blocks.va,
-                    .qsa_sel_counts_va = self.scratch.qsa_sel_counts.va,
-                    .qsa_split_ml_va = self.scratch.qsa_split_ml.va,
-                    .qsa_split_acc_va = self.scratch.qsa_split_acc.va,
-                    .qsa_attn_out_va = self.scratch.qsa_attn_out.va,
-                    .router_ids_va = self.scratch.rids.va,
-                    .router_wts_va = self.scratch.rwts.va,
-                    .x_i8_va = self.scratch.x_i8.va,
-                    .x_sc_va = self.scratch.x_sc.va,
-                    .aux_x_i8_0_va = self.scratch.aux_x_i8_0.va,
-                    .aux_x_i8_1_va = self.scratch.aux_x_i8_1.va,
-                    .aux_x_sc_0_va = self.scratch.aux_x_sc_0.va,
-                    .aux_x_sc_1_va = self.scratch.aux_x_sc_1.va,
-                    .sh_x_i8_va = self.scratch.sh_x_i8.va,
-                    .sh_x_sc_va = self.scratch.sh_x_sc.va,
-                    .gu_va = self.scratch.gu.va,
-                    .r_out_va = self.scratch.r_out.va,
-                    .sh_gu_va = self.scratch.sh_gu.va,
-                    .sh_out_va = self.scratch.sh_out.va,
-                    .final_h_va = self.scratch.final_h.va,
-                    .logits_va = self.scratch.logits.va,
-                },
+                .scratch = scratch_in,
             },
         );
+        errdefer if (self.mega_worker) |*mw| {
+            mw.deinit(true);
+            self.mega_worker = null;
+        };
+        if (self.mtp) |*mt| {
+            if (self.cfg.max_chunk >= abi.HIX2_QWEN4_VERIFY_MAX_M) {
+                const rr0 = &mt.ranks[0];
+                const b1_sls = try self.allocator.alloc(megakernel.SlotLayerStateInput, max_s * num_layers);
+                defer self.allocator.free(b1_sls);
+                const b2_sls = try self.allocator.alloc(megakernel.SlotLayerStateInput, max_s * num_layers);
+                defer self.allocator.free(b2_sls);
+                const b3_sls = try self.allocator.alloc(megakernel.SlotLayerStateInput, max_s * num_layers);
+                defer self.allocator.free(b3_sls);
+                rr0.populateVerifyBankLayerStates(self.slots, self.w.layers, 1, &self.kv_pager, b1_sls);
+                rr0.populateVerifyBankLayerStates(self.slots, self.w.layers, 2, &self.kv_pager, b2_sls);
+                rr0.populateVerifyBankLayerStates(self.slots, self.w.layers, 3, &self.kv_pager, b3_sls);
+                self.verify_mega_worker = try megakernel.Qwen4VerifyMegaWorker.init(
+                    self.allocator,
+                    self.device,
+                    self.q,
+                    self.weightsMemKind(),
+                    self.k.verify_megakernel,
+                    .{
+                        .mc = mc,
+                        .max_seq_len = self.cfg.max_seq_len,
+                        .max_active_seqs = @intCast(max_s),
+                        .num_ple_layers = @intCast(self.w.num_ple_layers),
+                        .ple_e_stride_bytes = ple_e_stride,
+                        .use_async_ple = self.ple_worker.use_async,
+                        .ple_stage_buf_vas = .{ self.ple_worker.ple_stage_bufs[0].va, self.ple_worker.ple_stage_bufs[1].va },
+                        .ple_ready_sig_vas = ple_sig_vas,
+                        .embed_row_i8_va = self.w.embed_row_i8.va,
+                        .embed_row_scale_va = self.w.embed_row_scale.va,
+                        .final_hc_norm_va = self.w.final_hc_norm.va,
+                        .final_hc_down_va = self.w.final_hc_down.va,
+                        .final_hc_up_va = self.w.final_hc_up.va,
+                        .lm_head_descs_va = self.w.lm_head.descs.va,
+                        .layers = layers_in,
+                        .bank_slot_layer_states = .{ sls_in, b1_sls, b2_sls, b3_sls },
+                        .scratch = scratch_in,
+                        .verify_final_h_va = rr0.verify_final_h.va,
+                        .verify_logits_va = rr0.verify_logits.va,
+                    },
+                );
+            }
+        }
     }
 
     pub fn weightsMemKind(self: *const Qwen4Engine) hal.MemKind {
@@ -848,6 +897,12 @@ pub const Qwen4Engine = struct {
     pub fn stopMegaWorker(self: *Qwen4Engine) void {
         if (self.mega_worker) |*mw| {
             mw.stopWorker();
+        }
+    }
+
+    pub fn stopVerifyMegaWorker(self: *Qwen4Engine) void {
+        if (self.verify_mega_worker) |*vmw| {
+            vmw.stopWorker();
         }
     }
 
@@ -936,6 +991,7 @@ pub const Qwen4Engine = struct {
 
     pub fn deinit(self: *Qwen4Engine) void {
         self.stopMegaWorker();
+        self.stopVerifyMegaWorker();
         self.drainInflightPrefill() catch {};
         self.ple_worker.stopAndJoin();
         var gpu_idle = true;
@@ -948,6 +1004,10 @@ pub const Qwen4Engine = struct {
         if (self.mega_worker) |*mw| {
             mw.deinit(gpu_idle);
             self.mega_worker = null;
+        }
+        if (self.verify_mega_worker) |*vmw| {
+            vmw.deinit(gpu_idle);
+            self.verify_mega_worker = null;
         }
         if (gpu_idle) {
             for (0..self.tp_world) |r| {
@@ -1096,6 +1156,7 @@ pub const Qwen4Engine = struct {
 
     pub fn zeroSlotState(self: *Qwen4Engine, sl: *const types.Qwen4SeqSlot) !void {
         self.stopMegaWorker();
+        self.stopVerifyMegaWorker();
         self.freeSequenceAllRanks(sl.slot_idx);
         for (0..self.tp_world) |r| {
             try self.zeroRankSlotState(self.rankAt(r), sl.slot_idx);
@@ -1748,6 +1809,7 @@ pub const Qwen4Engine = struct {
         }
 
         const ss = self.allocOrRecycleSnapSlot() orelse return;
+        if (self.mtp) |*mt| try mt.syncSlotBankToLive(self, sl.slot_idx);
         const comp_bytes = weights.Qwen4PrefixSnapshot.compBytesForPrefix(&self.w.mc, sl.processed_pos);
         const use_vram = self.allRanksHaveVramSnap() and comp_bytes <= self.effectiveMaxCompBytes();
         if (!use_vram) {
@@ -2096,7 +2158,10 @@ pub const Qwen4Engine = struct {
                         }
                     }
                     if (self.prof != null) self.syncProfMem();
-                    if (!any_active_spec) self.stopMegaWorker();
+                    if (!any_active_spec) {
+                        self.stopMegaWorker();
+                        self.stopVerifyMegaWorker();
+                    }
                     return true;
                 }
             }
@@ -2228,7 +2293,10 @@ pub const Qwen4Engine = struct {
             }
         }
         if (self.prof != null) self.syncProfMem();
-        if (!any_active) self.stopMegaWorker();
+        if (!any_active) {
+            self.stopMegaWorker();
+            self.stopVerifyMegaWorker();
+        }
         return true;
     }
 

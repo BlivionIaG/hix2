@@ -183,6 +183,7 @@ pub const EventKind = enum(u8) {
     smi_event = 10,
     req_preempt = 11,
     io_uring_flush = 12,
+    spec_step = 13,
 };
 
 /// 64-byte cache-line-aligned profiler event stored in the lock-free `ProfRing`.
@@ -238,6 +239,9 @@ pub const ReqTimeline = struct {
     cached_tokens: u32 = 0,
     output_tokens: u32 = 0,
     decode_steps: u32 = 0,
+    spec_steps: u32 = 0,
+    spec_proposed: u32 = 0,
+    spec_accepted: u32 = 0,
     preempt_count: u32 = 0,
     context_len: u32 = 0,
     radix_blocks: u32 = 0,
@@ -347,6 +351,11 @@ pub const ProfSession = struct {
     tp_skew_samples: u64 = 0,
     tp_skew_sum_ns: u64 = 0,
     tp_skew_max_ns: u64 = 0,
+
+    // Speculative decoding acceptance telemetry
+    spec_steps_total: u64 = 0,
+    spec_proposed_total: u64 = 0,
+    spec_accepted_total: u64 = 0,
 
     mu: FutexMutex = .{},
 
@@ -587,6 +596,28 @@ pub const ProfSession = struct {
         self.tp_skew_samples += 1;
         self.tp_skew_sum_ns += skew_ns;
         if (skew_ns > self.tp_skew_max_ns) self.tp_skew_max_ns = skew_ns;
+    }
+
+    pub fn onSpecStep(self: *ProfSession, req_id: u64, proposed: usize, accepted: usize) void {
+        usdtProbe4("hix2", "spec_step", req_id, proposed, accepted, 0);
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.spec_steps_total += 1;
+        self.spec_proposed_total += proposed;
+        self.spec_accepted_total += accepted;
+        const r = self.findOrCreateReq(req_id);
+        r.spec_steps += 1;
+        r.spec_proposed += @intCast(proposed);
+        r.spec_accepted += @intCast(accepted);
+        if (self.mode == .full) {
+            self.ring.push(.{
+                .ts_ns = nowMonotonicNs(),
+                .req_id = req_id,
+                .arg0 = proposed,
+                .arg1 = accepted,
+                .kind = @intFromEnum(EventKind.spec_step),
+            });
+        }
     }
 
     pub fn allocPhaseSignal(self: *ProfSession, phase: PhaseId) ?*hal.Signal {
@@ -896,6 +927,18 @@ pub const ProfSession = struct {
                 },
             ) catch {};
         }
+        if (self.spec_steps_total > 0) {
+            const spec_alpha: f64 = if (self.spec_proposed_total > 0)
+                @as(f64, @floatFromInt(self.spec_accepted_total)) / @as(f64, @floatFromInt(self.spec_proposed_total))
+            else
+                0.0;
+            const avg_tps: f64 = @as(f64, @floatFromInt(self.spec_accepted_total + self.spec_steps_total)) /
+                @as(f64, @floatFromInt(self.spec_steps_total));
+            out.print(
+                "[PROF-SPEC] steps={d} proposed={d} accepted={d} alpha={d:.3} avg_tok_per_step={d:.2}\n",
+                .{ self.spec_steps_total, self.spec_proposed_total, self.spec_accepted_total, spec_alpha, avg_tps },
+            ) catch {};
+        }
         out.flush() catch {};
     }
 
@@ -970,11 +1013,21 @@ pub const ProfSession = struct {
         defer allocator.free(hdr1);
         try out.appendSlice(allocator, hdr1);
 
+        const spec_alpha: f64 = if (self.spec_proposed_total > 0)
+            @as(f64, @floatFromInt(self.spec_accepted_total)) / @as(f64, @floatFromInt(self.spec_proposed_total))
+        else
+            0.0;
+        const spec_avg_tok_per_step: f64 = if (self.spec_steps_total > 0)
+            @as(f64, @floatFromInt(self.spec_accepted_total + self.spec_steps_total)) / @as(f64, @floatFromInt(self.spec_steps_total))
+        else
+            1.0;
+
         const hdr2 = try std.fmt.allocPrint(
             allocator,
             "\"concurrency\":{{\"active_c\":{d},\"active_decode\":{d},\"active_prefill\":{d},\"max_c\":{d},\"mean_c\":{d:.3}}}," ++
                 "\"io_uring\":{{\"sse_enqueues\":{d},\"flushes\":{d},\"flush_total_ms\":{d:.3},\"flush_bytes\":{d}}}," ++
                 "\"tp\":{{\"skew_samples\":{d},\"skew_mean_us\":{d:.2},\"skew_max_us\":{d:.2}}}," ++
+                "\"spec\":{{\"steps\":{d},\"proposed\":{d},\"accepted\":{d},\"alpha\":{d:.3},\"avg_tok_per_step\":{d:.3}}}," ++
                 "\"phases\":[",
             .{
                 self.active_c_last,
@@ -989,6 +1042,11 @@ pub const ProfSession = struct {
                 self.tp_skew_samples,
                 skew_mean_us,
                 @as(f64, @floatFromInt(self.tp_skew_max_ns)) / 1.0e3,
+                self.spec_steps_total,
+                self.spec_proposed_total,
+                self.spec_accepted_total,
+                spec_alpha,
+                spec_avg_tok_per_step,
             },
         );
         defer allocator.free(hdr2);
@@ -1031,12 +1089,21 @@ pub const ProfSession = struct {
             const itl_min_ms: f64 = if (r.decode_steps > 0 and r.itl_min_ns != std.math.maxInt(u64)) @as(f64, @floatFromInt(r.itl_min_ns)) / 1.0e6 else 0.0;
             const itl_max_ms: f64 = if (r.decode_steps > 0) @as(f64, @floatFromInt(r.itl_max_ns)) / 1.0e6 else 0.0;
             const uncached = r.prompt_tokens -| r.cached_tokens;
+            const r_spec_alpha: f64 = if (r.spec_proposed > 0)
+                @as(f64, @floatFromInt(r.spec_accepted)) / @as(f64, @floatFromInt(r.spec_proposed))
+            else
+                0.0;
+            const r_spec_tps: f64 = if (r.spec_steps > 0)
+                @as(f64, @floatFromInt(r.spec_accepted + r.spec_steps)) / @as(f64, @floatFromInt(r.spec_steps))
+            else
+                1.0;
             const rs = try std.fmt.allocPrint(
                 allocator,
                 "{{\"req_id\":{d},\"active\":{},\"cancelled\":{},\"preempted\":{},\"preempt_count\":{d}," ++
                     "\"queue_wait_ms\":{d:.3},\"ttft_ms\":{d:.3},\"prefill_ms\":{d:.3},\"decode_ms\":{d:.3},\"total_ms\":{d:.3}," ++
                     "\"itl_mean_ms\":{d:.3},\"itl_min_ms\":{d:.3},\"itl_max_ms\":{d:.3}," ++
-                    "\"prompt_tokens\":{d},\"cached_tokens\":{d},\"uncached_tokens\":{d},\"output_tokens\":{d},\"context_len\":{d},\"radix_blocks\":{d}}}",
+                    "\"prompt_tokens\":{d},\"cached_tokens\":{d},\"uncached_tokens\":{d},\"output_tokens\":{d},\"context_len\":{d},\"radix_blocks\":{d}," ++
+                    "\"spec_steps\":{d},\"spec_proposed\":{d},\"spec_accepted\":{d},\"spec_alpha\":{d:.3},\"spec_tok_per_step\":{d:.3}}}",
                 .{
                     r.req_id,
                     r.active,
@@ -1057,6 +1124,11 @@ pub const ProfSession = struct {
                     r.output_tokens,
                     r.context_len,
                     r.radix_blocks,
+                    r.spec_steps,
+                    r.spec_proposed,
+                    r.spec_accepted,
+                    r_spec_alpha,
+                    r_spec_tps,
                 },
             );
             defer allocator.free(rs);
@@ -1159,6 +1231,7 @@ test "ProfMode parsing, peak memory tracking, and JSON telemetry snapshot" {
     sess.onReqContext(42, 129, 9);
     sess.onPreempt(42);
     sess.onToken(42, 100, false);
+    sess.onSpecStep(42, 3, 2);
     sess.onToken(42, 101, true);
     sess.onIoUringFlush(512, 15_000);
     sess.onTpSkew(4_500);
@@ -1177,4 +1250,9 @@ test "ProfMode parsing, peak memory tracking, and JSON telemetry snapshot" {
     try std.testing.expect(std.mem.indexOf(u8, json, "\"preempt_count\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"radix_blocks\":9") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"vram_scratch_bytes\":500") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"spec_steps\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"spec_proposed\":3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"spec_accepted\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"spec_alpha\":0.667") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"spec_tok_per_step\":3.000") != null);
 }

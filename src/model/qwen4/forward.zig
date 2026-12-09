@@ -2,6 +2,7 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const aql_graph = @import("../../hal/aql_graph.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const qwen4_cfg = @import("config.zig");
 const ngram = @import("ngram.zig");
@@ -987,7 +988,7 @@ pub fn submitQsaAttn(
     use_split: bool,
     split_off: u32,
     opts: hal.DispatchOpts,
-    graph_cap: ?*types.Qwen4GraphEntry,
+    graph_cap: ?*aql_graph.AqlGraph,
     batch_item_idx: usize,
 ) !u32 {
     return submitQsaAttnEx(
@@ -1032,7 +1033,7 @@ pub fn submitQsaAttnEx(
     reduce_inline: bool,
     split_off: u32,
     opts: hal.DispatchOpts,
-    graph_cap: ?*types.Qwen4GraphEntry,
+    graph_cap: ?*aql_graph.AqlGraph,
     batch_item_idx: usize,
     batch_n: u32,
 ) !u32 {
@@ -1073,8 +1074,8 @@ pub fn submitQsaAttnEx(
         };
         try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_split, .{ m_tokens, h_kv, n_splits }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qsa_split), null, opts);
         if (graph_cap) |gc| {
-            try gc.graph.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnSplitArgs, "pos_start"), .pos_u32);
-            try gc.graph.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnSplitArgs, "seq_len_total"), .seq_len_u32);
+            try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnSplitArgs, "pos_start"), .pos_u32);
+            try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnSplitArgs, "seq_len_total"), .seq_len_u32);
         }
         if (reduce_inline) {
             try submitQsaAttnReduce(self, rk, tok_off, m_tokens, split_off, n_splits, q_pipe);
@@ -1105,8 +1106,8 @@ pub fn submitQsaAttnEx(
     };
     try self.device.submitKernelEx(rk.q, rk.k.qsa_attn, .{ m_tokens, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qaa), null, opts);
     if (graph_cap) |gc| {
-        try gc.graph.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnArgs, "pos_start"), .pos_u32);
-        try gc.graph.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnArgs, "seq_len_total"), .seq_len_u32);
+        try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnArgs, "pos_start"), .pos_u32);
+        try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnArgs, "seq_len_total"), .seq_len_u32);
     }
     return 0;
 }
@@ -1201,6 +1202,19 @@ pub fn submitHcDownUp(
     out_va: u64,
     m: u32,
 ) !void {
+    return submitHcDownUpFrom(self, rk, rk.scratch.s_hat.va, down_va, inj_va, up_va, out_va, m);
+}
+
+pub fn submitHcDownUpFrom(
+    self: anytype,
+    rk: Qwen4RankView,
+    s_hat_va: u64,
+    down_va: u64,
+    inj_va: u64,
+    up_va: u64,
+    out_va: u64,
+    m: u32,
+) !void {
     const mc = &rk.w.mc;
     const H: u32 = mc.hidden_size;
     const HC: u32 = mc.hc_count;
@@ -1210,7 +1224,7 @@ pub fn submitHcDownUp(
 
     if (m >= 32 and (HCH & 7) == 0 and (R_hc & 7) == 0) {
         const down_seg = [_]abi.Hix2DenseGemmSeg{.{
-            .x_va = rk.scratch.s_hat.va,
+            .x_va = s_hat_va,
             .w_va = down_va,
             .out_va = rk.scratch.hc_u.va,
             .g_begin = 0,
@@ -1253,7 +1267,7 @@ pub fn submitHcDownUp(
             const use_32 = (m <= 32) or (ctas_64 < 2 * cu_count);
             const bm_u: u32 = if (use_32) 32 else 64;
             const ugm = abi.Hix2Qwen4HcUpGateMixArgs{
-                .s_hat_va = rk.scratch.s_hat.va,
+                .s_hat_va = s_hat_va,
                 .hc_u_va = rk.scratch.hc_u.va,
                 .up_w_va = up_va,
                 .out_va = out_va,
@@ -1301,7 +1315,7 @@ pub fn submitHcDownUp(
             );
 
             const gma = abi.Hix2Qwen4HcGateMixArgs{
-                .s_hat_va = rk.scratch.s_hat.va,
+                .s_hat_va = s_hat_va,
                 .g_logits_va = rk.scratch.ple_key.va,
                 .out_va = out_va,
                 .m_tokens = m,
@@ -1314,7 +1328,7 @@ pub fn submitHcDownUp(
 
         if (inj_va != 0) {
             const inj_args = abi.Hix2Qwen4HcDownSiluInjArgs{
-                .s_hat_va = rk.scratch.s_hat.va,
+                .s_hat_va = s_hat_va,
                 .down_w_va = 0,
                 .inj_w_va = inj_va,
                 .hc_u_out_va = 0,
@@ -1333,7 +1347,7 @@ pub fn submitHcDownUp(
 
     const inj_rows: u32 = if (inj_va != 0) HC else 0;
     const dsi = abi.Hix2Qwen4HcDownSiluInjArgs{
-        .s_hat_va = rk.scratch.s_hat.va,
+        .s_hat_va = s_hat_va,
         .down_w_va = down_va,
         .inj_w_va = inj_va,
         .hc_u_out_va = rk.scratch.hc_u.va,
@@ -1348,7 +1362,7 @@ pub fn submitHcDownUp(
     try self.device.submitKernelEx(rk.q, rk.k.hc_down_silu_inj, .{ (R_hc + inj_rows + 1) / 2, (m + 3) / 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dsi), null, q_pipe);
 
     const ugm = abi.Hix2Qwen4HcUpGateMixArgs{
-        .s_hat_va = rk.scratch.s_hat.va,
+        .s_hat_va = s_hat_va,
         .hc_u_va = rk.scratch.hc_u.va,
         .up_w_va = up_va,
         .out_va = out_va,
@@ -2555,7 +2569,7 @@ pub fn submitLayerQsa(
                 false,
                 split_tok_cursor,
                 if (first_attn) q_pipe else q_par,
-                graph_cap,
+                if (graph_cap) |gc| &gc.graph else null,
                 bi,
                 @intCast(items.len),
             );
@@ -2633,6 +2647,7 @@ pub fn submitLayerMoe(
     next_has_ple: bool,
     next_attn_norm_va: u64,
 ) !bool {
+    _ = is_last_layer;
     const mc = &self.w.mc;
     const H: u32 = mc.hidden_size;
     const HC: u32 = mc.hc_count;
@@ -2864,7 +2879,7 @@ pub fn submitLayerMoe(
     if (w == 1) {
         const rk = self.rankAt(0);
         const lw = &rk.w.layers[l];
-        const next_norm: u64 = if (!is_last_layer and !next_has_ple) next_attn_norm_va else 0;
+        const next_norm: u64 = if (!next_has_ple) next_attn_norm_va else 0;
         const mhcna = abi.Hix2Qwen4MoeHcCombineNormArgs{
             .x_va = rk.scratch.blk_in.va,
             .routed_outs_va = rk.scratch.r_out.va,
@@ -3382,6 +3397,10 @@ pub fn forwardMegakernelStep(self: anytype, it: types.BatchSeqItem, out_tok: *u3
         }
     }
 
+    self.stopVerifyMegaWorker();
+    if (self.mtp) |*mt| {
+        try mt.syncSlotBankToLive(self, it.sl.slot_idx);
+    }
     const mw = &(self.mega_worker.?);
     if (!mw.worker_active) {
         try mw.startWorker();
@@ -3415,17 +3434,211 @@ pub fn forwardMegakernelStep(self: anytype, it: types.BatchSeqItem, out_tok: *u3
     }
 }
 
+pub const VerifyBatchOpts = struct {
+    final_h_vas: [abi.HIX2_TP_MAX_WORLD]u64,
+    logits_vas: [abi.HIX2_TP_MAX_WORLD]u64,
+    preds_vas: [abi.HIX2_TP_MAX_WORLD]u64,
+    argmax_part_val_vas: [abi.HIX2_TP_MAX_WORLD]u64,
+    argmax_part_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64,
+    tp_val_vas: [abi.HIX2_TP_MAX_WORLD]u64,
+    tp_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64,
+    need_full_logits: bool = false,
+};
+
 pub fn forwardBatch(
     self: anytype,
     items: []const types.BatchSeqItem,
     out_tokens: []u32,
 ) !void {
-    if (items.len == 0 or items.len > self.cfg.max_active_seqs or out_tokens.len < items.len) {
+    return forwardBatchImpl(self, items, out_tokens, null);
+}
+
+pub fn forwardBatchVerify(
+    self: anytype,
+    items: []const types.BatchSeqItem,
+    verify: VerifyBatchOpts,
+) !void {
+    return forwardBatchImpl(self, items, &.{}, verify);
+}
+
+fn submitVerifyHeadAndFinish(
+    self: anytype,
+    m_tot: u32,
+    w: usize,
+    s_hat_ready: bool,
+    verify: VerifyBatchOpts,
+    active_capture: *bool,
+    tp_capturing: *[abi.HIX2_TP_MAX_WORLD]bool,
+    tp_entries: *[abi.HIX2_TP_MAX_WORLD]*types.Qwen4GraphEntry,
+    pos_arr: *const [types.GRAPH_MAX_BATCH]u32,
+    tok_len_arr: *const [types.GRAPH_MAX_BATCH]u32,
+    rand_arr: *const [types.GRAPH_MAX_BATCH]f32,
+    ple_async_active: *bool,
+    ple_buf_used: u8,
+    ple_e_stride: usize,
+) !void {
+    const mc = &self.w.mc;
+    const H: u32 = mc.hidden_size;
+    const HC: u32 = mc.hc_count;
+    const vocab_size: u32 = mc.vocab_size;
+
+    for (0..w) |r| {
+        const rk = self.rankAt(r);
+        const v_loc: u32 = rk.w.sh.vocab_local;
+        if (!s_hat_ready) {
+            const f_na = abi.Hix2Qwen4HcNormArgs{
+                .x_va = rk.scratch.s.va,
+                .weight_va = rk.w.final_hc_norm.va,
+                .out_va = rk.scratch.s_hat.va,
+                .m_tokens = m_tot,
+                .hidden_size = H,
+                .hc_count = HC,
+                .eps = mc.rms_norm_eps,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.hc_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_na), null, q_pipe);
+        }
+        try submitHcDownUp(self, rk, rk.w.final_hc_down.va, 0, rk.w.final_hc_up.va, verify.final_h_vas[r], m_tot);
+        try submitV5Dense(self, rk, verify.final_h_vas[r], rk.w.lm_head, verify.logits_vas[r], m_tot, v_loc, true);
+    }
+
+    if (verify.need_full_logits) {
+        for (0..w) |r| {
+            const rk = self.rankAt(r);
+            try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+        }
+    } else if (w == 1) {
+        const rk = self.rankAt(0);
+        const use_two_stage = (vocab_size >= 4096);
+        const n_parts: u32 = if (use_two_stage) @min(@as(u32, 64), (vocab_size + 1023) / 1024) else 0;
+        for (0..m_tot) |row| {
+            const lg_va = verify.logits_vas[0] + @as(u64, row) * @as(u64, vocab_size) * 4;
+            const opts = if (row == 0) q_pipe else q_par;
+            if (use_two_stage) {
+                const p_args = abi.Hix2SoftcapArgmaxPartArgs{
+                    .logits_va = lg_va,
+                    .part_val_va = verify.argmax_part_val_vas[0] + @as(u64, row) * 64 * 4,
+                    .part_idx_va = verify.argmax_part_idx_vas[0] + @as(u64, row) * 64 * 4,
+                    .vocab_size = vocab_size,
+                    .softcap = mc.final_logit_softcapping,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax_part, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&p_args), null, opts);
+            } else {
+                const am_args = abi.Hix2SoftcapArgmaxArgs{
+                    .logits_va = lg_va,
+                    .out_tok_va = verify.preds_vas[0] + @as(u64, row) * 4,
+                    .vocab_size = vocab_size,
+                    .softcap = mc.final_logit_softcapping,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&am_args), null, opts);
+            }
+        }
+        if (use_two_stage) {
+            for (0..m_tot) |row| {
+                const f_args = abi.Hix2SoftcapArgmaxFinalArgs{
+                    .part_val_va = verify.argmax_part_val_vas[0] + @as(u64, row) * 64 * 4,
+                    .part_idx_va = verify.argmax_part_idx_vas[0] + @as(u64, row) * 64 * 4,
+                    .out_tok_va = verify.preds_vas[0] + @as(u64, row) * 4,
+                    .out_val_va = 0,
+                    .num_parts = n_parts,
+                    .pad = 0,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_args), null, if (row == 0) q_pipe else q_par);
+            }
+        }
+        if (active_capture.*) {
+            try self.device.endGraphCapture(rk.q);
+            tp_capturing[0] = false;
+            active_capture.* = false;
+            const ple_base: u64 = if (ple_async_active.*) self.ple_worker.ple_stage_vas[0][ple_buf_used] else 0;
+            tp_entries[0].graph.applyPatchesExWithLen(pos_arr[0..1], tok_len_arr[0..1], rand_arr[0..1], ple_base, ple_e_stride);
+            try replayGraphRank(self, 0, rk.q, &tp_entries[0].graph, rk.sig);
+            self.graph_captures += 1;
+        } else {
+            try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+        }
+    } else {
+        var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var out_tok_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var vocab_offs: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
+        var tp_sigs_val: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined;
+        for (0..w) |r| {
+            const rk = self.rankAt(r);
+            const v_loc: u32 = rk.w.sh.vocab_local;
+            val_vas[r] = verify.tp_val_vas[r];
+            idx_vas[r] = verify.tp_idx_vas[r];
+            out_tok_vas[r] = verify.preds_vas[r];
+            vocab_offs[r] = rk.w.sh.vocab_start;
+            tp_sigs_val[r] = rk.sig.*;
+            if (v_loc >= 4096) {
+                const n_parts_tp: u32 = @min(@as(u32, 64), (v_loc + 1023) / 1024);
+                for (0..m_tot) |row| {
+                    const p_args = abi.Hix2SoftcapArgmaxPartArgs{
+                        .logits_va = verify.logits_vas[r] + @as(u64, row) * @as(u64, v_loc) * 4,
+                        .part_val_va = verify.argmax_part_val_vas[r] + @as(u64, row) * 64 * 4,
+                        .part_idx_va = verify.argmax_part_idx_vas[r] + @as(u64, row) * 64 * 4,
+                        .vocab_size = v_loc,
+                        .softcap = mc.final_logit_softcapping,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax_part, .{ n_parts_tp, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&p_args), null, if (row == 0) q_pipe else q_par);
+                }
+                for (0..m_tot) |row| {
+                    const f_args = abi.Hix2SoftcapArgmaxFinalArgs{
+                        .part_val_va = verify.argmax_part_val_vas[r] + @as(u64, row) * 64 * 4,
+                        .part_idx_va = verify.argmax_part_idx_vas[r] + @as(u64, row) * 64 * 4,
+                        .out_tok_va = verify.tp_idx_vas[r] + @as(u64, row) * 4,
+                        .out_val_va = verify.tp_val_vas[r] + @as(u64, row) * 4,
+                        .num_parts = n_parts_tp,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&f_args), null, if (row == 0) q_pipe else q_par);
+                }
+            } else {
+                for (0..m_tot) |row| {
+                    const sav = abi.Hix2SoftcapArgmaxValArgs{
+                        .logits_va = verify.logits_vas[r] + @as(u64, row) * @as(u64, v_loc) * 4,
+                        .out_val_va = verify.tp_val_vas[r] + @as(u64, row) * 4,
+                        .out_idx_va = verify.tp_idx_vas[r] + @as(u64, row) * 4,
+                        .vocab_size = v_loc,
+                        .softcap = mc.final_logit_softcapping,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.softcap_argmax_val, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sav), null, if (row == 0) q_pipe else q_par);
+                }
+            }
+        }
+        if (active_capture.*) {
+            try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], m_tot, self.tp_queues[0..w], null);
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                try self.device.endGraphCapture(rk.q);
+                tp_capturing[r] = false;
+                const ple_base: u64 = if (ple_async_active.*) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
+                tp_entries[r].graph.applyPatchesExWithLen(pos_arr[0..1], tok_len_arr[0..1], rand_arr[0..1], ple_base, ple_e_stride);
+                try replayGraphRank(self, r, rk.q, &tp_entries[r].graph, rk.sig);
+            }
+            active_capture.* = false;
+            self.graph_captures += 1;
+        } else {
+            try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], m_tot, self.tp_queues[0..w], tp_sigs_val[0..w]);
+        }
+    }
+}
+
+fn forwardBatchImpl(
+    self: anytype,
+    items: []const types.BatchSeqItem,
+    out_tokens: []u32,
+    verify_opt: ?VerifyBatchOpts,
+) !void {
+    if (items.len == 0 or items.len > self.cfg.max_active_seqs or (verify_opt == null and out_tokens.len < items.len)) {
         return error.InvalidBatchSize;
     }
-    @memset(out_tokens[0..items.len], 0);
+    if (verify_opt == null) {
+        @memset(out_tokens[0..items.len], 0);
+    }
 
-    if (self.tp_world == 1 and
+    if (verify_opt == null and
+        self.tp_world == 1 and
         !self.mtp_capture_sync and
         self.cfg.enable_megakernel and
         self.w.mc.quant_format == .hi2_v5_0 and
@@ -3440,6 +3653,12 @@ pub fn forwardBatch(
         return;
     }
     self.stopMegaWorker();
+    if (verify_opt == null) {
+        self.stopVerifyMegaWorker();
+        if (self.mtp) |*mt| {
+            try mt.syncAllDirtyBankToLive(self);
+        }
+    }
 
     const prof_opt = self.prof;
     const t0_ns: u64 = if (prof_opt != null) prof_mod.nowMonotonicNs() else 0;
@@ -3454,7 +3673,7 @@ pub fn forwardBatch(
         self.batch_tok_offs[bi] = m_tot;
         @memcpy(self.host_batch_toks[m_tot .. m_tot + len_i], it.tokens);
         m_tot += len_i;
-        if (it.do_sample) {
+        if (verify_opt == null and it.do_sample) {
             self.batch_sample_idx[n_sample] = @intCast(bi);
             n_sample += 1;
             if (it.sampling.temperature > 0.0) any_stochastic = true;
@@ -3462,13 +3681,16 @@ pub fn forwardBatch(
     }
 
     const can_use_graph = self.cfg.enable_graphs and self.w.expert_pager == null and self.qsa_ws == null and
-        items.len > 0 and items.len <= types.GRAPH_MAX_BATCH and n_sample == items.len and
+        ((verify_opt == null and items.len > 0 and items.len <= types.GRAPH_MAX_BATCH and n_sample == items.len and
         blk: {
             for (items) |it| {
                 if (it.tokens.len != 1 or it.sl.slot_idx >= 256 or it.sl.rope_delta != 0 or it.sl.mrope_pos.len > 0) break :blk false;
             }
             break :blk true;
-        };
+        }) or
+        (verify_opt != null and !verify_opt.?.need_full_logits and items.len == 1 and
+        items[0].tokens.len >= 2 and items[0].tokens.len <= 4 and
+        items[0].sl.slot_idx < 256 and items[0].sl.rope_delta == 0 and items[0].sl.mrope_pos.len == 0));
     const io_slot: u8 = if (can_use_graph) 0 else self.step_io_slot;
     if (!can_use_graph) self.step_io_slot ^= 1;
     if (self.chunk_inflight[io_slot]) {
@@ -3579,6 +3801,7 @@ pub fn forwardBatch(
     }
 
     var pos_arr: [types.GRAPH_MAX_BATCH]u32 = @splat(0);
+    var tok_len_arr: [types.GRAPH_MAX_BATCH]u32 = @splat(1);
     var rand_arr: [types.GRAPH_MAX_BATCH]f32 = @splat(0);
     var graph_replayed = false;
     var active_capture = false;
@@ -3596,6 +3819,8 @@ pub fn forwardBatch(
     if (can_use_graph) {
         var g_key: types.Qwen4GraphKey = .{
             .n_seqs = @intCast(items.len),
+            .m_tokens = if (verify_opt != null) @intCast(items[0].tokens.len) else 1,
+            .is_verify = if (verify_opt != null) 1 else 0,
             .ple_mode = ple_mode,
         };
         const rk0_g = self.rankAt(0);
@@ -3604,8 +3829,9 @@ pub fn forwardBatch(
         var split_tok_cursor_g: u32 = 0;
         for (items, 0..) |it, bi| {
             pos_arr[bi] = it.pos_start;
+            tok_len_arr[bi] = @intCast(it.tokens.len);
             g_key.slots[bi] = @intCast(it.sl.slot_idx);
-            if (it.sampling.temperature > 0.0) {
+            if (verify_opt == null and it.sampling.temperature > 0.0) {
                 g_key.sampling_mask |= @as(u16, 1) << @intCast(bi);
                 rand_arr[bi] = util.sampling.randU01FromSeed(it.sampling.seed, it.sl.generated_count);
                 const mix = (@as(u64, @as(u32, @bitCast(it.sampling.temperature))) << 32) ^
@@ -3613,13 +3839,14 @@ pub fn forwardBatch(
                     @as(u64, it.sampling.top_k);
                 g_key.sampling_sig = g_key.sampling_sig *% 0x9e3779b97f4a7c15 +% (mix ^ @as(u64, bi));
             }
-            const seq_len_total_i: u32 = it.pos_start + 1;
+            const seq_len_total_i: u32 = it.pos_start + @as(u32, @intCast(it.tokens.len));
             const use_sparse_i = (seq_len_total_i > eff_budget);
             if (use_sparse_i) g_key.sparse_mask |= @as(u16, 1) << @intCast(bi);
             const span_i: u32 = if (use_sparse_i) @min(seq_len_total_i, eff_budget) else seq_len_total_i;
-            if (span_i >= 128 and split_tok_cursor_g + 1 <= self.max_split_toks) {
-                g_key.split_cnts[bi] = @intCast(computeQsaNumSplits(self.device, @intCast(rk0_g.dev_idx), h_kv0_g, 1, span_i, batch_n_g));
-                split_tok_cursor_g += 1;
+            const tok_len_i: u32 = @intCast(it.tokens.len);
+            if (span_i >= 128 and split_tok_cursor_g + tok_len_i <= self.max_split_toks) {
+                g_key.split_cnts[bi] = @intCast(computeQsaNumSplits(self.device, @intCast(rk0_g.dev_idx), h_kv0_g, tok_len_i, span_i, batch_n_g));
+                split_tok_cursor_g += tok_len_i;
             }
         }
         var all_hit = true;
@@ -3642,7 +3869,7 @@ pub fn forwardBatch(
             for (0..w) |r| {
                 const rk = self.rankAt(r);
                 const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
-                tp_entries[r].graph.applyPatchesEx(pos_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride);
+                tp_entries[r].graph.applyPatchesExWithLen(pos_arr[0..items.len], tok_len_arr[0..items.len], rand_arr[0..items.len], ple_base, ple_e_stride);
                 try replayGraphRank(self, r, rk.q, &tp_entries[r].graph, if (w > 1 and any_stochastic) null else rk.sig);
             }
             self.graph_hits += 1;
@@ -3803,7 +4030,12 @@ pub fn forwardBatch(
 
             const is_last_layer = (l + 1 == num_layers);
             const next_has_ple = if (!is_last_layer) (self.w.layers[l + 1].ple != null) else false;
-            const next_attn_norm_va: u64 = if (!is_last_layer and !next_has_ple) self.rankAt(0).w.layers[l + 1].attn_hc.norm.va else 0;
+            const next_attn_norm_va: u64 = if (!is_last_layer and !next_has_ple)
+                self.rankAt(0).w.layers[l + 1].attn_hc.norm.va
+            else if (is_last_layer and verify_opt != null and w == 1)
+                self.rankAt(0).w.final_hc_norm.va
+            else
+                0;
             s_hat_ready = try submitLayerMoe(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va);
             if (emit_phase) {
                 if (prof_opt.?.allocPhaseSignal(.moe)) |ps| {
@@ -3814,7 +4046,24 @@ pub fn forwardBatch(
             }
         }
 
-        if (n_sample == 0) {
+        if (verify_opt) |vo| {
+            try submitVerifyHeadAndFinish(
+                self,
+                m_tot,
+                w,
+                s_hat_ready,
+                vo,
+                &active_capture,
+                &tp_capturing,
+                &tp_entries,
+                &pos_arr,
+                &tok_len_arr,
+                &rand_arr,
+                &ple_async_active,
+                ple_buf_used,
+                ple_e_stride,
+            );
+        } else if (n_sample == 0) {
             const can_defer_wait = (!self.mtp_capture_sync) and
                 (self.w.expert_pager == null) and
                 (vis_cnt == 0) and
@@ -3851,9 +4100,30 @@ pub fn forwardBatch(
                 finishProfBatchStep(p, self, items, t0_ns, gpu_dt, graph_replayed, ple_ns_chunk);
             }
             return;
+        } else {
+            try submitFinalLmHeadAndSample(self, items, n_sample, w, any_stochastic, &active_capture, &tp_capturing, &tp_entries, &pos_arr, &rand_arr, ple_async_active, ple_buf_used, ple_e_stride);
         }
+    }
 
-        try submitFinalLmHeadAndSample(self, items, n_sample, w, any_stochastic, &active_capture, &tp_capturing, &tp_entries, &pos_arr, &rand_arr, ple_async_active, ple_buf_used, ple_e_stride);
+    if (verify_opt != null) {
+        for (0..w) |r| {
+            const rk = self.rankAt(r);
+            try self.device.waitSignal(rk.q, rk.sig, 65_000_000_000);
+        }
+        self.chunk_inflight = .{ false, false };
+        if (ple_async_active) {
+            ple_async_active = false;
+            self.ple_job_pending = false;
+            try self.ple_worker.waitDone();
+        }
+        prof_mod.usdtProbe2("hix2", "step_batch", items.len, m_tot);
+        if (prof_opt) |p| {
+            const sig_ts = self.device.readSignalTs(self.rankAt(0).sig);
+            const step_end_ts = if (sig_ts.end_ts != 0) sig_ts.end_ts else sig_ts.start_ts;
+            const gpu_dt = p.harvestPhaseSignals(step_end_ts);
+            finishProfBatchStep(p, self, items, t0_ns, gpu_dt, graph_replayed, 0);
+        }
+        return;
     }
 
     try waitAndReadBatchTokens(self, items, out_tokens, n_sample, w, any_stochastic, &ple_async_active);

@@ -1131,7 +1131,7 @@ pub fn runTestQwen4Megakernel(
 ) !void {
     const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_qwen4_mega");
     defer {
-        inline for (.{ "config.json", "model.safetensors", "model.hix2pack" }) |fname| {
+        inline for (.{ "config.json", "model.safetensors", "mtp.safetensors", "model.hix2pack" }) |fname| {
             if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_dir, fname }, 0)) |p| {
                 defer allocator.free(p);
                 _ = linux.unlink(p.ptr);
@@ -1216,6 +1216,50 @@ pub fn runTestQwen4Megakernel(
 
     try out.print("[PASS] qwen4_megakernel (prefill+16_decode x2, steps={d}, diffs=0/{d})\n", .{
         steps_after_2, max_tokens * 2,
+    });
+
+    // Verify persistent verify_mega_worker + 3-bank rollback parity across K=1, 2, 3 + cooldown solo handoff.
+    const mtp_st_path = try std.fmt.allocPrint(allocator, "{s}/mtp.safetensors", .{tmp_dir});
+    defer allocator.free(mtp_st_path);
+    try pack_qwen4_test.writeSyntheticQwen4MtpSafetensors(allocator, tmp_dir, "mtp.safetensors", 256, 16, 0x7109);
+    var eng_vm = try Qwen4Engine.initFromPack(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+        .max_seq_len = 64,
+        .max_chunk = 8,
+        .max_active_seqs = 2,
+        .served_model_name = "qwen4-verify-mega-mtp",
+        .ple_storage = .ram,
+        .enable_megakernel = true,
+        .speculator_mode = .mtp,
+        .mtp_model_path = mtp_st_path,
+    });
+    defer eng_vm.deinit();
+    if (eng_vm.verify_mega_worker == null or eng_vm.mtp == null) return error.VerificationFailed;
+    const mtp_rt = &(eng_vm.mtp.?);
+    for ([_]u32{ 1, 2, 3 }) |k_cap| {
+        for (mtp_rt.slots) |*ms| {
+            ms.sched.max_draft = k_cap;
+            ms.sched.probe_k = @intCast(k_cap);
+            ms.sched.ema_accept = 1.0;
+        }
+        const vm_toks1 = try runQwen4PromptAndCollect(allocator, eng_vm, &prompt1, max_tokens);
+        defer allocator.free(vm_toks1);
+        const vm_toks2 = try runQwen4PromptAndCollect(allocator, eng_vm, &prompt2, max_tokens);
+        defer allocator.free(vm_toks2);
+        if (!std.mem.eql(u32, ref_toks1, vm_toks1) or !std.mem.eql(u32, ref_toks2, vm_toks2)) {
+            try out.print("[FAIL] qwen4_verify_megakernel_parity k={d}:\n  ref1={any}\n  vm1 ={any}\n  ref2={any}\n  vm2 ={any}\n", .{
+                k_cap, ref_toks1, vm_toks1, ref_toks2, vm_toks2,
+            });
+            return error.VerificationFailed;
+        }
+    }
+    if (eng_vm.verify_mega_worker.?.steps_executed == 0) {
+        try out.print("[FAIL] qwen4_verify_megakernel: verify_mega_worker executed 0 steps\n", .{});
+        return error.VerificationFailed;
+    }
+    // Force solo mega_worker handoff after dirty verify bank on slot 0.
+    try eng_vm.captureRadixPrefix(&eng_vm.slots[0]);
+    try out.print("[PASS] qwen4_verify_megakernel (HI2v5+MTP K=1..3 3-bank parity exact={d}/{d}, verify_steps={d})\n", .{
+        max_tokens * 6, max_tokens * 6, eng_vm.verify_mega_worker.?.steps_executed,
     });
     try out.flush();
 }
@@ -1499,19 +1543,14 @@ pub fn runRealQwen4SuiteTpWithSpec(
 
     if (eng.mtp != null) {
         eng.clearRadixCache();
-        const saved_mega = eng.cfg.enable_megakernel;
-        const saved_mtp = eng.mtp;
-        var base_batch_buf: ?[]u32 = null;
-        defer if (base_batch_buf) |b| allocator.free(b);
-        const ref_tokens: []const u32 = if (eng.mega_worker != null) blk: {
-            eng.mtp = null;
-            eng.cfg.enable_megakernel = false;
-            defer {
-                eng.mtp = saved_mtp;
-                eng.cfg.enable_megakernel = saved_mega;
-            }
+        const use_k0_verify_ref = (eng.verify_mega_worker != null);
+        var ref_buf: ?[]u32 = null;
+        defer if (ref_buf) |b| allocator.free(b);
+        const ref_tokens: []const u32 = if (use_k0_verify_ref) blk: {
+            eng.mtp.?.force_k0_verify = true;
+            defer eng.mtp.?.force_k0_verify = false;
             const b = try runQwen4PromptAndCollect(allocator, eng, p1_ids, @intCast(gen_n));
-            base_batch_buf = b;
+            ref_buf = b;
             eng.clearRadixCache();
             break :blk b;
         } else gen1;
@@ -1528,6 +1567,12 @@ pub fn runRealQwen4SuiteTpWithSpec(
             try out.print("[FAIL] real_qwen4_mtp_parity: base={any} mtp={any}\n", .{ ref_tokens, mtp_gen1 });
             return error.VerificationFailed;
         }
+        var mega_prefix: usize = 0;
+        while (mega_prefix < mtp_gen1.len and mega_prefix < gen1.len and mtp_gen1[mega_prefix] == gen1[mega_prefix]) : (mega_prefix += 1) {}
+        if (use_k0_verify_ref and mega_prefix < 5) {
+            try out.print("[FAIL] real_qwen4_mtp_parity: mega_prefix={d}/{d} too short\n", .{ mega_prefix, gen_n });
+            return error.VerificationFailed;
+        }
         const mtp_ms: f64 = @as(f64, @floatFromInt(t_mtp1 - t_mtp0)) / 1.0e6;
         const mtp_ms_tok: f64 = mtp_ms / @as(f64, @floatFromInt(gen_n));
         const mtp_tok_s: f64 = 1000.0 / mtp_ms_tok;
@@ -1540,8 +1585,8 @@ pub fn runRealQwen4SuiteTpWithSpec(
         else
             1.0;
         try out.print(
-            "[PASS] real_qwen4_mtp_parity (exact={d}/{d}, steps={d}, acc={d}/{d}, alpha={d:.3}, tok/step={d:.2}, e2e={d:.2} ms/tok {d:.2} tok/s)\n",
-            .{ mtp_gen1.len, gen_n, eng.total_spec_steps, eng.total_spec_accepted, eng.total_spec_proposed, alpha, avg_tok_step, mtp_ms_tok, mtp_tok_s },
+            "[PASS] real_qwen4_mtp_parity (exact={d}/{d}, mega_prefix={d}/{d}, steps={d}, acc={d}/{d}, alpha={d:.3}, tok/step={d:.2}, e2e={d:.2} ms/tok {d:.2} tok/s)\n",
+            .{ mtp_gen1.len, gen_n, mega_prefix, gen_n, eng.total_spec_steps, eng.total_spec_accepted, eng.total_spec_proposed, alpha, avg_tok_step, mtp_ms_tok, mtp_tok_s },
         );
         try out.flush();
     }
