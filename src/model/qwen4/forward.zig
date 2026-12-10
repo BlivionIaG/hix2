@@ -4145,7 +4145,12 @@ fn forwardBatchImpl(
         var g_key: types.Qwen4GraphKey = .{
             .n_seqs = @intCast(items.len),
             .m_tokens = if (verify_opt != null or n_sample == 0) @intCast(items[0].tokens.len) else 1,
-            .is_verify = if (verify_opt != null) (if (self.dflash2_capture_active) @as(u8, 2) else @as(u8, 1)) else if (self.dflash2_capture_active) @as(u8, 3) else 0,
+            .is_verify = if (verify_opt != null)
+                (if (self.dflash2_capture_active) @as(u8, 2) else @as(u8, 1))
+            else if (self.dflash2_capture_active)
+                (if (n_sample == 0) @as(u8, 3) else @as(u8, 4))
+            else
+                0,
             .base_bank = if (verify_opt) |vo| if (vo.num_banks > 0) vo.base_bank else 0 else 0,
             .ple_mode = ple_mode,
         };
