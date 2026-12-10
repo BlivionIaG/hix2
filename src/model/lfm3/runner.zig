@@ -27,6 +27,10 @@ pub const Kernels = struct {
     attn_split: hal.KernelDesc,
     attn_combine: hal.KernelDesc,
     attn_tiled: hal.KernelDesc,
+    mlp_swiglu_gemm: hal.KernelDesc,
+    decode_mega_b1: hal.KernelDesc,
+    decode_mega_b4: hal.KernelDesc,
+    decode_mega_batch: hal.KernelDesc,
     dense_multi: hal.KernelDesc,
     gemv_f16_multi: hal.KernelDesc,
     argmax_rows: hal.KernelDesc,
@@ -60,6 +64,10 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
         .attn_split = try device.getKernel(blk, "hix2_lfm3_attn_split_f16"),
         .attn_combine = try device.getKernel(blk, "hix2_lfm3_attn_combine_f16"),
         .attn_tiled = try device.getKernel(blk, "hix2_lfm3_attn_tiled_f16"),
+        .mlp_swiglu_gemm = try device.getKernel(blk, "hix2_lfm3_mlp_swiglu_gemm_64x64"),
+        .decode_mega_b1 = try device.getKernel(blk, "hix2_lfm3_decode_mega_b1_f16"),
+        .decode_mega_b4 = try device.getKernel(blk, "hix2_lfm3_decode_mega_b4_f16"),
+        .decode_mega_batch = try device.getKernel(blk, "hix2_lfm3_decode_mega_batch_f16"),
         .dense_multi = try device.getKernel(common, "hix2_batched_dense_multi"),
         .gemv_f16_multi = try device.getKernel(common, "hix2_gemv_f16_multi"),
         .argmax_rows = try device.getKernel(common, "hix2_batched_softcap_argmax"),
@@ -74,10 +82,16 @@ pub const gemm_min_m: u32 = 17;
 
 pub const max_attn_splits: u32 = 16;
 const attn_split_keys: u32 = 256;
+const gemm_partial_bytes: usize = 8 * 1024 * 1024;
+const mega_max_ctas: u32 = 512;
 
 /// Bytes of split-K scratch `launchAttn` may use for a call with `m` tokens.
 pub fn attnPartialBytes(m: u32, n_q: u32, head_dim: u32) usize {
     return @as(usize, m) * n_q * max_attn_splits * (head_dim + 2) * 4;
+}
+
+fn megaAttnPartialBytes(max_batch: u32) usize {
+    return @max(attnPartialBytes(@max(prefill_min_m, max_batch), C.n_q, C.head_dim), @as(usize, 128) * C.n_q * (C.head_dim + 2) * 4);
 }
 
 /// Attention launch. Prefill-sized batches of head_dim 128 GQA (32 % group == 0) run the tiled kernel; everything
@@ -323,6 +337,7 @@ pub const Runner = struct {
     max_m: u32,
     max_batch: u32,
     attn_partial: u64,
+    gemm_partial: u64,
     /// Per-sequence descriptors of the current decode batch (batched conv / QK / attention launches).
     desc_va: u64,
     batched: bool,
@@ -332,6 +347,17 @@ pub const Runner = struct {
     active_graph: ?*aql_graph.AqlGraph = null,
     batch_n: u32,
     batch_max_ctx: u32,
+    is_rdna3: bool = false,
+    mega_enabled: bool = false,
+    mega_ctas_b1: u32 = 0,
+    mega_ctas_batch: u32 = 0,
+    mega_state_b1_va: u64 = 0,
+    mega_state_batch_va: u64 = 0,
+    mega_io_buf: ?hal.GpuBuf = null,
+    mega_step: u32 = 0,
+    cached_desc_n: usize = 0,
+    cached_desc_conv: [abi.HIX2_LFM3_MEGA_MAX_B]u64 = @splat(0),
+    cached_desc_bt: [abi.HIX2_LFM3_MEGA_MAX_B]u64 = @splat(0),
     // activations
     n: u64,
     t1: u64,
@@ -352,7 +378,13 @@ pub const Runner = struct {
     /// Arena bytes `init` consumes for chunks of up to `max_m` tokens.
     pub fn bytes(max_m: u32, max_batch: u32) usize {
         const per_tok: usize = 2 * (C.hidden * 6 + 3 * C.hidden + 2 * C.n_kv * C.head_dim + C.n_q + 3 * C.inter) + 4;
-        return per_tok * max_m + attnPartialBytes(@max(prefill_min_m, max_batch), C.n_q, C.head_dim) + @as(usize, max_batch) * @sizeOf(abi.Hix2Lfm3SeqDesc) + @as(usize, max_batch) * C.vocab_size * 4 + 20 * 256;
+        const mega_bytes: usize = gemm_partial_bytes +
+            C.layers * @sizeOf(abi.Hix2Lfm3MegaLayerDesc) +
+            2 * @sizeOf(abi.Hix2Lfm3MegaState) +
+            4096 +
+            @as(usize, mega_max_ctas) * @max(@as(usize, 1), max_batch) * 8 +
+            4096;
+        return per_tok * max_m + megaAttnPartialBytes(max_batch) + @as(usize, @max(@as(u32, 1), max_batch)) * @sizeOf(abi.Hix2Lfm3SeqDesc) + @as(usize, @max(@as(u32, 1), max_batch)) * C.vocab_size * 4 + 24 * 256 + mega_bytes;
     }
 
     pub fn init(
@@ -376,8 +408,9 @@ pub const Runner = struct {
         r.k = k;
         r.w = w;
         r.max_m = max_m;
-        r.attn_partial = (try arena.alloc(attnPartialBytes(@max(prefill_min_m, max_batch), C.n_q, C.head_dim), 256)).va;
-        r.desc_va = (try arena.alloc(@as(usize, max_batch) * @sizeOf(abi.Hix2Lfm3SeqDesc), 256)).va;
+        r.attn_partial = (try arena.alloc(megaAttnPartialBytes(max_batch), 256)).va;
+        r.gemm_partial = (try arena.alloc(gemm_partial_bytes, 256)).va;
+        r.desc_va = (try arena.alloc(@as(usize, @max(@as(u32, 1), max_batch)) * @sizeOf(abi.Hix2Lfm3SeqDesc), 256)).va;
         r.batched = false;
         r.bat_conv = false;
         r.bat_attn = false;
@@ -385,6 +418,16 @@ pub const Runner = struct {
         r.active_graph = null;
         r.batch_n = 0;
         r.batch_max_ctx = 0;
+        r.mega_enabled = false;
+        r.mega_ctas_b1 = 0;
+        r.mega_ctas_batch = 0;
+        r.mega_state_b1_va = 0;
+        r.mega_state_batch_va = 0;
+        r.mega_io_buf = null;
+        r.mega_step = 0;
+        r.cached_desc_n = 0;
+        r.cached_desc_conv = @splat(0);
+        r.cached_desc_bt = @splat(0);
         r.n = (try arena.alloc(M * H * 2, 256)).va;
         r.t1 = (try arena.alloc(M * H * 2, 256)).va;
         r.bcx = (try arena.alloc(M * 3 * H * 2, 256)).va;
@@ -400,12 +443,132 @@ pub const Runner = struct {
         r.ids = (try arena.alloc(M * 4, 256)).va;
         r.buf = arena.buf;
         r.max_batch = max_batch;
-        r.logits = (try arena.alloc(@as(usize, max_batch) * C.vocab_size * 4, 256)).va;
-        r.out_tok = (try arena.alloc(@as(usize, max_batch) * 4 + 256, 256)).va;
+        r.logits = (try arena.alloc(@as(usize, @max(@as(u32, 1), max_batch)) * C.vocab_size * 4, 256)).va;
+        r.out_tok = (try arena.alloc(@as(usize, @max(@as(u32, 1), max_batch)) * 4 + 256, 256)).va;
+
+        if (device.vtable.gpuInfo != null and max_batch <= abi.HIX2_LFM3_MEGA_MAX_B) {
+            const gpu = device.gpuInfo(q.dev_idx);
+            r.is_rdna3 = gpu.gfx_target >= 110000 and gpu.gfx_target != hal.CPU_GFX_TARGET;
+            const simd_per_cu = @max(@as(u32, 1), gpu.simd_per_cu);
+            const cu_count = @max(@as(u32, 1), gpu.simd_count / simd_per_cu);
+            const res_b1 = hal.maxResidentCtasForKernel(gpu, 256, 0, k.decode_mega_b1);
+            const res_b4 = hal.maxResidentCtasForKernel(gpu, 256, 0, k.decode_mega_b4);
+            const res_batch = hal.maxResidentCtasForKernel(gpu, 256, 0, k.decode_mega_batch);
+            var ctas_b1 = @min(@min(cu_count * 2, res_b1), mega_max_ctas);
+            if (ctas_b1 >= 4) ctas_b1 = (ctas_b1 / 4) * 4;
+            const ctas_batch = @min(@min(cu_count * 2, @min(res_b4, res_batch)), mega_max_ctas);
+            if (ctas_b1 >= cu_count and ctas_batch >= cu_count) {
+                var m_layers: [C.layers]abi.Hix2Lfm3MegaLayerDesc = undefined;
+                for (0..C.layers) |li| {
+                    const lw = w.layers[li];
+                    const kd = C.kinds[li];
+                    m_layers[li] = .{
+                        .op_norm = lw.op_norm,
+                        .post_op_norm = lw.post_op_norm,
+                        .ffn_norm = lw.ffn_norm,
+                        .post_ffn_norm = lw.post_ffn_norm,
+                        .w1 = lw.w1,
+                        .w3 = lw.w3,
+                        .w2 = lw.w2,
+                        .in_proj = lw.in_proj,
+                        .conv_w = lw.conv_w,
+                        .out_proj = lw.out_proj,
+                        .q_proj = lw.q_proj,
+                        .k_proj = lw.k_proj,
+                        .v_proj = lw.v_proj,
+                        .o_proj = lw.o_proj,
+                        .gate_proj = lw.gate_proj,
+                        .q_norm = lw.q_norm,
+                        .k_norm = lw.k_norm,
+                        .kind = switch (kd) {
+                            .conv => 0,
+                            .full_attn => 1,
+                            .sliding_attn => 2,
+                        },
+                        .window = if (kd == .sliding_attn) C.sliding_window else 0,
+                        .rope_angles = if (kd == .sliding_attn) C.sliding_rope_angles else C.full_rope_angles,
+                        .rope_theta = if (kd == .sliding_attn) C.sliding_theta else C.full_theta,
+                    };
+                }
+                const layers_sl = try arena.allocUpload(device, std.mem.sliceAsBytes(&m_layers), 256);
+                const bctr_sl = try arena.alloc(2 * 1024, 256);
+                const bgen_sl = try arena.alloc(2 * 1024, 256);
+                try arena.zeroSlice(allocator, device, bctr_sl);
+                try arena.zeroSlice(allocator, device, bgen_sl);
+                const max_ctas_used = @max(ctas_b1, ctas_batch);
+                const aval_sl = try arena.alloc(@as(usize, max_ctas_used) * @max(@as(usize, 1), max_batch) * 4, 256);
+                const aidx_sl = try arena.alloc(@as(usize, max_ctas_used) * @max(@as(usize, 1), max_batch) * 4, 256);
+                const io_buf = try device.allocMem(q.dev_idx, 4096, .host_pinned);
+                errdefer device.freeMem(io_buf);
+
+                const makeState = struct {
+                    fn f(
+                        rw: Weights,
+                        rn: Runner,
+                        layers_va: u64,
+                        aval_va: u64,
+                        aidx_va: u64,
+                        out_tok_va: u64,
+                        bctr_va: u64,
+                        bgen_va: u64,
+                        ctas: u32,
+                        max_sp: u32,
+                    ) abi.Hix2Lfm3MegaState {
+                        return .{
+                            .layers_va = layers_va,
+                            .embed_va = rw.embed.va,
+                            .embed_norm_va = rw.embed_norm,
+                            .n_va = rn.n,
+                            .t1_va = rn.t1,
+                            .bcx_va = rn.bcx,
+                            .qb_va = rn.qb,
+                            .kb_va = rn.kb,
+                            .vb_va = rn.vb,
+                            .gate_va = rn.gate,
+                            .qo_va = rn.qo,
+                            .ao_va = rn.ao,
+                            .ms_va = rn.ms,
+                            .attn_partial_va = rn.attn_partial,
+                            .argmax_val_va = aval_va,
+                            .argmax_idx_va = aidx_va,
+                            .logits_va = rn.logits,
+                            .out_tok_va = out_tok_va,
+                            .barrier_ctr_va = bctr_va,
+                            .barrier_gen_va = bgen_va,
+                            .mega_ctas = ctas,
+                            .hidden = C.hidden,
+                            .inter = C.inter,
+                            .vocab_size = C.vocab_size,
+                            .n_q = C.n_q,
+                            .n_kv = C.n_kv,
+                            .head_dim = C.head_dim,
+                            .conv_k = C.conv_k,
+                            .page_size = page_size,
+                            .max_attn_splits = max_sp,
+                            .eps = C.eps,
+                            .pad = 0,
+                        };
+                    }
+                }.f;
+
+                const st_b1 = makeState(w, r, layers_sl.va, aval_sl.va, aidx_sl.va, io_buf.va, bctr_sl.va, bgen_sl.va, ctas_b1, 96);
+                const st_batch = makeState(w, r, layers_sl.va, aval_sl.va, aidx_sl.va, io_buf.va, bctr_sl.va, bgen_sl.va, ctas_batch, 48);
+                r.mega_state_b1_va = (try arena.allocUpload(device, std.mem.asBytes(&st_b1), 256)).va;
+                r.mega_state_batch_va = (try arena.allocUpload(device, std.mem.asBytes(&st_batch), 256)).va;
+                r.mega_io_buf = io_buf;
+                r.mega_ctas_b1 = ctas_b1;
+                r.mega_ctas_batch = ctas_batch;
+                r.mega_enabled = true;
+            }
+        }
         return r;
     }
 
     pub fn deinit(self: *Runner) void {
+        if (self.mega_io_buf) |b| {
+            self.device.freeMem(b);
+            self.mega_io_buf = null;
+        }
         self.graph_cache.deinit();
     }
 
@@ -430,7 +593,19 @@ pub const Runner = struct {
         }
         var segs: [abi.HIX2_PREFILL_MAX_GEMM_SEG]abi.Hix2DenseGemmSeg = undefined;
         for (ps, 0..) |p, i| segs[i] = .{ .x_va = x, .w_va = p.w, .out_va = p.out, .g_begin = 0, .g_end = 0, .n_rows = p.n, .ldx = k_cols, .ldo = p.n, .out_f32 = 0 };
-        try dense_gemm.submitEx(self.device, self.q, self.k.gemm, m, k_cols, segs[0..ps.len], false, lfm3_pipe);
+        _ = try dense_gemm.submitExWithSplitK(
+            self.device,
+            self.q,
+            self.q.dev_idx,
+            self.k.gemm,
+            m,
+            k_cols,
+            segs[0..ps.len],
+            false,
+            .{ .va = self.gemm_partial, .bytes = gemm_partial_bytes },
+            null,
+            lfm3_pipe,
+        );
     }
 
     fn multi(self: *Runner, m: u32, k_cols: u32, segs: []const abi.Hix2BatchedDenseSeg) !void {
@@ -497,7 +672,8 @@ pub const Runner = struct {
                 .layer = 0,
                 .pad = 0,
             };
-            try self.submit(self.k.short_conv, .{ (C.hidden + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, &ca);
+            const tile_y: u32 = if (r.rows > 1) (r.rows + 63) / 64 else 1;
+            try self.submit(self.k.short_conv, .{ (C.hidden + 127) / 128, tile_y, 1 }, .{ 128, 1, 1 }, &ca);
             row += r.rows;
         }
         try self.proj(self.t1, m, C.hidden, &.{.{ .w = l.out_proj, .out = self.ao, .n = C.hidden }});
@@ -633,13 +809,29 @@ pub const Runner = struct {
     fn mlp(self: *Runner, li: usize, h: u64, m: u32, normed_in: bool, next_norm: u64) !void {
         const l = &self.w.layers[li];
         if (!normed_in) try self.rms(h, l.ffn_norm, 0, self.n, m);
-        try self.proj(self.n, m, C.hidden, &.{
-            .{ .w = l.w1, .out = self.ma, .n = C.inter },
-            .{ .w = l.w3, .out = self.mb, .n = C.inter },
-        });
-        const total: u64 = @as(u64, m) * C.inter;
-        const sa = abi.Hix2Lfm3SwigluArgs{ .a_va = self.ma, .b_va = self.mb, .out_va = self.ms, .n = total };
-        try self.submit(self.k.swiglu, .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, &sa);
+        if (m >= gemm_min_m and (!self.is_rdna3 or m <= 512)) {
+            const ntm = (m + 63) / 64;
+            const ntn = (C.inter + 63) / 64;
+            const ga = abi.Hix2Lfm3MlpSwigluGemmArgs{
+                .x_va = self.n,
+                .w1_va = l.w1,
+                .w3_va = l.w3,
+                .out_va = self.ms,
+                .m_tokens = m,
+                .n_rows = C.inter,
+                .k_cols = C.hidden,
+                .pad = 0,
+            };
+            try self.submit(self.k.mlp_swiglu_gemm, .{ ntm * ntn, 1, 1 }, .{ 128, 1, 1 }, &ga);
+        } else {
+            try self.proj(self.n, m, C.hidden, &.{
+                .{ .w = l.w1, .out = self.ma, .n = C.inter },
+                .{ .w = l.w3, .out = self.mb, .n = C.inter },
+            });
+            const total: u64 = @as(u64, m) * C.inter;
+            const sa = abi.Hix2Lfm3SwigluArgs{ .a_va = self.ma, .b_va = self.mb, .out_va = self.ms, .n = total };
+            try self.submit(self.k.swiglu, .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, &sa);
+        }
         try self.proj(self.ms, m, C.inter, &.{.{ .w = l.w2, .out = self.t1, .n = C.hidden }});
         if (next_norm != 0) {
             try self.postAddRms(self.t1, l.post_ffn_norm, h, next_norm, self.n, m);
@@ -648,19 +840,144 @@ pub const Runner = struct {
         }
     }
 
+    fn ensureSeqDescs(self: *Runner, refs: []const SeqRef) !void {
+        var dirty = (self.cached_desc_n != refs.len);
+        if (!dirty) {
+            for (refs, 0..) |r, i| {
+                if (self.cached_desc_conv[i] != r.st.conv_all.va or self.cached_desc_bt[i] != r.st.block_table) {
+                    dirty = true;
+                    break;
+                }
+            }
+        }
+        if (!dirty) return;
+        var descs: [abi.HIX2_LFM3_MEGA_MAX_B]abi.Hix2Lfm3SeqDesc = undefined;
+        for (refs, 0..) |r, i| {
+            var d: abi.Hix2Lfm3SeqDesc = std.mem.zeroes(abi.Hix2Lfm3SeqDesc);
+            for (0..C.layers) |li| {
+                d.conv_state[li] = if (C.kinds[li] == .conv) r.st.conv[li].va else 0;
+                d.k_cache[li] = r.st.k_cache[li];
+                d.v_cache[li] = r.st.v_cache[li];
+            }
+            d.block_table = r.st.block_table;
+            d.start_pos = r.start_pos;
+            descs[i] = d;
+            self.cached_desc_conv[i] = r.st.conv_all.va;
+            self.cached_desc_bt[i] = r.st.block_table;
+        }
+        self.cached_desc_n = refs.len;
+        try self.device.copyH2D(self.buf, @intCast(self.desc_va - self.buf.va), std.mem.sliceAsBytes(descs[0..refs.len]));
+    }
+
+    fn submitMegaDecode(
+        self: *Runner,
+        refs: []const SeqRef,
+        h: u64,
+        in_toks: []const u32,
+        embed_mask: u32,
+        do_head: u32,
+        update_state: u32,
+    ) !void {
+        try self.ensureSeqDescs(refs);
+        const slot = self.mega_step & 1;
+        self.mega_step +%= 1;
+        var args = abi.Hix2Lfm3DecodeMegaArgs{
+            .state_va = if (refs.len == 1) self.mega_state_b1_va else self.mega_state_batch_va,
+            .seq_desc_va = self.desc_va,
+            .h_va = h,
+            .batch_n = @intCast(refs.len),
+            .embed_mask = embed_mask,
+            .do_head = do_head,
+            .update_state = update_state,
+            .barrier_slot = slot,
+            .pad = 0,
+            .in_tok = @splat(0),
+            .start_pos = @splat(0),
+        };
+        for (refs, 0..) |r, i| {
+            args.start_pos[i] = r.start_pos;
+            if (i < in_toks.len) args.in_tok[i] = in_toks[i];
+        }
+        const kern = if (refs.len == 1) self.k.decode_mega_b1 else if (refs.len <= 4) self.k.decode_mega_b4 else self.k.decode_mega_batch;
+        const ctas = if (refs.len == 1) self.mega_ctas_b1 else self.mega_ctas_batch;
+        try self.submit(kern, .{ ctas, 1, 1 }, .{ 256, 1, 1 }, &args);
+    }
+
+    /// Runs a complete decode step (optional embed + 24L + final_norm + lm_head + sampling) in the megakernel.
+    pub fn decodeMegaStep(
+        self: *Runner,
+        refs: []const SeqRef,
+        h: u64,
+        in_toks: []const u32,
+        embed_mask: u32,
+        sps: []const util.sampling.SamplingParams,
+        rand_u01: []const f32,
+        out_toks: []u32,
+    ) !void {
+        const n = refs.len;
+        std.debug.assert(self.mega_enabled and n >= 1 and n <= abi.HIX2_LFM3_MEGA_MAX_B and sps.len == n and rand_u01.len == n and out_toks.len == n);
+        var all_greedy = true;
+        for (sps) |sp| {
+            if (sp.temperature > 0.0) {
+                all_greedy = false;
+                break;
+            }
+        }
+        const do_head: u32 = if (all_greedy) 1 else 2;
+        try self.submitMegaDecode(refs, h, in_toks, embed_mask, do_head, 1);
+        if (all_greedy) {
+            try self.sync();
+            const io_buf = self.mega_io_buf.?;
+            if (io_buf.host_ptr) |hp| {
+                asm volatile ("lfence" ::: .{ .memory = true });
+                @memcpy(std.mem.sliceAsBytes(out_toks), hp[0 .. n * 4]);
+            } else {
+                try self.device.copyD2H(std.mem.sliceAsBytes(out_toks), io_buf, 0);
+            }
+            return;
+        }
+        const ba = abi.Hix2BatchedSoftcapArgmaxArgs{ .logits_va = self.logits, .out_tok_va = self.out_tok, .m_batch = @intCast(n), .vocab_size = C.vocab_size, .softcap = 0.0, .pad = 0 };
+        try self.submit(self.k.argmax_rows, .{ @intCast(n), 1, 1 }, .{ 256, 1, 1 }, &ba);
+        for (sps, 0..) |sp, i| {
+            if (sp.temperature <= 0.0) continue;
+            const a = abi.Hix2SampleLogitsArgs{
+                .logits_va = self.logits + @as(u64, i) * C.vocab_size * 4,
+                .out_tok_va = self.out_tok + @as(u64, i) * 4,
+                .vocab_size = C.vocab_size,
+                .top_k = sp.top_k,
+                .softcap = 0.0,
+                .temperature = sp.temperature,
+                .top_p = sp.top_p,
+                .rand_u01 = rand_u01[i],
+            };
+            try self.submit(self.k.sample, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &a);
+        }
+        try self.sync();
+        try self.device.copyD2H(std.mem.sliceAsBytes(out_toks), self.buf, @intCast(self.out_tok - self.buf.va));
+    }
+
     /// Queues all layers over the rows of `h` without trailing sync (unless `obs != null`).
     /// Call `sync()` or `sampleRows()` afterward before reading results on host.
     pub fn forwardBatchAsync(self: *Runner, refs: []const SeqRef, h: u64, obs: ?Observer) !void {
         var m: u32 = 0;
         var all_decode = refs.len >= 2 and refs.len <= @min(self.max_batch, 16);
+        var all_rows_one = refs.len >= 1 and refs.len <= @min(self.max_batch, abi.HIX2_LFM3_MEGA_MAX_B);
         for (refs) |r| {
             m += r.rows;
-            if (r.rows != 1) all_decode = false;
+            if (r.rows != 1) {
+                all_decode = false;
+                all_rows_one = false;
+            }
         }
         std.debug.assert(m <= self.max_m);
         self.batched = all_decode;
         self.bat_conv = all_decode;
         self.bat_attn = all_decode;
+
+        if (obs == null and self.mega_enabled and all_rows_one) {
+            try self.submitMegaDecode(refs, h, &.{}, 0, 0, 1);
+            return;
+        }
 
         const use_graph = (obs == null) and (refs.len == 1 and refs[0].rows == 1);
         var graph_entry: ?*Lfm3GraphCache.Entry = null;

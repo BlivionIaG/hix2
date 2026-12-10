@@ -97,7 +97,7 @@ pub fn runGolden(
     var pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer pack.deinit();
     const w = try runner.loadWeights(allocator, device, &arena, &pack);
-    var rn = try runner.Runner.init(allocator, device, q, sig, k, w, &arena, T, 1);
+    var rn = try runner.Runner.init(allocator, device, q, sig, k, w, &arena, T, 4);
     defer rn.deinit();
     const st = try runner.SeqState.init(allocator, device, &arena, 2048);
     try out.print("[lfm3-golden] {d} tokens, weights+state {d:.2} GiB\n", .{ T, @as(f64, @floatFromInt(arena.usedBytes())) / (1024.0 * 1024.0 * 1024.0) });
@@ -152,6 +152,69 @@ pub fn runGolden(
     if (ctx.worst > 0.1) {
         try out.print("[FAIL] lfm3_golden: worst layer rel_l2={e:.3} > 0.1\n", .{ctx.worst});
         return error.VerificationFailed;
+    }
+
+    if (rn.mega_enabled and T > 1) {
+        const pre_len: u32 = T - 1;
+        const last_tok: u32 = ids32[T - 1];
+        const st_b1 = try runner.SeqState.init(allocator, device, &arena, 2048);
+        const h_pre = try arena.alloc(@as(usize, pre_len) * C.hidden * 2, 256);
+        try rn.embed(&arena, ids32[0..pre_len], h_pre.va);
+        try rn.forward(&st_b1, h_pre.va, pre_len, 0, null);
+
+        const h_one = try arena.alloc(@as(usize, C.hidden) * 2, 256);
+        var b1_out: [1]u32 = .{0};
+        try rn.decodeMegaStep(
+            &.{.{ .st = &st_b1, .start_pos = pre_len, .rows = 1 }},
+            h_one.va,
+            &.{last_tok},
+            1,
+            &.{.{}},
+            &.{0.0},
+            &b1_out,
+        );
+        try out.print("  mega B=1 argmax got={d} ref={d}\n", .{ b1_out[0], am_ref });
+        if (b1_out[0] != am_ref) {
+            try out.print("[FAIL] lfm3_golden: mega B=1 argmax mismatch\n", .{});
+            return error.VerificationFailed;
+        }
+
+        // B=4 batched megakernel parity: mixed embed_mask (slots 0,2 embedded by kernel; 1,3 pre-embedded) + logits check
+        var sts: [4]runner.SeqState = undefined;
+        var refs4: [4]runner.SeqRef = undefined;
+        for (0..4) |bi| {
+            sts[bi] = try runner.SeqState.init(allocator, device, &arena, 2048);
+            try rn.embed(&arena, ids32[0..pre_len], h_pre.va);
+            try rn.forward(&sts[bi], h_pre.va, pre_len, 0, null);
+            refs4[bi] = .{ .st = &sts[bi], .start_pos = pre_len, .rows = 1 };
+        }
+        const h4 = try arena.alloc(@as(usize, 4) * C.hidden * 2, 256);
+        try rn.embed(&arena, &.{last_tok}, h4.va + @as(u64, C.hidden) * 2);
+        try rn.embed(&arena, &.{last_tok}, h4.va + @as(u64, 3) * C.hidden * 2);
+        try rn.sync();
+        const toks4 = [_]u32{ last_tok, 0, last_tok, 0 };
+        const sps4 = [_]util.sampling.SamplingParams{
+            .{ .temperature = 1.0, .top_k = 1 },
+            .{ .temperature = 1.0, .top_k = 1 },
+            .{ .temperature = 1.0, .top_k = 1 },
+            .{ .temperature = 1.0, .top_k = 1 },
+        };
+        const rand4 = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+        var b4_out: [4]u32 = .{ 0, 0, 0, 0 };
+        try rn.decodeMegaStep(&refs4, h4.va, &toks4, 0b0101, &sps4, &rand4, &b4_out);
+        for (0..4) |bi| {
+            try device.copyD2H(
+                std.mem.sliceAsBytes(logits),
+                arena.buf,
+                @intCast((rn.logits + @as(u64, bi) * C.vocab_size * 4) - arena.buf.va),
+            );
+            const b4_ls = util.common.compareF32VsF64(logits, lr);
+            try out.print("  mega B=4[{d}] argmax={d} logits rel_l2={e:.3}\n", .{ bi, b4_out[bi], b4_ls.rel_l2 });
+            if (b4_out[bi] != am_ref or b4_ls.rel_l2 > 0.05) {
+                try out.print("[FAIL] lfm3_golden: mega B=4[{d}] mismatch\n", .{bi});
+                return error.VerificationFailed;
+            }
+        }
     }
     try out.print("[PASS] lfm3_golden: 24 layers, worst rel_l2={e:.3}, argmax matches HF ({d})\n", .{ ctx.worst, am_got });
 }

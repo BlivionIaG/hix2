@@ -71,8 +71,12 @@ pub fn runBench(
     for (0..iters) |i| {
         const t0 = std.Io.Timestamp.now(io, .awake);
         const ref = [_]runner.SeqRef{.{ .st = &st, .start_pos = tokens + @as(u32, @intCast(i % 32)), .rows = 1 }};
-        try rn.forwardBatchAsync(&ref, h.va, null);
-        try rn.sampleRows(h.va, &.{.{}}, &.{0.0}, &sp_out);
+        if (rn.mega_enabled) {
+            try rn.decodeMegaStep(&ref, h.va, &.{0}, 0, &.{.{}}, &.{0.0}, &sp_out);
+        } else {
+            try rn.forwardBatchAsync(&ref, h.va, null);
+            try rn.sampleRows(h.va, &.{.{}}, &.{0.0}, &sp_out);
+        }
         e2e_best = @min(e2e_best, ms(io, t0));
     }
     try out.print("  decode e2e  (ctx {d}): {d:.2} ms ({d:.1} tok/s, {d:.1} GB/s w+lm_head)\n", .{ tokens, e2e_best, 1000.0 / e2e_best, (w_gb + embed_gb) / (e2e_best / 1000.0) });
