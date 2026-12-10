@@ -48,6 +48,11 @@ pub const QuantFormat = enum {
     hi2_v4_1,
     hi2_v5_0,
     hi2_v6_0,
+    hi2_v6_1,
+
+    pub fn isHi2V6(self: QuantFormat) bool {
+        return self == .hi2_v6_0 or self == .hi2_v6_1;
+    }
 };
 
 pub const ChatTemplateKind = enum {
@@ -68,6 +73,7 @@ pub const ModelConfig = struct {
     quant_version: u32 = 4,
     hi2_rot_in: u16 = 128,
     hi2_rot_out: u16 = 1,
+    hi2_blk_k: u32 = 0,
     hi2_outer_svh: bool = false,
     hi2_col_seed: u32 = hi2_v6.SEED_COL,
     hi2_row_seed: u32 = hi2_v6.SEED_ROW_V6,
@@ -404,6 +410,7 @@ fn parseHi2QuantVersion(qobj: std.json.ObjectMap) !struct { fmt: QuantFormat, ve
                 if (f == 4.0 or f == 4.1) return .{ .fmt = .hi2_v4_1, .ver = 4 };
                 if (f == 5.0) return .{ .fmt = .hi2_v5_0, .ver = 5 };
                 if (f == 6.0) return .{ .fmt = .hi2_v6_0, .ver = 6 };
+                if (f == 6.1) return .{ .fmt = .hi2_v6_1, .ver = 6 };
                 return error.UnsupportedHi2Version;
             },
             .string => |s| {
@@ -424,6 +431,12 @@ fn parseHi2QuantVersion(qobj: std.json.ObjectMap) !struct { fmt: QuantFormat, ve
                     std.mem.eql(u8, s, "hi2v6") or std.mem.eql(u8, s, "hi2v6.0"))
                 {
                     return .{ .fmt = .hi2_v6_0, .ver = 6 };
+                }
+                if (std.mem.eql(u8, s, "6.1") or
+                    std.mem.eql(u8, s, "v6.1") or
+                    std.mem.eql(u8, s, "hi2v6.1"))
+                {
+                    return .{ .fmt = .hi2_v6_1, .ver = 6 };
                 }
                 return error.UnsupportedHi2Version;
             },
@@ -517,6 +530,7 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     var quant_version: u32 = 0;
     var hi2_rot_in: u16 = 128;
     var hi2_rot_out: u16 = 1;
+    var hi2_blk_k: u32 = 0;
     var hi2_outer_svh: ?bool = null;
     var hi2_col_seed: u32 = hi2_v6.SEED_COL;
     var hi2_row_seed: u32 = hi2_v6.SEED_ROW_V6;
@@ -548,6 +562,14 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                 if (r_u != 1 and r_u != 128) return error.UnsupportedHi2Rotation;
                 hi2_rot_out = @intCast(r_u);
             }
+            if (qc.object.get("blk_k")) |bkv| {
+                if (bkv != .null) {
+                    const bk = jsonIntU32(bkv) orelse return error.UnsupportedHi2Config;
+                    if (bk == 0 or (bk % hi2_rot_in) != 0) return error.UnsupportedHi2Config;
+                    if (!quant_format.isHi2V6()) return error.UnsupportedHi2Config;
+                    hi2_blk_k = bk;
+                }
+            }
             if (qc.object.get("outer_svh")) |osv| {
                 if (osv != .bool) return error.UnsupportedHi2Config;
                 hi2_outer_svh = osv.bool;
@@ -563,7 +585,7 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
             }
             if (qc.object.get("codebook")) |cbv| {
                 const cb_name = try copyShortHi2Str(&hi2_codebook_buf, &hi2_codebook_len, cbv);
-                if (quant_format == .hi2_v6_0 and !std.mem.eql(u8, cb_name, "u24_trellis")) {
+                if (quant_format.isHi2V6() and !std.mem.eql(u8, cb_name, "u24_trellis")) {
                     return error.UnsupportedHi2Codebook;
                 }
             }
@@ -572,7 +594,7 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                 hi2_has_requires = true;
                 for (reqv.array.items) |it| {
                     if (it != .string) return error.UnsupportedHi2Config;
-                    if (quant_format == .hi2_v6_0) {
+                    if (quant_format.isHi2V6()) {
                         const cid = hi2_v6.codeIdByName(it.string) orelse return error.UnsupportedHi2Codec;
                         hi2_requires_mask |= (@as(u64, 1) << @intCast(cid));
                     }
@@ -586,7 +608,8 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     mc.quant_version = quant_version;
     mc.hi2_rot_in = hi2_rot_in;
     mc.hi2_rot_out = hi2_rot_out;
-    mc.hi2_outer_svh = hi2_outer_svh orelse (quant_format == .hi2_v6_0);
+    mc.hi2_blk_k = hi2_blk_k;
+    mc.hi2_outer_svh = hi2_outer_svh orelse quant_format.isHi2V6();
     mc.hi2_col_seed = hi2_col_seed;
     mc.hi2_row_seed = hi2_row_seed;
     mc.hi2_profile_buf = hi2_profile_buf;
@@ -1286,7 +1309,7 @@ test "parseConfigJson parses HI2 v6.0 metadata and rejects unknown HI2 versions"
     // Unknown HI2 versions MUST fail loudly (never silently downgrade to v4 or v5)
     const bad_ver_str = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"7.0\"}}";
     try std.testing.expectError(error.UnsupportedHi2Version, parseConfigJson(std.testing.allocator, bad_ver_str));
-    const bad_ver_minor = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.1\"}}";
+    const bad_ver_minor = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.2\"}}";
     try std.testing.expectError(error.UnsupportedHi2Version, parseConfigJson(std.testing.allocator, bad_ver_minor));
     const bad_ver_int = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":99}}";
     try std.testing.expectError(error.UnsupportedHi2Version, parseConfigJson(std.testing.allocator, bad_ver_int));
@@ -1298,4 +1321,59 @@ test "parseConfigJson parses HI2 v6.0 metadata and rejects unknown HI2 versions"
     try std.testing.expectError(error.UnsupportedHi2Codebook, parseConfigJson(std.testing.allocator, bad_cb));
     const bad_codec = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.0\",\"requires\":[\"plain8\",\"nope_codec\"]}}";
     try std.testing.expectError(error.UnsupportedHi2Codec, parseConfigJson(std.testing.allocator, bad_codec));
+}
+
+test "parseConfigJson parses HI2 v6.1 metadata and validates optional blk_k" {
+    const v61_sample =
+        \\{
+        \\  "architectures": ["Qwen4MoeForConditionalGeneration"],
+        \\  "model_type": "qwen4_moe",
+        \\  "quantization_config": {
+        \\    "quant_method": "hi2",
+        \\    "format_version": "6.1",
+        \\    "codebook": "u24_trellis",
+        \\    "requires": ["plain8", "u24_tri_f2_k4_d2"],
+        \\    "outer_svh": true,
+        \\    "rot_in": 128,
+        \\    "rot_out": 128,
+        \\    "blk_k": 128
+        \\  },
+        \\  "text_config": {
+        \\    "hidden_size": 2048, "num_hidden_layers": 40, "num_attention_heads": 16,
+        \\    "num_key_value_heads": 2, "head_dim": 256, "num_experts": 256, "moe_intermediate_size": 512
+        \\  }
+        \\}
+    ;
+    const mc = try parseConfigJson(std.testing.allocator, v61_sample);
+    try std.testing.expectEqual(QuantFormat.hi2_v6_1, mc.quant_format);
+    try std.testing.expect(mc.quant_format.isHi2V6());
+    try std.testing.expectEqual(@as(u32, 6), mc.quant_version);
+    try std.testing.expect(mc.hi2_outer_svh);
+    try std.testing.expectEqual(@as(u16, 128), mc.hi2_rot_in);
+    try std.testing.expectEqual(@as(u16, 128), mc.hi2_rot_out);
+    try std.testing.expectEqual(@as(u32, 128), mc.hi2_blk_k);
+
+    // Optional blk_k omitted or null parses with hi2_blk_k == 0; float 6.1 and "v6.1"/"hi2v6.1" accepted
+    const v61_no_bk = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":6.1,\"blk_k\":null,\"rot_in\":256}}";
+    const mc_no_bk = try parseConfigJson(std.testing.allocator, v61_no_bk);
+    try std.testing.expectEqual(QuantFormat.hi2_v6_1, mc_no_bk.quant_format);
+    try std.testing.expectEqual(@as(u32, 0), mc_no_bk.hi2_blk_k);
+    try std.testing.expectEqual(@as(u16, 256), mc_no_bk.hi2_rot_in);
+
+    const v61_prefix = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"hi2v6.1\",\"blk_k\":256,\"rot_in\":128}}";
+    const mc_pfx = try parseConfigJson(std.testing.allocator, v61_prefix);
+    try std.testing.expectEqual(QuantFormat.hi2_v6_1, mc_pfx.quant_format);
+    try std.testing.expectEqual(@as(u32, 256), mc_pfx.hi2_blk_k);
+
+    // Negative blk_k validation
+    const zero_bk = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.1\",\"blk_k\":0}}";
+    try std.testing.expectError(error.UnsupportedHi2Config, parseConfigJson(std.testing.allocator, zero_bk));
+    const neg_bk = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.1\",\"blk_k\":-128}}";
+    try std.testing.expectError(error.UnsupportedHi2Config, parseConfigJson(std.testing.allocator, neg_bk));
+    const unaligned_bk = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.1\",\"rot_in\":256,\"blk_k\":128}}";
+    try std.testing.expectError(error.UnsupportedHi2Config, parseConfigJson(std.testing.allocator, unaligned_bk));
+    const v5_bk = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":5,\"blk_k\":128}}";
+    try std.testing.expectError(error.UnsupportedHi2Config, parseConfigJson(std.testing.allocator, v5_bk));
+    const bad_cb_v61 = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.1\",\"codebook\":\"bogus\"}}";
+    try std.testing.expectError(error.UnsupportedHi2Codebook, parseConfigJson(std.testing.allocator, bad_cb_v61));
 }

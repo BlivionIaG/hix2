@@ -313,14 +313,15 @@ struct Hix2V5GemvA8GroupedArgs {
 };
 
 /* -------------------------------------------------------------------------
- * HI2 v6.0 (hi2v6) ABI (16x16 tiles, 33 u24_trellis/plain codecs, outer_svh)
+ * HI2 v6.0 / v6.1 (hi2v6) ABI (16x16 tiles, 33 u24_trellis/plain codecs, outer_svh, optional blk_scale)
  * ------------------------------------------------------------------------- */
 #define HIX2_HI2V6_TILE_H           16u
 #define HIX2_HI2V6_TILE_W           16u
-#define HIX2_HI2V6_FLAG_SOA         (1u << 0)
-#define HIX2_HI2V6_FLAG_HAS_CB3     (1u << 1)
-#define HIX2_HI2V6_FLAG_OUTER_SVH   (1u << 2)
-#define HIX2_HI2V6_FLAG_APPLY_RS    (1u << 3) /* apply row_scale in GEMV/GEMM epilogue */
+#define HIX2_HI2V6_FLAG_SOA             (1u << 0)
+#define HIX2_HI2V6_FLAG_HAS_CB3         (1u << 1)
+#define HIX2_HI2V6_FLAG_OUTER_SVH       (1u << 2)
+#define HIX2_HI2V6_FLAG_APPLY_RS        (1u << 3) /* apply row_scale in GEMV/GEMM epilogue */
+#define HIX2_HI2V6_FLAG_HAS_BLK_SCALE   (1u << 4) /* blk_scale_va != 0 (HI2 v6.1) */
 
 struct Hix2Hi2V6Desc {
     uint64_t codes_va;       /* SoA int32[n_rt, n_words, n_kt] or AoS tile words */
@@ -340,6 +341,9 @@ struct Hix2Hi2V6Desc {
     uint32_t row_off;        /* global R shard offset for SEED_ROW */
     uint32_t col_seed;       /* column sign-flip PRNG seed (default HIX2_SEED_COL) */
     uint32_t row_seed;       /* row sign-flip PRNG seed (default HIX2_SEED_ROW) */
+    uint64_t blk_scale_va;   /* 0 if v6.0; else uint16_t (FP16) [r_total, k_cols / blk_k] */
+    uint32_t blk_k;          /* 0 if v6.0; else block K size (positive multiple of rot_in) */
+    uint32_t _pad;
 };
 
 struct Hix2V6MulRowScaleArgs {
@@ -357,7 +361,7 @@ struct Hix2V6MulRowScaleArgs {
 static_assert(sizeof(struct Hix2V5GemvA8ConvSiluArgs) == 96, "Hix2V5GemvA8ConvSiluArgs size");
 static_assert(sizeof(struct Hix2MoeUniqueGroup) == 24, "Hix2MoeUniqueGroup size");
 static_assert(sizeof(struct Hix2V5GemvA8GroupedArgs) == 64, "Hix2V5GemvA8GroupedArgs size");
-static_assert(sizeof(struct Hix2Hi2V6Desc) == 88, "Hix2Hi2V6Desc size");
+static_assert(sizeof(struct Hix2Hi2V6Desc) == 104, "Hix2Hi2V6Desc size");
 static_assert(sizeof(struct Hix2V6MulRowScaleArgs) == 32, "Hix2V6MulRowScaleArgs size");
 #endif
 

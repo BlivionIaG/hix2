@@ -33,7 +33,7 @@ pub fn writeSyntheticQwen4V5Safetensors(
     n_exp: usize,
     ngram_parts: usize,
 ) !void {
-    return writeSyntheticQwen4Safetensors(allocator, dir_path, vocab, inter, n_exp, ngram_parts, false);
+    return writeSyntheticQwen4Safetensors(allocator, dir_path, vocab, inter, n_exp, ngram_parts, .v5);
 }
 
 pub fn writeSyntheticQwen4V6Safetensors(
@@ -44,7 +44,18 @@ pub fn writeSyntheticQwen4V6Safetensors(
     n_exp: usize,
     ngram_parts: usize,
 ) !void {
-    return writeSyntheticQwen4Safetensors(allocator, dir_path, vocab, inter, n_exp, ngram_parts, true);
+    return writeSyntheticQwen4Safetensors(allocator, dir_path, vocab, inter, n_exp, ngram_parts, .v6);
+}
+
+pub fn writeSyntheticQwen4V61Safetensors(
+    allocator: std.mem.Allocator,
+    dir_path: []const u8,
+    vocab: usize,
+    inter: usize,
+    n_exp: usize,
+    ngram_parts: usize,
+) !void {
+    return writeSyntheticQwen4Safetensors(allocator, dir_path, vocab, inter, n_exp, ngram_parts, .v6_1);
 }
 
 fn writeSyntheticQwen4Safetensors(
@@ -54,8 +65,10 @@ fn writeSyntheticQwen4Safetensors(
     inter: usize,
     n_exp: usize,
     ngram_parts: usize,
-    is_v6: bool,
+    ver: enum { v5, v6, v6_1 },
 ) !void {
+    const is_v6 = (ver != .v5);
+    const is_v61 = (ver == .v6_1);
     const H: usize = 2048;
     const HC: usize = 4;
     const HCH: usize = HC * H;
@@ -73,10 +86,11 @@ fn writeSyntheticQwen4Safetensors(
     const i_h: usize = 4;
     const i_d: usize = 128;
 
-    const quant_cfg_json: []const u8 = if (is_v6)
-        "{\"quant_method\": \"hi2\", \"format_version\": \"6.0\", \"codebook\": \"u24_trellis\", \"requires\": [\"plain8\", \"u24_tri_f2_k4_d2\"], \"outer_svh\": true, \"profile\": \"quality\", \"rot_in\": 128, \"rot_out\": 1}"
-    else
-        "{\"quant_method\": \"hi2\", \"format_version\": 5, \"rot_in\": 128, \"rot_out\": 1}";
+    const quant_cfg_json: []const u8 = switch (ver) {
+        .v6_1 => "{\"quant_method\": \"hi2\", \"format_version\": \"6.1\", \"codebook\": \"u24_trellis\", \"requires\": [\"plain8\", \"u24_tri_f2_k4_d2\"], \"outer_svh\": true, \"profile\": \"quality\", \"rot_in\": 128, \"rot_out\": 1, \"blk_k\": 128}",
+        .v6 => "{\"quant_method\": \"hi2\", \"format_version\": \"6.0\", \"codebook\": \"u24_trellis\", \"requires\": [\"plain8\", \"u24_tri_f2_k4_d2\"], \"outer_svh\": true, \"profile\": \"quality\", \"rot_in\": 128, \"rot_out\": 1}",
+        .v5 => "{\"quant_method\": \"hi2\", \"format_version\": 5, \"rot_in\": 128, \"rot_out\": 1}",
+    };
 
     const cfg_json = try std.fmt.allocPrint(allocator,
         \\{{
@@ -238,10 +252,27 @@ fn writeSyntheticQwen4Safetensors(
         }
     }.go;
 
+    const appendBlkScale = struct {
+        fn go(al: std.mem.Allocator, list: *std.ArrayList(SynthTensorSpec), pref: []const u8, tot_r: usize, k: usize, blk_k: usize, seed: u32) !void {
+            const n_blk = k / blk_k;
+            const bs_b = try al.alloc(u8, tot_r * n_blk * 2);
+            var s = seed;
+            for (0..tot_r * n_blk) |i| {
+                const v: f16 = @floatCast(0.5 + 0.125 * @as(f64, @floatFromInt(xs32(&s) % 9)));
+                std.mem.writeInt(u16, bs_b[i * 2 ..][0..2], @bitCast(v), .little);
+            }
+            try list.append(al, .{ .name = try std.fmt.allocPrint(al, "{s}.hi2v6_blk_scale", .{pref}), .dtype_str = "F16", .shape = .{ tot_r, n_blk, 0, 0 }, .ndim = 2, .data = bs_b });
+        }
+    }.go;
+
     const pushSingleV5 = struct {
-        fn go(al: std.mem.Allocator, list: *std.ArrayList(SynthTensorSpec), pref: []const u8, r: usize, k: usize, nbits: u8, with_cs: bool, seed: u32, v6_mode: bool) !void {
+        fn go(al: std.mem.Allocator, list: *std.ArrayList(SynthTensorSpec), pref: []const u8, r: usize, k: usize, nbits: u8, with_cs: bool, seed: u32, v6_mode: bool, v61_blk: bool) !void {
             if (v6_mode) {
-                return writeV6QuantTensors(al, list, pref, r, k, hi2_v6.PLAIN8_CODE_ID, null, seed);
+                try writeV6QuantTensors(al, list, pref, r, k, hi2_v6.PLAIN8_CODE_ID, null, seed);
+                if (v61_blk and !std.mem.eql(u8, pref, "lm_head")) {
+                    try appendBlkScale(al, list, pref, r, k, 128, seed ^ 0x4242);
+                }
+                return;
             }
             const g_r = (r + 63) / 64;
             const wr: usize = (k * nbits) / 32;
@@ -302,13 +333,17 @@ fn writeSyntheticQwen4Safetensors(
     }.go;
 
     const pushStackedV5 = struct {
-        fn go(al: std.mem.Allocator, list: *std.ArrayList(SynthTensorSpec), pref: []const u8, ne: usize, np: usize, r_exp: usize, k: usize, with_cs: bool, seed: u32, v6_mode: bool) !void {
+        fn go(al: std.mem.Allocator, list: *std.ArrayList(SynthTensorSpec), pref: []const u8, ne: usize, np: usize, r_exp: usize, k: usize, with_cs: bool, seed: u32, v6_mode: bool, v61_blk: bool) !void {
             if (v6_mode) {
                 const part_r = r_exp / np;
                 const po = try al.alloc(i32, ne * np + 1);
                 defer al.free(po);
                 for (0..ne * np + 1) |pi| po[pi] = @intCast(pi * part_r);
-                return writeV6QuantTensors(al, list, pref, ne * r_exp, k, 9, po, seed);
+                try writeV6QuantTensors(al, list, pref, ne * r_exp, k, 9, po, seed);
+                if (v61_blk) {
+                    try appendBlkScale(al, list, pref, ne * r_exp, k, 128, seed ^ 0x5353);
+                }
+                return;
             }
             const tot_r = ne * r_exp;
             const g_tot = tot_r / 64;
@@ -370,7 +405,7 @@ fn writeSyntheticQwen4Safetensors(
     try pushF16(allocator, &specs, "model.language_model.hyper_connection_mixer.hc_norm.weight", &.{HCH}, 0x9002, 0.0, 0.002);
     try pushF16(allocator, &specs, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", &.{ R_hc, HCH }, 0x9003, 0.0, 0.001);
     try pushF16(allocator, &specs, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", &.{ HCH, R_hc }, 0x9004, 0.0, 0.002);
-    try pushSingleV5(allocator, &specs, "lm_head", vocab, H, 8, false, 0x9005, is_v6);
+    try pushSingleV5(allocator, &specs, "lm_head", vocab, H, 8, false, 0x9005, is_v6, is_v61);
 
     var nbuf: [256]u8 = undefined;
     for (0..n_layers) |l| {
@@ -426,9 +461,9 @@ fn writeSyntheticQwen4Safetensors(
         try pushF16(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp_hyper_connection.block_inject_weight.weight", .{l}), &.{ HC, HCH }, lb + 8, 0.0, 0.002);
 
         if (l != 3) {
-            try pushSingleV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.in_proj_qkv", .{l}), c_gdn, H, 8, false, lb + 9, is_v6);
-            try pushSingleV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.in_proj_z", .{l}), vdim, H, 8, false, lb + 10, is_v6);
-            try pushSingleV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.out_proj", .{l}), H, vdim, 8, true, lb + 11, is_v6);
+            try pushSingleV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.in_proj_qkv", .{l}), c_gdn, H, 8, false, lb + 9, is_v6, is_v61);
+            try pushSingleV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.in_proj_z", .{l}), vdim, H, 8, false, lb + 10, is_v6, is_v61);
+            try pushSingleV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.out_proj", .{l}), H, vdim, 8, true, lb + 11, is_v6, is_v61);
             try pushF16(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.in_proj_a.weight", .{l}), &.{ h_v, H }, lb + 12, 0.0, 0.003);
             try pushF16(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.in_proj_b.weight", .{l}), &.{ h_v, H }, lb + 13, 0.0, 0.003);
             try pushF16(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.conv1d.weight", .{l}), &.{ c_gdn, 1, 4 }, lb + 14, 0.0, 0.01);
@@ -436,10 +471,10 @@ fn writeSyntheticQwen4Safetensors(
             try pushF16(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.dt_bias", .{l}), &.{h_v}, lb + 15, -0.4, 0.01);
             try pushF16(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.linear_attn.norm.weight", .{l}), &.{d_v}, lb + 16, 1.0, 0.004);
         } else {
-            try pushSingleV5(allocator, &specs, "model.language_model.layers.3.self_attn.q_proj", h_q * 2 * D, H, 8, false, lb + 9, is_v6);
-            try pushSingleV5(allocator, &specs, "model.language_model.layers.3.self_attn.k_proj", h_kv * D, H, 8, true, lb + 10, is_v6);
-            try pushSingleV5(allocator, &specs, "model.language_model.layers.3.self_attn.v_proj", h_kv * D, H, 8, true, lb + 11, is_v6);
-            try pushSingleV5(allocator, &specs, "model.language_model.layers.3.self_attn.o_proj", H, h_q * D, 8, true, lb + 12, is_v6);
+            try pushSingleV5(allocator, &specs, "model.language_model.layers.3.self_attn.q_proj", h_q * 2 * D, H, 8, false, lb + 9, is_v6, is_v61);
+            try pushSingleV5(allocator, &specs, "model.language_model.layers.3.self_attn.k_proj", h_kv * D, H, 8, true, lb + 10, is_v6, is_v61);
+            try pushSingleV5(allocator, &specs, "model.language_model.layers.3.self_attn.v_proj", h_kv * D, H, 8, true, lb + 11, is_v6, is_v61);
+            try pushSingleV5(allocator, &specs, "model.language_model.layers.3.self_attn.o_proj", H, h_q * D, 8, true, lb + 12, is_v6, is_v61);
             try pushF16(allocator, &specs, "model.language_model.layers.3.self_attn.q_norm.weight", &.{D}, lb + 13, 0.0, 0.003);
             try pushF16(allocator, &specs, "model.language_model.layers.3.self_attn.k_norm.weight", &.{D}, lb + 14, 0.0, 0.003);
             try pushF16(allocator, &specs, "model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight", &.{ (i_h + 1) * i_d, H }, lb + 15, 0.0, 0.003);
@@ -449,11 +484,11 @@ fn writeSyntheticQwen4Safetensors(
 
         try pushF16(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.gate.weight", .{l}), &.{ n_exp, H }, lb + 20, 0.0, 0.002);
         try pushF16(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.shared_expert_gate.weight", .{l}), &.{ 1, H }, lb + 21, 0.0, 0.003);
-        try pushStackedV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.gate_up", .{l}), n_exp, 2, 2 * inter, H, false, lb + 22, is_v6);
-        try pushStackedV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.down", .{l}), n_exp, 1, H, inter, true, lb + 23, is_v6);
-        try pushSingleV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj", .{l}), inter, H, 8, true, lb + 24, is_v6);
-        try pushSingleV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.shared_expert.up_proj", .{l}), inter, H, 8, true, lb + 25, is_v6);
-        try pushSingleV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.shared_expert.down_proj", .{l}), H, inter, 8, true, lb + 26, is_v6);
+        try pushStackedV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.gate_up", .{l}), n_exp, 2, 2 * inter, H, false, lb + 22, is_v6, is_v61);
+        try pushStackedV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.experts.down", .{l}), n_exp, 1, H, inter, true, lb + 23, is_v6, is_v61);
+        try pushSingleV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj", .{l}), inter, H, 8, true, lb + 24, is_v6, is_v61);
+        try pushSingleV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.shared_expert.up_proj", .{l}), inter, H, 8, true, lb + 25, is_v6, is_v61);
+        try pushSingleV5(allocator, &specs, try std.fmt.bufPrint(&nbuf, "model.language_model.layers.{d}.mlp.shared_expert.down_proj", .{l}), H, inter, 8, true, lb + 26, is_v6, is_v61);
     }
 
     // Write monolithic model.safetensors
@@ -617,6 +652,87 @@ test "pack_qwen4 builds valid SHA256 HI2 v6 pack and mmap" {
     try std.testing.expectEqual(@as(u32, 512), descs[0].r_total);
     try std.testing.expectEqual(@as(u32, 2048), descs[0].k_cols);
     try std.testing.expectEqual(@as(i32, 9), descs[0].uniform_cid);
+    try std.testing.expectEqual(@as(u64, 0), descs[0].blk_scale_va);
+    try std.testing.expectEqual(@as(u32, 0), descs[0].blk_k);
+}
+
+test "pack_qwen4 builds valid SHA256 HI2 v6.1 pack with optional blk_scale and TP slicing" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_q4v61pack_test");
+    defer {
+        inline for (.{ "config.json", "model.safetensors", "model.hix2pack" }) |fname| {
+            if (std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ tmp_dir, fname }, 0)) |p| {
+                defer allocator.free(p);
+                _ = linux.unlink(p.ptr);
+            } else |_| {}
+        }
+        if (allocator.allocSentinel(u8, tmp_dir.len, 0)) |dz| {
+            defer allocator.free(dz);
+            @memcpy(dz, tmp_dir);
+            _ = linux.rmdir(dz.ptr);
+        } else |_| {}
+        allocator.free(tmp_dir);
+    }
+    const pack_path = try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{tmp_dir});
+    defer allocator.free(pack_path);
+
+    try writeSyntheticQwen4V61Safetensors(allocator, tmp_dir, 128, 256, 16, 4);
+
+    var discard_buf: [256]u8 = undefined;
+    var disc = std.Io.Writer.Discarding.init(&discard_buf);
+    const hdr = try pack_qwen4.packQwen4CheckpointAtomicOpts(allocator, tmp_dir, pack_path, false, &disc.writer);
+
+    try std.testing.expect((hdr.meta.flags & hix2pack.PACK_FLAG_ARCH_QWEN4) != 0);
+    try std.testing.expect((hdr.meta.flags & hix2pack.PACK_FLAG_HI2_V6) != 0);
+    try std.testing.expect((hdr.meta.flags & hix2pack.PACK_FLAG_HI2_V6_1) != 0);
+    try std.testing.expect((hdr.meta.flags & hix2pack.PACK_FLAG_HI2_V5) == 0);
+
+    var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, true);
+    defer stream.deinit();
+
+    // lm_head intentionally omitted blk_scale -> optional tensor absent -> blk_scale_va == 0
+    const lm_blob = try stream.readEntryAlloc(allocator, "lm_head.hi2v6blob");
+    defer allocator.free(lm_blob);
+    var lm_descs: [1]abi.Hix2Hi2V6Desc = undefined;
+    try hi2_blob.fillV6DescsFromBlob(lm_blob, 0x1000_0000, &lm_descs);
+    try std.testing.expectEqual(@as(u64, 0), lm_descs[0].blk_scale_va);
+    try std.testing.expectEqual(@as(u32, 0), lm_descs[0].blk_k);
+
+    // Dense linear with blk_scale
+    const q_blob = try stream.readEntryAlloc(allocator, "L3.qsa.q.hi2v6blob");
+    defer allocator.free(q_blob);
+    var q_descs: [1]abi.Hix2Hi2V6Desc = undefined;
+    try hi2_blob.fillV6DescsFromBlob(q_blob, 0x2000_0000, &q_descs);
+    try std.testing.expect((q_descs[0].flags & abi.HIX2_HI2V6_FLAG_HAS_BLK_SCALE) != 0);
+    try std.testing.expect(q_descs[0].blk_scale_va != 0);
+    try std.testing.expectEqual(@as(u32, 128), q_descs[0].blk_k);
+
+    // Stacked MoE with blk_scale + TP split-half row shard + K-shard
+    const blob13 = try stream.readEntryAlloc(allocator, "L0.moe.w13.hi2v6blob");
+    defer allocator.free(blob13);
+    var descs13: [16]abi.Hix2Hi2V6Desc = undefined;
+    try hi2_blob.fillV6DescsFromBlob(blob13, 0x3000_0000, &descs13);
+    try std.testing.expect((descs13[0].flags & abi.HIX2_HI2V6_FLAG_HAS_BLK_SCALE) != 0);
+    try std.testing.expectEqual(@as(u32, 128), descs13[0].blk_k);
+    try std.testing.expect(descs13[1].blk_scale_va > descs13[0].blk_scale_va);
+
+    const w13_tp = try hi2_v6.sliceHi2V6BlobSplitHalfRowSharded(allocator, blob13, 256, 0, 128);
+    defer allocator.free(w13_tp);
+    var descs13_tp: [16]abi.Hix2Hi2V6Desc = undefined;
+    try hi2_blob.fillV6DescsFromBlob(w13_tp, 0x4000_0000, &descs13_tp);
+    try std.testing.expectEqual(@as(u32, 256), descs13_tp[0].r_total);
+    try std.testing.expectEqual(@as(u32, 128), descs13_tp[0].blk_k);
+    try std.testing.expect(descs13_tp[0].blk_scale_va != 0);
+
+    const blob2 = try stream.readEntryAlloc(allocator, "L0.moe.w2.hi2v6blob");
+    defer allocator.free(blob2);
+    const w2_tp = try hi2_v6.sliceHi2V6BlobKShard(allocator, blob2, 128, 128);
+    defer allocator.free(w2_tp);
+    var descs2_tp: [16]abi.Hix2Hi2V6Desc = undefined;
+    try hi2_blob.fillV6DescsFromBlob(w2_tp, 0x5000_0000, &descs2_tp);
+    try std.testing.expectEqual(@as(u32, 128), descs2_tp[0].k_cols);
+    try std.testing.expectEqual(@as(u32, 128), descs2_tp[0].blk_k);
+    try std.testing.expect(descs2_tp[0].blk_scale_va != 0);
 }
 
 pub fn writeSyntheticQwen4MtpSafetensors(

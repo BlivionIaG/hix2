@@ -1,6 +1,6 @@
-# HI2 v6.0 (`hi2v6`) Normative Specification
+# HI2 v6.0 / v6.1 (`hi2v6`) Normative Specification
 
-**Status:** Normative for `BlivionIaG/hix2` (`feat/hi2-v6-spec`, Track 3 of `#57` + `#71` item 2)
+**Status:** Normative for `BlivionIaG/hix2` (`feat/hi2-v6-spec`, Track 3 of `#57` + `#71` item 2, extended with HI2 v6.1 `blk_scale`)
 **Primary Reference Checkpoint:** `BlivionIaG/Qwen4-35B-A3B-HI2-v6-4bpw` (`/home/chenco_adm/models/Qwen4-35B-A3B-hi2-v6-4bpw/`)
 **Reference Software:** `vllm-hi2v6` (`hi2_v6_utils.py`, `hi2_v6_linear.py`, `hi2_v6_moe.py`, `csrc/rocm/hi2_v6_rdna2.cu`, `tests/quantization/test_hi2_v6_rdna2.py`)
 
@@ -8,7 +8,7 @@
 
 ## 1. Overview
 
-HI2 v6.0 (`hi2v6`) is a `16 x 16` tiled weight-quantization format designed for Wave32 RDNA2 (`gfx1030`) and RDNA3 (`gfx1100`) GPUs with `0B` register-spill scratch and 100% coalesced SoA memory access for uniform-codec layers.
+HI2 v6.0 / v6.1 (`hi2v6`) is a `16 x 16` tiled weight-quantization format designed for Wave32 RDNA2 (`gfx1030`) and RDNA3 (`gfx1100`) GPUs with `0B` register-spill scratch and 100% coalesced SoA memory access for uniform-codec layers.
 
 Key differences from HI2 v5.0 (`hi2v5`):
 
@@ -19,7 +19,9 @@ Key differences from HI2 v5.0 (`hi2v5`):
 3. **`outer_svh` scale ordering & `SEED_ROW_V6`:**
    - Default `SEED_COL = 0x12345678` (`305419896`), `SEED_ROW_V6 = 0x9E3779B9` (`2654435769`) — note that v5.0 used `0x87654321`, whereas v6.0 adopts `0x9E3779B9` (matching `HIX2_SEED_ROW` in `abi/hix2_quant_abi.h`).
    - When `outer_svh = true` (default in v6.0), output Hadamard rotation `unrot_output_1d` runs **before** multiplying by `row_scale` (so in forward execution `row_scale` is applied *after* `unrot_output_1d`, whereas when `outer_svh = false`, `row_scale` is folded inside the GEMV/GEMM kernel before `unrot_output_1d`).
-4. **No `col_scale` on linear/MoE weights:** Unlike v5.0 (which allowed optional `col_scale` on dense/w2), v6.0 linear and stacked MoE weights carry only per-row `float32` `row_scale` and optional `cb3_a`/`cb3_b` (`int8[8]`) tables.
+4. **Optional per-`(row, blk_k)` block scales in HI2 v6.1 (`format_version: "6.1"`):**
+   - `hi2v6` linear and stacked MoE containers may carry an optional `<prefix>.hi2v6_blk_scale` (`float16`, shape `[R_total, K / blk_k]`) tensor, where `blk_k > 0`, `blk_k % rot_in == 0`, `K % blk_k == 0` (typically `blk_k = 128`), and every entry is a strictly positive finite FP16 multiplier.
+   - Inside the K-loop, for block index `b = k / blk_k`, decoded `int8` weights `q_i8[r, k]` (and `int32` `sdot4`/`wmma` block accumulators) are multiplied by `half2float(blk_scale[r, b])` **before** applying `x_sc`, optional `rot_out` (`unrot_output_1d`), and `row_scale[r]`. When `blk_scale` is absent (`blk_scale_va == 0`), v6.0 kernels execute the zero-overhead fast path.
 5. **Embedding / PLE row tables unchanged:** `embed_tokens` and `ple.ple_embedding.ngram_embedding` continue to use `hi2v5_row_i8` (`int8`) + `hi2v5_row_scale` (`float16`).
 
 ---
@@ -31,7 +33,8 @@ A valid HI2 v6.0 checkpoint declares inside `quantization_config`:
 | Field | Required / Observed Value | Notes |
 |---|---|---|
 | `quant_method` | `"hi2"` | Must be `"hi2"`. |
-| `format_version` | `"6.0"` (or integer `6`) | Older versions: `"4.0"`/`"4.1"` -> `.hi2_v4_1`, `"5.0"`/`5` -> `.hi2_v5_0`. **Any unknown version MUST fail with an explicit error (no silent downgrade).** |
+| `format_version` | `"6.0"` (or `6`) / `"6.1"` | Older versions: `"4.0"`/`"4.1"` -> `.hi2_v4_1`, `"5.0"`/`5` -> `.hi2_v5_0`. **Any unknown version MUST fail with an explicit error (no silent downgrade).** |
+| `blk_k` | positive integer, multiple of `rot_in` (e.g. `128`) | Optional in v6.1; when present, validates `hi2v6_blk_scale` block width `blk_k` (otherwise inferred from `K / blk_scale.shape[1]`). |
 | `codebook` | `"u24_trellis"` | Normative codebook family for v6.0. |
 | `requires` | array of codec names (e.g. `["plain8", "u24_tri_f2_k4_d2"]`) | Optional capability list; every named codec must belong to the 33 normative v6.0 codecs (`CODES_V6`). |
 | `outer_svh` | `true` / `false` (default `true` for v6.0) | Controls whether `row_scale` sits outside (`true`) or inside (`false`) `unrot_output_1d` when `rot_out > 1`. |
@@ -63,6 +66,7 @@ Let `n_rt = R / 16`, `n_kt = K / 16`, `n_tiles = n_rt * n_kt`. Tiles are ordered
 | `<prefix>.hi2v6_row_scale` | `float32` | `[R]` | Per-output-row scale factor. |
 | `<prefix>.hi2v6_cb3_a` | `int8` | `[8]` (optional) | Custom CB3_A table for `fam == 3` (`u24_p3sum`) tiles. |
 | `<prefix>.hi2v6_cb3_b` | `int8` | `[8]` (optional) | Custom CB3_B table for `fam == 3` (`u24_p3sum`) tiles. |
+| `<prefix>.hi2v6_blk_scale` | `float16` | `[R, K / blk_k]` (optional, v6.1) | Per-`(row, blk_k)` strictly positive finite FP16 block scales (`blk_k % rot_in == 0`, `K % blk_k == 0`). |
 
 ### 3.2 Stacked MoE Experts (`[E, parts, R_part, K]`)
 
@@ -80,6 +84,7 @@ Slice order is `(expert e in 0..E, part p in 0..parts)` -> `slice_idx = e * part
 | `<prefix>.hi2v6_row_scale` | `float32` | `[E * parts * R_part]` | Row scales laid out `[E, parts, R_part]`. |
 | `<prefix>.hi2v6_part_off` | `int32` | `[E * parts + 1]` | Cumulative row offsets (`slice_idx * R_part` when uniform). |
 | `<prefix>.hi2v6_cb3_a` / `hi2v6_cb3_b` | `int8` | `[8]` or `[E * parts, 8]` (optional) | Custom CB3 tables. |
+| `<prefix>.hi2v6_blk_scale` | `float16` | `[E * parts * R_part, K / blk_k]` (optional, v6.1) | Stacked per-`(row, blk_k)` positive finite FP16 block scales. |
 
 ### 3.3 Observed `Qwen4-35B-A3B-HI2-v6-4bpw` Codec Distribution
 
@@ -284,7 +289,7 @@ Magic: `"HI2BLOB3"` (8 bytes). Fixed 128-byte header (`Hi2V6BlobHeader` in `src/
 | `16` | `u32` | `k_pad` | Input dimension `K` (multiple of `16` and `rot_in`). |
 | `20` | `i32` | `uniform_cid` | Common codec ID (`0..32`) if all tiles across all slices share one codec; `-1` if mixed. |
 | `24` | `u32` | `n_words` | `spec.n_words` if `uniform_cid >= 0`; `0` if mixed. |
-| `28` | `u32` | `flags` | Bit `0`: `1` = SoA (`uniform_cid >= 0`), `0` = AoS; Bit `1`: `has_cb3` (`cb3_a`/`cb3_b` present); Bit `2`: `outer_svh`. |
+| `28` | `u32` | `flags` | Bit `0`: `1` = SoA (`uniform_cid >= 0`), `0` = AoS; Bit `1`: `has_cb3`; Bit `2`: `outer_svh`; Bit `4` (`0x10`): `has_blk_scale` (v6.1). |
 | `32` | `u64` | `codes_off` | Byte offset to weight code slab (`64B`-aligned). |
 | `40` | `u64` | `tile_off_off` | Byte offset to `tile_off` slab (`0` in SoA mode). |
 | `48` | `u64` | `tile_cid_off` | Byte offset to `tile_code_id` slab (`0` in SoA mode). |
@@ -298,7 +303,9 @@ Magic: `"HI2BLOB3"` (8 bytes). Fixed 128-byte header (`Hi2V6BlobHeader` in `src/
 | `96` | `u32` | `row_seed` | Output sign-flip PRNG seed (default `0x9E3779B9`). |
 | `100` | `u32` | `col_off` | Global K-shard offset for `col_seed`. |
 | `104` | `u32` | `row_off` | Global R-shard offset for `row_seed`. |
-| `108` | `[20]u8` | `_pad` | Zero padding to `128` bytes. |
+| `108` | `u32` | `blk_k` | Block-scale width (`0` when `flags & 0x10 == 0`). |
+| `112` | `u64` | `blk_scale_off` | Byte offset to `float16[num_slices, r_slice, k_pad / blk_k]` (`0` when `flags & 0x10 == 0`). |
+| `120` | `[8]u8` | `_pad` | Zero padding to `128` bytes. |
 
 Payload slabs (`64B`-aligned):
 - **Uniform SoA (`flags & 1 != 0`):**

@@ -1458,6 +1458,7 @@ pub fn fillV6DescsFromBlob(
     const is_soa = (hdr.flags & hi2_v6.BLOB_FLAG_SOA) != 0;
     const has_cb3 = (hdr.flags & hi2_v6.BLOB_FLAG_HAS_CB3) != 0;
     const outer_svh = (hdr.flags & hi2_v6.BLOB_FLAG_OUTER_SVH) != 0;
+    const has_blk_scale = (hdr.flags & hi2_v6.BLOB_FLAG_HAS_BLK_SCALE) != 0;
     const apply_rs = (!outer_svh) or (hdr.rot_out <= 1);
     var desc_flags: u32 = hdr.flags;
     if (apply_rs) desc_flags |= abi.HIX2_HI2V6_FLAG_APPLY_RS;
@@ -1465,6 +1466,7 @@ pub fn fillV6DescsFromBlob(
     const n_rt: usize = hdr.r_slice / hi2_v6.TILE_H_V6;
     const n_kt: usize = hdr.k_pad / hi2_v6.TILE_W_V6;
     const tiles_per_slice: usize = n_rt * n_kt;
+    const n_blk_k: usize = if (has_blk_scale) hdr.k_pad / hdr.blk_k else 0;
     const cb3_pct: u16 = if (hdr.uniform_cid >= 0) hi2_v6.CODES_V6[@intCast(hdr.uniform_cid)].cb_pct else 100;
     const default_cb3 = hi2_v6.packCb3PairWords(null, null, cb3_pct);
     const cb3_ptr: ?[*]const u32 = if (has_cb3) @ptrCast(@alignCast(blob_bytes.ptr + hdr.cb3_words_off)) else null;
@@ -1483,6 +1485,10 @@ pub fn fillV6DescsFromBlob(
             0
         else
             base_va + hdr.tile_cid_off + @as(u64, s * tiles_per_slice);
+        const blk_scale_va: u64 = if (has_blk_scale)
+            base_va + hdr.blk_scale_off + @as(u64, s * hdr.r_slice * n_blk_k) * 2
+        else
+            0;
         const cb4 = if (cb3_ptr) |p| p[s * 4 ..][0..4].* else default_cb3;
 
         out_descs[s] = .{
@@ -1503,13 +1509,57 @@ pub fn fillV6DescsFromBlob(
             .row_off = hdr.row_off,
             .col_seed = hdr.col_seed,
             .row_seed = hdr.row_seed,
+            .blk_scale_va = blk_scale_va,
+            .blk_k = if (has_blk_scale) hdr.blk_k else 0,
+            ._pad = 0,
         };
     }
+}
+
+fn inferHi2V6BlkScaleShape(
+    bs_res: SafetensorsDir.LookupResult,
+    total_rows: usize,
+    k_cols: u32,
+    rot_in: u16,
+    expected_blk_k: u32,
+) !u32 {
+    if (bs_res.meta.dtype != .f16) return error.UnsupportedDType;
+    const shp = bs_res.meta.shapeSlice();
+    if (shp.len != 2 or shp[0] != total_rows or shp[1] == 0) return error.ShapeMismatch;
+    const n_blk = shp[1];
+    if ((k_cols % n_blk) != 0) return error.InvalidHi2V6BlkScale;
+    const blk_k: u32 = @intCast(k_cols / n_blk);
+    if (blk_k == 0 or rot_in == 0 or (blk_k % rot_in) != 0) return error.InvalidHi2V6BlkScale;
+    if (expected_blk_k != 0 and blk_k != expected_blk_k) return error.InvalidHi2V6BlkScale;
+    if (bs_res.bytes.len != total_rows * n_blk * 2) return error.LengthMismatch;
+    return blk_k;
+}
+
+fn readHi2V6BlkScaleAlloc(
+    allocator: std.mem.Allocator,
+    bs_res: SafetensorsDir.LookupResult,
+    total_rows: usize,
+    k_cols: u32,
+    rot_in: u16,
+    expected_blk_k: u32,
+) !struct { data: []u16, blk_k: u32 } {
+    const blk_k = try inferHi2V6BlkScaleShape(bs_res, total_rows, k_cols, rot_in, expected_blk_k);
+    const nel = bs_res.meta.numel();
+    const out = try allocator.alloc(u16, nel);
+    errdefer allocator.free(out);
+    for (0..nel) |i| {
+        const bits = std.mem.readInt(u16, bs_res.bytes[i * 2 ..][0..2], .little);
+        if (!hi2_v6.isPositiveFiniteF16Bits(bits)) return error.InvalidHi2V6BlkScale;
+        out[i] = bits;
+    }
+    return .{ .data = out, .blk_k = blk_k };
 }
 
 pub fn measureSingleHi2V6BlobBytes(
     dir: *SafetensorsDir,
     prefix: []const u8,
+    rot_in: u16,
+    expected_blk_k: u32,
 ) !u64 {
     var name_buf: [256]u8 = undefined;
     const to_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_tile_off", .{prefix}))) orelse return error.MissingHi2Tensor;
@@ -1526,7 +1576,12 @@ pub fn measureSingleHi2V6BlobBytes(
     const k_cols: u32 = @intCast((n_tiles / n_rt) * hi2_v6.TILE_W_V6);
     const total_words = try readNonNegI32(to_res.bytes, n_tiles);
 
-    const layout = try hi2_v6.computeV6BlobLayout(1, r_total, k_cols, tc_res.bytes, total_words, has_cb3);
+    const blk_k: u32 = if (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_blk_scale", .{prefix}))) |bs_res|
+        try inferHi2V6BlkScaleShape(bs_res, r_total, k_cols, rot_in, expected_blk_k)
+    else
+        0;
+
+    const layout = try hi2_v6.computeV6BlobLayout(1, r_total, k_cols, tc_res.bytes, total_words, has_cb3, blk_k);
     return @intCast(layout.total_bytes);
 }
 
@@ -1540,8 +1595,11 @@ const OwnedSingleHi2V6 = struct {
     row_scale: []f32,
     cb3_a_opt: ?[]const i8,
     cb3_b_opt: ?[]const i8,
+    blk_scale_opt: ?[]u16,
+    blk_k: u32,
 
     fn deinit(self: *OwnedSingleHi2V6) void {
+        if (self.blk_scale_opt) |bs| self.allocator.free(bs);
         self.allocator.free(self.row_scale);
         self.allocator.free(self.tile_off);
         self.allocator.free(self.codes);
@@ -1552,6 +1610,8 @@ fn readSingleHi2V6FromDir(
     allocator: std.mem.Allocator,
     dir: *SafetensorsDir,
     prefix: []const u8,
+    rot_in: u16,
+    expected_blk_k: u32,
 ) !OwnedSingleHi2V6 {
     var name_buf: [256]u8 = undefined;
     const codes_res = (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_codes", .{prefix}))) orelse return error.MissingHi2Tensor;
@@ -1573,6 +1633,15 @@ fn readSingleHi2V6FromDir(
     const row_scale = try readV5RowScale(allocator, rs_res, 0, r_total);
     errdefer allocator.free(row_scale);
 
+    var blk_scale_opt: ?[]u16 = null;
+    var blk_k: u32 = 0;
+    errdefer if (blk_scale_opt) |bs| allocator.free(bs);
+    if (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_blk_scale", .{prefix}))) |bs_res| {
+        const got = try readHi2V6BlkScaleAlloc(allocator, bs_res, r_total, k_cols, rot_in, expected_blk_k);
+        blk_scale_opt = got.data;
+        blk_k = got.blk_k;
+    }
+
     var cb3_a_opt: ?[]const i8 = null;
     if (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_cb3_a", .{prefix}))) |r| {
         if (r.bytes.len >= 8) cb3_a_opt = @as([*]const i8, @ptrCast(r.bytes.ptr))[0..r.bytes.len];
@@ -1592,6 +1661,8 @@ fn readSingleHi2V6FromDir(
         .row_scale = row_scale,
         .cb3_a_opt = cb3_a_opt,
         .cb3_b_opt = cb3_b_opt,
+        .blk_scale_opt = blk_scale_opt,
+        .blk_k = blk_k,
     };
 }
 
@@ -1604,8 +1675,9 @@ pub fn packSingleHi2V6BlobFromDir(
     outer_svh: bool,
     col_seed: u32,
     row_seed: u32,
+    expected_blk_k: u32,
 ) ![]align(64) u8 {
-    var owned = try readSingleHi2V6FromDir(allocator, dir, prefix);
+    var owned = try readSingleHi2V6FromDir(allocator, dir, prefix, rot_in, expected_blk_k);
     defer owned.deinit();
 
     return try hi2_v6.buildHi2V6Blob(allocator, .{
@@ -1623,10 +1695,12 @@ pub fn packSingleHi2V6BlobFromDir(
         .outer_svh = outer_svh,
         .col_seed = col_seed,
         .row_seed = row_seed,
+        .blk_scale = owned.blk_scale_opt,
+        .blk_k = owned.blk_k,
     });
 }
 
-/// Dequantizes a single HI2 v6.0 linear matrix (`<prefix>.hi2v6_*`) to `[r_total, k_cols]` FP16 (`u16`).
+/// Dequantizes a single HI2 v6.0 / v6.1 linear matrix (`<prefix>.hi2v6_*`) to `[r_total, k_cols]` FP16 (`u16`).
 pub fn dequantSingleHi2V6FromDirToF16(
     allocator: std.mem.Allocator,
     dir: *SafetensorsDir,
@@ -1636,8 +1710,9 @@ pub fn dequantSingleHi2V6FromDirToF16(
     outer_svh: bool,
     col_seed: u32,
     row_seed: u32,
+    expected_blk_k: u32,
 ) ![]u16 {
-    var owned = try readSingleHi2V6FromDir(allocator, dir, prefix);
+    var owned = try readSingleHi2V6FromDir(allocator, dir, prefix, rot_in, expected_blk_k);
     defer owned.deinit();
     const w_f64 = try hi2_v6.dequantizeLinearV6F64(
         allocator,
@@ -1655,6 +1730,8 @@ pub fn dequantSingleHi2V6FromDirToF16(
             .row_seed = row_seed,
             .cb3_a = if (owned.cb3_a_opt) |a| a[0..8].* else null,
             .cb3_b = if (owned.cb3_b_opt) |b| b[0..8].* else null,
+            .blk_scale = owned.blk_scale_opt,
+            .blk_k = owned.blk_k,
         },
     );
     defer allocator.free(w_f64);
@@ -1673,6 +1750,8 @@ pub fn measureStackedHi2V6MergedPartsBytes(
     num_parts: usize,
     expected_part_rows: usize,
     k_cols: u32,
+    rot_in: u16,
+    expected_blk_k: u32,
 ) !u64 {
     if (num_experts == 0 or num_parts == 0) return error.LengthMismatch;
     var name_buf: [256]u8 = undefined;
@@ -1692,10 +1771,14 @@ pub fn measureStackedHi2V6MergedPartsBytes(
             if (pb <= pa or (pb - pa) != expected_part_rows) return error.InvalidRowSlice;
         }
     }
+    const blk_k: u32 = if (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_blk_scale", .{prefix}))) |bs_res|
+        try inferHi2V6BlkScaleShape(bs_res, num_experts * r_slice, k_cols, rot_in, expected_blk_k)
+    else
+        0;
     const n_tiles = tc_res.meta.numel();
     if (to_res.meta.numel() != n_tiles + 1) return error.LengthMismatch;
     const total_words = try readNonNegI32(to_res.bytes, n_tiles);
-    const layout = try hi2_v6.computeV6BlobLayout(@intCast(num_experts), r_slice, k_cols, tc_res.bytes, total_words, has_cb3);
+    const layout = try hi2_v6.computeV6BlobLayout(@intCast(num_experts), r_slice, k_cols, tc_res.bytes, total_words, has_cb3, blk_k);
     return @intCast(layout.total_bytes);
 }
 
@@ -1712,6 +1795,7 @@ pub fn packStackedHi2V6MergedPartsFromDir(
     outer_svh: bool,
     col_seed: u32,
     row_seed: u32,
+    expected_blk_k: u32,
 ) ![]align(64) u8 {
     if (num_experts == 0 or num_parts == 0) return error.LengthMismatch;
     var name_buf: [256]u8 = undefined;
@@ -1739,6 +1823,15 @@ pub fn packStackedHi2V6MergedPartsFromDir(
     defer allocator.free(tile_off);
     const row_scale = try readV5RowScale(allocator, rs_res, 0, num_experts * r_slice);
     defer allocator.free(row_scale);
+
+    var blk_scale_opt: ?[]u16 = null;
+    var blk_k: u32 = 0;
+    defer if (blk_scale_opt) |bs| allocator.free(bs);
+    if (try dir.getTensor(try std.fmt.bufPrint(&name_buf, "{s}.hi2v6_blk_scale", .{prefix}))) |bs_res| {
+        const got = try readHi2V6BlkScaleAlloc(allocator, bs_res, num_experts * r_slice, k_cols, rot_in, expected_blk_k);
+        blk_scale_opt = got.data;
+        blk_k = got.blk_k;
+    }
 
     var cb3_a_buf: ?[]i8 = null;
     defer if (cb3_a_buf) |b| allocator.free(b);
@@ -1788,5 +1881,57 @@ pub fn packStackedHi2V6MergedPartsFromDir(
         .outer_svh = outer_svh,
         .col_seed = col_seed,
         .row_seed = row_seed,
+        .blk_scale = blk_scale_opt,
+        .blk_k = blk_k,
     });
+}
+
+test "inferHi2V6BlkScaleShape and readHi2V6BlkScaleAlloc validate v6.1 blk_scale" {
+    const allocator = std.testing.allocator;
+    const sf_mod = @import("safetensors.zig");
+    // 16 rows x 2 blocks (K = 256, blk_k = 128, rot_in = 128)
+    var valid_bytes: [16 * 2 * 2]u8 = undefined;
+    for (0..32) |i| {
+        std.mem.writeInt(u16, valid_bytes[i * 2 ..][0..2], 0x3C00, .little); // 1.0 in f16
+    }
+    var meta = sf_mod.TensorMeta{
+        .name = @constCast("w.hi2v6_blk_scale"),
+        .dtype = .f16,
+        .shape = .{ 16, 2, 0, 0, 0, 0, 0, 0 },
+        .ndim = 2,
+        .data_off_start = 0,
+        .data_off_end = valid_bytes.len,
+    };
+    const valid_res = SafetensorsDir.LookupResult{ .meta = &meta, .bytes = &valid_bytes };
+    try std.testing.expectEqual(@as(u32, 128), try inferHi2V6BlkScaleShape(valid_res, 16, 256, 128, 0));
+    try std.testing.expectEqual(@as(u32, 128), try inferHi2V6BlkScaleShape(valid_res, 16, 256, 128, 128));
+    const got = try readHi2V6BlkScaleAlloc(allocator, valid_res, 16, 256, 128, 128);
+    defer allocator.free(got.data);
+    try std.testing.expectEqual(@as(u32, 128), got.blk_k);
+    try std.testing.expectEqual(@as(usize, 32), got.data.len);
+
+    // Mismatched expected_blk_k
+    try std.testing.expectError(error.InvalidHi2V6BlkScale, inferHi2V6BlkScaleShape(valid_res, 16, 256, 128, 256));
+    // Non-multiple of rot_in (blk_k=128 vs rot_in=256)
+    try std.testing.expectError(error.InvalidHi2V6BlkScale, inferHi2V6BlkScaleShape(valid_res, 16, 256, 256, 0));
+    // K not divisible by n_blk
+    try std.testing.expectError(error.InvalidHi2V6BlkScale, inferHi2V6BlkScaleShape(valid_res, 16, 272, 128, 0));
+
+    // Wrong dtype
+    meta.dtype = .f32;
+    try std.testing.expectError(error.UnsupportedDType, inferHi2V6BlkScaleShape(valid_res, 16, 256, 128, 0));
+    meta.dtype = .f16;
+
+    // Wrong row count / ndim
+    try std.testing.expectError(error.ShapeMismatch, inferHi2V6BlkScaleShape(valid_res, 32, 256, 128, 0));
+    meta.ndim = 1;
+    try std.testing.expectError(error.ShapeMismatch, inferHi2V6BlkScaleShape(valid_res, 16, 256, 128, 0));
+    meta.ndim = 2;
+
+    // Non-positive / non-finite values: 0.0, -1.0, +inf, NaN
+    const bad_bits = [_]u16{ 0x0000, 0xBC00, 0x7C00, 0x7E00 };
+    for (bad_bits) |bits| {
+        std.mem.writeInt(u16, valid_bytes[0..2], bits, .little);
+        try std.testing.expectError(error.InvalidHi2V6BlkScale, readHi2V6BlkScaleAlloc(allocator, valid_res, 16, 256, 128, 128));
+    }
 }
