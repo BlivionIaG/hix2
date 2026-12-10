@@ -28,7 +28,12 @@ pub fn runBench(
     out: *std.Io.Writer,
 ) !void {
     const k = try runner.loadKernels(allocator, io, device, hsaco_dir);
-    var arena = try arena_mod.VramArena.init(device, 0, 12 * 1024 * 1024 * 1024, mem_kind);
+    const arena_bytes: usize = 3584 * 1024 * 1024 +
+        runner.Runner.bytes(tokens, 1) +
+        runner.SeqState.bytes(tokens + 64) +
+        @as(usize, tokens) * C.hidden * 2 +
+        64 * 1024 * 1024;
+    var arena = try arena_mod.VramArena.init(device, 0, arena_bytes, mem_kind);
     defer arena.deinit(device);
     var pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer pack.deinit();
@@ -66,8 +71,12 @@ pub fn runBench(
     for (0..iters) |i| {
         const t0 = std.Io.Timestamp.now(io, .awake);
         const ref = [_]runner.SeqRef{.{ .st = &st, .start_pos = tokens + @as(u32, @intCast(i % 32)), .rows = 1 }};
-        try rn.forwardBatchAsync(&ref, h.va, null);
-        try rn.sampleRows(h.va, &.{.{}}, &.{0.0}, &sp_out);
+        if (rn.mega_enabled) {
+            try rn.decodeMegaStep(&ref, h.va, &.{0}, 0, &.{.{}}, &.{0.0}, &sp_out);
+        } else {
+            try rn.forwardBatchAsync(&ref, h.va, null);
+            try rn.sampleRows(h.va, &.{.{}}, &.{0.0}, &sp_out);
+        }
         e2e_best = @min(e2e_best, ms(io, t0));
     }
     try out.print("  decode e2e  (ctx {d}): {d:.2} ms ({d:.1} tok/s, {d:.1} GB/s w+lm_head)\n", .{ tokens, e2e_best, 1000.0 / e2e_best, (w_gb + embed_gb) / (e2e_best / 1000.0) });

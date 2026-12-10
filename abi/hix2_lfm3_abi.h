@@ -315,6 +315,93 @@ struct Hix2Lfm3RepeatRowsArgs {
     uint32_t pad;
 };
 
+/* Fused LFM3 prefill MLP (w1 + w3 + SiLU-gate): out[M, N] = silu(x[M, K] * W1^T) * (x[M, K] * W3^T). */
+struct Hix2Lfm3MlpSwigluGemmArgs {
+    uint64_t x_va;
+    uint64_t w1_va;
+    uint64_t w3_va;
+    uint64_t out_va;
+    uint32_t m_tokens;
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t pad;
+};
+
+#define HIX2_LFM3_MEGA_MAX_B 16
+
+struct Hix2Lfm3MegaLayerDesc {
+    uint64_t op_norm;
+    uint64_t post_op_norm;
+    uint64_t ffn_norm;
+    uint64_t post_ffn_norm;
+    uint64_t w1;
+    uint64_t w3;
+    uint64_t w2;
+    uint64_t in_proj;
+    uint64_t conv_w;
+    uint64_t out_proj;
+    uint64_t q_proj;
+    uint64_t k_proj;
+    uint64_t v_proj;
+    uint64_t o_proj;
+    uint64_t gate_proj;
+    uint64_t q_norm;
+    uint64_t k_norm;
+    uint32_t kind;        /* 0=conv, 1=full_attn, 2=sliding_attn */
+    uint32_t window;      /* 0 or 256 */
+    uint32_t rope_angles; /* 32 or 64 */
+    float rope_theta;     /* 1e6 or 1e4 */
+};
+
+struct Hix2Lfm3MegaState {
+    uint64_t layers_va;       /* Hix2Lfm3MegaLayerDesc[24] */
+    uint64_t embed_va;        /* [vocab, hidden] f16 */
+    uint64_t embed_norm_va;   /* [hidden] f16 */
+    uint64_t n_va;            /* [max_batch, hidden] f16 */
+    uint64_t t1_va;           /* [max_batch, hidden] f16 */
+    uint64_t bcx_va;          /* [max_batch, 3*hidden] f16 */
+    uint64_t qb_va;           /* [max_batch, hidden] f16 */
+    uint64_t kb_va;           /* [max_batch, n_kv*hd] f16 */
+    uint64_t vb_va;           /* [max_batch, n_kv*hd] f16 */
+    uint64_t gate_va;         /* [max_batch, n_q] f16 */
+    uint64_t qo_va;           /* [max_batch, hidden] f16 */
+    uint64_t ao_va;           /* [max_batch, hidden] f16 */
+    uint64_t ms_va;           /* [max_batch, inter] f16 */
+    uint64_t attn_partial_va; /* [max_batch, n_q, max_splits, hd+2] f32 */
+    uint64_t argmax_val_va;   /* [mega_ctas * max_batch] f32 */
+    uint64_t argmax_idx_va;   /* [mega_ctas * max_batch] u32 */
+    uint64_t logits_va;       /* [max_batch, vocab] f32 */
+    uint64_t out_tok_va;      /* [max_batch] u32 (host_pinned) */
+    uint64_t barrier_ctr_va;  /* 2 * 1024 B zero-init */
+    uint64_t barrier_gen_va;  /* 2 * 1024 B zero-init */
+    uint32_t mega_ctas;
+    uint32_t hidden;
+    uint32_t inter;
+    uint32_t vocab_size;
+    uint32_t n_q;
+    uint32_t n_kv;
+    uint32_t head_dim;
+    uint32_t conv_k;
+    uint32_t page_size;
+    uint32_t max_attn_splits;
+    float eps;
+    uint32_t pad;
+};
+
+struct Hix2Lfm3DecodeMegaArgs {
+    uint64_t state_va;
+    uint64_t seq_desc_va;  /* Hix2Lfm3SeqDesc[batch_n] */
+    uint64_t h_va;         /* [batch_n, hidden] f16 */
+    uint32_t batch_n;      /* 1..16 */
+    uint32_t embed_mask;   /* bit i: gather embed[in_tok[i]] into h[i] */
+    uint32_t do_head;      /* 0=backbone only, 1=backbone+lm_head+argmax, 2=backbone+lm_head_f32 */
+    uint32_t update_state; /* 1=normal, 0=no conv/kv state write */
+    uint32_t barrier_slot; /* 0 or 1 alternating per launch */
+    uint32_t pad;
+    uint32_t in_tok[HIX2_LFM3_MEGA_MAX_B];
+    uint32_t start_pos[HIX2_LFM3_MEGA_MAX_B];
+};
+
 #ifdef __cplusplus
 }
 #endif

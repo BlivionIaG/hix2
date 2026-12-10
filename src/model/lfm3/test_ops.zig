@@ -169,6 +169,140 @@ fn testShortConv(c: Ctx, ksize: u32, hidden: u32, out: anytype) !void {
     try report(out, name, util.common.compareF16VsF64(got, ref), 4e-3);
 }
 
+fn testShortConvTiled(c: Ctx, ksize: u32, hidden: u32, out: anytype) !void {
+    const M_pre: usize = 200;
+    const M_dec: usize = 3;
+    const M: usize = M_pre + M_dec;
+    const hist: usize = ksize - 1;
+
+    const bcx = try c.allocator.alloc(u16, M * 3 * hidden);
+    defer c.allocator.free(bcx);
+    const w = try c.allocator.alloc(u16, hidden * ksize);
+    defer c.allocator.free(w);
+    const st_init = try c.allocator.alloc(u16, hidden * hist);
+    defer c.allocator.free(st_init);
+    @memset(st_init, 0);
+    util.common.fillDetF16(bcx, 73, 0.05);
+    util.common.fillDetF16(w, 74, 0.25);
+
+    const m = c.arena.mark();
+    defer c.arena.reset(m);
+    const bcx_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(bcx), 128);
+    const w_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(w), 128);
+    const st_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(st_init), 128);
+    const out_d = try c.arena.alloc(M * hidden * 2, 128);
+
+    const gx: u32 = (hidden + 127) / 128;
+    const gy: u32 = @intCast((M_pre + 63) / 64);
+    try launch(c, c.k.short_conv, .{ gx, gy, 1 }, .{ 128, 1, 1 }, abi.Hix2Lfm3ShortConvArgs{
+        .bcx_va = bcx_d.va,
+        .w_va = w_d.va,
+        .state_va = st_d.va,
+        .out_va = out_d.va,
+        .hidden = hidden,
+        .m_tokens = M_pre,
+        .ksize = ksize,
+        .update_state = 1,
+        .desc_va = 0,
+        .layer = 0,
+        .pad = 0,
+    });
+    for (0..M_dec) |di| {
+        const t = M_pre + di;
+        try launch(c, c.k.short_conv, .{ gx, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Lfm3ShortConvArgs{
+            .bcx_va = bcx_d.va + @as(u64, t) * 3 * hidden * 2,
+            .w_va = w_d.va,
+            .state_va = st_d.va,
+            .out_va = out_d.va + @as(u64, t) * hidden * 2,
+            .hidden = hidden,
+            .m_tokens = 1,
+            .ksize = ksize,
+            .update_state = 1,
+            .desc_va = 0,
+            .layer = 0,
+            .pad = 0,
+        });
+    }
+
+    const got = try c.allocator.alloc(u16, M * hidden);
+    defer c.allocator.free(got);
+    try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got), out_d);
+
+    const ref = try c.allocator.alloc(f64, M * hidden);
+    defer c.allocator.free(ref);
+    for (0..hidden) |ch| {
+        for (0..M) |t| {
+            var acc: f64 = 0;
+            for (0..ksize) |kk| {
+                const src: i64 = @as(i64, @intCast(t)) - @as(i64, @intCast(hist)) + @as(i64, @intCast(kk));
+                if (src < 0) continue;
+                const s: usize = @intCast(src);
+                const b = util.common.f16BitsToF64(bcx[s * 3 * hidden + ch]);
+                const x = util.common.f16BitsToF64(bcx[s * 3 * hidden + 2 * hidden + ch]);
+                acc += util.common.f16BitsToF64(w[ch * ksize + kk]) * b * x;
+            }
+            ref[t * hidden + ch] = util.common.f16BitsToF64(bcx[t * 3 * hidden + hidden + ch]) * acc;
+        }
+    }
+    try report(out, "lfm3_short_conv_tiled k=7 H=2048 (prefill 200 + 3 decode)", util.common.compareF16VsF64(got, ref), 5e-3);
+}
+
+fn testMlpSwigluGemm(c: Ctx, out: anytype) !void {
+    const mlp_k = c.k.mlp_swiglu_gemm orelse return;
+    const M: usize = 135;
+    const K: usize = 256;
+    const N: usize = 192;
+    const x = try c.allocator.alloc(u16, M * K);
+    defer c.allocator.free(x);
+    const w1 = try c.allocator.alloc(u16, N * K);
+    defer c.allocator.free(w1);
+    const w3 = try c.allocator.alloc(u16, N * K);
+    defer c.allocator.free(w3);
+    util.common.fillDetF16(x, 81, 0.005);
+    util.common.fillDetF16(w1, 82, 0.004);
+    util.common.fillDetF16(w3, 83, 0.004);
+
+    const m = c.arena.mark();
+    defer c.arena.reset(m);
+    const x_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(x), 128);
+    const w1_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(w1), 128);
+    const w3_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(w3), 128);
+    const out_d = try c.arena.alloc(M * N * 2, 128);
+
+    const ntm: u32 = @intCast((M + 63) / 64);
+    const ntn: u32 = @intCast((N + 63) / 64);
+    try launch(c, mlp_k, .{ ntm * ntn, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Lfm3MlpSwigluGemmArgs{
+        .x_va = x_d.va,
+        .w1_va = w1_d.va,
+        .w3_va = w3_d.va,
+        .out_va = out_d.va,
+        .m_tokens = @intCast(M),
+        .n_rows = @intCast(N),
+        .k_cols = @intCast(K),
+        .pad = 0,
+    });
+
+    const got = try c.allocator.alloc(u16, M * N);
+    defer c.allocator.free(got);
+    try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got), out_d);
+
+    const ref = try c.allocator.alloc(f64, M * N);
+    defer c.allocator.free(ref);
+    for (0..M) |r| {
+        for (0..N) |col| {
+            var a: f64 = 0;
+            var b: f64 = 0;
+            for (0..K) |k| {
+                const xv = util.common.f16BitsToF64(x[r * K + k]);
+                a += xv * util.common.f16BitsToF64(w1[col * K + k]);
+                b += xv * util.common.f16BitsToF64(w3[col * K + k]);
+            }
+            ref[r * N + col] = (a / (1.0 + @exp(-a))) * b;
+        }
+    }
+    try report(out, "lfm3_mlp_swiglu_gemm_64x64 (M=135 K=256 N=192)", util.common.compareF16VsF64(got, ref), 5e-3);
+}
+
 const AttnCfg = struct { n_q: u32, n_kv: u32, hd: u32, rope_angles: u32, window: u32, theta: f32 };
 
 fn testAttention(c: Ctx, cfg: AttnCfg, out: anytype) !void {
@@ -811,6 +945,8 @@ pub fn runTestLfm3Ops(
     try testSwiglu(c, out);
     try testShortConv(c, 7, 2048, out);
     try testShortConv(c, 3, 768, out);
+    try testShortConvTiled(c, 7, 2048, out);
+    try testMlpSwigluGemm(c, out);
     // backbone full layer: hd 128, partial rope 0.5 -> 32 angles; SWA layer: window 8 (scaled down from 256)
     try testAttention(c, .{ .n_q = 16, .n_kv = 4, .hd = 128, .rope_angles = 32, .window = 0, .theta = 1.0e6 }, out);
     try testAttention(c, .{ .n_q = 16, .n_kv = 4, .hd = 128, .rope_angles = 64, .window = 8, .theta = 1.0e4 }, out);

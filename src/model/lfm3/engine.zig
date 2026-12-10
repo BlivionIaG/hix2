@@ -171,6 +171,13 @@ pub const Lfm3Engine = struct {
         eng.allocator = allocator;
         eng.device = device;
         eng.cfg = cfg;
+        eng.vision = null;
+        eng.audio = null;
+        eng.speech = null;
+        eng.speech_h = undefined;
+        eng.vcn_ctx = null;
+        eng.vcn_pool = null;
+        eng.prof = null;
         eng.waiting = .empty;
         eng.deltas = .empty;
         eng.next_req_id = 1;
@@ -188,8 +195,11 @@ pub const Lfm3Engine = struct {
             .cu_count = cu_count,
             .tp_world = 1,
             .tile_bm = 64,
+            .min_fast_m = 192,
+            .init_fast_m = 192,
             .fast_path_max_m = cfg.max_chunk,
             .max_chunk = cfg.max_chunk,
+            .target_mixed_itl_ms = 15.0,
         });
 
         const k = try runner.loadKernels(allocator, io, device, hsaco_dir);
@@ -712,56 +722,69 @@ pub const Lfm3Engine = struct {
 
         var ts0: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts0);
-        if (pf_opt) |pf| {
-            const avail: usize = self.mixed_policy.prefillBudget(n);
-            pf_chunk = computePrefillChunkLen(pf, avail);
-            pf_is_last = pf.processed_pos + pf_chunk == pf.prompt_len;
-            pf_want_tok = pf_is_last and pf.sampling.max_tokens > 0;
-            const pf_toks = pf.history.items[pf.processed_pos..][0..pf_chunk];
-            @memcpy(self.ids_scratch[n .. n + pf_chunk], pf_toks);
-            refs[n] = .{ .st = &pf.state, .start_pos = @intCast(pf.processed_pos), .rows = @intCast(pf_chunk) };
-            sps[n] = pf.sampling;
-            us[n] = uniform(pf);
-            total_rows += pf_chunk;
-            n_refs += 1;
-        }
-
-        try self.rn.embed(&self.arena, self.ids_scratch[0..total_rows], self.h.va);
-        for (batch, 0..) |sl, i| {
-            if (!sl.fb_pending) continue;
-            try self.copyBytes(self.h.va + @as(u64, i) * C.hidden * 2, sl.fb.va, C.hidden * 2);
-            sl.fb_pending = false;
-        }
-        if (pf_opt) |pf| {
-            if (pf.runs.len > 0) {
-                try self.spliceImages(pf, @intCast(pf.processed_pos), @intCast(pf_chunk), self.h.va + @as(u64, n) * C.hidden * 2);
+        if (pf_opt == null and !all_speaking and self.rn.mega_enabled and n >= 1 and n <= 16) {
+            var embed_mask: u32 = 0;
+            for (batch, 0..) |sl, i| {
+                if (sl.fb_pending) {
+                    try self.copyBytes(self.h.va + @as(u64, i) * C.hidden * 2, sl.fb.va, C.hidden * 2);
+                    sl.fb_pending = false;
+                } else {
+                    embed_mask |= (@as(u32, 1) << @intCast(i));
+                }
             }
-        }
+            try self.rn.decodeMegaStep(refs[0..n], self.h.va, self.ids_scratch[0..n], embed_mask, sps[0..n], us[0..n], out[0..n]);
+        } else {
+            if (pf_opt) |pf| {
+                const avail: usize = self.mixed_policy.prefillBudget(n);
+                pf_chunk = computePrefillChunkLen(pf, avail);
+                pf_is_last = pf.processed_pos + pf_chunk == pf.prompt_len;
+                pf_want_tok = pf_is_last and pf.sampling.max_tokens > 0;
+                const pf_toks = pf.history.items[pf.processed_pos..][0..pf_chunk];
+                @memcpy(self.ids_scratch[n .. n + pf_chunk], pf_toks);
+                refs[n] = .{ .st = &pf.state, .start_pos = @intCast(pf.processed_pos), .rows = @intCast(pf_chunk) };
+                sps[n] = pf.sampling;
+                us[n] = uniform(pf);
+                total_rows += pf_chunk;
+                n_refs += 1;
+            }
 
-        try self.rn.forwardBatchAsync(refs[0..n_refs], self.h.va, null);
+            try self.rn.embed(&self.arena, self.ids_scratch[0..total_rows], self.h.va);
+            for (batch, 0..) |sl, i| {
+                if (!sl.fb_pending) continue;
+                try self.copyBytes(self.h.va + @as(u64, i) * C.hidden * 2, sl.fb.va, C.hidden * 2);
+                sl.fb_pending = false;
+            }
+            if (pf_opt) |pf| {
+                if (pf.runs.len > 0) {
+                    try self.spliceImages(pf, @intCast(pf.processed_pos), @intCast(pf_chunk), self.h.va + @as(u64, n) * C.hidden * 2);
+                }
+            }
 
-        var synced = false;
-        const pf_sample_cpu = if (pf_opt) |pf| pf_want_tok and !slotIsSpeaking(pf) else false;
-        const fuse_pf_sample = !all_speaking and pf_sample_cpu and pf_chunk == 1 and (n + 1 <= self.rn.max_batch);
-        if (!all_speaking) {
-            if (fuse_pf_sample) {
-                try self.rn.sampleRows(self.h.va, sps[0 .. n + 1], us[0 .. n + 1], out[0 .. n + 1]);
-                pf_tok = out[n];
-                synced = true;
-            } else {
-                try self.rn.sampleRows(self.h.va, sps[0..n], us[0..n], out[0..n]);
+            try self.rn.forwardBatchAsync(refs[0..n_refs], self.h.va, null);
+
+            var synced = false;
+            const pf_sample_cpu = if (pf_opt) |pf| pf_want_tok and !slotIsSpeaking(pf) else false;
+            const fuse_pf_sample = !all_speaking and pf_sample_cpu and pf_chunk == 1 and (n + 1 <= self.rn.max_batch);
+            if (!all_speaking) {
+                if (fuse_pf_sample) {
+                    try self.rn.sampleRows(self.h.va, sps[0 .. n + 1], us[0 .. n + 1], out[0 .. n + 1]);
+                    pf_tok = out[n];
+                    synced = true;
+                } else {
+                    try self.rn.sampleRows(self.h.va, sps[0..n], us[0..n], out[0..n]);
+                    synced = true;
+                }
+            }
+            if (pf_sample_cpu and !fuse_pf_sample) {
+                var pf_out: [1]u32 = undefined;
+                const pf_last_va = self.h.va + @as(u64, n + pf_chunk - 1) * C.hidden * 2;
+                try self.rn.sampleRows(pf_last_va, &.{pf_opt.?.sampling}, &.{uniform(pf_opt.?)}, &pf_out);
+                pf_tok = pf_out[0];
                 synced = true;
             }
-        }
-        if (pf_sample_cpu and !fuse_pf_sample) {
-            var pf_out: [1]u32 = undefined;
-            const pf_last_va = self.h.va + @as(u64, n + pf_chunk - 1) * C.hidden * 2;
-            try self.rn.sampleRows(pf_last_va, &.{pf_opt.?.sampling}, &.{uniform(pf_opt.?)}, &pf_out);
-            pf_tok = pf_out[0];
-            synced = true;
-        }
-        if (need_sync_after and !synced) {
-            try self.rn.sync();
+            if (need_sync_after and !synced) {
+                try self.rn.sync();
+            }
         }
         var ts1: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts1);
