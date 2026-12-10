@@ -165,28 +165,6 @@ pub fn submitDenseEx(
         );
         return;
     }
-    if (m_tokens > 1 and m_tokens <= abi.HIX2_MAX_BATCH_DECODE and (k_cols & 7) == 0 and ((x_va | w_va) & 15) == 0) {
-        var bdm_args = std.mem.zeroes(abi.Hix2BatchedDenseMultiArgs);
-        bdm_args.segs[0] = .{
-            .x_va = x_va,
-            .w_va = w_va,
-            .w_scale_va = 0,
-            .out_va = out_va,
-            .n_rows = n_rows,
-            .ldx = k_cols,
-            .ldo = n_rows,
-            .out_f32 = 0,
-        };
-        bdm_args.num_segs = 1;
-        bdm_args.m_batch = m_tokens;
-        bdm_args.k_cols = k_cols;
-        bdm_args.use_slc = 1;
-        const tiles: u32 = (n_rows + 3) / 4;
-        if (tiles > 0) {
-            try self.device.submitKernelEx(rk.q, rk.k.batched_dense_multi, .{ tiles, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&bdm_args), null, opts);
-        }
-        return;
-    }
     const args = abi.Hix2DenseGemvArgs{
         .x_va = x_va,
         .w_va = w_va,
@@ -760,7 +738,7 @@ pub fn submitRoutedMoe(
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
 
-        const use_grouped = (!is_v6_moe and pairs > 0 and pairs <= 64 and
+        const use_grouped = (m_tokens >= 5 and !is_v6_moe and pairs > 0 and pairs <= 64 and
             rk.scratch.cta.size >= pairs * @sizeOf(abi.Hix2MoeUniqueGroup));
 
         if (use_grouped) {
@@ -1928,36 +1906,6 @@ pub fn submitLayerGdn(
             null,
             q_par,
         );
-    } else if (m_tot > 1 and m_tot <= abi.HIX2_MAX_BATCH_DECODE and (H & 7) == 0 and ((rk.scratch.blk_in.va | gw.in_proj_a.va | gw.in_proj_b.va) & 15) == 0) {
-        var bdm_ab = std.mem.zeroes(abi.Hix2BatchedDenseMultiArgs);
-        bdm_ab.segs[0] = .{
-            .x_va = rk.scratch.blk_in.va,
-            .w_va = gw.in_proj_a.va,
-            .w_scale_va = 0,
-            .out_va = rk.scratch.gdn_a.va,
-            .n_rows = h_v,
-            .ldx = H,
-            .ldo = h_v,
-            .out_f32 = 0,
-        };
-        bdm_ab.segs[1] = .{
-            .x_va = rk.scratch.blk_in.va,
-            .w_va = gw.in_proj_b.va,
-            .w_scale_va = 0,
-            .out_va = rk.scratch.gdn_b.va,
-            .n_rows = h_v,
-            .ldx = H,
-            .ldo = h_v,
-            .out_f32 = 0,
-        };
-        bdm_ab.num_segs = 2;
-        bdm_ab.m_batch = m_tot;
-        bdm_ab.k_cols = H;
-        bdm_ab.use_slc = 1;
-        const tiles_ab: u32 = ((h_v + 3) / 4) * 2;
-        if (tiles_ab > 0) {
-            try self.device.submitKernelEx(rk.q, rk.k.batched_dense_multi, .{ tiles_ab, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&bdm_ab), null, q_par);
-        }
     } else {
         try submitDenseEx(self, rk, rk.scratch.blk_in.va, gw.in_proj_a.va, rk.scratch.gdn_a.va, m_tot, h_v, H, q_par);
         try submitDenseEx(self, rk, rk.scratch.blk_in.va, gw.in_proj_b.va, rk.scratch.gdn_b.va, m_tot, h_v, H, q_par);
