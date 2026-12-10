@@ -1094,8 +1094,28 @@ template <bool SPLIT_K, int BM = 32, bool USE_SLC = false>
 __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
     static_assert(BM == 16 || BM == 32 || BM == 64, "BM must be 16, 32, or 64");
     const bool is_routed = (args.cta_info_va != 0ull);
-    const uint32_t bx = static_cast<uint32_t>(blockIdx.x);
-    const uint32_t by = static_cast<uint32_t>(blockIdx.y);
+    uint32_t bx = static_cast<uint32_t>(blockIdx.x);
+    uint32_t by = static_cast<uint32_t>(blockIdx.y);
+#if defined(HIX2_RDNA3)
+    if (!is_routed) {
+        constexpr uint32_t kRastM = 4u;
+        const uint32_t gx = static_cast<uint32_t>(gridDim.x);
+        const uint32_t gy = static_cast<uint32_t>(gridDim.y);
+        if (gx > kRastM && gy > 1u) {
+            const uint32_t lin = by * gx + bx;
+            const uint32_t per_grp = kRastM * gy;
+            const uint32_t grp = lin / per_grp;
+            const uint32_t in_grp = lin - grp * per_grp;
+            const uint32_t m_grp = grp * kRastM;
+            const uint32_t m_rem = gx - m_grp;
+            const uint32_t m_width = (m_rem < kRastM) ? m_rem : kRastM;
+            const uint32_t n_idx = in_grp / m_width;
+            const uint32_t m_off = in_grp - n_idx * m_width;
+            bx = m_grp + m_off;
+            by = (grp & 1u) ? (gy - 1u - n_idx) : n_idx;
+        }
+    }
+#endif
 
     int32_t ci_start = 0;
     int32_t ci_count = 0;
@@ -1279,6 +1299,20 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
                 pf4_1 = hix2_load_u32_slc<USE_SLC>(w_blk + step0_off + 64u + lane);
                 pf4_2 = hix2_load_u32_slc<USE_SLC>(w_blk + step0_off + 32u + lane);
                 pf4_3 = hix2_load_u32_slc<USE_SLC>(w_blk + step0_off + 96u + lane);
+#if defined(HIX2_RDNA3)
+            } else if (nb == 3u) {
+                const uint64_t goff = static_cast<uint64_t>(ck * 4) * 3u * 64u;
+                pf4_0 = hix2_load_u32_slc<USE_SLC>(w_blk + goff + 0u + lane);
+                pf4_1 = hix2_load_u32_slc<USE_SLC>(w_blk + goff + 64u + lane);
+                pf4_2 = hix2_load_u32_slc<USE_SLC>(w_blk + goff + 128u + lane);
+                pf4_3 = hix2_load_u32_slc<USE_SLC>(w_blk + goff + 32u + lane);
+                w1_r1_save = hix2_load_u32_slc<USE_SLC>(w_blk + goff + 96u + lane);
+                w2_r1_save = hix2_load_u32_slc<USE_SLC>(w_blk + goff + 160u + lane);
+            } else if (nb == 2u) {
+                const uint64_t step0_off = static_cast<uint64_t>(ck * 8) * 64u;
+                pf4_0 = hix2_load_u32_slc<USE_SLC>(w_blk + step0_off + lane);
+                pf4_1 = hix2_load_u32_slc<USE_SLC>(w_blk + step0_off + 32u + lane);
+#endif
             }
             #pragma unroll 1
             for (int step = 0; step < 8; ++step) {
@@ -1307,6 +1341,29 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
                         q[1][s] = hix2_load_u32_slc<USE_SLC>(w_blk + step_off + static_cast<uint64_t>(s) * 64u + 32u + lane);
                     }
                 } else if (nb == 3u) {
+#if defined(HIX2_RDNA3)
+                    if ((step & 1) == 0) {
+                        const uint32_t w0_r0 = pf4_0;
+                        w1_r0_save = pf4_1;
+                        w2_r0_save = pf4_2;
+                        const uint32_t w0_r1 = pf4_3;
+                        hix2_v5_unpack_i3_4_lo(w0_r0, w1_r0_save, cb3_pos, cb3_neg, q[0]);
+                        hix2_v5_unpack_i3_4_lo(w0_r1, w1_r1_save, cb3_pos, cb3_neg, q[1]);
+                    } else {
+                        hix2_v5_unpack_i3_4_hi(w1_r0_save, w2_r0_save, cb3_pos, cb3_neg, q[0]);
+                        hix2_v5_unpack_i3_4_hi(w1_r1_save, w2_r1_save, cb3_pos, cb3_neg, q[1]);
+                        if (step + 1 < 8) {
+                            const uint32_t g3 = static_cast<uint32_t>(ck * 4 + ((step + 1) >> 1));
+                            const uint64_t goff = static_cast<uint64_t>(g3 * 3u) * 64u;
+                            pf4_0 = hix2_load_u32_slc<USE_SLC>(w_blk + goff + 0u + lane);
+                            pf4_1 = hix2_load_u32_slc<USE_SLC>(w_blk + goff + 64u + lane);
+                            pf4_2 = hix2_load_u32_slc<USE_SLC>(w_blk + goff + 128u + lane);
+                            pf4_3 = hix2_load_u32_slc<USE_SLC>(w_blk + goff + 32u + lane);
+                            w1_r1_save = hix2_load_u32_slc<USE_SLC>(w_blk + goff + 96u + lane);
+                            w2_r1_save = hix2_load_u32_slc<USE_SLC>(w_blk + goff + 160u + lane);
+                        }
+                    }
+#else
                     if ((step & 1) == 0) {
                         const uint32_t g3 = static_cast<uint32_t>(ck * 4 + (step >> 1));
                         const uint64_t goff = static_cast<uint64_t>(g3 * 3u) * 64u;
@@ -1322,12 +1379,25 @@ __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
                         hix2_v5_unpack_i3_4_hi(w1_r0_save, w2_r0_save, cb3_pos, cb3_neg, q[0]);
                         hix2_v5_unpack_i3_4_hi(w1_r1_save, w2_r1_save, cb3_pos, cb3_neg, q[1]);
                     }
+#endif
                 } else {
+#if defined(HIX2_RDNA3)
+                    const uint32_t w0_r0 = pf4_0;
+                    const uint32_t w0_r1 = pf4_1;
+                    hix2_v5_unpack_i2_4(w0_r0, cb2_i8, q[0]);
+                    hix2_v5_unpack_i2_4(w0_r1, cb2_i8, q[1]);
+                    if (step + 1 < 8) {
+                        const uint64_t next_off = static_cast<uint64_t>(ck * 8 + step + 1) * 64u;
+                        pf4_0 = hix2_load_u32_slc<USE_SLC>(w_blk + next_off + lane);
+                        pf4_1 = hix2_load_u32_slc<USE_SLC>(w_blk + next_off + 32u + lane);
+                    }
+#else
                     const uint64_t step_off = static_cast<uint64_t>(ck * 8 + step) * 64u;
                     const uint32_t w0_r0 = hix2_load_u32_slc<USE_SLC>(w_blk + step_off + lane);
                     const uint32_t w0_r1 = hix2_load_u32_slc<USE_SLC>(w_blk + step_off + 32u + lane);
                     hix2_v5_unpack_i2_4(w0_r0, cb2_i8, q[0]);
                     hix2_v5_unpack_i2_4(w0_r1, cb2_i8, q[1]);
+#endif
                 }
                 v5_gemm_step_mma<BM>(lds_a[buf], step, nrg, lane, q, acc);
             }
