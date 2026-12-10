@@ -3538,6 +3538,7 @@ pub fn waitAndReadBatchTokens(
             self.ple_job_pending = false;
             try self.ple_worker.waitDone();
         }
+        if (n_sample == 0) return;
 
         if (self.step_io_bufs[0]) |io_buf| {
             if (io_buf.host_ptr) |hp| {
@@ -3570,6 +3571,7 @@ pub fn waitAndReadBatchTokens(
             self.ple_job_pending = false;
             try self.ple_worker.waitDone();
         }
+        if (n_sample == 0) return;
 
         if (self.step_io_bufs[0]) |io_buf| {
             if (io_buf.host_ptr) |hp| {
@@ -4008,6 +4010,9 @@ fn forwardBatchImpl(
             }
             break :blk true;
         }) or
+        (verify_opt == null and n_sample == 0 and (self.dflash2_capture_active or self.mtp_capture_sync) and !any_stochastic and items.len == 1 and
+        items[0].tokens.len >= 1 and items[0].tokens.len <= 8 and
+        items[0].sl.slot_idx < 256 and items[0].sl.rope_delta == 0 and items[0].sl.mrope_pos.len == 0) or
         (verify_opt != null and !verify_opt.?.need_full_logits and items.len == 1 and
         items[0].tokens.len >= 2 and items[0].tokens.len <= 8 and
         items[0].sl.slot_idx < 256 and items[0].sl.rope_delta == 0 and items[0].sl.mrope_pos.len == 0));
@@ -4139,7 +4144,7 @@ fn forwardBatchImpl(
     if (can_use_graph) {
         var g_key: types.Qwen4GraphKey = .{
             .n_seqs = @intCast(items.len),
-            .m_tokens = if (verify_opt != null) @intCast(items[0].tokens.len) else 1,
+            .m_tokens = if (verify_opt != null or n_sample == 0) @intCast(items[0].tokens.len) else 1,
             .is_verify = if (verify_opt != null) (if (self.dflash2_capture_active) @as(u8, 2) else @as(u8, 1)) else if (self.dflash2_capture_active) @as(u8, 3) else 0,
             .base_bank = if (verify_opt) |vo| if (vo.num_banks > 0) vo.base_bank else 0 else 0,
             .ple_mode = ple_mode,
@@ -4405,7 +4410,7 @@ fn forwardBatchImpl(
                 ple_e_stride,
             );
         } else if (n_sample == 0) {
-            const can_defer_wait = (!self.mtp_capture_sync) and (!self.dflash2_capture_active) and
+            const can_defer_wait = (!active_capture) and (!self.mtp_capture_sync) and (!self.dflash2_capture_active) and
                 (self.w.expert_pager == null) and
                 (vis_cnt == 0) and
                 (mrope_src == null) and
@@ -4423,9 +4428,22 @@ fn forwardBatchImpl(
                 if (prof_opt) |p| finishProfBatchStep(p, self, items, t0_ns, 0, graph_replayed, 0);
                 return;
             }
-            for (0..w) |r| {
-                const rk = self.rankAt(r);
-                try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+            if (active_capture) {
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    try self.device.endGraphCapture(rk.q);
+                    tp_capturing[r] = false;
+                    const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
+                    tp_entries[r].graph.applyPatchesExWithLen(pos_arr[0..1], tok_len_arr[0..1], rand_arr[0..1], ple_base, ple_e_stride);
+                    try replayGraphRank(self, r, rk.q, &tp_entries[r].graph, rk.sig);
+                }
+                active_capture = false;
+                self.graph_captures += 1;
+            } else {
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                }
             }
             for (0..w) |r| {
                 const rk = self.rankAt(r);

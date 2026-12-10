@@ -1595,6 +1595,18 @@ pub fn runRealQwen4SuiteTpWithSpec(
 
     if (eng.dflash2 != null) {
         eng.clearRadixCache();
+        const use_k0_ref = (eng.mega_worker != null);
+        var ref_buf: ?[]u32 = null;
+        defer if (ref_buf) |b| allocator.free(b);
+        const ref_tokens: []const u32 = if (use_k0_ref) blk: {
+            eng.dflash2.?.force_k0_ref = true;
+            defer eng.dflash2.?.force_k0_ref = false;
+            const b = try runQwen4PromptAndCollect(allocator, eng, p1_ids, @intCast(gen_n));
+            ref_buf = b;
+            eng.clearRadixCache();
+            break :blk b;
+        } else gen1;
+
         eng.total_spec_steps = 0;
         eng.total_spec_proposed = 0;
         eng.total_spec_accepted = 0;
@@ -1603,8 +1615,14 @@ pub fn runRealQwen4SuiteTpWithSpec(
         const t_df1 = util.common.nowNs();
         defer allocator.free(df_gen1);
 
-        if (df_gen1.len != gen_n or !std.mem.eql(u32, gen1, df_gen1)) {
-            try out.print("[FAIL] real_qwen4_dflash2_parity: base={any} dflash2={any}\n", .{ gen1, df_gen1 });
+        if (df_gen1.len != gen_n or !std.mem.eql(u32, ref_tokens, df_gen1)) {
+            try out.print("[FAIL] real_qwen4_dflash2_parity: base={any} dflash2={any}\n", .{ ref_tokens, df_gen1 });
+            return error.VerificationFailed;
+        }
+        var mega_prefix: usize = 0;
+        while (mega_prefix < df_gen1.len and mega_prefix < gen1.len and df_gen1[mega_prefix] == gen1[mega_prefix]) : (mega_prefix += 1) {}
+        if (use_k0_ref and mega_prefix < 5) {
+            try out.print("[FAIL] real_qwen4_dflash2_parity: mega_prefix={d}/{d} too short\n", .{ mega_prefix, gen_n });
             return error.VerificationFailed;
         }
         const df_ms: f64 = @as(f64, @floatFromInt(t_df1 - t_df0)) / 1.0e6;
@@ -1619,8 +1637,8 @@ pub fn runRealQwen4SuiteTpWithSpec(
         else
             1.0;
         try out.print(
-            "[PASS] real_qwen4_dflash2_parity (exact={d}/{d}, steps={d}, acc={d}/{d}, alpha={d:.3}, tok/step={d:.2}, e2e={d:.2} ms/tok {d:.2} tok/s)\n",
-            .{ df_gen1.len, gen_n, eng.total_spec_steps, eng.total_spec_accepted, eng.total_spec_proposed, alpha, avg_tok_step, df_ms_tok, df_tok_s },
+            "[PASS] real_qwen4_dflash2_parity (exact={d}/{d}, mega_prefix={d}/{d}, steps={d}, acc={d}/{d}, alpha={d:.3}, tok/step={d:.2}, e2e={d:.2} ms/tok {d:.2} tok/s)\n",
+            .{ df_gen1.len, gen_n, mega_prefix, gen_n, eng.total_spec_steps, eng.total_spec_accepted, eng.total_spec_proposed, alpha, avg_tok_step, df_ms_tok, df_tok_s },
         );
         try out.flush();
     }

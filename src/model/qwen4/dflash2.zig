@@ -22,6 +22,12 @@ const SNAP_COPY_CHUNK_BYTES: usize = 256 * 1024;
 pub const DFlash2SlotState = struct {
     synced_pos: usize = 0,
     last_req_id: u64 = 0,
+    draft_graph: ?hal.AqlGraph = null,
+    draft_graph_m: u32 = 0,
+    draft_graph_is_stoch: bool = false,
+    pos_patch_offs: [16]u32 = @splat(0),
+    n_pos_patches: u8 = 0,
+    anchor_patch_off: u32 = 0,
     sched: spec.AdaptiveSpecSchedule = .{
         .max_draft = MAX_DFLASH2_DRAFT,
         .ema_accept = 0.78,
@@ -39,6 +45,16 @@ pub const DFlash2SlotState = struct {
 
     pub fn reset(self: *DFlash2SlotState) void {
         self.synced_pos = 0;
+    }
+
+    pub fn deinitGraph(self: *DFlash2SlotState) void {
+        if (self.draft_graph) |*g| {
+            g.deinit();
+            self.draft_graph = null;
+        }
+        self.draft_graph_m = 0;
+        self.n_pos_patches = 0;
+        self.anchor_patch_off = 0;
     }
 };
 
@@ -210,31 +226,45 @@ pub const DFlash2RankRuntime = struct {
             for (r0_sz) |sz| arena_bytes += std.mem.alignForward(usize, @max(sz, 64), 256) + 256;
         }
 
-        var arena = try arena_mod.VramArena.init(device, dev_idx, arena_bytes, mem_kind);
-        errdefer arena.deinit(device);
-
+        const arena = try arena_mod.VramArena.init(device, dev_idx, arena_bytes, mem_kind);
         var self = DFlash2RankRuntime{
             .arena = arena,
-            .aux_hidden_buf = try arena.alloc(@max(sz_aux, 64), 256),
-            .verify_final_h = try arena.alloc(@max(sz_vfh, 64), 256),
-            .verify_logits = try arena.alloc(@max(sz_vlogits, 64), 256),
-            .verify_preds = try arena.alloc(@max(sz_vpreds, 64), 256),
-            .verify_tp_val = try arena.alloc(@max(sz_vpreds, 64), 256),
-            .verify_tp_idx = try arena.alloc(@max(sz_vpreds, 64), 256),
-            .verify_argmax_val = try arena.alloc(@max(sz_vargmax, 64), 256),
-            .verify_argmax_idx = try arena.alloc(@max(sz_vargmax, 64), 256),
-            .snap_pool = try arena.alloc(@max(fixed_snap_stride, 64), 256),
+            .aux_hidden_buf = undefined,
+            .verify_final_h = undefined,
+            .verify_logits = undefined,
+            .verify_preds = undefined,
+            .verify_tp_val = undefined,
+            .verify_tp_idx = undefined,
+            .verify_argmax_val = undefined,
+            .verify_argmax_idx = undefined,
+            .snap_pool = undefined,
             .snap_descs_buf = undefined,
             .snap_descs_host = undefined,
             .verify_preds_host = undefined,
-            .draft_logits_f32 = try arena.alloc(@max(sz_dlogits, 64), 256),
-            .topk_part_val = try arena.alloc(@max(sz_tpart, 64), 256),
-            .topk_part_idx = try arena.alloc(@max(sz_tpart, 64), 256),
-            .cand_ids = try arena.alloc(@max(sz_cand, 64), 256),
-            .unary_logits = try arena.alloc(@max(sz_cand, 64), 256),
-            .draft_h_masks = try arena.alloc(@max(sz_dmasks, 64), 256),
+            .draft_logits_f32 = undefined,
+            .topk_part_val = undefined,
+            .topk_part_idx = undefined,
+            .cand_ids = undefined,
+            .unary_logits = undefined,
+            .draft_h_masks = undefined,
         };
         errdefer self.arena.deinit(device);
+
+        self.aux_hidden_buf = try self.arena.alloc(@max(sz_aux, 64), 256);
+        self.verify_final_h = try self.arena.alloc(@max(sz_vfh, 64), 256);
+        self.verify_logits = try self.arena.alloc(@max(sz_vlogits, 64), 256);
+        self.verify_preds = try self.arena.alloc(@max(sz_vpreds, 64), 256);
+        self.verify_tp_val = try self.arena.alloc(@max(sz_vpreds, 64), 256);
+        self.verify_tp_idx = try self.arena.alloc(@max(sz_vpreds, 64), 256);
+        self.verify_argmax_val = try self.arena.alloc(@max(sz_vargmax, 64), 256);
+        self.verify_argmax_idx = try self.arena.alloc(@max(sz_vargmax, 64), 256);
+        self.snap_pool = try self.arena.alloc(@max(fixed_snap_stride, 64), 256);
+        self.draft_logits_f32 = try self.arena.alloc(@max(sz_dlogits, 64), 256);
+        self.topk_part_val = try self.arena.alloc(@max(sz_tpart, 64), 256);
+        self.topk_part_idx = try self.arena.alloc(@max(sz_tpart, 64), 256);
+        self.cand_ids = try self.arena.alloc(@max(sz_cand, 64), 256);
+        self.unary_logits = try self.arena.alloc(@max(sz_cand, 64), 256);
+        self.draft_h_masks = try self.arena.alloc(@max(sz_dmasks, 64), 256);
 
         if (is_rank0) {
             self.kv_pager = try KvPagerMod.KvPager.init(
@@ -361,6 +391,7 @@ pub const DFlash2Runtime = struct {
     target_logits_host: []f32 = &.{},
     prng_state: u64 = 0xD71A_5420_91C3_4E55,
     prof_dflash2: bool = false,
+    force_k0_ref: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, engine: anytype, model_spec: []const u8) !DFlash2Runtime {
         const mc = &engine.w.mc;
@@ -425,6 +456,7 @@ pub const DFlash2Runtime = struct {
     pub fn deinit(self: *DFlash2Runtime, device: hal.DeviceHAL) void {
         if (self.target_logits_host.len > 0) self.allocator.free(self.target_logits_host);
         self.verify_scratch.deinit(self.allocator);
+        for (self.slots) |*sl| sl.deinitGraph();
         self.allocator.free(self.slots);
         for (self.ranks) |*rr| rr.deinit(self.allocator, device);
         self.allocator.free(self.ranks);
@@ -635,6 +667,45 @@ pub const DFlash2Runtime = struct {
         try kp.ensureRangeAllLayers(sl_idx, pos_start, M);
         try kp.syncTablesToDevice(engine.device, &rr0.arena);
 
+        const w: usize = @intCast(engine.tp_world);
+        const ds = &self.slots[sl_idx];
+        const use_graph = (w == 1 and engine.cfg.enable_graphs);
+        var capturing_graph = false;
+        var replayed_graph = false;
+        errdefer if (capturing_graph) {
+            engine.device.endGraphCapture(rk0.q) catch {};
+            ds.deinitGraph();
+        };
+
+        if (use_graph) {
+            if (ds.draft_graph) |*g| {
+                if (ds.draft_graph_m == M and ds.draft_graph_is_stoch == is_stoch) {
+                    if (g.kernarg_buf.host_ptr) |hp| {
+                        for (ds.pos_patch_offs[0..ds.n_pos_patches]) |off| {
+                            std.mem.writeInt(u32, hp[off..][0..4], pos_start, .little);
+                        }
+                        std.mem.writeInt(u32, hp[ds.anchor_patch_off..][0..4], anchor_tok, .little);
+                        asm volatile ("sfence" ::: .{ .memory = true });
+                    }
+                    try engine.device.replayGraph(rk0.q, g, rk0.sig);
+                    try engine.device.waitSignal(rk0.q, rk0.sig, 10_000_000_000);
+                    replayed_graph = true;
+                } else {
+                    ds.deinitGraph();
+                }
+            }
+            if (!replayed_graph) {
+                ds.draft_graph = try hal.AqlGraph.init(self.allocator, engine.device, rk0.dev_idx, 32 * 1024);
+                ds.draft_graph_m = M;
+                ds.draft_graph_is_stoch = is_stoch;
+                ds.n_pos_patches = 0;
+                ds.anchor_patch_off = 0;
+                try engine.device.beginGraphCapture(rk0.q, &(ds.draft_graph.?));
+                capturing_graph = true;
+            }
+        }
+
+        if (!replayed_graph) {
         const em_args = abi.Hix2Qwen4EmbedInt8Args{
             .tok_ids_va = rr0.q_tok_ids.va,
             .row_i8_va = rk0.w.embed_row_i8.va,
@@ -714,6 +785,14 @@ pub const DFlash2Runtime = struct {
                 null,
                 q_pipe,
             );
+            if (capturing_graph) {
+                if (ds.draft_graph) |*g| {
+                    if (ds.n_pos_patches < ds.pos_patch_offs.len) {
+                        ds.pos_patch_offs[ds.n_pos_patches] = @intCast(@as(usize, g.last_ka_off) + @offsetOf(abi.Hix2Dflash2QkPrepArgs, "pos_start"));
+                        ds.n_pos_patches += 1;
+                    }
+                }
+            }
 
             // GQA Attention
             const attn_args = abi.Hix2Dflash2AttnArgs{
@@ -733,6 +812,14 @@ pub const DFlash2Runtime = struct {
                 .pad = 0,
             };
             try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.attn, .{ M, cfg.num_attention_heads, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&attn_args), null, q_pipe);
+            if (capturing_graph) {
+                if (ds.draft_graph) |*g| {
+                    if (ds.n_pos_patches < ds.pos_patch_offs.len) {
+                        ds.pos_patch_offs[ds.n_pos_patches] = @intCast(@as(usize, g.last_ka_off) + @offsetOf(abi.Hix2Dflash2AttnArgs, "pos_start"));
+                        ds.n_pos_patches += 1;
+                    }
+                }
+            }
 
             // O proj + attention conv finish + fused FP32 add & post_attention_layernorm
             try submitMatrix(engine, rk0, lw.o_proj, rr0.q_attn_out.va, rr0.q_proj_out.va, M, false, q_pipe);
@@ -828,7 +915,6 @@ pub const DFlash2Runtime = struct {
 
         // Mask slot hidden states: rows 1..M-1 (`K` tokens)
         const q_h_masks_va: u64 = rr0.q_h.va + @as(u64, H) * 2;
-        const w: usize = @intCast(engine.tp_world);
         if (w == 1) {
             const v_loc: u32 = rk0.w.sh.vocab_local;
             const eff_vocab: u32 = @min(cfg.vocab_size, v_loc);
@@ -970,6 +1056,11 @@ pub const DFlash2Runtime = struct {
             .pad = 0,
         };
         try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.score_edges, .{ K, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&se_args), null, q_pipe);
+        if (capturing_graph) {
+            if (ds.draft_graph) |*g| {
+                ds.anchor_patch_off = @intCast(@as(usize, g.last_ka_off) + @offsetOf(abi.Hix2Dflash2ScoreEdgesArgs, "anchor_tok"));
+            }
+        }
 
         if (!is_stoch) {
             const walk_out_va = if (rr0.draft_toks_host) |b| b.va else rr0.draft_tokens_dev.va;
@@ -984,8 +1075,19 @@ pub const DFlash2Runtime = struct {
                 .pad1 = 0,
             };
             try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.selector_walk, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
+        }
+        if (capturing_graph) {
+            try engine.device.endGraphCapture(rk0.q);
+            capturing_graph = false;
+            try engine.device.replayGraph(rk0.q, &(ds.draft_graph.?), rk0.sig);
+            try engine.device.waitSignal(rk0.q, rk0.sig, 10_000_000_000);
+        } else {
             try engine.device.submitBarrier(rk0.q, &.{}, rk0.sig);
             try engine.device.waitSignal(rk0.q, rk0.sig, 10_000_000_000);
+        }
+        } // end if (!replayed_graph)
+
+        if (!is_stoch) {
             if (rr0.draft_toks_host) |b| {
                 asm volatile ("lfence" ::: .{ .memory = true });
                 const ptr: [*]const u32 = @ptrCast(@alignCast(b.host_ptr.?));
@@ -998,8 +1100,6 @@ pub const DFlash2Runtime = struct {
                 });
             }
         } else {
-            try engine.device.submitBarrier(rk0.q, &.{}, rk0.sig);
-            try engine.device.waitSignal(rk0.q, rk0.sig, 10_000_000_000);
             var host_scores: [MAX_DFLASH2_DRAFT * MAX_TOPK * MAX_TOPK]f32 = undefined;
             const n_cands = @as(usize, K) * @as(usize, top_k);
             const n_scores = n_cands * @as(usize, top_k);
@@ -1044,7 +1144,7 @@ pub const DFlash2Runtime = struct {
         if (max_room <= 1 or sl.processed_pos + MAX_DFLASH2_VERIFY + 2 >= engine.cfg.max_seq_len) return false;
         if (engine.cfg.max_chunk < 2) return false;
 
-        const k_sched = ds.sched.stepSelectK(1);
+        const k_sched: u32 = if (self.force_k0_ref) 0 else ds.sched.stepSelectK(1);
         const w: usize = @intCast(engine.tp_world);
         const vocab_size: usize = @intCast(engine.w.mc.vocab_size);
         const is_stoch = (sl.sampling.temperature > 0.0);
