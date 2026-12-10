@@ -818,7 +818,7 @@ pub const Runner = struct {
     fn mlp(self: *Runner, li: usize, h: u64, m: u32, normed_in: bool, next_norm: u64) !void {
         const l = &self.w.layers[li];
         if (!normed_in) try self.rms(h, l.ffn_norm, 0, self.n, m);
-        if (self.k.mlp_swiglu_gemm != null and m >= gemm_min_m and (!self.is_rdna3 or m <= 512)) {
+        if (self.k.mlp_swiglu_gemm != null and m >= gemm_min_m and m <= 512) {
             const ntm = (m + 63) / 64;
             const ntn = (C.inter + 63) / 64;
             const ga = abi.Hix2Lfm3MlpSwigluGemmArgs{
