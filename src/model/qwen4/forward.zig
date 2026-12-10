@@ -29,7 +29,7 @@ fn v5InputQuantMatches(a: types.V5WeightHandle, b: types.V5WeightHandle) bool {
 }
 
 fn canUseV5CtaSk4(m_tokens: u32, r_total: u32, k_cols: u32) bool {
-    return m_tokens > 0 and m_tokens <= 4 and k_cols >= 512 and r_total <= 16384 and ((r_total + 63) / 64) >= 8;
+    return m_tokens > 0 and m_tokens <= 8 and k_cols >= 512 and r_total <= 16384 and ((r_total + 63) / 64) >= 8;
 }
 
 fn chooseV5GemvSplitK(m_tokens: u32, r_total: u32, k_cols: u32) u32 {
@@ -305,7 +305,17 @@ pub fn submitV5DenseMatmulGroup(
                 .out_f32 = if (op.out_f32) @as(u32, 1) else 0,
                 .use_slc = 1,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.v5_gemv_a8_cta_sk4, .{ g_r, (m_tokens + 3) / 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dv_args), null, opts);
+            const use_m8 = (m_tokens > 4);
+            try self.device.submitKernelEx(
+                rk.q,
+                if (use_m8) rk.k.v5_gemv_a8_cta_sk4_m8 else rk.k.v5_gemv_a8_cta_sk4,
+                .{ g_r, 1, 1 },
+                .{ 256, 1, 1 },
+                0,
+                std.mem.asBytes(&dv_args),
+                null,
+                opts,
+            );
             continue;
         }
         const cfg: V5GemmCfg = if (m_tokens <= 4)
@@ -728,86 +738,164 @@ pub fn submitRoutedMoe(
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
 
-        const gv13 = abi.Hix2V5GemvA8Args{
-            .x_i8_va = rk.scratch.x_i8.va,
-            .x_sc_va = rk.scratch.x_sc.va,
-            .desc_va = lw.moe.w13.descs.va,
-            .router_ids_va = rids_va,
-            .out_va = rk.scratch.gu.va,
-            .m_tokens = pairs,
-            .out_stride = 2 * inter,
-            .expert_mod = n_exp,
-            .x_src_div = w13_x_src_div,
-            .out_f32 = 0,
-            .use_slc = 1,
-        };
-        if (is_v6_moe) {
+        const use_grouped = (m_tokens >= 5 and !is_v6_moe and pairs > 0 and pairs <= 64 and
+            rk.scratch.cta.size >= pairs * @sizeOf(abi.Hix2MoeUniqueGroup));
+
+        if (use_grouped) {
+            const grp_args = abi.Hix2Qwen4MoeGroupSmallMArgs{
+                .router_ids_va = rids_va,
+                .groups_va = rk.scratch.cta.va,
+                .num_uniq_va = rk.scratch.ncta.va,
+                .pairs = pairs,
+                .top_k = top_k,
+                .expert_mod = n_exp,
+                .pad = 0,
+            };
             try self.device.submitKernelEx(
                 rk.q,
-                rk.k.v6_gemv_a8,
-                .{ (2 * inter + 15) / 16, pairs, 1 },
-                .{ 32, 1, 1 },
+                rk.k.moe_group_small_m,
+                .{ 1, 1, 1 },
+                .{ 64, 1, 1 },
                 0,
-                std.mem.asBytes(&gv13),
+                std.mem.asBytes(&grp_args),
                 null,
                 q_pipe,
             );
-        } else {
+
             const use_sk4_13 = (lw.moe.w13.desc0.k_cols >= 512);
+            const g13_args = abi.Hix2V5GemvA8GroupedArgs{
+                .x_i8_va = rk.scratch.x_i8.va,
+                .x_sc_va = rk.scratch.x_sc.va,
+                .desc_va = lw.moe.w13.descs.va,
+                .groups_va = rk.scratch.cta.va,
+                .num_uniq_va = rk.scratch.ncta.va,
+                .out_va = rk.scratch.gu.va,
+                .out_stride = 2 * inter,
+                .out_f32 = 0,
+                .use_slc = 1,
+                .x_is_pid = if (w13_x_src_div == 1) 1 else 0,
+            };
             try self.device.submitKernelEx(
                 rk.q,
-                if (use_sk4_13) rk.k.v5_gemv_a8_cta_sk4 else rk.k.v5_gemv_a8,
+                if (use_sk4_13) rk.k.v5_gemv_a8_cta_sk4_grouped else rk.k.v5_gemv_a8_grouped,
                 .{ gr13, pairs, 1 },
                 .{ if (use_sk4_13) @as(u32, 256) else 64, 1, 1 },
                 0,
-                std.mem.asBytes(&gv13),
+                std.mem.asBytes(&g13_args),
                 null,
                 q_pipe,
             );
-        }
-        try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
+            try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
 
-        try submitMoeW13SwigluFwht(self, rk, lw, rids_va, pairs, m_tokens, sh_state);
+            try submitMoeW13SwigluFwht(self, rk, lw, rids_va, pairs, m_tokens, sh_state);
 
-        const gv2 = abi.Hix2V5GemvA8Args{
-            .x_i8_va = rk.scratch.x_i8.va,
-            .x_sc_va = rk.scratch.x_sc.va,
-            .desc_va = lw.moe.w2.descs.va,
-            .router_ids_va = rids_va,
-            .out_va = r_out_va,
-            .m_tokens = pairs,
-            .out_stride = H,
-            .expert_mod = n_exp,
-            .x_src_div = 1,
-            .out_f32 = 0,
-            .use_slc = 1,
-        };
-        if (is_v6_moe) {
-            try self.device.submitKernelEx(
-                rk.q,
-                rk.k.v6_gemv_a8,
-                .{ (H + 15) / 16, pairs, 1 },
-                .{ 32, 1, 1 },
-                0,
-                std.mem.asBytes(&gv2),
-                null,
-                q_pipe,
-            );
-        } else {
             const use_sk4_2 = (lw.moe.w2.desc0.k_cols >= 1024);
             const use_sk2_2 = (!use_sk4_2 and lw.moe.w2.desc0.k_cols >= 512);
+            const g2_args = abi.Hix2V5GemvA8GroupedArgs{
+                .x_i8_va = rk.scratch.x_i8.va,
+                .x_sc_va = rk.scratch.x_sc.va,
+                .desc_va = lw.moe.w2.descs.va,
+                .groups_va = rk.scratch.cta.va,
+                .num_uniq_va = rk.scratch.ncta.va,
+                .out_va = r_out_va,
+                .out_stride = H,
+                .out_f32 = 0,
+                .use_slc = 1,
+                .x_is_pid = 1,
+            };
             try self.device.submitKernelEx(
                 rk.q,
-                if (use_sk4_2) rk.k.v5_gemv_a8_cta_sk4 else if (use_sk2_2) rk.k.v5_gemv_a8_cta_sk2 else rk.k.v5_gemv_a8,
+                if (use_sk4_2) rk.k.v5_gemv_a8_cta_sk4_grouped else if (use_sk2_2) rk.k.v5_gemv_a8_cta_sk2_grouped else rk.k.v5_gemv_a8_grouped,
                 .{ gr2, pairs, 1 },
                 .{ if (use_sk4_2) @as(u32, 256) else if (use_sk2_2) @as(u32, 128) else 64, 1, 1 },
                 0,
-                std.mem.asBytes(&gv2),
+                std.mem.asBytes(&g2_args),
                 null,
                 q_pipe,
             );
+            try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
+        } else {
+            const gv13 = abi.Hix2V5GemvA8Args{
+                .x_i8_va = rk.scratch.x_i8.va,
+                .x_sc_va = rk.scratch.x_sc.va,
+                .desc_va = lw.moe.w13.descs.va,
+                .router_ids_va = rids_va,
+                .out_va = rk.scratch.gu.va,
+                .m_tokens = pairs,
+                .out_stride = 2 * inter,
+                .expert_mod = n_exp,
+                .x_src_div = w13_x_src_div,
+                .out_f32 = 0,
+                .use_slc = 1,
+            };
+            if (is_v6_moe) {
+                try self.device.submitKernelEx(
+                    rk.q,
+                    rk.k.v6_gemv_a8,
+                    .{ (2 * inter + 15) / 16, pairs, 1 },
+                    .{ 32, 1, 1 },
+                    0,
+                    std.mem.asBytes(&gv13),
+                    null,
+                    q_pipe,
+                );
+            } else {
+                const use_sk4_13 = (lw.moe.w13.desc0.k_cols >= 512);
+                try self.device.submitKernelEx(
+                    rk.q,
+                    if (use_sk4_13) rk.k.v5_gemv_a8_cta_sk4 else rk.k.v5_gemv_a8,
+                    .{ gr13, pairs, 1 },
+                    .{ if (use_sk4_13) @as(u32, 256) else 64, 1, 1 },
+                    0,
+                    std.mem.asBytes(&gv13),
+                    null,
+                    q_pipe,
+                );
+            }
+            try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
+
+            try submitMoeW13SwigluFwht(self, rk, lw, rids_va, pairs, m_tokens, sh_state);
+
+            const gv2 = abi.Hix2V5GemvA8Args{
+                .x_i8_va = rk.scratch.x_i8.va,
+                .x_sc_va = rk.scratch.x_sc.va,
+                .desc_va = lw.moe.w2.descs.va,
+                .router_ids_va = rids_va,
+                .out_va = r_out_va,
+                .m_tokens = pairs,
+                .out_stride = H,
+                .expert_mod = n_exp,
+                .x_src_div = 1,
+                .out_f32 = 0,
+                .use_slc = 1,
+            };
+            if (is_v6_moe) {
+                try self.device.submitKernelEx(
+                    rk.q,
+                    rk.k.v6_gemv_a8,
+                    .{ (H + 15) / 16, pairs, 1 },
+                    .{ 32, 1, 1 },
+                    0,
+                    std.mem.asBytes(&gv2),
+                    null,
+                    q_pipe,
+                );
+            } else {
+                const use_sk4_2 = (lw.moe.w2.desc0.k_cols >= 1024);
+                const use_sk2_2 = (!use_sk4_2 and lw.moe.w2.desc0.k_cols >= 512);
+                try self.device.submitKernelEx(
+                    rk.q,
+                    if (use_sk4_2) rk.k.v5_gemv_a8_cta_sk4 else if (use_sk2_2) rk.k.v5_gemv_a8_cta_sk2 else rk.k.v5_gemv_a8,
+                    .{ gr2, pairs, 1 },
+                    .{ if (use_sk4_2) @as(u32, 256) else if (use_sk2_2) @as(u32, 128) else 64, 1, 1 },
+                    0,
+                    std.mem.asBytes(&gv2),
+                    null,
+                    q_pipe,
+                );
+            }
+            try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
-        try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
     } else {
         const tile_bm: u32 = if (pairs <= n_exp * 12) 16 else 32;
         const sa_opts = if (!early_fwht_w13 and sh_state != null) q_par else q_pipe;
@@ -1505,6 +1593,61 @@ fn submitGdnConvStateCommits(
     }
 }
 
+const BankStateGroup = enum { ple_conv, gdn_conv, gdn_rec, qsa_ring };
+
+const VerifyBankInfo = struct {
+    base_bank: u8,
+    num_banks: u8,
+};
+
+fn resolveVerifyBankVas(
+    rk: Qwen4RankView,
+    slot_idx: usize,
+    verify_opt: ?VerifyBatchOpts,
+    group: BankStateGroup,
+    idx: usize,
+    out_vas: *[8]u64,
+) ?VerifyBankInfo {
+    out_vas.* = @splat(0);
+    const vo = verify_opt orelse return null;
+    if (vo.num_banks < 2 or vo.num_banks > abi.HIX2_QWEN4_VERIFY_BANKS) return null;
+    if (vo.base_bank >= vo.num_banks) return null;
+    const sl = &rk.slots[slot_idx];
+    const ref_sl = &rk.slots[0];
+
+    out_vas[0] = switch (group) {
+        .ple_conv => sl.ple_conv_state[idx].va,
+        .gdn_conv => sl.gdn_conv_state[idx].va,
+        .gdn_rec => sl.gdn_rec_state[idx].va,
+        .qsa_ring => sl.qsa_idx_k_ring[idx].va,
+    };
+
+    var off: usize = 0;
+    if (group != .ple_conv) {
+        for (ref_sl.ple_conv_state) |s| off += std.mem.alignForward(usize, s.size, 256);
+    }
+    if (group == .gdn_rec or group == .qsa_ring) {
+        for (ref_sl.gdn_conv_state) |s| off += std.mem.alignForward(usize, s.size, 256);
+    }
+    if (group == .qsa_ring) {
+        for (ref_sl.gdn_rec_state) |s| off += std.mem.alignForward(usize, s.size, 256);
+    }
+    const group_slices = switch (group) {
+        .ple_conv => ref_sl.ple_conv_state,
+        .gdn_conv => ref_sl.gdn_conv_state,
+        .gdn_rec => ref_sl.gdn_rec_state,
+        .qsa_ring => ref_sl.qsa_idx_k_ring,
+    };
+    for (group_slices[0..idx]) |s| off += std.mem.alignForward(usize, s.size, 256);
+
+    for (1..vo.num_banks) |bi| {
+        const pool_va = vo.snap_pool_vas[rk.rank][bi - 1];
+        if (pool_va == 0) return null;
+        out_vas[bi] = pool_va + off;
+    }
+    return .{ .base_bank = vo.base_bank, .num_banks = vo.num_banks };
+}
+
 pub fn submitLayerPle(
     self: anytype,
     rk: Qwen4RankView,
@@ -1516,6 +1659,7 @@ pub fn submitLayerPle(
     ple_e_stride: usize,
     active_capture: bool,
     graph_cap: ?*types.Qwen4GraphEntry,
+    verify_opt: ?VerifyBatchOpts,
 ) !void {
     const pw = &(lw.ple orelse return);
     const mc = &self.w.mc;
@@ -1555,7 +1699,7 @@ pub fn submitLayerPle(
         break :blk stage_vram_va;
     } else ple_stage_va;
 
-    if (m_tot <= 4 and (ple_dim & 7) == 0 and @as(u64, m_tot) * (ple_dim >> 3) <= 256) {
+    if (m_tot <= 8 and (ple_dim & 7) == 0 and @as(u64, m_tot) * (ple_dim >> 3) <= 256) {
         const pkva = abi.Hix2Qwen4PleKvProjArgs{
             .x_va = ple_e_va,
             .key_w_va = pw.key_proj.va,
@@ -1654,6 +1798,26 @@ pub fn submitLayerPle(
         const max_gy: u32 = @max(@as(u32, 1), (m_i + min_tokens_per_cta - 1) / min_tokens_per_cta);
         const conv_gy: u32 = if (m_i > 16 and m_i > state_len) @min(target_gy, max_gy) else 1;
         const row_off: u64 = @as(u64, self.batch_tok_offs[bi]) * @as(u64, HCH) * 2;
+        var ple_bank_vas: [8]u64 = @splat(0);
+        if (items.len == 1 and conv_gy == 1 and state_len <= 16) {
+            if (resolveVerifyBankVas(rk, it.sl.slot_idx, verify_opt, .ple_conv, lw.ple_idx, &ple_bank_vas)) |vb| {
+                const pca_b = abi.Hix2Qwen4PleConvAddBankedArgs{
+                    .h_io_va = rk.scratch.s.va + row_off,
+                    .gated_va = rk.scratch.ple_gated.va + row_off,
+                    .conv_in_va = rk.scratch.ple_conv_in.va + row_off,
+                    .conv_w_va = pw.conv1d.va,
+                    .conv_state_bank_vas = ple_bank_vas,
+                    .m_tokens = m_i,
+                    .total_dim = HCH,
+                    .kernel_size = mc.ple_conv_kernel_size,
+                    .dilation = conv_dil,
+                    .base_bank = vb.base_bank,
+                    .num_banks = vb.num_banks,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.ple_conv_add_banked, .{ conv_gx, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pca_b), null, q_pipe);
+                continue;
+            }
+        }
         const pca = abi.Hix2Qwen4PleConvAddArgs{
             .h_io_va = rk.scratch.s.va + row_off,
             .gated_va = rk.scratch.ple_gated.va + row_off,
@@ -1683,6 +1847,7 @@ pub fn submitLayerGdn(
     gw: *const types.LayerGdnWeights,
     items: []const types.BatchSeqItem,
     m_tot: u32,
+    verify_opt: ?VerifyBatchOpts,
 ) !void {
     const mc = &self.w.mc;
     const sh = rk.w.sh;
@@ -1781,8 +1946,21 @@ pub fn submitLayerGdn(
     const qkv_proj_va: u64 = if (use_conv2d) rk.scratch.qsa_q_gate.va else rk.scratch.gdn_qkv.va;
 
     if (can_fuse_qkv_conv) {
+        var conv_bank_vas: [8]u64 = @splat(0);
+        const conv_vb = if (items.len == 1 and m_tot <= 4)
+            resolveVerifyBankVas(rk, items[0].sl.slot_idx, verify_opt, .gdn_conv, lw.sub_idx, &conv_bank_vas)
+        else
+            null;
         var conv_vas: [4]u64 = @splat(0);
-        if (items.len > 1) {
+        var batched_slots: u32 = 0;
+        if (conv_vb) |vb| {
+            batched_slots = 2;
+            for (0..m_tot) |ti| {
+                const bi_dst = (@as(usize, vb.base_bank) + ti) % @as(usize, vb.num_banks);
+                conv_vas[ti] = conv_bank_vas[bi_dst];
+            }
+        } else if (items.len > 1) {
+            batched_slots = 1;
             for (items, 0..) |it, bi| {
                 conv_vas[bi] = rk.slots[it.sl.slot_idx].gdn_conv_state[lw.sub_idx].va;
             }
@@ -1801,14 +1979,16 @@ pub fn submitLayerGdn(
             .kernel_size = mc.linear_conv_kernel_dim,
             .update_state = 1,
             .use_slc = 1,
-            .batched_slots = if (items.len > 1) 1 else 0,
+            .batched_slots = batched_slots,
         };
+        const use_m8_conv = (m_tot > 4 and conv_vb == null and items.len == 1);
+        const conv_kern = if (use_m8_conv) rk.k.v5_gemv_a8_cta_sk4_conv_silu_m8 else rk.k.v5_gemv_a8_cta_sk4_conv_silu;
         const g_r_qkv = (gw.qkv.desc0.r_total + 63) / 64;
         if (z_sk) {
             try submitV5DenseMatmul(self, rk, z_i8_va, z_sc_va, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
-            try self.device.submitKernelEx(rk.q, rk.k.v5_gemv_a8_cta_sk4_conv_silu, .{ g_r_qkv, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qkv_conv_args), null, q_par);
+            try self.device.submitKernelEx(rk.q, conv_kern, .{ g_r_qkv, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qkv_conv_args), null, q_par);
         } else {
-            try self.device.submitKernelEx(rk.q, rk.k.v5_gemv_a8_cta_sk4_conv_silu, .{ g_r_qkv, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qkv_conv_args), null, q_pipe);
+            try self.device.submitKernelEx(rk.q, conv_kern, .{ g_r_qkv, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qkv_conv_args), null, q_pipe);
             try submitV5DenseMatmul(self, rk, z_i8_va, z_sc_va, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_par);
         }
         if (gw.z.desc0.rot_out > 1) {
@@ -1849,23 +2029,90 @@ pub fn submitLayerGdn(
                 try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu_2d, .{ conv_gx, conv_gy, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca2d), null, if (bi == 0) gca0_opts else q_par);
             }
         } else {
-            for (items, 0..) |it, bi| {
-                const gca = abi.Hix2Qwen4GdnConvSiluArgs{
-                    .qkv_io_va = rk.scratch.gdn_qkv.va + @as(u64, self.batch_tok_offs[bi]) * @as(u64, c_gdn) * 2,
-                    .conv_w_va = gw.conv1d.va,
-                    .conv_state_io_va = rk.slots[it.sl.slot_idx].gdn_conv_state[lw.sub_idx].va,
-                    .m_tokens = @intCast(it.tokens.len),
-                    .channels = c_gdn,
-                    .kernel_size = mc.linear_conv_kernel_dim,
-                    .update_state = 1,
-                };
-                try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu, .{ c_gdn / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca), null, if (bi == 0) gca0_opts else q_par);
+            var gca_bank_vas: [8]u64 = @splat(0);
+            if (items.len == 1) {
+                if (resolveVerifyBankVas(rk, items[0].sl.slot_idx, verify_opt, .gdn_conv, lw.sub_idx, &gca_bank_vas)) |vb| {
+                    const gca_b = abi.Hix2Qwen4GdnConvSiluBankedArgs{
+                        .qkv_io_va = rk.scratch.gdn_qkv.va,
+                        .conv_w_va = gw.conv1d.va,
+                        .conv_state_bank_vas = gca_bank_vas,
+                        .m_tokens = m_tot,
+                        .channels = c_gdn,
+                        .kernel_size = mc.linear_conv_kernel_dim,
+                        .base_bank = vb.base_bank,
+                        .num_banks = vb.num_banks,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu_banked, .{ c_gdn / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca_b), null, gca0_opts);
+                } else {
+                    for (items, 0..) |it, bi| {
+                        const gca = abi.Hix2Qwen4GdnConvSiluArgs{
+                            .qkv_io_va = rk.scratch.gdn_qkv.va + @as(u64, self.batch_tok_offs[bi]) * @as(u64, c_gdn) * 2,
+                            .conv_w_va = gw.conv1d.va,
+                            .conv_state_io_va = rk.slots[it.sl.slot_idx].gdn_conv_state[lw.sub_idx].va,
+                            .m_tokens = @intCast(it.tokens.len),
+                            .channels = c_gdn,
+                            .kernel_size = mc.linear_conv_kernel_dim,
+                            .update_state = 1,
+                        };
+                        try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu, .{ c_gdn / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca), null, if (bi == 0) gca0_opts else q_par);
+                    }
+                }
+            } else {
+                for (items, 0..) |it, bi| {
+                    const gca = abi.Hix2Qwen4GdnConvSiluArgs{
+                        .qkv_io_va = rk.scratch.gdn_qkv.va + @as(u64, self.batch_tok_offs[bi]) * @as(u64, c_gdn) * 2,
+                        .conv_w_va = gw.conv1d.va,
+                        .conv_state_io_va = rk.slots[it.sl.slot_idx].gdn_conv_state[lw.sub_idx].va,
+                        .m_tokens = @intCast(it.tokens.len),
+                        .channels = c_gdn,
+                        .kernel_size = mc.linear_conv_kernel_dim,
+                        .update_state = 1,
+                    };
+                    try self.device.submitKernelEx(rk.q, rk.k.gdn_conv_silu, .{ c_gdn / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gca), null, if (bi == 0) gca0_opts else q_par);
+                }
             }
         }
     }
 
     const can_fwht_out = (gw.out.desc0.rot_in == 128 and vdim <= 4096 and d_v == 128 and gw.out.desc0.k_cols == vdim);
-    if (can_fwht_out and items.len <= abi.HIX2_QWEN4_GDN_MAX_BATCH and m_tot <= abi.HIX2_QWEN4_GDN_MAX_BATCH and h_v <= 32) {
+    if (can_fwht_out and items.len <= abi.HIX2_QWEN4_GDN_MAX_BATCH and m_tot <= 8 and h_v <= 32) {
+        var rec_bank_vas: [8]u64 = @splat(0);
+        if (items.len == 1) {
+            if (resolveVerifyBankVas(rk, items[0].sl.slot_idx, verify_opt, .gdn_rec, lw.sub_idx, &rec_bank_vas)) |vb| {
+                const rfwa_b = abi.Hix2Qwen4GdnRecNormGateFwhtBankedArgs{
+                    .qkv_va = rk.scratch.gdn_qkv.va,
+                    .a_va = rk.scratch.gdn_a.va,
+                    .b_va = rk.scratch.gdn_b.va,
+                    .a_log_va = gw.a_log.va,
+                    .dt_bias_va = gw.dt_bias.va,
+                    .y_raw_va = rk.scratch.gdn_y_raw.va,
+                    .z_va = rk.scratch.gdn_z.va,
+                    .norm_w_va = gw.norm.va,
+                    .inv_col_scale_va = gw.out.desc0.inv_col_scale_va,
+                    .out_i8_va = rk.scratch.x_i8.va,
+                    .out_sc_va = rk.scratch.x_sc.va,
+                    .arrive_ctr_va = rk.scratch.gdn_arrive_ctr.va,
+                    .state_bank_vas = rec_bank_vas,
+                    .m_tokens = m_tot,
+                    .base_bank = vb.base_bank,
+                    .num_banks = vb.num_banks,
+                    .num_k_heads = h_k,
+                    .num_v_heads = h_v,
+                    .head_dim = d_v,
+                    .output_gate_type = @backingInt(mc.output_gate_type),
+                    .col_off = gw.out.desc0.col_off,
+                    .seed = abi.HIX2_SEED_COL,
+                    .eps = mc.rms_norm_eps,
+                    .q_scale = q_scale_gdn,
+                    .pad = 0,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.gdn_rec_norm_gate_fwht_banked, .{ h_v, 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rfwa_b), null, q_pipe);
+                try submitV5DenseMatmul(self, rk, rk.scratch.x_i8.va, rk.scratch.x_sc.va, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
+                try submitV5Unrot(self, rk, gw.out, rk.scratch.sub_out.va, m_tot, H, false, q_pipe);
+                return;
+            }
+        }
         var state_vas: [abi.HIX2_QWEN4_GDN_MAX_BATCH]u64 = @splat(0);
         var tok_offs: [abi.HIX2_QWEN4_GDN_MAX_BATCH]u32 = @splat(0);
         var m_toks: [abi.HIX2_QWEN4_GDN_MAX_BATCH]u32 = @splat(0);
@@ -2071,24 +2318,67 @@ pub fn submitLayerGdn(
             var phase1_first = true;
             try submitGdnConvStateCommits(self, rk, lw.sub_idx, items, qkv_proj_va, c_gdn, mc.linear_conv_kernel_dim, &phase1_first);
         }
-        const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
-            .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
-            .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
-            .b_va = rk.scratch.gdn_b.va + toff * @as(u64, h_v) * 2,
-            .a_log_va = gw.a_log.va,
-            .dt_bias_va = gw.dt_bias.va,
-            .state_io_va = rk.slots[it.sl.slot_idx].gdn_rec_state[lw.sub_idx].va,
-            .y_raw_va = rk.scratch.gdn_y_raw.va + toff * @as(u64, vdim) * 4,
-            .m_tokens = @intCast(it.tokens.len),
-            .num_k_heads = h_k,
-            .num_v_heads = h_v,
-            .head_dim = d_v,
-            .update_state = 1,
-            .eps = mc.rms_norm_eps,
-            .q_scale = q_scale_gdn,
-            .pad = 0,
-        };
-        try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence, .{ h_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, if (use_conv2d) q_par else q_pipe);
+        var rec_bank_vas: [8]u64 = @splat(0);
+        if (!use_conv2d) {
+            if (resolveVerifyBankVas(rk, it.sl.slot_idx, verify_opt, .gdn_rec, lw.sub_idx, &rec_bank_vas)) |vb| {
+                const gra_b = abi.Hix2Qwen4GdnRecurrenceBankedArgs{
+                    .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
+                    .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
+                    .b_va = rk.scratch.gdn_b.va + toff * @as(u64, h_v) * 2,
+                    .a_log_va = gw.a_log.va,
+                    .dt_bias_va = gw.dt_bias.va,
+                    .y_raw_va = rk.scratch.gdn_y_raw.va + toff * @as(u64, vdim) * 4,
+                    .state_bank_vas = rec_bank_vas,
+                    .m_tokens = @intCast(it.tokens.len),
+                    .base_bank = vb.base_bank,
+                    .num_banks = vb.num_banks,
+                    .num_k_heads = h_k,
+                    .num_v_heads = h_v,
+                    .head_dim = d_v,
+                    .eps = mc.rms_norm_eps,
+                    .q_scale = q_scale_gdn,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence_banked, .{ h_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra_b), null, q_pipe);
+            } else {
+                const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
+                    .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
+                    .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
+                    .b_va = rk.scratch.gdn_b.va + toff * @as(u64, h_v) * 2,
+                    .a_log_va = gw.a_log.va,
+                    .dt_bias_va = gw.dt_bias.va,
+                    .state_io_va = rk.slots[it.sl.slot_idx].gdn_rec_state[lw.sub_idx].va,
+                    .y_raw_va = rk.scratch.gdn_y_raw.va + toff * @as(u64, vdim) * 4,
+                    .m_tokens = @intCast(it.tokens.len),
+                    .num_k_heads = h_k,
+                    .num_v_heads = h_v,
+                    .head_dim = d_v,
+                    .update_state = 1,
+                    .eps = mc.rms_norm_eps,
+                    .q_scale = q_scale_gdn,
+                    .pad = 0,
+                };
+                try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence, .{ h_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, q_pipe);
+            }
+        } else {
+            const gra = abi.Hix2Qwen4GdnRecurrenceArgs{
+                .qkv_va = rk.scratch.gdn_qkv.va + toff * @as(u64, c_gdn) * 2,
+                .a_va = rk.scratch.gdn_a.va + toff * @as(u64, h_v) * 2,
+                .b_va = rk.scratch.gdn_b.va + toff * @as(u64, h_v) * 2,
+                .a_log_va = gw.a_log.va,
+                .dt_bias_va = gw.dt_bias.va,
+                .state_io_va = rk.slots[it.sl.slot_idx].gdn_rec_state[lw.sub_idx].va,
+                .y_raw_va = rk.scratch.gdn_y_raw.va + toff * @as(u64, vdim) * 4,
+                .m_tokens = @intCast(it.tokens.len),
+                .num_k_heads = h_k,
+                .num_v_heads = h_v,
+                .head_dim = d_v,
+                .update_state = 1,
+                .eps = mc.rms_norm_eps,
+                .q_scale = q_scale_gdn,
+                .pad = 0,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.gdn_recurrence, .{ h_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null, q_par);
+        }
     }
 
     if (can_fwht_out) {
@@ -2138,6 +2428,7 @@ pub fn submitLayerQsa(
     m_tot: u32,
     r: usize,
     graph_cap: ?*types.Qwen4GraphEntry,
+    verify_opt: ?VerifyBatchOpts,
 ) !void {
     const mc = &self.w.mc;
     const sh = rk.w.sh;
@@ -2179,16 +2470,23 @@ pub fn submitLayerQsa(
         .{ .x_i8_va = v_i8_va, .x_sc_va = v_sc_va, .vh = qw.v, .out_va = rk.scratch.qsa_v.va, .out_stride = h_kv * D },
     }, q_pipe);
 
+    var qsa_ring_banks: [8]u64 = @splat(0);
+    const qsa_ring_vb = if (items.len == 1 and i_comp <= 16)
+        resolveVerifyBankVas(rk, items[0].sl.slot_idx, verify_opt, .qsa_ring, lw.sub_idx, &qsa_ring_banks)
+    else
+        null;
+
     for (items, 0..) |it, bi| {
         const toff: u64 = self.batch_tok_offs[bi];
         const len_i: u32 = @intCast(it.tokens.len);
         const r_sl = &rk.slots[it.sl.slot_idx];
+        const ring_read_va = if (qsa_ring_vb) |vb| qsa_ring_banks[vb.base_bank] else r_sl.qsa_idx_k_ring[lw.sub_idx].va;
         const ipa = abi.Hix2Qwen4QsaIdxPrepArgs{
             .qk_idx_va = rk.scratch.qsa_idx_qk.va + toff * @as(u64, (i_h + 1) * i_d) * 2,
             .q_ln_w_va = qw.idx_q_ln.va,
             .k_ln_w_va = qw.idx_k_ln.va,
             .q_out_va = rk.scratch.qsa_idx_q.va + toff * @as(u64, i_h * i_d) * 2,
-            .k_raw_ring_va = r_sl.qsa_idx_k_ring[lw.sub_idx].va,
+            .k_raw_ring_va = ring_read_va,
             .k_comp_va = r_sl.qsa_idx_k_comp[lw.sub_idx].va,
             .m_tokens = len_i,
             .pos_start = it.pos_start,
@@ -2228,6 +2526,24 @@ pub fn submitLayerQsa(
         const toff: u64 = self.batch_tok_offs[bi];
         const len_i: u32 = @intCast(it.tokens.len);
         const r_sl = &rk.slots[it.sl.slot_idx];
+        if (qsa_ring_vb) |vb| {
+            const rc_b = abi.Hix2Qwen4QsaIdxRingCommitBankedArgs{
+                .qk_idx_va = rk.scratch.qsa_idx_qk.va + toff * @as(u64, (i_h + 1) * i_d) * 2,
+                .ring_vas = qsa_ring_banks,
+                .m_tokens = len_i,
+                .pos_start = it.pos_start,
+                .idx_n_heads = i_h,
+                .idx_head_dim = i_d,
+                .compress_ratio = i_comp,
+                .base_bank = vb.base_bank,
+                .num_banks = vb.num_banks,
+                .pad = 0,
+            };
+            try self.device.submitKernelEx(rk.q, rk.k.qsa_idx_ring_commit_banked, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rc_b), null, if (q3_first and first_rc) q_pipe else q_par);
+            first_rc = false;
+            if (graph_cap) |gc| try gc.graph.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaIdxRingCommitBankedArgs, "pos_start"), .pos_u32);
+            continue;
+        }
         if (len_i > 4 and graph_cap == null and ((it.pos_start + len_i) % i_comp) == 0) {
             continue;
         }
@@ -3443,6 +3759,9 @@ pub const VerifyBatchOpts = struct {
     tp_val_vas: [abi.HIX2_TP_MAX_WORLD]u64,
     tp_idx_vas: [abi.HIX2_TP_MAX_WORLD]u64,
     need_full_logits: bool = false,
+    base_bank: u8 = 0,
+    num_banks: u8 = 0,
+    snap_pool_vas: [abi.HIX2_TP_MAX_WORLD][3]u64 = @splat(.{ 0, 0, 0 }),
 };
 
 pub fn forwardBatch(
@@ -3689,7 +4008,7 @@ fn forwardBatchImpl(
             break :blk true;
         }) or
         (verify_opt != null and !verify_opt.?.need_full_logits and items.len == 1 and
-        items[0].tokens.len >= 2 and items[0].tokens.len <= 4 and
+        items[0].tokens.len >= 2 and items[0].tokens.len <= 8 and
         items[0].sl.slot_idx < 256 and items[0].sl.rope_delta == 0 and items[0].sl.mrope_pos.len == 0));
     const io_slot: u8 = if (can_use_graph) 0 else self.step_io_slot;
     if (!can_use_graph) self.step_io_slot ^= 1;
@@ -3821,6 +4140,7 @@ fn forwardBatchImpl(
             .n_seqs = @intCast(items.len),
             .m_tokens = if (verify_opt != null) @intCast(items[0].tokens.len) else 1,
             .is_verify = if (verify_opt != null) 1 else 0,
+            .base_bank = if (verify_opt) |vo| if (vo.num_banks > 0) vo.base_bank else 0 else 0,
             .ple_mode = ple_mode,
         };
         const rk0_g = self.rankAt(0);
@@ -3997,7 +4317,7 @@ fn forwardBatchImpl(
             for (0..w) |r| {
                 const rk = self.rankAt(r);
                 const lw = &rk.w.layers[l];
-                try submitLayerPle(self, rk, lw, items, m_tot, ple_async_active, ple_buf_used, ple_e_stride, active_capture, if (active_capture) tp_entries[r] else null);
+                try submitLayerPle(self, rk, lw, items, m_tot, ple_async_active, ple_buf_used, ple_e_stride, active_capture, if (active_capture) tp_entries[r] else null, verify_opt);
                 try submitHcSublayerIn(self, rk, lw.attn_hc, m_tot, cur_s_hat_ready);
                 if (r == 0) {
                     if (emit_phase) {
@@ -4009,8 +4329,8 @@ fn forwardBatchImpl(
                     }
                 }
                 switch (lw.attn) {
-                    .gdn => |*gw| try submitLayerGdn(self, rk, lw, gw, items, m_tot),
-                    .qsa => |*qw| try submitLayerQsa(self, rk, lw, qw, items, m_tot, r, if (active_capture) tp_entries[r] else null),
+                    .gdn => |*gw| try submitLayerGdn(self, rk, lw, gw, items, m_tot, verify_opt),
+                    .qsa => |*qw| try submitLayerQsa(self, rk, lw, qw, items, m_tot, r, if (active_capture) tp_entries[r] else null, verify_opt),
                 }
                 if (r == 0) {
                     const p_id: prof_mod.PhaseId = if (lw.attn == .gdn) .gdn else .qsa;

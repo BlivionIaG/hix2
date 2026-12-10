@@ -292,6 +292,26 @@ struct Hix2V5GemvA8ConvSiluArgs {
     uint32_t batched_slots;
 };
 
+struct Hix2MoeUniqueGroup {
+    uint32_t eid;
+    uint32_t count;      /* 1 .. 8 */
+    uint8_t xrow[8];     /* source token row (pid / top_k) */
+    uint8_t out_pid[8];  /* output pair index pid */
+};
+
+struct Hix2V5GemvA8GroupedArgs {
+    uint64_t x_i8_va;
+    uint64_t x_sc_va;
+    uint64_t desc_va;
+    uint64_t groups_va;   /* Hix2MoeUniqueGroup[pairs] */
+    uint64_t num_uniq_va; /* uint32_t[1] */
+    uint64_t out_va;
+    uint32_t out_stride;
+    uint32_t out_f32;
+    uint32_t use_slc;
+    uint32_t x_is_pid;    /* 0 = use grp.xrow[m], 1 = use grp.out_pid[m] */
+};
+
 /* -------------------------------------------------------------------------
  * HI2 v6.0 (hi2v6) ABI (16x16 tiles, 33 u24_trellis/plain codecs, outer_svh)
  * ------------------------------------------------------------------------- */
@@ -335,6 +355,8 @@ struct Hix2V6MulRowScaleArgs {
 }
 
 static_assert(sizeof(struct Hix2V5GemvA8ConvSiluArgs) == 96, "Hix2V5GemvA8ConvSiluArgs size");
+static_assert(sizeof(struct Hix2MoeUniqueGroup) == 24, "Hix2MoeUniqueGroup size");
+static_assert(sizeof(struct Hix2V5GemvA8GroupedArgs) == 64, "Hix2V5GemvA8GroupedArgs size");
 static_assert(sizeof(struct Hix2Hi2V6Desc) == 88, "Hix2Hi2V6Desc size");
 static_assert(sizeof(struct Hix2V6MulRowScaleArgs) == 32, "Hix2V6MulRowScaleArgs size");
 #endif

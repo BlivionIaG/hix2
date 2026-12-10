@@ -312,6 +312,32 @@ fn buildAllHipModulesForArch(
             .require_insns = &.{ "v_perm_b32", DOT4_I8, "global_load_.*slc" },
         },
         .{
+            .name = "hix2_v5_gemv_a8_grouped",
+            .max_vgprs = "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8, "global_load_.*slc" },
+            .forbid_insns = &.{"ds_write|ds_read"},
+        },
+        .{
+            .name = "hix2_v5_gemv_a8_cta_sk2_grouped",
+            .max_vgprs = "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8, "global_load_.*slc" },
+        },
+        .{
+            .name = "hix2_v5_gemv_a8_cta_sk4_grouped",
+            .max_vgprs = "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8, "global_load_.*slc" },
+        },
+        .{
+            .name = "hix2_v5_gemv_a8_cta_sk4_m8",
+            .max_vgprs = "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8, "global_load_.*slc" },
+        },
+        .{
+            .name = "hix2_v5_gemv_a8_cta_sk4_conv_silu_m8",
+            .max_vgprs = "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8, "global_load_.*slc" },
+        },
+        .{
             .name = "hix2_v5_gemm_a8",
             .max_vgprs = "192",
             .require_insns = if (is_rdna3) &.{ "v_perm_b32", WMMA_IU8 } else &.{ "v_perm_b32", DOT4_I8 },
@@ -435,19 +461,23 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_qwen4_ple_gate_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_ple_conv_add_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_ple_conv_update_state_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_ple_conv_add_banked_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_ple_kv_proj_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4_gdn.hip", "qwen4_gdn", isa_audit_step, &.{
         .{ .name = "hix2_qwen4_gdn_conv_silu_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_gdn_conv_silu_banked_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_conv_silu_2d_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_conv_state_commit_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_step_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_recurrence_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_recurrence_batched_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_gdn_recurrence_banked_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_norm_gate_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_norm_gate_fwht_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_rec_norm_gate_fwht_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_gdn_rec_norm_gate_fwht_banked_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_chunk_prep_16_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_chunk_prep_32_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_chunk_scan_16_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
@@ -459,6 +489,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_qwen4_qsa_idx_prep_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_idx_prep_prefill_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_idx_ring_commit_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_qsa_idx_ring_commit_banked_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_idx_topk", .max_vgprs = "64", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_idx_score_gemm", .max_vgprs = if (is_rdna3) "128" else "96", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_idx_topk_select", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
@@ -487,6 +518,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_qwen4_moe_sort_hist", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_moe_sort_scatter", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_moe_sort_tiles_1cta", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_moe_group_small_m", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{
             .name = "hix2_qwen4_moe_unrot_swiglu_fwht_i8",
             .max_vgprs = "64",
