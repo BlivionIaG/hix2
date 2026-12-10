@@ -191,7 +191,7 @@ pub fn addDFlash2VramEstimate(
     const aux_bytes = eff_chunk * @as(u64, df_cfg.num_target_layers) * @as(u64, df_cfg.hidden_size) * 2;
     const verify_logits_bytes = @as(u64, df_cfg.block_size) * @as(u64, sh.vocab_local) * 4;
     const draft_logits_bytes = @as(u64, df_cfg.numDraftTokens()) * @as(u64, sh.vocab_local) * 4;
-    const snap_and_scratch_bytes: u64 = 76 * 1024 * 1024;
+    const snap_and_scratch_bytes: u64 = 456 * 1024 * 1024;
     est.scratch_bytes += aux_bytes + verify_logits_bytes + draft_logits_bytes + snap_and_scratch_bytes;
 }
 

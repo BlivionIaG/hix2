@@ -1809,6 +1809,7 @@ pub const Qwen4Engine = struct {
         if (sl.history.items.len < sl.processed_pos) return;
         const rt = if (self.radix) |*r| r else return;
         const kp = if (self.kv_pager) |*k| k else return;
+        if (self.dflash2) |*df| try df.syncSlotBankToLive(self, sl.slot_idx);
 
         const prefix_toks = sl.history.items[0..sl.processed_pos];
         const existing = rt.matchPrefix(prefix_toks);

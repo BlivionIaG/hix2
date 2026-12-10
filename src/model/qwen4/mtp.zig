@@ -2155,7 +2155,7 @@ pub const MtpRuntime = struct {
                 mc.indexer_compress_ratio <= 16);
 
             var base_bank: u8 = 0;
-            var snap_pool_vas: [abi.HIX2_TP_MAX_WORLD][3]u64 = @splat(.{ 0, 0, 0 });
+            var snap_pool_vas: [abi.HIX2_TP_MAX_WORLD][7]u64 = @splat(@splat(0));
             if (use_banked_verify) {
                 if (self.active_bank_slot) |abs| {
                     if (abs != sl.slot_idx) {
@@ -2167,7 +2167,7 @@ pub const MtpRuntime = struct {
                 prof_bb = base_bank;
                 for (0..w) |r| {
                     const rr = &self.ranks[r];
-                    snap_pool_vas[r] = .{ rr.snap_pool.va, rr.snap_pool_b2.va, rr.snap_pool_b3.va };
+                    snap_pool_vas[r] = .{ rr.snap_pool.va, rr.snap_pool_b2.va, rr.snap_pool_b3.va, 0, 0, 0, 0 };
                 }
             } else {
                 try self.syncSlotBankToLive(engine, sl.slot_idx);

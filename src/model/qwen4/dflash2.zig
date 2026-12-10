@@ -17,6 +17,8 @@ const q_par = types.q_par;
 pub const MAX_DFLASH2_DRAFT: usize = 7;
 pub const MAX_DFLASH2_VERIFY: usize = MAX_DFLASH2_DRAFT + 1;
 pub const MAX_TOPK: usize = 16;
+const NUM_VERIFY_BANKS: usize = MAX_DFLASH2_VERIFY;
+const NUM_BANK_POOLS: usize = NUM_VERIFY_BANKS - 1;
 const SNAP_COPY_CHUNK_BYTES: usize = 256 * 1024;
 
 pub const DFlash2SlotState = struct {
@@ -68,7 +70,7 @@ pub const DFlash2RankRuntime = struct {
     verify_tp_idx: arena_mod.VramSlice,
     verify_argmax_val: arena_mod.VramSlice,
     verify_argmax_idx: arena_mod.VramSlice,
-    snap_pool: arena_mod.VramSlice,
+    snap_pools: [NUM_BANK_POOLS]arena_mod.VramSlice,
     snap_descs_buf: hal.GpuBuf,
     snap_descs_host: []abi.Hix2BatchCopyDesc,
     verify_preds_host: hal.GpuBuf,
@@ -181,7 +183,7 @@ pub const DFlash2RankRuntime = struct {
             0;
 
         var arena_bytes: usize = 64 * 1024 + kv_arena_bytes +
-            std.mem.alignForward(usize, @max(fixed_snap_stride, 64), 256) + 256;
+            NUM_BANK_POOLS * (std.mem.alignForward(usize, @max(fixed_snap_stride, 64), 256) + 256);
         const common_sz = [_]usize{
             sz_aux,
             sz_vfh,
@@ -237,7 +239,7 @@ pub const DFlash2RankRuntime = struct {
             .verify_tp_idx = undefined,
             .verify_argmax_val = undefined,
             .verify_argmax_idx = undefined,
-            .snap_pool = undefined,
+            .snap_pools = undefined,
             .snap_descs_buf = undefined,
             .snap_descs_host = undefined,
             .verify_preds_host = undefined,
@@ -258,7 +260,9 @@ pub const DFlash2RankRuntime = struct {
         self.verify_tp_idx = try self.arena.alloc(@max(sz_vpreds, 64), 256);
         self.verify_argmax_val = try self.arena.alloc(@max(sz_vargmax, 64), 256);
         self.verify_argmax_idx = try self.arena.alloc(@max(sz_vargmax, 64), 256);
-        self.snap_pool = try self.arena.alloc(@max(fixed_snap_stride, 64), 256);
+        for (0..NUM_BANK_POOLS) |bi| {
+            self.snap_pools[bi] = try self.arena.alloc(@max(fixed_snap_stride, 64), 256);
+        }
         self.draft_logits_f32 = try self.arena.alloc(@max(sz_dlogits, 64), 256);
         self.topk_part_val = try self.arena.alloc(@max(sz_tpart, 64), 256);
         self.topk_part_idx = try self.arena.alloc(@max(sz_tpart, 64), 256);
@@ -328,15 +332,18 @@ pub const DFlash2RankRuntime = struct {
         self.arena.deinit(device);
     }
 
-    pub fn submitTargetStateCopy(
+    pub fn submitBankStateCopy(
         self: *DFlash2RankRuntime,
         device: hal.DeviceHAL,
         q: hal.QueueHandle,
         batch_copy_u32: hal.KernelDesc,
         sl: *const types.Qwen4SeqSlot,
+        bank: u8,
         is_save: bool,
         opts: hal.DispatchOpts,
     ) !void {
+        if (bank == 0 or bank > NUM_BANK_POOLS) return;
+        const pool_va = self.snap_pools[bank - 1].va;
         var n_descs: usize = 0;
         var off: usize = 0;
         const fixed_groups = [_][]const arena_mod.VramSlice{
@@ -348,7 +355,7 @@ pub const DFlash2RankRuntime = struct {
         for (fixed_groups) |arr| {
             for (arr) |s| {
                 if (s.size > 0) {
-                    const snap_va = self.snap_pool.va + off;
+                    const snap_va = pool_va + off;
                     var chunk_off: usize = 0;
                     while (chunk_off < s.size) {
                         const chunk_bytes = @min(SNAP_COPY_CHUNK_BYTES, s.size - chunk_off);
@@ -392,6 +399,8 @@ pub const DFlash2Runtime = struct {
     prng_state: u64 = 0xD71A_5420_91C3_4E55,
     prof_dflash2: bool = false,
     force_k0_ref: bool = false,
+    active_bank_slot: ?usize = null,
+    active_bank: u8 = 0,
 
     pub fn init(allocator: std.mem.Allocator, engine: anytype, model_spec: []const u8) !DFlash2Runtime {
         const mc = &engine.w.mc;
@@ -464,9 +473,45 @@ pub const DFlash2Runtime = struct {
     }
 
     pub fn resetSlot(self: *DFlash2Runtime, sl_idx: usize) void {
+        if (self.active_bank_slot) |abs| {
+            if (abs == sl_idx) {
+                self.active_bank_slot = null;
+                self.active_bank = 0;
+            }
+        }
         if (sl_idx < self.slots.len) {
             self.slots[sl_idx].reset();
             if (self.ranks[0].kv_pager) |*kp| kp.freeSequence(sl_idx);
+        }
+    }
+
+    pub fn syncSlotBankToLive(self: *DFlash2Runtime, engine: anytype, sl_idx: usize) !void {
+        if (self.active_bank_slot) |abs| {
+            if (abs == sl_idx and self.active_bank != 0) {
+                engine.stopMegaWorker();
+                engine.stopVerifyMegaWorker();
+                const bank = self.active_bank;
+                const w: usize = @intCast(engine.tp_world);
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
+                    const rr = &self.ranks[r];
+                    try rr.submitBankStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl_idx], bank, false, q_pipe);
+                    try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+                }
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
+                    try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                }
+                self.active_bank = 0;
+            }
+        }
+    }
+
+    pub fn syncAllDirtyBankToLive(self: *DFlash2Runtime, engine: anytype) !void {
+        if (self.active_bank_slot) |abs| {
+            if (self.active_bank != 0) {
+                try self.syncSlotBankToLive(engine, abs);
+            }
         }
     }
 
@@ -624,6 +669,12 @@ pub const DFlash2Runtime = struct {
     ) !void {
         const ds = &self.slots[sl.slot_idx];
         if (ds.last_req_id != sl.req_id) {
+            if (self.active_bank_slot) |abs| {
+                if (abs == sl.slot_idx) {
+                    self.active_bank_slot = null;
+                    self.active_bank = 0;
+                }
+            }
             ds.last_req_id = sl.req_id;
             ds.sched.resetForRequest();
             ds.reset();
@@ -1213,11 +1264,40 @@ pub const DFlash2Runtime = struct {
             try engine.ensureRangeAllRanks(sl.slot_idx, pos_before, ver_n);
         }
 
-        // Snapshot target non-KV slot state before batched verify.
-        for (0..w) |r| {
-            const rk = engine.rankAt(r);
-            const rr = &self.ranks[r];
-            try rr.submitTargetStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], true, q_pipe);
+        const mc = &engine.w.mc;
+        const use_banked_verify: bool = (ver_n <= NUM_VERIFY_BANKS and
+            engine.w.expert_pager == null and
+            engine.qsa_ws == null and
+            sl.mrope_pos.len == 0 and
+            sl.vis_emb.len == 0 and
+            sl.rope_delta == 0 and
+            (engine.w.num_ple_layers == 0 or (mc.ple_conv_kernel_size -| 1) * @max(@as(u32, 1), mc.ngram_size) <= 16) and
+            mc.indexer_compress_ratio <= 16);
+
+        var base_bank: u8 = 0;
+        var snap_pool_vas: [abi.HIX2_TP_MAX_WORLD][7]u64 = @splat(@splat(0));
+        if (use_banked_verify) {
+            if (self.active_bank_slot) |abs| {
+                if (abs != sl.slot_idx) {
+                    try self.syncSlotBankToLive(engine, abs);
+                }
+            }
+            self.active_bank_slot = sl.slot_idx;
+            base_bank = self.active_bank;
+            for (0..w) |r| {
+                const rr = &self.ranks[r];
+                for (0..NUM_BANK_POOLS) |bi| {
+                    snap_pool_vas[r][bi] = rr.snap_pools[bi].va;
+                }
+            }
+        } else {
+            try self.syncSlotBankToLive(engine, sl.slot_idx);
+            // Snapshot target non-KV slot state before batched verify.
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                const rr = &self.ranks[r];
+                try rr.submitBankStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], 1, true, q_pipe);
+            }
         }
 
         var ver_in: [MAX_DFLASH2_VERIFY]u32 = undefined;
@@ -1263,6 +1343,9 @@ pub const DFlash2Runtime = struct {
             .argmax_part_idx_vas = v_ap_idx_vas,
             .tp_val_vas = v_tp_val_vas,
             .tp_idx_vas = v_tp_idx_vas,
+            .base_bank = base_bank,
+            .num_banks = if (use_banked_verify) NUM_VERIFY_BANKS else 0,
+            .snap_pool_vas = snap_pool_vas,
         });
         const t_after_verify = if (self.prof_dflash2) util.common.nowNs() else 0;
 
@@ -1318,12 +1401,17 @@ pub const DFlash2Runtime = struct {
         if (engine.prof) |p| p.onSpecStep(sl.req_id, k_draft, n_accepted);
         ds.sched.observe(@intCast(n_accepted), @intCast(k_draft));
 
-        if (commit_n < ver_n) {
+        if (use_banked_verify) {
+            if (commit_n < ver_n) {
+                engine.truncateSequenceAllRanks(sl.slot_idx, pos_before + commit_n);
+            }
+            self.active_bank = @intCast((@as(u16, base_bank) + @as(u16, @intCast(n_accepted))) % NUM_VERIFY_BANKS);
+        } else if (commit_n < ver_n) {
             sl.history.items.len = orig_hist_len + n_accepted;
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 const rr = &self.ranks[r];
-                try rr.submitTargetStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], false, q_pipe);
+                try rr.submitBankStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[sl.slot_idx], 1, false, q_pipe);
                 try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
             }
             for (0..w) |r| {
