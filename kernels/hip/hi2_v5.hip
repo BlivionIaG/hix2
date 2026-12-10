@@ -1094,8 +1094,28 @@ template <bool SPLIT_K, int BM = 32, bool USE_SLC = false>
 __device__ __forceinline__ void v5_gemm_a8_impl(Hix2V5GemmA8Args args) {
     static_assert(BM == 16 || BM == 32 || BM == 64, "BM must be 16, 32, or 64");
     const bool is_routed = (args.cta_info_va != 0ull);
-    const uint32_t bx = static_cast<uint32_t>(blockIdx.x);
-    const uint32_t by = static_cast<uint32_t>(blockIdx.y);
+    uint32_t bx = static_cast<uint32_t>(blockIdx.x);
+    uint32_t by = static_cast<uint32_t>(blockIdx.y);
+#if defined(HIX2_RDNA3)
+    if (!is_routed) {
+        constexpr uint32_t kRastM = 4u;
+        const uint32_t gx = static_cast<uint32_t>(gridDim.x);
+        const uint32_t gy = static_cast<uint32_t>(gridDim.y);
+        if (gx > kRastM && gy > 1u) {
+            const uint32_t lin = by * gx + bx;
+            const uint32_t per_grp = kRastM * gy;
+            const uint32_t grp = lin / per_grp;
+            const uint32_t in_grp = lin - grp * per_grp;
+            const uint32_t m_grp = grp * kRastM;
+            const uint32_t m_rem = gx - m_grp;
+            const uint32_t m_width = (m_rem < kRastM) ? m_rem : kRastM;
+            const uint32_t n_idx = in_grp / m_width;
+            const uint32_t m_off = in_grp - n_idx * m_width;
+            bx = m_grp + m_off;
+            by = (grp & 1u) ? (gy - 1u - n_idx) : n_idx;
+        }
+    }
+#endif
 
     int32_t ci_start = 0;
     int32_t ci_count = 0;

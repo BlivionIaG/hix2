@@ -517,7 +517,7 @@ __device__ __forceinline__ void hix2_hc_up_gate_mix_tiled_run(
     const int wave = tid >> 5;
     const int lane = tid & 31;
     const int l16 = lane & 15;
-    const int wm = wave / P::MWAVES;
+    const int wm = wave / P::NWAVES;
     const int wn = wave % P::NWAVES;
     constexpr int WM = P::WM;
     constexpr int WN = P::WN;

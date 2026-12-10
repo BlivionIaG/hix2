@@ -3,11 +3,19 @@
 #include "hix2_wmma.h"
 #include "hix2_dense_gemm.h"
 
+#if defined(HIX2_RDNA3)
+using D128x128  = hix2_gemm_detail::GemmDesign<128, 128, 32, 8, 16, 2, 0, 8, true, 1>;
+using D64x128   = hix2_gemm_detail::GemmDesign<64, 128, 64, 8, 8, 2, 0, 8, true, 0>;
+using D64x128Sk = hix2_gemm_detail::GemmDesign<64, 128, 32, 8, 8, 2, 0, 8, true, 1, 2>;
+using D64x64    = hix2_gemm_detail::GemmDesign<64, 64, 64, 8, 4, 2, 0, 8, true, 0, 1>;
+using D32x64    = hix2_gemm_detail::GemmDesign<32, 64, 64, 4, 4, 2, 0, 4, true, 0, 1>;
+#else
 using D128x128  = hix2_gemm_detail::GemmDesign<128, 128, 32, 8, 16, 2, 0, 8, true, 1>;
 using D64x128   = hix2_gemm_detail::GemmDesign<64, 128, 64, 8, 8, 2, 0, 0, true, 0>;
 using D64x128Sk = hix2_gemm_detail::GemmDesign<64, 128, 32, 8, 8, 2, 0, 0, true, 1, 2>;
 using D64x64    = hix2_gemm_detail::GemmDesign<64, 64, 64, 8, 4, 2, 0, 0, true, 0, 1>;
 using D32x64    = hix2_gemm_detail::GemmDesign<32, 64, 64, 4, 4, 2, 0, 0, true, 0, 1>;
+#endif
 
 template <class P, bool SplitK = false>
 __device__ __forceinline__ void dense_gemm_impl(const Hix2DenseGemmArgs& p) {

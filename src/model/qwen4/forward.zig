@@ -739,7 +739,8 @@ pub fn submitRoutedMoe(
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
 
-        const use_grouped = (m_tokens >= 5 and !is_v6_moe and pairs > 0 and pairs <= 64 and
+        const use_grouped = ((m_tokens >= 5 or (m_tokens >= 2 and self.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000)) and
+            !is_v6_moe and pairs > 0 and pairs <= 64 and
             rk.scratch.cta.size >= pairs * @sizeOf(abi.Hix2MoeUniqueGroup));
 
         if (use_grouped) {
