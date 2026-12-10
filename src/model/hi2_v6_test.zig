@@ -319,7 +319,8 @@ fn runV6DenseCase(
                 .out_f32 = if (out_f32) 1 else 0,
                 .split_k = 0,
             };
-            try device.submitKernel(q, kern, .{ (m_tokens + bm - 1) / bm, (r_total + 63) / 64, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
+            const v6_nt: u32 = if (device.gfxTarget(0) >= 110000) 128 else 64;
+            try device.submitKernel(q, kern, .{ (m_tokens + bm - 1) / bm, (r_total + 63) / 64, 1 }, .{ v6_nt, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
             try device.waitSignal(q, sig, 5_000_000_000);
         },
     }
@@ -569,7 +570,8 @@ fn runV6MoeCase(
             .out_f32 = 0,
             .split_k = 0,
         };
-        try device.submitKernel(q, kern, .{ num_ctas_host[0], (r_total + 63) / 64, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
+        const v6_nt: u32 = if (device.gfxTarget(0) >= 110000) 128 else 64;
+        try device.submitKernel(q, kern, .{ num_ctas_host[0], (r_total + 63) / 64, 1 }, .{ v6_nt, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
         try device.waitSignal(q, sig, 5_000_000_000);
     }
 

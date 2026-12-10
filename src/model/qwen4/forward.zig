@@ -288,7 +288,8 @@ pub fn submitV5DenseMatmulGroup(
                     .split_k = 1,
                 };
                 const kern = if (use_bm16) rk.k.v6_gemm_a8_bm16 else rk.k.v6_gemm_a8;
-                try self.device.submitKernelEx(rk.q, kern, .{ gx, g_r, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&mm_args), null, opts);
+                const v6_nt: u32 = if (self.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) 128 else 64;
+                try self.device.submitKernelEx(rk.q, kern, .{ gx, g_r, 1 }, .{ v6_nt, 1, 1 }, 0, std.mem.asBytes(&mm_args), null, opts);
             }
             continue;
         }
@@ -948,7 +949,10 @@ pub fn submitRoutedMoe(
             (if (tile_bm == 16) rk.k.v5_gemm_a8_bm16 else rk.k.v5_gemm_a8);
         const moe_gy13: u32 = if (is_v6_moe) gr13 else (gr13 + 3) / 4;
         const moe_gy2: u32 = if (is_v6_moe) gr2 else (gr2 + 3) / 4;
-        const moe_nt: u32 = if (is_v6_moe) 64 else 128;
+        const moe_nt: u32 = if (is_v6_moe)
+            (if (self.device.gfxTarget(@intCast(rk.dev_idx)) >= 110000) @as(u32, 128) else 64)
+        else
+            128;
 
         const mm1 = abi.Hix2V5GemmA8Args{
             .x_i8_va = rk.scratch.x_i8.va,
