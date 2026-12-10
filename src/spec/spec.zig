@@ -321,6 +321,79 @@ pub fn verifyStochasticFilteredWithScratch(
     return .{ .n_accepted = k, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
 }
 
+/// Lossless stochastic speculative verification when each draft position has a per-step
+/// sparse candidate list (`cand_ids[i, 0..cand_k]`, `realized_scores[i, 0..cand_k]`,
+/// as in DFlash2's path-conditioned candidate selector).
+pub fn verifyStochasticSparseTopKWithScratch(
+    allocator: std.mem.Allocator,
+    vs: *VerifyScratch,
+    draft_tokens: []const u32,
+    cand_ids: []const u32,
+    realized_scores: []const f32,
+    cand_k: usize,
+    target_logits_f32: []const f32,
+    vocab_size: usize,
+    softcap: f32,
+    temp: f64,
+    top_k: u32,
+    top_p: f64,
+    rng_state: *u64,
+) !VerifyResult {
+    const k = draft_tokens.len;
+    std.debug.assert(cand_k > 0 and cand_k <= 64);
+    std.debug.assert(cand_ids.len == k * cand_k);
+    std.debug.assert(realized_scores.len == k * cand_k);
+    std.debug.assert(target_logits_f32.len == (k + 1) * vocab_size);
+
+    try vs.ensure(allocator, vocab_size);
+    const p = vs.p[0..vocab_size];
+    const q = vs.q[0..vocab_size];
+    const t_row = vs.t_row[0..vocab_size];
+    const tmp_idx = vs.tmp_idx[0..vocab_size];
+    var q_sparse: [64]f64 = undefined;
+    var q_idx: [64]usize = undefined;
+
+    for (0..k) |i| {
+        fillSoftcappedRow(target_logits_f32[i * vocab_size ..][0..vocab_size], t_row, softcap);
+        softmaxTempF64(t_row, temp, p);
+        applyTopKTopP(p, top_k, top_p, tmp_idx);
+
+        const c_row = cand_ids[i * cand_k ..][0..cand_k];
+        const s_row = realized_scores[i * cand_k ..][0..cand_k];
+        softmaxTempF64(s_row, temp, q_sparse[0..cand_k]);
+        applyTopKTopP(q_sparse[0..cand_k], top_k, top_p, q_idx[0..cand_k]);
+
+        const dt = draft_tokens[i];
+        const pv = p[dt];
+        var qv: f64 = 0.0;
+        for (c_row, 0..) |cid, j| {
+            if (cid == dt) qv += q_sparse[j];
+        }
+        const r = nextRandU01(rng_state);
+        if (qv > 0.0 and r * qv < pv) continue;
+
+        @memcpy(q, p);
+        for (c_row, 0..) |cid, j| {
+            if (cid < vocab_size) {
+                q[cid] = @max(0.0, q[cid] - q_sparse[j]);
+            }
+        }
+        var res_sum: f64 = 0.0;
+        for (0..vocab_size) |v| res_sum += q[v];
+        if (res_sum > 0.0) {
+            const inv = 1.0 / res_sum;
+            for (0..vocab_size) |v| p[v] = q[v] * inv;
+            return .{ .n_accepted = i, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
+        }
+        return .{ .n_accepted = i, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
+    }
+
+    fillSoftcappedRow(target_logits_f32[k * vocab_size ..][0..vocab_size], t_row, softcap);
+    softmaxTempF64(t_row, temp, p);
+    applyTopKTopP(p, top_k, top_p, tmp_idx);
+    return .{ .n_accepted = k, .bonus_or_fix_tok = sampleCategorical(p, rng_state) };
+}
+
 /// Lossless stochastic speculative verification when draft logits are full-vocab f32
 /// (e.g. Qwen4 MTP sharing the target f32 LM head).
 pub fn verifyStochasticF32WithScratch(
@@ -563,4 +636,38 @@ test "spec verifyGreedy and verifyStochasticF32WithScratch preserve target distr
         tvd += 0.5 * @abs(emp - p_exact[v]);
     }
     try std.testing.expect(tvd < 0.015);
+
+    // Sparse per-step candidate verification preserves exact target distribution too.
+    const cand_ids = [_]u32{ 1, 0, 2 };
+    const sparse_scores = [_]f32{ 1.4, 0.1, -0.2 };
+    var q_sp: [3]f64 = undefined;
+    softmaxTempF64(&sparse_scores, 1.0, &q_sp);
+    var sp_counts: [V]usize = .{ 0, 0, 0, 0 };
+    for (0..N) |_| {
+        const pick = sampleCategorical(&q_sp, &rng);
+        const dt = cand_ids[pick];
+        const res = try verifyStochasticSparseTopKWithScratch(
+            std.testing.allocator,
+            &vs,
+            &[_]u32{dt},
+            &cand_ids,
+            &sparse_scores,
+            3,
+            &target_2rows,
+            V,
+            0.0,
+            1.0,
+            0,
+            1.0,
+            &rng,
+        );
+        const tok = if (res.n_accepted >= 1) dt else res.bonus_or_fix_tok;
+        sp_counts[tok] += 1;
+    }
+    var sp_tvd: f64 = 0.0;
+    for (0..V) |v| {
+        const emp = @as(f64, @floatFromInt(sp_counts[v])) / @as(f64, @floatFromInt(N));
+        sp_tvd += 0.5 * @abs(emp - p_exact[v]);
+    }
+    try std.testing.expect(sp_tvd < 0.015);
 }

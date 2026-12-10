@@ -8,6 +8,7 @@ const KvOffloadMod = @import("../../mem/kv_offload.zig");
 const RadixMod = @import("../../mem/radix_tree.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const st_dir = @import("../../loader/safetensors_dir.zig");
+const df_weights = @import("../../loader/dflash2_weights.zig");
 const hi2_v5 = @import("../../loader/hi2_v5.zig");
 const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
@@ -138,6 +139,60 @@ pub fn estimateServingVramFromPackTpWithSpec(
         est.scratch_bytes += extra.scratch_bytes;
     }
     return est;
+}
+
+pub fn addDFlash2VramEstimate(
+    allocator: std.mem.Allocator,
+    est: *types.Qwen4VramEstimate,
+    pack_path: []const u8,
+    max_seq: u32,
+    max_chunk: u32,
+    tp_world: u32,
+    df_model_spec: ?[]const u8,
+) !void {
+    var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
+    defer stream.deinit();
+    const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
+    defer allocator.free(cfg_bytes);
+    const mc = try model_config.parseConfigJson(allocator, cfg_bytes);
+    const sh = try types.Qwen4ShardingPlan.init(&mc, @max(@as(u32, 1), tp_world), 0);
+
+    var df_cfg = df_weights.DFlash2Config{};
+    if (df_model_spec) |ms| {
+        if (df_weights.resolveSpecPaths(allocator, ms)) |paths| {
+            defer paths.deinit(allocator);
+            if (paths.config_path) |cp| {
+                if (df_weights.DFlash2Config.loadFromFile(allocator, cp)) |loaded_cfg| {
+                    df_cfg = loaded_cfg;
+                } else |_| {}
+            }
+        } else |_| {}
+    }
+
+    const use_w8 = df_weights.DFlash2Weights.resolveUseW8A16();
+    est.weights_bytes += df_weights.DFlash2Weights.computeWeightVramBytes(df_cfg, use_w8);
+
+    const win_blocks_per_seq: usize = (df_cfg.sliding_window + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+    var kv_specs_buf: [16]KvPagerMod.KvLayerSpec = undefined;
+    const L: usize = df_cfg.num_hidden_layers;
+    for (0..L) |li| kv_specs_buf[li] = .{ .window = df_cfg.sliding_window };
+    const per_slot_kv = KvPagerMod.KvPager.requiredArenaBytes(
+        .fp16,
+        kv_specs_buf[0..L],
+        1,
+        win_blocks_per_seq,
+        max_seq,
+        df_cfg.num_key_value_heads,
+        df_cfg.head_dim,
+    );
+    est.per_slot_bytes += @intCast(per_slot_kv);
+
+    const eff_chunk: u64 = @max(@as(u64, 8), @as(u64, max_chunk));
+    const aux_bytes = eff_chunk * @as(u64, df_cfg.num_target_layers) * @as(u64, df_cfg.hidden_size) * 2;
+    const verify_logits_bytes = @as(u64, df_cfg.block_size) * @as(u64, sh.vocab_local) * 4;
+    const draft_logits_bytes = @as(u64, df_cfg.numDraftTokens()) * @as(u64, sh.vocab_local) * 4;
+    const snap_and_scratch_bytes: u64 = 456 * 1024 * 1024;
+    est.scratch_bytes += aux_bytes + verify_logits_bytes + draft_logits_bytes + snap_and_scratch_bytes;
 }
 
 test "computeMtpVramExtra scales per_slot_bytes with context length" {
@@ -929,7 +984,6 @@ pub const Qwen4Weights = struct {
         }
         const ple_mode = ngram.resolvePleStorageMode(cfg.ple_storage, ple_total_bytes);
 
-        if (cfg.speculator_mode == .dflash2) return error.UnsupportedSpeculator;
         const has_mtp_pack = (stream.getEntry("mtp.fc_embedding") != null);
         if (cfg.speculator_mode == .mtp and cfg.mtp_model_path == null and !has_mtp_pack) {
             return error.MissingMtpWeights;

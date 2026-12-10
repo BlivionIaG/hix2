@@ -543,6 +543,24 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_qwen4_mtp_q4_lm_argmax_part", .max_vgprs = "64", .require_insns = &.{ DOT4_I8, "v_perm_b32", "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
+    _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/dflash2.hip", "dflash2", isa_audit_step, &.{
+        .{ .name = "hix2_dflash2_hc_mean_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dflash2_embed_rmsnorm_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dflash2_rmsnorm_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dflash2_add_rmsnorm_f32_to_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dflash2_w8_gemm", .max_vgprs = "64", .require_insns = &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dflash2_f16_gemm", .max_vgprs = "64", .require_insns = &.{ DOT2_F16, "global_load_.*slc" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dflash2_grouped_conv_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dflash2_ctx_kv_prep_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dflash2_qk_prep_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dflash2_attn_f16", .max_vgprs = "48", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dflash2_swiglu_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dflash2_topk16_part_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dflash2_topk16_final_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dflash2_score_edges_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dflash2_selector_walk", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
     _ = buildHipHsacoModule(b, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/qwen4_vision.hip", "qwen4_vision", isa_audit_step, &.{
         .{ .name = "hix2_qwen4_vit_gemm_f16", .max_vgprs = "256", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_vit_pos_add_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },

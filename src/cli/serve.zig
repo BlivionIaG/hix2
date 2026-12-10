@@ -442,6 +442,7 @@ pub const CommonServeOpts = struct {
     spill_dir: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_model_spec: ?[]const u8 = null,
+    dflash2_model_spec: ?[]const u8 = null,
     serve_host: []const u8,
     serve_port: u16,
     run_test_server: bool,
@@ -475,23 +476,30 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     }
     const q4_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 131_072), c.active_model_cfg.max_position_embeddings));
     const q4_probe_chunk: u32 = 256;
+    const want_q4_df2: bool = (c.speculator_mode == .dflash2);
+    const df2_spec_path: ?[]const u8 = c.dflash2_model_spec orelse c.mtp_model_spec;
     const want_q4_mtp: bool = (c.speculator_mode == .auto or c.speculator_mode == .mtp) and
         (c.mtp_model_spec != null or try qwen4_runner.weights.packHasMtp(c.allocator, pfp));
-    if (c.speculator_mode == .dflash2) {
-        try out.print("Error: --speculator dflash2 is not yet implemented for qwen4_moe (use auto, mtp, or none)\n", .{});
-        return error.UnsupportedSpeculator;
+    if (want_q4_df2 and df2_spec_path == null) {
+        try out.print("Error: --speculator dflash2 requires --dflash2-model <dir|file>\n", .{});
+        return error.MissingDFlash2Weights;
     }
     if (c.speculator_mode == .dspark) {
-        try out.print("Error: --speculator dspark is only supported on Inkling-2-Mini (use auto, mtp, or none on qwen4_moe)\n", .{});
+        try out.print("Error: --speculator dspark is only supported on Inkling-2-Mini (use auto, mtp, dflash2, or none on qwen4_moe)\n", .{});
         return error.UnsupportedSpeculator;
     }
     if (c.speculator_mode == .mtp and !want_q4_mtp) {
         try out.print("Error: --speculator mtp requested but pack has no mtp.* entries and --mtp-model was not supplied\n", .{});
         return error.MissingMtpWeights;
     }
-    const q4_est_full = try qwen4_runner.weights.estimateServingVramFromPackTpWithSpec(c.allocator, pfp, q4_max_seq, q4_probe_chunk, 0, opts.kv_cache_mode, c.tp_world, want_q4_mtp);
-    const q4_est_512 = try qwen4_runner.weights.estimateServingVramFromPackTpWithSpec(c.allocator, pfp, q4_max_seq, 512, 0, opts.kv_cache_mode, c.tp_world, want_q4_mtp);
-    const q4_est_off = try qwen4_runner.weights.estimateServingVramFromPackTpWithSpec(c.allocator, pfp, q4_max_seq, q4_probe_chunk, 1, opts.kv_cache_mode, c.tp_world, want_q4_mtp);
+    var q4_est_full = try qwen4_runner.weights.estimateServingVramFromPackTpWithSpec(c.allocator, pfp, q4_max_seq, q4_probe_chunk, 0, opts.kv_cache_mode, c.tp_world, want_q4_mtp);
+    var q4_est_512 = try qwen4_runner.weights.estimateServingVramFromPackTpWithSpec(c.allocator, pfp, q4_max_seq, 512, 0, opts.kv_cache_mode, c.tp_world, want_q4_mtp);
+    var q4_est_off = try qwen4_runner.weights.estimateServingVramFromPackTpWithSpec(c.allocator, pfp, q4_max_seq, q4_probe_chunk, 1, opts.kv_cache_mode, c.tp_world, want_q4_mtp);
+    if (want_q4_df2) {
+        try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &q4_est_full, pfp, q4_max_seq, q4_probe_chunk, c.tp_world, df2_spec_path);
+        try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &q4_est_512, pfp, q4_max_seq, 512, c.tp_world, df2_spec_path);
+        try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &q4_est_off, pfp, q4_max_seq, q4_probe_chunk, c.tp_world, df2_spec_path);
+    }
     const q4_per_tok_scratch: u64 = (q4_est_512.scratch_bytes -| q4_est_full.scratch_bytes) / 256;
     const q4_base_scratch: u64 = q4_est_full.scratch_bytes -| (256 * q4_per_tok_scratch);
     const off_weights = q4_est_off.weights_bytes -| (1024 * 1024);
@@ -580,6 +588,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .enable_megakernel = true,
         .speculator_mode = c.speculator_mode,
         .mtp_model_path = c.mtp_model_spec,
+        .dflash2_model_path = df2_spec_path,
     }, c.tp_world, c.topo, c.gpu_ids, null);
     defer q4_eng.deinit();
     if (q4_eng.vision != null) {
@@ -609,7 +618,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                         @tagName(eng_ptr.w.ple_storage),
                         eng_ptr.cfg.moe_offload_vram_mb,
                         eng_ptr.mega_worker != null,
-                        if (eng_ptr.mtp != null) "mtp" else "none",
+                        if (eng_ptr.dflash2 != null) "dflash2" else if (eng_ptr.mtp != null) "mtp" else "none",
                         integ.memlock_unlimited,
                         integ.compact_unevictable_allowed,
                         vm_t.evicted_ms,

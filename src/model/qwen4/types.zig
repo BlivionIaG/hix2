@@ -25,6 +25,20 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4MtpMoeGateUpW8Args) != 56) @compileError("Hix2Qwen4MtpMoeGateUpW8Args size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MtpMoeDownW8Args) != 56) @compileError("Hix2Qwen4MtpMoeDownW8Args size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MtpQ4LmArgmaxArgs) != 64) @compileError("Hix2Qwen4MtpQ4LmArgmaxArgs size mismatch");
+    if (@sizeOf(abi.Hix2Dflash2HcMeanArgs) != 40) @compileError("Hix2Dflash2HcMeanArgs size mismatch");
+    if (@sizeOf(abi.Hix2Dflash2EmbedRmsNormArgs) != 48) @compileError("Hix2Dflash2EmbedRmsNormArgs size mismatch");
+    if (@sizeOf(abi.Hix2Dflash2RmsNormArgs) != 40) @compileError("Hix2Dflash2RmsNormArgs size mismatch");
+    if (@sizeOf(abi.Hix2Dflash2AddRmsNormArgs) != 48) @compileError("Hix2Dflash2AddRmsNormArgs size mismatch");
+    if (@sizeOf(abi.Hix2Dflash2W8GemmArgs) != 56) @compileError("Hix2Dflash2W8GemmArgs size mismatch");
+    if (@sizeOf(abi.Hix2Dflash2F16GemmArgs) != 56) @compileError("Hix2Dflash2F16GemmArgs size mismatch");
+    if (@sizeOf(abi.Hix2Dflash2GroupedConvArgs) != 64) @compileError("Hix2Dflash2GroupedConvArgs size mismatch");
+    if (@sizeOf(abi.Hix2Dflash2CtxKvPrepArgs) != 72) @compileError("Hix2Dflash2CtxKvPrepArgs size mismatch");
+    if (@sizeOf(abi.Hix2Dflash2QkPrepArgs) != 104) @compileError("Hix2Dflash2QkPrepArgs size mismatch");
+    if (@sizeOf(abi.Hix2Dflash2AttnArgs) != 72) @compileError("Hix2Dflash2AttnArgs size mismatch");
+    if (@sizeOf(abi.Hix2Dflash2SwigluArgs) != 32) @compileError("Hix2Dflash2SwigluArgs size mismatch");
+    if (@sizeOf(abi.Hix2Dflash2TopkArgs) != 64) @compileError("Hix2Dflash2TopkArgs size mismatch");
+    if (@sizeOf(abi.Hix2Dflash2ScoreEdgesArgs) != 88) @compileError("Hix2Dflash2ScoreEdgesArgs size mismatch");
+    if (@sizeOf(abi.Hix2Dflash2SelectorWalkArgs) != 48) @compileError("Hix2Dflash2SelectorWalkArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaPrepArgs) != 128) @compileError("Hix2Qwen4QsaPrepArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaIdxPrepArgs) != 96) @compileError("Hix2Qwen4QsaIdxPrepArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4VitGemmArgs) != 64) @compileError("Hix2Qwen4VitGemmArgs size mismatch");
@@ -104,6 +118,7 @@ pub const Qwen4EngineConfig = struct {
     mixed_prefill_chunk: u32 = 0, // 0=auto (64 on simd>=160, else 32)
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_model_path: ?[]const u8 = null,
+    dflash2_model_path: ?[]const u8 = null,
 
     pub fn moeOffloadEnabled(self: Qwen4EngineConfig) bool {
         return self.moe_offload_vram_mb > 0 or self.moe_offload_vram_slots_per_layer > 0;
@@ -233,6 +248,26 @@ pub const Qwen4Kernels = struct {
     mtp_moe_gate_up_w8a16: hal.KernelDesc,
     mtp_moe_down_w8a16: hal.KernelDesc,
     mtp_q4_lm_argmax_part: hal.KernelDesc,
+    // DFlash2 speculative drafter kernels
+    dflash2: DFlash2Kernels,
+};
+
+pub const DFlash2Kernels = struct {
+    hc_mean: hal.KernelDesc,
+    embed_rmsnorm: hal.KernelDesc,
+    rmsnorm: hal.KernelDesc,
+    add_rmsnorm: hal.KernelDesc,
+    w8_gemm: hal.KernelDesc,
+    f16_gemm: hal.KernelDesc,
+    grouped_conv: hal.KernelDesc,
+    ctx_kv_prep: hal.KernelDesc,
+    qk_prep: hal.KernelDesc,
+    attn: hal.KernelDesc,
+    swiglu: hal.KernelDesc,
+    topk16_part: hal.KernelDesc,
+    topk16_final: hal.KernelDesc,
+    score_edges: hal.KernelDesc,
+    selector_walk: hal.KernelDesc,
 };
 
 pub fn loadQwen4KernelsForDev(
@@ -257,6 +292,7 @@ pub fn loadQwen4KernelsForDev(
     const verify_mega_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_verify_megakernel.hsaco");
     const qvis_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_vision.hsaco");
     const mtp_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_mtp.hsaco");
+    const df2_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dflash2.hsaco");
 
     return .{
         .hc_expand = try device.getKernel(hc_mod, "hix2_qwen4_hc_expand_f16"),
@@ -366,6 +402,23 @@ pub fn loadQwen4KernelsForDev(
         .mtp_moe_gate_up_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_gate_up_swiglu_w8a16"),
         .mtp_moe_down_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_down_w8a16"),
         .mtp_q4_lm_argmax_part = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_q4_lm_argmax_part"),
+        .dflash2 = .{
+            .hc_mean = try device.getKernel(df2_mod, "hix2_dflash2_hc_mean_f16"),
+            .embed_rmsnorm = try device.getKernel(df2_mod, "hix2_dflash2_embed_rmsnorm_f16"),
+            .rmsnorm = try device.getKernel(df2_mod, "hix2_dflash2_rmsnorm_f16"),
+            .add_rmsnorm = try device.getKernel(df2_mod, "hix2_dflash2_add_rmsnorm_f32_to_f16"),
+            .w8_gemm = try device.getKernel(df2_mod, "hix2_dflash2_w8_gemm"),
+            .f16_gemm = try device.getKernel(df2_mod, "hix2_dflash2_f16_gemm"),
+            .grouped_conv = try device.getKernel(df2_mod, "hix2_dflash2_grouped_conv_f16"),
+            .ctx_kv_prep = try device.getKernel(df2_mod, "hix2_dflash2_ctx_kv_prep_f16"),
+            .qk_prep = try device.getKernel(df2_mod, "hix2_dflash2_qk_prep_f16"),
+            .attn = try device.getKernel(df2_mod, "hix2_dflash2_attn_f16"),
+            .swiglu = try device.getKernel(df2_mod, "hix2_dflash2_swiglu_f16"),
+            .topk16_part = try device.getKernel(df2_mod, "hix2_dflash2_topk16_part_f32"),
+            .topk16_final = try device.getKernel(df2_mod, "hix2_dflash2_topk16_final_f32"),
+            .score_edges = try device.getKernel(df2_mod, "hix2_dflash2_score_edges_f32"),
+            .selector_walk = try device.getKernel(df2_mod, "hix2_dflash2_selector_walk"),
+        },
     };
 }
 

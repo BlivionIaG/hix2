@@ -54,6 +54,7 @@ pub const CliConfig = struct {
     spill_dir: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_model_spec: ?[]const u8 = null,
+    dflash2_model_spec: ?[]const u8 = null,
     prof_mode: prof_mod.ProfMode = .off,
 
     // Test & bench suites
@@ -209,7 +210,7 @@ fn isKnownOption(s: []const u8) bool {
         "--port",                   "--served-model-name", "--max-seq-len",
         "--max-active-seqs",        "--kv-cache",          "--moe-act",
         "--gpu-memory-utilization", "--ram-budget-mb",     "--spill-dir",
-        "--speculator",             "--mtp-model",         "--prune-safetensors",
+        "--speculator",             "--mtp-model",         "--dflash2-model",     "--prune-safetensors",
         "--iters",                  "--ref",               "--prefill-len",
         "--prefill-chunk",          "--golden-dir",        "--vision-golden-dir",
         "--video-golden-dir",       "--audio-golden-dir",  "--speech-golden-dir",
@@ -433,6 +434,8 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         };
     } else if (std.mem.eql(u8, sp.flag, "--mtp-model")) {
         c.mtp_model_spec = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--dflash2-model")) {
+        c.dflash2_model_spec = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--profile")) {
         const pm_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.prof_mode = prof_mod.parseProfModeStr(pm_s) orelse {
@@ -642,6 +645,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --speculator <auto|mtp|dflash2|dspark|none>
             \\                                    Speculative decoding mode (default: auto)
             \\  --mtp-model <dir|file>            Override/companion MTP weights (safetensors file or dir)
+            \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)
             \\  --profile <off|step|phase|full>   Opt-in eBPF/AQL profiler + /debug/profile (default: off)
             \\  -h, --help                        Show this help message
             \\

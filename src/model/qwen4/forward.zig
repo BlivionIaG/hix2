@@ -28,8 +28,9 @@ fn v5InputQuantMatches(a: types.V5WeightHandle, b: types.V5WeightHandle) bool {
         (!a.isV6() or a.v6_desc0.col_seed == b.v6_desc0.col_seed);
 }
 
-fn canUseV5CtaSk4(m_tokens: u32, r_total: u32, k_cols: u32) bool {
-    return m_tokens > 0 and m_tokens <= 8 and k_cols >= 512 and r_total <= 16384 and ((r_total + 63) / 64) >= 8;
+fn canUseV5CtaSk4(device: hal.DeviceHAL, dev_idx: u32, m_tokens: u32, r_total: u32, k_cols: u32) bool {
+    const max_m: u32 = if (device.gfxTarget(@intCast(dev_idx)) >= 110000) 8 else 4;
+    return m_tokens > 0 and m_tokens <= max_m and k_cols >= 512 and r_total <= 16384 and ((r_total + 63) / 64) >= 8;
 }
 
 fn chooseV5GemvSplitK(m_tokens: u32, r_total: u32, k_cols: u32) u32 {
@@ -113,8 +114,8 @@ fn chooseV5DenseGemmConfig(
 fn v5DenseUsesSplitK(device: hal.DeviceHAL, dev_idx: u32, vh: types.V5WeightHandle, m_tokens: u32) bool {
     if (vh.isV6()) return false;
     const d0 = vh.desc0;
+    if (canUseV5CtaSk4(device, dev_idx, m_tokens, d0.r_total, d0.k_cols)) return false;
     if (m_tokens <= 4) {
-        if (canUseV5CtaSk4(m_tokens, d0.r_total, d0.k_cols)) return false;
         return chooseV5GemvSplitK(m_tokens, d0.r_total, d0.k_cols) > 1;
     }
     const cfg = chooseV5DenseGemmConfig(
@@ -291,7 +292,7 @@ pub fn submitV5DenseMatmulGroup(
             }
             continue;
         }
-        if (canUseV5CtaSk4(m_tokens, d0.r_total, d0.k_cols)) {
+        if (canUseV5CtaSk4(self.device, rk.dev_idx, m_tokens, d0.r_total, d0.k_cols)) {
             const dv_args = abi.Hix2V5GemvA8Args{
                 .x_i8_va = op.x_i8_va,
                 .x_sc_va = op.x_sc_va,
@@ -1610,7 +1611,7 @@ fn resolveVerifyBankVas(
 ) ?VerifyBankInfo {
     out_vas.* = @splat(0);
     const vo = verify_opt orelse return null;
-    if (vo.num_banks < 2 or vo.num_banks > abi.HIX2_QWEN4_VERIFY_BANKS) return null;
+    if (vo.num_banks < 2 or vo.num_banks > 8) return null;
     if (vo.base_bank >= vo.num_banks) return null;
     const sl = &rk.slots[slot_idx];
     const ref_sl = &rk.slots[0];
@@ -1919,7 +1920,8 @@ pub fn submitLayerGdn(
         (gw.qkv.desc0.rot_out <= 1) and
         (gw.qkv.desc0.r_total == c_gdn) and
         (mc.linear_conv_kernel_dim == 4) and
-        canUseV5CtaSk4(m_tot, gw.qkv.desc0.r_total, gw.qkv.desc0.k_cols) and
+        (verify_opt == null or verify_opt.?.num_banks == 0 or m_tot <= 4) and
+        canUseV5CtaSk4(self.device, rk.dev_idx, m_tot, gw.qkv.desc0.r_total, gw.qkv.desc0.k_cols) and
         (items.len == 1 or (items.len <= 4 and blk: {
             for (items) |it| {
                 if (it.tokens.len != 1) break :blk false;
@@ -3538,6 +3540,7 @@ pub fn waitAndReadBatchTokens(
             self.ple_job_pending = false;
             try self.ple_worker.waitDone();
         }
+        if (n_sample == 0) return;
 
         if (self.step_io_bufs[0]) |io_buf| {
             if (io_buf.host_ptr) |hp| {
@@ -3570,6 +3573,7 @@ pub fn waitAndReadBatchTokens(
             self.ple_job_pending = false;
             try self.ple_worker.waitDone();
         }
+        if (n_sample == 0) return;
 
         if (self.step_io_bufs[0]) |io_buf| {
             if (io_buf.host_ptr) |hp| {
@@ -3717,6 +3721,9 @@ pub fn forwardMegakernelStep(self: anytype, it: types.BatchSeqItem, out_tok: *u3
     if (self.mtp) |*mt| {
         try mt.syncSlotBankToLive(self, it.sl.slot_idx);
     }
+    if (self.dflash2) |*df| {
+        try df.syncSlotBankToLive(self, it.sl.slot_idx);
+    }
     const mw = &(self.mega_worker.?);
     if (!mw.worker_active) {
         try mw.startWorker();
@@ -3761,7 +3768,7 @@ pub const VerifyBatchOpts = struct {
     need_full_logits: bool = false,
     base_bank: u8 = 0,
     num_banks: u8 = 0,
-    snap_pool_vas: [abi.HIX2_TP_MAX_WORLD][3]u64 = @splat(.{ 0, 0, 0 }),
+    snap_pool_vas: [abi.HIX2_TP_MAX_WORLD][7]u64 = @splat(@splat(0)),
 };
 
 pub fn forwardBatch(
@@ -3959,6 +3966,7 @@ fn forwardBatchImpl(
     if (verify_opt == null and
         self.tp_world == 1 and
         !self.mtp_capture_sync and
+        !self.dflash2_capture_active and
         self.cfg.enable_megakernel and
         self.w.mc.quant_format == .hi2_v5_0 and
         self.mega_worker != null and
@@ -3976,6 +3984,9 @@ fn forwardBatchImpl(
         self.stopVerifyMegaWorker();
         if (self.mtp) |*mt| {
             try mt.syncAllDirtyBankToLive(self);
+        }
+        if (self.dflash2) |*df| {
+            try df.syncAllDirtyBankToLive(self);
         }
     }
 
@@ -4007,6 +4018,9 @@ fn forwardBatchImpl(
             }
             break :blk true;
         }) or
+        (verify_opt == null and n_sample == 0 and (self.dflash2_capture_active or self.mtp_capture_sync) and !any_stochastic and items.len == 1 and
+        items[0].tokens.len >= 1 and items[0].tokens.len <= 8 and
+        items[0].sl.slot_idx < 256 and items[0].sl.rope_delta == 0 and items[0].sl.mrope_pos.len == 0) or
         (verify_opt != null and !verify_opt.?.need_full_logits and items.len == 1 and
         items[0].tokens.len >= 2 and items[0].tokens.len <= 8 and
         items[0].sl.slot_idx < 256 and items[0].sl.rope_delta == 0 and items[0].sl.mrope_pos.len == 0));
@@ -4138,8 +4152,13 @@ fn forwardBatchImpl(
     if (can_use_graph) {
         var g_key: types.Qwen4GraphKey = .{
             .n_seqs = @intCast(items.len),
-            .m_tokens = if (verify_opt != null) @intCast(items[0].tokens.len) else 1,
-            .is_verify = if (verify_opt != null) 1 else 0,
+            .m_tokens = if (verify_opt != null or n_sample == 0) @intCast(items[0].tokens.len) else 1,
+            .is_verify = if (verify_opt != null)
+                (if (self.dflash2_capture_active) @as(u8, 2) else @as(u8, 1))
+            else if (self.dflash2_capture_active)
+                (if (n_sample == 0) @as(u8, 3) else @as(u8, 4))
+            else
+                0,
             .base_bank = if (verify_opt) |vo| if (vo.num_banks > 0) vo.base_bank else 0 else 0,
             .ple_mode = ple_mode,
         };
@@ -4357,6 +4376,26 @@ fn forwardBatchImpl(
             else
                 0;
             s_hat_ready = try submitLayerMoe(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va);
+            if (self.dflash2_capture_active) {
+                for (0..self.dflash2_num_aux) |ai| {
+                    if (l == self.dflash2_target_layers[ai]) {
+                        for (0..w) |r| {
+                            const rk = self.rankAt(r);
+                            const hm_args = abi.Hix2Dflash2HcMeanArgs{
+                                .s_va = rk.scratch.s.va,
+                                .out_va = self.dflash2_aux_vas[r],
+                                .m_tokens = m_tot,
+                                .hidden_size = H,
+                                .hc_count = HC,
+                                .num_aux = self.dflash2_num_aux,
+                                .aux_slot = @intCast(ai),
+                                .pad = 0,
+                            };
+                            try self.device.submitKernelEx(rk.q, rk.k.dflash2.hc_mean, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&hm_args), null, q_pipe);
+                        }
+                    }
+                }
+            }
             if (emit_phase) {
                 if (prof_opt.?.allocPhaseSignal(.moe)) |ps| {
                     try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ps, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
@@ -4384,7 +4423,7 @@ fn forwardBatchImpl(
                 ple_e_stride,
             );
         } else if (n_sample == 0) {
-            const can_defer_wait = (!self.mtp_capture_sync) and
+            const can_defer_wait = (!active_capture) and (!self.mtp_capture_sync) and (!self.dflash2_capture_active) and
                 (self.w.expert_pager == null) and
                 (vis_cnt == 0) and
                 (mrope_src == null) and
@@ -4402,9 +4441,22 @@ fn forwardBatchImpl(
                 if (prof_opt) |p| finishProfBatchStep(p, self, items, t0_ns, 0, graph_replayed, 0);
                 return;
             }
-            for (0..w) |r| {
-                const rk = self.rankAt(r);
-                try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+            if (active_capture) {
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    try self.device.endGraphCapture(rk.q);
+                    tp_capturing[r] = false;
+                    const ple_base: u64 = if (ple_async_active) self.ple_worker.ple_stage_vas[r][ple_buf_used] else 0;
+                    tp_entries[r].graph.applyPatchesExWithLen(pos_arr[0..1], tok_len_arr[0..1], rand_arr[0..1], ple_base, ple_e_stride);
+                    try replayGraphRank(self, r, rk.q, &tp_entries[r].graph, rk.sig);
+                }
+                active_capture = false;
+                self.graph_captures += 1;
+            } else {
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                }
             }
             for (0..w) |r| {
                 const rk = self.rankAt(r);
