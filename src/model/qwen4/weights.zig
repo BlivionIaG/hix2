@@ -740,7 +740,7 @@ pub const Qwen4Weights = struct {
         if (self.tp_world == 1) return self.uploadV5Blob(name);
         const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
         defer self.allocator.free(raw);
-        if (self.mc.quant_format == .hi2_v6_0) {
+        if (self.mc.quant_format.isHi2V6()) {
             const sliced = try hi2_v6.sliceHi2V6BlobRowSharded(self.allocator, raw, row_lo, row_count);
             defer self.allocator.free(sliced);
             return self.uploadV5BlobBytes(sliced);
@@ -756,7 +756,7 @@ pub const Qwen4Weights = struct {
         if (self.tp_world == 1) return self.uploadV5Blob(name);
         const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
         defer self.allocator.free(raw);
-        if (self.mc.quant_format == .hi2_v6_0) {
+        if (self.mc.quant_format.isHi2V6()) {
             const sliced = try hi2_v6.sliceHi2V6BlobRowRanges(self.allocator, raw, ranges);
             defer self.allocator.free(sliced);
             return self.uploadV5BlobBytes(sliced);
@@ -779,7 +779,7 @@ pub const Qwen4Weights = struct {
         if (self.tp_world == 1) return self.uploadV5Blob(name);
         const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
         defer self.allocator.free(raw);
-        if (self.mc.quant_format == .hi2_v6_0) {
+        if (self.mc.quant_format.isHi2V6()) {
             const sliced = try hi2_v6.sliceHi2V6BlobKShard(self.allocator, raw, k_lo, k_slice);
             defer self.allocator.free(sliced);
             return self.uploadV5BlobBytes(sliced);
@@ -793,7 +793,7 @@ pub const Qwen4Weights = struct {
         if (self.tp_world == 1) return self.uploadV5Blob(name);
         const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
         defer self.allocator.free(raw);
-        if (self.mc.quant_format == .hi2_v6_0) {
+        if (self.mc.quant_format.isHi2V6()) {
             const sliced = try hi2_v6.sliceHi2V6BlobSplitHalfRowSharded(self.allocator, raw, half_rows, part_off, part_len);
             defer self.allocator.free(sliced);
             return self.uploadV5BlobBytes(sliced);
@@ -814,7 +814,7 @@ pub const Qwen4Weights = struct {
         const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
         const blob_bytes: []align(64) u8 = if (self.tp_world == 1 or shard_kind == .none) raw else blk: {
             defer self.allocator.free(raw);
-            if (self.mc.quant_format == .hi2_v6_0) {
+            if (self.mc.quant_format.isHi2V6()) {
                 break :blk switch (shard_kind) {
                     .none => unreachable,
                     .w13 => try hi2_v6.sliceHi2V6BlobSplitHalfRowSharded(self.allocator, raw, self.mc.intermediate_size, self.sh.moe_w13_part_off, self.sh.inter_local),
@@ -957,6 +957,7 @@ pub const Qwen4Weights = struct {
         errdefer if (stream_owned) stream.deinit();
         const has_v5_flag = (stream.header.meta.flags & hix2pack.PACK_FLAG_HI2_V5) != 0;
         const has_v6_flag = (stream.header.meta.flags & hix2pack.PACK_FLAG_HI2_V6) != 0;
+        const has_v6_1_flag = (stream.header.meta.flags & hix2pack.PACK_FLAG_HI2_V6_1) != 0;
         if ((stream.header.meta.flags & hix2pack.PACK_FLAG_ARCH_QWEN4) == 0 or (!has_v5_flag and !has_v6_flag)) {
             return error.UnsupportedPackFormat;
         }
@@ -969,10 +970,13 @@ pub const Qwen4Weights = struct {
             mc.applyGenerationConfigJson(allocator, gb);
         }
         try pack_qwen4.validateQwen4KernelInvariants(&mc);
-        if ((mc.quant_format == .hi2_v6_0 and !has_v6_flag) or (mc.quant_format == .hi2_v5_0 and !has_v5_flag)) {
+        if ((mc.quant_format == .hi2_v6_1 and (!has_v6_flag or !has_v6_1_flag)) or
+            (mc.quant_format == .hi2_v6_0 and !has_v6_flag) or
+            (mc.quant_format == .hi2_v5_0 and !has_v5_flag))
+        {
             return error.UnsupportedPackFormat;
         }
-        const blob_ext: []const u8 = if (mc.quant_format == .hi2_v6_0) "hi2v6blob" else "hi2v5blob";
+        const blob_ext: []const u8 = if (mc.quant_format.isHi2V6()) "hi2v6blob" else "hi2v5blob";
 
         const sh = try types.Qwen4ShardingPlan.init(&mc, tp_world, tp_rank);
 

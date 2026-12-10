@@ -460,6 +460,10 @@ const SliceRelMeta = struct {
     n_words: u32 = 0,
     col_seed: u32 = hi2_v6.SEED_COL,
     row_seed: u32 = hi2_v6.SEED_ROW_V6,
+    blk_scale_copy_len: usize = 0,
+    blk_scale_rel: u64 = 0,
+    blk_scale_src_off: usize = 0,
+    blk_k: u32 = 0,
 
     fn parse(blob_bytes: []const u8, rec: hi2_v5.Hi2V5BlobRecord, base_rel: u64) !SliceRelMeta {
         const g_r: usize = (rec.r_total + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP;
@@ -530,6 +534,7 @@ const SliceRelMeta = struct {
         const is_soa = (hdr.flags & hi2_v6.BLOB_FLAG_SOA) != 0;
         const has_cb3 = (hdr.flags & hi2_v6.BLOB_FLAG_HAS_CB3) != 0;
         const outer_svh = (hdr.flags & hi2_v6.BLOB_FLAG_OUTER_SVH) != 0;
+        const has_blk_scale = (hdr.flags & hi2_v6.BLOB_FLAG_HAS_BLK_SCALE) != 0;
         const apply_rs = (!outer_svh) or (hdr.rot_out <= 1);
         const n_rt: usize = hdr.r_slice / hi2_v6.TILE_H_V6;
         const n_kt: usize = hdr.k_pad / hi2_v6.TILE_W_V6;
@@ -557,6 +562,10 @@ const SliceRelMeta = struct {
         const rs_off: usize = @as(usize, @intCast(hdr.row_scale_off)) + s_idx * rs_len;
         if (codes_off + codes_len > blob_bytes.len or rs_off + rs_len > blob_bytes.len) return error.InvalidBlob;
 
+        const bs_len: usize = if (has_blk_scale) @as(usize, hdr.r_slice) * (hdr.k_pad / hdr.blk_k) * 2 else 0;
+        const bs_off: usize = if (has_blk_scale) @as(usize, @intCast(hdr.blk_scale_off)) + s_idx * bs_len else 0;
+        if (has_blk_scale and bs_off + bs_len > blob_bytes.len) return error.InvalidBlob;
+
         const cb_pct: u16 = if (hdr.uniform_cid >= 0) hi2_v6.CODES_V6[@intCast(hdr.uniform_cid)].cb_pct else 100;
         const cb4: [4]u32 = if (has_cb3) blk: {
             const cb_ptr: [*]const u32 = @ptrCast(@alignCast(blob_bytes.ptr + @as(usize, @intCast(hdr.cb3_words_off)) + s_idx * 16));
@@ -572,6 +581,8 @@ const SliceRelMeta = struct {
         cur += std.mem.alignForward(u64, tc_len, 64);
         const rs_rel = base_rel + cur;
         cur += std.mem.alignForward(u64, rs_len, 64);
+        const bs_rel = if (bs_len > 0) base_rel + cur else 0;
+        cur += std.mem.alignForward(u64, bs_len, 64);
 
         return .{
             .codes_copy_len = codes_len,
@@ -607,6 +618,10 @@ const SliceRelMeta = struct {
             .n_words = hdr.n_words,
             .col_seed = hdr.col_seed,
             .row_seed = hdr.row_seed,
+            .blk_scale_copy_len = bs_len,
+            .blk_scale_rel = bs_rel,
+            .blk_scale_src_off = bs_off,
+            .blk_k = if (has_blk_scale) hdr.blk_k else 0,
         };
     }
 
@@ -621,6 +636,9 @@ const SliceRelMeta = struct {
         @memcpy(dst_slab[@intCast(self.row_scale_rel)..][0..self.row_scale_copy_len], blob_bytes[self.row_scale_src_off..][0..self.row_scale_copy_len]);
         if (self.has_inv_col_scale) {
             @memcpy(dst_slab[@intCast(self.inv_col_scale_rel)..][0..self.inv_col_scale_copy_len], blob_bytes[self.inv_col_scale_src_off..][0..self.inv_col_scale_copy_len]);
+        }
+        if (self.blk_scale_copy_len > 0) {
+            @memcpy(dst_slab[@intCast(self.blk_scale_rel)..][0..self.blk_scale_copy_len], blob_bytes[self.blk_scale_src_off..][0..self.blk_scale_copy_len]);
         }
     }
 
@@ -643,6 +661,9 @@ const SliceRelMeta = struct {
             .row_off = self.row_off,
             .col_seed = self.col_seed,
             .row_seed = self.row_seed,
+            .blk_scale_va = if (self.blk_scale_copy_len > 0) slot_va + self.blk_scale_rel else 0,
+            .blk_k = self.blk_k,
+            ._pad = 0,
         };
     }
 

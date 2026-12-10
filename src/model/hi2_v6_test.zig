@@ -37,11 +37,14 @@ const SynthV6Data = struct {
     tile_off: []u32,
     tile_cid: []u8,
     row_scale: []f32,
+    blk_scale: ?[]u16,
+    blk_k: u32,
     blob: []align(64) u8,
     cb3_a: ?[8]i8,
     cb3_b: ?[8]i8,
 
     fn deinit(self: *SynthV6Data) void {
+        if (self.blk_scale) |bs| self.allocator.free(bs);
         self.allocator.free(self.codes);
         self.allocator.free(self.tile_off);
         self.allocator.free(self.tile_cid);
@@ -60,6 +63,7 @@ fn buildSynthV6Slices(
     rot_out: u16,
     outer_svh: bool,
     custom_cb3: bool,
+    blk_k: u32,
     seed: u32,
 ) !SynthV6Data {
     var rng = seed;
@@ -147,6 +151,17 @@ fn buildSynthV6Slices(
     const cb3_a_opt: ?[8]i8 = if (custom_cb3) .{ -45, -24, -12, -4, 4, 12, 24, 45 } else null;
     const cb3_b_opt: ?[8]i8 = if (custom_cb3) .{ -25, -13, -6, -2, 2, 6, 13, 25 } else null;
 
+    const blk_scale_opt: ?[]u16 = if (blk_k > 0) blk: {
+        const n_blk = k_cols / blk_k;
+        const bs = try allocator.alloc(u16, @as(usize, num_slices) * r_slice * n_blk);
+        for (bs) |*v| {
+            const fv: f16 = @floatCast(0.35 + 0.15 * @as(f64, @floatFromInt(xs32(&rng) % 9)));
+            v.* = @bitCast(fv);
+        }
+        break :blk bs;
+    } else null;
+    errdefer if (blk_scale_opt) |bs| allocator.free(bs);
+
     const blob = try hi2_v6.buildHi2V6Blob(allocator, .{
         .num_slices = num_slices,
         .r_slice = r_slice,
@@ -164,6 +179,8 @@ fn buildSynthV6Slices(
         .row_seed = hi2_v6.SEED_ROW_V6,
         .col_off = 0,
         .row_off = 0,
+        .blk_scale = blk_scale_opt,
+        .blk_k = blk_k,
     });
     errdefer allocator.free(blob);
 
@@ -173,6 +190,8 @@ fn buildSynthV6Slices(
         .tile_off = tile_off,
         .tile_cid = tile_cid,
         .row_scale = row_scale,
+        .blk_scale = blk_scale_opt,
+        .blk_k = blk_k,
         .blob = blob,
         .cb3_a = cb3_a_opt,
         .cb3_b = cb3_b_opt,
@@ -203,6 +222,7 @@ fn runV6DenseCase(
     rot_out: u16,
     outer_svh: bool,
     custom_cb3: bool,
+    blk_k: u32,
     mode: enum { gemv, gemm32, gemm16 },
     out_f32: bool,
     out: *std.Io.Writer,
@@ -219,7 +239,8 @@ fn runV6DenseCase(
         rot_out,
         outer_svh,
         custom_cb3,
-        0x5151_0001 ^ r_total ^ m_tokens,
+        blk_k,
+        0x5151_0001 ^ r_total ^ m_tokens ^ blk_k,
     );
     defer synth.deinit();
 
@@ -351,6 +372,8 @@ fn runV6DenseCase(
             .row_seed = hi2_v6.SEED_ROW_V6,
             .cb3_a = synth.cb3_a,
             .cb3_b = synth.cb3_b,
+            .blk_scale = synth.blk_scale,
+            .blk_k = synth.blk_k,
         },
     );
     defer allocator.free(ref_a8_f64);
@@ -421,6 +444,7 @@ fn runV6MoeCase(
     k_cols: u32,
     x_src_div: u32,
     cid: u8,
+    blk_k: u32,
     mode: enum { gemv, gemm32, gemm16 },
     out: *std.Io.Writer,
 ) !void {
@@ -436,7 +460,8 @@ fn runV6MoeCase(
         1,
         true,
         false,
-        0x6060_0000 ^ num_experts ^ m_tokens,
+        blk_k,
+        0x6060_0000 ^ num_experts ^ m_tokens ^ blk_k,
     );
     defer synth.deinit();
 
@@ -562,6 +587,7 @@ fn runV6MoeCase(
     defer allocator.free(slice_to);
     for (0..tiles_per_slice + 1) |ti| slice_to[ti] = @intCast(ti * nw_slice);
 
+    const bs_per_slice: usize = if (blk_k > 0) @as(usize, r_total) * (k_cols / blk_k) else 0;
     for (0..pairs) |p| {
         const eid = router_ids[p] % num_experts;
         const xrow = p / x_src_div;
@@ -581,6 +607,8 @@ fn runV6MoeCase(
                 .outer_svh = true,
                 .col_seed = hi2_v6.SEED_COL,
                 .row_seed = hi2_v6.SEED_ROW_V6,
+                .blk_scale = if (synth.blk_scale) |bs| bs[eid * bs_per_slice ..][0..bs_per_slice] else null,
+                .blk_k = synth.blk_k,
             },
         );
         defer allocator.free(y_f64);
@@ -611,19 +639,34 @@ pub fn runTestHi2V6Suite(
     out: *std.Io.Writer,
 ) !void {
     const k6 = try loadHi2V6Kernels(allocator, io, device, hsaco_dir);
-    try out.print("--- HI2 v6.0 GPU parity tests ---\n", .{});
+    try out.print("--- HI2 v6.0 / v6.1 GPU parity tests ---\n", .{});
 
-    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_gemv_plain8_m1_f16", 1, 256, 512, &.{23}, 1, true, false, .gemv, false, out);
-    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_gemv_plain8_m4_f32", 4, 256, 512, &.{23}, 1, true, false, .gemv, true, out);
-    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_gemv_cid9_m1_svh_rot128", 1, 256, 512, &.{9}, 128, true, false, .gemv, false, out);
-    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_gemv_cid9_m1_nosvh_rot128", 1, 256, 512, &.{9}, 128, false, false, .gemv, false, out);
-    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_gemv_mixed_cb3_m1", 1, 128, 384, &.{ 9, 23, 12, 16, 22, 32 }, 1, true, true, .gemv, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_gemv_plain8_m1_f16", 1, 256, 512, &.{23}, 1, true, false, 0, .gemv, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_gemv_plain8_m4_f32", 4, 256, 512, &.{23}, 1, true, false, 0, .gemv, true, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_gemv_cid9_m1_svh_rot128", 1, 256, 512, &.{9}, 128, true, false, 0, .gemv, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_gemv_cid9_m1_nosvh_rot128", 1, 256, 512, &.{9}, 128, false, false, 0, .gemv, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_gemv_mixed_cb3_m1", 1, 128, 384, &.{ 9, 23, 12, 16, 22, 32 }, 1, true, true, 0, .gemv, false, out);
 
-    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_gemm16_plain8_m16", 16, 256, 512, &.{23}, 1, true, false, .gemm16, false, out);
-    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_gemm16_mixed_cb3_m16", 16, 128, 384, &.{ 9, 23, 12, 16, 22, 32 }, 128, true, true, .gemm16, false, out);
-    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_gemm32_cid9_m32_svh_rot128", 32, 256, 512, &.{9}, 128, true, false, .gemm32, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_gemm16_plain8_m16", 16, 256, 512, &.{23}, 1, true, false, 0, .gemm16, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_gemm16_mixed_cb3_m16", 16, 128, 384, &.{ 9, 23, 12, 16, 22, 32 }, 128, true, true, 0, .gemm16, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v6_gemm32_cid9_m32_svh_rot128", 32, 256, 512, &.{9}, 128, true, false, 0, .gemm32, false, out);
 
-    try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v6_moe_cid9_gemv_decode", 8, 4, 2, 256, 512, 2, 9, .gemv, out);
-    try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v6_moe_cid9_gemm16_prefill", 8, 12, 2, 256, 512, 2, 9, .gemm16, out);
-    try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v6_moe_cid9_gemm32_prefill", 8, 16, 2, 256, 512, 2, 9, .gemm32, out);
+    try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v6_moe_cid9_gemv_decode", 8, 4, 2, 256, 512, 2, 9, 0, .gemv, out);
+    try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v6_moe_cid9_gemm16_prefill", 8, 12, 2, 256, 512, 2, 9, 0, .gemm16, out);
+    try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v6_moe_cid9_gemm32_prefill", 8, 16, 2, 256, 512, 2, 9, 0, .gemm32, out);
+
+    // HI2 v6.1 (per-(row, blk_k) FP16 block scales)
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_gemv_plain8_m1_blk128_f16", 1, 256, 512, &.{23}, 1, true, false, 128, .gemv, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_gemv_cid9_m1_blk128_svh_rot128", 1, 256, 512, &.{9}, 128, true, false, 128, .gemv, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_gemv_cid9_m4_blk256_nosvh_rot128", 4, 256, 512, &.{9}, 128, false, false, 256, .gemv, true, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_gemv_mixed_cb3_m1_blk128", 1, 128, 384, &.{ 9, 23, 12, 16, 22, 32 }, 1, true, true, 128, .gemv, false, out);
+
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_gemm16_plain8_m16_blk128", 16, 256, 512, &.{23}, 1, true, false, 128, .gemm16, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_gemm16_mixed_cb3_m16_blk128", 16, 128, 384, &.{ 9, 23, 12, 16, 22, 32 }, 128, true, true, 128, .gemm16, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_gemm32_cid9_m32_blk128_svh_rot128", 32, 256, 512, &.{9}, 128, true, false, 128, .gemm32, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_gemm32_cid9_m32_blk256", 32, 256, 512, &.{9}, 1, true, false, 256, .gemm32, false, out);
+
+    try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v61_moe_cid9_gemv_decode_blk128", 8, 4, 2, 256, 512, 2, 9, 128, .gemv, out);
+    try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v61_moe_cid9_gemm16_prefill_blk128", 8, 12, 2, 256, 512, 2, 9, 128, .gemm16, out);
+    try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v61_moe_cid9_gemm32_prefill_blk128", 8, 16, 2, 256, 512, 2, 9, 128, .gemm32, out);
 }

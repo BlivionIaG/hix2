@@ -33,6 +33,38 @@ pub const HI2_V6_BLOB_MAGIC: [8]u8 = "HI2BLOB3".*;
 pub const BLOB_FLAG_SOA: u32 = 1 << 0;
 pub const BLOB_FLAG_HAS_CB3: u32 = 1 << 1;
 pub const BLOB_FLAG_OUTER_SVH: u32 = 1 << 2;
+pub const BLOB_FLAG_HAS_BLK_SCALE: u32 = 1 << 4;
+
+pub fn isPositiveFiniteF16Bits(bits: u16) bool {
+    return (bits & 0x8000) == 0 and bits != 0 and (bits & 0x7C00) != 0x7C00;
+}
+
+pub fn f16BitsToF64(bits: u16) f64 {
+    const h: f16 = @bitCast(bits);
+    return @floatCast(h);
+}
+
+pub fn validateBlkScale(
+    blk_scale: ?[]const u16,
+    num_slices: u32,
+    rows_per_slice: u32,
+    cols: u32,
+    rot_in: u16,
+    blk_k: u32,
+) !void {
+    const bs = blk_scale orelse {
+        if (blk_k != 0) return error.InvalidHi2V6BlkScale;
+        return;
+    };
+    if (blk_k == 0 or rot_in == 0 or (blk_k % rot_in) != 0 or (cols % blk_k) != 0) {
+        return error.InvalidHi2V6BlkScale;
+    }
+    const expected_len = @as(usize, num_slices) * rows_per_slice * (cols / blk_k);
+    if (bs.len != expected_len) return error.LengthMismatch;
+    for (bs) |bits| {
+        if (!isPositiveFiniteF16Bits(bits)) return error.InvalidHi2V6BlkScale;
+    }
+}
 
 pub const V6CodeSpec = struct {
     code_id: u8,
@@ -420,9 +452,11 @@ pub const DequantParamsV6 = struct {
     row_off: u32 = 0,
     cb3_a: ?[8]i8 = null,
     cb3_b: ?[8]i8 = null,
+    blk_scale: ?[]const u16 = null,
+    blk_k: u32 = 0,
 };
 
-/// Exact FP64 reference dequantization of an HI2 v6.0 linear tensor into `[rows, cols]` float64.
+/// Exact FP64 reference dequantization of an HI2 v6.0 / v6.1 linear tensor into `[rows, cols]` float64.
 pub fn dequantizeLinearV6F64(
     allocator: std.mem.Allocator,
     codes: []const u32,
@@ -435,6 +469,7 @@ pub fn dequantizeLinearV6F64(
 ) ![]f64 {
     if (row_scale.len != rows) return error.LengthMismatch;
     if ((cols % p.rot_in) != 0) return error.UnsupportedHi2Rotation;
+    try validateBlkScale(p.blk_scale, 1, rows, cols, p.rot_in, p.blk_k);
 
     const q_i8 = try decodeTilesV6(
         allocator,
@@ -451,7 +486,18 @@ pub fn dequantizeLinearV6F64(
 
     const w = try allocator.alloc(f64, @as(usize, rows) * cols);
     errdefer allocator.free(w);
-    for (q_i8, 0..) |q, idx| w[idx] = @floatFromInt(q);
+    if (p.blk_scale) |bs| {
+        const n_blk_k: usize = cols / p.blk_k;
+        for (0..rows) |r| {
+            const bs_row = bs[r * n_blk_k ..][0..n_blk_k];
+            for (0..cols) |c| {
+                const b = c / p.blk_k;
+                w[r * cols + c] = @as(f64, @floatFromInt(q_i8[r * cols + c])) * f16BitsToF64(bs_row[b]);
+            }
+        }
+    } else {
+        for (q_i8, 0..) |q, idx| w[idx] = @floatFromInt(q);
+    }
 
     if (p.outer_svh) {
         if (p.rot_out > 1) {
@@ -522,6 +568,8 @@ pub fn evalLinearV6A8SimF64(
     p: DequantParamsV6,
 ) ![]f64 {
     if (x.len != @as(usize, m_tokens) * cols or row_scale.len != rows) return error.LengthMismatch;
+    if ((cols % p.rot_in) != 0) return error.UnsupportedHi2Rotation;
+    try validateBlkScale(p.blk_scale, 1, rows, cols, p.rot_in, p.blk_k);
     const q_w = try decodeTilesV6(allocator, codes, tile_off, tile_code_id, rows, cols, p.cb3_a, p.cb3_b, true);
     defer allocator.free(q_w);
 
@@ -550,17 +598,39 @@ pub fn evalLinearV6A8SimF64(
         }
 
         const ym = y[m * rows ..][0..rows];
-        for (0..rows) |r| {
-            const wr = q_w[r * cols ..][0..cols];
-            var acc: i32 = 0;
-            for (0..cols) |c| {
-                acc += @as(i32, x_q[c]) * @as(i32, wr[c]);
+        if (p.blk_scale) |bs| {
+            const n_blk_k: usize = cols / p.blk_k;
+            for (0..rows) |r| {
+                const wr = q_w[r * cols ..][0..cols];
+                const bs_row = bs[r * n_blk_k ..][0..n_blk_k];
+                var sum_f64: f64 = 0.0;
+                for (0..n_blk_k) |b| {
+                    var blk_acc: i32 = 0;
+                    const c0 = b * p.blk_k;
+                    for (0..p.blk_k) |dc| {
+                        blk_acc += @as(i32, x_q[c0 + dc]) * @as(i32, wr[c0 + dc]);
+                    }
+                    sum_f64 += @as(f64, @floatFromInt(blk_acc)) * f16BitsToF64(bs_row[b]);
+                }
+                var val: f64 = sum_f64 * xsc;
+                if (!p.outer_svh or p.rot_out <= 1) {
+                    val *= @as(f64, @floatCast(row_scale[r]));
+                }
+                ym[r] = val;
             }
-            var val: f64 = @as(f64, @floatFromInt(acc)) * xsc;
-            if (!p.outer_svh or p.rot_out <= 1) {
-                val *= @as(f64, @floatCast(row_scale[r]));
+        } else {
+            for (0..rows) |r| {
+                const wr = q_w[r * cols ..][0..cols];
+                var acc: i32 = 0;
+                for (0..cols) |c| {
+                    acc += @as(i32, x_q[c]) * @as(i32, wr[c]);
+                }
+                var val: f64 = @as(f64, @floatFromInt(acc)) * xsc;
+                if (!p.outer_svh or p.rot_out <= 1) {
+                    val *= @as(f64, @floatCast(row_scale[r]));
+                }
+                ym[r] = val;
             }
-            ym[r] = val;
         }
         if (p.rot_out > 1) {
             fwhtTileInplaceF64(ym, p.rot_out);
@@ -596,7 +666,9 @@ pub const Hi2V6BlobHeader = extern struct {
     row_seed: u32,
     col_off: u32,
     row_off: u32,
-    _pad: [20]u8 = @splat(0),
+    blk_k: u32 = 0,
+    blk_scale_off: u64 = 0,
+    _pad: [8]u8 = @splat(0),
 };
 
 comptime {
@@ -622,6 +694,8 @@ pub const V6BlobBuildInput = struct {
     row_seed: u32 = SEED_ROW_V6,
     col_off: u32 = 0,
     row_off: u32 = 0,
+    blk_scale: ?[]const u16 = null,
+    blk_k: u32 = 0,
 };
 
 pub const V6BlobLayout = struct {
@@ -629,12 +703,14 @@ pub const V6BlobLayout = struct {
     n_words: u32,
     is_soa: bool,
     has_cb3: bool,
+    has_blk_scale: bool,
     codes_bytes: usize,
     tile_off_bytes: usize,
     tile_cid_bytes: usize,
     row_scale_bytes: usize,
     cb3_bytes: usize,
     slice_codes_off_bytes: usize,
+    blk_scale_bytes: usize,
     total_bytes: usize,
 };
 
@@ -645,9 +721,12 @@ pub fn computeV6BlobLayout(
     tile_code_id: []const u8,
     total_code_words: usize,
     has_cb3: bool,
+    blk_k: u32,
 ) !V6BlobLayout {
     if (num_slices == 0 or r_slice == 0 or k_pad == 0) return error.InvalidHi2V6Shape;
     if ((r_slice % TILE_H_V6) != 0 or (k_pad % TILE_W_V6) != 0) return error.InvalidHi2V6Shape;
+    const has_blk_scale = (blk_k > 0);
+    if (has_blk_scale and (k_pad % blk_k) != 0) return error.InvalidHi2V6BlkScale;
     const n_rt: usize = r_slice / TILE_H_V6;
     const n_kt: usize = k_pad / TILE_W_V6;
     const tiles_per_slice: usize = n_rt * n_kt;
@@ -674,6 +753,7 @@ pub fn computeV6BlobLayout(
     const row_scale_bytes: usize = @as(usize, num_slices) * r_slice * 4;
     const cb3_bytes: usize = if (has_cb3) @as(usize, num_slices) * 4 * 4 else 0;
     const slice_codes_off_bytes: usize = if (uniform) 0 else @as(usize, num_slices) * @sizeOf(u64);
+    const blk_scale_bytes: usize = if (has_blk_scale) @as(usize, num_slices) * r_slice * (k_pad / blk_k) * 2 else 0;
 
     var cur: usize = @sizeOf(Hi2V6BlobHeader);
     cur += std.mem.alignForward(usize, codes_bytes, 64);
@@ -682,6 +762,7 @@ pub fn computeV6BlobLayout(
     cur += std.mem.alignForward(usize, row_scale_bytes, 64);
     cur += std.mem.alignForward(usize, cb3_bytes, 64);
     cur += std.mem.alignForward(usize, slice_codes_off_bytes, 64);
+    cur += std.mem.alignForward(usize, blk_scale_bytes, 64);
     cur = std.mem.alignForward(usize, cur, 128);
 
     return .{
@@ -689,12 +770,14 @@ pub fn computeV6BlobLayout(
         .n_words = if (uniform) spec0.n_words else 0,
         .is_soa = uniform,
         .has_cb3 = has_cb3,
+        .has_blk_scale = has_blk_scale,
         .codes_bytes = codes_bytes,
         .tile_off_bytes = tile_off_bytes,
         .tile_cid_bytes = tile_cid_bytes,
         .row_scale_bytes = row_scale_bytes,
         .cb3_bytes = cb3_bytes,
         .slice_codes_off_bytes = slice_codes_off_bytes,
+        .blk_scale_bytes = blk_scale_bytes,
         .total_bytes = cur,
     };
 }
@@ -727,6 +810,7 @@ pub fn repackU24Soa(
 pub fn buildHi2V6Blob(allocator: std.mem.Allocator, in: V6BlobBuildInput) ![]align(64) u8 {
     if ((in.k_pad % in.rot_in) != 0) return error.UnsupportedHi2Rotation;
     if (in.row_scale.len != @as(usize, in.num_slices) * in.r_slice) return error.LengthMismatch;
+    try validateBlkScale(in.blk_scale, in.num_slices, in.r_slice, in.k_pad, in.rot_in, in.blk_k);
     const n_rt: usize = in.r_slice / TILE_H_V6;
     const n_kt: usize = in.k_pad / TILE_W_V6;
     const tiles_per_slice: usize = n_rt * n_kt;
@@ -736,6 +820,7 @@ pub fn buildHi2V6Blob(allocator: std.mem.Allocator, in: V6BlobBuildInput) ![]ali
     }
 
     const has_cb3 = (in.cb3_a != null and in.cb3_a.?.len > 0) or (in.cb3_b != null and in.cb3_b.?.len > 0);
+    const blk_k_eff: u32 = if (in.blk_scale != null) in.blk_k else 0;
     const layout = try computeV6BlobLayout(
         in.num_slices,
         in.r_slice,
@@ -743,6 +828,7 @@ pub fn buildHi2V6Blob(allocator: std.mem.Allocator, in: V6BlobBuildInput) ![]ali
         in.tile_code_id,
         in.codes.len,
         has_cb3,
+        blk_k_eff,
     );
 
     const blob = try allocator.alignedAlloc(u8, .fromByteUnits(64), layout.total_bytes);
@@ -815,12 +901,21 @@ pub fn buildHi2V6Blob(allocator: std.mem.Allocator, in: V6BlobBuildInput) ![]ali
         for (0..in.num_slices) |s| {
             sco_dst[s] = in.tile_off[s * tiles_per_slice];
         }
+        cur += std.mem.alignForward(u64, layout.slice_codes_off_bytes, 64);
+    }
+
+    var blk_scale_off: u64 = 0;
+    if (in.blk_scale) |bs| {
+        blk_scale_off = cur;
+        const bs_dst: [*]u16 = @ptrCast(@alignCast(blob.ptr + cur));
+        @memcpy(bs_dst[0..bs.len], bs);
     }
 
     var flags: u32 = 0;
     if (layout.is_soa) flags |= BLOB_FLAG_SOA;
     if (has_cb3) flags |= BLOB_FLAG_HAS_CB3;
     if (in.outer_svh) flags |= BLOB_FLAG_OUTER_SVH;
+    if (in.blk_scale != null) flags |= BLOB_FLAG_HAS_BLK_SCALE;
 
     const hdr: *Hi2V6BlobHeader = @ptrCast(blob.ptr);
     hdr.* = .{
@@ -843,6 +938,8 @@ pub fn buildHi2V6Blob(allocator: std.mem.Allocator, in: V6BlobBuildInput) ![]ali
         .row_seed = in.row_seed,
         .col_off = in.col_off,
         .row_off = in.row_off,
+        .blk_k = blk_k_eff,
+        .blk_scale_off = blk_scale_off,
     };
     return blob;
 }
@@ -852,6 +949,13 @@ pub fn parseBlobHeader(blob_bytes: []const u8) !*const Hi2V6BlobHeader {
     if (@intFromPtr(blob_bytes.ptr) % 64 != 0) return error.UnalignedBlob;
     const hdr: *const Hi2V6BlobHeader = @ptrCast(@alignCast(blob_bytes.ptr));
     if (!std.mem.eql(u8, &hdr.magic, &HI2_V6_BLOB_MAGIC)) return error.InvalidBlobMagic;
+    if ((hdr.flags & BLOB_FLAG_HAS_BLK_SCALE) != 0) {
+        if (hdr.blk_k == 0 or hdr.rot_in == 0 or (hdr.blk_k % hdr.rot_in) != 0 or (hdr.k_pad % hdr.blk_k) != 0 or hdr.blk_scale_off == 0) {
+            return error.InvalidHi2V6BlkScale;
+        }
+        const bs_bytes = @as(u64, hdr.num_slices) * hdr.r_slice * (hdr.k_pad / hdr.blk_k) * 2;
+        if (hdr.blk_scale_off + bs_bytes > blob_bytes.len) return error.InvalidBlob;
+    }
     return hdr;
 }
 
@@ -859,6 +963,13 @@ fn readBlobCb3(blob_bytes: []const u8, hdr: *const Hi2V6BlobHeader) struct { a: 
     if ((hdr.flags & BLOB_FLAG_HAS_CB3) == 0 or hdr.cb3_words_off == 0) return .{ .a = null, .b = null };
     const ptr: [*]const i8 = @ptrCast(blob_bytes.ptr + hdr.cb3_words_off);
     return .{ .a = ptr[0..8].*, .b = ptr[8..16].* };
+}
+
+fn readBlobBlkScale(blob_bytes: []const u8, hdr: *const Hi2V6BlobHeader) ?[]const u16 {
+    if ((hdr.flags & BLOB_FLAG_HAS_BLK_SCALE) == 0 or hdr.blk_scale_off == 0) return null;
+    const ptr: [*]const u16 = @ptrCast(@alignCast(blob_bytes.ptr + hdr.blk_scale_off));
+    const n_elems = @as(usize, hdr.num_slices) * hdr.r_slice * (hdr.k_pad / hdr.blk_k);
+    return ptr[0..n_elems];
 }
 
 fn allocBlobCommon(
@@ -871,6 +982,7 @@ fn allocBlobCommon(
     is_soa: bool,
     has_cb3: bool,
     outer_svh: bool,
+    blk_k: u32,
     total_words: usize,
     rot_in: u16,
     rot_out: u16,
@@ -889,6 +1001,8 @@ fn allocBlobCommon(
     const row_scale_bytes: usize = @as(usize, num_slices) * r_slice * 4;
     const cb3_bytes: usize = if (has_cb3) @as(usize, num_slices) * 16 else 0;
     const slice_codes_off_bytes: usize = if (is_soa) 0 else @as(usize, num_slices) * @sizeOf(u64);
+    const has_blk_scale = (blk_k > 0);
+    const blk_scale_bytes: usize = if (has_blk_scale) @as(usize, num_slices) * r_slice * (k_pad / blk_k) * 2 else 0;
 
     var cur: usize = @sizeOf(Hi2V6BlobHeader);
     const codes_off: u64 = cur;
@@ -903,6 +1017,8 @@ fn allocBlobCommon(
     cur += std.mem.alignForward(usize, cb3_bytes, 64);
     const slice_codes_off_off: u64 = if (slice_codes_off_bytes > 0) cur else 0;
     cur += std.mem.alignForward(usize, slice_codes_off_bytes, 64);
+    const blk_scale_off: u64 = if (blk_scale_bytes > 0) cur else 0;
+    cur += std.mem.alignForward(usize, blk_scale_bytes, 64);
     const total_bytes = std.mem.alignForward(usize, cur, 128);
 
     const out = try allocator.alignedAlloc(u8, .fromByteUnits(64), total_bytes);
@@ -911,6 +1027,7 @@ fn allocBlobCommon(
     if (is_soa) flags |= BLOB_FLAG_SOA;
     if (has_cb3) flags |= BLOB_FLAG_HAS_CB3;
     if (outer_svh) flags |= BLOB_FLAG_OUTER_SVH;
+    if (has_blk_scale) flags |= BLOB_FLAG_HAS_BLK_SCALE;
     const hdr: *Hi2V6BlobHeader = @ptrCast(out.ptr);
     hdr.* = .{
         .num_slices = num_slices,
@@ -932,6 +1049,8 @@ fn allocBlobCommon(
         .row_seed = row_seed,
         .col_off = col_off,
         .row_off = row_off,
+        .blk_k = blk_k,
+        .blk_scale_off = blk_scale_off,
     };
     return out;
 }
@@ -940,6 +1059,29 @@ pub const RowRange = struct {
     row_start: u32,
     row_count: u32,
 };
+
+fn copyBlobBlkScaleRowRanges(
+    src_blob: []const u8,
+    hdr: *const Hi2V6BlobHeader,
+    out_blob: []u8,
+    out_hdr: *const Hi2V6BlobHeader,
+    ranges: []const RowRange,
+    total_rows: u32,
+) void {
+    const src_bs = readBlobBlkScale(src_blob, hdr) orelse return;
+    const n_blk_k: usize = hdr.k_pad / hdr.blk_k;
+    const dst_bs: [*]u16 = @ptrCast(@alignCast(out_blob.ptr + out_hdr.blk_scale_off));
+    for (0..hdr.num_slices) |s| {
+        const s_src = src_bs[s * hdr.r_slice * n_blk_k ..];
+        const s_dst = dst_bs + s * total_rows * n_blk_k;
+        var r_dst: usize = 0;
+        for (ranges) |rg| {
+            const cnt = rg.row_count * n_blk_k;
+            @memcpy(s_dst[r_dst * n_blk_k ..][0..cnt], s_src[rg.row_start * n_blk_k ..][0..cnt]);
+            r_dst += rg.row_count;
+        }
+    }
+}
 
 /// Slices and concatenates `ranges` (each `[row_start, row_start + row_count)` aligned to 16)
 /// from every slice of an `HI2BLOB3` into a new `HI2BLOB3`, preserving SoA when uniform.
@@ -974,6 +1116,7 @@ pub fn sliceHi2V6BlobRowRanges(
     const is_soa = (hdr.flags & BLOB_FLAG_SOA) != 0;
     const has_cb3 = (hdr.flags & BLOB_FLAG_HAS_CB3) != 0;
     const outer_svh = (hdr.flags & BLOB_FLAG_OUTER_SVH) != 0;
+    const blk_k: u32 = if ((hdr.flags & BLOB_FLAG_HAS_BLK_SCALE) != 0) hdr.blk_k else 0;
     const src_rs: [*]const f32 = @ptrCast(@alignCast(src_blob.ptr + hdr.row_scale_off));
     const row_off_out: u32 = if (ranges.len == 1) hdr.row_off + ranges[0].row_start else hdr.row_off;
 
@@ -990,6 +1133,7 @@ pub fn sliceHi2V6BlobRowRanges(
             true,
             has_cb3,
             outer_svh,
+            blk_k,
             total_words,
             hdr.rot_in,
             hdr.rot_out,
@@ -1023,6 +1167,7 @@ pub fn sliceHi2V6BlobRowRanges(
         if (has_cb3) {
             @memcpy(out[@intCast(out_hdr.cb3_words_off)..][0 .. n_slices * 16], src_blob[@intCast(hdr.cb3_words_off)..][0 .. n_slices * 16]);
         }
+        copyBlobBlkScaleRowRanges(src_blob, hdr, out, out_hdr, ranges, total_rows);
         return out;
     }
 
@@ -1051,6 +1196,7 @@ pub fn sliceHi2V6BlobRowRanges(
         false,
         has_cb3,
         outer_svh,
+        blk_k,
         total_words,
         hdr.rot_in,
         hdr.rot_out,
@@ -1102,6 +1248,7 @@ pub fn sliceHi2V6BlobRowRanges(
     if (has_cb3) {
         @memcpy(out[@intCast(out_hdr.cb3_words_off)..][0 .. n_slices * 16], src_blob[@intCast(hdr.cb3_words_off)..][0 .. n_slices * 16]);
     }
+    copyBlobBlkScaleRowRanges(src_blob, hdr, out, out_hdr, ranges, total_rows);
     return out;
 }
 
@@ -1131,6 +1278,25 @@ pub fn sliceHi2V6BlobSplitHalfRowSharded(
     });
 }
 
+fn copyBlobBlkScaleKShard(
+    src_blob: []const u8,
+    hdr: *const Hi2V6BlobHeader,
+    out_blob: []u8,
+    out_hdr: *const Hi2V6BlobHeader,
+    k0: u32,
+    k_len: u32,
+) void {
+    const src_bs = readBlobBlkScale(src_blob, hdr) orelse return;
+    const n_blk_src: usize = hdr.k_pad / hdr.blk_k;
+    const b0: usize = k0 / hdr.blk_k;
+    const b_new: usize = k_len / hdr.blk_k;
+    const dst_bs: [*]u16 = @ptrCast(@alignCast(out_blob.ptr + out_hdr.blk_scale_off));
+    const total_rows = @as(usize, hdr.num_slices) * hdr.r_slice;
+    for (0..total_rows) |r| {
+        @memcpy(dst_bs[r * b_new ..][0..b_new], src_bs[r * n_blk_src + b0 ..][0..b_new]);
+    }
+}
+
 /// Slices columns `[k0, k0 + k_len)` from every slice of an `HI2BLOB3` for row-parallel K sharding.
 pub fn sliceHi2V6BlobKShard(
     allocator: std.mem.Allocator,
@@ -1144,6 +1310,10 @@ pub fn sliceHi2V6BlobKShard(
     }
     if ((k0 % TILE_W_V6) != 0 or (k_len % TILE_W_V6) != 0 or k0 + k_len > hdr.k_pad) {
         return error.KShardOutOfBounds;
+    }
+    const blk_k: u32 = if ((hdr.flags & BLOB_FLAG_HAS_BLK_SCALE) != 0) hdr.blk_k else 0;
+    if (blk_k > 0 and ((k0 % blk_k) != 0 or (k_len % blk_k) != 0)) {
+        return error.InvalidHi2V6BlkScale;
     }
     const n_slices: usize = hdr.num_slices;
     const n_rt: usize = hdr.r_slice / TILE_H_V6;
@@ -1171,6 +1341,7 @@ pub fn sliceHi2V6BlobKShard(
             true,
             has_cb3,
             outer_svh,
+            blk_k,
             total_words,
             hdr.rot_in,
             hdr.rot_out,
@@ -1198,6 +1369,7 @@ pub fn sliceHi2V6BlobKShard(
         if (has_cb3) {
             @memcpy(out[@intCast(out_hdr.cb3_words_off)..][0 .. n_slices * 16], src_blob[@intCast(hdr.cb3_words_off)..][0 .. n_slices * 16]);
         }
+        copyBlobBlkScaleKShard(src_blob, hdr, out, out_hdr, k0, k_len);
         return out;
     }
 
@@ -1226,6 +1398,7 @@ pub fn sliceHi2V6BlobKShard(
         false,
         has_cb3,
         outer_svh,
+        blk_k,
         total_words,
         hdr.rot_in,
         hdr.rot_out,
@@ -1273,16 +1446,25 @@ pub fn sliceHi2V6BlobKShard(
     if (has_cb3) {
         @memcpy(out[@intCast(out_hdr.cb3_words_off)..][0 .. n_slices * 16], src_blob[@intCast(hdr.cb3_words_off)..][0 .. n_slices * 16]);
     }
+    copyBlobBlkScaleKShard(src_blob, hdr, out, out_hdr, k0, k_len);
     return out;
 }
 
-/// Evaluates `y = x @ W^T` in FP64 directly from a single-slice `HI2BLOB3`.
-pub fn evalBlobV6F64(
-    allocator: std.mem.Allocator,
-    blob_bytes: []const u8,
-    x: []const f32,
-    m_tokens: u32,
-) ![]f64 {
+const RecoveredBlobView = struct {
+    aos_codes: []u32,
+    tile_off: []u32,
+    tile_cid: []u8,
+    row_scale: []const f32,
+    params: DequantParamsV6,
+
+    fn deinit(self: *const RecoveredBlobView, allocator: std.mem.Allocator) void {
+        allocator.free(self.tile_cid);
+        allocator.free(self.tile_off);
+        allocator.free(self.aos_codes);
+    }
+};
+
+fn recoverSingleSliceBlobView(allocator: std.mem.Allocator, blob_bytes: []const u8) !struct { hdr: *const Hi2V6BlobHeader, view: RecoveredBlobView } {
     const hdr = try parseBlobHeader(blob_bytes);
     if (hdr.num_slices != 1) return error.InvalidHi2V6Shape;
 
@@ -1292,14 +1474,14 @@ pub fn evalBlobV6F64(
     const src_codes: [*]const u32 = @ptrCast(@alignCast(blob_bytes.ptr + hdr.codes_off));
     const src_rs: [*]const f32 = @ptrCast(@alignCast(blob_bytes.ptr + hdr.row_scale_off));
     const cb3 = readBlobCb3(blob_bytes, hdr);
+    const blk_scale = readBlobBlkScale(blob_bytes, hdr);
 
-    // Recover AoS view for decoding if SoA.
     const aos_codes = try allocator.alloc(u32, @intCast(hdr.total_words));
-    defer allocator.free(aos_codes);
+    errdefer allocator.free(aos_codes);
     const tile_off = try allocator.alloc(u32, n_tiles + 1);
-    defer allocator.free(tile_off);
+    errdefer allocator.free(tile_off);
     const tile_cid = try allocator.alloc(u8, n_tiles);
-    defer allocator.free(tile_cid);
+    errdefer allocator.free(tile_cid);
 
     if ((hdr.flags & BLOB_FLAG_SOA) != 0) {
         const nw: usize = hdr.n_words;
@@ -1323,28 +1505,74 @@ pub fn evalBlobV6F64(
         @memcpy(tile_cid, src_tc[0..n_tiles]);
     }
 
+    return .{
+        .hdr = hdr,
+        .view = .{
+            .aos_codes = aos_codes,
+            .tile_off = tile_off,
+            .tile_cid = tile_cid,
+            .row_scale = src_rs[0..hdr.r_slice],
+            .params = .{
+                .rot_in = hdr.rot_in,
+                .rot_out = hdr.rot_out,
+                .outer_svh = (hdr.flags & BLOB_FLAG_OUTER_SVH) != 0,
+                .col_seed = hdr.col_seed,
+                .row_seed = hdr.row_seed,
+                .col_off = hdr.col_off,
+                .row_off = hdr.row_off,
+                .cb3_a = cb3.a,
+                .cb3_b = cb3.b,
+                .blk_scale = blk_scale,
+                .blk_k = if (blk_scale != null) hdr.blk_k else 0,
+            },
+        },
+    };
+}
+
+/// Evaluates `y = x @ W^T` in FP64 directly from a single-slice `HI2BLOB3`.
+pub fn evalBlobV6F64(
+    allocator: std.mem.Allocator,
+    blob_bytes: []const u8,
+    x: []const f32,
+    m_tokens: u32,
+) ![]f64 {
+    const rec = try recoverSingleSliceBlobView(allocator, blob_bytes);
+    defer rec.view.deinit(allocator);
     const w_f64 = try dequantizeLinearV6F64(
         allocator,
-        aos_codes,
-        tile_off,
-        tile_cid,
-        src_rs[0..hdr.r_slice],
-        hdr.r_slice,
-        hdr.k_pad,
-        .{
-            .rot_in = hdr.rot_in,
-            .rot_out = hdr.rot_out,
-            .outer_svh = (hdr.flags & BLOB_FLAG_OUTER_SVH) != 0,
-            .col_seed = hdr.col_seed,
-            .row_seed = hdr.row_seed,
-            .col_off = hdr.col_off,
-            .row_off = hdr.row_off,
-            .cb3_a = cb3.a,
-            .cb3_b = cb3.b,
-        },
+        rec.view.aos_codes,
+        rec.view.tile_off,
+        rec.view.tile_cid,
+        rec.view.row_scale,
+        rec.hdr.r_slice,
+        rec.hdr.k_pad,
+        rec.view.params,
     );
     defer allocator.free(w_f64);
-    return evalLinearV6F64(allocator, x, w_f64, m_tokens, hdr.r_slice, hdr.k_pad);
+    return evalLinearV6F64(allocator, x, w_f64, m_tokens, rec.hdr.r_slice, rec.hdr.k_pad);
+}
+
+/// Evaluates `a8_pertok` forward pass in FP64 directly from a single-slice `HI2BLOB3`.
+pub fn evalBlobV6A8SimF64(
+    allocator: std.mem.Allocator,
+    blob_bytes: []const u8,
+    x: []const f32,
+    m_tokens: u32,
+) ![]f64 {
+    const rec = try recoverSingleSliceBlobView(allocator, blob_bytes);
+    defer rec.view.deinit(allocator);
+    return evalLinearV6A8SimF64(
+        allocator,
+        x,
+        rec.view.aos_codes,
+        rec.view.tile_off,
+        rec.view.tile_cid,
+        rec.view.row_scale,
+        m_tokens,
+        rec.hdr.r_slice,
+        rec.hdr.k_pad,
+        rec.view.params,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1524,4 +1752,233 @@ test "HI2 v6.0 FP64 oracle and HI2BLOB3 SoA / mixed slicing parity" {
         for (0..32) |r| try std.testing.expectApproxEqAbs(y_full[m * rows + 16 + r], y_rr[m * 48 + r], 1e-12);
         for (0..16) |r| try std.testing.expectApproxEqAbs(y_full[m * rows + 80 + r], y_rr[m * 48 + 32 + r], 1e-12);
     }
+}
+
+test "HI2 v6.1 blk_scale dequant, a8_pertok parity, HI2BLOB3 SoA/AoS slicing, and negative validation" {
+    const alloc = std.testing.allocator;
+    const rows: u32 = 128;
+    const cols: u32 = 512;
+    const blk_k: u32 = 128;
+    const n_blk: usize = cols / blk_k;
+    const n_rt = rows / TILE_H_V6;
+    const n_kt = cols / TILE_W_V6;
+    const n_tiles = n_rt * n_kt;
+
+    const cid: u8 = 9; // u24_tri_f2_k4_d2
+    const nw: usize = 32;
+    const codes = try alloc.alloc(u32, n_tiles * nw);
+    defer alloc.free(codes);
+    const tile_off = try alloc.alloc(u32, n_tiles + 1);
+    defer alloc.free(tile_off);
+    const tile_cid = try alloc.alloc(u8, n_tiles);
+    defer alloc.free(tile_cid);
+    const row_scale = try alloc.alloc(f32, rows);
+    defer alloc.free(row_scale);
+    const blk_scale = try alloc.alloc(u16, @as(usize, rows) * n_blk);
+    defer alloc.free(blk_scale);
+
+    var prng = std.Random.DefaultPrng.init(1337);
+    const rng = prng.random();
+    tile_off[0] = 0;
+    for (0..n_tiles) |tid| {
+        tile_cid[tid] = cid;
+        tile_off[tid + 1] = @intCast((tid + 1) * nw);
+        for (0..nw) |w| codes[tid * nw + w] = rng.int(u32);
+    }
+    for (row_scale, 0..) |*rs, r| rs.* = (0.01 + 0.001 * @as(f32, @floatFromInt(r % 13))) * (if ((r & 1) == 1) @as(f32, -1.0) else 1.0);
+    for (0..rows) |r| {
+        for (0..n_blk) |b| {
+            const v: f16 = @floatCast(0.5 + 0.25 * @as(f64, @floatFromInt((r * 3 + b * 5) % 7)));
+            blk_scale[r * n_blk + b] = @bitCast(v);
+        }
+    }
+
+    const x = try alloc.alloc(f32, 2 * cols);
+    defer alloc.free(x);
+    for (x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 31)) - 15)) * 0.04;
+
+    // 1. Uniform SoA HI2BLOB3 roundtrip + outer_svh=true, rot_out=128 vs direct FP64 dequant oracle
+    const blob = try buildHi2V6Blob(alloc, .{
+        .num_slices = 1,
+        .r_slice = rows,
+        .k_pad = cols,
+        .codes = codes,
+        .tile_off = tile_off,
+        .tile_code_id = tile_cid,
+        .row_scale = row_scale,
+        .rot_in = 128,
+        .rot_out = 128,
+        .outer_svh = true,
+        .blk_scale = blk_scale,
+        .blk_k = blk_k,
+    });
+    defer alloc.free(blob);
+    const hdr = try parseBlobHeader(blob);
+    try std.testing.expect((hdr.flags & BLOB_FLAG_HAS_BLK_SCALE) != 0);
+    try std.testing.expectEqual(blk_k, hdr.blk_k);
+
+    const w_f64 = try dequantizeLinearV6F64(alloc, codes, tile_off, tile_cid, row_scale, rows, cols, .{
+        .rot_in = 128,
+        .rot_out = 128,
+        .outer_svh = true,
+        .blk_scale = blk_scale,
+        .blk_k = blk_k,
+    });
+    defer alloc.free(w_f64);
+    const y_ref = try evalLinearV6F64(alloc, x, w_f64, 2, rows, cols);
+    defer alloc.free(y_ref);
+    const y_blob = try evalBlobV6F64(alloc, blob, x, 2);
+    defer alloc.free(y_blob);
+    for (y_ref, y_blob) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-12);
+
+    // Verify blk_scale != 1.0 actually changes output vs unscaled v6.0
+    const w_nobs_f64 = try dequantizeLinearV6F64(alloc, codes, tile_off, tile_cid, row_scale, rows, cols, .{
+        .rot_in = 128,
+        .rot_out = 128,
+        .outer_svh = true,
+    });
+    defer alloc.free(w_nobs_f64);
+    const y_nobs = try evalLinearV6F64(alloc, x, w_nobs_f64, 2, rows, cols);
+    defer alloc.free(y_nobs);
+    var max_diff: f64 = 0.0;
+    for (y_ref, y_nobs) |a, b| max_diff = @max(max_diff, @abs(a - b));
+    try std.testing.expect(max_diff > 1e-2);
+
+    // 2. a8_pertok simulation parity (both outer_svh=true and outer_svh=false, rot_out=128 and rot_out=1)
+    const y_a8 = try evalBlobV6A8SimF64(alloc, blob, x, 2);
+    defer alloc.free(y_a8);
+    var sq_err: f64 = 0.0;
+    var sq_ref: f64 = 0.0;
+    for (y_ref, y_a8) |a, b| {
+        sq_err += (a - b) * (a - b);
+        sq_ref += a * a;
+    }
+    try std.testing.expect(@sqrt(sq_err / sq_ref) < 2e-2);
+
+    // 3. K-shard & Row-ranges slicing parity on SoA with blk_scale (rot_out = 1)
+    const blob_r1 = try buildHi2V6Blob(alloc, .{
+        .num_slices = 1,
+        .r_slice = rows,
+        .k_pad = cols,
+        .codes = codes,
+        .tile_off = tile_off,
+        .tile_code_id = tile_cid,
+        .row_scale = row_scale,
+        .rot_in = 128,
+        .rot_out = 1,
+        .outer_svh = false,
+        .blk_scale = blk_scale,
+        .blk_k = blk_k,
+    });
+    defer alloc.free(blob_r1);
+    const y_full = try evalBlobV6F64(alloc, blob_r1, x, 2);
+    defer alloc.free(y_full);
+
+    const k0_blob = try sliceHi2V6BlobKShard(alloc, blob_r1, 0, 256);
+    defer alloc.free(k0_blob);
+    const k1_blob = try sliceHi2V6BlobKShard(alloc, blob_r1, 256, 256);
+    defer alloc.free(k1_blob);
+    const x0 = try alloc.alloc(f32, 2 * 256);
+    defer alloc.free(x0);
+    const x1 = try alloc.alloc(f32, 2 * 256);
+    defer alloc.free(x1);
+    for (0..2) |m| {
+        @memcpy(x0[m * 256 ..][0..256], x[m * cols ..][0..256]);
+        @memcpy(x1[m * 256 ..][0..256], x[m * cols + 256 ..][0..256]);
+    }
+    const y0 = try evalBlobV6F64(alloc, k0_blob, x0, 2);
+    defer alloc.free(y0);
+    const y1 = try evalBlobV6F64(alloc, k1_blob, x1, 2);
+    defer alloc.free(y1);
+    for (0..y_full.len) |i| try std.testing.expectApproxEqAbs(y_full[i], y0[i] + y1[i], 1e-10);
+
+    // Unaligned K-shard relative to blk_k=256 MUST fail
+    const blob_bk256 = try buildHi2V6Blob(alloc, .{
+        .num_slices = 1,
+        .r_slice = rows,
+        .k_pad = cols,
+        .codes = codes,
+        .tile_off = tile_off,
+        .tile_code_id = tile_cid,
+        .row_scale = row_scale,
+        .rot_in = 128,
+        .rot_out = 1,
+        .outer_svh = true,
+        .blk_scale = blk_scale[0 .. @as(usize, rows) * 2],
+        .blk_k = 256,
+    });
+    defer alloc.free(blob_bk256);
+    try std.testing.expectError(error.InvalidHi2V6BlkScale, sliceHi2V6BlobKShard(alloc, blob_bk256, 128, 256));
+
+    // Row-ranges slicing parity on Mixed AoS blob with blk_scale
+    const mixed_cid = try alloc.dupe(u8, tile_cid);
+    defer alloc.free(mixed_cid);
+    mixed_cid[0] = 23; // plain8 for tile 0 -> mixed AoS
+    var mixed_off = try alloc.alloc(u32, n_tiles + 1);
+    defer alloc.free(mixed_off);
+    mixed_off[0] = 0;
+    for (0..n_tiles) |tid| {
+        mixed_off[tid + 1] = mixed_off[tid] + (try codeSpec(mixed_cid[tid])).n_words;
+    }
+    const mixed_codes = try alloc.alloc(u32, mixed_off[n_tiles]);
+    defer alloc.free(mixed_codes);
+    for (mixed_codes, 0..) |*cw, i| cw.* = if (i < 64) @as(u32, 0x05030201) else rng.int(u32);
+
+    const mixed_blob = try buildHi2V6Blob(alloc, .{
+        .num_slices = 1,
+        .r_slice = rows,
+        .k_pad = cols,
+        .codes = mixed_codes,
+        .tile_off = mixed_off,
+        .tile_code_id = mixed_cid,
+        .row_scale = row_scale,
+        .rot_in = 128,
+        .rot_out = 1,
+        .outer_svh = true,
+        .blk_scale = blk_scale,
+        .blk_k = blk_k,
+    });
+    defer alloc.free(mixed_blob);
+    const y_mix_full = try evalBlobV6F64(alloc, mixed_blob, x, 2);
+    defer alloc.free(y_mix_full);
+
+    const mix_rr = try sliceHi2V6BlobRowRanges(alloc, mixed_blob, &.{
+        .{ .row_start = 16, .row_count = 32 },
+        .{ .row_start = 80, .row_count = 16 },
+    });
+    defer alloc.free(mix_rr);
+    const y_mix_rr = try evalBlobV6F64(alloc, mix_rr, x, 2);
+    defer alloc.free(y_mix_rr);
+    for (0..2) |m| {
+        for (0..32) |r| try std.testing.expectApproxEqAbs(y_mix_full[m * rows + 16 + r], y_mix_rr[m * 48 + r], 1e-12);
+        for (0..16) |r| try std.testing.expectApproxEqAbs(y_mix_full[m * rows + 80 + r], y_mix_rr[m * 48 + 32 + r], 1e-12);
+    }
+
+    const mix_k0 = try sliceHi2V6BlobKShard(alloc, mixed_blob, 0, 256);
+    defer alloc.free(mix_k0);
+    const mix_k1 = try sliceHi2V6BlobKShard(alloc, mixed_blob, 256, 256);
+    defer alloc.free(mix_k1);
+    const ym0 = try evalBlobV6F64(alloc, mix_k0, x0, 2);
+    defer alloc.free(ym0);
+    const ym1 = try evalBlobV6F64(alloc, mix_k1, x1, 2);
+    defer alloc.free(ym1);
+    for (0..y_mix_full.len) |i| try std.testing.expectApproxEqAbs(y_mix_full[i], ym0[i] + ym1[i], 1e-10);
+
+    // 4. Negative validation for blk_scale values and blk_k geometry
+    const bad_vals = [_]u16{
+        0x0000, // +0.0
+        0x8000, // -0.0
+        0xBC00, // -1.0
+        0x7C00, // +Inf
+        0xFC00, // -Inf
+        0x7E00, // NaN
+    };
+    for (bad_vals) |bad_u16| {
+        blk_scale[5] = bad_u16;
+        try std.testing.expectError(error.InvalidHi2V6BlkScale, validateBlkScale(blk_scale, 1, rows, cols, 128, blk_k));
+    }
+    blk_scale[5] = @bitCast(@as(f16, 1.0));
+    try std.testing.expectError(error.InvalidHi2V6BlkScale, validateBlkScale(blk_scale, 1, rows, cols, 256, 128));
+    try std.testing.expectError(error.InvalidHi2V6BlkScale, validateBlkScale(blk_scale, 1, rows, cols, 128, 0));
+    try std.testing.expectError(error.LengthMismatch, validateBlkScale(blk_scale[0 .. blk_scale.len - 1], 1, rows, cols, 128, blk_k));
 }
