@@ -248,6 +248,7 @@ fn testShortConvTiled(c: Ctx, ksize: u32, hidden: u32, out: anytype) !void {
 }
 
 fn testMlpSwigluGemm(c: Ctx, out: anytype) !void {
+    const mlp_k = c.k.mlp_swiglu_gemm orelse return;
     const M: usize = 135;
     const K: usize = 256;
     const N: usize = 192;
@@ -270,7 +271,7 @@ fn testMlpSwigluGemm(c: Ctx, out: anytype) !void {
 
     const ntm: u32 = @intCast((M + 63) / 64);
     const ntn: u32 = @intCast((N + 63) / 64);
-    try launch(c, c.k.mlp_swiglu_gemm, .{ ntm * ntn, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Lfm3MlpSwigluGemmArgs{
+    try launch(c, mlp_k, .{ ntm * ntn, 1, 1 }, .{ 128, 1, 1 }, abi.Hix2Lfm3MlpSwigluGemmArgs{
         .x_va = x_d.va,
         .w1_va = w1_d.va,
         .w3_va = w3_d.va,

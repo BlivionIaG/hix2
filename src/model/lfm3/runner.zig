@@ -27,10 +27,10 @@ pub const Kernels = struct {
     attn_split: hal.KernelDesc,
     attn_combine: hal.KernelDesc,
     attn_tiled: hal.KernelDesc,
-    mlp_swiglu_gemm: hal.KernelDesc,
-    decode_mega_b1: hal.KernelDesc,
-    decode_mega_b4: hal.KernelDesc,
-    decode_mega_batch: hal.KernelDesc,
+    mlp_swiglu_gemm: ?hal.KernelDesc,
+    decode_mega_b1: ?hal.KernelDesc,
+    decode_mega_b4: ?hal.KernelDesc,
+    decode_mega_batch: ?hal.KernelDesc,
     dense_multi: hal.KernelDesc,
     gemv_f16_multi: hal.KernelDesc,
     argmax_rows: hal.KernelDesc,
@@ -50,6 +50,13 @@ pub fn loadModule(
     return device.loadHsacoFile(allocator, io, 0, hsaco_dir, filename);
 }
 
+fn loadOptionalGpuKernel(device: hal.DeviceHAL, mod: hal.ModuleHandle, name: [:0]const u8) !?hal.KernelDesc {
+    return device.getKernel(mod, name) catch |err| {
+        if (err == error.KernelNotFound and device.vtable.gpuInfo == null) return null;
+        return err;
+    };
+}
+
 pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, hsaco_dir: []const u8) !Kernels {
     const blk = try loadModule(allocator, io, device, hsaco_dir, "lfm3_block");
     const common = try loadModule(allocator, io, device, hsaco_dir, "common_ops");
@@ -64,10 +71,10 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
         .attn_split = try device.getKernel(blk, "hix2_lfm3_attn_split_f16"),
         .attn_combine = try device.getKernel(blk, "hix2_lfm3_attn_combine_f16"),
         .attn_tiled = try device.getKernel(blk, "hix2_lfm3_attn_tiled_f16"),
-        .mlp_swiglu_gemm = try device.getKernel(blk, "hix2_lfm3_mlp_swiglu_gemm_64x64"),
-        .decode_mega_b1 = try device.getKernel(blk, "hix2_lfm3_decode_mega_b1_f16"),
-        .decode_mega_b4 = try device.getKernel(blk, "hix2_lfm3_decode_mega_b4_f16"),
-        .decode_mega_batch = try device.getKernel(blk, "hix2_lfm3_decode_mega_batch_f16"),
+        .mlp_swiglu_gemm = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_mlp_swiglu_gemm_64x64"),
+        .decode_mega_b1 = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_decode_mega_b1_f16"),
+        .decode_mega_b4 = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_decode_mega_b4_f16"),
+        .decode_mega_batch = try loadOptionalGpuKernel(device, blk, "hix2_lfm3_decode_mega_batch_f16"),
         .dense_multi = try device.getKernel(common, "hix2_batched_dense_multi"),
         .gemv_f16_multi = try device.getKernel(common, "hix2_gemv_f16_multi"),
         .argmax_rows = try device.getKernel(common, "hix2_batched_softcap_argmax"),
@@ -446,14 +453,16 @@ pub const Runner = struct {
         r.logits = (try arena.alloc(@as(usize, @max(@as(u32, 1), max_batch)) * C.vocab_size * 4, 256)).va;
         r.out_tok = (try arena.alloc(@as(usize, @max(@as(u32, 1), max_batch)) * 4 + 256, 256)).va;
 
-        if (device.vtable.gpuInfo != null and max_batch <= abi.HIX2_LFM3_MEGA_MAX_B) {
+        if (device.vtable.gpuInfo != null and max_batch <= abi.HIX2_LFM3_MEGA_MAX_B and
+            k.decode_mega_b1 != null and k.decode_mega_b4 != null and k.decode_mega_batch != null)
+        {
             const gpu = device.gpuInfo(q.dev_idx);
             r.is_rdna3 = gpu.gfx_target >= 110000 and gpu.gfx_target != hal.CPU_GFX_TARGET;
             const simd_per_cu = @max(@as(u32, 1), gpu.simd_per_cu);
             const cu_count = @max(@as(u32, 1), gpu.simd_count / simd_per_cu);
-            const res_b1 = hal.maxResidentCtasForKernel(gpu, 256, 0, k.decode_mega_b1);
-            const res_b4 = hal.maxResidentCtasForKernel(gpu, 256, 0, k.decode_mega_b4);
-            const res_batch = hal.maxResidentCtasForKernel(gpu, 256, 0, k.decode_mega_batch);
+            const res_b1 = hal.maxResidentCtasForKernel(gpu, 256, 0, k.decode_mega_b1.?);
+            const res_b4 = hal.maxResidentCtasForKernel(gpu, 256, 0, k.decode_mega_b4.?);
+            const res_batch = hal.maxResidentCtasForKernel(gpu, 256, 0, k.decode_mega_batch.?);
             var ctas_b1 = @min(@min(cu_count * 2, res_b1), mega_max_ctas);
             if (ctas_b1 >= 4) ctas_b1 = (ctas_b1 / 4) * 4;
             const ctas_batch = @min(@min(cu_count * 2, @min(res_b4, res_batch)), mega_max_ctas);
@@ -809,7 +818,7 @@ pub const Runner = struct {
     fn mlp(self: *Runner, li: usize, h: u64, m: u32, normed_in: bool, next_norm: u64) !void {
         const l = &self.w.layers[li];
         if (!normed_in) try self.rms(h, l.ffn_norm, 0, self.n, m);
-        if (m >= gemm_min_m and (!self.is_rdna3 or m <= 512)) {
+        if (self.k.mlp_swiglu_gemm != null and m >= gemm_min_m and (!self.is_rdna3 or m <= 512)) {
             const ntm = (m + 63) / 64;
             const ntn = (C.inter + 63) / 64;
             const ga = abi.Hix2Lfm3MlpSwigluGemmArgs{
@@ -822,7 +831,7 @@ pub const Runner = struct {
                 .k_cols = C.hidden,
                 .pad = 0,
             };
-            try self.submit(self.k.mlp_swiglu_gemm, .{ ntm * ntn, 1, 1 }, .{ 128, 1, 1 }, &ga);
+            try self.submit(self.k.mlp_swiglu_gemm.?, .{ ntm * ntn, 1, 1 }, .{ 128, 1, 1 }, &ga);
         } else {
             try self.proj(self.n, m, C.hidden, &.{
                 .{ .w = l.w1, .out = self.ma, .n = C.inter },
@@ -898,7 +907,7 @@ pub const Runner = struct {
             args.start_pos[i] = r.start_pos;
             if (i < in_toks.len) args.in_tok[i] = in_toks[i];
         }
-        const kern = if (refs.len == 1) self.k.decode_mega_b1 else if (refs.len <= 4) self.k.decode_mega_b4 else self.k.decode_mega_batch;
+        const kern = (if (refs.len == 1) self.k.decode_mega_b1 else if (refs.len <= 4) self.k.decode_mega_b4 else self.k.decode_mega_batch).?;
         const ctas = if (refs.len == 1) self.mega_ctas_b1 else self.mega_ctas_batch;
         try self.submit(kern, .{ ctas, 1, 1 }, .{ 256, 1, 1 }, &args);
     }
