@@ -108,6 +108,7 @@ pub const Qwen4EngineConfig = struct {
     enable_megakernel: bool = true,
     kv_blocks_per_layer: usize = 0,
     max_snapshots: usize = 16,
+    max_vram_snapshots: ?usize = null,
     kv_offload_ram_mb: usize = 0,
     kv_offload_ram_slots: usize = 0,
     kv_offload_disk_path: ?[]const u8 = null,
@@ -682,15 +683,15 @@ pub fn mtpExpectedDims(mc: *const model_config.ModelConfig, kind: anytype, out_b
 }
 
 pub const MtpW8Weight = struct {
-    q_u8: arena_mod.VramSlice,      // [rows, cols] uint8 = i8 + 128
+    q_u8: arena_mod.VramSlice, // [rows, cols] uint8 = i8 + 128
     row_scale: arena_mod.VramSlice, // [rows] f32
     rows: u32,
     cols: u32,
 };
 
 pub const MtpQ4Weight = struct {
-    w_q4: arena_mod.VramSlice,      // [vocab_local, H / 2] u8 packed nibbles
-    w_scale: arena_mod.VramSlice,   // [vocab_local, H / 128] u16 fp16
+    w_q4: arena_mod.VramSlice, // [vocab_local, H / 2] u8 packed nibbles
+    w_scale: arena_mod.VramSlice, // [vocab_local, H / 128] u16 fp16
     vocab_local: u32,
     hidden_size: u32,
     col_off: u32,
@@ -1051,8 +1052,8 @@ pub fn computePerSlotStateBytesTp(
     const D: usize = @intCast(mc.head_dim);
     const i_d: usize = @intCast(mc.indexer_head_dim);
     const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
-    const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) - 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
-    const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) - 1);
+    const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) -| 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
+    const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) -| 1);
     const num_blocks: usize = (max_seq + 15) / 16;
     const num_comp_blocks: usize = (max_seq + i_comp - 1) / i_comp;
 
@@ -1130,7 +1131,7 @@ pub fn computeScratchSizesTp(
     const qsa_score_stride = max_seq / i_comp + 1;
     const x_i8_max_cols = @max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, @max(inter, sh_inter)))));
     const num_ple = @max(@as(usize, 1), countPleLayers(mc));
-    const max_mrope = @min(max_seq, 65536);
+    const max_mrope: usize = @min(max_seq, @as(usize, 65536));
 
     return .{
         max_m * 4,
@@ -1219,6 +1220,7 @@ pub const Qwen4VramEstimate = struct {
     weights_bytes: u64,
     per_slot_bytes: u64,
     scratch_bytes: u64,
+    snapshot_slot_bytes: u64 = 0,
 };
 
 pub const Qwen4SeqSlot = struct {

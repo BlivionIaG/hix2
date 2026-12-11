@@ -17,7 +17,83 @@ const pack_qwen4 = @import("pack.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const ngram = @import("ngram.zig");
 const types = @import("types.zig");
+const vision_mod = @import("vision.zig");
 const cpu_pool = @import("../../cpu/pool.zig");
+
+fn visionVramBytes(mc: *const model_config.ModelConfig, has_vision: bool) u64 {
+    if (!has_vision) return 0;
+    const vcfg = vision_mod.Qwen4VisionConfig.fromModelConfig(mc.*);
+    return @intCast(vision_mod.Qwen4Vision.weightBytes(vcfg) + vision_mod.Qwen4Vision.actBytes(vcfg, 4096));
+}
+
+pub const PackVramInfo = struct {
+    mc: model_config.ModelConfig,
+    full_weights_bytes: u64,
+    offloaded_weights_bytes: u64,
+    has_mtp: bool,
+};
+
+pub fn readPackVramInfo(
+    allocator: std.mem.Allocator,
+    pack_path: []const u8,
+    tp_world: u32,
+) !PackVramInfo {
+    var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
+    defer stream.deinit();
+    const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
+    defer allocator.free(cfg_bytes);
+    const mc = try model_config.parseConfigJson(allocator, cfg_bytes);
+    try pack_qwen4.validateQwen4KernelInvariants(&mc);
+    const w: u32 = @max(@as(u32, 1), tp_world);
+    const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
+    const vis_bytes = visionVramBytes(&mc, stream.getEntry("vis.patch_w") != null);
+    return .{
+        .mc = mc,
+        .full_weights_bytes = types.computeWeightVramBytesTp(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv) + vis_bytes,
+        .offloaded_weights_bytes = types.computeWeightVramBytesTp(stream.entries, mc.n_routed_experts, true, w, sh.shard_qsa_kv) + vis_bytes,
+        .has_mtp = stream.getEntry("mtp.fc_embedding") != null,
+    };
+}
+
+fn countLayerKinds(mc: *const model_config.ModelConfig) struct { ple: usize, gdn: usize, qsa: usize } {
+    var ple: usize = 0;
+    var gdn: usize = 0;
+    var qsa: usize = 0;
+    for (0..@as(usize, @intCast(mc.num_hidden_layers))) |l| {
+        if (mc.isPleLayer(@intCast(l))) ple += 1;
+        if (mc.isFullAttnLayer(@intCast(l))) qsa += 1 else gdn += 1;
+    }
+    return .{ .ple = ple, .gdn = gdn, .qsa = qsa };
+}
+
+pub fn estimateServingVramFromConfig(
+    mc: *const model_config.ModelConfig,
+    base_weights_bytes: u64,
+    max_seq: u32,
+    max_chunk: u32,
+    kv_mode: KvPagerMod.KvCacheMode,
+    tp_world: u32,
+    want_mtp: bool,
+) !types.Qwen4VramEstimate {
+    const w: u32 = @max(@as(u32, 1), tp_world);
+    const counts = countLayerKinds(mc);
+    const s_bytes = types.computePerSlotStateBytesTp(mc, counts.ple, counts.gdn, counts.qsa, @intCast(max_seq), kv_mode, w);
+    const est_scratch = types.computeScratchVramBytesTp(mc, @intCast(max_seq), @intCast(max_chunk), 1, w);
+    const snap_one = VramQwen4PrefixSnapshot.estimatePoolBytesTp(mc, counts.ple, counts.gdn, counts.qsa, @intCast(max_seq), 1, w);
+    var est = types.Qwen4VramEstimate{
+        .weights_bytes = base_weights_bytes,
+        .per_slot_bytes = s_bytes,
+        .scratch_bytes = est_scratch,
+        .snapshot_slot_bytes = if (counts.qsa > 0) snap_one.fit_bytes else 0,
+    };
+    if (want_mtp) {
+        est.weights_bytes += types.Qwen4MtpWeights.computeWeightVramBytes(mc, w) + 128 * 1024;
+        const extra = try computeMtpVramExtra(mc, max_seq, max_chunk, kv_mode, w);
+        est.per_slot_bytes += extra.per_slot_bytes;
+        est.scratch_bytes += extra.scratch_bytes;
+    }
+    return est;
+}
 
 pub fn estimateServingVramFromPackTp(
     allocator: std.mem.Allocator,
@@ -37,26 +113,12 @@ pub fn estimateServingVramFromPackTp(
 
     const w: u32 = @max(@as(u32, 1), tp_world);
     const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
-
-    var num_ple: usize = 0;
-    var num_gdn: usize = 0;
-    var num_qsa: usize = 0;
-    for (0..@as(usize, @intCast(mc.num_hidden_layers))) |l| {
-        if (mc.isPleLayer(@intCast(l))) num_ple += 1;
-        if (mc.isFullAttnLayer(@intCast(l))) num_qsa += 1 else num_gdn += 1;
-    }
     const offload_moe = (moe_offload_vram_mb > 0);
+    const vis_bytes = visionVramBytes(&mc, stream.getEntry("vis.patch_w") != null);
     const w_bytes = types.computeWeightVramBytesTp(stream.entries, mc.n_routed_experts, offload_moe, w, sh.shard_qsa_kv) +
+        vis_bytes +
         (if (offload_moe) @as(u64, moe_offload_vram_mb) * 1024 * 1024 else 0);
-    const s_bytes = types.computePerSlotStateBytesTp(&mc, num_ple, num_gdn, num_qsa, @intCast(max_seq), kv_mode, w);
-    const snap_est = VramQwen4PrefixSnapshot.estimatePoolBytesTp(&mc, num_ple, num_gdn, num_qsa, @intCast(max_seq), 16, w);
-    const est_scratch = types.computeScratchVramBytesTp(&mc, @intCast(max_seq), @intCast(max_chunk), 1, w) +
-        (if (num_qsa > 0) snap_est.fit_bytes else 0);
-    return .{
-        .weights_bytes = w_bytes,
-        .per_slot_bytes = s_bytes,
-        .scratch_bytes = est_scratch,
-    };
+    return try estimateServingVramFromConfig(&mc, w_bytes, max_seq, max_chunk, kv_mode, w, false);
 }
 
 pub fn packHasMtp(allocator: std.mem.Allocator, pack_path: []const u8) !bool {
@@ -79,12 +141,19 @@ pub fn computeMtpVramExtra(
 ) !MtpVramExtra {
     const w: u32 = @max(@as(u32, 1), tp_world);
     const sh = try types.Qwen4ShardingPlan.init(mc, w, 0);
+    const counts = countLayerKinds(mc);
     const H: usize = @intCast(mc.hidden_size);
     const HC: usize = @intCast(mc.hc_count);
     const HCH: usize = HC * H;
     const D: usize = @intCast(mc.head_dim);
+    const c_gdn: usize = @intCast(sh.c_gdn_local);
+    const h_v: usize = @intCast(sh.h_v_local);
+    const d_k: usize = @intCast(sh.d_k);
+    const d_v: usize = @intCast(sh.d_v);
     const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
     const i_d: usize = @intCast(mc.indexer_head_dim);
+    const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) -| 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
+    const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) -| 1);
     const max_chunk_eff: usize = @max(@as(usize, 5), @as(usize, max_chunk));
     const max_seq_us: usize = @intCast(max_seq);
     const num_blks_per_seq: usize = (max_seq_us + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE + 2;
@@ -101,15 +170,24 @@ pub fn computeMtpVramExtra(
     );
     const ring_sz = i_comp * i_d * 2;
     const comp_sz = (max_seq_us / i_comp + 2) * i_d * 2;
+    const cooldown_s_sz = 32 * HCH * 2; // MtpRankRuntime.COOLDOWN_S_CAP
     const per_slot_extra =
         std.mem.alignForward(usize, HCH * 2, 256) + 256 +
         std.mem.alignForward(usize, ring_sz, 256) * 2 +
-        std.mem.alignForward(usize, comp_sz, 256) + 1024;
+        std.mem.alignForward(usize, comp_sz, 256) +
+        std.mem.alignForward(usize, cooldown_s_sz, 256) + 1280;
 
     const chunk_scratch = max_chunk_eff * (2 * H + 3 * HCH + @as(usize, sh.sh_inter_local)) * 2;
     const verify_scratch = 5 * (H * 2 + @as(usize, sh.vocab_local) * 4 + 12 + 64 * 8);
-    // Two shared target recurrent state banks (bank 1 + bank 2) for MTP rollback / zero-rerun verify (~124 MiB).
-    const rollback_snap_bytes: usize = 128 * 1024 * 1024;
+    const ple_st_sz = HCH * ple_k_m1_dil * 2;
+    const gdn_cst_sz = c_gdn * gdn_k_m1 * 2;
+    const gdn_rec_sz = h_v * d_v * d_k * 4;
+    const fixed_snap_stride =
+        counts.ple * std.mem.alignForward(usize, ple_st_sz, 256) +
+        counts.gdn * (std.mem.alignForward(usize, gdn_cst_sz, 256) + std.mem.alignForward(usize, gdn_rec_sz, 256)) +
+        counts.qsa * std.mem.alignForward(usize, ring_sz, 256);
+    // Three shared target recurrent state banks (bank 1..3) in MtpRankRuntime.
+    const rollback_snap_bytes: usize = 3 * (std.mem.alignForward(usize, fixed_snap_stride, 256) + 256);
     return .{
         .per_slot_bytes = @intCast(per_slot_kv + per_slot_extra),
         .scratch_bytes = @intCast(64 * 1024 + chunk_scratch + verify_scratch + rollback_snap_bytes + 4096),
@@ -211,6 +289,33 @@ test "computeMtpVramExtra scales per_slot_bytes with context length" {
     const e128 = try computeMtpVramExtra(&mc, 131072, 512, .fp16, 1);
     try std.testing.expect(e128.per_slot_bytes > e16.per_slot_bytes + 128 * 1024 * 1024);
     try std.testing.expectEqual(e16.scratch_bytes, e128.scratch_bytes);
+
+    var mc40 = mc;
+    mc40.arch = .qwen4_moe;
+    mc40.num_hidden_layers = 40;
+    mc40.full_attention_interval = 4;
+    mc40.full_attn_layer_mask = 0x88_8888_8888;
+    mc40.ple_layer_id = 2;
+    mc40.linear_num_key_heads = 16;
+    mc40.linear_num_value_heads = 32;
+    mc40.linear_key_head_dim = 128;
+    mc40.linear_value_head_dim = 128;
+    mc40.linear_conv_kernel_dim = 4;
+    mc40.ple_conv_kernel_size = 4;
+    mc40.ngram_size = 3;
+    const est_no_mtp = try estimateServingVramFromConfig(&mc40, 19_000_000_000, 131072, 768, .int8_per32, 1, false);
+    const est_with_mtp = try estimateServingVramFromConfig(&mc40, 19_000_000_000, 131072, 768, .int8_per32, 1, true);
+    try std.testing.expect(est_no_mtp.snapshot_slot_bytes > 80 * 1024 * 1024);
+    try std.testing.expectEqual(est_no_mtp.snapshot_slot_bytes, est_with_mtp.snapshot_slot_bytes);
+    // Optional snapshots must not be folded into required scratch_bytes
+    try std.testing.expect(est_no_mtp.scratch_bytes < 700 * 1024 * 1024);
+    // MTP 3 rollback banks (~185 MiB) must be reflected above non-MTP scratch
+    try std.testing.expect(est_with_mtp.scratch_bytes > est_no_mtp.scratch_bytes + 180 * 1024 * 1024);
+
+    // Vision weight+act budget on Qwen4 defaults must not double-count block bytes (~925 MiB, not ~1.7 GiB)
+    const vis_b = visionVramBytes(&mc40, true);
+    try std.testing.expect(vis_b > 800 * 1024 * 1024 and vis_b < 1100 * 1024 * 1024);
+    try std.testing.expectEqual(@as(u64, 0), visionVramBytes(&mc40, false));
 }
 
 pub const Qwen4Weights = struct {
@@ -470,7 +575,7 @@ pub const Qwen4Weights = struct {
             }
             try hi2_v5.unpackCodesV5(row_words[0..wr], nb, row_codes);
             const rs = src_rs[r_abs];
-            const dst_q4_row = w_q4[r_i * (H >> 1) ..][0 .. (H >> 1)];
+            const dst_q4_row = w_q4[r_i * (H >> 1) ..][0..(H >> 1)];
             const dst_sc_row = w_scale[r_i * n_groups ..][0..n_groups];
 
             for (0..n_groups) |grp| {
@@ -1578,8 +1683,8 @@ pub const VramQwen4PrefixSnapshot = struct {
         const d_v: usize = @intCast(sh.d_v);
         const i_d: usize = @intCast(mc.indexer_head_dim);
         const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
-        const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) - 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
-        const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) - 1);
+        const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) -| 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
+        const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) -| 1);
 
         const ple_st_sz = HCH * ple_k_m1_dil * 2;
         const gdn_cst_sz = c_gdn * gdn_k_m1 * 2;
@@ -1590,7 +1695,7 @@ pub const VramQwen4PrefixSnapshot = struct {
             num_qsa * std.mem.alignForward(usize, qsa_ring_sz, 256));
 
         const comp_full = ((max_seq + i_comp - 1) / i_comp) * i_d * 2;
-        const fit_seq = @min(max_seq, 65536);
+        const fit_seq: usize = @min(max_seq, @as(usize, 65536));
         const comp_fit = ((fit_seq + i_comp - 1) / i_comp) * i_d * 2;
 
         const stride_full = fixed_stride + @as(u64, num_qsa * std.mem.alignForward(usize, comp_full, 256));
@@ -2405,8 +2510,8 @@ pub fn initRankResources(
     const inter: usize = @intCast(sh.inter_local);
     const sh_inter: usize = @intCast(sh.sh_inter_local);
     const vocab_local: usize = @intCast(sh.vocab_local);
-    const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) - 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
-    const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) - 1);
+    const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) -| 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
+    const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) -| 1);
     const blk_sz: usize = 16;
     const num_blocks: usize = (max_seq + blk_sz - 1) / blk_sz;
     const num_comp_blocks: usize = (max_seq + i_comp - 1) / i_comp;
@@ -2532,17 +2637,6 @@ pub fn initRankResources(
     }
     errdefer if (kv_offload_opt) |*kvo| kvo.deinit();
 
-    const snap_n = @max(@as(usize, 1), cfg.max_snapshots);
-    const snap_fixed_stride =
-        weights.num_ple_layers * std.mem.alignForward(usize, ple_st_sz, 256) +
-        weights.num_gdn_layers * (std.mem.alignForward(usize, gdn_cst_sz, 256) + std.mem.alignForward(usize, gdn_rec_sz, 256)) +
-        weights.num_qsa_layers * std.mem.alignForward(usize, qsa_ring_sz, 256);
-    var vram_snap_opt: ?VramQwen4PrefixSnapshot = if (radix_opt != null)
-        VramQwen4PrefixSnapshot.tryInitFit(device, dev_idx, mem_kind, snap_n, snap_fixed_stride, weights.num_qsa_layers, qsa_comp_sz, snap_descs_per_slot, cfg.max_active_seqs)
-    else
-        null;
-    errdefer if (vram_snap_opt) |*vs| vs.deinit(device);
-
     const max_s: usize = @max(cfg.max_active_seqs, 1);
     const max_split_toks: usize = @max(@min(max_m, @max(max_s * 4, 32)), 4);
     const num_ple_slices: usize = @max(@as(usize, 1), weights.num_ple_layers);
@@ -2560,12 +2654,24 @@ pub fn initRankResources(
         null;
     errdefer if (tp_logits_stage) |b| device.freeMem(b);
 
+    // Allocate optional VRAM prefix snapshot pool after required scratch_arena so tight-VRAM GPUs keep full context & chunk.
+    const vram_snap_n: usize = cfg.max_vram_snapshots orelse @max(@as(usize, 1), cfg.max_snapshots);
+    const snap_fixed_stride =
+        weights.num_ple_layers * std.mem.alignForward(usize, ple_st_sz, 256) +
+        weights.num_gdn_layers * (std.mem.alignForward(usize, gdn_cst_sz, 256) + std.mem.alignForward(usize, gdn_rec_sz, 256)) +
+        weights.num_qsa_layers * std.mem.alignForward(usize, qsa_ring_sz, 256);
+    var vram_snap_opt: ?VramQwen4PrefixSnapshot = if (radix_opt != null and vram_snap_n > 0)
+        VramQwen4PrefixSnapshot.tryInitFit(device, dev_idx, mem_kind, vram_snap_n, snap_fixed_stride, weights.num_qsa_layers, qsa_comp_sz, snap_descs_per_slot, cfg.max_active_seqs)
+    else
+        null;
+    errdefer if (vram_snap_opt) |*vs| vs.deinit(device);
+
     var v5_partials: [types.v5_splitk_slots]arena_mod.VramSlice = undefined;
     for (&v5_partials) |*slot| {
         slot.* = try scratch_arena.alloc(hi2_v5.V5_SPLITK_MAX_ELEMS * 4, 256);
     }
 
-    const max_mrope = @min(max_seq, 65536);
+    const max_mrope: usize = @min(max_seq, @as(usize, 65536));
     const scratch = types.Qwen4Scratch{
         .tok_ids = try scratch_arena.alloc(max_m * 4, 256),
         .x = try scratch_arena.alloc(max_m * H * 2, 256),
