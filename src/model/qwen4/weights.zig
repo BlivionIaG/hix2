@@ -17,7 +17,14 @@ const pack_qwen4 = @import("pack.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const ngram = @import("ngram.zig");
 const types = @import("types.zig");
+const vision_mod = @import("vision.zig");
 const cpu_pool = @import("../../cpu/pool.zig");
+
+fn visionVramBytes(mc: *const model_config.ModelConfig, has_vision: bool) u64 {
+    if (!has_vision) return 0;
+    const vcfg = vision_mod.Qwen4VisionConfig.fromModelConfig(mc.*);
+    return @intCast(vision_mod.Qwen4Vision.weightBytes(vcfg) + vision_mod.Qwen4Vision.actBytes(vcfg, 4096));
+}
 
 pub const PackVramInfo = struct {
     mc: model_config.ModelConfig,
@@ -39,10 +46,11 @@ pub fn readPackVramInfo(
     try pack_qwen4.validateQwen4KernelInvariants(&mc);
     const w: u32 = @max(@as(u32, 1), tp_world);
     const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
+    const vis_bytes = visionVramBytes(&mc, stream.getEntry("vis.patch_w") != null);
     return .{
         .mc = mc,
-        .full_weights_bytes = types.computeWeightVramBytesTp(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv),
-        .offloaded_weights_bytes = types.computeWeightVramBytesTp(stream.entries, mc.n_routed_experts, true, w, sh.shard_qsa_kv),
+        .full_weights_bytes = types.computeWeightVramBytesTp(stream.entries, mc.n_routed_experts, false, w, sh.shard_qsa_kv) + vis_bytes,
+        .offloaded_weights_bytes = types.computeWeightVramBytesTp(stream.entries, mc.n_routed_experts, true, w, sh.shard_qsa_kv) + vis_bytes,
         .has_mtp = stream.getEntry("mtp.fc_embedding") != null,
     };
 }
@@ -106,7 +114,9 @@ pub fn estimateServingVramFromPackTp(
     const w: u32 = @max(@as(u32, 1), tp_world);
     const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
     const offload_moe = (moe_offload_vram_mb > 0);
+    const vis_bytes = visionVramBytes(&mc, stream.getEntry("vis.patch_w") != null);
     const w_bytes = types.computeWeightVramBytesTp(stream.entries, mc.n_routed_experts, offload_moe, w, sh.shard_qsa_kv) +
+        vis_bytes +
         (if (offload_moe) @as(u64, moe_offload_vram_mb) * 1024 * 1024 else 0);
     return try estimateServingVramFromConfig(&mc, w_bytes, max_seq, max_chunk, kv_mode, w, false);
 }
@@ -301,6 +311,11 @@ test "computeMtpVramExtra scales per_slot_bytes with context length" {
     try std.testing.expect(est_no_mtp.scratch_bytes < 700 * 1024 * 1024);
     // MTP 3 rollback banks (~185 MiB) must be reflected above non-MTP scratch
     try std.testing.expect(est_with_mtp.scratch_bytes > est_no_mtp.scratch_bytes + 180 * 1024 * 1024);
+
+    // Vision weight+act budget on Qwen4 defaults must not double-count block bytes (~925 MiB, not ~1.7 GiB)
+    const vis_b = visionVramBytes(&mc40, true);
+    try std.testing.expect(vis_b > 800 * 1024 * 1024 and vis_b < 1100 * 1024 * 1024);
+    try std.testing.expectEqual(@as(u64, 0), visionVramBytes(&mc40, false));
 }
 
 pub const Qwen4Weights = struct {

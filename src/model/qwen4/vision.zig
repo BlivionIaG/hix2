@@ -180,8 +180,9 @@ pub const Qwen4Vision = struct {
         const m_in: usize = cfg.mergerInDim();
         const mlp_d: usize = cfg.intermediate_size;
         const od: usize = cfg.out_hidden_size;
-        const per_blk = (2 * d * 2 + 3 * d * d + 3 * d + d * d + d + 2 * mlp_d * d + mlp_d + d) * 2 + 4096;
-        return (d * pk + d + pe * d + cfg.depth * per_blk + 2 * d + m_in * m_in + m_in + od * m_in + od) * 2 + 256 * 1024;
+        const per_blk_elems = 2 * d * 2 + 3 * d * d + 3 * d + d * d + d + 2 * mlp_d * d + mlp_d + d;
+        return (d * pk + d + pe * d + cfg.depth * per_blk_elems + 2 * d + m_in * m_in + m_in + od * m_in + od) * 2 +
+            cfg.depth * 4096 + 256 * 1024;
     }
 
     pub fn actBytes(cfg: Qwen4VisionConfig, max_patches: u32) usize {
