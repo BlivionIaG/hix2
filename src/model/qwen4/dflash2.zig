@@ -1203,6 +1203,16 @@ pub const DFlash2Runtime = struct {
 
         if (k_sched == 0) {
             const pos_before = sl.processed_pos;
+            if (engine.kv_pager) |_| {
+                const cur_blks = (pos_before + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+                const end_blks = (pos_before + 1 + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+                const need = end_blks -| cur_blks;
+                if (need > 0) {
+                    const ok = try engine.ensureKvBudgetForSlot(need, sl.slot_idx);
+                    if (!ok) return false;
+                }
+                try engine.ensureRangeAllRanks(sl.slot_idx, pos_before, 1);
+            }
             const prev_tok = sl.history.items[sl.history.items.len - 1 .. sl.history.items.len];
             var out_tok: [1]u32 = .{0};
             engine.dflash2_capture_active = true;
