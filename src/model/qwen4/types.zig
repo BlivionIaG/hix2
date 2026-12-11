@@ -108,6 +108,7 @@ pub const Qwen4EngineConfig = struct {
     enable_megakernel: bool = true,
     kv_blocks_per_layer: usize = 0,
     max_snapshots: usize = 16,
+    max_vram_snapshots: ?usize = null,
     kv_offload_ram_mb: usize = 0,
     kv_offload_ram_slots: usize = 0,
     kv_offload_disk_path: ?[]const u8 = null,
@@ -682,15 +683,15 @@ pub fn mtpExpectedDims(mc: *const model_config.ModelConfig, kind: anytype, out_b
 }
 
 pub const MtpW8Weight = struct {
-    q_u8: arena_mod.VramSlice,      // [rows, cols] uint8 = i8 + 128
+    q_u8: arena_mod.VramSlice, // [rows, cols] uint8 = i8 + 128
     row_scale: arena_mod.VramSlice, // [rows] f32
     rows: u32,
     cols: u32,
 };
 
 pub const MtpQ4Weight = struct {
-    w_q4: arena_mod.VramSlice,      // [vocab_local, H / 2] u8 packed nibbles
-    w_scale: arena_mod.VramSlice,   // [vocab_local, H / 128] u16 fp16
+    w_q4: arena_mod.VramSlice, // [vocab_local, H / 2] u8 packed nibbles
+    w_scale: arena_mod.VramSlice, // [vocab_local, H / 128] u16 fp16
     vocab_local: u32,
     hidden_size: u32,
     col_off: u32,
@@ -1219,6 +1220,7 @@ pub const Qwen4VramEstimate = struct {
     weights_bytes: u64,
     per_slot_bytes: u64,
     scratch_bytes: u64,
+    snapshot_slot_bytes: u64 = 0,
 };
 
 pub const Qwen4SeqSlot = struct {
