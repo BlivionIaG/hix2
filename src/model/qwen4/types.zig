@@ -1052,8 +1052,8 @@ pub fn computePerSlotStateBytesTp(
     const D: usize = @intCast(mc.head_dim);
     const i_d: usize = @intCast(mc.indexer_head_dim);
     const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
-    const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) - 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
-    const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) - 1);
+    const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) -| 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
+    const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) -| 1);
     const num_blocks: usize = (max_seq + 15) / 16;
     const num_comp_blocks: usize = (max_seq + i_comp - 1) / i_comp;
 
@@ -1131,7 +1131,7 @@ pub fn computeScratchSizesTp(
     const qsa_score_stride = max_seq / i_comp + 1;
     const x_i8_max_cols = @max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, @max(inter, sh_inter)))));
     const num_ple = @max(@as(usize, 1), countPleLayers(mc));
-    const max_mrope = @min(max_seq, 65536);
+    const max_mrope: usize = @min(max_seq, @as(usize, 65536));
 
     return .{
         max_m * 4,

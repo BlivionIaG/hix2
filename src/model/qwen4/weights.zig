@@ -142,8 +142,8 @@ pub fn computeMtpVramExtra(
     const d_v: usize = @intCast(sh.d_v);
     const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
     const i_d: usize = @intCast(mc.indexer_head_dim);
-    const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) - 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
-    const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) - 1);
+    const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) -| 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
+    const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) -| 1);
     const max_chunk_eff: usize = @max(@as(usize, 5), @as(usize, max_chunk));
     const max_seq_us: usize = @intCast(max_seq);
     const num_blks_per_seq: usize = (max_seq_us + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE + 2;
@@ -1668,8 +1668,8 @@ pub const VramQwen4PrefixSnapshot = struct {
         const d_v: usize = @intCast(sh.d_v);
         const i_d: usize = @intCast(mc.indexer_head_dim);
         const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
-        const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) - 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
-        const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) - 1);
+        const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) -| 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
+        const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) -| 1);
 
         const ple_st_sz = HCH * ple_k_m1_dil * 2;
         const gdn_cst_sz = c_gdn * gdn_k_m1 * 2;
@@ -1680,7 +1680,7 @@ pub const VramQwen4PrefixSnapshot = struct {
             num_qsa * std.mem.alignForward(usize, qsa_ring_sz, 256));
 
         const comp_full = ((max_seq + i_comp - 1) / i_comp) * i_d * 2;
-        const fit_seq = @min(max_seq, 65536);
+        const fit_seq: usize = @min(max_seq, @as(usize, 65536));
         const comp_fit = ((fit_seq + i_comp - 1) / i_comp) * i_d * 2;
 
         const stride_full = fixed_stride + @as(u64, num_qsa * std.mem.alignForward(usize, comp_full, 256));
@@ -2495,8 +2495,8 @@ pub fn initRankResources(
     const inter: usize = @intCast(sh.inter_local);
     const sh_inter: usize = @intCast(sh.sh_inter_local);
     const vocab_local: usize = @intCast(sh.vocab_local);
-    const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) - 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
-    const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) - 1);
+    const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) -| 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
+    const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) -| 1);
     const blk_sz: usize = 16;
     const num_blocks: usize = (max_seq + blk_sz - 1) / blk_sz;
     const num_comp_blocks: usize = (max_seq + i_comp - 1) / i_comp;
@@ -2656,7 +2656,7 @@ pub fn initRankResources(
         slot.* = try scratch_arena.alloc(hi2_v5.V5_SPLITK_MAX_ELEMS * 4, 256);
     }
 
-    const max_mrope = @min(max_seq, 65536);
+    const max_mrope: usize = @min(max_seq, @as(usize, 65536));
     const scratch = types.Qwen4Scratch{
         .tok_ids = try scratch_arena.alloc(max_m * 4, 256),
         .x = try scratch_arena.alloc(max_m * H * 2, 256),
