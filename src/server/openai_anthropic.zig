@@ -689,6 +689,46 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
         "";
     defer if (e.total_spec_proposed > 0) allocator.free(vllm_rate_suffix);
 
+    const vllm_compat = try std.fmt.allocPrint(
+        allocator,
+        \\# TYPE vllm:num_requests_running gauge
+        \\vllm:num_requests_running {d}
+        \\# TYPE vllm:num_requests_waiting gauge
+        \\vllm:num_requests_waiting {d}
+        \\# TYPE vllm:kv_cache_usage_perc gauge
+        \\vllm:kv_cache_usage_perc {d:.6}
+        \\# TYPE vllm:prompt_tokens_total counter
+        \\vllm:prompt_tokens_total {d}
+        \\# TYPE vllm:prompt_tokens_cached_total counter
+        \\vllm:prompt_tokens_cached_total {d}
+        \\# TYPE vllm:request_success_total counter
+        \\vllm:request_success_total {d}
+        \\# TYPE vllm:cache_config_info gauge
+        \\vllm:cache_config_info{{block_size="16",num_gpu_blocks="{d}"}} 1
+        \\# TYPE vllm:spec_decode_num_drafts_total counter
+        \\vllm:spec_decode_num_drafts_total {d}
+        \\# TYPE vllm:spec_decode_num_draft_tokens_total counter
+        \\vllm:spec_decode_num_draft_tokens_total {d}
+        \\# TYPE vllm:spec_decode_num_accepted_tokens_total counter
+        \\vllm:spec_decode_num_accepted_tokens_total {d}
+        \\{s}
+    ,
+        .{
+            e.active_requests,
+            e.waiting_requests,
+            kv_usage_perc,
+            prompt_tokens_total,
+            e.total_prefill_tokens_saved,
+            e.total_requests_completed,
+            e.kv_blocks_total,
+            e.total_spec_steps,
+            e.total_spec_proposed,
+            e.total_spec_accepted,
+            vllm_rate_suffix,
+        },
+    );
+    defer allocator.free(vllm_compat);
+
     return try std.fmt.allocPrint(
         allocator,
         \\# TYPE hix2_requests_active gauge
@@ -742,26 +782,6 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
         \\hix2_radix_blocks_evicted_total {d}
         \\# TYPE hix2_ragged_steps_total counter
         \\hix2_ragged_steps_total {d}
-        \\# TYPE vllm:num_requests_running gauge
-        \\vllm:num_requests_running {d}
-        \\# TYPE vllm:num_requests_waiting gauge
-        \\vllm:num_requests_waiting {d}
-        \\# TYPE vllm:kv_cache_usage_perc gauge
-        \\vllm:kv_cache_usage_perc {d:.6}
-        \\# TYPE vllm:prompt_tokens_total counter
-        \\vllm:prompt_tokens_total {d}
-        \\# TYPE vllm:prompt_tokens_cached_total counter
-        \\vllm:prompt_tokens_cached_total {d}
-        \\# TYPE vllm:request_success_total counter
-        \\vllm:request_success_total {d}
-        \\# TYPE vllm:cache_config_info gauge
-        \\vllm:cache_config_info{{block_size="16",num_gpu_blocks="{d}"}} 1
-        \\# TYPE vllm:spec_decode_num_drafts_total counter
-        \\vllm:spec_decode_num_drafts_total {d}
-        \\# TYPE vllm:spec_decode_num_draft_tokens_total counter
-        \\vllm:spec_decode_num_draft_tokens_total {d}
-        \\# TYPE vllm:spec_decode_num_accepted_tokens_total counter
-        \\vllm:spec_decode_num_accepted_tokens_total {d}
         \\{s}
     ,
         .{
@@ -792,17 +812,7 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
             e.total_preemptions,
             e.total_radix_evictions,
             e.total_ragged_steps,
-            e.active_requests,
-            e.waiting_requests,
-            kv_usage_perc,
-            prompt_tokens_total,
-            e.total_prefill_tokens_saved,
-            e.total_requests_completed,
-            e.kv_blocks_total,
-            e.total_spec_steps,
-            e.total_spec_proposed,
-            e.total_spec_accepted,
-            vllm_rate_suffix,
+            vllm_compat,
         },
     );
 }
