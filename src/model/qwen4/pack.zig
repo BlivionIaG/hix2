@@ -846,3 +846,27 @@ test "parseLayerOverrides and validateQwen4KernelInvariants support Qwen3.8-Flas
     try std.testing.expectEqual(@as(u16, 128), r_def.rot_in);
     try std.testing.expectEqual(@as(u16, 1), r_def.rot_out);
 }
+
+test "tensorBytesConverted converts f16 to f32 accurately" {
+    const vals = [_]f16{ 1.5, -0.25, 0.0 };
+    var raw: [vals.len * 2]u8 = undefined;
+    for (vals, 0..) |h, i| {
+        std.mem.writeInt(u16, raw[i * 2 ..][0..2], @bitCast(h), .little);
+    }
+    var meta = st.TensorMeta{
+        .name = @constCast("test.A_log"),
+        .dtype = .f16,
+        .shape = .{ vals.len, 0, 0, 0, 0, 0, 0, 0 },
+        .ndim = 1,
+        .data_off_start = 0,
+        .data_off_end = raw.len,
+    };
+    const out = try st_dir.tensorBytesConverted(std.testing.allocator, .{ .meta = &meta, .bytes = &raw }, .f32);
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqual(@as(usize, vals.len * 4), out.len);
+    for (vals, 0..) |h, i| {
+        const u = std.mem.readInt(u32, out[i * 4 ..][0..4], .little);
+        const f: f32 = @bitCast(u);
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(h)), f, 1e-6);
+    }
+}

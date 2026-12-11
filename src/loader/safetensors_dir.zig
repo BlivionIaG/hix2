@@ -192,6 +192,17 @@ pub fn tensorBytesConverted(
         }
         return out;
     }
+    if (res.meta.dtype == .f16 and want_dtype == .f32) {
+        const n = res.meta.numel();
+        const out = try allocator.alignedAlloc(u8, .fromByteUnits(64), n * 4);
+        for (0..n) |i| {
+            const u = std.mem.readInt(u16, res.bytes[i * 2 ..][0..2], .little);
+            const h: f16 = @bitCast(u);
+            const f: f32 = @floatCast(h);
+            std.mem.writeInt(u32, out[i * 4 ..][0..4], @bitCast(f), .little);
+        }
+        return out;
+    }
     return error.UnsupportedDTypeConversion;
 }
 
