@@ -710,12 +710,24 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         q4_est_full.weights_bytes;
     const q4_target_scratch: u64 = q4_base_scratch + @as(u64, q4_target_chunk) * q4_per_tok_scratch;
     const q4_fixed = q4_weights_active + q4_target_scratch;
-    const q4_fitting_slots: usize = if (q4_est_full.per_slot_bytes > 0)
-        @intCast((q4_avail_vram -| q4_fixed) / q4_est_full.per_slot_bytes)
+    const q4_max_slots_cap: usize = if (c.tp_world >= 2) 8 else 4;
+    const q4_num_blocks_per_seq: usize = (q4_max_seq + 15) / 16 + 2;
+    const q4_kv_blk_bytes: u64 = qwen4_runner.weights.computeKvBytesPerBlockTp(&pack_info.mc, opts.kv_cache_mode, c.tp_world, want_q4_mtp);
+    const q4_full_kv_per_slot: u64 = @as(u64, q4_num_blocks_per_seq) * q4_kv_blk_bytes;
+    const q4_non_kv_per_slot: u64 = q4_est_full.per_slot_bytes -| q4_full_kv_per_slot;
+    const q4_avail_state: u64 = q4_avail_vram -| q4_fixed;
+    const q4_fitting_slots: usize = if (q4_est_full.per_slot_bytes > 0) blk: {
+        if (c.tp_world >= 2 and q4_non_kv_per_slot > 0 and q4_avail_state >= q4_full_kv_per_slot) {
+            break :blk @intCast((q4_avail_state -| q4_full_kv_per_slot) / q4_non_kv_per_slot);
+        }
+        break :blk @intCast(q4_avail_state / q4_est_full.per_slot_bytes);
+    } else q4_max_slots_cap;
+    const q4_max_seqs: usize = @max(@as(usize, 1), @min(@min(c.max_active_seqs, q4_max_slots_cap), q4_fitting_slots));
+    const q4_min_state_est: u64 = if (c.tp_world >= 2)
+        (@as(u64, q4_max_seqs) * q4_non_kv_per_slot) +| q4_full_kv_per_slot
     else
-        4;
-    const q4_max_seqs: usize = @max(@as(usize, 1), @min(@min(c.max_active_seqs, 4), q4_fitting_slots));
-    const q4_rem_vram: u64 = q4_avail_vram -| (q4_weights_active + @as(u64, q4_max_seqs) * q4_est_full.per_slot_bytes);
+        @as(u64, q4_max_seqs) * q4_est_full.per_slot_bytes;
+    const q4_rem_vram: u64 = q4_avail_vram -| (q4_weights_active + q4_min_state_est);
     const q4_chunk: u32 = chunk_policy.selectPrefillChunk(.{
         .cu_count = q4_cu_count,
         .tp_world = c.tp_world,
@@ -726,9 +738,19 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .cu_tok_mult = 11,
     });
     const q4_actual_scratch: u64 = q4_base_scratch + @as(u64, q4_chunk) * q4_per_tok_scratch;
+    const q4_snap_reserve: u64 = if (q4_max_seq >= 16_384) q4_est_full.snapshot_slot_bytes else 0;
+    const q4_kv_blocks_per_layer: usize = if (c.tp_world >= 2 and q4_kv_blk_bytes > 0) blk: {
+        const kv_budget = q4_avail_vram -| (q4_weights_active +| q4_actual_scratch +| (@as(u64, q4_max_seqs) * q4_non_kv_per_slot) +| q4_snap_reserve);
+        const fit_blocks: usize = @intCast(kv_budget / q4_kv_blk_bytes);
+        break :blk @max(q4_num_blocks_per_seq, @min(q4_max_seqs * q4_num_blocks_per_seq, fit_blocks));
+    } else 0;
+    const q4_state_vram_used: u64 = if (q4_kv_blocks_per_layer > 0)
+        (@as(u64, q4_max_seqs) * q4_non_kv_per_slot) +| (@as(u64, q4_kv_blocks_per_layer) * q4_kv_blk_bytes)
+    else
+        @as(u64, q4_max_seqs) * q4_est_full.per_slot_bytes;
     const q4_vram_snaps: usize = computeQwen4VramSnapshots(
         q4_avail_vram,
-        q4_weights_active +| (@as(u64, q4_max_seqs) * q4_est_full.per_slot_bytes) +| q4_actual_scratch,
+        q4_weights_active +| q4_state_vram_used +| q4_actual_scratch,
         q4_est_full.snapshot_slot_bytes,
         16,
     );
@@ -736,6 +758,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .max_seq_len = q4_max_seq,
         .max_chunk = q4_chunk,
         .max_active_seqs = q4_max_seqs,
+        .kv_blocks_per_layer = q4_kv_blocks_per_layer,
         .max_vram_snapshots = q4_vram_snaps,
         .served_model_name = c.served_model_name,
         .ple_storage = .auto,

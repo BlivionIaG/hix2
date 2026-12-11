@@ -254,6 +254,9 @@ pub fn submitV5DenseMatmulGroup(
         const opts = if (i == 0) first_opts else q_par;
         if (op.vh.isV6()) {
             if (m_tokens <= 8) {
+                const n_rt: u32 = (d0.r_total + 15) / 16;
+                const n_kt: u32 = d0.k_cols / 16;
+                const use_slc_v6: u32 = if (m_tokens == 1 and d0.r_total > 16384) 1 else 0;
                 const dv_args = abi.Hix2V5GemvA8Args{
                     .x_i8_va = op.x_i8_va,
                     .x_sc_va = op.x_sc_va,
@@ -265,9 +268,18 @@ pub fn submitV5DenseMatmulGroup(
                     .expert_mod = 1,
                     .x_src_div = 1,
                     .out_f32 = if (op.out_f32) @as(u32, 1) else 0,
-                    .use_slc = 1,
+                    .use_slc = use_slc_v6,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.v6_gemv_a8, .{ (d0.r_total + 15) / 16, m_tokens, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&dv_args), null, opts);
+                if (m_tokens >= 2) {
+                    try self.device.submitKernelEx(rk.q, rk.k.v6_gemv_a8_m4, .{ n_rt, (m_tokens + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dv_args), null, opts);
+                } else if (n_kt <= 16) {
+                    const gx_sk: u32 = if (n_kt <= 8) (n_rt + 3) / 4 else (n_rt + 1) / 2;
+                    try self.device.submitKernelEx(rk.q, rk.k.v6_gemv_a8_smallk, .{ gx_sk, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&dv_args), null, opts);
+                } else if (d0.k_cols >= 512 and d0.r_total <= 16384) {
+                    try self.device.submitKernelEx(rk.q, rk.k.v6_gemv_a8_cta_sk4, .{ n_rt, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dv_args), null, opts);
+                } else {
+                    try self.device.submitKernelEx(rk.q, rk.k.v6_gemv_a8, .{ n_rt, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dv_args), null, opts);
+                }
             } else {
                 const use_bm16 = (m_tokens <= 16);
                 const bm: u32 = if (use_bm16) 16 else 32;
@@ -741,10 +753,12 @@ pub fn submitRoutedMoe(
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
 
-        const use_grouped = (m_tokens >= 5 and !is_v6_moe and pairs > 0 and pairs <= 64 and
+        const use_v6_grouped = (m_tokens >= 2 and is_v6_moe and pairs > 0 and pairs <= 128 and
+            rk.scratch.cta.size >= pairs * @sizeOf(abi.Hix2MoeUniqueGroup));
+        const use_v5_grouped = (m_tokens >= 5 and !is_v6_moe and pairs > 0 and pairs <= 64 and
             rk.scratch.cta.size >= pairs * @sizeOf(abi.Hix2MoeUniqueGroup));
 
-        if (use_grouped) {
+        if (use_v6_grouped or use_v5_grouped) {
             const grp_args = abi.Hix2Qwen4MoeGroupSmallMArgs{
                 .router_ids_va = rids_va,
                 .groups_va = rk.scratch.cta.va,
@@ -752,7 +766,7 @@ pub fn submitRoutedMoe(
                 .pairs = pairs,
                 .top_k = top_k,
                 .expert_mod = n_exp,
-                .pad = 0,
+                .pad = if (use_v6_grouped) @as(u32, 1) else 0,
             };
             try self.device.submitKernelEx(
                 rk.q,
@@ -765,7 +779,6 @@ pub fn submitRoutedMoe(
                 q_pipe,
             );
 
-            const use_sk4_13 = (lw.moe.w13.desc0.k_cols >= 512);
             const g13_args = abi.Hix2V5GemvA8GroupedArgs{
                 .x_i8_va = rk.scratch.x_i8.va,
                 .x_sc_va = rk.scratch.x_sc.va,
@@ -775,25 +788,37 @@ pub fn submitRoutedMoe(
                 .out_va = rk.scratch.gu.va,
                 .out_stride = 2 * inter,
                 .out_f32 = 0,
-                .use_slc = 1,
+                .use_slc = if (use_v6_grouped) @as(u32, 0) else 1,
                 .x_is_pid = if (w13_x_src_div == 1) 1 else 0,
             };
-            try self.device.submitKernelEx(
-                rk.q,
-                if (use_sk4_13) rk.k.v5_gemv_a8_cta_sk4_grouped else rk.k.v5_gemv_a8_grouped,
-                .{ gr13, pairs, 1 },
-                .{ if (use_sk4_13) @as(u32, 256) else 64, 1, 1 },
-                0,
-                std.mem.asBytes(&g13_args),
-                null,
-                q_pipe,
-            );
+            if (use_v6_grouped) {
+                try self.device.submitKernelEx(
+                    rk.q,
+                    rk.k.v6_gemv_a8_grouped,
+                    .{ (2 * inter + 15) / 16, pairs, 1 },
+                    .{ 128, 1, 1 },
+                    0,
+                    std.mem.asBytes(&g13_args),
+                    null,
+                    q_pipe,
+                );
+            } else {
+                const use_sk4_13 = (lw.moe.w13.desc0.k_cols >= 512);
+                try self.device.submitKernelEx(
+                    rk.q,
+                    if (use_sk4_13) rk.k.v5_gemv_a8_cta_sk4_grouped else rk.k.v5_gemv_a8_grouped,
+                    .{ gr13, pairs, 1 },
+                    .{ if (use_sk4_13) @as(u32, 256) else 64, 1, 1 },
+                    0,
+                    std.mem.asBytes(&g13_args),
+                    null,
+                    q_pipe,
+                );
+            }
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
 
             try submitMoeW13SwigluFwht(self, rk, lw, rids_va, pairs, m_tokens, sh_state);
 
-            const use_sk4_2 = (lw.moe.w2.desc0.k_cols >= 1024);
-            const use_sk2_2 = (!use_sk4_2 and lw.moe.w2.desc0.k_cols >= 512);
             const g2_args = abi.Hix2V5GemvA8GroupedArgs{
                 .x_i8_va = rk.scratch.x_i8.va,
                 .x_sc_va = rk.scratch.x_sc.va,
@@ -803,21 +828,37 @@ pub fn submitRoutedMoe(
                 .out_va = r_out_va,
                 .out_stride = H,
                 .out_f32 = 0,
-                .use_slc = 1,
+                .use_slc = if (use_v6_grouped) @as(u32, 0) else 1,
                 .x_is_pid = 1,
             };
-            try self.device.submitKernelEx(
-                rk.q,
-                if (use_sk4_2) rk.k.v5_gemv_a8_cta_sk4_grouped else if (use_sk2_2) rk.k.v5_gemv_a8_cta_sk2_grouped else rk.k.v5_gemv_a8_grouped,
-                .{ gr2, pairs, 1 },
-                .{ if (use_sk4_2) @as(u32, 256) else if (use_sk2_2) @as(u32, 128) else 64, 1, 1 },
-                0,
-                std.mem.asBytes(&g2_args),
-                null,
-                q_pipe,
-            );
+            if (use_v6_grouped) {
+                try self.device.submitKernelEx(
+                    rk.q,
+                    rk.k.v6_gemv_a8_grouped,
+                    .{ (H + 15) / 16, pairs, 1 },
+                    .{ 128, 1, 1 },
+                    0,
+                    std.mem.asBytes(&g2_args),
+                    null,
+                    q_pipe,
+                );
+            } else {
+                const use_sk4_2 = (lw.moe.w2.desc0.k_cols >= 1024);
+                const use_sk2_2 = (!use_sk4_2 and lw.moe.w2.desc0.k_cols >= 512);
+                try self.device.submitKernelEx(
+                    rk.q,
+                    if (use_sk4_2) rk.k.v5_gemv_a8_cta_sk4_grouped else if (use_sk2_2) rk.k.v5_gemv_a8_cta_sk2_grouped else rk.k.v5_gemv_a8_grouped,
+                    .{ gr2, pairs, 1 },
+                    .{ if (use_sk4_2) @as(u32, 256) else if (use_sk2_2) @as(u32, 128) else 64, 1, 1 },
+                    0,
+                    std.mem.asBytes(&g2_args),
+                    null,
+                    q_pipe,
+                );
+            }
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         } else {
+            const v6_slc: u32 = if (is_v6_moe and m_tokens > 1) 0 else 1;
             const gv13 = abi.Hix2V5GemvA8Args{
                 .x_i8_va = rk.scratch.x_i8.va,
                 .x_sc_va = rk.scratch.x_sc.va,
@@ -829,14 +870,20 @@ pub fn submitRoutedMoe(
                 .expert_mod = n_exp,
                 .x_src_div = w13_x_src_div,
                 .out_f32 = 0,
-                .use_slc = 1,
+                .use_slc = v6_slc,
             };
             if (is_v6_moe) {
+                const n_rt13: u32 = (2 * inter + 15) / 16;
+                const n_kt13: u32 = lw.moe.w13.desc0.k_cols / 16;
+                const use_sk4_13_v6 = (lw.moe.w13.desc0.k_cols >= 512 and n_kt13 > 16);
+                const kern13 = if (n_kt13 <= 16) rk.k.v6_gemv_a8_smallk else if (use_sk4_13_v6) rk.k.v6_gemv_a8_cta_sk4 else rk.k.v6_gemv_a8;
+                const gx13: u32 = if (n_kt13 <= 8) (n_rt13 + 3) / 4 else if (n_kt13 <= 16) (n_rt13 + 1) / 2 else n_rt13;
+                const nt13: u32 = if (use_sk4_13_v6) 128 else if (n_kt13 <= 16) 32 else 64;
                 try self.device.submitKernelEx(
                     rk.q,
-                    rk.k.v6_gemv_a8,
-                    .{ (2 * inter + 15) / 16, pairs, 1 },
-                    .{ 32, 1, 1 },
+                    kern13,
+                    .{ gx13, pairs, 1 },
+                    .{ nt13, 1, 1 },
                     0,
                     std.mem.asBytes(&gv13),
                     null,
@@ -870,14 +917,20 @@ pub fn submitRoutedMoe(
                 .expert_mod = n_exp,
                 .x_src_div = 1,
                 .out_f32 = 0,
-                .use_slc = 1,
+                .use_slc = v6_slc,
             };
             if (is_v6_moe) {
+                const n_rt2: u32 = (H + 15) / 16;
+                const n_kt2: u32 = lw.moe.w2.desc0.k_cols / 16;
+                const use_sk4_2_v6 = (lw.moe.w2.desc0.k_cols >= 512 and n_kt2 > 16);
+                const kern2 = if (n_kt2 <= 16) rk.k.v6_gemv_a8_smallk else if (use_sk4_2_v6) rk.k.v6_gemv_a8_cta_sk4 else rk.k.v6_gemv_a8;
+                const gx2: u32 = if (n_kt2 <= 8) (n_rt2 + 3) / 4 else if (n_kt2 <= 16) (n_rt2 + 1) / 2 else n_rt2;
+                const nt2: u32 = if (use_sk4_2_v6) 128 else if (n_kt2 <= 16) 32 else 64;
                 try self.device.submitKernelEx(
                     rk.q,
-                    rk.k.v6_gemv_a8,
-                    .{ (H + 15) / 16, pairs, 1 },
-                    .{ 32, 1, 1 },
+                    kern2,
+                    .{ gx2, pairs, 1 },
+                    .{ nt2, 1, 1 },
                     0,
                     std.mem.asBytes(&gv2),
                     null,
@@ -1479,7 +1532,7 @@ pub fn submitHcDownUpFrom(
         .inv_hc = inv_hc,
         .pad = 0,
     };
-    const grid_x: u32 = if (m <= 4 and HC == 4 and R_hc <= 256 and (R_hc & 7) == 0)
+    const grid_x: u32 = if (m <= 4 and HC == 4 and R_hc <= 512 and (R_hc & 7) == 0)
         @min((H + 3) / 4, @as(u32, 256))
     else
         (H + 3) / 4;
@@ -2413,7 +2466,7 @@ pub fn submitLayerGdn(
             .head_dim = d_v,
             .output_gate_type = @backingInt(mc.output_gate_type),
             .col_off = gw.out.desc0.col_off,
-            .seed = abi.HIX2_SEED_COL,
+            .seed = if (gw.out.isV6()) gw.out.v6_desc0.col_seed else abi.HIX2_SEED_COL,
             .eps = mc.rms_norm_eps,
             .pad = 0,
         };

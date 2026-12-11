@@ -66,6 +66,20 @@ fn countLayerKinds(mc: *const model_config.ModelConfig) struct { ple: usize, gdn
     return .{ .ple = ple, .gdn = gdn, .qsa = qsa };
 }
 
+pub fn computeKvBytesPerBlockTp(
+    mc: *const model_config.ModelConfig,
+    kv_mode: KvPagerMod.KvCacheMode,
+    tp_world: u32,
+    want_mtp: bool,
+) u64 {
+    const w: u32 = @max(@as(u32, 1), tp_world);
+    const sh = types.Qwen4ShardingPlan.init(mc, w, 0) catch types.Qwen4ShardingPlan.init(mc, 1, 0) catch unreachable;
+    const counts = countLayerKinds(mc);
+    const qsa_layers: usize = counts.qsa + @as(usize, if (want_mtp) 1 else 0);
+    const D: usize = @intCast(mc.head_dim);
+    return @intCast(qsa_layers * KvPagerMod.bytesPerBlock(kv_mode, sh.h_kv_local, D, RadixMod.BLOCK_SIZE));
+}
+
 pub fn estimateServingVramFromConfig(
     mc: *const model_config.ModelConfig,
     base_weights_bytes: u64,
@@ -348,8 +362,16 @@ pub const Qwen4Weights = struct {
     q_copy: ?hal.QueueHandle = null,
     expert_pager: ?expert_pager.MoeExpertPager = null,
 
+    fn readPackEntry(self: *Qwen4Weights, name: []const u8) ![]align(64) u8 {
+        const s = &(self.stream.?);
+        if (self.tp_world > 1 and self.tp_rank + 1 < self.tp_world) {
+            return try s.readEntryAlloc(self.allocator, name);
+        }
+        return try s.readEntryAllocDropCache(self.allocator, name);
+    }
+
     fn uploadEntry(self: *Qwen4Weights, name: []const u8) !arena_mod.VramSlice {
-        const bytes = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
+        const bytes = try self.readPackEntry(name);
         defer self.allocator.free(bytes);
         return try self.weights_arena.allocUpload(self.device, bytes, 128);
     }
@@ -369,7 +391,7 @@ pub const Qwen4Weights = struct {
         }
         const ent = self.stream.?.getEntry(pack_name) orelse return error.MissingPackEntry;
         if (ent.byte_len != expected_elems * 2) return error.ShapeMismatch;
-        const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, pack_name);
+        const raw = try self.readPackEntry(pack_name);
         errdefer self.allocator.free(raw);
         const out = try self.allocator.alloc(u16, expected_elems);
         @memcpy(std.mem.sliceAsBytes(out), raw);
@@ -521,7 +543,7 @@ pub const Qwen4Weights = struct {
         if (self.mc.quant_format != .hi2_v5_0) return null;
         const H: usize = @intCast(self.mc.hidden_size);
         if (H == 0 or H > 4096 or (H & 127) != 0) return null;
-        const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, "lm_head.hi2v5blob");
+        const raw = try self.readPackEntry("lm_head.hi2v5blob");
         defer self.allocator.free(raw);
         if (raw.len < @sizeOf(hi2_v5.Hi2V5BlobHeader) + @sizeOf(hi2_v5.Hi2V5BlobRecord)) return null;
         const hdr: *const hi2_v5.Hi2V5BlobHeader = @ptrCast(@alignCast(raw.ptr));
@@ -739,7 +761,7 @@ pub const Qwen4Weights = struct {
     }
 
     fn uploadEntryByteRange(self: *Qwen4Weights, name: []const u8, byte_off: usize, byte_len: usize) !arena_mod.VramSlice {
-        const bytes = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
+        const bytes = try self.readPackEntry(name);
         defer self.allocator.free(bytes);
         if (byte_off + byte_len > bytes.len) return error.ShapeMismatch;
         return try self.weights_arena.allocUpload(self.device, bytes[byte_off..][0..byte_len], 128);
@@ -747,7 +769,7 @@ pub const Qwen4Weights = struct {
 
     fn uploadGdnConv1dShard(self: *Qwen4Weights, name: []const u8, kernel_size: u32) !arena_mod.VramSlice {
         if (self.tp_world == 1) return self.uploadEntry(name);
-        const bytes = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
+        const bytes = try self.readPackEntry(name);
         defer self.allocator.free(bytes);
         const row_bytes: usize = @as(usize, kernel_size) * 2;
         const sh = self.sh;
@@ -836,14 +858,14 @@ pub const Qwen4Weights = struct {
     }
 
     fn uploadV5Blob(self: *Qwen4Weights, name: []const u8) !types.V5WeightHandle {
-        const blob_bytes = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
+        const blob_bytes = try self.readPackEntry(name);
         defer self.allocator.free(blob_bytes);
         return self.uploadV5BlobBytes(blob_bytes);
     }
 
     fn uploadQuantBlobRowShard(self: *Qwen4Weights, name: []const u8, row_lo: u32, row_count: u32) !types.V5WeightHandle {
         if (self.tp_world == 1) return self.uploadV5Blob(name);
-        const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
+        const raw = try self.readPackEntry(name);
         defer self.allocator.free(raw);
         if (self.mc.quant_format.isHi2V6()) {
             const sliced = try hi2_v6.sliceHi2V6BlobRowSharded(self.allocator, raw, row_lo, row_count);
@@ -859,7 +881,7 @@ pub const Qwen4Weights = struct {
 
     fn uploadQuantBlobRowRanges(self: *Qwen4Weights, name: []const u8, ranges: []const hi2_v6.RowRange) !types.V5WeightHandle {
         if (self.tp_world == 1) return self.uploadV5Blob(name);
-        const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
+        const raw = try self.readPackEntry(name);
         defer self.allocator.free(raw);
         if (self.mc.quant_format.isHi2V6()) {
             const sliced = try hi2_v6.sliceHi2V6BlobRowRanges(self.allocator, raw, ranges);
@@ -882,7 +904,7 @@ pub const Qwen4Weights = struct {
 
     fn uploadV5BlobKShard(self: *Qwen4Weights, name: []const u8, k_lo: u32, k_slice: u32) !types.V5WeightHandle {
         if (self.tp_world == 1) return self.uploadV5Blob(name);
-        const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
+        const raw = try self.readPackEntry(name);
         defer self.allocator.free(raw);
         if (self.mc.quant_format.isHi2V6()) {
             const sliced = try hi2_v6.sliceHi2V6BlobKShard(self.allocator, raw, k_lo, k_slice);
@@ -896,7 +918,7 @@ pub const Qwen4Weights = struct {
 
     fn uploadV5BlobSplitHalfRowShard(self: *Qwen4Weights, name: []const u8, half_rows: u32, part_off: u32, part_len: u32) !types.V5WeightHandle {
         if (self.tp_world == 1) return self.uploadV5Blob(name);
-        const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
+        const raw = try self.readPackEntry(name);
         defer self.allocator.free(raw);
         if (self.mc.quant_format.isHi2V6()) {
             const sliced = try hi2_v6.sliceHi2V6BlobSplitHalfRowSharded(self.allocator, raw, half_rows, part_off, part_len);
@@ -916,7 +938,7 @@ pub const Qwen4Weights = struct {
     }
 
     fn uploadV5DescsOnly(self: *Qwen4Weights, name: []const u8, shard_kind: enum { none, w13, w2 }, shard_off: u32, shard_len: u32) !struct { handle: types.V5WeightHandle, blob_bytes: []align(64) u8 } {
-        const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
+        const raw = try self.readPackEntry(name);
         const blob_bytes: []align(64) u8 = if (self.tp_world == 1 or shard_kind == .none) raw else blk: {
             defer self.allocator.free(raw);
             if (self.mc.quant_format.isHi2V6()) {

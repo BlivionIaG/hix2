@@ -126,7 +126,10 @@ pub const MtpRankRuntime = struct {
         const max_slots: usize = @max(@as(usize, 1), cfg.max_active_seqs);
         const max_seq: usize = @intCast(cfg.max_seq_len);
         const num_blks_per_seq: usize = (max_seq + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE + 2;
-        const kv_blocks: usize = max_slots * num_blks_per_seq;
+        const kv_blocks: usize = if (cfg.kv_blocks_per_layer > 0)
+            @min(max_slots * num_blks_per_seq, cfg.kv_blocks_per_layer + 2 * max_slots)
+        else
+            max_slots * num_blks_per_seq;
         const qsa_specs = [_]KvPagerMod.KvLayerSpec{.{ .window = 0 }};
 
         const kv_arena_bytes = KvPagerMod.KvPager.requiredArenaBytes(

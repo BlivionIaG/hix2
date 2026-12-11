@@ -388,6 +388,30 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
         },
         .{
+            .name = "hix2_v6_gemv_a8_cta_sk4",
+            .max_vgprs = if (is_rdna3) "128" else "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_gemv_a8_smallk",
+            .max_vgprs = if (is_rdna3) "128" else "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_gemv_a8_m4",
+            .max_vgprs = if (is_rdna3) "128" else "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_gemv_a8_grouped",
+            .max_vgprs = if (is_rdna3) "128" else "96",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"ds_write|ds_read|flat_load_|flat_store_"},
+        },
+        .{
             .name = "hix2_v6_gemm_a8",
             .max_vgprs = "160",
             .require_insns = if (is_rdna3) &.{ "v_perm_b32", WMMA_IU8 } else &.{ "v_perm_b32", DOT4_I8 },

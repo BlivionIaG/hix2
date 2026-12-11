@@ -11,9 +11,14 @@ const xs32 = util.common.xs32;
 
 pub const Hi2V6Kernels = struct {
     gemv_a8: hal.KernelDesc,
+    gemv_a8_cta_sk4: hal.KernelDesc,
+    gemv_a8_smallk: hal.KernelDesc,
+    gemv_a8_m4: hal.KernelDesc,
+    gemv_a8_grouped: hal.KernelDesc,
     gemm_a8: hal.KernelDesc,
     gemm_a8_bm16: hal.KernelDesc,
     mul_row_scale: hal.KernelDesc,
+    moe_group_small_m: hal.KernelDesc,
 };
 
 pub fn loadHi2V6Kernels(
@@ -23,11 +28,17 @@ pub fn loadHi2V6Kernels(
     hsaco_dir: []const u8,
 ) !Hi2V6Kernels {
     const v6_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "hi2_v6.hsaco");
+    const moe_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "qwen4_moe.hsaco");
     return .{
         .gemv_a8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8"),
+        .gemv_a8_cta_sk4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cta_sk4"),
+        .gemv_a8_smallk = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_smallk"),
+        .gemv_a8_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_m4"),
+        .gemv_a8_grouped = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_grouped"),
         .gemm_a8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8"),
         .gemm_a8_bm16 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16"),
         .mul_row_scale = try device.getKernel(v6_mod, "hix2_v6_mul_row_scale"),
+        .moe_group_small_m = try device.getKernel(moe_mod, "hix2_qwen4_moe_group_small_m"),
     };
 }
 
@@ -223,7 +234,7 @@ fn runV6DenseCase(
     outer_svh: bool,
     custom_cb3: bool,
     blk_k: u32,
-    mode: enum { gemv, gemm32, gemm16 },
+    mode: enum { gemv, gemv_cta_sk4, gemv_smallk, gemv_m4, gemm32, gemm16 },
     out_f32: bool,
     out: *std.Io.Writer,
 ) !void {
@@ -298,7 +309,61 @@ fn runV6DenseCase(
                 .out_f32 = if (out_f32) 1 else 0,
                 .use_slc = 1,
             };
-            try device.submitKernel(q, k6.gemv_a8, .{ (r_total + 15) / 16, m_tokens, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
+            try device.submitKernel(q, k6.gemv_a8, .{ (r_total + 15) / 16, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
+            try device.waitSignal(q, sig, 5_000_000_000);
+        },
+        .gemv_cta_sk4 => {
+            const d_args = abi.Hix2V5GemvA8Args{
+                .x_i8_va = x_i8_dev.va,
+                .x_sc_va = x_sc_dev.va,
+                .desc_va = desc_dev.va,
+                .router_ids_va = 0,
+                .out_va = out_dev.va,
+                .m_tokens = m_tokens,
+                .out_stride = r_total,
+                .expert_mod = 1,
+                .x_src_div = 1,
+                .out_f32 = if (out_f32) 1 else 0,
+                .use_slc = 0,
+            };
+            try device.submitKernel(q, k6.gemv_a8_cta_sk4, .{ (r_total + 15) / 16, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
+            try device.waitSignal(q, sig, 5_000_000_000);
+        },
+        .gemv_smallk => {
+            const n_rt: u32 = (r_total + 15) / 16;
+            const n_kt: u32 = k_cols / 16;
+            const gx: u32 = if (n_kt <= 8) (n_rt + 3) / 4 else (n_rt + 1) / 2;
+            const d_args = abi.Hix2V5GemvA8Args{
+                .x_i8_va = x_i8_dev.va,
+                .x_sc_va = x_sc_dev.va,
+                .desc_va = desc_dev.va,
+                .router_ids_va = 0,
+                .out_va = out_dev.va,
+                .m_tokens = m_tokens,
+                .out_stride = r_total,
+                .expert_mod = 1,
+                .x_src_div = 1,
+                .out_f32 = if (out_f32) 1 else 0,
+                .use_slc = 0,
+            };
+            try device.submitKernel(q, k6.gemv_a8_smallk, .{ gx, m_tokens, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
+            try device.waitSignal(q, sig, 5_000_000_000);
+        },
+        .gemv_m4 => {
+            const d_args = abi.Hix2V5GemvA8Args{
+                .x_i8_va = x_i8_dev.va,
+                .x_sc_va = x_sc_dev.va,
+                .desc_va = desc_dev.va,
+                .router_ids_va = 0,
+                .out_va = out_dev.va,
+                .m_tokens = m_tokens,
+                .out_stride = r_total,
+                .expert_mod = 1,
+                .x_src_div = 1,
+                .out_f32 = if (out_f32) 1 else 0,
+                .use_slc = 0,
+            };
+            try device.submitKernel(q, k6.gemv_a8_m4, .{ (r_total + 15) / 16, (m_tokens + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
             try device.waitSignal(q, sig, 5_000_000_000);
         },
         .gemm32, .gemm16 => {
@@ -446,7 +511,7 @@ fn runV6MoeCase(
     x_src_div: u32,
     cid: u8,
     blk_k: u32,
-    mode: enum { gemv, gemm32, gemm16 },
+    mode: enum { gemv, gemv_cta_sk4, gemv_smallk, gemv_grouped, gemm32, gemm16 },
     out: *std.Io.Writer,
 ) !void {
     const saved = arena.mark();
@@ -528,7 +593,71 @@ fn runV6MoeCase(
             .out_f32 = 0,
             .use_slc = 1,
         };
-        try device.submitKernel(q, k6.gemv_a8, .{ (r_total + 15) / 16, pairs, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
+        try device.submitKernel(q, k6.gemv_a8, .{ (r_total + 15) / 16, pairs, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+    } else if (mode == .gemv_cta_sk4) {
+        const d_args = abi.Hix2V5GemvA8Args{
+            .x_i8_va = x_i8_dev.va,
+            .x_sc_va = x_sc_dev.va,
+            .desc_va = descs_dev.va,
+            .router_ids_va = rids_dev.va,
+            .out_va = out_dev.va,
+            .m_tokens = pairs,
+            .out_stride = r_total,
+            .expert_mod = num_experts,
+            .x_src_div = x_src_div,
+            .out_f32 = 0,
+            .use_slc = 1,
+        };
+        try device.submitKernel(q, k6.gemv_a8_cta_sk4, .{ (r_total + 15) / 16, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+    } else if (mode == .gemv_smallk) {
+        const n_rt: u32 = (r_total + 15) / 16;
+        const n_kt: u32 = k_cols / 16;
+        const gx: u32 = if (n_kt <= 8) (n_rt + 3) / 4 else (n_rt + 1) / 2;
+        const d_args = abi.Hix2V5GemvA8Args{
+            .x_i8_va = x_i8_dev.va,
+            .x_sc_va = x_sc_dev.va,
+            .desc_va = descs_dev.va,
+            .router_ids_va = rids_dev.va,
+            .out_va = out_dev.va,
+            .m_tokens = pairs,
+            .out_stride = r_total,
+            .expert_mod = num_experts,
+            .x_src_div = x_src_div,
+            .out_f32 = 0,
+            .use_slc = 1,
+        };
+        try device.submitKernel(q, k6.gemv_a8_smallk, .{ gx, pairs, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&d_args), sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+    } else if (mode == .gemv_grouped) {
+        const groups_dev = try arena.alloc(@as(usize, pairs) * @sizeOf(abi.Hix2MoeUniqueGroup), 128);
+        const num_uniq_dev = try arena.alloc(64, 64);
+        const grp_args = abi.Hix2Qwen4MoeGroupSmallMArgs{
+            .router_ids_va = rids_dev.va,
+            .groups_va = groups_dev.va,
+            .num_uniq_va = num_uniq_dev.va,
+            .pairs = pairs,
+            .top_k = top_k,
+            .expert_mod = num_experts,
+            .pad = 1,
+        };
+        try device.submitKernel(q, k6.moe_group_small_m, .{ 1, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&grp_args), sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+
+        const g_args = abi.Hix2V5GemvA8GroupedArgs{
+            .x_i8_va = x_i8_dev.va,
+            .x_sc_va = x_sc_dev.va,
+            .desc_va = descs_dev.va,
+            .groups_va = groups_dev.va,
+            .num_uniq_va = num_uniq_dev.va,
+            .out_va = out_dev.va,
+            .out_stride = r_total,
+            .out_f32 = 0,
+            .use_slc = 0,
+            .x_is_pid = if (x_src_div == 1) 1 else 0,
+        };
+        try device.submitKernel(q, k6.gemv_a8_grouped, .{ (r_total + 15) / 16, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&g_args), sig);
         try device.waitSignal(q, sig, 5_000_000_000);
     } else {
         const tile_bm: u32 = if (mode == .gemm16) 16 else 32;
@@ -671,4 +800,21 @@ pub fn runTestHi2V6Suite(
     try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v61_moe_cid9_gemv_decode_blk128", 8, 4, 2, 256, 512, 2, 9, 128, .gemv, out);
     try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v61_moe_cid9_gemm16_prefill_blk128", 8, 12, 2, 256, 512, 2, 9, 128, .gemm16, out);
     try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v61_moe_cid9_gemm32_prefill_blk128", 8, 16, 2, 256, 512, 2, 9, 128, .gemm32, out);
+
+    // HI2 v6.1 cid=20 / cid=18 SWAR, single-block epilogue (K=128), smallk, m4, and grouped MoE
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_cid20_gemv_k128_blk128", 1, 128, 128, &.{20}, 1, true, false, 128, .gemv, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_cid18_gemv_k256_blk128", 1, 128, 256, &.{18}, 1, true, false, 128, .gemv, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_cid20_cid18_gemv_k2560_blk128", 1, 256, 2560, &.{ 20, 18 }, 1, true, false, 128, .gemv, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_cta_sk4_cid20_cid18_k2560_blk128", 1, 256, 2560, &.{ 20, 18 }, 128, true, false, 128, .gemv_cta_sk4, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_smallk_cid20_k128_blk128", 1, 128, 128, &.{20}, 1, true, false, 128, .gemv_smallk, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_smallk_cid18_k256_blk128", 1, 128, 256, &.{18}, 1, true, false, 128, .gemv_smallk, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_m4_cid20_cid18_m3_k2560_blk128", 3, 256, 2560, &.{ 20, 18 }, 128, true, false, 128, .gemv_m4, true, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_m4_cid20_m5_k128_blk128", 5, 128, 128, &.{20}, 1, true, false, 128, .gemv_m4, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_m4_cid18_m8_k2560_blk128", 8, 256, 2560, &.{18}, 1, true, false, 128, .gemv_m4, false, out);
+    try runV6DenseCase(allocator, device, q, sig, k5, k6, arena, "v61_gemm32_cid20_cid18_m32_blk128", 32, 256, 2560, &.{ 20, 18 }, 128, true, false, 128, .gemm32, false, out);
+
+    try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v61_moe_cid20_cta_sk4_w13_k2560", 8, 1, 4, 256, 2560, 4, 20, 128, .gemv_cta_sk4, out);
+    try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v61_moe_cid20_smallk_k128", 8, 1, 4, 256, 128, 1, 20, 128, .gemv_smallk, out);
+    try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v61_moe_cid18_grouped_m4_w13", 4, 4, 4, 256, 2560, 4, 18, 128, .gemv_grouped, out);
+    try runV6MoeCase(allocator, device, q, sig, k5, k6, arena, "v61_moe_cid20_grouped_m8_w2_cap4", 4, 8, 4, 256, 128, 1, 20, 128, .gemv_grouped, out);
 }
