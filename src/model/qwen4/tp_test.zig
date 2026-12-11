@@ -387,7 +387,7 @@ test "Qwen4ShardingPlan GDN/QSA/MoE/LM_head math across tp=1,2,4" {
     }
     try std.testing.expectEqual(mc.vocab_size, sum_vocab_2);
 
-    // TP=4: h_kv=2 is NOT divisible by 4 -> QSA KV replicated cleanly (h_kv_local=2)
+    // TP=4: h_kv=2 divides 4 -> QSA KV head paired (ranks 0,1 -> head 0; ranks 2,3 -> head 1)
     var sum_vocab_4: u32 = 0;
     for (0..4) |r| {
         const rk: u32 = @intCast(r);
@@ -400,14 +400,16 @@ test "Qwen4ShardingPlan GDN/QSA/MoE/LM_head math across tp=1,2,4" {
         try std.testing.expectEqual(4096 + rk * 1024, sh.gdn_v_row_off);
 
         try std.testing.expectEqual(@as(u32, 4), sh.h_q_local);
-        try std.testing.expect(!sh.shard_qsa_kv);
-        try std.testing.expectEqual(@as(u32, 2), sh.h_kv_local);
-        try std.testing.expectEqual(@as(u32, 0), sh.qsa_kv_row_off);
+        try std.testing.expect(sh.shard_qsa_kv);
+        try std.testing.expectEqual(@as(u32, 1), sh.h_kv_local);
+        try std.testing.expectEqual((rk / 2) * 256, sh.qsa_kv_row_off);
         try std.testing.expectEqual(rk * 1024, sh.qsa_o_k_lo);
 
         try std.testing.expectEqual(@as(u32, 128), sh.inter_local);
+        try std.testing.expectEqual(@as(u32, 128), sh.max_inter_local);
         try std.testing.expectEqual(rk * 128, sh.moe_w13_part_off);
         try std.testing.expectEqual(@as(u32, 128), sh.sh_inter_local);
+        try std.testing.expectEqual(@as(u32, 128), sh.max_sh_inter_local);
 
         try std.testing.expectEqual(sum_vocab_4, sh.vocab_start);
         try std.testing.expectEqual(@as(u32, 0), sh.vocab_start % 64);
@@ -427,6 +429,76 @@ test "Qwen4ShardingPlan GDN/QSA/MoE/LM_head math across tp=1,2,4" {
     try std.testing.expectEqual(@as(u32, 512), l1.vocab_start);
     try std.testing.expectEqual(@as(u32, 488), l1.vocab_local);
     try std.testing.expectEqual(@as(u32, 8), l1.block_hi - l1.block_lo);
+}
+
+test "Qwen4ShardingPlan rotated 128-aligned shards and QSA KV pairing for Qwen3.8-Flash-Next" {
+    var mc = qwen4_cfg.defaultModelConfig();
+    mc.hidden_size = 2560;
+    mc.hc_count = 4;
+    mc.hc_lowrank = 320;
+    mc.num_hidden_layers = 48;
+    mc.n_routed_experts = 512;
+    mc.num_experts_per_tok = 10;
+    mc.intermediate_size = 640;
+    mc.shared_expert_intermediate_size = 640;
+    mc.num_attention_heads = 24;
+    mc.num_key_value_heads = 2;
+    mc.head_dim = 256;
+    mc.linear_num_key_heads = 16;
+    mc.linear_num_value_heads = 48;
+    mc.linear_key_head_dim = 128;
+    mc.linear_value_head_dim = 128;
+    mc.quant_format = .hi2_v6_1;
+    mc.hi2_rot_in = 128;
+    mc.hi2_blk_k = 128;
+
+    const sh1 = try Qwen4ShardingPlan.init(&mc, 1, 0);
+    try std.testing.expectEqual(@as(u32, 640), sh1.inter_local);
+    try std.testing.expectEqual(@as(u32, 640), sh1.max_inter_local);
+
+    const sh2_0 = try Qwen4ShardingPlan.init(&mc, 2, 0);
+    const sh2_1 = try Qwen4ShardingPlan.init(&mc, 2, 1);
+    try std.testing.expectEqual(@as(u32, 384), sh2_0.inter_local);
+    try std.testing.expectEqual(@as(u32, 256), sh2_1.inter_local);
+    try std.testing.expectEqual(@as(u32, 384), sh2_0.max_inter_local);
+    try std.testing.expectEqual(@as(u32, 384), sh2_1.max_inter_local);
+    try std.testing.expectEqual(@as(u32, 640), sh2_0.moeShardForLayer(&mc, 0).len + sh2_1.moeShardForLayer(&mc, 0).len);
+
+    var plans: [4]Qwen4ShardingPlan = undefined;
+    var sum_inter = [_]u32{ 0, 0, 0, 0 };
+    var sum_sh = [_]u32{ 0, 0, 0, 0 };
+    for (0..4) |r| {
+        const rk: u32 = @intCast(r);
+        plans[r] = try Qwen4ShardingPlan.init(&mc, 4, rk);
+        try std.testing.expectEqual(@as(u32, 6), plans[r].h_q_local);
+        try std.testing.expect(plans[r].shard_qsa_kv);
+        try std.testing.expectEqual(@as(u32, 1), plans[r].h_kv_local);
+        try std.testing.expectEqual((rk / 2) * 256, plans[r].qsa_kv_row_off);
+        try std.testing.expectEqual(@as(u32, 256), plans[r].max_inter_local);
+        try std.testing.expectEqual(@as(u32, 256), plans[r].max_sh_inter_local);
+    }
+
+    for (0..48) |l| {
+        var cursor: u32 = 0;
+        for (0..4) |r| {
+            const ms = plans[r].moeShardForLayer(&mc, l);
+            const ss = plans[r].shShardForLayer(&mc, l);
+            try std.testing.expectEqual(ms.off, ss.off);
+            try std.testing.expectEqual(ms.len, ss.len);
+            try std.testing.expectEqual(@as(u32, 0), ms.off % 128);
+            try std.testing.expectEqual(@as(u32, 0), ms.len % 128);
+            try std.testing.expectEqual(cursor, ms.off);
+            cursor += ms.len;
+            sum_inter[r] += ms.len;
+            sum_sh[r] += ss.len;
+        }
+        try std.testing.expectEqual(@as(u32, 640), cursor);
+    }
+    for (0..4) |r| {
+        // 48 layers * 5 blocks / 4 ranks = 60 blocks = 7680 dims per rank
+        try std.testing.expectEqual(@as(u32, 7680), sum_inter[r]);
+        try std.testing.expectEqual(@as(u32, 7680), sum_sh[r]);
+    }
 }
 
 test "HI2 v5 sub-tensor slicing parity: row, K, GDN QKV multi-range, and MoE w13 split-half" {

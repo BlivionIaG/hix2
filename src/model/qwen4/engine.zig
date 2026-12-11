@@ -2529,7 +2529,7 @@ pub const Qwen4Engine = struct {
     pub fn modelInfo(self: *const Qwen4Engine) backend_mod.ModelInfo {
         return .{
             .arch = .qwen4_moe,
-            .quant_format = .hi2_v5_0,
+            .quant_format = self.w.mc.quant_format,
             .chat_template = .chatml,
             .vocab_size = self.w.mc.vocab_size,
             .max_seq_len = self.cfg.max_seq_len,

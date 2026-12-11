@@ -355,6 +355,16 @@ struct Hix2V6MulRowScaleArgs {
     uint32_t is_f32;
 };
 
+struct Hix2V6MulRowScaleMoeArgs {
+    uint64_t inout_va;       /* f16 [pairs, n_cols] */
+    uint64_t descs_va;       /* Hix2Hi2V6Desc[expert_mod] */
+    uint64_t router_ids_va;  /* int32[pairs] */
+    uint32_t pairs;
+    uint32_t n_cols;
+    uint32_t expert_mod;
+    uint32_t _pad;
+};
+
 #ifdef __cplusplus
 }
 
@@ -363,6 +373,7 @@ static_assert(sizeof(struct Hix2MoeUniqueGroup) == 24, "Hix2MoeUniqueGroup size"
 static_assert(sizeof(struct Hix2V5GemvA8GroupedArgs) == 64, "Hix2V5GemvA8GroupedArgs size");
 static_assert(sizeof(struct Hix2Hi2V6Desc) == 104, "Hix2Hi2V6Desc size");
 static_assert(sizeof(struct Hix2V6MulRowScaleArgs) == 32, "Hix2V6MulRowScaleArgs size");
+static_assert(sizeof(struct Hix2V6MulRowScaleMoeArgs) == 40, "Hix2V6MulRowScaleMoeArgs size");
 #endif
 
 #endif /* HIX2_QUANT_ABI_H */

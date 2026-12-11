@@ -1492,3 +1492,16 @@ void hix2_v6_mul_row_scale(Hix2V6MulRowScaleArgs args) {
         p[off] = hix2_f2h_bits(hix2_h_bits2f(p[off]) * rs);
     }
 }
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_v6_mul_row_scale_moe(Hix2V6MulRowScaleMoeArgs args) {
+    const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    const uint32_t p = static_cast<uint32_t>(blockIdx.y);
+    if (p >= args.pairs || c >= args.n_cols) return;
+    const uint32_t eid = static_cast<uint32_t>(reinterpret_cast<G_CPTR(int32_t)>(args.router_ids_va)[p]) % args.expert_mod;
+    const Hix2Hi2V6Desc& d = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.descs_va)[eid];
+    const float rs = reinterpret_cast<G_CPTR(float)>(d.row_scale_va)[c];
+    const uint64_t off = static_cast<uint64_t>(p) * args.n_cols + c;
+    G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(args.inout_va);
+    out[off] = hix2_f2h_bits(hix2_h_bits2f(out[off]) * rs);
+}

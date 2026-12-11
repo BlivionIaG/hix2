@@ -404,6 +404,11 @@ fn buildAllHipModulesForArch(
             .max_vgprs = "32",
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
+        .{
+            .name = "hix2_v6_mul_row_scale_moe",
+            .max_vgprs = "32",
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
     });
 
     // Qwen4-35B-A3B Kernel Modules

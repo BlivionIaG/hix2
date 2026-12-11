@@ -177,7 +177,7 @@ pub fn computeMtpVramExtra(
         std.mem.alignForward(usize, comp_sz, 256) +
         std.mem.alignForward(usize, cooldown_s_sz, 256) + 1280;
 
-    const chunk_scratch = max_chunk_eff * (2 * H + 3 * HCH + @as(usize, sh.sh_inter_local)) * 2;
+    const chunk_scratch = max_chunk_eff * (2 * H + 3 * HCH + @as(usize, sh.max_sh_inter_local)) * 2;
     const verify_scratch = 5 * (H * 2 + @as(usize, sh.vocab_local) * 4 + 12 + 64 * 8);
     const ple_st_sz = HCH * ple_k_m1_dil * 2;
     const gdn_cst_sz = c_gdn * gdn_k_m1 * 2;
@@ -915,15 +915,15 @@ pub const Qwen4Weights = struct {
         return self.uploadV5BlobBytes(sliced);
     }
 
-    fn uploadV5DescsOnly(self: *Qwen4Weights, name: []const u8, shard_kind: enum { none, w13, w2 }) !struct { handle: types.V5WeightHandle, blob_bytes: []align(64) u8 } {
+    fn uploadV5DescsOnly(self: *Qwen4Weights, name: []const u8, shard_kind: enum { none, w13, w2 }, shard_off: u32, shard_len: u32) !struct { handle: types.V5WeightHandle, blob_bytes: []align(64) u8 } {
         const raw = try self.stream.?.readEntryAllocDropCache(self.allocator, name);
         const blob_bytes: []align(64) u8 = if (self.tp_world == 1 or shard_kind == .none) raw else blk: {
             defer self.allocator.free(raw);
             if (self.mc.quant_format.isHi2V6()) {
                 break :blk switch (shard_kind) {
                     .none => unreachable,
-                    .w13 => try hi2_v6.sliceHi2V6BlobSplitHalfRowSharded(self.allocator, raw, self.mc.intermediate_size, self.sh.moe_w13_part_off, self.sh.inter_local),
-                    .w2 => try hi2_v6.sliceHi2V6BlobKShard(self.allocator, raw, self.sh.moe_w2_k_lo, self.sh.inter_local),
+                    .w13 => try hi2_v6.sliceHi2V6BlobSplitHalfRowSharded(self.allocator, raw, self.mc.intermediate_size, shard_off, shard_len),
+                    .w2 => try hi2_v6.sliceHi2V6BlobKShard(self.allocator, raw, shard_off, shard_len),
                 };
             }
             const sliced = switch (shard_kind) {
@@ -932,11 +932,11 @@ pub const Qwen4Weights = struct {
                     self.allocator,
                     raw,
                     self.mc.intermediate_size,
-                    self.sh.moe_w13_part_off / hi2_v5.ROW_GROUP,
-                    (self.sh.moe_w13_part_off + self.sh.inter_local + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP,
-                    self.sh.inter_local,
+                    shard_off / hi2_v5.ROW_GROUP,
+                    (shard_off + shard_len + hi2_v5.ROW_GROUP - 1) / hi2_v5.ROW_GROUP,
+                    shard_len,
                 ),
-                .w2 => try hi2_v5.sliceKShardedV5Blob(self.allocator, raw, self.sh.moe_w2_k_lo, self.sh.inter_local),
+                .w2 => try hi2_v5.sliceKShardedV5Blob(self.allocator, raw, shard_off, shard_len),
             };
             defer self.allocator.free(sliced);
             const aligned = try self.allocator.alignedAlloc(u8, .@"64", sliced.len);
@@ -1363,25 +1363,28 @@ pub const Qwen4Weights = struct {
                 self.num_qsa_layers += 1;
             }
 
+            const moe_sh = sh.moeShardForLayer(&mc, l);
+            const sh_sh = sh.shShardForLayer(&mc, l);
+
             const w13_res = if (offload_moe) blk: {
-                const r = try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }), .w13);
+                const r = try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }), .w13, moe_sh.off, moe_sh.len);
                 moe_w13_blobs.?[l] = r.blob_bytes;
                 break :blk r.handle;
             } else try self.uploadV5BlobSplitHalfRowShard(
                 try std.fmt.bufPrint(&nbuf, "L{d}.moe.w13.{s}", .{ l, blob_ext }),
                 mc.intermediate_size,
-                sh.moe_w13_part_off,
-                sh.inter_local,
+                moe_sh.off,
+                moe_sh.len,
             );
 
             const w2_res = if (offload_moe) blk: {
-                const r = try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }), .w2);
+                const r = try self.uploadV5DescsOnly(try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }), .w2, moe_sh.off, moe_sh.len);
                 moe_w2_blobs.?[l] = r.blob_bytes;
                 break :blk r.handle;
             } else try self.uploadV5BlobKShard(
                 try std.fmt.bufPrint(&nbuf, "L{d}.moe.w2.{s}", .{ l, blob_ext }),
-                sh.moe_w2_k_lo,
-                sh.inter_local,
+                moe_sh.off,
+                moe_sh.len,
             );
 
             lw.moe = .{
@@ -1391,19 +1394,22 @@ pub const Qwen4Weights = struct {
                 .w2 = w2_res,
                 .sh_gate = try self.uploadQuantBlobRowShard(
                     try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate.{s}", .{ l, blob_ext }),
-                    sh.moe_sh_off,
-                    sh.sh_inter_local,
+                    sh_sh.off,
+                    sh_sh.len,
                 ),
                 .sh_up = try self.uploadQuantBlobRowShard(
                     try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_up.{s}", .{ l, blob_ext }),
-                    sh.moe_sh_off,
-                    sh.sh_inter_local,
+                    sh_sh.off,
+                    sh_sh.len,
                 ),
                 .sh_down = try self.uploadV5BlobKShard(
                     try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_down.{s}", .{ l, blob_ext }),
-                    sh.moe_sh_off,
-                    sh.sh_inter_local,
+                    sh_sh.off,
+                    sh_sh.len,
                 ),
+                .inter_local = moe_sh.len,
+                .w13_part_off = moe_sh.off,
+                .sh_inter_local = sh_sh.len,
             };
 
             self.layers[l] = lw;
@@ -2507,8 +2513,8 @@ pub fn initRankResources(
     const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
     const top_k: usize = @intCast(mc.num_experts_per_tok);
     const n_exp: usize = @intCast(mc.n_routed_experts);
-    const inter: usize = @intCast(sh.inter_local);
-    const sh_inter: usize = @intCast(sh.sh_inter_local);
+    const inter: usize = @intCast(sh.max_inter_local);
+    const sh_inter: usize = @intCast(sh.max_sh_inter_local);
     const vocab_local: usize = @intCast(sh.vocab_local);
     const ple_k_m1_dil: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.ple_conv_kernel_size)) -| 1) * @as(usize, @intCast(@max(@as(u32, 1), mc.ngram_size)));
     const gdn_k_m1: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.linear_conv_kernel_dim)) -| 1);

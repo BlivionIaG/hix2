@@ -228,6 +228,7 @@ pub const Qwen4Kernels = struct {
     v6_gemm_a8: hal.KernelDesc,
     v6_gemm_a8_bm16: hal.KernelDesc,
     v6_mul_row_scale: hal.KernelDesc,
+    v6_mul_row_scale_moe: hal.KernelDesc,
     // Persistent decode megakernel
     decode_megakernel: hal.KernelDesc,
     decode_megakernel_prof: hal.KernelDesc,
@@ -385,6 +386,7 @@ pub fn loadQwen4KernelsForDev(
         .v6_gemm_a8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8"),
         .v6_gemm_a8_bm16 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16"),
         .v6_mul_row_scale = try device.getKernel(v6_mod, "hix2_v6_mul_row_scale"),
+        .v6_mul_row_scale_moe = try device.getKernel(v6_mod, "hix2_v6_mul_row_scale_moe"),
         .decode_megakernel = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel"),
         .decode_megakernel_prof = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel_prof"),
         .verify_megakernel = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel"),
@@ -512,6 +514,9 @@ pub const LayerMoeWeights = struct {
     sh_gate: V5WeightHandle,
     sh_up: V5WeightHandle,
     sh_down: V5WeightHandle,
+    inter_local: u32 = 0,
+    w13_part_off: u32 = 0,
+    sh_inter_local: u32 = 0,
 };
 
 pub const LayerWeights = struct {
@@ -813,16 +818,67 @@ pub const Qwen4ShardingPlan = struct {
     qsa_o_k_lo: u32,
     qsa_o_k_slice: u32,
     // MoE
+    inter_k_align: u32,
     inter_local: u32,
+    max_inter_local: u32,
     moe_w13_part_off: u32,
     moe_w2_k_lo: u32,
     sh_inter_local: u32,
+    max_sh_inter_local: u32,
     moe_sh_off: u32,
     // LM head
     vocab_start: u32,
     vocab_local: u32,
     lm_block_lo: u32,
     lm_block_hi: u32,
+
+    pub const InterShard = struct {
+        off: u32,
+        len: u32,
+    };
+
+    pub fn computeInterShard(total: u32, tp_world: u32, tp_rank: u32, k_align: u32, rotate_shift: u32) !InterShard {
+        if (tp_world != 1 and tp_world != 2 and tp_world != 4) return error.InvalidTpWorld;
+        if (tp_rank >= tp_world or total == 0) return error.InvalidTpRank;
+        if (tp_world == 1) {
+            return .{ .off = 0, .len = total };
+        }
+        if (k_align < 64 or (total % k_align) != 0) return error.InvalidTpWorld;
+        const n_blocks: u32 = total / k_align;
+        if (n_blocks < tp_world) return error.InvalidTpWorld;
+        const base: u32 = n_blocks / tp_world;
+        const rem: u32 = n_blocks % tp_world;
+        const rot: u32 = rotate_shift % tp_world;
+
+        var off_blocks: u32 = 0;
+        var my_blocks: u32 = 0;
+        for (0..tp_world) |ri| {
+            const r_u32: u32 = @intCast(ri);
+            const slot: u32 = (r_u32 + tp_world - rot) % tp_world;
+            const b: u32 = base + (if (slot < rem) @as(u32, 1) else 0);
+            if (r_u32 < tp_rank) {
+                off_blocks += b;
+            } else if (r_u32 == tp_rank) {
+                my_blocks = b;
+            }
+        }
+        return .{ .off = off_blocks * k_align, .len = my_blocks * k_align };
+    }
+
+    pub fn maxInterShardLen(total: u32, tp_world: u32, k_align: u32) u32 {
+        if (tp_world <= 1) return total;
+        const n_blocks = total / k_align;
+        const max_blocks = (n_blocks + tp_world - 1) / tp_world;
+        return max_blocks * k_align;
+    }
+
+    pub fn moeShardForLayer(self: Qwen4ShardingPlan, mc: *const model_config.ModelConfig, layer_idx: usize) InterShard {
+        return computeInterShard(mc.intermediate_size, self.tp_world, self.tp_rank, self.inter_k_align, @intCast(layer_idx)) catch unreachable;
+    }
+
+    pub fn shShardForLayer(self: Qwen4ShardingPlan, mc: *const model_config.ModelConfig, layer_idx: usize) InterShard {
+        return computeInterShard(mc.shared_expert_intermediate_size, self.tp_world, self.tp_rank, self.inter_k_align, @intCast(layer_idx)) catch unreachable;
+    }
 
     pub fn computeVocabShard(vocab_size: u32, tp_world: u32, tp_rank: u32, rot_out: u16) !struct {
         vocab_start: u32,
@@ -871,9 +927,7 @@ pub const Qwen4ShardingPlan = struct {
         const inter: u32 = mc.intermediate_size;
         const sh_inter: u32 = mc.shared_expert_intermediate_size;
 
-        if ((h_k % tp_world) != 0 or (h_v % tp_world) != 0 or (h_q % tp_world) != 0 or
-            (inter % tp_world) != 0 or (sh_inter % tp_world) != 0)
-        {
+        if ((h_k % tp_world) != 0 or (h_v % tp_world) != 0 or (h_q % tp_world) != 0) {
             return error.InvalidTpWorld;
         }
 
@@ -884,19 +938,33 @@ pub const Qwen4ShardingPlan = struct {
         const c_gdn_loc = 2 * k_dim_loc + v_dim_loc;
 
         const h_q_loc = h_q / tp_world;
-        const shard_qsa_kv = (tp_world > 1) and ((h_kv % tp_world) == 0);
-        const h_kv_loc = if (shard_qsa_kv) h_kv / tp_world else h_kv;
+        const shard_qsa_kv = (tp_world > 1) and (((h_kv % tp_world) == 0) or ((tp_world % h_kv) == 0));
+        const h_kv_loc: u32 = if (!shard_qsa_kv)
+            h_kv
+        else if (h_kv >= tp_world)
+            h_kv / tp_world
+        else
+            1;
+        const kv_group_idx: u32 = if (!shard_qsa_kv)
+            0
+        else if (h_kv >= tp_world)
+            tp_rank
+        else
+            tp_rank / (tp_world / h_kv);
         const qsa_q_rows_loc = h_q_loc * 2 * d_qsa;
         const qsa_kv_rows_loc = h_kv_loc * d_qsa;
         const qsa_o_k_slice = h_q_loc * d_qsa;
 
-        const inter_loc = inter / tp_world;
-        const sh_inter_loc = sh_inter / tp_world;
+        const k_align: u32 = if (tp_world == 1) 1 else @max(@as(u32, 64), @max(@as(u32, mc.hi2_rot_in), mc.hi2_blk_k));
+        const moe0 = try computeInterShard(inter, tp_world, tp_rank, k_align, 0);
+        const sh0 = try computeInterShard(sh_inter, tp_world, tp_rank, k_align, 0);
+        const max_inter_loc = maxInterShardLen(inter, tp_world, k_align);
+        const max_sh_inter_loc = maxInterShardLen(sh_inter, tp_world, k_align);
 
         if (tp_world > 1) {
             if ((k_dim_loc % 64) != 0 or (v_dim_loc % 64) != 0 or (c_gdn_loc % 256) != 0 or
                 (qsa_q_rows_loc % 64) != 0 or (qsa_kv_rows_loc % 64) != 0 or
-                (inter_loc % 64) != 0 or (sh_inter_loc % 64) != 0)
+                (moe0.len % 64) != 0 or (sh0.len % 64) != 0)
             {
                 return error.InvalidTpWorld;
             }
@@ -926,14 +994,17 @@ pub const Qwen4ShardingPlan = struct {
             .qsa_q_rows_local = qsa_q_rows_loc,
             .qsa_q_row_off = tp_rank * qsa_q_rows_loc,
             .qsa_kv_rows_local = qsa_kv_rows_loc,
-            .qsa_kv_row_off = if (shard_qsa_kv) tp_rank * qsa_kv_rows_loc else 0,
+            .qsa_kv_row_off = kv_group_idx * qsa_kv_rows_loc,
             .qsa_o_k_lo = tp_rank * qsa_o_k_slice,
             .qsa_o_k_slice = qsa_o_k_slice,
-            .inter_local = inter_loc,
-            .moe_w13_part_off = tp_rank * inter_loc,
-            .moe_w2_k_lo = tp_rank * inter_loc,
-            .sh_inter_local = sh_inter_loc,
-            .moe_sh_off = tp_rank * sh_inter_loc,
+            .inter_k_align = k_align,
+            .inter_local = moe0.len,
+            .max_inter_local = max_inter_loc,
+            .moe_w13_part_off = moe0.off,
+            .moe_w2_k_lo = moe0.off,
+            .sh_inter_local = sh0.len,
+            .max_sh_inter_local = max_sh_inter_loc,
+            .moe_sh_off = sh0.off,
             .vocab_start = lm.vocab_start,
             .vocab_local = lm.vocab_local,
             .lm_block_lo = lm.block_lo,
@@ -1121,8 +1192,8 @@ pub fn computeScratchSizesTp(
     const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
     const top_k: usize = @intCast(mc.num_experts_per_tok);
     const n_exp: usize = @intCast(mc.n_routed_experts);
-    const inter: usize = @intCast(sh.inter_local);
-    const sh_inter: usize = @intCast(sh.sh_inter_local);
+    const inter: usize = @intCast(sh.max_inter_local);
+    const sh_inter: usize = @intCast(sh.max_sh_inter_local);
     const vocab_local: usize = @intCast(sh.vocab_local);
     const ple_emb_dim: usize = @max(H, @as(usize, @intCast(mc.ple_embed_dim)));
     const max_sel: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_budget)) / i_comp);
