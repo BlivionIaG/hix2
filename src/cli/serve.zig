@@ -497,8 +497,9 @@ pub fn resolveQwen4AutoMaxSeq(
             es: u64,
         ) bool {
             const est = qwen4_runner.weights.estimateServingVramFromConfig(m, fw, seq, chunk, km, tw, mtp) catch return false;
+            const snap_reserve: u64 = if (seq >= 16_384) est.snapshot_slot_bytes else 0;
             const total = est.weights_bytes +| ew +| est.scratch_bytes +| es +|
-                (@as(u64, slots) * (est.per_slot_bytes +| ep));
+                (@as(u64, slots) * (est.per_slot_bytes +| ep)) +| snap_reserve;
             return total <= avail;
         }
     };
@@ -1388,15 +1389,24 @@ test "resolveQwen4AutoMaxSeq and computeQwen4VramSnapshots fit 24GiB and 32GiB G
     const seq_24_mtp_090 = resolveQwen4AutoMaxSeq(&mc, w_base, avail_24_090, 768, 8, .int8_per32, 1, true, 0, 0, 0);
     const seq_24_mtp_095 = resolveQwen4AutoMaxSeq(&mc, w_base, avail_24_095, 768, 1, .int8_per32, 1, true, 0, 0, 0);
     const seq_24_none_095 = resolveQwen4AutoMaxSeq(&mc, w_base, avail_24_095, 768, 1, .int8_per32, 1, false, 0, 0, 0);
-    try std.testing.expect(seq_24_mtp_090 >= 128 * 1024);
-    try std.testing.expect(seq_24_mtp_095 >= 220 * 1024);
-    try std.testing.expect(seq_24_none_095 >= 340 * 1024);
+    try std.testing.expect(seq_24_mtp_090 >= 112 * 1024);
+    try std.testing.expect(seq_24_mtp_095 >= 208 * 1024);
+    try std.testing.expect(seq_24_none_095 >= 328 * 1024);
 
     // 32 GiB preserves 128K multi-slot by default, or scales > 650K when --max-active-seqs 1
     const seq_32_multi = resolveQwen4AutoMaxSeq(&mc, w_base, avail_32_090, 768, 8, .int8_per32, 1, true, 0, 0, 0);
     const seq_32_single = resolveQwen4AutoMaxSeq(&mc, w_base, avail_32_090, 768, 1, .int8_per32, 1, true, 0, 0, 0);
     try std.testing.expectEqual(@as(u32, 131_072), seq_32_multi);
     try std.testing.expect(seq_32_single >= 650 * 1024);
+
+    // Reserving 1 VRAM prefix snapshot slot keeps vram_snaps >= 1 on 24 GiB tight budgets.
+    const est_24_mtp = try qwen4_runner.weights.estimateServingVramFromConfig(&mc, w_base, seq_24_mtp_095, 768, .int8_per32, 1, true);
+    const used_24_mtp = est_24_mtp.weights_bytes +| est_24_mtp.per_slot_bytes +| est_24_mtp.scratch_bytes;
+    try std.testing.expect(computeQwen4VramSnapshots(avail_24_095, used_24_mtp, est_24_mtp.snapshot_slot_bytes, 16) >= 1);
+
+    const est_24_none = try qwen4_runner.weights.estimateServingVramFromConfig(&mc, w_base, seq_24_none_095, 768, .int8_per32, 1, false);
+    const used_24_none = est_24_none.weights_bytes +| est_24_none.per_slot_bytes +| est_24_none.scratch_bytes;
+    try std.testing.expect(computeQwen4VramSnapshots(avail_24_095, used_24_none, est_24_none.snapshot_slot_bytes, 16) >= 1);
 
     // Snapshot count is 0 when tight and scales up to cap with spare VRAM
     try std.testing.expectEqual(@as(usize, 0), computeQwen4VramSnapshots(avail_24_095, avail_24_095 - 1024, 100 * 1024 * 1024, 16));
