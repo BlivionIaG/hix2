@@ -2031,6 +2031,18 @@ pub const KfdAql = struct {
         const self = fromCtx(ctx);
         if (offset + dst.len > buf.size) return error.OutOfMemory;
         if (dst.len == 0) return;
+        if (shouldUseBlitForD2H(buf.kind, buf.host_ptr != null, dst.len)) {
+            return self.blitTransfer(buf, offset, null, dst) catch |err| {
+                if (buf.host_ptr) |hp| {
+                    if (err == error.Unsupported or err == error.KernelNotFound) {
+                        asm volatile ("lfence" ::: .{ .memory = true });
+                        @memcpy(dst, hp[offset .. offset + dst.len]);
+                        return;
+                    }
+                }
+                return err;
+            };
+        }
         if (buf.host_ptr) |hp| {
             asm volatile ("lfence" ::: .{ .memory = true });
             @memcpy(dst, hp[offset .. offset + dst.len]);
@@ -2202,6 +2214,32 @@ pub const KfdAql = struct {
         return fd;
     }
 };
+
+pub const D2H_BLIT_THRESHOLD: usize = 4096;
+
+/// Routes large reads from WC/VRAM-mapped buffers (> D2H_BLIT_THRESHOLD bytes) through
+/// the GPU blit DMA engine so ReBAR host reads do not stall on uncached PCIe loads.
+pub fn shouldUseBlitForD2H(kind: hal.MemKind, has_host_ptr: bool, len: usize) bool {
+    if (len == 0) return false;
+    if (!has_host_ptr) return true;
+    if (kind == .host_pinned) return false;
+    return len > D2H_BLIT_THRESHOLD;
+}
+
+test "shouldUseBlitForD2H routes large VRAM reads through GPU blit" {
+    try std.testing.expect(!shouldUseBlitForD2H(.device_cached, true, 0));
+    try std.testing.expect(!shouldUseBlitForD2H(.device_cached, false, 0));
+    try std.testing.expect(!shouldUseBlitForD2H(.host_pinned, true, 4));
+    try std.testing.expect(!shouldUseBlitForD2H(.host_pinned, true, 130_000_000));
+    try std.testing.expect(shouldUseBlitForD2H(.device_cached, false, 4));
+    try std.testing.expect(shouldUseBlitForD2H(.device_cached, false, D2H_BLIT_THRESHOLD));
+    for ([_]hal.MemKind{ .device_cached, .device_uncached, .host_vram_bar }) |kind| {
+        try std.testing.expect(!shouldUseBlitForD2H(kind, true, 4));
+        try std.testing.expect(!shouldUseBlitForD2H(kind, true, D2H_BLIT_THRESHOLD));
+        try std.testing.expect(shouldUseBlitForD2H(kind, true, D2H_BLIT_THRESHOLD + 1));
+        try std.testing.expect(shouldUseBlitForD2H(kind, true, 130_000_000));
+    }
+}
 
 test "buildDispatchHeader encodes barrier and fence scopes" {
     const h_agent = buildDispatchHeader(.{ .barrier = true }, .agent, .agent);
