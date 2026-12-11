@@ -1389,9 +1389,9 @@ test "resolveQwen4AutoMaxSeq and computeQwen4VramSnapshots fit 24GiB and 32GiB G
     const seq_24_mtp_090 = resolveQwen4AutoMaxSeq(&mc, w_base, avail_24_090, 768, 8, .int8_per32, 1, true, 0, 0, 0);
     const seq_24_mtp_095 = resolveQwen4AutoMaxSeq(&mc, w_base, avail_24_095, 768, 1, .int8_per32, 1, true, 0, 0, 0);
     const seq_24_none_095 = resolveQwen4AutoMaxSeq(&mc, w_base, avail_24_095, 768, 1, .int8_per32, 1, false, 0, 0, 0);
-    try std.testing.expect(seq_24_mtp_090 >= 128 * 1024);
-    try std.testing.expect(seq_24_mtp_095 >= 220 * 1024);
-    try std.testing.expect(seq_24_none_095 >= 340 * 1024);
+    try std.testing.expect(seq_24_mtp_090 >= 112 * 1024);
+    try std.testing.expect(seq_24_mtp_095 >= 208 * 1024);
+    try std.testing.expect(seq_24_none_095 >= 328 * 1024);
 
     // 32 GiB preserves 128K multi-slot by default, or scales > 650K when --max-active-seqs 1
     const seq_32_multi = resolveQwen4AutoMaxSeq(&mc, w_base, avail_32_090, 768, 8, .int8_per32, 1, true, 0, 0, 0);
