@@ -672,6 +672,11 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
         @as(f64, @floatFromInt(e.total_spec_steps + e.total_spec_accepted)) / @as(f64, @floatFromInt(e.total_spec_steps))
     else
         0.0;
+    const kv_usage_perc: f64 = if (e.kv_blocks_total > 0)
+        @as(f64, @floatFromInt(e.kv_blocks_total -| e.kv_blocks_free)) / @as(f64, @floatFromInt(e.kv_blocks_total))
+    else
+        0.0;
+    const prompt_tokens_total: u64 = e.total_prefill_tokens_computed + e.total_prefill_tokens_saved;
     // Only expose the acceptance-rate gauge once spec decoding has proposed tokens;
     // external harvesters such as `lmx` infer specDecoding=true if this gauge is present.
     const vllm_rate_suffix: []const u8 = if (e.total_spec_proposed > 0)
@@ -737,6 +742,20 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
         \\hix2_radix_blocks_evicted_total {d}
         \\# TYPE hix2_ragged_steps_total counter
         \\hix2_ragged_steps_total {d}
+        \\# TYPE vllm:num_requests_running gauge
+        \\vllm:num_requests_running {d}
+        \\# TYPE vllm:num_requests_waiting gauge
+        \\vllm:num_requests_waiting {d}
+        \\# TYPE vllm:kv_cache_usage_perc gauge
+        \\vllm:kv_cache_usage_perc {d:.6}
+        \\# TYPE vllm:prompt_tokens_total counter
+        \\vllm:prompt_tokens_total {d}
+        \\# TYPE vllm:prompt_tokens_cached_total counter
+        \\vllm:prompt_tokens_cached_total {d}
+        \\# TYPE vllm:request_success_total counter
+        \\vllm:request_success_total {d}
+        \\# TYPE vllm:cache_config_info gauge
+        \\vllm:cache_config_info{{block_size="16",num_gpu_blocks="{d}"}} 1
         \\# TYPE vllm:spec_decode_num_drafts_total counter
         \\vllm:spec_decode_num_drafts_total {d}
         \\# TYPE vllm:spec_decode_num_draft_tokens_total counter
@@ -773,6 +792,13 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
             e.total_preemptions,
             e.total_radix_evictions,
             e.total_ragged_steps,
+            e.active_requests,
+            e.waiting_requests,
+            kv_usage_perc,
+            prompt_tokens_total,
+            e.total_prefill_tokens_saved,
+            e.total_requests_completed,
+            e.kv_blocks_total,
             e.total_spec_steps,
             e.total_spec_proposed,
             e.total_spec_accepted,
@@ -1160,6 +1186,8 @@ test "Prometheus /metrics, error JSON formatting, and video_url frame-list parsi
             .tp_world = 4,
             .kv_blocks_free = 100,
             .kv_blocks_total = 128,
+            .total_prefill_tokens_saved = 50,
+            .total_prefill_tokens_computed = 150,
             .total_requests_completed = 7,
             .total_requests_cancelled = 1,
             .total_vision_calls = 3,
@@ -1174,6 +1202,13 @@ test "Prometheus /metrics, error JSON formatting, and video_url frame-list parsi
     try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_requests_active 2") != null);
     try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_http_errors_total{code=\"413\"} 2") != null);
     try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_requests_cancelled_total 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "vllm:num_requests_running 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "vllm:num_requests_waiting 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "vllm:kv_cache_usage_perc 0.218750") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "vllm:prompt_tokens_total 200") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "vllm:prompt_tokens_cached_total 50") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "vllm:request_success_total 7") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "vllm:cache_config_info{block_size=\"16\",num_gpu_blocks=\"128\"} 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, prom, "vllm:spec_decode_num_drafts_total 0") != null);
     try std.testing.expect(std.mem.indexOf(u8, prom, "vllm:spec_decode_num_draft_tokens_total 0") != null);
     try std.testing.expect(std.mem.indexOf(u8, prom, "vllm:spec_decode_num_accepted_tokens_total 0") != null);
