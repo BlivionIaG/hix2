@@ -1,5 +1,5 @@
 #include "hix2_rdna.h"
-#include "hix2_common_abi.h"
+#include "common/hix2_common_abi.h"
 
 struct Hix2BlitCopyArgs {
     uint64_t dst_va;

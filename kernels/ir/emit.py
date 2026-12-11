@@ -415,7 +415,7 @@ def write_or_check(
     del quant_dir  # Reserved for hi2_v5/hi2_v6 emitters under PR #87 layout.
     targets = load_targets()
     hip_base = hip_dir or (root / "kernels/hip")
-    common_base = common_dir or hip_base
+    common_base = common_dir or ((hip_base / "common") if (hip_base / "common").is_dir() else hip_base)
     zig_base = zig_dir or (root / "src/gpu")
     outputs = {
         common_base / "hix2_arch_spec.h": emit_arch_spec_h(targets),

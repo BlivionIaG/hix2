@@ -9,7 +9,7 @@ const cfg = @import("config.zig").Inkling2Config;
 const test_utils = @import("test_utils.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
-const inkling2_expert_pager = @import("../../mem/inkling2_expert_pager.zig");
+const inkling2_expert_pager = @import("expert_pager.zig");
 
 pub fn dedupU32ModInto(raw_ids: []const u32, mod_val: u32, out_uniq: []u32) usize {
     var n: usize = 0;

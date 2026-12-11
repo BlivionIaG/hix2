@@ -28,7 +28,7 @@ const vpage_test = @import("mem/vpage_test.zig");
 const kv_offload = @import("mem/kv_offload.zig");
 const kv_offload_test = @import("mem/kv_offload_test.zig");
 const expert_pager = @import("mem/expert_pager.zig");
-const inkling2_expert_pager = @import("mem/inkling2_expert_pager.zig");
+const inkling2_expert_pager = @import("model/inkling2/expert_pager.zig");
 const moe_offload_test = @import("mem/moe_offload_test.zig");
 const kv_conv_pager = @import("model/inkling2/kv_conv_pager.zig");
 const radix_tree = @import("mem/radix_tree.zig");
@@ -805,7 +805,7 @@ test {
     _ = vpage_test;
     _ = kv_offload;
     _ = kv_offload_test;
-    _ = @import("mem/qsa_working_set.zig");
+    _ = @import("model/qwen4/qsa_working_set.zig");
     _ = expert_pager;
     _ = inkling2_expert_pager;
     _ = moe_offload_test;

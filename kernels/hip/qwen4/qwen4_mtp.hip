@@ -1,6 +1,6 @@
 #include "hix2_common.h"
 #include "hix2_hi2_v5.h"
-#include "hix2_qwen4_abi.h"
+#include "qwen4/hix2_qwen4_abi.h"
 
 namespace {
 
