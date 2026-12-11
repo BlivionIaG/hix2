@@ -640,12 +640,14 @@ pub fn formatHealthJson(allocator: std.mem.Allocator) ![]u8 {
     return try allocator.dupe(u8, "{\"status\":\"ok\",\"engine\":\"hix2\",\"backend\":\"kfd_aql\",\"zero_rocm\":true}\n");
 }
 
-pub fn formatModelsJson(allocator: std.mem.Allocator, model_id: []const u8) ![]u8 {
+pub fn formatModelsJson(allocator: std.mem.Allocator, model_id: []const u8, max_model_len: usize) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"object\":\"list\",\"data\":[{\"id\":");
     try appendJsonEscaped(allocator, &out, model_id);
-    try out.appendSlice(allocator, ",\"object\":\"model\",\"owned_by\":\"hix2\"}]}\n");
+    const suffix = try std.fmt.allocPrint(allocator, ",\"object\":\"model\",\"owned_by\":\"hix2\",\"max_model_len\":{d}}}]}}\n", .{max_model_len});
+    defer allocator.free(suffix);
+    try out.appendSlice(allocator, suffix);
     return try out.toOwnedSlice(allocator);
 }
 
@@ -662,6 +664,26 @@ pub fn formatApiErrorJson(allocator: std.mem.Allocator, err_type: []const u8, me
 
 pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSnapshot) ![]u8 {
     const e = m.engine;
+    const spec_accept_rate: f64 = if (e.total_spec_proposed > 0)
+        @as(f64, @floatFromInt(e.total_spec_accepted)) / @as(f64, @floatFromInt(e.total_spec_proposed))
+    else
+        0.0;
+    const spec_tokens_per_step: f64 = if (e.total_spec_steps > 0)
+        @as(f64, @floatFromInt(e.total_spec_steps + e.total_spec_accepted)) / @as(f64, @floatFromInt(e.total_spec_steps))
+    else
+        0.0;
+    // Only expose the acceptance-rate gauge once spec decoding has proposed tokens;
+    // external harvesters such as `lmx` infer specDecoding=true if this gauge is present.
+    const vllm_rate_suffix: []const u8 = if (e.total_spec_proposed > 0)
+        try std.fmt.allocPrint(
+            allocator,
+            "# TYPE vllm:spec_decode_draft_acceptance_rate gauge\nvllm:spec_decode_draft_acceptance_rate {d:.6}\n",
+            .{spec_accept_rate},
+        )
+    else
+        "";
+    defer if (e.total_spec_proposed > 0) allocator.free(vllm_rate_suffix);
+
     return try std.fmt.allocPrint(
         allocator,
         \\# TYPE hix2_requests_active gauge
@@ -715,7 +737,13 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
         \\hix2_radix_blocks_evicted_total {d}
         \\# TYPE hix2_ragged_steps_total counter
         \\hix2_ragged_steps_total {d}
-        \\
+        \\# TYPE vllm:spec_decode_num_drafts_total counter
+        \\vllm:spec_decode_num_drafts_total {d}
+        \\# TYPE vllm:spec_decode_num_draft_tokens_total counter
+        \\vllm:spec_decode_num_draft_tokens_total {d}
+        \\# TYPE vllm:spec_decode_num_accepted_tokens_total counter
+        \\vllm:spec_decode_num_accepted_tokens_total {d}
+        \\{s}
     ,
         .{
             e.active_requests,
@@ -738,13 +766,17 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
             e.total_spec_steps,
             e.total_spec_proposed,
             e.total_spec_accepted,
-            if (e.total_spec_proposed > 0) @as(f64, @floatFromInt(e.total_spec_accepted)) / @as(f64, @floatFromInt(e.total_spec_proposed)) else 0.0,
-            if (e.total_spec_steps > 0) @as(f64, @floatFromInt(e.total_spec_steps + e.total_spec_accepted)) / @as(f64, @floatFromInt(e.total_spec_steps)) else 0.0,
+            spec_accept_rate,
+            spec_tokens_per_step,
             e.total_vision_calls,
             e.total_vcn_decodes,
             e.total_preemptions,
             e.total_radix_evictions,
             e.total_ragged_steps,
+            e.total_spec_steps,
+            e.total_spec_proposed,
+            e.total_spec_accepted,
+            vllm_rate_suffix,
         },
     );
 }
@@ -1142,6 +1174,28 @@ test "Prometheus /metrics, error JSON formatting, and video_url frame-list parsi
     try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_requests_active 2") != null);
     try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_http_errors_total{code=\"413\"} 2") != null);
     try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_requests_cancelled_total 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "vllm:spec_decode_num_drafts_total 0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "vllm:spec_decode_num_draft_tokens_total 0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "vllm:spec_decode_num_accepted_tokens_total 0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "vllm:spec_decode_draft_acceptance_rate") == null);
+
+    const prom_spec = try formatPrometheusMetrics(allocator, .{
+        .engine = .{
+            .total_spec_steps = 10,
+            .total_spec_proposed = 20,
+            .total_spec_accepted = 15,
+        },
+    });
+    defer allocator.free(prom_spec);
+    try std.testing.expect(std.mem.indexOf(u8, prom_spec, "hix2_spec_steps_total 10") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom_spec, "hix2_spec_proposed_total 20") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom_spec, "hix2_spec_accepted_total 15") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom_spec, "hix2_spec_accept_rate 0.750000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom_spec, "hix2_spec_tokens_per_step 2.500000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom_spec, "vllm:spec_decode_num_drafts_total 10") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom_spec, "vllm:spec_decode_num_draft_tokens_total 20") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom_spec, "vllm:spec_decode_num_accepted_tokens_total 15") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom_spec, "vllm:spec_decode_draft_acceptance_rate 0.750000") != null);
 
     const err_json = try formatApiErrorJson(allocator, "invalid_request_error", "bad \"json\"\nline");
     defer allocator.free(err_json);
@@ -1175,9 +1229,12 @@ test "Prometheus /metrics, error JSON formatting, and video_url frame-list parsi
 
 test "formatModelsJson escapes custom served model ids and parseApiRequestWithDefault uses default" {
     const allocator = std.testing.allocator;
-    const j = try formatModelsJson(allocator, "BlivionIaG/Inkling-2-Mini-HI2-3.5bpw");
+    const j = try formatModelsJson(allocator, "BlivionIaG/Inkling-2-Mini-HI2-3.5bpw", 131_072);
     defer allocator.free(j);
     try std.testing.expect(std.mem.indexOf(u8, j, "\"id\":\"BlivionIaG/Inkling-2-Mini-HI2-3.5bpw\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, j, ",\"object\":\"model\",\"owned_by\":\"hix2\",\"max_model_len\":131072}]}\n") != null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, j, .{});
+    defer parsed.deinit();
 
     const no_model = "{\"prompt\":\"hello\"}";
     var req = try parseApiRequestWithDefault(allocator, "POST", "/v1/completions", no_model, "custom/model-1");
