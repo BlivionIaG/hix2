@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import struct
 import subprocess
@@ -36,6 +37,35 @@ def calc_wave32_occupancy(mcpu: str, vgprs: int) -> tuple[int, int]:
     vgpr_alloc = max(gran, ((max(1, vgprs) + gran - 1) // gran) * gran)
     waves_per_simd = min(16, pool // vgpr_alloc)
     return vgpr_alloc, waves_per_simd
+
+
+def lds_cu_spec(mcpu: str) -> tuple[int, int, int]:
+    """Return (lds_per_cu_bytes, simds_per_cu, max_waves_per_simd) for RDNA2/RDNA3/RDNA4."""
+    del mcpu
+    return 65536, 2, 16
+
+
+def calc_lds_occupancy(mcpu: str, lds_bytes: int, threads_per_wg: int) -> int:
+    """Return LDS-limited waves/SIMD assuming 64 KiB LDS/CU and 2 SIMDs/CU."""
+    if threads_per_wg <= 0:
+        raise ValueError(f"threads_per_wg must be positive, got {threads_per_wg}")
+    lds_per_cu, simds_per_cu, max_waves_per_simd = lds_cu_spec(mcpu)
+    if lds_bytes <= 0:
+        return max_waves_per_simd
+    blocks_per_cu = lds_per_cu // lds_bytes
+    if blocks_per_cu <= 0:
+        return 0
+    waves_per_wg = (threads_per_wg + 31) // 32
+    waves_per_simd = (blocks_per_cu * waves_per_wg + simds_per_cu - 1) // simds_per_cu
+    return min(max_waves_per_simd, waves_per_simd)
+
+
+def calc_vgpr_headroom_to_cliff(mcpu: str, vgprs: int) -> int:
+    """Return VGPRs remaining before crossing into a bucket that drops waves/SIMD."""
+    pool, gran = vgpr_file_spec(mcpu)
+    _, waves_per_simd = calc_wave32_occupancy(mcpu, vgprs)
+    cliff_vgprs = min(256, ((pool // max(1, waves_per_simd)) // gran) * gran)
+    return max(0, cliff_vgprs - max(1, vgprs))
 
 
 def read_kd_allocated_vgprs(hsaco_path: str | Path, kernel_name: str, wave_sz: int) -> int:
@@ -183,6 +213,88 @@ def validate_kernel_metadata(kernel_name: str, meta: dict[str, int], max_vgprs: 
     assert vgprs <= max_vgprs, f"{kernel_name}: vgpr_count={vgprs} exceeds max {max_vgprs}"
 
 
+def build_audit_report(
+    *,
+    kernel_name: str,
+    mcpu: str,
+    meta: dict[str, int],
+    kd_vgprs: int,
+    max_vgprs: int,
+    k_dis: str,
+    require_insns: list[str] | tuple[str, ...] = (),
+    forbid_insns: list[str] | tuple[str, ...] = (),
+    threads_per_wg: int | None = None,
+    min_waves_per_simd: int | None = None,
+    expected_waves_per_simd: int | None = None,
+    max_occupancy_delta: int | None = None,
+) -> tuple[dict[str, object], list[str]]:
+    """Run metadata, ISA instruction, and occupancy-delta checks and return (report, errors)."""
+    errors: list[str] = []
+    for check_fn in (
+        lambda: validate_kernel_metadata(kernel_name, meta, max_vgprs),
+        lambda: check_disasm_insns(kernel_name, k_dis, require_insns, forbid_insns),
+    ):
+        try:
+            check_fn()
+        except AssertionError as exc:
+            errors.append(str(exc))
+
+    vgprs = meta["vgpr_count"]
+    eff_vgprs = max(vgprs, kd_vgprs)
+    _, vgpr_waves_per_simd = calc_wave32_occupancy(mcpu, eff_vgprs)
+    lds_sz = meta["group_segment_fixed_size"]
+    lds_waves_per_simd = (
+        calc_lds_occupancy(mcpu, lds_sz, threads_per_wg)
+        if threads_per_wg is not None
+        else None
+    )
+    effective_waves_per_simd = (
+        min(vgpr_waves_per_simd, lds_waves_per_simd)
+        if lds_waves_per_simd is not None
+        else vgpr_waves_per_simd
+    )
+    vgpr_headroom = calc_vgpr_headroom_to_cliff(mcpu, eff_vgprs)
+
+    if min_waves_per_simd is not None and effective_waves_per_simd < min_waves_per_simd:
+        errors.append(
+            f"{kernel_name}: effective_waves_per_simd={effective_waves_per_simd} "
+            f"below min {min_waves_per_simd} "
+            f"(vgpr={vgpr_waves_per_simd}w/simd, lds={lds_waves_per_simd}w/simd)"
+        )
+
+    occupancy_delta: int | None = None
+    if expected_waves_per_simd is not None:
+        occupancy_delta = expected_waves_per_simd - effective_waves_per_simd
+        delta_cap = 0 if max_occupancy_delta is None else max_occupancy_delta
+        if occupancy_delta > delta_cap:
+            errors.append(
+                f"{kernel_name}: occupancy regression delta={occupancy_delta} > max {delta_cap} "
+                f"(expected={expected_waves_per_simd}w/simd, effective={effective_waves_per_simd}w/simd, "
+                f"vgpr={vgpr_waves_per_simd}w/simd, lds={lds_waves_per_simd}w/simd)"
+            )
+
+    payload: dict[str, object] = {
+        "kernel": kernel_name,
+        "mcpu": mcpu,
+        "vgpr": vgprs,
+        "kd_vgpr": kd_vgprs,
+        "sgpr": meta["sgpr_count"],
+        "lds_bytes": lds_sz,
+        "scratch_bytes": meta["private_segment_fixed_size"],
+        "vgpr_spill": meta["vgpr_spill_count"],
+        "sgpr_spill": meta["sgpr_spill_count"],
+        "vgpr_waves_per_simd": vgpr_waves_per_simd,
+        "lds_waves_per_simd": lds_waves_per_simd,
+        "effective_waves_per_simd": effective_waves_per_simd,
+        "vgpr_headroom_to_cliff": vgpr_headroom,
+        "expected_waves_per_simd": expected_waves_per_simd,
+        "occupancy_delta": occupancy_delta,
+        "passed": len(errors) == 0,
+        "errors": errors,
+    }
+    return payload, errors
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--llvm-bin", default=default_llvm_bin())
@@ -192,6 +304,11 @@ def main() -> int:
     ap.add_argument("--max-vgprs", type=int, required=True)
     ap.add_argument("--require-insn", action="append", default=[])
     ap.add_argument("--forbid-insn", action="append", default=[])
+    ap.add_argument("--threads-per-wg", type=int, default=None)
+    ap.add_argument("--min-waves-per-simd", type=int, default=None)
+    ap.add_argument("--expected-waves-per-simd", type=int, default=None)
+    ap.add_argument("--max-occupancy-delta", type=int, default=None)
+    ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
     llvm_bin = Path(args.llvm_bin)
@@ -199,23 +316,39 @@ def main() -> int:
     disasm = run_tool([str(llvm_bin / "llvm-objdump"), f"--mcpu={args.mcpu}", "-d", args.hsaco])
 
     meta = parse_kernel_metadata(notes, args.kernel)
-    validate_kernel_metadata(args.kernel, meta, args.max_vgprs)
+    wave_sz = meta["wavefront_size"]
+    kd_vgprs = read_kd_allocated_vgprs(args.hsaco, args.kernel, wave_sz if wave_sz in (32, 64) else 32)
+    k_dis = extract_kernel_disasm(disasm, args.kernel)
 
-    private_sz = meta["private_segment_fixed_size"]
+    payload, errors = build_audit_report(
+        kernel_name=args.kernel,
+        mcpu=args.mcpu,
+        meta=meta,
+        kd_vgprs=kd_vgprs,
+        max_vgprs=args.max_vgprs,
+        k_dis=k_dis,
+        require_insns=args.require_insn,
+        forbid_insns=args.forbid_insn,
+        threads_per_wg=args.threads_per_wg,
+        min_waves_per_simd=args.min_waves_per_simd,
+        expected_waves_per_simd=args.expected_waves_per_simd,
+        max_occupancy_delta=args.max_occupancy_delta,
+    )
+
+    if args.json:
+        print(json.dumps(payload, separators=(",", ":")))
+        return 0 if not errors else 1
+
+    if errors:
+        raise AssertionError(errors[0])
+
     vgprs = meta["vgpr_count"]
     sgprs = meta["sgpr_count"]
     vgpr_spill = meta["vgpr_spill_count"]
     sgpr_spill = meta["sgpr_spill_count"]
-    wave_sz = meta["wavefront_size"]
     lds_sz = meta["group_segment_fixed_size"]
-    kd_vgprs = read_kd_allocated_vgprs(args.hsaco, args.kernel, wave_sz)
-
-    # Slice disassembly for this kernel symbol if multiple exist
-    k_dis = extract_kernel_disasm(disasm, args.kernel)
-    check_disasm_insns(args.kernel, k_dis, args.require_insn, args.forbid_insn)
-
-    eff_vgprs = max(vgprs, kd_vgprs)
-    _, waves_per_simd = calc_wave32_occupancy(args.mcpu, eff_vgprs)
+    private_sz = meta["private_segment_fixed_size"]
+    waves_per_simd = payload["effective_waves_per_simd"]
     print(
         f"[ISA-AUDIT PASS] {args.kernel}: wave={wave_sz} vgpr={vgprs}/{args.max_vgprs} "
         f"(kd={kd_vgprs}, {waves_per_simd}w/simd) sgpr={sgprs} "

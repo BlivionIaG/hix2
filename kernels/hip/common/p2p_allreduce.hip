@@ -273,6 +273,79 @@ void hix2_p2p_allreduce_f32(Hix2P2pAllReduceArgs args) {
     p2p_allreduce_impl<float>(args);
 }
 
+extern "C" __global__ __launch_bounds__(256)
+void hix2_p2p_allgather_f16(Hix2P2pAllReduceArgs args) {
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(args.p2p_state_va);
+    G_CPTR(uint16_t) in_p = reinterpret_cast<G_CPTR(uint16_t)>(args.in_va);
+    G_PTR(uint16_t) out_p = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
+    const uint32_t n = args.n_elems;
+    const uint32_t n_blocks = args.n_blocks;
+    const uint32_t gid = static_cast<uint32_t>(blockIdx.x) * kP2pThreads + static_cast<uint32_t>(threadIdx.x);
+    const uint32_t gstride = n_blocks * kP2pThreads;
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    const uint64_t max_elems = ps->max_bytes / sizeof(uint16_t);
+    const uint32_t row_elems = (args.dtype != 0u) ? args.dtype : n;
+    const uint32_t out_rank_stride = (args.pad != 0u) ? args.pad : row_elems;
+    const bool flat_1d = (row_elems >= n);
+
+    uint32_t p = 0u;
+    if (p2p_exchange_barrier<uint16_t>(ps, DirectLoad<uint16_t>{in_p}, n, n_blocks, p)) {
+        for (uint32_t i = gid; i < n; i += gstride) {
+            const uint32_t t = flat_1d ? 0u : (i / row_elems);
+            const uint32_t c = flat_1d ? i : (i - t * row_elems);
+            const uint64_t dst_idx = (static_cast<uint64_t>(t) * world + rank) * out_rank_stride + c;
+            out_p[dst_idx] = in_p[i];
+        }
+        return;
+    }
+
+    G_CPTR(uint16_t) mine = reinterpret_cast<G_CPTR(uint16_t)>(ps->peer_stage_va[rank]) +
+                             (static_cast<uint64_t>(p) * world) * max_elems;
+    constexpr uint32_t kVec = static_cast<uint32_t>(16u / sizeof(uint16_t));
+    uint32_t done = 0u;
+    if ((((args.in_va | args.out_va) & 15ull) == 0ull) &&
+        ((row_elems & (kVec - 1u)) == 0u) &&
+        ((out_rank_stride & (kVec - 1u)) == 0u) &&
+        n >= kVec) {
+        const uint32_t n_vec = n / kVec;
+        const uint32_t row_v4 = row_elems / kVec;
+        const uint32_t stride_v4 = out_rank_stride / kVec;
+        G_CPTR(uint4) in4 = reinterpret_cast<G_CPTR(uint4)>(in_p);
+        G_PTR(uint4) out4 = reinterpret_cast<G_PTR(uint4)>(out_p);
+
+        for (uint32_t j = 0u; j < world; ++j) {
+            G_CPTR(uint4) src4 = (j == rank)
+                                     ? in4
+                                     : reinterpret_cast<G_CPTR(uint4)>(mine + static_cast<uint64_t>(j) * max_elems);
+            if (flat_1d) {
+                G_PTR(uint4) dst4 = out4 + static_cast<uint64_t>(j) * stride_v4;
+                for (uint32_t vi = gid; vi < n_vec; vi += gstride) {
+                    dst4[vi] = src4[vi];
+                }
+            } else {
+                for (uint32_t vi = gid; vi < n_vec; vi += gstride) {
+                    const uint32_t t = vi / row_v4;
+                    const uint32_t c4 = vi - t * row_v4;
+                    const uint64_t dst_v4 = (static_cast<uint64_t>(t) * world + j) * stride_v4 + c4;
+                    out4[dst_v4] = src4[vi];
+                }
+            }
+        }
+        done = n_vec * kVec;
+    }
+
+    for (uint32_t j = 0u; j < world; ++j) {
+        G_CPTR(uint16_t) src = (j == rank) ? in_p : (mine + static_cast<uint64_t>(j) * max_elems);
+        for (uint32_t i = done + gid; i < n; i += gstride) {
+            const uint32_t t = flat_1d ? 0u : (i / row_elems);
+            const uint32_t c = flat_1d ? i : (i - t * row_elems);
+            const uint64_t dst_idx = (static_cast<uint64_t>(t) * world + j) * out_rank_stride + c;
+            out_p[dst_idx] = src[i];
+        }
+    }
+}
+
 using P2pValIdxPair = Hix2P2pValIdxPair;
 
 struct LoadValIdx {

@@ -5,6 +5,28 @@
 #include "hix2_moe_sort.h"
 #include "hix2_qwen4.h"
 
+struct Hix2Qwen4MoeSwigluFwhtV6Args {
+    uint64_t gu_va;
+    uint64_t w13_descs_va;  /* optional Hix2Hi2V6Desc[expert_mod] for fused post-unrot row_scale & row_seed */
+    uint64_t w2_descs_va;   /* optional Hix2Hi2V6Desc or Hix2Hi2V5Desc [expert_mod] */
+    uint64_t router_ids_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint32_t pairs;
+    uint32_t expert_mod;
+    uint32_t k_cols;
+    uint32_t row_off_gate;
+    uint32_t row_off_up;
+    uint32_t col_off;
+    uint32_t rot_in;
+    uint32_t rot_out;
+    uint32_t col_seed;
+    uint32_t row_seed;
+    uint32_t flags;         /* bit 0: w2_descs_va is Hix2Hi2V5Desc (else Hix2Hi2V6Desc) */
+    uint32_t pad;
+};
+static_assert(sizeof(Hix2Qwen4MoeSwigluFwhtV6Args) == 96, "Hix2Qwen4MoeSwigluFwhtV6Args size");
+
 extern "C" __global__ __launch_bounds__(256)
 void hix2_qwen4_router_topk8_f32(Hix2Qwen4RouterTopk8Args args) {
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
@@ -1048,7 +1070,7 @@ void hix2_qwen4_moe_group_small_m(Hix2Qwen4MoeGroupSmallMArgs args) {
         const uint32_t pairs = (args.pairs <= 128u) ? args.pairs : 128u;
         const uint32_t top_k = args.top_k;
         const uint32_t emod = args.expert_mod;
-        const uint32_t max_cnt = (args.pad == 1u) ? 4u : 8u;
+        const uint32_t max_cnt = (args.pad == 1u) ? 4u : ((args.pad == 2u) ? 6u : 8u);
         G_CPTR(uint32_t) rids = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va);
         uint32_t n_uniq = 0u;
         for (uint32_t p = 0u; p < pairs; ++p) {
@@ -1089,13 +1111,144 @@ void hix2_qwen4_moe_group_small_m(Hix2Qwen4MoeGroupSmallMArgs args) {
     }
 }
 
-extern "C" __global__ __launch_bounds__(256)
-void hix2_qwen4_moe_unrot_swiglu_fwht_i8(Hix2Qwen4MoeSwigluFwhtArgs args) {
-    const uint32_t tiles = args.k_cols >> 7;
+__device__ __forceinline__ void qwen4_moe_swiglu_fwht_tile_regs(
+    uint64_t gu_va,
+    G_CPTR(float) w13_rs,
+    G_CPTR(uint16_t) ics,
+    uint32_t pid,
+    uint32_t t,
+    uint32_t tiles,
+    uint32_t wave,
+    uint32_t lane,
+    uint32_t k_cols,
+    uint32_t rot_in,
+    uint32_t rot_out,
+    uint32_t row_off_gate,
+    uint32_t row_off_up,
+    uint32_t col_off,
+    uint32_t row_seed,
+    uint32_t col_seed,
+    float* lds_fwht_flat,
+    float (&a)[4]) {
+    if (t < tiles) {
+        const uint32_t base_c = t * 128u + lane * 4u;
+        G_CPTR(uint16_t) gp = reinterpret_cast<G_CPTR(uint16_t)>(gu_va) + static_cast<uint64_t>(pid) * (2u * k_cols);
+        G_CPTR(uint16_t) up = gp + k_cols;
+        const uint2 gv = *reinterpret_cast<G_CPTR(uint2)>(gp + base_c);
+        const uint2 uv = *reinterpret_cast<G_CPTR(uint2)>(up + base_c);
+        float g[4], u[4];
+        hix2_unpack_h2_word(gv.x, g[0], g[1]);
+        hix2_unpack_h2_word(gv.y, g[2], g[3]);
+        hix2_unpack_h2_word(uv.x, u[0], u[1]);
+        hix2_unpack_h2_word(uv.y, u[2], u[3]);
+
+        if (rot_out > 1u) {
+            hix2_fwht128_wave32_regs(g, lane);
+            hix2_fwht128_wave32_regs(u, lane);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t c = base_c + static_cast<uint32_t>(i);
+                float gs = g[i] * hix2_rademacher_sign(row_seed, row_off_gate + c);
+                float us = u[i] * hix2_rademacher_sign(row_seed, row_off_up + c);
+                if (w13_rs != nullptr) {
+                    gs *= w13_rs[c];
+                    us *= w13_rs[k_cols + c];
+                }
+                g[i] = hix2_round_f16_f(gs);
+                u[i] = hix2_round_f16_f(us);
+            }
+        } else if (w13_rs != nullptr) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t c = base_c + static_cast<uint32_t>(i);
+                g[i] = hix2_round_f16_f(g[i] * w13_rs[c]);
+                u[i] = hix2_round_f16_f(u[i] * w13_rs[k_cols + c]);
+            }
+        }
+
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t c = base_c + static_cast<uint32_t>(i);
+            const float sig = 1.0f / (1.0f + expf(-g[i]));
+            float prod = (g[i] * sig) * u[i];
+            asm volatile("" : "+v"(prod));
+            float v = hix2_round_f16_f(prod);
+            if (ics != nullptr) v *= hix2_h_bits2f(ics[c]);
+            a[i] = v * hix2_rademacher_sign(col_seed, col_off + c);
+        }
+    } else {
+        a[0] = 0.0f;
+        a[1] = 0.0f;
+        a[2] = 0.0f;
+        a[3] = 0.0f;
+    }
+
+    if (lds_fwht_flat == nullptr) {
+        if (t < tiles) hix2_fwht128_wave32_regs(a, lane);
+    } else {
+        hix2_fwht_rot_in_256_512(a, wave, lane, rot_in, lds_fwht_flat);
+    }
+}
+
+__device__ __forceinline__ void qwen4_moe_resolve_expert_v5_v6(
+    uint64_t w13_descs_va,
+    uint64_t w2_descs_va,
+    uint64_t router_ids_va,
+    uint32_t pid,
+    uint32_t expert_mod,
+    bool w2_is_v5,
+    uint32_t& col_off,
+    uint32_t& rot_in,
+    uint32_t& row_seed,
+    uint32_t& col_seed,
+    G_CPTR(float)& w13_rs,
+    G_CPTR(uint16_t)& ics) {
+    const uint32_t eid = reinterpret_cast<G_CPTR(uint32_t)>(router_ids_va)[pid] % expert_mod;
+    if (w13_descs_va != 0ull) {
+        const Hix2Hi2V6Desc& d13 = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(w13_descs_va)[eid];
+        row_seed = d13.row_seed;
+        if ((d13.flags & HIX2_HI2V6_FLAG_APPLY_RS) == 0u && d13.row_scale_va != 0ull) {
+            w13_rs = reinterpret_cast<G_CPTR(float)>(d13.row_scale_va);
+        }
+    }
+    if (w2_descs_va != 0ull) {
+        if (w2_is_v5) {
+            const Hix2Hi2V5Desc& d2 = reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(w2_descs_va)[eid];
+            ics = reinterpret_cast<G_CPTR(uint16_t)>(d2.inv_col_scale_va);
+            col_off = d2.col_off;
+            rot_in = static_cast<uint32_t>(d2.rot_in);
+        } else {
+            const Hix2Hi2V6Desc& d2 = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(w2_descs_va)[eid];
+            col_off = d2.col_off;
+            col_seed = d2.col_seed;
+            rot_in = static_cast<uint32_t>(d2.rot_in);
+        }
+    }
+}
+
+__device__ __forceinline__ void qwen4_moe_swiglu_fwht_multirow(
+    uint64_t gu_va,
+    uint64_t w13_descs_va,
+    uint64_t w2_descs_va,
+    uint64_t router_ids_va,
+    uint64_t out_i8_va,
+    uint64_t out_sc_va,
+    uint32_t pairs,
+    uint32_t expert_mod,
+    uint32_t k_cols,
+    uint32_t row_off_gate,
+    uint32_t row_off_up,
+    uint32_t col_off_arg,
+    uint32_t rot_out,
+    uint32_t row_seed_arg,
+    uint32_t col_seed_arg,
+    bool w2_is_v5,
+    float* s_am) {
+    const uint32_t tiles = k_cols >> 7;
     if (tiles == 0u || tiles > 4u) return;
     const uint32_t rows_per_cta = (tiles == 4u) ? 2u : ((tiles == 2u) ? 4u : ((tiles == 1u) ? 8u : 2u));
     const uint32_t row_base = static_cast<uint32_t>(blockIdx.x) * rows_per_cta;
-    if (row_base >= args.pairs) return;
+    if (row_base >= pairs) return;
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
@@ -1115,59 +1268,22 @@ void hix2_qwen4_moe_unrot_swiglu_fwht_i8(Hix2Qwen4MoeSwigluFwhtArgs args) {
         t = wave - local_row * 3u;
     }
     const uint32_t pid = row_base + local_row;
-    const bool active = (local_row < rows_per_cta) && (pid < args.pairs);
+    const bool active = (local_row < rows_per_cta) && (pid < pairs);
 
-    __shared__ float s_am[8];
     float a[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    uint32_t base_c = 0u;
-
-    G_CPTR(uint16_t) ics = nullptr;
-    uint32_t col_off = args.col_off;
     if (active) {
-        const uint32_t eid = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid] % args.expert_mod;
-        G_CPTR(Hix2Hi2V5Desc) desc = &reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(args.experts_desc_va)[eid];
-        ics = reinterpret_cast<G_CPTR(uint16_t)>(desc->inv_col_scale_va);
-        col_off = desc->col_off;
-        base_c = t * 128u + lane * 4u;
-    }
-
-    if (args.rot_out <= 1u) {
-        hix2_v5_fwht_load_and_rot_tile(
-            args.gu_va, ics, pid, active ? t : tiles, tiles, wave, lane,
-            args.k_cols, 128u, HIX2_ACT_SWIGLU_PLAIN, col_off, HIX2_SEED_COL,
-            0.0f, 0.0f, nullptr, a);
-    } else if (active) {
-        G_CPTR(uint16_t) gp = reinterpret_cast<G_CPTR(uint16_t)>(args.gu_va) + static_cast<uint64_t>(pid) * (2u * args.k_cols);
-        G_CPTR(uint16_t) up = gp + args.k_cols;
-        const uint2 gv = *reinterpret_cast<G_CPTR(uint2)>(gp + base_c);
-        const uint2 uv = *reinterpret_cast<G_CPTR(uint2)>(up + base_c);
-        float g[4], u[4];
-        hix2_unpack_h2_word(gv.x, g[0], g[1]);
-        hix2_unpack_h2_word(gv.y, g[2], g[3]);
-        hix2_unpack_h2_word(uv.x, u[0], u[1]);
-        hix2_unpack_h2_word(uv.y, u[2], u[3]);
-
-        hix2_fwht128_wave32_regs(g, lane);
-        hix2_fwht128_wave32_regs(u, lane);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint32_t c = base_c + static_cast<uint32_t>(i);
-            g[i] = hix2_round_f16_f(g[i] * hix2_rademacher_sign(HIX2_SEED_ROW, args.row_off_gate + c));
-            u[i] = hix2_round_f16_f(u[i] * hix2_rademacher_sign(HIX2_SEED_ROW, args.row_off_up + c));
-        }
-
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint32_t c = base_c + static_cast<uint32_t>(i);
-            const float sig = 1.0f / (1.0f + expf(-g[i]));
-            float prod = (g[i] * sig) * u[i];
-            asm volatile("" : "+v"(prod));
-            float v = hix2_round_f16_f(prod);
-            if (ics != nullptr) v *= hix2_h_bits2f(ics[c]);
-            a[i] = v * hix2_rademacher_sign(HIX2_SEED_COL, col_off + c);
-        }
-
-        hix2_fwht128_wave32_regs(a, lane);
+        G_CPTR(float) w13_rs = nullptr;
+        G_CPTR(uint16_t) ics = nullptr;
+        uint32_t col_off = col_off_arg;
+        uint32_t rot_in = 128u;
+        uint32_t row_seed = row_seed_arg;
+        uint32_t col_seed = col_seed_arg;
+        qwen4_moe_resolve_expert_v5_v6(
+            w13_descs_va, w2_descs_va, router_ids_va, pid, expert_mod, w2_is_v5,
+            col_off, rot_in, row_seed, col_seed, w13_rs, ics);
+        qwen4_moe_swiglu_fwht_tile_regs(
+            gu_va, w13_rs, ics, pid, t, tiles, wave, lane, k_cols,
+            128u, rot_out, row_off_gate, row_off_up, col_off, row_seed, col_seed, nullptr, a);
     }
 
     float am = 0.0f;
@@ -1188,11 +1304,142 @@ void hix2_qwen4_moe_unrot_swiglu_fwht_i8(Hix2Qwen4MoeSwigluFwhtArgs args) {
             tok_am = fmaxf(tok_am, s_am[base_w + j]);
         }
         const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
-        G_PTR(int8_t) row_out = reinterpret_cast<G_PTR(int8_t)>(args.out_i8_va) + static_cast<uint64_t>(pid) * args.k_cols;
+        const uint32_t base_c = t * 128u + lane * 4u;
+        G_PTR(int8_t) row_out = reinterpret_cast<G_PTR(int8_t)>(out_i8_va) + static_cast<uint64_t>(pid) * k_cols;
         *reinterpret_cast<G_PTR(uint32_t)>(row_out + base_c) =
             hix2_pack_i8x4_from_f(a[0], a[1], a[2], a[3], inv);
         if (t == 0u && lane == 0u) {
-            reinterpret_cast<G_PTR(float)>(args.out_sc_va)[pid] = tok_am * (1.0f / 127.0f);
+            reinterpret_cast<G_PTR(float)>(out_sc_va)[pid] = tok_am * (1.0f / 127.0f);
         }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_qwen4_moe_unrot_swiglu_fwht_i8(Hix2Qwen4MoeSwigluFwhtArgs args) {
+    __shared__ float s_am[8];
+    const uint32_t col_seed = (args.pad != 0u) ? args.pad : HIX2_SEED_COL;
+    qwen4_moe_swiglu_fwht_multirow(
+        args.gu_va, 0ull, args.experts_desc_va, args.router_ids_va,
+        args.out_i8_va, args.out_sc_va, args.pairs, args.expert_mod,
+        args.k_cols, args.row_off_gate, args.row_off_up, args.col_off,
+        args.rot_out, HIX2_SEED_ROW, col_seed, true, s_am);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_qwen4_moe_unrot_swiglu_fwht_v6_i8(Hix2Qwen4MoeSwigluFwhtV6Args args) {
+    __shared__ float lds_fwht[8][128];
+    __shared__ float s_am[8];
+    const uint32_t tiles = args.k_cols >> 7;
+    const uint32_t eff_rot_in = (args.rot_in != 0u) ? args.rot_in : 128u;
+    const bool w2_is_v5 = (args.flags & 1u) != 0u;
+    if (tiles == 0u) return;
+
+    if (tiles <= 4u && eff_rot_in == 128u) {
+        qwen4_moe_swiglu_fwht_multirow(
+            args.gu_va, args.w13_descs_va, args.w2_descs_va, args.router_ids_va,
+            args.out_i8_va, args.out_sc_va, args.pairs, args.expert_mod,
+            args.k_cols, args.row_off_gate, args.row_off_up, args.col_off,
+            args.rot_out, args.row_seed, args.col_seed, w2_is_v5, s_am);
+        return;
+    }
+
+    const uint32_t pid = static_cast<uint32_t>(blockIdx.x);
+    if (pid >= args.pairs) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    G_CPTR(float) w13_rs = nullptr;
+    G_CPTR(uint16_t) ics = nullptr;
+    uint32_t col_off = args.col_off;
+    uint32_t rot_in = eff_rot_in;
+    uint32_t row_seed = args.row_seed;
+    uint32_t col_seed = args.col_seed;
+    qwen4_moe_resolve_expert_v5_v6(
+        args.w13_descs_va, args.w2_descs_va, args.router_ids_va, pid, args.expert_mod, w2_is_v5,
+        col_off, rot_in, row_seed, col_seed, w13_rs, ics);
+
+    G_PTR(int8_t) row_out = reinterpret_cast<G_PTR(int8_t)>(args.out_i8_va) + static_cast<uint64_t>(pid) * args.k_cols;
+    G_PTR(float) sc_out = reinterpret_cast<G_PTR(float)>(args.out_sc_va);
+
+    float am = 0.0f;
+    if (tiles <= 32u) {
+        float regs[4][4];
+        #pragma unroll
+        for (uint32_t slot = 0u; slot < 4u; ++slot) {
+            if (slot * 8u < tiles) {
+                const uint32_t t = slot * 8u + wave;
+                qwen4_moe_swiglu_fwht_tile_regs(
+                    args.gu_va, w13_rs, ics, pid, t, tiles, wave, lane, args.k_cols,
+                    rot_in, args.rot_out, args.row_off_gate, args.row_off_up,
+                    col_off, row_seed, col_seed, &lds_fwht[0][0], regs[slot]);
+                if (t < tiles) {
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        am = fmaxf(am, fabsf(regs[slot][i]));
+                    }
+                }
+            }
+        }
+        am = hix2_wave_max_f32(am);
+        if (lane == 0u) s_am[wave] = am;
+        __syncthreads();
+
+        float tok_am = s_am[0];
+        #pragma unroll
+        for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, s_am[i]);
+        const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+
+        #pragma unroll
+        for (uint32_t slot = 0u; slot < 4u; ++slot) {
+            if (slot * 8u < tiles) {
+                const uint32_t t = slot * 8u + wave;
+                if (t < tiles) {
+                    const uint32_t base_c = t * 128u + lane * 4u;
+                    *reinterpret_cast<G_PTR(uint32_t)>(row_out + base_c) =
+                        hix2_pack_i8x4_from_f(regs[slot][0], regs[slot][1], regs[slot][2], regs[slot][3], inv);
+                }
+            }
+        }
+        if (tid == 0u) sc_out[pid] = tok_am * (1.0f / 127.0f);
+    } else {
+        for (uint32_t t_base = 0u; t_base < tiles; t_base += 8u) {
+            const uint32_t t = t_base + wave;
+            float tmp[4];
+            qwen4_moe_swiglu_fwht_tile_regs(
+                args.gu_va, w13_rs, ics, pid, t, tiles, wave, lane, args.k_cols,
+                rot_in, args.rot_out, args.row_off_gate, args.row_off_up,
+                col_off, row_seed, col_seed, &lds_fwht[0][0], tmp);
+            if (t < tiles) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    am = fmaxf(am, fabsf(tmp[i]));
+                }
+            }
+        }
+        am = hix2_wave_max_f32(am);
+        if (lane == 0u) s_am[wave] = am;
+        __syncthreads();
+
+        float tok_am = s_am[0];
+        #pragma unroll
+        for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, s_am[i]);
+        const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+
+        for (uint32_t t_base = 0u; t_base < tiles; t_base += 8u) {
+            const uint32_t t = t_base + wave;
+            float tmp[4];
+            qwen4_moe_swiglu_fwht_tile_regs(
+                args.gu_va, w13_rs, ics, pid, t, tiles, wave, lane, args.k_cols,
+                rot_in, args.rot_out, args.row_off_gate, args.row_off_up,
+                col_off, row_seed, col_seed, &lds_fwht[0][0], tmp);
+            if (t < tiles) {
+                const uint32_t base_c = t * 128u + lane * 4u;
+                *reinterpret_cast<G_PTR(uint32_t)>(row_out + base_c) =
+                    hix2_pack_i8x4_from_f(tmp[0], tmp[1], tmp[2], tmp[3], inv);
+            }
+        }
+        if (tid == 0u) sc_out[pid] = tok_am * (1.0f / 127.0f);
     }
 }

@@ -9,6 +9,7 @@ const backend_mod = @import("../model/backend.zig");
 const mm = @import("multimodal_decode.zig");
 const vcn = @import("../hal/vcn.zig");
 const prof_mod = @import("../sched/prof.zig");
+const telemetry = @import("../gpu/telemetry.zig");
 
 pub const DEFAULT_IMAGE_TOKEN_ID: u32 = 200_054;
 
@@ -27,6 +28,7 @@ pub const ServerConfig = struct {
     chat_template: api.ChatTemplate = .inkling2,
     default_eos_id: ?u32 = null,
     image_token_id: u32 = DEFAULT_IMAGE_TOKEN_ID,
+    telemetry_sampler: ?*telemetry.GpuTelemetrySampler = null,
 
     pub fn validate(self: ServerConfig) !ServerConfig {
         if (self.max_conns == 0 or self.max_conns > 1024) return error.InvalidArgs;
@@ -303,6 +305,7 @@ pub const IoUringHttpServer = struct {
     http_err_422: u64 = 0,
     http_err_500: u64 = 0,
     prof: ?*prof_mod.ProfSession = null,
+    telemetry_sampler: ?*telemetry.GpuTelemetrySampler = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -394,6 +397,7 @@ pub const IoUringHttpServer = struct {
             .dirty_flags = dirty_flags,
             .metrics_cache = engine.snapshotMetrics(),
             .prof = if (engine.profSessionOpaque()) |op| @ptrCast(@alignCast(op)) else null,
+            .telemetry_sampler = sc.telemetry_sampler,
         };
     }
 
@@ -849,6 +853,10 @@ pub const IoUringHttpServer = struct {
                     self.io_mu.unlock();
                     break :blk s;
                 } else self.engine.snapshotMetrics();
+                const gpu_snap: ?telemetry.TelemetrySnapshot = if (self.telemetry_sampler) |sampler| blk_tel: {
+                    sampler.notifyScrape();
+                    break :blk_tel sampler.snapshot();
+                } else null;
                 const snap = api.ServerMetricsSnapshot{
                     .engine = eng_snap,
                     .active_connections = self.activeConnectionsCount(),
@@ -856,6 +864,7 @@ pub const IoUringHttpServer = struct {
                     .http_err_413 = self.http_err_413,
                     .http_err_422 = self.http_err_422,
                     .http_err_500 = self.http_err_500,
+                    .gpu_telemetry = gpu_snap,
                 };
                 const body = try api.formatPrometheusMetrics(self.allocator, snap);
                 defer self.allocator.free(body);
@@ -2049,4 +2058,99 @@ test "HTTP/1.1 parser handles partial, complete, and hardened error Content-Leng
     const sc = try (ServerConfig{ .max_conns = 64, .max_header_bytes = 8192, .max_body_bytes = 4 * 1024 * 1024 }).validate();
     try std.testing.expectEqual(@as(usize, 8192 + 4 * 1024 * 1024), sc.maxRxBytes());
     try std.testing.expectError(error.InvalidArgs, (ServerConfig{ .max_conns = 0 }).validate());
+}
+
+test "IoUringHttpServer serves GPU telemetry on GET /metrics when sampler is attached" {
+    if (comptime @import("builtin").os.tag != .linux) return;
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const root_path = try std.fmt.allocPrint(allocator, "/tmp/hix2_http_tel_ut_{d}", .{linux.getpid()});
+    defer allocator.free(root_path);
+    std.Io.Dir.cwd().deleteTree(io, root_path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root_path) catch {};
+
+    const dev_dir = try std.fmt.allocPrint(allocator, "{s}/renderD128/device", .{root_path});
+    defer allocator.free(dev_dir);
+    const hw_dir = try std.fmt.allocPrint(allocator, "{s}/hwmon/hwmon7", .{dev_dir});
+    defer allocator.free(hw_dir);
+    try std.Io.Dir.cwd().createDirPath(io, hw_dir);
+
+    const files = [_]struct { dir: []const u8, name: []const u8, body: []const u8 }{
+        .{ .dir = hw_dir, .name = "temp1_label", .body = "edge\n" },
+        .{ .dir = hw_dir, .name = "temp1_input", .body = "44000\n" },
+        .{ .dir = dev_dir, .name = "mem_info_vram_used", .body = "1073741824\n" },
+    };
+    for (files) |f| {
+        const pz = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ f.dir, f.name }, 0);
+        defer allocator.free(pz);
+        const rc = linux.open(pz.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        const fd: linux.fd_t = @intCast(rc);
+        _ = linux.write(fd, f.body.ptr, f.body.len);
+        _ = linux.close(fd);
+    }
+
+    const targets = [_]telemetry.GpuTarget{
+        .{ .gpu_index = 0, .drm_render_minor = 128 },
+    };
+    var sampler = try telemetry.GpuTelemetrySampler.initWithSysfsRoot(allocator, &targets, root_path);
+    defer sampler.deinit();
+
+    const DummyEngine = struct {
+        pub fn enqueue(_: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
+            return 1;
+        }
+        pub fn cancelRequest(_: *@This(), _: u64) bool {
+            return false;
+        }
+        pub fn step(_: *@This()) !bool {
+            return false;
+        }
+        pub fn takeDeltas(_: *@This(), alloc: std.mem.Allocator) ![]backend_mod.TokenDelta {
+            return try alloc.alloc(backend_mod.TokenDelta, 0);
+        }
+        pub fn hasActiveWork(_: *const @This()) bool {
+            return false;
+        }
+        pub fn snapshotMetrics(_: *const @This()) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        pub fn modelInfo(_: *const @This()) backend_mod.ModelInfo {
+            return .{};
+        }
+        pub fn clearRadixCache(_: *@This()) void {}
+    };
+    var dummy = DummyEngine{};
+    const backend = backend_mod.EngineBackend.from(DummyEngine, &dummy);
+
+    var srv = try IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, .{
+        .telemetry_sampler = &sampler,
+    });
+    defer srv.deinit();
+
+    const Ctx = struct {
+        port: u16,
+        stop_flag: *std.atomic.Value(bool),
+        ok: std.atomic.Value(bool) = .init(false),
+        fn run(c: *@This()) void {
+            defer c.stop_flag.store(true, .release);
+            const resp = tcpExchange(
+                std.heap.page_allocator,
+                c.port,
+                "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                "hix2_gpu_temp_celsius{gpu=\"0\",render=\"renderD128\",sensor=\"edge\"} 44.000",
+            ) catch return;
+            defer std.heap.page_allocator.free(resp);
+            if (std.mem.indexOf(u8, resp, "hix2_gpu_vram_used_bytes{gpu=\"0\",render=\"renderD128\"} 1073741824") != null) {
+                c.ok.store(true, .release);
+            }
+        }
+    };
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var ctx = Ctx{ .port = srv.bound_port, .stop_flag = &stop_flag };
+    const thr = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
+    try srv.run(&stop_flag);
+    thr.join();
+    try std.testing.expect(ctx.ok.load(.acquire));
 }

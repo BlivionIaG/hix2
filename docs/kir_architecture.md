@@ -86,3 +86,30 @@ Shared KIR infrastructure added (`kernels/ir/*` + `hix2_arch_spec.h` + `hix2_kir
 | `kernels/hip/qwen4_hc.hip` | 922 | Already delegates `hix2_qwen4_hc_up_gate_mix_*` to `hix2_dense_gemm.h`; remaining norm/silu/combine share row-reduce boilerplate | Move row-wise RMSNorm + SiLU-div epilogues onto `hix2_kir_epilogue.h` + `hix2_kir_reduce.h` | ~420 |
 | `kernels/hip/lfm3_block.hip` | 2,842 | `hix2_lfm3_mlp_swiglu_gemm_64x64` duplicates `hix2_kir_sched.h` / `KirMmaTile` loop for dual-weight `(W1, W3)` | Parameterize `kir_dual_weight_gemm_run<P>` in `hix2_kir_gemm.h` + move elementwise ops to `hix2_kir_epilogue.h` | ~1,100 |
 | `kernels/hip/qwen4_megakernel.hip` | 3,771 | Hand-maintained LDS union sizing, per-arch VGPR caps (`<= 128`), duplicated GDN/QSA/MoE inner dot loops | Drive LDS union offsets and VGPR occupancy checks from `planner.py`; extract `KirMmaTile` / `sdot4_i8` tile helpers | ~2,100 |
+
+---
+
+## 5. Offline Closed-Loop Autotune & Occupancy-Delta Gate (`autotune.py` + `check_isa.py`)
+
+All tuning and hardware auditing remain **strictly build/dev-time** (`ZERO` Python at inference runtime). The closed-loop workflow locks every KIR schedule against real LLVM register allocation and silicon latency:
+
+1. **Analytical Pareto Pruning (`kernels/ir/autotune.py --mode dry-run`):**
+   - Reads `kernels/ir/targets.json` and calls `planner.solve_schedule` across valid `(BM, BN, BK, TM, TN, NBUF, SRP, BROT, split_k)` tuples for `(arch, op, M, N, K)`.
+   - Scores each candidate's `effective_waves_per_simd = min(vgpr_waves_per_simd, lds_waves_per_simd)`, `vgpr_headroom_to_cliff`, tile arithmetic intensity, L1/L2/L3 Infinity Cache fit, and CU utilization, then prunes strictly dominated configurations via multi-objective Pareto dominance.
+2. **Compile & Occupancy-Delta ISA Audit (`--mode compile-audit`):**
+   - Compiles Pareto survivors to `.hsaco` via ROCm `clang` / `llvm-mc` / `ld.lld` (`timeout 60` per candidate).
+   - Invokes `kernels/check_isa.py --threads-per-wg <T> --expected-waves-per-simd <W> --max-occupancy-delta 0 --json` to reject spills, scratch usage, forbidden instructions (`flat_*`, `v_movrel`), and planner-vs-LLVM occupancy-cliff regressions (`occupancy_delta = expected_waves_per_simd - effective_waves_per_simd`).
+3. **Isolated Silicon Microbench & Receipt (`--mode bench`):**
+   - Launches audited `.hsaco` survivors on `--gpu <idx>` through an isolated HIP host runner, recording warm-up + median/min/p95 latency (us), achieved HBM/L3 bandwidth (GB/s & % of target peak), TFLOPS, live sysfs power draw (`power1_{average,input}`), and FP64 numerical parity.
+   - Writes a structured JSON receipt (`--out <path>`) and optionally emits the winning `emit.py` / `planner.py` schedule diff via `--show-target-patch`.
+
+```bash
+# 1. Portable analytical Pareto dry-run (macOS / Linux, no GPU required)
+python3 kernels/ir/autotune.py --arch gfx1030 --op dense_gemm --m 64 --n 4096 --k 4096 --mode dry-run
+
+# 2. Compile + occupancy-delta gate (on ROCm host)
+python3 kernels/ir/autotune.py --arch gfx1030 --op dense_gemm --m 64 --n 4096 --k 4096 --mode compile-audit
+
+# 3. Silicon microbench + JSON receipt + target patch diff
+python3 kernels/ir/autotune.py --arch gfx1030 --op dense_gemm --m 64 --n 4096 --k 4096 --mode bench --gpu 0 --out receipt.json --show-target-patch
+```

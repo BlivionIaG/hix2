@@ -192,3 +192,173 @@ __device__ __forceinline__ float hix2_p2p_load_sum_f1(
     }
     return s;
 }
+
+__device__ __forceinline__ uint32_t hix2_p2p_next_seq(G_CPTR(Hix2P2pState) ps) {
+    return __hip_atomic_load(
+        reinterpret_cast<G_CPTR(uint32_t)>(ps->seq_va),
+        __ATOMIC_RELAXED,
+        __HIP_MEMORY_SCOPE_AGENT) + 1u;
+}
+
+__device__ __forceinline__ bool hix2_p2p_is_aborted(G_CPTR(Hix2P2pState) ps) {
+    return __hip_atomic_load(
+        reinterpret_cast<G_CPTR(uint32_t)>(ps->timeout_va),
+        __ATOMIC_RELAXED,
+        __HIP_MEMORY_SCOPE_SYSTEM) != 0u;
+}
+
+__device__ __forceinline__ bool hix2_p2p_cta0_sync_seq(
+    G_CPTR(Hix2P2pState) ps,
+    uint32_t seq) {
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    G_PTR(uint32_t) timeout_p = reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va);
+    G_PTR(uint64_t) report_p = reinterpret_cast<G_PTR(uint64_t)>(ps->report_va);
+    __hip_atomic_store(
+        reinterpret_cast<G_PTR(uint32_t)>(ps->seq_va),
+        seq,
+        __ATOMIC_RELAXED,
+        __HIP_MEMORY_SCOPE_AGENT);
+    hix2_p2p_announce(ps, rank, world, seq);
+    return hix2_p2p_wait_peers(ps, rank, world, seq, false, timeout_p, report_p);
+}
+
+__device__ __forceinline__ void hix2_p2p_push_f16(
+    G_CPTR(Hix2P2pState) ps,
+    uint32_t seq,
+    G_CPTR(uint16_t) src_f16,
+    uint32_t n_elems,
+    uint32_t gid,
+    uint32_t gstride) {
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    const uint32_t slot = seq & 1u;
+    if (((reinterpret_cast<uint64_t>(src_f16) & 15ull) == 0ull) && ((n_elems & 7u) == 0u)) {
+        const uint32_t n4 = n_elems >> 3;
+        const uint64_t max_u4 = ps->max_bytes >> 4;
+        const uint64_t dst_off4 = (static_cast<uint64_t>(slot) * world + rank) * max_u4;
+        G_CPTR(uint4) src4 = reinterpret_cast<G_CPTR(uint4)>(src_f16);
+        for (uint32_t i = gid; i < n4; i += gstride) {
+            const uint4 v = src4[i];
+            const uint32_t vx = v.x, vy = v.y, vz = v.z, vw = v.w;
+            for (uint32_t k = 1u; k < world; ++k) {
+                const uint32_t j = (rank + k < world) ? (rank + k) : (rank + k - world);
+                G_PTR(uint4) peer4 = reinterpret_cast<G_PTR(uint4)>(ps->peer_stage_va[j]) + dst_off4;
+                peer4[i] = make_uint4(vx, vy, vz, vw);
+            }
+        }
+    } else {
+        const uint64_t max_u16 = ps->max_bytes >> 1;
+        const uint64_t dst_off = (static_cast<uint64_t>(slot) * world + rank) * max_u16;
+        for (uint32_t i = gid; i < n_elems; i += gstride) {
+            const uint16_t v = src_f16[i];
+            for (uint32_t j = 0u; j < world; ++j) {
+                if (j == rank) continue;
+                G_PTR(uint16_t) peer = reinterpret_cast<G_PTR(uint16_t)>(ps->peer_stage_va[j]) + dst_off;
+                peer[i] = v;
+            }
+        }
+    }
+    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+}
+
+__device__ __forceinline__ void hix2_p2p_sum_f16(
+    G_CPTR(Hix2P2pState) ps,
+    uint32_t seq,
+    G_CPTR(uint16_t) self_f16,
+    G_PTR(uint16_t) dst_f16,
+    uint32_t n_elems,
+    uint32_t gid,
+    uint32_t gstride) {
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    const uint32_t slot = seq & 1u;
+    if (((reinterpret_cast<uint64_t>(self_f16) & 15ull) == 0ull) &&
+        ((reinterpret_cast<uint64_t>(dst_f16) & 15ull) == 0ull) &&
+        ((n_elems & 7u) == 0u)) {
+        const uint32_t n4 = n_elems >> 3;
+        const uint64_t max_u4 = ps->max_bytes >> 4;
+        G_CPTR(uint4) mine4 = reinterpret_cast<G_CPTR(uint4)>(ps->peer_stage_va[rank]) +
+                              (static_cast<uint64_t>(slot) * world) * max_u4;
+        G_CPTR(uint4) self4 = reinterpret_cast<G_CPTR(uint4)>(self_f16);
+        G_PTR(uint4) out4 = reinterpret_cast<G_PTR(uint4)>(dst_f16);
+        for (uint32_t i = gid; i < n4; i += gstride) {
+            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            float a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+            for (uint32_t j = 0u; j < world; ++j) {
+                const uint4 v4 = (j == rank) ? self4[i] : mine4[static_cast<uint64_t>(j) * max_u4 + i];
+                float f0, f1;
+                hix2_unpack_h2_word(v4.x, f0, f1); a0 += f0; a1 += f1;
+                hix2_unpack_h2_word(v4.y, f0, f1); a2 += f0; a3 += f1;
+                hix2_unpack_h2_word(v4.z, f0, f1); a4 += f0; a5 += f1;
+                hix2_unpack_h2_word(v4.w, f0, f1); a6 += f0; a7 += f1;
+            }
+            out4[i] = make_uint4(
+                hix2_pack_h2_bits(a0, a1),
+                hix2_pack_h2_bits(a2, a3),
+                hix2_pack_h2_bits(a4, a5),
+                hix2_pack_h2_bits(a6, a7));
+        }
+    } else {
+        const uint64_t max_u16 = ps->max_bytes >> 1;
+        G_CPTR(uint16_t) mine = reinterpret_cast<G_CPTR(uint16_t)>(ps->peer_stage_va[rank]) +
+                                (static_cast<uint64_t>(slot) * world) * max_u16;
+        for (uint32_t i = gid; i < n_elems; i += gstride) {
+            float s = 0.0f;
+            for (uint32_t j = 0u; j < world; ++j) {
+                const uint16_t h = (j == rank) ? self_f16[i] : mine[static_cast<uint64_t>(j) * max_u16 + i];
+                s += hix2_h_bits2f(h);
+            }
+            dst_f16[i] = hix2_f2h_bits(s);
+        }
+    }
+}
+
+__device__ __forceinline__ bool hix2_p2p_argmax_m_cta0(
+    G_CPTR(Hix2P2pState) ps,
+    const float* s_best_v,
+    const uint32_t* s_best_idx,
+    uint32_t m_rows,
+    uint32_t tid,
+    uint32_t* s_timed_out,
+    uint32_t* out_idx) {
+    const uint32_t rank = ps->rank;
+    const uint32_t world = ps->world;
+    const uint32_t seq = hix2_p2p_next_seq(ps);
+    const uint32_t slot = seq & 1u;
+    const uint64_t max_pairs = ps->max_bytes / sizeof(Hix2P2pValIdxPair);
+    const uint64_t dst_off = (static_cast<uint64_t>(slot) * world + rank) * max_pairs;
+    if (tid < m_rows) {
+        const Hix2P2pValIdxPair pv{ s_best_v[tid], s_best_idx[tid] };
+        for (uint32_t j = 0u; j < world; ++j) {
+            if (j == rank) continue;
+            G_PTR(Hix2P2pValIdxPair) peer = reinterpret_cast<G_PTR(Hix2P2pValIdxPair)>(ps->peer_stage_va[j]) + dst_off;
+            peer[tid] = pv;
+        }
+        asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        *s_timed_out = hix2_p2p_cta0_sync_seq(ps, seq) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (*s_timed_out != 0u) {
+        if (tid < m_rows) out_idx[tid] = s_best_idx[tid];
+        return true;
+    }
+    asm volatile("buffer_gl1_inv\n\tbuffer_gl0_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
+    G_CPTR(Hix2P2pValIdxPair) mine = reinterpret_cast<G_CPTR(Hix2P2pValIdxPair)>(ps->peer_stage_va[rank]) +
+                                     (static_cast<uint64_t>(slot) * world) * max_pairs;
+    if (tid < m_rows) {
+        Hix2P2pValIdxPair best{ s_best_v[tid], s_best_idx[tid] };
+        for (uint32_t j = 0u; j < world; ++j) {
+            if (j == rank) continue;
+            const Hix2P2pValIdxPair cand = mine[static_cast<uint64_t>(j) * max_pairs + tid];
+            if (cand.v > best.v || (cand.v == best.v && cand.idx < best.idx)) {
+                best = cand;
+            }
+        }
+        out_idx[tid] = best.idx;
+    }
+    return false;
+}

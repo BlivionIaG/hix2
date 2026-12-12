@@ -5,6 +5,7 @@ const mm = @import("multimodal_decode.zig");
 const video_group = @import("video_group.zig");
 const video_container = @import("video_container.zig");
 const vcn = @import("../hal/vcn.zig");
+const telemetry = @import("../gpu/telemetry.zig");
 
 pub const SamplingParams = util.sampling.SamplingParams;
 pub const ChatTemplate = model_config.ChatTemplateKind;
@@ -51,6 +52,7 @@ pub const ServerMetricsSnapshot = struct {
     http_err_413: u64 = 0,
     http_err_422: u64 = 0,
     http_err_500: u64 = 0,
+    gpu_telemetry: ?telemetry.TelemetrySnapshot = null,
 };
 
 pub const ParsedApiRequest = struct {
@@ -662,6 +664,118 @@ pub fn formatApiErrorJson(allocator: std.mem.Allocator, err_type: []const u8, me
     return try out.toOwnedSlice(allocator);
 }
 
+fn appendScalarGpuGauge(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    metric_name: []const u8,
+    gpus: []const telemetry.GpuTelemetrySample,
+    comptime field_name: []const u8,
+    comptime val_fmt: []const u8,
+) !void {
+    var any = false;
+    for (gpus) |g| {
+        if (g.valid and @field(g, field_name) != null) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) return;
+
+    var buf: [256]u8 = undefined;
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&buf, "# TYPE {s} gauge\n", .{metric_name}));
+    for (gpus) |g| {
+        if (!g.valid) continue;
+        if (@field(g, field_name)) |val| {
+            try out.appendSlice(allocator, try std.fmt.bufPrint(
+                &buf,
+                "{s}{{gpu=\"{d}\",render=\"renderD{d}\"}} " ++ val_fmt ++ "\n",
+                .{ metric_name, g.gpu_index, g.drm_render_minor, val },
+            ));
+        }
+    }
+}
+
+fn appendGpuTelemetryPrometheus(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    gt: telemetry.TelemetrySnapshot,
+) !void {
+    const n = @min(gt.num_gpus, gt.gpus.len);
+    const gpus = gt.gpus[0..n];
+    var buf: [256]u8 = undefined;
+
+    var any_temp = false;
+    var any_clock = false;
+    for (gpus) |g| {
+        if (!g.valid) continue;
+        if (g.temp_edge_c != null or g.temp_junction_c != null or g.temp_mem_c != null) any_temp = true;
+        if (g.clock_sclk_mhz != null or g.clock_mclk_mhz != null) any_clock = true;
+    }
+
+    if (any_temp) {
+        try out.appendSlice(allocator, "# TYPE hix2_gpu_temp_celsius gauge\n");
+        for (gpus) |g| {
+            if (!g.valid) continue;
+            const sensors = [_]struct { name: []const u8, val: ?f64 }{
+                .{ .name = "edge", .val = g.temp_edge_c },
+                .{ .name = "junction", .val = g.temp_junction_c },
+                .{ .name = "mem", .val = g.temp_mem_c },
+            };
+            for (sensors) |s| {
+                if (s.val) |v| {
+                    try out.appendSlice(allocator, try std.fmt.bufPrint(
+                        &buf,
+                        "hix2_gpu_temp_celsius{{gpu=\"{d}\",render=\"renderD{d}\",sensor=\"{s}\"}} {d:.3}\n",
+                        .{ g.gpu_index, g.drm_render_minor, s.name, v },
+                    ));
+                }
+            }
+        }
+    }
+
+    try appendScalarGpuGauge(allocator, out, "hix2_gpu_power_watts", gpus, "power_watts", "{d:.3}");
+    try appendScalarGpuGauge(allocator, out, "hix2_gpu_power_cap_watts", gpus, "power_cap_watts", "{d:.3}");
+
+    if (any_clock) {
+        try out.appendSlice(allocator, "# TYPE hix2_gpu_clock_mhz gauge\n");
+        for (gpus) |g| {
+            if (!g.valid) continue;
+            const domains = [_]struct { name: []const u8, val: ?f64 }{
+                .{ .name = "sclk", .val = g.clock_sclk_mhz },
+                .{ .name = "mclk", .val = g.clock_mclk_mhz },
+            };
+            for (domains) |d| {
+                if (d.val) |v| {
+                    try out.appendSlice(allocator, try std.fmt.bufPrint(
+                        &buf,
+                        "hix2_gpu_clock_mhz{{gpu=\"{d}\",render=\"renderD{d}\",domain=\"{s}\"}} {d:.1}\n",
+                        .{ g.gpu_index, g.drm_render_minor, d.name, v },
+                    ));
+                }
+            }
+        }
+    }
+
+    try appendScalarGpuGauge(allocator, out, "hix2_gpu_voltage_volts", gpus, "voltage_vddgfx_v", "{d:.3}");
+    try appendScalarGpuGauge(allocator, out, "hix2_gpu_fan_rpm", gpus, "fan_rpm", "{d}");
+    try appendScalarGpuGauge(allocator, out, "hix2_gpu_vram_used_bytes", gpus, "vram_used_bytes", "{d}");
+    try appendScalarGpuGauge(allocator, out, "hix2_gpu_vram_total_bytes", gpus, "vram_total_bytes", "{d}");
+    try appendScalarGpuGauge(allocator, out, "hix2_gpu_gtt_used_bytes", gpus, "gtt_used_bytes", "{d}");
+    try appendScalarGpuGauge(allocator, out, "hix2_gpu_gtt_total_bytes", gpus, "gtt_total_bytes", "{d}");
+    try appendScalarGpuGauge(allocator, out, "hix2_gpu_utilization_percent", gpus, "gpu_busy_percent", "{d}");
+    try appendScalarGpuGauge(allocator, out, "hix2_gpu_mem_busy_percent", gpus, "mem_busy_percent", "{d}");
+    try appendScalarGpuGauge(allocator, out, "hix2_gpu_pcie_link_speed_gts", gpus, "pcie_link_speed_gts", "{d:.1}");
+    try appendScalarGpuGauge(allocator, out, "hix2_gpu_pcie_link_width", gpus, "pcie_link_width", "{d}");
+
+    if (gt.kfd_evicted_ms) |ev_ms| {
+        try out.appendSlice(allocator, try std.fmt.bufPrint(
+            &buf,
+            "# TYPE hix2_kfd_evicted_ms gauge\nhix2_kfd_evicted_ms {d}\n",
+            .{ev_ms},
+        ));
+    }
+}
+
 pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSnapshot) ![]u8 {
     const e = m.engine;
     const spec_accept_rate: f64 = if (e.total_spec_proposed > 0)
@@ -729,6 +843,14 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
     );
     defer allocator.free(vllm_compat);
 
+    const gpu_suffix: []const u8 = if (m.gpu_telemetry) |gt| blk_gpu: {
+        var gpu_out = std.ArrayList(u8).empty;
+        errdefer gpu_out.deinit(allocator);
+        try appendGpuTelemetryPrometheus(allocator, &gpu_out, gt);
+        break :blk_gpu try gpu_out.toOwnedSlice(allocator);
+    } else "";
+    defer if (m.gpu_telemetry != null) allocator.free(gpu_suffix);
+
     return try std.fmt.allocPrint(
         allocator,
         \\# TYPE hix2_requests_active gauge
@@ -782,7 +904,7 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
         \\hix2_radix_blocks_evicted_total {d}
         \\# TYPE hix2_ragged_steps_total counter
         \\hix2_ragged_steps_total {d}
-        \\{s}
+        \\{s}{s}
     ,
         .{
             e.active_requests,
@@ -813,6 +935,7 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
             e.total_radix_evictions,
             e.total_ragged_steps,
             vllm_compat,
+            gpu_suffix,
         },
     );
 }
@@ -1365,4 +1488,80 @@ test "stream_options include_usage and prompt_tokens_details cached_tokens" {
     const rest_chat = try formatChatCompletionJson(allocator, 9, "qwen4", "ok", 128, 16, 64, "stop");
     defer allocator.free(rest_chat);
     try std.testing.expect(std.mem.indexOf(u8, rest_chat, "\"prompt_tokens_details\":{\"cached_tokens\":64}") != null);
+}
+
+test "formatPrometheusMetrics emits GPU telemetry gauges and omits null attributes" {
+    const allocator = std.testing.allocator;
+
+    var gt = telemetry.TelemetrySnapshot{
+        .num_gpus = 2,
+        .kfd_evicted_ms = 42,
+    };
+    gt.gpus[0] = .{
+        .valid = true,
+        .gpu_index = 0,
+        .drm_render_minor = 128,
+        .temp_edge_c = 44.0,
+        .temp_junction_c = 51.0,
+        .temp_mem_c = 58.0,
+        .power_watts = 142.5,
+        .power_cap_watts = 175.0,
+        .clock_sclk_mhz = 2100.0,
+        .clock_mclk_mhz = 1000.0,
+        .voltage_vddgfx_v = 0.912,
+        .fan_rpm = null,
+        .vram_used_bytes = 1073741824,
+        .vram_total_bytes = 32195477504,
+        .gtt_used_bytes = 268435456,
+        .gtt_total_bytes = 270329966592,
+        .gpu_busy_percent = 73,
+        .mem_busy_percent = 41,
+        .pcie_link_speed_gts = 16.0,
+        .pcie_link_width = 16,
+    };
+    gt.gpus[1] = .{
+        .valid = true,
+        .gpu_index = 1,
+        .drm_render_minor = 129,
+        .temp_edge_c = 40.0,
+        .fan_rpm = 1234,
+    };
+
+    const prom = try formatPrometheusMetrics(allocator, .{
+        .gpu_telemetry = gt,
+    });
+    defer allocator.free(prom);
+
+    // # TYPE header appears once per metric family
+    const first_temp_hdr = std.mem.indexOf(u8, prom, "# TYPE hix2_gpu_temp_celsius gauge") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOfPos(u8, prom, first_temp_hdr + 1, "# TYPE hix2_gpu_temp_celsius gauge") == null);
+
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_temp_celsius{gpu=\"0\",render=\"renderD128\",sensor=\"edge\"} 44.000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_temp_celsius{gpu=\"0\",render=\"renderD128\",sensor=\"junction\"} 51.000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_temp_celsius{gpu=\"0\",render=\"renderD128\",sensor=\"mem\"} 58.000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_temp_celsius{gpu=\"1\",render=\"renderD129\",sensor=\"edge\"} 40.000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_power_watts{gpu=\"0\",render=\"renderD128\"} 142.500") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_power_cap_watts{gpu=\"0\",render=\"renderD128\"} 175.000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_clock_mhz{gpu=\"0\",render=\"renderD128\",domain=\"sclk\"} 2100.0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_clock_mhz{gpu=\"0\",render=\"renderD128\",domain=\"mclk\"} 1000.0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_voltage_volts{gpu=\"0\",render=\"renderD128\"} 0.912") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_fan_rpm{gpu=\"0\",render=\"renderD128\"}") == null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_fan_rpm{gpu=\"1\",render=\"renderD129\"} 1234") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_vram_used_bytes{gpu=\"0\",render=\"renderD128\"} 1073741824") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_vram_total_bytes{gpu=\"0\",render=\"renderD128\"} 32195477504") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_gtt_used_bytes{gpu=\"0\",render=\"renderD128\"} 268435456") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_gtt_total_bytes{gpu=\"0\",render=\"renderD128\"} 270329966592") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_utilization_percent{gpu=\"0\",render=\"renderD128\"} 73") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_mem_busy_percent{gpu=\"0\",render=\"renderD128\"} 41") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_pcie_link_speed_gts{gpu=\"0\",render=\"renderD128\"} 16.0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_gpu_pcie_link_width{gpu=\"0\",render=\"renderD128\"} 16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "hix2_kfd_evicted_ms 42") != null);
+
+    // Null attributes across all GPUs omit the metric family completely
+    var empty_gt = telemetry.TelemetrySnapshot{ .num_gpus = 1 };
+    empty_gt.gpus[0] = .{ .valid = true, .gpu_index = 0, .drm_render_minor = 128 };
+    const prom_empty = try formatPrometheusMetrics(allocator, .{ .gpu_telemetry = empty_gt });
+    defer allocator.free(prom_empty);
+    try std.testing.expect(std.mem.indexOf(u8, prom_empty, "hix2_gpu_") == null);
+    try std.testing.expect(std.mem.indexOf(u8, prom_empty, "hix2_kfd_evicted_ms") == null);
 }

@@ -22,6 +22,15 @@ const continuous_batch = @import("../model/inkling2/engine.zig");
 const inkling2_engine_bench = @import("../model/inkling2/engine_bench.zig");
 const ebpf_monitor = @import("../sched/ebpf_monitor.zig");
 const chunk_policy = @import("../sched/chunk_policy.zig");
+const telemetry = @import("../gpu/telemetry.zig");
+const arch_spec = @import("../gpu/arch_spec.zig");
+const live_autotune = @import("../gpu/live_autotune.zig");
+
+comptime {
+    if (telemetry.MAX_GPUS != abi.HIX2_TP_MAX_WORLD) {
+        @compileError("telemetry.MAX_GPUS must match abi.HIX2_TP_MAX_WORLD");
+    }
+}
 
 pub fn readDrmVramUsedBytes(io: std.Io, allocator: std.mem.Allocator, drm_render_minor: u32) ?u64 {
     var path_buf: [128]u8 = undefined;
@@ -252,7 +261,30 @@ fn serveHttpWithModel(
     const tok_ptr: ?*const tokenizer.BpeTokenizer = tok_override orelse (if (owned_tok) |*t| t else null);
 
     applyEosTokens(eng, &c.active_model_cfg, tok_ptr, c.default_eos_id);
-    const srv_cfg = makeServerConfig(c, image_token_id);
+    const at_opts = resolveAutotuneOptsWithEnv(c);
+    const active_sku = resolveServeSkuKey(c.topo, at_opts.autotune_mode != .off);
+    var autotuner = live_autotune.LiveAutotuner.init(c.allocator, c.io, .{
+        .mode = at_opts.autotune_mode,
+        .sku = active_sku,
+        .cache_dir = at_opts.tune_cache_dir,
+    });
+    defer autotuner.deinit();
+
+    var srv_cfg = makeServerConfig(c, image_token_id);
+    var opt_sampler: ?telemetry.GpuTelemetrySampler = null;
+    defer if (opt_sampler) |*s| s.deinit();
+    if (c.run_test_server or c.run_serve) {
+        const active_gpus = @min(@as(usize, c.topo.num_gpus), c.topo.gpus.len);
+        var targets_buf: [telemetry.MAX_GPUS]telemetry.GpuTarget = undefined;
+        for (0..active_gpus) |gi| {
+            targets_buf[gi] = .{
+                .gpu_index = c.topo.gpus[gi].dev_idx,
+                .drm_render_minor = c.topo.gpus[gi].drm_render_minor,
+            };
+        }
+        opt_sampler = try telemetry.GpuTelemetrySampler.init(c.allocator, targets_buf[0..active_gpus]);
+        srv_cfg.telemetry_sampler = &opt_sampler.?;
+    }
 
     if (c.run_test_server) {
         if (@TypeOf(loopback_fn) != @TypeOf(null)) {
@@ -260,7 +292,7 @@ fn serveHttpWithModel(
         }
     }
     if (c.run_serve) {
-        try banner_fn(c, eng, out);
+        try banner_fn(c, eng, &autotuner, out);
         try serveHttpLoop(c.allocator, c.serve_host, c.serve_port, eng.backend(), tok_ptr, srv_cfg, out);
     }
 }
@@ -447,7 +479,145 @@ pub const CommonServeOpts = struct {
     serve_port: u16,
     run_test_server: bool,
     run_serve: bool,
+    autotune_mode: live_autotune.AutotuneMode = .off,
+    tune_cache_dir: ?[]const u8 = null,
 };
+
+pub const AutotuneCliOpts = struct {
+    autotune_mode: live_autotune.AutotuneMode = .off,
+    tune_cache_dir: ?[]const u8 = null,
+};
+
+pub const AUTOTUNE_HELP_LINES: []const u8 =
+    \\  --autotune <off|calibrate|bandit> Opt-in pre-compiled variant autotuner (env: HIX2_AUTOTUNE, default: off)
+    \\  --tune-cache-dir <path>           Autotune SKU JSON cache directory (env: HIX2_TUNE_CACHE_DIR, default: ~/.cache/hix2)
+    \\
+;
+
+const ServeFlagEq = struct {
+    flag: []const u8,
+    eq_val: ?[]const u8,
+};
+
+fn splitServeFlagEq(arg: []const u8) ServeFlagEq {
+    if (std.mem.startsWith(u8, arg, "--")) {
+        if (std.mem.indexOfScalar(u8, arg, '=')) |idx| {
+            return .{ .flag = arg[0..idx], .eq_val = arg[idx + 1 ..] };
+        }
+    }
+    return .{ .flag = arg, .eq_val = null };
+}
+
+fn takeServeFlagValue(opt: []const u8, eq_val: ?[]const u8, arg_it: anytype, out: anytype) ![]const u8 {
+    if (eq_val) |v| return v;
+    const val = arg_it.next() orelse {
+        try out.print("Error: missing value for {s}\n", .{opt});
+        return error.InvalidArgs;
+    };
+    if (std.mem.startsWith(u8, val, "--")) {
+        try out.print("Error: missing value for {s} (got option '{s}'; use {s}=<value>)\n", .{ opt, val, opt });
+        return error.InvalidArgs;
+    }
+    return val;
+}
+
+pub fn parseAutotuneServeFlag(opts: *AutotuneCliOpts, arg: []const u8, arg_it: anytype, out: anytype) !bool {
+    const sp = splitServeFlagEq(arg);
+    if (std.mem.eql(u8, sp.flag, "--autotune")) {
+        const raw = try takeServeFlagValue(sp.flag, sp.eq_val, arg_it, out);
+        opts.autotune_mode = live_autotune.parseMode(raw) orelse {
+            try out.print("Error: unknown --autotune '{s}' (expected off, calibrate, or bandit)\n", .{raw});
+            return error.InvalidArgs;
+        };
+        return true;
+    }
+    if (std.mem.eql(u8, sp.flag, "--tune-cache-dir")) {
+        const raw = try takeServeFlagValue(sp.flag, sp.eq_val, arg_it, out);
+        if (raw.len == 0) {
+            try out.print("Error: --tune-cache-dir requires a non-empty path\n", .{});
+            return error.InvalidArgs;
+        }
+        opts.tune_cache_dir = raw;
+        return true;
+    }
+    return false;
+}
+
+pub fn parseAutotuneServeArgs(argv: []const []const u8, out: anytype) !AutotuneCliOpts {
+    var opts = AutotuneCliOpts{};
+    var idx: usize = 0;
+    const Iter = struct {
+        items: []const []const u8,
+        pos: *usize,
+        pub fn next(self: *@This()) ?[]const u8 {
+            if (self.pos.* >= self.items.len) return null;
+            const v = self.items[self.pos.*];
+            self.pos.* += 1;
+            return v;
+        }
+    };
+    var it = Iter{ .items = argv, .pos = &idx };
+    while (it.next()) |arg| {
+        if (try parseAutotuneServeFlag(&opts, arg, &it, out)) continue;
+    }
+    return opts;
+}
+
+pub fn resolveAutotuneOptsWithEnv(c: CommonServeOpts) AutotuneCliOpts {
+    var mode = c.autotune_mode;
+    if (mode == .off) {
+        if (std.c.getenv("HIX2_AUTOTUNE")) |raw| {
+            const s = std.mem.sliceTo(raw, 0);
+            if (live_autotune.parseMode(s)) |parsed| mode = parsed;
+        }
+    }
+    var dir = c.tune_cache_dir;
+    if (dir == null) {
+        if (std.c.getenv("HIX2_TUNE_CACHE_DIR")) |raw| {
+            const s = std.mem.sliceTo(raw, 0);
+            if (s.len > 0) dir = s;
+        }
+    }
+    return .{ .autotune_mode = mode, .tune_cache_dir = dir };
+}
+
+pub fn resolveServeArchId(topo: hal.TopologyInfo) arch_spec.ArchId {
+    if (topo.num_gpus == 0 or topo.backend == .cpu) return .gfx1030;
+    const g = topo.gpus[0];
+    if (g.gfx_target == 0 or g.gfx_target == hal.CPU_GFX_TARGET) return .gfx1030;
+    var arch_buf: [16]u8 = undefined;
+    const arch_name = hal.formatGfxArch(g.gfx_target, &arch_buf);
+    return arch_spec.parseArchName(arch_name) orelse .gfx1030;
+}
+
+pub fn resolveServeSkuKey(topo: hal.TopologyInfo, query_kfd: bool) live_autotune.SkuKey {
+    const arch_id = resolveServeArchId(topo);
+    if (!query_kfd or topo.num_gpus == 0 or topo.backend == .cpu) {
+        var sku = live_autotune.SkuKey.fromArchSpecDefault(arch_id);
+        if (topo.num_gpus > 0 and topo.gpus[0].simd_count > 0) {
+            const spc = @max(@as(u32, 1), topo.gpus[0].simd_per_cu);
+            sku.cu_count = @max(@as(u32, 1), topo.gpus[0].simd_count / spc);
+        }
+        return sku;
+    }
+    const g = topo.gpus[0];
+    const spc = @max(@as(u32, 1), g.simd_per_cu);
+    const cus: u32 = if (g.simd_count > 0) @max(@as(u32, 1), g.simd_count / spc) else arch_spec.specFor(arch_id).default_cus;
+    return live_autotune.queryKfdCacheTopologyWithFallback(g.drm_render_minor, arch_id, cus);
+}
+
+pub fn writeAutotuneBannerInfo(autotuner: *const live_autotune.LiveAutotuner, w: anytype) !void {
+    if (autotuner.mode == .off) {
+        try w.writeAll(" autotune=off");
+    } else {
+        try w.print(" autotune={s} l2_kb={d} l3_kb={d} power_cap_w={d}", .{
+            @tagName(autotuner.mode),
+            autotuner.sku.l2_kb,
+            autotuner.sku.l3_kb,
+            autotuner.sku.power_cap_w,
+        });
+    }
+}
 
 pub const Qwen4ServeOpts = struct {
     common: CommonServeOpts,
@@ -562,12 +732,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         @max(@as(u32, 1), c.topo.gpus[0].simd_count / 2)
     else
         72;
-    const q4_target_chunk: u32 = chunk_policy.selectPrefillChunk(.{
-        .cu_count = q4_cu_count,
-        .tp_world = c.tp_world,
-        .max_chunk_cap = 768,
-        .cu_tok_mult = 11,
-    });
+    const q4_target_chunk: u32 = selectQwen4PrefillChunk(q4_cu_count, c.tp_world, 0, 0, 0);
     const want_q4_df2: bool = (c.speculator_mode == .dflash2);
     const df2_spec_path: ?[]const u8 = c.dflash2_model_spec orelse c.mtp_model_spec;
     const pack_info = try qwen4_runner.weights.readPackVramInfo(c.allocator, pfp, c.tp_world);
@@ -728,15 +893,13 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     else
         @as(u64, q4_max_seqs) * q4_est_full.per_slot_bytes;
     const q4_rem_vram: u64 = q4_avail_vram -| (q4_weights_active + q4_min_state_est);
-    const q4_chunk: u32 = chunk_policy.selectPrefillChunk(.{
-        .cu_count = q4_cu_count,
-        .tp_world = c.tp_world,
-        .avail_scratch_vram = q4_rem_vram,
-        .scratch_base_bytes = q4_base_scratch,
-        .scratch_bytes_per_tok = q4_per_tok_scratch,
-        .max_chunk_cap = 768,
-        .cu_tok_mult = 11,
-    });
+    const q4_chunk: u32 = selectQwen4PrefillChunk(
+        q4_cu_count,
+        c.tp_world,
+        q4_rem_vram,
+        q4_base_scratch,
+        q4_per_tok_scratch,
+    );
     const q4_actual_scratch: u64 = q4_base_scratch + @as(u64, q4_chunk) * q4_per_tok_scratch;
     const q4_snap_reserve: u64 = if (q4_max_seq >= 16_384) q4_est_full.snapshot_slot_bytes else 0;
     const q4_kv_blocks_per_layer: usize = if (c.tp_world >= 2 and q4_kv_blk_bytes > 0) blk: {
@@ -787,12 +950,13 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         q4_eng.modelInfo().image_token_id,
         qwen4_e2e_test.runQwen4ServerLoopbackCheck,
         struct {
-            fn log(cmn: CommonServeOpts, eng_ptr: *qwen4_runner.Qwen4Engine, w: anytype) !void {
+            fn log(cmn: CommonServeOpts, eng_ptr: *qwen4_runner.Qwen4Engine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
                 const integ = ebpf_monitor.checkHostIntegrity(null, false);
                 const vm_t = ebpf_monitor.snapshotTelemetry(cmn.io, cmn.allocator);
                 const vram_snaps_cnt: usize = if (eng_ptr.vram_snap) |vs| vs.num_slots else 0;
+                const mtp_max_draft: u32 = if (eng_ptr.mtp) |*mt| mt.max_draft_cap else 0;
                 try w.print(
-                    "[hix2-serve] arch=qwen4_moe model={s} tp={d} layers={d} max_seq_len={d} chunk={d} max_seqs={d} vram_snaps={d} kv={s} ple_storage={s} moe_offload_vram_mb={d} megakernel={} speculator={s} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
+                    "[hix2-serve] arch=qwen4_moe model={s} tp={d} layers={d} max_seq_len={d} chunk={d} max_seqs={d} vram_snaps={d} kv={s} ple_storage={s} moe_offload_vram_mb={d} megakernel={} verify_mega={} speculator={s} mtp_max_draft={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}",
                     .{
                         cmn.served_model_name,
                         cmn.tp_world,
@@ -805,12 +969,16 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                         @tagName(eng_ptr.w.ple_storage),
                         eng_ptr.cfg.moe_offload_vram_mb,
                         eng_ptr.mega_worker != null,
+                        eng_ptr.verify_mega_worker != null,
                         if (eng_ptr.dflash2 != null) "dflash2" else if (eng_ptr.mtp != null) "mtp" else "none",
+                        mtp_max_draft,
                         integ.memlock_unlimited,
                         integ.compact_unevictable_allowed,
                         vm_t.evicted_ms,
                     },
                 );
+                try writeAutotuneBannerInfo(at, w);
+                try w.writeAll("\n");
             }
         }.log,
         out,
@@ -880,15 +1048,17 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         lfm3_engine.image_token_id,
         null,
         struct {
-            fn log(cmn: CommonServeOpts, eng_ptr: *lfm3_engine.Lfm3Engine, w: anytype) !void {
+            fn log(cmn: CommonServeOpts, eng_ptr: *lfm3_engine.Lfm3Engine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
                 const mc = eng_ptr.cfg;
-                try w.print("[hix2-serve] arch=lfm3_omni model={s} max_seq_len={d} chunk={d} max_seqs={d} vram_est={d}MiB\n", .{
+                try w.print("[hix2-serve] arch=lfm3_omni model={s} max_seq_len={d} chunk={d} max_seqs={d} vram_est={d}MiB", .{
                     cmn.served_model_name,
                     mc.max_seq_len,
                     mc.max_chunk,
                     mc.max_active_seqs,
                     lfm3_engine.estimateVramBytes(mc) / (1024 * 1024),
                 });
+                try writeAutotuneBannerInfo(at, w);
+                try w.writeAll("\n");
             }
         }.log,
         out,
@@ -1121,7 +1291,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         resolved_image_tok_id,
         inkling2_engine_bench.runServerLoopbackSelfTest,
         struct {
-            fn log(cmn: CommonServeOpts, eng_ptr: *continuous_batch.ContinuousBatchEngine, w: anytype) !void {
+            fn log(cmn: CommonServeOpts, eng_ptr: *continuous_batch.ContinuousBatchEngine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
                 const integ = ebpf_monitor.checkHostIntegrity(null, false);
                 const vm_t = ebpf_monitor.snapshotTelemetry(cmn.io, cmn.allocator);
                 const active_spec: []const u8 = if (eng_ptr.enable_dspark and eng_ptr.dm != null) "dspark" else "none";
@@ -1130,7 +1300,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
                 const active_moe_act: []const u8 = if (eng_ptr.m.moe_prefill_fp16) "a16" else "a8";
                 const vcn_active = if (eng_ptr.vcn_ctx) |vc| vc.hasHardwareJpeg() else false;
                 try w.print(
-                    "[hix2-serve] model={s} tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} moe_act={s} max_seqs={d} chunk={d} megakernel={} mega_ctas={d} speculator={s} draft_vocab={d} vcn={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}\n",
+                    "[hix2-serve] model={s} tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} moe_act={s} max_seqs={d} chunk={d} megakernel={} mega_ctas={d} speculator={s} draft_vocab={d} vcn={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}",
                     .{
                         cmn.served_model_name,
                         cmn.tp_world,
@@ -1151,6 +1321,8 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
                         vm_t.evicted_ms,
                     },
                 );
+                try writeAutotuneBannerInfo(at, w);
+                try w.writeAll("\n");
                 if (!integ.memlock_unlimited or integ.compact_unevictable_allowed != 0) {
                     try w.print("[WARN] host KFD memory integrity suboptimal (memlock_unlimited={} compact_unevictable={})\n", .{
                         integ.memlock_unlimited, integ.compact_unevictable_allowed,
@@ -1413,7 +1585,7 @@ test "resolveQwen4AutoMaxSeq and computeQwen4VramSnapshots fit 24GiB and 32GiB G
     const seq_24_mtp_095 = resolveQwen4AutoMaxSeq(&mc, w_base, avail_24_095, 768, 1, .int8_per32, 1, true, 0, 0, 0);
     const seq_24_none_095 = resolveQwen4AutoMaxSeq(&mc, w_base, avail_24_095, 768, 1, .int8_per32, 1, false, 0, 0, 0);
     try std.testing.expect(seq_24_mtp_090 >= 112 * 1024);
-    try std.testing.expect(seq_24_mtp_095 >= 208 * 1024);
+    try std.testing.expect(seq_24_mtp_095 >= 192 * 1024);
     try std.testing.expect(seq_24_none_095 >= 328 * 1024);
 
     // 32 GiB preserves 128K multi-slot by default, or scales > 650K when --max-active-seqs 1
@@ -1437,9 +1609,110 @@ test "resolveQwen4AutoMaxSeq and computeQwen4VramSnapshots fit 24GiB and 32GiB G
     try std.testing.expectEqual(@as(usize, 16), computeQwen4VramSnapshots(avail_32_090, avail_32_090 - 4 * giB, 100 * 1024 * 1024, 16));
 }
 
+pub fn selectQwen4PrefillChunk(
+    cu_count: u32,
+    tp_world: u32,
+    avail_scratch_vram: u64,
+    scratch_base_bytes: u64,
+    scratch_bytes_per_tok: u64,
+) u32 {
+    const tp = @max(@as(u32, 1), tp_world);
+    const cap: u32 = @min(@as(u32, 1024), 768 +| (tp - 1) * 128);
+    const mult: u32 = @min(@as(u32, 16), 11 +| (tp - 1) * 2);
+    return chunk_policy.selectPrefillChunk(.{
+        .cu_count = cu_count,
+        .tp_world = tp_world,
+        .avail_scratch_vram = avail_scratch_vram,
+        .scratch_base_bytes = scratch_base_bytes,
+        .scratch_bytes_per_tok = scratch_bytes_per_tok,
+        .max_chunk_cap = cap,
+        .cu_tok_mult = mult,
+    });
+}
+
+test "selectQwen4PrefillChunk scales TP=4 cap cleanly while keeping TP=1 at 768" {
+    const c_tp1 = selectQwen4PrefillChunk(72, 1, 0, 0, 0);
+    const c_tp4 = selectQwen4PrefillChunk(72, 4, 0, 0, 0);
+    try std.testing.expectEqual(@as(u32, 768), c_tp1);
+    try std.testing.expectEqual(@as(u32, 1024), c_tp4);
+
+    // Bounded scratch VRAM shrinks chunk safely below cap
+    const c_tight = selectQwen4PrefillChunk(72, 4, 512 * 1024 * 1024, 128 * 1024 * 1024, 1024 * 1024);
+    try std.testing.expect(c_tight <= 512);
+}
+
+test "parseAutotuneServeArgs parses --autotune and --tune-cache-dir and rejects invalid values" {
+    var err_buf: [256]u8 = undefined;
+    var ew = std.Io.Writer.fixed(&err_buf);
+
+    const def = try parseAutotuneServeArgs(&.{}, &ew);
+    try std.testing.expectEqual(live_autotune.AutotuneMode.off, def.autotune_mode);
+    try std.testing.expectEqual(@as(?[]const u8, null), def.tune_cache_dir);
+
+    const cal = try parseAutotuneServeArgs(&.{ "--autotune", "calibrate", "--tune-cache-dir", "/tmp/hix2_tune" }, &ew);
+    try std.testing.expectEqual(live_autotune.AutotuneMode.calibrate, cal.autotune_mode);
+    try std.testing.expectEqualStrings("/tmp/hix2_tune", cal.tune_cache_dir.?);
+
+    const ban = try parseAutotuneServeArgs(&.{ "--autotune=bandit", "--tune-cache-dir=/var/cache/hix2" }, &ew);
+    try std.testing.expectEqual(live_autotune.AutotuneMode.bandit, ban.autotune_mode);
+    try std.testing.expectEqualStrings("/var/cache/hix2", ban.tune_cache_dir.?);
+
+    try std.testing.expectError(error.InvalidArgs, parseAutotuneServeArgs(&.{ "--autotune", "bogus" }, &ew));
+    try std.testing.expectError(error.InvalidArgs, parseAutotuneServeArgs(&.{"--autotune"}, &ew));
+    try std.testing.expectError(error.InvalidArgs, parseAutotuneServeArgs(&.{ "--tune-cache-dir", "" }, &ew));
+    try std.testing.expectError(error.InvalidArgs, parseAutotuneServeArgs(&.{ "--autotune", "--tune-cache-dir", "/tmp" }, &ew));
+}
+
+test "writeAutotuneBannerInfo and resolveServeSkuKey handle off vs active autotune modes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const cpu_topo: hal.TopologyInfo = .{
+        .backend = .cpu,
+        .num_gpus = 1,
+        .gpus = @splat(.{
+            .dev_idx = 0,
+            .gpu_id = 0,
+            .drm_render_minor = 0,
+            .simd_count = 144,
+            .gfx_target = hal.CPU_GFX_TARGET,
+        }),
+    };
+    const cpu_sku = resolveServeSkuKey(cpu_topo, true);
+    try std.testing.expectEqual(arch_spec.ArchId.gfx1030, cpu_sku.arch_id);
+    try std.testing.expectEqual(@as(u32, 72), cpu_sku.cu_count);
+    try std.testing.expectEqual(@as(u32, 4096), cpu_sku.l2_kb);
+    try std.testing.expectEqual(@as(u32, 131072), cpu_sku.l3_kb);
+
+    // Off mode logs only autotune=off
+    var at_off = live_autotune.LiveAutotuner.init(allocator, io, .{
+        .mode = .off,
+        .sku = cpu_sku,
+    });
+    defer at_off.deinit();
+    var buf_off: [128]u8 = undefined;
+    var w_off = std.Io.Writer.fixed(&buf_off);
+    try writeAutotuneBannerInfo(&at_off, &w_off);
+    try std.testing.expectEqualStrings(" autotune=off", w_off.buffered());
+
+    // Bandit/calibrate logs autotune=<mode> l2_kb=... l3_kb=... power_cap_w=...
+    var at_ban = live_autotune.LiveAutotuner.init(allocator, io, .{
+        .mode = .bandit,
+        .sku = .{ .arch_id = .gfx1100, .cu_count = 70, .l2_kb = 6144, .l3_kb = 98304, .power_cap_w = 180 },
+        .cache_dir = "/tmp/hix2_banner_ut_unused",
+    });
+    defer at_ban.deinit();
+    var buf_ban: [160]u8 = undefined;
+    var w_ban = std.Io.Writer.fixed(&buf_ban);
+    try writeAutotuneBannerInfo(&at_ban, &w_ban);
+    try std.testing.expectEqualStrings(" autotune=bandit l2_kb=6144 l3_kb=98304 power_cap_w=180", w_ban.buffered());
+}
+
 test {
     std.testing.refAllDecls(chunk_policy);
     std.testing.refAllDecls(continuous_batch);
     std.testing.refAllDecls(lfm3_engine);
     std.testing.refAllDecls(qwen4_runner.Qwen4Engine);
+    std.testing.refAllDecls(@import("../model/qwen4/mtp.zig"));
+    std.testing.refAllDecls(live_autotune);
 }

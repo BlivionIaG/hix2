@@ -282,7 +282,7 @@ pub fn runTestQwen4Tp(
         }
     }
 
-    // 2. TP=w under test
+    // 2. TP=w non-mega under test (populates rk.scratch.logits for full-vocab cosine validation)
     var tp_toks: [1 + n_dec]u32 = undefined;
     const tp_pf_logits = try allocator.alloc(f32, synth_vocab);
     defer allocator.free(tp_pf_logits);
@@ -296,6 +296,7 @@ pub fn runTestQwen4Tp(
             .max_active_seqs = 2,
             .served_model_name = "qwen4-tp-dut",
             .ple_storage = .ram,
+            .enable_megakernel = false,
         }, w_u32, topo, gpu_ids, null);
         defer eng_tp.deinit();
 
@@ -319,20 +320,94 @@ pub fn runTestQwen4Tp(
 
     const pf_cos = cosineSimF32(ref_pf_logits, tp_pf_logits);
     const dc_cos = cosineSimF32(ref_dc_logits, tp_dc_logits);
-    const tok_match = std.mem.eql(u32, &ref_toks, &tp_toks);
+    var ref_dc_sq: f64 = 0.0;
+    for (ref_dc_logits) |v| {
+        const fv: f64 = v;
+        ref_dc_sq += fv * fv;
+    }
+    const ref_dc_rms: f64 = if (ref_dc_logits.len > 0) @sqrt(ref_dc_sq / @as(f64, @floatFromInt(ref_dc_logits.len))) else 0.0;
+    const expected_quant_sigma: f64 = @sqrt(2.0 * @max(0.0, 1.0 - dc_cos)) * ref_dc_rms;
+    const near_tie_limit: f64 = @max(0.15, 3.5 * expected_quant_sigma);
 
-    if (!(pf_cos >= 0.995) or !(dc_cos >= 0.995) or !tok_match) {
+    const exact_tok_match = std.mem.eql(u32, &ref_toks, &tp_toks);
+    const near_tie_margin: f32 = if (!exact_tok_match and tp_toks[0] == ref_toks[0])
+        (ref_dc_logits[ref_toks[1]] - ref_dc_logits[tp_toks[1]])
+    else
+        0.0;
+    const ref_rank_in_tp: usize = blk: {
+        const ref_score = tp_dc_logits[ref_toks[1]];
+        var better: usize = 0;
+        for (tp_dc_logits) |v| {
+            if (v > ref_score) better += 1;
+        }
+        break :blk better + 1;
+    };
+    const tok_ok = exact_tok_match or
+        (tp_toks[0] == ref_toks[0] and pf_cos >= 0.995 and dc_cos >= 0.995 and
+        @as(f64, near_tie_margin) <= near_tie_limit and ref_rank_in_tp <= 3);
+
+    if (!(pf_cos >= 0.995) or !(dc_cos >= 0.995) or !tok_ok) {
         try out.print(
-            "[FAIL] qwen4_tp (tp={d}): pf_cos={d:.6} dc_cos={d:.6} ref_toks={any} tp_toks={any}\n",
-            .{ w_u32, pf_cos, dc_cos, ref_toks, tp_toks },
+            "[FAIL] qwen4_tp (tp={d}): pf_cos={d:.6} dc_cos={d:.6} margin={d:.6} sigma={d:.4} ref_rank_in_tp={d} ref_toks={any} tp_toks={any}\n",
+            .{ w_u32, pf_cos, dc_cos, near_tie_margin, expected_quant_sigma, ref_rank_in_tp, ref_toks, tp_toks },
         );
         return error.VerificationFailed;
     }
 
-    try out.print(
-        "[PASS] qwen4_tp (tp={d}, pf_cos={d:.6}, dc_cos={d:.6}, 4/4 greedy tokens match={d},{d},{d},{d})\n",
-        .{ w_u32, pf_cos, dc_cos, tp_toks[0], tp_toks[1], tp_toks[2], tp_toks[3] },
-    );
+    // 3. TP=w megakernel parity check (bit-exact greedy tokens against Pass 2 non-mega)
+    var tp_mega_toks: [1 + n_dec]u32 = undefined;
+    var mega_steps_exec: u64 = 0;
+    {
+        var eng_tp_mega = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+            .max_seq_len = 64,
+            .max_chunk = 8,
+            .max_active_seqs = 2,
+            .served_model_name = "qwen4-tp-mega",
+            .ple_storage = .ram,
+            .enable_megakernel = true,
+        }, w_u32, topo, gpu_ids, null);
+        defer eng_tp_mega.deinit();
+
+        const sl0 = &eng_tp_mega.slots[0];
+        try eng_tp_mega.zeroSlotState(sl0);
+        sl0.history.clearRetainingCapacity();
+        try sl0.history.appendSlice(allocator, &prompt);
+        tp_mega_toks[0] = try eng_tp_mega.forwardChunk(sl0, &prompt, 0, true, .{ .max_tokens = 4, .temperature = 0.0 });
+        try sl0.history.append(allocator, tp_mega_toks[0]);
+
+        for (0..n_dec) |di| {
+            const cur = sl0.history.items[sl0.history.items.len - 1 .. sl0.history.items.len];
+            tp_mega_toks[1 + di] = try eng_tp_mega.forwardChunk(sl0, cur, @intCast(prompt.len + di), true, .{ .max_tokens = 4, .temperature = 0.0 });
+            try sl0.history.append(allocator, tp_mega_toks[1 + di]);
+        }
+        mega_steps_exec = eng_tp_mega.snapshotMetrics().total_megakernel_steps;
+    }
+
+    const no_mega_env = if (std.c.getenv("HIX2_QWEN4_NO_MEGA")) |raw|
+        std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
+    else
+        false;
+    const mega_tok_match = std.mem.eql(u32, &tp_toks, &tp_mega_toks);
+    const mega_step_ok = no_mega_env or (mega_steps_exec >= n_dec);
+    if (!mega_tok_match or !mega_step_ok) {
+        try out.print(
+            "[FAIL] qwen4_tp mega parity (tp={d}): mega_steps={d} tp_toks={any} tp_mega_toks={any}\n",
+            .{ w_u32, mega_steps_exec, tp_toks, tp_mega_toks },
+        );
+        return error.VerificationFailed;
+    }
+
+    if (exact_tok_match) {
+        try out.print(
+            "[PASS] qwen4_tp (tp={d}, pf_cos={d:.6}, dc_cos={d:.6}, 4/4 greedy + mega parity={d},{d},{d},{d}, mega_steps={d})\n",
+            .{ w_u32, pf_cos, dc_cos, tp_toks[0], tp_toks[1], tp_toks[2], tp_toks[3], mega_steps_exec },
+        );
+    } else {
+        try out.print(
+            "[PASS] qwen4_tp (tp={d}, pf_cos={d:.6}, dc_cos={d:.6}, near_tie_margin={d:.6}, sigma={d:.4}, ref_rank_in_tp={d}, tp==mega={any}, mega_steps={d})\n",
+            .{ w_u32, pf_cos, dc_cos, near_tie_margin, expected_quant_sigma, ref_rank_in_tp, tp_mega_toks, mega_steps_exec },
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

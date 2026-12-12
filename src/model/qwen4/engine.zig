@@ -11,6 +11,7 @@ const api = @import("../../server/openai_anthropic.zig");
 const vcn = @import("../../hal/vcn.zig");
 const vcn_pool_mod = @import("../vcn_vision_pool.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
+const model_config = @import("../../loader/model_config.zig");
 const qwen4_cfg = @import("config.zig");
 const ngram = @import("ngram.zig");
 const megakernel = @import("megakernel.zig");
@@ -82,6 +83,8 @@ pub const Qwen4Engine = struct {
     disk_ple_reader: ?ngram.DiskPleReader = null,
     mega_worker: ?megakernel.Qwen4MegaWorker = null,
     verify_mega_worker: ?megakernel.Qwen4VerifyMegaWorker = null,
+    peer_mega_workers: [abi.HIX2_TP_MAX_WORLD - 1]?megakernel.Qwen4MegaWorker = @splat(null),
+    peer_verify_mega_workers: [abi.HIX2_TP_MAX_WORLD - 1]?megakernel.Qwen4VerifyMegaWorker = @splat(null),
     vision: ?vision_mod.Qwen4Vision = null,
     vcn_ctx: ?vcn.VcnContext = null,
     vcn_pool: ?vcn_pool_mod.VcnVisionPool = null,
@@ -123,6 +126,55 @@ pub const Qwen4Engine = struct {
     dflash2_target_layers: [16]u32 = @splat(0),
     dflash2_aux_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
     prof: ?*prof_mod.ProfSession = null,
+    prof_mem_sync_countdown: u32 = 0,
+
+    pub const MEGA_SUPPORTS_TP: bool =
+        @hasDecl(megakernel, "SUPPORTS_TP") or
+        @hasField(megakernel.BuildConfig, "tp_world");
+    pub const MEGA_SUPPORTS_HI2_V6: bool =
+        @hasDecl(megakernel, "SUPPORTS_HI2_V6") or
+        @hasField(megakernel.BuildConfig, "quant_format") or
+        @hasField(megakernel.BuildConfig, "is_v6") or
+        @hasField(megakernel.LayerBuildInput, "is_v6");
+
+    pub fn supportsQuantForMegakernel(mc: *const model_config.ModelConfig) bool {
+        if (mc.quant_format == .hi2_v5_0) return true;
+        if (MEGA_SUPPORTS_HI2_V6 and mc.quant_format.isHi2V6()) return true;
+        return false;
+    }
+
+    pub fn megaWorkerAt(self: *Qwen4Engine, r: usize) *megakernel.Qwen4MegaWorker {
+        return if (r == 0) &(self.mega_worker.?) else &(self.peer_mega_workers[r - 1].?);
+    }
+
+    pub fn verifyMegaWorkerAt(self: *Qwen4Engine, r: usize) *megakernel.Qwen4VerifyMegaWorker {
+        return if (r == 0) &(self.verify_mega_worker.?) else &(self.peer_verify_mega_workers[r - 1].?);
+    }
+
+    pub fn supportsMegakernelModel(self: *const Qwen4Engine) bool {
+        const top_k_cap: u32 = if (MEGA_SUPPORTS_HI2_V6) 16 else 8;
+        return self.cfg.enable_megakernel and
+            (self.tp_world == 1 or (MEGA_SUPPORTS_TP and self.tp_group != null)) and
+            supportsQuantForMegakernel(&self.w.mc) and
+            self.w.mc.num_experts_per_tok <= top_k_cap and
+            self.w.expert_pager == null and
+            self.qsa_ws == null and
+            self.cfg.qsa_ws_indexer_budget_override == 0;
+    }
+
+    pub fn supportsDecodeMegakernel(self: *const Qwen4Engine) bool {
+        return self.mega_worker != null and self.supportsMegakernelModel();
+    }
+
+    pub fn supportsVerifyMegakernelForSlot(self: *const Qwen4Engine, sl: *const types.Qwen4SeqSlot, m_tokens: usize) bool {
+        return self.verify_mega_worker != null and
+            self.supportsMegakernelModel() and
+            self.cfg.max_chunk >= m_tokens and
+            m_tokens <= abi.HIX2_QWEN4_VERIFY_MAX_M and
+            sl.mrope_pos.len == 0 and
+            sl.vis_emb.len == 0 and
+            sl.rope_delta == 0;
+    }
 
     pub fn stepTokIdsVa(self: *const Qwen4Engine, r: usize, io_slot: u8, rk: weights.Qwen4RankView) u64 {
         if (self.step_io_bufs[r]) |b| {
@@ -278,15 +330,17 @@ pub const Qwen4Engine = struct {
         }
         const simd_cnt = device.simdCount(0);
         const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
+        const fast_path_max_m: u32 = if (tp_world >= 4) 256 else if (tp_world >= 2) 192 else 128;
+        const target_mixed_itl_ms: f64 = if (tp_world >= 2) 55.0 else 78.0;
         const mixed_policy = chunk_policy.MixedBatchPolicy.init(.{
             .cu_count = cu_count,
             .tp_world = tp_world,
             .tile_bm = 32,
             .min_fast_m = 64,
-            .init_fast_m = 128,
-            .fast_path_max_m = 128,
+            .init_fast_m = @min(fast_path_max_m, 128),
+            .fast_path_max_m = fast_path_max_m,
             .max_chunk = eff_cfg.max_chunk,
-            .target_mixed_itl_ms = 78.0,
+            .target_mixed_itl_ms = target_mixed_itl_ms,
         });
         var mixed_override: u32 = if (eff_cfg.mixed_prefill_chunk > 0)
             @min(@max(eff_cfg.mixed_prefill_chunk, 1), eff_cfg.max_chunk)
@@ -495,7 +549,7 @@ pub const Qwen4Engine = struct {
                 else
                     null;
                 defer if (kv_dp_r) |p| allocator.free(p);
-                var cfg_r = cfg;
+                var cfg_r = eff_cfg;
                 if (moe_dp_r) |p| cfg_r.moe_offload_disk_path = p;
                 if (kv_dp_r) |p| cfg_r.kv_offload_disk_path = p;
 
@@ -650,15 +704,8 @@ pub const Qwen4Engine = struct {
         }
         errdefer if (eng.dflash2) |*df| df.deinit(eng.device);
         errdefer if (eng.mtp) |*mt| mt.deinit(eng.device);
-        if (tp_world == 1 and
-            eff_cfg.enable_megakernel and
-            mc.quant_format == .hi2_v5_0 and
-            eng.w.expert_pager == null and
-            eng.qsa_ws == null and
-            eff_cfg.qsa_ws_indexer_budget_override == 0)
-        {
-            errdefer if (eng.mega_worker) |*mw| mw.deinit(true);
-            errdefer if (eng.verify_mega_worker) |*vmw| vmw.deinit(true);
+        if (eng.supportsMegakernelModel()) {
+            errdefer eng.deinitMegaWorkers(true);
             try eng.initMegaWorker();
         }
         const prof_mode = prof_mod.parseProfModeEnv();
@@ -673,229 +720,332 @@ pub const Qwen4Engine = struct {
 
     fn initMegaWorker(self: *Qwen4Engine) !void {
         const mc = &self.w.mc;
+        const w: usize = @intCast(self.tp_world);
         const num_layers = self.w.layers.len;
         const max_s = self.slots.len;
 
         const layers_in = try self.allocator.alloc(megakernel.LayerBuildInput, num_layers);
         defer self.allocator.free(layers_in);
-        for (self.w.layers, 0..) |*lw, l| {
-            const ple_in: ?megakernel.PleLayerInput = if (lw.ple) |*pw| .{
-                .ple_idx = @intCast(lw.ple_idx),
-                .key_proj_va = pw.key_proj.va,
-                .value_proj_va = pw.value_proj.va,
-                .norm_key_va = pw.norm_key.va,
-                .norm_query_va = pw.norm_query.va,
-                .norm_conv_va = pw.norm_conv.va,
-                .conv1d_va = pw.conv1d.va,
-            } else null;
-            const attn_in: megakernel.AttnInput = switch (lw.attn) {
-                .gdn => |*gw| .{ .gdn = .{
-                    .qkv_descs_va = gw.qkv.descs.va,
-                    .z_descs_va = gw.z.descs.va,
-                    .out_descs_va = gw.out.descs.va,
-                    .in_proj_a_va = gw.in_proj_a.va,
-                    .in_proj_b_va = gw.in_proj_b.va,
-                    .conv1d_va = gw.conv1d.va,
-                    .a_log_va = gw.a_log.va,
-                    .dt_bias_va = gw.dt_bias.va,
-                    .norm_va = gw.norm.va,
-                } },
-                .qsa => |*qw| .{ .qsa = .{
-                    .q_descs_va = qw.q.descs.va,
-                    .k_descs_va = qw.k.descs.va,
-                    .v_descs_va = qw.v.descs.va,
-                    .o_descs_va = qw.o.descs.va,
-                    .q_norm_va = qw.q_norm.va,
-                    .k_norm_va = qw.k_norm.va,
-                    .idx_qk_va = qw.idx_qk.va,
-                    .idx_q_ln_va = qw.idx_q_ln.va,
-                    .idx_k_ln_va = qw.idx_k_ln.va,
-                    .kv_pool_va = if (self.kv_pager) |*kp| kp.kv_pool_slices[lw.sub_idx].va else 0,
-                } },
-            };
-            layers_in[l] = .{
-                .ple = ple_in,
-                .sub_idx = @intCast(lw.sub_idx),
-                .attn_hc = .{
-                    .norm_va = lw.attn_hc.norm.va,
-                    .down_va = lw.attn_hc.down.va,
-                    .up_va = lw.attn_hc.up.va,
-                    .inj_va = lw.attn_hc.inj.va,
-                },
-                .mlp_hc = .{
-                    .norm_va = lw.mlp_hc.norm.va,
-                    .down_va = lw.mlp_hc.down.va,
-                    .up_va = lw.mlp_hc.up.va,
-                    .inj_va = lw.mlp_hc.inj.va,
-                },
-                .attn = attn_in,
-                .moe = .{
-                    .gate_va = lw.moe.gate.va,
-                    .w13_descs_va = lw.moe.w13.descs.va,
-                    .w2_descs_va = lw.moe.w2.descs.va,
-                    .w13_needs_pair_quant = lw.moe.w13.needs_pair_quant,
-                    .sh_gate_w_va = lw.moe.sh_gate_w.va,
-                    .sh_gate_descs_va = lw.moe.sh_gate.descs.va,
-                    .sh_up_descs_va = lw.moe.sh_up.descs.va,
-                    .sh_down_descs_va = lw.moe.sh_down.descs.va,
-                },
-            };
-        }
-
         const sls_in = try self.allocator.alloc(megakernel.SlotLayerStateInput, max_s * num_layers);
         defer self.allocator.free(sls_in);
-        for (self.slots, 0..) |*sl, si| {
-            for (self.w.layers, 0..) |*lw, l| {
-                const is_qsa = (lw.attn == .qsa);
-                const bt_va: u64 = if (is_qsa) blk: {
-                    if (self.kv_pager) |*kp| {
-                        const max_blks: u64 = kp.maxLogicalBlocksForLayer(lw.sub_idx);
-                        break :blk kp.block_table_slices[lw.sub_idx].va + @as(u64, sl.slot_idx) * max_blks * 4;
-                    }
-                    break :blk 0;
-                } else 0;
-                sls_in[si * num_layers + l] = .{
-                    .ple_conv_state_va = if (lw.ple != null) sl.ple_conv_state[lw.ple_idx].va else 0,
-                    .gdn_conv_state_va = if (!is_qsa) sl.gdn_conv_state[lw.sub_idx].va else 0,
-                    .gdn_rec_state_va = if (!is_qsa) sl.gdn_rec_state[lw.sub_idx].va else 0,
-                    .qsa_block_table_va = bt_va,
-                    .qsa_idx_k_ring_va = if (is_qsa) sl.qsa_idx_k_ring[lw.sub_idx].va else 0,
-                    .qsa_idx_k_comp_va = if (is_qsa) sl.qsa_idx_k_comp[lw.sub_idx].va else 0,
-                };
-            }
-        }
-
-        const ple_sig_vas = try self.allocator.alloc(u64, self.ple_worker.ple_ready_sigs.len);
+        const ple_sig_vas = try self.allocator.alloc(u64, self.w.num_ple_layers);
         defer self.allocator.free(ple_sig_vas);
-        for (self.ple_worker.ple_ready_sigs, 0..) |s, i| {
-            ple_sig_vas[i] = s.valueVa();
-        }
 
         const ple_e_stride: u64 = @intCast(types.pleEStrideBytes(1, mc.ple_embed_dim));
         const mega_prof = if (std.c.getenv("HIX2_QWEN4_MEGA_PROFILE")) |raw|
             std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
         else
             false;
-        const mega_k = if (mega_prof) self.k.decode_megakernel_prof else self.k.decode_megakernel;
-        const scratch_in = megakernel.ScratchBuildInput{
-            .x_va = self.scratch.x.va,
-            .s_va = self.scratch.s.va,
-            .s_hat_va = self.scratch.s_hat.va,
-            .hc_u_va = self.scratch.hc_u.va,
-            .hc_inj_va = self.scratch.hc_inj.va,
-            .blk_in_va = self.scratch.blk_in.va,
-            .sub_out_va = self.scratch.sub_out.va,
-            .ple_e_va = self.scratch.ple_e.va,
-            .ple_key_va = self.scratch.ple_key.va,
-            .ple_val_va = self.scratch.ple_val.va,
-            .ple_gated_va = self.scratch.ple_gated.va,
-            .ple_conv_in_va = self.scratch.ple_conv_in.va,
-            .gdn_qkv_va = self.scratch.gdn_qkv.va,
-            .gdn_z_va = self.scratch.gdn_z.va,
-            .gdn_a_va = self.scratch.gdn_a.va,
-            .gdn_b_va = self.scratch.gdn_b.va,
-            .gdn_y_raw_va = self.scratch.gdn_y_raw.va,
-            .gdn_out_va = self.scratch.gdn_out.va,
-            .qsa_q_gate_va = self.scratch.qsa_q_gate.va,
-            .qsa_k_va = self.scratch.qsa_k.va,
-            .qsa_v_va = self.scratch.qsa_v.va,
-            .qsa_q_va = self.scratch.qsa_q.va,
-            .qsa_gate_va = self.scratch.qsa_gate.va,
-            .qsa_idx_qk_va = self.scratch.qsa_idx_qk.va,
-            .qsa_idx_q_va = self.scratch.qsa_idx_q.va,
-            .qsa_scores_va = self.scratch.qsa_scores.va,
-            .qsa_sel_blocks_va = self.scratch.qsa_sel_blocks.va,
-            .qsa_sel_counts_va = self.scratch.qsa_sel_counts.va,
-            .qsa_split_ml_va = self.scratch.qsa_split_ml.va,
-            .qsa_split_acc_va = self.scratch.qsa_split_acc.va,
-            .qsa_attn_out_va = self.scratch.qsa_attn_out.va,
-            .router_ids_va = self.scratch.rids.va,
-            .router_wts_va = self.scratch.rwts.va,
-            .x_i8_va = self.scratch.x_i8.va,
-            .x_sc_va = self.scratch.x_sc.va,
-            .aux_x_i8_0_va = self.scratch.aux_x_i8_0.va,
-            .aux_x_i8_1_va = self.scratch.aux_x_i8_1.va,
-            .aux_x_sc_0_va = self.scratch.aux_x_sc_0.va,
-            .aux_x_sc_1_va = self.scratch.aux_x_sc_1.va,
-            .sh_x_i8_va = self.scratch.sh_x_i8.va,
-            .sh_x_sc_va = self.scratch.sh_x_sc.va,
-            .gu_va = self.scratch.gu.va,
-            .r_out_va = self.scratch.r_out.va,
-            .sh_gu_va = self.scratch.sh_gu.va,
-            .sh_out_va = self.scratch.sh_out.va,
-            .final_h_va = self.scratch.final_h.va,
-            .logits_va = self.scratch.logits.va,
-        };
-        self.mega_worker = try megakernel.Qwen4MegaWorker.init(
-            self.allocator,
-            self.device,
-            self.q,
-            self.weightsMemKind(),
-            mega_k,
-            .{
-                .mc = mc,
-                .max_seq_len = self.cfg.max_seq_len,
-                .max_active_seqs = @intCast(max_s),
-                .num_ple_layers = @intCast(self.w.num_ple_layers),
-                .ple_e_stride_bytes = ple_e_stride,
-                .use_async_ple = self.ple_worker.use_async,
-                .ple_stage_buf_vas = .{ self.ple_worker.ple_stage_bufs[0].va, self.ple_worker.ple_stage_bufs[1].va },
-                .ple_ready_sig_vas = ple_sig_vas,
-                .embed_row_i8_va = self.w.embed_row_i8.va,
-                .embed_row_scale_va = self.w.embed_row_scale.va,
-                .final_hc_norm_va = self.w.final_hc_norm.va,
-                .final_hc_down_va = self.w.final_hc_down.va,
-                .final_hc_up_va = self.w.final_hc_up.va,
-                .lm_head_descs_va = self.w.lm_head.descs.va,
-                .layers = layers_in,
-                .slot_layer_states = sls_in,
-                .scratch = scratch_in,
-            },
-        );
-        errdefer if (self.mega_worker) |*mw| {
-            mw.deinit(true);
-            self.mega_worker = null;
-        };
-        if (self.mtp) |*mt| {
-            if (self.cfg.max_chunk >= abi.HIX2_QWEN4_VERIFY_MAX_M) {
-                const rr0 = &mt.ranks[0];
-                const b1_sls = try self.allocator.alloc(megakernel.SlotLayerStateInput, max_s * num_layers);
-                defer self.allocator.free(b1_sls);
-                const b2_sls = try self.allocator.alloc(megakernel.SlotLayerStateInput, max_s * num_layers);
-                defer self.allocator.free(b2_sls);
-                const b3_sls = try self.allocator.alloc(megakernel.SlotLayerStateInput, max_s * num_layers);
-                defer self.allocator.free(b3_sls);
-                rr0.populateVerifyBankLayerStates(self.slots, self.w.layers, 1, &self.kv_pager, b1_sls);
-                rr0.populateVerifyBankLayerStates(self.slots, self.w.layers, 2, &self.kv_pager, b2_sls);
-                rr0.populateVerifyBankLayerStates(self.slots, self.w.layers, 3, &self.kv_pager, b3_sls);
-                self.verify_mega_worker = try megakernel.Qwen4VerifyMegaWorker.init(
-                    self.allocator,
-                    self.device,
-                    self.q,
-                    self.weightsMemKind(),
-                    self.k.verify_megakernel,
-                    .{
-                        .mc = mc,
-                        .max_seq_len = self.cfg.max_seq_len,
-                        .max_active_seqs = @intCast(max_s),
-                        .num_ple_layers = @intCast(self.w.num_ple_layers),
-                        .ple_e_stride_bytes = ple_e_stride,
-                        .use_async_ple = self.ple_worker.use_async,
-                        .ple_stage_buf_vas = .{ self.ple_worker.ple_stage_bufs[0].va, self.ple_worker.ple_stage_bufs[1].va },
-                        .ple_ready_sig_vas = ple_sig_vas,
-                        .embed_row_i8_va = self.w.embed_row_i8.va,
-                        .embed_row_scale_va = self.w.embed_row_scale.va,
-                        .final_hc_norm_va = self.w.final_hc_norm.va,
-                        .final_hc_down_va = self.w.final_hc_down.va,
-                        .final_hc_up_va = self.w.final_hc_up.va,
-                        .lm_head_descs_va = self.w.lm_head.descs.va,
-                        .layers = layers_in,
-                        .bank_slot_layer_states = .{ sls_in, b1_sls, b2_sls, b3_sls },
-                        .scratch = scratch_in,
-                        .verify_final_h_va = rr0.verify_final_h.va,
-                        .verify_logits_va = rr0.verify_logits.va,
+        const is_v6 = mc.quant_format.isHi2V6();
+        const is_tp = (self.tp_world > 1);
+        errdefer self.deinitMegaWorkers(true);
+
+        for (0..w) |r| {
+            const rk = self.rankAt(r);
+            const sh = rk.w.sh;
+            for (rk.w.layers, 0..) |*lw, l| {
+                const ple_in: ?megakernel.PleLayerInput = if (lw.ple) |*pw| .{
+                    .ple_idx = @intCast(lw.ple_idx),
+                    .key_proj_va = pw.key_proj.va,
+                    .value_proj_va = pw.value_proj.va,
+                    .norm_key_va = pw.norm_key.va,
+                    .norm_query_va = pw.norm_query.va,
+                    .norm_conv_va = pw.norm_conv.va,
+                    .conv1d_va = pw.conv1d.va,
+                } else null;
+                const attn_in: megakernel.AttnInput = switch (lw.attn) {
+                    .gdn => |*gw| .{ .gdn = .{
+                        .qkv_descs_va = gw.qkv.descs.va,
+                        .z_descs_va = gw.z.descs.va,
+                        .out_descs_va = gw.out.descs.va,
+                        .in_proj_a_va = gw.in_proj_a.va,
+                        .in_proj_b_va = gw.in_proj_b.va,
+                        .conv1d_va = gw.conv1d.va,
+                        .a_log_va = gw.a_log.va,
+                        .dt_bias_va = gw.dt_bias.va,
+                        .norm_va = gw.norm.va,
+                    } },
+                    .qsa => |*qw| .{ .qsa = .{
+                        .q_descs_va = qw.q.descs.va,
+                        .k_descs_va = qw.k.descs.va,
+                        .v_descs_va = qw.v.descs.va,
+                        .o_descs_va = qw.o.descs.va,
+                        .q_norm_va = qw.q_norm.va,
+                        .k_norm_va = qw.k_norm.va,
+                        .idx_qk_va = qw.idx_qk.va,
+                        .idx_q_ln_va = qw.idx_q_ln.va,
+                        .idx_k_ln_va = qw.idx_k_ln.va,
+                        .kv_pool_va = if (rk.kv_pager.*) |*kp| kp.kv_pool_slices[lw.sub_idx].va else 0,
+                    } },
+                };
+                layers_in[l] = .{
+                    .ple = ple_in,
+                    .sub_idx = @intCast(lw.sub_idx),
+                    .attn_hc = .{
+                        .norm_va = lw.attn_hc.norm.va,
+                        .down_va = lw.attn_hc.down.va,
+                        .up_va = lw.attn_hc.up.va,
+                        .inj_va = lw.attn_hc.inj.va,
                     },
-                );
+                    .mlp_hc = .{
+                        .norm_va = lw.mlp_hc.norm.va,
+                        .down_va = lw.mlp_hc.down.va,
+                        .up_va = lw.mlp_hc.up.va,
+                        .inj_va = lw.mlp_hc.inj.va,
+                    },
+                    .attn = attn_in,
+                    .moe = .{
+                        .gate_va = lw.moe.gate.va,
+                        .w13_descs_va = lw.moe.w13.descs.va,
+                        .w2_descs_va = lw.moe.w2.descs.va,
+                        .w13_needs_pair_quant = lw.moe.w13.needs_pair_quant,
+                        .w13_part_off = lw.moe.w13_part_off,
+                        .sh_gate_w_va = lw.moe.sh_gate_w.va,
+                        .sh_gate_descs_va = lw.moe.sh_gate.descs.va,
+                        .sh_up_descs_va = lw.moe.sh_up.descs.va,
+                        .sh_down_descs_va = lw.moe.sh_down.descs.va,
+                    },
+                };
+            }
+
+            for (rk.slots, 0..) |*sl, si| {
+                for (rk.w.layers, 0..) |*lw, l| {
+                    const is_qsa = (lw.attn == .qsa);
+                    const bt_va: u64 = if (is_qsa) blk: {
+                        if (rk.kv_pager.*) |*kp| {
+                            const max_blks: u64 = kp.maxLogicalBlocksForLayer(lw.sub_idx);
+                            break :blk kp.block_table_slices[lw.sub_idx].va + @as(u64, sl.slot_idx) * max_blks * 4;
+                        }
+                        break :blk 0;
+                    } else 0;
+                    sls_in[si * num_layers + l] = .{
+                        .ple_conv_state_va = if (lw.ple != null) sl.ple_conv_state[lw.ple_idx].va else 0,
+                        .gdn_conv_state_va = if (!is_qsa) sl.gdn_conv_state[lw.sub_idx].va else 0,
+                        .gdn_rec_state_va = if (!is_qsa) sl.gdn_rec_state[lw.sub_idx].va else 0,
+                        .qsa_block_table_va = bt_va,
+                        .qsa_idx_k_ring_va = if (is_qsa) sl.qsa_idx_k_ring[lw.sub_idx].va else 0,
+                        .qsa_idx_k_comp_va = if (is_qsa) sl.qsa_idx_k_comp[lw.sub_idx].va else 0,
+                    };
+                }
+            }
+
+            for (0..self.w.num_ple_layers) |ple_i| {
+                ple_sig_vas[ple_i] = if (self.ple_worker.use_async)
+                    self.ple_worker.pleSig(r, ple_i).valueVa()
+                else
+                    0;
+            }
+            const ple_stage_vas_r: [2]u64 = if (self.ple_worker.use_async)
+                self.ple_worker.ple_stage_vas[r]
+            else
+                .{ 0, 0 };
+            const p2p_va: u64 = if (self.tp_group) |*tg| tg.state_vas[r] else 0;
+
+            const mega_k = if (is_tp)
+                (if (is_v6)
+                    (if (mega_prof) rk.k.decode_megakernel_v6_tp_prof else rk.k.decode_megakernel_v6_tp)
+                else
+                    rk.k.decode_megakernel_tp)
+            else if (is_v6)
+                rk.k.decode_megakernel_v6
+            else if (mega_prof)
+                rk.k.decode_megakernel_prof
+            else
+                rk.k.decode_megakernel;
+
+            const scratch_in = megakernel.ScratchBuildInput{
+                .x_va = rk.scratch.x.va,
+                .s_va = rk.scratch.s.va,
+                .s_hat_va = rk.scratch.s_hat.va,
+                .hc_u_va = rk.scratch.hc_u.va,
+                .hc_inj_va = rk.scratch.hc_inj.va,
+                .blk_in_va = rk.scratch.blk_in.va,
+                .sub_out_va = rk.scratch.sub_out.va,
+                .ple_e_va = rk.scratch.ple_e.va,
+                .ple_key_va = rk.scratch.ple_key.va,
+                .ple_val_va = rk.scratch.ple_val.va,
+                .ple_gated_va = rk.scratch.ple_gated.va,
+                .ple_conv_in_va = rk.scratch.ple_conv_in.va,
+                .gdn_qkv_va = rk.scratch.gdn_qkv.va,
+                .gdn_z_va = rk.scratch.gdn_z.va,
+                .gdn_a_va = rk.scratch.gdn_a.va,
+                .gdn_b_va = rk.scratch.gdn_b.va,
+                .gdn_y_raw_va = rk.scratch.gdn_y_raw.va,
+                .gdn_out_va = rk.scratch.gdn_out.va,
+                .qsa_q_gate_va = rk.scratch.qsa_q_gate.va,
+                .qsa_k_va = rk.scratch.qsa_k.va,
+                .qsa_v_va = rk.scratch.qsa_v.va,
+                .qsa_q_va = rk.scratch.qsa_q.va,
+                .qsa_gate_va = rk.scratch.qsa_gate.va,
+                .qsa_idx_qk_va = rk.scratch.qsa_idx_qk.va,
+                .qsa_idx_q_va = rk.scratch.qsa_idx_q.va,
+                .qsa_scores_va = rk.scratch.qsa_scores.va,
+                .qsa_sel_blocks_va = rk.scratch.qsa_sel_blocks.va,
+                .qsa_sel_counts_va = rk.scratch.qsa_sel_counts.va,
+                .qsa_split_ml_va = rk.scratch.qsa_split_ml.va,
+                .qsa_split_acc_va = rk.scratch.qsa_split_acc.va,
+                .qsa_attn_out_va = rk.scratch.qsa_attn_out.va,
+                .router_ids_va = rk.scratch.rids.va,
+                .router_wts_va = rk.scratch.rwts.va,
+                .x_i8_va = rk.scratch.x_i8.va,
+                .x_sc_va = rk.scratch.x_sc.va,
+                .aux_x_i8_0_va = rk.scratch.aux_x_i8_0.va,
+                .aux_x_i8_1_va = rk.scratch.aux_x_i8_1.va,
+                .aux_x_sc_0_va = rk.scratch.aux_x_sc_0.va,
+                .aux_x_sc_1_va = rk.scratch.aux_x_sc_1.va,
+                .sh_x_i8_va = rk.scratch.sh_x_i8.va,
+                .sh_x_sc_va = rk.scratch.sh_x_sc.va,
+                .gu_va = rk.scratch.gu.va,
+                .r_out_va = rk.scratch.r_out.va,
+                .sh_gu_va = rk.scratch.sh_gu.va,
+                .sh_out_va = rk.scratch.sh_out.va,
+                .final_h_va = rk.scratch.final_h.va,
+                .logits_va = rk.scratch.logits.va,
+            };
+
+            const mw = try megakernel.Qwen4MegaWorker.init(
+                self.allocator,
+                self.device,
+                rk.q,
+                self.weightsMemKind(),
+                mega_k,
+                .{
+                    .mc = mc,
+                    .max_seq_len = self.cfg.max_seq_len,
+                    .max_active_seqs = @intCast(max_s),
+                    .num_ple_layers = @intCast(self.w.num_ple_layers),
+                    .ple_e_stride_bytes = ple_e_stride,
+                    .use_async_ple = self.ple_worker.use_async,
+                    .ple_stage_buf_vas = ple_stage_vas_r,
+                    .ple_ready_sig_vas = ple_sig_vas,
+                    .embed_row_i8_va = rk.w.embed_row_i8.va,
+                    .embed_row_scale_va = rk.w.embed_row_scale.va,
+                    .final_hc_norm_va = rk.w.final_hc_norm.va,
+                    .final_hc_down_va = rk.w.final_hc_down.va,
+                    .final_hc_up_va = rk.w.final_hc_up.va,
+                    .lm_head_descs_va = rk.w.lm_head.descs.va,
+                    .layers = layers_in,
+                    .slot_layer_states = sls_in,
+                    .scratch = scratch_in,
+                    .is_v6 = is_v6,
+                    .tp_world = self.tp_world,
+                    .tp_rank = @intCast(r),
+                    .dev_idx = rk.dev_idx,
+                    .p2p_state_va = p2p_va,
+                    .vocab_start = sh.vocab_start,
+                    .local_vocab_size = sh.vocab_local,
+                    .global_vocab_size = mc.vocab_size,
+                    .local_intermediate_size = sh.inter_local,
+                    .global_intermediate_size = mc.intermediate_size,
+                    .local_shared_intermediate_size = sh.sh_inter_local,
+                    .local_linear_num_key_heads = sh.h_k_local,
+                    .local_linear_num_value_heads = sh.h_v_local,
+                    .local_num_attention_heads = sh.h_q_local,
+                    .local_num_key_value_heads = sh.h_kv_local,
+                    .gdn_q_row_off = sh.gdn_q_row_off,
+                    .gdn_k_row_off = sh.gdn_k_row_off,
+                    .gdn_v_row_off = sh.gdn_v_row_off,
+                    .gdn_z_row_off = sh.gdn_z_row_off,
+                    .qsa_q_row_off = sh.qsa_q_row_off,
+                    .qsa_kv_row_off = sh.qsa_kv_row_off,
+                    .moe_sh_row_off = sh.moe_sh_off,
+                },
+            );
+            if (r == 0) self.mega_worker = mw else self.peer_mega_workers[r - 1] = mw;
+
+            if (self.mtp) |*mt| {
+                if (self.cfg.max_chunk >= abi.HIX2_QWEN4_VERIFY_MAX_M) {
+                    const rr = &mt.ranks[r];
+                    var bank_sls: [abi.HIX2_QWEN4_VERIFY_BANKS][]megakernel.SlotLayerStateInput = undefined;
+                    bank_sls[0] = sls_in;
+                    var bank_alloced: usize = 1;
+                    defer for (1..bank_alloced) |bi| self.allocator.free(bank_sls[bi]);
+                    for (1..abi.HIX2_QWEN4_VERIFY_BANKS) |bi| {
+                        bank_sls[bi] = try self.allocator.alloc(megakernel.SlotLayerStateInput, max_s * num_layers);
+                        bank_alloced += 1;
+                        rr.populateVerifyBankLayerStates(rk.slots, rk.w.layers, @intCast(bi), rk.kv_pager, bank_sls[bi]);
+                    }
+                    const verify_k = if (is_tp)
+                        (if (is_v6) rk.k.verify_megakernel_v6_tp else rk.k.verify_megakernel_tp)
+                    else if (is_v6)
+                        rk.k.verify_megakernel_v6
+                    else
+                        rk.k.verify_megakernel;
+                    const vmw = try megakernel.Qwen4VerifyMegaWorker.init(
+                        self.allocator,
+                        self.device,
+                        rk.q,
+                        self.weightsMemKind(),
+                        verify_k,
+                        .{
+                            .mc = mc,
+                            .max_seq_len = self.cfg.max_seq_len,
+                            .max_active_seqs = @intCast(max_s),
+                            .num_ple_layers = @intCast(self.w.num_ple_layers),
+                            .ple_e_stride_bytes = ple_e_stride,
+                            .use_async_ple = self.ple_worker.use_async,
+                            .ple_stage_buf_vas = ple_stage_vas_r,
+                            .ple_ready_sig_vas = ple_sig_vas,
+                            .embed_row_i8_va = rk.w.embed_row_i8.va,
+                            .embed_row_scale_va = rk.w.embed_row_scale.va,
+                            .final_hc_norm_va = rk.w.final_hc_norm.va,
+                            .final_hc_down_va = rk.w.final_hc_down.va,
+                            .final_hc_up_va = rk.w.final_hc_up.va,
+                            .lm_head_descs_va = rk.w.lm_head.descs.va,
+                            .layers = layers_in,
+                            .bank_slot_layer_states = bank_sls,
+                            .scratch = scratch_in,
+                            .verify_final_h_va = rr.verify_final_h.va,
+                            .verify_logits_va = rr.verify_logits.va,
+                            .is_v6 = is_v6,
+                            .tp_world = self.tp_world,
+                            .tp_rank = @intCast(r),
+                            .dev_idx = rk.dev_idx,
+                            .p2p_state_va = p2p_va,
+                            .vocab_start = sh.vocab_start,
+                            .local_vocab_size = sh.vocab_local,
+                            .global_vocab_size = mc.vocab_size,
+                            .local_intermediate_size = sh.inter_local,
+                            .global_intermediate_size = mc.intermediate_size,
+                            .local_shared_intermediate_size = sh.sh_inter_local,
+                            .local_linear_num_key_heads = sh.h_k_local,
+                            .local_linear_num_value_heads = sh.h_v_local,
+                            .local_num_attention_heads = sh.h_q_local,
+                            .local_num_key_value_heads = sh.h_kv_local,
+                            .gdn_q_row_off = sh.gdn_q_row_off,
+                            .gdn_k_row_off = sh.gdn_k_row_off,
+                            .gdn_v_row_off = sh.gdn_v_row_off,
+                            .gdn_z_row_off = sh.gdn_z_row_off,
+                            .qsa_q_row_off = sh.qsa_q_row_off,
+                            .qsa_kv_row_off = sh.qsa_kv_row_off,
+                            .moe_sh_row_off = sh.moe_sh_off,
+                        },
+                    );
+                    if (r == 0) self.verify_mega_worker = vmw else self.peer_verify_mega_workers[r - 1] = vmw;
+                }
+            }
+        }
+    }
+
+    pub fn deinitMegaWorkers(self: *Qwen4Engine, gpu_idle: bool) void {
+        if (self.mega_worker) |*mw| {
+            mw.deinit(gpu_idle);
+            self.mega_worker = null;
+        }
+        for (&self.peer_mega_workers) |*pmw| {
+            if (pmw.*) |*mw| {
+                mw.deinit(gpu_idle);
+                pmw.* = null;
+            }
+        }
+        if (self.verify_mega_worker) |*vmw| {
+            vmw.deinit(gpu_idle);
+            self.verify_mega_worker = null;
+        }
+        for (&self.peer_verify_mega_workers) |*pvmw| {
+            if (pvmw.*) |*vmw| {
+                vmw.deinit(gpu_idle);
+                pvmw.* = null;
             }
         }
     }
@@ -908,11 +1058,17 @@ pub const Qwen4Engine = struct {
         if (self.mega_worker) |*mw| {
             mw.stopWorker();
         }
+        for (&self.peer_mega_workers) |*pmw| {
+            if (pmw.*) |*mw| mw.stopWorker();
+        }
     }
 
     pub fn stopVerifyMegaWorker(self: *Qwen4Engine) void {
         if (self.verify_mega_worker) |*vmw| {
             vmw.stopWorker();
+        }
+        for (&self.peer_verify_mega_workers) |*pvmw| {
+            if (pvmw.*) |*vmw| vmw.stopWorker();
         }
     }
 
@@ -1011,14 +1167,7 @@ pub const Qwen4Engine = struct {
                 gpu_idle = false;
             };
         }
-        if (self.mega_worker) |*mw| {
-            mw.deinit(gpu_idle);
-            self.mega_worker = null;
-        }
-        if (self.verify_mega_worker) |*vmw| {
-            vmw.deinit(gpu_idle);
-            self.verify_mega_worker = null;
-        }
+        self.deinitMegaWorkers(gpu_idle);
         if (gpu_idle) {
             for (0..self.tp_world) |r| {
                 const rk = self.rankAt(r);
@@ -2165,43 +2314,20 @@ pub const Qwen4Engine = struct {
             if (n_decode == 1 and pf_toks_this_step == 0) {
                 const dec_sl = &self.slots[self.batch_cands[0].slot_idx];
                 if (try df.runDecodeSpecStep(self, dec_sl)) {
-                    var any_active_spec = self.waiting.items.len > 0;
-                    for (self.slots) |sl| {
-                        if (sl.in_use) {
-                            any_active_spec = true;
-                            if (self.prof) |p| {
-                                const r_blks = if (sl.cached_prefix_len > 0) (sl.cached_prefix_len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE else 0;
-                                p.onReqContext(sl.req_id, sl.prompt_len + sl.generated_count, r_blks);
-                            }
-                        }
-                    }
-                    if (self.prof != null) self.syncProfMem();
-                    if (!any_active_spec) {
-                        self.stopMegaWorker();
-                        self.stopVerifyMegaWorker();
-                    }
+                    self.finishStepTelemetry();
                     return true;
                 }
             }
         } else if (self.mtp) |*mt| {
-            if (n_decode == 1 and pf_toks_this_step == 0) {
-                const dec_sl = &self.slots[self.batch_cands[0].slot_idx];
-                if (try mt.runDecodeSpecStep(self, dec_sl)) {
-                    var any_active_spec = self.waiting.items.len > 0;
-                    for (self.slots) |sl| {
-                        if (sl.in_use) {
-                            any_active_spec = true;
-                            if (self.prof) |p| {
-                                const r_blks = if (sl.cached_prefix_len > 0) (sl.cached_prefix_len + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE else 0;
-                                p.onReqContext(sl.req_id, sl.prompt_len + sl.generated_count, r_blks);
-                            }
-                        }
-                    }
-                    if (self.prof != null) self.syncProfMem();
-                    if (!any_active_spec) {
-                        self.stopMegaWorker();
-                        self.stopVerifyMegaWorker();
-                    }
+            if (pf_toks_this_step == 0) {
+                const spec_ok = if (n_decode == 1)
+                    try mt.runDecodeSpecStep(self, &self.slots[self.batch_cands[0].slot_idx])
+                else if (n_decode >= 2)
+                    try mt.runBatchDecodeSpecStep(self, self.batch_cands[0..n_decode])
+                else
+                    false;
+                if (spec_ok) {
+                    self.finishStepTelemetry();
                     return true;
                 }
             }
@@ -2218,9 +2344,9 @@ pub const Qwen4Engine = struct {
                 if (need > 0) {
                     const ok = try self.ensureKvBudgetForSlot(need, sl.slot_idx);
                     if (!ok) continue;
+                    if (!sl.in_use or sl.req_id != c.req_id) continue;
+                    try self.ensureRangeAllRanks(sl.slot_idx, sl.processed_pos, c.len);
                 }
-                if (!sl.in_use or sl.req_id != c.req_id) continue;
-                try self.ensureRangeAllRanks(sl.slot_idx, sl.processed_pos, c.len);
             }
             self.batch_cands[kv_ok_count] = c;
             kv_ok_count += 1;
@@ -2337,6 +2463,21 @@ pub const Qwen4Engine = struct {
                 }
             }
         }
+        self.finishStepTelemetry();
+        return true;
+    }
+
+    fn maybeSyncProfMem(self: *Qwen4Engine, any_active: bool) void {
+        if (self.prof == null) return;
+        if (!any_active or self.prof_mem_sync_countdown == 0) {
+            self.syncProfMem();
+            self.prof_mem_sync_countdown = 31;
+        } else {
+            self.prof_mem_sync_countdown -= 1;
+        }
+    }
+
+    fn finishStepTelemetry(self: *Qwen4Engine) void {
         var any_active = self.waiting.items.len > 0;
         for (self.slots) |sl| {
             if (sl.in_use) {
@@ -2347,12 +2488,11 @@ pub const Qwen4Engine = struct {
                 }
             }
         }
-        if (self.prof != null) self.syncProfMem();
+        self.maybeSyncProfMem(any_active);
         if (!any_active) {
             self.stopMegaWorker();
             self.stopVerifyMegaWorker();
         }
-        return true;
     }
 
     pub fn syncProfMem(self: *Qwen4Engine) void {
@@ -2583,4 +2723,17 @@ test "Qwen4Engine.nextPrefillCheckpoint preserves t256/end_boundary and avoids m
     try std.testing.expectEqual(@as(?usize, 3984), eng.nextPrefillCheckpoint(&sl, false));
     sl.processed_pos = 3984;
     try std.testing.expectEqual(@as(?usize, null), eng.nextPrefillCheckpoint(&sl, false));
+}
+
+test "Qwen4Engine capability gates respect comptime TP and HI2 v6 ABI flags" {
+    var mc_v5: model_config.ModelConfig = .{};
+    mc_v5.quant_format = .hi2_v5_0;
+    mc_v5.num_experts_per_tok = 8;
+
+    var mc_v6: model_config.ModelConfig = .{};
+    mc_v6.quant_format = .hi2_v6_1;
+    mc_v6.num_experts_per_tok = 8;
+
+    try std.testing.expect(Qwen4Engine.supportsQuantForMegakernel(&mc_v5));
+    try std.testing.expectEqual(Qwen4Engine.MEGA_SUPPORTS_HI2_V6, Qwen4Engine.supportsQuantForMegakernel(&mc_v6));
 }

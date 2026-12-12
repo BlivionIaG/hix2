@@ -1,6 +1,7 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
 #include "hix2_qwen4.h"
+#include "hix2_qsa_prefill.h"
 
 #define block_sum_128 hix2_block_sum_128_f32
 #define apply_partial_neox_rope_128 hix2_apply_partial_neox_rope_128
@@ -432,7 +433,7 @@ void hix2_qwen4_qsa_idx_prep_prefill_f16(Hix2Qwen4QsaIdxPrepArgs args) {
 extern "C" __global__ __launch_bounds__(HIX2_QSA_PREFILL_THREADS, 2)
 void hix2_qwen4_qsa_idx_score_gemm(Hix2Qwen4QsaIdxTopkArgs args) {
     if (args.idx_head_dim != 128u || args.idx_n_heads == 0u) return;
-    hix2_qwen4_idx_score_gemm_impl(
+    hix2_qsa_idx_score_gemm_impl(
         args.q_idx_va,
         args.k_comp_va,
         args.scores_scratch_va,
@@ -447,258 +448,7 @@ void hix2_qwen4_qsa_idx_score_gemm(Hix2Qwen4QsaIdxTopkArgs args) {
 
 extern "C" __global__ __launch_bounds__(256, 2)
 void hix2_qwen4_qsa_idx_topk_select(Hix2Qwen4QsaIdxTopkArgs args) {
-    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
-    if (t >= args.m_tokens || args.idx_head_dim != 128u) return;
-
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t p = args.pos_start + t;
-    const uint32_t n_vis_q = (p + 1u) / args.compress_ratio;
-    const uint32_t n_vis_tot = args.seq_len_total / args.compress_ratio;
-    const uint32_t n_vis = (n_vis_q < n_vis_tot) ? n_vis_q : n_vis_tot;
-    const uint32_t max_sel = args.max_sel_blocks;
-
-    G_PTR(uint32_t) sel_blocks = reinterpret_cast<G_PTR(uint32_t)>(args.sel_blocks_va) + static_cast<uint64_t>(t) * max_sel;
-    G_PTR(uint32_t) sel_counts = reinterpret_cast<G_PTR(uint32_t)>(args.sel_counts_va);
-
-    if (n_vis <= max_sel) {
-        for (uint32_t b = tid; b < n_vis; b += 256u) {
-            sel_blocks[b] = b;
-        }
-        if (tid == 0u) sel_counts[t] = n_vis;
-        return;
-    }
-
-    constexpr uint32_t kCandCap = 2048u;
-    __shared__ uint32_t s_hist[2048];
-    __shared__ uint32_t s_cand_idx[kCandCap];
-    __shared__ uint32_t s_cand_key[kCandCap];
-    __shared__ uint32_t s_wave_scan[8];
-    __shared__ uint32_t s_bkt0;
-    __shared__ uint32_t s_gt0_tot;
-    __shared__ uint32_t s_cand0_tot;
-    __shared__ uint32_t s_thresh;
-    __shared__ uint32_t s_prefix_ok;
-
-    const uint32_t scratch_stride = args.seq_len_total / args.compress_ratio + 1u;
-    G_CPTR(uint32_t) scores_u32 = reinterpret_cast<G_CPTR(uint32_t)>(args.scores_scratch_va) +
-                                  static_cast<uint64_t>(t) * scratch_stride;
-
-    // Pass 1: 11-bit MSB histogram over bits [20..30] (scores_u32 is non-negative IEEE754 float).
-    for (uint32_t b = tid; b < 2048u; b += 256u) s_hist[b] = 0u;
-    __syncthreads();
-    for (uint32_t i = tid; i < n_vis; i += 256u) {
-        const uint32_t bkt = (scores_u32[i] >> 20) & 2047u;
-        atomicAdd(&s_hist[bkt], 1u);
-    }
-    __syncthreads();
-
-    uint32_t grp_sum = 0u;
-    #pragma unroll
-    for (uint32_t k = 0u; k < 8u; ++k) {
-        grp_sum += s_hist[2047u - (tid * 8u + k)];
-    }
-    const uint32_t grp_exc = hix2_block256_exc_scan_u32(grp_sum, tid, s_wave_scan, nullptr);
-    if (grp_exc < max_sel && grp_exc + grp_sum >= max_sel) {
-        uint32_t cur = grp_exc;
-        #pragma unroll
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            const uint32_t b = 2047u - (tid * 8u + k);
-            const uint32_t c = s_hist[b];
-            if (cur < max_sel && cur + c >= max_sel) {
-                s_bkt0 = b;
-                s_gt0_tot = cur;
-                s_cand0_tot = c;
-                break;
-            }
-            cur += c;
-        }
-    }
-    __syncthreads();
-
-    const uint32_t bkt0 = s_bkt0;
-    const uint32_t gt0_tot = s_gt0_tot;
-    const uint32_t cand0_tot = s_cand0_tot;
-    const uint32_t rem_k = max_sel - gt0_tot;
-
-    // Fast path A: exact boundary on 11-bit MSB bucket.
-    if (cand0_tot == rem_k) {
-        uint32_t local_acc = 0u;
-        for (uint32_t i = tid; i < n_vis; i += 256u) {
-            if (((scores_u32[i] >> 20) & 2047u) >= bkt0) ++local_acc;
-        }
-        uint32_t out_pos = hix2_block256_exc_scan_u32(local_acc, tid, s_wave_scan, nullptr);
-        for (uint32_t i = tid; i < n_vis; i += 256u) {
-            if (((scores_u32[i] >> 20) & 2047u) >= bkt0) {
-                sel_blocks[out_pos++] = i;
-            }
-        }
-        if (tid == 0u) sel_counts[t] = max_sel;
-        return;
-    }
-
-    // Fast path B: <= 2048 candidates in bkt0 -> emit gt0 + gather cand0 in 1 pass, finish in LDS.
-    if (cand0_tot <= kCandCap) {
-        uint32_t local_gt = 0u;
-        uint32_t local_eq = 0u;
-        for (uint32_t i = tid; i < n_vis; i += 256u) {
-            const uint32_t bkt = (scores_u32[i] >> 20) & 2047u;
-            if (bkt > bkt0) ++local_gt;
-            else if (bkt == bkt0) ++local_eq;
-        }
-        const uint32_t packed = local_gt | (local_eq << 16);
-        const uint32_t packed_exc = hix2_block256_exc_scan_u32(packed, tid, s_wave_scan, nullptr);
-        uint32_t gt_pos = packed_exc & 0xFFFFu;
-        uint32_t cand_pos = packed_exc >> 16;
-
-        for (uint32_t i = tid; i < n_vis; i += 256u) {
-            const uint32_t k = scores_u32[i];
-            const uint32_t bkt = (k >> 20) & 2047u;
-            if (bkt > bkt0) {
-                sel_blocks[gt_pos++] = i;
-            } else if (bkt == bkt0) {
-                s_cand_idx[cand_pos] = i;
-                s_cand_key[cand_pos] = k & 0xFFFFFu;
-                ++cand_pos;
-            }
-        }
-        __syncthreads();
-
-        uint32_t prefix = 0u;
-        uint32_t rk = rem_k;
-        #pragma nounroll
-        for (int pass = 0; pass < 2; ++pass) {
-            const uint32_t shift = (pass == 0) ? 10u : 0u;
-            const uint32_t mask = (pass == 0) ? 0u : (~0u << 10);
-            for (uint32_t b = tid; b < 1024u; b += 256u) s_hist[b] = 0u;
-            __syncthreads();
-
-            for (uint32_t j = tid; j < cand0_tot; j += 256u) {
-                const uint32_t ck = s_cand_key[j];
-                if ((ck & mask) == prefix) {
-                    atomicAdd(&s_hist[(ck >> shift) & 1023u], 1u);
-                }
-            }
-            __syncthreads();
-
-            uint32_t c_sum = 0u;
-            #pragma unroll
-            for (uint32_t k = 0u; k < 4u; ++k) {
-                c_sum += s_hist[1023u - (tid * 4u + k)];
-            }
-            const uint32_t c_exc = hix2_block256_exc_scan_u32(c_sum, tid, s_wave_scan, nullptr);
-            if (c_exc < rk && c_exc + c_sum >= rk) {
-                uint32_t cur = c_exc;
-                #pragma unroll
-                for (uint32_t k = 0u; k < 4u; ++k) {
-                    const uint32_t b = 1023u - (tid * 4u + k);
-                    const uint32_t c = s_hist[b];
-                    if (cur < rk && cur + c >= rk) {
-                        s_thresh = prefix | (b << shift);
-                        s_prefix_ok = rk - cur;
-                        break;
-                    }
-                    cur += c;
-                }
-            }
-            __syncthreads();
-            prefix = s_thresh;
-            rk = s_prefix_ok;
-        }
-
-        const uint32_t low_thresh = prefix;
-        uint32_t c_gt = 0u;
-        uint32_t c_eq = 0u;
-        for (uint32_t j = tid; j < cand0_tot; j += 256u) {
-            const uint32_t ck = s_cand_key[j];
-            if (ck > low_thresh) ++c_gt;
-            else if (ck == low_thresh) ++c_eq;
-        }
-        uint32_t tot_c = 0u;
-        const uint32_t packed_c_exc = hix2_block256_exc_scan_u32(c_gt | (c_eq << 16), tid, s_wave_scan, &tot_c);
-        const uint32_t tot_gt_c = tot_c & 0xFFFFu;
-        uint32_t c_gt_pos = packed_c_exc & 0xFFFFu;
-        uint32_t c_eq_pos = tot_gt_c + (packed_c_exc >> 16);
-
-        for (uint32_t j = tid; j < cand0_tot; j += 256u) {
-            const uint32_t ck = s_cand_key[j];
-            if (ck > low_thresh) {
-                if (c_gt_pos < rem_k) sel_blocks[gt0_tot + c_gt_pos++] = s_cand_idx[j];
-            } else if (ck == low_thresh) {
-                if (c_eq_pos < rem_k) sel_blocks[gt0_tot + c_eq_pos++] = s_cand_idx[j];
-            }
-        }
-        if (tid == 0u) sel_counts[t] = max_sel;
-        return;
-    }
-
-    // Fallback: > 2048 candidates in bkt0 (e.g., many ties). Refine bits [10..19] and [0..9] globally.
-    uint32_t prefix = bkt0 << 20;
-    uint32_t rk = rem_k;
-    #pragma nounroll
-    for (int pass = 0; pass < 2; ++pass) {
-        const uint32_t shift = (pass == 0) ? 10u : 0u;
-        const uint32_t mask = (pass == 0) ? (~0u << 20) : (~0u << 10);
-        for (uint32_t b = tid; b < 1024u; b += 256u) s_hist[b] = 0u;
-        __syncthreads();
-
-        for (uint32_t i = tid; i < n_vis; i += 256u) {
-            const uint32_t k = scores_u32[i];
-            if ((k & mask) == prefix) {
-                atomicAdd(&s_hist[(k >> shift) & 1023u], 1u);
-            }
-        }
-        __syncthreads();
-
-        uint32_t c_sum = 0u;
-        #pragma unroll
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            c_sum += s_hist[1023u - (tid * 4u + k)];
-        }
-        const uint32_t c_exc = hix2_block256_exc_scan_u32(c_sum, tid, s_wave_scan, nullptr);
-        if (c_exc < rk && c_exc + c_sum >= rk) {
-            uint32_t cur = c_exc;
-            #pragma unroll
-            for (uint32_t k = 0u; k < 4u; ++k) {
-                const uint32_t b = 1023u - (tid * 4u + k);
-                const uint32_t c = s_hist[b];
-                if (cur < rk && cur + c >= rk) {
-                    s_thresh = prefix | (b << shift);
-                    s_prefix_ok = rk - cur;
-                    break;
-                }
-                cur += c;
-            }
-        }
-        __syncthreads();
-        prefix = s_thresh;
-        rk = s_prefix_ok;
-    }
-
-    const uint32_t thresh = prefix;
-    uint32_t local_gt = 0u;
-    uint32_t local_eq = 0u;
-    for (uint32_t i = tid; i < n_vis; i += 256u) {
-        const uint32_t k = scores_u32[i];
-        if (k > thresh) ++local_gt;
-        else if (k == thresh) ++local_eq;
-    }
-    uint32_t total_gt = 0u;
-    uint32_t total_eq = 0u;
-    uint32_t gt_pos = hix2_block256_exc_scan_u32(local_gt, tid, s_wave_scan, &total_gt);
-    uint32_t eq_pos = total_gt + hix2_block256_exc_scan_u32(local_eq, tid, s_wave_scan, &total_eq);
-    if (tid == 0u) {
-        sel_counts[t] = (total_gt + total_eq < max_sel) ? (total_gt + total_eq) : max_sel;
-    }
-    __syncthreads();
-
-    for (uint32_t i = tid; i < n_vis; i += 256u) {
-        const uint32_t k = scores_u32[i];
-        if (k > thresh) {
-            if (gt_pos < max_sel) sel_blocks[gt_pos++] = i;
-        } else if (k == thresh) {
-            if (eq_pos < max_sel) sel_blocks[eq_pos++] = i;
-        }
-    }
+    hix2_qsa_idx_topk_select_impl(args);
 }
 
 extern "C" __global__ __launch_bounds__(HIX2_QSA_PREFILL_THREADS, 2)
@@ -706,9 +456,10 @@ void hix2_qwen4_qsa_attn_prefill_f16(Hix2Qwen4QsaAttnArgs args) {
     const uint32_t t0 = static_cast<uint32_t>(blockIdx.x) * 4u;
     const uint32_t kh = static_cast<uint32_t>(blockIdx.y);
     if (t0 >= args.m_tokens || kh >= args.num_kv_heads || args.head_dim != 256u ||
-        args.num_kv_heads == 0u || args.num_q_heads != args.num_kv_heads * 8u) return;
+        args.num_kv_heads == 0u || (args.num_q_heads % args.num_kv_heads) != 0u ||
+        (args.num_q_heads / args.num_kv_heads) == 0u || (args.num_q_heads / args.num_kv_heads) > 8u) return;
 
-    hix2_qwen4_qsa_attn_prefill_impl<false>(
+    hix2_qsa_prefill_br4_impl<false>(
         t0, kh, 0u, 1u,
         args.m_tokens, args.pos_start, args.seq_len_total, args.num_q_heads, args.num_kv_heads,
         args.block_size, args.compress_ratio, args.max_sel_blocks, args.use_sparse,
@@ -719,13 +470,49 @@ void hix2_qwen4_qsa_attn_prefill_f16(Hix2Qwen4QsaAttnArgs args) {
 
 extern "C" __global__ __launch_bounds__(HIX2_QSA_PREFILL_THREADS, 2)
 void hix2_qwen4_qsa_attn_prefill_split_f16(Hix2Qwen4QsaAttnSplitArgs args) {
-    const uint32_t t0 = static_cast<uint32_t>(blockIdx.x) * 4u;
-    const uint32_t kh = static_cast<uint32_t>(blockIdx.y);
-    const uint32_t sp = static_cast<uint32_t>(blockIdx.z);
+    uint32_t t_tile = 0u, kh = 0u, sp = 0u;
+    hix2_qsa_swizzle_attn_grid<kQsaPrefillBr4RastQ>(t_tile, kh, sp);
+    const uint32_t t0 = t_tile * 4u;
     if (t0 >= args.m_tokens || kh >= args.num_kv_heads || sp >= args.num_splits ||
-        args.head_dim != 256u || args.num_kv_heads == 0u || args.num_q_heads != args.num_kv_heads * 8u) return;
+        args.head_dim != 256u || args.num_kv_heads == 0u || (args.num_q_heads % args.num_kv_heads) != 0u ||
+        (args.num_q_heads / args.num_kv_heads) == 0u || (args.num_q_heads / args.num_kv_heads) > 8u) return;
 
-    hix2_qwen4_qsa_attn_prefill_impl<true>(
+    hix2_qsa_prefill_br4_impl<true>(
+        t0, kh, sp, args.num_splits,
+        args.m_tokens, args.pos_start, args.seq_len_total, args.num_q_heads, args.num_kv_heads,
+        args.block_size, args.compress_ratio, args.max_sel_blocks, args.use_sparse,
+        args.attn_scale, args.kv_mode,
+        args.q_va, 0ull, args.kv_pool_va, args.block_table_va,
+        args.sel_blocks_va, args.sel_counts_va, 0ull, args.partial_ml_va, args.partial_acc_va);
+}
+
+extern "C" __global__ __launch_bounds__(512, 1)
+void hix2_qwen4_qsa_attn_prefill_bm16_f16(Hix2Qwen4QsaAttnArgs args) {
+    const uint32_t t0 = static_cast<uint32_t>(blockIdx.x) * 16u;
+    const uint32_t kh = static_cast<uint32_t>(blockIdx.y);
+    if (t0 >= args.m_tokens || kh >= args.num_kv_heads || args.head_dim != 256u ||
+        args.num_kv_heads == 0u || (args.num_q_heads % args.num_kv_heads) != 0u ||
+        (args.num_q_heads / args.num_kv_heads) == 0u || (args.num_q_heads / args.num_kv_heads) > 8u) return;
+
+    hix2_qsa_prefill_bm16_impl<false>(
+        t0, kh, 0u, 1u,
+        args.m_tokens, args.pos_start, args.seq_len_total, args.num_q_heads, args.num_kv_heads,
+        args.block_size, args.compress_ratio, args.max_sel_blocks, args.use_sparse,
+        args.attn_scale, args.kv_mode,
+        args.q_va, args.gate_va, args.kv_pool_va, args.block_table_va,
+        args.sel_blocks_va, args.sel_counts_va, args.out_va, 0ull, 0ull);
+}
+
+extern "C" __global__ __launch_bounds__(512, 1)
+void hix2_qwen4_qsa_attn_prefill_bm16_split_f16(Hix2Qwen4QsaAttnSplitArgs args) {
+    uint32_t t_tile = 0u, kh = 0u, sp = 0u;
+    hix2_qsa_swizzle_attn_grid<kQsaPrefillBm16RastQ>(t_tile, kh, sp);
+    const uint32_t t0 = t_tile * 16u;
+    if (t0 >= args.m_tokens || kh >= args.num_kv_heads || sp >= args.num_splits ||
+        args.head_dim != 256u || args.num_kv_heads == 0u || (args.num_q_heads % args.num_kv_heads) != 0u ||
+        (args.num_q_heads / args.num_kv_heads) == 0u || (args.num_q_heads / args.num_kv_heads) > 8u) return;
+
+    hix2_qsa_prefill_bm16_impl<true>(
         t0, kh, sp, args.num_splits,
         args.m_tokens, args.pos_start, args.seq_len_total, args.num_q_heads, args.num_kv_heads,
         args.block_size, args.compress_ratio, args.max_sel_blocks, args.use_sparse,

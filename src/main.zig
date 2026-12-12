@@ -158,6 +158,8 @@ fn makeCommonServeOpts(
         .serve_port = cli.serve_port,
         .run_test_server = cli.run_test_server,
         .run_serve = cli.isServe(),
+        .autotune_mode = cli.autotune_mode,
+        .tune_cache_dir = cli.tune_cache_dir,
     };
 }
 

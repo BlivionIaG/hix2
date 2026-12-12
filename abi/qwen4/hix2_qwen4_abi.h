@@ -644,7 +644,7 @@ struct Hix2Qwen4MegaLayerDesc {
     uint32_t attn_type; /* HIX2_QWEN4_ATTN_GDN or HIX2_QWEN4_ATTN_QSA */
     uint32_t sub_idx;
     uint32_t w13_needs_pair_quant;
-    uint32_t pad0;
+    uint32_t moe_w13_part_off; /* global row offset within gate/up halves for TP */
     /* Optional PLE weights */
     uint64_t ple_key_proj_va;
     uint64_t ple_value_proj_va;
@@ -835,39 +835,59 @@ struct Hix2Qwen4MegaState {
     float qsa_idx_scale;
     float inv_hc;
     uint64_t profile_va;
+    /* TP & HI2 v6/v6.1 configuration */
+    uint64_t p2p_state_va;
+    uint32_t is_v6;                    /* 0 = HI2 v5, 1 = HI2 v6/v6.1 */
+    uint32_t tp_world;                 /* >= 1 */
+    uint32_t tp_rank;                  /* 0 .. tp_world - 1 */
+    uint32_t vocab_start;              /* global vocab row start for this rank */
+    uint32_t global_vocab_size;        /* full vocab size */
+    uint32_t global_intermediate_size; /* full MoE intermediate size (for W13 up-half row_off) */
+    uint32_t gdn_q_row_off;            /* global row offset of GDN Q slice */
+    uint32_t gdn_k_row_off;            /* global row offset of GDN K slice */
+    uint32_t gdn_v_row_off;            /* global row offset of GDN V slice */
+    uint32_t gdn_z_row_off;            /* global row offset of GDN Z slice */
+    uint32_t qsa_q_row_off;            /* global row offset of QSA Q slice */
+    uint32_t qsa_kv_row_off;           /* global row offset of QSA K/V slices */
+    uint32_t moe_sh_row_off;           /* global row offset of MoE shared gate/up */
+    uint32_t pad_tp_end;
 };
 
 struct Hix2Qwen4MegaLaunchArgs {
     uint64_t state_va;
 };
 
-#define HIX2_QWEN4_VERIFY_MAX_M        4u
-#define HIX2_QWEN4_VERIFY_BANKS        4u
-#define HIX2_QWEN4_VERIFY_CMD_NONE     0u
-#define HIX2_QWEN4_VERIFY_CMD_RUN      1u
-#define HIX2_QWEN4_VERIFY_CMD_SHUTDOWN 2u
-#define HIX2_QWEN4_VERIFY_CMD_RUN_ONCE 3u
+#define HIX2_QWEN4_VERIFY_MAX_M            6u
+#define HIX2_QWEN4_VERIFY_BANKS            8u
+#define HIX2_QWEN4_VERIFY_MAX_UNIQ_EXPERTS 96u
+#define HIX2_QWEN4_VERIFY_CMD_NONE         0u
+#define HIX2_QWEN4_VERIFY_CMD_RUN          1u
+#define HIX2_QWEN4_VERIFY_CMD_SHUTDOWN     2u
+#define HIX2_QWEN4_VERIFY_CMD_RUN_ONCE     3u
+
+#define HIX2_QWEN4_VPKT_SPARSE_BIT      (1u << 0)
+#define HIX2_QWEN4_VPKT_FULL_LOGITS_BIT (1u << 1)
+#define HIX2_QWEN4_VPKT_KV_INT8_BIT     (1u << 2)
+#define HIX2_QWEN4_VPKT_PLE_BUF1_BIT    (1u << 3)
 
 struct Hix2Qwen4VerifyStepPacket {
     /* Cacheline 0 (64 bytes): Host -> GPU command & inputs */
     uint64_t seq;
     uint32_t cmd;
-    uint32_t m_tokens;          /* 2 .. 4 */
+    uint32_t m_tokens;          /* 1 .. HIX2_QWEN4_VERIFY_MAX_M */
     uint32_t slot_idx;
     uint32_t pos_start;
-    uint32_t base_bank;         /* 0 .. 3 */
-    uint32_t use_sparse;
-    uint32_t need_full_logits;
-    uint32_t kv_mode;           /* 0 = HIX2_KV_MODE_FP16, 1 = HIX2_KV_MODE_INT8_PER32 */
-    uint32_t tokens[4];
-    uint32_t ple_buf_idx;
+    uint32_t base_bank;         /* 0 .. num_banks - 1 */
+    uint32_t flags;             /* HIX2_QWEN4_VPKT_* */
     float softcap;
+    uint32_t num_banks;         /* optional override (0 => state->num_banks) */
+    uint32_t tokens[HIX2_QWEN4_VERIFY_MAX_M];
     /* Cacheline 1 (64 bytes): GPU -> Host completion & outputs */
     uint64_t done_seq;
     uint64_t step_cycles;
     uint32_t status;
-    uint32_t preds[4];
-    uint32_t pad_cl1[7];
+    uint32_t preds[HIX2_QWEN4_VERIFY_MAX_M];
+    uint32_t pad_cl1[5];
 };
 
 struct Hix2Qwen4VerifyState {
@@ -887,7 +907,7 @@ struct Hix2Qwen4VerifyState {
     uint64_t ple_stage_buf_vas[2];
     uint64_t ple_ready_sigs_va;
     uint64_t ple_e_stride_bytes;
-    /* Scratch buffers (sized for M <= 4) */
+    /* Scratch buffers (sized for M <= 6) */
     uint64_t x_va;
     uint64_t s_va;
     uint64_t s_hat_va;
@@ -937,7 +957,7 @@ struct Hix2Qwen4VerifyState {
     uint64_t verify_logits_va;
     uint64_t argmax_val_va;
     uint64_t argmax_idx_va;
-    /* Dedicated workspace for MoE M=2..4 unique active expert deduplication */
+    /* Dedicated workspace for MoE M=1..6 unique active expert deduplication */
     uint64_t moe_uniq_eids_va;
     uint64_t moe_uniq_masks_va;
     uint64_t moe_uniq_pairs_va;
@@ -984,7 +1004,23 @@ struct Hix2Qwen4VerifyState {
     float qsa_attn_scale;
     float qsa_idx_scale;
     float inv_hc;
-    uint32_t pad_end;
+    uint32_t num_banks;                /* active bank ring size (4 .. 8, 0 => 4) */
+    /* TP & HI2 v6/v6.1 configuration */
+    uint64_t p2p_state_va;
+    uint32_t is_v6;                    /* 0 = HI2 v5, 1 = HI2 v6/v6.1 */
+    uint32_t tp_world;                 /* >= 1 */
+    uint32_t tp_rank;                  /* 0 .. tp_world - 1 */
+    uint32_t vocab_start;              /* global vocab row start for this rank */
+    uint32_t global_vocab_size;        /* full vocab size */
+    uint32_t global_intermediate_size; /* full MoE intermediate size */
+    uint32_t gdn_q_row_off;
+    uint32_t gdn_k_row_off;
+    uint32_t gdn_v_row_off;
+    uint32_t gdn_z_row_off;
+    uint32_t qsa_q_row_off;
+    uint32_t qsa_kv_row_off;
+    uint32_t moe_sh_row_off;
+    uint32_t pad_verify_end;
 };
 
 struct Hix2Qwen4VerifyLaunchArgs {
@@ -1444,11 +1480,11 @@ static_assert(sizeof(struct Hix2Qwen4MegaLayerDesc) == 344, "Hix2Qwen4MegaLayerD
 static_assert(sizeof(struct Hix2Qwen4MegaSlotLayerState) == 48, "Hix2Qwen4MegaSlotLayerState size");
 static_assert(sizeof(struct Hix2Qwen4StepPacket) == 128, "Hix2Qwen4StepPacket size");
 static_assert(__builtin_offsetof(struct Hix2Qwen4StepPacket, complete_seq) == 64, "Hix2Qwen4StepPacket cacheline split");
-static_assert(sizeof(struct Hix2Qwen4MegaState) == 680, "Hix2Qwen4MegaState size");
+static_assert(sizeof(struct Hix2Qwen4MegaState) == 744, "Hix2Qwen4MegaState size");
 static_assert(sizeof(struct Hix2Qwen4MegaLaunchArgs) == 8, "Hix2Qwen4MegaLaunchArgs size");
 static_assert(sizeof(struct Hix2Qwen4VerifyStepPacket) == 128, "Hix2Qwen4VerifyStepPacket size");
 static_assert(__builtin_offsetof(struct Hix2Qwen4VerifyStepPacket, done_seq) == 64, "Hix2Qwen4VerifyStepPacket cacheline split");
-static_assert(sizeof(struct Hix2Qwen4VerifyState) == 736, "Hix2Qwen4VerifyState size");
+static_assert(sizeof(struct Hix2Qwen4VerifyState) == 832, "Hix2Qwen4VerifyState size");
 static_assert(sizeof(struct Hix2Qwen4VerifyLaunchArgs) == 8, "Hix2Qwen4VerifyLaunchArgs size");
 static_assert(sizeof(struct Hix2Qwen4HcCombineNormArgs) == 64, "Hix2Qwen4HcCombineNormArgs size");
 static_assert(sizeof(struct Hix2Qwen4MoeHcCombineNormArgs) == 96, "Hix2Qwen4MoeHcCombineNormArgs size");

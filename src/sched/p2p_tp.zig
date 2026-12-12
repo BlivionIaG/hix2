@@ -36,6 +36,7 @@ pub const TpGroup = struct {
     sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal,
     ar_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
+    ag_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     argmax_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     zero_u32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     stage_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf,
@@ -72,6 +73,7 @@ pub const TpGroup = struct {
             .sigs = undefined,
             .ar_f16 = undefined,
             .ar_f32 = undefined,
+            .ag_f16 = undefined,
             .argmax_f32 = undefined,
             .zero_u32 = undefined,
             .stage_bufs = undefined,
@@ -100,6 +102,7 @@ pub const TpGroup = struct {
             const mod = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "p2p_allreduce.hsaco");
             self.ar_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_f16");
             self.ar_f32[r] = try device.getKernel(mod, "hix2_p2p_allreduce_f32");
+            self.ag_f16[r] = try device.getKernel(mod, "hix2_p2p_allgather_f16");
             self.argmax_f32[r] = try device.getKernel(mod, "hix2_p2p_argmax_f32");
             self.zero_u32[r] = try device.getKernel(mod, "hix2_p2p_zero_u32");
 
@@ -282,6 +285,151 @@ pub const TpGroup = struct {
         ext_queues: ?[]const hal.QueueHandle,
     ) !void {
         try self.submitAllReduceTyped(in_vas, out_vas, n_elems, 4, ext_queues, null, false);
+    }
+
+    fn dispatchAllGatherChunk(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        in_byte_off: usize,
+        out_byte_off: usize,
+        chunk_elems: usize,
+        row_arg: u32,
+        stride_arg: u32,
+        ext_queues: ?[]const hal.QueueHandle,
+        ext_sigs: ?[]hal.Signal,
+        sync_host: bool,
+    ) !void {
+        const nblocks = pickBlocks(chunk_elems * 2, self.world);
+        for (0..self.world) |r| {
+            const q = if (ext_queues) |qs| qs[r] else self.queues[r];
+            const sig: ?*hal.Signal = if (sync_host) (if (ext_sigs) |ss| &ss[r] else &self.sigs[r]) else null;
+            const args = abi.Hix2P2pAllReduceArgs{
+                .p2p_state_va = self.state_vas[r],
+                .in_va = in_vas[r] + in_byte_off,
+                .out_va = out_vas[r] + out_byte_off,
+                .n_elems = @intCast(chunk_elems),
+                .n_blocks = nblocks,
+                .dtype = row_arg,
+                .pad = stride_arg,
+            };
+            try self.device.submitKernelEx(q, self.ag_f16[r], .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, .{ .flush_doorbell = true });
+        }
+        if (sync_host) {
+            for (0..self.world) |r| {
+                const q = if (ext_queues) |qs| qs[r] else self.queues[r];
+                const sig = if (ext_sigs) |ss| &ss[r] else &self.sigs[r];
+                try self.device.waitSignal(q, sig, 65_000_000_000);
+            }
+            try self.checkAbort();
+        }
+    }
+
+    /// Submits FP16 P2P all-gather on all `W` queues BEFORE waiting on any rank.
+    /// Gathers `[m_rows, row_elems_per_rank]` from each rank into `[m_rows, world * row_elems_per_rank]`
+    /// in `out_vas[r]` (`in_vas[r]` and `out_vas[r]` must not alias).
+    fn submitAllGatherF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        m_rows: usize,
+        row_elems_per_rank: usize,
+        ext_queues: ?[]const hal.QueueHandle,
+        ext_sigs: ?[]hal.Signal,
+        sync_host: bool,
+    ) !void {
+        if (self.world <= 1) return;
+        if (in_vas.len < self.world or out_vas.len < self.world) return error.InvalidArgs;
+        if (m_rows == 0 or row_elems_per_rank == 0) return;
+
+        const max_chunk_elems = self.max_bytes / 2;
+        if (row_elems_per_rank <= max_chunk_elems) {
+            const rows_per_chunk = @max(@as(usize, 1), max_chunk_elems / row_elems_per_rank);
+            var row_off: usize = 0;
+            while (row_off < m_rows) {
+                const chunk_rows = @min(rows_per_chunk, m_rows - row_off);
+                const chunk_elems = chunk_rows * row_elems_per_rank;
+                const row_arg: u32 = if (chunk_rows == 1) 0 else @intCast(row_elems_per_rank);
+                try self.dispatchAllGatherChunk(
+                    in_vas,
+                    out_vas,
+                    row_off * row_elems_per_rank * 2,
+                    row_off * (@as(usize, self.world) * row_elems_per_rank) * 2,
+                    chunk_elems,
+                    row_arg,
+                    0,
+                    ext_queues,
+                    ext_sigs,
+                    sync_host,
+                );
+                row_off += chunk_rows;
+            }
+            return;
+        }
+
+        for (0..m_rows) |row| {
+            var col_off: usize = 0;
+            while (col_off < row_elems_per_rank) {
+                const chunk = @min(max_chunk_elems, row_elems_per_rank - col_off);
+                try self.dispatchAllGatherChunk(
+                    in_vas,
+                    out_vas,
+                    (row * row_elems_per_rank + col_off) * 2,
+                    (row * @as(usize, self.world) * row_elems_per_rank + col_off) * 2,
+                    chunk,
+                    0,
+                    @intCast(row_elems_per_rank),
+                    ext_queues,
+                    ext_sigs,
+                    sync_host,
+                );
+                col_off += chunk;
+            }
+        }
+    }
+
+    pub fn allGatherF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems_per_rank: usize,
+        ext_queues: ?[]const hal.QueueHandle,
+        ext_sigs: ?[]hal.Signal,
+    ) !void {
+        try self.submitAllGatherF16(in_vas, out_vas, 1, n_elems_per_rank, ext_queues, ext_sigs, true);
+    }
+
+    pub fn allGatherF16Async(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        n_elems_per_rank: usize,
+        ext_queues: ?[]const hal.QueueHandle,
+    ) !void {
+        try self.submitAllGatherF16(in_vas, out_vas, 1, n_elems_per_rank, ext_queues, null, false);
+    }
+
+    pub fn allGatherRowsF16(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        m_rows: usize,
+        row_elems_per_rank: usize,
+        ext_queues: ?[]const hal.QueueHandle,
+        ext_sigs: ?[]hal.Signal,
+    ) !void {
+        try self.submitAllGatherF16(in_vas, out_vas, m_rows, row_elems_per_rank, ext_queues, ext_sigs, true);
+    }
+
+    pub fn allGatherRowsF16Async(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        m_rows: usize,
+        row_elems_per_rank: usize,
+        ext_queues: ?[]const hal.QueueHandle,
+    ) !void {
+        try self.submitAllGatherF16(in_vas, out_vas, m_rows, row_elems_per_rank, ext_queues, null, false);
     }
 
     fn submitArgmaxF32(
@@ -484,6 +632,53 @@ pub fn runP2pSelfTest(
             w, sz, n_f32, max_abs,
         });
         if (max_abs > 1.0e-5) return error.VerificationFailed;
+    }
+
+    // 1b. FP16 AllGather (1D flat & 2D row-strided) + rank bit-exactness
+    {
+        const ag_cases = [_]struct { m_rows: usize, row_elems: usize }{
+            .{ .m_rows = 1, .row_elems = 80 },
+            .{ .m_rows = 1, .row_elems = 640 },
+            .{ .m_rows = 1, .row_elems = 65536 },
+            .{ .m_rows = 4, .row_elems = 80 },
+            .{ .m_rows = 32, .row_elems = 640 },
+        };
+        for (ag_cases) |ac| {
+            const per_rank_elems = ac.m_rows * ac.row_elems;
+            const per_rank_bytes = per_rank_elems * 2;
+            const out_bytes = w * per_rank_bytes;
+            if (out_bytes > max_test_bytes) continue;
+
+            const h16 = std.mem.bytesAsSlice(u16, host_in[0..per_rank_bytes]);
+            for (0..w) |r| {
+                for (0..per_rank_elems) |i| {
+                    h16[i] = @bitCast(@as(f16, @floatCast(detPatternF64(r, i))));
+                }
+                try device.copyH2D(in_bufs[r], 0, host_in[0..per_rank_bytes]);
+            }
+            try grp.allGatherRowsF16(in_vas[0..w], out_vas[0..w], ac.m_rows, ac.row_elems, null, null);
+            try device.copyD2H(host_out0[0..out_bytes], out_bufs[0], 0);
+            const got0 = std.mem.bytesAsSlice(u16, host_out0[0..out_bytes]);
+            for (0..ac.m_rows) |t| {
+                for (0..w) |r| {
+                    for (0..ac.row_elems) |c| {
+                        const idx = t * ac.row_elems + c;
+                        const exp: u16 = @bitCast(@as(f16, @floatCast(detPatternF64(r, idx))));
+                        const got = got0[(t * w + r) * ac.row_elems + c];
+                        if (got != exp) return error.VerificationFailed;
+                    }
+                }
+            }
+            for (1..w) |r| {
+                try device.copyD2H(host_out_r[0..out_bytes], out_bufs[r], 0);
+                if (!std.mem.eql(u8, host_out0[0..out_bytes], host_out_r[0..out_bytes])) {
+                    return error.VerificationFailed;
+                }
+            }
+            try out.print("[PASS] p2p_ag_f16 (W={d}, m={d}, row_elems={d}): bit_exact=true rank_diff_bytes=0\n", .{
+                w, ac.m_rows, ac.row_elems,
+            });
+        }
     }
 
     // 2. Distributed 8-byte Argmax Parity + Tie-Breaking
