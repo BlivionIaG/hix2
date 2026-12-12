@@ -400,7 +400,7 @@ __device__ __forceinline__ bool hix2_p2p_argmax_m_cta0(
         if (tid < m_rows) out_idx[tid] = s_best_idx[tid];
         return true;
     }
-    asm volatile("buffer_gl1_inv\n\tbuffer_gl0_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
+    asm volatile("buffer_gl1_inv\n\tbuffer_gl0_inv\n\ts_dcache_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
     G_CPTR(Hix2P2pValIdxPair) mine = reinterpret_cast<G_CPTR(Hix2P2pValIdxPair)>(ps->peer_stage_va[rank]) +
                                      (static_cast<uint64_t>(slot) * world) * max_pairs;
     if (tid < m_rows) {
