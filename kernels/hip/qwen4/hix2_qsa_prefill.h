@@ -1334,19 +1334,26 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
             const bool k_valid = (key < tile_n);
             const uint64_t k_rec_idx = k_valid ? static_cast<uint64_t>(s_kp[key]) : 0ull;
 
-            uint4 k_pf[4];
+            uint4 k_pf0 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 k_pf1 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 k_pf2 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 k_pf3 = make_uint4(0u, 0u, 0u, 0u);
             uint4 k_i8_pf0 = make_uint4(0u, 0u, 0u, 0u), k_i8_pf1 = make_uint4(0u, 0u, 0u, 0u);
             uint32_t km_pf = 0u;
-            auto prefetch_k_half = [&](uint32_t dh) {
+            auto prefetch_k_half = [&](uint32_t dh) __attribute__((always_inline)) {
                 if constexpr (is_fp16) {
                     if (k_valid) {
                         G_CPTR(uint4) k4 = reinterpret_cast<G_CPTR(uint4)>(
                             kv_pool_bytes + k_rec_idx * 512ull + dh * 256ull + grp_loc * 64ull);
-                        #pragma unroll
-                        for (int u = 0; u < 4; ++u) k_pf[u] = k4[u];
+                        k_pf0 = k4[0];
+                        k_pf1 = k4[1];
+                        k_pf2 = k4[2];
+                        k_pf3 = k4[3];
                     } else {
-                        #pragma unroll
-                        for (int u = 0; u < 4; ++u) k_pf[u] = make_uint4(0u, 0u, 0u, 0u);
+                        k_pf0 = make_uint4(0u, 0u, 0u, 0u);
+                        k_pf1 = make_uint4(0u, 0u, 0u, 0u);
+                        k_pf2 = make_uint4(0u, 0u, 0u, 0u);
+                        k_pf3 = make_uint4(0u, 0u, 0u, 0u);
                     }
                 } else {
                     if (k_valid) {
@@ -1363,11 +1370,13 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
                     }
                 }
             };
-            auto stage_k_half = [&]() {
+            auto stage_k_half = [&]() __attribute__((always_inline)) {
                 if constexpr (is_fp16) {
                     uint4* dst = reinterpret_cast<uint4*>(&sKV.sK_half[key * kKHalfStride + grp_loc * 32u]);
-                    #pragma unroll
-                    for (int u = 0; u < 4; ++u) dst[u] = k_pf[u];
+                    dst[0] = k_pf0;
+                    dst[1] = k_pf1;
+                    dst[2] = k_pf2;
+                    dst[3] = k_pf3;
                 } else {
                     sKV.s_k_meta[key][grp_loc] = km_pf;
                     v4u32* dst = reinterpret_cast<v4u32*>(&sKV.sK_half[key * kKHalfStride + grp_loc * 32u]);
@@ -1485,7 +1494,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
         }
 
         if constexpr (is_fp16) {
-            auto load_v_qtr = [&](uint32_t kidx, uint32_t ch64) -> uint2 {
+            auto load_v_qtr = [&](uint32_t kidx, uint32_t ch64) __attribute__((always_inline)) -> uint2 {
                 if (kidx >= tile_n) return make_uint2(0u, 0u);
                 const uint64_t rec_idx = static_cast<uint64_t>(s_kp[kidx]) + pool_recs;
                 G_CPTR(uint2) vp = reinterpret_cast<G_CPTR(uint2)>(kv_pool_bytes + rec_idx * 512ull + ch64 * 128ull);
@@ -1564,7 +1573,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
             uint32_t m0_a = 0u, m0_b = 0u, m1_a = 0u, m1_b = 0u;
             const uint32_t grp_pair_seg = seg & 3u; // 0..3 within 64B (2 groups)
             const uint32_t which_grp = seg >> 2;    // 0 or 1 within pair
-            auto fetch_v_pair = [&](uint32_t gp) {
+            auto fetch_v_pair = [&](uint32_t gp) __attribute__((always_inline)) {
                 if (k0_ok) {
                     v0_4 = reinterpret_cast<G_CPTR(uint4)>(vr0 + gp * 64u)[grp_pair_seg];
                     m0_a = *reinterpret_cast<G_CPTR(uint32_t)>(vr0 + 256u + (gp * 2u + which_grp) * 4u);
@@ -2139,7 +2148,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
             const uint32_t h = pm.kh * gqa + g;
             const float inv_l = (l_tot > 0.0f) ? __builtin_amdgcn_rcpf(l_tot) : 0.0f;
             const uint64_t q_off = (static_cast<uint64_t>(pm.t0 + tq) * pm.num_q_heads + h) * kD;
-            auto store_gated = [&](uint32_t u_ni, float o_val) {
+            auto store_gated = [&](uint32_t u_ni, float o_val) __attribute__((always_inline)) {
                 const uint32_t d = is_fp16
                     ? ((u_ni >> 1) * 64u + wg_kn * 32u + (u_ni & 1u) * 16u + d_col)
                     : (u_ni * 32u + wg_kn * 16u + d_col);
@@ -2173,7 +2182,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_br4_core(
                 ml_base[hs_idx * 2u + 1u] = l_tot;
             }
             G_PTR(float) dst = acc_base + hs_idx * kD;
-            auto store_part = [&](uint32_t u_ni, float o_val) {
+            auto store_part = [&](uint32_t u_ni, float o_val) __attribute__((always_inline)) {
                 const uint32_t d = is_fp16
                     ? ((u_ni >> 1) * 64u + wg_kn * 32u + (u_ni & 1u) * 16u + d_col)
                     : (u_ni * 32u + wg_kn * 16u + d_col);

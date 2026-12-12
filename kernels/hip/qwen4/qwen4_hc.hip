@@ -1126,7 +1126,11 @@ __device__ __forceinline__ void qwen4_hc_up_gate_mix_tiled_run(
 using HcUp32x64 = hix2_gemm_detail::GemmDesign<32, 64, 32, 4, 4, 2, 0, 0, true, 1, 2>;
 using HcUp64x64 = hix2_gemm_detail::GemmDesign<64, 64, 32, 8, 4, 2, 0, 0, true, 1, 2>;
 
+#if defined(HIX2_RDNA3)
+extern "C" __global__ __launch_bounds__(HcUp32x64::T, 4)
+#else
 extern "C" __global__ __launch_bounds__(HcUp32x64::T, 8)
+#endif
 void hix2_qwen4_hc_up_gate_mix_32x64_f16(Hix2Qwen4HcUpGateMixArgs args) {
     qwen4_hc_up_gate_mix_tiled_run<HcUp32x64>(args);
 }

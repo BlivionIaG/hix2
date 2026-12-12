@@ -231,7 +231,11 @@ __device__ __forceinline__ uint32_t hix2_v6_decode_u24_step_generic(
     const int fb = meta.f_bits;
     const int sym = (fb > 0) ? ((1 << fb) - 1) : 0;
     const int bias_asym = (fb >= 3) ? (1 << (fb - 1)) : 0;
+#if defined(HIX2_V6_GENERIC_LANE_NOUNROLL)
+    #pragma nounroll
+#else
     #pragma unroll
+#endif
     for (int lane = 0; lane < 4; ++lane) {
         const int a_val = static_cast<int>((va_pk >> (8 * lane)) & 0xFFu);
         const int b_val = static_cast<int>((vb_pk >> (8 * lane)) & 0xFFu);

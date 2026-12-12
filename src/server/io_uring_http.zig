@@ -2097,6 +2097,13 @@ test "IoUringHttpServer serves GPU telemetry on GET /metrics when sampler is att
     var sampler = try telemetry.GpuTelemetrySampler.initWithSysfsRoot(allocator, &targets, root_path);
     defer sampler.deinit();
 
+    sampler.notifyScrape();
+    const direct_snap = sampler.snapshot();
+    const direct_body = try api.formatPrometheusMetrics(allocator, .{ .gpu_telemetry = direct_snap });
+    defer allocator.free(direct_body);
+    try std.testing.expect(std.mem.indexOf(u8, direct_body, "hix2_gpu_temp_celsius{gpu=\"0\",render=\"renderD128\",sensor=\"edge\"} 44.000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, direct_body, "hix2_gpu_vram_used_bytes{gpu=\"0\",render=\"renderD128\"} 1073741824") != null);
+
     const DummyEngine = struct {
         pub fn enqueue(_: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
             return 1;
@@ -2124,9 +2131,12 @@ test "IoUringHttpServer serves GPU telemetry on GET /metrics when sampler is att
     var dummy = DummyEngine{};
     const backend = backend_mod.EngineBackend.from(DummyEngine, &dummy);
 
-    var srv = try IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, .{
+    var srv = IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, backend, null, .{
         .telemetry_sampler = &sampler,
-    });
+    }) catch |err| switch (err) {
+        error.PermissionDenied, error.SystemOutdated => return,
+        else => return err,
+    };
     defer srv.deinit();
 
     const Ctx = struct {
