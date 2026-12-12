@@ -108,6 +108,7 @@ Full receipts and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 - [docs/MANUAL.md](docs/MANUAL.md) — CLI flags, env vars, API endpoints, metrics, troubleshooting
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — HAL, `/dev/kfd` AQL, HI2 layout, megakernel, P2P TP
+- [docs/KIR_SPEC.md](docs/KIR_SPEC.md) — HIX2-KIR specification, 3-tier verification (CFG/HB, CompileIQ autotune, Lean 4 proofs), and Pure-Zig build/runtime architecture
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Full benchmark matrices and parity receipts
 - [docs/DFLASH2_FEASIBILITY.md](docs/DFLASH2_FEASIBILITY.md) — Qwen4 MTP & DFlash2 speculative decoding architecture and tradeoffs
 - [docs/LFM3_OMNI.md](docs/LFM3_OMNI.md) — LFM3-Omni multimodal and speech pipeline
