@@ -2274,14 +2274,13 @@ __device__ __forceinline__ void qwen4_hc_sublayer_in_unified(
                 }
             }
         }
+        mega_grid_sync<true, false, false, IsVerify>(state_va, lds_step_gen);
         if (do_shard) {
             if (mega_p2p_allgather_f16<IsVerify, IS_TP>(
                     state_va, lds_step_gen, st->p2p_state_va,
                     st->hc_u_shard_va, st->hc_u_va, eff_m, R_loc)) {
                 return;
             }
-        } else {
-            mega_grid_sync<true, false, false, IsVerify>(state_va, lds_step_gen);
         }
     }
 
@@ -2446,14 +2445,13 @@ __device__ __forceinline__ void qwen4_hc_sublayer_in_unified(
                 }
             }
         }
+        mega_grid_sync<true, false, false, IsVerify>(state_va, lds_step_gen);
         if (do_shard) {
             if (mega_p2p_allgather_f16<IsVerify, IS_TP>(
                     state_va, lds_step_gen, st->p2p_state_va,
                     st->hc_out_shard_va, out_va, eff_m, H_loc)) {
                 return;
             }
-        } else {
-            mega_grid_sync<true, false, false, IsVerify>(state_va, lds_step_gen);
         }
     }
 }
