@@ -858,6 +858,8 @@ pub const Qwen4Engine = struct {
                 .s_va = rk.scratch.s.va,
                 .s_hat_va = rk.scratch.s_hat.va,
                 .hc_u_va = rk.scratch.hc_u.va,
+                .hc_u_shard_va = rk.scratch.hc_u_shard.va,
+                .hc_out_shard_va = rk.scratch.hc_out_shard.va,
                 .hc_inj_va = rk.scratch.hc_inj.va,
                 .blk_in_va = rk.scratch.blk_in.va,
                 .sub_out_va = rk.scratch.sub_out.va,
@@ -949,6 +951,9 @@ pub const Qwen4Engine = struct {
                     .qsa_q_row_off = sh.qsa_q_row_off,
                     .qsa_kv_row_off = sh.qsa_kv_row_off,
                     .moe_sh_row_off = sh.moe_sh_off,
+                    .hc_r_local = sh.hc_r_local,
+                    .hc_h_local = sh.hc_h_local,
+                    .hc_h_off = sh.hc_h_off,
                 },
             );
             if (r == 0) self.mega_worker = mw else self.peer_mega_workers[r - 1] = mw;
@@ -1019,6 +1024,9 @@ pub const Qwen4Engine = struct {
                             .qsa_q_row_off = sh.qsa_q_row_off,
                             .qsa_kv_row_off = sh.qsa_kv_row_off,
                             .moe_sh_row_off = sh.moe_sh_off,
+                            .hc_r_local = sh.hc_r_local,
+                            .hc_h_local = sh.hc_h_local,
+                            .hc_h_off = sh.hc_h_off,
                         },
                     );
                     if (r == 0) self.verify_mega_worker = vmw else self.peer_verify_mega_workers[r - 1] = vmw;

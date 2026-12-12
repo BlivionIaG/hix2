@@ -562,15 +562,21 @@ __device__ __forceinline__ void hix2_v6_visit_slice_soa(
         return;
     }
     const bool has_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
-    const int tid_tile = rt * n_kt + kt;
-    G_CPTR(uint32_t) tile_off = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
-    G_CPTR(uint8_t) tile_cid = reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
-    G_CPTR(uint32_t) tile_ptr = is_soa
-        ? (codes + (static_cast<size_t>(rt) * desc->n_words) * n_kt + kt)
-        : (codes + tile_off[tid_tile]);
-    const int cid_t = is_soa ? ucid : static_cast<int>(tile_cid[tid_tile]);
+    G_CPTR(uint32_t) tile_ptr = nullptr;
+    int tile_stride = 1;
+    int cid_t = ucid;
+    if (is_soa) {
+        tile_ptr = codes + (static_cast<size_t>(rt) * desc->n_words) * n_kt + kt;
+        tile_stride = n_kt;
+    } else {
+        const int tid_tile = rt * n_kt + kt;
+        G_CPTR(uint32_t) tile_off = reinterpret_cast<G_CPTR(uint32_t)>(desc->tile_off_va);
+        G_CPTR(uint8_t) tile_cid = reinterpret_cast<G_CPTR(uint8_t)>(desc->tile_cid_va);
+        tile_ptr = codes + tile_off[tid_tile];
+        cid_t = static_cast<int>(tile_cid[tid_tile]);
+    }
     hix2_v6_visit_slice_generic_g<ROWS, USE_SLC>(
-        tile_ptr, is_soa ? n_kt : 1, cid_t, has_cb3,
+        tile_ptr, tile_stride, cid_t, has_cb3,
         desc->cb3_a_words[0], desc->cb3_a_words[1],
         desc->cb3_b_words[0], desc->cb3_b_words[1],
         slice_idx, fn);

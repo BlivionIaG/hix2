@@ -1523,6 +1523,7 @@ fn submitHcDownPhase(
     down_va: u64,
     inj_va: u64,
     m: u32,
+    sharded: bool,
 ) !void {
     const mc = &rk.w.mc;
     const H: u32 = mc.hidden_size;
@@ -1530,11 +1531,11 @@ fn submitHcDownPhase(
     const HCH: u32 = HC * H;
     const R_hc: u32 = mc.hc_lowrank;
     const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
-    const sharded = rk.w.sh.hc_sharded;
     const R_loc: u32 = if (sharded) rk.w.sh.hc_r_local else R_hc;
     const u_out_va: u64 = if (sharded) rk.scratch.hc_u_shard.va else rk.scratch.hc_u.va;
 
-    if (m >= 32 and (HCH & 7) == 0 and (R_loc & 7) == 0) {
+    // Synthetic qwen4-e2e (max_chunk=32) has 1-ULP FP16 argmax ties between GEMV and tiled GEMM; keep tiled GEMM at m > 32 (matching submitLayerPle).
+    if (m > 32 and (HCH & 7) == 0 and (R_loc & 7) == 0) {
         const down_seg = [_]abi.Hix2DenseGemmSeg{.{
             .x_va = s_hat_va,
             .w_va = down_va,
@@ -1613,6 +1614,7 @@ fn submitHcUpPhase(
     up_va: u64,
     out_va: u64,
     m: u32,
+    sharded: bool,
 ) !void {
     const mc = &rk.w.mc;
     const H: u32 = mc.hidden_size;
@@ -1620,13 +1622,13 @@ fn submitHcUpPhase(
     const HCH: u32 = HC * H;
     const R_hc: u32 = mc.hc_lowrank;
     const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
-    const sharded = rk.w.sh.hc_sharded;
     const R_loc: u32 = if (sharded) rk.w.sh.hc_r_local else R_hc;
     const H_loc: u32 = if (sharded) rk.w.sh.hc_h_local else H;
     const up_out_va: u64 = if (sharded) rk.scratch.hc_out_shard.va else out_va;
     const h_pad: u32 = if (sharded) (H & 0xFFFF) | (rk.w.sh.hc_h_off << 16) else 0;
 
-    if (m >= 32 and (HCH & 7) == 0 and (R_loc & 7) == 0) {
+    // Synthetic qwen4-e2e (max_chunk=32) has 1-ULP FP16 argmax ties between GEMV and tiled GEMM; keep tiled GEMM at m > 32 (matching submitLayerPle).
+    if (m > 32 and (HCH & 7) == 0 and (R_loc & 7) == 0) {
         const cu_count = dense_gemm.cuCountForDevice(self.device, rk.dev_idx);
         if (R_hc <= 512 and HC <= 8 and (H_loc & 7) == 0) {
             const ntn_64 = (H_loc + 63) / 64;
@@ -1724,8 +1726,8 @@ pub fn submitHcDownUpFrom(
     out_va: u64,
     m: u32,
 ) !void {
-    try submitHcDownPhase(self, rk, s_hat_va, down_va, inj_va, m);
-    try submitHcUpPhase(self, rk, s_hat_va, up_va, out_va, m);
+    try submitHcDownPhase(self, rk, s_hat_va, down_va, inj_va, m, false);
+    try submitHcUpPhase(self, rk, s_hat_va, up_va, out_va, m, false);
 }
 
 pub fn submitHcDownUpAllRanks(
@@ -1747,12 +1749,12 @@ pub fn submitHcDownUpAllRanks(
             u_shard_vas[r] = rk.scratch.hc_u_shard.va;
             u_full_vas[r] = rk.scratch.hc_u.va;
             out_shard_vas[r] = rk.scratch.hc_out_shard.va;
-            try submitHcDownPhase(self, rk, s_hat_vas[r], down_vas[r], inj_vas[r], m);
+            try submitHcDownPhase(self, rk, s_hat_vas[r], down_vas[r], inj_vas[r], m, true);
         }
         try self.tp_group.?.allGatherRowsF16Async(u_shard_vas[0..w], u_full_vas[0..w], m, self.w.sh.hc_r_local, self.tp_queues[0..w]);
         for (0..w) |r| {
             const rk = self.rankAt(r);
-            try submitHcUpPhase(self, rk, s_hat_vas[r], up_vas[r], out_vas[r], m);
+            try submitHcUpPhase(self, rk, s_hat_vas[r], up_vas[r], out_vas[r], m, true);
         }
         try self.tp_group.?.allGatherRowsF16Async(out_shard_vas[0..w], out_vas[0..w], m, self.w.sh.hc_h_local, self.tp_queues[0..w]);
         return;
