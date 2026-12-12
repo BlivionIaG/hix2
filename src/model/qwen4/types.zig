@@ -179,6 +179,8 @@ pub const Qwen4Kernels = struct {
     qsa_attn_split: hal.KernelDesc,
     qsa_attn_prefill: hal.KernelDesc,
     qsa_attn_prefill_split: hal.KernelDesc,
+    qsa_attn_prefill_bm16: hal.KernelDesc,
+    qsa_attn_prefill_bm16_split: hal.KernelDesc,
     qsa_attn_reduce: hal.KernelDesc,
     qsa_tail_warmup: hal.KernelDesc,
     qsa_miss_plan: hal.KernelDesc,
@@ -225,13 +227,34 @@ pub const Qwen4Kernels = struct {
     moe_sort_tiles: hal.KernelDesc,
     // HI2 v6.0 kernels
     v6_gemv_a8: hal.KernelDesc,
+    v6_gemv_a8_cta_sk4: hal.KernelDesc,
+    v6_gemv_a8_smallk: hal.KernelDesc,
+    v6_gemv_a8_m4: hal.KernelDesc,
+    v6_gemv_a8_m6: hal.KernelDesc,
+    v6_gemv_a8_m8: hal.KernelDesc,
+    v6_gemv_a8_grouped: hal.KernelDesc,
     v6_gemm_a8: hal.KernelDesc,
     v6_gemm_a8_bm16: hal.KernelDesc,
+    v6_gemm_a8_bm64: hal.KernelDesc,
+    v6_gemm_a8_splitk: hal.KernelDesc,
+    v6_gemm_a8_bm16_splitk: hal.KernelDesc,
+    v6_gemm_a8_bm64_splitk: hal.KernelDesc,
+    v6_splitk_reduce: hal.KernelDesc,
     v6_mul_row_scale: hal.KernelDesc,
+    v6_mul_row_scale_moe: hal.KernelDesc,
+    v6_unrot_out_128: hal.KernelDesc,
+    v6_unrot_out_128_moe: hal.KernelDesc,
     // Persistent decode megakernel
     decode_megakernel: hal.KernelDesc,
     decode_megakernel_prof: hal.KernelDesc,
+    decode_megakernel_v6: hal.KernelDesc,
+    decode_megakernel_tp: hal.KernelDesc,
+    decode_megakernel_v6_tp: hal.KernelDesc,
+    decode_megakernel_v6_tp_prof: hal.KernelDesc,
     verify_megakernel: hal.KernelDesc,
+    verify_megakernel_v6: hal.KernelDesc,
+    verify_megakernel_tp: hal.KernelDesc,
+    verify_megakernel_v6_tp: hal.KernelDesc,
     // Wave 2 HI2v5 & MoE sort additions
     moe_sort_hist: hal.KernelDesc,
     moe_sort_scatter: hal.KernelDesc,
@@ -239,6 +262,7 @@ pub const Qwen4Kernels = struct {
     v5_gemm_a8_bm64: hal.KernelDesc,
     v5_gemm_a8_bm64_splitk: hal.KernelDesc,
     moe_unrot_swiglu_fwht_i8: hal.KernelDesc,
+    moe_unrot_swiglu_fwht_v6_i8: hal.KernelDesc,
     // MTP speculative drafter kernels
     mtp_gemma_rmsnorm: hal.KernelDesc,
     mtp_broadcast_add: hal.KernelDesc,
@@ -340,6 +364,8 @@ pub fn loadQwen4KernelsForDev(
         .qsa_attn_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_split_f16"),
         .qsa_attn_prefill = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_f16"),
         .qsa_attn_prefill_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_split_f16"),
+        .qsa_attn_prefill_bm16 = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_f16"),
+        .qsa_attn_prefill_bm16_split = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_prefill_bm16_split_f16"),
         .qsa_attn_reduce = try device.getKernel(qsa_mod, "hix2_qwen4_qsa_attn_reduce_f16"),
         .qsa_tail_warmup = try device.getKernel(qsa_ws_mod, "hix2_qwen4_qsa_tail_union_warmup"),
         .qsa_miss_plan = try device.getKernel(qsa_ws_mod, "hix2_qwen4_qsa_miss_plan"),
@@ -382,18 +408,40 @@ pub fn loadQwen4KernelsForDev(
         .v5_splitk_reduce = try device.getKernel(v5_mod, "hix2_v5_splitk_reduce"),
         .moe_sort_tiles = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
         .v6_gemv_a8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8"),
+        .v6_gemv_a8_cta_sk4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cta_sk4"),
+        .v6_gemv_a8_smallk = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_smallk"),
+        .v6_gemv_a8_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_m4"),
+        .v6_gemv_a8_m6 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_m6"),
+        .v6_gemv_a8_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_m8"),
+        .v6_gemv_a8_grouped = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_grouped"),
         .v6_gemm_a8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8"),
         .v6_gemm_a8_bm16 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16"),
+        .v6_gemm_a8_bm64 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64"),
+        .v6_gemm_a8_splitk = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_splitk"),
+        .v6_gemm_a8_bm16_splitk = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16_splitk"),
+        .v6_gemm_a8_bm64_splitk = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64_splitk"),
+        .v6_splitk_reduce = try device.getKernel(v6_mod, "hix2_v6_splitk_reduce"),
         .v6_mul_row_scale = try device.getKernel(v6_mod, "hix2_v6_mul_row_scale"),
+        .v6_mul_row_scale_moe = try device.getKernel(v6_mod, "hix2_v6_mul_row_scale_moe"),
+        .v6_unrot_out_128 = try device.getKernel(v6_mod, "hix2_v6_unrot_out_128"),
+        .v6_unrot_out_128_moe = try device.getKernel(v6_mod, "hix2_v6_unrot_out_128_moe"),
         .decode_megakernel = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel"),
         .decode_megakernel_prof = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel_prof"),
+        .decode_megakernel_v6 = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel_v6"),
+        .decode_megakernel_tp = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel_tp"),
+        .decode_megakernel_v6_tp = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel_v6_tp"),
+        .decode_megakernel_v6_tp_prof = try device.getKernel(mega_mod, "hix2_qwen4_decode_megakernel_v6_tp_prof"),
         .verify_megakernel = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel"),
+        .verify_megakernel_v6 = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_v6"),
+        .verify_megakernel_tp = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_tp"),
+        .verify_megakernel_v6_tp = try device.getKernel(verify_mega_mod, "hix2_qwen4_verify_megakernel_v6_tp"),
         .moe_sort_hist = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_hist"),
         .moe_sort_scatter = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_scatter"),
         .moe_sort_tiles_1cta = try device.getKernel(moe_mod, "hix2_qwen4_moe_sort_tiles_1cta"),
         .v5_gemm_a8_bm64 = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bm64"),
         .v5_gemm_a8_bm64_splitk = try device.getKernel(v5_mod, "hix2_v5_gemm_a8_bm64_splitk"),
         .moe_unrot_swiglu_fwht_i8 = try device.getKernel(moe_mod, "hix2_qwen4_moe_unrot_swiglu_fwht_i8"),
+        .moe_unrot_swiglu_fwht_v6_i8 = try device.getKernel(moe_mod, "hix2_qwen4_moe_unrot_swiglu_fwht_v6_i8"),
         .mtp_gemma_rmsnorm = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_gemma_rmsnorm_f16"),
         .mtp_broadcast_add = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_broadcast_add_f16"),
         .mtp_swiglu = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_swiglu_f16"),
@@ -512,6 +560,9 @@ pub const LayerMoeWeights = struct {
     sh_gate: V5WeightHandle,
     sh_up: V5WeightHandle,
     sh_down: V5WeightHandle,
+    inter_local: u32 = 0,
+    w13_part_off: u32 = 0,
+    sh_inter_local: u32 = 0,
 };
 
 pub const LayerWeights = struct {
@@ -813,16 +864,73 @@ pub const Qwen4ShardingPlan = struct {
     qsa_o_k_lo: u32,
     qsa_o_k_slice: u32,
     // MoE
+    inter_k_align: u32,
     inter_local: u32,
+    max_inter_local: u32,
     moe_w13_part_off: u32,
     moe_w2_k_lo: u32,
     sh_inter_local: u32,
+    max_sh_inter_local: u32,
     moe_sh_off: u32,
     // LM head
     vocab_start: u32,
     vocab_local: u32,
     lm_block_lo: u32,
     lm_block_hi: u32,
+    // HyperConnections
+    hc_sharded: bool,
+    hc_r_local: u32,
+    hc_r_off: u32,
+    hc_h_local: u32,
+    hc_h_off: u32,
+
+    pub const InterShard = struct {
+        off: u32,
+        len: u32,
+    };
+
+    pub fn computeInterShard(total: u32, tp_world: u32, tp_rank: u32, k_align: u32, rotate_shift: u32) !InterShard {
+        if (tp_world != 1 and tp_world != 2 and tp_world != 4) return error.InvalidTpWorld;
+        if (tp_rank >= tp_world or total == 0) return error.InvalidTpRank;
+        if (tp_world == 1) {
+            return .{ .off = 0, .len = total };
+        }
+        if (k_align < 64 or (total % k_align) != 0) return error.InvalidTpWorld;
+        const n_blocks: u32 = total / k_align;
+        if (n_blocks < tp_world) return error.InvalidTpWorld;
+        const base: u32 = n_blocks / tp_world;
+        const rem: u32 = n_blocks % tp_world;
+        const rot: u32 = rotate_shift % tp_world;
+
+        var off_blocks: u32 = 0;
+        var my_blocks: u32 = 0;
+        for (0..tp_world) |ri| {
+            const r_u32: u32 = @intCast(ri);
+            const slot: u32 = (r_u32 + tp_world - rot) % tp_world;
+            const b: u32 = base + (if (slot < rem) @as(u32, 1) else 0);
+            if (r_u32 < tp_rank) {
+                off_blocks += b;
+            } else if (r_u32 == tp_rank) {
+                my_blocks = b;
+            }
+        }
+        return .{ .off = off_blocks * k_align, .len = my_blocks * k_align };
+    }
+
+    pub fn maxInterShardLen(total: u32, tp_world: u32, k_align: u32) u32 {
+        if (tp_world <= 1) return total;
+        const n_blocks = total / k_align;
+        const max_blocks = (n_blocks + tp_world - 1) / tp_world;
+        return max_blocks * k_align;
+    }
+
+    pub fn moeShardForLayer(self: Qwen4ShardingPlan, mc: *const model_config.ModelConfig, layer_idx: usize) InterShard {
+        return computeInterShard(mc.intermediate_size, self.tp_world, self.tp_rank, self.inter_k_align, @intCast(layer_idx)) catch unreachable;
+    }
+
+    pub fn shShardForLayer(self: Qwen4ShardingPlan, mc: *const model_config.ModelConfig, layer_idx: usize) InterShard {
+        return computeInterShard(mc.shared_expert_intermediate_size, self.tp_world, self.tp_rank, self.inter_k_align, @intCast(layer_idx)) catch unreachable;
+    }
 
     pub fn computeVocabShard(vocab_size: u32, tp_world: u32, tp_rank: u32, rot_out: u16) !struct {
         vocab_start: u32,
@@ -858,6 +966,10 @@ pub const Qwen4ShardingPlan = struct {
     }
 
     pub fn init(mc: *const model_config.ModelConfig, tp_world: u32, tp_rank: u32) !Qwen4ShardingPlan {
+        return initWithOptions(mc, tp_world, tp_rank, true);
+    }
+
+    pub fn initWithOptions(mc: *const model_config.ModelConfig, tp_world: u32, tp_rank: u32, allow_hc_shard: bool) !Qwen4ShardingPlan {
         if (tp_world != 1 and tp_world != 2 and tp_world != 4) return error.InvalidTpWorld;
         if (tp_rank >= tp_world) return error.InvalidTpRank;
 
@@ -871,9 +983,7 @@ pub const Qwen4ShardingPlan = struct {
         const inter: u32 = mc.intermediate_size;
         const sh_inter: u32 = mc.shared_expert_intermediate_size;
 
-        if ((h_k % tp_world) != 0 or (h_v % tp_world) != 0 or (h_q % tp_world) != 0 or
-            (inter % tp_world) != 0 or (sh_inter % tp_world) != 0)
-        {
+        if ((h_k % tp_world) != 0 or (h_v % tp_world) != 0 or (h_q % tp_world) != 0) {
             return error.InvalidTpWorld;
         }
 
@@ -884,25 +994,46 @@ pub const Qwen4ShardingPlan = struct {
         const c_gdn_loc = 2 * k_dim_loc + v_dim_loc;
 
         const h_q_loc = h_q / tp_world;
-        const shard_qsa_kv = (tp_world > 1) and ((h_kv % tp_world) == 0);
-        const h_kv_loc = if (shard_qsa_kv) h_kv / tp_world else h_kv;
+        const shard_qsa_kv = (tp_world > 1) and (((h_kv % tp_world) == 0) or ((tp_world % h_kv) == 0));
+        const h_kv_loc: u32 = if (!shard_qsa_kv)
+            h_kv
+        else if (h_kv >= tp_world)
+            h_kv / tp_world
+        else
+            1;
+        const kv_group_idx: u32 = if (!shard_qsa_kv)
+            0
+        else if (h_kv >= tp_world)
+            tp_rank
+        else
+            tp_rank / (tp_world / h_kv);
         const qsa_q_rows_loc = h_q_loc * 2 * d_qsa;
         const qsa_kv_rows_loc = h_kv_loc * d_qsa;
         const qsa_o_k_slice = h_q_loc * d_qsa;
 
-        const inter_loc = inter / tp_world;
-        const sh_inter_loc = sh_inter / tp_world;
+        const k_align: u32 = if (tp_world == 1) 1 else @max(@as(u32, 64), @max(@as(u32, mc.hi2_rot_in), mc.hi2_blk_k));
+        const moe0 = try computeInterShard(inter, tp_world, tp_rank, k_align, 0);
+        const sh0 = try computeInterShard(sh_inter, tp_world, tp_rank, k_align, 0);
+        const max_inter_loc = maxInterShardLen(inter, tp_world, k_align);
+        const max_sh_inter_loc = maxInterShardLen(sh_inter, tp_world, k_align);
 
         if (tp_world > 1) {
             if ((k_dim_loc % 64) != 0 or (v_dim_loc % 64) != 0 or (c_gdn_loc % 256) != 0 or
                 (qsa_q_rows_loc % 64) != 0 or (qsa_kv_rows_loc % 64) != 0 or
-                (inter_loc % 64) != 0 or (sh_inter_loc % 64) != 0)
+                (moe0.len % 64) != 0 or (sh0.len % 64) != 0)
             {
                 return error.InvalidTpWorld;
             }
         }
 
         const lm = try computeVocabShard(mc.vocab_size, tp_world, tp_rank, mc.hi2_rot_out);
+        const hc_sharded = allow_hc_shard and (tp_world > 1) and
+            (mc.hc_lowrank <= 512) and (mc.hc_count <= 8) and
+            (mc.hc_lowrank >= tp_world) and ((mc.hc_lowrank % tp_world) == 0) and
+            (mc.hidden_size >= tp_world) and ((mc.hidden_size % tp_world) == 0) and
+            (((mc.hc_lowrank / tp_world) & 7) == 0) and (((mc.hidden_size / tp_world) & 7) == 0);
+        const hc_r_loc: u32 = if (hc_sharded) mc.hc_lowrank / tp_world else mc.hc_lowrank;
+        const hc_h_loc: u32 = if (hc_sharded) mc.hidden_size / tp_world else mc.hidden_size;
         return .{
             .tp_world = tp_world,
             .tp_rank = tp_rank,
@@ -926,18 +1057,26 @@ pub const Qwen4ShardingPlan = struct {
             .qsa_q_rows_local = qsa_q_rows_loc,
             .qsa_q_row_off = tp_rank * qsa_q_rows_loc,
             .qsa_kv_rows_local = qsa_kv_rows_loc,
-            .qsa_kv_row_off = if (shard_qsa_kv) tp_rank * qsa_kv_rows_loc else 0,
+            .qsa_kv_row_off = kv_group_idx * qsa_kv_rows_loc,
             .qsa_o_k_lo = tp_rank * qsa_o_k_slice,
             .qsa_o_k_slice = qsa_o_k_slice,
-            .inter_local = inter_loc,
-            .moe_w13_part_off = tp_rank * inter_loc,
-            .moe_w2_k_lo = tp_rank * inter_loc,
-            .sh_inter_local = sh_inter_loc,
-            .moe_sh_off = tp_rank * sh_inter_loc,
+            .inter_k_align = k_align,
+            .inter_local = moe0.len,
+            .max_inter_local = max_inter_loc,
+            .moe_w13_part_off = moe0.off,
+            .moe_w2_k_lo = moe0.off,
+            .sh_inter_local = sh0.len,
+            .max_sh_inter_local = max_sh_inter_loc,
+            .moe_sh_off = sh0.off,
             .vocab_start = lm.vocab_start,
             .vocab_local = lm.vocab_local,
             .lm_block_lo = lm.block_lo,
             .lm_block_hi = lm.block_hi,
+            .hc_sharded = hc_sharded,
+            .hc_r_local = hc_r_loc,
+            .hc_r_off = if (hc_sharded) tp_rank * hc_r_loc else 0,
+            .hc_h_local = hc_h_loc,
+            .hc_h_off = if (hc_sharded) tp_rank * hc_h_loc else 0,
         };
     }
 };
@@ -962,7 +1101,17 @@ fn endsWithQuantBlobSub(name: []const u8, sub: []const u8) bool {
     return std.mem.endsWith(u8, prefix, sub);
 }
 
-pub fn isEntryShardedForTp(name: []const u8, shard_qsa_kv: bool) bool {
+fn isHcDownUpEntry(name: []const u8) bool {
+    return std.mem.eql(u8, name, "final_hc.down") or
+        std.mem.eql(u8, name, "final_hc.up") or
+        std.mem.endsWith(u8, name, ".attn_hc.down") or
+        std.mem.endsWith(u8, name, ".attn_hc.up") or
+        std.mem.endsWith(u8, name, ".mlp_hc.down") or
+        std.mem.endsWith(u8, name, ".mlp_hc.up");
+}
+
+pub fn isEntryShardedForTpEx(name: []const u8, shard_qsa_kv: bool, hc_sharded: bool) bool {
+    if (hc_sharded and isHcDownUpEntry(name)) return true;
     if (matchQuantBlobName(name, "lm_head")) return true;
     if (std.mem.indexOf(u8, name, ".gdn.") != null and !std.mem.endsWith(u8, name, ".gdn.norm")) return true;
     if (endsWithQuantBlobSub(name, ".qsa.q") or endsWithQuantBlobSub(name, ".qsa.o")) return true;
@@ -978,12 +1127,27 @@ pub fn isEntryShardedForTp(name: []const u8, shard_qsa_kv: bool) bool {
     return false;
 }
 
+pub fn isEntryShardedForTp(name: []const u8, shard_qsa_kv: bool) bool {
+    return isEntryShardedForTpEx(name, shard_qsa_kv, true);
+}
+
 pub fn computeWeightVramBytesTp(
     entries: []const hix2pack.Hix2PackEntry,
     n_routed_experts: u32,
     offload_moe: bool,
     tp_world: u32,
     shard_qsa_kv: bool,
+) usize {
+    return computeWeightVramBytesTpEx(entries, n_routed_experts, offload_moe, tp_world, shard_qsa_kv, true);
+}
+
+pub fn computeWeightVramBytesTpEx(
+    entries: []const hix2pack.Hix2PackEntry,
+    n_routed_experts: u32,
+    offload_moe: bool,
+    tp_world: u32,
+    shard_qsa_kv: bool,
+    hc_sharded: bool,
 ) usize {
     const w: usize = @max(@as(usize, 1), @as(usize, tp_world));
     var vram_bytes: usize = 64 * 1024;
@@ -1000,14 +1164,26 @@ pub fn computeWeightVramBytesTp(
             (endsWithQuantBlobSub(ent.name, ".moe.w13") or endsWithQuantBlobSub(ent.name, ".moe.w2"));
         if (!is_routed_moe) {
             const raw_len: usize = @intCast(ent.byte_len);
-            const eff_len: usize = if (w > 1 and isEntryShardedForTp(ent.name, shard_qsa_kv)) blk: {
-                const shard_overhead: usize = if (endsWithQuantBlobSub(ent.name, ".moe.w2"))
+            const eff_len: usize = if (w > 1 and isEntryShardedForTpEx(ent.name, shard_qsa_kv, hc_sharded)) blk: {
+                const is_qsa_kv = shard_qsa_kv and
+                    (endsWithQuantBlobSub(ent.name, ".qsa.k") or endsWithQuantBlobSub(ent.name, ".qsa.v"));
+                const shard_overhead: usize = if (isHcDownUpEntry(ent.name))
+                    0
+                else if (endsWithQuantBlobSub(ent.name, ".moe.w2"))
                     @as(usize, n_routed_experts) * 16384 + 65536
                 else if (endsWithQuantBlobSub(ent.name, ".moe.w13"))
                     @as(usize, n_routed_experts) * 2048 + 65536
                 else
                     131072;
-                break :blk (raw_len + w - 1) / w + shard_overhead;
+                const base_shard: usize = if (is_qsa_kv and w > 2)
+                    (raw_len + 1) / 2
+                else
+                    (raw_len + w - 1) / w;
+                const v6_margin: usize = if (std.mem.endsWith(u8, ent.name, ".hi2v6blob"))
+                    base_shard / 16
+                else
+                    0;
+                break :blk base_shard + v6_margin + shard_overhead;
             } else raw_len;
             vram_bytes += std.mem.alignForward(usize, @max(eff_len, 64), 128) + 256;
         }
@@ -1102,7 +1278,7 @@ pub fn computeScratchSizesTp(
     max_m: usize,
     max_active_seqs: usize,
     tp_world: u32,
-) [63 + v5_splitk_slots]usize {
+) [65 + v5_splitk_slots]usize {
     const sh = Qwen4ShardingPlan.init(mc, tp_world, 0) catch Qwen4ShardingPlan.init(mc, 1, 0) catch unreachable;
     const max_s: usize = @max(max_active_seqs, 1);
     const max_split_toks: usize = @max(@min(max_m, @max(max_s * 4, 32)), 4);
@@ -1121,8 +1297,8 @@ pub fn computeScratchSizesTp(
     const i_comp: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_compress_ratio)));
     const top_k: usize = @intCast(mc.num_experts_per_tok);
     const n_exp: usize = @intCast(mc.n_routed_experts);
-    const inter: usize = @intCast(sh.inter_local);
-    const sh_inter: usize = @intCast(sh.sh_inter_local);
+    const inter: usize = @intCast(sh.max_inter_local);
+    const sh_inter: usize = @intCast(sh.max_sh_inter_local);
     const vocab_local: usize = @intCast(sh.vocab_local);
     const ple_emb_dim: usize = @max(H, @as(usize, @intCast(mc.ple_embed_dim)));
     const max_sel: usize = @max(@as(usize, 1), @as(usize, @intCast(mc.indexer_budget)) / i_comp);
@@ -1142,6 +1318,8 @@ pub fn computeScratchSizesTp(
         max_m * HCH * 2,
         max_m * HCH * 2,
         max_m * R_hc * 2,
+        max_m * @as(usize, sh.hc_r_local) * 2, // hc_u_shard
+        max_m * @as(usize, sh.hc_h_local) * 2, // hc_out_shard
         max_m * HC * 2,
         max_m * H * 2,
         max_m * H * 2,
@@ -1266,6 +1444,8 @@ pub const Qwen4Scratch = struct {
     s: arena_mod.VramSlice,
     s_hat: arena_mod.VramSlice,
     hc_u: arena_mod.VramSlice,
+    hc_u_shard: arena_mod.VramSlice,
+    hc_out_shard: arena_mod.VramSlice,
     hc_inj: arena_mod.VramSlice,
     blk_in: arena_mod.VramSlice,
     sub_out: arena_mod.VramSlice,
@@ -1438,6 +1618,24 @@ test "computeWeightVramBytesTp reserves per-expert metadata for TP MoE shards" {
     try std.testing.expect(tp2_v6 >= naive_tp2_v6 + 256 * (16384 + 2048));
     try std.testing.expect(isEntryShardedForTp(&w2_v6, false));
     try std.testing.expect(isEntryShardedForTp("lm_head.hi2v6blob", false));
+    try std.testing.expect(isEntryShardedForTp("final_hc.down", false));
+    try std.testing.expect(isEntryShardedForTp("L0.attn_hc.up", false));
+    try std.testing.expect(isEntryShardedForTp("L47.mlp_hc.down", false));
+    try std.testing.expect(!isEntryShardedForTp("L0.attn_hc.norm", false));
+    try std.testing.expect(!isEntryShardedForTp("L0.attn_hc.inj", false));
+
+    var hc_dn_name = "L0.attn_hc.down".*;
+    var hc_up_name = "L0.attn_hc.up".*;
+    const hc_entries = [_]hix2pack.Hix2PackEntry{
+        .{ .name = &hc_dn_name, .dtype = .f16, .ndim = 2, .shape = .{ 320, 10240, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = 320 * 10240 * 2 },
+        .{ .name = &hc_up_name, .dtype = .f16, .ndim = 2, .shape = .{ 10240, 320, 0, 0, 0, 0, 0, 0 }, .data_offset = 0, .byte_len = 10240 * 320 * 2 },
+    };
+    const hc_tp1 = computeWeightVramBytesTp(&hc_entries, 512, false, 1, false);
+    const hc_tp4 = computeWeightVramBytesTp(&hc_entries, 512, false, 4, false);
+    try std.testing.expect(hc_tp4 < hc_tp1 / 3);
+    const hc_tp4_noshard = computeWeightVramBytesTpEx(&hc_entries, 512, false, 4, false, false);
+    try std.testing.expectEqual(hc_tp1, hc_tp4_noshard);
+    try std.testing.expect(hc_tp4_noshard > hc_tp4 + (hc_entries[0].byte_len + hc_entries[1].byte_len) / 2);
 }
 
 test {

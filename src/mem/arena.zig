@@ -49,6 +49,7 @@ pub const VramArena = struct {
         const alloc_sz = @max(size, 4);
         const total = @as(usize, @intCast(self.buf.size));
         if (aligned_off > total or alloc_sz > total - aligned_off) {
+            std.debug.print("[arena] OOM dev={d} offset={d} aligned={d} need={d} total={d}\n", .{ self.buf.dev_idx, self.offset, aligned_off, alloc_sz, total });
             return error.OutOfMemory;
         }
         self.offset = aligned_off + alloc_sz;

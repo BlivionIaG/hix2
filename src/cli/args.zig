@@ -5,6 +5,7 @@ const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
 const continuous_batch = @import("../model/inkling2/engine.zig");
 const spec = @import("../spec/spec.zig");
 const prof_mod = @import("../sched/prof.zig");
+const live_autotune = @import("../gpu/live_autotune.zig");
 
 pub const Command = enum {
     help,
@@ -56,6 +57,8 @@ pub const CliConfig = struct {
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
     prof_mode: prof_mod.ProfMode = .off,
+    autotune_mode: live_autotune.AutotuneMode = .off,
+    tune_cache_dir: ?[]const u8 = null,
 
     // Test & bench suites
     run_smoke: bool = false,
@@ -214,7 +217,7 @@ fn isKnownOption(s: []const u8) bool {
         "--iters",                  "--ref",               "--prefill-len",
         "--prefill-chunk",          "--golden-dir",        "--vision-golden-dir",
         "--video-golden-dir",       "--audio-golden-dir",  "--speech-golden-dir",
-        "--profile",
+        "--profile",                "--autotune",          "--tune-cache-dir",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -442,6 +445,19 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
             try out.print("Error: unknown --profile '{s}' (expected off, step, phase, or full)\n", .{pm_s});
             return error.InvalidArgs;
         };
+    } else if (std.mem.eql(u8, sp.flag, "--autotune")) {
+        const raw_mode = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.autotune_mode = live_autotune.parseMode(raw_mode) orelse {
+            try out.print("Error: unknown --autotune '{s}' (expected off, calibrate, or bandit)\n", .{raw_mode});
+            return error.InvalidArgs;
+        };
+    } else if (std.mem.eql(u8, sp.flag, "--tune-cache-dir")) {
+        const raw_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        if (raw_dir.len == 0) {
+            try out.print("Error: --tune-cache-dir requires a non-empty path\n", .{});
+            return error.InvalidArgs;
+        }
+        c.tune_cache_dir = raw_dir;
     } else if (std.mem.eql(u8, sp.flag, "--prune-safetensors")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.prune_safetensors = true;
@@ -647,6 +663,8 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --mtp-model <dir|file>            Override/companion MTP weights (safetensors file or dir)
             \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)
             \\  --profile <off|step|phase|full>   Opt-in eBPF/AQL profiler + /debug/profile (default: off)
+            \\  --autotune <off|calibrate|bandit> Opt-in SKU kernel autotuner (default: off)
+            \\  --tune-cache-dir <dir>            Override live-autotuner SKU JSON cache directory
             \\  -h, --help                        Show this help message
             \\
         , .{}),

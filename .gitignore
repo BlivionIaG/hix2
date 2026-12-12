@@ -10,3 +10,5 @@ specs/*.xml
 specs/*.html
 specs/*.zip
 
+.archify/
+__pycache__/

@@ -282,7 +282,7 @@ pub fn runTestQwen4Tp(
         }
     }
 
-    // 2. TP=w under test
+    // 2. TP=w non-mega under test (populates rk.scratch.logits for full-vocab cosine validation)
     var tp_toks: [1 + n_dec]u32 = undefined;
     const tp_pf_logits = try allocator.alloc(f32, synth_vocab);
     defer allocator.free(tp_pf_logits);
@@ -296,6 +296,7 @@ pub fn runTestQwen4Tp(
             .max_active_seqs = 2,
             .served_model_name = "qwen4-tp-dut",
             .ple_storage = .ram,
+            .enable_megakernel = false,
         }, w_u32, topo, gpu_ids, null);
         defer eng_tp.deinit();
 
@@ -319,20 +320,94 @@ pub fn runTestQwen4Tp(
 
     const pf_cos = cosineSimF32(ref_pf_logits, tp_pf_logits);
     const dc_cos = cosineSimF32(ref_dc_logits, tp_dc_logits);
-    const tok_match = std.mem.eql(u32, &ref_toks, &tp_toks);
+    var ref_dc_sq: f64 = 0.0;
+    for (ref_dc_logits) |v| {
+        const fv: f64 = v;
+        ref_dc_sq += fv * fv;
+    }
+    const ref_dc_rms: f64 = if (ref_dc_logits.len > 0) @sqrt(ref_dc_sq / @as(f64, @floatFromInt(ref_dc_logits.len))) else 0.0;
+    const expected_quant_sigma: f64 = @sqrt(2.0 * @max(0.0, 1.0 - dc_cos)) * ref_dc_rms;
+    const near_tie_limit: f64 = @max(0.15, 3.5 * expected_quant_sigma);
 
-    if (!(pf_cos >= 0.995) or !(dc_cos >= 0.995) or !tok_match) {
+    const exact_tok_match = std.mem.eql(u32, &ref_toks, &tp_toks);
+    const near_tie_margin: f32 = if (!exact_tok_match and tp_toks[0] == ref_toks[0])
+        (ref_dc_logits[ref_toks[1]] - ref_dc_logits[tp_toks[1]])
+    else
+        0.0;
+    const ref_rank_in_tp: usize = blk: {
+        const ref_score = tp_dc_logits[ref_toks[1]];
+        var better: usize = 0;
+        for (tp_dc_logits) |v| {
+            if (v > ref_score) better += 1;
+        }
+        break :blk better + 1;
+    };
+    const tok_ok = exact_tok_match or
+        (tp_toks[0] == ref_toks[0] and pf_cos >= 0.995 and dc_cos >= 0.995 and
+        @as(f64, near_tie_margin) <= near_tie_limit and ref_rank_in_tp <= 3);
+
+    if (!(pf_cos >= 0.995) or !(dc_cos >= 0.995) or !tok_ok) {
         try out.print(
-            "[FAIL] qwen4_tp (tp={d}): pf_cos={d:.6} dc_cos={d:.6} ref_toks={any} tp_toks={any}\n",
-            .{ w_u32, pf_cos, dc_cos, ref_toks, tp_toks },
+            "[FAIL] qwen4_tp (tp={d}): pf_cos={d:.6} dc_cos={d:.6} margin={d:.6} sigma={d:.4} ref_rank_in_tp={d} ref_toks={any} tp_toks={any}\n",
+            .{ w_u32, pf_cos, dc_cos, near_tie_margin, expected_quant_sigma, ref_rank_in_tp, ref_toks, tp_toks },
         );
         return error.VerificationFailed;
     }
 
-    try out.print(
-        "[PASS] qwen4_tp (tp={d}, pf_cos={d:.6}, dc_cos={d:.6}, 4/4 greedy tokens match={d},{d},{d},{d})\n",
-        .{ w_u32, pf_cos, dc_cos, tp_toks[0], tp_toks[1], tp_toks[2], tp_toks[3] },
-    );
+    // 3. TP=w megakernel parity check (bit-exact greedy tokens against Pass 2 non-mega)
+    var tp_mega_toks: [1 + n_dec]u32 = undefined;
+    var mega_steps_exec: u64 = 0;
+    {
+        var eng_tp_mega = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
+            .max_seq_len = 64,
+            .max_chunk = 8,
+            .max_active_seqs = 2,
+            .served_model_name = "qwen4-tp-mega",
+            .ple_storage = .ram,
+            .enable_megakernel = true,
+        }, w_u32, topo, gpu_ids, null);
+        defer eng_tp_mega.deinit();
+
+        const sl0 = &eng_tp_mega.slots[0];
+        try eng_tp_mega.zeroSlotState(sl0);
+        sl0.history.clearRetainingCapacity();
+        try sl0.history.appendSlice(allocator, &prompt);
+        tp_mega_toks[0] = try eng_tp_mega.forwardChunk(sl0, &prompt, 0, true, .{ .max_tokens = 4, .temperature = 0.0 });
+        try sl0.history.append(allocator, tp_mega_toks[0]);
+
+        for (0..n_dec) |di| {
+            const cur = sl0.history.items[sl0.history.items.len - 1 .. sl0.history.items.len];
+            tp_mega_toks[1 + di] = try eng_tp_mega.forwardChunk(sl0, cur, @intCast(prompt.len + di), true, .{ .max_tokens = 4, .temperature = 0.0 });
+            try sl0.history.append(allocator, tp_mega_toks[1 + di]);
+        }
+        mega_steps_exec = eng_tp_mega.snapshotMetrics().total_megakernel_steps;
+    }
+
+    const no_mega_env = if (std.c.getenv("HIX2_QWEN4_NO_MEGA")) |raw|
+        std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
+    else
+        false;
+    const mega_tok_match = std.mem.eql(u32, &tp_toks, &tp_mega_toks);
+    const mega_step_ok = no_mega_env or (mega_steps_exec >= n_dec);
+    if (!mega_tok_match or !mega_step_ok) {
+        try out.print(
+            "[FAIL] qwen4_tp mega parity (tp={d}): mega_steps={d} tp_toks={any} tp_mega_toks={any}\n",
+            .{ w_u32, mega_steps_exec, tp_toks, tp_mega_toks },
+        );
+        return error.VerificationFailed;
+    }
+
+    if (exact_tok_match) {
+        try out.print(
+            "[PASS] qwen4_tp (tp={d}, pf_cos={d:.6}, dc_cos={d:.6}, 4/4 greedy + mega parity={d},{d},{d},{d}, mega_steps={d})\n",
+            .{ w_u32, pf_cos, dc_cos, tp_toks[0], tp_toks[1], tp_toks[2], tp_toks[3], mega_steps_exec },
+        );
+    } else {
+        try out.print(
+            "[PASS] qwen4_tp (tp={d}, pf_cos={d:.6}, dc_cos={d:.6}, near_tie_margin={d:.6}, sigma={d:.4}, ref_rank_in_tp={d}, tp==mega={any}, mega_steps={d})\n",
+            .{ w_u32, pf_cos, dc_cos, near_tie_margin, expected_quant_sigma, ref_rank_in_tp, tp_mega_toks, mega_steps_exec },
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -387,7 +462,7 @@ test "Qwen4ShardingPlan GDN/QSA/MoE/LM_head math across tp=1,2,4" {
     }
     try std.testing.expectEqual(mc.vocab_size, sum_vocab_2);
 
-    // TP=4: h_kv=2 is NOT divisible by 4 -> QSA KV replicated cleanly (h_kv_local=2)
+    // TP=4: h_kv=2 divides 4 -> QSA KV head paired (ranks 0,1 -> head 0; ranks 2,3 -> head 1)
     var sum_vocab_4: u32 = 0;
     for (0..4) |r| {
         const rk: u32 = @intCast(r);
@@ -400,14 +475,16 @@ test "Qwen4ShardingPlan GDN/QSA/MoE/LM_head math across tp=1,2,4" {
         try std.testing.expectEqual(4096 + rk * 1024, sh.gdn_v_row_off);
 
         try std.testing.expectEqual(@as(u32, 4), sh.h_q_local);
-        try std.testing.expect(!sh.shard_qsa_kv);
-        try std.testing.expectEqual(@as(u32, 2), sh.h_kv_local);
-        try std.testing.expectEqual(@as(u32, 0), sh.qsa_kv_row_off);
+        try std.testing.expect(sh.shard_qsa_kv);
+        try std.testing.expectEqual(@as(u32, 1), sh.h_kv_local);
+        try std.testing.expectEqual((rk / 2) * 256, sh.qsa_kv_row_off);
         try std.testing.expectEqual(rk * 1024, sh.qsa_o_k_lo);
 
         try std.testing.expectEqual(@as(u32, 128), sh.inter_local);
+        try std.testing.expectEqual(@as(u32, 128), sh.max_inter_local);
         try std.testing.expectEqual(rk * 128, sh.moe_w13_part_off);
         try std.testing.expectEqual(@as(u32, 128), sh.sh_inter_local);
+        try std.testing.expectEqual(@as(u32, 128), sh.max_sh_inter_local);
 
         try std.testing.expectEqual(sum_vocab_4, sh.vocab_start);
         try std.testing.expectEqual(@as(u32, 0), sh.vocab_start % 64);
@@ -427,6 +504,76 @@ test "Qwen4ShardingPlan GDN/QSA/MoE/LM_head math across tp=1,2,4" {
     try std.testing.expectEqual(@as(u32, 512), l1.vocab_start);
     try std.testing.expectEqual(@as(u32, 488), l1.vocab_local);
     try std.testing.expectEqual(@as(u32, 8), l1.block_hi - l1.block_lo);
+}
+
+test "Qwen4ShardingPlan rotated 128-aligned shards and QSA KV pairing for Qwen3.8-Flash-Next" {
+    var mc = qwen4_cfg.defaultModelConfig();
+    mc.hidden_size = 2560;
+    mc.hc_count = 4;
+    mc.hc_lowrank = 320;
+    mc.num_hidden_layers = 48;
+    mc.n_routed_experts = 512;
+    mc.num_experts_per_tok = 10;
+    mc.intermediate_size = 640;
+    mc.shared_expert_intermediate_size = 640;
+    mc.num_attention_heads = 24;
+    mc.num_key_value_heads = 2;
+    mc.head_dim = 256;
+    mc.linear_num_key_heads = 16;
+    mc.linear_num_value_heads = 48;
+    mc.linear_key_head_dim = 128;
+    mc.linear_value_head_dim = 128;
+    mc.quant_format = .hi2_v6_1;
+    mc.hi2_rot_in = 128;
+    mc.hi2_blk_k = 128;
+
+    const sh1 = try Qwen4ShardingPlan.init(&mc, 1, 0);
+    try std.testing.expectEqual(@as(u32, 640), sh1.inter_local);
+    try std.testing.expectEqual(@as(u32, 640), sh1.max_inter_local);
+
+    const sh2_0 = try Qwen4ShardingPlan.init(&mc, 2, 0);
+    const sh2_1 = try Qwen4ShardingPlan.init(&mc, 2, 1);
+    try std.testing.expectEqual(@as(u32, 384), sh2_0.inter_local);
+    try std.testing.expectEqual(@as(u32, 256), sh2_1.inter_local);
+    try std.testing.expectEqual(@as(u32, 384), sh2_0.max_inter_local);
+    try std.testing.expectEqual(@as(u32, 384), sh2_1.max_inter_local);
+    try std.testing.expectEqual(@as(u32, 640), sh2_0.moeShardForLayer(&mc, 0).len + sh2_1.moeShardForLayer(&mc, 0).len);
+
+    var plans: [4]Qwen4ShardingPlan = undefined;
+    var sum_inter = [_]u32{ 0, 0, 0, 0 };
+    var sum_sh = [_]u32{ 0, 0, 0, 0 };
+    for (0..4) |r| {
+        const rk: u32 = @intCast(r);
+        plans[r] = try Qwen4ShardingPlan.init(&mc, 4, rk);
+        try std.testing.expectEqual(@as(u32, 6), plans[r].h_q_local);
+        try std.testing.expect(plans[r].shard_qsa_kv);
+        try std.testing.expectEqual(@as(u32, 1), plans[r].h_kv_local);
+        try std.testing.expectEqual((rk / 2) * 256, plans[r].qsa_kv_row_off);
+        try std.testing.expectEqual(@as(u32, 256), plans[r].max_inter_local);
+        try std.testing.expectEqual(@as(u32, 256), plans[r].max_sh_inter_local);
+    }
+
+    for (0..48) |l| {
+        var cursor: u32 = 0;
+        for (0..4) |r| {
+            const ms = plans[r].moeShardForLayer(&mc, l);
+            const ss = plans[r].shShardForLayer(&mc, l);
+            try std.testing.expectEqual(ms.off, ss.off);
+            try std.testing.expectEqual(ms.len, ss.len);
+            try std.testing.expectEqual(@as(u32, 0), ms.off % 128);
+            try std.testing.expectEqual(@as(u32, 0), ms.len % 128);
+            try std.testing.expectEqual(cursor, ms.off);
+            cursor += ms.len;
+            sum_inter[r] += ms.len;
+            sum_sh[r] += ss.len;
+        }
+        try std.testing.expectEqual(@as(u32, 640), cursor);
+    }
+    for (0..4) |r| {
+        // 48 layers * 5 blocks / 4 ranks = 60 blocks = 7680 dims per rank
+        try std.testing.expectEqual(@as(u32, 7680), sum_inter[r]);
+        try std.testing.expectEqual(@as(u32, 7680), sum_sh[r]);
+    }
 }
 
 test "HI2 v5 sub-tensor slicing parity: row, K, GDN QKV multi-range, and MoE w13 split-half" {

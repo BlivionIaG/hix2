@@ -860,6 +860,7 @@ pub const KfdAql = struct {
         if (linux.errno(rc) != .SUCCESS) return error.MmapFailed;
         const va: u64 = @intCast(rc);
         if (va < ap.gpuvm_base or va + aligned_size > ap.gpuvm_limit) {
+            std.debug.print("[kfd] reserveVa OOM: va=0x{x} size={d} range=[0x{x}, 0x{x}]\n", .{ va, aligned_size, ap.gpuvm_base, ap.gpuvm_limit });
             _ = linux.munmap(@ptrFromInt(va), aligned_size);
             return error.OutOfMemory;
         }
@@ -883,6 +884,7 @@ pub const KfdAql = struct {
         if (va > raw_va) _ = linux.munmap(@ptrFromInt(raw_va), @intCast(va - raw_va));
         if (tail > 0) _ = linux.munmap(@ptrFromInt(va + aligned), @intCast(tail));
         if (va < ap.gpuvm_base or va + aligned > ap.gpuvm_limit) {
+            std.debug.print("[kfd] reserveAlignedVa2M OOM: va=0x{x} size={d} range=[0x{x}, 0x{x}]\n", .{ va, aligned, ap.gpuvm_base, ap.gpuvm_limit });
             _ = linux.munmap(@ptrFromInt(va), aligned);
             return error.OutOfMemory;
         }

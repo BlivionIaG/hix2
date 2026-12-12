@@ -327,13 +327,31 @@ pub const ModelConfig = struct {
                 }
             },
             .qwen4_moe => {
-                if (self.hidden_size != 2048 or
-                    self.num_hidden_layers != 40 or
-                    self.n_routed_experts != 256 or
-                    self.intermediate_size != 512 or
-                    self.num_attention_heads != 16 or
-                    self.num_key_value_heads != 2 or
-                    self.head_dim != 256)
+                if (self.hidden_size < 128 or
+                    self.hidden_size > 4096 or
+                    (self.hidden_size % 128) != 0 or
+                    self.num_hidden_layers < 1 or
+                    self.num_hidden_layers > 128 or
+                    self.n_routed_experts < 1 or
+                    self.n_routed_experts > 512 or
+                    self.num_experts_per_tok < 1 or
+                    self.num_experts_per_tok > 16 or
+                    self.intermediate_size < 128 or
+                    (self.intermediate_size % 128) != 0 or
+                    self.shared_expert_intermediate_size < 128 or
+                    (self.shared_expert_intermediate_size % 128) != 0 or
+                    self.hc_count != 4 or
+                    self.hc_lowrank < 64 or
+                    (self.hc_lowrank % 64) != 0 or
+                    self.head_dim != 256 or
+                    self.num_attention_heads < 1 or
+                    self.num_key_value_heads < 1 or
+                    (self.num_attention_heads % self.num_key_value_heads) != 0 or
+                    self.linear_conv_kernel_dim != 4 or
+                    self.linear_key_head_dim != 128 or
+                    self.linear_value_head_dim != 128 or
+                    self.indexer_head_dim != 128 or
+                    self.indexer_compress_ratio != 4)
                 {
                     return error.UnsupportedModelDimensions;
                 }
@@ -1376,4 +1394,66 @@ test "parseConfigJson parses HI2 v6.1 metadata and validates optional blk_k" {
     try std.testing.expectError(error.UnsupportedHi2Config, parseConfigJson(std.testing.allocator, v5_bk));
     const bad_cb_v61 = "{\"model_type\":\"qwen4_moe\",\"quantization_config\":{\"quant_method\":\"hi2\",\"format_version\":\"6.1\",\"codebook\":\"bogus\"}}";
     try std.testing.expectError(error.UnsupportedHi2Codebook, parseConfigJson(std.testing.allocator, bad_cb_v61));
+}
+
+test "parseConfigJson and validateKernelSupport accept Qwen3.8-Flash-Next (qwen4_exp HI2 v6.1)" {
+    const flash_next_cfg =
+        \\{
+        \\  "architectures": ["Qwen4ExpForConditionalGeneration"],
+        \\  "model_type": "qwen4_exp",
+        \\  "quantization_config": {
+        \\    "quant_method": "hi2",
+        \\    "format_version": "6.1",
+        \\    "codebook": "u24_trellis",
+        \\    "requires": ["plain8", "u24_p3sum_k3p75", "u24_p4sum_f3", "u24_p4sum_k3p25", "u24_tri_f2_k4p25_d2"],
+        \\    "outer_svh": true,
+        \\    "rot_in": 128,
+        \\    "rot_out": 1,
+        \\    "blk_k": 128
+        \\  },
+        \\  "text_config": {
+        \\    "hidden_size": 2560,
+        \\    "hc_count": 4,
+        \\    "hc_lowrank": 320,
+        \\    "num_hidden_layers": 48,
+        \\    "num_experts": 512,
+        \\    "num_experts_per_tok": 10,
+        \\    "moe_intermediate_size": 640,
+        \\    "shared_expert_intermediate_size": 640,
+        \\    "num_attention_heads": 24,
+        \\    "num_key_value_heads": 2,
+        \\    "head_dim": 256,
+        \\    "linear_num_key_heads": 16,
+        \\    "linear_key_head_dim": 128,
+        \\    "linear_num_value_heads": 48,
+        \\    "linear_value_head_dim": 128,
+        \\    "linear_conv_kernel_dim": 4,
+        \\    "indexer_budget": 2048,
+        \\    "indexer_compress_ratio": 4,
+        \\    "indexer_head_dim": 128,
+        \\    "indexer_kv_heads": 1,
+        \\    "indexer_n_heads": 4,
+        \\    "ple_layer_ids": [2],
+        \\    "ple_embed_dim": 2560,
+        \\    "mtp_num_hidden_layers": 1,
+        \\    "vocab_size": 248320
+        \\  }
+        \\}
+    ;
+    const mc = try parseConfigJson(std.testing.allocator, flash_next_cfg);
+    try mc.validateKernelSupport();
+    try std.testing.expectEqual(ModelArch.qwen4_moe, mc.arch);
+    try std.testing.expectEqual(QuantFormat.hi2_v6_1, mc.quant_format);
+    try std.testing.expectEqual(@as(u32, 2560), mc.hidden_size);
+    try std.testing.expectEqual(@as(u32, 320), mc.hc_lowrank);
+    try std.testing.expectEqual(@as(u32, 48), mc.num_hidden_layers);
+    try std.testing.expectEqual(@as(u32, 512), mc.n_routed_experts);
+    try std.testing.expectEqual(@as(u32, 10), mc.num_experts_per_tok);
+    try std.testing.expectEqual(@as(u32, 640), mc.intermediate_size);
+    try std.testing.expectEqual(@as(u32, 640), mc.shared_expert_intermediate_size);
+    try std.testing.expectEqual(@as(u32, 24), mc.num_attention_heads);
+    try std.testing.expectEqual(@as(u32, 48), mc.linear_num_value_heads);
+    try std.testing.expect(!mc.isPleLayer(0));
+    try std.testing.expect(mc.isPleLayer(1));
+    try std.testing.expect(!mc.isPleLayer(2));
 }
