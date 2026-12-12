@@ -2249,7 +2249,7 @@ __device__ __forceinline__ void qwen4_hc_sublayer_in_unified(
                         ? (reinterpret_cast<G_CPTR(uint4)>(down_va) + static_cast<uint64_t>(r) * hch_v4)
                         : (reinterpret_cast<G_CPTR(uint4)>(inj_va) + static_cast<uint64_t>(r - R_loc) * hch_v4);
                     for (uint32_t p = (tid & 127u); p < hch_v4; p += 128u) {
-                        const uint4 xv = (p < 1536u) ? smem.hc.s_x4[p] : s4[p];
+                        const uint4 xv = (p < 1536u) ? static_cast<uint4>(smem.hc.s_x4[p]) : static_cast<uint4>(s4[p]);
                         const uint4 wv = hix2_load_u4_slc(&w4[p]);
                         acc = hix2_dot2_u32(xv.x, wv.x, acc);
                         acc = hix2_dot2_u32(xv.y, wv.y, acc);
@@ -2339,8 +2339,8 @@ __device__ __forceinline__ void qwen4_hc_sublayer_in_unified(
                     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
                     for (uint32_t p = lane; p < r_v4; p += 32u) {
                         const uint4 xv = row_in_lds
-                            ? smem.hc.s_x4[lds_base_t + p]
-                            : hu4[static_cast<uint64_t>(t) * r_v4 + p];
+                            ? static_cast<uint4>(smem.hc.s_x4[lds_base_t + p])
+                            : static_cast<uint4>(hu4[static_cast<uint64_t>(t) * r_v4 + p]);
                         const uint4 wv0 = hix2_load_u4_slc(&up_u4[(0ull * H_loc + i) * r_v4 + p]);
                         const uint4 wv1 = hix2_load_u4_slc(&up_u4[(1ull * H_loc + i) * r_v4 + p]);
                         const uint4 wv2 = hix2_load_u4_slc(&up_u4[(2ull * H_loc + i) * r_v4 + p]);
