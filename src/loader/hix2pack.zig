@@ -622,15 +622,19 @@ fn readLinuxMemAvailableBytes() ?u64 {
     return parseMemAvailableBytes(buf[0..filled]);
 }
 
+pub fn shouldDropPageCacheForMem(pack_bytes: u64, mem_avail: ?u64) bool {
+    const headroom_bytes: u64 = 64 * 1024 * 1024 * 1024;
+    const avail = mem_avail orelse return true;
+    return avail < pack_bytes +| headroom_bytes;
+}
+
 pub fn shouldDropPageCache(pack_bytes: u64) bool {
     if (std.c.getenv("HIX2_DROP_PAGE_CACHE")) |raw| {
         const s = std.mem.sliceTo(raw, 0);
         if (std.mem.eql(u8, s, "1")) return true;
         if (std.mem.eql(u8, s, "0")) return false;
     }
-    const mem_avail = readLinuxMemAvailableBytes() orelse return true;
-    const headroom_bytes: u64 = 64 * 1024 * 1024 * 1024;
-    return mem_avail < pack_bytes +| headroom_bytes;
+    return shouldDropPageCacheForMem(pack_bytes, readLinuxMemAvailableBytes());
 }
 
 /// Streaming reader keeping `< 350 MiB` host RAM by reading individual `.hix2pack`
@@ -1021,9 +1025,21 @@ test "parseMemAvailableBytes and shouldDropPageCache policy" {
     try std.testing.expectEqual(@as(?u64, 425_924_948 * 1024), parseMemAvailableBytes(sample));
     try std.testing.expectEqual(@as(?u64, null), parseMemAvailableBytes("MemTotal: 100 kB\n"));
 
+    const gib: u64 = 1024 * 1024 * 1024;
+    try std.testing.expect(shouldDropPageCacheForMem(1, null));
+    try std.testing.expect(shouldDropPageCacheForMem(1, 16 * gib));
+    try std.testing.expect(shouldDropPageCacheForMem(1, 64 * gib));
+    try std.testing.expect(!shouldDropPageCacheForMem(1, 65 * gib));
+    try std.testing.expect(!shouldDropPageCacheForMem(121 * gib, 500 * gib));
+    try std.testing.expect(shouldDropPageCacheForMem(std.math.maxInt(u64), 500 * gib));
+
     if (readLinuxMemAvailableBytes()) |avail| {
         if (std.c.getenv("HIX2_DROP_PAGE_CACHE") == null) {
-            try std.testing.expect(!shouldDropPageCache(1));
+            if (avail > 64 * gib) {
+                try std.testing.expect(!shouldDropPageCache(1));
+            } else {
+                try std.testing.expect(shouldDropPageCache(1));
+            }
             try std.testing.expect(shouldDropPageCache(avail));
         }
     }
