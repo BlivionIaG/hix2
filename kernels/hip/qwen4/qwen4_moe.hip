@@ -1254,35 +1254,28 @@ void hix2_qwen4_moe_sort_scatter(Hix2Qwen4MoeSortParArgs args) {
     __shared__ uint32_t w_buf[8 * 512];
     __shared__ uint32_t s_wave_e[8];
     __shared__ uint32_t s_wave_t[8];
-
-    G_CPTR(uint32_t) ch = reinterpret_cast<G_CPTR(uint32_t)>(args.cta_hist_va);
-    uint32_t my_off[2] = { 0u, 0u };
-    uint32_t ecnt[2] = { 0u, 0u };
-    #pragma unroll
-    for (int pass = 0; pass < 2; ++pass) {
-        const uint32_t e = static_cast<uint32_t>(pass) * 256u + tid;
-        if (e < emod) {
-            uint32_t pref = 0u;
-            uint32_t tot = 0u;
-            for (uint32_t j = 0u; j < G; ++j) {
-                const uint32_t c = ch[static_cast<uint64_t>(j) * emod + e];
-                if (j < b) pref += c;
-                tot += c;
-            }
-            my_off[pass] = pref;
-            ecnt[pass] = tot;
-        }
+    __shared__ uint32_t s_run_e;
+    __shared__ uint32_t s_run_t;
+    if (tid == 0u) {
+        s_run_e = 0u;
+        s_run_t = 0u;
     }
 
+    G_CPTR(uint32_t) ch = reinterpret_cast<G_CPTR(uint32_t)>(args.cta_hist_va);
     G_PTR(Hix2MoeCtaInfo) cta_info = reinterpret_cast<G_PTR(Hix2MoeCtaInfo)>(args.cta_info_va);
-    uint32_t run_e = 0u;
-    uint32_t run_t = 0u;
-    #pragma unroll
-    for (int pass = 0; pass < 2; ++pass) {
-        const uint32_t base_e = static_cast<uint32_t>(pass) * 256u;
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        const uint32_t base_e = pass * 256u;
         if (base_e < emod) {
             const uint32_t e = base_e + tid;
-            const uint32_t ve0 = (e < emod) ? ecnt[pass] : 0u;
+            uint32_t pref = 0u;
+            uint32_t ve0 = 0u;
+            if (e < emod) {
+                for (uint32_t j = 0u; j < G; ++j) {
+                    const uint32_t c = ch[static_cast<uint64_t>(j) * emod + e];
+                    if (j < b) pref += c;
+                    ve0 += c;
+                }
+            }
             const uint32_t vt0 = (e < emod) ? hix2_moe_num_tiles(ve0, bm) : 0u;
             uint32_t ve = ve0;
             uint32_t vt = vt0;
@@ -1292,8 +1285,8 @@ void hix2_qwen4_moe_sort_scatter(Hix2Qwen4MoeSortParArgs args) {
                 s_wave_t[wave] = vt;
             }
             __syncthreads();
-            uint32_t w_off_e = 0u;
-            uint32_t w_off_t = 0u;
+            uint32_t w_off_e = s_run_e;
+            uint32_t w_off_t = s_run_t;
             #pragma unroll
             for (uint32_t w = 0u; w < 8u; ++w) {
                 if (w < wave) {
@@ -1301,10 +1294,10 @@ void hix2_qwen4_moe_sort_scatter(Hix2Qwen4MoeSortParArgs args) {
                     w_off_t += s_wave_t[w];
                 }
             }
-            const uint32_t excl_e = run_e + w_off_e + ve - ve0;
-            const uint32_t excl_t = run_t + w_off_t + vt - vt0;
+            const uint32_t excl_e = w_off_e + ve - ve0;
+            const uint32_t excl_t = w_off_t + vt - vt0;
             if (e < emod) {
-                s_off[e] = excl_e + my_off[pass];
+                s_off[e] = excl_e + pref;
                 if (b == 0u) {
                     for (uint32_t t = 0u; t < vt0; ++t) {
                         const uint32_t rem = ve0 - t * bm;
@@ -1315,21 +1308,24 @@ void hix2_qwen4_moe_sort_scatter(Hix2Qwen4MoeSortParArgs args) {
                     }
                 }
             }
-            uint32_t pass_e = 0u;
-            uint32_t pass_t = 0u;
-            #pragma unroll
-            for (uint32_t w = 0u; w < 8u; ++w) {
-                pass_e += s_wave_e[w];
-                pass_t += s_wave_t[w];
+            __syncthreads();
+            if (tid == 0u) {
+                uint32_t pe = 0u;
+                uint32_t pt = 0u;
+                #pragma unroll
+                for (uint32_t w = 0u; w < 8u; ++w) {
+                    pe += s_wave_e[w];
+                    pt += s_wave_t[w];
+                }
+                s_run_e += pe;
+                s_run_t += pt;
             }
-            run_e += pass_e;
-            run_t += pass_t;
             __syncthreads();
         }
     }
     if (b == 0u && tid == 0u) {
-        *reinterpret_cast<G_PTR(uint32_t)>(args.num_ctas_va) = run_t;
-        reinterpret_cast<G_PTR(uint32_t)>(args.num_ctas_va)[1] = run_e;
+        *reinterpret_cast<G_PTR(uint32_t)>(args.num_ctas_va) = s_run_t;
+        reinterpret_cast<G_PTR(uint32_t)>(args.num_ctas_va)[1] = s_run_e;
     }
 
     const uint32_t per_cta = (pairs + G - 1u) / G;
