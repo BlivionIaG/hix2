@@ -7082,15 +7082,21 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                             if constexpr (IS_V6) {
                                 bool all_ns = true;
                                 bool any_ns = false;
+                                const bool sh_gate_ns = qdesc_v6_is_non_soa(lay->moe_sh_gate_descs_va);
+                                const bool sh_up_ns = qdesc_v6_is_non_soa(lay->moe_sh_up_descs_va);
+                                const bool sh_any_ns = sh_gate_ns || sh_up_ns;
+                                all_ns = sh_gate_ns && sh_up_ns;
+                                any_ns = sh_any_ns;
+                                bool routed_all_ns = false;
                                 auto acc_ns = [&](uint64_t dva) {
                                     const bool ns = qdesc_v6_is_non_soa(dva);
                                     all_ns = all_ns && ns;
                                     any_ns = any_ns || ns;
+                                    routed_all_ns = routed_all_ns && ns;
                                 };
-                                acc_ns(lay->moe_sh_gate_descs_va);
-                                acc_ns(lay->moe_sh_up_descs_va);
                                 if constexpr (!IsVerify) {
                                     const uint32_t n_act = is_moe_ep ? s_loop.ep_cnt : top_k;
+                                    routed_all_ns = (n_act > 0u);
                                     for (uint32_t p = 0u; p < n_act; ++p) {
                                         const uint32_t pid = is_moe_ep ? static_cast<uint32_t>(s_loop.ep_pids[p]) : p;
                                         const uint32_t geid = s_loop.router_ids[pid] % n_exp;
@@ -7098,6 +7104,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                                         acc_ns(qdesc_at<true>(lay->moe_w13_descs_va, eid));
                                     }
                                 } else {
+                                    routed_all_ns = (n_uniq > 0u);
                                     G_CPTR(uint32_t) ueids = reinterpret_cast<G_CPTR(uint32_t)>(st->moe_uniq_eids_va);
                                     for (uint32_t u = 0u; u < n_uniq; ++u) {
                                         acc_ns(qdesc_at<true>(lay->moe_w13_descs_va, ueids[u]));
@@ -7105,6 +7112,8 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                                 }
                                 if (all_ns) ns_flags |= 16u;
                                 if (any_ns) ns_flags |= 32u;
+                                if (routed_all_ns) ns_flags |= 64u;
+                                if (sh_any_ns) ns_flags |= 128u;
                             }
                             s_loop.v6.site = 3u;
                             s_loop.v6.tot = tot_m2;
@@ -7470,16 +7479,19 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                             if (tid == 0u) {
                                 uint32_t ns_flags = 0u;
                                 if constexpr (IS_V6) {
-                                    bool all_ns = true;
-                                    bool any_ns = false;
+                                    const bool sh_any_ns = qdesc_v6_is_non_soa(lay->moe_sh_down_descs_va);
+                                    bool all_ns = sh_any_ns;
+                                    bool any_ns = sh_any_ns;
+                                    bool routed_all_ns = false;
                                     auto acc_ns = [&](uint64_t dva) {
                                         const bool ns = qdesc_v6_is_non_soa(dva);
                                         all_ns = all_ns && ns;
                                         any_ns = any_ns || ns;
+                                        routed_all_ns = routed_all_ns && ns;
                                     };
-                                    acc_ns(lay->moe_sh_down_descs_va);
                                     if constexpr (!IsVerify) {
                                         const uint32_t n_act = is_moe_ep ? s_loop.ep_cnt : top_k;
+                                        routed_all_ns = (n_act > 0u);
                                         for (uint32_t p = 0u; p < n_act; ++p) {
                                             const uint32_t pid = is_moe_ep ? static_cast<uint32_t>(s_loop.ep_pids[p]) : p;
                                             const uint32_t geid = s_loop.router_ids[pid] % n_exp;
@@ -7487,6 +7499,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                                             acc_ns(qdesc_at<true>(lay->moe_w2_descs_va, eid));
                                         }
                                     } else {
+                                        routed_all_ns = (n_uniq > 0u);
                                         G_CPTR(uint32_t) ueids = reinterpret_cast<G_CPTR(uint32_t)>(st->moe_uniq_eids_va);
                                         for (uint32_t u = 0u; u < n_uniq; ++u) {
                                             acc_ns(qdesc_at<true>(lay->moe_w2_descs_va, ueids[u]));
@@ -7494,6 +7507,8 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                                     }
                                     if (all_ns) ns_flags |= 16u;
                                     if (any_ns) ns_flags |= 32u;
+                                    if (routed_all_ns) ns_flags |= 64u;
+                                    if (sh_any_ns) ns_flags |= 128u;
                                 }
                                 s_loop.v6.site = 4u;
                                 s_loop.v6.tot = tot_m5;
@@ -8623,7 +8638,33 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                         }
                     };
                     if constexpr (IS_V6) {
-                        qwen4_v6_gemm_sk_dispatch(uniform_u32(s_loop.v6.flags), tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
+                        const uint32_t raw_flags = uniform_u32(s_loop.v6.flags);
+                        const uint32_t site_g = uniform_u32(s_loop.v6.site);
+                        const bool split_moe_passes =
+                            (site_g == 3u || site_g == 4u) &&
+                            ((raw_flags & 16u) == 0u) && ((raw_flags & 32u) != 0u) &&
+                            ((raw_flags & 64u) != 0u);
+                        const uint32_t split_u_g = uniform_u32((site_g == 3u) ? s_loop.v6.u5 : s_loop.v6.u0);
+                        const uint32_t n_passes = (split_moe_passes && split_u_g > 0u && tot_tasks > split_u_g) ? 2u : 1u;
+                        for (uint32_t pass = 0u; pass < n_passes; ++pass) {
+                            const uint32_t pass_off = (n_passes == 2u && pass == 1u) ? split_u_g : 0u;
+                            const uint32_t pass_tot = (n_passes == 2u)
+                                ? ((pass == 0u) ? split_u_g : (tot_tasks - split_u_g))
+                                : tot_tasks;
+                            const uint32_t pass_flags = (n_passes == 2u)
+                                ? ((pass == 0u)
+                                    ? ((raw_flags & ~48u) | ((raw_flags & 128u) != 0u ? 32u : 0u))
+                                    : ((raw_flags & ~48u) | 48u))
+                                : raw_flags;
+                            qwen4_v6_gemm_sk_dispatch(
+                                pass_flags, pass_tot, cta, mega_ctas, wave, lane,
+                                [&](uint32_t u_rel, uint64_t& d_va, uint64_t& xi8, uint64_t& xsc,
+                                    uint64_t& ova, uint32_t& ostride, uint64_t& ooff, bool& f32,
+                                    uint32_t& blk, uint32_t& m_act, uint64_t& xrp, uint64_t& orp) __attribute__((always_inline)) {
+                                    resolve_m_task(pass_off + u_rel, d_va, xi8, xsc, ova, ostride, ooff, f32, blk, m_act, xrp, orp);
+                                });
+                            if (pass + 1u < n_passes) __syncthreads();
+                        }
                     } else {
                         qwen4_v5_gemm_sk_dispatch(allow_lds, tot_tasks, cta, mega_ctas, tid, resolve_m_task);
                     }
