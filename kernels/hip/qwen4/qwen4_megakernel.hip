@@ -7090,39 +7090,29 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                             if constexpr (IS_V6) {
                                 bool all_ns = true;
                                 bool any_ns = false;
-                                bool sh_soa = true;
-                                bool rt_ns = (IsVerify && n_uniq > 0u);
-                                auto acc_sh_ns = [&](uint64_t dva) {
+                                auto acc_ns = [&](uint64_t dva) {
                                     const bool ns = qdesc_v6_is_non_soa(dva);
                                     all_ns = all_ns && ns;
                                     any_ns = any_ns || ns;
-                                    sh_soa = sh_soa && !ns;
                                 };
-                                auto acc_rt_ns = [&](uint64_t dva) {
-                                    const bool ns = qdesc_v6_is_non_soa(dva);
-                                    all_ns = all_ns && ns;
-                                    any_ns = any_ns || ns;
-                                    rt_ns = rt_ns && ns;
-                                };
-                                acc_sh_ns(lay->moe_sh_gate_descs_va);
-                                acc_sh_ns(lay->moe_sh_up_descs_va);
+                                acc_ns(lay->moe_sh_gate_descs_va);
+                                acc_ns(lay->moe_sh_up_descs_va);
                                 if constexpr (!IsVerify) {
                                     const uint32_t n_act = is_moe_ep ? s_loop.ep_cnt : top_k;
                                     for (uint32_t p = 0u; p < n_act; ++p) {
                                         const uint32_t pid = is_moe_ep ? static_cast<uint32_t>(s_loop.ep_pids[p]) : p;
                                         const uint32_t geid = s_loop.router_ids[pid] % n_exp;
                                         const uint32_t eid = is_moe_ep ? (geid / ep_w) : geid;
-                                        acc_rt_ns(qdesc_at<true>(lay->moe_w13_descs_va, eid));
+                                        acc_ns(qdesc_at<true>(lay->moe_w13_descs_va, eid));
                                     }
                                 } else {
                                     G_CPTR(uint32_t) ueids = reinterpret_cast<G_CPTR(uint32_t)>(st->moe_uniq_eids_va);
                                     for (uint32_t u = 0u; u < n_uniq; ++u) {
-                                        acc_rt_ns(qdesc_at<true>(lay->moe_w13_descs_va, ueids[u]));
+                                        acc_ns(qdesc_at<true>(lay->moe_w13_descs_va, ueids[u]));
                                     }
                                 }
                                 if (all_ns) ns_flags |= 16u;
                                 if (any_ns) ns_flags |= 32u;
-                                if (IsVerify && sh_soa && rt_ns) ns_flags |= 64u;
                             }
                             s_loop.v6.site = 3u;
                             s_loop.v6.tot = tot_m2;
@@ -8653,8 +8643,8 @@ __device__ __forceinline__ void qwen4_megakernel_body(uint64_t state_va) {
                     if constexpr (IS_V6) {
                         const uint32_t v6_f = uniform_u32(s_loop.v6.flags);
                         const uint32_t s_site = uniform_u32(s_loop.v6.site);
-                        const uint32_t split_soa_cnt = ((v6_f & 64u) != 0u && (s_site == 3u || s_site == 4u))
-                            ? uniform_u32((s_site == 3u) ? s_loop.v6.u5 : s_loop.v6.u0)
+                        const uint32_t split_soa_cnt = ((v6_f & 64u) != 0u && s_site == 4u)
+                            ? uniform_u32(s_loop.v6.u0)
                             : 0u;
                         qwen4_v6_gemm_sk_dispatch(v6_f, tot_tasks, split_soa_cnt, cta, mega_ctas, wave, lane, resolve_m_task);
                     } else {
