@@ -1439,31 +1439,70 @@ __device__ __forceinline__ void mtp_phase_q4_lm_part(
     const bool use_u4_w = ((k_u2 & 1u) == 0u) && ((st->lm_q4_w_va & 15ull) == 0ull);
     if (use_u4_w) {
         // Adjacent 16-element weight groups share one 128-element scale and one 16-byte uint4 load.
-        // 2x-p unroll issues two 16B nontemporal loads per iteration while keeping VGPRs <= 90.
+        // L3-cached loads allow d0 (post) to warm L3 and d1..d4 (draft) to reuse lm_head_q4 from L3;
+        // 2-row software pipelining shares LDS activation loads across two output rows per wave.
         const uint32_t n_pairs = k_u2 >> 1;
         G_CPTR(mtp_u32x4) w4_base = reinterpret_cast<G_CPTR(mtp_u32x4)>(w_base);
         #pragma nounroll
-        for (uint32_t row = global_wave; row < vocab_loc; row += total_waves) {
-            G_CPTR(mtp_u32x4) w4_r = w4_base + static_cast<uint64_t>(row) * n_pairs;
-            G_CPTR(uint16_t) sc_r = sc_base + static_cast<uint64_t>(row) * n_groups;
-            const uint32_t sc_lane = (lane < n_groups) ? static_cast<uint32_t>(sc_r[lane]) : 0u;
-            float row_acc = 0.0f;
-            #pragma nounroll
-            for (uint32_t p_base = 0u; p_base < n_pairs; p_base += 32u) {
-                const uint32_t p0 = p_base + lane;
-                // Wave-uniform __shfl BEFORE p0 < n_pairs so tail lanes (16..19 when n_pairs=80) stay active.
-                const uint16_t gs_b = static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(p0 >> 2), 32));
-                if (p0 < n_pairs) {
-                    const mtp_u32x4 wv0 = __builtin_nontemporal_load(w4_r + p0);
-                    const uint32_t idx0 = 2u * p0;
-                    const float gs = hix2_h_bits2f(gs_b);
-                    const uint4 xv0 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0 * 4u]);
-                    accum_group(wv0[0], wv0[1], xv0, gs, row_acc);
-                    const uint4 xv1 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[(idx0 + 1u) * 4u]);
-                    accum_group(wv0[2], wv0[3], xv1, gs, row_acc);
+        for (uint32_t row = global_wave; row < vocab_loc; row += 2u * total_waves) {
+            const uint32_t row1 = row + total_waves;
+            if (row1 < vocab_loc) {
+                G_CPTR(mtp_u32x4) w4_r0 = w4_base + static_cast<uint64_t>(row) * n_pairs;
+                G_CPTR(mtp_u32x4) w4_r1 = w4_base + static_cast<uint64_t>(row1) * n_pairs;
+                G_CPTR(uint16_t) sc_r0 = sc_base + static_cast<uint64_t>(row) * n_groups;
+                G_CPTR(uint16_t) sc_r1 = sc_base + static_cast<uint64_t>(row1) * n_groups;
+                const uint32_t sc_lane0 = (lane < n_groups) ? static_cast<uint32_t>(sc_r0[lane]) : 0u;
+                const uint32_t sc_lane1 = (lane < n_groups) ? static_cast<uint32_t>(sc_r1[lane]) : 0u;
+                float row_acc0 = 0.0f;
+                float row_acc1 = 0.0f;
+                mtp_u32x4 wv0_cur = (lane < n_pairs) ? w4_r0[lane] : mtp_u32x4{0u, 0u, 0u, 0u};
+                mtp_u32x4 wv1_cur = (lane < n_pairs) ? w4_r1[lane] : mtp_u32x4{0u, 0u, 0u, 0u};
+                #pragma nounroll
+                for (uint32_t p_base = 0u; p_base < n_pairs; p_base += 32u) {
+                    const uint32_t p0 = p_base + lane;
+                    const uint32_t p_nxt = p_base + 32u + lane;
+                    const mtp_u32x4 wv0_nxt = (p_nxt < n_pairs) ? w4_r0[p_nxt] : mtp_u32x4{0u, 0u, 0u, 0u};
+                    const mtp_u32x4 wv1_nxt = (p_nxt < n_pairs) ? w4_r1[p_nxt] : mtp_u32x4{0u, 0u, 0u, 0u};
+                    // Wave-uniform __shfl BEFORE p0 < n_pairs so tail lanes (16..19 when n_pairs=80) stay active.
+                    const uint16_t gs_b0 = static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane0), static_cast<int>(p0 >> 2), 32));
+                    const uint16_t gs_b1 = static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane1), static_cast<int>(p0 >> 2), 32));
+                    if (p0 < n_pairs) {
+                        const uint32_t idx0 = 2u * p0;
+                        const uint4 xv0 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0 * 4u]);
+                        const uint4 xv1 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[(idx0 + 1u) * 4u]);
+                        const float gs0 = hix2_h_bits2f(gs_b0);
+                        accum_group(wv0_cur[0], wv0_cur[1], xv0, gs0, row_acc0);
+                        accum_group(wv0_cur[2], wv0_cur[3], xv1, gs0, row_acc0);
+                        const float gs1 = hix2_h_bits2f(gs_b1);
+                        accum_group(wv1_cur[0], wv1_cur[1], xv0, gs1, row_acc1);
+                        accum_group(wv1_cur[2], wv1_cur[3], xv1, gs1, row_acc1);
+                    }
+                    wv0_cur = wv0_nxt;
+                    wv1_cur = wv1_nxt;
                 }
+                finish_row(row, row_acc0);
+                finish_row(row1, row_acc1);
+            } else {
+                G_CPTR(mtp_u32x4) w4_r = w4_base + static_cast<uint64_t>(row) * n_pairs;
+                G_CPTR(uint16_t) sc_r = sc_base + static_cast<uint64_t>(row) * n_groups;
+                const uint32_t sc_lane = (lane < n_groups) ? static_cast<uint32_t>(sc_r[lane]) : 0u;
+                float row_acc = 0.0f;
+                #pragma nounroll
+                for (uint32_t p_base = 0u; p_base < n_pairs; p_base += 32u) {
+                    const uint32_t p0 = p_base + lane;
+                    const uint16_t gs_b = static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(p0 >> 2), 32));
+                    if (p0 < n_pairs) {
+                        const mtp_u32x4 wv0 = w4_r[p0];
+                        const uint32_t idx0 = 2u * p0;
+                        const float gs = hix2_h_bits2f(gs_b);
+                        const uint4 xv0 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0 * 4u]);
+                        accum_group(wv0[0], wv0[1], xv0, gs, row_acc);
+                        const uint4 xv1 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[(idx0 + 1u) * 4u]);
+                        accum_group(wv0[2], wv0[3], xv1, gs, row_acc);
+                    }
+                }
+                finish_row(row, row_acc);
             }
-            finish_row(row, row_acc);
         }
     } else {
         for (uint32_t row = global_wave; row < vocab_loc; row += total_waves) {
