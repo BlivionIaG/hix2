@@ -468,10 +468,14 @@ test "KvPager high_water bound tracks slot ownership across bind/truncate/free" 
     try std.testing.expectEqual(@as(u32, 6), pager.high_water[0][0]);
     try std.testing.expectEqual(@as(usize, 29), pager.freeBlocksRemaining(0));
     _ = try pager.ensureSlot(0, 0, 1 * BLOCK_SIZE);
+    _ = try pager.ensureSlot(0, 1, 0);
+    _ = try pager.ensureSlot(0, 1, 1 * BLOCK_SIZE);
+    _ = try pager.ensureSlot(0, 1, 2 * BLOCK_SIZE);
 
     // Prefix sharing binds dst blocks and raises dst high_water independently.
     try pager.sharePrefixBlocks(0, 1, 3 * BLOCK_SIZE);
     try std.testing.expectEqual(@as(u32, 3), pager.high_water[0][1]);
+    try std.testing.expectEqual(@as(u32, 3), pager.high_water[1][1]);
     try std.testing.expectEqual(@as(u32, 6), pager.high_water[0][0]);
     try std.testing.expectEqual(@as(usize, 28), pager.freeBlocksRemaining(0));
     try std.testing.expectEqual(phys0, pager.host_tables[0][0]);
