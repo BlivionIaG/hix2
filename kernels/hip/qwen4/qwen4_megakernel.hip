@@ -532,116 +532,79 @@ __device__ __forceinline__ void dense_gemm_f16_lds_m(
 #else
     constexpr uint32_t xs4_cap = 1024u;
 #endif
-    const bool aligned_u4 = ((k_cols & 7u) == 0u) && (((x_va | w_va | w_va2) & 15ull) == 0ull);
-    if (aligned_u4 && m_tokens <= 6u) {
+    if (allow_fast && (k_cols & 7u) == 0u && ((x_va | w_va | w_va2) & 15ull) == 0ull && m_tokens * n_v4 <= xs4_cap) {
         G_CPTR(uint4) x4_src = reinterpret_cast<G_CPTR(uint4)>(x_va);
-        const bool use_lds = allow_fast && (m_tokens * n_v4 <= xs4_cap);
-        if (use_lds) {
-            for (uint32_t t = 0u; t < m_tokens; ++t) {
-                for (uint32_t p = tid; p < n_v4; p += static_cast<uint32_t>(kMegaThreads)) {
-                    xs4[t * n_v4 + p] = x4_src[static_cast<uint64_t>(t) * n_v4 + p];
-                }
+        for (uint32_t t = 0u; t < m_tokens; ++t) {
+            for (uint32_t p = tid; p < n_v4; p += static_cast<uint32_t>(kMegaThreads)) {
+                xs4[t * n_v4 + p] = x4_src[static_cast<uint64_t>(t) * n_v4 + p];
             }
-            __syncthreads();
         }
-        auto run_rows = [&](auto reset_x, auto next_x) __attribute__((always_inline)) {
-            for (uint32_t rr = global_wave; rr < total_rows; rr = uniform_u32(rr + total_waves)) {
-                const bool second = (rr >= n_rows);
-                const uint32_t r = second ? (rr - n_rows) : rr;
-                G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(second ? w_va2 : w_va) + static_cast<uint64_t>(r) * n_v4;
-                G_PTR(uint16_t) out_p = reinterpret_cast<G_PTR(uint16_t)>(second ? out_f16_va2 : out_f16_va);
-                const uint32_t r_stride = second ? out_stride_elems2 : out_stride_elems;
-                const uint32_t r_tok_off = second ? 0u : out_tok_off;
-                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f;
-                for (uint32_t p = lane; p < n_v4; p += 32u) {
-                    const uint4 wv = hix2_load_u4_slc(&w4[p]);
-                    reset_x(p);
-                    const uint4 xv0 = next_x();
-                    s0 = hix2_dot2_u32(xv0.x, wv.x, s0);
-                    s0 = hix2_dot2_u32(xv0.y, wv.y, s0);
-                    s0 = hix2_dot2_u32(xv0.z, wv.z, s0);
-                    s0 = hix2_dot2_u32(xv0.w, wv.w, s0);
-                    if (m_tokens > 1u) {
-                        const uint4 xv1 = next_x();
-                        s1 = hix2_dot2_u32(xv1.x, wv.x, s1);
-                        s1 = hix2_dot2_u32(xv1.y, wv.y, s1);
-                        s1 = hix2_dot2_u32(xv1.z, wv.z, s1);
-                        s1 = hix2_dot2_u32(xv1.w, wv.w, s1);
-                    }
-                    if (m_tokens > 2u) {
-                        const uint4 xv2 = next_x();
-                        s2 = hix2_dot2_u32(xv2.x, wv.x, s2);
-                        s2 = hix2_dot2_u32(xv2.y, wv.y, s2);
-                        s2 = hix2_dot2_u32(xv2.z, wv.z, s2);
-                        s2 = hix2_dot2_u32(xv2.w, wv.w, s2);
-                    }
-                    if (m_tokens > 3u) {
-                        const uint4 xv3 = next_x();
-                        s3 = hix2_dot2_u32(xv3.x, wv.x, s3);
-                        s3 = hix2_dot2_u32(xv3.y, wv.y, s3);
-                        s3 = hix2_dot2_u32(xv3.z, wv.z, s3);
-                        s3 = hix2_dot2_u32(xv3.w, wv.w, s3);
-                    }
-                    if (m_tokens > 4u) {
-                        const uint4 xv4 = next_x();
-                        s4 = hix2_dot2_u32(xv4.x, wv.x, s4);
-                        s4 = hix2_dot2_u32(xv4.y, wv.y, s4);
-                        s4 = hix2_dot2_u32(xv4.z, wv.z, s4);
-                        s4 = hix2_dot2_u32(xv4.w, wv.w, s4);
-                    }
-                    if (m_tokens > 5u) {
-                        const uint4 xv5 = next_x();
-                        s5 = hix2_dot2_u32(xv5.x, wv.x, s5);
-                        s5 = hix2_dot2_u32(xv5.y, wv.y, s5);
-                        s5 = hix2_dot2_u32(xv5.z, wv.z, s5);
-                        s5 = hix2_dot2_u32(xv5.w, wv.w, s5);
-                    }
+        __syncthreads();
+        for (uint32_t rr = global_wave; rr < total_rows; rr = uniform_u32(rr + total_waves)) {
+            const bool second = (rr >= n_rows);
+            const uint32_t r = second ? (rr - n_rows) : rr;
+            G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(second ? w_va2 : w_va) + static_cast<uint64_t>(r) * n_v4;
+            G_PTR(uint16_t) out_p = reinterpret_cast<G_PTR(uint16_t)>(second ? out_f16_va2 : out_f16_va);
+            const uint32_t r_stride = second ? out_stride_elems2 : out_stride_elems;
+            const uint32_t r_tok_off = second ? 0u : out_tok_off;
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f;
+            for (uint32_t p = lane; p < n_v4; p += 32u) {
+                const uint4 wv = hix2_load_u4_slc(&w4[p]);
+                const uint4 xv0 = xs4[p];
+                s0 = hix2_dot2_u32(xv0.x, wv.x, s0);
+                s0 = hix2_dot2_u32(xv0.y, wv.y, s0);
+                s0 = hix2_dot2_u32(xv0.z, wv.z, s0);
+                s0 = hix2_dot2_u32(xv0.w, wv.w, s0);
+                if (m_tokens > 1u) {
+                    const uint4 xv1 = xs4[n_v4 + p];
+                    s1 = hix2_dot2_u32(xv1.x, wv.x, s1);
+                    s1 = hix2_dot2_u32(xv1.y, wv.y, s1);
+                    s1 = hix2_dot2_u32(xv1.z, wv.z, s1);
+                    s1 = hix2_dot2_u32(xv1.w, wv.w, s1);
                 }
-                s0 = hix2_wave_sum_f32(s0);
-                if (m_tokens > 1u) s1 = hix2_wave_sum_f32(s1);
-                if (m_tokens > 2u) s2 = hix2_wave_sum_f32(s2);
-                if (m_tokens > 3u) s3 = hix2_wave_sum_f32(s3);
-                if (m_tokens > 4u) s4 = hix2_wave_sum_f32(s4);
-                if (m_tokens > 5u) s5 = hix2_wave_sum_f32(s5);
-                if (lane == 0u) {
-                    G_PTR(uint16_t) op = out_p + r_tok_off + r;
-                    uint32_t r_st = r_stride;
-                    asm volatile("" : "+v"(op), "+v"(r_st));
-                    op[0] = hix2_f2h_bits(s0);
-                    if (m_tokens > 1u) { op += r_st; op[0] = hix2_f2h_bits(s1); }
-                    if (m_tokens > 2u) { op += r_st; op[0] = hix2_f2h_bits(s2); }
-                    if (m_tokens > 3u) { op += r_st; op[0] = hix2_f2h_bits(s3); }
-                    if (m_tokens > 4u) { op += r_st; op[0] = hix2_f2h_bits(s4); }
-                    if (m_tokens > 5u) { op += r_st; op[0] = hix2_f2h_bits(s5); }
+                if (m_tokens > 2u) {
+                    const uint4 xv2 = xs4[2u * n_v4 + p];
+                    s2 = hix2_dot2_u32(xv2.x, wv.x, s2);
+                    s2 = hix2_dot2_u32(xv2.y, wv.y, s2);
+                    s2 = hix2_dot2_u32(xv2.z, wv.z, s2);
+                    s2 = hix2_dot2_u32(xv2.w, wv.w, s2);
+                }
+                if (m_tokens > 3u) {
+                    const uint4 xv3 = xs4[3u * n_v4 + p];
+                    s3 = hix2_dot2_u32(xv3.x, wv.x, s3);
+                    s3 = hix2_dot2_u32(xv3.y, wv.y, s3);
+                    s3 = hix2_dot2_u32(xv3.z, wv.z, s3);
+                    s3 = hix2_dot2_u32(xv3.w, wv.w, s3);
+                }
+                if (m_tokens > 4u) {
+                    const uint4 xv4 = xs4[4u * n_v4 + p];
+                    s4 = hix2_dot2_u32(xv4.x, wv.x, s4);
+                    s4 = hix2_dot2_u32(xv4.y, wv.y, s4);
+                    s4 = hix2_dot2_u32(xv4.z, wv.z, s4);
+                    s4 = hix2_dot2_u32(xv4.w, wv.w, s4);
+                }
+                if (m_tokens > 5u) {
+                    const uint4 xv5 = xs4[5u * n_v4 + p];
+                    s5 = hix2_dot2_u32(xv5.x, wv.x, s5);
+                    s5 = hix2_dot2_u32(xv5.y, wv.y, s5);
+                    s5 = hix2_dot2_u32(xv5.z, wv.z, s5);
+                    s5 = hix2_dot2_u32(xv5.w, wv.w, s5);
                 }
             }
-        };
-        uint32_t nv4_v = n_v4;
-        asm volatile("" : "+v"(nv4_v));
-        if (use_lds) {
-            uint32_t xoff = 0u;
-            auto reset_lds = [&](uint32_t p) __attribute__((always_inline)) {
-                xoff = p;
-                asm volatile("" : "+v"(xoff));
-            };
-            auto next_lds = [&]() __attribute__((always_inline)) -> uint4 {
-                const uint4 xv = xs4[xoff];
-                xoff += nv4_v;
-                return xv;
-            };
-            run_rows(reset_lds, next_lds);
-        } else {
-            G_CPTR(uint4) xg_ptr = nullptr;
-            auto reset_g = [&](uint32_t p) __attribute__((always_inline)) {
-                xg_ptr = x4_src + p;
-                asm volatile("" : "+v"(xg_ptr));
-            };
-            auto next_g = [&]() __attribute__((always_inline)) -> uint4 {
-                const uint4 xv = xg_ptr[0];
-                xg_ptr += nv4_v;
-                return xv;
-            };
-            run_rows(reset_g, next_g);
+            s0 = hix2_wave_sum_f32(s0);
+            if (m_tokens > 1u) s1 = hix2_wave_sum_f32(s1);
+            if (m_tokens > 2u) s2 = hix2_wave_sum_f32(s2);
+            if (m_tokens > 3u) s3 = hix2_wave_sum_f32(s3);
+            if (m_tokens > 4u) s4 = hix2_wave_sum_f32(s4);
+            if (m_tokens > 5u) s5 = hix2_wave_sum_f32(s5);
+            if (lane == 0u) {
+                out_p[r_tok_off + r] = hix2_f2h_bits(s0);
+                if (m_tokens > 1u) out_p[static_cast<uint64_t>(1u) * r_stride + r_tok_off + r] = hix2_f2h_bits(s1);
+                if (m_tokens > 2u) out_p[static_cast<uint64_t>(2u) * r_stride + r_tok_off + r] = hix2_f2h_bits(s2);
+                if (m_tokens > 3u) out_p[static_cast<uint64_t>(3u) * r_stride + r_tok_off + r] = hix2_f2h_bits(s3);
+                if (m_tokens > 4u) out_p[static_cast<uint64_t>(4u) * r_stride + r_tok_off + r] = hix2_f2h_bits(s4);
+                if (m_tokens > 5u) out_p[static_cast<uint64_t>(5u) * r_stride + r_tok_off + r] = hix2_f2h_bits(s5);
+            }
         }
         __syncthreads();
         return;
