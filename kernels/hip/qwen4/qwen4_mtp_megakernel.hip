@@ -1439,60 +1439,46 @@ __device__ __forceinline__ void mtp_phase_q4_lm_part(
     const bool use_u4_w = ((k_u2 & 1u) == 0u) && ((st->lm_q4_w_va & 15ull) == 0ull);
     if (use_u4_w) {
         // Adjacent 16-element weight groups share one 128-element scale and one 16-byte uint4 load.
+        // 2x-p unroll issues two 16B nontemporal loads per iteration while keeping VGPRs <= 90.
         const uint32_t n_pairs = k_u2 >> 1;
         G_CPTR(mtp_u32x4) w4_base = reinterpret_cast<G_CPTR(mtp_u32x4)>(w_base);
-        uint32_t row0 = global_wave;
-        const uint32_t pair_stride = 2u * total_waves;
         #pragma nounroll
-        for (; row0 + total_waves < vocab_loc; row0 += pair_stride) {
-            const uint32_t row1 = row0 + total_waves;
-            G_CPTR(mtp_u32x4) w4_r0 = w4_base + static_cast<uint64_t>(row0) * n_pairs;
-            G_CPTR(mtp_u32x4) w4_r1 = w4_base + static_cast<uint64_t>(row1) * n_pairs;
-            G_CPTR(uint16_t) sc_r0 = sc_base + static_cast<uint64_t>(row0) * n_groups;
-            G_CPTR(uint16_t) sc_r1 = sc_base + static_cast<uint64_t>(row1) * n_groups;
-            float row_acc0 = 0.0f;
-            float row_acc1 = 0.0f;
-            #pragma nounroll
-            for (uint32_t p = lane; p < n_pairs; p += 32u) {
-                const uint32_t idx0 = 2u * p;
-                const mtp_u32x4 wv0 = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(mtp_u32x4)>(w4_r0 + p));
-                const mtp_u32x4 wv1 = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(mtp_u32x4)>(w4_r1 + p));
-                const uint32_t grp = idx0 >> 3;
-                const float gs0 = hix2_h_bits2f(sc_r0[grp]);
-                const float gs1 = hix2_h_bits2f(sc_r1[grp]);
-                {
-                    const uint4 xv = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0 * 4u]);
-                    accum_group(wv0[0], wv0[1], xv, gs0, row_acc0);
-                    accum_group(wv1[0], wv1[1], xv, gs1, row_acc1);
-                }
-                {
-                    const uint4 xv = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[(idx0 + 1u) * 4u]);
-                    accum_group(wv0[2], wv0[3], xv, gs0, row_acc0);
-                    accum_group(wv1[2], wv1[3], xv, gs1, row_acc1);
-                }
-            }
-            finish_row(row0, row_acc0);
-            finish_row(row1, row_acc1);
-        }
-        // Single cleanup tail for an odd final row.
-        if (row0 < vocab_loc) {
-            const uint32_t row = row0;
+        for (uint32_t row = global_wave; row < vocab_loc; row += total_waves) {
             G_CPTR(mtp_u32x4) w4_r = w4_base + static_cast<uint64_t>(row) * n_pairs;
             G_CPTR(uint16_t) sc_r = sc_base + static_cast<uint64_t>(row) * n_groups;
+            const uint32_t sc_lane = (lane < n_groups) ? static_cast<uint32_t>(sc_r[lane]) : 0u;
             float row_acc = 0.0f;
             #pragma nounroll
-            for (uint32_t p = lane; p < n_pairs; p += 32u) {
-                const uint32_t idx0 = 2u * p;
-                const mtp_u32x4 wv = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(mtp_u32x4)>(w4_r + p));
-                const uint32_t grp = idx0 >> 3;
-                const float gs = hix2_h_bits2f(sc_r[grp]);
-                {
-                    const uint4 xv = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0 * 4u]);
-                    accum_group(wv[0], wv[1], xv, gs, row_acc);
-                }
-                {
-                    const uint4 xv = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[(idx0 + 1u) * 4u]);
-                    accum_group(wv[2], wv[3], xv, gs, row_acc);
+            for (uint32_t p_base = 0u; p_base < n_pairs; p_base += 64u) {
+                const uint32_t p0 = p_base + lane;
+                const uint32_t p1 = p_base + 32u + lane;
+                if (p1 < n_pairs) {
+                    const mtp_u32x4 wv0 = __builtin_nontemporal_load(w4_r + p0);
+                    const mtp_u32x4 wv1 = __builtin_nontemporal_load(w4_r + p1);
+                    {
+                        const uint32_t idx0 = 2u * p0;
+                        const float gs = hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(idx0 >> 3))));
+                        const uint4 xv0 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0 * 4u]);
+                        accum_group(wv0[0], wv0[1], xv0, gs, row_acc);
+                        const uint4 xv1 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[(idx0 + 1u) * 4u]);
+                        accum_group(wv0[2], wv0[3], xv1, gs, row_acc);
+                    }
+                    {
+                        const uint32_t idx1 = 2u * p1;
+                        const float gs = hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(idx1 >> 3))));
+                        const uint4 xv0 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx1 * 4u]);
+                        accum_group(wv1[0], wv1[1], xv0, gs, row_acc);
+                        const uint4 xv1 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[(idx1 + 1u) * 4u]);
+                        accum_group(wv1[2], wv1[3], xv1, gs, row_acc);
+                    }
+                } else if (p0 < n_pairs) {
+                    const mtp_u32x4 wv0 = __builtin_nontemporal_load(w4_r + p0);
+                    const uint32_t idx0 = 2u * p0;
+                    const float gs = hix2_h_bits2f(static_cast<uint16_t>(__shfl(static_cast<int>(sc_lane), static_cast<int>(idx0 >> 3))));
+                    const uint4 xv0 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[idx0 * 4u]);
+                    accum_group(wv0[0], wv0[1], xv0, gs, row_acc);
+                    const uint4 xv1 = *reinterpret_cast<const uint4*>(&s_u.lm.s_x_u32[(idx0 + 1u) * 4u]);
+                    accum_group(wv0[2], wv0[3], xv1, gs, row_acc);
                 }
             }
             finish_row(row, row_acc);
