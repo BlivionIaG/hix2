@@ -522,7 +522,28 @@ pub fn runQsaLayerWorkingSet(
             .max_sel_blocks = max_sel,
             .idx_scale = idx_scale_qsa,
         };
-        try self.device.submitKernelEx(self.q, self.k.qsa_idx_topk, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, types.q_sys);
+        if (len_i > 4 and i_d == 128 and i_h <= 8) {
+            const n_vis_max: u32 = @min(seq_len_total_i / i_comp, (it.pos_start + len_i) / i_comp);
+            if (n_vis_max > max_sel) {
+                const idx_rdna2 = self.device.gfxTarget(@intCast(rk0.dev_idx)) < 110000;
+                const idx_bm: u32 = if (idx_rdna2) 64 else 32;
+                const idx_bn: u32 = if (idx_rdna2) 128 else 64;
+                const idx_nt: u32 = if (idx_rdna2) 256 else 128;
+                try self.device.submitKernelEx(
+                    self.q,
+                    self.k.qsa_idx_score_gemm,
+                    .{ (n_vis_max + idx_bn - 1) / idx_bn, (len_i + idx_bm - 1) / idx_bm, 1 },
+                    .{ idx_nt, 1, 1 },
+                    0,
+                    std.mem.asBytes(&tka),
+                    null,
+                    types.q_sys,
+                );
+            }
+            try self.device.submitKernelEx(self.q, self.k.qsa_idx_topk_select, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, types.q_sys);
+        } else {
+            try self.device.submitKernelEx(self.q, self.k.qsa_idx_topk, .{ len_i, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, types.q_sys);
+        }
 
         if (len_i == 1) {
             try runSingleTokenGpuMissPlan(

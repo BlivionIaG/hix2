@@ -989,7 +989,10 @@ pub fn runTestQwen4E2E(
                     den += @as(f64, a) * @as(f64, a);
                 }
                 const rel_l2: f64 = if (den > 0.0) @sqrt(num / den) else @sqrt(num);
-                const max_rel_l2: f64 = if (mode == .int8_per32) 2.5e-2 else 1e-6;
+                // `eng_ref` runs `qsa_attn_prefill_bm16_p1_f16` (fp16 Q@K^T) for len_i=112,
+                // while `eng_ws` dispatches wave-batched `qsa_attn_f16` (fp32 Q@K^T): allow
+                // standard fp16-vs-fp32 prefill L2 drift while enforcing exact greedy token parity.
+                const max_rel_l2: f64 = if (mode == .int8_per32) 2.5e-2 else 5e-3;
                 if (rel_l2 > max_rel_l2 or rt0 != wt0) {
                     try out.print("[FAIL] qwen4_qsa_sparse_working_set ({s} prefill): rel_l2={e:.3} ref={d} ws={d}\n", .{ @tagName(mode), rel_l2, rt0, wt0 });
                     return error.VerificationFailed;
