@@ -421,6 +421,7 @@ __device__ __forceinline__ uint32_t hix2_radix_select_u32_256(
     const uint32_t lane = tid & 31u;
     uint32_t rem_k = top_k;
     uint32_t prefix = 0u;
+    #pragma nounroll
     for (int pass = 0; pass < 4; ++pass) {
         const uint32_t shift = static_cast<uint32_t>((3 - pass) * 8);
         const uint32_t mask = (pass == 0) ? 0u : (~0u << (shift + 8u));
