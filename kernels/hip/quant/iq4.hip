@@ -12,11 +12,6 @@ namespace {
 
 typedef uint32_t hix2_iq4_u32x2 __attribute__((ext_vector_type(2)));
 
-template <uint32_t N>
-struct Hix2Iq4NmTag {
-    static constexpr uint32_t value = N;
-};
-
 template <bool UseSlc>
 __device__ __forceinline__ uint2 hix2_iq4_load_u2_slc(G_CPTR(uint2) __restrict__ p) {
     if constexpr (UseSlc) {
@@ -106,10 +101,11 @@ void hix2_iq4_quant_a8(Hix2Iq4QuantA8Args args) {
 // ---------------------------------------------------------------------------
 // 2. Decode GEMV A8: K-first R_GROUP=64, 0 LDS (CtaSk=1) or 4KiB LDS (CtaSk=4)
 // ---------------------------------------------------------------------------
-template <uint32_t Kind, bool UseSlc, uint32_t CtaSk>
+template <bool UseSlc, uint32_t CtaSk>
 __device__ __forceinline__ void hix2_iq4_gemv_a8_impl(
     const Hix2Iq4GemvA8Args& args,
     G_CPTR(Hix2Iq4Desc) desc,
+    uint32_t kind,
     uint32_t m_base,
     uint32_t n_m,
     uint32_t x_tok0) {
@@ -140,121 +136,102 @@ __device__ __forceinline__ void hix2_iq4_gemv_a8_impl(
     G_CPTR(float) __restrict__ x_sc = reinterpret_cast<G_CPTR(float)>(args.x_sc_va) +
         static_cast<uint64_t>(x_tok0) * n_blk;
 
+    const uint32_t lo = (CtaSk == 1u) ? 0u : ((n_blk * sk_idx) / CtaSk);
+    const uint32_t hi = (CtaSk == 1u) ? n_blk : ((n_blk * (sk_idx + 1u)) / CtaSk);
+
     float f_acc0 = 0.0f, f_acc1 = 0.0f, f_acc2 = 0.0f, f_acc3 = 0.0f;
 
-    auto dot_block32 = [&](uint32_t kb, float w_sc, auto nm_tag, float (&f_accs)[decltype(nm_tag)::value]) {
-        constexpr uint32_t kNm = decltype(nm_tag)::value;
-        const uint64_t base_w = static_cast<uint64_t>(kb) * 4u * 64u + sub_tid;
-        const uint32_t w0 = hix2_load_u32_slc<UseSlc>(w_blk + base_w + 0u);
-        const uint32_t w1 = hix2_load_u32_slc<UseSlc>(w_blk + base_w + 64u);
-        const uint32_t w2 = hix2_load_u32_slc<UseSlc>(w_blk + base_w + 128u);
-        const uint32_t w3 = hix2_load_u32_slc<UseSlc>(w_blk + base_w + 192u);
-
-        int32_t b_acc[kNm];
-        #pragma unroll
-        for (uint32_t m = 0u; m < kNm; ++m) b_acc[m] = 0;
-
-        {
-            uint32_t q0, q1, q2, q3;
-            hix2_v5_unpack_i4_2(w0, HIX2_IQ4_CB0, HIX2_IQ4_CB1, HIX2_IQ4_CB2, HIX2_IQ4_CB3, q0, q1);
-            hix2_v5_unpack_i4_2(w1, HIX2_IQ4_CB0, HIX2_IQ4_CB1, HIX2_IQ4_CB2, HIX2_IQ4_CB3, q2, q3);
-            #pragma unroll
-            for (uint32_t m = 0u; m < kNm; ++m) {
-                const uint4 x0 = x_v4[(static_cast<uint64_t>(m) * n_blk + kb) * 2u + 0u];
-                b_acc[m] = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(x0.x), b_acc[m]);
-                b_acc[m] = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(x0.y), b_acc[m]);
-                b_acc[m] = sdot4_i8(static_cast<int32_t>(q2), static_cast<int32_t>(x0.z), b_acc[m]);
-                b_acc[m] = sdot4_i8(static_cast<int32_t>(q3), static_cast<int32_t>(x0.w), b_acc[m]);
+    auto next_wscale = [&](uint32_t kb, uint32_t& cached_idx, uint2& cached_sc) -> float {
+        if (kind == HIX2_IQ4_KIND_NL) {
+            const uint32_t pair = kb >> 1;
+            if (pair != cached_idx) {
+                cached_idx = pair;
+                cached_sc.x = hix2_load_u32_slc<UseSlc>(
+                    sc_u32 + (static_cast<uint64_t>(g) * n_scale_pairs + pair) * 64u + sub_tid);
             }
+            const uint16_t d_bits = static_cast<uint16_t>(
+                ((kb & 1u) == 0u) ? (cached_sc.x & 0xFFFFu) : (cached_sc.x >> 16));
+            return hix2_h_bits2f(d_bits);
         }
-        {
-            uint32_t q4, q5, q6, q7;
-            hix2_v5_unpack_i4_2(w2, HIX2_IQ4_CB0, HIX2_IQ4_CB1, HIX2_IQ4_CB2, HIX2_IQ4_CB3, q4, q5);
-            hix2_v5_unpack_i4_2(w3, HIX2_IQ4_CB0, HIX2_IQ4_CB1, HIX2_IQ4_CB2, HIX2_IQ4_CB3, q6, q7);
-            #pragma unroll
-            for (uint32_t m = 0u; m < kNm; ++m) {
-                const uint4 x1 = x_v4[(static_cast<uint64_t>(m) * n_blk + kb) * 2u + 1u];
-                b_acc[m] = sdot4_i8(static_cast<int32_t>(q4), static_cast<int32_t>(x1.x), b_acc[m]);
-                b_acc[m] = sdot4_i8(static_cast<int32_t>(q5), static_cast<int32_t>(x1.y), b_acc[m]);
-                b_acc[m] = sdot4_i8(static_cast<int32_t>(q6), static_cast<int32_t>(x1.z), b_acc[m]);
-                b_acc[m] = sdot4_i8(static_cast<int32_t>(q7), static_cast<int32_t>(x1.w), b_acc[m]);
-            }
+        const uint32_t sb = kb >> 3;
+        if (sb != cached_idx) {
+            cached_idx = sb;
+            cached_sc = hix2_iq4_load_u2_slc<UseSlc>(
+                sc_u2 + (static_cast<uint64_t>(g) * n_sb + sb) * 64u + sub_tid);
         }
-
-        #pragma unroll
-        for (uint32_t m = 0u; m < kNm; ++m) {
-            const float xs = x_sc[static_cast<uint64_t>(m) * n_blk + kb];
-            f_accs[m] += static_cast<float>(b_acc[m]) * (w_sc * xs);
-        }
-    };
-
-    auto run_for_nm = [&](auto nm_tag) {
-        constexpr uint32_t kNm = decltype(nm_tag)::value;
-        float f_accs[kNm];
-        #pragma unroll
-        for (uint32_t m = 0u; m < kNm; ++m) f_accs[m] = 0.0f;
-
-        if constexpr (Kind == HIX2_IQ4_KIND_NL) {
-            const uint32_t lo = (CtaSk == 1u) ? 0u : ((n_blk * sk_idx) / CtaSk);
-            const uint32_t hi = (CtaSk == 1u) ? n_blk : ((n_blk * (sk_idx + 1u)) / CtaSk);
-            uint32_t cached_pair = 0xFFFFFFFFu;
-            uint32_t cached_psc = 0u;
-            for (uint32_t kb = lo; kb < hi; ++kb) {
-                const uint32_t pair = kb >> 1;
-                if (pair != cached_pair) {
-                    cached_pair = pair;
-                    cached_psc = hix2_load_u32_slc<UseSlc>(
-                        sc_u32 + (static_cast<uint64_t>(g) * n_scale_pairs + pair) * 64u + sub_tid);
-                }
-                const uint16_t d_bits = static_cast<uint16_t>(
-                    ((kb & 1u) == 0u) ? (cached_psc & 0xFFFFu) : (cached_psc >> 16));
-                dot_block32(kb, hix2_h_bits2f(d_bits), nm_tag, f_accs);
-            }
-        } else {
-            if constexpr (CtaSk == 1u) {
-                for (uint32_t sb = 0u; sb < n_sb; ++sb) {
-                    const uint2 sc = hix2_iq4_load_u2_slc<UseSlc>(
-                        sc_u2 + (static_cast<uint64_t>(g) * n_sb + sb) * 64u + sub_tid);
-                    const float d = hix2_h_bits2f(static_cast<uint16_t>(sc.x & 0xFFFFu));
-                    #pragma unroll
-                    for (uint32_t ib = 0u; ib < 8u; ++ib) {
-                        const uint32_t lo4 = (sc.y >> (4u * ib)) & 0xFu;
-                        const uint32_t hi2 = (sc.x >> (16u + 2u * ib)) & 3u;
-                        const float dl = d * static_cast<float>(static_cast<int32_t>(lo4 | (hi2 << 4)) - 32);
-                        dot_block32(sb * 8u + ib, dl, nm_tag, f_accs);
-                    }
-                }
-            } else {
-                const uint32_t lo = (n_blk * sk_idx) / CtaSk;
-                const uint32_t hi = (n_blk * (sk_idx + 1u)) / CtaSk;
-                uint32_t cached_sb = 0xFFFFFFFFu;
-                uint2 sc = make_uint2(0u, 0u);
-                for (uint32_t kb = lo; kb < hi; ++kb) {
-                    const uint32_t sb = kb >> 3;
-                    if (sb != cached_sb) {
-                        cached_sb = sb;
-                        sc = hix2_iq4_load_u2_slc<UseSlc>(
-                            sc_u2 + (static_cast<uint64_t>(g) * n_sb + sb) * 64u + sub_tid);
-                    }
-                    dot_block32(kb, hix2_iq4_scale_xs(sc, kb & 7u), nm_tag, f_accs);
-                }
-            }
-        }
-
-        if constexpr (kNm > 0u) f_acc0 = f_accs[0];
-        if constexpr (kNm > 1u) f_acc1 = f_accs[1];
-        if constexpr (kNm > 2u) f_acc2 = f_accs[2];
-        if constexpr (kNm > 3u) f_acc3 = f_accs[3];
+        return hix2_iq4_scale_xs(cached_sc, kb & 7u);
     };
 
     if (n_m == 1u) {
-        run_for_nm(Hix2Iq4NmTag<1u>{});
-    } else if (n_m == 4u) {
-        run_for_nm(Hix2Iq4NmTag<4u>{});
-    } else if (n_m == 2u) {
-        run_for_nm(Hix2Iq4NmTag<2u>{});
+        uint32_t cached_idx = 0xFFFFFFFFu;
+        uint2 cached_sc = make_uint2(0u, 0u);
+        #pragma unroll 1
+        for (uint32_t kb = lo; kb < hi; ++kb) {
+            const uint64_t base_w = static_cast<uint64_t>(kb) * 4u * 64u + sub_tid;
+            const uint32_t w0 = hix2_load_u32_slc<UseSlc>(w_blk + base_w + 0u);
+            const uint32_t w1 = hix2_load_u32_slc<UseSlc>(w_blk + base_w + 64u);
+            const uint32_t w2 = hix2_load_u32_slc<UseSlc>(w_blk + base_w + 128u);
+            const uint32_t w3 = hix2_load_u32_slc<UseSlc>(w_blk + base_w + 192u);
+            const float w_sc = next_wscale(kb, cached_idx, cached_sc);
+            const uint4 x0 = x_v4[static_cast<uint64_t>(kb) * 2u + 0u];
+            const uint4 x1 = x_v4[static_cast<uint64_t>(kb) * 2u + 1u];
+
+            uint32_t q0, q1;
+            int32_t b_acc = 0;
+            hix2_v5_unpack_i4_2(w0, HIX2_IQ4_CB0, HIX2_IQ4_CB1, HIX2_IQ4_CB2, HIX2_IQ4_CB3, q0, q1);
+            b_acc = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(x0.x), b_acc);
+            b_acc = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(x0.y), b_acc);
+            hix2_v5_unpack_i4_2(w1, HIX2_IQ4_CB0, HIX2_IQ4_CB1, HIX2_IQ4_CB2, HIX2_IQ4_CB3, q0, q1);
+            b_acc = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(x0.z), b_acc);
+            b_acc = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(x0.w), b_acc);
+            hix2_v5_unpack_i4_2(w2, HIX2_IQ4_CB0, HIX2_IQ4_CB1, HIX2_IQ4_CB2, HIX2_IQ4_CB3, q0, q1);
+            b_acc = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(x1.x), b_acc);
+            b_acc = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(x1.y), b_acc);
+            hix2_v5_unpack_i4_2(w3, HIX2_IQ4_CB0, HIX2_IQ4_CB1, HIX2_IQ4_CB2, HIX2_IQ4_CB3, q0, q1);
+            b_acc = sdot4_i8(static_cast<int32_t>(q0), static_cast<int32_t>(x1.z), b_acc);
+            b_acc = sdot4_i8(static_cast<int32_t>(q1), static_cast<int32_t>(x1.w), b_acc);
+
+            f_acc0 += static_cast<float>(b_acc) * (w_sc * x_sc[kb]);
+        }
     } else {
-        run_for_nm(Hix2Iq4NmTag<3u>{});
+        float f_accs[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        uint32_t cached_idx = 0xFFFFFFFFu;
+        uint2 cached_sc = make_uint2(0u, 0u);
+        #pragma unroll 1
+        for (uint32_t kb = lo; kb < hi; ++kb) {
+            const uint64_t base_w = static_cast<uint64_t>(kb) * 4u * 64u + sub_tid;
+            const uint32_t w0 = hix2_load_u32_slc<UseSlc>(w_blk + base_w + 0u);
+            const uint32_t w1 = hix2_load_u32_slc<UseSlc>(w_blk + base_w + 64u);
+            const uint32_t w2 = hix2_load_u32_slc<UseSlc>(w_blk + base_w + 128u);
+            const uint32_t w3 = hix2_load_u32_slc<UseSlc>(w_blk + base_w + 192u);
+            const float w_sc = next_wscale(kb, cached_idx, cached_sc);
+
+            uint32_t q[8];
+            hix2_v5_unpack_i4_2(w0, HIX2_IQ4_CB0, HIX2_IQ4_CB1, HIX2_IQ4_CB2, HIX2_IQ4_CB3, q[0], q[1]);
+            hix2_v5_unpack_i4_2(w1, HIX2_IQ4_CB0, HIX2_IQ4_CB1, HIX2_IQ4_CB2, HIX2_IQ4_CB3, q[2], q[3]);
+            hix2_v5_unpack_i4_2(w2, HIX2_IQ4_CB0, HIX2_IQ4_CB1, HIX2_IQ4_CB2, HIX2_IQ4_CB3, q[4], q[5]);
+            hix2_v5_unpack_i4_2(w3, HIX2_IQ4_CB0, HIX2_IQ4_CB1, HIX2_IQ4_CB2, HIX2_IQ4_CB3, q[6], q[7]);
+
+            #pragma unroll 1
+            for (uint32_t m = 0u; m < n_m; ++m) {
+                const uint4 x0 = x_v4[(static_cast<uint64_t>(m) * n_blk + kb) * 2u + 0u];
+                const uint4 x1 = x_v4[(static_cast<uint64_t>(m) * n_blk + kb) * 2u + 1u];
+                int32_t b_acc = 0;
+                b_acc = sdot4_i8(static_cast<int32_t>(q[0]), static_cast<int32_t>(x0.x), b_acc);
+                b_acc = sdot4_i8(static_cast<int32_t>(q[1]), static_cast<int32_t>(x0.y), b_acc);
+                b_acc = sdot4_i8(static_cast<int32_t>(q[2]), static_cast<int32_t>(x0.z), b_acc);
+                b_acc = sdot4_i8(static_cast<int32_t>(q[3]), static_cast<int32_t>(x0.w), b_acc);
+                b_acc = sdot4_i8(static_cast<int32_t>(q[4]), static_cast<int32_t>(x1.x), b_acc);
+                b_acc = sdot4_i8(static_cast<int32_t>(q[5]), static_cast<int32_t>(x1.y), b_acc);
+                b_acc = sdot4_i8(static_cast<int32_t>(q[6]), static_cast<int32_t>(x1.z), b_acc);
+                b_acc = sdot4_i8(static_cast<int32_t>(q[7]), static_cast<int32_t>(x1.w), b_acc);
+                f_accs[m] += static_cast<float>(b_acc) * (w_sc * x_sc[static_cast<uint64_t>(m) * n_blk + kb]);
+            }
+        }
+        f_acc0 = f_accs[0];
+        f_acc1 = f_accs[1];
+        f_acc2 = f_accs[2];
+        f_acc3 = f_accs[3];
     }
 
     if constexpr (CtaSk > 1u) {
@@ -318,13 +295,8 @@ __device__ __forceinline__ void hix2_iq4_gemv_a8_dispatch(const Hix2Iq4GemvA8Arg
 
     const uint32_t kind = hix2_readfirst_u32(desc->kind);
     const bool use_slc = (hix2_readfirst_u32(args.use_slc) != 0u);
-    if (kind == HIX2_IQ4_KIND_NL) {
-        if (use_slc) hix2_iq4_gemv_a8_impl<HIX2_IQ4_KIND_NL, true, CtaSk>(args, desc, m_base, n_m, x_tok0);
-        else         hix2_iq4_gemv_a8_impl<HIX2_IQ4_KIND_NL, false, CtaSk>(args, desc, m_base, n_m, x_tok0);
-    } else {
-        if (use_slc) hix2_iq4_gemv_a8_impl<HIX2_IQ4_KIND_XS, true, CtaSk>(args, desc, m_base, n_m, x_tok0);
-        else         hix2_iq4_gemv_a8_impl<HIX2_IQ4_KIND_XS, false, CtaSk>(args, desc, m_base, n_m, x_tok0);
-    }
+    if (use_slc) hix2_iq4_gemv_a8_impl<true, CtaSk>(args, desc, kind, m_base, n_m, x_tok0);
+    else         hix2_iq4_gemv_a8_impl<false, CtaSk>(args, desc, kind, m_base, n_m, x_tok0);
 }
 
 extern "C" __global__ __launch_bounds__(64)
@@ -474,6 +446,7 @@ void hix2_iq4_gemm_a8(Hix2Iq4GemmA8Args args) {
             dot = sdot4_i8(static_cast<int32_t>(q_hi[2]), static_cast<int32_t>(x1.z), dot);
             dot = sdot4_i8(static_cast<int32_t>(q_hi[3]), static_cast<int32_t>(x1.w), dot);
             acc[tm] += static_cast<float>(dot) * (w_scale * x_sc_lds[l_tm]);
+            __builtin_amdgcn_sched_barrier(0);
         }
 #endif
         __syncthreads();
