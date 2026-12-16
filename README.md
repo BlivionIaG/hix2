@@ -78,7 +78,7 @@ zig build test --summary all
 ```
 
 ```bash
-# Check the active served model id via /v1/models (e.g. "BlivionIaG/Inkling-2-Mini-HI2-3.5bpw" or "Qwen4-35B-A3B-UD-IQ4_NL.gguf")
+# Query the server (match "model" to the active id returned by GET /v1/models)
 curl -s http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"Qwen4-35B-A3B-UD-IQ4_NL.gguf","max_tokens":64,"messages":[{"role":"user","content":"Hello hix2"}]}'
