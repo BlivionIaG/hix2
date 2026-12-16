@@ -5971,13 +5971,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         const uint32_t r_shift = 31u - __clz(R);
                         if (span >= 128u) {
                             const uint32_t raw_sp = span >> 6;
-                            uint32_t sp_shift = 1u;
-                            if constexpr (IsVerify) {
-                                while (sp_shift < 5u && (1u << (sp_shift + 1u)) <= raw_sp) ++sp_shift;
-                            }
-                            const uint32_t n_splits = IsVerify
-                                ? (1u << sp_shift)
-                                : ((raw_sp < 2u) ? 2u : ((raw_sp > 32u) ? 32u : raw_sp));
+                            const uint32_t n_splits = (raw_sp < 2u) ? 2u : ((raw_sp > 32u) ? 32u : raw_sp);
                             const uint32_t mh = h_q * n_splits;
                             const uint32_t total_work = uniform_u32(m_tokens * mh);
 
@@ -6009,9 +6003,23 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                 const uint32_t tail_start = IsVerify ? ((seq_len_t >> r_shift) << r_shift) : ((seq_len_t / R) * R);
                                 const uint32_t tail_len = (seq_len_t > tail_start) ? (seq_len_t - tail_start) : 0u;
                                 const uint32_t total_items = is_sp ? (sel_items + tail_len) : seq_len_t;
-                                const uint32_t chunk = IsVerify
-                                    ? ((total_items + n_splits - 1u) >> sp_shift)
-                                    : ((total_items + n_splits - 1u) / n_splits);
+                                uint32_t chunk;
+                                if constexpr (IsVerify) {
+                                    if (n_splits == 32u) {
+                                        chunk = (total_items + 31u) >> 5;
+                                    } else {
+                                        uint32_t rem_c = total_items + n_splits - 1u;
+                                        uint32_t q = 0u;
+                                        const uint32_t ns16 = n_splits << 4;
+                                        while (rem_c >= ns16) { rem_c -= ns16; q += 16u; }
+                                        const uint32_t ns4 = n_splits << 2;
+                                        while (rem_c >= ns4) { rem_c -= ns4; q += 4u; }
+                                        while (rem_c >= n_splits) { rem_c -= n_splits; ++q; }
+                                        chunk = q;
+                                    }
+                                } else {
+                                    chunk = (total_items + n_splits - 1u) / n_splits;
+                                }
                                 const uint32_t start = sp * chunk;
                                 const uint32_t end = (start + chunk < total_items) ? (start + chunk) : total_items;
 
@@ -6559,21 +6567,11 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         }
                     };
 
-                    uint32_t fwht_ctas = n_fwht;
-                    if constexpr (IsVerify) {
-                        const uint32_t need_r_ctas = (n_exp >= 64u) ? ((n_exp + 3u) >> 2) : 0u;
-                        if (need_r_ctas > 0u && mega_ctas > need_r_ctas && (mega_ctas - need_r_ctas) < fwht_ctas) {
-                            fwht_ctas = uniform_u32(mega_ctas - need_r_ctas);
-                        }
-                    }
-                    if (mega_ctas > fwht_ctas && fwht_ctas > 0u) {
-                        if (cta < fwht_ctas) {
-                            for (uint32_t task_idx = cta; task_idx < n_fwht; task_idx += fwht_ctas) {
-                                run_moe_fwht(task_idx);
-                                if (task_idx + fwht_ctas < n_fwht) __syncthreads();
-                            }
+                    if (mega_ctas > n_fwht) {
+                        if (cta < n_fwht) {
+                            run_moe_fwht(cta);
                         } else {
-                            run_router_gemm(cta - fwht_ctas, mega_ctas - fwht_ctas);
+                            run_router_gemm(cta - n_fwht, mega_ctas - n_fwht);
                         }
                         mega_grid_sync<true, true, false, IsVerify, IS_TP>(state_va, &s_loop.step_gen);
                     } else {
