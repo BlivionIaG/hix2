@@ -137,9 +137,9 @@ pub fn quantizeRowIq4Nl(src_f32: []const f32, out_raw: []u8) !void {
         const dst = out_raw[b * IQ4_NL_BLOCK_BYTES ..][0..IQ4_NL_BLOCK_BYTES];
         std.mem.writeInt(u16, dst[0..2], d_bits, .little);
         for (0..16) |j| {
-            const i0 = nearestIq4NlIdx(x[j] * inv_d);
-            const i1 = nearestIq4NlIdx(x[j + 16] * inv_d);
-            dst[2 + j] = i0 | (i1 << 4);
+            const idx0 = nearestIq4NlIdx(x[j] * inv_d);
+            const idx1 = nearestIq4NlIdx(x[j + 16] * inv_d);
+            dst[2 + j] = idx0 | (idx1 << 4);
         }
     }
 }
@@ -191,9 +191,9 @@ pub fn quantizeRowIq4Xs(src_f32: []const f32, out_raw: []u8) !void {
             const x = x_sb[ib * 32 ..][0..32];
             const qs = dst[8 + ib * 16 ..][0..16];
             for (0..16) |j| {
-                const i0 = nearestIq4NlIdx(x[j] * inv_dl);
-                const i1 = nearestIq4NlIdx(x[j + 16] * inv_dl);
-                qs[j] = i0 | (i1 << 4);
+                const idx0 = nearestIq4NlIdx(x[j] * inv_dl);
+                const idx1 = nearestIq4NlIdx(x[j + 16] * inv_dl);
+                qs[j] = idx0 | (idx1 << 4);
             }
         }
         std.mem.writeInt(u16, dst[2..4], scales_h, .little);
