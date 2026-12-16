@@ -23,7 +23,8 @@ The full component map, including the eBPF watchdog, weight loader, prefix and K
 | Model | Modalities | GPU Serve | CPU Diagnostics |
 |---|---|---|---|
 | **Inkling-2-Mini** (`HI2 v4.1` + DSpark) | Text, Image, MJPEG | 1–8 GPUs (`TP=1, 2, 4` P2P) | — |
-| **Qwen4** (`HI2 v5` / `v6.0` / `v6.1` + `GGUF IQ4` + MTP / DFlash2 + GLP v3 + Vision) | Text, Image, MJPEG | 1, 2, or 4 GPUs | — |
+| **Qwen4** (`HI2 v5` / `v6.0` / `v6.1` + MTP / DFlash2 + GLP v3 + Vision) | Text, Image, MJPEG | 1, 2, or 4 GPUs | — |
+| **Qwen4** (`GGUF IQ4`) | Text | 1 GPU | — |
 | **LFM3-Omni** | Text, Image, Video, Audio, Speech | 1 GPU | `test` / `bench` |
 | **Vektor-1** | Text self-test | — | `test vektor1` |
 
@@ -77,9 +78,10 @@ zig build test --summary all
 ```
 
 ```bash
+# Check the active served model id via /v1/models (e.g. "BlivionIaG/Inkling-2-Mini-HI2-3.5bpw" or "Qwen4-35B-A3B-UD-IQ4_NL.gguf")
 curl -s http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model":"BlivionIaG/Inkling-2-Mini-HI2-3.5bpw","max_tokens":64,"messages":[{"role":"user","content":"Hello hix2"}]}'
+  -d '{"model":"Qwen4-35B-A3B-UD-IQ4_NL.gguf","max_tokens":64,"messages":[{"role":"user","content":"Hello hix2"}]}'
 ```
 
 Subcommands: `serve`, `pack`, `test`, `bench`. CLI flags override env vars; see [docs/MANUAL.md](docs/MANUAL.md).
