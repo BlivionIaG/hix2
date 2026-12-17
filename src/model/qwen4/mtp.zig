@@ -1966,7 +1966,7 @@ pub const MtpRuntime = struct {
             }
         }
         const can_use_graph = canUseMtpGraph(engine.cfg.enable_graphs, mtp_stage_active, src_is_graphable, items, m_tot, engine.cfg.max_chunk);
-        const mtp_graph_eligible = canUseMtpGraph(true, mtp_stage_active, true, items, m_tot, engine.cfg.max_chunk);
+        const mtp_graph_eligible = canUseMtpGraph(true, false, true, items, m_tot, engine.cfg.max_chunk) or (n_sample > 0);
         const sink_mode: aql_graph.GraphCaptureMode = if (engine.cfg.enforce_zero_eager_decode)
             .strict_zero_eager
         else

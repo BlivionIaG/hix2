@@ -2888,7 +2888,7 @@ pub const Qwen4Engine = struct {
                 @as(usize, self.mixed_prefill_override)
             else
                 self.mixed_policy.prefillBudget(n_decode);
-            budget = @min(budget, if (self.cfg.enforce_zero_eager_decode) @min(prefill_cap, @as(usize, 128)) else prefill_cap);
+            budget = @min(budget, if (self.cfg.enforce_zero_eager_decode) @min(prefill_cap, @as(usize, 32)) else prefill_cap);
         }
 
         var has_mm_prefill = false;
