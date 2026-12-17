@@ -4717,7 +4717,8 @@ pub fn submitLayerMoe(
         const try_hybrid = (w == 1) and (m_tot == 1) and (top_k <= 16) and
             (self.moe_cpu_pool != null) and (self.moe_cpu_vt != null) and
             (self.moe_cold_ws != null) and (self.moe_hybrid_host_buf != null) and
-            (!self.rankAt(0).w.layers[l].moe.w13.isV6()) and (!self.rankAt(0).w.layers[l].moe.w13.isGgml());
+            (!self.rankAt(0).w.layers[l].moe.w13.isV6()) and (!self.rankAt(0).w.layers[l].moe.w13.isGgml()) and
+            (self.rankAt(0).w.layers[l].moe.w13.desc0.rot_out <= 1) and (self.rankAt(0).w.layers[l].moe.w2.desc0.rot_out <= 1);
 
         var used_hybrid = false;
         if (try_hybrid) {
@@ -4803,6 +4804,10 @@ pub fn submitLayerMoe(
                         re_rwts[ci] = orig_rwts[cold_orig_k[ci]];
                     }
                     try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rwts.offset, std.mem.sliceAsBytes(re_rwts[0..top_k]));
+                    while (sh_states[0] != .done) {
+                        try advanceSharedExpert(self, rk, &sh_states[0], lw.moe, 1, q_pipe);
+                    }
+                    self.device.flushQueue(rk.q);
                 }
 
                 if (want_lookahead) {

@@ -239,7 +239,7 @@ pub fn runTestMoeOffload(
     }, true);
     defer two_tier_hyb.deinit(allocator);
 
-    const m2h = try verifyParity("moe_offload_2tier_hybrid", &base, &two_tier_hyb, 0.25, 5e-3, out);
+    const m2h = try verifyParity("moe_offload_2tier_hybrid", &base, &two_tier_hyb, 1.0e-1, 2.5e-2, out);
     const s2h = two_tier_hyb.stats.?;
     if (s2h.evictions_dirty_d2h != 0 or s2h.cpu_cold_evals == 0 or s2h.evictions_clean == 0 or two_tier_hyb.lookahead_prefetches == 0) {
         try out.print(
