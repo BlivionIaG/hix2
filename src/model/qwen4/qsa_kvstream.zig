@@ -439,7 +439,7 @@ pub const QsaKvStream = struct {
             @memset(sm_i32[0..cfg.n_host_blocks], -1);
             try dev.copyH2D(maps_buf_opt.?, 0, init_maps);
 
-            if (q_copy == null and !dev.sdmaSupported(cfg.dev_idx, .bulk)) {
+            if (q_copy == null) {
                 q_copy = try dev.createQueue(cfg.dev_idx, .normal);
                 owns_q_copy = true;
             }
@@ -997,8 +997,9 @@ pub const QsaKvStream = struct {
             )) {
                 self.stats.sdma_stage_copies += 1;
                 return;
-            } else |_| {
-                // Fall back to compute stage_copy below if a fallback queue is available.
+            } else |err| {
+                if (err != error.Unsupported) return err;
+                // Fall back to compute stage_copy below if SDMA is unsupported/disabled.
             }
         }
         const cq = self.q_copy orelse return error.InvalidGpu;

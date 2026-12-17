@@ -230,26 +230,30 @@ pub const RingState = struct {
         self.lists = next_k;
     }
 
-    /// Writes `dw` dwords into the ring, padding the ring tail with single-dword
-    /// NOPs so no packet ever straddles the wrap boundary.
-    pub fn putDwords(self: *RingState, dw: []const u32, hooks: WaitHooks) hal.Error!void {
-        if (dw.len == 0) return;
+    /// Reserves space in the ring for `dw_len` dwords (emitting wrap NOPs if needed,
+    /// kicking and waiting until room is available) and returns the wrap NOP count and write index.
+    fn waitForDwordSpace(
+        self: *RingState,
+        dw_len: usize,
+        hooks: WaitHooks,
+        allow_mid_fin: bool,
+    ) hal.Error!struct { at: usize, pad: usize } {
         const cap: u64 = self.ring_dwords.len;
-        if (dw.len > cap) return error.OutOfMemory;
+        if (dw_len > cap) return error.OutOfMemory;
 
         self.seen_bytes = self.readBytes();
         var at: usize = @intCast((self.w_bytes / 4) & (cap - 1));
-        var pad: usize = if (at + dw.len > cap) @intCast(cap - @as(u64, at)) else 0;
-        var need: u64 = (@as(u64, pad) + dw.len) * 4;
+        var pad: usize = if (at + dw_len > cap) @intCast(cap - @as(u64, at)) else 0;
+        var need: u64 = (@as(u64, pad) + dw_len) * 4;
         const rb = self.ringBytes();
 
         if (self.w_bytes + need - self.seen_bytes > rb) {
             if (self.w_bytes > self.kicked_bytes) {
-                self.emitFinFenceIfFits();
+                if (allow_mid_fin) self.emitFinFenceIfFits();
                 self.kick();
                 at = @intCast((self.w_bytes / 4) & (cap - 1));
-                pad = if (at + dw.len > cap) @intCast(cap - @as(u64, at)) else 0;
-                need = (@as(u64, pad) + dw.len) * 4;
+                pad = if (at + dw_len > cap) @intCast(cap - @as(u64, at)) else 0;
+                need = (@as(u64, pad) + dw_len) * 4;
             }
             const t0: i128 = if (hooks.nowNs) |now_fn| now_fn(hooks.ctx) else 0;
             while (true) {
@@ -270,12 +274,40 @@ pub const RingState = struct {
                 }
             }
         }
+        return .{ .at = at, .pad = pad };
+    }
 
-        for (0..pad) |i| {
-            self.ring_dwords[at + i] = encodeNop();
+    fn emitTerminalFinFence(self: *RingState, hooks: WaitHooks) hal.Error!void {
+        if (self.fin_va == 0) return;
+        const slot = try self.waitForDwordSpace(4, hooks, false);
+        const cap: u64 = self.ring_dwords.len;
+        for (0..slot.pad) |i| {
+            self.ring_dwords[slot.at + i] = encodeNop();
         }
-        self.w_bytes += @as(u64, pad) * 4;
-        at = @intCast((self.w_bytes / 4) & (cap - 1));
+        self.w_bytes += @as(u64, slot.pad) * 4;
+        const f_at: usize = @intCast((self.w_bytes / 4) & (cap - 1));
+        const next_k: u32 = if (self.lists == std.math.maxInt(u32)) 1 else self.lists + 1;
+        const fin_fence = encodeFence(self.fin_va, next_k);
+        for (fin_fence, 0..) |word, i| {
+            self.ring_dwords[f_at + i] = word;
+        }
+        self.w_bytes += 4 * 4;
+        self.ends[next_k % ENDS_CAP] = self.w_bytes;
+        self.lists = next_k;
+    }
+
+    /// Writes `dw` dwords into the ring, padding the ring tail with single-dword
+    /// NOPs so no packet ever straddles the wrap boundary.
+    pub fn putDwords(self: *RingState, dw: []const u32, hooks: WaitHooks) hal.Error!void {
+        if (dw.len == 0) return;
+        const cap: u64 = self.ring_dwords.len;
+        const slot = try self.waitForDwordSpace(dw.len, hooks, true);
+
+        for (0..slot.pad) |i| {
+            self.ring_dwords[slot.at + i] = encodeNop();
+        }
+        self.w_bytes += @as(u64, slot.pad) * 4;
+        const at: usize = @intCast((self.w_bytes / 4) & (cap - 1));
         for (dw, 0..) |word, i| {
             self.ring_dwords[at + i] = word;
         }
@@ -345,11 +377,7 @@ pub const RingState = struct {
         }
 
         if (self.fin_va != 0) {
-            const next_k: u32 = if (self.lists == std.math.maxInt(u32)) 1 else self.lists + 1;
-            const fin_fence = encodeFence(self.fin_va, next_k);
-            try self.putDwords(&fin_fence, hooks);
-            self.ends[next_k % ENDS_CAP] = self.w_bytes;
-            self.lists = next_k;
+            try self.emitTerminalFinFence(hooks);
         }
 
         self.kick();
@@ -640,4 +668,58 @@ test "RingState kicks partial batches before waiting when batch exceeds ring cap
     try std.testing.expectEqual(rs.w_bytes, rs.kicked_bytes);
     try std.testing.expectEqual(rs.w_bytes, db);
     try std.testing.expect(rs.w_bytes > 128);
+}
+
+test "RingState terminal fin_fence does not collide with mid-batch fin_fence IDs" {
+    var ring_buf: [32]u32 = @splat(0);
+    var rptr: u64 = 0;
+    var wptr: u64 = 0;
+    var db: u64 = 0;
+    var fin: u32 = 0;
+    var rs = RingState.init(&ring_buf, &rptr, &wptr, &db, &fin, 0x9000);
+
+    const SimCtx = struct {
+        rs: *RingState,
+        rptr: *u64,
+        wptr: *const u64,
+        db: *const u64,
+        fin: *u32,
+        fences_seen: [8]u32 = @splat(0),
+        fence_cnt: usize = 0,
+        last_db: u64 = 0,
+        tick: i128 = 0,
+
+        fn now(ptr: ?*anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.tick += 1;
+            return self.tick * 1_000_000;
+        }
+
+        fn nap(ptr: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            if (self.db.* > self.last_db) {
+                self.last_db = self.db.*;
+                self.rptr.* = self.wptr.*;
+                self.fin.* = self.rs.lists;
+                if (self.rs.lists != 0 and self.fence_cnt < self.fences_seen.len) {
+                    self.fences_seen[self.fence_cnt] = self.rs.lists;
+                    self.fence_cnt += 1;
+                }
+            }
+        }
+    };
+    var ctx = SimCtx{ .rs = &rs, .rptr = &rptr, .wptr = &wptr, .db = &db, .fin = &fin };
+
+    // 4 segments * 7 dwords = 28 dwords -> 4 dwords remain, then done_sig (4 dwords) fills [28..32],
+    // forcing terminal fin_fence to wait & wrap around a full ring.
+    const segs = [_]hal.SdmaCopySeg{
+        .{ .dst_va = 0x2000, .src_va = 0x1000, .nbytes = 4096 },
+        .{ .dst_va = 0x4000, .src_va = 0x3000, .nbytes = 4096 },
+        .{ .dst_va = 0x6000, .src_va = 0x5000, .nbytes = 4096 },
+        .{ .dst_va = 0x8000, .src_va = 0x7000, .nbytes = 4096 },
+    };
+    try rs.submitList(&segs, &.{}, 0x5000, .{}, .{ .ctx = &ctx, .nowNs = SimCtx.now, .nap = SimCtx.nap });
+    try std.testing.expectEqual(@as(u32, 1), rs.lists);
+    try std.testing.expectEqual(rs.w_bytes, rs.ends[1]);
+    try std.testing.expect(rs.w_bytes == rs.kicked_bytes);
 }

@@ -628,6 +628,7 @@ const SdmaQueueCtx = struct {
     doorbell_page: [*]align(4096) u8,
     ring: sdma.RingState,
     poisoned: bool = false,
+    queue_destroyed: bool = false,
     used_by_engine: bool = false,
 };
 
@@ -1617,6 +1618,8 @@ pub const KfdAql = struct {
     fn destroyQueueInternal(self: *KfdAql, q_idx: usize) void {
         if (q_idx >= self.queues.items.len) return;
         if (self.queues.items[q_idx]) |q| {
+            var dq = KfdDestroyQueueArgs{ .queue_id = q.queue_id };
+            _ = linux.ioctl(self.kfd_fd, IOC_DESTROY_QUEUE, @intFromPtr(&dq));
             const d = &self.devs[q.dev_idx];
             d.link_gate_mu.lock();
             if (d.link_gate_owner_q == q_idx) {
@@ -1631,8 +1634,6 @@ pub const KfdAql = struct {
                 }
             }
             d.link_gate_mu.unlock();
-            var dq = KfdDestroyQueueArgs{ .queue_id = q.queue_id };
-            _ = linux.ioctl(self.kfd_fd, IOC_DESTROY_QUEUE, @intFromPtr(&dq));
             _ = linux.munmap(q.doorbell_page, 8192);
             self.freeMemInternal(q.kernarg_buf);
             _ = linux.munmap(@ptrFromInt(q.cwsr_buf.va), q.cwsr_buf.size);
@@ -2322,7 +2323,11 @@ pub const KfdAql = struct {
             }};
             if (submitSdmaCopyList(self, dev, &seg, &.{}, sig_ptr, .{ .lane = .bulk, .yield_on_gate = true })) {
                 return;
-            } else |_| {
+            } else |err| {
+                if (err != error.Unsupported) {
+                    self.devs[dev].blit_poisoned = true;
+                    return err;
+                }
                 use_sdma.* = false;
                 try self.ensureBlitReady(dev);
             }
@@ -2334,9 +2339,15 @@ pub const KfdAql = struct {
         if (!use_sdma) return self.waitBlit(dev, sig_ptr);
         const dummy_q = hal.QueueHandle{ .dev_idx = dev, .idx = std.math.maxInt(usize) };
         waitSignal(self, dummy_q, sig_ptr, 5_000_000_000) catch |err| {
+            self.devs[dev].blit_poisoned = true;
             const slot = &self.devs[dev].sdma_lanes[@intFromEnum(hal.SdmaLane.bulk)];
-            if (slot.q) |*sq| sq.poisoned = true;
-            slot.ok.store(false, .release);
+            if (slot.q) |*sq| {
+                sq.mu.lock();
+                defer sq.mu.unlock();
+                _ = self.poisonAndStopSdmaQueue(slot, sq);
+            } else {
+                slot.ok.store(false, .release);
+            }
             return err;
         };
     }
@@ -2346,11 +2357,11 @@ pub const KfdAql = struct {
         const d = &self.devs[buf.dev_idx];
         const len = if (src) |s| s.len else dst.?.len;
         if (len == 0) return;
+        if (d.blit_poisoned) return error.Timeout;
         var use_sdma = self.sdma_enabled and (src != null or len > D2H_BLIT_THRESHOLD) and (self.ensureSdmaQueue(buf.dev_idx, .bulk) != null);
         if (use_sdma) {
             try self.ensureTransferStageReady(buf.dev_idx);
         } else {
-            if (d.blit_poisoned) return error.Timeout;
             try self.ensureBlitReady(buf.dev_idx);
         }
         const stage = d.blit_stage orelse return error.OutOfMemory;
@@ -2710,6 +2721,19 @@ pub const KfdAql = struct {
         return gs;
     }
 
+    fn poisonAndStopSdmaQueue(self: *KfdAql, slot: *SdmaLaneSlot, sq: *SdmaQueueCtx) bool {
+        sq.poisoned = true;
+        slot.ok.store(false, .release);
+        if (sq.queue_destroyed) return true;
+        var dq = KfdDestroyQueueArgs{ .queue_id = sq.queue_id };
+        const e = linux.errno(linux.ioctl(self.kfd_fd, IOC_DESTROY_QUEUE, @intFromPtr(&dq)));
+        if (e == .SUCCESS or e == .EINVAL or e == .ENOENT) {
+            sq.queue_destroyed = true;
+            return true;
+        }
+        return false;
+    }
+
     fn destroySdmaSlot(self: *KfdAql, dev: u32, slot: *SdmaLaneSlot) void {
         if (slot.q) |*sq| {
             // Wait briefly for in-flight SDMA lists to drain before unmapping queue buffers.
@@ -2720,8 +2744,11 @@ pub const KfdAql = struct {
                     kfdNap(null);
                 }
             }
-            var dq = KfdDestroyQueueArgs{ .queue_id = sq.queue_id };
-            _ = linux.ioctl(self.kfd_fd, IOC_DESTROY_QUEUE, @intFromPtr(&dq));
+            if (!sq.queue_destroyed) {
+                var dq = KfdDestroyQueueArgs{ .queue_id = sq.queue_id };
+                _ = linux.ioctl(self.kfd_fd, IOC_DESTROY_QUEUE, @intFromPtr(&dq));
+                sq.queue_destroyed = true;
+            }
             _ = linux.munmap(sq.doorbell_page, sdma.DOORBELL_PAGE_BYTES);
             self.freeSignalInternal(dev, sq.fin_sig);
             self.freeMemInternal(sq.ptrs_buf);
@@ -2732,7 +2759,7 @@ pub const KfdAql = struct {
         slot.tried.store(false, .release);
     }
 
-    fn ensureSdmaQueue(self: *KfdAql, dev: u32, lane: hal.SdmaLane) ?*SdmaQueueCtx {
+    fn ensureSdmaSlot(self: *KfdAql, dev: u32, lane: hal.SdmaLane) ?*SdmaLaneSlot {
         if (!self.sdma_enabled or dev >= self.num_devs or self.kfd_fd < 0) return null;
         const lane_idx: usize = @intFromEnum(lane);
         const d = &self.devs[dev];
@@ -2746,33 +2773,37 @@ pub const KfdAql = struct {
         }
         if (slot.ok.load(.acquire)) {
             if (slot.q) |*sq| {
-                if (!sq.poisoned) return sq;
+                if (!sq.poisoned) return slot;
             }
         }
         // If dedicated engine 1 failed (e.g. queue limit), fall back to engine 0 bulk lane if healthy.
         if (lane == .prefetch) {
-            return self.ensureSdmaQueue(dev, .bulk);
+            return self.ensureSdmaSlot(dev, .bulk);
         }
         return null;
     }
 
-    fn openSdmaSlotInternal(self: *KfdAql, dev: u32, lane: hal.SdmaLane, slot: *SdmaLaneSlot) void {
-        defer slot.tried.store(true, .release);
+    fn ensureSdmaQueue(self: *KfdAql, dev: u32, lane: hal.SdmaLane) ?*SdmaQueueCtx {
+        const slot = self.ensureSdmaSlot(dev, lane) orelse return null;
+        return if (slot.q) |*sq| sq else null;
+    }
+
+    fn openSdmaSlotFallible(self: *KfdAql, dev: u32, lane: hal.SdmaLane, slot: *SdmaLaneSlot) hal.Error!void {
         const d = &self.devs[dev];
 
-        const ring_buf = self.allocMemInternal(dev, sdma.RING_BYTES, .host_pinned) catch return;
+        const ring_buf = try self.allocMemInternal(dev, sdma.RING_BYTES, .host_pinned);
         errdefer self.freeMemInternal(ring_buf);
-        const ptrs_buf = self.allocMemInternal(dev, 4096, .host_pinned) catch return;
+        const ptrs_buf = try self.allocMemInternal(dev, 4096, .host_pinned);
         errdefer self.freeMemInternal(ptrs_buf);
-        const fin_sig = self.allocSignalInternal(dev) catch return;
+        const fin_sig = try self.allocSignalInternal(dev);
         errdefer self.freeSignalInternal(dev, fin_sig);
         @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(fin_sig.host_ptr.?))), 0, .release);
 
-        _ = self.ensureLinkGateSignalInternal(dev) catch return;
+        _ = try self.ensureLinkGateSignalInternal(dev);
 
         const rptr_va = ptrs_buf.va;
         const wptr_va = ptrs_buf.va + 64;
-        const res = createSdmaQueueWithIoctl(
+        const res = try createSdmaQueueWithIoctl(
             self.kfd_fd,
             kfdIoctlErrno,
             self.kfd_major,
@@ -2783,7 +2814,7 @@ pub const KfdAql = struct {
             rptr_va,
             wptr_va,
             @intFromEnum(lane),
-        ) catch return;
+        );
         errdefer {
             var dq = KfdDestroyQueueArgs{ .queue_id = res.queue_id };
             _ = linux.ioctl(self.kfd_fd, IOC_DESTROY_QUEUE, @intFromPtr(&dq));
@@ -2799,7 +2830,7 @@ pub const KfdAql = struct {
             self.kfd_fd,
             @bitCast(db_page_off),
         );
-        if (linux.errno(db_rc) != .SUCCESS) return;
+        if (linux.errno(db_rc) != .SUCCESS) return error.MmapFailed;
         const db_page: [*]align(4096) u8 = @ptrFromInt(db_rc);
 
         const ring_ptr: [*]u32 = @ptrCast(@alignCast(ring_buf.host_ptr.?));
@@ -2827,9 +2858,14 @@ pub const KfdAql = struct {
         slot.ok.store(true, .release);
     }
 
+    fn openSdmaSlotInternal(self: *KfdAql, dev: u32, lane: hal.SdmaLane, slot: *SdmaLaneSlot) void {
+        defer slot.tried.store(true, .release);
+        self.openSdmaSlotFallible(dev, lane, slot) catch {};
+    }
+
     fn sdmaSupported(ctx: *anyopaque, dev: u32, lane: hal.SdmaLane) bool {
         const self = fromCtx(ctx);
-        return self.ensureSdmaQueue(dev, lane) != null;
+        return self.ensureSdmaSlot(dev, lane) != null;
     }
 
     fn submitSdmaCopyList(
@@ -2842,7 +2878,8 @@ pub const KfdAql = struct {
     ) hal.Error!void {
         const self = fromCtx(ctx);
         if (dev >= self.num_devs) return error.InvalidGpu;
-        const sq = self.ensureSdmaQueue(dev, opts.lane) orelse return error.Unsupported;
+        const slot = self.ensureSdmaSlot(dev, opts.lane) orelse return error.Unsupported;
+        const sq = &(slot.q.?);
 
         if (done_sig) |sig| {
             const hp = sig.host_ptr orelse return error.InvalidGpu;
@@ -2885,9 +2922,8 @@ pub const KfdAql = struct {
             },
             kfdWaitHooks(),
         ) catch |err| {
-            if (err == error.Timeout) {
-                sq.poisoned = true;
-                d.sdma_lanes[@intFromEnum(opts.lane)].ok.store(false, .release);
+            if (err == error.Timeout or err == error.HipError) {
+                if (!self.poisonAndStopSdmaQueue(slot, sq)) return error.HipError;
             }
             return err;
         };
@@ -2932,8 +2968,10 @@ pub const KfdAql = struct {
                 return;
             }
             if (q.capture_link_hold_depth == 0) return;
-            q.capture_link_hold_depth -= 1;
-            if (q.capture_link_hold_depth > 0) return;
+            if (q.capture_link_hold_depth > 1) {
+                q.capture_link_hold_depth -= 1;
+                return;
+            }
             var raw: hal.RawAqlPacket = undefined;
             const pkt: *AqlBarrierPacket = @ptrCast(@alignCast(&raw));
             pkt.reserved0 = 0;
@@ -2946,6 +2984,7 @@ pub const KfdAql = struct {
             // Keep last_is_barrier_safe=false so replayGraphPhases appends a separate trailing
             // barrier for its completion signal instead of overwriting gs.handle_va.
             g.last_is_barrier_safe = false;
+            q.capture_link_hold_depth = 0;
             return;
         }
 
@@ -2976,29 +3015,22 @@ pub const KfdAql = struct {
         }
 
         if (q.link_hold_depth == 0) return;
-        q.link_hold_depth -= 1;
-        if (q.link_hold_depth > 0) return;
+        if (q.link_hold_depth > 1) {
+            q.link_hold_depth -= 1;
+            return;
+        }
         const prev_mode = q.link_hold_mode;
-        q.link_hold_mode = .none;
-        if (prev_mode == .piggyback) return;
         if (prev_mode == .primary) {
-            self.writeBarrierPacket(q, &.{}, gs.handle_va, .{
+            try self.writeBarrierPacket(q, &.{}, gs.handle_va, .{
                 .barrier = true,
                 .acquire = .none,
                 .release = .none,
                 .flush_doorbell = true,
-            }) catch |err| {
-                d.link_gate_owner_q = null;
-                if (gs.host_ptr) |hp| {
-                    const cur = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(hp))), .acquire);
-                    if ((cur & 1) != 0) {
-                        _ = @atomicRmw(i64, @as(*i64, @ptrCast(@volatileCast(hp))), .Sub, 1, .release);
-                    }
-                }
-                return err;
-            };
+            });
             d.link_gate_owner_q = null;
         }
+        q.link_hold_depth = 0;
+        q.link_hold_mode = .none;
     }
 
     fn linkGateSignal(ctx: *anyopaque, dev: u32) ?hal.Signal {

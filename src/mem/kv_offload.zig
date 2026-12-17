@@ -327,17 +327,14 @@ pub const KvOffloadStore = struct {
         }
     }
 
-    fn waitQueueHandle(self: *const KvOffloadStore, dev: hal.DeviceHAL) !hal.QueueHandle {
+    fn waitQueueHandle(self: *const KvOffloadStore, _: hal.DeviceHAL) hal.QueueHandle {
         if (self.q_copy) |q| return q;
-        if (dev.sdmaSupported(self.dev_idx, .bulk)) {
-            return .{ .dev_idx = self.dev_idx, .idx = std.math.maxInt(usize) };
-        }
-        return error.InvalidGpu;
+        return .{ .dev_idx = self.dev_idx, .idx = std.math.maxInt(usize) };
     }
 
     pub fn drainAll(self: *KvOffloadStore) !void {
         const dev = self.device orelse return;
-        const q = try self.waitQueueHandle(dev);
+        const q = self.waitQueueHandle(dev);
         while (self.hasPendingBatches()) {
             try dev.waitSignal(q, &self.pending_batches.items[self.pending_batches_head].sig, 30_000_000_000);
             self.reclaimFrontBatch(dev);
@@ -348,7 +345,7 @@ pub const KvOffloadStore = struct {
         if (ram_slot >= self.num_ram_slots or self.ram_d2h_inflight[ram_slot] == 0) return;
         self.pollCompletions();
         const dev = self.device orelse return;
-        const q = try self.waitQueueHandle(dev);
+        const q = self.waitQueueHandle(dev);
         while (self.ram_d2h_inflight[ram_slot] > 0 and self.hasPendingBatches()) {
             try dev.waitSignal(q, &self.pending_batches.items[self.pending_batches_head].sig, 30_000_000_000);
             self.reclaimFrontBatch(dev);
@@ -359,7 +356,7 @@ pub const KvOffloadStore = struct {
         self.pollCompletions();
         while (self.ram_free_len == 0 and self.hasPendingBatches()) {
             const dev = self.device orelse break;
-            const q = try self.waitQueueHandle(dev);
+            const q = self.waitQueueHandle(dev);
             try dev.waitSignal(q, &self.pending_batches.items[self.pending_batches_head].sig, 30_000_000_000);
             self.reclaimFrontBatch(dev);
         }
@@ -408,7 +405,8 @@ pub const KvOffloadStore = struct {
             )) {
                 self.stats.sdma_batches += 1;
                 return;
-            } else |_| {
+            } else |err| {
+                if (err != error.Unsupported) return err;
                 // Fall back to compute blit batch if q_copy is available.
             }
         }
@@ -678,7 +676,7 @@ pub const KvOffloadStore = struct {
     fn flushStagedD2hAndWait(self: *KvOffloadStore, descs: *std.ArrayList(abi.Hix2BlitDesc)) !void {
         if (descs.items.len == 0) return;
         if (self.device) |dev| {
-            const q = try self.waitQueueHandle(dev);
+            const q = self.waitQueueHandle(dev);
             var sig = try dev.allocSignal(self.dev_idx);
             defer dev.freeSignal(self.dev_idx, sig);
             try self.submitDescsBatch(descs.items, &sig);

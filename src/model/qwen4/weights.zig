@@ -2744,13 +2744,10 @@ pub const Qwen4Weights = struct {
         }
 
         if (offload_moe and self.expert_pager == null) {
-            const qc: ?hal.QueueHandle = if (!device.sdmaSupported(dev_idx, .prefetch))
-                try device.createQueue(dev_idx, .normal)
-            else
-                null;
+            const qc: hal.QueueHandle = try device.createQueue(dev_idx, .normal);
             self.q_copy = qc;
             errdefer {
-                if (qc) |q_owned| device.destroyQueue(q_owned);
+                device.destroyQueue(qc);
                 self.q_copy = null;
             }
             var ep = try expert_pager.MoeExpertPager.initFromBlobs(
