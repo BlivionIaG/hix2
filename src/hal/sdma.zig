@@ -162,6 +162,7 @@ pub const RingState = struct {
     fin_ptr: ?*const volatile u32 = null,
     fin_va: u64 = 0,
     w_bytes: u64 = 0,
+    kicked_bytes: u64 = 0,
     seen_bytes: u64 = 0,
     lists: u32 = 0,
     ends: [ENDS_CAP]u64 = @splat(0),
@@ -204,6 +205,31 @@ pub const RingState = struct {
         return @max(r, self.seen_bytes);
     }
 
+    fn emitFinFenceIfFits(self: *RingState) void {
+        if (self.fin_va == 0) return;
+        const cap: u64 = self.ring_dwords.len;
+        const at: usize = @intCast((self.w_bytes / 4) & (cap - 1));
+        const pad: usize = if (at + 4 > cap) @intCast(cap - @as(u64, at)) else 0;
+        const need: u64 = (@as(u64, pad) + 4) * 4;
+        const rb = self.ringBytes();
+        self.seen_bytes = self.readBytes();
+        if (self.w_bytes + need - self.seen_bytes > rb) return;
+
+        for (0..pad) |i| {
+            self.ring_dwords[at + i] = encodeNop();
+        }
+        self.w_bytes += @as(u64, pad) * 4;
+        const f_at: usize = @intCast((self.w_bytes / 4) & (cap - 1));
+        const next_k: u32 = if (self.lists == std.math.maxInt(u32)) 1 else self.lists + 1;
+        const fin_fence = encodeFence(self.fin_va, next_k);
+        for (fin_fence, 0..) |word, i| {
+            self.ring_dwords[f_at + i] = word;
+        }
+        self.w_bytes += 4 * 4;
+        self.ends[next_k % ENDS_CAP] = self.w_bytes;
+        self.lists = next_k;
+    }
+
     /// Writes `dw` dwords into the ring, padding the ring tail with single-dword
     /// NOPs so no packet ever straddles the wrap boundary.
     pub fn putDwords(self: *RingState, dw: []const u32, hooks: WaitHooks) hal.Error!void {
@@ -213,11 +239,18 @@ pub const RingState = struct {
 
         self.seen_bytes = self.readBytes();
         var at: usize = @intCast((self.w_bytes / 4) & (cap - 1));
-        const pad: usize = if (at + dw.len > cap) @intCast(cap - @as(u64, at)) else 0;
-        const need: u64 = (@as(u64, pad) + dw.len) * 4;
+        var pad: usize = if (at + dw.len > cap) @intCast(cap - @as(u64, at)) else 0;
+        var need: u64 = (@as(u64, pad) + dw.len) * 4;
         const rb = self.ringBytes();
 
         if (self.w_bytes + need - self.seen_bytes > rb) {
+            if (self.w_bytes > self.kicked_bytes) {
+                self.emitFinFenceIfFits();
+                self.kick();
+                at = @intCast((self.w_bytes / 4) & (cap - 1));
+                pad = if (at + dw.len > cap) @intCast(cap - @as(u64, at)) else 0;
+                need = (@as(u64, pad) + dw.len) * 4;
+            }
             const t0: i128 = if (hooks.nowNs) |now_fn| now_fn(hooks.ctx) else 0;
             while (true) {
                 self.seen_bytes = self.readBytes();
@@ -258,12 +291,13 @@ pub const RingState = struct {
             asm volatile ("sfence" ::: .{ .memory = true });
         }
         self.db_ptr.* = self.w_bytes;
+        self.kicked_bytes = self.w_bytes;
     }
 
     /// Submits a complete SDMA command list: optional dependency signal polls,
     /// linear copy segments chunked at `1 MiB` (when link-gate yielding is enabled)
     /// with `POLL_REGMEM` link-gate checks, completion signal fence, list-number
-    /// progress fence, and doorbell kick. Rolls back `w_bytes` cleanly on error.
+    /// progress fence, and doorbell kick. Rolls back unkicked `w_bytes` cleanly on error.
     pub fn submitList(
         self: *RingState,
         segs: []const hal.SdmaCopySeg,
@@ -273,7 +307,7 @@ pub const RingState = struct {
         hooks: WaitHooks,
     ) hal.Error!void {
         const saved_w = self.w_bytes;
-        errdefer self.w_bytes = saved_w;
+        errdefer self.w_bytes = @max(saved_w, self.kicked_bytes);
 
         for (wait_sig_vas) |wva| {
             if (wva != 0) {
@@ -552,4 +586,58 @@ test "RingState pads ring end with NOPs, trusts fin_ptr over stale rptr, and rol
     try std.testing.expectEqual(saved_w, rs.w_bytes);
     try std.testing.expectEqual(saved_db, db);
     try std.testing.expectEqual(saved_lists, rs.lists);
+}
+
+test "RingState kicks partial batches before waiting when batch exceeds ring capacity" {
+    var ring_buf: [32]u32 = @splat(0); // 128 bytes total
+    var rptr: u64 = 0;
+    var wptr: u64 = 0;
+    var db: u64 = 0;
+    var fin: u32 = 0;
+
+    var rs = RingState.init(&ring_buf, &rptr, &wptr, &db, &fin, 0x9000);
+
+    const SimCtx = struct {
+        rs: *RingState,
+        rptr: *u64,
+        wptr: *const u64,
+        db: *const u64,
+        fin: *u32,
+        mid_kicks: u32 = 0,
+        last_db: u64 = 0,
+        tick: i128 = 0,
+
+        fn now(ptr: ?*anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.tick += 1;
+            return self.tick * 1_000_000;
+        }
+
+        fn nap(ptr: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            const cur_db = self.db.*;
+            if (cur_db > self.last_db) {
+                self.mid_kicks += 1;
+                self.last_db = cur_db;
+                self.rptr.* = self.wptr.*;
+                self.fin.* = self.rs.lists;
+            }
+        }
+    };
+    var ctx = SimCtx{ .rs = &rs, .rptr = &rptr, .wptr = &wptr, .db = &db, .fin = &fin };
+
+    // 6 segments * 7 dwords = 42 dwords > 32-dword ring -> requires mid-batch kick + drain.
+    const segs = [_]hal.SdmaCopySeg{
+        .{ .dst_va = 0x2000, .src_va = 0x1000, .nbytes = 4096 },
+        .{ .dst_va = 0x4000, .src_va = 0x3000, .nbytes = 4096 },
+        .{ .dst_va = 0x6000, .src_va = 0x5000, .nbytes = 4096 },
+        .{ .dst_va = 0x8000, .src_va = 0x7000, .nbytes = 4096 },
+        .{ .dst_va = 0xA000, .src_va = 0x9000, .nbytes = 4096 },
+        .{ .dst_va = 0xC000, .src_va = 0xB000, .nbytes = 4096 },
+    };
+    try rs.submitList(&segs, &.{}, 0x5000, .{}, .{ .ctx = &ctx, .nowNs = SimCtx.now, .nap = SimCtx.nap });
+    try std.testing.expect(ctx.mid_kicks >= 1);
+    try std.testing.expectEqual(rs.w_bytes, rs.kicked_bytes);
+    try std.testing.expectEqual(rs.w_bytes, db);
+    try std.testing.expect(rs.w_bytes > 128);
 }

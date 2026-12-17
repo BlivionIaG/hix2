@@ -2828,7 +2828,7 @@ pub const KfdAql = struct {
         }
 
         const d = &self.devs[dev];
-        const gate_va: u64 = if (opts.yield_on_gate and d.link_gate_ever_held.load(.acquire))
+        const gate_va: u64 = if (opts.yield_on_gate and (self.num_devs > 1 or d.link_gate_ever_held.load(.acquire)))
             (if (d.link_gate_sig) |gs| gs.valueVa() else 0)
         else
             0;
