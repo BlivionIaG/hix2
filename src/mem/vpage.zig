@@ -51,6 +51,7 @@ pub const VramSlotMeta = struct {
 
 pub const Stats = struct {
     hits_vram: u64 = 0,
+    demand_misses: u64 = 0,
     misses_h2d: u64 = 0,
     prefetches_issued: u64 = 0,
     evictions_clean: u64 = 0,
@@ -386,6 +387,19 @@ pub const VirtualPagePool = struct {
 
         const prot_cap = computeProtCap(cfg.num_vram_slots, cfg.protected_ratio_pct);
 
+        const entries = try allocator.alloc(PageEntry, cfg.num_pages);
+        errdefer allocator.free(entries);
+        const vram_slots = try allocator.alloc(VramSlotMeta, max_vram_slots);
+        errdefer allocator.free(vram_slots);
+        const slot_vas = try allocator.alloc(u64, max_vram_slots);
+        errdefer allocator.free(slot_vas);
+        const vram_free = try allocator.alloc(u32, max_vram_slots);
+        errdefer allocator.free(vram_free);
+        const vram_unused = try allocator.alloc(u32, max_vram_slots);
+        errdefer allocator.free(vram_unused);
+        const ram_free = try allocator.alloc(u32, cfg.num_ram_slots);
+        errdefer allocator.free(ram_free);
+
         var self = VirtualPagePool{
             .allocator = allocator,
             .device = device,
@@ -394,24 +408,16 @@ pub const VirtualPagePool = struct {
             .active_vram_slots = cfg.num_vram_slots,
             .max_vram_slots = max_vram_slots,
             .prot_cap = prot_cap,
-            .entries = try allocator.alloc(PageEntry, cfg.num_pages),
-            .vram_slots = try allocator.alloc(VramSlotMeta, max_vram_slots),
-            .slot_vas = try allocator.alloc(u64, max_vram_slots),
-            .vram_free = try allocator.alloc(u32, max_vram_slots),
+            .entries = entries,
+            .vram_slots = vram_slots,
+            .slot_vas = slot_vas,
+            .vram_free = vram_free,
             .vram_free_len = cfg.num_vram_slots,
-            .vram_unused = try allocator.alloc(u32, max_vram_slots),
+            .vram_unused = vram_unused,
             .vram_unused_len = max_vram_slots - cfg.num_vram_slots,
-            .ram_free = try allocator.alloc(u32, cfg.num_ram_slots),
+            .ram_free = ram_free,
             .ram_free_len = cfg.num_ram_slots,
         };
-        errdefer {
-            allocator.free(self.entries);
-            allocator.free(self.vram_slots);
-            allocator.free(self.slot_vas);
-            allocator.free(self.vram_free);
-            allocator.free(self.vram_unused);
-            allocator.free(self.ram_free);
-        }
 
         @memset(self.entries, .{});
         @memset(self.vram_slots, .{});
@@ -1266,6 +1272,7 @@ pub const VirtualPagePool = struct {
             self.touch(page_id);
             return self.vramSlotVa(e.vram_slot);
         }
+        self.stats.demand_misses += 1;
 
         if (e.transfer != .h2d) {
             _ = try self.prefetchH2D(page_id);
@@ -1471,6 +1478,7 @@ pub const VirtualPagePool = struct {
                 continue;
             }
             if (e.transfer == .h2d) {
+                self.stats.demand_misses += 1;
                 if (!is_scan) self.bumpFrequency(pid);
                 if (self.vram_slots[e.vram_slot].seg == .none) {
                     self.slruInsertProbHead(e.vram_slot);
@@ -1494,6 +1502,7 @@ pub const VirtualPagePool = struct {
             if (!is_scan) {
                 self.bumpFrequency(pid);
             }
+            self.stats.demand_misses += 1;
             self.stats.misses_h2d += 1;
             self.stats.bytes_h2d += self.cfg.page_bytes;
 
@@ -2082,10 +2091,22 @@ test "VirtualPagePool frequency-aware SLRU scan guard and dynamic slot rebalance
 
 test "VirtualPagePool ensureManyResidentEx waves disk staging when batch exceeds num_ram_slots" {
     const allocator = std.testing.allocator;
-    const tmp_path = "/tmp/hix2_vpage_wave_disk_test.bin";
-    const tmp_path_z: [*:0]const u8 = tmp_path;
-    const opened = try openDirectOrBuffered(tmp_path_z);
-    defer _ = linux.unlink(tmp_path_z);
+    const tmp_dir = try util.common.createPrivateTmpDir(allocator, "/tmp/hix2_vpage_wave_ut");
+    defer {
+        const dz = allocator.allocSentinel(u8, tmp_dir.len, 0) catch null;
+        if (dz) |d| {
+            @memcpy(d, tmp_dir);
+            _ = linux.rmdir(d.ptr);
+            allocator.free(d);
+        }
+        allocator.free(tmp_dir);
+    }
+    const disk_path = try std.fmt.allocPrintSentinel(allocator, "{s}/spill.bin", .{tmp_dir}, 0);
+    defer {
+        _ = linux.unlink(disk_path.ptr);
+        allocator.free(disk_path);
+    }
+    const opened = try openDirectOrBuffered(disk_path.ptr);
     defer _ = linux.close(opened.fd);
 
     var pool = try VirtualPagePool.init(allocator, null, null, .{

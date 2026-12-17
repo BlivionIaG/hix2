@@ -45,6 +45,7 @@ pub const EngineMetricsSnapshot = struct {
     total_requests_cancelled: u64 = 0,
     moe_offload_vram_mb: usize = 0,
     moe_offload_hits: u64 = 0,
+    moe_offload_demand_misses: u64 = 0,
     moe_offload_misses_h2d: u64 = 0,
     moe_offload_lookahead_prefetches: u64 = 0,
     moe_offload_lookahead_hits: u64 = 0,
@@ -874,6 +875,8 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
         \\hix2_moe_offload_vram_mb {d}
         \\# TYPE hix2_moe_offload_hits_total counter
         \\hix2_moe_offload_hits_total {d}
+        \\# TYPE hix2_moe_offload_demand_misses_total counter
+        \\hix2_moe_offload_demand_misses_total {d}
         \\# TYPE hix2_moe_offload_misses_total counter
         \\hix2_moe_offload_misses_total {d}
         \\# TYPE hix2_moe_offload_lookahead_prefetches_total counter
@@ -889,6 +892,7 @@ pub fn formatPrometheusMetrics(allocator: std.mem.Allocator, m: ServerMetricsSna
         .{
             e.moe_offload_vram_mb,
             e.moe_offload_hits,
+            e.moe_offload_demand_misses,
             e.moe_offload_misses_h2d,
             e.moe_offload_lookahead_prefetches,
             e.moe_offload_lookahead_hits,

@@ -1793,14 +1793,6 @@ pub const Qwen4Engine = struct {
                 self.device.freeMem(hb);
                 self.moe_hybrid_host_buf = null;
             }
-            if (self.moe_cold_ws) |*ws| {
-                ws.deinit();
-                self.moe_cold_ws = null;
-            }
-            if (self.moe_cpu_pool) |cp| {
-                cp.deinit();
-                self.moe_cpu_pool = null;
-            }
             if (self.vram_snap) |*vs| vs.deinit(self.device);
             for (&self.step_io_bufs) |*ob| {
                 if (ob.*) |b| {
@@ -1826,6 +1818,14 @@ pub const Qwen4Engine = struct {
             self.device.freeSignal(0, self.drain_sig);
         } else {
             std.debug.print("[ERROR] Qwen4Engine.deinit: GPU queue failed to drain; retaining VRAM arenas to avoid UAF\n", .{});
+        }
+        if (self.moe_cold_ws) |*ws| {
+            ws.deinit();
+            self.moe_cold_ws = null;
+        }
+        if (self.moe_cpu_pool) |cp| {
+            cp.deinit();
+            self.moe_cpu_pool = null;
         }
         if (self.steer) |*st| {
             st.deinit(self.device, gpu_idle);
@@ -3220,6 +3220,7 @@ pub const Qwen4Engine = struct {
             if (sl.in_use) active += 1;
         }
         var moe_hits: u64 = 0;
+        var moe_demand_misses: u64 = 0;
         var moe_misses: u64 = 0;
         var moe_la_pref: u64 = 0;
         var moe_la_hits: u64 = 0;
@@ -3230,6 +3231,7 @@ pub const Qwen4Engine = struct {
             if (w_ptr.expert_pager) |*ep| {
                 const st = ep.snapshotStats();
                 moe_hits += st.hits_vram;
+                moe_demand_misses += st.demand_misses;
                 moe_misses += st.misses_h2d;
                 moe_la_pref += st.lookahead_prefetches;
                 moe_la_hits += st.lookahead_hits;
@@ -3259,6 +3261,7 @@ pub const Qwen4Engine = struct {
             .total_requests_cancelled = self.total_requests_cancelled,
             .moe_offload_vram_mb = self.cfg.moe_offload_vram_mb,
             .moe_offload_hits = moe_hits,
+            .moe_offload_demand_misses = moe_demand_misses,
             .moe_offload_misses_h2d = moe_misses,
             .moe_offload_lookahead_prefetches = moe_la_pref,
             .moe_offload_lookahead_hits = moe_la_hits,

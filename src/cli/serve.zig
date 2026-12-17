@@ -373,6 +373,7 @@ pub fn computeQwen4MoeOffloadBudget(
     full_weights_bytes: u64,
     offloaded_weights_bytes: u64,
     moe_offload_pct: u8,
+    measured_min_pool_bytes: u64,
 ) usize {
     if (moe_offload_pct == 0 or offloaded_weights_bytes >= full_weights_bytes) return 0;
     const moe_bytes = full_weights_bytes - offloaded_weights_bytes;
@@ -381,10 +382,14 @@ pub fn computeQwen4MoeOffloadBudget(
     const n_layers: u64 = @max(@as(u64, 1), mc.num_hidden_layers);
     const n_exp: u64 = @max(@as(u64, 1), mc.n_routed_experts);
     const top_k: u64 = @max(@as(u64, 1), @min(n_exp, mc.num_experts_per_tok));
-    const per_exp_bytes = moe_bytes / (n_layers * n_exp);
-    const min_pool_bytes = @max(@as(u64, 64 * 1024 * 1024), n_layers * top_k * per_exp_bytes);
-    const clamped_bytes = @min(moe_bytes, @max(target_bytes, min_pool_bytes));
-    return @intCast(@max(@as(u64, 1), clamped_bytes / (1024 * 1024)));
+    const per_exp_bytes = (moe_bytes + (n_layers * n_exp - 1)) / (n_layers * n_exp);
+    const min_pool_bytes = if (measured_min_pool_bytes > 0)
+        measured_min_pool_bytes
+    else
+        @min(moe_bytes, @max(@as(u64, 64 * 1024 * 1024), n_layers * top_k * per_exp_bytes));
+    const clamped_bytes = @max(target_bytes, min_pool_bytes);
+    const mib: u64 = 1024 * 1024;
+    return @intCast(@max(@as(u64, 1), (clamped_bytes + mib - 1) / mib));
 }
 
 pub fn resolveExplicitMoeOffload(
@@ -1016,7 +1021,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &df2_extra, pfp, 4096, q4_target_chunk, c.tp_world, df2_spec_path);
     }
     const explicit_moe_mb: ?usize = if (c.moe_offload_pct) |pct|
-        computeQwen4MoeOffloadBudget(&pack_info.mc, pack_info.full_weights_bytes, pack_info.offloaded_weights_bytes, pct)
+        computeQwen4MoeOffloadBudget(&pack_info.mc, pack_info.full_weights_bytes, pack_info.offloaded_weights_bytes, pct, pack_info.min_moe_pool_bytes)
     else
         null;
     const eff_base_weights: u64 = if (explicit_moe_mb) |mb|
@@ -1896,11 +1901,13 @@ test "Qwen4ServeOpts defaults kv_cache_mode to fp16 and resolveAutoOffload adapt
     try std.testing.expect(!oom.can_fit);
 
     // Explicit --moe-offload-pct conversion and headroom sizing
-    try std.testing.expectEqual(@as(usize, 0), computeQwen4MoeOffloadBudget(&mc_q4, 18 * giB, 3 * giB, 0));
-    const mb20 = computeQwen4MoeOffloadBudget(&mc_q4, 18 * giB, 3 * giB, 20);
+    try std.testing.expectEqual(@as(usize, 0), computeQwen4MoeOffloadBudget(&mc_q4, 18 * giB, 3 * giB, 0, 0));
+    const mb20 = computeQwen4MoeOffloadBudget(&mc_q4, 18 * giB, 3 * giB, 20, 0);
     try std.testing.expectEqual(@as(usize, 12288), mb20);
-    const mb40 = computeQwen4MoeOffloadBudget(&mc_q4, 18 * giB, 3 * giB, 40);
+    const mb40 = computeQwen4MoeOffloadBudget(&mc_q4, 18 * giB, 3 * giB, 40, 0);
     try std.testing.expectEqual(@as(usize, 9216), mb40);
+    const mb100_measured = computeQwen4MoeOffloadBudget(&mc_q4, 18 * giB, 3 * giB, 100, 900 * 1024 * 1024 + 512);
+    try std.testing.expectEqual(@as(usize, 901), mb100_measured);
     const exp20 = resolveExplicitMoeOffload(22 * giB, 18 * giB, 3 * giB, 2 * giB, 4096, mb20);
     try std.testing.expect(exp20.can_fit);
     try std.testing.expectEqual(mb20, exp20.moe_offload_vram_mb);

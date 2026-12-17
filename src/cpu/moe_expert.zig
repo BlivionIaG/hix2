@@ -1544,3 +1544,81 @@ test "HI2 v5.0 K-first cold MoE batch parity across W=4, 8, 16 vs FP64 reference
         }
     }
 }
+
+test "hi2_v5_kfirst_gemv_i8_rows handles -128 codebook entries identically across W=4, 8, 16" {
+    const allocator = std.testing.allocator;
+    const r_total: usize = 64;
+    const k_cols: usize = 64;
+    const nw: usize = k_cols / 8;
+
+    const cb4_bytes = [16]i8{ -128, -96, -64, -48, -32, -16, -8, -1, 0, 1, 8, 16, 32, 48, 64, 127 };
+    const cb4_i8: [4]u32 = @bitCast(cb4_bytes);
+
+    var codes = try allocator.alloc(u32, nw * 64);
+    defer allocator.free(codes);
+    for (0..nw) |wi| {
+        for (0..64) |r| {
+            // Mix code 0 (-128) with other indices across low and high nibbles.
+            const c0: u32 = @intCast((wi + r) % 4);
+            const c1: u32 = 0; // explicitly force -128 codebook lookup
+            codes[wi * 64 + r] = c0 | (c1 << 4) | (c0 << 8) | (c1 << 12) | (c1 << 16) | (c0 << 20) | (c0 << 24) | (c1 << 28);
+        }
+    }
+    const block_off = [_]u32{0};
+    const block_nbits = [_]u8{4};
+    var row_scale: [64]f32 = undefined;
+    for (0..64) |r| row_scale[r] = 0.25 + @as(f32, @floatFromInt(r)) * 0.01;
+
+    var x_i8: [64]i8 = undefined;
+    for (0..64) |j| {
+        x_i8[j] = switch (j % 4) {
+            0 => -1,
+            1 => -128,
+            2 => 127,
+            else => -7,
+        };
+    }
+
+    var expected: [64]f32 = @splat(0.0);
+    for (0..nw) |wi| {
+        const xp = x_i8[wi * 8 ..][0..8];
+        for (0..64) |r| {
+            const w = codes[wi * 64 + r];
+            var s: i32 = 0;
+            for (0..4) |b| {
+                const bv = (w >> @intCast(b * 8)) & 0xFF;
+                s += @as(i32, cb4_bytes[bv & 0xF]) * @as(i32, xp[b]);
+                s += @as(i32, cb4_bytes[(bv >> 4) & 0xF]) * @as(i32, xp[4 + b]);
+            }
+            expected[r] += @as(f32, @floatFromInt(s));
+        }
+    }
+    const x_scale: f32 = 0.5;
+    for (0..64) |r| expected[r] *= row_scale[r] * x_scale;
+
+    inline for ([_]comptime_int{ 4, 8, 16 }) |W| {
+        const vt = kernels_isa.makeVtable(W);
+        var out_f32: [64]f32 = @splat(0.0);
+        vt.hi2_v5_kfirst_gemv_i8_rows(
+            &x_i8,
+            x_scale,
+            codes.ptr,
+            &block_off,
+            &block_nbits,
+            &row_scale,
+            &cb4_i8,
+            0,
+            0,
+            0,
+            &out_f32,
+            null,
+            r_total,
+            k_cols,
+            0,
+            1,
+        );
+        for (0..64) |r| {
+            try std.testing.expectEqual(expected[r], out_f32[r]);
+        }
+    }
+}

@@ -4733,6 +4733,7 @@ pub fn submitLayerMoe(
             var cold_orig_k: [16]usize = undefined;
             var cold_slabs: [16][]const u8 = undefined;
             var n_cold: usize = 0;
+            var has_disk_miss = false;
 
             for (0..top_k) |ki| {
                 const eid = self.host_rids[ki];
@@ -4746,13 +4747,16 @@ pub fn submitLayerMoe(
                     cold_slabs[n_cold] = slab;
                     n_cold += 1;
                 } else {
+                    has_disk_miss = true;
                     gpu_eids[n_gpu] = eid;
                     gpu_orig_k[n_gpu] = ki;
                     n_gpu += 1;
                 }
             }
 
-            if (n_cold > 0) {
+            // Disk staging for GPU misses can reclaim clean unpinned RAM slabs, so use the
+            // ordinary batched GPU path whenever any routed expert needs disk staging.
+            if (n_cold > 0 and !has_disk_miss) {
                 used_hybrid = true;
                 hybrid_handled = true;
 

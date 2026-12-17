@@ -1261,6 +1261,30 @@ pub fn Impl(comptime W: comptime_int) type {
             return total;
         }
 
+        inline fn accumBlock4Scalar(
+            nw: usize,
+            r_count: usize,
+            w_blk: [*]const u32,
+            x_i8: [*]const i8,
+            cb4_bytes: *const [16]i8,
+            acc_arr: *[64]i32,
+        ) void {
+            for (0..nw) |wi| {
+                const x_ptr = x_i8 + wi * 8;
+                const row_p = w_blk + wi * 64;
+                for (0..r_count) |r| {
+                    const w = row_p[r];
+                    var s: i32 = 0;
+                    inline for (0..4) |b| {
+                        const byte_v = (w >> @intCast(b * 8)) & 0xFF;
+                        s += @as(i32, cb4_bytes[byte_v & 0xF]) * @as(i32, x_ptr[b]);
+                        s += @as(i32, cb4_bytes[(byte_v >> 4) & 0xF]) * @as(i32, x_ptr[4 + b]);
+                    }
+                    acc_arr[r] += s;
+                }
+            }
+        }
+
         pub fn hi2_v5_kfirst_gemv_i8_rows(
             x_i8: [*]const i8,
             x_scale: f32,
@@ -1283,6 +1307,13 @@ pub fn Impl(comptime W: comptime_int) type {
             const cb4_bytes: *const [16]i8 = @ptrCast(cb4_i8);
             const has_avx2 = comptime (W >= 8 and has_avx2_asm);
             const has_avx512 = comptime (W == 16 and has_avx512_vnni_asm);
+            const cb4_has_min_i8 = blk_cb: {
+                var has_min = false;
+                inline for (0..16) |ci| {
+                    if (cb4_bytes[ci] == -128) has_min = true;
+                }
+                break :blk_cb has_min;
+            };
 
             var g: usize = blk_begin;
             while (g < blk_end) : (g += 1) {
@@ -1328,64 +1359,43 @@ pub fn Impl(comptime W: comptime_int) type {
                             acc_arr[ci * 16 ..][0..16].* = sub;
                         }
                     } else if (comptime has_avx2) {
-                        const lut32: @Vector(32, i8) = repeat16Vec(i8, 2, cb4_bytes.*);
-                        const ones16: @Vector(16, i16) = @splat(1);
-                        const mask_lo: @Vector(32, u8) = @splat(0x0F);
-                        const sh_hi: @Vector(32, u8) = @splat(4);
-                        var acc_v: [8]@Vector(8, i32) = @splat(@splat(0));
+                        // vpsignb(-128, x < 0) keeps -128 in i8; fall back to scalar if codebook contains -128.
+                        if (cb4_has_min_i8) {
+                            accumBlock4Scalar(nw, 64, w_blk, x_i8, cb4_bytes, &acc_arr);
+                        } else {
+                            const lut32: @Vector(32, i8) = repeat16Vec(i8, 2, cb4_bytes.*);
+                            const ones16: @Vector(16, i16) = @splat(1);
+                            const mask_lo: @Vector(32, u8) = @splat(0x0F);
+                            const sh_hi: @Vector(32, u8) = @splat(4);
+                            var acc_v: [8]@Vector(8, i32) = @splat(@splat(0));
 
-                        for (0..nw) |wi| {
-                            const x_ptr = x_i8 + wi * 8;
-                            const xm0 = std.mem.readInt(i32, @ptrCast(x_ptr), .little);
-                            const xm1 = std.mem.readInt(i32, @ptrCast(x_ptr + 4), .little);
-                            const xv0: @Vector(32, i8) = @bitCast(@as(@Vector(8, i32), @splat(xm0)));
-                            const xv1: @Vector(32, i8) = @bitCast(@as(@Vector(8, i32), @splat(xm1)));
-                            const ax0 = avx2Vpabsb(xv0);
-                            const ax1 = avx2Vpabsb(xv1);
-                            const row_p = w_blk + wi * 64;
-                            inline for (0..8) |ci| {
-                                const wv = @as(*align(1) const @Vector(32, u8), @ptrCast(row_p + ci * 8)).*;
-                                const w_lo = avx2Vpshufb(lut32, wv & mask_lo);
-                                const w_hi = avx2Vpshufb(lut32, (wv >> sh_hi) & mask_lo);
-                                acc_v[ci] += avx2Vpmaddwd(avx2Vpmaddubsw(ax0, avx2Vpsignb(w_lo, xv0)), ones16);
-                                acc_v[ci] += avx2Vpmaddwd(avx2Vpmaddubsw(ax1, avx2Vpsignb(w_hi, xv1)), ones16);
+                            for (0..nw) |wi| {
+                                const x_ptr = x_i8 + wi * 8;
+                                const xm0 = std.mem.readInt(i32, @ptrCast(x_ptr), .little);
+                                const xm1 = std.mem.readInt(i32, @ptrCast(x_ptr + 4), .little);
+                                const xv0: @Vector(32, i8) = @bitCast(@as(@Vector(8, i32), @splat(xm0)));
+                                const xv1: @Vector(32, i8) = @bitCast(@as(@Vector(8, i32), @splat(xm1)));
+                                const ax0 = avx2Vpabsb(xv0);
+                                const ax1 = avx2Vpabsb(xv1);
+                                const row_p = w_blk + wi * 64;
+                                inline for (0..8) |ci| {
+                                    const wv = @as(*align(1) const @Vector(32, u8), @ptrCast(row_p + ci * 8)).*;
+                                    const w_lo = avx2Vpshufb(lut32, wv & mask_lo);
+                                    const w_hi = avx2Vpshufb(lut32, (wv >> sh_hi) & mask_lo);
+                                    acc_v[ci] += avx2Vpmaddwd(avx2Vpmaddubsw(ax0, avx2Vpsignb(w_lo, xv0)), ones16);
+                                    acc_v[ci] += avx2Vpmaddwd(avx2Vpmaddubsw(ax1, avx2Vpsignb(w_hi, xv1)), ones16);
+                                }
                             }
-                        }
-                        inline for (0..8) |ci| {
-                            acc_arr[ci * 8 ..][0..8].* = acc_v[ci];
+                            inline for (0..8) |ci| {
+                                acc_arr[ci * 8 ..][0..8].* = acc_v[ci];
+                            }
                         }
                     } else {
-                        for (0..nw) |wi| {
-                            const x_ptr = x_i8 + wi * 8;
-                            const row_p = w_blk + wi * 64;
-                            for (0..64) |r| {
-                                const w = row_p[r];
-                                var s: i32 = 0;
-                                inline for (0..4) |b| {
-                                    const byte_v = (w >> @intCast(b * 8)) & 0xFF;
-                                    s += @as(i32, cb4_bytes[byte_v & 0xF]) * @as(i32, x_ptr[b]);
-                                    s += @as(i32, cb4_bytes[(byte_v >> 4) & 0xF]) * @as(i32, x_ptr[4 + b]);
-                                }
-                                acc_arr[r] += s;
-                            }
-                        }
+                        accumBlock4Scalar(nw, 64, w_blk, x_i8, cb4_bytes, &acc_arr);
                     }
                 } else if (nb == 4) {
                     const nw = k_cols >> 3;
-                    for (0..nw) |wi| {
-                        const x_ptr = x_i8 + wi * 8;
-                        const row_p = w_blk + wi * 64;
-                        for (0..r_count) |r| {
-                            const w = row_p[r];
-                            var s: i32 = 0;
-                            inline for (0..4) |b| {
-                                const byte_v = (w >> @intCast(b * 8)) & 0xFF;
-                                s += @as(i32, cb4_bytes[byte_v & 0xF]) * @as(i32, x_ptr[b]);
-                                s += @as(i32, cb4_bytes[(byte_v >> 4) & 0xF]) * @as(i32, x_ptr[4 + b]);
-                            }
-                            acc_arr[r] += s;
-                        }
-                    }
+                    accumBlock4Scalar(nw, r_count, w_blk, x_i8, cb4_bytes, &acc_arr);
                 } else if (nb == 8) {
                     const nw = k_cols >> 2;
                     for (0..nw) |wi| {

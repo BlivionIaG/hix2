@@ -227,31 +227,39 @@ pub fn runTestMoeOffload(
     );
 
     // 2b. 2-Tier Hybrid CPU+GPU Offload (cold experts evaluated on AVX2/CPU, exact greedy token match)
-    var two_tier_hyb = try runMoeScenario(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, &prompt, .{
-        .max_seq_len = 64,
-        .max_chunk = 8,
-        .max_active_seqs = 1,
-        .served_model_name = "qwen4-moe-2tier-hybrid",
-        .ple_storage = .ram,
-        .moe_offload_vram_slots_per_layer = 10,
-        .moe_lookahead = true,
-        .moe_cpu_cold = true,
-    }, true);
-    defer two_tier_hyb.deinit(allocator);
+    const env_cpu_cold = if (std.c.getenv("HIX2_MOE_CPU_COLD")) |raw|
+        !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
+    else
+        true;
+    if (env_cpu_cold) {
+        var two_tier_hyb = try runMoeScenario(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, &prompt, .{
+            .max_seq_len = 64,
+            .max_chunk = 8,
+            .max_active_seqs = 1,
+            .served_model_name = "qwen4-moe-2tier-hybrid",
+            .ple_storage = .ram,
+            .moe_offload_vram_slots_per_layer = 10,
+            .moe_lookahead = true,
+            .moe_cpu_cold = true,
+        }, true);
+        defer two_tier_hyb.deinit(allocator);
 
-    const m2h = try verifyParity("moe_offload_2tier_hybrid", &base, &two_tier_hyb, 1.0e-1, 2.5e-2, out);
-    const s2h = two_tier_hyb.stats.?;
-    if (s2h.evictions_dirty_d2h != 0 or s2h.cpu_cold_evals == 0 or s2h.evictions_clean == 0 or two_tier_hyb.lookahead_prefetches == 0) {
+        const m2h = try verifyParity("moe_offload_2tier_hybrid", &base, &two_tier_hyb, 1.0e-1, 2.5e-2, out);
+        const s2h = two_tier_hyb.stats.?;
+        if (s2h.evictions_dirty_d2h != 0 or s2h.cpu_cold_evals == 0 or s2h.evictions_clean == 0 or two_tier_hyb.lookahead_prefetches == 0) {
+            try out.print(
+                "[FAIL] moe_offload_2tier_hybrid_stats: dirty_d2h={d} cpu_cold_evals={d} evict_clean={d} lookahead_prefetches={d}\n",
+                .{ s2h.evictions_dirty_d2h, s2h.cpu_cold_evals, s2h.evictions_clean, two_tier_hyb.lookahead_prefetches },
+            );
+            return error.VerificationFailed;
+        }
         try out.print(
-            "[FAIL] moe_offload_2tier_hybrid_stats: dirty_d2h={d} cpu_cold_evals={d} evict_clean={d} lookahead_prefetches={d}\n",
-            .{ s2h.evictions_dirty_d2h, s2h.cpu_cold_evals, s2h.evictions_clean, two_tier_hyb.lookahead_prefetches },
+            "[PASS] moe_offload_2tier_hybrid (prefill_rel_l2={e:.2}, dec_rel_l2={e:.2}, dec_max_abs={e:.2}, hits={d}, cpu_cold={d}, misses_h2d={d}, lookahead_pref={d}, lookahead_hits={d}, rebal={d})\n",
+            .{ m2h.rel_l2, m2h.dec_rel_l2, m2h.dec_max_abs, s2h.hits_vram, s2h.cpu_cold_evals, s2h.misses_h2d, two_tier_hyb.lookahead_prefetches, s2h.lookahead_hits, s2h.rebalances },
         );
-        return error.VerificationFailed;
+    } else {
+        try out.print("[SKIP] moe_offload_2tier_hybrid (disabled via HIX2_MOE_CPU_COLD=0)\n", .{});
     }
-    try out.print(
-        "[PASS] moe_offload_2tier_hybrid (prefill_rel_l2={e:.2}, dec_rel_l2={e:.2}, dec_max_abs={e:.2}, hits={d}, cpu_cold={d}, misses_h2d={d}, lookahead_pref={d}, lookahead_hits={d}, rebal={d})\n",
-        .{ m2h.rel_l2, m2h.dec_rel_l2, m2h.dec_max_abs, s2h.hits_vram, s2h.cpu_cold_evals, s2h.misses_h2d, two_tier_hyb.lookahead_prefetches, s2h.lookahead_hits, s2h.rebalances },
-    );
 
     // 3. 3-Tier Disk Offload (10 VRAM / 12 RAM slots/layer + disk spill)
     var three_tier = try runMoeScenario(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, &prompt, .{
