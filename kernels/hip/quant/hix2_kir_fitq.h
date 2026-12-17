@@ -564,6 +564,21 @@ __device__ __forceinline__ void fitq_load_swiglu_chunk(
     }
 }
 
+__device__ __forceinline__ int32_t fitq_resolve_local_eid(int32_t eid_raw, uint32_t packed_expert_mod) {
+    if (eid_raw < 0) return -1;
+    const uint32_t exp_mod = packed_expert_mod & 0xFFFFu;
+    const uint32_t ep_world = (packed_expert_mod >> 16) & 0xFFu;
+    const uint32_t ep_rank = (packed_expert_mod >> 24) & 0xFFu;
+    const uint32_t eid_u = (exp_mod > 0u)
+        ? (static_cast<uint32_t>(eid_raw) % exp_mod)
+        : static_cast<uint32_t>(eid_raw);
+    if (ep_world > 1u && exp_mod > 0u) {
+        if ((eid_u % ep_world) != ep_rank) return -1;
+        return static_cast<int32_t>(eid_u / ep_world);
+    }
+    return static_cast<int32_t>(eid_u);
+}
+
 __device__ __forceinline__ void fitq_swiglu_quant_a8_impl(const Hix2FitqSwigluQuantA8Args& args) {
     const uint32_t p = static_cast<uint32_t>(blockIdx.x);
     if (p >= args.n_pairs) return;
@@ -573,7 +588,9 @@ __device__ __forceinline__ void fitq_swiglu_quant_a8_impl(const Hix2FitqSwigluQu
 
     int32_t eid = 0;
     if (args.sorted_ids_va != 0ull) {
-        eid = reinterpret_cast<G_CPTR(int32_t)>(args.sorted_ids_va)[p];
+        eid = fitq_resolve_local_eid(
+            reinterpret_cast<G_CPTR(int32_t)>(args.sorted_ids_va)[p],
+            args.expert_mod);
         if (eid < 0) {
             if (tid == 0u) {
                 reinterpret_cast<G_PTR(float)>(args.out_sc_va)[p] = 0.0f;
@@ -581,7 +598,6 @@ __device__ __forceinline__ void fitq_swiglu_quant_a8_impl(const Hix2FitqSwigluQu
             }
             return;
         }
-        if (args.expert_mod > 0u) eid = static_cast<int32_t>(static_cast<uint32_t>(eid) % args.expert_mod);
     }
 
     uint32_t w13_rot_out = 1u;
@@ -660,11 +676,10 @@ __device__ __forceinline__ void fitq_unrot_out_impl(const Hix2FitqUnrotOutArgs& 
     uint32_t rot_out = args.rot_out;
     G_CPTR(uint32_t) osig = (args.out_signs_va != 0ull) ? reinterpret_cast<G_CPTR(uint32_t)>(args.out_signs_va) : nullptr;
     if (args.descs_va != 0ull && args.eids_va != 0ull) {
-        const int32_t eid_raw = reinterpret_cast<G_CPTR(int32_t)>(args.eids_va)[row];
-        if (eid_raw < 0) return;
-        const uint32_t eid = (args.expert_mod > 0u)
-            ? (static_cast<uint32_t>(eid_raw) % args.expert_mod)
-            : static_cast<uint32_t>(eid_raw);
+        const int32_t eid = fitq_resolve_local_eid(
+            reinterpret_cast<G_CPTR(int32_t)>(args.eids_va)[row],
+            args.expert_mod);
+        if (eid < 0) return;
         G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(args.descs_va) + eid;
         rot_out = desc->rot_out;
         osig = (desc->out_signs_va != 0ull) ? reinterpret_cast<G_CPTR(uint32_t)>(desc->out_signs_va) : nullptr;

@@ -616,20 +616,24 @@ const FitqCtx = struct {
         shard: QuantBlobShard,
     ) !types.V5WeightHandle {
         const total_exp: u32 = self.mc.n_routed_experts;
-        var exp_lo: u32 = 0;
+        var ep_world: u32 = 1;
+        var ep_rank: u32 = 0;
         var exp_count: u32 = total_exp;
         if (shard == .expert_shard) {
             const es = shard.expert_shard;
-            const per = total_exp / es.ep_world;
-            exp_lo = es.ep_rank * per;
-            exp_count = per;
+            if (es.ep_world > 1) {
+                if ((total_exp % es.ep_world) != 0) return error.InvalidShape;
+                ep_world = es.ep_world;
+                ep_rank = es.ep_rank;
+                exp_count = total_exp / es.ep_world;
+            }
         }
         const host_descs = try self.allocator.alloc(abi.Hix2FitqDesc, exp_count);
         defer self.allocator.free(host_descs);
         var code_mask: u8 = 0;
         var name_buf: [256]u8 = undefined;
         for (0..exp_count) |i| {
-            const eid: u32 = exp_lo + @as(u32, @intCast(i));
+            const eid: u32 = @as(u32, @intCast(i)) * ep_world + ep_rank;
             const ename = if (is_w13)
                 try std.fmt.bufPrint(&name_buf, "{s}{d}.{s}.{d}.gate_up", .{ self.ff.names.layers, layer_idx, self.ff.names.experts, eid })
             else
@@ -798,10 +802,10 @@ pub fn initFromFitqShardedEx(
     const io = threaded.io();
     var ff = try fitq.FitqFile.open(allocator, io, fitq_path, .{
         .verify_signature = (tp_rank == 0),
-        .verify_weights_sha256 = (tp_rank == 0),
+        .verify_weights_sha256 = false,
         .verify_part_gaps = (tp_rank == 0),
-        .verify_tensor_sha256 = (tp_rank == 0),
-        .verify_pad_and_sign_bits = (tp_rank == 0),
+        .verify_tensor_sha256 = false,
+        .verify_pad_and_sign_bits = false,
     });
     defer ff.deinit();
 

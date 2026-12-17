@@ -1542,11 +1542,21 @@ pub fn submitRoutedMoe(
     }
 
     if (is_ggml_moe or is_fitq_moe) {
+        const is_ep_q = rk.w.sh.moe_ep;
+        const ep_bits_q: u32 = if (is_ep_q)
+            ((@as(u32, rk.w.sh.moe_ep_world) << 8) | (@as(u32, rk.w.sh.moe_ep_rank) << 16))
+        else
+            0;
+        const n_exp_local_q: u32 = if (is_ep_q) rk.w.sh.n_routed_experts_local else n_exp;
+        const fitq_ep_mod: u32 = n_exp | (if (is_ep_q)
+            ((@as(u32, rk.w.sh.moe_ep_world) << 16) | (@as(u32, rk.w.sh.moe_ep_rank) << 24))
+        else
+            0);
         if (m_tokens <= 8) {
             if (!early_fwht_w13) {
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
             }
-            const use_grouped = (m_tokens >= 2 and pairs > 0 and pairs <= 128 and
+            const use_grouped = ((m_tokens >= 2 or is_ep_q) and pairs > 0 and pairs <= 128 and
                 rk.scratch.cta.size >= pairs * @sizeOf(abi.Hix2MoeUniqueGroup));
             const mode: GgmlMoeMatmulMode = if (use_grouped) .grouped_gemv else .routed_gemv;
             if (use_grouped) {
@@ -1557,12 +1567,12 @@ pub fn submitRoutedMoe(
                     .pairs = pairs,
                     .top_k = top_k,
                     .expert_mod = n_exp,
-                    .pad = 0,
+                    .pad = ep_bits_q,
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.moe_group_small_m, .{ 1, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&grp_args), null, q_pipe);
             }
             if (is_fitq_moe) {
-                try submitFitqMoeMatmul(self, rk, lw.moe.w13, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp, 0, q_pipe);
+                try submitFitqMoeMatmul(self, rk, lw.moe.w13, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp_local_q, 0, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
                 const sw_args = abi.Hix2FitqSwigluQuantA8Args{
                     .gate_up_va = rk.scratch.gu.va,
@@ -1574,18 +1584,18 @@ pub fn submitRoutedMoe(
                     .out_sum_va = rk.scratch.x_sum.va,
                     .n_pairs = pairs,
                     .k_cols = inter,
-                    .expert_mod = n_exp,
+                    .expert_mod = fitq_ep_mod,
                     .gate_up_stride = 2 * inter,
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.fitq.swiglu_quant_a8, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
-                try submitFitqMoeMatmul(self, rk, lw.moe.w2, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, pairs, 1, H, n_exp, 0, q_pipe);
+                try submitFitqMoeMatmul(self, rk, lw.moe.w2, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, pairs, 1, H, n_exp_local_q, 0, q_pipe);
             } else {
-                try submitGgmlMoeMatmul(self, rk, lw.moe.w13, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp, 0, q_pipe);
+                try submitGgmlMoeMatmul(self, rk, lw.moe.w13, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp_local_q, 0, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
                 try submitGgmlQuantA8(self, rk, rk.scratch.gu.va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, pairs, inter, abi.HIX2_ACT_SWIGLU_PLAIN, 2 * inter, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
-                try submitGgmlMoeMatmul(self, rk, lw.moe.w2, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, pairs, 1, H, n_exp, 0, q_pipe);
+                try submitGgmlMoeMatmul(self, rk, lw.moe.w2, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, pairs, 1, H, n_exp_local_q, 0, q_pipe);
             }
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         } else {
@@ -1598,7 +1608,8 @@ pub fn submitRoutedMoe(
             const pairs_ctas: u32 = (pairs + 255) / 256;
             const cu_count: u32 = deviceCuCount(self.device, rk.dev_idx);
             const g_sort: u32 = @min(pairs_ctas, @min(cu_count, max_g_mem));
-            if (n_exp <= 512 and g_sort > 1) {
+            if (n_exp <= 512 and (g_sort > 1 or is_ep_q)) {
+                const g_sort_par: u32 = @max(@as(u32, 1), g_sort);
                 const spa = abi.Hix2Qwen4MoeSortParArgs{
                     .router_ids_va = rids_va,
                     .sorted_ids_va = rk.scratch.srt.va,
@@ -1609,11 +1620,11 @@ pub fn submitRoutedMoe(
                     .top_k = top_k,
                     .expert_mod = n_exp,
                     .tile_bm = tile_bm,
-                    .num_ctas_sort = g_sort,
-                    .pad = 0,
+                    .num_ctas_sort = g_sort_par,
+                    .pad = ep_bits_q,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.moe_sort_hist, .{ g_sort, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, sa_opts);
-                try self.device.submitKernelEx(rk.q, rk.k.moe_sort_scatter, .{ g_sort, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, q_pipe);
+                try self.device.submitKernelEx(rk.q, rk.k.moe_sort_hist, .{ g_sort_par, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, sa_opts);
+                try self.device.submitKernelEx(rk.q, rk.k.moe_sort_scatter, .{ g_sort_par, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, q_pipe);
             } else {
                 const sa = abi.Hix2MoeSortTilesArgs{
                     .router_ids_va = rids_va,
@@ -1631,9 +1642,9 @@ pub fn submitRoutedMoe(
             if (!early_fwht_w13 or m_tokens < 64) {
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
             }
-            const moe_grid_x: u32 = types.moeMaxCtas(pairs, n_exp, tile_bm);
+            const moe_grid_x: u32 = types.moeMaxCtas(pairs, n_exp_local_q, tile_bm);
             if (is_fitq_moe) {
-                try submitFitqMoeMatmul(self, rk, lw.moe.w13, .sorted_gemm, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp, moe_grid_x, q_pipe);
+                try submitFitqMoeMatmul(self, rk, lw.moe.w13, .sorted_gemm, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp_local_q, moe_grid_x, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
                 const sw_args = abi.Hix2FitqSwigluQuantA8Args{
                     .gate_up_va = rk.scratch.gu.va,
@@ -1645,18 +1656,18 @@ pub fn submitRoutedMoe(
                     .out_sum_va = rk.scratch.x_sum.va,
                     .n_pairs = pairs,
                     .k_cols = inter,
-                    .expert_mod = n_exp,
+                    .expert_mod = fitq_ep_mod,
                     .gate_up_stride = 2 * inter,
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.fitq.swiglu_quant_a8, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
-                try submitFitqMoeMatmul(self, rk, lw.moe.w2, .sorted_gemm, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, pairs, 1, H, n_exp, moe_grid_x, q_pipe);
+                try submitFitqMoeMatmul(self, rk, lw.moe.w2, .sorted_gemm, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, pairs, 1, H, n_exp_local_q, moe_grid_x, q_pipe);
             } else {
-                try submitGgmlMoeMatmul(self, rk, lw.moe.w13, .sorted_gemm, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp, moe_grid_x, q_pipe);
+                try submitGgmlMoeMatmul(self, rk, lw.moe.w13, .sorted_gemm, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp_local_q, moe_grid_x, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
                 try submitGgmlQuantA8(self, rk, rk.scratch.gu.va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, pairs, inter, abi.HIX2_ACT_SWIGLU_PLAIN, 2 * inter, q_pipe);
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
-                try submitGgmlMoeMatmul(self, rk, lw.moe.w2, .sorted_gemm, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, pairs, 1, H, n_exp, moe_grid_x, q_pipe);
+                try submitGgmlMoeMatmul(self, rk, lw.moe.w2, .sorted_gemm, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, r_out_va, pairs, 1, H, n_exp_local_q, moe_grid_x, q_pipe);
             }
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
@@ -1670,7 +1681,7 @@ pub fn submitRoutedMoe(
                 .n_cols = H,
                 .rot_out = lw.moe.w2.fitq_desc0.rot_out,
                 .out_stride = H,
-                .expert_mod = n_exp,
+                .expert_mod = fitq_ep_mod,
                 .is_f32 = 0,
             };
             try self.device.submitKernelEx(rk.q, rk.k.fitq.unrot_out, .{ (H + 511) / 512, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ur_fitq), null, q_pipe);
