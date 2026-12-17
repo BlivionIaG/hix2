@@ -5203,7 +5203,7 @@ fn preparePagedLayerExperts(
         try self.device.copyD2H(std.mem.sliceAsBytes(self.host_pred_rids[0..top_k]), self.scratch_arena.buf, self.scratch.pred_rids.offset);
     }
 
-    const try_hybrid = (w == 1) and (m_tot == 1) and (top_k <= 16) and
+    const try_hybrid = (!self.cfg.enforce_zero_eager_decode) and (w == 1) and (m_tot == 1) and (top_k <= 16) and
         (self.moe_cpu_pool != null) and (self.moe_cpu_vt != null) and
         (self.moe_cold_ws != null) and (self.moe_hybrid_host_buf != null) and
         (!self.rankAt(0).w.layers[l].moe.w13.isV6()) and (!self.rankAt(0).w.layers[l].moe.w13.isGgml()) and (!self.rankAt(0).w.layers[l].moe.w13.isFitq());

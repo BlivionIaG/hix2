@@ -737,6 +737,69 @@ pub const Lfm3Engine = struct {
                 }
             }
             try self.rn.decodeMegaStep(refs[0..n], self.h.va, self.ids_scratch[0..n], embed_mask, sps[0..n], us[0..n], out[0..n]);
+        } else if (self.rn.enforce_zero_eager_decode and pf_opt != null and n > 0) {
+            const pf = pf_opt.?;
+            const avail: usize = self.mixed_policy.prefillBudget(n);
+            pf_chunk = computePrefillChunkLen(pf, avail);
+            pf_is_last = pf.processed_pos + pf_chunk == pf.prompt_len;
+            pf_want_tok = pf_is_last and pf.sampling.max_tokens > 0;
+            const pf_toks = pf.history.items[pf.processed_pos..][0..pf_chunk];
+            refs[n] = .{ .st = &pf.state, .start_pos = @intCast(pf.processed_pos), .rows = @intCast(pf_chunk) };
+            const pf_h_va = self.h.va + @as(u64, n) * C.hidden * 2;
+            const pf_sample_cpu = pf_want_tok and !slotIsSpeaking(pf);
+
+            if (!all_speaking and self.rn.mega_enabled and n <= 16) {
+                var embed_mask: u32 = 0;
+                for (batch, 0..) |sl, i| {
+                    if (sl.fb_pending) {
+                        try self.copyBytes(self.h.va + @as(u64, i) * C.hidden * 2, sl.fb.va, C.hidden * 2);
+                        sl.fb_pending = false;
+                    } else {
+                        embed_mask |= (@as(u32, 1) << @intCast(i));
+                    }
+                }
+                try self.rn.decodeMegaStep(refs[0..n], self.h.va, self.ids_scratch[0..n], embed_mask, sps[0..n], us[0..n], out[0..n]);
+                try self.rn.embed(&self.arena, pf_toks, pf_h_va);
+                if (pf.runs.len > 0) {
+                    try self.spliceImages(pf, @intCast(pf.processed_pos), @intCast(pf_chunk), pf_h_va);
+                }
+                try self.rn.forwardBatchAsync(refs[n .. n + 1], pf_h_va, null);
+                if (pf_sample_cpu) {
+                    var pf_out: [1]u32 = undefined;
+                    const pf_last_va = pf_h_va + @as(u64, pf_chunk - 1) * C.hidden * 2;
+                    try self.rn.sampleRows(pf_last_va, &.{pf.sampling}, &.{uniform(pf)}, &pf_out);
+                    pf_tok = pf_out[0];
+                } else if (need_sync_after) {
+                    try self.rn.sync();
+                }
+            } else {
+                @memcpy(self.ids_scratch[n .. n + pf_chunk], pf_toks);
+                total_rows += pf_chunk;
+                try self.rn.embed(&self.arena, self.ids_scratch[0..total_rows], self.h.va);
+                for (batch, 0..) |sl, i| {
+                    if (!sl.fb_pending) continue;
+                    try self.copyBytes(self.h.va + @as(u64, i) * C.hidden * 2, sl.fb.va, C.hidden * 2);
+                    sl.fb_pending = false;
+                }
+                if (pf.runs.len > 0) {
+                    try self.spliceImages(pf, @intCast(pf.processed_pos), @intCast(pf_chunk), pf_h_va);
+                }
+                try self.rn.forwardBatchAsync(refs[0..n], self.h.va, null);
+                if (!all_speaking) {
+                    try self.rn.sampleDecodeRows(self.h.va, sps[0..n], us[0..n], out[0..n]);
+                } else {
+                    try self.rn.sync();
+                }
+                try self.rn.forwardBatchAsync(refs[n .. n + 1], pf_h_va, null);
+                if (pf_sample_cpu) {
+                    var pf_out: [1]u32 = undefined;
+                    const pf_last_va = pf_h_va + @as(u64, pf_chunk - 1) * C.hidden * 2;
+                    try self.rn.sampleRows(pf_last_va, &.{pf.sampling}, &.{uniform(pf)}, &pf_out);
+                    pf_tok = pf_out[0];
+                } else if (need_sync_after) {
+                    try self.rn.sync();
+                }
+            }
         } else {
             if (pf_opt) |pf| {
                 const avail: usize = self.mixed_policy.prefillBudget(n);
@@ -764,13 +827,7 @@ pub const Lfm3Engine = struct {
                 }
             }
 
-            if (self.rn.enforce_zero_eager_decode and pf_opt != null and n > 0) {
-                try self.rn.forwardBatchAsync(refs[0..n], self.h.va, null);
-                try self.rn.sync();
-                try self.rn.forwardBatchAsync(refs[n .. n + 1], self.h.va + @as(u64, n) * C.hidden * 2, null);
-            } else {
-                try self.rn.forwardBatchAsync(refs[0..n_refs], self.h.va, null);
-            }
+            try self.rn.forwardBatchAsync(refs[0..n_refs], self.h.va, null);
 
             var synced = false;
             const pf_sample_cpu = if (pf_opt) |pf| pf_want_tok and !slotIsSpeaking(pf) else false;
@@ -779,6 +836,9 @@ pub const Lfm3Engine = struct {
                 if (fuse_pf_sample) {
                     try self.rn.sampleRows(self.h.va, sps[0 .. n + 1], us[0 .. n + 1], out[0 .. n + 1]);
                     pf_tok = out[n];
+                    synced = true;
+                } else if (pf_opt == null) {
+                    try self.rn.sampleDecodeRows(self.h.va, sps[0..n], us[0..n], out[0..n]);
                     synced = true;
                 } else {
                     try self.rn.sampleRows(self.h.va, sps[0..n], us[0..n], out[0..n]);

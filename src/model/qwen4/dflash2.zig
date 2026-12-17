@@ -735,6 +735,9 @@ pub const DFlash2Runtime = struct {
         return (@as(usize, pos_start) + chunk_len) > win_start;
     }
 
+    /// Populates context KV cache for verified/prefilled suffix tokens (prefill/post-verify
+    /// KV maintenance runs outside the strict decode/draft AQL graph contract, analogous
+    /// to KV pager table sync and prefill chunk ingestion).
     pub fn precomputeContextKv(
         self: *DFlash2Runtime,
         engine: anytype,

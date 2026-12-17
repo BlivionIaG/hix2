@@ -1891,16 +1891,20 @@ pub const MtpRuntime = struct {
                 var contig_vas = (items[0].target_s_vas != null);
                 if (contig_vas) {
                     const base_va = items[0].target_s_vas.?[r];
-                    for (items, 0..) |it, bi| {
-                        if (it.target_s_vas) |vas| {
-                            const expect_va = base_va + @as(u64, engine.batch_tok_offs[bi]) * @as(u64, HCH) * 2;
-                            if (vas[r] != expect_va) {
+                    if (base_va != rr.target_s_stage.va and base_va != rk.scratch.s.va) {
+                        contig_vas = false;
+                    } else {
+                        for (items, 0..) |it, bi| {
+                            if (it.target_s_vas) |vas| {
+                                const expect_va = base_va + @as(u64, engine.batch_tok_offs[bi]) * @as(u64, HCH) * 2;
+                                if (vas[r] != expect_va) {
+                                    contig_vas = false;
+                                    break;
+                                }
+                            } else {
                                 contig_vas = false;
                                 break;
                             }
-                        } else {
-                            contig_vas = false;
-                            break;
                         }
                     }
                 }

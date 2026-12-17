@@ -581,6 +581,13 @@ const Lfm3GraphKey = struct {
     sliding_splits: u32,
 };
 const Lfm3GraphCache = aql_graph.AqlGraphCache(Lfm3GraphKey, 8, 512 * 1024);
+const Lfm3SampleGraphKey = struct {
+    rows_va: u64,
+    n: u8,
+    include_logits: bool,
+    stoch_mask: u32,
+};
+const Lfm3SampleGraphCache = aql_graph.AqlGraphCache(Lfm3SampleGraphKey, 8, 64 * 1024);
 
 pub const Runner = struct {
     allocator: std.mem.Allocator,
@@ -599,6 +606,7 @@ pub const Runner = struct {
     bat_conv: bool,
     bat_attn: bool,
     graph_cache: Lfm3GraphCache = .{},
+    sample_graph_cache: Lfm3SampleGraphCache = .{},
     active_graph: ?*aql_graph.AqlGraph = null,
     enforce_zero_eager_decode: bool = false,
     batch_n: u32,
@@ -848,6 +856,7 @@ pub const Runner = struct {
                 self.mega_io_buf = null;
             }
             self.graph_cache.deinit();
+            self.sample_graph_cache.deinit();
         }
     }
 
@@ -1429,6 +1438,9 @@ pub const Runner = struct {
             }
             return;
         }
+        if (self.enforce_zero_eager_decode) {
+            return self.sampleRowsGraph(h, false, sps, rand_u01, out_toks);
+        }
         const ba = abi.Hix2BatchedSoftcapArgmaxArgs{ .logits_va = self.logits, .out_tok_va = self.out_tok, .m_batch = @intCast(n), .vocab_size = C.vocab_size, .softcap = 0.0, .pad = 0 };
         try self.submit(self.k.argmax_rows, .{ @intCast(n), 1, 1 }, .{ 256, 1, 1 }, &ba);
         for (sps, 0..) |sp, i| {
@@ -1777,6 +1789,103 @@ pub const Runner = struct {
     pub fn logitsLast(self: *Runner, h: u64, m: u32, out_f32_va: u64) !void {
         try self.rowsLogits(h + @as(u64, m - 1) * C.hidden * 2, 1, out_f32_va);
         try self.sync();
+    }
+
+    fn sampleRowsGraph(
+        self: *Runner,
+        rows_va: u64,
+        include_logits: bool,
+        sps: []const util.sampling.SamplingParams,
+        rand_u01: []const f32,
+        out: []u32,
+    ) !void {
+        const n = sps.len;
+        std.debug.assert(n <= self.max_batch and out.len == n and rand_u01.len == n);
+        if (n == 0) return;
+        if (n > 32) return error.EagerDecodeForbidden;
+        var sink = try aql_graph.GraphCaptureSink.init(.strict_zero_eager, true);
+
+        var stoch_mask: u32 = 0;
+        var temps: [32]f32 = @splat(0.0);
+        var top_ps: [32]f32 = @splat(1.0);
+        var top_ks: [32]u32 = @splat(0);
+        for (sps, 0..) |sp, i| {
+            if (sp.temperature > 0.0) {
+                stoch_mask |= (@as(u32, 1) << @intCast(i));
+                temps[i] = sp.temperature;
+                top_ps[i] = sp.top_p;
+                top_ks[i] = sp.top_k;
+            }
+        }
+        const key = Lfm3SampleGraphKey{
+            .rows_va = rows_va,
+            .n = @intCast(n),
+            .include_logits = include_logits,
+            .stoch_mask = stoch_mask,
+        };
+        var hit = false;
+        const ent = try self.sample_graph_cache.acquire(self.allocator, self.device, self.q.dev_idx, key, &hit);
+        const patch_ctx = aql_graph.PatchContext{
+            .rand_per_seq = rand_u01[0..n],
+            .temp_per_seq = temps[0..n],
+            .top_p_per_seq = top_ps[0..n],
+            .top_k_per_seq = top_ks[0..n],
+        };
+        if (hit) {
+            ent.graph.applyPatchContext(patch_ctx);
+            try sink.validateBeforeReplay(&ent.graph);
+            try self.device.replayGraph(self.q, &ent.graph, null);
+            _ = try sink.markReplayed(&ent.graph, false);
+        } else {
+            var capturing = false;
+            errdefer if (capturing) {
+                self.device.endGraphCapture(self.q) catch {};
+                self.sample_graph_cache.invalidate(ent);
+            };
+            try self.device.beginGraphCapture(self.q, &ent.graph);
+            sink.markCaptureStart(&ent.graph);
+            capturing = true;
+
+            if (include_logits) {
+                try self.rowsLogits(rows_va, @intCast(n), self.logits);
+            }
+            const ba = abi.Hix2BatchedSoftcapArgmaxArgs{ .logits_va = self.logits, .out_tok_va = self.out_tok, .m_batch = @intCast(n), .vocab_size = C.vocab_size, .softcap = 0.0, .pad = 0 };
+            try self.submit(self.k.argmax_rows, .{ @intCast(n), 1, 1 }, .{ 256, 1, 1 }, &ba);
+            for (sps, 0..) |sp, i| {
+                if (sp.temperature <= 0.0) continue;
+                const a = abi.Hix2SampleLogitsArgs{
+                    .logits_va = self.logits + @as(u64, i) * C.vocab_size * 4,
+                    .out_tok_va = self.out_tok + @as(u64, i) * 4,
+                    .vocab_size = C.vocab_size,
+                    .top_k = sp.top_k,
+                    .softcap = 0.0,
+                    .temperature = sp.temperature,
+                    .top_p = sp.top_p,
+                    .rand_u01 = rand_u01[i],
+                };
+                try self.submit(self.k.sample, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &a);
+                try ent.graph.recordPatch(@intCast(i), @offsetOf(abi.Hix2SampleLogitsArgs, "rand_u01"), .rand_f32);
+                try ent.graph.recordPatch(@intCast(i), @offsetOf(abi.Hix2SampleLogitsArgs, "temperature"), .temp_f32);
+                try ent.graph.recordPatch(@intCast(i), @offsetOf(abi.Hix2SampleLogitsArgs, "top_p"), .top_p_f32);
+                try ent.graph.recordPatch(@intCast(i), @offsetOf(abi.Hix2SampleLogitsArgs, "top_k"), .top_k_u32);
+            }
+            try self.device.endGraphCapture(self.q);
+            capturing = false;
+            ent.graph.applyPatchContext(patch_ctx);
+            try sink.validateBeforeReplay(&ent.graph);
+            try self.device.replayGraph(self.q, &ent.graph, null);
+            _ = try sink.markReplayed(&ent.graph, true);
+        }
+        try self.sync();
+        try self.device.copyD2H(std.mem.sliceAsBytes(out), self.buf, @intCast(self.out_tok - self.buf.va));
+    }
+
+    pub fn sampleDecodeRows(self: *Runner, rows_va: u64, sps: []const util.sampling.SamplingParams, rand_u01: []const f32, out: []u32) !void {
+        if (self.enforce_zero_eager_decode) {
+            if (a8SimEnabled()) return error.EagerDecodeForbidden;
+            return self.sampleRowsGraph(rows_va, true, sps, rand_u01, out);
+        }
+        return self.sampleRows(rows_va, sps, rand_u01, out);
     }
 
     /// Next token for each of `n` rows at `rows_va` (n <= max_batch), sampled on the device: greedy rows by one
