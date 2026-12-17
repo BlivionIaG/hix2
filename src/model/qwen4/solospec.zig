@@ -48,6 +48,8 @@ pub const SoloSpecSlotState = struct {
     carry_len: usize = 0,
     carry_ids: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]u32 = @splat(0),
     carry_wts: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]f32 = @splat(0.0),
+    prng_state: u64 = 0,
+    prng_inited: bool = false,
 
     pub fn reset(self: *SoloSpecSlotState) void {
         self.last_req_id = 0;
@@ -55,6 +57,17 @@ pub const SoloSpecSlotState = struct {
         self.carry_len = 0;
         @memset(&self.carry_ids, 0);
         @memset(&self.carry_wts, 0.0);
+        self.prng_state = 0;
+        self.prng_inited = false;
+    }
+
+    pub fn ensurePrng(self: *SoloSpecSlotState, seed: u64) *u64 {
+        if (!self.prng_inited) {
+            const mixed = util.common.splitmix64Mix(seed ^ 0x5010_5EC0_81C3_4E55);
+            self.prng_state = if (mixed != 0) mixed else 0x5010_5EC0_81C3_4E55;
+            self.prng_inited = true;
+        }
+        return &self.prng_state;
     }
 };
 
@@ -439,7 +452,6 @@ pub const SoloSpecRuntime = struct {
     verify_scratch: spec.VerifyScratch = .{},
     draft_logits_host: []f32 = &.{},
     target_logits_host: []f32 = &.{},
-    prng_state: u64 = 0x5010_5EC0_81C3_4E55,
     active_bank_slot: ?usize = null,
     active_bank: u8 = 0,
 
@@ -459,6 +471,7 @@ pub const SoloSpecRuntime = struct {
             if (mc.vocab_size > 248077) break :blk 248077;
             return error.MissingSoloSpecMaskTokenId;
         };
+        if (mask_tok_id >= mc.vocab_size) return error.InvalidSoloSpecMaskTokenId;
         bundle.cfg.mask_token_id = mask_tok_id;
 
         const w: usize = @intCast(engine.tp_world);
@@ -519,20 +532,32 @@ pub const SoloSpecRuntime = struct {
         const abs = self.active_bank_slot orelse return;
         if (abs != slot_idx) return;
         const bank = self.active_bank;
-        self.active_bank_slot = null;
-        self.active_bank = 0;
-        if (bank == 0) return;
+        if (bank == 0) {
+            self.active_bank_slot = null;
+            self.active_bank = 0;
+            return;
+        }
 
         const w: usize = @intCast(engine.tp_world);
+        var barriers_submitted: usize = 0;
+        errdefer {
+            for (0..barriers_submitted) |r| {
+                const rk = engine.rankAt(r);
+                engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000) catch {};
+            }
+        }
         for (0..w) |r| {
             const rk = engine.rankAt(r);
             try self.ranks[r].submitBankStateCopy(engine.device, rk.q, rk.k.batch_copy_u32, &rk.slots[slot_idx], bank, false, q_pipe);
             try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+            barriers_submitted = r + 1;
         }
         for (0..w) |r| {
             const rk = engine.rankAt(r);
             try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
         }
+        self.active_bank_slot = null;
+        self.active_bank = 0;
     }
 
     pub fn syncAllDirtyBankToLive(self: *SoloSpecRuntime, engine: anytype) !void {
@@ -607,11 +632,11 @@ pub const SoloSpecRuntime = struct {
         m_tokens: u32,
         device: hal.DeviceHAL,
         opts: hal.DispatchOpts,
-    ) !void {
+    ) !bool {
         const rr = &self.ranks[r_idx];
-        if (layer_idx >= rr.layers.len) return;
+        if (layer_idx >= rr.layers.len) return false;
         const sl = rr.layers[layer_idx].projs[@intFromEnum(proj)];
-        if (!sl.active or m_tokens == 0) return;
+        if (!sl.active or m_tokens == 0) return false;
 
         const row_start: u32 = if (self.cfg.lora_off_at_seed) 1 else 0;
         const down_args = abi.Hix2SoloSpecLoraDownArgs{
@@ -659,6 +684,7 @@ pub const SoloSpecRuntime = struct {
             null,
             q_pipe,
         );
+        return true;
     }
 
     pub fn layerHasLoraProj(self: *const SoloSpecRuntime, layer_idx: usize, proj: adapter_mod.ProjectionKind) bool {
@@ -697,15 +723,24 @@ pub const SoloSpecRuntime = struct {
         const rem_seq: usize = engine.cfg.max_seq_len -| (sl.history.items.len + 1);
         const max_room: usize = @min(rem_toks, rem_seq);
         const cfg_block: usize = @min(@as(usize, self.cfg.block_size), MAX_SOLOSPEC_BLOCK);
-        const block_w: usize = @min(cfg_block, @min(max_room, @as(usize, engine.cfg.max_chunk)));
+        const mc = &engine.w.mc;
+        var block_w: usize = @min(cfg_block, @min(max_room, @as(usize, engine.cfg.max_chunk)));
+        if (engine.w.expert_pager) |*ep0| {
+            const top_k_moe: usize = @max(@as(usize, 1), @as(usize, mc.num_experts_per_tok));
+            var min_nv: usize = std.math.maxInt(usize);
+            for (0..engine.w.layers.len) |l| {
+                min_nv = @min(min_nv, ep0.layerVramSlots(l));
+            }
+            block_w = @min(block_w, min_nv / top_k_moe);
+        }
         if (block_w < 2 or sl.processed_pos + block_w + 1 >= engine.cfg.max_seq_len) return false;
 
         const k_draft: usize = block_w - 1;
         const w: usize = @intCast(engine.tp_world);
-        const mc = &engine.w.mc;
         const vocab_size: usize = @intCast(mc.vocab_size);
         const is_stoch = (sl.sampling.temperature > 0.0);
         const topk: usize = @min(@as(usize, self.cfg.carry_topk), CARRY_TOPK);
+        const req_rng = ss.ensurePrng(sl.sampling.seed);
         if (is_stoch) try self.ensureStochasticHostBuffers(vocab_size);
 
         try engine.drainInflightPrefill();
@@ -801,7 +836,7 @@ pub const SoloSpecRuntime = struct {
                 .need_full_logits = is_stoch,
                 .solospec_bidir = true,
                 .solospec_mask_token_id = self.mask_token_id,
-                .solospec_carry_topk = @intCast(topk),
+                .solospec_carry_topk = 1,
                 .solospec_carry_part_vals_vas = if (!is_stoch) d_cpart_v_vas else @splat(0),
                 .solospec_carry_part_ids_vas = if (!is_stoch) d_cpart_i_vas else @splat(0),
             });
@@ -836,7 +871,7 @@ pub const SoloSpecRuntime = struct {
                     sl.sampling.top_k,
                     @floatCast(sl.sampling.top_p),
                     self.mask_token_id,
-                    &self.prng_state,
+                    req_rng,
                 );
             }
         }
@@ -971,7 +1006,7 @@ pub const SoloSpecRuntime = struct {
                 sl.sampling.top_k,
                 @floatCast(sl.sampling.top_p),
                 self.mask_token_id,
-                &self.prng_state,
+                req_rng,
             );
             n_accepted = vres.n_accepted;
             bonus_or_fix_tok = vres.bonus_or_fix_tok;
@@ -1121,35 +1156,18 @@ fn sampleDraftRowExcludingMask(
 ) !u32 {
     const vocab_size = row_logits.len;
     try vs.ensure(allocator, vocab_size);
-    for (row_logits, 0..) |rv, vi| {
-        if (vi == mask_token_id) {
-            vs.t_row[vi] = -1.0e30;
-        } else if (softcap > 0.0) {
-            vs.t_row[vi] = @floatCast(std.math.tanh(@as(f64, rv) / @as(f64, softcap)) * @as(f64, softcap));
-        } else {
-            vs.t_row[vi] = rv;
-        }
-    }
-    var max_v: f64 = -std.math.inf(f64);
-    for (vs.t_row[0..vocab_size]) |v| max_v = @max(max_v, v);
-    const inv_t = 1.0 / temp;
-    var sum_e: f64 = 0.0;
-    for (0..vocab_size) |i| {
-        const e = @exp((vs.t_row[i] - max_v) * inv_t);
-        vs.q[i] = e;
-        sum_e += e;
-    }
-    const inv_s = if (sum_e > 0.0) 1.0 / sum_e else 0.0;
-    for (0..vocab_size) |i| vs.q[i] *= inv_s;
-    spec.applyTopKTopP(vs.q[0..vocab_size], top_k, top_p, vs.tmp_idx[0..vocab_size]);
-
-    const u = util.sampling.nextPrngU01(rng, 0);
-    var cdf: f64 = 0.0;
-    for (0..vocab_size) |i| {
-        cdf += vs.q[i];
-        if (u < cdf) return @intCast(i);
-    }
-    return @intCast(vocab_size - 1);
+    spec.prepareProbRowFromLogits(
+        row_logits,
+        vs.t_row[0..vocab_size],
+        vs.q[0..vocab_size],
+        vs.tmp_idx[0..vocab_size],
+        softcap,
+        temp,
+        top_k,
+        top_p,
+        mask_token_id,
+    );
+    return spec.sampleCategorical(vs.q[0..vocab_size], rng);
 }
 
 fn verifyStochasticRows(
@@ -1167,30 +1185,23 @@ fn verifyStochasticRows(
     rng: *u64,
 ) !spec.VerifyResult {
     const k = draft_tokens.len;
-    const suppressed_draft = try allocator.alloc(f32, k * vocab_size);
-    defer allocator.free(suppressed_draft);
-    @memcpy(suppressed_draft, draft_logits_k_rows);
-    for (0..k) |i| {
-        if (mask_token_id < vocab_size) {
-            suppressed_draft[i * vocab_size + mask_token_id] = -1.0e30;
-        }
-    }
-    return spec.verifyStochasticF32WithScratch(
+    return spec.verifyStochasticF32WithMaskAndScratch(
         allocator,
         vs,
         draft_tokens,
-        suppressed_draft,
+        draft_logits_k_rows,
         target_logits_k1_rows[0 .. (k + 1) * vocab_size],
         vocab_size,
         softcap,
         temp,
         top_k,
         top_p,
+        mask_token_id,
         rng,
     );
 }
 
-test "SoloSpec stochastic draft sampling and verification suppress mask_token_id" {
+test "SoloSpec stochastic draft sampling and verification suppress mask_token_id after softcap" {
     var vs = spec.VerifyScratch{};
     defer vs.deinit(std.testing.allocator);
     var rng: u64 = 0x1234_5678_9ABC_DEF0;
@@ -1205,4 +1216,29 @@ test "SoloSpec stochastic draft sampling and verification suppress mask_token_id
     };
     const vres = try verifyStochasticRows(std.testing.allocator, &vs, &.{1}, &d_row, &target_rows, 4, 0.0, 1.0, 0, 1.0, 2, &rng);
     try std.testing.expect(vres.n_accepted <= 1);
+
+    // With softcap == temp == 1.0 and equal logits [0, 0] where mask=0, draft assigns q(1)=1.0
+    // and target assigns p(1)=0.5, so acceptance rate of draft=1 must be ~50%, not ~73%.
+    const sc_draft = [_]f32{ 0.0, 0.0 };
+    const sc_target = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+    var accept_cnt: usize = 0;
+    var test_rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    for (0..400) |_| {
+        const vr = try verifyStochasticRows(std.testing.allocator, &vs, &.{1}, &sc_draft, &sc_target, 2, 1.0, 1.0, 0, 1.0, 0, &test_rng);
+        accept_cnt += vr.n_accepted;
+    }
+    try std.testing.expect(accept_cnt > 160 and accept_cnt < 240);
+}
+
+test "SoloSpecSlotState request-local PRNG is deterministic per seed" {
+    var s1 = SoloSpecSlotState{};
+    var s2 = SoloSpecSlotState{};
+    const r1 = s1.ensurePrng(42);
+    const r2 = s2.ensurePrng(42);
+    try std.testing.expectEqual(r1.*, r2.*);
+    _ = util.sampling.nextPrngU01(r1, 0);
+    // Re-calling ensurePrng mid-request preserves state across scheduling interruptions
+    try std.testing.expectEqual(r1.*, s1.ensurePrng(42).*);
+    s1.reset();
+    try std.testing.expectEqual(r2.*, s1.ensurePrng(42).*);
 }

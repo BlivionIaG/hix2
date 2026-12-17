@@ -1429,6 +1429,11 @@ pub fn runRealQwen4SuiteTpWithSpec(
     solospec_adapter_path: ?[]const u8,
     out: anytype,
 ) !void {
+    const want_solospec = (speculator_mode == .solospec) or (speculator_mode == .auto and solospec_adapter_path != null);
+    const solospec_mask_tok: ?u32 = if (want_solospec)
+        runner.weights.resolveSoloSpecMaskTokenId(allocator, io, pack_path, tokenizer_path)
+    else
+        null;
     var eng = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
         .max_seq_len = max_seq_len,
         .max_chunk = max_chunk,
@@ -1439,6 +1444,7 @@ pub fn runRealQwen4SuiteTpWithSpec(
         .mtp_model_path = mtp_model_path,
         .dflash2_model_path = dflash2_model_path,
         .solospec_adapter_path = solospec_adapter_path,
+        .solospec_mask_token_id = solospec_mask_tok,
     }, tp_world, topo, gpu_ids, null);
     defer eng.deinit();
 

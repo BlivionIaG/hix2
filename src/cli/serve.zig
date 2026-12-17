@@ -6,7 +6,6 @@ const cli_args = @import("args.zig");
 const hal = @import("../hal/hal.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const model_config = @import("../loader/model_config.zig");
-const solospec_adapter = @import("../loader/solospec_adapter.zig");
 const tokenizer = @import("../loader/tokenizer.zig");
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
 const cfg = @import("../model/inkling2/config.zig").Inkling2Config;
@@ -1028,15 +1027,10 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         try out.print("Error: --speculator mtp requested but pack has no mtp.* entries and --mtp-model was not supplied\n", .{});
         return error.MissingMtpWeights;
     }
-    var solospec_mask_tok: ?u32 = null;
-    if (want_q4_solospec) {
-        if (c.tokenizer_path) |tp| {
-            if (std.Io.Dir.cwd().readFileAlloc(c.io, tp, c.allocator, .limited(32 * 1024 * 1024))) |tok_bytes| {
-                defer c.allocator.free(tok_bytes);
-                solospec_mask_tok = solospec_adapter.resolveMaskTokenIdFromTokenizerJson(c.allocator, tok_bytes);
-            } else |_| {}
-        }
-    }
+    const solospec_mask_tok: ?u32 = if (want_q4_solospec)
+        qwen4_runner.weights.resolveSoloSpecMaskTokenId(c.allocator, c.io, pfp, c.tokenizer_path)
+    else
+        null;
     var df2_extra = qwen4_runner.Qwen4VramEstimate{
         .weights_bytes = 0,
         .per_slot_bytes = 0,

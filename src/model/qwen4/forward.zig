@@ -3766,9 +3766,9 @@ pub fn submitLayerGdn(
             try submitV5Unrot(self, rk, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
         }
         if (ss_opt) |ss| {
-            try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_a, rk.scratch.blk_in.va, H, rk.scratch.gdn_a.va, h_v, m_tot, self.device, q_pipe);
-            try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_b, rk.scratch.blk_in.va, H, rk.scratch.gdn_b.va, h_v, m_tot, self.device, q_pipe);
-            try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_z, rk.scratch.blk_in.va, H, rk.scratch.gdn_z.va, vdim, m_tot, self.device, q_pipe);
+            _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_a, rk.scratch.blk_in.va, H, rk.scratch.gdn_a.va, h_v, m_tot, self.device, q_pipe);
+            _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_b, rk.scratch.blk_in.va, H, rk.scratch.gdn_b.va, h_v, m_tot, self.device, q_pipe);
+            _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_z, rk.scratch.blk_in.va, H, rk.scratch.gdn_z.va, vdim, m_tot, self.device, q_pipe);
         }
     } else {
         try submitV5DenseMatmulGroup(self, rk, m_tot, &.{
@@ -3785,10 +3785,10 @@ pub fn submitLayerGdn(
             try submitV5Unrot(self, rk, gw.z, rk.scratch.gdn_z.va, m_tot, vdim, false, q_pipe);
         }
         if (ss_opt) |ss| {
-            try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_a, rk.scratch.blk_in.va, H, rk.scratch.gdn_a.va, h_v, m_tot, self.device, q_pipe);
-            try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_b, rk.scratch.blk_in.va, H, rk.scratch.gdn_b.va, h_v, m_tot, self.device, q_pipe);
-            try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_qkv, rk.scratch.blk_in.va, H, qkv_proj_va, c_gdn, m_tot, self.device, q_pipe);
-            try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_z, rk.scratch.blk_in.va, H, rk.scratch.gdn_z.va, vdim, m_tot, self.device, q_pipe);
+            _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_a, rk.scratch.blk_in.va, H, rk.scratch.gdn_a.va, h_v, m_tot, self.device, q_pipe);
+            _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_b, rk.scratch.blk_in.va, H, rk.scratch.gdn_b.va, h_v, m_tot, self.device, q_pipe);
+            _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_qkv, rk.scratch.blk_in.va, H, qkv_proj_va, c_gdn, m_tot, self.device, q_pipe);
+            _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .in_proj_z, rk.scratch.blk_in.va, H, rk.scratch.gdn_z.va, vdim, m_tot, self.device, q_pipe);
         }
         const gca0_opts = if (!qkv_rot and z_rot and !lora_active) q_par else q_pipe;
         if (use_conv2d) {
@@ -4206,7 +4206,7 @@ pub fn submitLayerGdn(
         try self.device.submitKernelEx(rk.q, rk.k.gdn_norm_gate, .{ h_v, m_tot, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gna), null, q_pipe);
         try submitV5Dense(self, rk, rk.scratch.gdn_out.va, gw.out, rk.scratch.sub_out.va, m_tot, H, false);
         if (ss_opt) |ss| {
-            try ss.submitLoraForProj(rk, rk.rank, layer_idx, .out_proj, rk.scratch.gdn_out.va, vdim, rk.scratch.sub_out.va, H, m_tot, self.device, q_pipe);
+            _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .out_proj, rk.scratch.gdn_out.va, vdim, rk.scratch.sub_out.va, H, m_tot, self.device, q_pipe);
         }
     }
 }
@@ -4344,10 +4344,9 @@ pub fn submitLayerQsa(
         q3_first = false;
     }
     if (solospec_lora_qsa) |ss| {
-        try ss.submitLoraForProj(rk, rk.rank, layer_idx, .q_proj, rk.scratch.blk_in.va, H, rk.scratch.qsa_q_gate.va, h_q * 2 * D, m_tot, self.device, q_pipe);
-        try ss.submitLoraForProj(rk, rk.rank, layer_idx, .k_proj, rk.scratch.blk_in.va, H, rk.scratch.qsa_k.va, h_kv * D, m_tot, self.device, q_pipe);
-        try ss.submitLoraForProj(rk, rk.rank, layer_idx, .v_proj, rk.scratch.blk_in.va, H, rk.scratch.qsa_v.va, h_kv * D, m_tot, self.device, q_pipe);
-        q3_first = false;
+        if (try ss.submitLoraForProj(rk, rk.rank, layer_idx, .q_proj, rk.scratch.blk_in.va, H, rk.scratch.qsa_q_gate.va, h_q * 2 * D, m_tot, self.device, if (q3_first) q_pipe else q_par)) q3_first = false;
+        if (try ss.submitLoraForProj(rk, rk.rank, layer_idx, .k_proj, rk.scratch.blk_in.va, H, rk.scratch.qsa_k.va, h_kv * D, m_tot, self.device, if (q3_first) q_pipe else q_par)) q3_first = false;
+        if (try ss.submitLoraForProj(rk, rk.rank, layer_idx, .v_proj, rk.scratch.blk_in.va, H, rk.scratch.qsa_v.va, h_kv * D, m_tot, self.device, if (q3_first) q_pipe else q_par)) q3_first = false;
     }
     var first_rc = true;
     for (items, 0..) |it, bi| {
@@ -4851,7 +4850,7 @@ pub fn submitLayerQsa(
     }
     try submitV5Dense(self, rk, rk.scratch.qsa_attn_out.va, qw.o, rk.scratch.sub_out.va, m_tot, H, false);
     if (solospec_lora_qsa) |ss| {
-        try ss.submitLoraForProj(rk, rk.rank, layer_idx, .o_proj, rk.scratch.qsa_attn_out.va, h_q * D, rk.scratch.sub_out.va, H, m_tot, self.device, q_pipe);
+        _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .o_proj, rk.scratch.qsa_attn_out.va, h_q * D, rk.scratch.sub_out.va, H, m_tot, self.device, q_pipe);
     }
 }
 

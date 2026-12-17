@@ -464,6 +464,33 @@ pub fn addSoloSpecVramEstimate(
     est.scratch_bytes += @intCast(runtime_scratch + desc_alloc_bytes);
 }
 
+pub fn resolveSoloSpecMaskTokenId(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    pack_path: []const u8,
+    tokenizer_path: ?[]const u8,
+) ?u32 {
+    if (tokenizer_path) |tp| {
+        if (std.Io.Dir.cwd().readFileAlloc(io, tp, allocator, .limited(32 * 1024 * 1024))) |tok_bytes| {
+            defer allocator.free(tok_bytes);
+            if (solospec_adapter.resolveMaskTokenIdFromTokenizerJson(allocator, tok_bytes)) |id| return id;
+        } else |_| {}
+    }
+    if (!std.mem.endsWith(u8, pack_path, ".fitq")) {
+        if (hix2pack.Hix2PackStream.open(allocator, pack_path, false, false)) |stream_val| {
+            var stream = stream_val;
+            defer stream.deinit();
+            if (stream.readEntryOptAlloc(allocator, "meta.tokenizer_json")) |tok_bytes_opt| {
+                if (tok_bytes_opt) |tok_bytes| {
+                    defer allocator.free(tok_bytes);
+                    if (solospec_adapter.resolveMaskTokenIdFromTokenizerJson(allocator, tok_bytes)) |id| return id;
+                }
+            } else |_| {}
+        } else |_| {}
+    }
+    return null;
+}
+
 test "computeMtpVramExtra scales per_slot_bytes with context length" {
     const mc = model_config.ModelConfig{
         .hidden_size = 2048,

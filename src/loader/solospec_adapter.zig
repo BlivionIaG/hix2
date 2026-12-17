@@ -191,6 +191,8 @@ pub fn parseAdapterConfigJson(allocator: std.mem.Allocator, bytes: []const u8) !
     const use_dora = if (obj.get("use_dora")) |ud| (ud == .bool and ud.bool) else false;
     if (use_dora) return error.UnsupportedSoloSpecDora;
 
+    const use_rslora = if (obj.get("use_rslora")) |ur| (ur == .bool and ur.bool) else false;
+
     const r_val = obj.get("r") orelse return error.InvalidAdapterConfig;
     const r = jsonU32(r_val) orelse return error.InvalidAdapterConfig;
     if (r == 0) return error.InvalidAdapterConfig;
@@ -200,7 +202,8 @@ pub fn parseAdapterConfigJson(allocator: std.mem.Allocator, bytes: []const u8) !
     else
         @floatFromInt(r);
     const lora_alpha: f32 = @floatCast(alpha_f64);
-    const scaling: f32 = @floatCast(alpha_f64 / @as(f64, @floatFromInt(r)));
+    const denom: f64 = if (use_rslora) @sqrt(@as(f64, @floatFromInt(r))) else @as(f64, @floatFromInt(r));
+    const scaling: f32 = @floatCast(alpha_f64 / denom);
 
     var cfg = AdapterConfig{
         .r = r,
@@ -276,31 +279,29 @@ pub fn resolveMaskTokenIdFromTokenizerJson(allocator: std.mem.Allocator, bytes: 
         else => return null,
     };
     const candidates = [_][]const u8{ "<|fim_pad|>", "<|mask|>", "[MASK]", "<mask>" };
-    if (root.get("added_tokens")) |at| {
-        if (at == .array) {
-            for (candidates) |cand| {
-                for (at.array.items) |item| {
-                    if (item != .object) continue;
-                    const cval = item.object.get("content") orelse continue;
-                    if (cval == .string and std.mem.eql(u8, cval.string, cand)) {
-                        if (item.object.get("id")) |idv| {
-                            if (jsonU32(idv)) |id| return id;
-                        }
+    const added_tokens = if (root.get("added_tokens")) |at| (if (at == .array) at.array.items else null) else null;
+    const model_vocab = if (root.get("model")) |m| (if (m == .object) blk_v: {
+        if (m.object.get("vocab")) |vocab| {
+            if (vocab == .object) break :blk_v vocab.object;
+        }
+        break :blk_v null;
+    } else null) else null;
+
+    for (candidates) |cand| {
+        if (added_tokens) |items| {
+            for (items) |item| {
+                if (item != .object) continue;
+                const cval = item.object.get("content") orelse continue;
+                if (cval == .string and std.mem.eql(u8, cval.string, cand)) {
+                    if (item.object.get("id")) |idv| {
+                        if (jsonU32(idv)) |id| return id;
                     }
                 }
             }
         }
-    }
-    if (root.get("model")) |m| {
-        if (m == .object) {
-            if (m.object.get("vocab")) |vocab| {
-                if (vocab == .object) {
-                    for (candidates) |cand| {
-                        if (vocab.object.get(cand)) |idv| {
-                            if (jsonU32(idv)) |id| return id;
-                        }
-                    }
-                }
+        if (model_vocab) |vocab| {
+            if (vocab.get(cand)) |idv| {
+                if (jsonU32(idv)) |id| return id;
             }
         }
     }
@@ -374,8 +375,9 @@ fn ingestSafetensorsFile(
     for (sf.tensors) |*tm| {
         const pk = parseLoraKey(tm.name) orelse continue;
         if (tm.ndim != 2) return error.InvalidLoraTensorRank;
-        const rows: u32 = @intCast(tm.shape[0]);
-        const cols: u32 = @intCast(tm.shape[1]);
+        if (tm.shape[0] == 0 or tm.shape[1] == 0) return error.InvalidLoraTensorShape;
+        const rows = std.math.cast(u32, tm.shape[0]) orelse return error.InvalidLoraTensorShape;
+        const cols = std.math.cast(u32, tm.shape[1]) orelse return error.InvalidLoraTensorShape;
 
         const key: u64 = (@as(u64, pk.layer_idx) << 8) | @intFromEnum(pk.proj);
         const gop = try map.getOrPut(key);
@@ -386,18 +388,19 @@ fn ingestSafetensorsFile(
             };
         }
 
-        const f16_data = try convertTensorToF16Alloc(allocator, sf, tm);
-        errdefer allocator.free(f16_data);
-
         if (!pk.is_lora_b) {
             if (rows != expected_r) return error.LoraRankMismatch;
-            if (gop.value_ptr.a_f16) |old| allocator.free(old);
+            if (gop.value_ptr.a_f16 != null) return error.DuplicateLoraMatrix;
+            const f16_data = try convertTensorToF16Alloc(allocator, sf, tm);
+            errdefer allocator.free(f16_data);
             gop.value_ptr.r = rows;
             gop.value_ptr.in_features = cols;
             gop.value_ptr.a_f16 = f16_data;
         } else {
             if (cols != expected_r) return error.LoraRankMismatch;
-            if (gop.value_ptr.b_f16) |old| allocator.free(old);
+            if (gop.value_ptr.b_f16 != null) return error.DuplicateLoraMatrix;
+            const f16_data = try convertTensorToF16Alloc(allocator, sf, tm);
+            errdefer allocator.free(f16_data);
             gop.value_ptr.r = cols;
             gop.value_ptr.out_features = rows;
             gop.value_ptr.b_f16 = f16_data;
@@ -458,6 +461,7 @@ fn finalizePendingMap(
     }
 
     const pairs = try list.toOwnedSlice(allocator);
+    if (pairs.len == 0) return error.EmptySoloSpecAdapter;
     std.sort.block(LoraMatrixPairHost, pairs, {}, struct {
         fn lessThan(_: void, lhs: LoraMatrixPairHost, rhs: LoraMatrixPairHost) bool {
             if (lhs.layer_idx != rhs.layer_idx) return lhs.layer_idx < rhs.layer_idx;
@@ -552,6 +556,7 @@ fn readSafetensorsHeaderPairs(
         if (shape_arr.items.len != 2) return error.InvalidLoraTensorRank;
         const rows = jsonU32(shape_arr.items[0]) orelse return error.InvalidSafetensors;
         const cols = jsonU32(shape_arr.items[1]) orelse return error.InvalidSafetensors;
+        if (rows == 0 or cols == 0) return error.InvalidLoraTensorShape;
 
         const key: u64 = (@as(u64, pk.layer_idx) << 8) | @intFromEnum(pk.proj);
         const gop = try map.getOrPut(key);
@@ -566,10 +571,12 @@ fn readSafetensorsHeaderPairs(
         }
         if (!pk.is_lora_b) {
             if (rows != expected_r) return error.LoraRankMismatch;
+            if (gop.value_ptr.in_features != 0) return error.DuplicateLoraMatrix;
             gop.value_ptr.r = rows;
             gop.value_ptr.in_features = cols;
         } else {
             if (cols != expected_r) return error.LoraRankMismatch;
+            if (gop.value_ptr.out_features != 0) return error.DuplicateLoraMatrix;
             gop.value_ptr.r = cols;
             gop.value_ptr.out_features = rows;
         }
@@ -655,10 +662,12 @@ pub fn loadAdapterMetaSummary(
         if (pm.in_features == 0 or pm.out_features == 0) return error.IncompleteLoraPair;
         try list.append(allocator, pm.*);
     }
+    const pairs = try list.toOwnedSlice(allocator);
+    if (pairs.len == 0) return error.EmptySoloSpecAdapter;
     return .{
         .allocator = allocator,
         .cfg = cfg,
-        .pairs = try list.toOwnedSlice(allocator),
+        .pairs = pairs,
     };
 }
 
@@ -928,15 +937,17 @@ pub fn extractCarryFromLogitsHost(
     const eff_k = @min(topk, CARRY_TOPK);
     for (0..m_tokens) |t| {
         const row = logits[t * vocab_size ..][0..vocab_size];
-        var best_v: [CARRY_TOPK]f32 = @splat(-1.0e30);
+        var best_v: [CARRY_TOPK]f32 = @splat(-std.math.inf(f32));
         var best_id: [CARRY_TOPK]u32 = @splat(0);
+        var selected: [CARRY_TOPK]bool = @splat(false);
         for (row, 0..) |raw_v, vid_usize| {
             const vid: u32 = @intCast(vid_usize);
             if (vid == mask_token_id) continue;
             const val: f32 = if (softcap > 0.0) @floatCast(std.math.tanh(@as(f64, raw_v) / @as(f64, softcap)) * @as(f64, softcap)) else raw_v;
+            if (!std.math.isFinite(val)) continue;
             var ins: ?usize = null;
             for (0..eff_k) |k| {
-                if (val > best_v[k]) {
+                if (!selected[k] or val > best_v[k]) {
                     ins = k;
                     break;
                 }
@@ -946,23 +957,31 @@ pub fn extractCarryFromLogitsHost(
                 while (j > pos) : (j -= 1) {
                     best_v[j] = best_v[j - 1];
                     best_id[j] = best_id[j - 1];
+                    selected[j] = selected[j - 1];
                 }
                 best_v[pos] = val;
                 best_id[pos] = vid;
+                selected[pos] = true;
             }
         }
-        const max_v = best_v[0];
+        const fallback_id: u32 = if (selected[0]) best_id[0] else 0;
+        const max_v: f32 = if (selected[0]) best_v[0] else 0.0;
         var sum_e: f32 = 0.0;
         for (0..eff_k) |k| {
-            const e = @exp(best_v[k] - max_v);
-            out_ids[t * CARRY_TOPK + k] = best_id[k];
-            out_wts[t * CARRY_TOPK + k] = e;
-            sum_e += e;
+            if (selected[k]) {
+                const e = @exp(best_v[k] - max_v);
+                out_ids[t * CARRY_TOPK + k] = best_id[k];
+                out_wts[t * CARRY_TOPK + k] = e;
+                sum_e += e;
+            } else {
+                out_ids[t * CARRY_TOPK + k] = fallback_id;
+                out_wts[t * CARRY_TOPK + k] = 0.0;
+            }
         }
         const inv: f32 = if (sum_e > 0.0) 1.0 / sum_e else 1.0;
         for (0..eff_k) |k| out_wts[t * CARRY_TOPK + k] *= inv;
         for (eff_k..CARRY_TOPK) |k| {
-            out_ids[t * CARRY_TOPK + k] = best_id[0];
+            out_ids[t * CARRY_TOPK + k] = fallback_id;
             out_wts[t * CARRY_TOPK + k] = 0.0;
         }
     }
@@ -991,6 +1010,11 @@ test "parseAdapterConfigJson validates LORA, scaling, DoRA rejection, and option
     try std.testing.expectError(error.UnsupportedSoloSpecDora, parseAdapterConfigJson(alloc,
         \\{"peft_type": "LORA", "r": 64, "lora_alpha": 128, "use_dora": true}
     ));
+
+    const rslora = try parseAdapterConfigJson(alloc,
+        \\{"peft_type": "LORA", "r": 16, "lora_alpha": 32, "use_rslora": true}
+    );
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), rslora.scaling, 1e-6);
 }
 
 test "parseLoraKey routes QSA, GDN, and mixer LoRA keys" {
@@ -1022,6 +1046,14 @@ test "resolveMaskTokenIdFromTokenizerJson detects <|fim_pad|>" {
         \\}
     ;
     try std.testing.expectEqual(@as(?u32, 248077), resolveMaskTokenIdFromTokenizerJson(alloc, tok_json));
+
+    const tok_pri =
+        \\{
+        \\  "added_tokens": [{"id": 99, "content": "[MASK]"}],
+        \\  "model": {"vocab": {"<|fim_pad|>": 248077}}
+        \\}
+    ;
+    try std.testing.expectEqual(@as(?u32, 248077), resolveMaskTokenIdFromTokenizerJson(alloc, tok_pri));
 }
 
 test "loadSafetensorsFromSlice converts BF16/F32 LoRA tensors and slices for TP" {
@@ -1124,4 +1156,34 @@ test "SoloSpec prediction carry extraction, shift, and TP candidate merge" {
     mergePartCandidatesHost(2, m_toks, tk, &.{ 0, 100 }, pv, pi, null, &mc_ids_only, &mc_wts_only);
     try std.testing.expectEqualSlices(u32, &mc_ids, &mc_ids_only);
     try std.testing.expectApproxEqAbs(mc_wts[0], mc_wts_only[0], 1e-6);
+
+    var u_ids: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]u32 = @splat(99);
+    var u_wts: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]f32 = @splat(99.0);
+    const edge_logits = [_]f32{ 9.0, -1.0e30 };
+    extractCarryFromLogitsHost(&edge_logits, 1, 2, 0.0, 0, 2, &u_ids, &u_wts);
+    try std.testing.expectEqual(@as(u32, 1), u_ids[0]);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), u_wts[0], 1e-6);
+    try std.testing.expectEqual(@as(u32, 1), u_ids[1]);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), u_wts[1], 1e-6);
+}
+
+test "loadSafetensorsFromSlice rejects empty bundles and duplicate projections" {
+    const alloc = std.testing.allocator;
+    const empty_hdr = "{}";
+    var empty_buf = try alloc.alloc(u8, 8 + empty_hdr.len);
+    defer alloc.free(empty_buf);
+    std.mem.writeInt(u64, empty_buf[0..8], empty_hdr.len, .little);
+    @memcpy(empty_buf[8..], empty_hdr);
+    const cfg = AdapterConfig{ .r = 2, .lora_alpha = 4.0, .scaling = 2.0 };
+    try std.testing.expectError(error.EmptySoloSpecAdapter, loadSafetensorsFromSlice(alloc, cfg, &.{empty_buf}));
+
+    const dup_hdr =
+        \\{"base_model.model.layers.0.self_attn.q_proj.lora_A.weight":{"dtype":"F16","shape":[2,4],"data_offsets":[0,16]},"base_model.model.layers.0.self_attn.q_proj.lora_B.weight":{"dtype":"F16","shape":[4,2],"data_offsets":[16,32]}}
+    ;
+    var dup_buf = try alloc.alloc(u8, 8 + dup_hdr.len + 32);
+    defer alloc.free(dup_buf);
+    std.mem.writeInt(u64, dup_buf[0..8], dup_hdr.len, .little);
+    @memcpy(dup_buf[8 .. 8 + dup_hdr.len], dup_hdr);
+    @memset(dup_buf[8 + dup_hdr.len ..], 0);
+    try std.testing.expectError(error.DuplicateLoraMatrix, loadSafetensorsFromSlice(alloc, cfg, &.{ dup_buf, dup_buf }));
 }
