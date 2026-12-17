@@ -1995,10 +1995,7 @@ pub const MtpRuntime = struct {
                     ((attn_len_i <= MAX_VERIFY_ROWS and span_i >= 128) or
                         (attn_len_i > MAX_VERIFY_ROWS and prefill_heuristics.computeAttnSplits(cu_cnt_g, attn_len_i, 1, h_kv0_g, span_i, 16, 4, @intCast(types.qsa_max_splits)) > 1));
                 if (can_split_i) {
-                    const ns = if (attn_len_i <= MAX_VERIFY_ROWS)
-                        forward.computeQsaNumSplits(engine.device, @intCast(rk0_g.dev_idx), h_kv0_g, attn_len_i, span_i, @intCast(items.len))
-                    else
-                        prefill_heuristics.computeAttnSplits(cu_cnt_g, attn_len_i, 1, h_kv0_g, span_i, 16, 4, @intCast(types.qsa_max_splits));
+                    const ns = forward.computeQsaNumSplits(engine.device, @intCast(rk0_g.dev_idx), h_kv0_g, attn_len_i, span_i, @intCast(items.len));
                     g_key.split_cnts[bi] = @intCast(ns);
                 }
             }
