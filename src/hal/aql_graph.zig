@@ -205,6 +205,7 @@ pub const AqlGraph = struct {
     last_ka_off: u32 = 0,
     // Barrier-free low-M kernel chaining state (HIX2_AQL_CHAIN=1).
     chain_enabled: bool = false,
+    chain_ctr_dirty: bool = false,
     chain_gpu: ?hal.GpuInfo = null,
     chain_ctr_buf: ?hal.GpuBuf = null,
     chain_has_open_window: bool = false,
@@ -273,9 +274,13 @@ pub const AqlGraph = struct {
 
     pub fn reset(self: *AqlGraph) void {
         if (self.chain_ctr_buf) |buf| {
-            if (self.chain_replays > 0 or self.chain_done_ctas > 0) {
+            if (self.chain_ctr_dirty or self.chain_replays > 0 or self.chain_done_ctas > 0) {
                 const zeros: [8]u8 = @splat(0);
-                self.device.copyH2D(buf, 0, &zeros) catch {};
+                if (self.device.copyH2D(buf, 0, &zeros)) |_| {
+                    self.chain_ctr_dirty = false;
+                } else |_| {
+                    self.chain_ctr_dirty = true;
+                }
             }
         }
         self.kernarg_pos = 0;
@@ -330,6 +335,11 @@ pub const AqlGraph = struct {
             const zeros: [8]u8 = @splat(0);
             try self.device.copyH2D(buf, 0, &zeros);
             self.chain_ctr_buf = buf;
+            self.chain_ctr_dirty = false;
+        } else if (self.chain_ctr_dirty) {
+            const zeros: [8]u8 = @splat(0);
+            try self.device.copyH2D(self.chain_ctr_buf.?, 0, &zeros);
+            self.chain_ctr_dirty = false;
         }
         self.chain_enabled = true;
     }
@@ -1929,4 +1939,137 @@ test "AqlGraph barrier-free chaining guards, parallel groups, and replay epochs"
     // Unchained dispatch after an open chained window forces hardware AQL barrier even if opts_barrier=false.
     try std.testing.expect(g.onUnchainedDispatch(false));
     try std.testing.expect(!g.onUnchainedDispatch(false));
+}
+
+test "AqlGraph propagates counter reset copyH2D failure on enableChain" {
+    const State = struct {
+        fail_h2d: bool = false,
+    };
+    const MockFailHal = struct {
+        fn unimplDeinit(_: *anyopaque) void {}
+        fn unimplInit(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            return error.InvalidGpu;
+        }
+        fn allocMem(_: *anyopaque, _: u32, bytes: usize, _: hal.MemKind) hal.Error!hal.GpuBuf {
+            const mem = std.testing.allocator.alignedAlloc(u8, .@"64", bytes) catch return error.OutOfMemory;
+            @memset(mem, 0xAA);
+            return .{ .va = @intFromPtr(mem.ptr), .host_ptr = mem.ptr, .size = bytes, .handle = 1, .dev_idx = 0, .kind = .device_cached };
+        }
+        fn freeMem(_: *anyopaque, buf: hal.GpuBuf) void {
+            if (buf.host_ptr) |hp| {
+                const slice: []align(64) u8 = @alignCast(hp[0..buf.size]);
+                std.testing.allocator.free(slice);
+            }
+        }
+        fn copyH2D(ctx: *anyopaque, buf: hal.GpuBuf, offset: usize, src: []const u8) hal.Error!void {
+            const st: *State = @ptrCast(@alignCast(ctx));
+            if (st.fail_h2d) return error.Timeout;
+            const hp = buf.host_ptr orelse return error.OutOfMemory;
+            @memcpy(hp[offset..][0..src.len], src);
+        }
+        fn unimplCopyD2H(_: *anyopaque, _: []u8, _: hal.GpuBuf, _: usize) hal.Error!void {
+            return error.InvalidGpu;
+        }
+        fn unimplImport(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            return error.InvalidGpu;
+        }
+        fn unimplPeer(_: *anyopaque, _: u32, _: u32, _: hal.GpuBuf) hal.Error!u64 {
+            return error.InvalidGpu;
+        }
+        fn unimplLoad(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            return error.InvalidGpu;
+        }
+        fn unimplGetK(_: *anyopaque, _: hal.ModuleHandle, _: [:0]const u8) hal.Error!hal.KernelDesc {
+            return error.InvalidGpu;
+        }
+        fn unimplCreateQ(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            return error.InvalidGpu;
+        }
+        fn unimplDestroyQ(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn unimplSubmit(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+        fn unimplSubmitEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {}
+        fn unimplFlush(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn unimplBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {}
+        fn unimplWait(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {}
+        fn unimplPoll(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn unimplCopyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {}
+        fn unimplCopyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {}
+        fn unimplAllocSig(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+            return error.InvalidGpu;
+        }
+        fn unimplFreeSig(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simdCount(_: *anyopaque, _: u32) u32 {
+            return 80;
+        }
+        fn gfxTarget(_: *anyopaque, _: u32) u32 {
+            return 1030;
+        }
+        fn unimplBegin(_: *anyopaque, _: hal.QueueHandle, _: *AqlGraph) hal.Error!void {}
+        fn unimplEnd(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
+        fn unimplReplay(_: *anyopaque, _: hal.QueueHandle, _: *const AqlGraph, _: ?*hal.Signal) hal.Error!void {}
+    };
+
+    var st = State{};
+    const vt: hal.DeviceHAL.VTable = .{
+        .deinit = MockFailHal.unimplDeinit,
+        .initDevices = MockFailHal.unimplInit,
+        .allocMem = MockFailHal.allocMem,
+        .importDmabuf = MockFailHal.unimplImport,
+        .freeMem = MockFailHal.freeMem,
+        .enablePeerAccess = MockFailHal.unimplPeer,
+        .loadHsaco = MockFailHal.unimplLoad,
+        .getKernel = MockFailHal.unimplGetK,
+        .createQueue = MockFailHal.unimplCreateQ,
+        .destroyQueue = MockFailHal.unimplDestroyQ,
+        .submitKernel = MockFailHal.unimplSubmit,
+        .submitKernelEx = MockFailHal.unimplSubmitEx,
+        .flushQueue = MockFailHal.unimplFlush,
+        .submitBarrier = MockFailHal.unimplBarrier,
+        .waitSignal = MockFailHal.unimplWait,
+        .pollSignal = MockFailHal.unimplPoll,
+        .submitCopyAsync = MockFailHal.unimplCopyAsync,
+        .submitCopyBatchAsync = MockFailHal.unimplCopyBatchAsync,
+        .copyH2D = MockFailHal.copyH2D,
+        .copyD2H = MockFailHal.unimplCopyD2H,
+        .allocSignal = MockFailHal.unimplAllocSig,
+        .freeSignal = MockFailHal.unimplFreeSig,
+        .simdCount = MockFailHal.simdCount,
+        .gfxTarget = MockFailHal.gfxTarget,
+        .beginGraphCapture = MockFailHal.unimplBegin,
+        .endGraphCapture = MockFailHal.unimplEnd,
+        .replayGraph = MockFailHal.unimplReplay,
+    };
+    const dev: hal.DeviceHAL = .{ .ctx = &st, .vtable = &vt };
+    const gpu: hal.GpuInfo = .{
+        .dev_idx = 0,
+        .gpu_id = 0,
+        .drm_render_minor = 128,
+        .simd_count = 80,
+        .gfx_target = 1030,
+        .simd_per_cu = 2,
+        .max_waves_per_simd = 16,
+    };
+
+    var g = try AqlGraph.init(std.testing.allocator, dev, 0, 4096);
+    defer g.deinit();
+    try g.enableChain(gpu);
+    g.chain_replays = 1;
+    // Simulate stale nonzero counter from GPU execution before reset failure.
+    std.mem.writeInt(u64, g.chain_ctr_buf.?.host_ptr.?[0..8], 99, .little);
+
+    st.fail_h2d = true;
+    g.reset();
+    try std.testing.expect(!g.chain_enabled);
+    try std.testing.expect(g.chain_ctr_dirty);
+    try std.testing.expectError(error.Timeout, g.enableChain(gpu));
+    try std.testing.expect(!g.chain_enabled);
+
+    // Once H2D recovers, enableChain zeroes the stale counter and succeeds.
+    st.fail_h2d = false;
+    try g.enableChain(gpu);
+    try std.testing.expect(g.chain_enabled);
+    try std.testing.expect(!g.chain_ctr_dirty);
+    try std.testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, g.chain_ctr_buf.?.host_ptr.?[0..8], .little));
 }
