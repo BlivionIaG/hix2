@@ -49,6 +49,7 @@ pub const EngineConfig = struct {
     audio: bool = true,
     /// Load the speech decoder (depthformer + LiquidCodec) when the pack has one.
     speech: bool = true,
+    enforce_zero_eager_decode: bool = false,
 };
 
 pub const image_token_id: u32 = 125030;
@@ -210,6 +211,7 @@ pub const Lfm3Engine = struct {
             defer pack.deinit();
             const w = try runner.loadWeights(allocator, device, &eng.arena, &pack);
             eng.rn = try runner.Runner.init(allocator, device, q, sig, k, w, &eng.arena, cfg.max_chunk, @intCast(cfg.max_active_seqs));
+            eng.rn.enforce_zero_eager_decode = cfg.enforce_zero_eager_decode;
         }
         eng.vision = null;
         eng.audio = null;
@@ -263,6 +265,7 @@ pub const Lfm3Engine = struct {
             self.prof = null;
         }
         self.rn.deinit();
+        if (self.vision) |*v| v.deinit();
         if (self.audio) |*a| a.deinit();
         for (self.waiting.items) |wr| {
             self.allocator.free(wr.prompt_tokens);

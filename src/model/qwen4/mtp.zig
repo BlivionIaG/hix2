@@ -1952,6 +1952,15 @@ pub const MtpRuntime = struct {
             }
         }
         const can_use_graph = canUseMtpGraph(engine.cfg.enable_graphs, mtp_stage_active, src_is_graphable, items, m_tot, engine.cfg.max_chunk);
+        const mtp_graph_eligible = canUseMtpGraph(true, mtp_stage_active, src_is_graphable, items, m_tot, engine.cfg.max_chunk);
+        const sink_mode: aql_graph.GraphCaptureMode = if (engine.cfg.enforce_zero_eager_decode)
+            .strict_zero_eager
+        else
+            .allow_eager_fallback;
+        var graph_sink_opt: ?aql_graph.GraphCaptureSink = if (mtp_graph_eligible)
+            try aql_graph.GraphCaptureSink.init(sink_mode, can_use_graph)
+        else
+            null;
         const defer_mtp_sig = (n_sample == 0) and self.prefill_async_sigs_inited and
             (engine.prof == null or !engine.prof.?.wantPhases());
         const kv_only_prefill = (n_sample == 0) and all_have_target_s and !can_use_graph;
@@ -2055,11 +2064,13 @@ pub const MtpRuntime = struct {
                     try engine.device.replayGraph(rk.q, &tp_entries[r].graph, done_sig);
                 }
                 graph_replayed = true;
+                if (graph_sink_opt) |*gs| _ = try gs.markReplayed(&tp_entries[0].graph, false);
             } else {
                 for (0..w) |r| {
                     tp_entries[r] = mrc.entries[r];
                     tp_capturing[r] = true;
                 }
+                if (graph_sink_opt) |*gs| gs.markCaptureStart(&tp_entries[0].graph);
                 active_capture = true;
                 captured_this_call = true;
             }
@@ -2401,6 +2412,9 @@ pub const MtpRuntime = struct {
                         try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], all_mtp_staged);
                     }
                 }
+            }
+            if (captured_this_call and !active_capture) {
+                if (graph_sink_opt) |*gs| _ = try gs.markReplayed(&tp_entries[0].graph, true);
             }
         }
 

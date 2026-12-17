@@ -218,6 +218,7 @@ pub const BatchedDecodeWorkspace = struct {
     max_tiles_w13: u32,
     max_tiles_w2: u32,
     enable_graphs: bool = true,
+    enforce_zero_eager_decode: bool = false,
     graph_hits: u64 = 0,
     graph_captures: u64 = 0,
     graph_cache: BatchedGraphCache = .{},
@@ -1326,6 +1327,15 @@ fn runBatchedDecodeStepCore(
     }
     const use_split_graphs = use_graphs and any_pager;
     const use_mono_graphs = use_graphs and !any_pager;
+    const graph_eligible = (B_usize <= 32);
+    const sink_mode: aql_graph.GraphCaptureMode = if (workspaces[0].enforce_zero_eager_decode and graph_eligible)
+        .strict_zero_eager
+    else
+        .allow_eager_fallback;
+    var graph_sink_opt: ?aql_graph.GraphCaptureSink = if (graph_eligible)
+        try aql_graph.GraphCaptureSink.init(sink_mode, use_graphs)
+    else
+        null;
 
     var tp_entries: [8]*BatchedGraphEntry = undefined;
     var split_plans: [8]?*BatchedSplitGraphCache.Plan = @splat(null);
@@ -1369,6 +1379,9 @@ fn runBatchedDecodeStepCore(
             if (!tp_all_hit) {
                 for (0..w) |r| {
                     try models[r].device.beginGraphCapture(queues[r], &tp_entries[r].graph);
+                    if (r == 0) {
+                        if (graph_sink_opt) |*gs| gs.markCaptureStart(&tp_entries[0].graph);
+                    }
                     tp_capturing[r] = true;
                 }
             }
@@ -1849,6 +1862,7 @@ fn runBatchedDecodeStepCore(
                 split_any_cap = true;
                 cap = true;
                 for (0..w) |r| head_graphs[r] = active_split_graphs[r];
+                if (graph_sink_opt) |*gs| gs.markCaptureStart(head_graphs[0]);
             }
         }
 
@@ -2063,6 +2077,7 @@ fn runBatchedDecodeStepCore(
             submitted_work[r] = true;
             try models[r].device.replayGraph(queues[r], head_graphs[r], if (replay_sig_all_staged) null else &sigs[r]);
         }
+        if (graph_sink_opt) |*gs| _ = try gs.markReplayed(head_graphs[0], if (use_split_graphs) split_any_cap else !tp_all_hit);
         if (!replay_sig_all_staged) {
             for (0..w) |r| {
                 try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);

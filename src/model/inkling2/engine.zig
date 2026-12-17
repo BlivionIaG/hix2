@@ -3,6 +3,7 @@ const linux = std.os.linux;
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const aql_graph = @import("../../hal/aql_graph.zig");
 const vcn = @import("../../hal/vcn.zig");
 const cfg = @import("config.zig").Inkling2Config;
 const decode = @import("decode.zig");
@@ -61,6 +62,7 @@ pub const EngineConfig = struct {
     vcn_mode: VcnMode = .auto,
     enable_megakernel: bool = true,
     enable_graphs: bool = true,
+    enforce_zero_eager_decode: bool = false,
     max_active_seqs: usize = DEFAULT_MAX_ACTIVE_SEQS,
     max_snapshots: usize = DEFAULT_MAX_SNAPSHOTS,
     prefill_chunk: usize = 256,
@@ -92,6 +94,7 @@ pub fn validateEngineConfig(c: EngineConfig) !EngineConfig {
     if (c.spec_k_r == 0 or c.spec_k_r > 7) return error.InvalidArgs;
     if (c.max_seq_len < 128 or c.max_seq_len > MAX_SEQ_LEN_LIMIT) return error.InvalidArgs;
     if (c.blocks_per_visit < 16) return error.InvalidArgs;
+    if (c.enforce_zero_eager_decode and !c.enable_graphs) return error.EagerDecodeForbidden;
     if (c.vision_max_cells) |vc| {
         if (vc < 16 or vc > 16384) return error.InvalidArgs;
     }
@@ -428,6 +431,7 @@ pub const ContinuousBatchEngine = struct {
 
         var b_ws = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &m, ec.max_active_seqs);
         b_ws.enable_graphs = ec.enable_graphs;
+        b_ws.enforce_zero_eager_decode = ec.enforce_zero_eager_decode;
         errdefer b_ws.deinit(device);
 
         return initRuntimeTail(
@@ -675,6 +679,7 @@ pub const ContinuousBatchEngine = struct {
 
         var b_ws = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &m, ec.max_active_seqs);
         b_ws.enable_graphs = ec.enable_graphs;
+        b_ws.enforce_zero_eager_decode = ec.enforce_zero_eager_decode;
         errdefer b_ws.deinit(device);
 
         return initRuntimeTail(
@@ -751,6 +756,7 @@ pub const ContinuousBatchEngine = struct {
 
         var b_ws0 = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &m0, ec.max_active_seqs);
         b_ws0.enable_graphs = ec.enable_graphs;
+        b_ws0.enforce_zero_eager_decode = ec.enforce_zero_eager_decode;
         errdefer b_ws0.deinit(device);
 
         var tp = TpRuntime{
@@ -803,6 +809,7 @@ pub const ContinuousBatchEngine = struct {
 
             tp.b_workspaces[r] = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &tp.models[r], ec.max_active_seqs);
             tp.b_workspaces[r].enable_graphs = ec.enable_graphs;
+            tp.b_workspaces[r].enforce_zero_eager_decode = ec.enforce_zero_eager_decode;
             bws_init = r + 1;
 
             tp.radices[r] = RadixMod.RadixTree.initWithLayers(allocator, &PagerMod.FULL_VISIT_INDICES);
@@ -1812,11 +1819,19 @@ pub const ContinuousBatchEngine = struct {
         self.stopAllPersistentWorkers();
         try self.waitPendingVision();
         if (vk.rgb_to_cells != null and vk.nv12_to_cells != null) {
-            try vm.uploadPlanTables(&plan);
             var pool = &(self.vcn_pool orelse return error.Unsupported);
             const vctx_ptr: ?*vcn.VcnContext = if (self.vcn_ctx) |*vc| vc else null;
-            self.total_vcn_decodes += try pool.ingestImagesAsync(vctx_ptr, vm, q1, vk, all_imgs.items, grids);
-            try vm.encodeDeviceAsync(q1, vk, &plan, null);
+            if (all_imgs.items.len == 1 and all_imgs.items[0].jpeg_bytes != null and hw_vcn_ok) {
+                const job = try pool.base.submitJpeg(vctx_ptr, q1, 0, all_imgs.items[0].jpeg_bytes.?);
+                const frame = try pool.base.finishJpeg(vctx_ptr, job);
+                try vm.encodeNv12GraphAsync(q1, vk, frame, &plan, null);
+                try pool.base.markSlotGpuBusy(q1, 0);
+                self.total_vcn_decodes += 1;
+            } else {
+                try vm.uploadPlanTables(&plan);
+                self.total_vcn_decodes += try pool.ingestImagesAsync(vctx_ptr, vm, q1, vk, all_imgs.items, grids);
+                try vm.encodeDeviceAsync(q1, vk, &plan, null);
+            }
         } else {
             var prep = try mm.preprocessImages(self.allocator, all_imgs.items);
             defer prep.deinit();
@@ -2724,6 +2739,10 @@ pub const ContinuousBatchEngine = struct {
                     try self.runDsparkForSlot(&h, dec_slots[di], k_spec_cfg);
                 }
             } else if (self.tp != null and n_dec == 1 and self.enable_megakernel and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
+                if (self.b_ws.enforce_zero_eager_decode) {
+                    const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
+                    _ = try mega_sink.resolveServeDecodePath(0, 1);
+                }
                 const tp = &(self.tp.?);
                 const solo_si = dec_slots[0];
                 const solo_sl = &self.slots[solo_si];
@@ -2762,6 +2781,10 @@ pub const ContinuousBatchEngine = struct {
                     try self.recordCompletedRequest(solo_si, final_tok);
                 }
             } else if (self.tp == null and n_dec == 1 and self.enable_megakernel and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
+                if (self.b_ws.enforce_zero_eager_decode) {
+                    const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
+                    _ = try mega_sink.resolveServeDecodePath(0, 1);
+                }
                 const solo_si = dec_slots[0];
                 const solo_sl = &self.slots[solo_si];
                 try self.m.bindPersistentSeq(solo_si);

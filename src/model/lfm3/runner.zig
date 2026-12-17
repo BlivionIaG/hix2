@@ -600,6 +600,7 @@ pub const Runner = struct {
     bat_attn: bool,
     graph_cache: Lfm3GraphCache = .{},
     active_graph: ?*aql_graph.AqlGraph = null,
+    enforce_zero_eager_decode: bool = false,
     batch_n: u32,
     batch_max_ctx: u32,
     is_rdna3: bool = false,
@@ -678,6 +679,7 @@ pub const Runner = struct {
         r.bat_attn = false;
         r.graph_cache = .{};
         r.active_graph = null;
+        r.enforce_zero_eager_decode = false;
         r.batch_n = 0;
         r.batch_max_ctx = 0;
         r.mega_enabled = false;
@@ -1464,11 +1466,24 @@ pub const Runner = struct {
 
         const a8_on = a8SimEnabled();
         if (obs == null and self.mega_enabled and all_rows_one and !a8_on) {
+            if (self.enforce_zero_eager_decode) {
+                const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
+                _ = try mega_sink.resolveServeDecodePath(0, abi.HIX2_LFM3_MEGA_MAX_B);
+            }
             try self.submitMegaDecode(refs, h, &.{}, 0, 0, 1);
             return;
         }
 
+        const is_decode_step = (obs == null) and all_rows_one and !a8_on;
         const use_graph = (obs == null) and (refs.len == 1 and refs[0].rows == 1) and !a8_on;
+        const sink_mode: aql_graph.GraphCaptureMode = if (self.enforce_zero_eager_decode)
+            .strict_zero_eager
+        else
+            .allow_eager_fallback;
+        var graph_sink_opt: ?aql_graph.GraphCaptureSink = if (is_decode_step)
+            try aql_graph.GraphCaptureSink.init(sink_mode, use_graph)
+        else
+            null;
         var graph_entry: ?*Lfm3GraphCache.Entry = null;
         var capturing = false;
         if (use_graph) {
@@ -1491,9 +1506,11 @@ pub const Runner = struct {
                 const pos_arr = [_]u32{r0.start_pos};
                 ent.graph.applyPatches(&pos_arr, &.{0.0});
                 try self.device.replayGraph(self.q, &ent.graph, null);
+                if (graph_sink_opt) |*gs| _ = try gs.markReplayed(&ent.graph, false);
                 return;
             }
             try self.device.beginGraphCapture(self.q, &ent.graph);
+            if (graph_sink_opt) |*gs| gs.markCaptureStart(&ent.graph);
             capturing = true;
             self.active_graph = &ent.graph;
         }
@@ -1544,6 +1561,7 @@ pub const Runner = struct {
             try self.device.endGraphCapture(self.q);
             capturing = false;
             try self.device.replayGraph(self.q, &graph_entry.?.graph, null);
+            if (graph_sink_opt) |*gs| _ = try gs.markReplayed(&graph_entry.?.graph, true);
         }
     }
 

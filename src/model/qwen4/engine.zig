@@ -438,8 +438,12 @@ pub const Qwen4Engine = struct {
         }
         if (std.c.getenv("HIX2_QWEN4_NO_GRAPHS")) |raw| {
             if (std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")) {
+                if (eff_cfg.enforce_zero_eager_decode) return error.EagerDecodeForbidden;
                 eff_cfg.enable_graphs = false;
             }
+        }
+        if (eff_cfg.enforce_zero_eager_decode and !eff_cfg.enable_graphs) {
+            return error.EagerDecodeForbidden;
         }
         if (eff_cfg.steer_file != null and eff_cfg.enable_megakernel) {
             eff_cfg.enable_megakernel = false;
