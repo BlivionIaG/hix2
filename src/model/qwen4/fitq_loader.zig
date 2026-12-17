@@ -834,7 +834,11 @@ pub fn initFromFitqShardedEx(
     const t_open0 = util.nowNs();
     var threaded = std.Io.Threaded.init_single_threaded;
     const io = threaded.io();
-    const verify_tsha = (tp_rank == 0) and (if (std.c.getenv("HIX2_FITQ_VERIFY_SHA256")) |v| std.mem.eql(u8, std.mem.sliceTo(v, 0), "1") else false);
+    const skip_tsha = if (std.c.getenv("HIX2_FITQ_VERIFY_SHA256")) |v|
+        std.mem.eql(u8, std.mem.sliceTo(v, 0), "0")
+    else
+        false;
+    const verify_tsha = (tp_rank == 0) and !skip_tsha;
     var ff = try fitq.FitqFile.open(allocator, io, fitq_path, .{
         .verify_signature = (tp_rank == 0),
         .verify_weights_sha256 = (tp_rank == 0),

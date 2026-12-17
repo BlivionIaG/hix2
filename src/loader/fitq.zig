@@ -817,9 +817,46 @@ pub const FitqFile = struct {
     }
 
     pub fn verifyAllTensorSha256(self: *const FitqFile) !void {
-        for (self.records) |*rec| {
-            try self.verifyTensorSha256(rec);
+        if (self.records.len < 64) {
+            for (self.records) |*rec| {
+                try self.verifyTensorSha256(rec);
+            }
+            return;
         }
+        const n_cpu = std.Thread.getCpuCount() catch 1;
+        const n_threads: usize = @min(@as(usize, 8), @min(n_cpu, self.records.len));
+        if (n_threads <= 1) {
+            for (self.records) |*rec| {
+                try self.verifyTensorSha256(rec);
+            }
+            return;
+        }
+        const Shared = struct {
+            ff: *const FitqFile,
+            next: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+            failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+            fn worker(s: *@This()) void {
+                while (!s.failed.load(.acquire)) {
+                    const idx = s.next.fetchAdd(1, .monotonic);
+                    if (idx >= s.ff.records.len) break;
+                    s.ff.verifyTensorSha256(&s.ff.records[idx]) catch {
+                        s.failed.store(true, .release);
+                        break;
+                    };
+                }
+            }
+        };
+        var shared = Shared{ .ff = self };
+        var handles: [8]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (0..n_threads - 1) |_| {
+            handles[spawned] = std.Thread.spawn(.{}, Shared.worker, .{&shared}) catch break;
+            spawned += 1;
+        }
+        Shared.worker(&shared);
+        for (handles[0..spawned]) |h| h.join();
+        if (shared.failed.load(.acquire)) return error.FitqTensorSha256Mismatch;
     }
 
     pub fn verifyAllPadAndSignBits(self: *const FitqFile) !void {
