@@ -1839,21 +1839,35 @@ pub const MtpRuntime = struct {
                 }
                 if (rr.aux_descs_buf.host_ptr != null) need_sfence = true;
                 if (items[0].target_s_vas) |vas| {
-                    const mode_r: u8 = if (vas[r] == rr.target_s_stage.va)
+                    const is_stage = (vas[r] == rr.target_s_stage.va);
+                    const is_scratch = (vas[r] == rk.scratch.s.va);
+                    const is_cooldown = (items[0].sl_idx < rr.cooldown_s.len and vas[r] == rr.cooldown_s[items[0].sl_idx].va);
+                    const mode_r: u8 = if (is_stage)
                         1
-                    else if (vas[r] == rk.scratch.s.va)
+                    else if (is_scratch)
                         2
-                    else if (items[0].sl_idx < rr.cooldown_s.len and vas[r] == rr.cooldown_s[items[0].sl_idx].va)
+                    else if (is_cooldown)
                         3
-                    else
-                        255;
+                    else blk_g: {
+                        rank_needs_gather[r] = true;
+                        rank_hid_src_vas[r] = rr.target_s_stage.va;
+                        try rr.prepareD2DCopyDescEx(
+                            engine.device,
+                            AUX_DESC_SLOTS + 1,
+                            vas[r],
+                            rr.target_s_stage.va,
+                            items[0].tokens.len * HCH * 2,
+                            false,
+                        );
+                        if (rr.aux_descs_buf.host_ptr != null) need_sfence = true;
+                        break :blk_g 6;
+                    };
                     if (r == 0) {
                         src_mode = mode_r;
                     } else if (mode_r != src_mode) {
                         src_mode = 255;
                     }
-                    if (mode_r == 255) src_is_graphable = false;
-                    rank_hid_src_vas[r] = vas[r];
+                    if (!rank_needs_gather[r]) rank_hid_src_vas[r] = vas[r];
                 } else {
                     rank_hid_src_vas[r] = rr.last_s_mtp.va + @as(u64, items[0].sl_idx) * @as(u64, HCH) * 2;
                 }
@@ -1952,7 +1966,7 @@ pub const MtpRuntime = struct {
             }
         }
         const can_use_graph = canUseMtpGraph(engine.cfg.enable_graphs, mtp_stage_active, src_is_graphable, items, m_tot, engine.cfg.max_chunk);
-        const mtp_graph_eligible = canUseMtpGraph(true, mtp_stage_active, src_is_graphable, items, m_tot, engine.cfg.max_chunk);
+        const mtp_graph_eligible = canUseMtpGraph(true, mtp_stage_active, true, items, m_tot, engine.cfg.max_chunk);
         const sink_mode: aql_graph.GraphCaptureMode = if (engine.cfg.enforce_zero_eager_decode)
             .strict_zero_eager
         else

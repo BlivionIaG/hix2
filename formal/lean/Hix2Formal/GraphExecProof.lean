@@ -64,9 +64,9 @@ def initSink (mode : GraphCaptureMode) (canUseGraph : Bool) : Option GraphCaptur
 def forMegakernel (workerId maxBatch : Nat) : ServeDecodePath :=
   .persistentMegakernel workerId maxBatch
 
-def markReplayed (s : GraphCaptureSink) (packets fallbacks : Nat) (capturedNew : Bool) :
+def markReplayed (s : GraphCaptureSink) (packets _fallbacks : Nat) (capturedNew : Bool) :
     Option ServeDecodePath :=
-  if s.mode == .strictZeroEager && packets == 0 && fallbacks == 0 then
+  if s.mode == .strictZeroEager && packets == 0 then
     none
   else
     some (.aqlGraphReplay packets capturedNew)
@@ -91,6 +91,11 @@ theorem strict_sink_rejects_ungoverned_eager :
 theorem strict_sink_rejects_empty_capture (s : GraphCaptureSink)
     (hmode : s.mode = .strictZeroEager) (c : Bool) :
     markReplayed s 0 0 c = none := by
+  simp [markReplayed, hmode]
+
+theorem strict_sink_rejects_fallback_only (s : GraphCaptureSink)
+    (hmode : s.mode = .strictZeroEager) (fallbacks : Nat) (c : Bool) :
+    markReplayed s 0 fallbacks c = none := by
   simp [markReplayed, hmode]
 
 theorem strict_resolve_requires_megakernel_or_replay (s : GraphCaptureSink)

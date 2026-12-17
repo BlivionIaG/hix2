@@ -27,6 +27,8 @@ pub const KirGraphContract = struct {
     pub const CheckRule = struct {
         name: []const u8,
         rel_path: []const u8,
+        section_start: ?[]const u8 = null,
+        section_end: ?[]const u8 = null,
         required_tokens: []const []const u8,
         forbidden_tokens: []const []const u8 = &.{},
     };
@@ -47,8 +49,38 @@ pub const KirGraphContract = struct {
             },
         },
         .{
-            .name = "serve_enforces_zero_eager_decode",
+            .name = "serve_qwen4_enforces_zero_eager_decode",
             .rel_path = "src/cli/serve.zig",
+            .section_start = "pub fn runQwen4ServeOrLoopback(",
+            .section_end = "pub fn runLfm3Serve(",
+            .required_tokens = &.{
+                ".enforce_zero_eager_decode = true",
+            },
+            .forbidden_tokens = &.{
+                "enable_graphs = false",
+                ".enforce_zero_eager_decode = false",
+                ".enforce_zero_eager_decode = (offload_plan.moe_offload_vram_mb == 0)",
+            },
+        },
+        .{
+            .name = "serve_lfm3_enforces_zero_eager_decode",
+            .rel_path = "src/cli/serve.zig",
+            .section_start = "pub fn runLfm3Serve(",
+            .section_end = "pub fn runInkling2ServeOrLoopback(",
+            .required_tokens = &.{
+                ".enforce_zero_eager_decode = true",
+            },
+            .forbidden_tokens = &.{
+                "enable_graphs = false",
+                ".enforce_zero_eager_decode = false",
+                ".enforce_zero_eager_decode = (offload_plan.moe_offload_vram_mb == 0)",
+            },
+        },
+        .{
+            .name = "serve_inkling2_enforces_zero_eager_decode",
+            .rel_path = "src/cli/serve.zig",
+            .section_start = "pub fn runInkling2ServeOrLoopback(",
+            .section_end = null,
             .required_tokens = &.{
                 ".enforce_zero_eager_decode = true",
             },
@@ -220,8 +252,33 @@ pub fn checkContentAgainstRule(
     rule: KirGraphContract.CheckRule,
     content: []const u8,
 ) !ContractCheck {
+    var slice = content;
+    if (rule.section_start) |start_tok| {
+        const start_idx = std.mem.indexOf(u8, content, start_tok) orelse {
+            return .{
+                .name = rule.name,
+                .path = rule.rel_path,
+                .passed = false,
+                .detail = try std.fmt.allocPrint(allocator, "missing section start token: {s}", .{start_tok}),
+            };
+        };
+        const rest = content[start_idx..];
+        if (rule.section_end) |end_tok| {
+            const end_idx = std.mem.indexOf(u8, rest, end_tok) orelse {
+                return .{
+                    .name = rule.name,
+                    .path = rule.rel_path,
+                    .passed = false,
+                    .detail = try std.fmt.allocPrint(allocator, "missing section end token: {s}", .{end_tok}),
+                };
+            };
+            slice = rest[0..end_idx];
+        } else {
+            slice = rest;
+        }
+    }
     for (rule.required_tokens) |tok| {
-        if (std.mem.indexOf(u8, content, tok) == null) {
+        if (std.mem.indexOf(u8, slice, tok) == null) {
             return .{
                 .name = rule.name,
                 .path = rule.rel_path,
@@ -231,7 +288,7 @@ pub fn checkContentAgainstRule(
         }
     }
     for (rule.forbidden_tokens) |tok| {
-        if (std.mem.indexOf(u8, content, tok) != null) {
+        if (std.mem.indexOf(u8, slice, tok) != null) {
             return .{
                 .name = rule.name,
                 .path = rule.rel_path,
@@ -309,4 +366,15 @@ test "KirGraphContract accepts compliant snippets and rejects forbidden eager fa
     const bad_eager = try checkContentAgainstRule(std.testing.allocator, rule, ".enable_graphs = false, .enforce_zero_eager_decode = true");
     defer std.testing.allocator.free(bad_eager.detail);
     try std.testing.expect(!bad_eager.passed);
+
+    // Deleting the LFM3 initializer must fail serve_lfm3_enforces_zero_eager_decode even when Qwen4/Inkling2 keep theirs.
+    const lfm3_rule = KirGraphContract.RULES[2];
+    const serve_missing_lfm3 =
+        \\pub fn runQwen4ServeOrLoopback() void { .enforce_zero_eager_decode = true; }
+        \\pub fn runLfm3Serve() void { .enable_graphs = true; }
+        \\pub fn runInkling2ServeOrLoopback() void { .enforce_zero_eager_decode = true; }
+    ;
+    const bad_lfm3 = try checkContentAgainstRule(std.testing.allocator, lfm3_rule, serve_missing_lfm3);
+    defer std.testing.allocator.free(bad_lfm3.detail);
+    try std.testing.expect(!bad_lfm3.passed);
 }

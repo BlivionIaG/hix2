@@ -214,7 +214,8 @@ pub const Vision = struct {
     }
 
     pub fn deinit(self: *Vision) void {
-        self.vit_graph_cache.deinit();
+        const drained = if (self.ops.sync()) |_| true else |_| false;
+        if (drained) self.vit_graph_cache.deinit();
     }
 
     /// Embeddings [frames * grid_h * grid_w / 4, 2048] f16 for `pixels` ([frames * grid_h * grid_w, 1536] f16, merge-block
@@ -266,7 +267,7 @@ pub const Vision = struct {
         try self.device.submitKernel(self.q, self.k.resize_v, .{ (out_w * out_h + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&vv), null);
     }
 
-    fn encodeNv12ImageImpl(self: *Vision, src: Source, width: u32, height: u32, grid: image_prep.Size, sync_end: bool) !u64 {
+    fn encodeNv12ImageImpl(self: *Vision, src: Source, width: u32, height: u32, grid: image_prep.Size, sync_end: bool, done_sig: ?*hal.Signal) !u64 {
         const nv = src.nv12;
         const grid_h = grid.h / patch;
         const grid_w = grid.w / patch;
@@ -286,23 +287,28 @@ pub const Vision = struct {
         const ent = try self.vit_graph_cache.acquire(self.allocator, self.device, self.q.dev_idx, key, &hit);
         if (hit) {
             ent.graph.applyVisionPatches(&.{.{ .y_va = nv.y_va, .uv_va = nv.uv_va }});
-            try self.device.replayGraph(self.q, &ent.graph, null);
+            try self.device.replayGraph(self.q, &ent.graph, done_sig);
             if (sync_end) try self.ops.sync();
             return self.out;
         }
-        try self.device.beginGraphCapture(self.q, &ent.graph);
-        self.active_capture = &ent.graph;
+        var capture_started = false;
+        var capture_finished = false;
         errdefer {
             self.active_capture = null;
-            self.device.endGraphCapture(self.q) catch {};
-            self.vit_graph_cache.invalidate(ent);
+            if (capture_started) self.device.endGraphCapture(self.q) catch {};
+            if (!capture_finished) self.vit_graph_cache.invalidate(ent);
         }
+        try self.device.beginGraphCapture(self.q, &ent.graph);
+        capture_started = true;
+        self.active_capture = &ent.graph;
         try self.stageFrameForSlot(.{ .src = src, .width = width, .height = height }, grid, 0, 0);
         _ = try self.encodeStagedImpl(grid_h, grid_w, 1, null, false);
         self.active_capture = null;
         try self.device.endGraphCapture(self.q);
+        capture_started = false;
+        capture_finished = true;
         ent.graph.applyVisionPatches(&.{.{ .y_va = nv.y_va, .uv_va = nv.uv_va }});
-        try self.device.replayGraph(self.q, &ent.graph, null);
+        try self.device.replayGraph(self.q, &ent.graph, done_sig);
         if (sync_end) try self.ops.sync();
         return self.out;
     }
@@ -310,7 +316,7 @@ pub const Vision = struct {
     /// One image: the frame fills both temporal slots.
     pub fn encodeImage(self: *Vision, src: Source, width: u32, height: u32, grid: image_prep.Size) !u64 {
         switch (src) {
-            .nv12 => return self.encodeNv12ImageImpl(src, width, height, grid, true),
+            .nv12 => return self.encodeNv12ImageImpl(src, width, height, grid, true, null),
             .rgb => {
                 try self.stageFrame(.{ .src = src, .width = width, .height = height }, grid, 0);
                 return self.encodeStagedImpl(grid.h / patch, grid.w / patch, 1, null, true);
@@ -320,11 +326,18 @@ pub const Vision = struct {
 
     /// Async image encode on the shared AQL queue (caller continues queueing on `self.q`).
     pub fn encodeImageAsync(self: *Vision, src: Source, width: u32, height: u32, grid: image_prep.Size) !u64 {
+        return self.encodeImageAsyncWithSig(src, width, height, grid, null);
+    }
+
+    /// Async image encode that optionally attaches a hardware completion signal directly to replay/queue end.
+    pub fn encodeImageAsyncWithSig(self: *Vision, src: Source, width: u32, height: u32, grid: image_prep.Size, done_sig: ?*hal.Signal) !u64 {
         switch (src) {
-            .nv12 => return self.encodeNv12ImageImpl(src, width, height, grid, false),
+            .nv12 => return self.encodeNv12ImageImpl(src, width, height, grid, false, done_sig),
             .rgb => {
                 try self.stageFrame(.{ .src = src, .width = width, .height = height }, grid, 0);
-                return self.encodeStagedImpl(grid.h / patch, grid.w / patch, 1, null, false);
+                const out_va = try self.encodeStagedImpl(grid.h / patch, grid.w / patch, 1, null, false);
+                if (done_sig) |sig| try self.device.submitBarrier(self.q, &.{}, sig);
+                return out_va;
             },
         }
     }

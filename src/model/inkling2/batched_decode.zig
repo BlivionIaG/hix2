@@ -1327,15 +1327,11 @@ fn runBatchedDecodeStepCore(
     }
     const use_split_graphs = use_graphs and any_pager;
     const use_mono_graphs = use_graphs and !any_pager;
-    const graph_eligible = (B_usize <= 32);
-    const sink_mode: aql_graph.GraphCaptureMode = if (workspaces[0].enforce_zero_eager_decode and graph_eligible)
+    const sink_mode: aql_graph.GraphCaptureMode = if (workspaces[0].enforce_zero_eager_decode)
         .strict_zero_eager
     else
         .allow_eager_fallback;
-    var graph_sink_opt: ?aql_graph.GraphCaptureSink = if (graph_eligible)
-        try aql_graph.GraphCaptureSink.init(sink_mode, use_graphs)
-    else
-        null;
+    var graph_sink_opt: ?aql_graph.GraphCaptureSink = try aql_graph.GraphCaptureSink.init(sink_mode, use_graphs);
 
     var tp_entries: [8]*BatchedGraphEntry = undefined;
     var split_plans: [8]?*BatchedSplitGraphCache.Plan = @splat(null);
@@ -1597,6 +1593,7 @@ fn runBatchedDecodeStepCore(
                         try endAndReplayBatchedSplitSeg(w, models, queues, &tp_capturing, &submitted_work, &active_split_graphs, null);
                     }
                 } else {
+                    if (sink_mode == .strict_zero_eager) return error.EagerDecodeForbidden;
                     var sub_start: usize = 0;
                     while (sub_start < B_usize) {
                         if (sub_start > 0) {
@@ -1756,6 +1753,7 @@ fn runBatchedDecodeStepCore(
                         try submitBatchedMoeWeightedSum(m, ws, queues[r], k, B);
                     }
                 } else {
+                    if (sink_mode == .strict_zero_eager) return error.EagerDecodeForbidden;
                     var sub_start: usize = 0;
                     while (sub_start < B_usize) {
                         if (sub_start > 0) {

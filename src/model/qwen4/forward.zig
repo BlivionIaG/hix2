@@ -6626,7 +6626,14 @@ fn forwardBatchImpl(
 
     const can_use_graph = canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const use_split_graph = can_use_graph and (self.w.expert_pager != null);
-    const graph_eligible = canUseForwardGraph(true, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
+    var has_decode_item = false;
+    for (items) |it| {
+        if (it.is_decode) {
+            has_decode_item = true;
+            break;
+        }
+    }
+    const graph_eligible = canUseForwardGraph(true, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio) or has_decode_item;
     const sink_mode: aql_graph.GraphCaptureMode = if (self.cfg.enforce_zero_eager_decode)
         .strict_zero_eager
     else
@@ -7251,6 +7258,7 @@ fn forwardBatchImpl(
                     try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, false, active_graphs[0], steer_ctx, io_slot);
                     try finishCapturedGraphs(self, w, &active_capture, &tp_capturing, &submitted_work, &active_graphs, patch_data, .none, false);
                 } else {
+                    if (sink_mode == .strict_zero_eager) return error.EagerDecodeForbidden;
                     for (0..w) |r| submitted_work[r] = true;
                     next_hc_ready = try finishLayerMoePostRouter(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, false, null, steer_ctx, io_slot, &post_state, paged_res);
                     try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, false, null, steer_ctx, io_slot);

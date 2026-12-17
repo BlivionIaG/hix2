@@ -144,6 +144,7 @@ pub const Qwen4Engine = struct {
     prof_mem_sync_countdown: u32 = 0,
     hc_hybrid_enabled: bool = true,
     hc_up_shard_enabled: bool = false,
+    strict_prefer_prefill_next: bool = false,
 
     pub const MEGA_SUPPORTS_TP: bool =
         @hasDecl(megakernel, "SUPPORTS_TP") or
@@ -2866,6 +2867,7 @@ pub const Qwen4Engine = struct {
 
         for (self.slots) |*sl| {
             if (!sl.in_use or sl.processed_pos < sl.prompt_len) continue;
+            if (self.cfg.enforce_zero_eager_decode and n_cand >= types.GRAPH_MAX_BATCH) break;
             if (budget < 1) break;
             self.batch_cands[n_cand] = .{
                 .slot_idx = sl.slot_idx,
@@ -2880,7 +2882,7 @@ pub const Qwen4Engine = struct {
             n_cand += 1;
             budget -= 1;
         }
-        const n_decode = n_cand;
+        var n_decode = n_cand;
         if (n_decode > 0) {
             const prefill_cap: usize = if (self.mixed_prefill_override > 0)
                 @as(usize, self.mixed_prefill_override)
@@ -2931,6 +2933,23 @@ pub const Qwen4Engine = struct {
         }
 
         if (n_cand == 0) return false;
+
+        const strict_bg_dec: usize = n_decode;
+        if (self.cfg.enforce_zero_eager_decode and n_decode > 0 and pf_toks_this_step > 0) {
+            if (!self.strict_prefer_prefill_next) {
+                n_cand = n_decode;
+                pf_toks_this_step = 0;
+                self.strict_prefer_prefill_next = true;
+            } else {
+                const pf_cands = n_cand - n_decode;
+                std.mem.copyForwards(types.StepCandidate, self.batch_cands[0..pf_cands], self.batch_cands[n_decode..n_cand]);
+                n_cand = pf_cands;
+                n_decode = 0;
+                self.strict_prefer_prefill_next = false;
+            }
+        } else {
+            self.strict_prefer_prefill_next = false;
+        }
 
         if (self.dflash2) |*df| {
             if (n_decode == 1 and pf_toks_this_step == 0) {
@@ -2987,6 +3006,7 @@ pub const Qwen4Engine = struct {
                 .tokens = toks,
                 .pos_start = c.pos_start,
                 .do_sample = c.do_sample,
+                .is_decode = c.is_decode,
                 .sampling = c.sampling,
             };
             self.batch_cands[n_batch] = c;
@@ -3034,7 +3054,7 @@ pub const Qwen4Engine = struct {
         const step_ns: i128 = (@as(i128, ts1.sec) - @as(i128, ts0.sec)) * 1_000_000_000 +
             (@as(i128, ts1.nsec) - @as(i128, ts0.nsec));
         if (step_ns > 0 and !(n_decode > 0 and had_inflight_prefill)) {
-            self.mixed_policy.observeStep(n_decode, pf_toks_this_step, @as(f64, @floatFromInt(step_ns)) / 1.0e6);
+            self.mixed_policy.observeStep(strict_bg_dec, pf_toks_this_step, @as(f64, @floatFromInt(step_ns)) / 1.0e6);
         }
 
         for (self.batch_cands[0..n_batch], 0..) |c, bi| {

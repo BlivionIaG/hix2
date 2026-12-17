@@ -820,17 +820,22 @@ pub const Qwen4Vision = struct {
                     try self.device.replayGraph(self.q, &ent.graph, null);
                     return self.out_emb;
                 }
-                try self.device.beginGraphCapture(self.q, &ent.graph);
-                self.active_capture = &ent.graph;
+                var capture_started = false;
+                var capture_finished = false;
                 errdefer {
                     self.active_capture = null;
-                    self.device.endGraphCapture(self.q) catch {};
-                    self.vit_graph_cache.invalidate(ent);
+                    if (capture_started) self.device.endGraphCapture(self.q) catch {};
+                    if (!capture_finished) self.vit_graph_cache.invalidate(ent);
                 }
+                try self.device.beginGraphCapture(self.q, &ent.graph);
+                capture_started = true;
+                self.active_capture = &ent.graph;
                 try self.stageImage(src, width, height, grid);
                 _ = try self.encodePatchesAsync(null, grid_h, grid_w, .{});
                 self.active_capture = null;
                 try self.device.endGraphCapture(self.q);
+                capture_started = false;
+                capture_finished = true;
                 ent.graph.applyVisionPatches(&.{.{ .y_va = nv.y, .uv_va = nv.uv }});
                 try self.device.replayGraph(self.q, &ent.graph, null);
                 return self.out_emb;

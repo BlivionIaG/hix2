@@ -366,8 +366,9 @@ pub const Lfm3Engine = struct {
         } else if (img.jpeg_bytes) |jb| blk: {
             const j = try self.submitVcn(0, jb);
             const fa = try self.finishVcn(j);
-            const va = try vis.encodeImageAsync(fa.src, fa.width, fa.height, grid);
-            try self.markVcnSlotGpuBusy(0);
+            const slot_sig = self.vcn_pool.?.slotDoneSignal(0);
+            const va = try vis.encodeImageAsyncWithSig(fa.src, fa.width, fa.height, grid, slot_sig);
+            self.vcn_pool.?.noteSlotGpuSubmitted(0);
             break :blk va;
         } else try vis.encodeImageAsync(.{ .rgb = img.rgb }, img.width, img.height, grid);
         try self.copyBytes(sl.img_emb.va + @as(u64, run.emb_off) * vision_mod.out_dim * 2, out_va, @as(usize, run.len) * vision_mod.out_dim * 2);
@@ -763,7 +764,12 @@ pub const Lfm3Engine = struct {
                 }
             }
 
-            try self.rn.forwardBatchAsync(refs[0..n_refs], self.h.va, null);
+            if (self.rn.enforce_zero_eager_decode and pf_opt != null and n > 0) {
+                try self.rn.forwardBatchAsync(refs[0..n], self.h.va, null);
+                try self.rn.forwardBatchAsync(refs[n .. n + 1], self.h.va + @as(u64, n) * C.hidden * 2, null);
+            } else {
+                try self.rn.forwardBatchAsync(refs[0..n_refs], self.h.va, null);
+            }
 
             var synced = false;
             const pf_sample_cpu = if (pf_opt) |pf| pf_want_tok and !slotIsSpeaking(pf) else false;

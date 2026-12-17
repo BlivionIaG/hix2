@@ -898,11 +898,14 @@ pub const VisionModel = struct {
             try self.device.replayGraph(vit_q, &ent.graph, done_sig);
             return;
         }
-        try self.device.beginGraphCapture(vit_q, &ent.graph);
+        var capture_started = false;
+        var capture_finished = false;
         errdefer {
-            self.device.endGraphCapture(vit_q) catch {};
-            self.nv12_graph_cache.invalidate(ent);
+            if (capture_started) self.device.endGraphCapture(vit_q) catch {};
+            if (!capture_finished) self.nv12_graph_cache.invalidate(ent);
         }
+        try self.device.beginGraphCapture(vit_q, &ent.graph);
+        capture_started = true;
         try self.packNv12ToCellsAsync(
             vit_q,
             k,
@@ -922,6 +925,8 @@ pub const VisionModel = struct {
         try ent.graph.recordPatch(0, @offsetOf(abi.Hix2VitNv12ToCellsArgs, "uv_va"), .uv_va_u64);
         try self.encodeDeviceAsync(vit_q, k, plan, null);
         try self.device.endGraphCapture(vit_q);
+        capture_started = false;
+        capture_finished = true;
         ent.graph.applyVisionPatches(&.{.{ .y_va = frame.y_va, .uv_va = frame.uv_va }});
         try self.device.replayGraph(vit_q, &ent.graph, done_sig);
     }

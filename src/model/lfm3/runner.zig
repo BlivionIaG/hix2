@@ -837,15 +837,18 @@ pub const Runner = struct {
     }
 
     pub fn deinit(self: *Runner) void {
-        if (self.mega_io_buf) |b| {
-            self.device.freeMem(b);
-            self.mega_io_buf = null;
-        }
+        const drained = if (self.sync()) |_| true else |_| false;
         if (self.a8_scratch.len > 0) {
             self.allocator.free(self.a8_scratch);
             self.a8_scratch = &.{};
         }
-        self.graph_cache.deinit();
+        if (drained) {
+            if (self.mega_io_buf) |b| {
+                self.device.freeMem(b);
+                self.mega_io_buf = null;
+            }
+            self.graph_cache.deinit();
+        }
     }
 
     pub fn sync(self: *Runner) !void {
@@ -1475,6 +1478,19 @@ pub const Runner = struct {
         }
 
         const is_decode_step = (obs == null) and all_rows_one and !a8_on;
+        if (self.enforce_zero_eager_decode and obs == null and !a8_on) {
+            if (all_rows_one and refs.len > 1) {
+                for (0..refs.len) |i| {
+                    try self.forwardBatchAsync(refs[i .. i + 1], h + @as(u64, i) * C.hidden * 2, null);
+                }
+                return;
+            }
+            if (!all_rows_one) {
+                for (refs) |r| {
+                    if (r.rows == 1) return error.EagerDecodeForbidden;
+                }
+            }
+        }
         const use_graph = (obs == null) and (refs.len == 1 and refs[0].rows == 1) and !a8_on;
         const sink_mode: aql_graph.GraphCaptureMode = if (self.enforce_zero_eager_decode)
             .strict_zero_eager

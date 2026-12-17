@@ -2114,6 +2114,7 @@ pub const BatchSeqItem = struct {
     tokens: []const u32,
     pos_start: u32,
     do_sample: bool,
+    is_decode: bool = false,
     sampling: api.SamplingParams = .{},
 };
 
