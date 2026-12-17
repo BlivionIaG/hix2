@@ -679,6 +679,7 @@ const QueueCtx = struct {
     kernel_trace: ?*hal.KernelTraceBuf = null,
     link_hold_depth: u32 = 0,
     link_hold_mode: LinkHoldMode = .none,
+    capture_link_hold_depth: u32 = 0,
 };
 
 const LoadedModule = struct {
@@ -1719,6 +1720,7 @@ pub const KfdAql = struct {
         const q = &(self.queues.items[q_handle.idx] orelse return error.InvalidGpu);
         std.debug.assert(q.capture_graph == null);
         graph.reset();
+        q.capture_link_hold_depth = 0;
         q.capture_graph = graph;
     }
 
@@ -1726,6 +1728,10 @@ pub const KfdAql = struct {
         const self = fromCtx(ctx);
         if (q_handle.idx >= self.queues.items.len) return error.InvalidGpu;
         const q = &(self.queues.items[q_handle.idx] orelse return error.InvalidGpu);
+        if (q.capture_link_hold_depth > 0) {
+            q.capture_link_hold_depth = 0;
+            if (q.capture_graph) |g| g.reset();
+        }
         q.capture_graph = null;
     }
 
@@ -1801,17 +1807,19 @@ pub const KfdAql = struct {
                     }
                 }
             } else if (patch_matched) {
-                const p_sig = phase_patches[patch_i].signal;
-                if (p_sig.host_ptr) |hp| {
-                    @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(hp))), 1, .release);
-                }
-                hdr &= ~(@as(u16, 3) << HSA_PACKET_HEADER_SCRELEASE_SHIFT);
-                hdr |= HSA_FENCE_SCOPE_AGENT << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
-                ring_pkts[slot].completion_signal = p_sig.handle_va;
-                if (kt_opt) |kt| {
-                    if (pkt_type == HSA_PACKET_TYPE_KERNEL_DISPATCH and kt.len < kt.entries.len) {
-                        kt.entries[kt.len] = .{ .symbol_ptr = ring_pkts[slot].kernel_object, .sig = p_sig.* };
-                        kt.len += 1;
+                if (ring_pkts[slot].completion_signal == 0) {
+                    const p_sig = phase_patches[patch_i].signal;
+                    if (p_sig.host_ptr) |hp| {
+                        @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(hp))), 1, .release);
+                    }
+                    hdr &= ~(@as(u16, 3) << HSA_PACKET_HEADER_SCRELEASE_SHIFT);
+                    hdr |= HSA_FENCE_SCOPE_AGENT << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
+                    ring_pkts[slot].completion_signal = p_sig.handle_va;
+                    if (kt_opt) |kt| {
+                        if (pkt_type == HSA_PACKET_TYPE_KERNEL_DISPATCH and kt.len < kt.entries.len) {
+                            kt.entries[kt.len] = .{ .symbol_ptr = ring_pkts[slot].kernel_object, .sig = p_sig.* };
+                            kt.len += 1;
+                        }
                     }
                 }
                 patch_i += 1;
@@ -1847,6 +1855,9 @@ pub const KfdAql = struct {
             @atomicStore(u16, &bpkt.header, b_hdr, .release);
         }
 
+        if (graph.has_link_gate) {
+            self.devs[q.dev_idx].link_gate_ever_held.store(true, .release);
+        }
         q.write_idx += @intCast(total_pkts);
         flushQueuePtr(q);
     }
@@ -2852,7 +2863,7 @@ pub const KfdAql = struct {
         const self = fromCtx(ctx);
         if (q_handle.idx >= self.queues.items.len) return error.InvalidGpu;
         const q = &(self.queues.items[q_handle.idx] orelse return error.InvalidGpu);
-        if (q.capture_graph != null or !self.sdma_enabled) return;
+        if (!self.sdma_enabled) return;
 
         const d = &self.devs[q.dev_idx];
         if (d.link_gate_sig == null) {
@@ -2861,6 +2872,44 @@ pub const KfdAql = struct {
             _ = try self.ensureLinkGateSignalInternal(q.dev_idx);
         }
         const gs = d.link_gate_sig orelse return;
+
+        if (q.capture_graph) |g| {
+            if (hold) {
+                if (q.capture_link_hold_depth > 0) {
+                    q.capture_link_hold_depth += 1;
+                    return;
+                }
+                var raw: hal.RawAqlPacket = undefined;
+                const pkt: *AqlBarrierPacket = @ptrCast(@alignCast(&raw));
+                pkt.reserved0 = 0;
+                pkt.reserved1 = 0;
+                pkt.reserved2 = 0;
+                for (0..5) |i| pkt.dep_signal[i] = 0;
+                pkt.completion_signal = gs.handle_va;
+                pkt.header = buildBarrierHeader(.{ .barrier = true, .acquire = .none, .release = .none }, .none, .none);
+                g.packets.append(g.allocator, raw) catch return error.OutOfMemory;
+                g.last_is_barrier_safe = false;
+                g.has_link_gate = true;
+                q.capture_link_hold_depth = 1;
+                return;
+            }
+            if (q.capture_link_hold_depth == 0) return;
+            q.capture_link_hold_depth -= 1;
+            if (q.capture_link_hold_depth > 0) return;
+            var raw: hal.RawAqlPacket = undefined;
+            const pkt: *AqlBarrierPacket = @ptrCast(@alignCast(&raw));
+            pkt.reserved0 = 0;
+            pkt.reserved1 = 0;
+            pkt.reserved2 = 0;
+            for (0..5) |i| pkt.dep_signal[i] = 0;
+            pkt.completion_signal = gs.handle_va;
+            pkt.header = buildBarrierHeader(.{ .barrier = true, .acquire = .none, .release = .none }, .none, .none);
+            g.packets.append(g.allocator, raw) catch return error.OutOfMemory;
+            // Keep last_is_barrier_safe=false so replayGraphPhases appends a separate trailing
+            // barrier for its completion signal instead of overwriting gs.handle_va.
+            g.last_is_barrier_safe = false;
+            return;
+        }
 
         d.link_gate_mu.lock();
         defer d.link_gate_mu.unlock();
@@ -2902,6 +2951,12 @@ pub const KfdAql = struct {
                 .flush_doorbell = true,
             }) catch |err| {
                 d.link_gate_owner_q = null;
+                if (gs.host_ptr) |hp| {
+                    const cur = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(hp))), .acquire);
+                    if ((cur & 1) != 0) {
+                        _ = @atomicRmw(i64, @as(*i64, @ptrCast(@volatileCast(hp))), .Sub, 1, .release);
+                    }
+                }
                 return err;
             };
             d.link_gate_owner_q = null;

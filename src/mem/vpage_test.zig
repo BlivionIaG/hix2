@@ -278,5 +278,30 @@ pub fn runTestVPage(
             return error.VerificationFailed;
         }
         try out.print("[PASS] vpage_link_gate_parity (held=0x{x} released=0x{x}): odd_then_even=true\n", .{ v_held, v_rel });
+
+        // Also verify AQL-captured hold+release brackets replay cleanly with delta = -2 (even -> even).
+        var gate_g = try hal.AqlGraph.init(allocator, device, 0, 4096);
+        defer gate_g.deinit();
+        try device.beginGraphCapture(q_compute, &gate_g);
+        try device.linkHold(q_compute, true);
+        try device.linkHold(q_compute, false);
+        try device.endGraphCapture(q_compute);
+        if (!gate_g.has_link_gate or gate_g.last_is_barrier_safe or gate_g.packets.items.len != 2) {
+            try out.print("[FAIL] vpage_link_gate_graph_replay capture state (has={} safe={} pkts={d})\n", .{
+                gate_g.has_link_gate,
+                gate_g.last_is_barrier_safe,
+                gate_g.packets.items.len,
+            });
+            return error.VerificationFailed;
+        }
+        const v_before = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(hp))), .acquire);
+        try device.replayGraph(q_compute, &gate_g, sig);
+        try device.waitSignal(q_compute, sig, 5_000_000_000);
+        const v_after = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(hp))), .acquire);
+        if ((v_after & 1) != 0 or v_after != v_before - 2) {
+            try out.print("[FAIL] vpage_link_gate_graph_replay (before=0x{x} after=0x{x})\n", .{ v_before, v_after });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] vpage_link_gate_graph_replay (before=0x{x} after=0x{x}): delta_m2=true\n", .{ v_before, v_after });
     }
 }
