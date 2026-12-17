@@ -2888,7 +2888,7 @@ pub const Qwen4Engine = struct {
                 @as(usize, self.mixed_prefill_override)
             else
                 self.mixed_policy.prefillBudget(n_decode);
-            budget = @min(budget, prefill_cap);
+            budget = @min(budget, if (self.cfg.enforce_zero_eager_decode) @min(prefill_cap, @as(usize, 128)) else prefill_cap);
         }
 
         var has_mm_prefill = false;
@@ -3030,7 +3030,7 @@ pub const Qwen4Engine = struct {
             }
             break :blk false;
         } else false;
-        const pure_prefill_mid = (n_decode == 0 and pf_toks_this_step > 0 and need_mtp_sync and self.dflash2 == null and blk: {
+        const pure_prefill_mid = (strict_bg_dec == 0 and pf_toks_this_step > 0 and need_mtp_sync and self.dflash2 == null and blk: {
             for (self.batch_cands[0..n_batch]) |c| {
                 if (c.is_last or c.do_sample) break :blk false;
             }
@@ -3048,13 +3048,6 @@ pub const Qwen4Engine = struct {
         self.dflash2_capture_active = false;
         if (n_decode > 0 and pf_toks_this_step > 0) {
             self.total_ragged_steps += 1;
-        }
-        var ts1: std.os.linux.timespec = undefined;
-        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts1);
-        const step_ns: i128 = (@as(i128, ts1.sec) - @as(i128, ts0.sec)) * 1_000_000_000 +
-            (@as(i128, ts1.nsec) - @as(i128, ts0.nsec));
-        if (step_ns > 0 and !(n_decode > 0 and had_inflight_prefill)) {
-            self.mixed_policy.observeStep(strict_bg_dec, pf_toks_this_step, @as(f64, @floatFromInt(step_ns)) / 1.0e6);
         }
 
         for (self.batch_cands[0..n_batch], 0..) |c, bi| {
@@ -3109,6 +3102,13 @@ pub const Qwen4Engine = struct {
             if (self.mtp) |*mt| {
                 try mt.syncBatchStep(self, self.batch_cands[0..n_batch]);
             }
+        }
+        var ts1: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts1);
+        const step_ns: i128 = (@as(i128, ts1.sec) - @as(i128, ts0.sec)) * 1_000_000_000 +
+            (@as(i128, ts1.nsec) - @as(i128, ts0.nsec));
+        if (step_ns > 0 and !(n_decode > 0 and had_inflight_prefill)) {
+            self.mixed_policy.observeStep(strict_bg_dec, pf_toks_this_step, @as(f64, @floatFromInt(step_ns)) / 1.0e6);
         }
         self.finishStepTelemetry();
         return true;
