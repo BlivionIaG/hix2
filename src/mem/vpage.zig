@@ -69,9 +69,9 @@ pub const PoolConfig = struct {
     num_vram_slots: usize,
     max_vram_slots: usize = 0,
     num_ram_slots: usize,
-    protected_ratio_pct: u8 = 75,
-    promote_threshold: u8 = 2,
-    aging_interval: u32 = 4096,
+    protected_ratio_pct: u8 = 25,
+    promote_threshold: u8 = 4,
+    aging_interval: u32 = 2048,
     disk_fd: ?linux.fd_t = null,
     vram_kind: hal.MemKind = .device_cached,
     external_vram: bool = false,
@@ -699,7 +699,7 @@ pub const VirtualPagePool = struct {
             }
             return;
         }
-        if (seg == .probationary and !is_scan and self.prob_head != slot) {
+        if (seg == .probationary and self.prob_head != slot) {
             self.slruUnlink(slot);
             self.slruInsertHead(slot, .probationary);
         }
@@ -1547,7 +1547,8 @@ pub const VirtualPagePool = struct {
                 try self.waitPageTransfer(pid);
             }
         }
-        try self.stageMissingFromDiskBatch(page_ids, true);
+        // Speculative lookahead only promotes pages already resident in host RAM so it
+        // never stalls the forward thread with synchronous disk pread() + RAM eviction.
 
         self.scratch_miss_pids.clearRetainingCapacity();
         self.scratch_miss_descs.clearRetainingCapacity();

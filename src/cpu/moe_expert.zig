@@ -302,6 +302,7 @@ pub const ColdKFirstWorkspace = struct {
     hidden: usize,
     inter: usize,
     x13_i8: []i8,
+    x13_sc: []f32,
     tmp_f32: []f32,
     gu_f32: []f32,
     act_f16: []u16,
@@ -309,23 +310,27 @@ pub const ColdKFirstWorkspace = struct {
     x2_sc: []f32,
 
     pub fn init(allocator: std.mem.Allocator, max_cold: usize, hidden: usize, inter: usize) !ColdKFirstWorkspace {
-        const x13_i8 = try allocator.alloc(i8, hidden);
+        const cap_cold = @max(max_cold, 1);
+        const x13_i8 = try allocator.alloc(i8, cap_cold * hidden);
         errdefer allocator.free(x13_i8);
+        const x13_sc = try allocator.alloc(f32, cap_cold);
+        errdefer allocator.free(x13_sc);
         const tmp_f32 = try allocator.alloc(f32, @max(hidden, inter));
         errdefer allocator.free(tmp_f32);
-        const gu_f32 = try allocator.alloc(f32, max_cold * 2 * inter);
+        const gu_f32 = try allocator.alloc(f32, cap_cold * 2 * inter);
         errdefer allocator.free(gu_f32);
         const act_f16 = try allocator.alloc(u16, inter);
         errdefer allocator.free(act_f16);
-        const x2_i8 = try allocator.alloc(i8, max_cold * inter);
+        const x2_i8 = try allocator.alloc(i8, cap_cold * inter);
         errdefer allocator.free(x2_i8);
-        const x2_sc = try allocator.alloc(f32, max_cold);
+        const x2_sc = try allocator.alloc(f32, cap_cold);
         return .{
             .allocator = allocator,
             .max_cold = max_cold,
             .hidden = hidden,
             .inter = inter,
             .x13_i8 = x13_i8,
+            .x13_sc = x13_sc,
             .tmp_f32 = tmp_f32,
             .gu_f32 = gu_f32,
             .act_f16 = act_f16,
@@ -340,6 +345,7 @@ pub const ColdKFirstWorkspace = struct {
         self.allocator.free(self.act_f16);
         self.allocator.free(self.gu_f32);
         self.allocator.free(self.tmp_f32);
+        self.allocator.free(self.x13_sc);
         self.allocator.free(self.x13_i8);
     }
 };
@@ -432,7 +438,7 @@ pub fn computeColdExpertsHi2V5KFirst(
 
     const d13_0 = specs[0].d13;
     const ics13_0: ?[*]const u16 = if (d13_0.inv_col_scale_va != 0) @ptrFromInt(d13_0.inv_col_scale_va) else null;
-    const x13_sc = rotFwhtQuantI8Global(
+    ws.x13_sc[0] = rotFwhtQuantI8Global(
         vt,
         x_f16,
         ics13_0,
@@ -443,12 +449,37 @@ pub fn computeColdExpertsHi2V5KFirst(
         ws.x13_i8.ptr,
         ws.tmp_f32,
     );
+    var x13_slot_idx: [16]usize = @splat(0);
+    for (1..n_cold) |ci| {
+        const d13_i = specs[ci].d13;
+        if (d13_i.inv_col_scale_va == d13_0.inv_col_scale_va and
+            d13_i.col_off == d13_0.col_off and
+            d13_i.rot_in == d13_0.rot_in)
+        {
+            x13_slot_idx[ci] = 0;
+        } else {
+            const ics_i: ?[*]const u16 = if (d13_i.inv_col_scale_va != 0) @ptrFromInt(d13_i.inv_col_scale_va) else null;
+            ws.x13_sc[ci] = rotFwhtQuantI8Global(
+                vt,
+                x_f16,
+                ics_i,
+                hidden,
+                d13_i.rot_in,
+                d13_i.col_off,
+                kir.SEED_COL,
+                ws.x13_i8.ptr + ci * hidden,
+                ws.tmp_f32,
+            );
+            x13_slot_idx[ci] = ci;
+        }
+    }
 
     const blks13: usize = (2 * inter + 63) / 64;
     const Ctx13 = struct {
         vt: *const KernelVTable,
-        x_i8: [*]const i8,
-        x_sc: f32,
+        x_i8_base: [*]const i8,
+        x_sc: []const f32,
+        x_idx: []const usize,
         specs: []const ColdKFirstExpertSpec,
         gu_f32: [*]f32,
         blks_per_exp: usize,
@@ -463,9 +494,10 @@ pub fn computeColdExpertsHi2V5KFirst(
                 const b_lo = pos % ctx.blks_per_exp;
                 const b_hi = @min(ctx.blks_per_exp, b_lo + (end - pos));
                 const d = &ctx.specs[ci].d13;
+                const xi = ctx.x_idx[ci];
                 ctx.vt.hi2_v5_kfirst_gemv_i8_rows(
-                    ctx.x_i8,
-                    ctx.x_sc,
+                    ctx.x_i8_base + xi * ctx.k_cols,
+                    ctx.x_sc[xi],
                     @ptrFromInt(d.codes_va),
                     @ptrFromInt(d.block_off_va),
                     @ptrFromInt(d.block_nbits_va),
@@ -487,8 +519,9 @@ pub fn computeColdExpertsHi2V5KFirst(
     }.run;
     pool.parallelFor(n_cold * blks13, 2, Ctx13{
         .vt = vt,
-        .x_i8 = ws.x13_i8.ptr,
-        .x_sc = x13_sc,
+        .x_i8_base = ws.x13_i8.ptr,
+        .x_sc = ws.x13_sc[0..n_cold],
+        .x_idx = x13_slot_idx[0..n_cold],
         .specs = specs,
         .gu_f32 = ws.gu_f32.ptr,
         .blks_per_exp = blks13,

@@ -323,7 +323,7 @@ pub fn ExpertPager(comptime Format: type) type {
                     .metas = &.{},
                     .cached_slot_va = cached_va,
                     .page_bytes = page_bytes_per_layer[l],
-                    .min_slots = min_floor,
+                    .min_slots = @min(n_exp, @max(min_floor, (n_v * 85) / 100)),
                 };
                 inited_layers = l + 1;
             }
@@ -587,7 +587,7 @@ pub fn ExpertPager(comptime Format: type) type {
             const hot_l = best_hot orelse return 0;
             const cold_l = best_cold orelse return 0;
             if (hot_l == cold_l) return 0;
-            if (best_hot_ema < 64 or best_hot_ema < best_cold_ema * 2 + 32) return 0;
+            if (best_hot_ema < 128 or best_hot_ema < best_cold_ema * 3 + 64) return 0;
 
             const va = (try self.layers[cold_l].pool.reclaimOneCleanSlot()) orelse return 0;
             self.layers[hot_l].pool.grantSlotVa(va) catch |err| {
