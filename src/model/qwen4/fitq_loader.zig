@@ -732,7 +732,7 @@ fn estimateFitqArenaBytes(ff: *const fitq.FitqFile, mc: *const model_config.Mode
         var rec_bytes: u64 = 0;
         for (rec.parts) |p| rec_bytes += p.span.nbytes;
         if (rec.payload == .@"packed" and rec.shape.len == 2 and
-            (rec.payload.@"packed".rot_in > 4096 or (tp_world > 1 and !sh.moe_ep and rec.role == .moe)))
+            (rec.payload.@"packed".rot_in > 4096 or (tp_world > 1 and !sh.moe_ep and rec.role == .experts)))
         {
             const exp_bytes = rec.shape[0] * rec.shape[1] + rec.shape[0] * 4;
             payload_sum += @max(rec_bytes, exp_bytes);
