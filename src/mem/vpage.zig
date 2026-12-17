@@ -69,7 +69,7 @@ pub const PoolConfig = struct {
     num_vram_slots: usize,
     max_vram_slots: usize = 0,
     num_ram_slots: usize,
-    protected_ratio_pct: u8 = 25,
+    protected_ratio_pct: u8 = 15,
     promote_threshold: u8 = 4,
     aging_interval: u32 = 2048,
     disk_fd: ?linux.fd_t = null,
@@ -1538,6 +1538,10 @@ pub const VirtualPagePool = struct {
 
     /// Batched non-blocking H2D prefetch for `page_ids`. Returns the number of newly launched H2D pages.
     pub fn prefetchManyH2D(self: *VirtualPagePool, page_ids: []const PageId) !usize {
+        return self.prefetchManyH2DEx(page_ids, true);
+    }
+
+    pub fn prefetchManyH2DEx(self: *VirtualPagePool, page_ids: []const PageId, allow_disk_stage: bool) !usize {
         if (page_ids.len == 0) return 0;
         self.pollCompletions();
 
@@ -1547,8 +1551,9 @@ pub const VirtualPagePool = struct {
                 try self.waitPageTransfer(pid);
             }
         }
-        // Speculative lookahead only promotes pages already resident in host RAM so it
-        // never stalls the forward thread with synchronous disk pread() + RAM eviction.
+        if (allow_disk_stage) {
+            try self.stageMissingFromDiskBatch(page_ids, true);
+        }
 
         self.scratch_miss_pids.clearRetainingCapacity();
         self.scratch_miss_descs.clearRetainingCapacity();

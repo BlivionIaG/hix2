@@ -323,7 +323,7 @@ pub fn ExpertPager(comptime Format: type) type {
                     .metas = &.{},
                     .cached_slot_va = cached_va,
                     .page_bytes = page_bytes_per_layer[l],
-                    .min_slots = @min(n_exp, @max(min_floor, (n_v * 85) / 100)),
+                    .min_slots = @min(n_exp, @max(min_floor, (n_v * 92) / 100)),
                 };
                 inited_layers = l + 1;
             }
@@ -544,7 +544,7 @@ pub fn ExpertPager(comptime Format: type) type {
                 try lp.prefetched_eids.append(self.allocator, eid);
             }
             if (lp.prefetched_eids.items.len == 0) return;
-            const started_n = try lp.pool.prefetchManyH2D(lp.prefetched_eids.items);
+            const started_n = try lp.pool.prefetchManyH2DEx(lp.prefetched_eids.items, false);
             self.lookahead_prefetches += started_n;
 
             // Pre-patch descriptors off the critical path while H2D DMA is in flight on q_copy.
