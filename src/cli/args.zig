@@ -32,7 +32,7 @@ pub const CliConfig = struct {
     gpu_idx: u32 = 0,
     tp_world: u32 = 1,
     hsaco_dir_opt: ?[]const u8 = null,
-    sdma_enabled: bool = true,
+    sdma_enabled: bool = false,
 
     // Unified model & HF Hub
     model_spec: ?[]const u8 = null,
@@ -900,7 +900,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --cpu-isa <auto|scalar|avx2|avx512> CPU SIMD ISA (default: auto)
             \\  --cpu-threads <n>                 CPU worker threads, 0=auto (default: 0)
             \\  --hsaco-dir <dir>                 Override .hsaco directory (env: HIX2_HSACO_DIR)
-            \\  --sdma | --no-sdma                Enable/disable KFD SDMA DMA queues (env: HIX2_SDMA=1|0, default: auto)
+            \\  --sdma | --no-sdma                Enable/disable KFD SDMA DMA queues (env: HIX2_SDMA=1|0, default: off)
             \\
             \\Memory & Capacity (all optimization paths auto-selected):
             \\  --max-seq-len <n>                 Max KV context (default: model max auto-fit to VRAM)
@@ -995,7 +995,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --min-tokens <n>                  Minimum scored corpus tokens required before scoring (default: 50000)
             \\  --out <report.json>               Write JSON quality report to path
             \\  --hsaco-dir <dir>                 Override .hsaco directory (env: HIX2_HSACO_DIR)
-            \\  --sdma | --no-sdma                Enable/disable KFD SDMA DMA queues (env: HIX2_SDMA=1|0, default: auto)
+            \\  --sdma | --no-sdma                Enable/disable KFD SDMA DMA queues (env: HIX2_SDMA=1|0, default: off)
             \\  --arch <gfx...>                   Restrict runtime GPU arch selection
             \\  --backend <kfd|hip|cpu>           HAL backend (default: kfd)
             \\  --cpu-isa <auto|scalar|avx2|avx512> CPU SIMD ISA (default: auto)
@@ -1214,7 +1214,12 @@ test "applyEnv reads only minimal HIX2_* and HF_HUB_OFFLINE, and resolveGpuList 
     try std.testing.expectEqualSlices(u32, &.{ 4, 6 }, gpus);
     try std.testing.expectEqual(@as(u32, 2), c.tp_world);
     try std.testing.expectEqual(@as(u32, 4), c.gpu_idx);
-    try std.testing.expect(c.sdma_enabled);
+    try std.testing.expect(!c.sdma_enabled);
+
+    try env_map.put("HIX2_SDMA", "1");
+    var c_sdma = CliConfig{};
+    try applyEnv(&c_sdma, env_map);
+    try std.testing.expect(c_sdma.sdma_enabled);
 
     try env_map.put("HIX2_SDMA", "0");
     var c_no_sdma = CliConfig{};

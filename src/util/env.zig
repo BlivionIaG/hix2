@@ -87,7 +87,7 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.hsaco_dir, .subsystem = .cli, .values = "<dir>", .default_value = "auto", .description = "Override .hsaco kernel directory (overridden by --hsaco-dir)" },
     .{ .name = Names.autotune, .subsystem = .gpu, .values = "off|calibrate|bandit", .default_value = "off", .description = "Opt-in SKU kernel autotuner mode (overridden by --autotune)" },
     .{ .name = Names.tune_cache_dir, .subsystem = .gpu, .values = "<dir>", .default_value = "~/.cache/hix2", .description = "Autotune SKU JSON cache directory (overridden by --tune-cache-dir)" },
-    .{ .name = Names.sdma, .subsystem = .gpu, .values = "0|1|false|true", .default_value = "1 (when KFD accepts SDMA)", .description = "Enable usermode KFD SDMA DMA queues with 1 MiB link-gate yielding (overridden by --sdma/--no-sdma)" },
+    .{ .name = Names.sdma, .subsystem = .gpu, .values = "0|1|false|true", .default_value = "0 (opt-in)", .description = "Enable usermode KFD SDMA DMA queues with 1 MiB link-gate yielding (overridden by --sdma/--no-sdma)" },
     .{ .name = Names.prof, .subsystem = .sched, .values = "off|0|false|step|1|true|phase|2|full|3", .default_value = "off", .description = "Opt-in zero-ROCm AQL/KFD/USDT profiler (overridden by --profile)" },
     .{ .name = Names.p2p_no_ti8, .subsystem = .sched, .values = "0|1", .default_value = "0 (ti8 enabled)", .description = "Set to 1 to disable quantized ti8 P2P all-reduce" },
     .{ .name = Names.drop_page_cache, .subsystem = .loader, .values = "0|1", .default_value = "auto", .description = "Override .hix2pack POSIX_FADV_DONTNEED page-cache eviction" },
@@ -188,9 +188,8 @@ pub fn isHfHubOffline(em: anytype) bool {
 }
 
 pub fn isSdmaEnabledFromMap(em: anytype) bool {
-    const v = getNonEmptyFromMap(em, Names.sdma) orelse return true;
-    if (std.ascii.eqlIgnoreCase(v, "off") or std.ascii.eqlIgnoreCase(v, "no")) return false;
-    return parseBoolZeroFalse(v);
+    const v = getNonEmptyFromMap(em, Names.sdma) orelse return false;
+    return parseBoolTrue(v) or std.ascii.eqlIgnoreCase(v, "on") or std.ascii.eqlIgnoreCase(v, "yes");
 }
 
 // ---------------------------------------------------------------------------
@@ -206,10 +205,9 @@ pub fn getTuneCacheDir() ?[]const u8 {
 }
 
 pub fn isSdmaEnabled() bool {
-    const s = getRawSlice(Names.sdma) orelse return true;
-    if (s.len == 0) return true;
-    if (std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "no")) return false;
-    return parseBoolZeroFalse(s);
+    const s = getRawSlice(Names.sdma) orelse return false;
+    if (s.len == 0) return false;
+    return parseBoolTrue(s) or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "yes");
 }
 
 pub fn getHomeDir() ?[]const u8 {
@@ -386,12 +384,16 @@ test "map-backed CLI env accessors parse values and reject invalid port" {
     try env_map.put(Names.port, "70000");
     try std.testing.expectError(error.InvalidArgs, getPort(env_map));
 
-    try std.testing.expect(isSdmaEnabledFromMap(env_map));
+    try std.testing.expect(!isSdmaEnabledFromMap(env_map));
     try env_map.put(Names.sdma, "0");
     try std.testing.expect(!isSdmaEnabledFromMap(env_map));
     try env_map.put(Names.sdma, "off");
     try std.testing.expect(!isSdmaEnabledFromMap(env_map));
     try env_map.put(Names.sdma, "1");
+    try std.testing.expect(isSdmaEnabledFromMap(env_map));
+    try env_map.put(Names.sdma, "on");
+    try std.testing.expect(isSdmaEnabledFromMap(env_map));
+    try env_map.put(Names.sdma, "true");
     try std.testing.expect(isSdmaEnabledFromMap(env_map));
 }
 

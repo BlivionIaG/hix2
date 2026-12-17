@@ -292,11 +292,12 @@ pub const RingState = struct {
             if (seg.nbytes == 0) continue;
             var off: u64 = 0;
             while (off < seg.nbytes) {
-                const len = @min(piece, seg.nbytes - off);
                 if (yield and since >= piece) {
                     try self.putDwords(&gate_pkt, hooks);
                     since = 0;
                 }
+                const budget = if (yield) piece - since else piece;
+                const len = @min(budget, seg.nbytes - off);
                 const cp = encodeCopyLinear(seg.dst_va + off, seg.src_va + off, len);
                 try self.putDwords(&cp, hooks);
                 off += len;
@@ -474,6 +475,42 @@ test "RingState skips gate checks when yield_on_gate=false and coalesces small s
     };
     try rs2.submitList(&smalls, &.{}, 0x5000, .{ .gate_value_va = 0x6000, .yield_on_gate = true }, .{});
     try std.testing.expectEqual(@as(u64, 37 * 4), rs2.w_bytes);
+}
+
+test "RingState caps copy segments at remaining link-gate budget before splitting" {
+    var ring_buf: [1024]u32 = @splat(0);
+    var rptr: u64 = 0;
+    var wptr: u64 = 0;
+    var db: u64 = 0;
+    var rs = RingState.init(&ring_buf, &rptr, &wptr, &db, null, 0);
+
+    // seg 0 (512 KiB): gate #1 (6) + copy (7) -> since = 512 KiB
+    // seg 1 (1 MiB): remaining budget is 512 KiB -> copy #2 (7, 512 KiB),
+    //   then since == 1 MiB -> gate #2 (6) + copy #3 (7, remaining 512 KiB at +512 KiB)
+    // + done fence (4) = 37 dwords total, never >1 MiB between link-gate polls.
+    const segs = [_]hal.SdmaCopySeg{
+        .{ .dst_va = 0x2000, .src_va = 0x1000, .nbytes = 512 * 1024 },
+        .{ .dst_va = 0x200000, .src_va = 0x100000, .nbytes = 1024 * 1024 },
+    };
+    try rs.submitList(&segs, &.{}, 0x5000, .{ .gate_value_va = 0x6000, .yield_on_gate = true }, .{});
+    try std.testing.expectEqual(@as(u64, 37 * 4), rs.w_bytes);
+
+    // Copy #1: 512 KiB
+    try std.testing.expectEqual(OP_COPY, ring_buf[6]);
+    try std.testing.expectEqual(@as(u32, 512 * 1024 - 1), ring_buf[7]);
+
+    // Copy #2 (first 512 KiB of seg 1)
+    try std.testing.expectEqual(OP_COPY, ring_buf[13]);
+    try std.testing.expectEqual(@as(u32, 512 * 1024 - 1), ring_buf[14]);
+    try std.testing.expectEqual(@as(u32, 0x100000), ring_buf[16]);
+    try std.testing.expectEqual(@as(u32, 0x200000), ring_buf[18]);
+
+    // Gate #2 at [20..26], then Copy #3 (second 512 KiB of seg 1)
+    try std.testing.expectEqual(@as(u32, 0x6000), ring_buf[21]);
+    try std.testing.expectEqual(OP_COPY, ring_buf[26]);
+    try std.testing.expectEqual(@as(u32, 512 * 1024 - 1), ring_buf[27]);
+    try std.testing.expectEqual(@as(u32, 0x180000), ring_buf[29]);
+    try std.testing.expectEqual(@as(u32, 0x280000), ring_buf[31]);
 }
 
 test "RingState pads ring end with NOPs, trusts fin_ptr over stale rptr, and rolls back on timeout" {

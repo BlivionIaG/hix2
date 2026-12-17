@@ -479,17 +479,13 @@ fn createSdmaQueueWithIoctl(
 }
 
 fn isSdmaEnvEnabled() bool {
-    const raw = std.c.getenv("HIX2_SDMA") orelse return true;
+    const raw = std.c.getenv("HIX2_SDMA") orelse return false;
     const s = std.mem.sliceTo(raw, 0);
-    if (s.len == 0) return true;
-    if (std.mem.eql(u8, s, "0") or
-        std.ascii.eqlIgnoreCase(s, "false") or
-        std.ascii.eqlIgnoreCase(s, "off") or
-        std.ascii.eqlIgnoreCase(s, "no"))
-    {
-        return false;
-    }
-    return true;
+    if (s.len == 0) return false;
+    return std.mem.eql(u8, s, "1") or
+        std.ascii.eqlIgnoreCase(s, "true") or
+        std.ascii.eqlIgnoreCase(s, "on") or
+        std.ascii.eqlIgnoreCase(s, "yes");
 }
 
 fn readSmallSysfs(path: [*:0]const u8, buf: []u8) ?[]const u8 {
@@ -718,7 +714,7 @@ pub const KfdAql = struct {
     kfd_fd: i32 = -1,
     kfd_major: u32 = 0,
     kfd_minor: u32 = 0,
-    sdma_enabled: bool = true,
+    sdma_enabled: bool = false,
     num_devs: u32 = 0,
     devs: [8]DeviceCtx = undefined,
     queues: std.ArrayList(?QueueCtx) = .empty,
