@@ -538,7 +538,7 @@ pub fn ExpertPager(comptime Format: type) type {
             for (pred_ids) |eid| {
                 if (eid >= self.num_experts) continue;
                 const e = lp.pool.entries[eid];
-                if (e.tier == .vram or e.transfer == .h2d) continue;
+                if (e.tier == .vram or e.transfer == .h2d or e.ram_slot == vpage.NONE) continue;
                 if (containsU32(lp.prefetched_eids.items, eid)) continue;
                 if (lp.prefetched_eids.items.len >= cap_v) break;
                 try lp.prefetched_eids.append(self.allocator, eid);

@@ -1936,7 +1936,10 @@ pub const Qwen4Weights = struct {
                 ple_total_bytes += ent.byte_len;
             }
         }
-        const ple_mode = ngram.resolvePleStorageMode(cfg.ple_storage, ple_total_bytes);
+        const ple_reserved_ram_bytes: u64 =
+            (@as(u64, cfg.moe_offload_ram_mb) + @as(u64, cfg.kv_offload_ram_mb)) * 1024 * 1024 +
+            (if (offload_moe and cfg.moe_offload_disk_path != null) @as(u64, 4) * 1024 * 1024 * 1024 else 0);
+        const ple_mode = ngram.resolvePleStorageModeEx(cfg.ple_storage, ple_total_bytes, ple_reserved_ram_bytes);
 
         const has_mtp_pack = (stream.getEntry("mtp.fc_embedding") != null);
         if (cfg.speculator_mode == .mtp and cfg.mtp_model_path == null and !has_mtp_pack) {
