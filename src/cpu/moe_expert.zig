@@ -402,8 +402,12 @@ pub fn rotFwhtQuantI8Global(
     const scale = amax / kir.I8_MAX;
     const inv: f32 = if (amax > 0.0) kir.I8_MAX / amax else 0.0;
     for (0..n) |i| {
-        const qf = std.math.clamp(@round(tmp_f32[i] * inv), -127.0, 127.0);
-        dst_i8[i] = @intFromFloat(qf);
+        const s = tmp_f32[i] * inv;
+        const r = if (@abs(s) >= 8388608.0) s else blk: {
+            const c: f32 = if (s >= 0.0) 8388608.0 else -8388608.0;
+            break :blk (s + c) - c;
+        };
+        dst_i8[i] = @intFromFloat(std.math.clamp(r, -127.0, 127.0));
     }
     return scale;
 }
@@ -494,6 +498,9 @@ pub fn computeColdExpertsHi2V5KFirst(
 
     for (0..n_cold) |ci| {
         const gu_p = ws.gu_f32.ptr + ci * 2 * inter;
+        for (0..2 * inter) |gi| {
+            gu_p[gi] = f16BitsToF32(f32ToF16Bits(gu_p[gi]));
+        }
         vt.swiglu_softcap_f16(gu_p, gu_p + inter, ws.act_f16.ptr, inter, 0.0, 0.0);
         const d2 = specs[ci].d2;
         const ics2: ?[*]const u16 = if (d2.inv_col_scale_va != 0) @ptrFromInt(d2.inv_col_scale_va) else null;

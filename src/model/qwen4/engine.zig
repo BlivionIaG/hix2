@@ -886,7 +886,11 @@ pub const Qwen4Engine = struct {
             if (moe_cold_ws) |*ws| ws.deinit();
             if (moe_cpu_pool) |cp| cp.deinit();
         }
-        if (w_r0.expert_pager != null and tp_world == 1 and eff_cfg.moe_cpu_cold and
+        const env_cpu_cold = if (std.c.getenv("HIX2_MOE_CPU_COLD")) |raw|
+            !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
+        else
+            true;
+        if (w_r0.expert_pager != null and tp_world == 1 and eff_cfg.moe_cpu_cold and env_cpu_cold and
             mc.n_routed_experts > 0 and !mc.quant_format.isHi2V6() and !mc.quant_format.isGgml())
         {
             const resolved_isa = cpu_isa.resolveIsa(null) catch .scalar;
