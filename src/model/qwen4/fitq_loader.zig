@@ -758,7 +758,10 @@ pub fn readFitqVramInfo(
     defer opened.ff.deinit();
     try weights.validateQwen4LoadInvariants(&opened.mc);
     const w: u32 = @max(@as(u32, 1), tp_world);
-    const sh = try types.Qwen4ShardingPlan.init(&opened.mc, w, 0);
+    const sh = try types.Qwen4ShardingPlan.initWithOptions(&opened.mc, w, 0, .{
+        .allow_hc_shard = false,
+        .allow_moe_ep = types.Qwen4ShardingPlan.resolveAllowMoeEp(&opened.mc, w),
+    });
     const w_bytes = estimateFitqArenaBytes(&opened.ff, &opened.mc, sh, w);
     return .{
         .mc = opened.mc,
@@ -780,7 +783,10 @@ pub fn estimateServingVramFromFitqTp(
     var opened = try openFitqAndLoadConfig(allocator, fitq_path);
     defer opened.ff.deinit();
     const w: u32 = @max(@as(u32, 1), tp_world);
-    const sh = try types.Qwen4ShardingPlan.init(&opened.mc, w, 0);
+    const sh = try types.Qwen4ShardingPlan.initWithOptions(&opened.mc, w, 0, .{
+        .allow_hc_shard = false,
+        .allow_moe_ep = types.Qwen4ShardingPlan.resolveAllowMoeEp(&opened.mc, w),
+    });
     const w_bytes = estimateFitqArenaBytes(&opened.ff, &opened.mc, sh, w) +
         (if (moe_offload_vram_mb > 0) @as(u64, moe_offload_vram_mb) * 1024 * 1024 else 0);
     return try weights.estimateServingVramFromConfig(&opened.mc, w_bytes, max_seq, max_chunk, kv_mode, w, false);
@@ -828,6 +834,12 @@ pub fn initFromFitqShardedEx(
         .allow_hc_shard = false,
         .allow_moe_ep = allow_moe_ep,
     });
+    if (tp_rank == 0 and tp_world > 1) {
+        std.log.info(
+            "qwen4 tp sharding: world={d} moe_ep={} ep_experts={d}/{d} inter_local={d} hc_sharded={}",
+            .{ tp_world, sh.moe_ep, sh.n_routed_experts_local, mc.n_routed_experts, sh.inter_local, sh.hc_sharded },
+        );
+    }
 
     const vram_bytes = estimateFitqArenaBytes(&ff, &mc, sh, tp_world);
     var weights_arena = try arena_mod.VramArena.init(device, dev_idx, vram_bytes, mem_kind);

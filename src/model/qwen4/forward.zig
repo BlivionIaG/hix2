@@ -1552,12 +1552,12 @@ pub fn submitRoutedMoe(
             ((@as(u32, rk.w.sh.moe_ep_world) << 16) | (@as(u32, rk.w.sh.moe_ep_rank) << 24))
         else
             0);
-        if (m_tokens <= 8) {
+        const use_grouped = ((m_tokens >= 2 or is_ep_q) and pairs > 0 and pairs <= 128 and
+            rk.scratch.cta.size >= pairs * @sizeOf(abi.Hix2MoeUniqueGroup));
+        if (m_tokens <= 8 and (!is_ep_q or use_grouped)) {
             if (!early_fwht_w13) {
                 try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
             }
-            const use_grouped = ((m_tokens >= 2 or is_ep_q) and pairs > 0 and pairs <= 128 and
-                rk.scratch.cta.size >= pairs * @sizeOf(abi.Hix2MoeUniqueGroup));
             const mode: GgmlMoeMatmulMode = if (use_grouped) .grouped_gemv else .routed_gemv;
             if (use_grouped) {
                 const grp_args = abi.Hix2Qwen4MoeGroupSmallMArgs{
@@ -4214,20 +4214,6 @@ pub fn submitLayerQsa(
         .{ .x_i8_va = k_i8_va, .x_sc_va = k_sc_va, .x_sum_va = k_sum_va, .vh = qw.k, .out_va = rk.scratch.qsa_k.va, .out_stride = h_kv * D },
         .{ .x_i8_va = v_i8_va, .x_sc_va = v_sc_va, .x_sum_va = v_sum_va, .vh = qw.v, .out_va = rk.scratch.qsa_v.va, .out_stride = h_kv * D },
     }, q_pipe);
-    if (qw.q.isFitq() and (qw.q.desc0.rot_out > 1 or qw.k.desc0.rot_out > 1 or qw.v.desc0.rot_out > 1)) {
-        var did_u = false;
-        if (qw.q.desc0.rot_out > 1) {
-            try submitV5Unrot(self, rk, qw.q, rk.scratch.qsa_q_gate.va, m_tot, h_q * 2 * D, false, q_pipe);
-            did_u = true;
-        }
-        if (qw.k.desc0.rot_out > 1) {
-            try submitV5Unrot(self, rk, qw.k, rk.scratch.qsa_k.va, m_tot, h_kv * D, false, if (did_u) q_par else q_pipe);
-            did_u = true;
-        }
-        if (qw.v.desc0.rot_out > 1) {
-            try submitV5Unrot(self, rk, qw.v, rk.scratch.qsa_v.va, m_tot, h_kv * D, false, if (did_u) q_par else q_pipe);
-        }
-    }
 
     var qsa_ring_banks: [8]u64 = @splat(0);
     const qsa_ring_vb = if (items.len == 1 and i_comp <= 16)

@@ -352,8 +352,9 @@ __device__ __forceinline__ void fitq_fwht_block_wave32_regs(
 __device__ __forceinline__ void fitq_lds_fwht_chunk(
     float* lds_buf, uint32_t chunk_elems, uint32_t rot_in, uint32_t tid) {
     __syncthreads();
+    const uint32_t max_rot = (rot_in <= chunk_elems) ? rot_in : chunk_elems;
     const uint32_t half_n = chunk_elems >> 1;
-    for (uint32_t step = 1u; step < rot_in; step <<= 1u) {
+    for (uint32_t step = 1u; step < max_rot; step <<= 1u) {
         const uint32_t low_mask = step - 1u;
         for (uint32_t p = tid; p < half_n; p += 256u) {
             const uint32_t j = p & low_mask;
@@ -366,7 +367,7 @@ __device__ __forceinline__ void fitq_lds_fwht_chunk(
         }
         __syncthreads();
     }
-    const float inv_sqrt = rsqrtf(static_cast<float>(rot_in));
+    const float inv_sqrt = rsqrtf(static_cast<float>(max_rot));
     for (uint32_t i = tid; i < chunk_elems; i += 256u) {
         lds_buf[i] *= inv_sqrt;
     }
@@ -468,6 +469,7 @@ __device__ __forceinline__ void fitq_quant_a8_impl(const Hix2FitqQuantA8Args& ar
             for (uint32_t i = tid; i < chunk; i += 256u) {
                 amax_loc = fmaxf(amax_loc, fabsf(lds_buf[i]));
             }
+            __syncthreads();
         }
     }
 
@@ -502,6 +504,7 @@ __device__ __forceinline__ void fitq_quant_a8_impl(const Hix2FitqQuantA8Args& ar
             }
             fitq_lds_fwht_chunk(lds_buf, chunk, rot_in, tid);
             sum_loc += fitq_quantize_lds_chunk(lds_buf, out_w, c0, chunk, inv, tid);
+            __syncthreads();
         }
     }
 
@@ -638,6 +641,7 @@ __device__ __forceinline__ void fitq_swiglu_quant_a8_impl(const Hix2FitqSwigluQu
         for (uint32_t i = tid; i < chunk; i += 256u) {
             amax_loc = fmaxf(amax_loc, fabsf(lds_buf[i]));
         }
+        __syncthreads();
     }
 
     const float amax = fitq_block_reduce_amax<8u>(amax_loc, lds_red_f, tid);
@@ -659,6 +663,7 @@ __device__ __forceinline__ void fitq_swiglu_quant_a8_impl(const Hix2FitqSwigluQu
                 __syncthreads();
             }
             sum_loc += fitq_quantize_lds_chunk(lds_buf, out_w, c0, chunk, inv, tid);
+            __syncthreads();
         }
     }
 

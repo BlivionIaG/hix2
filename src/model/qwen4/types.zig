@@ -411,6 +411,37 @@ pub const FitqKernels = struct {
     pub fn forCode(self: *const FitqKernels, code_id: u32) FitqCodeKernels {
         return self.by_code[@min(code_id, 7)];
     }
+
+    /// Loads `fitq_quant.hsaco` and resolves all FITQ kernel entrypoints for `dev_idx`.
+    pub fn load(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        hsaco_dir: []const u8,
+    ) !FitqKernels {
+        const fitq_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "fitq_quant.hsaco");
+        var fk: FitqKernels = .{
+            .loaded = true,
+            .quant_a8 = try device.getKernel(fitq_mod, "hix2_fitq_quant_a8"),
+            .swiglu_quant_a8 = try device.getKernel(fitq_mod, "hix2_fitq_swiglu_quant_a8"),
+            .unrot_out = try device.getKernel(fitq_mod, "hix2_fitq_unrot_out"),
+            .moe_unrot_reduce = try device.getKernel(fitq_mod, "hix2_fitq_moe_unrot_reduce"),
+            .splitk_reduce = try device.getKernel(fitq_mod, "hix2_fitq_splitk_reduce"),
+            .by_code = undefined,
+        };
+        inline for (.{ "t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6", "plain8" }, 0..) |sfx, ci| {
+            fk.by_code[ci] = .{
+                .gemv_a8 = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemv_a8"),
+                .gemv_a8_cta_sk4 = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemv_a8_cta_sk4"),
+                .gemv_a8_grouped = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemv_a8_grouped"),
+                .gemv_a8_cta_sk4_grouped = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemv_a8_cta_sk4_grouped"),
+                .gemm_a8 = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemm_a8"),
+                .gemm_a8_splitk = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemm_a8_splitk"),
+            };
+        }
+        return fk;
+    }
 };
 
 pub const GgmlKindKernels = struct {
@@ -554,28 +585,7 @@ pub fn loadQwen4KernelsForDevEx(
         break :blk gk;
     } else |_| .{};
 
-    const fitq_kernels: FitqKernels = if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "fitq_quant.hsaco")) |fitq_mod| blk: {
-        var fk: FitqKernels = .{
-            .loaded = true,
-            .quant_a8 = try device.getKernel(fitq_mod, "hix2_fitq_quant_a8"),
-            .swiglu_quant_a8 = try device.getKernel(fitq_mod, "hix2_fitq_swiglu_quant_a8"),
-            .unrot_out = try device.getKernel(fitq_mod, "hix2_fitq_unrot_out"),
-            .moe_unrot_reduce = try device.getKernel(fitq_mod, "hix2_fitq_moe_unrot_reduce"),
-            .splitk_reduce = try device.getKernel(fitq_mod, "hix2_fitq_splitk_reduce"),
-            .by_code = undefined,
-        };
-        inline for (.{ "t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6", "plain8" }, 0..) |sfx, ci| {
-            fk.by_code[ci] = .{
-                .gemv_a8 = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemv_a8"),
-                .gemv_a8_cta_sk4 = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemv_a8_cta_sk4"),
-                .gemv_a8_grouped = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemv_a8_grouped"),
-                .gemv_a8_cta_sk4_grouped = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemv_a8_cta_sk4_grouped"),
-                .gemm_a8 = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemm_a8"),
-                .gemm_a8_splitk = try device.getKernel(fitq_mod, "hix2_fitq_" ++ sfx ++ "_gemm_a8_splitk"),
-            };
-        }
-        break :blk fk;
-    } else |_| .{};
+    const fitq_kernels: FitqKernels = FitqKernels.load(allocator, io, device, dev_idx, hsaco_dir) catch .{};
 
     return .{
         .hc_expand = try device.getKernel(hc_mod, "hix2_qwen4_hc_expand_f16"),
@@ -1471,7 +1481,7 @@ pub const Qwen4ShardingPlan = struct {
 
     pub fn resolveAllowMoeEp(mc: *const model_config.ModelConfig, tp_world: u32) bool {
         if (tp_world <= 1) return false;
-        if (!mc.quant_format.isHi2V6()) return false;
+        if (!mc.quant_format.isHi2V6() and !mc.quant_format.isFitq()) return false;
         if (mc.n_routed_experts == 0 or (mc.n_routed_experts % tp_world) != 0) return false;
         if (std.c.getenv("HIX2_QWEN4_MOE_EP")) |raw| {
             if (std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")) return false;
@@ -1556,7 +1566,8 @@ pub const Qwen4ShardingPlan = struct {
             }
         }
 
-        const moe_ep = opts.allow_moe_ep and (tp_world > 1) and mc.quant_format.isHi2V6() and
+        const moe_ep = opts.allow_moe_ep and (tp_world > 1) and
+            (mc.quant_format.isHi2V6() or mc.quant_format.isFitq()) and
             (mc.n_routed_experts > 0) and ((mc.n_routed_experts % tp_world) == 0);
         const moe_ep_world: u32 = if (moe_ep) tp_world else 1;
         const moe_ep_rank: u32 = if (moe_ep) tp_rank else 0;
