@@ -658,15 +658,10 @@ fn estimateFitqArenaBytes(ff: *const fitq.FitqFile, mc: *const model_config.Mode
     return base_tp + hc_bytes + emb_extra + n_matrices * 256 + 64 * 1024 * 1024;
 }
 
-pub fn estimateServingVramFromFitqTp(
+fn openFitqAndLoadConfig(
     allocator: std.mem.Allocator,
     fitq_path: []const u8,
-    max_seq: u32,
-    max_chunk: u32,
-    moe_offload_vram_mb: usize,
-    kv_mode: KvPagerMod.KvCacheMode,
-    tp_world: u32,
-) !types.Qwen4VramEstimate {
+) !struct { ff: fitq.FitqFile, mc: model_config.ModelConfig } {
     var threaded = std.Io.Threaded.init_single_threaded;
     const io = threaded.io();
     var ff = try fitq.FitqFile.open(allocator, io, fitq_path, .{
@@ -675,7 +670,7 @@ pub fn estimateServingVramFromFitqTp(
         .verify_tensor_sha256 = false,
         .verify_pad_and_sign_bits = false,
     });
-    defer ff.deinit();
+    errdefer ff.deinit();
 
     const dir_path = std.fs.path.dirname(fitq_path) orelse ".";
     var mc = (try model_config.loadFromDir(allocator, io, dir_path)) orelse blk: {
@@ -686,11 +681,44 @@ pub fn estimateServingVramFromFitqTp(
     };
     mc.quant_format = .fitq;
     mc.quant_version = 1;
+    return .{ .ff = ff, .mc = mc };
+}
+
+pub fn readFitqVramInfo(
+    allocator: std.mem.Allocator,
+    fitq_path: []const u8,
+    tp_world: u32,
+) !weights.PackVramInfo {
+    var opened = try openFitqAndLoadConfig(allocator, fitq_path);
+    defer opened.ff.deinit();
+    try weights.validateQwen4LoadInvariants(&opened.mc);
     const w: u32 = @max(@as(u32, 1), tp_world);
-    const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
-    const w_bytes = estimateFitqArenaBytes(&ff, &mc, sh, w) +
+    const sh = try types.Qwen4ShardingPlan.init(&opened.mc, w, 0);
+    const w_bytes = estimateFitqArenaBytes(&opened.ff, &opened.mc, sh, w);
+    return .{
+        .mc = opened.mc,
+        .full_weights_bytes = w_bytes,
+        .offloaded_weights_bytes = w_bytes,
+        .has_mtp = false,
+    };
+}
+
+pub fn estimateServingVramFromFitqTp(
+    allocator: std.mem.Allocator,
+    fitq_path: []const u8,
+    max_seq: u32,
+    max_chunk: u32,
+    moe_offload_vram_mb: usize,
+    kv_mode: KvPagerMod.KvCacheMode,
+    tp_world: u32,
+) !types.Qwen4VramEstimate {
+    var opened = try openFitqAndLoadConfig(allocator, fitq_path);
+    defer opened.ff.deinit();
+    const w: u32 = @max(@as(u32, 1), tp_world);
+    const sh = try types.Qwen4ShardingPlan.init(&opened.mc, w, 0);
+    const w_bytes = estimateFitqArenaBytes(&opened.ff, &opened.mc, sh, w) +
         (if (moe_offload_vram_mb > 0) @as(u64, moe_offload_vram_mb) * 1024 * 1024 else 0);
-    return try weights.estimateServingVramFromConfig(&mc, w_bytes, max_seq, max_chunk, kv_mode, w, false);
+    return try weights.estimateServingVramFromConfig(&opened.mc, w_bytes, max_seq, max_chunk, kv_mode, w, false);
 }
 
 pub fn initFromFitqShardedEx(

@@ -25,8 +25,8 @@ const qsa_kvstream_mod = @import("qsa_kvstream.zig");
 const vision_mod = @import("vision.zig");
 const cpu_pool = @import("../../cpu/pool.zig");
 
-fn validateQwen4LoadInvariants(mc: *const model_config.ModelConfig) !void {
-    if (!mc.quant_format.isGgml()) {
+pub fn validateQwen4LoadInvariants(mc: *const model_config.ModelConfig) !void {
+    if (!mc.quant_format.isGgml() and !mc.quant_format.isFitq()) {
         return pack_qwen4.validateQwen4KernelInvariants(mc);
     }
     if (mc.arch != .qwen4_moe) return error.UnsupportedModelArchitecture;
@@ -74,6 +74,9 @@ pub fn readPackVramInfo(
     pack_path: []const u8,
     tp_world: u32,
 ) !PackVramInfo {
+    if (std.mem.endsWith(u8, pack_path, ".fitq")) {
+        return try fitq_loader.readFitqVramInfo(allocator, pack_path, tp_world);
+    }
     var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer stream.deinit();
     const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");

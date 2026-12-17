@@ -254,11 +254,18 @@ fn prepareDirPack(
         var tok_fitq: ?[]u8 = if (opts.tokenizer_override) |t| try allocator.dupe(u8, t) else null;
         errdefer if (tok_fitq) |tp| allocator.free(tp);
         if (tok_fitq == null) {
-            const cand = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{std.mem.trimEnd(u8, effective_dir, "/")});
+            const trim_dir = std.mem.trimEnd(u8, effective_dir, "/");
+            const cand = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{trim_dir});
             if (pathExists(io, cand)) {
                 tok_fitq = cand;
             } else {
                 allocator.free(cand);
+                const compat = try std.fmt.allocPrint(allocator, "{s}/tokenizer-compat/tokenizer.json", .{trim_dir});
+                if (pathExists(io, compat)) {
+                    tok_fitq = compat;
+                } else {
+                    allocator.free(compat);
+                }
             }
         }
         return .{
