@@ -912,7 +912,7 @@ pub const Qwen4Engine = struct {
         else
             true;
         if (w_r0.expert_pager != null and tp_world == 1 and eff_cfg.moe_cpu_cold and env_cpu_cold and
-            mc.n_routed_experts > 0 and !mc.quant_format.isHi2V6() and !mc.quant_format.isGgml())
+            mc.n_routed_experts > 0 and !mc.quant_format.isHi2V6() and !mc.quant_format.isGgml() and !mc.quant_format.isFitq())
         {
             const resolved_isa = cpu_isa.resolveIsa(null) catch .scalar;
             const n_cpu = std.Thread.getCpuCount() catch 1;

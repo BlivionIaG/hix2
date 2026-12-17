@@ -4983,7 +4983,9 @@ pub fn submitLayerMoe(
             }
             try advanceSharedExpert(self, rk, &sh_states[r], lw.moe, m_tot, q_par);
             if (!lw.moe.w13.needs_pair_quant) {
-                if (lw.moe.w13.isGgml()) {
+                if (lw.moe.w13.isFitq()) {
+                    try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_par);
+                } else if (lw.moe.w13.isGgml()) {
                     try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_par);
                 } else {
                     try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, lw.moe.w13, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_par);
@@ -5092,7 +5094,7 @@ pub fn submitLayerMoe(
         const try_hybrid = (w == 1) and (m_tot == 1) and (top_k <= 16) and
             (self.moe_cpu_pool != null) and (self.moe_cpu_vt != null) and
             (self.moe_cold_ws != null) and (self.moe_hybrid_host_buf != null) and
-            (!self.rankAt(0).w.layers[l].moe.w13.isV6()) and (!self.rankAt(0).w.layers[l].moe.w13.isGgml());
+            (!self.rankAt(0).w.layers[l].moe.w13.isV6()) and (!self.rankAt(0).w.layers[l].moe.w13.isGgml()) and (!self.rankAt(0).w.layers[l].moe.w13.isFitq());
 
         var used_hybrid = false;
         if (try_hybrid) {
