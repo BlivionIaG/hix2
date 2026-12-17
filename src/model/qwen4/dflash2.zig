@@ -938,13 +938,13 @@ pub const DFlash2Runtime = struct {
             const chain_on = util.env.getAqlChainEnabled() and (M <= hal.MAX_AQL_CHAIN_M);
             if (!replayed_graph) {
                 ds.draft_graph = try hal.AqlGraph.init(self.allocator, engine.device, rk0.dev_idx, 32 * 1024);
-                if (chain_on) try ds.draft_graph.?.enableChain(engine.device.gpuInfo(rk0.dev_idx));
                 ds.draft_graph_world = @intCast(w);
                 ds.draft_graph_m = M;
                 ds.draft_graph_is_stoch = is_stoch;
                 try engine.device.beginGraphCapture(rk0.q, &(ds.draft_graph.?));
-                graph_sink.markCaptureStart(&(ds.draft_graph.?));
                 capturing_graph = true;
+                if (chain_on) try ds.draft_graph.?.enableChain(engine.device.gpuInfo(rk0.dev_idx));
+                graph_sink.markCaptureStart(&(ds.draft_graph.?));
             }
         }
 
@@ -1222,11 +1222,11 @@ pub const DFlash2Runtime = struct {
                 const rr = &self.ranks[r];
                 if (capturing_graph) {
                     ds.peer_draft_graphs[r - 1] = try hal.AqlGraph.init(self.allocator, engine.device, rk.dev_idx, 16 * 1024);
+                    try engine.device.beginGraphCapture(rk.q, &(ds.peer_draft_graphs[r - 1].?));
+                    capturing_peer_graphs[r - 1] = true;
                     if (util.env.getAqlChainEnabled() and (M <= hal.MAX_AQL_CHAIN_M)) {
                         try ds.peer_draft_graphs[r - 1].?.enableChain(engine.device.gpuInfo(rk.dev_idx));
                     }
-                    try engine.device.beginGraphCapture(rk.q, &(ds.peer_draft_graphs[r - 1].?));
-                    capturing_peer_graphs[r - 1] = true;
                 }
                 const bc_args = abi.Hix2Dflash2TpBcastArgs{
                     .p2p_state_va = tg.state_vas[r],
