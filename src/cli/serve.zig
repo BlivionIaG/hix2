@@ -6,6 +6,7 @@ const cli_args = @import("args.zig");
 const hal = @import("../hal/hal.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const model_config = @import("../loader/model_config.zig");
+const solospec_adapter = @import("../loader/solospec_adapter.zig");
 const tokenizer = @import("../loader/tokenizer.zig");
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
 const cfg = @import("../model/inkling2/config.zig").Inkling2Config;
@@ -546,6 +547,7 @@ pub const CommonServeOpts = struct {
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
+    solospec_adapter_spec: ?[]const u8 = null,
     serve_host: []const u8,
     serve_port: u16,
     run_test_server: bool,
@@ -999,22 +1001,36 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     else
         72;
     const q4_target_chunk: u32 = selectQwen4PrefillChunk(q4_cu_count, c.tp_world, 0, 0, 0);
+    const want_q4_solospec: bool = (c.speculator_mode == .solospec) or (c.speculator_mode == .auto and c.solospec_adapter_spec != null);
     const want_q4_df2: bool = (c.speculator_mode == .dflash2);
     const df2_spec_path: ?[]const u8 = c.dflash2_model_spec orelse c.mtp_model_spec;
     const pack_info = try qwen4_runner.weights.readPackVramInfo(c.allocator, pfp, c.tp_world);
-    const want_q4_mtp: bool = (c.speculator_mode == .auto or c.speculator_mode == .mtp) and
+    const want_q4_mtp: bool = (!want_q4_solospec and !want_q4_df2) and (c.speculator_mode == .auto or c.speculator_mode == .mtp) and
         (c.mtp_model_spec != null or pack_info.has_mtp);
+    if (c.speculator_mode == .solospec and c.solospec_adapter_spec == null) {
+        try out.print("Error: --speculator solospec requires --solospec-adapter <dir>\n", .{});
+        return error.MissingSoloSpecAdapter;
+    }
     if (want_q4_df2 and df2_spec_path == null) {
         try out.print("Error: --speculator dflash2 requires --dflash2-model <dir|file>\n", .{});
         return error.MissingDFlash2Weights;
     }
     if (c.speculator_mode == .dspark) {
-        try out.print("Error: --speculator dspark is only supported on Inkling-2-Mini (use auto, mtp, dflash2, or none on qwen4_moe)\n", .{});
+        try out.print("Error: --speculator dspark is only supported on Inkling-2-Mini (use auto, mtp, dflash2, solospec, or none on qwen4_moe)\n", .{});
         return error.UnsupportedSpeculator;
     }
     if (c.speculator_mode == .mtp and !want_q4_mtp) {
         try out.print("Error: --speculator mtp requested but pack has no mtp.* entries and --mtp-model was not supplied\n", .{});
         return error.MissingMtpWeights;
+    }
+    var solospec_mask_tok: ?u32 = null;
+    if (want_q4_solospec) {
+        if (c.tokenizer_path) |tp| {
+            if (std.Io.Dir.cwd().readFileAlloc(c.io, tp, c.allocator, .limited(32 * 1024 * 1024))) |tok_bytes| {
+                defer c.allocator.free(tok_bytes);
+                solospec_mask_tok = solospec_adapter.resolveMaskTokenIdFromTokenizerJson(c.allocator, tok_bytes);
+            } else |_| {}
+        }
     }
     var df2_extra = qwen4_runner.Qwen4VramEstimate{
         .weights_bytes = 0,
@@ -1283,6 +1299,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .speculator_mode = c.speculator_mode,
         .mtp_model_path = c.mtp_model_spec,
         .dflash2_model_path = df2_spec_path,
+        .solospec_adapter_path = c.solospec_adapter_spec,
+        .solospec_mask_token_id = solospec_mask_tok,
         .steer_file = c.steer_file,
         .steer_alpha = c.steer_alpha,
         .steer_layers = c.steer_layers,
@@ -1322,7 +1340,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                         eng_ptr.mega_worker != null,
                         eng_ptr.verify_mega_worker != null,
                         steer_mode_s,
-                        if (eng_ptr.dflash2 != null) "dflash2" else if (eng_ptr.mtp != null) "mtp" else "none",
+                        if (eng_ptr.solospec != null) "solospec" else if (eng_ptr.dflash2 != null) "dflash2" else if (eng_ptr.mtp != null) "mtp" else "none",
                         mtp_max_draft,
                         integ.memlock_unlimited,
                         integ.compact_unevictable_allowed,

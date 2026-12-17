@@ -8,6 +8,7 @@ pub const SpeculatorMode = enum {
     mtp,
     dflash2,
     dspark,
+    solospec,
 };
 
 pub fn parseSpeculatorMode(raw: []const u8) !SpeculatorMode {
@@ -16,6 +17,7 @@ pub fn parseSpeculatorMode(raw: []const u8) !SpeculatorMode {
     if (std.mem.eql(u8, raw, "mtp")) return .mtp;
     if (std.mem.eql(u8, raw, "dflash2")) return .dflash2;
     if (std.mem.eql(u8, raw, "dspark")) return .dspark;
+    if (std.mem.eql(u8, raw, "solospec")) return .solospec;
     return error.InvalidArgument;
 }
 
@@ -26,6 +28,7 @@ pub fn speculatorModeName(mode: SpeculatorMode) []const u8 {
         .mtp => "mtp",
         .dflash2 => "dflash2",
         .dspark => "dspark",
+        .solospec => "solospec",
     };
 }
 
@@ -670,4 +673,7 @@ test "spec verifyGreedy and verifyStochasticF32WithScratch preserve target distr
         sp_tvd += 0.5 * @abs(emp - p_exact[v]);
     }
     try std.testing.expect(sp_tvd < 0.015);
+
+    try std.testing.expectEqual(SpeculatorMode.solospec, try parseSpeculatorMode("solospec"));
+    try std.testing.expectEqualStrings("solospec", speculatorModeName(.solospec));
 }

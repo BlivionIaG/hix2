@@ -1403,7 +1403,7 @@ pub fn runRealQwen4SuiteTp(
     gpu_ids: []const u32,
     out: anytype,
 ) !void {
-    return runRealQwen4SuiteTpWithSpec(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, tokenizer_path, max_seq_len, max_chunk, ple_storage, kv_mode, tp_world, topo, gpu_ids, .auto, null, null, out);
+    return runRealQwen4SuiteTpWithSpec(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, tokenizer_path, max_seq_len, max_chunk, ple_storage, kv_mode, tp_world, topo, gpu_ids, .auto, null, null, null, out);
 }
 
 pub fn runRealQwen4SuiteTpWithSpec(
@@ -1426,6 +1426,7 @@ pub fn runRealQwen4SuiteTpWithSpec(
     speculator_mode: spec.SpeculatorMode,
     mtp_model_path: ?[]const u8,
     dflash2_model_path: ?[]const u8,
+    solospec_adapter_path: ?[]const u8,
     out: anytype,
 ) !void {
     var eng = try Qwen4Engine.initFromPackTp(allocator, io, device, q, sig, hsaco_dir, mem_kind, pack_path, .{
@@ -1437,6 +1438,7 @@ pub fn runRealQwen4SuiteTpWithSpec(
         .speculator_mode = speculator_mode,
         .mtp_model_path = mtp_model_path,
         .dflash2_model_path = dflash2_model_path,
+        .solospec_adapter_path = solospec_adapter_path,
     }, tp_world, topo, gpu_ids, null);
     defer eng.deinit();
 
