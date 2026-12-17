@@ -185,6 +185,35 @@ pub fn ExpertPager(comptime Format: type) type {
                 } else default_weights;
 
                 vpage.allocateLayerSlots(bonus_budget, weights, bonus_caps, bonus_out);
+
+                // Cap distributed bonus slots so sum(slots[l] * pb[l]) stays within byte budget
+                // (including uneven-layer per-layer fallback) while preserving the min_floor.
+                if (cfg.vram_slots_total == 0 and cfg.vram_budget_mb > 0) {
+                    var cur_bytes: u64 = 0;
+                    for (0..n_layers) |l| {
+                        cur_bytes +|= @as(u64, min_floor + bonus_out[l]) * @as(u64, page_bytes_per_layer[l]);
+                    }
+                    const cap_bytes: u64 = @as(u64, cfg.vram_budget_mb) * 1024 * 1024;
+                    while (cur_bytes > cap_bytes) {
+                        var trim_l: ?usize = null;
+                        var best_score: f64 = -1.0;
+                        for (0..n_layers) |l| {
+                            if (bonus_out[l] == 0) continue;
+                            const lw: f64 = if (weights[l] > 0.0) @floatCast(weights[l]) else 1.0e-6;
+                            const score = @as(f64, @floatFromInt(bonus_out[l])) / lw;
+                            if (trim_l == null or score > best_score or
+                                (score == best_score and page_bytes_per_layer[l] > page_bytes_per_layer[trim_l.?]))
+                            {
+                                trim_l = l;
+                                best_score = score;
+                            }
+                        }
+                        const tl = trim_l orelse break;
+                        bonus_out[tl] -= 1;
+                        cur_bytes -|= @as(u64, page_bytes_per_layer[tl]);
+                    }
+                }
+
                 for (0..n_layers) |l| {
                     vram_slots_per_layer[l] = min_floor + bonus_out[l];
                     total_vram_slots += vram_slots_per_layer[l];
@@ -1556,4 +1585,39 @@ test "MoeExpertPager staging rollback, demand miss accounting, and planned RAM s
     const st_after_hit = pager.snapshotStats();
     try std.testing.expectEqual(@as(u64, 4), st_after_hit.hits_vram);
     try std.testing.expectEqual(@as(u64, 0), st_after_hit.demand_misses);
+}
+
+test "MoeExpertPager bonus-slot distribution stays within byte budget on uneven 40-layer pack" {
+    const allocator = std.testing.allocator;
+    const n_layers: usize = 40;
+    const n_exp: usize = 64;
+    const mib: usize = 1024 * 1024;
+
+    var pbs: [n_layers]usize = undefined;
+    var weights: [n_layers]f32 = undefined;
+    pbs[0] = 4 * mib;
+    weights[0] = 10.0; // Skew weight onto larger layer 0 so naive trimming/overrun would overshoot 1280 MiB.
+    for (1..n_layers) |l| {
+        pbs[l] = 3 * mib;
+        weights[l] = 1.0;
+    }
+
+    const plan = try ExpertPager(Qwen4Format).planStagedLayout(allocator, n_layers, n_exp, &pbs, .{
+        .vram_budget_mb = 1280,
+        .min_slots_per_layer = 8,
+        .layer_weights = &weights,
+    });
+    defer plan.deinit(allocator);
+
+    var alloc_bytes: u64 = 0;
+    for (0..n_layers) |l| {
+        try std.testing.expect(plan.vram_slots_per_layer[l] >= 8);
+        alloc_bytes += @as(u64, plan.vram_slots_per_layer[l]) * @as(u64, pbs[l]);
+    }
+    const effective_bytes: u64 = if (plan.use_shared)
+        @as(u64, plan.total_vram_slots) * @as(u64, plan.max_pb)
+    else
+        alloc_bytes;
+    try std.testing.expect(effective_bytes <= 1280 * mib);
+    try std.testing.expect(!plan.use_shared);
 }

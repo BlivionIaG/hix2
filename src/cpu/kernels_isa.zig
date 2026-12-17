@@ -1254,7 +1254,8 @@ pub fn Impl(comptime W: comptime_int) type {
             inline for (0..8) |qi| {
                 inline for (0..4) |b| {
                     const code = (s[qi] >> @intCast(b * 8)) & 7;
-                    const wb = if (code < 4) lookupByteLut(cb3_neg, code) else lookupByteLut(cb3_pos, code - 4);
+                    // Sign-magnitude sm3 codes: 0..3 index cb3_pos, 4..7 index reversed cb3_neg[code - 4].
+                    const wb = if (code < 4) lookupByteLut(cb3_pos, code) else lookupByteLut(cb3_neg, code - 4);
                     total += @as(i32, wb) * @as(i32, x_p[qi * 4 + b]);
                 }
             }

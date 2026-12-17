@@ -1622,3 +1622,77 @@ test "hi2_v5_kfirst_gemv_i8_rows handles -128 codebook entries identically acros
         }
     }
 }
+
+test "hi2_v5_kfirst_gemv_i8_rows decodes 3-bit cb3_neg and cb3_pos against packCodesV5 reference across W=4, 8, 16" {
+    const allocator = std.testing.allocator;
+    const r_total: usize = 64;
+    const k_cols: usize = 64;
+    const ng: usize = k_cols / 32; // 2 groups of 32 columns, 3 words/group -> 6 words/row
+
+    const cb3 = [8]i8{ -101, -63, -29, -7, 11, 31, 67, 109 };
+    const p3 = hi2_v5.packCb3I8(cb3);
+
+    var asc_codes = try allocator.alloc(u8, r_total * k_cols);
+    defer allocator.free(asc_codes);
+    var row_words: [ng * 3]u32 = undefined;
+    var kfirst_codes = try allocator.alloc(u32, ng * 3 * 64);
+    defer allocator.free(kfirst_codes);
+
+    for (0..r_total) |r| {
+        const row_c = asc_codes[r * k_cols ..][0..k_cols];
+        for (0..k_cols) |k| {
+            row_c[k] = @intCast((r * 3 + k) % 8);
+        }
+        try hi2_v5.packCodesV5(row_c, 3, &row_words);
+        for (0..ng * 3) |wi| {
+            kfirst_codes[wi * 64 + r] = row_words[wi];
+        }
+    }
+
+    const block_off = [_]u32{0};
+    const block_nbits = [_]u8{3};
+    var row_scale: [64]f32 = undefined;
+    for (0..64) |r| row_scale[r] = 0.125 + @as(f32, @floatFromInt(r)) * 0.01;
+
+    var x_i8: [64]i8 = undefined;
+    for (0..64) |k| {
+        x_i8[k] = @as(i8, @intCast(@as(i32, @intCast((k * 13) % 91)) - 45));
+    }
+
+    const x_scale: f32 = 0.75;
+    var expected: [64]f32 = undefined;
+    for (0..r_total) |r| {
+        var acc: i32 = 0;
+        for (0..k_cols) |k| {
+            acc += @as(i32, cb3[asc_codes[r * k_cols + k]]) * @as(i32, x_i8[k]);
+        }
+        expected[r] = @as(f32, @floatFromInt(acc)) * (row_scale[r] * x_scale);
+    }
+
+    const dummy_cb4: [4]u32 = @splat(0);
+    inline for ([_]comptime_int{ 4, 8, 16 }) |W| {
+        const vt = kernels_isa.makeVtable(W);
+        var out_f32: [64]f32 = @splat(0.0);
+        vt.hi2_v5_kfirst_gemv_i8_rows(
+            &x_i8,
+            x_scale,
+            kfirst_codes.ptr,
+            &block_off,
+            &block_nbits,
+            &row_scale,
+            &dummy_cb4,
+            p3.pos,
+            p3.neg,
+            0,
+            &out_f32,
+            null,
+            r_total,
+            k_cols,
+            0,
+            1,
+        );
+        for (0..r_total) |r| {
+            try std.testing.expectEqual(expected[r], out_f32[r]);
+        }
+    }
+}
