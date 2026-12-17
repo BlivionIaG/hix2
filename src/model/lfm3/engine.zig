@@ -652,7 +652,7 @@ pub const Lfm3Engine = struct {
         const m: u32 = @intCast(toks.len);
         try self.rn.embed(&self.arena, toks, self.h.va);
         if (sl.runs.len > 0) try self.spliceImages(sl, start_pos, m, self.h.va);
-        const ref = [_]runner.SeqRef{.{ .st = &sl.state, .start_pos = start_pos, .rows = m }};
+        const ref = [_]runner.SeqRef{.{ .st = &sl.state, .start_pos = start_pos, .rows = m, .is_decode = false }};
         if (!want_tok) {
             try self.rn.forwardBatch(&ref, self.h.va, null);
             return 0;
@@ -744,7 +744,7 @@ pub const Lfm3Engine = struct {
             pf_is_last = pf.processed_pos + pf_chunk == pf.prompt_len;
             pf_want_tok = pf_is_last and pf.sampling.max_tokens > 0;
             const pf_toks = pf.history.items[pf.processed_pos..][0..pf_chunk];
-            refs[n] = .{ .st = &pf.state, .start_pos = @intCast(pf.processed_pos), .rows = @intCast(pf_chunk) };
+            refs[n] = .{ .st = &pf.state, .start_pos = @intCast(pf.processed_pos), .rows = @intCast(pf_chunk), .is_decode = false };
             const pf_h_va = self.h.va + @as(u64, n) * C.hidden * 2;
             const pf_sample_cpu = pf_want_tok and !slotIsSpeaking(pf);
 
@@ -808,7 +808,7 @@ pub const Lfm3Engine = struct {
                 pf_want_tok = pf_is_last and pf.sampling.max_tokens > 0;
                 const pf_toks = pf.history.items[pf.processed_pos..][0..pf_chunk];
                 @memcpy(self.ids_scratch[n .. n + pf_chunk], pf_toks);
-                refs[n] = .{ .st = &pf.state, .start_pos = @intCast(pf.processed_pos), .rows = @intCast(pf_chunk) };
+                refs[n] = .{ .st = &pf.state, .start_pos = @intCast(pf.processed_pos), .rows = @intCast(pf_chunk), .is_decode = false };
                 sps[n] = pf.sampling;
                 us[n] = uniform(pf);
                 total_rows += pf_chunk;

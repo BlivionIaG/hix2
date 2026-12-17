@@ -567,7 +567,7 @@ pub const SeqState = struct {
 };
 
 /// A run of `rows` consecutive hidden-state rows belonging to one sequence, at positions start_pos...
-pub const SeqRef = struct { st: *const SeqState, start_pos: u32, rows: u32 };
+pub const SeqRef = struct { st: *const SeqState, start_pos: u32, rows: u32, is_decode: bool = true };
 
 pub inline fn nowNs() u64 {
     return @intCast(util.common.nowNs());
@@ -686,6 +686,7 @@ pub const Runner = struct {
         r.bat_conv = false;
         r.bat_attn = false;
         r.graph_cache = .{};
+        r.sample_graph_cache = .{};
         r.active_graph = null;
         r.enforce_zero_eager_decode = false;
         r.batch_n = 0;
@@ -1467,8 +1468,10 @@ pub const Runner = struct {
         var m: u32 = 0;
         var all_decode = refs.len >= 2 and refs.len <= @min(self.max_batch, 16);
         var all_rows_one = refs.len >= 1 and refs.len <= @min(self.max_batch, abi.HIX2_LFM3_MEGA_MAX_B);
+        var has_decode_ref = false;
         for (refs) |r| {
             m += r.rows;
+            if (r.is_decode) has_decode_ref = true;
             if (r.rows != 1) {
                 all_decode = false;
                 all_rows_one = false;
@@ -1489,25 +1492,17 @@ pub const Runner = struct {
             return;
         }
 
-        const is_decode_step = (obs == null) and all_rows_one;
+        const is_decode_step = (obs == null) and all_rows_one and has_decode_ref;
         if (self.enforce_zero_eager_decode and obs == null) {
-            if (a8_on) {
-                for (refs) |r| {
-                    if (r.rows == 1) return error.EagerDecodeForbidden;
-                }
-            }
-            if (all_rows_one and refs.len > 1) {
+            if (a8_on and has_decode_ref) return error.EagerDecodeForbidden;
+            if (all_rows_one and refs.len > 1 and has_decode_ref) {
                 for (0..refs.len) |i| {
                     try self.forwardBatchAsync(refs[i .. i + 1], h + @as(u64, i) * C.hidden * 2, null);
                     if (i + 1 < refs.len) try self.sync();
                 }
                 return;
             }
-            if (!all_rows_one) {
-                for (refs) |r| {
-                    if (r.rows == 1) return error.EagerDecodeForbidden;
-                }
-            }
+            if (!all_rows_one and has_decode_ref) return error.EagerDecodeForbidden;
         }
         const use_graph = (obs == null) and (refs.len == 1 and refs[0].rows == 1) and !a8_on;
         const sink_mode: aql_graph.GraphCaptureMode = if (self.enforce_zero_eager_decode)
