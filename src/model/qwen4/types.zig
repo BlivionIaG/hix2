@@ -105,6 +105,7 @@ pub const Qwen4GraphKey = struct {
     is_verify: u8 = 0,
     ple_mode: u8 = 0, // 0=none, 1=async (ple_e_va patched), 3=sync
     need_full_logits: u8 = 0,
+    verify_num_banks: u8 = 0,
     sample_mask: u32 = 0,
     sampling_mask: u32 = 0,
     sparse_mask: u32 = 0,

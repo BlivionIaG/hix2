@@ -6861,6 +6861,7 @@ fn forwardBatchImpl(
                 0,
             .ple_mode = ple_mode,
             .need_full_logits = if (verify_opt != null and verify_opt.?.need_full_logits) 1 else 0,
+            .verify_num_banks = if (verify_opt) |vo| vo.num_banks else 0,
             .steer_sig = steer_ctx.sig,
         };
         const rk0_g = self.rankAt(0);
@@ -7476,9 +7477,15 @@ test "canUseForwardGraph allows stochastic, c>=2, k=0 verify, mixed decode, and 
     try std.testing.expect(!canUseForwardGraph(true, true, false, &mixed_items, null, 4));
     try std.testing.expect(!canUseForwardGraph(true, false, true, &mixed_items, null, 4));
 
-    // Verify GRAPH_MAX_BATCH=32 key distinguishes high-bit sample/sampling/sparse masks and need_full_logits
+    // Verify GRAPH_MAX_BATCH=32 key distinguishes high-bit sample/sampling/sparse masks, need_full_logits, and verify_num_banks
     const k_a = types.Qwen4GraphKey{ .n_seqs = 20, .need_full_logits = 0, .sample_mask = @as(u32, 1) << 19 };
     var k_b = k_a;
     k_b.need_full_logits = 1;
     try std.testing.expect(!std.meta.eql(k_a, k_b));
+
+    var k_c = k_a;
+    k_c.is_verify = 1;
+    var k_d = k_c;
+    k_d.verify_num_banks = 8;
+    try std.testing.expect(!std.meta.eql(k_c, k_d));
 }
