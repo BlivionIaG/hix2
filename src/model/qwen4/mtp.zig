@@ -2861,7 +2861,7 @@ pub const MtpRuntime = struct {
     fn slotSupportsBankedVerify(engine: anytype, sl: *const types.Qwen4SeqSlot) bool {
         const mc = &engine.w.mc;
         return engine.qsa_ws == null and
-            sl.processed_pos >= (sl.mrope_pos.len / 3) and
+            sl.processed_pos >= forward.mropeTableEndPos(sl.mrope_pos.len, mc.indexer_compress_ratio) and
             sl.processed_pos >= sl.prompt_len and
             (engine.w.num_ple_layers == 0 or (mc.ple_conv_kernel_size -| 1) * @max(@as(u32, 1), mc.ngram_size) <= 16) and
             mc.indexer_compress_ratio <= 16;
@@ -5123,7 +5123,7 @@ test "MTP slotSupportsBankedVerify permits multimodal decode and expert_pager pa
     }{};
     var sl = types.Qwen4SeqSlot{
         .prompt_len = 3,
-        .processed_pos = 3,
+        .processed_pos = 16,
         .rope_delta = -2,
         .mrope_pos = &mrope_tbl,
         .ple_conv_state = &.{},
@@ -5133,6 +5133,8 @@ test "MTP slotSupportsBankedVerify permits multimodal decode and expert_pager pa
         .qsa_idx_k_comp = &.{},
     };
     try std.testing.expect(MtpRuntime.slotSupportsBankedVerify(&mock_engine, &sl));
-    sl.processed_pos = 2;
+    sl.processed_pos = 15;
+    try std.testing.expect(!MtpRuntime.slotSupportsBankedVerify(&mock_engine, &sl));
+    sl.processed_pos = 3;
     try std.testing.expect(!MtpRuntime.slotSupportsBankedVerify(&mock_engine, &sl));
 }

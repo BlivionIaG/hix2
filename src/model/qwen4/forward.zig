@@ -2083,8 +2083,17 @@ pub fn submitQsaAttnReduce(
     try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_reduce, .{ m_tokens, h_q, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qsa_red), null, opts);
 }
 
-pub fn itemUsesMropeTable(it: types.BatchSeqItem) bool {
-    return it.sl.mrope_pos.len > 0 and it.pos_start < (it.sl.mrope_pos.len / 3);
+/// Minimum token position at which all QSA indexer compression blocks
+/// overlapping `mrope_pos` are complete and no kernel reads the mRoPE table.
+pub fn mropeTableEndPos(mrope_pos_len: usize, compress_ratio: u32) usize {
+    const mrope_len = mrope_pos_len / 3;
+    if (mrope_len == 0) return 0;
+    const r: usize = @max(@as(usize, 1), @as(usize, compress_ratio));
+    return ((mrope_len + r - 1) / r) * r;
+}
+
+pub fn itemUsesMropeTable(it: types.BatchSeqItem, compress_ratio: u32) bool {
+    return it.pos_start < mropeTableEndPos(it.sl.mrope_pos.len, compress_ratio);
 }
 
 pub fn itemHasVisInject(it: types.BatchSeqItem) bool {
@@ -2103,6 +2112,7 @@ pub fn canUseForwardGraph(
     qsa_stage_active: bool,
     items: []const types.BatchSeqItem,
     verify_opt: ?VerifyBatchOpts,
+    compress_ratio: u32,
 ) bool {
     if (!enable_graphs or has_qsa_ws or qsa_stage_active) return false;
     if (items.len == 0 or items.len > types.GRAPH_MAX_BATCH) return false;
@@ -2111,7 +2121,7 @@ pub fn canUseForwardGraph(
     }
     for (items) |it| {
         if (it.tokens.len < 1 or it.tokens.len > 8 or it.sl.slot_idx >= 256) return false;
-        if (itemUsesMropeTable(it) or itemHasVisInject(it)) return false;
+        if (itemUsesMropeTable(it, compress_ratio) or itemHasVisInject(it)) return false;
     }
     return true;
 }
@@ -4259,7 +4269,7 @@ pub fn submitLayerQsa(
         const len_i: u32 = @intCast(it.tokens.len);
         const r_sl = &rk.slots[it.sl.slot_idx];
         const ring_read_va = if (qsa_ring_vb) |vb| qsa_ring_banks[vb.base_bank] else r_sl.qsa_idx_k_ring[lw.sub_idx].va;
-        const use_mrope_tbl = itemUsesMropeTable(it);
+        const use_mrope_tbl = itemUsesMropeTable(it, i_comp);
         const ipa = abi.Hix2Qwen4QsaIdxPrepArgs{
             .qk_idx_va = rk.scratch.qsa_idx_qk.va + toff * @as(u64, (i_h + 1) * i_d) * 2,
             .q_ln_w_va = qw.idx_q_ln.va,
@@ -4335,7 +4345,7 @@ pub fn submitLayerQsa(
         if (len_i > 4 and graph_cap == null and ((it.pos_start + len_i) % i_comp) == 0) {
             continue;
         }
-        const use_mrope_tbl_rc = itemUsesMropeTable(it);
+        const use_mrope_tbl_rc = itemUsesMropeTable(it, i_comp);
         const rc_ipa = abi.Hix2Qwen4QsaIdxPrepArgs{
             .qk_idx_va = rk.scratch.qsa_idx_qk.va + toff * @as(u64, (i_h + 1) * i_d) * 2,
             .q_ln_w_va = qw.idx_q_ln.va,
@@ -4404,7 +4414,7 @@ pub fn submitLayerQsa(
             const r_sl = &rk.slots[it.sl.slot_idx];
             const qsa_bt_va = kp.block_table_slices[lw.sub_idx].va +
                 @as(u64, it.sl.slot_idx) * max_blks_per_seq * 4;
-            const use_mrope_tbl_q = itemUsesMropeTable(it);
+            const use_mrope_tbl_q = itemUsesMropeTable(it, i_comp);
             const qpa = abi.Hix2Qwen4QsaPrepArgs{
                 .q_gate_va = rk.scratch.qsa_q_gate.va + toff * @as(u64, h_q * 2 * D) * 2,
                 .k_va = rk.scratch.qsa_k.va + toff * @as(u64, h_kv * D) * 2,
@@ -6610,7 +6620,7 @@ fn forwardBatchImpl(
         }
     }
 
-    const can_use_graph = canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt);
+    const can_use_graph = canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const use_split_graph = can_use_graph and (self.w.expert_pager != null);
     const io_slot: u8 = if (can_use_graph) 0 else self.step_io_slot;
     if (!can_use_graph) self.step_io_slot ^= 1;
@@ -6935,7 +6945,7 @@ fn forwardBatchImpl(
         var mrope_src: ?[]const u32 = null;
         var vis_cnt: usize = 0;
         for (items) |it| {
-            if (itemUsesMropeTable(it)) mrope_src = it.sl.mrope_pos;
+            if (itemUsesMropeTable(it, mc.indexer_compress_ratio)) mrope_src = it.sl.mrope_pos;
             if (it.sl.vis_dst_pos.len > 0 and it.tokens.len > 0) {
                 const lo = it.pos_start;
                 const hi = it.pos_start + @as(u32, @intCast(it.tokens.len));
@@ -7405,17 +7415,31 @@ test "canUseForwardGraph allows stochastic, c>=2, k=0 verify, mixed decode, and 
         .{ .sl = &sl_text, .tokens = &tok1, .pos_start = 10, .do_sample = true, .sampling = .{ .temperature = 0.7 } },
         .{ .sl = &sl_mm, .tokens = &tok3, .pos_start = 4, .do_sample = false },
     };
-    try std.testing.expect(canUseForwardGraph(true, false, false, &mixed_items, null));
-    try std.testing.expect(!itemUsesMropeTable(mixed_items[1]));
+    try std.testing.expect(canUseForwardGraph(true, false, false, &mixed_items, null, 4));
+    try std.testing.expect(!itemUsesMropeTable(mixed_items[1], 4));
     try std.testing.expect(!itemHasVisInject(mixed_items[1]));
 
     // Multimodal prompt position inside mrope table/vis inject falls back cleanly
     const mm_prefill = [_]types.BatchSeqItem{
         .{ .sl = &sl_mm, .tokens = &tok1, .pos_start = 2, .do_sample = false },
     };
-    try std.testing.expect(itemUsesMropeTable(mm_prefill[0]));
+    try std.testing.expect(itemUsesMropeTable(mm_prefill[0], 4));
     try std.testing.expect(itemHasVisInject(mm_prefill[0]));
-    try std.testing.expect(!canUseForwardGraph(true, false, false, &mm_prefill, null));
+    try std.testing.expect(!canUseForwardGraph(true, false, false, &mm_prefill, null, 4));
+
+    // Overlapping QSA compression block (mrope_len=5, compress_ratio=4) keeps table until pos=8
+    var mrope_unaligned: [15]u32 = @splat(1); // 5 tokens -> aligned block end = 8
+    var sl_mm_unaligned = sl_mm;
+    sl_mm_unaligned.mrope_pos = &mrope_unaligned;
+    const mm_overlap5 = [_]types.BatchSeqItem{.{ .sl = &sl_mm_unaligned, .tokens = &tok1, .pos_start = 5, .do_sample = false }};
+    const mm_overlap7 = [_]types.BatchSeqItem{.{ .sl = &sl_mm_unaligned, .tokens = &tok1, .pos_start = 7, .do_sample = false }};
+    const mm_past8 = [_]types.BatchSeqItem{.{ .sl = &sl_mm_unaligned, .tokens = &tok1, .pos_start = 8, .do_sample = false }};
+    try std.testing.expect(itemUsesMropeTable(mm_overlap5[0], 4));
+    try std.testing.expect(!canUseForwardGraph(true, false, false, &mm_overlap5, null, 4));
+    try std.testing.expect(itemUsesMropeTable(mm_overlap7[0], 4));
+    try std.testing.expect(!canUseForwardGraph(true, false, false, &mm_overlap7, null, 4));
+    try std.testing.expect(!itemUsesMropeTable(mm_past8[0], 4));
+    try std.testing.expect(canUseForwardGraph(true, false, false, &mm_past8, null, 4));
 
     // Verify k=0 (len=1) and need_full_logits=true (T>0) both remain graphable
     const k0_verify = [_]types.BatchSeqItem{
@@ -7433,24 +7457,24 @@ test "canUseForwardGraph allows stochastic, c>=2, k=0 verify, mixed decode, and 
         .base_bank = 2,
         .num_banks = 8,
     };
-    try std.testing.expect(canUseForwardGraph(true, false, false, &k0_verify, vo_full));
+    try std.testing.expect(canUseForwardGraph(true, false, false, &k0_verify, vo_full, 4));
 
     // Banked verify only graphs for c=1, unbanked verify graphs for c>=2
     const c2_verify = [_]types.BatchSeqItem{
         .{ .sl = &sl_text, .tokens = &tok3, .pos_start = 10, .do_sample = false },
         .{ .sl = &sl_mm, .tokens = &tok3, .pos_start = 4, .do_sample = false },
     };
-    try std.testing.expect(!canUseForwardGraph(true, false, false, &c2_verify, vo_full));
+    try std.testing.expect(!canUseForwardGraph(true, false, false, &c2_verify, vo_full, 4));
     var vo_unbanked = vo_full;
     vo_unbanked.num_banks = 0;
-    try std.testing.expect(canUseForwardGraph(true, false, false, &c2_verify, vo_unbanked));
+    try std.testing.expect(canUseForwardGraph(true, false, false, &c2_verify, vo_unbanked, 4));
 
     // Chunk >8 tokens, qsa_ws, qsa_stage_active, or enable_graphs=false stay ungraphed
     const big_chunk = [_]types.BatchSeqItem{.{ .sl = &sl_text, .tokens = &tok9, .pos_start = 0, .do_sample = false }};
-    try std.testing.expect(!canUseForwardGraph(true, false, false, &big_chunk, null));
-    try std.testing.expect(!canUseForwardGraph(false, false, false, &mixed_items, null));
-    try std.testing.expect(!canUseForwardGraph(true, true, false, &mixed_items, null));
-    try std.testing.expect(!canUseForwardGraph(true, false, true, &mixed_items, null));
+    try std.testing.expect(!canUseForwardGraph(true, false, false, &big_chunk, null, 4));
+    try std.testing.expect(!canUseForwardGraph(false, false, false, &mixed_items, null, 4));
+    try std.testing.expect(!canUseForwardGraph(true, true, false, &mixed_items, null, 4));
+    try std.testing.expect(!canUseForwardGraph(true, false, true, &mixed_items, null, 4));
 
     // Verify GRAPH_MAX_BATCH=32 key distinguishes high-bit sample/sampling/sparse masks and need_full_logits
     const k_a = types.Qwen4GraphKey{ .n_seqs = 20, .need_full_logits = 0, .sample_mask = @as(u32, 1) << 19 };

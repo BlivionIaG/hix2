@@ -184,8 +184,8 @@ pub const Qwen4Engine = struct {
         return self.mega_worker != null and self.supportsMegakernelModel();
     }
 
-    pub fn slotVerifyMegaEligible(sl: *const types.Qwen4SeqSlot) bool {
-        return sl.processed_pos >= (sl.mrope_pos.len / 3) and
+    pub fn slotVerifyMegaEligible(sl: *const types.Qwen4SeqSlot, compress_ratio: u32) bool {
+        return sl.processed_pos >= forward.mropeTableEndPos(sl.mrope_pos.len, compress_ratio) and
             sl.processed_pos >= sl.prompt_len and
             sl.rope_delta == 0;
     }
@@ -219,7 +219,7 @@ pub const Qwen4Engine = struct {
             verify_m8_ok and
             uniq_aux_layers and
             (@as(usize, self.w.mc.num_experts_per_tok) * m_tokens <= abi.HIX2_QWEN4_VERIFY_MAX_UNIQ_EXPERTS) and
-            slotVerifyMegaEligible(sl);
+            slotVerifyMegaEligible(sl, self.w.mc.indexer_compress_ratio);
     }
 
     pub fn stepTokIdsVa(self: *const Qwen4Engine, r: usize, io_slot: u8, rk: weights.Qwen4RankView) u64 {
@@ -3414,12 +3414,19 @@ test "Qwen4Engine.slotVerifyMegaEligible gates multimodal mRoPE table and rope_d
         .qsa_idx_k_ring = &.{},
         .qsa_idx_k_comp = &.{},
     };
-    try std.testing.expect(Qwen4Engine.slotVerifyMegaEligible(&sl));
+    try std.testing.expect(Qwen4Engine.slotVerifyMegaEligible(&sl, 4));
 
     sl.rope_delta = 1;
-    try std.testing.expect(!Qwen4Engine.slotVerifyMegaEligible(&sl));
+    try std.testing.expect(!Qwen4Engine.slotVerifyMegaEligible(&sl, 4));
 
     sl.rope_delta = 0;
     sl.processed_pos = 3;
-    try std.testing.expect(!Qwen4Engine.slotVerifyMegaEligible(&sl));
+    try std.testing.expect(!Qwen4Engine.slotVerifyMegaEligible(&sl, 4));
+
+    var mrope_unaligned: [15]u32 = @splat(0); // 5 tokens -> aligned block end = 8
+    sl.mrope_pos = &mrope_unaligned;
+    sl.processed_pos = 7;
+    try std.testing.expect(!Qwen4Engine.slotVerifyMegaEligible(&sl, 4));
+    sl.processed_pos = 8;
+    try std.testing.expect(Qwen4Engine.slotVerifyMegaEligible(&sl, 4));
 }

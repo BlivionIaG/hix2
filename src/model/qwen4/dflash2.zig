@@ -1646,7 +1646,7 @@ pub const DFlash2Runtime = struct {
         } else {
             const use_banked_verify: bool = (ver_n <= NUM_VERIFY_BANKS and
                 engine.qsa_ws == null and
-                sl.processed_pos >= (sl.mrope_pos.len / 3) and
+                sl.processed_pos >= forward.mropeTableEndPos(sl.mrope_pos.len, mc.indexer_compress_ratio) and
                 sl.processed_pos >= sl.prompt_len and
                 (engine.w.num_ple_layers == 0 or (mc.ple_conv_kernel_size -| 1) * @max(@as(u32, 1), mc.ngram_size) <= 16) and
                 mc.indexer_compress_ratio <= 16);
