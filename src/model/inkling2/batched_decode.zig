@@ -151,7 +151,6 @@ pub const BatchedGraphKey = struct {
     full_split_kv: u32,
     win_max_splits: u32,
     stochastic_mask: u32,
-    sampling_sig: u64,
 };
 
 pub const BatchedGraphCache = aql_graph.AqlGraphCache(BatchedGraphKey, GRAPH_CACHE_CAP, 1024 * 1024);
@@ -209,20 +208,6 @@ fn computeStochasticMask(sampling_per_slot: ?[]const prefill.SamplingParams, n: 
         }
     }
     return mask;
-}
-
-fn computeSamplingSig(sampling_per_slot: ?[]const prefill.SamplingParams, n: usize) u64 {
-    const sps = sampling_per_slot orelse return 0;
-    var sig: u64 = 0;
-    for (sps[0..n], 0..) |sp, bi| {
-        if (sp.temperature > 0.0) {
-            const mix = (@as(u64, @as(u32, @bitCast(sp.temperature))) << 32) ^
-                (@as(u64, @as(u32, @bitCast(sp.top_p))) << 16) ^
-                @as(u64, sp.top_k);
-            sig = sig *% 0x9e3779b97f4a7c15 +% (mix ^ @as(u64, bi));
-        }
-    }
-    return sig;
 }
 
 pub const BatchedDecodeWorkspace = struct {
@@ -1119,12 +1104,14 @@ fn endAndReplayBatchedSplitSeg(
     models: []const *decode.MegaModel,
     queues: []const hal.QueueHandle,
     tp_capturing: *[8]bool,
+    submitted_work: *[8]bool,
     active_graphs: *const [8]*aql_graph.AqlGraph,
     sigs: ?[]hal.Signal,
 ) !void {
     for (0..w) |r| {
         try models[r].device.endGraphCapture(queues[r]);
         tp_capturing[r] = false;
+        submitted_work[r] = true;
         try models[r].device.replayGraph(queues[r], active_graphs[r], if (sigs) |s| &s[r] else null);
     }
 }
@@ -1133,12 +1120,14 @@ fn replayBatchedSplitSeg(
     w: usize,
     models: []const *decode.MegaModel,
     queues: []const hal.QueueHandle,
+    submitted_work: *[8]bool,
     plans: *const [8]?*BatchedSplitGraphCache.Plan,
     seg_idx: usize,
     sigs: ?[]hal.Signal,
 ) !void {
     for (0..w) |r| {
         const g = plans[r].?.segGraph(seg_idx).?;
+        submitted_work[r] = true;
         try models[r].device.replayGraph(queues[r], g, if (sigs) |s| &s[r] else null);
     }
 }
@@ -1265,8 +1254,12 @@ fn runBatchedDecodeStepCore(
     if (sampling_per_slot) |sps| {
         if (sps.len != B_usize) return error.InvalidArgs;
     }
-    errdefer for (models) |mm| {
-        if (mm.expert_pager) |*ep| ep.unpinAllLayers();
+    var submitted_work: [8]bool = @splat(false);
+    var drain_ok: bool = true;
+    errdefer if (drain_ok) {
+        for (models) |mm| {
+            if (mm.expert_pager) |*ep| ep.unpinAllLayers();
+        }
     };
 
     const B: u32 = @intCast(B_usize);
@@ -1309,7 +1302,6 @@ fn runBatchedDecodeStepCore(
     const need_stage = host_sample_tp or copy_logits_1p;
     const gpu_sample_1p = (!is_tp and any_stochastic);
     const stoch_mask: u32 = if (!is_tp) computeStochasticMask(sampling_per_slot, B_usize) else 0;
-    const sampling_sig: u64 = if (!is_tp) computeSamplingSig(sampling_per_slot, B_usize) else 0;
 
     var all_staged = false;
     if (need_stage) {
@@ -1362,7 +1354,6 @@ fn runBatchedDecodeStepCore(
             .full_split_kv = splits.full_split_kv,
             .win_max_splits = splits.win,
             .stochastic_mask = stoch_mask,
-            .sampling_sig = sampling_sig,
         };
         if (use_split_graphs) {
             const num_segs = PagerMod.NUM_VISITS * 2 + 1;
@@ -1384,12 +1375,33 @@ fn runBatchedDecodeStepCore(
         }
     }
     errdefer {
+        const had_cap = tp_capturing;
         for (0..w) |r| {
             if (tp_capturing[r]) {
-                models[r].device.endGraphCapture(queues[r]) catch {};
+                models[r].device.endGraphCapture(queues[r]) catch {
+                    drain_ok = false;
+                };
+                tp_capturing[r] = false;
+            }
+        }
+        for (0..w) |r| {
+            if (submitted_work[r]) {
+                const barrier_ok = blk_b: {
+                    models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]) catch break :blk_b false;
+                    models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000) catch break :blk_b false;
+                    submitted_work[r] = false;
+                    break :blk_b true;
+                };
+                if (!barrier_ok) drain_ok = false;
+            }
+        }
+        if (drain_ok) {
+            for (0..w) |r| {
                 if (use_split_graphs) {
-                    if (split_plans[r]) |sp| workspaces[r].split_graph_cache.invalidate(sp);
-                } else {
+                    if (split_any_cap or had_cap[r]) {
+                        if (split_plans[r]) |sp| workspaces[r].split_graph_cache.invalidate(sp);
+                    }
+                } else if (had_cap[r]) {
                     workspaces[r].graph_cache.invalidate(tp_entries[r]);
                 }
             }
@@ -1404,6 +1416,7 @@ fn runBatchedDecodeStepCore(
         }
         if (!seg0_hit) {
             for (0..w) |r| {
+                if (!tp_capturing[r]) submitted_work[r] = true;
                 const m = models[r];
                 const ws = workspaces[r];
                 const k = kernels[r];
@@ -1430,7 +1443,7 @@ fn runBatchedDecodeStepCore(
                     for (0..w) |r| {
                         advanceVisitPreCounters(v, models[r].layer_descs[ve.layer_idx].is_boundary, &n_blocks[r], &n_pre[r], &n_prev[r]);
                     }
-                    try replayBatchedSplitSeg(w, models, queues, &split_plans, seg_pre, sigs[0..w]);
+                    try replayBatchedSplitSeg(w, models, queues, &submitted_work, &split_plans, seg_pre, sigs[0..w]);
                     split_any_hit = true;
                 } else {
                     if (v > 0) {
@@ -1469,11 +1482,12 @@ fn runBatchedDecodeStepCore(
                             try submitVisitLookaheadRouter(models[r], workspaces[r], queues[r], kernels[r], v);
                         }
                     }
-                    try endAndReplayBatchedSplitSeg(w, models, queues, &tp_capturing, &active_split_graphs, sigs[0..w]);
+                    try endAndReplayBatchedSplitSeg(w, models, queues, &tp_capturing, &submitted_work, &active_split_graphs, sigs[0..w]);
                 }
 
                 for (0..w) |r| {
                     try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
+                    submitted_work[r] = false;
                 }
                 const tk_usize: usize = @intCast(top_k);
                 const rids_len = B_usize * tk_usize;
@@ -1505,7 +1519,7 @@ fn runBatchedDecodeStepCore(
                         }
                     }
                     if (allBatchedSplitHavePackets(w, &split_plans, seg_post)) {
-                        try replayBatchedSplitSeg(w, models, queues, &split_plans, seg_post, null);
+                        try replayBatchedSplitSeg(w, models, queues, &submitted_work, &split_plans, seg_post, null);
                         split_any_hit = true;
                     } else {
                         try beginBatchedSplitCap(w, models, queues, &split_plans, seg_post, &tp_capturing, &active_split_graphs);
@@ -1567,18 +1581,25 @@ fn runBatchedDecodeStepCore(
                             };
                             try m.device.submitKernelEx(queues[0], k.moe_accum_sconv_res, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&macc), null, q_pipe);
                         }
-                        try endAndReplayBatchedSplitSeg(w, models, queues, &tp_capturing, &active_split_graphs, null);
+                        try endAndReplayBatchedSplitSeg(w, models, queues, &tp_capturing, &submitted_work, &active_split_graphs, null);
                     }
                 } else {
                     var sub_start: usize = 0;
                     while (sub_start < B_usize) {
                         if (sub_start > 0) {
-                            for (0..w) |r| try models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]);
-                            for (0..w) |r| try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
+                            for (0..w) |r| {
+                                submitted_work[r] = true;
+                                try models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]);
+                            }
+                            for (0..w) |r| {
+                                try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
+                                submitted_work[r] = false;
+                            }
                         }
                         const sub = try visit_ops.packNextMoeSubBatch(rids_host, sub_start, B_usize, tk_usize, emod, cap_slots, models[0].host_uniq_eids);
                         const sub_b: u32 = @intCast(sub.sub_end - sub_start);
                         for (0..w) |r| {
+                            submitted_work[r] = true;
                             const m = models[r];
                             const ws = workspaces[r];
                             const lay = &m.layer_descs[ve.layer_idx];
@@ -1651,6 +1672,7 @@ fn runBatchedDecodeStepCore(
                 continue;
             }
             for (0..w) |r| {
+                if (!tp_capturing[r]) submitted_work[r] = true;
                 try submitVisitPreD1(
                     models[r],
                     workspaces[r],
@@ -1687,6 +1709,7 @@ fn runBatchedDecodeStepCore(
                 }
                 for (0..w) |r| {
                     try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
+                    submitted_work[r] = false;
                 }
 
                 const rids_host = models[0].host_rids[0..rids_len];
@@ -1831,6 +1854,7 @@ fn runBatchedDecodeStepCore(
 
         if (!head_hit) {
             for (0..w) |r| {
+                if (!cap) submitted_work[r] = true;
                 const m = models[r];
                 const ws = workspaces[r];
                 const k = kernels[r];
@@ -1903,6 +1927,9 @@ fn runBatchedDecodeStepCore(
                                 try m.device.submitKernelEx(queues[0], sm_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&s_args), end_sig, s_opts);
                                 if (cap) {
                                     try head_graphs[0].recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "rand_u01"), .rand_f32);
+                                    try head_graphs[0].recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "temperature"), .temp_f32);
+                                    try head_graphs[0].recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "top_p"), .top_p_f32);
+                                    try head_graphs[0].recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "top_k"), .top_k_u32);
                                 }
                             } else if (use_two_stage) {
                                 any_two_stage = true;
@@ -2012,21 +2039,34 @@ fn runBatchedDecodeStepCore(
         }
         if (gpu_sample_1p) {
             var rand_arr: [32]f32 = @splat(0.0);
+            var temp_arr: [32]f32 = @splat(1.0);
+            var top_p_arr: [32]f32 = @splat(1.0);
+            var top_k_arr: [32]u32 = @splat(0);
             const sps = sampling_per_slot.?;
             for (sps[0..B_usize], 0..) |sp, bi| {
                 if (sp.temperature > 0.0) {
                     rand_arr[bi] = prefill.randU01FromSeed(sp.seed, seq_pos[bi]);
+                    temp_arr[bi] = sp.temperature;
+                    top_p_arr[bi] = sp.top_p;
+                    top_k_arr[bi] = sp.top_k;
                 }
             }
-            head_graphs[0].applyPatches(&.{}, rand_arr[0..B_usize]);
+            head_graphs[0].applyPatchContext(.{
+                .rand_per_seq = rand_arr[0..B_usize],
+                .temp_per_seq = temp_arr[0..B_usize],
+                .top_p_per_seq = top_p_arr[0..B_usize],
+                .top_k_per_seq = top_k_arr[0..B_usize],
+            });
         }
         const replay_sig_all_staged = need_stage and all_staged;
         for (0..w) |r| {
+            submitted_work[r] = true;
             try models[r].device.replayGraph(queues[r], head_graphs[r], if (replay_sig_all_staged) null else &sigs[r]);
         }
         if (!replay_sig_all_staged) {
             for (0..w) |r| {
                 try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
+                submitted_work[r] = false;
             }
             if (is_tp) try tp_group.?.checkAbort();
         }
@@ -2035,16 +2075,21 @@ fn runBatchedDecodeStepCore(
     if (!host_sample_tp) {
         if (!use_graphs and !(copy_logits_1p and all_staged)) {
             if (is_tp) {
+                for (0..w) |r| submitted_work[r] = true;
                 try tp_group.?.argmaxF32(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offsets[0..w], B_usize, queues[0..w], sigs[0..w]);
+                for (0..w) |r| submitted_work[r] = false;
             } else {
                 try models[0].device.waitSignal(queues[0], &sigs[0], 10_000_000_000);
+                submitted_work[0] = false;
             }
         }
         if (copy_logits_1p) {
             if (all_staged) {
                 const n_bytes = B_usize * models[0].vocab_local * @sizeOf(f32);
+                submitted_work[0] = true;
                 try models[0].device.submitCopyAsync(queues[0], workspaces[0].tp_logits_stage.?.va, workspaces[0].logits_s.va, n_bytes, &sigs[0]);
                 try models[0].device.waitSignal(queues[0], &sigs[0], 10_000_000_000);
+                submitted_work[0] = false;
                 const s_ptr: [*]const f32 = @ptrCast(@alignCast(workspaces[0].tp_logits_stage.?.host_ptr.?));
                 @memcpy(out_logits.?, s_ptr[0 .. B_usize * models[0].vocab_local]);
             } else {
@@ -2058,15 +2103,18 @@ fn runBatchedDecodeStepCore(
                 const m = models[r];
                 const ws = workspaces[r];
                 const n_bytes = B_usize * m.vocab_local * @sizeOf(f32);
+                submitted_work[r] = true;
                 try m.device.submitCopyAsync(queues[r], ws.tp_logits_stage.?.va, ws.logits_s.va, n_bytes, &sigs[r]);
             }
             for (0..w) |r| {
                 try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
+                submitted_work[r] = false;
             }
             if (is_tp) try tp_group.?.checkAbort();
         } else if (!use_graphs) {
             for (0..w) |r| {
                 try models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000);
+                submitted_work[r] = false;
             }
             if (is_tp) try tp_group.?.checkAbort();
         }

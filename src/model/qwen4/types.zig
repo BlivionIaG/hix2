@@ -97,7 +97,7 @@ pub const GRAPH_MAX_BATCH: usize = 32;
 pub const GRAPH_CACHE_CAP: usize = 32;
 pub const GRAPH_KA_CAPACITY: usize = 2 * 1024 * 1024;
 pub const SPLIT_GRAPH_CACHE_CAP: usize = 4;
-pub const SPLIT_GRAPH_KA_CAP: usize = 32 * 1024;
+pub const SPLIT_GRAPH_KA_CAP: usize = 96 * 1024;
 
 pub const Qwen4GraphKey = struct {
     n_seqs: u16 = 0,
@@ -108,7 +108,6 @@ pub const Qwen4GraphKey = struct {
     sample_mask: u32 = 0,
     sampling_mask: u32 = 0,
     sparse_mask: u32 = 0,
-    sampling_sig: u64 = 0,
     steer_sig: u64 = 0,
     slots: [GRAPH_MAX_BATCH]u8 = @splat(0xFF),
     tok_lens: [GRAPH_MAX_BATCH]u8 = @splat(0),

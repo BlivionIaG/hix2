@@ -5602,6 +5602,9 @@ pub const CapturePatchData = struct {
     pos: []const u32,
     tok_len: []const u32,
     rand: []const f32,
+    temp: []const f32,
+    top_p: []const f32,
+    top_k: []const u32,
     rope_delta: []const i32,
     ple_async_active: bool,
     ple_buf_used: u8,
@@ -5615,6 +5618,9 @@ fn buildRankPatchCtx(self: anytype, r: usize, pd: CapturePatchData) aql_graph.Pa
         .pos_per_seq = pd.pos,
         .tok_len_per_seq = pd.tok_len,
         .rand_per_seq = pd.rand,
+        .temp_per_seq = pd.temp,
+        .top_p_per_seq = pd.top_p,
+        .top_k_per_seq = pd.top_k,
         .rope_delta_per_seq = pd.rope_delta,
         .ple_base_va = ple_base,
         .ple_stride_bytes = pd.ple_e_stride,
@@ -5627,6 +5633,7 @@ fn finishCapturedGraphs(
     w: usize,
     active_capture: *bool,
     tp_capturing: *[abi.HIX2_TP_MAX_WORLD]bool,
+    submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
     active_graphs: *const [abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph,
     pd: CapturePatchData,
     sig_mode: ReplaySigMode,
@@ -5643,7 +5650,8 @@ fn finishCapturedGraphs(
             .step_sig => rk.sig,
             .drain_sig => rk.drain_sig,
         };
-        try replayGraphRank(self, r, rk.q, g, sig_r);
+        submitted_work[r] = true;
+        try replayGraphRank(self, r, rk.q, g, sig_r, count_capture);
     }
     active_capture.* = false;
     if (count_capture) self.graph_captures += 1;
@@ -5670,6 +5678,7 @@ fn beginSplitSegmentCapture(
     tp_capturing: *[abi.HIX2_TP_MAX_WORLD]bool,
     active_graphs: *[abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph,
 ) !void {
+    active_capture.* = true;
     for (0..w) |r| {
         const rk = self.rankAt(r);
         const g = try types.Qwen4SplitGraphCache.ensureSegGraph(split_plans[r].?, seg_idx, self.allocator, self.device);
@@ -5677,7 +5686,6 @@ fn beginSplitSegmentCapture(
         tp_capturing[r] = true;
         active_graphs[r] = g;
     }
-    active_capture.* = true;
 }
 
 fn replaySplitSegment(
@@ -5687,6 +5695,7 @@ fn replaySplitSegment(
     seg_idx: usize,
     pd: CapturePatchData,
     sig_mode: ReplaySigMode,
+    submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
 ) !void {
     for (0..w) |r| {
         const rk = self.rankAt(r);
@@ -5697,7 +5706,8 @@ fn replaySplitSegment(
             .step_sig => rk.sig,
             .drain_sig => rk.drain_sig,
         };
-        try replayGraphRank(self, r, rk.q, g, sig_r);
+        submitted_work[r] = true;
+        try replayGraphRank(self, r, rk.q, g, sig_r, false);
     }
 }
 
@@ -5793,10 +5803,11 @@ fn replayGraphRank(
     q: hal.QueueHandle,
     graph: *const hal.AqlGraph,
     sig: ?*hal.Signal,
+    reset_trace: bool,
 ) hal.Error!void {
     if (r == 0) {
         if (self.prof) |p| {
-            p.beginKernelTraceStep();
+            if (reset_trace) p.beginKernelTraceStep();
             var patch_buf: [prof_mod.MAX_PHASE_SIGNALS]hal.PhaseSignalPatch = undefined;
             const patches = p.buildGraphPhasePatches(graph.phase_marks.items, &patch_buf);
             if (patches.len > 0) {
@@ -5815,6 +5826,7 @@ fn submitFinalLmHeadAndSample(
     any_stochastic: bool,
     active_capture: *bool,
     tp_capturing: *[abi.HIX2_TP_MAX_WORLD]bool,
+    submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
     active_graphs: *[abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph,
     split_plans: *const [abi.HIX2_TP_MAX_WORLD]?*types.Qwen4SplitGraphCache.Plan,
     patch_data: CapturePatchData,
@@ -5832,12 +5844,15 @@ fn submitFinalLmHeadAndSample(
         const seg_head = 2 * self.w.layers.len;
         if (allSplitHavePackets(w, split_plans, seg_head)) {
             const sig_mode: ReplaySigMode = if (w > 1 and any_stochastic and !all_staged) .none else .step_sig;
-            try replaySplitSegment(self, w, split_plans, seg_head, patch_data, sig_mode);
+            try replaySplitSegment(self, w, split_plans, seg_head, patch_data, sig_mode, submitted_work);
             split_any_hit.* = true;
             return;
         }
         try beginSplitSegmentCapture(self, w, split_plans, seg_head, active_capture, tp_capturing, active_graphs);
         split_any_cap.* = true;
+    }
+    if (!active_capture.*) {
+        for (0..w) |r| submitted_work[r] = true;
     }
 
     var f_s_hat_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -5902,7 +5917,12 @@ fn submitFinalLmHeadAndSample(
                     .rand_u01 = util.sampling.randU01FromSeed(it.sampling.seed, it.sl.generated_count),
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.sample_logits, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sm_args), null, s1_opts);
-                if (active_capture.*) try active_graphs[0].?.recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "rand_u01"), .rand_f32);
+                if (active_capture.*) {
+                    try active_graphs[0].?.recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "rand_u01"), .rand_f32);
+                    try active_graphs[0].?.recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "temperature"), .temp_f32);
+                    try active_graphs[0].?.recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "top_p"), .top_p_f32);
+                    try active_graphs[0].?.recordPatch(@intCast(bi), @offsetOf(abi.Hix2SampleLogitsArgs, "top_k"), .top_k_u32);
+                }
             } else if (use_two_stage) {
                 any_two_stage = true;
                 const p_args = abi.Hix2SoftcapArgmaxPartArgs{
@@ -5942,7 +5962,7 @@ fn submitFinalLmHeadAndSample(
             }
         }
         if (active_capture.*) {
-            try finishCapturedGraphs(self, 1, active_capture, tp_capturing, active_graphs, patch_data, .step_sig, !use_split_head);
+            try finishCapturedGraphs(self, 1, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, !use_split_head);
         } else {
             try self.device.submitBarrier(rk.q, &.{}, rk.sig);
         }
@@ -5997,7 +6017,7 @@ fn submitFinalLmHeadAndSample(
         }
         if (active_capture.*) {
             try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], n_sample, self.tp_queues[0..w], null);
-            try finishCapturedGraphs(self, w, active_capture, tp_capturing, active_graphs, patch_data, .step_sig, !use_split_head);
+            try finishCapturedGraphs(self, w, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, !use_split_head);
         } else {
             var tp_sigs_val: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined;
             for (0..w) |r| tp_sigs_val[r] = self.rankAt(r).sig.*;
@@ -6014,7 +6034,7 @@ fn submitFinalLmHeadAndSample(
             }
         }
         if (active_capture.*) {
-            try finishCapturedGraphs(self, w, active_capture, tp_capturing, active_graphs, patch_data, if (all_staged) .step_sig else .none, !use_split_head);
+            try finishCapturedGraphs(self, w, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, if (all_staged) .step_sig else .none, !use_split_head);
         }
     }
 }
@@ -6027,12 +6047,14 @@ pub fn waitAndReadBatchTokens(
     w: usize,
     any_stochastic: bool,
     ple_async_active: *bool,
+    submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
 ) !void {
     const mc = &self.w.mc;
     const vocab_size: u32 = mc.vocab_size;
     if (w == 1) {
         const rk = self.rankAt(0);
         try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+        submitted_work[0] = false;
         self.chunk_inflight = .{ false, false };
         if (rk.w.expert_pager) |*ep| {
             ep.unpinAllLayers();
@@ -6067,6 +6089,7 @@ pub fn waitAndReadBatchTokens(
         for (0..w) |r| {
             const rk = self.rankAt(r);
             try self.device.waitSignal(rk.q, rk.sig, 65_000_000_000);
+            submitted_work[r] = false;
             if (rk.w.expert_pager) |*ep| {
                 ep.unpinAllLayers();
                 try ep.maybeRebalance();
@@ -6112,6 +6135,7 @@ pub fn waitAndReadBatchTokens(
         for (0..w) |r| {
             const rk = self.rankAt(r);
             try self.device.waitSignal(rk.q, rk.sig, 65_000_000_000);
+            submitted_work[r] = false;
             if (rk.w.expert_pager) |*ep| {
                 ep.unpinAllLayers();
                 try ep.maybeRebalance();
@@ -6315,6 +6339,7 @@ fn submitVerifyHeadAndFinish(
     verify: VerifyBatchOpts,
     active_capture: *bool,
     tp_capturing: *[abi.HIX2_TP_MAX_WORLD]bool,
+    submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
     active_graphs: *[abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph,
     split_plans: *const [abi.HIX2_TP_MAX_WORLD]?*types.Qwen4SplitGraphCache.Plan,
     patch_data: CapturePatchData,
@@ -6329,12 +6354,15 @@ fn submitVerifyHeadAndFinish(
     if (use_split_head) {
         const seg_head = 2 * self.w.layers.len;
         if (allSplitHavePackets(w, split_plans, seg_head)) {
-            try replaySplitSegment(self, w, split_plans, seg_head, patch_data, .step_sig);
+            try replaySplitSegment(self, w, split_plans, seg_head, patch_data, .step_sig, submitted_work);
             split_any_hit.* = true;
             return;
         }
         try beginSplitSegmentCapture(self, w, split_plans, seg_head, active_capture, tp_capturing, active_graphs);
         split_any_cap.* = true;
+    }
+    if (!active_capture.*) {
+        for (0..w) |r| submitted_work[r] = true;
     }
 
     var v_s_hat_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -6368,7 +6396,7 @@ fn submitVerifyHeadAndFinish(
 
     if (verify.need_full_logits) {
         if (active_capture.*) {
-            try finishCapturedGraphs(self, w, active_capture, tp_capturing, active_graphs, patch_data, .step_sig, !use_split_head);
+            try finishCapturedGraphs(self, w, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, !use_split_head);
         } else {
             for (0..w) |r| {
                 const rk = self.rankAt(r);
@@ -6415,7 +6443,7 @@ fn submitVerifyHeadAndFinish(
             }
         }
         if (active_capture.*) {
-            try finishCapturedGraphs(self, 1, active_capture, tp_capturing, active_graphs, patch_data, .step_sig, !use_split_head);
+            try finishCapturedGraphs(self, 1, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, !use_split_head);
         } else {
             try self.device.submitBarrier(rk.q, &.{}, rk.sig);
         }
@@ -6471,7 +6499,7 @@ fn submitVerifyHeadAndFinish(
         }
         if (active_capture.*) {
             try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], m_tot, self.tp_queues[0..w], null);
-            try finishCapturedGraphs(self, w, active_capture, tp_capturing, active_graphs, patch_data, .step_sig, !use_split_head);
+            try finishCapturedGraphs(self, w, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, !use_split_head);
         } else {
             try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], m_tot, self.tp_queues[0..w], tp_sigs_val[0..w]);
         }
@@ -6747,32 +6775,62 @@ fn forwardBatchImpl(
     var pos_arr: [types.GRAPH_MAX_BATCH]u32 = @splat(0);
     var tok_len_arr: [types.GRAPH_MAX_BATCH]u32 = @splat(1);
     var rand_arr: [types.GRAPH_MAX_BATCH]f32 = @splat(0);
+    var temp_arr: [types.GRAPH_MAX_BATCH]f32 = @splat(1.0);
+    var top_p_arr: [types.GRAPH_MAX_BATCH]f32 = @splat(1.0);
+    var top_k_arr: [types.GRAPH_MAX_BATCH]u32 = @splat(0);
     var rope_delta_arr: [types.GRAPH_MAX_BATCH]i32 = @splat(0);
     var graph_replayed = false;
     var active_capture = false;
     var active_graphs: [abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph = @splat(null);
     var tp_entries: [abi.HIX2_TP_MAX_WORLD]*types.Qwen4GraphEntry = undefined;
     var tp_capturing: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
+    var submitted_work: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
+    var drain_ok: bool = true;
     var split_plans: [abi.HIX2_TP_MAX_WORLD]?*types.Qwen4SplitGraphCache.Plan = @splat(null);
     var split_any_hit = false;
     var split_any_cap = false;
-    errdefer if (active_capture) {
+    errdefer {
         for (0..w) |r| {
             if (tp_capturing[r]) {
-                self.device.endGraphCapture(self.rankAt(r).q) catch {};
-                if (use_split_graph) {
-                    if (split_plans[r]) |sp| self.rankSplitGraphCache(r).invalidate(sp);
-                } else {
-                    self.rankGraphCache(r).invalidate(tp_entries[r]);
-                }
+                self.device.endGraphCapture(self.rankAt(r).q) catch {
+                    drain_ok = false;
+                };
+                tp_capturing[r] = false;
             }
         }
-    };
+        for (0..w) |r| {
+            if (submitted_work[r]) {
+                const rk = self.rankAt(r);
+                const barrier_ok = blk_b: {
+                    self.device.submitBarrier(rk.q, &.{}, rk.sig) catch break :blk_b false;
+                    self.device.waitSignal(rk.q, rk.sig, 10_000_000_000) catch break :blk_b false;
+                    submitted_work[r] = false;
+                    break :blk_b true;
+                };
+                if (!barrier_ok) drain_ok = false;
+            }
+        }
+        if (drain_ok) {
+            for (0..w) |r| {
+                if (use_split_graph) {
+                    if (split_any_cap or active_capture) {
+                        if (split_plans[r]) |sp| self.rankSplitGraphCache(r).invalidate(sp);
+                    }
+                } else if (active_capture) {
+                    self.rankGraphCache(r).invalidate(tp_entries[r]);
+                }
+                if (self.rankAt(r).w.expert_pager) |*ep| ep.unpinAllLayers();
+            }
+        }
+    }
 
     const patch_data = CapturePatchData{
         .pos = pos_arr[0..items.len],
         .tok_len = tok_len_arr[0..items.len],
         .rand = rand_arr[0..items.len],
+        .temp = temp_arr[0..items.len],
+        .top_p = top_p_arr[0..items.len],
+        .top_k = top_k_arr[0..items.len],
         .rope_delta = rope_delta_arr[0..items.len],
         .ple_async_active = ple_async_active,
         .ple_buf_used = ple_buf_used,
@@ -6809,10 +6867,9 @@ fn forwardBatchImpl(
                 if (it.sampling.temperature > 0.0) {
                     g_key.sampling_mask |= @as(u32, 1) << @intCast(bi);
                     rand_arr[bi] = util.sampling.randU01FromSeed(it.sampling.seed, it.sl.generated_count);
-                    const mix = (@as(u64, @as(u32, @bitCast(it.sampling.temperature))) << 32) ^
-                        (@as(u64, @as(u32, @bitCast(it.sampling.top_p))) << 16) ^
-                        @as(u64, it.sampling.top_k);
-                    g_key.sampling_sig = g_key.sampling_sig *% 0x9e3779b97f4a7c15 +% (mix ^ @as(u64, bi));
+                    temp_arr[bi] = it.sampling.temperature;
+                    top_p_arr[bi] = it.sampling.top_p;
+                    top_k_arr[bi] = it.sampling.top_k;
                 }
             }
             const seq_len_total_i: u32 = it.pos_start + @as(u32, @intCast(it.tokens.len));
@@ -6857,7 +6914,8 @@ fn forwardBatchImpl(
                 for (0..w) |r| {
                     const rk = self.rankAt(r);
                     mrc.entries[r].graph.applyPatchContext(buildRankPatchCtx(self, r, patch_data));
-                    try replayGraphRank(self, r, rk.q, &mrc.entries[r].graph, if (need_sig) rk.sig else null);
+                    submitted_work[r] = true;
+                    try replayGraphRank(self, r, rk.q, &mrc.entries[r].graph, if (need_sig) rk.sig else null, true);
                 }
                 self.graph_hits += 1;
                 graph_replayed = true;
@@ -6913,7 +6971,7 @@ fn forwardBatchImpl(
         if (prof_opt) |p| {
             p.resetStepPhaseMarks();
             if (!active_capture) {
-                if (!use_split_graph) p.beginKernelTraceStep();
+                p.beginKernelTraceStep();
                 if (p.allocPhaseSignal(.step_total)) |ssig| {
                     try self.device.submitBarrierEx(self.rankAt(0).q, &.{}, ssig, .{ .barrier = false, .acquire = .none, .release = .agent, .suppress_doorbell = true });
                 }
@@ -6926,6 +6984,7 @@ fn forwardBatchImpl(
         }
         if (!seg0_split_hit) {
             for (0..w) |r| {
+                if (!tp_capturing[r]) submitted_work[r] = true;
                 const rk = self.rankAt(r);
                 if (mrope_src) |mp| {
                     const bytes = std.mem.sliceAsBytes(mp);
@@ -6989,12 +7048,15 @@ fn forwardBatchImpl(
         for (0..num_layers) |l| {
             const skip_pre = use_split_graph and ((l == 0 and seg0_split_hit) or (l > 0 and allSplitHavePackets(w, &split_plans, 2 * l)));
             if (skip_pre) {
-                try replaySplitSegment(self, w, &split_plans, 2 * l, patch_data, .drain_sig);
+                try replaySplitSegment(self, w, &split_plans, 2 * l, patch_data, .drain_sig, &submitted_work);
                 split_any_hit = true;
             } else {
                 if (use_split_graph and l > 0) {
                     try beginSplitSegmentCapture(self, w, &split_plans, 2 * l, &active_capture, &tp_capturing, &active_graphs);
                     split_any_cap = true;
+                }
+                if (!active_capture) {
+                    for (0..w) |r| submitted_work[r] = true;
                 }
                 if (l > 0 and steer_ctx.active and self.steer.?.plan.hook_point == .hc_fold_pre_engram) {
                     try submitSteerSite(self, steer_ctx, l - 1, m_tot, w, false, io_slot);
@@ -7144,13 +7206,13 @@ fn forwardBatchImpl(
             if (use_split_graph) {
                 if (!skip_pre) {
                     _ = try submitLayerMoePreRouter(self, l, m_tot, w, false, active_graphs[0], true);
-                    try finishCapturedGraphs(self, w, &active_capture, &tp_capturing, &active_graphs, patch_data, .drain_sig, false);
+                    try finishCapturedGraphs(self, w, &active_capture, &tp_capturing, &submitted_work, &active_graphs, patch_data, .drain_sig, false);
                 }
                 var post_state = MoePreRouterState{};
                 const paged_res = try preparePagedLayerExperts(self, l, m_tot, w, &post_state);
                 const seg_post = 2 * l + 1;
                 if (paged_res == .all_resident and allSplitHavePackets(w, &split_plans, seg_post)) {
-                    try replaySplitSegment(self, w, &split_plans, seg_post, patch_data, .none);
+                    try replaySplitSegment(self, w, &split_plans, seg_post, patch_data, .none, &submitted_work);
                     split_any_hit = true;
                     next_hc_ready = computeLayerMoeNextHcReady(self, l, m_tot, w, is_last_layer, next_has_ple, next_attn_norm_va, steer_ctx);
                 } else if (paged_res == .all_resident) {
@@ -7158,8 +7220,9 @@ fn forwardBatchImpl(
                     split_any_cap = true;
                     next_hc_ready = try finishLayerMoePostRouter(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, false, active_graphs[0], steer_ctx, io_slot, &post_state, .all_resident);
                     try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, false, active_graphs[0], steer_ctx, io_slot);
-                    try finishCapturedGraphs(self, w, &active_capture, &tp_capturing, &active_graphs, patch_data, .none, false);
+                    try finishCapturedGraphs(self, w, &active_capture, &tp_capturing, &submitted_work, &active_graphs, patch_data, .none, false);
                 } else {
+                    for (0..w) |r| submitted_work[r] = true;
                     next_hc_ready = try finishLayerMoePostRouter(self, l, m_tot, w, &sub_out_vas, is_last_layer, next_has_ple, next_attn_norm_va, false, null, steer_ctx, io_slot, &post_state, paged_res);
                     try submitLayerPostMoeHooks(self, l, m_tot, w, is_last_layer, false, null, steer_ctx, io_slot);
                 }
@@ -7178,6 +7241,7 @@ fn forwardBatchImpl(
                 vo,
                 &active_capture,
                 &tp_capturing,
+                &submitted_work,
                 &active_graphs,
                 &split_plans,
                 patch_data,
@@ -7205,9 +7269,10 @@ fn forwardBatchImpl(
                 return;
             }
             if (active_capture) {
-                try finishCapturedGraphs(self, w, &active_capture, &tp_capturing, &active_graphs, patch_data, .step_sig, true);
+                try finishCapturedGraphs(self, w, &active_capture, &tp_capturing, &submitted_work, &active_graphs, patch_data, .step_sig, true);
             } else {
                 for (0..w) |r| {
+                    submitted_work[r] = true;
                     const rk = self.rankAt(r);
                     try self.device.submitBarrier(rk.q, &.{}, rk.sig);
                 }
@@ -7215,6 +7280,7 @@ fn forwardBatchImpl(
             for (0..w) |r| {
                 const rk = self.rankAt(r);
                 try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                submitted_work[r] = false;
                 if (rk.w.expert_pager) |*ep| {
                     ep.unpinAllLayers();
                     try ep.maybeRebalance();
@@ -7239,7 +7305,7 @@ fn forwardBatchImpl(
             }
             return;
         } else {
-            try submitFinalLmHeadAndSample(self, items, n_sample, w, any_stochastic, &active_capture, &tp_capturing, &active_graphs, &split_plans, patch_data, &split_any_hit, &split_any_cap);
+            try submitFinalLmHeadAndSample(self, items, n_sample, w, any_stochastic, &active_capture, &tp_capturing, &submitted_work, &active_graphs, &split_plans, patch_data, &split_any_hit, &split_any_cap);
         }
         if (use_split_graph) {
             if (split_any_cap) {
@@ -7255,6 +7321,7 @@ fn forwardBatchImpl(
         for (0..w) |r| {
             const rk = self.rankAt(r);
             try self.device.waitSignal(rk.q, rk.sig, 65_000_000_000);
+            submitted_work[r] = false;
         }
         self.chunk_inflight = .{ false, false };
         if (ple_async_active) {
@@ -7273,7 +7340,7 @@ fn forwardBatchImpl(
         return;
     }
 
-    try waitAndReadBatchTokens(self, items, out_tokens, n_sample, w, any_stochastic, &ple_async_active);
+    try waitAndReadBatchTokens(self, items, out_tokens, n_sample, w, any_stochastic, &ple_async_active, &submitted_work);
     prof_mod.usdtProbe2("hix2", "step_batch", items.len, m_tot);
     if (prof_opt) |p| {
         const sig_ts = self.device.readSignalTs(self.rankAt(0).sig);

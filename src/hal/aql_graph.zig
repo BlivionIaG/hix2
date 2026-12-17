@@ -12,6 +12,9 @@ pub const PatchKind = enum(u8) {
     base_bank_u32,
     rope_delta_i32,
     tok_u32,
+    temp_f32,
+    top_p_f32,
+    top_k_u32,
 };
 
 pub const PatchContext = struct {
@@ -20,6 +23,9 @@ pub const PatchContext = struct {
     rand_per_seq: []const f32 = &.{},
     rope_delta_per_seq: ?[]const i32 = null,
     tok_per_seq: ?[]const u32 = null,
+    temp_per_seq: ?[]const f32 = null,
+    top_p_per_seq: ?[]const f32 = null,
+    top_k_per_seq: ?[]const u32 = null,
     ple_base_va: u64 = 0,
     ple_stride_bytes: u64 = 0,
     base_bank: u32 = 0,
@@ -51,6 +57,11 @@ pub const FallbackOp = union(enum) {
     barrier: struct {
         dep_count: u8,
         deps: [5]hal.Signal,
+    },
+    copy: struct {
+        dst_va: u64,
+        src_va: u64,
+        nbytes: usize,
     },
 };
 
@@ -593,6 +604,18 @@ pub fn applyPatchesToSliceWithContext(
             .tok_u32 => {
                 const t_i: u32 = if (ctx.tok_per_seq) |tp| tp[si] else 0;
                 std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], t_i, .little);
+            },
+            .temp_f32 => {
+                const v: f32 = if (ctx.temp_per_seq) |s| s[si] else 1.0;
+                std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], @bitCast(v), .little);
+            },
+            .top_p_f32 => {
+                const v: f32 = if (ctx.top_p_per_seq) |s| s[si] else 1.0;
+                std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], @bitCast(v), .little);
+            },
+            .top_k_u32 => {
+                const v: u32 = if (ctx.top_k_per_seq) |s| s[si] else 0;
+                std.mem.writeInt(u32, hp[slot.kernarg_off..][0..4], v, .little);
             },
         }
     }
@@ -1164,5 +1187,42 @@ test "MultiRankCapture and SplitGraphCache manage capture, patch, eviction, and 
 
         sc.invalidate(p1);
         try std.testing.expect(!p1.hasPackets(0));
+    }
+
+    // Sampling patch kinds (.temp_f32, .top_p_f32, .top_k_u32) update kernarg bytes accurately.
+    {
+        var ka: [32]u8 = @splat(0);
+        const patches = [_]PatchSlot{
+            .{ .seq_idx = 0, .kernarg_off = 0, .kind = .rand_f32 },
+            .{ .seq_idx = 0, .kernarg_off = 4, .kind = .temp_f32 },
+            .{ .seq_idx = 0, .kernarg_off = 8, .kind = .top_p_f32 },
+            .{ .seq_idx = 0, .kernarg_off = 12, .kind = .top_k_u32 },
+        };
+        applyPatchesToSliceWithContext(&ka, &patches, &.{}, .{
+            .rand_per_seq = &.{0.375},
+            .temp_per_seq = &.{0.85},
+            .top_p_per_seq = &.{0.92},
+            .top_k_per_seq = &.{40},
+        });
+        try std.testing.expectEqual(@as(f32, 0.375), @as(f32, @bitCast(std.mem.readInt(u32, ka[0..4], .little))));
+        try std.testing.expectEqual(@as(f32, 0.85), @as(f32, @bitCast(std.mem.readInt(u32, ka[4..8], .little))));
+        try std.testing.expectEqual(@as(f32, 0.92), @as(f32, @bitCast(std.mem.readInt(u32, ka[8..12], .little))));
+        try std.testing.expectEqual(@as(u32, 40), std.mem.readInt(u32, ka[12..16], .little));
+    }
+
+    // 32-item QSA worst-case split segment capacity check (96 KiB arena supports 240 dispatches x 256B = 61,440B).
+    {
+        const Split32 = SplitGraphCache(u32, 4, 96 * 1024);
+        var sc32: Split32 = .{};
+        defer sc32.deinit(std.testing.allocator);
+
+        var hit = false;
+        const plan = try sc32.acquirePlan(std.testing.allocator, 0, 123, 3, &hit);
+        try std.testing.expect(!hit);
+        const seg_qsa = try Split32.ensureSegGraph(plan, 0, std.testing.allocator, dev);
+        for (0..240) |_| {
+            _ = try seg_qsa.allocKernarg(256);
+        }
+        try std.testing.expectEqual(@as(usize, 240 * 256), seg_qsa.kernarg_pos);
     }
 }

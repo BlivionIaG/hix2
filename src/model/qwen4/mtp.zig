@@ -3160,6 +3160,7 @@ pub const MtpRuntime = struct {
     ) !bool {
         if (tokens.len == 0 or tokens.len > MAX_VERIFY_ROWS) return false;
         if (next_k <= 1 or next_k > MAX_MTP_DRAFT or out_toks.len < next_k) return false;
+        if (engine.slots[sl_idx].rope_delta != 0) return false;
         const w: usize = @intCast(engine.tp_world);
         if (target_s_vas.len < w) return false;
         const mc = &engine.w.mc;
@@ -3245,6 +3246,7 @@ pub const MtpRuntime = struct {
         out_tok: *u32,
     ) !bool {
         if (tokens.len == 0 or tokens.len > MAX_VERIFY_ROWS) return false;
+        if (engine.slots[sl_idx].rope_delta != 0) return false;
         const w: usize = @intCast(engine.tp_world);
         if (target_s_vas.len < w) return false;
         const mc = &engine.w.mc;
@@ -3353,7 +3355,7 @@ pub const MtpRuntime = struct {
         }
 
         const rk0_g = engine.rankAt(0);
-        if (all_q4_lm and (try self.supportsMtpDraftMega(engine))) {
+        if (all_q4_lm and engine.slots[sl_idx].rope_delta == 0 and (try self.supportsMtpDraftMega(engine))) {
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 const rr = &self.ranks[r];
