@@ -1434,6 +1434,20 @@ pub const VirtualPagePool = struct {
         std.debug.assert(page_ids.len == out_vas.len);
         if (page_ids.len == 0) return;
 
+        // When dynamic rebalancing grows active VRAM slots past per-layer RAM slots,
+        // stage disk-backed batches in RAM-bounded waves so reclaimCleanRamSlotExcluding never OOMs.
+        if (self.cfg.disk_fd != null and self.cfg.num_ram_slots > 0 and page_ids.len > self.cfg.num_ram_slots) {
+            const wave_cap = self.cfg.num_ram_slots;
+            var pos: usize = 0;
+            while (pos < page_ids.len) {
+                const take = @min(wave_cap, page_ids.len - pos);
+                try self.ensureManyResidentEx(page_ids[pos .. pos + take], q_compute, out_vas[pos .. pos + take], is_scan);
+                pos += take;
+                if (pos < page_ids.len) try self.drainAll();
+            }
+            return;
+        }
+
         self.pollCompletions();
         for (page_ids) |pid| {
             std.debug.assert(pid < self.cfg.num_pages);
@@ -2064,4 +2078,43 @@ test "VirtualPagePool frequency-aware SLRU scan guard and dynamic slot rebalance
     try std.testing.expectEqual(@as(usize, 2), pool_a.activeVramSlots());
     try std.testing.expectEqual(@as(usize, 4), pool_b.activeVramSlots());
     try std.testing.expect(pool_a.entries[0].tier == .vram);
+}
+
+test "VirtualPagePool ensureManyResidentEx waves disk staging when batch exceeds num_ram_slots" {
+    const allocator = std.testing.allocator;
+    const tmp_path = "/tmp/hix2_vpage_wave_disk_test.bin";
+    const tmp_path_z: [*:0]const u8 = tmp_path;
+    const opened = try openDirectOrBuffered(tmp_path_z);
+    defer _ = linux.unlink(tmp_path_z);
+    defer _ = linux.close(opened.fd);
+
+    var pool = try VirtualPagePool.init(allocator, null, null, .{
+        .page_bytes = 4096,
+        .num_pages = 6,
+        .num_vram_slots = 4,
+        .num_ram_slots = 2,
+        .disk_fd = opened.fd,
+    });
+    defer pool.deinit();
+
+    const page_buf = try allocator.alignedAlloc(u8, .fromByteUnits(DISK_ALIGN), 4096);
+    defer allocator.free(page_buf);
+    for (0..6) |pid| {
+        @memset(page_buf, @intCast(pid + 0x41));
+        const off = @as(u64, pid) * 4096;
+        try pwriteExactFd(opened.fd, page_buf, off);
+        pool.bindDiskPage(@intCast(pid), off);
+    }
+
+    const req = [_]PageId{ 0, 1, 2, 3 };
+    for (req) |pid| pool.pin(pid);
+    defer for (req) |pid| pool.unpin(pid);
+    var out_vas: [4]u64 = undefined;
+    try pool.ensureManyResidentEx(&req, null, &out_vas, false);
+    for (req, 0..) |pid, i| {
+        try std.testing.expectEqual(Tier.vram, pool.entries[pid].tier);
+        try std.testing.expect(out_vas[i] != 0);
+        const bytes: [*]const u8 = @ptrFromInt(out_vas[i]);
+        try std.testing.expectEqual(@as(u8, @intCast(pid + 0x41)), bytes[0]);
+    }
 }
