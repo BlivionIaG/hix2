@@ -1836,7 +1836,7 @@ pub const KfdAql = struct {
                     ring_pkts[slot].completion_signal = p_sig.handle_va;
                     if (kt_opt) |kt| {
                         if (pkt_type == HSA_PACKET_TYPE_KERNEL_DISPATCH and kt.len < kt.entries.len) {
-                            kt.entries[kt.len] = .{ .symbol_ptr = ring_pkts[slot].kernel_object, .sig = p_sig };
+                            kt.entries[kt.len] = .{ .symbol_ptr = ring_pkts[slot].kernel_object, .sig = p_sig.* };
                             kt.len += 1;
                         }
                     }

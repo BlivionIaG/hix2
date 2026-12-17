@@ -297,7 +297,7 @@ pub fn runTestVPage(
         const v_before = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(hp))), .acquire);
         var phase_sig = try device.allocSignal(0);
         defer device.freeSignal(0, phase_sig);
-        const phase_patches = [_]hal.PhaseSignalPatch{.{ .pkt_idx = 1, .signal = phase_sig }};
+        const phase_patches = [_]hal.PhaseSignalPatch{.{ .pkt_idx = 1, .signal = &phase_sig }};
         try device.replayGraphPhases(q_compute, &gate_g, sig, &phase_patches);
         try device.waitSignal(q_compute, &phase_sig, 5_000_000_000);
         try device.waitSignal(q_compute, sig, 5_000_000_000);
