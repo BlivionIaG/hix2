@@ -1108,10 +1108,18 @@ fn endAndReplayBatchedSplitSeg(
     submitted_work: *[8]bool,
     active_graphs: *const [8]*aql_graph.AqlGraph,
     sigs: ?[]hal.Signal,
+    strict_zero_eager: bool,
 ) !void {
     for (0..w) |r| {
         try models[r].device.endGraphCapture(queues[r]);
         tp_capturing[r] = false;
+    }
+    if (strict_zero_eager) {
+        for (0..w) |r| {
+            if (active_graphs[r].packets.items.len == 0) return error.EagerDecodeForbidden;
+        }
+    }
+    for (0..w) |r| {
         submitted_work[r] = true;
         try models[r].device.replayGraph(queues[r], active_graphs[r], if (sigs) |s| &s[r] else null);
     }
@@ -1125,7 +1133,14 @@ fn replayBatchedSplitSeg(
     plans: *const [8]?*BatchedSplitGraphCache.Plan,
     seg_idx: usize,
     sigs: ?[]hal.Signal,
+    strict_zero_eager: bool,
 ) !void {
+    if (strict_zero_eager) {
+        for (0..w) |r| {
+            const g = plans[r].?.segGraph(seg_idx).?;
+            if (g.packets.items.len == 0) return error.EagerDecodeForbidden;
+        }
+    }
     for (0..w) |r| {
         const g = plans[r].?.segGraph(seg_idx).?;
         submitted_work[r] = true;
@@ -1452,7 +1467,7 @@ fn runBatchedDecodeStepCore(
                     for (0..w) |r| {
                         advanceVisitPreCounters(v, models[r].layer_descs[ve.layer_idx].is_boundary, &n_blocks[r], &n_pre[r], &n_prev[r]);
                     }
-                    try replayBatchedSplitSeg(w, models, queues, &submitted_work, &split_plans, seg_pre, sigs[0..w]);
+                    try replayBatchedSplitSeg(w, models, queues, &submitted_work, &split_plans, seg_pre, sigs[0..w], sink_mode == .strict_zero_eager);
                     split_any_hit = true;
                 } else {
                     if (v > 0) {
@@ -1491,7 +1506,7 @@ fn runBatchedDecodeStepCore(
                             try submitVisitLookaheadRouter(models[r], workspaces[r], queues[r], kernels[r], v);
                         }
                     }
-                    try endAndReplayBatchedSplitSeg(w, models, queues, &tp_capturing, &submitted_work, &active_split_graphs, sigs[0..w]);
+                    try endAndReplayBatchedSplitSeg(w, models, queues, &tp_capturing, &submitted_work, &active_split_graphs, sigs[0..w], sink_mode == .strict_zero_eager);
                 }
 
                 for (0..w) |r| {
@@ -1528,7 +1543,7 @@ fn runBatchedDecodeStepCore(
                         }
                     }
                     if (allBatchedSplitHavePackets(w, &split_plans, seg_post)) {
-                        try replayBatchedSplitSeg(w, models, queues, &submitted_work, &split_plans, seg_post, null);
+                        try replayBatchedSplitSeg(w, models, queues, &submitted_work, &split_plans, seg_post, null, sink_mode == .strict_zero_eager);
                         split_any_hit = true;
                     } else {
                         try beginBatchedSplitCap(w, models, queues, &split_plans, seg_post, &tp_capturing, &active_split_graphs);
@@ -1590,7 +1605,7 @@ fn runBatchedDecodeStepCore(
                             };
                             try m.device.submitKernelEx(queues[0], k.moe_accum_sconv_res, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&macc), null, q_pipe);
                         }
-                        try endAndReplayBatchedSplitSeg(w, models, queues, &tp_capturing, &submitted_work, &active_split_graphs, null);
+                        try endAndReplayBatchedSplitSeg(w, models, queues, &tp_capturing, &submitted_work, &active_split_graphs, null, sink_mode == .strict_zero_eager);
                     }
                 } else {
                     if (sink_mode == .strict_zero_eager) return error.EagerDecodeForbidden;
@@ -2071,6 +2086,9 @@ fn runBatchedDecodeStepCore(
             });
         }
         const replay_sig_all_staged = need_stage and all_staged;
+        if (graph_sink_opt) |*gs| {
+            for (0..w) |r| try gs.validateBeforeReplay(head_graphs[r]);
+        }
         for (0..w) |r| {
             submitted_work[r] = true;
             try models[r].device.replayGraph(queues[r], head_graphs[r], if (replay_sig_all_staged) null else &sigs[r]);

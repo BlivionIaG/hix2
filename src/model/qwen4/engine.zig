@@ -2892,9 +2892,6 @@ pub const Qwen4Engine = struct {
             n_cand += 1;
             budget -= 1;
         }
-        if (self.cfg.enforce_zero_eager_decode and n_cand > 0 and n_slots > 0) {
-            self.strict_decode_cursor = (last_dec_slot + 1) % n_slots;
-        }
         var n_decode = n_cand;
         if (n_decode > 0) {
             const prefill_cap: usize = if (self.mixed_prefill_override > 0)
@@ -2962,6 +2959,9 @@ pub const Qwen4Engine = struct {
             }
         } else {
             self.strict_prefer_prefill_next = false;
+        }
+        if (self.cfg.enforce_zero_eager_decode and n_decode > 0 and n_slots > 0) {
+            self.strict_decode_cursor = (last_dec_slot + 1) % n_slots;
         }
 
         if (self.dflash2) |*df| {

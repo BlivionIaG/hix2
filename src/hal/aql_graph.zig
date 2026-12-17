@@ -111,10 +111,14 @@ pub const GraphCaptureSink = struct {
         self.graph = g;
     }
 
-    pub fn markReplayed(self: *GraphCaptureSink, g: *const AqlGraph, captured_new: bool) hal.Error!ServeDecodePath {
+    pub fn validateBeforeReplay(self: *const GraphCaptureSink, g: *const AqlGraph) hal.Error!void {
         if (self.mode == .strict_zero_eager and g.packets.items.len == 0) {
             return error.EagerDecodeForbidden;
         }
+    }
+
+    pub fn markReplayed(self: *GraphCaptureSink, g: *const AqlGraph, captured_new: bool) hal.Error!ServeDecodePath {
+        try self.validateBeforeReplay(g);
         self.capturing = false;
         self.replayed = true;
         self.graph = g;
@@ -1432,12 +1436,15 @@ test "GraphCaptureSink zero-eager enforcement, ServeDecodePath, and vision y_va/
     }
     try empty_graph.fallback_ops.append(std.testing.allocator, .{ .copy = .{ .dst_va = 0, .src_va = 0, .nbytes = 0 } });
     var strict_sink = try GraphCaptureSink.init(.strict_zero_eager, true);
+    try std.testing.expectError(error.EagerDecodeForbidden, strict_sink.validateBeforeReplay(&empty_graph));
     try std.testing.expectError(error.EagerDecodeForbidden, strict_sink.markReplayed(&empty_graph, true));
     var allow_replay_sink = try GraphCaptureSink.init(.allow_eager_fallback, true);
+    try allow_replay_sink.validateBeforeReplay(&empty_graph);
     _ = try allow_replay_sink.markReplayed(&empty_graph, true);
 
     const zero_pkt: RawAqlPacket = @splat(0);
     try empty_graph.packets.append(std.testing.allocator, zero_pkt);
+    try strict_sink.validateBeforeReplay(&empty_graph);
     const replay_path = try strict_sink.markReplayed(&empty_graph, false);
     try std.testing.expect(replay_path.isZeroEager());
     try std.testing.expectEqual(DecodeDispatchMode.aql_graph_replay, replay_path.dispatchMode());

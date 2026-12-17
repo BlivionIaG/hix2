@@ -562,11 +562,14 @@ pub const Qwen4Vision = struct {
     }
 
     pub fn deinit(self: *Qwen4Vision) void {
-        self.vit_graph_cache.deinit();
-        if (self.raw_buf) |b| self.device.freeMem(b);
-        if (self.mid_buf) |b| self.device.freeMem(b);
+        const drained = if (self.sync()) |_| true else |_| false;
+        if (drained) {
+            self.vit_graph_cache.deinit();
+            if (self.raw_buf) |b| self.device.freeMem(b);
+            if (self.mid_buf) |b| self.device.freeMem(b);
+        }
         self.allocator.free(self.blocks);
-        self.arena.deinit(self.device);
+        if (drained) self.arena.deinit(self.device);
     }
 
     fn ensureBuf(self: *Qwen4Vision, buf_opt: *?hal.GpuBuf, need_bytes: usize) !u64 {

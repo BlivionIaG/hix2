@@ -1477,11 +1477,17 @@ pub const Runner = struct {
             return;
         }
 
-        const is_decode_step = (obs == null) and all_rows_one and !a8_on;
-        if (self.enforce_zero_eager_decode and obs == null and !a8_on) {
+        const is_decode_step = (obs == null) and all_rows_one;
+        if (self.enforce_zero_eager_decode and obs == null) {
+            if (a8_on) {
+                for (refs) |r| {
+                    if (r.rows == 1) return error.EagerDecodeForbidden;
+                }
+            }
             if (all_rows_one and refs.len > 1) {
                 for (0..refs.len) |i| {
                     try self.forwardBatchAsync(refs[i .. i + 1], h + @as(u64, i) * C.hidden * 2, null);
+                    if (i + 1 < refs.len) try self.sync();
                 }
                 return;
             }
@@ -1521,6 +1527,7 @@ pub const Runner = struct {
             if (hit) {
                 const pos_arr = [_]u32{r0.start_pos};
                 ent.graph.applyPatches(&pos_arr, &.{0.0});
+                if (graph_sink_opt) |*gs| try gs.validateBeforeReplay(&ent.graph);
                 try self.device.replayGraph(self.q, &ent.graph, null);
                 if (graph_sink_opt) |*gs| _ = try gs.markReplayed(&ent.graph, false);
                 return;
@@ -1576,6 +1583,7 @@ pub const Runner = struct {
             self.active_graph = null;
             try self.device.endGraphCapture(self.q);
             capturing = false;
+            if (graph_sink_opt) |*gs| try gs.validateBeforeReplay(&graph_entry.?.graph);
             try self.device.replayGraph(self.q, &graph_entry.?.graph, null);
             if (graph_sink_opt) |*gs| _ = try gs.markReplayed(&graph_entry.?.graph, true);
         }

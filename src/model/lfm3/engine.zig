@@ -766,6 +766,7 @@ pub const Lfm3Engine = struct {
 
             if (self.rn.enforce_zero_eager_decode and pf_opt != null and n > 0) {
                 try self.rn.forwardBatchAsync(refs[0..n], self.h.va, null);
+                try self.rn.sync();
                 try self.rn.forwardBatchAsync(refs[n .. n + 1], self.h.va + @as(u64, n) * C.hidden * 2, null);
             } else {
                 try self.rn.forwardBatchAsync(refs[0..n_refs], self.h.va, null);

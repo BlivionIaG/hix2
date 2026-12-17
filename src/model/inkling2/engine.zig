@@ -899,17 +899,20 @@ pub const ContinuousBatchEngine = struct {
             kvo.deinit();
             self.kv_offload = null;
         }
-        self.waitPendingVision() catch {};
+        var vis_drained = if (self.waitPendingVision()) |_| true else |_| false;
         if (self.dm) |*d| d.deinit();
-        if (self.vis_pool_arena) |*va| {
-            va.deinit(self.device);
-            self.vis_pool_arena = null;
-        }
         if (self.vcn_pool) |*vp| {
+            if (self.q1) |q1| {
+                if (vp.waitPending(q1)) |_| {} else |_| vis_drained = false;
+            }
             vp.deinit(if (self.vcn_ctx) |*vc| vc else null, self.q1);
             self.vcn_pool = null;
         }
-        if (self.vm) |*v| v.deinit();
+        if (self.vis_pool_arena) |*va| {
+            if (vis_drained) va.deinit(self.device);
+            self.vis_pool_arena = null;
+        }
+        if (self.vm) |*v| v.deinitEx(vis_drained);
         if (self.vcn_ctx) |*vc| vc.deinit();
         if (self.q1_sig) |qs| self.device.freeSignal(0, qs);
         if (self.q1) |qh| self.device.destroyQueue(qh);

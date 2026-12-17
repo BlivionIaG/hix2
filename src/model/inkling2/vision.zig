@@ -554,7 +554,11 @@ pub const VisionModel = struct {
     }
 
     pub fn deinit(self: *VisionModel) void {
-        self.nv12_graph_cache.deinit();
+        self.deinitEx(true);
+    }
+
+    pub fn deinitEx(self: *VisionModel, gpu_drained: bool) void {
+        if (gpu_drained) self.nv12_graph_cache.deinit();
         for (self.layers_host) |lh| {
             self.allocator.free(lh.ln1_w);
             self.allocator.free(lh.ln1_b);
@@ -580,7 +584,7 @@ pub const VisionModel = struct {
         if (self.ln_pre_b_host.len > 0) self.allocator.free(self.ln_pre_b_host);
         if (self.proj_in_w_host.len > 0) self.allocator.free(self.proj_in_w_host);
         if (self.proj_out_w_host.len > 0) self.allocator.free(self.proj_out_w_host);
-        self.arena.deinit(self.device);
+        if (gpu_drained) self.arena.deinit(self.device);
     }
 
     pub fn uploadSliceAt(self: *const VisionModel, va: u64, bytes: []const u8) !void {

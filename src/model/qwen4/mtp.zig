@@ -227,6 +227,7 @@ pub const MtpRankRuntime = struct {
     fc_hid_out: arena_mod.VramSlice,
     last_s_mtp: arena_mod.VramSlice,
     target_s_stage: arena_mod.VramSlice,
+    target_s_gather: arena_mod.VramSlice,
     sh_up_tmp: arena_mod.VramSlice,
     verify_final_h: arena_mod.VramSlice,
     verify_logits: arena_mod.VramSlice,
@@ -357,6 +358,7 @@ pub const MtpRankRuntime = struct {
         const sz_fc_hid = max_chunk * HCH * 2;
         const sz_last_s = max_slots * HCH * 2;
         const sz_stage = max_chunk * HCH * 2;
+        const sz_gather = @max(@as(usize, 64), max_verify_rows_cap) * HCH * 2;
         const sz_sh_up = max_chunk * @as(usize, sh.sh_inter_local) * 2;
         const sz_vfh = max_verify_rows_cap * H * 2;
         const sz_vlogits = max_verify_rows_cap * @as(usize, sh.vocab_local) * 4;
@@ -374,6 +376,7 @@ pub const MtpRankRuntime = struct {
             sz_fc_hid,
             sz_last_s,
             sz_stage,
+            sz_gather,
             sz_sh_up,
             sz_vfh,
             sz_vlogits,
@@ -399,6 +402,7 @@ pub const MtpRankRuntime = struct {
         const fc_hid_out = try arena.alloc(@max(sz_fc_hid, 64), 256);
         const last_s_mtp = try arena.alloc(@max(sz_last_s, 64), 256);
         const target_s_stage = try arena.alloc(@max(sz_stage, 64), 256);
+        const target_s_gather = try arena.alloc(@max(sz_gather, 64), 256);
         const sh_up_tmp = try arena.alloc(@max(sz_sh_up, 64), 256);
         const verify_final_h = try arena.alloc(@max(sz_vfh, 64), 256);
         const verify_logits = try arena.alloc(@max(sz_vlogits, 64), 256);
@@ -508,6 +512,7 @@ pub const MtpRankRuntime = struct {
             .fc_hid_out = fc_hid_out,
             .last_s_mtp = last_s_mtp,
             .target_s_stage = target_s_stage,
+            .target_s_gather = target_s_gather,
             .sh_up_tmp = sh_up_tmp,
             .verify_final_h = verify_final_h,
             .verify_logits = verify_logits,
@@ -1318,6 +1323,7 @@ pub const MtpRuntime = struct {
         pos_arr: []const u32,
         len_arr: []const u32,
         pass_rk_sig: bool,
+        graph_sink_opt: ?*const aql_graph.GraphCaptureSink,
     ) !void {
         const ctx = aql_graph.PatchContext{
             .pos_per_seq = pos_arr,
@@ -1328,10 +1334,16 @@ pub const MtpRuntime = struct {
             const rk = engine.rankAt(r);
             try engine.device.endGraphCapture(rk.q);
             tp_capturing[r] = false;
+        }
+        active_capture.* = false;
+        if (graph_sink_opt) |gs| {
+            for (0..w) |r| try gs.validateBeforeReplay(&tp_entries[r].graph);
+        }
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
             tp_entries[r].graph.applyPatchContext(ctx);
             try engine.device.replayGraph(rk.q, &tp_entries[r].graph, if (pass_rk_sig) rk.sig else null);
         }
-        active_capture.* = false;
     }
 
     fn allMtpLogitsStaged(engine: anytype, w: usize, n_sample: usize) bool {
@@ -1850,13 +1862,16 @@ pub const MtpRuntime = struct {
                     else if (is_cooldown)
                         3
                     else blk_g: {
+                        if (!items[0].is_decode or items[0].tokens.len * HCH * 2 > rr.target_s_gather.size) {
+                            break :blk_g 255;
+                        }
                         rank_needs_gather[r] = true;
-                        rank_hid_src_vas[r] = rr.target_s_stage.va;
+                        rank_hid_src_vas[r] = rr.target_s_gather.va;
                         try rr.prepareD2DCopyDescEx(
                             engine.device,
                             AUX_DESC_SLOTS + 1,
                             vas[r],
-                            rr.target_s_stage.va,
+                            rr.target_s_gather.va,
                             items[0].tokens.len * HCH * 2,
                             false,
                         );
@@ -1903,16 +1918,20 @@ pub const MtpRuntime = struct {
                         src_mode = 255;
                     }
                 } else {
+                    const use_gather_buf = (@as(usize, m_tot) * HCH * 2 <= rr.target_s_gather.size);
+                    const gather_dst_base = if (use_gather_buf) rr.target_s_gather.va else rr.target_s_stage.va;
                     rank_needs_gather[r] = true;
-                    rank_hid_src_vas[r] = rr.target_s_stage.va;
-                    if (r == 0) {
+                    rank_hid_src_vas[r] = gather_dst_base;
+                    if (!use_gather_buf) {
+                        src_mode = 255;
+                    } else if (r == 0) {
                         src_mode = 6;
                     } else if (src_mode != 6) {
                         src_mode = 255;
                     }
                     for (items, 0..) |it, bi| {
                         const src_va_i = if (it.target_s_vas) |vas| vas[r] else rr.last_s_mtp.va + @as(u64, it.sl_idx) * @as(u64, HCH) * 2;
-                        const dst_va_i = rr.target_s_stage.va + @as(u64, engine.batch_tok_offs[bi]) * @as(u64, HCH) * 2;
+                        const dst_va_i = gather_dst_base + @as(u64, engine.batch_tok_offs[bi]) * @as(u64, HCH) * 2;
                         try rr.prepareD2DCopyDescEx(
                             engine.device,
                             AUX_DESC_SLOTS + items.len + bi,
@@ -2082,6 +2101,12 @@ pub const MtpRuntime = struct {
                         }
                     }
                     tp_entries[r].graph.applyPatchContext(patch_ctx);
+                }
+                if (graph_sink_opt) |*gs| {
+                    for (0..w) |r| try gs.validateBeforeReplay(&tp_entries[r].graph);
+                }
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
                     const done_sig: ?*hal.Signal = if (!need_sig) null else if (defer_mtp_sig) &self.prefill_async_sigs[r] else rk.sig;
                     try engine.device.replayGraph(rk.q, &tp_entries[r].graph, done_sig);
                 }
@@ -2349,7 +2374,7 @@ pub const MtpRuntime = struct {
 
                 if (n_sample == 0) {
                     if (active_capture) {
-                        try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true);
+                        try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true, if (graph_sink_opt) |*gs| gs else null);
                     }
                 } else if (all_q4_lm) {
                     if (w == 1) {
@@ -2358,7 +2383,7 @@ pub const MtpRuntime = struct {
                         const out_tok_va = if (rr.out_tok_host.host_ptr != null) rr.out_tok_host.va else engine.stepOutTokVa(0, rk);
                         try submitMtpQ4LmArgmax(engine, rk, rr, out_tok_va, 0);
                         if (active_capture) {
-                            try finishMtpCapturedGraphs(engine, 1, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true);
+                            try finishMtpCapturedGraphs(engine, 1, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true, if (graph_sink_opt) |*gs| gs else null);
                         } else {
                             try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
                         }
@@ -2380,7 +2405,7 @@ pub const MtpRuntime = struct {
                         }
                         if (active_capture) {
                             try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], 1, engine.tp_queues[0..w], null);
-                            try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true);
+                            try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true, if (graph_sink_opt) |*gs| gs else null);
                         } else {
                             try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], 1, engine.tp_queues[0..w], tp_sigs_val[0..w]);
                         }
@@ -2393,7 +2418,7 @@ pub const MtpRuntime = struct {
                         const out_tok_base_va = if (use_pinned_out) rr.out_tok_host.va else engine.stepOutTokVa(0, rk);
                         try submitMtpSoftcapArgmax(engine, rk, rk.scratch.logits.va, rk.scratch.argmax_part_val.va, rk.scratch.argmax_part_idx.va, out_tok_base_va, null, vocab_size, mc.final_logit_softcapping, n_sample, q_pipe, q_par);
                         if (active_capture) {
-                            try finishMtpCapturedGraphs(engine, 1, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true);
+                            try finishMtpCapturedGraphs(engine, 1, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true, if (graph_sink_opt) |*gs| gs else null);
                         } else {
                             try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
                         }
@@ -2416,7 +2441,7 @@ pub const MtpRuntime = struct {
                         }
                         if (active_capture) {
                             try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], @intCast(n_sample), engine.tp_queues[0..w], null);
-                            try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true);
+                            try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true, if (graph_sink_opt) |*gs| gs else null);
                         } else {
                             try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], @intCast(n_sample), engine.tp_queues[0..w], tp_sigs_val[0..w]);
                         }
@@ -2431,7 +2456,7 @@ pub const MtpRuntime = struct {
                         }
                     }
                     if (active_capture) {
-                        try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], all_mtp_staged);
+                        try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], all_mtp_staged, if (graph_sink_opt) |*gs| gs else null);
                     }
                 }
             }
@@ -3543,6 +3568,11 @@ pub const MtpRuntime = struct {
 
         var mrc: aql_graph.MultiRankCapture(abi.HIX2_TP_MAX_WORLD, MtpChainGraphCache) = .{};
         if (try mrc.prepare(self.allocator, engine.device, caches_g[0..w], engine.tp_queues[0..w], dev_idxs_g[0..w], chain_key)) {
+            if (engine.cfg.enforce_zero_eager_decode) {
+                for (0..w) |r| {
+                    if (mrc.entries[r].graph.packets.items.len == 0) return error.EagerDecodeForbidden;
+                }
+            }
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 mrc.entries[r].graph.applyPatchContext(chain_patch_ctx);
@@ -3715,6 +3745,11 @@ pub const MtpRuntime = struct {
             }
 
             try mrc.endAndPatchAll(engine.device, engine.tp_queues[0..w], chain_ctxs[0..w]);
+            if (engine.cfg.enforce_zero_eager_decode) {
+                for (0..w) |r| {
+                    if (mrc.entries[r].graph.packets.items.len == 0) return error.EagerDecodeForbidden;
+                }
+            }
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 try engine.device.replayGraph(rk.q, &mrc.entries[r].graph, rk.sig);

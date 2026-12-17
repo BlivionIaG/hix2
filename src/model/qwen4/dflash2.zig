@@ -897,6 +897,12 @@ pub const DFlash2Runtime = struct {
                         .pos_per_seq = &.{pos_start},
                         .tok_per_seq = &.{anchor_tok},
                     });
+                    try graph_sink.validateBeforeReplay(g);
+                    if (w > 1) {
+                        for (1..w) |r| {
+                            try graph_sink.validateBeforeReplay(&(ds.peer_draft_graphs[r - 1].?));
+                        }
+                    }
                     try engine.device.replayGraph(rk0.q, g, rk0.sig);
                     if (w > 1) {
                         for (1..w) |r| {
@@ -1310,6 +1316,12 @@ pub const DFlash2Runtime = struct {
         if (capturing_graph) {
             try engine.device.endGraphCapture(rk0.q);
             capturing_graph = false;
+            try graph_sink.validateBeforeReplay(&(ds.draft_graph.?));
+            if (w > 1) {
+                for (1..w) |r| {
+                    try graph_sink.validateBeforeReplay(&(ds.peer_draft_graphs[r - 1].?));
+                }
+            }
             try engine.device.replayGraph(rk0.q, &(ds.draft_graph.?), rk0.sig);
             _ = try graph_sink.markReplayed(&(ds.draft_graph.?), true);
             if (w > 1) {

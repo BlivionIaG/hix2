@@ -5653,6 +5653,15 @@ fn finishCapturedGraphs(
         const rk = self.rankAt(r);
         try self.device.endGraphCapture(rk.q);
         tp_capturing[r] = false;
+    }
+    active_capture.* = false;
+    if (self.cfg.enforce_zero_eager_decode) {
+        for (0..w) |r| {
+            if (active_graphs[r].?.packets.items.len == 0) return error.EagerDecodeForbidden;
+        }
+    }
+    for (0..w) |r| {
+        const rk = self.rankAt(r);
         const g = active_graphs[r].?;
         g.applyPatchContext(buildRankPatchCtx(self, r, pd));
         const sig_r: ?*hal.Signal = switch (sig_mode) {
@@ -5663,7 +5672,6 @@ fn finishCapturedGraphs(
         submitted_work[r] = true;
         try replayGraphRank(self, r, rk.q, g, sig_r, count_capture);
     }
-    active_capture.* = false;
     if (count_capture) self.graph_captures += 1;
 }
 
@@ -5707,6 +5715,12 @@ fn replaySplitSegment(
     sig_mode: ReplaySigMode,
     submitted_work: *[abi.HIX2_TP_MAX_WORLD]bool,
 ) !void {
+    if (self.cfg.enforce_zero_eager_decode) {
+        for (0..w) |r| {
+            const g = split_plans[r].?.segGraph(seg_idx).?;
+            if (g.packets.items.len == 0) return error.EagerDecodeForbidden;
+        }
+    }
     for (0..w) |r| {
         const rk = self.rankAt(r);
         const g = split_plans[r].?.segGraph(seg_idx).?;
@@ -5815,6 +5829,9 @@ fn replayGraphRank(
     sig: ?*hal.Signal,
     reset_trace: bool,
 ) hal.Error!void {
+    if (self.cfg.enforce_zero_eager_decode and graph.packets.items.len == 0) {
+        return error.EagerDecodeForbidden;
+    }
     if (r == 0) {
         if (self.prof) |p| {
             if (reset_trace) p.beginKernelTraceStep();
@@ -6944,6 +6961,9 @@ fn forwardBatchImpl(
                 const max_sel_replay: u32 = @max(@as(u32, 1), eff_budget / @max(@as(u32, 1), mc.indexer_compress_ratio));
                 writeAllQsaLayerResolveItems(self, w, items.len, eff_budget, max_sel_replay, slot_step_arr[0..items.len], pos_step_arr[0..items.len], len_step_arr[0..items.len]);
                 const need_sig = !(verify_opt == null and n_sample > 0 and w > 1 and any_stochastic and !allTpLogitsStaged(self, w, n_sample));
+                if (graph_sink_opt) |*gs| {
+                    for (0..w) |r| try gs.validateBeforeReplay(&mrc.entries[r].graph);
+                }
                 for (0..w) |r| {
                     const rk = self.rankAt(r);
                     mrc.entries[r].graph.applyPatchContext(buildRankPatchCtx(self, r, patch_data));
