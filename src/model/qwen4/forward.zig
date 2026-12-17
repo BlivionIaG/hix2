@@ -4526,7 +4526,7 @@ pub fn submitLayerQsa(
             }
         }
 
-        if (graph_cap == null and i_d == 128 and i_h <= 8) {
+        if (!self.solospec_draft_active and graph_cap == null and i_d == 128 and i_h <= 8) {
             var first_topk_sel = true;
             for (items, 0..) |it, bi| {
                 const toff: u64 = self.batch_tok_offs[bi];
