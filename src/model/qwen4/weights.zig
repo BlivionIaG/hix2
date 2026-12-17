@@ -16,6 +16,7 @@ const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
 const model_config = @import("../../loader/model_config.zig");
+const fitq_loader = @import("fitq_loader.zig");
 const pack_qwen4 = @import("pack.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const ngram = @import("ngram.zig");
@@ -188,6 +189,17 @@ pub fn estimateServingVramFromPackTp(
     kv_mode: KvPagerMod.KvCacheMode,
     tp_world: u32,
 ) !types.Qwen4VramEstimate {
+    if (std.mem.endsWith(u8, pack_path, ".fitq")) {
+        return try fitq_loader.estimateServingVramFromFitqTp(
+            allocator,
+            pack_path,
+            max_seq,
+            max_chunk,
+            moe_offload_vram_mb,
+            kv_mode,
+            tp_world,
+        );
+    }
     var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer stream.deinit();
     const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
@@ -207,6 +219,7 @@ pub fn estimateServingVramFromPackTp(
 }
 
 pub fn packHasMtp(allocator: std.mem.Allocator, pack_path: []const u8) !bool {
+    if (std.mem.endsWith(u8, pack_path, ".fitq")) return false;
     var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
     defer stream.deinit();
     return stream.getEntry("mtp.fc_embedding") != null;
@@ -290,7 +303,7 @@ pub fn estimateServingVramFromPackTpWithSpec(
     want_mtp: bool,
 ) !types.Qwen4VramEstimate {
     var est = try estimateServingVramFromPackTp(allocator, pack_path, max_seq, max_chunk, moe_offload_vram_mb, kv_mode, tp_world);
-    if (want_mtp) {
+    if (want_mtp and !std.mem.endsWith(u8, pack_path, ".fitq")) {
         var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
         defer stream.deinit();
         const cfg_bytes = try stream.readEntryAlloc(allocator, "meta.config_json");
@@ -1935,6 +1948,9 @@ pub const Qwen4Weights = struct {
         tp_rank: u32,
         opts: SharedPackOptions,
     ) !Qwen4Weights {
+        if (std.mem.endsWith(u8, pack_path, ".fitq")) {
+            return try fitq_loader.initFromFitqShardedEx(allocator, device, dev_idx, mem_kind, pack_path, cfg, tp_world, tp_rank);
+        }
         const t_total0 = util.nowNs();
         const t_open0 = util.nowNs();
         var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);

@@ -1,6 +1,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const hf_hub = @import("../loader/hf_hub.zig");
+const fitq = @import("../loader/fitq.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const model_config = @import("../loader/model_config.zig");
 const model_pack = @import("../model/pack.zig");
@@ -123,6 +124,17 @@ fn defaultServedNameForPath(allocator: std.mem.Allocator, path: []const u8) ![]u
         }
         const stem = base[0 .. base.len - ".hix2pack".len];
         if (stem.len > 0) return try allocator.dupe(u8, stem);
+    } else if (std.mem.endsWith(u8, base, ".fitq")) {
+        if (std.mem.eql(u8, base, "model.fitq")) {
+            if (std.fs.path.dirname(trimmed)) |parent| {
+                const pbase = std.fs.path.basename(parent);
+                if (pbase.len > 0 and !std.mem.eql(u8, pbase, "tmp")) {
+                    return try allocator.dupe(u8, pbase);
+                }
+            }
+        }
+        const stem = base[0 .. base.len - ".fitq".len];
+        if (stem.len > 0) return try allocator.dupe(u8, stem);
     } else if (base.len > 0) {
         return try allocator.dupe(u8, base);
     }
@@ -220,12 +232,48 @@ fn prepareDirPack(
     out: anytype,
 ) !ResolvedModel {
     const is_gguf_file = std.mem.endsWith(u8, dir_path, ".gguf");
-    const effective_dir: []const u8 = if (is_gguf_file)
+    const is_fitq_file = std.mem.endsWith(u8, dir_path, ".fitq");
+    const effective_dir: []const u8 = if (is_gguf_file or is_fitq_file)
         (std.fs.path.dirname(dir_path) orelse ".")
     else
         dir_path;
 
-    const has_hf = if (is_gguf_file) false else try hasHfCheckpointInDir(allocator, io, effective_dir);
+    const has_hf = if (is_gguf_file or is_fitq_file) false else try hasHfCheckpointInDir(allocator, io, effective_dir);
+    const dir_fitq_path: ?[]u8 = if (is_fitq_file)
+        try allocator.dupe(u8, dir_path)
+    else if (!is_gguf_file and !has_hf)
+        try fitq.findUniqueFitqFile(allocator, io, effective_dir)
+    else
+        null;
+    errdefer if (dir_fitq_path) |fp| allocator.free(fp);
+
+    if (dir_fitq_path) |fitq_path| {
+        var cfg_fitq = try readConfigMetadataInDirOrPack(allocator, io, effective_dir, null);
+        cfg_fitq.quant_format = .fitq;
+        cfg_fitq.quant_version = 1;
+        var tok_fitq: ?[]u8 = if (opts.tokenizer_override) |t| try allocator.dupe(u8, t) else null;
+        errdefer if (tok_fitq) |tp| allocator.free(tp);
+        if (tok_fitq == null) {
+            const cand = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{std.mem.trimEnd(u8, effective_dir, "/")});
+            if (pathExists(io, cand)) {
+                tok_fitq = cand;
+            } else {
+                allocator.free(cand);
+            }
+        }
+        return .{
+            .allocator = allocator,
+            .pack_path = fitq_path,
+            .tokenizer_path = tok_fitq,
+            .served_model_name = try allocator.dupe(u8, opts.served_model_name_override orelse default_served_name),
+            .config = cfg_fitq,
+            .eos_token_id = cfg_fitq.eos_token_id,
+            .snapshot_dir = try allocator.dupe(u8, effective_dir),
+            .from_cache = true,
+            .packed_now = false,
+        };
+    }
+
     const is_gguf_source = is_gguf_file or (!has_hf and qwen4_pack_gguf.isGgufSourcePath(allocator, dir_path));
 
     const pack_path = if (opts.pack_file_override) |pf|
@@ -389,7 +437,7 @@ pub fn resolveAndPrepareModel(
         return error.NoModelSpecified;
     }
 
-    if (std.mem.endsWith(u8, opts.model_spec.?, ".gguf")) {
+    if (std.mem.endsWith(u8, opts.model_spec.?, ".gguf") or std.mem.endsWith(u8, opts.model_spec.?, ".fitq")) {
         const def_name = try defaultServedNameForPath(allocator, opts.model_spec.?);
         defer allocator.free(def_name);
         return try prepareDirPack(allocator, io, opts.model_spec.?, opts, def_name, out);
@@ -497,6 +545,10 @@ pub fn resolveAndPrepareModel(
                         }
                     } else if (meta.findFile("model.safetensors") != null) {
                         _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, "model.safetensors", token, endpoint, out);
+                    } else if (try meta.findUniqueFitq()) |fitq_info| {
+                        try out.print("[hf] downloading FITQ checkpoint '{s}'...\n", .{fitq_info.rfilename});
+                        try out.flush();
+                        _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, fitq_info.rfilename, token, endpoint, out);
                     } else {
                         return error.MissingModelWeights;
                     }
