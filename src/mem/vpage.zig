@@ -33,6 +33,8 @@ pub const PageEntry = struct {
     dirty: bool = false,
     has_disk: bool = false,
     pin_count: u16 = 0,
+    freq: u8 = 0,
+    cold_hits: u8 = 0,
     vram_slot: u32 = NONE,
     ram_slot: u32 = NONE,
     disk_offset: u64 = 0,
@@ -65,10 +67,15 @@ pub const PoolConfig = struct {
     page_bytes: usize,
     num_pages: usize,
     num_vram_slots: usize,
+    max_vram_slots: usize = 0,
     num_ram_slots: usize,
     protected_ratio_pct: u8 = 75,
+    promote_threshold: u8 = 2,
+    aging_interval: u32 = 4096,
     disk_fd: ?linux.fd_t = null,
     vram_kind: hal.MemKind = .device_cached,
+    external_vram: bool = false,
+    initial_slot_vas: ?[]const u64 = null,
 };
 
 pub const DISK_ALIGN: usize = 4096;
@@ -319,6 +326,8 @@ pub const VirtualPagePool = struct {
     device: ?hal.DeviceHAL,
     q_copy: ?hal.QueueHandle,
     cfg: PoolConfig,
+    active_vram_slots: usize,
+    max_vram_slots: usize,
     prot_cap: usize,
 
     vram_buf: ?hal.GpuBuf = null,
@@ -331,10 +340,14 @@ pub const VirtualPagePool = struct {
 
     entries: []PageEntry,
     vram_slots: []VramSlotMeta,
+    slot_vas: []u64,
     vram_free: []u32,
     vram_free_len: usize,
+    vram_unused: []u32,
+    vram_unused_len: usize,
     ram_free: []u32,
     ram_free_len: usize,
+    access_clock: u32 = 0,
     inflight_pages: std.ArrayList(u32) = .empty,
     inflight_batches: std.ArrayList(InflightBatch) = .empty,
     inflight_batch_pages: std.ArrayList(u32) = .empty,
@@ -362,36 +375,52 @@ pub const VirtualPagePool = struct {
     ) !VirtualPagePool {
         if (cfg.page_bytes == 0 or (cfg.page_bytes & 255) != 0) return error.InvalidAlignment;
         if (cfg.num_pages == 0 or cfg.num_vram_slots == 0) return error.InvalidArgs;
-
-        const prot_cap: usize = if (cfg.num_vram_slots >= 2)
-            @min(cfg.num_vram_slots - 1, @max(@as(usize, 1), (cfg.num_vram_slots * cfg.protected_ratio_pct) / 100))
+        const max_vram_slots = if (cfg.max_vram_slots > 0)
+            @max(cfg.max_vram_slots, cfg.num_vram_slots)
         else
-            0;
+            cfg.num_vram_slots;
+        if (cfg.external_vram) {
+            const init_vas = cfg.initial_slot_vas orelse return error.InvalidArgs;
+            if (init_vas.len < cfg.num_vram_slots) return error.InvalidArgs;
+        }
+
+        const prot_cap = computeProtCap(cfg.num_vram_slots, cfg.protected_ratio_pct);
 
         var self = VirtualPagePool{
             .allocator = allocator,
             .device = device,
             .q_copy = q_copy,
             .cfg = cfg,
+            .active_vram_slots = cfg.num_vram_slots,
+            .max_vram_slots = max_vram_slots,
             .prot_cap = prot_cap,
             .entries = try allocator.alloc(PageEntry, cfg.num_pages),
-            .vram_slots = try allocator.alloc(VramSlotMeta, cfg.num_vram_slots),
-            .vram_free = try allocator.alloc(u32, cfg.num_vram_slots),
+            .vram_slots = try allocator.alloc(VramSlotMeta, max_vram_slots),
+            .slot_vas = try allocator.alloc(u64, max_vram_slots),
+            .vram_free = try allocator.alloc(u32, max_vram_slots),
             .vram_free_len = cfg.num_vram_slots,
+            .vram_unused = try allocator.alloc(u32, max_vram_slots),
+            .vram_unused_len = max_vram_slots - cfg.num_vram_slots,
             .ram_free = try allocator.alloc(u32, cfg.num_ram_slots),
             .ram_free_len = cfg.num_ram_slots,
         };
         errdefer {
             allocator.free(self.entries);
             allocator.free(self.vram_slots);
+            allocator.free(self.slot_vas);
             allocator.free(self.vram_free);
+            allocator.free(self.vram_unused);
             allocator.free(self.ram_free);
         }
 
         @memset(self.entries, .{});
         @memset(self.vram_slots, .{});
+        @memset(self.slot_vas, 0);
         for (0..cfg.num_vram_slots) |s| {
             self.vram_free[s] = @intCast(cfg.num_vram_slots - 1 - s);
+        }
+        for (cfg.num_vram_slots..max_vram_slots, 0..) |s, idx| {
+            self.vram_unused[idx] = @intCast(max_vram_slots - 1 - (s - cfg.num_vram_slots));
         }
         for (0..cfg.num_ram_slots) |s| {
             self.ram_free[s] = @intCast(cfg.num_ram_slots - 1 - s);
@@ -399,9 +428,26 @@ pub const VirtualPagePool = struct {
 
         const vram_bytes = cfg.num_vram_slots * cfg.page_bytes;
         const ram_bytes = cfg.num_ram_slots * cfg.page_bytes;
-        if (device) |dev| {
+        if (cfg.external_vram) {
+            const init_vas = cfg.initial_slot_vas.?;
+            @memcpy(self.slot_vas[0..cfg.num_vram_slots], init_vas[0..cfg.num_vram_slots]);
+            if (device) |dev| {
+                if (ram_bytes > 0) {
+                    self.ram_buf = try dev.allocMem(cfg.dev_idx, ram_bytes, .host_pinned);
+                }
+                errdefer if (self.ram_buf) |rb| dev.freeMem(rb);
+                self.blit_desc_buf = try dev.allocMem(cfg.dev_idx, BLIT_DESC_RING_CAP * @sizeOf(abi.Hix2BlitDesc), .host_pinned);
+            } else if (ram_bytes > 0) {
+                const hre = try allocator.alignedAlloc(u8, .fromByteUnits(DISK_ALIGN), ram_bytes);
+                @memset(hre, 0);
+                self.host_ram_emu = hre;
+            }
+        } else if (device) |dev| {
             self.vram_buf = try dev.allocMem(cfg.dev_idx, vram_bytes, cfg.vram_kind);
             errdefer if (self.vram_buf) |vb| dev.freeMem(vb);
+            for (0..cfg.num_vram_slots) |s| {
+                self.slot_vas[s] = self.vram_buf.?.va + @as(u64, s) * cfg.page_bytes;
+            }
             if (ram_bytes > 0) {
                 self.ram_buf = try dev.allocMem(cfg.dev_idx, ram_bytes, .host_pinned);
             }
@@ -411,6 +457,10 @@ pub const VirtualPagePool = struct {
             self.host_vram_emu = try allocator.alloc(u8, vram_bytes);
             errdefer if (self.host_vram_emu) |hv| allocator.free(hv);
             @memset(self.host_vram_emu.?, 0);
+            const emu_base = @intFromPtr(self.host_vram_emu.?.ptr);
+            for (0..cfg.num_vram_slots) |s| {
+                self.slot_vas[s] = emu_base + @as(u64, s) * cfg.page_bytes;
+            }
             if (ram_bytes > 0) {
                 const hre = try allocator.alignedAlloc(u8, .fromByteUnits(DISK_ALIGN), ram_bytes);
                 @memset(hre, 0);
@@ -449,15 +499,35 @@ pub const VirtualPagePool = struct {
         }
         self.allocator.free(self.entries);
         self.allocator.free(self.vram_slots);
+        self.allocator.free(self.slot_vas);
         self.allocator.free(self.vram_free);
+        self.allocator.free(self.vram_unused);
         self.allocator.free(self.ram_free);
     }
 
+    fn computeProtCap(active_slots: usize, ratio_pct: u8) usize {
+        if (active_slots < 2) return 0;
+        return @min(active_slots - 1, @max(@as(usize, 1), (active_slots * ratio_pct) / 100));
+    }
+
+    fn recomputeProtCap(self: *VirtualPagePool) void {
+        self.prot_cap = computeProtCap(self.active_vram_slots, self.cfg.protected_ratio_pct);
+        while (self.prot_len > self.prot_cap) {
+            const demote = self.findDemoteCandidateInProt() orelse self.prot_tail;
+            if (demote == NONE) break;
+            self.slruUnlink(demote);
+            self.slruInsertHead(demote, .probationary);
+        }
+    }
+
+    pub fn activeVramSlots(self: *const VirtualPagePool) usize {
+        return self.active_vram_slots;
+    }
+
     pub fn vramSlotVa(self: *const VirtualPagePool, slot: u32) u64 {
-        std.debug.assert(slot < self.cfg.num_vram_slots);
-        const off = @as(u64, slot) * self.cfg.page_bytes;
-        if (self.vram_buf) |vb| return vb.va + off;
-        return @intFromPtr(self.host_vram_emu.?.ptr) + off;
+        std.debug.assert(slot < self.max_vram_slots);
+        std.debug.assert(self.slot_vas[slot] != 0);
+        return self.slot_vas[slot];
     }
 
     pub fn ramSlotVa(self: *const VirtualPagePool, slot: u32) u64 {
@@ -479,10 +549,10 @@ pub const VirtualPagePool = struct {
     }
 
     pub fn vramSlotEmuSlice(self: *VirtualPagePool, slot: u32) ?[]u8 {
-        if (slot >= self.cfg.num_vram_slots) return null;
-        const hr = self.host_vram_emu orelse return null;
-        const off = @as(usize, slot) * self.cfg.page_bytes;
-        return hr[off .. off + self.cfg.page_bytes];
+        if (self.device != null or slot >= self.max_vram_slots) return null;
+        const va = self.slot_vas[slot];
+        if (va == 0) return null;
+        return @as([*]u8, @ptrFromInt(va))[0..self.cfg.page_bytes];
     }
 
     pub fn allocRamSlot(self: *VirtualPagePool) !u32 {
@@ -585,25 +655,43 @@ pub const VirtualPagePool = struct {
         self.slruInsertHead(slot, .probationary);
     }
 
-    /// Promotes hits in probationary -> protected (demoting protected tail if over cap),
-    /// and moves protected hits to protected head.
-    pub fn touch(self: *VirtualPagePool, page_id: PageId) void {
+    fn bumpFrequency(self: *VirtualPagePool, page_id: PageId) void {
+        self.entries[page_id].freq +|= 1;
+        self.entries[page_id].cold_hits = 0;
+        if (self.cfg.aging_interval > 0) {
+            self.access_clock += 1;
+            if (self.access_clock >= self.cfg.aging_interval) {
+                self.access_clock = 0;
+                for (self.entries) |*ent| {
+                    ent.freq >>= 1;
+                }
+            }
+        }
+    }
+
+    /// Frequency-guarded promotion and recency update.
+    /// When `is_scan` is true (e.g. bursty prefill sweeps), pages stay in their
+    /// segment and do not inflate `freq` or evict hot protected entries.
+    pub fn touchEx(self: *VirtualPagePool, page_id: PageId, is_scan: bool) void {
         std.debug.assert(page_id < self.cfg.num_pages);
         const slot = self.entries[page_id].vram_slot;
         if (slot == NONE) return;
+        if (!is_scan) {
+            self.bumpFrequency(page_id);
+        }
         const seg = self.vram_slots[slot].seg;
         if (seg == .protected) {
-            if (self.prot_head != slot) {
+            if (!is_scan and self.prot_head != slot) {
                 self.slruUnlink(slot);
                 self.slruInsertHead(slot, .protected);
             }
             return;
         }
-        if (seg == .probationary and self.prot_cap > 0) {
+        if (seg == .probationary and !is_scan and self.prot_cap > 0 and self.entries[page_id].freq >= self.cfg.promote_threshold) {
             self.slruUnlink(slot);
             self.slruInsertHead(slot, .protected);
             if (self.prot_len > self.prot_cap) {
-                const demote = self.prot_tail;
+                const demote = self.findDemoteCandidateInProt() orelse self.prot_tail;
                 if (demote != NONE) {
                     self.slruUnlink(demote);
                     self.slruInsertHead(demote, .probationary);
@@ -611,10 +699,16 @@ pub const VirtualPagePool = struct {
             }
             return;
         }
-        if (seg == .probationary and self.prob_head != slot) {
+        if (seg == .probationary and !is_scan and self.prob_head != slot) {
             self.slruUnlink(slot);
             self.slruInsertHead(slot, .probationary);
         }
+    }
+
+    /// Promotes hits in probationary -> protected (subject to `promote_threshold`),
+    /// and moves protected hits to protected head.
+    pub fn touch(self: *VirtualPagePool, page_id: PageId) void {
+        self.touchEx(page_id, false);
     }
 
     // -----------------------------------------------------------------------
@@ -788,8 +882,52 @@ pub const VirtualPagePool = struct {
     // Eviction & Allocation
     // -----------------------------------------------------------------------
 
+    const EVICT_PROBE_WINDOW: usize = 8;
+
+    fn findDemoteCandidateInProt(self: *const VirtualPagePool) ?u32 {
+        var cur = self.prot_tail;
+        var best: ?u32 = null;
+        var best_freq: u8 = 255;
+        var probed: usize = 0;
+        while (cur != NONE and probed < 4) : (probed += 1) {
+            const m = self.vram_slots[cur];
+            const pid = m.page_id;
+            if (pid != NONE) {
+                const f = self.entries[pid].freq;
+                if (best == null or f < best_freq) {
+                    best = cur;
+                    best_freq = f;
+                    if (f <= 1) break;
+                }
+            }
+            cur = m.prev;
+        }
+        return best;
+    }
+
     fn findEvictCandidateInSeg(self: *const VirtualPagePool, tail: u32) ?u32 {
         var cur = tail;
+        var best: ?u32 = null;
+        var best_freq: u8 = 255;
+        var probed: usize = 0;
+        while (cur != NONE and probed < EVICT_PROBE_WINDOW) {
+            const m = self.vram_slots[cur];
+            const pid = m.page_id;
+            if (pid != NONE) {
+                const e = self.entries[pid];
+                if (e.pin_count == 0 and e.transfer == .idle) {
+                    probed += 1;
+                    if (best == null or e.freq < best_freq) {
+                        best = cur;
+                        best_freq = e.freq;
+                        if (e.freq == 0) break;
+                    }
+                }
+            }
+            cur = m.prev;
+        }
+        if (best != null) return best;
+        // Fallback past probe window if leading slots were all pinned/inflight.
         while (cur != NONE) {
             const m = self.vram_slots[cur];
             const pid = m.page_id;
@@ -800,6 +938,70 @@ pub const VirtualPagePool = struct {
             cur = m.prev;
         }
         return null;
+    }
+
+    /// Reclaims one clean unpinned VRAM slot VA so a shared slab allocator can transfer
+    /// capacity to a hotter layer. Returns `null` if reclaiming would breach pins/dirty/min floor.
+    pub fn reclaimOneCleanSlot(self: *VirtualPagePool) !?u64 {
+        self.pollCompletions();
+        if (self.active_vram_slots <= 1 or self.vram_unused_len >= self.max_vram_slots) return null;
+
+        if (self.vram_free_len == 0) {
+            // Find a clean unpinned idle slot without triggering dirty D2H or sync stalls.
+            var cand: ?u32 = null;
+            for ([2]u32{ self.prob_tail, self.prot_tail }) |tail| {
+                var cur = tail;
+                var probed: usize = 0;
+                var best_freq: u8 = 255;
+                while (cur != NONE and probed < EVICT_PROBE_WINDOW) {
+                    const m = self.vram_slots[cur];
+                    const pid = m.page_id;
+                    if (pid != NONE) {
+                        const e = self.entries[pid];
+                        if (e.pin_count == 0 and e.transfer == .idle and !e.dirty and (e.ram_slot != NONE or (e.has_disk and self.cfg.disk_fd != null))) {
+                            probed += 1;
+                            if (cand == null or e.freq < best_freq) {
+                                cand = cur;
+                                best_freq = e.freq;
+                                if (e.freq == 0) break;
+                            }
+                        }
+                    }
+                    cur = m.prev;
+                }
+                if (cand != null) break;
+            }
+            const cslot = cand orelse return null;
+            const victim_pid = self.vram_slots[cslot].page_id;
+            try self.evictSpecificPageToLowerTier(victim_pid, false);
+            if (self.vram_free_len == 0) return null;
+        }
+
+        self.vram_free_len -= 1;
+        const vslot = self.vram_free[self.vram_free_len];
+        const va = self.slot_vas[vslot];
+        self.slot_vas[vslot] = 0;
+        self.vram_slots[vslot] = .{};
+        self.vram_unused[self.vram_unused_len] = vslot;
+        self.vram_unused_len += 1;
+        self.active_vram_slots -= 1;
+        self.recomputeProtCap();
+        return va;
+    }
+
+    /// Grants an external physical VRAM slot VA to this pool, growing `active_vram_slots` by 1.
+    pub fn grantSlotVa(self: *VirtualPagePool, va: u64) !void {
+        if (va == 0 or self.vram_unused_len == 0 or self.active_vram_slots >= self.max_vram_slots) {
+            return error.NoUnusedVramSlots;
+        }
+        self.vram_unused_len -= 1;
+        const vslot = self.vram_unused[self.vram_unused_len];
+        self.slot_vas[vslot] = va;
+        self.vram_slots[vslot] = .{};
+        self.vram_free[self.vram_free_len] = vslot;
+        self.vram_free_len += 1;
+        self.active_vram_slots += 1;
+        self.recomputeProtCap();
     }
 
     pub fn evictOneVramSlot(self: *VirtualPagePool) !u32 {
@@ -1078,10 +1280,14 @@ pub const VirtualPagePool = struct {
                 const qc = q_compute orelse return error.InvalidGpu;
                 try dev.submitBarrier(qc, &.{sig}, null);
                 // First residency enters probationary; subsequent hits promote to protected.
+                if (!self.entries[page_id].dirty) {}
+                self.bumpFrequency(page_id);
                 if (self.vram_slots[e.vram_slot].seg == .none) {
                     self.slruInsertProbHead(e.vram_slot);
                 }
             }
+        } else {
+            self.bumpFrequency(page_id);
         }
 
         return self.vramSlotVa(e.vram_slot);
@@ -1215,6 +1421,16 @@ pub const VirtualPagePool = struct {
         q_compute: ?hal.QueueHandle,
         out_vas: []u64,
     ) !void {
+        return self.ensureManyResidentEx(page_ids, q_compute, out_vas, false);
+    }
+
+    pub fn ensureManyResidentEx(
+        self: *VirtualPagePool,
+        page_ids: []const PageId,
+        q_compute: ?hal.QueueHandle,
+        out_vas: []u64,
+        is_scan: bool,
+    ) !void {
         std.debug.assert(page_ids.len == out_vas.len);
         if (page_ids.len == 0) return;
 
@@ -1236,11 +1452,12 @@ pub const VirtualPagePool = struct {
             const e = &self.entries[pid];
             if (e.tier == .vram and e.transfer == .idle) {
                 self.stats.hits_vram += 1;
-                self.touch(pid);
+                self.touchEx(pid, is_scan);
                 out_vas[i] = self.vramSlotVa(e.vram_slot);
                 continue;
             }
             if (e.transfer == .h2d) {
+                if (!is_scan) self.bumpFrequency(pid);
                 if (self.vram_slots[e.vram_slot].seg == .none) {
                     self.slruInsertProbHead(e.vram_slot);
                 }
@@ -1260,6 +1477,9 @@ pub const VirtualPagePool = struct {
             const vslot = try self.allocOrEvictVramSlot();
             e.vram_slot = vslot;
             self.vram_slots[vslot].page_id = pid;
+            if (!is_scan) {
+                self.bumpFrequency(pid);
+            }
             self.stats.misses_h2d += 1;
             self.stats.bytes_h2d += self.cfg.page_bytes;
 
@@ -1364,6 +1584,12 @@ pub const VirtualPagePool = struct {
 
         if (self.scratch_miss_descs.items.len > 0) {
             try self.submitBatchedH2dDescs(self.scratch_miss_pids.items, self.scratch_miss_descs.items, null);
+            for (self.scratch_miss_pids.items) |pid| {
+                const vslot = self.entries[pid].vram_slot;
+                if (vslot != NONE and self.vram_slots[vslot].seg == .none) {
+                    self.slruInsertProbHead(vslot);
+                }
+            }
         }
         return self.scratch_miss_pids.items.len;
     }
@@ -1767,4 +1993,69 @@ test "openDirectOrBuffered rejects existing files and symlinks without truncatio
     const n_rd = linux.read(rd_fd, &check_buf, check_buf.len);
     try std.testing.expectEqual(@as(usize, 4), n_rd);
     try std.testing.expectEqualStrings("keep", check_buf[0..4]);
+}
+
+test "VirtualPagePool frequency-aware SLRU scan guard and dynamic slot rebalance" {
+    const allocator = std.testing.allocator;
+    const slab = try allocator.alloc(u8, 6 * 256);
+    defer allocator.free(slab);
+    @memset(slab, 0);
+    const base = @intFromPtr(slab.ptr);
+    const vas_a = [_]u64{ base + 0 * 256, base + 1 * 256, base + 2 * 256 };
+    const vas_b = [_]u64{ base + 3 * 256, base + 4 * 256, base + 5 * 256 };
+
+    var pool_a = try VirtualPagePool.init(allocator, null, null, .{
+        .page_bytes = 256,
+        .num_pages = 8,
+        .num_vram_slots = 3,
+        .max_vram_slots = 6,
+        .num_ram_slots = 8,
+        .promote_threshold = 2,
+        .external_vram = true,
+        .initial_slot_vas = &vas_a,
+    });
+    defer pool_a.deinit();
+
+    var pool_b = try VirtualPagePool.init(allocator, null, null, .{
+        .page_bytes = 256,
+        .num_pages = 8,
+        .num_vram_slots = 3,
+        .max_vram_slots = 6,
+        .num_ram_slots = 8,
+        .promote_threshold = 2,
+        .external_vram = true,
+        .initial_slot_vas = &vas_b,
+    });
+    defer pool_b.deinit();
+
+    for (0..8) |pid| {
+        const ra = try pool_a.allocRamSlot();
+        pool_a.bindRamPage(@intCast(pid), ra, false);
+        @memset(pool_a.ramSlotSlice(ra).?, @as(u8, @intCast(pid + 0x10)));
+
+        const rb = try pool_b.allocRamSlot();
+        pool_b.bindRamPage(@intCast(pid), rb, false);
+        @memset(pool_b.ramSlotSlice(rb).?, @as(u8, @intCast(pid + 0x20)));
+    }
+
+    // Build frequency on pages 0, 1 in pool_a; sweep pages 2..7 with is_scan=true -> 0, 1 remain resident.
+    const hot = [_]PageId{ 0, 1 };
+    var out_hot: [2]u64 = undefined;
+    try pool_a.ensureManyResidentEx(&hot, null, &out_hot, false);
+    try pool_a.ensureManyResidentEx(&hot, null, &out_hot, false);
+    const scan_pages = [_]PageId{ 2, 3, 4, 5, 6, 7 };
+    for (scan_pages) |sp| {
+        var single_va: [1]u64 = undefined;
+        try pool_a.ensureManyResidentEx(&.{sp}, null, &single_va, true);
+    }
+    try std.testing.expectEqual(Tier.vram, pool_a.entries[0].tier);
+    try std.testing.expectEqual(Tier.vram, pool_a.entries[1].tier);
+    try std.testing.expect(pool_a.entries[0].freq >= 2);
+
+    // Reclaim 1 clean slot from pool_a and grant it to pool_b dynamically.
+    const donated_va = (try pool_a.reclaimOneCleanSlot()) orelse return error.ExpectedCleanSlot;
+    try pool_b.grantSlotVa(donated_va);
+    try std.testing.expectEqual(@as(usize, 2), pool_a.activeVramSlots());
+    try std.testing.expectEqual(@as(usize, 4), pool_b.activeVramSlots());
+    try std.testing.expect(pool_a.entries[0].tier == .vram);
 }

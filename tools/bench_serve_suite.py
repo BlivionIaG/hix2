@@ -351,6 +351,25 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
     results["kfd_gate_valid"] = (kfd_s is not None and kfd_e is not None)
     results["spec_accept_rate"] = m_end.get("hix2_spec_accept_rate")
     results["spec_tokens_per_step"] = m_end.get("hix2_spec_tokens_per_step")
+    moe_hits = m_end.get("hix2_moe_offload_hits_total", 0.0) - m_start.get("hix2_moe_offload_hits_total", 0.0)
+    moe_misses = m_end.get("hix2_moe_offload_misses_total", 0.0) - m_start.get("hix2_moe_offload_misses_total", 0.0)
+    moe_la_pref = m_end.get("hix2_moe_offload_lookahead_prefetches_total", 0.0) - m_start.get("hix2_moe_offload_lookahead_prefetches_total", 0.0)
+    moe_la_hits = m_end.get("hix2_moe_offload_lookahead_hits_total", 0.0) - m_start.get("hix2_moe_offload_lookahead_hits_total", 0.0)
+    moe_cpu_cold = m_end.get("hix2_moe_offload_cpu_cold_evals_total", 0.0) - m_start.get("hix2_moe_offload_cpu_cold_evals_total", 0.0)
+    moe_rebal = m_end.get("hix2_moe_offload_rebalances_total", 0.0) - m_start.get("hix2_moe_offload_rebalances_total", 0.0)
+    moe_tot = moe_hits + moe_misses + moe_cpu_cold
+    results["kv_blocks_total"] = m_end.get("hix2_kv_blocks_total")
+    results["moe_offload"] = {
+        "vram_mb": m_end.get("hix2_moe_offload_vram_mb", 0.0),
+        "hits": moe_hits,
+        "misses_h2d": moe_misses,
+        "cpu_cold_evals": moe_cpu_cold,
+        "vram_hit_pct": round((moe_hits / moe_tot) * 100.0, 2) if moe_tot > 0 else None,
+        "lookahead_prefetches": moe_la_pref,
+        "lookahead_hits": moe_la_hits,
+        "lookahead_hit_pct": round((moe_la_hits / moe_la_pref) * 100.0, 2) if moe_la_pref > 0 else None,
+        "rebalances": moe_rebal,
+    }
     return results
 
 

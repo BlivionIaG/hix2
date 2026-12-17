@@ -1,7 +1,10 @@
 const std = @import("std");
+const abi = @import("abi");
 const isa = @import("isa.zig");
 const kernels_isa = @import("kernels_isa.zig");
 const pool_mod = @import("pool.zig");
+const kir = @import("../quantizer/kir_compute.zig");
+const hi2_v5 = @import("../loader/hi2_v5.zig");
 
 pub const ThreadPool = pool_mod.ThreadPool;
 pub const KernelVTable = isa.KernelVTable;
@@ -286,6 +289,278 @@ pub fn computeColdExpertHi2V5(
         .out = out_f32,
         .k = inter,
     }, v5_work);
+}
+
+pub const ColdKFirstExpertSpec = struct {
+    d13: abi.Hix2Hi2V5Desc,
+    d2: abi.Hix2Hi2V5Desc,
+};
+
+pub const ColdKFirstWorkspace = struct {
+    allocator: std.mem.Allocator,
+    max_cold: usize,
+    hidden: usize,
+    inter: usize,
+    x13_i8: []i8,
+    tmp_f32: []f32,
+    gu_f32: []f32,
+    act_f16: []u16,
+    x2_i8: []i8,
+    x2_sc: []f32,
+
+    pub fn init(allocator: std.mem.Allocator, max_cold: usize, hidden: usize, inter: usize) !ColdKFirstWorkspace {
+        const x13_i8 = try allocator.alloc(i8, hidden);
+        errdefer allocator.free(x13_i8);
+        const tmp_f32 = try allocator.alloc(f32, @max(hidden, inter));
+        errdefer allocator.free(tmp_f32);
+        const gu_f32 = try allocator.alloc(f32, max_cold * 2 * inter);
+        errdefer allocator.free(gu_f32);
+        const act_f16 = try allocator.alloc(u16, inter);
+        errdefer allocator.free(act_f16);
+        const x2_i8 = try allocator.alloc(i8, max_cold * inter);
+        errdefer allocator.free(x2_i8);
+        const x2_sc = try allocator.alloc(f32, max_cold);
+        return .{
+            .allocator = allocator,
+            .max_cold = max_cold,
+            .hidden = hidden,
+            .inter = inter,
+            .x13_i8 = x13_i8,
+            .tmp_f32 = tmp_f32,
+            .gu_f32 = gu_f32,
+            .act_f16 = act_f16,
+            .x2_i8 = x2_i8,
+            .x2_sc = x2_sc,
+        };
+    }
+
+    pub fn deinit(self: *ColdKFirstWorkspace) void {
+        self.allocator.free(self.x2_sc);
+        self.allocator.free(self.x2_i8);
+        self.allocator.free(self.act_f16);
+        self.allocator.free(self.gu_f32);
+        self.allocator.free(self.tmp_f32);
+        self.allocator.free(self.x13_i8);
+    }
+};
+
+/// Applies optional inverse-column scale, HIX2-KIR column sign (`kir.colSign`),
+/// normalized FWHT (`vt.fwht128_f32` + cross-tile butterfly when `rot_in > 128`),
+/// and symmetric whole-row int8 quantization matching `hix2_v5_fwht_quant_rot128_fast`.
+pub fn rotFwhtQuantI8Global(
+    vt: *const KernelVTable,
+    src_f16: [*]const u16,
+    inv_col_scale: ?[*]const u16,
+    n: usize,
+    rot_in: u16,
+    col_off: u32,
+    col_seed: u32,
+    dst_i8: [*]i8,
+    tmp_f32: []f32,
+) f32 {
+    std.debug.assert((n % 128) == 0 and tmp_f32.len >= n);
+    const n_tiles = n / 128;
+
+    for (0..n) |i| {
+        var v = f16BitsToF32(src_f16[i]);
+        if (inv_col_scale) |ics| {
+            v *= f16BitsToF32(ics[i]);
+        }
+        tmp_f32[i] = v * kir.colSign(col_seed, col_off +% @as(u32, @intCast(i)));
+    }
+
+    for (0..n_tiles) |t| {
+        vt.fwht128_f32(tmp_f32.ptr + t * 128, 1.0);
+    }
+    if (rot_in == 256 or rot_in == 512) {
+        const tiles_per_rot: usize = @as(usize, rot_in) / 128;
+        const norm: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(tiles_per_rot)));
+        var g: usize = 0;
+        while (g + tiles_per_rot <= n_tiles) : (g += tiles_per_rot) {
+            var span: usize = 128;
+            while (span < rot_in) : (span *= 2) {
+                var base: usize = g * 128;
+                const end = (g + tiles_per_rot) * 128;
+                while (base < end) : (base += span * 2) {
+                    for (0..span) |j| {
+                        const a = tmp_f32[base + j];
+                        const b = tmp_f32[base + span + j];
+                        tmp_f32[base + j] = a + b;
+                        tmp_f32[base + span + j] = a - b;
+                    }
+                }
+            }
+            for (tmp_f32[g * 128 .. (g + tiles_per_rot) * 128]) |*v| v.* *= norm;
+        }
+    }
+
+    var amax: f32 = 0.0;
+    for (tmp_f32[0..n]) |v| {
+        const av = @abs(v);
+        if (av > amax) amax = av;
+    }
+    const scale = amax / kir.I8_MAX;
+    const inv: f32 = if (amax > 0.0) kir.I8_MAX / amax else 0.0;
+    for (0..n) |i| {
+        const qf = std.math.clamp(@round(tmp_f32[i] * inv), -127.0, 127.0);
+        dst_i8[i] = @intFromFloat(qf);
+    }
+    return scale;
+}
+
+/// Evaluates `specs.len` RAM-resident HI2 v5.0 K-first cold MoE experts in parallel across
+/// `pool` worker threads, writing `[specs.len, hidden]` FP16 results to `out_f16`.
+/// Quantizes `x_f16` once (shared across all cold experts) and executes all blocks in
+/// 2 parallel barriers (`w13`, then `w2`).
+pub fn computeColdExpertsHi2V5KFirst(
+    pool: *ThreadPool,
+    vt: *const KernelVTable,
+    x_f16: [*]const u16,
+    specs: []const ColdKFirstExpertSpec,
+    ws: *ColdKFirstWorkspace,
+    out_f16: [*]u16,
+) void {
+    const n_cold = specs.len;
+    if (n_cold == 0) return;
+    std.debug.assert(n_cold <= ws.max_cold);
+    const hidden = ws.hidden;
+    const inter = ws.inter;
+
+    const d13_0 = specs[0].d13;
+    const ics13_0: ?[*]const u16 = if (d13_0.inv_col_scale_va != 0) @ptrFromInt(d13_0.inv_col_scale_va) else null;
+    const x13_sc = rotFwhtQuantI8Global(
+        vt,
+        x_f16,
+        ics13_0,
+        hidden,
+        d13_0.rot_in,
+        d13_0.col_off,
+        kir.SEED_COL,
+        ws.x13_i8.ptr,
+        ws.tmp_f32,
+    );
+
+    const blks13: usize = (2 * inter + 63) / 64;
+    const Ctx13 = struct {
+        vt: *const KernelVTable,
+        x_i8: [*]const i8,
+        x_sc: f32,
+        specs: []const ColdKFirstExpertSpec,
+        gu_f32: [*]f32,
+        blks_per_exp: usize,
+        r_total: usize,
+        k_cols: usize,
+    };
+    const work13 = struct {
+        fn run(ctx: Ctx13, start: usize, end: usize) void {
+            var pos = start;
+            while (pos < end) {
+                const ci = pos / ctx.blks_per_exp;
+                const b_lo = pos % ctx.blks_per_exp;
+                const b_hi = @min(ctx.blks_per_exp, b_lo + (end - pos));
+                const d = &ctx.specs[ci].d13;
+                ctx.vt.hi2_v5_kfirst_gemv_i8_rows(
+                    ctx.x_i8,
+                    ctx.x_sc,
+                    @ptrFromInt(d.codes_va),
+                    @ptrFromInt(d.block_off_va),
+                    @ptrFromInt(d.block_nbits_va),
+                    @ptrFromInt(d.row_scale_va),
+                    &d.cb4_i8,
+                    d.cb3_i8_pos,
+                    d.cb3_i8_neg,
+                    d.cb2_i8,
+                    ctx.gu_f32 + ci * ctx.r_total,
+                    null,
+                    ctx.r_total,
+                    ctx.k_cols,
+                    b_lo,
+                    b_hi,
+                );
+                pos += (b_hi - b_lo);
+            }
+        }
+    }.run;
+    pool.parallelFor(n_cold * blks13, 2, Ctx13{
+        .vt = vt,
+        .x_i8 = ws.x13_i8.ptr,
+        .x_sc = x13_sc,
+        .specs = specs,
+        .gu_f32 = ws.gu_f32.ptr,
+        .blks_per_exp = blks13,
+        .r_total = 2 * inter,
+        .k_cols = hidden,
+    }, work13);
+
+    for (0..n_cold) |ci| {
+        const gu_p = ws.gu_f32.ptr + ci * 2 * inter;
+        vt.swiglu_softcap_f16(gu_p, gu_p + inter, ws.act_f16.ptr, inter, 0.0, 0.0);
+        const d2 = specs[ci].d2;
+        const ics2: ?[*]const u16 = if (d2.inv_col_scale_va != 0) @ptrFromInt(d2.inv_col_scale_va) else null;
+        ws.x2_sc[ci] = rotFwhtQuantI8Global(
+            vt,
+            ws.act_f16.ptr,
+            ics2,
+            inter,
+            d2.rot_in,
+            d2.col_off,
+            kir.SEED_COL,
+            ws.x2_i8.ptr + ci * inter,
+            ws.tmp_f32,
+        );
+    }
+
+    const blks2: usize = (hidden + 63) / 64;
+    const Ctx2 = struct {
+        vt: *const KernelVTable,
+        x_i8_base: [*]const i8,
+        x_sc: []const f32,
+        specs: []const ColdKFirstExpertSpec,
+        out_f16: [*]u16,
+        blks_per_exp: usize,
+        r_total: usize,
+        k_cols: usize,
+    };
+    const work2 = struct {
+        fn run(ctx: Ctx2, start: usize, end: usize) void {
+            var pos = start;
+            while (pos < end) {
+                const ci = pos / ctx.blks_per_exp;
+                const b_lo = pos % ctx.blks_per_exp;
+                const b_hi = @min(ctx.blks_per_exp, b_lo + (end - pos));
+                const d = &ctx.specs[ci].d2;
+                ctx.vt.hi2_v5_kfirst_gemv_i8_rows(
+                    ctx.x_i8_base + ci * ctx.k_cols,
+                    ctx.x_sc[ci],
+                    @ptrFromInt(d.codes_va),
+                    @ptrFromInt(d.block_off_va),
+                    @ptrFromInt(d.block_nbits_va),
+                    @ptrFromInt(d.row_scale_va),
+                    &d.cb4_i8,
+                    d.cb3_i8_pos,
+                    d.cb3_i8_neg,
+                    d.cb2_i8,
+                    null,
+                    ctx.out_f16 + ci * ctx.r_total,
+                    ctx.r_total,
+                    ctx.k_cols,
+                    b_lo,
+                    b_hi,
+                );
+                pos += (b_hi - b_lo);
+            }
+        }
+    }.run;
+    pool.parallelFor(n_cold * blks2, 2, Ctx2{
+        .vt = vt,
+        .x_i8_base = ws.x2_i8.ptr,
+        .x_sc = ws.x2_sc[0..n_cold],
+        .specs = specs,
+        .out_f16 = out_f16,
+        .blks_per_exp = blks2,
+        .r_total = hidden,
+        .k_cols = inter,
+    }, work2);
 }
 
 // ---------------------------------------------------------------------------
@@ -1013,6 +1288,217 @@ test "computeColdExpertHi2V5 matches across W=4, 8, 16 and FP64 reference" {
             } else {
                 for (baseline.?, out_f32) |bv, ov| {
                     try std.testing.expectApproxEqAbs(bv, ov, 1e-4);
+                }
+            }
+        }
+    }
+}
+
+test "HI2 v5.0 K-first cold MoE batch parity across W=4, 8, 16 vs FP64 reference" {
+    const allocator = std.testing.allocator;
+    const hidden: usize = 256;
+    const inter: usize = 128;
+    const n_cold: usize = 2;
+
+    var rng: u32 = 0xCAFE_BABE;
+    const x_f16 = try allocator.alloc(u16, hidden);
+    defer allocator.free(x_f16);
+    for (x_f16) |*x| x.* = f32ToF16Bits((@as(f32, @floatFromInt(xs32(&rng) % 200)) - 100.0) * 0.015);
+
+    var sl13: [n_cold]hi2_v5.RepackedV5Slice = undefined;
+    var sl2: [n_cold]hi2_v5.RepackedV5Slice = undefined;
+    var specs: [n_cold]ColdKFirstExpertSpec = undefined;
+    var ref16 = try allocator.alloc(u16, n_cold * hidden);
+    defer allocator.free(ref16);
+    var ref_f64 = try allocator.alloc(f64, hidden);
+    defer allocator.free(ref_f64);
+
+    for (0..n_cold) |ci| {
+        const g13 = (2 * inter) / hi2_v5.ROW_GROUP;
+        const wr13 = try hi2_v5.rowWordsV5(hidden, 4);
+        const bo13 = try allocator.alloc(u32, g13 + 1);
+        defer allocator.free(bo13);
+        const nb13 = try allocator.alloc(u8, g13);
+        defer allocator.free(nb13);
+        @memset(nb13, 4);
+        for (0..g13 + 1) |gi| bo13[gi] = @intCast(gi * hi2_v5.ROW_GROUP * wr13);
+        const codes13 = try allocator.alloc(u32, bo13[g13]);
+        defer allocator.free(codes13);
+        for (codes13) |*c| c.* = xs32(&rng);
+        const rs13 = try allocator.alloc(f32, 2 * inter);
+        defer allocator.free(rs13);
+        for (rs13) |*r| r.* = (@as(f32, @floatFromInt(xs32(&rng) % 40 + 1))) * 0.0001;
+        sl13[ci] = try hi2_v5.repackHi2V5Slice(allocator, .{
+            .r_total = @intCast(2 * inter),
+            .k_cols = @intCast(hidden),
+            .rot_in = 128,
+            .rot_out = 1,
+            .codes = codes13,
+            .block_off = bo13,
+            .block_nbits = nb13,
+            .row_scale = rs13,
+        });
+
+        const g2 = hidden / hi2_v5.ROW_GROUP;
+        const wr2 = try hi2_v5.rowWordsV5(inter, 4);
+        const bo2 = try allocator.alloc(u32, g2 + 1);
+        defer allocator.free(bo2);
+        const nb2 = try allocator.alloc(u8, g2);
+        defer allocator.free(nb2);
+        @memset(nb2, 4);
+        for (0..g2 + 1) |gi| bo2[gi] = @intCast(gi * hi2_v5.ROW_GROUP * wr2);
+        const codes2 = try allocator.alloc(u32, bo2[g2]);
+        defer allocator.free(codes2);
+        for (codes2) |*c| c.* = xs32(&rng);
+        const rs2 = try allocator.alloc(f32, hidden);
+        defer allocator.free(rs2);
+        for (rs2) |*r| r.* = (@as(f32, @floatFromInt(xs32(&rng) % 40 + 1))) * 0.0002;
+        const ics2 = try allocator.alloc(u16, inter);
+        defer allocator.free(ics2);
+        for (ics2) |*iv| iv.* = f32ToF16Bits(0.5 + @as(f32, @floatFromInt(xs32(&rng) % 20)) * 0.05);
+        sl2[ci] = try hi2_v5.repackHi2V5Slice(allocator, .{
+            .r_total = @intCast(hidden),
+            .k_cols = @intCast(inter),
+            .rot_in = 128,
+            .rot_out = 1,
+            .codes = codes2,
+            .block_off = bo2,
+            .block_nbits = nb2,
+            .row_scale = rs2,
+            .col_scale = ics2,
+        });
+
+        specs[ci] = .{
+            .d13 = sl13[ci].toDesc(.{
+                .codes_va = @intFromPtr(sl13[ci].kfirst_codes.ptr),
+                .block_off_va = @intFromPtr(sl13[ci].kfirst_block_off.ptr),
+                .block_nbits_va = @intFromPtr(sl13[ci].block_nbits.ptr),
+                .row_scale_va = @intFromPtr(sl13[ci].row_scale.ptr),
+                .inv_col_scale_va = 0,
+            }),
+            .d2 = sl2[ci].toDesc(.{
+                .codes_va = @intFromPtr(sl2[ci].kfirst_codes.ptr),
+                .block_off_va = @intFromPtr(sl2[ci].kfirst_block_off.ptr),
+                .block_nbits_va = @intFromPtr(sl2[ci].block_nbits.ptr),
+                .row_scale_va = @intFromPtr(sl2[ci].row_scale.ptr),
+                .inv_col_scale_va = @intFromPtr(sl2[ci].inv_col_scale.?.ptr),
+            }),
+        };
+
+        // Independent scalar FP64 dequant reference for expert ci.
+        const x13_ref = try allocator.alloc(f64, hidden);
+        defer allocator.free(x13_ref);
+        for (0..hidden) |j| x13_ref[j] = f16BitsToF64(x_f16[j]);
+        var t13: usize = 0;
+        while (t13 < hidden) : (t13 += 128) {
+            var blk: [128]f32 = undefined;
+            for (0..128) |j| blk[j] = @floatCast(x13_ref[t13 + j]);
+            kir.rotate128Inplace(&blk, @intCast(t13), kir.SEED_COL);
+            for (0..128) |j| x13_ref[t13 + j] = blk[j];
+        }
+        const cb13_b: *const [16]i8 = @ptrCast(&specs[ci].d13.cb4_i8);
+        const gu_ref = try allocator.alloc(f64, 2 * inter);
+        defer allocator.free(gu_ref);
+        for (0..2 * inter) |r| {
+            const g_idx = r / hi2_v5.ROW_GROUP;
+            const lr = r % hi2_v5.ROW_GROUP;
+            const wb = sl13[ci].kfirst_codes.ptr + sl13[ci].kfirst_block_off[g_idx];
+            var acc: f64 = 0.0;
+            for (0..hidden / 8) |wi| {
+                const w = wb[wi * 64 + lr];
+                inline for (0..4) |b| {
+                    const bv = (w >> @intCast(b * 8)) & 0xFF;
+                    acc += @as(f64, @floatFromInt(cb13_b[bv & 0xF])) * x13_ref[wi * 8 + b];
+                    acc += @as(f64, @floatFromInt(cb13_b[(bv >> 4) & 0xF])) * x13_ref[wi * 8 + 4 + b];
+                }
+            }
+            gu_ref[r] = acc * @as(f64, sl13[ci].row_scale[r]) / 127.0 * blk_scale: {
+                var am: f64 = 0.0;
+                for (x13_ref) |xv| am = @max(am, @abs(xv));
+                break :blk_scale am;
+            };
+        }
+        // Normalize gu_ref by noting we folded x13_ref scale cleanly -> wait: x13_ref unquantized dot * cb_i8/127 != row_scale exact unless unquantized.
+        // Instead compute exact unscaled ref without quant noise:
+        for (0..2 * inter) |r| {
+            const g_idx = r / hi2_v5.ROW_GROUP;
+            const lr = r % hi2_v5.ROW_GROUP;
+            const wb = sl13[ci].kfirst_codes.ptr + sl13[ci].kfirst_block_off[g_idx];
+            var acc: f64 = 0.0;
+            for (0..hidden / 8) |wi| {
+                const w = wb[wi * 64 + lr];
+                inline for (0..4) |b| {
+                    const bv = (w >> @intCast(b * 8)) & 0xFF;
+                    acc += @as(f64, @floatFromInt(cb13_b[bv & 0xF])) * x13_ref[wi * 8 + b];
+                    acc += @as(f64, @floatFromInt(cb13_b[(bv >> 4) & 0xF])) * x13_ref[wi * 8 + 4 + b];
+                }
+            }
+            gu_ref[r] = acc * @as(f64, sl13[ci].row_scale[r]);
+        }
+        const act_ref = try allocator.alloc(f64, inter);
+        defer allocator.free(act_ref);
+        for (0..inter) |j| {
+            const g = gu_ref[j];
+            const u = gu_ref[inter + j];
+            const silu_u = (g / (1.0 + @exp(-g))) * u;
+            act_ref[j] = silu_u * f16BitsToF64(sl2[ci].inv_col_scale.?[j]);
+        }
+        var blk2: [128]f32 = undefined;
+        for (0..128) |j| blk2[j] = @floatCast(act_ref[j]);
+        kir.rotate128Inplace(&blk2, 0, kir.SEED_COL);
+        const cb2_b: *const [16]i8 = @ptrCast(&specs[ci].d2.cb4_i8);
+        for (0..hidden) |r| {
+            const g_idx = r / hi2_v5.ROW_GROUP;
+            const lr = r % hi2_v5.ROW_GROUP;
+            const wb = sl2[ci].kfirst_codes.ptr + sl2[ci].kfirst_block_off[g_idx];
+            var acc: f64 = 0.0;
+            for (0..inter / 8) |wi| {
+                const w = wb[wi * 64 + lr];
+                inline for (0..4) |b| {
+                    const bv = (w >> @intCast(b * 8)) & 0xFF;
+                    acc += @as(f64, @floatFromInt(cb2_b[bv & 0xF])) * blk2[wi * 8 + b];
+                    acc += @as(f64, @floatFromInt(cb2_b[(bv >> 4) & 0xF])) * blk2[wi * 8 + 4 + b];
+                }
+            }
+            ref_f64[r] = acc * @as(f64, sl2[ci].row_scale[r]);
+            ref16[ci * hidden + r] = f32ToF16Bits(@floatCast(ref_f64[r]));
+        }
+    }
+    defer for (0..n_cold) |ci| {
+        sl13[ci].deinit();
+        sl2[ci].deinit();
+    };
+
+    var ws = try ColdKFirstWorkspace.init(allocator, n_cold, hidden, inter);
+    defer ws.deinit();
+    const out_f16 = try allocator.alloc(u16, n_cold * hidden);
+    defer allocator.free(out_f16);
+    var out_f32_arr = try allocator.alloc(f32, n_cold * hidden);
+    defer allocator.free(out_f32_arr);
+    var ref_f64_arr = try allocator.alloc(f64, n_cold * hidden);
+    defer allocator.free(ref_f64_arr);
+    for (0..n_cold * hidden) |i| ref_f64_arr[i] = f16BitsToF64(ref16[i]);
+
+    const p1 = try ThreadPool.init(allocator, 1);
+    defer p1.deinit();
+    const p4 = try ThreadPool.init(allocator, 4);
+    defer p4.deinit();
+
+    var base_out: ?[]u16 = null;
+    defer if (base_out) |bo| allocator.free(bo);
+
+    for ([_]*ThreadPool{ p1, p4 }) |pool| {
+        inline for ([_]comptime_int{ 4, 8, 16 }) |W| {
+            const vt = kernels_isa.makeVtable(W);
+            computeColdExpertsHi2V5KFirst(pool, &vt, x_f16.ptr, &specs, &ws, out_f16.ptr);
+            for (0..n_cold * hidden) |i| out_f32_arr[i] = f16BitsToF32(out_f16[i]);
+            try std.testing.expect(relL2(out_f32_arr, ref_f64_arr) < 0.08);
+            if (base_out == null) {
+                base_out = try allocator.dupe(u16, out_f16);
+            } else {
+                for (base_out.?, out_f16) |bv, ov| {
+                    const diff = @abs(f16BitsToF32(bv) - f16BitsToF32(ov));
+                    try std.testing.expect(diff < 1e-3);
                 }
             }
         }
