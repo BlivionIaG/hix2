@@ -757,7 +757,9 @@ pub const FitqFile = struct {
     pub fn requireRecord(self: *const FitqFile, name: []const u8) !*const TensorRecord {
         const rec = self.getRecord(name) orelse return error.MissingFitqTensor;
         if (rec.is_unknown) {
-            std.log.warn("Refusing unknown FITQ tensor '{s}': {s}", .{ rec.name, rec.unknown_reason orelse "unknown" });
+            if (!builtin.is_test) {
+                std.log.warn("Refusing unknown FITQ tensor '{s}': {s}", .{ rec.name, rec.unknown_reason orelse "unknown" });
+            }
             return error.UnknownFitqRecord;
         }
         return rec;

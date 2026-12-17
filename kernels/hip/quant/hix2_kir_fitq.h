@@ -23,6 +23,7 @@
 #include "hix2_abi.h"
 #include "hix2_common.h"
 #include "hix2_fwht.h"
+#include "hix2_hi2_v5.h"
 #include "hix2_kir_quant.h"
 #include "hix2_wmma.h"
 
@@ -874,7 +875,7 @@ __device__ __forceinline__ void fitq_gemv_a8_impl(const Hix2FitqGemvA8Args& args
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-#if HIX2_USE_SLC
+#if defined(HIX2_RDNA3)
     if (args.use_slc != 0u) {
         fitq_gemv_a8_single_body<CodeId, true, CtaSk>(args, desc, rt, pid, xrow, wave, lane);
     } else {
@@ -994,7 +995,7 @@ __device__ __forceinline__ void fitq_gemv_a8_grouped_impl(const Hix2FitqGemvA8Gr
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-#if HIX2_USE_SLC
+#if defined(HIX2_RDNA3)
     if (args.use_slc != 0u) {
         fitq_gemv_a8_grouped_body<CodeId, true, CtaSk>(args, desc, rt, m_cnt, xr_lo, xr_hi, op_lo, op_hi, wave, lane);
     } else {
