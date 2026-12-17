@@ -2037,6 +2037,7 @@ pub const Qwen4Weights = struct {
                         .ram_slots_per_layer = cfg.moe_offload_ram_slots_per_layer,
                         .disk_path = cfg.moe_offload_disk_path,
                         .min_slots_per_layer = @max(@as(usize, 1), @as(usize, @intCast(mc.num_experts_per_tok))),
+                        .lookahead_stage_disk = false,
                     },
                 );
             } else {
@@ -2515,6 +2516,7 @@ pub const Qwen4Weights = struct {
                     .ram_slots_per_layer = cfg.moe_offload_ram_slots_per_layer,
                     .disk_path = cfg.moe_offload_disk_path,
                     .min_slots_per_layer = @max(@as(usize, 1), @as(usize, @intCast(mc.num_experts_per_tok))),
+                    .lookahead_stage_disk = false,
                 },
             );
             errdefer ep.deinit();

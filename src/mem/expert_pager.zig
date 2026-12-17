@@ -20,6 +20,7 @@ pub const MoeOffloadConfig = struct {
     promote_threshold: u8 = 2,
     rebalance_interval: u32 = 32,
     shared_vram_slab: bool = true,
+    lookahead_stage_disk: bool = true,
 };
 
 pub const MoeOffloadStats = struct {
@@ -112,6 +113,7 @@ pub fn ExpertPager(comptime Format: type) type {
         stage_slab_buf: []u8 = &.{},
         rebalance_interval: u32 = 32,
         rebalance_step_ctr: u32 = 0,
+        lookahead_stage_disk: bool = true,
         disk_fd: ?linux.fd_t = null,
         owns_disk_fd: bool = false,
         owned_disk_path_z: ?[:0]u8 = null,
@@ -341,6 +343,7 @@ pub fn ExpertPager(comptime Format: type) type {
                 .shared_slot_stride = if (use_shared) max_pb else 0,
                 .stage_slab_buf = stage_slab_buf,
                 .rebalance_interval = cfg.rebalance_interval,
+                .lookahead_stage_disk = cfg.lookahead_stage_disk,
                 .disk_fd = disk_fd_opt,
                 .owns_disk_fd = owns_disk_fd,
                 .owned_disk_path_z = path_z_opt,
@@ -538,13 +541,13 @@ pub fn ExpertPager(comptime Format: type) type {
             for (pred_ids) |eid| {
                 if (eid >= self.num_experts) continue;
                 const e = lp.pool.entries[eid];
-                if (e.tier == .vram or e.transfer == .h2d or e.ram_slot == vpage.NONE) continue;
+                if (e.tier == .vram or e.transfer == .h2d or (!self.lookahead_stage_disk and e.ram_slot == vpage.NONE)) continue;
                 if (containsU32(lp.prefetched_eids.items, eid)) continue;
                 if (lp.prefetched_eids.items.len >= cap_v) break;
                 try lp.prefetched_eids.append(self.allocator, eid);
             }
             if (lp.prefetched_eids.items.len == 0) return;
-            const started_n = try lp.pool.prefetchManyH2DEx(lp.prefetched_eids.items, false);
+            const started_n = try lp.pool.prefetchManyH2DEx(lp.prefetched_eids.items, self.lookahead_stage_disk);
             self.lookahead_prefetches += started_n;
 
             // Pre-patch descriptors off the critical path while H2D DMA is in flight on q_copy.
