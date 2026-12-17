@@ -295,13 +295,18 @@ pub fn runTestVPage(
             return error.VerificationFailed;
         }
         const v_before = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(hp))), .acquire);
-        try device.replayGraph(q_compute, &gate_g, sig);
+        var phase_sig = try device.allocSignal(0);
+        defer device.freeSignal(0, phase_sig);
+        const phase_patches = [_]hal.PhaseSignalPatch{.{ .pkt_idx = 1, .signal = phase_sig }};
+        try device.replayGraphPhases(q_compute, &gate_g, sig, &phase_patches);
+        try device.waitSignal(q_compute, &phase_sig, 5_000_000_000);
         try device.waitSignal(q_compute, sig, 5_000_000_000);
         const v_after = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(hp))), .acquire);
-        if ((v_after & 1) != 0 or v_after != v_before - 2) {
-            try out.print("[FAIL] vpage_link_gate_graph_replay (before=0x{x} after=0x{x})\n", .{ v_before, v_after });
+        const phase_val = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(phase_sig.host_ptr.?))), .acquire);
+        if ((v_after & 1) != 0 or v_after != v_before - 2 or phase_val != 0) {
+            try out.print("[FAIL] vpage_link_gate_graph_replay (before=0x{x} after=0x{x} phase={d})\n", .{ v_before, v_after, phase_val });
             return error.VerificationFailed;
         }
-        try out.print("[PASS] vpage_link_gate_graph_replay (before=0x{x} after=0x{x}): delta_m2=true\n", .{ v_before, v_after });
+        try out.print("[PASS] vpage_link_gate_graph_replay (before=0x{x} after=0x{x} phase_sig=0): delta_m2=true\n", .{ v_before, v_after });
     }
 }

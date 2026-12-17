@@ -28,6 +28,7 @@ const HSA_PACKET_TYPE_BARRIER_AND: u16 = 3;
 const HSA_PACKET_HEADER_BARRIER_SHIFT: u4 = 8;
 const HSA_PACKET_HEADER_SCACQUIRE_SHIFT: u4 = 9;
 const HSA_PACKET_HEADER_SCRELEASE_SHIFT: u4 = 11;
+const HSA_FENCE_SCOPE_NONE: u16 = 0;
 const HSA_FENCE_SCOPE_AGENT: u16 = 1;
 const HSA_FENCE_SCOPE_SYSTEM: u16 = 2;
 
@@ -1762,7 +1763,21 @@ pub const KfdAql = struct {
         }
 
         const need_trailing_barrier = (signal != null) and !graph.last_is_barrier_safe;
-        const total_pkts = n_pkts + @as(usize, if (need_trailing_barrier) 1 else 0);
+        var extra_phase_barriers: usize = 0;
+        if (phase_patches.len > 0) {
+            var c_patch_i: usize = 0;
+            for (graph.packets.items, 0..) |raw_pkt, i| {
+                while (c_patch_i < phase_patches.len and phase_patches[c_patch_i].pkt_idx < i) : (c_patch_i += 1) {}
+                if (c_patch_i < phase_patches.len and phase_patches[c_patch_i].pkt_idx == i) {
+                    const is_end_sig_pkt = (i + 1 == n_pkts and signal != null and !need_trailing_barrier);
+                    if (!is_end_sig_pkt and std.mem.readInt(u64, raw_pkt[56..64], .little) != 0) {
+                        extra_phase_barriers += 1;
+                    }
+                    c_patch_i += 1;
+                }
+            }
+        }
+        const total_pkts = n_pkts + extra_phase_barriers + @as(usize, if (need_trailing_barrier) 1 else 0);
         try waitRingSpaceN(q, total_pkts);
 
         const hgen = self.host_write_gen.load(.acquire);
@@ -1774,11 +1789,13 @@ pub const KfdAql = struct {
         }
 
         const ring_pkts: [*]AqlDispatchPacket = @ptrCast(@alignCast(q.ring_buf.host_ptr.?));
+        const barrier_ring: [*]AqlBarrierPacket = @ptrCast(@alignCast(q.ring_buf.host_ptr.?));
         const base_idx = q.write_idx;
         const kt_opt = q.kernel_trace;
         var patch_i: usize = 0;
+        var out_off: usize = 0;
         for (graph.packets.items, 0..) |raw_pkt, i| {
-            const slot: usize = @intCast((base_idx + i) & (QUEUE_PACKETS - 1));
+            const slot: usize = @intCast((base_idx + out_off) & (QUEUE_PACKETS - 1));
             const dst_bytes: [*]u8 = @ptrCast(&ring_pkts[slot]);
             @memcpy(dst_bytes[2..64], raw_pkt[2..64]);
 
@@ -1806,21 +1823,33 @@ pub const KfdAql = struct {
                         kt.len += 1;
                     }
                 }
+                @atomicStore(u16, &ring_pkts[slot].header, hdr, .release);
+                out_off += 1;
             } else if (patch_matched) {
+                const p_sig = phase_patches[patch_i].signal;
+                if (p_sig.host_ptr) |hp| {
+                    @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(hp))), 1, .release);
+                }
                 if (ring_pkts[slot].completion_signal == 0) {
-                    const p_sig = phase_patches[patch_i].signal;
-                    if (p_sig.host_ptr) |hp| {
-                        @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(hp))), 1, .release);
-                    }
                     hdr &= ~(@as(u16, 3) << HSA_PACKET_HEADER_SCRELEASE_SHIFT);
                     hdr |= HSA_FENCE_SCOPE_AGENT << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
                     ring_pkts[slot].completion_signal = p_sig.handle_va;
                     if (kt_opt) |kt| {
                         if (pkt_type == HSA_PACKET_TYPE_KERNEL_DISPATCH and kt.len < kt.entries.len) {
-                            kt.entries[kt.len] = .{ .symbol_ptr = ring_pkts[slot].kernel_object, .sig = p_sig.* };
+                            kt.entries[kt.len] = .{ .symbol_ptr = ring_pkts[slot].kernel_object, .sig = p_sig };
                             kt.len += 1;
                         }
                     }
+                    @atomicStore(u16, &ring_pkts[slot].header, hdr, .release);
+                    out_off += 1;
+                } else {
+                    // Packet already carries a signal (e.g. link-gate barrier); commit it intact
+                    // and emit a separate agent barrier for the profiler phase timestamp.
+                    @atomicStore(u16, &ring_pkts[slot].header, hdr, .release);
+                    out_off += 1;
+                    const p_slot: usize = @intCast((base_idx + out_off) & (QUEUE_PACKETS - 1));
+                    writeRingBarrierSlot(barrier_ring, p_slot, p_sig.handle_va, HSA_FENCE_SCOPE_NONE, HSA_FENCE_SCOPE_AGENT);
+                    out_off += 1;
                 }
                 patch_i += 1;
             } else if (kt_opt) |kt| {
@@ -1835,31 +1864,40 @@ pub const KfdAql = struct {
                     kt.entries[kt.len] = .{ .symbol_ptr = ring_pkts[slot].kernel_object, .sig = tsig.* };
                     kt.len += 1;
                 }
+                @atomicStore(u16, &ring_pkts[slot].header, hdr, .release);
+                out_off += 1;
+            } else {
+                @atomicStore(u16, &ring_pkts[slot].header, hdr, .release);
+                out_off += 1;
             }
-            @atomicStore(u16, &ring_pkts[slot].header, hdr, .release);
         }
 
         if (need_trailing_barrier) {
-            const b_slot: usize = @intCast((base_idx + n_pkts) & (QUEUE_PACKETS - 1));
-            const barrier_ring: [*]AqlBarrierPacket = @ptrCast(@alignCast(q.ring_buf.host_ptr.?));
-            const bpkt = &barrier_ring[b_slot];
-            bpkt.reserved0 = 0;
-            bpkt.reserved1 = 0;
-            bpkt.reserved2 = 0;
-            for (0..5) |d_i| bpkt.dep_signal[d_i] = 0;
-            bpkt.completion_signal = signal.?.handle_va;
-            var b_hdr: u16 = HSA_PACKET_TYPE_BARRIER_AND;
-            b_hdr |= @as(u16, 1) << HSA_PACKET_HEADER_BARRIER_SHIFT;
-            b_hdr |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCACQUIRE_SHIFT;
-            b_hdr |= HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
-            @atomicStore(u16, &bpkt.header, b_hdr, .release);
+            const b_slot: usize = @intCast((base_idx + out_off) & (QUEUE_PACKETS - 1));
+            writeRingBarrierSlot(barrier_ring, b_slot, signal.?.handle_va, HSA_FENCE_SCOPE_SYSTEM, HSA_FENCE_SCOPE_SYSTEM);
+            out_off += 1;
         }
+        std.debug.assert(out_off == total_pkts);
 
         if (graph.has_link_gate) {
             self.devs[q.dev_idx].link_gate_ever_held.store(true, .release);
         }
         q.write_idx += @intCast(total_pkts);
         flushQueuePtr(q);
+    }
+
+    fn writeRingBarrierSlot(barrier_ring: [*]AqlBarrierPacket, slot: usize, completion_sig_va: u64, acq: u16, rel: u16) void {
+        const bpkt = &barrier_ring[slot];
+        bpkt.reserved0 = 0;
+        bpkt.reserved1 = 0;
+        bpkt.reserved2 = 0;
+        for (0..5) |d_i| bpkt.dep_signal[d_i] = 0;
+        bpkt.completion_signal = completion_sig_va;
+        var b_hdr: u16 = HSA_PACKET_TYPE_BARRIER_AND;
+        b_hdr |= @as(u16, 1) << HSA_PACKET_HEADER_BARRIER_SHIFT;
+        b_hdr |= acq << HSA_PACKET_HEADER_SCACQUIRE_SHIFT;
+        b_hdr |= rel << HSA_PACKET_HEADER_SCRELEASE_SHIFT;
+        @atomicStore(u16, &bpkt.header, b_hdr, .release);
     }
 
     fn submitKernelEx(
