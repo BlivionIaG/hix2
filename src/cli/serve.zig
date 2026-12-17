@@ -267,6 +267,10 @@ fn serveHttpWithModel(
     } else null;
     defer if (owned_tok) |*t| t.deinit();
     const tok_ptr: ?*const tokenizer.BpeTokenizer = tok_override orelse (if (owned_tok) |*t| t else null);
+    if (tok_ptr == null and c.pack_file_path != null and std.mem.endsWith(u8, c.pack_file_path.?, ".fitq")) {
+        std.log.err("FITQ serving requires tokenizer.json alongside the .fitq checkpoint or via --tokenizer", .{});
+        return error.MissingTokenizer;
+    }
 
     applyEosTokens(eng, &c.active_model_cfg, tok_ptr, c.default_eos_id);
     const at_opts = resolveAutotuneOptsWithEnv(c);

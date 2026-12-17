@@ -42,6 +42,10 @@ pub inline fn align64U64(x: u64) u64 {
     return (x + 63) & ~@as(u64, 63);
 }
 
+fn checkedMulU64(a: u64, b: u64) !u64 {
+    return std.math.mul(u64, a, b) catch return error.InvalidFitqShape;
+}
+
 pub fn isPowerOfTwoU32(v: u32) bool {
     return v > 0 and (v & (v - 1)) == 0;
 }
@@ -638,6 +642,12 @@ pub const TensorRecord = struct {
     unknown_reason: ?[]const u8 = null,
     payload: TensorPayload,
 
+    pub fn checkedNumel(self: *const TensorRecord) !u64 {
+        var n: u64 = 1;
+        for (self.shape) |d| n = try checkedMulU64(n, d);
+        return n;
+    }
+
     pub fn numel(self: *const TensorRecord) u64 {
         var n: u64 = 1;
         for (self.shape) |d| n *= d;
@@ -733,7 +743,7 @@ pub const FitqFile = struct {
         return error.UnsupportedFitqVersion;
     }
 
-    pub fn deinit(self: *FitqFile) void {
+    fn deinitOwnedWithoutUnmap(self: *FitqFile) void {
         self.record_map.deinit();
         for (self.records) |rec| {
             self.allocator.free(rec.shape);
@@ -745,6 +755,10 @@ pub const FitqFile = struct {
         self.allocator.free(self.ple_layers);
         self.parsed_json.deinit();
         self.allocator.free(self.path);
+    }
+
+    pub fn deinit(self: *FitqFile) void {
+        self.deinitOwnedWithoutUnmap();
         std.posix.munmap(self.mapped);
     }
 
@@ -1166,6 +1180,8 @@ pub fn findUniqueFitqFile(allocator: std.mem.Allocator, io: std.Io, dir_or_file:
 // JSON Header Duplicate-Key Scanner & Exact Raw Span Extractor (§3.2, §4.2.1)
 // ---------------------------------------------------------------------------
 
+const MAX_JSON_DEPTH: usize = 64;
+
 const JsonSpan = struct {
     start: usize,
     end: usize,
@@ -1175,7 +1191,10 @@ const HeaderRawSpans = struct {
     tensors_span: JsonSpan,
     tensor_sha256_span: JsonSpan,
     sig_val_span: JsonSpan,
+    model_config_span: ?JsonSpan = null,
 };
+
+const ScanCtx = enum { none, meta, meta_model };
 
 const JsonScanner = struct {
     allocator: std.mem.Allocator,
@@ -1184,6 +1203,7 @@ const JsonScanner = struct {
     tensors_span: ?JsonSpan = null,
     tensor_sha256_span: ?JsonSpan = null,
     sig_val_span: ?JsonSpan = null,
+    model_config_span: ?JsonSpan = null,
 
     fn skipWs(self: *JsonScanner) void {
         while (self.pos < self.src.len) {
@@ -1245,7 +1265,8 @@ const JsonScanner = struct {
         return error.InvalidFitqJson;
     }
 
-    fn scanValue(self: *JsonScanner, depth: usize, in_meta: bool) anyerror!void {
+    fn scanValue(self: *JsonScanner, depth: usize, ctx: ScanCtx) anyerror!void {
+        if (depth > MAX_JSON_DEPTH) return error.InvalidFitqJson;
         self.skipWs();
         if (self.pos >= self.src.len) return error.InvalidFitqJson;
         switch (self.src[self.pos]) {
@@ -1276,19 +1297,28 @@ const JsonScanner = struct {
                     self.pos += 1;
                     self.skipWs();
                     const val_start = self.pos;
-                    const child_meta = (depth == 0 and std.mem.eql(u8, key, "meta"));
-                    try self.scanValue(depth + 1, child_meta);
+                    const child_ctx: ScanCtx = if (depth == 0 and std.mem.eql(u8, key, "meta"))
+                        .meta
+                    else if (depth == 1 and ctx == .meta and std.mem.eql(u8, key, "model"))
+                        .meta_model
+                    else
+                        .none;
+                    try self.scanValue(depth + 1, child_ctx);
                     const val_end = self.pos;
 
                     if (depth == 0 and std.mem.eql(u8, key, "tensors")) {
                         self.tensors_span = .{ .start = val_start, .end = val_end };
-                    } else if (depth == 1 and in_meta and std.mem.eql(u8, key, "tensor_sha256")) {
+                    } else if (depth == 1 and ctx == .meta and std.mem.eql(u8, key, "tensor_sha256")) {
                         self.tensor_sha256_span = .{ .start = val_start, .end = val_end };
-                    } else if (depth == 1 and in_meta and std.mem.eql(u8, key, "signature")) {
+                    } else if (depth == 1 and ctx == .meta and std.mem.eql(u8, key, "signature")) {
                         if (val_end - val_start < 2 or self.src[val_start] != '"' or self.src[val_end - 1] != '"') {
                             return error.InvalidFitqSignature;
                         }
                         self.sig_val_span = .{ .start = val_start + 1, .end = val_end - 1 };
+                    } else if (depth == 2 and ctx == .meta_model and std.mem.eql(u8, key, "config")) {
+                        if (val_end > val_start and self.src[val_start] == '{') {
+                            self.model_config_span = .{ .start = val_start, .end = val_end };
+                        }
                     }
 
                     self.skipWs();
@@ -1309,7 +1339,7 @@ const JsonScanner = struct {
                     return;
                 }
                 while (true) {
-                    try self.scanValue(depth + 1, false);
+                    try self.scanValue(depth + 1, .none);
                     self.skipWs();
                     if (self.pos >= self.src.len) return error.InvalidFitqJson;
                     if (self.src[self.pos] == ']') {
@@ -1376,7 +1406,7 @@ fn scanHeaderAndExtractSpans(allocator: std.mem.Allocator, json_bytes: []const u
     }
 
     var sc = JsonScanner{ .allocator = allocator, .src = json_bytes };
-    try sc.scanValue(0, false);
+    try sc.scanValue(0, .none);
     sc.skipWs();
     if (sc.pos != json_bytes.len) return error.InvalidFitqJson;
 
@@ -1384,6 +1414,7 @@ fn scanHeaderAndExtractSpans(allocator: std.mem.Allocator, json_bytes: []const u
         .tensors_span = sc.tensors_span orelse return error.MissingFitqTensors,
         .tensor_sha256_span = sc.tensor_sha256_span orelse return error.MissingFitqTensorSha256,
         .sig_val_span = sc.sig_val_span orelse return error.MissingFitqSignature,
+        .model_config_span = sc.model_config_span,
     };
 }
 
@@ -1511,8 +1542,9 @@ fn openV1Mapped(
 
     const raw_spans = try scanHeaderAndExtractSpans(allocator, json_bytes);
 
+    var transferred_to_out = false;
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
-    errdefer parsed.deinit();
+    errdefer if (!transferred_to_out) parsed.deinit();
     if (parsed.value != .object) return error.InvalidFitqJson;
     const root = parsed.value.object;
 
@@ -1612,7 +1644,7 @@ fn openV1Mapped(
     var carry_width: ?u32 = null;
     var num_hidden_layers: ?u32 = null;
     var ple_layers_list: std.ArrayList(u32) = .empty;
-    errdefer ple_layers_list.deinit(allocator);
+    errdefer if (!transferred_to_out) ple_layers_list.deinit(allocator);
 
     if (meta.get("model")) |mv| {
         if (mv == .object) {
@@ -1637,17 +1669,14 @@ fn openV1Mapped(
             }
         }
     }
-    // Extract raw JSON slice of `meta.model.config` if present.
-    if (std.mem.indexOf(u8, json_bytes, "\"config\":{")) |cfg_pos| {
-        var sub = JsonScanner{ .allocator = allocator, .src = json_bytes, .pos = cfg_pos + "\"config\":".len };
-        const st0 = sub.pos;
-        sub.scanValue(0, false) catch {};
-        if (sub.pos > st0) model_config_json = json_bytes[st0..sub.pos];
+    // Extract raw JSON slice of validated `meta.model.config` if present.
+    if (raw_spans.model_config_span) |mcs| {
+        model_config_json = json_bytes[mcs.start..mcs.end];
     }
 
     // meta.source_files (§4.2.1, §11.1)
     var sf_list: std.ArrayList(SourceFileEntry) = .empty;
-    errdefer sf_list.deinit(allocator);
+    errdefer if (!transferred_to_out) sf_list.deinit(allocator);
     if (meta.get("source_files")) |sfv| {
         if (sfv != .object) return error.InvalidFitqSourceFiles;
         var sfit = sfv.object.iterator();
@@ -1706,20 +1735,20 @@ fn openV1Mapped(
 
     // Parse tensor records & collect part spans for §3.3 layout check.
     var rec_list: std.ArrayList(TensorRecord) = .empty;
-    errdefer {
+    errdefer if (!transferred_to_out) {
         for (rec_list.items) |r| {
             allocator.free(r.shape);
             allocator.free(r.parts);
             if (r.unknown_reason) |ur| allocator.free(ur);
         }
         rec_list.deinit(allocator);
-    }
+    };
 
     var all_parts: std.ArrayList(PartSpan) = .empty;
     defer all_parts.deinit(allocator);
 
     var rec_map = std.StringHashMap(usize).init(allocator);
-    errdefer rec_map.deinit();
+    errdefer if (!transferred_to_out) rec_map.deinit();
 
     var tit = tensors_obj.iterator();
     while (tit.next()) |te| {
@@ -1738,13 +1767,14 @@ fn openV1Mapped(
 
         if (kind_v != .string or role_v != .string or shape_v != .array) return error.InvalidFitqTensorRecord;
         const layer_i = jsonExactInt(layer_v) orelse return error.InvalidFitqTensorRecord;
+        var rec_committed = false;
         const shape_arr = try allocator.alloc(u64, shape_v.array.items.len);
-        errdefer allocator.free(shape_arr);
+        errdefer if (!rec_committed) allocator.free(shape_arr);
         for (shape_v.array.items, 0..) |sv, si| {
             shape_arr[si] = jsonExactU64(sv) orelse return error.InvalidFitqTensorRecord;
         }
         const parts_arr = try parsePartsObject(allocator, parts_v);
-        errdefer allocator.free(parts_arr);
+        errdefer if (!rec_committed) allocator.free(parts_arr);
         for (parts_arr) |p| try all_parts.append(allocator, p.span);
 
         const kind_opt = StorageKind.fromStr(kind_v.string);
@@ -1759,6 +1789,9 @@ fn openV1Mapped(
             .parts = parts_arr,
             .sha256 = tsha_hex,
             .payload = .{ .unknown = {} },
+        };
+        errdefer if (!rec_committed) {
+            if (rec.unknown_reason) |ur| allocator.free(ur);
         };
 
         if (kind_opt == null) {
@@ -1813,8 +1846,9 @@ fn openV1Mapped(
                             else => return error.InvalidFitqRotation,
                         };
                         if ((rot_in == 1) != (sign_in == null)) return error.InvalidFitqRotation;
-                        const exp_streams_bytes: u64 = (n_rows / 16) * (k_cols / 16) * @as(u64, spec.w) * 4;
-                        const exp_srow_bytes: u64 = 2 * n_rows;
+                        const n_blocks = try checkedMulU64(n_rows / 16, k_cols / 16);
+                        const exp_streams_bytes = try checkedMulU64(try checkedMulU64(n_blocks, @as(u64, spec.w)), 4);
+                        const exp_srow_bytes = try checkedMulU64(2, n_rows);
                         const exp_parts_cnt: usize = if (rot_out > 1) 3 else 2;
                         if (parts_arr.len != exp_parts_cnt) return error.InvalidFitqParts;
                         const streams_p = findNamedPart(parts_arr, "streams") orelse return error.InvalidFitqParts;
@@ -1872,7 +1906,9 @@ fn openV1Mapped(
                     if (parts_arr.len != exp_parts_cnt) return error.InvalidFitqParts;
                     const u8_p = findNamedPart(parts_arr, "u8") orelse return error.InvalidFitqParts;
                     const srow_p = findNamedPart(parts_arr, "s_row") orelse return error.InvalidFitqParts;
-                    if (u8_p.nbytes != n_rows * k_cols or srow_p.nbytes != 2 * n_rows) return error.InvalidFitqParts;
+                    const exp_u8_bytes = try checkedMulU64(n_rows, k_cols);
+                    const exp_srow_bytes = try checkedMulU64(2, n_rows);
+                    if (u8_p.nbytes != exp_u8_bytes or srow_p.nbytes != exp_srow_bytes) return error.InvalidFitqParts;
                     var out_signs_p: ?PartSpan = null;
                     if (rot_out > 1) {
                         const os_p = findNamedPart(parts_arr, "out_signs") orelse return error.InvalidFitqParts;
@@ -1898,7 +1934,9 @@ fn openV1Mapped(
                     if (parts_arr.len != 2) return error.InvalidFitqParts;
                     const sc_p = findNamedPart(parts_arr, "scale") orelse return error.InvalidFitqParts;
                     const u8_p = findNamedPart(parts_arr, "u8") orelse return error.InvalidFitqParts;
-                    if (sc_p.nbytes != 2 * rec.shape[0] or u8_p.nbytes != rec.shape[0] * rec.shape[1]) return error.InvalidFitqParts;
+                    const exp_sc_bytes = try checkedMulU64(2, rec.shape[0]);
+                    const exp_u8_bytes = try checkedMulU64(rec.shape[0], rec.shape[1]);
+                    if (sc_p.nbytes != exp_sc_bytes or u8_p.nbytes != exp_u8_bytes) return error.InvalidFitqParts;
                     rec.payload = .{ .int8row = .{ .scale = sc_p, .u8_part = u8_p } };
                 }
             },
@@ -1934,11 +1972,14 @@ fn openV1Mapped(
                         {
                             return error.InvalidFitqRedundantField;
                         }
+                        if (rec.shape[1] > std.math.maxInt(usize)) return error.InvalidFitqShape;
                         const stride_words = try spec.packedRowStrideWords(@intCast(rec.shape[1]));
                         if (parts_arr.len != 2) return error.InvalidFitqParts;
                         const sc_p = findNamedPart(parts_arr, "scale") orelse return error.InvalidFitqParts;
                         const st_p = findNamedPart(parts_arr, "streams") orelse return error.InvalidFitqParts;
-                        if (sc_p.nbytes != 2 * rec.shape[0] or st_p.nbytes != 4 * rec.shape[0] * @as(u64, @intCast(stride_words))) {
+                        const exp_sc_bytes = try checkedMulU64(2, rec.shape[0]);
+                        const exp_st_bytes = try checkedMulU64(try checkedMulU64(4, rec.shape[0]), @as(u64, @intCast(stride_words)));
+                        if (sc_p.nbytes != exp_sc_bytes or st_p.nbytes != exp_st_bytes) {
                             return error.InvalidFitqParts;
                         }
                         rec.payload = .{ .packedrow = .{
@@ -1966,7 +2007,8 @@ fn openV1Mapped(
                     if (ExactDType.fromStr(dt_v.string)) |dt| {
                         if (parts_arr.len != 1) return error.InvalidFitqParts;
                         const data_p = findNamedPart(parts_arr, "data") orelse return error.InvalidFitqParts;
-                        if (data_p.nbytes != rec.numel() * dt.byteSize()) return error.InvalidFitqParts;
+                        const exp_data_bytes = try checkedMulU64(try rec.checkedNumel(), dt.byteSize());
+                        if (data_p.nbytes != exp_data_bytes) return error.InvalidFitqParts;
                         rec.payload = .{ .exact = .{ .dtype = dt, .data = data_p } };
                     } else {
                         rec.is_unknown = true;
@@ -1994,9 +2036,12 @@ fn openV1Mapped(
             },
         }
 
+        try rec_list.ensureUnusedCapacity(allocator, 1);
+        try rec_map.ensureUnusedCapacity(1);
         const idx = rec_list.items.len;
-        try rec_list.append(allocator, rec);
-        try rec_map.put(tname, idx);
+        rec_list.appendAssumeCapacity(rec);
+        rec_map.putAssumeCapacity(tname, idx);
+        rec_committed = true;
     }
 
     // §3.3 Part layout verification: offset 0, align64(prev_end), zero gap bytes, exact EOF.
@@ -2009,12 +2054,14 @@ fn openV1Mapped(
     var expected_off: u64 = 0;
     for (all_parts.items) |ps| {
         if (ps.offset != expected_off) return error.InvalidFitqPartLayout;
-        if (ps.offset + ps.nbytes > payload_len) return error.FitqPartOutOfBounds;
-        expected_off = align64U64(ps.offset + ps.nbytes);
+        const part_end = std.math.add(u64, ps.offset, ps.nbytes) catch return error.FitqPartOutOfBounds;
+        if (part_end > payload_len or part_end > std.math.maxInt(u64) - 63) return error.FitqPartOutOfBounds;
+        expected_off = align64U64(part_end);
     }
     if (all_parts.items.len > 0) {
         const last = all_parts.items[all_parts.items.len - 1];
-        if (last.offset + last.nbytes != payload_len) return error.FitqTrailingBytes;
+        const last_end = std.math.add(u64, last.offset, last.nbytes) catch return error.FitqPartOutOfBounds;
+        if (last_end != payload_len) return error.FitqTrailingBytes;
     } else if (payload_len != 0) {
         return error.FitqTrailingBytes;
     }
@@ -2053,9 +2100,25 @@ fn openV1Mapped(
         }
     }
 
+    const path_dup = try allocator.dupe(u8, path);
+    errdefer if (!transferred_to_out) allocator.free(path_dup);
+    const ple_layers_slice = try ple_layers_list.toOwnedSlice(allocator);
+    errdefer if (!transferred_to_out) allocator.free(ple_layers_slice);
+    const source_files_slice = try sf_list.toOwnedSlice(allocator);
+    errdefer if (!transferred_to_out) allocator.free(source_files_slice);
+    const records_slice = try rec_list.toOwnedSlice(allocator);
+    errdefer if (!transferred_to_out) {
+        for (records_slice) |r| {
+            allocator.free(r.shape);
+            allocator.free(r.parts);
+            if (r.unknown_reason) |ur| allocator.free(ur);
+        }
+        allocator.free(records_slice);
+    };
+
     var out = FitqFile{
         .allocator = allocator,
-        .path = try allocator.dupe(u8, path),
+        .path = path_dup,
         .mapped = mapped,
         .container_version = CONTAINER_VERSION_1,
         .header_len = hlen,
@@ -2069,15 +2132,16 @@ fn openV1Mapped(
         .model_config_sha256 = model_config_sha256,
         .model_config_json = model_config_json,
         .carry_width = carry_width,
-        .ple_layers = try ple_layers_list.toOwnedSlice(allocator),
+        .ple_layers = ple_layers_slice,
         .num_hidden_layers = num_hidden_layers,
         .drafter = drafter_meta,
-        .source_files = try sf_list.toOwnedSlice(allocator),
-        .records = try rec_list.toOwnedSlice(allocator),
+        .source_files = source_files_slice,
+        .records = records_slice,
         .record_map = rec_map,
         .parsed_json = parsed,
     };
-    errdefer out.deinit();
+    transferred_to_out = true;
+    errdefer out.deinitOwnedWithoutUnmap();
 
     if (opts.verify_tensor_sha256) try out.verifyAllTensorSha256();
     if (opts.verify_pad_and_sign_bits) try out.verifyAllPadAndSignBits();
@@ -2477,4 +2541,68 @@ test "FITQ container v1.0 roundtrip, 1.x unknown record handling, and v2 rejecti
     }
     defer std.Io.Dir.deleteFileAbsolute(io, v2_path) catch {};
     try std.testing.expectError(error.UnsupportedFitqVersion, FitqFile.open(alloc, io, v2_path, .{}));
+
+    // Corrupted payload byte must fail verify_tensor_sha256 cleanly without double-free or double-munmap.
+    const bad_sha_path = "/tmp/hix2_test_fitq_badsha.fitq";
+    {
+        const bad_bytes = try alloc.dupe(u8, fitq_bytes);
+        defer alloc.free(bad_bytes);
+        bad_bytes[bad_bytes.len - 1] ^= 0xFF;
+        const f = try std.Io.Dir.createFileAbsolute(io, bad_sha_path, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, bad_bytes);
+    }
+    defer std.Io.Dir.deleteFileAbsolute(io, bad_sha_path) catch {};
+    try std.testing.expectError(error.FitqTensorSha256Mismatch, FitqFile.open(alloc, io, bad_sha_path, .{
+        .verify_signature = false,
+        .verify_weights_sha256 = false,
+        .verify_tensor_sha256 = true,
+    }));
+}
+
+test "FITQ JSON scanner depth guard and exact meta.model.config extraction" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Nesting exceeding MAX_JSON_DEPTH must be rejected with error.InvalidFitqJson.
+    var deep = std.ArrayList(u8).empty;
+    defer deep.deinit(alloc);
+    try deep.appendSlice(alloc, "{\"signature\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"x\":");
+    for (0..MAX_JSON_DEPTH + 4) |_| try deep.append(alloc, '[');
+    try deep.append(alloc, '0');
+    for (0..MAX_JSON_DEPTH + 4) |_| try deep.append(alloc, ']');
+    try deep.append(alloc, '}');
+    try std.testing.expectError(error.InvalidFitqJson, scanHeaderAndExtractSpans(alloc, deep.items));
+
+    // Decoy `"config":{...}` outside `meta.model` must be ignored; real `meta.model.config` extracted.
+    const norm_bytes: usize = 16 * 2;
+    const payload = try alloc.alloc(u8, norm_bytes);
+    defer alloc.free(payload);
+    @memset(payload, 0);
+    var d_norm: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(payload, &d_norm, .{});
+    const tsha_json = try std.fmt.allocPrint(alloc, "{{\"model.layers.0.norm.weight\":\"{s}\"}}", .{std.fmt.bytesToHex(d_norm, .lower)});
+    defer alloc.free(tsha_json);
+    const tensors_json = try std.fmt.allocPrint(
+        alloc,
+        "{{\"model.layers.0.norm.weight\":{{\"dtype\":\"F16\",\"kind\":\"exact\",\"layer\":0,\"parts\":{{\"data\":[0,{d}]}},\"role\":\"norms\",\"shape\":[16],\"config\":{{\"hidden_size\":1}}}}}}",
+        .{norm_bytes},
+    );
+    defer alloc.free(tensors_json);
+    const extra_meta = "\"model\":{\"model_type\":\"qwen3_next\",\"config\":{\"hidden_size\":2048}},";
+    const fitq_bytes = try buildSignedTestFitqBytes(alloc, tensors_json, tsha_json, "1.0", extra_meta, payload);
+    defer alloc.free(fitq_bytes);
+
+    const cfg_path = "/tmp/hix2_test_fitq_cfg_span.fitq";
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_path, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, fitq_bytes);
+    }
+    defer std.Io.Dir.deleteFileAbsolute(io, cfg_path) catch {};
+
+    var ff = try FitqFile.open(alloc, io, cfg_path, .{ .verify_tensor_sha256 = true });
+    defer ff.deinit();
+    try std.testing.expect(ff.model_config_json != null);
+    try std.testing.expectEqualStrings("{\"hidden_size\":2048}", ff.model_config_json.?);
 }

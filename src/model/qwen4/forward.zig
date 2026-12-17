@@ -1671,7 +1671,7 @@ pub fn submitRoutedMoe(
             }
             try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
         }
-        if (is_fitq_moe and lw.moe.w2.fitq_desc0.rot_out > 1) {
+        if (is_fitq_moe and lw.moe.w2.fitq_has_out_rot) {
             const ur_fitq = abi.Hix2FitqUnrotOutArgs{
                 .y_va = r_out_va,
                 .out_signs_va = 0,

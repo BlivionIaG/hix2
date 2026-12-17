@@ -239,16 +239,43 @@ fn prepareDirPack(
         dir_path;
 
     const has_hf = if (is_gguf_file or is_fitq_file) false else try hasHfCheckpointInDir(allocator, io, effective_dir);
+    const pack_path = if (opts.pack_file_override) |pf|
+        try allocator.dupe(u8, pf)
+    else if (is_gguf_file)
+        try defaultGgufPackPath(allocator, dir_path)
+    else
+        try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{std.mem.trimEnd(u8, effective_dir, "/")});
+    errdefer allocator.free(pack_path);
+
+    const has_existing_pack = !is_fitq_file and !is_gguf_file and canOpenPack(allocator, pack_path);
     const dir_fitq_path: ?[]u8 = if (is_fitq_file)
         try allocator.dupe(u8, dir_path)
-    else if (!is_gguf_file and !has_hf)
+    else if (!is_gguf_file and !has_hf and !has_existing_pack)
         try fitq.findUniqueFitqFile(allocator, io, effective_dir)
     else
         null;
     errdefer if (dir_fitq_path) |fp| allocator.free(fp);
 
     if (dir_fitq_path) |fitq_path| {
-        var cfg_fitq = try readConfigMetadataInDirOrPack(allocator, io, effective_dir, null);
+        var cfg_fitq: model_config.ModelConfig = if (try model_config.loadFromDir(allocator, io, effective_dir)) |mc_dir| blk_dir: {
+            try mc_dir.validateKernelSupport();
+            break :blk_dir mc_dir;
+        } else blk_emb: {
+            var ff = try fitq.FitqFile.open(allocator, io, fitq_path, .{
+                .verify_signature = false,
+                .verify_weights_sha256 = false,
+                .verify_part_gaps = false,
+                .verify_tensor_sha256 = false,
+                .verify_pad_and_sign_bits = false,
+            });
+            defer ff.deinit();
+            if (ff.model_config_json) |cfg_json| {
+                const mc_emb = try model_config.parseConfigJson(allocator, cfg_json);
+                try mc_emb.validateKernelSupport();
+                break :blk_emb mc_emb;
+            }
+            break :blk_emb try readConfigMetadataInDirOrPack(allocator, io, effective_dir, null);
+        };
         cfg_fitq.quant_format = .fitq;
         cfg_fitq.quant_version = 1;
         var tok_fitq: ?[]u8 = if (opts.tokenizer_override) |t| try allocator.dupe(u8, t) else null;
@@ -268,6 +295,7 @@ fn prepareDirPack(
                 }
             }
         }
+        allocator.free(pack_path);
         return .{
             .allocator = allocator,
             .pack_path = fitq_path,
@@ -282,14 +310,6 @@ fn prepareDirPack(
     }
 
     const is_gguf_source = is_gguf_file or (!has_hf and qwen4_pack_gguf.isGgufSourcePath(allocator, dir_path));
-
-    const pack_path = if (opts.pack_file_override) |pf|
-        try allocator.dupe(u8, pf)
-    else if (is_gguf_file)
-        try defaultGgufPackPath(allocator, dir_path)
-    else
-        try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{std.mem.trimEnd(u8, effective_dir, "/")});
-    errdefer allocator.free(pack_path);
 
     const cache_hit = if (is_gguf_source)
         cachedGgufPackMatchesSource(allocator, pack_path, dir_path)
@@ -556,6 +576,12 @@ pub fn resolveAndPrepareModel(
                         try out.print("[hf] downloading FITQ checkpoint '{s}'...\n", .{fitq_info.rfilename});
                         try out.flush();
                         _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, fitq_info.rfilename, token, endpoint, out);
+                        if (meta.findFile("tokenizer_config.json") != null) {
+                            _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, "tokenizer_config.json", token, endpoint, out);
+                        }
+                        if (meta.findFile("tokenizer.json") != null) {
+                            _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, "tokenizer.json", token, endpoint, out);
+                        }
                     } else {
                         return error.MissingModelWeights;
                     }

@@ -945,6 +945,7 @@ pub const V5WeightHandle = struct {
     ggml_desc0: abi.Hix2GgmlDesc = std.mem.zeroes(abi.Hix2GgmlDesc),
     fitq_desc0: abi.Hix2FitqDesc = std.mem.zeroes(abi.Hix2FitqDesc),
     fitq_code_mask: u8 = 0,
+    fitq_has_out_rot: bool = false,
     ggml_kind: ggml_quant.GgmlKind = .iq4_nl,
     num_slices: u32,
     needs_pair_quant: bool,

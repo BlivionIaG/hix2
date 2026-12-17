@@ -1058,7 +1058,7 @@ __device__ __forceinline__ void fitq_gemm_a8_impl(const Hix2FitqGemmA8Args& args
     if (desc->code != CodeId) return;
     if (rt >= ((desc->r_total + 63u) >> 6)) return;
 
-    __shared__ __attribute__((aligned(16))) uint32_t x_lds[32][18];
+    __shared__ __attribute__((aligned(16))) uint32_t x_lds[32][20];
     __shared__ float x_sc_lds[32];
     __shared__ int32_t x_sum_lds[32];
     __shared__ uint32_t out_pid_lds[32];

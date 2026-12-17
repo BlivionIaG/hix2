@@ -1077,11 +1077,11 @@ const FITQ_KERNELS = blk: {
         };
         const base = i * 6;
         defs[base + 0] = .{ .name = "hix2_fitq_" ++ c.name ++ "_gemv_a8", .kind = .gemv, .threads = 64, .bm = 1, .bn = 64, .bk = 16, .tm = 1, .tn = 1, .base_vgprs = 56, .decoder = dec };
-        defs[base + 1] = .{ .name = "hix2_fitq_" ++ c.name ++ "_gemv_a8_cta_sk4", .kind = .gemv, .threads = 128, .bm = 1, .bn = 64, .bk = 16, .tm = 1, .tn = 1, .split_k = true, .lds_bytes = 256, .base_vgprs = 56, .decoder = dec };
+        defs[base + 1] = .{ .name = "hix2_fitq_" ++ c.name ++ "_gemv_a8_cta_sk4", .kind = .gemv, .threads = 128, .bm = 1, .bn = 64, .bk = 16, .tm = 1, .tn = 1, .lds_bytes = 256, .base_vgprs = 56, .decoder = dec };
         defs[base + 2] = .{ .name = "hix2_fitq_" ++ c.name ++ "_gemv_a8_grouped", .kind = .gemv, .threads = 64, .bm = 8, .bn = 64, .bk = 16, .tm = 1, .tn = 8, .base_vgprs = 72, .decoder = dec };
-        defs[base + 3] = .{ .name = "hix2_fitq_" ++ c.name ++ "_gemv_a8_cta_sk4_grouped", .kind = .gemv, .threads = 128, .bm = 8, .bn = 64, .bk = 16, .tm = 1, .tn = 8, .split_k = true, .lds_bytes = 2048, .base_vgprs = 72, .decoder = dec };
-        defs[base + 4] = .{ .name = "hix2_fitq_" ++ c.name ++ "_gemm_a8", .kind = .gemm, .threads = 128, .bm = 32, .bn = 64, .bk = 64, .tm = 2, .tn = 16, .lds_bytes = 2816, .base_vgprs = 64, .decoder = dec };
-        defs[base + 5] = .{ .name = "hix2_fitq_" ++ c.name ++ "_gemm_a8_splitk", .kind = .gemm, .threads = 128, .bm = 32, .bn = 64, .bk = 64, .tm = 2, .tn = 16, .split_k = true, .lds_bytes = 2816, .base_vgprs = 64, .decoder = dec };
+        defs[base + 3] = .{ .name = "hix2_fitq_" ++ c.name ++ "_gemv_a8_cta_sk4_grouped", .kind = .gemv, .threads = 128, .bm = 8, .bn = 64, .bk = 16, .tm = 1, .tn = 8, .lds_bytes = 2048, .base_vgprs = 72, .decoder = dec };
+        defs[base + 4] = .{ .name = "hix2_fitq_" ++ c.name ++ "_gemm_a8", .kind = .gemm, .threads = 128, .bm = 32, .bn = 64, .bk = 64, .tm = 2, .tn = 16, .lds_bytes = 3072, .base_vgprs = 64, .decoder = dec };
+        defs[base + 5] = .{ .name = "hix2_fitq_" ++ c.name ++ "_gemm_a8_splitk", .kind = .gemm, .threads = 128, .bm = 32, .bn = 64, .bk = 64, .tm = 2, .tn = 16, .split_k = true, .lds_bytes = 3072, .base_vgprs = 64, .decoder = dec };
     }
     break :blk defs;
 };

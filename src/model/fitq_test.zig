@@ -402,7 +402,7 @@ fn testCodePipelineCase(
 
     const stats = computeCosF64(got_f64, ref_f64);
     const cname = if (code_opt) |c| c.name() else "plain8";
-    if (stats.nan_count != 0 or stats.cos < 0.999) {
+    if (stats.nan_count != 0 or stats.cos < 0.999 or stats.rel_l2 > 0.05) {
         try out.print("[FAIL] fitq {s} {s} M={d} N={d} K={d} rot=({d},{d}) f32={any}: cos={d:.6} rel={e:.3} nan={d}\n", .{
             cname, @tagName(mode), m_tokens, n_rows, k_cols, rot_in, rot_out, out_f32, stats.cos, stats.rel_l2, stats.nan_count,
         });
@@ -551,7 +551,7 @@ fn testSwigluQuantAndEpMoe(
             gpu_deq[c] = @as(f64, @floatFromInt(gpu_i8[p * inter + c])) * @as(f64, @floatCast(gpu_sc[p]));
         }
         const st = computeCosF64(gpu_deq, sw_vec);
-        if (st.nan_count != 0 or st.cos < 0.999) {
+        if (st.nan_count != 0 or st.cos < 0.999 or st.rel_l2 > 0.05) {
             try out.print("[FAIL] fitq swiglu_quant_a8 pair={d}: cos={d:.6} rel={e:.3}\n", .{ p, st.cos, st.rel_l2 });
             return error.VerificationFailed;
         }
@@ -587,9 +587,118 @@ pub fn runTestFitq(
     try testCodePipelineCase(allocator, device, q, sig, fk, &arena, null, 1, 256, 2048, 2048, 128, false, .gemv, 0x5001, out);
     try testCodePipelineCase(allocator, device, q, sig, fk, &arena, null, 17, 256, 256, 1, 1, true, .gemm_splitk, 0x5002, out);
 
+    // Test grouped GEMV paths (regular & cta_sk4)
+    try testGroupedGemvCase(allocator, device, q, sig, fk, &arena, .t4, false, 0x6001, out);
+    try testGroupedGemvCase(allocator, device, q, sig, fk, &arena, .t4, true, 0x6002, out);
+    try testGroupedGemvCase(allocator, device, q, sig, fk, &arena, null, false, 0x6003, out);
+    try testGroupedGemvCase(allocator, device, q, sig, fk, &arena, null, true, 0x6004, out);
+
     // Test SwiGLU + FWHT + int8 quant + EP expert resolution
     try testSwigluQuantAndEpMoe(allocator, device, q, sig, fk, &arena, out);
 
     const ev_end = ebpf_monitor.readKfdEvictedMs();
     try out.print("FITQ kernel suite ALL PASSED (kfd_evicted_ms_delta={d})\n", .{ev_end -| ev_start});
+}
+
+fn testGroupedGemvCase(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    fk: types.FitqKernels,
+    arena: *arena_mod.VramArena,
+    code_opt: ?fitq.CodeType,
+    use_sk4: bool,
+    seed: u32,
+    out: anytype,
+) !void {
+    const n_exp: u32 = 2;
+    const m_tokens: u32 = 2;
+    const n_rows: u32 = 128;
+    const k_cols: u32 = 256;
+
+    const m0 = try buildSyntheticPackedMatrix(allocator, device, arena, code_opt, n_rows, k_cols, 1, 1, seed);
+    defer m0.deinit(allocator);
+    const m1 = try buildSyntheticPackedMatrix(allocator, device, arena, code_opt, n_rows, k_cols, 1, 1, seed ^ 0x1020_3040);
+    defer m1.deinit(allocator);
+
+    const descs_host = [_]abi.Hix2FitqDesc{ m0.desc_host, m1.desc_host };
+    const descs_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(&descs_host), 64);
+
+    const x_f16 = try allocator.alloc(u16, @as(usize, m_tokens) * k_cols);
+    defer allocator.free(x_f16);
+    fillRandF16(x_f16, seed ^ 0xBEEF_CAFE);
+    const x_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(x_f16), 128);
+    const x_i8_dev = try arena.alloc(@as(usize, m_tokens) * k_cols, 128);
+    const x_sc_dev = try arena.alloc(@as(usize, m_tokens) * @sizeOf(f32), 64);
+    const x_sum_dev = try arena.alloc(@as(usize, m_tokens) * @sizeOf(i32), 64);
+
+    const q_args = abi.Hix2FitqQuantA8Args{
+        .x_va = x_dev.va,
+        .sign_in_va = 0,
+        .out_i8_va = x_i8_dev.va,
+        .out_sc_va = x_sc_dev.va,
+        .out_sum_va = x_sum_dev.va,
+        .n_rows = m_tokens,
+        .k_cols = k_cols,
+        .rot_in = 1,
+        .x_stride = k_cols,
+    };
+    try device.submitKernel(q, fk.quant_a8, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q_args), null);
+
+    var groups: [n_exp]abi.Hix2MoeUniqueGroup = undefined;
+    for (0..n_exp) |e| {
+        groups[e] = .{ .eid = @intCast(e), .count = 1, .xrow = @splat(0), .out_pid = @splat(0) };
+        groups[e].xrow[0] = @intCast(e);
+        groups[e].out_pid[0] = @intCast(e);
+    }
+    const n_uniq_host = [_]u32{n_exp};
+    const grp_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(&groups), 256);
+    const n_uniq_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(&n_uniq_host), 64);
+    const out_dev = try arena.alloc(@as(usize, m_tokens) * n_rows * @sizeOf(u16), 256);
+
+    const ck = fk.forCode(m0.desc_host.code);
+    const g_args = abi.Hix2FitqGemvA8GroupedArgs{
+        .x_i8_va = x_i8_dev.va,
+        .x_sc_va = x_sc_dev.va,
+        .x_sum_va = x_sum_dev.va,
+        .desc_va = descs_dev.va,
+        .groups_va = grp_dev.va,
+        .num_uniq_va = n_uniq_dev.va,
+        .out_va = out_dev.va,
+        .out_stride = n_rows,
+        .out_f32 = 0,
+        .use_slc = 1,
+        .x_is_pid = 0,
+    };
+    const kern = if (use_sk4) ck.gemv_a8_cta_sk4_grouped else ck.gemv_a8_grouped;
+    const nt: u32 = if (use_sk4) 128 else 64;
+    try device.submitKernel(q, kern, .{ (n_rows + 63) / 64, n_exp, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&g_args), null);
+    try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+    try device.waitSignal(q, sig, 5_000_000_000);
+
+    const got16 = try allocator.alloc(u16, @as(usize, m_tokens) * n_rows);
+    defer allocator.free(got16);
+    try arena.copyOut(device, std.mem.sliceAsBytes(got16), out_dev);
+    const got_f64 = try f16BitsToF64Slice(allocator, got16);
+    defer allocator.free(got_f64);
+
+    const ref0 = try refGemmMatmulF64(allocator, x_f16[0..k_cols], m0.w_unrot_f32, 1, n_rows, k_cols);
+    defer allocator.free(ref0);
+    const ref1 = try refGemmMatmulF64(allocator, x_f16[k_cols .. 2 * k_cols], m1.w_unrot_f32, 1, n_rows, k_cols);
+    defer allocator.free(ref1);
+
+    const ref_all = try allocator.alloc(f64, @as(usize, m_tokens) * n_rows);
+    defer allocator.free(ref_all);
+    @memcpy(ref_all[0..n_rows], ref0);
+    @memcpy(ref_all[n_rows .. 2 * n_rows], ref1);
+
+    const st = computeCosF64(got_f64, ref_all);
+    const cname = if (code_opt) |c| c.name() else "plain8";
+    const mname = if (use_sk4) "gemv_cta_sk4_grouped" else "gemv_grouped";
+    if (st.nan_count != 0 or st.cos < 0.999 or st.rel_l2 > 0.05) {
+        try out.print("[FAIL] fitq {s} {s}: cos={d:.6} rel={e:.3} nan={d}\n", .{ cname, mname, st.cos, st.rel_l2, st.nan_count });
+        return error.VerificationFailed;
+    }
+    try out.print("[PASS] fitq {s} {s} (M={d}, N={d}, K={d}): cos={d:.6} rel={e:.3}\n", .{ cname, mname, m_tokens, n_rows, k_cols, st.cos, st.rel_l2 });
 }

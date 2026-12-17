@@ -604,6 +604,7 @@ const FitqCtx = struct {
             .desc0 = v5MirrorFromFitqDesc(d0),
             .fitq_desc0 = d0,
             .fitq_code_mask = @as(u8, 1) << @intCast(d0.code),
+            .fitq_has_out_rot = (d0.rot_out > 1),
             .num_slices = 1,
             .needs_pair_quant = false,
         };
@@ -631,6 +632,7 @@ const FitqCtx = struct {
         const host_descs = try self.allocator.alloc(abi.Hix2FitqDesc, exp_count);
         defer self.allocator.free(host_descs);
         var code_mask: u8 = 0;
+        var has_out_rot: bool = false;
         var name_buf: [256]u8 = undefined;
         for (0..exp_count) |i| {
             const eid: u32 = @as(u32, @intCast(i)) * ep_world + ep_rank;
@@ -640,6 +642,13 @@ const FitqCtx = struct {
                 try std.fmt.bufPrint(&name_buf, "{s}{d}.{s}.{d}.down", .{ self.ff.names.layers, layer_idx, self.ff.names.experts, eid });
             const rec = try self.ff.requireRecord(ename);
             const df = try self.buildSingleMatrixDesc(rec, shard);
+            if (is_w13 and i > 0 and (df.rot_in != host_descs[0].rot_in or df.sign_in_va != host_descs[0].sign_in_va)) {
+                std.log.err("fitq layer {d} w13 expert {d} has mismatched rot_in/sign_in ({d}/{x} vs {d}/{x})", .{
+                    layer_idx, eid, df.rot_in, df.sign_in_va, host_descs[0].rot_in, host_descs[0].sign_in_va,
+                });
+                return error.UnsupportedFitqRotationBlock;
+            }
+            if (df.rot_out > 1) has_out_rot = true;
             host_descs[i] = df;
             code_mask |= @as(u8, 1) << @intCast(df.code);
         }
@@ -652,6 +661,7 @@ const FitqCtx = struct {
             .desc0 = v5MirrorFromFitqDesc(d0),
             .fitq_desc0 = d0,
             .fitq_code_mask = code_mask,
+            .fitq_has_out_rot = has_out_rot,
             .num_slices = exp_count,
             .needs_pair_quant = false,
         };
@@ -662,6 +672,7 @@ const FitqCtx = struct {
         if (rec.shape.len != 2) return error.InvalidFitqShape;
         const rows: usize = @intCast(rec.shape[0]);
         const d: usize = @intCast(rec.shape[1]);
+        if (rows < self.mc.vocab_size or d != self.mc.hidden_size) return error.InvalidFitqShape;
         switch (rec.payload) {
             .int8row => |ir| {
                 const u8_bytes = self.ff.partBytes(ir.u8_part);
@@ -771,6 +782,22 @@ pub fn readFitqVramInfo(
     };
 }
 
+fn freePleWeights(allocator: std.mem.Allocator, p: *types.LayerPleWeights) void {
+    allocator.free(p.layer_multipliers);
+    allocator.free(p.ngram_offsets);
+    allocator.free(p.ngram_vocab_sizes);
+    switch (p.ngram_backing) {
+        .ram => |rm| {
+            for (rm.i8_allocs) |b| allocator.free(b);
+            for (rm.scale_allocs) |b| allocator.free(b);
+            allocator.free(rm.i8_allocs);
+            allocator.free(rm.scale_allocs);
+            allocator.free(rm.views);
+        },
+        .disk => |d| allocator.free(d),
+    }
+}
+
 pub fn estimateServingVramFromFitqTp(
     allocator: std.mem.Allocator,
     fitq_path: []const u8,
@@ -782,6 +809,7 @@ pub fn estimateServingVramFromFitqTp(
 ) !types.Qwen4VramEstimate {
     var opened = try openFitqAndLoadConfig(allocator, fitq_path);
     defer opened.ff.deinit();
+    try weights.validateQwen4LoadInvariants(&opened.mc);
     const w: u32 = @max(@as(u32, 1), tp_world);
     const sh = try types.Qwen4ShardingPlan.initWithOptions(&opened.mc, w, 0, .{
         .allow_hc_shard = false,
@@ -806,11 +834,12 @@ pub fn initFromFitqShardedEx(
     const t_open0 = util.nowNs();
     var threaded = std.Io.Threaded.init_single_threaded;
     const io = threaded.io();
+    const verify_tsha = (tp_rank == 0) and (if (std.c.getenv("HIX2_FITQ_VERIFY_SHA256")) |v| std.mem.eql(u8, std.mem.sliceTo(v, 0), "1") else false);
     var ff = try fitq.FitqFile.open(allocator, io, fitq_path, .{
         .verify_signature = (tp_rank == 0),
-        .verify_weights_sha256 = false,
+        .verify_weights_sha256 = (tp_rank == 0),
         .verify_part_gaps = (tp_rank == 0),
-        .verify_tensor_sha256 = false,
+        .verify_tensor_sha256 = verify_tsha,
         .verify_pad_and_sign_bits = false,
     });
     defer ff.deinit();
@@ -827,8 +856,11 @@ pub fn initFromFitqShardedEx(
     };
     mc.quant_format = .fitq;
     mc.quant_version = 1;
+    try weights.validateQwen4LoadInvariants(&mc);
 
     if (cfg.moeOffloadEnabled()) return error.UnsupportedQuantMethod;
+    if (cfg.ple_storage == .disk) return error.UnsupportedQuantMethod;
+    if (cfg.mtp_model_path != null or cfg.speculator_mode == .mtp) return error.UnsupportedQuantMethod;
     const allow_moe_ep = types.Qwen4ShardingPlan.resolveAllowMoeEp(&mc, tp_world);
     const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_world, tp_rank, .{
         .allow_hc_shard = false,
@@ -890,21 +922,7 @@ pub fn initFromFitqShardedEx(
     var loaded_layers: usize = 0;
     errdefer {
         for (layers[0..loaded_layers]) |*lw| {
-            if (lw.ple) |*p| {
-                allocator.free(p.layer_multipliers);
-                allocator.free(p.ngram_offsets);
-                allocator.free(p.ngram_vocab_sizes);
-                switch (p.ngram_backing) {
-                    .ram => |rm| {
-                        for (rm.i8_allocs) |b| allocator.free(b);
-                        for (rm.scale_allocs) |b| allocator.free(b);
-                        allocator.free(rm.i8_allocs);
-                        allocator.free(rm.scale_allocs);
-                        allocator.free(rm.views);
-                    },
-                    .disk => |d| allocator.free(d),
-                }
-            }
+            if (lw.ple) |*p| freePleWeights(allocator, p);
         }
     }
 
@@ -916,31 +934,38 @@ pub fn initFromFitqShardedEx(
         var lw: types.LayerWeights = undefined;
         lw.ple = null;
         lw.ple_idx = 0;
+        var layer_committed = false;
+        errdefer if (!layer_committed) {
+            if (lw.ple) |*p| freePleWeights(allocator, p);
+        };
 
         if (mc.isPleLayer(@intCast(l))) {
+            var ple_owned = false;
             const mults = try ctx.decodeExactI64Alloc(try ctx.layerName(&nbuf, l, "ple.ple_embedding.layer_multipliers"));
-            errdefer allocator.free(mults);
+            errdefer if (!ple_owned) allocator.free(mults);
             const offs = try ctx.decodeExactI64Alloc(try ctx.layerName(&nbuf, l, "ple.ple_embedding.ngram_heads_offsets"));
-            errdefer allocator.free(offs);
+            errdefer if (!ple_owned) allocator.free(offs);
             const vszs = try ctx.decodeExactI64Alloc(try ctx.layerName(&nbuf, l, "ple.ple_embedding.ngram_heads_vocab_sizes"));
-            errdefer allocator.free(vszs);
+            errdefer if (!ple_owned) allocator.free(vszs);
 
             const head_dim: u32 = if (mults.len > 0) mc.ple_embed_dim / @as(u32, @intCast(offs.len)) else 128;
             const spec = ngram.computeTableSpec(vszs, @intCast(n_parts), mc.make_ngram_vocab_size_divisible_by, head_dim);
 
             var views = try allocator.alloc(ngram.ShardInt8View, if (tp_rank > 0) 0 else n_parts);
-            errdefer allocator.free(views);
+            errdefer if (!ple_owned) allocator.free(views);
             var i8_allocs = try allocator.alloc([]align(64) u8, if (tp_rank > 0) 0 else n_parts);
-            errdefer allocator.free(i8_allocs);
+            errdefer if (!ple_owned) allocator.free(i8_allocs);
             var sc_allocs = try allocator.alloc([]align(64) u8, if (tp_rank > 0) 0 else n_parts);
-            errdefer allocator.free(sc_allocs);
+            errdefer if (!ple_owned) allocator.free(sc_allocs);
 
-            if (tp_rank == 0) {
-                var loaded_sh: usize = 0;
-                errdefer for (0..loaded_sh) |si| {
+            var loaded_sh: usize = 0;
+            errdefer if (!ple_owned) {
+                for (0..loaded_sh) |si| {
                     allocator.free(i8_allocs[si]);
                     allocator.free(sc_allocs[si]);
-                };
+                }
+            };
+            if (tp_rank == 0) {
                 for (0..n_parts) |s| {
                     const sname = try std.fmt.bufPrint(&nbuf, "{s}{d}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ ff.names.layers, l, s });
                     const srec = try ff.requireRecord(sname);
@@ -996,6 +1021,7 @@ pub fn initFromFitqShardedEx(
                 .ngram_spec = spec,
                 .ngram_backing = .{ .ram = .{ .views = views, .i8_allocs = i8_allocs, .scale_allocs = sc_allocs } },
             };
+            ple_owned = true;
             lw.ple_idx = num_ple_layers;
             num_ple_layers += 1;
         }
@@ -1095,6 +1121,7 @@ pub fn initFromFitqShardedEx(
 
         layers[l] = lw;
         loaded_layers = l + 1;
+        layer_committed = true;
     }
 
     const tot_ns: u64 = @intCast(@max(@as(i128, 0), util.nowNs() - t_total0));
