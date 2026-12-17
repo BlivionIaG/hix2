@@ -4717,8 +4717,7 @@ pub fn submitLayerMoe(
         const try_hybrid = (w == 1) and (m_tot == 1) and (top_k <= 16) and
             (self.moe_cpu_pool != null) and (self.moe_cpu_vt != null) and
             (self.moe_cold_ws != null) and (self.moe_hybrid_host_buf != null) and
-            (!self.rankAt(0).w.layers[l].moe.w13.isV6()) and (!self.rankAt(0).w.layers[l].moe.w13.isGgml()) and
-            (self.rankAt(0).w.layers[l].moe.w13.desc0.rot_out <= 1) and (self.rankAt(0).w.layers[l].moe.w2.desc0.rot_out <= 1);
+            (!self.rankAt(0).w.layers[l].moe.w13.isV6()) and (!self.rankAt(0).w.layers[l].moe.w13.isGgml());
 
         var used_hybrid = false;
         if (try_hybrid) {
@@ -4726,37 +4725,13 @@ pub fn submitLayerMoe(
             const lw = &rk.w.layers[l];
             ep0.pollLayerCompletions(l);
 
-            var gpu_eids: [16]u32 = undefined;
-            var gpu_orig_k: [16]usize = undefined;
-            var n_gpu: usize = 0;
-            var cold_eids: [16]u32 = undefined;
-            var cold_orig_k: [16]usize = undefined;
-            var cold_slabs: [16][]const u8 = undefined;
-            var n_cold: usize = 0;
-            var has_disk_miss = false;
-
-            for (0..top_k) |ki| {
-                const eid = self.host_rids[ki];
-                if (ep0.isExpertResidentInVram(l, eid)) {
-                    gpu_eids[n_gpu] = eid;
-                    gpu_orig_k[n_gpu] = ki;
-                    n_gpu += 1;
-                } else if (ep0.getExpertRamSlab(l, eid)) |slab| {
-                    cold_eids[n_cold] = eid;
-                    cold_orig_k[n_cold] = ki;
-                    cold_slabs[n_cold] = slab;
-                    n_cold += 1;
-                } else {
-                    has_disk_miss = true;
-                    gpu_eids[n_gpu] = eid;
-                    gpu_orig_k[n_gpu] = ki;
-                    n_gpu += 1;
-                }
-            }
+            const route = ep0.partitionHybridRoute(l, self.host_rids[0..top_k]);
+            const n_gpu = route.n_gpu;
+            const n_cold = route.n_cold;
 
             // Disk staging for GPU misses can reclaim clean unpinned RAM slabs, so use the
             // ordinary batched GPU path whenever any routed expert needs disk staging.
-            if (n_cold > 0 and !has_disk_miss) {
+            if (n_cold > 0 and !route.has_disk_miss) {
                 used_hybrid = true;
                 hybrid_handled = true;
 
@@ -4772,18 +4747,18 @@ pub fn submitLayerMoe(
                 try self.device.copyD2H(std.mem.sliceAsBytes(orig_rwts[0..top_k]), rk.scratch_arena.buf, rk.scratch.rwts.offset);
 
                 if (n_gpu > 0) {
-                    const gpu_uniq_n = types.dedupU32Into(gpu_eids[0..n_gpu], self.host_uniq_eids);
+                    const gpu_uniq_n = types.dedupU32Into(route.gpu_eids[0..n_gpu], self.host_uniq_eids);
                     try ep0.prepareLayerExpertsEx(l, self.host_uniq_eids[0..gpu_uniq_n], rk.q, false);
 
                     var re_rids: [16]u32 = undefined;
                     var re_rwts: [16]f32 = undefined;
                     for (0..n_gpu) |gi| {
-                        re_rids[gi] = gpu_eids[gi];
-                        re_rwts[gi] = orig_rwts[gpu_orig_k[gi]];
+                        re_rids[gi] = route.gpu_eids[gi];
+                        re_rwts[gi] = orig_rwts[route.gpu_orig_k[gi]];
                     }
                     for (0..n_cold) |ci| {
-                        re_rids[n_gpu + ci] = cold_eids[ci];
-                        re_rwts[n_gpu + ci] = orig_rwts[cold_orig_k[ci]];
+                        re_rids[n_gpu + ci] = route.cold_eids[ci];
+                        re_rwts[n_gpu + ci] = orig_rwts[route.cold_orig_k[ci]];
                     }
                     try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(re_rids[0..top_k]));
                     try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rwts.offset, std.mem.sliceAsBytes(re_rwts[0..top_k]));
@@ -4805,7 +4780,7 @@ pub fn submitLayerMoe(
                     ep0.unpinLayer(l);
                     var re_rwts: [16]f32 = undefined;
                     for (0..n_cold) |ci| {
-                        re_rwts[ci] = orig_rwts[cold_orig_k[ci]];
+                        re_rwts[ci] = orig_rwts[route.cold_orig_k[ci]];
                     }
                     try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rwts.offset, std.mem.sliceAsBytes(re_rwts[0..top_k]));
                     while (sh_states[0] != .done) {
@@ -4820,8 +4795,8 @@ pub fn submitLayerMoe(
 
                 var specs: [16]cpu_moe.ColdKFirstExpertSpec = undefined;
                 for (0..n_cold) |ci| {
-                    const meta = ep0.getExpertMeta(l, cold_eids[ci]);
-                    const slab_va: u64 = @intFromPtr(cold_slabs[ci].ptr);
+                    const meta = ep0.getExpertMeta(l, route.cold_eids[ci]);
+                    const slab_va: u64 = @intFromPtr(route.cold_slabs[ci].ptr);
                     specs[ci] = .{
                         .d13 = meta.makeDescW13(slab_va),
                         .d2 = meta.makeDescW2(slab_va),
@@ -4842,7 +4817,7 @@ pub fn submitLayerMoe(
                 try self.device.copyH2D(rk.scratch_arena.buf, r_out_off, hp[cold_out_off .. cold_out_off + cold_bytes]);
 
                 for (0..n_cold) |ci| {
-                    _ = try ep0.recordColdMissAndMaybePromote(l, cold_eids[ci], self.cfg.moe_cpu_promote_hits);
+                    _ = try ep0.recordColdMissAndMaybePromote(l, route.cold_eids[ci], self.cfg.moe_cpu_promote_hits);
                 }
             }
         }

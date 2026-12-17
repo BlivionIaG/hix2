@@ -1023,6 +1023,25 @@ pub const ExpertRelMeta = struct {
     pub fn makeDescW2(self: *const ExpertRelMeta, slot_va: u64) abi.Hix2Hi2V5Desc {
         return self.w2.toDesc(slot_va);
     }
+
+    /// Returns true iff `computeColdExpertsHi2V5KFirst` supports this expert's quant/rotation layout.
+    pub fn supportsCpuColdEval(self: *const ExpertRelMeta) bool {
+        return !self.w13.is_v6 and !self.w2.is_v6 and
+            self.w13.rot_out <= 1 and self.w2.rot_out <= 1 and
+            (self.w13.rot_in == 128 or self.w13.rot_in == 256 or self.w13.rot_in == 512) and
+            (self.w2.rot_in == 128 or self.w2.rot_in == 256 or self.w2.rot_in == 512);
+    }
+};
+
+pub const HybridRoutePartition = struct {
+    gpu_eids: [16]u32 = undefined,
+    gpu_orig_k: [16]usize = undefined,
+    n_gpu: usize = 0,
+    cold_eids: [16]u32 = undefined,
+    cold_orig_k: [16]usize = undefined,
+    cold_slabs: [16][]const u8 = undefined,
+    n_cold: usize = 0,
+    has_disk_miss: bool = false,
 };
 
 const Qwen4Format = struct {
@@ -1283,6 +1302,36 @@ pub const MoeExpertPager = struct {
 
     pub fn getExpertMeta(self: *const MoeExpertPager, layer_idx: usize, eid: u32) *const ExpertRelMeta {
         return &self.core.layers[layer_idx].metas[eid];
+    }
+
+    pub fn partitionHybridRoute(self: *MoeExpertPager, layer_idx: usize, rids: []const u32) HybridRoutePartition {
+        std.debug.assert(rids.len <= 16);
+        var out = HybridRoutePartition{};
+        for (rids, 0..) |eid, ki| {
+            if (self.isExpertResidentInVram(layer_idx, eid)) {
+                out.gpu_eids[out.n_gpu] = eid;
+                out.gpu_orig_k[out.n_gpu] = ki;
+                out.n_gpu += 1;
+            } else if (self.getExpertRamSlab(layer_idx, eid)) |slab| {
+                if (self.getExpertMeta(layer_idx, eid).supportsCpuColdEval()) {
+                    out.cold_eids[out.n_cold] = eid;
+                    out.cold_orig_k[out.n_cold] = ki;
+                    out.cold_slabs[out.n_cold] = slab;
+                    out.n_cold += 1;
+                } else {
+                    // Unsupported cold expert (e.g. rot_out == 128) stays on GPU path; RAM copy avoids disk miss.
+                    out.gpu_eids[out.n_gpu] = eid;
+                    out.gpu_orig_k[out.n_gpu] = ki;
+                    out.n_gpu += 1;
+                }
+            } else {
+                out.has_disk_miss = true;
+                out.gpu_eids[out.n_gpu] = eid;
+                out.gpu_orig_k[out.n_gpu] = ki;
+                out.n_gpu += 1;
+            }
+        }
+        return out;
     }
 
     /// Records a CPU-evaluated cold hit; returns true and launches non-blocking H2D promotion
@@ -1620,4 +1669,42 @@ test "MoeExpertPager bonus-slot distribution stays within byte budget on uneven 
         alloc_bytes;
     try std.testing.expect(effective_bytes <= 1280 * mib);
     try std.testing.expect(!plan.use_shared);
+}
+
+test "MoeExpertPager partitionHybridRoute routes unsupported rot_out=128 cold experts to GPU" {
+    const allocator = std.testing.allocator;
+    const n_exp: usize = 8;
+    const w13 = try buildTestBlob(allocator, n_exp, 128, 128, 0x711);
+    defer allocator.free(w13);
+    const w2 = try buildTestBlob(allocator, n_exp, 128, 128, 0x822);
+    defer allocator.free(w2);
+
+    // Keep expert 0 at rot_out=1 while setting per-expert rot_out=128 on cold experts 2 (w13) and 3 (w2).
+    const hdr_len = @sizeOf(hi2_v5.Hi2V5BlobHeader);
+    const recs13: [*]hi2_v5.Hi2V5BlobRecord = @ptrCast(@alignCast(w13.ptr + hdr_len));
+    const recs2: [*]hi2_v5.Hi2V5BlobRecord = @ptrCast(@alignCast(w2.ptr + hdr_len));
+    recs13[2].rot_out = 128;
+    recs2[3].rot_out = 128;
+
+    var pager = try MoeExpertPager.initFromBlobs(allocator, null, null, &.{w13}, &.{w2}, .{
+        .vram_slots_per_layer = 2,
+        .min_slots_per_layer = 2,
+    });
+    defer pager.deinit();
+
+    try pager.prepareLayerExperts(0, &.{ 0, 7 }, null);
+    pager.unpinLayer(0);
+
+    const route = pager.partitionHybridRoute(0, &.{ 0, 1, 2, 3 });
+    try std.testing.expect(!route.has_disk_miss);
+    try std.testing.expectEqual(@as(usize, 1), route.n_cold);
+    try std.testing.expectEqual(@as(u32, 1), route.cold_eids[0]);
+    try std.testing.expectEqual(@as(usize, 3), route.n_gpu);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 3 }, route.gpu_eids[0..3]);
+
+    const only_rot = pager.partitionHybridRoute(0, &.{ 2, 3 });
+    try std.testing.expect(!only_rot.has_disk_miss);
+    try std.testing.expectEqual(@as(usize, 0), only_rot.n_cold);
+    try std.testing.expectEqual(@as(usize, 2), only_rot.n_gpu);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 3 }, only_rot.gpu_eids[0..2]);
 }
