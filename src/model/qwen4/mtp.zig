@@ -65,6 +65,7 @@ pub const MtpBatchItem = struct {
     target_s_vas: ?[abi.HIX2_TP_MAX_WORLD]u64 = null,
     pos_start: u32,
     do_sample: bool = true,
+    is_decode: bool = true,
     sampling: api.SamplingParams = .{},
 };
 
@@ -1966,7 +1967,14 @@ pub const MtpRuntime = struct {
             }
         }
         const can_use_graph = canUseMtpGraph(engine.cfg.enable_graphs, mtp_stage_active, src_is_graphable, items, m_tot, engine.cfg.max_chunk);
-        const mtp_graph_eligible = canUseMtpGraph(true, false, true, items, m_tot, engine.cfg.max_chunk) or (n_sample > 0);
+        var has_decode_item = false;
+        for (items) |it| {
+            if (it.is_decode) {
+                has_decode_item = true;
+                break;
+            }
+        }
+        const mtp_graph_eligible = has_decode_item;
         const sink_mode: aql_graph.GraphCaptureMode = if (engine.cfg.enforce_zero_eager_decode)
             .strict_zero_eager
         else
@@ -2539,6 +2547,33 @@ pub const MtpRuntime = struct {
         out_logits_row: ?[]f32,
         skip_kv_sync: bool,
     ) !u32 {
+        return self.mtpForwardTokensEx(
+            engine,
+            sl_idx,
+            tokens,
+            target_s_vas,
+            pos_start,
+            do_sample_last,
+            true,
+            sampling,
+            out_logits_row,
+            skip_kv_sync,
+        );
+    }
+
+    fn mtpForwardTokensEx(
+        self: *MtpRuntime,
+        engine: anytype,
+        sl_idx: usize,
+        tokens: []const u32,
+        target_s_vas: ?[]const u64,
+        pos_start: u32,
+        do_sample_last: bool,
+        is_decode: bool,
+        sampling: api.SamplingParams,
+        out_logits_row: ?[]f32,
+        skip_kv_sync: bool,
+    ) !u32 {
         var vas_arr: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         if (target_s_vas) |vas| {
             @memcpy(vas_arr[0..vas.len], vas);
@@ -2549,6 +2584,7 @@ pub const MtpRuntime = struct {
             .target_s_vas = if (target_s_vas != null) vas_arr else null,
             .pos_start = pos_start,
             .do_sample = do_sample_last,
+            .is_decode = is_decode,
             .sampling = sampling,
         }};
         var out_tok: [1]u32 = .{0};
@@ -2687,13 +2723,14 @@ pub const MtpRuntime = struct {
         const vas = vas_override orelse try self.stageTargetSFromScratch(engine, src_tok_off, next_tokens.len);
         const out_lg: ?[]f32 = if (is_last and is_stoch) self.draft_logits_host[0..vocab_size] else null;
         const local_pos: u32 = @intCast(@as(usize, pos_start) - ms.pos_offset);
-        const d0 = try self.mtpForwardTokens(
+        const d0 = try self.mtpForwardTokensEx(
             engine,
             sl.slot_idx,
             next_tokens,
             vas[0..w],
             local_pos,
             is_last,
+            false,
             sl.sampling,
             out_lg,
             false,

@@ -145,6 +145,7 @@ pub const Qwen4Engine = struct {
     hc_hybrid_enabled: bool = true,
     hc_up_shard_enabled: bool = false,
     strict_prefer_prefill_next: bool = false,
+    strict_decode_cursor: usize = 0,
 
     pub const MEGA_SUPPORTS_TP: bool =
         @hasDecl(megakernel, "SUPPORTS_TP") or
@@ -2865,7 +2866,15 @@ pub const Qwen4Engine = struct {
         var budget: usize = @intCast(self.cfg.max_chunk);
         var n_cand: usize = 0;
 
-        for (self.slots) |*sl| {
+        const n_slots = self.slots.len;
+        const start_cursor = if (self.cfg.enforce_zero_eager_decode and n_slots > 0)
+            self.strict_decode_cursor % n_slots
+        else
+            0;
+        var last_dec_slot: usize = 0;
+        for (0..n_slots) |off| {
+            const scan_idx = if (n_slots > 0) (start_cursor + off) % n_slots else 0;
+            const sl = &self.slots[scan_idx];
             if (!sl.in_use or sl.processed_pos < sl.prompt_len) continue;
             if (self.cfg.enforce_zero_eager_decode and n_cand >= types.GRAPH_MAX_BATCH) break;
             if (budget < 1) break;
@@ -2879,8 +2888,12 @@ pub const Qwen4Engine = struct {
                 .do_sample = true,
                 .sampling = sl.sampling,
             };
+            last_dec_slot = scan_idx;
             n_cand += 1;
             budget -= 1;
+        }
+        if (self.cfg.enforce_zero_eager_decode and n_cand > 0 and n_slots > 0) {
+            self.strict_decode_cursor = (last_dec_slot + 1) % n_slots;
         }
         var n_decode = n_cand;
         if (n_decode > 0) {
