@@ -66,6 +66,24 @@ pub const AdapterConfig = struct {
     litetree: LiteTreeConfig = .{},
 };
 
+pub const LoraPairMeta = struct {
+    layer_idx: u32,
+    proj: ProjectionKind,
+    r: u32,
+    in_features: u32,
+    out_features: u32,
+};
+
+pub const AdapterMetaSummary = struct {
+    allocator: std.mem.Allocator,
+    cfg: AdapterConfig,
+    pairs: []LoraPairMeta,
+
+    pub fn deinit(self: *AdapterMetaSummary) void {
+        if (self.pairs.len > 0) self.allocator.free(self.pairs);
+    }
+};
+
 pub const LoraMatrixPairHost = struct {
     layer_idx: u32,
     proj: ProjectionKind,
@@ -486,14 +504,83 @@ fn openAndIngestSafetensorsPath(
     }
 }
 
-/// Load a complete SoloSpec LoRA adapter bundle from a local adapter directory.
-pub fn loadAdapterDir(
+fn readSafetensorsHeaderPairs(
     allocator: std.mem.Allocator,
     io: std.Io,
-    adapter_dir: []const u8,
-) !AdapterBundleHost {
-    const dir = std.mem.trimEnd(u8, adapter_dir, "/");
+    path: []const u8,
+    expected_r: u32,
+    map: *std.AutoHashMap(u64, LoraPairMeta),
+) !void {
+    const file = if (std.fs.path.isAbsolute(path))
+        try std.Io.Dir.openFileAbsolute(io, path, .{})
+    else
+        try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
 
+    var len_buf: [8]u8 = undefined;
+    const len_n = try file.readPositionalAll(io, &len_buf, 0);
+    if (len_n < 8) return error.InvalidSafetensors;
+    const hdr_len_u64 = std.mem.readInt(u64, &len_buf, .little);
+    if (hdr_len_u64 == 0 or hdr_len_u64 > 64 * 1024 * 1024) return error.InvalidSafetensors;
+    const hdr_len: usize = @intCast(hdr_len_u64);
+
+    const hdr_buf = try allocator.alloc(u8, hdr_len);
+    defer allocator.free(hdr_buf);
+    const hdr_n = try file.readPositionalAll(io, hdr_buf, 8);
+    if (hdr_n < hdr_len) return error.InvalidSafetensors;
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, hdr_buf, .{});
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |obj| obj,
+        else => return error.InvalidSafetensors,
+    };
+
+    var it = root.iterator();
+    while (it.next()) |entry| {
+        if (std.mem.eql(u8, entry.key_ptr.*, "__metadata__")) continue;
+        const pk = parseLoraKey(entry.key_ptr.*) orelse continue;
+        const obj = switch (entry.value_ptr.*) {
+            .object => |o| o,
+            else => return error.InvalidSafetensors,
+        };
+        const shape_val = obj.get("shape") orelse return error.InvalidSafetensors;
+        const shape_arr = switch (shape_val) {
+            .array => |a| a,
+            else => return error.InvalidSafetensors,
+        };
+        if (shape_arr.items.len != 2) return error.InvalidLoraTensorRank;
+        const rows = jsonU32(shape_arr.items[0]) orelse return error.InvalidSafetensors;
+        const cols = jsonU32(shape_arr.items[1]) orelse return error.InvalidSafetensors;
+
+        const key: u64 = (@as(u64, pk.layer_idx) << 8) | @intFromEnum(pk.proj);
+        const gop = try map.getOrPut(key);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{
+                .layer_idx = pk.layer_idx,
+                .proj = pk.proj,
+                .r = expected_r,
+                .in_features = 0,
+                .out_features = 0,
+            };
+        }
+        if (!pk.is_lora_b) {
+            if (rows != expected_r) return error.LoraRankMismatch;
+            gop.value_ptr.r = rows;
+            gop.value_ptr.in_features = cols;
+        } else {
+            if (cols != expected_r) return error.LoraRankMismatch;
+            gop.value_ptr.r = cols;
+            gop.value_ptr.out_features = rows;
+        }
+    }
+}
+
+fn loadAdapterConfigs(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: []const u8,
+) !AdapterConfig {
     const ac_path = try std.fmt.allocPrint(allocator, "{s}/adapter_config.json", .{dir});
     defer allocator.free(ac_path);
     const ac_bytes = try std.Io.Dir.cwd().readFileAlloc(io, ac_path, allocator, .limited(4 * 1024 * 1024));
@@ -514,6 +601,146 @@ pub fn loadAdapterDir(
         cfg.litetree = try parseLiteTreeConfigJson(allocator, lt_bytes);
         cfg.has_litetree = true;
     }
+    return cfg;
+}
+
+/// Read SoloSpec adapter config and LoRA tensor shapes from safetensors JSON headers only (zero weight payload I/O).
+pub fn loadAdapterMetaSummary(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    adapter_dir: []const u8,
+) !AdapterMetaSummary {
+    const dir = std.mem.trimEnd(u8, adapter_dir, "/");
+    const cfg = try loadAdapterConfigs(allocator, io, dir);
+
+    var map = std.AutoHashMap(u64, LoraPairMeta).init(allocator);
+    defer map.deinit();
+
+    const single_st_path = try std.fmt.allocPrint(allocator, "{s}/adapter_model.safetensors", .{dir});
+    defer allocator.free(single_st_path);
+    const index_st_path = try std.fmt.allocPrint(allocator, "{s}/adapter_model.safetensors.index.json", .{dir});
+    defer allocator.free(index_st_path);
+
+    if (try readOptionalFile(allocator, io, index_st_path, 16 * 1024 * 1024)) |idx_bytes| {
+        defer allocator.free(idx_bytes);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, idx_bytes, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const root = switch (parsed.value) {
+            .object => |o| o,
+            else => return error.InvalidAdapterIndex,
+        };
+        const wm = root.get("weight_map") orelse return error.InvalidAdapterIndex;
+        if (wm != .object) return error.InvalidAdapterIndex;
+
+        var seen = std.StringHashMap(void).init(allocator);
+        defer seen.deinit();
+        var wm_it = wm.object.iterator();
+        while (wm_it.next()) |entry| {
+            if (entry.value_ptr.* != .string) continue;
+            const shard_rel = entry.value_ptr.string;
+            if (seen.contains(shard_rel)) continue;
+            try seen.put(shard_rel, {});
+            const shard_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, shard_rel });
+            defer allocator.free(shard_path);
+            try readSafetensorsHeaderPairs(allocator, io, shard_path, cfg.r, &map);
+        }
+    } else {
+        try readSafetensorsHeaderPairs(allocator, io, single_st_path, cfg.r, &map);
+    }
+
+    var list: std.ArrayList(LoraPairMeta) = .empty;
+    errdefer list.deinit(allocator);
+    var it = map.valueIterator();
+    while (it.next()) |pm| {
+        if (pm.in_features == 0 or pm.out_features == 0) return error.IncompleteLoraPair;
+        try list.append(allocator, pm.*);
+    }
+    return .{
+        .allocator = allocator,
+        .cfg = cfg,
+        .pairs = try list.toOwnedSlice(allocator),
+    };
+}
+
+/// Compute per-rank TP-sliced LoRA input/output dimensions for a SoloSpec adapter projection.
+pub fn slicedLoraDims(
+    proj: ProjectionKind,
+    in_features: u32,
+    out_features: u32,
+    H: u32,
+    D: u32,
+    sh: anytype,
+) error{ShapeMismatch}!struct { in_dim: u32, out_dim: u32 } {
+    return switch (proj) {
+        .q_proj => blk: {
+            if (in_features != H) return error.ShapeMismatch;
+            if (out_features < sh.qsa_q_row_off + sh.qsa_q_rows_local) return error.ShapeMismatch;
+            break :blk .{ .in_dim = H, .out_dim = sh.qsa_q_rows_local };
+        },
+        .k_proj, .v_proj => blk: {
+            if (in_features != H) return error.ShapeMismatch;
+            const rows_loc = sh.qsa_kv_rows_local;
+            const row_off = sh.qsa_kv_row_off;
+            if (out_features < row_off + rows_loc or rows_loc != sh.h_kv_local * D) return error.ShapeMismatch;
+            break :blk .{ .in_dim = H, .out_dim = rows_loc };
+        },
+        .o_proj => blk: {
+            const cols_loc = sh.qsa_o_k_slice;
+            if (out_features != H or in_features < sh.qsa_o_k_lo + cols_loc) return error.ShapeMismatch;
+            break :blk .{ .in_dim = cols_loc, .out_dim = H };
+        },
+        .in_proj_qkv => blk: {
+            if (in_features != H) return error.ShapeMismatch;
+            const max_end = @max(sh.gdn_q_row_off + sh.k_dim_local, @max(sh.gdn_k_row_off + sh.k_dim_local, sh.gdn_v_row_off + sh.v_dim_local));
+            if (out_features < max_end) return error.ShapeMismatch;
+            break :blk .{ .in_dim = H, .out_dim = sh.c_gdn_local };
+        },
+        .in_proj_z => blk: {
+            if (in_features != H or out_features < sh.gdn_z_row_off + sh.v_dim_local) return error.ShapeMismatch;
+            break :blk .{ .in_dim = H, .out_dim = sh.v_dim_local };
+        },
+        .in_proj_a, .in_proj_b => blk: {
+            if (in_features != H or out_features < sh.gdn_hv_lo + sh.h_v_local) return error.ShapeMismatch;
+            break :blk .{ .in_dim = H, .out_dim = sh.h_v_local };
+        },
+        .out_proj => blk: {
+            if (out_features != H or in_features < sh.gdn_out_k_lo + sh.v_dim_local) return error.ShapeMismatch;
+            break :blk .{ .in_dim = sh.v_dim_local, .out_dim = H };
+        },
+    };
+}
+
+/// Compute per-rank runtime scratch + snapshot pool VRAM bytes for SoloSpec.
+pub fn computeSoloSpecRuntimeScratchBytes(
+    r: u32,
+    H: u32,
+    v_loc: usize,
+    fixed_snap_stride: usize,
+    snap_pool_count: usize,
+) usize {
+    const sz_mid = MAX_SOLOSPEC_BLOCK * @as(usize, r) * 2 + 256;
+    const sz_in_ids = MAX_SOLOSPEC_BLOCK * CARRY_TOPK * 4 + 256;
+    const sz_in_wts = MAX_SOLOSPEC_BLOCK * CARRY_TOPK * 4 + 256;
+    const sz_vfh = MAX_SOLOSPEC_BLOCK * @as(usize, H) * 2 + 256;
+    const sz_logits = MAX_SOLOSPEC_BLOCK * v_loc * 4 + 256;
+    const sz_preds = MAX_SOLOSPEC_BLOCK * 4 + 256;
+    const sz_argmax = MAX_SOLOSPEC_BLOCK * 64 * 4 + 256;
+    const sz_cpart = MAX_SOLOSPEC_BLOCK * CARRY_PARTS * CARRY_TOPK * 4 + 256;
+    const sz_cvec = MAX_SOLOSPEC_BLOCK * CARRY_TOPK * 4 + 256;
+    const total_snap = snap_pool_count * (@max(fixed_snap_stride, 256) + 256);
+    return sz_mid + sz_in_ids + sz_in_wts +
+        sz_vfh + 2 * sz_logits + 4 * sz_preds + 2 * sz_argmax +
+        2 * sz_cpart + 2 * sz_cvec + total_snap + 64 * 1024;
+}
+
+/// Load a complete SoloSpec LoRA adapter bundle from a local adapter directory.
+pub fn loadAdapterDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    adapter_dir: []const u8,
+) !AdapterBundleHost {
+    const dir = std.mem.trimEnd(u8, adapter_dir, "/");
+    const cfg = try loadAdapterConfigs(allocator, io, dir);
 
     var map = std.AutoHashMap(u64, PendingPair).init(allocator);
     defer {
@@ -623,7 +850,7 @@ pub fn mergePartCandidatesHost(
     vocab_offs: []const u32,
     part_vals: []const f32,
     part_ids: []const u32,
-    out_argmax: *[MAX_SOLOSPEC_BLOCK]u32,
+    out_argmax: ?*[MAX_SOLOSPEC_BLOCK]u32,
     out_carry_ids: ?*[MAX_SOLOSPEC_BLOCK * CARRY_TOPK]u32,
     out_carry_wts: ?*[MAX_SOLOSPEC_BLOCK * CARRY_TOPK]f32,
 ) void {
@@ -666,7 +893,7 @@ pub fn mergePartCandidatesHost(
                 }
             }
         }
-        out_argmax[t] = best_id[0];
+        if (out_argmax) |oa| oa[t] = best_id[0];
         if (out_carry_ids) |cids| {
             if (out_carry_wts) |cwts| {
                 const max_v = best_v[0];
@@ -891,4 +1118,10 @@ test "SoloSpec prediction carry extraction, shift, and TP candidate merge" {
     try std.testing.expectEqual(@as(u32, 103), mc_ids[0]);
     try std.testing.expectEqual(@as(u32, 7), mc_ids[1]);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), mc_wts[0] + mc_wts[1], 1e-5);
+
+    var mc_ids_only: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]u32 = @splat(0);
+    var mc_wts_only: [MAX_SOLOSPEC_BLOCK * CARRY_TOPK]f32 = @splat(0.0);
+    mergePartCandidatesHost(2, m_toks, tk, &.{ 0, 100 }, pv, pi, null, &mc_ids_only, &mc_wts_only);
+    try std.testing.expectEqualSlices(u32, &mc_ids, &mc_ids_only);
+    try std.testing.expectApproxEqAbs(mc_wts[0], mc_wts_only[0], 1e-6);
 }

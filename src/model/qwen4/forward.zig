@@ -6476,7 +6476,10 @@ fn submitVerifyHeadAndFinish(
                 try self.device.submitBarrier(rk.q, &.{}, rk.sig);
             }
         }
-    } else if (verify.solospec_carry_part_vals_vas[0] != 0) {
+        return;
+    }
+
+    if (verify.solospec_carry_part_vals_vas[0] != 0) {
         const n_parts: u32 = abi.HIX2_SOLOSPEC_CARRY_PARTS;
         for (0..w) |r| {
             const rk = self.rankAt(r);
@@ -6504,7 +6507,7 @@ fn submitVerifyHeadAndFinish(
             const cf_args = abi.Hix2SoloSpecCarryFinalArgs{
                 .part_vals_va = verify.solospec_carry_part_vals_vas[0],
                 .part_ids_va = verify.solospec_carry_part_ids_vas[0],
-                .out_argmax_va = verify.preds_vas[0],
+                .out_argmax_va = if (self.solospec_draft_active) verify.preds_vas[0] else 0,
                 .out_ids_va = verify.solospec_carry_ids_vas[0],
                 .out_wts_va = verify.solospec_carry_wts_vas[0],
                 .m_tokens = m_tot,
@@ -6514,15 +6517,20 @@ fn submitVerifyHeadAndFinish(
             };
             try self.device.submitKernelEx(rk0.q, rk0.k.solospec.carry_final, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cf_args), null, q_pipe);
         }
-        if (active_capture.*) {
-            try finishCapturedGraphs(self, w, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, !use_split_head);
-        } else {
-            for (0..w) |r| {
-                const rk = self.rankAt(r);
-                try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+        if (self.solospec_draft_active) {
+            if (active_capture.*) {
+                try finishCapturedGraphs(self, w, active_capture, tp_capturing, submitted_work, active_graphs, patch_data, .step_sig, !use_split_head);
+            } else {
+                for (0..w) |r| {
+                    const rk = self.rankAt(r);
+                    try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                }
             }
+            return;
         }
-    } else if (w == 1) {
+    }
+
+    if (w == 1) {
         const rk = self.rankAt(0);
         const use_two_stage = (vocab_size >= 4096);
         const n_parts: u32 = if (use_two_stage) @min(@as(u32, 64), (vocab_size + 1023) / 1024) else 0;

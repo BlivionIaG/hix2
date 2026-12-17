@@ -933,6 +933,8 @@ pub fn resolveQwen4TestKvMode(
     want_mtp: bool,
     want_df2: bool,
     df2_spec_path: ?[]const u8,
+    want_solospec: bool,
+    solospec_adapter_spec: ?[]const u8,
 ) !kv_conv_pager.KvCacheMode {
     const pack_info = try qwen4_runner.weights.readPackVramInfo(allocator, pack_path, tp_world);
     var df2_extra = qwen4_runner.Qwen4VramEstimate{
@@ -942,6 +944,9 @@ pub fn resolveQwen4TestKvMode(
     };
     if (want_df2) {
         try qwen4_runner.weights.addDFlash2VramEstimate(allocator, &df2_extra, pack_path, max_seq, target_chunk, tp_world, df2_spec_path);
+    }
+    if (want_solospec) {
+        try qwen4_runner.weights.addSoloSpecVramEstimate(allocator, io, &df2_extra, &pack_info.mc, tp_world, solospec_adapter_spec);
     }
     const min_est = try qwen4_runner.weights.estimateServingVramFromConfig(
         &pack_info.mc,
@@ -1040,6 +1045,9 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     if (want_q4_df2) {
         try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &df2_extra, pfp, 4096, q4_target_chunk, c.tp_world, df2_spec_path);
     }
+    if (want_q4_solospec) {
+        try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &df2_extra, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
+    }
     const explicit_moe_mb: ?usize = if (c.moe_offload_pct) |pct|
         computeQwen4MoeOffloadBudget(&pack_info.mc, pack_info.full_weights_bytes, pack_info.offloaded_weights_bytes, pct, pack_info.min_moe_pool_bytes)
     else
@@ -1135,6 +1143,11 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &q4_est_full, pfp, q4_max_seq, q4_probe_chunk, c.tp_world, df2_spec_path);
         try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &q4_est_512, pfp, q4_max_seq, 512, c.tp_world, df2_spec_path);
         try qwen4_runner.weights.addDFlash2VramEstimate(c.allocator, &q4_est_off, pfp, q4_max_seq, q4_probe_chunk, c.tp_world, df2_spec_path);
+    }
+    if (want_q4_solospec) {
+        try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_full, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
+        try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_512, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
+        try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_off, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
     }
     const q4_per_tok_scratch: u64 = (q4_est_512.scratch_bytes -| q4_est_full.scratch_bytes) / 256;
     const q4_base_scratch: u64 = q4_est_full.scratch_bytes -| (256 * q4_per_tok_scratch);

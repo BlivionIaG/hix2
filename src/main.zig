@@ -709,10 +709,16 @@ pub fn main(init: std.process.Init) !void {
             want_q4_mtp,
             want_q4_df2,
             df2_spec_path,
+            want_q4_solospec,
+            cli.solospec_adapter_spec,
         );
         var q4_est_t = try qwen4_runner.weights.estimateServingVramFromPackTpWithSpec(allocator, pfp, q4_max_seq, q4_chunk, 0, q4_kv_mode, cli.tp_world, want_q4_mtp);
         if (want_q4_df2) {
             try qwen4_runner.weights.addDFlash2VramEstimate(allocator, &q4_est_t, pfp, q4_max_seq, q4_chunk, cli.tp_world, df2_spec_path);
+        }
+        if (want_q4_solospec) {
+            const pinfo_t = try qwen4_runner.weights.readPackVramInfo(allocator, pfp, cli.tp_world);
+            try qwen4_runner.weights.addSoloSpecVramEstimate(allocator, io, &q4_est_t, &pinfo_t.mc, cli.tp_world, cli.solospec_adapter_spec);
         }
         _ = cli_serve.computeMinAvailVram(io, allocator, topo, @intCast(cli.tp_world), cli.gpu_mem_util, q4_est_t.weights_bytes + q4_est_t.scratch_bytes + q4_est_t.per_slot_bytes);
         try qwen4_e2e_test.runRealQwen4SuiteTpWithSpec(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, .auto, q4_kv_mode, cli.tp_world, topo, gpu_list, cli.speculator_mode, cli.mtp_model_spec, df2_spec_path, cli.solospec_adapter_spec, out);

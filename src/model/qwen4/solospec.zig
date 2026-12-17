@@ -157,23 +157,18 @@ pub const SoloSpecRankRuntime = struct {
         var lora_vram: usize = 4096;
         for (bundle.pairs) |p| {
             if (p.layer_idx >= num_layers) continue;
-            const dims = slicedDimsForPair(p, H, D, sh) catch continue;
+            const dims = adapter_mod.slicedLoraDims(p.proj, p.in_features, p.out_features, H, D, sh) catch continue;
             lora_vram += std.mem.alignForward(usize, @as(usize, p.r) * dims.in_dim * 2, 256) + 256;
             lora_vram += std.mem.alignForward(usize, @as(usize, dims.out_dim) * p.r * 2, 256) + 256;
         }
-        const sz_mid = MAX_SOLOSPEC_BLOCK * @as(usize, bundle.cfg.r) * 2 + 256;
-        const sz_in_ids = MAX_SOLOSPEC_BLOCK * CARRY_TOPK * 4 + 256;
-        const sz_in_wts = MAX_SOLOSPEC_BLOCK * CARRY_TOPK * 4 + 256;
-        const sz_vfh = MAX_SOLOSPEC_BLOCK * @as(usize, H) * 2 + 256;
-        const sz_logits = MAX_SOLOSPEC_BLOCK * v_loc * 4 + 256;
-        const sz_preds = MAX_SOLOSPEC_BLOCK * 4 + 256;
-        const sz_argmax = MAX_SOLOSPEC_BLOCK * 64 * 4 + 256;
-        const sz_cpart = MAX_SOLOSPEC_BLOCK * CARRY_PARTS * CARRY_TOPK * 4 + 256;
-        const sz_cvec = MAX_SOLOSPEC_BLOCK * CARRY_TOPK * 4 + 256;
-        const total_snap = (1 + NUM_BANK_POOLS) * (@max(fixed_snap_stride, 256) + 256);
-        const total_vram = lora_vram + sz_mid + sz_in_ids + sz_in_wts +
-            sz_vfh + 2 * sz_logits + 2 * sz_preds + 2 * sz_argmax + 2 * sz_preds +
-            2 * sz_cpart + 2 * sz_cvec + total_snap + 64 * 1024;
+        const runtime_scratch = adapter_mod.computeSoloSpecRuntimeScratchBytes(
+            bundle.cfg.r,
+            H,
+            v_loc,
+            fixed_snap_stride,
+            1 + NUM_BANK_POOLS,
+        );
+        const total_vram = lora_vram + runtime_scratch;
 
         var arena = try arena_mod.VramArena.init(device, dev_idx, total_vram, mem_kind);
         errdefer arena.deinit(device);
@@ -184,7 +179,7 @@ pub const SoloSpecRankRuntime = struct {
 
         for (bundle.pairs) |p| {
             if (p.layer_idx >= num_layers) continue;
-            const dims = slicedDimsForPair(p, H, D, sh) catch |err| switch (err) {
+            const dims = adapter_mod.slicedLoraDims(p.proj, p.in_features, p.out_features, H, D, sh) catch |err| switch (err) {
                 error.ShapeMismatch => return error.SoloSpecAdapterShapeMismatch,
             };
             const a_slice_host = try sliceAForRank(allocator, p, sh, dims.in_dim);
@@ -210,6 +205,15 @@ pub const SoloSpecRankRuntime = struct {
             layers[p.layer_idx].has_any = true;
         }
 
+        const sz_mid = MAX_SOLOSPEC_BLOCK * @as(usize, bundle.cfg.r) * 2 + 256;
+        const sz_in_ids = MAX_SOLOSPEC_BLOCK * CARRY_TOPK * 4 + 256;
+        const sz_in_wts = MAX_SOLOSPEC_BLOCK * CARRY_TOPK * 4 + 256;
+        const sz_vfh = MAX_SOLOSPEC_BLOCK * @as(usize, H) * 2 + 256;
+        const sz_logits = MAX_SOLOSPEC_BLOCK * v_loc * 4 + 256;
+        const sz_preds = MAX_SOLOSPEC_BLOCK * 4 + 256;
+        const sz_argmax = MAX_SOLOSPEC_BLOCK * 64 * 4 + 256;
+        const sz_cpart = MAX_SOLOSPEC_BLOCK * CARRY_PARTS * CARRY_TOPK * 4 + 256;
+        const sz_cvec = MAX_SOLOSPEC_BLOCK * CARRY_TOPK * 4 + 256;
         const lora_mid = try arena.alloc(sz_mid, 256);
         const draft_in_ids_dev = try arena.alloc(sz_in_ids, 256);
         const draft_in_wts_dev = try arena.alloc(sz_in_wts, 256);
@@ -366,51 +370,6 @@ pub const SoloSpecRankRuntime = struct {
         try self.submitPoolStateCopy(device, q, batch_copy_u32, sl, self.snap_pools[bank - 1].va, is_save, opts);
     }
 };
-
-fn slicedDimsForPair(
-    p: adapter_mod.LoraMatrixPairHost,
-    H: u32,
-    D: u32,
-    sh: types.Qwen4ShardingPlan,
-) error{ShapeMismatch}!struct { in_dim: u32, out_dim: u32 } {
-    return switch (p.proj) {
-        .q_proj => blk: {
-            if (p.in_features != H) return error.ShapeMismatch;
-            if (p.out_features < sh.qsa_q_row_off + sh.qsa_q_rows_local) return error.ShapeMismatch;
-            break :blk .{ .in_dim = H, .out_dim = sh.qsa_q_rows_local };
-        },
-        .k_proj, .v_proj => blk: {
-            if (p.in_features != H) return error.ShapeMismatch;
-            const rows_loc = sh.qsa_kv_rows_local;
-            const row_off = sh.qsa_kv_row_off;
-            if (p.out_features < row_off + rows_loc or rows_loc != sh.h_kv_local * D) return error.ShapeMismatch;
-            break :blk .{ .in_dim = H, .out_dim = rows_loc };
-        },
-        .o_proj => blk: {
-            const cols_loc = sh.qsa_o_k_slice;
-            if (p.out_features != H or p.in_features < sh.qsa_o_k_lo + cols_loc) return error.ShapeMismatch;
-            break :blk .{ .in_dim = cols_loc, .out_dim = H };
-        },
-        .in_proj_qkv => blk: {
-            if (p.in_features != H) return error.ShapeMismatch;
-            const max_end = @max(sh.gdn_q_row_off + sh.k_dim_local, @max(sh.gdn_k_row_off + sh.k_dim_local, sh.gdn_v_row_off + sh.v_dim_local));
-            if (p.out_features < max_end) return error.ShapeMismatch;
-            break :blk .{ .in_dim = H, .out_dim = sh.c_gdn_local };
-        },
-        .in_proj_z => blk: {
-            if (p.in_features != H or p.out_features < sh.gdn_z_row_off + sh.v_dim_local) return error.ShapeMismatch;
-            break :blk .{ .in_dim = H, .out_dim = sh.v_dim_local };
-        },
-        .in_proj_a, .in_proj_b => blk: {
-            if (p.in_features != H or p.out_features < sh.gdn_hv_lo + sh.h_v_local) return error.ShapeMismatch;
-            break :blk .{ .in_dim = H, .out_dim = sh.h_v_local };
-        },
-        .out_proj => blk: {
-            if (p.out_features != H or p.in_features < sh.gdn_out_k_lo + sh.v_dim_local) return error.ShapeMismatch;
-            break :blk .{ .in_dim = sh.v_dim_local, .out_dim = H };
-        },
-    };
-}
 
 const SliceView = struct { data: []const u16, owned: bool };
 
@@ -976,16 +935,16 @@ pub const SoloSpecRuntime = struct {
         var bonus_or_fix_tok: u32 = 0;
 
         if (!is_stoch) {
+            asm volatile ("lfence" ::: .{ .memory = true });
+            const p_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].verify_preds_host.host_ptr.?));
+            @memcpy(ver_preds[0..block_w], p_ptr[0..block_w]);
             if (w == 1) {
-                asm volatile ("lfence" ::: .{ .memory = true });
-                const p_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].verify_preds_host.host_ptr.?));
-                @memcpy(ver_preds[0..block_w], p_ptr[0..block_w]);
                 const cid_ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].carry_ids_host.host_ptr.?));
                 const cwt_ptr: [*]const f32 = @ptrCast(@alignCast(self.ranks[0].carry_wts_host.host_ptr.?));
                 @memcpy(ver_carry_ids[0 .. block_w * CARRY_TOPK], cid_ptr[0 .. block_w * CARRY_TOPK]);
                 @memcpy(ver_carry_wts[0 .. block_w * CARRY_TOPK], cwt_ptr[0 .. block_w * CARRY_TOPK]);
             } else {
-                try self.mergeTpPartArgmax(engine, block_w, topk, &ver_preds, &ver_carry_ids, &ver_carry_wts);
+                try self.mergeTpPartArgmax(engine, block_w, topk, null, &ver_carry_ids, &ver_carry_wts);
             }
             var acc: usize = 0;
             while (acc < k_draft) : (acc += 1) {
@@ -1104,7 +1063,7 @@ pub const SoloSpecRuntime = struct {
         engine: anytype,
         m_tokens: usize,
         topk: usize,
-        out_argmax: *[MAX_SOLOSPEC_BLOCK]u32,
+        out_argmax: ?*[MAX_SOLOSPEC_BLOCK]u32,
         out_carry_ids: ?*[MAX_SOLOSPEC_BLOCK * CARRY_TOPK]u32,
         out_carry_wts: ?*[MAX_SOLOSPEC_BLOCK * CARRY_TOPK]f32,
     ) !void {
