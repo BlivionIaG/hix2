@@ -2744,10 +2744,13 @@ pub const Qwen4Weights = struct {
         }
 
         if (offload_moe and self.expert_pager == null) {
-            const qc = try device.createQueue(dev_idx, .normal);
+            const qc: ?hal.QueueHandle = if (!device.sdmaSupported(dev_idx, .prefetch))
+                try device.createQueue(dev_idx, .normal)
+            else
+                null;
             self.q_copy = qc;
             errdefer {
-                device.destroyQueue(qc);
+                if (qc) |q_owned| device.destroyQueue(q_owned);
                 self.q_copy = null;
             }
             var ep = try expert_pager.MoeExpertPager.initFromBlobs(
@@ -3955,7 +3958,7 @@ pub fn initRankResources(
     var kv_offload_opt: ?KvOffloadMod.KvOffloadStore = null;
     if (cfg.kvOffloadEnabled() and !use_qsa_stream) {
         if (kv_pager_opt) |*kp| {
-            if (kv_q_copy == null) {
+            if (kv_q_copy == null and !device.sdmaSupported(dev_idx, .bulk)) {
                 kv_q_copy = try device.createQueue(dev_idx, .normal);
                 owns_kv_q_copy = true;
             }

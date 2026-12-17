@@ -209,6 +209,23 @@ pub const TpGroup = struct {
         }
     }
 
+    fn holdAllLinks(self: *TpGroup, ext_queues: ?[]const hal.QueueHandle) usize {
+        var held: usize = 0;
+        for (0..self.world) |r| {
+            const q = if (ext_queues) |qs| qs[r] else self.queues[r];
+            self.device.linkHold(q, true) catch break;
+            held += 1;
+        }
+        return held;
+    }
+
+    fn releaseAllLinks(self: *TpGroup, ext_queues: ?[]const hal.QueueHandle, count: usize) void {
+        for (0..count) |r| {
+            const q = if (ext_queues) |qs| qs[r] else self.queues[r];
+            self.device.linkHold(q, false) catch {};
+        }
+    }
+
     /// Submits FP16/FP32 P2P all-reduce on all `W` queues BEFORE waiting on any rank!
     fn submitAllReduceTyped(
         self: *TpGroup,
@@ -227,6 +244,9 @@ pub const TpGroup = struct {
         while (off < n_elems) {
             const chunk = @min(max_chunk_elems, n_elems - off);
             const nblocks = pickBlocks(chunk * elem_bytes, self.world);
+            const held_n = self.holdAllLinks(ext_queues);
+            var released = false;
+            errdefer if (!released) self.releaseAllLinks(ext_queues, held_n);
             for (0..self.world) |r| {
                 const q = if (ext_queues) |qs| qs[r] else self.queues[r];
                 const sig: ?*hal.Signal = if (sync_host) (if (ext_sigs) |ss| &ss[r] else &self.sigs[r]) else null;
@@ -251,6 +271,8 @@ pub const TpGroup = struct {
                 };
                 try self.device.submitKernelEx(q, kern, .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, opts);
             }
+            self.releaseAllLinks(ext_queues, held_n);
+            released = true;
             if (sync_host) {
                 for (0..self.world) |r| {
                     const q = if (ext_queues) |qs| qs[r] else self.queues[r];
@@ -319,6 +341,9 @@ pub const TpGroup = struct {
         sync_host: bool,
     ) !void {
         const nblocks = pickBlocks(chunk_elems * 2, self.world);
+        const held_n = self.holdAllLinks(ext_queues);
+        var released = false;
+        errdefer if (!released) self.releaseAllLinks(ext_queues, held_n);
         for (0..self.world) |r| {
             const q = if (ext_queues) |qs| qs[r] else self.queues[r];
             const sig: ?*hal.Signal = if (sync_host) (if (ext_sigs) |ss| &ss[r] else &self.sigs[r]) else null;
@@ -339,6 +364,8 @@ pub const TpGroup = struct {
             };
             try self.device.submitKernelEx(q, self.ag_f16[r], .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, opts);
         }
+        self.releaseAllLinks(ext_queues, held_n);
+        released = true;
         if (sync_host) {
             for (0..self.world) |r| {
                 const q = if (ext_queues) |qs| qs[r] else self.queues[r];
@@ -469,6 +496,9 @@ pub const TpGroup = struct {
     ) !void {
         if (self.world <= 1) return;
         const nblocks = pickArgmaxBlocks(n_rows);
+        const held_n = self.holdAllLinks(ext_queues);
+        var released = false;
+        errdefer if (!released) self.releaseAllLinks(ext_queues, held_n);
         for (0..self.world) |r| {
             const q = if (ext_queues) |qs| qs[r] else self.queues[r];
             const sig: ?*hal.Signal = if (ext_sigs) |ss| &ss[r] else if (sync_host) &self.sigs[r] else null;
@@ -490,6 +520,8 @@ pub const TpGroup = struct {
             };
             try self.device.submitKernelEx(q, self.argmax_f32[r], .{ nblocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), sig, opts);
         }
+        self.releaseAllLinks(ext_queues, held_n);
+        released = true;
         if (sync_host) {
             for (0..self.world) |r| {
                 const q = if (ext_queues) |qs| qs[r] else self.queues[r];
