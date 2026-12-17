@@ -593,8 +593,14 @@ const FitqCtx = struct {
         };
     }
 
-    fn uploadMatrix(self: *FitqCtx, name: []const u8, shard: QuantBlobShard) !types.V5WeightHandle {
+    fn uploadMatrix(self: *FitqCtx, name: []const u8, exp_rows: u32, exp_cols: u32, exact_rows: bool, shard: QuantBlobShard) !types.V5WeightHandle {
         const rec = try self.ff.requireRecord(name);
+        if (rec.shape.len != 2 or rec.shape[1] != exp_cols) return error.InvalidFitqShape;
+        if (exact_rows) {
+            if (rec.shape[0] != exp_rows) return error.InvalidFitqShape;
+        } else {
+            if (rec.shape[0] < exp_rows) return error.InvalidFitqShape;
+        }
         const d0 = try self.buildSingleMatrixDesc(rec, shard);
         const descs_sl = try self.uploadSlice(std.mem.asBytes(&d0), 64);
         return .{
@@ -631,6 +637,8 @@ const FitqCtx = struct {
         }
         const host_descs = try self.allocator.alloc(abi.Hix2FitqDesc, exp_count);
         defer self.allocator.free(host_descs);
+        const exp_exp_r: u64 = if (is_w13) 2 * @as(u64, self.mc.intermediate_size) else @as(u64, self.mc.hidden_size);
+        const exp_exp_c: u64 = if (is_w13) @as(u64, self.mc.hidden_size) else @as(u64, self.mc.intermediate_size);
         var code_mask: u8 = 0;
         var has_out_rot: bool = false;
         var name_buf: [256]u8 = undefined;
@@ -641,6 +649,7 @@ const FitqCtx = struct {
             else
                 try std.fmt.bufPrint(&name_buf, "{s}{d}.{s}.{d}.down", .{ self.ff.names.layers, layer_idx, self.ff.names.experts, eid });
             const rec = try self.ff.requireRecord(ename);
+            if (rec.shape.len != 2 or rec.shape[0] != exp_exp_r or rec.shape[1] != exp_exp_c) return error.InvalidFitqShape;
             const df = try self.buildSingleMatrixDesc(rec, shard);
             if (is_w13 and i > 0 and (df.rot_in != host_descs[0].rot_in or df.sign_in_va != host_descs[0].sign_in_va)) {
                 std.log.err("fitq layer {d} w13 expert {d} has mismatched rot_in/sign_in ({d}/{x} vs {d}/{x})", .{
@@ -720,7 +729,16 @@ fn estimateFitqArenaBytes(ff: *const fitq.FitqFile, mc: *const model_config.Mode
     for (ff.records) |rec| {
         if (rec.is_unknown or ff.isMtpRecord(&rec)) continue;
         if (rec.role == .vision or rec.role == .table) continue;
-        for (rec.parts) |p| payload_sum += p.span.nbytes;
+        var rec_bytes: u64 = 0;
+        for (rec.parts) |p| rec_bytes += p.span.nbytes;
+        if (rec.payload == .@"packed" and rec.shape.len == 2 and
+            (rec.payload.@"packed".rot_in > 4096 or (tp_world > 1 and !sh.moe_ep and rec.role == .moe)))
+        {
+            const exp_bytes = rec.shape[0] * rec.shape[1] + rec.shape[0] * 4;
+            payload_sum += @max(rec_bytes, exp_bytes);
+        } else {
+            payload_sum += rec_bytes;
+        }
         if (rec.payload == .@"packed" or rec.payload == .plain8 or (rec.payload == .exact and rec.shape.len == 2)) {
             row_scale_f32_extra += @intCast(rec.shape[0] * 4);
             n_matrices += 1;
@@ -730,7 +748,6 @@ fn estimateFitqArenaBytes(ff: *const fitq.FitqFile, mc: *const model_config.Mode
     const base_tp = (payload_sum + row_scale_f32_extra) / w + payload_sum / 4;
     const hc_bytes = @as(u64, mc.num_hidden_layers) * 2 * @as(u64, mc.hc_count) * @as(u64, mc.hidden_size) * @as(u64, mc.hc_lowrank) * 4;
     const emb_extra = @as(u64, mc.vocab_size) * @as(u64, mc.hidden_size) + @as(u64, mc.vocab_size) * 4;
-    _ = sh;
     return base_tp + hc_bytes + emb_extra + n_matrices * 256 + 128 * 1024 * 1024;
 }
 
@@ -916,11 +933,12 @@ pub fn initFromFitqShardedEx(
     const final_hc_down = (try ctx.uploadHcProjectionWithI8(.down, f_down_name, false)).f16_slice;
     const final_hc_up = (try ctx.uploadHcProjectionWithI8(.up, f_up_name, false)).f16_slice;
 
-    const lm_head = try ctx.uploadMatrix(ff.names.head, .{
+    const lm_head = try ctx.uploadMatrix(ff.names.head, mc.vocab_size, mc.hidden_size, false, .{
         .row_shard = .{ .row_lo = sh.lm_block_lo * 64, .row_count = sh.vocab_local },
     });
 
     var num_ple_layers: usize = 0;
+    var ple_total_bytes: u64 = 0;
     var num_gdn_layers: usize = 0;
     var num_qsa_layers: usize = 0;
     var loaded_layers: usize = 0;
@@ -952,6 +970,10 @@ pub fn initFromFitqShardedEx(
             const vszs = try ctx.decodeExactI64Alloc(try ctx.layerName(&nbuf, l, "ple.ple_embedding.ngram_heads_vocab_sizes"));
             errdefer if (!ple_owned) allocator.free(vszs);
 
+            if (offs.len == 0 or vszs.len != offs.len) return error.InvalidFitqShape;
+            for (vszs) |vs| {
+                if (vs <= 0) return error.InvalidFitqShape;
+            }
             const head_dim: u32 = if (mults.len > 0) mc.ple_embed_dim / @as(u32, @intCast(offs.len)) else 128;
             const spec = ngram.computeTableSpec(vszs, @intCast(n_parts), mc.make_ngram_vocab_size_divisible_by, head_dim);
 
@@ -973,6 +995,7 @@ pub fn initFromFitqShardedEx(
                 for (0..n_parts) |s| {
                     const sname = try std.fmt.bufPrint(&nbuf, "{s}{d}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ ff.names.layers, l, s });
                     const srec = try ff.requireRecord(sname);
+                    if (srec.shape.len != 2 or srec.shape[0] == 0 or srec.shape[1] != head_dim) return error.InvalidFitqShape;
                     const rows: usize = @intCast(srec.shape[0]);
                     const i8_buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), rows * head_dim);
                     errdefer allocator.free(i8_buf);
@@ -1004,6 +1027,7 @@ pub fn initFromFitqShardedEx(
                     i8_allocs[s] = i8_buf;
                     sc_allocs[s] = sc_buf;
                     loaded_sh = s + 1;
+                    ple_total_bytes += i8_buf.len + sc_buf.len;
                     views[s] = .{
                         .rows = rows,
                         .row_i8 = @as([*]const i8, @ptrCast(i8_buf.ptr))[0..i8_buf.len],
@@ -1057,6 +1081,8 @@ pub fn initFromFitqShardedEx(
         };
 
         if (!mc.isFullAttnLayer(@intCast(l))) {
+            const gdn_k_dim = mc.linear_num_key_heads * mc.linear_key_head_dim;
+            const gdn_v_dim = mc.linear_num_value_heads * mc.linear_value_head_dim;
             const qkv_ranges = [_]QuantBlobShard.RowRange{
                 .{ .row_start = sh.gdn_q_row_off, .row_count = sh.k_dim_local },
                 .{ .row_start = sh.gdn_k_row_off, .row_count = sh.k_dim_local },
@@ -1065,9 +1091,9 @@ pub fn initFromFitqShardedEx(
             const hv_off: usize = sh.gdn_hv_lo;
             const hv_loc: usize = sh.h_v_local;
             lw.attn = .{ .gdn = .{
-                .qkv = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "linear_attn.in_proj_qkv.weight"), .{ .row_ranges = &qkv_ranges }),
-                .z = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "linear_attn.in_proj_z.weight"), .{ .row_shard = .{ .row_lo = sh.gdn_z_row_off, .row_count = sh.v_dim_local } }),
-                .out = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "linear_attn.out_proj.weight"), .{ .k_shard = .{ .k_lo = sh.gdn_out_k_lo, .k_slice = sh.v_dim_local } }),
+                .qkv = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "linear_attn.in_proj_qkv.weight"), 2 * gdn_k_dim + gdn_v_dim, mc.hidden_size, true, .{ .row_ranges = &qkv_ranges }),
+                .z = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "linear_attn.in_proj_z.weight"), gdn_v_dim, mc.hidden_size, true, .{ .row_shard = .{ .row_lo = sh.gdn_z_row_off, .row_count = sh.v_dim_local } }),
+                .out = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "linear_attn.out_proj.weight"), mc.hidden_size, gdn_v_dim, true, .{ .k_shard = .{ .k_lo = sh.gdn_out_k_lo, .k_slice = sh.v_dim_local } }),
                 .in_proj_a = try ctx.decodeVectorToF16Slice(try ctx.layerName(&nbuf, l, "linear_attn.in_proj_a.weight"), hv_off * H, hv_loc * H),
                 .in_proj_b = try ctx.decodeVectorToF16Slice(try ctx.layerName(&nbuf, l, "linear_attn.in_proj_b.weight"), hv_off * H, hv_loc * H),
                 .conv1d = try ctx.uploadGdnConv1dShard(try ctx.layerName(&nbuf, l, "linear_attn.conv1d.weight"), mc.linear_conv_kernel_dim),
@@ -1078,17 +1104,20 @@ pub fn initFromFitqShardedEx(
             lw.sub_idx = num_gdn_layers;
             num_gdn_layers += 1;
         } else {
+            const qsa_q_rows = 2 * mc.num_attention_heads * mc.head_dim;
+            const qsa_kv_rows = mc.num_key_value_heads * mc.head_dim;
+            const qsa_o_cols = mc.num_attention_heads * mc.head_dim;
             lw.attn = .{ .qsa = .{
-                .q = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "self_attn.q_proj.weight"), .{ .row_shard = .{ .row_lo = sh.qsa_q_row_off, .row_count = sh.qsa_q_rows_local } }),
+                .q = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "self_attn.q_proj.weight"), qsa_q_rows, mc.hidden_size, true, .{ .row_shard = .{ .row_lo = sh.qsa_q_row_off, .row_count = sh.qsa_q_rows_local } }),
                 .k = if (sh.shard_qsa_kv)
-                    try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "self_attn.k_proj.weight"), .{ .row_shard = .{ .row_lo = sh.qsa_kv_row_off, .row_count = sh.qsa_kv_rows_local } })
+                    try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "self_attn.k_proj.weight"), qsa_kv_rows, mc.hidden_size, true, .{ .row_shard = .{ .row_lo = sh.qsa_kv_row_off, .row_count = sh.qsa_kv_rows_local } })
                 else
-                    try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "self_attn.k_proj.weight"), .full),
+                    try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "self_attn.k_proj.weight"), qsa_kv_rows, mc.hidden_size, true, .full),
                 .v = if (sh.shard_qsa_kv)
-                    try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "self_attn.v_proj.weight"), .{ .row_shard = .{ .row_lo = sh.qsa_kv_row_off, .row_count = sh.qsa_kv_rows_local } })
+                    try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "self_attn.v_proj.weight"), qsa_kv_rows, mc.hidden_size, true, .{ .row_shard = .{ .row_lo = sh.qsa_kv_row_off, .row_count = sh.qsa_kv_rows_local } })
                 else
-                    try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "self_attn.v_proj.weight"), .full),
-                .o = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "self_attn.o_proj.weight"), .{ .k_shard = .{ .k_lo = sh.qsa_o_k_lo, .k_slice = sh.qsa_o_k_slice } }),
+                    try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "self_attn.v_proj.weight"), qsa_kv_rows, mc.hidden_size, true, .full),
+                .o = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "self_attn.o_proj.weight"), mc.hidden_size, qsa_o_cols, true, .{ .k_shard = .{ .k_lo = sh.qsa_o_k_lo, .k_slice = sh.qsa_o_k_slice } }),
                 .q_norm = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "self_attn.q_norm.weight")),
                 .k_norm = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "self_attn.k_norm.weight")),
                 .idx_qk = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "self_attn.indexer.index_qk_proj.weight")),
@@ -1115,9 +1144,9 @@ pub fn initFromFitqShardedEx(
             .sh_gate_w = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "mlp.shared_expert_gate.weight")),
             .w13 = try ctx.uploadExperts(l, true, w13_shard),
             .w2 = try ctx.uploadExperts(l, false, w2_shard),
-            .sh_gate = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "mlp.shared_expert.gate_proj.weight"), .{ .row_shard = .{ .row_lo = sh_sh.off, .row_count = sh_sh.len } }),
-            .sh_up = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "mlp.shared_expert.up_proj.weight"), .{ .row_shard = .{ .row_lo = sh_sh.off, .row_count = sh_sh.len } }),
-            .sh_down = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "mlp.shared_expert.down_proj.weight"), .{ .k_shard = .{ .k_lo = sh_sh.off, .k_slice = sh_sh.len } }),
+            .sh_gate = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "mlp.shared_expert.gate_proj.weight"), mc.shared_expert_intermediate_size, mc.hidden_size, true, .{ .row_shard = .{ .row_lo = sh_sh.off, .row_count = sh_sh.len } }),
+            .sh_up = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "mlp.shared_expert.up_proj.weight"), mc.shared_expert_intermediate_size, mc.hidden_size, true, .{ .row_shard = .{ .row_lo = sh_sh.off, .row_count = sh_sh.len } }),
+            .sh_down = try ctx.uploadMatrix(try ctx.layerName(&nbuf, l, "mlp.shared_expert.down_proj.weight"), mc.hidden_size, mc.shared_expert_intermediate_size, true, .{ .k_shard = .{ .k_lo = sh_sh.off, .k_slice = sh_sh.len } }),
             .inter_local = moe_sh.len,
             .w13_part_off = moe_sh.off,
             .sh_inter_local = sh_sh.len,
@@ -1147,7 +1176,7 @@ pub fn initFromFitqShardedEx(
             .rank_total_ns = tot_ns,
         },
         .ple_storage = .ram,
-        .ple_total_bytes = 0,
+        .ple_total_bytes = ple_total_bytes,
         .weights_arena = weights_arena,
         .is_real_weights = num_layers >= 40,
         .has_vision = false,

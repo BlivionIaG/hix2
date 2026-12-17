@@ -248,9 +248,10 @@ fn prepareDirPack(
     errdefer allocator.free(pack_path);
 
     const has_existing_pack = !is_fitq_file and !is_gguf_file and canOpenPack(allocator, pack_path);
+    const is_gguf_source = is_gguf_file or (!has_hf and qwen4_pack_gguf.isGgufSourcePath(allocator, dir_path));
     const dir_fitq_path: ?[]u8 = if (is_fitq_file)
         try allocator.dupe(u8, dir_path)
-    else if (!is_gguf_file and !has_hf and !has_existing_pack)
+    else if (!is_gguf_source and !has_hf and !has_existing_pack)
         try fitq.findUniqueFitqFile(allocator, io, effective_dir)
     else
         null;
@@ -270,7 +271,13 @@ fn prepareDirPack(
             });
             defer ff.deinit();
             if (ff.model_config_json) |cfg_json| {
-                const mc_emb = try model_config.parseConfigJson(allocator, cfg_json);
+                var mc_emb = try model_config.parseConfigJson(allocator, cfg_json);
+                const gen_path = try std.fmt.allocPrint(allocator, "{s}/generation_config.json", .{std.mem.trimEnd(u8, effective_dir, "/")});
+                defer allocator.free(gen_path);
+                if (std.Io.Dir.cwd().readFileAlloc(io, gen_path, allocator, .limited(4 * 1024 * 1024))) |gen_bytes| {
+                    defer allocator.free(gen_bytes);
+                    mc_emb.applyGenerationConfigJson(allocator, gen_bytes);
+                } else |_| {}
                 try mc_emb.validateKernelSupport();
                 break :blk_emb mc_emb;
             }
@@ -295,21 +302,23 @@ fn prepareDirPack(
                 }
             }
         }
+        const served_name = try allocator.dupe(u8, opts.served_model_name_override orelse default_served_name);
+        errdefer allocator.free(served_name);
+        const snap_dir_dup = try allocator.dupe(u8, effective_dir);
+        errdefer allocator.free(snap_dir_dup);
         allocator.free(pack_path);
         return .{
             .allocator = allocator,
             .pack_path = fitq_path,
             .tokenizer_path = tok_fitq,
-            .served_model_name = try allocator.dupe(u8, opts.served_model_name_override orelse default_served_name),
+            .served_model_name = served_name,
             .config = cfg_fitq,
             .eos_token_id = cfg_fitq.eos_token_id,
-            .snapshot_dir = try allocator.dupe(u8, effective_dir),
+            .snapshot_dir = snap_dir_dup,
             .from_cache = true,
             .packed_now = false,
         };
     }
-
-    const is_gguf_source = is_gguf_file or (!has_hf and qwen4_pack_gguf.isGgufSourcePath(allocator, dir_path));
 
     const cache_hit = if (is_gguf_source)
         cachedGgufPackMatchesSource(allocator, pack_path, dir_path)
