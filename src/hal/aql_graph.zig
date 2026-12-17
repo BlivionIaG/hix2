@@ -454,7 +454,7 @@ pub fn SplitGraphCache(comptime Key: type, comptime max_plans: usize, comptime s
 
             pub fn hasPackets(self: *const Plan, seg_idx: usize) bool {
                 if (seg_idx >= self.segs.len) return false;
-                if (self.segs[seg_idx]) |*g| return g.packets.items.len > 0;
+                if (self.segs[seg_idx]) |*g| return g.packets.items.len > 0 or g.fallback_ops.items.len > 0;
                 return false;
             }
 
@@ -1187,6 +1187,13 @@ test "MultiRankCapture and SplitGraphCache manage capture, patch, eviction, and 
 
         sc.invalidate(p1);
         try std.testing.expect(!p1.hasPackets(0));
+
+        // Segment with fallback_ops only (HIP / CPU HAL) must also report hasPackets == true.
+        const g1 = try Split.ensureSegGraph(p1, 1, std.testing.allocator, dev);
+        try g1.fallback_ops.append(std.testing.allocator, .{ .copy = .{ .dst_va = 0, .src_va = 0, .nbytes = 0 } });
+        try std.testing.expect(p1.hasPackets(1));
+        sc.invalidate(p1);
+        try std.testing.expect(!p1.hasPackets(1));
     }
 
     // Sampling patch kinds (.temp_f32, .top_p_f32, .top_k_u32) update kernarg bytes accurately.

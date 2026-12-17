@@ -6824,14 +6824,15 @@ fn forwardBatchImpl(
         }
     }
 
+    const patch_len: usize = if (can_use_graph) items.len else 0;
     const patch_data = CapturePatchData{
-        .pos = pos_arr[0..items.len],
-        .tok_len = tok_len_arr[0..items.len],
-        .rand = rand_arr[0..items.len],
-        .temp = temp_arr[0..items.len],
-        .top_p = top_p_arr[0..items.len],
-        .top_k = top_k_arr[0..items.len],
-        .rope_delta = rope_delta_arr[0..items.len],
+        .pos = pos_arr[0..patch_len],
+        .tok_len = tok_len_arr[0..patch_len],
+        .rand = rand_arr[0..patch_len],
+        .temp = temp_arr[0..patch_len],
+        .top_p = top_p_arr[0..patch_len],
+        .top_k = top_k_arr[0..patch_len],
+        .rope_delta = rope_delta_arr[0..patch_len],
         .ple_async_active = ple_async_active,
         .ple_buf_used = ple_buf_used,
         .ple_e_stride = ple_e_stride,

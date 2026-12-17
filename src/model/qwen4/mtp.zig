@@ -1316,14 +1316,12 @@ pub const MtpRuntime = struct {
         tp_entries: *[abi.HIX2_TP_MAX_WORLD]*MtpGraphCache.Entry,
         pos_arr: []const u32,
         len_arr: []const u32,
-        rope_delta_arr: []const i32,
         pass_rk_sig: bool,
     ) !void {
         const ctx = aql_graph.PatchContext{
             .pos_per_seq = pos_arr,
             .tok_len_per_seq = len_arr,
             .rand_per_seq = &.{},
-            .rope_delta_per_seq = rope_delta_arr,
         };
         for (0..w) |r| {
             const rk = engine.rankAt(r);
@@ -1354,7 +1352,6 @@ pub const MtpRuntime = struct {
         toff: u64,
         len_i: u32,
         pos_start: u32,
-        rope_delta: i32,
         m_tot: u32,
         qsa_kv_va: u64,
         qsa_kv_res_va: u64,
@@ -1402,23 +1399,17 @@ pub const MtpRuntime = struct {
             .eps = mc.rms_norm_eps,
             .mrope_pos_va = 0,
             .mrope_len = 0,
-            .rope_delta = rope_delta,
+            .rope_delta = 0,
         };
         if (len_i > 4 and !capturing and i_h == 4 and i_d == 128) {
             try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep_prefill, .{ len_i, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, prep_opts);
         } else {
             try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_prep, .{ len_i, i_h + 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, prep_opts);
-            if (graph) |gc| {
-                try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
-                try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "rope_delta"), .rope_delta_i32);
-            }
+            if (graph) |gc| try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
         }
         if (!(len_i > 4 and !capturing and ((pos_start + len_i) % i_comp) == 0)) {
             try engine.device.submitKernelEx(rk.q, rk.k.qsa_idx_ring_commit, .{ 1, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ipa), null, q_par);
-            if (graph) |gc| {
-                try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
-                try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "rope_delta"), .rope_delta_i32);
-            }
+            if (graph) |gc| try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxPrepArgs, "pos_start"), .pos_u32);
         }
 
         const qpa = abi.Hix2Qwen4QsaPrepArgs{
@@ -1443,17 +1434,14 @@ pub const MtpRuntime = struct {
             .kv_mode = @backingInt(engine.cfg.kv_mode),
             .mrope_pos_va = 0,
             .mrope_len = 0,
-            .rope_delta = rope_delta,
+            .rope_delta = 0,
             .kv_host_pool_va = qsa_host_kv_va,
             .kv_res_va = qsa_kv_res_va,
             .kv_stream_blocks = qsa_stream_blocks,
             .kv_stream_slots = qsa_stream_slots,
         };
         try engine.device.submitKernelEx(rk.q, rk.k.qsa_prep, .{ len_i, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, q_par);
-        if (graph) |gc| {
-            try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "pos_start"), .pos_u32);
-            try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "rope_delta"), .rope_delta_i32);
-        }
+        if (graph) |gc| try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "pos_start"), .pos_u32);
 
         const seq_len_total: u32 = pos_start + len_i;
         if (!kv_only_prefill and seq_len_total > eff_budget) {
@@ -1742,7 +1730,6 @@ pub const MtpRuntime = struct {
         var any_stoch = false;
         var pos_step_arr: [256]u32 = undefined;
         var len_step_arr: [256]u32 = undefined;
-        var rope_delta_step_arr: [256]i32 = @splat(0);
         var slot_step_arr: [256]usize = undefined;
         var end_step_arr: [256]usize = undefined;
         std.debug.assert(items.len <= pos_step_arr.len);
@@ -1751,7 +1738,6 @@ pub const MtpRuntime = struct {
             m_tot += @intCast(it.tokens.len);
             pos_step_arr[bi] = it.pos_start;
             len_step_arr[bi] = @intCast(it.tokens.len);
-            if (it.sl_idx < engine.slots.len) rope_delta_step_arr[bi] = engine.slots[it.sl_idx].rope_delta;
             slot_step_arr[bi] = it.sl_idx;
             end_step_arr[bi] = it.pos_start + @as(u32, @intCast(it.tokens.len));
             if (it.do_sample) {
@@ -2028,7 +2014,6 @@ pub const MtpRuntime = struct {
                     .pos_per_seq = pos_step_arr[0..items.len],
                     .tok_len_per_seq = len_step_arr[0..items.len],
                     .rand_per_seq = &.{},
-                    .rope_delta_per_seq = rope_delta_step_arr[0..items.len],
                 };
                 const need_sig = (!need_logits) or all_mtp_staged;
                 for (0..w) |r| {
@@ -2153,7 +2138,6 @@ pub const MtpRuntime = struct {
                         toff,
                         len_i,
                         it.pos_start,
-                        rope_delta_step_arr[bi],
                         m_tot,
                         qsa_kv_va,
                         qsa_kv_res_va,
@@ -2335,7 +2319,7 @@ pub const MtpRuntime = struct {
 
                 if (n_sample == 0) {
                     if (active_capture) {
-                        try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], rope_delta_step_arr[0..items.len], true);
+                        try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true);
                     }
                 } else if (all_q4_lm) {
                     if (w == 1) {
@@ -2344,7 +2328,7 @@ pub const MtpRuntime = struct {
                         const out_tok_va = if (rr.out_tok_host.host_ptr != null) rr.out_tok_host.va else engine.stepOutTokVa(0, rk);
                         try submitMtpQ4LmArgmax(engine, rk, rr, out_tok_va, 0);
                         if (active_capture) {
-                            try finishMtpCapturedGraphs(engine, 1, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], rope_delta_step_arr[0..items.len], true);
+                            try finishMtpCapturedGraphs(engine, 1, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true);
                         } else {
                             try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
                         }
@@ -2366,7 +2350,7 @@ pub const MtpRuntime = struct {
                         }
                         if (active_capture) {
                             try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], 1, engine.tp_queues[0..w], null);
-                            try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], rope_delta_step_arr[0..items.len], true);
+                            try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true);
                         } else {
                             try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], 1, engine.tp_queues[0..w], tp_sigs_val[0..w]);
                         }
@@ -2379,7 +2363,7 @@ pub const MtpRuntime = struct {
                         const out_tok_base_va = if (use_pinned_out) rr.out_tok_host.va else engine.stepOutTokVa(0, rk);
                         try submitMtpSoftcapArgmax(engine, rk, rk.scratch.logits.va, rk.scratch.argmax_part_val.va, rk.scratch.argmax_part_idx.va, out_tok_base_va, null, vocab_size, mc.final_logit_softcapping, n_sample, q_pipe, q_par);
                         if (active_capture) {
-                            try finishMtpCapturedGraphs(engine, 1, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], rope_delta_step_arr[0..items.len], true);
+                            try finishMtpCapturedGraphs(engine, 1, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true);
                         } else {
                             try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
                         }
@@ -2402,7 +2386,7 @@ pub const MtpRuntime = struct {
                         }
                         if (active_capture) {
                             try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], @intCast(n_sample), engine.tp_queues[0..w], null);
-                            try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], rope_delta_step_arr[0..items.len], true);
+                            try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], true);
                         } else {
                             try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], @intCast(n_sample), engine.tp_queues[0..w], tp_sigs_val[0..w]);
                         }
@@ -2417,7 +2401,7 @@ pub const MtpRuntime = struct {
                         }
                     }
                     if (active_capture) {
-                        try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], rope_delta_step_arr[0..items.len], all_mtp_staged);
+                        try finishMtpCapturedGraphs(engine, w, &active_capture, &tp_capturing, &tp_entries, pos_step_arr[0..items.len], len_step_arr[0..items.len], all_mtp_staged);
                     }
                 }
             }
@@ -3160,7 +3144,6 @@ pub const MtpRuntime = struct {
     ) !bool {
         if (tokens.len == 0 or tokens.len > MAX_VERIFY_ROWS) return false;
         if (next_k <= 1 or next_k > MAX_MTP_DRAFT or out_toks.len < next_k) return false;
-        if (engine.slots[sl_idx].rope_delta != 0) return false;
         const w: usize = @intCast(engine.tp_world);
         if (target_s_vas.len < w) return false;
         const mc = &engine.w.mc;
@@ -3246,7 +3229,6 @@ pub const MtpRuntime = struct {
         out_tok: *u32,
     ) !bool {
         if (tokens.len == 0 or tokens.len > MAX_VERIFY_ROWS) return false;
-        if (engine.slots[sl_idx].rope_delta != 0) return false;
         const w: usize = @intCast(engine.tp_world);
         if (target_s_vas.len < w) return false;
         const mc = &engine.w.mc;
@@ -3355,7 +3337,7 @@ pub const MtpRuntime = struct {
         }
 
         const rk0_g = engine.rankAt(0);
-        if (all_q4_lm and engine.slots[sl_idx].rope_delta == 0 and (try self.supportsMtpDraftMega(engine))) {
+        if (all_q4_lm and (try self.supportsMtpDraftMega(engine))) {
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 const rr = &self.ranks[r];
@@ -3489,12 +3471,10 @@ pub const MtpRuntime = struct {
             caches_g[r] = &self.ranks[r].chain_graph_cache;
             dev_idxs_g[r] = engine.rankAt(r).dev_idx;
         }
-        var rope_delta_chain: [MAX_MTP_DRAFT]i32 = @splat(engine.slots[sl_idx].rope_delta);
         const chain_patch_ctx = aql_graph.PatchContext{
             .pos_per_seq = pos_arr[0..n_steps],
             .tok_len_per_seq = len_arr[0..n_steps],
             .rand_per_seq = rand_arr[0..n_steps],
-            .rope_delta_per_seq = rope_delta_chain[0..n_steps],
         };
         var chain_ctxs: [abi.HIX2_TP_MAX_WORLD]aql_graph.PatchContext = undefined;
         for (0..w) |r| chain_ctxs[r] = chain_patch_ctx;
@@ -3559,7 +3539,6 @@ pub const MtpRuntime = struct {
                         0,
                         1,
                         pos_s,
-                        engine.slots[sl_idx].rope_delta,
                         1,
                         qsa_kv_va,
                         0,
