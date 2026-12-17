@@ -295,6 +295,59 @@ const FitqCtx = struct {
         return d5;
     }
 
+    fn encodeF32SliceToPlain8Desc(
+        self: *FitqCtx,
+        full_f32: []const f32,
+        k_full: u32,
+        row_ranges: []const QuantBlobShard.RowRange,
+        r_out: u32,
+        k_lo: u32,
+        k_out: u32,
+    ) !abi.Hix2FitqDesc {
+        if ((r_out % TILE_HW) != 0 or (k_out % TILE_HW) != 0) return error.InvalidFitqShape;
+        const n_elem: usize = @as(usize, r_out) * k_out;
+        const q_u8 = try self.allocator.alloc(u8, n_elem);
+        defer self.allocator.free(q_u8);
+        const eff_sc = try self.allocator.alloc(f32, r_out);
+        defer self.allocator.free(eff_sc);
+
+        var row_dst: usize = 0;
+        for (row_ranges) |rg| {
+            for (0..rg.row_count) |ri| {
+                const r_src = rg.row_start + ri;
+                const src_row = full_f32[@as(usize, r_src) * k_full + k_lo ..][0..k_out];
+                var amax: f32 = 0.0;
+                for (src_row) |v| amax = @max(amax, @abs(v));
+                const sc: f32 = if (amax > 0.0) amax / 127.0 else 0.0;
+                const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+                eff_sc[row_dst] = sc;
+                const dst_row = q_u8[row_dst * k_out ..][0..k_out];
+                for (src_row, 0..) |v, c| {
+                    const q_i = @as(i32, @intFromFloat(@round(v * inv)));
+                    const clamped: i8 = @intCast(std.math.clamp(q_i, -127, 127));
+                    dst_row[c] = @as(u8, @bitCast(clamped)) ^ 0x80;
+                }
+                row_dst += 1;
+            }
+        }
+
+        const q_sl = try self.uploadSlice(q_u8, 64);
+        const eff_sl = try self.uploadSlice(std.mem.sliceAsBytes(eff_sc), 64);
+        return .{
+            .qdata_va = q_sl.va,
+            .eff_scale_va = eff_sl.va,
+            .sign_in_va = 0,
+            .out_signs_va = 0,
+            .r_total = r_out,
+            .k_cols = k_out,
+            .code = abi.HIX2_FITQ_CODE_PLAIN8,
+            .rot_in = 1,
+            .rot_out = 1,
+            .flags = 0,
+            .pad = .{ 0, 0 },
+        };
+    }
+
     fn buildSingleMatrixDesc(
         self: *FitqCtx,
         rec: *const fitq.TensorRecord,
@@ -303,43 +356,6 @@ const FitqCtx = struct {
         if (rec.shape.len != 2) return error.InvalidFitqShape;
         const n_full: u32 = @intCast(rec.shape[0]);
         const k_full: u32 = @intCast(rec.shape[1]);
-
-        var code_id: u32 = undefined;
-        var w_words: usize = 0;
-        var unit: f32 = 1.0;
-        var rot_in: u32 = 1;
-        var rot_out: u32 = 1;
-        var sign_in_name: ?[]const u8 = null;
-        var s_row_span: fitq.PartSpan = undefined;
-        var out_signs_span: ?fitq.PartSpan = null;
-        var data_span: fitq.PartSpan = undefined;
-
-        switch (rec.payload) {
-            .@"packed" => |pk| {
-                code_id = codeToAbiId(pk.code);
-                w_words = pk.code.spec().w;
-                unit = pk.unit;
-                rot_in = pk.rot_in;
-                rot_out = pk.rot_out;
-                sign_in_name = pk.sign_in;
-                s_row_span = pk.s_row;
-                out_signs_span = pk.out_signs;
-                data_span = pk.streams;
-            },
-            .plain8 => |p8| {
-                code_id = abi.HIX2_FITQ_CODE_PLAIN8;
-                unit = 1.0;
-                rot_in = p8.rot_in;
-                rot_out = p8.rot_out;
-                sign_in_name = p8.sign_in;
-                s_row_span = p8.s_row;
-                out_signs_span = p8.out_signs;
-                data_span = p8.u8_part;
-            },
-            else => return error.UnsupportedFitqMatrixKind,
-        }
-
-        if (rot_in > 4096 or rot_out > 128) return error.UnsupportedFitqRotationBlock;
 
         var row_ranges_buf: [8]QuantBlobShard.RowRange = undefined;
         var row_ranges: []const QuantBlobShard.RowRange = &.{};
@@ -393,12 +409,57 @@ const FitqCtx = struct {
             },
         }
 
-        if (rot_out > 1) {
+        var code_id: u32 = undefined;
+        var w_words: usize = 0;
+        var unit: f32 = 1.0;
+        var rot_in: u32 = 1;
+        var rot_out: u32 = 1;
+        var sign_in_name: ?[]const u8 = null;
+        var s_row_span: fitq.PartSpan = undefined;
+        var out_signs_span: ?fitq.PartSpan = null;
+        var data_span: fitq.PartSpan = undefined;
+
+        switch (rec.payload) {
+            .exact => {
+                const full_f32 = try self.ff.decodeMatrixToF32(self.allocator, rec.name);
+                defer self.allocator.free(full_f32);
+                return try self.encodeF32SliceToPlain8Desc(full_f32, k_full, row_ranges, r_out, k_lo, k_out);
+            },
+            .@"packed" => |pk| {
+                code_id = codeToAbiId(pk.code);
+                w_words = pk.code.spec().w;
+                unit = pk.unit;
+                rot_in = pk.rot_in;
+                rot_out = pk.rot_out;
+                sign_in_name = pk.sign_in;
+                s_row_span = pk.s_row;
+                out_signs_span = pk.out_signs;
+                data_span = pk.streams;
+            },
+            .plain8 => |p8| {
+                code_id = abi.HIX2_FITQ_CODE_PLAIN8;
+                unit = 1.0;
+                rot_in = p8.rot_in;
+                rot_out = p8.rot_out;
+                sign_in_name = p8.sign_in;
+                s_row_span = p8.s_row;
+                out_signs_span = p8.out_signs;
+                data_span = p8.u8_part;
+            },
+            else => return error.UnsupportedFitqMatrixKind,
+        }
+
+        const out_rot_straddle = rot_out > 1 and blk_or: {
             for (row_ranges) |rg| {
-                if ((rg.row_start % rot_out) != 0 or (rg.row_count % rot_out) != 0) {
-                    return error.UnsupportedFitqTpRotation;
-                }
+                if ((rg.row_start % rot_out) != 0 or (rg.row_count % rot_out) != 0) break :blk_or true;
             }
+            break :blk_or false;
+        };
+        const in_rot_straddle = rot_in > 1 and ((k_lo % rot_in) != 0 or (k_out % rot_in) != 0);
+        if (rot_in > 4096 or rot_out > 128 or in_rot_straddle or out_rot_straddle) {
+            const full_f32 = try self.ff.decodeMatrixToF32(self.allocator, rec.name);
+            defer self.allocator.free(full_f32);
+            return try self.encodeF32SliceToPlain8Desc(full_f32, k_full, row_ranges, r_out, k_lo, k_out);
         }
 
         // Compute eff_scale[r_out] = unit * f16_to_f32(s_row[r])
@@ -645,7 +706,7 @@ fn estimateFitqArenaBytes(ff: *const fitq.FitqFile, mc: *const model_config.Mode
         if (rec.is_unknown or ff.isMtpRecord(&rec)) continue;
         if (rec.role == .vision or rec.role == .table) continue;
         for (rec.parts) |p| payload_sum += p.span.nbytes;
-        if (rec.payload == .@"packed" or rec.payload == .plain8) {
+        if (rec.payload == .@"packed" or rec.payload == .plain8 or (rec.payload == .exact and rec.shape.len == 2)) {
             row_scale_f32_extra += @intCast(rec.shape[0] * 4);
             n_matrices += 1;
         }
@@ -655,7 +716,7 @@ fn estimateFitqArenaBytes(ff: *const fitq.FitqFile, mc: *const model_config.Mode
     const hc_bytes = @as(u64, mc.num_hidden_layers) * 2 * @as(u64, mc.hc_count) * @as(u64, mc.hidden_size) * @as(u64, mc.hc_lowrank) * 4;
     const emb_extra = @as(u64, mc.vocab_size) * @as(u64, mc.hidden_size) + @as(u64, mc.vocab_size) * 4;
     _ = sh;
-    return base_tp + hc_bytes + emb_extra + n_matrices * 256 + 64 * 1024 * 1024;
+    return base_tp + hc_bytes + emb_extra + n_matrices * 256 + 128 * 1024 * 1024;
 }
 
 fn openFitqAndLoadConfig(

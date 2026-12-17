@@ -659,7 +659,7 @@ pub const OpenOptions = struct {
     verify_tensor_sha256: bool = false,
     verify_pad_and_sign_bits: bool = false,
     allow_partial: bool = true,
-    max_rot_in: u32 = 4096,
+    max_rot_in: u32 = 16384,
     max_rot_out: u32 = 128,
 };
 
@@ -2451,6 +2451,19 @@ test "FITQ container v1.0 roundtrip, 1.x unknown record handling, and v2 rejecti
     try std.testing.expectEqual(@as(usize, 256), mat_f32.len);
     // q=0, centre=28.5, unit=0.125, s_row=1.0 -> -28.5 * 0.125 = -3.5625
     try std.testing.expectEqual(@as(f32, -3.5625), mat_f32[0]);
+
+    // Verify rot_in=8192 (e.g. Qwen4 hc_down 4*2048) is accepted by default OpenOptions and CPU unrotateMatrixF32.
+    {
+        var w_rot: [8192]f32 = @splat(0.0);
+        w_rot[0] = 90.50966799187809; // sqrt(8192)
+        var w_out: [8192]f32 = undefined;
+        try unrotateMatrixF32(alloc, &w_rot, 1, 8192, 8192, null, 1, null, &w_out);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), w_out[0], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), w_out[8191], 1e-4);
+
+        const default_opts: OpenOptions = .{};
+        try std.testing.expect(default_opts.max_rot_in >= 8192);
+    }
 
     // Container version 2 must hit version dispatch hook and return UnsupportedFitqVersion.
     const v2_path = "/tmp/hix2_test_fitq_v2.fitq";
