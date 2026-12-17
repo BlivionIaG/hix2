@@ -260,4 +260,23 @@ pub fn runTestVPage(
     if (!std.mem.eql(u8, host_check, exp_tail)) return error.VerificationFailed;
 
     try out.print("[PASS] vpage_async_overlap (16 MiB H2D q_copy || fwht128 q_compute -> cross-queue barrier): exact=true\n", .{});
+
+    // 4. Verify hardware link-gate parity transition (even -> odd on hold -> even on release) when SDMA is enabled.
+    if (device.sdmaSupported(0, .bulk)) {
+        try device.linkHold(q_compute, true);
+        try device.submitBarrier(q_compute, &.{}, sig);
+        try device.waitSignal(q_compute, sig, 5_000_000_000);
+        const gs = device.linkGateSignal(0) orelse return error.VerificationFailed;
+        const hp = gs.host_ptr orelse return error.VerificationFailed;
+        const v_held = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(hp))), .acquire);
+        try device.linkHold(q_compute, false);
+        try device.submitBarrier(q_compute, &.{}, sig);
+        try device.waitSignal(q_compute, sig, 5_000_000_000);
+        const v_rel = @atomicLoad(i64, @as(*const i64, @ptrCast(@volatileCast(hp))), .acquire);
+        if ((v_held & 1) != 1 or (v_rel & 1) != 0 or v_rel != v_held - 1) {
+            try out.print("[FAIL] vpage_link_gate_parity (held=0x{x} released=0x{x})\n", .{ v_held, v_rel });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] vpage_link_gate_parity (held=0x{x} released=0x{x}): odd_then_even=true\n", .{ v_held, v_rel });
+    }
 }

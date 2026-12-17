@@ -2844,6 +2844,10 @@ pub const KfdAql = struct {
         };
     }
 
+    /// `link_gate_sig` is an `AMD_SIGNAL_KIND_USER` signal initialized to even
+    /// `sdma.GATE_START_VALUE = 1 << 62`; AQL barrier completion on CP/MEC atomically
+    /// decrements `signal->value` by 1 (`hold=true` -> odd `(1<<62)-1` so SDMA
+    /// `POLL_REGMEM` `value & 1 == 0` yields; `hold=false` -> even `(1<<62)-2`).
     fn linkHold(ctx: *anyopaque, q_handle: hal.QueueHandle, hold: bool) hal.Error!void {
         const self = fromCtx(ctx);
         if (q_handle.idx >= self.queues.items.len) return error.InvalidGpu;
