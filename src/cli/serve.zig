@@ -1269,18 +1269,26 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         return error.OutOfMemory;
     }
     if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null) {
-        const q4_pb_per_layer = try qwen4_runner.weights.readPackPageBytesPerLayer(c.allocator, pfp, &pack_info.mc, c.tp_world);
-        defer if (q4_pb_per_layer) |pb| c.allocator.free(pb);
+        const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
+        const q4_min_slots = @max(@as(usize, 1), @as(usize, @intCast(pack_info.mc.allocMoeTopk())));
         const offloaded_experts = q4_est_full.weights_bytes -| off_weights;
-        const needed_ram = try requiredMoeOffloadRamBytesPlanned(
+        const needed_ram = (try qwen4_runner.weights.computePackColdRamNoSpillBytes(
+            c.allocator,
+            pfp,
+            &pack_info.mc,
+            c.tp_world,
+            offload_plan.moe_offload_vram_mb,
+            q4_min_slots,
+            non_inc,
+        )) orelse try requiredMoeOffloadRamBytesPlanned(
             c.allocator,
             offloaded_experts,
             offload_plan.moe_offload_vram_mb,
-            q4_pb_per_layer,
+            null,
             pack_info.mc.num_hidden_layers,
             pack_info.mc.n_routed_experts,
-            @max(@as(usize, 1), @as(usize, @intCast(pack_info.mc.allocMoeTopk()))),
-            util_mod.env.isMoeNonInclusiveEnabled(),
+            q4_min_slots,
+            non_inc,
         );
         if (@as(u64, offload_plan.moe_offload_ram_mb) * 1024 * 1024 < needed_ram) {
             try out.print(
@@ -1669,6 +1677,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     }
     if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null) {
         const offloaded_experts = full_weights_per_rank -| offloaded_per_rank;
+        const ink_min_slots = (expert_pager.MoeOffloadConfig{}).min_slots_per_layer;
         const needed_ram = try requiredMoeOffloadRamBytesPlanned(
             c.allocator,
             offloaded_experts,
@@ -1676,7 +1685,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
             ink_pb_per_layer,
             c.active_model_cfg.num_hidden_layers,
             c.active_model_cfg.n_routed_experts,
-            1,
+            ink_min_slots,
             util_mod.env.isMoeNonInclusiveEnabled(),
         );
         if (@as(u64, offload_plan.moe_offload_ram_mb) * 1024 * 1024 < needed_ram) {
@@ -2106,6 +2115,16 @@ test "Qwen4ServeOpts defaults kv_cache_mode to fp16 and resolveAutoOffload adapt
     const off_uneven: u64 = 640 * miB;
     try std.testing.expectEqual(off_uneven, try requiredMoeOffloadRamBytesPlanned(std.testing.allocator, off_uneven, 180, &uneven_pbs, 4, 8, 1, false));
     try std.testing.expectEqual(@as(u64, 470 * miB), try requiredMoeOffloadRamBytesPlanned(std.testing.allocator, off_uneven, 180, &uneven_pbs, 4, 8, 1, true));
+
+    // Inkling2 runtime config defaults min_slots_per_layer to MoeOffloadConfig{}.min_slots_per_layer (8);
+    // verify the spill guard matches that 8-slot runtime floor rather than 1.
+    const ink_min_slots = (expert_pager.MoeOffloadConfig{}).min_slots_per_layer;
+    try std.testing.expectEqual(@as(usize, 8), ink_min_slots);
+    const ink_pbs = [_]usize{ @as(usize, 2 * miB), @as(usize, 2 * miB) };
+    try std.testing.expectEqual(
+        @as(u64, 32 * miB),
+        try requiredMoeOffloadRamBytesPlanned(std.testing.allocator, 64 * miB, 16, &ink_pbs, 2, 16, ink_min_slots, true),
+    );
 
     // Expanding --moe-topk scales minimum offload pool budget for allocMoeTopk()
     var mc_exp = mc_q4;
