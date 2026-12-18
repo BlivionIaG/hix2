@@ -1207,17 +1207,6 @@ __device__ __forceinline__ bool v5_quant_matches(uint64_t a_va, uint64_t b_va) {
 // ---------------------------------------------------------------------------
 // HI2 v6 / v6.1 Wave32 Engine (M=1 and M=1..6 weight-reused)
 // ---------------------------------------------------------------------------
-#ifndef HIX2_QWEN4_SHARED_INCLUDE
-__shared__ struct {
-    uint64_t desc_va;
-    uint64_t out_va;
-    uint64_t out_off;
-    uint64_t x_i8_va;
-    float x_sc;
-    uint32_t rt_f32;
-} s_v6_slot[8];
-
-template <bool USE_SLC = false>
 __device__ __forceinline__ float qwen4_v6_gemv_half_accum(
     bool allow_lds,
     G_CPTR(Hix2Hi2V6Desc) desc,
@@ -1227,30 +1216,31 @@ __device__ __forceinline__ float qwen4_v6_gemv_half_accum(
     int kt_stride,
     int n_kt,
     G_CPTR(uint32_t) x_i8_x4,
-    uint32_t vw,
+    L_CPTR(int32_t) x_lds_x4,
     uint32_t lane) {
     float4 fa0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 fa1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    const bool blk_per_kt = (desc->blk_scale_va != 0ull) && (desc->blk_k < desc->k_cols);
-    int slice_arg = half;
-    asm volatile("" : "+s"(slice_arg));
-    const int ucid = desc->uniform_cid;
-    const bool has_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u;
-
-    auto run_monomorphic_kt = [&](auto visit_kt) __attribute__((always_inline)) {
-        #pragma nounroll
-        for (int kt = kt_start; kt < n_kt; kt += kt_stride) {
-            uint4 xv;
-            if (allow_lds) {
-                xv = *reinterpret_cast<L_CPTR(uint4)>(mega_smem<1u>().fwht.s_xi8 + kt * 4);
-                asm volatile("" : "+v"(xv.x));
-            } else {
-                xv = *reinterpret_cast<G_CPTR(uint4)>(x_i8_x4 + kt * 4);
-            }
-            const int blk_idx = blk_per_kt
-                ? hix2_v6_div_blk(kt, static_cast<int>(reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(s_v6_slot[vw].desc_va)->blk_k >> 4))
-                : 0;
-            visit_kt(kt, [&](int r_sub, uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
+    const uint64_t bs_va = desc->blk_scale_va;
+    const bool blk_per_kt = (bs_va != 0ull) && (desc->blk_k < desc->k_cols);
+    const int tiles_per_blk = blk_per_kt ? static_cast<int>(desc->blk_k >> 4) : 0;
+    const int n_blk_k = (blk_per_kt && tiles_per_blk > 0) ? (n_kt / tiles_per_blk) : 0;
+    G_CPTR(uint16_t) blk_row_base = blk_per_kt
+        ? (reinterpret_cast<G_CPTR(uint16_t)>(bs_va) + static_cast<uint64_t>(rt * 16u + static_cast<uint32_t>(half) * 8u) * static_cast<uint64_t>(n_blk_k))
+        : nullptr;
+    for (int kt = kt_start; kt < n_kt; kt += kt_stride) {
+        uint4 xv;
+        if (allow_lds) {
+            xv = *reinterpret_cast<L_CPTR(uint4)>(x_lds_x4 + kt * 4);
+            asm volatile("" : "+v"(xv.x));
+        } else {
+            xv = *reinterpret_cast<G_CPTR(uint4)>(x_i8_x4 + kt * 4);
+        }
+        G_CPTR(uint16_t) blk_kt = blk_per_kt ? (blk_row_base + hix2_v6_div_blk(kt, tiles_per_blk)) : nullptr;
+        int slice_arg = half;
+        asm volatile("" : "+s"(slice_arg));
+        hix2_v6_visit_slice_soa<8, false, true>(
+            desc, static_cast<int>(rt), kt, n_kt, slice_arg,
+            [&](int r_sub, uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
                 int32_t d = 0;
                 d = hix2_v6_sdot4(q0, xv.x, d);
                 d = hix2_v6_sdot4(q1, xv.y, d);
@@ -1258,14 +1248,7 @@ __device__ __forceinline__ float qwen4_v6_gemv_half_accum(
                 d = hix2_v6_sdot4(q3, xv.w, d);
                 float df = static_cast<float>(d);
                 if (blk_per_kt) {
-                    G_CPTR(Hix2Hi2V6Desc) bdesc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(s_v6_slot[vw].desc_va);
-                    const uint32_t b_rt = s_v6_slot[vw].rt_f32 & 0x3FFFFFFFu;
-                    const int tpb = static_cast<int>(bdesc->blk_k >> 4);
-                    const int nbk = (tpb > 0) ? hix2_v6_div_blk(n_kt, tpb) : 0;
-                    const float bs = hix2_h_bits2f(
-                        reinterpret_cast<G_CPTR(uint16_t)>(bdesc->blk_scale_va)[
-                            static_cast<uint64_t>(b_rt * 16u + static_cast<uint32_t>(slice_arg) * 8u + static_cast<uint32_t>(r_sub))
-                            * static_cast<uint64_t>(nbk) + blk_idx]);
+                    const float bs = hix2_h_bits2f(blk_kt[static_cast<uint64_t>(r_sub) * static_cast<uint64_t>(n_blk_k)]);
                     df *= bs;
                 }
                 if (r_sub == 0) fa0.x += df;
@@ -1277,44 +1260,6 @@ __device__ __forceinline__ float qwen4_v6_gemv_half_accum(
                 else if (r_sub == 6) fa1.z += df;
                 else fa1.w += df;
             });
-        }
-    };
-
-    if (ucid == 23) {
-        G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
-        run_monomorphic_kt([&](int kt, auto&& fn) {
-            hix2_v6_visit_plain8_slice<8, USE_SLC>(codes, static_cast<int>(rt), kt, n_kt, slice_arg, fn);
-        });
-    } else if (ucid == 9) {
-        G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
-        run_monomorphic_kt([&](int kt, auto&& fn) {
-            hix2_v6_visit_cid9_slice<8, USE_SLC>(codes, static_cast<int>(rt), kt, n_kt, slice_arg, fn);
-        });
-    } else if (ucid == 20) {
-        G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va) + static_cast<size_t>(rt) * desc->n_words * n_kt;
-        run_monomorphic_kt([&](int kt, auto&& fn) {
-            hix2_v6_visit_cid20_slice<8, USE_SLC>(codes + kt, n_kt, slice_arg, fn);
-        });
-    } else if (ucid == 18 && !has_cb3) {
-        G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va) + static_cast<size_t>(rt) * desc->n_words * n_kt;
-        run_monomorphic_kt([&](int kt, auto&& fn) {
-            hix2_v6_visit_cid18_slice<8, USE_SLC>(codes + kt, n_kt, slice_arg, fn);
-        });
-    } else {
-        G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va) + static_cast<size_t>(rt) * desc->n_words * n_kt;
-        run_monomorphic_kt([&](int kt, auto&& fn) {
-            uint32_t cb3_a0 = 0u, cb3_a1 = 0u, cb3_b0 = 0u, cb3_b1 = 0u;
-            if (has_cb3) {
-                G_CPTR(Hix2Hi2V6Desc) cdesc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(s_v6_slot[vw].desc_va);
-                cb3_a0 = cdesc->cb3_a_words[0];
-                cb3_a1 = cdesc->cb3_a_words[1];
-                cb3_b0 = cdesc->cb3_b_words[0];
-                cb3_b1 = cdesc->cb3_b_words[1];
-            }
-            hix2_v6_visit_slice_generic_g<8, USE_SLC, true>(
-                codes + kt, n_kt, ucid, has_cb3,
-                cb3_a0, cb3_a1, cb3_b0, cb3_b1, slice_arg, fn);
-        });
     }
     uint32_t l_out = lane;
     asm volatile("" : "+v"(l_out));
@@ -1329,7 +1274,6 @@ __device__ __forceinline__ float qwen4_v6_gemv_half_accum(
     const float v7 = hix2_wave_sum_f32(fa1.w); if (l_out == 7u) my_row = v7;
     return my_row;
 }
-#endif
 
 using Qwen4V6Pre20_18 = Hix2V6Pre20_18;
 
@@ -1571,7 +1515,15 @@ __device__ __forceinline__ void qwen4_v6_run_coop_kt(
 }
 
 #ifndef HIX2_QWEN4_SHARED_INCLUDE
-template <bool USE_SLC = false>
+__shared__ struct {
+    uint64_t desc_va;
+    uint64_t out_va;
+    uint64_t out_off;
+    uint64_t x_i8_va;
+    float x_sc;
+    uint32_t rt_f32;
+} s_v6_slot[8];
+
 __device__ __forceinline__ float qwen4_v6_gemv_coop_accum(
     bool allow_lds,
     G_CPTR(Hix2Hi2V6Desc) desc,
@@ -1584,7 +1536,7 @@ __device__ __forceinline__ float qwen4_v6_gemv_coop_accum(
     uint32_t lane) {
     float acc = 0.0f;
     int32_t iacc = 0;
-    qwen4_v6_run_coop_kt<kQwen4V6CoopBatch2, USE_SLC>(
+    qwen4_v6_run_coop_kt<kQwen4V6CoopBatch4>(
         [&]() __attribute__((always_inline)) {
             return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(s_v6_slot[vw].desc_va);
         },
@@ -1613,13 +1565,13 @@ __device__ __forceinline__ float qwen4_v6_gemv_coop_accum(
     return acc;
 }
 
-template <bool USE_SLC = false>
 __device__ __forceinline__ void qwen4_v6_gemv_sk_task(
     bool active_task,
     uint32_t split_cfg,
     G_CPTR(Hix2Hi2V6Desc) desc,
     uint32_t rt,
     uint64_t x_i8_va,
+    L_CPTR(int32_t) x_lds_x4,
     float x_sc_val,
     uint64_t out_va,
     uint64_t out_off,
@@ -1660,11 +1612,11 @@ __device__ __forceinline__ void qwen4_v6_gemv_sk_task(
             G_CPTR(uint32_t) xp = reinterpret_cast<G_CPTR(uint32_t)>(x_i8_va);
             const int kt_start = static_cast<int>((s_splits > 1u) ? (v_sp * 32u + ln_t) : ln_t);
             const int kt_stride = static_cast<int>(s_splits * 32u);
-            my_row = qwen4_v6_gemv_half_accum<USE_SLC>(
+            my_row = qwen4_v6_gemv_half_accum(
                 allow_lds, desc, rt, static_cast<int>(half), kt_start, kt_stride, static_cast<int>(n_kt),
-                xp, vw, ln_t);
+                xp, x_lds_x4, ln_t);
         } else {
-            my_row = qwen4_v6_gemv_coop_accum<USE_SLC>(
+            my_row = qwen4_v6_gemv_coop_accum(
                 allow_lds, desc, rt, static_cast<int>(eff_sk), static_cast<int>(eff_splits),
                 static_cast<int>(n_kt), x_i8_va, vw, ln_t);
         }
@@ -1732,9 +1684,10 @@ __device__ __forceinline__ void qwen4_v6_gemv_sk_task(
     }
 }
 
-template <bool USE_SLC = false, typename Fn>
+template <typename Fn>
 __device__ __forceinline__ void qwen4_v6_gemv_sk_dispatch(
     uint32_t v6_flags,
+    L_CPTR(int32_t) lds_x_i8,
     float lds_x_sc,
     uint32_t tot_rt,
     uint32_t cta,
@@ -1747,39 +1700,44 @@ __device__ __forceinline__ void qwen4_v6_gemv_sk_dispatch(
     const bool allow_lds = ((v6_flags & 1u) != 0u);
     const bool all_non_soa = ((v6_flags & 16u) != 0u);
     const bool any_non_soa = ((v6_flags & 32u) != 0u);
-    const uint32_t base_t = uniform_u32(tot_rt / mega_ctas);
-    const uint32_t rem_t = uniform_u32(tot_rt - base_t * mega_ctas);
-    const uint32_t cta_start = uniform_u32(cta * base_t + ((cta < rem_t) ? cta : rem_t));
-    const uint32_t cta_cnt = uniform_u32(base_t + ((cta < rem_t) ? 1u : 0u));
-    const uint32_t max_tpc = all_non_soa ? 8u : 4u;
-    for (uint32_t off = 0u; off < cta_cnt; ) {
-        const uint32_t rem = cta_cnt - off;
-        uint32_t batch = 1u;
-        if (max_tpc == 8u && rem >= 8u) batch = 8u;
-        else if (rem >= 4u) batch = 4u;
-        else if (rem >= 2u) batch = 2u;
-        const uint32_t s_splits = max_tpc / batch;
-        const uint32_t wave_off = (batch == 8u) ? wave
-            : ((batch == 4u) ? (wave >> 1) : ((batch == 2u) ? (wave >> 2) : 0u));
-        const uint32_t sk_part = all_non_soa
-            ? (wave & (s_splits - 1u))
-            : ((s_splits == 4u) ? (wave >> 1) : ((s_splits == 2u) ? ((wave >> 1) & 1u) : 0u));
-        const bool need_cta_sync = (s_splits > 1u) || (any_non_soa && !all_non_soa);
-        const uint32_t split_cfg = s_splits | (sk_part << 4)
-            | (allow_lds ? 0x100u : 0u) | (all_non_soa ? 0x200u : 0u) | (need_cta_sync ? 0x400u : 0u)
-            | (wave_off << 12) | (batch << 16);
-        const uint32_t task_i = cta_start + off + ((split_cfg >> 12) & 7u);
+    uint32_t s_splits = 4u, n_tasks = tot_rt, tasks_per_cta = 1u;
+    if (all_non_soa) {
+        if (tot_rt <= mega_ctas) { s_splits = 8u; n_tasks = tot_rt; tasks_per_cta = 1u; }
+        else if (tot_rt <= uniform_u32(mega_ctas * 2u)) { s_splits = 4u; n_tasks = uniform_u32((tot_rt + 1u) >> 1); tasks_per_cta = 2u; }
+        else if (tot_rt <= uniform_u32(mega_ctas * 4u)) { s_splits = 2u; n_tasks = uniform_u32((tot_rt + 3u) >> 2); tasks_per_cta = 4u; }
+        else { s_splits = 1u; n_tasks = uniform_u32((tot_rt + 7u) >> 3); tasks_per_cta = 8u; }
+    } else {
+        if (tot_rt <= mega_ctas) { s_splits = 4u; n_tasks = tot_rt; tasks_per_cta = 1u; }
+        else if (tot_rt <= uniform_u32(mega_ctas * 2u)) { s_splits = 2u; n_tasks = uniform_u32((tot_rt + 1u) >> 1); tasks_per_cta = 2u; }
+        else { s_splits = 1u; n_tasks = uniform_u32((tot_rt + 3u) >> 2); tasks_per_cta = 4u; }
+    }
+    const uint32_t wave_off = (tasks_per_cta == 8u) ? wave
+        : ((tasks_per_cta == 4u) ? (wave >> 1) : ((tasks_per_cta == 2u) ? (wave >> 2) : 0u));
+    const uint32_t sk_part = all_non_soa
+        ? (wave & (s_splits - 1u))
+        : ((s_splits == 4u) ? (wave >> 1) : ((s_splits == 2u) ? ((wave >> 1) & 1u) : 0u));
+    const bool need_cta_sync = (s_splits > 1u) || (any_non_soa && !all_non_soa);
+    const uint32_t split_cfg = s_splits | (sk_part << 4)
+        | (allow_lds ? 0x100u : 0u) | (all_non_soa ? 0x200u : 0u) | (need_cta_sync ? 0x400u : 0u)
+        | (wave_off << 12) | (tasks_per_cta << 16);
+    for (uint32_t gt = cta; gt < n_tasks; gt += mega_ctas) {
+        const uint32_t task_i = gt * ((split_cfg >> 16) & 0xFu) + ((split_cfg >> 12) & 7u);
+        const bool active_task = (task_i < tot_rt);
         uint64_t desc_va = 0ull, x_i8_va = 0ull, x_sc_va = 0ull, out_va = 0ull, out_off = 0ull;
         uint32_t x_row = 0u, rt_idx = 0u;
         bool out_f32 = false;
-        resolve_task(task_i, desc_va, x_i8_va, x_sc_va, x_row, out_va, out_off, out_f32, rt_idx);
-        G_CPTR(Hix2Hi2V6Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(desc_va);
-        const float x_sc = ((split_cfg & 0x100u) != 0u) ? lds_x_sc : reinterpret_cast<G_CPTR(float)>(x_sc_va)[x_row];
-        const uint64_t xi_va = ((split_cfg & 0x100u) != 0u) ? 0ull : (x_i8_va + static_cast<uint64_t>(x_row) * desc->k_cols);
-        qwen4_v6_gemv_sk_task<USE_SLC>(
-            true, split_cfg, desc, rt_idx, xi_va, x_sc, out_va, out_off, out_f32, wave, lane);
-        off += batch;
-        if ((split_cfg & 0x400u) != 0u && off < cta_cnt) __syncthreads();
+        G_CPTR(Hix2Hi2V6Desc) desc = nullptr;
+        float x_sc = 0.0f;
+        uint64_t xi_va = 0ull;
+        if (active_task) {
+            resolve_task(task_i, desc_va, x_i8_va, x_sc_va, x_row, out_va, out_off, out_f32, rt_idx);
+            desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(desc_va);
+            x_sc = ((split_cfg & 0x100u) != 0u) ? lds_x_sc : reinterpret_cast<G_CPTR(float)>(x_sc_va)[x_row];
+            xi_va = ((split_cfg & 0x100u) != 0u) ? 0ull : (x_i8_va + static_cast<uint64_t>(x_row) * desc->k_cols);
+        }
+        qwen4_v6_gemv_sk_task(
+            active_task, split_cfg, desc, rt_idx, xi_va, lds_x_i8, x_sc, out_va, out_off, out_f32, wave, lane);
+        if ((split_cfg & 0x400u) != 0u && gt + mega_ctas < n_tasks) __syncthreads();
     }
 }
 #endif
@@ -1886,9 +1844,8 @@ __device__ __forceinline__ V6Reduced<MaxM> qwen4_v6_gemm_coop_m_fn(
         }
     }
 
-    {
-        int32_t i0 = 0, i1 = 0, i2 = 0, i3 = 0, i4 = 0, i5 = 0;
-        int32_t i6 = 0, i7 = 0;
+    if constexpr (MaxM > 6u) {
+        int32_t i0 = 0, i1 = 0, i2 = 0, i3 = 0, i4 = 0, i5 = 0, i6 = 0, i7 = 0;
 
         qwen4_v6_run_coop_kt<kQwen4V6CoopBatch2, USE_SLC>(
             [&]() __attribute__((always_inline)) {
@@ -1916,18 +1873,75 @@ __device__ __forceinline__ V6Reduced<MaxM> qwen4_v6_gemm_coop_m_fn(
                     acc_i = hix2_v6_sdot4(q1, xv.y, acc_i);
                 };
                 do_tok(unpack10<MaxM>(l_xrp, 0u), i0);
+                if (l_m >= 2u) do_tok(unpack10<MaxM>(l_xrp, 1u), i1);
+                if (l_m >= 3u) do_tok(unpack10<MaxM>(l_xrp, 2u), i2);
+                if (l_m >= 4u) do_tok(unpack10<MaxM>(l_xrp, 3u), i3);
+                if (l_m >= 5u) do_tok(unpack10<MaxM>(l_xrp, 4u), i4);
+                if (l_m >= 6u) do_tok(unpack10<MaxM>(l_xrp, 5u), i5);
+                if (l_m >= 7u) do_tok(unpack10<MaxM>(l_xrp, 6u), i6);
+                if (l_m >= 8u) do_tok(unpack10<MaxM>(l_xrp, 7u), i7);
+            },
+            [&](float bs) __attribute__((always_inline)) {
+                const uint32_t l_m = smem.sk.m_slot[vw].m_act;
+                L_PTR(float) fl = qwen4_v6_non_soa_tile_ptr<MaxM>(all_non_soa, vw);
+                fl[0u * 32u + lane] += static_cast<float>(i0) * bs;
+                if (l_m >= 2u) fl[1u * 32u + lane] += static_cast<float>(i1) * bs;
+                if (l_m >= 3u) fl[2u * 32u + lane] += static_cast<float>(i2) * bs;
+                if (l_m >= 4u) fl[3u * 32u + lane] += static_cast<float>(i3) * bs;
+                if (l_m >= 5u) fl[4u * 32u + lane] += static_cast<float>(i4) * bs;
+                if (l_m >= 6u) fl[5u * 32u + lane] += static_cast<float>(i5) * bs;
+                if (l_m >= 7u) fl[6u * 32u + lane] += static_cast<float>(i6) * bs;
+                if (l_m >= 8u) fl[7u * 32u + lane] += static_cast<float>(i7) * bs;
+                i0 = 0; i1 = 0; i2 = 0; i3 = 0; i4 = 0; i5 = 0; i6 = 0; i7 = 0;
+            },
+            [&]() __attribute__((always_inline)) {
+                const uint32_t l_m = smem.sk.m_slot[vw].m_act;
+                L_PTR(float) fl = qwen4_v6_non_soa_tile_ptr<MaxM>(all_non_soa, vw);
+                fl[0u * 32u + lane] += static_cast<float>(i0);
+                if (l_m >= 2u) fl[1u * 32u + lane] += static_cast<float>(i1);
+                if (l_m >= 3u) fl[2u * 32u + lane] += static_cast<float>(i2);
+                if (l_m >= 4u) fl[3u * 32u + lane] += static_cast<float>(i3);
+                if (l_m >= 5u) fl[4u * 32u + lane] += static_cast<float>(i4);
+                if (l_m >= 6u) fl[5u * 32u + lane] += static_cast<float>(i5);
+                if (l_m >= 7u) fl[6u * 32u + lane] += static_cast<float>(i6);
+                if (l_m >= 8u) fl[7u * 32u + lane] += static_cast<float>(i7);
+            });
+    } else {
+        int32_t i0 = 0, i1 = 0, i2 = 0, i3 = 0, i4 = 0, i5 = 0;
+        const uint32_t k_cols = static_cast<uint32_t>(n_kt) << 4;
+        const uint64_t l_xrp = smem.sk.m_slot[vw].xr_pack;
+        const uint32_t l_m = smem.sk.m_slot[vw].m_act;
+        const uint32_t half_off = (lane & 1u) * 8u;
+        G_CPTR(int8_t) x_i8_base = reinterpret_cast<G_CPTR(int8_t)>(smem.sk.m_slot[vw].x_i8_va) + half_off;
+        L_CPTR(int8_t) x_lds_base = reinterpret_cast<L_CPTR(int8_t)>(smem.sk.x_i8) + half_off;
+
+        qwen4_v6_run_coop_kt<kQwen4V6CoopBatch2, USE_SLC>(
+            [&]() __attribute__((always_inline)) {
+                return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(smem.sk.m_slot[vw].desc_va);
+            },
+            desc, rt, sk_part, s_splits, n_kt, lane,
+            [&](int kt_cur, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
+                const uint32_t kt_b = static_cast<uint32_t>(kt_cur) * 16u;
+                auto do_tok = [&](uint32_t xr, int32_t& acc_i) __attribute__((always_inline)) {
+                    const uint32_t byte_off = xr * k_cols + kt_b;
+                    uint2 xv;
+                    if (allow_lds) {
+                        xv = *reinterpret_cast<L_CPTR(uint2)>(x_lds_base + byte_off);
+                        asm volatile("" : "+v"(xv.x));
+                    } else {
+                        xv = *reinterpret_cast<G_CPTR(uint2)>(x_i8_base + byte_off);
+                    }
+                    acc_i = hix2_v6_sdot4(q0, xv.x, acc_i);
+                    acc_i = hix2_v6_sdot4(q1, xv.y, acc_i);
+                };
+                do_tok(unpack10<MaxM>(l_xrp, 0u), i0);
                 do_tok(unpack10<MaxM>(l_xrp, 1u), i1);
                 if (l_m >= 3u) do_tok(unpack10<MaxM>(l_xrp, 2u), i2);
                 if (l_m >= 4u) do_tok(unpack10<MaxM>(l_xrp, 3u), i3);
                 if (l_m >= 5u) do_tok(unpack10<MaxM>(l_xrp, 4u), i4);
                 if (l_m >= 6u) do_tok(unpack10<MaxM>(l_xrp, 5u), i5);
-                if constexpr (MaxM > 6u) {
-                    if (l_m >= 7u) do_tok(unpack10<MaxM>(l_xrp, 6u), i6);
-                    if (l_m >= 8u) do_tok(unpack10<MaxM>(l_xrp, 7u), i7);
-                }
             },
             [&](float bs) __attribute__((always_inline)) {
-                const uint32_t l_m = smem.sk.m_slot[vw].m_act;
                 L_PTR(float) fl = qwen4_v6_non_soa_tile_ptr<MaxM>(all_non_soa, vw);
                 fl[0u * 32u + lane] += static_cast<float>(i0) * bs;
                 fl[1u * 32u + lane] += static_cast<float>(i1) * bs;
@@ -1936,14 +1950,8 @@ __device__ __forceinline__ V6Reduced<MaxM> qwen4_v6_gemm_coop_m_fn(
                 if (l_m >= 5u) fl[4u * 32u + lane] += static_cast<float>(i4) * bs;
                 if (l_m >= 6u) fl[5u * 32u + lane] += static_cast<float>(i5) * bs;
                 i0 = 0; i1 = 0; i2 = 0; i3 = 0; i4 = 0; i5 = 0;
-                if constexpr (MaxM > 6u) {
-                    if (l_m >= 7u) fl[6u * 32u + lane] += static_cast<float>(i6) * bs;
-                    if (l_m >= 8u) fl[7u * 32u + lane] += static_cast<float>(i7) * bs;
-                    i6 = 0; i7 = 0;
-                }
             },
             [&]() __attribute__((always_inline)) {
-                const uint32_t l_m = smem.sk.m_slot[vw].m_act;
                 L_PTR(float) fl = qwen4_v6_non_soa_tile_ptr<MaxM>(all_non_soa, vw);
                 fl[0u * 32u + lane] += static_cast<float>(i0);
                 fl[1u * 32u + lane] += static_cast<float>(i1);
@@ -1951,10 +1959,6 @@ __device__ __forceinline__ V6Reduced<MaxM> qwen4_v6_gemm_coop_m_fn(
                 if (l_m >= 4u) fl[3u * 32u + lane] += static_cast<float>(i3);
                 if (l_m >= 5u) fl[4u * 32u + lane] += static_cast<float>(i4);
                 if (l_m >= 6u) fl[5u * 32u + lane] += static_cast<float>(i5);
-                if constexpr (MaxM > 6u) {
-                    if (l_m >= 7u) fl[6u * 32u + lane] += static_cast<float>(i6);
-                    if (l_m >= 8u) fl[7u * 32u + lane] += static_cast<float>(i7);
-                }
             });
     }
 
@@ -2444,41 +2448,37 @@ __device__ __forceinline__ void qwen4_v6_gemm_sk_dispatch(
     const bool allow_lds = ((v6_flags & 2u) != 0u);
     const bool all_non_soa = ((v6_flags & 16u) != 0u);
     const bool any_non_soa = ((v6_flags & 32u) != 0u);
-    const uint32_t base_t = uniform_u32(tot_rt / mega_ctas);
-    const uint32_t rem_t = uniform_u32(tot_rt - base_t * mega_ctas);
-    const uint32_t cta_start = uniform_u32(cta * base_t + ((cta < rem_t) ? cta : rem_t));
-    const uint32_t cta_cnt = uniform_u32(base_t + ((cta < rem_t) ? 1u : 0u));
-    const uint32_t max_tpc = all_non_soa ? 8u : 2u;
-    for (uint32_t off = 0u; off < cta_cnt; ) {
-        const uint32_t rem = cta_cnt - off;
-        uint32_t batch = 1u;
-        if (max_tpc == 8u) {
-            if (rem >= 8u) batch = 8u;
-            else if (rem >= 4u) batch = 4u;
-            else if (rem >= 2u) batch = 2u;
-        } else if (rem >= 2u) {
-            batch = 2u;
-        }
-        const uint32_t s_splits = max_tpc / batch;
-        const uint32_t wave_off = (batch == 8u) ? wave
-            : ((batch == 4u) ? (wave >> 1) : ((batch == 2u) ? (wave >> 2) : 0u));
-        const uint32_t sk_part = all_non_soa ? (wave & (s_splits - 1u)) : ((s_splits == 2u) ? (wave >> 2) : 0u);
-        const bool need_cta_sync = (s_splits > 1u) || (any_non_soa && !all_non_soa);
-        const uint32_t split_cfg = s_splits | (sk_part << 4)
-            | (allow_lds ? 0x100u : 0u) | (all_non_soa ? 0x200u : 0u) | (need_cta_sync ? 0x400u : 0u)
-            | (wave_off << 12) | (batch << 16);
-        const uint32_t task_i = cta_start + off + ((split_cfg >> 12) & 7u);
+    uint32_t s_splits = 2u, n_iters = tot_rt, tasks_per_cta = 1u;
+    if (all_non_soa) {
+        if (tot_rt <= mega_ctas) { s_splits = 8u; n_iters = tot_rt; tasks_per_cta = 1u; }
+        else if (tot_rt <= uniform_u32(mega_ctas * 2u)) { s_splits = 4u; n_iters = uniform_u32((tot_rt + 1u) >> 1); tasks_per_cta = 2u; }
+        else if (tot_rt <= uniform_u32(mega_ctas * 4u)) { s_splits = 2u; n_iters = uniform_u32((tot_rt + 3u) >> 2); tasks_per_cta = 4u; }
+        else { s_splits = 1u; n_iters = uniform_u32((tot_rt + 7u) >> 3); tasks_per_cta = 8u; }
+    } else {
+        if (tot_rt > mega_ctas) { s_splits = 1u; n_iters = uniform_u32((tot_rt + 1u) >> 1); tasks_per_cta = 2u; }
+    }
+    const uint32_t wave_off = (tasks_per_cta == 8u) ? wave
+        : ((tasks_per_cta == 4u) ? (wave >> 1) : ((tasks_per_cta == 2u) ? (wave >> 2) : 0u));
+    const uint32_t sk_part = all_non_soa ? (wave & (s_splits - 1u)) : ((s_splits == 2u) ? (wave >> 2) : 0u);
+    const bool need_cta_sync = (s_splits > 1u) || (any_non_soa && !all_non_soa);
+    const uint32_t split_cfg = s_splits | (sk_part << 4)
+        | (allow_lds ? 0x100u : 0u) | (all_non_soa ? 0x200u : 0u) | (need_cta_sync ? 0x400u : 0u)
+        | (wave_off << 12) | (tasks_per_cta << 16);
+    for (uint32_t gt = cta; gt < n_iters; gt += mega_ctas) {
+        const uint32_t task_i = gt * ((split_cfg >> 16) & 0xFu) + ((split_cfg >> 12) & 7u);
+        const bool active_task = (task_i < tot_rt);
         uint64_t desc_va = 0ull, x_i8_va = 0ull, x_sc_va = 0ull, out_va = 0ull, out_off = 0ull;
         uint32_t rt_idx = 0u, out_stride = 0u, m_act = 1u;
         uint64_t xr_pack = 0ull, orr_pack = 0ull;
         bool out_f32 = false;
-        resolve_task(task_i, desc_va, x_i8_va, x_sc_va, out_va, out_stride, out_off, out_f32, rt_idx, m_act, xr_pack, orr_pack);
+        if (active_task) {
+            resolve_task(task_i, desc_va, x_i8_va, x_sc_va, out_va, out_stride, out_off, out_f32, rt_idx, m_act, xr_pack, orr_pack);
+        }
         G_CPTR(Hix2Hi2V6Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(desc_va);
         qwen4_v6_gemm_task_m<MaxM, USE_SLC>(
-            true, split_cfg, m_act, desc, rt_idx, wave,
+            active_task, split_cfg, m_act, desc, rt_idx, wave,
             x_i8_va, x_sc_va, xr_pack, orr_pack, out_va, out_off, out_stride, out_f32, lane);
-        off += batch;
-        if ((split_cfg & 0x400u) != 0u && off < cta_cnt) __syncthreads();
+        if ((split_cfg & 0x400u) != 0u && gt + mega_ctas < n_iters) __syncthreads();
     }
 }
 
@@ -2907,29 +2907,33 @@ __device__ __forceinline__ void qwen4_v5_gemm_sk_dispatch(
     uint32_t mega_ctas,
     uint32_t tid,
     Fn&& resolve_task) {
+    const uint32_t n4 = uniform_u32((tot + 3u) >> 2);
+    const uint32_t n2 = uniform_u32((tot + 1u) >> 1);
     const uint32_t sub_id = tid >> 6;
-    const uint32_t base_t = uniform_u32(tot / mega_ctas);
-    const uint32_t rem_t = uniform_u32(tot - base_t * mega_ctas);
-    const uint32_t cta_start = uniform_u32(cta * base_t + ((cta < rem_t) ? cta : rem_t));
-    const uint32_t cta_cnt = uniform_u32(base_t + ((cta < rem_t) ? 1u : 0u));
-    for (uint32_t off = 0u; off < cta_cnt; ) {
-        const uint32_t rem = cta_cnt - off;
-        const uint32_t batch = (rem >= 4u) ? 4u : ((rem >= 2u) ? 2u : 1u);
-        const uint32_t s_splits = 4u / batch;
-        const uint32_t task_i = cta_start + off + ((batch == 4u) ? sub_id : ((batch == 2u) ? (sub_id >> 1) : 0u));
+    uint32_t n_iters = tot;
+    uint32_t s_splits = 4u;
+    if (n4 >= mega_ctas) {
+        n_iters = n4; s_splits = 1u;
+    } else if (n2 >= mega_ctas) {
+        n_iters = n2; s_splits = 2u;
+    }
+    for (uint32_t gt = cta; gt < n_iters; gt += mega_ctas) {
+        const uint32_t task_i = (s_splits == 1u) ? (gt * 4u + sub_id) : ((s_splits == 2u) ? (gt * 2u + (sub_id >> 1)) : gt);
+        const bool active_task = (task_i < tot);
         const uint32_t sk_part = (s_splits == 1u) ? 0u : ((s_splits == 2u) ? (sub_id & 1u) : sub_id);
         const uint32_t slot_base = (s_splits == 2u) ? ((sub_id >> 1) * 64u) : 0u;
         uint64_t desc_va = 0ull, x_i8_va = 0ull, x_sc_va = 0ull, out_va = 0ull, out_off = 0ull;
         uint32_t g = 0u, out_stride = 0u, m_act = 1u;
         uint64_t xr_pack = 0ull, orr_pack = 0ull;
         bool out_f32 = false;
-        resolve_task(task_i, desc_va, x_i8_va, x_sc_va, out_va, out_stride, out_off, out_f32, g, m_act, xr_pack, orr_pack);
+        if (active_task) {
+            resolve_task(task_i, desc_va, x_i8_va, x_sc_va, out_va, out_stride, out_off, out_f32, g, m_act, xr_pack, orr_pack);
+        }
         G_CPTR(Hix2Hi2V5Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V5Desc)>(desc_va);
         qwen4_v5_gemm_task_m<MaxM>(
-            true, allow_lds, m_act, desc, g, tid, sk_part, s_splits, slot_base,
+            active_task, allow_lds, m_act, desc, g, tid, sk_part, s_splits, slot_base,
             x_i8_va, x_sc_va, xr_pack, orr_pack, out_va, out_off, out_stride, out_f32);
-        off += batch;
-        if (s_splits > 1u && off < cta_cnt) __syncthreads();
+        if (s_splits > 1u && gt + mega_ctas < n_iters) __syncthreads();
     }
 }
 #endif
@@ -9029,7 +9033,9 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     const uint32_t v6_flags = uniform_u32(s_loop.v6.flags);
                     const bool allow_lds = ((v6_flags & 1u) != 0u);
                     const float lds_x_sc = s_loop.v6.f0;
-                    auto resolve_gemv = [&](uint32_t gt, uint64_t& desc_va, uint64_t& x_i8_va, uint64_t& x_sc_va,
+                    qwen4_v6_gemv_sk_dispatch(
+                        v6_flags, smem.fwht.s_xi8, lds_x_sc, tot_tasks, cta, mega_ctas, tid, wave, lane,
+                        [&](uint32_t gt, uint64_t& desc_va, uint64_t& x_i8_va, uint64_t& x_sc_va,
                             uint32_t& x_row, uint64_t& out_va, uint64_t& out_off, bool& out_f32, uint32_t& rt_base) {
                             G_CPTR(StateT) st = uniform_st_t<false>(state_va);
                             const uint32_t site = uniform_u32(s_loop.v6.site);
@@ -9114,9 +9120,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                 desc_va = uniform_u64(s_loop.v6.va0); x_i8_va = st->x_i8_va; x_sc_va = st->x_sc_va;
                                 out_va = uniform_u64(s_loop.v6.va1); out_f32 = true; rt_base = gt;
                             }
-                        };
-                    qwen4_v6_gemv_sk_dispatch<true>(
-                        v6_flags, lds_x_sc, tot_tasks, cta, mega_ctas, tid, wave, lane, resolve_gemv);
+                        });
 #endif
                 } else {
 #ifdef HIX2_QWEN4_SHARED_INCLUDE
@@ -9300,8 +9304,9 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         }
                         const uint32_t sk_tasks = split_sr ? (tot_tasks - split_u) : (((g_flags & 64u) == 0u) ? tot_tasks : 0u);
                         if (sk_tasks > 0u) {
+                            constexpr bool kColdLmSlc = (SplitSlice && SliceKind == kSliceLm);
                             const uint32_t sk_flags = split_sr ? ((g_flags & ~64u) | 16u | 32u) : g_flags;
-                            qwen4_v6_gemm_sk_dispatch<kBodyMaxM, true>(
+                            qwen4_v6_gemm_sk_dispatch<kBodyMaxM, kColdLmSlc>(
                                 sk_flags, sk_tasks, cta, mega_ctas, wave, lane,
                                 [&](uint32_t ru, uint64_t& d_va, uint64_t& xi8, uint64_t& xsc,
                                     uint64_t& ova, uint32_t& ostride, uint64_t& ooff, bool& f32,
