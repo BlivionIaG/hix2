@@ -311,6 +311,7 @@ pub const BuildConfig = struct {
     hc_h_local: u32 = 0,
     hc_h_off: u32 = 0,
     vocab_head_va: u64 = 0,
+    vocab_head_desc: ?abi.Hix2Qwen4VocabHeadDesc = null,
 };
 
 pub const StepOut = struct {
@@ -390,6 +391,7 @@ pub const VerifyBuildConfig = struct {
     split_moe_eligible: bool = true,
     primary_m8: bool = false,
     vocab_head_va: u64 = 0,
+    vocab_head_desc: ?abi.Hix2Qwen4VocabHeadDesc = null,
 };
 
 pub const VerifyStepOut = struct {
@@ -771,6 +773,12 @@ pub const Qwen4MegaWorker = struct {
 
         var cfg_mut = cfg;
         cfg_mut.profile_va = if (profile_enabled) pkt_buf.va + 256 else 0;
+        if (cfg_mut.vocab_head_va == 0) {
+            if (cfg.vocab_head_desc) |vh_desc| {
+                const vh_slice = try mega_arena.allocUpload(device, std.mem.asBytes(&vh_desc), 256);
+                cfg_mut.vocab_head_va = vh_slice.va;
+            }
+        }
         const state_struct = buildMegaState(
             cfg_mut,
             pkt_buf.va,
@@ -1331,8 +1339,16 @@ pub const Qwen4VerifyMegaWorker = struct {
         const moe_uniq_pairs_slice = try mega_arena.alloc(uniq_pairs_req, 256);
         const moe_uniq_cnt_slice = try mega_arena.alloc(64, 256);
 
+        var cfg_mut = cfg;
+        if (cfg_mut.vocab_head_va == 0) {
+            if (cfg.vocab_head_desc) |vh_desc| {
+                const vh_slice = try mega_arena.allocUpload(device, std.mem.asBytes(&vh_desc), 256);
+                cfg_mut.vocab_head_va = vh_slice.va;
+            }
+        }
+
         const state_struct = buildVerifyState(
-            cfg,
+            cfg_mut,
             pkt_buf.va,
             layers_slice.va,
             bank_vas,
@@ -1376,7 +1392,7 @@ pub const Qwen4VerifyMegaWorker = struct {
         const lm_disjoint_m8 = specialized_m8 and (lm_ctas_m8 != gdn_ctas_m8);
         if (has_m8_dual) {
             var st_m8 = buildVerifyState(
-                cfg,
+                cfg_mut,
                 pkt_buf.va,
                 layers_slice.va,
                 bank_vas,

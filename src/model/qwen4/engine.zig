@@ -297,8 +297,10 @@ pub const Qwen4Engine = struct {
 
     pub fn supportsMegakernelModel(self: *const Qwen4Engine) bool {
         const top_k_cap: u32 = if (MEGA_SUPPORTS_HI2_V6) 16 else 8;
-        const lm_head_mega_ok = !self.w.useVocabHead(&self.k) and
-            (self.w.vocab_lm_head == null or self.w.vocab_lm_head.?.has_dense_fallback);
+        const vh_mega_ok = self.w.useVocabHead(&self.k) and self.tp_world == 1 and self.w.mc.quant_format.isHi2V6();
+        const lm_head_mega_ok = vh_mega_ok or
+            (!self.w.useVocabHead(&self.k) and
+                (self.w.vocab_lm_head == null or self.w.vocab_lm_head.?.has_dense_fallback));
         return self.cfg.enable_megakernel and
             lm_head_mega_ok and
             (self.tp_world == 1 or (MEGA_SUPPORTS_TP and self.tp_group != null)) and
@@ -1568,6 +1570,22 @@ pub const Qwen4Engine = struct {
                     .hc_r_local = sh.hc_r_local,
                     .hc_h_local = sh.hc_h_local,
                     .hc_h_off = sh.hc_h_off,
+                    .vocab_head_desc = if (self.tp_world == 1 and self.w.useVocabHead(&self.k)) blk_vh: {
+                        const vh = self.w.vocab_lm_head.?;
+                        break :blk_vh .{
+                            .classes_va = vh.classes_desc.va,
+                            .row_map_va = vh.row_map.va,
+                            .x_hi_va = vh.x_hi.va,
+                            .x_lo_va = vh.x_lo.va,
+                            .x_scale_va = vh.x_scale.va,
+                            .n_classes = vh.n_classes,
+                            .total_padded = vh.total_padded,
+                            .flags = if (vh.rot_in != 0) abi.HIX2_VOCAB_HEAD_FLAG_ROT_IN else 0,
+                            .col_off = vh.col_off,
+                            .col_seed = vh.col_seed,
+                            .pad = 0,
+                        };
+                    } else null,
                 },
             );
             if (r == 0) self.mega_worker = mw else self.peer_mega_workers[r - 1] = mw;
@@ -1773,6 +1791,22 @@ pub const Qwen4Engine = struct {
                         .moe_layer_prof_m8_k = if (dual_m8) moe_layer_prof_m8_k else zero_k,
                         .split_moe_eligible = split_moe_eligible,
                         .primary_m8 = primary_m8,
+                        .vocab_head_desc = if (self.tp_world == 1 and self.w.useVocabHead(&self.k)) blk_vh: {
+                            const vh = self.w.vocab_lm_head.?;
+                            break :blk_vh .{
+                                .classes_va = vh.classes_desc.va,
+                                .row_map_va = vh.row_map.va,
+                                .x_hi_va = vh.x_hi.va,
+                                .x_lo_va = vh.x_lo.va,
+                                .x_scale_va = vh.x_scale.va,
+                                .n_classes = vh.n_classes,
+                                .total_padded = vh.total_padded,
+                                .flags = if (vh.rot_in != 0) abi.HIX2_VOCAB_HEAD_FLAG_ROT_IN else 0,
+                                .col_off = vh.col_off,
+                                .col_seed = vh.col_seed,
+                                .pad = 0,
+                            };
+                        } else null,
                     },
                 );
                 if (r == 0) self.verify_mega_worker = vmw else self.peer_verify_mega_workers[r - 1] = vmw;
