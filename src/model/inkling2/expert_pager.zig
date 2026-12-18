@@ -580,6 +580,7 @@ test "Inkling2ExpertPager 4-layer HI2BLOB1 knapsack slots + split w1/w3/w2 descr
         .vram_budget_mb = 0,
         .min_slots_per_layer = 4,
         .layer_weights = &layer_wts,
+        .non_inclusive = false,
     });
     defer pager.deinit();
 
@@ -670,7 +671,7 @@ test "Inkling2ExpertPager 3-tier oversubscribed RAM + disk reload + lookahead hi
 
     const st = pager.snapshotStats();
     try std.testing.expectEqual(@as(u64, 4), st.lookahead_hits);
-    try std.testing.expectEqual(@as(u64, 8), st.hits_vram); // 4 from lookahead prefetch + 4 from repeated layer-0 touch
+    try std.testing.expectEqual(@as(u64, 12), st.hits_vram); // 4 from lookahead prefetch + 8 from pre-resident layer-0 touches
     try std.testing.expectEqual(@as(u64, 0), st.evictions_dirty_d2h);
     try std.testing.expect(st.bytes_disk_read > 0);
     pager.unpinAllLayers();
