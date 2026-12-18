@@ -410,9 +410,20 @@ pub const TpGroup = struct {
 
     fn needsLinkHold(self: *const TpGroup, ext_queues: ?[]const hal.QueueHandle, sync_host: bool) bool {
         if (self.device.vtable.linkHold == null) return false;
-        // Prefill collectives dispatched asynchronously onto non-capturing compute queues
-        // when prio_queue_handoff=false are serialized on ext_queues; skip redundant per-collective
-        // linkHold barriers there.
+        // Preserve the SDMA link gate whenever SDMA lanes are active: external compute queues
+        // order compute packets, not KFD's independent SDMA copy queues.
+        if (self.device.vtable.sdmaSupported != null) {
+            for (0..self.world) |r| {
+                const dev: u32 = @intCast(r);
+                if (self.device.sdmaSupported(dev, .bulk) or self.device.sdmaSupported(dev, .prefetch)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        // Without active SDMA (no sdmaSupported probe), non-capturing async prefill collectives
+        // on ext_queues when prio_queue_handoff=false are serialized on ext_queues; skip
+        // redundant per-collective linkHold barriers there.
         if (!self.prio_queue_handoff and !sync_host and ext_queues != null) {
             const qs = ext_queues.?;
             var capturing = false;
@@ -423,15 +434,6 @@ pub const TpGroup = struct {
                 }
             }
             if (!capturing) return false;
-        }
-        if (self.device.vtable.sdmaSupported != null) {
-            for (0..self.world) |r| {
-                const dev: u32 = @intCast(r);
-                if (self.device.sdmaSupported(dev, .bulk) or self.device.sdmaSupported(dev, .prefetch)) {
-                    return true;
-                }
-            }
-            return false;
         }
         return true;
     }
@@ -1655,11 +1657,11 @@ test "TpGroup skips async prefill linkHold/handoff barriers when prio_handoff=fa
         .{ .dev_idx = 3, .idx = 13 },
     };
 
-    // 1. Async prefill collective with prio_handoff=false: 0 linkHold/release, 0 handoff barriers.
+    // 1. Async prefill collective with prio_handoff=false and SDMA active: preserves SDMA link gate, 0 handoff barriers.
     try grp.allReduceF16Async(&in_vas, &out_vas, 4096, &ext_qs);
     try grp.allGatherF16Async(&in_vas, &out_vas, 4096, &ext_qs);
-    try std.testing.expectEqual(@as(usize, 0), mock.link_holds);
-    try std.testing.expectEqual(@as(usize, 0), mock.link_releases);
+    try std.testing.expectEqual(@as(usize, 8), mock.link_holds);
+    try std.testing.expectEqual(@as(usize, 8), mock.link_releases);
     try std.testing.expectEqual(@as(usize, 0), mock.barriers);
     try std.testing.expect(mock.kernels > 0);
 
@@ -1670,11 +1672,24 @@ test "TpGroup skips async prefill linkHold/handoff barriers when prio_handoff=fa
     try std.testing.expectEqual(@as(usize, 4), mock.link_holds);
     try std.testing.expectEqual(@as(usize, 4), mock.link_releases);
 
-    // 3. When SDMA is unsupported, sync collective also skips linkHold.
+    // 3. When SDMA is unsupported, both async and sync collectives skip linkHold.
     mock.sdma_ok = false;
     mock.link_holds = 0;
     mock.link_releases = 0;
+    try grp.allReduceF16Async(&in_vas, &out_vas, 4096, &ext_qs);
     try grp.allReduceF16(&in_vas, &out_vas, 6144, &ext_qs, null);
     try std.testing.expectEqual(@as(usize, 0), mock.link_holds);
     try std.testing.expectEqual(@as(usize, 0), mock.link_releases);
+
+    // 4. Without sdmaSupported probe, async non-capturing ext_queues with prio_handoff=false skips linkHold, while sync holds.
+    var vt_no_sdma = vt;
+    vt_no_sdma.sdmaSupported = null;
+    grp.device = .{ .ctx = &mock, .vtable = &vt_no_sdma };
+    mock.link_holds = 0;
+    mock.link_releases = 0;
+    try grp.allReduceF16Async(&in_vas, &out_vas, 4096, &ext_qs);
+    try std.testing.expectEqual(@as(usize, 0), mock.link_holds);
+    try grp.allReduceF16(&in_vas, &out_vas, 6144, &ext_qs, null);
+    try std.testing.expectEqual(@as(usize, 4), mock.link_holds);
+    try std.testing.expectEqual(@as(usize, 4), mock.link_releases);
 }
