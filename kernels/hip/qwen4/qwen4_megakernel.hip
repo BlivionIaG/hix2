@@ -196,9 +196,26 @@ union MegaSmem {
         uint32_t tp_out_idx[MaxM];
         uint32_t timed_out;
     } lm;
-    struct {
-        alignas(16) uint8_t s_w[kMegaWaves][2048];
-        alignas(16) float s_acc[kMegaWaves][1][8][32];
+    union {
+        struct {
+            alignas(16) uint8_t s_w[kMegaWaves][2048];
+            alignas(16) float s_acc[kMegaWaves][1][8][32];
+        };
+        struct {
+            uint64_t vh_va;
+            uint64_t classes_va;
+            uint64_t logits_va;
+            uint32_t rt_global;
+            uint32_t total_rt;
+            uint32_t total_waves;
+            uint32_t vocab_local;
+            uint32_t cl_idx;
+            uint32_t local_row0;
+            uint32_t cl_blk_k;
+            uint32_t blk_sh;
+            uint32_t flush_m1;
+            uint32_t k_cols;
+        } m1[kMegaWaves];
     } vh;
     Hix2SampleSmem sample;
 };
@@ -4466,9 +4483,6 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_quant_a16(
     uint32_t lane) {
     const uint32_t n_kb = k_cols >> 7;
     const uint32_t tot_blocks = (MaxM == 1u) ? n_kb : (m_tokens * n_kb);
-    const uint32_t vh_flags = vh->flags;
-    const uint32_t col_off = vh->col_off;
-    const uint32_t col_seed = vh->col_seed;
 
     for (uint32_t idx = global_wave; idx < tot_blocks; idx += total_waves) {
         const uint32_t tok = (MaxM == 1u) ? 0u : (idx / n_kb);
@@ -4480,11 +4494,12 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_quant_a16(
         float a[4];
         hix2_unpack_h2_word(packed.x, a[0], a[1]);
         hix2_unpack_h2_word(packed.y, a[2], a[3]);
-        if ((vh_flags & HIX2_VOCAB_HEAD_FLAG_ROT_IN) != 0u) {
-            const uint32_t c_base = col_off + col0;
+        if ((vh->flags & HIX2_VOCAB_HEAD_FLAG_ROT_IN) != 0u) {
+            const uint32_t c_base = vh->col_off + col0;
+            const uint32_t c_seed = vh->col_seed;
             #pragma unroll
             for (uint32_t i = 0u; i < 4u; ++i) {
-                a[i] *= hix2_rademacher_sign(col_seed, c_base + i);
+                a[i] *= hix2_rademacher_sign(c_seed, c_base + i);
             }
             hix2_fwht128_wave32_regs(a, lane);
         }
@@ -4524,49 +4539,68 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_gemm(
     uint32_t wave,
     uint32_t lane) {
     if (m_tokens == 0u) return;
-    const uint32_t n_classes = vh->n_classes;
-    const uint32_t total_rt = vh->total_padded >> 4;
-    G_CPTR(Hix2VocabHeadClassDesc) classes = reinterpret_cast<G_CPTR(Hix2VocabHeadClassDesc)>(vh->classes_va);
-    const uint32_t n_kt = k_cols >> 4;
-    auto dummy_desc_fn = [&]() __attribute__((always_inline)) -> G_CPTR(Hix2Hi2V6Desc) {
-        return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(classes);
-    };
-
-    for (uint32_t rt_global = global_wave;
-         rt_global < total_rt;
-         rt_global += total_waves) {
-        const uint32_t wrow_global = rt_global << 4;
-        uint32_t cl_idx = 0u;
-        for (uint32_t c = 0u; c < n_classes; ++c) {
-            const uint32_t soff = classes[c].stage_off;
-            const uint32_t rpad = classes[c].n_rows_padded;
-            if (wrow_global >= soff && wrow_global < soff + rpad) {
-                cl_idx = c;
-                break;
-            }
+    auto& smem = mega_smem<MaxM>();
+    if constexpr (MaxM == 1u) {
+        if (lane == 0u) {
+            smem.vh.m1[wave].vh_va = reinterpret_cast<uint64_t>(vh);
+            smem.vh.m1[wave].classes_va = vh->classes_va;
+            smem.vh.m1[wave].logits_va = logits_va;
+            smem.vh.m1[wave].rt_global = global_wave;
+            smem.vh.m1[wave].total_rt = vh->total_padded >> 4;
+            smem.vh.m1[wave].total_waves = total_waves;
+            smem.vh.m1[wave].vocab_local = vocab_local;
+            smem.vh.m1[wave].k_cols = k_cols;
         }
-        cl_idx = hix2_readfirst_u32(cl_idx);
-        const uint64_t cl_codes_va = classes[cl_idx].codes_va;
-        const uint32_t cl_stage_off = classes[cl_idx].stage_off;
-        const uint32_t cl_n_words = classes[cl_idx].n_words;
-        const uint32_t cl_cid = classes[cl_idx].code_id;
-        const uint32_t local_row0 = wrow_global - cl_stage_off;
-        const uint32_t local_rt = local_row0 >> 4;
-        G_CPTR(uint32_t) codes_base = reinterpret_cast<G_CPTR(uint32_t)>(
-            cl_codes_va + (static_cast<size_t>(local_rt) * n_kt * cl_n_words) * sizeof(uint32_t));
-
-        if constexpr (MaxM == 1u) {
-            G_CPTR(int8_t) x_hi_base = reinterpret_cast<G_CPTR(int8_t)>(vh->x_hi_va);
-            G_CPTR(int8_t) x_lo_base = reinterpret_cast<G_CPTR(int8_t)>(vh->x_lo_va);
-            const uint32_t cl_blk_k = classes[cl_idx].blk_k;
-            const uint32_t blk_sh = (cl_blk_k > 0u)
-                ? static_cast<uint32_t>(__ffs(static_cast<int>(cl_blk_k)) - 1)
-                : 0u;
-            const uint32_t flush_m1 = (cl_blk_k > 0u && cl_blk_k < 128u)
-                ? ((cl_blk_k >> 4) - 1u)
-                : 7u;
-            const uint32_t dec_row = lane >> 1;
-            const uint32_t dec_half = lane & 1u;
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+        const uint32_t n_kt = k_cols >> 4;
+        while (smem.vh.m1[wave].rt_global < smem.vh.m1[wave].total_rt) {
+            uint32_t cl_cid = 0u;
+            uint32_t cl_n_words = 0u;
+            G_CPTR(uint32_t) codes_base = nullptr;
+            {
+                G_CPTR(Hix2Qwen4VocabHeadDesc) lvh =
+                    reinterpret_cast<G_CPTR(Hix2Qwen4VocabHeadDesc)>(smem.vh.m1[wave].vh_va);
+                G_CPTR(Hix2VocabHeadClassDesc) lcls =
+                    reinterpret_cast<G_CPTR(Hix2VocabHeadClassDesc)>(smem.vh.m1[wave].classes_va);
+                const uint32_t n_classes = lvh->n_classes;
+                const uint32_t wrow_global = smem.vh.m1[wave].rt_global << 4;
+                uint32_t ci = 0u;
+                for (uint32_t c = 0u; c < n_classes; ++c) {
+                    const uint32_t soff = lcls[c].stage_off;
+                    const uint32_t rpad = lcls[c].n_rows_padded;
+                    if (wrow_global >= soff && wrow_global < soff + rpad) {
+                        ci = c;
+                        break;
+                    }
+                }
+                ci = hix2_readfirst_u32(ci);
+                const uint32_t local_row0 = wrow_global - lcls[ci].stage_off;
+                const uint32_t local_rt = local_row0 >> 4;
+                cl_n_words = lcls[ci].n_words;
+                cl_cid = lcls[ci].code_id;
+                codes_base = reinterpret_cast<G_CPTR(uint32_t)>(
+                    lcls[ci].codes_va + (static_cast<size_t>(local_rt) * n_kt * cl_n_words) * sizeof(uint32_t));
+                if (lane == 0u) {
+                    const uint32_t blk_k = lcls[ci].blk_k;
+                    smem.vh.m1[wave].cl_idx = ci;
+                    smem.vh.m1[wave].local_row0 = local_row0;
+                    smem.vh.m1[wave].cl_blk_k = blk_k;
+                    smem.vh.m1[wave].blk_sh = (blk_k > 0u)
+                        ? static_cast<uint32_t>(__ffs(static_cast<int>(blk_k)) - 1)
+                        : 0u;
+                    smem.vh.m1[wave].flush_m1 = (blk_k > 0u && blk_k < 128u)
+                        ? ((blk_k >> 4) - 1u)
+                        : 7u;
+                }
+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+                __builtin_amdgcn_wave_barrier();
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+            }
+            auto dummy_desc_fn = [&]() __attribute__((always_inline)) -> G_CPTR(Hix2Hi2V6Desc) {
+                return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(smem.vh.m1[wave].classes_va);
+            };
 
             int32_t acc_hi = 0;
             int32_t acc_lo = 0;
@@ -4577,41 +4611,102 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_gemm(
                 uint32_t q0 = 0u, q1 = 0u;
                 hix2_v6_decode_tile_coop_w32_fn<true, true>(
                     dummy_desc_fn, false, tile_ptr, static_cast<int>(cl_cid), lane, q0, q1);
+                G_CPTR(Hix2Qwen4VocabHeadDesc) lvh =
+                    reinterpret_cast<G_CPTR(Hix2Qwen4VocabHeadDesc)>(smem.vh.m1[wave].vh_va);
+                const uint32_t dec_half = lane & 1u;
                 const uint32_t x_off = (kt << 4) + (dec_half << 3);
-                const uint2 xhi = *reinterpret_cast<G_CPTR(uint2)>(x_hi_base + x_off);
-                const uint2 xlo = *reinterpret_cast<G_CPTR(uint2)>(x_lo_base + x_off);
+                const uint2 xhi = *reinterpret_cast<G_CPTR(uint2)>(
+                    reinterpret_cast<G_CPTR(int8_t)>(lvh->x_hi_va) + x_off);
+                const uint2 xlo = *reinterpret_cast<G_CPTR(uint2)>(
+                    reinterpret_cast<G_CPTR(int8_t)>(lvh->x_lo_va) + x_off);
                 acc_hi = hix2_v6_sdot4(q0, xhi.x, acc_hi);
                 acc_hi = hix2_v6_sdot4(q1, xhi.y, acc_hi);
                 acc_lo = hix2_v6_sdot4(q0, xlo.x, acc_lo);
                 acc_lo = hix2_v6_sdot4(q1, xlo.y, acc_lo);
+                const uint32_t flush_m1 = smem.vh.m1[wave].flush_m1;
                 if ((kt & flush_m1) == flush_m1) {
                     float bs = 1.0f;
+                    const uint32_t cl_blk_k = smem.vh.m1[wave].cl_blk_k;
                     if (cl_blk_k > 0u) {
-                        const uint32_t n_blk = k_cols >> blk_sh;
+                        const uint32_t blk_sh = smem.vh.m1[wave].blk_sh;
+                        const uint32_t n_blk = smem.vh.m1[wave].k_cols >> blk_sh;
                         const uint32_t bi = (kt << 4) >> blk_sh;
-                        G_CPTR(uint16_t) blk_sc_base =
-                            reinterpret_cast<G_CPTR(uint16_t)>(classes[cl_idx].blk_scale_va);
-                        bs = hix2_h_bits2f(blk_sc_base[static_cast<size_t>(local_row0 + dec_row) * n_blk + bi]);
+                        G_CPTR(Hix2VocabHeadClassDesc) lcls =
+                            reinterpret_cast<G_CPTR(Hix2VocabHeadClassDesc)>(smem.vh.m1[wave].classes_va);
+                        G_CPTR(uint16_t) blk_sc_base = reinterpret_cast<G_CPTR(uint16_t)>(
+                            lcls[smem.vh.m1[wave].cl_idx].blk_scale_va);
+                        bs = hix2_h_bits2f(blk_sc_base[
+                            static_cast<size_t>(smem.vh.m1[wave].local_row0 + (lane >> 1)) * n_blk + bi]);
                     }
-                    const float xs = reinterpret_cast<G_CPTR(float)>(vh->x_scale_va)[kt >> 3];
+                    const float xs = reinterpret_cast<G_CPTR(float)>(lvh->x_scale_va)[kt >> 3];
                     f_acc = fmaf(static_cast<float>(acc_hi * 128 + acc_lo), xs * bs, f_acc);
                     acc_hi = 0;
                     acc_lo = 0;
                 }
             }
             f_acc += __shfl_xor(f_acc, 1, 32);
-            if (dec_half == 0u) {
-                G_CPTR(float) scales_base = reinterpret_cast<G_CPTR(float)>(classes[cl_idx].scales_va);
-                G_CPTR(uint32_t) row_map = reinterpret_cast<G_CPTR(uint32_t)>(vh->row_map_va);
-                G_PTR(float) out_f32 = reinterpret_cast<G_PTR(float)>(logits_va);
-                const float rs = scales_base[local_row0 + dec_row];
-                const uint32_t v0 = row_map[wrow_global + dec_row];
-                if (v0 < vocab_local) out_f32[v0] = f_acc * rs;
+            if ((lane & 1u) == 0u) {
+                const uint32_t dec_row = lane >> 1;
+                G_CPTR(Hix2Qwen4VocabHeadDesc) lvh =
+                    reinterpret_cast<G_CPTR(Hix2Qwen4VocabHeadDesc)>(smem.vh.m1[wave].vh_va);
+                G_CPTR(Hix2VocabHeadClassDesc) lcls =
+                    reinterpret_cast<G_CPTR(Hix2VocabHeadClassDesc)>(smem.vh.m1[wave].classes_va);
+                G_CPTR(float) scales_base = reinterpret_cast<G_CPTR(float)>(
+                    lcls[smem.vh.m1[wave].cl_idx].scales_va);
+                G_CPTR(uint32_t) row_map = reinterpret_cast<G_CPTR(uint32_t)>(lvh->row_map_va);
+                G_PTR(float) out_f32 = reinterpret_cast<G_PTR(float)>(smem.vh.m1[wave].logits_va);
+                const float rs = scales_base[smem.vh.m1[wave].local_row0 + dec_row];
+                const uint32_t v0 = row_map[(smem.vh.m1[wave].rt_global << 4) + dec_row];
+                if (v0 < smem.vh.m1[wave].vocab_local) out_f32[v0] = f_acc * rs;
             }
-        } else {
-        auto& smem = mega_smem<MaxM>();
-        const uint32_t wave_s = hix2_readfirst_u32(wave);
-        const uint32_t n_kb = uniform_u32(k_cols >> 7);
+            if (lane == 0u) {
+                smem.vh.m1[wave].rt_global += smem.vh.m1[wave].total_waves;
+            }
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+            __builtin_amdgcn_wave_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+        }
+        return;
+    }
+
+    const uint32_t n_classes = uniform_u32(vh->n_classes);
+    const uint32_t total_rt = uniform_u32(vh->total_padded >> 4);
+    const uint32_t tot_waves = uniform_u32(total_waves);
+    const uint32_t wave_s = uniform_u32(wave);
+    G_CPTR(Hix2VocabHeadClassDesc) classes = reinterpret_cast<G_CPTR(Hix2VocabHeadClassDesc)>(uniform_u64(vh->classes_va));
+    const uint32_t n_kb = uniform_u32(k_cols >> 7);
+    const uint32_t n_kt = uniform_u32(k_cols >> 4);
+    const uint32_t lr = lane & 7u;
+    const uint32_t lc = lane >> 3;
+    const uint32_t dec_row = lane >> 1;
+    const uint32_t dec_half = lane & 1u;
+    auto dummy_desc_fn = [&]() __attribute__((always_inline)) -> G_CPTR(Hix2Hi2V6Desc) {
+        return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(classes);
+    };
+
+    for (uint32_t rt_global = uniform_u32(global_wave);
+         rt_global < total_rt;
+         rt_global += tot_waves) {
+        const uint32_t wrow_global = uniform_u32(rt_global << 4);
+        uint32_t cl_idx = 0u;
+        for (uint32_t c = 0u; c < n_classes; ++c) {
+            const uint32_t soff = hix2_readfirst_u32(classes[c].stage_off);
+            const uint32_t rpad = hix2_readfirst_u32(classes[c].n_rows_padded);
+            if (wrow_global >= soff && wrow_global < soff + rpad) {
+                cl_idx = c;
+                break;
+            }
+        }
+        cl_idx = hix2_readfirst_u32(cl_idx);
+        const uint64_t cl_codes_va = uniform_u64(classes[cl_idx].codes_va);
+        const uint32_t cl_stage_off = hix2_readfirst_u32(classes[cl_idx].stage_off);
+        const uint32_t cl_n_words = hix2_readfirst_u32(classes[cl_idx].n_words);
+        const uint32_t cl_cid = hix2_readfirst_u32(classes[cl_idx].code_id);
+        const uint32_t local_row0 = uniform_u32(wrow_global - cl_stage_off);
+        const uint32_t local_rt = uniform_u32(local_row0 >> 4);
+        G_CPTR(uint32_t) codes_base = reinterpret_cast<G_CPTR(uint32_t)>(uniform_u64(
+            cl_codes_va + (static_cast<size_t>(local_rt) * n_kt * cl_n_words) * sizeof(uint32_t)));
+
         uint32_t n_j = 1u;
         asm volatile("" : "+v"(n_j));
         n_j = hix2_readfirst_u32(n_j);
@@ -4623,14 +4718,12 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_gemm(
 
         #pragma nounroll
         for (uint32_t kb = 0u; kb < n_kb; ++kb) {
-            const uint32_t dec_row = lane >> 1;
-            const uint32_t dec_half = lane & 1u;
             #pragma nounroll
             for (uint32_t ks = 0u; ks < 8u; ++ks) {
                 const uint32_t kt = (kb << 3) + ks;
                 G_CPTR(uint32_t) tile_ptr = codes_base + static_cast<size_t>(kt) * cl_n_words;
                 uint32_t q0 = 0u, q1 = 0u;
-                hix2_v6_decode_tile_coop_w32_fn<true, true>(
+                hix2_v6_decode_tile_coop_w32_fn<true>(
                     dummy_desc_fn, false, tile_ptr, static_cast<int>(cl_cid), lane, q0, q1);
                 const uint32_t lds_off =
                     (dec_row << 7) + ((ks ^ (dec_row & 7u)) << 4) + (dec_half << 3);
@@ -4640,22 +4733,17 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_gemm(
             __builtin_amdgcn_wave_barrier();
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
 
+            G_CPTR(int8_t) x_hi_base = reinterpret_cast<G_CPTR(int8_t)>(uniform_u64(vh->x_hi_va));
+            G_CPTR(int8_t) x_lo_base = reinterpret_cast<G_CPTR(int8_t)>(uniform_u64(vh->x_lo_va));
+            G_CPTR(float) x_sc_base = reinterpret_cast<G_CPTR(float)>(uniform_u64(vh->x_scale_va));
+            const uint32_t cl_blk_k = hix2_readfirst_u32(classes[cl_idx].blk_k);
+            G_CPTR(uint16_t) blk_sc_base = (cl_blk_k > 0u)
+                ? reinterpret_cast<G_CPTR(uint16_t)>(uniform_u64(classes[cl_idx].blk_scale_va))
+                : nullptr;
+            const uint32_t n_blk = (cl_blk_k > 0u) ? uniform_u32(k_cols / cl_blk_k) : 0u;
+
             #pragma nounroll
             for (uint32_t j = 0u; j < n_j; ++j) {
-                const uint32_t lr = lane & 7u;
-                const uint32_t lc = lane >> 3;
-                G_CPTR(int8_t) x_hi_base = reinterpret_cast<G_CPTR(int8_t)>(vh->x_hi_va);
-                G_CPTR(int8_t) x_lo_base = reinterpret_cast<G_CPTR(int8_t)>(vh->x_lo_va);
-                G_CPTR(float) x_sc_base = reinterpret_cast<G_CPTR(float)>(vh->x_scale_va);
-                const uint32_t cl_blk_k = hix2_readfirst_u32(classes[cl_idx].blk_k);
-                G_CPTR(uint16_t) blk_sc_base = (cl_blk_k > 0u)
-                    ? reinterpret_cast<G_CPTR(uint16_t)>(classes[cl_idx].blk_scale_va)
-                    : nullptr;
-                const uint32_t blk_sh = (cl_blk_k > 0u)
-                    ? static_cast<uint32_t>(__ffs(static_cast<int>(cl_blk_k)) - 1)
-                    : 0u;
-                const uint32_t n_blk = (cl_blk_k > 0u) ? (k_cols >> blk_sh) : 0u;
-
                 int32_t raw0[4] = {0, 0, 0, 0};
                 int32_t raw1[4] = {0, 0, 0, 0};
                 #pragma nounroll
@@ -4709,7 +4797,7 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_gemm(
                 }
                 float bs0 = 1.0f, bs1 = 1.0f;
                 if (cl_blk_k > 0u) {
-                    const uint32_t bi = (cl_blk_k == 128u) ? kb : ((kb << 7) >> blk_sh);
+                    const uint32_t bi = (cl_blk_k == 128u) ? kb : ((kb << 7) / cl_blk_k);
                     bs0 = hix2_h_bits2f(blk_sc_base[static_cast<size_t>(local_row0 + lr) * n_blk + bi]);
                     bs1 = hix2_h_bits2f(blk_sc_base[static_cast<size_t>(local_row0 + lr + 8u) * n_blk + bi]);
                 }
@@ -4729,11 +4817,9 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_gemm(
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
         }
 
-        const uint32_t lr = lane & 7u;
-        const uint32_t lc = lane >> 3;
-        G_CPTR(float) scales_base = reinterpret_cast<G_CPTR(float)>(classes[cl_idx].scales_va);
-        G_CPTR(uint32_t) row_map = reinterpret_cast<G_CPTR(uint32_t)>(vh->row_map_va);
-        G_PTR(float) out_f32 = reinterpret_cast<G_PTR(float)>(logits_va);
+        G_CPTR(float) scales_base = reinterpret_cast<G_CPTR(float)>(uniform_u64(classes[cl_idx].scales_va));
+        G_CPTR(uint32_t) row_map = reinterpret_cast<G_CPTR(uint32_t)>(uniform_u64(vh->row_map_va));
+        G_PTR(float) out_f32 = reinterpret_cast<G_PTR(float)>(uniform_u64(logits_va));
         const float rs0 = scales_base[local_row0 + lr];
         const float rs1 = scales_base[local_row0 + lr + 8u];
         const uint32_t v0 = row_map[wrow_global + lr];
@@ -4749,7 +4835,6 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_gemm(
                     if (v1 < vocab_local) out_f32[base + v1] = smem.vh.s_acc[wave_s][j][4u + q][lane] * rs1;
                 }
             }
-        }
         }
     }
 }
