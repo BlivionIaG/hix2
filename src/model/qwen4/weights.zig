@@ -2320,15 +2320,20 @@ pub const Qwen4Weights = struct {
             const full_w = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, false, tp_world, sh.shard_qsa_kv, sh.hc_sharded);
             const off_w = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, true, tp_world, sh.shard_qsa_kv, sh.hc_sharded);
             const tot_exp = full_w -| off_w;
+            const non_inc = pager_cfg_plan.resolveNonInclusive();
+            const vram_cap_bytes = @as(u64, cfg.moe_offload_vram_mb) * 1024 * 1024;
             if (cfg.moe_offload_ram_slots_per_layer > 0 and mc.n_routed_experts > 0) {
                 const frac = @min(@as(u64, cfg.moe_offload_ram_slots_per_layer), @as(u64, @intCast(mc.n_routed_experts)));
                 break :blk_mram (tot_exp * frac) / @as(u64, @intCast(mc.n_routed_experts));
             }
             if (cfg.moe_offload_ram_mb > 0) {
                 const req = @as(u64, cfg.moe_offload_ram_mb) * 1024 * 1024;
-                break :blk_mram @min(tot_exp, @max(req, @as(u64, cfg.moe_offload_vram_mb) * 1024 * 1024));
+                if (non_inc) {
+                    break :blk_mram @min(tot_exp -| vram_cap_bytes, req);
+                }
+                break :blk_mram @min(tot_exp, @max(req, vram_cap_bytes));
             }
-            break :blk_mram tot_exp;
+            break :blk_mram if (non_inc) (tot_exp -| vram_cap_bytes) else tot_exp;
         };
 
         var ple_total_bytes: u64 = 0;

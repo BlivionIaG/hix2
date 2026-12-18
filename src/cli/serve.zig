@@ -396,6 +396,11 @@ pub fn computeQwen4MoeOffloadBudget(
     return @intCast(@max(@as(u64, 1), (clamped_bytes + mib - 1) / mib));
 }
 
+pub fn requiredMoeOffloadRamBytes(offloaded_experts_bytes: u64, moe_offload_vram_mb: usize, non_inclusive: bool) u64 {
+    if (!non_inclusive) return offloaded_experts_bytes;
+    return offloaded_experts_bytes -| (@as(u64, moe_offload_vram_mb) * 1024 * 1024);
+}
+
 pub fn resolveExplicitMoeOffload(
     avail_vram_bytes: u64,
     full_weights_bytes: u64,
@@ -1216,10 +1221,11 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     }
     if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null) {
         const offloaded_experts = q4_est_full.weights_bytes -| off_weights;
-        if (@as(u64, offload_plan.moe_offload_ram_mb) * 1024 * 1024 < offloaded_experts) {
+        const needed_ram = requiredMoeOffloadRamBytes(offloaded_experts, offload_plan.moe_offload_vram_mb, util_mod.env.isMoeNonInclusiveEnabled());
+        if (@as(u64, offload_plan.moe_offload_ram_mb) * 1024 * 1024 < needed_ram) {
             try out.print(
-                "Error: MoE offload RAM share ({d} MiB/rank) is smaller than offloaded experts ({d} MiB/rank) and --spill-dir is unset; increase --ram-budget-mb or pass --spill-dir <dir>\n",
-                .{ offload_plan.moe_offload_ram_mb, offloaded_experts / (1024 * 1024) },
+                "Error: MoE offload RAM share ({d} MiB/rank) is smaller than cold offloaded experts ({d} MiB/rank) and --spill-dir is unset; increase --ram-budget-mb or pass --spill-dir <dir>\n",
+                .{ offload_plan.moe_offload_ram_mb, needed_ram / (1024 * 1024) },
             );
             return error.InvalidArgs;
         }
@@ -1593,10 +1599,11 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     }
     if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null) {
         const offloaded_experts = full_weights_per_rank -| offloaded_per_rank;
-        if (@as(u64, offload_plan.moe_offload_ram_mb) * 1024 * 1024 < offloaded_experts) {
+        const needed_ram = requiredMoeOffloadRamBytes(offloaded_experts, offload_plan.moe_offload_vram_mb, util_mod.env.isMoeNonInclusiveEnabled());
+        if (@as(u64, offload_plan.moe_offload_ram_mb) * 1024 * 1024 < needed_ram) {
             try out.print(
-                "Error: MoE offload RAM share ({d} MiB/rank) is smaller than offloaded experts ({d} MiB/rank) and --spill-dir is unset; increase --ram-budget-mb or pass --spill-dir <dir>\n",
-                .{ offload_plan.moe_offload_ram_mb, offloaded_experts / (1024 * 1024) },
+                "Error: MoE offload RAM share ({d} MiB/rank) is smaller than cold offloaded experts ({d} MiB/rank) and --spill-dir is unset; increase --ram-budget-mb or pass --spill-dir <dir>\n",
+                .{ offload_plan.moe_offload_ram_mb, needed_ram / (1024 * 1024) },
             );
             return error.InvalidArgs;
         }
@@ -1991,6 +1998,11 @@ test "Qwen4ServeOpts defaults kv_cache_mode to fp16 and resolveAutoOffload adapt
     const exp20 = resolveExplicitMoeOffload(22 * giB, 18 * giB, 3 * giB, 2 * giB, 4096, mb20);
     try std.testing.expect(exp20.can_fit);
     try std.testing.expectEqual(mb20, exp20.moe_offload_vram_mb);
+
+    // Non-inclusive offload subtracts VRAM resident MoE capacity from required host RAM without spill
+    try std.testing.expectEqual(@as(u64, 48 * giB), requiredMoeOffloadRamBytes(48 * giB, 16 * 1024, false));
+    try std.testing.expectEqual(@as(u64, 32 * giB), requiredMoeOffloadRamBytes(48 * giB, 16 * 1024, true));
+    try std.testing.expectEqual(@as(u64, 0), requiredMoeOffloadRamBytes(12 * giB, 16 * 1024, true));
 
     // Expanding --moe-topk scales minimum offload pool budget for allocMoeTopk()
     var mc_exp = mc_q4;
