@@ -1048,21 +1048,6 @@ struct Hix2Qwen4MegaState {
     uint64_t hc_out_shard_va;          /* [max_m, hc_h_local] F16 scratch */
     uint32_t hc_h_local;               /* local HC hidden cols when HC is TP-sharded */
     uint32_t hc_h_off;                 /* global HC hidden col offset */
-    uint64_t vocab_head_va;            /* optional Hix2Qwen4VocabHeadDesc* for kir_vocab_head LM head (0 = disabled) */
-};
-
-struct Hix2Qwen4VocabHeadDesc {
-    uint64_t classes_va;               /* Hix2VocabHeadClassDesc[n_classes] */
-    uint64_t row_map_va;               /* uint32_t[total_padded] -> local vocab row or SENTINEL */
-    uint64_t x_hi_va;                  /* int8[max_m, H] A16 activation scratch */
-    uint64_t x_lo_va;                  /* int8[max_m, H] A16 activation scratch */
-    uint64_t x_scale_va;               /* float[max_m, H / 128] A16 activation scale scratch */
-    uint32_t n_classes;                /* 1..HIX2_VOCAB_HEAD_MAX_CLASSES */
-    uint32_t total_padded;             /* sum of n_rows_padded across classes (multiple of 16) */
-    uint32_t flags;                    /* HIX2_VOCAB_HEAD_FLAG_* (bit 0: ROT_IN) */
-    uint32_t col_off;                  /* K shard offset for HIX2_SEED_COL */
-    uint32_t col_seed;                 /* column sign-flip PRNG seed */
-    uint32_t pad;
 };
 
 struct Hix2Qwen4MegaLaunchArgs {
@@ -1241,7 +1226,6 @@ struct Hix2Qwen4VerifyState {
     uint64_t dflash2_aux_va;    /* rank 0 DFlash2 [m_tokens, num_aux, H] f16 capture buffer (0 = disabled) */
     uint32_t dflash2_num_aux;
     uint32_t dflash2_pad;
-    uint64_t vocab_head_va;     /* optional Hix2Qwen4VocabHeadDesc* for kir_vocab_head LM head (0 = disabled) */
 };
 
 struct Hix2Qwen4VerifyLaunchArgs {
@@ -2086,12 +2070,11 @@ static_assert(sizeof(struct Hix2Qwen4MegaLayerDesc) == 480, "Hix2Qwen4MegaLayerD
 static_assert(sizeof(struct Hix2Qwen4MegaSlotLayerState) == 48, "Hix2Qwen4MegaSlotLayerState size");
 static_assert(sizeof(struct Hix2Qwen4StepPacket) == 128, "Hix2Qwen4StepPacket size");
 static_assert(__builtin_offsetof(struct Hix2Qwen4StepPacket, complete_seq) == 64, "Hix2Qwen4StepPacket cacheline split");
-static_assert(sizeof(struct Hix2Qwen4MegaState) == 776, "Hix2Qwen4MegaState size");
-static_assert(sizeof(struct Hix2Qwen4VocabHeadDesc) == 64, "Hix2Qwen4VocabHeadDesc size");
+static_assert(sizeof(struct Hix2Qwen4MegaState) == 768, "Hix2Qwen4MegaState size");
 static_assert(sizeof(struct Hix2Qwen4MegaLaunchArgs) == 8, "Hix2Qwen4MegaLaunchArgs size");
 static_assert(sizeof(struct Hix2Qwen4VerifyStepPacket) == 128, "Hix2Qwen4VerifyStepPacket size");
 static_assert(__builtin_offsetof(struct Hix2Qwen4VerifyStepPacket, done_seq) == 64, "Hix2Qwen4VerifyStepPacket cacheline split");
-static_assert(sizeof(struct Hix2Qwen4VerifyState) == 880, "Hix2Qwen4VerifyState size");
+static_assert(sizeof(struct Hix2Qwen4VerifyState) == 872, "Hix2Qwen4VerifyState size");
 static_assert(sizeof(struct Hix2Qwen4VerifyLaunchArgs) == 8, "Hix2Qwen4VerifyLaunchArgs size");
 static_assert(sizeof(struct Hix2Qwen4VerifySliceArgs) == 16, "Hix2Qwen4VerifySliceArgs size");
 static_assert(sizeof(struct Hix2Qwen4VerifyMoeLayerArgs) == 32, "Hix2Qwen4VerifyMoeLayerArgs size");
