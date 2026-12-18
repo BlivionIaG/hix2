@@ -1587,19 +1587,9 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     var pack_dense_i8_bytes: u64 = 0;
     var pack_has_dspark = false;
     var pack_is_single_copy = false;
-    var ink_pb_per_layer: ?[]usize = null;
-    defer if (ink_pb_per_layer) |pb| c.allocator.free(pb);
     if (c.pack_file_path) |pfp| {
         var stream = try hix2pack.Hix2PackStream.open(c.allocator, pfp, true, false);
         defer stream.deinit();
-        if (c.tp_world <= 1) {
-            ink_pb_per_layer = try inkling2_expert_pager.Inkling2ExpertPager.measureStreamedPageBytesFromStream(
-                c.allocator,
-                &stream,
-                c.active_model_cfg.num_hidden_layers,
-                c.active_model_cfg.n_routed_experts,
-            );
-        }
         pack_payload_bytes = stream.header.payload_bytes;
         pack_has_dspark = (stream.header.meta.flags & 2) != 0;
         pack_is_single_copy = (stream.header.meta.flags & hix2pack.PACK_FLAG_SINGLE_COPY_MOE) != 0;
@@ -1678,15 +1668,32 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null) {
         const offloaded_experts = full_weights_per_rank -| offloaded_per_rank;
         const ink_min_slots = (expert_pager.MoeOffloadConfig{}).min_slots_per_layer;
-        const needed_ram = try requiredMoeOffloadRamBytesPlanned(
+        const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
+        const measured_cold = if (c.pack_file_path) |pfp| blk_ink_m: {
+            var stream = try hix2pack.Hix2PackStream.open(c.allocator, pfp, true, false);
+            defer stream.deinit();
+            break :blk_ink_m try inkling2_expert_pager.Inkling2ExpertPager.computeColdRamNoSpillBytesFromStream(
+                c.allocator,
+                &stream,
+                null,
+                c.active_model_cfg.num_hidden_layers,
+                c.active_model_cfg.n_routed_experts,
+                c.active_model_cfg.intermediate_size,
+                c.tp_world,
+                offload_plan.moe_offload_vram_mb,
+                ink_min_slots,
+                non_inc,
+            );
+        } else null;
+        const needed_ram = measured_cold orelse try requiredMoeOffloadRamBytesPlanned(
             c.allocator,
             offloaded_experts,
             offload_plan.moe_offload_vram_mb,
-            ink_pb_per_layer,
+            null,
             c.active_model_cfg.num_hidden_layers,
             c.active_model_cfg.n_routed_experts,
             ink_min_slots,
-            util_mod.env.isMoeNonInclusiveEnabled(),
+            non_inc,
         );
         if (@as(u64, offload_plan.moe_offload_ram_mb) * 1024 * 1024 < needed_ram) {
             try out.print(
