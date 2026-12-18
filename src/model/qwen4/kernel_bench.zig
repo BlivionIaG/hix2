@@ -2137,9 +2137,8 @@ fn benchQsaGroup(
     const max_sel = FlashNextTp4.qsa_max_sel;
     const blk_sz = FlashNextTp4.qsa_blk_sz;
     const comp_ratio = FlashNextTp4.qsa_compress_ratio;
-    const gqa = h_q / h_kv;
     const is_rdna3 = device.gfxTarget(0) >= 110000;
-    const tile_q: u32 = if (is_rdna3) 16 else (if (gqa <= 4) 8 else 32 / gqa);
+    const tile_q: u32 = if (is_rdna3) 16 else 8;
     const qsa_threads: u32 = if (is_rdna3) 512 else 256;
     const gx: u32 = (M + tile_q - 1) / tile_q;
 

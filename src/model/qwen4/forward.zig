@@ -20,6 +20,7 @@ const prof_mod = @import("../../sched/prof.zig");
 const cpu_moe = @import("../../cpu/moe_expert.zig");
 const cpu_tail = @import("../../cpu/cpu_tail.zig");
 const step_pipeline = @import("../../sched/step_pipeline.zig");
+const arch_spec = @import("../../gpu/arch_spec.zig");
 
 const q_pipe = types.q_pipe;
 const q_par = types.q_par;
@@ -86,9 +87,34 @@ const DenseGemmKind = enum { v5, v6 };
 const DenseGemmCfg = struct {
     bm: u32,
     sk: u32,
+    use_slc: bool = false,
 };
 
-fn chooseDenseSplitKForBm(
+fn archIdFromGfxTarget(gfx_target: u32) arch_spec.ArchId {
+    if (gfx_target != 0 and gfx_target != hal.CPU_GFX_TARGET) {
+        var arch_buf: [16]u8 = undefined;
+        if (arch_spec.parseArchName(hal.formatGfxArch(gfx_target, &arch_buf))) |id| {
+            return id;
+        }
+    }
+    return if (gfx_target >= 110000) .gfx1100 else .gfx1030;
+}
+
+fn supportsV6Bn128(d0: *const abi.Hix2Hi2V6Desc, is_rdna2: bool) bool {
+    if (!is_rdna2) return false;
+    const bk = d0.blk_k;
+    if (!(bk == 0 or (bk >= 128 and (bk & 127) == 0))) return false;
+    if (d0.r_total < 128 or (d0.r_total & 127) != 0) return false;
+    const is_soa = (d0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
+    if (!is_soa) return true;
+    return switch (d0.uniform_cid) {
+        23, 9 => true,
+        18, 20 => (d0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0,
+        else => false,
+    };
+}
+
+fn chooseDenseGemmTilePlan(
     kind: DenseGemmKind,
     bm: u32,
     m_tokens: u32,
@@ -96,36 +122,47 @@ fn chooseDenseSplitKForBm(
     k_cols: u32,
     cu_count: u32,
     max_partial_elems: usize,
-) u32 {
-    const nchunks: u32 = switch (kind) {
-        .v5 => k_cols / 128,
-        .v6 => k_cols / 16,
+    gfx_target: u32,
+    use_v6_bn128: bool,
+) arch_spec.RuntimeSchedulePlan {
+    const spec = arch_spec.specFor(archIdFromGfxTarget(gfx_target));
+    const eff_cu: u32 = if (cu_count > 0) cu_count else spec.default_cus;
+    const tile_bn: u32 = switch (kind) {
+        .v5 => 256,
+        .v6 => if (use_v6_bn128) 128 else 64,
     };
-    switch (kind) {
-        .v5 => if (nchunks < 8) return 1,
-        .v6 => if (nchunks < 16 or k_cols < 512) return 1,
-    }
-    const gx = (m_tokens + bm - 1) / bm;
-    const g_r = (r_total + 63) / 64;
-    const gy: u32 = switch (kind) {
-        .v5 => (g_r + 3) / 4,
-        .v6 => g_r,
+    const tile_bk: u32 = switch (kind) {
+        .v5 => 128,
+        .v6 => 64,
     };
-    const ctas = gx * gy;
-    const eff_cu: u32 = if (cu_count > 0) cu_count else 72;
-    if (ctas == 0 or ctas >= eff_cu) return 1;
-    const target_ctas: u32 = eff_cu * 2;
-    var max_sk: u32 = 1;
-    while (max_sk * 2 <= 8 and ctas * max_sk * 2 <= target_ctas) {
-        max_sk *= 2;
+    const tile_lds: u32 = if (kind == .v6 and use_v6_bn128 and bm == 64) 16384 else 8192;
+    const block_waves: u32 = if (kind == .v6 and use_v6_bn128 and bm == 64) 8 else if (bm == 64 or kind == .v5) 4 else 2;
+    var plan = arch_spec.planGemmSchedule(
+        spec,
+        eff_cu,
+        m_tokens,
+        r_total,
+        k_cols,
+        bm,
+        tile_bn,
+        tile_bk,
+        1,
+        tile_lds,
+        block_waves,
+        96,
+        max_partial_elems * 4,
+    );
+    const ntm = if (m_tokens == 0) 0 else (m_tokens + bm - 1) / bm;
+    const ntn = if (r_total == 0) 0 else (r_total + tile_bn - 1) / tile_bn;
+    const spatial = ntm * ntn;
+    // Keep split_k=1 once all CUs already receive >= 1 CTA of 2..8 waves, and honor
+    // the v6 k_cols>=512 and <=8 partial-buffer bounds.
+    if (spatial >= eff_cu or (kind == .v6 and (k_cols < 512 or k_cols / 16 < 16))) {
+        plan.split_k = 1;
+    } else if (plan.split_k > 8) {
+        plan.split_k = 8;
     }
-    var sk: u32 = max_sk;
-    while (sk > 1) : (sk /= 2) {
-        if (nchunks >= sk * 4 and @as(usize, sk) * @as(usize, m_tokens) * @as(usize, r_total) <= max_partial_elems) {
-            return sk;
-        }
-    }
-    return 1;
+    return plan;
 }
 
 fn selectV6Bn128Kernel(
@@ -135,11 +172,8 @@ fn selectV6Bn128Kernel(
     sk: u32,
     is_rdna2: bool,
 ) ?struct { kern: hal.KernelDesc, nt: u32 } {
-    if (sk != 1 or !is_rdna2) return null;
+    if (sk != 1 or !supportsV6Bn128(d0, is_rdna2)) return null;
     if (bm != 64 and bm != 32) return null;
-    const bk = d0.blk_k;
-    if (!(bk == 0 or (bk >= 128 and (bk & 127) == 0))) return null;
-    if (d0.r_total < 128 or (d0.r_total & 127) != 0) return null;
     const is_soa = (d0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
     const nt: u32 = if (bm == 64) 256 else 128;
     if (!is_soa) {
@@ -148,6 +182,7 @@ fn selectV6Bn128Kernel(
     return switch (d0.uniform_cid) {
         23 => .{ .kern = if (bm == 64) ks.v6_gemm_a8_bm64_bn128_plain8 else ks.v6_gemm_a8_bm32_bn128_plain8, .nt = nt },
         9 => .{ .kern = if (bm == 64) ks.v6_gemm_a8_bm64_bn128_cid9 else ks.v6_gemm_a8_bm32_bn128_cid9, .nt = nt },
+        18, 20 => .{ .kern = if (bm == 64) ks.v6_gemm_a8_bm64_bn128 else ks.v6_gemm_a8_bm32_bn128, .nt = nt },
         else => null,
     };
 }
@@ -159,34 +194,49 @@ fn chooseDenseGemmConfig(
     k_cols: u32,
     cu_count: u32,
     max_partial_elems: usize,
+    gfx_target: u32,
+    v6_bn128_eligible: bool,
 ) DenseGemmCfg {
+    const eff_cu: u32 = if (cu_count > 0) cu_count else arch_spec.specFor(archIdFromGfxTarget(gfx_target)).default_cus;
     if (m_tokens <= 16) {
-        return .{
-            .bm = 16,
-            .sk = chooseDenseSplitKForBm(kind, 16, m_tokens, r_total, k_cols, cu_count, max_partial_elems),
-        };
+        const p16 = chooseDenseGemmTilePlan(kind, 16, m_tokens, r_total, k_cols, eff_cu, max_partial_elems, gfx_target, false);
+        return .{ .bm = 16, .sk = p16.split_k, .use_slc = p16.use_slc };
     }
-    const g_r = (r_total + 63) / 64;
-    const eff_cu: u32 = if (cu_count > 0) cu_count else 72;
+    const use_bn128 = (kind == .v6 and v6_bn128_eligible);
     if (m_tokens >= 48) {
-        const gx64 = (m_tokens + 63) / 64;
-        const ctas64: u32 = switch (kind) {
-            .v5 => gx64 * ((g_r + 3) / 4),
-            .v6 => gx64 * g_r,
+        const tile_bn64: u32 = switch (kind) {
+            .v5 => 256,
+            .v6 => if (use_bn128) 128 else 64,
         };
-        const sk64 = chooseDenseSplitKForBm(kind, 64, m_tokens, r_total, k_cols, cu_count, max_partial_elems);
+        const gx64 = (m_tokens + 63) / 64;
+        const gy64 = (r_total + tile_bn64 - 1) / tile_bn64;
+        const ctas64 = gx64 * gy64;
+        const p64 = chooseDenseGemmTilePlan(kind, 64, m_tokens, r_total, k_cols, eff_cu, max_partial_elems, gfx_target, use_bn128);
+        if (use_bn128) {
+            // Model BN=128 accurately: only take bm=64+bn128 when (r_total+127)/128 fills >= eff_cu;
+            // otherwise check bm=32+bn128 before splitting K on bn64.
+            if (ctas64 >= eff_cu and p64.split_k == 1) {
+                return .{ .bm = 64, .sk = 1, .use_slc = p64.use_slc };
+            }
+            const gx32 = (m_tokens + 31) / 32;
+            const ctas32_128 = gx32 * gy64;
+            if (ctas32_128 >= eff_cu) {
+                const p32_128 = chooseDenseGemmTilePlan(kind, 32, m_tokens, r_total, k_cols, eff_cu, max_partial_elems, gfx_target, true);
+                if (p32_128.split_k == 1) {
+                    return .{ .bm = 32, .sk = 1, .use_slc = p32_128.use_slc };
+                }
+            }
+        }
         const threshold: u32 = switch (kind) {
             .v5 => cu_count,
             .v6 => eff_cu,
         };
-        if (ctas64 * sk64 >= threshold) {
-            return .{ .bm = 64, .sk = sk64 };
+        if (ctas64 * p64.split_k >= threshold) {
+            return .{ .bm = 64, .sk = p64.split_k, .use_slc = p64.use_slc };
         }
     }
-    return .{
-        .bm = 32,
-        .sk = chooseDenseSplitKForBm(kind, 32, m_tokens, r_total, k_cols, cu_count, max_partial_elems),
-    };
+    const p32 = chooseDenseGemmTilePlan(kind, 32, m_tokens, r_total, k_cols, eff_cu, max_partial_elems, gfx_target, use_bn128);
+    return .{ .bm = 32, .sk = p32.split_k, .use_slc = p32.use_slc };
 }
 
 fn v5DenseUsesSplitK(device: hal.DeviceHAL, dev_idx: u32, vh: types.V5WeightHandle, m_tokens: u32) bool {
@@ -203,6 +253,8 @@ fn v5DenseUsesSplitK(device: hal.DeviceHAL, dev_idx: u32, vh: types.V5WeightHand
         d0.k_cols,
         deviceCuCount(device, dev_idx),
         hi2_v5.V5_SPLITK_MAX_ELEMS,
+        device.gfxTarget(dev_idx),
+        false,
     );
     return cfg.sk > 1;
 }
@@ -1000,10 +1052,26 @@ pub fn submitV5DenseMatmulGroup(
                 try submitTwoPassDecodeChunk(self, rk, op, plan, rk.scratch.v5_splitk_partials[i].va, 0, opts);
                 continue;
             }
+            const gfx_target = self.device.gfxTarget(@intCast(rk.dev_idx));
             if (m_tokens <= 8) {
                 const n_rt: u32 = (d0.r_total + 15) / 16;
                 const n_kt: u32 = d0.k_cols / 16;
-                const use_slc_v6: u32 = if (m_tokens == 1 and d0.r_total > 16384) 1 else 0;
+                const gemv_plan = arch_spec.planGemmSchedule(
+                    arch_spec.specFor(archIdFromGfxTarget(gfx_target)),
+                    cu_count,
+                    m_tokens,
+                    d0.r_total,
+                    d0.k_cols,
+                    16,
+                    16,
+                    16,
+                    1,
+                    8192,
+                    4,
+                    96,
+                    0,
+                );
+                const use_slc_v6: u32 = if (gemv_plan.use_slc or (m_tokens == 1 and d0.r_total > 16384) or (m_tokens >= 2 and d0.r_total >= 2048)) 1 else 0;
                 const dv_args = makeV5GemvArgs(op.x_i8_va, op.x_sc_va, op.vh, op.out_va, m_tokens, op.out_stride, op.out_f32, use_slc_v6);
                 if (m_tokens >= 2) {
                     const v6_soa = (op.vh.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
@@ -1024,7 +1092,9 @@ pub fn submitV5DenseMatmulGroup(
                     try self.device.submitKernelEx(rk.q, rk.k.v6_gemv_a8, .{ n_rt, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&dv_args), null, opts);
                 }
             } else {
-                const v6_cfg = chooseDenseGemmConfig(.v6, m_tokens, d0.r_total, d0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS);
+                const is_rdna2 = (gfx_target < 110000);
+                const v6_bn128_ok = supportsV6Bn128(&op.vh.v6_desc0, is_rdna2);
+                const v6_cfg = chooseDenseGemmConfig(.v6, m_tokens, d0.r_total, d0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS, gfx_target, v6_bn128_ok);
                 const bm: u32 = v6_cfg.bm;
                 const sk: u32 = v6_cfg.sk;
                 sks[i] = sk;
@@ -1041,7 +1111,6 @@ pub fn submitV5DenseMatmulGroup(
                     op.out_f32,
                     sk,
                 );
-                const is_rdna2 = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000);
                 const bn128 = selectV6Bn128Kernel(rk.k, &op.vh.v6_desc0, bm, sk, is_rdna2);
                 const kern = if (bn128) |bn|
                     bn.kern
@@ -1077,7 +1146,7 @@ pub fn submitV5DenseMatmulGroup(
         const cfg: DenseGemmCfg = if (m_tokens <= 4)
             .{ .bm = 1, .sk = chooseV5GemvSplitK(m_tokens, d0.r_total, d0.k_cols) }
         else
-            chooseDenseGemmConfig(.v5, m_tokens, d0.r_total, d0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS);
+            chooseDenseGemmConfig(.v5, m_tokens, d0.r_total, d0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS, self.device.gfxTarget(@intCast(rk.dev_idx)), false);
         const sk: u32 = cfg.sk;
         sks[i] = sk;
         if (sk > 1) any_splitk = true;
@@ -1933,7 +2002,7 @@ pub fn submitRoutedMoeEx(
                     .expert_mod = n_exp,
                     .pad = ep_bits_q,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.moe_group_small_m, .{ 1, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&grp_args), null, q_pipe);
+                try self.device.submitKernelEx(rk.q, rk.k.moe_group_small_m, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&grp_args), null, q_pipe);
             }
             if (is_fitq_moe) {
                 try submitFitqMoeMatmul(self, rk, lw.moe.w13, mode, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, rids_va, rk.scratch.gu.va, pairs, top_k, 2 * inter, n_exp_local_q, 0, q_pipe);
@@ -2089,12 +2158,18 @@ pub fn submitRoutedMoeEx(
                 rk.q,
                 rk.k.moe_group_small_m,
                 .{ 1, 1, 1 },
-                .{ 64, 1, 1 },
+                .{ 32, 1, 1 },
                 0,
                 std.mem.asBytes(&grp_args),
                 null,
                 q_pipe,
             );
+
+            const ep_w: u32 = @max(@as(u32, 1), rk.w.sh.moe_ep_world);
+            const v6_grp_gy: u32 = if (is_ep)
+                @min(pairs, @max(@as(u32, 4), ((pairs + ep_w - 1) / ep_w) * 2))
+            else
+                @min(pairs, n_exp_local);
 
             const g13_args = abi.Hix2V5GemvA8GroupedArgs{
                 .x_i8_va = rk.scratch.x_i8.va,
@@ -2105,7 +2180,7 @@ pub fn submitRoutedMoeEx(
                 .out_va = rk.scratch.gu.va,
                 .out_stride = 2 * inter,
                 .out_f32 = 0,
-                .use_slc = if (use_v6_grouped) @as(u32, 0) else 1,
+                .use_slc = 1,
                 .x_is_pid = if (w13_x_src_div == 1) 1 else 0,
             };
             if (use_v6_grouped) {
@@ -2114,7 +2189,7 @@ pub fn submitRoutedMoeEx(
                 try self.device.submitKernelEx(
                     rk.q,
                     rk.k.v6_gemv_a8_grouped,
-                    .{ (2 * inter + 15) / 16, pairs, 1 },
+                    .{ (2 * inter + 15) / 16, v6_grp_gy, 1 },
                     .{ w13_blk, 1, 1 },
                     0,
                     std.mem.asBytes(&g13_args),
@@ -2147,7 +2222,7 @@ pub fn submitRoutedMoeEx(
                 .out_va = r_out_va,
                 .out_stride = H,
                 .out_f32 = 0,
-                .use_slc = if (use_v6_grouped) @as(u32, 0) else 1,
+                .use_slc = 1,
                 .x_is_pid = 1,
             };
             if (use_v6_grouped) {
@@ -2156,7 +2231,7 @@ pub fn submitRoutedMoeEx(
                 try self.device.submitKernelEx(
                     rk.q,
                     rk.k.v6_gemv_a8_grouped,
-                    .{ (H + 15) / 16, pairs, 1 },
+                    .{ (H + 15) / 16, v6_grp_gy, 1 },
                     .{ w2_blk, 1, 1 },
                     0,
                     std.mem.asBytes(&g2_args),
@@ -2278,7 +2353,7 @@ pub fn submitRoutedMoeEx(
         const bm16_max_pairs: u32 = n_exp * (if (is_v6_moe and is_rdna2) @as(u32, 2) else 12);
         const tile_bm: u32 = if (pairs <= bm16_max_pairs)
             16
-        else if (is_v6_moe and pairs > n_exp * 12)
+        else if (is_v6_moe and (pairs > n_exp * 12 or (n_exp == 512 and m_tokens >= 256 and pairs >= n_exp * 8)))
             64
         else
             32;
@@ -3047,8 +3122,7 @@ pub fn submitQsaAttnPrefillRes(
     const use_bm16: bool = (m_tokens >= 12) and (kv_res_va == 0);
     const gqa: u32 = if (h_kv > 0) h_q / h_kv else 0;
     const is_rdna2_p1: bool = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000 and gqa > 0 and gqa <= 8);
-    const p1_chunk_br: u32 = if (gqa <= 4) 8 else 32 / gqa;
-    const tile_q: u32 = if (use_bm16) (if (prefill_threads == 128) 16 else if (is_rdna2_p1) p1_chunk_br else 8) else 4;
+    const tile_q: u32 = if (use_bm16) (if (prefill_threads == 128) 16 else if (is_rdna2_p1) 8 else 8) else 4;
     const gx: u32 = (m_tokens + tile_q - 1) / tile_q;
     const threads: u32 = if (use_bm16) (if (prefill_threads == 128) 512 else 256) else prefill_threads;
 
@@ -5944,7 +6018,7 @@ fn trySubmitHybridCpuTailLayer(
                     .out_va = rk.scratch.gu.va,
                     .out_stride = 2 * inter,
                     .out_f32 = 0,
-                    .use_slc = if (is_v6_moe) 0 else 1,
+                    .use_slc = 1,
                     .x_is_pid = if (pair_quant_13) 1 else 0,
                 };
                 if (is_v6_moe) {
@@ -5992,7 +6066,7 @@ fn trySubmitHybridCpuTailLayer(
                     .out_va = rk.scratch.r_out.va,
                     .out_stride = H,
                     .out_f32 = 0,
-                    .use_slc = if (is_v6_moe) 0 else 1,
+                    .use_slc = 1,
                     .x_is_pid = 1,
                 };
                 if (is_v6_moe) {
@@ -9019,4 +9093,244 @@ test "QSA exact dense limit and verified layer invariance" {
 test "GDN NT state ABI flag masks are disjoint" {
     try std.testing.expectEqual(@as(u32, 0), abi.HIX2_QWEN4_GDN_UPDATE_BIT & abi.HIX2_QWEN4_GDN_NT_STATE_BIT);
     try std.testing.expect((abi.HIX2_QWEN4_GDN_BANK_NT_BIT & 0xFFFF) == 0);
+}
+
+test "chooseDenseGemmConfig models BN128 CTA count and arch_spec split-K + SLC" {
+    const gfx1030_target = hal.parseGfxTarget("gfx1030");
+    // m=128, r=4096 on 72 CUs: BN=128 gives 2 * 32 = 64 < 72 CTAs for bm=64,
+    // so chooser drops to bm=32 where BN=128 gives 4 * 32 = 128 >= 72 CTAs (sk=1).
+    const cfg_m128 = chooseDenseGemmConfig(.v6, 128, 4096, 4096, 72, hi2_v5.V5_SPLITK_MAX_ELEMS, gfx1030_target, true);
+    try std.testing.expectEqual(@as(u32, 32), cfg_m128.bm);
+    try std.testing.expectEqual(@as(u32, 1), cfg_m128.sk);
+
+    // m=64, r=8192 on 72 CUs: bm=64 + BN=128 gives 64 < 72, so drops to bm=32 (128 >= 72, sk=1).
+    const cfg_m64_8k = chooseDenseGemmConfig(.v6, 64, 8192, 4096, 72, hi2_v5.V5_SPLITK_MAX_ELEMS, gfx1030_target, true);
+    try std.testing.expectEqual(@as(u32, 32), cfg_m64_8k.bm);
+    try std.testing.expectEqual(@as(u32, 1), cfg_m64_8k.sk);
+
+    // m=512, r=4096 on 72 CUs: bm=64 + BN=128 gives 8 * 32 = 256 >= 72, keeps bm=64, sk=1.
+    const cfg_m512 = chooseDenseGemmConfig(.v6, 512, 4096, 4096, 72, hi2_v5.V5_SPLITK_MAX_ELEMS, gfx1030_target, true);
+    try std.testing.expectEqual(@as(u32, 64), cfg_m512.bm);
+    try std.testing.expectEqual(@as(u32, 1), cfg_m512.sk);
+    try std.testing.expect(!cfg_m512.use_slc);
+
+    // Huge cold decode weight (> 96 MiB on 128 MiB L3) sets use_slc when m <= bm.
+    const cfg_cold = chooseDenseGemmConfig(.v6, 16, 248320, 4096, 72, hi2_v5.V5_SPLITK_MAX_ELEMS, gfx1030_target, false);
+    try std.testing.expect(cfg_cold.use_slc);
+}
+
+test "selectV6Bn128Kernel routes SoA uniform cid18/20 without CB3" {
+    const dummy_k = struct {
+        fn make(id: u64) hal.KernelDesc {
+            return .{
+                .module_idx = 0,
+                .symbol_ptr = id,
+                .kernarg_size = 0,
+                .group_segment_size = 0,
+                .private_segment_size = 0,
+                .hidden_offset = null,
+            };
+        }
+    };
+    var ks: types.Qwen4Kernels = undefined;
+    @memset(std.mem.asBytes(&ks), 0);
+    ks.v6_gemm_a8_bm64_bn128 = dummy_k.make(101);
+    ks.v6_gemm_a8_bm32_bn128 = dummy_k.make(102);
+    ks.v6_gemm_a8_bm64_bn128_plain8 = dummy_k.make(103);
+    ks.v6_gemm_a8_bm64_bn128_cid9 = dummy_k.make(104);
+
+    var d = std.mem.zeroes(abi.Hix2Hi2V6Desc);
+    d.r_total = 4096;
+    d.blk_k = 128;
+    d.flags = abi.HIX2_HI2V6_FLAG_SOA;
+    d.uniform_cid = 20;
+
+    const k64 = selectV6Bn128Kernel(&ks, &d, 64, 1, true).?;
+    try std.testing.expectEqual(@as(u64, 101), k64.kern.symbol_ptr);
+    try std.testing.expectEqual(@as(u32, 256), k64.nt);
+
+    d.uniform_cid = 18;
+    const k32 = selectV6Bn128Kernel(&ks, &d, 32, 1, true).?;
+    try std.testing.expectEqual(@as(u64, 102), k32.kern.symbol_ptr);
+    try std.testing.expectEqual(@as(u32, 128), k32.nt);
+
+    // CB3 on cid18 SoA falls back cleanly to non-bn128 template.
+    d.flags = abi.HIX2_HI2V6_FLAG_SOA | abi.HIX2_HI2V6_FLAG_HAS_CB3;
+    try std.testing.expect(selectV6Bn128Kernel(&ks, &d, 64, 1, true) == null);
+
+    // RDNA3 or split-K skips RDNA2 bn128 path.
+    d.flags = abi.HIX2_HI2V6_FLAG_SOA;
+    try std.testing.expect(selectV6Bn128Kernel(&ks, &d, 64, 1, false) == null);
+    try std.testing.expect(selectV6Bn128Kernel(&ks, &d, 64, 2, true) == null);
+}
+
+fn hostCoarsePrunedTopk(
+    alloc: std.mem.Allocator,
+    scores: []const u16,
+    max_sel: u32,
+) ![]u32 {
+    const n_vis: u32 = @intCast(scores.len);
+    const out = try alloc.alloc(u32, @min(n_vis, max_sel));
+    if (n_vis <= max_sel) {
+        for (0..n_vis) |idx| out[idx] = @intCast(idx);
+        return out;
+    }
+
+    const n_coarse = (n_vis + 63) / 64;
+    const coarse = try alloc.alloc(u16, n_coarse);
+    defer alloc.free(coarse);
+    for (0..n_coarse) |c| {
+        const start = c * 64;
+        const end = @min(n_vis, @as(u32, @intCast(start + 64)));
+        var cm: u16 = 0;
+        for (scores[start..end]) |v| cm = @max(cm, v);
+        coarse[c] = cm;
+    }
+
+    // Pass 0: Pigeonhole lower bound on coarse_max >= 64 -> guaranteed <= 64*b <= n_blocks with >= cm.
+    var coarse_hist: [16]u32 = @splat(0);
+    for (coarse) |cm| coarse_hist[cm >> 4] += 1;
+    var bkt_lb: u32 = 0;
+    var cum_c: u32 = 0;
+    var b_idx: i32 = 15;
+    while (b_idx >= 0) : (b_idx -= 1) {
+        cum_c += coarse_hist[@intCast(b_idx)];
+        if (cum_c >= max_sel) {
+            bkt_lb = @intCast(b_idx);
+            break;
+        }
+    }
+
+    // Pass 1: Coarse-pruned 4-bit upper bucket histogram.
+    var hist1: [16]u32 = @splat(0);
+    for (0..n_coarse) |c| {
+        if ((coarse[c] >> 4) < bkt_lb) continue;
+        const start = c * 64;
+        const end = @min(n_vis, @as(u32, @intCast(start + 64)));
+        for (scores[start..end]) |v| hist1[v >> 4] += 1;
+    }
+    var bkt0: u32 = 0;
+    var gt0_tot: u32 = 0;
+    var cur: u32 = 0;
+    b_idx = 15;
+    while (b_idx >= @as(i32, @intCast(bkt_lb))) : (b_idx -= 1) {
+        const cnt = hist1[@intCast(b_idx)];
+        if (cur < max_sel and cur + cnt >= max_sel) {
+            bkt0 = @intCast(b_idx);
+            gt0_tot = cur;
+            break;
+        }
+        cur += cnt;
+    }
+
+    // Pass 2: Coarse-pruned 4-bit lower nibble histogram for scores in bkt0.
+    var hist2: [16]u32 = @splat(0);
+    for (0..n_coarse) |c| {
+        if ((coarse[c] >> 4) < bkt0) continue;
+        const start = c * 64;
+        const end = @min(n_vis, @as(u32, @intCast(start + 64)));
+        for (scores[start..end]) |v| {
+            if ((v >> 4) == bkt0) hist2[v & 15] += 1;
+        }
+    }
+    const rem_k = max_sel - gt0_tot;
+    var b4: u32 = 0;
+    var gt_b4: u32 = 0;
+    cur = 0;
+    b_idx = 15;
+    while (b_idx >= 0) : (b_idx -= 1) {
+        const cnt = hist2[@intCast(b_idx)];
+        if (cur < rem_k and cur + cnt >= rem_k) {
+            b4 = @intCast(b_idx);
+            gt_b4 = cur;
+            break;
+        }
+        cur += cnt;
+    }
+
+    const thresh: u16 = @intCast((bkt0 << 4) | b4);
+    const total_gt: u32 = gt0_tot + gt_b4;
+    var gt_pos: u32 = 0;
+    var eq_pos: u32 = total_gt;
+
+    // Pass 3: Coarse-pruned deterministic gather with exact tie-break offset.
+    for (0..n_coarse) |c| {
+        if (coarse[c] < thresh) continue;
+        const start = c * 64;
+        const end = @min(n_vis, @as(u32, @intCast(start + 64)));
+        for (start..end) |bi| {
+            const v = scores[bi];
+            if (v > thresh) {
+                out[gt_pos] = @intCast(bi);
+                gt_pos += 1;
+            } else if (v == thresh and eq_pos < max_sel) {
+                out[eq_pos] = @intCast(bi);
+                eq_pos += 1;
+            }
+        }
+    }
+    std.debug.assert(gt_pos == total_gt and eq_pos == max_sel);
+    return out;
+}
+
+test "QSA indexer 64-block coarse max pruning matches brute-force top-k" {
+    const alloc = std.testing.allocator;
+    const Case = struct { n_vis: u32, max_sel: u32, mode: enum { random, all_zero, many_ties } };
+    const cases = [_]Case{
+        .{ .n_vis = 640, .max_sel = 64, .mode = .random },
+        .{ .n_vis = 701, .max_sel = 96, .mode = .random },
+        .{ .n_vis = 2049, .max_sel = 512, .mode = .all_zero },
+        .{ .n_vis = 4159, .max_sel = 512, .mode = .many_ties },
+    };
+    var prng = std.Random.DefaultPrng.init(0x5A17_C0A2);
+    const rng = prng.random();
+
+    for (cases) |c| {
+        const scores = try alloc.alloc(u16, c.n_vis);
+        defer alloc.free(scores);
+        for (scores, 0..) |*s, idx| {
+            s.* = switch (c.mode) {
+                .all_zero => 0,
+                .many_ties => if ((idx & 3) == 0) 0xA0 else if (idx == 4000) 0xFF else 0xA0,
+                .random => @intCast(rng.intRangeAtMost(u8, 0, 255)),
+            };
+        }
+
+        const sel = try hostCoarsePrunedTopk(alloc, scores, c.max_sel);
+        defer alloc.free(sel);
+
+        // Verify scratch-buffer packing budget (u16 scores + u16 coarse_max <= qsa_score_stride * u32).
+        const score_stride: u32 = c.n_vis + 1;
+        const n_coarse = (c.n_vis + 63) / 64;
+        const coarse_u16_off = ((c.n_vis + 127) / 128) * 128;
+        try std.testing.expect(@as(u64, coarse_u16_off + n_coarse) * 2 <= @as(u64, score_stride) * 4);
+
+        // Compare against exact brute-force descending score / ascending index top-k.
+        const ref = try alloc.alloc(u32, c.n_vis);
+        defer alloc.free(ref);
+        for (0..c.n_vis) |idx| ref[idx] = @intCast(idx);
+        std.mem.sort(u32, ref, scores, struct {
+            fn lessThan(ctx: []const u16, a: u32, b: u32) bool {
+                if (ctx[a] != ctx[b]) return ctx[a] > ctx[b];
+                return a < b;
+            }
+        }.lessThan);
+
+        // Both sets must contain identical threshold multiset and every element above thresh.
+        const k_th = scores[ref[c.max_sel - 1]];
+        var sel_min: u16 = 0xFF;
+        var seen = try alloc.alloc(bool, c.n_vis);
+        defer alloc.free(seen);
+        @memset(seen, false);
+        for (sel) |idx| {
+            try std.testing.expect(!seen[idx]);
+            seen[idx] = true;
+            try std.testing.expect(scores[idx] >= k_th);
+            sel_min = @min(sel_min, scores[idx]);
+        }
+        try std.testing.expectEqual(k_th, sel_min);
+        for (0..c.n_vis) |idx| {
+            if (scores[idx] > k_th) try std.testing.expect(seen[idx]);
+        }
+    }
 }
