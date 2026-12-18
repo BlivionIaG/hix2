@@ -4454,17 +4454,12 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
     float q_sum_mine = 0.0f;
     float q_sc_mine = 0.0f;
     uint32_t q_i8[2][4];
-    uint4 q_f16_00 = make_uint4(0u, 0u, 0u, 0u);
-    uint4 q_f16_01 = make_uint4(0u, 0u, 0u, 0u);
-    uint4 q_f16_10 = make_uint4(0u, 0u, 0u, 0u);
-    uint4 q_f16_11 = make_uint4(0u, 0u, 0u, 0u);
     {
         uint32_t t_init = tid;
         asm("" : "+v"(t_init));
         const uint32_t slot = t_init >> 4;
         const uint32_t kg = t_init & 15u;
         const uint32_t half16 = kg & 1u;
-        const uint32_t d_off = kg * 16u;
         float q_sum_tmp[2] = {0.0f, 0.0f};
         float q_sc_tmp[2] = {0.0f, 0.0f};
         #pragma unroll
@@ -4475,28 +4470,14 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             tqg_packed |= ((tq << 3) | g) << (p * 10u);
             #pragma unroll
             for (int u = 0; u < 4; ++u) q_i8[p][u] = 0u;
-            if constexpr (is_fp16) {
-                if (rr < active_rows) {
-                    const uint32_t h = pm.kh * gqa + g;
-                    G_CPTR(uint4) qp = reinterpret_cast<G_CPTR(uint4)>(
-                        reinterpret_cast<G_CPTR(uint16_t)>(pm.q_va) +
-                        (static_cast<uint64_t>(pm.t0 + tq) * pm.num_q_heads + h) * kD + d_off);
-                    if (p == 0u) {
-                        q_f16_00 = qp[0];
-                        q_f16_01 = qp[1];
-                    } else {
-                        q_f16_10 = qp[0];
-                        q_f16_11 = qp[1];
-                    }
-                }
-            } else {
+            if constexpr (!is_fp16) {
                 float qs_16 = 0.0f;
                 float q_max_16 = 0.0f;
                 uint4 qv[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
                 if (rr < active_rows) {
                     const uint32_t h = pm.kh * gqa + g;
                     G_CPTR(uint16_t) qp = reinterpret_cast<G_CPTR(uint16_t)>(pm.q_va) +
-                        (static_cast<uint64_t>(pm.t0 + tq) * pm.num_q_heads + h) * kD + d_off;
+                        (static_cast<uint64_t>(pm.t0 + tq) * pm.num_q_heads + h) * kD + kg * 16u;
                     #pragma unroll
                     for (uint32_t u = 0u; u < 2u; ++u) {
                         qv[u] = reinterpret_cast<G_CPTR(uint4)>(qp)[u];
@@ -4638,6 +4619,25 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             const uint32_t grp_q = kg_q >> 1;
             const uint32_t d_off_q = kg_q * 16u;
             const bool r0_ok = (slot_q * 2u < active_rows);
+            uint4 q_f16_00 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 q_f16_01 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 q_f16_10 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 q_f16_11 = make_uint4(0u, 0u, 0u, 0u);
+            if (r0_ok) {
+                G_CPTR(uint16_t) q_ptr_base = reinterpret_cast<G_CPTR(uint16_t)>(pm.q_va);
+                const uint32_t pk0 = tqg_packed & 1023u;
+                G_CPTR(uint4) qp0 = reinterpret_cast<G_CPTR(uint4)>(
+                    q_ptr_base + (static_cast<uint64_t>(pm.t0 + (pk0 >> 3)) * pm.num_q_heads + (pm.kh * gqa + (pk0 & 7u))) * kD + d_off_q);
+                q_f16_00 = qp0[0];
+                q_f16_01 = qp0[1];
+                if (slot_q * 2u + 1u < active_rows) {
+                    const uint32_t pk1 = (tqg_packed >> 10) & 1023u;
+                    G_CPTR(uint4) qp1 = reinterpret_cast<G_CPTR(uint4)>(
+                        q_ptr_base + (static_cast<uint64_t>(pm.t0 + (pk1 >> 3)) * pm.num_q_heads + (pm.kh * gqa + (pk1 & 7u))) * kD + d_off_q);
+                    q_f16_10 = qp1[0];
+                    q_f16_11 = qp1[1];
+                }
+            }
             G_CPTR(uint8_t) kv_bytes = reinterpret_cast<G_CPTR(uint8_t)>(pm.kv_pool_va);
             const uint32_t use_kv_slc = (gridDim.x <= 1u) ? 1u : 0u;
 
