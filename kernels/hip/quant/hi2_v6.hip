@@ -4179,7 +4179,9 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot(
     uint32_t xr_lo,
     uint32_t xr_hi,
     uint64_t x_i8_va,
-    V6MultiRowVal& mv) {
+    V6MultiRowVal& mv,
+    uint32_t use_slc = 0u) {
+    const uint32_t use_slc_s = hix2_readfirst_u32(use_slc);
     const int q = static_cast<int>(wave);
     const int n_kt = static_cast<int>(desc->k_cols / HIX2_HI2V6_TILE_W);
     G_CPTR(uint16_t) blk_scale = (desc->blk_scale_va != 0ull) ? reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va) : nullptr;
@@ -4244,7 +4246,8 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot(
                     if (m_cnt > 7u) do_tok(get_xrow(7u), acc.a7);
                 }
             }
-        });
+        },
+        use_slc_s);
 
     v6_gemv_a8_multi_reduce<MAX_M>(lane, m_cnt, acc, mv);
 }
@@ -4937,7 +4940,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_soa_exec(
     if (ucid == 23u || ucid == 9u) {
         v6_gemv_a8_multi_dot_soa_fast<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, ucid == 9u, mv, use_slc);
     } else {
-        v6_gemv_a8_multi_dot<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv);
+        v6_gemv_a8_multi_dot<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, use_slc);
     }
     v6_gemv_a8_multi_store<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, op_lo, op_hi, x_sc_va, out_va, out_stride, out_f32, mv);
 }

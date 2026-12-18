@@ -87,7 +87,6 @@ const DenseGemmKind = enum { v5, v6 };
 const DenseGemmCfg = struct {
     bm: u32,
     sk: u32,
-    use_slc: bool = false,
 };
 
 fn archIdFromGfxTarget(gfx_target: u32) arch_spec.ArchId {
@@ -200,7 +199,7 @@ fn chooseDenseGemmConfig(
     const eff_cu: u32 = if (cu_count > 0) cu_count else arch_spec.specFor(archIdFromGfxTarget(gfx_target)).default_cus;
     if (m_tokens <= 16) {
         const p16 = chooseDenseGemmTilePlan(kind, 16, m_tokens, r_total, k_cols, eff_cu, max_partial_elems, gfx_target, false);
-        return .{ .bm = 16, .sk = p16.split_k, .use_slc = p16.use_slc };
+        return .{ .bm = 16, .sk = p16.split_k };
     }
     const use_bn128 = (kind == .v6 and v6_bn128_eligible);
     if (m_tokens >= 48) {
@@ -216,14 +215,14 @@ fn chooseDenseGemmConfig(
             // Model BN=128 accurately: only take bm=64+bn128 when (r_total+127)/128 fills >= eff_cu;
             // otherwise check bm=32+bn128 before splitting K on bn64.
             if (ctas64 >= eff_cu and p64.split_k == 1) {
-                return .{ .bm = 64, .sk = 1, .use_slc = p64.use_slc };
+                return .{ .bm = 64, .sk = 1 };
             }
             const gx32 = (m_tokens + 31) / 32;
             const ctas32_128 = gx32 * gy64;
             if (ctas32_128 >= eff_cu) {
                 const p32_128 = chooseDenseGemmTilePlan(kind, 32, m_tokens, r_total, k_cols, eff_cu, max_partial_elems, gfx_target, true);
                 if (p32_128.split_k == 1) {
-                    return .{ .bm = 32, .sk = 1, .use_slc = p32_128.use_slc };
+                    return .{ .bm = 32, .sk = 1 };
                 }
             }
         }
@@ -232,11 +231,11 @@ fn chooseDenseGemmConfig(
             .v6 => eff_cu,
         };
         if (ctas64 * p64.split_k >= threshold) {
-            return .{ .bm = 64, .sk = p64.split_k, .use_slc = p64.use_slc };
+            return .{ .bm = 64, .sk = p64.split_k };
         }
     }
     const p32 = chooseDenseGemmTilePlan(kind, 32, m_tokens, r_total, k_cols, eff_cu, max_partial_elems, gfx_target, use_bn128);
-    return .{ .bm = 32, .sk = p32.split_k, .use_slc = p32.use_slc };
+    return .{ .bm = 32, .sk = p32.split_k };
 }
 
 fn v5DenseUsesSplitK(device: hal.DeviceHAL, dev_idx: u32, vh: types.V5WeightHandle, m_tokens: u32) bool {
@@ -9107,11 +9106,11 @@ test "chooseDenseGemmConfig models BN128 CTA count and arch_spec split-K + SLC" 
     const cfg_m512 = chooseDenseGemmConfig(.v6, 512, 4096, 4096, 72, hi2_v5.V5_SPLITK_MAX_ELEMS, gfx1030_target, true);
     try std.testing.expectEqual(@as(u32, 64), cfg_m512.bm);
     try std.testing.expectEqual(@as(u32, 1), cfg_m512.sk);
-    try std.testing.expect(!cfg_m512.use_slc);
 
-    // Huge cold decode weight (> 96 MiB on 128 MiB L3) sets use_slc when m <= bm.
-    const cfg_cold = chooseDenseGemmConfig(.v6, 16, 248320, 4096, 72, hi2_v5.V5_SPLITK_MAX_ELEMS, gfx1030_target, false);
-    try std.testing.expect(cfg_cold.use_slc);
+    // Huge cold decode weight (> 96 MiB on 128 MiB L3) sets use_slc in the underlying GEMV plan
+    // (dense v5/v6 GEMM kernels use Hix2V5GemmArgs.split_k rather than a separate runtime use_slc flag).
+    const cold_plan = arch_spec.planGemmSchedule(arch_spec.specFor(.gfx1030), 72, 16, 248320, 4096, 16, 64, 64, 1, 8192, 2, 96, hi2_v5.V5_SPLITK_MAX_ELEMS * 4);
+    try std.testing.expect(cold_plan.use_slc);
 }
 
 test "selectV6Bn128Kernel routes SoA uniform cid18/20 without CB3" {
