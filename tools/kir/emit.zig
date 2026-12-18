@@ -905,7 +905,6 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
         \\    const uint32_t wave = tid >> 5;
         \\    const uint32_t lane = tid & 31u;
-        \\    const uint32_t use_slc = hix2_readfirst_u32(args.use_slc);
         \\
         \\    G_CPTR(Hix2MoeUniqueGroup) grp = reinterpret_cast<G_CPTR(Hix2MoeUniqueGroup)>(args.groups_va) + g_idx;
         \\    const uint32_t eid = hix2_readfirst_u32(grp->eid);
@@ -927,11 +926,11 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    if ((hix2_readfirst_u32(desc->flags) & HIX2_HI2V6_FLAG_SOA) == 0u) {
         \\        v6_gemv_a8_multi_coop_non_soa<6, true>(
         \\            desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, op_lo, op_hi,
-        \\            args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32, use_slc);
+        \\            args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32);
         \\    } else if (wave < 4u) {
         \\        v6_gemv_a8_multi_soa_exec<6, true>(
         \\            desc, rt, wave, lane, m_cnt, 0u, xr_lo, xr_hi, op_lo, op_hi,
-        \\            args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32, use_slc);
+        \\            args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32);
         \\    }
         \\}
         \\

@@ -2180,7 +2180,7 @@ pub fn submitRoutedMoeEx(
                 .out_va = rk.scratch.gu.va,
                 .out_stride = 2 * inter,
                 .out_f32 = 0,
-                .use_slc = 1,
+                .use_slc = if (use_v6_grouped) 0 else 1,
                 .x_is_pid = if (w13_x_src_div == 1) 1 else 0,
             };
             if (use_v6_grouped) {
@@ -2222,7 +2222,7 @@ pub fn submitRoutedMoeEx(
                 .out_va = r_out_va,
                 .out_stride = H,
                 .out_f32 = 0,
-                .use_slc = 1,
+                .use_slc = if (use_v6_grouped) 0 else 1,
                 .x_is_pid = 1,
             };
             if (use_v6_grouped) {

@@ -372,6 +372,15 @@ __device__ __forceinline__ void v6_gemm_decode_coop_pre(
         has_cb3, tile_ptr, cid_t, lane, w_lo, q0_out, q1_out);
 }
 
+__device__ __forceinline__ uint32_t hix2_v6_load_u32_rt(
+    G_CPTR(uint32_t) __restrict__ p,
+    uint32_t use_slc) {
+    if (use_slc != 0u) {
+        return __builtin_nontemporal_load(p);
+    }
+    return *p;
+}
+
 template <bool PRELOAD_WHI = false, int MAX_BATCH = 4, typename ConsumeFn>
 __device__ __forceinline__ void v6_coop_decode_batch4(
     G_CPTR(Hix2Hi2V6Desc) desc,
@@ -382,17 +391,18 @@ __device__ __forceinline__ void v6_coop_decode_batch4(
     uint32_t tcid_lane,
     int kb,
     int b_cnt,
-    ConsumeFn&& consume) {
+    ConsumeFn&& consume,
+    uint32_t use_slc_s = 0u) {
     auto issue_w = [&](int t, uint32_t& toff_o, int& cid_o, uint32_t& wlo_o, uint32_t& whi_o) __attribute__((always_inline)) {
         toff_o = hix2_readfirst_u32(hix2_v6_shfl_u32(toff_lane, static_cast<uint32_t>(kb + t)));
         cid_o = static_cast<int>(hix2_readfirst_u32(hix2_v6_shfl_u32(tcid_lane, static_cast<uint32_t>(kb + t))));
         const uint32_t nw_p = (cid_o == 20) ? 26u
             : ((cid_o == 18 && !has_cb3) ? 30u
             : ((cid_o == 9 || cid_o == 10 || cid_o == 25 || cid_o == 27) ? 32u : 0u));
-        wlo_o = (lane < nw_p) ? codes[toff_o + lane] : 0u;
+        wlo_o = (lane < nw_p) ? hix2_v6_load_u32_rt(codes + toff_o + lane, use_slc_s) : 0u;
         if constexpr (PRELOAD_WHI) {
             const uint32_t nw_hi = (cid_o == 10) ? 2u : ((cid_o == 25) ? 8u : ((cid_o == 27) ? 10u : 0u));
-            whi_o = (lane < nw_hi) ? codes[toff_o + 32u + lane] : 0u;
+            whi_o = (lane < nw_hi) ? hix2_v6_load_u32_rt(codes + toff_o + 32u + lane, use_slc_s) : 0u;
         }
     };
     uint32_t to0 = 0u, to1 = 0u, to2 = 0u, to3 = 0u;
@@ -3950,15 +3960,6 @@ __device__ __forceinline__ void v6_gemv_a8_multi_reduce(
     red_row(3, acc.a0.w, acc.a1.w, acc.a2.w, acc.a3.w, acc.a4.w, acc.a5.w, acc.a6.w, acc.a7.w);
 }
 
-__device__ __forceinline__ uint32_t hix2_v6_load_u32_rt(
-    G_CPTR(uint32_t) __restrict__ p,
-    uint32_t use_slc) {
-    if (use_slc != 0u) {
-        return __builtin_nontemporal_load(p);
-    }
-    return *p;
-}
-
 template <int MAX_M, bool IS_GROUPED>
 __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
     G_CPTR(Hix2Hi2V6Desc) desc,
@@ -3973,7 +3974,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
     bool is_cid9,
     V6MultiRowVal& mv,
     uint32_t use_slc = 0u) {
-    const uint32_t use_slc_s = hix2_readfirst_u32(use_slc);
+    const uint32_t use_slc_s = IS_GROUPED ? 0u : hix2_readfirst_u32(use_slc);
     const uint32_t n_kt_u = hix2_readfirst_u32(desc->k_cols / HIX2_HI2V6_TILE_W);
     G_CPTR(uint16_t) blk_scale = (desc->blk_scale_va != 0ull) ? reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va) : nullptr;
     const bool has_bs = (blk_scale != nullptr);
@@ -4035,6 +4036,73 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
         uint32_t q10, q11, q12, q13;
         uint32_t q20, q21, q22, q23;
         uint32_t q30, q31, q32, q33;
+        const float bs0 = (bs_row_base != nullptr) ? hix2_h_bits2f(static_cast<uint16_t>(h01 & 0xFFFFu)) : 1.0f;
+        const float bs1 = (bs_row_base != nullptr) ? hix2_h_bits2f(static_cast<uint16_t>(h01 >> 16)) : 1.0f;
+        const float bs2 = (bs_row_base != nullptr) ? hix2_h_bits2f(static_cast<uint16_t>(h23 & 0xFFFFu)) : 1.0f;
+        const float bs3 = (bs_row_base != nullptr) ? hix2_h_bits2f(static_cast<uint16_t>(h23 >> 16)) : 1.0f;
+
+        const int64_t x0_off = static_cast<int64_t>(kt_v) * 16;
+        if constexpr (IS_GROUPED) {
+            if (!is_cid9) {
+                const uint32_t p00 = codes[(static_cast<size_t>(rt_u) * 64ull + row_off + 0u) * n_kt_s + kt_v];
+                const uint32_t p01 = codes[(static_cast<size_t>(rt_u) * 64ull + row_off + 1u) * n_kt_s + kt_v];
+                const uint32_t p02 = codes[(static_cast<size_t>(rt_u) * 64ull + row_off + 2u) * n_kt_s + kt_v];
+                const uint32_t p03 = codes[(static_cast<size_t>(rt_u) * 64ull + row_off + 3u) * n_kt_s + kt_v];
+                const uint32_t p10 = codes[(static_cast<size_t>(rt_u) * 64ull + row_off + 4u) * n_kt_s + kt_v];
+                const uint32_t p11 = codes[(static_cast<size_t>(rt_u) * 64ull + row_off + 5u) * n_kt_s + kt_v];
+                const uint32_t p12 = codes[(static_cast<size_t>(rt_u) * 64ull + row_off + 6u) * n_kt_s + kt_v];
+                const uint32_t p13 = codes[(static_cast<size_t>(rt_u) * 64ull + row_off + 7u) * n_kt_s + kt_v];
+                auto do_tok_lo2 = [&](uint32_t m, float4& acc_m) __attribute__((always_inline)) {
+                    const int64_t rel = (static_cast<int64_t>(get_xrow(m)) - xr0_i) * static_cast<int64_t>(k_cols) + x0_off;
+                    const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + rel);
+                    int32_t d0 = hix2_v6_sdot4(p00, xv.x, 0);
+                    d0 = hix2_v6_sdot4(p01, xv.y, d0);
+                    d0 = hix2_v6_sdot4(p02, xv.z, d0);
+                    d0 = hix2_v6_sdot4(p03, xv.w, d0);
+                    acc_m.x += static_cast<float>(d0) * bs0;
+                    int32_t d1 = hix2_v6_sdot4(p10, xv.x, 0);
+                    d1 = hix2_v6_sdot4(p11, xv.y, d1);
+                    d1 = hix2_v6_sdot4(p12, xv.z, d1);
+                    d1 = hix2_v6_sdot4(p13, xv.w, d1);
+                    acc_m.y += static_cast<float>(d1) * bs1;
+                };
+                do_tok_lo2(0u, acc.a0);
+                if (m_cnt > 1u) do_tok_lo2(1u, acc.a1);
+                if (m_cnt > 2u) do_tok_lo2(2u, acc.a2);
+                if (m_cnt > 3u) do_tok_lo2(3u, acc.a3);
+                if (m_cnt > 4u) do_tok_lo2(4u, acc.a4);
+                if (m_cnt > 5u) do_tok_lo2(5u, acc.a5);
+                const uint32_t p20 = codes[(static_cast<size_t>(rt_u) * 64ull + row_off + 8u) * n_kt_s + kt_v];
+                const uint32_t p21 = codes[(static_cast<size_t>(rt_u) * 64ull + row_off + 9u) * n_kt_s + kt_v];
+                const uint32_t p22 = codes[(static_cast<size_t>(rt_u) * 64ull + row_off + 10u) * n_kt_s + kt_v];
+                const uint32_t p23 = codes[(static_cast<size_t>(rt_u) * 64ull + row_off + 11u) * n_kt_s + kt_v];
+                const uint32_t p30 = codes[(static_cast<size_t>(rt_u) * 64ull + row_off + 12u) * n_kt_s + kt_v];
+                const uint32_t p31 = codes[(static_cast<size_t>(rt_u) * 64ull + row_off + 13u) * n_kt_s + kt_v];
+                const uint32_t p32 = codes[(static_cast<size_t>(rt_u) * 64ull + row_off + 14u) * n_kt_s + kt_v];
+                const uint32_t p33 = codes[(static_cast<size_t>(rt_u) * 64ull + row_off + 15u) * n_kt_s + kt_v];
+                auto do_tok_hi2 = [&](uint32_t m, float4& acc_m) __attribute__((always_inline)) {
+                    const int64_t rel = (static_cast<int64_t>(get_xrow(m)) - xr0_i) * static_cast<int64_t>(k_cols) + x0_off;
+                    const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + rel);
+                    int32_t d2 = hix2_v6_sdot4(p20, xv.x, 0);
+                    d2 = hix2_v6_sdot4(p21, xv.y, d2);
+                    d2 = hix2_v6_sdot4(p22, xv.z, d2);
+                    d2 = hix2_v6_sdot4(p23, xv.w, d2);
+                    acc_m.z += static_cast<float>(d2) * bs2;
+                    int32_t d3 = hix2_v6_sdot4(p30, xv.x, 0);
+                    d3 = hix2_v6_sdot4(p31, xv.y, d3);
+                    d3 = hix2_v6_sdot4(p32, xv.z, d3);
+                    d3 = hix2_v6_sdot4(p33, xv.w, d3);
+                    acc_m.w += static_cast<float>(d3) * bs3;
+                };
+                do_tok_hi2(0u, acc.a0);
+                if (m_cnt > 1u) do_tok_hi2(1u, acc.a1);
+                if (m_cnt > 2u) do_tok_hi2(2u, acc.a2);
+                if (m_cnt > 3u) do_tok_hi2(3u, acc.a3);
+                if (m_cnt > 4u) do_tok_hi2(4u, acc.a4);
+                if (m_cnt > 5u) do_tok_hi2(5u, acc.a5);
+                continue;
+            }
+        }
         if (is_cid9) {
             uint32_t prev = (q_u == 0u)
                 ? hix2_v6_load_u32_rt(wp + 15u * n_kt_s, use_slc_s)
@@ -4074,13 +4142,6 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
             q32 = hix2_v6_load_u32_rt(wp + 14u * n_kt_s, use_slc_s);
             q33 = hix2_v6_load_u32_rt(wp + 15u * n_kt_s, use_slc_s);
         }
-
-        const float bs0 = (bs_row_base != nullptr) ? hix2_h_bits2f(static_cast<uint16_t>(h01 & 0xFFFFu)) : 1.0f;
-        const float bs1 = (bs_row_base != nullptr) ? hix2_h_bits2f(static_cast<uint16_t>(h01 >> 16)) : 1.0f;
-        const float bs2 = (bs_row_base != nullptr) ? hix2_h_bits2f(static_cast<uint16_t>(h23 & 0xFFFFu)) : 1.0f;
-        const float bs3 = (bs_row_base != nullptr) ? hix2_h_bits2f(static_cast<uint16_t>(h23 >> 16)) : 1.0f;
-
-        const int64_t x0_off = static_cast<int64_t>(kt_v) * 16;
         auto do_tok_all4 = [&](uint32_t m, float4& acc_m) __attribute__((always_inline)) {
             const int64_t rel = (static_cast<int64_t>(get_xrow(m)) - xr0_i) * static_cast<int64_t>(k_cols) + x0_off;
             const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_i8_base + rel);
@@ -4139,7 +4200,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot(
     uint64_t x_i8_va,
     V6MultiRowVal& mv,
     uint32_t use_slc = 0u) {
-    const uint32_t use_slc_s = hix2_readfirst_u32(use_slc);
+    const uint32_t use_slc_s = IS_GROUPED ? 0u : hix2_readfirst_u32(use_slc);
     const int q = static_cast<int>(wave);
     const int n_kt = static_cast<int>(desc->k_cols / HIX2_HI2V6_TILE_W);
     G_CPTR(uint16_t) blk_scale = (desc->blk_scale_va != 0ull) ? reinterpret_cast<G_CPTR(uint16_t)>(desc->blk_scale_va) : nullptr;
@@ -4293,7 +4354,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
     uint32_t use_slc = 0u) {
     constexpr bool USE_FAST_HOST = !IS_GROUPED;
     constexpr int CHUNK_CAP = (!IS_GROUPED && (MAX_M <= 6)) ? 160 : 64;
-    const uint32_t use_slc_s = hix2_readfirst_u32(use_slc);
+    const uint32_t use_slc_s = IS_GROUPED ? 0u : hix2_readfirst_u32(use_slc);
     __shared__ alignas(16) union {
         float f[16][16][MAX_M];
         uint32_t x_u32[MAX_M][CHUNK_CAP * 4];
@@ -4755,9 +4816,9 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
                             if (b_cnt == 4) {
                                 const uint32_t w0 = codes[to0 + ((lane < nw0) ? lane : 0u)];
                                 const uint32_t w1 = codes[to1 + ((lane < nw1) ? lane : 0u)];
+                                step_pair(0, w0, w1);
                                 const uint32_t w2 = codes[to2 + ((lane < nw2) ? lane : 0u)];
                                 const uint32_t w3 = codes[to3 + ((lane < nw3) ? lane : 0u)];
-                                step_pair(0, w0, w1);
                                 step_pair(2, w2, w3);
                             } else {
                                 const uint32_t w0 = codes[to0 + ((lane < nw0) ? lane : 0u)];
@@ -4798,7 +4859,8 @@ __device__ __forceinline__ void v6_gemv_a8_multi_coop_non_soa(
                             desc, codes, has_cb3, lane, toff_lane, tcid_lane, kb, b_cnt,
                             [&](int t, uint32_t q0, uint32_t q1) __attribute__((always_inline)) {
                                 dot_tile(kb + t, q0, q1);
-                            });
+                            },
+                            use_slc_s);
                     }
                 }
 
