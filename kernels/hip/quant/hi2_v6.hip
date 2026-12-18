@@ -2697,23 +2697,21 @@ __device__ __forceinline__ void v6_gemm_a8_bm32_bn128_impl(Hix2V5GemmA8Args args
     const int wave = static_cast<int>(__builtin_amdgcn_readfirstlane(tid >> 5));
     const uint32_t lane = static_cast<uint32_t>(tid & 31);
     const int total_rows = static_cast<int>(__builtin_amdgcn_readfirstlane(desc->r_total));
-    const bool has_cb3 = ((desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u);
-    const bool is_soa_flag = ((desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u);
-    const uint32_t ucid_s = hix2_readfirst_u32(static_cast<uint32_t>(desc->uniform_cid));
     if constexpr (IS_PLAIN8_SOA) {
-        if (!is_soa_flag || ucid_s != 23u) return;
+        if ((desc->flags & HIX2_HI2V6_FLAG_SOA) == 0u || desc->uniform_cid != 23) return;
     } else if constexpr (IS_CID9_SOA) {
-        if (!is_soa_flag || ucid_s != 9u) return;
+        if ((desc->flags & HIX2_HI2V6_FLAG_SOA) == 0u || desc->uniform_cid != 9) return;
     } else {
-        if (is_soa_flag && (has_cb3 || (ucid_s != 18u && ucid_s != 20u))) return;
+        if ((desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u) return;
     }
+    const bool has_cb3 = ((desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) != 0u);
     const bool has_blk_scale = (__builtin_amdgcn_readfirstlane((desc->blk_scale_va != 0ull && desc->blk_k >= HIX2_HI2V6_TILE_W) ? 1u : 0u) != 0u);
     const int tiles_per_blk = has_blk_scale ? static_cast<int>(__builtin_amdgcn_readfirstlane(desc->blk_k / HIX2_HI2V6_TILE_W)) : 0;
     const int n_blk_k = (has_blk_scale && tiles_per_blk > 0) ? ((n_kt + tiles_per_blk - 1) / tiles_per_blk) : 0;
 
     G_CPTR(uint32_t) __restrict__ codes = reinterpret_cast<G_CPTR(uint32_t) __restrict__>(desc->codes_va);
-    G_CPTR(uint32_t) __restrict__ tile_off = (IS_SOA_SPEC || is_soa_flag) ? nullptr : reinterpret_cast<G_CPTR(uint32_t) __restrict__>(desc->tile_off_va);
-    G_CPTR(uint8_t) __restrict__ tile_cid = (IS_SOA_SPEC || is_soa_flag) ? nullptr : reinterpret_cast<G_CPTR(uint8_t) __restrict__>(desc->tile_cid_va);
+    G_CPTR(uint32_t) __restrict__ tile_off = IS_SOA_SPEC ? nullptr : reinterpret_cast<G_CPTR(uint32_t) __restrict__>(desc->tile_off_va);
+    G_CPTR(uint8_t) __restrict__ tile_cid = IS_SOA_SPEC ? nullptr : reinterpret_cast<G_CPTR(uint8_t) __restrict__>(desc->tile_cid_va);
 
     G_CPTR(float) x_sc = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
     if (tid == 0) {
@@ -3211,11 +3209,6 @@ __device__ __forceinline__ void v6_gemm_a8_bm32_bn128_impl(Hix2V5GemmA8Args args
             }
         }
     } else {
-        const size_t n_kt_s = static_cast<size_t>(n_kt);
-        const uint32_t soa_nw = (ucid_s == 20u) ? 26u : 30u;
-        const uint32_t soa_is20_byte = (ucid_s == 20u) ? 0xFFu : 0x00u;
-        const bool soa_vec4_ok = is_soa_flag && (hix2_readfirst_u32(
-            (((reinterpret_cast<uintptr_t>(codes) & 15ull) == 0ull) && ((n_kt & 3) == 0)) ? 1u : 0u) != 0u);
         if (!has_cb3) {
             if (tid < 96) {
                 const uint32_t ln = static_cast<uint32_t>(tid & 31);
@@ -3224,21 +3217,17 @@ __device__ __forceinline__ void v6_gemm_a8_bm32_bn128_impl(Hix2V5GemmA8Args args
                 else if (tid < 64) sh_ntoff[tid] = pre.p18_addr;
                 else sh_ntoff[tid] = pre.p_sh;
             }
-            if (is_soa_flag) {
-                if (tid == 0) sh_all_alt55 = 0u;
-            } else {
-                for (int r_i = 0; r_i < 2; ++r_i) {
-                    const bool r_live = (r_i == 0) ? w_live0 : w_live1;
-                    const int r_rt = (r_i == 0) ? rt_w0 : rt_w1;
-                    if (r_live) {
-                        for (int kt = static_cast<int>(lane); kt < n_kt; kt += 32) {
-                            const uint8_t cid_c = tile_cid[r_rt * n_kt + kt];
-                            if (cid_c != 20u && cid_c != 18u) {
-                                atomicAnd(&sh_all_fast, 0u);
-                                atomicAnd(&sh_all_alt55, 0u);
-                            } else if (cid_c != (((kt & 1) == 0) ? 20u : 18u)) {
-                                atomicAnd(&sh_all_alt55, 0u);
-                            }
+            for (int r_i = 0; r_i < 2; ++r_i) {
+                const bool r_live = (r_i == 0) ? w_live0 : w_live1;
+                const int r_rt = (r_i == 0) ? rt_w0 : rt_w1;
+                if (r_live) {
+                    for (int kt = static_cast<int>(lane); kt < n_kt; kt += 32) {
+                        const uint8_t cid_c = tile_cid[r_rt * n_kt + kt];
+                        if (cid_c != 20u && cid_c != 18u) {
+                            atomicAnd(&sh_all_fast, 0u);
+                            atomicAnd(&sh_all_alt55, 0u);
+                        } else if (cid_c != (((kt & 1) == 0) ? 20u : 18u)) {
+                            atomicAnd(&sh_all_alt55, 0u);
                         }
                     }
                 }
@@ -3258,17 +3247,16 @@ __device__ __forceinline__ void v6_gemm_a8_bm32_bn128_impl(Hix2V5GemmA8Args args
         const uint64_t codes_va_s =
             static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(codes_va_raw))) |
             (static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(codes_va_raw >> 32))) << 32);
-        const uint64_t tile_off_va_s = is_soa_flag ? 0ull : (
+        const uint64_t tile_off_va_s =
             static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(desc->tile_off_va))) |
-            (static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(desc->tile_off_va >> 32))) << 32));
-        const __attribute__((address_space(4))) uint32_t* __restrict__ rt_tile_off_s0 = is_soa_flag ? nullptr : (
+            (static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(desc->tile_off_va >> 32))) << 32);
+        const __attribute__((address_space(4))) uint32_t* __restrict__ rt_tile_off_s0 =
             reinterpret_cast<const __attribute__((address_space(4))) uint32_t*>(tile_off_va_s) +
-            static_cast<size_t>(rt_w0) * static_cast<size_t>(n_kt));
-        const __attribute__((address_space(4))) uint32_t* __restrict__ rt_tile_off_s1 = is_soa_flag ? nullptr : (
-            rt_tile_off_s0 + static_cast<size_t>(n_kt));
+            static_cast<size_t>(rt_w0) * static_cast<size_t>(n_kt);
+        const __attribute__((address_space(4))) uint32_t* __restrict__ rt_tile_off_s1 =
+            rt_tile_off_s0 + static_cast<size_t>(n_kt);
 
         auto load_tp_sload = [&](int kt_base, uint32_t (&to_out)[8]) __attribute__((always_inline)) {
-            if (is_soa_flag) return;
             const uint32_t kt_u = hix2_readfirst_u32(static_cast<uint32_t>(kt_base));
             const __attribute__((address_space(4))) uint32_t* __restrict__ tp0 = rt_tile_off_s0 + kt_u;
             const __attribute__((address_space(4))) uint32_t* __restrict__ tp1 = rt_tile_off_s1 + kt_u;
@@ -3282,24 +3270,9 @@ __device__ __forceinline__ void v6_gemm_a8_bm32_bn128_impl(Hix2V5GemmA8Args args
         asm volatile("" : "+v"(ln_w_hoist));
         const uint32_t boff26_hoist = (ln_w_hoist < 26u) ? (ln_w_hoist * 4u) : 0u;
         const uint32_t boff30_hoist = (ln_w_hoist < 30u) ? (ln_w_hoist * 4u) : 0u;
-        auto load_w_8_from_to = [&](const uint32_t (&to_in)[8], int kt_base_in, uint32_t is20_byte, auto alt55_tag,
+        auto load_w_8_from_to = [&](const uint32_t (&to_in)[8], uint32_t is20_byte, auto alt55_tag,
                                     uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3,
                                     uint32_t& w4, uint32_t& w5, uint32_t& w6, uint32_t& w7) __attribute__((always_inline)) {
-            if (is_soa_flag) {
-                const uint32_t boff = (ln_w_hoist < soa_nw) ? ln_w_hoist : 0u;
-                G_CPTR(uint32_t) __restrict__ sp0 = codes + (static_cast<size_t>(rt_w0) * soa_nw + boff) * n_kt_s + static_cast<size_t>(kt_base_in);
-                G_CPTR(uint32_t) __restrict__ sp1 = sp0 + static_cast<size_t>(soa_nw) * n_kt_s;
-                if (soa_vec4_ok) {
-                    const v4u32 v0 = *reinterpret_cast<G_CPTR(v4u32) __restrict__>(sp0);
-                    const v4u32 v1 = *reinterpret_cast<G_CPTR(v4u32) __restrict__>(sp1);
-                    w0 = v0[0]; w1 = v0[1]; w2 = v0[2]; w3 = v0[3];
-                    w4 = v1[0]; w5 = v1[1]; w6 = v1[2]; w7 = v1[3];
-                } else {
-                    w0 = sp0[0]; w1 = sp0[1]; w2 = sp0[2]; w3 = sp0[3];
-                    w4 = sp1[0]; w5 = sp1[1]; w6 = sp1[2]; w7 = sp1[3];
-                }
-                return;
-            }
             const uint32_t boff26 = boff26_hoist;
             const uint32_t boff30 = boff30_hoist;
             auto gload_s = [&](uint32_t off, uint32_t boff, uint32_t& out_w) __attribute__((always_inline)) {
@@ -3476,45 +3449,6 @@ __device__ __forceinline__ void v6_gemm_a8_bm32_bn128_impl(Hix2V5GemmA8Args args
         auto decode_w_generic_4 = [&](int n_tiles_load, int kt_base) __attribute__((always_inline)) {
             const int dec_row_0 = wave * 32 + static_cast<int>(lane >> 1);
             const int dec_kw_lane = static_cast<int>((lane & 1u) * 2u);
-            if (is_soa_flag) {
-                V6Pre20_18 pre_s;
-                pre_s.p9_addr = sh_ntoff[lane];
-                pre_s.p18_addr = sh_ntoff[32u + lane];
-                pre_s.p_sh = sh_ntoff[64u + lane];
-                const bool dec_h = (lane & 1u) != 0u;
-                const uint32_t dec_k0 = dec_h ? 0xBE79B1u : 0x9C08B7u;
-                const uint32_t dec_k1 = dec_h ? 0x93FDEDu : 0x21C301u;
-                const uint32_t l1 = kHix2V6Cid20Lut[1], l3 = kHix2V6Cid20Lut[3], l5 = kHix2V6Cid20Lut[5], l7 = kHix2V6Cid20Lut[7];
-                const uint32_t a1 = kHix2V6Cid18Lut[1], b1 = kHix2V6Cid18Lut[3];
-                const bool is20_f = (ucid_s == 20u);
-                const uint32_t boff = (lane < soa_nw) ? lane : 0u;
-                for (int r_i = 0; r_i < 2; ++r_i) {
-                    const bool r_live = (r_i == 0) ? w_live0 : w_live1;
-                    const int r_rt = (r_i == 0) ? rt_w0 : rt_w1;
-                    const int row = dec_row_0 + r_i * 16;
-                    if (r_live) {
-                        G_CPTR(uint32_t) sp = codes + (static_cast<size_t>(r_rt) * soa_nw + boff) * n_kt_s + static_cast<size_t>(kt_base);
-                        #pragma nounroll
-                        for (int t = 0; t < n_tiles_load; ++t) {
-                            const uint32_t wl = sp[t];
-                            uint32_t wa, wb, fr, q0, q1;
-                            pre_s.shfl_single(is20_f, wl, wa, wb, fr);
-                            pre_s.decode_from_shfl_luts(is20_f, wa, wb, fr, dec_k0, dec_k1, l1, l3, l5, l7, a1, b1, q0, q1);
-                            const int kw0 = t * 4 + dec_kw_lane;
-                            lds_w[kw0 + 0][row] = q0;
-                            lds_w[kw0 + 1][row] = q1;
-                        }
-                    } else {
-                        #pragma unroll
-                        for (int t = 0; t < n_tiles_load; ++t) {
-                            const int kw0 = t * 4 + dec_kw_lane;
-                            lds_w[kw0 + 0][row] = 0u;
-                            lds_w[kw0 + 1][row] = 0u;
-                        }
-                    }
-                }
-                return;
-            }
             for (int r_i = 0; r_i < 2; ++r_i) {
                 const bool r_live = (r_i == 0) ? w_live0 : w_live1;
                 const int r_rt = (r_i == 0) ? rt_w0 : rt_w1;
@@ -3575,22 +3509,18 @@ __device__ __forceinline__ void v6_gemm_a8_bm32_bn128_impl(Hix2V5GemmA8Args args
                         }
                         load_a_regs_4_fast(0, p_av);
                         if (!cta_all_alt55) {
-                            if (is_soa_flag) {
-                                is20_byte = soa_is20_byte;
-                            } else {
-                                const uint32_t tc0 = (static_cast<int>(lane) < n_kt)
-                                    ? static_cast<uint32_t>(tile_cid[rt_w0 * n_kt + static_cast<int>(lane)]) : 0u;
-                                const uint32_t tc1 = (static_cast<int>(lane) < n_kt)
-                                    ? static_cast<uint32_t>(tile_cid[rt_w1 * n_kt + static_cast<int>(lane)]) : 0u;
-                                is20_0 = hix2_readfirst_u32(__ballot(tc0 == 20u));
-                                is20_1 = hix2_readfirst_u32(__ballot(tc1 == 20u));
-                                is20_byte = (is20_0 & 0xFu) | ((is20_1 & 0xFu) << 4);
-                            }
+                            const uint32_t tc0 = (static_cast<int>(lane) < n_kt)
+                                ? static_cast<uint32_t>(tile_cid[rt_w0 * n_kt + static_cast<int>(lane)]) : 0u;
+                            const uint32_t tc1 = (static_cast<int>(lane) < n_kt)
+                                ? static_cast<uint32_t>(tile_cid[rt_w1 * n_kt + static_cast<int>(lane)]) : 0u;
+                            is20_0 = hix2_readfirst_u32(__ballot(tc0 == 20u));
+                            is20_1 = hix2_readfirst_u32(__ballot(tc1 == 20u));
+                            is20_byte = (is20_0 & 0xFu) | ((is20_1 & 0xFu) << 4);
                         }
                         if (cta_all_alt55) {
-                            load_w_8_from_to(cur_to, 0, 0x55u, V6TrueTag{}, p_w0, p_w1, p_w2, p_w3, p_w4, p_w5, p_w6, p_w7);
+                            load_w_8_from_to(cur_to, 0x55u, V6TrueTag{}, p_w0, p_w1, p_w2, p_w3, p_w4, p_w5, p_w6, p_w7);
                         } else {
-                            load_w_8_from_to(cur_to, 0, is20_byte, V6FalseTag{}, p_w0, p_w1, p_w2, p_w3, p_w4, p_w5, p_w6, p_w7);
+                            load_w_8_from_to(cur_to, is20_byte, V6FalseTag{}, p_w0, p_w1, p_w2, p_w3, p_w4, p_w5, p_w6, p_w7);
                         }
 
                         #pragma nounroll
@@ -3621,21 +3551,19 @@ __device__ __forceinline__ void v6_gemm_a8_bm32_bn128_impl(Hix2V5GemmA8Args args
                             v6_lds_barrier();
                             if (next_kt < full_kt) {
                                 if (cta_all_alt55) {
-                                    load_w_8_from_to(next_to, next_kt, 0x55u, V6TrueTag{}, p_w0, p_w1, p_w2, p_w3, p_w4, p_w5, p_w6, p_w7);
+                                    load_w_8_from_to(next_to, 0x55u, V6TrueTag{}, p_w0, p_w1, p_w2, p_w3, p_w4, p_w5, p_w6, p_w7);
                                 } else {
-                                    if (!is_soa_flag) {
-                                        if ((next_kt & 31) == 0) {
-                                            const uint32_t tc0 = (next_kt + static_cast<int>(lane) < n_kt)
-                                                ? static_cast<uint32_t>(tile_cid[rt_w0 * n_kt + next_kt + static_cast<int>(lane)]) : 0u;
-                                            const uint32_t tc1 = (next_kt + static_cast<int>(lane) < n_kt)
-                                                ? static_cast<uint32_t>(tile_cid[rt_w1 * n_kt + next_kt + static_cast<int>(lane)]) : 0u;
-                                            is20_0 = hix2_readfirst_u32(__ballot(tc0 == 20u));
-                                            is20_1 = hix2_readfirst_u32(__ballot(tc1 == 20u));
-                                        }
-                                        const uint32_t sh = static_cast<uint32_t>(next_kt & 28);
-                                        is20_byte = ((is20_0 >> sh) & 0xFu) | (((is20_1 >> sh) & 0xFu) << 4);
+                                    if ((next_kt & 31) == 0) {
+                                        const uint32_t tc0 = (next_kt + static_cast<int>(lane) < n_kt)
+                                            ? static_cast<uint32_t>(tile_cid[rt_w0 * n_kt + next_kt + static_cast<int>(lane)]) : 0u;
+                                        const uint32_t tc1 = (next_kt + static_cast<int>(lane) < n_kt)
+                                            ? static_cast<uint32_t>(tile_cid[rt_w1 * n_kt + next_kt + static_cast<int>(lane)]) : 0u;
+                                        is20_0 = hix2_readfirst_u32(__ballot(tc0 == 20u));
+                                        is20_1 = hix2_readfirst_u32(__ballot(tc1 == 20u));
                                     }
-                                    load_w_8_from_to(next_to, next_kt, is20_byte, V6FalseTag{}, p_w0, p_w1, p_w2, p_w3, p_w4, p_w5, p_w6, p_w7);
+                                    const uint32_t sh = static_cast<uint32_t>(next_kt & 28);
+                                    is20_byte = ((is20_0 >> sh) & 0xFu) | (((is20_1 >> sh) & 0xFu) << 4);
+                                    load_w_8_from_to(next_to, is20_byte, V6FalseTag{}, p_w0, p_w1, p_w2, p_w3, p_w4, p_w5, p_w6, p_w7);
                                 }
                             }
                             if (w_act) {
