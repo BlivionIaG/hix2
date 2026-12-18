@@ -401,6 +401,34 @@ pub fn requiredMoeOffloadRamBytes(offloaded_experts_bytes: u64, moe_offload_vram
     return offloaded_experts_bytes -| (@as(u64, moe_offload_vram_mb) * 1024 * 1024);
 }
 
+/// Computes minimum cold-expert host RAM required when `--spill-dir` is unset,
+/// flooring `moe_offload_vram_mb` to whole planned expert slots (matching
+/// `planStagedLayout`) so fractional sub-page remainders are never subtracted.
+pub fn requiredMoeOffloadRamBytesPlanned(
+    offloaded_experts_bytes: u64,
+    moe_offload_vram_mb: usize,
+    num_layers: u32,
+    num_experts: u32,
+    non_inclusive: bool,
+) u64 {
+    if (!non_inclusive or moe_offload_vram_mb == 0 or offloaded_experts_bytes == 0) {
+        return offloaded_experts_bytes;
+    }
+    if (num_layers == 0 or num_experts == 0) {
+        return requiredMoeOffloadRamBytes(offloaded_experts_bytes, moe_offload_vram_mb, true);
+    }
+    const total_experts = @as(u64, num_layers) * @as(u64, num_experts);
+    const floor_page_bytes = offloaded_experts_bytes / total_experts;
+    const ceil_page_bytes = floor_page_bytes + @intFromBool(offloaded_experts_bytes % total_experts != 0);
+    const vram_pool_bytes = @as(u64, moe_offload_vram_mb) * 1024 * 1024;
+    const whole_slots = @min(total_experts, vram_pool_bytes / ceil_page_bytes);
+    const planned_resident_bytes = if (whole_slots >= total_experts)
+        offloaded_experts_bytes
+    else
+        whole_slots * floor_page_bytes;
+    return offloaded_experts_bytes -| planned_resident_bytes;
+}
+
 pub fn resolveExplicitMoeOffload(
     avail_vram_bytes: u64,
     full_weights_bytes: u64,
@@ -1221,7 +1249,13 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     }
     if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null) {
         const offloaded_experts = q4_est_full.weights_bytes -| off_weights;
-        const needed_ram = requiredMoeOffloadRamBytes(offloaded_experts, offload_plan.moe_offload_vram_mb, util_mod.env.isMoeNonInclusiveEnabled());
+        const needed_ram = requiredMoeOffloadRamBytesPlanned(
+            offloaded_experts,
+            offload_plan.moe_offload_vram_mb,
+            pack_info.mc.num_hidden_layers,
+            pack_info.mc.n_routed_experts,
+            util_mod.env.isMoeNonInclusiveEnabled(),
+        );
         if (@as(u64, offload_plan.moe_offload_ram_mb) * 1024 * 1024 < needed_ram) {
             try out.print(
                 "Error: MoE offload RAM share ({d} MiB/rank) is smaller than cold offloaded experts ({d} MiB/rank) and --spill-dir is unset; increase --ram-budget-mb or pass --spill-dir <dir>\n",
@@ -1599,7 +1633,13 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     }
     if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null) {
         const offloaded_experts = full_weights_per_rank -| offloaded_per_rank;
-        const needed_ram = requiredMoeOffloadRamBytes(offloaded_experts, offload_plan.moe_offload_vram_mb, util_mod.env.isMoeNonInclusiveEnabled());
+        const needed_ram = requiredMoeOffloadRamBytesPlanned(
+            offloaded_experts,
+            offload_plan.moe_offload_vram_mb,
+            c.active_model_cfg.num_hidden_layers,
+            c.active_model_cfg.n_routed_experts,
+            util_mod.env.isMoeNonInclusiveEnabled(),
+        );
         if (@as(u64, offload_plan.moe_offload_ram_mb) * 1024 * 1024 < needed_ram) {
             try out.print(
                 "Error: MoE offload RAM share ({d} MiB/rank) is smaller than cold offloaded experts ({d} MiB/rank) and --spill-dir is unset; increase --ram-budget-mb or pass --spill-dir <dir>\n",
@@ -1999,10 +2039,22 @@ test "Qwen4ServeOpts defaults kv_cache_mode to fp16 and resolveAutoOffload adapt
     try std.testing.expect(exp20.can_fit);
     try std.testing.expectEqual(mb20, exp20.moe_offload_vram_mb);
 
-    // Non-inclusive offload subtracts VRAM resident MoE capacity from required host RAM without spill
+    // Non-inclusive offload subtracts planned whole-slot VRAM resident MoE capacity
+    // from required host RAM without spill (fractional page remainders are excluded).
+    const miB: u64 = 1024 * 1024;
     try std.testing.expectEqual(@as(u64, 48 * giB), requiredMoeOffloadRamBytes(48 * giB, 16 * 1024, false));
     try std.testing.expectEqual(@as(u64, 32 * giB), requiredMoeOffloadRamBytes(48 * giB, 16 * 1024, true));
     try std.testing.expectEqual(@as(u64, 0), requiredMoeOffloadRamBytes(12 * giB, 16 * 1024, true));
+
+    // 40 layers * 64 experts = 2560 experts * 20 MiB = 51200 MiB offloaded.
+    // A 16390 MiB pool fits 819 whole slots (16380 MiB); the 10 MiB remainder must NOT be subtracted.
+    const off_51200m: u64 = 40 * 64 * 20 * miB;
+    try std.testing.expectEqual(off_51200m, requiredMoeOffloadRamBytesPlanned(off_51200m, 16390, 40, 64, false));
+    try std.testing.expectEqual(@as(u64, (51200 - 16380) * miB), requiredMoeOffloadRamBytesPlanned(off_51200m, 16390, 40, 64, true));
+    // Sub-page VRAM pool (< 20 MiB) stores 0 whole slots -> full offloaded weight required in RAM.
+    try std.testing.expectEqual(off_51200m, requiredMoeOffloadRamBytesPlanned(off_51200m, 10, 40, 64, true));
+    // Full capacity fits -> 0 cold RAM required.
+    try std.testing.expectEqual(@as(u64, 0), requiredMoeOffloadRamBytesPlanned(off_51200m, 60000, 40, 64, true));
 
     // Expanding --moe-topk scales minimum offload pool budget for allocMoeTopk()
     var mc_exp = mc_q4;
