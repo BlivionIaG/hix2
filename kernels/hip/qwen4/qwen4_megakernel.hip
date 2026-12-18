@@ -1207,6 +1207,16 @@ __device__ __forceinline__ bool v5_quant_matches(uint64_t a_va, uint64_t b_va) {
 // ---------------------------------------------------------------------------
 // HI2 v6 / v6.1 Wave32 Engine (M=1 and M=1..6 weight-reused)
 // ---------------------------------------------------------------------------
+#ifndef HIX2_QWEN4_SHARED_INCLUDE
+__shared__ struct {
+    uint64_t desc_va;
+    uint64_t out_va;
+    uint64_t out_off;
+    uint64_t x_i8_va;
+    float x_sc;
+    uint32_t rt_f32;
+} s_v6_slot[8];
+
 template <bool USE_SLC = false>
 __device__ __forceinline__ float qwen4_v6_gemv_half_accum(
     bool allow_lds,
@@ -1317,6 +1327,7 @@ __device__ __forceinline__ float qwen4_v6_gemv_half_accum(
     const float v7 = hix2_wave_sum_f32(fa1.w); if (l_out == 7u) my_row = v7;
     return my_row;
 }
+#endif
 
 using Qwen4V6Pre20_18 = Hix2V6Pre20_18;
 
@@ -1558,15 +1569,6 @@ __device__ __forceinline__ void qwen4_v6_run_coop_kt(
 }
 
 #ifndef HIX2_QWEN4_SHARED_INCLUDE
-__shared__ struct {
-    uint64_t desc_va;
-    uint64_t out_va;
-    uint64_t out_off;
-    uint64_t x_i8_va;
-    float x_sc;
-    uint32_t rt_f32;
-} s_v6_slot[8];
-
 template <bool USE_SLC = false>
 __device__ __forceinline__ float qwen4_v6_gemv_coop_accum(
     bool allow_lds,
