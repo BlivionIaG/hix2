@@ -6019,7 +6019,7 @@ fn trySubmitHybridCpuTailLayer(
                     .out_va = rk.scratch.gu.va,
                     .out_stride = 2 * inter,
                     .out_f32 = 0,
-                    .use_slc = 1,
+                    .use_slc = if (is_v6_moe) 0 else 1,
                     .x_is_pid = if (pair_quant_13) 1 else 0,
                 };
                 if (is_v6_moe) {
@@ -6067,7 +6067,7 @@ fn trySubmitHybridCpuTailLayer(
                     .out_va = rk.scratch.r_out.va,
                     .out_stride = H,
                     .out_f32 = 0,
-                    .use_slc = 1,
+                    .use_slc = if (is_v6_moe) 0 else 1,
                     .x_is_pid = 1,
                 };
                 if (is_v6_moe) {
