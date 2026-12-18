@@ -894,10 +894,12 @@ test "measureStreamedPageBytesForConfig matches pager slab sizes for hi2v5 and h
 
             const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_w, rk, .{ .allow_hc_shard = false, .allow_moe_ep = false });
             const moe_sh = sh.moeShardForLayer(&mc, 0);
-            const shard_w13 = if (tp_w == 1) try allocator.dupe(u8, v6_w13) else try hi2_v6.sliceHi2V6BlobSplitHalfRowSharded(allocator, v6_w13, inter, moe_sh.off, moe_sh.len);
-            defer allocator.free(shard_w13);
-            const shard_w2 = if (tp_w == 1) try allocator.dupe(u8, v6_w2) else try hi2_v6.sliceHi2V6BlobKShard(allocator, v6_w2, moe_sh.off, moe_sh.len);
-            defer allocator.free(shard_w2);
+            const shard_w13_owned: ?[]align(64) u8 = if (tp_w == 1) null else try hi2_v6.sliceHi2V6BlobSplitHalfRowSharded(allocator, v6_w13, inter, moe_sh.off, moe_sh.len);
+            defer if (shard_w13_owned) |b| allocator.free(b);
+            const shard_w13: []const u8 = shard_w13_owned orelse v6_w13;
+            const shard_w2_owned: ?[]align(64) u8 = if (tp_w == 1) null else try hi2_v6.sliceHi2V6BlobKShard(allocator, v6_w2, moe_sh.off, moe_sh.len);
+            defer if (shard_w2_owned) |b| allocator.free(b);
+            const shard_w2: []const u8 = shard_w2_owned orelse v6_w2;
 
             var pager = try expert_pager.MoeExpertPager.initFromBlobs(allocator, null, null, &.{shard_w13}, &.{shard_w2}, .{
                 .vram_slots_per_layer = 1,
