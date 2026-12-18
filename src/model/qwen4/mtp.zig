@@ -4885,8 +4885,13 @@ pub const MtpRuntime = struct {
                 }
             }
         }
+        var min_rank_snap_pools: usize = std.math.maxInt(usize);
+        for (0..w) |r| {
+            min_rank_snap_pools = @min(min_rank_snap_pools, self.ranks[r].snap_pools.len);
+        }
+        if (w == 0) min_rank_snap_pools = 0;
         const banked_ver_cap: usize = if (all_slots_banked_ok) blk_bv: {
-            const pool_ver_max: usize = 1 + (self.ranks[0].snap_pools.len / B);
+            const pool_ver_max: usize = 1 + (min_rank_snap_pools / B);
             var best: usize = 1;
             for ([_]usize{ 8, 5, 4 }) |cand_b| {
                 if (cand_b <= pool_ver_max and
@@ -4963,7 +4968,7 @@ pub const MtpRuntime = struct {
             engine.qsa_ws != null,
             B,
             raw_max_ver_n,
-            self.ranks[0].snap_pools.len,
+            min_rank_snap_pools,
             all_slots_banked_ok,
         );
         const bucket_ver_n: usize = if (use_banked_batch or (fits_bucket_cap and engine.cfg.enable_graphs and raw_max_ver_n == 1))
