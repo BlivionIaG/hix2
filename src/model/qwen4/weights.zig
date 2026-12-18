@@ -664,11 +664,20 @@ test "measureStreamedPageBytesForConfig matches pager slab sizes for hi2v5 and h
     var mc = model_config.ModelConfig{
         .num_hidden_layers = 1,
         .n_routed_experts = n_exp,
+        .vocab_size = 4096,
         .hidden_size = hidden,
         .intermediate_size = inter,
+        .shared_expert_intermediate_size = inter,
         .num_attention_heads = 4,
+        .num_key_value_heads = 4,
+        .head_dim = 128,
         .linear_num_key_heads = 4,
-        .linear_num_value_heads = 4,
+        .linear_key_head_dim = 128,
+        .linear_num_value_heads = 8,
+        .linear_value_head_dim = 128,
+        .hi2_rot_in = 128,
+        .hi2_rot_out = 1,
+        .hi2_blk_k = 0,
         .quant_format = .hi2_v5_0,
     };
 
