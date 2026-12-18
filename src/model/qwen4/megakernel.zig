@@ -17,7 +17,8 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4MegaSlotLayerState) != 48) @compileError("Hix2Qwen4MegaSlotLayerState size mismatch");
     if (@sizeOf(abi.Hix2Qwen4StepPacket) != 128) @compileError("Hix2Qwen4StepPacket size mismatch");
     if (@offsetOf(abi.Hix2Qwen4StepPacket, "complete_seq") != 64) @compileError("Hix2Qwen4StepPacket cacheline split mismatch");
-    if (@sizeOf(abi.Hix2Qwen4MegaState) != 768) @compileError("Hix2Qwen4MegaState size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4MegaState) != 776) @compileError("Hix2Qwen4MegaState size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4VocabHeadDesc) != 64) @compileError("Hix2Qwen4VocabHeadDesc size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MegaLaunchArgs) != 8) @compileError("Hix2Qwen4MegaLaunchArgs size mismatch");
     if (@alignOf(abi.Hix2Qwen4MegaLayerDesc) != 8) @compileError("Hix2Qwen4MegaLayerDesc align mismatch");
     if (@alignOf(abi.Hix2Qwen4MegaSlotLayerState) != 8) @compileError("Hix2Qwen4MegaSlotLayerState align mismatch");
@@ -25,7 +26,7 @@ comptime {
     if (@alignOf(abi.Hix2Qwen4MegaState) != 8) @compileError("Hix2Qwen4MegaState align mismatch");
     if (@sizeOf(abi.Hix2Qwen4VerifyStepPacket) != 128) @compileError("Hix2Qwen4VerifyStepPacket size mismatch");
     if (@offsetOf(abi.Hix2Qwen4VerifyStepPacket, "done_seq") != 64) @compileError("Hix2Qwen4VerifyStepPacket cacheline split mismatch");
-    if (@sizeOf(abi.Hix2Qwen4VerifyState) != 872) @compileError("Hix2Qwen4VerifyState size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4VerifyState) != 880) @compileError("Hix2Qwen4VerifyState size mismatch");
     if (@sizeOf(abi.Hix2Qwen4VerifyLaunchArgs) != 8) @compileError("Hix2Qwen4VerifyLaunchArgs size mismatch");
     if (@alignOf(abi.Hix2Qwen4VerifyStepPacket) != 8) @compileError("Hix2Qwen4VerifyStepPacket align mismatch");
     if (@alignOf(abi.Hix2Qwen4VerifyState) != 8) @compileError("Hix2Qwen4VerifyState align mismatch");
@@ -309,6 +310,7 @@ pub const BuildConfig = struct {
     hc_r_local: u32 = 0,
     hc_h_local: u32 = 0,
     hc_h_off: u32 = 0,
+    vocab_head_va: u64 = 0,
 };
 
 pub const StepOut = struct {
@@ -387,6 +389,7 @@ pub const VerifyBuildConfig = struct {
     moe_layer_prof_m8_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     split_moe_eligible: bool = true,
     primary_m8: bool = false,
+    vocab_head_va: u64 = 0,
 };
 
 pub const VerifyStepOut = struct {
@@ -664,6 +667,7 @@ pub fn buildMegaState(
         .hc_out_shard_va = cfg.scratch.hc_out_shard_va,
         .hc_h_local = resolveOr(cfg.hc_h_local, mc.hidden_size),
         .hc_h_off = cfg.hc_h_off,
+        .vocab_head_va = cfg.vocab_head_va,
     };
 }
 
@@ -1121,6 +1125,7 @@ pub fn buildVerifyState(
         .dflash2_aux_va = cfg.dflash2_aux_va,
         .dflash2_num_aux = cfg.dflash2_num_aux,
         .dflash2_pad = 0,
+        .vocab_head_va = cfg.vocab_head_va,
     };
 }
 
@@ -1915,7 +1920,8 @@ test "qwen4 megakernel ABI sizes and cacheline packet alignment" {
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.Hix2Qwen4MegaSlotLayerState));
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(abi.Hix2Qwen4StepPacket));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(abi.Hix2Qwen4StepPacket, "complete_seq"));
-    try std.testing.expectEqual(@as(usize, 768), @sizeOf(abi.Hix2Qwen4MegaState));
+    try std.testing.expectEqual(@as(usize, 776), @sizeOf(abi.Hix2Qwen4MegaState));
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(abi.Hix2Qwen4VocabHeadDesc));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(abi.Hix2Qwen4MegaLaunchArgs));
 
     var pkt_mem: [128]u8 align(64) = std.mem.zeroes([128]u8);
@@ -1927,7 +1933,7 @@ test "qwen4 megakernel ABI sizes and cacheline packet alignment" {
     try std.testing.expectEqual(@as(u64, 0), (hal.Signal{ .handle_va = 0, .host_ptr = null }).valueVa());
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(abi.Hix2Qwen4VerifyStepPacket));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(abi.Hix2Qwen4VerifyStepPacket, "done_seq"));
-    try std.testing.expectEqual(@as(usize, 872), @sizeOf(abi.Hix2Qwen4VerifyState));
+    try std.testing.expectEqual(@as(usize, 880), @sizeOf(abi.Hix2Qwen4VerifyState));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(abi.Hix2Qwen4VerifyLaunchArgs));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(abi.Hix2Qwen4VerifySliceArgs));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(abi.Hix2Qwen4VerifyMoeLayerArgs));
