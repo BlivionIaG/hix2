@@ -43,16 +43,6 @@ __device__ __forceinline__ uint32_t hix2_qsa_u16_scratch_stride(
     return ((seq_len_total / R) + 7u) & ~7u;
 }
 
-// Per-row 64-block coarse max stride (uint16_t, 8 elements = 16B aligned), packed
-// immediately after [m_tokens, scratch_stride] inside the 4B/block scores scratch.
-__device__ __forceinline__ uint32_t hix2_qsa_coarse_stride(
-    uint32_t seq_len_total,
-    uint32_t R) {
-    const uint32_t n_vis = seq_len_total / ((R > 0u) ? R : 1u);
-    const uint32_t n_coarse = (n_vis + 63u) >> 6;
-    return (n_coarse + 7u) & ~7u;
-}
-
 // ---------------------------------------------------------------------------
 // Architecture-Derived Cache & L3 Infinity Cache Swizzling Helpers
 // ---------------------------------------------------------------------------
@@ -271,7 +261,6 @@ __device__ __forceinline__ void hix2_qsa_idx_topk_select_impl(
     }
 
     constexpr uint32_t kCandCap = 2048u;
-    constexpr uint32_t kCoarseBlk = 64u;
     __shared__ union {
         uint32_t s_hist_p1[2][2048];
         struct {
@@ -281,126 +270,72 @@ __device__ __forceinline__ void hix2_qsa_idx_topk_select_impl(
         } lds;
     } s_u;
     __shared__ uint32_t s_wave_scan2[2][8];
-    __shared__ uint16_t s_keep_c[256];
-    __shared__ uint32_t s_bkt_lb;
-    __shared__ uint32_t s_n_keep;
     __shared__ uint32_t s_bkt0;
     __shared__ uint32_t s_gt0_tot;
     __shared__ uint32_t s_cand0_tot;
     __shared__ uint32_t s_thresh;
-    __shared__ uint32_t s_total_gt;
     __shared__ uint32_t s_prefix_ok;
 
-    const uint32_t wave = tid >> 5;
     const uint32_t w_half = tid >> 7;
     const uint32_t scratch_stride = hix2_qsa_u16_scratch_stride(args.seq_len_total, args.compress_ratio);
-    const uint32_t coarse_stride = hix2_qsa_coarse_stride(args.seq_len_total, args.compress_ratio);
-    const uint32_t n_coarse = (n_vis + kCoarseBlk - 1u) >> 6;
     G_CPTR(uint16_t) scores_u16 = reinterpret_cast<G_CPTR(uint16_t)>(args.scores_scratch_va) +
                                   static_cast<uint64_t>(t) * scratch_stride;
-    G_CPTR(uint16_t) coarse_u16 = reinterpret_cast<G_CPTR(uint16_t)>(args.scores_scratch_va) +
-                                  static_cast<uint64_t>(args.m_tokens) * scratch_stride +
-                                  static_cast<uint64_t>(t) * coarse_stride;
-    const bool aligned4 = (reinterpret_cast<uint64_t>(scores_u16) & 3ull) == 0ull;
-    G_CPTR(uint32_t) scores_u32 = reinterpret_cast<G_CPTR(uint32_t)>(scores_u16);
+    const uint32_t align_u16 = static_cast<uint32_t>((reinterpret_cast<uint64_t>(scores_u16) >> 1) & 7ull);
+    const uint32_t head_raw = (8u - align_u16) & 7u;
+    const uint32_t lead = (head_raw < n_vis) ? head_raw : n_vis;
+    const uint32_t n_vec8 = (n_vis - lead) >> 3;
+    const uint32_t tail0 = lead + (n_vec8 << 3);
+    const uint32_t n_vec_full2 = n_vec8 & ~511u;
+    const uint32_t n_vec_round = (n_vec8 + 255u) & ~255u;
+    G_CPTR(uint4) scores_v4 = reinterpret_cast<G_CPTR(uint4)>(scores_u16 + lead);
 
-    auto load_pair_u32 = [&](uint32_t bi0) __attribute__((always_inline)) -> uint32_t {
-        if (aligned4 && bi0 + 1u < n_vis) {
-            return scores_u32[bi0 >> 1];
-        }
-        const uint32_t s0 = (bi0 < n_vis) ? static_cast<uint32_t>(scores_u16[bi0]) : 0u;
-        const uint32_t s1 = (bi0 + 1u < n_vis) ? static_cast<uint32_t>(scores_u16[bi0 + 1u]) : 0u;
-        return s0 | (s1 << 16);
+    // Pass 1: 11-bit MSB histogram over bits [14..4] with 2x unrolled uint4 loads
+    // (8 uint16 scores per 128-bit load) & 2-bank sub-histograms.
+    auto hist_p1_full = [&](uint4 v) __attribute__((always_inline)) {
+        hix2_qsa_wave_hist_add_full(s_u.s_hist_p1[w_half], (v.x >> 4) & 2047u, lane);
+        hix2_qsa_wave_hist_add_full(s_u.s_hist_p1[w_half], (v.x >> 20) & 2047u, lane);
+        hix2_qsa_wave_hist_add_full(s_u.s_hist_p1[w_half], (v.y >> 4) & 2047u, lane);
+        hix2_qsa_wave_hist_add_full(s_u.s_hist_p1[w_half], (v.y >> 20) & 2047u, lane);
+        hix2_qsa_wave_hist_add_full(s_u.s_hist_p1[w_half], (v.z >> 4) & 2047u, lane);
+        hix2_qsa_wave_hist_add_full(s_u.s_hist_p1[w_half], (v.z >> 20) & 2047u, lane);
+        hix2_qsa_wave_hist_add_full(s_u.s_hist_p1[w_half], (v.w >> 4) & 2047u, lane);
+        hix2_qsa_wave_hist_add_full(s_u.s_hist_p1[w_half], (v.w >> 20) & 2047u, lane);
+    };
+    auto hist_p1_pred = [&](uint4 v, bool active) __attribute__((always_inline)) {
+        hix2_qsa_wave_hist_add(s_u.s_hist_p1[w_half], (v.x >> 4) & 2047u, active, lane);
+        hix2_qsa_wave_hist_add(s_u.s_hist_p1[w_half], (v.x >> 20) & 2047u, active, lane);
+        hix2_qsa_wave_hist_add(s_u.s_hist_p1[w_half], (v.y >> 4) & 2047u, active, lane);
+        hix2_qsa_wave_hist_add(s_u.s_hist_p1[w_half], (v.y >> 20) & 2047u, active, lane);
+        hix2_qsa_wave_hist_add(s_u.s_hist_p1[w_half], (v.z >> 4) & 2047u, active, lane);
+        hix2_qsa_wave_hist_add(s_u.s_hist_p1[w_half], (v.z >> 20) & 2047u, active, lane);
+        hix2_qsa_wave_hist_add(s_u.s_hist_p1[w_half], (v.w >> 4) & 2047u, active, lane);
+        hix2_qsa_wave_hist_add(s_u.s_hist_p1[w_half], (v.w >> 20) & 2047u, active, lane);
     };
 
-    auto block_cnt = [&](uint32_t c) __attribute__((always_inline)) -> uint32_t {
-        const uint32_t b0 = c << 6;
-        const uint32_t rem = n_vis - b0;
-        return (rem < kCoarseBlk) ? rem : kCoarseBlk;
-    };
-
-    // Pass 0: Coarse 64-block max pre-scan -> exact lower bound bkt_lb via Pigeonhole Principle.
-    // Every coarse block c with (coarse_max[c] >> 4) < bkt_lb has all 64 scores < (bkt_lb << 4)
-    // and is provably dead for Pass 1, Pass 2, and Pass 3.
-    for (uint32_t b = tid; b < 4096u; b += 256u) s_u.s_hist_p1[b >> 11][b & 2047u] = 0u;
-    if (tid == 0u) s_bkt_lb = 0u;
-    hix2_lds_barrier();
-
-    for (uint32_t c_base = 0u; c_base < n_coarse; c_base += 256u) {
-        const uint32_t c = c_base + tid;
-        const bool active = (c < n_coarse);
-        const uint32_t cm = active ? static_cast<uint32_t>(coarse_u16[c]) : 0u;
-        hix2_qsa_wave_hist_add(s_u.s_hist_p1[w_half], (cm >> 4) & 2047u, active, lane);
-    }
-    hix2_lds_barrier();
-
-    {
-        uint32_t c_grp = 0u;
-        #pragma unroll
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            const uint32_t b = 2047u - (tid * 8u + k);
-            const uint32_t c = s_u.s_hist_p1[0][b] + s_u.s_hist_p1[1][b];
-            s_u.s_hist_p1[0][b] = c;
-            c_grp += c;
-        }
-        const uint32_t c_exc = hix2_block256_exc_scan_u32(c_grp, tid, s_wave_scan2[0], nullptr);
-        if (c_exc < max_sel && c_exc + c_grp >= max_sel) {
-            uint32_t cur = c_exc;
-            #pragma unroll
-            for (uint32_t k = 0u; k < 8u; ++k) {
-                const uint32_t b = 2047u - (tid * 8u + k);
-                const uint32_t c = s_u.s_hist_p1[0][b];
-                if (cur < max_sel && cur + c >= max_sel) {
-                    s_bkt_lb = b;
-                    break;
-                }
-                cur += c;
-            }
-        }
-    }
-    hix2_lds_barrier();
-
-    const uint32_t bkt_lb = s_bkt_lb;
-
-    // Pass 1: 11-bit MSB histogram over surviving coarse blocks only.
     for (uint32_t b = tid; b < 4096u; b += 256u) s_u.s_hist_p1[b >> 11][b & 2047u] = 0u;
     hix2_lds_barrier();
 
-    uint32_t zero_skip_cnt = 0u;
-    for (uint32_t c_base = 0u; c_base < n_coarse; c_base += 256u) {
-        const uint32_t c = c_base + tid;
-        bool keep = false;
-        if (c < n_coarse) {
-            const uint32_t cm = static_cast<uint32_t>(coarse_u16[c]);
-            if (bkt_lb == 0u) {
-                if (cm == 0u) zero_skip_cnt += block_cnt(c);
-                else keep = true;
-            } else {
-                keep = ((cm >> 4) >= bkt_lb);
-            }
-        }
-        uint32_t n_keep = 0u;
-        const uint32_t kp = hix2_block256_exc_scan_u32(keep ? 1u : 0u, tid, s_wave_scan2[0], &n_keep);
-        if (keep) s_keep_c[kp] = static_cast<uint16_t>(c);
-        if (tid == 0u) s_n_keep = n_keep;
-        hix2_lds_barrier();
-
-        const uint32_t nk = s_n_keep;
-        for (uint32_t k = wave; k < nk; k += 8u) {
-            const uint32_t ck = static_cast<uint32_t>(s_keep_c[k]);
-            const uint32_t bi0 = (ck << 6) + (lane << 1);
-            const uint32_t w = load_pair_u32(bi0);
-            const bool a0 = (bi0 < n_vis);
-            const bool a1 = (bi0 + 1u < n_vis);
-            hix2_qsa_wave_hist_add(s_u.s_hist_p1[w_half], ((w & 0xFFFFu) >> 4) & 2047u, a0, lane);
-            hix2_qsa_wave_hist_add(s_u.s_hist_p1[w_half], (w >> 20) & 2047u, a1, lane);
-        }
-        if (c_base + 256u < n_coarse) hix2_lds_barrier();
+    if (lead > 0u) {
+        const bool active = (tid < lead);
+        const uint32_t k = active ? static_cast<uint32_t>(scores_u16[tid]) : 0u;
+        hix2_qsa_wave_hist_add(s_u.s_hist_p1[w_half], (k >> 4) & 2047u, active, lane);
     }
-    if (bkt_lb == 0u) {
-        uint32_t tot_zero = 0u;
-        (void)hix2_block256_exc_scan_u32(zero_skip_cnt, tid, s_wave_scan2[0], &tot_zero);
-        if (tid == 0u && tot_zero > 0u) s_u.s_hist_p1[0][0] += tot_zero;
+    for (uint32_t vi = tid; vi < n_vec_full2; vi += 512u) {
+        const uint4 v0 = static_cast<uint4>(scores_v4[vi]);
+        const uint4 v1 = static_cast<uint4>(scores_v4[vi + 256u]);
+        hist_p1_full(v0);
+        hist_p1_full(v1);
+    }
+    for (uint32_t vi = n_vec_full2 + tid; vi < n_vec_round; vi += 256u) {
+        const bool active = (vi < n_vec8);
+        const uint4 v = active ? static_cast<uint4>(scores_v4[vi]) : make_uint4(0u, 0u, 0u, 0u);
+        hist_p1_pred(v, active);
+    }
+    if (tail0 < n_vis) {
+        const uint32_t i = tail0 + tid;
+        const bool active = (i < n_vis);
+        const uint32_t k = active ? static_cast<uint32_t>(scores_u16[i]) : 0u;
+        hix2_qsa_wave_hist_add(s_u.s_hist_p1[w_half], (k >> 4) & 2047u, active, lane);
     }
     hix2_lds_barrier();
 
@@ -435,106 +370,147 @@ __device__ __forceinline__ void hix2_qsa_idx_topk_select_impl(
     const uint32_t cand0_tot = s_cand0_tot;
     const uint32_t rem_k = max_sel - gt0_tot;
 
-    // Fast path A: exact boundary on the 11-bit MSB bucket (pruned by (coarse_max >> 4) >= bkt0).
+    // Fast path A: exact boundary on the 11-bit MSB bucket.
     if (cand0_tot == rem_k) {
+        auto count_word_a = [&](uint32_t word, uint32_t& loc) __attribute__((always_inline)) {
+            const uint32_t k0 = word & 0xFFFFu;
+            if ((k0 >> 4) >= bkt0) ++loc;
+            const uint32_t k1 = word >> 16;
+            if ((k1 >> 4) >= bkt0) ++loc;
+        };
+        auto emit_word_a = [&](uint32_t word, uint32_t bi_base, uint32_t& pos) __attribute__((always_inline)) {
+            const uint32_t k0 = word & 0xFFFFu;
+            if ((k0 >> 4) >= bkt0) sel_blocks[pos++] = bi_base;
+            const uint32_t k1 = word >> 16;
+            if ((k1 >> 4) >= bkt0) sel_blocks[pos++] = bi_base + 1u;
+        };
         uint32_t out_base = 0u;
-        for (uint32_t c_base = 0u; c_base < n_coarse; c_base += 256u) {
-            const uint32_t c = c_base + tid;
-            const bool keep = (c < n_coarse) && ((static_cast<uint32_t>(coarse_u16[c]) >> 4) >= bkt0);
-            uint32_t n_keep = 0u;
-            const uint32_t kp = hix2_block256_exc_scan_u32(keep ? 1u : 0u, tid, s_wave_scan2[0], &n_keep);
-            if (keep) s_keep_c[kp] = static_cast<uint16_t>(c);
-            if (tid == 0u) s_n_keep = n_keep;
-            hix2_lds_barrier();
-
-            const uint32_t nk = s_n_keep;
-            for (uint32_t k_base = 0u; k_base < nk; k_base += 8u) {
-                const uint32_t kk = k_base + wave;
-                uint32_t loc = 0u;
-                uint32_t w = 0u;
-                uint32_t bi0 = n_vis;
-                bool h0 = false, h1 = false;
-                if (kk < nk) {
-                    const uint32_t ck = static_cast<uint32_t>(s_keep_c[kk]);
-                    bi0 = (ck << 6) + (lane << 1);
-                    if (bi0 < n_vis) {
-                        w = load_pair_u32(bi0);
-                        h0 = (((w & 0xFFFFu) >> 4) >= bkt0);
-                        h1 = (bi0 + 1u < n_vis) && ((w >> 20) >= bkt0);
-                        loc = static_cast<uint32_t>(h0) + static_cast<uint32_t>(h1);
-                    }
-                }
-                uint32_t c_tot = 0u;
-                uint32_t pos = out_base + hix2_block256_exc_scan_u32(loc, tid, s_wave_scan2[0], &c_tot);
-                if (h0) sel_blocks[pos++] = bi0;
-                if (h1) sel_blocks[pos++] = bi0 + 1u;
-                out_base += c_tot;
+        if (lead > 0u) {
+            const bool hit = (tid < lead) && ((static_cast<uint32_t>(scores_u16[tid]) >> 4) >= bkt0);
+            uint32_t c_tot = 0u;
+            const uint32_t pos = hix2_block256_exc_scan_u32(hit ? 1u : 0u, tid, s_wave_scan2[0], &c_tot);
+            if (hit) sel_blocks[pos] = tid;
+            out_base = c_tot;
+        }
+        for (uint32_t vc = 0u; vc < n_vec8; vc += 256u) {
+            const uint32_t v0_i = vc + tid;
+            const bool ok0 = (v0_i < n_vec8);
+            const uint4 v0 = ok0 ? static_cast<uint4>(scores_v4[v0_i]) : make_uint4(0u, 0u, 0u, 0u);
+            uint32_t loc = 0u;
+            if (ok0) {
+                count_word_a(v0.x, loc); count_word_a(v0.y, loc);
+                count_word_a(v0.z, loc); count_word_a(v0.w, loc);
             }
-            if (c_base + 256u < n_coarse) hix2_lds_barrier();
+            uint32_t c_tot = 0u;
+            uint32_t pos = out_base + hix2_block256_exc_scan_u32(loc, tid, s_wave_scan2[0], &c_tot);
+            if (ok0) {
+                const uint32_t bi = lead + (v0_i << 3);
+                emit_word_a(v0.x, bi + 0u, pos);
+                emit_word_a(v0.y, bi + 2u, pos);
+                emit_word_a(v0.z, bi + 4u, pos);
+                emit_word_a(v0.w, bi + 6u, pos);
+            }
+            out_base += c_tot;
+        }
+        if (tail0 < n_vis) {
+            const uint32_t idx = tail0 + tid;
+            const bool hit = (idx < n_vis) && ((static_cast<uint32_t>(scores_u16[idx]) >> 4) >= bkt0);
+            const uint32_t pos = out_base + hix2_block256_exc_scan_u32(hit ? 1u : 0u, tid, s_wave_scan2[0], nullptr);
+            if (hit) sel_blocks[pos] = idx;
         }
         if (tid == 0u) sel_counts[t] = max_sel;
         return;
     }
 
-    // Fast path B: <= 2048 candidates in bkt0 -> emit gt0 + gather cand0 over
-    // surviving coarse blocks, then finish the remaining 4 bits in LDS.
+    // Fast path B: <= 2048 candidates in bkt0 -> emit gt0 + gather cand0 in
+    // 1 global pass, then finish the remaining 4 bits (16 buckets) in LDS.
     if (cand0_tot <= kCandCap) {
+        auto count_word_b = [&](uint32_t word, uint32_t& l_gt, uint32_t& l_eq) __attribute__((always_inline)) {
+            const uint32_t h0 = (word & 0xFFFFu) >> 4;
+            l_gt += static_cast<uint32_t>(h0 > bkt0);
+            l_eq += static_cast<uint32_t>(h0 == bkt0);
+            const uint32_t h1 = word >> 20;
+            l_gt += static_cast<uint32_t>(h1 > bkt0);
+            l_eq += static_cast<uint32_t>(h1 == bkt0);
+        };
+        auto gather_word_b = [&](uint32_t word, uint32_t bi_base, uint32_t& g_pos, uint32_t& c_pos) __attribute__((always_inline)) {
+            const uint32_t k0 = word & 0xFFFFu;
+            const uint32_t h0 = k0 >> 4;
+            if (h0 > bkt0) {
+                sel_blocks[g_pos++] = bi_base;
+            } else if (h0 == bkt0) {
+                s_u.lds.s_cand_idx[c_pos] = bi_base;
+                s_u.lds.s_cand_key[c_pos] = k0 & 15u;
+                ++c_pos;
+            }
+            const uint32_t k1 = word >> 16;
+            const uint32_t h1 = k1 >> 4;
+            if (h1 > bkt0) {
+                sel_blocks[g_pos++] = bi_base + 1u;
+            } else if (h1 == bkt0) {
+                s_u.lds.s_cand_idx[c_pos] = bi_base + 1u;
+                s_u.lds.s_cand_key[c_pos] = k1 & 15u;
+                ++c_pos;
+            }
+        };
         uint32_t g_gt_base = 0u;
         uint32_t g_cand_base = 0u;
-        for (uint32_t c_base = 0u; c_base < n_coarse; c_base += 256u) {
-            const uint32_t c = c_base + tid;
-            const bool keep = (c < n_coarse) && ((static_cast<uint32_t>(coarse_u16[c]) >> 4) >= bkt0);
-            uint32_t n_keep = 0u;
-            const uint32_t kp = hix2_block256_exc_scan_u32(keep ? 1u : 0u, tid, s_wave_scan2[0], &n_keep);
-            if (keep) s_keep_c[kp] = static_cast<uint16_t>(c);
-            if (tid == 0u) s_n_keep = n_keep;
-            hix2_lds_barrier();
-
-            const uint32_t nk = s_n_keep;
-            for (uint32_t k_base = 0u; k_base < nk; k_base += 8u) {
-                const uint32_t kk = k_base + wave;
-                uint32_t l_gt = 0u, l_eq = 0u;
-                uint32_t w = 0u, bi0 = n_vis;
-                bool gt0 = false, eq0 = false, gt1 = false, eq1 = false;
-                if (kk < nk) {
-                    const uint32_t ck = static_cast<uint32_t>(s_keep_c[kk]);
-                    bi0 = (ck << 6) + (lane << 1);
-                    if (bi0 < n_vis) {
-                        w = load_pair_u32(bi0);
-                        const uint32_t hi0 = (w & 0xFFFFu) >> 4;
-                        gt0 = (hi0 > bkt0);
-                        eq0 = (hi0 == bkt0);
-                        if (bi0 + 1u < n_vis) {
-                            const uint32_t hi1 = w >> 20;
-                            gt1 = (hi1 > bkt0);
-                            eq1 = (hi1 == bkt0);
-                        }
-                        l_gt = static_cast<uint32_t>(gt0) + static_cast<uint32_t>(gt1);
-                        l_eq = static_cast<uint32_t>(eq0) + static_cast<uint32_t>(eq1);
-                    }
-                }
-                uint32_t c_gt = 0u, c_eq = 0u, g_pos = 0u, c_pos = 0u;
-                hix2_qsa_block256_exc_scan_pair_u32(l_gt, l_eq, tid, s_wave_scan2, g_pos, c_pos, &c_gt, &c_eq);
-                g_pos += g_gt_base;
-                c_pos += g_cand_base;
-                if (gt0) {
-                    sel_blocks[g_pos++] = bi0;
-                } else if (eq0) {
-                    s_u.lds.s_cand_idx[c_pos] = bi0;
-                    s_u.lds.s_cand_key[c_pos] = w & 15u;
-                    ++c_pos;
-                }
-                if (gt1) {
-                    sel_blocks[g_pos++] = bi0 + 1u;
-                } else if (eq1) {
-                    s_u.lds.s_cand_idx[c_pos] = bi0 + 1u;
-                    s_u.lds.s_cand_key[c_pos] = (w >> 16) & 15u;
-                    ++c_pos;
-                }
-                g_gt_base += c_gt;
-                g_cand_base += c_eq;
+        if (lead > 0u) {
+            uint32_t l_gt = 0u, l_eq = 0u, kv = 0u;
+            if (tid < lead) {
+                kv = static_cast<uint32_t>(scores_u16[tid]);
+                const uint32_t hi = kv >> 4;
+                if (hi > bkt0) l_gt = 1u; else if (hi == bkt0) l_eq = 1u;
             }
-            if (c_base + 256u < n_coarse) hix2_lds_barrier();
+            uint32_t c_gt = 0u, c_eq = 0u, g_pos = 0u, c_pos = 0u;
+            hix2_qsa_block256_exc_scan_pair_u32(l_gt, l_eq, tid, s_wave_scan2, g_pos, c_pos, &c_gt, &c_eq);
+            if (l_gt != 0u) sel_blocks[g_pos] = tid;
+            else if (l_eq != 0u) {
+                s_u.lds.s_cand_idx[c_pos] = tid;
+                s_u.lds.s_cand_key[c_pos] = kv & 15u;
+            }
+            g_gt_base = c_gt;
+            g_cand_base = c_eq;
+        }
+        for (uint32_t vc = 0u; vc < n_vec8; vc += 256u) {
+            const uint32_t v0_i = vc + tid;
+            const bool ok0 = (v0_i < n_vec8);
+            const uint4 v0 = ok0 ? static_cast<uint4>(scores_v4[v0_i]) : make_uint4(0u, 0u, 0u, 0u);
+            uint32_t l_gt = 0u, l_eq = 0u;
+            if (ok0) {
+                count_word_b(v0.x, l_gt, l_eq); count_word_b(v0.y, l_gt, l_eq);
+                count_word_b(v0.z, l_gt, l_eq); count_word_b(v0.w, l_gt, l_eq);
+            }
+            uint32_t c_gt = 0u, c_eq = 0u, g_pos = 0u, c_pos = 0u;
+            hix2_qsa_block256_exc_scan_pair_u32(l_gt, l_eq, tid, s_wave_scan2, g_pos, c_pos, &c_gt, &c_eq);
+            g_pos += g_gt_base;
+            c_pos += g_cand_base;
+            if (ok0) {
+                const uint32_t bi = lead + (v0_i << 3);
+                gather_word_b(v0.x, bi + 0u, g_pos, c_pos);
+                gather_word_b(v0.y, bi + 2u, g_pos, c_pos);
+                gather_word_b(v0.z, bi + 4u, g_pos, c_pos);
+                gather_word_b(v0.w, bi + 6u, g_pos, c_pos);
+            }
+            g_gt_base += c_gt;
+            g_cand_base += c_eq;
+        }
+        if (tail0 < n_vis) {
+            const uint32_t idx = tail0 + tid;
+            uint32_t l_gt = 0u, l_eq = 0u, kv = 0u;
+            if (idx < n_vis) {
+                kv = static_cast<uint32_t>(scores_u16[idx]);
+                const uint32_t hi = kv >> 4;
+                if (hi > bkt0) l_gt = 1u; else if (hi == bkt0) l_eq = 1u;
+            }
+            uint32_t g_pos = 0u, c_pos = 0u;
+            hix2_qsa_block256_exc_scan_pair_u32(l_gt, l_eq, tid, s_wave_scan2, g_pos, c_pos, nullptr, nullptr);
+            if (l_gt != 0u) {
+                sel_blocks[g_gt_base + g_pos] = idx;
+            } else if (l_eq != 0u) {
+                s_u.lds.s_cand_idx[g_cand_base + c_pos] = idx;
+                s_u.lds.s_cand_key[g_cand_base + c_pos] = kv & 15u;
+            }
         }
         hix2_lds_barrier();
 
@@ -595,44 +571,56 @@ __device__ __forceinline__ void hix2_qsa_idx_topk_select_impl(
         return;
     }
 
-    // Smart fallback (> 2048 candidates in bkt0): coarse-pruned low-4-bit pass + threshold emit.
+    // Smart fallback (> 2048 candidates in bkt0): 1 single global pass over the
+    // remaining low 4 bits (only 16 buckets) gives the exact 15-bit threshold.
     for (uint32_t b = tid; b < 32u; b += 256u) s_u.s_hist_p1[b >> 4][b & 15u] = 0u;
     hix2_lds_barrier();
 
-    uint32_t zero_skip_p2 = 0u;
-    for (uint32_t c_base = 0u; c_base < n_coarse; c_base += 256u) {
-        const uint32_t c = c_base + tid;
-        bool keep = false;
-        if (c < n_coarse) {
-            const uint32_t cm = static_cast<uint32_t>(coarse_u16[c]);
-            if (bkt0 == 0u && cm == 0u) {
-                zero_skip_p2 += block_cnt(c);
-            } else {
-                keep = ((cm >> 4) >= bkt0);
-            }
-        }
-        uint32_t n_keep = 0u;
-        const uint32_t kp = hix2_block256_exc_scan_u32(keep ? 1u : 0u, tid, s_wave_scan2[0], &n_keep);
-        if (keep) s_keep_c[kp] = static_cast<uint16_t>(c);
-        if (tid == 0u) s_n_keep = n_keep;
-        hix2_lds_barrier();
-
-        const uint32_t nk = s_n_keep;
-        for (uint32_t k = wave; k < nk; k += 8u) {
-            const uint32_t ck = static_cast<uint32_t>(s_keep_c[k]);
-            const uint32_t bi0 = (ck << 6) + (lane << 1);
-            const uint32_t w = load_pair_u32(bi0);
-            const uint32_t k0 = w & 0xFFFFu;
-            const uint32_t k1 = w >> 16;
-            hix2_qsa_wave_hist_add(s_u.s_hist_p1[w_half], k0 & 15u, (bi0 < n_vis) && ((k0 >> 4) == bkt0), lane);
-            hix2_qsa_wave_hist_add(s_u.s_hist_p1[w_half], k1 & 15u, (bi0 + 1u < n_vis) && ((k1 >> 4) == bkt0), lane);
-        }
-        if (c_base + 256u < n_coarse) hix2_lds_barrier();
+    auto hist_p2_pred = [&](uint32_t k, bool act) __attribute__((always_inline)) {
+        hix2_qsa_wave_hist_add(s_u.s_hist_p1[w_half], k & 15u, act && ((k >> 4) == bkt0), lane);
+    };
+    if (lead > 0u) {
+        const bool active = (tid < lead);
+        const uint32_t k = active ? static_cast<uint32_t>(scores_u16[tid]) : 0u;
+        hist_p2_pred(k, active);
     }
-    if (bkt0 == 0u) {
-        uint32_t tot_zero_p2 = 0u;
-        (void)hix2_block256_exc_scan_u32(zero_skip_p2, tid, s_wave_scan2[0], &tot_zero_p2);
-        if (tid == 0u && tot_zero_p2 > 0u) s_u.s_hist_p1[0][0] += tot_zero_p2;
+    for (uint32_t vi = tid; vi < n_vec_full2; vi += 512u) {
+        const uint4 v0 = static_cast<uint4>(scores_v4[vi]);
+        const uint4 v1 = static_cast<uint4>(scores_v4[vi + 256u]);
+        hist_p2_pred(v0.x & 0xFFFFu, true);
+        hist_p2_pred(v0.x >> 16, true);
+        hist_p2_pred(v0.y & 0xFFFFu, true);
+        hist_p2_pred(v0.y >> 16, true);
+        hist_p2_pred(v0.z & 0xFFFFu, true);
+        hist_p2_pred(v0.z >> 16, true);
+        hist_p2_pred(v0.w & 0xFFFFu, true);
+        hist_p2_pred(v0.w >> 16, true);
+        hist_p2_pred(v1.x & 0xFFFFu, true);
+        hist_p2_pred(v1.x >> 16, true);
+        hist_p2_pred(v1.y & 0xFFFFu, true);
+        hist_p2_pred(v1.y >> 16, true);
+        hist_p2_pred(v1.z & 0xFFFFu, true);
+        hist_p2_pred(v1.z >> 16, true);
+        hist_p2_pred(v1.w & 0xFFFFu, true);
+        hist_p2_pred(v1.w >> 16, true);
+    }
+    for (uint32_t vi = n_vec_full2 + tid; vi < n_vec_round; vi += 256u) {
+        const bool active = (vi < n_vec8);
+        const uint4 v = active ? static_cast<uint4>(scores_v4[vi]) : make_uint4(0u, 0u, 0u, 0u);
+        hist_p2_pred(v.x & 0xFFFFu, active);
+        hist_p2_pred(v.x >> 16, active);
+        hist_p2_pred(v.y & 0xFFFFu, active);
+        hist_p2_pred(v.y >> 16, active);
+        hist_p2_pred(v.z & 0xFFFFu, active);
+        hist_p2_pred(v.z >> 16, active);
+        hist_p2_pred(v.w & 0xFFFFu, active);
+        hist_p2_pred(v.w >> 16, active);
+    }
+    if (tail0 < n_vis) {
+        const uint32_t i = tail0 + tid;
+        const bool active = (i < n_vis);
+        const uint32_t k = active ? static_cast<uint32_t>(scores_u16[i]) : 0u;
+        hist_p2_pred(k, active);
     }
     hix2_lds_barrier();
 
@@ -650,71 +638,34 @@ __device__ __forceinline__ void hix2_qsa_idx_topk_select_impl(
             cur += c;
         }
         s_thresh = (bkt0 << 4) | b4;
-        s_total_gt = gt0_tot + cur;
         s_prefix_ok = need;
     }
     hix2_lds_barrier();
 
     const uint32_t thresh = s_thresh;
-    const uint32_t total_gt = s_total_gt;
     const uint32_t need_eq = s_prefix_ok;
-    const uint32_t eq_limit = total_gt + need_eq;
-    uint32_t gt_base = 0u;
-    uint32_t eq_base = total_gt;
-    for (uint32_t c_base = 0u; c_base < n_coarse; c_base += 256u) {
-        const uint32_t c = c_base + tid;
-        const bool keep = (c < n_coarse) && (static_cast<uint32_t>(coarse_u16[c]) >= thresh);
-        uint32_t n_keep = 0u;
-        const uint32_t kp = hix2_block256_exc_scan_u32(keep ? 1u : 0u, tid, s_wave_scan2[0], &n_keep);
-        if (keep) s_keep_c[kp] = static_cast<uint16_t>(c);
-        if (tid == 0u) s_n_keep = n_keep;
-        hix2_lds_barrier();
-
-        const uint32_t nk = s_n_keep;
-        for (uint32_t k_base = 0u; k_base < nk; k_base += 8u) {
-            const uint32_t kk = k_base + wave;
-            uint32_t l_gt = 0u, l_eq = 0u;
-            uint32_t bi0 = n_vis;
-            bool gt0 = false, eq0 = false, gt1 = false, eq1 = false;
-            if (kk < nk) {
-                const uint32_t ck = static_cast<uint32_t>(s_keep_c[kk]);
-                bi0 = (ck << 6) + (lane << 1);
-                if (bi0 < n_vis) {
-                    const uint32_t w = load_pair_u32(bi0);
-                    const uint32_t k0 = w & 0xFFFFu;
-                    gt0 = (k0 > thresh);
-                    eq0 = (k0 == thresh);
-                    if (bi0 + 1u < n_vis) {
-                        const uint32_t k1 = w >> 16;
-                        gt1 = (k1 > thresh);
-                        eq1 = (k1 == thresh);
-                    }
-                    l_gt = static_cast<uint32_t>(gt0) + static_cast<uint32_t>(gt1);
-                    l_eq = static_cast<uint32_t>(eq0) + static_cast<uint32_t>(eq1);
-                }
-            }
-            uint32_t c_gt = 0u, c_eq = 0u, g_pos = 0u, e_pos = 0u;
-            hix2_qsa_block256_exc_scan_pair_u32(l_gt, l_eq, tid, s_wave_scan2, g_pos, e_pos, &c_gt, &c_eq);
-            g_pos += gt_base;
-            e_pos += eq_base;
-            if (gt0) {
-                if (g_pos < max_sel) sel_blocks[g_pos++] = bi0;
-            } else if (eq0) {
-                if (e_pos < eq_limit) sel_blocks[e_pos++] = bi0;
-            }
-            if (gt1) {
-                if (g_pos < max_sel) sel_blocks[g_pos++] = bi0 + 1u;
-            } else if (eq1) {
-                if (e_pos < eq_limit) sel_blocks[e_pos++] = bi0 + 1u;
-            }
-            gt_base += c_gt;
-            eq_base += c_eq;
-        }
-        if (c_base + 256u < n_coarse) hix2_lds_barrier();
+    uint32_t local_gt = 0u;
+    uint32_t local_eq = 0u;
+    for (uint32_t i = tid; i < n_vis; i += 256u) {
+        const uint32_t k = static_cast<uint32_t>(scores_u16[i]);
+        if (k > thresh) ++local_gt;
+        else if (k == thresh) ++local_eq;
     }
+    uint32_t total_gt = 0u, total_eq = 0u;
+    uint32_t gt_pos = 0u, eq_pos = 0u;
+    hix2_qsa_block256_exc_scan_pair_u32(local_gt, local_eq, tid, s_wave_scan2, gt_pos, eq_pos, &total_gt, &total_eq);
+    const uint32_t eq_limit = total_gt + need_eq;
+    eq_pos += total_gt;
     if (tid == 0u) {
-        const uint32_t tot_written = gt_base + (eq_base - total_gt);
-        sel_counts[t] = (tot_written < max_sel) ? tot_written : max_sel;
+        sel_counts[t] = (total_gt + total_eq < max_sel) ? (total_gt + total_eq) : max_sel;
+    }
+    for (uint32_t i = tid; i < n_vis; i += 256u) {
+        const uint32_t k = static_cast<uint32_t>(scores_u16[i]);
+        if (k > thresh) {
+            if (gt_pos < max_sel) sel_blocks[gt_pos++] = i;
+        } else if (k == thresh) {
+            if (eq_pos < eq_limit) sel_blocks[eq_pos++] = i;
+        }
     }
 }
 
@@ -792,16 +743,13 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
 
     // Fast scalar register-resident path for small query tiles (ntok <= 4, idx_n_heads <= 4):
     // loads each block key once for all ntok queries with hoisted 5-step DPP butterfly reductions,
-    // plus per-64-block coarse max emission.
+    // zero LDS traffic, and zero barriers.
     if (ntok <= 4u && idx_n_heads <= 4u) {
         constexpr uint32_t kWaves = kThreads >> 5;
-        __shared__ uint32_t s_cmax[4][kWaves];
         const uint32_t wave = tid >> 5;
         const uint32_t lane = tid & 31u;
         const uint32_t scratch_stride = hix2_qsa_u16_scratch_stride(seq_len_total, R);
-        const uint32_t coarse_stride = hix2_qsa_coarse_stride(seq_len_total, R);
         G_PTR(uint16_t) scores_base = reinterpret_cast<G_PTR(uint16_t)>(scores_scratch_va);
-        G_PTR(uint16_t) coarse_base = scores_base + static_cast<uint64_t>(m_tokens) * scratch_stride;
 
         auto load_q = [&](uint32_t mi, uint32_t h) __attribute__((always_inline)) -> uint2 {
             if (mi < ntok && h < idx_n_heads) {
@@ -815,7 +763,7 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
         const uint2 q20 = load_q(2u, 0u), q21 = load_q(2u, 1u), q22 = load_q(2u, 2u), q23 = load_q(2u, 3u);
         const uint2 q30 = load_q(3u, 0u), q31 = load_q(3u, 1u), q32 = load_q(3u, 2u), q33 = load_q(3u, 3u);
 
-        auto score_q = [&](uint32_t mi, uint32_t b, uint2 kvec, uint2 qa0, uint2 qa1, uint2 qa2, uint2 qa3, uint16_t& cmx) __attribute__((always_inline)) {
+        auto score_q = [&](uint32_t mi, uint32_t b, uint2 kvec, uint2 qa0, uint2 qa1, uint2 qa2, uint2 qa3) __attribute__((always_inline)) {
             if (mi >= ntok) return;
             float d0 = hix2_dot2_u32(qa0.x, kvec.x, 0.0f);
             d0 = hix2_dot2_u32(qa0.y, kvec.y, d0);
@@ -841,64 +789,36 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
                 const uint32_t n_vis_q = (p + 1u) / R;
                 const uint32_t n_vis = (n_vis_q < n_vis_tot) ? n_vis_q : n_vis_tot;
                 if (b < n_vis) {
-                    const uint16_t su = hix2_nonneg_f32_to_u16(s * idx_scale);
-                    scores_base[static_cast<uint64_t>(t0 + mi) * scratch_stride + b] = su;
-                    if (su > cmx) cmx = su;
+                    scores_base[static_cast<uint64_t>(t0 + mi) * scratch_stride + b] =
+                        hix2_nonneg_f32_to_u16(s * idx_scale);
                 }
             }
         };
 
-        for (uint32_t cg = 0u; cg < kBN; cg += 64u) {
-            if (b0 + cg >= n_vis_tile) break;
-            uint16_t cmax0 = 0u, cmax1 = 0u, cmax2 = 0u, cmax3 = 0u;
-            #pragma nounroll
-            for (uint32_t sub = 0u; sub < 64u; sub += kWaves * 2u) {
-                const uint32_t ba = b0 + cg + sub + wave;
-                const uint32_t bb = b0 + cg + sub + wave + kWaves;
-                uint2 ka = make_uint2(0u, 0u);
-                if (ba < n_vis_tile) {
-                    ka = reinterpret_cast<G_CPTR(uint2)>(k_comp + static_cast<uint64_t>(ba) * kID)[lane];
-                }
-                uint2 kb = make_uint2(0u, 0u);
-                if (bb < n_vis_tile) {
-                    kb = reinterpret_cast<G_CPTR(uint2)>(k_comp + static_cast<uint64_t>(bb) * kID)[lane];
-                }
-                if (ba < n_vis_tile) {
-                    score_q(0u, ba, ka, q00, q01, q02, q03, cmax0);
-                    score_q(1u, ba, ka, q10, q11, q12, q13, cmax1);
-                    score_q(2u, ba, ka, q20, q21, q22, q23, cmax2);
-                    score_q(3u, ba, ka, q30, q31, q32, q33, cmax3);
-                }
-                if (bb < n_vis_tile) {
-                    score_q(0u, bb, kb, q00, q01, q02, q03, cmax0);
-                    score_q(1u, bb, kb, q10, q11, q12, q13, cmax1);
-                    score_q(2u, bb, kb, q20, q21, q22, q23, cmax2);
-                    score_q(3u, bb, kb, q30, q31, q32, q33, cmax3);
-                }
+        #pragma nounroll
+        for (uint32_t b_off = 0u; b_off < kBN; b_off += kWaves * 2u) {
+            const uint32_t ba = b0 + b_off + wave;
+            const uint32_t bb = b0 + b_off + wave + kWaves;
+            uint2 ka = make_uint2(0u, 0u);
+            if (ba < n_vis_tile) {
+                ka = reinterpret_cast<G_CPTR(uint2)>(k_comp + static_cast<uint64_t>(ba) * kID)[lane];
             }
-            if (lane == 0u) {
-                s_cmax[0][wave] = static_cast<uint32_t>(cmax0);
-                s_cmax[1][wave] = static_cast<uint32_t>(cmax1);
-                s_cmax[2][wave] = static_cast<uint32_t>(cmax2);
-                s_cmax[3][wave] = static_cast<uint32_t>(cmax3);
+            uint2 kb = make_uint2(0u, 0u);
+            if (bb < n_vis_tile) {
+                kb = reinterpret_cast<G_CPTR(uint2)>(k_comp + static_cast<uint64_t>(bb) * kID)[lane];
             }
-            hix2_lds_barrier();
-            if (tid < ntok) {
-                const uint32_t p = pos_start + t0 + tid;
-                const uint32_t n_vis_q = (p + 1u) / R;
-                const uint32_t n_vis = (n_vis_q < n_vis_tot) ? n_vis_q : n_vis_tot;
-                if (b0 + cg < n_vis) {
-                    uint32_t mx = 0u;
-                    #pragma unroll
-                    for (uint32_t w = 0u; w < kWaves; ++w) {
-                        const uint32_t v = s_cmax[tid][w];
-                        if (v > mx) mx = v;
-                    }
-                    coarse_base[static_cast<uint64_t>(t0 + tid) * coarse_stride + ((b0 + cg) >> 6)] =
-                        static_cast<uint16_t>(mx);
-                }
+            if (ba < n_vis_tile) {
+                score_q(0u, ba, ka, q00, q01, q02, q03);
+                score_q(1u, ba, ka, q10, q11, q12, q13);
+                score_q(2u, ba, ka, q20, q21, q22, q23);
+                score_q(3u, ba, ka, q30, q31, q32, q33);
             }
-            if (cg + 64u < kBN) hix2_lds_barrier();
+            if (bb < n_vis_tile) {
+                score_q(0u, bb, kb, q00, q01, q02, q03);
+                score_q(1u, bb, kb, q10, q11, q12, q13);
+                score_q(2u, bb, kb, q20, q21, q22, q23);
+                score_q(3u, bb, kb, q30, q31, q32, q33);
+            }
         }
         return;
     }
@@ -1006,11 +926,8 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
     }
 
     const uint32_t scratch_stride = hix2_qsa_u16_scratch_stride(seq_len_total, R);
-    const uint32_t coarse_stride = hix2_qsa_coarse_stride(seq_len_total, R);
     const uint32_t b = b0 + wave * 16u + col;
     G_PTR(uint16_t) scores_base = reinterpret_cast<G_PTR(uint16_t)>(scores_scratch_va);
-    G_PTR(uint16_t) coarse_base = scores_base + static_cast<uint64_t>(m_tokens) * scratch_stride;
-    hix2_lds_barrier();
     #pragma unroll
     for (uint32_t mt = 0u; mt < 2u; ++mt) {
         #pragma unroll
@@ -1020,44 +937,9 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
             const uint32_t p = pos_start + t0 + tq;
             const uint32_t n_vis_q = (p + 1u) / R;
             const uint32_t n_vis = (n_vis_q < n_vis_tot) ? n_vis_q : n_vis_tot;
-            uint16_t su = 0u;
             if (b < n_vis) {
-                su = hix2_nonneg_f32_to_u16(sum_relu[mt][i] * idx_scale);
-                scores_base[static_cast<uint64_t>(t0 + tq) * scratch_stride + b] = su;
-            }
-            sK[tq * 64u + (wave * 16u + col)] = su;
-        }
-    }
-    hix2_lds_barrier();
-    {
-        const uint32_t tq = tid >> 2;   // 0..31 (4 threads per query row across 64 blocks)
-        const uint32_t ql = tid & 3u;   // 0..3 (16 uint16 scores = 2x uint4 per thread)
-        if (tq < ntok) {
-            const uint32_t p = pos_start + t0 + tq;
-            const uint32_t n_vis_q = (p + 1u) / R;
-            const uint32_t n_vis = (n_vis_q < n_vis_tot) ? n_vis_q : n_vis_tot;
-            if (b0 < n_vis) {
-                const uint4 s0 = *reinterpret_cast<const uint4*>(&sK[tq * 64u + ql * 16u + 0u]);
-                const uint4 s1 = *reinterpret_cast<const uint4*>(&sK[tq * 64u + ql * 16u + 8u]);
-                auto max_u32_pair = [](uint32_t w, uint32_t cur) __attribute__((always_inline)) -> uint32_t {
-                    const uint32_t a = w & 0xFFFFu;
-                    const uint32_t hi = w >> 16;
-                    cur = (a > cur) ? a : cur;
-                    return (hi > cur) ? hi : cur;
-                };
-                uint32_t mx = 0u;
-                mx = max_u32_pair(s0.x, mx); mx = max_u32_pair(s0.y, mx);
-                mx = max_u32_pair(s0.z, mx); mx = max_u32_pair(s0.w, mx);
-                mx = max_u32_pair(s1.x, mx); mx = max_u32_pair(s1.y, mx);
-                mx = max_u32_pair(s1.z, mx); mx = max_u32_pair(s1.w, mx);
-                const uint32_t m2 = static_cast<uint32_t>(__shfl_xor(static_cast<int>(mx), 2, 32));
-                if (m2 > mx) mx = m2;
-                const uint32_t m1 = static_cast<uint32_t>(__shfl_xor(static_cast<int>(mx), 1, 32));
-                if (m1 > mx) mx = m1;
-                if (ql == 0u) {
-                    coarse_base[static_cast<uint64_t>(t0 + tq) * coarse_stride + (b0 >> 6)] =
-                        static_cast<uint16_t>(mx);
-                }
+                scores_base[static_cast<uint64_t>(t0 + tq) * scratch_stride + b] =
+                    hix2_nonneg_f32_to_u16(sum_relu[mt][i] * idx_scale);
             }
         }
     }
@@ -1231,11 +1113,8 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
     const bool r_pow2 = (R & (R - 1u)) == 0u;
     const uint32_t r_shift = r_pow2 ? static_cast<uint32_t>(__builtin_ctz(R)) : 0u;
     const uint32_t scratch_stride = hix2_qsa_u16_scratch_stride(seq_len_total, R);
-    const uint32_t coarse_stride = hix2_qsa_coarse_stride(seq_len_total, R);
     const uint32_t base_mod16 = static_cast<uint32_t>(reinterpret_cast<uint64_t>(scores_scratch_va) & 15ull);
     G_PTR(uint16_t) scores_base = reinterpret_cast<G_PTR(uint16_t)>(scores_scratch_va);
-    G_PTR(uint16_t) coarse_base = scores_base + static_cast<uint64_t>(m_tokens) * scratch_stride;
-    const uint32_t c_idx = (b0 >> 6) + wn;
     #pragma unroll
     for (int mi = 0; mi < 4; ++mi) {
         const uint32_t tq = q_base + static_cast<uint32_t>(mi);
@@ -1262,29 +1141,6 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
                     if (b < n_vis) row_scores[b] = static_cast<uint16_t>(sum_pk[mi][p2] & 0xFFFFu);
                     if (b + 1u < n_vis) row_scores[b + 1u] = static_cast<uint16_t>(sum_pk[mi][p2] >> 16);
                 }
-            }
-            uint32_t mx = 0u;
-            #pragma unroll
-            for (int p2 = 0; p2 < 4; ++p2) {
-                const uint32_t b = b_start + static_cast<uint32_t>(p2) * 2u;
-                if (b < n_vis) {
-                    const uint32_t v0 = sum_pk[mi][p2] & 0xFFFFu;
-                    if (v0 > mx) mx = v0;
-                }
-                if (b + 1u < n_vis) {
-                    const uint32_t v1 = sum_pk[mi][p2] >> 16;
-                    if (v1 > mx) mx = v1;
-                }
-            }
-            const uint32_t m4 = static_cast<uint32_t>(__shfl_xor(static_cast<int>(mx), 4, 32));
-            if (m4 > mx) mx = m4;
-            const uint32_t m2 = static_cast<uint32_t>(__shfl_xor(static_cast<int>(mx), 2, 32));
-            if (m2 > mx) mx = m2;
-            const uint32_t m1 = static_cast<uint32_t>(__shfl_xor(static_cast<int>(mx), 1, 32));
-            if (m1 > mx) mx = m1;
-            if (ln == 0u && b0 + wn * 64u < n_vis) {
-                coarse_base[static_cast<uint64_t>(t0 + tq) * coarse_stride + c_idx] =
-                    static_cast<uint16_t>(mx);
             }
         }
     }
