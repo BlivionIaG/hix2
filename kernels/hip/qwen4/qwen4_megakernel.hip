@@ -1247,6 +1247,9 @@ __device__ __forceinline__ float qwen4_v6_gemv_half_accum(
             } else {
                 xv = *reinterpret_cast<G_CPTR(uint4)>(x_i8_x4 + kt * 4);
             }
+            const int blk_idx = blk_per_kt
+                ? hix2_v6_div_blk(kt, static_cast<int>(reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(s_v6_slot[vw].desc_va)->blk_k >> 4))
+                : 0;
             visit_kt(kt, [&](int r_sub, uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
                 int32_t d = 0;
                 d = hix2_v6_sdot4(q0, xv.x, d);
@@ -1259,11 +1262,10 @@ __device__ __forceinline__ float qwen4_v6_gemv_half_accum(
                     const uint32_t b_rt = s_v6_slot[vw].rt_f32 & 0x3FFFFFFFu;
                     const int tpb = static_cast<int>(bdesc->blk_k >> 4);
                     const int nbk = (tpb > 0) ? hix2_v6_div_blk(n_kt, tpb) : 0;
-                    const int bi = (tpb > 0) ? hix2_v6_div_blk(kt, tpb) : 0;
                     const float bs = hix2_h_bits2f(
                         reinterpret_cast<G_CPTR(uint16_t)>(bdesc->blk_scale_va)[
                             static_cast<uint64_t>(b_rt * 16u + static_cast<uint32_t>(slice_arg) * 8u + static_cast<uint32_t>(r_sub))
-                            * static_cast<uint64_t>(nbk) + bi]);
+                            * static_cast<uint64_t>(nbk) + blk_idx]);
                     df *= bs;
                 }
                 if (r_sub == 0) fa0.x += df;
@@ -1309,7 +1311,7 @@ __device__ __forceinline__ float qwen4_v6_gemv_half_accum(
                 cb3_b0 = cdesc->cb3_b_words[0];
                 cb3_b1 = cdesc->cb3_b_words[1];
             }
-            hix2_v6_visit_slice_generic_g<8, USE_SLC>(
+            hix2_v6_visit_slice_generic_g<8, USE_SLC, true>(
                 codes + kt, n_kt, ucid, has_cb3,
                 cb3_a0, cb3_a1, cb3_b0, cb3_b1, slice_arg, fn);
         });
@@ -1582,7 +1584,7 @@ __device__ __forceinline__ float qwen4_v6_gemv_coop_accum(
     uint32_t lane) {
     float acc = 0.0f;
     int32_t iacc = 0;
-    qwen4_v6_run_coop_kt<kQwen4V6CoopBatch4, USE_SLC>(
+    qwen4_v6_run_coop_kt<kQwen4V6CoopBatch2, USE_SLC>(
         [&]() __attribute__((always_inline)) {
             return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(s_v6_slot[vw].desc_va);
         },
@@ -4529,9 +4531,6 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_gemm(
     const uint32_t tot_waves = uniform_u32(mega_ctas * static_cast<uint32_t>(kMegaWaves));
     const uint32_t wave_s = uniform_u32(wave);
     G_CPTR(Hix2VocabHeadClassDesc) classes = reinterpret_cast<G_CPTR(Hix2VocabHeadClassDesc)>(uniform_u64(vh->classes_va));
-    G_CPTR(int8_t) x_hi_base = reinterpret_cast<G_CPTR(int8_t)>(uniform_u64(vh->x_hi_va));
-    G_CPTR(int8_t) x_lo_base = reinterpret_cast<G_CPTR(int8_t)>(uniform_u64(vh->x_lo_va));
-    G_CPTR(float) x_sc_base = reinterpret_cast<G_CPTR(float)>(uniform_u64(vh->x_scale_va));
     const uint32_t n_kb = uniform_u32(k_cols >> 7);
     const uint32_t n_kt = uniform_u32(k_cols >> 4);
     const uint32_t lr = lane & 7u;
@@ -4557,17 +4556,13 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_gemm(
         }
         cl_idx = hix2_readfirst_u32(cl_idx);
         const uint64_t cl_codes_va = uniform_u64(classes[cl_idx].codes_va);
-        const uint64_t cl_blk_scale_va = uniform_u64(classes[cl_idx].blk_scale_va);
         const uint32_t cl_stage_off = hix2_readfirst_u32(classes[cl_idx].stage_off);
         const uint32_t cl_n_words = hix2_readfirst_u32(classes[cl_idx].n_words);
         const uint32_t cl_cid = hix2_readfirst_u32(classes[cl_idx].code_id);
-        const uint32_t cl_blk_k = hix2_readfirst_u32(classes[cl_idx].blk_k);
         const uint32_t local_row0 = uniform_u32(wrow_global - cl_stage_off);
         const uint32_t local_rt = uniform_u32(local_row0 >> 4);
         G_CPTR(uint32_t) codes_base = reinterpret_cast<G_CPTR(uint32_t)>(uniform_u64(
             cl_codes_va + (static_cast<size_t>(local_rt) * n_kt * cl_n_words) * sizeof(uint32_t)));
-        G_CPTR(uint16_t) blk_sc_base = reinterpret_cast<G_CPTR(uint16_t)>(cl_blk_scale_va);
-        const uint32_t n_blk = uniform_u32((cl_blk_k > 0u) ? (k_cols / cl_blk_k) : 0u);
 
         uint32_t n_j = 1u;
         asm volatile("" : "+v"(n_j));
@@ -4594,6 +4589,15 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_gemm(
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
             __builtin_amdgcn_wave_barrier();
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+
+            G_CPTR(int8_t) x_hi_base = reinterpret_cast<G_CPTR(int8_t)>(uniform_u64(vh->x_hi_va));
+            G_CPTR(int8_t) x_lo_base = reinterpret_cast<G_CPTR(int8_t)>(uniform_u64(vh->x_lo_va));
+            G_CPTR(float) x_sc_base = reinterpret_cast<G_CPTR(float)>(uniform_u64(vh->x_scale_va));
+            const uint32_t cl_blk_k = hix2_readfirst_u32(classes[cl_idx].blk_k);
+            G_CPTR(uint16_t) blk_sc_base = (cl_blk_k > 0u)
+                ? reinterpret_cast<G_CPTR(uint16_t)>(uniform_u64(classes[cl_idx].blk_scale_va))
+                : nullptr;
+            const uint32_t n_blk = (cl_blk_k > 0u) ? uniform_u32(k_cols / cl_blk_k) : 0u;
 
             if constexpr (MaxM == 1u) {
                 if (lc == 0u) {
