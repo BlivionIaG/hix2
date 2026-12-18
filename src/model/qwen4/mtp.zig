@@ -4876,15 +4876,41 @@ pub const MtpRuntime = struct {
         var m_verify_tot: usize = 0;
         var max_k: usize = 0;
         var any_stoch = false;
-        var all_slots_banked_ok = true;
+        var all_slots_banked_ok = engine.cfg.enable_graphs and (engine.qsa_ws == null) and (B <= forward.MAX_BANKED_VERIFY_BATCH);
+        if (all_slots_banked_ok) {
+            for (sorted_cands[0..B]) |c| {
+                if (!slotSupportsBankedVerify(engine, &engine.slots[c.slot_idx])) {
+                    all_slots_banked_ok = false;
+                    break;
+                }
+            }
+        }
+        const banked_ver_cap: usize = if (all_slots_banked_ok) blk_bv: {
+            const pool_ver_max: usize = 1 + (self.ranks[0].snap_pools.len / B);
+            var best: usize = 1;
+            for ([_]usize{ 8, 5, 4 }) |cand_b| {
+                if (cand_b <= pool_ver_max and
+                    cand_b <= per_slot_ver_cap and
+                    B * cand_b <= self.max_verify_rows_cap and
+                    B * cand_b <= engine.cfg.max_chunk and
+                    cand_b <= MAX_VERIFY_ROWS)
+                {
+                    best = cand_b;
+                    break;
+                }
+            }
+            break :blk_bv best;
+        } else per_slot_ver_cap;
+        const use_banked_policy: bool = all_slots_banked_ok and (banked_ver_cap >= 4);
+        const eff_slot_ver_cap: usize = if (use_banked_policy) banked_ver_cap else per_slot_ver_cap;
         for (sorted_cands[0..B], 0..) |c, bi| {
             const sl = &engine.slots[c.slot_idx];
             const ms = &self.slots[c.slot_idx];
             const rem_toks: usize = sl.sampling.max_tokens -| sl.generated_count;
             const rem_seq: usize = engine.cfg.max_seq_len -| (sl.history.items.len + 1);
             const max_room: usize = @min(rem_toks, rem_seq);
-            const raw_k = ms.selectAdaptiveK(@intCast(B), self.max_draft_cap, false, max_room);
-            var k_i: usize = @min(@as(usize, raw_k), per_slot_ver_cap - 1);
+            const raw_k = ms.selectAdaptiveK(@intCast(B), self.max_draft_cap, use_banked_policy, max_room);
+            var k_i: usize = @min(@as(usize, raw_k), eff_slot_ver_cap - 1);
             var ver_n: usize = k_i + 1;
 
             if (engine.kv_pager) |_| {
@@ -4909,7 +4935,6 @@ pub const MtpRuntime = struct {
 
             if (sl.sampling.temperature > 0.0) any_stoch = true;
             if (k_i > max_k) max_k = k_i;
-            if (!slotSupportsBankedVerify(engine, sl)) all_slots_banked_ok = false;
 
             work[bi] = .{
                 .sl = sl,
@@ -5660,4 +5685,12 @@ test "batched banked verify gating, disjoint pool mapping, and MtpGraphKey stabi
         }
     }
     try std.testing.expect(n_unique <= 4);
+
+    // Banked-verify adaptive depth policy selects k=4 at c=4 (ema >= 0.74) and k=3 at c=8 (ema >= 0.68).
+    var ms_c4 = MtpSlotState{ .token_alpha_ema = 0.75 };
+    try std.testing.expectEqual(@as(u32, 4), ms_c4.selectAdaptiveK(4, MAX_MTP_DRAFT, true, 128));
+    try std.testing.expectEqual(@as(u32, 3), ms_c4.selectAdaptiveK(4, MAX_MTP_DRAFT, false, 128));
+    var ms_c8 = MtpSlotState{ .token_alpha_ema = 0.69 };
+    try std.testing.expectEqual(@as(u32, 3), ms_c8.selectAdaptiveK(8, MAX_MTP_DRAFT, true, 128));
+    try std.testing.expectEqual(@as(u32, 2), ms_c8.selectAdaptiveK(8, MAX_MTP_DRAFT, false, 128));
 }
