@@ -125,6 +125,29 @@ pub fn readPackVramInfo(
     };
 }
 
+/// Reads per-layer streamed MoE expert page sizes directly from the pack header
+/// tables when single-rank `hi2_v5_0` offload paging applies; returns `null` otherwise.
+pub fn readPackPageBytesPerLayer(
+    allocator: std.mem.Allocator,
+    pack_path: []const u8,
+    mc: *const model_config.ModelConfig,
+    tp_world: u32,
+) !?[]usize {
+    const w: u32 = @max(@as(u32, 1), tp_world);
+    if (w != 1 or mc.quant_format != .hi2_v5_0 or mc.n_routed_experts == 0) return null;
+    if (std.mem.endsWith(u8, pack_path, ".fitq")) return null;
+    var stream = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
+    defer stream.deinit();
+    return try Qwen4Weights.measureStreamedV5PageBytesFromStream(
+        allocator,
+        &stream,
+        null,
+        @intCast(mc.num_hidden_layers),
+        @intCast(mc.n_routed_experts),
+        "hi2v5blob",
+    );
+}
+
 fn computeHcI8Overhead(mc: *const model_config.ModelConfig, sh: types.Qwen4ShardingPlan) usize {
     const H_loc: usize = if (sh.hc_sharded) @intCast(sh.hc_h_local) else @intCast(mc.hidden_size);
     const H: usize = @intCast(mc.hidden_size);

@@ -3,6 +3,7 @@ const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
 const hi2 = @import("../../loader/hi2_repack.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
+const hix2pack = @import("../../loader/hix2pack.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
 
 pub const Inkling2OffloadConfig = expert_pager.MoeOffloadConfig;
@@ -388,6 +389,92 @@ pub const Inkling2ExpertPager = struct {
 
     pub fn layerVramSlots(self: *const Inkling2ExpertPager, layer_idx: usize) usize {
         return self.core.layerVramSlots(layer_idx);
+    }
+
+    pub fn computeColdRamNoSpillBytes(
+        allocator: std.mem.Allocator,
+        n_layers: usize,
+        n_exp: usize,
+        page_bytes_per_layer: []const usize,
+        cfg: Inkling2OffloadConfig,
+    ) !u64 {
+        return expert_pager.ExpertPager(Inkling2Format).computeColdRamNoSpillBytes(allocator, n_layers, n_exp, page_bytes_per_layer, cfg);
+    }
+
+    /// Reads per-layer aligned MoE slab sizes from an open Inkling2 pack stream
+    /// (stripped of `row_scale_i8` as done during offload loading).
+    pub fn measureStreamedPageBytesFromStream(
+        allocator: std.mem.Allocator,
+        sref: *const hix2pack.Hix2PackStream,
+        num_layers: usize,
+        n_exp: usize,
+    ) !?[]usize {
+        if (num_layers == 0 or n_exp == 0) return null;
+        const hdr_len = @sizeOf(hi2_blob.Hi2BlobHeader);
+        const rec_len = @sizeOf(hi2_blob.Hi2BlobExpertRecord);
+        const tbl_len = hdr_len + n_exp * rec_len;
+        const tbl_buf = try allocator.alignedAlloc(u8, .@"8", tbl_len);
+        defer allocator.free(tbl_buf);
+
+        const recs13 = try allocator.alloc(hi2_blob.Hi2BlobExpertRecord, n_exp);
+        defer allocator.free(recs13);
+        const recs3 = try allocator.alloc(hi2_blob.Hi2BlobExpertRecord, n_exp);
+        defer allocator.free(recs3);
+
+        const pb_per_layer = try allocator.alloc(usize, num_layers);
+        var keep_pb = false;
+        defer if (!keep_pb) allocator.free(pb_per_layer);
+
+        const is_split = sref.getEntry("L0.w1.hi2blob") != null;
+        var nbuf: [256]u8 = undefined;
+        for (0..num_layers) |l| {
+            const e13_name = if (is_split)
+                try std.fmt.bufPrint(&nbuf, "L{d}.w1.hi2blob", .{l})
+            else
+                try std.fmt.bufPrint(&nbuf, "L{d}.w13.hi2blob", .{l});
+            const e13 = sref.getEntry(e13_name) orelse return null;
+            if (e13.byte_len < tbl_len) return null;
+            try sref.readEntryRange(e13, 0, tbl_buf);
+            _ = try Inkling2Format.validateBlobHeader(tbl_buf);
+            @memcpy(recs13, @as([*]const hi2_blob.Hi2BlobExpertRecord, @ptrCast(@alignCast(tbl_buf.ptr + hdr_len)))[0..n_exp]);
+
+            var has_w3 = false;
+            if (is_split) {
+                if (sref.getEntry(try std.fmt.bufPrint(&nbuf, "L{d}.w3.hi2blob", .{l}))) |e3| {
+                    if (e3.byte_len < tbl_len) return null;
+                    try sref.readEntryRange(e3, 0, tbl_buf);
+                    _ = try Inkling2Format.validateBlobHeader(tbl_buf);
+                    @memcpy(recs3, @as([*]const hi2_blob.Hi2BlobExpertRecord, @ptrCast(@alignCast(tbl_buf.ptr + hdr_len)))[0..n_exp]);
+                    has_w3 = true;
+                }
+            }
+
+            const e2 = sref.getEntry(try std.fmt.bufPrint(&nbuf, "L{d}.w2.hi2blob", .{l})) orelse return null;
+            if (e2.byte_len < tbl_len) return null;
+            try sref.readEntryRange(e2, 0, tbl_buf);
+            _ = try Inkling2Format.validateBlobHeader(tbl_buf);
+            const recs2: [*]const hi2_blob.Hi2BlobExpertRecord = @ptrCast(@alignCast(tbl_buf.ptr + hdr_len));
+
+            var max_slab_l: usize = 256;
+            for (0..n_exp) |e| {
+                const offloadedPayload = struct {
+                    fn bytes(rec: hi2_blob.Hi2BlobExpertRecord) u64 {
+                        var fs = rec.fieldSizes();
+                        fs.row_scale_i8_bytes = 0;
+                        return fs.alignedPayloadBytes();
+                    }
+                }.bytes;
+                var cursor: u64 = std.mem.alignForward(u64, offloadedPayload(recs13[e]), 64);
+                if (has_w3) {
+                    cursor = std.mem.alignForward(u64, cursor + offloadedPayload(recs3[e]), 64);
+                }
+                const m2_total = offloadedPayload(recs2[e]);
+                max_slab_l = @max(max_slab_l, @as(usize, @intCast(cursor + m2_total)));
+            }
+            pb_per_layer[l] = std.mem.alignForward(usize, max_slab_l, 256);
+        }
+        keep_pb = true;
+        return pb_per_layer;
     }
 
     pub fn unpinLayer(self: *Inkling2ExpertPager, layer_idx: usize) void {

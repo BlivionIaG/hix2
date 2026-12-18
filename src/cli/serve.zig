@@ -8,6 +8,8 @@ const hix2pack = @import("../loader/hix2pack.zig");
 const model_config = @import("../loader/model_config.zig");
 const tokenizer = @import("../loader/tokenizer.zig");
 const kv_conv_pager = @import("../model/inkling2/kv_conv_pager.zig");
+const expert_pager = @import("../mem/expert_pager.zig");
+const inkling2_expert_pager = @import("../model/inkling2/expert_pager.zig");
 const cfg = @import("../model/inkling2/config.zig").Inkling2Config;
 const prefill = @import("../model/inkling2/prefill.zig");
 const batched_decode = @import("../model/inkling2/batched_decode.zig");
@@ -401,16 +403,35 @@ pub fn requiredMoeOffloadRamBytes(offloaded_experts_bytes: u64, moe_offload_vram
     return offloaded_experts_bytes -| (@as(u64, moe_offload_vram_mb) * 1024 * 1024);
 }
 
-/// Computes minimum cold-expert host RAM required when `--spill-dir` is unset,
-/// flooring `moe_offload_vram_mb` to whole planned expert slots (matching
-/// `planStagedLayout`) so fractional sub-page remainders are never subtracted.
+/// Computes minimum cold-expert host RAM required when `--spill-dir` is unset.
+/// When `page_bytes_per_layer` is available, delegates directly to `MoeExpertPager.computeColdRamNoSpillBytes`
+/// so uneven per-layer slab sizes and `planStagedLayout` slot rounding match the runtime pager;
+/// otherwise floors `moe_offload_vram_mb` to uniform whole expert slots.
 pub fn requiredMoeOffloadRamBytesPlanned(
+    allocator: std.mem.Allocator,
     offloaded_experts_bytes: u64,
     moe_offload_vram_mb: usize,
+    page_bytes_per_layer: ?[]const usize,
     num_layers: u32,
     num_experts: u32,
+    min_slots_per_layer: usize,
     non_inclusive: bool,
-) u64 {
+) !u64 {
+    if (page_bytes_per_layer) |pb_per_layer| {
+        if (pb_per_layer.len > 0 and num_experts > 0) {
+            return try expert_pager.MoeExpertPager.computeColdRamNoSpillBytes(
+                allocator,
+                pb_per_layer.len,
+                @intCast(num_experts),
+                pb_per_layer,
+                .{
+                    .vram_budget_mb = moe_offload_vram_mb,
+                    .min_slots_per_layer = @max(@as(usize, 1), min_slots_per_layer),
+                    .non_inclusive = non_inclusive,
+                },
+            );
+        }
+    }
     if (!non_inclusive or moe_offload_vram_mb == 0 or offloaded_experts_bytes == 0) {
         return offloaded_experts_bytes;
     }
@@ -1248,12 +1269,17 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         return error.OutOfMemory;
     }
     if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null) {
+        const q4_pb_per_layer = try qwen4_runner.weights.readPackPageBytesPerLayer(c.allocator, pfp, &pack_info.mc, c.tp_world);
+        defer if (q4_pb_per_layer) |pb| c.allocator.free(pb);
         const offloaded_experts = q4_est_full.weights_bytes -| off_weights;
-        const needed_ram = requiredMoeOffloadRamBytesPlanned(
+        const needed_ram = try requiredMoeOffloadRamBytesPlanned(
+            c.allocator,
             offloaded_experts,
             offload_plan.moe_offload_vram_mb,
+            q4_pb_per_layer,
             pack_info.mc.num_hidden_layers,
             pack_info.mc.n_routed_experts,
+            @max(@as(usize, 1), @as(usize, @intCast(pack_info.mc.allocMoeTopk()))),
             util_mod.env.isMoeNonInclusiveEnabled(),
         );
         if (@as(u64, offload_plan.moe_offload_ram_mb) * 1024 * 1024 < needed_ram) {
@@ -1553,9 +1579,19 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     var pack_dense_i8_bytes: u64 = 0;
     var pack_has_dspark = false;
     var pack_is_single_copy = false;
+    var ink_pb_per_layer: ?[]usize = null;
+    defer if (ink_pb_per_layer) |pb| c.allocator.free(pb);
     if (c.pack_file_path) |pfp| {
         var stream = try hix2pack.Hix2PackStream.open(c.allocator, pfp, true, false);
         defer stream.deinit();
+        if (c.tp_world <= 1) {
+            ink_pb_per_layer = try inkling2_expert_pager.Inkling2ExpertPager.measureStreamedPageBytesFromStream(
+                c.allocator,
+                &stream,
+                c.active_model_cfg.num_hidden_layers,
+                c.active_model_cfg.n_routed_experts,
+            );
+        }
         pack_payload_bytes = stream.header.payload_bytes;
         pack_has_dspark = (stream.header.meta.flags & 2) != 0;
         pack_is_single_copy = (stream.header.meta.flags & hix2pack.PACK_FLAG_SINGLE_COPY_MOE) != 0;
@@ -1633,11 +1669,14 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     }
     if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null) {
         const offloaded_experts = full_weights_per_rank -| offloaded_per_rank;
-        const needed_ram = requiredMoeOffloadRamBytesPlanned(
+        const needed_ram = try requiredMoeOffloadRamBytesPlanned(
+            c.allocator,
             offloaded_experts,
             offload_plan.moe_offload_vram_mb,
+            ink_pb_per_layer,
             c.active_model_cfg.num_hidden_layers,
             c.active_model_cfg.n_routed_experts,
+            1,
             util_mod.env.isMoeNonInclusiveEnabled(),
         );
         if (@as(u64, offload_plan.moe_offload_ram_mb) * 1024 * 1024 < needed_ram) {
@@ -2049,12 +2088,24 @@ test "Qwen4ServeOpts defaults kv_cache_mode to fp16 and resolveAutoOffload adapt
     // 40 layers * 64 experts = 2560 experts * 20 MiB = 51200 MiB offloaded.
     // A 16390 MiB pool fits 819 whole slots (16380 MiB); the 10 MiB remainder must NOT be subtracted.
     const off_51200m: u64 = 40 * 64 * 20 * miB;
-    try std.testing.expectEqual(off_51200m, requiredMoeOffloadRamBytesPlanned(off_51200m, 16390, 40, 64, false));
-    try std.testing.expectEqual(@as(u64, (51200 - 16380) * miB), requiredMoeOffloadRamBytesPlanned(off_51200m, 16390, 40, 64, true));
+    try std.testing.expectEqual(off_51200m, try requiredMoeOffloadRamBytesPlanned(std.testing.allocator, off_51200m, 16390, null, 40, 64, 1, false));
+    try std.testing.expectEqual(@as(u64, (51200 - 16380) * miB), try requiredMoeOffloadRamBytesPlanned(std.testing.allocator, off_51200m, 16390, null, 40, 64, 1, true));
     // Sub-page VRAM pool (< 20 MiB) stores 0 whole slots -> full offloaded weight required in RAM.
-    try std.testing.expectEqual(off_51200m, requiredMoeOffloadRamBytesPlanned(off_51200m, 10, 40, 64, true));
+    try std.testing.expectEqual(off_51200m, try requiredMoeOffloadRamBytesPlanned(std.testing.allocator, off_51200m, 10, null, 40, 64, 1, true));
     // Full capacity fits -> 0 cold RAM required.
-    try std.testing.expectEqual(@as(u64, 0), requiredMoeOffloadRamBytesPlanned(off_51200m, 60000, 40, 64, true));
+    try std.testing.expectEqual(@as(u64, 0), try requiredMoeOffloadRamBytesPlanned(std.testing.allocator, off_51200m, 60000, null, 40, 64, 1, true));
+
+    // Uneven per-layer page_bytes: mean is 20 MiB (9 slots = 180 MiB -> 460 MiB cold under naive mean),
+    // but planStagedLayout trims oversized slots within the 180 MiB budget (170 MiB resident -> 470 MiB cold).
+    const uneven_pbs = [_]usize{
+        @as(usize, 10 * miB),
+        @as(usize, 10 * miB),
+        @as(usize, 30 * miB),
+        @as(usize, 30 * miB),
+    };
+    const off_uneven: u64 = 640 * miB;
+    try std.testing.expectEqual(off_uneven, try requiredMoeOffloadRamBytesPlanned(std.testing.allocator, off_uneven, 180, &uneven_pbs, 4, 8, 1, false));
+    try std.testing.expectEqual(@as(u64, 470 * miB), try requiredMoeOffloadRamBytesPlanned(std.testing.allocator, off_uneven, 180, &uneven_pbs, 4, 8, 1, true));
 
     // Expanding --moe-topk scales minimum offload pool budget for allocMoeTopk()
     var mc_exp = mc_q4;

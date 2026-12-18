@@ -260,14 +260,13 @@ pub fn ExpertPager(comptime Format: type) type {
             } else if (cfg.ram_budget_mb > 0) {
                 const ram_budget_bytes = cfg.ram_budget_mb * 1024 * 1024;
                 if (non_inclusive) {
-                    var cold_exp_bytes: usize = 0;
+                    const cold_exp_bytes = computeColdExpBytesForPlan(n_layers, n_exp, page_bytes_per_layer, vram_slots_per_layer, use_shared, max_pb, true);
                     var rebal_exp_bytes: usize = 0;
                     var pb_sum: usize = 0;
                     for (0..n_layers) |l| {
                         const slot_pb = if (use_shared) max_pb else page_bytes_per_layer[l];
                         const min_s = @min(n_exp, @max(min_floor, (vram_slots_per_layer[l] * 92) / 100));
                         pb_sum += slot_pb;
-                        cold_exp_bytes += (n_exp -| vram_slots_per_layer[l]) * slot_pb;
                         rebal_exp_bytes += (n_exp -| (if (use_shared) min_s else vram_slots_per_layer[l])) * slot_pb;
                     }
                     if (ram_budget_bytes < cold_exp_bytes) {
@@ -287,8 +286,7 @@ pub fn ExpertPager(comptime Format: type) type {
                         }
                     }
                 } else {
-                    var total_exp_bytes: usize = 0;
-                    for (page_bytes_per_layer) |pb| total_exp_bytes += pb * n_exp;
+                    const total_exp_bytes = computeColdExpBytesForPlan(n_layers, n_exp, page_bytes_per_layer, vram_slots_per_layer, use_shared, max_pb, false);
                     if (ram_budget_bytes < total_exp_bytes) {
                         need_disk = true;
                         var pb_sum: usize = 0;
@@ -325,6 +323,46 @@ pub fn ExpertPager(comptime Format: type) type {
         }
 
         /// Returns the host RAM bytes that `initStaged` will allocate for `cfg`.
+        fn computeColdExpBytesForPlan(
+            n_layers: usize,
+            n_exp: usize,
+            page_bytes_per_layer: []const usize,
+            vram_slots_per_layer: []const usize,
+            use_shared: bool,
+            max_pb: usize,
+            non_inclusive: bool,
+        ) u64 {
+            var total: u64 = 0;
+            for (0..n_layers) |l| {
+                const slot_pb: u64 = if (non_inclusive and use_shared) max_pb else page_bytes_per_layer[l];
+                const cold_slots: u64 = if (non_inclusive) (n_exp -| vram_slots_per_layer[l]) else n_exp;
+                total +|= cold_slots * slot_pb;
+            }
+            return total;
+        }
+
+        /// Minimum cold-expert host RAM bytes required to avoid disk spill (`need_disk == false`)
+        /// under `planStagedLayout`'s actual per-layer page sizes and VRAM slot allocation.
+        pub fn computeColdRamNoSpillBytes(
+            allocator: std.mem.Allocator,
+            n_layers: usize,
+            n_exp: usize,
+            page_bytes_per_layer: []const usize,
+            cfg: MoeOffloadConfig,
+        ) !u64 {
+            const plan = try planStagedLayout(allocator, n_layers, n_exp, page_bytes_per_layer, cfg);
+            defer plan.deinit(allocator);
+            return computeColdExpBytesForPlan(
+                n_layers,
+                n_exp,
+                page_bytes_per_layer,
+                plan.vram_slots_per_layer,
+                plan.use_shared,
+                plan.max_pb,
+                cfg.resolveNonInclusive(),
+            );
+        }
+
         pub fn computePlannedRamBytes(
             allocator: std.mem.Allocator,
             n_layers: usize,
@@ -1321,6 +1359,16 @@ pub const MoeExpertPager = struct {
             .w13_blobs = w13_blobs,
             .w2_blobs = w2_blobs,
         }, cfg) };
+    }
+
+    pub fn computeColdRamNoSpillBytes(
+        allocator: std.mem.Allocator,
+        n_layers: usize,
+        n_exp: usize,
+        page_bytes_per_layer: []const usize,
+        cfg: MoeOffloadConfig,
+    ) !u64 {
+        return ExpertPager(Qwen4Format).computeColdRamNoSpillBytes(allocator, n_layers, n_exp, page_bytes_per_layer, cfg);
     }
 
     pub fn computePlannedRamBytes(
