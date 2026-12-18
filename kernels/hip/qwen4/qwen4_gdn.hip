@@ -270,8 +270,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128_impl(
     uint32_t base_bank,
     uint32_t num_banks,
     G_PTR(float) y_raw_base,
-    GdnRecSmem& smem,
-    uint32_t padded_m = 0u) {
+    GdnRecSmem& smem) {
     const int wave = tid >> 5;
     const int lane = tid & 31;
     const uint32_t row_in_wave = static_cast<uint32_t>(lane) >> 3;
@@ -475,17 +474,6 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128_impl(
         if (t0 + 8u < m_tokens) __syncthreads();
     }
 
-    if constexpr (Banked) {
-        if (padded_m > m_tokens && j_loc < tile_rows && k_grp == 0u) {
-            const uint64_t y_stride = static_cast<uint64_t>(num_v_heads) * 128u;
-            G_PTR(float) y_pad = y_raw_base + (static_cast<uint64_t>(m_tokens) * num_v_heads + hv) * 128u + j;
-            for (uint32_t tp = m_tokens; tp < padded_m; ++tp) {
-                *y_pad = 0.0f;
-                y_pad += y_stride;
-            }
-        }
-    }
-
     if constexpr (!Banked) {
         if (do_update) {
             if constexpr (NtState) {
@@ -597,7 +585,6 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_banked_launch(Hix2Qwen
     const uint32_t tile = static_cast<uint32_t>(blockIdx.y);
     const uint32_t num_tiles = static_cast<uint32_t>(gridDim.y);
     const uint32_t eff_banks = args.num_banks & 0xFFu;
-    const uint32_t padded_m = (args.num_banks >> 8) & 0xFFu;
     if (hv >= args.num_v_heads || (num_tiles != 8u && num_tiles != 12u) ||
         tile >= num_tiles || args.head_dim != 128u ||
         args.m_tokens == 0u || eff_banks == 0u) return;
@@ -615,8 +602,19 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_banked_launch(Hix2Qwen
         reinterpret_cast<G_PTR(float)>(args.state_bank_vas[args.base_bank]) + static_cast<uint64_t>(hv) * 128u * 128u,
         args.state_bank_vas, args.base_bank, eff_banks,
         reinterpret_cast<G_PTR(float)>(args.y_raw_va),
-        smem,
-        (padded_m > args.m_tokens) ? padded_m : args.m_tokens);
+        smem);
+
+    const uint32_t padded_m = (args.num_banks >> 8) & 0xFFu;
+    if (padded_m > args.m_tokens && tile == 0u) {
+        const uint32_t tid_z = static_cast<uint32_t>(threadIdx.x);
+        const uint64_t y_stride = static_cast<uint64_t>(args.num_v_heads) * 128u;
+        G_PTR(float) y_pad = reinterpret_cast<G_PTR(float)>(args.y_raw_va) +
+            (static_cast<uint64_t>(args.m_tokens) * args.num_v_heads + hv) * 128u + tid_z;
+        for (uint32_t tp = args.m_tokens; tp < padded_m; ++tp) {
+            *y_pad = 0.0f;
+            y_pad += y_stride;
+        }
+    }
 }
 
 extern "C" __global__ __launch_bounds__(128, 16)
