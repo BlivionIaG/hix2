@@ -1272,16 +1272,21 @@ __device__ __forceinline__ float qwen4_v6_gemv_half_accum(
         run_monomorphic_kt([&](int kt, auto&& fn) {
             hix2_v6_visit_plain8_slice<8, USE_SLC>(codes, static_cast<int>(rt), kt, n_kt, slice_arg, fn);
         });
-    } else if (ucid == 20) {
-        G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va) + static_cast<size_t>(rt) * desc->n_words * n_kt;
+    } else if (ucid == 9) {
+        G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
         run_monomorphic_kt([&](int kt, auto&& fn) {
-            hix2_v6_visit_cid20_slice<8, USE_SLC>(codes + kt, n_kt, slice_arg, fn);
+            hix2_v6_visit_cid9_slice<8, USE_SLC>(codes, static_cast<int>(rt), kt, n_kt, slice_arg, fn);
         });
     } else {
-        (void)has_cb3;
+        G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va) + static_cast<size_t>(rt) * desc->n_words * n_kt;
+        const uint32_t cb3_a0 = desc->cb3_a_words[0];
+        const uint32_t cb3_a1 = desc->cb3_a_words[1];
+        const uint32_t cb3_b0 = desc->cb3_b_words[0];
+        const uint32_t cb3_b1 = desc->cb3_b_words[1];
         run_monomorphic_kt([&](int kt, auto&& fn) {
-            hix2_v6_visit_slice_soa<8, USE_SLC, true>(
-                desc, static_cast<int>(rt), kt, n_kt, slice_arg, fn);
+            hix2_v6_visit_slice_generic_g<8, USE_SLC>(
+                codes + kt, n_kt, ucid, has_cb3,
+                cb3_a0, cb3_a1, cb3_b0, cb3_b1, slice_arg, fn);
         });
     }
     uint32_t l_out = lane;
