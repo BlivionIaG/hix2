@@ -445,9 +445,7 @@ pub const Inkling2ExpertPager = struct {
         for (0..n_exp) |e| {
             const sr = recs[e];
             if (tp_world <= 1) {
-                var fs = sr.fieldSizes();
-                fs.row_scale_i8_bytes = 0;
-                out_sizes[e] = fs.alignedPayloadBytes();
+                out_sizes[e] = sr.fieldSizes().alignedPayloadBytes();
                 continue;
             }
             const rid_bytes: usize = @as(usize, sr.r_total) * @sizeOf(u16);
@@ -472,7 +470,7 @@ pub const Inkling2ExpertPager = struct {
             }
             out_sizes[e] = hi2_blob.Hi2BlobExpertRecord.FieldSizes.fromCounts(dc3 + dc4 + dc2, dc3, dc4, dc2, sr.k_pad, .{
                 .has_inv_col_scale = sr.has_inv_col_scale != 0 and sr.inv_col_scale_off != 0,
-                .has_row_scale_i8 = false,
+                .has_row_scale_i8 = sr.row_scale_i8_off != 0,
             }).alignedPayloadBytes();
         }
     }
@@ -563,17 +561,16 @@ pub const Inkling2ExpertPager = struct {
                     cursor = std.mem.alignForward(u64, cursor + m3_sizes[e], 64);
                 }
                 const sr2 = recs2[e];
-                const m2_total = if (w <= 1) blk_w1: {
-                    var fs = sr2.fieldSizes();
-                    fs.row_scale_i8_bytes = 0;
-                    break :blk_w1 fs.alignedPayloadBytes();
-                } else hi2_blob.Hi2BlobExpertRecord.FieldSizes.fromCounts(sr2.r_total, sr2.c3, sr2.c4, sr2.c2, w2_k_pad, .{
-                    .has_w3 = sr2.w_i3_off != 0,
-                    .has_w4 = sr2.w_i4_off != 0,
-                    .has_w2 = sr2.w_i2_off != 0,
-                    .has_inv_col_scale = sr2.has_inv_col_scale != 0 and sr2.inv_col_scale_off != 0,
-                    .has_row_scale_i8 = false,
-                }).alignedPayloadBytes();
+                const m2_total = if (w <= 1)
+                    sr2.fieldSizes().alignedPayloadBytes()
+                else
+                    hi2_blob.Hi2BlobExpertRecord.FieldSizes.fromCounts(sr2.r_total, sr2.c3, sr2.c4, sr2.c2, w2_k_pad, .{
+                        .has_w3 = sr2.w_i3_off != 0,
+                        .has_w4 = sr2.w_i4_off != 0,
+                        .has_w2 = sr2.w_i2_off != 0,
+                        .has_inv_col_scale = sr2.has_inv_col_scale != 0 and sr2.inv_col_scale_off != 0,
+                        .has_row_scale_i8 = sr2.row_scale_i8_off != 0,
+                    }).alignedPayloadBytes();
                 max_slab_l = @max(max_slab_l, @as(usize, @intCast(cursor + m2_total)));
             }
             pb_per_layer[l] = std.mem.alignForward(usize, max_slab_l, 256);
