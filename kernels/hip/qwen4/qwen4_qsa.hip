@@ -622,7 +622,8 @@ void hix2_qwen4_qsa_attn_prefill_bm16_f16(Hix2Qwen4QsaAttnArgs args) {
 #if defined(HIX2_RDNA3)
     const uint32_t t0 = t_tile * 16u;
 #else
-    const uint32_t t0 = t_tile * 8u;
+    const uint32_t chunk_br = (gqa <= 4u) ? 8u : (32u / gqa);
+    const uint32_t t0 = t_tile * chunk_br;
 #endif
     if (t0 >= args.m_tokens || kh >= args.num_kv_heads || args.head_dim != 256u ||
         args.num_kv_heads == 0u || (args.num_q_heads % args.num_kv_heads) != 0u ||
@@ -648,7 +649,8 @@ void hix2_qwen4_qsa_attn_prefill_bm16_split_f16(Hix2Qwen4QsaAttnSplitArgs args) 
 #if defined(HIX2_RDNA3)
     const uint32_t t0 = t_tile * 16u;
 #else
-    const uint32_t t0 = t_tile * 8u;
+    const uint32_t chunk_br = (gqa <= 4u) ? 8u : (32u / gqa);
+    const uint32_t t0 = t_tile * chunk_br;
 #endif
     if (t0 >= args.m_tokens || kh >= args.num_kv_heads || sp >= args.num_splits ||
         args.head_dim != 256u || args.num_kv_heads == 0u || (args.num_q_heads % args.num_kv_heads) != 0u ||
@@ -677,7 +679,8 @@ void hix2_qwen4_qsa_attn_prefill_bm16_p1_f16(Hix2Qwen4QsaAttnArgs args) {
 #if defined(HIX2_RDNA3)
     const uint32_t t0 = t_tile * 16u;
 #else
-    const uint32_t t0 = t_tile * 8u;
+    const uint32_t chunk_br = (gqa <= 4u) ? 8u : (32u / gqa);
+    const uint32_t t0 = t_tile * chunk_br;
 #endif
     if (t0 >= args.m_tokens || kh >= args.num_kv_heads || args.head_dim != 256u ||
         gqa == 0u || gqa > 8u) return;
@@ -704,7 +707,8 @@ void hix2_qwen4_qsa_attn_prefill_bm16_p1_split_f16(Hix2Qwen4QsaAttnSplitArgs arg
 #if defined(HIX2_RDNA3)
     const uint32_t t0 = t_tile * 16u;
 #else
-    const uint32_t t0 = t_tile * 8u;
+    const uint32_t chunk_br = (gqa <= 4u) ? 8u : (32u / gqa);
+    const uint32_t t0 = t_tile * chunk_br;
 #endif
     if (t0 >= args.m_tokens || kh >= args.num_kv_heads || sp >= args.num_splits ||
         args.head_dim != 256u || gqa == 0u || gqa > 8u) return;
