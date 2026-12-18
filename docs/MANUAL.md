@@ -65,7 +65,7 @@ If the default exceeds available VRAM, `hix2` reports the shortfall and prompts 
 | Model Family | Serving GPUs (`--gpus`) | CPU SIMD (`--backend cpu`) | Modalities | Memory Offload (`--ram-budget-mb`, `--spill-dir`) | Default `--kv-cache auto` |
 |---|---|---|---|---|---|
 | **Inkling-2-Mini** (`inkling2_loop`) | 1–8 GPUs | No | Text, Image, MJPEG | Yes (KV + MoE) | `int8` |
-| **Qwen4** (`qwen4_moe`) | 1, 2, or 4 GPUs | No | Text, Image, MJPEG | Yes (KV + MoE) | `fp16` |
+| **Qwen4** (`qwen4_moe`) | 1, 2, or 4 GPUs | No | Text, Image, MJPEG | Yes (KV + MoE) | dynamic (`fp16` / `int8` by VRAM & ctx fit) |
 | **LFM3-Omni** (`lfm3_omni`) | 1 GPU | `test` / `bench` only | Text, Image, Video, Audio, Speech | No (rejected) | `fp16` |
 | **Vektor-1** (`vektor1`) | No (`test` only) | `test vektor1` only | Text self-test | No | — |
 
@@ -97,7 +97,7 @@ flowchart TD
 - **Non-inclusive MoE paging & CPU cold tail:** By default (`HIX2_MOE_NON_INCLUSIVE=1`), VRAM-resident experts do not duplicate host RAM slabs, and FITQ checkpoints support dynamic MoE expert paging and AVX2/AVX-VNNI host evaluation of cold/missed experts.
 - **KV disk spill** requires **both** `--ram-budget-mb > 0` and `--spill-dir` (setting `--ram-budget-mb 0` disables KV disk spill).
 - **Auto MoE offload** (Inkling-2-Mini and Qwen4 when VRAM is exceeded with `--ram-budget-mb 0`) holds the offloaded expert set in host RAM; adding `--spill-dir` writes a disk copy without reducing that host RAM requirement.
-- **Recommended Qwen4 serving command (`--kv-cache int8`):** `--kv-cache auto` defaults to `fp16` on `qwen4_moe`; always pass `--kv-cache int8` for full long-context capacity and optimal Flash-Next throughput (`--gpus 0,1,2,3 --kv-cache int8`).
+- **Recommended Qwen4 serving command (`--kv-cache int8`):** `--kv-cache auto` dynamically picks `int8_per32` when it expands context capacity or avoids VRAM tightness and `fp16` when the requested `--max-seq-len` already fits in `fp16` (`resolveQwen4AutoKvMode`); pass `--kv-cache int8` explicitly to lock `int8_per32` at fixed context lengths (e.g. `128K`) for maximum concurrency headroom and Flash-Next prefill throughput (`--gpus 0,1,2,3 --kv-cache int8`).
 
 ```bash
 ./zig-out/bin/hix2 serve BlivionIaG/Qwen3.5-35B-A3B \
