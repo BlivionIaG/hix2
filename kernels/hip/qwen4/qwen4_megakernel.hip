@@ -3,7 +3,6 @@
 #include "hix2_qwen4_phase_quant.h"
 #include "hix2_mega_sample.h"
 #include "hix2_qsa_kvstream.h"
-#include "../common/hix2_arch_spec.h"
 #include "../quant/hix2_kir_vocab_head.h"
 
 static constexpr int kMegaThreads = 256;
@@ -56,15 +55,6 @@ struct MegaStateTraits<true> {
     static __device__ __forceinline__ uint32_t qsa_score_stride(G_CPTR(State) st) { return st->qsa_score_stride; }
     static __device__ __forceinline__ uint64_t profile_va(G_CPTR(State) st) { return st->step_pkt_va + 256ull; }
 };
-
-template <typename StateT>
-__device__ __forceinline__ bool qwen4_dense_exceeds_l3(G_CPTR(StateT) st) {
-    const uint64_t l3_budget =
-        (static_cast<uint64_t>(hix2_kir::kTargetArch.l3_infinity_cache_mb) * 3ull * 1024ull * 1024ull) >> 2;
-    const uint64_t h = static_cast<uint64_t>(uniform_u32(st->hidden_size));
-    const uint64_t n_lay = static_cast<uint64_t>(uniform_u32(st->num_layers));
-    return (n_lay * h * h * 4ull) > l3_budget;
-}
 
 template <uint32_t MaxM>
 union MegaSmem {
@@ -1282,31 +1272,16 @@ __device__ __forceinline__ float qwen4_v6_gemv_half_accum(
         run_monomorphic_kt([&](int kt, auto&& fn) {
             hix2_v6_visit_plain8_slice<8, USE_SLC>(codes, static_cast<int>(rt), kt, n_kt, slice_arg, fn);
         });
-    } else if (ucid == 9) {
-        G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va);
-        run_monomorphic_kt([&](int kt, auto&& fn) {
-            hix2_v6_visit_cid9_slice<8, USE_SLC>(codes, static_cast<int>(rt), kt, n_kt, slice_arg, fn);
-        });
     } else if (ucid == 20) {
         G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va) + static_cast<size_t>(rt) * desc->n_words * n_kt;
         run_monomorphic_kt([&](int kt, auto&& fn) {
             hix2_v6_visit_cid20_slice<8, USE_SLC>(codes + kt, n_kt, slice_arg, fn);
         });
-    } else if (ucid == 18 && !has_cb3) {
-        G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va) + static_cast<size_t>(rt) * desc->n_words * n_kt;
-        run_monomorphic_kt([&](int kt, auto&& fn) {
-            hix2_v6_visit_cid18_slice<8, USE_SLC>(codes + kt, n_kt, slice_arg, fn);
-        });
     } else {
-        G_CPTR(uint32_t) codes = reinterpret_cast<G_CPTR(uint32_t)>(desc->codes_va) + static_cast<size_t>(rt) * desc->n_words * n_kt;
-        const uint32_t cb3_a0 = desc->cb3_a_words[0];
-        const uint32_t cb3_a1 = desc->cb3_a_words[1];
-        const uint32_t cb3_b0 = desc->cb3_b_words[0];
-        const uint32_t cb3_b1 = desc->cb3_b_words[1];
+        (void)has_cb3;
         run_monomorphic_kt([&](int kt, auto&& fn) {
-            hix2_v6_visit_slice_generic_g<8, USE_SLC>(
-                codes + kt, n_kt, ucid, has_cb3,
-                cb3_a0, cb3_a1, cb3_b0, cb3_b1, slice_arg, fn);
+            hix2_v6_visit_slice_soa<8, USE_SLC, true>(
+                desc, static_cast<int>(rt), kt, n_kt, slice_arg, fn);
         });
     }
     uint32_t l_out = lane;
@@ -5524,8 +5499,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             s_loop.v6.va0 = z_i8_va;
                             s_loop.v6.va1 = z_sc_va;
                             s_loop.v6.va2 = p_off;
-                            const uint32_t slc_flag = qwen4_dense_exceeds_l3(st) ? 256u : 0u;
-                            s_loop.v6.flags = (z_matched ? 8u : 0u) | (use_lds ? 2u : 0u) | ns_flags | slc_flag;
+                            s_loop.v6.flags = (z_matched ? 8u : 0u) | (use_lds ? 2u : 0u) | ns_flags;
                             s_loop.phase = 3u;
                             s_loop.run_gem = 1u;
                         }
@@ -6077,8 +6051,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             s_loop.v6.va1 = k_sc_va;
                             s_loop.v6.va2 = v_i8_va;
                             s_loop.v6.va3 = v_sc_va;
-                            const uint32_t slc_flag = qwen4_dense_exceeds_l3(st) ? 256u : 0u;
-                            s_loop.v6.flags = (use_lds ? 2u : 0u) | ns_flags | slc_flag;
+                            s_loop.v6.flags = (use_lds ? 2u : 0u) | ns_flags;
                             s_loop.phase = 4u;
                             s_loop.run_gem = 1u;
                         }
@@ -6999,8 +6972,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             s_loop.v6.va0 = d_va;
                             s_loop.v6.va1 = st->sub_out_va;
                             s_loop.v6.u0 = st->hidden_size;
-                            const uint32_t slc_flag = qwen4_dense_exceeds_l3(st) ? 256u : 0u;
-                            s_loop.v6.flags = ((!IsVerify && run_lds != 0u) ? 1u : ((IsVerify && use_lds) ? 2u : 0u)) | ns_flags | slc_flag;
+                            s_loop.v6.flags = ((!IsVerify && run_lds != 0u) ? 1u : ((IsVerify && use_lds) ? 2u : 0u)) | ns_flags;
                             s_loop.v6.f0 = x_sc_lds;
                             s_loop.phase = 6u;
                             s_loop.run_gem = 1u;
@@ -7595,7 +7567,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             s_loop.v6.va0 = sh_up_i8_va;
                             s_loop.v6.va1 = sh_up_sc_va;
                             s_loop.v6.va2 = st->sh_gu_va + static_cast<uint64_t>(sh_inter) * 2ull;
-                            s_loop.v6.flags = (pair_q ? 4u : 0u) | ns_flags | 256u;
+                            s_loop.v6.flags = (pair_q ? 4u : 0u) | ns_flags;
                             s_loop.phase = 7u;
                             s_loop.run_gem = 1u;
                         }
@@ -7989,7 +7961,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                 s_loop.v6.u1 = H;
                                 s_loop.v6.u2 = n_exp;
                                 s_loop.v6.u3 = tot_r2;
-                                s_loop.v6.flags = ns_flags | 256u;
+                                s_loop.v6.flags = ns_flags;
                                 s_loop.phase = 8u;
                                 s_loop.run_gem = 1u;
                             }
@@ -8756,7 +8728,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     s_loop.v6.va0 = st->lm_head_descs_va;
                     s_loop.v6.va1 = logits_va;
                     s_loop.v6.u0 = vocab_local;
-                    s_loop.v6.flags = ((IsVerify && use_lds) ? 2u : 0u) | ns_flags | 256u;
+                    s_loop.v6.flags = ((IsVerify && use_lds) ? 2u : 0u) | ns_flags;
                     s_loop.phase = 10u;
                     s_loop.run_gem = 1u;
                 }
