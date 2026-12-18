@@ -776,15 +776,14 @@ void hix2_qwen4_moe_group_small_m(Hix2Qwen4MoeGroupSmallMArgs args) {
             return (eid << 8) | p;
         };
 
-        volatile uint32_t* vs_keys = s_keys;
         if (n_padded == 32u) {
-            vs_keys[lane] = hix2_moe_bitonic_sort32(load_key(lane), lane);
+            s_keys[lane] = hix2_moe_bitonic_sort32(load_key(lane), lane);
         } else {
             const uint32_t n_blks = n_padded >> 5;
             for (uint32_t b = 0u; b < n_blks; ++b) {
                 const uint32_t kb = hix2_moe_bitonic_sort32(load_key(b * 32u + lane), lane);
                 const uint32_t dst_l = ((b & 1u) != 0u) ? (31u - lane) : lane;
-                vs_keys[b * 32u + dst_l] = kb;
+                s_keys[b * 32u + dst_l] = kb;
             }
             asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
             for (uint32_t size = 64u; size <= n_padded; size <<= 1) {
@@ -795,11 +794,11 @@ void hix2_qwen4_moe_group_small_m(Hix2Qwen4MoeGroupSmallMArgs args) {
                         const uint32_t i = ((j - lo) << 1) | lo;
                         const uint32_t ixj = i | stride;
                         const bool asc = ((i & size) == 0u);
-                        const uint32_t a = vs_keys[i];
-                        const uint32_t b = vs_keys[ixj];
+                        const uint32_t a = s_keys[i];
+                        const uint32_t b = s_keys[ixj];
                         if ((a > b) == asc) {
-                            vs_keys[i] = b;
-                            vs_keys[ixj] = a;
+                            s_keys[i] = b;
+                            s_keys[ixj] = a;
                         }
                     }
                     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
@@ -812,7 +811,7 @@ void hix2_qwen4_moe_group_small_m(Hix2Qwen4MoeGroupSmallMArgs args) {
         uint32_t prev_tail_eid = 0xFFFFFFu;
         uint32_t prev_tail_run = 0u;
         for (uint32_t base = 0u; base < n_padded; base += 32u) {
-            const uint32_t k = vs_keys[base + lane];
+            const uint32_t k = s_keys[base + lane];
             if (hix2_readfirst_u32(k) == 0xFFFFFFFFu) break;
             const bool valid = (k != 0xFFFFFFFFu);
             const uint32_t my_eid = k >> 8;
@@ -839,11 +838,8 @@ void hix2_qwen4_moe_group_small_m(Hix2Qwen4MoeGroupSmallMArgs args) {
             const bool is_grp_end = valid && ((lane == 31u) || (next_valid_i == 0) || (next_starts_i != 0));
 
             if (starts_new_group) {
+                s_groups[g_idx] = Hix2MoeUniqueGroup{};
                 s_groups[g_idx].eid = my_eid;
-                *reinterpret_cast<uint32_t*>(&s_groups[g_idx].xrow[0]) = 0u;
-                *reinterpret_cast<uint32_t*>(&s_groups[g_idx].xrow[4]) = 0u;
-                *reinterpret_cast<uint32_t*>(&s_groups[g_idx].out_pid[0]) = 0u;
-                *reinterpret_cast<uint32_t*>(&s_groups[g_idx].out_pid[4]) = 0u;
             }
             asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
             if (valid) {
