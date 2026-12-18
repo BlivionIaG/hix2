@@ -4453,10 +4453,11 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
     uint32_t tqg_packed = 0u;
     float q_sum_mine = 0.0f;
     float q_sc_mine = 0.0f;
-    union {
-        uint32_t q_i8[2][4];
-        uint4 q_f16[2][2];
-    } q_stg;
+    uint32_t q_i8[2][4];
+    uint4 q_f16_00 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 q_f16_01 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 q_f16_10 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 q_f16_11 = make_uint4(0u, 0u, 0u, 0u);
     {
         uint32_t t_init = tid;
         asm("" : "+v"(t_init));
@@ -4472,20 +4473,23 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             const uint32_t tq = rr / gqa;
             const uint32_t g = rr - tq * gqa;
             tqg_packed |= ((tq << 3) | g) << (p * 10u);
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) q_i8[p][u] = 0u;
             if constexpr (is_fp16) {
-                q_stg.q_f16[p][0] = make_uint4(0u, 0u, 0u, 0u);
-                q_stg.q_f16[p][1] = make_uint4(0u, 0u, 0u, 0u);
                 if (rr < active_rows) {
                     const uint32_t h = pm.kh * gqa + g;
                     G_CPTR(uint4) qp = reinterpret_cast<G_CPTR(uint4)>(
                         reinterpret_cast<G_CPTR(uint16_t)>(pm.q_va) +
                         (static_cast<uint64_t>(pm.t0 + tq) * pm.num_q_heads + h) * kD + d_off);
-                    q_stg.q_f16[p][0] = qp[0];
-                    q_stg.q_f16[p][1] = qp[1];
+                    if (p == 0u) {
+                        q_f16_00 = qp[0];
+                        q_f16_01 = qp[1];
+                    } else {
+                        q_f16_10 = qp[0];
+                        q_f16_11 = qp[1];
+                    }
                 }
             } else {
-                #pragma unroll
-                for (int u = 0; u < 4; ++u) q_stg.q_i8[p][u] = 0u;
                 float qs_16 = 0.0f;
                 float q_max_16 = 0.0f;
                 uint4 qv[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
@@ -4518,8 +4522,8 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                     hix2_unpack_h2_word(qv[u].y, f2, f3);
                     hix2_unpack_h2_word(qv[u].z, f4, f5);
                     hix2_unpack_h2_word(qv[u].w, f6, f7);
-                    q_stg.q_i8[p][u * 2u + 0u] = hix2_pack_i8x4_from_f(f0, f1, f2, f3, inv_q);
-                    q_stg.q_i8[p][u * 2u + 1u] = hix2_pack_i8x4_from_f(f4, f5, f6, f7, inv_q);
+                    q_i8[p][u * 2u + 0u] = hix2_pack_i8x4_from_f(f0, f1, f2, f3, inv_q);
+                    q_i8[p][u * 2u + 1u] = hix2_pack_i8x4_from_f(f4, f5, f6, f7, inv_q);
                 }
             }
         }
@@ -4656,10 +4660,10 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                     for (uint32_t kb = 0u; kb < 2u; ++kb) {
                         float d0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
                         float d1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-                        #pragma unroll
+                        #pragma nounroll
                         for (uint32_t u = 0u; u < 2u; ++u) {
-                            const uint4 qv0 = q_stg.q_f16[0][u];
-                            const uint4 qv1 = q_stg.q_f16[1][u];
+                            const uint4 qv0 = (u == 0u) ? q_f16_00 : q_f16_01;
+                            const uint4 qv1 = (u == 0u) ? q_f16_10 : q_f16_11;
                             uint4 kv_cur = *reinterpret_cast<const uint4*>(
                                 &sKV.sK_half[(kb * 8u) * kKStride + d_off_q + u * 8u]);
                             #pragma unroll
@@ -4760,14 +4764,14 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                             kv_next = reinterpret_cast<const uint4*>(
                                 &sKV.sK_i8[(kb * 8u + j + 1u) * LdsT::kKI8StrideU32 + grp_q * 8u])[half16_q];
                         }
-                        int32_t idot0 = hix2_qsa_sdot4_init(static_cast<int32_t>(q_stg.q_i8[0][0]), static_cast<int32_t>(kv_cur.x));
-                        idot0 = sdot4_i8(static_cast<int32_t>(q_stg.q_i8[0][1]), static_cast<int32_t>(kv_cur.y), idot0);
-                        idot0 = sdot4_i8(static_cast<int32_t>(q_stg.q_i8[0][2]), static_cast<int32_t>(kv_cur.z), idot0);
-                        idot0 = sdot4_i8(static_cast<int32_t>(q_stg.q_i8[0][3]), static_cast<int32_t>(kv_cur.w), idot0);
-                        int32_t idot1 = hix2_qsa_sdot4_init(static_cast<int32_t>(q_stg.q_i8[1][0]), static_cast<int32_t>(kv_cur.x));
-                        idot1 = sdot4_i8(static_cast<int32_t>(q_stg.q_i8[1][1]), static_cast<int32_t>(kv_cur.y), idot1);
-                        idot1 = sdot4_i8(static_cast<int32_t>(q_stg.q_i8[1][2]), static_cast<int32_t>(kv_cur.z), idot1);
-                        idot1 = sdot4_i8(static_cast<int32_t>(q_stg.q_i8[1][3]), static_cast<int32_t>(kv_cur.w), idot1);
+                        int32_t idot0 = hix2_qsa_sdot4_init(static_cast<int32_t>(q_i8[0][0]), static_cast<int32_t>(kv_cur.x));
+                        idot0 = sdot4_i8(static_cast<int32_t>(q_i8[0][1]), static_cast<int32_t>(kv_cur.y), idot0);
+                        idot0 = sdot4_i8(static_cast<int32_t>(q_i8[0][2]), static_cast<int32_t>(kv_cur.z), idot0);
+                        idot0 = sdot4_i8(static_cast<int32_t>(q_i8[0][3]), static_cast<int32_t>(kv_cur.w), idot0);
+                        int32_t idot1 = hix2_qsa_sdot4_init(static_cast<int32_t>(q_i8[1][0]), static_cast<int32_t>(kv_cur.x));
+                        idot1 = sdot4_i8(static_cast<int32_t>(q_i8[1][1]), static_cast<int32_t>(kv_cur.y), idot1);
+                        idot1 = sdot4_i8(static_cast<int32_t>(q_i8[1][2]), static_cast<int32_t>(kv_cur.z), idot1);
+                        idot1 = sdot4_i8(static_cast<int32_t>(q_i8[1][3]), static_cast<int32_t>(kv_cur.w), idot1);
                         const int32_t my_id = (half16_q == 0u) ? idot0 : idot1;
                         const int32_t oth_id = (half16_q == 0u) ? idot1 : idot0;
                         const int32_t idot_grp = my_id + hix2_qsa_dpp_row_xor_i32<1>(oth_id);
