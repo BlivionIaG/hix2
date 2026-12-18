@@ -908,6 +908,28 @@ test "measureStreamedPageBytesForConfig matches pager slab sizes for hi2v5 and h
             });
             defer pager.deinit();
             try std.testing.expectEqual(pager.core.layers[0].pool.cfg.page_bytes, got_pb[0]);
+
+            // Also verify computePlannedMoeRamBytesForRank uses measured per-layer sizes
+            // (not the serialized-bytes fallback) when stream_moe is false (e.g. hi2_v6 / TP>1).
+            const plan_cfg = expert_pager.MoeOffloadConfig{
+                .vram_slots_per_layer = 1,
+                .min_slots_per_layer = 1,
+                .non_inclusive = true,
+            };
+            const planned_ram = try Qwen4Weights.computePlannedMoeRamBytesForRank(
+                allocator,
+                &st_v6.stream,
+                st_v6.buf,
+                &mc,
+                tp_w,
+                rk,
+                null,
+                plan_cfg,
+                sh,
+                0,
+            );
+            const expected_ram = try expert_pager.MoeExpertPager.computePlannedRamBytes(allocator, 1, n_exp, got_pb, plan_cfg);
+            try std.testing.expectEqual(expected_ram, planned_ram);
         }
     }
 }
@@ -2658,6 +2680,55 @@ pub const Qwen4Weights = struct {
         return pb_per_layer;
     }
 
+    fn computePlannedMoeRamBytesForRank(
+        allocator: std.mem.Allocator,
+        sref: *const hix2pack.Hix2PackStream,
+        mm_opt: ?[]const u8,
+        mc: *const model_config.ModelConfig,
+        tp_world: u32,
+        tp_rank: u32,
+        streamed_pb_opt: ?[]const usize,
+        pager_cfg_plan: expert_pager.MoeOffloadConfig,
+        sh: types.Qwen4ShardingPlan,
+        moe_offload_ram_slots_per_layer: usize,
+    ) !u64 {
+        const num_layers: usize = @intCast(mc.num_hidden_layers);
+        if (streamed_pb_opt) |pb| {
+            return try expert_pager.MoeExpertPager.computePlannedRamBytes(
+                allocator,
+                num_layers,
+                @intCast(mc.n_routed_experts),
+                pb,
+                pager_cfg_plan,
+            );
+        }
+        if (try measureStreamedPageBytesForConfig(allocator, sref, mm_opt, mc, tp_world, tp_rank)) |measured_pb| {
+            defer allocator.free(measured_pb);
+            return try expert_pager.MoeExpertPager.computePlannedRamBytes(
+                allocator,
+                num_layers,
+                @intCast(mc.n_routed_experts),
+                measured_pb,
+                pager_cfg_plan,
+            );
+        }
+        const full_w = types.computeWeightVramBytesTpEx(sref.entries, mc.n_routed_experts, false, tp_world, sh.shard_qsa_kv, sh.hc_sharded);
+        const off_w = types.computeWeightVramBytesTpEx(sref.entries, mc.n_routed_experts, true, tp_world, sh.shard_qsa_kv, sh.hc_sharded);
+        const tot_exp = full_w -| off_w;
+        const non_inc = pager_cfg_plan.resolveNonInclusive();
+        const vram_cap_bytes = @as(u64, pager_cfg_plan.vram_budget_mb) * 1024 * 1024;
+        if (moe_offload_ram_slots_per_layer > 0 and mc.n_routed_experts > 0) {
+            const frac = @min(@as(u64, moe_offload_ram_slots_per_layer), @as(u64, @intCast(mc.n_routed_experts)));
+            return (tot_exp * frac) / @as(u64, @intCast(mc.n_routed_experts));
+        }
+        if (pager_cfg_plan.ram_budget_mb > 0) {
+            const req = @as(u64, pager_cfg_plan.ram_budget_mb) * 1024 * 1024;
+            if (non_inc) return @min(tot_exp -| vram_cap_bytes, req);
+            return @min(tot_exp, @max(req, vram_cap_bytes));
+        }
+        return if (non_inc) (tot_exp -| vram_cap_bytes) else tot_exp;
+    }
+
     fn measureStreamedV5PageBytesFromStream(
         allocator: std.mem.Allocator,
         sref: *const hix2pack.Hix2PackStream,
@@ -2841,33 +2912,19 @@ pub const Qwen4Weights = struct {
         };
         const moe_planned_ram_bytes: u64 = if (!offload_moe)
             0
-        else if (streamed_pb_per_layer) |pb|
-            try expert_pager.MoeExpertPager.computePlannedRamBytes(
+        else
+            try computePlannedMoeRamBytesForRank(
                 allocator,
-                num_layers,
-                @intCast(mc.n_routed_experts),
-                pb,
+                &stream,
+                mapped_pack,
+                &mc,
+                tp_world,
+                tp_rank,
+                streamed_pb_per_layer,
                 pager_cfg_plan,
-            )
-        else blk_mram: {
-            const full_w = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, false, tp_world, sh.shard_qsa_kv, sh.hc_sharded);
-            const off_w = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, true, tp_world, sh.shard_qsa_kv, sh.hc_sharded);
-            const tot_exp = full_w -| off_w;
-            const non_inc = pager_cfg_plan.resolveNonInclusive();
-            const vram_cap_bytes = @as(u64, cfg.moe_offload_vram_mb) * 1024 * 1024;
-            if (cfg.moe_offload_ram_slots_per_layer > 0 and mc.n_routed_experts > 0) {
-                const frac = @min(@as(u64, cfg.moe_offload_ram_slots_per_layer), @as(u64, @intCast(mc.n_routed_experts)));
-                break :blk_mram (tot_exp * frac) / @as(u64, @intCast(mc.n_routed_experts));
-            }
-            if (cfg.moe_offload_ram_mb > 0) {
-                const req = @as(u64, cfg.moe_offload_ram_mb) * 1024 * 1024;
-                if (non_inc) {
-                    break :blk_mram @min(tot_exp -| vram_cap_bytes, req);
-                }
-                break :blk_mram @min(tot_exp, @max(req, vram_cap_bytes));
-            }
-            break :blk_mram if (non_inc) (tot_exp -| vram_cap_bytes) else tot_exp;
-        };
+                sh,
+                cfg.moe_offload_ram_slots_per_layer,
+            );
 
         var ple_total_bytes: u64 = 0;
         for (stream.entries) |ent| {
