@@ -327,10 +327,10 @@ pub const Qwen4Engine = struct {
             return if (enforce_zero_eager_decode) @min(ovr, @as(usize, max_chunk)) else @min(cur_budget, ovr);
         }
         if (enforce_zero_eager_decode) {
-            // Decode and prefill split into alternating steps under strict zero-eager decode,
-            // so the prefill step runs alone and can use the full policy M tile (64..256)
-            // rather than colliding with decode tokens or collapsing to <= 16 GEMV fallback.
-            return @min(@as(usize, max_chunk), policy.mixedTotalCap(n_decode));
+            // Under enforce_zero_eager_decode, decode and prefill run in alternating isolated
+            // steps; chunks > 16 push combined decode+prefill cycle latency past 100ms and
+            // cause ITL stalls, so clamp alternating prefill budget to <= 16 unless overridden.
+            return @min(@min(cur_budget, policy.prefillBudget(n_decode)), @as(usize, 16));
         }
         return @min(cur_budget, policy.prefillBudget(n_decode));
     }
@@ -4134,7 +4134,7 @@ test "Qwen4Engine.slotVerifyMegaEligible gates multimodal mRoPE table and rope_d
     try std.testing.expect(Qwen4Engine.slotVerifyMegaEligible(&sl, 4));
 }
 
-test "mixed prefill budget removes <=16 cap while keeping pure decode zero-eager" {
+test "mixed prefill budget clamps strict alternating prefill <=16 while keeping override and eager paths larger" {
     var policy = chunk_policy.MixedBatchPolicy.init(.{
         .cu_count = 72,
         .tp_world = 4,
@@ -4146,23 +4146,21 @@ test "mixed prefill budget removes <=16 cap while keeping pure decode zero-eager
         .target_mixed_itl_ms = 55.0,
     });
 
-    // Under enforce_zero_eager_decode=true, mixed prefill runs in an alternating pure-prefill
-    // step and uses mixedTotalCap (>= 64, up to fast_path_max_m), NOT clamped to <= 16.
+    // Under enforce_zero_eager_decode=true with no explicit override, alternating prefill
+    // steps clamp to <= 16 tokens to avoid >100ms ITL stalls during mixed prefill/decode.
     const cap_c4 = Qwen4Engine.resolveMixedPrefillBudget(true, 0, &policy, 4, 512, 508);
-    try std.testing.expectEqual(@as(usize, 128), cap_c4);
-    try std.testing.expect(cap_c4 > 16);
+    try std.testing.expectEqual(@as(usize, 16), cap_c4);
 
-    // Sustained slow prefill downscales via MixedBatchPolicy down to min_fast_m=64 (still > 16).
-    for (0..8) |_| policy.observeStep(4, 128, 70.0);
-    const cap_down = Qwen4Engine.resolveMixedPrefillBudget(true, 0, &policy, 4, 512, 508);
-    try std.testing.expect(cap_down >= 64 and cap_down > 16);
+    // Explicit override (HIX2_QWEN4_MIXED_PREFILL_CHUNK / --mixed-prefill-chunk) bypasses <=16 clamp.
+    const cap_ovr = Qwen4Engine.resolveMixedPrefillBudget(true, 64, &policy, 4, 512, 508);
+    try std.testing.expectEqual(@as(usize, 64), cap_ovr);
 
-    // Eager mixed mode subtracts decode slots via prefillBudget(n_decode).
+    // Eager mixed mode uses policy.prefillBudget(n_decode) without the <=16 alternating clamp.
     const cap_eager = Qwen4Engine.resolveMixedPrefillBudget(false, 0, &policy, 4, 512, 508);
     try std.testing.expectEqual(policy.prefillBudget(4), cap_eager);
     try std.testing.expect(cap_eager + 4 == policy.mixedTotalCap(4));
 
-    // Non-strict serve config check: pure decode steps still strictly require zero-eager.
+    // Strict serve config check: pure decode steps still require zero-eager.
     const strict_cfg = types.Qwen4EngineConfig{ .enable_graphs = true, .enforce_zero_eager_decode = true };
     try std.testing.expect(strict_cfg.enforce_zero_eager_decode);
     try std.testing.expect(strict_cfg.enable_graphs);
