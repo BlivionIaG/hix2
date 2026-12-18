@@ -2727,7 +2727,7 @@ pub const KfdAql = struct {
         if (sq.queue_destroyed) return true;
         var dq = KfdDestroyQueueArgs{ .queue_id = sq.queue_id };
         const e = linux.errno(linux.ioctl(self.kfd_fd, IOC_DESTROY_QUEUE, @intFromPtr(&dq)));
-        if (e == .SUCCESS or e == .EINVAL or e == .ENOENT) {
+        if (e == .SUCCESS or e == .INVAL or e == .NOENT) {
             sq.queue_destroyed = true;
             return true;
         }

@@ -3955,7 +3955,7 @@ pub fn initRankResources(
     var kv_offload_opt: ?KvOffloadMod.KvOffloadStore = null;
     if (cfg.kvOffloadEnabled() and !use_qsa_stream) {
         if (kv_pager_opt) |*kp| {
-            if (kv_q_copy == null and !device.sdmaSupported(dev_idx, .bulk)) {
+            if (kv_q_copy == null) {
                 kv_q_copy = try device.createQueue(dev_idx, .normal);
                 owns_kv_q_copy = true;
             }

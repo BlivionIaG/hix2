@@ -1577,8 +1577,8 @@ test "QsaKvStream.submitLayerStageCopy routes coalesced host-mirror copies via S
         .skip_mem_available_check = true,
     });
     defer stream.deinit();
-    // SDMA-capable init must not allocate a redundant compute q_copy
-    try std.testing.expectEqual(@as(usize, 0), mock.create_q_calls);
+    // Compute fallback q_copy is retained even when SDMA is supported.
+    try std.testing.expectEqual(@as(usize, 1), mock.create_q_calls);
 
     // Seed host blocks {0, 1, 5} with distinct payloads; {0,1} must coalesce into 1 segment, {5} into a 2nd segment.
     const host_l0: [*]u8 = @ptrFromInt(stream.hostLayerVa(0));
@@ -1612,8 +1612,12 @@ test "QsaKvStream.submitLayerStageCopy routes coalesced host-mirror copies via S
     try std.testing.expectEqual(@as(u8, 0x22), stage_p[256]);
     try std.testing.expectEqual(@as(u8, 0x55), stage_p[512]);
 
-    // Fallback when SDMA is disabled/unavailable
+    // Existing SDMA stream falls back cleanly to its retained compute queue once SDMA becomes unavailable.
     mock.sdma_ok = false;
+    try stream.submitLayerStageCopy(dev, dummy_kern, 0, 2, &.{}, &stream.stage_done_sigs[0]);
+    try std.testing.expectEqual(@as(usize, 1), mock.kernel_calls);
+
+    // Fallback when SDMA is disabled/unavailable at init time.
     var fb_stream = try QsaKvStream.init(alloc, dev, null, .{
         .num_qsa_layers = 2,
         .n_host_blocks = 16,
@@ -1624,7 +1628,7 @@ test "QsaKvStream.submitLayerStageCopy routes coalesced host-mirror copies via S
         .skip_mem_available_check = true,
     });
     defer fb_stream.deinit();
-    try std.testing.expectEqual(@as(usize, 1), mock.create_q_calls);
+    try std.testing.expectEqual(@as(usize, 2), mock.create_q_calls);
     try fb_stream.submitLayerStageCopy(dev, dummy_kern, 0, 2, &.{}, &fb_stream.stage_done_sigs[0]);
-    try std.testing.expectEqual(@as(usize, 1), mock.kernel_calls);
+    try std.testing.expectEqual(@as(usize, 2), mock.kernel_calls);
 }
