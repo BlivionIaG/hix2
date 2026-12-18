@@ -4465,23 +4465,20 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_quant_a16(
     uint32_t wave,
     uint32_t lane) {
     const uint32_t n_kb = k_cols >> 7;
-    const uint32_t tot_blocks = uniform_u32(m_tokens * n_kb);
-    const uint32_t tot_waves = uniform_u32(mega_ctas * static_cast<uint32_t>(kMegaWaves));
-    const uint32_t g_wave = uniform_u32(cta * static_cast<uint32_t>(kMegaWaves) + wave);
-    const uint32_t vh_flags = uniform_u32(vh->flags);
-    const uint32_t col_off = uniform_u32(vh->col_off);
-    const uint32_t col_seed = uniform_u32(vh->col_seed);
-    G_CPTR(uint16_t) x_in = reinterpret_cast<G_CPTR(uint16_t)>(uniform_u64(x_in_va));
-    G_PTR(uint32_t) x_hi_w = reinterpret_cast<G_PTR(uint32_t)>(uniform_u64(vh->x_hi_va));
-    G_PTR(uint32_t) x_lo_w = reinterpret_cast<G_PTR(uint32_t)>(uniform_u64(vh->x_lo_va));
-    G_PTR(float) x_sc = reinterpret_cast<G_PTR(float)>(uniform_u64(vh->x_scale_va));
+    const uint32_t tot_blocks = m_tokens * n_kb;
+    const uint32_t tot_waves = mega_ctas * static_cast<uint32_t>(kMegaWaves);
+    const uint32_t g_wave = cta * static_cast<uint32_t>(kMegaWaves) + wave;
+    const uint32_t vh_flags = vh->flags;
+    const uint32_t col_off = vh->col_off;
+    const uint32_t col_seed = vh->col_seed;
 
     for (uint32_t idx = g_wave; idx < tot_blocks; idx += tot_waves) {
         const uint32_t tok = idx / n_kb;
         const uint32_t kb = idx - tok * n_kb;
         const uint32_t col0 = (kb << 7) + (lane << 2);
         const size_t in_idx = static_cast<size_t>(tok) * k_cols + col0;
-        const uint2 packed = *reinterpret_cast<G_CPTR(uint2)>(x_in + in_idx);
+        const uint2 packed = *reinterpret_cast<G_CPTR(uint2)>(
+            reinterpret_cast<G_CPTR(uint16_t)>(x_in_va) + in_idx);
         float a[4];
         hix2_unpack_h2_word(packed.x, a[0], a[1]);
         hix2_unpack_h2_word(packed.y, a[2], a[3]);
@@ -4509,10 +4506,10 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_quant_a16(
             lo_pack |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(lo_i))) << (i * 8u));
         }
         const size_t q_widx = (static_cast<size_t>(tok) * k_cols + col0) >> 2;
-        x_hi_w[q_widx] = hi_pack;
-        x_lo_w[q_widx] = lo_pack;
+        reinterpret_cast<G_PTR(uint32_t)>(vh->x_hi_va)[q_widx] = hi_pack;
+        reinterpret_cast<G_PTR(uint32_t)>(vh->x_lo_va)[q_widx] = lo_pack;
         if (lane == 0u) {
-            x_sc[static_cast<size_t>(tok) * n_kb + kb] = sc;
+            reinterpret_cast<G_PTR(float)>(vh->x_scale_va)[static_cast<size_t>(tok) * n_kb + kb] = sc;
         }
     }
 }
@@ -4530,13 +4527,13 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_gemm(
     uint32_t lane) {
     if (m_tokens == 0u) return;
     auto& smem = mega_smem<MaxM>();
-    const uint32_t n_classes = uniform_u32(vh->n_classes);
-    const uint32_t total_rt = uniform_u32(vh->total_padded >> 4);
-    const uint32_t tot_waves = uniform_u32(mega_ctas * static_cast<uint32_t>(kMegaWaves));
-    const uint32_t wave_s = uniform_u32(wave);
-    G_CPTR(Hix2VocabHeadClassDesc) classes = reinterpret_cast<G_CPTR(Hix2VocabHeadClassDesc)>(uniform_u64(vh->classes_va));
-    const uint32_t n_kb = uniform_u32(k_cols >> 7);
-    const uint32_t n_kt = uniform_u32(k_cols >> 4);
+    const uint32_t n_classes = vh->n_classes;
+    const uint32_t total_rt = vh->total_padded >> 4;
+    const uint32_t tot_waves = mega_ctas * static_cast<uint32_t>(kMegaWaves);
+    const uint32_t wave_s = hix2_readfirst_u32(wave);
+    G_CPTR(Hix2VocabHeadClassDesc) classes = reinterpret_cast<G_CPTR(Hix2VocabHeadClassDesc)>(vh->classes_va);
+    const uint32_t n_kb = k_cols >> 7;
+    const uint32_t n_kt = k_cols >> 4;
     const uint32_t lr = lane & 7u;
     const uint32_t lc = lane >> 3;
     const uint32_t dec_row = lane >> 1;
@@ -4545,32 +4542,29 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_gemm(
         return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(classes);
     };
 
-    for (uint32_t rt_global = uniform_u32(cta * static_cast<uint32_t>(kMegaWaves) + wave_s);
+    for (uint32_t rt_global = cta * static_cast<uint32_t>(kMegaWaves) + wave_s;
          rt_global < total_rt;
          rt_global += tot_waves) {
-        const uint32_t wrow_global = uniform_u32(rt_global << 4);
+        const uint32_t wrow_global = rt_global << 4;
         uint32_t cl_idx = 0u;
         for (uint32_t c = 0u; c < n_classes; ++c) {
-            const uint32_t soff = hix2_readfirst_u32(classes[c].stage_off);
-            const uint32_t rpad = hix2_readfirst_u32(classes[c].n_rows_padded);
+            const uint32_t soff = classes[c].stage_off;
+            const uint32_t rpad = classes[c].n_rows_padded;
             if (wrow_global >= soff && wrow_global < soff + rpad) {
                 cl_idx = c;
                 break;
             }
         }
         cl_idx = hix2_readfirst_u32(cl_idx);
-        const uint64_t cl_codes_va = uniform_u64(classes[cl_idx].codes_va);
-        const uint32_t cl_stage_off = hix2_readfirst_u32(classes[cl_idx].stage_off);
-        const uint32_t cl_n_words = hix2_readfirst_u32(classes[cl_idx].n_words);
-        const uint32_t cl_cid = hix2_readfirst_u32(classes[cl_idx].code_id);
-        const uint32_t local_row0 = uniform_u32(wrow_global - cl_stage_off);
-        const uint32_t local_rt = uniform_u32(local_row0 >> 4);
-        G_CPTR(uint32_t) codes_base = reinterpret_cast<G_CPTR(uint32_t)>(uniform_u64(
-            cl_codes_va + (static_cast<size_t>(local_rt) * n_kt * cl_n_words) * sizeof(uint32_t)));
-
-        uint32_t n_j = 1u;
-        asm volatile("" : "+v"(n_j));
-        n_j = hix2_readfirst_u32(n_j);
+        const uint64_t cl_codes_va = classes[cl_idx].codes_va;
+        const uint32_t cl_stage_off = classes[cl_idx].stage_off;
+        const uint32_t cl_n_words = classes[cl_idx].n_words;
+        const uint32_t cl_cid = classes[cl_idx].code_id;
+        const uint32_t local_row0 = wrow_global - cl_stage_off;
+        const uint32_t local_rt = local_row0 >> 4;
+        G_CPTR(uint32_t) codes_base = reinterpret_cast<G_CPTR(uint32_t)>(
+            cl_codes_va + (static_cast<size_t>(local_rt) * n_kt * cl_n_words) * sizeof(uint32_t));
+        const uint32_t n_j = (MaxM == 1u) ? 1u : ((m_tokens + 15u) >> 4);
 
         #pragma unroll
         for (uint32_t q = 0u; q < 8u; ++q) {
@@ -4594,14 +4588,14 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_gemm(
             __builtin_amdgcn_wave_barrier();
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
 
-            G_CPTR(int8_t) x_hi_base = reinterpret_cast<G_CPTR(int8_t)>(uniform_u64(vh->x_hi_va));
-            G_CPTR(int8_t) x_lo_base = reinterpret_cast<G_CPTR(int8_t)>(uniform_u64(vh->x_lo_va));
-            G_CPTR(float) x_sc_base = reinterpret_cast<G_CPTR(float)>(uniform_u64(vh->x_scale_va));
-            const uint32_t cl_blk_k = hix2_readfirst_u32(classes[cl_idx].blk_k);
+            G_CPTR(int8_t) x_hi_base = reinterpret_cast<G_CPTR(int8_t)>(vh->x_hi_va);
+            G_CPTR(int8_t) x_lo_base = reinterpret_cast<G_CPTR(int8_t)>(vh->x_lo_va);
+            G_CPTR(float) x_sc_base = reinterpret_cast<G_CPTR(float)>(vh->x_scale_va);
+            const uint32_t cl_blk_k = classes[cl_idx].blk_k;
             G_CPTR(uint16_t) blk_sc_base = (cl_blk_k > 0u)
-                ? reinterpret_cast<G_CPTR(uint16_t)>(uniform_u64(classes[cl_idx].blk_scale_va))
+                ? reinterpret_cast<G_CPTR(uint16_t)>(classes[cl_idx].blk_scale_va)
                 : nullptr;
-            const uint32_t n_blk = (cl_blk_k > 0u) ? uniform_u32(k_cols / cl_blk_k) : 0u;
+            const uint32_t n_blk = (cl_blk_k > 0u) ? (k_cols / cl_blk_k) : 0u;
 
             if constexpr (MaxM == 1u) {
                 if (lc == 0u) {
@@ -4738,9 +4732,9 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_gemm(
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
         }
 
-        G_CPTR(float) scales_base = reinterpret_cast<G_CPTR(float)>(uniform_u64(classes[cl_idx].scales_va));
-        G_CPTR(uint32_t) row_map = reinterpret_cast<G_CPTR(uint32_t)>(uniform_u64(vh->row_map_va));
-        G_PTR(float) out_f32 = reinterpret_cast<G_PTR(float)>(uniform_u64(logits_va));
+        G_CPTR(float) scales_base = reinterpret_cast<G_CPTR(float)>(classes[cl_idx].scales_va);
+        G_CPTR(uint32_t) row_map = reinterpret_cast<G_CPTR(uint32_t)>(vh->row_map_va);
+        G_PTR(float) out_f32 = reinterpret_cast<G_PTR(float)>(logits_va);
         if constexpr (MaxM == 1u) {
             if (lc == 0u) {
                 const float rs0 = scales_base[local_row0 + lr];
@@ -8581,37 +8575,35 @@ __device__ __forceinline__ void qwen4_megakernel_body(
         // 4. LM Head GEMV/GEMM + Optional Unrot + Softcap + Deterministic Argmax (+ P2P Argmax)
         {
             Q4_PHASE_WAVES;
-            bool handled_vh = false;
             if constexpr (!IS_TP && IS_V6) {
-                G_CPTR(StateT) st_vh = uniform_st_t<IsVerify>(state_va);
-                const uint64_t vh_va = uniform_u64(st_vh->vocab_head_va);
-                const uint64_t vh_logits_va = Traits::logits_va(st_vh);
-                if (vh_va != 0ull && vh_logits_va != 0ull) {
-                    handled_vh = true;
+                G_CPTR(StateT) st_vh = reinterpret_cast<G_CPTR(StateT)>(state_va);
+                if (st_vh->vocab_head_va != 0ull && Traits::logits_va(st_vh) != 0ull) {
                     {
-                        const uint32_t vh_m = IsVerify ? uniform_u32(s_loop.m_tokens) : 1u;
-                        G_CPTR(Hix2Qwen4VocabHeadDesc) vh = reinterpret_cast<G_CPTR(Hix2Qwen4VocabHeadDesc)>(vh_va);
+                        const uint32_t vh_m = IsVerify ? s_loop.m_tokens : 1u;
+                        G_CPTR(Hix2Qwen4VocabHeadDesc) vh =
+                            reinterpret_cast<G_CPTR(Hix2Qwen4VocabHeadDesc)>(st_vh->vocab_head_va);
                         qwen4_kir_vocab_head_quant_a16(
-                            vh, st_vh->final_h_va, vh_m, uniform_u32(st_vh->hidden_size),
-                            cta, uniform_u32(st_vh->mega_ctas), wave, lane);
+                            vh, st_vh->final_h_va, vh_m, st_vh->hidden_size,
+                            cta, st_vh->mega_ctas, wave, lane);
                     }
                     mega_grid_sync<true, true, false, IsVerify, IS_TP>(state_va, &s_loop.step_gen);
                     {
-                        G_CPTR(StateT) st_vh2 = uniform_st_t<IsVerify>(state_va);
-                        const uint32_t vh_m = IsVerify ? uniform_u32(s_loop.m_tokens) : 1u;
-                        G_CPTR(Hix2Qwen4VocabHeadDesc) vh = reinterpret_cast<G_CPTR(Hix2Qwen4VocabHeadDesc)>(uniform_u64(st_vh2->vocab_head_va));
+                        G_CPTR(StateT) st_vh2 = reinterpret_cast<G_CPTR(StateT)>(state_va);
+                        const uint32_t vh_m = IsVerify ? s_loop.m_tokens : 1u;
+                        G_CPTR(Hix2Qwen4VocabHeadDesc) vh =
+                            reinterpret_cast<G_CPTR(Hix2Qwen4VocabHeadDesc)>(st_vh2->vocab_head_va);
                         qwen4_kir_vocab_head_gemm<kBodyMaxM>(
-                            vh, Traits::logits_va(st_vh2), vh_m, uniform_u32(st_vh2->hidden_size),
-                            uniform_u32(st_vh2->vocab_size), cta, uniform_u32(st_vh2->mega_ctas), wave, lane);
+                            vh, Traits::logits_va(st_vh2), vh_m, st_vh2->hidden_size,
+                            st_vh2->vocab_size, cta, st_vh2->mega_ctas, wave, lane);
                     }
                     mega_grid_sync<true, false, false, IsVerify, IS_TP>(state_va, &s_loop.step_gen);
                     if (tid == 0u) {
                         s_loop.phase = 10u;
                         s_loop.run_gem = 0u;
                     }
+                    break;
                 }
             }
-            if (!handled_vh) {
             G_CPTR(StateT) st = uniform_st_t<IsVerify>(state_va);
             const uint32_t m_tokens = IsVerify ? uniform_u32(s_loop.m_tokens) : 1u;
             const uint32_t H = uniform_u32(st->hidden_size);
@@ -8848,7 +8840,6 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     s_loop.run_gem = 1u;
                 }
             }
-            } // end if (!handled_vh)
         }
         }
         break;
@@ -8864,12 +8855,14 @@ __device__ __forceinline__ void qwen4_megakernel_body(
             const uint32_t mega_ctas = uniform_u32(st->mega_ctas);
             const float softcap = s_loop.softcap;
             const uint64_t logits_va = Traits::logits_va(st);
-            const bool use_vh10 = (!IS_TP && IS_V6 && uniform_u64(st->vocab_head_va) != 0ull && logits_va != 0ull);
-            const uint32_t rot_out = use_vh10 ? 0u : qdesc_rot_out<IS_V6>(st->lm_head_descs_va);
+            const uint32_t rot_out =
+                (!IS_TP && IS_V6 && st->vocab_head_va != 0ull && logits_va != 0ull)
+                    ? 0u
+                    : qdesc_rot_out<IS_V6>(st->lm_head_descs_va);
             const bool do_sample = (!IsVerify && !IS_TP && s_loop.temperature > 0.0f && s_loop.top_k != 1u);
             const bool need_full = IsVerify ? (uniform_u32(s_loop.need_full_logits) != 0u) : do_sample;
 
-            if (!use_vh10 && rot_out > 1u) {
+            if (rot_out > 1u) {
                 qwen4_unrot128_rows(
                     logits_va, m_tokens, vocab_local, vocab_local,
                     qdesc_row_off<IS_V6>(st->lm_head_descs_va),
