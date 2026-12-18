@@ -2165,12 +2165,6 @@ pub fn submitRoutedMoeEx(
                 q_pipe,
             );
 
-            const ep_w: u32 = @max(@as(u32, 1), rk.w.sh.moe_ep_world);
-            const v6_grp_gy: u32 = if (is_ep)
-                @min(pairs, @max(@as(u32, 4), ((pairs + ep_w - 1) / ep_w) * 2))
-            else
-                @min(pairs, n_exp_local);
-
             const g13_args = abi.Hix2V5GemvA8GroupedArgs{
                 .x_i8_va = rk.scratch.x_i8.va,
                 .x_sc_va = rk.scratch.x_sc.va,
@@ -2189,7 +2183,7 @@ pub fn submitRoutedMoeEx(
                 try self.device.submitKernelEx(
                     rk.q,
                     rk.k.v6_gemv_a8_grouped,
-                    .{ (2 * inter + 15) / 16, v6_grp_gy, 1 },
+                    .{ (2 * inter + 15) / 16, pairs, 1 },
                     .{ w13_blk, 1, 1 },
                     0,
                     std.mem.asBytes(&g13_args),
@@ -2231,7 +2225,7 @@ pub fn submitRoutedMoeEx(
                 try self.device.submitKernelEx(
                     rk.q,
                     rk.k.v6_gemv_a8_grouped,
-                    .{ (H + 15) / 16, v6_grp_gy, 1 },
+                    .{ (H + 15) / 16, pairs, 1 },
                     .{ w2_blk, 1, 1 },
                     0,
                     std.mem.asBytes(&g2_args),
@@ -3121,8 +3115,9 @@ pub fn submitQsaAttnPrefillRes(
     const attn_scale_qsa: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
     const use_bm16: bool = (m_tokens >= 12) and (kv_res_va == 0);
     const gqa: u32 = if (h_kv > 0) h_q / h_kv else 0;
-    const is_rdna2_p1: bool = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000 and gqa > 0 and gqa <= 8);
-    const tile_q: u32 = if (use_bm16) (if (prefill_threads == 128) 16 else if (is_rdna2_p1) 8 else 8) else 4;
+    // RDNA2 p1 runs 1-pass (tile_q=8 for gqa<=4); gqa=6..8 (incl. Flash-Next gqa=8) routes to 2-pass bm16 (tile_q=8).
+    const is_rdna2_p1: bool = (self.device.gfxTarget(@intCast(rk.dev_idx)) < 110000 and gqa > 0 and gqa <= 4);
+    const tile_q: u32 = if (use_bm16) (if (prefill_threads == 128) 16 else 8) else 4;
     const gx: u32 = (m_tokens + tile_q - 1) / tile_q;
     const threads: u32 = if (use_bm16) (if (prefill_threads == 128) 512 else 256) else prefill_threads;
 

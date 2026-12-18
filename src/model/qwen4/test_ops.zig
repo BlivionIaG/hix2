@@ -1327,7 +1327,8 @@ fn testQsaSuite(
             .kv_res_va = 0,
         };
         const is_rdna3 = device.gfxTarget(0) >= 110000;
-        const bm16_tile_q: u32 = if (is_rdna3) 16 else 8;
+        const gqa_bm16: u32 = H_q / H_kv;
+        const bm16_tile_q: u32 = if (is_rdna3) 16 else (if (gqa_bm16 <= 4) 8 else 32 / gqa_bm16);
         const bm16_threads: u32 = if (is_rdna3) 512 else 256;
         const bm16_gx: u32 = (@as(u32, @intCast(M_tot)) + bm16_tile_q - 1) / bm16_tile_q;
         try device.submitKernel(q, k.qsa_attn_prefill_bm16_p1, .{ bm16_gx, H_kv, 1 }, .{ bm16_threads, 1, 1 }, 0, std.mem.asBytes(&bm16_att_args), sig);
