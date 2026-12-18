@@ -4455,6 +4455,7 @@ enum VerifySliceKind : int {
     kSliceLm = 3,
 };
 
+template <uint32_t MaxM>
 __device__ __forceinline__ void qwen4_kir_vocab_head_quant_a16(
     G_CPTR(Hix2Qwen4VocabHeadDesc) vh,
     uint64_t x_in_va,
@@ -4465,7 +4466,7 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_quant_a16(
     uint32_t wave,
     uint32_t lane) {
     const uint32_t n_kb = k_cols >> 7;
-    const uint32_t tot_blocks = m_tokens * n_kb;
+    const uint32_t tot_blocks = (MaxM == 1u) ? n_kb : (m_tokens * n_kb);
     const uint32_t tot_waves = mega_ctas * static_cast<uint32_t>(kMegaWaves);
     const uint32_t g_wave = cta * static_cast<uint32_t>(kMegaWaves) + wave;
     const uint32_t vh_flags = vh->flags;
@@ -4473,8 +4474,8 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_quant_a16(
     const uint32_t col_seed = vh->col_seed;
 
     for (uint32_t idx = g_wave; idx < tot_blocks; idx += tot_waves) {
-        const uint32_t tok = idx / n_kb;
-        const uint32_t kb = idx - tok * n_kb;
+        const uint32_t tok = (MaxM == 1u) ? 0u : (idx / n_kb);
+        const uint32_t kb = (MaxM == 1u) ? idx : (idx - tok * n_kb);
         const uint32_t col0 = (kb << 7) + (lane << 2);
         const size_t in_idx = static_cast<size_t>(tok) * k_cols + col0;
         const uint2 packed = *reinterpret_cast<G_CPTR(uint2)>(
@@ -4527,17 +4528,13 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_gemm(
     uint32_t lane) {
     if (m_tokens == 0u) return;
     auto& smem = mega_smem<MaxM>();
-    const uint32_t n_classes = vh->n_classes;
-    const uint32_t total_rt = vh->total_padded >> 4;
-    const uint32_t tot_waves = mega_ctas * static_cast<uint32_t>(kMegaWaves);
+    const uint32_t n_classes = uniform_u32(vh->n_classes);
+    const uint32_t total_rt = uniform_u32(vh->total_padded >> 4);
+    const uint32_t tot_waves = uniform_u32(mega_ctas * static_cast<uint32_t>(kMegaWaves));
     const uint32_t wave_s = hix2_readfirst_u32(wave);
-    G_CPTR(Hix2VocabHeadClassDesc) classes = reinterpret_cast<G_CPTR(Hix2VocabHeadClassDesc)>(vh->classes_va);
-    const uint32_t n_kb = k_cols >> 7;
-    const uint32_t n_kt = k_cols >> 4;
-    const uint32_t lr = lane & 7u;
-    const uint32_t lc = lane >> 3;
-    const uint32_t dec_row = lane >> 1;
-    const uint32_t dec_half = lane & 1u;
+    G_CPTR(Hix2VocabHeadClassDesc) classes = reinterpret_cast<G_CPTR(Hix2VocabHeadClassDesc)>(uniform_u64(vh->classes_va));
+    const uint32_t n_kb = uniform_u32(k_cols >> 7);
+    const uint32_t n_kt = uniform_u32(k_cols >> 4);
     auto dummy_desc_fn = [&]() __attribute__((always_inline)) -> G_CPTR(Hix2Hi2V6Desc) {
         return reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(classes);
     };
@@ -4545,26 +4542,28 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_gemm(
     for (uint32_t rt_global = cta * static_cast<uint32_t>(kMegaWaves) + wave_s;
          rt_global < total_rt;
          rt_global += tot_waves) {
-        const uint32_t wrow_global = rt_global << 4;
+        const uint32_t wrow_global = uniform_u32(rt_global << 4);
         uint32_t cl_idx = 0u;
         for (uint32_t c = 0u; c < n_classes; ++c) {
-            const uint32_t soff = classes[c].stage_off;
-            const uint32_t rpad = classes[c].n_rows_padded;
+            const uint32_t soff = hix2_readfirst_u32(classes[c].stage_off);
+            const uint32_t rpad = hix2_readfirst_u32(classes[c].n_rows_padded);
             if (wrow_global >= soff && wrow_global < soff + rpad) {
                 cl_idx = c;
                 break;
             }
         }
         cl_idx = hix2_readfirst_u32(cl_idx);
-        const uint64_t cl_codes_va = classes[cl_idx].codes_va;
-        const uint32_t cl_stage_off = classes[cl_idx].stage_off;
-        const uint32_t cl_n_words = classes[cl_idx].n_words;
-        const uint32_t cl_cid = classes[cl_idx].code_id;
-        const uint32_t local_row0 = wrow_global - cl_stage_off;
-        const uint32_t local_rt = local_row0 >> 4;
+        const uint64_t cl_codes_va = uniform_u64(classes[cl_idx].codes_va);
+        const uint32_t cl_stage_off = hix2_readfirst_u32(classes[cl_idx].stage_off);
+        const uint32_t cl_n_words = hix2_readfirst_u32(classes[cl_idx].n_words);
+        const uint32_t cl_cid = hix2_readfirst_u32(classes[cl_idx].code_id);
+        const uint32_t local_row0 = uniform_u32(wrow_global - cl_stage_off);
+        const uint32_t local_rt = uniform_u32(local_row0 >> 4);
         G_CPTR(uint32_t) codes_base = reinterpret_cast<G_CPTR(uint32_t)>(
             cl_codes_va + (static_cast<size_t>(local_rt) * n_kt * cl_n_words) * sizeof(uint32_t));
-        const uint32_t n_j = (MaxM == 1u) ? 1u : ((m_tokens + 15u) >> 4);
+        uint32_t n_j = 1u;
+        asm volatile("" : "+v"(n_j));
+        n_j = hix2_readfirst_u32(n_j);
 
         #pragma unroll
         for (uint32_t q = 0u; q < 8u; ++q) {
@@ -4573,12 +4572,14 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_gemm(
 
         #pragma nounroll
         for (uint32_t kb = 0u; kb < n_kb; ++kb) {
+            const uint32_t dec_row = lane >> 1;
+            const uint32_t dec_half = lane & 1u;
             #pragma nounroll
             for (uint32_t ks = 0u; ks < 8u; ++ks) {
                 const uint32_t kt = (kb << 3) + ks;
                 G_CPTR(uint32_t) tile_ptr = codes_base + static_cast<size_t>(kt) * cl_n_words;
                 uint32_t q0 = 0u, q1 = 0u;
-                hix2_v6_decode_tile_coop_w32_fn<true>(
+                hix2_v6_decode_tile_coop_w32_fn<true, true>(
                     dummy_desc_fn, false, tile_ptr, static_cast<int>(cl_cid), lane, q0, q1);
                 const uint32_t lds_off =
                     (dec_row << 7) + ((ks ^ (dec_row & 7u)) << 4) + (dec_half << 3);
@@ -4588,150 +4589,157 @@ __device__ __forceinline__ void qwen4_kir_vocab_head_gemm(
             __builtin_amdgcn_wave_barrier();
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
 
-            G_CPTR(int8_t) x_hi_base = reinterpret_cast<G_CPTR(int8_t)>(vh->x_hi_va);
-            G_CPTR(int8_t) x_lo_base = reinterpret_cast<G_CPTR(int8_t)>(vh->x_lo_va);
-            G_CPTR(float) x_sc_base = reinterpret_cast<G_CPTR(float)>(vh->x_scale_va);
-            const uint32_t cl_blk_k = classes[cl_idx].blk_k;
-            G_CPTR(uint16_t) blk_sc_base = (cl_blk_k > 0u)
-                ? reinterpret_cast<G_CPTR(uint16_t)>(classes[cl_idx].blk_scale_va)
-                : nullptr;
-            const uint32_t n_blk = (cl_blk_k > 0u) ? (k_cols / cl_blk_k) : 0u;
+            #pragma nounroll
+            for (uint32_t j = 0u; j < n_j; ++j) {
+                const uint32_t lr = lane & 7u;
+                const uint32_t lc = lane >> 3;
+                G_CPTR(int8_t) x_hi_base = reinterpret_cast<G_CPTR(int8_t)>(vh->x_hi_va);
+                G_CPTR(int8_t) x_lo_base = reinterpret_cast<G_CPTR(int8_t)>(vh->x_lo_va);
+                G_CPTR(float) x_sc_base = reinterpret_cast<G_CPTR(float)>(vh->x_scale_va);
+                const uint32_t cl_blk_k = hix2_readfirst_u32(classes[cl_idx].blk_k);
+                G_CPTR(uint16_t) blk_sc_base = (cl_blk_k > 0u)
+                    ? reinterpret_cast<G_CPTR(uint16_t)>(classes[cl_idx].blk_scale_va)
+                    : nullptr;
+                const uint32_t blk_sh = (cl_blk_k > 0u)
+                    ? static_cast<uint32_t>(__ffs(static_cast<int>(cl_blk_k)) - 1)
+                    : 0u;
+                const uint32_t n_blk = (cl_blk_k > 0u) ? (k_cols >> blk_sh) : 0u;
 
-            if constexpr (MaxM == 1u) {
-                if (lc == 0u) {
-                    int32_t raw0 = 0;
-                    int32_t raw1 = 0;
+                if constexpr (MaxM == 1u) {
+                    if (lc == 0u) {
+                        int32_t raw0 = 0;
+                        int32_t raw1 = 0;
+                        #pragma nounroll
+                        for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                            const uint32_t sw = (ks ^ lr) << 4;
+                            const uint32_t koff = (kb << 7) + (ks << 4);
+                            const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_hi_base + koff);
+                            {
+                                const uint4 w0 = *reinterpret_cast<const uint4*>(&smem.vh.s_w[wave_s][(lr << 7) + sw]);
+                                raw0 = hix2_v6_sdot4(w0.x, xv.x, raw0);
+                                raw0 = hix2_v6_sdot4(w0.y, xv.y, raw0);
+                                raw0 = hix2_v6_sdot4(w0.z, xv.z, raw0);
+                                raw0 = hix2_v6_sdot4(w0.w, xv.w, raw0);
+                            }
+                            {
+                                const uint4 w1 = *reinterpret_cast<const uint4*>(&smem.vh.s_w[wave_s][((lr + 8u) << 7) + sw]);
+                                raw1 = hix2_v6_sdot4(w1.x, xv.x, raw1);
+                                raw1 = hix2_v6_sdot4(w1.y, xv.y, raw1);
+                                raw1 = hix2_v6_sdot4(w1.z, xv.z, raw1);
+                                raw1 = hix2_v6_sdot4(w1.w, xv.w, raw1);
+                            }
+                        }
+                        raw0 <<= 7;
+                        raw1 <<= 7;
+                        #pragma nounroll
+                        for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                            const uint32_t sw = (ks ^ lr) << 4;
+                            const uint32_t koff = (kb << 7) + (ks << 4);
+                            const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_lo_base + koff);
+                            {
+                                const uint4 w0 = *reinterpret_cast<const uint4*>(&smem.vh.s_w[wave_s][(lr << 7) + sw]);
+                                raw0 = hix2_v6_sdot4(w0.x, xv.x, raw0);
+                                raw0 = hix2_v6_sdot4(w0.y, xv.y, raw0);
+                                raw0 = hix2_v6_sdot4(w0.z, xv.z, raw0);
+                                raw0 = hix2_v6_sdot4(w0.w, xv.w, raw0);
+                            }
+                            {
+                                const uint4 w1 = *reinterpret_cast<const uint4*>(&smem.vh.s_w[wave_s][((lr + 8u) << 7) + sw]);
+                                raw1 = hix2_v6_sdot4(w1.x, xv.x, raw1);
+                                raw1 = hix2_v6_sdot4(w1.y, xv.y, raw1);
+                                raw1 = hix2_v6_sdot4(w1.z, xv.z, raw1);
+                                raw1 = hix2_v6_sdot4(w1.w, xv.w, raw1);
+                            }
+                        }
+                        float bs0 = 1.0f, bs1 = 1.0f;
+                        if (cl_blk_k > 0u) {
+                            const uint32_t bi = (cl_blk_k == 128u) ? kb : ((kb << 7) >> blk_sh);
+                            bs0 = hix2_h_bits2f(blk_sc_base[static_cast<size_t>(local_row0 + lr) * n_blk + bi]);
+                            bs1 = hix2_h_bits2f(blk_sc_base[static_cast<size_t>(local_row0 + lr + 8u) * n_blk + bi]);
+                        }
+                        const float xs = x_sc_base[kb];
+                        smem.vh.s_acc[wave_s][0][0][lane] =
+                            fmaf(static_cast<float>(raw0), xs * bs0, smem.vh.s_acc[wave_s][0][0][lane]);
+                        smem.vh.s_acc[wave_s][0][4][lane] =
+                            fmaf(static_cast<float>(raw1), xs * bs1, smem.vh.s_acc[wave_s][0][4][lane]);
+                    }
+                } else {
+                    int32_t raw0[4] = {0, 0, 0, 0};
+                    int32_t raw1[4] = {0, 0, 0, 0};
                     #pragma nounroll
                     for (uint32_t ks = 0u; ks < 8u; ++ks) {
                         const uint32_t sw = (ks ^ lr) << 4;
+                        const uint4 w0 = *reinterpret_cast<const uint4*>(&smem.vh.s_w[wave_s][(lr << 7) + sw]);
+                        const uint4 w1 = *reinterpret_cast<const uint4*>(&smem.vh.s_w[wave_s][((lr + 8u) << 7) + sw]);
                         const uint32_t koff = (kb << 7) + (ks << 4);
-                        const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_hi_base + koff);
-                        {
-                            const uint4 w0 = *reinterpret_cast<const uint4*>(&smem.vh.s_w[wave_s][(lr << 7) + sw]);
-                            raw0 = hix2_v6_sdot4(w0.x, xv.x, raw0);
-                            raw0 = hix2_v6_sdot4(w0.y, xv.y, raw0);
-                            raw0 = hix2_v6_sdot4(w0.z, xv.z, raw0);
-                            raw0 = hix2_v6_sdot4(w0.w, xv.w, raw0);
-                        }
-                        {
-                            const uint4 w1 = *reinterpret_cast<const uint4*>(&smem.vh.s_w[wave_s][((lr + 8u) << 7) + sw]);
-                            raw1 = hix2_v6_sdot4(w1.x, xv.x, raw1);
-                            raw1 = hix2_v6_sdot4(w1.y, xv.y, raw1);
-                            raw1 = hix2_v6_sdot4(w1.z, xv.z, raw1);
-                            raw1 = hix2_v6_sdot4(w1.w, xv.w, raw1);
+                        #pragma unroll
+                        for (uint32_t q = 0u; q < 4u; ++q) {
+                            const uint32_t tj = (j << 4) + (lc << 2) + q;
+                            const uint32_t tok = (tj < m_tokens) ? tj : (m_tokens - 1u);
+                            const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(
+                                x_hi_base + static_cast<size_t>(tok) * k_cols + koff);
+                            raw0[q] = hix2_v6_sdot4(w0.x, xv.x, raw0[q]);
+                            raw0[q] = hix2_v6_sdot4(w0.y, xv.y, raw0[q]);
+                            raw0[q] = hix2_v6_sdot4(w0.z, xv.z, raw0[q]);
+                            raw0[q] = hix2_v6_sdot4(w0.w, xv.w, raw0[q]);
+                            raw1[q] = hix2_v6_sdot4(w1.x, xv.x, raw1[q]);
+                            raw1[q] = hix2_v6_sdot4(w1.y, xv.y, raw1[q]);
+                            raw1[q] = hix2_v6_sdot4(w1.z, xv.z, raw1[q]);
+                            raw1[q] = hix2_v6_sdot4(w1.w, xv.w, raw1[q]);
                         }
                     }
-                    raw0 <<= 7;
-                    raw1 <<= 7;
+                    #pragma unroll
+                    for (uint32_t q = 0u; q < 4u; ++q) {
+                        raw0[q] <<= 7;
+                        raw1[q] <<= 7;
+                    }
                     #pragma nounroll
                     for (uint32_t ks = 0u; ks < 8u; ++ks) {
                         const uint32_t sw = (ks ^ lr) << 4;
+                        const uint4 w0 = *reinterpret_cast<const uint4*>(&smem.vh.s_w[wave_s][(lr << 7) + sw]);
+                        const uint4 w1 = *reinterpret_cast<const uint4*>(&smem.vh.s_w[wave_s][((lr + 8u) << 7) + sw]);
                         const uint32_t koff = (kb << 7) + (ks << 4);
-                        const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(x_lo_base + koff);
-                        {
-                            const uint4 w0 = *reinterpret_cast<const uint4*>(&smem.vh.s_w[wave_s][(lr << 7) + sw]);
-                            raw0 = hix2_v6_sdot4(w0.x, xv.x, raw0);
-                            raw0 = hix2_v6_sdot4(w0.y, xv.y, raw0);
-                            raw0 = hix2_v6_sdot4(w0.z, xv.z, raw0);
-                            raw0 = hix2_v6_sdot4(w0.w, xv.w, raw0);
-                        }
-                        {
-                            const uint4 w1 = *reinterpret_cast<const uint4*>(&smem.vh.s_w[wave_s][((lr + 8u) << 7) + sw]);
-                            raw1 = hix2_v6_sdot4(w1.x, xv.x, raw1);
-                            raw1 = hix2_v6_sdot4(w1.y, xv.y, raw1);
-                            raw1 = hix2_v6_sdot4(w1.z, xv.z, raw1);
-                            raw1 = hix2_v6_sdot4(w1.w, xv.w, raw1);
+                        #pragma unroll
+                        for (uint32_t q = 0u; q < 4u; ++q) {
+                            const uint32_t tj = (j << 4) + (lc << 2) + q;
+                            const uint32_t tok = (tj < m_tokens) ? tj : (m_tokens - 1u);
+                            const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(
+                                x_lo_base + static_cast<size_t>(tok) * k_cols + koff);
+                            raw0[q] = hix2_v6_sdot4(w0.x, xv.x, raw0[q]);
+                            raw0[q] = hix2_v6_sdot4(w0.y, xv.y, raw0[q]);
+                            raw0[q] = hix2_v6_sdot4(w0.z, xv.z, raw0[q]);
+                            raw0[q] = hix2_v6_sdot4(w0.w, xv.w, raw0[q]);
+                            raw1[q] = hix2_v6_sdot4(w1.x, xv.x, raw1[q]);
+                            raw1[q] = hix2_v6_sdot4(w1.y, xv.y, raw1[q]);
+                            raw1[q] = hix2_v6_sdot4(w1.z, xv.z, raw1[q]);
+                            raw1[q] = hix2_v6_sdot4(w1.w, xv.w, raw1[q]);
                         }
                     }
                     float bs0 = 1.0f, bs1 = 1.0f;
                     if (cl_blk_k > 0u) {
-                        const uint32_t bi = (cl_blk_k == 128u) ? kb : ((kb << 7) / cl_blk_k);
+                        const uint32_t bi = (cl_blk_k == 128u) ? kb : ((kb << 7) >> blk_sh);
                         bs0 = hix2_h_bits2f(blk_sc_base[static_cast<size_t>(local_row0 + lr) * n_blk + bi]);
                         bs1 = hix2_h_bits2f(blk_sc_base[static_cast<size_t>(local_row0 + lr + 8u) * n_blk + bi]);
                     }
-                    const float xs = x_sc_base[kb];
-                    smem.vh.s_acc[wave_s][0][0][lane] =
-                        fmaf(static_cast<float>(raw0), xs * bs0, smem.vh.s_acc[wave_s][0][0][lane]);
-                    smem.vh.s_acc[wave_s][0][4][lane] =
-                        fmaf(static_cast<float>(raw1), xs * bs1, smem.vh.s_acc[wave_s][0][4][lane]);
-                }
-            } else {
-            #pragma nounroll
-            for (uint32_t j = 0u; j < n_j; ++j) {
-                int32_t raw0[4] = {0, 0, 0, 0};
-                int32_t raw1[4] = {0, 0, 0, 0};
-                #pragma nounroll
-                for (uint32_t ks = 0u; ks < 8u; ++ks) {
-                    const uint32_t sw = (ks ^ lr) << 4;
-                    const uint4 w0 = *reinterpret_cast<const uint4*>(&smem.vh.s_w[wave_s][(lr << 7) + sw]);
-                    const uint4 w1 = *reinterpret_cast<const uint4*>(&smem.vh.s_w[wave_s][((lr + 8u) << 7) + sw]);
-                    const uint32_t koff = (kb << 7) + (ks << 4);
                     #pragma unroll
                     for (uint32_t q = 0u; q < 4u; ++q) {
                         const uint32_t tj = (j << 4) + (lc << 2) + q;
                         const uint32_t tok = (tj < m_tokens) ? tj : (m_tokens - 1u);
-                        const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(
-                            x_hi_base + static_cast<size_t>(tok) * k_cols + koff);
-                        raw0[q] = hix2_v6_sdot4(w0.x, xv.x, raw0[q]);
-                        raw0[q] = hix2_v6_sdot4(w0.y, xv.y, raw0[q]);
-                        raw0[q] = hix2_v6_sdot4(w0.z, xv.z, raw0[q]);
-                        raw0[q] = hix2_v6_sdot4(w0.w, xv.w, raw0[q]);
-                        raw1[q] = hix2_v6_sdot4(w1.x, xv.x, raw1[q]);
-                        raw1[q] = hix2_v6_sdot4(w1.y, xv.y, raw1[q]);
-                        raw1[q] = hix2_v6_sdot4(w1.z, xv.z, raw1[q]);
-                        raw1[q] = hix2_v6_sdot4(w1.w, xv.w, raw1[q]);
+                        const float xs = x_sc_base[static_cast<size_t>(tok) * n_kb + kb];
+                        smem.vh.s_acc[wave_s][j][q][lane] =
+                            fmaf(static_cast<float>(raw0[q]), xs * bs0, smem.vh.s_acc[wave_s][j][q][lane]);
+                        smem.vh.s_acc[wave_s][j][4u + q][lane] =
+                            fmaf(static_cast<float>(raw1[q]), xs * bs1, smem.vh.s_acc[wave_s][j][4u + q][lane]);
                     }
                 }
-                #pragma unroll
-                for (uint32_t q = 0u; q < 4u; ++q) {
-                    raw0[q] <<= 7;
-                    raw1[q] <<= 7;
-                }
-                #pragma nounroll
-                for (uint32_t ks = 0u; ks < 8u; ++ks) {
-                    const uint32_t sw = (ks ^ lr) << 4;
-                    const uint4 w0 = *reinterpret_cast<const uint4*>(&smem.vh.s_w[wave_s][(lr << 7) + sw]);
-                    const uint4 w1 = *reinterpret_cast<const uint4*>(&smem.vh.s_w[wave_s][((lr + 8u) << 7) + sw]);
-                    const uint32_t koff = (kb << 7) + (ks << 4);
-                    #pragma unroll
-                    for (uint32_t q = 0u; q < 4u; ++q) {
-                        const uint32_t tj = (j << 4) + (lc << 2) + q;
-                        const uint32_t tok = (tj < m_tokens) ? tj : (m_tokens - 1u);
-                        const uint4 xv = *reinterpret_cast<G_CPTR(uint4)>(
-                            x_lo_base + static_cast<size_t>(tok) * k_cols + koff);
-                        raw0[q] = hix2_v6_sdot4(w0.x, xv.x, raw0[q]);
-                        raw0[q] = hix2_v6_sdot4(w0.y, xv.y, raw0[q]);
-                        raw0[q] = hix2_v6_sdot4(w0.z, xv.z, raw0[q]);
-                        raw0[q] = hix2_v6_sdot4(w0.w, xv.w, raw0[q]);
-                        raw1[q] = hix2_v6_sdot4(w1.x, xv.x, raw1[q]);
-                        raw1[q] = hix2_v6_sdot4(w1.y, xv.y, raw1[q]);
-                        raw1[q] = hix2_v6_sdot4(w1.z, xv.z, raw1[q]);
-                        raw1[q] = hix2_v6_sdot4(w1.w, xv.w, raw1[q]);
-                    }
-                }
-                float bs0 = 1.0f, bs1 = 1.0f;
-                if (cl_blk_k > 0u) {
-                    const uint32_t bi = (cl_blk_k == 128u) ? kb : ((kb << 7) / cl_blk_k);
-                    bs0 = hix2_h_bits2f(blk_sc_base[static_cast<size_t>(local_row0 + lr) * n_blk + bi]);
-                    bs1 = hix2_h_bits2f(blk_sc_base[static_cast<size_t>(local_row0 + lr + 8u) * n_blk + bi]);
-                }
-                #pragma unroll
-                for (uint32_t q = 0u; q < 4u; ++q) {
-                    const uint32_t tj = (j << 4) + (lc << 2) + q;
-                    const uint32_t tok = (tj < m_tokens) ? tj : (m_tokens - 1u);
-                    const float xs = x_sc_base[static_cast<size_t>(tok) * n_kb + kb];
-                    smem.vh.s_acc[wave_s][j][q][lane] =
-                        fmaf(static_cast<float>(raw0[q]), xs * bs0, smem.vh.s_acc[wave_s][j][q][lane]);
-                    smem.vh.s_acc[wave_s][j][4u + q][lane] =
-                        fmaf(static_cast<float>(raw1[q]), xs * bs1, smem.vh.s_acc[wave_s][j][4u + q][lane]);
-                }
-            }
             }
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
             __builtin_amdgcn_wave_barrier();
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
         }
 
+        const uint32_t lr = lane & 7u;
+        const uint32_t lc = lane >> 3;
         G_CPTR(float) scales_base = reinterpret_cast<G_CPTR(float)>(classes[cl_idx].scales_va);
         G_CPTR(uint32_t) row_map = reinterpret_cast<G_CPTR(uint32_t)>(vh->row_map_va);
         G_PTR(float) out_f32 = reinterpret_cast<G_PTR(float)>(logits_va);
@@ -8582,7 +8590,7 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                         const uint32_t vh_m = IsVerify ? s_loop.m_tokens : 1u;
                         G_CPTR(Hix2Qwen4VocabHeadDesc) vh =
                             reinterpret_cast<G_CPTR(Hix2Qwen4VocabHeadDesc)>(st_vh->vocab_head_va);
-                        qwen4_kir_vocab_head_quant_a16(
+                        qwen4_kir_vocab_head_quant_a16<kBodyMaxM>(
                             vh, st_vh->final_h_va, vh_m, st_vh->hidden_size,
                             cta, st_vh->mega_ctas, wave, lane);
                     }
