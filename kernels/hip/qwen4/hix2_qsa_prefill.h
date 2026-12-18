@@ -4616,26 +4616,37 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             const uint32_t slot_q = t_qk >> 4;
             const uint32_t kg_q = t_qk & 15u;
             const uint32_t half16_q = kg_q & 1u;
-            const uint32_t grp_q = kg_q >> 1;
             const uint32_t d_off_q = kg_q * 16u;
             const bool r0_ok = (slot_q * 2u < active_rows);
-            uint4 q_f16_00 = make_uint4(0u, 0u, 0u, 0u);
+            const bool r1_ok = (slot_q * 2u + 1u < active_rows);
             uint4 q_f16_01 = make_uint4(0u, 0u, 0u, 0u);
-            uint4 q_f16_10 = make_uint4(0u, 0u, 0u, 0u);
             uint4 q_f16_11 = make_uint4(0u, 0u, 0u, 0u);
             if (r0_ok) {
                 G_CPTR(uint16_t) q_ptr_base = reinterpret_cast<G_CPTR(uint16_t)>(pm.q_va);
                 const uint32_t pk0 = tqg_packed & 1023u;
                 G_CPTR(uint4) qp0 = reinterpret_cast<G_CPTR(uint4)>(
                     q_ptr_base + (static_cast<uint64_t>(pm.t0 + (pk0 >> 3)) * pm.num_q_heads + (pm.kh * gqa + (pk0 & 7u))) * kD + d_off_q);
-                q_f16_00 = qp0[0];
+                const uint4 q0_u0 = qp0[0];
                 q_f16_01 = qp0[1];
-                if (slot_q * 2u + 1u < active_rows) {
+                const uint32_t idx0 = (slot_q * 2u) * 2u + (kg_q >> 3);
+                if ((kg_q & 4u) == 0u) {
+                    *reinterpret_cast<uint4*>(&sKV.sP_pair[idx0].hi[(kg_q & 3u) * 8u]) = q0_u0;
+                } else {
+                    *reinterpret_cast<uint4*>(&sKV.sP_pair[idx0].lo[(kg_q & 3u) * 8u]) = q0_u0;
+                }
+                const uint4 q1_u0 = [&]() {
+                    if (!r1_ok) return make_uint4(0u, 0u, 0u, 0u);
                     const uint32_t pk1 = (tqg_packed >> 10) & 1023u;
                     G_CPTR(uint4) qp1 = reinterpret_cast<G_CPTR(uint4)>(
                         q_ptr_base + (static_cast<uint64_t>(pm.t0 + (pk1 >> 3)) * pm.num_q_heads + (pm.kh * gqa + (pk1 & 7u))) * kD + d_off_q);
-                    q_f16_10 = qp1[0];
                     q_f16_11 = qp1[1];
+                    return qp1[0];
+                }();
+                const uint32_t idx1 = (slot_q * 2u + 1u) * 2u + (kg_q >> 3);
+                if ((kg_q & 4u) == 0u) {
+                    *reinterpret_cast<uint4*>(&sKV.sP_pair[idx1].hi[(kg_q & 3u) * 8u]) = q1_u0;
+                } else {
+                    *reinterpret_cast<uint4*>(&sKV.sP_pair[idx1].lo[(kg_q & 3u) * 8u]) = q1_u0;
                 }
             }
             G_CPTR(uint8_t) kv_bytes = reinterpret_cast<G_CPTR(uint8_t)>(pm.kv_pool_va);
@@ -4662,8 +4673,19 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                         float d1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
                         #pragma nounroll
                         for (uint32_t u = 0u; u < 2u; ++u) {
-                            const uint4 qv0 = (u == 0u) ? q_f16_00 : q_f16_01;
-                            const uint4 qv1 = (u == 0u) ? q_f16_10 : q_f16_11;
+                            uint4 qv0 = q_f16_01;
+                            uint4 qv1 = q_f16_11;
+                            if (u == 0u) {
+                                const uint32_t idx0 = (slot_q * 2u) * 2u + (kg_q >> 3);
+                                const uint32_t idx1 = (slot_q * 2u + 1u) * 2u + (kg_q >> 3);
+                                if ((kg_q & 4u) == 0u) {
+                                    qv0 = *reinterpret_cast<const uint4*>(&sKV.sP_pair[idx0].hi[(kg_q & 3u) * 8u]);
+                                    qv1 = *reinterpret_cast<const uint4*>(&sKV.sP_pair[idx1].hi[(kg_q & 3u) * 8u]);
+                                } else {
+                                    qv0 = *reinterpret_cast<const uint4*>(&sKV.sP_pair[idx0].lo[(kg_q & 3u) * 8u]);
+                                    qv1 = *reinterpret_cast<const uint4*>(&sKV.sP_pair[idx1].lo[(kg_q & 3u) * 8u]);
+                                }
+                            }
                             uint4 kv_cur = *reinterpret_cast<const uint4*>(
                                 &sKV.sK_half[(kb * 8u) * kKStride + d_off_q + u * 8u]);
                             #pragma unroll
@@ -4692,6 +4714,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                             const float oth_d = (half16_q == 0u) ? d1[j] : d0[j];
                             dg[j] = my_d + hix2_qsa_dpp_row_xor_f32<1>(oth_d);
                         }
+                        const uint32_t grp_q = kg_q >> 1;
                         float h4[4];
                         #pragma unroll
                         for (uint32_t j = 0u; j < 4u; ++j) {
@@ -5145,10 +5168,10 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
         const uint32_t slot_e = t_ep >> 4;
         const uint32_t kg_e = t_ep & 15u;
         const uint32_t half16_e = kg_e & 1u;
-        const uint32_t d_off_e = kg_e * 16u;
         if (slot_e * 2u < active_rows) {
             const float m_other = hix2_qsa_dpp_row_xor_f32<1>(m_mine);
             const float l_other = hix2_qsa_dpp_row_xor_f32<1>(l_mine);
+            const uint32_t d_off_e = kg_e * 16u;
             #pragma unroll
             for (uint32_t p = 0u; p < 2u; ++p) {
                 const uint32_t rr = slot_e * 2u + p;
