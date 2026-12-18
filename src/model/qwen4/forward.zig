@@ -99,17 +99,19 @@ fn archIdFromGfxTarget(gfx_target: u32) arch_spec.ArchId {
     return if (gfx_target >= 110000) .gfx1100 else .gfx1030;
 }
 
-fn supportsV6Bn128(d0: *const abi.Hix2Hi2V6Desc, is_rdna2: bool) bool {
-    if (!is_rdna2) return false;
+const V6Bn128Support = enum { none, bm32_only, all };
+
+fn v6Bn128Support(d0: *const abi.Hix2Hi2V6Desc, is_rdna2: bool) V6Bn128Support {
+    if (!is_rdna2) return .none;
     const bk = d0.blk_k;
-    if (!(bk == 0 or (bk >= 128 and (bk & 127) == 0))) return false;
-    if (d0.r_total < 128 or (d0.r_total & 127) != 0) return false;
+    if (!(bk == 0 or (bk >= 128 and (bk & 127) == 0))) return .none;
+    if (d0.r_total < 128 or (d0.r_total & 127) != 0) return .none;
     const is_soa = (d0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
-    if (!is_soa) return true;
+    if (!is_soa) return .all;
     return switch (d0.uniform_cid) {
-        23, 9 => true,
-        18, 20 => (d0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0,
-        else => false,
+        23, 9 => .all,
+        18, 20 => if ((d0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0) .bm32_only else .none,
+        else => .none,
     };
 }
 
@@ -171,8 +173,11 @@ fn selectV6Bn128Kernel(
     sk: u32,
     is_rdna2: bool,
 ) ?struct { kern: hal.KernelDesc, nt: u32 } {
-    if (sk != 1 or !supportsV6Bn128(d0, is_rdna2)) return null;
+    if (sk != 1) return null;
+    const supp = v6Bn128Support(d0, is_rdna2);
+    if (supp == .none) return null;
     if (bm != 64 and bm != 32) return null;
+    if (bm == 64 and supp == .bm32_only) return null;
     const is_soa = (d0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
     const nt: u32 = if (bm == 64) 256 else 128;
     if (!is_soa) {
@@ -181,7 +186,7 @@ fn selectV6Bn128Kernel(
     return switch (d0.uniform_cid) {
         23 => .{ .kern = if (bm == 64) ks.v6_gemm_a8_bm64_bn128_plain8 else ks.v6_gemm_a8_bm32_bn128_plain8, .nt = nt },
         9 => .{ .kern = if (bm == 64) ks.v6_gemm_a8_bm64_bn128_cid9 else ks.v6_gemm_a8_bm32_bn128_cid9, .nt = nt },
-        18, 20 => .{ .kern = if (bm == 64) ks.v6_gemm_a8_bm64_bn128 else ks.v6_gemm_a8_bm32_bn128, .nt = nt },
+        18, 20 => if (bm == 32) .{ .kern = ks.v6_gemm_a8_bm32_bn128, .nt = 128 } else null,
         else => null,
     };
 }
@@ -194,31 +199,33 @@ fn chooseDenseGemmConfig(
     cu_count: u32,
     max_partial_elems: usize,
     gfx_target: u32,
-    v6_bn128_eligible: bool,
+    v6_bn128_support: V6Bn128Support,
 ) DenseGemmCfg {
     const eff_cu: u32 = if (cu_count > 0) cu_count else arch_spec.specFor(archIdFromGfxTarget(gfx_target)).default_cus;
     if (m_tokens <= 16) {
         const p16 = chooseDenseGemmTilePlan(kind, 16, m_tokens, r_total, k_cols, eff_cu, max_partial_elems, gfx_target, false);
         return .{ .bm = 16, .sk = p16.split_k };
     }
-    const use_bn128 = (kind == .v6 and v6_bn128_eligible);
+    const use_bn128_64 = (kind == .v6 and v6_bn128_support == .all);
+    const use_bn128_32 = (kind == .v6 and v6_bn128_support != .none);
     if (m_tokens >= 48) {
         const tile_bn64: u32 = switch (kind) {
             .v5 => 256,
-            .v6 => if (use_bn128) 128 else 64,
+            .v6 => if (use_bn128_64) 128 else 64,
         };
         const gx64 = (m_tokens + 63) / 64;
         const gy64 = (r_total + tile_bn64 - 1) / tile_bn64;
         const ctas64 = gx64 * gy64;
-        const p64 = chooseDenseGemmTilePlan(kind, 64, m_tokens, r_total, k_cols, eff_cu, max_partial_elems, gfx_target, use_bn128);
-        if (use_bn128) {
-            // Model BN=128 accurately: only take bm=64+bn128 when (r_total+127)/128 fills >= eff_cu;
-            // otherwise check bm=32+bn128 before splitting K on bn64.
-            if (ctas64 >= eff_cu and p64.split_k == 1) {
-                return .{ .bm = 64, .sk = 1 };
-            }
+        const p64 = chooseDenseGemmTilePlan(kind, 64, m_tokens, r_total, k_cols, eff_cu, max_partial_elems, gfx_target, use_bn128_64);
+        if (use_bn128_64 and ctas64 >= eff_cu and p64.split_k == 1) {
+            return .{ .bm = 64, .sk = 1 };
+        }
+        if (use_bn128_32 and (use_bn128_64 or ctas64 < eff_cu)) {
+            // Model BN=128 accurately: when bm=64 doesn't fill CUs (or lacks BN=128, e.g. SoA cid18/20),
+            // check bm=32+bn128 before splitting K on bn64.
             const gx32 = (m_tokens + 31) / 32;
-            const ctas32_128 = gx32 * gy64;
+            const gy32_128 = (r_total + 127) / 128;
+            const ctas32_128 = gx32 * gy32_128;
             if (ctas32_128 >= eff_cu) {
                 const p32_128 = chooseDenseGemmTilePlan(kind, 32, m_tokens, r_total, k_cols, eff_cu, max_partial_elems, gfx_target, true);
                 if (p32_128.split_k == 1) {
@@ -234,7 +241,7 @@ fn chooseDenseGemmConfig(
             return .{ .bm = 64, .sk = p64.split_k };
         }
     }
-    const p32 = chooseDenseGemmTilePlan(kind, 32, m_tokens, r_total, k_cols, eff_cu, max_partial_elems, gfx_target, use_bn128);
+    const p32 = chooseDenseGemmTilePlan(kind, 32, m_tokens, r_total, k_cols, eff_cu, max_partial_elems, gfx_target, use_bn128_32);
     return .{ .bm = 32, .sk = p32.split_k };
 }
 
@@ -253,7 +260,7 @@ fn v5DenseUsesSplitK(device: hal.DeviceHAL, dev_idx: u32, vh: types.V5WeightHand
         deviceCuCount(device, dev_idx),
         hi2_v5.V5_SPLITK_MAX_ELEMS,
         device.gfxTarget(dev_idx),
-        false,
+        .none,
     );
     return cfg.sk > 1;
 }
@@ -1092,8 +1099,8 @@ pub fn submitV5DenseMatmulGroup(
                 }
             } else {
                 const is_rdna2 = (gfx_target < 110000);
-                const v6_bn128_ok = supportsV6Bn128(&op.vh.v6_desc0, is_rdna2);
-                const v6_cfg = chooseDenseGemmConfig(.v6, m_tokens, d0.r_total, d0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS, gfx_target, v6_bn128_ok);
+                const v6_bn128_supp = v6Bn128Support(&op.vh.v6_desc0, is_rdna2);
+                const v6_cfg = chooseDenseGemmConfig(.v6, m_tokens, d0.r_total, d0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS, gfx_target, v6_bn128_supp);
                 const bm: u32 = v6_cfg.bm;
                 const sk: u32 = v6_cfg.sk;
                 sks[i] = sk;
@@ -1145,7 +1152,7 @@ pub fn submitV5DenseMatmulGroup(
         const cfg: DenseGemmCfg = if (m_tokens <= 4)
             .{ .bm = 1, .sk = chooseV5GemvSplitK(m_tokens, d0.r_total, d0.k_cols) }
         else
-            chooseDenseGemmConfig(.v5, m_tokens, d0.r_total, d0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS, self.device.gfxTarget(@intCast(rk.dev_idx)), false);
+            chooseDenseGemmConfig(.v5, m_tokens, d0.r_total, d0.k_cols, cu_count, hi2_v5.V5_SPLITK_MAX_ELEMS, self.device.gfxTarget(@intCast(rk.dev_idx)), .none);
         const sk: u32 = cfg.sk;
         sks[i] = sk;
         if (sk > 1) any_splitk = true;
@@ -9093,19 +9100,24 @@ test "chooseDenseGemmConfig models BN128 CTA count and arch_spec split-K + SLC" 
     const gfx1030_target = hal.parseGfxTarget("gfx1030");
     // m=128, r=4096 on 72 CUs: BN=128 gives 2 * 32 = 64 < 72 CTAs for bm=64,
     // so chooser drops to bm=32 where BN=128 gives 4 * 32 = 128 >= 72 CTAs (sk=1).
-    const cfg_m128 = chooseDenseGemmConfig(.v6, 128, 4096, 4096, 72, hi2_v5.V5_SPLITK_MAX_ELEMS, gfx1030_target, true);
+    const cfg_m128 = chooseDenseGemmConfig(.v6, 128, 4096, 4096, 72, hi2_v5.V5_SPLITK_MAX_ELEMS, gfx1030_target, .all);
     try std.testing.expectEqual(@as(u32, 32), cfg_m128.bm);
     try std.testing.expectEqual(@as(u32, 1), cfg_m128.sk);
 
     // m=64, r=8192 on 72 CUs: bm=64 + BN=128 gives 64 < 72, so drops to bm=32 (128 >= 72, sk=1).
-    const cfg_m64_8k = chooseDenseGemmConfig(.v6, 64, 8192, 4096, 72, hi2_v5.V5_SPLITK_MAX_ELEMS, gfx1030_target, true);
+    const cfg_m64_8k = chooseDenseGemmConfig(.v6, 64, 8192, 4096, 72, hi2_v5.V5_SPLITK_MAX_ELEMS, gfx1030_target, .all);
     try std.testing.expectEqual(@as(u32, 32), cfg_m64_8k.bm);
     try std.testing.expectEqual(@as(u32, 1), cfg_m64_8k.sk);
 
     // m=512, r=4096 on 72 CUs: bm=64 + BN=128 gives 8 * 32 = 256 >= 72, keeps bm=64, sk=1.
-    const cfg_m512 = chooseDenseGemmConfig(.v6, 512, 4096, 4096, 72, hi2_v5.V5_SPLITK_MAX_ELEMS, gfx1030_target, true);
+    const cfg_m512 = chooseDenseGemmConfig(.v6, 512, 4096, 4096, 72, hi2_v5.V5_SPLITK_MAX_ELEMS, gfx1030_target, .all);
     try std.testing.expectEqual(@as(u32, 64), cfg_m512.bm);
     try std.testing.expectEqual(@as(u32, 1), cfg_m512.sk);
+
+    // SoA cid18/20 supports BN=128 only at bm=32 (.bm32_only): m=128 keeps bm=64 on BN=64 (128 >= 72 CTAs).
+    const cfg_soa_m128 = chooseDenseGemmConfig(.v6, 128, 4096, 4096, 72, hi2_v5.V5_SPLITK_MAX_ELEMS, gfx1030_target, .bm32_only);
+    try std.testing.expectEqual(@as(u32, 64), cfg_soa_m128.bm);
+    try std.testing.expectEqual(@as(u32, 1), cfg_soa_m128.sk);
 
     // Huge cold decode weight (> 96 MiB on 128 MiB L3) sets use_slc in the underlying GEMV plan
     // (dense v5/v6 GEMM kernels use Hix2V5GemmArgs.split_k rather than a separate runtime use_slc flag).
@@ -9113,7 +9125,7 @@ test "chooseDenseGemmConfig models BN128 CTA count and arch_spec split-K + SLC" 
     try std.testing.expect(cold_plan.use_slc);
 }
 
-test "selectV6Bn128Kernel routes SoA uniform cid18/20 without CB3" {
+test "selectV6Bn128Kernel routes SoA uniform cid18/20 without CB3 strictly to bm32_bn128" {
     const dummy_k = struct {
         fn make(id: u64) hal.KernelDesc {
             return .{
@@ -9139,23 +9151,32 @@ test "selectV6Bn128Kernel routes SoA uniform cid18/20 without CB3" {
     d.flags = abi.HIX2_HI2V6_FLAG_SOA;
     d.uniform_cid = 20;
 
-    const k64 = selectV6Bn128Kernel(&ks, &d, 64, 1, true).?;
-    try std.testing.expectEqual(@as(u64, 101), k64.kern.symbol_ptr);
-    try std.testing.expectEqual(@as(u32, 256), k64.nt);
+    // SoA cid20 must NEVER dispatch bm64_bn128; only bm32_bn128 supports SoA cid18/20.
+    try std.testing.expect(selectV6Bn128Kernel(&ks, &d, 64, 1, true) == null);
+    const k32_20 = selectV6Bn128Kernel(&ks, &d, 32, 1, true).?;
+    try std.testing.expectEqual(@as(u64, 102), k32_20.kern.symbol_ptr);
+    try std.testing.expectEqual(@as(u32, 128), k32_20.nt);
 
     d.uniform_cid = 18;
-    const k32 = selectV6Bn128Kernel(&ks, &d, 32, 1, true).?;
-    try std.testing.expectEqual(@as(u64, 102), k32.kern.symbol_ptr);
-    try std.testing.expectEqual(@as(u32, 128), k32.nt);
+    try std.testing.expect(selectV6Bn128Kernel(&ks, &d, 64, 1, true) == null);
+    const k32_18 = selectV6Bn128Kernel(&ks, &d, 32, 1, true).?;
+    try std.testing.expectEqual(@as(u64, 102), k32_18.kern.symbol_ptr);
+    try std.testing.expectEqual(@as(u32, 128), k32_18.nt);
+
+    // Non-SoA cid18/20 still routes to bm64_bn128 and bm32_bn128.
+    d.flags = 0;
+    const k64_nonsoa = selectV6Bn128Kernel(&ks, &d, 64, 1, true).?;
+    try std.testing.expectEqual(@as(u64, 101), k64_nonsoa.kern.symbol_ptr);
+    try std.testing.expectEqual(@as(u32, 256), k64_nonsoa.nt);
 
     // CB3 on cid18 SoA falls back cleanly to non-bn128 template.
     d.flags = abi.HIX2_HI2V6_FLAG_SOA | abi.HIX2_HI2V6_FLAG_HAS_CB3;
-    try std.testing.expect(selectV6Bn128Kernel(&ks, &d, 64, 1, true) == null);
+    try std.testing.expect(selectV6Bn128Kernel(&ks, &d, 32, 1, true) == null);
 
     // RDNA3 or split-K skips RDNA2 bn128 path.
     d.flags = abi.HIX2_HI2V6_FLAG_SOA;
-    try std.testing.expect(selectV6Bn128Kernel(&ks, &d, 64, 1, false) == null);
-    try std.testing.expect(selectV6Bn128Kernel(&ks, &d, 64, 2, true) == null);
+    try std.testing.expect(selectV6Bn128Kernel(&ks, &d, 32, 1, false) == null);
+    try std.testing.expect(selectV6Bn128Kernel(&ks, &d, 32, 2, true) == null);
 }
 
 fn hostCoarsePrunedTopk(
