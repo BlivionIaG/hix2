@@ -1139,8 +1139,8 @@ pub const RadixTree = struct {
     ) usize {
         std.debug.assert(self.tracked_len == 1);
         var freed: usize = 0;
-        const tails = [_]u32{ self.prob_tail, self.prot_tail };
         while (freed < target_blocks) {
+            const tails = [_]u32{ self.prob_tail, self.prot_tail };
             var ev_id_opt: ?u32 = null;
             for (tails) |start| {
                 var cur = start;

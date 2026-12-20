@@ -2098,7 +2098,7 @@ fn runSyntheticEngineAndTpTest(
                 eng_p: *engine_mod.Mistral5Engine,
                 alloc: std.mem.Allocator,
                 toks_in: []const u32,
-                max_t: usize,
+                max_t: u32,
                 out_toks: *std.ArrayList(u32),
             ) !usize {
                 const rid = try eng_p.enqueue(toks_in, &.{}, .{ .max_tokens = max_t, .temperature = 0.0 }, null);
