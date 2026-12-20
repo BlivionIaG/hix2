@@ -619,12 +619,21 @@ fn testDsaSparseIdxAndMqa(c: Ctx, out: anytype) !void {
         std.sort.pdq(f64, sorted, {}, std.sort.desc(f64));
         const kth_thresh = sorted[topk - 1];
         const ids = got_tk[mi * topk ..][0..topk];
+        const seen = try c.allocator.alloc(bool, q_abs + 1);
+        defer c.allocator.free(seen);
+        @memset(seen, false);
         for (ids) |id| {
             if (id < 0 or id > q_abs) {
                 try out.print("[FAIL] mistral5_dsa_idx_topk: invalid id={d} at m={d}\n", .{ id, mi });
                 return error.VerificationFailed;
             }
-            const sc = cpu_scores[@intCast(id)];
+            const uid: usize = @intCast(id);
+            if (seen[uid]) {
+                try out.print("[FAIL] mistral5_dsa_idx_topk: duplicate id={d} at m={d}\n", .{ id, mi });
+                return error.VerificationFailed;
+            }
+            seen[uid] = true;
+            const sc = cpu_scores[uid];
             if (sc + 1e-3 < kth_thresh) {
                 try out.print("[FAIL] mistral5_dsa_idx_topk: id={d} score={d:.6} < kth={d:.6}\n", .{ id, sc, kth_thresh });
                 return error.VerificationFailed;
@@ -717,11 +726,20 @@ fn testDsaSparseIdxAndMqa(c: Ctx, out: anytype) !void {
             std.sort.pdq(f64, sorted, {}, std.sort.desc(f64));
             const kth = sorted[T_TOPK - 1];
             const ids = t_got[mi * T_TOPK ..][0..T_TOPK];
+            const seen = try c.allocator.alloc(bool, q_abs + 1);
+            defer c.allocator.free(seen);
+            @memset(seen, false);
             for (ids) |id| {
-                if (id < 0 or id > q_abs or csc[@intCast(id)] + 2e-3 < kth) {
+                if (id < 0 or id > q_abs) {
                     try out.print("[FAIL] mistral5_dsa_idx_tiled: mi={d} id={d} kth={d:.5}\n", .{ mi, id, kth });
                     return error.VerificationFailed;
                 }
+                const uid: usize = @intCast(id);
+                if (seen[uid] or csc[uid] + 2e-3 < kth) {
+                    try out.print("[FAIL] mistral5_dsa_idx_tiled: mi={d} id={d} kth={d:.5}\n", .{ mi, id, kth });
+                    return error.VerificationFailed;
+                }
+                seen[uid] = true;
             }
         }
         try out.print("[PASS] mistral5_dsa_idx_tiled_topk2048: m={d} ctx={d}\n", .{ T_M, T_CTX });

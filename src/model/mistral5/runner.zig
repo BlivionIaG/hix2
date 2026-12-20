@@ -874,7 +874,7 @@ pub const Runner = struct {
             const moe = if (is_mtp) rk.w.mtp.?.moe else rk.w.blocks[block_idx].moe.?;
             // 1) Shared expert on ffn_in: w1 -> clampedReLU^2 -> w2
             try self.submitMat(rk, moe.shared_w1, ffn_in_va[ri], rk.scratch.ffn_h.va, m_tokens, 0, false);
-            const can_fuse_sh = (rk.w.quant_mode == .hi2_v6) and
+            const can_fuse_sh = (moe.shared_w2 == .hi2v6) and
                 (moe.shared_inter_local >= 128) and (moe.shared_inter_local <= 3072) and ((moe.shared_inter_local & 127) == 0);
             if (can_fuse_sh) {
                 const fq_sh = abi.Hix2FwhtQuantI8Args{
@@ -1001,8 +1001,12 @@ pub const Runner = struct {
                         try self.submitKernel(rk, rk.k.v6_gemv_a8_grouped.?, .{ (eb.w2_rows + 15) / 16, pairs, 1 }, .{ w2_blk, 1, 1 }, &g2);
                     } else {
                         const use_cid18_bn128 = rk.is_rdna2 and rk.k.v6_gemm_a8_bm64_bn128_cid18 != null and
-                            (eb.w1_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and eb.w1_desc0.uniform_cid == 18 and
-                            (eb.w2_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and eb.w2_desc0.uniform_cid == 18 and
+                            (eb.w1_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
+                            (eb.w1_desc0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0 and
+                            eb.w1_desc0.uniform_cid == 18 and
+                            (eb.w2_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
+                            (eb.w2_desc0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0 and
+                            eb.w2_desc0.uniform_cid == 18 and
                             eb.w1_rows_local >= 128 and (eb.w1_rows_local & 127) == 0 and
                             eb.w2_rows >= 128 and (eb.w2_rows & 127) == 0 and
                             m_tokens >= 512;

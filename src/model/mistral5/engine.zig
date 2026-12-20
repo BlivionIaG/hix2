@@ -431,6 +431,9 @@ pub const Mistral5Engine = struct {
         const seqs = [_]*types.SeqSlot{&sl.seq};
         const tps = [_][]const u32{&pair};
 
+        const t0_ns: u64 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
+        if (self.prof) |p| p.beginKernelTraceStep();
+        errdefer if (self.prof) |p| p.endKernelTraceStep(self.rn.ranks[0].dev_idx, false);
         try self.rn.forwardTokens(&seqs, &tps, true, true, &capture_sink);
 
         var targets: [2]u32 = undefined;
@@ -469,6 +472,10 @@ pub const Mistral5Engine = struct {
                 sl.has_draft = true;
             }
         }
+        if (self.prof) |p| {
+            p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
+            p.recordStepEx(prof_mod.nowMonotonicNs() -| t0_ns, 0, 1, 0, 0, false, capture_sink.replayed, false, 0);
+        }
     }
 
     fn runDecodeBatch(self: *Mistral5Engine, dec: []const *Slot) !void {
@@ -493,6 +500,9 @@ pub const Mistral5Engine = struct {
             }
         }
 
+        const t0_ns: u64 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
+        if (self.prof) |p| p.beginKernelTraceStep();
+        errdefer if (self.prof) |p| p.endKernelTraceStep(self.rn.ranks[0].dev_idx, false);
         try self.rn.forwardTokens(seq_ptrs[0..n], tok_slices[0..n], true, true, &capture_sink);
 
         var out_toks: [max_batch_slots]u32 = @splat(0);
@@ -502,6 +512,10 @@ pub const Mistral5Engine = struct {
             for (dec, 0..) |sl, i| {
                 out_toks[i] = try self.sampleSingleRow(sl, @intCast(i));
             }
+        }
+        if (self.prof) |p| {
+            p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
+            p.recordStepEx(prof_mod.nowMonotonicNs() -| t0_ns, 0, n, 0, 0, false, capture_sink.replayed, false, 0);
         }
         self.total_decode_steps += 1;
 

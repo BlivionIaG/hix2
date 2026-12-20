@@ -1,5 +1,5 @@
 //! Standalone single-kernel microbench suite for Mistral-5-Nano (`TP=4` per-GPU prefill shapes).
-//! Usage: `hix2 bench mistral5-kernels --gpus 0 [--iters 15]`
+//! Usage: `hix2 bench mistral5-kernels --gpus 1 [--iters 15]`
 const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
@@ -408,7 +408,17 @@ pub fn runBenchMistral5Kernels(
         const z_d = try arena.alloc(max_m * M5Tp4.gdp_heads * M5Tp4.gdp_dv * 2, 256);
         const out_d = try arena.alloc(max_m * M5Tp4.gdp_heads * M5Tp4.gdp_dv * 2, 256);
         const cw_d = try arena.alloc(k_ch * 4 * 2, 256);
-        const cst_d = try arena.alloc(k_ch * 3 * 2, 256);
+        const cst_q_d = try arena.alloc(q_ch * 3 * 2, 256);
+        const cst_k_d = try arena.alloc(k_ch * 3 * 2, 256);
+        const cst_v_d = try arena.alloc(v_ch * 3 * 2, 256);
+        {
+            const zeros = try allocator.alloc(u16, k_ch * 3);
+            defer allocator.free(zeros);
+            @memset(zeros, 0);
+            try device.copyH2D(arena.buf, cst_q_d.offset, std.mem.sliceAsBytes(zeros[0 .. q_ch * 3]));
+            try device.copyH2D(arena.buf, cst_k_d.offset, std.mem.sliceAsBytes(zeros[0 .. k_ch * 3]));
+            try device.copyH2D(arena.buf, cst_v_d.offset, std.mem.sliceAsBytes(zeros[0 .. v_ch * 3]));
+        }
         const alog_d = try arena.alloc(M5Tp4.gdp_heads * 4, 256);
         const dtb_d = try arena.alloc(M5Tp4.gdp_heads * 4, 256);
         const nw_d = try arena.alloc(M5Tp4.gdp_heads * M5Tp4.gdp_dv * 2, 256);
@@ -421,9 +431,9 @@ pub fn runBenchMistral5Kernels(
         const yraw_d = try arena.alloc(max_m * M5Tp4.gdp_heads * M5Tp4.gdp_dv * 4, 256);
 
         for ([_]u32{ 512, 1024, 2048 }) |m| {
-            const cq = abi.Hix2Mistral5GdpConvArgs{ .qkv_io_va = q_d.va, .conv_w_va = cw_d.va, .conv_state_io_va = cst_d.va, .m_tokens = m, .channels = q_ch, .update_state = 1, .pad = 0 };
-            const ck = abi.Hix2Mistral5GdpConvArgs{ .qkv_io_va = k_d.va, .conv_w_va = cw_d.va, .conv_state_io_va = cst_d.va, .m_tokens = m, .channels = k_ch, .update_state = 1, .pad = 0 };
-            const cv = abi.Hix2Mistral5GdpConvArgs{ .qkv_io_va = v_d.va, .conv_w_va = cw_d.va, .conv_state_io_va = cst_d.va, .m_tokens = m, .channels = v_ch, .update_state = 1, .pad = 0 };
+            const cq = abi.Hix2Mistral5GdpConvArgs{ .qkv_io_va = q_d.va, .conv_w_va = cw_d.va, .conv_state_io_va = cst_q_d.va, .m_tokens = m, .channels = q_ch, .update_state = 1, .pad = 0 };
+            const ck = abi.Hix2Mistral5GdpConvArgs{ .qkv_io_va = k_d.va, .conv_w_va = cw_d.va, .conv_state_io_va = cst_k_d.va, .m_tokens = m, .channels = k_ch, .update_state = 1, .pad = 0 };
+            const cv = abi.Hix2Mistral5GdpConvArgs{ .qkv_io_va = v_d.va, .conv_w_va = cw_d.va, .conv_state_io_va = cst_v_d.va, .m_tokens = m, .channels = v_ch, .update_state = 1, .pad = 0 };
             const st_conv = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
                 .{ .kern = k.gdp_conv4_silu, .grid = .{ (q_ch + 255) / 256, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&cq) },
                 .{ .kern = k.gdp_conv4_silu, .grid = .{ (k_ch + 255) / 256, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&ck) },
@@ -436,7 +446,7 @@ pub fn runBenchMistral5Kernels(
                 .q_in_va = q_d.va, .k_in_va = k_d.va, .v_in_va = v_d.va,
                 .q_out_va = q2_d.va, .k_out_va = k2_d.va, .v_out_va = v2_d.va,
                 .q_w_va = cw_d.va, .k_w_va = cw_d.va, .v_w_va = cw_d.va,
-                .q_state_va = cst_d.va, .k_state_va = cst_d.va, .v_state_va = cst_d.va,
+                .q_state_va = cst_q_d.va, .k_state_va = cst_k_d.va, .v_state_va = cst_v_d.va,
                 .m_tokens = m, .q_channels = q_ch, .k_channels = k_ch, .v_channels = v_ch,
                 .chunk_t = 32, .update_state = 1,
             };
@@ -579,11 +589,13 @@ pub fn runBenchMistral5Kernels(
             try printLine(out, try std.fmt.bufPrint(&eb, "relu2+fwht fused   pairs={d}", .{pairs}), st_fused, "");
         }
 
+        const is_rdna2 = g.gfx_target < 110000;
+        const bm32_nt: u32 = if (is_rdna2) 64 else 128;
         for ([_]u32{ 512, 1024, 2048 }) |m| {
             const pairs = m * M5Tp4.top_k;
             const variants = [_]struct { label: []const u8, tile_bm: u32, kern: hal.KernelDesc, grid_x_mul: u32, nt: u32 }{
                 .{ .label = "bm16", .tile_bm = 16, .kern = k.v6_gemm_a8_bm16.?, .grid_x_mul = 1, .nt = 64 },
-                .{ .label = "bm32", .tile_bm = 32, .kern = k.v6_gemm_a8.?, .grid_x_mul = 1, .nt = 128 },
+                .{ .label = "bm32", .tile_bm = 32, .kern = k.v6_gemm_a8.?, .grid_x_mul = 1, .nt = bm32_nt },
                 .{ .label = "bm64", .tile_bm = 64, .kern = k.v6_gemm_a8_bm64.?, .grid_x_mul = 1, .nt = 128 },
                 .{ .label = "cid18", .tile_bm = 64, .kern = k.v6_gemm_a8_bm64_bn128_cid18.?, .grid_x_mul = 2, .nt = 256 },
             };
