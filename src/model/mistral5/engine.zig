@@ -9,6 +9,7 @@ const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
+const RadixMod = @import("../../mem/radix_tree.zig");
 const model_config = @import("../../loader/model_config.zig");
 const backend_mod = @import("../backend.zig");
 const api = @import("../../server/openai_anthropic.zig");
@@ -30,6 +31,8 @@ pub const EngineConfig = struct {
     kv_pool_blocks: u32 = 0,
     kv_resident_tokens: u32 = 0,
     enforce_min_safe_ring: bool = true,
+    enable_prefix_cache: bool = true,
+    max_snapshots: usize = 32,
     use_mtp: bool = true,
     mtp_swap_order: bool = true,
     enforce_zero_eager_decode: bool = false,
@@ -276,11 +279,19 @@ const Slot = struct {
     orig_prompt_len: usize = 0,
     prompt_len: usize = 0,
     processed_pos: usize = 0,
+    cached_prompt_tokens: usize = 0,
+    last_captured_prefix_pos: usize = 0,
     generated_count: usize = 0,
     pending_tok: u32 = 0,
     has_draft: bool = false,
     mtp_kv_valid: bool = true,
     draft_tok: u32 = 0,
+};
+
+const GdpSnapSlot = struct {
+    used: bool = false,
+    last_used_seq: u64 = 0,
+    rank_bufs: [types.MAX_TP_WORLD][]u8 = @splat(&.{}),
 };
 
 pub const Mistral5Engine = struct {
@@ -290,6 +301,9 @@ pub const Mistral5Engine = struct {
     info: weights_mod.PackVramInfo,
     rn: runner_mod.Runner,
     slots: []Slot,
+    radix: ?RadixMod.RadixTree = null,
+    snaps: []GdpSnapSlot = &.{},
+    snap_lru_clock: u64 = 0,
     waiting: std.ArrayList(Waiting) = .empty,
     deltas: std.ArrayList(backend_mod.TokenDelta) = .empty,
     next_req_id: u64 = 1,
@@ -302,6 +316,8 @@ pub const Mistral5Engine = struct {
     total_requests_cancelled: u64 = 0,
     total_mtp_drafted: u64 = 0,
     total_mtp_accepted: u64 = 0,
+    total_radix_hits: u64 = 0,
+    total_radix_evictions: u64 = 0,
     prof: ?*prof_mod.ProfSession = null,
 
     pub fn initFromPack(
@@ -371,6 +387,19 @@ pub const Mistral5Engine = struct {
             alloc_slots += 1;
         }
 
+        var radix: ?RadixMod.RadixTree = if (cfg.enable_prefix_cache and cfg.max_snapshots > 0)
+            RadixMod.RadixTree.initWithLayers(allocator, &.{0})
+        else
+            null;
+        errdefer if (radix) |*rt| rt.deinit();
+
+        const snaps: []GdpSnapSlot = if (radix != null) blk_sn: {
+            const s_arr = try allocator.alloc(GdpSnapSlot, cfg.max_snapshots);
+            @memset(s_arr, .{});
+            break :blk_sn s_arr;
+        } else &.{};
+        errdefer if (snaps.len > 0) allocator.free(snaps);
+
         eng.* = .{
             .allocator = allocator,
             .device = device,
@@ -378,6 +407,8 @@ pub const Mistral5Engine = struct {
             .info = info,
             .rn = rn,
             .slots = slots,
+            .radix = radix,
+            .snaps = snaps,
             .active_mtp = cfg.use_mtp and (rn.ranks[0].w.mtp != null),
         };
         if (info.mc.eos_token_id) |eid| eng.eos.set(&.{eid});
@@ -391,6 +422,26 @@ pub const Mistral5Engine = struct {
     }
 
     pub fn deinit(self: *Mistral5Engine) void {
+        if (self.radix) |*rt| {
+            _ = rt.clearUniformAll(self.rn.uniformBlockPool());
+            rt.deinit();
+            self.radix = null;
+        }
+        if (self.snaps.len > 0) {
+            for (self.snaps) |*sp| {
+                for (0..self.rn.ranks.len) |ri| {
+                    if (sp.rank_bufs[ri].len > 0) self.allocator.free(sp.rank_bufs[ri]);
+                }
+            }
+            self.allocator.free(self.snaps);
+            self.snaps = &.{};
+        }
+        if (self.total_radix_hits > 0 or self.total_radix_evictions > 0) {
+            std.debug.print(
+                "[hix2-mistral5] prefix_cache: radix_hit_blocks={d} radix_evicted_blocks={d}\n",
+                .{ self.total_radix_hits, self.total_radix_evictions },
+            );
+        }
         if (self.rn.ranks.len > 0) {
             if (self.rn.ranks[0].dsa_kv_stream) |*ds| {
                 if (ds.snapshotStats()) |st| {
@@ -439,7 +490,7 @@ pub const Mistral5Engine = struct {
             .finish_reason = reason,
             .prompt_tokens = sl.orig_prompt_len,
             .completion_tokens = sl.generated_count,
-            .cached_prompt_tokens = 0,
+            .cached_prompt_tokens = sl.cached_prompt_tokens,
         });
         if (finished) {
             try self.rn.releaseSeqBlocks(&sl.seq);
@@ -453,6 +504,112 @@ pub const Mistral5Engine = struct {
         const clamped = @min(max_seq_len, end_pos);
         const req_blks = std.math.divCeil(u32, clamped, types.KV_BLOCK_SIZE) catch unreachable;
         return req_blks -| @as(u32, @intCast(seq.blocks.items.len));
+    }
+
+    fn evictRadixLru(self: *Mistral5Engine, target_blocks: usize) usize {
+        if (target_blocks == 0) return 0;
+        const rt = if (self.radix) |*r| r else return 0;
+        var released_snaps = std.ArrayList(u32).empty;
+        defer released_snaps.deinit(self.allocator);
+        const freed = rt.evictUniformLru(self.rn.uniformBlockPool(), target_blocks, &released_snaps, self.allocator);
+        for (released_snaps.items) |ss| {
+            if (ss < self.snaps.len) self.snaps[ss].used = false;
+        }
+        self.total_radix_evictions += freed;
+        return freed;
+    }
+
+    fn allocOrRecycleSnapSlot(self: *Mistral5Engine) !?u32 {
+        if (self.snaps.len == 0) return null;
+        var pick: ?u32 = null;
+        for (self.snaps, 0..) |*sp, idx| {
+            if (!sp.used) {
+                pick = @intCast(idx);
+                break;
+            }
+        }
+        if (pick == null) {
+            var oldest_idx: u32 = 0;
+            var oldest_seq: u64 = self.snaps[0].last_used_seq;
+            for (self.snaps[1..], 1..) |*sp, idx| {
+                if (sp.last_used_seq < oldest_seq) {
+                    oldest_seq = sp.last_used_seq;
+                    oldest_idx = @intCast(idx);
+                }
+            }
+            if (self.radix) |*rt| rt.detachSnapshotSlot(oldest_idx);
+            self.snaps[oldest_idx].used = false;
+            pick = oldest_idx;
+        }
+        const ss = pick.?;
+        const sp = &self.snaps[ss];
+        if (self.slots.len > 0) {
+            const need_bytes = self.slots[0].seq.ranks[0].gdp_bank_bytes;
+            for (0..self.rn.ranks.len) |ri| {
+                if (sp.rank_bufs[ri].len < need_bytes) {
+                    if (sp.rank_bufs[ri].len > 0) self.allocator.free(sp.rank_bufs[ri]);
+                    sp.rank_bufs[ri] = try self.allocator.alloc(u8, need_bytes);
+                }
+            }
+        }
+        self.snap_lru_clock += 1;
+        sp.used = true;
+        sp.last_used_seq = self.snap_lru_clock;
+        return ss;
+    }
+
+    fn nextPrefillCheckpoint(self: *const Mistral5Engine, sl: *const Slot) ?usize {
+        if (self.radix == null or sl.prompt_len <= types.KV_BLOCK_SIZE) return null;
+        const end_boundary = ((sl.prompt_len - 1) / types.KV_BLOCK_SIZE) * types.KV_BLOCK_SIZE;
+        if (sl.processed_pos >= end_boundary) return null;
+        const stride: usize = @max(@as(usize, types.KV_BLOCK_SIZE), self.cfg.max_chunk);
+        var best: usize = end_boundary;
+        const next_stride = ((sl.processed_pos / stride) + 1) * stride;
+        if (next_stride > sl.processed_pos and next_stride < best) {
+            best = next_stride;
+        }
+        return best;
+    }
+
+    fn shouldCapturePrefillCheckpoint(self: *const Mistral5Engine, sl: *const Slot, is_last: bool) bool {
+        if (self.radix == null) return false;
+        if (sl.processed_pos <= sl.last_captured_prefix_pos) return false;
+        if (sl.processed_pos % types.KV_BLOCK_SIZE != 0) return false;
+        if (is_last) return true;
+        if (sl.prompt_len > types.KV_BLOCK_SIZE) {
+            const end_boundary = ((sl.prompt_len - 1) / types.KV_BLOCK_SIZE) * types.KV_BLOCK_SIZE;
+            if (sl.processed_pos == end_boundary) return true;
+        }
+        const stride: usize = @max(@as(usize, types.KV_BLOCK_SIZE), self.cfg.max_chunk);
+        return (sl.processed_pos % stride == 0);
+    }
+
+    fn captureRadixPrefix(self: *Mistral5Engine, sl: *Slot) !void {
+        const rt = if (self.radix) |*r| r else return;
+        const pos = sl.seq.pos;
+        if (pos <= sl.last_captured_prefix_pos) return;
+        if (pos % types.KV_BLOCK_SIZE != 0) return;
+        if (sl.history.items.len < pos) return;
+
+        const prefix_toks = sl.history.items[0..pos];
+        const existing = rt.matchPrefix(prefix_toks);
+        if (existing.matched_tokens == pos and existing.snapshot_tokens == pos) {
+            if (existing.snapshot_slot) |old_ss| {
+                if (old_ss < self.snaps.len and self.snaps[old_ss].used) {
+                    self.snap_lru_clock += 1;
+                    self.snaps[old_ss].last_used_seq = self.snap_lru_clock;
+                    sl.last_captured_prefix_pos = pos;
+                    return;
+                }
+            }
+        }
+
+        const ss = (try self.allocOrRecycleSnapSlot()) orelse return;
+        try self.rn.syncAll();
+        try self.rn.captureGdpSnapshot(&sl.seq, self.snaps[ss].rank_bufs[0..self.rn.ranks.len]);
+        const n_blks = pos / types.KV_BLOCK_SIZE;
+        _ = try rt.insertUniformBlocks(self.rn.uniformBlockPool(), sl.seq.blocks.items[0..n_blks], prefix_toks, ss);
+        sl.last_captured_prefix_pos = pos;
     }
 
     fn admitWaiting(self: *Mistral5Engine) !void {
@@ -474,13 +631,52 @@ pub const Mistral5Engine = struct {
             const wr0 = self.waiting.items[0];
             const min_need: u32 = @min(self.cfg.max_seq_len, @as(u32, @intCast(wr0.prompt_tokens.len + 1)));
             const need_blks = std.math.divCeil(u32, min_need, types.KV_BLOCK_SIZE) catch unreachable;
-            if (self.rn.freeBlocksCount() < need_blks +| reserved_active_blks) break;
+            const max_usable_blks: usize = if (wr0.prompt_tokens.len > 1)
+                (wr0.prompt_tokens.len - 1) / types.KV_BLOCK_SIZE
+            else
+                0;
+            var reusable_blks: u32 = 0;
+            if (self.radix) |*rt| {
+                if (max_usable_blks > 0) {
+                    const probe = rt.matchPrefix(wr0.prompt_tokens[0 .. max_usable_blks * types.KV_BLOCK_SIZE]);
+                    if (probe.snapshot_slot) |pss| {
+                        if (pss < self.snaps.len and self.snaps[pss].used) {
+                            reusable_blks = @intCast(probe.snapshot_tokens / types.KV_BLOCK_SIZE);
+                        }
+                    }
+                }
+            }
+            const effective_need = (need_blks -| reusable_blks) +| reserved_active_blks;
+            if (self.rn.freeBlocksCount() < effective_need) {
+                _ = self.evictRadixLru(effective_need - self.rn.freeBlocksCount());
+                if (self.rn.freeBlocksCount() < effective_need) break;
+            }
 
             const wr = self.waiting.orderedRemove(0);
             defer self.allocator.free(wr.prompt_tokens);
 
             try self.rn.releaseSeqBlocks(&sl.seq);
-            try runner_mod.resetSeqSlot(self.allocator, self.device, self.rn.ranks, &sl.seq);
+            var restored_tokens: usize = 0;
+            if (self.radix) |*rt| {
+                if (max_usable_blks > 0) {
+                    const mr = try rt.bindPrefixUniform(&sl.seq.blocks, self.allocator, self.rn.uniformBlockPool(), wr.prompt_tokens, max_usable_blks);
+                    if (mr.snapshot_slot) |ss| {
+                        if (mr.snapshot_tokens > 0 and ss < self.snaps.len and self.snaps[ss].used) {
+                            self.snap_lru_clock += 1;
+                            self.snaps[ss].last_used_seq = self.snap_lru_clock;
+                            sl.seq.pos = @intCast(mr.snapshot_tokens);
+                            sl.seq.uploaded_blocks = 0;
+                            try self.rn.restoreGdpSnapshot(&sl.seq, self.snaps[ss].rank_bufs[0..self.rn.ranks.len]);
+                            restored_tokens = mr.snapshot_tokens;
+                            self.total_radix_hits += mr.matched_blocks;
+                        }
+                    }
+                }
+            }
+            if (restored_tokens == 0) {
+                try self.rn.releaseSeqBlocks(&sl.seq);
+                try runner_mod.resetSeqSlot(self.allocator, self.device, self.rn.ranks, &sl.seq);
+            }
             try self.rn.ensureSeqBlocks(&sl.seq, min_need);
             sl.history.clearRetainingCapacity();
             try sl.history.appendSlice(self.allocator, wr.prompt_tokens);
@@ -490,7 +686,9 @@ pub const Mistral5Engine = struct {
             sl.eos_token_id = wr.eos_token_id;
             sl.orig_prompt_len = wr.orig_prompt_len;
             sl.prompt_len = wr.prompt_tokens.len;
-            sl.processed_pos = 0;
+            sl.processed_pos = restored_tokens;
+            sl.cached_prompt_tokens = @min(restored_tokens, wr.orig_prompt_len);
+            sl.last_captured_prefix_pos = restored_tokens;
             sl.generated_count = wr.prior_generated;
             sl.pending_tok = 0;
             sl.has_draft = false;
@@ -512,7 +710,12 @@ pub const Mistral5Engine = struct {
 
     fn runPrefillChunk(self: *Mistral5Engine, sl: *Slot, chunk_cap: u32) !void {
         const rem = sl.prompt_len - sl.processed_pos;
-        const chunk: usize = @min(@as(usize, @min(self.cfg.max_chunk, chunk_cap)), rem);
+        var chunk: usize = @min(@as(usize, @min(self.cfg.max_chunk, chunk_cap)), rem);
+        if (self.nextPrefillCheckpoint(sl)) |cp| {
+            if (cp > sl.processed_pos and cp - sl.processed_pos < chunk) {
+                chunk = cp - sl.processed_pos;
+            }
+        }
         const start_pos: u32 = @intCast(sl.processed_pos);
         const is_last = (sl.processed_pos + chunk == sl.prompt_len);
         const want_logits = is_last and (sl.sampling.max_tokens > 0);
@@ -558,6 +761,10 @@ pub const Mistral5Engine = struct {
         sl.processed_pos += chunk;
         self.total_prefill_tokens_computed += chunk;
 
+        if (self.shouldCapturePrefillCheckpoint(sl, is_last)) {
+            try self.captureRadixPrefix(sl);
+        }
+
         if (!is_last) return;
         if (sl.sampling.max_tokens == 0) {
             try self.rn.releaseSeqBlocks(&sl.seq);
@@ -569,7 +776,7 @@ pub const Mistral5Engine = struct {
                 .finish_reason = "length",
                 .prompt_tokens = sl.orig_prompt_len,
                 .completion_tokens = 0,
-                .cached_prompt_tokens = 0,
+                .cached_prompt_tokens = sl.cached_prompt_tokens,
             });
             sl.in_use = false;
             sl.has_draft = false;
@@ -654,6 +861,9 @@ pub const Mistral5Engine = struct {
                 }
             }
         }
+        if (sl.in_use and self.radix != null and sl.seq.pos >= sl.last_captured_prefix_pos + 128 and sl.seq.pos % types.KV_BLOCK_SIZE == 0) {
+            try self.captureRadixPrefix(sl);
+        }
     }
 
     fn runDecodeBatch(self: *Mistral5Engine, dec: []const *Slot) !void {
@@ -712,6 +922,9 @@ pub const Mistral5Engine = struct {
                 sl.mtp_kv_valid = false;
             }
             try self.emitToken(sl, nxt);
+            if (sl.in_use and self.radix != null and sl.seq.pos >= sl.last_captured_prefix_pos + 128 and sl.seq.pos % types.KV_BLOCK_SIZE == 0) {
+                try self.captureRadixPrefix(sl);
+            }
         }
     }
 
@@ -780,12 +993,20 @@ pub const Mistral5Engine = struct {
             if (sl.processed_pos < sl.prompt_len) {
                 if (pf_slot == null) {
                     const next_need = extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, sl.seq.pos + 1);
+                    if (next_need > free_rem) {
+                        _ = self.evictRadixLru(next_need - free_rem);
+                        free_rem = self.rn.freeBlocksCount();
+                    }
                     if (next_need <= free_rem) pf_slot = sl;
                 }
             } else {
                 if (n_dec < max_batch_slots) {
                     const dec_lookahead: u32 = if (self.active_mtp and sl.has_draft) 2 else 1;
                     const need_b = extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, sl.seq.pos + dec_lookahead);
+                    if (need_b > free_rem) {
+                        _ = self.evictRadixLru(need_b - free_rem);
+                        free_rem = self.rn.freeBlocksCount();
+                    }
                     if (need_b <= free_rem) {
                         free_rem -= need_b;
                         dec_slots[n_dec] = sl;
@@ -810,7 +1031,7 @@ pub const Mistral5Engine = struct {
                         .finish_reason = "length",
                         .prompt_tokens = victim.orig_prompt_len,
                         .completion_tokens = victim.generated_count,
-                        .cached_prompt_tokens = 0,
+                        .cached_prompt_tokens = victim.cached_prompt_tokens,
                     });
                     self.total_requests_completed += 1;
                 } else {
@@ -884,7 +1105,7 @@ pub const Mistral5Engine = struct {
             .total_spec_accepted = self.total_mtp_accepted,
             .total_requests_completed = self.total_requests_completed,
             .total_requests_cancelled = self.total_requests_cancelled,
-            .total_radix_hits = 0,
+            .total_radix_hits = self.total_radix_hits,
         };
     }
 
@@ -902,7 +1123,11 @@ pub const Mistral5Engine = struct {
     }
 
     pub fn clearRadixCache(self: *Mistral5Engine) void {
-        _ = self;
+        if (self.radix) |*rt| {
+            const freed = rt.clearUniformAll(self.rn.uniformBlockPool());
+            self.total_radix_evictions += freed;
+        }
+        for (self.snaps) |*sp| sp.used = false;
     }
 
     pub fn setEosTokens(self: *Mistral5Engine, ids: []const u32) void {
