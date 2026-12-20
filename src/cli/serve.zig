@@ -1732,8 +1732,8 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     );
     defer eng.deinit();
 
-    if (eng.vision != null and c.backend_kind == .kfd_aql and c.gpu_ids[0] < c.topo.num_gpus and c.topo.gpus[c.gpu_ids[0]].drm_render_minor != 0) {
-        const gpu0_minor = c.topo.gpus[c.gpu_ids[0]].drm_render_minor;
+    if (eng.vision != null and c.backend_kind == .kfd_aql and c.topo.num_gpus > 0 and c.topo.gpus[0].drm_render_minor != 0) {
+        const gpu0_minor = c.topo.gpus[0].drm_render_minor;
         eng.attachVcn(gpu0_minor) catch |err| {
             out.print("[hix2-serve] Mistral5 VCN unavailable on renderD{d} ({s}); using CPU fallback\n", .{
                 gpu0_minor, @errorName(err),

@@ -2216,9 +2216,8 @@ pub fn runTestMistral5(
     mem_kind: hal.MemKind,
     out: anytype,
 ) !void {
-    const dev0: u32 = if (gpu_list.len > 0) gpu_list[0] else 0;
-    const k = try types.loadKernels(allocator, io, device, dev0, hsaco_dir);
-    var arena = try arena_mod.VramArena.init(device, dev0, 256 * 1024 * 1024, mem_kind);
+    const k = try types.loadKernels(allocator, io, device, 0, hsaco_dir);
+    var arena = try arena_mod.VramArena.init(device, 0, 256 * 1024 * 1024, mem_kind);
     defer arena.deinit(device);
 
     const ctx = Ctx{

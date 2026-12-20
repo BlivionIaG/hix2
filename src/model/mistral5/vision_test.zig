@@ -847,53 +847,36 @@ fn testSyntheticEngineMultimodal(
     try addBF16(allocator, &tlist, "norm.weight", &.{H}, 2);
     try addBF16(allocator, &tlist, "output.weight", &.{ V, H }, 3);
 
-    // Block 0: GDP + dense (H=128, D_dense=256)
-    try addBF16(allocator, &tlist, "layers.0.attention_norm.weight", &.{H}, 10);
-    try addF32(allocator, &tlist, "layers.0.attention_wide_connection.read_logit", &.{S}, 0.1);
-    try addF32(allocator, &tlist, "layers.0.attention_wide_connection.forget_logit", &.{S}, 0.1);
-    try addF32(allocator, &tlist, "layers.0.attention_wide_connection.write_logit", &.{S}, 0.1);
-    try addBF16(allocator, &tlist, "layers.0.attention.wq.weight", &.{ 256, H }, 11);
-    try addBF16(allocator, &tlist, "layers.0.attention.wk.weight", &.{ 768, H }, 12);
-    try addBF16(allocator, &tlist, "layers.0.attention.wv.weight", &.{ 384, H }, 13);
-    try addBF16(allocator, &tlist, "layers.0.attention.wo_gate.weight", &.{ 128, H }, 14);
-    try addBF16(allocator, &tlist, "layers.0.attention.wo.weight", &.{ H, 128 }, 15);
-    try addBF16(allocator, &tlist, "layers.0.attention.w_decay.weight", &.{ 2, H }, 16);
-    try addBF16(allocator, &tlist, "layers.0.attention.w_beta.weight", &.{ 6, H }, 17);
-    try addBF16(allocator, &tlist, "layers.0.attention.q_conv1d.weight", &.{ 256, 4 }, 18);
-    try addBF16(allocator, &tlist, "layers.0.attention.k_conv1d.weight", &.{ 768, 4 }, 19);
-    try addBF16(allocator, &tlist, "layers.0.attention.v_conv1d.weight", &.{ 384, 4 }, 20);
-    try addF32(allocator, &tlist, "layers.0.attention.A_log", &.{2}, 0.0);
-    try addF32(allocator, &tlist, "layers.0.attention.dt_bias", &.{2}, 0.1);
-    try addBF16(allocator, &tlist, "layers.0.attention.o_norm.weight", &.{128}, 21);
+    // Block 0 ('-'): dense FFN at layers.0 (no attention block)
     try addBF16(allocator, &tlist, "layers.0.ffn_norm.weight", &.{H}, 22);
-    try addF32(allocator, &tlist, "layers.0.mlp_wide_connection.read_logit", &.{S}, 0.1);
-    try addF32(allocator, &tlist, "layers.0.mlp_wide_connection.forget_logit", &.{S}, 0.1);
-    try addF32(allocator, &tlist, "layers.0.mlp_wide_connection.write_logit", &.{S}, 0.1);
-    try addBF16(allocator, &tlist, "layers.0.feed_forward.w1.weight", &.{ 256, H }, 23);
-    try addBF16(allocator, &tlist, "layers.0.feed_forward.w2.weight", &.{ H, 256 }, 24);
+    try addF32(allocator, &tlist, "layers.0.ffn_connection.reader.read_logit", &.{S}, 0.1);
+    try addF32(allocator, &tlist, "layers.0.ffn_connection.writer.discount.retention_logit", &.{S}, 0.1);
+    try addF32(allocator, &tlist, "layers.0.ffn_connection.writer.write_logit", &.{S}, 0.1);
+    try addBF16(allocator, &tlist, "layers.0.ffn.ffn.w1.weight", &.{ 256, H }, 23);
+    try addBF16(allocator, &tlist, "layers.0.ffn.ffn.w2.weight", &.{ H, 256 }, 24);
 
-    // Block 1: DSA + Shortcut MoE
+    // Block 1 ('*E'): DSA + Shortcut MoE at layers.1
     try addBF16(allocator, &tlist, "layers.1.attention_norm.weight", &.{H}, 30);
-    try addF32(allocator, &tlist, "layers.1.attention_wide_connection.read_logit", &.{S}, 0.1);
-    try addF32(allocator, &tlist, "layers.1.attention_wide_connection.forget_logit", &.{S}, 0.1);
-    try addF32(allocator, &tlist, "layers.1.attention_wide_connection.write_logit", &.{S}, 0.1);
+    try addF32(allocator, &tlist, "layers.1.attention_connection.reader.read_logit", &.{S}, 0.1);
+    try addF32(allocator, &tlist, "layers.1.attention_connection.writer.discount.retention_logit", &.{S}, 0.1);
+    try addF32(allocator, &tlist, "layers.1.attention_connection.writer.write_logit", &.{S}, 0.1);
     try addBF16(allocator, &tlist, "layers.1.attention.wq.weight", &.{ 256, H }, 31);
     try addBF16(allocator, &tlist, "layers.1.attention.wk.weight", &.{ 64, H }, 32);
     try addBF16(allocator, &tlist, "layers.1.attention.wv.weight", &.{ 64, H }, 33);
     try addBF16(allocator, &tlist, "layers.1.attention.wo.weight", &.{ H, 256 }, 34);
     try addBF16(allocator, &tlist, "layers.1.attention.indexer.wq_b.weight", &.{ 64, H }, 35);
     try addBF16(allocator, &tlist, "layers.1.attention.indexer.wk.weight", &.{ 32, H }, 36);
-    try addBF16(allocator, &tlist, "layers.1.attention.indexer.q_norm.weight", &.{H}, 37);
-    try addBF16(allocator, &tlist, "layers.1.attention.indexer.q_norm.bias", &.{H}, 38);
+    try addBF16(allocator, &tlist, "layers.1.attention.indexer.q_input_norm.weight", &.{H}, 37);
+    try addBF16(allocator, &tlist, "layers.1.attention.indexer.q_input_norm.bias", &.{H}, 38);
     try addBF16(allocator, &tlist, "layers.1.attention.indexer.k_norm.weight", &.{32}, 39);
     try addBF16(allocator, &tlist, "layers.1.attention.indexer.k_norm.bias", &.{32}, 40);
     try addBF16(allocator, &tlist, "layers.1.attention.indexer.weights_proj.weight", &.{ 2, H }, 41);
     try addBF16(allocator, &tlist, "layers.1.ffn_norm.weight", &.{H}, 42);
-    try addF32(allocator, &tlist, "layers.1.mlp_wide_connection.read_logit", &.{S}, 0.1);
-    try addF32(allocator, &tlist, "layers.1.mlp_wide_connection.forget_logit", &.{S}, 0.1);
-    try addF32(allocator, &tlist, "layers.1.mlp_wide_connection.write_logit", &.{S}, 0.1);
+    try addF32(allocator, &tlist, "layers.1.ffn_connection.reader.read_logit", &.{S}, 0.1);
+    try addF32(allocator, &tlist, "layers.1.ffn_connection.writer.discount.retention_logit", &.{S}, 0.1);
+    try addF32(allocator, &tlist, "layers.1.ffn_connection.writer.write_logit", &.{S}, 0.1);
     try addBF16(allocator, &tlist, "layers.1.shortcut_moe_pre_norm.weight", &.{H}, 43);
-    try addF32(allocator, &tlist, "layers.1.shortcut_moe_read_logit", &.{S}, 0.1);
+    try addF32(allocator, &tlist, "layers.1.shortcut_moe_reader.read_logit", &.{S}, 0.1);
     try addBF16(allocator, &tlist, "layers.1.gate.weight", &.{ 4, H }, 44);
     try addF32(allocator, &tlist, "layers.1.router_biases", &.{4}, 0.0);
     try addBF16(allocator, &tlist, "layers.1.shared_experts.w1.weight", &.{ 64, H }, 45);
@@ -901,21 +884,20 @@ fn testSyntheticEngineMultimodal(
     try addBF16(allocator, &tlist, "layers.1.routed_expert_down_proj.weight", &.{ 32, H }, 47);
     try addBF16(allocator, &tlist, "layers.1.routed_expert_norm.weight", &.{32}, 48);
     try addBF16(allocator, &tlist, "layers.1.routed_expert_up_proj.weight", &.{ H, 32 }, 49);
-    for (0..4) |ei| {
-        const w1n = try std.fmt.allocPrint(allocator, "layers.1.experts.{d}.w1.weight.q", .{ei});
-        const w1s = try std.fmt.allocPrint(allocator, "layers.1.experts.{d}.w1.weight.scale", .{ei});
-        const w2n = try std.fmt.allocPrint(allocator, "layers.1.experts.{d}.w2.weight.q", .{ei});
-        const w2s = try std.fmt.allocPrint(allocator, "layers.1.experts.{d}.w2.weight.scale", .{ei});
-        defer allocator.free(w1n);
-        defer allocator.free(w1s);
-        defer allocator.free(w2n);
-        defer allocator.free(w2s);
-        // Leak-free: store strings in tlist or build with stable names
-        try addU8(allocator, &tlist, try allocator.dupe(u8, w1n), &.{ 64, 16 }, 0x11);
-        try addU8(allocator, &tlist, try allocator.dupe(u8, w1s), &.{ 64, 1 }, 0x7f);
-        try addU8(allocator, &tlist, try allocator.dupe(u8, w2n), &.{ 32, 32 }, 0x11);
-        try addU8(allocator, &tlist, try allocator.dupe(u8, w2s), &.{ 32, 2 }, 0x7f);
-    }
+    const exp_names = [_][]const u8{
+        "layers.1.experts.0.w1.weight",       "layers.1.experts.1.w1.weight",
+        "layers.1.experts.2.w1.weight",       "layers.1.experts.3.w1.weight",
+        "layers.1.experts.0.w1.weight_scale", "layers.1.experts.1.w1.weight_scale",
+        "layers.1.experts.2.w1.weight_scale", "layers.1.experts.3.w1.weight_scale",
+        "layers.1.experts.0.w2.weight",       "layers.1.experts.1.w2.weight",
+        "layers.1.experts.2.w2.weight",       "layers.1.experts.3.w2.weight",
+        "layers.1.experts.0.w2.weight_scale", "layers.1.experts.1.w2.weight_scale",
+        "layers.1.experts.2.w2.weight_scale", "layers.1.experts.3.w2.weight_scale",
+    };
+    for (exp_names[0..4]) |en| try addU8(allocator, &tlist, en, &.{ 64, 16 }, 0x11);
+    for (exp_names[4..8]) |en| try addU8(allocator, &tlist, en, &.{ 64, 1 }, 0x7f);
+    for (exp_names[8..12]) |en| try addU8(allocator, &tlist, en, &.{ 32, 32 }, 0x11);
+    for (exp_names[12..16]) |en| try addU8(allocator, &tlist, en, &.{ 32, 2 }, 0x7f);
 
     // Vision weights (128 hidden, 256 inter, 1 layer, 2 heads, head_dim=64, patch_size=14, merge=2)
     try addBF16(allocator, &tlist, "vision_encoder.patch_conv.weight", &.{ 128, 3, 14, 14 }, 70);
@@ -958,10 +940,6 @@ fn testSyntheticEngineMultimodal(
         data_off += it.bytes.len;
     }
     try hdr_obj.append(allocator, '}');
-    // Free duped expert tensor names stored inside `layers.1.experts.*`
-    defer for (tlist.items) |it| {
-        if (std.mem.startsWith(u8, it.name, "layers.1.experts.")) allocator.free(it.name);
-    };
 
     const st_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors", .{dir_path});
     defer allocator.free(st_path);
@@ -1039,7 +1017,7 @@ pub fn runTestMistral5Vision(
     mem_kind: hal.MemKind,
     out: anytype,
 ) !void {
-    const dev_idx: u32 = if (gpu_list.len > 0) gpu_list[0] else 0;
+    const dev_idx: u32 = 0;
     try testSyntheticVitParity(allocator, io, device, dev_idx, mem_kind, q, sig, hsaco_dir, out);
     try testVcnDmaBufParity(allocator, io, device, dev_idx, mem_kind, q, sig, hsaco_dir, topo, out);
     try testSyntheticEngineMultimodal(allocator, io, device, hsaco_dir, topo, gpu_list, mem_kind, out);
