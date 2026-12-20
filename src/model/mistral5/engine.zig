@@ -889,6 +889,19 @@ pub const Mistral5Engine = struct {
             }
             if (total_vis_tok != pos_list.items.len) return error.ImageTokenCountMismatch;
 
+            const max_host_vis_bytes: usize = 1024 * 1024 * 1024;
+            const req_vis_bytes: usize = total_vis_tok * H_out * @sizeOf(u16) + total_vis_tok * @sizeOf(u32);
+            var used_vis_bytes: usize = 0;
+            for (self.waiting.items) |wr| {
+                used_vis_bytes += wr.vis_emb.len * @sizeOf(u16) + wr.vis_dst_pos.len * @sizeOf(u32);
+            }
+            for (self.slots) |sl| {
+                if (sl.in_use) {
+                    used_vis_bytes += sl.vis_emb.len * @sizeOf(u16) + sl.vis_dst_pos.len * @sizeOf(u32);
+                }
+            }
+            if (used_vis_bytes + req_vis_bytes > max_host_vis_bytes) return error.VisionBudgetExceeded;
+
             vis_emb = try self.allocator.alloc(u16, total_vis_tok * H_out);
             vis_dst_pos = try pos_list.toOwnedSlice(self.allocator);
 
