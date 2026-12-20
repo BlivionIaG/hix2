@@ -98,7 +98,7 @@ where $r(h)$ is the stream-reduced read representation, $w_{L,j}$ is the read pr
 | `glp.orientation_margin` | `string` | Optional producer attestation: comma-separated `L:m` (`rank == 1`) or `L.j:m` (`rank > 1`) values of $E[w \cdot h_{\text{pos}}] - E[w \cdot h_{\text{neg}}]$. Every parsed value **must** be finite and strictly $> 0$; fail closed otherwise. If `glp.clamp == "relu"` and key is absent, emit a load warning (reader cannot verify row sign from tensors alone). |
 | `glp.clamp_tau` / `glp.layer_taus` | `float32` / `string` | Experimental optional threshold $\tau \ge 0$ (`0.0` core cut). Any negative $\tau < 0$ or non-finite value **must fail closed** (`error.GlpInvalidClampTau`), as $\tau < 0$ shifts negative-projection tokens past zero and violates the half-space contract. |
 
-**Sign Contract:** Under `glp.clamp = "relu"`, flipping a row in an oblique file **must** negate all three quantities together: $(\hat{v}_{L,j}, w_{L,j}, b_{L,j}) \to (-\hat{v}_{L,j}, -w_{L,j}, -b_{L,j})$ so $w_{L,j} \cdot \hat{v}_{L,j} = +1$ and $\phi(z)$ preserve the target half-space $E[w \cdot h_{\text{pos}}] > E[w \cdot h_{\text{neg}}]$.
+**Sign Contract:** Unlike `clamp = "none"`, `glp.clamp = "relu"` is **sign-sensitive**: producers must choose each row's orientation so the target class lies in the positive half-space ($E[w_{L,j} \cdot h_{\text{pos}}] > E[w_{L,j} \cdot h_{\text{neg}}]$) and maintain $w_{L,j} \cdot \hat{v}_{L,j} = +1$. If an inverted raw contrast row needs to be re-oriented at export time, negate all three quantities together — $(\hat{v}_{L,j}, w_{L,j}, b_{L,j}) \to (-\hat{v}_{L,j}, -w_{L,j}, -b_{L,j})$ — so biorthogonality holds with positive orientation margin (`glp.orientation_margin > 0`).
 
 #### 2.3.2 Explicit Stream Conventions (`glp.stream_convention`)
 
@@ -259,12 +259,12 @@ struct Hix2GlpArgs {
     uint32_t clamp_mode;         /* enum Hix2GlpClamp */
     uint32_t dtype;              /* enum Hix2GlpActDtype */
     uint32_t hook_kind;          /* enum Hix2GlpHookKind */
-}; /* 96 bytes, 8-byte aligned */
+}; /* 104 bytes, 8-byte aligned */
 
 #ifdef __cplusplus
 }
 static_assert(sizeof(struct Hix2GlpSlotControl) == 1288, "Hix2GlpSlotControl size");
-static_assert(sizeof(struct Hix2GlpArgs) == 96, "Hix2GlpArgs size");
+static_assert(sizeof(struct Hix2GlpArgs) == 104, "Hix2GlpArgs size");
 #endif
 
 #endif /* HIX2_GLP_ABI_H */
@@ -383,7 +383,7 @@ New shared Metal kernel header/file `kernels/metal/common/glp_common.metal` buil
    - `alpha_t == 0.0f` or masked-off layer exits before any load/store on `x_io` (bit-identical to stock).
 3. **Unified Memory Zero-Copy Binding & Replay:**
    - All `GlpRuntime` buffers (`write_dirs`, `read_probes`, `scales`, `biases`, `taus`, `tok_alphas[2]`, `layer_mask[2]`) are allocated with `MTLResourceStorageModeShared` (`MetalHal.allocMem`), so `GpuBuf.va == MTLBuffer.gpuAddress` and `GpuBuf.host_ptr == MTLBuffer.contents`.
-   - `hix2_metal_replay_ops` (`src/hal/metal_bridge.m:712`) marks all `MTLBuffer`s resident once per compute encoder (`useResources:count:usage:`) and binds `Hix2GlpArgs` (96 B) via `[enc setBytes:(kernarg_base + op->ka_off) length:op->ka_len atIndex:0]`.
+   - `hix2_metal_replay_ops` (`src/hal/metal_bridge.m:712`) marks all `MTLBuffer`s resident once per compute encoder (`useResources:count:usage:`) and binds `Hix2GlpArgs` (104 B) via `[enc setBytes:(kernarg_base + op->ka_off) length:op->ka_len atIndex:0]`.
    - Because `Hix2GlpArgs` carries `uint64_t` `gpuAddress` VAs directly into unified memory, Metal kernels dereference `device float*` / `device half*` directly (matching `common_ops.metal` / `dense_gemm.metal`) with zero extra buffer binding slots per layer.
 4. **Cross-Backend Numerical Parity Tolerance vs. CPU `f64` Reference (`applySteerHost`):**
 
