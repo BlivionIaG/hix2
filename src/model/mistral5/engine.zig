@@ -598,7 +598,7 @@ pub const Mistral5Engine = struct {
             }
             self.prefer_prefill = (pf_slot != null);
         } else if (pf_slot) |pf| {
-            const chunk_cap: u32 = if (n_dec > 0) @min(self.cfg.max_chunk, 512) else self.cfg.max_chunk;
+            const chunk_cap: u32 = if (n_dec > 0) @min(self.cfg.max_chunk, 256) else self.cfg.max_chunk;
             try self.runPrefillChunk(pf, chunk_cap);
             self.prefer_prefill = false;
         }
