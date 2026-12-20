@@ -1484,7 +1484,7 @@ fn runSyntheticEngineAndTpTest(
     var single_gpu = [1]u32{gpu_list[0]};
     var single_topo = topo;
     single_topo.num_gpus = 1;
-    // Use constrained pool (4 blocks = 64 tok total) on i8 to verify admission stall + block reuse across sequential turns
+    // Use constrained pool (4 blocks = 64 tok total) on i8 to verify tight pool accounting & block reuse across slots
     const pool_blocks_cfg: u32 = if (kv_mode == .int8_per32) 4 else 0;
     const eng = try engine_mod.Mistral5Engine.initFromPack(
         allocator,

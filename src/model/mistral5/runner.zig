@@ -432,6 +432,9 @@ pub const Runner = struct {
         defer allocator.free(cfg_bytes);
         var mc = try model_config.parseConfigJson(allocator, cfg_bytes);
         try mc.validateKernelSupport();
+        if (kv_mode == .int8_per32 and ((mc.head_dim % 32) != 0 or (mc.dsa_head_dim % 32) != 0)) {
+            return error.UnsupportedKvCacheDimensions;
+        }
 
         const min_blocks = std.math.divCeil(u32, max_seq_len, types.KV_BLOCK_SIZE) catch unreachable;
         const pool_blocks: u32 = if (kv_pool_blocks_in > 0) kv_pool_blocks_in else min_blocks;

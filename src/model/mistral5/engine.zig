@@ -183,11 +183,13 @@ pub fn computePoolBlocksForBudget(
 ) u32 {
     const gdp_per = estimateGdpBytesPerSlot(&info.mc, info.n_gdp, info.has_mtp, cfg.max_seq_len, tp_world);
     const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
-    const fixed = info.weights_bytes_per_rank + sc + gdp_per * @as(u64, cfg.max_active_seqs) + 8 * 1024 * 1024 + 65_536;
-    if (budget_bytes <= fixed) return 0;
+    const overhead = info.weights_bytes_per_rank + sc + gdp_per * @as(u64, cfg.max_active_seqs) + 8 * 1024 * 1024;
+    if (budget_bytes <= overhead) return 0;
+    const rem_pool_aligned = (budget_bytes - overhead) & ~@as(u64, 4095);
+    if (rem_pool_aligned <= 65_536) return 0;
     const blk_b = kvPoolBlockBytesTotal(&info.mc, info.n_dsa, info.has_mtp, cfg.kv_mode);
     if (blk_b == 0) return 0;
-    const fit: u64 = (budget_bytes - fixed) / blk_b;
+    const fit: u64 = (rem_pool_aligned - 65_536) / blk_b;
     const min_blks: u64 = std.math.divCeil(u32, cfg.max_seq_len, types.KV_BLOCK_SIZE) catch unreachable;
     const max_useful: u64 = min_blks * @as(u64, @max(@as(usize, 1), cfg.max_active_seqs));
     return @intCast(@min(fit, max_useful));
@@ -196,6 +198,8 @@ pub fn computePoolBlocksForBudget(
 const Waiting = struct {
     req_id: u64,
     prompt_tokens: []u32,
+    orig_prompt_len: usize,
+    prior_generated: usize = 0,
     sampling: util.sampling.SamplingParams,
     eos_token_id: ?u32,
 };
@@ -207,6 +211,7 @@ const Slot = struct {
     history: std.ArrayList(u32) = .empty,
     sampling: util.sampling.SamplingParams = .{},
     eos_token_id: ?u32 = null,
+    orig_prompt_len: usize = 0,
     prompt_len: usize = 0,
     processed_pos: usize = 0,
     generated_count: usize = 0,
@@ -357,7 +362,7 @@ pub const Mistral5Engine = struct {
             .emit_text = !stop_eos,
             .finished = finished,
             .finish_reason = reason,
-            .prompt_tokens = sl.prompt_len,
+            .prompt_tokens = sl.orig_prompt_len,
             .completion_tokens = sl.generated_count,
             .cached_prompt_tokens = 0,
         });
@@ -408,9 +413,10 @@ pub const Mistral5Engine = struct {
             sl.req_id = wr.req_id;
             sl.sampling = wr.sampling;
             sl.eos_token_id = wr.eos_token_id;
+            sl.orig_prompt_len = wr.orig_prompt_len;
             sl.prompt_len = wr.prompt_tokens.len;
             sl.processed_pos = 0;
-            sl.generated_count = 0;
+            sl.generated_count = wr.prior_generated;
             sl.pending_tok = 0;
             sl.has_draft = false;
             sl.mtp_kv_valid = true;
@@ -486,7 +492,7 @@ pub const Mistral5Engine = struct {
                 .emit_text = false,
                 .finished = true,
                 .finish_reason = "length",
-                .prompt_tokens = sl.prompt_len,
+                .prompt_tokens = sl.orig_prompt_len,
                 .completion_tokens = 0,
                 .cached_prompt_tokens = 0,
             });
@@ -523,7 +529,7 @@ pub const Mistral5Engine = struct {
         try self.rn.argmaxStepTokens(2, &targets);
         if (self.prof) |p| {
             p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
-            p.recordStepEx(prof_mod.nowMonotonicNs() -| t0_ns, 1, 2, 0, 0, false, capture_sink.replayed, false, 0);
+            p.recordStepEx(prof_mod.nowMonotonicNs() -| t0_ns, 0, 1, 0, 0, false, capture_sink.replayed, false, 0);
         }
         self.total_decode_steps += 1;
         self.total_mtp_drafted += 1;
@@ -643,6 +649,8 @@ pub const Mistral5Engine = struct {
     ) !u64 {
         if (images.len > 0) return error.UnsupportedMultimodal;
         if (prompt_tokens.len == 0 or prompt_tokens.len >= self.cfg.max_seq_len) return error.PromptTooLong;
+        const need_blks = std.math.divCeil(u32, @as(u32, @intCast(prompt_tokens.len + 1)), types.KV_BLOCK_SIZE) catch unreachable;
+        if (need_blks > self.rn.kv_pool_blocks) return error.PromptTooLong;
 
         const rid = self.next_req_id;
         self.next_req_id += 1;
@@ -651,6 +659,8 @@ pub const Mistral5Engine = struct {
         try self.waiting.append(self.allocator, .{
             .req_id = rid,
             .prompt_tokens = copy,
+            .orig_prompt_len = prompt_tokens.len,
+            .prior_generated = 0,
             .sampling = sampling,
             .eos_token_id = eos_token_id,
         });
@@ -716,12 +726,12 @@ pub const Mistral5Engine = struct {
             if (newest_active) |victim| {
                 const full_toks = try self.allocator.dupe(u32, victim.history.items);
                 errdefer self.allocator.free(full_toks);
-                var next_sampling = victim.sampling;
-                next_sampling.max_tokens -|= @intCast(victim.generated_count);
                 try self.waiting.insert(self.allocator, 0, .{
                     .req_id = victim.req_id,
                     .prompt_tokens = full_toks,
-                    .sampling = next_sampling,
+                    .orig_prompt_len = victim.orig_prompt_len,
+                    .prior_generated = victim.generated_count,
+                    .sampling = victim.sampling,
                     .eos_token_id = victim.eos_token_id,
                 });
                 try self.rn.releaseSeqBlocks(&victim.seq);

@@ -456,6 +456,18 @@ pub fn runBenchMistral5Kernels(
         };
         for (modes) |md| {
             const kv_mode_u32: u32 = if (md.mode == .int8_per32) abi.HIX2_M5_KV_MODE_INT8_PER32 else abi.HIX2_M5_KV_MODE_FP16;
+            // Populate all logical positions [0..max_ctx) so topk readers never touch uninitialized cache lines.
+            var fill_pos: u32 = 0;
+            while (fill_pos < max_ctx) : (fill_pos += max_m) {
+                const fill_a = abi.Hix2Mistral5DsaKvCommitArgs{
+                    .k_in_va = k_in_d.va, .v_in_va = v_in_d.va, .idx_k_in_va = ik_in_d.va,
+                    .k_cache_va = md.kc, .v_cache_va = md.vc, .idx_k_cache_va = md.ikc,
+                    .pos_ptr_va = 0, .block_table_va = bt_d.va,
+                    .m_tokens = max_m, .head_dim = M5Tp4.dsa_hd, .idx_dim = M5Tp4.idx_hd,
+                    .max_seq_len = max_ctx, .kv_mode = kv_mode_u32, .pos_imm = fill_pos,
+                };
+                try device.submitKernel(q, md.k_com, .{ max_m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fill_a), null);
+            }
             const com_a = abi.Hix2Mistral5DsaKvCommitArgs{
                 .k_in_va = k_in_d.va, .v_in_va = v_in_d.va, .idx_k_in_va = ik_in_d.va,
                 .k_cache_va = md.kc, .v_cache_va = md.vc, .idx_k_cache_va = md.ikc,

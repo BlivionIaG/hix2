@@ -1642,19 +1642,17 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     if (opts.kv_cache_mode_opt == null) {
         const fp16_blocks = mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget);
         if (fp16_blocks < min_pool_blocks) {
-            var i8_cfg = ecfg;
-            i8_cfg.kv_mode = .int8_per32;
-            if (mistral5_engine.computePoolBlocksForBudget(&info, i8_cfg, c.tp_world, budget) >= min_pool_blocks) {
-                kv_mode = .int8_per32;
-                ecfg.kv_mode = .int8_per32;
-                try out.print("[hix2-serve] mistral5 auto-selected kv_cache=int8_per32 (fp16 fit {d}/{d} blocks for ctx={d} TP={d} max_seqs={d})\n", .{
-                    fp16_blocks,
-                    min_pool_blocks,
-                    m5_max_seq,
-                    c.tp_world,
-                    ecfg.max_active_seqs,
-                });
-            }
+            kv_mode = .int8_per32;
+            ecfg.kv_mode = .int8_per32;
+            const i8_blocks = mistral5_engine.computePoolBlocksForBudget(&info, ecfg, c.tp_world, budget);
+            try out.print("[hix2-serve] mistral5 auto-selected kv_cache=int8_per32 (fp16 fit {d}/{d}, int8 fit {d} blocks for ctx={d} TP={d} max_seqs={d})\n", .{
+                fp16_blocks,
+                min_pool_blocks,
+                i8_blocks,
+                m5_max_seq,
+                c.tp_world,
+                ecfg.max_active_seqs,
+            });
         }
     }
 
