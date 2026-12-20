@@ -362,6 +362,7 @@ pub const Mistral5Vision = struct {
         max_patches_override: ?u32,
     ) !Mistral5Vision {
         const cfg = Mistral5VisionConfig.fromWeights(vw, out_hidden_size);
+        if (cfg.head_dim != 64 and cfg.head_dim != 128) return error.UnsupportedVisionHeadDim;
         const max_p = max_patches_override orelse cfg.maxPatches();
         const k = try VisionKernels.load(allocator, io, device, dev_idx, hsaco_dir);
         var arena = try arena_mod.VramArena.init(device, dev_idx, actBytes(cfg, max_p), mem_kind);
@@ -442,6 +443,7 @@ pub const Mistral5Vision = struct {
         hw: SyntheticHostWeights,
     ) !Mistral5Vision {
         if (hw.blocks.len != cfg.num_layers) return error.InvalidVisionConfig;
+        if (cfg.head_dim != 64 and cfg.head_dim != 128) return error.UnsupportedVisionHeadDim;
         const k = try VisionKernels.load(allocator, io, device, dev_idx, hsaco_dir);
         var arena = try arena_mod.VramArena.init(device, dev_idx, weightBytes(cfg) + actBytes(cfg, max_patches), mem_kind);
         errdefer arena.deinit(device);

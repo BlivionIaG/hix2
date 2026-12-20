@@ -655,6 +655,8 @@ pub fn loadWeights(
         const vl: usize = mc_in.vis_num_hidden_layers;
         const vh_heads: usize = mc_in.vis_num_attention_heads;
         if (vh_heads == 0 or (vh % vh_heads) != 0) return error.InvalidModelConfig;
+        const vhd = vh / vh_heads;
+        if (vhd != 64 and vhd != 128) return error.UnsupportedVisionHeadDim;
         const ps: usize = mc_in.vis_patch_size;
         const ms: usize = mc_in.vis_spatial_merge_size;
         const patch_k_raw: usize = 3 * ps * ps;
@@ -675,7 +677,7 @@ pub fn loadWeights(
                 .w2 = try loadF16MatRowSharded(allocator, device, arena, pack, try std.fmt.bufPrint(&kbuf, "{s}.w2.f16", .{vpfx}), vh, vi_dim, 1, 0),
             };
         }
-        const pre_mm_va: u64 = if (pack.getEntry("vis.pre_mm_norm.f16") != null)
+        const pre_mm_va: u64 = if (mc_in.vis_pre_mm_norm and pack.getEntry("vis.pre_mm_norm.f16") != null)
             try loadFullRaw(allocator, device, arena, pack, "vis.pre_mm_norm.f16")
         else
             0;

@@ -364,7 +364,7 @@ fn isTestSuiteName(s: []const u8) bool {
         "kv-offload",    "moe-offload",      "hi2v5",    "iq4", "fitq",
         "real-inkling2", "real-qwen4",       "qwen4",    "qwen4-e2e",
         "qwen4-vision",  "qwen4-megakernel", "qwen4-tp", "lfm3",
-        "vektor1",
+        "mistral5",      "mistral5-vision",  "vektor1",
     };
     for (suites) |name| {
         if (std.mem.eql(u8, s, name)) return true;

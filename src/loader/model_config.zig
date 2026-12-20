@@ -1661,7 +1661,7 @@ fn applyVisionEncoderObj(mc: *ModelConfig, vo: std.json.ObjectMap) void {
         mc.vis_image_size = x;
     };
     if (vo.get("max_image_size")) |v| if (jsonIntU32(v)) |x| {
-        if (x > mc.vis_image_size) mc.vis_image_size = x;
+        mc.vis_image_size = x;
     };
     if (vo.get("rope_theta")) |v| if (jsonFloatF32(v)) |x| {
         mc.vis_rope_theta = x;
