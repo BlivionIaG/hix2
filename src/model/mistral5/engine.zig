@@ -722,18 +722,34 @@ pub const Mistral5Engine = struct {
 
         if (n_dec == 0 and pf_slot == null) {
             if (!any_in_use) return false;
-            // All active slots stalled on shared KV blocks: preempt newest generated-history-free/requeueable slot.
+            // All active slots stalled on shared KV blocks: preempt newest active slot (or finish if un-readmittable).
             if (newest_active) |victim| {
-                const full_toks = try self.allocator.dupe(u32, victim.history.items);
-                errdefer self.allocator.free(full_toks);
-                try self.waiting.insert(self.allocator, 0, .{
-                    .req_id = victim.req_id,
-                    .prompt_tokens = full_toks,
-                    .orig_prompt_len = victim.orig_prompt_len,
-                    .prior_generated = victim.generated_count,
-                    .sampling = victim.sampling,
-                    .eos_token_id = victim.eos_token_id,
-                });
+                const re_need_len: u32 = @min(self.cfg.max_seq_len, @as(u32, @intCast(victim.history.items.len + 1)));
+                const re_need_blks = std.math.divCeil(u32, re_need_len, types.KV_BLOCK_SIZE) catch unreachable;
+                if (re_need_blks > self.rn.kv_pool_blocks) {
+                    try self.deltas.append(self.allocator, .{
+                        .req_id = victim.req_id,
+                        .token_id = 0,
+                        .emit_text = false,
+                        .finished = true,
+                        .finish_reason = "length",
+                        .prompt_tokens = victim.orig_prompt_len,
+                        .completion_tokens = victim.generated_count,
+                        .cached_prompt_tokens = 0,
+                    });
+                    self.total_requests_completed += 1;
+                } else {
+                    const full_toks = try self.allocator.dupe(u32, victim.history.items);
+                    errdefer self.allocator.free(full_toks);
+                    try self.waiting.insert(self.allocator, 0, .{
+                        .req_id = victim.req_id,
+                        .prompt_tokens = full_toks,
+                        .orig_prompt_len = victim.orig_prompt_len,
+                        .prior_generated = victim.generated_count,
+                        .sampling = victim.sampling,
+                        .eos_token_id = victim.eos_token_id,
+                    });
+                }
                 try self.rn.releaseSeqBlocks(&victim.seq);
                 victim.in_use = false;
                 victim.has_draft = false;
