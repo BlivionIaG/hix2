@@ -369,20 +369,32 @@ pub const Mistral5Engine = struct {
         }
     }
 
+    fn extraBlocksForEndPos(seq: *const types.SeqSlot, max_seq_len: u32, end_pos: u32) u32 {
+        const clamped = @min(max_seq_len, end_pos);
+        const req_blks = std.math.divCeil(u32, clamped, types.KV_BLOCK_SIZE) catch unreachable;
+        return req_blks -| @as(u32, @intCast(seq.blocks.items.len));
+    }
+
     fn admitWaiting(self: *Mistral5Engine) !void {
         while (self.waiting.items.len > 0) {
             var free_slot: ?*Slot = null;
+            var reserved_active_blks: u32 = 0;
             for (self.slots) |*sl| {
                 if (!sl.in_use) {
-                    free_slot = sl;
-                    break;
+                    if (free_slot == null) free_slot = sl;
+                } else {
+                    const target_end: u32 = @intCast(@min(
+                        @as(usize, self.cfg.max_seq_len),
+                        @max(sl.prompt_len + 1, sl.processed_pos + 2),
+                    ));
+                    reserved_active_blks +|= extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, target_end);
                 }
             }
             const sl = free_slot orelse break;
             const wr0 = self.waiting.items[0];
             const min_need: u32 = @min(self.cfg.max_seq_len, @as(u32, @intCast(wr0.prompt_tokens.len + 1)));
             const need_blks = std.math.divCeil(u32, min_need, types.KV_BLOCK_SIZE) catch unreachable;
-            if (self.rn.freeBlocksCount() < need_blks) break;
+            if (self.rn.freeBlocksCount() < need_blks +| reserved_active_blks) break;
 
             const wr = self.waiting.orderedRemove(0);
             defer self.allocator.free(wr.prompt_tokens);
@@ -525,12 +537,19 @@ pub const Mistral5Engine = struct {
 
             try self.emitToken(sl, draft);
             if (sl.in_use) {
+                const t1_ns: u64 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
+                if (self.prof) |p| p.beginKernelTraceStep();
+                errdefer if (self.prof) |p| p.endKernelTraceStep(self.rn.ranks[0].dev_idx, false);
                 const t1 = targets[1];
                 try self.rn.captureBaseStreamsForMtp(&sl.seq, 2, 0, false);
                 const pair_mtp = [2]u32{ draft, t1 };
                 sl.draft_tok = try self.rn.forwardMtpBatch(&sl.seq, &pair_mtp, base_pos, false, true);
                 sl.pending_tok = t1;
                 sl.has_draft = true;
+                if (self.prof) |p| {
+                    p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
+                    p.recordStepEx(prof_mod.nowMonotonicNs() -| t1_ns, 0, 1, 0, 0, false, false, false, 0);
+                }
                 try self.emitToken(sl, t1);
             }
         } else {
@@ -542,14 +561,17 @@ pub const Mistral5Engine = struct {
             const t0 = targets[0];
             try self.emitToken(sl, t0);
             if (sl.in_use) {
+                const t1_ns: u64 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
+                if (self.prof) |p| p.beginKernelTraceStep();
+                errdefer if (self.prof) |p| p.endKernelTraceStep(self.rn.ranks[0].dev_idx, false);
                 sl.draft_tok = try self.rn.forwardMtpDraftStep(&sl.seq, 0, t0, base_pos, false);
                 sl.pending_tok = t0;
                 sl.has_draft = true;
+                if (self.prof) |p| {
+                    p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
+                    p.recordStepEx(prof_mod.nowMonotonicNs() -| t1_ns, 0, 1, 0, 0, false, false, false, 0);
+                }
             }
-        }
-        if (self.prof) |p| {
-            p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
-            p.recordStepEx(prof_mod.nowMonotonicNs() -| t0_ns, 0, 1, 0, 0, false, capture_sink.replayed, false, 0);
         }
     }
 
@@ -659,23 +681,55 @@ pub const Mistral5Engine = struct {
     pub fn step(self: *Mistral5Engine) !bool {
         try self.admitWaiting();
 
+        var free_rem: u32 = self.rn.freeBlocksCount();
         var dec_slots: [max_batch_slots]*Slot = undefined;
         var n_dec: usize = 0;
         var pf_slot: ?*Slot = null;
+        var any_in_use: bool = false;
+        var newest_active: ?*Slot = null;
 
         for (self.slots) |*sl| {
             if (!sl.in_use) continue;
+            any_in_use = true;
+            if (newest_active == null or sl.req_id > newest_active.?.req_id) newest_active = sl;
             if (sl.processed_pos < sl.prompt_len) {
-                if (pf_slot == null) pf_slot = sl;
+                if (pf_slot == null) {
+                    const next_need = extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, sl.seq.pos + 1);
+                    if (next_need <= free_rem) pf_slot = sl;
+                }
             } else {
                 if (n_dec < max_batch_slots) {
-                    dec_slots[n_dec] = sl;
-                    n_dec += 1;
+                    const dec_lookahead: u32 = if (self.active_mtp and sl.has_draft) 2 else 1;
+                    const need_b = extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, sl.seq.pos + dec_lookahead);
+                    if (need_b <= free_rem) {
+                        free_rem -= need_b;
+                        dec_slots[n_dec] = sl;
+                        n_dec += 1;
+                    }
                 }
             }
         }
 
-        if (n_dec == 0 and pf_slot == null) return false;
+        if (n_dec == 0 and pf_slot == null) {
+            if (!any_in_use) return false;
+            // All active slots stalled on shared KV blocks: preempt newest generated-history-free/requeueable slot.
+            if (newest_active) |victim| {
+                const full_toks = try self.allocator.dupe(u32, victim.history.items);
+                errdefer self.allocator.free(full_toks);
+                var next_sampling = victim.sampling;
+                next_sampling.max_tokens -|= @intCast(victim.generated_count);
+                try self.waiting.insert(self.allocator, 0, .{
+                    .req_id = victim.req_id,
+                    .prompt_tokens = full_toks,
+                    .sampling = next_sampling,
+                    .eos_token_id = victim.eos_token_id,
+                });
+                try self.rn.releaseSeqBlocks(&victim.seq);
+                victim.in_use = false;
+                victim.has_draft = false;
+            }
+            return self.hasActiveWork();
+        }
 
         if (n_dec > 0 and (pf_slot == null or !self.prefer_prefill)) {
             if (n_dec == 1 and self.active_mtp and dec_slots[0].has_draft and
@@ -688,7 +742,10 @@ pub const Mistral5Engine = struct {
             }
             self.prefer_prefill = (pf_slot != null);
         } else if (pf_slot) |pf| {
-            const chunk_cap: u32 = if (n_dec > 0) @min(self.cfg.max_chunk, 512) else self.cfg.max_chunk;
+            var chunk_cap: u32 = if (n_dec > 0) @min(self.cfg.max_chunk, 512) else self.cfg.max_chunk;
+            const avail_toks: u32 = self.rn.freeBlocksCount() *| types.KV_BLOCK_SIZE +
+                (@as(u32, @intCast(pf.seq.blocks.items.len)) *| types.KV_BLOCK_SIZE -| pf.seq.pos);
+            if (avail_toks > 0) chunk_cap = @min(chunk_cap, avail_toks);
             try self.runPrefillChunk(pf, chunk_cap);
             self.prefer_prefill = false;
         }
