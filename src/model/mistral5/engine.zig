@@ -177,8 +177,11 @@ pub fn estimateScratchBytes(
 fn estimateVisionScratchBytes(info: *const weights_mod.PackVramInfo) u64 {
     if (!info.has_vision) return 0;
     const vc = vision_mod.Mistral5VisionConfig.fromModelConfig(info.mc);
-    // Accounts for Mistral5Vision.initFromWeights arena (actBytes) plus staging/VCN buffers on rank 0.
-    return std.mem.alignForward(u64, vision_mod.Mistral5Vision.actBytes(vc, vc.maxPatches()) + 64 * 1024 * 1024, 4096);
+    const src_max: u64 = if (vc.max_image_size >= 1540) 8192 else vc.max_image_size;
+    // Accounts for Mistral5Vision.initFromWeights arena (actBytes), max accepted source raw_buf (8192x8192 RGB),
+    // separable resize_tmp_buf (8192 x max_image_size x f32x3), plus VCN NV12 pool headroom on rank 0.
+    const staging_b: u64 = src_max * src_max * 3 + src_max * vc.max_image_size * 3 * @sizeOf(f32) + 64 * 1024 * 1024;
+    return std.mem.alignForward(u64, vision_mod.Mistral5Vision.actBytes(vc, vc.maxPatches()) + staging_b, 4096);
 }
 
 pub fn estimateVramBreakdown(
@@ -519,6 +522,7 @@ pub const Mistral5Engine = struct {
         });
         if (finished) {
             try self.rn.releaseSeqBlocks(&sl.seq);
+            sl.freeVision(self.allocator);
             sl.in_use = false;
             sl.has_draft = false;
             self.total_requests_completed += 1;
@@ -701,6 +705,7 @@ pub const Mistral5Engine = struct {
                 .completion_tokens = 0,
                 .cached_prompt_tokens = 0,
             });
+            sl.freeVision(self.allocator);
             sl.in_use = false;
             sl.has_draft = false;
             self.total_requests_completed += 1;
