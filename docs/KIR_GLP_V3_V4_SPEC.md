@@ -144,12 +144,12 @@ In `hix2`, KV prefix caching (`src/mem/radix_tree.zig::RadixTree` and per-engine
 
 Therefore, every prefix-cache lookup and snapshot admission **must** bind a canonical 128-bit or 64-bit `SteerCacheSalt` computed from **all** effective steering state:
 
-$$\text{SteerCacheSalt} = \text{Hash64/128}\Big( \text{steer\_enabled},\; \text{mode},\; \text{content\_sha256},\; \text{tensor\_coords},\; \text{spec\_version},\; \text{hook\_point},\; \text{clamp},\; \text{clamp\_tau},\; \text{stream\_convention},\; \text{layer\_biases},\; \text{dir\_scales},\; \text{layer\_scales},\; \text{layer\_filter\_mask},\; \text{alpha\_eff\_bits} \Big)$$
+$$\text{SteerCacheSalt} = \text{Hash64/128}\Big( \text{steer\_enabled},\; \text{mode},\; \text{computed\_payload\_sha256},\; \text{tensor\_coords},\; \text{spec\_version},\; \text{hook\_point},\; \text{clamp},\; \text{clamp\_tau},\; \text{layer\_taus},\; \text{stream\_convention},\; \text{layer\_biases},\; \text{dir\_scales},\; \text{layer\_scales},\; \text{layer\_filter\_mask},\; \text{alpha\_eff\_bits} \Big)$$
 
 Normative rules:
 1. When `--steer-file` is omitted or effective `alpha_eff == 0.0` (canonicalized `+0.0` / `-0.0` → `0x00000000`), `SteerCacheSalt = 0` (stock unsteered prefix pool — safe to share with unsteered requests because `alpha = 0` is bit-identical to stock).
-2. Because `content_sha256` hashes raw tensor payloads without tensor names (`§2.3.3`), two steering files sharing identical floats assigned to different `direction.N.j` / `probe.N.j` coordinates or different `glp.mode` (`project` vs. `add`) produce different activations; binding `mode` and canonical sorted `(tensor_kind, L, j)` `tensor_coords` into `SteerCacheSalt` prevents cross-layer or cross-mode cache aliasing.
-3. Two requests with identical prompt tokens **must not** share a `RadixTree` match or prefix snapshot if their `SteerCacheSalt` differs (even if only `mode`, tensor layer assignments, `probe.*`, `layer_biases`, `clamp`, `tau`, `stream_convention`, or per-request `steer_alpha` changed).
+2. Always compute `computed_payload_sha256` from canonical raw `direction.*` / `probe.*` tensor bytes at load time even when `glp.content_sha256` metadata is absent (and verify equality whenever metadata is present). Include canonical per-layer/per-component effective `layer_taus` alongside `clamp_tau`, `mode` (`project` vs. `add`), and canonical sorted `(tensor_kind, L, j)` `tensor_coords` so files differing in payload, thresholds, layer assignments, or mode never alias in prefix/radix caches.
+3. Two requests with identical prompt tokens **must not** share a `RadixTree` match or prefix snapshot if their `SteerCacheSalt` differs (even if only `mode`, tensor payloads or layer assignments, `probe.*`, `layer_biases`, `clamp`, `clamp_tau`/`layer_taus`, `stream_convention`, or per-request `steer_alpha` changed).
 4. **Current baseline gap to close:** `Qwen4Engine` (`src/model/qwen4/engine.zig::steerAlphaMatchesSnap`) currently checks `steer_alpha_bits` on `snaps[ss]` and skips caching when `sl.sampling.steer_alpha != st.default_alpha`, assuming a static server-wide `--steer-file`. Moving to a `SteerCacheSalt` keyed directly on `RadixTree` / snapshot metadata supports per-request overrides, hot-reloaded or multi-vector steering, and cross-model prefix safety across `qwen4`, `mistral5`, `deepseek41`, and `lfm3`.
 
 #### 2.4.2 Optional Reader-Side Runtime Gating
@@ -172,7 +172,7 @@ Today, GLP steering lives in Qwen4-specific files (`abi/qwen4/hix2_qwen4_abi.h::
 |---|---|---|---|
 | `kir.glp_project` | $h \leftarrow h - \sum_j \alpha_{t,L,j}\,\phi(w_{L,j}\cdot r(h) - b_{L,j})\,\hat{v}_{L,j}$ | `residual_stream_post_layer`, `ffn_out_pre_residual` | Supports `single`, `mean`, `per_stream`, `concat` via `stream_convention`; `clamp ∈ {none, relu}`; oblique `probe.*` + `layer_biases`. |
 | `kir.glp_hc_fold_project` | $\bar{h} = \text{mean}_c(S_c)$ (or per `stream_convention`), compute $\Delta$ once (or per stream), update $S_c \leftarrow S_c - \Delta$ | `hc_fold_pre_engram` | Operates on `[M, C, H]` multi-copy HC or Wide Residual streams immediately post-fold, pre-Engram/next-norm. |
-| `kir.glp_attn_writer_project` | Project attention output `sub_out` (`[M, H]` or `[M, C, H]`) using same `(V, W, b, \phi, \alpha)` stack | `attn_out_pre_residual` & mandatory companion to `hc_fold_pre_engram` | Atomically armed with `kir.glp_hc_fold_project` whenever `hook_point == hc_fold_pre_engram`. |
+| `kir.glp_attn_writer_project` | Project attention output `sub_out` (`[M, H]` or `[M, C, H]`) using same `(V, W, b, \phi, \alpha)` stack | `attn_out_pre_residual` & mandatory companion to `hc_fold_pre_engram` | Atomically armed with `kir.glp_hc_fold_project` whenever `hook_point == hc_fold_pre_engram`. Because the attention output writer operates on `H`-wide `sub_out`, `hc_fold_pre_engram` requires `D == H` (`stream_convention ∈ {mean, per_stream, single}`); combining `hc_fold_pre_engram` with `concat` ($D = S \cdot H > H$) **must fail closed** (`error.GlpCannotArmCompanionWriter`) before arming either site. |
 | `kir.glp_add` | $h \leftarrow h + \sum_j \alpha_{t,L,j}\,\hat{v}_{L,j}$ | Any additive control-vector site (`mode == .add`) | Legacy llama.cpp `--control-vector` compatibility; rejects `glp.clamp = "relu"` and `probe.*`. |
 
 ### 3.2 Common C/Zig ABI (`abi/common/hix2_glp_abi.h`)
@@ -272,8 +272,8 @@ static_assert(sizeof(struct Hix2GlpArgs) == 104, "Hix2GlpArgs size");
 
 **Design notes on `Hix2GlpArgs`:**
 1. **`read_probes_va == write_dirs_va` when orthogonal:** Eliminates conditional branches in the inner dot-product loop; v1–v3 orthogonal files bind `read_probes_va = layerDirsVa(r, L)`.
-2. **`biases_va == 0` / `taus_va == 0` fast default:** When absent, kernel uses `0.0f` without extra global loads.
-3. **Per-token layer masks + GPU-resident early-exit without CPU graph invalidation:** Each workgroup (serving token `t = blockIdx.x`) checks `tok_alphas_va[t] == 0.0f` and `(tok_layer_masks_va[t * 2 + (L >> 6)] >> (L & 63)) & 1u == 0` (`s_load` on AMDGCN or constant/unified load on Metal, broadcast via first lane / uniform per token) and **returns immediately before touching `x_io_va`**, preserving per-request layer filters and `alpha = 0` bit-identity in heterogeneous batches inside a static captured graph.
+2. **`biases_va == 0` / `taus_va == 0` / `tok_alphas_va == 0` / `tok_layer_masks_va == 0` null-sentinel guards:** All optional tables **must** be null-checked before dereferencing (`biases_va == 0 -> 0.0f`, `taus_va == 0 -> 0.0f`, `tok_alphas_va == 0 -> alpha`, `tok_layer_masks_va == 0 -> all layers enabled`). Never read through a zero VA.
+3. **Per-token layer masks + GPU-resident early-exit without CPU graph invalidation:** Across all four `kir.glp_*` ops, grid axis `x = blockIdx.x` **always** indexes the request token `t ∈ [0, m_tokens)`. Each workgroup resolves `alpha_t = (tok_alphas_va != 0) ? tok_alphas_va[t] : alpha` and `layer_enabled = (tok_layer_masks_va == 0) || (((tok_layer_masks_va[t * 2 + (L >> 6)] >> (L & 63)) & 1u) != 0)` (broadcast/kept uniform per token CTA) and **returns immediately if `alpha_t == 0.0f || !layer_enabled` before touching `x_io_va`**, preserving per-request layer filters and `alpha = 0` bit-identity inside a static captured graph.
 
 ### 3.3 Shared `GlpHookTable` & Multi-Model Binding Registry
 
@@ -327,7 +327,7 @@ Per `docs/KIR_SPEC.md` and `tools/kir/graph_contract.zig`, `serve` runs in `.str
    - `PatchKind` (`src/hal/aql_graph.zig`) optionally adds `glp_alpha_buf_va_u64` / `glp_layer_masks_va_u64` if single-graph `io_slot` sharing is desired, or continues indexing `(io_slot)` in the graph key (`<= 2` graphs total regardless of `steer_alpha` values).
 3. **Unconditional Kernel Emission + Fast GPU Exit:**
    - Inside a captured graph, `kir.glp_*` is emitted unconditionally for every layer present in the loaded GLP vector (or covered by `--steer-layers`).
-   - When `tok_alphas_va[t] == 0.0f` or token `t`'s bit in `tok_layer_masks_va[t * 2 + (L >> 6)]` is `0`, the kernel exits on its first uniform per-token branch **before any read/modify/write on `x_io_va`**, preserving bit-exact stock behavior at negligible cost.
+   - When `alpha_t == 0.0f` or `tok_layer_masks_va != 0` has token `t`'s bit for layer `L` cleared, the kernel exits on its first uniform per-token branch **before any read/modify/write on `x_io_va`**, preserving bit-exact stock behavior at negligible cost.
 4. **Fused Norm-Combine Suppression:**
    - Just as `forward.zig:8710` suppresses fusing the next layer's `hc_combine_norm` on active steered layers (`residual_stream_post_layer` and `hc_fold_pre_engram`), any engine with fused post-residual norm kernels **must** split the fuse point on layers covered by the loaded GLP file's active layer set (static at model load, so graph topology remains fixed across requests).
 5. **Metal Replay & ICB Path (`HIX2-KIR-Metal`):**
@@ -344,7 +344,7 @@ New shared HIP header `kernels/hip/common/hix2_kir_glp.h` and emitted module `ke
 
 1. **Workgroup & Reduction Geometry:**
    - `256` threads/workgroup (`8` Wave32 waves), `__launch_bounds__(256)`.
-   - Grid: `(m_tokens, 1, 1)` for `kir.glp_project` / `kir.glp_hc_fold_project` / `kir.glp_attn_writer_project`; `(m_tokens * hc_rows, ceil_div(D, 256), 1)` for `kir.glp_add`.
+   - Grid: `(m_tokens, 1, 1)` for `kir.glp_project` / `kir.glp_hc_fold_project` / `kir.glp_attn_writer_project`; `(m_tokens, ceil_div(D, 256), hc_rows)` for `kir.glp_add`, where `hc_rows = (stream_conv == HIX2_GLP_STREAM_SINGLE || stream_conv == HIX2_GLP_STREAM_CONCAT) ? 1 : hc_count` and `blockIdx.z` selects copy `s ∈ [0, hc_rows)`. Thus `t = blockIdx.x` indexes `tok_alphas_va` and `tok_layer_masks_va` consistently across all ops.
    - Wave reduction uses `ds_swizzle` butterfly (`hix2_wave_sum_f32` in `hix2_common.h`) followed by `hix2_block_sum_256_f32` over `s_red[8]` (`32 B` LDS) and `s_coeff[64]` (`256 B` LDS) → total **288 B LDS** (`<= 512 B`, zero LDS occupancy bottleneck).
 2. **Vectorized Memory Access & Precision:**
    - Align-checked `float4` (`raw_buffer_load_b128` / `global_load_dwordx4`) on `write_dirs_va`, `read_probes_va`, and `F32` `x_io_va`, or `uint2` (`hix2_unpack_h2_word` / `hix2_pack_h2_bits`) on `F16`/`BF16` streams, with scalar tail fallback when `D` or VA is unaligned.
@@ -387,11 +387,11 @@ New shared Metal kernel header/file `kernels/metal/common/glp_common.metal` buil
    - Because `Hix2GlpArgs` carries `uint64_t` `gpuAddress` VAs directly into unified memory, Metal kernels dereference `device float*` / `device half*` directly (matching `common_ops.metal` / `dense_gemm.metal`) with zero extra buffer binding slots per layer.
 4. **Cross-Backend Numerical Parity Tolerance vs. CPU `f64` Reference (`applySteerHost`):**
 
-| Stream Activation Dtype | Max Abs Error vs. CPU `f64` (`H <= 8192`, `rank <= 8`, `\|h\|_\infty <= 64`) | Notes |
+| Stream Activation Dtype | Parity Gate vs. CPU `f64` Reference (`H <= 8192`, `rank <= 8`, `\|h\|_\infty <= 64`) | Notes |
 |---|---|---|
 | **FP32** (`HIX2_GLP_DTYPE_F32`) | `max_abs_err <= 1e-5` (typical `~1e-7`–`5e-8`) | Matches `weightless` `GLP.md` Metal (`2.98e-8`) & CUDA (`5.41e-8`) replication bounds. |
-| **FP16** (`HIX2_GLP_DTYPE_F16`) | `max_abs_err <= 1e-3` (<= 2 ULP of `half` at stream magnitude) | Reduction in FP32; single final `float -> half` RTNE cast matches CPU `f64 -> f16`. |
-| **BF16** (`HIX2_GLP_DTYPE_BF16`) | `max_abs_err <= 1e-2` (<= 1 ULP of `bf16` at stream magnitude) | Reduction in FP32; single final `float -> bf16` RTNE cast. |
+| **FP16** (`HIX2_GLP_DTYPE_F16`) | Exact match or `<= 2 ULP(h_ref)` against CPU `f64` reference **rounded to `f16`** | Accumulation/projection runs in FP32 with one final RTNE cast (`half`), avoiding ULP step false positives at `\|h\| = 64` (1 ULP = `0.03125`). |
+| **BF16** (`HIX2_GLP_DTYPE_BF16`) | Exact match or `<= 1 ULP(h_ref)` against CPU `f64` reference **rounded to `bf16`** | Accumulation/projection runs in FP32 with one final RTNE cast (`bf16`). |
 
 ---
 
@@ -409,7 +409,7 @@ Every `glp` implementation in `hix2` **must** pass all rows below (host unit tes
 | **C4** | SHA-256 (v1–v4) | v1–v3 `sha256(directions)` preserved bit-for-bit; v4 oblique `sha256(directions \|\| probes)` out-of-order tensor table passes; corrupt byte fails; orphan `probe_sha256` fails. | `GlpContentSha256Mismatch`, `GlpProbeSha256Mismatch`, `GlpOrphanProbeSha256`. |
 | **C5** | Clamp & Sign | `clamp = "unknown"` fails; `clamp = "relu"` with `mode = "add"` fails; negative `orientation_margin` fails; missing `orientation_margin` with `relu` warns; negative `tau` fails. | `GlpUnsupportedClamp`, `GlpClampRequiresProjectMode`, `GlpInvalidOrientationMargin`, `GlpInvalidClampTau`. |
 | **C6** | Stream Convention | Unrecognized `stream_convention` fails; $D \ne H$ without `stream_convention` on v4 fails; `single` edits stream 0 only; `mean` edits all copies by $\Delta(\bar{h})$; `per_stream` clamps per copy; `concat` flattens $S \cdot H$. | Exact numerical match vs. CPU `f64` reference for all 4 modes. |
-| **C7** | Oblique & Bias | Mixed `probe.*` coverage fails; zero/non-finite probe fails; `max\|W V^T - I\| > 1e-3` fails; `\|w\| > 4` warns; `layer_biases` with missing `rank > 1` dir or missing layer fails; `W = V, b = 0, clamp = none` is bit-exact to v1–v3; $\alpha = 1, b = W \mu_{\text{neg}}$ maps $\mu_{\text{pos}} \to \mu_{\text{neg}}$. | `GlpProbeParityMismatch`, `GlpNonBiorthogonalProbes`, `GlpInvalidLayerBiases`. |
+| **C7** | Oblique & Bias | Mixed `probe.*` coverage fails; zero/non-finite probe fails; `max\|W V^T - I\| > 1e-3` fails; `\|w\| > 4` warns; `layer_biases` with missing `rank > 1` dir or missing layer fails; `W = V, b = 0, clamp = none` is bit-exact to v1–v3; $\alpha = 1, b = W \mu_{\text{neg}}$ maps projected coordinates $W P(\mu_{\text{pos}}) = W \mu_{\text{neg}}$ (and $P(\mu_{\text{pos}}) = \mu_{\text{neg}}$ when $\mu_{\text{pos}} - \mu_{\text{neg}} \in \text{span}(V)$). | `GlpProbeParityMismatch`, `GlpNonBiorthogonalProbes`, `GlpInvalidLayerBiases`. |
 | **C8** | `hc_fold_pre_engram` | Non-HC model fails; missing companion `attn_writer` support fails; `derived_at != hook_point` warns and proceeds. | Both fold + `o_proj`/`wo_b` armed atomically. |
 | **C9** | `alpha = 0` & Zero-Eager | `alpha = 0.0` (both CLI/default and per-request `"steer_alpha": 0.0`) produces **bit-identical** logits/tokens to unsteered stock run; changing `steer_alpha` across `[4.0, 0.0, 1.35]` in consecutive requests produces **zero** new `AqlGraph` / Metal captures. | `0` graph recaptures after warmup; bit-exact `std.mem.eql(u8, ...)` on output tokens & logits. |
 | **C10** | Radix Salt | Two identical prompts differing only in `steer_alpha`, `probe.*`, `layer_biases`, `clamp`, `tau`, `stream_convention`, or active layer mask **never** hit the same `RadixTree` / snapshot entry; `alpha = 0` shares stock pool safely. | `0` cross-contamination hits across mismatched salts. |
