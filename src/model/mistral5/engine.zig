@@ -1106,6 +1106,7 @@ pub const Mistral5Engine = struct {
             .total_requests_completed = self.total_requests_completed,
             .total_requests_cancelled = self.total_requests_cancelled,
             .total_radix_hits = self.total_radix_hits,
+            .total_radix_evictions = self.total_radix_evictions,
         };
     }
 
@@ -1126,6 +1127,8 @@ pub const Mistral5Engine = struct {
         if (self.radix) |*rt| {
             const freed = rt.clearUniformAll(self.rn.uniformBlockPool());
             self.total_radix_evictions += freed;
+            // Surviving nodes pinned by active requests must drop snapshot refs before slot reuse.
+            rt.detachAllSnapshots();
         }
         for (self.snaps) |*sp| sp.used = false;
     }

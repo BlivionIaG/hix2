@@ -1206,6 +1206,12 @@ pub const RadixTree = struct {
         }
     }
 
+    pub fn detachAllSnapshots(self: *RadixTree) void {
+        for (self.nodes.items) |*node| {
+            if (node.alive) node.pinned_snapshot_slot = null;
+        }
+    }
+
     fn findTailEvictCandidate(self: *const RadixTree, pager: *const KvPagerMod.KvPager, include_offloaded: bool) ?u32 {
         const tails = [_]u32{ self.prob_tail, self.prot_tail };
         for (tails) |start| {
@@ -1785,6 +1791,12 @@ test "RadixTree UniformBlockPool prefix match, snapshot boundary fallback, refco
     const ev1 = tree.evictUniformLru(h.pool(), 3, &freed_snaps, allocator);
     try std.testing.expectEqual(@as(usize, 1), ev1);
     try std.testing.expectEqualSlices(u32, &.{2}, freed_snaps.items);
+
+    // Calling clearUniformAll + detachAllSnapshots while bound holds refs must strip snapshot 1 from surviving nodes.
+    try std.testing.expectEqual(@as(usize, 0), tree.clearUniformAll(h.pool()));
+    tree.detachAllSnapshots();
+    try std.testing.expectEqual(@as(usize, 2), tree.cached_blocks);
+    try std.testing.expectEqual(@as(?u32, null), tree.matchPrefix(&p_a).snapshot_slot);
 
     for (bound.items) |b| PoolHarness.release(&h, b);
     const ev2 = tree.clearUniformAll(h.pool());

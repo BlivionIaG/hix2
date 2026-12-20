@@ -2152,13 +2152,38 @@ fn runSyntheticEngineAndTpTest(
             return error.VerificationFailed;
         }
 
+        // Verify clearRadixCache with active pinned request detaches surviving snapshot pins + exports total_radix_evictions
+        const r_d = try eng_pc.enqueue(&prompt_b, &.{}, .{ .max_tokens = 2, .temperature = 0.0 }, null);
+        _ = try eng_pc.step(); // admits r_d (retains blocks 0..2) and runs chunk 1
         eng_pc.clearRadixCache();
-        if (eng_pc.rn.freeBlocksCount() != eng_pc.rn.kv_pool_blocks) {
-            try out.print("[FAIL] mistral5_prefix_{s}_{s}_leak: free={d} total={d}\n", .{ tag, st_lbl, eng_pc.rn.freeBlocksCount(), eng_pc.rn.kv_pool_blocks });
+        if (eng_pc.radix.?.matchPrefix(&prompt_b).snapshot_slot != null) {
+            try out.print("[FAIL] mistral5_prefix_{s}_{s}_clear_pinned: surviving node kept stale snapshot pin\n", .{ tag, st_lbl });
             return error.VerificationFailed;
         }
-        try out.print("[PASS] mistral5_prefix_cache_{s}_{s}: hit48={d} hit32={d} radix_hits={d} free={d}/{d}\n", .{
-            tag, st_lbl, cb, cc, eng_pc.total_radix_hits, eng_pc.rn.freeBlocksCount(), eng_pc.rn.kv_pool_blocks,
+        while (try eng_pc.step()) {
+            const ds = try eng_pc.takeDeltas(allocator);
+            allocator.free(ds);
+        }
+        const dsd_fin = try eng_pc.takeDeltas(allocator);
+        allocator.free(dsd_fin);
+        _ = r_d;
+        // Re-running prompt_a[0..48] while old surviving nodes exist without snapshot pins must not hit stale snapshot 0
+        var pc_e: std.ArrayList(u32) = .empty;
+        defer pc_e.deinit(allocator);
+        const ce = try runPcReq(eng_pc, allocator, prompt_a[0..48], 2, &pc_e);
+        if (ce != 0) {
+            try out.print("[FAIL] mistral5_prefix_{s}_{s}_stale_snap: got cached={d}\n", .{ tag, st_lbl, ce });
+            return error.VerificationFailed;
+        }
+
+        eng_pc.clearRadixCache();
+        const ms = eng_pc.snapshotMetrics();
+        if (eng_pc.rn.freeBlocksCount() != eng_pc.rn.kv_pool_blocks or ms.total_radix_evictions == 0) {
+            try out.print("[FAIL] mistral5_prefix_{s}_{s}_leak: free={d} total={d} evict={d}\n", .{ tag, st_lbl, eng_pc.rn.freeBlocksCount(), eng_pc.rn.kv_pool_blocks, ms.total_radix_evictions });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] mistral5_prefix_cache_{s}_{s}: hit48={d} hit32={d} radix_hits={d} evictions={d} free={d}/{d}\n", .{
+            tag, st_lbl, cb, cc, ms.total_radix_hits, ms.total_radix_evictions, eng_pc.rn.freeBlocksCount(), eng_pc.rn.kv_pool_blocks,
         });
         try out.flush();
     }
