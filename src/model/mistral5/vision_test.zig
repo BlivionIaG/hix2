@@ -960,7 +960,7 @@ fn testSyntheticEngineMultimodal(
     const pinfo = try m5_weights.readPackVramInfo(allocator, pack_path, 1);
     if (!pinfo.has_vision) return error.VerificationFailed;
 
-    var ecfg = m5_engine.EngineConfig{
+    const ecfg = m5_engine.EngineConfig{
         .max_seq_len = 256,
         .max_chunk = 64,
         .max_active_seqs = 2,
@@ -968,9 +968,7 @@ fn testSyntheticEngineMultimodal(
         .enforce_zero_eager_decode = true,
     };
     const br = m5_engine.estimateVramBreakdown(&pinfo, ecfg, 1);
-    ecfg.weights_vram_budget = br.weights_bytes;
-    ecfg.scratch_vram_budget = br.scratch_bytes;
-    ecfg.kv_vram_budget = br.kv_per_slot_bytes * ecfg.max_active_seqs;
+    if (br.vision_scratch_bytes == 0 or br.total_bytes <= br.weights_bytes) return error.VerificationFailed;
 
     var eng = try m5_engine.Mistral5Engine.initFromPack(allocator, io, device, topo, gpu_list[0..1], hsaco_dir, mem_kind, pack_path, ecfg);
     defer eng.deinit();

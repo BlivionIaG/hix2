@@ -499,8 +499,8 @@ pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_
         }
     }
     // Tight alignment + hi2v6 descriptor + slice-header headroom (~64 MiB).
-    // Include rank-0 vision weights + scratch headroom in weights_bytes_per_rank so uniform KV sizing stays safe on rank 0.
-    const vis_reserve: u64 = if (has_vision) vis_weights_bytes + 700 * 1024 * 1024 else 0;
+    // Include rank-0 vision weights in weights_bytes_per_rank; vision scratch arena is accounted separately in VramBreakdown.
+    const vis_reserve: u64 = if (has_vision) vis_weights_bytes else 0;
     const padded = total_weights_bytes + vis_reserve + 64 * 1024 * 1024;
     return .{
         .mc = mc,

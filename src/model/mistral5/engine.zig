@@ -44,6 +44,7 @@ pub const EngineConfig = struct {
 pub const VramBreakdown = struct {
     weights_bytes: u64,
     scratch_bytes: u64,
+    vision_scratch_bytes: u64 = 0,
     gdp_per_slot_bytes: u64,
     kv_pool_bytes: u64,
     kv_stream_vram_bytes: u64 = 0,
@@ -173,6 +174,13 @@ pub fn estimateScratchBytes(
     return std.mem.alignForward(u64, raw, 4096);
 }
 
+fn estimateVisionScratchBytes(info: *const weights_mod.PackVramInfo) u64 {
+    if (!info.has_vision) return 0;
+    const vc = vision_mod.Mistral5VisionConfig.fromModelConfig(info.mc);
+    // Accounts for Mistral5Vision.initFromWeights arena (actBytes) plus staging/VCN buffers on rank 0.
+    return std.mem.alignForward(u64, vision_mod.Mistral5Vision.actBytes(vc, vc.maxPatches()) + 64 * 1024 * 1024, 4096);
+}
+
 pub fn estimateVramBreakdown(
     info: *const weights_mod.PackVramInfo,
     cfg: EngineConfig,
@@ -180,6 +188,7 @@ pub fn estimateVramBreakdown(
 ) VramBreakdown {
     const gdp_per = estimateGdpBytesPerSlot(&info.mc, info.n_gdp, info.has_mtp, cfg.max_seq_len, tp_world);
     const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
+    const vis_sc = estimateVisionScratchBytes(info);
     const pool_blks = effectivePoolBlocks(cfg.max_seq_len, cfg.max_active_seqs, cfg.kv_pool_blocks);
     const n_dsa_all: usize = @as(usize, info.n_dsa) + @as(usize, if (info.has_mtp) 1 else 0);
     var pool_bytes: u64 = 0;
@@ -207,6 +216,7 @@ pub fn estimateVramBreakdown(
     return .{
         .weights_bytes = wb,
         .scratch_bytes = sc,
+        .vision_scratch_bytes = vis_sc,
         .gdp_per_slot_bytes = gdp_per,
         .kv_pool_bytes = pool_bytes,
         .kv_stream_vram_bytes = stream_vram,
@@ -215,7 +225,7 @@ pub fn estimateVramBreakdown(
         .kv_stream_active = stream_active,
         .kv_pool_blocks = pool_blks,
         .kv_per_slot_bytes = kv_per_equiv,
-        .total_bytes = wb + sc + kv_tot,
+        .total_bytes = wb + sc + vis_sc + kv_tot,
     };
 }
 
@@ -227,7 +237,8 @@ pub fn computePoolBlocksForBudget(
 ) u32 {
     const gdp_per = estimateGdpBytesPerSlot(&info.mc, info.n_gdp, info.has_mtp, cfg.max_seq_len, tp_world);
     const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
-    const overhead = info.weights_bytes_per_rank + sc + gdp_per * @as(u64, cfg.max_active_seqs) + 8 * 1024 * 1024;
+    const vis_sc = estimateVisionScratchBytes(info);
+    const overhead = info.weights_bytes_per_rank + sc + vis_sc + gdp_per * @as(u64, cfg.max_active_seqs) + 8 * 1024 * 1024;
     if (budget_bytes <= overhead) return 0;
     const rem_pool_aligned = (budget_bytes - overhead) & ~@as(u64, 4095);
     if (rem_pool_aligned <= 65_536) return 0;
