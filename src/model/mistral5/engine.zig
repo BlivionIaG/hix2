@@ -954,6 +954,7 @@ pub const Mistral5Engine = struct {
             .sampling = sampling,
             .eos_token_id = eos_token_id,
         });
+        for (images) |*im| im.deinit();
         return rid;
     }
 

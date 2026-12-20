@@ -983,11 +983,15 @@ fn testSyntheticEngineMultimodal(
     try prompt_ids.append(allocator, 3);
 
     const rgb = try allocator.alloc(u8, 28 * 28 * 3);
-    defer allocator.free(rgb);
     for (rgb, 0..) |*px, idx| px.* = @intCast((idx * 17 + 5) & 255);
     var imgs = [_]mm.DecodedImage{.{ .allocator = allocator, .width = 28, .height = 28, .rgb = rgb }};
+    var imgs_owned_by_eng = false;
+    defer if (!imgs_owned_by_eng) {
+        for (&imgs) |*im| im.deinit();
+    };
 
     const rid = try eng.enqueue(prompt_ids.items, &imgs, .{ .max_tokens = 2, .temperature = 0.0 }, 2);
+    imgs_owned_by_eng = true;
     var finished = false;
     var guard: usize = 0;
     while (!finished and guard < 32) : (guard += 1) {
