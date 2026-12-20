@@ -42,13 +42,23 @@ struct M5VitEpilogue {
     G_PTR(uint16_t) c16;
     G_CPTR(uint16_t) res16;
     int ldc;
-    uint32_t epi; // 0: plain, 1: res_add, 2: gelu_tanh, 3: gelu_erf
+    uint32_t epi; // 0: plain f16, 1: res_add f16, 2: gelu_tanh, 3: gelu_erf, 4: res_add f32, 5: plain f32
 
     struct ColData {};
     __device__ __forceinline__ ColData load_col(int, int) const { return {}; }
 
     __device__ __forceinline__ void store(int row, int col, float v, ColData) const {
         const uint64_t off = static_cast<uint64_t>(row) * static_cast<uint64_t>(ldc) + static_cast<uint64_t>(col);
+        if (epi == 4u) {
+            G_CPTR(float) r32 = reinterpret_cast<G_CPTR(float)>(res16);
+            G_PTR(float) c32 = reinterpret_cast<G_PTR(float)>(c16);
+            c32[off] = ((r32 != nullptr) ? r32[off] : 0.0f) + v;
+            return;
+        }
+        if (epi == 5u) {
+            reinterpret_cast<G_PTR(float)>(c16)[off] = v;
+            return;
+        }
         float out_f = v;
         if (epi == 1u && res16 != nullptr) {
             out_f = hix2_h_bits2f(res16[off]) + v;
@@ -177,19 +187,36 @@ void hix2_mistral5_vit_rmsnorm_f16(Hix2Mistral5VitRmsNormArgs args) {
     G_CPTR(uint16_t) w = reinterpret_cast<G_CPTR(uint16_t)>(args.w_va);
     G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(args.out_va) + static_cast<uint64_t>(t) * args.dim;
 
-    if (args.dim <= 2048u && (args.dim & 7u) == 0u) {
+    if (args.flags == 0u && args.dim <= 2048u && (args.dim & 7u) == 0u) {
         hix2_kir::kir_lfm3_rmsnorm_vec_256(x, w, nullptr, out, args.dim, args.eps, tid, s_red);
         return;
     }
 
+    G_CPTR(float) x_f32 = reinterpret_cast<G_CPTR(float)>(args.x_va) + static_cast<uint64_t>(t) * args.dim;
+    G_PTR(float) out_f32 = reinterpret_cast<G_PTR(float)>(args.out_va) + static_cast<uint64_t>(t) * args.dim;
+    if ((args.flags & 4u) != 0u) {
+        for (uint32_t d = tid; d < args.dim; d += 256u) {
+            out[d] = hix2_f2h_bits(x_f32[d]);
+        }
+        return;
+    }
+
+    const bool in_f32 = (args.flags & 1u) != 0u;
+    const bool out_f32_en = (args.flags & 2u) != 0u;
     float sq = 0.0f;
     for (uint32_t d = tid; d < args.dim; d += 256u) {
-        const float v = hix2_h_bits2f(x[d]);
+        const float v = in_f32 ? x_f32[d] : hix2_h_bits2f(x[d]);
         sq += v * v;
     }
     const float inv = rsqrtf(hix2_kir::kir_block_sum_256_f32(sq, s_red) / static_cast<float>(args.dim) + args.eps);
     for (uint32_t d = tid; d < args.dim; d += 256u) {
-        out[d] = hix2_f2h_bits(hix2_round_f16_f(hix2_h_bits2f(x[d]) * inv) * hix2_h_bits2f(w[d]));
+        const float xv = in_f32 ? x_f32[d] : hix2_h_bits2f(x[d]);
+        const float yv = xv * inv * hix2_h_bits2f(w[d]);
+        if (out_f32_en) {
+            out_f32[d] = yv;
+        } else {
+            out[d] = hix2_f2h_bits(yv);
+        }
     }
 }
 

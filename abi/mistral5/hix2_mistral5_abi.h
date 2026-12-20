@@ -425,7 +425,7 @@ struct Hix2Mistral5VitRmsNormArgs {
     uint32_t m_tokens;
     uint32_t dim;
     float eps;
-    uint32_t pad;
+    uint32_t flags; // bit0: in_f32, bit1: out_f32, bit2: cast f32->f16
 };
 
 struct Hix2Mistral5VitGemmArgs {
@@ -439,7 +439,7 @@ struct Hix2Mistral5VitGemmArgs {
     uint32_t lda;
     uint32_t ldw;
     uint32_t ldc;
-    uint32_t epilogue_kind; // 0: plain, 1: res_add, 2: gelu_tanh, 3: gelu_erf
+    uint32_t epilogue_kind; // 0: plain f16, 1: res_add f16, 2: gelu_tanh, 3: gelu_erf, 4: res_add f32, 5: plain f32
     uint32_t pad;
 };
 

@@ -283,7 +283,7 @@ pub const Mistral5Vision = struct {
         const merge_u: usize = @as(usize, cfg.spatial_merge_size) * cfg.spatial_merge_size;
         const n_merged: usize = (n + merge_u - 1) / merge_u;
         const px_b = n * cfg.patchKPad() * 2;
-        const h_b = n * vh * 2;
+        const h_b = n * vh * 4; // FP32 residual stream (Pixtral ViT activations reach >65504 in deeper blocks)
         const norm_b = @max(n * vh, n_merged * cfg.mergerInDim()) * 2;
         const wide_b = @max(n * 3 * vh, n * 2 * vi) * 2;
         const mid_b = @max(n * vh, n * vi) * 2;
@@ -328,7 +328,7 @@ pub const Mistral5Vision = struct {
         const n_merged: usize = (n + merge_u - 1) / merge_u;
 
         const px_sl = try arena.alloc(n * cfg.patchKPad() * 2, 128);
-        const h_sl = try arena.alloc(n * vh * 2, 128);
+        const h_sl = try arena.alloc(n * vh * 4, 128);
         const norm_sl = try arena.alloc(@max(n * vh, n_merged * cfg.mergerInDim()) * 2, 128);
         const wide_sl = try arena.alloc(@max(n * 3 * vh, n * 2 * vi) * 2, 128);
         const mid_sl = try arena.alloc(@max(n * vh, n * vi) * 2, 128);
@@ -526,7 +526,7 @@ pub const Mistral5Vision = struct {
         try self.device.waitSignal(self.q, self.sig, 30_000_000_000);
     }
 
-    fn submitRmsNorm(self: *const Mistral5Vision, x_va: u64, w_va: u64, out_va: u64, m: u32, dim: u32) !void {
+    fn submitRmsNorm(self: *const Mistral5Vision, x_va: u64, w_va: u64, out_va: u64, m: u32, dim: u32, flags: u32) !void {
         const args = abi.Hix2Mistral5VitRmsNormArgs{
             .x_va = x_va,
             .w_va = w_va,
@@ -534,7 +534,7 @@ pub const Mistral5Vision = struct {
             .m_tokens = m,
             .dim = dim,
             .eps = self.cfg.layer_norm_eps,
-            .pad = 0,
+            .flags = flags,
         };
         try self.device.submitKernelEx(self.q, self.k.vit_rmsnorm, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, pipe);
     }
@@ -673,19 +673,19 @@ pub const Mistral5Vision = struct {
         const hl = self.cfg.out_hidden_size;
         const px_va = px_va_opt orelse self.px_va;
 
-        // 1. patch_conv + ln_pre
-        try self.submitGemm(px_va, self.patch_conv_va, self.h_va, 0, n_patches, vh, self.cfg.patchKPad(), 0);
-        try self.submitRmsNorm(self.h_va, self.ln_pre_va, self.h_va, n_patches, vh);
+        // 1. patch_conv (FP32 out) + ln_pre (FP32 -> FP32)
+        try self.submitGemm(px_va, self.patch_conv_va, self.h_va, 0, n_patches, vh, self.cfg.patchKPad(), 5);
+        try self.submitRmsNorm(self.h_va, self.ln_pre_va, self.h_va, n_patches, vh, 3);
         if (obs.after_patch_conv) |cb| {
             try self.sync();
             try cb(obs.ctx, self.h_va, n_patches);
         }
 
-        // 2. ViT transformer blocks
+        // 2. ViT transformer blocks (FP32 residual stream h_va, FP16 normalized/FFN/attn activations)
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.cfg.head_dim)));
         const attn_bq: u32 = 64;
         for (self.blocks, 0..) |blk, li| {
-            try self.submitRmsNorm(self.h_va, blk.attn_norm, self.norm_va, n_patches, vh);
+            try self.submitRmsNorm(self.h_va, blk.attn_norm, self.norm_va, n_patches, vh, 1);
             try self.submitGemm(self.norm_va, blk.wqkv, self.wide_va, 0, n_patches, 3 * vh, vh, 0);
 
             const rope_args = abi.Hix2Mistral5VitQkvRopeArgs{
@@ -714,11 +714,11 @@ pub const Mistral5Vision = struct {
             _ = attn_bq;
             try self.device.submitKernelEx(self.q, self.k.vit_attn, .{ self.cfg.num_heads, n_attn_q_blocks, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&attn_args), null, pipe);
 
-            // wo + residual add directly into h_va
-            try self.submitGemm(self.mid_va, blk.wo, self.h_va, self.h_va, n_patches, vh, vh, 1);
+            // wo + FP32 residual add directly into h_va
+            try self.submitGemm(self.mid_va, blk.wo, self.h_va, self.h_va, n_patches, vh, vh, 4);
 
-            // FFN: norm -> w13 -> swiglu -> w2 + residual add
-            try self.submitRmsNorm(self.h_va, blk.ffn_norm, self.norm_va, n_patches, vh);
+            // FFN: norm -> w13 -> swiglu -> w2 + FP32 residual add
+            try self.submitRmsNorm(self.h_va, blk.ffn_norm, self.norm_va, n_patches, vh, 1);
             try self.submitGemm(self.norm_va, blk.w13, self.wide_va, 0, n_patches, 2 * vi, vh, 0);
 
             const sg_args = abi.Hix2Mistral5VitSwigluArgs{
@@ -729,7 +729,7 @@ pub const Mistral5Vision = struct {
             };
             try self.device.submitKernelEx(self.q, self.k.vit_swiglu, .{ n_patches, ((vi / 2) + 255) / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sg_args), null, pipe);
 
-            try self.submitGemm(self.mid_va, blk.w2, self.h_va, self.h_va, n_patches, vh, vi, 1);
+            try self.submitGemm(self.mid_va, blk.w2, self.h_va, self.h_va, n_patches, vh, vi, 4);
 
             if (li == 0) if (obs.after_block0) |cb| {
                 try self.sync();
@@ -741,14 +741,15 @@ pub const Mistral5Vision = struct {
             try cb(obs.ctx, self.h_va, n_patches);
         }
 
-        // 3. pre_mm_projector_norm -> 2x2 channel-major gather -> patch_merger -> adapter (w_in + gelu -> w_out)
-        const merge_src_va: u64 = if (self.pre_mm_norm_va != 0) blk_pm: {
-            try self.submitRmsNorm(self.h_va, self.pre_mm_norm_va, self.h_va, n_patches, vh);
-            break :blk_pm self.h_va;
-        } else self.h_va;
+        // 3. pre_mm_projector_norm (FP32 -> FP16 mid_va) -> 2x2 channel-major gather -> patch_merger -> adapter (w_in + gelu -> w_out)
+        if (self.pre_mm_norm_va != 0) {
+            try self.submitRmsNorm(self.h_va, self.pre_mm_norm_va, self.mid_va, n_patches, vh, 1);
+        } else {
+            try self.submitRmsNorm(self.h_va, 0, self.mid_va, n_patches, vh, 4);
+        }
 
         const pm_args = abi.Hix2Mistral5VitPatchMergeArgs{
-            .x_va = merge_src_va,
+            .x_va = self.mid_va,
             .out_va = self.norm_va,
             .grid_h = grid_h,
             .grid_w = grid_w,
@@ -757,9 +758,9 @@ pub const Mistral5Vision = struct {
         };
         try self.device.submitKernelEx(self.q, self.k.vit_patch_merge, .{ n_merged, (vh + 255) / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pm_args), null, pipe);
 
-        try self.submitGemm(self.norm_va, self.patch_merger_va, self.h_va, 0, n_merged, vh, self.cfg.mergerInDim(), 0);
+        try self.submitGemm(self.norm_va, self.patch_merger_va, self.mid_va, 0, n_merged, vh, self.cfg.mergerInDim(), 0);
         const epi_act: u32 = if (self.cfg.projector_gelu_tanh) 2 else 3;
-        try self.submitGemm(self.h_va, self.adapter_w_in_va, self.adp_hid_va, 0, n_merged, hl, vh, epi_act);
+        try self.submitGemm(self.mid_va, self.adapter_w_in_va, self.adp_hid_va, 0, n_merged, hl, vh, epi_act);
         try self.submitGemm(self.adp_hid_va, self.adapter_w_out_va, self.out_emb_va, 0, n_merged, hl, hl, 0);
 
         if (obs.after_merger) |cb| {
