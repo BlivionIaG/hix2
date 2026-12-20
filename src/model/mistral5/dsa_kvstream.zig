@@ -42,8 +42,11 @@ pub const Stats = struct {
     max_working_set_blocks: u32 = 0,
 
     pub fn hitRate(self: Stats) f64 {
-        if (self.total_lookups == 0) return 0.0;
-        return @as(f64, @floatFromInt(self.total_hits)) / @as(f64, @floatFromInt(self.total_lookups));
+        // Both total_hits and total_misses count deduplicated per-epoch block events;
+        // total_lookups counts raw token probes prior to per-epoch block deduplication.
+        const distinct_blocks = self.total_hits + self.total_misses;
+        if (distinct_blocks == 0) return 0.0;
+        return @as(f64, @floatFromInt(self.total_hits)) / @as(f64, @floatFromInt(distinct_blocks));
     }
 };
 
