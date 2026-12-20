@@ -144,12 +144,13 @@ In `hix2`, KV prefix caching (`src/mem/radix_tree.zig::RadixTree` and per-engine
 
 Therefore, every prefix-cache lookup and snapshot admission **must** bind a canonical 128-bit or 64-bit `SteerCacheSalt` computed from **all** effective steering state:
 
-$$\text{SteerCacheSalt} = \text{Hash64/128}\Big( \text{steer\_enabled},\; \text{content\_sha256},\; \text{spec\_version},\; \text{hook\_point},\; \text{clamp},\; \text{clamp\_tau},\; \text{stream\_convention},\; \text{layer\_biases},\; \text{dir\_scales},\; \text{layer\_scales},\; \text{layer\_filter\_mask},\; \text{alpha\_eff\_bits} \Big)$$
+$$\text{SteerCacheSalt} = \text{Hash64/128}\Big( \text{steer\_enabled},\; \text{mode},\; \text{content\_sha256},\; \text{tensor\_coords},\; \text{spec\_version},\; \text{hook\_point},\; \text{clamp},\; \text{clamp\_tau},\; \text{stream\_convention},\; \text{layer\_biases},\; \text{dir\_scales},\; \text{layer\_scales},\; \text{layer\_filter\_mask},\; \text{alpha\_eff\_bits} \Big)$$
 
 Normative rules:
 1. When `--steer-file` is omitted or effective `alpha_eff == 0.0` (canonicalized `+0.0` / `-0.0` → `0x00000000`), `SteerCacheSalt = 0` (stock unsteered prefix pool — safe to share with unsteered requests because `alpha = 0` is bit-identical to stock).
-2. Two requests with identical prompt tokens **must not** share a `RadixTree` match or prefix snapshot if their `SteerCacheSalt` differs (even if only `probe.*`, `layer_biases`, `clamp`, `tau`, `stream_convention`, or per-request `steer_alpha` changed).
-3. **Current baseline gap to close:** `Qwen4Engine` (`src/model/qwen4/engine.zig::steerAlphaMatchesSnap`) currently checks `steer_alpha_bits` on `snaps[ss]` and skips caching when `sl.sampling.steer_alpha != st.default_alpha`, assuming a static server-wide `--steer-file`. Moving to a `SteerCacheSalt` keyed directly on `RadixTree` / snapshot metadata supports per-request overrides, hot-reloaded or multi-vector steering, and cross-model prefix safety across `qwen4`, `mistral5`, `deepseek41`, and `lfm3`.
+2. Because `content_sha256` hashes raw tensor payloads without tensor names (`§2.3.3`), two steering files sharing identical floats assigned to different `direction.N.j` / `probe.N.j` coordinates or different `glp.mode` (`project` vs. `add`) produce different activations; binding `mode` and canonical sorted `(tensor_kind, L, j)` `tensor_coords` into `SteerCacheSalt` prevents cross-layer or cross-mode cache aliasing.
+3. Two requests with identical prompt tokens **must not** share a `RadixTree` match or prefix snapshot if their `SteerCacheSalt` differs (even if only `mode`, tensor layer assignments, `probe.*`, `layer_biases`, `clamp`, `tau`, `stream_convention`, or per-request `steer_alpha` changed).
+4. **Current baseline gap to close:** `Qwen4Engine` (`src/model/qwen4/engine.zig::steerAlphaMatchesSnap`) currently checks `steer_alpha_bits` on `snaps[ss]` and skips caching when `sl.sampling.steer_alpha != st.default_alpha`, assuming a static server-wide `--steer-file`. Moving to a `SteerCacheSalt` keyed directly on `RadixTree` / snapshot metadata supports per-request overrides, hot-reloaded or multi-vector steering, and cross-model prefix safety across `qwen4`, `mistral5`, `deepseek41`, and `lfm3`.
 
 #### 2.4.2 Optional Reader-Side Runtime Gating
 
@@ -229,41 +230,40 @@ enum Hix2GlpHookKind {
  * with zero graph recapture.
  */
 struct Hix2GlpSlotControl {
-    float    tok_alpha[HIX2_GLP_MAX_BATCH_SLOTS]; /* [m_tokens] effective request alpha (0.0 => kernel no-op) */
-    uint64_t layer_mask_lo;                       /* bit L set => layer L enabled for step (layers 0..63) */
-    uint64_t layer_mask_hi;                       /* bit (L-64) set => layers 64..127 */
-    uint32_t active_tokens;                       /* M <= HIX2_GLP_MAX_BATCH_SLOTS (or overflow via tok_alphas_va) */
-    uint32_t flags;                               /* bit 0: global_enable */
-}; /* 280 bytes, 8-byte aligned */
+    float    tok_alpha[HIX2_GLP_MAX_BATCH_SLOTS];          /* [m_tokens] effective request alpha (0.0 => kernel no-op) */
+    uint64_t tok_layer_masks[HIX2_GLP_MAX_BATCH_SLOTS][2]; /* [m_tokens][2] per-token layer mask (bit L in word L>>6 => layer L enabled for token t) */
+    uint32_t active_tokens;                                /* M <= HIX2_GLP_MAX_BATCH_SLOTS (or overflow via heap tok_alphas_va/tok_layer_masks_va) */
+    uint32_t flags;                                        /* bit 0: global_enable */
+}; /* 1288 bytes, 8-byte aligned */
 
 /*
  * Unified kernel argument block for HIX2-KIR (HIP) and HIX2-KIR-Metal (MSL).
  * All pointers are 64-bit device/unified VAs (zero raw pointers inside ABI structs).
  */
 struct Hix2GlpArgs {
-    uint64_t x_io_va;        /* [m_tokens, hc_count, hidden_size] or [m_tokens, D] f16/f32/bf16 */
-    uint64_t write_dirs_va;  /* [rank, D] f32 unit orthonormal write basis V (direction.*) */
-    uint64_t read_probes_va; /* [rank, D] f32 biorthogonal read probes W (probe.*, or == write_dirs_va) */
-    uint64_t scales_va;      /* [rank] f32 combined (dir_scales[j] * layer_scales[L]) */
-    uint64_t biases_va;      /* [rank] f32 affine biases b_{L,j} (0 => all zeros) */
-    uint64_t taus_va;        /* [rank] f32 clamp thresholds tau_{L,j} (0 => tau == 0.0f) */
-    uint64_t tok_alphas_va;  /* [m_tokens] f32 GPU-resident alpha table (0 => use scalar alpha) */
-    uint64_t layer_mask_va;  /* uint64_t[2] GPU-resident step layer mask (0 => always active) */
-    float    alpha;          /* fallback scalar alpha when tok_alphas_va == 0 */
-    uint32_t layer_idx;      /* 0-based decoder layer index L (indexes layer_mask_va) */
-    uint32_t m_tokens;       /* active token count T */
-    uint32_t hidden_size;    /* model hidden_size H (or D when stream_conv == CONCAT) */
-    uint32_t rank;           /* subspace rank k in [1..64] */
-    uint32_t hc_count;       /* multi-copy stream count C/S (1 for single-stream) */
-    uint32_t stream_conv;    /* enum Hix2GlpStreamConv */
-    uint32_t clamp_mode;     /* enum Hix2GlpClamp */
-    uint32_t dtype;          /* enum Hix2GlpActDtype */
-    uint32_t hook_kind;      /* enum Hix2GlpHookKind */
+    uint64_t x_io_va;            /* [m_tokens, hc_count, hidden_size] or [m_tokens, D] f16/f32/bf16 */
+    uint64_t write_dirs_va;      /* [rank, D] f32 unit orthonormal write basis V (direction.*) */
+    uint64_t read_probes_va;     /* [rank, D] f32 biorthogonal read probes W (probe.*, or == write_dirs_va) */
+    uint64_t scales_va;          /* [rank] f32 combined (dir_scales[j] * layer_scales[L]) */
+    uint64_t biases_va;          /* [rank] f32 affine biases b_{L,j} (0 => all zeros) */
+    uint64_t taus_va;            /* [rank] f32 clamp thresholds tau_{L,j} (0 => tau == 0.0f) */
+    uint64_t tok_alphas_va;      /* [m_tokens] f32 GPU-resident alpha table (0 => use scalar alpha) */
+    uint64_t tok_layer_masks_va; /* [m_tokens][2] uint64_t GPU-resident per-token layer mask table (0 => all layers active) */
+    float    alpha;              /* fallback scalar alpha when tok_alphas_va == 0 */
+    uint32_t layer_idx;          /* 0-based decoder layer index L (indexes tok_layer_masks_va) */
+    uint32_t m_tokens;           /* active token count T */
+    uint32_t hidden_size;        /* model hidden_size H (or D when stream_conv == CONCAT) */
+    uint32_t rank;               /* subspace rank k in [1..64] */
+    uint32_t hc_count;           /* multi-copy stream count C/S (1 for single-stream) */
+    uint32_t stream_conv;        /* enum Hix2GlpStreamConv */
+    uint32_t clamp_mode;         /* enum Hix2GlpClamp */
+    uint32_t dtype;              /* enum Hix2GlpActDtype */
+    uint32_t hook_kind;          /* enum Hix2GlpHookKind */
 }; /* 96 bytes, 8-byte aligned */
 
 #ifdef __cplusplus
 }
-static_assert(sizeof(struct Hix2GlpSlotControl) == 280, "Hix2GlpSlotControl size");
+static_assert(sizeof(struct Hix2GlpSlotControl) == 1288, "Hix2GlpSlotControl size");
 static_assert(sizeof(struct Hix2GlpArgs) == 96, "Hix2GlpArgs size");
 #endif
 
@@ -273,7 +273,7 @@ static_assert(sizeof(struct Hix2GlpArgs) == 96, "Hix2GlpArgs size");
 **Design notes on `Hix2GlpArgs`:**
 1. **`read_probes_va == write_dirs_va` when orthogonal:** Eliminates conditional branches in the inner dot-product loop; v1–v3 orthogonal files bind `read_probes_va = layerDirsVa(r, L)`.
 2. **`biases_va == 0` / `taus_va == 0` fast default:** When absent, kernel uses `0.0f` without extra global loads.
-3. **GPU-resident early-exit without CPU graph invalidation:** Each workgroup checks `tok_alphas_va[tok] == 0.0f` and `(layer_mask_va[L >> 6] >> (L & 63)) & 1u == 0` in scalar/SGPR registers (`s_load` on AMDGCN, `constant` cache on Metal) and **returns immediately before touching `x_io_va`**, preserving `alpha = 0` bit-identity inside a static captured graph.
+3. **Per-token layer masks + GPU-resident early-exit without CPU graph invalidation:** Each workgroup (serving token `t = blockIdx.x`) checks `tok_alphas_va[t] == 0.0f` and `(tok_layer_masks_va[t * 2 + (L >> 6)] >> (L & 63)) & 1u == 0` (`s_load` on AMDGCN or constant/unified load on Metal, broadcast via first lane / uniform per token) and **returns immediately before touching `x_io_va`**, preserving per-request layer filters and `alpha = 0` bit-identity in heterogeneous batches inside a static captured graph.
 
 ### 3.3 Shared `GlpHookTable` & Multi-Model Binding Registry
 
@@ -320,19 +320,19 @@ Per `docs/KIR_SPEC.md` and `tools/kir/graph_contract.zig`, `serve` runs in `.str
    - Replace per-alpha `steer_sig` fragmentation (`Qwen4GraphKey.steer_sig = (bits << 1) | 1`) with a **single topological bit** `steer_enabled: bool` (plus `hook_kind` / `clamp_mode` / `stream_conv` fixed at model-load time from `--steer-file`).
    - Changing per-request `steer_alpha` (including `0.0` to disable steering for one request in a mixed batch!) or per-request active layer mask **must never** invalidate, evict, or recapture an `AqlGraph` or Metal command sequence.
 2. **Double-Buffered Slot Buffers (`io_slot ∈ {0, 1}`):**
-   - `GlpRuntime` allocates two host-visible, device-accessible buffers per TP rank (`tok_alphas_bufs[2]` + `layer_mask_bufs[2]`):
+   - `GlpRuntime` allocates two host-visible, device-accessible buffers per TP rank (`tok_alphas_bufs[2]` + `tok_layer_masks_bufs[2]`):
      - **ROCm `HIX2-KIR`:** `.host_pinned` (`KfdAql`) updated via CPU store + `sfence` before ringing the AQL doorbell (`src/model/qwen4/forward.zig:8170`).
      - **Apple Silicon `HIX2-KIR-Metal`:** `MTLResourceStorageModeShared` (`MetalHal.allocMem`), where `GpuBuf.va == MTLBuffer.gpuAddress` and `GpuBuf.host_ptr == MTLBuffer.contents`, written directly by Zig before `hix2_metal_replay_ops` / command buffer commit.
-   - `Hix2GlpArgs.tok_alphas_va` and `Hix2GlpArgs.layer_mask_va` inside the captured kernarg slab remain **constant** for a given `io_slot`.
-   - `PatchKind` (`src/hal/aql_graph.zig`) optionally adds `glp_alpha_buf_va_u64` / `glp_layer_mask_va_u64` if single-graph `io_slot` sharing is desired, or continues indexing `(io_slot)` in the graph key (`<= 2` graphs total regardless of `steer_alpha` values).
+   - `Hix2GlpArgs.tok_alphas_va` and `Hix2GlpArgs.tok_layer_masks_va` inside the captured kernarg slab remain **constant** for a given `io_slot`.
+   - `PatchKind` (`src/hal/aql_graph.zig`) optionally adds `glp_alpha_buf_va_u64` / `glp_layer_masks_va_u64` if single-graph `io_slot` sharing is desired, or continues indexing `(io_slot)` in the graph key (`<= 2` graphs total regardless of `steer_alpha` values).
 3. **Unconditional Kernel Emission + Fast GPU Exit:**
    - Inside a captured graph, `kir.glp_*` is emitted unconditionally for every layer present in the loaded GLP vector (or covered by `--steer-layers`).
-   - When `tok_alphas_va[tok] == 0.0f` or the layer bit in `layer_mask_va` is `0`, the kernel exits on its first scalar branch **before any read/modify/write on `x_io_va`**, preserving bit-exact stock behavior at negligible cost.
+   - When `tok_alphas_va[t] == 0.0f` or token `t`'s bit in `tok_layer_masks_va[t * 2 + (L >> 6)]` is `0`, the kernel exits on its first uniform per-token branch **before any read/modify/write on `x_io_va`**, preserving bit-exact stock behavior at negligible cost.
 4. **Fused Norm-Combine Suppression:**
    - Just as `forward.zig:8710` suppresses fusing the next layer's `hc_combine_norm` on active steered layers (`residual_stream_post_layer` and `hc_fold_pre_engram`), any engine with fused post-residual norm kernels **must** split the fuse point on layers covered by the loaded GLP file's active layer set (static at model load, so graph topology remains fixed across requests).
 5. **Metal Replay & ICB Path (`HIX2-KIR-Metal`):**
    - Today (`src/hal/metal_hal.zig` + `src/hal/metal_bridge.m`), `MetalHal.replayGraph` lowers `AqlGraph.fallback_ops` into `hix2_metal_replay_ops` inside a single `MTLCommandBuffer` / `MTLComputeCommandEncoder` (marking all `MTLBuffer`s resident via `useResources:count:usage:` and binding `kernargs` via `[enc setBytes:length:atIndex:0]`), and future Metal 4 `MTLIndirectCommandBuffer` (ICB) encoding binds the same fixed `Hix2GlpArgs` / `MTLBuffer` VAs.
-   - Because `setBytes` snapshots kernarg bytes at replay-encode time and `tok_alphas_va` / `layer_mask_va` point to `MTLResourceStorageModeShared` buffers, updating per-request alphas/masks before `replayGraph` requires **zero PSO changes and zero ICB re-encoding**.
+   - Because `setBytes` snapshots kernarg bytes at replay-encode time and `tok_alphas_va` / `tok_layer_masks_va` point to `MTLResourceStorageModeShared` buffers, updating per-request alphas/masks before `replayGraph` requires **zero PSO changes and zero ICB re-encoding**.
 
 ---
 
@@ -356,8 +356,8 @@ New shared HIP header `kernels/hip/common/hix2_kir_glp.h` and emitted module `ke
 | **VGPR ceiling** | **`<= 32` VGPRs** (`kd_vgprs <= 32`) | Tightens current `48`-VGPR limit on `qwen4_steer_project_*` (`build.zig:687-688`); achieves max `16 waves/SIMD` on both `vgpr_granule = 16` (`gfx1030`/`gfx1031`/`gfx1150`) and `vgpr_granule = 24` (`gfx1100`/`gfx1101`/`gfx1151`/`gfx1200`/`gfx1201`). |
 | **Spills & Scratch** | **`spill = 0v / 0s`**, **`private_segment_fixed_size = 0 B`** | Zero register spills across all 8 `tools/kir/targets.zig` RDNA targets. |
 | **Forbidden ISA** | Zero `flat_load_`, `flat_store_`, `v_movrel`, `s_atomic_`, `buffer_wbinvl1` | Enforced by `kir check-isa` (`zig build isa-audit`). |
-| **`kir verify-isa` (Tier 1)** | 1. Every `s_barrier` (RDNA4 `s_barrier_signal`/`s_barrier_wait`) has `exec_state == FULL_UNIFORM` (early-exit `alpha == 0` branch returns **before** reaching any `__syncthreads()`, or sets `s_coeff[j] = 0` uniformly).<br>2. `s_red` / `s_coeff` LDS writes paired with `lgkmcnt(0)` (`s_wait_dscnt 0`) + barrier before cross-wave reads.<br>3. `ds_swizzle_*` crossbar excluded from addressable LDS checks. | Note: in `qwen4_steer.hip`, `if (alpha_t == 0.0f) return;` precedes `__syncthreads()`; because `alpha_t` is uniform per token (`blockIdx.x`), all 256 threads in the CTA take the return identically (`FULL_UNIFORM`). `kir verify-isa` must verify this uniformity via `s_readfirstlane_b32` (`hix2_uniform_u32`). |
-| **`kir verify-graph`** | Structural check in `tools/kir/graph_contract.zig`: `GlpRuntime` binds double-buffered `tok_alphas_bufs` / `layer_mask_bufs` and never sets `enable_graphs = false` under `.strict_zero_eager`. | Guarantees zero-eager compliance when steering is active. |
+| **`kir verify-isa` (Tier 1)** | 1. Every `s_barrier` (RDNA4 `s_barrier_signal`/`s_barrier_wait`) has `exec_state == FULL_UNIFORM` (early-exit `alpha_t == 0` / masked-layer branch depends only on token `t = blockIdx.x`, returns **before** reaching any `__syncthreads()`, or sets `s_coeff[j] = 0` uniformly).<br>2. `s_red` / `s_coeff` LDS writes paired with `lgkmcnt(0)` (`s_wait_dscnt 0`) + barrier before cross-wave reads.<br>3. `ds_swizzle_*` crossbar excluded from addressable LDS checks. | Note: in `qwen4_steer.hip`, `if (alpha_t == 0.0f) return;` precedes `__syncthreads()`; because `alpha_t` and `tok_layer_masks_va[t * 2 + (L >> 6)]` are uniform per token (`blockIdx.x`), all 256 threads in the CTA take the early return identically (`FULL_UNIFORM`). `kir verify-isa` must verify this uniformity via `s_readfirstlane_b32` (`hix2_uniform_u32`). |
+| **`kir verify-graph`** | Structural check in `tools/kir/graph_contract.zig`: `GlpRuntime` binds double-buffered `tok_alphas_bufs` / `tok_layer_masks_bufs` and never sets `enable_graphs = false` under `.strict_zero_eager`. | Guarantees zero-eager compliance when steering is active. |
 
 ### 5.2 Lean 4 Formal Proof Obligations (`Hix2Formal.GlpVerifyProof`)
 
@@ -367,7 +367,7 @@ Target module: `formal/lean/Hix2Formal/GlpVerifyProof.lean` (pinned to `leanprov
 |---|---|---|
 | **1. Projection Idempotence** | Over rational/exact dot-product model `DotModel`, for rank-$k$ with `W * V^T = I_k`, `alpha = 1`, `b = 0`, `clamp = none`: let $P(h) = h - \sum_{j=0}^{k-1} (w_j \cdot h)\,v_j$. Prove $W \cdot P(h) = 0$ and **$P(P(h)) = P(h)$** (idempotence for both orthogonal $W=V$ and oblique $W \neq V$). | `hix2_kir_glp.h`, `src/loader/glp.zig::applySteerHost` |
 | **2. Clamping Non-Negativity & v1–v3 Bit-Exact Recovery** | (a) For any $\tau \ge 0$ and $z$, $\phi_\tau(z) = \max(0, z - \tau) \ge 0$, and $\tau < 0$ is rejected by validation.<br>(b) Half-space identity: at $\tau = 0$, $z > 0 \implies \phi_0(z) = z$ and $z \le 0 \implies \phi_0(z) = 0$.<br>(c) When $W = V$, $b = 0$, `clamp = none`, the v4 dispatch AST reduces identically to the v1–v3 orthogonal projection formula (and `alpha = 0` yields $h' = h$ bit-identically). | `src/loader/glp.zig`, `kernels/hip/common/hix2_kir_glp.h`, `kernels/metal/common/glp_common.metal` |
-| **3. Zero-Eager Pointer & Buffer Bounds Stability** | (a) `Hix2GlpArgs` VA slots for `tok_alphas_va` and `layer_mask_va` remain invariant across arbitrary per-request `alpha` and `layer_mask` updates (`patch_count == 0` for alpha/layer changes).<br>(b) Double-buffered `io_slot ∈ {0, 1}` buffer ranges are disjoint, `rank <= 64`, and `layer_idx < 128` indexes `layer_mask[layer_idx >> 6]` in bounds (`< 2`). | `abi/common/hix2_glp_abi.h`, `src/hal/aql_graph.zig`, `src/model/glp_runtime.zig` |
+| **3. Zero-Eager Pointer & Buffer Bounds Stability** | (a) `Hix2GlpArgs` VA slots for `tok_alphas_va` and `tok_layer_masks_va` remain invariant across arbitrary per-request `alpha` and per-token `layer_mask` updates (`patch_count == 0` for alpha/layer changes).<br>(b) Double-buffered `io_slot ∈ {0, 1}` buffer ranges are disjoint, `rank <= 64`, `t < m_tokens`, and `layer_idx < 128` indexes `tok_layer_masks[t][layer_idx >> 6]` in bounds (`< 2`). | `abi/common/hix2_glp_abi.h`, `src/hal/aql_graph.zig`, `src/model/glp_runtime.zig` |
 
 ### 5.3 `HIX2-KIR-Metal` (Apple Silicon M-Series SIMD32)
 
