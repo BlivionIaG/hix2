@@ -517,6 +517,26 @@ pub fn resolveAutoOffloadEx(
     ram_budget_mb: usize,
     min_moe_pool_floor_bytes: u64,
 ) AutoOffloadPlan {
+    return resolveAutoOffloadExWithPct(
+        avail_vram_bytes,
+        full_weights_bytes,
+        offloaded_weights_bytes,
+        fixed_overhead_bytes,
+        ram_budget_mb,
+        min_moe_pool_floor_bytes,
+        60,
+    );
+}
+
+pub fn resolveAutoOffloadExWithPct(
+    avail_vram_bytes: u64,
+    full_weights_bytes: u64,
+    offloaded_weights_bytes: u64,
+    fixed_overhead_bytes: u64,
+    ram_budget_mb: usize,
+    min_moe_pool_floor_bytes: u64,
+    pool_pct_of_leftover: u64,
+) AutoOffloadPlan {
     if (full_weights_bytes +| fixed_overhead_bytes <= avail_vram_bytes) {
         return .{
             .can_fit = true,
@@ -531,7 +551,8 @@ pub fn resolveAutoOffloadEx(
     {
         const leftover = avail_vram_bytes - (offloaded_weights_bytes + fixed_overhead_bytes);
         const max_experts = full_weights_bytes - offloaded_weights_bytes;
-        const pool_bytes = @min(max_experts, @max(min_moe_pool, (leftover * 60) / 100));
+        const pct = std.math.clamp(pool_pct_of_leftover, 25, 95);
+        const pool_bytes = @min(max_experts, @max(min_moe_pool, (leftover * pct) / 100));
         const moe_ram: usize = if (ram_budget_mb > 0) @max(@as(usize, 1), (ram_budget_mb * 3) / 4) else 0;
         return .{
             .can_fit = true,
@@ -1098,11 +1119,15 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         @max(@as(u32, 1), c.topo.gpus[0].simd_count / 2)
     else
         72;
+    const q4_gpu0_tgt: u32 = if (c.topo.num_gpus > 0) c.device.gfxTarget(c.topo.gpus[0].dev_idx) else 0;
+    const q4_is_rdna1: bool = (q4_gpu0_tgt >= 100100 and q4_gpu0_tgt < 100300);
+    // RDNA1 TP>=4 with MoE offload benefits from 3072-token chunks to amortize PCIe cold misses across more tokens.
+    const q4_eff_cu_count: u32 = if (q4_is_rdna1 and c.tp_world >= 4) @max(q4_cu_count, 54) else q4_cu_count;
     const q4_chunk_env: u32 = if (std.c.getenv("HIX2_QWEN4_PREFILL_CHUNK")) |raw|
         std.math.clamp(std.fmt.parseInt(u32, std.mem.sliceTo(raw, 0), 10) catch 0, 256, 8192)
     else
         0;
-    const q4_target_chunk: u32 = if (q4_chunk_env > 0) q4_chunk_env else selectQwen4PrefillChunk(q4_cu_count, c.tp_world, 0, 0, 0);
+    const q4_target_chunk: u32 = if (q4_chunk_env > 0) q4_chunk_env else selectQwen4PrefillChunk(q4_eff_cu_count, c.tp_world, 0, 0, 0);
     const want_q4_solospec: bool = (c.speculator_mode == .solospec) or (c.speculator_mode == .auto and c.solospec_adapter_spec != null);
     const want_q4_df2: bool = (c.speculator_mode == .dflash2);
     const df2_spec_path: ?[]const u8 = c.dflash2_model_spec orelse c.mtp_model_spec;
@@ -1300,10 +1325,16 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         full_threshold;
     const q4_avail_vram = computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), c.gpu_mem_util, wait_target);
     const per_rank_ram_mb = perRankRamBudgetMb(c.ram_budget_mb, c.tp_world);
+    const q4_auto_pool_pct: u64 = if (std.c.getenv("HIX2_QWEN4_AUTO_POOL_PCT")) |raw|
+        std.math.clamp(std.fmt.parseInt(u64, std.mem.sliceTo(raw, 0), 10) catch 85, 25, 95)
+    else if (q4_stream_sizing != null)
+        85
+    else
+        60;
     const offload_plan = if (explicit_moe_mb) |mb|
         resolveExplicitMoeOffload(q4_avail_vram, q4_est_full.weights_bytes, off_weights, fixed_overhead, per_rank_ram_mb, mb)
     else
-        resolveAutoOffloadEx(q4_avail_vram, q4_est_full.weights_bytes, off_weights, fixed_overhead, per_rank_ram_mb, min_moe_pool);
+        resolveAutoOffloadExWithPct(q4_avail_vram, q4_est_full.weights_bytes, off_weights, fixed_overhead, per_rank_ram_mb, min_moe_pool, q4_auto_pool_pct);
     if (!offload_plan.can_fit) {
         try out.print(
             "Error: insufficient VRAM for Qwen4 context={d} tp={d} (need >= {d} MiB/GPU, budget={d} MiB at util={d:.2}); pass --max-seq-len <n>\n",
@@ -1385,7 +1416,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const q4_rem_vram: u64 = q4_avail_vram -| (q4_weights_active + q4_min_state_est);
     const q4_chunk: u32 = if (q4_chunk_env > 0)
         @min(q4_chunk_env, selectQwen4PrefillChunk(
-            q4_cu_count,
+            q4_eff_cu_count,
             c.tp_world,
             q4_rem_vram,
             q4_base_scratch,
@@ -1393,7 +1424,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         ) * 2)
     else
         selectQwen4PrefillChunk(
-            q4_cu_count,
+            q4_eff_cu_count,
             c.tp_world,
             q4_rem_vram,
             q4_base_scratch,

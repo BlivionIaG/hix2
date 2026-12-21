@@ -2901,13 +2901,15 @@ pub const Qwen4Weights = struct {
         if (offload_moe and mc.quant_format.isGgml()) {
             return error.UnsupportedQuantMethod;
         }
-        const force_hc_shard = if (std.c.getenv("HIX2_QWEN4_HC_SHARD")) |raw|
-            std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
+        const gfx_tgt = device.gfxTarget(dev_idx);
+        const is_rdna1 = (gfx_tgt >= 100100 and gfx_tgt < 100300);
+        const allow_hc_shard = if (std.c.getenv("HIX2_QWEN4_HC_SHARD")) |raw|
+            !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
         else
-            false;
+            (offload_moe and !is_rdna1);
         const allow_moe_ep = (!offload_moe) and types.Qwen4ShardingPlan.resolveAllowMoeEp(&mc, tp_world);
         const sh = try types.Qwen4ShardingPlan.initWithOptions(&mc, tp_world, tp_rank, .{
-            .allow_hc_shard = offload_moe or force_hc_shard,
+            .allow_hc_shard = allow_hc_shard,
             .allow_moe_ep = allow_moe_ep,
         });
         if (tp_rank == 0 and tp_world > 1) {

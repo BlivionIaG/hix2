@@ -1283,10 +1283,12 @@ pub const Qwen4Engine = struct {
                 eng.syncProfMem();
             } else |_| {}
         }
+        const tgt0 = eng.device.gfxTarget(@intCast(eng.rankAt(0).dev_idx));
+        const is_rdna1 = (tgt0 >= 100100 and tgt0 < 100300);
         eng.hc_hybrid_enabled = if (std.c.getenv("HIX2_QWEN4_HC_HYBRID")) |raw|
             !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
         else
-            true;
+            !is_rdna1;
         eng.hc_up_shard_enabled = if (std.c.getenv("HIX2_QWEN4_HC_UP_SHARD")) |raw|
             std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
         else
