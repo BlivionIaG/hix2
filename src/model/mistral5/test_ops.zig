@@ -1843,6 +1843,114 @@ fn runSyntheticEngineAndTpTest(
         }
         try out.print("[PASS] mistral5_synth_{s}_mtp_k123_no_vision_parity\n", .{tag});
         try out.flush();
+
+        // Verify adaptive K=0 at c=5 keeps MTP KV synchronized and recovers K>=1 when concurrency drops to c=1.
+        const eng_ref24 = try engine_mod.Mistral5Engine.initFromPack(
+            allocator,
+            io,
+            device,
+            single_topo,
+            &single_gpu,
+            hsaco_dir,
+            mem_kind,
+            pack_path,
+            .{
+                .max_seq_len = 256,
+                .max_chunk = 32,
+                .max_active_seqs = 1,
+                .kv_mode = kv_mode,
+                .kv_pool_blocks = @max(pool_blocks_cfg, 20),
+                .use_mtp = false,
+                .no_vision = true,
+                .enforce_zero_eager_decode = true,
+            },
+        );
+        defer eng_ref24.deinit();
+        const rr24 = try eng_ref24.enqueue(&prompt, &.{}, .{ .max_tokens = 40, .temperature = 0.0 }, null);
+        var ref24_toks: std.ArrayList(u32) = .empty;
+        defer ref24_toks.deinit(allocator);
+        while (try eng_ref24.step()) {
+            const ds = try eng_ref24.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| if (d.req_id == rr24) try ref24_toks.append(allocator, d.token_id);
+        }
+        const rds24 = try eng_ref24.takeDeltas(allocator);
+        defer allocator.free(rds24);
+        for (rds24) |d| if (d.req_id == rr24) try ref24_toks.append(allocator, d.token_id);
+        if (ref24_toks.items.len != 40) return error.VerificationFailed;
+
+        const eng_c5 = try engine_mod.Mistral5Engine.initFromPack(
+            allocator,
+            io,
+            device,
+            single_topo,
+            &single_gpu,
+            hsaco_dir,
+            mem_kind,
+            pack_path,
+            .{
+                .max_seq_len = 256,
+                .max_chunk = 32,
+                .max_active_seqs = 5,
+                .kv_mode = kv_mode,
+                .kv_pool_blocks = @max(pool_blocks_cfg, 20),
+                .use_mtp = true,
+                .mtp_steps = .auto,
+                .no_vision = true,
+                .enforce_zero_eager_decode = true,
+            },
+        );
+        defer eng_c5.deinit();
+        var short_ids: [4]u64 = undefined;
+        for (0..4) |si| {
+            short_ids[si] = try eng_c5.enqueue(&prompt, &.{}, .{ .max_tokens = 24, .temperature = 0.0 }, null);
+        }
+        const r_long = try eng_c5.enqueue(&prompt, &.{}, .{ .max_tokens = 40, .temperature = 0.0 }, null);
+        var long_toks: std.ArrayList(u32) = .empty;
+        defer long_toks.deinit(allocator);
+        var short_done: [4]u32 = @splat(0);
+        var saw_c5_step = false;
+        var mtp_steps_before_drop: u64 = 0;
+        var recorded_drop = false;
+        while (try eng_c5.step()) {
+            const ds = try eng_c5.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| {
+                if (d.req_id == r_long) try long_toks.append(allocator, d.token_id);
+                for (short_ids, 0..) |sid, si| {
+                    if (d.req_id == sid) short_done[si] += 1;
+                }
+            }
+            var active_cnt: usize = 0;
+            for (eng_c5.slots) |sl| if (sl.in_use) {
+                active_cnt += 1;
+            };
+            if (active_cnt == 5) saw_c5_step = true;
+            if (saw_c5_step and !recorded_drop and active_cnt <= 4) {
+                recorded_drop = true;
+                mtp_steps_before_drop = eng_c5.total_mtp_steps;
+            }
+        }
+        const c5_rem = try eng_c5.takeDeltas(allocator);
+        defer allocator.free(c5_rem);
+        for (c5_rem) |d| if (d.req_id == r_long) try long_toks.append(allocator, d.token_id);
+
+        if (!saw_c5_step or !recorded_drop or eng_c5.total_mtp_steps <= mtp_steps_before_drop) {
+            try out.print(
+                "[FAIL] mistral5_synth_{s}_mtp_c5_to_c1_recovery: saw_c5={any} drop={any} mtp_before={d} mtp_after={d}\n",
+                .{ tag, saw_c5_step, recorded_drop, mtp_steps_before_drop, eng_c5.total_mtp_steps },
+            );
+            return error.VerificationFailed;
+        }
+        if (long_toks.items.len != ref24_toks.items.len) return error.VerificationFailed;
+        for (ref24_toks.items, long_toks.items, 0..) |bt, kt, ti| {
+            if (bt != kt) {
+                try out.print("[FAIL] mistral5_synth_{s}_mtp_c5_to_c1_recovery: tok[{d}]={d} != ref={d}\n", .{ tag, ti, kt, bt });
+                return error.VerificationFailed;
+            }
+        }
+        try out.print("[PASS] mistral5_synth_{s}_mtp_c5_to_c1_recovery\n", .{tag});
+        try out.flush();
     }
 
     // 2) TP=2 parity vs TP=1 if >= 2 GPUs initialized

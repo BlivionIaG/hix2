@@ -3209,6 +3209,7 @@ pub const Runner = struct {
             mtp_pos,
             if (from_pending_h) .from_pending_h else .from_wide_streams,
             capture_sink,
+            true,
         );
     }
 
@@ -3220,6 +3221,7 @@ pub const Runner = struct {
         mtp_pos: u32,
         hidden_source: types.MtpHiddenSource,
         capture_sink: ?*aql_graph.GraphCaptureSink,
+        want_draft: bool,
     ) !u32 {
         const w = self.ranks.len;
         const mc0 = &self.ranks[0].w.mc;
@@ -3250,7 +3252,7 @@ pub const Runner = struct {
             const sparse_flag: u8 = if (eff_end > mc0.dsa_topk) 1 else 0;
             const idx_bucket: u32 = if (sparse_flag != 0) @min(self.max_seq_len, std.mem.alignForward(u32, eff_end, 4096)) else 0;
             const sbk = computeSeqAndBankKey(&seq_arr, &t_slice, mc0.dsa_topk, self.max_seq_len);
-            const d_bank: u32 = (hidden_row_off & 0xFF) | (@as(u32, @intFromEnum(hidden_source)) << 8);
+            const d_bank: u32 = (hidden_row_off & 0xFF) | (@as(u32, @intFromEnum(hidden_source)) << 8) | (@as(u32, @intFromBool(want_draft)) << 16);
             const gkey = GraphKey{
                 .seq_key = sbk.seq_key,
                 .n_seqs = 1,
@@ -3266,6 +3268,10 @@ pub const Runner = struct {
             var graph_replayed = false;
             active_graph_ent = try self.prepareGraphOrReplay(gkey, KA_BYTES_MTP_SINGLE, capture_sink.?, null, &graph_replayed);
             if (graph_replayed) {
+                if (!want_draft) {
+                    try self.syncAll();
+                    return 0;
+                }
                 var out_rep: [1]u32 = undefined;
                 try self.syncAndReadArgmaxTokens(1, &out_rep);
                 return out_rep[0];
@@ -3343,19 +3349,21 @@ pub const Runner = struct {
 
             // Standard residual in streams[0..H]
             // shortcut_in = rmsNorm(h_mtp, shortcut_norm)
-            const sc_rn = abi.Hix2Mistral5RmsNormAddArgs{
-                .x_va = rk.scratch.streams.va,
-                .add0_va = 0,
-                .add1_va = 0,
-                .norm_w_va = mw.moe.shortcut_norm_va,
-                .out_res_va = 0,
-                .out_norm_va = rk.scratch.shortcut_in.va,
-                .m_tokens = 1,
-                .hidden_size = H,
-                .eps = mc0.rms_norm_eps,
-                .pad = 0,
-            };
-            try self.submitKernel(rk, rk.k.rmsnorm_add, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &sc_rn);
+            if (want_draft) {
+                const sc_rn = abi.Hix2Mistral5RmsNormAddArgs{
+                    .x_va = rk.scratch.streams.va,
+                    .add0_va = 0,
+                    .add1_va = 0,
+                    .norm_w_va = mw.moe.shortcut_norm_va,
+                    .out_res_va = 0,
+                    .out_norm_va = rk.scratch.shortcut_in.va,
+                    .m_tokens = 1,
+                    .hidden_size = H,
+                    .eps = mc0.rms_norm_eps,
+                    .pad = 0,
+                };
+                try self.submitKernel(rk, rk.k.rmsnorm_add, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &sc_rn);
+            }
 
             const attn_rn = abi.Hix2Mistral5RmsNormAddArgs{
                 .x_va = rk.scratch.streams.va,
@@ -3371,6 +3379,14 @@ pub const Runner = struct {
             };
             try self.submitKernel(rk, rk.k.rmsnorm_add, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &attn_rn);
             try self.submitDsaAttention(rk, mw.dsa, 0, rk.scratch.x_in.va, &seq_arr, &t_slice, 1, true, true, false, rk.scratch.moe_shared_out.va);
+        }
+        if (!want_draft) {
+            if (active_graph_ent) |ent| {
+                try self.finishAndReplayGraph(ent, capture_sink.?, null);
+                active_graph_ent = null;
+            }
+            try self.syncAll();
+            return 0;
         }
         try self.allReduceF16(struct {
             fn f(rk: *RankState) u64 {
@@ -3458,6 +3474,7 @@ pub const Runner = struct {
             .from_wide_streams,
             out_drafts,
             capture_sink,
+            true,
         );
     }
 
@@ -3471,6 +3488,7 @@ pub const Runner = struct {
         hidden_source: types.MtpHiddenSource,
         out_drafts: []u32,
         capture_sink: ?*aql_graph.GraphCaptureSink,
+        want_draft: bool,
     ) !void {
         const n_active: usize = slots.len;
         if (n_active == 0) return;
@@ -3541,7 +3559,7 @@ pub const Runner = struct {
                 .n_seqs = @intCast(n_active),
                 .m_tokens = m_mtp,
                 .sparse_idx = any_sparse,
-                .bank_key = total_base_streams_rows | (@as(u32, @intFromEnum(hidden_source)) << 8),
+                .bank_key = total_base_streams_rows | (@as(u32, @intFromEnum(hidden_source)) << 8) | (@as(u32, @intFromBool(want_draft)) << 16),
                 .banked_gdp = 0,
                 .num_splits = if (self.m5_dsa_4head) MAX_DSA_SPLITS else 16,
                 .idx_bucket = idx_bucket,
@@ -3551,6 +3569,10 @@ pub const Runner = struct {
             var graph_replayed = false;
             active_graph_ent = try self.prepareGraphOrReplay(gkey, KA_BYTES_MTP_MULTI, capture_sink.?, null, &graph_replayed);
             if (graph_replayed) {
+                if (!want_draft) {
+                    try self.syncAll();
+                    return;
+                }
                 try self.syncAndReadArgmaxTokens(@intCast(n_active), out_drafts[0..n_active]);
                 return;
             }
@@ -3649,19 +3671,21 @@ pub const Runner = struct {
             try self.submitKernel(rk, rk.k.mtp_prep, .{ m_mtp, 2, 1 }, .{ 256, 1, 1 }, &mp);
             try self.submitF16Mat(rk, mw.linear, rk.scratch.mtp_concat.va, rk.scratch.streams.va, m_mtp, false);
 
-            const sc_rn = abi.Hix2Mistral5RmsNormAddArgs{
-                .x_va = rk.scratch.streams.va,
-                .add0_va = 0,
-                .add1_va = 0,
-                .norm_w_va = mw.moe.shortcut_norm_va,
-                .out_res_va = 0,
-                .out_norm_va = rk.scratch.shortcut_in.va,
-                .m_tokens = m_mtp,
-                .hidden_size = H,
-                .eps = mc0.rms_norm_eps,
-                .pad = 0,
-            };
-            try self.submitKernel(rk, rk.k.rmsnorm_add, .{ m_mtp, 1, 1 }, .{ 256, 1, 1 }, &sc_rn);
+            if (want_draft) {
+                const sc_rn = abi.Hix2Mistral5RmsNormAddArgs{
+                    .x_va = rk.scratch.streams.va,
+                    .add0_va = 0,
+                    .add1_va = 0,
+                    .norm_w_va = mw.moe.shortcut_norm_va,
+                    .out_res_va = 0,
+                    .out_norm_va = rk.scratch.shortcut_in.va,
+                    .m_tokens = m_mtp,
+                    .hidden_size = H,
+                    .eps = mc0.rms_norm_eps,
+                    .pad = 0,
+                };
+                try self.submitKernel(rk, rk.k.rmsnorm_add, .{ m_mtp, 1, 1 }, .{ 256, 1, 1 }, &sc_rn);
+            }
 
             const attn_rn = abi.Hix2Mistral5RmsNormAddArgs{
                 .x_va = rk.scratch.streams.va,
@@ -3682,6 +3706,14 @@ pub const Runner = struct {
             sc_in_vas[ri] = rk.scratch.shortcut_in.va;
             sh_out_vas[ri] = rk.scratch.moe_shared_out.va;
             rt_out_vas[ri] = rk.scratch.moe_routed_out.va;
+        }
+        if (!want_draft) {
+            if (active_graph_ent) |ent| {
+                try self.finishAndReplayGraph(ent, capture_sink.?, null);
+                active_graph_ent = null;
+            }
+            try self.syncAll();
+            return;
         }
         try self.allReduceF16(struct {
             fn f(rk: *RankState) u64 {
