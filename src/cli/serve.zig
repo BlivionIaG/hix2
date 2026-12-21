@@ -1125,6 +1125,19 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     if (want_q4_solospec) {
         try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &df2_extra, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
     }
+    const q4_steer_vram: u64 = if (c.steer_file) |sf|
+        try glp_runtime.probeFileDeviceVramBytes(
+            c.allocator,
+            c.io,
+            sf,
+            qwen4_types.glpHookTable(&pack_info.mc),
+            pack_info.mc.num_hidden_layers,
+            c.steer_allow_hook_mismatch,
+            c.steer_layers,
+        )
+    else
+        0;
+    df2_extra.scratch_bytes +|= q4_steer_vram;
     const min_moe_pool_bytes = pack_info.minMoePoolBytes();
     const explicit_moe_mb: ?usize = if (c.moe_offload_pct) |pct|
         computeQwen4MoeOffloadBudget(&pack_info.mc, pack_info.full_weights_bytes, pack_info.offloaded_weights_bytes, pct, min_moe_pool_bytes)
@@ -1227,16 +1240,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_512, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
         try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_off, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
     }
-    if (c.steer_file) |sf| {
-        const q4_steer_vram: u64 = try glp_runtime.probeFileDeviceVramBytes(
-            c.allocator,
-            c.io,
-            sf,
-            qwen4_types.glpHookTable(&pack_info.mc),
-            pack_info.mc.num_hidden_layers,
-            c.steer_allow_hook_mismatch,
-            c.steer_layers,
-        );
+    if (q4_steer_vram > 0) {
         q4_est_full.scratch_bytes +|= q4_steer_vram;
         q4_est_512.scratch_bytes +|= q4_steer_vram;
         q4_est_off.scratch_bytes +|= q4_steer_vram;
@@ -2566,6 +2570,23 @@ test "resolveQwen4AutoMaxSeq and computeQwen4VramSnapshots fit 24GiB and 32GiB G
     try std.testing.expectEqual(@as(usize, 0), computeQwen4VramSnapshots(avail_24_095, avail_24_095 - 1024, 100 * 1024 * 1024, 16));
     try std.testing.expectEqual(@as(usize, 3), computeQwen4VramSnapshots(avail_24_095, avail_24_095 - 350 * 1024 * 1024, 100 * 1024 * 1024, 16));
     try std.testing.expectEqual(@as(usize, 16), computeQwen4VramSnapshots(avail_32_090, avail_32_090 - 4 * giB, 100 * 1024 * 1024, 16));
+
+    // Tight VRAM near gpu_mem_util cap: GLP steer_vram reservation shifts auto-KV and auto-max-seq cleanly
+    const glp_vram = glp_runtime.estimateMaxDeviceVramBytes(mc.num_hidden_layers, mc.hidden_size, mc.hc_count);
+    const est_fp16_8k = try qwen4_runner.weights.estimateServingVramFromConfig(&mc, w_base, 8192, 256, .fp16, 1, false);
+    const tight_fp16_avail = est_fp16_8k.weights_bytes + est_fp16_8k.scratch_bytes + est_fp16_8k.per_slot_bytes * 2 + 128 * 1024 * 1024;
+    try std.testing.expectEqual(
+        kv_conv_pager.KvCacheMode.fp16,
+        resolveQwen4AutoKvMode(&mc, w_base, tight_fp16_avail, 256, 2, 8192, 0, 1, false, 0, 0, 0),
+    );
+    try std.testing.expectEqual(
+        kv_conv_pager.KvCacheMode.int8_per32,
+        resolveQwen4AutoKvMode(&mc, w_base, tight_fp16_avail, 256, 2, 8192, 0, 1, false, 0, 0, glp_vram),
+    );
+    const auto_avail = est_fp16_8k.weights_bytes + est_fp16_8k.scratch_bytes + est_fp16_8k.per_slot_bytes * 4;
+    const seq_no_glp = resolveQwen4AutoMaxSeq(&mc, w_base, auto_avail, 256, 2, .int8_per32, 1, false, 0, 0, 0);
+    const seq_with_glp = resolveQwen4AutoMaxSeq(&mc, w_base, auto_avail, 256, 2, .int8_per32, 1, false, 0, 0, glp_vram);
+    try std.testing.expect(seq_with_glp < seq_no_glp);
 }
 
 pub fn selectQwen4PrefillChunk(

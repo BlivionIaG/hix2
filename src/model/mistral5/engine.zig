@@ -1464,3 +1464,43 @@ pub const Mistral5Engine = struct {
         return backend_mod.EngineBackend.from(Mistral5Engine, self);
     }
 };
+
+test "Mistral5 estimateVramBreakdown and computePoolBlocksForBudget account for GLP steering" {
+    var mc = std.mem.zeroes(model_config.ModelConfig);
+    mc.arch = .mistral5;
+    mc.hidden_size = 2048;
+    mc.num_hidden_layers = 24;
+    mc.head_dim = 128;
+    mc.wide_residual_streams = 3;
+    mc.gdp_n_v_heads = 8;
+    mc.dsa_head_dim = 128;
+    mc.n_routed_experts = 32;
+    mc.num_experts_per_tok = 4;
+    const info = weights_mod.PackVramInfo{
+        .mc = mc,
+        .quant_mode = .hi2_v6,
+        .n_gdp = 12,
+        .n_dsa = 12,
+        .has_mtp = false,
+        .has_vision = false,
+        .weights_bytes_per_rank = 4 * 1024 * 1024 * 1024,
+        .vis_weights_bytes = 0,
+    };
+    const cfg_base = EngineConfig{ .max_seq_len = 8192, .max_active_seqs = 1 };
+    const cfg_steer = EngineConfig{
+        .max_seq_len = 8192,
+        .max_active_seqs = 1,
+        .steer_file = "dummy.glp",
+        .steer_vram_bytes = 256 * 1024 * 1024,
+    };
+    const br_base = estimateVramBreakdown(&info, cfg_base, 1);
+    const br_steer = estimateVramBreakdown(&info, cfg_steer, 1);
+    try std.testing.expectEqual(@as(u64, 0), br_base.steer_bytes);
+    try std.testing.expectEqual(@as(u64, 256 * 1024 * 1024), br_steer.steer_bytes);
+    try std.testing.expectEqual(br_base.total_bytes + 256 * 1024 * 1024, br_steer.total_bytes);
+
+    const tight_budget = br_base.total_bytes + 64 * 1024 * 1024;
+    const blocks_base = computePoolBlocksForBudget(&info, cfg_base, 1, tight_budget);
+    const blocks_steer = computePoolBlocksForBudget(&info, cfg_steer, 1, tight_budget);
+    try std.testing.expect(blocks_steer < blocks_base);
+}
