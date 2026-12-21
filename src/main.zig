@@ -168,6 +168,7 @@ fn makeCommonServeOpts(
         .wmma_mode = cli.wmma_mode,
         .spill_dir = cli.spill_dir,
         .speculator_mode = cli.speculator_mode,
+        .mtp_steps = cli.mtp_steps,
         .mtp_model_spec = cli.mtp_model_spec,
         .dflash2_model_spec = cli.dflash2_model_spec,
         .solospec_adapter_spec = cli.solospec_adapter_spec,
