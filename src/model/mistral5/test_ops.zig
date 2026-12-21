@@ -3414,10 +3414,11 @@ fn testDecodeKernelsWave1b(c: Ctx, out: anytype) !void {
             const dv = abi.Hix2V5GemvA8Args{
                 .x_i8_va = xi8_d.va, .x_sc_va = xsc_d.va, .desc_va = descs_d.va,
                 .router_ids_va = 0, .out_va = out_ref_d.va, .m_tokens = mc,
-                .out_stride = R, .expert_mod = 1, .x_src_div = 1, .out_f32 = 0, .use_slc = 1,
+                .out_stride = R, .expert_mod = 1, .x_src_div = 1, .out_f32 = 0, .use_slc = 3,
             };
             var dv_g = dv;
             dv_g.out_va = out_got_d.va;
+            dv_g.use_slc = 1;
             const k_ref = if (mc <= 4) c.k.v6_gemv_a8_m4.? else c.k.v6_gemv_a8_m8.?;
             const k_got = if (mc <= 4) k_c18_m4 else k_c18_m8;
             try launch(c, k_ref, .{ n_rt, 1, 1 }, .{ 128, 1, 1 }, dv);
@@ -3444,10 +3445,11 @@ fn testDecodeKernelsWave1b(c: Ctx, out: anytype) !void {
         const ga_ref = abi.Hix2V5GemvA8GroupedArgs{
             .x_i8_va = xi8_d.va, .x_sc_va = xsc_d.va, .desc_va = descs_d.va,
             .groups_va = grp_d.va, .num_uniq_va = nuniq_d.va, .out_va = out_ref_d.va,
-            .out_stride = R, .out_f32 = 0, .use_slc = 1, .x_is_pid = 0,
+            .out_stride = R, .out_f32 = 0, .use_slc = 3, .x_is_pid = 0,
         };
         var ga_got = ga_ref;
         ga_got.out_va = out_got_d.va;
+        ga_got.use_slc = 1;
         try launch(c, c.k.v6_gemv_a8_grouped.?, .{ n_rt, pairs, 1 }, .{ 128, 1, 1 }, ga_ref);
         try launch(c, k_c18_grp, .{ n_rt, pairs, 1 }, .{ 128, 1, 1 }, ga_got);
         const gr_r = try c.allocator.alloc(u16, pairs * R);
@@ -3518,10 +3520,11 @@ fn testDecodeKernelsWave1b(c: Ctx, out: anytype) !void {
             const dv = abi.Hix2V5GemvA8Args{
                 .x_i8_va = xi8_d.va, .x_sc_va = xsc_d.va, .desc_va = descs_d.va,
                 .router_ids_va = 0, .out_va = out_ref_d.va, .m_tokens = mc,
-                .out_stride = R, .expert_mod = 1, .x_src_div = 1, .out_f32 = 0, .use_slc = 1,
+                .out_stride = R, .expert_mod = 1, .x_src_div = 1, .out_f32 = 0, .use_slc = 3,
             };
             var dv_g = dv;
             dv_g.out_va = out_got_d.va;
+            dv_g.use_slc = 1;
             const k_ref = if (mc <= 4) c.k.v6_gemv_a8_m4.? else c.k.v6_gemv_a8_m8.?;
             const k_got = if (mc <= 4) k_p8_m4 else k_p8_m8;
             try launch(c, k_ref, .{ n_rt, 1, 1 }, .{ 128, 1, 1 }, dv);

@@ -696,12 +696,39 @@ pub const Runner = struct {
         });
         init_ranks = 0;
         const new_ent = &self.graphs.items[self.graphs.items.len - 1];
+        var cap_ranks: usize = 0;
+        errdefer {
+            for (0..cap_ranks) |ri| {
+                self.device.endGraphCapture(self.ranks[ri].q) catch {};
+            }
+            if (self.graphs.pop()) |victim| {
+                var mv = victim;
+                for (0..mv.n_ranks) |ri| {
+                    mv.graphs[ri].deinit();
+                }
+            }
+        }
         for (0..w) |ri| {
             try self.device.beginGraphCapture(self.ranks[ri].q, &new_ent.graphs[ri]);
+            cap_ranks += 1;
         }
+        cap_ranks = 0;
         capture_sink.markCaptureStart(&new_ent.graphs[0]);
         replayed.* = false;
         return new_ent;
+    }
+
+    fn abortActiveGraphCapture(self: *Runner) void {
+        const w = self.ranks.len;
+        for (0..w) |ri| {
+            self.device.endGraphCapture(self.ranks[ri].q) catch {};
+        }
+        if (self.graphs.pop()) |victim| {
+            var mv = victim;
+            for (0..mv.n_ranks) |ri| {
+                mv.graphs[ri].deinit();
+            }
+        }
     }
 
     fn finishAndReplayGraph(
@@ -1870,6 +1897,7 @@ pub const Runner = struct {
         }
 
         var active_graph_ent: ?*GraphEntry = null;
+        errdefer if (active_graph_ent != null) self.abortActiveGraphCapture();
         const steer_active = (self.steer != null);
         var steer_ctxs: [types.MAX_TP_WORLD]glp_runtime.GlpStepCtx = @splat(.{});
         if (self.steer) |*st| {
@@ -2747,6 +2775,7 @@ pub const Runner = struct {
         if (active_graph_ent) |ent| {
             const opt_steer: ?[]const glp_runtime.GlpStepCtx = if (steer_active) steer_ctxs[0..w] else null;
             try self.finishAndReplayGraph(ent, capture_sink.?, opt_steer);
+            active_graph_ent = null;
         }
     }
 
@@ -3049,6 +3078,7 @@ pub const Runner = struct {
 
         if (active_graph_ent) |ent| {
             try self.finishAndReplayGraph(ent, capture_sink.?, null);
+            active_graph_ent = null;
         }
 
         var out: [1]u32 = undefined;
@@ -3088,6 +3118,7 @@ pub const Runner = struct {
         }
 
         var active_graph_ent: ?*GraphEntry = null;
+        errdefer if (active_graph_ent != null) self.abortActiveGraphCapture();
         if (capture_sink != null and self.m5_graph_mtp) {
             const eff_end = mtp_pos + 1;
             const sparse_flag: u8 = if (eff_end > mc0.dsa_topk) 1 else 0;
@@ -3256,6 +3287,7 @@ pub const Runner = struct {
 
         if (active_graph_ent) |ent| {
             try self.finishAndReplayGraph(ent, capture_sink.?, null);
+            active_graph_ent = null;
         }
 
         var out: [1]u32 = undefined;
@@ -3323,6 +3355,7 @@ pub const Runner = struct {
         }
 
         var active_graph_ent: ?*GraphEntry = null;
+        errdefer if (active_graph_ent != null) self.abortActiveGraphCapture();
         if (capture_sink != null and self.m5_graph_mtp) {
             var h = std.hash.Wyhash.init(0x517cc1b727220a95);
             var max_pos: u32 = 0;
@@ -3522,6 +3555,7 @@ pub const Runner = struct {
 
         if (active_graph_ent) |ent| {
             try self.finishAndReplayGraph(ent, capture_sink.?, null);
+            active_graph_ent = null;
         }
 
         try self.syncAndReadArgmaxTokens(@intCast(n_active), out_drafts[0..n_active]);
