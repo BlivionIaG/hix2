@@ -2187,6 +2187,75 @@ fn runSyntheticEngineAndTpTest(
         });
         try out.flush();
     }
+
+    // 6) Multi-slot decode eviction reservation regression (must not double-count reserved_dec_blocks -> OutOfKvBlocks)
+    if (kv_mode == .int8_per32) {
+        const eng_tight = try engine_mod.Mistral5Engine.initFromPack(
+            allocator,
+            io,
+            device,
+            single_topo,
+            &single_gpu,
+            hsaco_dir,
+            mem_kind,
+            pack_path,
+            .{
+                .max_seq_len = 64,
+                .max_chunk = 32,
+                .max_active_seqs = 2,
+                .kv_mode = kv_mode,
+                .kv_pool_blocks = 3,
+                .enable_prefix_cache = true,
+                .max_snapshots = 2,
+                .use_mtp = false,
+                .enforce_zero_eager_decode = true,
+            },
+        );
+        defer eng_tight.deinit();
+
+        var p17: [17]u32 = undefined;
+        var p15_a: [15]u32 = undefined;
+        var p15_b: [15]u32 = undefined;
+        for (0..17) |pi| p17[pi] = @intCast(20 + pi);
+        for (0..15) |pi| {
+            p15_a[pi] = @intCast(80 + pi);
+            p15_b[pi] = @intCast(130 + pi);
+        }
+        // Populate 1 evictable radix block (16 tokens)
+        _ = try eng_tight.enqueue(&p17, &.{}, .{ .max_tokens = 1, .temperature = 0.0 }, null);
+        while (try eng_tight.step()) {
+            const ds = try eng_tight.takeDeltas(allocator);
+            allocator.free(ds);
+        }
+        const ds1 = try eng_tight.takeDeltas(allocator);
+        allocator.free(ds1);
+
+        // Two concurrent 15-token requests grow together past pos=16 with only 1 evictable block remaining
+        const r_t1 = try eng_tight.enqueue(&p15_a, &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);
+        const r_t2 = try eng_tight.enqueue(&p15_b, &.{}, .{ .max_tokens = 4, .temperature = 0.0 }, null);
+        var c1: usize = 0;
+        var c2: usize = 0;
+        while (try eng_tight.step()) {
+            const ds = try eng_tight.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| {
+                if (d.req_id == r_t1 and d.finished) c1 += 1;
+                if (d.req_id == r_t2 and d.finished) c2 += 1;
+            }
+        }
+        const dsf_t = try eng_tight.takeDeltas(allocator);
+        defer allocator.free(dsf_t);
+        for (dsf_t) |d| {
+            if (d.req_id == r_t1 and d.finished) c1 += 1;
+            if (d.req_id == r_t2 and d.finished) c2 += 1;
+        }
+        if (c1 != 1 or c2 != 1) {
+            try out.print("[FAIL] mistral5_multislot_evict_{s}: c1={d} c2={d}\n", .{ tag, c1, c2 });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] mistral5_multislot_evict_reservation_{s}: evictions={d}\n", .{ tag, eng_tight.total_radix_evictions });
+        try out.flush();
+    }
 }
 
 fn testRelu2FwhtAndCid18Gemm(c: Ctx, out: anytype) !void {

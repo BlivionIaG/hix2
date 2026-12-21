@@ -980,6 +980,7 @@ pub const Mistral5Engine = struct {
         try self.admitWaiting();
 
         var free_rem: u32 = self.rn.freeBlocksCount();
+        var reserved_dec_blocks: u32 = 0;
         var dec_slots: [max_batch_slots]*Slot = undefined;
         var n_dec: usize = 0;
         var pf_slot: ?*Slot = null;
@@ -995,7 +996,7 @@ pub const Mistral5Engine = struct {
                     const next_need = extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, sl.seq.pos + 1);
                     if (next_need > free_rem) {
                         _ = self.evictRadixLru(next_need - free_rem);
-                        free_rem = self.rn.freeBlocksCount();
+                        free_rem = self.rn.freeBlocksCount() -| reserved_dec_blocks;
                     }
                     if (next_need <= free_rem) pf_slot = sl;
                 }
@@ -1005,10 +1006,11 @@ pub const Mistral5Engine = struct {
                     const need_b = extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, sl.seq.pos + dec_lookahead);
                     if (need_b > free_rem) {
                         _ = self.evictRadixLru(need_b - free_rem);
-                        free_rem = self.rn.freeBlocksCount();
+                        free_rem = self.rn.freeBlocksCount() -| reserved_dec_blocks;
                     }
                     if (need_b <= free_rem) {
                         free_rem -= need_b;
+                        reserved_dec_blocks += need_b;
                         dec_slots[n_dec] = sl;
                         n_dec += 1;
                     }
