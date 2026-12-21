@@ -56,7 +56,7 @@ struct Hix2GlimmerQkPrepArgs {
     float rope_theta;        /* 0.0f = NoPE (global), >0 = NeoX half-split RoPE */
     float eps;
     float q_scale;           /* 3.87f (or 1.0f if already folded into q_norm_w_va) */
-    uint32_t pad;
+    uint32_t kv_ring_slots;  /* 0 = use window_size; >0 = ring capacity (>= window_size + max_chunk) */
 };
 
 struct Hix2GlimmerAttnArgs {
@@ -77,7 +77,7 @@ struct Hix2GlimmerAttnArgs {
     uint32_t m_tokens;
     uint32_t n_splits;
     uint32_t kv_mode;        /* 0 = FP16, 1 = INT8_PER32 */
-    uint32_t pad;
+    uint32_t kv_ring_slots;  /* 0 = use window; >0 = ring capacity (>= window + max_chunk) */
 };
 
 struct Hix2GlimmerSwigluArgs {

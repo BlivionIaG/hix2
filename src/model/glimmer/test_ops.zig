@@ -607,7 +607,7 @@ fn testGlimmerAttnTiledGpu(c: Ctx, wmma_on: bool, out: anytype) !void {
         .m_tokens = M,
         .n_splits = 1,
         .kv_mode = 0,
-        .pad = 0,
+        .kv_ring_slots = 0,
     };
     try launch(c, c.k.attn_tiled_nowmma_f16, .{ (M + BQ - 1) / BQ, KV_HEADS, 1 }, .{ 256, 1, 1 }, args);
     const got_nowmma = try c.allocator.alloc(u16, M * Q_HEADS * HD);

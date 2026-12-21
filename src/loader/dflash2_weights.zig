@@ -111,6 +111,10 @@ pub const DFlash2Config = struct {
             }
         }
 
+        return cfg.validate();
+    }
+
+    pub fn validate(cfg: DFlash2Config) !DFlash2Config {
         if (cfg.block_size < 2 or cfg.hidden_size == 0 or cfg.conv_group_size == 0 or
             (cfg.hidden_size % cfg.conv_group_size) != 0 or cfg.conv_kernel_size != 2 or
             cfg.head_dim != 128 or cfg.selector_top_k == 0 or cfg.selector_top_k > 16 or
@@ -169,7 +173,7 @@ pub const DFlash2Config = struct {
                 cfg.num_target_layers = @intCast(arr.len);
             }
         }
-        return cfg;
+        return cfg.validate();
     }
 };
 
@@ -345,7 +349,14 @@ pub const DFlash2Weights = struct {
             return loadGguf(allocator, device, dev_idx, mem_kind, trimmed, target_hidden_size, target_vocab_size);
         }
         if (std.mem.endsWith(u8, trimmed, ".fitq")) {
-            return loadFitq(allocator, device, dev_idx, mem_kind, trimmed, null, target_hidden_size, target_vocab_size);
+            const cfg_opt: ?[]const u8 = if (std.fs.path.dirname(trimmed)) |dir| blk_cfg: {
+                const cfg_cand = try std.fmt.allocPrint(allocator, "{s}/config.json", .{dir});
+                if (fileExists(allocator, cfg_cand)) break :blk_cfg cfg_cand;
+                allocator.free(cfg_cand);
+                break :blk_cfg null;
+            } else null;
+            defer if (cfg_opt) |cp| allocator.free(cp);
+            return loadFitq(allocator, device, dev_idx, mem_kind, trimmed, cfg_opt, target_hidden_size, target_vocab_size);
         }
         const io = std.Io.Threaded.global_single_threaded.io();
         if (fitq.findUniqueFitqFile(allocator, io, trimmed) catch null) |fitq_path| {
@@ -354,6 +365,10 @@ pub const DFlash2Weights = struct {
             defer allocator.free(cfg_cand);
             const cfg_opt: ?[]const u8 = if (fileExists(allocator, cfg_cand)) cfg_cand else null;
             return loadFitq(allocator, device, dev_idx, mem_kind, fitq_path, cfg_opt, target_hidden_size, target_vocab_size);
+        }
+        if (gguf.findPreferredGgufFile(allocator, io, trimmed) catch null) |gguf_path| {
+            defer allocator.free(gguf_path);
+            return loadGguf(allocator, device, dev_idx, mem_kind, gguf_path, target_hidden_size, target_vocab_size);
         }
         return loadSafetensors(allocator, device, dev_idx, mem_kind, trimmed, target_hidden_size, target_vocab_size);
     }
@@ -559,7 +574,20 @@ pub const DFlash2Weights = struct {
         if (cfg.vocab_size > target_vocab_size) return error.ShapeMismatch;
 
         const use_w8 = resolveUseW8A16();
-        const vram_bytes = computeWeightVramBytes(cfg, use_w8);
+        var gguf_tensor_bytes: usize = 0;
+        for (gf.tensors) |t| {
+            if (ggml_quant.GgmlKind.fromGgufType(t.ggml_type)) |kind| {
+                const k_cols: usize = @intCast(t.dims[0]);
+                const r_rows: usize = if (t.n_dims >= 2) @intCast(t.dims[1]) else 1;
+                const r_pad = ((r_rows + 63) / 64) * 64;
+                const row_b = kind.rowRawBytes(@intCast(k_cols)) catch t.byte_len;
+                gguf_tensor_bytes += r_pad * row_b + 4096;
+            } else {
+                const n_el: usize = if (t.n_dims >= 2) @as(usize, @intCast(t.dims[0])) * @as(usize, @intCast(t.dims[1])) else @intCast(t.dims[0]);
+                gguf_tensor_bytes += n_el * 2 + 256;
+            }
+        }
+        const vram_bytes = @max(computeWeightVramBytes(cfg, use_w8), gguf_tensor_bytes + 16 * 1024 * 1024);
         var arena = try arena_mod.VramArena.init(device, dev_idx, vram_bytes, mem_kind);
         errdefer arena.deinit(device);
 

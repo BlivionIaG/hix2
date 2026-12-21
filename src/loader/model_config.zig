@@ -178,6 +178,7 @@ pub const ModelConfig = struct {
     // Qwen4 hybrid GDN / sparse attention / HC / PLE / MRoPE fields
     full_attention_interval: u32 = 4,
     full_attn_layer_mask: u64 = 0,
+    full_attn_layer_mask_hi: u64 = 0,
     shared_expert_intermediate_size: u32 = 0,
     hc_count: u32 = 1,
     hc_lowrank: u32 = 0,
@@ -430,6 +431,9 @@ pub const ModelConfig = struct {
             if (layer_idx < 64) {
                 return (self.full_attn_layer_mask & (@as(u64, 1) << @intCast(layer_idx))) != 0;
             }
+            if (layer_idx < 128) {
+                return (self.full_attn_layer_mask_hi & (@as(u64, 1) << @intCast(layer_idx - 64))) != 0;
+            }
             return ((layer_idx + 1) % @max(@as(u32, 1), self.full_attention_interval)) == 0;
         }
         return !self.isSlidingLayer(layer_idx);
@@ -534,7 +538,8 @@ pub const ModelConfig = struct {
                     (self.num_attention_heads % self.num_key_value_heads) != 0 or
                     (self.num_attention_heads / self.num_key_value_heads) > 16 or
                     self.head_dim != 128 or
-                    self.vocab_size == 0)
+                    self.vocab_size == 0 or
+                    (self.quant_format == .fractional_q4 and self.fq4_group_size != 256))
                 {
                     return error.UnsupportedModelDimensions;
                 }
@@ -1242,23 +1247,35 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     if (text_obj.get("layer_types")) |ltv| {
         if (ltv == .array) {
             var full_mask: u64 = 0;
+            var full_mask_hi: u64 = 0;
             for (ltv.array.items, 0..) |it, idx| {
-                if (idx < 64 and it == .string and std.mem.eql(u8, it.string, "full_attention")) {
-                    full_mask |= (@as(u64, 1) << @intCast(idx));
+                if (it == .string and std.mem.eql(u8, it.string, "full_attention")) {
+                    if (idx < 64) {
+                        full_mask |= (@as(u64, 1) << @intCast(idx));
+                    } else if (idx < 128) {
+                        full_mask_hi |= (@as(u64, 1) << @intCast(idx - 64));
+                    }
                 }
             }
             mc.full_attn_layer_mask = full_mask;
+            mc.full_attn_layer_mask_hi = full_mask_hi;
         }
     } else if (arch == .qwen4_moe or arch == .muse_glimmer) {
         var full_mask: u64 = 0;
+        var full_mask_hi: u64 = 0;
         var l: u32 = 0;
-        const limit = @min(@as(u32, 64), mc.num_hidden_layers);
+        const limit = @min(@as(u32, 128), mc.num_hidden_layers);
         while (l < limit) : (l += 1) {
             if (((l + 1) % mc.full_attention_interval) == 0) {
-                full_mask |= (@as(u64, 1) << @intCast(l));
+                if (l < 64) {
+                    full_mask |= (@as(u64, 1) << @intCast(l));
+                } else {
+                    full_mask_hi |= (@as(u64, 1) << @intCast(l - 64));
+                }
             }
         }
         mc.full_attn_layer_mask = full_mask;
+        mc.full_attn_layer_mask_hi = full_mask_hi;
     }
     if (arch == .muse_glimmer) {
         var local_mask: u64 = 0;

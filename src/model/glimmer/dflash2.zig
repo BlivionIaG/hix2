@@ -21,14 +21,24 @@ pub const MAX_GLIMMER_DFLASH2_DRAFT: usize = 15;
 pub const MAX_GLIMMER_DFLASH2_VERIFY: usize = MAX_GLIMMER_DFLASH2_DRAFT + 1;
 pub const MAX_TOPK: usize = 16;
 
+const LinearMat = union(enum) {
+    mat: types.Mat,
+    w8: struct {
+        q_u8: arena_mod.VramSlice,
+        row_scale: arena_mod.VramSlice,
+        rows: u32,
+        cols: u32,
+    },
+};
+
 const LayerMats = struct {
-    q_proj: types.Mat,
-    k_proj: types.Mat,
-    v_proj: types.Mat,
-    o_proj: types.Mat,
-    gate_proj: types.Mat,
-    up_proj: types.Mat,
-    down_proj: types.Mat,
+    q_proj: LinearMat,
+    k_proj: LinearMat,
+    v_proj: LinearMat,
+    o_proj: LinearMat,
+    gate_proj: LinearMat,
+    up_proj: LinearMat,
+    down_proj: LinearMat,
     attn_conv_proj: df_weights.DFlash2Matrix,
     mlp_conv_proj: df_weights.DFlash2Matrix,
 };
@@ -47,7 +57,7 @@ pub const GlimmerDFlash2Runtime = struct {
 
     weights: df_weights.DFlash2Weights,
     cfg: df_weights.DFlash2Config,
-    fc_mat: types.Mat,
+    fc_mat: LinearMat,
     layer_mats: []LayerMats,
 
     arena: Arena,
@@ -94,19 +104,19 @@ pub const GlimmerDFlash2Runtime = struct {
     total_drafts_proposed: u64 = 0,
     total_drafts_accepted: u64 = 0,
 
-    fn convertMat(device: hal.DeviceHAL, arena: *Arena, m: df_weights.DFlash2Matrix) !types.Mat {
+    fn convertMat(device: hal.DeviceHAL, arena: *Arena, m: df_weights.DFlash2Matrix) !LinearMat {
         return switch (m.data) {
-            .fq4 => |d| .{ .fq4 = d },
+            .fq4 => |d| .{ .mat = .{ .fq4 = d } },
             .fitq => |fd| blk_fitq: {
                 const sl = try arena.allocUpload(device, std.mem.asBytes(&fd), 64);
-                break :blk_fitq .{ .fitq = .{ .desc = fd, .desc_va = sl.va } };
+                break :blk_fitq .{ .mat = .{ .fitq = .{ .desc = fd, .desc_va = sl.va } } };
             },
             .ggml => |gd| blk_ggml: {
                 const sl = try arena.allocUpload(device, std.mem.asBytes(&gd), 64);
-                break :blk_ggml .{ .ggml = .{ .desc = gd, .desc_va = sl.va } };
+                break :blk_ggml .{ .mat = .{ .ggml = .{ .desc = gd, .desc_va = sl.va } } };
             },
-            .f16 => |sl| .{ .f16 = .{ .va = sl.va, .rows = m.rows, .cols = m.cols } },
-            .w8 => error.UnsupportedDFlash2LinearW8,
+            .f16 => |sl| .{ .mat = .{ .f16 = .{ .va = sl.va, .rows = m.rows, .cols = m.cols } } },
+            .w8 => |w8| .{ .w8 = .{ .q_u8 = w8.q_u8, .row_scale = w8.row_scale, .rows = m.rows, .cols = m.cols } },
         };
     }
 
@@ -141,8 +151,21 @@ pub const GlimmerDFlash2Runtime = struct {
         if (cfg.block_size == 0 or cfg.block_size > MAX_GLIMMER_DFLASH2_VERIFY) return error.UnsupportedDFlash2BlockSize;
         if (cfg.num_target_layers == 0 or cfg.num_target_layers > runner_mod.MAX_DFLASH2_AUX) return error.InvalidDFlash2TargetLayers;
 
-        const has_fitq = (w.fc.data == .fitq) or (w.layers[0].q_proj.data == .fitq);
-        const has_ggml = (w.fc.data == .ggml) or (w.layers[0].q_proj.data == .ggml);
+        var has_fitq = (w.fc.data == .fitq);
+        var has_ggml = (w.fc.data == .ggml);
+        for (w.layers) |lw| {
+            for ([_]df_weights.DFlash2Matrix{
+                lw.q_proj,    lw.k_proj,           lw.v_proj,       lw.o_proj,
+                lw.gate_proj, lw.up_proj,          lw.down_proj,    lw.attn_conv_proj,
+                lw.mlp_conv_proj,
+            }) |dm| {
+                switch (dm.data) {
+                    .fitq => has_fitq = true,
+                    .ggml => has_ggml = true,
+                    else => {},
+                }
+            }
+        }
         if (has_fitq and !rn.k.fitq.loaded) {
             rn.k.fitq = try types.FitqKernels.load(allocator, io, rn.device, rn.dev_idx, rn.hsaco_dir);
         }
@@ -154,7 +177,7 @@ pub const GlimmerDFlash2Runtime = struct {
         const I: usize = cfg.intermediate_size;
         const Q: usize = @as(usize, cfg.num_attention_heads) * cfg.head_dim;
         const KV: usize = @as(usize, cfg.num_key_value_heads) * cfg.head_dim;
-        const V: usize = cfg.vocab_size;
+        const TargetV: usize = rn.w.mc.vocab_size;
         const num_aux: usize = cfg.num_target_layers;
         const max_chunk: usize = @max(@as(usize, MAX_GLIMMER_DFLASH2_VERIFY), rn.max_chunk);
         const conv_proj_dim: usize = cfg.convProjOutDim();
@@ -167,7 +190,7 @@ pub const GlimmerDFlash2Runtime = struct {
             max_chunk * KV * 4 +
             MAX_GLIMMER_DFLASH2_VERIFY * (H * 14 + Q * 4 + KV * 4 + I * 6 + conv_proj_dim * 2 + 64) +
             max_chunk * num_aux * H + max_chunk * @max(@as(usize, 1), (num_aux * H) / 32) * 8 +
-            MAX_GLIMMER_DFLASH2_DRAFT * V * 4 +
+            MAX_GLIMMER_DFLASH2_DRAFT * TargetV * 4 +
             64 * 1024 * 1024;
 
         var arena = try Arena.init(rn.device, rn.dev_idx, scratch_bytes, mem_kind);
@@ -227,7 +250,7 @@ pub const GlimmerDFlash2Runtime = struct {
         const fc_act_sum = try arena.alloc(max_chunk * @max(@as(usize, 1), fc_k / 32) * 4, 256);
 
         const K_max = MAX_GLIMMER_DFLASH2_DRAFT;
-        const draft_logits_f32 = try arena.alloc(K_max * V * 4, 256);
+        const draft_logits_f32 = try arena.alloc(K_max * TargetV * 4, 256);
         const topk_part_val = try arena.alloc(K_max * 256 * MAX_TOPK * 4, 256);
         const topk_part_idx = try arena.alloc(K_max * 256 * MAX_TOPK * 4, 256);
         const cand_ids = try arena.alloc(K_max * MAX_TOPK * 4, 256);
@@ -337,12 +360,31 @@ pub const GlimmerDFlash2Runtime = struct {
     fn submitQuantizedMat(
         self: *GlimmerDFlash2Runtime,
         rn: *runner_mod.Runner,
-        mat: types.Mat,
+        lmat: LinearMat,
         x_va: u64,
         out_va: u64,
         m_tokens: u32,
         use_fc_scratch: bool,
     ) !void {
+        const mat = switch (lmat) {
+            .w8 => |wm| {
+                const wa = abi.Hix2Dflash2W8GemmArgs{
+                    .x_va = x_va,
+                    .w_u8_va = wm.q_u8.va,
+                    .w_scale_va = wm.row_scale.va,
+                    .out_va = out_va,
+                    .m_tokens = m_tokens,
+                    .n_rows = wm.rows,
+                    .k_cols = wm.cols,
+                    .ldx = wm.cols,
+                    .ldo = wm.rows,
+                    .out_is_f32 = 0,
+                };
+                try self.submitKernel(rn.k.dflash2.w8_gemm, .{ (wm.rows + 3) / 4, (m_tokens + 7) / 8, 1 }, .{ 128, 1, 1 }, &wa);
+                return;
+            },
+            .mat => |m| m,
+        };
         if (!use_fc_scratch) {
             try rn.launchMatMul(mat, x_va, out_va, m_tokens, false);
             return;
@@ -655,6 +697,7 @@ pub const GlimmerDFlash2Runtime = struct {
         anchor_tok: u32,
         pos_start: u32,
         sampling: api.SamplingParams,
+        prng_state: *u64,
         out_draft_toks: []u32,
     ) !usize {
         const M: u32 = self.cfg.block_size;
@@ -963,7 +1006,7 @@ pub const GlimmerDFlash2Runtime = struct {
                 const s_row = host_scores[(s * top_k + prev_idx) * top_k ..][0..top_k];
                 spec.softmaxTempF64(s_row, @floatCast(sampling.temperature), probs[0..top_k]);
                 spec.applyTopKTopP(probs[0..top_k], sampling.top_k, @floatCast(sampling.top_p), tmp_idx[0..top_k]);
-                const picked = spec.sampleCategorical(probs[0..top_k], &self.prng_state);
+                const picked = spec.sampleCategorical(probs[0..top_k], prng_state);
                 out_draft_toks[s] = host_cands[s * top_k + picked];
                 prev_idx = picked;
             }
@@ -978,11 +1021,12 @@ pub const GlimmerDFlash2Runtime = struct {
         anchor_tok: u32,
         pos_start: u32,
         sampling: api.SamplingParams,
+        prng_state: *u64,
         steer_alpha: ?f32,
         out_emitted: *[MAX_GLIMMER_DFLASH2_VERIFY]u32,
     ) !usize {
         var draft_toks: [MAX_GLIMMER_DFLASH2_DRAFT]u32 = undefined;
-        const k_draft = try self.draftBlock(rn, seq_idx, anchor_tok, pos_start, sampling, &draft_toks);
+        const k_draft = try self.draftBlock(rn, seq_idx, anchor_tok, pos_start, sampling, prng_state, &draft_toks);
 
         var verify_toks: [MAX_GLIMMER_DFLASH2_VERIFY]u32 = undefined;
         verify_toks[0] = anchor_tok;
@@ -1017,7 +1061,7 @@ pub const GlimmerDFlash2Runtime = struct {
             // Sample target token step-by-step against draft tokens under stochastic decoding.
             var step_idx: usize = 0;
             while (step_idx < k_draft) : (step_idx += 1) {
-                const u = util.sampling.nextPrngU01(&self.prng_state, @intCast(pos_start + step_idx));
+                const u = util.sampling.nextPrngU01(prng_state, @intCast(pos_start + step_idx));
                 const sampled = try rn.sampleRow(step_idx, sampling.temperature, sampling.top_p, sampling.top_k, @floatCast(u));
                 if (sampled != draft_toks[step_idx]) {
                     bonus_tok = sampled;
@@ -1026,7 +1070,7 @@ pub const GlimmerDFlash2Runtime = struct {
                 accepted += 1;
             }
             if (accepted == k_draft) {
-                const u = util.sampling.nextPrngU01(&self.prng_state, @intCast(pos_start + k_draft));
+                const u = util.sampling.nextPrngU01(prng_state, @intCast(pos_start + k_draft));
                 bonus_tok = try rn.sampleRow(k_draft, sampling.temperature, sampling.top_p, sampling.top_k, @floatCast(u));
             }
         }

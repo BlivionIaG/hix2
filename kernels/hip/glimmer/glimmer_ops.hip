@@ -17,7 +17,7 @@ __device__ __forceinline__ uint32_t glimmer_kv_slot(
     uint32_t pos,
     uint32_t page_size,
     uint32_t window) {
-    const uint32_t eff = (window != 0u) ? (pos & (window - 1u)) : pos;
+    const uint32_t eff = (window != 0u) ? (pos % window) : pos;
     return static_cast<uint32_t>(bt[eff / page_size]) * page_size + (eff % page_size);
 }
 
@@ -26,7 +26,7 @@ __device__ __forceinline__ uint32_t glimmer_kv_slot_raw(
     uint32_t pos,
     uint32_t page_size,
     uint32_t window) {
-    const uint32_t eff = (window != 0u) ? (pos & (window - 1u)) : pos;
+    const uint32_t eff = (window != 0u) ? (pos % window) : pos;
     return bt[eff / page_size] * page_size + (eff % page_size);
 }
 
@@ -212,7 +212,9 @@ void hix2_glimmer_qk_prep_f16(Hix2GlimmerQkPrepArgs a) {
         float r1 = (x1 * inv_rms) * w1;
         glimmer_apply_neox_rope_128(tid, pos, a.rope_theta, r0, r1);
 
-        const uint32_t eff_pos = (a.window_size != 0u) ? (pos & (a.window_size - 1u)) : pos;
+        const uint32_t eff_pos = (a.window_size != 0u)
+            ? (pos % ((a.kv_ring_slots != 0u) ? a.kv_ring_slots : a.window_size))
+            : pos;
         const uint32_t blk = bt[eff_pos / a.block_size];
         const uint32_t slot = eff_pos % a.block_size;
         const uint64_t pool_recs = static_cast<uint64_t>(a.num_kv_heads) * a.block_size;
@@ -311,7 +313,10 @@ __device__ __forceinline__ void glimmer_attn_split_run(const Hix2GlimmerAttnArgs
             const uint32_t grp = id128 & 3u;
             uint32_t words[16] = {0u};
             if (tile0 + key < c1) {
-                const uint32_t eff = (a.window != 0u) ? ((tile0 + key) & (a.window - 1u)) : (tile0 + key);
+                const uint32_t kp = tile0 + key;
+                const uint32_t eff = (a.window != 0u)
+                    ? (kp % ((a.kv_ring_slots != 0u) ? a.kv_ring_slots : a.window))
+                    : kp;
                 const uint32_t blk = static_cast<uint32_t>(bt[eff / a.page_size]);
                 const uint32_t sl = eff % a.page_size;
                 const uint64_t k_rec_idx = static_cast<uint64_t>(blk) * 2u * pool_recs + static_cast<uint64_t>(kvh) * a.page_size + sl;
@@ -334,7 +339,10 @@ __device__ __forceinline__ void glimmer_attn_split_run(const Hix2GlimmerAttnArgs
                 const uint32_t ch = i & 15u;
                 g_u32x4 kv = {0u, 0u, 0u, 0u}, vv = {0u, 0u, 0u, 0u};
                 if (tile0 + key < c1) {
-                    const uint32_t eff = (a.window != 0u) ? ((tile0 + key) & (a.window - 1u)) : (tile0 + key);
+                    const uint32_t kp = tile0 + key;
+                    const uint32_t eff = (a.window != 0u)
+                        ? (kp % ((a.kv_ring_slots != 0u) ? a.kv_ring_slots : a.window))
+                        : kp;
                     const uint32_t blk = static_cast<uint32_t>(bt[eff / a.page_size]);
                     const uint32_t sl = eff % a.page_size;
                     const uint64_t k_off = static_cast<uint64_t>(blk) * 2u * pool_stride +
@@ -557,7 +565,9 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
             const uint32_t kp = tile0 + key;
             uint32_t words[16] = {0u};
             if (kp <= kv_hi) {
-                const uint32_t eff = (window != 0u) ? (kp & (window - 1u)) : kp;
+                const uint32_t eff = (window != 0u)
+                    ? (kp % ((a.kv_ring_slots != 0u) ? a.kv_ring_slots : window))
+                    : kp;
                 const uint32_t blk = static_cast<uint32_t>(bt[eff / a.page_size]);
                 const uint32_t sl = eff % a.page_size;
                 const uint64_t k_rec_idx = static_cast<uint64_t>(blk) * 2u * pool_recs +
@@ -588,7 +598,9 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
                 const uint32_t kp = tile0 + key;
                 g_u32x4 kv = {0u, 0u, 0u, 0u}, vv = {0u, 0u, 0u, 0u};
                 if (kp <= kv_hi) {
-                    const uint32_t eff = (window != 0u) ? (kp & (window - 1u)) : kp;
+                    const uint32_t eff = (window != 0u)
+                        ? (kp % ((a.kv_ring_slots != 0u) ? a.kv_ring_slots : window))
+                        : kp;
                     const uint32_t blk = static_cast<uint32_t>(bt[eff / a.page_size]);
                     const uint32_t sl = eff % a.page_size;
                     const uint64_t k_off = static_cast<uint64_t>(blk) * 2u * pool_stride +

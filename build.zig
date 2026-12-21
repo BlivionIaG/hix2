@@ -753,6 +753,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_glimmer_attn_tiled_nowmma_i8", .max_vgprs = "208", .forbid_insns = &.{ "flat_load_|flat_store_", WMMA_F16 }, .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_glimmer_swiglu_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_glimmer_logit_scale_softcap_f32", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_glimmer_embed_gather_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, "kernels/hip/lfm3/lfm3_vision.hip", "lfm3_vision", isa_audit_step, &.{

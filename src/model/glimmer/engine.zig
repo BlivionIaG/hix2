@@ -49,6 +49,7 @@ pub const GlimmerEngine = struct {
     rn: runner_mod.Runner,
     df2: ?dflash2_mod.GlimmerDFlash2Runtime = null,
     radix: ?RadixMod.RadixTree = null,
+    has_swa: bool = false,
 
     slots: []Slot,
     waiting: std.ArrayList(WaitingReq) = .empty,
@@ -120,7 +121,8 @@ pub const GlimmerEngine = struct {
                 n_global += 1;
             }
         }
-        var radix: ?RadixMod.RadixTree = if (n_global > 0)
+        const has_swa = n_global < rn.w.layers.len;
+        var radix: ?RadixMod.RadixTree = if (n_global > 0 and !has_swa)
             RadixMod.RadixTree.initWithLayers(allocator, global_buf[0..n_global])
         else
             null;
@@ -139,6 +141,7 @@ pub const GlimmerEngine = struct {
             .rn = rn,
             .df2 = df2,
             .radix = radix,
+            .has_swa = has_swa,
             .slots = slots,
         };
         if (eng.rn.w.mc.eos_token_id) |eid| eng.eos.set(&.{eid});
@@ -204,9 +207,11 @@ pub const GlimmerEngine = struct {
     }
 
     fn commitPrefixAndReleaseSlot(self: *GlimmerEngine, sl: *Slot) void {
-        if (self.radix) |*rt| {
-            if (sl.history.items.len >= RadixMod.BLOCK_SIZE) {
-                _ = rt.insertFromSeqSalted(&self.rn.kv_pager, sl.slot_idx, sl.history.items, null, sl.steer_cache_salt) catch {};
+        if (!self.has_swa) {
+            if (self.radix) |*rt| {
+                if (sl.history.items.len >= RadixMod.BLOCK_SIZE) {
+                    _ = rt.insertFromSeqSalted(&self.rn.kv_pager, sl.slot_idx, sl.history.items, null, sl.steer_cache_salt) catch {};
+                }
             }
         }
         self.rn.kv_pager.freeSequence(sl.slot_idx);
@@ -298,26 +303,36 @@ pub const GlimmerEngine = struct {
             const salt = self.effectiveSteerCacheSalt(wr.sampling.steer_alpha);
 
             var kept_prefix: usize = 0;
-            if (self.radix) |*rt| {
-                const mr = rt.matchPrefixSalted(wr.prompt_tokens[0 .. wr.prompt_tokens.len -| 1], salt);
-                const swa_tail: usize = self.rn.w.mc.sliding_window_size;
-                // Keep at least `swa_tail` tokens uncached so every SWA-2048 ring is populated bit-exact.
-                const raw_keep = mr.matched_tokens -| swa_tail;
-                kept_prefix = (raw_keep / RadixMod.BLOCK_SIZE) * RadixMod.BLOCK_SIZE;
-                if (kept_prefix > 0) {
-                    const bound = try rt.bindPrefixToSeqSalted(&self.rn.kv_pager, sl.slot_idx, wr.prompt_tokens[0..kept_prefix], salt);
-                    kept_prefix = bound.matched_tokens;
-                    if (kept_prefix > 0) self.total_radix_hits += 1;
+            if (!self.has_swa) {
+                if (self.radix) |*rt| {
+                    const mr = rt.matchPrefixSalted(wr.prompt_tokens[0 .. wr.prompt_tokens.len -| 1], salt);
+                    kept_prefix = (mr.matched_tokens / RadixMod.BLOCK_SIZE) * RadixMod.BLOCK_SIZE;
+                    if (kept_prefix > 0) {
+                        const bound = try rt.bindPrefixToSeqSalted(&self.rn.kv_pager, sl.slot_idx, wr.prompt_tokens[0..kept_prefix], salt);
+                        kept_prefix = bound.matched_tokens;
+                        if (kept_prefix > 0) self.total_radix_hits += 1;
+                    }
                 }
             }
 
             const uncached_toks = wr.prompt_tokens.len - kept_prefix;
-            const gen_headroom: usize = @min(wr.sampling.max_tokens, 64) + 16;
+            const remaining_ctx = self.cfg.max_seq_len -| wr.prompt_tokens.len;
+            const gen_headroom: usize = @min(remaining_ctx, @min(wr.sampling.max_tokens, 64) + 16);
             const need_blks = std.math.divCeil(usize, uncached_toks + gen_headroom, types.KV_BLOCK_SIZE) catch 1;
+            var reserved_blks: usize = 0;
+            for (self.slots) |*act| {
+                if (!act.in_use) continue;
+                const s_rem = @min(act.sampling.max_tokens -| act.generated_count, 64) + 16;
+                const s_target = @min(self.cfg.max_seq_len, @max(act.history.items.len, act.orig_prompt_len) + s_rem);
+                const s_need = std.math.divCeil(usize, s_target, types.KV_BLOCK_SIZE) catch 1;
+                const s_have = std.math.divCeil(usize, act.processed_pos, types.KV_BLOCK_SIZE) catch 0;
+                reserved_blks += (s_need -| s_have);
+            }
+            const total_need = need_blks + reserved_blks;
             const free_blks = self.freeGlobalBlocksCount();
-            if (free_blks < need_blks) {
-                const freed = self.evictRadixLru(need_blks - free_blks);
-                if (free_blks + freed < need_blks) {
+            if (free_blks < total_need) {
+                const freed = self.evictRadixLru(total_need - free_blks);
+                if (free_blks + freed < total_need) {
                     if (kept_prefix > 0) self.rn.kv_pager.freeSequence(sl.slot_idx);
                     break;
                 }
@@ -338,7 +353,10 @@ pub const GlimmerEngine = struct {
             sl.cached_prompt_tokens = kept_prefix;
             sl.pending_first_tok = null;
             sl.steer_cache_salt = salt;
-            sl.prng_state = @as(u64, taken.req_id) *% 0x9e3779b97f4a7c15;
+            sl.prng_state = if (taken.sampling.seed != 0)
+                taken.sampling.seed
+            else
+                @as(u64, taken.req_id) *% 0x9e3779b97f4a7c15;
             if (self.df2) |*d| d.slots[sl.slot_idx] = .{ .synced_pos = 0, .last_req_id = taken.req_id };
         }
     }
@@ -379,7 +397,7 @@ pub const GlimmerEngine = struct {
             const first_tok: u32 = if (sl.sampling.temperature <= 0.0)
                 pred_buf[0]
             else blk_s: {
-                const u = util.sampling.nextPrngU01(&sl.prng_state, @intCast(sl.history.items.len));
+                const u = util.sampling.nextPrngU01(&sl.prng_state, @intCast(sl.generated_count));
                 break :blk_s try self.rn.sampleRow(0, sl.sampling.temperature, sl.sampling.top_p, sl.sampling.top_k, @floatCast(u));
             };
             try self.emitToken(sl, first_tok);
@@ -394,26 +412,31 @@ pub const GlimmerEngine = struct {
         if (n == 1) {
             if (self.df2) |*df| {
                 const sl = dec_slots[0];
-                const anchor_tok = sl.history.items[sl.history.items.len - 1];
-                const pos_start: u32 = @intCast(sl.history.items.len - 1);
-                var emitted: [dflash2_mod.MAX_GLIMMER_DFLASH2_VERIFY]u32 = undefined;
-                const count = try df.verifyAndCommit(
-                    &self.rn,
-                    sl.slot_idx,
-                    anchor_tok,
-                    pos_start,
-                    sl.sampling,
-                    sl.sampling.steer_alpha,
-                    &emitted,
-                );
-                sl.processed_pos += count;
-                self.total_decode_steps += 1;
-                self.total_spec_steps += 1;
-                for (emitted[0..count]) |tok| {
-                    try self.emitToken(sl, tok);
-                    if (!sl.in_use) break;
+                const rem_ctx = self.cfg.max_seq_len -| sl.history.items.len;
+                const df_synced_ok = sl.history.items.len <= df.slots[sl.slot_idx].synced_pos + 1;
+                if (df_synced_ok and rem_ctx >= df.cfg.block_size) {
+                    const anchor_tok = sl.history.items[sl.history.items.len - 1];
+                    const pos_start: u32 = @intCast(sl.history.items.len - 1);
+                    var emitted: [dflash2_mod.MAX_GLIMMER_DFLASH2_VERIFY]u32 = undefined;
+                    const count = try df.verifyAndCommit(
+                        &self.rn,
+                        sl.slot_idx,
+                        anchor_tok,
+                        pos_start,
+                        sl.sampling,
+                        &sl.prng_state,
+                        sl.sampling.steer_alpha,
+                        &emitted,
+                    );
+                    sl.processed_pos += count;
+                    self.total_decode_steps += 1;
+                    self.total_spec_steps += 1;
+                    for (emitted[0..count]) |tok| {
+                        try self.emitToken(sl, tok);
+                        if (!sl.in_use) break;
+                    }
+                    return;
                 }
-                return;
             }
         }
 
@@ -459,7 +482,7 @@ pub const GlimmerEngine = struct {
             const next_tok: u32 = if (sl.sampling.temperature <= 0.0)
                 out_buf[i]
             else blk_s: {
-                const u = util.sampling.nextPrngU01(&sl.prng_state, @intCast(sl.history.items.len));
+                const u = util.sampling.nextPrngU01(&sl.prng_state, @intCast(sl.generated_count));
                 break :blk_s try self.rn.sampleRow(i, sl.sampling.temperature, sl.sampling.top_p, sl.sampling.top_k, @floatCast(u));
             };
             sl.processed_pos += 1;

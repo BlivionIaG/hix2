@@ -92,6 +92,8 @@ pub const EmbedStorage = union(enum) {
     },
 };
 
+pub const GLIMMER_SWA_RING_MARGIN: u32 = 512;
+
 pub const LayerWeights = struct {
     input_norm_va: u64,     // float[H] (1+w pre-baked if centered)
     post_attn_norm_va: u64, // float[H]
@@ -112,6 +114,7 @@ pub const LayerWeights = struct {
 
     is_sliding: bool,
     window_size: u32,
+    kv_ring_slots: u32 = 0,
     rope_theta: f32,
 };
 
@@ -467,11 +470,15 @@ pub const VramEstimate = struct {
     total_bytes: u64,
 };
 
+pub fn slidingRingSlots(window_size: u32) u32 {
+    return if (window_size > 0) window_size + GLIMMER_SWA_RING_MARGIN else 0;
+}
+
 pub fn buildKvLayerSpecs(mc: *const model_config.ModelConfig, out: []kv_pager.KvLayerSpec) []kv_pager.KvLayerSpec {
     const n: usize = @min(out.len, mc.num_hidden_layers);
     for (0..n) |l| {
         const is_swa = mc.isSlidingLayer(@intCast(l));
-        out[l] = .{ .window = if (is_swa) mc.sliding_window_size else 0 };
+        out[l] = .{ .window = if (is_swa) slidingRingSlots(mc.sliding_window_size) else 0 };
     }
     return out[0..n];
 }
@@ -494,7 +501,8 @@ pub fn estimateKvBytes(
     }
 
     const blk_bytes = kv_pager.bytesPerBlock(kv_mode, mc.num_key_value_heads, mc.head_dim, KV_BLOCK_SIZE);
-    const swa_blks_per_seq = std.math.divCeil(u64, mc.sliding_window_size, KV_BLOCK_SIZE) catch 1;
+    const swa_ring = slidingRingSlots(mc.sliding_window_size);
+    const swa_blks_per_seq = std.math.divCeil(u64, swa_ring, KV_BLOCK_SIZE) catch 1;
     const swa_bytes: u64 = n_swa * max_active_seqs * swa_blks_per_seq * blk_bytes + n_swa * 512;
 
     const global_blks_per_seq: u32 = @intCast(std.math.divCeil(u64, max_seq_len, KV_BLOCK_SIZE) catch 1);

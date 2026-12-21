@@ -153,17 +153,18 @@ pub const Runner = struct {
         const wmma_enabled = try cfgm.resolveWmmaEnabled(device.gfxTarget(dev_idx), ecfg.wmma_mode);
 
         const eff_host_embed = ecfg.host_embed orelse info.host_embed_recommended;
-        const est_w = types.estimateWeightsVramBytes(&info.mc, eff_host_embed);
+        const est_w = if (eff_host_embed) info.weights_host_embed_bytes else info.weights_dev_embed_bytes;
         const w_budget: usize = @intCast(std.mem.alignForward(u64, @max(est_w, 256 * 1024 * 1024) + 512 * 1024 * 1024, 4096));
+        var transferred_to_rn = false;
         var arena_w = try Arena.init(device, dev_idx, w_budget, mem_kind);
-        errdefer arena_w.deinit(device);
+        errdefer if (!transferred_to_rn) arena_w.deinit(device);
 
         var w = try weights_mod.Weights.loadFromSpec(allocator, io, device, &arena_w, spec_path, ecfg.host_embed);
-        errdefer w.deinit();
+        errdefer if (!transferred_to_rn) w.deinit();
 
         const scratch_bytes = types.estimateScratchVramBytes(&w.mc, ecfg.max_chunk);
         var arena_scratch = try Arena.init(device, dev_idx, @intCast(scratch_bytes), mem_kind);
-        errdefer arena_scratch.deinit(device);
+        errdefer if (!transferred_to_rn) arena_scratch.deinit(device);
 
         const scratch = try Scratch.alloc(&arena_scratch, &w.mc, ecfg.max_chunk);
 
@@ -173,7 +174,7 @@ pub const Runner = struct {
         const eff_global_blocks = @max(kv_est.global_blocks, kv_global_blocks);
         const eff_kv_bytes = kv_est.swa_bytes + @as(u64, eff_global_blocks) * kv_est.global_per_block_bytes + 64 * 1024 * 1024;
         var arena_kv = try Arena.init(device, dev_idx, @intCast(eff_kv_bytes), mem_kind);
-        errdefer arena_kv.deinit(device);
+        errdefer if (!transferred_to_rn) arena_kv.deinit(device);
 
         var pager = try kv_pager.KvPager.init(
             allocator,
@@ -187,7 +188,7 @@ pub const Runner = struct {
             w.mc.num_key_value_heads,
             w.mc.head_dim,
         );
-        errdefer pager.deinit();
+        errdefer if (!transferred_to_rn) pager.deinit();
 
         const k = try types.loadKernels(
             allocator,
@@ -202,10 +203,10 @@ pub const Runner = struct {
         );
 
         const host_embed_stage = try allocator.alloc(u16, @as(usize, ecfg.max_chunk) * w.mc.hidden_size);
-        errdefer allocator.free(host_embed_stage);
+        errdefer if (!transferred_to_rn) allocator.free(host_embed_stage);
 
         const hsaco_dup = try allocator.dupe(u8, hsaco_dir);
-        errdefer allocator.free(hsaco_dup);
+        errdefer if (!transferred_to_rn) allocator.free(hsaco_dup);
 
         var rn = Runner{
             .allocator = allocator,
@@ -229,6 +230,7 @@ pub const Runner = struct {
             .scratch = scratch,
             .host_embed_stage = host_embed_stage,
         };
+        transferred_to_rn = true;
         errdefer rn.deinit();
 
         if (ecfg.steer_file) |sf| {
@@ -828,7 +830,7 @@ pub const Runner = struct {
                 .rope_theta = lw.rope_theta,
                 .eps = mc.rms_norm_eps,
                 .q_scale = q_scale,
-                .pad = 0,
+                .kv_ring_slots = lw.kv_ring_slots,
             };
             try self.submitKernel(self.k.qk_prep, .{ m_tokens, Q_heads + KV_heads, 1 }, .{ 64, 1, 1 }, &qkp, .{ .barrier = true });
             if (capturing and !is_batched) {
@@ -856,7 +858,7 @@ pub const Runner = struct {
                 .m_tokens = m_tokens,
                 .n_splits = attn_splits,
                 .kv_mode = kv_mode_u32,
-                .pad = 0,
+                .kv_ring_slots = lw.kv_ring_slots,
             };
             if (use_tiled_attn) {
                 const G = Q_heads / KV_heads;

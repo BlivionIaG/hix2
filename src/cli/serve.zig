@@ -1693,12 +1693,13 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
     else
         0;
 
-    const max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 262_144), vinfo.mc.max_position_embeddings));
+    var max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 262_144), vinfo.mc.max_position_embeddings));
     const kv_mode = opts.kv_cache_mode_opt orelse .int8_per32;
     const eff_host_embed = c.host_embed_opt orelse vinfo.host_embed_recommended;
     const df2_est_bytes: u64 = if (df2_spec != null) 1700 * 1024 * 1024 else 0;
+    const w_est_override = if (eff_host_embed) vinfo.weights_host_embed_bytes else vinfo.weights_dev_embed_bytes;
 
-    const ecfg = glimmer_types.EngineConfig{
+    var ecfg = glimmer_types.EngineConfig{
         .max_seq_len = max_seq,
         .max_chunk = 512,
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, glimmer_types.max_batch_slots),
@@ -1715,16 +1716,41 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         .steer_vram_bytes = steer_vram,
     };
 
-    const br = glimmer_types.estimateVramBreakdown(&vinfo.mc, null, eff_host_embed, df2_est_bytes, ecfg);
-    const min_need = br.weights_bytes + br.scratch_bytes + br.kv_swa_bytes + br.dflash2_bytes + br.steer_bytes +
+    var br = glimmer_types.estimateVramBreakdown(&vinfo.mc, w_est_override, eff_host_embed, df2_est_bytes, ecfg);
+    var min_need = br.weights_bytes + br.scratch_bytes + br.kv_swa_bytes + br.dflash2_bytes + br.steer_bytes +
         br.kv_global_per_block_bytes * 64;
-    const avail = computeMinAvailVram(c.io, c.allocator, c.topo, 1, c.gpu_mem_util, min_need);
-    const headroom_budget = if (avail > min_need) (avail - min_need + br.kv_global_per_block_bytes * 64) else 0;
+    const avail_util = computeMinAvailVram(c.io, c.allocator, c.topo, 1, c.gpu_mem_util, min_need);
+    const avail_phys = computeMinAvailVram(c.io, c.allocator, c.topo, 1, 0.98, min_need);
+
+    if (c.max_seq_len_opt != null) {
+        if (br.total_bytes > avail_phys) {
+            std.log.err("muse_glimmer --max-seq-len {d} requires ~{d} MiB VRAM, exceeding available GPU VRAM (~{d} MiB)", .{
+                max_seq,
+                br.total_bytes / (1024 * 1024),
+                avail_phys / (1024 * 1024),
+            });
+            return error.OutOfMemory;
+        }
+    } else {
+        while (max_seq > 4096 and br.total_bytes > avail_util) {
+            max_seq = @max(@as(u32, 4096), max_seq / 2);
+            ecfg.max_seq_len = max_seq;
+            br = glimmer_types.estimateVramBreakdown(&vinfo.mc, w_est_override, eff_host_embed, df2_est_bytes, ecfg);
+            min_need = br.weights_bytes + br.scratch_bytes + br.kv_swa_bytes + br.dflash2_bytes + br.steer_bytes +
+                br.kv_global_per_block_bytes * 64;
+        }
+    }
+
+    const budget_for_kv = if (c.max_seq_len_opt != null) avail_phys else avail_util;
+    const headroom_budget = if (budget_for_kv > min_need) (budget_for_kv - min_need + br.kv_global_per_block_bytes * 64) else 0;
     const max_fit_blks: u32 = if (br.kv_global_per_block_bytes > 0)
         @intCast(@max(@as(u64, 64), headroom_budget / br.kv_global_per_block_bytes))
     else
         br.kv_global_blocks;
-    const kv_global_blocks: u32 = @max(br.kv_global_blocks, @min(max_fit_blks, br.kv_global_blocks * 2));
+    const kv_global_blocks: u32 = if (c.max_seq_len_opt != null)
+        @max(br.kv_global_blocks, @min(max_fit_blks, br.kv_global_blocks * 2))
+    else
+        @min(max_fit_blks, br.kv_global_blocks * 2);
 
     const eng = try glimmer_engine.GlimmerEngine.init(
         c.allocator,

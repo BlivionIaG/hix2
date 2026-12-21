@@ -33,6 +33,8 @@ pub const SpecVramInfo = struct {
     format: SpecFormat,
     mc: model_config.ModelConfig,
     weights_bytes_est: u64,
+    weights_host_embed_bytes: u64,
+    weights_dev_embed_bytes: u64,
     embed_bytes_est: u64,
     host_embed_recommended: bool,
 };
@@ -185,7 +187,17 @@ pub fn parseConfigFromGguf(allocator: std.mem.Allocator, io: std.Io, gf: *const 
     if (gf.getF32(key(&kbuf, arch_name, "logit_scale"))) |v| {
         if (v > 0) mc.output_multiplier = v;
     }
-    if (gf.getU32("tokenizer.ggml.eos_token_id")) |v| mc.eos_token_id = v;
+    if (gf.getU32("tokenizer.ggml.eos_token_id")) |v| {
+        mc.eos_token_id = v;
+        mc.eos_token_ids[0] = v;
+        mc.eos_token_count = 1;
+        if (gf.getU32("tokenizer.ggml.eot_token_id")) |eot| {
+            if (eot != v) {
+                mc.eos_token_ids[1] = eot;
+                mc.eos_token_count = 2;
+            }
+        }
+    }
     if (gf.getU32("tokenizer.ggml.bos_token_id")) |v| mc.bos_token_id = v;
     if (gf.getU32("tokenizer.ggml.padding_token_id")) |v| mc.pad_token_id = v;
 
@@ -216,10 +228,14 @@ pub fn readVramInfo(allocator: std.mem.Allocator, io: std.Io, spec_path: []const
             else
                 @as(u64, mc.vocab_size) * mc.hidden_size * 2;
             const host_rec = emb_bytes > 1280 * 1024 * 1024;
+            const w_host = types.estimateWeightsVramBytes(&mc, true);
+            const w_dev = types.estimateWeightsVramBytes(&mc, false);
             return .{
                 .format = .safetensors_dir,
                 .mc = mc,
-                .weights_bytes_est = types.estimateWeightsVramBytes(&mc, host_rec),
+                .weights_bytes_est = if (host_rec) w_host else w_dev,
+                .weights_host_embed_bytes = w_host,
+                .weights_dev_embed_bytes = w_dev,
                 .embed_bytes_est = emb_bytes,
                 .host_embed_recommended = host_rec,
             };
@@ -231,10 +247,14 @@ pub fn readVramInfo(allocator: std.mem.Allocator, io: std.Io, spec_path: []const
                 break :blk_fb fb;
             };
             const emb_bytes: u64 = @as(u64, mc.vocab_size) * mc.hidden_size * 2;
+            const w_host = types.estimateWeightsVramBytes(&mc, true);
+            const w_dev = types.estimateWeightsVramBytes(&mc, false);
             return .{
                 .format = .fitq_file,
                 .mc = mc,
-                .weights_bytes_est = types.estimateWeightsVramBytes(&mc, true),
+                .weights_bytes_est = w_host,
+                .weights_host_embed_bytes = w_host,
+                .weights_dev_embed_bytes = w_dev,
                 .embed_bytes_est = emb_bytes,
                 .host_embed_recommended = true,
             };
@@ -243,14 +263,33 @@ pub fn readVramInfo(allocator: std.mem.Allocator, io: std.Io, spec_path: []const
             var gf = try gguf.GgufFile.open(allocator, spec_path);
             defer gf.deinit();
             const mc = try parseConfigFromGguf(allocator, io, &gf, spec_path);
+            var non_emb_bytes: u64 = 0;
+            for (gf.tensors) |t| {
+                if (std.mem.eql(u8, t.name, "token_embd.weight")) continue;
+                if (ggml_quant.GgmlKind.fromGgufType(t.ggml_type)) |kind| {
+                    const k_cols: usize = @intCast(t.dims[0]);
+                    const r_rows: usize = if (t.n_dims >= 2) @intCast(t.dims[1]) else 1;
+                    const r_pad: u64 = ((r_rows + 63) / 64) * 64;
+                    const row_b: u64 = kind.rowRawBytes(@intCast(k_cols)) catch t.byte_len;
+                    non_emb_bytes += r_pad * row_b + 4096;
+                } else {
+                    const n_el: u64 = if (t.n_dims >= 2) @as(u64, t.dims[0]) * @as(u64, t.dims[1]) else @as(u64, t.dims[0]);
+                    non_emb_bytes += if (t.n_dims == 1) n_el * 4 + 256 else n_el * 2 + 256;
+                }
+            }
             const emb_bytes: u64 = if (gf.findTensor("token_embd.weight")) |t|
                 @intCast(gf.tensorData(t).len)
             else
                 @as(u64, mc.vocab_size) * mc.hidden_size;
+            const dev_emb_bytes: u64 = @as(u64, mc.vocab_size) * mc.hidden_size * 2;
+            const w_host = non_emb_bytes + 64 * 1024 * 1024;
+            const w_dev = w_host + dev_emb_bytes;
             return .{
                 .format = .gguf_file,
                 .mc = mc,
-                .weights_bytes_est = types.estimateWeightsVramBytes(&mc, true),
+                .weights_bytes_est = w_host,
+                .weights_host_embed_bytes = w_host,
+                .weights_dev_embed_bytes = w_dev,
                 .embed_bytes_est = emb_bytes,
                 .host_embed_recommended = true,
             };
@@ -405,8 +444,8 @@ fn loadFromSafetensorsDir(
 ) !Weights {
     var mc = try loadDirModelConfig(allocator, io, dir_path);
     var sd = try SafetensorsDir.open(allocator, dir_path);
-    var keep_sd_in_backing = false;
-    errdefer if (!keep_sd_in_backing) sd.deinit();
+    var transferred_sd = false;
+    errdefer if (!transferred_sd) sd.deinit();
 
     const layer_prefix: []const u8 = if ((try sd.getTensor("model.language_model.layers.0.input_layernorm.weight")) != null)
         "model.language_model.layers."
@@ -446,14 +485,29 @@ fn loadFromSafetensorsDir(
     var backing = HostBacking{};
     errdefer backing.deinit(allocator);
 
+    var keep_sd_in_backing = false;
     const embed: types.EmbedStorage = if (emb_is_fq4) blk_fq4: {
         const pk = (try sd.getTensor(try std.fmt.bufPrint(&emb_pk_buf, "{s}.weight_packed", .{emb_prefix}))).?;
         const sc = (try sd.getTensor(try std.fmt.bufPrint(&emb_sc_buf, "{s}.weight_scale", .{emb_prefix}))) orelse return error.MissingWeightScale;
         const off = (try sd.getTensor(try std.fmt.bufPrint(&emb_off_buf, "{s}.weight_offset", .{emb_prefix}))) orelse return error.MissingWeightOffset;
         if (use_host_embed) {
             keep_sd_in_backing = true;
-            const sc_u16: []const u16 = @as([*]const u16, @ptrCast(@alignCast(sc.bytes.ptr)))[0 .. sc.bytes.len / 2];
-            const off_u16: []const u16 = @as([*]const u16, @ptrCast(@alignCast(off.bytes.ptr)))[0 .. off.bytes.len / 2];
+            const sc_u16: []const u16 = if (sc.meta.dtype == .f16)
+                @as([*]const u16, @ptrCast(@alignCast(sc.bytes.ptr)))[0 .. sc.bytes.len / 2]
+            else blk_sc: {
+                const conv = try convertStToF16Bytes(allocator, sc);
+                errdefer allocator.free(conv);
+                try backing.owned_slices.append(allocator, conv);
+                break :blk_sc @as([*]const u16, @ptrCast(@alignCast(conv.ptr)))[0 .. conv.len / 2];
+            };
+            const off_u16: []const u16 = if (off.meta.dtype == .f16)
+                @as([*]const u16, @ptrCast(@alignCast(off.bytes.ptr)))[0 .. off.bytes.len / 2]
+            else blk_off: {
+                const conv = try convertStToF16Bytes(allocator, off);
+                errdefer allocator.free(conv);
+                try backing.owned_slices.append(allocator, conv);
+                break :blk_off @as([*]const u16, @ptrCast(@alignCast(conv.ptr)))[0 .. conv.len / 2];
+            };
             break :blk_fq4 .{ .host_fq4 = .{
                 .packed_u8 = pk.bytes,
                 .scale_f16 = sc_u16,
@@ -463,9 +517,13 @@ fn loadFromSafetensorsDir(
                 .group_size = gs,
             } };
         }
+        const sc_f16 = try convertStToF16Bytes(allocator, sc);
+        defer allocator.free(sc_f16);
+        const off_f16 = try convertStToF16Bytes(allocator, off);
+        defer allocator.free(off_f16);
         const pk_va = (try arena.allocUpload(device, pk.bytes, 64)).va;
-        const sc_va = (try arena.allocUpload(device, sc.bytes, 64)).va;
-        const off_va = (try arena.allocUpload(device, off.bytes, 64)).va;
+        const sc_va = (try arena.allocUpload(device, sc_f16, 64)).va;
+        const off_va = (try arena.allocUpload(device, off_f16, 64)).va;
         break :blk_fq4 .{ .fq4 = .{
             .packed_va = pk_va,
             .scale_va = sc_va,
@@ -553,14 +611,17 @@ fn loadFromSafetensorsDir(
             .mlp_down = mlp_down,
             .is_sliding = is_swa,
             .window_size = if (is_swa) mc.sliding_window_size else 0,
+            .kv_ring_slots = if (is_swa) types.slidingRingSlots(mc.sliding_window_size) else 0,
             .rope_theta = mc.glimmerLayerRopeTheta(@intCast(li)),
         };
     }
 
     if (keep_sd_in_backing) {
         backing.sf_dir = sd;
+        transferred_sd = true;
     } else {
         sd.deinit();
+        transferred_sd = true;
     }
 
     return .{
@@ -732,8 +793,9 @@ fn loadFromFitq(
     host_embed_opt: ?bool,
 ) !Weights {
     var ff = try fitq.FitqFile.open(allocator, io, fitq_path, .{});
+    var transferred_ff = false;
+    errdefer if (!transferred_ff) ff.deinit();
     var keep_ff_in_backing = false;
-    errdefer if (!keep_ff_in_backing) ff.deinit();
 
     const mc = try resolveFitqModelConfig(allocator, io, fitq_path, &ff);
 
@@ -908,14 +970,17 @@ fn loadFromFitq(
             .mlp_down = mlp_down,
             .is_sliding = is_swa,
             .window_size = if (is_swa) mc.sliding_window_size else 0,
+            .kv_ring_slots = if (is_swa) types.slidingRingSlots(mc.sliding_window_size) else 0,
             .rope_theta = mc.glimmerLayerRopeTheta(@intCast(li)),
         };
     }
 
     if (keep_ff_in_backing) {
         backing.fitq_file = ff;
+        transferred_ff = true;
     } else {
         ff.deinit();
+        transferred_ff = true;
     }
 
     return .{
@@ -1062,8 +1127,9 @@ fn loadFromGguf(
     host_embed_opt: ?bool,
 ) !Weights {
     var gf = try gguf.GgufFile.open(allocator, gguf_path);
+    var transferred_gf = false;
+    errdefer if (!transferred_gf) gf.deinit();
     var keep_gf_in_backing = false;
-    errdefer if (!keep_gf_in_backing) gf.deinit();
 
     const mc = try parseConfigFromGguf(allocator, io, &gf, gguf_path);
     const H = mc.hidden_size;
@@ -1183,14 +1249,17 @@ fn loadFromGguf(
             .mlp_down = mlp_down,
             .is_sliding = is_swa,
             .window_size = if (is_swa) mc.sliding_window_size else 0,
+            .kv_ring_slots = if (is_swa) types.slidingRingSlots(mc.sliding_window_size) else 0,
             .rope_theta = mc.glimmerLayerRopeTheta(@intCast(li)),
         };
     }
 
     if (keep_gf_in_backing) {
         backing.gguf_file = gf;
+        transferred_gf = true;
     } else {
         gf.deinit();
+        transferred_gf = true;
     }
 
     return .{

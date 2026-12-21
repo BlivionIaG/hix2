@@ -279,7 +279,17 @@ fn prepareDirPack(
         if (gguf.GgufFile.open(allocator, dir_path)) |gf_val| {
             var gf = gf_val;
             defer gf.deinit();
-            if (gf.findTensor("blk.0.attn_gate.weight") != null) {
+            if (blk: {
+                const is_glimmer_arch = if (gf.getString("general.architecture")) |arch|
+                    std.mem.eql(u8, arch, "muse-glimmer") or std.mem.eql(u8, arch, "muse_glimmer")
+                else
+                    false;
+                break :blk is_glimmer_arch or
+                    (gf.findTensor("blk.0.attn_gate.weight") != null and
+                     gf.findTensor("blk.0.ssm_a") == null and
+                     gf.findTensor("blk.0.ssm_conv1d.weight") == null and
+                     gf.findTensor("blk.0.attn_qkv.weight") == null);
+            }) {
                 is_glimmer_gguf = true;
                 glimmer_mc = try glimmer_weights.parseConfigFromGguf(allocator, io, &gf, dir_path);
             }
@@ -759,6 +769,8 @@ pub fn resolveCompanionSpec(
         }
     } else if (try meta.findUniqueFitq()) |fitq_info| {
         _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, fitq_info.rfilename, token, endpoint, out);
+    } else if (meta.findPreferredGguf()) |gguf_info| {
+        _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, gguf_info.rfilename, token, endpoint, out);
     } else {
         return error.MissingModelWeights;
     }

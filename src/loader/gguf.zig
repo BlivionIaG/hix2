@@ -713,6 +713,67 @@ pub fn synthesizeTokenizerJsonFromKv(
     return aw.toOwnedSlice();
 }
 
+fn containsIgnoreCase(hay: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (hay.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= hay.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(hay[i..][0..needle.len], needle)) return true;
+    }
+    return false;
+}
+
+pub fn rankGgufFilename(name: []const u8) ?u8 {
+    if (!std.mem.endsWith(u8, name, ".gguf")) return null;
+    if (containsIgnoreCase(name, "mmproj")) return null;
+    if (containsIgnoreCase(name, "Q4_K_M")) return 100;
+    if (containsIgnoreCase(name, "Q4_K")) return 95;
+    if (containsIgnoreCase(name, "Q8_0")) return 90;
+    if (containsIgnoreCase(name, "Q5_K_M")) return 85;
+    if (containsIgnoreCase(name, "Q5_K")) return 80;
+    if (containsIgnoreCase(name, "IQ4_XS")) return 75;
+    if (containsIgnoreCase(name, "IQ4_NL")) return 70;
+    if (containsIgnoreCase(name, "Q6_K")) return 65;
+    if (containsIgnoreCase(name, "BF16") or containsIgnoreCase(name, "F16")) return 50;
+    return 10;
+}
+
+/// Finds a `.gguf` file at `dir_or_file` (preferring common single-file quants if multiple exist).
+pub fn findPreferredGgufFile(allocator: std.mem.Allocator, io: std.Io, dir_or_file: []const u8) !?[]u8 {
+    if (std.mem.endsWith(u8, dir_or_file, ".gguf")) {
+        const f = if (std.fs.path.isAbsolute(dir_or_file))
+            std.Io.Dir.openFileAbsolute(io, dir_or_file, .{}) catch return null
+        else
+            std.Io.Dir.cwd().openFile(io, dir_or_file, .{}) catch return null;
+        f.close(io);
+        return try allocator.dupe(u8, dir_or_file);
+    }
+
+    var dir = (if (std.fs.path.isAbsolute(dir_or_file))
+        std.Io.Dir.openDirAbsolute(io, dir_or_file, .{ .iterate = true })
+    else
+        std.Io.Dir.cwd().openDir(io, dir_or_file, .{ .iterate = true })) catch return null;
+    defer dir.close(io);
+
+    var best_name: ?[]u8 = null;
+    var best_rank: u8 = 0;
+    errdefer if (best_name) |bn| allocator.free(bn);
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        const r = rankGgufFilename(entry.name) orelse continue;
+        if (best_name == null or r > best_rank) {
+            if (best_name) |old| allocator.free(old);
+            best_name = try allocator.dupe(u8, entry.name);
+            best_rank = r;
+        }
+    }
+    const bn = best_name orelse return null;
+    defer allocator.free(bn);
+    return try std.fmt.allocPrint(allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, dir_or_file, "/"), bn });
+}
+
 pub fn synthesizeTokenizerJson(allocator: std.mem.Allocator, gf: *const GgufFile) ![]u8 {
     return synthesizeTokenizerJsonFromKv(
         allocator,
