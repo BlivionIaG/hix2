@@ -330,6 +330,35 @@ fn selectLruGraphEvictIdx(entries: []const GraphEntry, is_mtp: bool) ?usize {
     return if (count >= cap) victim_idx else null;
 }
 
+const Hi2MoeKernelPlan = struct {
+    w1_blk: u32,
+    w1_cid18: bool,
+    w2_blk: u32,
+    w2_cid18: bool,
+    use_cid18_bn128: bool,
+};
+
+fn planHi2MoeKernels(
+    eb: anytype,
+    m5_cid18_gemv: bool,
+    is_rdna2: bool,
+    has_cid18_grouped: bool,
+    has_cid18_bm64: bool,
+    m_tokens: u32,
+) Hi2MoeKernelPlan {
+    return .{
+        .w1_blk = if (eb.w1_all_soa) 128 else 256,
+        .w1_cid18 = m5_cid18_gemv and is_rdna2 and eb.w1_all_cid18_soa_no_cb3 and has_cid18_grouped,
+        .w2_blk = if (eb.w2_all_soa) 128 else 256,
+        .w2_cid18 = m5_cid18_gemv and is_rdna2 and eb.w2_all_cid18_soa_no_cb3 and has_cid18_grouped,
+        .use_cid18_bn128 = is_rdna2 and has_cid18_bm64 and
+            eb.w1_all_cid18_soa_no_cb3 and eb.w2_all_cid18_soa_no_cb3 and
+            eb.w1_rows_local >= 128 and (eb.w1_rows_local & 127) == 0 and
+            eb.w2_rows >= 128 and (eb.w2_rows & 127) == 0 and
+            m_tokens >= 512,
+    };
+}
+
 pub fn allocSeqState(
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -1522,14 +1551,16 @@ pub const Runner = struct {
                             .use_slc = if (self.m5_cid18_gemv) 1 else 3,
                             .x_is_pid = 0,
                         };
-                        const w1_soa = (eb.w1_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
-                        const w1_blk: u32 = if (w1_soa) 128 else 256;
-                        const w1_cid18 = self.m5_cid18_gemv and rk.is_rdna2 and w1_soa and
-                            ((eb.w1_desc0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0) and
-                            (eb.w1_desc0.uniform_cid == 18) and
-                            rk.k.v6_gemv_a8_cid18_soa_grouped != null;
-                        const k_g1 = if (w1_cid18) rk.k.v6_gemv_a8_cid18_soa_grouped.? else rk.k.v6_gemv_a8_grouped.?;
-                        try self.submitKernel(rk, k_g1, .{ (eb.w1_rows_local + 15) / 16, pairs, 1 }, .{ w1_blk, 1, 1 }, &g1);
+                        const moe_plan = planHi2MoeKernels(
+                            eb,
+                            self.m5_cid18_gemv,
+                            rk.is_rdna2,
+                            rk.k.v6_gemv_a8_cid18_soa_grouped != null,
+                            rk.k.v6_gemm_a8_bm64_bn128_cid18 != null,
+                            m_tokens,
+                        );
+                        const k_g1 = if (moe_plan.w1_cid18) rk.k.v6_gemv_a8_cid18_soa_grouped.? else rk.k.v6_gemv_a8_grouped.?;
+                        try self.submitKernel(rk, k_g1, .{ (eb.w1_rows_local + 15) / 16, pairs, 1 }, .{ moe_plan.w1_blk, 1, 1 }, &g1);
 
                         if (eb.w2_cols_local >= 128 and eb.w2_cols_local <= 3072 and (eb.w2_cols_local & 127) == 0) {
                             const fq_m = abi.Hix2FwhtQuantI8Args{
@@ -1574,25 +1605,18 @@ pub const Runner = struct {
                             .use_slc = if (self.m5_cid18_gemv) 1 else 3,
                             .x_is_pid = 1,
                         };
-                        const w2_soa = (eb.w2_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
-                        const w2_blk: u32 = if (w2_soa) 128 else 256;
-                        const w2_cid18 = self.m5_cid18_gemv and rk.is_rdna2 and w2_soa and
-                            ((eb.w2_desc0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0) and
-                            (eb.w2_desc0.uniform_cid == 18) and
-                            rk.k.v6_gemv_a8_cid18_soa_grouped != null;
-                        const k_g2 = if (w2_cid18) rk.k.v6_gemv_a8_cid18_soa_grouped.? else rk.k.v6_gemv_a8_grouped.?;
-                        try self.submitKernel(rk, k_g2, .{ (eb.w2_rows + 15) / 16, pairs, 1 }, .{ w2_blk, 1, 1 }, &g2);
+                        const k_g2 = if (moe_plan.w2_cid18) rk.k.v6_gemv_a8_cid18_soa_grouped.? else rk.k.v6_gemv_a8_grouped.?;
+                        try self.submitKernel(rk, k_g2, .{ (eb.w2_rows + 15) / 16, pairs, 1 }, .{ moe_plan.w2_blk, 1, 1 }, &g2);
                     } else {
-                        const use_cid18_bn128 = rk.is_rdna2 and rk.k.v6_gemm_a8_bm64_bn128_cid18 != null and
-                            (eb.w1_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
-                            (eb.w1_desc0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0 and
-                            eb.w1_desc0.uniform_cid == 18 and
-                            (eb.w2_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0 and
-                            (eb.w2_desc0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0 and
-                            eb.w2_desc0.uniform_cid == 18 and
-                            eb.w1_rows_local >= 128 and (eb.w1_rows_local & 127) == 0 and
-                            eb.w2_rows >= 128 and (eb.w2_rows & 127) == 0 and
-                            m_tokens >= 512;
+                        const moe_plan = planHi2MoeKernels(
+                            eb,
+                            self.m5_cid18_gemv,
+                            rk.is_rdna2,
+                            rk.k.v6_gemv_a8_cid18_soa_grouped != null,
+                            rk.k.v6_gemm_a8_bm64_bn128_cid18 != null,
+                            m_tokens,
+                        );
+                        const use_cid18_bn128 = moe_plan.use_cid18_bn128;
                         const tile_bm: u32 = if (use_cid18_bn128) 64 else if (m_tokens >= 768) 64 else 16;
                         const sa = abi.Hix2MoeSortTilesArgs{
                             .router_ids_va = rk.scratch.moe_ids.va,
@@ -2891,6 +2915,7 @@ pub const Runner = struct {
         }
 
         var active_graph_ent: ?*GraphEntry = null;
+        errdefer if (active_graph_ent != null) self.abortActiveGraphCapture();
         if (capture_sink != null and self.m5_graph_mtp and vis_inject == null and want_draft) {
             const eff_end = mtp_pos + m_tokens;
             const sparse_flag: u8 = if (eff_end > mc0.dsa_topk) 1 else 0;
@@ -3701,4 +3726,70 @@ test "mistral5 graph cache LRU eviction bounds main and MTP pools independently"
     entries.items[0].last_used = 999;
     try std.testing.expectEqual(@as(?usize, 1), selectLruGraphEvictIdx(entries.items, true));
     try std.testing.expectEqual(@as(?usize, null), selectLruGraphEvictIdx(entries.items, false));
+}
+
+test "mistral5 mixed expert banks fall back to generic grouped and gemm decoders" {
+    var d_cid18 = std.mem.zeroes(abi.Hix2Hi2V6Desc);
+    d_cid18.flags = abi.HIX2_HI2V6_FLAG_SOA;
+    d_cid18.uniform_cid = 18;
+    var d_other_cid = d_cid18;
+    d_other_cid.uniform_cid = 2;
+    var d_cb3 = d_cid18;
+    d_cb3.flags |= abi.HIX2_HI2V6_FLAG_HAS_CB3;
+    var d_non_soa = d_cid18;
+    d_non_soa.flags &= ~abi.HIX2_HI2V6_FLAG_SOA;
+
+    const uniform_descs = [_]abi.Hix2Hi2V6Desc{ d_cid18, d_cid18 };
+    const mixed_cid_descs = [_]abi.Hix2Hi2V6Desc{ d_cid18, d_other_cid };
+    const mixed_cb3_descs = [_]abi.Hix2Hi2V6Desc{ d_cid18, d_cb3 };
+    const mixed_layout_descs = [_]abi.Hix2Hi2V6Desc{ d_cid18, d_non_soa };
+
+    try std.testing.expect(weights.hi2V6AllDescsSoa(&uniform_descs));
+    try std.testing.expect(weights.hi2V6AllDescsCid18SoaNoCb3(&uniform_descs));
+    try std.testing.expect(!weights.hi2V6AllDescsCid18SoaNoCb3(&mixed_cid_descs));
+    try std.testing.expect(!weights.hi2V6AllDescsCid18SoaNoCb3(&mixed_cb3_descs));
+    try std.testing.expect(weights.hi2V6AllDescsSoa(&mixed_cb3_descs));
+    try std.testing.expect(!weights.hi2V6AllDescsSoa(&mixed_layout_descs));
+    try std.testing.expect(!weights.hi2V6AllDescsCid18SoaNoCb3(&mixed_layout_descs));
+
+    const MockBank = struct {
+        w1_rows_local: u32 = 1024,
+        w2_rows: u32 = 768,
+        w1_all_soa: bool,
+        w2_all_soa: bool,
+        w1_all_cid18_soa_no_cb3: bool,
+        w2_all_cid18_soa_no_cb3: bool,
+    };
+
+    const p_uni = planHi2MoeKernels(MockBank{
+        .w1_all_soa = weights.hi2V6AllDescsSoa(&uniform_descs),
+        .w2_all_soa = weights.hi2V6AllDescsSoa(&uniform_descs),
+        .w1_all_cid18_soa_no_cb3 = weights.hi2V6AllDescsCid18SoaNoCb3(&uniform_descs),
+        .w2_all_cid18_soa_no_cb3 = weights.hi2V6AllDescsCid18SoaNoCb3(&uniform_descs),
+    }, true, true, true, true, 512);
+    try std.testing.expect(p_uni.w1_cid18 and p_uni.w2_cid18 and p_uni.use_cid18_bn128);
+    try std.testing.expectEqual(@as(u32, 128), p_uni.w1_blk);
+    try std.testing.expectEqual(@as(u32, 128), p_uni.w2_blk);
+
+    // W1 uniform CID18 SoA, W2 mixed CB3 (expert 0 clean, expert 1 HAS_CB3): W2 must fall back to generic!
+    const p_mix_w2 = planHi2MoeKernels(MockBank{
+        .w1_all_soa = weights.hi2V6AllDescsSoa(&uniform_descs),
+        .w2_all_soa = weights.hi2V6AllDescsSoa(&mixed_cb3_descs),
+        .w1_all_cid18_soa_no_cb3 = weights.hi2V6AllDescsCid18SoaNoCb3(&uniform_descs),
+        .w2_all_cid18_soa_no_cb3 = weights.hi2V6AllDescsCid18SoaNoCb3(&mixed_cb3_descs),
+    }, true, true, true, true, 512);
+    try std.testing.expect(p_mix_w2.w1_cid18);
+    try std.testing.expect(!p_mix_w2.w2_cid18);
+    try std.testing.expect(!p_mix_w2.use_cid18_bn128);
+
+    // W1 mixed non-SoA (expert 0 SoA CID18, expert 1 non-SoA): must fall back to generic AND blk=256!
+    const p_mix_w1 = planHi2MoeKernels(MockBank{
+        .w1_all_soa = weights.hi2V6AllDescsSoa(&mixed_layout_descs),
+        .w2_all_soa = weights.hi2V6AllDescsSoa(&uniform_descs),
+        .w1_all_cid18_soa_no_cb3 = weights.hi2V6AllDescsCid18SoaNoCb3(&mixed_layout_descs),
+        .w2_all_cid18_soa_no_cb3 = weights.hi2V6AllDescsCid18SoaNoCb3(&uniform_descs),
+    }, true, true, true, true, 512);
+    try std.testing.expect(!p_mix_w1.w1_cid18);
+    try std.testing.expectEqual(@as(u32, 256), p_mix_w1.w1_blk);
+    try std.testing.expect(!p_mix_w1.use_cid18_bn128);
 }

@@ -30,6 +30,8 @@ pub const Hi2V6Mat = struct {
     desc0: abi.Hix2Hi2V6Desc,
     rows: u32,
     cols: u32,
+    all_soa: bool = false,
+    all_cid18_soa_no_cb3: bool = false,
 };
 
 pub const Mat = union(enum) {
@@ -63,6 +65,10 @@ pub const ExpertBank = union(enum) {
         w2_rows: u32,
         w2_cols_local: u32,
         w2_col_off: u32,
+        w1_all_soa: bool = false,
+        w2_all_soa: bool = false,
+        w1_all_cid18_soa_no_cb3: bool = false,
+        w2_all_cid18_soa_no_cb3: bool = false,
     },
     mxfp4: struct {
         w1_q4_va: u64,
