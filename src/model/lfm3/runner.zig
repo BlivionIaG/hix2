@@ -1538,6 +1538,24 @@ pub const Runner = struct {
 
         const a8_on = a8SimEnabled();
         const steer_enabled = (self.steer != null);
+        if (self.enforce_zero_eager_decode and obs == null and has_decode_ref) {
+            if (a8_on) return error.EagerDecodeForbidden;
+            if (refs.len == 1) {
+                if (!all_rows_one) return error.EagerDecodeForbidden;
+            } else if (!all_rows_one or steer_enabled or !self.mega_enabled) {
+                try validateZeroEagerMixedRefs(refs);
+                var i: usize = 0;
+                var h_cur = h;
+                while (i < refs.len) {
+                    const chunk = nextZeroEagerChunk(refs, i);
+                    try self.forwardBatchAsync(refs[i..chunk.end], h_cur, null);
+                    h_cur += @as(u64, chunk.rows) * C.hidden * 2;
+                    i = chunk.end;
+                    if (i < refs.len) try self.sync();
+                }
+                return;
+            }
+        }
         if (self.steer) |*st| {
             if (m > st.host_tok_alphas.len) {
                 st.host_tok_alphas = try st.allocator.realloc(st.host_tok_alphas, m);
@@ -1562,17 +1580,6 @@ pub const Runner = struct {
         }
 
         const is_decode_step = (obs == null) and all_rows_one and has_decode_ref;
-        if (self.enforce_zero_eager_decode and obs == null) {
-            if (a8_on and has_decode_ref) return error.EagerDecodeForbidden;
-            if (all_rows_one and refs.len > 1 and has_decode_ref) {
-                for (0..refs.len) |i| {
-                    try self.forwardBatchAsync(refs[i .. i + 1], h + @as(u64, i) * C.hidden * 2, null);
-                    if (i + 1 < refs.len) try self.sync();
-                }
-                return;
-            }
-            if (!all_rows_one and has_decode_ref) return error.EagerDecodeForbidden;
-        }
         const use_graph = (obs == null) and (refs.len == 1 and refs[0].rows == 1) and !a8_on;
         const sink_mode: aql_graph.GraphCaptureMode = if (self.enforce_zero_eager_decode)
             .strict_zero_eager
@@ -2000,3 +2007,55 @@ pub const Runner = struct {
         try self.device.copyD2H(std.mem.sliceAsBytes(out), self.buf, @intCast(self.out_tok - self.buf.va));
     }
 };
+
+const ZeroEagerChunk = struct {
+    end: usize,
+    rows: u32,
+};
+
+fn validateZeroEagerMixedRefs(refs: []const SeqRef) !void {
+    for (refs) |r| {
+        if (r.is_decode and r.rows != 1) return error.EagerDecodeForbidden;
+    }
+}
+
+fn nextZeroEagerChunk(refs: []const SeqRef, start: usize) ZeroEagerChunk {
+    if (refs[start].is_decode) {
+        return .{ .end = start + 1, .rows = refs[start].rows };
+    }
+    var j = start + 1;
+    var rows: u32 = refs[start].rows;
+    while (j < refs.len and !refs[j].is_decode) : (j += 1) {
+        rows += refs[j].rows;
+    }
+    return .{ .end = j, .rows = rows };
+}
+
+test "Lfm3 zero-eager mixed batch splitter isolates 1-row decode graphs and coalesces prefill" {
+    var dummy_st: SeqState = undefined;
+    const mixed = [_]SeqRef{
+        .{ .st = &dummy_st, .start_pos = 10, .rows = 1, .is_decode = true },
+        .{ .st = &dummy_st, .start_pos = 20, .rows = 1, .is_decode = true },
+        .{ .st = &dummy_st, .start_pos = 0, .rows = 5, .is_decode = false },
+        .{ .st = &dummy_st, .start_pos = 5, .rows = 3, .is_decode = false },
+    };
+    try validateZeroEagerMixedRefs(&mixed);
+
+    const c0 = nextZeroEagerChunk(&mixed, 0);
+    try std.testing.expectEqual(@as(usize, 1), c0.end);
+    try std.testing.expectEqual(@as(u32, 1), c0.rows);
+
+    const c1 = nextZeroEagerChunk(&mixed, c0.end);
+    try std.testing.expectEqual(@as(usize, 2), c1.end);
+    try std.testing.expectEqual(@as(u32, 1), c1.rows);
+
+    const c2 = nextZeroEagerChunk(&mixed, c1.end);
+    try std.testing.expectEqual(@as(usize, 4), c2.end);
+    try std.testing.expectEqual(@as(u32, 8), c2.rows);
+
+    const bad = [_]SeqRef{
+        .{ .st = &dummy_st, .start_pos = 10, .rows = 2, .is_decode = true },
+        .{ .st = &dummy_st, .start_pos = 0, .rows = 4, .is_decode = false },
+    };
+    try std.testing.expectError(error.EagerDecodeForbidden, validateZeroEagerMixedRefs(&bad));
+}

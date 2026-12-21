@@ -1005,6 +1005,7 @@ test {
     _ = @import("model/mistral5/vision.zig");
     _ = @import("model/mistral5/weights.zig");
     _ = @import("model/mistral5/runner.zig");
+    _ = @import("model/lfm3/runner.zig");
     _ = @import("model/lfm3/config.zig");
     _ = @import("model/lfm3/pack.zig");
     _ = @import("model/lfm3/pack_test.zig");

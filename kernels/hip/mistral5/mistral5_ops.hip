@@ -2348,8 +2348,9 @@ void hix2_mistral5_moe_weighted_reduce_f16(Hix2Mistral5MoeReduceArgs args) {
 }
 
 // Grid: (m_tokens, ceil(hidden_size / 256), 1), Block: (256)
+// Computes y0 + y1 in FP32 so shortcut-MoE pre-residual GLP runs without F16 quantization.
 extern "C" __global__ __launch_bounds__(256)
-void hix2_mistral5_vec_add_f16(Hix2Mistral5WideWriteGlpArgs args) {
+void hix2_mistral5_vec_add_f32(Hix2Mistral5WideWriteGlpArgs args) {
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
     const uint32_t d = static_cast<uint32_t>(blockIdx.y) * 256u + static_cast<uint32_t>(threadIdx.x);
     if (t >= args.m_tokens || d >= args.hidden_size) return;
@@ -2357,11 +2358,11 @@ void hix2_mistral5_vec_add_f16(Hix2Mistral5WideWriteGlpArgs args) {
     const uint64_t idx = static_cast<uint64_t>(t) * args.hidden_size + d;
     const float a = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.y0_va)[idx]);
     const float b = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.y1_va)[idx]);
-    reinterpret_cast<G_PTR(uint16_t)>(args.steer_y_va)[idx] = hix2_f2h_bits(a + b);
+    reinterpret_cast<G_PTR(float)>(args.steer_y_va)[idx] = a + b;
 }
 
 // Grid: (m_tokens, ceil(hidden_size / 256), 1), Block: (256)
-// Preserves exact FP32 accumulation (y0 + y1) when alpha_eff == 0 or layer is masked off.
+// Reads FP32 steered sum from steer_y_va when steered, or exact FP32 (y0 + y1) when alpha_eff == 0 or masked.
 extern "C" __global__ __launch_bounds__(256)
 void hix2_mistral5_wide_write_steered_f16(Hix2Mistral5WideWriteGlpArgs args) {
     const uint32_t t = static_cast<uint32_t>(blockIdx.x);
@@ -2383,7 +2384,7 @@ void hix2_mistral5_wide_write_steered_f16(Hix2Mistral5WideWriteGlpArgs args) {
     const uint32_t S = args.num_streams;
     const uint64_t y_idx = static_cast<uint64_t>(t) * H + d;
     const float y = steered
-        ? hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.steer_y_va)[y_idx])
+        ? reinterpret_cast<G_CPTR(float)>(args.steer_y_va)[y_idx]
         : (hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.y0_va)[y_idx]) +
            hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.y1_va)[y_idx]));
 

@@ -190,7 +190,8 @@ pub fn estimateScratchBytes(
         m * (n_exp * 2 + top_k * 4 + top_k * 4 + top_k * e_hid_loc * 2 + top_k * l_lat * 2 + l_lat * 2) +
         (m * top_k + n_exp * 32 + 64) * 16 +
         4096;
-    const raw: u64 = perm_raw + @max(gdp_raw, @max(dsa_raw, moe_raw)) + 8 * 1024 * 1024;
+    const steer_raw: u64 = m * H * 4 + 4096;
+    const raw: u64 = perm_raw + @max(gdp_raw, @max(dsa_raw, @max(moe_raw, steer_raw))) + 8 * 1024 * 1024;
     return std.mem.alignForward(u64, raw, 4096);
 }
 
