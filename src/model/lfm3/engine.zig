@@ -23,6 +23,7 @@ const vcn = @import("../../hal/vcn.zig");
 const vcn_pool_mod = @import("../vcn_vision_pool.zig");
 const chunk_policy = @import("../../sched/chunk_policy.zig");
 const prof_mod = @import("../../sched/prof.zig");
+const glp_runtime = @import("../glp_runtime.zig");
 
 const C = cfgm.Lfm3Config;
 
@@ -54,6 +55,7 @@ pub const EngineConfig = struct {
     steer_alpha: ?f32 = null,
     steer_layers: ?[]const u8 = null,
     steer_allow_hook_mismatch: bool = false,
+    steer_vram_bytes: usize = 0,
 };
 
 pub const image_token_id: u32 = 125030;
@@ -68,11 +70,23 @@ const mixed_start_id: u32 = 125015;
 const max_image_tokens: u32 = 4096;
 const img_emb_bytes: usize = @as(usize, max_image_tokens) * vision_mod.out_dim * 2;
 
-/// VRAM the engine will take: weights + activations + one `SeqState` per slot.
-pub fn estimateVramBytes(cfg: EngineConfig) usize {
+/// Off-arena device VRAM taken by GLP steering tensors when `--steer-file` is configured.
+pub fn steerVramBytes(cfg: EngineConfig) usize {
+    if (cfg.steer_file == null) return 0;
+    if (cfg.steer_vram_bytes > 0) return cfg.steer_vram_bytes;
+    return glp_runtime.estimateMaxDeviceVramBytes(C.layers, C.hidden, 1);
+}
+
+/// VRAM reserved inside `Lfm3Engine.arena`: weights + activations + one `SeqState` per slot.
+pub fn estimateArenaVramBytes(cfg: EngineConfig) usize {
     const vis: usize = (if (cfg.vision) vision_mod.Vision.weights_bytes + vision_mod.Vision.bytes(cfg.max_image_patches) else 0) + (if (cfg.audio) audio_mod.Audio.weights_bytes + audio_mod.Audio.bytes() else 0) + (if (cfg.vision or cfg.audio) cfg.max_active_seqs * (img_emb_bytes + 256) else 0) + (if (cfg.speech) speech_mod.Speech.weights_bytes + speech_mod.Speech.bytes() + 8192 + cfg.max_active_seqs * 4352 else 0);
     return vis + weights_budget + runner.Runner.bytes(cfg.max_chunk, @intCast(cfg.max_active_seqs)) + @as(usize, cfg.max_chunk) * C.hidden * 2 +
         cfg.max_active_seqs * (runner.SeqState.bytes(cfg.max_seq_len) + snapCap(cfg) * runner.SeqState.conv_bytes + 1280) + 4 * 1024 * 1024;
+}
+
+/// Total device VRAM the engine will take: arena allocations plus off-arena GLP steering tensors.
+pub fn estimateVramBytes(cfg: EngineConfig) usize {
+    return estimateArenaVramBytes(cfg) + steerVramBytes(cfg);
 }
 
 /// A run of image placeholder tokens in the prompt and the image behind it.
@@ -209,7 +223,7 @@ pub const Lfm3Engine = struct {
         });
 
         const k = try runner.loadKernels(allocator, io, device, hsaco_dir);
-        eng.arena = try arena_mod.VramArena.init(device, 0, estimateVramBytes(cfg), mem_kind);
+        eng.arena = try arena_mod.VramArena.init(device, 0, estimateArenaVramBytes(cfg), mem_kind);
         errdefer eng.arena.deinit(device);
         var rn_ready = false;
         errdefer if (rn_ready) eng.rn.deinit();
@@ -1163,4 +1177,16 @@ test "Lfm3 MixedBatchPolicy caps total decode+prefill tokens to dense tile_bm=64
     try std.testing.expectEqual(@as(usize, 64), cap_c2);
     try std.testing.expectEqual(@as(usize, 62), cap_c2 -| 2);
     try std.testing.expectEqual(@as(usize, 0), mp.prefillBudget(64));
+}
+
+test "Lfm3 estimateVramBytes includes GLP steering VRAM budget outside arena" {
+    const base_cfg = EngineConfig{};
+    const steered_default_cfg = EngineConfig{ .steer_file = "dummy.glp" };
+    const steered_exact_cfg = EngineConfig{ .steer_file = "dummy.glp", .steer_vram_bytes = 4 * 1024 * 1024 };
+    try std.testing.expectEqual(estimateArenaVramBytes(base_cfg), estimateVramBytes(base_cfg));
+    try std.testing.expect(estimateVramBytes(steered_default_cfg) > estimateArenaVramBytes(steered_default_cfg));
+    try std.testing.expectEqual(
+        estimateArenaVramBytes(steered_exact_cfg) + 4 * 1024 * 1024,
+        estimateVramBytes(steered_exact_cfg),
+    );
 }

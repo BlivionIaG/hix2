@@ -16,9 +16,13 @@ const batched_decode = @import("../model/inkling2/batched_decode.zig");
 const dspark = @import("../model/inkling2/dspark.zig");
 const vision = @import("../model/inkling2/vision.zig");
 const lfm3_engine = @import("../model/lfm3/engine.zig");
+const lfm3_runner = @import("../model/lfm3/runner.zig");
+const lfm3_cfg = @import("../model/lfm3/config.zig");
 const mistral5_engine = @import("../model/mistral5/engine.zig");
 const mistral5_weights = @import("../model/mistral5/weights.zig");
 const qwen4_runner = @import("../model/qwen4/runner.zig");
+const qwen4_types = @import("../model/qwen4/types.zig");
+const glp_runtime = @import("../model/glp_runtime.zig");
 const qwen4_e2e_test = @import("../model/qwen4/e2e_test.zig");
 const backend_mod = @import("../model/backend.zig");
 const spec = @import("../spec/spec.zig");
@@ -1223,6 +1227,20 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_512, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
         try qwen4_runner.weights.addSoloSpecVramEstimate(c.allocator, c.io, &q4_est_off, &pack_info.mc, c.tp_world, c.solospec_adapter_spec);
     }
+    if (c.steer_file) |sf| {
+        const q4_steer_vram: u64 = try glp_runtime.probeFileDeviceVramBytes(
+            c.allocator,
+            c.io,
+            sf,
+            qwen4_types.glpHookTable(&pack_info.mc),
+            pack_info.mc.num_hidden_layers,
+            c.steer_allow_hook_mismatch,
+            c.steer_layers,
+        );
+        q4_est_full.scratch_bytes +|= q4_steer_vram;
+        q4_est_512.scratch_bytes +|= q4_steer_vram;
+        q4_est_off.scratch_bytes +|= q4_steer_vram;
+    }
     const q4_per_tok_scratch: u64 = (q4_est_512.scratch_bytes -| q4_est_full.scratch_bytes) / 256;
     const q4_base_scratch: u64 = q4_est_full.scratch_bytes -| (256 * q4_per_tok_scratch);
     const off_weights = q4_est_off.weights_bytes;
@@ -1510,6 +1528,18 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         .steer_alpha = c.steer_alpha,
         .steer_layers = c.steer_layers,
         .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
+        .steer_vram_bytes = if (c.steer_file) |sf|
+            try glp_runtime.probeFileDeviceVramBytes(
+                c.allocator,
+                c.io,
+                sf,
+                lfm3_runner.glpHookTable(),
+                lfm3_cfg.Lfm3Config.layers,
+                c.steer_allow_hook_mismatch,
+                c.steer_layers,
+            )
+        else
+            0,
     };
     const budget: u64 = @intFromFloat(@as(f64, @floatFromInt(c.topo.gpus[0].vram_bytes)) * c.gpu_mem_util);
     while (ecfg.max_active_seqs > 1 and lfm3_engine.estimateVramBytes(ecfg) > budget) ecfg.max_active_seqs -= 1;
@@ -1655,6 +1685,18 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         .steer_alpha = c.steer_alpha,
         .steer_layers = c.steer_layers,
         .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
+        .steer_vram_bytes = if (c.steer_file) |sf|
+            try glp_runtime.probeFileDeviceVramBytes(
+                c.allocator,
+                c.io,
+                sf,
+                m5_types.glpHookTable(&info.mc),
+                info.mc.num_hidden_layers,
+                c.steer_allow_hook_mismatch,
+                c.steer_layers,
+            )
+        else
+            0,
         .kv_pool_blocks = req_host_blocks,
         .kv_resident_tokens = if (c.kv_resident_tokens > 0) c.kv_resident_tokens else if (c.kv_host_tokens > 0) auto_resident_default else 0,
         .use_mtp = want_mtp,

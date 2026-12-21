@@ -16,6 +16,64 @@ comptime {
     }
 }
 
+pub fn estimatePlanDeviceVramBytes(
+    num_layers: u32,
+    hidden_size: u32,
+    rank: u32,
+    has_probes: bool,
+    has_biases: bool,
+    has_taus: bool,
+) usize {
+    const nl: usize = @intCast(num_layers);
+    const r: usize = @intCast(rank);
+    const d_len: usize = @intCast(hidden_size);
+    const dirs_raw = std.mem.alignForward(usize, @max(nl * r * d_len * @sizeOf(f32), 64), 4096);
+    const meta_raw = std.mem.alignForward(usize, @max(nl * r * @sizeOf(f32), 64), 4096);
+    var total: usize = dirs_raw + meta_raw; // write_dirs_buf + scales_buf
+    if (has_probes) total += dirs_raw;
+    if (has_biases) total += meta_raw;
+    if (has_taus) total += meta_raw;
+    return total;
+}
+
+pub fn estimateMaxDeviceVramBytes(num_layers: u32, hidden_size: u32, hc_count: u32) usize {
+    const eff_hc: u64 = @max(@as(u64, 1), hc_count);
+    const max_d: u32 = @intCast(@max(@as(u64, hidden_size) * eff_hc, hidden_size));
+    return estimatePlanDeviceVramBytes(num_layers, max_d, glp.MAX_RANK, true, true, true);
+}
+
+pub fn probeFileDeviceVramBytes(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    steer_file: []const u8,
+    table: GlpHookTable,
+    num_layers: u32,
+    allow_hook_mismatch: bool,
+    layer_filter_str: ?[]const u8,
+) !usize {
+    const filter_opt: ?[]bool = if (layer_filter_str) |ls|
+        try glp.parseLayerFilter(allocator, ls, num_layers)
+    else
+        null;
+    defer if (filter_opt) |lf| allocator.free(lf);
+    var plan = try glp.loadFromFile(
+        allocator,
+        io,
+        steer_file,
+        table.loadOptions(num_layers, allow_hook_mismatch, filter_opt),
+    );
+    defer plan.deinit();
+    try table.validatePlan(&plan);
+    return estimatePlanDeviceVramBytes(
+        plan.num_layers,
+        plan.hidden_size,
+        plan.rank,
+        plan.has_probes,
+        plan.has_biases,
+        plan.has_taus,
+    );
+}
+
 pub const TensorDtype = enum(u32) {
     f16 = abi.HIX2_GLP_DTYPE_F16,
     f32 = abi.HIX2_GLP_DTYPE_F32,
@@ -624,4 +682,14 @@ test "GlpHookTable validates hc_fold_pre_engram + concat fails closed" {
     const opts = table.loadOptions(2, false, null);
     try std.testing.expect(opts.supports_companion_attn_writer);
     try std.testing.expect(opts.is_hc_model);
+}
+
+test "estimatePlanDeviceVramBytes accounts for dirs, probes, and metadata" {
+    const v1 = estimatePlanDeviceVramBytes(24, 2048, 16, false, false, false);
+    const v4 = estimatePlanDeviceVramBytes(24, 2048, 16, true, true, true);
+    try std.testing.expect(v4 > v1 * 2);
+    const vmax = estimateMaxDeviceVramBytes(24, 2048, 1);
+    try std.testing.expect(vmax >= v4);
+    const vmax_hc = estimateMaxDeviceVramBytes(24, 2048, 3);
+    try std.testing.expect(vmax_hc >= vmax * 2);
 }

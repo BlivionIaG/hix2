@@ -22,6 +22,7 @@ const types = @import("types.zig");
 const vision_mod = @import("vision.zig");
 const weights_mod = @import("weights.zig");
 const prof_mod = @import("../../sched/prof.zig");
+const glp_runtime = @import("../glp_runtime.zig");
 
 pub const max_batch_slots: usize = 8;
 
@@ -46,7 +47,18 @@ pub const EngineConfig = struct {
     steer_alpha: ?f32 = null,
     steer_layers: ?[]const u8 = null,
     steer_allow_hook_mismatch: bool = false,
+    steer_vram_bytes: usize = 0,
 };
+
+pub fn steerVramBytes(info: *const weights_mod.PackVramInfo, cfg: EngineConfig) u64 {
+    if (cfg.steer_file == null) return 0;
+    if (cfg.steer_vram_bytes > 0) return cfg.steer_vram_bytes;
+    return glp_runtime.estimateMaxDeviceVramBytes(
+        info.mc.num_hidden_layers,
+        info.mc.hidden_size,
+        @max(@as(u32, 1), info.mc.wide_residual_streams),
+    );
+}
 
 pub const VramBreakdown = struct {
     weights_bytes: u64,
@@ -60,6 +72,7 @@ pub const VramBreakdown = struct {
     kv_stream_active: bool = false,
     kv_pool_blocks: u32,
     kv_per_slot_bytes: u64,
+    steer_bytes: u64 = 0,
     total_bytes: u64,
 };
 
@@ -220,6 +233,7 @@ pub fn estimateVramBreakdown(
     }
     const kv_tot = gdp_per * @as(u64, cfg.max_active_seqs) + pool_bytes + 8 * 1024 * 1024;
     const wb = info.weights_bytes_per_rank;
+    const sb = steerVramBytes(info, cfg);
     const kv_per_equiv = gdp_per + pool_bytes / @max(@as(u64, 1), cfg.max_active_seqs);
     return .{
         .weights_bytes = wb,
@@ -233,7 +247,8 @@ pub fn estimateVramBreakdown(
         .kv_stream_active = stream_active,
         .kv_pool_blocks = pool_blks,
         .kv_per_slot_bytes = kv_per_equiv,
-        .total_bytes = wb + sc + vis_sc + kv_tot,
+        .steer_bytes = sb,
+        .total_bytes = wb + sc + vis_sc + kv_tot + sb,
     };
 }
 
@@ -246,7 +261,8 @@ pub fn computePoolBlocksForBudget(
     const gdp_per = estimateGdpBytesPerSlot(&info.mc, info.n_gdp, info.has_mtp, cfg.max_seq_len, tp_world);
     const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
     const vis_sc = estimateVisionScratchBytes(info);
-    const overhead = info.weights_bytes_per_rank + sc + vis_sc + gdp_per * @as(u64, cfg.max_active_seqs) + 8 * 1024 * 1024;
+    const sb = steerVramBytes(info, cfg);
+    const overhead = info.weights_bytes_per_rank + sc + vis_sc + gdp_per * @as(u64, cfg.max_active_seqs) + sb + 8 * 1024 * 1024;
     if (budget_bytes <= overhead) return 0;
     const rem_pool_aligned = (budget_bytes - overhead) & ~@as(u64, 4095);
     if (rem_pool_aligned <= 65_536) return 0;
