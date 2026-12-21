@@ -2346,3 +2346,14 @@ void hix2_mistral5_moe_weighted_reduce_f16(Hix2Mistral5MoeReduceArgs args) {
     }
     reinterpret_cast<G_PTR(uint16_t)>(args.out_va)[static_cast<uint64_t>(t) * args.dim + d] = hix2_f2h_bits(acc);
 }
+
+// Grid: (ceil(n_elems / 256), 1, 1), Block: (256)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_mistral5_vec_add_f16(Hix2Mistral5ActArgs args) {
+    const uint32_t idx = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    if (idx >= args.n_elems) return;
+
+    const float a = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.out_va)[idx]);
+    const float b = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.x_va)[idx]);
+    reinterpret_cast<G_PTR(uint16_t)>(args.out_va)[idx] = hix2_f2h_bits(a + b);
+}

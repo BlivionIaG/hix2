@@ -42,6 +42,10 @@ pub const EngineConfig = struct {
     weights_vram_budget: usize = 0,
     scratch_vram_budget: usize = 0,
     kv_vram_budget: usize = 0,
+    steer_file: ?[]const u8 = null,
+    steer_alpha: ?f32 = null,
+    steer_layers: ?[]const u8 = null,
+    steer_allow_hook_mismatch: bool = false,
 };
 
 pub const VramBreakdown = struct {
@@ -319,6 +323,7 @@ const Slot = struct {
 const GdpSnapSlot = struct {
     used: bool = false,
     last_used_seq: u64 = 0,
+    steer_cache_salt: u128 = 0,
     rank_bufs: [types.MAX_TP_WORLD][]u8 = @splat(&.{}),
 };
 
@@ -401,6 +406,9 @@ pub const Mistral5Engine = struct {
         );
         errdefer rn.deinit();
         rn.enforce_zero_eager_decode = cfg.enforce_zero_eager_decode;
+        if (cfg.steer_file) |sf| {
+            try rn.attachSteer(io, sf, cfg.steer_alpha, cfg.steer_layers, cfg.steer_allow_hook_mismatch, dev_indices, mem_kind);
+        }
 
         if (rn.ranks[0].w.mtp != null) {
             for (rn.ranks) |*rk| {
@@ -662,6 +670,18 @@ pub const Mistral5Engine = struct {
         return (sl.processed_pos % stride == 0);
     }
 
+    fn effectiveSteerCacheSalt(self: *const Mistral5Engine, req_alpha: ?f32) u128 {
+        const st = if (self.rn.steer) |*s| s else return 0;
+        return st.cacheSalt(req_alpha, null);
+    }
+
+    fn steerSaltMatchesSnap(self: *const Mistral5Engine, snap_slot_opt: ?u32, salt: u128) bool {
+        const ss = snap_slot_opt orelse return false;
+        if (ss >= self.snaps.len or !self.snaps[ss].used) return false;
+        if (self.rn.steer == null) return true;
+        return self.snaps[ss].steer_cache_salt == salt;
+    }
+
     fn captureRadixPrefix(self: *Mistral5Engine, sl: *Slot) !void {
         const rt = if (self.radix) |*r| r else return;
         const pos = sl.seq.pos;
@@ -669,9 +689,10 @@ pub const Mistral5Engine = struct {
         if (pos % types.KV_BLOCK_SIZE != 0) return;
         if (sl.history.items.len < pos) return;
 
+        const steer_salt = self.effectiveSteerCacheSalt(sl.sampling.steer_alpha);
         const prefix_toks = sl.history.items[0..pos];
-        const existing = rt.matchPrefix(prefix_toks);
-        if (existing.matched_tokens == pos and existing.snapshot_tokens == pos) {
+        const existing = rt.matchPrefixSalted(prefix_toks, steer_salt);
+        if (existing.matched_tokens == pos and existing.snapshot_tokens == pos and self.steerSaltMatchesSnap(existing.snapshot_slot, steer_salt)) {
             if (existing.snapshot_slot) |old_ss| {
                 if (old_ss < self.snaps.len and self.snaps[old_ss].used) {
                     self.snap_lru_clock += 1;
@@ -683,10 +704,11 @@ pub const Mistral5Engine = struct {
         }
 
         const ss = (try self.allocOrRecycleSnapSlot()) orelse return;
+        self.snaps[ss].steer_cache_salt = steer_salt;
         try self.rn.syncAll();
         try self.rn.captureGdpSnapshot(&sl.seq, self.snaps[ss].rank_bufs[0..self.rn.ranks.len]);
         const n_blks = pos / types.KV_BLOCK_SIZE;
-        _ = try rt.insertUniformBlocks(self.rn.uniformBlockPool(), sl.seq.blocks.items[0..n_blks], prefix_toks, ss);
+        _ = try rt.insertUniformBlocksSalted(self.rn.uniformBlockPool(), sl.seq.blocks.items[0..n_blks], prefix_toks, ss, steer_salt);
         sl.last_captured_prefix_pos = pos;
     }
 
@@ -720,12 +742,17 @@ pub const Mistral5Engine = struct {
             var matched_blocks: usize = 0;
             if (self.radix) |*rt| {
                 if (max_usable_blks > 0) {
-                    const mr = try rt.bindPrefixUniform(&sl.seq.blocks, self.allocator, self.rn.uniformBlockPool(), wr0.prompt_tokens, max_usable_blks);
-                    if (mr.snapshot_slot) |ss| {
-                        if (mr.snapshot_tokens > 0 and ss < self.snaps.len and self.snaps[ss].used) {
-                            matched_snap_slot = ss;
-                            matched_snap_tokens = mr.snapshot_tokens;
-                            matched_blocks = mr.matched_blocks;
+                    const wr_salt = self.effectiveSteerCacheSalt(wr0.sampling.steer_alpha);
+                    const mr = try rt.bindPrefixUniformSalted(&sl.seq.blocks, self.allocator, self.rn.uniformBlockPool(), wr0.prompt_tokens, max_usable_blks, wr_salt);
+                    if (self.steerSaltMatchesSnap(mr.snapshot_slot, wr_salt)) {
+                        if (mr.snapshot_slot) |ss| {
+                            if (mr.snapshot_tokens > 0 and ss < self.snaps.len and self.snaps[ss].used) {
+                                matched_snap_slot = ss;
+                                matched_snap_tokens = mr.snapshot_tokens;
+                                matched_blocks = mr.matched_blocks;
+                            } else {
+                                try self.rn.releaseSeqBlocks(&sl.seq);
+                            }
                         } else {
                             try self.rn.releaseSeqBlocks(&sl.seq);
                         }
@@ -769,6 +796,7 @@ pub const Mistral5Engine = struct {
             sl.vis_emb = wr.vis_emb;
             sl.vis_dst_pos = wr.vis_dst_pos;
             sl.sampling = wr.sampling;
+            sl.seq.steer_alpha = wr.sampling.steer_alpha;
             sl.eos_token_id = wr.eos_token_id;
             sl.orig_prompt_len = wr.orig_prompt_len;
             sl.prompt_len = wr.prompt_tokens.len;

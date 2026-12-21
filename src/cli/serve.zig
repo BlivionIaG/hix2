@@ -1494,7 +1494,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         try out.print("Error: lfm3_omni does not support --ram-budget-mb or --spill-dir\n", .{});
         return error.InvalidArgs;
     }
-    try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
+    try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
     const lfm3_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 32768), c.active_model_cfg.max_position_embeddings));
     const lfm3_cu_count: u32 = if (c.topo.num_gpus > 0 and c.topo.gpus[0].simd_count > 0)
         @max(@as(u32, 1), c.topo.gpus[0].simd_count / 2)
@@ -1506,6 +1506,10 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, lfm3_engine.max_batch_slots),
         .served_model_name = c.served_model_name,
         .enforce_zero_eager_decode = true,
+        .steer_file = c.steer_file,
+        .steer_alpha = c.steer_alpha,
+        .steer_layers = c.steer_layers,
+        .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
     };
     const budget: u64 = @intFromFloat(@as(f64, @floatFromInt(c.topo.gpus[0].vram_bytes)) * c.gpu_mem_util);
     while (ecfg.max_active_seqs > 1 and lfm3_engine.estimateVramBytes(ecfg) > budget) ecfg.max_active_seqs -= 1;
@@ -1557,7 +1561,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     );
 }
 
-/// Rejects serve options that are currently wired only on the qwen4_moe runner.
+/// Rejects serve options that are not supported by the selected model family.
 fn rejectQwen4OnlyServeOpts(
     steer_file: ?[]const u8,
     moe_topk: ?u32,
@@ -1565,9 +1569,17 @@ fn rejectQwen4OnlyServeOpts(
     out: anytype,
 ) !void {
     if (steer_file != null) {
-        try out.print("Error: --steer-file GLP steering is currently supported on qwen4_moe only\n", .{});
+        try out.print("Error: --steer-file GLP steering is supported on qwen4_moe, mistral5, and lfm3_omni only\n", .{});
         return error.InvalidArgs;
     }
+    return rejectNonQwen4MoeServeOpts(moe_topk, moe_token_alpha_explicit, out);
+}
+
+fn rejectNonQwen4MoeServeOpts(
+    moe_topk: ?u32,
+    moe_token_alpha_explicit: bool,
+    out: anytype,
+) !void {
     if (moe_topk != null or moe_token_alpha_explicit) {
         try out.print("Error: --moe-topk and --moe-token-alpha are currently supported on qwen4_moe only\n", .{});
         return error.InvalidArgs;
@@ -1582,7 +1594,7 @@ pub const Mistral5ServeOpts = struct {
 
 pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
     const c = opts.common;
-    try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
+    try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: mistral5 serving requires --model <dir|repo|pack>\n", .{});
         return error.InvalidArgs;
@@ -1639,6 +1651,10 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, mistral5_engine.max_batch_slots),
         .served_model_name = c.served_model_name,
         .kv_mode = kv_mode,
+        .steer_file = c.steer_file,
+        .steer_alpha = c.steer_alpha,
+        .steer_layers = c.steer_layers,
+        .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
         .kv_pool_blocks = req_host_blocks,
         .kv_resident_tokens = if (c.kv_resident_tokens > 0) c.kv_resident_tokens else if (c.kv_host_tokens > 0) auto_resident_default else 0,
         .use_mtp = want_mtp,
@@ -2609,14 +2625,15 @@ test "writeAutotuneBannerInfo and resolveServeSkuKey handle off vs active autotu
     try std.testing.expectEqualStrings(" autotune=bandit l2_kb=6144 l3_kb=98304 power_cap_w=180", w_ban.buffered());
 }
 
-test "rejectQwen4OnlyServeOpts rejects steer_file and moe_topk flags" {
+test "rejectQwen4OnlyServeOpts rejects moe_topk and unsupported-model steer_file" {
     var err_buf: [256]u8 = undefined;
     var ew = std.Io.Writer.fixed(&err_buf);
     try rejectQwen4OnlyServeOpts(null, null, false, &ew);
+    try rejectNonQwen4MoeServeOpts(null, false, &ew);
     try std.testing.expectError(error.InvalidArgs, rejectQwen4OnlyServeOpts("/tmp/fake.gguf", null, false, &ew));
-    try std.testing.expectError(error.InvalidArgs, rejectQwen4OnlyServeOpts(null, 8, false, &ew));
+    try std.testing.expectError(error.InvalidArgs, rejectNonQwen4MoeServeOpts(8, false, &ew));
     ew = std.Io.Writer.fixed(&err_buf);
-    try std.testing.expectError(error.InvalidArgs, rejectQwen4OnlyServeOpts(null, null, true, &ew));
+    try std.testing.expectError(error.InvalidArgs, rejectNonQwen4MoeServeOpts(null, true, &ew));
 }
 
 test "Qwen4EngineConfig defaults keep legacy qsa_ws retired in serve" {

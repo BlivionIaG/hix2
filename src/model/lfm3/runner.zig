@@ -14,6 +14,8 @@ const hix2pack = @import("../../loader/hix2pack.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const cfgm = @import("config.zig");
 const a8_sim = @import("a8_sim.zig");
+const glp = @import("../../loader/glp.zig");
+const glp_runtime = @import("../glp_runtime.zig");
 
 const C = cfgm.Lfm3Config;
 const lfm3_pipe: hal.DispatchOpts = .{ .flush_doorbell = false };
@@ -489,7 +491,83 @@ pub const SeqState = struct {
 };
 
 /// A run of `rows` consecutive hidden-state rows belonging to one sequence, at positions start_pos...
-pub const SeqRef = struct { st: *const SeqState, start_pos: u32, rows: u32, is_decode: bool = true };
+pub const SeqRef = struct { st: *const SeqState, start_pos: u32, rows: u32, is_decode: bool = true, steer_alpha: ?f32 = null };
+
+pub fn glpHookTable() glp_runtime.GlpHookTable {
+    return .{
+        .model_name = "lfm3",
+        .supported_hooks_mask = glp.HookPoint.residual_stream_post_layer.bit() |
+            glp.HookPoint.attn_out_pre_residual.bit() |
+            glp.HookPoint.ffn_out_pre_residual.bit(),
+        .default_hook = .residual_stream_post_layer,
+        .hidden_size = C.hidden,
+        .hc_count = 1,
+        .is_hc_model = false,
+        .supports_companion_attn_writer = false,
+        .suppresses_next_layer_norm_fuse = true,
+    };
+}
+
+pub const Lfm3SteerRuntime = struct {
+    allocator: std.mem.Allocator,
+    plan: glp.SteeringPlan,
+    default_alpha: f32,
+    host_tok_alphas: []f32,
+    rt: glp_runtime.GlpRuntime,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        dev_idx: u32,
+        hsaco_dir: []const u8,
+        steer_file: []const u8,
+        steer_alpha: ?f32,
+        steer_layers: ?[]const u8,
+        steer_allow_hook_mismatch: bool,
+        max_batch_tokens: u32,
+    ) !Lfm3SteerRuntime {
+        const filter_opt: ?[]bool = if (steer_layers) |ls|
+            try glp.parseLayerFilter(allocator, ls, C.layers)
+        else
+            null;
+        defer if (filter_opt) |lf| allocator.free(lf);
+
+        const table = glpHookTable();
+        var plan = try glp.loadFromFile(allocator, io, steer_file, table.loadOptions(
+            C.layers,
+            steer_allow_hook_mismatch,
+            filter_opt,
+        ));
+        var owned_by_rt = false;
+        errdefer if (!owned_by_rt) plan.deinit();
+        try table.validatePlan(&plan);
+
+        const default_alpha: f32 = steer_alpha orelse plan.alpha_default;
+        plan.alpha_default = default_alpha;
+        const cap_m: usize = @max(@as(usize, max_batch_tokens), 64);
+        const host_tok_alphas = try allocator.alloc(f32, cap_m);
+        errdefer if (!owned_by_rt) allocator.free(host_tok_alphas);
+        @memset(host_tok_alphas, default_alpha);
+
+        const glp_k = try glp_runtime.GlpKernels.load(device, allocator, io, dev_idx, hsaco_dir);
+        const rt = try glp_runtime.GlpRuntime.init(allocator, device, dev_idx, glp_k, &plan, @intCast(cap_m));
+        owned_by_rt = true;
+        return .{
+            .allocator = allocator,
+            .plan = plan,
+            .default_alpha = default_alpha,
+            .host_tok_alphas = host_tok_alphas,
+            .rt = rt,
+        };
+    }
+
+    pub fn deinit(self: *Lfm3SteerRuntime) void {
+        self.rt.deinit();
+        self.allocator.free(self.host_tok_alphas);
+        self.plan.deinit();
+    }
+};
 
 pub inline fn nowNs() u64 {
     return @intCast(util.common.nowNs());
@@ -501,6 +579,7 @@ const Lfm3GraphKey = struct {
     h_va: u64,
     full_splits: u32,
     sliding_splits: u32,
+    steer_enabled: bool = false,
 };
 const Lfm3GraphCache = aql_graph.AqlGraphCache(Lfm3GraphKey, 8, 512 * 1024);
 const Lfm3SampleGraphKey = struct {
@@ -531,6 +610,8 @@ pub const Runner = struct {
     sample_graph_cache: Lfm3SampleGraphCache = .{},
     active_graph: ?*aql_graph.AqlGraph = null,
     enforce_zero_eager_decode: bool = false,
+    steer: ?Lfm3SteerRuntime = null,
+    active_steer_ctx: glp_runtime.GlpStepCtx = .{},
     batch_n: u32,
     batch_max_ctx: u32,
     is_rdna3: bool = false,
@@ -611,6 +692,8 @@ pub const Runner = struct {
         r.sample_graph_cache = .{};
         r.active_graph = null;
         r.enforce_zero_eager_decode = false;
+        r.steer = null;
+        r.active_steer_ctx = .{};
         r.batch_n = 0;
         r.batch_max_ctx = 0;
         r.mega_enabled = false;
@@ -772,6 +855,10 @@ pub const Runner = struct {
         if (self.a8_scratch.len > 0) {
             self.allocator.free(self.a8_scratch);
             self.a8_scratch = &.{};
+        }
+        if (self.steer) |*st| {
+            st.deinit();
+            self.steer = null;
         }
         if (drained) {
             if (self.mega_io_buf) |b| {
@@ -1049,6 +1136,54 @@ pub const Runner = struct {
     }
 
     /// out = (resid ? resid : 0) + rmsnorm(x) * w ; resid may equal out.
+    pub fn attachSteer(
+        self: *Runner,
+        io: std.Io,
+        hsaco_dir: []const u8,
+        steer_file: []const u8,
+        steer_alpha: ?f32,
+        steer_layers: ?[]const u8,
+        steer_allow_hook_mismatch: bool,
+    ) !void {
+        self.steer = try Lfm3SteerRuntime.init(
+            self.allocator,
+            io,
+            self.device,
+            self.q.dev_idx,
+            hsaco_dir,
+            steer_file,
+            steer_alpha,
+            steer_layers,
+            steer_allow_hook_mismatch,
+            self.max_m,
+        );
+        // Disable decode megakernel when GLP steering is active so per-layer
+        // AQL graphs execute steering hooks cleanly under strict_zero_eager.
+        self.mega_enabled = false;
+    }
+
+    fn submitSteerSite(
+        self: *Runner,
+        site: glp.HookPoint,
+        li: usize,
+        m: u32,
+        x_va: u64,
+    ) !void {
+        const st = if (self.steer) |*s| s else return;
+        try st.rt.submitSite(
+            self.q,
+            self.active_graph,
+            self.active_graph != null,
+            self.active_steer_ctx,
+            site,
+            @intCast(li),
+            m,
+            x_va,
+            .f16,
+            true,
+        );
+    }
+
     fn rms(self: *Runner, x: u64, w: u64, resid: u64, out: u64, m: u32) !void {
         const args = abi.Hix2Lfm3RmsNormArgs{ .x_va = x, .w_va = w, .resid_va = resid, .out_va = out, .hidden = C.hidden, .eps = C.eps };
         try self.submit(self.k.rmsnorm, .{ m, 1, 1 }, .{ 256, 1, 1 }, &args);
@@ -1096,6 +1231,7 @@ pub const Runner = struct {
             row += r.rows;
         }
         try self.proj(self.t1, m, C.hidden, &.{.{ .w = l.out_proj, .out = self.ao, .n = C.hidden }});
+        try self.submitSteerSite(.attn_out_pre_residual, li, m, self.ao);
         if (next_norm != 0) {
             try self.postAddRms(self.ao, l.post_op_norm, h, next_norm, self.n, m);
         } else {
@@ -1218,6 +1354,7 @@ pub const Runner = struct {
             row += r.rows;
         }
         try self.proj(self.ao, m, qd, &.{.{ .w = l.o_proj, .out = self.t1, .n = C.hidden }});
+        try self.submitSteerSite(.attn_out_pre_residual, li, m, self.t1);
         if (next_norm != 0) {
             try self.postAddRms(self.t1, l.post_op_norm, h, next_norm, self.n, m);
         } else {
@@ -1252,6 +1389,7 @@ pub const Runner = struct {
             try self.submit(self.k.swiglu, .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, &sa);
         }
         try self.proj(self.ms, m, C.inter, &.{.{ .w = l.w2, .out = self.t1, .n = C.hidden }});
+        try self.submitSteerSite(.ffn_out_pre_residual, li, m, self.t1);
         if (next_norm != 0) {
             try self.postAddRms(self.t1, l.post_ffn_norm, h, next_norm, self.n, m);
         } else {
@@ -1399,7 +1537,22 @@ pub const Runner = struct {
         self.bat_attn = all_decode;
 
         const a8_on = a8SimEnabled();
-        if (obs == null and self.mega_enabled and all_rows_one and !a8_on) {
+        const steer_enabled = (self.steer != null);
+        if (self.steer) |*st| {
+            if (m > st.host_tok_alphas.len) {
+                st.host_tok_alphas = try st.allocator.realloc(st.host_tok_alphas, m);
+            }
+            var tc: usize = 0;
+            for (refs) |r| {
+                const a_i = r.steer_alpha orelse st.default_alpha;
+                @memset(st.host_tok_alphas[tc .. tc + r.rows], a_i);
+                tc += r.rows;
+            }
+            self.active_steer_ctx = try st.rt.prepareStepSlices(st.host_tok_alphas[0..m], null);
+        } else {
+            self.active_steer_ctx = .{};
+        }
+        if (obs == null and !steer_enabled and self.mega_enabled and all_rows_one and !a8_on) {
             if (self.enforce_zero_eager_decode) {
                 const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
                 _ = try mega_sink.resolveServeDecodePath(0, abi.HIX2_LFM3_MEGA_MAX_B);
@@ -1443,13 +1596,19 @@ pub const Runner = struct {
                 .h_va = h,
                 .full_splits = full_splits,
                 .sliding_splits = sliding_splits,
+                .steer_enabled = steer_enabled,
             };
             var hit = false;
             const ent = try self.graph_cache.acquire(self.allocator, self.device, self.q.dev_idx, gkey, &hit);
             graph_entry = ent;
             if (hit) {
                 const pos_arr = [_]u32{r0.start_pos};
-                ent.graph.applyPatches(&pos_arr, &.{0.0});
+                ent.graph.applyPatchContext(.{
+                    .pos_per_seq = &pos_arr,
+                    .rand_per_seq = &.{0.0},
+                    .glp_alphas_va = self.active_steer_ctx.alphas_va,
+                    .glp_masks_va = self.active_steer_ctx.masks_va,
+                });
                 if (graph_sink_opt) |*gs| try gs.validateBeforeReplay(&ent.graph);
                 try self.device.replayGraph(self.q, &ent.graph, null);
                 if (graph_sink_opt) |*gs| _ = try gs.markReplayed(&ent.graph, false);
@@ -1486,17 +1645,22 @@ pub const Runner = struct {
             try self.device.copyH2D(self.buf, @intCast(self.desc_va - self.buf.va), std.mem.sliceAsBytes(descs[0..refs.len]));
         }
         const fuse_norms = (obs == null);
+        var prev_fused_op_norm = false;
         if (fuse_norms) {
             try self.rms(h, self.w.layers[0].op_norm, 0, self.n, m);
+            prev_fused_op_norm = true;
         }
         for (0..C.layers) |li| {
             const ffn_w = if (fuse_norms) self.w.layers[li].ffn_norm else 0;
-            const next_op_w = if (fuse_norms and li + 1 < C.layers) self.w.layers[li + 1].op_norm else 0;
+            const suppress_next = if (self.steer) |*st| st.rt.suppressesNextLayerNormFuse(@intCast(li)) else false;
+            const next_op_w = if (fuse_norms and !suppress_next and li + 1 < C.layers) self.w.layers[li + 1].op_norm else 0;
             switch (C.kinds[li]) {
-                .conv => try self.convLayer(refs, li, h, m, fuse_norms, ffn_w),
-                .full_attn, .sliding_attn => try self.attnLayer(refs, li, h, m, fuse_norms, ffn_w),
+                .conv => try self.convLayer(refs, li, h, m, prev_fused_op_norm, ffn_w),
+                .full_attn, .sliding_attn => try self.attnLayer(refs, li, h, m, prev_fused_op_norm, ffn_w),
             }
             try self.mlp(li, h, m, fuse_norms, next_op_w);
+            prev_fused_op_norm = (next_op_w != 0);
+            try self.submitSteerSite(.residual_stream_post_layer, li, m, h);
             if (obs) |o| {
                 try self.sync();
                 try o.on_layer(o.ctx, @intCast(li), h, m);
@@ -1506,6 +1670,12 @@ pub const Runner = struct {
             self.active_graph = null;
             try self.device.endGraphCapture(self.q);
             capturing = false;
+            if (steer_enabled) {
+                graph_entry.?.graph.applyPatchContext(.{
+                    .glp_alphas_va = self.active_steer_ctx.alphas_va,
+                    .glp_masks_va = self.active_steer_ctx.masks_va,
+                });
+            }
             if (graph_sink_opt) |*gs| try gs.validateBeforeReplay(&graph_entry.?.graph);
             try self.device.replayGraph(self.q, &graph_entry.?.graph, null);
             if (graph_sink_opt) |*gs| _ = try gs.markReplayed(&graph_entry.?.graph, true);

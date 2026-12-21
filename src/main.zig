@@ -915,6 +915,8 @@ test {
     _ = cpu_tail;
     _ = moe_expert;
     _ = cpu_hal;
+    _ = @import("model/glp_runtime.zig");
+    _ = @import("model/deepseek41/config.zig");
     _ = vektor1_config;
     _ = vektor1_runner;
     _ = vektor1_test;
