@@ -474,7 +474,6 @@ pub const Runner = struct {
             .ref_counts = ref_counts,
         };
         errdefer {
-            allocator.free(ref_counts);
             for (0..sig_cnt) |ri| {
                 device.freeSignal(@intCast(ri), res.sigs[ri]);
             }
