@@ -404,40 +404,6 @@ fn dedupU32Into(src: []const u32, dst: []u32) usize {
     return n;
 }
 
-fn tryAddTokenExperts(
-    tok_rids: []const u32,
-    slot_budget: usize,
-    seen_bits: *[16]u64,
-    uniq_eids: []u32,
-    sub_uniq: *usize,
-) bool {
-    const start_uniq = sub_uniq.*;
-    for (tok_rids) |eid| {
-        if (eid < 1024) {
-            const w = eid >> 6;
-            const mask = @as(u64, 1) << @as(u6, @intCast(eid & 63));
-            if ((seen_bits[w] & mask) != 0) continue;
-            if (sub_uniq.* >= slot_budget or sub_uniq.* >= uniq_eids.len) {
-                for (uniq_eids[start_uniq..sub_uniq.*]) |ue| {
-                    seen_bits[ue >> 6] &= ~(@as(u64, 1) << @as(u6, @intCast(ue & 63)));
-                }
-                sub_uniq.* = start_uniq;
-                return false;
-            }
-            seen_bits[w] |= mask;
-        } else {
-            if (std.mem.indexOfScalar(u32, uniq_eids[0..sub_uniq.*], eid) != null) continue;
-            if (sub_uniq.* >= slot_budget or sub_uniq.* >= uniq_eids.len) {
-                sub_uniq.* = start_uniq;
-                return false;
-            }
-        }
-        uniq_eids[sub_uniq.*] = eid;
-        sub_uniq.* += 1;
-    }
-    return true;
-}
-
 const Hi2MoeKernelPlan = struct {
     w1_blk: u32,
     w1_fast_cid: Hi2FastCid,
@@ -701,6 +667,7 @@ pub const Runner = struct {
     host_tok_buf: [MAX_LOGIT_ROWS]u32 = @splat(0),
     host_rids: []u32 = &.{},
     host_uniq_eids: []u32 = &.{},
+    host_wave_rids: []u32 = &.{},
     steer: ?types.Mistral5SteerRuntime = null,
 
     pub fn init(
@@ -808,6 +775,8 @@ pub const Runner = struct {
         errdefer allocator.free(host_rids);
         const host_uniq_eids = try allocator.alloc(u32, max_exp);
         errdefer allocator.free(host_uniq_eids);
+        const host_wave_rids = try allocator.alloc(u32, max_pairs);
+        errdefer allocator.free(host_wave_rids);
 
         const need_pager: bool = if (offload_cfg_opt) |oc|
             (oc.vram_budget_mb > 0 or oc.vram_slots_per_layer > 0 or oc.vram_slots_total > 0)
@@ -831,6 +800,7 @@ pub const Runner = struct {
             .ref_counts = ref_counts,
             .host_rids = host_rids,
             .host_uniq_eids = host_uniq_eids,
+            .host_wave_rids = host_wave_rids,
             .m5_cid18_gemv = util.env.isM5Cid18GemvEnabled(),
             .m5_fused_wr_fwht = util.env.isM5FusedWrFwhtEnabled(),
             .m5_gdp_split = util.env.isM5GdpSplitEnabled(),
@@ -1092,6 +1062,7 @@ pub const Runner = struct {
         }
         self.allocator.free(self.host_rids);
         self.allocator.free(self.host_uniq_eids);
+        self.allocator.free(self.host_wave_rids);
         self.allocator.free(self.ranks);
     }
 
@@ -2048,6 +2019,20 @@ pub const Runner = struct {
         dual_ar: bool,
         shared_out_va: u64,
     ) !void {
+        return self.submitShortcutMoeRoutedBatchEx(rk, experts, m_tokens, t_start, sub_m, dual_ar, shared_out_va, true);
+    }
+
+    fn submitShortcutMoeRoutedBatchEx(
+        self: *Runner,
+        rk: *RankState,
+        experts: types.ExpertBank,
+        m_tokens: u32,
+        t_start: u32,
+        sub_m: u32,
+        dual_ar: bool,
+        shared_out_va: u64,
+        reduce_after: bool,
+    ) !void {
         const mc0 = &self.ranks[0].w.mc;
         const n_exp = mc0.n_routed_experts;
         const top_k = mc0.num_experts_per_tok;
@@ -2244,16 +2229,18 @@ pub const Runner = struct {
                         .{ max_ctas, (eb.w2_rows + 15) / 16, 1 };
                     try self.submitKernel(rk, gk2, g2_grid, .{ nt, 1, 1 }, &mm2);
                 }
-                const red = abi.Hix2Mistral5MoeReduceArgs{
-                    .slot_out_va = rk.scratch.moe_slot_w2.va,
-                    .weights_va = wts_sub_va,
-                    .out_va = latent_dst_va,
-                    .m_tokens = sub_m,
-                    .top_k = top_k,
-                    .dim = l_lat,
-                    .mul_weights = 1,
-                };
-                try self.submitKernel(rk, rk.k.moe_weighted_reduce, .{ sub_m, (l_lat + 255) / 256, 1 }, .{ 256, 1, 1 }, &red);
+                if (reduce_after) {
+                    const red = abi.Hix2Mistral5MoeReduceArgs{
+                        .slot_out_va = rk.scratch.moe_slot_w2.va,
+                        .weights_va = wts_sub_va,
+                        .out_va = latent_dst_va,
+                        .m_tokens = sub_m,
+                        .top_k = top_k,
+                        .dim = l_lat,
+                        .mul_weights = 1,
+                    };
+                    try self.submitKernel(rk, rk.k.moe_weighted_reduce, .{ sub_m, (l_lat + 255) / 256, 1 }, .{ 256, 1, 1 }, &red);
+                }
             },
             .mxfp4 => |eb| {
                 const use_gemv = (sub_m <= 8);
@@ -2333,16 +2320,18 @@ pub const Runner = struct {
                     try self.submitKernel(rk, rk.k.mxfp4_moe_gemm_f16, .{ (eb.w2_rows + 63) / 64, max_blks, 1 }, .{ 128, 1, 1 }, &m2);
                 }
 
-                const red = abi.Hix2Mistral5MoeReduceArgs{
-                    .slot_out_va = rk.scratch.moe_slot_w2.va,
-                    .weights_va = wts_sub_va,
-                    .out_va = latent_dst_va,
-                    .m_tokens = sub_m,
-                    .top_k = top_k,
-                    .dim = l_lat,
-                    .mul_weights = 0,
-                };
-                try self.submitKernel(rk, rk.k.moe_weighted_reduce, .{ sub_m, (l_lat + 255) / 256, 1 }, .{ 256, 1, 1 }, &red);
+                if (reduce_after) {
+                    const red = abi.Hix2Mistral5MoeReduceArgs{
+                        .slot_out_va = rk.scratch.moe_slot_w2.va,
+                        .weights_va = wts_sub_va,
+                        .out_va = latent_dst_va,
+                        .m_tokens = sub_m,
+                        .top_k = top_k,
+                        .dim = l_lat,
+                        .mul_weights = 0,
+                    };
+                    try self.submitKernel(rk, rk.k.moe_weighted_reduce, .{ sub_m, (l_lat + 255) / 256, 1 }, .{ 256, 1, 1 }, &red);
+                }
             },
         }
     }
@@ -2368,27 +2357,61 @@ pub const Runner = struct {
         };
 
         if (!is_mtp and self.ranks[0].w.expert_pager != null and !all_resident) {
+            // Partition unique active experts into resident-first waves of <= slot_budget
+            // so each expert is paged in at most once per chunk instead of token-order thrashing.
             const slot_budget = self.ranks[0].w.expert_pager.?.layerVramSlots(moe_idx);
+            const pairs: usize = @as(usize, m_tokens) * top_k;
+            const n_exp = mc0.n_routed_experts;
+            const uniq_n = dedupU32Into(self.host_rids[0..pairs], self.host_uniq_eids);
+            var res_end: usize = 0;
+            for (0..uniq_n) |ui| {
+                const eid = self.host_uniq_eids[ui];
+                if (self.ranks[0].w.expert_pager.?.isExpertResidentInVram(moe_idx, eid)) {
+                    const tmp = self.host_uniq_eids[res_end];
+                    self.host_uniq_eids[res_end] = eid;
+                    self.host_uniq_eids[ui] = tmp;
+                    res_end += 1;
+                }
+            }
             var seen_bits: [16]u64 = @splat(0);
-            var t_start: u32 = 0;
-            while (t_start < m_tokens) {
+            var w_start: usize = 0;
+            while (w_start < uniq_n) {
+                const w_end = @min(uniq_n, w_start + slot_budget);
                 @memset(&seen_bits, 0);
-                var sub_uniq: usize = 0;
-                var t_end: u32 = t_start;
-                while (t_end < m_tokens) {
-                    const tok_rids = self.host_rids[@as(usize, t_end) * top_k ..][0..top_k];
-                    if (!tryAddTokenExperts(tok_rids, slot_budget, &seen_bits, self.host_uniq_eids, &sub_uniq)) break;
-                    t_end += 1;
+                for (self.host_uniq_eids[w_start..w_end]) |eid| {
+                    if (eid < 1024) seen_bits[eid >> 6] |= (@as(u64, 1) << @intCast(eid & 63));
                 }
-                if (t_end == t_start) return error.OutOfMemory;
-                const sub_m: u32 = t_end - t_start;
+                for (0..pairs) |pi| {
+                    const raw = self.host_rids[pi];
+                    const eid = raw % n_exp;
+                    const in_wave = (raw != abi.HIX2_MOE_SKIP_EID) and if (eid < 1024)
+                        ((seen_bits[eid >> 6] & (@as(u64, 1) << @intCast(eid & 63))) != 0)
+                    else
+                        (std.mem.indexOfScalar(u32, self.host_uniq_eids[w_start..w_end], eid) != null);
+                    self.host_wave_rids[pi] = if (in_wave) raw else abi.HIX2_MOE_SKIP_EID;
+                }
                 for (self.ranks, 0..) |*rk, ri| {
-                    try rk.w.expert_pager.?.prepareLayerExpertsEx(moe_idx, self.host_uniq_eids[0..sub_uniq], rk.q, true);
+                    try rk.w.expert_pager.?.prepareLayerExpertsEx(moe_idx, self.host_uniq_eids[w_start..w_end], rk.q, true);
+                    try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.moe_ids.offset, std.mem.sliceAsBytes(self.host_wave_rids[0..pairs]));
                     const moe = rk.w.blocks[block_idx].moe.?;
-                    try self.submitShortcutMoeRoutedBatch(rk, moe.experts, m_tokens, t_start, sub_m, dual_ar, shared_out_va[ri]);
+                    try self.submitShortcutMoeRoutedBatchEx(rk, moe.experts, m_tokens, 0, m_tokens, dual_ar, shared_out_va[ri], false);
                 }
-                if (t_end < m_tokens) try self.syncAll();
-                t_start = t_end;
+                if (w_end < uniq_n) try self.syncAll();
+                w_start = w_end;
+            }
+            for (self.ranks, 0..) |*rk, ri| {
+                const moe = rk.w.blocks[block_idx].moe.?;
+                const latent_dst_va: u64 = if (dual_ar) (shared_out_va[ri] + @as(u64, m_tokens) * H * 2) else rk.scratch.moe_latent.va;
+                const red = abi.Hix2Mistral5MoeReduceArgs{
+                    .slot_out_va = rk.scratch.moe_slot_w2.va,
+                    .weights_va = rk.scratch.moe_wts.va,
+                    .out_va = latent_dst_va,
+                    .m_tokens = m_tokens,
+                    .top_k = top_k,
+                    .dim = l_lat,
+                    .mul_weights = if (moe.experts == .hi2v6) @as(u32, 1) else 0,
+                };
+                try self.submitKernel(rk, rk.k.moe_weighted_reduce, .{ m_tokens, (l_lat + 255) / 256, 1 }, .{ 256, 1, 1 }, &red);
             }
         } else {
             for (self.ranks, 0..) |*rk, ri| {

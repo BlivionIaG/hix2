@@ -2129,6 +2129,25 @@ pub const Mistral5Engine = struct {
         for (self.slots) |sl| {
             active += @intFromBool(sl.in_use);
         }
+        var moe_hits: u64 = 0;
+        var moe_demand_misses: u64 = 0;
+        var moe_misses: u64 = 0;
+        var moe_la_pref: u64 = 0;
+        var moe_la_hits: u64 = 0;
+        var moe_cpu_cold: u64 = 0;
+        var moe_rebal: u64 = 0;
+        for (self.rn.ranks) |*rk| {
+            if (rk.w.expert_pager) |*ep| {
+                const st = ep.snapshotStats();
+                moe_hits += st.hits_vram;
+                moe_demand_misses += st.demand_misses;
+                moe_misses += st.misses_h2d;
+                moe_la_pref += st.lookahead_prefetches;
+                moe_la_hits += st.lookahead_hits;
+                moe_cpu_cold += st.cpu_cold_evals;
+                moe_rebal += st.rebalances;
+            }
+        }
         return .{
             .active_requests = active,
             .waiting_requests = self.waiting.items.len,
@@ -2145,6 +2164,14 @@ pub const Mistral5Engine = struct {
             .total_requests_cancelled = self.total_requests_cancelled,
             .total_radix_hits = self.total_radix_hits,
             .total_radix_evictions = self.total_radix_evictions,
+            .moe_offload_vram_mb = self.cfg.moe_offload_vram_mb,
+            .moe_offload_hits = moe_hits,
+            .moe_offload_demand_misses = moe_demand_misses,
+            .moe_offload_misses_h2d = moe_misses,
+            .moe_offload_lookahead_prefetches = moe_la_pref,
+            .moe_offload_lookahead_hits = moe_la_hits,
+            .moe_offload_cpu_cold_evals = moe_cpu_cold,
+            .moe_offload_rebalances = moe_rebal,
         };
     }
 
@@ -2268,7 +2295,6 @@ test "mistral5 batched MTP eligibility checks max_m capacity and boundary alignm
     try std.testing.expect(Mistral5Engine.canBatchMtpState(true, true, true, 8, 2, true, 0.0, 120, 127, 0, 4096, false));
 }
 
-<<<<<<< HEAD
 test "mistral5 resolvedMtpMaxK and effectiveGdpBanks keep TP=1/2 zero-extra-VRAM for K<=1 or MTP off" {
     var mc = std.mem.zeroes(model_config.ModelConfig);
     mc.arch = .mistral5;
