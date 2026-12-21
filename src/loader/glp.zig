@@ -99,6 +99,7 @@ pub const LoadOptions = struct {
     is_hc_model: bool = false,
     allow_hook_mismatch: bool = false,
     expected_hook_point: ?HookPoint = null,
+    default_hook_point: HookPoint = .residual_stream_post_layer,
     supported_hooks_mask: ?u8 = null,
     supports_companion_attn_writer: bool = true,
     /// Optional bitmask or slice of enabled layer indices (null = all layers present in file).
@@ -757,8 +758,14 @@ pub fn parseAndValidate(
     else
         null;
 
-    // hook_point validation
-    const hook_point: HookPoint = if (hook_opt) |hs| try HookPoint.fromStr(hs) else .residual_stream_post_layer;
+    // hook_point validation: v3+ omitted glp.hook_point honors the model table default;
+    // v1/v2 predate hc_fold_pre_engram and stay on residual_stream_post_layer when omitted.
+    const hook_point: HookPoint = if (hook_opt) |hs|
+        try HookPoint.fromStr(hs)
+    else if (opts.default_hook_point == .hc_fold_pre_engram and spec_version < 3)
+        .residual_stream_post_layer
+    else
+        opts.default_hook_point;
     if (hook_point == .hc_fold_pre_engram) {
         if (spec_version < 3) return error.GlpHookRequiresSpecV3;
         if (!opts.is_hc_model) return error.GlpHookUnsupportedForModel;
@@ -768,7 +775,7 @@ pub fn parseAndValidate(
         }
     }
     if (opts.supported_hooks_mask) |mask| {
-        if ((mask & hook_point.bit()) == 0 and !opts.allow_hook_mismatch) {
+        if ((mask & hook_point.bit()) == 0 and hook_point != opts.default_hook_point and !opts.allow_hook_mismatch) {
             return error.GlpHookUnsupportedForModel;
         }
     }
@@ -1397,6 +1404,12 @@ pub fn applySteerHost(
 }
 
 // ------------------------- Synthetic GGUF Test Builder -------------------------
+
+pub const test_helpers = if (@import("builtin").is_test) struct {
+    pub const KvEntry = TestKvEntry;
+    pub const Tensor = TestTensor;
+    pub const buildGguf = buildTestGguf;
+} else struct {};
 
 const TestKv = union(enum) {
     str: []const u8,
@@ -2206,5 +2219,77 @@ test "GLP v4 stream_convention mean, per_stream, concat and C1-C8 rejections" {
         try std.testing.expect(s1 != 0);
         try std.testing.expect(s1 != s2);
         try std.testing.expect(s1 != s3);
+    }
+}
+
+test "GLP omitted glp.hook_point honors default_hook_point for v3+ and preserves explicit override" {
+    const alloc = std.testing.allocator;
+    const d = [_]f32{ 0.6, 0.8, 0.0, 0.0 };
+    const tensors = [_]TestTensor{.{ .name = "direction.1", .data = &d }};
+
+    // v4 HC file omitting glp.hook_point -> honors default_hook_point (.hc_fold_pre_engram)
+    {
+        const kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 4 } },
+            .{ .key = "glp.mode", .val = .{ .str = "project" } },
+            .{ .key = "glp.stream_convention", .val = .{ .str = "mean" } },
+        };
+        const raw = try buildTestGguf(alloc, &kvs, &tensors, true);
+        defer alloc.free(raw);
+
+        var plan = try parseAndValidate(alloc, raw, .{
+            .num_layers = 2,
+            .hidden_size = 4,
+            .hc_count = 4,
+            .is_hc_model = true,
+            .default_hook_point = .hc_fold_pre_engram,
+            .supports_companion_attn_writer = true,
+        });
+        defer plan.deinit();
+        try std.testing.expectEqual(HookPoint.hc_fold_pre_engram, plan.hook_point);
+    }
+
+    // Explicit glp.hook_point overrides default_hook_point
+    {
+        const kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 4 } },
+            .{ .key = "glp.mode", .val = .{ .str = "project" } },
+            .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+            .{ .key = "glp.stream_convention", .val = .{ .str = "mean" } },
+        };
+        const raw = try buildTestGguf(alloc, &kvs, &tensors, true);
+        defer alloc.free(raw);
+
+        var plan = try parseAndValidate(alloc, raw, .{
+            .num_layers = 2,
+            .hidden_size = 4,
+            .hc_count = 4,
+            .is_hc_model = true,
+            .default_hook_point = .hc_fold_pre_engram,
+            .supports_companion_attn_writer = true,
+        });
+        defer plan.deinit();
+        try std.testing.expectEqual(HookPoint.residual_stream_post_layer, plan.hook_point);
+    }
+
+    // Legacy v2 file omitting glp.hook_point stays on residual_stream_post_layer even on HC table
+    {
+        const kvs = [_]TestKvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 2 } },
+            .{ .key = "glp.mode", .val = .{ .str = "project" } },
+        };
+        const raw = try buildTestGguf(alloc, &kvs, &tensors, true);
+        defer alloc.free(raw);
+
+        var plan = try parseAndValidate(alloc, raw, .{
+            .num_layers = 2,
+            .hidden_size = 4,
+            .hc_count = 4,
+            .is_hc_model = true,
+            .default_hook_point = .hc_fold_pre_engram,
+            .supports_companion_attn_writer = true,
+        });
+        defer plan.deinit();
+        try std.testing.expectEqual(HookPoint.residual_stream_post_layer, plan.hook_point);
     }
 }

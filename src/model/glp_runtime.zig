@@ -103,6 +103,7 @@ pub const GlpHookTable = struct {
             .hc_count = self.hc_count,
             .is_hc_model = self.is_hc_model,
             .allow_hook_mismatch = allow_hook_mismatch,
+            .default_hook_point = self.default_hook,
             .supported_hooks_mask = self.supported_hooks_mask,
             .supports_companion_attn_writer = self.supports_companion_attn_writer,
             .layer_filter = layer_filter,
@@ -682,6 +683,61 @@ test "GlpHookTable validates hc_fold_pre_engram + concat fails closed" {
     const opts = table.loadOptions(2, false, null);
     try std.testing.expect(opts.supports_companion_attn_writer);
     try std.testing.expect(opts.is_hc_model);
+    try std.testing.expectEqual(glp.HookPoint.hc_fold_pre_engram, opts.default_hook_point);
+}
+
+test "GlpHookTable.loadOptions honors default_hook when glp.hook_point is omitted and preserves explicit hook" {
+    const alloc = std.testing.allocator;
+    const table = GlpHookTable{
+        .model_name = "qwen4",
+        .supported_hooks_mask = glp.HookPoint.hc_fold_pre_engram.bit() |
+            glp.HookPoint.residual_stream_post_layer.bit() |
+            glp.HookPoint.attn_out_pre_residual.bit() |
+            glp.HookPoint.ffn_out_pre_residual.bit(),
+        .default_hook = .hc_fold_pre_engram,
+        .hidden_size = 4,
+        .hc_count = 4,
+        .is_hc_model = true,
+        .supports_companion_attn_writer = true,
+        .companion_writer_name = "o_proj",
+    };
+
+    const dir = [_]f32{ 0.6, 0.8, 0.0, 0.0 };
+    const tensors = [_]glp.test_helpers.Tensor{.{ .name = "direction.1", .data = &dir }};
+    const opts = table.loadOptions(2, false, null);
+
+    // Omitted glp.hook_point -> uses table.default_hook (.hc_fold_pre_engram)
+    {
+        const kvs = [_]glp.test_helpers.KvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 4 } },
+            .{ .key = "glp.mode", .val = .{ .str = "project" } },
+            .{ .key = "glp.stream_convention", .val = .{ .str = "mean" } },
+        };
+        const raw = try glp.test_helpers.buildGguf(alloc, &kvs, &tensors, true);
+        defer alloc.free(raw);
+
+        var plan = try glp.parseAndValidate(alloc, raw, opts);
+        defer plan.deinit();
+        try table.validatePlan(&plan);
+        try std.testing.expectEqual(glp.HookPoint.hc_fold_pre_engram, plan.hook_point);
+    }
+
+    // Explicit glp.hook_point overrides table.default_hook
+    {
+        const kvs = [_]glp.test_helpers.KvEntry{
+            .{ .key = "glp.spec_version", .val = .{ .u32_v = 4 } },
+            .{ .key = "glp.mode", .val = .{ .str = "project" } },
+            .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+            .{ .key = "glp.stream_convention", .val = .{ .str = "mean" } },
+        };
+        const raw = try glp.test_helpers.buildGguf(alloc, &kvs, &tensors, true);
+        defer alloc.free(raw);
+
+        var plan = try glp.parseAndValidate(alloc, raw, opts);
+        defer plan.deinit();
+        try table.validatePlan(&plan);
+        try std.testing.expectEqual(glp.HookPoint.residual_stream_post_layer, plan.hook_point);
+    }
 }
 
 test "estimatePlanDeviceVramBytes accounts for dirs, probes, and metadata" {
