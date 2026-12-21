@@ -1635,15 +1635,15 @@ pub const Mistral5Engine = struct {
                 try self.captureRadixPrefix(sl);
             }
 
-            const batch_sync_eligible = (n == 1) or (n <= 8 and self.rn.m5_batch_mtp);
+            const batch_sync_eligible = (n <= 8);
             const batch_draft_eligible = (n == 1) or (n <= 8 and self.rn.m5_batch_mtp and self.rn.m5_gdp_split and (2 * n) <= self.rn.max_m);
             const plan = self.planSlotMtp(sl, n, batch_sync_eligible, batch_draft_eligible);
             const k_next = plan.k_next;
             if (k_next > 0 or plan.sync_only) {
-                if (n == 1) {
+                if (n == 1 or !self.rn.m5_batch_mtp) {
                     var mtp_sink = try aql_graph.GraphCaptureSink.init(mode, true);
                     const mtp_sink_ptr: ?*aql_graph.GraphCaptureSink = if (self.rn.m5_graph_mtp) &mtp_sink else null;
-                    const d0 = try self.rn.forwardMtpDraftStepEx(&sl.seq, 0, nxt, old_pos, .from_wide_streams, mtp_sink_ptr, k_next > 0);
+                    const d0 = try self.rn.forwardMtpDraftStepEx(&sl.seq, @intCast(i), nxt, old_pos, .from_wide_streams, mtp_sink_ptr, k_next > 0);
                     sl.mtp_kv_valid = true;
                     if (k_next > 0) {
                         sl.draft_toks[0] = d0;

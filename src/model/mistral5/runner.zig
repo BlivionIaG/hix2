@@ -3000,12 +3000,12 @@ pub const Runner = struct {
 
         var active_graph_ent: ?*GraphEntry = null;
         errdefer if (active_graph_ent != null) self.abortActiveGraphCapture();
-        if (capture_sink != null and self.m5_graph_mtp and vis_inject == null and want_draft) {
+        if (capture_sink != null and self.m5_graph_mtp and vis_inject == null) {
             const eff_end = mtp_pos + m_tokens;
             const sparse_flag: u8 = if (eff_end > mc0.dsa_topk) 1 else 0;
             const idx_bucket: u32 = if (sparse_flag != 0) @min(self.max_seq_len, std.mem.alignForward(u32, eff_end, 4096)) else 0;
             const sbk = computeSeqAndBankKey(&seq_arr, &t_slice, mc0.dsa_topk, self.max_seq_len);
-            const m_bank: u32 = (@as(u32, @intFromBool(use_pending_h_at_0)) << 1) | @intFromBool(capture_base_rows);
+            const m_bank: u32 = (@as(u32, @intFromBool(want_draft)) << 2) | (@as(u32, @intFromBool(use_pending_h_at_0)) << 1) | @intFromBool(capture_base_rows);
             const gkey = GraphKey{
                 .seq_key = sbk.seq_key,
                 .n_seqs = 1,
@@ -3021,6 +3021,10 @@ pub const Runner = struct {
             var graph_replayed = false;
             active_graph_ent = try self.prepareGraphOrReplay(gkey, KA_BYTES_MTP_SINGLE, capture_sink.?, null, &graph_replayed);
             if (graph_replayed) {
+                if (!want_draft) {
+                    try self.syncAll();
+                    return 0;
+                }
                 var out_rep: [1]u32 = undefined;
                 try self.syncAndReadArgmaxTokens(1, &out_rep);
                 return out_rep[0];
@@ -3101,19 +3105,21 @@ pub const Runner = struct {
             try self.submitKernel(rk, rk.k.mtp_prep, .{ m_tokens, 2, 1 }, .{ 256, 1, 1 }, &mp);
             try self.submitF16Mat(rk, mw.linear, rk.scratch.mtp_concat.va, rk.scratch.streams.va, m_tokens, false);
 
-            const sc_rn = abi.Hix2Mistral5RmsNormAddArgs{
-                .x_va = rk.scratch.streams.va,
-                .add0_va = 0,
-                .add1_va = 0,
-                .norm_w_va = mw.moe.shortcut_norm_va,
-                .out_res_va = 0,
-                .out_norm_va = rk.scratch.shortcut_in.va,
-                .m_tokens = m_tokens,
-                .hidden_size = H,
-                .eps = mc0.rms_norm_eps,
-                .pad = 0,
-            };
-            try self.submitKernel(rk, rk.k.rmsnorm_add, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &sc_rn);
+            if (want_draft) {
+                const sc_rn = abi.Hix2Mistral5RmsNormAddArgs{
+                    .x_va = rk.scratch.streams.va,
+                    .add0_va = 0,
+                    .add1_va = 0,
+                    .norm_w_va = mw.moe.shortcut_norm_va,
+                    .out_res_va = 0,
+                    .out_norm_va = rk.scratch.shortcut_in.va,
+                    .m_tokens = m_tokens,
+                    .hidden_size = H,
+                    .eps = mc0.rms_norm_eps,
+                    .pad = 0,
+                };
+                try self.submitKernel(rk, rk.k.rmsnorm_add, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &sc_rn);
+            }
 
             const attn_rn = abi.Hix2Mistral5RmsNormAddArgs{
                 .x_va = rk.scratch.streams.va,
@@ -3134,6 +3140,15 @@ pub const Runner = struct {
             sc_in_vas[ri] = rk.scratch.shortcut_in.va;
             sh_out_vas[ri] = rk.scratch.moe_shared_out.va;
             rt_out_vas[ri] = rk.scratch.moe_routed_out.va;
+        }
+        if (!want_draft) {
+            if (active_graph_ent) |ent| {
+                try self.finishAndReplayGraph(ent, capture_sink.?, null);
+                active_graph_ent = null;
+            }
+            // Ensure pending GPU work finishes reading tok_ids/pos_gpu_va before subsequent H2D overwrites.
+            try self.syncAll();
+            return 0;
         }
         try self.allReduceF16(struct {
             fn f(rk: *RankState) u64 {
@@ -3158,12 +3173,6 @@ pub const Runner = struct {
             try self.submitKernel(rk, rk.k.rmsnorm_add, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &ffn_rn);
         }
         try self.submitShortcutMoe(0, true, sc_in_vas[0..w], x_in_vas[0..w], m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], false);
-
-        if (!want_draft) {
-            // Ensure pending GPU work finishes reading tok_ids/pos_gpu_va before subsequent H2D overwrites.
-            try self.syncAll();
-            return 0;
-        }
 
         for (self.ranks) |*rk| {
             const mw = rk.w.mtp.?;
