@@ -304,10 +304,11 @@ fn prepareDirPack(
             errdefer allocator.free(served_name);
             const snap_dir_dup = try allocator.dupe(u8, effective_dir);
             errdefer allocator.free(snap_dir_dup);
+            const ret_pack = try allocator.dupe(u8, dir_path);
             allocator.free(pack_path);
             return .{
                 .allocator = allocator,
-                .pack_path = try allocator.dupe(u8, dir_path),
+                .pack_path = ret_pack,
                 .tokenizer_path = tok_gguf,
                 .served_model_name = served_name,
                 .config = glimmer_mc,
@@ -407,10 +408,11 @@ fn prepareDirPack(
         errdefer allocator.free(served_name);
         const snap_dir_dup = try allocator.dupe(u8, effective_dir);
         errdefer allocator.free(snap_dir_dup);
+        const ret_pack = try allocator.dupe(u8, effective_dir);
         allocator.free(pack_path);
         return .{
             .allocator = allocator,
-            .pack_path = try allocator.dupe(u8, effective_dir),
+            .pack_path = ret_pack,
             .tokenizer_path = tok_gl,
             .served_model_name = served_name,
             .config = cfg_info,
@@ -753,24 +755,12 @@ pub fn resolveCompanionSpec(
     }
     if (meta.findFile("model.safetensors") != null) {
         _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, "model.safetensors", token, endpoint, out);
-    } else if (meta.findFile("model.safetensors.index.json") != null) {
-        _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, "model.safetensors.index.json", token, endpoint, out);
-        const idx_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors.index.json", .{snap_dir});
-        defer allocator.free(idx_path);
-        const idx_bytes = try std.Io.Dir.cwd().readFileAlloc(io, idx_path, allocator, .limited(32 * 1024 * 1024));
-        defer allocator.free(idx_bytes);
-        const shards = try extractWeightMapFiles(allocator, idx_bytes);
-        defer {
-            for (shards) |s| allocator.free(s);
-            allocator.free(shards);
-        }
-        for (shards) |shard_name| {
-            _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, shard_name, token, endpoint, out);
-        }
     } else if (try meta.findUniqueFitq()) |fitq_info| {
         _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, fitq_info.rfilename, token, endpoint, out);
     } else if (meta.findPreferredGguf()) |gguf_info| {
         _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, gguf_info.rfilename, token, endpoint, out);
+    } else if (meta.findFile("model.safetensors.index.json") != null) {
+        return error.UnsupportedIndexedCompanion;
     } else {
         return error.MissingModelWeights;
     }

@@ -765,7 +765,8 @@ pub const Runner = struct {
         try self.submitKernel(self.k.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &emb_rn, .{ .barrier = true });
 
         const kv_mode_u32: u32 = if (self.kv_mode == .int8_per32) 1 else 0;
-        const use_tiled_attn: bool = (!is_batched and m_tokens > 8);
+        const head_group: u32 = Q_heads / KV_heads;
+        const use_tiled_attn: bool = (!is_batched and m_tokens > 8 and (64 % head_group) == 0);
         const attn_splits: u32 = if (kv_len_hint > 32768) 16 else if (kv_len_hint > 4096) 8 else 4;
 
         var aux_cursor: usize = 0;

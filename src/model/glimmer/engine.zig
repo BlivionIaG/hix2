@@ -209,8 +209,9 @@ pub const GlimmerEngine = struct {
     fn commitPrefixAndReleaseSlot(self: *GlimmerEngine, sl: *Slot) void {
         if (!self.has_swa) {
             if (self.radix) |*rt| {
-                if (sl.history.items.len >= RadixMod.BLOCK_SIZE) {
-                    _ = rt.insertFromSeqSalted(&self.rn.kv_pager, sl.slot_idx, sl.history.items, null, sl.steer_cache_salt) catch {};
+                const cached_len = @min(sl.processed_pos, sl.history.items.len);
+                if (cached_len >= RadixMod.BLOCK_SIZE) {
+                    _ = rt.insertFromSeqSalted(&self.rn.kv_pager, sl.slot_idx, sl.history.items[0..cached_len], null, sl.steer_cache_salt) catch {};
                 }
             }
         }

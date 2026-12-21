@@ -263,9 +263,10 @@ pub fn readVramInfo(allocator: std.mem.Allocator, io: std.Io, spec_path: []const
             var gf = try gguf.GgufFile.open(allocator, spec_path);
             defer gf.deinit();
             const mc = try parseConfigFromGguf(allocator, io, &gf, spec_path);
+            const has_output_weight = (gf.findTensor("output.weight") != null);
             var non_emb_bytes: u64 = 0;
             for (gf.tensors) |t| {
-                if (std.mem.eql(u8, t.name, "token_embd.weight")) continue;
+                if (has_output_weight and std.mem.eql(u8, t.name, "token_embd.weight")) continue;
                 if (ggml_quant.GgmlKind.fromGgufType(t.ggml_type)) |kind| {
                     const k_cols: usize = @intCast(t.dims[0]);
                     const r_rows: usize = if (t.n_dims >= 2) @intCast(t.dims[1]) else 1;
@@ -950,7 +951,9 @@ fn loadFromFitq(
         const mlp_up = try uploadFitqMat(allocator, device, arena, &ff, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.up_proj.weight", .{ layer_prefix, li }), I, H);
         const mlp_down = try uploadFitqMat(allocator, device, arena, &ff, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.down_proj.weight", .{ layer_prefix, li }), H, I);
 
-        if (q_proj == .fitq or mlp_gate == .fitq) has_fitq = true;
+        for ([_]types.Mat{ q_proj, k_proj, v_proj, gate_proj, o_proj, mlp_gate, mlp_up, mlp_down }) |m| {
+            if (m == .fitq) has_fitq = true;
+        }
 
         const is_swa = mc.isSlidingLayer(@intCast(li));
         layers[li] = .{
@@ -1229,7 +1232,9 @@ fn loadFromGguf(
         const mlp_up = try uploadGgufMat(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_up.weight", .{li}), I, H, 0);
         const mlp_down = try uploadGgufMat(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_down.weight", .{li}), H, I, 0);
 
-        if (q_proj == .ggml or mlp_gate == .ggml) has_ggml = true;
+        for ([_]types.Mat{ q_proj, k_proj, v_proj, gate_proj, o_proj, mlp_gate, mlp_up, mlp_down }) |m| {
+            if (m == .ggml) has_ggml = true;
+        }
 
         const is_swa = mc.isSlidingLayer(@intCast(li));
         layers[li] = .{

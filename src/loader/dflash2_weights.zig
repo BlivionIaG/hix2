@@ -335,6 +335,132 @@ pub const DFlash2Weights = struct {
         return !util.env.getDFlash2Fp16();
     }
 
+    fn computeGgufArenaBytes(gf: *const gguf.GgufFile, cfg: DFlash2Config, use_w8: bool) usize {
+        var gguf_tensor_bytes: usize = 0;
+        for (gf.tensors) |t| {
+            if (ggml_quant.GgmlKind.fromGgufType(t.ggml_type)) |kind| {
+                const k_cols: usize = @intCast(t.dims[0]);
+                const r_rows: usize = if (t.n_dims >= 2) @intCast(t.dims[1]) else 1;
+                const r_pad = ((r_rows + 63) / 64) * 64;
+                const row_b = kind.rowRawBytes(@intCast(k_cols)) catch t.byte_len;
+                gguf_tensor_bytes += r_pad * row_b + 4096;
+            } else {
+                const n_el: usize = if (t.n_dims >= 2) @as(usize, @intCast(t.dims[0])) * @as(usize, @intCast(t.dims[1])) else @intCast(t.dims[0]);
+                gguf_tensor_bytes += n_el * 2 + 256;
+            }
+        }
+        return @max(computeWeightVramBytes(cfg, use_w8), gguf_tensor_bytes + 16 * 1024 * 1024);
+    }
+
+    fn sidecarConfigPath(allocator: std.mem.Allocator, fitq_path: []const u8) !?[]u8 {
+        const dir = std.fs.path.dirname(fitq_path) orelse return null;
+        const cfg_cand = try std.fmt.allocPrint(allocator, "{s}/config.json", .{dir});
+        if (fileExists(allocator, cfg_cand)) return cfg_cand;
+        allocator.free(cfg_cand);
+        return null;
+    }
+
+    pub fn estimateTotalVramBytes(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        model_spec: []const u8,
+        target_hidden_size: u32,
+        target_intermediate_size: u32,
+        target_vocab_size: u32,
+        max_chunk: u32,
+        max_active_seqs: usize,
+    ) u64 {
+        const use_w8 = resolveUseW8A16();
+        var cfg = DFlash2Config{
+            .hidden_size = target_hidden_size,
+            .intermediate_size = target_intermediate_size,
+            .num_attention_heads = 32,
+            .num_key_value_heads = 8,
+            .head_dim = 128,
+            .sliding_window = 2048,
+            .vocab_size = target_vocab_size,
+            .block_size = 16,
+            .is_causal = false,
+            .num_target_layers = 5,
+        };
+        var weights_bytes: u64 = computeWeightVramBytes(cfg, use_w8);
+        const trimmed = std.mem.trim(u8, model_spec, " \t\r\n");
+
+        if (std.mem.endsWith(u8, trimmed, ".fitq")) {
+            if (fitq.FitqFile.open(allocator, io, trimmed, .{
+                .verify_signature = false,
+                .verify_weights_sha256 = false,
+                .verify_part_gaps = false,
+                .verify_tensor_sha256 = false,
+                .verify_pad_and_sign_bits = false,
+            })) |ff_val| {
+                var ff = ff_val;
+                defer ff.deinit();
+                if (sidecarConfigPath(allocator, trimmed) catch null) |cp| {
+                    defer allocator.free(cp);
+                    if (DFlash2Config.loadFromFile(allocator, cp)) |c| cfg = c else |_| {}
+                } else if (ff.model_config_json) |mj| {
+                    if (DFlash2Config.parseJson(allocator, mj)) |c| cfg = c else |_| {}
+                }
+                weights_bytes = computeWeightVramBytes(cfg, use_w8);
+            } else |_| {}
+        } else if (std.mem.endsWith(u8, trimmed, ".gguf")) {
+            if (gguf.GgufFile.open(allocator, trimmed)) |gf_val| {
+                var gf = gf_val;
+                defer gf.deinit();
+                if (DFlash2Config.parseFromGguf(&gf, target_vocab_size)) |c| cfg = c else |_| {}
+                weights_bytes = computeGgufArenaBytes(&gf, cfg, use_w8);
+            } else |_| {}
+        } else if (fitq.findUniqueFitqFile(allocator, io, trimmed) catch null) |fp| {
+            defer allocator.free(fp);
+            const cp_cand = std.fmt.allocPrint(allocator, "{s}/config.json", .{trimmed}) catch null;
+            defer if (cp_cand) |c| allocator.free(c);
+            if (cp_cand) |cp| {
+                if (DFlash2Config.loadFromFile(allocator, cp)) |c| cfg = c else |_| {}
+            }
+            weights_bytes = computeWeightVramBytes(cfg, use_w8);
+        } else if (gguf.findPreferredGgufFile(allocator, io, trimmed) catch null) |gp| {
+            defer allocator.free(gp);
+            if (gguf.GgufFile.open(allocator, gp)) |gf_val| {
+                var gf = gf_val;
+                defer gf.deinit();
+                if (DFlash2Config.parseFromGguf(&gf, target_vocab_size)) |c| cfg = c else |_| {}
+                weights_bytes = computeGgufArenaBytes(&gf, cfg, use_w8);
+            } else |_| {}
+        } else {
+            const cp_cand = std.fmt.allocPrint(allocator, "{s}/config.json", .{trimmed}) catch null;
+            defer if (cp_cand) |c| allocator.free(c);
+            if (cp_cand) |cp| {
+                if (DFlash2Config.loadFromFile(allocator, cp)) |c| cfg = c else |_| {}
+            }
+            weights_bytes = computeWeightVramBytes(cfg, use_w8);
+        }
+
+        const H: u64 = cfg.hidden_size;
+        const I: u64 = cfg.intermediate_size;
+        const Q: u64 = @as(u64, cfg.num_attention_heads) * cfg.head_dim;
+        const KV: u64 = @as(u64, cfg.num_key_value_heads) * cfg.head_dim;
+        const num_aux: u64 = cfg.num_target_layers;
+        const verify_max: u64 = @max(@as(u64, 16), cfg.block_size);
+        const draft_max: u64 = if (verify_max > 1) verify_max - 1 else 15;
+        const mc: u64 = @max(verify_max, max_chunk);
+        const scratch_bytes: u64 =
+            num_aux * mc * H * 2 +
+            mc * num_aux * H * 2 +
+            mc * H * 4 +
+            mc * Q * 2 +
+            mc * KV * 4 +
+            verify_max * (H * 14 + Q * 4 + KV * 4 + I * 6 + @as(u64, cfg.convProjOutDim()) * 2 + 64) +
+            mc * num_aux * H + mc * @max(@as(u64, 1), (num_aux * H) / 32) * 8 +
+            draft_max * target_vocab_size * 4 +
+            64 * 1024 * 1024;
+        const win_blks: u64 = std.math.divCeil(u64, if (cfg.sliding_window > 0) cfg.sliding_window else 2048, 16) catch 128;
+        const df_total_blks: u64 = win_blks * max_active_seqs + 16;
+        const kv_blk_bytes: u64 = 2 * @as(u64, cfg.num_key_value_heads) * cfg.head_dim * 16 * 2;
+        const kv_bytes: u64 = @as(u64, cfg.num_hidden_layers) * df_total_blks * kv_blk_bytes + 8 * 1024 * 1024;
+        return weights_bytes + scratch_bytes + kv_bytes;
+    }
+
     pub fn load(
         allocator: std.mem.Allocator,
         device: hal.DeviceHAL,
@@ -349,12 +475,7 @@ pub const DFlash2Weights = struct {
             return loadGguf(allocator, device, dev_idx, mem_kind, trimmed, target_hidden_size, target_vocab_size);
         }
         if (std.mem.endsWith(u8, trimmed, ".fitq")) {
-            const cfg_opt: ?[]const u8 = if (std.fs.path.dirname(trimmed)) |dir| blk_cfg: {
-                const cfg_cand = try std.fmt.allocPrint(allocator, "{s}/config.json", .{dir});
-                if (fileExists(allocator, cfg_cand)) break :blk_cfg cfg_cand;
-                allocator.free(cfg_cand);
-                break :blk_cfg null;
-            } else null;
+            const cfg_opt = try sidecarConfigPath(allocator, trimmed);
             defer if (cfg_opt) |cp| allocator.free(cp);
             return loadFitq(allocator, device, dev_idx, mem_kind, trimmed, cfg_opt, target_hidden_size, target_vocab_size);
         }
@@ -574,20 +695,7 @@ pub const DFlash2Weights = struct {
         if (cfg.vocab_size > target_vocab_size) return error.ShapeMismatch;
 
         const use_w8 = resolveUseW8A16();
-        var gguf_tensor_bytes: usize = 0;
-        for (gf.tensors) |t| {
-            if (ggml_quant.GgmlKind.fromGgufType(t.ggml_type)) |kind| {
-                const k_cols: usize = @intCast(t.dims[0]);
-                const r_rows: usize = if (t.n_dims >= 2) @intCast(t.dims[1]) else 1;
-                const r_pad = ((r_rows + 63) / 64) * 64;
-                const row_b = kind.rowRawBytes(@intCast(k_cols)) catch t.byte_len;
-                gguf_tensor_bytes += r_pad * row_b + 4096;
-            } else {
-                const n_el: usize = if (t.n_dims >= 2) @as(usize, @intCast(t.dims[0])) * @as(usize, @intCast(t.dims[1])) else @intCast(t.dims[0]);
-                gguf_tensor_bytes += n_el * 2 + 256;
-            }
-        }
-        const vram_bytes = @max(computeWeightVramBytes(cfg, use_w8), gguf_tensor_bytes + 16 * 1024 * 1024);
+        const vram_bytes = computeGgufArenaBytes(&gf, cfg, use_w8);
         var arena = try arena_mod.VramArena.init(device, dev_idx, vram_bytes, mem_kind);
         errdefer arena.deinit(device);
 

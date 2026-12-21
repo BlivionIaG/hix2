@@ -757,20 +757,20 @@ pub fn findPreferredGgufFile(allocator: std.mem.Allocator, io: std.Io, dir_or_fi
 
     var best_name: ?[]u8 = null;
     var best_rank: u8 = 0;
-    errdefer if (best_name) |bn| allocator.free(bn);
+    defer if (best_name) |bn| allocator.free(bn);
 
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file and entry.kind != .sym_link) continue;
         const r = rankGgufFilename(entry.name) orelse continue;
         if (best_name == null or r > best_rank) {
+            const next_name = try allocator.dupe(u8, entry.name);
             if (best_name) |old| allocator.free(old);
-            best_name = try allocator.dupe(u8, entry.name);
+            best_name = next_name;
             best_rank = r;
         }
     }
     const bn = best_name orelse return null;
-    defer allocator.free(bn);
     return try std.fmt.allocPrint(allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, dir_or_file, "/"), bn });
 }
 

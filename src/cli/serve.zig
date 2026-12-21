@@ -25,6 +25,7 @@ const glimmer_cfg = @import("../model/glimmer/config.zig");
 const glimmer_types = @import("../model/glimmer/types.zig");
 const glimmer_weights = @import("../model/glimmer/weights.zig");
 const glimmer_engine = @import("../model/glimmer/engine.zig");
+const df_weights = @import("../loader/dflash2_weights.zig");
 const qwen4_runner = @import("../model/qwen4/runner.zig");
 const qwen4_types = @import("../model/qwen4/types.zig");
 const glp_runtime = @import("../model/glp_runtime.zig");
@@ -1647,6 +1648,62 @@ pub const GlimmerServeOpts = struct {
     kv_cache_mode_opt: ?kv_conv_pager.KvCacheMode = null,
 };
 
+const GlimmerBudget = struct {
+    max_seq: u32,
+    br: glimmer_types.VramEstimate,
+    min_need: u64,
+    kv_global_blocks: u32,
+};
+
+fn glimmerMinNeed(br: glimmer_types.VramEstimate) u64 {
+    return br.weights_bytes + br.scratch_bytes + br.kv_swa_bytes + br.dflash2_bytes + br.steer_bytes +
+        br.kv_global_per_block_bytes * 64;
+}
+
+fn resolveGlimmerBudget(
+    mc: *const model_config.ModelConfig,
+    w_est_override: u64,
+    host_embed: bool,
+    df2_est_bytes: u64,
+    ecfg_init: glimmer_types.EngineConfig,
+    explicit_max_seq: bool,
+    avail_util: u64,
+    avail_phys: u64,
+) !GlimmerBudget {
+    var ecfg = ecfg_init;
+    var max_seq = ecfg.max_seq_len;
+    var br = glimmer_types.estimateVramBreakdown(mc, w_est_override, host_embed, df2_est_bytes, ecfg);
+    var min_need = glimmerMinNeed(br);
+
+    if (!explicit_max_seq) {
+        const min_contract_seq: u32 = @intCast(@min(@as(u32, 131_072), mc.max_position_embeddings));
+        while (max_seq > min_contract_seq and br.total_bytes > avail_util) {
+            max_seq = @max(min_contract_seq, max_seq / 2);
+            ecfg.max_seq_len = max_seq;
+            br = glimmer_types.estimateVramBreakdown(mc, w_est_override, host_embed, df2_est_bytes, ecfg);
+            min_need = glimmerMinNeed(br);
+        }
+    }
+
+    if (br.total_bytes > avail_phys) {
+        return error.OutOfMemory;
+    }
+
+    const budget_for_kv = if (explicit_max_seq) avail_phys else @max(avail_util, br.total_bytes);
+    const headroom_budget = if (budget_for_kv > min_need) (budget_for_kv - min_need + br.kv_global_per_block_bytes * 64) else 0;
+    const max_fit_blks: u32 = if (br.kv_global_per_block_bytes > 0)
+        @intCast(@max(@as(u64, 64), headroom_budget / br.kv_global_per_block_bytes))
+    else
+        br.kv_global_blocks;
+    const kv_global_blocks: u32 = @max(br.kv_global_blocks, @min(max_fit_blks, br.kv_global_blocks * 2));
+    return .{
+        .max_seq = max_seq,
+        .br = br,
+        .min_need = min_need,
+        .kv_global_blocks = kv_global_blocks,
+    };
+}
+
 pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
@@ -1694,15 +1751,28 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         0;
 
     var max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 262_144), vinfo.mc.max_position_embeddings));
+    const max_active = std.math.clamp(c.max_active_seqs, 1, glimmer_types.max_batch_slots);
     const kv_mode = opts.kv_cache_mode_opt orelse .int8_per32;
     const eff_host_embed = c.host_embed_opt orelse vinfo.host_embed_recommended;
-    const df2_est_bytes: u64 = if (df2_spec != null) 1700 * 1024 * 1024 else 0;
+    const df2_est_bytes: u64 = if (df2_spec) |ds|
+        df_weights.DFlash2Weights.estimateTotalVramBytes(
+            c.allocator,
+            c.io,
+            ds,
+            vinfo.mc.hidden_size,
+            vinfo.mc.intermediate_size,
+            vinfo.mc.vocab_size,
+            512,
+            max_active,
+        )
+    else
+        0;
     const w_est_override = if (eff_host_embed) vinfo.weights_host_embed_bytes else vinfo.weights_dev_embed_bytes;
 
     var ecfg = glimmer_types.EngineConfig{
         .max_seq_len = max_seq,
         .max_chunk = 512,
-        .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, glimmer_types.max_batch_slots),
+        .max_active_seqs = max_active,
         .served_model_name = c.served_model_name,
         .kv_mode = kv_mode,
         .host_embed = eff_host_embed,
@@ -1716,41 +1786,36 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         .steer_vram_bytes = steer_vram,
     };
 
-    var br = glimmer_types.estimateVramBreakdown(&vinfo.mc, w_est_override, eff_host_embed, df2_est_bytes, ecfg);
-    var min_need = br.weights_bytes + br.scratch_bytes + br.kv_swa_bytes + br.dflash2_bytes + br.steer_bytes +
-        br.kv_global_per_block_bytes * 64;
-    const avail_util = computeMinAvailVram(c.io, c.allocator, c.topo, 1, c.gpu_mem_util, min_need);
-    const avail_phys = computeMinAvailVram(c.io, c.allocator, c.topo, 1, 0.98, min_need);
+    var br: glimmer_types.VramEstimate = undefined;
+    var min_need: u64 = 0;
+    const budget_probe = glimmer_types.estimateVramBreakdown(&vinfo.mc, w_est_override, eff_host_embed, df2_est_bytes, ecfg);
+    const probe_min_need = budget_probe.weights_bytes + budget_probe.scratch_bytes + budget_probe.kv_swa_bytes +
+        budget_probe.dflash2_bytes + budget_probe.steer_bytes + budget_probe.kv_global_per_block_bytes * 64;
+    const avail_util = computeMinAvailVram(c.io, c.allocator, c.topo, 1, c.gpu_mem_util, probe_min_need);
+    const avail_phys = computeMinAvailVram(c.io, c.allocator, c.topo, 1, 0.98, probe_min_need);
 
-    if (c.max_seq_len_opt != null) {
-        if (br.total_bytes > avail_phys) {
-            std.log.err("muse_glimmer --max-seq-len {d} requires ~{d} MiB VRAM, exceeding available GPU VRAM (~{d} MiB)", .{
-                max_seq,
-                br.total_bytes / (1024 * 1024),
+    const budget = resolveGlimmerBudget(
+        &vinfo.mc,
+        w_est_override,
+        eff_host_embed,
+        df2_est_bytes,
+        ecfg,
+        c.max_seq_len_opt != null,
+        avail_util,
+        avail_phys,
+    ) catch |err| {
+        if (err == error.OutOfMemory) {
+            std.log.err("muse_glimmer context preflight exceeded available GPU VRAM (~{d} MiB)", .{
                 avail_phys / (1024 * 1024),
             });
-            return error.OutOfMemory;
         }
-    } else {
-        while (max_seq > 4096 and br.total_bytes > avail_util) {
-            max_seq = @max(@as(u32, 4096), max_seq / 2);
-            ecfg.max_seq_len = max_seq;
-            br = glimmer_types.estimateVramBreakdown(&vinfo.mc, w_est_override, eff_host_embed, df2_est_bytes, ecfg);
-            min_need = br.weights_bytes + br.scratch_bytes + br.kv_swa_bytes + br.dflash2_bytes + br.steer_bytes +
-                br.kv_global_per_block_bytes * 64;
-        }
-    }
-
-    const budget_for_kv = if (c.max_seq_len_opt != null) avail_phys else avail_util;
-    const headroom_budget = if (budget_for_kv > min_need) (budget_for_kv - min_need + br.kv_global_per_block_bytes * 64) else 0;
-    const max_fit_blks: u32 = if (br.kv_global_per_block_bytes > 0)
-        @intCast(@max(@as(u64, 64), headroom_budget / br.kv_global_per_block_bytes))
-    else
-        br.kv_global_blocks;
-    const kv_global_blocks: u32 = if (c.max_seq_len_opt != null)
-        @max(br.kv_global_blocks, @min(max_fit_blks, br.kv_global_blocks * 2))
-    else
-        @min(max_fit_blks, br.kv_global_blocks * 2);
+        return err;
+    };
+    max_seq = budget.max_seq;
+    ecfg.max_seq_len = max_seq;
+    br = budget.br;
+    min_need = budget.min_need;
+    const kv_global_blocks = budget.kv_global_blocks;
 
     const eng = try glimmer_engine.GlimmerEngine.init(
         c.allocator,
@@ -2884,6 +2949,29 @@ test "Qwen4EngineConfig defaults keep legacy qsa_ws retired in serve" {
     const q4_cfg = @import("../model/qwen4/types.zig").Qwen4EngineConfig{};
     try std.testing.expectEqual(@as(u32, 0), q4_cfg.qsa_ws_vram_slots);
     try std.testing.expectEqual(@as(u32, 0), q4_cfg.qsa_ws_indexer_budget_override);
+}
+
+test "resolveGlimmerBudget keeps omitted context >= 128K or fails preflight" {
+    var mc = model_config.defaultsForArch(.muse_glimmer);
+    mc.quant_format = .fractional_q4;
+    mc.max_position_embeddings = 1_048_576;
+    const w_bytes = glimmer_types.estimateWeightsVramBytes(&mc, true);
+    const ecfg = glimmer_types.EngineConfig{ .max_seq_len = 262_144, .kv_mode = .int8_per32 };
+    const br_262 = glimmer_types.estimateVramBreakdown(&mc, w_bytes, true, 0, ecfg);
+    var ecfg_128 = ecfg;
+    ecfg_128.max_seq_len = 131_072;
+    const br_128 = glimmer_types.estimateVramBreakdown(&mc, w_bytes, true, 0, ecfg_128);
+
+    // When 262K exceeds avail_util but 128K fits within avail_phys, step down to 131072 (never 4K).
+    const ok_budget = try resolveGlimmerBudget(&mc, w_bytes, true, 0, ecfg, false, br_128.total_bytes + 64 * 1024 * 1024, br_128.total_bytes + 64 * 1024 * 1024);
+    try std.testing.expectEqual(@as(u32, 131_072), ok_budget.max_seq);
+    try std.testing.expect(ok_budget.kv_global_blocks >= ok_budget.br.kv_global_blocks);
+    try std.testing.expect(ok_budget.max_seq < 262_144 and br_262.total_bytes > br_128.total_bytes);
+
+    // When even 131072 exceeds avail_phys, fail preflight rather than dropping to 4K.
+    try std.testing.expectError(error.OutOfMemory, resolveGlimmerBudget(&mc, w_bytes, true, 0, ecfg, false, br_128.total_bytes - 1, br_128.total_bytes - 1));
+    // Explicit --max-seq-len exceeding avail_phys also fails preflight.
+    try std.testing.expectError(error.OutOfMemory, resolveGlimmerBudget(&mc, w_bytes, true, 0, ecfg, true, br_262.total_bytes - 1, br_262.total_bytes - 1));
 }
 
 test {
