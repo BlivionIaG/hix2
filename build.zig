@@ -279,6 +279,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_rms_norm_f32_to_f16", .max_vgprs = "48" },
         .{ .name = "hix2_dense_gemv_f16", .max_vgprs = "48", .require_insns = &.{DOT2_F16} },
         .{ .name = "hix2_dense_gemv_f16_m8", .max_vgprs = "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_dense_gemv_f16_smalln", .max_vgprs = "64", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_gemv_f16_multi", .max_vgprs = "48", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_|ds_write|ds_read"} },
         .{ .name = "hix2_batched_dense_multi", .max_vgprs = "96", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_moe_weighted_accum_f32", .max_vgprs = "32" },
@@ -488,6 +489,18 @@ fn buildAllHipModulesForArch(
             .name = "hix2_v6_gemv_a8_cid18_soa_grouped",
             .max_vgprs = if (is_rdna3) "112" else "96",
             .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_gemv_a8_plain8_soa_m4",
+            .max_vgprs = if (is_rdna3) "80" else "64",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v6_gemv_a8_plain8_soa_m8",
+            .max_vgprs = if (is_rdna3) "112" else "96",
+            .require_insns = &.{DOT4_I8},
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
         .{

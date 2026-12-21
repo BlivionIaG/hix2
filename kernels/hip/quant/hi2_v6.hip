@@ -5252,6 +5252,31 @@ __device__ __forceinline__ void v6_gemv_a8_cid18_soa_dense_impl(Hix2V5GemvA8Args
         args.x_sc_va, args.out_va, args.out_stride, args.out_f32, mv);
 }
 
+template <int MAX_M>
+__device__ __forceinline__ void v6_gemv_a8_plain8_soa_dense_impl(Hix2V5GemvA8Args args) {
+    const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t m_base = static_cast<uint32_t>(blockIdx.y) * static_cast<uint32_t>(MAX_M);
+    if (m_base >= args.m_tokens) return;
+    const uint32_t rem = args.m_tokens - m_base;
+    const uint32_t m_cnt = (rem < static_cast<uint32_t>(MAX_M)) ? rem : static_cast<uint32_t>(MAX_M);
+
+    G_CPTR(Hix2Hi2V6Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V6Desc)>(args.desc_va);
+    const uint32_t n_rt = desc->r_total / HIX2_HI2V6_TILE_H;
+    if (rt >= n_rt) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    if (wave >= 4u) return;
+    const uint32_t use_slc = hix2_readfirst_u32(args.use_slc);
+    V6MultiRowVal mv = {};
+    v6_gemv_a8_multi_dot_soa_fast<MAX_M, false>(
+        desc, rt, wave, lane, m_cnt, m_base, 0u, 0u, args.x_i8_va, false, mv, use_slc);
+    v6_gemv_a8_multi_store<MAX_M, false>(
+        desc, rt, wave, lane, m_cnt, m_base, 0u, 0u, 0u, 0u,
+        args.x_sc_va, args.out_va, args.out_stride, args.out_f32, mv);
+}
+
 __device__ __forceinline__ void v6_gemv_a8_cid18_soa_grouped_impl(Hix2V5GemvA8GroupedArgs args) {
     const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
     const uint32_t g_idx = static_cast<uint32_t>(blockIdx.y);

@@ -285,6 +285,7 @@ pub const Kernels = struct {
     // common_ops.hsaco + dense_gemm.hsaco
     dense_gemv: hal.KernelDesc,
     dense_gemv_m8: hal.KernelDesc,
+    dense_gemv_smalln: hal.KernelDesc,
     dense_gemm: dense_gemm.Kernels,
     argmax_val: hal.KernelDesc,
     argmax_part: hal.KernelDesc,
@@ -304,6 +305,8 @@ pub const Kernels = struct {
     v6_gemv_a8_cid18_soa_m4: ?hal.KernelDesc = null,
     v6_gemv_a8_cid18_soa_m8: ?hal.KernelDesc = null,
     v6_gemv_a8_cid18_soa_grouped: ?hal.KernelDesc = null,
+    v6_gemv_a8_plain8_soa_m4: ?hal.KernelDesc = null,
+    v6_gemv_a8_plain8_soa_m8: ?hal.KernelDesc = null,
     v6_gemm_a8: ?hal.KernelDesc = null,
     v6_gemm_a8_bm16: ?hal.KernelDesc = null,
     v6_gemm_a8_bm64: ?hal.KernelDesc = null,
@@ -385,6 +388,7 @@ pub fn loadKernels(
         .moe_weighted_reduce = try device.getKernel(m5_mod, "hix2_mistral5_moe_weighted_reduce_f16"),
         .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
         .dense_gemv_m8 = try device.getKernel(common_mod, "hix2_dense_gemv_f16_m8"),
+        .dense_gemv_smalln = try device.getKernel(common_mod, "hix2_dense_gemv_f16_smalln"),
         .dense_gemm = try dense_gemm.Kernels.load(device, dgemm_mod),
         .argmax_val = try device.getKernel(common_mod, "hix2_softcap_argmax_val_f32"),
         .argmax_part = try device.getKernel(common_mod, "hix2_softcap_argmax_part_f32"),
@@ -408,6 +412,8 @@ pub fn loadKernels(
     k.v6_gemv_a8_cid18_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid18_soa_m4");
     k.v6_gemv_a8_cid18_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid18_soa_m8");
     k.v6_gemv_a8_cid18_soa_grouped = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_cid18_soa_grouped");
+    k.v6_gemv_a8_plain8_soa_m4 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m4");
+    k.v6_gemv_a8_plain8_soa_m8 = try device.getKernel(v6_mod, "hix2_v6_gemv_a8_plain8_soa_m8");
     k.v6_gemm_a8 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8");
     k.v6_gemm_a8_bm16 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm16");
     k.v6_gemm_a8_bm64 = try device.getKernel(v6_mod, "hix2_v6_gemm_a8_bm64");

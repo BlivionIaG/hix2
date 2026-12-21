@@ -942,9 +942,19 @@ pub fn runBenchMistral5Kernels(
             try device.copyH2D(arena.buf, rids_d.offset, std.mem.sliceAsBytes(tmp_r));
         }
 
-        const gemv_shapes = [_]struct { label: []const u8, desc_va: u64, rows: u32 }{
-            .{ .label = "4096x3072", .desc_va = d4096_up.desc_va, .rows = 4096 },
-            .{ .label = "3072x3072", .desc_va = d3072_up.desc_va, .rows = 3072 },
+        const p4096_blob = try fillSyntheticSoaBlob(allocator, 1, 4096, M5Tp4.h, 23, 64, 611);
+        defer allocator.free(p4096_blob);
+        const p4096_up = try uploadHi2Descs(allocator, device, &arena, p4096_blob);
+
+        const p3072_blob = try fillSyntheticSoaBlob(allocator, 1, M5Tp4.h, M5Tp4.h, 23, 64, 612);
+        defer allocator.free(p3072_blob);
+        const p3072_up = try uploadHi2Descs(allocator, device, &arena, p3072_blob);
+
+        const gemv_shapes = [_]struct { label: []const u8, desc_va: u64, rows: u32, is_plain8: bool }{
+            .{ .label = "cid18 4096x3072", .desc_va = d4096_up.desc_va, .rows = 4096, .is_plain8 = false },
+            .{ .label = "cid18 3072x3072", .desc_va = d3072_up.desc_va, .rows = 3072, .is_plain8 = false },
+            .{ .label = "plain8 4096x3072", .desc_va = p4096_up.desc_va, .rows = 4096, .is_plain8 = true },
+            .{ .label = "plain8 3072x3072", .desc_va = p3072_up.desc_va, .rows = 3072, .is_plain8 = true },
         };
         for (gemv_shapes) |gs| {
             for ([_]u32{ 1, 2, 4, 8 }) |m| {
@@ -969,16 +979,29 @@ pub fn runBenchMistral5Kernels(
                     .args_bytes = std.mem.asBytes(&dv),
                 }});
                 var eb: [64]u8 = undefined;
-                try printLine(out, try std.fmt.bufPrint(&eb, "v6_gemv_cid18 {s} m={d}", .{ gs.label, m }), st, "");
-                if (k.v6_gemv_a8_cid18_soa_m4) |kc4| {
-                    const kspec = if (m <= 4) kc4 else k.v6_gemv_a8_cid18_soa_m8.?;
-                    const st_sp = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
-                        .kern = kspec,
-                        .grid = .{ (gs.rows + 15) / 16, 1, 1 },
-                        .block = .{ 128, 1, 1 },
-                        .args_bytes = std.mem.asBytes(&dv),
-                    }});
-                    try printLine(out, try std.fmt.bufPrint(&eb, "cid18_soa_128 {s} m={d}", .{ gs.label, m }), st_sp, "");
+                try printLine(out, try std.fmt.bufPrint(&eb, "v6_gemv {s} m={d}", .{ gs.label, m }), st, "");
+                if (!gs.is_plain8) {
+                    if (k.v6_gemv_a8_cid18_soa_m4) |kc4| {
+                        const kspec = if (m <= 4) kc4 else k.v6_gemv_a8_cid18_soa_m8.?;
+                        const st_sp = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                            .kern = kspec,
+                            .grid = .{ (gs.rows + 15) / 16, 1, 1 },
+                            .block = .{ 128, 1, 1 },
+                            .args_bytes = std.mem.asBytes(&dv),
+                        }});
+                        try printLine(out, try std.fmt.bufPrint(&eb, "cid18_soa {s} m={d}", .{ gs.label, m }), st_sp, "");
+                    }
+                } else {
+                    if (k.v6_gemv_a8_plain8_soa_m4) |kp4| {
+                        const kspec = if (m <= 4) kp4 else k.v6_gemv_a8_plain8_soa_m8.?;
+                        const st_sp = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                            .kern = kspec,
+                            .grid = .{ (gs.rows + 15) / 16, 1, 1 },
+                            .block = .{ 128, 1, 1 },
+                            .args_bytes = std.mem.asBytes(&dv),
+                        }});
+                        try printLine(out, try std.fmt.bufPrint(&eb, "plain8_soa {s} m={d}", .{ gs.label, m }), st_sp, "");
+                    }
                 }
             }
         }
@@ -1279,6 +1302,26 @@ pub fn runBenchMistral5Kernels(
                 }});
                 var eb: [64]u8 = undefined;
                 try printLine(out, try std.fmt.bufPrint(&eb, "dense_gemv_f16 32Kx3K m={d}", .{m}), st_fg, "");
+            }
+            for ([_]u32{ 4, 8, 24, 512 }) |sn| {
+                for ([_]u32{ 1, 2, 4, 8 }) |m| {
+                    const da = abi.Hix2DenseGemvArgs{
+                        .x_va = f16_x.va, .w_va = f16_w.va, .out_f16_va = 0, .out_f32_va = f16_out.va,
+                        .m_tokens = m, .n_rows = sn, .k_cols = M5Tp4.h, .use_slc = 1,
+                    };
+                    const gx_ref: u32 = if (m == 1) (sn + 1) / 2 else (sn + 3) / 4;
+                    const blk_ref: u32 = if (m == 1) 64 else 128;
+                    const k_ref = if (m == 1) k.dense_gemv else k.dense_gemv_m8;
+                    const st_ref = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                        .kern = k_ref, .grid = .{ gx_ref, 1, 1 }, .block = .{ blk_ref, 1, 1 }, .args_bytes = std.mem.asBytes(&da),
+                    }});
+                    const st_sm = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                        .kern = k.dense_gemv_smalln, .grid = .{ sn, 1, 1 }, .block = .{ 512, 1, 1 }, .args_bytes = std.mem.asBytes(&da),
+                    }});
+                    var eb: [64]u8 = undefined;
+                    try printLine(out, try std.fmt.bufPrint(&eb, "dense_f16   {d}x3K m={d}", .{ sn, m }), st_ref, "");
+                    try printLine(out, try std.fmt.bufPrint(&eb, "dense_small {d}x3K m={d}", .{ sn, m }), st_sm, "");
+                }
             }
         }
     }

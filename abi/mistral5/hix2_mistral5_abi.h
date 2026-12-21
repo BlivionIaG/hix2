@@ -522,6 +522,9 @@ struct Hix2Mistral5GdpConvBatchArgs {
     uint64_t q_state_vas[8];
     uint64_t k_state_vas[8];
     uint64_t v_state_vas[8];
+    uint64_t q_state1_vas[8];
+    uint64_t k_state1_vas[8];
+    uint64_t v_state1_vas[8];
     uint32_t tok_offs[8];
     uint32_t seq_ms[8];
     uint32_t n_seqs;
@@ -529,7 +532,7 @@ struct Hix2Mistral5GdpConvBatchArgs {
     uint32_t k_channels;
     uint32_t v_channels;
     uint32_t update_state;
-    uint32_t pad;
+    uint32_t banked_mode;
 };
 
 struct Hix2Mistral5GdpStepSplitArgs {

@@ -949,6 +949,16 @@ pub fn emitHi2V6GemmHip(allocator: std.mem.Allocator) ![]u8 {
         \\    v6_gemv_a8_cid18_soa_grouped_impl(args);
         \\}
         \\
+        \\extern "C" __global__ __launch_bounds__(128, 12)
+        \\void hix2_v6_gemv_a8_plain8_soa_m4(Hix2V5GemvA8Args args) {
+        \\    v6_gemv_a8_plain8_soa_dense_impl<4>(args);
+        \\}
+        \\
+        \\extern "C" __global__ __launch_bounds__(128, 8)
+        \\void hix2_v6_gemv_a8_plain8_soa_m8(Hix2V5GemvA8Args args) {
+        \\    v6_gemv_a8_plain8_soa_dense_impl<8>(args);
+        \\}
+        \\
         \\
     );
 

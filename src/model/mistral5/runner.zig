@@ -436,6 +436,8 @@ pub const Runner = struct {
     m5_moe_dual_ar: bool = true,
     m5_graph_mtp: bool = true,
     m5_batch_mtp: bool = true,
+    m5_plain8_gemv: bool = true,
+    m5_smalln_gemv: bool = true,
     graphs: std.ArrayList(GraphEntry) = .empty,
     host_tok_buf: [MAX_LOGIT_ROWS]u32 = @splat(0),
     steer: ?types.Mistral5SteerRuntime = null,
@@ -513,6 +515,8 @@ pub const Runner = struct {
             .m5_moe_dual_ar = util.env.isM5MoeDualArEnabled(),
             .m5_graph_mtp = util.env.isM5GraphMtpEnabled(),
             .m5_batch_mtp = util.env.isM5BatchMtpEnabled(),
+            .m5_plain8_gemv = util.env.isM5Plain8GemvEnabled(),
+            .m5_smalln_gemv = util.env.isM5SmallnGemvEnabled(),
         };
         errdefer {
             for (0..sig_cnt) |ri| {
@@ -880,7 +884,13 @@ pub const Runner = struct {
                 .k_cols = m.cols,
                 .use_slc = 1,
             };
-            if (m_tokens <= 1) {
+            const can_smalln = self.m5_smalln_gemv and
+                (m.cols >= 512) and ((m.cols & 7) == 0) and
+                ((m.va & 15) == 0) and ((x_va & 15) == 0) and
+                ((m_tokens >= 5 and m.rows <= 32) or (m_tokens >= 2 and m_tokens <= 4 and m.rows <= 4));
+            if (can_smalln) {
+                try self.submitKernel(rk, rk.k.dense_gemv_smalln, .{ m.rows, (m_tokens + 7) / 8, 1 }, .{ 512, 1, 1 }, &ga);
+            } else if (m_tokens <= 1) {
                 try self.submitKernel(rk, rk.k.dense_gemv, .{ (m.rows + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, &ga);
             } else {
                 const gx: u32 = (m.rows + 3) / 4;
@@ -962,8 +972,16 @@ pub const Runner = struct {
                         (hm.desc0.uniform_cid == 18) and
                         rk.k.v6_gemv_a8_cid18_soa_m4 != null and
                         rk.k.v6_gemv_a8_cid18_soa_m8 != null;
+                    const can_plain8_soa = self.m5_plain8_gemv and rk.is_rdna2 and v6_soa and
+                        ((hm.desc0.flags & abi.HIX2_HI2V6_FLAG_HAS_CB3) == 0) and
+                        (hm.desc0.uniform_cid == 23) and
+                        rk.k.v6_gemv_a8_plain8_soa_m4 != null and
+                        rk.k.v6_gemv_a8_plain8_soa_m8 != null;
                     if (can_cid18_soa) {
                         const kern = if (m_tokens <= 4) rk.k.v6_gemv_a8_cid18_soa_m4.? else rk.k.v6_gemv_a8_cid18_soa_m8.?;
+                        try self.submitKernel(rk, kern, .{ n_rt, 1, 1 }, .{ 128, 1, 1 }, &dv);
+                    } else if (can_plain8_soa) {
+                        const kern = if (m_tokens <= 4) rk.k.v6_gemv_a8_plain8_soa_m4.? else rk.k.v6_gemv_a8_plain8_soa_m8.?;
                         try self.submitKernel(rk, kern, .{ n_rt, 1, 1 }, .{ 128, 1, 1 }, &dv);
                     } else if (m_tokens >= 2) {
                         const m_blk: u32 = if (v6_soa) 128 else 256;
@@ -1971,7 +1989,8 @@ pub const Runner = struct {
                         if (can_split_gdp) {
                             const gi = blk0.gdp_idx;
                             var tok_off: u32 = 0;
-                            if (use_banked_gdp) {
+                            const can_batch_banked = (seqs.len > 1 and m_tokens == 2 * seqs.len) or (seqs.len == 1 and m_tokens <= 2);
+                            if (use_banked_gdp and !can_batch_banked) {
                                 for (seqs, toks_per_seq) |sl, ts| {
                                     const st = &sl.ranks[rk.rank];
                                     const sm: u32 = @intCast(ts.len);
@@ -2024,6 +2043,9 @@ pub const Runner = struct {
                                     .q_state_vas = @splat(0),
                                     .k_state_vas = @splat(0),
                                     .v_state_vas = @splat(0),
+                                    .q_state1_vas = @splat(0),
+                                    .k_state1_vas = @splat(0),
+                                    .v_state1_vas = @splat(0),
                                     .tok_offs = @splat(0),
                                     .seq_ms = @splat(0),
                                     .n_seqs = @intCast(seqs.len),
@@ -2031,7 +2053,7 @@ pub const Runner = struct {
                                     .k_channels = k_ch,
                                     .v_channels = v_ch,
                                     .update_state = 1,
-                                    .pad = 0,
+                                    .banked_mode = if (use_banked_gdp) 1 else 0,
                                 };
                                 for (seqs, toks_per_seq, 0..) |sl, ts, si| {
                                     const st = &sl.ranks[rk.rank];
@@ -2040,6 +2062,12 @@ pub const Runner = struct {
                                     cb.q_state_vas[si] = st.gdp_conv_q_banks[gi][bk];
                                     cb.k_state_vas[si] = st.gdp_conv_k_banks[gi][bk];
                                     cb.v_state_vas[si] = st.gdp_conv_v_banks[gi][bk];
+                                    if (use_banked_gdp) {
+                                        const bk1 = (bk + 1) % types.GDP_BANKS;
+                                        cb.q_state1_vas[si] = st.gdp_conv_q_banks[gi][bk1];
+                                        cb.k_state1_vas[si] = st.gdp_conv_k_banks[gi][bk1];
+                                        cb.v_state1_vas[si] = st.gdp_conv_v_banks[gi][bk1];
+                                    }
                                     cb.tok_offs[si] = tok_off;
                                     cb.seq_ms[si] = sm;
                                     tok_off += sm;

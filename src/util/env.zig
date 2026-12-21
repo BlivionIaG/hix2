@@ -93,6 +93,8 @@ pub const Names = struct {
     pub const m5_moe_dual_ar: [:0]const u8 = "HIX2_M5_MOE_DUAL_AR";
     pub const m5_graph_mtp: [:0]const u8 = "HIX2_M5_GRAPH_MTP";
     pub const m5_batch_mtp: [:0]const u8 = "HIX2_M5_BATCH_MTP";
+    pub const m5_plain8_gemv: [:0]const u8 = "HIX2_M5_PLAIN8_GEMV";
+    pub const m5_smalln_gemv: [:0]const u8 = "HIX2_M5_SMALLN_GEMV";
 
     // Standard HuggingFace & POSIX vars read alongside HIX2_*
     pub const hf_hub_offline: [:0]const u8 = "HF_HUB_OFFLINE";
@@ -158,6 +160,8 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.m5_moe_dual_ar, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Combine Shortcut MoE latent + shared_out all-reduce into a single TP collective on Mistral-5 (A/B toggle)" },
     .{ .name = Names.m5_graph_mtp, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable AQL graph capture/replay for Mistral-5 MTP draft and verify steps (A/B toggle)" },
     .{ .name = Names.m5_batch_mtp, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable batched c>=2 MTP verify/draft execution on Mistral-5 (A/B toggle)" },
+    .{ .name = Names.m5_plain8_gemv, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable HIX2-KIR plain8 SoA zero-LDS decode GEMV kernels for Mistral-5 (A/B toggle)" },
+    .{ .name = Names.m5_smalln_gemv, .subsystem = .model_mistral5, .values = "0|1", .default_value = "1", .description = "Enable small-N split-K F16 GEMV kernel on small batched Mistral-5 projections (A/B toggle)" },
 };
 
 // ---------------------------------------------------------------------------
@@ -543,6 +547,16 @@ pub fn isM5GraphMtpEnabled() bool {
 
 pub fn isM5BatchMtpEnabled() bool {
     const s = getRawSlice(Names.m5_batch_mtp) orelse return true;
+    return parseBoolZeroFalse(s);
+}
+
+pub fn isM5Plain8GemvEnabled() bool {
+    const s = getRawSlice(Names.m5_plain8_gemv) orelse return true;
+    return parseBoolZeroFalse(s);
+}
+
+pub fn isM5SmallnGemvEnabled() bool {
+    const s = getRawSlice(Names.m5_smalln_gemv) orelse return true;
     return parseBoolZeroFalse(s);
 }
 

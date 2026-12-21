@@ -2670,6 +2670,29 @@ void hix2_mistral5_gdp_conv4_silu_batch_f16(Hix2Mistral5GdpConvBatchArgs args) {
     uint16_t h0 = st[0], h1 = st[1], h2 = st[2];
     const uint32_t tok0 = args.tok_offs[seq_i];
     const uint32_t m_seq = args.seq_ms[seq_i];
+    if (args.banked_mode != 0u) {
+        const uint64_t st1_va = (kind == 0u)
+            ? args.q_state1_vas[seq_i]
+            : ((kind == 1u) ? args.k_state1_vas[seq_i] : args.v_state1_vas[seq_i]);
+        G_PTR(uint16_t) st1 = (st1_va != 0ull)
+            ? (reinterpret_cast<G_PTR(uint16_t)>(st1_va) + static_cast<uint64_t>(c) * 3u)
+            : st;
+        if (m_seq >= 1u) {
+            const uint64_t idx0 = static_cast<uint64_t>(tok0) * C + c;
+            qkv[idx0] = m5_gdp_conv4_step(w0, w1, w2, w3, h0, h1, h2, qkv[idx0]);
+            if (args.update_state != 0u) {
+                st[0] = h0; st[1] = h1; st[2] = h2;
+            }
+        }
+        if (m_seq >= 2u) {
+            const uint64_t idx1 = static_cast<uint64_t>(tok0 + 1u) * C + c;
+            qkv[idx1] = m5_gdp_conv4_step(w0, w1, w2, w3, h0, h1, h2, qkv[idx1]);
+            if (args.update_state != 0u) {
+                st1[0] = h0; st1[1] = h1; st1[2] = h2;
+            }
+        }
+        return;
+    }
     for (uint32_t t = 0u; t < m_seq; ++t) {
         const uint64_t idx = static_cast<uint64_t>(tok0 + t) * C + c;
         qkv[idx] = m5_gdp_conv4_step(w0, w1, w2, w3, h0, h1, h2, qkv[idx]);

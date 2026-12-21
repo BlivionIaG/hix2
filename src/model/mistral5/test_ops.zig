@@ -3196,9 +3196,10 @@ fn testDecodeKernelsWave1b(c: Ctx, out: anytype) !void {
             .q_io_va = q_got_d.va, .k_io_va = k_got_d.va, .v_io_va = v_got_d.va,
             .q_w_va = cw_d.va, .k_w_va = cw_d.va, .v_w_va = cw_d.va,
             .q_state_vas = @splat(0), .k_state_vas = @splat(0), .v_state_vas = @splat(0),
+            .q_state1_vas = @splat(0), .k_state1_vas = @splat(0), .v_state1_vas = @splat(0),
             .tok_offs = @splat(0), .seq_ms = @splat(0),
             .n_seqs = n_seqs, .q_channels = q_ch, .k_channels = k_ch, .v_channels = v_ch,
-            .update_state = 1, .pad = 0,
+            .update_state = 1, .banked_mode = 0,
         };
         var sb = abi.Hix2Mistral5GdpStepSplitArgs{
             .q_va = q_got_d.va, .k_va = k_got_d.va, .v_va = v_got_d.va,
@@ -3442,6 +3443,228 @@ fn testDecodeKernelsWave1b(c: Ctx, out: anytype) !void {
         try c.arena.copyOut(c.device, std.mem.sliceAsBytes(gr_r), out_ref_d);
         try c.arena.copyOut(c.device, std.mem.sliceAsBytes(gr_g), out_got_d);
         try report(out, "mistral5_cid18_soa_grouped", util.common.compareF16(gr_g, gr_r), 0.0);
+    }
+
+    // 5) Dedicated plain8_soa_{m4, m8} vs generic v6_gemv_a8_{m4, m8} (with blk_k=128)
+    if (c.k.v6_gemv_a8_plain8_soa_m4) |k_p8_m4| {
+        const k_p8_m8 = c.k.v6_gemv_a8_plain8_soa_m8.?;
+        const R: u32 = 256;
+        const K: u32 = 768;
+        const M: u32 = 8;
+        const blk_k: u32 = 128;
+        const n_rt = R / 16;
+        const n_kt = K / 16;
+        const n_bk = K / blk_k;
+        const n_tiles = n_rt * n_kt;
+        const codes = try c.allocator.alloc(u32, n_tiles * 64);
+        defer c.allocator.free(codes);
+        const toff = try c.allocator.alloc(u32, n_tiles + 1);
+        defer c.allocator.free(toff);
+        const tcid = try c.allocator.alloc(u8, n_tiles);
+        defer c.allocator.free(tcid);
+        const rscale = try c.allocator.alloc(f32, R);
+        defer c.allocator.free(rscale);
+        const bscale = try c.allocator.alloc(u16, R * n_bk);
+        defer c.allocator.free(bscale);
+        var rng: u64 = 0x9E3779B97F4A7C15;
+        for (codes) |*cw| {
+            rng = rng *% 6364136223846793005 +% 1442695040888963407;
+            cw.* = @truncate(rng >> 16);
+        }
+        for (0..n_tiles) |ti| {
+            toff[ti] = @intCast(ti * 64);
+            tcid[ti] = 23;
+        }
+        toff[n_tiles] = @intCast(n_tiles * 64);
+        @memset(rscale, 0.012);
+        for (bscale, 0..) |*bs, idx| {
+            bs.* = @bitCast(@as(f16, @floatCast(0.5 + 0.1 * @as(f32, @floatFromInt(idx % 9)))));
+        }
+        const blob = try hi2_v6.buildHi2V6Blob(c.allocator, .{
+            .num_slices = 1, .r_slice = R, .k_pad = K, .codes = codes, .tile_off = toff,
+            .tile_code_id = tcid, .row_scale = rscale, .rot_in = 128, .rot_out = 1,
+            .outer_svh = true, .blk_scale = bscale, .blk_k = blk_k,
+        });
+        defer c.allocator.free(blob);
+        const blob_d = try c.arena.allocUpload(c.device, blob, 64);
+        var descs: [1]abi.Hix2Hi2V6Desc = undefined;
+        try hi2_blob.fillV6DescsFromBlob(blob, blob_d.va, &descs);
+        const descs_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(&descs), 64);
+
+        const xi8_h = try c.allocator.alloc(i8, M * K);
+        defer c.allocator.free(xi8_h);
+        for (xi8_h, 0..) |*v, idx| v.* = @intCast(@as(i32, @intCast((idx * 23 + 11) % 200)) - 100);
+        const xsc_h = [_]f32{ 0.02, 0.03, 0.015, 0.025, 0.018, 0.022, 0.012, 0.028 };
+        const xi8_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(xi8_h), 128);
+        const xsc_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(&xsc_h), 128);
+        const out_ref_d = try c.arena.alloc(M * R * 2, 128);
+        const out_got_d = try c.arena.alloc(M * R * 2, 128);
+
+        for ([_]u32{ 1, 2, 4, 8 }) |mc| {
+            const dv = abi.Hix2V5GemvA8Args{
+                .x_i8_va = xi8_d.va, .x_sc_va = xsc_d.va, .desc_va = descs_d.va,
+                .router_ids_va = 0, .out_va = out_ref_d.va, .m_tokens = mc,
+                .out_stride = R, .expert_mod = 1, .x_src_div = 1, .out_f32 = 0, .use_slc = 1,
+            };
+            var dv_g = dv;
+            dv_g.out_va = out_got_d.va;
+            const k_ref = if (mc <= 4) c.k.v6_gemv_a8_m4.? else c.k.v6_gemv_a8_m8.?;
+            const k_got = if (mc <= 4) k_p8_m4 else k_p8_m8;
+            try launch(c, k_ref, .{ n_rt, 1, 1 }, .{ 128, 1, 1 }, dv);
+            try launch(c, k_got, .{ n_rt, 1, 1 }, .{ 128, 1, 1 }, dv_g);
+            const g_r = try c.allocator.alloc(u16, mc * R);
+            defer c.allocator.free(g_r);
+            const g_g = try c.allocator.alloc(u16, mc * R);
+            defer c.allocator.free(g_g);
+            try c.arena.copyOut(c.device, std.mem.sliceAsBytes(g_r), out_ref_d);
+            try c.arena.copyOut(c.device, std.mem.sliceAsBytes(g_g), out_got_d);
+            try report(out, if (mc == 1) "mistral5_plain8_soa_m1" else if (mc == 2) "mistral5_plain8_soa_m2" else if (mc == 4) "mistral5_plain8_soa_m4" else "mistral5_plain8_soa_m8", util.common.compareF16(g_g, g_r), 0.0);
+        }
+    }
+
+    // 6) Small-N F16 GEMV vs dense_gemv_f16 / dense_gemv_f16_m8
+    {
+        const K: u32 = 3072;
+        const max_N: u32 = 64;
+        const max_M: u32 = 8;
+        const x_h = try c.allocator.alloc(u16, max_M * K);
+        defer c.allocator.free(x_h);
+        const w_h = try c.allocator.alloc(u16, max_N * K);
+        defer c.allocator.free(w_h);
+        util.common.fillDetF16(x_h, 801, 0.2);
+        util.common.fillDetF16(w_h, 802, 0.2);
+        const x_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(x_h), 256);
+        const w_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(w_h), 256);
+        const out_ref_d = try c.arena.alloc(max_M * max_N * 2, 256);
+        const out_got_d = try c.arena.alloc(max_M * max_N * 2, 256);
+        for ([_]u32{ 4, 8, 24, 64 }) |n_rows| {
+            for ([_]u32{ 1, 2, 4, 8 }) |mc| {
+                const a_ref = abi.Hix2DenseGemvArgs{
+                    .x_va = x_d.va, .w_va = w_d.va, .out_f16_va = out_ref_d.va, .out_f32_va = 0,
+                    .m_tokens = mc, .n_rows = n_rows, .k_cols = K, .use_slc = 1,
+                };
+                var a_got = a_ref;
+                a_got.out_f16_va = out_got_d.va;
+                const k_ref = if (mc == 1) c.k.dense_gemv else c.k.dense_gemv_m8;
+                const gx_ref = if (mc == 1) (n_rows + 1) / 2 else (n_rows + 3) / 4;
+                const blk_ref: u32 = if (mc == 1) 64 else 128;
+                try launch(c, k_ref, .{ gx_ref, 1, 1 }, .{ blk_ref, 1, 1 }, a_ref);
+                try launch(c, c.k.dense_gemv_smalln, .{ n_rows, 1, 1 }, .{ 512, 1, 1 }, a_got);
+                const g_r = try c.allocator.alloc(u16, mc * n_rows);
+                defer c.allocator.free(g_r);
+                const g_g = try c.allocator.alloc(u16, mc * n_rows);
+                defer c.allocator.free(g_g);
+                try c.arena.copyOut(c.device, std.mem.sliceAsBytes(g_r), out_ref_d);
+                try c.arena.copyOut(c.device, std.mem.sliceAsBytes(g_g), out_got_d);
+                var lbuf: [48]u8 = undefined;
+                const lbl = try std.fmt.bufPrint(&lbuf, "dense_gemv_smalln_n{d}_m{d}", .{ n_rows, mc });
+                try report(out, lbl, util.common.compareF16(g_g, g_r), 2e-3);
+            }
+        }
+    }
+
+    // 7) Batched banked GDP conv4+SiLU (banked_mode=1) vs per-slot gdp_conv4_silu_banked
+    {
+        const q_ch: u32 = 768;
+        const k_ch: u32 = 2304;
+        const v_ch: u32 = 1152;
+        const n_seqs: u32 = 2;
+        const m_per_seq: u32 = 2;
+        const m_tot: u32 = n_seqs * m_per_seq;
+        const q_h = try c.allocator.alloc(u16, m_tot * q_ch);
+        defer c.allocator.free(q_h);
+        const k_h = try c.allocator.alloc(u16, m_tot * k_ch);
+        defer c.allocator.free(k_h);
+        const v_h = try c.allocator.alloc(u16, m_tot * v_ch);
+        defer c.allocator.free(v_h);
+        const cw_h = try c.allocator.alloc(u16, k_ch * 4);
+        defer c.allocator.free(cw_h);
+        util.common.fillDetF16(q_h, 901, 0.3);
+        util.common.fillDetF16(k_h, 902, 0.3);
+        util.common.fillDetF16(v_h, 903, 0.3);
+        util.common.fillDetF16(cw_h, 904, 0.25);
+        const cw_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(cw_h), 256);
+        const q_ref_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(q_h), 256);
+        const k_ref_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(k_h), 256);
+        const v_ref_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(v_h), 256);
+        const q_got_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(q_h), 256);
+        const k_got_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(k_h), 256);
+        const v_got_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(v_h), 256);
+
+        var bank_q_ref: [2][2]arena_mod.VramSlice = undefined;
+        var bank_q_got: [2][2]arena_mod.VramSlice = undefined;
+        var bank_k_ref: [2][2]arena_mod.VramSlice = undefined;
+        var bank_k_got: [2][2]arena_mod.VramSlice = undefined;
+        var bank_v_ref: [2][2]arena_mod.VramSlice = undefined;
+        var bank_v_got: [2][2]arena_mod.VramSlice = undefined;
+        for (0..n_seqs) |si| {
+            for (0..2) |bi| {
+                bank_q_ref[si][bi] = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(cw_h[0 .. q_ch * 3]), 256);
+                bank_q_got[si][bi] = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(cw_h[0 .. q_ch * 3]), 256);
+                bank_k_ref[si][bi] = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(cw_h[0 .. k_ch * 3]), 256);
+                bank_k_got[si][bi] = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(cw_h[0 .. k_ch * 3]), 256);
+                bank_v_ref[si][bi] = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(cw_h[0 .. v_ch * 3]), 256);
+                bank_v_got[si][bi] = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(cw_h[0 .. v_ch * 3]), 256);
+            }
+            const toff: u32 = @intCast(si * m_per_seq);
+            var cq_b = abi.Hix2Mistral5GdpConvBankedArgs{
+                .qkv_io_va = q_ref_d.va + @as(u64, toff) * q_ch * 2, .conv_w_va = cw_d.va,
+                .conv_state_bank_vas = @splat(0),
+                .m_tokens = m_per_seq, .channels = q_ch, .base_bank = 0, .num_banks = 2,
+            };
+            cq_b.conv_state_bank_vas[0] = bank_q_ref[si][0].va;
+            cq_b.conv_state_bank_vas[1] = bank_q_ref[si][1].va;
+            var ck_b = cq_b;
+            ck_b.qkv_io_va = k_ref_d.va + @as(u64, toff) * k_ch * 2;
+            ck_b.channels = k_ch;
+            ck_b.conv_state_bank_vas[0] = bank_k_ref[si][0].va;
+            ck_b.conv_state_bank_vas[1] = bank_k_ref[si][1].va;
+            var cv_b = cq_b;
+            cv_b.qkv_io_va = v_ref_d.va + @as(u64, toff) * v_ch * 2;
+            cv_b.channels = v_ch;
+            cv_b.conv_state_bank_vas[0] = bank_v_ref[si][0].va;
+            cv_b.conv_state_bank_vas[1] = bank_v_ref[si][1].va;
+            try launch(c, c.k.gdp_conv4_silu_banked, .{ (q_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, cq_b);
+            try launch(c, c.k.gdp_conv4_silu_banked, .{ (k_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, ck_b);
+            try launch(c, c.k.gdp_conv4_silu_banked, .{ (v_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, cv_b);
+        }
+
+        var cb = abi.Hix2Mistral5GdpConvBatchArgs{
+            .q_io_va = q_got_d.va, .k_io_va = k_got_d.va, .v_io_va = v_got_d.va,
+            .q_w_va = cw_d.va, .k_w_va = cw_d.va, .v_w_va = cw_d.va,
+            .q_state_vas = @splat(0), .k_state_vas = @splat(0), .v_state_vas = @splat(0),
+            .q_state1_vas = @splat(0), .k_state1_vas = @splat(0), .v_state1_vas = @splat(0),
+            .tok_offs = @splat(0), .seq_ms = @splat(0),
+            .n_seqs = n_seqs, .q_channels = q_ch, .k_channels = k_ch, .v_channels = v_ch,
+            .update_state = 1, .banked_mode = 1,
+        };
+        for (0..n_seqs) |si| {
+            cb.q_state_vas[si] = bank_q_got[si][0].va;
+            cb.k_state_vas[si] = bank_k_got[si][0].va;
+            cb.v_state_vas[si] = bank_v_got[si][0].va;
+            cb.q_state1_vas[si] = bank_q_got[si][1].va;
+            cb.k_state1_vas[si] = bank_k_got[si][1].va;
+            cb.v_state1_vas[si] = bank_v_got[si][1].va;
+            cb.tok_offs[si] = @intCast(si * m_per_seq);
+            cb.seq_ms[si] = m_per_seq;
+        }
+        try launch(c, c.k.gdp_conv4_silu_batch, .{ (k_ch + 255) / 256, 3, n_seqs }, .{ 256, 1, 1 }, cb);
+
+        const k_r = try c.allocator.alloc(u16, m_tot * k_ch);
+        defer c.allocator.free(k_r);
+        const k_g = try c.allocator.alloc(u16, m_tot * k_ch);
+        defer c.allocator.free(k_g);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(k_r), k_ref_d);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(k_g), k_got_d);
+        try report(out, "mistral5_gdp_conv4_batch_banked_k", util.common.compareF16(k_g, k_r), 0.0);
+
+        const st_r = try c.allocator.alloc(u16, v_ch * 3);
+        defer c.allocator.free(st_r);
+        const st_g = try c.allocator.alloc(u16, v_ch * 3);
+        defer c.allocator.free(st_g);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(st_r), bank_v_ref[1][1]);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(st_g), bank_v_got[1][1]);
+        try report(out, "mistral5_gdp_conv4_batch_banked_st1", util.common.compareF16(st_g, st_r), 0.0);
     }
 }
 
