@@ -632,6 +632,7 @@ pub const CommonServeOpts = struct {
     spill_dir: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_steps: spec.MtpStepsMode = .auto,
+    mtp_steps_explicit: bool = false,
     no_vision: bool = false,
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
@@ -1070,7 +1071,7 @@ pub fn resolveQwen4TestKvMode(
 
 pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const c = opts.common;
-    try rejectUnsupportedNoVision(c.no_vision, out);
+    try rejectMistral5OnlyServeOpts(c.no_vision, c.mtp_steps_explicit, out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: qwen4_moe serving requires --model <dir|repo|pack>\n", .{});
         return error.InvalidArgs;
@@ -1523,7 +1524,7 @@ pub const Lfm3ServeOpts = struct {
 
 pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     const c = opts.common;
-    try rejectUnsupportedNoVision(c.no_vision, out);
+    try rejectMistral5OnlyServeOpts(c.no_vision, c.mtp_steps_explicit, out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: lfm3_omni serving requires --model <dir|repo|pack>\n", .{});
         return error.InvalidArgs;
@@ -1629,9 +1630,13 @@ fn rejectQwen4OnlyServeOpts(
     return rejectNonQwen4MoeServeOpts(moe_topk, moe_token_alpha_explicit, out);
 }
 
-pub fn rejectUnsupportedNoVision(no_vision: bool, out: anytype) !void {
+pub fn rejectMistral5OnlyServeOpts(no_vision: bool, mtp_steps_explicit: bool, out: anytype) !void {
     if (no_vision) {
         try out.print("Error: --no-vision is currently supported on mistral5 only\n", .{});
+        return error.InvalidArgs;
+    }
+    if (mtp_steps_explicit) {
+        try out.print("Error: --mtp-steps is currently supported on mistral5 only\n", .{});
         return error.InvalidArgs;
     }
 }
@@ -1717,7 +1722,7 @@ fn resolveGlimmerBudget(
 
 pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
     const c = opts.common;
-    try rejectUnsupportedNoVision(c.no_vision, out);
+    try rejectMistral5OnlyServeOpts(c.no_vision, c.mtp_steps_explicit, out);
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: muse_glimmer serving requires --model <dir|repo|file>\n", .{});
@@ -2116,7 +2121,7 @@ pub const Inkling2ServeOpts = struct {
 
 pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const c = opts.common;
-    try rejectUnsupportedNoVision(c.no_vision, out);
+    try rejectMistral5OnlyServeOpts(c.no_vision, c.mtp_steps_explicit, out);
     try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
     var pack_payload_bytes: u64 = 0;
     var pack_hi2_bytes: u64 = 0;
@@ -2960,9 +2965,11 @@ test "rejectQwen4OnlyServeOpts rejects moe_topk and unsupported-model steer_file
     try std.testing.expectError(error.InvalidArgs, rejectNonQwen4MoeServeOpts(8, false, &ew));
     ew = std.Io.Writer.fixed(&err_buf);
     try std.testing.expectError(error.InvalidArgs, rejectNonQwen4MoeServeOpts(null, true, &ew));
-    try rejectUnsupportedNoVision(false, &ew);
+    try rejectMistral5OnlyServeOpts(false, false, &ew);
     ew = std.Io.Writer.fixed(&err_buf);
-    try std.testing.expectError(error.InvalidArgs, rejectUnsupportedNoVision(true, &ew));
+    try std.testing.expectError(error.InvalidArgs, rejectMistral5OnlyServeOpts(true, false, &ew));
+    ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(error.InvalidArgs, rejectMistral5OnlyServeOpts(false, true, &ew));
 }
 
 test "Qwen4EngineConfig defaults keep legacy qsa_ws retired in serve" {

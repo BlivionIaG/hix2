@@ -79,6 +79,7 @@ pub const CliConfig = struct {
     spill_dir: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_steps: spec.MtpStepsMode = .auto,
+    mtp_steps_explicit: bool = false,
     no_vision: bool = false,
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
@@ -609,6 +610,7 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
             try out.print("Error: unknown --mtp-steps '{s}' (expected auto, 1, 2, or 3)\n", .{ms_s});
             return error.InvalidArgs;
         };
+        c.mtp_steps_explicit = true;
     } else if (std.mem.eql(u8, sp.flag, "--no-vision")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.no_vision = true;
@@ -989,7 +991,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --spill-dir <dir>                 Disk spill directory (Inkling2/Qwen4; unsupported on lfm3_omni)
             \\  --speculator <auto|mtp|dflash2|dspark|solospec|none>
             \\                                    Speculative decoding mode (default: auto)
-            \\  --mtp-steps <auto|1|2|3>          MTP draft depth (auto = concurrency-adaptive K=1..3; 1/2/3 = fixed max K, default: auto)
+            \\  --mtp-steps <auto|1|2|3>          MTP draft depth on mistral5 (auto = concurrency-adaptive K=1..3; 1/2/3 = fixed max K, default: auto)
             \\  --no-vision                       Skip loading vision encoder weights and vision scratch arena (mistral5 text-only serve)
             \\  --mtp-model <dir|file>            Override/companion MTP weights (safetensors file or dir)
             \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)
@@ -1698,10 +1700,20 @@ test "applyArgs supports --speculator and --mtp-model and rejects invalid values
     {
         var c = CliConfig{};
         try std.testing.expectEqual(spec.MtpStepsMode.auto, c.mtp_steps);
+        try std.testing.expect(!c.mtp_steps_explicit);
         const argv = [_][]const u8{ "serve", "/tmp/m5.hix2pack", "--mtp-steps=2" };
         var it = SliceArgIter{ .items = &argv };
         try applyArgs(&c, &it, &disc.writer);
         try std.testing.expectEqual(spec.MtpStepsMode.k2, c.mtp_steps);
+        try std.testing.expect(c.mtp_steps_explicit);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/m5.hix2pack", "--mtp-steps", "auto" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(spec.MtpStepsMode.auto, c.mtp_steps);
+        try std.testing.expect(c.mtp_steps_explicit);
     }
     {
         var c = CliConfig{};
