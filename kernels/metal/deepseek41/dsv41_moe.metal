@@ -1,0 +1,164 @@
+// HIX2-KIR-METAL: DeepSeek-V4.1 MoE Router (sqrtsoftplus + noaux_tc), Clamped SwiGLU, Accum, and BF16 Dense LM Head
+#include "../common/hix2_metal_common.h"
+
+static inline float ds41_softplus(float x) {
+    return (x > 20.0f) ? x : log(1.0f + exp(x));
+}
+
+// Grid: (m_tokens, 1, 1), Block: (256, 1, 1) (8 SIMDgroups)
+kernel void hix2_ds41_router(
+    constant Hix2Ds41RouterArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t m = gid.x;
+    if (m >= a.m_tokens) return;
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    device const uint16_t* x = reinterpret_cast<device const uint16_t*>(a.x_va) + uint64_t(m) * a.hidden;
+    device const uint16_t* gw = reinterpret_cast<device const uint16_t*>(a.gate_w_va);
+    device const float* bias = reinterpret_cast<device const float*>(a.gate_bias_va);
+
+    threadgroup float s_score[512];
+    threadgroup float s_choice[512];
+    threadgroup float s_val[8];
+    threadgroup uint32_t s_idx[8];
+
+    // Each wave computes 1 expert per step across 32 lanes
+    for (uint32_t e = wave; e < a.n_experts; e += 8u) {
+        device const uint16_t* wr = gw + uint64_t(e) * a.hidden;
+        float dot = 0.0f;
+        for (uint32_t k = lane; k < a.hidden; k += 32u) {
+            const float wv = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(wr[k]) : hix2_h_bits2f(wr[k]);
+            dot = fma(hix2_h_bits2f(x[k]), wv, dot);
+        }
+        dot = simd_sum(dot);
+        if (lane == 0u) {
+            const float sc = (a.scoring_sqrtsoftplus != 0u)
+                ? sqrt(fmax(ds41_softplus(dot), 1.0e-30f))
+                : (1.0f / (1.0f + exp(-dot)));
+            s_score[e] = sc;
+            const float bv = (bias != nullptr) ? bias[e] : 0.0f;
+            s_choice[e] = sc + bv;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device int32_t* out_eids = reinterpret_cast<device int32_t*>(a.out_eids_va) + uint64_t(m) * a.top_k;
+    device float* out_w = reinterpret_cast<device float*>(a.out_weights_va) + uint64_t(m) * a.top_k;
+
+    float sel_sum = 0.0f;
+    for (uint32_t slot = 0u; slot < a.top_k; ++slot) {
+        float bv = -INFINITY;
+        uint32_t bi = 0xFFFFFFFFu;
+        for (uint32_t e = tid; e < a.n_experts; e += 256u) {
+            const float cv = s_choice[e];
+            if (cv > bv || (cv == bv && e < bi)) {
+                bv = cv;
+                bi = e;
+            }
+        }
+        hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
+        const uint32_t best = s_idx[0];
+        if (tid == 0u) {
+            const float w = s_score[best];
+            out_eids[slot] = int32_t(best);
+            out_w[slot] = w;
+            sel_sum += w;
+            s_choice[best] = -INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        const float mul = (a.norm_topk_prob != 0u && sel_sum > 0.0f)
+            ? (a.routed_scaling_factor / sel_sum)
+            : a.routed_scaling_factor;
+        for (uint32_t slot = 0u; slot < a.top_k; ++slot) {
+            out_w[slot] *= mul;
+        }
+    }
+}
+
+kernel void hix2_ds41_clamped_swiglu(
+    constant Hix2Ds41ClampedSwigluArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t idx = gid.x * 256u + lid.x;
+    const uint32_t total = a.n_rows * a.inter_dim;
+    if (idx >= total) return;
+    const uint32_t r = idx / a.inter_dim;
+    const uint32_t c = idx % a.inter_dim;
+    const uint32_t in_st = (a.in_stride > 0u) ? a.in_stride : a.inter_dim;
+    const uint32_t out_st = (a.out_stride > 0u) ? a.out_stride : a.inter_dim;
+
+    float g = hix2_h_bits2f(reinterpret_cast<device const uint16_t*>(a.gate_va)[uint64_t(r) * in_st + c]);
+    float u = hix2_h_bits2f(reinterpret_cast<device const uint16_t*>(a.up_va)[uint64_t(r) * in_st + c]);
+    if (a.limit > 0.0f) {
+        g = min(g, a.limit);
+        u = clamp(u, -a.limit, a.limit);
+    }
+    reinterpret_cast<device uint16_t*>(a.out_va)[uint64_t(r) * out_st + c] = hix2_f2h_bits(hix2_silu_f32(g) * u);
+}
+
+kernel void hix2_ds41_moe_accum(
+    constant Hix2Ds41MoeAccumArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t m = gid.x;
+    const uint32_t d = gid.y * 256u + lid.x;
+    if (m >= a.m_tokens || d >= a.hidden) return;
+    device const uint16_t* routed = reinterpret_cast<device const uint16_t*>(a.routed_va);
+    device const float* weights = reinterpret_cast<device const float*>(a.weights_va) + uint64_t(m) * a.top_k;
+    float acc = 0.0f;
+    for (uint32_t s = 0u; s < a.top_k; ++s) {
+        const float v = hix2_h_bits2f(routed[uint64_t(m * a.top_k + s) * a.hidden + d]);
+        acc = fma(weights[s], v, acc);
+    }
+    if (a.has_shared != 0u && a.shared_va != 0ull) {
+        acc += hix2_h_bits2f(reinterpret_cast<device const uint16_t*>(a.shared_va)[uint64_t(m) * a.hidden + d]);
+    }
+    reinterpret_cast<device uint16_t*>(a.out_va)[uint64_t(m) * a.hidden + d] = hix2_f2h_bits(acc);
+}
+
+struct Hix2Ds41Bf16GemvArgs {
+    uint64_t x_va;      /* uint16_t[M, K] (f16) */
+    uint64_t w_va;      /* uint16_t[N, K] (bf16 or f16) */
+    uint64_t out_va;    /* float[M, N] or f16[M, N] */
+    uint32_t m_tokens;
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t w_is_bf16;
+    uint32_t out_f32;
+    uint32_t pad0;
+};
+
+// Grid: (ceil(n_rows/4), m_tokens, 1), Block: (128, 1, 1) -> 4 waves, 1 row per wave
+kernel void hix2_ds41_dense_bf16_gemv(
+    constant Hix2Ds41Bf16GemvArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t wave = lid.x >> 5;
+    const uint32_t lane = lid.x & 31u;
+    const uint32_t n = gid.x * 4u + wave;
+    const uint32_t m = gid.y;
+    if (m >= a.m_tokens || n >= a.n_rows) return;
+
+    device const uint16_t* x = reinterpret_cast<device const uint16_t*>(a.x_va) + uint64_t(m) * a.k_cols;
+    device const uint16_t* w = reinterpret_cast<device const uint16_t*>(a.w_va) + uint64_t(n) * a.k_cols;
+    float acc = 0.0f;
+    for (uint32_t k = lane * 4u; k < a.k_cols; k += 128u) {
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const float xv = hix2_h_bits2f(x[k + j]);
+            const float wv = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(w[k + j]) : hix2_h_bits2f(w[k + j]);
+            acc = fma(xv, wv, acc);
+        }
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        const uint64_t o = uint64_t(m) * a.n_rows + n;
+        if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[o] = acc;
+        else reinterpret_cast<device uint16_t*>(a.out_va)[o] = hix2_f2h_bits(acc);
+    }
+}

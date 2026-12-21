@@ -122,6 +122,7 @@ pub const CliConfig = struct {
     run_test_hi2v5: bool = false,
     run_test_deepseek_mxfp: bool = false,
     run_test_deepseek_mxfp_moe: bool = false,
+    run_test_deepseek41: bool = false,
     run_test_iq4: bool = false,
     run_test_fitq: bool = false,
     run_test_real_inkling2: bool = false,
@@ -145,6 +146,7 @@ pub const CliConfig = struct {
     run_bench_qwen4_kernels: bool = false,
     run_bench_mistral5_kernels: bool = false,
     run_bench_glimmer_kernels: bool = false,
+    run_bench_deepseek41_kernels: bool = false,
     bench_profile: bool = false,
 
     // Test / bench parameters
@@ -179,8 +181,7 @@ pub const CliConfig = struct {
             self.run_test_hf or self.run_test_server or self.run_test_graphs or
             self.run_test_p2p or self.run_test_tp or self.run_test_ebpf or
             self.run_test_vpage or self.run_test_kv_offload or self.run_test_moe_offload or
-            self.run_test_hi2v5 or self.run_test_deepseek_mxfp or self.run_test_deepseek_mxfp_moe or
-            self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
+            self.run_test_hi2v5 or self.run_test_deepseek_mxfp or self.run_test_deepseek_mxfp_moe or self.run_test_deepseek41 or self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_qwen4 or self.run_test_qwen4_e2e or self.run_test_qwen4_vision or
             self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
             self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_mistral5_vision or self.run_test_glimmer or self.run_test_vektor1;
@@ -189,7 +190,7 @@ pub const CliConfig = struct {
     pub fn hasAnyBenchSuite(self: *const CliConfig) bool {
         return self.run_bench_attn or self.run_bench_decode_l3 or
             self.run_bench_sched or self.run_bench_16k1k or self.run_bench_lfm3 or
-            self.run_bench_qwen4_kernels or self.run_bench_mistral5_kernels or self.run_bench_glimmer_kernels;
+            self.run_bench_qwen4_kernels or self.run_bench_mistral5_kernels or self.run_bench_glimmer_kernels or self.run_bench_deepseek41_kernels;
     }
 
     pub fn hasGpuAction(self: *const CliConfig) bool {
@@ -199,8 +200,7 @@ pub const CliConfig = struct {
             self.run_test_server or self.run_test_graphs or self.run_test_p2p or
             self.run_test_tp or self.run_test_ebpf or self.run_test_vpage or
             self.run_test_kv_offload or self.run_test_moe_offload or
-            self.run_test_hi2v5 or self.run_test_deepseek_mxfp or self.run_test_deepseek_mxfp_moe or
-            self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
+            self.run_test_hi2v5 or self.run_test_deepseek_mxfp or self.run_test_deepseek_mxfp_moe or self.run_test_deepseek41 or self.run_test_iq4 or self.run_test_fitq or self.run_test_real_inkling2 or self.run_test_real_qwen4 or
             self.run_test_qwen4 or self.run_test_qwen4_e2e or self.run_test_qwen4_vision or
             self.run_test_qwen4_megakernel or self.run_test_qwen4_tp or
             self.run_test_lfm3 or self.run_test_mistral5 or self.run_test_mistral5_vision or self.run_test_glimmer or self.hasAnyBenchSuite();
@@ -380,7 +380,7 @@ fn isTestSuiteName(s: []const u8) bool {
         "iq4",        "fitq",        "real-inkling2",     "real-qwen4",
         "qwen4",      "qwen4-e2e",   "qwen4-vision",      "qwen4-megakernel",
         "qwen4-tp",   "lfm3",        "mistral5",          "mistral5-vision",
-        "glimmer",    "vektor1",     "deepseek-mxfp-moe",
+        "glimmer",    "vektor1",     "deepseek-mxfp-moe", "deepseek41",
     };
     for (suites) |name| {
         if (std.mem.eql(u8, s, name)) return true;
@@ -431,6 +431,8 @@ fn applyTestSuite(c: *CliConfig, name: []const u8) bool {
         c.run_test_deepseek_mxfp = true;
     } else if (std.mem.eql(u8, name, "deepseek-mxfp-moe")) {
         c.run_test_deepseek_mxfp_moe = true;
+    } else if (std.mem.eql(u8, name, "deepseek41")) {
+        c.run_test_deepseek41 = true;
     } else if (std.mem.eql(u8, name, "iq4")) {
         c.run_test_iq4 = true;
     } else if (std.mem.eql(u8, name, "fitq")) {
@@ -482,6 +484,8 @@ fn applyBenchSuite(c: *CliConfig, name: []const u8) bool {
         c.run_bench_mistral5_kernels = true;
     } else if (std.mem.eql(u8, name, "glimmer-kernels")) {
         c.run_bench_glimmer_kernels = true;
+    } else if (std.mem.eql(u8, name, "deepseek41-kernels")) {
+        c.run_bench_deepseek41_kernels = true;
     } else {
         return false;
     }
@@ -1045,7 +1049,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Suites (pass one or more):
             \\  smoke | layer0 | decode | contract | prefill | concurrency | spec | vision
             \\  loader | hf [<org/repo>] | server | graphs | p2p | tp | ebpf | vpage
-            \\  kv-offload | moe-offload | hi2v5 | deepseek-mxfp | deepseek-mxfp-moe | iq4 | fitq | real-inkling2 | real-qwen4
+            \\  kv-offload | moe-offload | hi2v5 | deepseek-mxfp | deepseek-mxfp-moe | deepseek41 | iq4 | fitq | real-inkling2 | real-qwen4
             \\  qwen4 | qwen4-e2e | qwen4-vision | qwen4-megakernel | qwen4-tp | lfm3 | vektor1
             \\
             \\Test Options (plus hardware/model flags from 'serve'):
@@ -1065,7 +1069,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Usage: hix2 bench <suite...> [options]
             \\
             \\Suites (pass one or more):
-            \\  attn | decode-l3 | sched | 16k1k | lfm3 | qwen4-kernels | mistral5-kernels | glimmer-kernels
+            \\  attn | decode-l3 | sched | 16k1k | lfm3 | qwen4-kernels | mistral5-kernels | glimmer-kernels | deepseek41-kernels
             \\
             \\Bench Options (plus hardware/model flags from 'serve'):
             \\  --iters <n>                       Timed iterations (default: 200)

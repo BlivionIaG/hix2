@@ -1,7 +1,9 @@
 #ifndef HIX2_QUANT_ABI_H
 #define HIX2_QUANT_ABI_H
 
+#ifndef __METAL_VERSION__
 #include <stdint.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -893,6 +895,8 @@ struct Hix2Mxfp8MoeArgs {
 };
 #ifdef __cplusplus
 }
+#endif
+#if defined(__cplusplus) && !defined(__METAL_VERSION__)
 
 static_assert(sizeof(struct Hix2V5GemvA8ConvSiluArgs) == 96, "Hix2V5GemvA8ConvSiluArgs size");
 static_assert(sizeof(struct Hix2MoeUniqueGroup) == 24, "Hix2MoeUniqueGroup size");

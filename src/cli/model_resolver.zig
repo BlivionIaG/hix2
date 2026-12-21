@@ -586,10 +586,7 @@ fn prepareDirPack(
     else
         try readConfigMetadataInDirOrPack(allocator, io, effective_dir, if (cache_hit) pack_path else null);
 
-    // DeepSeek-V4.1 packs are supported before its runtime is available.
-    if (cfg_info.arch == .deepseek41) return error.UnsupportedModelArchitecture;
-
-    if (!is_gguf_source and cfg_info.arch == .muse_glimmer) {
+    if (!is_gguf_source and (cfg_info.arch == .muse_glimmer or cfg_info.arch == .deepseek41)) {
         var tok_gl: ?[]u8 = if (opts.tokenizer_override) |t| try allocator.dupe(u8, t) else null;
         errdefer if (tok_gl) |tp| allocator.free(tp);
         if (tok_gl == null) {

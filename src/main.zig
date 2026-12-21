@@ -41,6 +41,7 @@ const layer0 = @import("model/inkling2/layer0.zig");
 const hi2_v5_test = @import("model/hi2_v5_test.zig");
 const deepseek_mxfp_test = @import("model/deepseek41/mxfp_test.zig");
 const deepseek_mxfp_moe_test = @import("model/deepseek41/mxfp_moe_test.zig");
+const deepseek41_test = @import("model/deepseek41/test_ops.zig");
 const iq4_test = @import("model/iq4_test.zig");
 const fitq_test = @import("model/fitq_test.zig");
 const qwen4_test = @import("model/qwen4/test_ops.zig");
@@ -935,6 +936,12 @@ pub fn main(init: std.process.Init) !void {
     if (cli.run_test_deepseek_mxfp_moe) {
         try deepseek_mxfp_moe_test.runTestDeepSeekMxfpMoe(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
+    if (cli.run_test_deepseek41) {
+        try deepseek41_test.runTestDeepSeek41(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+    }
+    if (cli.run_bench_deepseek41_kernels) {
+        try deepseek41_test.runBenchDeepSeek41Kernels(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
+    }
     if (cli.run_test_iq4) {
         try iq4_test.runTestIq4(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
     }
@@ -1175,6 +1182,7 @@ test {
     _ = @import("mem/engram_prefetch.zig");
     _ = @import("model/deepseek41/config.zig");
     _ = @import("model/deepseek41/loader.zig");
+    _ = deepseek41_test;
     _ = cli_args;
     _ = cli_suites;
     _ = cli_serve;

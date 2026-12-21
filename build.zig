@@ -1861,6 +1861,11 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step) void {
         .{ .src = "kernels/metal/lfm3/lfm3_block.metal", .stem = "lfm3_block" },
         .{ .src = "kernels/metal/lfm3/lfm3_vision.metal", .stem = "lfm3_vision" },
         .{ .src = "kernels/metal/lfm3/lfm3_audio.metal", .stem = "lfm3_audio" },
+        .{ .src = "kernels/metal/quant/hi2_v6_metal.metal", .stem = "hi2_v6" },
+        .{ .src = "kernels/metal/quant/mxfp_metal.metal", .stem = "mxfp_gemm" },
+        .{ .src = "kernels/metal/deepseek41/dsv41_mhc.metal", .stem = "dsv41_mhc" },
+        .{ .src = "kernels/metal/deepseek41/dsv41_sparse_mla.metal", .stem = "dsv41_sparse_mla" },
+        .{ .src = "kernels/metal/deepseek41/dsv41_moe.metal", .stem = "dsv41_moe" },
     };
     for (specs) |s| {
         buildMetalModule(b, s.src, s.stem, metal_step);
