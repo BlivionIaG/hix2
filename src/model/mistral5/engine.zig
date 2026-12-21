@@ -635,46 +635,51 @@ pub const Mistral5Engine = struct {
                 (wr0.prompt_tokens.len - 1) / types.KV_BLOCK_SIZE
             else
                 0;
-            var reusable_blks: u32 = 0;
+
+            try self.rn.releaseSeqBlocks(&sl.seq);
+            var matched_snap_slot: ?u32 = null;
+            var matched_snap_tokens: usize = 0;
+            var matched_blocks: usize = 0;
             if (self.radix) |*rt| {
                 if (max_usable_blks > 0) {
-                    const probe = rt.matchPrefix(wr0.prompt_tokens[0 .. max_usable_blks * types.KV_BLOCK_SIZE]);
-                    if (probe.snapshot_slot) |pss| {
-                        if (pss < self.snaps.len and self.snaps[pss].used) {
-                            reusable_blks = @intCast(probe.snapshot_tokens / types.KV_BLOCK_SIZE);
+                    const mr = try rt.bindPrefixUniform(&sl.seq.blocks, self.allocator, self.rn.uniformBlockPool(), wr0.prompt_tokens, max_usable_blks);
+                    if (mr.snapshot_slot) |ss| {
+                        if (mr.snapshot_tokens > 0 and ss < self.snaps.len and self.snaps[ss].used) {
+                            matched_snap_slot = ss;
+                            matched_snap_tokens = mr.snapshot_tokens;
+                            matched_blocks = mr.matched_blocks;
+                        } else {
+                            try self.rn.releaseSeqBlocks(&sl.seq);
                         }
+                    } else {
+                        try self.rn.releaseSeqBlocks(&sl.seq);
                     }
                 }
             }
+            const reusable_blks: u32 = @intCast(sl.seq.blocks.items.len);
             const effective_need = (need_blks -| reusable_blks) +| reserved_active_blks;
             if (self.rn.freeBlocksCount() < effective_need) {
+                // Matched prefix blocks are already ref-counted in sl.seq.blocks so eviction only frees other leaves.
                 _ = self.evictRadixLru(effective_need - self.rn.freeBlocksCount());
-                if (self.rn.freeBlocksCount() < effective_need) break;
+                if (self.rn.freeBlocksCount() < effective_need) {
+                    try self.rn.releaseSeqBlocks(&sl.seq);
+                    break;
+                }
             }
 
             const wr = self.waiting.orderedRemove(0);
             defer self.allocator.free(wr.prompt_tokens);
 
-            try self.rn.releaseSeqBlocks(&sl.seq);
             var restored_tokens: usize = 0;
-            if (self.radix) |*rt| {
-                if (max_usable_blks > 0) {
-                    const mr = try rt.bindPrefixUniform(&sl.seq.blocks, self.allocator, self.rn.uniformBlockPool(), wr.prompt_tokens, max_usable_blks);
-                    if (mr.snapshot_slot) |ss| {
-                        if (mr.snapshot_tokens > 0 and ss < self.snaps.len and self.snaps[ss].used) {
-                            self.snap_lru_clock += 1;
-                            self.snaps[ss].last_used_seq = self.snap_lru_clock;
-                            sl.seq.pos = @intCast(mr.snapshot_tokens);
-                            sl.seq.uploaded_blocks = 0;
-                            try self.rn.restoreGdpSnapshot(&sl.seq, self.snaps[ss].rank_bufs[0..self.rn.ranks.len]);
-                            restored_tokens = mr.snapshot_tokens;
-                            self.total_radix_hits += mr.matched_blocks;
-                        }
-                    }
-                }
-            }
-            if (restored_tokens == 0) {
-                try self.rn.releaseSeqBlocks(&sl.seq);
+            if (matched_snap_slot) |ss| {
+                self.snap_lru_clock += 1;
+                self.snaps[ss].last_used_seq = self.snap_lru_clock;
+                sl.seq.pos = @intCast(matched_snap_tokens);
+                sl.seq.uploaded_blocks = 0;
+                try self.rn.restoreGdpSnapshot(&sl.seq, self.snaps[ss].rank_bufs[0..self.rn.ranks.len]);
+                restored_tokens = matched_snap_tokens;
+                self.total_radix_hits += matched_blocks;
+            } else {
                 try runner_mod.resetSeqSlot(self.allocator, self.device, self.rn.ranks, &sl.seq);
             }
             try self.rn.ensureSeqBlocks(&sl.seq, min_need);
@@ -976,6 +981,15 @@ pub const Mistral5Engine = struct {
         return false;
     }
 
+    fn needDecodeBoundaryAlign(self: *const Mistral5Engine, sl: *const Slot) bool {
+        if (self.radix == null) return false;
+        if ((sl.seq.pos & 1) == 0) return false;
+        // Take one 1-token normal decode step right before a >=128-token block boundary so odd
+        // prompt lengths or prior MTP rejections re-align to even positions for all future blocks.
+        return (sl.seq.pos + 1 >= sl.last_captured_prefix_pos + 128) and
+            ((sl.seq.pos + 1) % types.KV_BLOCK_SIZE == 0);
+    }
+
     pub fn step(self: *Mistral5Engine) !bool {
         try self.admitWaiting();
 
@@ -1002,7 +1016,8 @@ pub const Mistral5Engine = struct {
                 }
             } else {
                 if (n_dec < max_batch_slots) {
-                    const dec_lookahead: u32 = if (self.active_mtp and sl.has_draft) 2 else 1;
+                    const use_mtp_step = self.active_mtp and sl.has_draft and !self.needDecodeBoundaryAlign(sl);
+                    const dec_lookahead: u32 = if (use_mtp_step) 2 else 1;
                     const need_b = extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, sl.seq.pos + dec_lookahead);
                     if (need_b > free_rem) {
                         _ = self.evictRadixLru(need_b - free_rem);
@@ -1057,6 +1072,7 @@ pub const Mistral5Engine = struct {
 
         if (n_dec > 0 and (pf_slot == null or !self.prefer_prefill)) {
             if (n_dec == 1 and self.active_mtp and dec_slots[0].has_draft and
+                !self.needDecodeBoundaryAlign(dec_slots[0]) and
                 dec_slots[0].sampling.temperature <= 0.0 and
                 dec_slots[0].processed_pos + 2 < self.cfg.max_seq_len)
             {

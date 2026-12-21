@@ -2255,6 +2255,120 @@ fn runSyntheticEngineAndTpTest(
         }
         try out.print("[PASS] mistral5_multislot_evict_reservation_{s}: evictions={d}\n", .{ tag, eng_tight.total_radix_evictions });
         try out.flush();
+
+        // 7) admitWaiting must protect matched prefix blocks before calling evictRadixLru()
+        const eng_ev = try engine_mod.Mistral5Engine.initFromPack(
+            allocator,
+            io,
+            device,
+            single_topo,
+            &single_gpu,
+            hsaco_dir,
+            mem_kind,
+            pack_path,
+            .{
+                .max_seq_len = 96,
+                .max_chunk = 32,
+                .max_active_seqs = 1,
+                .kv_mode = kv_mode,
+                .kv_pool_blocks = 4,
+                .enable_prefix_cache = true,
+                .max_snapshots = 4,
+                .use_mtp = false,
+                .enforce_zero_eager_decode = true,
+            },
+        );
+        defer eng_ev.deinit();
+
+        const runEvReq = struct {
+            fn f(
+                eng_p: *engine_mod.Mistral5Engine,
+                alloc: std.mem.Allocator,
+                toks_in: []const u32,
+                max_t: u32,
+                out_toks: ?*std.ArrayList(u32),
+            ) !usize {
+                const rid = try eng_p.enqueue(toks_in, &.{}, .{ .max_tokens = max_t, .temperature = 0.0 }, null);
+                var cached_toks: usize = 0;
+                while (try eng_p.step()) {
+                    const ds = try eng_p.takeDeltas(alloc);
+                    defer alloc.free(ds);
+                    for (ds) |d| if (d.req_id == rid) {
+                        if (out_toks) |lst| if (d.emit_text) try lst.append(alloc, d.token_id);
+                        cached_toks = d.cached_prompt_tokens;
+                    };
+                }
+                const dsf = try eng_p.takeDeltas(alloc);
+                defer alloc.free(dsf);
+                for (dsf) |d| if (d.req_id == rid) {
+                    if (out_toks) |lst| if (d.emit_text) try lst.append(alloc, d.token_id);
+                    cached_toks = d.cached_prompt_tokens;
+                };
+                return cached_toks;
+            }
+        }.f;
+
+        var p_tgt: [33]u32 = undefined;
+        var p_unrel: [17]u32 = undefined;
+        var p_reuse: [49]u32 = undefined;
+        for (0..33) |pi| p_tgt[pi] = @intCast(10 + pi);
+        for (0..17) |pi| p_unrel[pi] = @intCast(60 + pi);
+        for (0..49) |pi| p_reuse[pi] = if (pi < 32) p_tgt[pi] else @intCast(100 + pi);
+
+        _ = try runEvReq(eng_ev, allocator, &p_tgt, 1, null);
+        _ = try runEvReq(eng_ev, allocator, &p_unrel, 1, null);
+        const c_reuse = try runEvReq(eng_ev, allocator, &p_reuse, 1, null);
+        if (c_reuse != 32) {
+            try out.print("[FAIL] mistral5_admit_protect_prefix_{s}: got cached={d} want=32\n", .{ tag, c_reuse });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] mistral5_admit_protect_prefix_{s}: cached={d} evictions={d}\n", .{ tag, c_reuse, eng_ev.total_radix_evictions });
+        try out.flush();
+
+        // 8) Odd-length prompt + MTP 2-step decode must align to capture decode boundary at 144 tokens
+        const eng_align = try engine_mod.Mistral5Engine.initFromPack(
+            allocator,
+            io,
+            device,
+            single_topo,
+            &single_gpu,
+            hsaco_dir,
+            mem_kind,
+            pack_path,
+            .{
+                .max_seq_len = 256,
+                .max_chunk = 32,
+                .max_active_seqs = 1,
+                .kv_mode = kv_mode,
+                .kv_pool_blocks = 16,
+                .enable_prefix_cache = true,
+                .max_snapshots = 4,
+                .use_mtp = true,
+                .enforce_zero_eager_decode = true,
+            },
+        );
+        defer eng_align.deinit();
+
+        var p25: [25]u32 = undefined;
+        for (0..25) |pi| p25[pi] = @intCast(10 + ((pi * 13 + 5) % 210));
+        var gen_align: std.ArrayList(u32) = .empty;
+        defer gen_align.deinit(allocator);
+        const c_odd = try runEvReq(eng_align, allocator, &p25, 128, &gen_align);
+        if (c_odd != 0 or gen_align.items.len < 119) {
+            try out.print("[FAIL] mistral5_mtp_align_turn1_{s}: cached={d} gen={d}\n", .{ tag, c_odd, gen_align.items.len });
+            return error.VerificationFailed;
+        }
+        var p_turn2: [150]u32 = undefined;
+        @memcpy(p_turn2[0..25], &p25);
+        @memcpy(p_turn2[25..144], gen_align.items[0..119]);
+        for (144..150) |pi| p_turn2[pi] = @intCast(180 + (pi - 144));
+        const c_turn2 = try runEvReq(eng_align, allocator, &p_turn2, 2, null);
+        if (c_turn2 != 144) {
+            try out.print("[FAIL] mistral5_mtp_align_capture_{s}: got cached={d} want=144\n", .{ tag, c_turn2 });
+            return error.VerificationFailed;
+        }
+        try out.print("[PASS] mistral5_mtp_align_capture_{s}: turn2_cached={d}\n", .{ tag, c_turn2 });
+        try out.flush();
     }
 }
 
