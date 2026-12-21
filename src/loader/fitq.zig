@@ -2430,7 +2430,7 @@ test "FITQ §6.8 short ring 160 & ring 32 vectors (12 vectors) + all-zero invari
     try std.testing.expect(!checkPadBits(.t3p5, &.{ 0, 1, 0, 0 }, 32));
 }
 
-fn buildSignedTestFitqBytes(
+pub fn buildSignedTestFitqBytes(
     allocator: std.mem.Allocator,
     tensors_json: []const u8,
     tensor_sha256_json: []const u8,

@@ -94,6 +94,43 @@ pub fn detectSpecFormat(spec_path: []const u8) SpecFormat {
     return .safetensors_dir;
 }
 
+pub fn resolveFitqModelConfig(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    fitq_path: []const u8,
+    ff_opt: ?*const fitq.FitqFile,
+) !model_config.ModelConfig {
+    var mc: model_config.ModelConfig = blk: {
+        if (std.fs.path.dirname(fitq_path)) |dir| {
+            if (try model_config.loadFromDir(allocator, io, dir)) |mc_dir| {
+                if (mc_dir.arch != .muse_glimmer) return error.UnsupportedModelArchitecture;
+                break :blk mc_dir;
+            }
+        }
+        var opened_ff: ?fitq.FitqFile = null;
+        defer if (opened_ff) |*f| f.deinit();
+        const ff_ptr: *const fitq.FitqFile = if (ff_opt) |p| p else blk_open: {
+            opened_ff = try fitq.FitqFile.open(allocator, io, fitq_path, .{
+                .verify_signature = false,
+                .verify_weights_sha256 = false,
+                .verify_part_gaps = false,
+                .verify_tensor_sha256 = false,
+                .verify_pad_and_sign_bits = false,
+            });
+            break :blk_open &opened_ff.?;
+        };
+        if (ff_ptr.model_config_json) |cfg_json| {
+            const mc_emb = try model_config.parseConfigJson(allocator, cfg_json);
+            if (mc_emb.arch != .muse_glimmer) return error.UnsupportedModelArchitecture;
+            break :blk mc_emb;
+        }
+        break :blk model_config.defaultsForArch(.muse_glimmer);
+    };
+    mc.quant_format = .fitq;
+    mc.quant_version = 1;
+    return mc;
+}
+
 pub fn loadDirModelConfig(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) !model_config.ModelConfig {
     const mc_opt = try model_config.loadFromDir(allocator, io, dir_path);
     const mc = mc_opt orelse return model_config.defaultsForArch(.muse_glimmer);
@@ -188,11 +225,11 @@ pub fn readVramInfo(allocator: std.mem.Allocator, io: std.Io, spec_path: []const
             };
         },
         .fitq_file => {
-            var mc = if (std.fs.path.dirname(spec_path)) |dir|
-                loadDirModelConfig(allocator, io, dir) catch model_config.defaultsForArch(.muse_glimmer)
-            else
-                model_config.defaultsForArch(.muse_glimmer);
-            mc.quant_format = .fitq;
+            const mc = resolveFitqModelConfig(allocator, io, spec_path, null) catch blk_fb: {
+                var fb = model_config.defaultsForArch(.muse_glimmer);
+                fb.quant_format = .fitq;
+                break :blk_fb fb;
+            };
             const emb_bytes: u64 = @as(u64, mc.vocab_size) * mc.hidden_size * 2;
             return .{
                 .format = .fitq_file,
@@ -694,15 +731,11 @@ fn loadFromFitq(
     fitq_path: []const u8,
     host_embed_opt: ?bool,
 ) !Weights {
-    var mc = if (std.fs.path.dirname(fitq_path)) |dir|
-        loadDirModelConfig(allocator, io, dir) catch model_config.defaultsForArch(.muse_glimmer)
-    else
-        model_config.defaultsForArch(.muse_glimmer);
-    mc.quant_format = .fitq;
-
     var ff = try fitq.FitqFile.open(allocator, io, fitq_path, .{});
     var keep_ff_in_backing = false;
     errdefer if (!keep_ff_in_backing) ff.deinit();
+
+    const mc = try resolveFitqModelConfig(allocator, io, fitq_path, &ff);
 
     var backing = HostBacking{};
     errdefer backing.deinit(allocator);
@@ -1173,4 +1206,38 @@ fn loadFromGguf(
         .has_ggml = has_ggml,
         .host_backing = backing,
     };
+}
+
+test "resolveFitqModelConfig reads embedded meta.model.config when sibling config.json is absent" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var payload: [32]u8 = @splat(0);
+    var d_norm: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&payload, &d_norm, .{});
+    const tsha_json = try std.fmt.allocPrint(alloc, "{{\"model.layers.0.norm.weight\":\"{s}\"}}", .{std.fmt.bytesToHex(d_norm, .lower)});
+    defer alloc.free(tsha_json);
+    const tensors_json = "{\"model.layers.0.norm.weight\":{\"dtype\":\"F16\",\"kind\":\"exact\",\"layer\":0,\"parts\":{\"data\":[0,32]},\"role\":\"norms\",\"shape\":[16]}}";
+    const extra_meta =
+        "\"model\":{\"model_type\":\"muse_glimmer\",\"config\":{\"model_type\":\"muse_glimmer\",\"architectures\":[\"MuseGlimmerForConditionalGeneration\"],\"hidden_size\":4096,\"intermediate_size\":12288,\"num_hidden_layers\":24,\"num_attention_heads\":32,\"num_key_value_heads\":2,\"head_dim\":128,\"vocab_size\":131072,\"sliding_window\":2048}},";
+    const fitq_bytes = try fitq.buildSignedTestFitqBytes(alloc, tensors_json, tsha_json, "1.0", extra_meta, &payload);
+    defer alloc.free(fitq_bytes);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "standalone.fitq", .data = fitq_bytes });
+    const full_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/standalone.fitq", .{&tmp.sub_path});
+    defer alloc.free(full_path);
+
+    const mc = try resolveFitqModelConfig(alloc, io, full_path, null);
+    try std.testing.expectEqual(model_config.ModelArch.muse_glimmer, mc.arch);
+    try std.testing.expectEqual(@as(u32, 4096), mc.hidden_size);
+    try std.testing.expectEqual(@as(u32, 12288), mc.intermediate_size);
+    try std.testing.expectEqual(@as(u32, 24), mc.num_hidden_layers);
+    try std.testing.expectEqual(@as(u32, 131072), mc.vocab_size);
+    try std.testing.expectEqual(model_config.QuantFormat.fitq, mc.quant_format);
+
+    const vram = try readVramInfo(alloc, io, full_path);
+    try std.testing.expectEqual(@as(u32, 4096), vram.mc.hidden_size);
+    try std.testing.expectEqual(@as(u64, 131072) * 4096 * 2, vram.embed_bytes_est);
 }
