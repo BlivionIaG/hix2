@@ -1753,6 +1753,98 @@ fn runSyntheticEngineAndTpTest(
     try out.print("[PASS] mistral5_synth_{s}_engine_aql_mtp: toks0={any}\n", .{ tag, toks0.items });
     try out.flush();
 
+    // 1b) Greedy K=0 vs K=1/2/3 and --no-vision parity on zero-eager AQL graphs (incl. partial/full rollback)
+    {
+        const eng_ref = try engine_mod.Mistral5Engine.initFromPack(
+            allocator,
+            io,
+            device,
+            single_topo,
+            &single_gpu,
+            hsaco_dir,
+            mem_kind,
+            pack_path,
+            .{
+                .max_seq_len = 256,
+                .max_chunk = 32,
+                .max_active_seqs = 1,
+                .kv_mode = kv_mode,
+                .kv_pool_blocks = pool_blocks_cfg,
+                .use_mtp = false,
+                .no_vision = true,
+                .enforce_zero_eager_decode = true,
+            },
+        );
+        defer eng_ref.deinit();
+        if (eng_ref.vision != null or eng_ref.rn.ranks[0].w.vision != null or eng_ref.rn.n_gdp_banks != 1) {
+            try out.print("[FAIL] mistral5_synth_{s}_no_vision_k0: unexpected vision/banks={d}\n", .{ tag, eng_ref.rn.n_gdp_banks });
+            return error.VerificationFailed;
+        }
+        const rr = try eng_ref.enqueue(&prompt, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
+        var base_toks: std.ArrayList(u32) = .empty;
+        defer base_toks.deinit(allocator);
+        while (try eng_ref.step()) {
+            const ds = try eng_ref.takeDeltas(allocator);
+            defer allocator.free(ds);
+            for (ds) |d| if (d.req_id == rr) try base_toks.append(allocator, d.token_id);
+        }
+        const rds = try eng_ref.takeDeltas(allocator);
+        defer allocator.free(rds);
+        for (rds) |d| if (d.req_id == rr) try base_toks.append(allocator, d.token_id);
+        if (base_toks.items.len != 6) return error.VerificationFailed;
+
+        const spec_mod = @import("../../spec/spec.zig");
+        for ([_]spec_mod.MtpStepsMode{ .k1, .k2, .k3 }) |ms_mode| {
+            const eng_k = try engine_mod.Mistral5Engine.initFromPack(
+                allocator,
+                io,
+                device,
+                single_topo,
+                &single_gpu,
+                hsaco_dir,
+                mem_kind,
+                pack_path,
+                .{
+                    .max_seq_len = 256,
+                    .max_chunk = 32,
+                    .max_active_seqs = 1,
+                    .kv_mode = kv_mode,
+                    .kv_pool_blocks = pool_blocks_cfg,
+                    .use_mtp = true,
+                    .mtp_steps = ms_mode,
+                    .no_vision = true,
+                    .enforce_zero_eager_decode = true,
+                },
+            );
+            defer eng_k.deinit();
+            const want_banks: u32 = @as(u32, @intFromEnum(ms_mode)) + 1;
+            if (eng_k.rn.n_gdp_banks != want_banks) {
+                try out.print("[FAIL] mistral5_synth_{s}_mtp_{s}: banks={d} want={d}\n", .{ tag, @tagName(ms_mode), eng_k.rn.n_gdp_banks, want_banks });
+                return error.VerificationFailed;
+            }
+            const rk_id = try eng_k.enqueue(&prompt, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
+            var k_toks: std.ArrayList(u32) = .empty;
+            defer k_toks.deinit(allocator);
+            while (try eng_k.step()) {
+                const ds = try eng_k.takeDeltas(allocator);
+                defer allocator.free(ds);
+                for (ds) |d| if (d.req_id == rk_id) try k_toks.append(allocator, d.token_id);
+            }
+            const kds = try eng_k.takeDeltas(allocator);
+            defer allocator.free(kds);
+            for (kds) |d| if (d.req_id == rk_id) try k_toks.append(allocator, d.token_id);
+            if (k_toks.items.len != base_toks.items.len) return error.VerificationFailed;
+            for (base_toks.items, k_toks.items, 0..) |bt, kt, ti| {
+                if (bt != kt) {
+                    try out.print("[FAIL] mistral5_synth_{s}_mtp_{s}: tok[{d}]={d} != ref={d}\n", .{ tag, @tagName(ms_mode), ti, kt, bt });
+                    return error.VerificationFailed;
+                }
+            }
+        }
+        try out.print("[PASS] mistral5_synth_{s}_mtp_k123_no_vision_parity\n", .{tag});
+        try out.flush();
+    }
+
     // 2) TP=2 parity vs TP=1 if >= 2 GPUs initialized
     if (gpu_list.len >= 2 and topo.num_gpus >= 2) {
         var tp2_topo = topo;

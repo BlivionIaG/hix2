@@ -41,6 +41,7 @@ pub const EngineConfig = struct {
     use_mtp: bool = true,
     mtp_steps: spec.MtpStepsMode = .auto,
     mtp_max_k: u32 = 0, // optional cap (0 = auto / mc.mtp_depth)
+    no_vision: bool = false,
     mtp_swap_order: bool = true,
     enforce_zero_eager_decode: bool = false,
     weights_vram_budget: usize = 0,
@@ -237,8 +238,15 @@ pub fn estimateScratchBytes(
     return std.mem.alignForward(u64, raw, 4096);
 }
 
-fn estimateVisionScratchBytes(info: *const weights_mod.PackVramInfo) u64 {
-    if (!info.has_vision) return 0;
+pub fn effectiveWeightsBytes(info: *const weights_mod.PackVramInfo, cfg: EngineConfig) u64 {
+    if (cfg.no_vision and info.has_vision) {
+        return info.weights_bytes_per_rank -| info.vis_weights_bytes;
+    }
+    return info.weights_bytes_per_rank;
+}
+
+fn estimateVisionScratchBytes(info: *const weights_mod.PackVramInfo, cfg: EngineConfig) u64 {
+    if (cfg.no_vision or !info.has_vision) return 0;
     const vc = vision_mod.Mistral5VisionConfig.fromModelConfig(info.mc);
     // VCN permits frames up to 16384/side with <=256 MiB NV12 (<=512 MiB RGB + 16384*max_image_size*12 resize_tmp + 2*256 MiB VCN slots).
     const staging_b: u64 = 512 * 1024 * 1024 + 16384 * @as(u64, vc.max_image_size) * 3 * @sizeOf(f32) + 512 * 1024 * 1024;
@@ -253,7 +261,7 @@ pub fn estimateVramBreakdown(
     const n_banks = effectiveGdpBanks(cfg, &info.mc, info.has_mtp);
     const gdp_per = estimateGdpBytesPerSlotWithBanks(&info.mc, info.n_gdp, info.has_mtp, cfg.max_seq_len, tp_world, n_banks);
     const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
-    const vis_sc = estimateVisionScratchBytes(info);
+    const vis_sc = estimateVisionScratchBytes(info, cfg);
     const pool_blks = effectivePoolBlocks(cfg.max_seq_len, cfg.max_active_seqs, cfg.kv_pool_blocks);
     const n_dsa_all: usize = @as(usize, info.n_dsa) + @as(usize, if (info.has_mtp) 1 else 0);
     var pool_bytes: u64 = 0;
@@ -276,7 +284,7 @@ pub fn estimateVramBreakdown(
         ring_slots = @intCast(n_ring);
     }
     const kv_tot = gdp_per * @as(u64, cfg.max_active_seqs) + pool_bytes + 8 * 1024 * 1024;
-    const wb = info.weights_bytes_per_rank;
+    const wb = effectiveWeightsBytes(info, cfg);
     const sb = steerVramBytes(info, cfg);
     const kv_per_equiv = gdp_per + pool_bytes / @max(@as(u64, 1), cfg.max_active_seqs);
     return .{
@@ -305,9 +313,10 @@ pub fn computePoolBlocksForBudget(
     const n_banks = effectiveGdpBanks(cfg, &info.mc, info.has_mtp);
     const gdp_per = estimateGdpBytesPerSlotWithBanks(&info.mc, info.n_gdp, info.has_mtp, cfg.max_seq_len, tp_world, n_banks);
     const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
-    const vis_sc = estimateVisionScratchBytes(info);
+    const vis_sc = estimateVisionScratchBytes(info, cfg);
+    const wb = effectiveWeightsBytes(info, cfg);
     const sb = steerVramBytes(info, cfg);
-    const overhead = info.weights_bytes_per_rank + sc + vis_sc + gdp_per * @as(u64, cfg.max_active_seqs) + sb + 8 * 1024 * 1024;
+    const overhead = wb + sc + vis_sc + gdp_per * @as(u64, cfg.max_active_seqs) + sb + 8 * 1024 * 1024;
     if (budget_bytes <= overhead) return 0;
     const rem_pool_aligned = (budget_bytes - overhead) & ~@as(u64, 4095);
     if (rem_pool_aligned <= 65_536) return 0;
@@ -419,11 +428,10 @@ pub const MtpSlotTracker = struct {
             return @min(hard_cap, @as(u32, @intFromEnum(mode)));
         }
         const k: u32 = switch (batch_size) {
-            1 => if (alpha_ema >= 0.55) 3 else if (alpha_ema >= 0.35) 2 else if (alpha_ema >= 0.20) 1 else 0,
-            2 => if (alpha_ema >= 0.65) 3 else if (alpha_ema >= 0.45) 2 else if (alpha_ema >= 0.28) 1 else 0,
-            3 => if (alpha_ema >= 0.72) 2 else if (alpha_ema >= 0.40) 1 else 0,
-            4 => if (alpha_ema >= 0.52) 1 else 0,
-            else => if (alpha_ema >= 0.62) 1 else 0,
+            1 => if (alpha_ema >= 0.65) 3 else if (alpha_ema >= 0.25) 2 else 1,
+            2 => if (alpha_ema >= 0.75) 3 else if (alpha_ema >= 0.40) 2 else 1,
+            3 => if (alpha_ema >= 0.65) 2 else 1,
+            else => if (alpha_ema >= 0.88) 1 else 0,
         };
         return @min(hard_cap, k);
     }
@@ -462,6 +470,7 @@ pub const Mistral5Engine = struct {
     total_decode_steps: u64 = 0,
     total_requests_completed: u64 = 0,
     total_requests_cancelled: u64 = 0,
+    total_mtp_steps: u64 = 0,
     total_mtp_drafted: u64 = 0,
     total_mtp_accepted: u64 = 0,
     total_radix_hits: u64 = 0,
@@ -504,7 +513,7 @@ pub const Mistral5Engine = struct {
         else
             .auto;
 
-        var rn = try runner_mod.Runner.init(
+        var rn = try runner_mod.Runner.initEx(
             allocator,
             io,
             device,
@@ -523,6 +532,7 @@ pub const Mistral5Engine = struct {
             w_budget,
             s_budget,
             k_budget,
+            !cfg.no_vision,
         );
         errdefer rn.deinit();
         rn.n_gdp_banks = n_gdp_banks;
@@ -574,21 +584,23 @@ pub const Mistral5Engine = struct {
             .mtp_max_k = if (rn.ranks[0].w.mtp != null) mtp_max_k else 0,
             .mtp_k_mode = mtp_k_mode,
         };
-        if (rn.ranks[0].w.vision) |*vw| {
-            eng.vision = try vision_mod.Mistral5Vision.initFromWeights(
-                allocator,
-                io,
-                device,
-                eng.rn.ranks[0].dev_idx,
-                mem_kind,
-                eng.rn.ranks[0].q,
-                &eng.rn.sigs[0],
-                hsaco_dir,
-                vw,
-                eng.rn.ranks[0].w.mc.hidden_size,
-                null,
-            );
-            eng.vision_cfg = eng.vision.?.cfg;
+        if (!cfg.no_vision) {
+            if (rn.ranks[0].w.vision) |*vw| {
+                eng.vision = try vision_mod.Mistral5Vision.initFromWeights(
+                    allocator,
+                    io,
+                    device,
+                    eng.rn.ranks[0].dev_idx,
+                    mem_kind,
+                    eng.rn.ranks[0].q,
+                    &eng.rn.sigs[0],
+                    hsaco_dir,
+                    vw,
+                    eng.rn.ranks[0].w.mc.hidden_size,
+                    null,
+                );
+                eng.vision_cfg = eng.vision.?.cfg;
+            }
         }
         if (info.mc.eos_token_id) |eid| eng.eos.set(&.{eid});
         const prof_mode = prof_mod.parseProfModeEnv();
@@ -1177,6 +1189,7 @@ pub const Mistral5Engine = struct {
             p.recordStepEx(prof_mod.nowMonotonicNs() -| t0_ns, 0, 1, 0, 0, false, capture_sink.replayed, false, 0);
         }
         self.total_decode_steps += 1;
+        self.total_mtp_steps += 1;
         self.total_mtp_drafted += k;
 
         var n_acc: u32 = 0;
@@ -1314,6 +1327,7 @@ pub const Mistral5Engine = struct {
                 if (targets[row0 + n_acc] != verify_toks[i][1 + n_acc]) break;
             }
             const next_tok = targets[row0 + n_acc];
+            self.total_mtp_steps += 1;
             self.total_mtp_drafted += k_i;
             self.total_mtp_accepted += n_acc;
             sl.mtp_tracker.observe(n_acc, k_i);
@@ -2013,7 +2027,7 @@ pub const Mistral5Engine = struct {
             .kv_blocks_free = self.rn.freeBlocksCount(),
             .total_prefill_tokens_computed = self.total_prefill_tokens_computed,
             .total_decode_steps = self.total_decode_steps,
-            .total_spec_steps = self.total_mtp_drafted,
+            .total_spec_steps = self.total_mtp_steps,
             .total_spec_proposed = self.total_mtp_drafted,
             .total_spec_accepted = self.total_mtp_accepted,
             .total_requests_completed = self.total_requests_completed,
@@ -2239,18 +2253,23 @@ test "mistral5 MtpSlotTracker renewal estimator and concurrency-adaptive K selec
     t3.observe(3, 3);
     try std.testing.expect(t3.alpha_ema > 0.73);
 
-    // High acceptance (0.75): K=3 at c=1,2; K=2 at c=3; K=1 at c=4,8 (subject to max_m=16).
-    try std.testing.expectEqual(@as(u32, 3), MtpSlotTracker.selectK(.auto, 1, 3, 16, 0.75, 1024, 128));
-    try std.testing.expectEqual(@as(u32, 3), MtpSlotTracker.selectK(.auto, 2, 3, 16, 0.75, 1024, 128));
-    try std.testing.expectEqual(@as(u32, 2), MtpSlotTracker.selectK(.auto, 3, 3, 16, 0.75, 1024, 128));
-    try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.75, 1024, 128));
-    try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 8, 3, 16, 0.75, 1024, 128));
+    // High acceptance (0.80): K=3 at c=1,2; K=2 at c=3; adaptive skip at c>=4 unless >=0.88.
+    try std.testing.expectEqual(@as(u32, 3), MtpSlotTracker.selectK(.auto, 1, 3, 16, 0.80, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 3), MtpSlotTracker.selectK(.auto, 2, 3, 16, 0.80, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 2), MtpSlotTracker.selectK(.auto, 3, 3, 16, 0.80, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 0), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.80, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.90, 1024, 128));
 
-    // Moderate acceptance (0.48): adaptive K scales down and skips MTP at c=4.
-    try std.testing.expectEqual(@as(u32, 2), MtpSlotTracker.selectK(.auto, 1, 3, 16, 0.48, 1024, 128));
-    try std.testing.expectEqual(@as(u32, 2), MtpSlotTracker.selectK(.auto, 2, 3, 16, 0.48, 1024, 128));
-    try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 3, 3, 16, 0.48, 1024, 128));
-    try std.testing.expectEqual(@as(u32, 0), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.48, 1024, 128));
+    // Typical acceptance (0.50..0.60): K=2 at c=1,2; K=1 at c=3; adaptive skip at c>=4.
+    try std.testing.expectEqual(@as(u32, 2), MtpSlotTracker.selectK(.auto, 1, 3, 16, 0.55, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 2), MtpSlotTracker.selectK(.auto, 2, 3, 16, 0.55, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 3, 3, 16, 0.55, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 0), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.55, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 0), MtpSlotTracker.selectK(.auto, 8, 3, 16, 0.55, 1024, 128));
+    // Low acceptance never latches K=0 at c=1..3 so EMA can recover when acceptance rises.
+    try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 1, 3, 16, 0.10, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 2, 3, 16, 0.10, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 3, 3, 16, 0.10, 1024, 128));
 
     // Overrides, max_m guard, token room, and radix checkpoint distance bounds.
     try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.k1, 1, 3, 16, 0.90, 1024, 128));
@@ -2295,4 +2314,56 @@ test "mistral5 K=1..3 circular GDP bank rollback, radix checkpoint guard, and ba
 
     var d3_tight = [_]u32{ 3, 3, 3 };
     try std.testing.expect(!Mistral5Engine.trimBatchMtpDraftCounts(&d3_tight, 4));
+}
+
+test "mistral5 --no-vision drops ViT weights and vision scratch from VRAM budget" {
+    var mc = std.mem.zeroes(model_config.ModelConfig);
+    mc.arch = .mistral5;
+    mc.hidden_size = 3072;
+    mc.num_hidden_layers = 44;
+    mc.head_dim = 256;
+    mc.wide_residual_streams = 3;
+    mc.gdp_n_qk_heads = 24;
+    mc.gdp_n_v_heads = 24;
+    mc.gdp_qk_head_dim = 128;
+    mc.gdp_v_head_dim = 64;
+    mc.gdp_conv_kernel_size = 4;
+    mc.dsa_head_dim = 128;
+    mc.n_routed_experts = 512;
+    mc.num_experts_per_tok = 10;
+    mc.vis_hidden_size = 1024;
+    mc.vis_intermediate_size = 4096;
+    mc.vis_num_hidden_layers = 24;
+    mc.vis_num_attention_heads = 16;
+    mc.vis_patch_size = 14;
+    mc.vis_spatial_merge_size = 2;
+    mc.vis_image_size = 1540;
+
+    const vis_w_b: u64 = 800 * 1024 * 1024;
+    const info = weights_mod.PackVramInfo{
+        .mc = mc,
+        .quant_mode = .hi2_v6,
+        .n_gdp = 19,
+        .n_dsa = 7,
+        .has_mtp = true,
+        .has_vision = true,
+        .weights_bytes_per_rank = 18 * 1024 * 1024 * 1024,
+        .vis_weights_bytes = vis_w_b,
+    };
+
+    const cfg_vis = EngineConfig{ .max_seq_len = 262_144, .max_active_seqs = 4, .kv_mode = .int8_per32, .kv_resident_tokens = 0 };
+    const cfg_novis = EngineConfig{ .max_seq_len = 262_144, .max_active_seqs = 4, .kv_mode = .int8_per32, .kv_resident_tokens = 0, .no_vision = true };
+
+    const br_vis = estimateVramBreakdown(&info, cfg_vis, 2);
+    const br_novis = estimateVramBreakdown(&info, cfg_novis, 2);
+    try std.testing.expect(br_vis.vision_scratch_bytes > 1024 * 1024 * 1024);
+    try std.testing.expectEqual(@as(u64, 0), br_novis.vision_scratch_bytes);
+    try std.testing.expectEqual(br_vis.weights_bytes - vis_w_b, br_novis.weights_bytes);
+    try std.testing.expectEqual(br_vis.total_bytes - vis_w_b - br_vis.vision_scratch_bytes, br_novis.total_bytes);
+
+    const tight_budget = br_vis.weights_bytes + br_vis.scratch_bytes + br_vis.vision_scratch_bytes +
+        br_vis.gdp_per_slot_bytes * @as(u64, cfg_vis.max_active_seqs) + 128 * 1024 * 1024;
+    const blks_vis = computePoolBlocksForBudget(&info, cfg_vis, 2, tight_budget);
+    const blks_novis = computePoolBlocksForBudget(&info, cfg_novis, 2, tight_budget);
+    try std.testing.expect(blks_novis > blks_vis);
 }

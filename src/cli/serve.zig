@@ -632,6 +632,7 @@ pub const CommonServeOpts = struct {
     spill_dir: ?[]const u8 = null,
     speculator_mode: spec.SpeculatorMode = .auto,
     mtp_steps: spec.MtpStepsMode = .auto,
+    no_vision: bool = false,
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
     solospec_adapter_spec: ?[]const u8 = null,
@@ -1952,6 +1953,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         .kv_resident_tokens = if (c.kv_resident_tokens > 0) c.kv_resident_tokens else if (c.kv_host_tokens > 0) auto_resident_default else 0,
         .use_mtp = want_mtp,
         .mtp_steps = c.mtp_steps,
+        .no_vision = c.no_vision,
         .mtp_swap_order = mtp_swap_order,
         .enforce_zero_eager_decode = true,
     };
