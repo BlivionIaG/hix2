@@ -81,6 +81,7 @@ pub const CliConfig = struct {
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
     solospec_adapter_spec: ?[]const u8 = null,
+    no_vision: bool = false,
     prof_mode: prof_mod.ProfMode = .off,
     // Opt-in default (.off) guarantees zero allocation, disk I/O, or probe overhead
     // unless enabled via --autotune <calibrate|bandit> or HIX2_AUTOTUNE.
@@ -278,7 +279,7 @@ fn isKnownOption(s: []const u8) bool {
         "--max-active-seqs",  "--kv-cache",                  "--moe-act",
         "--kv-resident",      "--kv-host-tokens",            "--gpu-memory-utilization",
         "--ram-budget-mb",    "--moe-offload-pct",           "--spill-dir",                 "--speculator",
-        "--mtp-model",        "--dflash2-model",             "--solospec-adapter",          "--prune-safetensors",
+        "--mtp-model",        "--dflash2-model",             "--solospec-adapter",          "--no-vision",                 "--prune-safetensors",
         "--iters",            "--ref",                       "--prefill-len",
         "--prefill-chunk",    "--golden-dir",                "--vision-golden-dir",
         "--video-golden-dir", "--audio-golden-dir",          "--speech-golden-dir",
@@ -606,6 +607,9 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.dflash2_model_spec = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--solospec-adapter")) {
         c.solospec_adapter_spec = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--no-vision")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.no_vision = true;
     } else if (std.mem.eql(u8, sp.flag, "--profile")) {
         const pm_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.prof_mode = prof_mod.parseProfModeStr(pm_s) orelse {
@@ -981,6 +985,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)
             \\  --host-embed / --no-host-embed    Force Muse-Glimmer embeddings in host RAM vs VRAM
             \\  --solospec-adapter <dir>          NVIDIA SoloSpec LoRA adapter bundle dir (NVlabs/SoloSpec)
+            \\  --no-vision                       Skip loading vision encoder weights and vision scratch arena (text-only serve)
             \\  --profile <off|step|phase|full>   Opt-in eBPF/AQL profiler + /debug/profile (default: off)
         ++ "\n" ++ AUTOTUNE_HELP_LINES ++
             \\
@@ -1678,6 +1683,20 @@ test "applyArgs supports --speculator and --mtp-model and rejects invalid values
     {
         var c = CliConfig{};
         const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--speculator", "bogus" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
+    }
+    {
+        var c = CliConfig{};
+        try std.testing.expect(!c.no_vision);
+        const argv = [_][]const u8{ "serve", "/tmp/m5.hix2pack", "--no-vision" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expect(c.no_vision);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/m5.hix2pack", "--no-vision=1" };
         var it = SliceArgIter{ .items = &argv };
         try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
     }

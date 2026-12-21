@@ -634,6 +634,7 @@ pub const CommonServeOpts = struct {
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
     solospec_adapter_spec: ?[]const u8 = null,
+    no_vision: bool = false,
     serve_host: []const u8,
     serve_port: u16,
     run_test_server: bool,
@@ -1098,7 +1099,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const want_q4_solospec: bool = (c.speculator_mode == .solospec) or (c.speculator_mode == .auto and c.solospec_adapter_spec != null);
     const want_q4_df2: bool = (c.speculator_mode == .dflash2);
     const df2_spec_path: ?[]const u8 = c.dflash2_model_spec orelse c.mtp_model_spec;
-    var pack_info = try qwen4_runner.weights.readPackVramInfo(c.allocator, pfp, c.tp_world);
+    var pack_info = try qwen4_runner.weights.readPackVramInfoEx(c.allocator, pfp, c.tp_world, c.no_vision);
     pack_info.mc.moe_topk_override = c.moe_topk;
     pack_info.mc.moe_token_alpha = c.moe_token_alpha;
     pack_info.mc.validateMoeTopkOverride() catch {
@@ -1438,6 +1439,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
         .moe_lookahead = true,
         .moe_cpu_cold = if (std.c.getenv("HIX2_MOE_CPU_COLD")) |raw| !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0") else true,
+        .no_vision = c.no_vision,
         .enable_graphs = true,
         .enforce_zero_eager_decode = true,
         .enable_megakernel = true,
@@ -1543,6 +1545,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         .max_chunk = 256,
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, lfm3_engine.max_batch_slots),
         .served_model_name = c.served_model_name,
+        .vision = !c.no_vision,
         .enforce_zero_eager_decode = true,
         .steer_file = c.steer_file,
         .steer_alpha = c.steer_alpha,
@@ -1896,7 +1899,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         try out.print("Error: --speculator {s} is not supported for mistral5 (use auto, mtp, or none)\n", .{@tagName(c.speculator_mode)});
         return error.UnsupportedSpeculator;
     }
-    const info = try mistral5_weights.readPackVramInfo(c.allocator, pfp, c.tp_world);
+    const info = try mistral5_weights.readPackVramInfoEx(c.allocator, pfp, c.tp_world, c.no_vision);
     const want_mtp: bool = (c.speculator_mode == .auto or c.speculator_mode == .mtp) and info.has_mtp;
     if (c.speculator_mode == .mtp and !info.has_mtp) {
         try out.print("Error: --speculator mtp requested but pack has no mtp.* entries\n", .{});
@@ -1951,6 +1954,7 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
         .kv_resident_tokens = if (c.kv_resident_tokens > 0) c.kv_resident_tokens else if (c.kv_host_tokens > 0) auto_resident_default else 0,
         .use_mtp = want_mtp,
         .mtp_swap_order = mtp_swap_order,
+        .no_vision = c.no_vision,
         .enforce_zero_eager_decode = true,
     };
 
@@ -2102,6 +2106,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
     var pack_payload_bytes: u64 = 0;
+    var pack_vis_bytes: u64 = 0;
     var pack_hi2_bytes: u64 = 0;
     var pack_dense_i8_bytes: u64 = 0;
     var pack_has_dspark = false;
@@ -2113,6 +2118,9 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         pack_has_dspark = (stream.header.meta.flags & 2) != 0;
         pack_is_single_copy = (stream.header.meta.flags & hix2pack.PACK_FLAG_SINGLE_COPY_MOE) != 0;
         for (stream.entries) |ent| {
+            if (std.mem.startsWith(u8, ent.name, "vis.")) {
+                pack_vis_bytes += ent.byte_len;
+            }
             if (std.mem.endsWith(u8, ent.name, ".hi2blob")) {
                 pack_hi2_bytes += ent.byte_len;
             } else if (!std.mem.startsWith(u8, ent.name, "vis.") and !std.mem.startsWith(u8, ent.name, "mtp.")) {
@@ -2144,6 +2152,10 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
             }
         }
     }
+    if (c.no_vision) {
+        pack_payload_bytes -|= pack_vis_bytes;
+    }
+    const vis_cells_budget: ?usize = if (c.no_vision) 0 else null;
     const active_gpus = @min(@as(usize, c.topo.num_gpus), c.topo.gpus.len);
     var min_vram_bytes: u64 = if (active_gpus > 0) c.topo.gpus[0].vram_bytes else 0;
     for (c.topo.gpus[0..active_gpus]) |g| {
@@ -2167,7 +2179,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         0;
     const full_weights_per_rank = (effective_full_pack + w64 - 1) / w64 + dense_est;
     const offloaded_per_rank = ((pack_payload_bytes -| pack_hi2_bytes) + w64 - 1) / w64 + dense_est;
-    const min_runtime_and_kv: u64 = computeInkling2RuntimeHeadroom(c.active_model_cfg, opts.kv_cache_mode, c.tp_world, c.max_active_seqs, null) + 256 * 1024 * 1024;
+    const min_runtime_and_kv: u64 = computeInkling2RuntimeHeadroom(c.active_model_cfg, opts.kv_cache_mode, c.tp_world, c.max_active_seqs, vis_cells_budget) + 256 * 1024 * 1024;
     if (c.ram_budget_mb > 0 and c.ram_budget_mb < c.tp_world) {
         try out.print("Error: --ram-budget-mb ({d}) must be >= TP world size ({d})\n", .{ c.ram_budget_mb, c.tp_world });
         return error.InvalidArgs;
@@ -2263,7 +2275,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const ink_full_visits: u64 = @max(@as(u64, 1), @as(u64, ink_mc.fullAttnVisits()));
     const ink_kv_bytes: u64 = @as(u64, sizing.blocks_per_visit) * ink_full_visits *
         @as(u64, kv_conv_pager.bytesPerBlock(opts.kv_cache_mode, @intCast(ink_nkv_loc), ink_mc.head_dim, kv_conv_pager.BLOCK_SIZE));
-    const ink_rem_vram: u64 = avail_budget -| (ink_weights_active + ink_kv_bytes + computeInkling2RuntimeHeadroom(ink_mc, opts.kv_cache_mode, c.tp_world, c.max_active_seqs, null));
+    const ink_rem_vram: u64 = avail_budget -| (ink_weights_active + ink_kv_bytes + computeInkling2RuntimeHeadroom(ink_mc, opts.kv_cache_mode, c.tp_world, c.max_active_seqs, vis_cells_budget));
     const ink_inter_loc: u64 = @max(@as(u64, 1), @as(u64, ink_mc.intermediate_size) / w64);
     const ink_per_tok_scratch: u64 = @as(u64, ink_mc.hidden_size) * 16 +
         @as(u64, ink_mc.num_experts_per_tok) * (ink_inter_loc * 4 + @as(u64, ink_mc.hidden_size) * 4) +
@@ -2297,6 +2309,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .moe_offload_ram_mb = offload_plan.moe_offload_ram_mb,
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
         .moe_lookahead = true,
+        .no_vision = c.no_vision,
         .image_token_id = resolved_image_tok_id,
     };
     var eng = if (c.tp_world > 1)

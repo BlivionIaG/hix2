@@ -11,6 +11,7 @@ const ngram = @import("ngram.zig");
 const types = @import("types.zig");
 const weights = @import("weights.zig");
 const KvPagerMod = @import("../../mem/kv_pager.zig");
+const expert_pager = @import("../../mem/expert_pager.zig");
 const qsa_kvstream_mod = @import("qsa_kvstream.zig");
 const qsa_ws = @import("qsa_ws.zig");
 const dense_gemm = @import("../dense_gemm.zig");
@@ -265,6 +266,7 @@ fn submitDenseExWithMode(
         _ = try submitDenseExSplitK(self, rk, m_tokens, k_cols, &seg, null, opts);
         return;
     }
+    const weight_bytes: u64 = @as(u64, n_rows) * @as(u64, k_cols) * 2;
     const args = abi.Hix2DenseGemvArgs{
         .x_va = x_va,
         .w_va = w_va,
@@ -273,9 +275,10 @@ fn submitDenseExWithMode(
         .m_tokens = m_tokens,
         .n_rows = n_rows,
         .k_cols = k_cols,
-        .use_slc = 0,
+        .use_slc = if (m_tokens <= 1 and weight_bytes > 4 * 1024 * 1024) 1 else 0,
     };
-    if (m_tokens >= 2 and n_rows >= 4) {
+    if (m_tokens == 0 or n_rows == 0) return;
+    if ((m_tokens <= 1 and n_rows >= 512) or (m_tokens >= 2 and n_rows >= 4)) {
         const gx: u32 = (n_rows + 3) / 4;
         const gy: u32 = (m_tokens + 7) / 8;
         try self.device.submitKernelEx(rk.q, rk.k.dense_gemv_m8, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
@@ -481,7 +484,7 @@ fn submitGgmlMoeMatmul(
                 .expert_mod = expert_mod,
                 .x_src_div = x_src_div,
                 .out_f32 = 0,
-                .use_slc = 1,
+                .use_slc = if (pairs <= 1) 1 else 0,
             };
             try self.device.submitKernelEx(
                 rk.q,
@@ -505,7 +508,7 @@ fn submitGgmlMoeMatmul(
                 .out_va = out_va,
                 .out_stride = out_stride,
                 .out_f32 = 0,
-                .use_slc = 1,
+                .use_slc = 0,
                 .x_is_pid = if (x_src_div == 1) 1 else 0,
             };
             try self.device.submitKernelEx(
@@ -623,7 +626,7 @@ fn submitFitqMoeMatmul(
                     .expert_mod = expert_mod,
                     .x_src_div = x_src_div,
                     .out_f32 = 0,
-                    .use_slc = 1,
+                    .use_slc = if (pairs <= 1) 1 else 0,
                 };
                 try self.device.submitKernelEx(
                     rk.q,
@@ -647,7 +650,7 @@ fn submitFitqMoeMatmul(
                     .out_va = out_va,
                     .out_stride = out_stride,
                     .out_f32 = 0,
-                    .use_slc = 1,
+                    .use_slc = 0,
                     .x_is_pid = if (x_src_div == 1) 1 else 0,
                 };
                 try self.device.submitKernelEx(
@@ -913,7 +916,7 @@ pub fn submitV5DenseMatmulGroup(
                     .expert_mod = 1,
                     .x_src_div = 1,
                     .out_f32 = @intFromBool(op.out_f32),
-                    .use_slc = 1,
+                    .use_slc = if (m_tokens <= 1 and @as(u64, gd0.r_total) * gd0.k_cols > 8 * 1024 * 1024) 1 else 0,
                 };
                 try self.device.submitKernelEx(
                     rk.q,
@@ -978,7 +981,7 @@ pub fn submitV5DenseMatmulGroup(
                     .expert_mod = 1,
                     .x_src_div = 1,
                     .out_f32 = @intFromBool(op.out_f32),
-                    .use_slc = 1,
+                    .use_slc = if (m_tokens <= 1 and @as(u64, fd0.r_total) * fd0.k_cols > 8 * 1024 * 1024) 1 else 0,
                 };
                 try self.device.submitKernelEx(
                     rk.q,
@@ -4280,7 +4283,7 @@ pub fn submitLayerGdn(
             .out_stride = c_gdn,
             .kernel_size = mc.linear_conv_kernel_dim,
             .update_state = 1,
-            .use_slc = 1,
+            .use_slc = if (m_tot <= 1) 1 else 0,
             .batched_slots = batched_slots,
         };
         const use_m8_conv = (m_tot > 4 and conv_vb == null and items.len == 1);
@@ -5493,38 +5496,27 @@ pub fn submitLayerQsa(
     }
 }
 
-fn tryAddTokenExperts(
-    tok_rids: []const u32,
-    slot_budget: usize,
-    seen_bits: *[16]u64,
-    uniq_eids: []u32,
-    sub_uniq: *usize,
-) bool {
-    const start_uniq = sub_uniq.*;
-    for (tok_rids) |eid| {
-        if (eid < 1024) {
-            const w = eid >> 6;
-            const mask = @as(u64, 1) << @as(u6, @intCast(eid & 63));
-            if ((seen_bits[w] & mask) != 0) continue;
-            if (sub_uniq.* >= slot_budget or sub_uniq.* >= uniq_eids.len) {
-                for (uniq_eids[start_uniq..sub_uniq.*]) |ue| {
-                    seen_bits[ue >> 6] &= ~(@as(u64, 1) << @as(u6, @intCast(ue & 63)));
-                }
-                sub_uniq.* = start_uniq;
-                return false;
-            }
-            seen_bits[w] |= mask;
-        } else {
-            if (std.mem.indexOfScalar(u32, uniq_eids[0..sub_uniq.*], eid) != null) continue;
-            if (sub_uniq.* >= slot_budget or sub_uniq.* >= uniq_eids.len) {
-                sub_uniq.* = start_uniq;
-                return false;
-            }
-        }
-        uniq_eids[sub_uniq.*] = eid;
-        sub_uniq.* += 1;
+fn submitQwen4ExpertWave(
+    self: anytype,
+    rk: Qwen4RankView,
+    lw: *const types.LayerWeights,
+    l: usize,
+    m_tot: u32,
+    pairs: u32,
+    wave_eids: []const u32,
+    wave_rids: []const u32,
+    sh_state: ?*SharedStage,
+    use_early_fwht: bool,
+    wait_after: bool,
+) !void {
+    var ep_r = &(rk.w.expert_pager.?);
+    try ep_r.prepareLayerExpertsEx(l, wave_eids, rk.q, true);
+    try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(wave_rids));
+    try submitRoutedMoe(self, rk, lw, rk.scratch.blk_in.va, rk.scratch.rids.va, rk.scratch.r_out.va, m_tot, pairs, sh_state, use_early_fwht, false);
+    if (wait_after) {
+        try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+        try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
     }
-    return true;
 }
 
 fn markRank0Phase(
@@ -6505,44 +6497,115 @@ fn finishLayerMoePostRouter(
             // Hybrid step already launched GPU resident experts and staged CPU cold outputs into r_out.
         },
         .need_sub_batches => {
-            const slot_budget = self.w.expert_pager.?.layerVramSlots(l);
-            var seen_bits: [16]u64 = @splat(0);
-            var t_start: usize = 0;
-            while (t_start < m_tot) {
-                @memset(&seen_bits, 0);
-                var sub_uniq: usize = 0;
-                var t_end: usize = t_start;
-                while (t_end < m_tot) {
-                    const tok_rids = self.host_rids[t_end * top_k ..][0..top_k];
-                    if (!tryAddTokenExperts(tok_rids, slot_budget, &seen_bits, self.host_uniq_eids, &sub_uniq)) break;
-                    t_end += 1;
-                }
-                if (t_end == t_start) {
-                    // Should never happen because min_slots_per_layer >= top_k.
-                    return error.OutOfMemory;
-                }
-
-                const sub_m: u32 = @intCast(t_end - t_start);
-                const sub_pairs: u32 = sub_m * top_k;
-                const more_batches = (t_end < m_tot);
+            const pairs_usize: usize = @intCast(pairs);
+            const is_ep_q = self.rankAt(0).w.sh.moe_ep;
+            if (is_ep_q and w > 1) {
                 for (0..w) |r| {
                     const rk = self.rankAt(r);
                     const lw = &rk.w.layers[l];
-                    var ep_r = &(rk.w.expert_pager.?);
-                    try ep_r.prepareLayerExpertsEx(l, self.host_uniq_eids[0..sub_uniq], rk.q, true);
-                    const blk_sub_va = rk.scratch.blk_in.va + @as(u64, t_start) * H * 2;
-                    const rids_sub_va = rk.scratch.rids.va + @as(u64, t_start) * top_k * 4;
-                    const rout_sub_va = rk.scratch.r_out.va + @as(u64, t_start) * top_k * H * 2;
-                    try submitRoutedMoe(self, rk, lw, blk_sub_va, rids_sub_va, rout_sub_va, sub_m, sub_pairs, null, false, false);
-                    if (more_batches) try self.device.submitBarrier(rk.q, &.{}, rk.sig);
-                }
-                if (more_batches) {
-                    for (0..w) |r| {
-                        const rk = self.rankAt(r);
-                        try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                    const ep_r = &(rk.w.expert_pager.?);
+                    const slot_budget = ep_r.layerVramSlots(l);
+                    const plan = expert_pager.planResidentFirstWaves(
+                        ep_r,
+                        l,
+                        self.host_rids[0..pairs_usize],
+                        n_exp,
+                        rk.w.sh.moe_ep_world,
+                        rk.w.sh.moe_ep_rank,
+                        self.host_uniq_eids,
+                    );
+                    var w_start: usize = 0;
+                    var wave_idx: usize = 0;
+                    while (w_start < plan.uniq_n) {
+                        const w_end = @min(plan.uniq_n, w_start + slot_budget);
+                        const active_n = expert_pager.buildWaveRids(
+                            self.host_rids[0..pairs_usize],
+                            self.host_wave_rids[0..pairs_usize],
+                            self.host_uniq_eids[w_start..w_end],
+                            n_exp,
+                            rk.w.sh.moe_ep_world,
+                            rk.w.sh.moe_ep_rank,
+                        );
+                        if (active_n > 0) {
+                            const more_waves = (w_end < plan.uniq_n);
+                            try submitQwen4ExpertWave(
+                                self,
+                                rk,
+                                lw,
+                                l,
+                                m_tot,
+                                pairs,
+                                self.host_uniq_eids[w_start..w_end],
+                                self.host_wave_rids[0..pairs_usize],
+                                if (wave_idx == 0) &state.sh_states[r] else null,
+                                (wave_idx == 0) and state.early_fwht_w13[r],
+                                true,
+                            );
+                            _ = more_waves;
+                            wave_idx += 1;
+                        }
+                        w_start = w_end;
                     }
+                    // Restore unmasked router IDs on EP ranks so moe_combine_ep reads all local experts.
+                    try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(self.host_rids[0..pairs_usize]));
                 }
-                t_start = t_end;
+            } else {
+                const ep0 = &(self.w.expert_pager.?);
+                const slot_budget = ep0.layerVramSlots(l);
+                const plan = expert_pager.planResidentFirstWaves(
+                    ep0,
+                    l,
+                    self.host_rids[0..pairs_usize],
+                    n_exp,
+                    1,
+                    0,
+                    self.host_uniq_eids,
+                );
+                var w_start: usize = 0;
+                var wave_idx: usize = 0;
+                while (w_start < plan.uniq_n) {
+                    const w_end = @min(plan.uniq_n, w_start + slot_budget);
+                    const active_n = expert_pager.buildWaveRids(
+                        self.host_rids[0..pairs_usize],
+                        self.host_wave_rids[0..pairs_usize],
+                        self.host_uniq_eids[w_start..w_end],
+                        n_exp,
+                        1,
+                        0,
+                    );
+                    if (active_n > 0) {
+                        const more_waves = (w_end < plan.uniq_n);
+                        for (0..w) |r| {
+                            const rk = self.rankAt(r);
+                            const lw = &rk.w.layers[l];
+                            var ep_r = &(rk.w.expert_pager.?);
+                            try ep_r.prepareLayerExpertsEx(l, self.host_uniq_eids[w_start..w_end], rk.q, true);
+                            try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(self.host_wave_rids[0..pairs_usize]));
+                            try submitRoutedMoe(
+                                self,
+                                rk,
+                                lw,
+                                rk.scratch.blk_in.va,
+                                rk.scratch.rids.va,
+                                rk.scratch.r_out.va,
+                                m_tot,
+                                pairs,
+                                if (wave_idx == 0) &state.sh_states[r] else null,
+                                (wave_idx == 0) and state.early_fwht_w13[r],
+                                false,
+                            );
+                            if (more_waves) try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                        }
+                        if (more_waves) {
+                            for (0..w) |r| {
+                                const rk = self.rankAt(r);
+                                try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                            }
+                        }
+                        wave_idx += 1;
+                    }
+                    w_start = w_end;
+                }
             }
             for (0..w) |r| {
                 const rk = self.rankAt(r);

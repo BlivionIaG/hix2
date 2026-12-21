@@ -84,6 +84,15 @@ pub fn readPackVramInfo(
     pack_path: []const u8,
     tp_world: u32,
 ) !PackVramInfo {
+    return readPackVramInfoEx(allocator, pack_path, tp_world, false);
+}
+
+pub fn readPackVramInfoEx(
+    allocator: std.mem.Allocator,
+    pack_path: []const u8,
+    tp_world: u32,
+    no_vision: bool,
+) !PackVramInfo {
     if (std.mem.endsWith(u8, pack_path, ".fitq")) {
         return try fitq_loader.readFitqVramInfo(allocator, pack_path, tp_world);
     }
@@ -95,7 +104,7 @@ pub fn readPackVramInfo(
     try validateQwen4LoadInvariants(&mc);
     const w: u32 = @max(@as(u32, 1), tp_world);
     const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
-    const vis_bytes = visionVramBytes(&mc, stream.getEntry("vis.patch_w") != null);
+    const vis_bytes = visionVramBytes(&mc, !no_vision and stream.getEntry("vis.patch_w") != null);
     const hc_i8_bytes = computeHcI8Overhead(&mc, sh);
     const min_moe_pool_per_slot_bytes: u64 = if (w == 1 and mc.quant_format == .hi2_v5_0 and mc.n_routed_experts > 0) blk_min: {
         if (try Qwen4Weights.measureStreamedV5PageBytesFromStream(
@@ -270,6 +279,19 @@ pub fn estimateServingVramFromPackTp(
     kv_mode: KvPagerMod.KvCacheMode,
     tp_world: u32,
 ) !types.Qwen4VramEstimate {
+    return estimateServingVramFromPackTpEx(allocator, pack_path, max_seq, max_chunk, moe_offload_vram_mb, kv_mode, tp_world, false);
+}
+
+pub fn estimateServingVramFromPackTpEx(
+    allocator: std.mem.Allocator,
+    pack_path: []const u8,
+    max_seq: u32,
+    max_chunk: u32,
+    moe_offload_vram_mb: usize,
+    kv_mode: KvPagerMod.KvCacheMode,
+    tp_world: u32,
+    no_vision: bool,
+) !types.Qwen4VramEstimate {
     if (std.mem.endsWith(u8, pack_path, ".fitq")) {
         return try fitq_loader.estimateServingVramFromFitqTp(
             allocator,
@@ -291,7 +313,7 @@ pub fn estimateServingVramFromPackTp(
     const w: u32 = @max(@as(u32, 1), tp_world);
     const sh = try types.Qwen4ShardingPlan.init(&mc, w, 0);
     const offload_moe = (moe_offload_vram_mb > 0);
-    const vis_bytes = visionVramBytes(&mc, stream.getEntry("vis.patch_w") != null);
+    const vis_bytes = visionVramBytes(&mc, !no_vision and stream.getEntry("vis.patch_w") != null);
     const w_bytes = types.computeWeightVramBytesTpEx(stream.entries, mc.n_routed_experts, offload_moe, w, sh.shard_qsa_kv, false) +
         vis_bytes +
         computeHcI8Overhead(&mc, sh) +

@@ -475,6 +475,10 @@ fn isDsaWkWvEntry(blocks_meta: []const cfgm.LayerBlock, name: []const u8) bool {
 }
 
 pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_world: u32) !PackVramInfo {
+    return readPackVramInfoEx(allocator, pack_path, tp_world, false);
+}
+
+pub fn readPackVramInfoEx(allocator: std.mem.Allocator, pack_path: []const u8, tp_world: u32, no_vision: bool) !PackVramInfo {
     var pack = try Pack.open(allocator, pack_path, false, false);
     defer pack.deinit();
     const cfg_bytes = (try pack.readEntryOptAlloc(allocator, "meta.config_json")) orelse return error.MissingConfigJson;
@@ -494,7 +498,7 @@ pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_
         if (bm.attn_kind == .dsa) n_dsa += 1;
     }
     const has_mtp = pack.getEntry("mtp.linear.f16") != null;
-    const has_vision = pack.getEntry("vis.patch_conv.f16") != null;
+    const has_vision = !no_vision and pack.getEntry("vis.patch_conv.f16") != null;
 
     var total_weights_bytes: u64 = 0;
     var vis_weights_bytes: u64 = 0;
@@ -546,6 +550,19 @@ pub fn loadWeights(
     mc_in: *const model_config.ModelConfig,
     tp_world: u32,
     tp_rank: u32,
+) !types.Weights {
+    return loadWeightsEx(allocator, device, arena, pack, mc_in, tp_world, tp_rank, false);
+}
+
+pub fn loadWeightsEx(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *Arena,
+    pack: *Pack,
+    mc_in: *const model_config.ModelConfig,
+    tp_world: u32,
+    tp_rank: u32,
+    no_vision: bool,
 ) !types.Weights {
     if (tp_world != 1 and tp_world != 2 and tp_world != 4) return error.UnsupportedTpWorld;
     if (tp_rank >= tp_world) return error.InvalidTpRank;
@@ -673,7 +690,7 @@ pub fn loadWeights(
     }
 
     var vision_w: ?types.VisionWeights = null;
-    if (tp_rank == 0 and pack.getEntry("vis.patch_conv.f16") != null) {
+    if (!no_vision and tp_rank == 0 and pack.getEntry("vis.patch_conv.f16") != null) {
         const vh: usize = mc_in.vis_hidden_size;
         const vi_dim: usize = mc_in.vis_intermediate_size;
         const vl: usize = mc_in.vis_num_hidden_layers;

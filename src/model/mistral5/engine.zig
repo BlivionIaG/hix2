@@ -39,6 +39,7 @@ pub const EngineConfig = struct {
     max_snapshots: usize = 32,
     use_mtp: bool = true,
     mtp_swap_order: bool = true,
+    no_vision: bool = false,
     enforce_zero_eager_decode: bool = false,
     weights_vram_budget: usize = 0,
     scratch_vram_budget: usize = 0,
@@ -195,8 +196,8 @@ pub fn estimateScratchBytes(
     return std.mem.alignForward(u64, raw, 4096);
 }
 
-fn estimateVisionScratchBytes(info: *const weights_mod.PackVramInfo) u64 {
-    if (!info.has_vision) return 0;
+fn estimateVisionScratchBytes(info: *const weights_mod.PackVramInfo, cfg: EngineConfig) u64 {
+    if (cfg.no_vision or !info.has_vision) return 0;
     const vc = vision_mod.Mistral5VisionConfig.fromModelConfig(info.mc);
     // VCN permits frames up to 16384/side with <=256 MiB NV12 (<=512 MiB RGB + 16384*max_image_size*12 resize_tmp + 2*256 MiB VCN slots).
     const staging_b: u64 = 512 * 1024 * 1024 + 16384 * @as(u64, vc.max_image_size) * 3 * @sizeOf(f32) + 512 * 1024 * 1024;
@@ -210,7 +211,8 @@ pub fn estimateVramBreakdown(
 ) VramBreakdown {
     const gdp_per = estimateGdpBytesPerSlot(&info.mc, info.n_gdp, info.has_mtp, cfg.max_seq_len, tp_world);
     const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
-    const vis_sc = estimateVisionScratchBytes(info);
+    const vis_sc = estimateVisionScratchBytes(info, cfg);
+    const vis_w_saved: u64 = if (cfg.no_vision and info.has_vision) info.vis_weights_bytes else 0;
     const pool_blks = effectivePoolBlocks(cfg.max_seq_len, cfg.max_active_seqs, cfg.kv_pool_blocks);
     const n_dsa_all: usize = @as(usize, info.n_dsa) + @as(usize, if (info.has_mtp) 1 else 0);
     var pool_bytes: u64 = 0;
@@ -233,7 +235,7 @@ pub fn estimateVramBreakdown(
         ring_slots = @intCast(n_ring);
     }
     const kv_tot = gdp_per * @as(u64, cfg.max_active_seqs) + pool_bytes + 8 * 1024 * 1024;
-    const wb = info.weights_bytes_per_rank;
+    const wb = info.weights_bytes_per_rank -| vis_w_saved;
     const sb = steerVramBytes(info, cfg);
     const kv_per_equiv = gdp_per + pool_bytes / @max(@as(u64, 1), cfg.max_active_seqs);
     return .{
@@ -261,9 +263,10 @@ pub fn computePoolBlocksForBudget(
 ) u32 {
     const gdp_per = estimateGdpBytesPerSlot(&info.mc, info.n_gdp, info.has_mtp, cfg.max_seq_len, tp_world);
     const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
-    const vis_sc = estimateVisionScratchBytes(info);
+    const vis_sc = estimateVisionScratchBytes(info, cfg);
+    const vis_w_saved: u64 = if (cfg.no_vision and info.has_vision) info.vis_weights_bytes else 0;
     const sb = steerVramBytes(info, cfg);
-    const overhead = info.weights_bytes_per_rank + sc + vis_sc + gdp_per * @as(u64, cfg.max_active_seqs) + sb + 8 * 1024 * 1024;
+    const overhead = (info.weights_bytes_per_rank -| vis_w_saved) + sc + vis_sc + gdp_per * @as(u64, cfg.max_active_seqs) + sb + 8 * 1024 * 1024;
     if (budget_bytes <= overhead) return 0;
     const rem_pool_aligned = (budget_bytes - overhead) & ~@as(u64, 4095);
     if (rem_pool_aligned <= 65_536) return 0;
@@ -386,7 +389,7 @@ pub const Mistral5Engine = struct {
         cfg_in: EngineConfig,
     ) !*Mistral5Engine {
         const tp_world: u32 = @intCast(dev_indices.len);
-        const info = try weights_mod.readPackVramInfo(allocator, pack_path, tp_world);
+        const info = try weights_mod.readPackVramInfoEx(allocator, pack_path, tp_world, cfg_in.no_vision);
         var cfg = cfg_in;
         cfg.max_active_seqs = std.math.clamp(cfg.max_active_seqs, 1, max_batch_slots);
         cfg.kv_pool_blocks = effectivePoolBlocks(cfg.max_seq_len, cfg.max_active_seqs, cfg.kv_pool_blocks);
@@ -401,7 +404,7 @@ pub const Mistral5Engine = struct {
         const eng = try allocator.create(Mistral5Engine);
         errdefer allocator.destroy(eng);
 
-        var rn = try runner_mod.Runner.init(
+        var rn = try runner_mod.Runner.initEx(
             allocator,
             io,
             device,
@@ -420,6 +423,7 @@ pub const Mistral5Engine = struct {
             w_budget,
             s_budget,
             k_budget,
+            cfg.no_vision,
         );
         errdefer rn.deinit();
         rn.enforce_zero_eager_decode = cfg.enforce_zero_eager_decode;
@@ -1444,30 +1448,36 @@ pub const Mistral5Engine = struct {
             if (!sl.in_use) continue;
             any_in_use = true;
             if (newest_active == null or sl.req_id > newest_active.?.req_id) newest_active = sl;
-            if (sl.processed_pos < sl.prompt_len) {
-                if (pf_slot == null) {
-                    const next_need = extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, sl.seq.pos + 1);
-                    if (next_need > free_rem) {
-                        _ = self.evictRadixLru(next_need - free_rem);
-                        free_rem = self.rn.freeBlocksCount() -| reserved_dec_blocks;
-                    }
-                    if (next_need <= free_rem) pf_slot = sl;
+            if (sl.processed_pos >= sl.prompt_len and n_dec < max_batch_slots) {
+                const use_mtp_step = self.active_mtp and (2 <= self.rn.max_m) and sl.has_draft and !self.needDecodeBoundaryAlign(sl);
+                const dec_lookahead: u32 = if (use_mtp_step) 2 else 1;
+                const need_b = extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, sl.seq.pos + dec_lookahead);
+                if (need_b > free_rem) {
+                    _ = self.evictRadixLru(need_b - free_rem);
+                    free_rem = self.rn.freeBlocksCount() -| reserved_dec_blocks;
                 }
-            } else {
-                if (n_dec < max_batch_slots) {
-                    const use_mtp_step = self.active_mtp and (2 <= self.rn.max_m) and sl.has_draft and !self.needDecodeBoundaryAlign(sl);
-                    const dec_lookahead: u32 = if (use_mtp_step) 2 else 1;
-                    const need_b = extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, sl.seq.pos + dec_lookahead);
-                    if (need_b > free_rem) {
-                        _ = self.evictRadixLru(need_b - free_rem);
-                        free_rem = self.rn.freeBlocksCount() -| reserved_dec_blocks;
-                    }
-                    if (need_b <= free_rem) {
-                        free_rem -= need_b;
-                        reserved_dec_blocks += need_b;
-                        dec_slots[n_dec] = sl;
-                        n_dec += 1;
-                    }
+                if (need_b <= free_rem) {
+                    free_rem -= need_b;
+                    reserved_dec_blocks += need_b;
+                    dec_slots[n_dec] = sl;
+                    n_dec += 1;
+                }
+            }
+        }
+        for (self.slots) |*sl| {
+            if (!sl.in_use) continue;
+            if (sl.processed_pos < sl.prompt_len) {
+                const pf_rem: u32 = @intCast(sl.prompt_len - sl.processed_pos);
+                const chunk_target: u32 = @min(pf_rem, if (n_dec > 0) @min(self.cfg.max_chunk, 512) else self.cfg.max_chunk);
+                const need_pf = extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, sl.seq.pos + chunk_target);
+                if (need_pf > free_rem) {
+                    _ = self.evictRadixLru(need_pf - free_rem);
+                    free_rem = self.rn.freeBlocksCount() -| reserved_dec_blocks;
+                }
+                const min_need = extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, sl.seq.pos + 1);
+                if (min_need <= free_rem) {
+                    pf_slot = sl;
+                    break;
                 }
             }
         }
@@ -1699,4 +1709,48 @@ test "mistral5 batched MTP eligibility checks max_m capacity and boundary alignm
     try std.testing.expect(!Mistral5Engine.canBatchMtpState(true, true, true, 8, 2, true, 0.0, 120, 127, 0, 4096, true));
     // Without radix cache, boundary alignment is not triggered.
     try std.testing.expect(Mistral5Engine.canBatchMtpState(true, true, true, 8, 2, true, 0.0, 120, 127, 0, 4096, false));
+}
+
+test "mistral5 --no-vision drops ViT weights and vision scratch from VRAM budget" {
+    var mc = std.mem.zeroes(model_config.ModelConfig);
+    mc.arch = .mistral5;
+    mc.hidden_size = 3072;
+    mc.num_hidden_layers = 24;
+    mc.head_dim = 128;
+    mc.wide_residual_streams = 3;
+    mc.gdp_n_v_heads = 12;
+    mc.dsa_head_dim = 128;
+    mc.dsa_topk = 2048;
+    mc.n_routed_experts = 64;
+    mc.num_experts_per_tok = 4;
+    mc.vis_hidden_size = 1024;
+    mc.vis_intermediate_size = 4096;
+    mc.vis_num_hidden_layers = 24;
+    mc.vis_num_attention_heads = 16;
+    mc.vis_patch_size = 14;
+    mc.vis_spatial_merge_size = 2;
+    mc.vis_image_size = 1540;
+    const vis_w: u64 = 600 * 1024 * 1024;
+    const info_vis = weights_mod.PackVramInfo{
+        .mc = mc,
+        .quant_mode = .hi2_v6,
+        .n_gdp = 12,
+        .n_dsa = 12,
+        .has_mtp = true,
+        .has_vision = true,
+        .weights_bytes_per_rank = 14 * 1024 * 1024 * 1024 + vis_w,
+        .vis_weights_bytes = vis_w,
+    };
+    const cfg_vis = EngineConfig{ .max_seq_len = 262_144, .max_active_seqs = 4, .kv_mode = .int8_per32, .kv_resident_tokens = 0, .no_vision = false };
+    const cfg_novis = EngineConfig{ .max_seq_len = 262_144, .max_active_seqs = 4, .kv_mode = .int8_per32, .kv_resident_tokens = 0, .no_vision = true };
+    const br_vis = estimateVramBreakdown(&info_vis, cfg_vis, 1);
+    const br_novis = estimateVramBreakdown(&info_vis, cfg_novis, 1);
+    try std.testing.expect(br_vis.vision_scratch_bytes > 1024 * 1024 * 1024);
+    try std.testing.expectEqual(@as(u64, 0), br_novis.vision_scratch_bytes);
+    try std.testing.expectEqual(br_vis.vision_scratch_bytes + vis_w, br_vis.total_bytes - br_novis.total_bytes);
+
+    const tight_budget = br_novis.total_bytes;
+    const blks_vis = computePoolBlocksForBudget(&info_vis, cfg_vis, 1, tight_budget);
+    const blks_novis = computePoolBlocksForBudget(&info_vis, cfg_novis, 1, tight_budget);
+    try std.testing.expect(blks_novis > blks_vis);
 }

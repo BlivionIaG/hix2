@@ -1121,6 +1121,9 @@ pub const Runner = struct {
     }
 
     fn multi(self: *Runner, m: u32, k_cols: u32, segs: []const abi.Hix2BatchedDenseSeg) !void {
+        var w_bytes: u64 = 0;
+        for (segs) |s| w_bytes += @as(u64, s.n_rows) * @as(u64, k_cols) * 2;
+        const use_slc: u32 = if (m <= 1 and w_bytes > 4 * 1024 * 1024) 1 else 0;
         try dense_gemm.submitBatchedMultiEx(
             self.device,
             self.q,
@@ -1128,7 +1131,7 @@ pub const Runner = struct {
             self.k.gemv_f16_multi,
             m,
             k_cols,
-            1,
+            use_slc,
             segs,
             null,
             lfm3_pipe,

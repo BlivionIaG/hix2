@@ -515,6 +515,50 @@ pub const Runner = struct {
         scratch_vram_budget: usize,
         kv_vram_budget: usize,
     ) !Runner {
+        return initEx(
+            allocator,
+            io,
+            device,
+            topo,
+            dev_indices,
+            hsaco_dir,
+            mem_kind,
+            pack_path,
+            max_m,
+            max_seq_len,
+            kv_mode,
+            kv_pool_blocks_in,
+            kv_resident_tokens,
+            max_active_seqs,
+            enforce_min_safe_ring,
+            weights_vram_budget,
+            scratch_vram_budget,
+            kv_vram_budget,
+            false,
+        );
+    }
+
+    pub fn initEx(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        topo: hal.TopologyInfo,
+        dev_indices: []const u32,
+        hsaco_dir: []const u8,
+        mem_kind: hal.MemKind,
+        pack_path: []const u8,
+        max_m: u32,
+        max_seq_len: u32,
+        kv_mode: types.KvCacheMode,
+        kv_pool_blocks_in: u32,
+        kv_resident_tokens: u32,
+        max_active_seqs: usize,
+        enforce_min_safe_ring: bool,
+        weights_vram_budget: usize,
+        scratch_vram_budget: usize,
+        kv_vram_budget: usize,
+        no_vision: bool,
+    ) !Runner {
         const tp_world: u32 = @intCast(dev_indices.len);
         if (tp_world != 1 and tp_world != 2 and tp_world != 4) return error.UnsupportedTpWorld;
 
@@ -606,7 +650,7 @@ pub const Runner = struct {
             errdefer akv.deinit(device);
 
             const k = try types.loadKernels(allocator, io, device, dev_i, hsaco_dir);
-            const w = try weights.loadWeights(allocator, device, &aw, &pack, &mc, tp_world, @intCast(ri));
+            const w = try weights.loadWeightsEx(allocator, device, &aw, &pack, &mc, tp_world, @intCast(ri), no_vision);
             const sc = try Scratch.init(&as, &mc, max_m, max_seq_len, tp_world);
 
             const n_dsa_all: usize = @as(usize, w.n_dsa) + @as(usize, if (w.mtp != null) 1 else 0);
@@ -1037,6 +1081,7 @@ pub const Runner = struct {
     fn submitF16Mat(self: *Runner, rk: *RankState, m: types.F16Mat, x_va: u64, out_va: u64, m_tokens: u32, out_f32: bool) !void {
         const use_tiled_dense = (m_tokens > 8) and (m.rows >= 32) and ((m.cols & 7) == 0);
         if (!use_tiled_dense) {
+            const weight_bytes: u64 = @as(u64, m.rows) * @as(u64, m.cols) * 2;
             const ga = abi.Hix2DenseGemvArgs{
                 .x_va = x_va,
                 .w_va = m.va,
@@ -1045,7 +1090,7 @@ pub const Runner = struct {
                 .m_tokens = m_tokens,
                 .n_rows = m.rows,
                 .k_cols = m.cols,
-                .use_slc = 1,
+                .use_slc = if (m_tokens <= 1 and weight_bytes > 4 * 1024 * 1024) 1 else 0,
             };
             const can_smalln = self.m5_smalln_gemv and
                 (m.cols >= 512) and ((m.cols & 7) == 0) and
@@ -1053,7 +1098,7 @@ pub const Runner = struct {
                 ((m_tokens >= 5 and m.rows <= 32) or (m_tokens >= 2 and m_tokens <= 4 and m.rows <= 4));
             if (can_smalln) {
                 try self.submitKernel(rk, rk.k.dense_gemv_smalln, .{ m.rows, (m_tokens + 7) / 8, 1 }, .{ 512, 1, 1 }, &ga);
-            } else if (m_tokens <= 1) {
+            } else if (m_tokens <= 1 and m.rows < 512) {
                 try self.submitKernel(rk, rk.k.dense_gemv, .{ (m.rows + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, &ga);
             } else {
                 const gx: u32 = (m.rows + 3) / 4;
@@ -1116,6 +1161,7 @@ pub const Runner = struct {
                 const n_rt: u32 = (hm.rows + 15) / 16;
                 const n_kt: u32 = hm.cols / 16;
                 if (m_tokens <= 8) {
+                    const v6_slc: u32 = (if (m_tokens <= 1) @as(u32, 1) else 0) | (if (!self.m5_cid18_gemv) @as(u32, 2) else 0);
                     const dv = abi.Hix2V5GemvA8Args{
                         .x_i8_va = rk.scratch.x_i8.va,
                         .x_sc_va = rk.scratch.x_sc.va,
@@ -1127,7 +1173,7 @@ pub const Runner = struct {
                         .expert_mod = 1,
                         .x_src_div = 1,
                         .out_f32 = 0,
-                        .use_slc = if (self.m5_cid18_gemv) 1 else 3,
+                        .use_slc = v6_slc,
                     };
                     const v6_soa = (hm.desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
                     const can_cid18_soa = self.m5_cid18_gemv and rk.is_rdna2 and v6_soa and
@@ -1548,7 +1594,7 @@ pub const Runner = struct {
                             .out_va = rk.scratch.moe_slot_w1.va,
                             .out_stride = eb.w1_rows_local,
                             .out_f32 = 0,
-                            .use_slc = if (self.m5_cid18_gemv) 1 else 3,
+                            .use_slc = (if (m_tokens <= 1) @as(u32, 1) else 0) | (if (!self.m5_cid18_gemv) @as(u32, 2) else 0),
                             .x_is_pid = 0,
                         };
                         const moe_plan = planHi2MoeKernels(
@@ -1602,7 +1648,7 @@ pub const Runner = struct {
                             .out_va = rk.scratch.moe_slot_w2.va,
                             .out_stride = eb.w2_rows,
                             .out_f32 = 0,
-                            .use_slc = if (self.m5_cid18_gemv) 1 else 3,
+                            .use_slc = (if (m_tokens <= 1) @as(u32, 1) else 0) | (if (!self.m5_cid18_gemv) @as(u32, 2) else 0),
                             .x_is_pid = 1,
                         };
                         const k_g2 = if (moe_plan.w2_cid18) rk.k.v6_gemv_a8_cid18_soa_grouped.? else rk.k.v6_gemv_a8_grouped.?;
@@ -1758,7 +1804,7 @@ pub const Runner = struct {
                         .mul_topk_weight = 0,
                         .output_topk = 0,
                         .out_f32 = 0,
-                        .use_slc = 1,
+                        .use_slc = if (m_tokens <= 1) 1 else 0,
                     };
                     if (use_gemv) {
                         try self.submitKernel(rk, rk.k.mxfp4_moe_gemv_f16, .{ (eb.w1_rows_local + 1) / 2, max_blks, 1 }, .{ 64, 1, 1 }, &m1);
@@ -1793,7 +1839,7 @@ pub const Runner = struct {
                         .mul_topk_weight = 1,
                         .output_topk = 0,
                         .out_f32 = 0,
-                        .use_slc = 1,
+                        .use_slc = if (m_tokens <= 1) 1 else 0,
                     };
                     if (use_gemv) {
                         try self.submitKernel(rk, rk.k.mxfp4_moe_gemv_f16, .{ (eb.w2_rows + 1) / 2, max_blks, 1 }, .{ 64, 1, 1 }, &m2);
