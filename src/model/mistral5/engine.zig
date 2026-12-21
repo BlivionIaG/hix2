@@ -431,6 +431,7 @@ pub const MtpSlotTracker = struct {
             1 => if (alpha_ema >= 0.65) 3 else if (alpha_ema >= 0.25) 2 else 1,
             2 => if (alpha_ema >= 0.75) 3 else if (alpha_ema >= 0.40) 2 else 1,
             3 => if (alpha_ema >= 0.65) 2 else 1,
+            4 => if (alpha_ema >= 0.45) 1 else 0,
             else => if (alpha_ema >= 0.88) 1 else 0,
         };
         return @min(hard_cap, k);
@@ -2253,18 +2254,20 @@ test "mistral5 MtpSlotTracker renewal estimator and concurrency-adaptive K selec
     t3.observe(3, 3);
     try std.testing.expect(t3.alpha_ema > 0.73);
 
-    // High acceptance (0.80): K=3 at c=1,2; K=2 at c=3; adaptive skip at c>=4 unless >=0.88.
+    // High acceptance (0.80): K=3 at c=1,2; K=2 at c=3; K=1 at c=4 (m=8 fast GEMV); skip at c>=5 unless >=0.88.
     try std.testing.expectEqual(@as(u32, 3), MtpSlotTracker.selectK(.auto, 1, 3, 16, 0.80, 1024, 128));
     try std.testing.expectEqual(@as(u32, 3), MtpSlotTracker.selectK(.auto, 2, 3, 16, 0.80, 1024, 128));
     try std.testing.expectEqual(@as(u32, 2), MtpSlotTracker.selectK(.auto, 3, 3, 16, 0.80, 1024, 128));
-    try std.testing.expectEqual(@as(u32, 0), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.80, 1024, 128));
-    try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.90, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.80, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 0), MtpSlotTracker.selectK(.auto, 5, 3, 16, 0.80, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 5, 3, 16, 0.90, 1024, 128));
 
-    // Typical acceptance (0.50..0.60): K=2 at c=1,2; K=1 at c=3; adaptive skip at c>=4.
+    // Typical acceptance (0.50..0.60): K=2 at c=1,2; K=1 at c=3,4; adaptive skip at c=4 (<0.45) and c>=5.
     try std.testing.expectEqual(@as(u32, 2), MtpSlotTracker.selectK(.auto, 1, 3, 16, 0.55, 1024, 128));
     try std.testing.expectEqual(@as(u32, 2), MtpSlotTracker.selectK(.auto, 2, 3, 16, 0.55, 1024, 128));
     try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 3, 3, 16, 0.55, 1024, 128));
-    try std.testing.expectEqual(@as(u32, 0), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.55, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.55, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 0), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.35, 1024, 128));
     try std.testing.expectEqual(@as(u32, 0), MtpSlotTracker.selectK(.auto, 8, 3, 16, 0.55, 1024, 128));
     // Low acceptance never latches K=0 at c=1..3 so EMA can recover when acceptance rises.
     try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 1, 3, 16, 0.10, 1024, 128));
