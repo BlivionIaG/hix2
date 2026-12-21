@@ -145,6 +145,9 @@ pub fn parseConfigFromGguf(allocator: std.mem.Allocator, io: std.Io, gf: *const 
     }
     if (gf.getF32(key(&kbuf, arch_name, "attention.layer_norm_rms_epsilon"))) |v| mc.rms_norm_eps = v;
     if (gf.getF32(key(&kbuf, arch_name, "final_logit_softcapping"))) |v| mc.final_logit_softcapping = v;
+    if (gf.getF32(key(&kbuf, arch_name, "logit_scale"))) |v| {
+        if (v > 0) mc.output_multiplier = v;
+    }
     if (gf.getU32("tokenizer.ggml.eos_token_id")) |v| mc.eos_token_id = v;
     if (gf.getU32("tokenizer.ggml.bos_token_id")) |v| mc.bos_token_id = v;
     if (gf.getU32("tokenizer.ggml.padding_token_id")) |v| mc.pad_token_id = v;
@@ -897,28 +900,56 @@ fn loadFromFitq(
     };
 }
 
+fn unpermuteInterleavedRow(lr: u32, head_dim: u32) u32 {
+    if (head_dim == 0) return lr;
+    const half = head_dim / 2;
+    const h_base = (lr / head_dim) * head_dim;
+    const in_h = lr % head_dim;
+    return if (in_h < half) h_base + in_h * 2 else h_base + (in_h - half) * 2 + 1;
+}
+
 fn uploadGgufDenseToF16(
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
     arena: *Arena,
     gf: *const gguf.GgufFile,
     info: *const gguf.TensorInfo,
+    unpermute_rope_hd: u32,
 ) !types.Mat {
     const k_cols: u32 = @intCast(info.dims[0]);
     const r_rows: u32 = @intCast(info.dims[1]);
     const n: usize = @as(usize, r_rows) * k_cols;
     const raw = gf.tensorData(info);
+    if (unpermute_rope_hd != 0 and ((unpermute_rope_hd % 2) != 0 or (r_rows % unpermute_rope_hd) != 0)) {
+        return error.InvalidRopeHeadDim;
+    }
     switch (info.ggml_type) {
         .f16 => {
-            const sl = try arena.allocUpload(device, raw, 64);
+            if (unpermute_rope_hd == 0) {
+                const sl = try arena.allocUpload(device, raw, 64);
+                return .{ .f16 = .{ .va = sl.va, .rows = r_rows, .cols = k_cols } };
+            }
+            const out = try allocator.alloc(u16, n);
+            defer allocator.free(out);
+            const raw_u16: [*]const u16 = @ptrCast(@alignCast(raw.ptr));
+            for (0..r_rows) |lr_u| {
+                const sr: usize = unpermuteInterleavedRow(@intCast(lr_u), unpermute_rope_hd);
+                @memcpy(out[lr_u * k_cols ..][0..k_cols], raw_u16[sr * k_cols ..][0..k_cols]);
+            }
+            const sl = try arena.allocUpload(device, std.mem.sliceAsBytes(out), 64);
             return .{ .f16 = .{ .va = sl.va, .rows = r_rows, .cols = k_cols } };
         },
         .bf16 => {
             const out = try allocator.alloc(u16, n);
             defer allocator.free(out);
-            for (0..n) |i| {
-                const b = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
-                out[i] = util.common.bf16BitsToF16Bits(b);
+            for (0..r_rows) |lr_u| {
+                const sr: usize = unpermuteInterleavedRow(@intCast(lr_u), unpermute_rope_hd);
+                for (0..k_cols) |c| {
+                    const si = sr * k_cols + c;
+                    const di = lr_u * k_cols + c;
+                    const b = std.mem.readInt(u16, raw[si * 2 ..][0..2], .little);
+                    out[di] = util.common.bf16BitsToF16Bits(b);
+                }
             }
             const sl = try arena.allocUpload(device, std.mem.sliceAsBytes(out), 64);
             return .{ .f16 = .{ .va = sl.va, .rows = r_rows, .cols = k_cols } };
@@ -926,10 +957,15 @@ fn uploadGgufDenseToF16(
         .f32 => {
             const out = try allocator.alloc(u16, n);
             defer allocator.free(out);
-            for (0..n) |i| {
-                const b = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
-                const f: f32 = @bitCast(b);
-                out[i] = @bitCast(@as(f16, @floatCast(f)));
+            for (0..r_rows) |lr_u| {
+                const sr: usize = unpermuteInterleavedRow(@intCast(lr_u), unpermute_rope_hd);
+                for (0..k_cols) |c| {
+                    const si = sr * k_cols + c;
+                    const di = lr_u * k_cols + c;
+                    const b = std.mem.readInt(u32, raw[si * 4 ..][0..4], .little);
+                    const f: f32 = @bitCast(b);
+                    out[di] = @bitCast(@as(f16, @floatCast(f)));
+                }
             }
             const sl = try arena.allocUpload(device, std.mem.sliceAsBytes(out), 64);
             return .{ .f16 = .{ .va = sl.va, .rows = r_rows, .cols = k_cols } };
@@ -964,13 +1000,14 @@ fn uploadGgufMat(
     name: []const u8,
     exp_rows: u32,
     exp_cols: u32,
+    unpermute_rope_hd: u32,
 ) !types.Mat {
     const info = gf.findTensor(name) orelse return error.MissingGgufTensor;
     if (info.n_dims != 2 or info.dims[0] != exp_cols or info.dims[1] != exp_rows) {
         return error.ShapeMismatch;
     }
     if (ggml_quant.GgmlKind.fromGgufType(info.ggml_type) != null) {
-        var rep = try ggml_quant.repackFromGgufTensor(allocator, gf, info);
+        var rep = try ggml_quant.repackFromGgufTensorUnpermuteRope(allocator, gf, info, unpermute_rope_hd);
         defer rep.deinit(allocator);
         const blob = try ggml_quant.buildGgmlBlob(allocator, &.{rep});
         defer allocator.free(blob);
@@ -980,7 +1017,7 @@ fn uploadGgufMat(
         const d_sl = try arena.allocUpload(device, std.mem.asBytes(&descs[0]), 64);
         return .{ .ggml = .{ .desc = descs[0], .desc_va = d_sl.va } };
     }
-    return uploadGgufDenseToF16(allocator, device, arena, gf, info);
+    return uploadGgufDenseToF16(allocator, device, arena, gf, info, unpermute_rope_hd);
 }
 
 fn loadFromGguf(
@@ -1041,13 +1078,20 @@ fn loadFromGguf(
             else
                 .{ .host_f16 = .{ .data = words, .vocab = V, .hidden = H } };
         }
-        const mat = try uploadGgufDenseToF16(allocator, device, arena, &gf, emb_info);
+        const mat = try uploadGgufDenseToF16(allocator, device, arena, &gf, emb_info, 0);
         break :blk_dense .{ .f16 = mat.f16.va };
     };
 
     const head_name: []const u8 = if (gf.findTensor("output.weight") != null) "output.weight" else "token_embd.weight";
-    const lm_head = try uploadGgufMat(allocator, device, arena, &gf, head_name, V, H);
+    const lm_head = try uploadGgufMat(allocator, device, arena, &gf, head_name, V, H, 0);
     const final_norm_va = try uploadGgufNormF32(allocator, device, arena, &gf, "output_norm.weight", H);
+
+    // GGUF converters permute attn_q / attn_k rows to interleaved RoPE [0, hd/2, 1, ...] unless rope.type == "neox".
+    const arch_name = gf.getString("general.architecture") orelse "muse-glimmer";
+    var rtk_buf: [160]u8 = undefined;
+    const rt_key = std.fmt.bufPrint(&rtk_buf, "{s}.rope.type", .{arch_name}) catch "";
+    const rope_type = if (rt_key.len > 0) gf.getString(rt_key) else null;
+    const rope_unperm_hd: u32 = if (rope_type != null and std.mem.eql(u8, rope_type.?, "neox")) 0 else mc.head_dim;
 
     const layers = try allocator.alloc(types.LayerWeights, mc.num_hidden_layers);
     errdefer allocator.free(layers);
@@ -1077,14 +1121,14 @@ fn loadFromGguf(
         else
             0;
 
-        const q_proj = try uploadGgufMat(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_q.weight", .{li}), Q_rows, H);
-        const k_proj = try uploadGgufMat(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_k.weight", .{li}), KV_rows, H);
-        const v_proj = try uploadGgufMat(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_v.weight", .{li}), KV_rows, H);
-        const gate_proj = try uploadGgufMat(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_gate.weight", .{li}), Q_rows, H);
-        const o_proj = try uploadGgufMat(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_output.weight", .{li}), H, Q_rows);
-        const mlp_gate = try uploadGgufMat(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_gate.weight", .{li}), I, H);
-        const mlp_up = try uploadGgufMat(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_up.weight", .{li}), I, H);
-        const mlp_down = try uploadGgufMat(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_down.weight", .{li}), H, I);
+        const q_proj = try uploadGgufMat(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_q.weight", .{li}), Q_rows, H, rope_unperm_hd);
+        const k_proj = try uploadGgufMat(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_k.weight", .{li}), KV_rows, H, rope_unperm_hd);
+        const v_proj = try uploadGgufMat(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_v.weight", .{li}), KV_rows, H, 0);
+        const gate_proj = try uploadGgufMat(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_gate.weight", .{li}), Q_rows, H, 0);
+        const o_proj = try uploadGgufMat(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.attn_output.weight", .{li}), H, Q_rows, 0);
+        const mlp_gate = try uploadGgufMat(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_gate.weight", .{li}), I, H, 0);
+        const mlp_up = try uploadGgufMat(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_up.weight", .{li}), I, H, 0);
+        const mlp_down = try uploadGgufMat(allocator, device, arena, &gf, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_down.weight", .{li}), H, I, 0);
 
         if (q_proj == .ggml or mlp_gate == .ggml) has_ggml = true;
 

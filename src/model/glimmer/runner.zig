@@ -508,11 +508,11 @@ pub const Runner = struct {
                         .out_stride = d.n_rows,
                         .group_size = d.group_size,
                         .out_f32 = @intFromBool(out_f32),
-                        .use_slc = 1,
+                        .use_slc = 0,
                         .out_mult = 1.0,
                     };
                     const kern = if (self.wmma_enabled) self.k.fq4_gemm_a8_wmma else self.k.fq4_gemm_a8_nowmma;
-                    try self.submitKernel(kern, .{ (m_tokens + 31) / 32, (d.n_rows + 63) / 64, 1 }, .{ 128, 1, 1 }, &ma, opts);
+                    try self.submitKernel(kern, .{ (m_tokens + 63) / 64, (d.n_rows + 63) / 64, 1 }, .{ 256, 1, 1 }, &ma, opts);
                 }
             },
             .fitq => |fm| {
@@ -747,8 +747,20 @@ pub const Runner = struct {
         const I = mc.intermediate_size;
         const V = mc.vocab_size;
 
-        // Gather embeddings on GPU if .fq4 or .f16 (host embeds already copied into h_resid).
+        // Gather embeddings on GPU if .fq4 or .f16 (host embeds already copied into h_resid),
+        // then apply MuseGlimmerTextNormedEmbedding's weightless RMSNorm in-place.
         try self.launchEmbedOnDevice(m_tokens);
+        const emb_rn = abi.Hix2GlimmerRmsNormArgs{
+            .x_va = self.scratch.h_resid.va,
+            .w_va = 0,
+            .resid_va = 0,
+            .out_va = self.scratch.h_resid.va,
+            .m_tokens = m_tokens,
+            .hidden = H,
+            .eps = mc.rms_norm_eps,
+            .pad = 0,
+        };
+        try self.submitKernel(self.k.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &emb_rn, .{ .barrier = true });
 
         const kv_mode_u32: u32 = if (self.kv_mode == .int8_per32) 1 else 0;
         const use_tiled_attn: bool = (!is_batched and m_tokens > 8);
@@ -848,12 +860,12 @@ pub const Runner = struct {
             };
             if (use_tiled_attn) {
                 const G = Q_heads / KV_heads;
-                const bq: u32 = 32 / G;
+                const bq: u32 = 64 / G;
                 const tiled_k = if (self.wmma_enabled)
                     (if (self.kv_mode == .int8_per32) self.k.attn_tiled_i8 else self.k.attn_tiled_f16)
                 else
                     (if (self.kv_mode == .int8_per32) self.k.attn_tiled_nowmma_i8 else self.k.attn_tiled_nowmma_f16);
-                try self.submitKernel(tiled_k, .{ (m_tokens + bq - 1) / bq, KV_heads, 1 }, .{ 128, 1, 1 }, &aa, .{ .barrier = true });
+                try self.submitKernel(tiled_k, .{ (m_tokens + bq - 1) / bq, KV_heads, 1 }, .{ 256, 1, 1 }, &aa, .{ .barrier = true });
             } else {
                 const split_k = if (self.kv_mode == .int8_per32) self.k.attn_split_i8 else self.k.attn_split_f16;
                 try self.submitKernel(split_k, .{ attn_splits, KV_heads, m_tokens }, .{ 256, 1, 1 }, &aa, .{ .barrier = true });

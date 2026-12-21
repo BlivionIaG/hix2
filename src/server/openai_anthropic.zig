@@ -435,18 +435,26 @@ fn appendChatAssistantPrefix(allocator: std.mem.Allocator, prompt: *std.ArrayLis
         .lfm3 => "<|im_start|>assistant\n<think></think>",
         // Mistral-5 begins generation immediately after `[/INST]`.
         .mistral5 => "",
-        .muse_glimmer => "<|start|>assistant<|message|>",
+        .muse_glimmer => "<|start|>assistant to=user<|message|>",
     });
 }
 
-/// Text emitted once before the first turn (LFM3/Mistral-5 templates start with their BOS token).
+/// Text emitted once before the first turn (LFM3/Mistral-5/Glimmer templates start with their BOS token).
 fn appendChatPromptPrefix(allocator: std.mem.Allocator, prompt: *std.ArrayList(u8), template: ChatTemplate) !void {
     switch (template) {
         .lfm3 => try prompt.appendSlice(allocator, "<|startoftext|>"),
         .mistral5 => try prompt.appendSlice(allocator, "<s>"),
+        .muse_glimmer => try prompt.appendSlice(allocator, "<|begin_of_text|>"),
         else => {},
     }
 }
+
+const muse_glimmer_default_system_turn =
+    "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\n" ++
+    "Knowledge cutoff: 2026-02-28.\n\n" ++
+    "Reasoning strength: 512.\n\n" ++
+    "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n" ++
+    "# Valid recipients: \"user\".<|eot|>";
 
 pub const ParseOpts = struct {
     template: ChatTemplate = .inkling2,
@@ -628,6 +636,11 @@ pub fn parseApiRequestWithOpts(
                             try prompt.appendSlice(allocator, "<|im_end|>\n");
                         }
                         first = false;
+                        if (template == .muse_glimmer and prompt.items.len == "<|begin_of_text|>".len and
+                            !std.mem.eql(u8, role, "system") and !std.mem.eql(u8, role, "developer"))
+                        {
+                            try prompt.appendSlice(allocator, muse_glimmer_default_system_turn);
+                        }
                         try appendChatTurn(allocator, &prompt, role, m_obj.get("content"), &images, opts);
                     }
                     try appendChatAssistantPrefix(allocator, &prompt, template);
@@ -639,6 +652,8 @@ pub fn parseApiRequestWithOpts(
             try appendChatPromptPrefix(allocator, &prompt, template);
             if (root.get("system")) |sys_v| {
                 try appendChatTurn(allocator, &prompt, "system", sys_v, &images, opts);
+            } else if (template == .muse_glimmer) {
+                try prompt.appendSlice(allocator, muse_glimmer_default_system_turn);
             }
             if (root.get("messages")) |msgs_v| {
                 if (msgs_v == .array) {
@@ -1553,9 +1568,13 @@ test "parseApiRequestWithTemplate formats ChatML for OpenAI and Anthropic routes
     var mg_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", oai_body, "muse-glimmer-1.5-30b", .muse_glimmer);
     defer mg_req.deinit();
     try std.testing.expectEqualStrings(
-        "<|start|>system<|message|>Be concise.<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant<|message|>",
+        "<|begin_of_text|><|start|>system<|message|>Be concise.<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant to=user<|message|>",
         mg_req.prompt_text,
     );
+    const mg_no_sys_body = "{\"model\":\"muse-glimmer-1.5-30b\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    var mg_no_sys_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", mg_no_sys_body, "muse-glimmer-1.5-30b", .muse_glimmer);
+    defer mg_no_sys_req.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, mg_no_sys_req.prompt_text, "# Valid recipients: \"user\".<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant to=user<|message|>") != null);
     var ant_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/messages", ant_body, "qwen4-35b", .chatml);
     defer ant_req.deinit();
     try std.testing.expectEqualStrings(

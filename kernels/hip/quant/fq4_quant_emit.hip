@@ -23,12 +23,12 @@ void hix2_fq4_gemv_a8_cta_sk4(Hix2Fq4GemvA8Args args) {
     hix2_kir::fq4_gemv_a8_impl<4u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 2)
+extern "C" __global__ __launch_bounds__(256)
 void hix2_fq4_gemm_a8_nowmma(Hix2Fq4GemmA8Args args) {
     hix2_kir::fq4_gemm_a8_impl<false>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 2)
+extern "C" __global__ __launch_bounds__(256)
 void hix2_fq4_gemm_a8_wmma(Hix2Fq4GemmA8Args args) {
     hix2_kir::fq4_gemm_a8_impl<true>(args);
 }

@@ -59,6 +59,7 @@ pub const GlimmerEngine = struct {
 
     total_prefill_tokens_computed: u64 = 0,
     total_decode_steps: u64 = 0,
+    total_spec_steps: u64 = 0,
     total_requests_completed: u64 = 0,
     total_requests_cancelled: u64 = 0,
     total_radix_hits: u64 = 0,
@@ -311,7 +312,8 @@ pub const GlimmerEngine = struct {
             }
 
             const uncached_toks = wr.prompt_tokens.len - kept_prefix;
-            const need_blks = std.math.divCeil(usize, uncached_toks + 1, types.KV_BLOCK_SIZE) catch 1;
+            const gen_headroom: usize = @min(wr.sampling.max_tokens, 64) + 16;
+            const need_blks = std.math.divCeil(usize, uncached_toks + gen_headroom, types.KV_BLOCK_SIZE) catch 1;
             const free_blks = self.freeGlobalBlocksCount();
             if (free_blks < need_blks) {
                 const freed = self.evictRadixLru(need_blks - free_blks);
@@ -406,6 +408,7 @@ pub const GlimmerEngine = struct {
                 );
                 sl.processed_pos += count;
                 self.total_decode_steps += 1;
+                self.total_spec_steps += 1;
                 for (emitted[0..count]) |tok| {
                     try self.emitToken(sl, tok);
                     if (!sl.in_use) break;
@@ -482,13 +485,16 @@ pub const GlimmerEngine = struct {
         }
 
         if (n_dec > 0 and (!self.prefer_prefill or pf_slot == null)) {
+            const need_dec: usize = n_dec * 2 + 2;
             const free_blks = self.freeGlobalBlocksCount();
-            if (free_blks < n_dec) _ = self.evictRadixLru(n_dec - free_blks);
+            if (free_blks < need_dec) _ = self.evictRadixLru(need_dec - free_blks);
             try self.runDecodeBatch(dec_buf[0..n_dec]);
             self.prefer_prefill = (pf_slot != null);
         } else if (pf_slot) |pf| {
+            const chunk_len: usize = @min(pf.orig_prompt_len - pf.processed_pos, self.cfg.max_chunk);
+            const need_pf: usize = (std.math.divCeil(usize, chunk_len, types.KV_BLOCK_SIZE) catch 1) + 2;
             const free_blks = self.freeGlobalBlocksCount();
-            if (free_blks == 0) _ = self.evictRadixLru(16);
+            if (free_blks < need_pf) _ = self.evictRadixLru(need_pf - free_blks);
             try self.runPrefillChunk(pf, self.cfg.max_chunk);
             self.prefer_prefill = false;
         }
@@ -519,7 +525,7 @@ pub const GlimmerEngine = struct {
             .kv_blocks_free = self.freeGlobalBlocksCount(),
             .total_prefill_tokens_computed = self.total_prefill_tokens_computed,
             .total_decode_steps = self.total_decode_steps,
-            .total_spec_steps = if (self.df2) |*d| d.total_drafts_proposed else 0,
+            .total_spec_steps = self.total_spec_steps,
             .total_spec_proposed = if (self.df2) |*d| d.total_drafts_proposed else 0,
             .total_spec_accepted = if (self.df2) |*d| d.total_drafts_accepted else 0,
             .total_requests_completed = self.total_requests_completed,

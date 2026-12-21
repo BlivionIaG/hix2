@@ -482,11 +482,11 @@ void hix2_glimmer_attn_combine_f16(Hix2GlimmerAttnArgs a) {
 
 // ---------------------------------------------------------------------------
 // 6. Tiled Prefill Attention (RDNA3 WMMA + RDNA2 Wave32 DOT2, FP16 + INT8_PER32)
-//    Grid: (ceil(M / (32 / G)), n_kv, 1), Block: (128, 1, 1)
+//    Grid: (ceil(M / (64 / G)), n_kv, 1), Block: (256, 1, 1)
 // ---------------------------------------------------------------------------
 namespace {
 
-constexpr uint32_t kGTRows = 32u;
+constexpr uint32_t kGTRows = 64u;
 constexpr uint32_t kGTKeys = 32u;
 constexpr uint32_t kGTHd = 128u;
 constexpr uint32_t kGQKStride = kGTHd + 8u;
@@ -530,7 +530,7 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
     __shared__ float s_lsum[kGTRows][2];
 #endif
 
-    for (uint32_t c = tid; c < kGTRows * 16u; c += 128u) {
+    for (uint32_t c = tid; c < kGTRows * 16u; c += 256u) {
         const uint32_t row = c >> 4;
         const uint32_t ch = c & 15u;
         const uint32_t tk = t0 + row / G;
@@ -550,33 +550,39 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
     auto load_kv_tile = [&](uint32_t tile0) __attribute__((always_inline)) {
         if constexpr (KvInt8) {
             constexpr uint64_t kRecBytes = 144ull;
-            const uint32_t key = tid >> 2;
-            const uint32_t grp = tid & 3u;
+            const bool is_v = (tid >= 128u);
+            const uint32_t id128 = tid & 127u;
+            const uint32_t key = id128 >> 2;
+            const uint32_t grp = id128 & 3u;
             const uint32_t kp = tile0 + key;
-            uint32_t k_w[16] = {0u};
-            uint32_t v_w[16] = {0u};
+            uint32_t words[16] = {0u};
             if (kp <= kv_hi) {
                 const uint32_t eff = (window != 0u) ? (kp & (window - 1u)) : kp;
                 const uint32_t blk = static_cast<uint32_t>(bt[eff / a.page_size]);
                 const uint32_t sl = eff % a.page_size;
                 const uint64_t k_rec_idx = static_cast<uint64_t>(blk) * 2u * pool_recs +
                     static_cast<uint64_t>(kvh) * a.page_size + sl;
-                G_CPTR(uint8_t) k_rec = reinterpret_cast<G_CPTR(uint8_t)>(a.kv_pool_va) + k_rec_idx * kRecBytes;
-                G_CPTR(uint8_t) v_rec = k_rec + pool_recs * kRecBytes;
-                glimmer_dequant_kv_group32(k_rec, grp, k_w);
-                glimmer_dequant_kv_group32(v_rec, grp, v_w);
+                G_CPTR(uint8_t) rec = reinterpret_cast<G_CPTR(uint8_t)>(a.kv_pool_va) +
+                    (k_rec_idx + (is_v ? pool_recs : 0ull)) * kRecBytes;
+                glimmer_dequant_kv_group32(rec, grp, words);
             }
-            uint32_t* k_dst = reinterpret_cast<uint32_t*>(&Ks[key * kGQKStride + grp * 32u]);
-            #pragma unroll
-            for (uint32_t w = 0u; w < 16u; ++w) {
-                k_dst[w] = k_w[w];
-                Vt[(grp * 32u + 2u * w) * kGVtStride + key] = static_cast<uint16_t>(v_w[w] & 0xFFFFu);
-                Vt[(grp * 32u + 2u * w + 1u) * kGVtStride + key] = static_cast<uint16_t>(v_w[w] >> 16);
+            if (is_v) {
+                #pragma unroll
+                for (uint32_t w = 0u; w < 16u; ++w) {
+                    Vt[(grp * 32u + 2u * w) * kGVtStride + key] = static_cast<uint16_t>(words[w] & 0xFFFFu);
+                    Vt[(grp * 32u + 2u * w + 1u) * kGVtStride + key] = static_cast<uint16_t>(words[w] >> 16);
+                }
+            } else {
+                uint32_t* k_dst = reinterpret_cast<uint32_t*>(&Ks[key * kGQKStride + grp * 32u]);
+                #pragma unroll
+                for (uint32_t w = 0u; w < 16u; ++w) {
+                    k_dst[w] = words[w];
+                }
             }
         } else {
             const uint64_t pool_stride = pool_recs * kGTHd;
             G_CPTR(uint16_t) kv_pool = reinterpret_cast<G_CPTR(uint16_t)>(a.kv_pool_va);
-            for (uint32_t c = tid; c < kGTKeys * 16u; c += 128u) {
+            for (uint32_t c = tid; c < kGTKeys * 16u; c += 256u) {
                 const uint32_t key = c >> 4;
                 const uint32_t ch = c & 15u;
                 const uint32_t kp = tile0 + key;
@@ -826,22 +832,22 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
 
 } // namespace
 
-extern "C" __global__ __launch_bounds__(128)
+extern "C" __global__ __launch_bounds__(256)
 void hix2_glimmer_attn_tiled_f16(Hix2GlimmerAttnArgs a) {
     glimmer_attn_tiled_run<false, true>(a);
 }
 
-extern "C" __global__ __launch_bounds__(128)
+extern "C" __global__ __launch_bounds__(256)
 void hix2_glimmer_attn_tiled_i8(Hix2GlimmerAttnArgs a) {
     glimmer_attn_tiled_run<true, true>(a);
 }
 
-extern "C" __global__ __launch_bounds__(128)
+extern "C" __global__ __launch_bounds__(256)
 void hix2_glimmer_attn_tiled_nowmma_f16(Hix2GlimmerAttnArgs a) {
     glimmer_attn_tiled_run<false, false>(a);
 }
 
-extern "C" __global__ __launch_bounds__(128)
+extern "C" __global__ __launch_bounds__(256)
 void hix2_glimmer_attn_tiled_nowmma_i8(Hix2GlimmerAttnArgs a) {
     glimmer_attn_tiled_run<true, false>(a);
 }

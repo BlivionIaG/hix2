@@ -541,10 +541,10 @@ pub fn estimateWeightsVramBytes(mc: *const model_config.ModelConfig, host_embed:
             break :blk linear_bytes + head_bytes + emb_bytes + norm_bytes + 64 * 1024 * 1024;
         },
         .ggml, .iq4_nl, .iq4_xs => blk: {
-            // Q4_K / IQ4_XS ~4.5 bpw + Q6_K/Q4_K lm_head
+            // Q4_K / IQ4_XS ~4.5 bpw + Q6_K/Q4_K lm_head; `--no-host-embed` expands quantized embed to FP16 on GPU.
             const linear_bytes = (L * layer_elems * 9) / 16 + L * (128 * 1024);
             const head_bytes = (V * H * 11) / 16;
-            const emb_bytes = if (host_embed) @as(u64, 0) else head_bytes;
+            const emb_bytes = if (host_embed) @as(u64, 0) else (V * H * 2);
             break :blk linear_bytes + head_bytes + emb_bytes + norm_bytes + 64 * 1024 * 1024;
         },
         else => blk: {

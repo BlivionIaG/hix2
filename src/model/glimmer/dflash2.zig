@@ -400,11 +400,11 @@ pub const GlimmerDFlash2Runtime = struct {
                         .out_stride = d.n_rows,
                         .group_size = d.group_size,
                         .out_f32 = 0,
-                        .use_slc = 1,
+                        .use_slc = 0,
                         .out_mult = 1.0,
                     };
                     const kern = if (rn.wmma_enabled) rn.k.fq4_gemm_a8_wmma else rn.k.fq4_gemm_a8_nowmma;
-                    try self.submitKernel(kern, .{ (m_tokens + 31) / 32, (d.n_rows + 63) / 64, 1 }, .{ 128, 1, 1 }, &ma);
+                    try self.submitKernel(kern, .{ (m_tokens + 63) / 64, (d.n_rows + 63) / 64, 1 }, .{ 256, 1, 1 }, &ma);
                 }
             },
             .fitq => |fm| {
@@ -710,6 +710,19 @@ pub const GlimmerDFlash2Runtime = struct {
 
         try self.kv_p.ensureRangeAllLayers(seq_idx, pos_start, M);
         try self.kv_p.syncTablesToDevice(self.device, &self.kv_arena);
+
+        // Apply MuseGlimmerTextNormedEmbedding's weightless RMSNorm so `resid_f32` matches target hidden scale.
+        const emb_norm = abi.Hix2GlimmerRmsNormArgs{
+            .x_va = self.q_embed.va,
+            .w_va = 0,
+            .resid_va = 0,
+            .out_va = self.q_embed.va,
+            .m_tokens = M,
+            .hidden = H,
+            .eps = rn.w.mc.rms_norm_eps,
+            .pad = 0,
+        };
+        try self.submitKernel(rn.k.rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, &emb_norm);
 
         const er_args = abi.Hix2Dflash2EmbedRmsNormArgs{
             .embed_va = self.q_embed.va,

@@ -323,6 +323,26 @@ pub fn main(init: std.process.Init) !void {
         served_model_name = rm.served_model_name;
         active_model_cfg = rm.config;
     }
+    var resolved_df2_path: ?[]u8 = null;
+    defer if (resolved_df2_path) |p| allocator.free(p);
+    if (cli.dflash2_model_spec) |df2_raw| {
+        if (cli.speculator_mode != .none and (cli.isServe() or cli.run_test_server or cli.run_test_real_qwen4)) {
+            resolved_df2_path = try model_resolver.resolveCompanionSpec(
+                allocator,
+                io,
+                em,
+                df2_raw,
+                .{
+                    .revision = cli.revision_opt,
+                    .cache_dir = cli.cache_dir_opt,
+                    .hf_token = cli.hf_token_opt,
+                    .offline = cli.offline_mode,
+                },
+                out,
+            );
+            cli.dflash2_model_spec = resolved_df2_path.?;
+        }
+    }
     if (cli.max_seq_len_opt) |ms| {
         if (ms > active_model_cfg.max_position_embeddings) return error.InvalidArgs;
     }

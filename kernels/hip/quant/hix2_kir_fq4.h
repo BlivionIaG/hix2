@@ -284,28 +284,28 @@ __device__ __forceinline__ void fq4_gemv_a8_impl(const Hix2Fq4GemvA8Args& args) 
 }
 
 // ---------------------------------------------------------------------------
-// 4. Prefill / Batched-Verify GEMM (BM=32 tokens x BN=64 rows, block=128)
+// 4. Prefill / Batched-Verify GEMM (BM=64 tokens x BN=64 rows, block=256)
 //    UseWmma=true uses RDNA3 v_wmma_i32_16x16x16_iu8 (#if HIX2_RDNA3)
 //    UseWmma=false uses Wave32 v_dot4_i32_i8 (gfx1030 + gfx1100 WMMA-OFF)
 // ---------------------------------------------------------------------------
 template <bool UseSlc>
 __device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& args) {
-    const uint32_t m0 = static_cast<uint32_t>(blockIdx.x) * 32u;
+    const uint32_t m0 = static_cast<uint32_t>(blockIdx.x) * 64u;
     if (m0 >= args.m_tokens || args.k_cols == 0u || (args.k_cols % HIX2_FQ4_GROUP_SIZE) != 0u) return;
     const uint32_t rem = args.m_tokens - m0;
-    const uint32_t count = (rem < 32u) ? rem : 32u;
+    const uint32_t count = (rem < 64u) ? rem : 64u;
     const uint32_t rt = static_cast<uint32_t>(blockIdx.y);
     if (rt * 64u >= args.n_rows) return;
 
-    __shared__ __attribute__((aligned(16))) uint32_t x_lds[32][20];
-    __shared__ float x_sc_lds[32];
-    __shared__ float x_gsum_lds[32];
+    __shared__ __attribute__((aligned(16))) uint32_t x_lds[64][20];
+    __shared__ float x_sc_lds[64];
+    __shared__ float x_gsum_lds[64];
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-    if (tid < 32u) {
+    if (tid < 64u) {
         x_sc_lds[tid] = (tid < count) ? reinterpret_cast<G_CPTR(float)>(args.x_sc_va)[m0 + tid] : 0.0f;
     }
     __syncthreads();
@@ -333,7 +333,7 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& 
     };
 
     for (uint32_t g = 0u; g < n_groups; ++g) {
-        if (tid < 32u) {
+        if (tid < 64u) {
             x_gsum_lds[tid] = (tid < count)
                 ? x_gsum_ptr[static_cast<uint64_t>(m0 + tid) * n_groups + g]
                 : 0.0f;
@@ -345,7 +345,7 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& 
         for (uint32_t kt_chunk = 0u; kt_chunk < 16u; kt_chunk += 4u) {
             #pragma unroll
             for (int rep = 0; rep < 4; ++rep) {
-                const uint32_t idx = tid + static_cast<uint32_t>(rep) * 128u;
+                const uint32_t idx = tid + static_cast<uint32_t>(rep) * 256u;
                 const uint32_t tm = idx >> 4;
                 const uint32_t kw = idx & 15u;
                 if (tm < count) {
@@ -392,6 +392,7 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& 
                 f_acc[tm] += ws * (xm * static_cast<float>(acc[tm]) + wo * xg);
             }
         }
+        __syncthreads();
     }
 
     if (w_row_valid) {
@@ -409,22 +410,22 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& 
 #if defined(HIX2_RDNA3)
 template <bool UseSlc>
 __device__ __forceinline__ void fq4_gemm_a8_wmma_run(const Hix2Fq4GemmA8Args& args) {
-    const uint32_t m0 = static_cast<uint32_t>(blockIdx.x) * 32u;
+    const uint32_t m0 = static_cast<uint32_t>(blockIdx.x) * 64u;
     if (m0 >= args.m_tokens || args.k_cols == 0u || (args.k_cols % HIX2_FQ4_GROUP_SIZE) != 0u) return;
     const uint32_t rem = args.m_tokens - m0;
-    const uint32_t count = (rem < 32u) ? rem : 32u;
+    const uint32_t count = (rem < 64u) ? rem : 64u;
     const uint32_t rt = static_cast<uint32_t>(blockIdx.y);
     if (rt * 64u >= args.n_rows) return;
 
-    __shared__ __attribute__((aligned(16))) uint32_t x_lds[32][20];
-    __shared__ float x_sc_lds[32];
-    __shared__ float x_gsum_lds[32];
+    __shared__ __attribute__((aligned(16))) uint32_t x_lds[64][20];
+    __shared__ float x_sc_lds[64];
+    __shared__ float x_gsum_lds[64];
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-    if (tid < 32u) {
+    if (tid < 64u) {
         x_sc_lds[tid] = (tid < count) ? reinterpret_cast<G_CPTR(float)>(args.x_sc_va)[m0 + tid] : 0.0f;
     }
     __syncthreads();
@@ -453,7 +454,7 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_run(const Hix2Fq4GemmA8Args& ar
     const uint32_t col_hi = col_lo + 16u;
 
     for (uint32_t g = 0u; g < n_groups; ++g) {
-        if (tid < 32u) {
+        if (tid < 64u) {
             x_gsum_lds[tid] = (tid < count)
                 ? x_gsum_ptr[static_cast<uint64_t>(m0 + tid) * n_groups + g]
                 : 0.0f;
@@ -466,7 +467,7 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_run(const Hix2Fq4GemmA8Args& ar
         for (uint32_t kt_chunk = 0u; kt_chunk < 16u; kt_chunk += 4u) {
             #pragma unroll
             for (int rep = 0; rep < 4; ++rep) {
-                const uint32_t idx = tid + static_cast<uint32_t>(rep) * 128u;
+                const uint32_t idx = tid + static_cast<uint32_t>(rep) * 256u;
                 const uint32_t tm = idx >> 4;
                 const uint32_t kw = idx & 15u;
                 if (tm < count) {
@@ -514,6 +515,7 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_run(const Hix2Fq4GemmA8Args& ar
             f_lo[i] += ws_lo * (xm * static_cast<float>(c_lo[i]) + wo_lo * xg);
             f_hi[i] += ws_hi * (xm * static_cast<float>(c_hi[i]) + wo_hi * xg);
         }
+        __syncthreads();
     }
 
     const bool store_lo = (col_lo < args.n_rows);

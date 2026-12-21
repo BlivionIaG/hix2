@@ -4,6 +4,7 @@ const abi = @import("abi");
 const util_mod = @import("util");
 const cli_args = @import("args.zig");
 const hal = @import("../hal/hal.zig");
+const gguf = @import("../loader/gguf.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const model_config = @import("../loader/model_config.zig");
 const tokenizer = @import("../loader/tokenizer.zig");
@@ -275,6 +276,14 @@ fn serveHttpWithModel(
             defer c.allocator.free(tok_bytes);
             break :blk try tokenizer.BpeTokenizer.loadFromSlice(c.allocator, tok_bytes);
         }
+        break :blk null;
+    } else if (tok_override == null and c.tokenizer_path == null and c.pack_file_path != null and std.mem.endsWith(u8, c.pack_file_path.?, ".gguf")) blk: {
+        var gf = try gguf.GgufFile.open(c.allocator, c.pack_file_path.?);
+        defer gf.deinit();
+        if (gguf.synthesizeTokenizerJson(c.allocator, &gf)) |tok_bytes| {
+            defer c.allocator.free(tok_bytes);
+            break :blk try tokenizer.BpeTokenizer.loadFromSlice(c.allocator, tok_bytes);
+        } else |_| {}
         break :blk null;
     } else null;
     defer if (owned_tok) |*t| t.deinit();

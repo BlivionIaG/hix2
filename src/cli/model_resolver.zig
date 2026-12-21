@@ -688,6 +688,85 @@ pub fn resolveAndPrepareModel(
     }
 }
 
+/// Resolves a companion model spec (e.g., `--dflash2-model <org/repo|dir|file>`)
+/// to a local directory or weight file path, downloading HF snapshots when needed.
+pub fn resolveCompanionSpec(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    raw_spec: []const u8,
+    opts: ResolveOptions,
+    out: anytype,
+) ![]u8 {
+    const trimmed = std.mem.trim(u8, raw_spec, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidModelSpec;
+    if (std.mem.endsWith(u8, trimmed, ".gguf") or
+        std.mem.endsWith(u8, trimmed, ".fitq") or
+        std.mem.endsWith(u8, trimmed, ".safetensors"))
+    {
+        return allocator.dupe(u8, trimmed);
+    }
+    const parsed = try hf_hub.parseModelSpec(io, trimmed);
+    if (parsed.kind != .hf_repo) {
+        return allocator.dupe(u8, parsed.target);
+    }
+
+    const rev = parsed.inline_revision orelse opts.revision orelse hf_hub.DEFAULT_REVISION;
+    const cache_dir = try hf_hub.resolveCacheDir(allocator, io, opts.cache_dir, environ);
+    defer allocator.free(cache_dir);
+
+    if (opts.offline) {
+        const cached_sha = (try hf_hub.readCachedRevisionSha(allocator, io, cache_dir, parsed.target, rev)) orelse
+            return error.OfflineCacheMiss;
+        defer allocator.free(cached_sha);
+        return hf_hub.snapshotDirPath(allocator, cache_dir, parsed.target, cached_sha);
+    }
+
+    const endpoint = hf_hub.resolveHfEndpoint(environ);
+    const token = try hf_hub.resolveHfToken(allocator, io, opts.hf_token, environ);
+    defer if (token) |t| allocator.free(t);
+
+    try out.print("[hf] resolving companion {s}@{s} from {s}...\n", .{ parsed.target, rev, endpoint });
+    try out.flush();
+
+    var meta = try hf_hub.fetchRepoMeta(allocator, io, parsed.target, rev, token, endpoint);
+    defer meta.deinit();
+
+    const snap_dir = try hf_hub.snapshotDirPath(allocator, cache_dir, parsed.target, meta.sha);
+    errdefer allocator.free(snap_dir);
+    try hf_hub.ensureDirPath(io, snap_dir);
+
+    for ([_][]const u8{ "config.json", "generation_config.json", "packed_quant_config.json" }) |mf| {
+        if (meta.findFile(mf) != null) {
+            _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, mf, token, endpoint, out);
+        }
+    }
+    if (meta.findFile("model.safetensors") != null) {
+        _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, "model.safetensors", token, endpoint, out);
+    } else if (meta.findFile("model.safetensors.index.json") != null) {
+        _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, "model.safetensors.index.json", token, endpoint, out);
+        const idx_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors.index.json", .{snap_dir});
+        defer allocator.free(idx_path);
+        const idx_bytes = try std.Io.Dir.cwd().readFileAlloc(io, idx_path, allocator, .limited(32 * 1024 * 1024));
+        defer allocator.free(idx_bytes);
+        const shards = try extractWeightMapFiles(allocator, idx_bytes);
+        defer {
+            for (shards) |s| allocator.free(s);
+            allocator.free(shards);
+        }
+        for (shards) |shard_name| {
+            _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, shard_name, token, endpoint, out);
+        }
+    } else if (try meta.findUniqueFitq()) |fitq_info| {
+        _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, fitq_info.rfilename, token, endpoint, out);
+    } else {
+        return error.MissingModelWeights;
+    }
+
+    try hf_hub.writeCachedRevisionSha(allocator, io, cache_dir, parsed.target, rev, meta.sha);
+    return snap_dir;
+}
+
 /// Validates HF Hub HTTPS resolution + `config.json` validation without downloading multi-GB shards.
 pub fn runHfSelfTest(
     allocator: std.mem.Allocator,
