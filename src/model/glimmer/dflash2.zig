@@ -459,7 +459,8 @@ pub const GlimmerDFlash2Runtime = struct {
                         .out_stride = d.n_rows,
                         .group_size = d.group_size,
                         .out_f32 = 0,
-                        .use_slc = if (arch_spec.useSlcForMatrix(arch, m_tokens, 64, d.n_rows, d.k_cols, fq4_bpw_x16, true)) 1 else 0,
+                        // fq4_gemm_a8 loads 8B/lane strided across rows along K; L1/L2 cache-line reuse across 16 kt_loc steps requires use_slc=0.
+                        .use_slc = 0,
                         .out_mult = 1.0,
                     };
                     const kern = if (rn.wmma_enabled) rn.k.fq4_gemm_a8_wmma else rn.k.fq4_gemm_a8_nowmma;

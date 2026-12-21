@@ -283,15 +283,11 @@ __device__ __forceinline__ void fq4_gemv_a8_impl(const Hix2Fq4GemvA8Args& args) 
 // ---------------------------------------------------------------------------
 template <bool UseSlc>
 __device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& args) {
-    uint32_t bm = static_cast<uint32_t>(blockIdx.x);
-    uint32_t rt = static_cast<uint32_t>(blockIdx.y);
-    const uint32_t ntm = (args.m_tokens + 63u) >> 6;
-    const uint32_t ntn = (args.n_rows + 63u) >> 6;
-    kir_rasterize_2d_serpentine<kTargetArch.default_rast_m(8, 4)>(bm, rt, ntm, ntn);
-    const uint32_t m0 = bm * 64u;
+    const uint32_t m0 = static_cast<uint32_t>(blockIdx.x) * 64u;
     if (m0 >= args.m_tokens || args.k_cols == 0u || (args.k_cols % HIX2_FQ4_GROUP_SIZE) != 0u) return;
     const uint32_t rem = args.m_tokens - m0;
     const uint32_t count = (rem < 64u) ? rem : 64u;
+    const uint32_t rt = static_cast<uint32_t>(blockIdx.y);
     if (rt * 64u >= args.n_rows) return;
 
     __shared__ __attribute__((aligned(16))) uint32_t x_lds[64][20];
