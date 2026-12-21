@@ -8046,6 +8046,8 @@ fn forwardBatchImpl(
     var glp_alphas_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     var glp_masks_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
     if (self.steer) |*st| {
+        if (self.chunk_inflight[0]) try self.drainChunkSlot(0);
+        if (self.chunk_inflight[1]) try self.drainChunkSlot(1);
         var tok_cursor: usize = 0;
         for (items) |it| {
             const a_i = it.sampling.steer_alpha orelse st.default_alpha;
