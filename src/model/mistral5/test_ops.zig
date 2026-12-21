@@ -2927,6 +2927,7 @@ fn testGlpV1ToV4GpuParity(c: Ctx, out: anytype) !void {
             defer alloc.free(label);
             try report(out, label, util.common.compareF32(got[0 .. @as(usize, M_sub) * H], cpu_ref), 1e-5);
         }
+    }
 }
 
 fn testDecodeKernelsWave1b(c: Ctx, out: anytype) !void {
@@ -3284,6 +3285,14 @@ fn testDecodeKernelsWave1b(c: Ctx, out: anytype) !void {
         const tk_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(tk_h), 256);
         const part_d = try c.arena.alloc(M * n_qh * splits * hd * 4, 256);
         const lse_d = try c.arena.alloc(M * n_qh * splits * 4, 256);
+        const part_got_d = try c.arena.alloc(M * n_qh * splits * hd * 4, 256);
+        const lse_got_d = try c.arena.alloc(M * n_qh * splits * 4, 256);
+        const part_poison = try c.allocator.alloc(f32, M * n_qh * splits * hd);
+        defer c.allocator.free(part_poison);
+        @memset(part_poison, 1337.0);
+        const lse_poison = try c.allocator.alloc(f32, M * n_qh * splits);
+        defer c.allocator.free(lse_poison);
+        @memset(lse_poison, 1337.0);
         const out_ref_d = try c.arena.alloc(M * n_qh * hd * 2, 256);
         const out_got_d = try c.arena.alloc(M * n_qh * hd * 2, 256);
 
@@ -3315,23 +3324,28 @@ fn testDecodeKernelsWave1b(c: Ctx, out: anytype) !void {
             .{ .label = "mistral5_dsa_mqa_decode_4h_i8", .mode = abi.HIX2_M5_KV_MODE_INT8_PER32, .kc = kc_i8.va, .vc = vc_i8.va, .k_ref = c.k.dsa_mqa_decode_splitk_i8, .k_new = c.k.dsa_mqa_decode_4h_i8 },
         };
         for (dsa_cases) |dc| {
-            const da = abi.Hix2Mistral5DsaMqaDecodeArgs{
+            try c.device.copyH2D(c.arena.buf, part_got_d.offset, std.mem.sliceAsBytes(part_poison));
+            try c.device.copyH2D(c.arena.buf, lse_got_d.offset, std.mem.sliceAsBytes(lse_poison));
+            const da_ref = abi.Hix2Mistral5DsaMqaDecodeArgs{
                 .q_va = q_d.va, .k_cache_va = dc.kc, .v_cache_va = dc.vc, .topk_ids_va = tk_d.va,
                 .pos_ptr_va = 0, .partial_va = part_d.va, .lse_va = lse_d.va, .block_table_va = bt_d.va,
                 .host_kv_va = 0, .res_va = 0, .m_tokens = M, .n_q_heads = n_qh, .head_dim = hd,
                 .num_splits = splits, .topk = topk, .scale = attn_scale, .pos_imm = n_ctx - M - 1, .kv_mode = dc.mode,
             };
+            var da_got = da_ref;
+            da_got.partial_va = part_got_d.va;
+            da_got.lse_va = lse_got_d.va;
             const ra_ref = abi.Hix2Mistral5DsaMqaReduceArgs{
                 .partial_va = part_d.va, .lse_va = lse_d.va, .out_va = out_ref_d.va,
                 .m_tokens = M, .n_q_heads = n_qh, .head_dim = hd, .num_splits = splits,
             };
             const ra_got = abi.Hix2Mistral5DsaMqaReduceArgs{
-                .partial_va = part_d.va, .lse_va = lse_d.va, .out_va = out_got_d.va,
+                .partial_va = part_got_d.va, .lse_va = lse_got_d.va, .out_va = out_got_d.va,
                 .m_tokens = M, .n_q_heads = n_qh, .head_dim = hd, .num_splits = splits,
             };
-            try launch(c, dc.k_ref, .{ n_qh, splits, M }, .{ 64, 1, 1 }, da);
+            try launch(c, dc.k_ref, .{ n_qh, splits, M }, .{ 64, 1, 1 }, da_ref);
             try launch(c, c.k.dsa_mqa_reduce, .{ n_qh, M, 1 }, .{ 256, 1, 1 }, ra_ref);
-            try launch(c, dc.k_new, .{ (n_qh + 3) / 4, splits, M }, .{ 32, 1, 1 }, da);
+            try launch(c, dc.k_new, .{ (n_qh + 3) / 4, splits, M }, .{ 32, 1, 1 }, da_got);
             try launch(c, c.k.dsa_mqa_reduce, .{ n_qh, M, 1 }, .{ 256, 1, 1 }, ra_got);
 
             const o_ref = try c.allocator.alloc(u16, M * n_qh * hd);

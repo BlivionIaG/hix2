@@ -1046,7 +1046,7 @@ pub fn runBenchMistral5Kernels(
                 .{ .kern = k.v6_gemv_a8_grouped.?, .grid = .{ (M5Tp4.e_hid_loc + 15) / 16, pairs, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&g1) },
                 .{ .kern = k.clamped_relu2_fwht, .grid = .{ pairs, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&fq) },
                 .{ .kern = k.v6_gemv_a8_grouped.?, .grid = .{ (M5Tp4.l_lat + 15) / 16, pairs, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&g2) },
-                .{ .kern = k.moe_weighted_reduce, .grid = .{ (M5Tp4.l_lat + 255) / 256, m, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&red) },
+                .{ .kern = k.moe_weighted_reduce, .grid = .{ m, (M5Tp4.l_lat + 255) / 256, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&red) },
             });
             var eb: [64]u8 = undefined;
             try printLine(out, try std.fmt.bufPrint(&eb, "moe_grouped cid18 w1  m={d}", .{m}), st_w1, "");
@@ -1061,7 +1061,7 @@ pub fn runBenchMistral5Kernels(
                     .{ .kern = kcg, .grid = .{ (M5Tp4.e_hid_loc + 15) / 16, pairs, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&g1) },
                     .{ .kern = k.clamped_relu2_fwht, .grid = .{ pairs, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&fq) },
                     .{ .kern = kcg, .grid = .{ (M5Tp4.l_lat + 15) / 16, pairs, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&g2) },
-                    .{ .kern = k.moe_weighted_reduce, .grid = .{ (M5Tp4.l_lat + 255) / 256, m, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&red) },
+                    .{ .kern = k.moe_weighted_reduce, .grid = .{ m, (M5Tp4.l_lat + 255) / 256, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&red) },
                 });
                 try printLine(out, try std.fmt.bufPrint(&eb, "moe_cid18_128 w1      m={d}", .{m}), st_w1_sp, "");
                 try printLine(out, try std.fmt.bufPrint(&eb, "moe_cid18_128 all     m={d}", .{m}), st_all_sp, "");
@@ -1135,7 +1135,12 @@ pub fn runBenchMistral5Kernels(
         const galog_d = try arena.alloc(M5Tp4.gdp_heads * 4, 256);
         const gdtb_d = try arena.alloc(M5Tp4.gdp_heads * 4, 256);
         const gnw_d = try arena.alloc(M5Tp4.gdp_heads * M5Tp4.gdp_dv * 2, 256);
-        const gst_d = try arena.alloc(M5Tp4.gdp_heads * M5Tp4.gdp_dv * M5Tp4.gdp_dk * 4, 256);
+        const gdp_st_bytes: usize = M5Tp4.gdp_heads * M5Tp4.gdp_dv * M5Tp4.gdp_dk * 4;
+        var gst_seqs_d: [4]arena_mod.VramSlice = undefined;
+        for (0..4) |si| {
+            gst_seqs_d[si] = try arena.alloc(gdp_st_bytes, 256);
+        }
+        const gst_d = gst_seqs_d[0];
 
         for ([_]u32{ 1, 2, 4 }) |m| {
             const gs_a = abi.Hix2Mistral5GdpStepArgs{
@@ -1167,14 +1172,18 @@ pub fn runBenchMistral5Kernels(
             // Split-DV register-resident GDP: m=1, m=2 (banked), and batched c=4 (n_seqs=4, m=1)
             const gyraw_d = try arena.alloc(max_m * M5Tp4.gdp_heads * 64 * 4, 256);
             for ([_]u32{ 1, 2, 4 }) |m| {
-                const sp_a = abi.Hix2Mistral5GdpStepSplitArgs{
+                var sp_a = abi.Hix2Mistral5GdpStepSplitArgs{
                     .q_va = gq_d.va, .k_va = gk_d.va, .v_va = gv_d.va, .a_va = ga_d.va, .b_va = gb_d.va,
                     .a_log_va = galog_d.va, .dt_bias_va = gdtb_d.va,
-                    .state_src_vas = @splat(gst_d.va), .state_dst_vas = @splat(gst_d.va), .y_raw_va = gyraw_d.va,
+                    .state_src_vas = @splat(0), .state_dst_vas = @splat(0), .y_raw_va = gyraw_d.va,
                     .tok_offs = .{ 0, 1, 2, 3, 4, 5, 6, 7 }, .seq_ms = @splat(1),
                     .n_seqs = m, .num_heads = M5Tp4.gdp_heads, .update_state = 1, .banked_mode = 0,
                     .l2_eps = 1e-6, .q_scale = 1.0 / @sqrt(@as(f32, 128.0)),
                 };
+                for (0..m) |si| {
+                    sp_a.state_src_vas[si] = gst_seqs_d[si].va;
+                    sp_a.state_dst_vas[si * 2] = gst_seqs_d[si].va;
+                }
                 const gng_a = abi.Hix2Mistral5GdpNormGateArgs{
                     .y_raw_va = gyraw_d.va, .z_va = gz_d.va, .norm_w_va = gnw_d.va, .out_va = go_d.va,
                     .m_tokens = m, .num_heads = M5Tp4.gdp_heads, .norm_eps = 1e-5, .pad = 0,
@@ -1214,9 +1223,10 @@ pub fn runBenchMistral5Kernels(
             const dout_d = try arena.alloc(max_m * M5Tp4.dsa_qh * M5Tp4.dsa_hd * 2, 256);
             const kc_f16 = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.fp16, M5Tp4.dsa_hd), 256);
             const vc_f16 = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.fp16, M5Tp4.dsa_hd), 256);
+            const ikc_f16 = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.fp16, M5Tp4.idx_hd), 256);
             const kc_i8 = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.int8_per32, M5Tp4.dsa_hd), 256);
             const vc_i8 = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.int8_per32, M5Tp4.dsa_hd), 256);
-            const ikc_tmp = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.int8_per32, M5Tp4.idx_hd), 256);
+            const ikc_i8 = try arena.alloc(@as(usize, n_blks) * types.kvPoolBlockBytes(.int8_per32, M5Tp4.idx_hd), 256);
             const kin_tmp = try arena.alloc(1024 * M5Tp4.dsa_hd * 2, 256);
             const vin_tmp = try arena.alloc(1024 * M5Tp4.dsa_hd * 2, 256);
             const ikin_tmp = try arena.alloc(1024 * M5Tp4.idx_hd * 2, 256);
@@ -1227,12 +1237,13 @@ pub fn runBenchMistral5Kernels(
                 mode_u32: u32,
                 kc: u64,
                 vc: u64,
+                ikc: u64,
                 k_com: hal.KernelDesc,
                 k_dec: hal.KernelDesc,
                 k_dec4: hal.KernelDesc,
             }{
-                .{ .name = "fp16", .mode_u32 = abi.HIX2_M5_KV_MODE_FP16, .kc = kc_f16.va, .vc = vc_f16.va, .k_com = k.dsa_kv_commit, .k_dec = k.dsa_mqa_decode_splitk, .k_dec4 = k.dsa_mqa_decode_4h },
-                .{ .name = "i8  ", .mode_u32 = abi.HIX2_M5_KV_MODE_INT8_PER32, .kc = kc_i8.va, .vc = vc_i8.va, .k_com = k.dsa_kv_commit_i8, .k_dec = k.dsa_mqa_decode_splitk_i8, .k_dec4 = k.dsa_mqa_decode_4h_i8 },
+                .{ .name = "fp16", .mode_u32 = abi.HIX2_M5_KV_MODE_FP16, .kc = kc_f16.va, .vc = vc_f16.va, .ikc = ikc_f16.va, .k_com = k.dsa_kv_commit, .k_dec = k.dsa_mqa_decode_splitk, .k_dec4 = k.dsa_mqa_decode_4h },
+                .{ .name = "i8  ", .mode_u32 = abi.HIX2_M5_KV_MODE_INT8_PER32, .kc = kc_i8.va, .vc = vc_i8.va, .ikc = ikc_i8.va, .k_com = k.dsa_kv_commit_i8, .k_dec = k.dsa_mqa_decode_splitk_i8, .k_dec4 = k.dsa_mqa_decode_4h_i8 },
             };
             const dpart64_d = try arena.alloc(max_m * M5Tp4.dsa_qh * 64 * M5Tp4.dsa_hd * 4, 256);
             const dlse64_d = try arena.alloc(max_m * M5Tp4.dsa_qh * 64 * 4, 256);
@@ -1241,7 +1252,7 @@ pub fn runBenchMistral5Kernels(
                 while (fpos < max_ctx) : (fpos += 1024) {
                     const fill_a = abi.Hix2Mistral5DsaKvCommitArgs{
                         .k_in_va = kin_tmp.va, .v_in_va = vin_tmp.va, .idx_k_in_va = ikin_tmp.va,
-                        .k_cache_va = dm.kc, .v_cache_va = dm.vc, .idx_k_cache_va = ikc_tmp.va,
+                        .k_cache_va = dm.kc, .v_cache_va = dm.vc, .idx_k_cache_va = dm.ikc,
                         .pos_ptr_va = 0, .block_table_va = bt_d.va, .ring_kv_va = 0, .res_va = 0,
                         .m_tokens = 1024, .head_dim = M5Tp4.dsa_hd, .idx_dim = M5Tp4.idx_hd,
                         .max_seq_len = max_ctx, .kv_mode = dm.mode_u32, .pos_imm = fpos,
@@ -1262,7 +1273,7 @@ pub fn runBenchMistral5Kernels(
                     };
                     const st_dm = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
                         .{ .kern = dm.k_dec, .grid = .{ M5Tp4.dsa_qh, 16, m }, .block = .{ 64, 1, 1 }, .args_bytes = std.mem.asBytes(&dec_a) },
-                        .{ .kern = k.dsa_mqa_reduce, .grid = .{ M5Tp4.dsa_qh, m, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&red_a) },
+                        .{ .kern = k.dsa_mqa_reduce, .grid = .{ M5Tp4.dsa_qh, m, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&red_a) },
                     });
                     const sp4: u32 = if (m == 1) 64 else if (m <= 2) 32 else 16;
                     var dec4_a = dec_a;

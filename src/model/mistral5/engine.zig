@@ -1371,13 +1371,62 @@ pub const Mistral5Engine = struct {
         return false;
     }
 
-    fn needDecodeBoundaryAlign(self: *const Mistral5Engine, sl: *const Slot) bool {
-        if (self.radix == null) return false;
-        if ((sl.seq.pos & 1) == 0) return false;
+    fn isDecodeBoundaryAlignNeeded(pos: u32, last_captured_prefix_pos: usize, has_radix: bool) bool {
+        if (!has_radix) return false;
+        if ((pos & 1) == 0) return false;
         // Take one 1-token normal decode step right before a >=128-token block boundary so odd
         // prompt lengths or prior MTP rejections re-align to even positions for all future blocks.
-        return (sl.seq.pos + 1 >= sl.last_captured_prefix_pos + 128) and
-            ((sl.seq.pos + 1) % types.KV_BLOCK_SIZE == 0);
+        return (@as(usize, pos) + 1 >= last_captured_prefix_pos + 128) and
+            ((pos + 1) % types.KV_BLOCK_SIZE == 0);
+    }
+
+    fn canBatchMtpState(
+        active_mtp: bool,
+        batch_mtp: bool,
+        gdp_split: bool,
+        max_m: u32,
+        n_dec: usize,
+        has_draft: bool,
+        temperature: f32,
+        processed_pos: usize,
+        seq_pos: u32,
+        last_captured_prefix_pos: usize,
+        max_seq_len: u32,
+        has_radix: bool,
+    ) bool {
+        if (n_dec < 2 or n_dec > 8 or (2 * n_dec) > max_m or !active_mtp or !batch_mtp or !gdp_split) return false;
+        if (!has_draft or temperature > 0.0 or processed_pos + 2 >= max_seq_len) return false;
+        return !isDecodeBoundaryAlignNeeded(seq_pos, last_captured_prefix_pos, has_radix);
+    }
+
+    fn canBatchMtpSlot(
+        active_mtp: bool,
+        batch_mtp: bool,
+        gdp_split: bool,
+        max_m: u32,
+        n_dec: usize,
+        sl: *const Slot,
+        max_seq_len: u32,
+        has_radix: bool,
+    ) bool {
+        return canBatchMtpState(
+            active_mtp,
+            batch_mtp,
+            gdp_split,
+            max_m,
+            n_dec,
+            sl.has_draft,
+            sl.sampling.temperature,
+            sl.processed_pos,
+            sl.seq.pos,
+            sl.last_captured_prefix_pos,
+            max_seq_len,
+            has_radix,
+        );
+    }
+
+    fn needDecodeBoundaryAlign(self: *const Mistral5Engine, sl: *const Slot) bool {
+        return isDecodeBoundaryAlignNeeded(sl.seq.pos, sl.last_captured_prefix_pos, self.radix != null);
     }
 
     pub fn step(self: *Mistral5Engine) !bool {
@@ -1406,7 +1455,7 @@ pub const Mistral5Engine = struct {
                 }
             } else {
                 if (n_dec < max_batch_slots) {
-                    const use_mtp_step = self.active_mtp and sl.has_draft and !self.needDecodeBoundaryAlign(sl);
+                    const use_mtp_step = self.active_mtp and (2 <= self.rn.max_m) and sl.has_draft and !self.needDecodeBoundaryAlign(sl);
                     const dec_lookahead: u32 = if (use_mtp_step) 2 else 1;
                     const need_b = extraBlocksForEndPos(&sl.seq, self.cfg.max_seq_len, sl.seq.pos + dec_lookahead);
                     if (need_b > free_rem) {
@@ -1466,15 +1515,15 @@ pub const Mistral5Engine = struct {
         }
 
         if (n_dec > 0 and (pf_slot == null or !self.prefer_prefill)) {
-            if (n_dec == 1 and self.active_mtp and dec_slots[0].has_draft and
+            if (n_dec == 1 and (2 <= self.rn.max_m) and self.active_mtp and dec_slots[0].has_draft and
                 !self.needDecodeBoundaryAlign(dec_slots[0]) and
                 dec_slots[0].sampling.temperature <= 0.0 and
                 dec_slots[0].processed_pos + 2 < self.cfg.max_seq_len)
             {
                 try self.runMtpVerifyStep(dec_slots[0]);
-            } else if (n_dec >= 2 and n_dec <= 8 and self.active_mtp and self.rn.m5_batch_mtp and self.rn.m5_gdp_split and blk_bm: {
+            } else if (n_dec >= 2 and n_dec <= 8 and (2 * n_dec) <= self.rn.max_m and self.active_mtp and self.rn.m5_batch_mtp and self.rn.m5_gdp_split and blk_bm: {
                 for (dec_slots[0..n_dec]) |sl| {
-                    if (!sl.has_draft or sl.sampling.temperature > 0.0 or sl.processed_pos + 2 >= self.cfg.max_seq_len) {
+                    if (!canBatchMtpSlot(self.active_mtp, self.rn.m5_batch_mtp, self.rn.m5_gdp_split, self.rn.max_m, n_dec, sl, self.cfg.max_seq_len, self.radix != null)) {
                         break :blk_bm false;
                     }
                 }
@@ -1639,4 +1688,15 @@ test "Mistral5 estimateVramBreakdown and computePoolBlocksForBudget account for 
     const blocks_base = computePoolBlocksForBudget(&info, cfg_base, 1, tight_budget);
     const blocks_steer = computePoolBlocksForBudget(&info, cfg_steer, 1, tight_budget);
     try std.testing.expect(blocks_steer < blocks_base);
+}
+
+test "mistral5 batched MTP eligibility checks max_m capacity and boundary alignment" {
+    // 3 slots * 2 = 6 rows exceeds max_m = 4 -> rejected, fits max_m = 6 -> accepted.
+    try std.testing.expect(!Mistral5Engine.canBatchMtpState(true, true, true, 4, 3, true, 0.0, 120, 125, 0, 4096, true));
+    try std.testing.expect(Mistral5Engine.canBatchMtpState(true, true, true, 6, 3, true, 0.0, 120, 125, 0, 4096, true));
+
+    // Odd slot right before 128-token prefix checkpoint must drop to 1-token boundary alignment when radix is active.
+    try std.testing.expect(!Mistral5Engine.canBatchMtpState(true, true, true, 8, 2, true, 0.0, 120, 127, 0, 4096, true));
+    // Without radix cache, boundary alignment is not triggered.
+    try std.testing.expect(Mistral5Engine.canBatchMtpState(true, true, true, 8, 2, true, 0.0, 120, 127, 0, 4096, false));
 }

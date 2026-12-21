@@ -5189,12 +5189,15 @@ __device__ __forceinline__ void v6_gemv_a8_multi_soa_exec(
     V6MultiRowVal mv = {};
     const uint32_t ucid = hix2_readfirst_u32(static_cast<uint32_t>(desc->uniform_cid));
     const uint32_t has_cb3 = hix2_readfirst_u32(desc->flags & HIX2_HI2V6_FLAG_HAS_CB3);
+    const uint32_t raw_slc = hix2_readfirst_u32(use_slc);
+    const uint32_t slc_only = raw_slc & 1u;
+    const bool allow_cid18 = ((raw_slc & 2u) == 0u);
     if (ucid == 23u || ucid == 9u) {
-        v6_gemv_a8_multi_dot_soa_fast<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, ucid == 9u, mv, use_slc);
-    } else if (ucid == 18u && has_cb3 == 0u) {
-        v6_gemv_a8_multi_dot_soa_cid18<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, use_slc);
+        v6_gemv_a8_multi_dot_soa_fast<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, ucid == 9u, mv, slc_only);
+    } else if (allow_cid18 && ucid == 18u && has_cb3 == 0u) {
+        v6_gemv_a8_multi_dot_soa_cid18<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
     } else {
-        v6_gemv_a8_multi_dot<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, use_slc);
+        v6_gemv_a8_multi_dot<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, x_i8_va, mv, slc_only);
     }
     v6_gemv_a8_multi_store<MAX_M, IS_GROUPED>(desc, rt, wave, lane, m_cnt, m_base, xr_lo, xr_hi, op_lo, op_hi, x_sc_va, out_va, out_stride, out_f32, mv);
 }
@@ -5218,7 +5221,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dense_impl(Hix2V5GemvA8Args arg
     if ((hix2_readfirst_u32(desc->flags) & HIX2_HI2V6_FLAG_SOA) == 0u) {
         v6_gemv_a8_multi_coop_non_soa<MAX_M, false>(
             desc, rt, wave, lane, m_cnt, m_base, 0u, 0u, 0u, 0u,
-            args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32, use_slc);
+            args.x_i8_va, args.x_sc_va, args.out_va, args.out_stride, args.out_f32, use_slc & 1u);
         return;
     }
     if (wave >= 4u) return;

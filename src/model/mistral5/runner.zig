@@ -301,11 +301,34 @@ fn computeSeqAndBankKey(
     return .{ .seq_key = h.final(), .bank_key = bk };
 }
 
+const MAX_CACHED_GRAPHS_MAIN: usize = 64;
+const MAX_CACHED_GRAPHS_MTP: usize = 32;
+const KA_BYTES_MAIN: usize = 512 * 1024;
+const KA_BYTES_MTP_SINGLE: usize = 32 * 1024;
+const KA_BYTES_MTP_MULTI: usize = 64 * 1024;
+
 const GraphEntry = struct {
     key: GraphKey,
     graphs: [abi.HIX2_TP_MAX_WORLD]aql_graph.AqlGraph,
     n_ranks: u32,
+    last_used: u64 = 0,
 };
+
+fn selectLruGraphEvictIdx(entries: []const GraphEntry, is_mtp: bool) ?usize {
+    var count: usize = 0;
+    var victim_idx: ?usize = null;
+    var min_used: u64 = std.math.maxInt(u64);
+    const cap: usize = if (is_mtp) MAX_CACHED_GRAPHS_MTP else MAX_CACHED_GRAPHS_MAIN;
+    for (entries, 0..) |ge, idx| {
+        if ((ge.key.kind != 0) != is_mtp) continue;
+        count += 1;
+        if (ge.last_used < min_used) {
+            min_used = ge.last_used;
+            victim_idx = idx;
+        }
+    }
+    return if (count >= cap) victim_idx else null;
+}
 
 pub fn allocSeqState(
     allocator: std.mem.Allocator,
@@ -439,6 +462,7 @@ pub const Runner = struct {
     m5_plain8_gemv: bool = true,
     m5_smalln_gemv: bool = true,
     graphs: std.ArrayList(GraphEntry) = .empty,
+    graph_clock: u64 = 0,
     host_tok_buf: [MAX_LOGIT_ROWS]u32 = @splat(0),
     steer: ?types.Mistral5SteerRuntime = null,
 
@@ -616,7 +640,90 @@ pub const Runner = struct {
             const tp_bytes = @max(@as(usize, 4 * 1024 * 1024), @as(usize, max_m) * mc.hidden_size * 4);
             res.tp_group = try tp_group_mod.TpGroup.init(allocator, io, device, hsaco_dir, topo, mem_kind, dev_indices, tp_bytes);
         }
+        try res.graphs.ensureTotalCapacity(allocator, MAX_CACHED_GRAPHS_MAIN + MAX_CACHED_GRAPHS_MTP);
         return res;
+    }
+
+    fn prepareGraphOrReplay(
+        self: *Runner,
+        gkey: GraphKey,
+        ka_bytes: usize,
+        capture_sink: *aql_graph.GraphCaptureSink,
+        steer_ctxs: ?[]const glp_runtime.GlpStepCtx,
+        replayed: *bool,
+    ) !?*GraphEntry {
+        const w = self.ranks.len;
+        for (self.graphs.items) |*ge| {
+            if (std.meta.eql(ge.key, gkey)) {
+                self.graph_clock += 1;
+                ge.last_used = self.graph_clock;
+                try capture_sink.validateBeforeReplay(&ge.graphs[0]);
+                for (0..w) |ri| {
+                    if (steer_ctxs) |ctxs| {
+                        ge.graphs[ri].applyPatchContext(.{
+                            .glp_alphas_va = ctxs[ri].alphas_va,
+                            .glp_masks_va = ctxs[ri].masks_va,
+                        });
+                    }
+                    try self.device.replayGraph(self.ranks[ri].q, &ge.graphs[ri], null);
+                }
+                _ = try capture_sink.markReplayed(&ge.graphs[0], false);
+                replayed.* = true;
+                return null;
+            }
+        }
+        const is_mtp = (gkey.kind != 0);
+        if (selectLruGraphEvictIdx(self.graphs.items, is_mtp)) |victim_idx| {
+            try self.syncAll();
+            var victim = self.graphs.swapRemove(victim_idx);
+            for (0..victim.n_ranks) |ri| {
+                victim.graphs[ri].deinit();
+            }
+        }
+        var graphs_tmp: [abi.HIX2_TP_MAX_WORLD]aql_graph.AqlGraph = undefined;
+        var init_ranks: usize = 0;
+        errdefer for (0..init_ranks) |ri| graphs_tmp[ri].deinit();
+        for (0..w) |ri| {
+            graphs_tmp[ri] = try hal.AqlGraph.init(self.allocator, self.device, self.ranks[ri].dev_idx, ka_bytes);
+            init_ranks += 1;
+        }
+        self.graph_clock += 1;
+        try self.graphs.append(self.allocator, .{
+            .key = gkey,
+            .graphs = graphs_tmp,
+            .n_ranks = @intCast(w),
+            .last_used = self.graph_clock,
+        });
+        init_ranks = 0;
+        const new_ent = &self.graphs.items[self.graphs.items.len - 1];
+        for (0..w) |ri| {
+            try self.device.beginGraphCapture(self.ranks[ri].q, &new_ent.graphs[ri]);
+        }
+        capture_sink.markCaptureStart(&new_ent.graphs[0]);
+        replayed.* = false;
+        return new_ent;
+    }
+
+    fn finishAndReplayGraph(
+        self: *Runner,
+        ent: *GraphEntry,
+        capture_sink: *aql_graph.GraphCaptureSink,
+        steer_ctxs: ?[]const glp_runtime.GlpStepCtx,
+    ) !void {
+        const w = self.ranks.len;
+        for (0..w) |ri| {
+            try self.device.endGraphCapture(self.ranks[ri].q);
+            if (steer_ctxs) |ctxs| {
+                ent.graphs[ri].applyPatchContext(.{
+                    .glp_alphas_va = ctxs[ri].alphas_va,
+                    .glp_masks_va = ctxs[ri].masks_va,
+                });
+            }
+        }
+        _ = try capture_sink.markReplayed(&ent.graphs[0], true);
+        for (0..w) |ri| {
+            try self.device.replayGraph(self.ranks[ri].q, &ent.graphs[ri], null);
+        }
     }
 
     pub fn deinit(self: *Runner) void {
@@ -964,7 +1071,7 @@ pub const Runner = struct {
                         .expert_mod = 1,
                         .x_src_div = 1,
                         .out_f32 = 0,
-                        .use_slc = 1,
+                        .use_slc = if (self.m5_cid18_gemv) 1 else 3,
                     };
                     const v6_soa = (hm.desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
                     const can_cid18_soa = self.m5_cid18_gemv and rk.is_rdna2 and v6_soa and
@@ -1385,7 +1492,7 @@ pub const Runner = struct {
                             .out_va = rk.scratch.moe_slot_w1.va,
                             .out_stride = eb.w1_rows_local,
                             .out_f32 = 0,
-                            .use_slc = 1,
+                            .use_slc = if (self.m5_cid18_gemv) 1 else 3,
                             .x_is_pid = 0,
                         };
                         const w1_soa = (eb.w1_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
@@ -1437,7 +1544,7 @@ pub const Runner = struct {
                             .out_va = rk.scratch.moe_slot_w2.va,
                             .out_stride = eb.w2_rows,
                             .out_f32 = 0,
-                            .use_slc = 1,
+                            .use_slc = if (self.m5_cid18_gemv) 1 else 3,
                             .x_is_pid = 1,
                         };
                         const w2_soa = (eb.w2_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
@@ -1778,7 +1885,14 @@ pub const Runner = struct {
             try st.prepareStepSlices(st.host_tok_alphas[0..m_tokens], null, &steer_ctxs);
         }
 
-        const use_banked_gdp = is_decode and ((seqs.len == 1 and m_tokens > 1) or (seqs.len > 1 and m_tokens == 2 * seqs.len));
+        var all_pairs = seqs.len > 1;
+        for (toks_per_seq) |ts| {
+            if (ts.len != 2) {
+                all_pairs = false;
+                break;
+            }
+        }
+        const use_banked_gdp = is_decode and ((seqs.len == 1 and m_tokens > 1) or all_pairs);
         if (capture_sink != null and is_decode and seqs.len >= 1) {
             var max_pos: u32 = 0;
             for (seqs, toks_per_seq) |sl, ts| {
@@ -1800,37 +1914,10 @@ pub const Runner = struct {
                 .kind = 0,
                 .accept_mask = 0,
             };
-            for (self.graphs.items) |*ge| {
-                if (std.meta.eql(ge.key, gkey)) {
-                    try capture_sink.?.validateBeforeReplay(&ge.graphs[0]);
-                    for (0..w) |ri| {
-                        if (steer_active) {
-                            ge.graphs[ri].applyPatchContext(.{
-                                .glp_alphas_va = steer_ctxs[ri].alphas_va,
-                                .glp_masks_va = steer_ctxs[ri].masks_va,
-                            });
-                        }
-                        try self.device.replayGraph(self.ranks[ri].q, &ge.graphs[ri], null);
-                    }
-                    _ = try capture_sink.?.markReplayed(&ge.graphs[0], false);
-                    return;
-                }
-            }
-            var graphs_tmp: [abi.HIX2_TP_MAX_WORLD]aql_graph.AqlGraph = undefined;
-            var init_ranks: usize = 0;
-            errdefer for (0..init_ranks) |ri| graphs_tmp[ri].deinit();
-            for (0..w) |ri| {
-                graphs_tmp[ri] = try hal.AqlGraph.init(self.allocator, self.device, self.ranks[ri].dev_idx, 1024 * 1024);
-                init_ranks += 1;
-            }
-            try self.graphs.append(self.allocator, .{ .key = gkey, .graphs = graphs_tmp, .n_ranks = @intCast(w) });
-            init_ranks = 0;
-            const new_ent = &self.graphs.items[self.graphs.items.len - 1];
-            active_graph_ent = new_ent;
-            for (0..w) |ri| {
-                try self.device.beginGraphCapture(self.ranks[ri].q, &new_ent.graphs[ri]);
-            }
-            capture_sink.?.markCaptureStart(&new_ent.graphs[0]);
+            var graph_replayed = false;
+            const opt_steer: ?[]const glp_runtime.GlpStepCtx = if (steer_active) steer_ctxs[0..w] else null;
+            active_graph_ent = try self.prepareGraphOrReplay(gkey, KA_BYTES_MAIN, capture_sink.?, opt_steer, &graph_replayed);
+            if (graph_replayed) return;
         }
 
         // 1) Initialize wide residual streams from (optionally vocab-sharded) tok_embeddings
@@ -1985,11 +2072,11 @@ pub const Runner = struct {
                         const v_ch = g.n_heads_local * 3 * 64;
 
                         const can_split_gdp = is_decode and self.m5_gdp_split and (seqs.len >= 1) and (seqs.len <= 8) and
-                            ((!use_banked_gdp) or (seqs.len == 1 and m_tokens <= types.GDP_BANKS) or (seqs.len > 1 and m_tokens == 2 * seqs.len));
+                            ((!use_banked_gdp) or (seqs.len == 1 and m_tokens <= types.GDP_BANKS) or all_pairs);
                         if (can_split_gdp) {
                             const gi = blk0.gdp_idx;
                             var tok_off: u32 = 0;
-                            const can_batch_banked = (seqs.len > 1 and m_tokens == 2 * seqs.len) or (seqs.len == 1 and m_tokens <= 2);
+                            const can_batch_banked = all_pairs or (seqs.len == 1 and m_tokens <= 2);
                             if (use_banked_gdp and !can_batch_banked) {
                                 for (seqs, toks_per_seq) |sl, ts| {
                                     const st = &sl.ranks[rk.rank];
@@ -2658,19 +2745,8 @@ pub const Runner = struct {
         }
 
         if (active_graph_ent) |ent| {
-            for (0..w) |ri| {
-                try self.device.endGraphCapture(self.ranks[ri].q);
-                if (steer_active) {
-                    ent.graphs[ri].applyPatchContext(.{
-                        .glp_alphas_va = steer_ctxs[ri].alphas_va,
-                        .glp_masks_va = steer_ctxs[ri].masks_va,
-                    });
-                }
-            }
-            _ = try capture_sink.?.markReplayed(&ent.graphs[0], true);
-            for (0..w) |ri| {
-                try self.device.replayGraph(self.ranks[ri].q, &ent.graphs[ri], null);
-            }
+            const opt_steer: ?[]const glp_runtime.GlpStepCtx = if (steer_active) steer_ctxs[0..w] else null;
+            try self.finishAndReplayGraph(ent, capture_sink.?, opt_steer);
         }
     }
 
@@ -2804,33 +2880,13 @@ pub const Runner = struct {
                 .kind = 1,
                 .accept_mask = 0,
             };
-            for (self.graphs.items) |*ge| {
-                if (std.meta.eql(ge.key, gkey)) {
-                    try capture_sink.?.validateBeforeReplay(&ge.graphs[0]);
-                    for (0..w) |ri| {
-                        try self.device.replayGraph(self.ranks[ri].q, &ge.graphs[ri], null);
-                    }
-                    _ = try capture_sink.?.markReplayed(&ge.graphs[0], false);
-                    var out_rep: [1]u32 = undefined;
-                    try self.syncAndReadArgmaxTokens(1, &out_rep);
-                    return out_rep[0];
-                }
+            var graph_replayed = false;
+            active_graph_ent = try self.prepareGraphOrReplay(gkey, KA_BYTES_MTP_SINGLE, capture_sink.?, null, &graph_replayed);
+            if (graph_replayed) {
+                var out_rep: [1]u32 = undefined;
+                try self.syncAndReadArgmaxTokens(1, &out_rep);
+                return out_rep[0];
             }
-            var graphs_tmp: [abi.HIX2_TP_MAX_WORLD]aql_graph.AqlGraph = undefined;
-            var init_ranks: usize = 0;
-            errdefer for (0..init_ranks) |ri| graphs_tmp[ri].deinit();
-            for (0..w) |ri| {
-                graphs_tmp[ri] = try hal.AqlGraph.init(self.allocator, self.device, self.ranks[ri].dev_idx, 1024 * 1024);
-                init_ranks += 1;
-            }
-            try self.graphs.append(self.allocator, .{ .key = gkey, .graphs = graphs_tmp, .n_ranks = @intCast(w) });
-            init_ranks = 0;
-            const new_ent = &self.graphs.items[self.graphs.items.len - 1];
-            active_graph_ent = new_ent;
-            for (0..w) |ri| {
-                try self.device.beginGraphCapture(self.ranks[ri].q, &new_ent.graphs[ri]);
-            }
-            capture_sink.?.markCaptureStart(&new_ent.graphs[0]);
         }
 
         for (self.ranks, 0..) |*rk, ri| {
@@ -2992,13 +3048,7 @@ pub const Runner = struct {
         try self.submitArgmaxStepTokens(1);
 
         if (active_graph_ent) |ent| {
-            for (0..w) |ri| {
-                try self.device.endGraphCapture(self.ranks[ri].q);
-            }
-            _ = try capture_sink.?.markReplayed(&ent.graphs[0], true);
-            for (0..w) |ri| {
-                try self.device.replayGraph(self.ranks[ri].q, &ent.graphs[ri], null);
-            }
+            try self.finishAndReplayGraph(ent, capture_sink.?, null);
         }
 
         var out: [1]u32 = undefined;
@@ -3056,33 +3106,13 @@ pub const Runner = struct {
                 .kind = 2,
                 .accept_mask = 0,
             };
-            for (self.graphs.items) |*ge| {
-                if (std.meta.eql(ge.key, gkey)) {
-                    try capture_sink.?.validateBeforeReplay(&ge.graphs[0]);
-                    for (0..w) |ri| {
-                        try self.device.replayGraph(self.ranks[ri].q, &ge.graphs[ri], null);
-                    }
-                    _ = try capture_sink.?.markReplayed(&ge.graphs[0], false);
-                    var out_rep: [1]u32 = undefined;
-                    try self.syncAndReadArgmaxTokens(1, &out_rep);
-                    return out_rep[0];
-                }
+            var graph_replayed = false;
+            active_graph_ent = try self.prepareGraphOrReplay(gkey, KA_BYTES_MTP_SINGLE, capture_sink.?, null, &graph_replayed);
+            if (graph_replayed) {
+                var out_rep: [1]u32 = undefined;
+                try self.syncAndReadArgmaxTokens(1, &out_rep);
+                return out_rep[0];
             }
-            var graphs_tmp: [abi.HIX2_TP_MAX_WORLD]aql_graph.AqlGraph = undefined;
-            var init_ranks: usize = 0;
-            errdefer for (0..init_ranks) |ri| graphs_tmp[ri].deinit();
-            for (0..w) |ri| {
-                graphs_tmp[ri] = try hal.AqlGraph.init(self.allocator, self.device, self.ranks[ri].dev_idx, 1024 * 1024);
-                init_ranks += 1;
-            }
-            try self.graphs.append(self.allocator, .{ .key = gkey, .graphs = graphs_tmp, .n_ranks = @intCast(w) });
-            init_ranks = 0;
-            const new_ent = &self.graphs.items[self.graphs.items.len - 1];
-            active_graph_ent = new_ent;
-            for (0..w) |ri| {
-                try self.device.beginGraphCapture(self.ranks[ri].q, &new_ent.graphs[ri]);
-            }
-            capture_sink.?.markCaptureStart(&new_ent.graphs[0]);
         }
 
         for (self.ranks, 0..) |*rk, ri| {
@@ -3225,13 +3255,7 @@ pub const Runner = struct {
         try self.submitArgmaxStepTokens(1);
 
         if (active_graph_ent) |ent| {
-            for (0..w) |ri| {
-                try self.device.endGraphCapture(self.ranks[ri].q);
-            }
-            _ = try capture_sink.?.markReplayed(&ent.graphs[0], true);
-            for (0..w) |ri| {
-                try self.device.replayGraph(self.ranks[ri].q, &ent.graphs[ri], null);
-            }
+            try self.finishAndReplayGraph(ent, capture_sink.?, null);
         }
 
         var out: [1]u32 = undefined;
@@ -3327,32 +3351,12 @@ pub const Runner = struct {
                 .kind = 3,
                 .accept_mask = accept_mask,
             };
-            for (self.graphs.items) |*ge| {
-                if (std.meta.eql(ge.key, gkey)) {
-                    try capture_sink.?.validateBeforeReplay(&ge.graphs[0]);
-                    for (0..w) |ri| {
-                        try self.device.replayGraph(self.ranks[ri].q, &ge.graphs[ri], null);
-                    }
-                    _ = try capture_sink.?.markReplayed(&ge.graphs[0], false);
-                    try self.syncAndReadArgmaxTokens(@intCast(n_active), out_drafts[0..n_active]);
-                    return;
-                }
+            var graph_replayed = false;
+            active_graph_ent = try self.prepareGraphOrReplay(gkey, KA_BYTES_MTP_MULTI, capture_sink.?, null, &graph_replayed);
+            if (graph_replayed) {
+                try self.syncAndReadArgmaxTokens(@intCast(n_active), out_drafts[0..n_active]);
+                return;
             }
-            var graphs_tmp: [abi.HIX2_TP_MAX_WORLD]aql_graph.AqlGraph = undefined;
-            var init_ranks: usize = 0;
-            errdefer for (0..init_ranks) |ri| graphs_tmp[ri].deinit();
-            for (0..w) |ri| {
-                graphs_tmp[ri] = try hal.AqlGraph.init(self.allocator, self.device, self.ranks[ri].dev_idx, 1024 * 1024);
-                init_ranks += 1;
-            }
-            try self.graphs.append(self.allocator, .{ .key = gkey, .graphs = graphs_tmp, .n_ranks = @intCast(w) });
-            init_ranks = 0;
-            const new_ent = &self.graphs.items[self.graphs.items.len - 1];
-            active_graph_ent = new_ent;
-            for (0..w) |ri| {
-                try self.device.beginGraphCapture(self.ranks[ri].q, &new_ent.graphs[ri]);
-            }
-            capture_sink.?.markCaptureStart(&new_ent.graphs[0]);
         }
 
         for (self.ranks) |*rk| {
@@ -3517,13 +3521,7 @@ pub const Runner = struct {
         try self.submitArgmaxStepTokens(@intCast(n_active));
 
         if (active_graph_ent) |ent| {
-            for (0..w) |ri| {
-                try self.device.endGraphCapture(self.ranks[ri].q);
-            }
-            _ = try capture_sink.?.markReplayed(&ent.graphs[0], true);
-            for (0..w) |ri| {
-                try self.device.replayGraph(self.ranks[ri].q, &ent.graphs[ri], null);
-            }
+            try self.finishAndReplayGraph(ent, capture_sink.?, null);
         }
 
         try self.syncAndReadArgmaxTokens(@intCast(n_active), out_drafts[0..n_active]);
@@ -3628,3 +3626,45 @@ pub const Runner = struct {
         return util.sampling.sampleFromLogits(full_logits, sp, 0.0, rand_u01);
     }
 };
+
+test "mistral5 graph cache LRU eviction bounds main and MTP pools independently" {
+    var entries: std.ArrayList(GraphEntry) = .empty;
+    defer entries.deinit(std.testing.allocator);
+
+    const base_key = GraphKey{
+        .seq_key = 1,
+        .n_seqs = 1,
+        .m_tokens = 1,
+        .sparse_idx = 0,
+        .bank_key = 0,
+        .banked_gdp = 0,
+        .num_splits = 16,
+        .idx_bucket = 0,
+        .kind = 0,
+        .accept_mask = 0,
+    };
+
+    try std.testing.expectEqual(@as(?usize, null), selectLruGraphEvictIdx(entries.items, true));
+    for (0..MAX_CACHED_GRAPHS_MTP) |i| {
+        var k = base_key;
+        k.kind = 3;
+        k.accept_mask = @intCast(i);
+        try entries.append(std.testing.allocator, .{
+            .key = k,
+            .graphs = undefined,
+            .n_ranks = 0,
+            .last_used = @as(u64, @intCast(i + 10)),
+        });
+    }
+    try entries.append(std.testing.allocator, .{
+        .key = base_key,
+        .graphs = undefined,
+        .n_ranks = 0,
+        .last_used = 1, // main pool entry with oldest timestamp must not be chosen for MTP eviction
+    });
+
+    // Updating entry 0's last_used makes entry 1 (last_used = 11) the LRU MTP victim.
+    entries.items[0].last_used = 999;
+    try std.testing.expectEqual(@as(?usize, 1), selectLruGraphEvictIdx(entries.items, true));
+    try std.testing.expectEqual(@as(?usize, null), selectLruGraphEvictIdx(entries.items, false));
+}
