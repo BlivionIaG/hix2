@@ -164,7 +164,7 @@ pub const GlpRuntime = struct {
         plan: *const glp.SteeringPlan,
         max_batch_tokens: u32,
     ) !GlpRuntime {
-        return initEx(allocator, device, dev_idx, kernels, plan, max_batch_tokens, .device_local);
+        return initEx(allocator, device, dev_idx, kernels, plan, max_batch_tokens, .device_cached);
     }
 
     pub fn initEx(
