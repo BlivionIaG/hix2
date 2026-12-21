@@ -505,8 +505,44 @@ pub const GlpRuntime = struct {
         dtype: TensorDtype,
         use_per_tok_controls: bool,
     ) !void {
+        const single_row = (site == .attn_out_pre_residual or site == .ffn_out_pre_residual);
+        return self.submitSiteEx(
+            q,
+            graph,
+            capturing,
+            step_ctx,
+            site,
+            layer,
+            m_tokens,
+            x_io_va,
+            dtype,
+            use_per_tok_controls,
+            single_row,
+        );
+    }
+
+    pub fn submitSiteEx(
+        self: *const GlpRuntime,
+        q: hal.QueueHandle,
+        graph: ?*hal.AqlGraph,
+        capturing: bool,
+        step_ctx: GlpStepCtx,
+        site: glp.HookPoint,
+        layer: u32,
+        m_tokens: u32,
+        x_io_va: u64,
+        dtype: TensorDtype,
+        use_per_tok_controls: bool,
+        is_single_row_buf: bool,
+    ) !void {
         if (m_tokens == 0 or layer >= self.num_layers or !self.layer_active[layer]) return;
         if (site != self.hook_point) return;
+
+        const single_row_site = is_single_row_buf or
+            site == .attn_out_pre_residual or
+            site == .ffn_out_pre_residual;
+        const eff_hc: u32 = if (single_row_site) 1 else @max(@as(u32, 1), self.hc_count);
+        const eff_stream_conv: glp.StreamConvention = if (single_row_site) .single else self.stream_conv;
 
         const alphas_va: u64 = if (use_per_tok_controls)
             (if (step_ctx.alphas_va != 0) step_ctx.alphas_va else self.tok_alphas_bufs[step_ctx.io_slot].va)
@@ -530,17 +566,16 @@ pub const GlpRuntime = struct {
             .clamp_tau = self.clamp_tau_default,
             .m_tokens = m_tokens,
             .hidden_size = self.hidden_size,
-            .hc_count = self.hc_count,
+            .hc_count = eff_hc,
             .rank = self.rank,
-            .stream_conv = @intFromEnum(self.stream_conv),
+            .stream_conv = @intFromEnum(eff_stream_conv),
             .clamp_mode = @intFromEnum(self.clamp),
             .layer_idx = layer,
             .flags = 0,
         };
 
         const kern = self.kernels.select(self.mode, dtype);
-        const eff_hc: u32 = @max(@as(u32, 1), self.hc_count);
-        const hc_rows: u32 = if (self.stream_conv == .mean or self.stream_conv == .per_stream) eff_hc else 1;
+        const hc_rows: u32 = if (eff_stream_conv == .mean or eff_stream_conv == .per_stream) eff_hc else 1;
         const grid: [3]u32 = switch (self.mode) {
             .add => .{ m_tokens, (self.hidden_size + 255) / 256, hc_rows },
             .project => .{ m_tokens, 1, 1 },

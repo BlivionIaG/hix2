@@ -667,7 +667,7 @@ pub const Runner = struct {
         for (self.ranks, 0..) |*rk, ri| {
             const x_va = if (is_sub_out) rk.scratch.moe_shared_out.va else rk.scratch.streams.va;
             const g: ?*aql_graph.AqlGraph = if (active_graph_ent) |ent| &ent.graphs[ri] else null;
-            try st.ranks[ri].submitSite(
+            try st.ranks[ri].submitSiteEx(
                 rk.q,
                 g,
                 capturing,
@@ -678,6 +678,7 @@ pub const Runner = struct {
                 x_va,
                 .f16,
                 true,
+                is_sub_out,
             );
         }
     }

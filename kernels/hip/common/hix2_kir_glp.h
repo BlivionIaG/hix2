@@ -24,39 +24,33 @@ __device__ __forceinline__ uint32_t hix2_glp_uniform_u32(uint32_t v) {
     return static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(v)));
 }
 
-__device__ __forceinline__ float hix2_glp_load_elem_f32(uint64_t base_va, uint64_t idx, uint32_t dtype) {
-    if (dtype == HIX2_GLP_DTYPE_F32) {
+template <uint32_t DTYPE>
+__device__ __forceinline__ float hix2_glp_load_elem_f32(uint64_t base_va, uint32_t idx) {
+    if constexpr (DTYPE == HIX2_GLP_DTYPE_F32) {
         return reinterpret_cast<G_CPTR(float)>(base_va)[idx];
-    } else if (dtype == HIX2_GLP_DTYPE_F16) {
-        const uint16_t raw = reinterpret_cast<G_CPTR(uint16_t)>(base_va)[idx];
-        return __half2float(__ushort_as_half(raw));
+    } else if constexpr (DTYPE == HIX2_GLP_DTYPE_F16) {
+        return __half2float(__ushort_as_half(reinterpret_cast<G_CPTR(uint16_t)>(base_va)[idx]));
     } else {
-        const uint16_t raw = reinterpret_cast<G_CPTR(uint16_t)>(base_va)[idx];
-        const uint32_t bits = static_cast<uint32_t>(raw) << 16u;
-        return __uint_as_float(bits);
+        return __uint_as_float(static_cast<uint32_t>(reinterpret_cast<G_CPTR(uint16_t)>(base_va)[idx]) << 16u);
     }
 }
 
-__device__ __forceinline__ void hix2_glp_store_elem_f32(uint64_t base_va, uint64_t idx, float val, uint32_t dtype) {
-    if (dtype == HIX2_GLP_DTYPE_F32) {
+template <uint32_t DTYPE>
+__device__ __forceinline__ void hix2_glp_store_elem_f32(uint64_t base_va, uint32_t idx, float val) {
+    if constexpr (DTYPE == HIX2_GLP_DTYPE_F32) {
         reinterpret_cast<G_PTR(float)>(base_va)[idx] = val;
-    } else if (dtype == HIX2_GLP_DTYPE_F16) {
+    } else if constexpr (DTYPE == HIX2_GLP_DTYPE_F16) {
         reinterpret_cast<G_PTR(uint16_t)>(base_va)[idx] = __half_as_ushort(__float2half_rn(val));
     } else {
         const uint32_t bits = __float_as_uint(val);
-        const uint32_t exp_nan = bits & 0x7FFFFFFFu;
-        uint16_t bf16_bits;
-        if (exp_nan > 0x7F800000u) {
-            bf16_bits = static_cast<uint16_t>((bits >> 16u) | 0x0040u);
-        } else {
-            const uint32_t rounded = bits + 0x7FFFu + ((bits >> 16u) & 1u);
-            bf16_bits = static_cast<uint16_t>(rounded >> 16u);
-        }
-        reinterpret_cast<G_PTR(uint16_t)>(base_va)[idx] = bf16_bits;
+        const uint32_t rounded = (bits + 0x7FFFu + ((bits >> 16u) & 1u)) >> 16u;
+        const uint32_t nan_val = (bits >> 16u) | 0x0040u;
+        const uint16_t bf = static_cast<uint16_t>(((bits & 0x7FFFFFFFu) > 0x7F800000u) ? nan_val : rounded);
+        reinterpret_cast<G_PTR(uint16_t)>(base_va)[idx] = bf;
     }
 }
 
-__device__ __forceinline__ float hix2_glp_block_sum_256_f32(float val, float* s_red) {
+__device__ __forceinline__ void hix2_glp_block_sum_256_f32_to_s0(float val, float* s_red) {
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5u;
@@ -70,15 +64,14 @@ __device__ __forceinline__ float hix2_glp_block_sum_256_f32(float val, float* s_
     if (lane == 0u) s_red[wave] = val;
     __syncthreads();
 
-    float sum = (tid < 8u) ? s_red[tid] : 0.0f;
     if (wave == 0u) {
+        float sum = (tid < 8u) ? s_red[tid] : 0.0f;
         sum += __shfl_xor(sum, 4, 8);
         sum += __shfl_xor(sum, 2, 8);
         sum += __shfl_xor(sum, 1, 8);
         if (tid == 0u) s_red[0] = sum;
     }
     __syncthreads();
-    return s_red[0];
 }
 
 __device__ __forceinline__ bool hix2_glp_token_prepare(
@@ -155,9 +148,9 @@ __device__ __forceinline__ void hix2_kir_glp_add_impl(const Hix2GlpArgs& args) {
     const uint64_t row_idx = multi_stream
         ? (static_cast<uint64_t>(tok) * eff_hc + stream_c)
         : static_cast<uint64_t>(tok);
-    const uint64_t elem_idx = row_idx * D + d;
-    const float xv = hix2_glp_load_elem_f32(args.x_io_va, elem_idx, DTYPE);
-    hix2_glp_store_elem_f32(args.x_io_va, elem_idx, xv + delta, DTYPE);
+    const uint32_t elem_idx = static_cast<uint32_t>(row_idx * D + d);
+    const float xv = hix2_glp_load_elem_f32<DTYPE>(args.x_io_va, elem_idx);
+    hix2_glp_store_elem_f32<DTYPE>(args.x_io_va, elem_idx, xv + delta);
 }
 
 template <uint32_t DTYPE>
@@ -170,44 +163,41 @@ __device__ __forceinline__ void hix2_kir_glp_project_impl(const Hix2GlpArgs& arg
     __shared__ float s_coeff[HIX2_GLP_MAX_RANK];
 
     const uint32_t tid = threadIdx.x;
-    const uint32_t D = args.hidden_size;
+    const uint32_t D = hix2_glp_uniform_u32(args.hidden_size);
     const uint32_t k = hix2_glp_uniform_u32(args.rank);
     const uint32_t conv = hix2_glp_uniform_u32(args.stream_conv);
     const uint32_t eff_hc = (args.hc_count > 0u) ? hix2_glp_uniform_u32(args.hc_count) : 1u;
     const uint32_t n_passes = (conv == HIX2_GLP_STREAM_PER_STREAM) ? eff_hc : 1u;
     const float inv_hc = (conv == HIX2_GLP_STREAM_MEAN) ? (1.0f / static_cast<float>(eff_hc)) : 1.0f;
-
+    const uint32_t elem_bytes = (DTYPE == HIX2_GLP_DTYPE_F32) ? 4u : 2u;
+    const uint32_t tok_rows = (conv == HIX2_GLP_STREAM_MEAN || conv == HIX2_GLP_STREAM_PER_STREAM) ? eff_hc : 1u;
+    const uint32_t n_mean_rows = (conv == HIX2_GLP_STREAM_MEAN) ? eff_hc : 1u;
     const uint64_t probes_va = (args.read_probes_va != 0ull) ? args.read_probes_va : args.write_dirs_va;
-    G_CPTR(float) write_dirs = reinterpret_cast<G_CPTR(float)>(args.write_dirs_va);
-    G_CPTR(float) read_probes = reinterpret_cast<G_CPTR(float)>(probes_va);
-    G_CPTR(float) scales = reinterpret_cast<G_CPTR(float)>(args.scales_va);
-    G_CPTR(float) biases = (args.biases_va != 0ull) ? reinterpret_cast<G_CPTR(float)>(args.biases_va) : nullptr;
-    G_CPTR(float) taus = (args.taus_va != 0ull) ? reinterpret_cast<G_CPTR(float)>(args.taus_va) : nullptr;
 
     for (uint32_t pass = 0u; pass < n_passes; ++pass) {
+        const uint64_t tok_elem_off = (static_cast<uint64_t>(tok) * tok_rows +
+            ((conv == HIX2_GLP_STREAM_PER_STREAM) ? pass : 0u)) * D;
+        const uint64_t x_row_raw = args.x_io_va + tok_elem_off * elem_bytes;
+        const uint64_t x_row_base = (static_cast<uint64_t>(hix2_glp_uniform_u32(static_cast<uint32_t>(x_row_raw >> 32u))) << 32u) |
+                                    hix2_glp_uniform_u32(static_cast<uint32_t>(x_row_raw));
+        G_CPTR(float) read_probes = reinterpret_cast<G_CPTR(float)>(probes_va);
         for (uint32_t j = 0u; j < k; ++j) {
             float acc = 0.0f;
-            const uint64_t w_base = static_cast<uint64_t>(j) * D;
+            const uint32_t j_row = j * D;
             for (uint32_t d = tid; d < D; d += 256u) {
-                float x_val;
-                if (conv == HIX2_GLP_STREAM_MEAN) {
-                    float sum_c = 0.0f;
-                    const uint64_t tok_base = static_cast<uint64_t>(tok) * eff_hc;
-                    for (uint32_t c = 0u; c < eff_hc; ++c) {
-                        sum_c += hix2_glp_load_elem_f32(args.x_io_va, (tok_base + c) * D + d, DTYPE);
-                    }
-                    x_val = sum_c * inv_hc;
-                } else if (conv == HIX2_GLP_STREAM_PER_STREAM) {
-                    const uint64_t row_idx = static_cast<uint64_t>(tok) * eff_hc + pass;
-                    x_val = hix2_glp_load_elem_f32(args.x_io_va, row_idx * D + d, DTYPE);
-                } else {
-                    x_val = hix2_glp_load_elem_f32(args.x_io_va, static_cast<uint64_t>(tok) * D + d, DTYPE);
+                float x_val = 0.0f;
+                for (uint32_t c = 0u; c < n_mean_rows; ++c) {
+                    x_val += hix2_glp_load_elem_f32<DTYPE>(x_row_base, c * D + d);
                 }
-                acc += x_val * read_probes[w_base + d];
+                acc += (x_val * inv_hc) * read_probes[j_row + d];
             }
 
-            const float dot = hix2_glp_block_sum_256_f32(acc, s_red);
+            hix2_glp_block_sum_256_f32_to_s0(acc, s_red);
             if (tid == 0u) {
+                const float dot = s_red[0];
+                G_CPTR(float) scales = reinterpret_cast<G_CPTR(float)>(args.scales_va);
+                G_CPTR(float) biases = (args.biases_va != 0ull) ? reinterpret_cast<G_CPTR(float)>(args.biases_va) : nullptr;
+                G_CPTR(float) taus = (args.taus_va != 0ull) ? reinterpret_cast<G_CPTR(float)>(args.taus_va) : nullptr;
                 const float b_j = (biases != nullptr) ? biases[j] : 0.0f;
                 const float z = dot - b_j;
                 float phi = z;
@@ -221,31 +211,19 @@ __device__ __forceinline__ void hix2_kir_glp_project_impl(const Hix2GlpArgs& arg
         }
         __syncthreads();
 
+        G_CPTR(float) write_dirs = reinterpret_cast<G_CPTR(float)>(args.write_dirs_va);
         for (uint32_t d = tid; d < D; d += 256u) {
             float delta = 0.0f;
             for (uint32_t j = 0u; j < k; ++j) {
                 const float c = s_coeff[j];
                 if (c != 0.0f) {
-                    delta += c * write_dirs[static_cast<uint64_t>(j) * D + d];
+                    delta += c * write_dirs[j * D + d];
                 }
             }
             if (delta != 0.0f) {
-                if (conv == HIX2_GLP_STREAM_MEAN) {
-                    const uint64_t tok_base = static_cast<uint64_t>(tok) * eff_hc;
-                    for (uint32_t c = 0u; c < eff_hc; ++c) {
-                        const uint64_t idx = (tok_base + c) * D + d;
-                        const float xv = hix2_glp_load_elem_f32(args.x_io_va, idx, DTYPE);
-                        hix2_glp_store_elem_f32(args.x_io_va, idx, xv - delta, DTYPE);
-                    }
-                } else if (conv == HIX2_GLP_STREAM_PER_STREAM) {
-                    const uint64_t row_idx = static_cast<uint64_t>(tok) * eff_hc + pass;
-                    const uint64_t idx = row_idx * D + d;
-                    const float xv = hix2_glp_load_elem_f32(args.x_io_va, idx, DTYPE);
-                    hix2_glp_store_elem_f32(args.x_io_va, idx, xv - delta, DTYPE);
-                } else {
-                    const uint64_t idx = static_cast<uint64_t>(tok) * D + d;
-                    const float xv = hix2_glp_load_elem_f32(args.x_io_va, idx, DTYPE);
-                    hix2_glp_store_elem_f32(args.x_io_va, idx, xv - delta, DTYPE);
+                for (uint32_t c = 0u; c < n_mean_rows; ++c) {
+                    const uint32_t idx = c * D + d;
+                    hix2_glp_store_elem_f32<DTYPE>(x_row_base, idx, hix2_glp_load_elem_f32<DTYPE>(x_row_base, idx) - delta);
                 }
             }
         }

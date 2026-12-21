@@ -5591,7 +5591,7 @@ fn submitSteerSite(
     for (0..w) |r| {
         const rk = self.rankAt(r);
         const x_va = if (is_sub_out) rk.scratch.sub_out.va else rk.scratch.s.va;
-        try st.ranks[r].submitSite(
+        try st.ranks[r].submitSiteEx(
             rk.q,
             steer_ctx.active_graphs[r],
             steer_ctx.capturing,
@@ -5602,6 +5602,7 @@ fn submitSteerSite(
             x_va,
             .f16,
             true,
+            is_sub_out,
         );
     }
 }

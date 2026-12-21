@@ -2842,6 +2842,92 @@ fn testGlpV1ToV4GpuParity(c: Ctx, out: anytype) !void {
             try report(out, label, util.common.compareF32(got, cpu_ref), 1e-5);
         }
     }
+
+    // 4. H-wide companion writer on hc_fold_pre_engram with mean/per_stream must only touch 1 stream row (regression for Codex P1).
+    {
+        const M_sub: u32 = 2;
+        const HC_sub: u32 = 3;
+        const dirs = try alloc.alloc(f32, H);
+        defer alloc.free(dirs);
+        @memset(dirs, 0.0);
+        dirs[0] = 1.0;
+        for ([_]glp.StreamConvention{ .mean, .per_stream }) |conv| {
+            var scales1 = [_]f32{1.0};
+            var biases1 = [_]f32{0.0};
+            var taus1 = [_]f32{0.0};
+            var la1 = [_]bool{true};
+            const plan = glp.SteeringPlan{
+                .allocator = alloc,
+                .spec_version = 4,
+                .mode = .project,
+                .hook_point = .hc_fold_pre_engram,
+                .clamp = .none,
+                .stream_conv = conv,
+                .derived_at = null,
+                .content_sha256 = null,
+                .probe_sha256 = null,
+                .computed_payload_sha256 = @splat(0),
+                .static_salt_digest = @splat(0),
+                .alpha_default = 1.0,
+                .clamp_tau_default = 0.0,
+                .rank = 1,
+                .orthonormal = true,
+                .has_probes = false,
+                .has_biases = false,
+                .has_taus = false,
+                .num_layers = 1,
+                .hidden_size = H,
+                .model_hidden_size = H,
+                .hc_count = HC_sub,
+                .dirs_f32 = dirs,
+                .probes_f32 = &.{},
+                .dir_layer_scales = &scales1,
+                .dir_layer_biases = &biases1,
+                .dir_layer_taus = &taus1,
+                .layer_active = &la1,
+                .layer_mask_words = .{ 0b1, 0 },
+                .warnings = &.{},
+            };
+            var rt = try glp_runtime.GlpRuntime.init(alloc, c.device, 0, c.k.glp, &plan, 1);
+            defer rt.deinit();
+
+            const canary_rows: usize = 2;
+            const total_elems = (@as(usize, M_sub) + canary_rows) * H;
+            const sl = try c.arena.alloc(total_elems * @sizeOf(f32), 256);
+            const x_in = try alloc.alloc(f32, total_elems);
+            defer alloc.free(x_in);
+            const cpu_ref = try alloc.alloc(f32, @as(usize, M_sub) * H);
+            defer alloc.free(cpu_ref);
+            for (0..total_elems) |i| {
+                x_in[i] = @as(f32, @floatFromInt((i % 29))) * 0.25 - 2.0;
+            }
+            @memcpy(cpu_ref, x_in[0 .. @as(usize, M_sub) * H]);
+            try c.device.copyH2D(c.arena.buf, sl.offset, std.mem.sliceAsBytes(x_in));
+            const sctx = try rt.prepareStepUniform(M_sub, 1.0, null);
+            try rt.submitSiteEx(c.q, null, false, sctx, .hc_fold_pre_engram, 0, M_sub, sl.va, .f32, true, true);
+            try c.device.submitBarrier(c.q, &.{}, c.sig);
+            c.device.flushQueue(c.q);
+            try c.device.waitSignal(c.q, c.sig, 5_000_000_000);
+
+            var single_plan = plan;
+            single_plan.stream_conv = .single;
+            single_plan.hc_count = 1;
+            for (0..M_sub) |t| {
+                glp.applySteerHostStreams(&single_plan, 0, 1.0, 1, cpu_ref[t * H .. (t + 1) * H]);
+            }
+            const got = try alloc.alloc(f32, total_elems);
+            defer alloc.free(got);
+            try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got), sl);
+            try std.testing.expectEqualSlices(
+                u32,
+                std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(x_in[@as(usize, M_sub) * H ..])),
+                std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got[@as(usize, M_sub) * H ..])),
+            );
+            const label = try std.fmt.allocPrint(alloc, "glp_v4_hc_fold_companion_single_row_{s}", .{@tagName(conv)});
+            defer alloc.free(label);
+            try report(out, label, util.common.compareF32(got[0 .. @as(usize, M_sub) * H], cpu_ref), 1e-5);
+        }
+    }
 }
 
 pub fn runTestMistral5(
