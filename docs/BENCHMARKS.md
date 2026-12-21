@@ -36,7 +36,7 @@ flowchart LR
 
 ## 1B. Mistral-5-Nano (`95B-A7B`, `HI2 v6.2 3.9bpw` + QAD + Vision + MTP)
 
-Measured in quiet-window `BENCHMARKING.md` suites on **`par1-cs25`** (`Radeon PRO V620`, `gfx1030`, Lane B `GPUs 4,5,6,7` / Lane A `GPUs 0,1,2,3`, loopback `127.0.0.1`, `env -u HIX2_PROF -u HIX2_MTP_PROF`, `--max-seq-len 262144`, `kfd_evicted_ms_delta = 0.0`, `during_pf_stalls = 0`, `zero_rocm_maps = true`).
+Measured in quiet-window `BENCHMARKING.md` suites on **`par1-cs25`** (`hix2 --gpus` enumerates `/dev/kfd` `8× Radeon PRO V620` [`0x73a1` / `gfx1030`, zero W7800s present in KFD topology]; Lane B `--gpus 4,5,6,7` for `PR #190` ABBA and Lane A `--gpus 0,1,2,3` for `PRs #184/#185/#189`, loopback `127.0.0.1`, `env -u HIX2_PROF -u HIX2_MTP_PROF`, `--max-seq-len 262144`, `kfd_evicted_ms_delta = 0.0`, `during_pf_stalls = 0`, `zero_rocm_maps = true`).
 
 ### `TP=4` `262K` ABBA Qualification (`PR #190`, `c086b6c`, `mistral5_hi2_v62_vision.hix2pack`)
 
