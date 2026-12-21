@@ -170,7 +170,7 @@ pub fn estimateScratchBytes(
         @max(m * max_i8_k, m * top_k * moe_i8_k) +
         m * top_k * 4 +
         m * H * 2 +
-        m * H * 2 +
+        m * (H + l_lat) * 2 +
         max_logits * (H * 2 + vocab_loc * 4 + 64 * 8 + 16) +
         (m + 1) * 3 * H * 2 +
         4 * 1024 * 1024;
@@ -182,8 +182,8 @@ pub fn estimateScratchBytes(
         m * (dsa_qh * hd * 2 + hd * 2 + hd * 2 + mc.dsa_n_heads * mc.dsa_head_dim * 2 + mc.dsa_head_dim * 2 + mc.dsa_n_heads * 2) +
         32 * @as(u64, max_seq_len) * 4 +
         m * mc.dsa_topk * 4 +
-        dsa_dec_m * dsa_qh * 16 * hd * 4 +
-        dsa_dec_m * dsa_qh * 16 * 4 +
+        dsa_dec_m * dsa_qh * 64 * hd * 4 +
+        dsa_dec_m * dsa_qh * 64 * 4 +
         m * dsa_qh * hd * 2 +
         4096;
     const moe_raw: u64 =
@@ -905,7 +905,7 @@ pub const Mistral5Engine = struct {
             const dst_off: u32 = if (need_pending) 1 else 0;
             try self.rn.captureBaseStreamsForMtp(&sl.seq, @intCast(chunk), dst_off, false);
             if (need_pending) {
-                _ = try self.rn.forwardMtpBatchEx(&sl.seq, toks, start_pos - 1, true, false, vis_override);
+                _ = try self.rn.forwardMtpBatchEx(&sl.seq, toks, start_pos - 1, true, false, false, null, vis_override);
             } else if (chunk > 1) {
                 var mtp_vis_override: ?runner_mod.VisionEmbedInject = null;
                 var mtp_pos_stack: [512]u32 = undefined;
@@ -929,12 +929,12 @@ pub const Mistral5Engine = struct {
                         };
                     }
                 }
-                _ = try self.rn.forwardMtpBatchEx(&sl.seq, toks[1..], start_pos, false, false, mtp_vis_override);
+                _ = try self.rn.forwardMtpBatchEx(&sl.seq, toks[1..], start_pos, false, false, false, null, mtp_vis_override);
             }
             const last_scratch_row: u32 = dst_off + @as(u32, @intCast(chunk)) - 1;
             try self.rn.saveMtpPendingFromScratch(&sl.seq, last_scratch_row);
             if (want_logits) {
-                sl.draft_tok = try self.rn.forwardMtpDraftStep(&sl.seq, 0, y0, start_pos + @as(u32, @intCast(chunk)) - 1, true);
+                sl.draft_tok = try self.rn.forwardMtpDraftStep(&sl.seq, 0, y0, start_pos + @as(u32, @intCast(chunk)) - 1, true, null);
                 sl.has_draft = true;
             }
         }
@@ -1011,15 +1011,16 @@ pub const Mistral5Engine = struct {
                 const t1_ns: u64 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
                 if (self.prof) |p| p.beginKernelTraceStep();
                 errdefer if (self.prof) |p| p.endKernelTraceStep(self.rn.ranks[0].dev_idx, false);
+                var mtp_sink = try aql_graph.GraphCaptureSink.init(mode, true);
+                const mtp_sink_ptr: ?*aql_graph.GraphCaptureSink = if (self.rn.m5_graph_mtp) &mtp_sink else null;
                 const t1 = targets[1];
-                try self.rn.captureBaseStreamsForMtp(&sl.seq, 2, 0, false);
                 const pair_mtp = [2]u32{ draft, t1 };
-                sl.draft_tok = try self.rn.forwardMtpBatch(&sl.seq, &pair_mtp, base_pos, false, true);
+                sl.draft_tok = try self.rn.forwardMtpBatchEx(&sl.seq, &pair_mtp, base_pos, false, true, true, mtp_sink_ptr, null);
                 sl.pending_tok = t1;
                 sl.has_draft = true;
                 if (self.prof) |p| {
                     p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
-                    p.recordStepEx(prof_mod.nowMonotonicNs() -| t1_ns, 0, 1, 0, 0, false, false, false, 0);
+                    p.recordStepEx(prof_mod.nowMonotonicNs() -| t1_ns, 0, 1, 0, 0, false, mtp_sink.replayed, false, 0);
                 }
                 try self.emitToken(sl, t1);
             }
@@ -1035,17 +1036,140 @@ pub const Mistral5Engine = struct {
                 const t1_ns: u64 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
                 if (self.prof) |p| p.beginKernelTraceStep();
                 errdefer if (self.prof) |p| p.endKernelTraceStep(self.rn.ranks[0].dev_idx, false);
-                sl.draft_tok = try self.rn.forwardMtpDraftStep(&sl.seq, 0, t0, base_pos, false);
+                var mtp_sink = try aql_graph.GraphCaptureSink.init(mode, true);
+                const mtp_sink_ptr: ?*aql_graph.GraphCaptureSink = if (self.rn.m5_graph_mtp) &mtp_sink else null;
+                sl.draft_tok = try self.rn.forwardMtpDraftStep(&sl.seq, 0, t0, base_pos, false, mtp_sink_ptr);
                 sl.pending_tok = t0;
                 sl.has_draft = true;
                 if (self.prof) |p| {
                     p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
-                    p.recordStepEx(prof_mod.nowMonotonicNs() -| t1_ns, 0, 1, 0, 0, false, false, false, 0);
+                    p.recordStepEx(prof_mod.nowMonotonicNs() -| t1_ns, 0, 1, 0, 0, false, mtp_sink.replayed, false, 0);
                 }
             }
         }
         if (sl.in_use and self.radix != null and sl.seq.pos >= sl.last_captured_prefix_pos + 128 and sl.seq.pos % types.KV_BLOCK_SIZE == 0) {
             try self.captureRadixPrefix(sl);
+        }
+    }
+
+    fn runMtpVerifyBatch(self: *Mistral5Engine, dec: []const *Slot) !void {
+        const mode: aql_graph.GraphCaptureMode = if (self.cfg.enforce_zero_eager_decode)
+            .strict_zero_eager
+        else
+            .allow_eager_fallback;
+        var capture_sink = try aql_graph.GraphCaptureSink.init(mode, true);
+
+        const n = dec.len;
+        var seq_ptrs: [8]*types.SeqSlot = undefined;
+        var pair_vals: [8][2]u32 = undefined;
+        var tok_slices: [8][]const u32 = undefined;
+        var base_pos: [8]u32 = undefined;
+        var old_draft: [8]u32 = undefined;
+
+        for (dec, 0..) |sl, i| {
+            base_pos[i] = sl.seq.pos;
+            old_draft[i] = sl.draft_tok;
+            seq_ptrs[i] = &sl.seq;
+            pair_vals[i] = .{ sl.pending_tok, sl.draft_tok };
+            tok_slices[i] = &pair_vals[i];
+        }
+
+        const t0_ns: u64 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
+        if (self.prof) |p| p.beginKernelTraceStep();
+        errdefer if (self.prof) |p| p.endKernelTraceStep(self.rn.ranks[0].dev_idx, false);
+        try self.rn.forwardTokens(seq_ptrs[0..n], tok_slices[0..n], true, true, &capture_sink);
+
+        var targets: [16]u32 = undefined;
+        try self.rn.argmaxStepTokens(@intCast(2 * n), targets[0 .. 2 * n]);
+        if (self.prof) |p| {
+            p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
+            p.recordStepEx(prof_mod.nowMonotonicNs() -| t0_ns, 0, n, 0, 0, false, capture_sink.replayed, false, 0);
+        }
+        self.total_decode_steps += 1;
+        self.total_mtp_drafted += n;
+
+        var active_slots: [8]*Slot = undefined;
+        var active_seq_ptrs: [8]*types.SeqSlot = undefined;
+        var active_pos: [8]u32 = undefined;
+        var active_src_offs: [8]u32 = undefined;
+        var active_pairs: [8][2]u32 = undefined;
+        var active_tok_slices: [8][]const u32 = undefined;
+        var active_accepted: [8]bool = undefined;
+        var active_next_tok: [8]u32 = undefined;
+        var m_active: usize = 0;
+
+        for (dec, 0..) |sl, i| {
+            const t0 = targets[2 * i];
+            const t1 = targets[2 * i + 1];
+            const draft = old_draft[i];
+            if (t0 == draft) {
+                self.total_mtp_accepted += 1;
+                sl.seq.pos = base_pos[i] + 2;
+                sl.seq.active_bank = (sl.seq.active_bank + 1) % @as(u32, types.GDP_BANKS);
+                sl.processed_pos += 2;
+                try self.emitToken(sl, draft);
+                if (sl.in_use) {
+                    active_slots[m_active] = sl;
+                    active_seq_ptrs[m_active] = &sl.seq;
+                    active_pos[m_active] = base_pos[i];
+                    active_src_offs[m_active] = @intCast(2 * i);
+                    active_pairs[m_active] = .{ draft, t1 };
+                    active_tok_slices[m_active] = active_pairs[m_active][0..2];
+                    active_accepted[m_active] = true;
+                    active_next_tok[m_active] = t1;
+                    m_active += 1;
+                }
+            } else {
+                sl.seq.pos = base_pos[i] + 1;
+                sl.processed_pos += 1;
+                try self.emitToken(sl, t0);
+                if (sl.in_use) {
+                    active_slots[m_active] = sl;
+                    active_seq_ptrs[m_active] = &sl.seq;
+                    active_pos[m_active] = base_pos[i];
+                    active_src_offs[m_active] = @intCast(2 * i);
+                    active_pairs[m_active] = .{ t0, 0 };
+                    active_tok_slices[m_active] = active_pairs[m_active][0..1];
+                    active_accepted[m_active] = false;
+                    active_next_tok[m_active] = t0;
+                    m_active += 1;
+                }
+            }
+        }
+
+        if (m_active > 0) {
+            const t1_ns: u64 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
+            if (self.prof) |p| p.beginKernelTraceStep();
+            errdefer if (self.prof) |p| p.endKernelTraceStep(self.rn.ranks[0].dev_idx, false);
+            var mtp_sink = try aql_graph.GraphCaptureSink.init(mode, true);
+            const mtp_sink_ptr: ?*aql_graph.GraphCaptureSink = if (self.rn.m5_graph_mtp) &mtp_sink else null;
+            var draft_out: [8]u32 = undefined;
+            try self.rn.forwardMtpMultiSeq(
+                @intCast(2 * n),
+                active_seq_ptrs[0..m_active],
+                active_pos[0..m_active],
+                active_src_offs[0..m_active],
+                active_tok_slices[0..m_active],
+                draft_out[0..m_active],
+                mtp_sink_ptr,
+            );
+            if (self.prof) |p| {
+                p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
+                p.recordStepEx(prof_mod.nowMonotonicNs() -| t1_ns, 0, m_active, 0, 0, false, mtp_sink.replayed, false, 0);
+            }
+            for (0..m_active) |k| {
+                const sl = active_slots[k];
+                const nxt = active_next_tok[k];
+                sl.draft_tok = draft_out[k];
+                sl.pending_tok = nxt;
+                sl.has_draft = true;
+                if (active_accepted[k]) {
+                    try self.emitToken(sl, nxt);
+                }
+                if (sl.in_use and self.radix != null and sl.seq.pos >= sl.last_captured_prefix_pos + 128 and sl.seq.pos % types.KV_BLOCK_SIZE == 0) {
+                    try self.captureRadixPrefix(sl);
+                }
+            }
         }
     }
 
@@ -1098,7 +1222,9 @@ pub const Mistral5Engine = struct {
             sl.pending_tok = nxt;
             if (self.active_mtp and n == 1 and sl.mtp_kv_valid and sl.sampling.temperature <= 0.0 and sl.processed_pos + 2 < self.cfg.max_seq_len) {
                 // Keep MTP KV synchronized when single-seq greedy becomes eligible
-                sl.draft_tok = try self.rn.forwardMtpDraftStep(&sl.seq, 0, nxt, old_pos, false);
+                var mtp_sink = try aql_graph.GraphCaptureSink.init(mode, true);
+                const mtp_sink_ptr: ?*aql_graph.GraphCaptureSink = if (self.rn.m5_graph_mtp) &mtp_sink else null;
+                sl.draft_tok = try self.rn.forwardMtpDraftStep(&sl.seq, 0, nxt, old_pos, false, mtp_sink_ptr);
                 sl.has_draft = true;
             } else {
                 sl.has_draft = false;
@@ -1346,6 +1472,15 @@ pub const Mistral5Engine = struct {
                 dec_slots[0].processed_pos + 2 < self.cfg.max_seq_len)
             {
                 try self.runMtpVerifyStep(dec_slots[0]);
+            } else if (n_dec >= 2 and n_dec <= 8 and self.active_mtp and self.rn.m5_batch_mtp and self.rn.m5_gdp_split and blk_bm: {
+                for (dec_slots[0..n_dec]) |sl| {
+                    if (!sl.has_draft or sl.sampling.temperature > 0.0 or sl.processed_pos + 2 >= self.cfg.max_seq_len) {
+                        break :blk_bm false;
+                    }
+                }
+                break :blk_bm true;
+            }) {
+                try self.runMtpVerifyBatch(dec_slots[0..n_dec]);
             } else {
                 try self.runDecodeBatch(dec_slots[0..n_dec]);
             }
