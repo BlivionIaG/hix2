@@ -632,8 +632,13 @@ pub const Runner = struct {
         dev_indices: []const u32,
         mem_kind: hal.MemKind,
     ) !void {
+        _ = dev_indices;
         var rank_glp_k: [types.MAX_TP_WORLD]glp_runtime.GlpKernels = undefined;
-        for (self.ranks, 0..) |rk, ri| rank_glp_k[ri] = rk.k.glp;
+        var rank_devs: [types.MAX_TP_WORLD]u32 = undefined;
+        for (self.ranks, 0..) |rk, ri| {
+            rank_glp_k[ri] = rk.k.glp;
+            rank_devs[ri] = rk.dev_idx;
+        }
         self.steer = try types.Mistral5SteerRuntime.init(
             self.allocator,
             io,
@@ -643,7 +648,7 @@ pub const Runner = struct {
             steer_alpha,
             steer_layers,
             steer_allow_hook_mismatch,
-            dev_indices,
+            rank_devs[0..self.ranks.len],
             rank_glp_k[0..self.ranks.len],
             mem_kind,
             self.max_m,
@@ -660,12 +665,31 @@ pub const Runner = struct {
         m_tokens: u32,
         is_sub_out: bool,
     ) !void {
+        return self.submitSteerSiteAddr(steer_active, steer_ctxs, active_graph_ent, site, layer, m_tokens, is_sub_out, null);
+    }
+
+    fn submitSteerSiteAddr(
+        self: *Runner,
+        steer_active: bool,
+        steer_ctxs: []const glp_runtime.GlpStepCtx,
+        active_graph_ent: ?*GraphEntry,
+        site: glp.HookPoint,
+        layer: usize,
+        m_tokens: u32,
+        is_sub_out: bool,
+        x_va_override: ?[]const u64,
+    ) !void {
         if (!steer_active) return;
         const st = &(self.steer.?);
         if (st.plan.hook_point != site or !st.plan.layer_active[layer]) return;
         const capturing = (active_graph_ent != null);
         for (self.ranks, 0..) |*rk, ri| {
-            const x_va = if (is_sub_out) rk.scratch.moe_shared_out.va else rk.scratch.streams.va;
+            const x_va = if (x_va_override) |ovs|
+                ovs[ri]
+            else if (is_sub_out)
+                rk.scratch.moe_shared_out.va
+            else
+                rk.scratch.streams.va;
             const g: ?*aql_graph.AqlGraph = if (active_graph_ent) |ent| &ent.graphs[ri] else null;
             try st.ranks[ri].submitSiteEx(
                 rk.q,
@@ -2217,31 +2241,67 @@ pub const Runner = struct {
                     try self.submitShortcutMoe(bi, false, sc_in_vas[0..w], x_in_vas[0..w], m_tokens, sh_out_vas[0..w], rt_out_vas[0..w]);
                     const steer_moe_ffn = steer_active and (self.steer.?.plan.hook_point == .ffn_out_pre_residual) and self.steer.?.plan.layer_active[bi];
                     if (steer_moe_ffn) {
-                        for (self.ranks) |*rk| {
-                            const add_a = abi.Hix2Mistral5ActArgs{
-                                .x_va = rk.scratch.moe_routed_out.va,
-                                .out_va = rk.scratch.moe_shared_out.va,
-                                .n_elems = m_tokens * H,
-                                .clamp_scale = 0.0,
+                        for (self.ranks, 0..) |*rk, ri| {
+                            const moe_r = rk.w.blocks[bi].moe.?;
+                            const prep_a = abi.Hix2Mistral5WideWriteGlpArgs{
+                                .streams_va = rk.scratch.streams.va,
+                                .y0_va = rk.scratch.moe_shared_out.va,
+                                .y1_va = rk.scratch.moe_routed_out.va,
+                                .steer_y_va = rk.scratch.x_in.va,
+                                .ret_logit_va = moe_r.conn_ret_va,
+                                .write_logit_va = moe_r.conn_write_va,
+                                .tok_alphas_va = steer_ctxs[ri].alphas_va,
+                                .tok_layer_masks_va = steer_ctxs[ri].masks_va,
+                                .m_tokens = m_tokens,
+                                .hidden_size = H,
+                                .num_streams = S,
+                                .layer_idx = @intCast(bi),
+                                .alpha_default = self.steer.?.plan.alpha_default,
+                                .max_forget = mc0.wide_residual_max_forget,
                             };
-                            try self.submitKernel(rk, rk.k.vec_add_f16, .{ (add_a.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &add_a);
+                            try self.submitKernel(rk, rk.k.vec_add_f16, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &prep_a);
                         }
-                        try self.submitSteerSite(steer_active, steer_ctxs[0..w], active_graph_ent, .ffn_out_pre_residual, bi, m_tokens, true);
-                    }
-                    for (self.ranks) |*rk| {
-                        const moe_r = rk.w.blocks[bi].moe.?;
-                        const ww = abi.Hix2Mistral5WideWriteArgs{
-                            .streams_va = rk.scratch.streams.va,
-                            .y0_va = rk.scratch.moe_shared_out.va,
-                            .y1_va = if (steer_moe_ffn) 0 else rk.scratch.moe_routed_out.va,
-                            .ret_logit_va = moe_r.conn_ret_va,
-                            .write_logit_va = moe_r.conn_write_va,
-                            .m_tokens = m_tokens,
-                            .hidden_size = H,
-                            .num_streams = S,
-                            .max_forget = mc0.wide_residual_max_forget,
-                        };
-                        try self.submitKernel(rk, rk.k.wide_write, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ww);
+                        try self.submitSteerSiteAddr(steer_active, steer_ctxs[0..w], active_graph_ent, .ffn_out_pre_residual, bi, m_tokens, true, x_in_vas[0..w]);
+                        for (self.ranks, 0..) |*rk, ri| {
+                            const moe_r = rk.w.blocks[bi].moe.?;
+                            const wws = abi.Hix2Mistral5WideWriteGlpArgs{
+                                .streams_va = rk.scratch.streams.va,
+                                .y0_va = rk.scratch.moe_shared_out.va,
+                                .y1_va = rk.scratch.moe_routed_out.va,
+                                .steer_y_va = rk.scratch.x_in.va,
+                                .ret_logit_va = moe_r.conn_ret_va,
+                                .write_logit_va = moe_r.conn_write_va,
+                                .tok_alphas_va = steer_ctxs[ri].alphas_va,
+                                .tok_layer_masks_va = steer_ctxs[ri].masks_va,
+                                .m_tokens = m_tokens,
+                                .hidden_size = H,
+                                .num_streams = S,
+                                .layer_idx = @intCast(bi),
+                                .alpha_default = self.steer.?.plan.alpha_default,
+                                .max_forget = mc0.wide_residual_max_forget,
+                            };
+                            try self.submitKernel(rk, rk.k.wide_write_steered, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &wws);
+                            if (active_graph_ent) |ent| {
+                                try ent.graphs[ri].recordPatch(0, @offsetOf(abi.Hix2Mistral5WideWriteGlpArgs, "tok_alphas_va"), .glp_alphas_va_u64);
+                                try ent.graphs[ri].recordPatch(0, @offsetOf(abi.Hix2Mistral5WideWriteGlpArgs, "tok_layer_masks_va"), .glp_masks_va_u64);
+                            }
+                        }
+                    } else {
+                        for (self.ranks) |*rk| {
+                            const moe_r = rk.w.blocks[bi].moe.?;
+                            const ww = abi.Hix2Mistral5WideWriteArgs{
+                                .streams_va = rk.scratch.streams.va,
+                                .y0_va = rk.scratch.moe_shared_out.va,
+                                .y1_va = rk.scratch.moe_routed_out.va,
+                                .ret_logit_va = moe_r.conn_ret_va,
+                                .write_logit_va = moe_r.conn_write_va,
+                                .m_tokens = m_tokens,
+                                .hidden_size = H,
+                                .num_streams = S,
+                                .max_forget = mc0.wide_residual_max_forget,
+                            };
+                            try self.submitKernel(rk, rk.k.wide_write, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ww);
+                        }
                     }
                 },
                 .none => {},

@@ -145,9 +145,8 @@ __device__ __forceinline__ void hix2_kir_glp_add_impl(const Hix2GlpArgs& args) {
     }
     if (delta == 0.0f) return;
 
-    const uint64_t row_idx = multi_stream
-        ? (static_cast<uint64_t>(tok) * eff_hc + stream_c)
-        : static_cast<uint64_t>(tok);
+    const uint32_t tok_rows = (args.stream_conv == HIX2_GLP_STREAM_CONCAT) ? 1u : eff_hc;
+    const uint64_t row_idx = static_cast<uint64_t>(tok) * tok_rows + stream_c;
     const uint32_t elem_idx = static_cast<uint32_t>(row_idx * D + d);
     const float xv = hix2_glp_load_elem_f32<DTYPE>(args.x_io_va, elem_idx);
     hix2_glp_store_elem_f32<DTYPE>(args.x_io_va, elem_idx, xv + delta);
@@ -170,7 +169,7 @@ __device__ __forceinline__ void hix2_kir_glp_project_impl(const Hix2GlpArgs& arg
     const uint32_t n_passes = (conv == HIX2_GLP_STREAM_PER_STREAM) ? eff_hc : 1u;
     const float inv_hc = (conv == HIX2_GLP_STREAM_MEAN) ? (1.0f / static_cast<float>(eff_hc)) : 1.0f;
     const uint32_t elem_bytes = (DTYPE == HIX2_GLP_DTYPE_F32) ? 4u : 2u;
-    const uint32_t tok_rows = (conv == HIX2_GLP_STREAM_MEAN || conv == HIX2_GLP_STREAM_PER_STREAM) ? eff_hc : 1u;
+    const uint32_t tok_rows = (conv == HIX2_GLP_STREAM_CONCAT) ? 1u : eff_hc;
     const uint32_t n_mean_rows = (conv == HIX2_GLP_STREAM_MEAN) ? eff_hc : 1u;
     const uint64_t probes_va = (args.read_probes_va != 0ull) ? args.read_probes_va : args.write_dirs_va;
 

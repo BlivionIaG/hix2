@@ -856,11 +856,11 @@ pub const Runner = struct {
             self.allocator.free(self.a8_scratch);
             self.a8_scratch = &.{};
         }
-        if (self.steer) |*st| {
-            st.deinit();
-            self.steer = null;
-        }
         if (drained) {
+            if (self.steer) |*st| {
+                st.deinit();
+                self.steer = null;
+            }
             if (self.mega_io_buf) |b| {
                 self.device.freeMem(b);
                 self.mega_io_buf = null;
@@ -1584,8 +1584,10 @@ pub const Runner = struct {
             null;
         var graph_entry: ?*Lfm3GraphCache.Entry = null;
         var capturing = false;
+        var first_capture_pos = [_]u32{0};
         if (use_graph) {
             const r0 = refs[0];
+            first_capture_pos[0] = r0.start_pos;
             const ctx = r0.start_pos + 1;
             const full_splits = std.math.clamp((ctx + attn_split_keys - 1) / attn_split_keys, 1, max_attn_splits);
             const sl_span = @min(ctx, C.sliding_window);
@@ -1672,6 +1674,8 @@ pub const Runner = struct {
             capturing = false;
             if (steer_enabled) {
                 graph_entry.?.graph.applyPatchContext(.{
+                    .pos_per_seq = &first_capture_pos,
+                    .rand_per_seq = &.{0.0},
                     .glp_alphas_va = self.active_steer_ctx.alphas_va,
                     .glp_masks_va = self.active_steer_ctx.masks_va,
                 });

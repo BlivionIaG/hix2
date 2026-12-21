@@ -2605,7 +2605,7 @@ fn testGlpV1ToV4GpuParity(c: Ctx, out: anytype) !void {
     const conventions = [_]glp.StreamConvention{ .single, .mean, .per_stream, .concat };
     for (conventions) |conv| {
         const eff_d: u32 = if (conv == .concat) S * H else H;
-        const hc_rows: u32 = if (conv == .mean or conv == .per_stream) S else 1;
+        const hc_rows: u32 = if (conv == .concat) 1 else S;
         var dirs_buf = try alloc.alloc(f32, L * R * eff_d);
         defer alloc.free(dirs_buf);
         @memset(dirs_buf, 0.0);

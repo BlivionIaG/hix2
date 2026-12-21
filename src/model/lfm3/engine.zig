@@ -211,11 +211,14 @@ pub const Lfm3Engine = struct {
         const k = try runner.loadKernels(allocator, io, device, hsaco_dir);
         eng.arena = try arena_mod.VramArena.init(device, 0, estimateVramBytes(cfg), mem_kind);
         errdefer eng.arena.deinit(device);
+        var rn_ready = false;
+        errdefer if (rn_ready) eng.rn.deinit();
         {
             var pack = try hix2pack.Hix2PackStream.open(allocator, pack_path, false, false);
             defer pack.deinit();
             const w = try runner.loadWeights(allocator, device, &eng.arena, &pack);
             eng.rn = try runner.Runner.init(allocator, device, q, sig, k, w, &eng.arena, cfg.max_chunk, @intCast(cfg.max_active_seqs));
+            rn_ready = true;
             eng.rn.enforce_zero_eager_decode = cfg.enforce_zero_eager_decode;
             if (cfg.steer_file) |sf| {
                 try eng.rn.attachSteer(io, hsaco_dir, sf, cfg.steer_alpha, cfg.steer_layers, cfg.steer_allow_hook_mismatch);

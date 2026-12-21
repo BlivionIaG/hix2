@@ -5556,8 +5556,8 @@ const glp_runtime = @import("../glp_runtime.zig");
 pub const SteerStepCtx = struct {
     active: bool = false,
     step_ctxs: [abi.HIX2_TP_MAX_WORLD]glp_runtime.GlpStepCtx = @splat(.{}),
-    active_graphs: [abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph = @splat(null),
-    capturing: bool = false,
+    active_graphs_ptr: ?*const [abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph = null,
+    capturing_ptr: ?*const bool = null,
 };
 
 fn submitSteerSite(
@@ -5588,13 +5588,15 @@ fn submitSteerSite(
     // treat tensor width as H (hc_count=1 single-row sub_out); on residual stream s, pass HC streams.
     _ = H;
     _ = HC;
+    const cur_capturing = if (steer_ctx.capturing_ptr) |p| p.* else false;
     for (0..w) |r| {
         const rk = self.rankAt(r);
         const x_va = if (is_sub_out) rk.scratch.sub_out.va else rk.scratch.s.va;
+        const cur_graph = if (steer_ctx.active_graphs_ptr) |gp| gp[r] else null;
         try st.ranks[r].submitSiteEx(
             rk.q,
-            steer_ctx.active_graphs[r],
-            steer_ctx.capturing,
+            cur_graph,
+            cur_capturing,
             steer_ctx.step_ctxs[r],
             site,
             @intCast(l),
@@ -8415,8 +8417,8 @@ fn forwardBatchImpl(
             }
         }
     }
-    steer_ctx.active_graphs = active_graphs;
-    steer_ctx.capturing = active_capture;
+    steer_ctx.active_graphs_ptr = &active_graphs;
+    steer_ctx.capturing_ptr = &active_capture;
 
     var can_async_commit = want_async_submit;
     if (!graph_replayed) {

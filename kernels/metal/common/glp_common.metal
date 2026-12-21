@@ -134,9 +134,8 @@ static inline void hix2_kir_glp_add_impl(
     }
     if (delta == 0.0f) return;
 
-    const uint64_t row_idx = multi_stream
-        ? (static_cast<uint64_t>(tok) * eff_hc + stream_c)
-        : static_cast<uint64_t>(tok);
+    const uint32_t tok_rows = (args.stream_conv == HIX2_GLP_STREAM_CONCAT) ? 1u : eff_hc;
+    const uint64_t row_idx = static_cast<uint64_t>(tok) * tok_rows + stream_c;
     const uint64_t elem_idx = row_idx * D + d;
     const float xv = hix2_glp_load_elem_f32(args.x_io_va, elem_idx, DTYPE);
     hix2_glp_store_elem_f32(args.x_io_va, elem_idx, xv + delta, DTYPE);
@@ -161,6 +160,7 @@ static inline void hix2_kir_glp_project_impl(
     const uint32_t conv = args.stream_conv;
     const uint32_t eff_hc = (args.hc_count > 0u) ? args.hc_count : 1u;
     const uint32_t n_passes = (conv == HIX2_GLP_STREAM_PER_STREAM) ? eff_hc : 1u;
+    const uint32_t tok_rows = (conv == HIX2_GLP_STREAM_CONCAT) ? 1u : eff_hc;
     const float inv_hc = (conv == HIX2_GLP_STREAM_MEAN) ? (1.0f / static_cast<float>(eff_hc)) : 1.0f;
 
     const uint64_t probes_va = (args.read_probes_va != 0ull) ? args.read_probes_va : args.write_dirs_va;
@@ -191,7 +191,8 @@ static inline void hix2_kir_glp_project_impl(
                     const uint64_t row_idx = static_cast<uint64_t>(tok) * eff_hc + pass;
                     x_val = hix2_glp_load_elem_f32(args.x_io_va, row_idx * D + d, DTYPE);
                 } else {
-                    x_val = hix2_glp_load_elem_f32(args.x_io_va, static_cast<uint64_t>(tok) * D + d, DTYPE);
+                    const uint64_t row_idx = static_cast<uint64_t>(tok) * tok_rows;
+                    x_val = hix2_glp_load_elem_f32(args.x_io_va, row_idx * D + d, DTYPE);
                 }
                 acc += x_val * read_probes[w_base + d];
             }
@@ -233,7 +234,8 @@ static inline void hix2_kir_glp_project_impl(
                     const float xv = hix2_glp_load_elem_f32(args.x_io_va, idx, DTYPE);
                     hix2_glp_store_elem_f32(args.x_io_va, idx, xv - delta, DTYPE);
                 } else {
-                    const uint64_t idx = static_cast<uint64_t>(tok) * D + d;
+                    const uint64_t row_idx = static_cast<uint64_t>(tok) * tok_rows;
+                    const uint64_t idx = row_idx * D + d;
                     const float xv = hix2_glp_load_elem_f32(args.x_io_va, idx, DTYPE);
                     hix2_glp_store_elem_f32(args.x_io_va, idx, xv - delta, DTYPE);
                 }
