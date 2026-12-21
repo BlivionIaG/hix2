@@ -91,32 +91,17 @@ const DenseGemmCfg = struct {
 };
 
 fn archIdFromGfxTarget(gfx_target: u32) arch_spec.ArchId {
-    if (gfx_target != 0 and gfx_target != hal.CPU_GFX_TARGET) {
-        var arch_buf: [16]u8 = undefined;
-        if (arch_spec.parseArchName(hal.formatGfxArch(gfx_target, &arch_buf))) |id| {
-            return id;
-        }
-    }
-    return if (gfx_target >= 110000) .gfx1100 else .gfx1030;
+    return arch_spec.archIdFromGfxTarget(gfx_target);
+}
+
+fn computeV6GemvUseSlcQuant(gfx_target: u32, m_tokens: u32, r_total: u32, k_cols: u32, bpw_x16: u32) u32 {
+    const spec = arch_spec.specForGfxTarget(gfx_target);
+    return if (arch_spec.useSlcForMatrix(spec, m_tokens, 16, r_total, k_cols, bpw_x16, false)) 1 else 0;
 }
 
 fn computeV6GemvUseSlc(gfx_target: u32, cu_count: u32, m_tokens: u32, r_total: u32, k_cols: u32) u32 {
-    const gemv_plan = arch_spec.planGemmSchedule(
-        arch_spec.specFor(archIdFromGfxTarget(gfx_target)),
-        cu_count,
-        m_tokens,
-        r_total,
-        k_cols,
-        16,
-        16,
-        16,
-        1,
-        8192,
-        4,
-        96,
-        0,
-    );
-    return if (gemv_plan.use_slc or (m_tokens == 1 and r_total > 16384)) 1 else 0;
+    _ = cu_count;
+    return computeV6GemvUseSlcQuant(gfx_target, m_tokens, r_total, k_cols, 128);
 }
 
 fn chooseDenseSplitKForBm(
@@ -266,7 +251,7 @@ fn submitDenseExWithMode(
         _ = try submitDenseExSplitK(self, rk, m_tokens, k_cols, &seg, null, opts);
         return;
     }
-    const weight_bytes: u64 = @as(u64, n_rows) * @as(u64, k_cols) * 2;
+    const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
     const args = abi.Hix2DenseGemvArgs{
         .x_va = x_va,
         .w_va = w_va,
@@ -275,7 +260,7 @@ fn submitDenseExWithMode(
         .m_tokens = m_tokens,
         .n_rows = n_rows,
         .k_cols = k_cols,
-        .use_slc = if (m_tokens <= 1 and weight_bytes > 4 * 1024 * 1024) 1 else 0,
+        .use_slc = if (arch_spec.useSlcForMatrix(spec, m_tokens, 1, n_rows, k_cols, 256, m_tokens > 1)) 1 else 0,
     };
     if (m_tokens == 0 or n_rows == 0) return;
     if ((m_tokens <= 1 and n_rows >= 512) or (m_tokens >= 2 and n_rows >= 4)) {
@@ -470,6 +455,11 @@ fn submitGgmlMoeMatmul(
     const k_cols = vh.kCols();
     const g_r: u32 = (r_total + 63) / 64;
     const use_sk4: bool = (k_cols >= 512 and r_total <= 16384);
+    const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+    const ggml_slc: u32 = if (if (rids_va != 0)
+        arch_spec.useSlcForMoe(spec, pairs / @max(@as(u32, 1), x_src_div), expert_mod, r_total, k_cols, 72)
+    else
+        arch_spec.useSlcForMatrix(spec, pairs, 16, r_total, k_cols, 72, false)) 1 else 0;
     switch (mode) {
         .routed_gemv => {
             const args = abi.Hix2GgmlGemvA8Args{
@@ -484,7 +474,7 @@ fn submitGgmlMoeMatmul(
                 .expert_mod = expert_mod,
                 .x_src_div = x_src_div,
                 .out_f32 = 0,
-                .use_slc = if (pairs <= 1) 1 else 0,
+                .use_slc = ggml_slc,
             };
             try self.device.submitKernelEx(
                 rk.q,
@@ -508,7 +498,7 @@ fn submitGgmlMoeMatmul(
                 .out_va = out_va,
                 .out_stride = out_stride,
                 .out_f32 = 0,
-                .use_slc = 0,
+                .use_slc = ggml_slc,
                 .x_is_pid = if (x_src_div == 1) 1 else 0,
             };
             try self.device.submitKernelEx(
@@ -604,6 +594,11 @@ fn submitFitqMoeMatmul(
     const fd0 = vh.fitq_desc0;
     const g_r = (fd0.r_total + 63) / 64;
     const use_sk4 = canUseGgmlCtaSk4(pairs, fd0.r_total, fd0.k_cols);
+    const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+    const fitq_slc: u32 = if (if (rids_va != 0)
+        arch_spec.useSlcForMoe(spec, pairs / @max(@as(u32, 1), x_src_div), expert_mod, fd0.r_total, fd0.k_cols, 64)
+    else
+        arch_spec.useSlcForMatrix(spec, pairs, 16, fd0.r_total, fd0.k_cols, 64, false)) 1 else 0;
     var mask: u8 = if (vh.fitq_code_mask != 0) vh.fitq_code_mask else (@as(u8, 1) << @intCast(fd0.code));
     var first_launch = true;
     while (mask != 0) {
@@ -626,7 +621,7 @@ fn submitFitqMoeMatmul(
                     .expert_mod = expert_mod,
                     .x_src_div = x_src_div,
                     .out_f32 = 0,
-                    .use_slc = if (pairs <= 1) 1 else 0,
+                    .use_slc = fitq_slc,
                 };
                 try self.device.submitKernelEx(
                     rk.q,
@@ -650,7 +645,7 @@ fn submitFitqMoeMatmul(
                     .out_va = out_va,
                     .out_stride = out_stride,
                     .out_f32 = 0,
-                    .use_slc = 0,
+                    .use_slc = fitq_slc,
                     .x_is_pid = if (x_src_div == 1) 1 else 0,
                 };
                 try self.device.submitKernelEx(
@@ -904,6 +899,7 @@ pub fn submitV5DenseMatmulGroup(
             const kk = rk.k.ggml.forKind(op.vh.ggml_kind);
             if (m_tokens <= 4) {
                 const use_sk4 = canUseGgmlCtaSk4(m_tokens, gd0.r_total, gd0.k_cols);
+                const ggml_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
                 const dv_args = abi.Hix2GgmlGemvA8Args{
                     .x_i8_va = op.x_i8_va,
                     .x_sc_va = op.x_sc_va,
@@ -916,7 +912,7 @@ pub fn submitV5DenseMatmulGroup(
                     .expert_mod = 1,
                     .x_src_div = 1,
                     .out_f32 = @intFromBool(op.out_f32),
-                    .use_slc = if (m_tokens <= 1 and @as(u64, gd0.r_total) * gd0.k_cols > 8 * 1024 * 1024) 1 else 0,
+                    .use_slc = if (arch_spec.useSlcForMatrix(ggml_spec, m_tokens, 16, gd0.r_total, gd0.k_cols, 72, false)) 1 else 0,
                 };
                 try self.device.submitKernelEx(
                     rk.q,
@@ -969,6 +965,7 @@ pub fn submitV5DenseMatmulGroup(
             const fk = rk.k.fitq.forCode(fd0.code);
             if (m_tokens <= 4) {
                 const use_sk4 = canUseGgmlCtaSk4(m_tokens, fd0.r_total, fd0.k_cols);
+                const fitq_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
                 const dv_args = abi.Hix2FitqGemvA8Args{
                     .x_i8_va = op.x_i8_va,
                     .x_sc_va = op.x_sc_va,
@@ -981,7 +978,7 @@ pub fn submitV5DenseMatmulGroup(
                     .expert_mod = 1,
                     .x_src_div = 1,
                     .out_f32 = @intFromBool(op.out_f32),
-                    .use_slc = if (m_tokens <= 1 and @as(u64, fd0.r_total) * fd0.k_cols > 8 * 1024 * 1024) 1 else 0,
+                    .use_slc = if (arch_spec.useSlcForMatrix(fitq_spec, m_tokens, 16, fd0.r_total, fd0.k_cols, 64, false)) 1 else 0,
                 };
                 try self.device.submitKernelEx(
                     rk.q,
@@ -1036,7 +1033,8 @@ pub fn submitV5DenseMatmulGroup(
             if (m_tokens <= 8) {
                 const n_rt: u32 = (d0.r_total + 15) / 16;
                 const n_kt: u32 = d0.k_cols / 16;
-                const use_slc_v6: u32 = computeV6GemvUseSlc(self.device.gfxTarget(@intCast(rk.dev_idx)), cu_count, m_tokens, d0.r_total, d0.k_cols);
+                const bpw_x16: u32 = @as(u32, op.vh.v6_desc0.n_words) * 2;
+                const use_slc_v6: u32 = computeV6GemvUseSlcQuant(self.device.gfxTarget(@intCast(rk.dev_idx)), m_tokens, d0.r_total, d0.k_cols, if (bpw_x16 > 0) bpw_x16 else 64);
                 const dv_args = makeV5GemvArgs(op.x_i8_va, op.x_sc_va, op.vh, op.out_va, m_tokens, op.out_stride, op.out_f32, use_slc_v6);
                 if (m_tokens >= 2) {
                     const v6_soa = (op.vh.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
@@ -2197,6 +2195,9 @@ pub fn submitRoutedMoeWave(
                 q_pipe,
             );
 
+            const moe_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+            const w13_bpw_x16: u32 = if (use_v6_grouped and lw.moe.w13.v6_desc0.n_words > 0) @as(u32, lw.moe.w13.v6_desc0.n_words) * 2 else 64;
+            const w13_slc: u32 = if (arch_spec.useSlcForMoe(moe_spec, m_tokens, n_exp_local, 2 * inter, H, w13_bpw_x16)) 1 else 0;
             const g13_args = abi.Hix2V5GemvA8GroupedArgs{
                 .x_i8_va = rk.scratch.x_i8.va,
                 .x_sc_va = rk.scratch.x_sc.va,
@@ -2206,7 +2207,7 @@ pub fn submitRoutedMoeWave(
                 .out_va = rk.scratch.gu.va,
                 .out_stride = 2 * inter,
                 .out_f32 = 0,
-                .use_slc = if (use_v6_grouped) 0 else 1,
+                .use_slc = w13_slc,
                 .x_is_pid = if (w13_x_src_div == 1) 1 else 0,
             };
             if (use_v6_grouped) {
@@ -2239,6 +2240,8 @@ pub fn submitRoutedMoeWave(
 
             try submitMoeW13SwigluFwht(self, rk, lw, rids_va, pairs, m_tokens, sh_state, false);
 
+            const w2_bpw_x16: u32 = if (use_v6_grouped and lw.moe.w2.v6_desc0.n_words > 0) @as(u32, lw.moe.w2.v6_desc0.n_words) * 2 else 64;
+            const w2_slc: u32 = if (arch_spec.useSlcForMoe(moe_spec, m_tokens, n_exp_local, H, inter, w2_bpw_x16)) 1 else 0;
             const g2_args = abi.Hix2V5GemvA8GroupedArgs{
                 .x_i8_va = rk.scratch.x_i8.va,
                 .x_sc_va = rk.scratch.x_sc.va,
@@ -2248,7 +2251,7 @@ pub fn submitRoutedMoeWave(
                 .out_va = r_out_va,
                 .out_stride = H,
                 .out_f32 = 0,
-                .use_slc = if (use_v6_grouped) 0 else 1,
+                .use_slc = w2_slc,
                 .x_is_pid = 1,
             };
             if (use_v6_grouped) {
@@ -2605,7 +2608,8 @@ pub fn computeQsaNumSplits(
 ) u32 {
     const simd_cnt = device.simdCount(dev_idx);
     const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
-    const is_rdna3 = (device.gfxTarget(dev_idx) >= 110000) or (cu_count >= 96);
+    const spec = arch_spec.specForGfxTarget(device.gfxTarget(dev_idx));
+    const is_rdna3 = (spec.family == .rdna3 or spec.family == .rdna4);
     const min_items_per_split: u32 = if (is_rdna3) 32 else 48;
     const concurrent_heads: u32 = @max(@as(u32, 1), @max(batch_n, 1) * @max(m_tokens, 1) * @max(h_kv, 1));
     const cu_target_ctas: u32 = cu_count * 2;
@@ -5295,7 +5299,8 @@ pub fn submitLayerQsa(
                 const target_waves: u32 = if (span_i >= 512 and len_i <= self.max_split_toks) 2 else 1;
                 const qsa_rec_bytes: u64 = @intCast(KvPagerMod.headRecordBytes(self.cfg.kv_mode, D));
                 const kv_bytes_per_key: u64 = if (use_sparse_i == 0) 2 * @as(u64, h_kv) * qsa_rec_bytes else 0;
-                const l3_stripe_bytes: u64 = if (use_sparse_i == 0) 64 * 1024 * 1024 else 0;
+                const qsa_arch = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+                const l3_stripe_bytes: u64 = if (use_sparse_i == 0) qsa_arch.l3StripeBytes() else 0;
                 const n_splits = prefill_heuristics.computeAttnSplitsL3(
                     cu_count,
                     len_i,
@@ -9187,6 +9192,8 @@ test "computeV6GemvUseSlc streams cold >96 MiB weights and preserves L3-resident
     try std.testing.expectEqual(@as(u32, 0), computeV6GemvUseSlc(gfx1030_target, 72, 4, 4096, 4096));
     try std.testing.expectEqual(@as(u32, 1), computeV6GemvUseSlc(gfx1030_target, 72, 4, 248320, 4096));
     try std.testing.expectEqual(@as(u32, 1), computeV6GemvUseSlc(gfx1030_target, 72, 1, 24576, 4096));
+    try std.testing.expectEqual(@as(u32, 0), computeV6GemvUseSlcQuant(gfx1030_target, 4, 4096, 4096, 42));
+    try std.testing.expectEqual(@as(u32, 1), computeV6GemvUseSlcQuant(gfx1030_target, 4, 248320, 4096, 64));
 }
 
 test "shouldDeferWaveW2Unrot defers unrotation whenever W2 rot_out > 1" {
