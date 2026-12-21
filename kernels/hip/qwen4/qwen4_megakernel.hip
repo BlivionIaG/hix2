@@ -377,8 +377,12 @@ __device__ __forceinline__ bool mega_p2p_allgather_f16(
                 const uint32_t ag_stride = ag_ctas * static_cast<uint32_t>(kMegaThreads);
                 for (uint32_t idx = gid; idx < tot_v4; idx += ag_stride) {
                     uint32_t j, t, c4;
+#if defined(HIX2_RDNA1)
+                    if constexpr (true) {
+#else
                     if constexpr (IsVerify) {
-                        // Division-free index decomposition (world<=8, m_tokens<=8): avoids 64-bit udiv SGPR bloat in verify slices.
+#endif
+                        // Division-free index decomposition (world<=8, m_tokens<=8): avoids 64-bit udiv SGPR/VGPR bloat.
                         uint32_t rem = idx;
                         j = 0u;
                         while (rem >= m_loc_v4) { rem -= m_loc_v4; ++j; }
@@ -5314,7 +5318,11 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                             const uint32_t qkv_rseed = qdesc_row_seed<IS_V6>(lay->gdn_qkv_descs_va);
                             const uint64_t qkv_prs = qdesc_needs_post_rs<IS_V6>(lay->gdn_qkv_descs_va) ? qdesc_row_scale_va<IS_V6>(lay->gdn_qkv_descs_va) : 0ull;
                             if constexpr (IS_TP) {
+#if defined(HIX2_RDNA1)
+                                if constexpr (true) {
+#else
                                 if constexpr (IsVerify) {
+#endif
                                     #pragma nounroll
                                     for (uint32_t seg_raw = 0u; seg_raw < 3u; ++seg_raw) {
                                         const uint32_t seg = uniform_u32(seg_raw);
