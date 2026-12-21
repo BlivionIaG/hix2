@@ -1276,7 +1276,7 @@ __device__ __forceinline__ float qwen4_v6_gemv_half_accum(
 
 using Qwen4V6Pre20_18 = Hix2V6Pre20_18;
 
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1151__)
+#if defined(HIX2_RDNA1) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1151__)
 static constexpr int kQwen4V6CoopBatch4 = 2;
 static constexpr int kQwen4V6CoopBatch2 = 1;
 #else
