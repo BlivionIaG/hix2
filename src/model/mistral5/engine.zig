@@ -961,16 +961,35 @@ pub const Mistral5Engine = struct {
         return self.rn.sampleStepTokenHost(row_idx, sl.sampling, randU01(sl));
     }
 
-    fn ensureExtraBlocksOrEvict(self: *Mistral5Engine, seq: *types.SeqSlot, end_pos: u32) bool {
+    pub fn tryReserveExtraBlocks(need: u32, reserved_blocks: *u32, free_blocks: u32) bool {
+        if (need == 0) return true;
+        const total_need = reserved_blocks.* +| need;
+        if (total_need > free_blocks) return false;
+        reserved_blocks.* = total_need;
+        return true;
+    }
+
+    fn ensureExtraBlocksWithReserve(
+        self: *Mistral5Engine,
+        seq: *types.SeqSlot,
+        end_pos: u32,
+        reserved_blocks: *u32,
+    ) bool {
         if (end_pos > self.cfg.max_seq_len) return false;
         const need = extraBlocksForEndPos(seq, self.cfg.max_seq_len, end_pos);
         if (need == 0) return true;
+        const total_need = reserved_blocks.* +| need;
         var free_rem = self.rn.freeBlocksCount();
-        if (need > free_rem) {
-            _ = self.evictRadixLru(need - free_rem);
+        if (total_need > free_rem) {
+            _ = self.evictRadixLru(total_need - free_rem);
             free_rem = self.rn.freeBlocksCount();
         }
-        return need <= free_rem;
+        return tryReserveExtraBlocks(need, reserved_blocks, free_rem);
+    }
+
+    fn ensureExtraBlocksOrEvict(self: *Mistral5Engine, seq: *types.SeqSlot, end_pos: u32) bool {
+        var reserved: u32 = 0;
+        return self.ensureExtraBlocksWithReserve(seq, end_pos, &reserved);
     }
 
     const SlotMtpPlan = struct {
@@ -995,9 +1014,10 @@ pub const Mistral5Engine = struct {
         max_m_cap: u32,
         alpha_ema: f64,
         batch_size: usize,
-        batch_eligible: bool,
+        batch_sync_eligible: bool,
+        batch_draft_eligible: bool,
     ) SlotMtpPlan {
-        if (!batch_eligible or !active_mtp or mtp_max_k == 0 or !mtp_kv_valid) {
+        if (!batch_sync_eligible or !active_mtp or mtp_max_k == 0 or !mtp_kv_valid) {
             return .{ .k_next = 0, .sync_only = false };
         }
         if (sampling.temperature > 0.0 or sampling.top_k == 1 or sampling.top_p < 1.0) {
@@ -1007,6 +1027,9 @@ pub const Mistral5Engine = struct {
         const gen_room: usize = sampling.max_tokens -| generated_count;
         const max_room = @min(seq_room, gen_room);
         if (max_room <= 1) return .{ .k_next = 0, .sync_only = false };
+        if (!batch_draft_eligible) {
+            return .{ .k_next = 0, .sync_only = true };
+        }
         const radix_dist = radixDistToNextCheckpoint(seq_pos, last_captured_prefix_pos, has_radix);
         const k_next = MtpSlotTracker.selectK(
             mtp_k_mode,
@@ -1023,7 +1046,13 @@ pub const Mistral5Engine = struct {
         };
     }
 
-    fn planSlotMtp(self: *const Mistral5Engine, sl: *const Slot, batch_size: usize, batch_eligible: bool) SlotMtpPlan {
+    fn planSlotMtp(
+        self: *const Mistral5Engine,
+        sl: *const Slot,
+        batch_size: usize,
+        batch_sync_eligible: bool,
+        batch_draft_eligible: bool,
+    ) SlotMtpPlan {
         return planSlotMtpState(
             self.active_mtp,
             self.mtp_max_k,
@@ -1038,8 +1067,75 @@ pub const Mistral5Engine = struct {
             self.rn.max_m,
             sl.mtp_tracker.alpha_ema,
             batch_size,
-            batch_eligible,
+            batch_sync_eligible,
+            batch_draft_eligible,
         );
+    }
+
+    fn runExtraMultiSeqDraftSteps(
+        self: *Mistral5Engine,
+        mode: aql_graph.GraphCaptureMode,
+        m_active: usize,
+        active_slots: []const *Slot,
+        active_k_target: []u32,
+        prev_stream_row: []u32,
+        init_prev_total_rows: u32,
+        any_replayed: ?*bool,
+    ) !void {
+        var prev_total_rows: u32 = init_prev_total_rows;
+        var step_k: u32 = 1;
+        while (step_k < types.MAX_MTP_K) : (step_k += 1) {
+            var sub_indices: [8]usize = undefined;
+            var sub_seq_ptrs: [8]*types.SeqSlot = undefined;
+            var sub_pos: [8]u32 = undefined;
+            var sub_src_offs: [8]u32 = undefined;
+            var sub_toks: [8][1]u32 = undefined;
+            var sub_tok_slices: [8][]const u32 = undefined;
+            var sub_draft_out: [8]u32 = undefined;
+            var m_sub: usize = 0;
+            var step_reserved_blocks: u32 = 0;
+
+            for (0..m_active) |idx| {
+                if (active_k_target[idx] <= step_k) continue;
+                const sl = active_slots[idx];
+                if (!self.ensureExtraBlocksWithReserve(&sl.seq, sl.seq.pos + step_k, &step_reserved_blocks)) {
+                    // Cap target so subsequent step_k iterations retain the shorter prefix.
+                    active_k_target[idx] = step_k;
+                    continue;
+                }
+                sub_indices[m_sub] = idx;
+                sub_seq_ptrs[m_sub] = &sl.seq;
+                sub_pos[m_sub] = sl.seq.pos - 1 + step_k;
+                sub_src_offs[m_sub] = prev_stream_row[idx];
+                sub_toks[m_sub][0] = sl.draft_toks[step_k - 1];
+                sub_tok_slices[m_sub] = &sub_toks[m_sub];
+                m_sub += 1;
+            }
+            if (m_sub == 0) break;
+
+            var step_sink = try aql_graph.GraphCaptureSink.init(mode, true);
+            const step_sink_ptr: ?*aql_graph.GraphCaptureSink = if (self.rn.m5_graph_mtp) &step_sink else null;
+            try self.rn.forwardMtpMultiSeqEx(
+                prev_total_rows,
+                sub_seq_ptrs[0..m_sub],
+                sub_pos[0..m_sub],
+                sub_src_offs[0..m_sub],
+                sub_tok_slices[0..m_sub],
+                .from_mtp_stream,
+                sub_draft_out[0..m_sub],
+                step_sink_ptr,
+                true,
+            );
+            if (any_replayed) |rep| rep.* = rep.* and step_sink.replayed;
+            for (0..m_sub) |si| {
+                const idx = sub_indices[si];
+                const sl = active_slots[idx];
+                sl.draft_toks[step_k] = sub_draft_out[si];
+                sl.num_drafts = step_k + 1;
+                prev_stream_row[idx] = @intCast(si);
+            }
+            prev_total_rows = @intCast(m_sub);
+        }
     }
 
     fn runPrefillChunk(self: *Mistral5Engine, sl: *Slot, chunk_cap: u32) !void {
@@ -1176,7 +1272,7 @@ pub const Mistral5Engine = struct {
         sl.has_draft = false;
         sl.num_drafts = 0;
         if (have_mtp_pending and want_logits) {
-            const plan = self.planSlotMtp(sl, 1, true);
+            const plan = self.planSlotMtp(sl, 1, true, true);
             const k_init = plan.k_next;
             if ((k_init > 0 or plan.sync_only) and self.ensureExtraBlocksOrEvict(&sl.seq, end_pos)) {
                 const d0 = try self.rn.forwardMtpDraftStepEx(&sl.seq, 0, y0, end_pos - 1, .from_pending_h, null, k_init > 0);
@@ -1265,7 +1361,7 @@ pub const Mistral5Engine = struct {
 
         sl.has_draft = false;
         sl.num_drafts = 0;
-        const plan = self.planSlotMtp(sl, 1, true);
+        const plan = self.planSlotMtp(sl, 1, true, true);
         const k_next = plan.k_next;
         if (k_next > 0 or plan.sync_only) {
             var mtp_toks: [1 + types.MAX_MTP_K]u32 = undefined;
@@ -1280,7 +1376,7 @@ pub const Mistral5Engine = struct {
             const d0 = if (n_acc == 0)
                 try self.rn.forwardMtpDraftStepEx(&sl.seq, 0, next_tok, base_pos, .from_wide_streams, mtp_sink_ptr, k_next > 0)
             else
-                try self.rn.forwardMtpBatchEx(&sl.seq, mtp_toks[0 .. n_acc + 1], base_pos, false, true, k_next > 0, mtp_sink_ptr, null);
+                try self.rn.forwardMtpBatchEx(&sl.seq, mtp_toks[0 .. n_acc + 1], base_pos, false, k_next > 0, true, mtp_sink_ptr, null);
             var any_replayed = mtp_sink.replayed;
             sl.mtp_kv_valid = true;
 
@@ -1396,7 +1492,7 @@ pub const Mistral5Engine = struct {
 
             sl.has_draft = false;
             sl.num_drafts = 0;
-            const plan = self.planSlotMtp(sl, n, true);
+            const plan = self.planSlotMtp(sl, n, true, self.rn.m5_batch_mtp and self.rn.m5_gdp_split);
             const k_target = plan.k_next;
             if (k_target > 0 or plan.sync_only) {
                 active_slots[m_active] = sl;
@@ -1451,55 +1547,15 @@ pub const Mistral5Engine = struct {
                 }
             }
 
-            var prev_total_rows: u32 = @intCast(m_active);
-            var step_k: u32 = 1;
-            while (step_k < types.MAX_MTP_K) : (step_k += 1) {
-                var sub_indices: [8]usize = undefined;
-                var sub_seq_ptrs: [8]*types.SeqSlot = undefined;
-                var sub_pos: [8]u32 = undefined;
-                var sub_src_offs: [8]u32 = undefined;
-                var sub_toks: [8][1]u32 = undefined;
-                var sub_tok_slices: [8][]const u32 = undefined;
-                var sub_draft_out: [8]u32 = undefined;
-                var m_sub: usize = 0;
-
-                for (0..m_active) |idx| {
-                    if (active_k_target[idx] <= step_k) continue;
-                    const sl = active_slots[idx];
-                    if (!self.ensureExtraBlocksOrEvict(&sl.seq, sl.seq.pos + step_k)) continue;
-                    sub_indices[m_sub] = idx;
-                    sub_seq_ptrs[m_sub] = &sl.seq;
-                    sub_pos[m_sub] = sl.seq.pos - 1 + step_k;
-                    sub_src_offs[m_sub] = prev_stream_row[idx];
-                    sub_toks[m_sub][0] = sl.draft_toks[step_k - 1];
-                    sub_tok_slices[m_sub] = &sub_toks[m_sub];
-                    m_sub += 1;
-                }
-                if (m_sub == 0) break;
-
-                var step_sink = try aql_graph.GraphCaptureSink.init(mode, true);
-                const step_sink_ptr: ?*aql_graph.GraphCaptureSink = if (self.rn.m5_graph_mtp) &step_sink else null;
-                try self.rn.forwardMtpMultiSeqEx(
-                    prev_total_rows,
-                    sub_seq_ptrs[0..m_sub],
-                    sub_pos[0..m_sub],
-                    sub_src_offs[0..m_sub],
-                    sub_tok_slices[0..m_sub],
-                    .from_mtp_stream,
-                    sub_draft_out[0..m_sub],
-                    step_sink_ptr,
-                    true,
-                );
-                any_replayed = any_replayed and step_sink.replayed;
-                for (0..m_sub) |si| {
-                    const idx = sub_indices[si];
-                    const sl = active_slots[idx];
-                    sl.draft_toks[step_k] = sub_draft_out[si];
-                    sl.num_drafts = step_k + 1;
-                    prev_stream_row[idx] = @intCast(si);
-                }
-                prev_total_rows = @intCast(m_sub);
-            }
+            try self.runExtraMultiSeqDraftSteps(
+                mode,
+                m_active,
+                active_slots[0..m_active],
+                active_k_target[0..m_active],
+                prev_stream_row[0..m_active],
+                @intCast(m_active),
+                &any_replayed,
+            );
 
             if (self.prof) |p| {
                 p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
@@ -1579,8 +1635,9 @@ pub const Mistral5Engine = struct {
                 try self.captureRadixPrefix(sl);
             }
 
-            const batch_eligible = (n == 1) or (n <= 8 and self.rn.m5_batch_mtp);
-            const plan = self.planSlotMtp(sl, n, batch_eligible);
+            const batch_sync_eligible = (n == 1) or (n <= 8 and self.rn.m5_batch_mtp);
+            const batch_draft_eligible = (n == 1) or (n <= 8 and self.rn.m5_batch_mtp and self.rn.m5_gdp_split and (2 * n) <= self.rn.max_m);
+            const plan = self.planSlotMtp(sl, n, batch_sync_eligible, batch_draft_eligible);
             const k_next = plan.k_next;
             if (k_next > 0 or plan.sync_only) {
                 if (n == 1) {
@@ -1651,54 +1708,15 @@ pub const Mistral5Engine = struct {
                 }
             }
 
-            var prev_total_rows: u32 = @intCast(m_active);
-            var step_k: u32 = 1;
-            while (step_k < types.MAX_MTP_K) : (step_k += 1) {
-                var sub_indices: [8]usize = undefined;
-                var sub_seq_ptrs: [8]*types.SeqSlot = undefined;
-                var sub_pos: [8]u32 = undefined;
-                var sub_src_offs: [8]u32 = undefined;
-                var sub_toks: [8][1]u32 = undefined;
-                var sub_tok_slices: [8][]const u32 = undefined;
-                var sub_draft_out: [8]u32 = undefined;
-                var m_sub: usize = 0;
-
-                for (0..m_active) |idx| {
-                    if (active_k_target[idx] <= step_k) continue;
-                    const sl = active_slots[idx];
-                    if (!self.ensureExtraBlocksOrEvict(&sl.seq, sl.seq.pos + step_k)) continue;
-                    sub_indices[m_sub] = idx;
-                    sub_seq_ptrs[m_sub] = &sl.seq;
-                    sub_pos[m_sub] = sl.seq.pos - 1 + step_k;
-                    sub_src_offs[m_sub] = prev_stream_row[idx];
-                    sub_toks[m_sub][0] = sl.draft_toks[step_k - 1];
-                    sub_tok_slices[m_sub] = &sub_toks[m_sub];
-                    m_sub += 1;
-                }
-                if (m_sub == 0) break;
-
-                var step_sink = try aql_graph.GraphCaptureSink.init(mode, true);
-                const step_sink_ptr: ?*aql_graph.GraphCaptureSink = if (self.rn.m5_graph_mtp) &step_sink else null;
-                try self.rn.forwardMtpMultiSeqEx(
-                    prev_total_rows,
-                    sub_seq_ptrs[0..m_sub],
-                    sub_pos[0..m_sub],
-                    sub_src_offs[0..m_sub],
-                    sub_tok_slices[0..m_sub],
-                    .from_mtp_stream,
-                    sub_draft_out[0..m_sub],
-                    step_sink_ptr,
-                    true,
-                );
-                for (0..m_sub) |si| {
-                    const idx = sub_indices[si];
-                    const sl = active_slots[idx];
-                    sl.draft_toks[step_k] = sub_draft_out[si];
-                    sl.num_drafts = step_k + 1;
-                    prev_stream_row[idx] = @intCast(si);
-                }
-                prev_total_rows = @intCast(m_sub);
-            }
+            try self.runExtraMultiSeqDraftSteps(
+                mode,
+                m_active,
+                active_slots[0..m_active],
+                active_k_target[0..m_active],
+                prev_stream_row[0..m_active],
+                @intCast(m_active),
+                null,
+            );
             for (0..m_active) |idx| {
                 const sl = active_slots[idx];
                 self.rn.rewindSeqBlocks(&sl.seq, sl.seq.pos + sl.num_drafts);
@@ -2451,6 +2469,7 @@ test "mistral5 adaptive zero-K preserves MTP KV sync and recovers when concurren
         0.72,
         5,
         true,
+        true,
     );
     try std.testing.expectEqual(@as(u32, 0), c5_plan.k_next);
     try std.testing.expect(c5_plan.sync_only);
@@ -2471,9 +2490,32 @@ test "mistral5 adaptive zero-K preserves MTP KV sync and recovers when concurren
         0.30,
         4,
         true,
+        true,
     );
     try std.testing.expectEqual(@as(u32, 0), c4_low_plan.k_next);
     try std.testing.expect(c4_low_plan.sync_only);
+
+    // Multi-sequence batch when m5_gdp_split is disabled: sync without wasting drafts,
+    // then resume drafting when concurrency drops to c=1.
+    const no_gdp_split_c2 = Mistral5Engine.planSlotMtpState(
+        true,
+        3,
+        true,
+        greedy,
+        8192,
+        100,
+        10,
+        0,
+        true,
+        .auto,
+        16,
+        0.72,
+        2,
+        true,
+        false,
+    );
+    try std.testing.expectEqual(@as(u32, 0), no_gdp_split_c2.k_next);
+    try std.testing.expect(no_gdp_split_c2.sync_only);
 
     // Once active concurrency falls (c=2 or c=1), the slot recovers K >= 1 seamlessly.
     const c2_rec = Mistral5Engine.planSlotMtpState(
@@ -2490,6 +2532,7 @@ test "mistral5 adaptive zero-K preserves MTP KV sync and recovers when concurren
         16,
         0.72,
         2,
+        true,
         true,
     );
     try std.testing.expectEqual(@as(u32, 2), c2_rec.k_next);
@@ -2509,6 +2552,7 @@ test "mistral5 adaptive zero-K preserves MTP KV sync and recovers when concurren
         16,
         0.72,
         1,
+        true,
         true,
     );
     try std.testing.expectEqual(@as(u32, 3), c1_rec.k_next);
@@ -2530,6 +2574,7 @@ test "mistral5 adaptive zero-K preserves MTP KV sync and recovers when concurren
         0.72,
         1,
         true,
+        true,
     );
     try std.testing.expectEqual(@as(u32, 0), radix_pause.k_next);
     try std.testing.expect(radix_pause.sync_only);
@@ -2550,6 +2595,7 @@ test "mistral5 adaptive zero-K preserves MTP KV sync and recovers when concurren
         0.72,
         1,
         true,
+        true,
     );
     try std.testing.expectEqual(@as(u32, 0), invalid_kv.k_next);
     try std.testing.expect(!invalid_kv.sync_only);
@@ -2568,6 +2614,7 @@ test "mistral5 adaptive zero-K preserves MTP KV sync and recovers when concurren
         16,
         0.72,
         1,
+        true,
         true,
     );
     try std.testing.expectEqual(@as(u32, 0), non_greedy.k_next);
@@ -2588,11 +2635,12 @@ test "mistral5 adaptive zero-K preserves MTP KV sync and recovers when concurren
         0.72,
         1,
         true,
+        true,
     );
     try std.testing.expectEqual(@as(u32, 0), tail_room.k_next);
     try std.testing.expect(!tail_room.sync_only);
 
-    const not_batch_eligible = Mistral5Engine.planSlotMtpState(
+    const not_batch_sync = Mistral5Engine.planSlotMtpState(
         true,
         3,
         true,
@@ -2607,7 +2655,26 @@ test "mistral5 adaptive zero-K preserves MTP KV sync and recovers when concurren
         0.72,
         5,
         false,
+        false,
     );
-    try std.testing.expectEqual(@as(u32, 0), not_batch_eligible.k_next);
-    try std.testing.expect(!not_batch_eligible.sync_only);
+    try std.testing.expectEqual(@as(u32, 0), not_batch_sync.k_next);
+    try std.testing.expect(!not_batch_sync.sync_only);
+}
+
+test "mistral5 batched draft step KV block reservation avoids overcommitting last free block" {
+    var reserved: u32 = 0;
+    const free_blocks: u32 = 1;
+
+    // Candidate requiring 0 extra blocks succeeds without consuming the free block.
+    try std.testing.expect(Mistral5Engine.tryReserveExtraBlocks(0, &reserved, free_blocks));
+    try std.testing.expectEqual(@as(u32, 0), reserved);
+
+    // First candidate needing 1 block reserves the lone free block.
+    try std.testing.expect(Mistral5Engine.tryReserveExtraBlocks(1, &reserved, free_blocks));
+    try std.testing.expectEqual(@as(u32, 1), reserved);
+
+    // Second candidate needing 1 block is rejected so it keeps its shorter draft prefix
+    // instead of hitting OutOfKvBlocks inside forwardMtpMultiSeqEx.
+    try std.testing.expect(!Mistral5Engine.tryReserveExtraBlocks(1, &reserved, free_blocks));
+    try std.testing.expectEqual(@as(u32, 1), reserved);
 }

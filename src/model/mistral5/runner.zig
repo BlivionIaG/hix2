@@ -291,9 +291,11 @@ fn computeSeqAndBankKey(
     var bk: u32 = 0;
     for (seqs, toks_per_seq, 0..) |sl, ts, i| {
         h.update(std.mem.asBytes(&sl.ranks[0].pos_gpu_va));
-        const eff_end = sl.pos + @as(u32, @intCast(ts.len));
+        const sm_u32: u32 = @intCast(ts.len);
+        const eff_end = sl.pos + sm_u32;
         const seq_sparse: u8 = if (eff_end > dsa_topk) 1 else 0;
         const seq_bucket: u32 = if (seq_sparse != 0) @min(max_seq_len, std.mem.alignForward(u32, eff_end, 4096)) else 0;
+        h.update(std.mem.asBytes(&sm_u32));
         h.update(&[_]u8{seq_sparse});
         h.update(std.mem.asBytes(&seq_bucket));
         bk |= (@as(u32, sl.active_bank & 0x7) << @intCast((i * 3) % 27));
@@ -4035,6 +4037,21 @@ test "mistral5 GraphKey accept_mask and computeSeqAndBankKey distinguish 4-bank 
     try std.testing.expect(k0.bank_key != k1.bank_key);
     try std.testing.expect(k1.bank_key != k2.bank_key);
     try std.testing.expect(k0.bank_key != k2.bank_key);
+
+    // Variable per-sequence token counts (e.g. [2, 4] vs [3, 3]) with identical total m=6
+    // must produce distinct main GraphKey seq_keys while [2, 4] == [2, 4].
+    const tok2 = [_]u32{ 1, 2 };
+    const tok3a = [_]u32{ 1, 2, 3 };
+    const tok3b = [_]u32{ 4, 5, 6 };
+    const seqs_pair = [_]*types.SeqSlot{ &s0, &s1 };
+    const tps_24_a = [_][]const u32{ &tok2, &tok4 };
+    const tps_24_b = [_][]const u32{ &tok2, &tok4 };
+    const tps_33 = [_][]const u32{ &tok3a, &tok3b };
+    const km_24_a = computeSeqAndBankKey(&seqs_pair, &tps_24_a, 2048, 4096);
+    const km_24_b = computeSeqAndBankKey(&seqs_pair, &tps_24_b, 2048, 4096);
+    const km_33 = computeSeqAndBankKey(&seqs_pair, &tps_33, 2048, 4096);
+    try std.testing.expectEqual(km_24_a.seq_key, km_24_b.seq_key);
+    try std.testing.expect(km_24_a.seq_key != km_33.seq_key);
 
     // 8 sequences with sm in 1..4 pack into 16 bits of GraphKey.accept_mask without collision.
     var mask: u16 = 0;
