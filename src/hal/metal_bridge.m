@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
 #include "metal_bridge.h"
 
@@ -59,11 +60,13 @@ struct Hix2MetalContext {
 };
 
 static uint32_t infer_cores_from_name(const char* name) {
+    if (strstr(name, "M5 Ultra")) return 64;
+    if (strstr(name, "M5 Max")) return 40;
+    if (strstr(name, "M5 Pro")) return 20;
+    if (strstr(name, "M5")) return 10;
     if (strstr(name, "M4 Max")) return 40;
     if (strstr(name, "M4 Pro")) return 20;
     if (strstr(name, "M4")) return 10;
-    if (strstr(name, "M5 Max")) return 40;
-    if (strstr(name, "M5 Ultra")) return 80;
     if (strstr(name, "M3 Max")) return 40;
     if (strstr(name, "M3 Pro")) return 18;
     if (strstr(name, "M2 Max")) return 38;
@@ -71,6 +74,38 @@ static uint32_t infer_cores_from_name(const char* name) {
     if (strstr(name, "M1 Max")) return 32;
     if (strstr(name, "M1 Pro")) return 16;
     return 16;
+}
+
+static void query_iokit_agx_info(uint32_t* out_cores, char* out_plugin, size_t plugin_cap) {
+    *out_cores = 0;
+    if (out_plugin && plugin_cap > 0) out_plugin[0] = '\0';
+    io_iterator_t iter = IO_OBJECT_NULL;
+    CFMutableDictionaryRef match = IOServiceMatching("AGXAccelerator");
+    if (!match) return;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) != KERN_SUCCESS) return;
+    io_service_t svc = IO_OBJECT_NULL;
+    while ((svc = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+        CFTypeRef core_ref = IORegistryEntryCreateCFProperty(svc, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+        if (core_ref) {
+            if (CFGetTypeID(core_ref) == CFNumberGetTypeID()) {
+                int32_t c = 0;
+                if (CFNumberGetValue((CFNumberRef)core_ref, kCFNumberSInt32Type, &c) && c > 0) {
+                    *out_cores = (uint32_t)c;
+                }
+            }
+            CFRelease(core_ref);
+        }
+        CFTypeRef plug_ref = IORegistryEntryCreateCFProperty(svc, CFSTR("MetalPluginName"), kCFAllocatorDefault, 0);
+        if (plug_ref) {
+            if (CFGetTypeID(plug_ref) == CFStringGetTypeID() && out_plugin && plugin_cap > 0) {
+                CFStringGetCString((CFStringRef)plug_ref, out_plugin, (CFIndex)plugin_cap, kCFStringEncodingUTF8);
+            }
+            CFRelease(plug_ref);
+        }
+        IOObjectRelease(svc);
+        if (*out_cores > 0) break;
+    }
+    IOObjectRelease(iter);
 }
 
 static inline void release_cf_slot(void** slot) {
@@ -210,20 +245,29 @@ Hix2MetalContext* hix2_metal_create(Hix2MetalDeviceInfo* out_info) {
             memset(out_info, 0, sizeof(*out_info));
             const char* cname = dev.name ? dev.name.UTF8String : "Apple GPU";
             snprintf(out_info->name, sizeof(out_info->name), "%s", cname);
+            uint32_t iokit_cores = 0;
+            char plugin_name[64];
+            query_iokit_agx_info(&iokit_cores, plugin_name, sizeof(plugin_name));
+            if (plugin_name[0] != '\0') {
+                snprintf(out_info->arch_name, sizeof(out_info->arch_name), "%s", plugin_name);
+            } else if ([dev respondsToSelector:@selector(architecture)] && dev.architecture && dev.architecture.name) {
+                snprintf(out_info->arch_name, sizeof(out_info->arch_name), "%s", dev.architecture.name.UTF8String);
+            }
             out_info->recommended_working_set_bytes = (uint64_t)dev.recommendedMaxWorkingSetSize;
             out_info->physical_memory_bytes = (uint64_t)[NSProcessInfo processInfo].physicalMemory;
             out_info->max_buffer_length = (uint64_t)dev.maxBufferLength;
             out_info->max_tg_memory_bytes = (uint32_t)dev.maxThreadgroupMemoryLength;
             MTLSize max_t = dev.maxThreadsPerThreadgroup;
             out_info->max_tg_threads = (uint32_t)max_t.width;
-            out_info->gpu_cores = infer_cores_from_name(cname);
+            out_info->gpu_cores = iokit_cores > 0 ? iokit_cores : infer_cores_from_name(cname);
             out_info->has_unified_memory = dev.hasUnifiedMemory ? 1u : 0u;
-#ifdef MTLGPUFamilyApple9
-            out_info->has_apple9 = [dev supportsFamily:MTLGPUFamilyApple9] ? 1u : 0u;
-#endif
-#ifdef MTLGPUFamilyMetal4
-            out_info->has_metal4 = [dev supportsFamily:MTLGPUFamilyMetal4] ? 1u : 0u;
-#endif
+            out_info->has_apple9 = [dev supportsFamily:(MTLGPUFamily)1009] ? 1u : 0u;
+            out_info->has_apple10 = [dev supportsFamily:(MTLGPUFamily)1010] ? 1u : 0u;
+            out_info->has_metal4 = [dev supportsFamily:(MTLGPUFamily)5002] ? 1u : 0u;
+            if (out_info->has_apple10 == 0 && (strstr(cname, "M5") != NULL || strstr(out_info->arch_name, "G17") != NULL)) {
+                out_info->has_apple10 = 1u;
+            }
+            out_info->has_nax = (out_info->has_metal4 != 0 && out_info->has_apple10 != 0) ? 1u : 0u;
         }
         return ctx;
     }

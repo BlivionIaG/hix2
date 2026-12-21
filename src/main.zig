@@ -405,6 +405,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var cpu_dev_opt: ?*cpu_hal.CpuHal = null;
+    var metal_dev_opt: ?*metal_hal.MetalHal = null;
     const device = switch (cli.backend_kind) {
         .kfd_aql => blk_kfd: {
             if (comptime builtin.os.tag != .linux) return error.UnsupportedBackend;
@@ -418,7 +419,9 @@ pub fn main(init: std.process.Init) !void {
         },
         .metal => blk_metal: {
             if (comptime builtin.os.tag != .macos) return error.UnsupportedBackend;
-            break :blk_metal (try metal_hal.MetalHal.create(allocator)).halHandle();
+            const md = try metal_hal.MetalHal.create(allocator);
+            metal_dev_opt = md;
+            break :blk_metal md.halHandle();
         },
         .cpu => blk_cpu: {
             const cd = try cpu_hal.CpuHal.create(allocator, cli.cpu_isa_opt, cli.cpu_threads);
@@ -438,14 +441,29 @@ pub fn main(init: std.process.Init) !void {
         var arch_buf: [16]u8 = undefined;
         const active_arch = hal.formatGfxArch(topo.gpus[0].gfx_target, &arch_buf);
         if (topo.num_gpus == 1) {
-            try out.print("[hix2-smoke] backend={s} arch={s} gpu={d} gpu_id={d} drm=renderD{d} simd={d}\n", .{
-                @tagName(cli.backend_kind),
-                active_arch,
-                cli.gpu_idx,
-                topo.gpus[0].gpu_id,
-                topo.gpus[0].drm_render_minor,
-                topo.gpus[0].simd_count,
-            });
+            if (metal_dev_opt) |md| {
+                try out.print("[hix2-smoke] backend={s} arch={s} name=\"{s}\" plugin=\"{s}\" cores={d} family={s} metal4={} tensor_ops={} nax={} vram={d:.1}GiB\n", .{
+                    @tagName(cli.backend_kind),
+                    active_arch,
+                    md.deviceName(),
+                    md.archName(),
+                    md.caps.gpu_cores,
+                    @tagName(md.caps.family),
+                    md.caps.has_metal4,
+                    md.caps.has_tensor_ops,
+                    md.caps.has_nax,
+                    @as(f64, @floatFromInt(topo.gpus[0].vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                });
+            } else {
+                try out.print("[hix2-smoke] backend={s} arch={s} gpu={d} gpu_id={d} drm=renderD{d} simd={d}\n", .{
+                    @tagName(cli.backend_kind),
+                    active_arch,
+                    cli.gpu_idx,
+                    topo.gpus[0].gpu_id,
+                    topo.gpus[0].drm_render_minor,
+                    topo.gpus[0].simd_count,
+                });
+            }
         } else {
             try out.print("[hix2-smoke] backend={s} arch={s} tp={d} gpus=", .{ @tagName(cli.backend_kind), active_arch, topo.num_gpus });
             for (0..topo.num_gpus) |r| {

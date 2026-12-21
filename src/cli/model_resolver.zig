@@ -182,7 +182,7 @@ fn renameAtNoReplace(dir_fd: st_loader.Fd, src: [*:0]const u8, dst: [*:0]const u
     if (comptime is_linux) {
         return linux.errno(linux.renameat2(dir_fd, src, dir_fd, dst, .{ .NOREPLACE = true })) == .SUCCESS;
     } else if (comptime builtin.os.tag.isDarwin()) {
-        return std.c.darwin.renameatx_np(dir_fd, src, dir_fd, dst, .{ .EXCL = true }) == 0;
+        return std.c.renameatx_np(dir_fd, src, dir_fd, dst, .{ .EXCL = true }) == 0;
     } else {
         return std.c.renameat(dir_fd, src, dir_fd, dst) == 0;
     }

@@ -1956,11 +1956,13 @@ pub fn build(b: *std.Build) void {
         exe_mod.addCSourceFiles(.{ .files = &.{"src/hal/metal_bridge.m"}, .flags = &objc_flags });
         exe_mod.linkFramework("Foundation", .{});
         exe_mod.linkFramework("Metal", .{});
+        exe_mod.linkFramework("IOKit", .{});
 
         main_tests.root_module.addIncludePath(b.path("src"));
         main_tests.root_module.addCSourceFiles(.{ .files = &.{"src/hal/metal_bridge.m"}, .flags = &objc_flags });
         main_tests.root_module.linkFramework("Foundation", .{});
         main_tests.root_module.linkFramework("Metal", .{});
+        main_tests.root_module.linkFramework("IOKit", .{});
     }
 
     const cpu_isa_audit_step = b.step("cpu-isa-audit", "Verify x86_64 AVX2/AVX-512 SIMD object and binary ISA separation");

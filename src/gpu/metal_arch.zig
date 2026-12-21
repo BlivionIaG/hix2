@@ -1,7 +1,7 @@
 //! Apple Silicon / Metal 4 architecture descriptor and KIR Metal schedule heuristics.
-//! Targets Wave32 (32-thread SIMDgroup) Apple Silicon GPUs (M4 Pro / Apple9 / Metal 4)
+//! Targets Wave32 (32-thread SIMDgroup) Apple Silicon GPUs (M4 Pro / Apple9 & M5 Ultra / Apple10 / Metal 4)
 //! with 32 KiB threadgroup memory, `MTLResourceStorageModeShared` unified memory,
-//! and `simdgroup_half8x8` / Metal 4 `mpp::tensor_ops` MMA tiles.
+//! and `simdgroup_half8x8` / Metal 4 `mpp::tensor_ops` (NAX on Apple10+) MMA tiles.
 const std = @import("std");
 
 pub const APPLE_SIMD_WIDTH: u32 = 32;
@@ -13,6 +13,7 @@ pub const AppleFamily = enum {
     apple7, // M1 family
     apple8, // M2 family
     apple9, // M3 / M4 family
+    apple10, // M5 family (NAX neural accelerators)
 };
 
 pub const MetalCapabilities = struct {
@@ -25,6 +26,7 @@ pub const MetalCapabilities = struct {
     unified_memory: bool = true,
     has_metal4: bool = false,
     has_tensor_ops: bool = false,
+    has_nax: bool = false,
     family: AppleFamily = .apple9,
 };
 
@@ -34,6 +36,7 @@ pub const GemmTilePlan = struct {
     bk: u32,
     tg_threads: u32,
     use_tensor_ops: bool,
+    use_nax: bool,
     split_k: u32,
 };
 
@@ -58,23 +61,27 @@ pub fn planGemmSchedule(
             split_k -= 1;
         }
     }
+    const use_tensor_ops = caps.has_metal4 and caps.has_tensor_ops and m_tokens >= 32 and k_cols >= 64;
     return .{
         .bm = bm,
         .bn = bn,
         .bk = bk,
         .tg_threads = 128, // 4 SIMDgroups x 32 lanes
-        .use_tensor_ops = caps.has_metal4 and caps.has_tensor_ops and m_tokens >= 32 and k_cols >= 64,
+        .use_tensor_ops = use_tensor_ops,
+        .use_nax = use_tensor_ops and caps.has_nax,
         .split_k = split_k,
     };
 }
 
-/// Estimates M4-series GPU core count from `MTLDevice.name` when sysctl/IOKit is absent.
+/// Estimates Apple Silicon GPU core count from `MTLDevice.name` when sysctl/IOKit is absent.
 pub fn inferGpuCoresFromName(name: []const u8) u32 {
+    if (std.mem.indexOf(u8, name, "M5 Ultra") != null) return 64;
+    if (std.mem.indexOf(u8, name, "M5 Max") != null) return 40;
+    if (std.mem.indexOf(u8, name, "M5 Pro") != null) return 20;
+    if (std.mem.indexOf(u8, name, "M5") != null) return 10;
     if (std.mem.indexOf(u8, name, "M4 Max") != null) return 40;
     if (std.mem.indexOf(u8, name, "M4 Pro") != null) return 20;
     if (std.mem.indexOf(u8, name, "M4") != null) return 10;
-    if (std.mem.indexOf(u8, name, "M5 Max") != null) return 40;
-    if (std.mem.indexOf(u8, name, "M5 Ultra") != null) return 80;
     if (std.mem.indexOf(u8, name, "M3 Max") != null) return 40;
     if (std.mem.indexOf(u8, name, "M3 Pro") != null) return 18;
     if (std.mem.indexOf(u8, name, "M2 Max") != null) return 38;
@@ -84,21 +91,35 @@ pub fn inferGpuCoresFromName(name: []const u8) u32 {
     return 16;
 }
 
-test "metal_arch planner respects M4 Pro 32 KiB limit and Metal 4 tensor gating" {
+test "metal_arch planner respects M4 Pro and M5 Ultra 32 KiB limit and Metal 4 NAX gating" {
     const m4pro = MetalCapabilities{
         .gpu_cores = 20,
         .has_metal4 = true,
         .has_tensor_ops = true,
+        .has_nax = false,
         .family = .apple9,
     };
     const p_prefill = planGemmSchedule(m4pro, 128, 7680, 2048);
     try std.testing.expectEqual(@as(u32, 64), p_prefill.bm);
     try std.testing.expectEqual(@as(u32, 64), p_prefill.bn);
     try std.testing.expect(p_prefill.use_tensor_ops);
+    try std.testing.expect(!p_prefill.use_nax);
     try std.testing.expectEqual(@as(u32, 128), p_prefill.tg_threads);
 
     const p_small = planGemmSchedule(m4pro, 16, 2048, 2048);
     try std.testing.expectEqual(@as(u32, 32), p_small.bm);
     try std.testing.expect(!p_small.use_tensor_ops);
     try std.testing.expectEqual(@as(u32, 20), inferGpuCoresFromName("Apple M4 Pro"));
+
+    const m5ultra = MetalCapabilities{
+        .gpu_cores = 64,
+        .has_metal4 = true,
+        .has_tensor_ops = true,
+        .has_nax = true,
+        .family = .apple10,
+    };
+    const p_m5 = planGemmSchedule(m5ultra, 512, 7168, 2048);
+    try std.testing.expect(p_m5.use_tensor_ops);
+    try std.testing.expect(p_m5.use_nax);
+    try std.testing.expectEqual(@as(u32, 64), inferGpuCoresFromName("Apple M5 Ultra"));
 }

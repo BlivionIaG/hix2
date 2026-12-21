@@ -12,6 +12,7 @@ typedef struct Hix2MetalContext Hix2MetalContext;
 
 typedef struct Hix2MetalDeviceInfo {
     char name[128];
+    char arch_name[64];
     uint64_t recommended_working_set_bytes;
     uint64_t physical_memory_bytes;
     uint64_t max_buffer_length;
@@ -20,7 +21,9 @@ typedef struct Hix2MetalDeviceInfo {
     uint32_t gpu_cores;
     uint32_t has_unified_memory;
     uint32_t has_apple9;
+    uint32_t has_apple10;
     uint32_t has_metal4;
+    uint32_t has_nax;
 } Hix2MetalDeviceInfo;
 
 typedef struct Hix2MetalBuffer {

@@ -640,7 +640,7 @@ pub fn shouldDropPageCache(pack_bytes: u64) bool {
 /// entries via `io_uring` directly on demand instead of buffering all payload in RAM.
 fn verifyFdSha256(
     allocator: std.mem.Allocator,
-    fd: linux.fd_t,
+    fd: util.common.Fd,
     hdr: Hix2PackHeader,
     meta_region_opt: ?[]const u8,
     capture_entry: ?*const Hix2PackEntry,

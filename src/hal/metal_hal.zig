@@ -13,6 +13,7 @@ const c = struct {
 
     pub const Hix2MetalDeviceInfo = extern struct {
         name: [128]u8,
+        arch_name: [64]u8,
         recommended_working_set_bytes: u64,
         physical_memory_bytes: u64,
         max_buffer_length: u64,
@@ -21,7 +22,9 @@ const c = struct {
         gpu_cores: u32,
         has_unified_memory: u32,
         has_apple9: u32,
+        has_apple10: u32,
         has_metal4: u32,
+        has_nax: u32,
     };
 
     pub const Hix2MetalBuffer = extern struct {
@@ -92,6 +95,10 @@ pub const MetalHal = struct {
     ctx: ?*anyopaque = null,
     info: hal.GpuInfo = undefined,
     caps: metal_arch.MetalCapabilities = .{},
+    device_name_buf: [128]u8 = @splat(0),
+    device_name_len: usize = 0,
+    arch_name_buf: [64]u8 = @splat(0),
+    arch_name_len: usize = 0,
     queues: std.ArrayList(u64) = std.ArrayList(u64).empty,
     capture_graphs: std.ArrayList(?*aql_graph.AqlGraph) = std.ArrayList(?*aql_graph.AqlGraph).empty,
     kernel_names: std.ArrayList([]u8) = std.ArrayList([]u8).empty,
@@ -112,6 +119,7 @@ pub const MetalHal = struct {
         const mctx = c.hix2_metal_create(&dev_info) orelse return error.InvalidGpu;
 
         const name_slice = std.mem.sliceTo(&dev_info.name, 0);
+        const arch_slice = std.mem.sliceTo(&dev_info.arch_name, 0);
         const cores = if (dev_info.gpu_cores > 0) dev_info.gpu_cores else metal_arch.inferGpuCoresFromName(name_slice);
         const vram_bytes: u64 = if (dev_info.recommended_working_set_bytes > 0)
             dev_info.recommended_working_set_bytes
@@ -121,6 +129,8 @@ pub const MetalHal = struct {
         self.* = .{
             .allocator = allocator,
             .ctx = mctx,
+            .device_name_len = @min(name_slice.len, 128),
+            .arch_name_len = @min(arch_slice.len, 64),
             .info = .{
                 .dev_idx = 0,
                 .gpu_id = 0,
@@ -144,10 +154,21 @@ pub const MetalHal = struct {
                 .unified_memory = dev_info.has_unified_memory != 0,
                 .has_metal4 = dev_info.has_metal4 != 0,
                 .has_tensor_ops = dev_info.has_metal4 != 0,
-                .family = if (dev_info.has_apple9 != 0) .apple9 else .apple8,
+                .has_nax = dev_info.has_nax != 0,
+                .family = if (dev_info.has_apple10 != 0) .apple10 else if (dev_info.has_apple9 != 0) .apple9 else .apple8,
             },
         };
+        @memcpy(self.device_name_buf[0..self.device_name_len], name_slice[0..self.device_name_len]);
+        @memcpy(self.arch_name_buf[0..self.arch_name_len], arch_slice[0..self.arch_name_len]);
         return self;
+    }
+
+    pub fn deviceName(self: *const MetalHal) []const u8 {
+        return self.device_name_buf[0..self.device_name_len];
+    }
+
+    pub fn archName(self: *const MetalHal) []const u8 {
+        return self.arch_name_buf[0..self.arch_name_len];
     }
 
     pub fn halHandle(self: *MetalHal) hal.DeviceHAL {
