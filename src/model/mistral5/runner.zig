@@ -684,7 +684,7 @@ pub const Runner = struct {
         m_tokens: u32,
         is_sub_out: bool,
         x_va_override: ?[]const u64,
-        dtype: glp.TensorDtype,
+        dtype: glp_runtime.TensorDtype,
     ) !void {
         if (!steer_active) return;
         const st = &(self.steer.?);
