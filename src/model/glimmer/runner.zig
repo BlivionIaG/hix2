@@ -32,6 +32,8 @@ const GlimmerGraphKey = struct {
     steer_enabled: bool,
     want_logits: bool,
     sample_all_rows: bool,
+    capture_aux: bool,
+    attn_splits: u32,
 };
 
 const GlimmerGraphCache = aql_graph.AqlGraphCache(GlimmerGraphKey, 8, 768 * 1024);
@@ -869,6 +871,11 @@ pub const Runner = struct {
                 else
                     (if (self.kv_mode == .int8_per32) self.k.attn_tiled_nowmma_i8 else self.k.attn_tiled_nowmma_f16);
                 try self.submitKernel(tiled_k, .{ (m_tokens + bq - 1) / bq, KV_heads, 1 }, .{ 256, 1, 1 }, &aa, .{ .barrier = true });
+                if (capturing and !is_batched) {
+                    if (active_graph) |g| {
+                        try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), .pos_u32);
+                    }
+                }
             } else {
                 const split_k = if (self.kv_mode == .int8_per32) self.k.attn_split_i8 else self.k.attn_split_f16;
                 try self.submitKernel(split_k, .{ attn_splits, KV_heads, m_tokens }, .{ 256, 1, 1 }, &aa, .{ .barrier = true });
@@ -1030,10 +1037,12 @@ pub const Runner = struct {
             break :blk_st try sr.glp_rt.prepareStepUniform(m_tokens, eff_alpha, null);
         } else null;
 
-        const can_graph = is_decode_step and m_tokens <= 8 and capture_aux_vas == null;
+        const kv_len_hint: u32 = pos_start + m_tokens;
+        const attn_splits: u32 = if (kv_len_hint > 32768) 16 else if (kv_len_hint > 4096) 8 else 4;
+        const can_graph = is_decode_step and m_tokens <= MAX_LOGIT_ROWS;
         const mode: aql_graph.GraphCaptureMode = if (self.enforce_zero_eager_decode) .strict_zero_eager else .allow_eager_fallback;
 
-        if (is_decode_step and capture_aux_vas == null) {
+        if (is_decode_step) {
             var sink = try aql_graph.GraphCaptureSink.init(mode, can_graph);
             if (can_graph) {
                 const key = GlimmerGraphKey{
@@ -1045,6 +1054,8 @@ pub const Runner = struct {
                     .steer_enabled = steer_ctx_opt != null,
                     .want_logits = want_logits,
                     .sample_all_rows = sample_all_rows,
+                    .capture_aux = capture_aux_vas != null,
+                    .attn_splits = attn_splits,
                 };
                 var is_hit = false;
                 const ent = try self.graph_cache.acquire(self.allocator, self.device, self.dev_idx, key, &is_hit);
@@ -1058,14 +1069,14 @@ pub const Runner = struct {
                         0,
                         pos_start,
                         m_tokens,
-                        pos_start + m_tokens,
+                        kv_len_hint,
                         want_logits,
                         sample_all_rows,
                         steer_ctx_opt,
                         &ent.graph,
                         true,
-                        null,
-                        &.{},
+                        capture_aux_vas,
+                        target_layers,
                     );
                     try self.device.endGraphCapture(self.q);
                 }
@@ -1150,6 +1161,7 @@ pub const Runner = struct {
         else
             null;
 
+        const attn_splits: u32 = if (max_pos > 32768) 16 else if (max_pos > 4096) 8 else 4;
         const mode: aql_graph.GraphCaptureMode = if (self.enforce_zero_eager_decode) .strict_zero_eager else .allow_eager_fallback;
         var sink = try aql_graph.GraphCaptureSink.init(mode, true);
         const key = GlimmerGraphKey{
@@ -1161,6 +1173,8 @@ pub const Runner = struct {
             .steer_enabled = steer_ctx_opt != null,
             .want_logits = true,
             .sample_all_rows = true,
+            .capture_aux = false,
+            .attn_splits = attn_splits,
         };
         var is_hit = false;
         const ent = try self.graph_cache.acquire(self.allocator, self.device, self.dev_idx, key, &is_hit);

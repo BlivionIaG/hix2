@@ -7,6 +7,7 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const kv_pager = @import("../../mem/kv_pager.zig");
 const df_weights = @import("../../loader/dflash2_weights.zig");
@@ -20,6 +21,16 @@ const Arena = arena_mod.VramArena;
 pub const MAX_GLIMMER_DFLASH2_DRAFT: usize = 15;
 pub const MAX_GLIMMER_DFLASH2_VERIFY: usize = MAX_GLIMMER_DFLASH2_DRAFT + 1;
 pub const MAX_TOPK: usize = 16;
+
+const DraftGraphKey = struct {
+    seq_idx: usize,
+    m_tokens: u32,
+    is_stoch: bool,
+    wmma_enabled: bool,
+    embed_kind: u8,
+};
+
+const DraftGraphCache = aql_graph.AqlGraphCache(DraftGraphKey, 4, 256 * 1024);
 
 const LinearMat = union(enum) {
     mat: types.Mat,
@@ -64,6 +75,8 @@ pub const GlimmerDFlash2Runtime = struct {
     kv_arena: Arena,
     kv_p: kv_pager.KvPager,
     slots: []SlotState,
+    graph_cache: DraftGraphCache = .{},
+    last_draft_mode: aql_graph.DecodeDispatchMode = .eager_allowed,
 
     // Scratch buffers inside `arena`
     aux_layer_stages: [runner_mod.MAX_DFLASH2_AUX]arena_mod.VramSlice,
@@ -340,6 +353,7 @@ pub const GlimmerDFlash2Runtime = struct {
     }
 
     pub fn deinit(self: *GlimmerDFlash2Runtime) void {
+        self.graph_cache.deinit();
         self.allocator.free(self.slots);
         self.kv_p.deinit();
         self.kv_arena.deinit(self.device);
@@ -714,58 +728,82 @@ pub const GlimmerDFlash2Runtime = struct {
         q_toks[0] = anchor_tok;
         for (1..M) |qi| q_toks[qi] = self.cfg.mask_token_id;
 
-        switch (rn.w.embed) {
-            .fq4 => |ed| {
-                try self.device.copyH2D(self.arena.buf, self.q_tok_ids.offset, std.mem.sliceAsBytes(q_toks[0..M]));
-                const ea = abi.Hix2Fq4EmbedLookupArgs{
-                    .packed_va = ed.packed_va,
-                    .scale_va = ed.scale_va,
-                    .offset_va = ed.offset_va,
-                    .ids_va = self.q_tok_ids.va,
-                    .out_va = self.q_embed.va,
-                    .vocab_size = ed.n_rows,
-                    .hidden_size = ed.k_cols,
-                    .m_tokens = M,
-                    .group_size = ed.group_size,
-                    .scale_out = 1.0,
-                    .pad = 0,
-                };
-                try self.submitKernel(rn.k.fq4_embed_lookup, .{ M, 1, 1 }, .{ 256, 1, 1 }, &ea);
-            },
-            .f16 => |emb_va| {
-                try self.device.copyH2D(self.arena.buf, self.q_tok_ids.offset, std.mem.sliceAsBytes(q_toks[0..M]));
-                const ga = abi.Hix2GlimmerEmbedGatherArgs{
-                    .emb_va = emb_va,
-                    .ids_va = self.q_tok_ids.va,
-                    .out_va = self.q_embed.va,
-                    .vocab_size = rn.w.mc.vocab_size,
-                    .hidden = H,
-                    .m_tokens = M,
-                    .pad = 0,
-                };
-                try self.submitKernel(rn.k.embed_gather_f16, .{ M, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ga);
-            },
-            else => {
-                try rn.gatherHostEmbeddings(q_toks[0..M], M);
-                try self.device.copyH2D(self.arena.buf, self.q_embed.offset, std.mem.sliceAsBytes(rn.host_embed_stage[0 .. @as(usize, M) * H]));
-            },
+        const embed_kind: u8 = switch (rn.w.embed) {
+            .fq4 => 0,
+            .f16 => 1,
+            else => 2,
+        };
+        if (embed_kind < 2) {
+            try self.device.copyH2D(self.arena.buf, self.q_tok_ids.offset, std.mem.sliceAsBytes(q_toks[0..M]));
+        } else {
+            try rn.gatherHostEmbeddings(q_toks[0..M], M);
+            try self.device.copyH2D(self.arena.buf, self.q_embed.offset, std.mem.sliceAsBytes(rn.host_embed_stage[0 .. @as(usize, M) * H]));
         }
 
         try self.kv_p.ensureRangeAllLayers(seq_idx, pos_start, M);
         try self.kv_p.syncTablesToDevice(self.device, &self.kv_arena);
 
-        // Apply MuseGlimmerTextNormedEmbedding's weightless RMSNorm so `resid_f32` matches target hidden scale.
-        const emb_norm = abi.Hix2GlimmerRmsNormArgs{
-            .x_va = self.q_embed.va,
-            .w_va = 0,
-            .resid_va = 0,
-            .out_va = self.q_embed.va,
+        const is_stoch = (sampling.temperature > 0.0);
+        const mode: aql_graph.GraphCaptureMode = if (rn.enforce_zero_eager_decode) .strict_zero_eager else .allow_eager_fallback;
+        var sink = try aql_graph.GraphCaptureSink.init(mode, true);
+        const key = DraftGraphKey{
+            .seq_idx = seq_idx,
             .m_tokens = M,
-            .hidden = H,
-            .eps = rn.w.mc.rms_norm_eps,
-            .pad = 0,
+            .is_stoch = is_stoch,
+            .wmma_enabled = rn.wmma_enabled,
+            .embed_kind = embed_kind,
         };
-        try self.submitKernel(rn.k.rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, &emb_norm);
+        var is_hit = false;
+        const ent = try self.graph_cache.acquire(self.allocator, self.device, self.dev_idx, key, &is_hit);
+        if (!is_hit) {
+            sink.markCaptureStart(&ent.graph);
+            try self.device.beginGraphCapture(self.q, &ent.graph);
+            errdefer _ = self.device.endGraphCapture(self.q) catch {};
+
+            switch (rn.w.embed) {
+                .fq4 => |ed| {
+                    const ea = abi.Hix2Fq4EmbedLookupArgs{
+                        .packed_va = ed.packed_va,
+                        .scale_va = ed.scale_va,
+                        .offset_va = ed.offset_va,
+                        .ids_va = self.q_tok_ids.va,
+                        .out_va = self.q_embed.va,
+                        .vocab_size = ed.n_rows,
+                        .hidden_size = ed.k_cols,
+                        .m_tokens = M,
+                        .group_size = ed.group_size,
+                        .scale_out = 1.0,
+                        .pad = 0,
+                    };
+                    try self.submitKernel(rn.k.fq4_embed_lookup, .{ M, 1, 1 }, .{ 256, 1, 1 }, &ea);
+                },
+                .f16 => |emb_va| {
+                    const ga = abi.Hix2GlimmerEmbedGatherArgs{
+                        .emb_va = emb_va,
+                        .ids_va = self.q_tok_ids.va,
+                        .out_va = self.q_embed.va,
+                        .vocab_size = rn.w.mc.vocab_size,
+                        .hidden = H,
+                        .m_tokens = M,
+                        .pad = 0,
+                    };
+                    try self.submitKernel(rn.k.embed_gather_f16, .{ M, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &ga);
+                },
+                else => {},
+            }
+
+            // Apply MuseGlimmerTextNormedEmbedding's weightless RMSNorm so `resid_f32` matches target hidden scale.
+            const emb_norm = abi.Hix2GlimmerRmsNormArgs{
+                .x_va = self.q_embed.va,
+                .w_va = 0,
+                .resid_va = 0,
+                .out_va = self.q_embed.va,
+                .m_tokens = M,
+                .hidden = H,
+                .eps = rn.w.mc.rms_norm_eps,
+                .pad = 0,
+            };
+            try self.submitKernel(rn.k.rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, &emb_norm);
 
         const er_args = abi.Hix2Dflash2EmbedRmsNormArgs{
             .embed_va = self.q_embed.va,
@@ -825,6 +863,9 @@ pub const GlimmerDFlash2Runtime = struct {
                 .pad = 0,
             };
             try self.submitKernel(rn.k.dflash2.qk_prep, .{ M, self.cfg.num_attention_heads + self.cfg.num_key_value_heads, 1 }, .{ 64, 1, 1 }, &qkp);
+            if (!is_hit) {
+                try ent.graph.recordPatch(0, @offsetOf(abi.Hix2Dflash2QkPrepArgs, "pos_start"), .pos_u32);
+            }
 
             const attn_args = abi.Hix2Dflash2AttnArgs{
                 .q_va = self.q_q_prep.va,
@@ -843,6 +884,9 @@ pub const GlimmerDFlash2Runtime = struct {
                 .pad = 0,
             };
             try self.submitKernel(rn.k.dflash2.attn, .{ M, self.cfg.num_attention_heads, 1 }, .{ 256, 1, 1 }, &attn_args);
+            if (!is_hit) {
+                try ent.graph.recordPatch(0, @offsetOf(abi.Hix2Dflash2AttnArgs, "pos_start"), .pos_u32);
+            }
 
             try self.submitQuantizedMat(rn, lm.o_proj, self.q_attn_out.va, self.q_proj_out.va, M, false);
             const ac_fin = abi.Hix2Dflash2GroupedConvArgs{
@@ -975,8 +1019,11 @@ pub const GlimmerDFlash2Runtime = struct {
             .pad = 0,
         };
         try self.submitKernel(rn.k.dflash2.score_edges, .{ K, 1, 1 }, .{ 256, 1, 1 }, &se_args);
+        if (!is_hit) {
+            try ent.graph.recordPatch(0, @offsetOf(abi.Hix2Dflash2ScoreEdgesArgs, "anchor_tok"), .tok_u32);
+        }
 
-        if (sampling.temperature <= 0.0) {
+        if (!is_stoch) {
             const sw_args = abi.Hix2Dflash2SelectorWalkArgs{
                 .scores_va = self.edge_scores.va,
                 .cand_ids_va = self.cand_ids.va,
@@ -988,10 +1035,24 @@ pub const GlimmerDFlash2Runtime = struct {
                 .pad1 = 0,
             };
             try self.submitKernel(rn.k.dflash2.selector_walk, .{ 1, 1, 1 }, .{ 32, 1, 1 }, &sw_args);
-            try self.syncQueue();
+        }
+            try self.device.endGraphCapture(self.q);
+        }
+
+        const pos_arr = [_]u32{pos_start};
+        const tok_arr = [_]u32{anchor_tok};
+        ent.graph.applyPatchContext(.{
+            .pos_per_seq = &pos_arr,
+            .tok_per_seq = &tok_arr,
+        });
+        _ = try sink.markReplayed(&ent.graph, !is_hit);
+        self.last_draft_mode = .aql_graph_replay;
+        try self.device.replayGraph(self.q, &ent.graph, self.sig);
+        try self.device.waitSignal(self.q, self.sig, 10_000_000_000);
+
+        if (!is_stoch) {
             try self.device.copyD2H(std.mem.sliceAsBytes(out_draft_toks[0..K]), self.arena.buf, self.draft_tokens_dev.offset);
         } else {
-            try self.syncQueue();
             var host_scores: [MAX_GLIMMER_DFLASH2_DRAFT * MAX_TOPK * MAX_TOPK]f32 = undefined;
             var host_cands: [MAX_GLIMMER_DFLASH2_DRAFT * MAX_TOPK]u32 = undefined;
             const n_cands: usize = @as(usize, K) * @as(usize, top_k);
@@ -1040,7 +1101,7 @@ pub const GlimmerDFlash2Runtime = struct {
             pos_start,
             true,
             true,
-            false,
+            true,
             steer_alpha,
             self.auxStageVas(),
             self.cfg.target_layer_ids[0..self.cfg.num_target_layers],
