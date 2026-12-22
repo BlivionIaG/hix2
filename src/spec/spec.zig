@@ -153,7 +153,13 @@ pub fn applyTopKTopP(probs: []f64, top_k: u32, top_p: f64, tmp_idx: []usize) voi
     while (keep < k_lim) {
         cum += probs[tmp_idx[keep]];
         keep += 1;
-        if (use_top_p and cum >= target_p) break;
+        if (use_top_p and cum >= target_p) {
+            if (top_k == 0 or top_k >= V or top_k > 1024) {
+                const cutoff_p = probs[tmp_idx[keep - 1]];
+                while (keep < k_lim and probs[tmp_idx[keep]] == cutoff_p) : (keep += 1) {}
+            }
+            break;
+        }
     }
     if (keep == 0) keep = 1;
 
@@ -923,4 +929,12 @@ test "spec verifyGreedy and verifyStochasticF32WithScratch preserve target distr
     applyTopKTopP(&probs_k_zero, 2, 0.0, &idx_zero);
     try std.testing.expect(probs_k_zero[0] > 0.0 and probs_k_zero[1] > 0.0);
     try std.testing.expectEqual(@as(f64, 0.0), probs_k_zero[2]);
+
+    // Ties at the top_p cutoff are preserved when top_k == 0 (matching sampleFromLogits threshold filtering).
+    var probs_tie = [_]f64{ 0.4, 0.3, 0.3 };
+    var idx_tie: [3]usize = undefined;
+    applyTopKTopP(&probs_tie, 0, 0.6, &idx_tie);
+    try std.testing.expect(probs_tie[0] > 0.0);
+    try std.testing.expect(probs_tie[1] > 0.0);
+    try std.testing.expectEqual(probs_tie[1], probs_tie[2]);
 }
