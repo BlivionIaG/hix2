@@ -821,19 +821,26 @@ int32_t hix2_metal_submit_copy_batch(
             commit_open_queue_locked(ctx, q, 0);
         }
         id<MTLCommandBuffer> wait_cmd = q->last_cmd_ref ? (__bridge id<MTLCommandBuffer>)q->last_cmd_ref : nil;
-        if (wait_cmd != nil && wait_cmd.status < MTLCommandBufferStatusCompleted) {
-            pthread_mutex_unlock(&ctx->lock);
-            [wait_cmd waitUntilCompleted];
+        if (wait_cmd != nil) {
             if (wait_cmd.status == MTLCommandBufferStatusError) {
                 NSLog(@"[hix2-metal] command buffer error before copy batch: %@", wait_cmd.error);
-                return -2;
-            }
-            pthread_mutex_lock(&ctx->lock);
-            if (q_handle > ctx->num_queues || !ctx->queues[q_handle - 1].active) {
                 pthread_mutex_unlock(&ctx->lock);
                 return -2;
             }
-            q = &ctx->queues[q_handle - 1];
+            if (wait_cmd.status < MTLCommandBufferStatusCompleted) {
+                pthread_mutex_unlock(&ctx->lock);
+                [wait_cmd waitUntilCompleted];
+                if (wait_cmd.status == MTLCommandBufferStatusError) {
+                    NSLog(@"[hix2-metal] command buffer error before copy batch: %@", wait_cmd.error);
+                    return -2;
+                }
+                pthread_mutex_lock(&ctx->lock);
+                if (q_handle > ctx->num_queues || !ctx->queues[q_handle - 1].active) {
+                    pthread_mutex_unlock(&ctx->lock);
+                    return -2;
+                }
+                q = &ctx->queues[q_handle - 1];
+            }
         }
 
         uint32_t count = max_descs;
