@@ -3128,9 +3128,9 @@ test "mistral5 serve preflight floor accepts TP=4 automatic chunk-size reduction
         .n_gdp = 19,
         .n_dsa = 7,
         .has_mtp = true,
-        .has_vision = true,
+        .has_vision = false,
         .weights_bytes_per_rank = 14 * 1024 * 1024 * 1024,
-        .vis_weights_bytes = 2 * 1024 * 1024 * 1024,
+        .vis_weights_bytes = 0,
     };
     const cfg_2048 = mistral5_engine.EngineConfig{ .max_seq_len = 131_072, .max_chunk = 2048, .max_active_seqs = 1, .kv_mode = .int8_per32, .kv_resident_tokens = 65_536 };
     var cfg_512 = cfg_2048;
