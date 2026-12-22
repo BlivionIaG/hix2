@@ -435,3 +435,12 @@ kernel void hix2_ds41_sparse_mla(
         for (int j = 0; j < 4; ++j) out_row[d0 + j] = hix2_f2h_bits(acc[j] * inv_denom);
     }
 }
+
+kernel void hix2_ds41_copy_rows(
+    constant Hix2Ds41CopyRowsArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t i = gid.x * 256u + lid.x;
+    if (i >= a.n_elems) return;
+    reinterpret_cast<device uint16_t*>(a.dst_va)[i] = reinterpret_cast<device const uint16_t*>(a.src_va)[i];
+}

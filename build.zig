@@ -1831,9 +1831,18 @@ fn buildMetalModule(
         "-c",
     });
     air_cmd.addFileArg(b.path(src_path));
-    air_cmd.addFileInput(b.path("abi/common/hix2_common_abi.h"));
-    air_cmd.addFileInput(b.path("abi/lfm3/hix2_lfm3_abi.h"));
-    air_cmd.addFileInput(b.path("kernels/metal/common/hix2_metal_common.h"));
+    const dep_headers = [_][]const u8{
+        "abi/hix2_abi.h",
+        "abi/common/hix2_common_abi.h",
+        "abi/common/hix2_quant_abi.h",
+        "abi/lfm3/hix2_lfm3_abi.h",
+        "abi/deepseek41/hix2_deepseek41_abi.h",
+        "kernels/metal/common/hix2_metal_common.h",
+        "kernels/metal/quant/hix2_metal_hi2_v6.h",
+    };
+    for (dep_headers) |hdr| {
+        air_cmd.addFileInput(b.path(hdr));
+    }
     air_cmd.addArg("-o");
     const air_file = air_cmd.addOutputFileArg(b.fmt("{s}.air", .{stem}));
 

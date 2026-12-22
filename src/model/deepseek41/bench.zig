@@ -1,0 +1,98 @@
+//! DeepSeek-V4.1-Flash end-to-end prefill & decode timing (`hix2 bench deepseek41 --model D [--prefill-len N] [--iters I]`).
+
+const std = @import("std");
+const hal = @import("../../hal/hal.zig");
+const model_config = @import("../../loader/model_config.zig");
+const ds41_weights = @import("weights.zig");
+const ds41_runner = @import("runner.zig");
+
+fn ms(io: std.Io, t0: std.Io.Timestamp) f64 {
+    return @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1.0e6;
+}
+
+pub fn runBench(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    sig: *hal.Signal,
+    hsaco_dir: []const u8,
+    mem_kind: hal.MemKind,
+    model_dir: []const u8,
+    mc: model_config.ModelConfig,
+    tokens: u32,
+    iters: u32,
+    out: *std.Io.Writer,
+) !void {
+    var w = try ds41_weights.loadFromDir(allocator, io, device, mem_kind, model_dir, mc, out);
+    defer w.deinit();
+
+    const max_seq: u32 = @max(tokens + iters + 64, 4096);
+    const rcfg = ds41_runner.RunnerConfig{
+        .max_seq_len = max_seq,
+        .max_chunk = 256,
+    };
+    var rn = try ds41_runner.Runner.init(allocator, io, device, q, sig, hsaco_dir, mem_kind, &w, rcfg);
+    defer rn.deinit();
+
+    var kv = try ds41_runner.KvState.init(device, mem_kind, &w.mc, rcfg);
+    defer kv.deinit(device);
+
+    const ids = try allocator.alloc(u32, tokens);
+    defer allocator.free(ids);
+    for (ids, 0..) |*id, t| id.* = @intCast((t * 7919 + 13) % w.mc.vocab_size);
+
+    try out.print("[dsv41-bench] weights={d:.2} GiB kv={d:.2} GiB scratch={d:.2} GiB ctx={d}\n", .{
+        @as(f64, @floatFromInt(w.total_vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
+        @as(f64, @floatFromInt(kv.arena.usedBytes())) / (1024.0 * 1024.0 * 1024.0),
+        @as(f64, @floatFromInt(rn.scratch_arena.usedBytes())) / (1024.0 * 1024.0 * 1024.0),
+        tokens,
+    });
+    try out.flush();
+
+    // Warmup 1 chunk + 2 decode tokens
+    const w_chunk = @min(tokens, rcfg.max_chunk);
+    var last_tok = try rn.forwardStep(&kv, ids[0..w_chunk], 0);
+    _ = try rn.forwardStep(&kv, &.{last_tok}, w_chunk);
+
+    // Measured prefill over `tokens`
+    var pf_best: f64 = std.math.inf(f64);
+    const n_pf_iters = @max(@as(u32, 1), @min(iters, 3));
+    for (0..n_pf_iters) |_| {
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        var pos: u32 = 0;
+        while (pos < tokens) {
+            const c = @min(tokens - pos, rcfg.max_chunk);
+            last_tok = try rn.forwardStep(&kv, ids[pos .. pos + c], pos);
+            pos += c;
+        }
+        pf_best = @min(pf_best, ms(io, t0));
+    }
+    try out.print("  prefill {d} tok: {d:.1} ms ({d:.1} tok/s)\n", .{
+        tokens,
+        pf_best,
+        @as(f64, @floatFromInt(tokens)) * 1000.0 / pf_best,
+    });
+
+    // Measured single-token decode at context `tokens`
+    const n_dec_iters = @max(iters, 5);
+    const t_dec0 = std.Io.Timestamp.now(io, .awake);
+    var dec_best: f64 = std.math.inf(f64);
+    for (0..n_dec_iters) |i| {
+        const ti0 = std.Io.Timestamp.now(io, .awake);
+        last_tok = try rn.forwardStep(&kv, &.{last_tok}, tokens + @as(u32, @intCast(i)));
+        dec_best = @min(dec_best, ms(io, ti0));
+    }
+    const dec_total_ms = ms(io, t_dec0);
+    const dec_avg_ms = dec_total_ms / @as(f64, @floatFromInt(n_dec_iters));
+    try out.print("  decode ({d} iters @ ctx {d}): avg={d:.2} ms ({d:.2} tok/s), best={d:.2} ms ({d:.2} tok/s), last_tok={d}\n", .{
+        n_dec_iters,
+        tokens,
+        dec_avg_ms,
+        1000.0 / dec_avg_ms,
+        dec_best,
+        1000.0 / dec_best,
+        last_tok,
+    });
+    try out.flush();
+}

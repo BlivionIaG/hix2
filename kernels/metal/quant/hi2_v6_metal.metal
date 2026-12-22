@@ -312,12 +312,15 @@ kernel void hix2_v6_gemv_a8(
     if (half_in_row == 0u) s_acc[wave][row_in_tile] = pair_sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tid < 16u && r_abs < R) {
-        const float rs = apply_rs ? reinterpret_cast<device const float*>(desc->row_scale_va)[r_abs] : 1.0f;
-        const float y = (s_acc[0][tid] + s_acc[1][tid]) * x_sc * rs;
-        const uint64_t out_idx = uint64_t(m_idx) * a.out_stride + (rt * 16u + tid);
-        if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[out_idx] = y;
-        else reinterpret_cast<device uint16_t*>(a.out_va)[out_idx] = hix2_f2h_bits(y);
+    if (tid < 16u) {
+        const uint32_t out_r = rt * 16u + tid;
+        if (out_r < R) {
+            const float rs = apply_rs ? reinterpret_cast<device const float*>(desc->row_scale_va)[out_r] : 1.0f;
+            const float y = (s_acc[0][tid] + s_acc[1][tid]) * x_sc * rs;
+            const uint64_t out_idx = uint64_t(m_idx) * a.out_stride + out_r;
+            if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[out_idx] = y;
+            else reinterpret_cast<device uint16_t*>(a.out_va)[out_idx] = hix2_f2h_bits(y);
+        }
     }
 }
 

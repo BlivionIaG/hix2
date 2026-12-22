@@ -216,6 +216,20 @@ struct Hix2Ds41Int8QuantizeArgs {
     uint32_t pad0;
 };
 
+struct Hix2Ds41CopyRowsArgs {
+    uint64_t src_va; /* uint16_t */
+    uint64_t dst_va; /* uint16_t */
+    uint32_t n_elems;
+    uint32_t pad0;
+};
+
+struct Hix2Ds41ArgmaxArgs {
+    uint64_t logits_va; /* float[m_tokens, vocab] */
+    uint64_t out_ids_va;/* uint32_t[m_tokens] */
+    uint32_t m_tokens;
+    uint32_t vocab;
+};
+
 #ifdef __cplusplus
 }
 #endif

@@ -42,6 +42,7 @@ const hi2_v5_test = @import("model/hi2_v5_test.zig");
 const deepseek_mxfp_test = @import("model/deepseek41/mxfp_test.zig");
 const deepseek_mxfp_moe_test = @import("model/deepseek41/mxfp_moe_test.zig");
 const deepseek41_test = @import("model/deepseek41/test_ops.zig");
+const deepseek41_bench = @import("model/deepseek41/bench.zig");
 const iq4_test = @import("model/iq4_test.zig");
 const fitq_test = @import("model/fitq_test.zig");
 const qwen4_test = @import("model/qwen4/test_ops.zig");
@@ -374,7 +375,8 @@ pub fn main(init: std.process.Init) !void {
     const is_lfm3_serve = cli.isServe() and (active_model_cfg.arch == .lfm3_omni or active_model_cfg.arch == .lfm3);
     const is_mistral5_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .mistral5;
     const is_glimmer_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .muse_glimmer;
-    const need_inkling2_serve = (cli.run_test_server or cli.isServe()) and !is_qwen4_serve and !is_lfm3_serve and !is_mistral5_serve and !is_glimmer_serve;
+    const is_deepseek41_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .deepseek41;
+    const need_inkling2_serve = (cli.run_test_server or cli.isServe()) and !is_qwen4_serve and !is_lfm3_serve and !is_mistral5_serve and !is_glimmer_serve and !is_deepseek41_serve;
     if ((cli.run_test_server or cli.isServe()) and !is_mistral5_serve) {
         const reject_no_vision = cli.no_vision and is_glimmer_serve;
         try cli_serve.rejectMistral5OnlyServeOpts(reject_no_vision, cli.mtp_steps_explicit, out);
@@ -891,6 +893,17 @@ pub fn main(init: std.process.Init) !void {
         }, out);
     }
 
+    if (is_deepseek41_serve) {
+        if (cli.moe_prefill_act != null) {
+            try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
+            return error.InvalidArgs;
+        }
+        try cli_serve.runDeepSeek41Serve(.{
+            .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
+            .sig = &sig,
+        }, out);
+    }
+
     if (is_qwen4_serve) {
         if (cli.moe_prefill_act != null) {
             try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
@@ -938,6 +951,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (cli.run_test_deepseek41) {
         try deepseek41_test.runTestDeepSeek41(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+    }
+    if (cli.run_bench_deepseek41) {
+        try deepseek41_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, active_model_cfg, @intCast(cli.prefill_len), cli.iters, out);
     }
     if (cli.run_bench_deepseek41_kernels) {
         try deepseek41_test.runBenchDeepSeek41Kernels(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);

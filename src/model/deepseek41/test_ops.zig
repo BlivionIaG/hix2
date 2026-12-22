@@ -954,13 +954,21 @@ pub fn runTestDeepSeek41(
 
     const c = Ctx{ .allocator = allocator, .io = io, .device = device, .q = q, .sig = sig, .k = &k, .arena = &arena };
     const mix_cids = [_]u8{ 9, 10, 18, 20, 23, 25, 27, 13, 29 };
+    const dsv41_cids = [_]u8{ 1, 2, 5, 6, 17, 23, 33, 38 };
 
     try testHi2V6Case(c, "hi2v6_metal_gemv_cid20_soa", 1, 256, 512, &.{20}, 1, true, 0, false, out);
     try testHi2V6Case(c, "hi2v6_metal_gemv_mixed_aos", 1, 256, 512, &mix_cids, 1, true, 0, false, out);
+    for (dsv41_cids) |cid| {
+        var name_buf: [64]u8 = undefined;
+        const cname = try std.fmt.bufPrint(&name_buf, "hi2v6_metal_gemv_cid{d}", .{cid});
+        try testHi2V6Case(c, cname, 1, 128, 256, &.{cid}, 1, true, 0, false, out);
+    }
+    try testHi2V6Case(c, "hi2v6_metal_gemv_dsv41_aos", 1, 256, 512, &dsv41_cids, 1, true, 0, false, out);
     try testHi2V6Case(c, "hi2v6_metal_gemv_rotout128", 2, 256, 512, &mix_cids, 128, true, 0, false, out);
-    try testHi2V6Case(c, "hi2v6_metal_gemv_blk64", 1, 128, 256, &.{18}, 1, true, 64, false, out);
+    try testHi2V6Case(c, "hi2v6_metal_gemv_blk128", 1, 128, 512, &.{18}, 1, true, 128, false, out);
     try testHi2V6Case(c, "hi2v6_metal_pf_nax_cid20", 64, 256, 512, &.{20}, 1, true, 0, true, out);
     try testHi2V6Case(c, "hi2v6_metal_pf_nax_mixed_aos", 64, 256, 512, &mix_cids, 1, true, 0, true, out);
+    try testHi2V6Case(c, "hi2v6_metal_pf_nax_dsv41_aos", 64, 256, 512, &dsv41_cids, 1, true, 0, true, out);
 
     try testMhcAndNorm(c, out);
     try testSparseMlaOps(c, out);

@@ -398,6 +398,19 @@ fn appendChatTurn(
         }
         return;
     }
+    if (opts.template == .deepseek41) {
+        if (std.mem.eql(u8, role, "system")) {
+            try prompt.appendSlice(allocator, "<｜System｜>");
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+        } else if (std.mem.eql(u8, role, "assistant")) {
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+            try prompt.appendSlice(allocator, "<｜end▁of▁sentence｜>");
+        } else {
+            try prompt.appendSlice(allocator, "<｜User｜>");
+            if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
+        }
+        return;
+    }
     if (opts.template == .muse_glimmer) {
         try prompt.appendSlice(allocator, "<|start|>");
         try prompt.appendSlice(allocator, role);
@@ -411,12 +424,12 @@ fn appendChatTurn(
     const start_tag = switch (opts.template) {
         .inkling2 => "<|start|>",
         .chatml, .lfm3 => "<|im_start|>",
-        .mistral5, .muse_glimmer => unreachable,
+        .mistral5, .muse_glimmer, .deepseek41 => unreachable,
     };
     const end_tag = switch (opts.template) {
         .inkling2 => "<|end|>\n",
         .chatml, .lfm3 => "<|im_end|>\n",
-        .mistral5, .muse_glimmer => unreachable,
+        .mistral5, .muse_glimmer, .deepseek41 => unreachable,
     };
     try prompt.appendSlice(allocator, start_tag);
     try prompt.appendSlice(allocator, role);
@@ -436,6 +449,7 @@ fn appendChatAssistantPrefix(allocator: std.mem.Allocator, prompt: *std.ArrayLis
         // Mistral-5 begins generation immediately after `[/INST]`.
         .mistral5 => "",
         .muse_glimmer => "<|start|>assistant to=user<|message|>",
+        .deepseek41 => "<｜Assistant｜><think>",
     });
 }
 
@@ -445,6 +459,7 @@ fn appendChatPromptPrefix(allocator: std.mem.Allocator, prompt: *std.ArrayList(u
         .lfm3 => try prompt.appendSlice(allocator, "<|startoftext|>"),
         .mistral5 => try prompt.appendSlice(allocator, "<s>"),
         .muse_glimmer => try prompt.appendSlice(allocator, "<|begin_of_text|>"),
+        .deepseek41 => try prompt.appendSlice(allocator, "<｜begin▁of▁sentence｜>"),
         else => {},
     }
 }

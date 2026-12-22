@@ -162,3 +162,28 @@ kernel void hix2_ds41_dense_bf16_gemv(
         else reinterpret_cast<device uint16_t*>(a.out_va)[o] = hix2_f2h_bits(acc);
     }
 }
+
+// Grid: (m_tokens, 1, 1), Block: (256, 1, 1)
+kernel void hix2_ds41_argmax_f32(
+    constant Hix2Ds41ArgmaxArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t m = gid.x;
+    if (m >= a.m_tokens) return;
+    const uint32_t tid = lid.x;
+    device const float* logits = reinterpret_cast<device const float*>(a.logits_va) + uint64_t(m) * a.vocab;
+
+    float bv = -INFINITY;
+    uint32_t bi = 0xFFFFFFFFu;
+    for (uint32_t v = tid; v < a.vocab; v += 256u) {
+        const float lv = logits[v];
+        if (lv > bv || (lv == bv && v < bi)) {
+            bv = lv;
+            bi = v;
+        }
+    }
+    threadgroup float s_val[8];
+    threadgroup uint32_t s_idx[8];
+    hix2_block_argmax_256(bv, bi, tid, s_val, s_idx);
+    if (tid == 0u) reinterpret_cast<device uint32_t*>(a.out_ids_va)[m] = s_idx[0];
+}

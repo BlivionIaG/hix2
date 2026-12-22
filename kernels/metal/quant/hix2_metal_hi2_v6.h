@@ -17,7 +17,7 @@ struct Hix2V6CodeMeta {
      (static_cast<uint32_t>(fb) << 12) | (static_cast<uint32_t>(fam) << 15) | \
      (static_cast<uint32_t>(dl) << 18) | (static_cast<uint32_t>(cbi) << 23))
 
-constant uint32_t kHix2V6CodeMetaPacked[33] = {
+constant uint32_t kHix2V6CodeMetaPacked[39] = {
     HIX2_V6_META(12, 6, 0, 0, 0, 0),
     HIX2_V6_META(16, 8, 0, 0, 0, 0),
     HIX2_V6_META(20, 10, 0, 0, 0, 0),
@@ -51,6 +51,12 @@ constant uint32_t kHix2V6CodeMetaPacked[33] = {
     HIX2_V6_META(56, 8, 5, 3, 2, 2),
     HIX2_V6_META(56, 8, 5, 4, 2, 0),
     HIX2_V6_META(56, 0, 0, 7, 0, 0),
+    HIX2_V6_META(18, 9, 0, 0, 0, 0),
+    HIX2_V6_META(36, 10, 2, 0, 2, 0),
+    HIX2_V6_META(38, 11, 2, 0, 2, 0),
+    HIX2_V6_META(44, 10, 3, 4, 8, 0),
+    HIX2_V6_META(46, 11, 3, 4, 8, 0),
+    HIX2_V6_META(28, 10, 1, 3, 12, 0),
 };
 #undef HIX2_V6_META
 
@@ -73,7 +79,7 @@ constant uint32_t kHix2V6Cid20Lut[8] = {
 };
 
 static inline Hix2V6CodeMeta hix2_v6_code_meta(int cid) {
-    const uint32_t p = (cid >= 0 && cid < 33) ? kHix2V6CodeMetaPacked[cid] : 0x00030040u;
+    const uint32_t p = (cid >= 0 && cid < 39) ? kHix2V6CodeMetaPacked[cid] : 0x00030040u;
     return {
         static_cast<int>(p & 0xFFu),
         static_cast<int>((p >> 8) & 0xFu),

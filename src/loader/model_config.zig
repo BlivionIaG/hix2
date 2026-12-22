@@ -106,6 +106,7 @@ pub const ChatTemplateKind = enum {
     lfm3,
     mistral5,
     muse_glimmer,
+    deepseek41,
 };
 
 pub const OutputGateKind = enum(u32) {
@@ -746,7 +747,7 @@ pub fn defaultsForArch(arch: ModelArch) ModelConfig {
         },
         .deepseek41 => .{
             .arch = .deepseek41,
-            .chat_template = .chatml,
+            .chat_template = .deepseek41,
             .final_logit_softcapping = 0.0,
             .mlp_gate_softcap = 0.0,
             .mlp_up_softcap = 0.0,
