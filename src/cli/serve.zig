@@ -3163,7 +3163,7 @@ pub fn resolveInkling2PlacementPlan(
                 .explicit_max_seq_len = exp_seq,
                 .moe_offload_vram_mb = chosen_offload.moe_offload_vram_mb,
                 .model_cfg = mcfg,
-                .weights_per_rank_override = w_pair.offloaded,
+                .weights_per_rank_override = if (chosen_offload.moe_offload_vram_mb > 0) w_pair.offloaded else w_pair.full,
                 .dspark_max_reqs = chosen_ds_reqs,
             });
             return .{
@@ -3338,7 +3338,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .moe_offload_vram_mb = offload_plan.moe_offload_vram_mb,
         .extra_prefill_scratch_bytes = ink_extra_scratch,
         .model_cfg = c.active_model_cfg,
-        .weights_per_rank_override = placement.offloaded_per_rank,
+        .weights_per_rank_override = if (offload_plan.moe_offload_vram_mb > 0) placement.offloaded_per_rank else placement.full_weights_per_rank,
         .dspark_max_reqs = placement.dspark_max_reqs,
     }) else placement.sizing;
 
@@ -3412,7 +3412,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const ink_eff_headroom: u64 = if (ink_use_offload_chunk)
         ink_base_headroom -| INKLING2_BASELINE_PREFILL_WS_BYTES
     else
-        ink_base_headroom;
+        ink_base_headroom -| (256 * 1024 * 1024);
     const ink_rem_vram: u64 = avail_budget -| (ink_weights_active + ink_kv_bytes + ink_eff_headroom);
     const ink_per_tok_scratch: u64 = @as(u64, ink_mc.hidden_size) * 16 +
         @as(u64, ink_mc.num_experts_per_tok) * (ink_inter_loc * 4 + @as(u64, ink_mc.hidden_size) * 4) +
@@ -4726,12 +4726,17 @@ test "resolveInkling2PlacementPlan fits 8GiB TP=4 resident and TP=2 offload with
     try std.testing.expectEqual(@as(usize, 0), r1_tp4_novis.offload.moe_offload_vram_mb);
     try std.testing.expectEqual(@as(usize, 1), r1_tp4_novis.dspark_max_reqs);
     try std.testing.expectEqual(@as(usize, 262_144), r1_tp4_novis.sizing.max_seq_len);
+    // Regression guard: resident weights (full_weights_per_rank) must bound max_fit_blks within VRAM budget.
+    try std.testing.expect(r1_tp4_novis.sizing.blocks_per_visit >= 16_400);
+    try std.testing.expect(r1_tp4_novis.sizing.blocks_per_visit <= 49_200);
 
     //    2b. vision ON + --speculator none: fits 100% resident MoE + 262K cleanly.
     const r1_tp4_vis_nospec = resolveInkling2PlacementPlan(pack, mc, 4, 8176 * mib, 0.90, .int8_per32, .none, 8, 262_144, false, null, null, 0);
     try std.testing.expect(r1_tp4_vis_nospec.offload.can_fit);
     try std.testing.expectEqual(@as(usize, 0), r1_tp4_vis_nospec.offload.moe_offload_vram_mb);
     try std.testing.expectEqual(@as(usize, 262_144), r1_tp4_vis_nospec.sizing.max_seq_len);
+    try std.testing.expect(r1_tp4_vis_nospec.sizing.blocks_per_visit >= 16_400);
+    try std.testing.expect(r1_tp4_vis_nospec.sizing.blocks_per_visit <= 32_800);
 
     //    2c. vision ON + DSpark: auto-enables host_embed and trims DSpark slots to 1 to maximize MoE pool.
     const r1_tp4_vis = resolveInkling2PlacementPlan(pack, mc, 4, 8176 * mib, 0.90, .int8_per32, .auto, 8, 262_144, false, null, null, 0);
