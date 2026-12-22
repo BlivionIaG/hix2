@@ -1675,10 +1675,11 @@ pub const Runner = struct {
         var all_decode = refs.len >= 2 and refs.len <= @min(self.max_batch, 16);
         var all_rows_one = refs.len >= 1 and refs.len <= @min(self.max_batch, abi.HIX2_LFM3_MEGA_MAX_B);
         var has_decode_ref = false;
-        const swa_cap: u32 = @intCast(SeqState.swa_ring_pages * page_size);
         for (refs) |r| {
             m += r.rows;
-            if (!r.is_decode and r.st.swa_page_mask != 0 and r.rows > swa_cap) return error.Unsupported;
+            if ((!r.is_decode or r.rows > 1) and r.st.swa_page_mask != 0 and r.rows > maxSafeSwaChunk(r.start_pos)) {
+                return error.Unsupported;
+            }
             if (r.is_decode) has_decode_ref = true;
             if (r.rows != 1) {
                 all_decode = false;
@@ -2000,13 +2001,12 @@ pub const Runner = struct {
 
     /// One sequence: tokens at `start_pos..start_pos+m`.
     pub fn forward(self: *Runner, st: *const SeqState, h: u64, m: u32, start_pos: u32, obs: ?Observer) !void {
-        const swa_cap: u32 = @intCast(SeqState.swa_ring_pages * page_size);
-        if (st.swa_page_mask != 0 and m > swa_cap) {
+        if (st.swa_page_mask != 0 and m > maxSafeSwaChunk(start_pos)) {
             var pos_cur = start_pos;
             var left = m;
             var h_cur = h;
             while (left > 0) {
-                const step = @min(left, swa_cap);
+                const step = @min(left, maxSafeSwaChunk(pos_cur));
                 try self.forwardBatch(&.{.{ .st = st, .start_pos = pos_cur, .rows = step, .is_decode = false }}, h_cur, obs);
                 h_cur += @as(u64, step) * C.hidden * 2;
                 pos_cur += step;
@@ -2014,7 +2014,7 @@ pub const Runner = struct {
             }
             return;
         }
-        try self.forwardBatch(&.{.{ .st = st, .start_pos = start_pos, .rows = m }}, h, obs);
+        try self.forwardBatch(&.{.{ .st = st, .start_pos = start_pos, .rows = m, .is_decode = (m == 1) }}, h, obs);
     }
 
     /// h[t,:] = embed[ids[t],:] for host token ids (device gather; `h` is [ids.len, hidden] f16).
@@ -2178,6 +2178,11 @@ pub const Runner = struct {
     }
 };
 
+fn maxSafeSwaChunk(start_pos: u32) u32 {
+    const swa_cap: u32 = @intCast(SeqState.swa_ring_pages * page_size);
+    return swa_cap - @min(start_pos, C.sliding_window);
+}
+
 const ZeroEagerChunk = struct {
     end: usize,
     rows: u32,
@@ -2240,4 +2245,46 @@ test "Lfm3 SeqState bounds sliding_attn KV allocations to the SWA ring window" {
     // 6 full-attn layers (3072 MiB) + 5 sliding-attn layers (40 MiB) + conv/block_table << 3.5 GiB.
     try std.testing.expect(b_262k < 3200 * 1024 * 1024);
     try std.testing.expect(b_262k > 3072 * 1024 * 1024);
+}
+
+test "Lfm3 SWA chunking preserves prior sliding window across ring boundaries" {
+    const swa_cap: u32 = @intCast(SeqState.swa_ring_pages * page_size);
+    const mask: u32 = swa_cap - 1;
+    try std.testing.expectEqual(swa_cap, maxSafeSwaChunk(0));
+    try std.testing.expectEqual(swa_cap - C.sliding_window, maxSafeSwaChunk(4096));
+    try std.testing.expectEqual(swa_cap - C.sliding_window, maxSafeSwaChunk(256));
+
+    const cases = [_]struct { start_pos: u32, m: u32 }{
+        .{ .start_pos = 0, .m = 16384 },
+        .{ .start_pos = 4096, .m = 4096 },
+        .{ .start_pos = 3900, .m = 3900 },
+        .{ .start_pos = 256, .m = 4096 },
+    };
+    for (cases) |tc| {
+        var pos_cur = tc.start_pos;
+        var left = tc.m;
+        var chunks: usize = 0;
+        while (left > 0) {
+            const step = @min(left, maxSafeSwaChunk(pos_cur));
+            try std.testing.expect(step > 0);
+            var used: [SeqState.swa_ring_pages * page_size]bool = @splat(false);
+            const win_start = if (pos_cur > C.sliding_window) pos_cur - C.sliding_window else 0;
+            // Every newly written slot [pos_cur, pos_cur+step) must be distinct and
+            // must not overwrite any slot in the prior window [win_start, pos_cur).
+            var wp = pos_cur;
+            while (wp < pos_cur + step) : (wp += 1) {
+                const slot = wp & mask;
+                try std.testing.expect(!used[slot]);
+                used[slot] = true;
+            }
+            var rp = win_start;
+            while (rp < pos_cur) : (rp += 1) {
+                try std.testing.expect(!used[rp & mask]);
+            }
+            pos_cur += step;
+            left -= step;
+            chunks += 1;
+        }
+        if (tc.start_pos > 0 and tc.m == 4096) try std.testing.expect(chunks >= 2);
+    }
 }
