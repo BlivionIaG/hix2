@@ -167,9 +167,8 @@ fn selectV6Bn128Kernel(
     d0: *const abi.Hix2Hi2V6Desc,
     bm: u32,
     sk: u32,
-    is_rdna2: bool,
 ) ?Bn128KernelSel {
-    if (sk != 1 or !is_rdna2) return null;
+    if (sk != 1) return null;
     if (bm != 64 and bm != 32) return null;
     const bk = d0.blk_k;
     if (!(bk == 0 or (bk >= 128 and (bk & 127) == 0))) return null;
@@ -1110,7 +1109,7 @@ pub fn submitV5DenseMatmulGroup(
                     op.out_f32,
                     sk,
                 );
-                const bn128 = selectV6Bn128Kernel(rk.k, &op.vh.v6_desc0, bm, sk, is_rdna2);
+                const bn128 = selectV6Bn128Kernel(rk.k, &op.vh.v6_desc0, bm, sk);
                 const kern = if (bn128) |bn|
                     bn.kern
                 else switch (bm) {
@@ -2480,11 +2479,11 @@ pub fn submitRoutedMoeWave(
         }
         const moe_grid_x: u32 = types.moeMaxCtas(eff_pairs, eff_exp, tile_bm);
         const bn13 = if (is_v6_moe)
-            selectV6Bn128Kernel(rk.k, &lw.moe.w13.v6_desc0, tile_bm, 1, is_rdna2)
+            selectV6Bn128Kernel(rk.k, &lw.moe.w13.v6_desc0, tile_bm, 1)
         else
             selectV5Bn128Kernel(rk.k, &lw.moe.w13.desc0, tile_bm, 1, is_rdna2);
         const bn2 = if (is_v6_moe)
-            selectV6Bn128Kernel(rk.k, &lw.moe.w2.v6_desc0, tile_bm, 1, is_rdna2)
+            selectV6Bn128Kernel(rk.k, &lw.moe.w2.v6_desc0, tile_bm, 1)
         else
             selectV5Bn128Kernel(rk.k, &lw.moe.w2.desc0, tile_bm, 1, is_rdna2);
         const moe_fallback_gemm = if (is_v6_moe) switch (tile_bm) {
