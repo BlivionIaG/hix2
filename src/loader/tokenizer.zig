@@ -696,7 +696,10 @@ pub const BpeTokenizer = struct {
                             if (pos > span_start) {
                                 try self.encodeNormalSpan(allocator, text[span_start..pos], span_start, out, out_spans);
                             }
-                            const tok_end = ws_end + ltok.content.len;
+                            var tok_end = ws_end + ltok.content.len;
+                            if (ltok.rstrip) {
+                                while (tok_end < text.len and std.ascii.isWhitespace(text[tok_end])) : (tok_end += 1) {}
+                            }
                             try emitChunkTok(allocator, out, out_spans, ltok.id, pos, tok_end);
                             pos = tok_end;
                             span_start = pos;
@@ -715,7 +718,10 @@ pub const BpeTokenizer = struct {
                 if (eff_pos > span_start) {
                     try self.encodeNormalSpan(allocator, text[span_start..eff_pos], span_start, out, out_spans);
                 }
-                const tok_end = pos + tok.content.len;
+                var tok_end = pos + tok.content.len;
+                if (tok.rstrip) {
+                    while (tok_end < text.len and std.ascii.isWhitespace(text[tok_end])) : (tok_end += 1) {}
+                }
                 try emitChunkTok(allocator, out, out_spans, tok.id, eff_pos, tok_end);
                 pos = tok_end;
                 span_start = pos;
@@ -2049,6 +2055,7 @@ test "BpeTokenizer Metaspace Gemma2 handles prepend_scheme, ByteFallback, lstrip
         \\    {"id": 2, "content": "<bos>", "special": true},
         \\    {"id": 3, "content": "<unk>", "special": true},
         \\    {"id": 4, "content": "<mask>", "special": true, "lstrip": true},
+        \\    {"id": 16, "content": "<rmask>", "special": true, "rstrip": true},
         \\    {"id": 5, "content": "\n", "special": false}
         \\  ],
         \\  "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
@@ -2060,7 +2067,7 @@ test "BpeTokenizer Metaspace Gemma2 handles prepend_scheme, ByteFallback, lstrip
         \\    "vocab": {
         \\      "<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3, "<mask>": 4, "\n": 5,
         \\      "▁": 6, "h": 7, "i": 8, "a": 9, "b": 10, "<0x00>": 11,
-        \\      "▁h": 12, "▁hi": 13, "▁a": 14, "▁ab": 15
+        \\      "▁h": 12, "▁hi": 13, "▁a": 14, "▁ab": 15, "<rmask>": 16
         \\    },
         \\    "merges": [
         \\      ["▁", "h"],
@@ -2110,4 +2117,14 @@ test "BpeTokenizer Metaspace Gemma2 handles prepend_scheme, ByteFallback, lstrip
     try std.testing.expectEqual(@as(u32, 4), nl_spans[1].id);
     try std.testing.expectEqualStrings("\r\n\t <mask>", nl_mask[nl_spans[1].start..nl_spans[1].end]);
     try std.testing.expectEqual(@as(u32, 15), nl_spans[2].id);
+
+    // rstrip added tokens must absorb trailing spaces/tabs/newlines.
+    const r_mask = "hi<rmask> \t\r\nab";
+    const r_spans = try tok.encodeWithSpans(allocator, r_mask, false);
+    defer allocator.free(r_spans);
+    try std.testing.expectEqual(@as(usize, 3), r_spans.len);
+    try std.testing.expectEqual(@as(u32, 13), r_spans[0].id);
+    try std.testing.expectEqual(@as(u32, 16), r_spans[1].id);
+    try std.testing.expectEqualStrings("<rmask> \t\r\n", r_mask[r_spans[1].start..r_spans[1].end]);
+    try std.testing.expectEqual(@as(u32, 15), r_spans[2].id);
 }

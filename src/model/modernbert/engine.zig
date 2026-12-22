@@ -1403,6 +1403,10 @@ pub const ModernBertEngine = struct {
 
         const n_ctx = req.ctx_tok_end - req.ctx_tok_start;
         const has_bos = req.prefix_tokens[0] == self.cfg.bos_token_id;
+        const max_w: usize = @intCast(self.cfg.max_position_embeddings);
+        if (max_w < 8) return error.InvalidChunkConfig;
+        const single_cap: usize = if (has_bos) max_w else (max_w -| 2);
+        const chunk_cap: usize = max_w -| 2;
 
         const q_scores = try allocator.alloc(spotlight_types.SpotlightQueryScores, req.queries.len);
         var done: usize = 0;
@@ -1416,23 +1420,82 @@ pub const ModernBertEngine = struct {
         var all_probs = std.ArrayList(f32).empty;
         defer all_probs.deinit(allocator);
 
+        const ctx_tokens = req.prefix_tokens[req.ctx_tok_start..req.ctx_tok_end];
+        const hdr_start: usize = if (has_bos and req.ctx_tok_start > 0) 1 else 0;
+        const hdr_raw = req.prefix_tokens[hdr_start..req.ctx_tok_start];
+
         for (req.queries, 0..) |q_slice, qi| {
             const total_len = req.prefix_tokens.len + q_slice.tokens.len;
-            try combined.resize(allocator, total_len);
-            @memcpy(combined.items[0..req.prefix_tokens.len], req.prefix_tokens);
-            if (q_slice.tokens.len > 0) {
-                @memcpy(combined.items[req.prefix_tokens.len..], q_slice.tokens);
-            }
-            try all_probs.resize(allocator, total_len);
-
-            _ = try self.scoreTokens(allocator, combined.items, all_probs.items, .{
-                .max_window = self.cfg.max_position_embeddings,
-                .overlap = 1024,
-                .wrap_bos_eos = !has_bos,
-            });
-
             const ctx_scores = try allocator.alloc(f32, n_ctx);
-            @memcpy(ctx_scores, all_probs.items[req.ctx_tok_start..req.ctx_tok_end]);
+            errdefer allocator.free(ctx_scores);
+
+            if (total_len <= single_cap) {
+                try combined.resize(allocator, total_len);
+                @memcpy(combined.items[0..req.prefix_tokens.len], req.prefix_tokens);
+                if (q_slice.tokens.len > 0) {
+                    @memcpy(combined.items[req.prefix_tokens.len..], q_slice.tokens);
+                }
+                try all_probs.resize(allocator, total_len);
+
+                _ = try self.scoreTokens(allocator, combined.items, all_probs.items, .{
+                    .max_window = self.cfg.max_position_embeddings,
+                    .overlap = 0,
+                    .wrap_bos_eos = !has_bos,
+                });
+                @memcpy(ctx_scores, all_probs.items[req.ctx_tok_start..req.ctx_tok_end]);
+            } else {
+                // Keep header + query suffix inside every sliding window so earlier >8K chunks
+                // remain bidirectionally conditioned on the active query.
+                const max_q = @max(@as(usize, 1), chunk_cap / 2);
+                const q_eff: []const u32 = if (q_slice.tokens.len <= max_q)
+                    q_slice.tokens
+                else blk: {
+                    const pe = @min(q_slice.resolvedEnd(), q_slice.tokens.len);
+                    const ps = @min(q_slice.probe_start, pe);
+                    if (pe > ps and pe - ps <= max_q) break :blk q_slice.tokens[ps..pe];
+                    const tail_s = q_slice.tokens.len - max_q;
+                    break :blk q_slice.tokens[tail_s..];
+                };
+                const hdr_keep: []const u32 = if (hdr_raw.len + q_eff.len + 4 <= chunk_cap) hdr_raw else &.{};
+                const ctx_win_cap = chunk_cap - hdr_keep.len - q_eff.len;
+                const overlap = @min(@as(usize, 1024), ctx_win_cap / 2);
+                const stride = @max(@as(usize, 1), ctx_win_cap - overlap);
+
+                var c_start: usize = 0;
+                var kept_until: usize = 0;
+                while (c_start < n_ctx) {
+                    const c_end = @min(n_ctx, c_start + ctx_win_cap);
+                    const c_len = c_end - c_start;
+                    const win_len = hdr_keep.len + c_len + q_eff.len;
+
+                    try combined.resize(allocator, win_len);
+                    if (hdr_keep.len > 0) @memcpy(combined.items[0..hdr_keep.len], hdr_keep);
+                    @memcpy(combined.items[hdr_keep.len..][0..c_len], ctx_tokens[c_start..c_end]);
+                    if (q_eff.len > 0) @memcpy(combined.items[hdr_keep.len + c_len ..], q_eff);
+                    try all_probs.resize(allocator, win_len);
+
+                    _ = try self.scoreTokens(allocator, combined.items, all_probs.items, .{
+                        .max_window = self.cfg.max_position_embeddings,
+                        .overlap = 0,
+                        .wrap_bos_eos = true,
+                    });
+
+                    const is_last = (c_end == n_ctx);
+                    const keep_end: usize = if (is_last) n_ctx else blk: {
+                        const next_start = @min(n_ctx - ctx_win_cap, c_start + stride);
+                        break :blk (next_start + c_end) / 2;
+                    };
+                    if (keep_end > kept_until) {
+                        const rel_s = kept_until - c_start;
+                        const rel_e = keep_end - c_start;
+                        @memcpy(ctx_scores[kept_until..keep_end], all_probs.items[hdr_keep.len + rel_s .. hdr_keep.len + rel_e]);
+                        kept_until = keep_end;
+                    }
+                    if (is_last) break;
+                    c_start = @min(n_ctx - ctx_win_cap, c_start + stride);
+                }
+            }
+
             q_scores[qi] = .{
                 .token_scores = ctx_scores,
                 .scores_are_probabilities = true,

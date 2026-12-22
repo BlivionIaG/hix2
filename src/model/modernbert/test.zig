@@ -423,4 +423,35 @@ test "ModernBertEngine safetensors loader handles F16/BF16/F32 and scoreStencilI
     defer sp_res.deinit(a);
     try std.testing.expectEqual(@as(usize, 1), sp_res.query_scores.len);
     try std.testing.expectEqual(@as(usize, 3), sp_res.query_scores[0].token_scores.len);
+
+    // Multi-window chunked spotlightScore (> max_position_embeddings=64): verify earlier chunks
+    // remain conditioned on the active query suffix.
+    var long_prefix: [74]u32 = undefined;
+    for (&long_prefix, 0..) |*t, idx| t.* = @intCast(5 + (idx % 12));
+    const q_a = [_]spotlight_types.SpotlightQuerySlice{.{ .tokens = &.{ 6, 7, 8 } }};
+    const q_b = [_]spotlight_types.SpotlightQuerySlice{.{ .tokens = &.{ 16, 17, 15 } }};
+    var res_a = try eng.spotlightScore(a, .{
+        .prefix_tokens = &long_prefix,
+        .ctx_tok_start = 4,
+        .ctx_tok_end = long_prefix.len,
+        .queries = &q_a,
+    });
+    defer res_a.deinit(a);
+    var res_b = try eng.spotlightScore(a, .{
+        .prefix_tokens = &long_prefix,
+        .ctx_tok_start = 4,
+        .ctx_tok_end = long_prefix.len,
+        .queries = &q_b,
+    });
+    defer res_b.deinit(a);
+    try std.testing.expectEqual(long_prefix.len - 4, res_a.query_scores[0].token_scores.len);
+    // Token 0 sits in the first window (far from end) — must still differ between q_a and q_b.
+    var any_diff = false;
+    for (0..20) |k| {
+        if (@abs(res_a.query_scores[0].token_scores[k] - res_b.query_scores[0].token_scores[k]) > 1e-6) {
+            any_diff = true;
+            break;
+        }
+    }
+    try std.testing.expect(any_diff);
 }
