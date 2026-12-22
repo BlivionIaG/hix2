@@ -958,8 +958,6 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                 std.mem.eql(u8, mt.string, "muse_glimmer_text"))
             {
                 detected_arch = .muse_glimmer;
-            } else if (std.mem.eql(u8, mt.string, "modernbert")) {
-                detected_arch = .modernbert;
             }
         }
     }
@@ -996,9 +994,7 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                     {
                         detected_arch = .muse_glimmer;
                         break;
-                    } else if (std.mem.eql(u8, a.string, "ModernBertForTokenClassification") or
-                        std.mem.eql(u8, a.string, "ModernBertModel"))
-                    {
+                    } else if (std.mem.eql(u8, a.string, "ModernBertForTokenClassification")) {
                         detected_arch = .modernbert;
                         break;
                     }
@@ -2798,4 +2794,22 @@ test "parseConfigJson extracts DeepSeek-V4.1-Flash HI2 v6.2 checkpoint schema" {
     ;
     const mc_no_hd = try parseConfigJson(std.testing.allocator, no_hd);
     try std.testing.expectEqual(@as(u32, 512), mc_no_hd.head_dim);
+}
+
+test "parseConfigJson requires ModernBertForTokenClassification and rejects base ModernBertModel" {
+    const tok_cls_json =
+        \\{"architectures":["ModernBertForTokenClassification"],"model_type":"modernbert","hidden_size":384,"num_hidden_layers":22,"num_attention_heads":6}
+    ;
+    const mc = try parseConfigJson(std.testing.allocator, tok_cls_json);
+    try std.testing.expectEqual(ModelArch.modernbert, mc.arch);
+
+    const base_json =
+        \\{"architectures":["ModernBertModel"],"model_type":"modernbert","hidden_size":384,"num_hidden_layers":22,"num_attention_heads":6}
+    ;
+    try std.testing.expectError(error.UnsupportedModelArchitecture, parseConfigJson(std.testing.allocator, base_json));
+
+    const bare_json =
+        \\{"model_type":"modernbert","hidden_size":384,"num_hidden_layers":22,"num_attention_heads":6}
+    ;
+    try std.testing.expectError(error.UnsupportedModelArchitecture, parseConfigJson(std.testing.allocator, bare_json));
 }
