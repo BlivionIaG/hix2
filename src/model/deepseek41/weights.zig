@@ -218,8 +218,8 @@ fn loadHi2MatrixFromDir(
         mc.hi2_rot_in,
         mc.hi2_rot_out,
         mc.hi2_outer_svh,
-        hi2_v6.SEED_COL,
-        hi2_v6.SEED_ROW_V6,
+        mc.hi2_col_seed,
+        mc.hi2_row_seed,
         mc.hi2_blk_k,
     );
     defer allocator.free(blob);
@@ -378,8 +378,8 @@ pub fn loadFromDir(
                 mc.hi2_rot_in,
                 mc.hi2_rot_out,
                 mc.hi2_outer_svh,
-                hi2_v6.SEED_COL,
-                hi2_v6.SEED_ROW_V6,
+                mc.hi2_col_seed,
+                mc.hi2_row_seed,
                 mc.hi2_blk_k,
             );
             defer allocator.free(wo_a_full);

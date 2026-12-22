@@ -8,7 +8,6 @@ const hal = @import("../../hal/hal.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const model_config = @import("../../loader/model_config.zig");
-const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const ds41_cfg = @import("config.zig");
 const weights_mod = @import("weights.zig");
 const test_ops = @import("test_ops.zig");
@@ -435,7 +434,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             .gate_cap = 0.0,
             .up_cap = 0.0,
             .col_off = 0,
-            .seed = hi2_v6.SEED_COL,
+            .seed = self.w.mc.hi2_col_seed,
         });
     }
 
