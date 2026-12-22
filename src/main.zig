@@ -1058,6 +1058,7 @@ test {
     _ = mistral5_engine;
     _ = glimmer_test;
     _ = glimmer_engine;
+    _ = @import("loader/fq4_layout.zig");
     _ = @import("model/glimmer/config.zig");
     _ = @import("model/glimmer/types.zig");
     _ = @import("model/glimmer/weights.zig");

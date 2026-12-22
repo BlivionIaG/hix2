@@ -1232,7 +1232,7 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try std.testing.expect(c.run_bench_glimmer_kernels);
         try std.testing.expect(c.hasAnyBenchSuite());
         try std.testing.expect(c.hasGpuAction());
-        try std.testing.expectEqual(util.common.WmmaMode.on, c.wmma_mode);
+        try std.testing.expectEqual(util_mod.common.WmmaMode.on, c.wmma_mode);
         try std.testing.expectEqual(@as(u32, 12), c.iters);
         try std.testing.expect(!c.shouldResolveModel());
     }
@@ -1271,7 +1271,7 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try std.testing.expect(c.run_bench_glimmer_kernels);
         try std.testing.expect(c.hasAnyBenchSuite());
         try std.testing.expect(c.hasGpuAction());
-        try std.testing.expectEqual(util.common.WmmaMode.on, c.wmma_mode);
+        try std.testing.expectEqual(util_mod.common.WmmaMode.on, c.wmma_mode);
         try std.testing.expectEqual(@as(u32, 12), c.iters);
         try std.testing.expect(!c.shouldResolveModel());
     }
@@ -1314,7 +1314,7 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         try std.testing.expect(c.run_bench_glimmer_kernels);
         try std.testing.expect(c.hasAnyBenchSuite());
         try std.testing.expect(c.hasGpuAction());
-        try std.testing.expectEqual(util.common.WmmaMode.on, c.wmma_mode);
+        try std.testing.expectEqual(util_mod.common.WmmaMode.on, c.wmma_mode);
         try std.testing.expectEqual(@as(u32, 12), c.iters);
         try std.testing.expect(!c.shouldResolveModel());
     }
@@ -1586,7 +1586,7 @@ test "applyArgs parses quality subcommand and validates required flags" {
         try std.testing.expect(c.run_bench_glimmer_kernels);
         try std.testing.expect(c.hasAnyBenchSuite());
         try std.testing.expect(c.hasGpuAction());
-        try std.testing.expectEqual(util.common.WmmaMode.on, c.wmma_mode);
+        try std.testing.expectEqual(util_mod.common.WmmaMode.on, c.wmma_mode);
         try std.testing.expectEqual(@as(u32, 12), c.iters);
         try std.testing.expect(!c.shouldResolveModel());
     }

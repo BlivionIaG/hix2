@@ -182,8 +182,8 @@ pub fn runBenchGlimmerKernels(
     var pool = try SignalPool.init(allocator, device, dev_idx, @as(usize, iters) * 4);
     defer pool.deinit(allocator);
 
-    // Total arena ~1.12 GiB: largest linear weight (lm_head 202048x6656 = 673 MiB) + 128K i8 KV pool (~75 MiB) + scratch
-    var arena = try Arena.init(device, dev_idx, 1150 * 1024 * 1024, mem_kind);
+    // Total arena ~1.13 GiB: largest linear weight (lm_head 202048x6656 = 673 MiB) + 128K i8 KV pool (~75 MiB) + scratch
+    var arena = try Arena.init(device, dev_idx, 1160 * 1024 * 1024, mem_kind);
     defer arena.deinit(device);
 
     const H: u32 = cfgm.GlimmerDefaults.hidden_size; // 6656
@@ -193,7 +193,6 @@ pub fn runBenchGlimmerKernels(
     const hd: u32 = cfgm.GlimmerDefaults.head_dim; // 128
     const V: u32 = cfgm.GlimmerDefaults.vocab_size; // 202048
     const max_m: u32 = 1024;
-    const max_n: u32 = V;
     const max_k: u32 = I;
     const max_grp: u32 = max_k / 256;
 
@@ -217,7 +216,7 @@ pub fn runBenchGlimmerKernels(
     const k_buf = try arena.alloc(@as(usize, max_m) * KV_heads * hd * 2, 256);
     const v_buf = try arena.alloc(@as(usize, max_m) * KV_heads * hd * 2, 256);
     const mlp_up = try arena.alloc(@as(usize, max_m) * I * 2, 256);
-    const part_buf = try arena.alloc(16 * Q_heads * 16 * (hd + 2) * 4, 256);
+    const part_buf = try arena.alloc(32 * Q_heads * 16 * (hd + 2) * 4, 256);
     const df_q = try arena.alloc(16 * H * 2, 256);
     const df_k = try arena.alloc(16 * 8 * hd * 2, 256);
 
@@ -230,8 +229,6 @@ pub fn runBenchGlimmerKernels(
     defer allocator.free(bt_host);
     for (0..max_bt_entries) |bi| bt_host[bi] = @intCast(bi % phys_kv_blks);
     const bt_dev = try arena.allocUpload(device, std.mem.sliceAsBytes(bt_host), 256);
-    _ = k_buf;
-    _ = v_buf;
     _ = df_q;
     _ = df_k;
 
@@ -300,6 +297,8 @@ pub fn runBenchGlimmerKernels(
                 .out_f32 = @intFromBool(sh.layers == 1),
                 .use_slc = 1,
                 .out_mult = 1.0,
+                .layout = 0,
+                .split_k = 1,
             };
             const kern = if (use_sk4) k.fq4_gemv_a8_cta_sk4 else k.fq4_gemv_a8;
             const gx: u32 = if (use_sk4) (sh.n + 1) / 2 else (sh.n + 3) / 4;
@@ -323,15 +322,85 @@ pub fn runBenchGlimmerKernels(
         if (m == 1) dec1_gemv_ms = total_m_ms;
     }
 
+    try out.print("\n=== 2b. fq4_gemv_k32 (ktile32 uint4 coalesced) ===\n", .{});
+    for ([_]u32{ 1, 4 }) |m| {
+        var total_m_ms: f64 = 0.0;
+        for (shapes) |sh| {
+            var ga = abi.Hix2Fq4GemvA8Args{
+                .packed_va = w_packed.va,
+                .scale_va = w_scale.va,
+                .offset_va = w_offset.va,
+                .x_i8_va = x_i8.va,
+                .x_sc_va = x_sc.va,
+                .x_gsum_va = x_gsum.va,
+                .out_va = y_out.va,
+                .m_tokens = m,
+                .n_rows = sh.n,
+                .k_cols = sh.k,
+                .out_stride = sh.n,
+                .group_size = 256,
+                .out_f32 = @intFromBool(sh.layers == 1),
+                .use_slc = 1,
+                .out_mult = 1.0,
+                .layout = abi.HIX2_FQ4_LAYOUT_KTILE32,
+                .split_k = 1,
+            };
+            const st = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                .kern = k.fq4_gemv_a8_k32,
+                .grid = .{ sh.n / 32, 1, 1 },
+                .block = .{ 256, 1, 1 },
+                .args_bytes = std.mem.asBytes(&ga),
+            }});
+            const wbytes = fq4WeightBytes(sh.n, sh.k);
+            const gbps = wbytes / (st.avg_us * 1e3);
+            const tot_ms = (st.avg_us * @as(f64, @floatFromInt(sh.layers))) / 1000.0;
+            total_m_ms += tot_ms;
+            try out.print(
+                "  m={d} {s} (k32): avg={d:7.2}us  bw={d:6.1} GB/s ({d:4.1}%)  x{d}={d:5.2}ms\n",
+                .{ m, sh.name, st.avg_us, gbps, gbps / 9.60, sh.layers, tot_ms },
+            );
+        }
+        try out.print("  --> total k32 linear weights m={d}: {d:.2} ms\n", .{ m, total_m_ms });
+        if (m == 1) dec1_gemv_ms = @min(dec1_gemv_ms, total_m_ms);
+        const qkvg_a = abi.Hix2Fq4Multi4Args{
+            .packed_va = .{ w_packed.va, w_packed.va, w_packed.va, w_packed.va },
+            .scale_va = .{ w_scale.va, w_scale.va, w_scale.va, w_scale.va },
+            .offset_va = .{ w_offset.va, w_offset.va, w_offset.va, w_offset.va },
+            .out_va = .{ y_out.va, y_out.va, y_out.va, y_out.va },
+            .t32_end = .{ 128, 136, 144, 272 },
+            .x_i8_va = x_i8.va,
+            .x_sc_va = x_sc.va,
+            .x_gsum_va = x_gsum.va,
+            .m_tokens = m,
+            .k_cols = H,
+            .group_size = 256,
+            .out_f32 = 0,
+            .use_slc = 1,
+            .out_mult = 1.0,
+        };
+        const st_qkvg = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+            .kern = k.fq4_gemv_a8_multi4_k32,
+            .grid = .{ 272, 1, 1 },
+            .block = .{ 256, 1, 1 },
+            .args_bytes = std.mem.asBytes(&qkvg_a),
+        }});
+        try out.print("  m={d} QKVGate_multi4: avg={d:7.2}us  x52={d:5.2}ms\n", .{ m, st_qkvg.avg_us, (st_qkvg.avg_us * 52.0) / 1000.0 });
+    }
+
     // -----------------------------------------------------------------------
     // 3. M=16 DFlash-2 Verify & Prefill GEMM (m=16, 512, 1024)
     // -----------------------------------------------------------------------
-    try out.print("\n=== 3. fq4_gemm (wmma={}) ===\n", .{wmma_on});
+    try out.print("\n=== 3. fq4_gemm legacy vs k32 vs m16_k32 (wmma={}) ===\n", .{wmma_on});
     const gemm_kern = if (wmma_on) k.fq4_gemm_a8_wmma else k.fq4_gemm_a8_nowmma;
+    const gemm_k32_kern = if (wmma_on) k.fq4_gemm_a8_wmma_k32 else k.fq4_gemm_a8_nowmma_k32;
+    const gemm_m16_kern = if (wmma_on) k.fq4_gemm_a8_wmma_m16_k32 else k.fq4_gemm_a8_nowmma_m16_k32;
     var m16_gemm_ms: f64 = 0.0;
     var m512_gemm_ms: f64 = 0.0;
     for ([_]u32{ 16, 512, 1024 }) |m| {
         var total_m_ms: f64 = 0.0;
+        var total_k32_slc0_ms: f64 = 0.0;
+        var total_k32_128_ms: f64 = 0.0;
+        var total_m16_ms: f64 = 0.0;
         for (shapes) |sh| {
             if (m >= 512 and sh.layers == 1) continue; // lm_head only computes final row on prefill
             const ma = abi.Hix2Fq4GemmA8Args{
@@ -350,6 +419,8 @@ pub fn runBenchGlimmerKernels(
                 .out_f32 = @intFromBool(sh.layers == 1),
                 .use_slc = 0,
                 .out_mult = 1.0,
+                .layout = 0,
+                .split_k = 1,
             };
             const st = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
                 .kern = gemm_kern,
@@ -357,20 +428,127 @@ pub fn runBenchGlimmerKernels(
                 .block = .{ 256, 1, 1 },
                 .args_bytes = std.mem.asBytes(&ma),
             }});
-            const wbytes = fq4WeightBytes(sh.n, sh.k);
-            const gbps = wbytes / (st.avg_us * 1e3);
-            const ops = 2.0 * @as(f64, @floatFromInt(m)) * @as(f64, @floatFromInt(sh.n)) * @as(f64, @floatFromInt(sh.k));
-            const tops = ops / (st.avg_us * 1e6);
+            const tm = (m + 63) / 64;
+            const tn_k32 = if (wmma_on) (sh.n + 127) / 128 else (sh.n + 63) / 64;
+            const g_k32: [3]u32 = if (wmma_on) .{ tm * tn_k32, 1, 1 } else .{ tm, tn_k32, 1 };
+            var ma_k32_0 = ma;
+            ma_k32_0.layout = abi.HIX2_FQ4_LAYOUT_KTILE32;
+            ma_k32_0.use_slc = 0;
+            const st0 = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                .kern = gemm_k32_kern,
+                .grid = g_k32,
+                .block = .{ 256, 1, 1 },
+                .args_bytes = std.mem.asBytes(&ma_k32_0),
+            }});
             const tot_ms = (st.avg_us * @as(f64, @floatFromInt(sh.layers))) / 1000.0;
+            const tot0_ms = (st0.avg_us * @as(f64, @floatFromInt(sh.layers))) / 1000.0;
             total_m_ms += tot_ms;
-            try out.print(
-                "  m={d:<4} {s}: avg={d:7.2}us  {d:5.1} TOP/s  bw={d:6.1} GB/s  x{d}={d:6.2}ms\n",
-                .{ m, sh.name, st.avg_us, tops, gbps, sh.layers, tot_ms },
-            );
+            total_k32_slc0_ms += tot0_ms;
+
+            const ops = 2.0 * @as(f64, @floatFromInt(m)) * @as(f64, @floatFromInt(sh.n)) * @as(f64, @floatFromInt(sh.k));
+            const tops0 = ops / (st0.avg_us * 1e6);
+            const wbytes = fq4WeightBytes(sh.n, sh.k);
+
+            if (m == 16) {
+                const st_m16 = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                    .kern = gemm_m16_kern,
+                    .grid = .{ sh.n / 32, 1, 1 },
+                    .block = .{ 256, 1, 1 },
+                    .args_bytes = std.mem.asBytes(&ma_k32_0),
+                }});
+                const tot_m16 = (st_m16.avg_us * @as(f64, @floatFromInt(sh.layers))) / 1000.0;
+                total_m16_ms += tot_m16;
+                const gbps_m16 = wbytes / (st_m16.avg_us * 1e3);
+                try out.print(
+                    "  m={d:<4} {s}: leg={d:6.1}us | k32={d:6.1}us({d:5.1}T) | m16_k32={d:6.1}us({d:5.1}GB/s) x{d}={d:5.2}ms\n",
+                    .{ m, sh.name, st.avg_us, st0.avg_us, tops0, st_m16.avg_us, gbps_m16, sh.layers, tot_m16 },
+                );
+            } else if (wmma_on) {
+                const tm128 = (m + 127) / 128;
+                const tn128 = (sh.n + 127) / 128;
+                const st_128 = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                    .kern = k.fq4_gemm_a8_wmma_128x128_k32,
+                    .grid = .{ tm128 * tn128, 1, 1 },
+                    .block = .{ 256, 1, 1 },
+                    .args_bytes = std.mem.asBytes(&ma_k32_0),
+                }});
+                const tot128_ms = (st_128.avg_us * @as(f64, @floatFromInt(sh.layers))) / 1000.0;
+                total_k32_128_ms += tot128_ms;
+                const tops128 = ops / (st_128.avg_us * 1e6);
+                try out.print(
+                    "  m={d:<4} {s}: leg={d:6.1}us | k32_64={d:6.1}us({d:5.1}T) | k32_128={d:6.1}us({d:5.1}T) x{d}={d:5.2}ms\n",
+                    .{ m, sh.name, st.avg_us, st0.avg_us, tops0, st_128.avg_us, tops128, sh.layers, tot128_ms },
+                );
+            } else {
+                try out.print(
+                    "  m={d:<4} {s}: leg={d:6.1}us | k32={d:6.1}us({d:5.1}T) x{d}={d:5.2}ms\n",
+                    .{ m, sh.name, st.avg_us, st0.avg_us, tops0, sh.layers, tot0_ms },
+                );
+            }
         }
-        try out.print("  --> total linear GEMM m={d}: {d:.2} ms\n", .{ m, total_m_ms });
-        if (m == 16) m16_gemm_ms = total_m_ms;
-        if (m == 512) m512_gemm_ms = total_m_ms;
+        if (m == 16) {
+            const qkvg16_a = abi.Hix2Fq4Multi4Args{
+                .packed_va = .{ w_packed.va, w_packed.va, w_packed.va, w_packed.va },
+                .scale_va = .{ w_scale.va, w_scale.va, w_scale.va, w_scale.va },
+                .offset_va = .{ w_offset.va, w_offset.va, w_offset.va, w_offset.va },
+                .out_va = .{ y_out.va, y_out.va, y_out.va, y_out.va },
+                .t32_end = .{ 128, 136, 144, 272 },
+                .x_i8_va = x_i8.va,
+                .x_sc_va = x_sc.va,
+                .x_gsum_va = x_gsum.va,
+                .m_tokens = 16,
+                .k_cols = H,
+                .group_size = 256,
+                .out_f32 = 0,
+                .use_slc = 0,
+                .out_mult = 1.0,
+            };
+            const qkvg16_k = if (wmma_on) k.fq4_gemm_a8_wmma_m16_multi4_k32 else k.fq4_gemm_a8_nowmma_m16_multi4_k32;
+            const st_qkvg16 = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                .kern = qkvg16_k,
+                .grid = .{ 272, 1, 1 },
+                .block = .{ 256, 1, 1 },
+                .args_bytes = std.mem.asBytes(&qkvg16_a),
+            }});
+            try out.print("  m=16   QKVGate_multi4: avg={d:6.1}us x52={d:5.2}ms\n", .{ st_qkvg16.avg_us, (st_qkvg16.avg_us * 52.0) / 1000.0 });
+            try out.print("  --> total GEMM m=16: leg={d:.2}ms | k32={d:.2}ms | m16_k32={d:.2}ms\n", .{ total_m_ms, total_k32_slc0_ms, total_m16_ms });
+            m16_gemm_ms = total_m16_ms;
+        } else {
+            if (m == 512) {
+                const qkvg512_a = abi.Hix2Fq4Multi4Args{
+                    .packed_va = .{ w_packed.va, w_packed.va, w_packed.va, w_packed.va },
+                    .scale_va = .{ w_scale.va, w_scale.va, w_scale.va, w_scale.va },
+                    .offset_va = .{ w_offset.va, w_offset.va, w_offset.va, w_offset.va },
+                    .out_va = .{ y_out.va, y_out.va, y_out.va, y_out.va },
+                    .t32_end = .{ 128, 136, 144, 272 },
+                    .x_i8_va = x_i8.va,
+                    .x_sc_va = x_sc.va,
+                    .x_gsum_va = x_gsum.va,
+                    .m_tokens = 512,
+                    .k_cols = H,
+                    .group_size = 256,
+                    .out_f32 = 0,
+                    .use_slc = 0,
+                    .out_mult = 1.0,
+                };
+                const qkvg512_k = if (wmma_on) k.fq4_gemm_a8_wmma_multi4_k32 else k.fq4_gemm_a8_nowmma_multi4_k32;
+                const qkvg512_g: [3]u32 = if (wmma_on) .{ 8 * 68, 1, 1 } else .{ 8, 136, 1 };
+                const st_qkvg512 = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+                    .kern = qkvg512_k,
+                    .grid = qkvg512_g,
+                    .block = .{ 256, 1, 1 },
+                    .args_bytes = std.mem.asBytes(&qkvg512_a),
+                }});
+                try out.print("  m=512  QKVGate_multi4: avg={d:6.1}us x52={d:5.2}ms\n", .{ st_qkvg512.avg_us, (st_qkvg512.avg_us * 52.0) / 1000.0 });
+            }
+            if (wmma_on) {
+                try out.print("  --> total GEMM m={d}: leg={d:.2}ms | k32_64={d:.2}ms | k32_128={d:.2}ms\n", .{ m, total_m_ms, total_k32_slc0_ms, total_k32_128_ms });
+                if (m == 512) m512_gemm_ms = @min(total_k32_slc0_ms, total_k32_128_ms);
+            } else {
+                try out.print("  --> total GEMM m={d}: leg={d:.2}ms | k32={d:.2}ms\n", .{ m, total_m_ms, total_k32_slc0_ms });
+                if (m == 512) m512_gemm_ms = total_k32_slc0_ms;
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -456,13 +634,68 @@ pub fn runBenchGlimmerKernels(
             .args_bytes = std.mem.asBytes(&qk_a),
         }});
 
+        const rnq_a = abi.Hix2GlimmerRmsNormQuantArgs{
+            .x_va = x_f16.va,
+            .w_va = n_w.va,
+            .out_i8_va = x_i8.va,
+            .out_sc_va = x_sc.va,
+            .out_gsum_va = x_gsum.va,
+            .m_tokens = m,
+            .hidden = H,
+            .eps = 1e-5,
+            .pad = 0,
+        };
+        const st_rnq = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+            .kern = k.rmsnorm_quant_fq4,
+            .grid = .{ m, 1, 1 },
+            .block = .{ 256, 1, 1 },
+            .args_bytes = std.mem.asBytes(&rnq_a),
+        }});
+
+        const paq_a = abi.Hix2GlimmerPostAddRmsNormQuantArgs{
+            .x_va = x_f16.va,
+            .w_post_va = n_w.va,
+            .resid_va = r_f16.va,
+            .w_next_va = n_w.va,
+            .out_i8_va = x_i8.va,
+            .out_sc_va = x_sc.va,
+            .out_gsum_va = x_gsum.va,
+            .m_tokens = m,
+            .hidden = H,
+            .eps_post = 1e-8,
+            .eps_next = 1e-5,
+        };
+        const st_paq = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+            .kern = k.post_add_rmsnorm_quant_fq4,
+            .grid = .{ m, 1, 1 },
+            .block = .{ 256, 1, 1 },
+            .args_bytes = std.mem.asBytes(&paq_a),
+        }});
+
+        const sgq_a = abi.Hix2GlimmerSwigluQuantArgs{
+            .gate_va = x_f16.va,
+            .up_va = mlp_up.va,
+            .out_i8_va = x_i8.va,
+            .out_sc_va = x_sc.va,
+            .out_gsum_va = x_gsum.va,
+            .m_tokens = m,
+            .hidden = I,
+        };
+        const st_sgq = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
+            .kern = k.swiglu_quant_fq4,
+            .grid = .{ m, 1, 1 },
+            .block = .{ 256, 1, 1 },
+            .args_bytes = std.mem.asBytes(&sgq_a),
+        }});
+
         const misc_ms = (st_rn.avg_us * 2.0 + st_pa.avg_us + st_sg.avg_us + st_qk.avg_us) * 52.0 / 1000.0;
-        if (m == 1) dec1_misc_ms = misc_ms;
-        if (m == 16) m16_misc_ms = misc_ms;
-        if (m == 512) m512_misc_ms = misc_ms;
+        const fused_misc_ms = (st_rn.avg_us + st_rnq.avg_us + st_paq.avg_us + st_sgq.avg_us + st_qk.avg_us) * 52.0 / 1000.0;
+        if (m == 1) dec1_misc_ms = fused_misc_ms;
+        if (m == 16) m16_misc_ms = fused_misc_ms;
+        if (m == 512) m512_misc_ms = fused_misc_ms;
         try out.print(
-            "  m={d:<3}: rms={d:6.2}us post_add={d:6.2}us swiglu={d:6.2}us qk_prep={d:6.2}us  (x52={d:5.2}ms)\n",
-            .{ m, st_rn.avg_us, st_pa.avg_us, st_sg.avg_us, st_qk.avg_us, misc_ms },
+            "  m={d:<3}: rms={d:6.2}us post_add={d:6.2}us swiglu={d:6.2}us qk_prep={d:6.2}us (unfused x52={d:5.2}ms) | fused: rms_q={d:5.2}us pa_q={d:5.2}us sg_q={d:5.2}us (x52={d:5.2}ms)\n",
+            .{ m, st_rn.avg_us, st_pa.avg_us, st_sg.avg_us, st_qk.avg_us, misc_ms, st_rnq.avg_us, st_paq.avg_us, st_sgq.avg_us, fused_misc_ms },
         );
     }
 
@@ -471,9 +704,10 @@ pub fn runBenchGlimmerKernels(
     // -----------------------------------------------------------------------
     try out.print("\n=== 5. Attention int8_per32 (39 SWA + 13 Global) ===\n", .{});
     const tiled_i8 = if (wmma_on) k.attn_tiled_i8 else k.attn_tiled_nowmma_i8;
+    const tiled_split_i8 = if (wmma_on) k.attn_tiled_split_i8 else k.attn_tiled_split_nowmma_i8;
     for ([_]u32{ 2048, 16384, 65536, 262144 }) |ctx_len| {
         const is_swa = (ctx_len == 2048);
-        const splits: u32 = if (ctx_len > 32768) 16 else if (ctx_len > 4096) 8 else 4;
+        const splits: u32 = if (ctx_len > 32768) 32 else if (ctx_len > 4096) 16 else 8;
         const aa1 = abi.Hix2GlimmerAttnArgs{
             .q_va = q_prep.va,
             .kv_pool_va = kv_pool.va,
@@ -502,26 +736,36 @@ pub fn runBenchGlimmerKernels(
         var aa16 = aa1;
         aa16.m_tokens = 16;
         aa16.start_pos = ctx_len - 16;
-        const st_m16 = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
-            .kern = tiled_i8,
-            .grid = .{ (16 + 3) / 4, KV_heads, 1 },
-            .block = .{ 256, 1, 1 },
-            .args_bytes = std.mem.asBytes(&aa16),
-        }});
+        const st_m16 = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
+            .{ .kern = tiled_split_i8, .grid = .{ (16 + 3) / 4, KV_heads, splits }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&aa16) },
+            .{ .kern = k.attn_combine, .grid = .{ 16, Q_heads, 1 }, .block = .{ 32, 1, 1 }, .args_bytes = std.mem.asBytes(&aa16) },
+        });
 
         var aa512 = aa1;
         aa512.m_tokens = 512;
         aa512.start_pos = ctx_len - 512;
-        const st_m512 = try benchKernelList(device, q, sig, &pool, sys_freq, @min(iters, 8), &.{.{
+        const st_m512_bq4 = try benchKernelList(device, q, sig, &pool, sys_freq, @min(iters, 8), &.{.{
             .kern = tiled_i8,
             .grid = .{ (512 + 3) / 4, KV_heads, 1 },
             .block = .{ 256, 1, 1 },
             .args_bytes = std.mem.asBytes(&aa512),
         }});
+        var aa1024 = aa1;
+        aa1024.m_tokens = 1024;
+        aa1024.start_pos = ctx_len - 1024;
+        const st_m1024_bq8 = if (wmma_on)
+            try benchKernelList(device, q, sig, &pool, sys_freq, @min(iters, 8), &.{.{
+                .kern = k.attn_tiled_bq8_i8,
+                .grid = .{ (1024 + 7) / 8, KV_heads, 1 },
+                .block = .{ 256, 1, 1 },
+                .args_bytes = std.mem.asBytes(&aa1024),
+            }})
+        else
+            st_m512_bq4;
 
         const mult_l: f64 = if (is_swa) 39.0 else 13.0;
         try out.print(
-            "  kv={d:<6} ({s} x{d:.0}): m=1:{d:6.1}us({d:4.2}ms) | m=16:{d:6.1}us({d:4.2}ms) | m=512:{d:8.1}us({d:6.2}ms)\n",
+            "  kv={d:<6} ({s} x{d:.0}): m=1:{d:6.1}us({d:4.2}ms) | m=16_sk:{d:6.1}us({d:4.2}ms) | m=512_bq4:{d:7.1}us({d:5.2}ms) m1024_bq8:{d:7.1}us({d:5.2}ms)\n",
             .{
                 ctx_len,
                 if (is_swa) "SWA" else "GLB",
@@ -530,8 +774,10 @@ pub fn runBenchGlimmerKernels(
                 st_m1.avg_us * mult_l / 1000.0,
                 st_m16.avg_us,
                 st_m16.avg_us * mult_l / 1000.0,
-                st_m512.avg_us,
-                st_m512.avg_us * mult_l / 1000.0,
+                st_m512_bq4.avg_us,
+                st_m512_bq4.avg_us * mult_l / 1000.0,
+                st_m1024_bq8.avg_us,
+                st_m1024_bq8.avg_us * mult_l / 1000.0,
             },
         );
     }

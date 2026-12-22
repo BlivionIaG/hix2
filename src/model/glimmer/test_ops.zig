@@ -9,6 +9,7 @@ const arena_mod = @import("../../mem/arena.zig");
 const kv_pager = @import("../../mem/kv_pager.zig");
 const model_config = @import("../../loader/model_config.zig");
 const ggml_quant = @import("../../loader/ggml_quant.zig");
+const fq4_layout = @import("../../loader/fq4_layout.zig");
 const glp = @import("../../loader/glp.zig");
 const glp_runtime = @import("../glp_runtime.zig");
 const cfgm = @import("config.zig");
@@ -279,6 +280,8 @@ fn testFq4GpuKernels(c: Ctx, wmma_on: bool, out: anytype) !void {
         .out_f32 = 1,
         .use_slc = 1,
         .out_mult = 1.0,
+        .layout = 0,
+        .split_k = 1,
     });
     const gemv_f32 = try c.allocator.alloc(f32, 4 * N);
     defer c.allocator.free(gemv_f32);
@@ -302,6 +305,8 @@ fn testFq4GpuKernels(c: Ctx, wmma_on: bool, out: anytype) !void {
         .out_f32 = 1,
         .use_slc = 0,
         .out_mult = 1.0,
+        .layout = 0,
+        .split_k = 1,
     });
     const nowmma_f32 = try c.allocator.alloc(f32, M * N);
     defer c.allocator.free(nowmma_f32);
@@ -326,6 +331,8 @@ fn testFq4GpuKernels(c: Ctx, wmma_on: bool, out: anytype) !void {
             .out_f32 = 1,
             .use_slc = 0,
             .out_mult = 1.0,
+            .layout = 0,
+            .split_k = 1,
         });
         const wmma_f32 = try c.allocator.alloc(f32, M * N);
         defer c.allocator.free(wmma_f32);
@@ -336,6 +343,363 @@ fn testFq4GpuKernels(c: Ctx, wmma_on: bool, out: anytype) !void {
         try out.print("[SKIP] fq4_gemm_a8_wmma (gfxTarget={d} wmma=off)\n", .{c.device.gfxTarget(c.dev_idx)});
         try out.flush();
     }
+
+    // 6) Coalesced ktile32 layout (GEMV, nowmma GEMM, and WMMA 64x128 GEMM)
+    const k32_desc = try fq4_layout.allocUploadKTile32(
+        c.allocator,
+        c.device,
+        c.arena,
+        pk_h,
+        std.mem.sliceAsBytes(sc_h),
+        std.mem.sliceAsBytes(off_h),
+        N,
+        K,
+        GS,
+        256,
+    );
+    try launch(c, c.k.fq4_gemv_a8_k32, .{ N / 32, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4GemvA8Args{
+        .packed_va = k32_desc.packed_va,
+        .scale_va = k32_desc.scale_va,
+        .offset_va = k32_desc.offset_va,
+        .x_i8_va = xi8_sl.va,
+        .x_sc_va = xsc_sl.va,
+        .x_gsum_va = xgs_sl.va,
+        .out_va = out_gemv_sl.va,
+        .m_tokens = 4,
+        .n_rows = N,
+        .k_cols = K,
+        .out_stride = N,
+        .group_size = GS,
+        .out_f32 = 1,
+        .use_slc = 1,
+        .out_mult = 1.0,
+        .layout = k32_desc.layout,
+        .split_k = 1,
+    });
+    try c.device.copyD2H(std.mem.sliceAsBytes(gemv_f32), c.arena.buf, out_gemv_sl.offset);
+    try report(out, "fq4_gemv_a8_k32(m=4)", util.common.compareF32VsF64(gemv_f32, ref_f64[0 .. 4 * N]), 2.5e-2);
+
+    try launch(c, c.k.fq4_gemm_a8_nowmma_k32, .{ (M + 63) / 64, (N + 63) / 64, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4GemmA8Args{
+        .packed_va = k32_desc.packed_va,
+        .scale_va = k32_desc.scale_va,
+        .offset_va = k32_desc.offset_va,
+        .x_i8_va = xi8_sl.va,
+        .x_sc_va = xsc_sl.va,
+        .x_gsum_va = xgs_sl.va,
+        .out_va = out_nowmma_sl.va,
+        .m_tokens = M,
+        .n_rows = N,
+        .k_cols = K,
+        .out_stride = N,
+        .group_size = GS,
+        .out_f32 = 1,
+        .use_slc = 1,
+        .out_mult = 1.0,
+        .layout = k32_desc.layout,
+        .split_k = 1,
+    });
+    try c.device.copyD2H(std.mem.sliceAsBytes(nowmma_f32), c.arena.buf, out_nowmma_sl.offset);
+    try report(out, "fq4_gemm_a8_nowmma_k32(m=33)", util.common.compareF32VsF64(nowmma_f32, ref_f64), 2.5e-2);
+
+    if (wmma_on) {
+        const tm = (M + 63) / 64;
+        const tn = (N + 127) / 128;
+        try launch(c, c.k.fq4_gemm_a8_wmma_k32, .{ tm * tn, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4GemmA8Args{
+            .packed_va = k32_desc.packed_va,
+            .scale_va = k32_desc.scale_va,
+            .offset_va = k32_desc.offset_va,
+            .x_i8_va = xi8_sl.va,
+            .x_sc_va = xsc_sl.va,
+            .x_gsum_va = xgs_sl.va,
+            .out_va = out_wmma_sl.va,
+            .m_tokens = M,
+            .n_rows = N,
+            .k_cols = K,
+            .out_stride = N,
+            .group_size = GS,
+            .out_f32 = 1,
+            .use_slc = 1,
+            .out_mult = 1.0,
+            .layout = k32_desc.layout,
+            .split_k = 1,
+        });
+        const wmma_f32 = try c.allocator.alloc(f32, M * N);
+        defer c.allocator.free(wmma_f32);
+        try c.device.copyD2H(std.mem.sliceAsBytes(wmma_f32), c.arena.buf, out_wmma_sl.offset);
+        try report(out, "fq4_gemm_a8_wmma_k32(m=33) vs ref", util.common.compareF32VsF64(wmma_f32, ref_f64), 2.5e-2);
+        try report(out, "fq4_gemm_a8_k32 WMMA=1 vs WMMA=0", util.common.compareF32(nowmma_f32, wmma_f32), 1.0e-4);
+
+        const tm128 = (M + 127) / 128;
+        const tn128 = (N + 127) / 128;
+        try launch(c, c.k.fq4_gemm_a8_wmma_128x128_k32, .{ tm128 * tn128, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4GemmA8Args{
+            .packed_va = k32_desc.packed_va,
+            .scale_va = k32_desc.scale_va,
+            .offset_va = k32_desc.offset_va,
+            .x_i8_va = xi8_sl.va,
+            .x_sc_va = xsc_sl.va,
+            .x_gsum_va = xgs_sl.va,
+            .out_va = out_wmma_sl.va,
+            .m_tokens = M,
+            .n_rows = N,
+            .k_cols = K,
+            .out_stride = N,
+            .group_size = GS,
+            .out_f32 = 1,
+            .use_slc = 0,
+            .out_mult = 1.0,
+            .layout = k32_desc.layout,
+            .split_k = 1,
+        });
+        try c.device.copyD2H(std.mem.sliceAsBytes(wmma_f32), c.arena.buf, out_wmma_sl.offset);
+        try report(out, "fq4_gemm_a8_wmma_128x128_k32(m=33) vs ref", util.common.compareF32VsF64(wmma_f32, ref_f64), 2.5e-2);
+        try report(out, "fq4_gemm_a8_128x128_k32 WMMA=1 vs WMMA=0", util.common.compareF32(nowmma_f32, wmma_f32), 1.0e-4);
+    }
+
+    // 7) Specialized M=16 ktile32 verify kernels (single + multi4)
+    const M16: u32 = 16;
+    const m16_nowmma_sl = try c.arena.alloc(M16 * N * 4, 256);
+    const m16_wmma_sl = try c.arena.alloc(M16 * N * 4, 256);
+    try launch(c, c.k.fq4_gemm_a8_nowmma_m16_k32, .{ N / 32, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4GemmA8Args{
+        .packed_va = k32_desc.packed_va,
+        .scale_va = k32_desc.scale_va,
+        .offset_va = k32_desc.offset_va,
+        .x_i8_va = xi8_sl.va,
+        .x_sc_va = xsc_sl.va,
+        .x_gsum_va = xgs_sl.va,
+        .out_va = m16_nowmma_sl.va,
+        .m_tokens = M16,
+        .n_rows = N,
+        .k_cols = K,
+        .out_stride = N,
+        .group_size = GS,
+        .out_f32 = 1,
+        .use_slc = 0,
+        .out_mult = 1.0,
+        .layout = k32_desc.layout,
+        .split_k = 1,
+    });
+    const m16_nowmma_f32 = try c.allocator.alloc(f32, M16 * N);
+    defer c.allocator.free(m16_nowmma_f32);
+    try c.device.copyD2H(std.mem.sliceAsBytes(m16_nowmma_f32), c.arena.buf, m16_nowmma_sl.offset);
+    try report(out, "fq4_gemm_a8_nowmma_m16_k32(m=16)", util.common.compareF32VsF64(m16_nowmma_f32, ref_f64[0 .. M16 * N]), 2.5e-2);
+
+    if (wmma_on) {
+        try launch(c, c.k.fq4_gemm_a8_wmma_m16_k32, .{ N / 32, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4GemmA8Args{
+            .packed_va = k32_desc.packed_va,
+            .scale_va = k32_desc.scale_va,
+            .offset_va = k32_desc.offset_va,
+            .x_i8_va = xi8_sl.va,
+            .x_sc_va = xsc_sl.va,
+            .x_gsum_va = xgs_sl.va,
+            .out_va = m16_wmma_sl.va,
+            .m_tokens = M16,
+            .n_rows = N,
+            .k_cols = K,
+            .out_stride = N,
+            .group_size = GS,
+            .out_f32 = 1,
+            .use_slc = 0,
+            .out_mult = 1.0,
+            .layout = k32_desc.layout,
+            .split_k = 1,
+        });
+        const m16_wmma_f32 = try c.allocator.alloc(f32, M16 * N);
+        defer c.allocator.free(m16_wmma_f32);
+        try c.device.copyD2H(std.mem.sliceAsBytes(m16_wmma_f32), c.arena.buf, m16_wmma_sl.offset);
+        try report(out, "fq4_gemm_a8_wmma_m16_k32(m=16) vs ref", util.common.compareF32VsF64(m16_wmma_f32, ref_f64[0 .. M16 * N]), 2.5e-2);
+        try report(out, "fq4_gemm_a8_m16_k32 WMMA=1 vs WMMA=0", util.common.compareF32(m16_nowmma_f32, m16_wmma_f32), 1.0e-4);
+    }
+
+    // Multi4 check splitting N=256 into [128, 32, 32, 64] (t32=[4, 1, 1, 2])
+    const sub_t32 = [_]u32{ 4, 1, 1, 2 };
+    const sub_off_t32 = [_]u32{ 0, 4, 5, 6 };
+    var multi_out_sls: [4]arena_mod.VramSlice = undefined;
+    var multi_args = abi.Hix2Fq4Multi4Args{
+        .packed_va = .{ 0, 0, 0, 0 },
+        .scale_va = .{ 0, 0, 0, 0 },
+        .offset_va = .{ 0, 0, 0, 0 },
+        .out_va = .{ 0, 0, 0, 0 },
+        .t32_end = .{ 4, 5, 6, 8 },
+        .x_i8_va = xi8_sl.va,
+        .x_sc_va = xsc_sl.va,
+        .x_gsum_va = xgs_sl.va,
+        .m_tokens = M16,
+        .k_cols = K,
+        .group_size = GS,
+        .out_f32 = 1,
+        .use_slc = 0,
+        .out_mult = 1.0,
+    };
+    const t32_pk_stride: u64 = @as(u64, n_grp) * 256 * 16;
+    const t32_mt_stride: u64 = @as(u64, n_grp) * 32 * 2;
+    for (0..4) |mi| {
+        const rows_m = sub_t32[mi] * 32;
+        multi_out_sls[mi] = try c.arena.alloc(M * rows_m * 4, 256);
+        multi_args.packed_va[mi] = k32_desc.packed_va + @as(u64, sub_off_t32[mi]) * t32_pk_stride;
+        multi_args.scale_va[mi] = k32_desc.scale_va + @as(u64, sub_off_t32[mi]) * t32_mt_stride;
+        multi_args.offset_va[mi] = k32_desc.offset_va + @as(u64, sub_off_t32[mi]) * t32_mt_stride;
+        multi_args.out_va[mi] = multi_out_sls[mi].va;
+    }
+    const multi_m16_kern = if (wmma_on) c.k.fq4_gemm_a8_wmma_m16_multi4_k32 else c.k.fq4_gemm_a8_nowmma_m16_multi4_k32;
+    try launch(c, multi_m16_kern, .{ 8, 1, 1 }, .{ 256, 1, 1 }, multi_args);
+    for (0..4) |mi| {
+        const rows_m: usize = sub_t32[mi] * 32;
+        const row0: usize = sub_off_t32[mi] * 32;
+        const got_sub = try c.allocator.alloc(f32, M16 * rows_m);
+        defer c.allocator.free(got_sub);
+        try c.device.copyD2H(std.mem.sliceAsBytes(got_sub), c.arena.buf, multi_out_sls[mi].offset);
+        for (0..M16) |ti| {
+            for (0..rows_m) |r| {
+                const diff = @abs(got_sub[ti * rows_m + r] - m16_nowmma_f32[ti * N + row0 + r]);
+                if (diff > 1.0e-3) return error.GpuParityFailed;
+            }
+        }
+    }
+    try out.print("[PASS] fq4_gemm_a8_m16_multi4_k32(m=16) exact 4-matrix match\n", .{});
+    try out.flush();
+
+    // Multi4 m=33 prefill GEMM check
+    multi_args.m_tokens = M;
+    const multi_pf_kern = if (wmma_on) c.k.fq4_gemm_a8_wmma_multi4_k32 else c.k.fq4_gemm_a8_nowmma_multi4_k32;
+    const multi_pf_grid: [3]u32 = if (wmma_on)
+        .{ ((M + 63) / 64) * ((8 + 3) / 4), 1, 1 }
+    else
+        .{ (M + 63) / 64, (8 + 1) / 2, 1 };
+    try launch(c, multi_pf_kern, multi_pf_grid, .{ 256, 1, 1 }, multi_args);
+    for (0..4) |mi| {
+        const rows_m: usize = sub_t32[mi] * 32;
+        const row0: usize = sub_off_t32[mi] * 32;
+        const got_sub = try c.allocator.alloc(f32, M * rows_m);
+        defer c.allocator.free(got_sub);
+        try c.device.copyD2H(std.mem.sliceAsBytes(got_sub), c.arena.buf, multi_out_sls[mi].offset);
+        for (0..M) |ti| {
+            for (0..rows_m) |r| {
+                const diff = @abs(got_sub[ti * rows_m + r] - nowmma_f32[ti * N + row0 + r]);
+                if (diff > 1.0e-3) return error.GpuParityFailed;
+            }
+        }
+    }
+    try out.print("[PASS] fq4_gemm_a8_multi4_k32(m=33) exact 4-matrix match\n", .{});
+    try out.flush();
+
+    // Multi4 m=4 GEMV check
+    multi_args.m_tokens = 4;
+    try launch(c, c.k.fq4_gemv_a8_multi4_k32, .{ 8, 1, 1 }, .{ 256, 1, 1 }, multi_args);
+    for (0..4) |mi| {
+        const rows_m: usize = sub_t32[mi] * 32;
+        const row0: usize = sub_off_t32[mi] * 32;
+        const got_sub = try c.allocator.alloc(f32, 4 * rows_m);
+        defer c.allocator.free(got_sub);
+        try c.device.copyD2H(std.mem.sliceAsBytes(got_sub), c.arena.buf, multi_out_sls[mi].offset);
+        for (0..4) |ti| {
+            for (0..rows_m) |r| {
+                const diff = @abs(got_sub[ti * rows_m + r] - gemv_f32[ti * N + row0 + r]);
+                if (diff > 1.0e-3) return error.GpuParityFailed;
+            }
+        }
+    }
+    try out.print("[PASS] fq4_gemv_a8_multi4_k32(m=4) exact 4-matrix match\n", .{});
+    try out.flush();
+
+    // 8) Fused RMSNorm+Quant, PostAddRmsNorm+Quant, SwiGLU+Quant parity vs unfused
+    const f_i8 = try c.arena.alloc(M16 * K, 256);
+    const f_sc = try c.arena.alloc(M16 * 4, 256);
+    const f_gs = try c.arena.alloc(M16 * n_grp * 4, 256);
+    const u_f16 = try c.arena.alloc(M16 * K * 2, 256);
+    const u_i8 = try c.arena.alloc(M16 * K, 256);
+    const u_sc = try c.arena.alloc(M16 * 4, 256);
+    const u_gs = try c.arena.alloc(M16 * n_grp * 4, 256);
+    const nw_h = try c.allocator.alloc(f32, K);
+    defer c.allocator.free(nw_h);
+    for (0..K) |i| nw_h[i] = 1.0 + detF32(0x901, i, 0.25);
+    const nw_sl = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(nw_h), 256);
+
+    try launch(c, c.k.rmsnorm, .{ M16, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2GlimmerRmsNormArgs{
+        .x_va = x_sl.va,
+        .w_va = nw_sl.va,
+        .resid_va = 0,
+        .out_va = u_f16.va,
+        .m_tokens = M16,
+        .hidden = K,
+        .eps = 1e-5,
+        .pad = 0,
+    });
+    try launch(c, c.k.fq4_quant_a8, .{ M16, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4QuantA8Args{
+        .x_va = u_f16.va,
+        .out_i8_va = u_i8.va,
+        .out_sc_va = u_sc.va,
+        .out_gsum_va = u_gs.va,
+        .n_rows = M16,
+        .k_cols = K,
+        .x_stride = 0,
+        .group_size = GS,
+    });
+    try launch(c, c.k.rmsnorm_quant_fq4, .{ M16, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2GlimmerRmsNormQuantArgs{
+        .x_va = x_sl.va,
+        .w_va = nw_sl.va,
+        .out_i8_va = f_i8.va,
+        .out_sc_va = f_sc.va,
+        .out_gsum_va = f_gs.va,
+        .m_tokens = M16,
+        .hidden = K,
+        .eps = 1e-5,
+        .pad = 0,
+    });
+    // Compare via GEMM output so ±1 ULP rounding around half-even is evaluated in output space
+    try launch(c, c.k.fq4_gemm_a8_nowmma_m16_k32, .{ N / 32, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4GemmA8Args{
+        .packed_va = k32_desc.packed_va, .scale_va = k32_desc.scale_va, .offset_va = k32_desc.offset_va,
+        .x_i8_va = u_i8.va, .x_sc_va = u_sc.va, .x_gsum_va = u_gs.va,
+        .out_va = m16_nowmma_sl.va, .m_tokens = M16, .n_rows = N, .k_cols = K, .out_stride = N,
+        .group_size = GS, .out_f32 = 1, .use_slc = 0, .out_mult = 1.0, .layout = k32_desc.layout, .split_k = 1,
+    });
+    try launch(c, c.k.fq4_gemm_a8_nowmma_m16_k32, .{ N / 32, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4GemmA8Args{
+        .packed_va = k32_desc.packed_va, .scale_va = k32_desc.scale_va, .offset_va = k32_desc.offset_va,
+        .x_i8_va = f_i8.va, .x_sc_va = f_sc.va, .x_gsum_va = f_gs.va,
+        .out_va = m16_wmma_sl.va, .m_tokens = M16, .n_rows = N, .k_cols = K, .out_stride = N,
+        .group_size = GS, .out_f32 = 1, .use_slc = 0, .out_mult = 1.0, .layout = k32_desc.layout, .split_k = 1,
+    });
+    const unfused_f32 = try c.allocator.alloc(f32, M16 * N);
+    defer c.allocator.free(unfused_f32);
+    const fused_f32 = try c.allocator.alloc(f32, M16 * N);
+    defer c.allocator.free(fused_f32);
+    try c.device.copyD2H(std.mem.sliceAsBytes(unfused_f32), c.arena.buf, m16_nowmma_sl.offset);
+    try c.device.copyD2H(std.mem.sliceAsBytes(fused_f32), c.arena.buf, m16_wmma_sl.offset);
+    const u_sc_h = try c.allocator.alloc(f32, M16);
+    defer c.allocator.free(u_sc_h);
+    const f_sc_h = try c.allocator.alloc(f32, M16);
+    defer c.allocator.free(f_sc_h);
+    try c.device.copyD2H(std.mem.sliceAsBytes(u_sc_h), c.arena.buf, u_sc.offset);
+    try c.device.copyD2H(std.mem.sliceAsBytes(f_sc_h), c.arena.buf, f_sc.offset);
+    try report(out, "glimmer_rmsnorm_quant_fq4 act_sc", util.common.compareF32(u_sc_h, f_sc_h), 1.0e-3);
+    try report(out, "glimmer_rmsnorm_quant_fq4 vs unfused", util.common.compareF32(unfused_f32, fused_f32), 1.2e-2);
+
+    // SwiGLU+Quant parity (using x_sl as gate and x_sl as up)
+    try launch(c, c.k.swiglu_quant_fq4, .{ M16, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2GlimmerSwigluQuantArgs{
+        .gate_va = x_sl.va, .up_va = x_sl.va, .out_i8_va = f_i8.va, .out_sc_va = f_sc.va, .out_gsum_va = f_gs.va,
+        .m_tokens = M16, .hidden = K,
+    });
+    try launch(c, c.k.swiglu, .{ (M16 * K + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2GlimmerSwigluArgs{
+        .gate_va = x_sl.va, .up_va = x_sl.va, .out_va = u_f16.va, .n = M16 * K,
+    });
+    try launch(c, c.k.fq4_quant_a8, .{ M16, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4QuantA8Args{
+        .x_va = u_f16.va, .out_i8_va = u_i8.va, .out_sc_va = u_sc.va, .out_gsum_va = u_gs.va,
+        .n_rows = M16, .k_cols = K, .x_stride = 0, .group_size = GS,
+    });
+    try launch(c, c.k.fq4_gemm_a8_nowmma_m16_k32, .{ N / 32, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4GemmA8Args{
+        .packed_va = k32_desc.packed_va, .scale_va = k32_desc.scale_va, .offset_va = k32_desc.offset_va,
+        .x_i8_va = u_i8.va, .x_sc_va = u_sc.va, .x_gsum_va = u_gs.va,
+        .out_va = m16_nowmma_sl.va, .m_tokens = M16, .n_rows = N, .k_cols = K, .out_stride = N,
+        .group_size = GS, .out_f32 = 1, .use_slc = 0, .out_mult = 1.0, .layout = k32_desc.layout, .split_k = 1,
+    });
+    try launch(c, c.k.fq4_gemm_a8_nowmma_m16_k32, .{ N / 32, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Fq4GemmA8Args{
+        .packed_va = k32_desc.packed_va, .scale_va = k32_desc.scale_va, .offset_va = k32_desc.offset_va,
+        .x_i8_va = f_i8.va, .x_sc_va = f_sc.va, .x_gsum_va = f_gs.va,
+        .out_va = m16_wmma_sl.va, .m_tokens = M16, .n_rows = N, .k_cols = K, .out_stride = N,
+        .group_size = GS, .out_f32 = 1, .use_slc = 0, .out_mult = 1.0, .layout = k32_desc.layout, .split_k = 1,
+    });
+    try c.device.copyD2H(std.mem.sliceAsBytes(unfused_f32), c.arena.buf, m16_nowmma_sl.offset);
+    try c.device.copyD2H(std.mem.sliceAsBytes(fused_f32), c.arena.buf, m16_wmma_sl.offset);
+    try report(out, "glimmer_swiglu_quant_fq4 vs unfused", util.common.compareF32(unfused_f32, fused_f32), 1.2e-2);
 }
 
 fn testGlimmerOpsGpu(c: Ctx, out: anytype) !void {
@@ -474,6 +838,8 @@ fn testFq4MultiGroupM24(c: Ctx, wmma_on: bool, out: anytype) !void {
         .out_f32 = 0,
         .use_slc = 0,
         .out_mult = 1.0,
+        .layout = 0,
+        .split_k = 1,
     });
     const nowmma_f16 = try c.allocator.alloc(u16, M * N);
     defer c.allocator.free(nowmma_f16);
@@ -496,6 +862,8 @@ fn testFq4MultiGroupM24(c: Ctx, wmma_on: bool, out: anytype) !void {
             .out_f32 = 0,
             .use_slc = 0,
             .out_mult = 1.0,
+            .layout = 0,
+            .split_k = 1,
         });
         const wmma_f16 = try c.allocator.alloc(u16, M * N);
         defer c.allocator.free(wmma_f16);
@@ -622,6 +990,30 @@ fn testGlimmerAttnTiledGpu(c: Ctx, wmma_on: bool, out: anytype) !void {
         defer c.allocator.free(got_wmma);
         try c.device.copyD2H(std.mem.sliceAsBytes(got_wmma), c.arena.buf, out_wmma_sl.offset);
         try report(out, "glimmer_attn_tiled_f16(m=24)", util.common.compareF16VsF64(got_wmma, ref), 3.0e-3);
+
+        const bq8: u32 = 128 / G;
+        try launch(c, c.k.attn_tiled_bq8_f16, .{ (M + bq8 - 1) / bq8, KV_HEADS, 1 }, .{ 256, 1, 1 }, args);
+        try c.device.copyD2H(std.mem.sliceAsBytes(got_wmma), c.arena.buf, out_wmma_sl.offset);
+        try report(out, "glimmer_attn_tiled_bq8_f16(m=24)", util.common.compareF16VsF64(got_wmma, ref), 3.0e-3);
+    }
+
+    const part_sl = try c.arena.alloc(4 * Q_HEADS * M * (HD + 2) * 4, 256);
+    var sp_args = args;
+    sp_args.partial_va = part_sl.va;
+    sp_args.n_splits = 4;
+    sp_args.out_va = out_nowmma_sl.va;
+    try launch(c, c.k.attn_tiled_split_nowmma_f16, .{ (M + BQ - 1) / BQ, KV_HEADS, 4 }, .{ 256, 1, 1 }, sp_args);
+    try launch(c, c.k.attn_combine, .{ M, Q_HEADS, 1 }, .{ 32, 1, 1 }, sp_args);
+    try c.device.copyD2H(std.mem.sliceAsBytes(got_nowmma), c.arena.buf, out_nowmma_sl.offset);
+    try report(out, "glimmer_attn_tiled_split_nowmma_f16(m=24)", util.common.compareF16VsF64(got_nowmma, ref), 3.0e-3);
+    if (wmma_on) {
+        sp_args.out_va = out_wmma_sl.va;
+        try launch(c, c.k.attn_tiled_split_f16, .{ (M + BQ - 1) / BQ, KV_HEADS, 4 }, .{ 256, 1, 1 }, sp_args);
+        try launch(c, c.k.attn_combine, .{ M, Q_HEADS, 1 }, .{ 32, 1, 1 }, sp_args);
+        const got_wmma2 = try c.allocator.alloc(u16, M * Q_HEADS * HD);
+        defer c.allocator.free(got_wmma2);
+        try c.device.copyD2H(std.mem.sliceAsBytes(got_wmma2), c.arena.buf, out_wmma_sl.offset);
+        try report(out, "glimmer_attn_tiled_split_f16(m=24)", util.common.compareF16VsF64(got_wmma2, ref), 3.0e-3);
     }
 }
 
