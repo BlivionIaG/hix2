@@ -1731,7 +1731,7 @@ fn runPrefillChunkMulti(
                     try models[0].device.copyD2H(std.mem.sliceAsBytes(models[0].host_pred_rids[0..tk_usize]), workspaces[0].arena.buf, workspaces[0].pred_rids_s.offset);
                 }
                 const emod = models[0].layer_descs[ve.layer_idx].expert_mod;
-                const cap_slots = models[0].expert_pager.?.layerVramSlots(ve.layer_idx);
+                const cap_slots = decode.MegaModel.minLayerVramSlots(models[0..w], ve.layer_idx);
                 const uniq_n = decode.dedupU32ModInto(rids_host, emod, models[0].host_uniq_eids);
                 if (uniq_n <= cap_slots) {
                     var pred_uniq_n: usize = 0;
@@ -3648,7 +3648,7 @@ pub fn runRaggedStep48VisitTp(
             }
             const rids_host = try readRouterIdsHost(models[0], workspaces[0], 0, M_tot);
             const emod = models[0].layer_descs[ve.layer_idx].expert_mod;
-            const cap_slots = models[0].expert_pager.?.layerVramSlots(ve.layer_idx);
+            const cap_slots = decode.MegaModel.minLayerVramSlots(models[0..w], ve.layer_idx);
             const uniq_all = decode.dedupU32ModInto(rids_host, emod, models[0].host_uniq_eids);
             if (uniq_all <= cap_slots) {
                 for (0..w) |r| {

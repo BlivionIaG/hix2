@@ -359,7 +359,7 @@ pub fn computeInkling2RuntimeHeadroom(
     const swa_blk_bytes = kv_conv_pager.bytesPerBlock(kv_mode, nkv_local, mc.head_dim, kv_conv_pager.BLOCK_SIZE);
     const swa_per_seq = ((mc.sliding_window_size + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE) * swa_visits * swa_blk_bytes;
     const conv_and_ws_per_seq: usize = 6 * 1024 * 1024;
-    return 896 * @as(u64, 1024 * 1024) +
+    return 576 * @as(u64, 1024 * 1024) +
         vis_cells * 128 * 1024 +
         @as(u64, @intCast(max_active_seqs * (swa_per_seq + conv_and_ws_per_seq)));
 }
@@ -3516,7 +3516,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
                         cmn.max_active_seqs,
                         eng_ptr.prefill_chunk,
                         eng_ptr.m.host_embed,
-                        if (eng_ptr.m.expert_pager) |*ep| (if (ep.core.shared_vram_buf) |sb| sb.size / (1024 * 1024) else @as(usize, 0)) else @as(usize, 0),
+                        if (eng_ptr.m.expert_pager) |*ep| ep.vram_budget_mb else @as(usize, 0),
                         eng_ptr.enable_megakernel,
                         eng_ptr.m.mega_ctas,
                         active_spec,

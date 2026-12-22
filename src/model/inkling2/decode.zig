@@ -392,6 +392,14 @@ pub const MegaModel = struct {
         return self.host_wave_rids[0..rids_len];
     }
 
+    pub fn minLayerVramSlots(models: []const *MegaModel, layer_idx: usize) usize {
+        var cap = models[0].expert_pager.?.layerVramSlots(layer_idx);
+        for (models[1..]) |m| {
+            cap = @min(cap, m.expert_pager.?.layerVramSlots(layer_idx));
+        }
+        return cap;
+    }
+
     fn initExpertPagerHostScratch(self: *MegaModel, n_exp: usize) !void {
         const max_rids: usize = 2048 * @as(usize, cfg.num_experts_per_tok);
         self.host_rids = try self.allocator.alloc(u32, max_rids);
