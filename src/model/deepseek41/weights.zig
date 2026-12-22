@@ -287,6 +287,12 @@ fn reqTensor(dir: *SafetensorsDir, name: []const u8) !SafetensorsDir.LookupResul
     return (try dir.getTensor(name)) orelse return error.MissingTensor;
 }
 
+pub fn isUnsupportedPackPath(model_path: []const u8) bool {
+    return std.mem.endsWith(u8, model_path, ".hix2pack") or
+        std.mem.endsWith(u8, model_path, ".fitq") or
+        std.mem.endsWith(u8, model_path, ".gguf");
+}
+
 pub fn loadFromDir(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -297,6 +303,7 @@ pub fn loadFromDir(
     out_log: anytype,
 ) !DeepSeek41Weights {
     _ = io;
+    if (isUnsupportedPackPath(model_dir)) return error.UnsupportedPackFormat;
     var dir = try SafetensorsDir.open(allocator, model_dir);
     defer dir.deinit();
 
@@ -528,4 +535,11 @@ test "deepseek41 convertF32BytesToF16BytesAlloc converts FP32 norm weights clean
         try std.testing.expectApproxEqAbs(v, got, 1e-3);
     }
     try std.testing.expectError(error.LengthMismatch, convertF32BytesToF16BytesAlloc(allocator, "123"));
+}
+
+test "deepseek41 isUnsupportedPackPath rejects standalone pack/fitq/gguf paths" {
+    try std.testing.expect(isUnsupportedPackPath("/tmp/model.hix2pack"));
+    try std.testing.expect(isUnsupportedPackPath("/tmp/model.fitq"));
+    try std.testing.expect(isUnsupportedPackPath("/tmp/model.gguf"));
+    try std.testing.expect(!isUnsupportedPackPath("/tmp/DeepSeek-V4.1-Flash"));
 }

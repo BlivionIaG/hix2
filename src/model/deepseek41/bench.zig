@@ -25,6 +25,10 @@ pub fn runBench(
     allow_no_engram: bool,
     out: *std.Io.Writer,
 ) !void {
+    if (ds41_weights.isUnsupportedPackPath(model_dir)) {
+        try out.print("Error: deepseek41 requires a safetensors directory or HF repo (standalone .hix2pack/.fitq/.gguf inputs are not supported)\n", .{});
+        return error.UnsupportedPackFormat;
+    }
     ds41_runner.validateRunnerConfig(&mc, allow_no_engram) catch |err| {
         if (err == error.UnsupportedEngramLayers) {
             try out.print("Error: deepseek41 checkpoint sets engram_layer_mask=0x{x} (Engram layers unsupported in base Metal PR); pass --allow-no-engram to run body-only\n", .{mc.engram_layer_mask});

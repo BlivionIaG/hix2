@@ -1682,9 +1682,13 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
     try rejectMistral5OnlyServeOpts(c.no_vision, c.mtp_steps_explicit, out);
     const pfp = c.pack_file_path orelse {
-        try out.print("Error: deepseek41 serving requires --model <dir|repo|pack>\n", .{});
+        try out.print("Error: deepseek41 serving requires --model <dir|repo>\n", .{});
         return error.InvalidArgs;
     };
+    if (std.mem.endsWith(u8, pfp, ".hix2pack") or std.mem.endsWith(u8, pfp, ".fitq") or std.mem.endsWith(u8, pfp, ".gguf")) {
+        try out.print("Error: deepseek41 serving requires a safetensors directory or HF repo (standalone .hix2pack/.fitq/.gguf inputs are not supported)\n", .{});
+        return error.UnsupportedPackFormat;
+    }
     if (c.tp_world > 1) {
         try out.print("Error: deepseek41 currently supports 1 GPU only\n", .{});
         return error.InvalidArgs;

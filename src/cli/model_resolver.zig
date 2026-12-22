@@ -551,6 +551,7 @@ fn prepareDirPack(
         };
         cfg_fitq.quant_format = .fitq;
         cfg_fitq.quant_version = 1;
+        if (cfg_fitq.arch == .deepseek41) return error.UnsupportedPackFormat;
         var tok_fitq: ?[]u8 = if (opts.tokenizer_override) |t| try allocator.dupe(u8, t) else null;
         errdefer if (tok_fitq) |tp| allocator.free(tp);
         if (tok_fitq == null) {
@@ -721,6 +722,7 @@ pub fn resolveAndPrepareModel(
                     tok_path = try findTokenizerInDir(allocator, io, pdir);
                 }
             }
+            if (mc.arch == .deepseek41) return error.UnsupportedPackFormat;
             return .{
                 .allocator = allocator,
                 .pack_path = try allocator.dupe(u8, pf),
@@ -760,6 +762,7 @@ pub fn resolveAndPrepareModel(
             } else if (loadConfigFromPackPath(allocator, parsed.target)) |pm| {
                 mc = pm;
             }
+            if (mc.arch == .deepseek41) return error.UnsupportedPackFormat;
             return .{
                 .allocator = allocator,
                 .pack_path = try allocator.dupe(u8, parsed.target),
@@ -823,8 +826,11 @@ pub fn resolveAndPrepareModel(
                 try std.fmt.allocPrint(allocator, "{s}/model.hix2pack", .{snap_dir});
             defer allocator.free(pack_path);
 
-            if (!canOpenPack(allocator, pack_path)) {
-                if (meta.findPrebuiltHix2Pack()) |prebuilt| {
+            const hf_dir_cfg = try model_config.loadFromDir(allocator, io, snap_dir);
+            const is_ds41_hf = if (hf_dir_cfg) |hc| hc.arch == .deepseek41 else false;
+            if (is_ds41_hf and opts.pack_file_override != null) return error.UnsupportedPackFormat;
+            if (is_ds41_hf or !canOpenPack(allocator, pack_path)) {
+                if (if (!is_ds41_hf) meta.findPrebuiltHix2Pack() else null) |prebuilt| {
                     try out.print("[hf] downloading prebuilt pack '{s}'...\n", .{prebuilt.rfilename});
                     try out.flush();
                     try hf_hub.downloadRepoFile(allocator, io, meta.repo_id, meta.sha, prebuilt, pack_path, token, endpoint, out);
@@ -860,14 +866,18 @@ pub fn resolveAndPrepareModel(
                         }
                     } else if (single_name_opt) |single_name| {
                         _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, single_name, token, endpoint, out);
-                    } else if (try meta.findUniqueFitq()) |fitq_info| {
-                        try out.print("[hf] downloading FITQ checkpoint '{s}'...\n", .{fitq_info.rfilename});
-                        try out.flush();
-                        _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, fitq_info.rfilename, token, endpoint, out);
-                        for ([_][]const u8{ "tokenizer_config.json", "tokenizer.json", "tekken.json" }) |tf| {
-                            if (meta.findFile(tf) != null) {
-                                _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, tf, token, endpoint, out);
+                    } else if (!is_ds41_hf) {
+                        if (try meta.findUniqueFitq()) |fitq_info| {
+                            try out.print("[hf] downloading FITQ checkpoint '{s}'...\n", .{fitq_info.rfilename});
+                            try out.flush();
+                            _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, fitq_info.rfilename, token, endpoint, out);
+                            for ([_][]const u8{ "tokenizer_config.json", "tokenizer.json", "tekken.json" }) |tf| {
+                                if (meta.findFile(tf) != null) {
+                                    _ = try ensureDownloadedRepoFile(allocator, io, &meta, snap_dir, tf, token, endpoint, out);
+                                }
                             }
+                        } else {
+                            return error.MissingModelWeights;
                         }
                     } else {
                         return error.MissingModelWeights;
