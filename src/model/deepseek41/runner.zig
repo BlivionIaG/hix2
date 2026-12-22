@@ -201,7 +201,9 @@ const DecodeParityGraph = struct {
 
     fn deinit(self: *DecodeParityGraph, allocator: std.mem.Allocator) void {
         if (self.graph) |*g| g.deinit();
+        self.graph = null;
         self.patches.deinit(allocator);
+        self.patches = std.ArrayList(DecodePatch).empty;
     }
 };
 
@@ -2435,4 +2437,16 @@ test "deepseek41 validateEngramSupport validates Engram geometry cleanly" {
     mc.shared_expert_intermediate_size = 16384;
     const sh16_scratch = Runner.estimateScratchBytes(&mc, .{ .max_seq_len = 4096, .max_chunk = 16, .nax_row_chunk = 5120 });
     try std.testing.expect(sh16_scratch - sh8_scratch >= 8192 * 5120);
+}
+
+test "deepseek41 DecodeParityGraph deinit resets graph and patches for slot reuse" {
+    const allocator = std.testing.allocator;
+    var pg = DecodeParityGraph{};
+    try pg.patches.append(allocator, .{ .ka_off = 4, .kind = .rope_pos });
+    pg.deinit(allocator);
+    try std.testing.expect(pg.graph == null);
+    try std.testing.expectEqual(@as(usize, 0), pg.patches.items.len);
+    try pg.patches.append(allocator, .{ .ka_off = 8, .kind = .idx_score_nax, .m_tokens = 6 });
+    pg.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), pg.patches.items.len);
 }
