@@ -1058,7 +1058,7 @@ test "model_resolver validates Inkling-2-Mini config via model_config" {
     try std.testing.expectEqual(@as(u32, 200058), info.vocab_size);
 }
 
-test "DeepSeek pack-only config rejects automatic runtime preparation" {
+test "DeepSeek config resolves directory directly without pre-packing" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1071,7 +1071,10 @@ test "DeepSeek pack-only config rejects automatic runtime preparation" {
     });
     var out: [512]u8 = undefined;
     var writer = std.Io.Writer.fixed(&out);
-    try std.testing.expectError(error.UnsupportedModelArchitecture, prepareDirPack(allocator, io, path, .{}, "deepseek", &writer));
+    var resolved = try prepareDirPack(allocator, io, path, .{}, "deepseek", &writer);
+    defer resolved.deinit();
+    try std.testing.expectEqual(model_config.ModelArch.deepseek41, resolved.config.arch);
+    try std.testing.expectEqualStrings(path, resolved.pack_path);
 }
 
 test "extractWeightMapFiles deduplicates safetensors shard filenames" {
