@@ -26,6 +26,7 @@ const glimmer_types = @import("../model/glimmer/types.zig");
 const glimmer_weights = @import("../model/glimmer/weights.zig");
 const glimmer_engine = @import("../model/glimmer/engine.zig");
 const ds41_engine = @import("../model/deepseek41/engine.zig");
+const modernbert_engine = @import("../model/modernbert/engine.zig");
 const df_weights = @import("../loader/dflash2_weights.zig");
 const qwen4_runner = @import("../model/qwen4/runner.zig");
 const qwen4_types = @import("../model/qwen4/types.zig");
@@ -674,6 +675,7 @@ pub const CommonServeOpts = struct {
     moe_topk: ?u32 = null,
     moe_token_alpha: model_config.MoeTokenAlphaMode = .auto,
     moe_token_alpha_explicit: bool = false,
+    cpu_threads: usize = 0,
 };
 
 pub const AutotuneCliOpts = cli_args.AutotuneCliOpts;
@@ -2317,6 +2319,67 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
                 );
                 try writeAutotuneBannerInfo(at, w);
                 try w.writeAll("\n");
+            }
+        }.log,
+        out,
+    );
+}
+
+const ModernBertServeHandle = struct {
+    eng: *modernbert_engine.ModernBertEngine,
+
+    pub fn setEosTokens(_: *@This(), _: []const u32) void {}
+
+    pub fn backend(self: *@This()) backend_mod.EngineBackend {
+        return backend_mod.EngineBackend.fromSpotlightEncoder(modernbert_engine.ModernBertEngine, self.eng);
+    }
+};
+
+pub fn runModernBertServe(opts: CommonServeOpts, out: anytype) !void {
+    try rejectMistral5OnlyServeOpts(opts.no_vision, opts.mtp_steps_explicit, out);
+    try rejectQwen4OnlyServeOpts(opts.steer_file, opts.moe_topk, opts.moe_token_alpha_explicit, out);
+    const pfp = opts.pack_file_path orelse {
+        try out.print("Error: modernbert serving requires --model <dir|repo>\n", .{});
+        return error.InvalidArgs;
+    };
+
+    const owned_tok_path: ?[]u8 = if (opts.tokenizer_path == null)
+        try std.fmt.allocPrint(opts.allocator, "{s}/tokenizer.json", .{std.mem.trimEnd(u8, pfp, "/")})
+    else
+        null;
+    defer if (owned_tok_path) |p| opts.allocator.free(p);
+    const tok_path = opts.tokenizer_path orelse owned_tok_path.?;
+
+    var tok = try tokenizer.BpeTokenizer.loadFromFile(opts.allocator, tok_path);
+    defer tok.deinit();
+
+    var eng = try modernbert_engine.ModernBertEngine.loadFromDir(opts.allocator, pfp, &tok, .{
+        .num_threads = opts.cpu_threads,
+    });
+    defer eng.deinit();
+
+    var handle = ModernBertServeHandle{ .eng = &eng };
+    try serveHttpWithModel(
+        opts,
+        &handle,
+        &tok,
+        0,
+        null,
+        struct {
+            fn log(cmn: CommonServeOpts, h: *ModernBertServeHandle, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
+                _ = at;
+                try w.print(
+                    "[hix2-serve] arch=modernbert model={s} hidden={d} layers={d} heads={d} max_seq_len={d} local_attn={d} global_every={d} backend=cpu_simd\n",
+                    .{
+                        cmn.served_model_name,
+                        h.eng.cfg.hidden_size,
+                        h.eng.cfg.num_hidden_layers,
+                        h.eng.cfg.num_attention_heads,
+                        h.eng.cfg.max_position_embeddings,
+                        h.eng.cfg.local_attention,
+                        h.eng.cfg.global_attn_every_n_layers,
+                    },
+                );
             }
         }.log,
         out,

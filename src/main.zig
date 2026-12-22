@@ -210,6 +210,7 @@ fn makeCommonServeOpts(
         .moe_topk = cli.moe_topk,
         .moe_token_alpha = cli.moe_token_alpha,
         .moe_token_alpha_explicit = cli.moe_token_alpha_explicit,
+        .cpu_threads = cli.cpu_threads,
     };
 }
 
@@ -379,7 +380,8 @@ pub fn main(init: std.process.Init) !void {
     const is_mistral5_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .mistral5;
     const is_glimmer_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .muse_glimmer;
     const is_deepseek41_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .deepseek41;
-    const need_inkling2_serve = (cli.run_test_server or cli.isServe()) and !is_qwen4_serve and !is_lfm3_serve and !is_mistral5_serve and !is_glimmer_serve and !is_deepseek41_serve;
+    const is_modernbert_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .modernbert;
+    const need_inkling2_serve = (cli.run_test_server or cli.isServe()) and !is_qwen4_serve and !is_lfm3_serve and !is_mistral5_serve and !is_glimmer_serve and !is_deepseek41_serve and !is_modernbert_serve;
     if ((cli.run_test_server or cli.isServe()) and !is_mistral5_serve) {
         const reject_no_vision = cli.no_vision and is_glimmer_serve;
         try cli_serve.rejectMistral5OnlyServeOpts(reject_no_vision, cli.mtp_steps_explicit, out);
@@ -416,9 +418,11 @@ pub fn main(init: std.process.Init) !void {
         return error.InvalidArgs;
     }
 
+    const eff_backend_kind: hal.BackendKind = if (is_modernbert_serve and !cli.run_smoke and cli.backend_kind == .kfd_aql) .cpu else cli.backend_kind;
+
     var cpu_dev_opt: ?*cpu_hal.CpuHal = null;
     var metal_dev_opt: ?*metal_hal.MetalHal = null;
-    const device = switch (cli.backend_kind) {
+    const device = switch (eff_backend_kind) {
         .kfd_aql => blk_kfd: {
             if (comptime builtin.os.tag != .linux) return error.UnsupportedBackend;
             const kd = try kfd_aql.KfdAql.createWithArch(allocator, cli.gpu_arch_opt);
@@ -455,7 +459,7 @@ pub fn main(init: std.process.Init) !void {
         if (topo.num_gpus == 1) {
             if (metal_dev_opt) |md| {
                 try out.print("[hix2-smoke] backend={s} arch={s} name=\"{s}\" plugin=\"{s}\" cores={d} family={s} metal4={} tensor_ops={} nax={} vram={d:.1}GiB\n", .{
-                    @tagName(cli.backend_kind),
+                    @tagName(eff_backend_kind),
                     active_arch,
                     md.deviceName(),
                     md.archName(),
@@ -468,7 +472,7 @@ pub fn main(init: std.process.Init) !void {
                 });
             } else {
                 try out.print("[hix2-smoke] backend={s} arch={s} gpu={d} gpu_id={d} drm=renderD{d} simd={d}\n", .{
-                    @tagName(cli.backend_kind),
+                    @tagName(eff_backend_kind),
                     active_arch,
                     cli.gpu_idx,
                     topo.gpus[0].gpu_id,
@@ -477,7 +481,7 @@ pub fn main(init: std.process.Init) !void {
                 });
             }
         } else {
-            try out.print("[hix2-smoke] backend={s} arch={s} tp={d} gpus=", .{ @tagName(cli.backend_kind), active_arch, topo.num_gpus });
+            try out.print("[hix2-smoke] backend={s} arch={s} tp={d} gpus=", .{ @tagName(eff_backend_kind), active_arch, topo.num_gpus });
             for (0..topo.num_gpus) |r| {
                 try out.print("{d}(id={d},bus=0x{x}){s}", .{
                     gpu_list[r],
@@ -489,7 +493,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    if (cli.backend_kind == .kfd_aql or cli.backend_kind == .cpu) {
+    if (eff_backend_kind == .kfd_aql or eff_backend_kind == .cpu) {
         const zero_rocm = try cli_suites.checkNoRocmLoaded(io, allocator);
         try out.print("[hix2-smoke] zero_rocm_maps={}\n", .{zero_rocm});
         if (!zero_rocm) return error.RocmLeak;
@@ -911,6 +915,17 @@ pub fn main(init: std.process.Init) !void {
         }, out);
     }
 
+    if (is_modernbert_serve) {
+        if (cli.moe_prefill_act != null) {
+            try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
+            return error.InvalidArgs;
+        }
+        try cli_serve.runModernBertServe(
+            makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
+            out,
+        );
+    }
+
     if (is_qwen4_serve) {
         if (cli.moe_prefill_act != null) {
             try out.print("Error: --moe-act is only supported on Inkling-2-Mini serving\n", .{});
@@ -1209,6 +1224,7 @@ test {
     _ = @import("model/deepseek41/runner.zig");
     _ = @import("model/deepseek41/engine.zig");
     _ = deepseek41_test;
+    _ = @import("model/modernbert/test.zig");
     _ = cli_args;
     _ = cli_suites;
     _ = cli_serve;
