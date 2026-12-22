@@ -131,7 +131,7 @@ pub const MtpWeights = struct {
         const n_experts = ds41_cfg.dsparkExperts(mc);
         const top_k = ds41_cfg.dsparkTopK(mc);
         const block_size = @min(ds41_cfg.dsparkBlockSize(mc), @as(u32, MAX_DRAFT_BLOCK));
-        const n_taps: u32 = @max(@as(u32, mc.dspark_target_layer_ids_len), 1);
+        const n_taps: u32 = try validateDsparkTargets(mc);
         const markov_rank = if (mc.mtp_markov_rank > 0) mc.mtp_markov_rank else 256;
 
         var nb: [256]u8 = undefined;
@@ -156,6 +156,7 @@ pub const MtpWeights = struct {
         errdefer globals_arena.deinit(device);
 
         const main_proj = try uploadMxfp8Matrix(device, &globals_arena, dir, "mtp.0.main_proj");
+        if (main_proj.k_cols != n_taps * mc.hidden_size) return error.InvalidWeightShape;
         const main_norm = try uploadRawF16OrBf16(device, &globals_arena, (try dir.getTensor("mtp.0.main_norm.weight")).?);
         const final_norm = try uploadNormF16OrBf16(allocator, device, &globals_arena, final_norm_res);
 
@@ -1494,6 +1495,31 @@ pub fn dsparkMarkovLogitBiasF64(
         for (0..rank) |r| acc += emb[r] * wr[r];
         logits_io[v] += acc;
     }
+}
+
+pub fn validateDsparkTargets(mc: *const model_config.ModelConfig) !u32 {
+    if (mc.dspark_target_layer_ids_len == 0) return error.MissingDsparkTargetLayers;
+    for (mc.dspark_target_layer_ids[0..mc.dspark_target_layer_ids_len]) |lid| {
+        if (lid >= mc.num_hidden_layers) return error.InvalidDsparkTargetLayer;
+    }
+    return @intCast(mc.dspark_target_layer_ids_len);
+}
+
+test "deepseek41 validateDsparkTargets rejects empty or out-of-range tap target layers" {
+    var mc = model_config.ModelConfig{};
+    mc.num_hidden_layers = 40;
+    mc.dspark_target_layer_ids_len = 0;
+    try std.testing.expectError(error.MissingDsparkTargetLayers, validateDsparkTargets(&mc));
+
+    mc.dspark_target_layer_ids_len = 1;
+    mc.dspark_target_layer_ids[0] = 40;
+    try std.testing.expectError(error.InvalidDsparkTargetLayer, validateDsparkTargets(&mc));
+
+    mc.dspark_target_layer_ids_len = 3;
+    mc.dspark_target_layer_ids[0] = 37;
+    mc.dspark_target_layer_ids[1] = 38;
+    mc.dspark_target_layer_ids[2] = 39;
+    try std.testing.expectEqual(@as(u32, 3), try validateDsparkTargets(&mc));
 }
 
 test "deepseek41 MtpWeights.hasMtpInDir checks safely without opening shards" {
