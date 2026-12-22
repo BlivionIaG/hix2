@@ -154,6 +154,7 @@ pub const LayerWeights = struct {
     w3_descs_va: u64,
     w2_descs_va: u64,
     moe_has_blk_scales: bool = false,
+    moe_has_cb3: bool = false,
     moe_is_mxfp: bool = false,
     moe_is_mxfp4: bool = true,
     moe_resident: bool = true,
@@ -1331,6 +1332,7 @@ pub fn loadFromDirWithOptions(
         var w3_descs_va: u64 = 0;
         var w2_descs_va: u64 = 0;
         var layer_moe_has_blk_scales = false;
+        var layer_moe_has_cb3 = false;
         var experts_w1_q_va: u64 = 0;
         var experts_w1_sc_va: u64 = 0;
         var experts_w3_q_va: u64 = 0;
@@ -1359,6 +1361,7 @@ pub fn loadFromDirWithOptions(
                 w3_descs[ei] = w3;
                 w2_descs[ei] = w2;
                 if (w1.blk_k != 0 or w3.blk_k != 0 or w2.blk_k != 0) layer_moe_has_blk_scales = true;
+                if (((w1.flags | w3.flags | w2.flags) & abi.HIX2_HI2V6_FLAG_HAS_CB3) != 0) layer_moe_has_cb3 = true;
             }
             w1_descs_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(w1_descs), 256)).va;
             w3_descs_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(w3_descs), 256)).va;
@@ -1486,6 +1489,7 @@ pub fn loadFromDirWithOptions(
             .w3_descs_va = w3_descs_va,
             .w2_descs_va = w2_descs_va,
             .moe_has_blk_scales = layer_moe_has_blk_scales,
+            .moe_has_cb3 = layer_moe_has_cb3,
             .moe_is_mxfp = is_mxfp_ckpt,
             .moe_is_mxfp4 = moe_is_mxfp4,
             .moe_resident = is_moe_resident,

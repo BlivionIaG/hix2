@@ -103,7 +103,8 @@ static inline int hix2_v6_clamp_i8(int v) {
 }
 
 static inline uint32_t hix2_metal_alignbit(uint32_t hi, uint32_t lo, uint32_t sh) {
-    return static_cast<uint32_t>(((static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo)) >> (sh & 31u));
+    const uint32_t s = sh & 31u;
+    return (s == 0u) ? lo : ((lo >> s) | (hi << (32u - s)));
 }
 
 static inline uint32_t hix2_metal_v_perm_lut(uint32_t hi, uint32_t lo, uint32_t sel) {
@@ -123,18 +124,10 @@ constant uint8_t kHix2V6P3B_u8[8] = { 43u, 53u, 59u, 63u, 65u, 69u, 75u, 85u };
 
 static inline uint32_t hix2_v6_decode_p3_f1_k(uint32_t x_win, uint32_t fw1, uint32_t k, uint32_t delta) {
     const uint32_t a = hix2_v6_umul24(x_win, k);
-    constexpr uint64_t p3a_pack = 0x66544A433D362C1AULL;
-    constexpr uint64_t p3b_pack = 0x554B45413F3B352BULL;
-    const uint32_t va =
-        (static_cast<uint32_t>((p3a_pack >> ((a >> 2) & 0x38u)) & 0xFFu)) |
-        (static_cast<uint32_t>((p3a_pack >> ((a >> 10) & 0x38u)) & 0xFFu) << 8) |
-        (static_cast<uint32_t>((p3a_pack >> ((a >> 18) & 0x38u)) & 0xFFu) << 16) |
-        (static_cast<uint32_t>((p3a_pack >> ((a >> 26) & 0x38u)) & 0xFFu) << 24);
-    const uint32_t vb =
-        (static_cast<uint32_t>((p3b_pack >> ((a << 2) & 0x38u)) & 0xFFu)) |
-        (static_cast<uint32_t>((p3b_pack >> ((a >> 6) & 0x38u)) & 0xFFu) << 8) |
-        (static_cast<uint32_t>((p3b_pack >> ((a >> 14) & 0x38u)) & 0xFFu) << 16) |
-        (static_cast<uint32_t>((p3b_pack >> ((a >> 22) & 0x38u)) & 0xFFu) << 24);
+    const uint32_t ia = (a >> 5) & 0x07070707u;
+    const uint32_t ib = (a >> 1) & 0x07070707u;
+    const uint32_t va = hix2_metal_v_perm_lut(0x66544A43u, 0x3D362C1Au, ia);
+    const uint32_t vb = hix2_metal_v_perm_lut(0x554B4541u, 0x3F3B352Bu, ib);
     const uint32_t sub_tot = (128u + delta) * 0x01010101u;
     const uint32_t hi_t = va + vb + fw1 * (2u * delta);
     return ((hi_t + 0x80808080u) - sub_tot) ^ 0x80808080u;
@@ -357,6 +350,122 @@ static inline void hix2_v6_extract_ksc7_pair(
         : ((sb0 == 1u) ? wa : (wa >> 1));
     x0 = (w31 >> 7) & 0xFFFFFFu;
     x1 = w31 & 0xFFFFFFu;
+}
+
+static inline void hix2_v6_init_p3_lds(uint32_t tid, threadgroup uint8_t* s_p3) {
+    if (tid < 128u) {
+        const uint32_t ia = (tid >> 4) & 7u;
+        const uint32_t ib = tid & 7u;
+        s_p3[tid] = static_cast<uint8_t>(kHix2V6P3A_u8[ia] + kHix2V6P3B_u8[ib]);
+    }
+}
+
+static inline uint32_t hix2_v6_decode_p3_f1_k_lds(
+    uint32_t x_win,
+    uint32_t fw1,
+    uint32_t k,
+    uint32_t delta,
+    threadgroup const uint8_t* s_p3) {
+    const uint32_t a = hix2_v6_umul24(x_win, k);
+    const uint32_t idx = (a >> 1) & 0x77777777u;
+    const uint32_t vsum =
+        static_cast<uint32_t>(s_p3[idx & 0x77u]) |
+        (static_cast<uint32_t>(s_p3[(idx >> 8) & 0x77u]) << 8) |
+        (static_cast<uint32_t>(s_p3[(idx >> 16) & 0x77u]) << 16) |
+        (static_cast<uint32_t>(s_p3[(idx >> 24) & 0x77u]) << 24);
+    return ((vsum + fw1 * (2u * delta)) - delta * 0x01010101u) ^ 0x80808080u;
+}
+
+static inline void hix2_v6_decode_tile_dsv41_w32(
+    device const Hix2Hi2V6Desc* desc,
+    device const uint32_t* tile_ptr,
+    uint64_t stride,
+    int cid,
+    uint32_t ln,
+    thread uint32_t& q0_out,
+    thread uint32_t& q1_out) {
+    if (cid == 23) {
+        q0_out = tile_ptr[uint64_t(2u * ln) * stride];
+        q1_out = tile_ptr[uint64_t(2u * ln + 1u) * stride];
+        return;
+    }
+    const Hix2V6CodeMeta meta = hix2_v6_code_meta(cid);
+    const uint32_t w_lo = (ln < static_cast<uint32_t>(meta.n_words)) ? tile_ptr[uint64_t(ln) * stride] : 0u;
+    const uint32_t ks = static_cast<uint32_t>(meta.ks_c);
+    const int wc = (64 * meta.ks_c + 31) >> 5;
+    int s0 = static_cast<int>((2u * ln + 1u) * ks) - 24;
+    if (s0 < 0) s0 += 64 * meta.ks_c;
+    const uint32_t wi0 = static_cast<uint32_t>(s0 >> 5);
+    const uint32_t sb0 = static_cast<uint32_t>(s0 & 31);
+    const uint32_t wi1 = (wi0 + 1u < static_cast<uint32_t>(wc)) ? (wi0 + 1u) : 0u;
+    const uint64_t pair = (static_cast<uint64_t>(hix2_v6_shfl_u32(w_lo, wi0)) << 32) |
+                          static_cast<uint64_t>(hix2_v6_shfl_u32(w_lo, wi1));
+    const uint32_t x0 = static_cast<uint32_t>(pair >> (40u - sb0)) & 0xFFFFFFu;
+    const uint32_t x1 = static_cast<uint32_t>(pair >> (40u - ks - sb0)) & 0xFFFFFFu;
+    uint32_t fw0 = 0u, fw1 = 0u;
+    if (meta.f_bits != 0) {
+        const uint32_t f_raw = hix2_v6_shfl_u32(w_lo, static_cast<uint32_t>(wc) + (ln >> 2));
+        const uint32_t fsb = (ln & 3u) * 2u;
+        fw0 = (f_raw >> fsb) & 0x01010101u;
+        fw1 = (f_raw >> (fsb + 1u)) & 0x01010101u;
+    }
+    const uint32_t h = ln & 1u;
+    const uint32_t k0 = kHix2V6U24K0[h ? 2u : 0u];
+    const uint32_t k1 = kHix2V6U24K0[h ? 3u : 1u];
+    const uint32_t dl = static_cast<uint32_t>(meta.delta);
+    if (meta.fam == 3) {
+        q0_out = hix2_v6_decode_p3_f1_k(x0, fw0, k0, dl);
+        q1_out = hix2_v6_decode_p3_f1_k(x1, fw1, k1, dl);
+    } else {
+        q0_out = hix2_v6_decode_tri_f1_k(x0, fw0, k0, dl);
+        q1_out = hix2_v6_decode_tri_f1_k(x1, fw1, k1, dl);
+    }
+}
+
+static inline void hix2_v6_decode_tile_dsv41_w32_lds(
+    device const uint32_t* tile_ptr,
+    uint64_t stride,
+    int cid,
+    uint32_t ln,
+    threadgroup const uint8_t* s_p3,
+    thread uint32_t& q0_out,
+    thread uint32_t& q1_out) {
+    if (cid == 23) {
+        q0_out = tile_ptr[uint64_t(2u * ln) * stride];
+        q1_out = tile_ptr[uint64_t(2u * ln + 1u) * stride];
+        return;
+    }
+    const Hix2V6CodeMeta meta = hix2_v6_code_meta(cid);
+    const uint32_t w_lo = (ln < static_cast<uint32_t>(meta.n_words)) ? tile_ptr[uint64_t(ln) * stride] : 0u;
+    const uint32_t ks = static_cast<uint32_t>(meta.ks_c);
+    const int wc = (64 * meta.ks_c + 31) >> 5;
+    int s0 = static_cast<int>((2u * ln + 1u) * ks) - 24;
+    if (s0 < 0) s0 += 64 * meta.ks_c;
+    const uint32_t wi0 = static_cast<uint32_t>(s0 >> 5);
+    const uint32_t sb0 = static_cast<uint32_t>(s0 & 31);
+    const uint32_t wi1 = (wi0 + 1u < static_cast<uint32_t>(wc)) ? (wi0 + 1u) : 0u;
+    const uint64_t pair = (static_cast<uint64_t>(hix2_v6_shfl_u32(w_lo, wi0)) << 32) |
+                          static_cast<uint64_t>(hix2_v6_shfl_u32(w_lo, wi1));
+    const uint32_t x0 = static_cast<uint32_t>(pair >> (40u - sb0)) & 0xFFFFFFu;
+    const uint32_t x1 = static_cast<uint32_t>(pair >> (40u - ks - sb0)) & 0xFFFFFFu;
+    uint32_t fw0 = 0u, fw1 = 0u;
+    if (meta.f_bits != 0) {
+        const uint32_t f_raw = hix2_v6_shfl_u32(w_lo, static_cast<uint32_t>(wc) + (ln >> 2));
+        const uint32_t fsb = (ln & 3u) * 2u;
+        fw0 = (f_raw >> fsb) & 0x01010101u;
+        fw1 = (f_raw >> (fsb + 1u)) & 0x01010101u;
+    }
+    const uint32_t h = ln & 1u;
+    const uint32_t k0 = kHix2V6U24K0[h ? 2u : 0u];
+    const uint32_t k1 = kHix2V6U24K0[h ? 3u : 1u];
+    const uint32_t dl = static_cast<uint32_t>(meta.delta);
+    if (meta.fam == 3) {
+        q0_out = hix2_v6_decode_p3_f1_k_lds(x0, fw0, k0, dl, s_p3);
+        q1_out = hix2_v6_decode_p3_f1_k_lds(x1, fw1, k1, dl, s_p3);
+    } else {
+        q0_out = hix2_v6_decode_tri_f1_k(x0, fw0, k0, dl);
+        q1_out = hix2_v6_decode_tri_f1_k(x1, fw1, k1, dl);
+    }
 }
 
 // Wave32-cooperative 16x16 tile decoder supporting both AoS (stride==1) and SoA (stride==n_kt).

@@ -538,6 +538,425 @@ kernel void hix2_v6_gemv_a8_sk16(
         }
     }
 }
+// DSV41-specialized compact decode GEMV (cids {1,2,5,6,17,23,33,38}, low register pressure).
+// Grid: (ceil(R/16), m_tokens, 1), Block: (512, 1, 1)
+kernel void hix2_v6_gemv_a8_dsv41_sk16(
+    constant Hix2V5GemvA8Args& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t rt = gid.x;
+    const uint32_t m_idx = gid.y;
+    if (m_idx >= a.m_tokens) return;
+
+    uint32_t eid = 0u;
+    if (a.router_ids_va != 0ull) {
+        const uint32_t raw_eid = reinterpret_cast<device const uint32_t*>(a.router_ids_va)[m_idx];
+        if (raw_eid == HIX2_MOE_SKIP_EID) return;
+        eid = raw_eid % a.expert_mod;
+    } else if (a.expert_mod > 1u) {
+        eid = m_idx % a.expert_mod;
+    }
+
+    device const Hix2Hi2V6Desc* desc = &reinterpret_cast<device const Hix2Hi2V6Desc*>(a.desc_va)[eid];
+    const uint32_t R = desc->r_total;
+    const uint32_t K = desc->k_cols;
+    if (rt * 16u >= R) return;
+
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row_in_tile = lane >> 1;
+    const uint32_t half_in_row = lane & 1u;
+    const uint32_t r_abs = rt * 16u + row_in_tile;
+
+    const uint32_t xrow = (a.x_src_div > 1u) ? (m_idx / a.x_src_div) : m_idx;
+    device const uint32_t* x_u32 = reinterpret_cast<device const uint32_t*>(
+        reinterpret_cast<device const int8_t*>(a.x_i8_va) + uint64_t(xrow) * K);
+    const float x_sc = reinterpret_cast<device const float*>(a.x_sc_va)[xrow];
+
+    const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
+    const bool apply_rs = (desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u;
+    const bool has_blk = (desc->blk_scale_va != 0ull) && (desc->blk_k > 0u);
+    const uint32_t n_kt = K >> 4;
+    const uint32_t tiles_per_blk = has_blk ? (desc->blk_k >> 4) : 0u;
+    const uint32_t n_blk = has_blk ? (K / desc->blk_k) : 0u;
+
+    device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
+    device const uint32_t* tile_off = reinterpret_cast<device const uint32_t*>(desc->tile_off_va);
+    device const uint8_t* tile_cid = reinterpret_cast<device const uint8_t*>(desc->tile_cid_va);
+    device const uint16_t* blk_sc = reinterpret_cast<device const uint16_t*>(desc->blk_scale_va);
+
+    threadgroup uint8_t s_p3[128];
+    threadgroup float s_acc[16][16];
+    hix2_v6_init_p3_lds(tid, s_p3);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float f_acc = 0.0f;
+    int32_t blk_acc = 0;
+
+    for (uint32_t kt = wave; kt < n_kt; kt += 16u) {
+        const uint2 x01 = *reinterpret_cast<device const uint2*>(x_u32 + kt * 4u + half_in_row * 2u);
+        const uint32_t tile_idx = rt * n_kt + kt;
+        const int cid = is_soa ? desc->uniform_cid : static_cast<int>(tile_cid[tile_idx]);
+        device const uint32_t* tile_ptr = is_soa
+            ? (codes + (uint64_t(rt) * desc->n_words) * n_kt + kt)
+            : (codes + tile_off[tile_idx]);
+        const uint64_t stride = is_soa ? uint64_t(n_kt) : 1ull;
+
+        uint32_t q0 = 0u, q1 = 0u;
+        hix2_v6_decode_tile_dsv41_w32_lds(tile_ptr, stride, cid, lane, s_p3, q0, q1);
+        int32_t d = hix2_dot_i8x4_s16(q0, x01.x, 0);
+        d = hix2_dot_i8x4_s16(q1, x01.y, d);
+        if (has_blk) {
+            const uint32_t blk_idx = kt / tiles_per_blk;
+            const float bs = hix2_h_bits2f(blk_sc[uint64_t(r_abs) * n_blk + blk_idx]);
+            f_acc = fma(float(d), bs, f_acc);
+        } else {
+            blk_acc += d;
+        }
+    }
+
+    const float wave_val = has_blk ? f_acc : float(blk_acc);
+    const float pair_sum = wave_val + simd_shuffle_xor(wave_val, 1u);
+    if (half_in_row == 0u) s_acc[wave][row_in_tile] = pair_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 16u) {
+        const uint32_t out_r = rt * 16u + tid;
+        if (out_r < R) {
+            const float rs = apply_rs ? reinterpret_cast<device const float*>(desc->row_scale_va)[out_r] : 1.0f;
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 16u; ++w) sum += s_acc[w][tid];
+            const float y = sum * x_sc * rs;
+            const uint64_t out_idx = uint64_t(m_idx) * a.out_stride + out_r;
+            if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[out_idx] = y;
+            else reinterpret_cast<device uint16_t*>(a.out_va)[out_idx] = hix2_f2h_bits(y);
+        }
+    }
+}
+
+// DSV41-specialized 8-SIMDgroup multi-tile (2x rt per TG) compact decode GEMV (Grid: (ceil(R/32), m, 1), Block: (256, 1, 1))
+kernel void hix2_v6_gemv_a8_dsv41_sk8_r2(
+    constant Hix2V5GemvA8Args& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t rt0 = gid.x * 2u;
+    const uint32_t m_idx = gid.y;
+    if (m_idx >= a.m_tokens) return;
+
+    uint32_t eid = 0u;
+    if (a.router_ids_va != 0ull) {
+        const uint32_t raw_eid = reinterpret_cast<device const uint32_t*>(a.router_ids_va)[m_idx];
+        if (raw_eid == HIX2_MOE_SKIP_EID) return;
+        eid = raw_eid % a.expert_mod;
+    } else if (a.expert_mod > 1u) {
+        eid = m_idx % a.expert_mod;
+    }
+
+    device const Hix2Hi2V6Desc* desc = &reinterpret_cast<device const Hix2Hi2V6Desc*>(a.desc_va)[eid];
+    const uint32_t R = desc->r_total;
+    const uint32_t K = desc->k_cols;
+    if (rt0 * 16u >= R) return;
+    const bool has_r1 = ((rt0 + 1u) * 16u < R);
+
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row_in_tile = lane >> 1;
+    const uint32_t half_in_row = lane & 1u;
+
+    const uint32_t xrow = (a.x_src_div > 1u) ? (m_idx / a.x_src_div) : m_idx;
+    device const uint32_t* x_u32 = reinterpret_cast<device const uint32_t*>(
+        reinterpret_cast<device const int8_t*>(a.x_i8_va) + uint64_t(xrow) * K);
+    const float x_sc = reinterpret_cast<device const float*>(a.x_sc_va)[xrow];
+
+    const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
+    const bool apply_rs = (desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u;
+    const bool has_blk = (desc->blk_scale_va != 0ull) && (desc->blk_k > 0u);
+    const uint32_t n_kt = K >> 4;
+    const uint32_t tiles_per_blk = has_blk ? (desc->blk_k >> 4) : 0u;
+    const uint32_t n_blk = has_blk ? (K / desc->blk_k) : 0u;
+
+    device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
+    device const uint32_t* tile_off = reinterpret_cast<device const uint32_t*>(desc->tile_off_va);
+    device const uint8_t* tile_cid = reinterpret_cast<device const uint8_t*>(desc->tile_cid_va);
+    device const uint16_t* blk_sc = reinterpret_cast<device const uint16_t*>(desc->blk_scale_va);
+
+    threadgroup float s_acc[8][32];
+    float f_acc0 = 0.0f, f_acc1 = 0.0f;
+    int32_t blk_acc0 = 0, blk_acc1 = 0;
+
+    for (uint32_t kt = wave; kt < n_kt; kt += 8u) {
+        const uint2 x01 = *reinterpret_cast<device const uint2*>(x_u32 + kt * 4u + half_in_row * 2u);
+        {
+            const uint32_t tile_idx = rt0 * n_kt + kt;
+            const int cid = is_soa ? desc->uniform_cid : static_cast<int>(tile_cid[tile_idx]);
+            device const uint32_t* tile_ptr = is_soa
+                ? (codes + (uint64_t(rt0) * desc->n_words) * n_kt + kt)
+                : (codes + tile_off[tile_idx]);
+            const uint64_t stride = is_soa ? uint64_t(n_kt) : 1ull;
+            uint32_t q0 = 0u, q1 = 0u;
+            hix2_v6_decode_tile_dsv41_w32(desc, tile_ptr, stride, cid, lane, q0, q1);
+            int32_t d = hix2_dot_i8x4(q0, x01.x, 0);
+            d = hix2_dot_i8x4(q1, x01.y, d);
+            if (has_blk) {
+                const float bs = hix2_h_bits2f(blk_sc[uint64_t(rt0 * 16u + row_in_tile) * n_blk + (kt / tiles_per_blk)]);
+                f_acc0 = fma(float(d), bs, f_acc0);
+            } else {
+                blk_acc0 += d;
+            }
+        }
+        if (has_r1) {
+            const uint32_t rt1 = rt0 + 1u;
+            const uint32_t tile_idx = rt1 * n_kt + kt;
+            const int cid = is_soa ? desc->uniform_cid : static_cast<int>(tile_cid[tile_idx]);
+            device const uint32_t* tile_ptr = is_soa
+                ? (codes + (uint64_t(rt1) * desc->n_words) * n_kt + kt)
+                : (codes + tile_off[tile_idx]);
+            const uint64_t stride = is_soa ? uint64_t(n_kt) : 1ull;
+            uint32_t q0 = 0u, q1 = 0u;
+            hix2_v6_decode_tile_dsv41_w32(desc, tile_ptr, stride, cid, lane, q0, q1);
+            int32_t d = hix2_dot_i8x4(q0, x01.x, 0);
+            d = hix2_dot_i8x4(q1, x01.y, d);
+            if (has_blk) {
+                const float bs = hix2_h_bits2f(blk_sc[uint64_t(rt1 * 16u + row_in_tile) * n_blk + (kt / tiles_per_blk)]);
+                f_acc1 = fma(float(d), bs, f_acc1);
+            } else {
+                blk_acc1 += d;
+            }
+        }
+    }
+
+    const float wv0 = has_blk ? f_acc0 : float(blk_acc0);
+    const float ps0 = wv0 + simd_shuffle_xor(wv0, 1u);
+    if (half_in_row == 0u) s_acc[wave][row_in_tile] = ps0;
+    if (has_r1) {
+        const float wv1 = has_blk ? f_acc1 : float(blk_acc1);
+        const float ps1 = wv1 + simd_shuffle_xor(wv1, 1u);
+        if (half_in_row == 0u) s_acc[wave][16u + row_in_tile] = ps1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 32u) {
+        const uint32_t out_r = rt0 * 16u + tid;
+        if (out_r < R) {
+            const float rs = apply_rs ? reinterpret_cast<device const float*>(desc->row_scale_va)[out_r] : 1.0f;
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 8u; ++w) sum += s_acc[w][tid];
+            const float y = sum * x_sc * rs;
+            const uint64_t out_idx = uint64_t(m_idx) * a.out_stride + out_r;
+            if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[out_idx] = y;
+            else reinterpret_cast<device uint16_t*>(a.out_va)[out_idx] = hix2_f2h_bits(y);
+        }
+    }
+}
+
+// Low-LDS compact DSV41 m=1..8 batched decode GEMV (1KB s_acc instead of 8KB)
+kernel void hix2_v6_gemv_a8_dsv41_sk16_m8(
+    constant Hix2V5GemvA8Args& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t rt = gid.x;
+    const uint32_t m_cnt = min(a.m_tokens, 8u);
+    if (m_cnt == 0u) return;
+
+    device const Hix2Hi2V6Desc* desc = &reinterpret_cast<device const Hix2Hi2V6Desc*>(a.desc_va)[0];
+    const uint32_t R = desc->r_total;
+    const uint32_t K = desc->k_cols;
+    if (rt * 16u >= R) return;
+
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row_in_tile = lane >> 1;
+    const uint32_t half_in_row = lane & 1u;
+    const uint32_t r_abs = rt * 16u + row_in_tile;
+
+    const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
+    const bool apply_rs = (desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u;
+    const bool has_blk = (desc->blk_scale_va != 0ull) && (desc->blk_k > 0u);
+    const uint32_t n_kt = K >> 4;
+    const uint32_t tiles_per_blk = has_blk ? (desc->blk_k >> 4) : 0u;
+    const uint32_t n_blk = has_blk ? (K / desc->blk_k) : 0u;
+
+    device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
+    device const uint32_t* tile_off = reinterpret_cast<device const uint32_t*>(desc->tile_off_va);
+    device const uint8_t* tile_cid = reinterpret_cast<device const uint8_t*>(desc->tile_cid_va);
+    device const uint16_t* blk_sc = reinterpret_cast<device const uint16_t*>(desc->blk_scale_va);
+    device const int8_t* x_base = reinterpret_cast<device const int8_t*>(a.x_i8_va);
+    device const float* x_scs = reinterpret_cast<device const float*>(a.x_sc_va);
+
+    threadgroup uint8_t s_p3[128];
+    threadgroup float s_acc[8][16][16];
+    hix2_v6_init_p3_lds(tid, s_p3);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float f_acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    int32_t blk_acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+
+    for (uint32_t kt = wave; kt < n_kt; kt += 16u) {
+        const uint32_t tile_idx = rt * n_kt + kt;
+        const int cid = is_soa ? desc->uniform_cid : static_cast<int>(tile_cid[tile_idx]);
+        device const uint32_t* tile_ptr = is_soa
+            ? (codes + (uint64_t(rt) * desc->n_words) * n_kt + kt)
+            : (codes + tile_off[tile_idx]);
+        const uint64_t stride = is_soa ? uint64_t(n_kt) : 1ull;
+
+        uint32_t q0 = 0u, q1 = 0u;
+        hix2_v6_decode_tile_dsv41_w32_lds(tile_ptr, stride, cid, lane, s_p3, q0, q1);
+        const float bs = (has_blk && r_abs < R)
+            ? hix2_h_bits2f(blk_sc[uint64_t(r_abs) * n_blk + (kt / tiles_per_blk)])
+            : 1.0f;
+
+        const uint64_t x_k_off = (uint64_t(kt) * 4u + half_in_row * 2u) * 4ull;
+        for (uint32_t m = 0u; m < m_cnt; ++m) {
+            const uint2 x01 = *reinterpret_cast<device const uint2*>(x_base + uint64_t(m) * K + x_k_off);
+            int32_t d = hix2_dot_i8x4_s16(q0, x01.x, 0);
+            d = hix2_dot_i8x4_s16(q1, x01.y, d);
+            if (has_blk) f_acc[m] = fma(float(d), bs, f_acc[m]);
+            else blk_acc[m] += d;
+        }
+    }
+
+    for (uint32_t m = 0u; m < m_cnt; ++m) {
+        const float wave_val = has_blk ? f_acc[m] : float(blk_acc[m]);
+        const float pair_sum = wave_val + simd_shuffle_xor(wave_val, 1u);
+        if (half_in_row == 0u) s_acc[m][wave][row_in_tile] = pair_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < m_cnt * 16u) {
+        const uint32_t m = tid >> 4;
+        const uint32_t r = tid & 15u;
+        const uint32_t out_r = rt * 16u + r;
+        if (out_r < R) {
+            const float rs = apply_rs ? reinterpret_cast<device const float*>(desc->row_scale_va)[out_r] : 1.0f;
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 16u; ++w) sum += s_acc[m][w][r];
+            const float y = sum * x_scs[m] * rs;
+            const uint64_t out_idx = uint64_t(m) * a.out_stride + out_r;
+            if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[out_idx] = y;
+            else reinterpret_cast<device uint16_t*>(a.out_va)[out_idx] = hix2_f2h_bits(y);
+        }
+    }
+}
+
+// Low-LDS / low-register bucketed verify GEMV for DSV41 (c_n <= 4 fast path + 1KB s_acc).
+// Grid: (ceil(R/16), min(pairs, n_experts), 1), Block: (512, 1, 1)
+kernel void hix2_v6_gemv_a8_dsv41_bucketed_sk16(
+    constant Hix2V6BucketGemvArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t rt = gid.x;
+    const uint32_t u = gid.y;
+    if (u >= a.max_active_u) return;
+
+    device const uint32_t* act_offs = reinterpret_cast<device const uint32_t*>(a.active_offs_va);
+    const uint32_t start = act_offs[u * 2u + 0u];
+    const uint32_t cnt = act_offs[u * 2u + 1u];
+    if (cnt == 0u) return;
+
+    const uint32_t eid = reinterpret_cast<device const uint32_t*>(a.active_eids_va)[u] % a.expert_mod;
+    device const Hix2Hi2V6Desc* desc = &reinterpret_cast<device const Hix2Hi2V6Desc*>(a.desc_va)[eid];
+    const uint32_t R = desc->r_total;
+    const uint32_t K = desc->k_cols;
+    if (rt * 16u >= R) return;
+
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row_in_tile = lane >> 1;
+    const uint32_t half_in_row = lane & 1u;
+    const uint32_t r_abs = rt * 16u + row_in_tile;
+
+    const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
+    const bool apply_rs = (desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u;
+    const bool has_blk = (desc->blk_scale_va != 0ull) && (desc->blk_k > 0u);
+    const uint32_t n_kt = K >> 4;
+    const uint32_t tiles_per_blk = has_blk ? (desc->blk_k >> 4) : 0u;
+    const uint32_t n_blk = has_blk ? (K / desc->blk_k) : 0u;
+
+    device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
+    device const uint32_t* tile_off = reinterpret_cast<device const uint32_t*>(desc->tile_off_va);
+    device const uint8_t* tile_cid = reinterpret_cast<device const uint8_t*>(desc->tile_cid_va);
+    device const uint16_t* blk_sc = reinterpret_cast<device const uint16_t*>(desc->blk_scale_va);
+    device const uint32_t* sorted_pairs = reinterpret_cast<device const uint32_t*>(a.sorted_pairs_va);
+    device const int8_t* x_base = reinterpret_cast<device const int8_t*>(a.x_i8_va);
+    device const float* x_scs = reinterpret_cast<device const float*>(a.x_sc_va);
+
+    threadgroup uint8_t s_p3[128];
+    threadgroup uint32_t s_pair[4];
+    threadgroup uint64_t s_xrow[4];
+    threadgroup float s_xsc[4];
+    threadgroup float s_acc[4][16][16];
+    hix2_v6_init_p3_lds(tid, s_p3);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint32_t base_p = 0u; base_p < cnt; base_p += 4u) {
+        const uint32_t c_n = min(4u, cnt - base_p);
+        if (tid < c_n) {
+            const uint32_t p = sorted_pairs[start + base_p + tid];
+            const uint32_t xrow = (a.x_src_div > 1u) ? (p / a.x_src_div) : p;
+            s_pair[tid] = p;
+            s_xrow[tid] = uint64_t(xrow) * K;
+            s_xsc[tid] = x_scs[xrow];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        int32_t iacc[4] = { 0, 0, 0, 0 };
+        for (uint32_t kt = wave; kt < n_kt; kt += 16u) {
+            const uint32_t tile_idx = rt * n_kt + kt;
+            const int cid = is_soa ? desc->uniform_cid : static_cast<int>(tile_cid[tile_idx]);
+            device const uint32_t* tile_ptr = is_soa
+                ? (codes + (uint64_t(rt) * desc->n_words) * n_kt + kt)
+                : (codes + tile_off[tile_idx]);
+            const uint64_t stride = is_soa ? uint64_t(n_kt) : 1ull;
+            uint32_t q0 = 0u, q1 = 0u;
+            hix2_v6_decode_tile_dsv41_w32_lds(tile_ptr, stride, cid, lane, s_p3, q0, q1);
+            const uint64_t x_k_off = (uint64_t(kt) * 4u + half_in_row * 2u) * 4ull;
+            if (!has_blk) {
+                for (uint32_t c = 0u; c < c_n; ++c) {
+                    const uint2 x01 = *reinterpret_cast<device const uint2*>(x_base + s_xrow[c] + x_k_off);
+                    iacc[c] = hix2_dot_i8x4_s16(q0, x01.x, iacc[c]);
+                    iacc[c] = hix2_dot_i8x4_s16(q1, x01.y, iacc[c]);
+                }
+            } else {
+                const float bs = hix2_h_bits2f(blk_sc[uint64_t(r_abs) * n_blk + (kt / tiles_per_blk)]);
+                for (uint32_t c = 0u; c < c_n; ++c) {
+                    const uint2 x01 = *reinterpret_cast<device const uint2*>(x_base + s_xrow[c] + x_k_off);
+                    int32_t d = hix2_dot_i8x4_s16(q0, x01.x, 0);
+                    d = hix2_dot_i8x4_s16(q1, x01.y, d);
+                    acc[c] = fma(float(d), bs, acc[c]);
+                }
+            }
+        }
+        for (uint32_t c = 0u; c < c_n; ++c) {
+            const float wv = has_blk ? acc[c] : float(iacc[c]);
+            const float ps = wv + simd_shuffle_xor(wv, 1u);
+            if (half_in_row == 0u) s_acc[c][wave][row_in_tile] = ps;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < c_n * 16u) {
+            const uint32_t c = tid >> 4;
+            const uint32_t r = tid & 15u;
+            const uint32_t out_r = rt * 16u + r;
+            if (out_r < R) {
+                const float rs = apply_rs ? reinterpret_cast<device const float*>(desc->row_scale_va)[out_r] : 1.0f;
+                float sum = 0.0f;
+                #pragma unroll
+                for (uint32_t w = 0u; w < 16u; ++w) sum += s_acc[c][w][r];
+                const float y = sum * s_xsc[c] * rs;
+                const uint64_t out_idx = uint64_t(s_pair[c]) * a.out_stride + out_r;
+                if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[out_idx] = y;
+                else reinterpret_cast<device uint16_t*>(a.out_va)[out_idx] = hix2_f2h_bits(y);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
 
 // Batched multi-token (1 <= m_tokens <= 8) HI2 v6 A8 SK16 GEMV for speculative verification:
 // reads & decodes compressed HI2 v6 tiles ONCE across up to 8 tokens! Grid: (ceil(R/16), 1, 1), Block: (512, 1, 1)
@@ -908,9 +1327,11 @@ kernel void hix2_v6_moe_nax_bucketed(
     device const int8_t* x_base = reinterpret_cast<device const int8_t*>(a.x_i8_va);
     device const float* x_scs = reinterpret_cast<device const float*>(a.x_sc_va);
 
+    threadgroup uint8_t s_p3[128];
     threadgroup uint32_t s_pair[32];
     threadgroup uint64_t s_xrow[32];
     threadgroup float s_xsc[32];
+    hix2_v6_init_p3_lds(tid, s_p3);
     threadgroup union {
         struct {
             int8_t X[32][64];
@@ -969,7 +1390,7 @@ kernel void hix2_v6_moe_nax_bucketed(
                         ? (codes + (uint64_t(rt) * desc->n_words) * n_kt + kt)
                         : (codes + tile_off[tile_idx]);
                     const uint64_t stride = is_soa ? uint64_t(n_kt) : 1ull;
-                    hix2_v6_decode_tile_coop_w32(desc, tile_ptr, stride, cid, lane, q0, q1);
+                    hix2_v6_decode_tile_dsv41_w32(desc, tile_ptr, stride, cid, lane, q0, q1);
                 }
                 const uint32_t wr = rt_l * 16u + (lane >> 1);
                 const uint32_t wc = kt_l * 16u + (lane & 1u) * 8u;
@@ -996,6 +1417,344 @@ kernel void hix2_v6_moe_nax_bucketed(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// BM=64 NAX bucketed MoE prefill kernel for large active buckets (halves weight reads at M=4096).
+kernel void hix2_v6_moe_nax_bucketed_bm64(
+    constant Hix2V6BucketGemvArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t n0 = gid.x * 64u;
+    const uint32_t u = gid.y;
+    if (u >= a.max_active_u) return;
+
+    device const uint32_t* act_offs = reinterpret_cast<device const uint32_t*>(a.active_offs_va);
+    const uint32_t start = act_offs[u * 2u + 0u];
+    const uint32_t cnt = act_offs[u * 2u + 1u];
+    if (cnt == 0u) return;
+
+    const uint32_t eid = reinterpret_cast<device const uint32_t*>(a.active_eids_va)[u] % a.expert_mod;
+    device const Hix2Hi2V6Desc* desc = &reinterpret_cast<device const Hix2Hi2V6Desc*>(a.desc_va)[eid];
+    const uint32_t R = desc->r_total;
+    const uint32_t K = desc->k_cols;
+    if (n0 >= R) return;
+
+    const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
+    const bool apply_rs = (desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u;
+    const uint32_t n_kt = K >> 4;
+    const uint32_t n_rt = R >> 4;
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
+    device const uint32_t* tile_off = reinterpret_cast<device const uint32_t*>(desc->tile_off_va);
+    device const uint8_t* tile_cid = reinterpret_cast<device const uint8_t*>(desc->tile_cid_va);
+    device const float* rs = reinterpret_cast<device const float*>(desc->row_scale_va);
+    device const uint32_t* sorted_pairs = reinterpret_cast<device const uint32_t*>(a.sorted_pairs_va);
+    device const int8_t* x_base = reinterpret_cast<device const int8_t*>(a.x_i8_va);
+    device const float* x_scs = reinterpret_cast<device const float*>(a.x_sc_va);
+
+    threadgroup uint8_t s_p3[128];
+    threadgroup uint32_t s_pair[64];
+    threadgroup uint64_t s_xrow[64];
+    threadgroup float s_xsc[64];
+    hix2_v6_init_p3_lds(tid, s_p3);
+    threadgroup union {
+        struct {
+            int8_t X[64][64];
+            int8_t W[64][64];
+        } ab;
+        int32_t C[64][64];
+    } s_mem;
+
+    constexpr auto mm_desc = matmul2d_descriptor(
+        64, 64, 64, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<mm_desc, execution_simdgroups<8>> op;
+    tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tA(&s_mem.ab.X[0][0], dextents<int32_t, 2>(64, 64));
+    tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tB(&s_mem.ab.W[0][0], dextents<int32_t, 2>(64, 64));
+    tensor<threadgroup int32_t, dextents<int32_t, 2>, tensor_inline> tC(&s_mem.C[0][0], dextents<int32_t, 2>(64, 64));
+
+    const uint32_t xr0 = tid >> 3;
+    const uint32_t xc = (tid & 7u) * 8u;
+
+    for (uint32_t base_p = 0u; base_p < cnt; base_p += 64u) {
+        const uint32_t c_n = min(64u, cnt - base_p);
+        if (tid < c_n) {
+            const uint32_t p = sorted_pairs[start + base_p + tid];
+            const uint32_t xrow = (a.x_src_div > 1u) ? (p / a.x_src_div) : p;
+            s_pair[tid] = p;
+            s_xrow[tid] = uint64_t(xrow) * K;
+            s_xsc[tid] = x_scs[xrow];
+        }
+        auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+        #pragma unroll
+        for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) cT[i] = 0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
+            const uint32_t k_abs = kt0 * 16u + xc;
+            #pragma unroll
+            for (uint32_t xp = 0u; xp < 2u; ++xp) {
+                const uint32_t xr = xp * 32u + xr0;
+                uint2 xv = uint2(0u);
+                if (xr < c_n && k_abs < K) {
+                    xv = *reinterpret_cast<device const uint2*>(x_base + s_xrow[xr] + k_abs);
+                }
+                *reinterpret_cast<threadgroup uint2*>(&s_mem.ab.X[xr][xc]) = xv;
+            }
+
+            #pragma unroll
+            for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                const uint32_t ti = pass * 8u + wave;
+                const uint32_t rt_l = ti >> 2;
+                const uint32_t kt_l = ti & 3u;
+                const uint32_t rt = (n0 >> 4) + rt_l;
+                const uint32_t kt = kt0 + kt_l;
+                uint32_t q0 = 0u, q1 = 0u;
+                if (rt < n_rt && kt < n_kt) {
+                    const uint32_t tile_idx = rt * n_kt + kt;
+                    const int cid = is_soa ? desc->uniform_cid : static_cast<int>(tile_cid[tile_idx]);
+                    device const uint32_t* tile_ptr = is_soa
+                        ? (codes + (uint64_t(rt) * desc->n_words) * n_kt + kt)
+                        : (codes + tile_off[tile_idx]);
+                    const uint64_t stride = is_soa ? uint64_t(n_kt) : 1ull;
+                    hix2_v6_decode_tile_dsv41_w32_lds(tile_ptr, stride, cid, lane, s_p3, q0, q1);
+                }
+                const uint32_t wr = rt_l * 16u + (lane >> 1);
+                const uint32_t wc = kt_l * 16u + (lane & 1u) * 8u;
+                *reinterpret_cast<threadgroup uint2*>(&s_mem.ab.W[wr][wc]) = uint2(q0, q1);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            op.run(tA, tB, cT);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        cT.store(tC);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint32_t idx = tid; idx < c_n * 64u; idx += 256u) {
+            const uint32_t mr = idx >> 6;
+            const uint32_t nc = idx & 63u;
+            const uint32_t out_r = n0 + nc;
+            if (out_r < R) {
+                float y = float(s_mem.C[mr][nc]) * s_xsc[mr];
+                if (apply_rs) y *= rs[out_r];
+                const uint64_t out_idx = uint64_t(s_pair[mr]) * a.out_stride + out_r;
+                if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[out_idx] = y;
+                else reinterpret_cast<device uint16_t*>(a.out_va)[out_idx] = hix2_f2h_bits(y);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Batched grouped wo_a decode GEMV (m=1..8): eliminates strided_copy_2d + 8x dispatch!
+// Grid: (ceil(R/16), o_groups, 1), Block: (512, 1, 1); expert_mod == o_groups; xrow = m * o_groups + gid.y.
+kernel void hix2_v6_wo_a_dsv41_sk16_m8(
+    constant Hix2V5GemvA8Args& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t rt = gid.x;
+    const uint32_t g = gid.y;
+    const uint32_t groups = max(a.expert_mod, 1u);
+    const uint32_t m_cnt = min(a.m_tokens, 8u);
+    if (g >= groups || m_cnt == 0u) return;
+
+    device const Hix2Hi2V6Desc* desc = &reinterpret_cast<device const Hix2Hi2V6Desc*>(a.desc_va)[g];
+    const uint32_t R = desc->r_total;
+    const uint32_t K = desc->k_cols;
+    if (rt * 16u >= R) return;
+
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row_in_tile = lane >> 1;
+    const uint32_t half_in_row = lane & 1u;
+    const uint32_t r_abs = rt * 16u + row_in_tile;
+
+    const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
+    const bool apply_rs = (desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u;
+    const bool has_blk = (desc->blk_scale_va != 0ull) && (desc->blk_k > 0u);
+    const uint32_t n_kt = K >> 4;
+    const uint32_t tiles_per_blk = has_blk ? (desc->blk_k >> 4) : 0u;
+    const uint32_t n_blk = has_blk ? (K / desc->blk_k) : 0u;
+
+    device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
+    device const uint32_t* tile_off = reinterpret_cast<device const uint32_t*>(desc->tile_off_va);
+    device const uint8_t* tile_cid = reinterpret_cast<device const uint8_t*>(desc->tile_cid_va);
+    device const uint16_t* blk_sc = reinterpret_cast<device const uint16_t*>(desc->blk_scale_va);
+    device const int8_t* x_base = reinterpret_cast<device const int8_t*>(a.x_i8_va);
+    device const float* x_scs = reinterpret_cast<device const float*>(a.x_sc_va);
+
+    threadgroup uint8_t s_p3[128];
+    threadgroup float s_acc[8][16][16];
+    hix2_v6_init_p3_lds(tid, s_p3);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float f_acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    int32_t blk_acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+
+    for (uint32_t kt = wave; kt < n_kt; kt += 16u) {
+        const uint32_t tile_idx = rt * n_kt + kt;
+        const int cid = is_soa ? desc->uniform_cid : static_cast<int>(tile_cid[tile_idx]);
+        device const uint32_t* tile_ptr = is_soa
+            ? (codes + (uint64_t(rt) * desc->n_words) * n_kt + kt)
+            : (codes + tile_off[tile_idx]);
+        const uint64_t stride = is_soa ? uint64_t(n_kt) : 1ull;
+
+        uint32_t q0 = 0u, q1 = 0u;
+        hix2_v6_decode_tile_dsv41_w32_lds(tile_ptr, stride, cid, lane, s_p3, q0, q1);
+        const float bs = (has_blk && r_abs < R)
+            ? hix2_h_bits2f(blk_sc[uint64_t(r_abs) * n_blk + (kt / tiles_per_blk)])
+            : 1.0f;
+
+        const uint64_t x_k_off = (uint64_t(kt) * 4u + half_in_row * 2u) * 4ull;
+        for (uint32_t m = 0u; m < m_cnt; ++m) {
+            const uint32_t xrow = m * groups + g;
+            const uint2 x01 = *reinterpret_cast<device const uint2*>(x_base + uint64_t(xrow) * K + x_k_off);
+            int32_t d = hix2_dot_i8x4_s16(q0, x01.x, 0);
+            d = hix2_dot_i8x4_s16(q1, x01.y, d);
+            if (has_blk) f_acc[m] = fma(float(d), bs, f_acc[m]);
+            else blk_acc[m] += d;
+        }
+    }
+
+    for (uint32_t m = 0u; m < m_cnt; ++m) {
+        const float wave_val = has_blk ? f_acc[m] : float(blk_acc[m]);
+        const float pair_sum = wave_val + simd_shuffle_xor(wave_val, 1u);
+        if (half_in_row == 0u) s_acc[m][wave][row_in_tile] = pair_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < m_cnt * 16u) {
+        const uint32_t m = tid >> 4;
+        const uint32_t r = tid & 15u;
+        const uint32_t out_r = rt * 16u + r;
+        if (out_r < R) {
+            const float rs = apply_rs ? reinterpret_cast<device const float*>(desc->row_scale_va)[out_r] : 1.0f;
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 16u; ++w) sum += s_acc[m][w][r];
+            const uint32_t xrow = m * groups + g;
+            const float y = sum * x_scs[xrow] * rs;
+            const uint64_t out_idx = uint64_t(xrow) * a.out_stride + out_r;
+            if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[out_idx] = y;
+            else reinterpret_cast<device uint16_t*>(a.out_va)[out_idx] = hix2_f2h_bits(y);
+        }
+    }
+}
+
+// Batched grouped wo_a prefill TG-NAX 64x64: Grid (ceil(R/64), ceil(M/64), o_groups), Block (256, 1, 1).
+kernel void hix2_v6_wo_a_tg_nax_64x64(
+    constant Hix2V5GemvA8Args& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t n0 = gid.x * 64u;
+    const uint32_t m0 = gid.y * 64u;
+    const uint32_t g = gid.z;
+    const uint32_t groups = max(a.expert_mod, 1u);
+    if (m0 >= a.m_tokens || g >= groups) return;
+
+    device const Hix2Hi2V6Desc* desc = &reinterpret_cast<device const Hix2Hi2V6Desc*>(a.desc_va)[g];
+    const uint32_t R = desc->r_total;
+    const uint32_t K = desc->k_cols;
+    if (n0 >= R) return;
+
+    const bool is_soa = (desc->flags & HIX2_HI2V6_FLAG_SOA) != 0u;
+    const bool apply_rs = (desc->flags & HIX2_HI2V6_FLAG_APPLY_RS) != 0u;
+    const uint32_t n_kt = K >> 4;
+    const uint32_t n_rt = R >> 4;
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
+    device const uint32_t* tile_off = reinterpret_cast<device const uint32_t*>(desc->tile_off_va);
+    device const uint8_t* tile_cid = reinterpret_cast<device const uint8_t*>(desc->tile_cid_va);
+    device const int8_t* x_base = reinterpret_cast<device const int8_t*>(a.x_i8_va);
+
+    threadgroup uint8_t s_p3[128];
+    hix2_v6_init_p3_lds(tid, s_p3);
+    threadgroup union {
+        struct {
+            int8_t X[64][64];
+            int8_t W[64][64];
+        } ab;
+        int32_t C[64][64];
+    } s_mem;
+
+    constexpr auto mm_desc = matmul2d_descriptor(
+        64, 64, 64, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<mm_desc, execution_simdgroups<8>> op;
+    tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tA(&s_mem.ab.X[0][0], dextents<int32_t, 2>(64, 64));
+    tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tB(&s_mem.ab.W[0][0], dextents<int32_t, 2>(64, 64));
+    auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
+    #pragma unroll
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0;
+    }
+
+    const uint32_t xr = tid >> 2;
+    const uint32_t xc = (tid & 3u) * 16u;
+    for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
+        const uint32_t k_abs = kt0 * 16u + xc;
+        uint4 xv = uint4(0u);
+        if (m0 + xr < a.m_tokens && k_abs < K) {
+            const uint32_t xrow = (m0 + xr) * groups + g;
+            xv = *reinterpret_cast<device const uint4*>(x_base + uint64_t(xrow) * K + k_abs);
+        }
+        *reinterpret_cast<threadgroup uint4*>(&s_mem.ab.X[xr][xc]) = xv;
+
+        #pragma unroll
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            const uint32_t ti = pass * 8u + wave;
+            const uint32_t rt_l = ti >> 2;
+            const uint32_t kt_l = ti & 3u;
+            const uint32_t rt = (n0 >> 4) + rt_l;
+            const uint32_t kt = kt0 + kt_l;
+            uint32_t q0 = 0u, q1 = 0u;
+            if (rt < n_rt && kt < n_kt) {
+                const uint32_t tile_idx = rt * n_kt + kt;
+                const int cid = is_soa ? desc->uniform_cid : static_cast<int>(tile_cid[tile_idx]);
+                device const uint32_t* tile_ptr = is_soa
+                    ? (codes + (uint64_t(rt) * desc->n_words) * n_kt + kt)
+                    : (codes + tile_off[tile_idx]);
+                const uint64_t stride = is_soa ? uint64_t(n_kt) : 1ull;
+                hix2_v6_decode_tile_dsv41_w32_lds(tile_ptr, stride, cid, lane, s_p3, q0, q1);
+            }
+            const uint32_t wr = rt_l * 16u + (lane >> 1);
+            const uint32_t wc = kt_l * 16u + (lane & 1u) * 8u;
+            *reinterpret_cast<threadgroup uint2*>(&s_mem.ab.W[wr][wc]) = uint2(q0, q1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        op.run(tA, tB, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    tensor<threadgroup int32_t, dextents<int32_t, 2>, tensor_inline> tC(&s_mem.C[0][0], dextents<int32_t, 2>(64, 64));
+    cT.store(tC);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const float* x_sc = reinterpret_cast<device const float*>(a.x_sc_va);
+    device const float* rs = reinterpret_cast<device const float*>(desc->row_scale_va);
+    for (uint32_t idx = tid; idx < 64u * 64u; idx += 256u) {
+        const uint32_t mr = idx >> 6;
+        const uint32_t nc = idx & 63u;
+        const uint32_t gm = m0 + mr;
+        const uint32_t gn = n0 + nc;
+        if (gm < a.m_tokens && gn < R) {
+            const uint32_t xrow = gm * groups + g;
+            float y = float(s_mem.C[mr][nc]) * x_sc[xrow];
+            if (apply_rs) y *= rs[gn];
+            const uint64_t oidx = uint64_t(xrow) * a.out_stride + gn;
+            if (a.out_f32 != 0u) reinterpret_cast<device float*>(a.out_va)[oidx] = y;
+            else reinterpret_cast<device uint16_t*>(a.out_va)[oidx] = hix2_f2h_bits(y);
+        }
     }
 }
 #endif

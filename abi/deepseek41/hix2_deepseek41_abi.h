@@ -401,6 +401,30 @@ struct Hix2Ds41RemapI32Args {
     uint32_t map_len;
 };
 
+struct Hix2Ds41SparseMlaMqaArgs {
+    uint64_t q_va;           /* uint16_t[m_tokens, n_heads, 512] */
+    uint64_t window_va;      /* uint16_t[window_cap, 512] */
+    uint64_t recent_kv_va;   /* uint16_t[prefill_kv_len, 512] */
+    uint64_t main_kv_va;     /* uint16_t[main_kv_stride, 512] or 0 */
+    uint64_t selected_va;    /* int32_t[m_tokens, selected_stride] or 0 */
+    uint64_t sink_va;        /* float[n_heads] */
+    uint64_t out_va;         /* uint16_t[m_tokens, n_heads, 512] */
+    uint64_t partial_o_va;   /* float[m_tokens, split_k, n_heads, 512] when split_k > 1 */
+    uint64_t partial_lse_va; /* float2(high, denom)[m_tokens, split_k, n_heads] when split_k > 1 */
+    uint32_t m_tokens;
+    uint32_t start_pos;
+    uint32_t n_heads;        /* <= 64 */
+    uint32_t head_dim;       /* 512 */
+    uint32_t window_cap;
+    uint32_t ratio;
+    uint32_t selected_k;
+    uint32_t selected_stride;
+    uint32_t prefill_kv_len;
+    uint32_t split_k;        /* 1 = direct out_va; >1 = write partial_o + partial_lse */
+    float scale;
+    uint32_t pad0;
+};
+
 #ifdef __cplusplus
 }
 #endif
@@ -435,6 +459,7 @@ static_assert(sizeof(struct Hix2Ds41DsparkMarkovArgs) == 56, "Hix2Ds41DsparkMark
 static_assert(sizeof(struct Hix2Ds41DsparkConfidenceArgs) == 48, "Hix2Ds41DsparkConfidenceArgs size");
 static_assert(sizeof(struct Hix2Ds41MxfpMoeSortArgs) == 56, "Hix2Ds41MxfpMoeSortArgs size");
 static_assert(sizeof(struct Hix2Ds41RemapI32Args) == 24, "Hix2Ds41RemapI32Args size");
+static_assert(sizeof(struct Hix2Ds41SparseMlaMqaArgs) == 120, "Hix2Ds41SparseMlaMqaArgs size");
 #endif
 
 #endif /* HIX2_DEEPSEEK41_ABI_H */
