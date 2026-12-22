@@ -1855,6 +1855,51 @@ fn submitMoeW13SwigluFwht(
     try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
 }
 
+fn submitRoutedW2Unrot(
+    self: anytype,
+    rk: Qwen4RankView,
+    lw: *const types.LayerWeights,
+    rids_va: u64,
+    r_out_va: u64,
+    pairs: u32,
+    H: u32,
+    ep_bits: u32,
+) !void {
+    if (lw.moe.w2.desc0.rot_out <= 1) return;
+    const n_exp: u32 = rk.w.mc.n_routed_experts;
+    if (lw.moe.w2.isV6()) {
+        const ur2_v6 = abi.Hix2V6MulRowScaleMoeArgs{
+            .inout_va = r_out_va,
+            .descs_va = lw.moe.w2.descs.va,
+            .router_ids_va = rids_va,
+            .pairs = pairs,
+            .n_cols = H,
+            .expert_mod = n_exp,
+            ._pad = ep_bits,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.v6_unrot_out_128_moe, .{ (pairs * (H >> 7) + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ur2_v6), null, q_pipe);
+    } else {
+        const ur2 = abi.Hix2UnrotOut128Args{
+            .in_va = r_out_va,
+            .out_va = r_out_va,
+            .m_tokens = pairs,
+            .n_cols = H,
+            .row_off = lw.moe.w2.desc0.row_off,
+            .seed = abi.HIX2_SEED_ROW,
+            .is_f32 = 0,
+            .out_stride = 0,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.v5_unrot_out128, .{ (pairs * (H >> 7) + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ur2), null, q_pipe);
+    }
+}
+
+/// Returns whether W2 output unrotation must be deferred during each expert wave and
+/// run once after all waves finish (true whenever multi-wave paging is active so
+/// full-pair unrot never double-unrotates earlier waves' outputs).
+fn shouldDeferWaveW2Unrot(rot_out: u32) bool {
+    return rot_out > 1;
+}
+
 fn canDeferW2Unrot(
     w: usize,
     need_sub_batches: bool,
@@ -2448,30 +2493,7 @@ pub fn submitRoutedMoeWave(
 
     if (lw.moe.w2.desc0.rot_out > 1) {
         if (!defer_w2_unrot) {
-            if (lw.moe.w2.isV6()) {
-                const ur2_v6 = abi.Hix2V6MulRowScaleMoeArgs{
-                    .inout_va = r_out_va,
-                    .descs_va = lw.moe.w2.descs.va,
-                    .router_ids_va = rids_va,
-                    .pairs = pairs,
-                    .n_cols = H,
-                    .expert_mod = n_exp,
-                    ._pad = ep_bits,
-                };
-                try self.device.submitKernelEx(rk.q, rk.k.v6_unrot_out_128_moe, .{ (pairs * (H >> 7) + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ur2_v6), null, q_pipe);
-            } else {
-                const ur2 = abi.Hix2UnrotOut128Args{
-                    .in_va = r_out_va,
-                    .out_va = r_out_va,
-                    .m_tokens = pairs,
-                    .n_cols = H,
-                    .row_off = lw.moe.w2.desc0.row_off,
-                    .seed = abi.HIX2_SEED_ROW,
-                    .is_f32 = 0,
-                    .out_stride = 0,
-                };
-                try self.device.submitKernelEx(rk.q, rk.k.v5_unrot_out128, .{ (pairs * (H >> 7) + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ur2), null, q_pipe);
-            }
+            try submitRoutedW2Unrot(self, rk, lw, rids_va, r_out_va, pairs, H, ep_bits);
         }
         try maybeAdvanceShared(self, rk, sh_state, lw.moe, m_tokens);
     }
@@ -5542,7 +5564,7 @@ fn submitQwen4ExpertWave(
     var ep_r = &(rk.w.expert_pager.?);
     try ep_r.prepareLayerExpertsEx(l, wave_eids, rk.q, true);
     try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(wave_rids));
-    try submitRoutedMoeWave(self, rk, lw, rk.scratch.blk_in.va, rk.scratch.rids.va, rk.scratch.r_out.va, m_tot, pairs, active_pairs, @intCast(wave_eids.len), sh_state, use_early_fwht, false, false);
+    try submitRoutedMoeWave(self, rk, lw, rk.scratch.blk_in.va, rk.scratch.rids.va, rk.scratch.r_out.va, m_tot, pairs, active_pairs, @intCast(wave_eids.len), sh_state, use_early_fwht, shouldDeferWaveW2Unrot(lw.moe.w2.desc0.rot_out), false);
     if (wait_after) {
         try self.device.submitBarrier(rk.q, &.{}, rk.sig);
         try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
@@ -6577,8 +6599,12 @@ fn finishLayerMoePostRouter(
                         }
                         w_start = w_end;
                     }
-                    // Restore unmasked router IDs on EP ranks so moe_combine_ep reads all local experts.
+                    // Restore unmasked router IDs on EP ranks so moe_combine_ep and deferred W2 unrot see all local experts.
                     try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(self.host_rids[0..pairs_usize]));
+                    if (shouldDeferWaveW2Unrot(lw.moe.w2.desc0.rot_out)) {
+                        const ep_bits: u32 = (@as(u32, rk.w.sh.moe_ep_world) << 8) | (@as(u32, rk.w.sh.moe_ep_rank) << 16);
+                        try submitRoutedW2Unrot(self, rk, lw, rk.scratch.rids.va, rk.scratch.r_out.va, pairs, H, ep_bits);
+                    }
                 }
             } else {
                 const ep0 = &(self.w.expert_pager.?);
@@ -6625,7 +6651,7 @@ fn finishLayerMoePostRouter(
                                 @intCast(w_end - w_start),
                                 if (wave_idx == 0) &state.sh_states[r] else null,
                                 (wave_idx == 0) and state.early_fwht_w13[r],
-                                false,
+                                shouldDeferWaveW2Unrot(lw.moe.w2.desc0.rot_out),
                                 false,
                             );
                             if (more_waves) try self.device.submitBarrier(rk.q, &.{}, rk.sig);
@@ -6639,6 +6665,18 @@ fn finishLayerMoePostRouter(
                         wave_idx += 1;
                     }
                     w_start = w_end;
+                }
+                if (wave_idx > 0) {
+                    for (0..w) |r| {
+                        const rk = self.rankAt(r);
+                        const lw = &rk.w.layers[l];
+                        if (shouldDeferWaveW2Unrot(lw.moe.w2.desc0.rot_out)) {
+                            if (lw.moe.w2.isV6()) {
+                                try self.device.copyH2D(rk.scratch_arena.buf, rk.scratch.rids.offset, std.mem.sliceAsBytes(self.host_rids[0..pairs_usize]));
+                            }
+                            try submitRoutedW2Unrot(self, rk, lw, rk.scratch.rids.va, rk.scratch.r_out.va, pairs, H, 0);
+                        }
+                    }
                 }
             }
             for (0..w) |r| {
@@ -9149,4 +9187,10 @@ test "computeV6GemvUseSlc streams cold >96 MiB weights and preserves L3-resident
     try std.testing.expectEqual(@as(u32, 0), computeV6GemvUseSlc(gfx1030_target, 72, 4, 4096, 4096));
     try std.testing.expectEqual(@as(u32, 1), computeV6GemvUseSlc(gfx1030_target, 72, 4, 248320, 4096));
     try std.testing.expectEqual(@as(u32, 1), computeV6GemvUseSlc(gfx1030_target, 72, 1, 24576, 4096));
+}
+
+test "shouldDeferWaveW2Unrot defers unrotation whenever W2 rot_out > 1" {
+    try std.testing.expect(!shouldDeferWaveW2Unrot(0));
+    try std.testing.expect(!shouldDeferWaveW2Unrot(1));
+    try std.testing.expect(shouldDeferWaveW2Unrot(128));
 }
