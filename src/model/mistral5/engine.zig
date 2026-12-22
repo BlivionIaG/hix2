@@ -2073,7 +2073,12 @@ pub const Mistral5Engine = struct {
         }
 
         if (n_dec > 0 and (pf_slot == null or !self.prefer_prefill)) {
-            if (n_dec == 1 and (2 <= self.rn.max_m) and self.active_mtp and dec_slots[0].has_draft and
+            const safe_dec_m: usize = if (self.rn.minLayerVramSlots()) |min_slots|
+                @max(@as(usize, 1), min_slots / @max(@as(usize, 1), self.info.mc.num_experts_per_tok))
+            else
+                self.rn.max_m;
+            const mtp_max_m: u32 = @intCast(@min(@as(usize, self.rn.max_m), safe_dec_m));
+            if (n_dec == 1 and (2 <= mtp_max_m) and self.active_mtp and dec_slots[0].has_draft and
                 dec_slots[0].num_drafts > 0 and
                 !self.needDecodeBoundaryAlign(dec_slots[0]) and
                 dec_slots[0].sampling.temperature <= 0.0 and
@@ -2081,24 +2086,29 @@ pub const Mistral5Engine = struct {
             {
                 const sl0 = dec_slots[0];
                 const room_k: u32 = @intCast(@min(@as(usize, self.cfg.max_seq_len - 1) - sl0.processed_pos - 1, types.MAX_MTP_K));
-                sl0.num_drafts = @min(sl0.num_drafts, @min(self.rn.max_m -| 1, room_k));
+                sl0.num_drafts = @min(sl0.num_drafts, @min(mtp_max_m -| 1, room_k));
                 try self.runMtpVerifyStep(sl0);
-            } else if (n_dec >= 2 and n_dec <= 8 and (2 * n_dec) <= self.rn.max_m and self.active_mtp and self.rn.m5_batch_mtp and self.rn.m5_gdp_split and blk_bm: {
+            } else if (n_dec >= 2 and n_dec <= 8 and (2 * n_dec) <= mtp_max_m and self.active_mtp and self.rn.m5_batch_mtp and self.rn.m5_gdp_split and blk_bm: {
                 var k_buf: [8]u32 = undefined;
                 for (dec_slots[0..n_dec], 0..) |sl, idx| {
-                    if (!canBatchMtpSlot(self.active_mtp, self.rn.m5_batch_mtp, self.rn.m5_gdp_split, self.rn.max_m, n_dec, sl, self.cfg.max_seq_len, self.radix != null)) {
+                    if (!canBatchMtpSlot(self.active_mtp, self.rn.m5_batch_mtp, self.rn.m5_gdp_split, mtp_max_m, n_dec, sl, self.cfg.max_seq_len, self.radix != null)) {
                         break :blk_bm false;
                     }
                     const room_k: u32 = @intCast(@min(@as(usize, self.cfg.max_seq_len - 1) - sl.processed_pos - 1, types.MAX_MTP_K));
                     k_buf[idx] = @min(sl.num_drafts, room_k);
                 }
-                if (!trimBatchMtpDraftCounts(k_buf[0..n_dec], self.rn.max_m)) break :blk_bm false;
+                if (!trimBatchMtpDraftCounts(k_buf[0..n_dec], mtp_max_m)) break :blk_bm false;
                 for (dec_slots[0..n_dec], 0..) |sl, idx| sl.num_drafts = k_buf[idx];
                 break :blk_bm true;
             }) {
                 try self.runMtpVerifyBatch(dec_slots[0..n_dec]);
             } else {
-                try self.runDecodeBatch(dec_slots[0..n_dec]);
+                var off: usize = 0;
+                while (off < n_dec) {
+                    const end = @min(n_dec, off + @max(@as(usize, 1), safe_dec_m));
+                    try self.runDecodeBatch(dec_slots[off..end]);
+                    off = end;
+                }
             }
             self.prefer_prefill = (pf_slot != null);
         } else if (pf_slot) |pf| {

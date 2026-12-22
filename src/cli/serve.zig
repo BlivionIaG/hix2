@@ -1973,6 +1973,9 @@ pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
 
     var ecfg_floor = ecfg;
     ecfg_floor.max_active_seqs = 1;
+    if (c.tp_world >= 4 and ecfg_floor.max_chunk > 512 and std.c.getenv("HIX2_M5_CHUNK") == null) {
+        ecfg_floor.max_chunk = 512;
+    }
     ecfg_floor.kv_mode = opts.kv_cache_mode_opt orelse .int8_per32;
     if (ecfg_floor.kv_resident_tokens == 0) ecfg_floor.kv_resident_tokens = auto_resident_default;
     ecfg_floor.kv_pool_blocks = min_pool_blocks;
@@ -3102,6 +3105,39 @@ test "resolveAutoOffloadEx adapts Mistral-5-Nano TP=1 2.625 bpw vs TP=4 3.9 bpw"
     const tp4_39 = resolveAutoOffloadEx(v620_budget, 15 * giB, 4 * giB, 4 * giB, 65_536, 2 * giB);
     try std.testing.expect(tp4_39.can_fit);
     try std.testing.expectEqual(@as(usize, 0), tp4_39.moe_offload_vram_mb);
+}
+
+test "mistral5 serve preflight floor accepts TP=4 automatic chunk-size reduction" {
+    var mc = std.mem.zeroes(model_config.ModelConfig);
+    mc.arch = .mistral5;
+    mc.hidden_size = 3072;
+    mc.num_hidden_layers = 44;
+    mc.head_dim = 256;
+    mc.wide_residual_streams = 3;
+    mc.gdp_n_qk_heads = 24;
+    mc.gdp_n_v_heads = 24;
+    mc.gdp_qk_head_dim = 128;
+    mc.gdp_v_head_dim = 64;
+    mc.gdp_conv_kernel_size = 4;
+    mc.dsa_head_dim = 128;
+    mc.n_routed_experts = 512;
+    mc.num_experts_per_tok = 10;
+    const info = mistral5_weights.PackVramInfo{
+        .mc = mc,
+        .quant_mode = .mxfp4,
+        .n_gdp = 19,
+        .n_dsa = 7,
+        .has_mtp = true,
+        .has_vision = true,
+        .weights_bytes_per_rank = 14 * 1024 * 1024 * 1024,
+        .vis_weights_bytes = 2 * 1024 * 1024 * 1024,
+    };
+    const cfg_2048 = mistral5_engine.EngineConfig{ .max_seq_len = 131_072, .max_chunk = 2048, .max_active_seqs = 1, .kv_mode = .int8_per32, .kv_resident_tokens = 65_536 };
+    var cfg_512 = cfg_2048;
+    cfg_512.max_chunk = 512;
+    const br_2048 = mistral5_engine.estimateVramBreakdown(&info, cfg_2048, 4);
+    const br_512 = mistral5_engine.estimateVramBreakdown(&info, cfg_512, 4);
+    try std.testing.expect(br_512.total_bytes < br_2048.total_bytes);
 }
 
 test {

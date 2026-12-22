@@ -853,9 +853,18 @@ pub const Runner = struct {
             errdefer akv.deinit(device);
 
             const k = try types.loadKernels(allocator, io, device, dev_i, hsaco_dir);
+            var rank_disk_buf: ?[]u8 = null;
+            defer if (rank_disk_buf) |b| allocator.free(b);
             const rank_offload_cfg: ?expert_pager.MoeOffloadConfig = if (offload_cfg_opt) |oc| blk_roc: {
                 var r_oc = oc;
                 r_oc.dev_idx = dev_i;
+                if (tp_world > 1) {
+                    if (oc.disk_path) |dp| {
+                        const p = try std.fmt.allocPrint(allocator, "{s}.r{d}", .{ dp, ri });
+                        rank_disk_buf = p;
+                        r_oc.disk_path = p;
+                    }
+                }
                 break :blk_roc r_oc;
             } else null;
             var w = try weights.loadWeightsEx(allocator, device, &aw, &pack, &mc, tp_world, @intCast(ri), load_vision, load_mtp, rank_offload_cfg, qc_opt);
@@ -1154,6 +1163,16 @@ pub const Runner = struct {
                 is_sub_out,
             );
         }
+    }
+
+    pub fn minLayerVramSlots(self: *const Runner) ?usize {
+        const ep = self.ranks[0].w.expert_pager orelse return null;
+        if (ep.core.num_layers == 0) return null;
+        var min_slots: usize = std.math.maxInt(usize);
+        for (0..ep.core.num_layers) |li| {
+            min_slots = @min(min_slots, ep.layerVramSlots(li));
+        }
+        return min_slots;
     }
 
     pub fn freeBlocksCount(self: *const Runner) u32 {

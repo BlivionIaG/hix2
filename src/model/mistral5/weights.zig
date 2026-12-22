@@ -614,6 +614,54 @@ fn isDsaWkWvEntry(blocks_meta: []const cfgm.LayerBlock, name: []const u8) bool {
     return false;
 }
 
+fn measureHi2BlobMaxSliceBytes(
+    allocator: std.mem.Allocator,
+    pack: *const Pack,
+    ent: *const hix2pack.Hix2PackEntry,
+    n_exp: usize,
+    tp_world: u32,
+) !u64 {
+    if (ent.byte_len < @sizeOf(hi2_v6.Hi2V6BlobHeader) or n_exp == 0 or tp_world == 0) return 0;
+    var hdr_buf: [@sizeOf(hi2_v6.Hi2V6BlobHeader)]u8 align(64) = undefined;
+    try pack.readEntryRange(ent, 0, &hdr_buf);
+    const hdr: *const hi2_v6.Hi2V6BlobHeader = @ptrCast(@alignCast(&hdr_buf));
+    if (!std.mem.eql(u8, &hdr.magic, &hi2_v6.HI2_V6_BLOB_MAGIC) or hdr.num_slices != n_exp) {
+        return std.math.divCeil(u64, std.math.divCeil(u64, ent.byte_len, tp_world) catch unreachable, n_exp) catch unreachable;
+    }
+    const is_soa = (hdr.flags & hi2_v6.BLOB_FLAG_SOA) != 0;
+    const has_blk_scale = (hdr.flags & hi2_v6.BLOB_FLAG_HAS_BLK_SCALE) != 0;
+    const tiles_per_slice: u64 = (@as(u64, hdr.r_slice) / hi2_v6.TILE_H_V6) * (@as(u64, hdr.k_pad) / hi2_v6.TILE_W_V6);
+    var max_codes_bytes: u64 = tiles_per_slice * @as(u64, hdr.n_words) * 4;
+    if (!is_soa and hdr.slice_codes_off_off != 0) {
+        const sco_bytes: usize = n_exp * @sizeOf(u64);
+        if (hdr.slice_codes_off_off + sco_bytes <= ent.byte_len) {
+            const raw_sco = try allocator.alignedAlloc(u8, .fromByteUnits(64), sco_bytes);
+            defer allocator.free(raw_sco);
+            try pack.readEntryRange(ent, hdr.slice_codes_off_off, raw_sco);
+            const sco: []const u64 = @as([*]const u64, @ptrCast(@alignCast(raw_sco.ptr)))[0..n_exp];
+            max_codes_bytes = 0;
+            for (0..n_exp) |s| {
+                const next_w: u64 = if (s + 1 < n_exp) sco[s + 1] else hdr.total_words;
+                const w_s = next_w -| sco[s];
+                max_codes_bytes = @max(max_codes_bytes, w_s * 4);
+            }
+        }
+    }
+    const sh_codes = std.math.divCeil(u64, max_codes_bytes, tp_world) catch unreachable;
+    const sh_to: u64 = if (is_soa) 0 else std.math.divCeil(u64, (tiles_per_slice + 1) * 4, tp_world) catch unreachable;
+    const sh_tc: u64 = if (is_soa) 0 else std.math.divCeil(u64, tiles_per_slice, tp_world) catch unreachable;
+    const sh_rs = std.math.divCeil(u64, @as(u64, hdr.r_slice) * 4, tp_world) catch unreachable;
+    const sh_bs: u64 = if (has_blk_scale and hdr.blk_k > 0)
+        std.math.divCeil(u64, @as(u64, hdr.r_slice) * (hdr.k_pad / hdr.blk_k) * 2, tp_world) catch unreachable
+    else
+        0;
+    return std.mem.alignForward(u64, sh_codes, 64) +
+        std.mem.alignForward(u64, sh_to, 64) +
+        std.mem.alignForward(u64, sh_tc, 64) +
+        std.mem.alignForward(u64, sh_rs, 64) +
+        std.mem.alignForward(u64, sh_bs, 64);
+}
+
 pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_world: u32) !PackVramInfo {
     var pack = try Pack.open(allocator, pack_path, false, false);
     defer pack.deinit();
@@ -643,7 +691,6 @@ pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_
     var moe_experts_bytes: u64 = 0;
     var mtp_bytes: u64 = 0;
     var vis_weights_bytes: u64 = 0;
-    var max_moe_layer_bytes: u64 = 0;
     for (pack.entries) |ent| {
         // Partitioned tensors scale ~1/tp_world (including tok_embeddings & GDP wk/wv); small replicated tensors stay 1x.
         if (std.mem.startsWith(u8, ent.name, "meta.")) continue;
@@ -673,14 +720,17 @@ pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_
             moe_experts_bytes += rank_bytes;
         }
     }
+    var max_moe_page_est: u64 = 0;
     if (n_moe > 0 and qm == .hi2_v6 and mc.n_routed_experts > 0) {
         var nb_buf: [128]u8 = undefined;
         for (blocks_meta) |bm| {
             if (bm.ffn_kind != .shortcut_moe) continue;
             const w1_ent = pack.getEntry(try std.fmt.bufPrint(&nb_buf, "blk.{d}.experts.w1.hi2v6blob", .{bm.block_index})) orelse continue;
             const w2_ent = pack.getEntry(try std.fmt.bufPrint(&nb_buf, "blk.{d}.experts.w2.hi2v6blob", .{bm.block_index})) orelse continue;
-            const l_b = (w1_ent.byte_len + tp_world - 1) / tp_world + (w2_ent.byte_len + tp_world - 1) / tp_world;
-            max_moe_layer_bytes = @max(max_moe_layer_bytes, l_b);
+            const w1_max = try measureHi2BlobMaxSliceBytes(allocator, &pack, w1_ent, mc.n_routed_experts, tp_world);
+            const w2_max = try measureHi2BlobMaxSliceBytes(allocator, &pack, w2_ent, mc.n_routed_experts, tp_world);
+            const slab_max = std.mem.alignForward(u64, std.mem.alignForward(u64, w1_max, 64) + w2_max, 256);
+            max_moe_page_est = @max(max_moe_page_est, slab_max);
         }
     }
     // Tight alignment + hi2v6 descriptor + slice-header + optional vocab_head stage headroom.
@@ -690,10 +740,7 @@ pub fn readPackVramInfo(allocator: std.mem.Allocator, pack_path: []const u8, tp_
     const padded = total_weights_bytes + headroom;
     const non_moe_padded = (total_weights_bytes -| moe_experts_bytes) +
         @as(u64, n_moe) * mc.n_routed_experts * 2 * @sizeOf(abi.Hix2Hi2V6Desc) + headroom;
-    const max_page_est: u64 = if (max_moe_layer_bytes > 0 and mc.n_routed_experts > 0)
-        std.mem.alignForward(u64, (std.math.divCeil(u64, max_moe_layer_bytes, mc.n_routed_experts) catch unreachable) + 1024, 256)
-    else
-        0;
+    const max_page_est: u64 = max_moe_page_est;
     return .{
         .mc = mc,
         .quant_mode = qm,
