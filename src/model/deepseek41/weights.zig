@@ -304,6 +304,7 @@ pub fn loadFromDir(
 ) !DeepSeek41Weights {
     _ = io;
     if (isUnsupportedPackPath(model_dir)) return error.UnsupportedPackFormat;
+    if (!mc.quant_format.isHi2V6()) return error.UnsupportedQuantMethod;
     var dir = try SafetensorsDir.open(allocator, model_dir);
     defer dir.deinit();
 
@@ -542,4 +543,6 @@ test "deepseek41 isUnsupportedPackPath rejects standalone pack/fitq/gguf paths" 
     try std.testing.expect(isUnsupportedPackPath("/tmp/model.fitq"));
     try std.testing.expect(isUnsupportedPackPath("/tmp/model.gguf"));
     try std.testing.expect(!isUnsupportedPackPath("/tmp/DeepSeek-V4.1-Flash"));
+    try std.testing.expect(model_config.QuantFormat.hi2_v6_1.isHi2V6());
+    try std.testing.expect(!model_config.QuantFormat.mxfp4_mxfp8.isHi2V6());
 }

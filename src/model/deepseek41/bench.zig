@@ -34,6 +34,8 @@ pub fn runBench(
     ds41_runner.validateRunnerConfig(&mc, allow_no_engram) catch |err| {
         if (err == error.UnsupportedEngramLayers) {
             try out.print("Error: deepseek41 checkpoint sets engram_layer_mask=0x{x} (Engram layers unsupported in base Metal PR); pass --allow-no-engram to run body-only\n", .{mc.engram_layer_mask});
+        } else if (err == error.UnsupportedQuantMethod) {
+            try out.print("Error: deepseek41 Metal runtime supports HI2 v6.x checkpoints only (got quant={s})\n", .{@tagName(mc.quant_format)});
         } else {
             try out.print("Error: deepseek41 checkpoint geometry unsupported ({s})\n", .{@errorName(err)});
         }

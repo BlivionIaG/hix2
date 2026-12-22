@@ -43,6 +43,9 @@ pub fn validateEngramSupport(mc: *const model_config.ModelConfig, allow_no_engra
 }
 
 pub fn validateRunnerConfig(mc: *const model_config.ModelConfig, allow_no_engram: bool) !void {
+    if (!mc.quant_format.isHi2V6()) {
+        return error.UnsupportedQuantMethod;
+    }
     try validateEngramSupport(mc, allow_no_engram);
     if (mc.n_routed_experts > 512) {
         return error.UnsupportedModelDimensions;
@@ -1440,6 +1443,14 @@ test "deepseek41 validateEngramSupport rejects nonzero engram_layer_mask unless 
 
     mc.engram_layer_mask = 0;
     mc.num_hidden_layers = 4;
+    mc.quant_format = .mxfp4_mxfp8;
+    try std.testing.expectError(error.UnsupportedQuantMethod, validateRunnerConfig(&mc, true));
+    mc.quant_format = .mxfp4;
+    try std.testing.expectError(error.UnsupportedQuantMethod, validateRunnerConfig(&mc, true));
+    mc.quant_format = .mxfp8;
+    try std.testing.expectError(error.UnsupportedQuantMethod, validateRunnerConfig(&mc, true));
+
+    mc.quant_format = .hi2_v6_1;
     mc.n_routed_experts = 513;
     try std.testing.expectError(error.UnsupportedModelDimensions, validateRunnerConfig(&mc, true));
 
