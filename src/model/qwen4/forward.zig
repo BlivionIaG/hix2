@@ -5601,6 +5601,80 @@ pub fn submitLayerQsa(
             }
         }
     }
+    if (self.spotlight) |sp| {
+        const active_idx = r * sp.num_qsa_layers + lw.sub_idx;
+        if (active_idx < sp.sub_active.len and sp.sub_active[active_idx]) {
+            const lse_k = rk.k.qsa_spotlight_lse orelse return error.SpotlightNotSupported;
+            const accum_k = rk.k.qsa_spotlight_accum orelse return error.SpotlightNotSupported;
+            const attn_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
+            const is_ws = (r == 0 and self.qsa_ws != null);
+
+            var toff_sp: u64 = 0;
+            for (items) |it| {
+                const len_i: u32 = @intCast(it.tokens.len);
+                const r_start = it.pos_start;
+                const r_end = it.pos_start + len_i;
+                const ov_start = @max(r_start, sp.query_start);
+                const ov_end = @min(r_end, sp.query_end);
+                if (ov_end > ov_start) {
+                    const q_m = ov_end - ov_start;
+                    const q_off = toff_sp + (ov_start - r_start);
+                    const q_va = rk.scratch.qsa_q.va + q_off * @as(u64, h_q * D) * 2;
+                    var kv_pool_va: u64 = 0;
+                    var kv_host_pool_va: u64 = 0;
+                    var kv_res_va: u64 = 0;
+                    var bt_va: u64 = 0;
+                    if (is_ws) {
+                        const ws = &(self.qsa_ws.?);
+                        const base_slot = try ws.pool.ramBaseSlot(@intCast(it.sl.slot_idx), @intCast(lw.sub_idx));
+                        kv_pool_va = ws.pool.ramSlotVa(base_slot);
+                    } else {
+                        const kp = &(rk.kv_pager.*.?);
+                        const max_blks = kp.maxLogicalBlocksForLayer(lw.sub_idx);
+                        bt_va = kp.block_table_slices[lw.sub_idx].va + @as(u64, it.sl.slot_idx) * max_blks * 4;
+                        if (rk.qsa_kvstream.*) |*qs| {
+                            kv_pool_va = qs.ringLayerVa(lw.sub_idx);
+                            kv_host_pool_va = qs.hostLayerVa(lw.sub_idx);
+                            kv_res_va = qs.resVa(lw.sub_idx);
+                        } else {
+                            kv_pool_va = kp.kv_pool_slices[lw.sub_idx].va;
+                        }
+                    }
+                    const hw_va = if (sp.per_head) 0 else sp.head_w_vas[active_idx];
+                    const out_va = if (sp.per_head)
+                        sp.rank_out_va[r] + @as(u64, lw.sub_idx) * h_q * sp.ctx_len * 4
+                    else
+                        sp.rank_out_va[r];
+                    const sa = abi.Hix2Qwen4SpotlightArgs{
+                        .q_va = q_va,
+                        .kv_pool_va = kv_pool_va,
+                        .kv_host_pool_va = kv_host_pool_va,
+                        .kv_res_va = kv_res_va,
+                        .block_table_va = bt_va,
+                        .lse_l2_va = sp.rank_lse_va[r],
+                        .head_weights_va = hw_va,
+                        .out_scores_va = out_va,
+                        .num_q_heads = h_q,
+                        .num_kv_heads = h_kv,
+                        .head_dim = D,
+                        .block_size = 16,
+                        .kv_mode = @backingInt(self.cfg.kv_mode),
+                        .q_m = q_m,
+                        .q_pos_start = ov_start,
+                        .ctx_start = sp.ctx_start,
+                        .ctx_len = sp.ctx_len,
+                        .attn_scale = attn_scale,
+                        .inv_q_total = sp.inv_q_total,
+                        .pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, lse_k, .{ q_m, h_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sa), null, q_pipe);
+                    const gy: u32 = if (hw_va != 0) 1 else h_q;
+                    try self.device.submitKernelEx(rk.q, accum_k, .{ sp.ctx_len, gy, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sa), null, q_pipe);
+                }
+                toff_sp += len_i;
+            }
+        }
+    }
     try submitV5Dense(self, rk, rk.scratch.qsa_attn_out.va, qw.o, rk.scratch.sub_out.va, m_tot, H, false);
     if (solospec_lora_qsa) |ss| {
         _ = try ss.submitLoraForProj(rk, rk.rank, layer_idx, .o_proj, rk.scratch.qsa_attn_out.va, h_q * D, rk.scratch.sub_out.va, H, m_tot, self.device, q_pipe);
@@ -8263,7 +8337,7 @@ fn forwardBatchImpl(
         }
     }
 
-    const can_use_graph = canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
+    const can_use_graph = (self.spotlight == null) and canUseForwardGraph(self.cfg.enable_graphs, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio);
     const use_split_graph = can_use_graph and (self.w.expert_pager != null);
     var has_decode_item = false;
     for (items) |it| {

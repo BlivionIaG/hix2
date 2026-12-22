@@ -2,6 +2,7 @@ const std = @import("std");
 const model_config = @import("../loader/model_config.zig");
 const api = @import("../server/openai_anthropic.zig");
 const mm = @import("../server/multimodal_decode.zig");
+const spotlight_types = @import("spotlight_types.zig");
 
 pub const ModelInfo = struct {
     arch: model_config.ModelArch = .inkling2_loop,
@@ -49,6 +50,14 @@ pub const TokenDelta = struct {
     cached_prompt_tokens: usize = 0,
 };
 
+pub const SpotlightThinking = spotlight_types.SpotlightThinking;
+pub const SpotlightHeadWeight = spotlight_types.SpotlightHeadWeight;
+pub const SpotlightQuerySlice = spotlight_types.SpotlightQuerySlice;
+pub const SpotlightRequest = spotlight_types.SpotlightRequest;
+pub const SpotlightHeadScores = spotlight_types.SpotlightHeadScores;
+pub const SpotlightQueryScores = spotlight_types.SpotlightQueryScores;
+pub const SpotlightResult = spotlight_types.SpotlightResult;
+
 pub const EngineBackend = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -70,6 +79,11 @@ pub const EngineBackend = struct {
         clearRadixCache: *const fn (ptr: *anyopaque) void,
         formatProfileJson: ?*const fn (ptr: *const anyopaque, allocator: std.mem.Allocator) anyerror!?[]u8 = null,
         profSessionOpaque: ?*const fn (ptr: *const anyopaque) ?*anyopaque = null,
+        spotlightScore: ?*const fn (
+            ptr: *anyopaque,
+            allocator: std.mem.Allocator,
+            req: SpotlightRequest,
+        ) anyerror!SpotlightResult = null,
     };
 
     pub fn enqueue(
@@ -120,6 +134,19 @@ pub const EngineBackend = struct {
         return null;
     }
 
+    pub fn supportsSpotlight(self: EngineBackend) bool {
+        return self.vtable.spotlightScore != null;
+    }
+
+    pub fn spotlightScore(
+        self: EngineBackend,
+        allocator: std.mem.Allocator,
+        req: SpotlightRequest,
+    ) !SpotlightResult {
+        const f = self.vtable.spotlightScore orelse return error.SpotlightNotSupported;
+        return f(self.ptr, allocator, req);
+    }
+
     /// Generates an `EngineBackend` vtable shim for any engine type `T` implementing
     /// `enqueue`, `cancelRequest`, `step`, `takeDeltas`, `hasActiveWork`,
     /// `snapshotMetrics`, `modelInfo`, and `clearRadixCache` (plus optional profiling hooks).
@@ -161,6 +188,9 @@ pub const EngineBackend = struct {
                 }
                 return null;
             }
+            fn sSpotlightScore(p: *anyopaque, allocator: std.mem.Allocator, req: SpotlightRequest) anyerror!SpotlightResult {
+                return @as(*T, @ptrCast(@alignCast(p))).spotlightScore(allocator, req);
+            }
             const vtable = VTable{
                 .enqueue = sEnqueue,
                 .cancelRequest = sCancelRequest,
@@ -172,6 +202,7 @@ pub const EngineBackend = struct {
                 .clearRadixCache = sClearRadixCache,
                 .formatProfileJson = sFormatProfileJson,
                 .profSessionOpaque = sProfSessionOpaque,
+                .spotlightScore = if (@hasDecl(T, "spotlightScore")) sSpotlightScore else null,
             };
         };
         return .{ .ptr = ptr, .vtable = &Shim.vtable };

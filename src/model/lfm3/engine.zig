@@ -1134,6 +1134,254 @@ pub const Lfm3Engine = struct {
         return backend_mod.EngineBackend.from(Lfm3Engine, self);
     }
 
+    pub fn spotlightScore(
+        self: *Lfm3Engine,
+        allocator: std.mem.Allocator,
+        req: backend_mod.SpotlightRequest,
+    ) anyerror!backend_mod.SpotlightResult {
+        if (self.hasActiveWork()) return error.EngineBusy;
+        if (self.rn.k.spotlight_lse == null or self.rn.k.spotlight_accum == null) {
+            return error.SpotlightNotSupported;
+        }
+        const prefix_len = req.prefix_tokens.len;
+        if (prefix_len == 0 or req.queries.len == 0 or req.ctx_tok_end <= req.ctx_tok_start or req.ctx_tok_end > prefix_len) {
+            return error.InvalidSpotlightRequest;
+        }
+        for (req.queries) |q| {
+            if (q.tokens.len == 0 or q.probe_start >= q.tokens.len or prefix_len + q.tokens.len > self.cfg.max_seq_len) {
+                return error.InvalidSpotlightRequest;
+            }
+        }
+
+        var full_layers: [C.layers]u8 = undefined;
+        var num_full: usize = 0;
+        var capture = runner.SpotlightCapture{
+            .ctx_start = @intCast(req.ctx_tok_start),
+            .ctx_len = @intCast(req.ctx_tok_end - req.ctx_tok_start),
+            .query_start = 0,
+            .query_end = 0,
+            .inv_q_total = 1.0,
+            .per_head = req.per_head,
+            .lse_va = 0,
+            .out_scores_va = 0,
+        };
+        for (0..C.layers) |li| {
+            if (C.kinds[li] == .full_attn) {
+                capture.layer_full_idx[li] = @intCast(num_full);
+                full_layers[num_full] = @intCast(li);
+                num_full += 1;
+            }
+        }
+        if (num_full == 0) return error.SpotlightNotSupported;
+
+        var layer_weights: [C.layers][C.n_q]f32 = @splat(@splat(0.0));
+        if (req.heads.len > 0) {
+            var sum_w: f32 = 0.0;
+            for (req.heads) |hw| {
+                if (hw.layer < C.layers and C.kinds[hw.layer] == .full_attn and hw.head < C.n_q) {
+                    layer_weights[hw.layer][hw.head] += hw.weight;
+                    sum_w += @abs(hw.weight);
+                }
+            }
+            if (sum_w <= 0.0) return error.InvalidSpotlightRequest;
+            const inv_w: f32 = 1.0 / sum_w;
+            for (full_layers[0..num_full]) |li| {
+                var active = req.per_head;
+                for (0..C.n_q) |h| {
+                    layer_weights[li][h] *= inv_w;
+                    if (layer_weights[li][h] != 0.0) active = true;
+                }
+                capture.layer_active[li] = active;
+            }
+        } else {
+            const first_fi: usize = switch (req.thinking) {
+                .low => num_full - @max(@as(usize, 1), num_full / 3),
+                .med => num_full / 2,
+                .high, .max => 0,
+            };
+            const active_layers = num_full - first_fi;
+            const uniform_w: f32 = 1.0 / @as(f32, @floatFromInt(active_layers * C.n_q));
+            for (full_layers[first_fi..num_full]) |li| {
+                for (0..C.n_q) |h| {
+                    layer_weights[li][h] = uniform_w;
+                }
+                capture.layer_active[li] = true;
+            }
+            if (req.per_head) {
+                for (full_layers[0..num_full]) |li| capture.layer_active[li] = true;
+            }
+        }
+
+        const ctx_len = req.ctx_tok_end - req.ctx_tok_start;
+        const lse_bytes = @as(usize, self.cfg.max_chunk) * C.n_q * @sizeOf(f32);
+        const lse_buf = try self.device.allocMem(0, lse_bytes, .host_pinned);
+        defer self.device.freeMem(lse_buf);
+        capture.lse_va = lse_buf.va;
+
+        const out_elems = if (req.per_head) num_full * C.n_q * ctx_len else ctx_len;
+        const out_bytes = out_elems * @sizeOf(f32);
+        const out_buf = try self.device.allocMem(0, out_bytes, .host_pinned);
+        defer self.device.freeMem(out_buf);
+        const out_host_bytes = out_buf.host_ptr orelse return error.OutOfMemory;
+        capture.out_scores_va = out_buf.va;
+
+        var hw_buf_opt: ?hal.GpuBuf = null;
+        defer if (hw_buf_opt) |hb| self.device.freeMem(hb);
+        if (!req.per_head) {
+            const hw_bytes = num_full * C.n_q * @sizeOf(f32);
+            const hw_buf = try self.device.allocMem(0, hw_bytes, .host_pinned);
+            hw_buf_opt = hw_buf;
+            const hw_bytes_ptr = hw_buf.host_ptr orelse return error.OutOfMemory;
+            const hw_f32: [*]f32 = @ptrCast(@alignCast(hw_bytes_ptr));
+            for (full_layers[0..num_full], 0..) |li, fi| {
+                const off = fi * C.n_q;
+                @memcpy(hw_f32[off .. off + C.n_q], &layer_weights[li]);
+                capture.layer_head_w_va[li] = hw_buf.va + off * @sizeOf(f32);
+            }
+        }
+
+        // Prefix-cache lookup across the shared context prefix [0..prefix_len).
+        const hit = self.findHit(req.prefix_tokens, 0);
+        const sl = self.pickIdle(hit.src) orelse hit.src orelse return error.EngineBusy;
+        self.releaseImages(sl);
+        sl.runs = &.{};
+        if (hit.src) |src| {
+            if (src != sl) {
+                const k = hit.snap_idx + 1;
+                try self.copyKvPrefix(sl, src, hit.pos, k, hit.snap_idx);
+                sl.snap_pos.clearRetainingCapacity();
+                sl.snap_pos.appendSliceAssumeCapacity(src.snap_pos.items[0..k]);
+            } else {
+                sl.snap_pos.shrinkRetainingCapacity(hit.snap_idx + 1);
+                try self.copyBytes(sl.state.conv_all.va, sl.snap.va + hit.snap_idx * runner.SeqState.conv_bytes, runner.SeqState.conv_bytes);
+            }
+            self.total_prefix_hits += 1;
+            self.total_prefix_hit_tokens += hit.pos;
+        } else {
+            try sl.state.reset(self.allocator, self.device, &self.arena);
+            sl.snap_pos.clearRetainingCapacity();
+        }
+        sl.in_use = true;
+        defer sl.in_use = false;
+        sl.steer_cache_salt = 0;
+        sl.processed_pos = hit.pos;
+        sl.keys.clearRetainingCapacity();
+        try sl.keys.appendSlice(self.allocator, req.prefix_tokens);
+        sl.history.clearRetainingCapacity();
+        try sl.history.appendSlice(self.allocator, req.prefix_tokens);
+
+        self.rn.spotlight = null;
+        defer self.rn.spotlight = null;
+
+        // Phase 1: Prefill uncached context tokens ONCE for all questions.
+        while (sl.processed_pos < prefix_len) {
+            const chunk = @min(@as(usize, self.cfg.max_chunk), prefix_len - sl.processed_pos);
+            _ = try self.runPrefill(sl, req.prefix_tokens[sl.processed_pos .. sl.processed_pos + chunk], @intCast(sl.processed_pos), false);
+            sl.processed_pos += chunk;
+            self.total_prefill_tokens_computed += chunk;
+        }
+        if (hit.pos < prefix_len) {
+            if (sl.snap_pos.items.len >= snapCap(self.cfg) and snapCap(self.cfg) > 0) {
+                sl.snap_pos.shrinkRetainingCapacity(snapCap(self.cfg) - 1);
+            }
+            try self.snapshot(sl, prefix_len);
+        }
+        const ctx_snap_idx: ?usize = if (sl.snap_pos.items.len > 0 and sl.snap_pos.items[sl.snap_pos.items.len - 1] == prefix_len)
+            sl.snap_pos.items.len - 1
+        else
+            null;
+
+        const q_scores = try allocator.alloc(backend_mod.SpotlightQueryScores, req.queries.len);
+        var q_done: usize = 0;
+        errdefer {
+            for (q_scores[0..q_done]) |qs| {
+                allocator.free(qs.token_scores);
+                for (qs.head_scores) |hs| allocator.free(hs.token_scores);
+                if (qs.head_scores.len > 0) allocator.free(qs.head_scores);
+            }
+            allocator.free(q_scores);
+        }
+
+        const out_f32: [*]const f32 = @ptrCast(@alignCast(out_host_bytes));
+
+        // Phase 2: Evaluate each question's suffix against the shared prefix KV cache (0 decode tokens).
+        self.rn.spotlight = &capture;
+        for (req.queries, 0..) |q_item, qi| {
+            if (qi > 0) {
+                if (ctx_snap_idx) |sidx| {
+                    try self.copyBytes(sl.state.conv_all.va, sl.snap.va + sidx * runner.SeqState.conv_bytes, runner.SeqState.conv_bytes);
+                } else {
+                    try sl.state.reset(self.allocator, self.device, &self.arena);
+                    var ppos: usize = 0;
+                    self.rn.spotlight = null;
+                    while (ppos < prefix_len) {
+                        const ch = @min(@as(usize, self.cfg.max_chunk), prefix_len - ppos);
+                        _ = try self.runPrefill(sl, req.prefix_tokens[ppos .. ppos + ch], @intCast(ppos), false);
+                        ppos += ch;
+                    }
+                    self.rn.spotlight = &capture;
+                }
+                sl.processed_pos = prefix_len;
+            }
+
+            @memset(out_host_bytes[0..out_bytes], 0);
+            capture.query_start = @intCast(prefix_len + q_item.probe_start);
+            capture.query_end = @intCast(prefix_len + q_item.tokens.len);
+            capture.inv_q_total = 1.0 / @as(f32, @floatFromInt(q_item.tokens.len - q_item.probe_start));
+
+            var q_off: usize = 0;
+            while (q_off < q_item.tokens.len) {
+                const chunk = @min(@as(usize, self.cfg.max_chunk), q_item.tokens.len - q_off);
+                _ = try self.runPrefill(sl, q_item.tokens[q_off .. q_off + chunk], @intCast(prefix_len + q_off), false);
+                q_off += chunk;
+                sl.processed_pos += chunk;
+                self.total_prefill_tokens_computed += chunk;
+            }
+
+            const token_scores = try allocator.alloc(f32, ctx_len);
+            errdefer allocator.free(token_scores);
+
+            if (req.per_head) {
+                @memset(token_scores, 0.0);
+                const n_emit = num_full * C.n_q;
+                const head_scores = try allocator.alloc(backend_mod.SpotlightHeadScores, n_emit);
+                var h_done: usize = 0;
+                errdefer {
+                    for (head_scores[0..h_done]) |hs| allocator.free(hs.token_scores);
+                    allocator.free(head_scores);
+                }
+                for (full_layers[0..num_full], 0..) |li, fi| {
+                    for (0..C.n_q) |h| {
+                        const src_off = (fi * C.n_q + h) * ctx_len;
+                        const h_buf = try allocator.alloc(f32, ctx_len);
+                        @memcpy(h_buf, out_f32[src_off .. src_off + ctx_len]);
+                        const w = layer_weights[li][h];
+                        if (w != 0.0) {
+                            for (0..ctx_len) |ti| {
+                                token_scores[ti] += h_buf[ti] * w;
+                            }
+                        }
+                        head_scores[h_done] = .{
+                            .layer = li,
+                            .head = @intCast(h),
+                            .token_scores = h_buf,
+                        };
+                        h_done += 1;
+                    }
+                }
+                q_scores[qi] = .{ .token_scores = token_scores, .head_scores = head_scores };
+            } else {
+                @memcpy(token_scores, out_f32[0..ctx_len]);
+                q_scores[qi] = .{ .token_scores = token_scores };
+            }
+            q_done += 1;
+        }
+
+        self.tick += 1;
+        sl.last_used = self.tick;
+        return .{ .query_scores = q_scores };
+    }
+
     pub fn syncProfMem(self: *Lfm3Engine) void {
         const p = self.prof orelse return;
         const kv_tot: u64 = self.slots.len * runner.SeqState.bytes(self.cfg.max_seq_len);
