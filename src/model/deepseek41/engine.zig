@@ -295,15 +295,15 @@ pub const DeepSeek41Engine = struct {
         return util.sampling.sampleFromLogits(self.logits_host, sl.sampling, 0.0, u);
     }
 
-    fn finishSlot(self: *DeepSeek41Engine, sl: *Slot, tok: u32, reason: []const u8) !void {
+    fn finishSlot(self: *DeepSeek41Engine, sl: *Slot, tok: ?u32, reason: []const u8) !void {
         sl.in_use = false;
         self.tick += 1;
         sl.last_used = self.tick;
         self.total_requests_completed += 1;
         try self.deltas.append(self.allocator, .{
             .req_id = sl.req_id,
-            .token_id = tok,
-            .emit_text = true,
+            .token_id = tok orelse 0,
+            .emit_text = (tok != null),
             .finished = true,
             .finish_reason = reason,
             .prompt_tokens = sl.orig_prompt_len,
@@ -368,27 +368,30 @@ pub const DeepSeek41Engine = struct {
             self.pf_cursor = (idx + 1) % n;
 
             if (sl.processed_pos == sl.orig_prompt_len) {
-                const tok = try self.pickNextToken(sl, greedy);
-                sl.generated_count = 1;
-                const is_eos = self.eos.contains(sl.eos_token_id, tok);
-                const max_hit = (sl.sampling.max_tokens > 0 and sl.generated_count >= sl.sampling.max_tokens) or
-                    (sl.processed_pos + 1 >= self.cfg.max_seq_len);
                 if (sl.sampling.max_tokens == 0) {
-                    try self.finishSlot(sl, tok, "length");
-                } else if (is_eos or max_hit) {
-                    try self.finishSlot(sl, tok, if (is_eos) "stop" else "length");
+                    sl.generated_count = 0;
+                    try self.finishSlot(sl, null, "length");
                 } else {
-                    try sl.history.append(self.allocator, tok);
-                    try self.deltas.append(self.allocator, .{
-                        .req_id = sl.req_id,
-                        .token_id = tok,
-                        .emit_text = true,
-                        .finished = false,
-                        .finish_reason = "",
-                        .prompt_tokens = sl.orig_prompt_len,
-                        .completion_tokens = sl.generated_count,
-                        .cached_prompt_tokens = sl.cached_prompt_tokens,
-                    });
+                    const tok = try self.pickNextToken(sl, greedy);
+                    sl.generated_count = 1;
+                    const is_eos = self.eos.contains(sl.eos_token_id, tok);
+                    const max_hit = (sl.generated_count >= sl.sampling.max_tokens) or
+                        (sl.processed_pos + 1 >= self.cfg.max_seq_len);
+                    if (is_eos or max_hit) {
+                        try self.finishSlot(sl, tok, if (is_eos) "stop" else "length");
+                    } else {
+                        try sl.history.append(self.allocator, tok);
+                        try self.deltas.append(self.allocator, .{
+                            .req_id = sl.req_id,
+                            .token_id = tok,
+                            .emit_text = true,
+                            .finished = false,
+                            .finish_reason = "",
+                            .prompt_tokens = sl.orig_prompt_len,
+                            .completion_tokens = sl.generated_count,
+                            .cached_prompt_tokens = sl.cached_prompt_tokens,
+                        });
+                    }
                 }
             }
             return true;
@@ -481,3 +484,31 @@ pub const DeepSeek41Engine = struct {
         }
     }
 };
+
+test "deepseek41 finishSlot emits zero-token completion when tok is null" {
+    const allocator = std.testing.allocator;
+    var eng: DeepSeek41Engine = undefined;
+    eng.allocator = allocator;
+    eng.tick = 1;
+    eng.total_requests_completed = 0;
+    eng.deltas = .empty;
+    defer eng.deltas.deinit(allocator);
+
+    var sl = Slot{
+        .slot_idx = 0,
+        .kv = undefined,
+        .in_use = true,
+        .req_id = 7,
+        .orig_prompt_len = 5,
+        .generated_count = 0,
+        .cached_prompt_tokens = 2,
+    };
+    try eng.finishSlot(&sl, null, "length");
+    try std.testing.expect(!sl.in_use);
+    try std.testing.expectEqual(@as(usize, 1), eng.deltas.items.len);
+    try std.testing.expect(!eng.deltas.items[0].emit_text);
+    try std.testing.expect(eng.deltas.items[0].finished);
+    try std.testing.expectEqual(@as(u32, 0), eng.deltas.items[0].token_id);
+    try std.testing.expectEqual(@as(usize, 0), eng.deltas.items[0].completion_tokens);
+    try std.testing.expectEqualStrings("length", eng.deltas.items[0].finish_reason);
+}

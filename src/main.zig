@@ -1203,6 +1203,8 @@ test {
     _ = @import("mem/engram_prefetch.zig");
     _ = @import("model/deepseek41/config.zig");
     _ = @import("model/deepseek41/loader.zig");
+    _ = @import("model/deepseek41/runner.zig");
+    _ = @import("model/deepseek41/engine.zig");
     _ = deepseek41_test;
     _ = cli_args;
     _ = cli_suites;
