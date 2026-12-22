@@ -4135,16 +4135,17 @@ pub const Qwen4Engine = struct {
         const out_bytes_rank = out_elems_rank * @sizeOf(f32);
         const hw_bytes_rank = num_qsa * h_q_local * @sizeOf(f32);
 
+        var gpu_drained = true;
         var rank_lse_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
         var rank_out_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
         var rank_hw_bufs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null);
-        defer {
+        defer if (gpu_drained) {
             for (0..w) |r| {
                 if (rank_lse_bufs[r]) |b| self.device.freeMem(b);
                 if (rank_out_bufs[r]) |b| self.device.freeMem(b);
                 if (rank_hw_bufs[r]) |b| self.device.freeMem(b);
             }
-        }
+        };
 
         for (0..w) |r| {
             const rk = self.rankAt(r);
@@ -4191,7 +4192,7 @@ pub const Qwen4Engine = struct {
         const sl = free_slot orelse return error.EngineBusy;
         try self.drainInflightPrefill();
         try self.zeroSlotState(sl);
-        defer self.freeSequenceAllRanks(sl.slot_idx);
+        defer if (gpu_drained) self.freeSequenceAllRanks(sl.slot_idx);
 
         sl.history.clearRetainingCapacity();
         try sl.history.appendSlice(self.allocator, req.prefix_tokens);
@@ -4200,18 +4201,34 @@ pub const Qwen4Engine = struct {
         sl.vis_dst_pos = &.{};
         sl.rope_delta = 0;
         sl.in_use = true;
-        defer sl.in_use = false;
+        defer if (gpu_drained) {
+            sl.in_use = false;
+        };
         sl.prompt_len = prefix_len;
         sl.processed_pos = 0;
         sl.generated_count = 0;
 
         self.spotlight = null;
         defer self.spotlight = null;
+        errdefer {
+            self.drainInflightPrefill() catch {
+                gpu_drained = false;
+            };
+        }
 
         var dummy_out = [_]u32{0};
         // Phase 1: Prefill shared prefix tokens ONCE for all questions.
         while (sl.processed_pos < prefix_len) {
             const chunk = @min(@as(usize, self.cfg.max_chunk), prefix_len - sl.processed_pos);
+            if (self.kv_pager) |_| {
+                const cur_blks = (sl.processed_pos + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+                const end_blks = (sl.processed_pos + chunk + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+                const need = end_blks -| cur_blks;
+                if (need > 0) {
+                    const ok = try self.ensureKvBudgetExcludingPrefix(need, sl.slot_idx, &.{});
+                    if (!ok) return error.OutOfMemory;
+                }
+            }
             const item = types.BatchSeqItem{
                 .sl = sl,
                 .tokens = req.prefix_tokens[sl.processed_pos .. sl.processed_pos + chunk],
@@ -4285,6 +4302,15 @@ pub const Qwen4Engine = struct {
             var q_off: usize = 0;
             while (q_off < q_item.tokens.len) {
                 const chunk = @min(@as(usize, self.cfg.max_chunk), q_item.tokens.len - q_off);
+                if (self.kv_pager) |_| {
+                    const cur_blks = (sl.processed_pos + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+                    const end_blks = (sl.processed_pos + chunk + RadixMod.BLOCK_SIZE - 1) / RadixMod.BLOCK_SIZE;
+                    const need = end_blks -| cur_blks;
+                    if (need > 0) {
+                        const ok = try self.ensureKvBudgetExcludingPrefix(need, sl.slot_idx, &.{});
+                        if (!ok) return error.OutOfMemory;
+                    }
+                }
                 const item = types.BatchSeqItem{
                     .sl = sl,
                     .tokens = q_item.tokens[q_off .. q_off + chunk],

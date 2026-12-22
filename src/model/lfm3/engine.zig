@@ -1213,21 +1213,24 @@ pub const Lfm3Engine = struct {
             }
         }
 
+        var gpu_idle = true;
         const ctx_len = req.ctx_tok_end - req.ctx_tok_start;
         const lse_bytes = @as(usize, self.cfg.max_chunk) * C.n_q * @sizeOf(f32);
         const lse_buf = try self.device.allocMem(0, lse_bytes, .host_pinned);
-        defer self.device.freeMem(lse_buf);
+        defer if (gpu_idle) self.device.freeMem(lse_buf);
         capture.lse_va = lse_buf.va;
 
         const out_elems = if (req.per_head) num_full * C.n_q * ctx_len else ctx_len;
         const out_bytes = out_elems * @sizeOf(f32);
         const out_buf = try self.device.allocMem(0, out_bytes, .host_pinned);
-        defer self.device.freeMem(out_buf);
+        defer if (gpu_idle) self.device.freeMem(out_buf);
         const out_host_bytes = out_buf.host_ptr orelse return error.OutOfMemory;
         capture.out_scores_va = out_buf.va;
 
         var hw_buf_opt: ?hal.GpuBuf = null;
-        defer if (hw_buf_opt) |hb| self.device.freeMem(hb);
+        defer if (gpu_idle) {
+            if (hw_buf_opt) |hb| self.device.freeMem(hb);
+        };
         if (!req.per_head) {
             const hw_bytes = num_full * C.n_q * @sizeOf(f32);
             const hw_buf = try self.device.allocMem(0, hw_bytes, .host_pinned);
@@ -1263,7 +1266,10 @@ pub const Lfm3Engine = struct {
             sl.snap_pos.clearRetainingCapacity();
         }
         sl.in_use = true;
-        defer sl.in_use = false;
+        defer if (gpu_idle) {
+            sl.in_use = false;
+        };
+        sl.sampling = .{};
         sl.steer_cache_salt = 0;
         sl.processed_pos = hit.pos;
         sl.keys.clearRetainingCapacity();
@@ -1273,6 +1279,11 @@ pub const Lfm3Engine = struct {
 
         self.rn.spotlight = null;
         defer self.rn.spotlight = null;
+        errdefer {
+            self.rn.sync() catch {
+                gpu_idle = false;
+            };
+        }
 
         // Phase 1: Prefill uncached context tokens ONCE for all questions.
         while (sl.processed_pos < prefix_len) {

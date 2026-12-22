@@ -380,8 +380,9 @@ pub fn parseSpotlightRequestWithMaxItems(
     errdefer allocator.free(model_name);
     if (root.get("model")) |mv| {
         if (mv != .string) return error.InvalidSpotlightRequest;
+        const next_model = try allocator.dupe(u8, mv.string);
         allocator.free(model_name);
-        model_name = try allocator.dupe(u8, mv.string);
+        model_name = next_model;
     }
 
     var per_head = false;

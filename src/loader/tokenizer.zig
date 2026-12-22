@@ -36,6 +36,8 @@ pub const BpeTokenizer = struct {
     single_digit_numbers: bool = false,
     is_tekken: bool = false,
     tekken_num_special: u32 = 0,
+    max_non_ws_tok_bytes: u32 = 1,
+    max_ws_tok_bytes: u32 = 1,
 
     // Precomputed ByteLevel bijection
     byte_to_utf8: [256][4]u8,
@@ -312,6 +314,7 @@ pub const BpeTokenizer = struct {
             }
         }
 
+        self.computeMaxTokenBytes();
         return self;
     }
 
@@ -455,6 +458,47 @@ pub const BpeTokenizer = struct {
                 }
             }
         }
+        self.computeMaxTokenBytes();
+    }
+
+    fn computeMaxTokenBytes(self: *BpeTokenizer) void {
+        var max_non_ws: u32 = 1;
+        var max_ws: u32 = 1;
+        for (self.id_to_bytes, 0..) |b, tid| {
+            if (tid < self.id_is_special.len and self.id_is_special[tid]) continue;
+            if (b.len == 0) continue;
+            var all_ws = true;
+            for (b) |ch| {
+                if (ch != ' ' and ch != '\t' and ch != '\r' and ch != '\n') {
+                    all_ws = false;
+                    break;
+                }
+            }
+            const len_u32: u32 = @intCast(@min(b.len, std.math.maxInt(u32)));
+            if (all_ws) {
+                if (len_u32 > max_ws) max_ws = len_u32;
+            } else {
+                if (len_u32 > max_non_ws) max_non_ws = len_u32;
+            }
+        }
+        self.max_non_ws_tok_bytes = max_non_ws;
+        self.max_ws_tok_bytes = max_ws;
+    }
+
+    fn checkChunkBudget(self: *const BpeTokenizer, chunk: []const u8, out_spans: ?*const SpanSink) !void {
+        const os = out_spans orelse return;
+        const cap = os.max_tokens orelse return;
+        const rem = cap -| os.list.items.len;
+        var all_ws = true;
+        for (chunk) |ch| {
+            if (ch != ' ' and ch != '\t' and ch != '\r' and ch != '\n') {
+                all_ws = false;
+                break;
+            }
+        }
+        const per_tok: usize = @max(@as(usize, if (all_ws) self.max_ws_tok_bytes else self.max_non_ws_tok_bytes), 1);
+        const max_bytes = std.math.mul(usize, rem, per_tok) catch std.math.maxInt(usize);
+        if (chunk.len > max_bytes) return error.SequenceTooLong;
     }
 
     pub fn deinit(self: *BpeTokenizer) void {
@@ -932,6 +976,7 @@ pub const BpeTokenizer = struct {
             }
             return;
         }
+        try self.checkChunkBudget(chunk, out_spans);
 
         const STACK_CAP: usize = 64;
         var stack_toks: [STACK_CAP]u32 = undefined;
@@ -1086,6 +1131,7 @@ pub const BpeTokenizer = struct {
                 }
             }
         }
+        try self.checkChunkBudget(chunk, out_spans);
 
         const STACK_CAP: usize = 64;
         var stack_toks: [STACK_CAP]u32 = undefined;
@@ -1689,5 +1735,15 @@ test "BpeTokenizer encodeWithSpans covers ByteLevel text contiguously across lin
     try std.testing.expectError(
         error.SequenceTooLong,
         tok.encodeWithSpansBounded(fba.allocator(), &long_buf, false, 16),
+    );
+
+    // Single unsplit contiguous ASCII letter run (32 KiB word) also fails fast before BPE scratch allocs.
+    const long_word = try allocator.alloc(u8, 32 * 1024);
+    defer allocator.free(long_word);
+    @memset(long_word, 'a');
+    fba.reset();
+    try std.testing.expectError(
+        error.SequenceTooLong,
+        tok.encodeWithSpansBounded(fba.allocator(), long_word, false, 16),
     );
 }

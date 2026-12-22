@@ -34,6 +34,8 @@ class ProbeCase:
 
 
 def build_probe_cases(num_lines: int, depths: list[float], seed: int) -> list[ProbeCase]:
+    if num_lines < 2:
+        raise ValueError(f"--lines must be >= 2 for needle/background calibration, got {num_lines}")
     tokens_a = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"]
     tokens_b = ["scheduler", "allocator", "kv_pager", "radix", "megakernel", "tokenizer", "attention", "dispatch"]
     cases: list[ProbeCase] = []
@@ -70,7 +72,9 @@ def post_spotlight(
 ) -> dict[str, Any]:
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     headers = {"Content-Type": "application/json"}
-    if use_zstd and shutil.which("zstd"):
+    if use_zstd:
+        if not shutil.which("zstd"):
+            raise RuntimeError("--zstd requested but 'zstd' executable was not found in PATH")
         raw = subprocess.check_output(["zstd", "-q", "-c"], input=raw)
         headers["Content-Encoding"] = "zstd"
 
@@ -212,7 +216,7 @@ def verify_stencil_roundtrip(url: str, model: str, cases: list[ProbeCase], heads
     scores = resp["answers"][ref.probe_id]["scores"]
     top_idx = max(range(len(scores)), key=lambda i: scores[i])
     return {
-        "verified": True,
+        "verified": (top_idx + 1 == ref.needle_line),
         "expected_line": ref.needle_line,
         "top_predicted_line": top_idx + 1,
         "top_score": scores[top_idx],
@@ -257,6 +261,13 @@ def main() -> int:
             f"  L{h['layer']:02d}.H{h['head']:02d}: mrr={h['mrr']:.4f} "
             f"top1={h['top1_rate']:.2f} contrast={h['mean_contrast']:.2f}"
         )
+    if args.verify_stencil and not calibration["stencil_verification"]["verified"]:
+        print(
+            f"Stencil verification FAILED: expected line {calibration['stencil_verification']['expected_line']}, "
+            f"got {calibration['stencil_verification']['top_predicted_line']}",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

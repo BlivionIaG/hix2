@@ -747,7 +747,6 @@ __device__ __forceinline__ uint64_t hix2_qsa_spotlight_rec_ptr(
             if (m >= 0) {
                 pb = static_cast<uint32_t>(m);
             } else if (kv_host_pool_va != 0ull) {
-                pb = static_cast<uint32_t>(-(m + 1));
                 pool_va = kv_host_pool_va;
             } else {
                 return 0ull;

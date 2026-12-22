@@ -5140,14 +5140,19 @@ pub fn submitLayerQsa(
         }
     }
 
-    if (r == 0 and self.qsa_ws != null) {
+    const is_ws_rank0 = (r == 0 and self.qsa_ws != null);
+    const is_stream_layer = !is_ws_rank0 and (rk.qsa_kvstream.* != null);
+    const is_stage_layer = is_stream_layer and (qsa_stage_counts != null);
+    const stage_n_copy_layer: u32 = if (qsa_stage_counts) |sc| sc.n_copy else 0;
+
+    if (is_ws_rank0) {
         try qsa_ws.runQsaLayerWorkingSet(self, &self.qsa_ws.?, lw.*, qw.*, items);
     } else {
         const kp = &(rk.kv_pager.*.?);
-        const is_stream = (rk.qsa_kvstream.* != null);
-        const is_stage = is_stream and (qsa_stage_counts != null);
+        const is_stream = is_stream_layer;
+        const is_stage = is_stage_layer;
         const stage_n_active: u32 = if (qsa_stage_counts) |sc| sc.n_active else 0;
-        const stage_n_copy: u32 = if (qsa_stage_counts) |sc| sc.n_copy else 0;
+        const stage_n_copy: u32 = stage_n_copy_layer;
         const stage_in_ring: bool = if (qsa_stage_counts) |sc| sc.in_ring else false;
         const qsa_kv_va: u64 = if (rk.qsa_kvstream.*) |*qs|
             (if (is_stage and !stage_in_ring) qs.stageVa() else qs.ringLayerVa(lw.sub_idx))
@@ -5581,25 +5586,6 @@ pub fn submitLayerQsa(
                 first_red = false;
             }
         }
-        if (is_stage and stage_n_copy > 0) {
-            const qs = &(rk.qsa_kvstream.*.?);
-            try self.device.submitBarrierEx(
-                rk.q,
-                &.{},
-                &qs.attn_done_sigs[lw.sub_idx],
-                .{ .barrier = true, .acquire = .agent, .release = .system },
-            );
-            if (lw.sub_idx + 1 < qs.cfg.num_qsa_layers) {
-                try qs.submitLayerStageCopy(
-                    self.device,
-                    rk.k.qsa_kv_stage_copy,
-                    lw.sub_idx + 1,
-                    stage_n_copy,
-                    &.{qs.attn_done_sigs[lw.sub_idx]},
-                    &qs.stage_done_sigs[lw.sub_idx + 1],
-                );
-            }
-        }
     }
     if (self.spotlight) |sp| {
         const active_idx = r * sp.num_qsa_layers + lw.sub_idx;
@@ -5607,10 +5593,9 @@ pub fn submitLayerQsa(
             const lse_k = rk.k.qsa_spotlight_lse orelse return error.SpotlightNotSupported;
             const accum_k = rk.k.qsa_spotlight_accum orelse return error.SpotlightNotSupported;
             const attn_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
-            const is_ws = (r == 0 and self.qsa_ws != null);
 
             var toff_sp: u64 = 0;
-            for (items) |it| {
+            for (items, 0..) |it, bi| {
                 const len_i: u32 = @intCast(it.tokens.len);
                 const r_start = it.pos_start;
                 const r_end = it.pos_start + len_i;
@@ -5624,20 +5609,27 @@ pub fn submitLayerQsa(
                     var kv_host_pool_va: u64 = 0;
                     var kv_res_va: u64 = 0;
                     var bt_va: u64 = 0;
-                    if (is_ws) {
+                    if (is_ws_rank0) {
                         const ws = &(self.qsa_ws.?);
                         const base_slot = try ws.pool.ramBaseSlot(@intCast(it.sl.slot_idx), @intCast(lw.sub_idx));
                         kv_pool_va = ws.pool.ramSlotVa(base_slot);
                     } else {
                         const kp = &(rk.kv_pager.*.?);
                         const max_blks = kp.maxLogicalBlocksForLayer(lw.sub_idx);
-                        bt_va = kp.block_table_slices[lw.sub_idx].va + @as(u64, it.sl.slot_idx) * max_blks * 4;
-                        if (rk.qsa_kvstream.*) |*qs| {
-                            kv_pool_va = qs.ringLayerVa(lw.sub_idx);
-                            kv_host_pool_va = qs.hostLayerVa(lw.sub_idx);
-                            kv_res_va = qs.resVa(lw.sub_idx);
+                        if (is_stage_layer) {
+                            const qs = &(rk.qsa_kvstream.*.?);
+                            const stage_in_ring = qsa_stage_counts.?.in_ring;
+                            bt_va = qs.stageBtVa(lw.sub_idx, bi);
+                            kv_pool_va = if (!stage_in_ring) qs.stageVa() else qs.ringLayerVa(lw.sub_idx);
                         } else {
-                            kv_pool_va = kp.kv_pool_slices[lw.sub_idx].va;
+                            bt_va = kp.block_table_slices[lw.sub_idx].va + @as(u64, it.sl.slot_idx) * max_blks * 4;
+                            if (rk.qsa_kvstream.*) |*qs| {
+                                kv_pool_va = qs.ringLayerVa(lw.sub_idx);
+                                kv_host_pool_va = qs.hostLayerVa(lw.sub_idx);
+                                kv_res_va = qs.resVa(lw.sub_idx);
+                            } else {
+                                kv_pool_va = kp.kv_pool_slices[lw.sub_idx].va;
+                            }
                         }
                     }
                     const hw_va = if (sp.per_head) 0 else sp.head_w_vas[active_idx];
@@ -5673,6 +5665,25 @@ pub fn submitLayerQsa(
                 }
                 toff_sp += len_i;
             }
+        }
+    }
+    if (is_stage_layer and stage_n_copy_layer > 0) {
+        const qs = &(rk.qsa_kvstream.*.?);
+        try self.device.submitBarrierEx(
+            rk.q,
+            &.{},
+            &qs.attn_done_sigs[lw.sub_idx],
+            .{ .barrier = true, .acquire = .agent, .release = .system },
+        );
+        if (lw.sub_idx + 1 < qs.cfg.num_qsa_layers) {
+            try qs.submitLayerStageCopy(
+                self.device,
+                rk.k.qsa_kv_stage_copy,
+                lw.sub_idx + 1,
+                stage_n_copy_layer,
+                &.{qs.attn_done_sigs[lw.sub_idx]},
+                &qs.stage_done_sigs[lw.sub_idx + 1],
+            );
         }
     }
     try submitV5Dense(self, rk, rk.scratch.qsa_attn_out.va, qw.o, rk.scratch.sub_out.va, m_tot, H, false);
@@ -8346,7 +8357,7 @@ fn forwardBatchImpl(
             break;
         }
     }
-    const graph_eligible = canUseForwardGraph(true, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio) or has_decode_item or (verify_opt != null);
+    const graph_eligible = (self.spotlight == null) and (canUseForwardGraph(true, self.qsa_ws != null, qsa_stage_active, items, verify_opt, mc.indexer_compress_ratio) or has_decode_item or (verify_opt != null));
     const sink_mode: aql_graph.GraphCaptureMode = if (self.cfg.enforce_zero_eager_decode)
         .strict_zero_eager
     else

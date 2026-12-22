@@ -1080,6 +1080,7 @@ pub const IoUringHttpServer = struct {
 
     fn handleCompleteRequest(self: *IoUringHttpServer, idx: usize, parsed: HttpParseResult) !void {
         var c = &self.conns[idx];
+        c.route = .not_found;
         var req = try api.parseApiRequestWithOpts(
             self.allocator,
             parsed.method,
@@ -1092,7 +1093,7 @@ pub const IoUringHttpServer = struct {
                 .supports_vision = self.model_info.supports_vision,
             },
         );
-        errdefer req.deinit();
+        defer req.deinit();
 
         switch (req.route) {
             .health => {
@@ -1102,7 +1103,6 @@ pub const IoUringHttpServer = struct {
                 defer self.allocator.free(resp);
                 try c.tx_pending.appendSlice(self.allocator, resp);
                 c.close_after_send = !parsed.keep_alive;
-                req.deinit();
                 try self.armSend(idx);
             },
             .models => {
@@ -1119,7 +1119,6 @@ pub const IoUringHttpServer = struct {
                 defer self.allocator.free(resp);
                 try c.tx_pending.appendSlice(self.allocator, resp);
                 c.close_after_send = !parsed.keep_alive;
-                req.deinit();
                 try self.armSend(idx);
             },
             .metrics => {
@@ -1154,11 +1153,9 @@ pub const IoUringHttpServer = struct {
                 defer self.allocator.free(resp);
                 try c.tx_pending.appendSlice(self.allocator, resp);
                 c.close_after_send = !parsed.keep_alive;
-                req.deinit();
                 try self.armSend(idx);
             },
             .debug_profile => {
-                req.deinit();
                 if (try self.engine.formatProfileJson(self.allocator)) |prof_json| {
                     defer self.allocator.free(prof_json);
                     const resp = try formatHttpJsonResponse(self.allocator, "200 OK", prof_json, parsed.keep_alive);
@@ -1182,11 +1179,9 @@ pub const IoUringHttpServer = struct {
                 defer self.allocator.free(resp);
                 try c.tx_pending.appendSlice(self.allocator, resp);
                 c.close_after_send = true;
-                req.deinit();
                 try self.armSend(idx);
             },
             .spotlight_probe => {
-                req.deinit();
                 const resp = try std.fmt.allocPrint(
                     self.allocator,
                     "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: {s}\r\n\r\n",
@@ -1198,7 +1193,6 @@ pub const IoUringHttpServer = struct {
                 try self.armSend(idx);
             },
             .spotlight => {
-                req.deinit();
                 c.route = .spotlight;
                 var req_id_buf: [24]u8 = undefined;
                 const req_id_len = self.nextSpotlightReqId(&req_id_buf);
@@ -1662,8 +1656,13 @@ pub const IoUringHttpServer = struct {
                                     .keep_alive = sp.pending.keep_alive,
                                     .req_id_str = sp.pending.req_id_str,
                                     .req_id_len = sp.pending.req_id_len,
-                                } }) catch {
+                                } }) catch |err| {
                                     self.allocator.free(json_body);
+                                    self.io_mu.lock();
+                                    self.worker_err = err;
+                                    self.io_mu.unlock();
+                                    self.notifyHttpLoop();
+                                    return;
                                 };
                             } else |err| {
                                 local_events.append(self.allocator, .{ .spotlight_err = .{
@@ -1672,7 +1671,13 @@ pub const IoUringHttpServer = struct {
                                     .err = err,
                                     .req_id_str = sp.pending.req_id_str,
                                     .req_id_len = sp.pending.req_id_len,
-                                } }) catch {};
+                                } }) catch |append_err| {
+                                    self.io_mu.lock();
+                                    self.worker_err = append_err;
+                                    self.io_mu.unlock();
+                                    self.notifyHttpLoop();
+                                    return;
+                                };
                             }
                         } else |err| {
                             local_events.append(self.allocator, .{ .spotlight_err = .{
@@ -1681,7 +1686,13 @@ pub const IoUringHttpServer = struct {
                                 .err = err,
                                 .req_id_str = sp.pending.req_id_str,
                                 .req_id_len = sp.pending.req_id_len,
-                            } }) catch {};
+                            } }) catch |append_err| {
+                                self.io_mu.lock();
+                                self.worker_err = append_err;
+                                self.io_mu.unlock();
+                                self.notifyHttpLoop();
+                                return;
+                            };
                         }
                     },
                 }
@@ -1717,7 +1728,16 @@ pub const IoUringHttpServer = struct {
             self.io_mu.lock();
             self.metrics_cache = snap;
             if (had_events) {
-                self.outbox.appendSlice(self.allocator, local_events.items) catch {};
+                self.outbox.appendSlice(self.allocator, local_events.items) catch |err| {
+                    for (local_events.items) |ev| switch (ev) {
+                        .spotlight_done => |sd| self.allocator.free(sd.json_body),
+                        else => {},
+                    };
+                    self.worker_err = err;
+                    self.io_mu.unlock();
+                    self.notifyHttpLoop();
+                    return;
+                };
             }
             const more_inbox = (self.inbox.items.len > 0);
             self.io_mu.unlock();
