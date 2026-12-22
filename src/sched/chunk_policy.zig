@@ -36,7 +36,7 @@ pub fn selectPrefillChunk(in: PrefillChunkInput) u32 {
     const raw_target = std.math.clamp(cu *| mult, min_c, max_c);
     const target_m = @min(max_c, alignUpU32(raw_target, step));
 
-    if (in.avail_scratch_vram > 0 and in.scratch_bytes_per_tok > 0) {
+    if (in.scratch_bytes_per_tok > 0) {
         const usable = in.avail_scratch_vram -| in.scratch_base_bytes;
         const max_fit_u64 = @min(@as(u64, max_c), usable / in.scratch_bytes_per_tok);
         const fit_m = alignDownU32(@intCast(max_fit_u64), step);
@@ -283,6 +283,24 @@ test "selectPrefillChunk scales by CU count and respects VRAM cap" {
         .cu_tok_mult = 11,
     }, true, 2048, 29);
     try std.testing.expectEqual(@as(u32, 896), off_tight);
+
+    // Exhausted budget (0 or <= scratch_base_bytes) with per-token cost clamps to align_step, never unbounded
+    try std.testing.expectEqual(@as(u32, 64), selectOffloadPrefillChunk(.{
+        .cu_count = 96,
+        .avail_scratch_vram = 0,
+        .scratch_base_bytes = 32 * 1024 * 1024,
+        .scratch_bytes_per_tok = 860 * 1024,
+        .max_chunk_cap = 768,
+        .cu_tok_mult = 11,
+    }, true, 1024, 29));
+    try std.testing.expectEqual(@as(u32, 64), selectOffloadPrefillChunk(.{
+        .cu_count = 96,
+        .avail_scratch_vram = 16 * 1024 * 1024,
+        .scratch_base_bytes = 32 * 1024 * 1024,
+        .scratch_bytes_per_tok = 860 * 1024,
+        .max_chunk_cap = 768,
+        .cu_tok_mult = 11,
+    }, true, 1024, 29));
 
     const Ctx = struct {
         max_fit: u32,
