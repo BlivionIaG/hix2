@@ -231,9 +231,10 @@ pub const MtpWeights = struct {
             const sh_w3 = try uploadMxfp8Matrix(device, &s_arena, dir, try std.fmt.bufPrint(&nb, "mtp.{d}.ffn.shared_experts.w3", .{s_u32}));
             const sh_w2 = try uploadMxfp8Matrix(device, &s_arena, dir, try std.fmt.bufPrint(&nb, "mtp.{d}.ffn.shared_experts.w2", .{s_u32}));
 
-            const exp_w1 = try uploadStackedMxfp4Experts(device, &s_arena, dir, s_u32, n_experts, "w1", mc.intermediate_size, mc.hidden_size);
-            const exp_w3 = try uploadStackedMxfp4Experts(device, &s_arena, dir, s_u32, n_experts, "w3", mc.intermediate_size, mc.hidden_size);
-            const exp_w2 = try uploadStackedMxfp4Experts(device, &s_arena, dir, s_u32, n_experts, "w2", mc.hidden_size, mc.intermediate_size);
+            const mtp_inter = mtpInterDim(mc);
+            const exp_w1 = try uploadStackedMxfp4Experts(device, &s_arena, dir, s_u32, n_experts, "w1", mtp_inter, mc.hidden_size);
+            const exp_w3 = try uploadStackedMxfp4Experts(device, &s_arena, dir, s_u32, n_experts, "w3", mtp_inter, mc.hidden_size);
+            const exp_w2 = try uploadStackedMxfp4Experts(device, &s_arena, dir, s_u32, n_experts, "w2", mc.hidden_size, mtp_inter);
 
             total_vram += s_arena.usedBytes();
             dir.releaseShards();
@@ -689,7 +690,7 @@ pub const MtpRuntime = struct {
         const o_groups = ds41_cfg.oGroups(&mc);
         const o_grp_in = (n_heads * hd) / o_groups;
         const o_tot = ds41_cfg.oTotalRank(&mc);
-        const inter = mc.intermediate_size;
+        const inter = mtpInterDim(&mc);
         var sh_inter: usize = if (mc.shared_expert_intermediate_size > 0) mc.shared_expert_intermediate_size else inter;
         for (mw.stages) |st_w| sh_inter = @max(sh_inter, st_w.shared_w1.n_rows);
         const tk = mw.top_k;
@@ -895,7 +896,7 @@ pub const MtpRuntime = struct {
         const o_tot = o_groups * o_rank;
         const ne = self.mw.n_experts;
         const tk = self.mw.top_k;
-        const inter = self.mc.intermediate_size;
+        const inter = mtpInterDim(&self.mc);
         const eps = self.mc.rms_norm_eps;
         const main_pos = m_kv.next_main_pos;
         const draft_pos = main_pos + 1;
@@ -1503,6 +1504,10 @@ pub fn dsparkMarkovLogitBiasF64(
     }
 }
 
+pub fn mtpInterDim(mc: *const model_config.ModelConfig) u32 {
+    return if (mc.mtp_intermediate_size > 0) mc.mtp_intermediate_size else mc.intermediate_size;
+}
+
 pub fn validateDsparkTargets(mc: *const model_config.ModelConfig) !u32 {
     if (mc.dspark_target_layer_ids_len == 0) return error.MissingDsparkTargetLayers;
     for (mc.dspark_target_layer_ids[0..mc.dspark_target_layer_ids_len]) |lid| {
@@ -1543,4 +1548,10 @@ test "deepseek41 MtpWeights.hasMtpInDir checks safely without opening shards" {
     var dir = try SafetensorsDir.open(allocator, path);
     defer dir.deinit();
     try std.testing.expect(MtpWeights.hasMtpInDir(&dir));
+
+    var mc = model_config.defaultsForArch(.deepseek41);
+    mc.intermediate_size = 2304;
+    try std.testing.expectEqual(@as(u32, 2304), mtpInterDim(&mc));
+    mc.mtp_intermediate_size = 1024;
+    try std.testing.expectEqual(@as(u32, 1024), mtpInterDim(&mc));
 }

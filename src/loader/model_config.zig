@@ -771,6 +771,7 @@ pub fn defaultsForArch(arch: ModelArch) ModelConfig {
             .norm_topk_prob = true,
             .routed_scaling_factor = 1.0,
             .mxfp_group_size = 32,
+            .mtp_intermediate_size = 0,
             .engram_max_ngram_size = 4,
             .engram_vocab_size = 16_000_000,
             .engram_n_heads = 8,
@@ -1665,7 +1666,7 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
         }
     }
 
-    if (obj.get("mtp_config")) |mv| {
+    if (obj.get("mtp_config") orelse text_obj.get("mtp_config")) |mv| {
         if (mv == .object) {
             const mo = mv.object;
             if (mo.get("hidden_size")) |v| if (jsonIntU32(v)) |x| {
@@ -2778,4 +2779,13 @@ test "parseConfigJson extracts DeepSeek-V4.1-Flash HI2 v6.2 checkpoint schema" {
         \\ "num_attention_heads":64,"engram_layer_ids":[0,1,2,3,4,5,6,7,8]}
     ;
     try std.testing.expectError(error.UnsupportedModelDimensions, parseConfigJson(std.testing.allocator, too_many_engrams));
+    try std.testing.expectEqual(@as(u32, 0), mc.mtp_intermediate_size);
+
+    const ds41_mtp_inter =
+        \\{"architectures":["DeepseekV41ForCausalLM"],"hidden_size":5120,"num_hidden_layers":40,
+        \\ "num_attention_heads":64,"moe_intermediate_size":2304,"mtp_config":{"intermediate_size":1024}}
+    ;
+    const mc_mtp_inter = try parseConfigJson(std.testing.allocator, ds41_mtp_inter);
+    try std.testing.expectEqual(@as(u32, 2304), mc_mtp_inter.intermediate_size);
+    try std.testing.expectEqual(@as(u32, 1024), mc_mtp_inter.mtp_intermediate_size);
 }
