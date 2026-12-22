@@ -1361,6 +1361,7 @@ pub const Runner = struct {
     }
 
     fn submitF16Mat(self: *Runner, rk: *RankState, m: types.F16Mat, x_va: u64, out_va: u64, m_tokens: u32, out_f32: bool) !void {
+        if (m_tokens == 0 or m.rows == 0) return;
         const use_tiled_dense = (m_tokens > 8) and (m.rows >= 32) and ((m.cols & 7) == 0);
         if (!use_tiled_dense) {
             const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
@@ -1382,7 +1383,7 @@ pub const Runner = struct {
             if (can_smalln) {
                 try self.submitKernel(rk, rk.k.dense_gemv_smalln, .{ m.rows, (m_tokens + 7) / 8, 1 }, .{ 512, 1, 1 }, &ga);
             } else if (m_tokens <= 1 and m.rows < 512) {
-                try self.submitKernel(rk, rk.k.dense_gemv, .{ (m.rows + 1) / 2, 1, 1 }, .{ 64, 1, 1 }, &ga);
+                try self.submitKernel(rk, rk.k.dense_gemv, .{ (m.rows + 1) / 2, m_tokens, 1 }, .{ 64, 1, 1 }, &ga);
             } else {
                 const gx: u32 = (m.rows + 3) / 4;
                 const gy: u32 = (m_tokens + 7) / 8;
