@@ -391,6 +391,8 @@ pub fn main(init: std.process.Init) !void {
         return error.InvalidArgs;
     }
 
+    cli.backend_kind = cli_args.resolveEffectiveBackendKind(cli.backend_kind, is_modernbert_serve, cli.run_smoke);
+
     if (!has_gpu_action and cli.run_test_vektor1) {
         const zero_rocm = try cli_suites.checkNoRocmLoaded(io, allocator);
         try out.print("[hix2-smoke] zero_rocm_maps={}\n", .{zero_rocm});
@@ -418,11 +420,9 @@ pub fn main(init: std.process.Init) !void {
         return error.InvalidArgs;
     }
 
-    const eff_backend_kind: hal.BackendKind = if (is_modernbert_serve and !cli.run_smoke and cli.backend_kind == .kfd_aql) .cpu else cli.backend_kind;
-
     var cpu_dev_opt: ?*cpu_hal.CpuHal = null;
     var metal_dev_opt: ?*metal_hal.MetalHal = null;
-    const device = switch (eff_backend_kind) {
+    const device = switch (cli.backend_kind) {
         .kfd_aql => blk_kfd: {
             if (comptime builtin.os.tag != .linux) return error.UnsupportedBackend;
             const kd = try kfd_aql.KfdAql.createWithArch(allocator, cli.gpu_arch_opt);
@@ -459,7 +459,7 @@ pub fn main(init: std.process.Init) !void {
         if (topo.num_gpus == 1) {
             if (metal_dev_opt) |md| {
                 try out.print("[hix2-smoke] backend={s} arch={s} name=\"{s}\" plugin=\"{s}\" cores={d} family={s} metal4={} tensor_ops={} nax={} vram={d:.1}GiB\n", .{
-                    @tagName(eff_backend_kind),
+                    @tagName(cli.backend_kind),
                     active_arch,
                     md.deviceName(),
                     md.archName(),
@@ -472,7 +472,7 @@ pub fn main(init: std.process.Init) !void {
                 });
             } else {
                 try out.print("[hix2-smoke] backend={s} arch={s} gpu={d} gpu_id={d} drm=renderD{d} simd={d}\n", .{
-                    @tagName(eff_backend_kind),
+                    @tagName(cli.backend_kind),
                     active_arch,
                     cli.gpu_idx,
                     topo.gpus[0].gpu_id,
@@ -481,7 +481,7 @@ pub fn main(init: std.process.Init) !void {
                 });
             }
         } else {
-            try out.print("[hix2-smoke] backend={s} arch={s} tp={d} gpus=", .{ @tagName(eff_backend_kind), active_arch, topo.num_gpus });
+            try out.print("[hix2-smoke] backend={s} arch={s} tp={d} gpus=", .{ @tagName(cli.backend_kind), active_arch, topo.num_gpus });
             for (0..topo.num_gpus) |r| {
                 try out.print("{d}(id={d},bus=0x{x}){s}", .{
                     gpu_list[r],
@@ -493,7 +493,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    if (eff_backend_kind == .kfd_aql or eff_backend_kind == .cpu) {
+    if (cli.backend_kind == .kfd_aql or cli.backend_kind == .cpu) {
         const zero_rocm = try cli_suites.checkNoRocmLoaded(io, allocator);
         try out.print("[hix2-smoke] zero_rocm_maps={}\n", .{zero_rocm});
         if (!zero_rocm) return error.RocmLeak;
