@@ -4043,6 +4043,15 @@ pub const Qwen4Engine = struct {
         return backend_mod.EngineBackend.from(@This(), self);
     }
 
+    pub fn supportsSpotlight(self: *const Qwen4Engine) bool {
+        if (self.k.qsa_spotlight_lse == null or self.k.qsa_spotlight_accum == null) return false;
+        if (self.w.sh.h_q_local == 0) return false;
+        for (self.w.layers) |lw| {
+            if (lw.attn == .qsa) return true;
+        }
+        return false;
+    }
+
     pub fn spotlightScore(
         self: *Qwen4Engine,
         allocator: std.mem.Allocator,

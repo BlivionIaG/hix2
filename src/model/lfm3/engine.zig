@@ -1134,6 +1134,14 @@ pub const Lfm3Engine = struct {
         return backend_mod.EngineBackend.from(Lfm3Engine, self);
     }
 
+    pub fn supportsSpotlight(self: *const Lfm3Engine) bool {
+        if (self.rn.k.spotlight_lse == null or self.rn.k.spotlight_accum == null) return false;
+        for (C.kinds) |kind| {
+            if (kind == .full_attn) return true;
+        }
+        return false;
+    }
+
     pub fn spotlightScore(
         self: *Lfm3Engine,
         allocator: std.mem.Allocator,

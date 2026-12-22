@@ -2982,4 +2982,50 @@ test "io_uring http server GET /v1/spotlight 204, Stencil POST, zstd encoding, a
     try srv2.run(&stop2);
     thr2.join();
     try std.testing.expect(ctx2.ok.load(.acquire));
+
+    // Verify 501 on GET + POST when engine implements spotlightScore vtable entry
+    // but runtime kernels are absent (supportsSpotlight returns false).
+    const MissingKernelSpotlightEngine = struct {
+        pub fn enqueue(_: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
+            return 1;
+        }
+        pub fn cancelRequest(_: *@This(), _: u64) bool {
+            return false;
+        }
+        pub fn step(_: *@This()) !bool {
+            return false;
+        }
+        pub fn takeDeltas(_: *@This(), alloc: std.mem.Allocator) ![]backend_mod.TokenDelta {
+            return alloc.alloc(backend_mod.TokenDelta, 0);
+        }
+        pub fn hasActiveWork(_: *const @This()) bool {
+            return false;
+        }
+        pub fn snapshotMetrics(_: *const @This()) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        pub fn modelInfo(_: *const @This()) backend_mod.ModelInfo {
+            return .{};
+        }
+        pub fn clearRadixCache(_: *@This()) void {}
+        pub fn supportsSpotlight(_: *const @This()) bool {
+            return false;
+        }
+        pub fn spotlightScore(_: *@This(), _: std.mem.Allocator, _: backend_mod.SpotlightRequest) !backend_mod.SpotlightResult {
+            return error.SpotlightNotSupported;
+        }
+    };
+    var mk_eng = MissingKernelSpotlightEngine{};
+    const mk_backend = backend_mod.EngineBackend.from(MissingKernelSpotlightEngine, &mk_eng);
+    var srv3 = IoUringHttpServer.initWithConfig(allocator, .{ 127, 0, 0, 1 }, 0, mk_backend, null, .{}) catch |err| switch (err) {
+        error.PermissionDenied, error.SystemOutdated => return,
+        else => return err,
+    };
+    defer srv3.deinit();
+    var stop3 = std.atomic.Value(bool).init(false);
+    var ctx3 = Ctx2{ .port = srv3.bound_port, .stop_flag = &stop3 };
+    const thr3 = try std.Thread.spawn(.{}, Ctx2.run, .{&ctx3});
+    try srv3.run(&stop3);
+    thr3.join();
+    try std.testing.expect(ctx3.ok.load(.acquire));
 }

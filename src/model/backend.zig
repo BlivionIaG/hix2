@@ -81,6 +81,7 @@ pub const EngineBackend = struct {
         clearRadixCache: *const fn (ptr: *anyopaque) void,
         formatProfileJson: ?*const fn (ptr: *const anyopaque, allocator: std.mem.Allocator) anyerror!?[]u8 = null,
         profSessionOpaque: ?*const fn (ptr: *const anyopaque) ?*anyopaque = null,
+        supportsSpotlight: ?*const fn (ptr: *const anyopaque) bool = null,
         spotlightScore: ?*const fn (
             ptr: *anyopaque,
             allocator: std.mem.Allocator,
@@ -137,6 +138,7 @@ pub const EngineBackend = struct {
     }
 
     pub fn supportsSpotlight(self: EngineBackend) bool {
+        if (self.vtable.supportsSpotlight) |f| return f(self.ptr);
         return self.vtable.spotlightScore != null;
     }
 
@@ -190,6 +192,9 @@ pub const EngineBackend = struct {
                 }
                 return null;
             }
+            fn sSupportsSpotlight(p: *const anyopaque) bool {
+                return @as(*const T, @ptrCast(@alignCast(p))).supportsSpotlight();
+            }
             fn sSpotlightScore(p: *anyopaque, allocator: std.mem.Allocator, req: SpotlightRequest) anyerror!SpotlightResult {
                 return @as(*T, @ptrCast(@alignCast(p))).spotlightScore(allocator, req);
             }
@@ -204,6 +209,7 @@ pub const EngineBackend = struct {
                 .clearRadixCache = sClearRadixCache,
                 .formatProfileJson = sFormatProfileJson,
                 .profSessionOpaque = sProfSessionOpaque,
+                .supportsSpotlight = if (@hasDecl(T, "supportsSpotlight")) sSupportsSpotlight else null,
                 .spotlightScore = if (@hasDecl(T, "spotlightScore")) sSpotlightScore else null,
             };
         };
