@@ -3516,7 +3516,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
                         cmn.max_active_seqs,
                         eng_ptr.prefill_chunk,
                         eng_ptr.m.host_embed,
-                        if (eng_ptr.m.expert_pager) |*ep| ep.core.cfg.vram_budget_mb else @as(usize, 0),
+                        if (eng_ptr.m.expert_pager) |*ep| (if (ep.core.shared_vram_buf) |sb| sb.size / (1024 * 1024) else @as(usize, 0)) else @as(usize, 0),
                         eng_ptr.enable_megakernel,
                         eng_ptr.m.mega_ctas,
                         active_spec,
@@ -4693,7 +4693,7 @@ test "selectInkling2RuntimePrefillChunk fits 1024 when budgeted and clamps clean
 test "resolveInkling2PlacementPlan fits 8GiB TP=4 resident and TP=2 offload with auto host_embed" {
     const mib: u64 = 1024 * 1024;
     const gib: u64 = 1024 * 1024 * 1024;
-    const mc = model_config.ModelConfig.forInkling2Defaults();
+    const mc = model_config.defaultsForArch(.inkling2_loop);
     const pack = Inkling2PackSizing{
         .has_pack = true,
         .payload_bytes = 14652 * mib,
