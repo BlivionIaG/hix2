@@ -169,14 +169,15 @@ static int resolve_mtl_buf(Hix2MetalContext* ctx, uint64_t va, uint64_t nbytes, 
     return -1;
 }
 
-static void attach_signal_handler(Hix2MetalContext* ctx, id<MTLCommandBuffer> cmd, uint64_t sig_handle) {
+static void attach_signal_handler_with_prev(Hix2MetalContext* ctx, id<MTLCommandBuffer> cmd, id<MTLCommandBuffer> prev_cmd, uint64_t sig_handle) {
     if (sig_handle == 0 || sig_handle > ctx->num_signals) return;
     Hix2MetalSignalObj* s = ctx->signals[sig_handle - 1];
     if (!s || !s->active) return;
     atomic_store_explicit(&s->err, 0, memory_order_release);
     atomic_store_explicit(&s->pending, 1, memory_order_release);
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completed) {
-        if (completed.status == MTLCommandBufferStatusError) {
+        if (completed.status == MTLCommandBufferStatusError ||
+            (prev_cmd != nil && prev_cmd.status == MTLCommandBufferStatusError)) {
             atomic_store_explicit(&s->err, 1, memory_order_release);
         }
         pthread_mutex_lock(&s->mu);
@@ -184,6 +185,10 @@ static void attach_signal_handler(Hix2MetalContext* ctx, id<MTLCommandBuffer> cm
         pthread_cond_broadcast(&s->cv);
         pthread_mutex_unlock(&s->mu);
     }];
+}
+
+static void attach_signal_handler(Hix2MetalContext* ctx, id<MTLCommandBuffer> cmd, uint64_t sig_handle) {
+    attach_signal_handler_with_prev(ctx, cmd, nil, sig_handle);
 }
 
 static int commit_open_queue_locked(Hix2MetalContext* ctx, Hix2MetalQueueObj* q, uint64_t sig_handle) {
@@ -204,11 +209,19 @@ static int commit_open_queue_locked(Hix2MetalContext* ctx, Hix2MetalQueueObj* q,
     }
     if (sig_handle != 0) {
         id<MTLCommandBuffer> last_cmd = q->last_cmd_ref ? (__bridge id<MTLCommandBuffer>)q->last_cmd_ref : nil;
+        if (last_cmd != nil && last_cmd.status == MTLCommandBufferStatusError) {
+            if (sig_handle <= ctx->num_signals && ctx->signals[sig_handle - 1]) {
+                Hix2MetalSignalObj* s = ctx->signals[sig_handle - 1];
+                atomic_store_explicit(&s->err, 1, memory_order_release);
+                atomic_store_explicit(&s->pending, 0, memory_order_release);
+            }
+            return -2;
+        }
         if (last_cmd != nil && last_cmd.status < MTLCommandBufferStatusCompleted) {
             id<MTLCommandQueue> cq = (__bridge id<MTLCommandQueue>)q->cmd_queue_ref;
             id<MTLCommandBuffer> marker = [cq commandBuffer];
             if (!marker) return -1;
-            attach_signal_handler(ctx, marker, sig_handle);
+            attach_signal_handler_with_prev(ctx, marker, last_cmd, sig_handle);
             [marker commit];
             release_cf_slot(&q->last_cmd_ref);
             q->last_cmd_ref = (void*)CFBridgingRetain(marker);

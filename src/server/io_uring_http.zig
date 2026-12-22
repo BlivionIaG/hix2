@@ -613,7 +613,11 @@ pub const IoUringHttpServer = struct {
                 continue;
             };
             if (!c.stream and c.in_use and !c.closing and !c.close_after_send and c.req_id == 0) {
-                self.armRecv(ci) catch self.beginCloseConn(ci);
+                if (c.rx_len > 0) {
+                    self.processConnRxBytes(ci, 0);
+                } else {
+                    self.armRecv(ci) catch self.beginCloseConn(ci);
+                }
             }
         }
         self.dirty_conns.clearRetainingCapacity();
@@ -1440,7 +1444,7 @@ pub const IoUringHttpServer = struct {
         var c = &self.conns[ci];
         c.rx_len += nbytes;
 
-        while (c.in_use and !c.closing and c.rx_len > 0) {
+        while (c.in_use and !c.closing and !c.close_after_send and c.req_id == 0 and !c.enqueue_pending and c.rx_len > 0) {
             const pr = parseHttpRequestWithLimits(c.rx_buf[0..c.rx_len], self.max_header_bytes, self.max_body_bytes) catch |err| {
                 switch (err) {
                     error.PayloadTooLarge => {
