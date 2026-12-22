@@ -4053,7 +4053,9 @@ pub const Qwen4Engine = struct {
             return error.SpotlightNotSupported;
         }
         const prefix_len = req.prefix_tokens.len;
-        if (prefix_len == 0 or req.queries.len == 0 or req.ctx_tok_end <= req.ctx_tok_start or req.ctx_tok_end > prefix_len) {
+        if (prefix_len == 0 or req.queries.len == 0 or req.ctx_tok_end <= req.ctx_tok_start or
+            req.ctx_tok_end > prefix_len or req.heads.len > backend_mod.MAX_SPOTLIGHT_HEADS)
+        {
             return error.InvalidSpotlightRequest;
         }
         for (req.queries) |q| {

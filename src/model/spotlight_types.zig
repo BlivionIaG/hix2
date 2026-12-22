@@ -1,6 +1,7 @@
 const std = @import("std");
 
 pub const MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS: usize = 16_384;
+pub const MAX_SPOTLIGHT_HEADS: usize = 2048;
 
 pub const SpotlightThinking = enum {
     low,

@@ -1182,6 +1182,13 @@ pub const IoUringHttpServer = struct {
                 try self.armSend(idx);
             },
             .spotlight_probe => {
+                if (!self.engine.supportsSpotlight()) {
+                    c.route = .spotlight;
+                    var req_id_buf: [24]u8 = undefined;
+                    const req_id_len = self.nextSpotlightReqId(&req_id_buf);
+                    self.handleSpotlightError(idx, error.SpotlightNotSupported, req_id_buf[0..req_id_len]);
+                    return;
+                }
                 const resp = try std.fmt.allocPrint(
                     self.allocator,
                     "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: {s}\r\n\r\n",
@@ -2957,6 +2964,10 @@ test "io_uring http server GET /v1/spotlight 204, Stencil POST, zstd encoding, a
         fn run(c: *@This()) void {
             defer c.stop_flag.store(true, .release);
             const alloc = std.heap.page_allocator;
+            const probe_resp = tcpExchange(alloc, c.port, "GET /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "HTTP/1.1 501 Not Implemented") catch return;
+            defer alloc.free(probe_resp);
+            if (std.mem.indexOf(u8, probe_resp, "{\"error\":\"spotlight_not_supported\"") == null) return;
+
             const body = "{\"items\":[\"a\"],\"questions\":{\"q0\":{\"probe\":\"x\"}}}";
             const raw = std.fmt.allocPrint(alloc, "POST /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch return;
             defer alloc.free(raw);

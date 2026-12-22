@@ -5,6 +5,8 @@ const tokenizer_mod = @import("../loader/tokenizer.zig");
 pub const MAX_SPOTLIGHT_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_SPOTLIGHT_QUESTIONS: usize = 32;
 pub const MAX_SPOTLIGHT_ITEMS: usize = 262_144;
+pub const MAX_SPOTLIGHT_HEADS: usize = backend.MAX_SPOTLIGHT_HEADS;
+pub const MAX_SPOTLIGHT_JSON_ARENA_BYTES: usize = 96 * 1024 * 1024;
 
 pub const ContentEncoding = enum {
     identity,
@@ -356,6 +358,82 @@ pub fn parseSpotlightRequest(
     return parseSpotlightRequestWithMaxItems(allocator, body, default_model_name, MAX_SPOTLIGHT_ITEMS);
 }
 
+const CappedAllocator = struct {
+    backing: std.mem.Allocator,
+    max_bytes: usize,
+    cur: usize = 0,
+    hit_cap: bool = false,
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const next = std.math.add(usize, self.cur, len) catch {
+            self.hit_cap = true;
+            return null;
+        };
+        if (next > self.max_bytes) {
+            self.hit_cap = true;
+            return null;
+        }
+        const ptr = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.cur = next;
+        return ptr;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const next = if (new_len >= memory.len)
+            (std.math.add(usize, self.cur, new_len - memory.len) catch {
+                self.hit_cap = true;
+                return false;
+            })
+        else
+            self.cur - (memory.len - new_len);
+        if (next > self.max_bytes) {
+            self.hit_cap = true;
+            return false;
+        }
+        if (!self.backing.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.cur = next;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const next = if (new_len >= memory.len)
+            (std.math.add(usize, self.cur, new_len - memory.len) catch {
+                self.hit_cap = true;
+                return null;
+            })
+        else
+            self.cur - (memory.len - new_len);
+        if (next > self.max_bytes) {
+            self.hit_cap = true;
+            return null;
+        }
+        const ptr = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        self.cur = next;
+        return ptr;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.backing.rawFree(memory, alignment, ret_addr);
+        self.cur -= memory.len;
+    }
+
+    fn allocator(self: *@This()) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            },
+        };
+    }
+};
+
 pub fn parseSpotlightRequestWithMaxItems(
     allocator: std.mem.Allocator,
     body: []const u8,
@@ -365,10 +443,12 @@ pub fn parseSpotlightRequestWithMaxItems(
     if (body.len == 0) return error.InvalidJsonBody;
     if (body.len > MAX_SPOTLIGHT_BODY_BYTES) return error.SpotlightPayloadTooLarge;
 
-    var parse_arena = std.heap.ArenaAllocator.init(allocator);
+    const json_cap = @min(MAX_SPOTLIGHT_JSON_ARENA_BYTES, @max(@as(usize, 4 * 1024 * 1024), body.len *| 8));
+    var capped = CappedAllocator{ .backing = allocator, .max_bytes = json_cap };
+    var parse_arena = std.heap.ArenaAllocator.init(capped.allocator());
     defer parse_arena.deinit();
     const parsed = std.json.parseFromSlice(std.json.Value, parse_arena.allocator(), body, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
+        error.OutOfMemory => return if (capped.hit_cap) error.InvalidSpotlightRequest else error.OutOfMemory,
         else => return error.InvalidJsonBody,
     };
     const root = switch (parsed.value) {
@@ -460,7 +540,7 @@ fn parseHeadsArray(allocator: std.mem.Allocator, hv_opt: ?std.json.Value) ![]bac
     errdefer heads_list.deinit(allocator);
     if (hv_opt) |hv| {
         if (hv != .null) {
-            if (hv != .array) return error.InvalidSpotlightRequest;
+            if (hv != .array or hv.array.items.len > MAX_SPOTLIGHT_HEADS) return error.InvalidSpotlightRequest;
             for (hv.array.items) |item| {
                 switch (item) {
                     .object => |obj| {
@@ -1409,6 +1489,20 @@ test "parseSpotlightRequest parses canonical Stencil schema and enforces constra
     try std.testing.expectError(
         error.InvalidSpotlightRequest,
         buildSpotlightPrompt(a, null, &big_legacy_req, .chatml),
+    );
+
+    // Explicit heads list exceeding MAX_SPOTLIGHT_HEADS is rejected cleanly without unbounded allocation.
+    var many_heads_json = std.ArrayList(u8).empty;
+    defer many_heads_json.deinit(a);
+    try many_heads_json.appendSlice(a, "{\"items\":[\"a\"],\"questions\":{\"q\":{\"probe\":\"x\"}},\"heads\":[");
+    for (0..MAX_SPOTLIGHT_HEADS + 1) |hi| {
+        if (hi > 0) try many_heads_json.append(a, ',');
+        try many_heads_json.appendSlice(a, "[0,0]");
+    }
+    try many_heads_json.appendSlice(a, "]}");
+    try std.testing.expectError(
+        error.InvalidSpotlightRequest,
+        parseSpotlightRequest(a, many_heads_json.items, "m"),
     );
 }
 
