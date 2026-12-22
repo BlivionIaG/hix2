@@ -15,6 +15,7 @@ const df_weights = @import("../../loader/dflash2_weights.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const spec = @import("../../spec/spec.zig");
 const types = @import("types.zig");
+const cfgm = @import("config.zig");
 const runner_mod = @import("runner.zig");
 
 const Arena = arena_mod.VramArena;
@@ -465,8 +466,8 @@ pub const GlimmerDFlash2Runtime = struct {
                         .out_stride = d.n_rows,
                         .group_size = d.group_size,
                         .out_f32 = 0,
-                        // fq4_gemm_a8 loads 8B/lane strided across rows along K; L1/L2 cache-line reuse across 16 kt_loc steps requires use_slc=0.
-                        .use_slc = 0,
+                        // Stream SLC only on coalesced ktile32 M<=16 verify when exceeding LLC threshold; uncoalesced GEMM requires use_slc=0.
+                        .use_slc = if (is_k32 and m_tokens <= 16 and arch_spec.useSlcForMatrix(arch, m_tokens, 16, d.n_rows, d.k_cols, fq4_bpw_x16, true)) 1 else 0,
                         .out_mult = 1.0,
                         .layout = d.layout,
                         .split_k = 1,

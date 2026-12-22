@@ -847,8 +847,13 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
 #endif
     (void)UseWmma;
     constexpr uint32_t kGQKStride = kGTHd + 8u;
+#if defined(HIX2_RDNA3)
+    constexpr uint32_t kGVtStride = kGTKeys + 8u;
+    constexpr uint32_t kGPStride = kGTKeys + 8u;
+#else
     constexpr uint32_t kGVtStride = kGTKeys + 2u;
     constexpr uint32_t kGPStride = kGTKeys + 2u;
+#endif
 
     __shared__ __attribute__((aligned(16))) uint16_t Qs[TileRows * kGQKStride];
     __shared__ __attribute__((aligned(16))) uint16_t Ks[kGTKeys * kGQKStride];

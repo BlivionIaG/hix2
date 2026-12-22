@@ -43,14 +43,12 @@ __device__ __forceinline__ uint2 fq4_read_u64(G_CPTR(uint2) __restrict__ p) {
 
 template <bool UseSlc>
 __device__ __forceinline__ uint4 fq4_read_u128(G_CPTR(uint4) __restrict__ p) {
-#if defined(HIX2_RDNA3)
     if constexpr (UseSlc) {
         using v4i = uint32_t __attribute__((ext_vector_type(4)));
         v4i v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v4i)>(p));
         asm volatile("" : "+v"(v));
         return make_uint4(v[0], v[1], v[2], v[3]);
     }
-#endif
     return *p;
 }
 
@@ -878,12 +876,16 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_k32_core(
 
 template <bool UseSlc>
 __device__ __forceinline__ void fq4_gemm_a8_nowmma_k32_run(const Hix2Fq4GemmA8Args& args) {
-    const uint32_t m0 = static_cast<uint32_t>(blockIdx.x) * 64u;
-    if (m0 >= args.m_tokens || args.k_cols == 0u || (args.k_cols % HIX2_FQ4_GROUP_SIZE) != 0u || (args.n_rows & 31u) != 0u) return;
+    if (args.m_tokens == 0u || args.k_cols == 0u || (args.k_cols % HIX2_FQ4_GROUP_SIZE) != 0u || (args.n_rows & 31u) != 0u) return;
+    uint32_t bm = static_cast<uint32_t>(blockIdx.x);
+    uint32_t rt = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t ntm = (args.m_tokens + 63u) >> 6;
+    const uint32_t ntn = (args.n_rows + 63u) >> 6;
+    if (bm >= ntm || rt >= ntn) return;
+    kir_rasterize_2d_serpentine<kTargetArch.default_rast_m(8, 4)>(bm, rt, ntm, ntn);
+    const uint32_t m0 = bm * 64u;
     const uint32_t rem = args.m_tokens - m0;
     const uint32_t count = (rem < 64u) ? rem : 64u;
-    const uint32_t rt = static_cast<uint32_t>(blockIdx.y);
-    if (rt * 64u >= args.n_rows) return;
     const uint32_t wn = (static_cast<uint32_t>(threadIdx.x) >> 5) & 1u;
     const uint32_t t32 = rt * 2u + wn;
     const uint32_t nt32 = args.n_rows >> 5;
@@ -1093,25 +1095,19 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_k32_run(const Hix2Fq4GemmA8Args
     const int K = static_cast<int>(args.k_cols);
     if (M <= 0 || N <= 0 || K <= 0 || (K & 255) != 0 || (N & 31) != 0) return;
 
-    const int tiles_m = (M + 63) >> 6;
-    const int tiles_n = (N + 127) >> 7;
-    const int bid = static_cast<int>(blockIdx.x);
+    const uint32_t tiles_m = (args.m_tokens + 63u) >> 6;
+    const uint32_t tiles_n = (args.n_rows + 127u) >> 7;
+    const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
     if (bid >= tiles_m * tiles_n) return;
 
-    constexpr int kGroupM = 8;
-    const int group_blocks = kGroupM * tiles_n;
-    const int group_id = bid / group_blocks;
-    const int id_in_group = bid - group_id * group_blocks;
-    const int first_bm = group_id * kGroupM;
-    const int gm = (tiles_m - first_bm < kGroupM) ? (tiles_m - first_bm) : kGroupM;
-    const int bm = first_bm + (id_in_group % gm);
-    const int col_in_gm = id_in_group / gm;
-    const int bn = ((bm & 1) == 0) ? col_in_gm : (tiles_n - 1 - col_in_gm);
-    const uint32_t m0 = static_cast<uint32_t>(bm * 64);
+    uint32_t bm = bid / tiles_n;
+    uint32_t bn = bid - bm * tiles_n;
+    kir_rasterize_2d_serpentine<kTargetArch.default_rast_m(8, 4)>(bm, bn, tiles_m, tiles_n);
+    const uint32_t m0 = bm * 64u;
     const uint32_t rem = args.m_tokens - m0;
     const uint32_t count = (rem < 64u) ? rem : 64u;
     const uint32_t wn = (static_cast<uint32_t>(threadIdx.x) >> 5) & 3u;
-    const uint32_t t32 = static_cast<uint32_t>(bn) * 4u + wn;
+    const uint32_t t32 = bn * 4u + wn;
     const uint32_t nt32 = args.n_rows >> 5;
     const uint32_t row_stride = (args.out_stride != 0u) ? args.out_stride : args.n_rows;
     fq4_gemm_a8_wmma_k32_core<UseSlc>(
@@ -1131,21 +1127,15 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_128x128_k32_run(const Hix2Fq4Ge
     const int K = static_cast<int>(args.k_cols);
     if (M <= 0 || N <= 0 || K <= 0 || (K & 255) != 0 || (N & 31) != 0) return;
 
-    const int tiles_m = (M + 127) >> 7;
-    const int tiles_n = (N + 127) >> 7;
-    const int bid = static_cast<int>(blockIdx.x);
+    const uint32_t tiles_m = (args.m_tokens + 127u) >> 7;
+    const uint32_t tiles_n = (args.n_rows + 127u) >> 7;
+    const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
     if (bid >= tiles_m * tiles_n) return;
 
-    constexpr int kGroupM = 8;
-    const int group_blocks = kGroupM * tiles_n;
-    const int group_id = bid / group_blocks;
-    const int id_in_group = bid - group_id * group_blocks;
-    const int first_bm = group_id * kGroupM;
-    const int gm = (tiles_m - first_bm < kGroupM) ? (tiles_m - first_bm) : kGroupM;
-    const int bm = first_bm + (id_in_group % gm);
-    const int col_in_gm = id_in_group / gm;
-    const int bn = ((bm & 1) == 0) ? col_in_gm : (tiles_n - 1 - col_in_gm);
-    const uint32_t m0 = static_cast<uint32_t>(bm * 128);
+    uint32_t bm = bid / tiles_n;
+    uint32_t bn = bid - bm * tiles_n;
+    kir_rasterize_2d_serpentine<kTargetArch.default_rast_m(8, 4)>(bm, bn, tiles_m, tiles_n);
+    const uint32_t m0 = bm * 128u;
     const uint32_t rem = args.m_tokens - m0;
     const uint32_t count = (rem < 128u) ? rem : 128u;
 
@@ -1682,24 +1672,18 @@ __device__ __forceinline__ void fq4_gemm_a8_multi4_k32_impl(const Hix2Fq4Multi4A
     const uint32_t wave = static_cast<uint32_t>(threadIdx.x) >> 5;
 #if defined(HIX2_RDNA3)
     if constexpr (UseWmma) {
-        const int tiles_m = (M + 63) >> 6;
-        const int tiles_n = static_cast<int>((total_t32 + 3u) >> 2);
-        const int bid = static_cast<int>(blockIdx.x);
+        const uint32_t tiles_m = (args.m_tokens + 63u) >> 6;
+        const uint32_t tiles_n = (total_t32 + 3u) >> 2;
+        const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
         if (bid >= tiles_m * tiles_n) return;
 
-        constexpr int kGroupM = 8;
-        const int group_blocks = kGroupM * tiles_n;
-        const int group_id = bid / group_blocks;
-        const int id_in_group = bid - group_id * group_blocks;
-        const int first_bm = group_id * kGroupM;
-        const int gm = (tiles_m - first_bm < kGroupM) ? (tiles_m - first_bm) : kGroupM;
-        const int bm = first_bm + (id_in_group % gm);
-        const int col_in_gm = id_in_group / gm;
-        const int bn = ((bm & 1) == 0) ? col_in_gm : (tiles_n - 1 - col_in_gm);
-        const uint32_t m0 = static_cast<uint32_t>(bm * 64);
+        uint32_t bm = bid / tiles_n;
+        uint32_t bn = bid - bm * tiles_n;
+        kir_rasterize_2d_serpentine<kTargetArch.default_rast_m(8, 4)>(bm, bn, tiles_m, tiles_n);
+        const uint32_t m0 = bm * 64u;
         const uint32_t rem = args.m_tokens - m0;
         const uint32_t count = (rem < 64u) ? rem : 64u;
-        const uint32_t t32_g = static_cast<uint32_t>(bn) * 4u + (wave & 3u);
+        const uint32_t t32_g = bn * 4u + (wave & 3u);
         uint32_t mi = 0u, local_t32 = 0u, row_stride = 0u;
         const bool t32_valid = (t32_g < total_t32);
         if (t32_valid) {

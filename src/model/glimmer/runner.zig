@@ -25,13 +25,6 @@ pub const MAX_ATTN_SPLITS: u32 = 32;
 pub const MAX_LOGIT_ROWS: u32 = 16;
 pub const MAX_DFLASH2_AUX: usize = 8;
 
-fn chooseAttnSplits(kv_len_hint: u32) u32 {
-    if (kv_len_hint > 32768) return 32;
-    if (kv_len_hint > 4096) return 16;
-    if (kv_len_hint > 512) return 8;
-    return 4;
-}
-
 const GlimmerGraphKey = struct {
     m_tokens: u32,
     seq_idx: usize, // used only when !is_batched so per-layer blockTableVaForSeq(li, seq_idx) matches
@@ -530,8 +523,8 @@ pub const Runner = struct {
                         .out_stride = d.n_rows,
                         .group_size = d.group_size,
                         .out_f32 = @intFromBool(out_f32),
-                        // fq4_gemm_a8 loads 8B/lane strided across rows along K; L1/L2 cache-line reuse across 16 kt_loc steps requires use_slc=0.
-                        .use_slc = 0,
+                        // Stream SLC only on coalesced ktile32 M<=16 verify when exceeding LLC threshold (e.g. lm_head); uncoalesced GEMM requires use_slc=0.
+                        .use_slc = if (is_k32 and m_tokens <= 16 and arch_spec.useSlcForMatrix(arch, m_tokens, 16, d.n_rows, d.k_cols, fq4_bpw_x16, true)) 1 else 0,
                         .out_mult = 1.0,
                         .layout = d.layout,
                         .split_k = 1,
@@ -680,9 +673,14 @@ pub const Runner = struct {
                         .k_cols = fm.cols,
                         .use_slc = if (arch_spec.useSlcForMatrix(arch, m_tokens, 1, fm.rows, fm.cols, 256, m_tokens > 1)) 1 else 0,
                     };
-                    const use_m8 = (m_tokens > 1);
-                    const gx: u32 = if (use_m8) (fm.rows + 7) / 8 else (fm.rows + 3) / 4;
-                    try self.submitKernel(if (use_m8) self.k.dense_gemv_m8 else self.k.dense_gemv, .{ gx, 1, 1 }, .{ 256, 1, 1 }, &gv, opts);
+                    const use_m8 = (m_tokens >= 2 and fm.rows >= 4) or (m_tokens <= 1 and fm.rows >= 512);
+                    if (use_m8) {
+                        const gx: u32 = (fm.rows + 3) / 4;
+                        const gy: u32 = (m_tokens + 7) / 8;
+                        try self.submitKernel(self.k.dense_gemv_m8, .{ gx, gy, 1 }, .{ 128, 1, 1 }, &gv, opts);
+                    } else {
+                        try self.submitKernel(self.k.dense_gemv, .{ (fm.rows + 1) / 2, m_tokens, 1 }, .{ 64, 1, 1 }, &gv, opts);
+                    }
                 } else {
                     const seg = [_]abi.Hix2DenseGemmSeg{.{
                         .x_va = x_f16_va,
@@ -763,18 +761,28 @@ pub const Runner = struct {
             .k_cols = descs[0].k_cols,
             .group_size = descs[0].group_size,
             .out_f32 = 0,
-            .use_slc = if (m_tokens <= 8) 1 else 0,
+            .use_slc = 0,
             .out_mult = 1.0,
         };
         var cum_t32: u32 = 0;
+        var sum_n_rows: u32 = 0;
         for (0..4) |i| {
             const idx = @min(i, descs.len - 1);
             args.packed_va[i] = descs[idx].packed_va;
             args.scale_va[i] = descs[idx].scale_va;
             args.offset_va[i] = descs[idx].offset_va;
             args.out_va[i] = out_vas[idx];
-            if (i < descs.len) cum_t32 += descs[i].n_rows / 32;
+            if (i < descs.len) {
+                cum_t32 += descs[i].n_rows / 32;
+                sum_n_rows += descs[i].n_rows;
+            }
             args.t32_end[i] = cum_t32;
+        }
+        if (m_tokens <= 16) {
+            const arch = arch_spec.specForGfxTarget(self.device.gfxTarget(self.dev_idx));
+            const fq4_bpw_x16: u32 = 64 + 512 / @max(@as(u32, 32), descs[0].group_size);
+            const tile_bm: u32 = if (m_tokens <= 8) 8 else 16;
+            args.use_slc = if (arch_spec.useSlcForMatrix(arch, m_tokens, tile_bm, sum_n_rows, descs[0].k_cols, fq4_bpw_x16, m_tokens > 1)) 1 else 0;
         }
         if (m_tokens <= 8) {
             try self.submitKernel(self.k.fq4_gemv_a8_multi4_k32, .{ cum_t32, 1, 1 }, .{ 256, 1, 1 }, &args, opts);
@@ -819,23 +827,26 @@ pub const Runner = struct {
         );
     }
 
-    fn computeGlimmerAttnSplits(self: *const Runner, m_tokens: u32, kv_len_hint: u32) u32 {
+    fn computeGlimmerAttnSplits(self: *const Runner, m_tokens: u32, kv_len_hint: u32, is_batched: bool) u32 {
         const arch = arch_spec.specForGfxTarget(self.device.gfxTarget(self.dev_idx));
         const cu_count = prefill_heuristics.cuCount(self.device, self.dev_idx);
         const mc = &self.w.mc;
+        const head_group: u32 = mc.num_attention_heads / @max(@as(u32, 1), mc.num_key_value_heads);
+        const use_tiled_attn: bool = (!is_batched and m_tokens > 8 and (64 % head_group) == 0);
+        const br: u32 = if (use_tiled_attn) @max(@as(u32, 1), 64 / head_group) else 1;
         const rec_bytes: u64 = @intCast(kv_pager.headRecordBytes(self.kv_mode, mc.head_dim));
         const kv_bytes_per_key: u64 = 2 * @as(u64, mc.num_key_value_heads) * rec_bytes;
         return prefill_heuristics.computeAttnSplitsForArch(
             arch,
             cu_count,
             m_tokens,
-            1,
+            br,
             mc.num_key_value_heads,
             kv_len_hint,
             types.KV_BLOCK_SIZE,
-            2,
+            4,
             MAX_ATTN_SPLITS,
-            1,
+            3,
             kv_bytes_per_key,
         );
     }
@@ -887,7 +898,7 @@ pub const Runner = struct {
         const kv_mode_u32: u32 = if (self.kv_mode == .int8_per32) 1 else 0;
         const head_group: u32 = Q_heads / KV_heads;
         const use_tiled_attn: bool = (!is_batched and m_tokens > 8 and (64 % head_group) == 0);
-        const attn_splits: u32 = self.computeGlimmerAttnSplits(m_tokens, kv_len_hint);
+        const attn_splits: u32 = self.computeGlimmerAttnSplits(m_tokens, kv_len_hint, is_batched);
 
         var aux_cursor: usize = 0;
         for (self.w.layers, 0..) |*lw, li| {
@@ -1265,7 +1276,7 @@ pub const Runner = struct {
         } else null;
 
         const kv_len_hint: u32 = pos_start + m_tokens;
-        const attn_splits: u32 = self.computeGlimmerAttnSplits(m_tokens, kv_len_hint);
+        const attn_splits: u32 = self.computeGlimmerAttnSplits(m_tokens, kv_len_hint, false);
         const can_graph = is_decode_step and m_tokens <= MAX_LOGIT_ROWS;
         const mode: aql_graph.GraphCaptureMode = if (self.enforce_zero_eager_decode) .strict_zero_eager else .allow_eager_fallback;
 
@@ -1388,7 +1399,7 @@ pub const Runner = struct {
         else
             null;
 
-        const attn_splits: u32 = self.computeGlimmerAttnSplits(m_tokens, max_pos);
+        const attn_splits: u32 = self.computeGlimmerAttnSplits(m_tokens, max_pos, true);
         const mode: aql_graph.GraphCaptureMode = if (self.enforce_zero_eager_decode) .strict_zero_eager else .allow_eager_fallback;
         var sink = try aql_graph.GraphCaptureSink.init(mode, true);
         const key = GlimmerGraphKey{
