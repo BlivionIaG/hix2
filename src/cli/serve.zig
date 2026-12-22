@@ -3075,10 +3075,9 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const ink_ws_per_tok: u64 = @as(u64, ink_mc.hidden_size) * 144 +
         @as(u64, ink_mc.num_experts_per_tok) * (ink_inter_loc * 4 + @as(u64, ink_mc.hidden_size) * 5 + 12) +
         @as(u64, ink_mc.num_attention_heads) * (@as(u64, ink_mc.head_dim) + 2) * 32 * 4;
-    const ink_offload_target_chunk: u32 = if (offload_plan.moe_offload_vram_mb > 0)
-        (if (avail_budget >= 12 * 1024 * 1024 * 1024) 2048 else 1024)
-    else
-        768;
+    // Inkling-2 prefill workspace & kernels are validated up to chunk=1024 (prefill_test M_max=1024;
+    // chunk=2048 corrupts 16K/64K needle output and drops offload KV below 128K).
+    const ink_offload_target_chunk: u32 = if (offload_plan.moe_offload_vram_mb > 0) 1024 else 768;
     const ink_extra_req: u64 = if (offload_plan.moe_offload_vram_mb > 0 and ink_offload_target_chunk > 768)
         @as(u64, ink_offload_target_chunk - 768) * ink_ws_per_tok
     else
