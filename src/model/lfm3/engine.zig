@@ -553,13 +553,24 @@ pub const Lfm3Engine = struct {
         return st.rt.cacheSalt(req_alpha, null);
     }
 
+    fn swaKvIntactForSnapshot(slot_tokens: usize, snap_pos: u32) bool {
+        const swa_cap: usize = runner.SeqState.swa_ring_pages * runner.page_size;
+        if (slot_tokens <= swa_cap or snap_pos == 0) return true;
+        const earliest_needed: usize = snap_pos -| C.sliding_window;
+        const earliest_page: usize = earliest_needed / runner.page_size;
+        const last_written_page: usize = (slot_tokens - 1) / runner.page_size;
+        return last_written_page < earliest_page + runner.SeqState.swa_ring_pages;
+    }
+
     fn findHit(self: *Lfm3Engine, prompt: []const u32, steer_salt: u128) Hit {
         var best = Hit{};
         for (self.slots) |*s| {
             if (s.snap_pos.items.len == 0 or s.steer_cache_salt != steer_salt) continue;
             const n = commonPrefix(s.keys.items, prompt);
             for (s.snap_pos.items, 0..) |sp, i| {
-                if (sp <= n and sp < prompt.len and sp > best.pos) best = .{ .src = s, .pos = sp, .snap_idx = i };
+                if (sp <= n and sp < prompt.len and sp > best.pos and swaKvIntactForSnapshot(s.processed_pos, sp)) {
+                    best = .{ .src = s, .pos = sp, .snap_idx = i };
+                }
             }
         }
         return best;
@@ -1555,6 +1566,10 @@ test "Lfm3 estimateVramBytes includes GLP steering VRAM budget outside arena" {
         estimateArenaVramBytes(steered_exact_cfg) + 4 * 1024 * 1024,
         estimateVramBytes(steered_exact_cfg),
     );
+    try std.testing.expect(Lfm3Engine.swaKvIntactForSnapshot(4096, 512));
+    try std.testing.expect(Lfm3Engine.swaKvIntactForSnapshot(4352, 512));
+    try std.testing.expect(!Lfm3Engine.swaKvIntactForSnapshot(4353, 512));
+    try std.testing.expect(!Lfm3Engine.swaKvIntactForSnapshot(8192, 512));
 }
 
 test "Lfm3Engine spotlightScore vtable symbol compiles" {

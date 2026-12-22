@@ -1675,8 +1675,10 @@ pub const Runner = struct {
         var all_decode = refs.len >= 2 and refs.len <= @min(self.max_batch, 16);
         var all_rows_one = refs.len >= 1 and refs.len <= @min(self.max_batch, abi.HIX2_LFM3_MEGA_MAX_B);
         var has_decode_ref = false;
+        const swa_cap: u32 = @intCast(SeqState.swa_ring_pages * page_size);
         for (refs) |r| {
             m += r.rows;
+            if (!r.is_decode and r.st.swa_page_mask != 0 and r.rows > swa_cap) return error.Unsupported;
             if (r.is_decode) has_decode_ref = true;
             if (r.rows != 1) {
                 all_decode = false;
@@ -1998,6 +2000,20 @@ pub const Runner = struct {
 
     /// One sequence: tokens at `start_pos..start_pos+m`.
     pub fn forward(self: *Runner, st: *const SeqState, h: u64, m: u32, start_pos: u32, obs: ?Observer) !void {
+        const swa_cap: u32 = @intCast(SeqState.swa_ring_pages * page_size);
+        if (st.swa_page_mask != 0 and m > swa_cap) {
+            var pos_cur = start_pos;
+            var left = m;
+            var h_cur = h;
+            while (left > 0) {
+                const step = @min(left, swa_cap);
+                try self.forwardBatch(&.{.{ .st = st, .start_pos = pos_cur, .rows = step, .is_decode = false }}, h_cur, obs);
+                h_cur += @as(u64, step) * C.hidden * 2;
+                pos_cur += step;
+                left -= step;
+            }
+            return;
+        }
         try self.forwardBatch(&.{.{ .st = st, .start_pos = start_pos, .rows = m }}, h, obs);
     }
 

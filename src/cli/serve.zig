@@ -1938,10 +1938,9 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         return error.OutOfMemory;
     }
     const lfm3_est_256 = lfm3_engine.estimateVramBytes(ecfg);
-    var lfm3_cfg_512 = ecfg;
-    lfm3_cfg_512.max_chunk = 512;
-    const lfm3_est_512 = lfm3_engine.estimateVramBytes(lfm3_cfg_512);
-    const lfm3_per_tok: u64 = (lfm3_est_512 -| lfm3_est_256) / 256;
+    const lfm3_rn_256 = lfm3_runner.Runner.bytes(256, @intCast(ecfg.max_active_seqs)) + 256 * lfm3_cfg.Lfm3Config.hidden * 2;
+    const lfm3_rn_512 = lfm3_runner.Runner.bytes(512, @intCast(ecfg.max_active_seqs)) + 512 * lfm3_cfg.Lfm3Config.hidden * 2;
+    const lfm3_per_tok: u64 = (lfm3_rn_512 - lfm3_rn_256) / 256;
     const lfm3_rem: u64 = budget -| (lfm3_est_256 -| (256 * lfm3_per_tok));
     ecfg.max_chunk = chunk_policy.selectPrefillChunk(.{
         .cu_count = lfm3_cu_count,
@@ -1950,6 +1949,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         .scratch_bytes_per_tok = lfm3_per_tok,
         .cu_tok_mult = if (lfm3_cu_count <= 40) 28 else 8,
     });
+    while (ecfg.max_chunk > 256 and lfm3_engine.estimateVramBytes(ecfg) > budget) ecfg.max_chunk -= 64;
     const eng = try lfm3_engine.Lfm3Engine.initFromPack(c.allocator, c.io, c.device, c.q, opts.sig, c.hsaco_dir, c.mem_kind, pfp, ecfg);
     defer eng.deinit();
     attachVcnAuto(eng, c.backend_kind, c.topo, "LFM3", out);
