@@ -1213,8 +1213,11 @@ pub const Lfm3Engine = struct {
             }
         }
 
-        var gpu_idle = true;
         const ctx_len = req.ctx_tok_end - req.ctx_tok_start;
+        if (req.per_head and (ctx_len > backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS or req.queries.len > 1)) {
+            return error.InvalidSpotlightRequest;
+        }
+        var gpu_idle = true;
         const lse_bytes = @as(usize, self.cfg.max_chunk) * C.n_q * @sizeOf(f32);
         const lse_buf = try self.device.allocMem(0, lse_bytes, .host_pinned);
         defer if (gpu_idle) self.device.freeMem(lse_buf);

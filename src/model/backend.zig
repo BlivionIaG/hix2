@@ -3,6 +3,7 @@ const model_config = @import("../loader/model_config.zig");
 const api = @import("../server/openai_anthropic.zig");
 const mm = @import("../server/multimodal_decode.zig");
 const spotlight_types = @import("spotlight_types.zig");
+pub const MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS = spotlight_types.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS;
 
 pub const ModelInfo = struct {
     arch: model_config.ModelArch = .inkling2_loop,

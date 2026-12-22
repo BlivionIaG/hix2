@@ -5632,6 +5632,17 @@ pub fn submitLayerQsa(
                             }
                         }
                     }
+                    const seq_len_total_i: u32 = it.pos_start + len_i;
+                    const sp_use_sparse: u32 = if (!is_ws_rank0 and !self.solospec_draft_active and i_d == 128 and i_h <= 8 and
+                        qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) 1 else 0;
+                    const sp_sel_blocks_va: u64 = if (sp_use_sparse != 0)
+                        rk.scratch.qsa_sel_blocks.va + q_off * @as(u64, max_sel) * 4
+                    else
+                        0;
+                    const sp_sel_counts_va: u64 = if (sp_use_sparse != 0)
+                        rk.scratch.qsa_sel_counts.va + q_off * 4
+                    else
+                        0;
                     const hw_va = if (sp.per_head) 0 else sp.head_w_vas[active_idx];
                     const out_va = if (sp.per_head)
                         sp.rank_out_va[r] + @as(u64, lw.sub_idx) * h_q * sp.ctx_len * 4
@@ -5646,6 +5657,8 @@ pub fn submitLayerQsa(
                         .lse_l2_va = sp.rank_lse_va[r],
                         .head_weights_va = hw_va,
                         .out_scores_va = out_va,
+                        .sel_blocks_va = sp_sel_blocks_va,
+                        .sel_counts_va = sp_sel_counts_va,
                         .num_q_heads = h_q,
                         .num_kv_heads = h_kv,
                         .head_dim = D,
@@ -5655,6 +5668,10 @@ pub fn submitLayerQsa(
                         .q_pos_start = ov_start,
                         .ctx_start = sp.ctx_start,
                         .ctx_len = sp.ctx_len,
+                        .use_sparse = sp_use_sparse,
+                        .compress_ratio = i_comp,
+                        .max_sel_blocks = max_sel,
+                        .seq_len_total = seq_len_total_i,
                         .attn_scale = attn_scale,
                         .inv_q_total = sp.inv_q_total,
                         .pad = 0,

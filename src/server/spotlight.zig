@@ -929,6 +929,9 @@ pub fn buildSpotlightPromptWithMaxSeqLen(
         }
     }
     if (ctx_tok_start >= ctx_tok_end) return error.EmptyContextTokens;
+    if (req.per_head and ((ctx_tok_end - ctx_tok_start) > backend.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS or req.questions.len > 1)) {
+        return error.InvalidSpotlightRequest;
+    }
 
     var line_map = try LineSpanMap.build(
         allocator,
@@ -1390,6 +1393,23 @@ test "parseSpotlightRequest parses canonical Stencil schema and enforces constra
     defer max_u32_heads.deinit();
     try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), max_u32_heads.heads[0].layer);
     try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), max_u32_heads.heads[0].head);
+
+    // Legacy per_head=true is bounded to MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS.
+    const big_legacy_ctx = try a.alloc(u8, backend.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS + 64);
+    defer a.free(big_legacy_ctx);
+    @memset(big_legacy_ctx, 'a');
+    const big_legacy_json = try std.fmt.allocPrint(
+        a,
+        "{{\"query\":\"x\",\"text\":\"{s}\",\"per_head\":true,\"chat_template\":false}}",
+        .{big_legacy_ctx},
+    );
+    defer a.free(big_legacy_json);
+    var big_legacy_req = try parseSpotlightRequest(a, big_legacy_json, "m");
+    defer big_legacy_req.deinit();
+    try std.testing.expectError(
+        error.InvalidSpotlightRequest,
+        buildSpotlightPrompt(a, null, &big_legacy_req, .chatml),
+    );
 }
 
 test "decodeSpotlightBody supports zstd, gzip, corrupt error, and 32 MiB size limit" {

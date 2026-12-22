@@ -63,7 +63,7 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4VitAttnArgs) != 48) @compileError("Hix2Qwen4VitAttnArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4EmbedInjectArgs) != 32) @compileError("Hix2Qwen4EmbedInjectArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaIdxTopkArgs) != 72) @compileError("Hix2Qwen4QsaIdxTopkArgs size mismatch");
-    if (@sizeOf(abi.Hix2Qwen4SpotlightArgs) != 112) @compileError("Hix2Qwen4SpotlightArgs size mismatch");
+    if (@sizeOf(abi.Hix2Qwen4SpotlightArgs) != 144) @compileError("Hix2Qwen4SpotlightArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4RouterTopk8Args) != 56) @compileError("Hix2Qwen4RouterTopk8Args size mismatch");
     if (@sizeOf(abi.Hix2Qwen4MoeCombineArgs) != 64) @compileError("Hix2Qwen4MoeCombineArgs size mismatch");
     if (@sizeOf(abi.Hix2Qwen4QsaAttnArgs) != 112) @compileError("Hix2Qwen4QsaAttnArgs size mismatch");

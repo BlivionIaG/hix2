@@ -485,9 +485,14 @@ pub const BpeTokenizer = struct {
         self.max_ws_tok_bytes = max_ws;
     }
 
+    const MAX_BOUNDED_CHUNK_BYTES: usize = 64 * 1024;
+
     fn checkChunkBudget(self: *const BpeTokenizer, chunk: []const u8, out_spans: ?*const SpanSink) !void {
         const os = out_spans orelse return;
         const cap = os.max_tokens orelse return;
+        // Hard-cap single pretokenized chunk scratch (7x u32 = 28 B/byte -> <= 1.75 MiB)
+        // regardless of max_token_bytes so adversarial multi-MiB word runs fail before alloc.
+        if (chunk.len > MAX_BOUNDED_CHUNK_BYTES) return error.SequenceTooLong;
         const rem = cap -| os.list.items.len;
         var all_ws = true;
         for (chunk) |ch| {
@@ -1737,13 +1742,14 @@ test "BpeTokenizer encodeWithSpans covers ByteLevel text contiguously across lin
         tok.encodeWithSpansBounded(fba.allocator(), &long_buf, false, 16),
     );
 
-    // Single unsplit contiguous ASCII letter run (32 KiB word) also fails fast before BPE scratch allocs.
-    const long_word = try allocator.alloc(u8, 32 * 1024);
-    defer allocator.free(long_word);
-    @memset(long_word, 'a');
+    // Single unsplit contiguous ASCII letter run exceeding chunk scratch cap fails fast
+    // even when max_tokens * max_token_bytes is large (e.g. 262,144 * 128).
+    const huge_word = try allocator.alloc(u8, 128 * 1024);
+    defer allocator.free(huge_word);
+    @memset(huge_word, 'a');
     fba.reset();
     try std.testing.expectError(
         error.SequenceTooLong,
-        tok.encodeWithSpansBounded(fba.allocator(), long_word, false, 16),
+        tok.encodeWithSpansBounded(fba.allocator(), huge_word, false, 262_144),
     );
 }

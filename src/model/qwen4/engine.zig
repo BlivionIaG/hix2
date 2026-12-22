@@ -4118,6 +4118,9 @@ pub const Qwen4Engine = struct {
         @memset(head_w_vas, 0);
 
         const ctx_len = req.ctx_tok_end - req.ctx_tok_start;
+        if (req.per_head and (ctx_len > backend_mod.MAX_SPOTLIGHT_PER_HEAD_CTX_TOKENS or req.queries.len > 1)) {
+            return error.InvalidSpotlightRequest;
+        }
         var capture = types.Qwen4SpotlightCapture{
             .ctx_start = @intCast(req.ctx_tok_start),
             .ctx_len = @intCast(ctx_len),
