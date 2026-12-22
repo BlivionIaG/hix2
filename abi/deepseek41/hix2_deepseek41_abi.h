@@ -291,7 +291,7 @@ static_assert(sizeof(struct Hix2Ds41RmsNormArgs) == 56, "Hix2Ds41RmsNormArgs siz
 static_assert(sizeof(struct Hix2Ds41MhcGatesArgs) == 64, "Hix2Ds41MhcGatesArgs size");
 static_assert(sizeof(struct Hix2Ds41MhcPreMixArgs) == 40, "Hix2Ds41MhcPreMixArgs size");
 static_assert(sizeof(struct Hix2Ds41MhcCombineArgs) == 32, "Hix2Ds41MhcCombineArgs size");
-static_assert(sizeof(struct Hix2Ds41MhcCollapseArgs) == 48, "Hix2Ds41MhcCollapseArgs size");
+static_assert(sizeof(struct Hix2Ds41MhcCollapseArgs) == 56, "Hix2Ds41MhcCollapseArgs size");
 static_assert(sizeof(struct Hix2Ds41RopeArgs) == 64, "Hix2Ds41RopeArgs size");
 static_assert(sizeof(struct Hix2Ds41KvWindowStoreArgs) == 32, "Hix2Ds41KvWindowStoreArgs size");
 static_assert(sizeof(struct Hix2Ds41CompressPoolArgs) == 32, "Hix2Ds41CompressPoolArgs size");
