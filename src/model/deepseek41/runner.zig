@@ -229,14 +229,21 @@ pub const Runner = struct {
     decode_graphs: [8]KvDecodeGraphSet = @splat(.{}),
     next_graph_slot: usize = 0,
 
+fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
+    return if (mc.shared_expert_intermediate_size > 0) mc.shared_expert_intermediate_size else mc.intermediate_size;
+}
+
     pub fn estimateScratchBytes(mc: *const model_config.ModelConfig, rcfg: RunnerConfig) usize {
         const m: usize = rcfg.max_chunk;
         const h: usize = mc.hidden_size; // 5120
         const hc: usize = @max(mc.hc_count, 4);
         const tk: usize = @max(mc.num_experts_per_tok, 6);
         const inter: usize = mc.intermediate_size; // 2304
-        const max_k: usize = @max(h, @max(mc.q_lora_rank, @max(ds41_cfg.oTotalRank(mc), inter)));
+        const sh_inter: usize = sharedInterDim(mc);
+        const max_k: usize = @max(h, @max(mc.q_lora_rank, @max(ds41_cfg.oTotalRank(mc), @max(inter, sh_inter))));
         const nax_k: usize = @max(h, @max(mc.q_lora_rank, ds41_cfg.oTotalRank(mc)));
+        const gate_buf_bytes: usize = @max(m * tk * inter, @max(@as(usize, 2), m) * sh_inter) * 2;
+        const up_buf_bytes: usize = @max(m * tk * inter, m * sh_inter) * 2;
 
         var tot: usize = 0;
         tot += m * 4 + 256; // ids
@@ -247,7 +254,7 @@ pub const Runner = struct {
         tot += m * h * 2 * 4 + 1024; // layer_in, norm_out, delta, shared_out
         tot += m * tk * max_k + 256; // x_i8
         tot += m * tk * 4 + 256; // x_sc
-        tot += m * @max(mc.q_lora_rank, inter) + 256; // x_i8_alt
+        tot += m * @max(mc.q_lora_rank, @max(inter, sh_inter)) + 256; // x_i8_alt
         tot += m * 4 + 256; // x_sc_alt
         tot += @as(usize, rcfg.nax_row_chunk) * nax_k + 256; // w_i8_pf
         tot += m * mc.q_lora_rank * 2 + 256; // qr
@@ -262,7 +269,7 @@ pub const Runner = struct {
         tot += m * ds41_cfg.oTotalRank(mc) * 2 + 256; // grouped
         tot += m * tk * 4 * 2 + 512; // eids, eweights
         tot += 512 * 4 * 3 + m * tk * 4 + 1024; // moe bucket scratch (active_eids, active_offs, sorted_pairs)
-        tot += m * tk * inter * 2 * 2 + 512; // gate_buf, up_buf
+        tot += gate_buf_bytes + up_buf_bytes + 512; // gate_buf, up_buf
         tot += m * tk * h * 2 + 256; // routed_out
         tot += h * 2 + 256; // hidden_last
         tot += mc.vocab_size * 4 + 256; // logits f32
@@ -294,8 +301,11 @@ pub const Runner = struct {
         const hc: usize = @max(mc.hc_count, 4);
         const tk: usize = @max(mc.num_experts_per_tok, 6);
         const inter: usize = mc.intermediate_size;
-        const max_k: usize = @max(h, @max(mc.q_lora_rank, @max(ds41_cfg.oTotalRank(mc), inter)));
+        const sh_inter: usize = sharedInterDim(mc);
+        const max_k: usize = @max(h, @max(mc.q_lora_rank, @max(ds41_cfg.oTotalRank(mc), @max(inter, sh_inter))));
         const nax_k: usize = @max(h, @max(mc.q_lora_rank, ds41_cfg.oTotalRank(mc)));
+        const gate_buf_bytes: usize = @max(m * tk * inter, @max(@as(usize, 2), m) * sh_inter) * 2;
+        const up_buf_bytes: usize = @max(m * tk * inter, m * sh_inter) * 2;
 
         var arena = try VramArena.init(device, 0, estimateScratchBytes(mc, rcfg), mem_kind);
         errdefer arena.deinit(device);
@@ -311,7 +321,7 @@ pub const Runner = struct {
         const norm_out_va = (try arena.alloc(m * h * 2, 256)).va;
         const x_i8_va = (try arena.alloc(m * tk * max_k, 256)).va;
         const x_sc_va = (try arena.alloc(m * tk * 4, 256)).va;
-        const x_i8_alt_va = (try arena.alloc(m * @max(mc.q_lora_rank, inter), 256)).va;
+        const x_i8_alt_va = (try arena.alloc(m * @max(mc.q_lora_rank, @max(inter, sh_inter)), 256)).va;
         const x_sc_alt_va = (try arena.alloc(m * 4, 256)).va;
         const w_i8_pf_va = (try arena.alloc(@as(usize, rcfg.nax_row_chunk) * nax_k, 256)).va;
         const qr_va = (try arena.alloc(m * mc.q_lora_rank * 2, 256)).va;
@@ -336,8 +346,8 @@ pub const Runner = struct {
         const moe_act_eids_va = (try arena.alloc(512 * 4, 256)).va;
         const moe_act_offs_va = (try arena.alloc(512 * 8, 256)).va;
         const moe_sorted_pairs_va = (try arena.alloc(m * tk * 4, 256)).va;
-        const gate_buf_va = (try arena.alloc(m * tk * inter * 2, 256)).va;
-        const up_buf_va = (try arena.alloc(m * tk * inter * 2, 256)).va;
+        const gate_buf_va = (try arena.alloc(gate_buf_bytes, 256)).va;
+        const up_buf_va = (try arena.alloc(up_buf_bytes, 256)).va;
         const routed_out_va = (try arena.alloc(m * tk * h * 2, 256)).va;
         const shared_out_va = (try arena.alloc(m * h * 2, 256)).va;
         const hidden_last_va = (try arena.alloc(h * 2, 256)).va;
@@ -1138,48 +1148,49 @@ pub const Runner = struct {
             try self.sub(self.k.router_p2, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
 
             try self.quantizeAct(self.norm_out_va, m_tokens, h, self.x_i8_va, self.x_sc_va);
-            // Shared expert (m_tokens == 1 batches w1+w3 in 1 launch into contiguous [2, inter])
+            const sh_inter: u32 = sharedInterDim(mc);
+            // Shared expert (m_tokens == 1 batches w1+w3 in 1 launch into contiguous [2, sh_inter])
             if (m_tokens == 1) {
-                try self.sub(self.k.v6_gemv_a8_sk16, .{ (inter + 15) / 16, 2, 1 }, .{ 512, 1, 1 }, abi.Hix2V5GemvA8Args{
+                try self.sub(self.k.v6_gemv_a8_sk16, .{ (sh_inter + 15) / 16, 2, 1 }, .{ 512, 1, 1 }, abi.Hix2V5GemvA8Args{
                     .x_i8_va = self.x_i8_va,
                     .x_sc_va = self.x_sc_va,
                     .desc_va = lay.shared_w13_descs_va,
                     .router_ids_va = 0,
                     .out_va = self.gate_buf_va,
                     .m_tokens = 2,
-                    .out_stride = inter,
+                    .out_stride = sh_inter,
                     .expert_mod = 2,
                     .x_src_div = 2,
                     .out_f32 = 0,
                     .use_slc = 0,
                 });
-                try self.sub(self.k.clamped_swiglu, .{ (inter + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
+                try self.sub(self.k.clamped_swiglu, .{ (sh_inter + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
                     .gate_va = self.gate_buf_va,
-                    .up_va = self.gate_buf_va + @as(u64, inter) * 2,
+                    .up_va = self.gate_buf_va + @as(u64, sh_inter) * 2,
                     .out_va = self.gate_buf_va,
                     .n_rows = 1,
-                    .inter_dim = inter,
-                    .in_stride = inter,
-                    .out_stride = inter,
+                    .inter_dim = sh_inter,
+                    .in_stride = sh_inter,
+                    .out_stride = sh_inter,
                     .limit = mc.swiglu_limit,
                     .pad0 = 0,
                 });
             } else {
                 try self.projectPreQuantized(lay.shared_w1, self.x_i8_va, self.x_sc_va, m_tokens, self.gate_buf_va);
                 try self.projectPreQuantized(lay.shared_w3, self.x_i8_va, self.x_sc_va, m_tokens, self.up_buf_va);
-                try self.sub(self.k.clamped_swiglu, .{ (m_tokens * inter + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
+                try self.sub(self.k.clamped_swiglu, .{ (m_tokens * sh_inter + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
                     .gate_va = self.gate_buf_va,
                     .up_va = self.up_buf_va,
                     .out_va = self.gate_buf_va,
                     .n_rows = m_tokens,
-                    .inter_dim = inter,
-                    .in_stride = inter,
-                    .out_stride = inter,
+                    .inter_dim = sh_inter,
+                    .in_stride = sh_inter,
+                    .out_stride = sh_inter,
                     .limit = mc.swiglu_limit,
                     .pad0 = 0,
                 });
             }
-            try self.quantizeAct(self.gate_buf_va, m_tokens, inter, self.x_i8_alt_va, self.x_sc_alt_va);
+            try self.quantizeAct(self.gate_buf_va, m_tokens, sh_inter, self.x_i8_alt_va, self.x_sc_alt_va);
             try self.projectPreQuantized(lay.shared_w2, self.x_i8_alt_va, self.x_sc_alt_va, m_tokens, self.shared_out_va);
 
             // Routed experts w1 & w3 reuse x_i8_va quantized from norm_out_va above.
@@ -1442,4 +1453,12 @@ test "deepseek41 validateEngramSupport rejects nonzero engram_layer_mask unless 
 
     mc.compress_ratios[2] = 2;
     try validateRunnerConfig(&mc, true);
+
+    mc.intermediate_size = 1024;
+    mc.shared_expert_intermediate_size = 0;
+    try std.testing.expectEqual(@as(u32, 1024), Runner.sharedInterDim(&mc));
+    const base_scratch = Runner.estimateScratchBytes(&mc, .{ .max_seq_len = 4096, .max_chunk = 16 });
+    mc.shared_expert_intermediate_size = 8192;
+    try std.testing.expectEqual(@as(u32, 8192), Runner.sharedInterDim(&mc));
+    try std.testing.expect(Runner.estimateScratchBytes(&mc, .{ .max_seq_len = 4096, .max_chunk = 16 }) > base_scratch);
 }

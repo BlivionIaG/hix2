@@ -146,11 +146,41 @@ fn uploadDenseConvertedF32(
     }
 }
 
+fn convertF32BytesToF16BytesAlloc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    if ((bytes.len % 4) != 0) return error.LengthMismatch;
+    const n = bytes.len / 4;
+    const out = try allocator.alloc(u8, n * 2);
+    for (0..n) |i| {
+        const bits = std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little);
+        const f: f32 = @bitCast(bits);
+        const h: f16 = @floatCast(f);
+        std.mem.writeInt(u16, out[i * 2 ..][0..2], @bitCast(h), .little);
+    }
+    return out;
+}
+
+const UploadedTensor = struct { va: u64, is_bf16: bool };
+
+fn uploadNormF16OrBf16(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *VramArena,
+    res: SafetensorsDir.LookupResult,
+) !UploadedTensor {
+    if (res.meta.dtype == .f32) {
+        const f16_bytes = try convertF32BytesToF16BytesAlloc(allocator, res.bytes);
+        defer allocator.free(f16_bytes);
+        const s = try arena.allocUpload(device, f16_bytes, 256);
+        return .{ .va = s.va, .is_bf16 = false };
+    }
+    return uploadRawF16OrBf16(device, arena, res);
+}
+
 fn uploadRawF16OrBf16(
     device: hal.DeviceHAL,
     arena: *VramArena,
     res: SafetensorsDir.LookupResult,
-) !struct { va: u64, is_bf16: bool } {
+) !UploadedTensor {
     if (res.meta.dtype != .bf16 and res.meta.dtype != .f16) return error.UnsupportedDType;
     const s = try arena.allocUpload(device, res.bytes, 256);
     return .{ .va = s.va, .is_bf16 = (res.meta.dtype == .bf16) };
@@ -280,7 +310,7 @@ pub fn loadFromDir(
 
     const emb = try uploadRawF16OrBf16(device, &globals_arena, emb_res);
     const head = try uploadRawF16OrBf16(device, &globals_arena, head_res);
-    const norm = try uploadRawF16OrBf16(device, &globals_arena, norm_res);
+    const norm = try uploadNormF16OrBf16(allocator, device, &globals_arena, norm_res);
     dir.releaseShards();
     try out_log.print("[dsv41-weights] globals resident={d:.2} GiB\n", .{
         @as(f64, @floatFromInt(globals_arena.usedBytes())) / (1024.0 * 1024.0 * 1024.0),
@@ -484,4 +514,18 @@ pub fn loadFromDir(
         .layers = layers,
         .total_vram_bytes = total_vram,
     };
+}
+
+test "deepseek41 convertF32BytesToF16BytesAlloc converts FP32 norm weights cleanly" {
+    const allocator = std.testing.allocator;
+    const src = [_]f32{ 1.0, -0.5, 2.25, 0.125 };
+    const dst = try convertF32BytesToF16BytesAlloc(allocator, std.mem.sliceAsBytes(&src));
+    defer allocator.free(dst);
+    try std.testing.expectEqual(@as(usize, 8), dst.len);
+    for (src, 0..) |v, i| {
+        const bits = std.mem.readInt(u16, dst[i * 2 ..][0..2], .little);
+        const got: f32 = @floatCast(@as(f16, @bitCast(bits)));
+        try std.testing.expectApproxEqAbs(v, got, 1e-3);
+    }
+    try std.testing.expectError(error.LengthMismatch, convertF32BytesToF16BytesAlloc(allocator, "123"));
 }
