@@ -2358,6 +2358,66 @@ pub const ModernBertServeOpts = struct {
     tune_cache_dir: ?[]const u8 = null,
 };
 
+fn runModernBertServerLoopbackCheck(
+    allocator: std.mem.Allocator,
+    handle: *ModernBertServeHandle,
+    tok_ptr: ?*const tokenizer.BpeTokenizer,
+    srv_cfg: io_uring_http.ServerConfig,
+    out: anytype,
+) !void {
+    var srv = try io_uring_http.IoUringHttpServer.initWithConfig(
+        allocator,
+        .{ 127, 0, 0, 1 },
+        0,
+        handle.backend(),
+        tok_ptr,
+        srv_cfg,
+    );
+    defer srv.deinit();
+
+    const ClientCtx = struct {
+        port: u16,
+        stop_flag: *std.atomic.Value(bool),
+        ok: std.atomic.Value(bool) = .init(false),
+
+        fn run(c: *@This()) void {
+            defer c.stop_flag.store(true, .release);
+            const alloc = std.heap.page_allocator;
+
+            const probe_resp = io_uring_http.tcpExchange(
+                alloc,
+                c.port,
+                "GET /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 204 No Content",
+            ) catch return;
+            defer alloc.free(probe_resp);
+
+            const body =
+                \\{"state":{"task":"Check failure"},"items":["def ok(): pass","AssertionError: failed"],"questions":{"q0":{"probe":"What failed?"}}}
+            ;
+            const req = std.fmt.allocPrint(
+                alloc,
+                "POST /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ body.len, body },
+            ) catch return;
+            defer alloc.free(req);
+
+            const resp = io_uring_http.tcpExchange(alloc, c.port, req, "\"answers\":{\"q0\":{\"scores\":[") catch return;
+            defer alloc.free(resp);
+            if (std.mem.indexOf(u8, resp, "Stencil-Cost-Usd: 0") == null) return;
+            c.ok.store(true, .release);
+        }
+    };
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var ctx = ClientCtx{ .port = srv.bound_port, .stop_flag = &stop_flag };
+    const thr = try std.Thread.spawn(.{}, ClientCtx.run, .{&ctx});
+    try srv.run(&stop_flag);
+    thr.join();
+    if (!ctx.ok.load(.acquire)) return error.ServerLoopbackFailed;
+    try out.print("[PASS] modernbert server loopback (GET /v1/spotlight 204 + POST /v1/spotlight 200)\n", .{});
+}
+
 pub fn runModernBertServe(opts: ModernBertServeOpts, out: anytype) !void {
     try rejectMistral5OnlyServeOpts(opts.no_vision, opts.mtp_steps_explicit, out);
     try rejectQwen4OnlyServeOpts(opts.steer_file, opts.moe_topk, opts.moe_token_alpha_explicit, out);
@@ -2385,7 +2445,7 @@ pub fn runModernBertServe(opts: ModernBertServeOpts, out: anytype) !void {
         &handle,
         &tok,
         0,
-        null,
+        runModernBertServerLoopbackCheck,
         struct {
             fn log(cmn: ModernBertServeOpts, h: *ModernBertServeHandle, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
                 _ = at;

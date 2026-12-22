@@ -2137,7 +2137,7 @@ fn connectLoopback(port: u16) !Fd {
     }
 }
 
-fn tcpExchange(allocator: std.mem.Allocator, port: u16, req_bytes: []const u8, expect_substr: []const u8) ![]u8 {
+pub fn tcpExchange(allocator: std.mem.Allocator, port: u16, req_bytes: []const u8, expect_substr: []const u8) ![]u8 {
     const fd = try connectLoopback(port);
     defer util.common.closeFd(fd);
 
