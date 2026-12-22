@@ -76,6 +76,14 @@ We adopt a three-tier cascade (**Option A -> Option B -> Option C**), with **`Qw
 4. **Offline Head Calibration (`tools/calibrate_spotlight_heads.py`)**:
    - Sends multi-depth needle probes with `per_head: true`, ranks `(layer, head)` retrieval accuracy via `MRR * log1p(contrast)`, and exports a weighted `heads` profile for any model family without training.
 
+### 3. Apple Silicon (`hix2-kir-metal` / `#181`) Drop-In Follow-Up
+
+Because `EngineBackend.spotlightScore`, `Lfm3Engine.spotlightScore`, and `runner.SpotlightCapture` communicate exclusively through `hal.DeviceHAL` (`getKernel`, `allocMem(..., .host_pinned)`, `submitKernelEx`) and `Hix2Lfm3SpotlightArgs` / `Hix2Qwen4SpotlightArgs`, porting Option A onto **`hix2-kir-metal`** (after `#181` merges) requires **zero changes** to `src/server/spotlight.zig`, `src/server/io_uring_http.zig`, or `src/model/lfm3/engine.zig`:
+
+1. Add `hix2_lfm3_spotlight_lse_f16` and `hix2_lfm3_spotlight_accum_f16` to `kernels/metal/lfm3_block.metal` mirroring the exact `Hix2Lfm3SpotlightArgs` ABI struct (`SIMD`-group size 32 via `simd_sum` / `simd_max`, `half` loads, `float` accumulation, and `metal::exp2` / `M_LOG2E_F`).
+2. `host_pinned` allocations map directly to Apple Silicon unified shared memory (`MTLResourceStorageModeShared`), eliminating even host↔device copies on `lse` / `out_scores` / `head_weights` buffers.
+3. Dispatch through `metal_hal`'s `getKernel` + `submitKernelEx` in `runner.zig` — enabling live local Apple Silicon M4 Pro `/v1/spotlight` verification with `0` GPU-rig contention.
+
 ---
 
 ## Option B: Native `ctxprune-small` (`mmBERT-small`) Encoder Tier

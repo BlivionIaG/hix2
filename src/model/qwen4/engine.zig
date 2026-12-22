@@ -4512,3 +4512,8 @@ test "mixed prefill budget clamps strict alternating prefill <=16 while keeping 
     try std.testing.expectEqual(@as(usize, 2), cands[1].slot_idx);
     try std.testing.expectEqual(@as(usize, 3), cands[2].slot_idx);
 }
+
+test "Qwen4Engine spotlightScore vtable symbol compiles" {
+    _ = &Qwen4Engine.spotlightScore;
+    _ = &Qwen4Engine.backend;
+}

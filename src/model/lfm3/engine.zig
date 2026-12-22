@@ -1276,7 +1276,7 @@ pub const Lfm3Engine = struct {
         // Phase 1: Prefill uncached context tokens ONCE for all questions.
         while (sl.processed_pos < prefix_len) {
             const chunk = @min(@as(usize, self.cfg.max_chunk), prefix_len - sl.processed_pos);
-            _ = try self.runPrefill(sl, req.prefix_tokens[sl.processed_pos .. sl.processed_pos + chunk], @intCast(sl.processed_pos), false);
+            _ = try self.prefillChunk(sl, req.prefix_tokens[sl.processed_pos .. sl.processed_pos + chunk], @intCast(sl.processed_pos), false);
             sl.processed_pos += chunk;
             self.total_prefill_tokens_computed += chunk;
         }
@@ -1316,7 +1316,7 @@ pub const Lfm3Engine = struct {
                     self.rn.spotlight = null;
                     while (ppos < prefix_len) {
                         const ch = @min(@as(usize, self.cfg.max_chunk), prefix_len - ppos);
-                        _ = try self.runPrefill(sl, req.prefix_tokens[ppos .. ppos + ch], @intCast(ppos), false);
+                        _ = try self.prefillChunk(sl, req.prefix_tokens[ppos .. ppos + ch], @intCast(ppos), false);
                         ppos += ch;
                     }
                     self.rn.spotlight = &capture;
@@ -1332,7 +1332,7 @@ pub const Lfm3Engine = struct {
             var q_off: usize = 0;
             while (q_off < q_item.tokens.len) {
                 const chunk = @min(@as(usize, self.cfg.max_chunk), q_item.tokens.len - q_off);
-                _ = try self.runPrefill(sl, q_item.tokens[q_off .. q_off + chunk], @intCast(prefix_len + q_off), false);
+                _ = try self.prefillChunk(sl, q_item.tokens[q_off .. q_off + chunk], @intCast(prefix_len + q_off), false);
                 q_off += chunk;
                 sl.processed_pos += chunk;
                 self.total_prefill_tokens_computed += chunk;
@@ -1434,4 +1434,9 @@ test "Lfm3 estimateVramBytes includes GLP steering VRAM budget outside arena" {
         estimateArenaVramBytes(steered_exact_cfg) + 4 * 1024 * 1024,
         estimateVramBytes(steered_exact_cfg),
     );
+}
+
+test "Lfm3Engine spotlightScore vtable symbol compiles" {
+    _ = &Lfm3Engine.spotlightScore;
+    _ = &Lfm3Engine.backend;
 }
