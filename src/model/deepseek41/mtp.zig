@@ -232,9 +232,11 @@ pub const MtpWeights = struct {
             const sh_w2 = try uploadMxfp8Matrix(device, &s_arena, dir, try std.fmt.bufPrint(&nb, "mtp.{d}.ffn.shared_experts.w2", .{s_u32}));
 
             const mtp_inter = mtpInterDim(mc);
-            const exp_w1 = try uploadStackedMxfp4Experts(device, &s_arena, dir, s_u32, n_experts, "w1", mtp_inter, mc.hidden_size);
-            const exp_w3 = try uploadStackedMxfp4Experts(device, &s_arena, dir, s_u32, n_experts, "w3", mtp_inter, mc.hidden_size);
-            const exp_w2 = try uploadStackedMxfp4Experts(device, &s_arena, dir, s_u32, n_experts, "w2", mc.hidden_size, mtp_inter);
+            var st_pbuf: [64]u8 = undefined;
+            const st_pref = try std.fmt.bufPrint(&st_pbuf, "mtp.{d}", .{s_u32});
+            const exp_w1 = try uploadStackedMxfpExperts(device, &s_arena, dir, st_pref, n_experts, "w1", mtp_inter, mc.hidden_size, true);
+            const exp_w3 = try uploadStackedMxfpExperts(device, &s_arena, dir, st_pref, n_experts, "w3", mtp_inter, mc.hidden_size, true);
+            const exp_w2 = try uploadStackedMxfpExperts(device, &s_arena, dir, st_pref, n_experts, "w2", mc.hidden_size, mtp_inter, true);
 
             total_vram += s_arena.usedBytes();
             dir.releaseShards();
@@ -351,6 +353,13 @@ pub const MtpWeights = struct {
         return total;
     }
 
+    pub fn getScaleTensor(dir: *SafetensorsDir, prefix: []const u8) !?SafetensorsDir.LookupResult {
+        var nb: [256]u8 = undefined;
+        if (try dir.getTensor(try std.fmt.bufPrint(&nb, "{s}.scale", .{prefix}))) |tr| return tr;
+        if (try dir.getTensor(try std.fmt.bufPrint(&nb, "{s}.weight_scale_inv", .{prefix}))) |tr| return tr;
+        return null;
+    }
+
     pub fn uploadMxfp8Matrix(
         device: hal.DeviceHAL,
         arena: *VramArena,
@@ -359,7 +368,7 @@ pub const MtpWeights = struct {
     ) !Mxfp8MatrixGpu {
         var nb: [256]u8 = undefined;
         const q_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "{s}.weight", .{prefix}))) orelse return error.MissingMtpWeights;
-        const s_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "{s}.scale", .{prefix}))) orelse return error.MissingMtpWeights;
+        const s_res = (try getScaleTensor(dir, prefix)) orelse return error.MissingMtpWeights;
         if (q_res.meta.dtype != .f8_e4m3 and q_res.meta.dtype != .u8) return error.InvalidWeightDType;
         if (s_res.meta.dtype != .f8_e8m0 and s_res.meta.dtype != .u8) return error.InvalidScaleDType;
         if (q_res.meta.ndim != 2 or s_res.meta.ndim != 2) return error.InvalidWeightShape;
@@ -382,33 +391,43 @@ pub const MtpWeights = struct {
         };
     }
 
-    const StackedMxfp4 = struct {
+    pub const MxfpStackedExperts = struct {
         q_va: u64,
         sc_va: u64,
         weight_stride_u32: u32,
         scales_stride: u32,
     };
 
-    fn uploadStackedMxfp4Experts(
+    pub fn uploadStackedMxfpExperts(
         device: hal.DeviceHAL,
         arena: *VramArena,
         dir: *SafetensorsDir,
-        stage_idx: u32,
+        layer_prefix: []const u8,
         n_experts: u32,
         part: []const u8,
         expected_n: u32,
         expected_k: u32,
-    ) !StackedMxfp4 {
+        is_mxfp4: bool,
+    ) !MxfpStackedExperts {
         var nb: [256]u8 = undefined;
-        const q_bytes_per_exp = @as(usize, expected_n) * (expected_k / 2);
+        const q_bytes_per_exp = if (is_mxfp4)
+            @as(usize, expected_n) * (expected_k / 2)
+        else
+            @as(usize, expected_n) * expected_k;
         const sc_bytes_per_exp = @as(usize, expected_n) * (expected_k / 32);
         const q_slice = try arena.alloc(n_experts * q_bytes_per_exp, 256);
         const sc_slice = try arena.alloc(n_experts * sc_bytes_per_exp, 256);
 
         for (0..n_experts) |ei| {
-            const q_res = try reqMtpTensor(dir, try std.fmt.bufPrint(&nb, "mtp.{d}.ffn.experts.{d}.{s}.weight", .{ stage_idx, ei, part }));
-            const s_res = try reqMtpTensor(dir, try std.fmt.bufPrint(&nb, "mtp.{d}.ffn.experts.{d}.{s}.scale", .{ stage_idx, ei, part }));
-            if (q_res.meta.dtype != .i8 and q_res.meta.dtype != .u8) return error.InvalidWeightDType;
+            const p_pref = try std.fmt.bufPrint(&nb, "{s}.ffn.experts.{d}.{s}", .{ layer_prefix, ei, part });
+            var wb: [256]u8 = undefined;
+            const q_res = try reqMtpTensor(dir, try std.fmt.bufPrint(&wb, "{s}.weight", .{p_pref}));
+            const s_res = (try getScaleTensor(dir, p_pref)) orelse return error.MissingMtpWeights;
+            if (is_mxfp4) {
+                if (q_res.meta.dtype != .i8 and q_res.meta.dtype != .u8) return error.InvalidWeightDType;
+            } else {
+                if (q_res.meta.dtype != .f8_e4m3 and q_res.meta.dtype != .u8) return error.InvalidWeightDType;
+            }
             if (s_res.meta.dtype != .f8_e8m0 and s_res.meta.dtype != .u8) return error.InvalidScaleDType;
             if (q_res.bytes.len != q_bytes_per_exp or s_res.bytes.len != sc_bytes_per_exp) return error.InvalidWeightShape;
             try arena.copyIn(device, .{ .va = q_slice.va + ei * q_bytes_per_exp, .offset = q_slice.offset + ei * q_bytes_per_exp, .size = q_bytes_per_exp }, q_res.bytes);
@@ -518,8 +537,14 @@ pub const MtpKvState = struct {
 pub const MtpKernels = struct {
     mxfp8_gemv: hal.KernelDesc,
     mxfp8_gemm: hal.KernelDesc,
+    mxfp8_gemm_64: ?hal.KernelDesc,
+    mxfp4_gemv: hal.KernelDesc,
+    mxfp4_gemm: hal.KernelDesc,
+    mxfp4_gemm_64: ?hal.KernelDesc,
     mxfp4_moe_gemv: hal.KernelDesc,
     mxfp4_moe_gemm: hal.KernelDesc,
+    mxfp8_moe_gemv: hal.KernelDesc,
+    mxfp8_moe_gemm: hal.KernelDesc,
     concat_taps: hal.KernelDesc,
     kv_commit: hal.KernelDesc,
     sparse_attn: hal.KernelDesc,
@@ -534,8 +559,14 @@ pub const MtpKernels = struct {
         return .{
             .mxfp8_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemv"),
             .mxfp8_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemm"),
+            .mxfp8_gemm_64 = device.getKernel(mxfp_mod, "hix2_mxfp8_w8a16_gemm_64x64") catch null,
+            .mxfp4_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp4_gemv_f16"),
+            .mxfp4_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp4_gemm_f16"),
+            .mxfp4_gemm_64 = device.getKernel(mxfp_mod, "hix2_mxfp4_gemm_64x64") catch null,
             .mxfp4_moe_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp4_moe_gemv_f16"),
             .mxfp4_moe_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp4_moe_gemm_f16"),
+            .mxfp8_moe_gemv = try device.getKernel(mxfp_mod, "hix2_mxfp8_moe_w8a16_gemv"),
+            .mxfp8_moe_gemm = try device.getKernel(mxfp_mod, "hix2_mxfp8_moe_w8a16_gemm"),
             .concat_taps = try device.getKernel(em_mod, "hix2_ds41_dspark_concat_taps"),
             .kv_commit = try device.getKernel(em_mod, "hix2_ds41_dspark_kv_commit"),
             .sparse_attn = try device.getKernel(em_mod, "hix2_ds41_dspark_sparse_attn"),
@@ -578,15 +609,42 @@ const Hix2Ds41Bf16GemvArgs = extern struct {
     pad0: u32 = 0,
 };
 
-pub fn launchMxfp8Matmul(
+pub fn launchMxfpMatmul(
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
     mk: *const MtpKernels,
     mat: Mxfp8MatrixGpu,
+    is_mxfp4: bool,
     a_va: u64,
     m_tokens: u32,
     out_va: u64,
 ) !void {
+    if (is_mxfp4) {
+        const args = abi.Hix2Mxfp4GemmArgs{
+            .a_va = a_va,
+            .a_scale_va = 0,
+            .b_q_va = mat.q_va,
+            .b_scale_va = mat.sc_va,
+            .c_va = out_va,
+            .m_tokens = m_tokens,
+            .n_rows = mat.n_rows,
+            .k_cols = mat.k_cols,
+            .ldc = mat.n_rows,
+            .out_f32 = 0,
+            .use_slc = 0,
+            .layout_flags = abi.HIX2_MXFP_LAYOUT_N_MAJOR,
+            .split_k = 1,
+        };
+        if (m_tokens <= 8) {
+            try device.submitKernelEx(q, mk.mxfp4_gemv, .{ (mat.n_rows + 1) / 2, (m_tokens + 3) / 4, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+        } else if (m_tokens > 32 and mk.mxfp4_gemm_64 != null) {
+            try device.submitKernelEx(q, mk.mxfp4_gemm_64.?, .{ (mat.n_rows + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+        } else {
+            try device.submitKernelEx(q, mk.mxfp4_gemm, .{ (mat.n_rows + 63) / 64, (m_tokens + 31) / 32, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+        }
+        return;
+    }
+
     const lflags: u32 = abi.HIX2_MXFP_LAYOUT_N_MAJOR |
         (if (mat.scale_2d32) abi.HIX2_MXFP_LAYOUT_SCALE_2D32 else 0);
     const args = abi.Hix2Mxfp8GemmArgs{
@@ -608,9 +666,23 @@ pub fn launchMxfp8Matmul(
     };
     if (m_tokens <= 8) {
         try device.submitKernelEx(q, mk.mxfp8_gemv, .{ (mat.n_rows + 1) / 2, (m_tokens + 3) / 4, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
+    } else if (m_tokens > 32 and mk.mxfp8_gemm_64 != null) {
+        try device.submitKernelEx(q, mk.mxfp8_gemm_64.?, .{ (mat.n_rows + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
     } else {
         try device.submitKernelEx(q, mk.mxfp8_gemm, .{ (mat.n_rows + 63) / 64, (m_tokens + 31) / 32, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
     }
+}
+
+pub fn launchMxfp8Matmul(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    mk: *const MtpKernels,
+    mat: Mxfp8MatrixGpu,
+    a_va: u64,
+    m_tokens: u32,
+    out_va: u64,
+) !void {
+    return launchMxfpMatmul(device, q, mk, mat, false, a_va, m_tokens, out_va);
 }
 
 pub const MtpDraftOutput = struct {

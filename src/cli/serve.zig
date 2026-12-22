@@ -1866,6 +1866,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .max_chunk = 512,
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, ds41_engine.max_batch_slots),
         .allow_no_engram = c.allow_no_engram,
+        .moe_offload_pct = c.moe_offload_pct,
         .tokenizer_path = c.tokenizer_path,
         .speculator_mode = c.speculator_mode,
         .mtp_steps = c.mtp_steps,
