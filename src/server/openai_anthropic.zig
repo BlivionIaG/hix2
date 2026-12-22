@@ -399,7 +399,7 @@ fn appendChatTurn(
         return;
     }
     if (opts.template == .deepseek41) {
-        if (std.mem.eql(u8, role, "system")) {
+        if (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer")) {
             try prompt.appendSlice(allocator, "<｜System｜>");
             if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
         } else if (std.mem.eql(u8, role, "assistant")) {
@@ -1773,6 +1773,7 @@ test "deepseek41 chat template marks prior assistant turns with Assistant token"
     const body =
         "{\"model\":\"dsv41\",\"messages\":[" ++
         "{\"role\":\"system\",\"content\":\"Be concise.\"}," ++
+        "{\"role\":\"developer\",\"content\":\"Use metric.\"}," ++
         "{\"role\":\"user\",\"content\":\"Hi\"}," ++
         "{\"role\":\"assistant\",\"content\":\"Hello!\"}," ++
         "{\"role\":\"user\",\"content\":\"2+2?\"}" ++
@@ -1780,7 +1781,7 @@ test "deepseek41 chat template marks prior assistant turns with Assistant token"
     var req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", body, "dsv41", .deepseek41);
     defer req.deinit();
     try std.testing.expectEqualStrings(
-        "<｜begin▁of▁sentence｜><｜System｜>Be concise.<｜User｜>Hi<｜Assistant｜>Hello!<｜end▁of▁sentence｜><｜User｜>2+2?<｜Assistant｜><think>",
+        "<｜begin▁of▁sentence｜><｜System｜>Be concise.<｜System｜>Use metric.<｜User｜>Hi<｜Assistant｜>Hello!<｜end▁of▁sentence｜><｜User｜>2+2?<｜Assistant｜><think>",
         req.prompt_text,
     );
 }
