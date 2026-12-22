@@ -241,7 +241,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         const inter: usize = mc.intermediate_size; // 2304
         const sh_inter: usize = sharedInterDim(mc);
         const max_k: usize = @max(h, @max(mc.q_lora_rank, @max(ds41_cfg.oTotalRank(mc), @max(inter, sh_inter))));
-        const nax_k: usize = @max(h, @max(mc.q_lora_rank, ds41_cfg.oTotalRank(mc)));
+        const nax_k: usize = max_k;
         const gate_buf_bytes: usize = @max(m * tk * inter, @max(@as(usize, 2), m) * sh_inter) * 2;
         const up_buf_bytes: usize = @max(m * tk * inter, m * sh_inter) * 2;
 
@@ -303,7 +303,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         const inter: usize = mc.intermediate_size;
         const sh_inter: usize = sharedInterDim(mc);
         const max_k: usize = @max(h, @max(mc.q_lora_rank, @max(ds41_cfg.oTotalRank(mc), @max(inter, sh_inter))));
-        const nax_k: usize = @max(h, @max(mc.q_lora_rank, ds41_cfg.oTotalRank(mc)));
+        const nax_k: usize = max_k;
         const gate_buf_bytes: usize = @max(m * tk * inter, @max(@as(usize, 2), m) * sh_inter) * 2;
         const up_buf_bytes: usize = @max(m * tk * inter, m * sh_inter) * 2;
 
@@ -1460,5 +1460,9 @@ test "deepseek41 validateEngramSupport rejects nonzero engram_layer_mask unless 
     const base_scratch = Runner.estimateScratchBytes(&mc, .{ .max_seq_len = 4096, .max_chunk = 16 });
     mc.shared_expert_intermediate_size = 8192;
     try std.testing.expectEqual(@as(u32, 8192), Runner.sharedInterDim(&mc));
-    try std.testing.expect(Runner.estimateScratchBytes(&mc, .{ .max_seq_len = 4096, .max_chunk = 16 }) > base_scratch);
+    const sh8_scratch = Runner.estimateScratchBytes(&mc, .{ .max_seq_len = 4096, .max_chunk = 16 });
+    try std.testing.expect(sh8_scratch > base_scratch);
+    mc.shared_expert_intermediate_size = 16384;
+    const sh16_scratch = Runner.estimateScratchBytes(&mc, .{ .max_seq_len = 4096, .max_chunk = 16, .nax_row_chunk = 5120 });
+    try std.testing.expect(sh16_scratch - sh8_scratch >= 8192 * 5120);
 }
