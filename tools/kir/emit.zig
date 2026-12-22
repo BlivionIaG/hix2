@@ -336,6 +336,9 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\
         \\pub fn archIdFromGfxTarget(gfx_target: u32) ArchId {
         \\    return switch (gfx_target) {
+        \\        100100 => .gfx1010,
+        \\        100101 => .gfx1011,
+        \\        100102 => .gfx1012,
         \\        100300, 100302...100306 => .gfx1030,
         \\        100301 => .gfx1031,
         \\        110000 => .gfx1100,
@@ -344,7 +347,7 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\        110501 => .gfx1151,
         \\        120000 => .gfx1200,
         \\        120001 => .gfx1201,
-        \\        else => if (gfx_target >= 120000) .gfx1200 else if (gfx_target >= 110000) .gfx1100 else .gfx1030,
+        \\        else => if (gfx_target >= 120000) .gfx1200 else if (gfx_target >= 110000) .gfx1100 else if (gfx_target >= 100300) .gfx1030 else .gfx1011,
         \\    };
         \\}
         \\
@@ -665,6 +668,9 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    try std.testing.expectEqual(@as(u64, 96 * 1024 * 1024), xtx.l3StripeBytes());
         \\    try std.testing.expectEqual(@as(u64, 64 * 1024 * 1024), w78.l3StripeBytes());
         \\    try std.testing.expectEqual(@as(u64, 0), apu.l3StripeBytes());
+        \\    const g1 = specFor(.gfx1011);
+        \\    try std.testing.expectEqual(@as(u64, 0), g1.l3StripeBytes());
+        \\    try std.testing.expectEqual(ArchId.gfx1011, archIdFromGfxTarget(100101));
         \\    try std.testing.expectEqual(ArchId.gfx1030, archIdFromGfxTarget(100300));
         \\    try std.testing.expectEqual(ArchId.gfx1100, archIdFromGfxTarget(110000));
         \\    try std.testing.expectEqual(ArchId.gfx1101, archIdFromGfxTarget(110001));

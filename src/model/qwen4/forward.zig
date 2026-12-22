@@ -4327,6 +4327,8 @@ pub fn submitLayerGdn(
         } else {
             conv_vas[0] = rk.slots[items[0].sl.slot_idx].gdn_conv_state[lw.sub_idx].va;
         }
+        const qkv_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+        const qkv_bpw_x16: u32 = if (gw.qkv.v6_desc0.n_words > 0) @as(u32, gw.qkv.v6_desc0.n_words) * 2 else 64;
         const qkv_conv_args = abi.Hix2V5GemvA8ConvSiluArgs{
             .x_i8_va = rk.scratch.x_i8.va,
             .x_sc_va = rk.scratch.x_sc.va,
@@ -4338,7 +4340,7 @@ pub fn submitLayerGdn(
             .out_stride = c_gdn,
             .kernel_size = mc.linear_conv_kernel_dim,
             .update_state = 1,
-            .use_slc = if (m_tot <= 1) 1 else 0,
+            .use_slc = if (arch_spec.useSlcForMatrix(qkv_spec, m_tot, 4, gw.qkv.desc0.r_total, gw.qkv.desc0.k_cols, qkv_bpw_x16, m_tot > 1)) 1 else 0,
             .batched_slots = batched_slots,
         };
         const use_m8_conv = (m_tot > 4 and conv_vb == null and items.len == 1);
@@ -6021,6 +6023,8 @@ fn trySubmitHybridCpuTailLayer(
                     q_pipe,
                 );
 
+                const cpu_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+                const cpu_w13_bpw: u32 = if (is_v6_moe and lw.moe.w13.v6_desc0.n_words > 0) @as(u32, lw.moe.w13.v6_desc0.n_words) * 2 else 64;
                 const g13_args = abi.Hix2V5GemvA8GroupedArgs{
                     .x_i8_va = rk.scratch.x_i8.va,
                     .x_sc_va = rk.scratch.x_sc.va,
@@ -6030,7 +6034,7 @@ fn trySubmitHybridCpuTailLayer(
                     .out_va = rk.scratch.gu.va,
                     .out_stride = 2 * inter,
                     .out_f32 = 0,
-                    .use_slc = if (is_v6_moe) 0 else 1,
+                    .use_slc = if (arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, 2 * inter, H, cpu_w13_bpw)) 1 else 0,
                     .x_is_pid = if (pair_quant_13) 1 else 0,
                 };
                 if (is_v6_moe) {
@@ -6069,6 +6073,7 @@ fn trySubmitHybridCpuTailLayer(
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.cpu_tail_fallback_swiglu, .{ cold_n, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fsw_args), null, q_pipe);
 
+                const cpu_w2_bpw: u32 = if (is_v6_moe and lw.moe.w2.v6_desc0.n_words > 0) @as(u32, lw.moe.w2.v6_desc0.n_words) * 2 else 64;
                 const g2_args = abi.Hix2V5GemvA8GroupedArgs{
                     .x_i8_va = rk.scratch.x_i8.va,
                     .x_sc_va = rk.scratch.x_sc.va,
@@ -6078,7 +6083,7 @@ fn trySubmitHybridCpuTailLayer(
                     .out_va = rk.scratch.r_out.va,
                     .out_stride = H,
                     .out_f32 = 0,
-                    .use_slc = if (is_v6_moe) 0 else 1,
+                    .use_slc = if (arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, H, inter, cpu_w2_bpw)) 1 else 0,
                     .x_is_pid = 1,
                 };
                 if (is_v6_moe) {
