@@ -455,6 +455,10 @@ pub const DeepSeek41Engine = struct {
         return false;
     }
 
+    pub fn effectiveVerifyTopP(top_p: f32) f64 {
+        return if (top_p <= 0.0 or top_p >= 1.0) 1.0 else @floatCast(top_p);
+    }
+
     fn activeDecodeCount(self: *const DeepSeek41Engine) u32 {
         var c: u32 = 0;
         for (self.slots) |sl| {
@@ -546,7 +550,7 @@ pub const DeepSeek41Engine = struct {
                                     0.0,
                                     sl.sampling.temperature,
                                     top_k_u32,
-                                    sl.sampling.top_p,
+                                    effectiveVerifyTopP(sl.sampling.top_p),
                                     &sl.prng_state,
                                 );
                                 n_acc = vr.n_accepted;
@@ -781,4 +785,11 @@ test "deepseek41 stopTrimAcceptedCount trims post-EOS verified drafts to emitted
     const r_none = eng.stopTrimAcceptedCount(&sl, 10, &.{ 77, 88, 99 });
     try std.testing.expectEqual(@as(usize, 3), r_none.keep_acc);
     try std.testing.expect(!r_none.stopped_in_drafts);
+}
+
+test "deepseek41 effectiveVerifyTopP aligns non-positive top_p with sampler" {
+    try std.testing.expectEqual(@as(f64, 1.0), DeepSeek41Engine.effectiveVerifyTopP(0.0));
+    try std.testing.expectEqual(@as(f64, 1.0), DeepSeek41Engine.effectiveVerifyTopP(-0.25));
+    try std.testing.expectEqual(@as(f64, 1.0), DeepSeek41Engine.effectiveVerifyTopP(1.5));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.85), DeepSeek41Engine.effectiveVerifyTopP(0.85), 1e-6);
 }

@@ -112,13 +112,14 @@ pub fn sampleCategorical(probs: []const f64, rng_state: *u64) u32 {
 
 pub fn applyTopKTopP(probs: []f64, top_k: u32, top_p: f64, tmp_idx: []usize) void {
     const V = probs.len;
-    if ((top_k == 0 or top_k >= V) and top_p >= 1.0) return;
+    const use_top_p = (top_p > 0.0 and top_p < 1.0);
+    if ((top_k == 0 or top_k >= V) and !use_top_p) return;
 
     const k_lim: usize = if (top_k > 0 and top_k < V) @intCast(top_k) else V;
     for (0..V) |i| tmp_idx[i] = i;
 
-    if (top_p < 1.0 or k_lim < V) {
-        if (top_p >= 1.0 and k_lim <= 128) {
+    if (use_top_p or k_lim < V) {
+        if (!use_top_p and k_lim <= 128) {
             for (0..k_lim) |i| {
                 var best = i;
                 var best_p = probs[tmp_idx[i]];
@@ -152,7 +153,7 @@ pub fn applyTopKTopP(probs: []f64, top_k: u32, top_p: f64, tmp_idx: []usize) voi
     while (keep < k_lim) {
         cum += probs[tmp_idx[keep]];
         keep += 1;
-        if (top_p < 1.0 and cum >= target_p) break;
+        if (use_top_p and cum >= target_p) break;
     }
     if (keep == 0) keep = 1;
 
@@ -911,4 +912,15 @@ test "spec verifyGreedy and verifyStochasticF32WithScratch preserve target distr
     try std.testing.expect(probs_kp[0] > 0.0);
     try std.testing.expect(probs_kp[1] > 0.0);
     try std.testing.expectEqual(@as(f64, 0.0), probs_kp[2]);
+
+    // Non-positive top_p disables nucleus filtering (matches util.sampling.sampleFromLogits).
+    var probs_zero = [_]f64{ 0.5, 0.3, 0.2 };
+    var idx_zero: [3]usize = undefined;
+    applyTopKTopP(&probs_zero, 0, 0.0, &idx_zero);
+    try std.testing.expectEqualSlices(f64, &[_]f64{ 0.5, 0.3, 0.2 }, &probs_zero);
+
+    var probs_k_zero = [_]f64{ 0.5, 0.3, 0.2 };
+    applyTopKTopP(&probs_k_zero, 2, 0.0, &idx_zero);
+    try std.testing.expect(probs_k_zero[0] > 0.0 and probs_k_zero[1] > 0.0);
+    try std.testing.expectEqual(@as(f64, 0.0), probs_k_zero[2]);
 }
