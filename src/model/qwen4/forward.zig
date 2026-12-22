@@ -5633,14 +5633,23 @@ pub fn submitLayerQsa(
                         }
                     }
                     const seq_len_total_i: u32 = it.pos_start + len_i;
-                    const sp_use_sparse: u32 = if (!is_ws_rank0 and !self.solospec_draft_active and i_d == 128 and i_h <= 8 and
-                        qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk)) 1 else 0;
+                    const ws_num_blks_sp: u32 = (seq_len_total_i + 15) / 16;
+                    const sp_ws_sparse: bool = is_ws_rank0 and blk_ws: {
+                        const ws = &(self.qsa_ws.?);
+                        break :blk_ws qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk) or
+                            (ws_num_blks_sp > ws.pool.cfg.num_vram_slots) or
+                            (ws_num_blks_sp > ws.host_all_lbs.len);
+                    };
+                    const sp_non_ws_sparse: bool = !is_ws_rank0 and
+                        qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, i_comp, qsa_shared_topk);
+                    const sp_use_sparse: u32 = if (!self.solospec_draft_active and i_d == 128 and i_h <= 8 and
+                        (sp_ws_sparse or sp_non_ws_sparse)) 1 else 0;
                     const sp_sel_blocks_va: u64 = if (sp_use_sparse != 0)
-                        rk.scratch.qsa_sel_blocks.va + q_off * @as(u64, max_sel) * 4
+                        (if (is_ws_rank0) self.qsa_ws.?.sel_blocks_pin.va else rk.scratch.qsa_sel_blocks.va) + q_off * @as(u64, max_sel) * 4
                     else
                         0;
                     const sp_sel_counts_va: u64 = if (sp_use_sparse != 0)
-                        rk.scratch.qsa_sel_counts.va + q_off * 4
+                        (if (is_ws_rank0) self.qsa_ws.?.sel_counts_pin.va else rk.scratch.qsa_sel_counts.va) + q_off * 4
                     else
                         0;
                     const hw_va = if (sp.per_head) 0 else sp.head_w_vas[active_idx];
