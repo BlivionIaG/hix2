@@ -248,7 +248,7 @@ fn serveHttpLoop(
     try srv.run(&stop_flag);
 }
 
-fn makeServerConfig(c: CommonServeOpts, image_token_id: u32) io_uring_http.ServerConfig {
+fn makeServerConfig(c: anytype, image_token_id: u32) io_uring_http.ServerConfig {
     return .{
         .max_conns = io_uring_http.MAX_CONNS,
         .max_header_bytes = io_uring_http.MAX_HEADER_BYTES,
@@ -261,7 +261,7 @@ fn makeServerConfig(c: CommonServeOpts, image_token_id: u32) io_uring_http.Serve
 }
 
 fn serveHttpWithModel(
-    c: CommonServeOpts,
+    c: anytype,
     eng: anytype,
     tok_override: ?*const tokenizer.BpeTokenizer,
     image_token_id: u32,
@@ -683,7 +683,7 @@ pub const AUTOTUNE_HELP_LINES = cli_args.AUTOTUNE_HELP_LINES;
 pub const parseAutotuneServeFlag = cli_args.parseAutotuneServeFlag;
 pub const parseAutotuneServeArgs = cli_args.parseAutotuneServeArgs;
 
-pub fn resolveAutotuneOptsWithEnv(c: CommonServeOpts) AutotuneCliOpts {
+pub fn resolveAutotuneOptsWithEnv(c: anytype) AutotuneCliOpts {
     var mode = c.autotune_mode;
     if (mode == .off) {
         if (util_mod.env.getAutotuneRaw()) |s| {
@@ -2335,7 +2335,30 @@ const ModernBertServeHandle = struct {
     }
 };
 
-pub fn runModernBertServe(opts: CommonServeOpts, out: anytype) !void {
+pub const ModernBertServeOpts = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    topo: hal.TopologyInfo = .{ .backend = .cpu, .num_gpus = 0, .gpus = undefined },
+    pack_file_path: ?[]const u8,
+    tokenizer_path: ?[]const u8,
+    served_model_name: []const u8,
+    active_model_cfg: model_config.ModelConfig,
+    default_eos_id: ?u32,
+    no_vision: bool = false,
+    mtp_steps_explicit: bool = false,
+    steer_file: ?[]const u8 = null,
+    moe_topk: ?u32 = null,
+    moe_token_alpha_explicit: bool = false,
+    cpu_threads: usize = 0,
+    serve_host: []const u8,
+    serve_port: u16,
+    run_test_server: bool,
+    run_serve: bool,
+    autotune_mode: live_autotune.AutotuneMode = .off,
+    tune_cache_dir: ?[]const u8 = null,
+};
+
+pub fn runModernBertServe(opts: ModernBertServeOpts, out: anytype) !void {
     try rejectMistral5OnlyServeOpts(opts.no_vision, opts.mtp_steps_explicit, out);
     try rejectQwen4OnlyServeOpts(opts.steer_file, opts.moe_topk, opts.moe_token_alpha_explicit, out);
     const pfp = opts.pack_file_path orelse {
@@ -2364,7 +2387,7 @@ pub fn runModernBertServe(opts: CommonServeOpts, out: anytype) !void {
         0,
         null,
         struct {
-            fn log(cmn: CommonServeOpts, h: *ModernBertServeHandle, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
+            fn log(cmn: ModernBertServeOpts, h: *ModernBertServeHandle, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
                 _ = at;
                 try w.print(
                     "[hix2-serve] arch=modernbert model={s} hidden={d} layers={d} heads={d} max_seq_len={d} local_attn={d} global_every={d} backend=cpu_simd\n",

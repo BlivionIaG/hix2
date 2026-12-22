@@ -49,6 +49,7 @@ pub const BpeTokenizer = struct {
     is_metaspace: bool = false,
     metaspace_prepend_always: bool = false,
     byte_fallback: bool = false,
+    has_lstrip_added: bool = false,
     metaspace_sep_id: ?u32 = null,
 
     // Precomputed ByteLevel bijection
@@ -214,6 +215,7 @@ pub const BpeTokenizer = struct {
                     self.id_to_token[id_u] = c_dup;
                     self.id_is_special[id_u] = special;
                 }
+                if (lstrip) self.has_lstrip_added = true;
                 try self.added_buckets[c_dup[0]].append(self.allocator, .{
                     .id = id_u,
                     .content = c_dup,
@@ -683,10 +685,30 @@ pub const BpeTokenizer = struct {
         var pos: usize = 0;
         var span_start: usize = 0;
         while (pos < text.len) {
+            // Check lstrip added tokens (e.g. `<mask>`) at the start of a whitespace run so
+            // preceding whitespace including `\n` is absorbed before non-lstrip tokens like `\n`.
+            if (self.has_lstrip_added and std.ascii.isWhitespace(text[pos])) {
+                var ws_end = pos + 1;
+                while (ws_end < text.len and std.ascii.isWhitespace(text[ws_end])) : (ws_end += 1) {}
+                if (ws_end < text.len) {
+                    if (self.matchAddedAt(text, ws_end)) |ltok| {
+                        if (ltok.lstrip) {
+                            if (pos > span_start) {
+                                try self.encodeNormalSpan(allocator, text[span_start..pos], span_start, out, out_spans);
+                            }
+                            const tok_end = ws_end + ltok.content.len;
+                            try emitChunkTok(allocator, out, out_spans, ltok.id, pos, tok_end);
+                            pos = tok_end;
+                            span_start = pos;
+                            continue;
+                        }
+                    }
+                }
+            }
             if (self.matchAddedAt(text, pos)) |tok| {
                 var eff_pos = pos;
                 if (tok.lstrip) {
-                    while (eff_pos > span_start and (text[eff_pos - 1] == ' ' or text[eff_pos - 1] == '\t')) {
+                    while (eff_pos > span_start and std.ascii.isWhitespace(text[eff_pos - 1])) {
                         eff_pos -= 1;
                     }
                 }
@@ -2078,4 +2100,14 @@ test "BpeTokenizer Metaspace Gemma2 handles prepend_scheme, ByteFallback, lstrip
     const dec = try tok.decode(allocator, &.{ 13, 6, 15, 5, 11 }, true);
     defer allocator.free(dec);
     try std.testing.expectEqualStrings(" hi  ab\n\x00", dec);
+
+    // lstrip added tokens (like <mask>) must also absorb preceding newlines/CRLF/tabs.
+    const nl_mask = "hi\r\n\t <mask>ab";
+    const nl_spans = try tok.encodeWithSpans(allocator, nl_mask, false);
+    defer allocator.free(nl_spans);
+    try std.testing.expectEqual(@as(usize, 3), nl_spans.len);
+    try std.testing.expectEqual(@as(u32, 13), nl_spans[0].id);
+    try std.testing.expectEqual(@as(u32, 4), nl_spans[1].id);
+    try std.testing.expectEqualStrings("\r\n\t <mask>", nl_mask[nl_spans[1].start..nl_spans[1].end]);
+    try std.testing.expectEqual(@as(u32, 15), nl_spans[2].id);
 }
