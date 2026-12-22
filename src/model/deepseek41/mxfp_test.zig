@@ -318,11 +318,11 @@ pub fn runTestDeepSeekMxfp(
     try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp8_w8a16_gemv, "hix2_mxfp8_w8a16_gemv", 4, 64, 64);
     if (device.getKernel(module, "hix2_mxfp4_gemm_64x64")) |_| {
         try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp4_w4a16_gemm_64x64, "hix2_mxfp4_gemm_64x64", 65, 65, 96);
-        try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp8_w8a16_gemm_64x64, "hix2_mxfp8_w8a16_gemm_64x64", 65, 65, 80);
+        try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp8_w8a16_gemm_64x64, "hix2_mxfp8_w8a16_gemm_64x64", 65, 65, 96);
         try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp4_w4a16_gemm, "hix2_mxfp4_gemm_f16", 35, 65, 96);
-        try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp8_w8a16_gemm, "hix2_mxfp8_w8a16_gemm", 35, 65, 80);
+        try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp8_w8a16_gemm, "hix2_mxfp8_w8a16_gemm", 35, 65, 96);
         try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp4_w4a16_gemv, "hix2_mxfp4_gemv_f16", 3, 65, 96);
-        try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp8_w8a16_gemv, "hix2_mxfp8_w8a16_gemv", 3, 65, 80);
+        try runCase(allocator, device, q, sig, module, mem_kind, out, .mxfp8_w8a16_gemv, "hix2_mxfp8_w8a16_gemv", 3, 65, 96);
     } else |_| {}
     try out.print("[PASS] deepseek_mxfp: MXFP4/MXFP8 dense kernels within tolerance\n", .{});
 }

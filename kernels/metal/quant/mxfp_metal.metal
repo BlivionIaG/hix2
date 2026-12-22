@@ -73,14 +73,17 @@ kernel void hix2_mxfp4_quant_act_i8(
     uint3 lid [[thread_position_in_threadgroup]]) {
     const uint32_t g = gid.x * 8u + (lid.x >> 5);
     const uint32_t m = gid.y;
-    const uint32_t groups = a.k_cols >> 5;
+    const uint32_t groups = (a.k_cols + 31u) >> 5;
     if (m >= a.m_tokens || g >= groups) return;
     const uint32_t lane = lid.x & 31u;
-    const uint64_t idx = uint64_t(m) * a.k_cols + g * 32u + lane;
-    const float v = hix2_h_bits2f(reinterpret_cast<device const uint16_t*>(a.a_va)[idx]);
+    const uint32_t col = g * 32u + lane;
+    const uint64_t idx = uint64_t(m) * a.k_cols + col;
+    const float v = (col < a.k_cols) ? hix2_h_bits2f(reinterpret_cast<device const uint16_t*>(a.a_va)[idx]) : 0.0f;
     const float am = simd_max(fabs(v));
     const float sc = fmax(am * (1.0f / 127.0f), 1.0e-12f);
-    reinterpret_cast<device int8_t*>(a.a_q_va)[idx] = int8_t(clamp(int(rint(v / sc)), -127, 127));
+    if (col < a.k_cols) {
+        reinterpret_cast<device int8_t*>(a.a_q_va)[idx] = int8_t(clamp(int(rint(v / sc)), -127, 127));
+    }
     if (lane == 0u) reinterpret_cast<device float*>(a.a_s_va)[uint64_t(m) * groups + g] = sc;
 }
 
@@ -380,7 +383,7 @@ kernel void hix2_mxfp8_w8a16_gemv(
     const uint32_t scale_n_stride = scale_2d32 ? ((a.n_rows + 31u) >> 5) : a.n_rows;
 
     const uint32_t gs = (a.group_size > 0u) ? a.group_size : a.k_cols;
-    const uint32_t groups = a.k_cols / gs;
+    const uint32_t groups = (a.k_cols + gs - 1u) / gs;
     const uint32_t chunks = a.k_cols >> 4;
 
     device const uint4* a_u4 = reinterpret_cast<device const uint4*>(a.a_va);
@@ -460,7 +463,7 @@ static inline void mxfp8_gemm_w8a16_tiled(
     const bool scale_2d32 = (a.layout_flags & HIX2_MXFP_LAYOUT_SCALE_2D32) != 0u;
     const uint32_t n_sc_stride = scale_2d32 ? ((a.n_rows + 31u) >> 5) : a.n_rows;
     const uint32_t gs = (a.group_size > 0u) ? a.group_size : a.k_cols;
-    const uint32_t groups = a.k_cols / gs;
+    const uint32_t groups = (a.k_cols + gs - 1u) / gs;
     const uint32_t chunks = a.k_cols >> 4;
 
     device const uint16_t* a16 = reinterpret_cast<device const uint16_t*>(a.a_va);
@@ -592,7 +595,7 @@ static inline void mxfp8_gemm_w8a16_tiled(
     const bool scale_2d32 = (a.layout_flags & HIX2_MXFP_LAYOUT_SCALE_2D32) != 0u;
     const uint32_t n_sc_stride = scale_2d32 ? ((a.n_rows + 31u) >> 5) : a.n_rows;
     const uint32_t gs = (a.group_size > 0u) ? a.group_size : a.k_cols;
-    const uint32_t groups = a.k_cols / gs;
+    const uint32_t groups = (a.k_cols + gs - 1u) / gs;
     const uint32_t chunks = a.k_cols >> 4;
     const bool split_half = ((gs & 15u) != 0u);
     device const uint16_t* a16 = reinterpret_cast<device const uint16_t*>(a.a_va);
@@ -1107,7 +1110,7 @@ static inline void mxfp8_moe_gemv_impl(
 
     const uint32_t K = a.size_k;
     const uint32_t gs = (a.group_size > 0u) ? a.group_size : K;
-    const uint32_t groups = K / gs;
+    const uint32_t groups = (K + gs - 1u) / gs;
     const uint32_t chunks = K >> 4;
 
     device const uint4* b_q4 = reinterpret_cast<device const uint4*>(
@@ -1221,7 +1224,7 @@ kernel void hix2_mxfp8_moe_w8a16_gemm(
 
     const uint32_t K = a.size_k;
     const uint32_t gs = (a.group_size > 0u) ? a.group_size : K;
-    const uint32_t groups = K / gs;
+    const uint32_t groups = (K + gs - 1u) / gs;
     const uint32_t chunks = K >> 4;
 
     threadgroup int32_t s_tok_ids[BM];
