@@ -1033,8 +1033,8 @@ pub fn submitV5DenseMatmulGroup(
             if (m_tokens <= 8) {
                 const n_rt: u32 = (d0.r_total + 15) / 16;
                 const n_kt: u32 = d0.k_cols / 16;
-                const bpw_x16: u32 = @as(u32, op.vh.v6_desc0.n_words) * 2;
-                const use_slc_v6: u32 = computeV6GemvUseSlcQuant(self.device.gfxTarget(@intCast(rk.dev_idx)), m_tokens, d0.r_total, d0.k_cols, if (bpw_x16 > 0) bpw_x16 else 64);
+                const bpw_x16: u32 = arch_spec.hi2V6BpwX16(op.vh.v6_desc0.n_words);
+                const use_slc_v6: u32 = computeV6GemvUseSlcQuant(self.device.gfxTarget(@intCast(rk.dev_idx)), m_tokens, d0.r_total, d0.k_cols, bpw_x16);
                 const dv_args = makeV5GemvArgs(op.x_i8_va, op.x_sc_va, op.vh, op.out_va, m_tokens, op.out_stride, op.out_f32, use_slc_v6);
                 if (m_tokens >= 2) {
                     const v6_soa = (op.vh.v6_desc0.flags & abi.HIX2_HI2V6_FLAG_SOA) != 0;
@@ -2196,7 +2196,7 @@ pub fn submitRoutedMoeWave(
             );
 
             const moe_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
-            const w13_bpw_x16: u32 = if (use_v6_grouped and lw.moe.w13.v6_desc0.n_words > 0) @as(u32, lw.moe.w13.v6_desc0.n_words) * 2 else 64;
+            const w13_bpw_x16: u32 = if (use_v6_grouped) arch_spec.hi2V6BpwX16(lw.moe.w13.v6_desc0.n_words) else 64;
             const w13_slc: u32 = if (arch_spec.useSlcForMoe(moe_spec, m_tokens, n_exp_local, 2 * inter, H, w13_bpw_x16)) 1 else 0;
             const g13_args = abi.Hix2V5GemvA8GroupedArgs{
                 .x_i8_va = rk.scratch.x_i8.va,
@@ -2240,7 +2240,7 @@ pub fn submitRoutedMoeWave(
 
             try submitMoeW13SwigluFwht(self, rk, lw, rids_va, pairs, m_tokens, sh_state, false);
 
-            const w2_bpw_x16: u32 = if (use_v6_grouped and lw.moe.w2.v6_desc0.n_words > 0) @as(u32, lw.moe.w2.v6_desc0.n_words) * 2 else 64;
+            const w2_bpw_x16: u32 = if (use_v6_grouped) arch_spec.hi2V6BpwX16(lw.moe.w2.v6_desc0.n_words) else 64;
             const w2_slc: u32 = if (arch_spec.useSlcForMoe(moe_spec, m_tokens, n_exp_local, H, inter, w2_bpw_x16)) 1 else 0;
             const g2_args = abi.Hix2V5GemvA8GroupedArgs{
                 .x_i8_va = rk.scratch.x_i8.va,
@@ -4328,7 +4328,7 @@ pub fn submitLayerGdn(
             conv_vas[0] = rk.slots[items[0].sl.slot_idx].gdn_conv_state[lw.sub_idx].va;
         }
         const qkv_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
-        const qkv_bpw_x16: u32 = if (gw.qkv.v6_desc0.n_words > 0) @as(u32, gw.qkv.v6_desc0.n_words) * 2 else 64;
+        const qkv_bpw_x16: u32 = arch_spec.hi2V6BpwX16(gw.qkv.v6_desc0.n_words);
         const qkv_conv_args = abi.Hix2V5GemvA8ConvSiluArgs{
             .x_i8_va = rk.scratch.x_i8.va,
             .x_sc_va = rk.scratch.x_sc.va,
@@ -6024,7 +6024,7 @@ fn trySubmitHybridCpuTailLayer(
                 );
 
                 const cpu_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
-                const cpu_w13_bpw: u32 = if (is_v6_moe and lw.moe.w13.v6_desc0.n_words > 0) @as(u32, lw.moe.w13.v6_desc0.n_words) * 2 else 64;
+                const cpu_w13_bpw: u32 = if (is_v6_moe) arch_spec.hi2V6BpwX16(lw.moe.w13.v6_desc0.n_words) else 64;
                 const g13_args = abi.Hix2V5GemvA8GroupedArgs{
                     .x_i8_va = rk.scratch.x_i8.va,
                     .x_sc_va = rk.scratch.x_sc.va,
@@ -6073,7 +6073,7 @@ fn trySubmitHybridCpuTailLayer(
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.cpu_tail_fallback_swiglu, .{ cold_n, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fsw_args), null, q_pipe);
 
-                const cpu_w2_bpw: u32 = if (is_v6_moe and lw.moe.w2.v6_desc0.n_words > 0) @as(u32, lw.moe.w2.v6_desc0.n_words) * 2 else 64;
+                const cpu_w2_bpw: u32 = if (is_v6_moe) arch_spec.hi2V6BpwX16(lw.moe.w2.v6_desc0.n_words) else 64;
                 const g2_args = abi.Hix2V5GemvA8GroupedArgs{
                     .x_i8_va = rk.scratch.x_i8.va,
                     .x_sc_va = rk.scratch.x_sc.va,

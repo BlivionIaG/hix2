@@ -1445,7 +1445,7 @@ pub const Runner = struct {
                 const n_kt: u32 = hm.cols / 16;
                 if (m_tokens <= 8) {
                     const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
-                    const bpw_x16: u32 = @as(u32, hm.desc0.n_words) * 2;
+                    const bpw_x16: u32 = arch_spec.hi2V6BpwX16(hm.desc0.n_words);
                     const slc_bit: u32 = if (arch_spec.useSlcForMatrix(spec, m_tokens, 16, hm.rows, hm.cols, bpw_x16, false)) 1 else 0;
                     const cid18_dis: u32 = if (self.m5_cid18_gemv) 0 else 2;
                     const dv = abi.Hix2V5GemvA8Args{
@@ -2110,7 +2110,7 @@ pub const Runner = struct {
 
                     const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
                     const cid18_dis: u32 = if (self.m5_cid18_gemv) 0 else 2;
-                    const w1_slc: u32 = if (arch_spec.useSlcForMoe(spec, sub_m, eb.n_experts, eb.w1_rows_local, eb.w1_cols, @as(u32, eb.w1_desc0.n_words) * 2)) 1 else 0;
+                    const w1_slc: u32 = if (arch_spec.useSlcForMoe(spec, sub_m, eb.n_experts, eb.w1_rows_local, eb.w1_cols, arch_spec.hi2V6BpwX16(eb.w1_desc0.n_words))) 1 else 0;
                     const g1 = abi.Hix2V5GemvA8GroupedArgs{
                         .x_i8_va = rk.scratch.x_i8.va,
                         .x_sc_va = rk.scratch.x_sc.va,
@@ -2156,7 +2156,7 @@ pub const Runner = struct {
                         try self.quantizeInputFwht(rk, rk.scratch.moe_slot_w1.va, sub_pairs, eb.w2_cols_local, eb.w2_col_off);
                     }
 
-                    const w2_slc: u32 = if (arch_spec.useSlcForMoe(spec, sub_m, eb.n_experts, eb.w2_rows, eb.w2_cols_local, @as(u32, eb.w2_desc0.n_words) * 2)) 1 else 0;
+                    const w2_slc: u32 = if (arch_spec.useSlcForMoe(spec, sub_m, eb.n_experts, eb.w2_rows, eb.w2_cols_local, arch_spec.hi2V6BpwX16(eb.w2_desc0.n_words))) 1 else 0;
                     const g2 = abi.Hix2V5GemvA8GroupedArgs{
                         .x_i8_va = rk.scratch.x_i8.va,
                         .x_sc_va = rk.scratch.x_sc.va,

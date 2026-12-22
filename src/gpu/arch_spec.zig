@@ -121,6 +121,12 @@ pub fn packedMatrixBytes(rows: u32, cols: u32, bpw_x16: u32) u64 {
     return (bits + 127) / 128;
 }
 
+/// Estimate HI2v6 bits-per-weight×16 from `Hix2Hi2V6Desc.n_words`, falling back
+/// conservatively to 4 bpw (`64`) for mixed-CID tensors (`uniform_cid < 0`, `n_words == 0`).
+pub fn hi2V6BpwX16(n_words: u32) u32 {
+    return if (n_words > 0) n_words * 2 else 64;
+}
+
 pub const GemmWorkingSet = struct {
     act_bytes: u64,
     weight_bytes: u64,
@@ -438,6 +444,8 @@ test "quantized-byte L2/L3 planner avoids 4-6x overestimate and sets per-arch L3
     // 4 bpw quantized weight [16384, 8192] is 64 MiB (not 256 MiB as FP16 elem_bytes=2 claims).
     try std.testing.expectEqual(@as(u64, 64 * 1024 * 1024), packedMatrixBytes(16384, 8192, 64));
     try std.testing.expectEqual(@as(u64, 42 * 1024 * 1024), packedMatrixBytes(16384, 8192, 42));
+    try std.testing.expectEqual(@as(u32, 64), hi2V6BpwX16(0));
+    try std.testing.expectEqual(@as(u32, 42), hi2V6BpwX16(21));
 
     const fp16_est = planGemmSchedule(xtx, 96, 256, 16384, 16384, 64, 128, 64, 2, 32768, 4, 96, 0);
     const q4_est = planGemmScheduleQuant(xtx, 96, 256, 16384, 16384, 64, 128, 64, 1, 64, 32768, 4, 96, 0);
