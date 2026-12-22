@@ -654,6 +654,7 @@ pub const CommonServeOpts = struct {
     gpu_ids: []const u32 = &.{0},
     gpu_mem_util: f64,
     max_seq_len_opt: ?usize,
+    prefill_chunk_opt: ?usize = null,
     max_active_seqs: usize,
     ram_budget_mb: usize = 0,
     moe_offload_pct: ?u8 = null,
@@ -2622,10 +2623,10 @@ pub fn selectInkling2RuntimePrefillChunk(
         .cu_count = cu_count,
         .tp_world = tp_world,
         .avail_scratch_vram = avail_scratch_vram,
-        .scratch_base_bytes = INKLING2_PREFILL_WS_BASE_BYTES,
+        .scratch_base_bytes = 32 * 1024 * 1024,
         .scratch_bytes_per_tok = resident_per_tok,
         .max_chunk_cap = 768,
-        .cu_tok_mult = 11,
+        .cu_tok_mult = if (cu_count <= 40) 22 else 11,
     });
 }
 
@@ -3114,9 +3115,9 @@ pub fn resolveInkling2PlacementPlan(
 
                 if (off_cand.can_fit) {
                     if (ds_cand > 1 and off_cand.moe_offload_vram_mb > 0 and chosen_offload.can_fit == false) {
-                        // Prefer 100% resident MoE over multiple DSpark slots if trimming DSpark slots unlocks megakernel.
+                        // Prefer 100% resident MoE (or maximizing tight-VRAM MoE residency pool) over multiple concurrent DSpark KV slots.
                         const ds1_kv = @as(u64, 1) * target_blks * per_req_ds_blk;
-                        if (w_pair.full +| base_hr +| min_kv_floor +| ds1_kv <= avail_b) {
+                        if (tight_vram or w_pair.full +| base_hr +| min_kv_floor +| ds1_kv <= avail_b) {
                             ds_cand -= 1;
                             continue;
                         }
@@ -3372,12 +3373,12 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const ink_extra_scratch: u64 = if (ink_extra_req > 0 and ink_extra_req <= avail_budget / 10) ink_extra_req else 0;
 
     const sizing = if (ink_extra_scratch > 0) resolveServingSeqAndKvBlocks(.{
-        .has_pack = (c.pack_file_path != null),
-        .pack_payload_bytes = pack_payload_bytes,
-        .pack_hi2_bytes = pack_hi2_bytes,
-        .pack_dense_i8_bytes = pack_dense_i8_bytes,
-        .pack_has_dspark = pack_has_dspark,
-        .pack_is_single_copy = pack_is_single_copy,
+        .has_pack = pack.has_pack,
+        .pack_payload_bytes = pack.payload_bytes,
+        .pack_hi2_bytes = pack.hi2_bytes,
+        .pack_dense_i8_bytes = pack.dense_i8_bytes,
+        .pack_has_dspark = pack.has_dspark,
+        .pack_is_single_copy = pack.is_single_copy,
         .tp_world = c.tp_world,
         .rank0_vram_bytes = min_vram_bytes,
         .gpu_mem_utilization = c.gpu_mem_util,
@@ -3416,7 +3417,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const ink_per_tok_scratch: u64 = @as(u64, ink_mc.hidden_size) * 16 +
         @as(u64, ink_mc.num_experts_per_tok) * (ink_inter_loc * 4 + @as(u64, ink_mc.hidden_size) * 4) +
         @as(u64, ink_mc.num_attention_heads) * @as(u64, ink_mc.head_dim) * 16;
-    const ink_prefill_chunk: usize = selectInkling2RuntimePrefillChunk(
+    const ink_prefill_chunk: usize = c.prefill_chunk_opt orelse selectInkling2RuntimePrefillChunk(
         ink_cu_count,
         c.tp_world,
         ink_rem_vram,
@@ -4716,12 +4717,29 @@ test "resolveInkling2PlacementPlan fits 8GiB TP=4 resident and TP=2 offload with
     try std.testing.expectEqual(@as(usize, 0), big.offload.moe_offload_vram_mb);
     try std.testing.expectEqual(@as(usize, 262_144), big.sizing.max_seq_len);
 
-    // 2. 8 GiB GPUs (gfx1011 V520 TP=4) with vision ON: auto-enables host_embed to fit 100% resident MoE + 262K + vision.
+    // 2. 8 GiB GPUs (gfx1011 V520 TP=4):
+    //    2a. --no-vision + DSpark: auto-enables host_embed to fit 100% resident MoE + 262K.
+    const r1_tp4_novis = resolveInkling2PlacementPlan(pack, mc, 4, 8176 * mib, 0.90, .int8_per32, .auto, 8, 262_144, true, null, null, 0);
+    try std.testing.expect(r1_tp4_novis.offload.can_fit);
+    try std.testing.expect(r1_tp4_novis.host_embed);
+    try std.testing.expect(r1_tp4_novis.auto_host_embed);
+    try std.testing.expectEqual(@as(usize, 0), r1_tp4_novis.offload.moe_offload_vram_mb);
+    try std.testing.expectEqual(@as(usize, 1), r1_tp4_novis.dspark_max_reqs);
+    try std.testing.expectEqual(@as(usize, 262_144), r1_tp4_novis.sizing.max_seq_len);
+
+    //    2b. vision ON + --speculator none: fits 100% resident MoE + 262K cleanly.
+    const r1_tp4_vis_nospec = resolveInkling2PlacementPlan(pack, mc, 4, 8176 * mib, 0.90, .int8_per32, .none, 8, 262_144, false, null, null, 0);
+    try std.testing.expect(r1_tp4_vis_nospec.offload.can_fit);
+    try std.testing.expectEqual(@as(usize, 0), r1_tp4_vis_nospec.offload.moe_offload_vram_mb);
+    try std.testing.expectEqual(@as(usize, 262_144), r1_tp4_vis_nospec.sizing.max_seq_len);
+
+    //    2c. vision ON + DSpark: auto-enables host_embed and trims DSpark slots to 1 to maximize MoE pool.
     const r1_tp4_vis = resolveInkling2PlacementPlan(pack, mc, 4, 8176 * mib, 0.90, .int8_per32, .auto, 8, 262_144, false, null, null, 0);
     try std.testing.expect(r1_tp4_vis.offload.can_fit);
     try std.testing.expect(r1_tp4_vis.host_embed);
     try std.testing.expect(r1_tp4_vis.auto_host_embed);
-    try std.testing.expectEqual(@as(usize, 0), r1_tp4_vis.offload.moe_offload_vram_mb);
+    try std.testing.expectEqual(@as(usize, 1), r1_tp4_vis.dspark_max_reqs);
+    try std.testing.expect(r1_tp4_vis.offload.moe_offload_vram_mb >= 1024);
     try std.testing.expectEqual(@as(usize, 262_144), r1_tp4_vis.sizing.max_seq_len);
 
     // 3. 8 GiB GPUs (gfx1011 V520 TP=2) --no-vision: auto-enables host_embed for larger MoE VRAM pool + 262K.
@@ -4730,6 +4748,7 @@ test "resolveInkling2PlacementPlan fits 8GiB TP=4 resident and TP=2 offload with
     const r1_tp2 = resolveInkling2PlacementPlan(pack_tp2, mc, 2, 8176 * mib, 0.90, .int8_per32, .auto, 8, 262_144, true, null, null, 0);
     try std.testing.expect(r1_tp2.offload.can_fit);
     try std.testing.expect(r1_tp2.host_embed);
+    try std.testing.expectEqual(@as(usize, 1), r1_tp2.dspark_max_reqs);
     try std.testing.expect(r1_tp2.offload.moe_offload_vram_mb >= 512);
     try std.testing.expectEqual(@as(usize, 262_144), r1_tp2.sizing.max_seq_len);
 

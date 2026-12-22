@@ -188,6 +188,7 @@ fn makeCommonServeOpts(
         .gpu_ids = gpu_list,
         .gpu_mem_util = cli.gpu_mem_util,
         .max_seq_len_opt = cli.max_seq_len_opt,
+        .prefill_chunk_opt = cli.prefill_chunk_opt,
         .max_active_seqs = cli.max_active_seqs,
         .ram_budget_mb = cli.ram_budget_mb,
         .moe_offload_pct = cli.moe_offload_pct,
