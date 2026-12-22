@@ -383,10 +383,32 @@ pub const DeepSeek41Engine = struct {
     }
 
     fn pickNextToken(self: *DeepSeek41Engine, sl: *Slot, greedy_tok: u32) !u32 {
-        if (sl.sampling.temperature <= 0.0) return greedy_tok;
+        if (util.sampling.isGreedy(sl.sampling)) return greedy_tok;
         try self.rn.readLastLogits(self.logits_host);
         const u: f32 = @floatCast(util.sampling.nextPrngU01(&sl.prng_state, sl.sampling.seed));
         return util.sampling.sampleFromLogits(self.logits_host, sl.sampling, 0.0, u);
+    }
+
+    fn willStopAtEmit(self: *const DeepSeek41Engine, sl: *const Slot, tok: u32, next_generated: usize, pos_after: usize) bool {
+        if (self.eos.contains(sl.eos_token_id, tok)) return true;
+        return (sl.sampling.max_tokens > 0 and next_generated >= sl.sampling.max_tokens) or
+            (pos_after + 1 >= self.cfg.max_seq_len);
+    }
+
+    /// Returns the number of accepted draft tokens that remain pre-stop (`0..n_acc`),
+    /// along with whether an accepted draft itself triggered stop before `tail_tok`.
+    fn stopTrimAcceptedCount(
+        self: *const DeepSeek41Engine,
+        sl: *const Slot,
+        p_pos: usize,
+        accepted_drafts: []const u32,
+    ) struct { keep_acc: usize, stopped_in_drafts: bool } {
+        for (accepted_drafts, 0..) |dtok, ai| {
+            if (self.willStopAtEmit(sl, dtok, sl.generated_count + ai + 1, p_pos + ai + 1)) {
+                return .{ .keep_acc = ai, .stopped_in_drafts = true };
+            }
+        }
+        return .{ .keep_acc = accepted_drafts.len, .stopped_in_drafts = false };
     }
 
     fn finishSlot(self: *DeepSeek41Engine, sl: *Slot, tok: ?u32, reason: []const u8) !void {
@@ -529,24 +551,28 @@ pub const DeepSeek41Engine = struct {
                                 n_acc = vr.n_accepted;
                                 tail_tok = vr.bonus_or_fix_tok;
                             }
+                            const trim = self.stopTrimAcceptedCount(sl, p_pos, draft_out.tokens[0..n_acc]);
+                            const keep_acc = trim.keep_acc;
                             sl.spec_sched.observe(@intCast(n_acc), @intCast(eff_k));
                             self.total_mtp_drafted += eff_k;
                             self.total_mtp_accepted += n_acc;
                             self.total_mtp_verify_steps += 1;
-                            self.total_decode_steps += n_acc + 1;
+                            self.total_decode_steps += keep_acc + 1;
 
-                            if (n_acc < eff_k) {
-                                try self.rn.restoreVerifyBackup(&sl.kv, @intCast(p_pos), @intCast(n_acc), @intCast(eff_k));
-                                sl.ngram.truncate(p_pos + n_acc + 1);
+                            if (keep_acc < eff_k) {
+                                try self.rn.restoreVerifyBackup(&sl.kv, @intCast(p_pos), @intCast(keep_acc), @intCast(eff_k));
+                                sl.ngram.truncate(p_pos + keep_acc + 1);
                             }
-                            try mr.seedFromTaps(mk, self.rn.dspark_taps_va, @intCast(n_acc + 1), @intCast(p_pos));
+                            try mr.seedFromTaps(mk, self.rn.dspark_taps_va, @intCast(keep_acc + 1), @intCast(p_pos));
 
-                            sl.processed_pos = p_pos + n_acc + 1;
+                            sl.processed_pos = p_pos + keep_acc + 1;
                             self.rr_cursor = (idx + 1) % n;
                             for (0..n_acc) |ai| {
                                 if (try self.emitSlotToken(sl, draft_out.tokens[ai], p_pos + ai + 1)) return true;
                             }
-                            _ = try self.emitSlotToken(sl, tail_tok, p_pos + n_acc + 1);
+                            if (!trim.stopped_in_drafts) {
+                                _ = try self.emitSlotToken(sl, tail_tok, p_pos + n_acc + 1);
+                            }
                             return true;
                         }
                     }
@@ -729,4 +755,29 @@ test "deepseek41 zero-temperature requests with top_p/top_k select greedy verifi
     try std.testing.expect(util.sampling.isGreedy(.{ .temperature = -0.1, .top_p = 0.5, .top_k = 0 }));
     try std.testing.expect(util.sampling.isGreedy(.{ .temperature = 0.7, .top_p = 0.9, .top_k = 1 }));
     try std.testing.expect(!util.sampling.isGreedy(.{ .temperature = 0.7, .top_p = 0.9, .top_k = 40 }));
+}
+
+test "deepseek41 stopTrimAcceptedCount trims post-EOS verified drafts to emitted prefix" {
+    var eng: DeepSeek41Engine = undefined;
+    eng.cfg = .{ .max_seq_len = 128 };
+    eng.eos = .{};
+    eng.eos.set(&.{1});
+    const sl = Slot{
+        .slot_idx = 0,
+        .kv = undefined,
+        .eos_token_id = 1,
+        .sampling = .{ .max_tokens = 32 },
+        .generated_count = 3,
+    };
+    const r0 = eng.stopTrimAcceptedCount(&sl, 10, &.{ 1, 42, 99 });
+    try std.testing.expectEqual(@as(usize, 0), r0.keep_acc);
+    try std.testing.expect(r0.stopped_in_drafts);
+
+    const r1 = eng.stopTrimAcceptedCount(&sl, 10, &.{ 77, 1, 99 });
+    try std.testing.expectEqual(@as(usize, 1), r1.keep_acc);
+    try std.testing.expect(r1.stopped_in_drafts);
+
+    const r_none = eng.stopTrimAcceptedCount(&sl, 10, &.{ 77, 88, 99 });
+    try std.testing.expectEqual(@as(usize, 3), r_none.keep_acc);
+    try std.testing.expect(!r_none.stopped_in_drafts);
 }
