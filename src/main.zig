@@ -345,7 +345,7 @@ pub fn main(init: std.process.Init) !void {
         if (tokenizer_path == null) tokenizer_path = rm.tokenizer_path;
         served_model_name = rm.served_model_name;
         active_model_cfg = rm.config;
-        if (active_model_cfg.arch == .deepseek41) return error.UnsupportedModelArchitecture;
+        if (active_model_cfg.arch == .deepseek41 and cli.backend_kind != .metal) return error.UnsupportedModelArchitecture;
     }
     var resolved_df2_path: ?[]u8 = null;
     defer if (resolved_df2_path) |p| allocator.free(p);
