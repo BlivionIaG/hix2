@@ -1487,14 +1487,14 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
             );
             const base_off_can_fit = (explicit_moe_mb == null) and
                 resolveAutoOffloadExWithPct(
-                q4_avail_vram,
-                placement.full_weights_bytes,
-                placement.offloaded_weights_bytes,
-                placement.fixed_overhead_bytes,
-                perRankRamBudgetMb(c.ram_budget_mb, c.tp_world),
-                min_moe_pool,
-                60,
-            ).can_fit;
+                    q4_avail_vram,
+                    placement.full_weights_bytes,
+                    placement.offloaded_weights_bytes,
+                    placement.fixed_overhead_bytes,
+                    perRankRamBudgetMb(c.ram_budget_mb, c.tp_world),
+                    min_moe_pool,
+                    60,
+                ).can_fit;
             const stream_expands_moe = !auto_full_fits and
                 (placement.offloaded_weights_bytes < placement.full_weights_bytes) and
                 (explicit_moe_mb == null) and
@@ -1502,14 +1502,14 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                 (q4_full_kv_est > ss_auto.vram_bytes +| (64 * 1024 * 1024));
             const auto_off_can_fit = (explicit_moe_mb == null) and
                 resolveAutoOffloadExWithPct(
-                q4_avail_vram,
-                auto_pl.full_weights_bytes,
-                auto_pl.offloaded_weights_bytes,
-                auto_pl.fixed_overhead_bytes,
-                perRankRamBudgetMb(c.ram_budget_mb, c.tp_world),
-                min_moe_pool,
-                90,
-            ).can_fit;
+                    q4_avail_vram,
+                    auto_pl.full_weights_bytes,
+                    auto_pl.offloaded_weights_bytes,
+                    auto_pl.fixed_overhead_bytes,
+                    perRankRamBudgetMb(c.ram_budget_mb, c.tp_world),
+                    min_moe_pool,
+                    90,
+                ).can_fit;
             if (host_fit.allow and (auto_full_fits or (!base_off_can_fit and auto_off_can_fit) or (stream_expands_moe and auto_off_can_fit))) {
                 eff_kv_resident_tokens = auto_res;
                 q4_stream_sizing = computeQwen4StreamSizing(&pack_info.mc, q4_max_seq, eff_kv_mode, c.tp_world, want_q4_mtp, eff_kv_resident_tokens, c.kv_host_tokens, c.max_active_seqs);
