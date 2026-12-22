@@ -78,6 +78,7 @@ const c = struct {
         sig_handle: u64,
     ) i32;
     extern "c" fn hix2_metal_submit_copy(ctx: *Hix2MetalContext, q_handle: u64, dst_va: u64, src_va: u64, nbytes: u64, sig_handle: u64) i32;
+    extern "c" fn hix2_metal_submit_copy_batch(ctx: *Hix2MetalContext, q_handle: u64, descs_va: u64, count_va: u64, max_descs: u32, sig_handle: u64) i32;
     extern "c" fn hix2_metal_flush_queue(ctx: *Hix2MetalContext, q_handle: u64, sig_handle: u64) i32;
     extern "c" fn hix2_metal_sync_all(ctx: *Hix2MetalContext, q_handle: u64) i32;
     extern "c" fn hix2_metal_replay_ops(
@@ -277,7 +278,7 @@ pub const MetalHal = struct {
             self.allocator.free(owned_name);
             return error.OutOfMemory;
         };
-        return .{
+        const kd = hal.KernelDesc{
             .module_idx = mod.idx,
             .symbol_ptr = ki.handle,
             .kernarg_size = 0,
@@ -289,6 +290,9 @@ pub const MetalHal = struct {
             .sgpr_count = 0,
             .wavefront_size = if (ki.simd_width > 0) ki.simd_width else 32,
         };
+        if (std.mem.eql(u8, symbol, "hix2_blit_copy")) self.blit_copy_k = kd;
+        if (std.mem.eql(u8, symbol, "hix2_blit_batch")) self.blit_batch_k = kd;
+        return kd;
     }
 
     fn createQueue(ctx: *anyopaque, dev: u32, priority: hal.QueuePriority) hal.Error!hal.QueueHandle {
@@ -494,7 +498,13 @@ pub const MetalHal = struct {
             try submitKernel(ctx, q, bk, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), signal);
             return;
         }
-        try submitBarrier(ctx, q, &.{}, signal);
+        if (q.idx < self.capture_graphs.items.len and self.capture_graphs.items[q.idx] != null) {
+            return error.KernelNotFound;
+        }
+        const sig_h: u64 = if (signal) |s| s.handle_va else 0;
+        if (c.hix2_metal_submit_copy_batch(self.bridgeCtx(), self.queues.items[q.idx], descs_va, count_va, max_descs, sig_h) != 0) {
+            return error.HipError;
+        }
     }
 
     fn copyH2D(ctx: *anyopaque, buf: hal.GpuBuf, offset: usize, src: []const u8) hal.Error!void {
@@ -703,4 +713,55 @@ test "metal_hal compiles and instantiates on macOS" {
     try dev.submitBarrier(q, &.{}, &sig);
     try dev.waitSignal(q, &sig, hal.DEFAULT_WAIT_TIMEOUT_NS);
     try std.testing.expect(dev.pollSignal(&sig));
+}
+
+test "metal_hal submitCopyBatchAsync copies descriptors with and without count_va" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const m = try MetalHal.create(std.testing.allocator);
+    const dev = m.halHandle();
+    defer dev.deinit();
+    _ = try dev.initDevices(&.{0});
+    const q = try dev.createQueue(0, .high);
+    defer dev.destroyQueue(q);
+    var sig = try dev.allocSignal(0);
+    defer dev.freeSignal(0, sig);
+
+    const src = try dev.allocMem(0, 4096, .device_cached);
+    defer dev.freeMem(src);
+    const dst = try dev.allocMem(0, 4096, .device_cached);
+    defer dev.freeMem(dst);
+    const descs_buf = try dev.allocMem(0, @sizeOf(abi.Hix2BlitDesc) * 3, .device_cached);
+    defer dev.freeMem(descs_buf);
+    const count_buf = try dev.allocMem(0, @sizeOf(u32), .device_cached);
+    defer dev.freeMem(count_buf);
+
+    var src_bytes: [256]u8 = undefined;
+    for (&src_bytes, 0..) |*b, i| b.* = @intCast((i * 7 + 13) & 0xff);
+    try dev.copyH2D(src, 0, &src_bytes);
+    const zeros: [256]u8 = @splat(0);
+    try dev.copyH2D(dst, 0, &zeros);
+
+    const descs = [_]abi.Hix2BlitDesc{
+        .{ .dst_va = dst.va + 16, .src_va = src.va + 32, .nbytes = 48, .flags = 0 },
+        .{ .dst_va = dst.va + 128, .src_va = src.va + 64, .nbytes = 0, .flags = 0 },
+        .{ .dst_va = dst.va + 160, .src_va = src.va + 192, .nbytes = 32, .flags = 0 },
+    };
+    try dev.copyH2D(descs_buf, 0, std.mem.sliceAsBytes(&descs));
+    const cnt_limit: u32 = 1;
+    try dev.copyH2D(count_buf, 0, std.mem.asBytes(&cnt_limit));
+
+    // Dynamic count_va = 1 should copy only descriptor 0 and leave descriptor 2 zeroed.
+    try dev.submitCopyBatchAsync(q, descs_buf.va, count_buf.va, 3, &sig);
+    try dev.waitSignal(q, &sig, hal.DEFAULT_WAIT_TIMEOUT_NS);
+    var out: [256]u8 = undefined;
+    try dev.copyD2H(&out, dst, 0);
+    try std.testing.expectEqualSlices(u8, src_bytes[32..80], out[16..64]);
+    try std.testing.expectEqualSlices(u8, zeros[160..192], out[160..192]);
+
+    // Fixed max_descs (count_va = 0) should copy all 3 descriptors including descriptor 2.
+    try dev.submitCopyBatchAsync(q, descs_buf.va, 0, 3, &sig);
+    try dev.waitSignal(q, &sig, hal.DEFAULT_WAIT_TIMEOUT_NS);
+    try dev.copyD2H(&out, dst, 0);
+    try std.testing.expectEqualSlices(u8, src_bytes[32..80], out[16..64]);
+    try std.testing.expectEqualSlices(u8, src_bytes[192..224], out[160..192]);
 }

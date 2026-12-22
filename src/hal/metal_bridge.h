@@ -91,6 +91,23 @@ int32_t hix2_metal_submit_copy(
     uint64_t sig_handle
 );
 
+typedef struct Hix2MetalBlitDesc {
+    uint64_t dst_va;
+    uint64_t src_va;
+    uint64_t nbytes;
+    uint32_t flags;
+    uint32_t pad;
+} Hix2MetalBlitDesc;
+
+int32_t hix2_metal_submit_copy_batch(
+    Hix2MetalContext* ctx,
+    uint64_t q_handle,
+    uint64_t descs_va,
+    uint64_t count_va,
+    uint32_t max_descs,
+    uint64_t sig_handle
+);
+
 int32_t hix2_metal_flush_queue(Hix2MetalContext* ctx, uint64_t q_handle, uint64_t sig_handle);
 int32_t hix2_metal_sync_all(Hix2MetalContext* ctx, uint64_t q_handle);
 

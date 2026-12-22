@@ -735,6 +735,127 @@ int32_t hix2_metal_submit_copy(
     }
 }
 
+int32_t hix2_metal_submit_copy_batch(
+    Hix2MetalContext* ctx,
+    uint64_t q_handle,
+    uint64_t descs_va,
+    uint64_t count_va,
+    uint32_t max_descs,
+    uint64_t sig_handle
+) {
+    if (!ctx || q_handle == 0) return -1;
+    if (max_descs == 0 || descs_va == 0) {
+        if (sig_handle != 0) return hix2_metal_flush_queue(ctx, q_handle, sig_handle);
+        return 0;
+    }
+    @autoreleasepool {
+        pthread_mutex_lock(&ctx->lock);
+        if (q_handle > ctx->num_queues || !ctx->queues[q_handle - 1].active) {
+            pthread_mutex_unlock(&ctx->lock);
+            return -2;
+        }
+        Hix2MetalQueueObj* q = &ctx->queues[q_handle - 1];
+        if (count_va != 0 || q->open_cmd_ref != NULL) {
+            commit_open_queue_locked(ctx, q, 0);
+        }
+        id<MTLCommandBuffer> wait_cmd = q->last_cmd_ref ? (__bridge id<MTLCommandBuffer>)q->last_cmd_ref : nil;
+        if (wait_cmd != nil && wait_cmd.status < MTLCommandBufferStatusCompleted) {
+            pthread_mutex_unlock(&ctx->lock);
+            [wait_cmd waitUntilCompleted];
+            if (wait_cmd.status == MTLCommandBufferStatusError) {
+                NSLog(@"[hix2-metal] command buffer error before copy batch: %@", wait_cmd.error);
+                return -2;
+            }
+            pthread_mutex_lock(&ctx->lock);
+            if (q_handle > ctx->num_queues || !ctx->queues[q_handle - 1].active) {
+                pthread_mutex_unlock(&ctx->lock);
+                return -2;
+            }
+            q = &ctx->queues[q_handle - 1];
+        }
+
+        uint32_t count = max_descs;
+        if (count_va != 0) {
+            void* cnt_p = NULL;
+            if (resolve_host_ptr(ctx, count_va, sizeof(uint32_t), &cnt_p) != 0) {
+                pthread_mutex_unlock(&ctx->lock);
+                return -3;
+            }
+            uint32_t dev_cnt = *(const uint32_t*)cnt_p;
+            if (dev_cnt < count) count = dev_cnt;
+        }
+        if (count == 0) {
+            int rc = sig_handle != 0 ? commit_open_queue_locked(ctx, q, sig_handle) : 0;
+            pthread_mutex_unlock(&ctx->lock);
+            return rc;
+        }
+
+        void* descs_p = NULL;
+        uint64_t descs_bytes = (uint64_t)count * (uint64_t)sizeof(Hix2MetalBlitDesc);
+        if (resolve_host_ptr(ctx, descs_va, descs_bytes, &descs_p) != 0) {
+            pthread_mutex_unlock(&ctx->lock);
+            return -3;
+        }
+        Hix2MetalBlitDesc* local_descs = (Hix2MetalBlitDesc*)malloc((size_t)descs_bytes);
+        if (!local_descs) {
+            pthread_mutex_unlock(&ctx->lock);
+            return -4;
+        }
+        memcpy(local_descs, descs_p, (size_t)descs_bytes);
+
+        if (q->open_enc_ref != NULL) {
+            id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)q->open_enc_ref;
+            [enc endEncoding];
+            release_cf_slot(&q->open_enc_ref);
+            q->bound_pso_ref = NULL;
+        }
+        if (q->open_cmd_ref == NULL) {
+            id<MTLCommandQueue> cq = (__bridge id<MTLCommandQueue>)q->cmd_queue_ref;
+            id<MTLCommandBuffer> cmd = [cq commandBuffer];
+            if (cmd == nil) {
+                free(local_descs);
+                pthread_mutex_unlock(&ctx->lock);
+                return -4;
+            }
+            q->open_cmd_ref = (void*)CFBridgingRetain(cmd);
+        }
+        id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)q->open_cmd_ref;
+        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+        if (blit == nil) {
+            free(local_descs);
+            pthread_mutex_unlock(&ctx->lock);
+            return -4;
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            const Hix2MetalBlitDesc d = local_descs[i];
+            if (d.nbytes == 0) continue;
+            id<MTLBuffer> dst_buf = nil;
+            id<MTLBuffer> src_buf = nil;
+            NSUInteger dst_off = 0, src_off = 0;
+            if (resolve_mtl_buf(ctx, d.dst_va, d.nbytes, &dst_buf, &dst_off) != 0 ||
+                resolve_mtl_buf(ctx, d.src_va, d.nbytes, &src_buf, &src_off) != 0) {
+                [blit endEncoding];
+                free(local_descs);
+                pthread_mutex_unlock(&ctx->lock);
+                return -3;
+            }
+            [blit copyFromBuffer:src_buf
+                    sourceOffset:src_off
+                        toBuffer:dst_buf
+               destinationOffset:dst_off
+                            size:(NSUInteger)d.nbytes];
+        }
+        [blit endEncoding];
+        free(local_descs);
+        int rc = 0;
+        if (sig_handle != 0) {
+            rc = commit_open_queue_locked(ctx, q, sig_handle);
+        }
+        pthread_mutex_unlock(&ctx->lock);
+        return rc;
+    }
+}
+
 int32_t hix2_metal_flush_queue(Hix2MetalContext* ctx, uint64_t q_handle, uint64_t sig_handle) {
     if (!ctx || q_handle == 0) return -1;
     @autoreleasepool {
