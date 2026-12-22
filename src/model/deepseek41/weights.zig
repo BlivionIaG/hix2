@@ -37,7 +37,7 @@ pub const LoadOptions = struct {
     speculator_mode: spec.SpeculatorMode = .auto,
     moe_offload_pct: ?u8 = null,
     moe_pool_slots: ?u32 = null,
-    kv_reserve_bytes: usize = 12 * 1024 * 1024 * 1024,
+    kv_reserve_bytes: usize = 10 * 1024 * 1024 * 1024,
 };
 
 pub const DenseFloatMatrixGpu = struct {
@@ -401,22 +401,15 @@ pub const MxfpNvmeExpertPool = struct {
         }
     };
 
-    pub fn prepareBatchSlots(
+    pub fn prepareBatchSlotMap(
         self: *MxfpNvmeExpertPool,
         pool_layer_idx: u32,
         raw_eids: []const i32,
-        mapped_eids: []i32,
+        eid_map_out: []i32,
     ) !void {
-        if (raw_eids.len != mapped_eids.len) return error.LengthMismatch;
+        if (eid_map_out.len < self.n_experts) return error.LengthMismatch;
         self.gen += 1;
-
-        var stack_map: [1024]i32 = undefined;
-        const heap_map: ?[]i32 = if (self.n_experts > stack_map.len)
-            try self.allocator.alloc(i32, self.n_experts)
-        else
-            null;
-        defer if (heap_map) |hm| self.allocator.free(hm);
-        const eid_to_slot: []i32 = if (heap_map) |hm| hm else stack_map[0..self.n_experts];
+        const eid_to_slot = eid_map_out[0..self.n_experts];
         @memset(eid_to_slot, -1);
 
         var stack_miss: [512]u32 = undefined;
@@ -500,6 +493,23 @@ pub const MxfpNvmeExpertPool = struct {
             self.misses += jobs.len;
             self.bytes_read += jobs.len * per_exp;
         }
+    }
+
+    pub fn prepareBatchSlots(
+        self: *MxfpNvmeExpertPool,
+        pool_layer_idx: u32,
+        raw_eids: []const i32,
+        mapped_eids: []i32,
+    ) !void {
+        if (raw_eids.len != mapped_eids.len) return error.LengthMismatch;
+        var stack_map: [1024]i32 = undefined;
+        const heap_map: ?[]i32 = if (self.n_experts > stack_map.len)
+            try self.allocator.alloc(i32, self.n_experts)
+        else
+            null;
+        defer if (heap_map) |hm| self.allocator.free(hm);
+        const eid_to_slot: []i32 = if (heap_map) |hm| hm else stack_map[0..self.n_experts];
+        try self.prepareBatchSlotMap(pool_layer_idx, raw_eids, eid_to_slot);
 
         for (raw_eids, mapped_eids) |raw_eid, *dst| {
             const eid: u32 = @intCast(@mod(raw_eid, @as(i32, @intCast(self.n_experts))));
@@ -1080,8 +1090,8 @@ pub fn loadFromDirWithOptions(
                 const fixed_bytes: usize = @as(usize, @intCast(total_vram)) + non_routed_bytes + opts.kv_reserve_bytes + 2 * 1024 * 1024 * 1024;
                 const full_bytes: usize = fixed_bytes + mc.num_hidden_layers * per_moe_layer_bytes;
                 if (full_bytes > vram_budget) {
-                    const default_slots: u32 = @max(mc.n_routed_experts, @as(u32, 512));
-                    const est_slots: usize = opts.moe_pool_slots orelse @min(@as(u32, 512), default_slots);
+                    const default_slots: u32 = @max(mc.n_routed_experts, @as(u32, 1536));
+                    const est_slots: usize = opts.moe_pool_slots orelse default_slots;
                     const pool_est = est_slots * per_exp_bytes + 64 * 1024;
                     const avail = if (vram_budget > fixed_bytes + pool_est) vram_budget - fixed_bytes - pool_est else 0;
                     resident_moe_layers = @min(mc.num_hidden_layers, @as(u32, @intCast(avail / per_moe_layer_bytes)));
@@ -1092,8 +1102,8 @@ pub fn loadFromDirWithOptions(
         if (resident_moe_layers < mc.num_hidden_layers) {
             const n_offloaded: u32 = mc.num_hidden_layers - resident_moe_layers;
             const total_off_exp: u32 = n_offloaded * mc.n_routed_experts;
-            const default_slots: u32 = @min(@as(u32, 512), @max(mc.n_routed_experts, total_off_exp));
-            const pool_slots: u32 = @min(@as(u32, 512), opts.moe_pool_slots orelse default_slots);
+            const default_slots: u32 = @min(@as(u32, 1536), @max(mc.n_routed_experts, total_off_exp));
+            const pool_slots: u32 = opts.moe_pool_slots orelse default_slots;
             const pool_ptr = try allocator.create(MxfpNvmeExpertPool);
             errdefer allocator.destroy(pool_ptr);
             pool_ptr.* = try MxfpNvmeExpertPool.init(
@@ -1311,9 +1321,9 @@ pub fn loadFromDirWithOptions(
         } else if (is_moe_resident) {
             var lay_pbuf: [64]u8 = undefined;
             const lay_pref = try std.fmt.bufPrint(&lay_pbuf, "layers.{d}", .{l});
-            const exp_w1 = try mtp_mod.MtpWeights.uploadStackedMxfpExperts(device, &l_arena, &dir, lay_pref, mc.n_routed_experts, "w1", mc.intermediate_size, mc.hidden_size, moe_is_mxfp4);
-            const exp_w3 = try mtp_mod.MtpWeights.uploadStackedMxfpExperts(device, &l_arena, &dir, lay_pref, mc.n_routed_experts, "w3", mc.intermediate_size, mc.hidden_size, moe_is_mxfp4);
-            const exp_w2 = try mtp_mod.MtpWeights.uploadStackedMxfpExperts(device, &l_arena, &dir, lay_pref, mc.n_routed_experts, "w2", mc.hidden_size, mc.intermediate_size, moe_is_mxfp4);
+            const exp_w1 = try mtp_mod.MtpWeights.uploadStackedMxfpExperts(allocator, device, &l_arena, &dir, lay_pref, mc.n_routed_experts, "w1", mc.intermediate_size, mc.hidden_size, moe_is_mxfp4);
+            const exp_w3 = try mtp_mod.MtpWeights.uploadStackedMxfpExperts(allocator, device, &l_arena, &dir, lay_pref, mc.n_routed_experts, "w3", mc.intermediate_size, mc.hidden_size, moe_is_mxfp4);
+            const exp_w2 = try mtp_mod.MtpWeights.uploadStackedMxfpExperts(allocator, device, &l_arena, &dir, lay_pref, mc.n_routed_experts, "w2", mc.hidden_size, mc.intermediate_size, moe_is_mxfp4);
             experts_w1_q_va = exp_w1.q_va;
             experts_w1_sc_va = exp_w1.sc_va;
             experts_w3_q_va = exp_w3.q_va;
@@ -1390,7 +1400,9 @@ pub fn loadFromDirWithOptions(
         }
 
         total_vram += l_arena.usedBytes();
-        dir.releaseShards();
+        if (!is_mxfp_ckpt or (l + 1) % 8 == 0 or l + 1 == mc.num_hidden_layers) {
+            dir.releaseShards();
+        }
         if ((l + 1) % 5 == 0 or l == 0 or l + 1 == mc.num_hidden_layers) {
             try out_log.print("[dsv41-weights] loaded layer {d}/{d} (resident={d:.2} GiB)\n", .{
                 l + 1, mc.num_hidden_layers, @as(f64, @floatFromInt(total_vram)) / (1024.0 * 1024.0 * 1024.0),
@@ -1506,7 +1518,7 @@ test "deepseek41 MxfpNvmeExpertPool caches hits, preserves pinned slots, and pre
     const MockCtx = struct {
         allocs: std.ArrayList([]align(256) u8) = .empty,
         fn initDevices(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
-            return .{ .backend = .hip, .num_gpus = 1, .gpus = undefined };
+            return .{ .backend = .cpu, .num_gpus = 1, .gpus = undefined };
         }
         fn deinit(_: *anyopaque) void {}
         fn allocMem(ctx: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
@@ -1556,6 +1568,12 @@ test "deepseek41 MxfpNvmeExpertPool caches hits, preserves pinned slots, and pre
         fn pollSignal(_: *anyopaque, _: *const hal.Signal) bool {
             return true;
         }
+        fn submitCopyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn submitCopyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {
+            return error.Unsupported;
+        }
         fn copyH2D(_: *anyopaque, buf: hal.GpuBuf, off: usize, src: []const u8) hal.Error!void {
             @memcpy(buf.host_ptr.?[off..][0..src.len], src);
         }
@@ -1575,6 +1593,15 @@ test "deepseek41 MxfpNvmeExpertPool caches hits, preserves pinned slots, and pre
         fn gpuInfo(_: *anyopaque, dev: u32) hal.GpuInfo {
             return .{ .dev_idx = dev, .gpu_id = 0, .drm_render_minor = 0, .simd_count = 1, .gfx_target = 0 };
         }
+        fn beginGraphCapture(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn endGraphCapture(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {
+            return error.Unsupported;
+        }
+        fn replayGraph(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {
+            return error.Unsupported;
+        }
     };
     const vt = hal.DeviceHAL.VTable{
         .initDevices = MockCtx.initDevices,
@@ -1593,6 +1620,8 @@ test "deepseek41 MxfpNvmeExpertPool caches hits, preserves pinned slots, and pre
         .submitBarrier = MockCtx.submitBarrier,
         .waitSignal = MockCtx.waitSignal,
         .pollSignal = MockCtx.pollSignal,
+        .submitCopyAsync = MockCtx.submitCopyAsync,
+        .submitCopyBatchAsync = MockCtx.submitCopyBatchAsync,
         .copyH2D = MockCtx.copyH2D,
         .copyD2H = MockCtx.copyD2H,
         .allocSignal = MockCtx.allocSignal,
@@ -1600,6 +1629,9 @@ test "deepseek41 MxfpNvmeExpertPool caches hits, preserves pinned slots, and pre
         .simdCount = MockCtx.simdCount,
         .gfxTarget = MockCtx.gfxTarget,
         .gpuInfo = MockCtx.gpuInfo,
+        .beginGraphCapture = MockCtx.beginGraphCapture,
+        .endGraphCapture = MockCtx.endGraphCapture,
+        .replayGraph = MockCtx.replayGraph,
     };
     var mock = MockCtx{};
     defer mock.allocs.deinit(allocator);
@@ -1639,23 +1671,23 @@ test "deepseek41 MxfpNvmeExpertPool caches hits, preserves pinned slots, and pre
     const abs_path = try std.fs.path.resolve(allocator, &.{ ".zig-cache/tmp", &tmp.sub_path, "experts.bin" });
     defer allocator.free(abs_path);
 
-    var pool = try MxfpNvmeExpertPool.init(allocator, dev, .managed, n_layers, n_exp, r_inter, r_hidden, true, 4);
+    var pool = try MxfpNvmeExpertPool.init(allocator, dev, .host_pinned, n_layers, n_exp, r_inter, r_hidden, true, 4);
     defer pool.deinit();
 
     for (0..n_layers) |li| {
         for (0..n_exp) |ei| {
             const base: u64 = (li * n_exp + ei) * exp_bytes;
-            var l1q = SafetensorsDir.TensorLocation{ .shard_path = try allocator.dupe(u8, abs_path), .file_offset = base, .byte_len = q13_b, .dtype = .i8, .ndim = 2, .shape = .{ r_inter, r_hidden / 2, 0, 0 } };
+            var l1q = SafetensorsDir.TensorLocation{ .shard_path = try allocator.dupe(u8, abs_path), .file_offset = base, .byte_len = q13_b, .dtype = .i8, .ndim = 2, .shape = .{ r_inter, r_hidden / 2, 0, 0, 0, 0, 0, 0 } };
             defer l1q.deinit(allocator);
-            var l1s = SafetensorsDir.TensorLocation{ .shard_path = try allocator.dupe(u8, abs_path), .file_offset = base + q13_b, .byte_len = sc13_b, .dtype = .f8_e8m0, .ndim = 2, .shape = .{ r_inter, r_hidden / 32, 0, 0 } };
+            var l1s = SafetensorsDir.TensorLocation{ .shard_path = try allocator.dupe(u8, abs_path), .file_offset = base + q13_b, .byte_len = sc13_b, .dtype = .f8_e8m0, .ndim = 2, .shape = .{ r_inter, r_hidden / 32, 0, 0, 0, 0, 0, 0 } };
             defer l1s.deinit(allocator);
-            var l3q = SafetensorsDir.TensorLocation{ .shard_path = try allocator.dupe(u8, abs_path), .file_offset = base + q13_b + sc13_b, .byte_len = q13_b, .dtype = .i8, .ndim = 2, .shape = .{ r_inter, r_hidden / 2, 0, 0 } };
+            var l3q = SafetensorsDir.TensorLocation{ .shard_path = try allocator.dupe(u8, abs_path), .file_offset = base + q13_b + sc13_b, .byte_len = q13_b, .dtype = .i8, .ndim = 2, .shape = .{ r_inter, r_hidden / 2, 0, 0, 0, 0, 0, 0 } };
             defer l3q.deinit(allocator);
-            var l3s = SafetensorsDir.TensorLocation{ .shard_path = try allocator.dupe(u8, abs_path), .file_offset = base + 2 * q13_b + sc13_b, .byte_len = sc13_b, .dtype = .f8_e8m0, .ndim = 2, .shape = .{ r_inter, r_hidden / 32, 0, 0 } };
+            var l3s = SafetensorsDir.TensorLocation{ .shard_path = try allocator.dupe(u8, abs_path), .file_offset = base + 2 * q13_b + sc13_b, .byte_len = sc13_b, .dtype = .f8_e8m0, .ndim = 2, .shape = .{ r_inter, r_hidden / 32, 0, 0, 0, 0, 0, 0 } };
             defer l3s.deinit(allocator);
-            var l2q = SafetensorsDir.TensorLocation{ .shard_path = try allocator.dupe(u8, abs_path), .file_offset = base + 2 * q13_b + 2 * sc13_b, .byte_len = q2_b, .dtype = .i8, .ndim = 2, .shape = .{ r_hidden, r_inter / 2, 0, 0 } };
+            var l2q = SafetensorsDir.TensorLocation{ .shard_path = try allocator.dupe(u8, abs_path), .file_offset = base + 2 * q13_b + 2 * sc13_b, .byte_len = q2_b, .dtype = .i8, .ndim = 2, .shape = .{ r_hidden, r_inter / 2, 0, 0, 0, 0, 0, 0 } };
             defer l2q.deinit(allocator);
-            var l2s = SafetensorsDir.TensorLocation{ .shard_path = try allocator.dupe(u8, abs_path), .file_offset = base + 2 * q13_b + 2 * sc13_b + q2_b, .byte_len = sc2_b, .dtype = .f8_e8m0, .ndim = 2, .shape = .{ r_hidden, r_inter / 32, 0, 0 } };
+            var l2s = SafetensorsDir.TensorLocation{ .shard_path = try allocator.dupe(u8, abs_path), .file_offset = base + 2 * q13_b + 2 * sc13_b + q2_b, .byte_len = sc2_b, .dtype = .f8_e8m0, .ndim = 2, .shape = .{ r_hidden, r_inter / 32, 0, 0, 0, 0, 0, 0 } };
             defer l2s.deinit(allocator);
             try pool.registerExpertLoc(@intCast(li), @intCast(ei), &l1q, &l1s, &l3q, &l3s, &l2q, &l2s);
         }

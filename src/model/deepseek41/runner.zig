@@ -222,12 +222,14 @@ pub const Runner = struct {
     argmax_k: hal.KernelDesc,
     copy_rows_k: hal.KernelDesc,
     dense_bf16_gemm: ?hal.KernelDesc = null,
+    remap_i32_k: ?hal.KernelDesc = null,
     mk_opt: ?mtp_mod.MtpKernels = null,
     engram_dequant_k: ?hal.KernelDesc = null,
     engram_gate_k: ?hal.KernelDesc = null,
     dspark_concat_taps_k: ?hal.KernelDesc = null,
     eids_offset: usize = 0,
     eids_host: []i32 = &.{},
+    moe_slot_map_s: VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
 
     engram_arena: ?VramArena = null,
     engram_raw_q_s: [engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 }),
@@ -322,7 +324,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         tot += m * ds41_cfg.oTotalRank(mc) * 2 + 256; // grouped
         tot += m * tk * 4 * 2 + 512; // eids, eweights
         const max_moe_blocks: usize = @max(@as(usize, 512), (m * tk + 512 * 32 + 3) / 4 + 64);
-        tot += max_moe_blocks * 4 * 2 + 512 * 8 + (m * tk + 512 * 32) * 4 + 1024; // moe bucket/sort scratch
+        tot += max_moe_blocks * 4 * 2 + 512 * 8 + (m * tk + 512 * 32) * 4 + @max(@as(usize, mc.n_routed_experts), 512) * 4 + 1024; // moe bucket/sort scratch
         tot += gate_buf_bytes + up_buf_bytes + 512; // gate_buf, up_buf
         tot += m * tk * h * 2 + 256; // routed_out
         tot += h * 2 + 256; // hidden_last
@@ -358,13 +360,17 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         const dense_bf16_gemm = device.getKernel(moe_mod, "hix2_ds41_dense_bf16_gemm") catch null;
 
         var mk_opt: ?mtp_mod.MtpKernels = null;
+        var remap_i32_k: ?hal.KernelDesc = null;
         var engram_dequant_k: ?hal.KernelDesc = null;
         var engram_gate_k: ?hal.KernelDesc = null;
         var dspark_concat_taps_k: ?hal.KernelDesc = null;
         if (w.mc.quant_format.isMxfp() or w.engram != null or w.mtp != null) {
             mk_opt = try mtp_mod.MtpKernels.load(allocator, io, device, hsaco_dir);
-            if (w.engram != null or w.mtp != null) {
+            if (w.has_offloaded_moe or w.engram != null or w.mtp != null) {
                 const em_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "dsv41_engram_mtp.hsaco");
+                if (w.has_offloaded_moe) {
+                    remap_i32_k = device.getKernel(em_mod, "hix2_ds41_remap_i32") catch null;
+                }
                 if (w.engram != null) {
                     engram_dequant_k = try device.getKernel(em_mod, "hix2_ds41_engram_dequant_f8_to_f16");
                     engram_gate_k = try device.getKernel(em_mod, "hix2_ds41_engram_gate_add");
@@ -429,7 +435,8 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         const moe_act_offs_va = (try arena.alloc(512 * 8, 256)).va;
         const moe_sorted_pairs_va = (try arena.alloc((m * tk + 512 * 32) * 4, 256)).va;
         const moe_num_pad_va = (try arena.alloc(64, 64)).va;
-        const eids_host: []i32 = if (w.has_offloaded_moe) try allocator.alloc(i32, m * tk * 2) else &.{};
+        const moe_slot_map_s = try arena.alloc(@max(@as(usize, mc.n_routed_experts), 512) * 4, 256);
+        const eids_host: []i32 = if (w.has_offloaded_moe) try allocator.alloc(i32, m * tk + @max(@as(usize, mc.n_routed_experts), 512)) else &.{};
         errdefer if (eids_host.len > 0) allocator.free(eids_host);
         const gate_buf_va = (try arena.alloc(gate_buf_bytes, 256)).va;
         const up_buf_va = (try arena.alloc(up_buf_bytes, 256)).va;
@@ -491,12 +498,14 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             .argmax_k = argmax_k,
             .copy_rows_k = copy_rows_k,
             .dense_bf16_gemm = dense_bf16_gemm,
+            .remap_i32_k = remap_i32_k,
             .mk_opt = mk_opt,
             .engram_dequant_k = engram_dequant_k,
             .engram_gate_k = engram_gate_k,
             .dspark_concat_taps_k = dspark_concat_taps_k,
             .eids_offset = eids_s.offset,
             .eids_host = eids_host,
+            .moe_slot_map_s = moe_slot_map_s,
             .engram_arena = engram_arena,
             .engram_raw_q_s = engram_raw_q_s,
             .engram_raw_sc_s = engram_raw_sc_s,
@@ -890,26 +899,28 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         }
     }
 
-    fn resolveOffloadedMoESlots(self: *Runner, lay: *const weights_mod.LayerWeights, pairs: u32) !u32 {
-        if (lay.moe_resident) return self.w.mc.n_routed_experts;
+    fn resolveOffloadedMoEMap(self: *Runner, lay: *const weights_mod.LayerWeights, pairs: u32) !void {
+        if (lay.moe_resident) return;
         const pool = self.w.moe_pool orelse return error.MissingExpertPool;
         try self.device.submitBarrier(self.q, &.{}, self.sig);
         try self.device.waitSignal(self.q, self.sig, 60_000_000_000);
         const n_pairs: usize = pairs;
+        const ne_usize: usize = self.w.mc.n_routed_experts;
         const raw_slice = self.eids_host[0..n_pairs];
-        const mapped_slice = self.eids_host[n_pairs .. n_pairs * 2];
+        const map_slice = self.eids_host[n_pairs .. n_pairs + ne_usize];
         if (self.scratch_arena.buf.host_ptr) |hp| {
-            const dev_eids: [*]align(4) i32 = @ptrCast(@alignCast(hp + self.eids_offset));
+            const dev_eids: [*]align(4) const i32 = @ptrCast(@alignCast(hp + self.eids_offset));
             @memcpy(raw_slice, dev_eids[0..n_pairs]);
-            try pool.prepareBatchSlots(lay.moe_pool_layer_idx, raw_slice, mapped_slice);
-            @memcpy(dev_eids[0..n_pairs], mapped_slice);
+            try pool.prepareBatchSlotMap(lay.moe_pool_layer_idx, raw_slice, map_slice);
+            const dev_map: [*]align(4) i32 = @ptrCast(@alignCast(hp + self.moe_slot_map_s.offset));
+            @memcpy(dev_map[0..ne_usize], map_slice);
         } else {
             const eids_s = arena_mod.VramSlice{ .va = self.eids_va, .offset = self.eids_offset, .size = n_pairs * 4 };
             try self.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(raw_slice), eids_s);
-            try pool.prepareBatchSlots(lay.moe_pool_layer_idx, raw_slice, mapped_slice);
-            try self.scratch_arena.copyIn(self.device, eids_s, std.mem.sliceAsBytes(mapped_slice));
+            try pool.prepareBatchSlotMap(lay.moe_pool_layer_idx, raw_slice, map_slice);
+            const map_s = arena_mod.VramSlice{ .va = self.moe_slot_map_s.va, .offset = self.moe_slot_map_s.offset, .size = ne_usize * 4 };
+            try self.scratch_arena.copyIn(self.device, map_s, std.mem.sliceAsBytes(map_slice));
         }
-        return pool.pool_slots;
     }
 
     fn recordPatch(cap: ?*std.ArrayList(DecodePatch), g_opt: *const ?aql_graph.AqlGraph, patch: DecodePatch) !void {
@@ -1736,7 +1747,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             const pairs = m_tokens * tk;
             if (lay.moe_is_mxfp) {
                 const mk = self.mk_opt.?;
-                const sort_n_experts = try self.resolveOffloadedMoESlots(lay, pairs);
+                try self.resolveOffloadedMoEMap(lay, pairs);
                 const use_moe_gemv = (m_tokens <= 8);
                 const block_m: u32 = if (use_moe_gemv) 4 else 32;
                 try self.sub(mk.mxfp_moe_sort, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MxfpMoeSortArgs{
@@ -1746,12 +1757,21 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                     .num_tokens_post_padded_va = self.moe_num_pad_va,
                     .size_m = m_tokens,
                     .top_k = tk,
-                    .n_experts = sort_n_experts,
+                    .n_experts = ne,
                     .block_m = block_m,
                     .identity_routes = 0,
                     .pad0 = 0,
                 });
-                const max_act_blocks: u32 = (pairs + @min(pairs, sort_n_experts) * (block_m - 1) + block_m - 1) / block_m;
+                const max_act_blocks: u32 = (pairs + @min(pairs, ne) * (block_m - 1) + block_m - 1) / block_m;
+                if (!lay.moe_resident) {
+                    const remap_k = self.remap_i32_k orelse return error.MissingKernel;
+                    try self.sub(remap_k, .{ (max_act_blocks + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RemapI32Args{
+                        .map_va = self.moe_slot_map_s.va,
+                        .vals_va = self.moe_act_eids_va,
+                        .n_elems = max_act_blocks,
+                        .map_len = ne,
+                    });
+                }
                 if (lay.moe_is_mxfp4) {
                     const k13 = if (use_moe_gemv) mk.mxfp4_moe_gemv else mk.mxfp4_moe_gemm;
                     const gx13: u32 = if (use_moe_gemv) (inter + 1) / 2 else (inter + 63) / 64;
@@ -2230,7 +2250,7 @@ test "deepseek41 validateEngramSupport validates Engram geometry cleanly" {
     try validateRunnerConfig(&mc, true);
     mc.quant_format = .mxfp8;
     try validateRunnerConfig(&mc, true);
-    mc.quant_format = .unquantized;
+    mc.quant_format = .none;
     try std.testing.expectError(error.UnsupportedQuantMethod, validateRunnerConfig(&mc, true));
 
     mc.quant_format = .hi2_v6_1;

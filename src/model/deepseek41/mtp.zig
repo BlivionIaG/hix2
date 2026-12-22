@@ -15,6 +15,7 @@ const model_config = @import("../../loader/model_config.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const spec = @import("../../spec/spec.zig");
 const ds41_cfg = @import("config.zig");
+const engram_mod = @import("engram.zig");
 
 const SafetensorsDir = st_dir_mod.SafetensorsDir;
 const VramArena = arena_mod.VramArena;
@@ -234,9 +235,9 @@ pub const MtpWeights = struct {
             const mtp_inter = mtpInterDim(mc);
             var st_pbuf: [64]u8 = undefined;
             const st_pref = try std.fmt.bufPrint(&st_pbuf, "mtp.{d}", .{s_u32});
-            const exp_w1 = try uploadStackedMxfpExperts(device, &s_arena, dir, st_pref, n_experts, "w1", mtp_inter, mc.hidden_size, true);
-            const exp_w3 = try uploadStackedMxfpExperts(device, &s_arena, dir, st_pref, n_experts, "w3", mtp_inter, mc.hidden_size, true);
-            const exp_w2 = try uploadStackedMxfpExperts(device, &s_arena, dir, st_pref, n_experts, "w2", mc.hidden_size, mtp_inter, true);
+            const exp_w1 = try uploadStackedMxfpExperts(allocator, device, &s_arena, dir, st_pref, n_experts, "w1", mtp_inter, mc.hidden_size, true);
+            const exp_w3 = try uploadStackedMxfpExperts(allocator, device, &s_arena, dir, st_pref, n_experts, "w3", mtp_inter, mc.hidden_size, true);
+            const exp_w2 = try uploadStackedMxfpExperts(allocator, device, &s_arena, dir, st_pref, n_experts, "w2", mc.hidden_size, mtp_inter, true);
 
             total_vram += s_arena.usedBytes();
             dir.releaseShards();
@@ -399,6 +400,7 @@ pub const MtpWeights = struct {
     };
 
     pub fn uploadStackedMxfpExperts(
+        allocator: std.mem.Allocator,
         device: hal.DeviceHAL,
         arena: *VramArena,
         dir: *SafetensorsDir,
@@ -417,6 +419,153 @@ pub const MtpWeights = struct {
         const sc_bytes_per_exp = @as(usize, expected_n) * (expected_k / 32);
         const q_slice = try arena.alloc(n_experts * q_bytes_per_exp, 256);
         const sc_slice = try arena.alloc(n_experts * sc_bytes_per_exp, 256);
+
+        if (arena.buf.host_ptr) |hp| {
+            if (n_experts >= 8 and dir.mtp_file == null) {
+                const ExpertReadLoc = struct {
+                    q_fd_idx: u32 = 0,
+                    q_off: u64 = 0,
+                    sc_fd_idx: u32 = 0,
+                    sc_off: u64 = 0,
+                };
+                var fd_map = std.StringHashMap(u32).init(allocator);
+                defer {
+                    var it = fd_map.keyIterator();
+                    while (it.next()) |kp| allocator.free(kp.*);
+                    fd_map.deinit();
+                }
+                var fds: std.ArrayList(st.Fd) = .empty;
+                defer {
+                    for (fds.items) |fd| engram_mod.closeNvmeFd(fd);
+                    fds.deinit(allocator);
+                }
+                const jobs = try allocator.alloc(ExpertReadLoc, n_experts);
+                defer allocator.free(jobs);
+
+                var used_fast = true;
+                for (0..n_experts) |ei| {
+                    const p_pref = try std.fmt.bufPrint(&nb, "{s}.ffn.experts.{d}.{s}", .{ layer_prefix, ei, part });
+                    var wb: [256]u8 = undefined;
+                    var q_loc = (try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&wb, "{s}.weight", .{p_pref}))) orelse {
+                        used_fast = false;
+                        break;
+                    };
+                    defer q_loc.deinit(allocator);
+                    var s_loc_opt = try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&wb, "{s}.scale", .{p_pref}));
+                    if (s_loc_opt == null) {
+                        s_loc_opt = try dir.getTensorLocation(allocator, try std.fmt.bufPrint(&wb, "{s}.weight_scale_inv", .{p_pref}));
+                    }
+                    var s_loc = s_loc_opt orelse return error.MissingMtpWeights;
+                    defer s_loc.deinit(allocator);
+
+                    if (is_mxfp4) {
+                        if (q_loc.dtype != .i8 and q_loc.dtype != .u8) return error.InvalidWeightDType;
+                    } else {
+                        if (q_loc.dtype != .f8_e4m3 and q_loc.dtype != .u8) return error.InvalidWeightDType;
+                    }
+                    if (s_loc.dtype != .f8_e8m0 and s_loc.dtype != .u8) return error.InvalidScaleDType;
+                    if (q_loc.byte_len != q_bytes_per_exp or s_loc.byte_len != sc_bytes_per_exp) return error.InvalidWeightShape;
+
+                    const q_fd_idx = fd_map.get(q_loc.shard_path) orelse blk_q: {
+                        const fd = try engram_mod.openNvmeFd(q_loc.shard_path, true);
+                        errdefer engram_mod.closeNvmeFd(fd);
+                        const dup = try allocator.dupe(u8, q_loc.shard_path);
+                        errdefer allocator.free(dup);
+                        const idx: u32 = @intCast(fds.items.len);
+                        try fds.append(allocator, fd);
+                        try fd_map.put(dup, idx);
+                        break :blk_q idx;
+                    };
+                    const sc_fd_idx = fd_map.get(s_loc.shard_path) orelse blk_s: {
+                        const fd = try engram_mod.openNvmeFd(s_loc.shard_path, true);
+                        errdefer engram_mod.closeNvmeFd(fd);
+                        const dup = try allocator.dupe(u8, s_loc.shard_path);
+                        errdefer allocator.free(dup);
+                        const idx: u32 = @intCast(fds.items.len);
+                        try fds.append(allocator, fd);
+                        try fd_map.put(dup, idx);
+                        break :blk_s idx;
+                    };
+                    jobs[ei] = .{
+                        .q_fd_idx = q_fd_idx,
+                        .q_off = q_loc.file_offset,
+                        .sc_fd_idx = sc_fd_idx,
+                        .sc_off = s_loc.file_offset,
+                    };
+                }
+
+                if (used_fast) {
+                    const LoadWorker = struct {
+                        hp: [*]u8,
+                        q_off_base: usize,
+                        sc_off_base: usize,
+                        q_bytes: usize,
+                        sc_bytes: usize,
+                        fds: []const st.Fd,
+                        jobs: []const ExpertReadLoc,
+                        next_idx: std.atomic.Value(usize),
+                        err: ?anyerror = null,
+                        err_lock: std.atomic.Mutex = .unlocked,
+
+                        fn run(ctx: *@This()) void {
+                            while (true) {
+                                const ei = ctx.next_idx.fetchAdd(1, .monotonic);
+                                if (ei >= ctx.jobs.len) break;
+                                const j = ctx.jobs[ei];
+                                const qd = ctx.hp[ctx.q_off_base + ei * ctx.q_bytes ..][0..ctx.q_bytes];
+                                const sd = ctx.hp[ctx.sc_off_base + ei * ctx.sc_bytes ..][0..ctx.sc_bytes];
+                                engram_mod.preadExact(ctx.fds[j.q_fd_idx], qd, j.q_off) catch |e| {
+                                    while (!ctx.err_lock.tryLock()) {}
+                                    if (ctx.err == null) ctx.err = e;
+                                    ctx.err_lock.unlock();
+                                    return;
+                                };
+                                engram_mod.preadExact(ctx.fds[j.sc_fd_idx], sd, j.sc_off) catch |e| {
+                                    while (!ctx.err_lock.tryLock()) {}
+                                    if (ctx.err == null) ctx.err = e;
+                                    ctx.err_lock.unlock();
+                                    return;
+                                };
+                            }
+                        }
+                    };
+                    var lctx = LoadWorker{
+                        .hp = hp,
+                        .q_off_base = q_slice.offset,
+                        .sc_off_base = sc_slice.offset,
+                        .q_bytes = q_bytes_per_exp,
+                        .sc_bytes = sc_bytes_per_exp,
+                        .fds = fds.items,
+                        .jobs = jobs,
+                        .next_idx = std.atomic.Value(usize).init(0),
+                    };
+                    const nw = @min(@as(usize, 8), jobs.len);
+                    var ths: [8]?std.Thread = @splat(null);
+                    for (0..nw) |wi| {
+                        ths[wi] = std.Thread.spawn(.{}, LoadWorker.run, .{&lctx}) catch null;
+                        if (ths[wi] == null) break;
+                    }
+                    var any = false;
+                    for (ths[0..nw]) |t| {
+                        if (t != null) any = true;
+                    }
+                    if (!any) {
+                        LoadWorker.run(&lctx);
+                    } else {
+                        for (ths[0..nw]) |t| {
+                            if (t) |th| th.join();
+                        }
+                    }
+                    if (lctx.err) |e| return e;
+                    return .{
+                        .q_va = q_slice.va,
+                        .sc_va = sc_slice.va,
+                        .weight_stride_u32 = @intCast(q_bytes_per_exp / 4),
+                        .scales_stride = @intCast(sc_bytes_per_exp),
+                    };
+                }
+            }
+        }
 
         for (0..n_experts) |ei| {
             const p_pref = try std.fmt.bufPrint(&nb, "{s}.ffn.experts.{d}.{s}", .{ layer_prefix, ei, part });
