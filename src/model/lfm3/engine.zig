@@ -1187,20 +1187,20 @@ pub const Lfm3Engine = struct {
 
         var layer_weights: [C.layers][C.n_q]f32 = @splat(@splat(0.0));
         if (req.heads.len > 0) {
-            var sum_w: f32 = 0.0;
-            for (req.heads) |hw| {
-                if (hw.layer < C.layers and C.kinds[hw.layer] == .full_attn and hw.head < C.n_q) {
-                    layer_weights[hw.layer][hw.head] += hw.weight;
-                    sum_w += @abs(hw.weight);
-                }
+            var sub_by_layer: [C.layers]?usize = @splat(null);
+            for (full_layers[0..num_full], 0..) |li, fi| {
+                sub_by_layer[li] = fi;
             }
-            if (sum_w <= 0.0) return error.InvalidSpotlightRequest;
-            const inv_w: f32 = 1.0 / sum_w;
-            for (full_layers[0..num_full]) |li| {
+            const flat_weights = try allocator.alloc(f32, num_full * C.n_q);
+            defer allocator.free(flat_weights);
+            @memset(flat_weights, 0.0);
+            try backend_mod.normalizeSpotlightHeadWeights(allocator, req.heads, &sub_by_layer, num_full, C.n_q, flat_weights);
+            for (full_layers[0..num_full], 0..) |li, fi| {
+                const src = flat_weights[fi * C.n_q ..][0..C.n_q];
+                @memcpy(&layer_weights[li], src);
                 var active = req.per_head;
-                for (0..C.n_q) |h| {
-                    layer_weights[li][h] *= inv_w;
-                    if (layer_weights[li][h] != 0.0) active = true;
+                for (src) |w| {
+                    if (w != 0.0) active = true;
                 }
                 capture.layer_active[li] = active;
             }

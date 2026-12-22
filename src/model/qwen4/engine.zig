@@ -4098,17 +4098,13 @@ pub const Qwen4Engine = struct {
         @memset(head_wts, 0.0);
 
         if (req.heads.len > 0) {
-            var sum_w: f32 = 0.0;
-            for (req.heads) |hw| {
-                if (hw.layer < self.w.layers.len and self.w.layers[hw.layer].attn == .qsa and hw.head < h_q_global) {
-                    const sub_i = self.w.layers[hw.layer].sub_idx;
-                    head_wts[sub_i * h_q_global + hw.head] += hw.weight;
-                    sum_w += @abs(hw.weight);
-                }
+            const sub_by_layer = try allocator.alloc(?usize, self.w.layers.len);
+            defer allocator.free(sub_by_layer);
+            @memset(sub_by_layer, null);
+            for (self.w.layers, 0..) |lw, li| {
+                if (lw.attn == .qsa) sub_by_layer[li] = lw.sub_idx;
             }
-            if (sum_w <= 0.0) return error.InvalidSpotlightRequest;
-            const inv_w: f32 = 1.0 / sum_w;
-            for (head_wts) |*v| v.* *= inv_w;
+            try backend_mod.normalizeSpotlightHeadWeights(allocator, req.heads, sub_by_layer, num_qsa, h_q_global, head_wts);
         } else {
             const first_si: usize = switch (req.thinking) {
                 .low => num_qsa - @max(@as(usize, 1), num_qsa / 3),

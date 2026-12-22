@@ -833,11 +833,13 @@ fn parseLegacyRequest(
 }
 
 fn jsonFloat(v: std.json.Value) ?f32 {
-    return switch (v) {
+    const out: f32 = switch (v) {
         .float => |f| @floatCast(f),
         .integer => |i| @floatFromInt(i),
-        else => null,
+        else => return null,
     };
+    if (!std.math.isFinite(out)) return null;
+    return out;
 }
 
 pub fn splitTextLines(allocator: std.mem.Allocator, text: []const u8) ![]LineSlice {
@@ -1503,6 +1505,16 @@ test "parseSpotlightRequest parses canonical Stencil schema and enforces constra
     try std.testing.expectError(
         error.InvalidSpotlightRequest,
         parseSpotlightRequest(a, many_heads_json.items, "m"),
+    );
+
+    // Reject head weights that overflow f32 to infinity when narrowed from JSON f64.
+    try std.testing.expectError(
+        error.InvalidSpotlightRequest,
+        parseSpotlightRequest(a, "{\"items\":[\"a\"],\"questions\":{\"q\":{\"probe\":\"x\"}},\"heads\":[[0,0,1e40]]}", "m"),
+    );
+    try std.testing.expectError(
+        error.InvalidSpotlightRequest,
+        parseSpotlightRequest(a, "{\"items\":[\"a\"],\"questions\":{\"q\":{\"probe\":\"x\"}},\"heads\":[{\"layer\":0,\"head\":0,\"weight\":-1e40}]}", "m"),
     );
 }
 
