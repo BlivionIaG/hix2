@@ -974,7 +974,13 @@ pub const Runner = struct {
 
         if (tp_world > 1) {
             const tp_bytes = @max(@as(usize, 4 * 1024 * 1024), @as(usize, max_m) * mc.hidden_size * 4);
-            res.tp_group = try tp_group_mod.TpGroup.init(allocator, io, device, hsaco_dir, topo, mem_kind, dev_indices, tp_bytes);
+            // Opt in to init-time all-reduce autotune: prefill-chunk-sized and MTP-verify-sized payloads.
+            res.tp_group = try tp_group_mod.TpGroup.initWithOpts(allocator, io, device, hsaco_dir, topo, mem_kind, dev_indices, tp_bytes, .{
+                .autotune = .{
+                    .prefill_elems = @as(usize, max_m) * mc.hidden_size,
+                    .decode_elems = @as(usize, 4) * mc.hidden_size,
+                },
+            });
         }
         try res.graphs.ensureTotalCapacity(allocator, MAX_CACHED_GRAPHS_MAIN + MAX_CACHED_GRAPHS_MTP);
         return res;

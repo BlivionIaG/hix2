@@ -30,7 +30,15 @@ pub fn pickArgmaxBlocks(rows: usize) u32 {
     return 16;
 }
 
+/// Opt-in init-time all-reduce autotune: payload sizes (in f16 elements) representative of the model's
+/// largest prefill-chunk reduce and of a decode/verify-step reduce.
+pub const AutotuneOpts = struct {
+    prefill_elems: usize,
+    decode_elems: usize,
+};
+
 pub const TpInitOpts = struct {
+    autotune: ?AutotuneOpts = null,
     p2p_mode: ?policy.P2pMode = null,
     shards_raw: ?[]const u8 = null,
     piecewise_mode: ?policy.PiecewiseMode = null,
@@ -107,6 +115,7 @@ pub const TpGroup = struct {
     done_ring: ?[][HANDOFF_RING_LEN]hal.Signal = null,
     done_armed: [abi.HIX2_TP_MAX_WORLD][HANDOFF_RING_LEN]bool = @splat(@splat(false)),
     handoff_seq: usize = 0,
+    p2p_stage_kind: hal.MemKind = .device_cached,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -274,19 +283,8 @@ pub const TpGroup = struct {
             self.state_vas[r] = if (w > 1) self.state_bufs[r].va else 0;
         }
 
-        const p2p_kind: hal.MemKind = if (topo.backend == .kfd_aql) .device_uncached else .device_cached;
-        const stage_bytes = 2 * @as(usize, w) * max_bytes;
-        const total_stage_bytes = stage_bytes + abi.HIX2_AR_FLAG_PAGE;
-
-        if (!self.host_mailbox) {
-            allocAndMapStage(device, w, total_stage_bytes, p2p_kind, &self.stage_bufs) catch |err| {
-                if (p2p_mode != .auto) return err;
-                self.host_mailbox = true;
-                try allocAndMapStage(device, w, total_stage_bytes, .host_pinned, &self.stage_bufs);
-            };
-        } else {
-            try allocAndMapStage(device, w, total_stage_bytes, .host_pinned, &self.stage_bufs);
-        }
+        self.p2p_stage_kind = if (topo.backend == .kfd_aql) .device_uncached else .device_cached;
+        try self.setupStage(false);
 
         if (prio_queue_handoff and w > 1) {
             const h_ring = try allocator.alloc([HANDOFF_RING_LEN]hal.Signal, w);
@@ -301,6 +299,47 @@ pub const TpGroup = struct {
             }
             self.handoff_ring = h_ring;
             self.done_ring = d_ring;
+        }
+
+        if (w > 1 and init_opts.autotune != null and p2p_mode == .auto and coded_mode == .auto and
+            !prio_queue_handoff and util.env.getTpAutotuneEnabled())
+        {
+            try self.autotune(init_opts.autotune.?, init_opts.log_config);
+        }
+        if (init_opts.log_config and w > 1) {
+            std.debug.print("[P2P] world={d} transport={s} asym_shards={} coded={s} piecewise={s} prio_handoff={}\n", .{
+                w,
+                if (self.host_mailbox) "host_mailbox" else "p2p_bar",
+                self.has_asymmetric_shards,
+                @tagName(self.coded_mode),
+                @tagName(piecewise_mode),
+                prio_queue_handoff,
+            });
+        }
+        return self;
+    }
+
+    /// (Re)allocates the peer-visible staging area for the current `host_mailbox` setting and
+    /// reinitializes `Hix2P2pState` + control/flag pages on every rank. Must only be called while all
+    /// collective queues are idle (init, or between synchronous autotune measurements).
+    fn setupStage(self: *TpGroup, switching: bool) !void {
+        const device = self.device;
+        const w = self.world;
+        const max_bytes = self.max_bytes;
+        const stage_bytes = 2 * @as(usize, w) * max_bytes;
+        const total_stage_bytes = stage_bytes + abi.HIX2_AR_FLAG_PAGE;
+
+        if (switching) {
+            for (0..w) |r| device.freeMem(self.stage_bufs[r]);
+        }
+        if (!self.host_mailbox) {
+            allocAndMapStage(device, w, total_stage_bytes, self.p2p_stage_kind, &self.stage_bufs) catch |err| {
+                if (self.p2p_mode != .auto) return err;
+                self.host_mailbox = true;
+                try allocAndMapStage(device, w, total_stage_bytes, .host_pinned, &self.stage_bufs);
+            };
+        } else {
+            try allocAndMapStage(device, w, total_stage_bytes, .host_pinned, &self.stage_bufs);
         }
 
         var peer_stage_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -346,17 +385,141 @@ pub const TpGroup = struct {
         for (0..w) |r| {
             try device.waitSignal(self.queues[r], &self.sigs[r], 5_000_000_000);
         }
-        if (init_opts.log_config and w > 1) {
-            std.debug.print("[P2P] world={d} transport={s} asym_shards={} coded={s} piecewise={s} prio_handoff={}\n", .{
-                w,
-                if (self.host_mailbox) "host_mailbox" else "p2p_bar",
-                self.has_asymmetric_shards,
-                @tagName(coded_mode),
-                @tagName(piecewise_mode),
-                prio_queue_handoff,
+    }
+
+    const AutotuneCand = struct {
+        hmb: bool,
+        coded: policy.CodedMode,
+
+        fn name(c: AutotuneCand) []const u8 {
+            if (c.hmb) return if (c.coded == .off) "host_mailbox/exact" else "host_mailbox/coded_auto";
+            return if (c.coded == .off) "p2p_bar/exact" else "p2p_bar/coded_auto";
+        }
+    };
+
+    fn syncCollectiveQueues(self: *TpGroup) !void {
+        for (0..self.world) |r| {
+            try self.device.submitBarrier(self.queues[r], &.{}, &self.sigs[r]);
+            self.device.flushQueue(self.queues[r]);
+        }
+        for (0..self.world) |r| {
+            try self.device.waitSignal(self.queues[r], &self.sigs[r], 65_000_000_000);
+        }
+        try self.checkAbort();
+    }
+
+    /// Median wall time (ns) of `iters` synchronous-completion f16 all-reduces issued through the same
+    /// async queue path used by serving.
+    fn timeAllReduce(self: *TpGroup, in_vas: []const u64, out_vas: []const u64, elems: usize, warm: u32, iters: u32) !u64 {
+        var samples: [64]u64 = undefined;
+        const n: u32 = @min(iters, @as(u32, samples.len));
+        const w = self.world;
+        var i: u32 = 0;
+        while (i < warm + n) : (i += 1) {
+            const t0 = nowNs();
+            try self.submitAllReduceTyped(in_vas, out_vas, elems, .f16, self.queues[0..w], null, false);
+            try self.syncCollectiveQueues();
+            if (i >= warm) samples[i - warm] = @intCast(nowNs() - t0);
+        }
+        std.mem.sort(u64, samples[0..n], {}, std.sort.asc(u64));
+        return samples[n / 2];
+    }
+
+    fn applyAutotuneCand(self: *TpGroup, c: AutotuneCand) !void {
+        if (c.hmb != self.host_mailbox) {
+            self.host_mailbox = c.hmb;
+            try self.setupStage(true);
+        }
+        self.coded_mode = c.coded;
+    }
+
+    /// Measures candidate (transport, coded) configurations at prefill- and decode-sized payloads and
+    /// keeps the fastest one that does not regress decode-sized latency (see `policy.pickAutotuneCandidate`).
+    /// Candidate 0 is the incumbent default; every candidate is an exact (lossless) reduction.
+    fn autotune(self: *TpGroup, opts: AutotuneOpts, log: bool) !void {
+        const w = self.world;
+        const pf_elems = @min(opts.prefill_elems, self.max_bytes / 2);
+        const dc_elems = @min(opts.decode_elems, pf_elems);
+        if (pf_elems < 65536 or dc_elems == 0) return;
+
+        const start_hmb = self.host_mailbox;
+        var cands: [4]AutotuneCand = undefined;
+        var nc: usize = 0;
+        cands[nc] = .{ .hmb = start_hmb, .coded = .auto };
+        nc += 1;
+        cands[nc] = .{ .hmb = start_hmb, .coded = .off };
+        nc += 1;
+        if (!start_hmb) {
+            cands[nc] = .{ .hmb = true, .coded = .off };
+            nc += 1;
+            cands[nc] = .{ .hmb = true, .coded = .auto };
+            nc += 1;
+        }
+
+        var in_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined;
+        var out_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined;
+        var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var n_alloc: usize = 0;
+        defer for (0..n_alloc) |r| {
+            self.device.freeMem(in_bufs[r]);
+            self.device.freeMem(out_bufs[r]);
+        };
+        const host = try self.allocator.alloc(u16, pf_elems);
+        defer self.allocator.free(host);
+        for (0..w) |r| {
+            // ~N(0,1)-like f16 data (sum of uniforms): coded transports are data dependent, so avoid zeros.
+            var prng = std.Random.DefaultPrng.init(0x9E3779B97F4A7C15 +% @as(u64, r) * 0x100000001B3);
+            const rnd = prng.random();
+            for (host) |*v| {
+                const x: f32 = (rnd.float(f32) + rnd.float(f32) + rnd.float(f32) + rnd.float(f32)) - 2.0;
+                v.* = @bitCast(@as(f16, @floatCast(x * 1.7)));
+            }
+            in_bufs[r] = try self.device.allocMem(@intCast(r), pf_elems * 2, self.mem_kind);
+            out_bufs[r] = self.device.allocMem(@intCast(r), pf_elems * 2, self.mem_kind) catch |err| {
+                self.device.freeMem(in_bufs[r]);
+                return err;
+            };
+            n_alloc += 1;
+            in_vas[r] = in_bufs[r].va;
+            out_vas[r] = out_bufs[r].va;
+            try self.device.copyH2D(in_bufs[r], 0, std.mem.sliceAsBytes(host));
+        }
+
+        var samples: [4]policy.AutotuneSample = undefined;
+        var cand_idx: [4]usize = undefined;
+        var ns: usize = 0;
+        for (cands[0..nc], 0..) |c, ci| {
+            self.applyAutotuneCand(c) catch |err| {
+                if (ci == 0) return err;
+                if (log) std.debug.print("[P2P-AUTOTUNE] {s}: unavailable ({s})\n", .{ c.name(), @errorName(err) });
+                // Stage may be half-set-up after a failed switch: rebuild the incumbent transport.
+                try self.applyAutotuneCand(cands[0]);
+                continue;
+            };
+            if (self.host_mailbox != c.hmb) {
+                if (log) std.debug.print("[P2P-AUTOTUNE] {s}: unavailable (transport fell back)\n", .{c.name()});
+                try self.applyAutotuneCand(cands[0]);
+                continue;
+            }
+            const pf_ns = try self.timeAllReduce(in_vas[0..w], out_vas[0..w], pf_elems, 2, 5);
+            const dc_ns = try self.timeAllReduce(in_vas[0..w], out_vas[0..w], dc_elems, 5, 40);
+            samples[ns] = .{ .prefill_ns = pf_ns, .decode_ns = dc_ns };
+            cand_idx[ns] = ci;
+            ns += 1;
+            if (log) std.debug.print("[P2P-AUTOTUNE] {s}: prefill_payload={d}KiB {d:.2}ms decode_payload={d}KiB {d:.1}us\n", .{
+                c.name(),
+                pf_elems * 2 / 1024,
+                @as(f64, @floatFromInt(pf_ns)) / 1e6,
+                dc_elems * 2 / 1024,
+                @as(f64, @floatFromInt(dc_ns)) / 1e3,
             });
         }
-        return self;
+
+        const pick = policy.pickAutotuneCandidate(samples[0..ns]);
+        const chosen = cands[cand_idx[pick]];
+        try self.applyAutotuneCand(chosen);
+        if (log) std.debug.print("[P2P-AUTOTUNE] selected {s}{s}\n", .{ chosen.name(), if (pick == 0) " (default)" else "" });
     }
 
     pub fn deinit(self: *TpGroup) void {
