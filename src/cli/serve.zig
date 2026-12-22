@@ -3065,9 +3065,9 @@ pub const Qwen4PlacementPlan = struct {
 pub fn resolveQwen4PlacementPlan(in: Qwen4PlacementInput) Qwen4PlacementPlan {
     const full_sc = @max(in.min_probe_scratch, in.target_scratch);
     const FitCheck = struct {
-        fn check(ctx: Qwen4PlacementInput, w_bytes: u64, full_scratch: u64) struct { fits: bool, scratch: u64 } {
+        fn check(ctx: Qwen4PlacementInput, w_bytes: u64, full_scratch: u64) struct { fits: bool, fit_chunk: u32, scratch: u64 } {
             if (w_bytes +| ctx.fixed_overflow_state +| full_scratch <= ctx.avail_vram) {
-                return .{ .fits = true, .scratch = full_scratch };
+                return .{ .fits = true, .fit_chunk = ctx.target_chunk, .scratch = full_scratch };
             }
             if (ctx.explicit_moe_mb == null or ctx.explicit_moe_mb == @as(?usize, 0)) {
                 const rem = ctx.avail_vram -| (w_bytes +| ctx.fixed_overflow_state);
@@ -3082,11 +3082,11 @@ pub fn resolveQwen4PlacementPlan(in: Qwen4PlacementInput) Qwen4PlacementPlan {
                     const min_res_c = @min(fit_c, ctx.target_chunk);
                     const fit_sc = @max(ctx.min_probe_scratch, ctx.base_scratch + @as(u64, min_res_c) * ctx.per_tok_scratch);
                     if (fit_c >= 512 and w_bytes +| ctx.fixed_overflow_state +| fit_sc <= ctx.avail_vram) {
-                        return .{ .fits = true, .scratch = fit_sc };
+                        return .{ .fits = true, .fit_chunk = min_res_c, .scratch = fit_sc };
                     }
                 }
             }
-            return .{ .fits = false, .scratch = full_scratch };
+            return .{ .fits = false, .fit_chunk = 0, .scratch = full_scratch };
         }
     };
 
@@ -3098,11 +3098,12 @@ pub fn resolveQwen4PlacementPlan(in: Qwen4PlacementInput) Qwen4PlacementPlan {
         false
     else blk: {
         if (in.explicit_moe_mb == null) {
-            const base_fit = FitCheck.check(in, in.full_weights_bytes, full_sc).fits;
-            const host_fit = FitCheck.check(in, in.full_weights_bytes -| in.embed_bytes, full_sc).fits;
+            const base_fit = FitCheck.check(in, in.full_weights_bytes, full_sc);
+            const host_fit = FitCheck.check(in, in.full_weights_bytes -| in.embed_bytes, full_sc);
             const host_hc_fit = in.hc_shard_savings_bytes > 0 and
                 FitCheck.check(in, (in.full_weights_bytes -| in.embed_bytes) -| in.hc_shard_savings_bytes, full_sc).fits;
-            if (!base_fit and (host_fit or host_hc_fit)) break :blk true;
+            if (!base_fit.fits and (host_fit.fits or host_hc_fit)) break :blk true;
+            if (host_fit.fits and host_fit.fit_chunk > base_fit.fit_chunk) break :blk true;
         }
         const min_ovh = in.fixed_overflow_state +| in.min_probe_scratch;
         if (in.offloaded_weights_bytes +| min_ovh > in.avail_vram and
