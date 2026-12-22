@@ -96,6 +96,7 @@ pub const PromptTemplate = enum {
     lfm3,
     mistral5,
     muse_glimmer,
+    deepseek41,
 
     pub fn fromAny(tpl: anytype) PromptTemplate {
         return switch (tpl) {
@@ -104,6 +105,7 @@ pub const PromptTemplate = enum {
             .lfm3 => .lfm3,
             .mistral5 => .mistral5,
             .muse_glimmer => .muse_glimmer,
+            .deepseek41 => .deepseek41,
         };
     }
 };
@@ -887,6 +889,7 @@ fn appendPromptBoilerplate(
             .lfm3 => try prompt.appendSlice(allocator, "<|startoftext|><|im_start|>user\n"),
             .mistral5 => try prompt.appendSlice(allocator, "<s>[INST]"),
             .muse_glimmer => try prompt.appendSlice(allocator, "<|begin_of_text|><|start|>user<|message|>"),
+            .deepseek41 => try prompt.appendSlice(allocator, "<｜begin▁of▁sentence｜><｜User｜>"),
         }
     } else {
         switch (template) {
@@ -895,6 +898,7 @@ fn appendPromptBoilerplate(
             .lfm3 => try prompt.appendSlice(allocator, "<|im_end|>\n<|im_start|>assistant\n<think></think>"),
             .mistral5 => try prompt.appendSlice(allocator, "[/INST]"),
             .muse_glimmer => try prompt.appendSlice(allocator, "<|eot|><|start|>assistant to=user<|message|>"),
+            .deepseek41 => try prompt.appendSlice(allocator, "<｜Assistant｜><think>"),
         }
     }
 }
