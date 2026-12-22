@@ -37,7 +37,7 @@ pub const LoadOptions = struct {
     speculator_mode: spec.SpeculatorMode = .auto,
     moe_offload_pct: ?u8 = null,
     moe_pool_slots: ?u32 = null,
-    kv_reserve_bytes: usize = 10 * 1024 * 1024 * 1024,
+    kv_reserve_bytes: usize = 16 * 1024 * 1024 * 1024,
 };
 
 pub const DenseFloatMatrixGpu = struct {
@@ -1090,7 +1090,7 @@ pub fn loadFromDirWithOptions(
                 const fixed_bytes: usize = @as(usize, @intCast(total_vram)) + non_routed_bytes + opts.kv_reserve_bytes + 2 * 1024 * 1024 * 1024;
                 const full_bytes: usize = fixed_bytes + mc.num_hidden_layers * per_moe_layer_bytes;
                 if (full_bytes > vram_budget) {
-                    const default_slots: u32 = @max(mc.n_routed_experts, @as(u32, 1536));
+                    const default_slots: u32 = @max(mc.n_routed_experts, @as(u32, 1280));
                     const est_slots: usize = opts.moe_pool_slots orelse default_slots;
                     const pool_est = est_slots * per_exp_bytes + 64 * 1024;
                     const avail = if (vram_budget > fixed_bytes + pool_est) vram_budget - fixed_bytes - pool_est else 0;
@@ -1102,7 +1102,7 @@ pub fn loadFromDirWithOptions(
         if (resident_moe_layers < mc.num_hidden_layers) {
             const n_offloaded: u32 = mc.num_hidden_layers - resident_moe_layers;
             const total_off_exp: u32 = n_offloaded * mc.n_routed_experts;
-            const default_slots: u32 = @min(@as(u32, 1536), @max(mc.n_routed_experts, total_off_exp));
+            const default_slots: u32 = @min(@as(u32, 1280), @max(mc.n_routed_experts, total_off_exp));
             const pool_slots: u32 = opts.moe_pool_slots orelse default_slots;
             const pool_ptr = try allocator.create(MxfpNvmeExpertPool);
             errdefer allocator.destroy(pool_ptr);
