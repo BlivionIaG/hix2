@@ -1079,7 +1079,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
         .bench => try out.print(
             \\Usage: hix2 bench <suite...> [options]
             \\
-            \\Suites (pass one or more):
+            \\Suites (pass one or more; microbenchmarks are non-qualification, see BENCHMARKING.md):
             \\  attn | decode-l3 | sched | 16k1k | lfm3 | qwen4-kernels | mistral5-kernels | glimmer-kernels | deepseek41 | deepseek41-kernels
             \\
             \\Bench Options (plus hardware/model flags from 'serve'):

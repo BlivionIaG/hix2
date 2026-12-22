@@ -1,4 +1,6 @@
-//! DeepSeek-V4.1-Flash end-to-end prefill & decode timing (`hix2 bench deepseek41 --model D [--prefill-len N] [--iters I]`).
+//! DeepSeek-V4.1-Flash synthetic prefill & decode microbenchmark (`hix2 bench deepseek41 --model D [--prefill-len N] [--iters I]`).
+//! Note: non-qualification microbenchmark using synthetic token IDs and reused KV state;
+//! use live `hix2 serve` + the `BENCHMARKING.md` cold long-context/sustained/concurrent matrix for qualification.
 
 const std = @import("std");
 const hal = @import("../../hal/hal.zig");
@@ -56,7 +58,11 @@ pub fn runBench(
     defer allocator.free(ids);
     for (ids, 0..) |*id, t| id.* = @intCast((t * 7919 + 13) % w.mc.vocab_size);
 
-    try out.print("[dsv41-bench] weights={d:.2} GiB kv={d:.2} GiB scratch={d:.2} GiB ctx={d}\n", .{
+    try out.print(
+        "[dsv41-bench-micro] NON-QUALIFICATION synthetic microbenchmark (synthetic token IDs, reused KV; use live 'hix2 serve' + BENCHMARKING.md 64K-262K matrix for qualification)\n",
+        .{},
+    );
+    try out.print("[dsv41-bench-micro] weights={d:.2} GiB kv={d:.2} GiB scratch={d:.2} GiB ctx={d}\n", .{
         @as(f64, @floatFromInt(w.total_vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
         @as(f64, @floatFromInt(kv.arena.usedBytes())) / (1024.0 * 1024.0 * 1024.0),
         @as(f64, @floatFromInt(rn.scratch_arena.usedBytes())) / (1024.0 * 1024.0 * 1024.0),
@@ -69,8 +75,9 @@ pub fn runBench(
     var last_tok = try rn.forwardStep(&kv, ids[0..w_chunk], 0);
     _ = try rn.forwardStep(&kv, &.{last_tok}, w_chunk);
 
-    // Measured prefill over `tokens`
+    // Measured synthetic prefill loop over `tokens`
     var pf_best: f64 = std.math.inf(f64);
+    var pf_total: f64 = 0.0;
     const n_pf_iters = @max(@as(u32, 1), @min(iters, 3));
     for (0..n_pf_iters) |_| {
         const t0 = std.Io.Timestamp.now(io, .awake);
@@ -80,10 +87,16 @@ pub fn runBench(
             last_tok = try rn.forwardStep(&kv, ids[pos .. pos + c], pos);
             pos += c;
         }
-        pf_best = @min(pf_best, ms(io, t0));
+        const dt = ms(io, t0);
+        pf_best = @min(pf_best, dt);
+        pf_total += dt;
     }
-    try out.print("  prefill {d} tok: {d:.1} ms ({d:.1} tok/s)\n", .{
+    const pf_avg = pf_total / @as(f64, @floatFromInt(n_pf_iters));
+    try out.print("  [microbench] synthetic prefill {d} tok ({d} iters): avg={d:.1} ms ({d:.1} tok/s), best={d:.1} ms ({d:.1} tok/s)\n", .{
         tokens,
+        n_pf_iters,
+        pf_avg,
+        @as(f64, @floatFromInt(tokens)) * 1000.0 / pf_avg,
         pf_best,
         @as(f64, @floatFromInt(tokens)) * 1000.0 / pf_best,
     });
@@ -99,7 +112,7 @@ pub fn runBench(
     }
     const dec_total_ms = ms(io, t_dec0);
     const dec_avg_ms = dec_total_ms / @as(f64, @floatFromInt(n_dec_iters));
-    try out.print("  decode ({d} iters @ ctx {d}): avg={d:.2} ms ({d:.2} tok/s), best={d:.2} ms ({d:.2} tok/s), last_tok={d}\n", .{
+    try out.print("  [microbench] decode ({d} iters @ ctx {d}): avg={d:.2} ms ({d:.2} tok/s), best={d:.2} ms ({d:.2} tok/s), last_tok={d}\n", .{
         n_dec_iters,
         tokens,
         dec_avg_ms,
