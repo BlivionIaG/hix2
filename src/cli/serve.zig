@@ -2353,12 +2353,10 @@ pub fn runModernBertServe(opts: CommonServeOpts, out: anytype) !void {
     var tok = try tokenizer.BpeTokenizer.loadFromFile(opts.allocator, tok_path);
     defer tok.deinit();
 
-    var eng = try modernbert_engine.ModernBertEngine.loadFromDir(opts.allocator, pfp, &tok, .{
-        .num_threads = opts.cpu_threads,
-    });
+    const eng = try modernbert_engine.ModernBertEngine.initFromDir(opts.allocator, opts.io, pfp, opts.cpu_threads);
     defer eng.deinit();
 
-    var handle = ModernBertServeHandle{ .eng = &eng };
+    var handle = ModernBertServeHandle{ .eng = eng };
     try serveHttpWithModel(
         opts,
         &handle,
@@ -3991,4 +3989,6 @@ test {
     std.testing.refAllDecls(qwen4_runner.Qwen4Engine);
     std.testing.refAllDecls(@import("../model/qwen4/mtp.zig"));
     std.testing.refAllDecls(live_autotune);
+    _ = runModernBertServe;
+    std.testing.refAllDecls(modernbert_engine);
 }
