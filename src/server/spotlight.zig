@@ -819,9 +819,13 @@ fn encodeWithSpansOrBytes(
     allocator: std.mem.Allocator,
     tok_opt: ?*const tokenizer_mod.BpeTokenizer,
     text: []const u8,
+    max_tokens_opt: ?usize,
 ) ![]tokenizer_mod.TokenSpan {
     if (tok_opt) |tok| {
-        return try tok.encodeWithSpans(allocator, text, false);
+        return try tok.encodeWithSpansBounded(allocator, text, false, max_tokens_opt);
+    }
+    if (max_tokens_opt) |cap| {
+        if (text.len > cap) return error.SequenceTooLong;
     }
     const byte_spans = try allocator.alloc(tokenizer_mod.TokenSpan, text.len);
     for (text, 0..) |b, bi| {
@@ -903,10 +907,11 @@ pub fn buildSpotlightPromptWithMaxSeqLen(
     try prefix_buf.appendSlice(allocator, req.context_text);
     const ctx_byte_end = prefix_buf.items.len;
 
-    const prefix_spans = try encodeWithSpansOrBytes(allocator, tok_opt, prefix_buf.items);
+    const prefix_max_opt = if (max_seq_len_opt) |cap| (if (cap == 0) @as(usize, 0) else cap - 1) else null;
+    const prefix_spans = try encodeWithSpansOrBytes(allocator, tok_opt, prefix_buf.items, prefix_max_opt);
     defer allocator.free(prefix_spans);
     if (max_seq_len_opt) |cap| {
-        if (prefix_spans.len >= cap) return error.InvalidSpotlightRequest;
+        if (prefix_spans.len >= cap) return error.SequenceTooLong;
     }
 
     const prefix_ids = try allocator.alloc(u32, prefix_spans.len);
@@ -964,11 +969,12 @@ pub fn buildSpotlightPromptWithMaxSeqLen(
             try appendPromptBoilerplate(allocator, &q_buf, template, false);
         }
 
-        const q_spans = try encodeWithSpansOrBytes(allocator, tok_opt, q_buf.items);
+        const q_rem_opt = if (max_seq_len_opt) |cap| (cap -| prefix_ids.len) else null;
+        const q_spans = try encodeWithSpansOrBytes(allocator, tok_opt, q_buf.items, q_rem_opt);
         defer allocator.free(q_spans);
         if (q_spans.len == 0) return error.EmptyQueryTokens;
         if (max_seq_len_opt) |cap| {
-            if (prefix_ids.len + q_spans.len > cap) return error.InvalidSpotlightRequest;
+            if (prefix_ids.len + q_spans.len > cap) return error.SequenceTooLong;
         }
 
         const q_ids = try allocator.alloc(u32, q_spans.len);
@@ -1330,10 +1336,22 @@ test "parseSpotlightRequest parses canonical Stencil schema and enforces constra
     defer legacy_per_head.deinit();
     try std.testing.expect(legacy_per_head.per_head);
 
-    // Oversize context rejected at sequence-length limit before allocating LineSpanMap/queries.
+    // Oversize prefix or probe rejected during bounded tokenization without materializing full spans.
+    var tiny_scratch: [4096]u8 = undefined;
+    var tiny_fba = std.heap.FixedBufferAllocator.init(&tiny_scratch);
     try std.testing.expectError(
-        error.InvalidSpotlightRequest,
-        buildSpotlightPromptWithMaxSeqLen(a, null, &st_per_head, .chatml, 16),
+        error.SequenceTooLong,
+        buildSpotlightPromptWithMaxSeqLen(tiny_fba.allocator(), null, &st_per_head, .chatml, 16),
+    );
+    var big_probe_req = try parseSpotlightRequest(
+        a,
+        "{\"items\":[\"a\"],\"questions\":{\"q\":{\"probe\":\"this_probe_is_longer_than_remaining_budget\"}},\"chat_template\":false}",
+        "m",
+    );
+    defer big_probe_req.deinit();
+    try std.testing.expectError(
+        error.SequenceTooLong,
+        buildSpotlightPromptWithMaxSeqLen(a, null, &big_probe_req, .chatml, 32),
     );
 
     // Probe span excludes both preceding question header and trailing assistant boilerplate.

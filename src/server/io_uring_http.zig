@@ -925,9 +925,9 @@ pub const IoUringHttpServer = struct {
                 self.http_err_400 += 1;
                 self.sendSpotlightError(idx, "400 Bad Request", "invalid_compression", "failed to decompress compressed spotlight payload", req_id_opt);
             },
-            error.InvalidJsonBody, error.InvalidSpotlightRequest, error.EmptyContextTokens, error.EmptyQueryTokens => {
+            error.InvalidJsonBody, error.InvalidSpotlightRequest, error.SequenceTooLong, error.EmptyContextTokens, error.EmptyQueryTokens => {
                 self.http_err_400 += 1;
-                self.sendSpotlightError(idx, "400 Bad Request", "invalid_request", "invalid spotlight request JSON", req_id_opt);
+                self.sendSpotlightError(idx, "400 Bad Request", "invalid_request", "invalid spotlight request JSON or sequence length", req_id_opt);
             },
             error.SpotlightNotSupported => {
                 self.sendSpotlightError(idx, "501 Not Implemented", "spotlight_not_supported", "spotlight scoring is not supported by this model architecture", req_id_opt);

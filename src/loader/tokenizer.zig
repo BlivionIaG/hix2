@@ -523,8 +523,34 @@ pub const BpeTokenizer = struct {
         return try out.toOwnedSlice(allocator);
     }
 
+    const SpanSink = struct {
+        list: std.ArrayList(TokenSpan) = .empty,
+        max_tokens: ?usize = null,
+
+        fn deinit(self: *SpanSink, allocator: std.mem.Allocator) void {
+            self.list.deinit(allocator);
+        }
+
+        fn append(self: *SpanSink, allocator: std.mem.Allocator, span: TokenSpan) !void {
+            if (self.max_tokens) |cap| {
+                if (self.list.items.len >= cap) return error.SequenceTooLong;
+            }
+            try self.list.append(allocator, span);
+        }
+    };
+
     pub fn encodeWithSpans(self: *const BpeTokenizer, allocator: std.mem.Allocator, text: []const u8, add_bos: bool) ![]TokenSpan {
-        var out = std.ArrayList(TokenSpan).empty;
+        return self.encodeWithSpansBounded(allocator, text, add_bos, null);
+    }
+
+    pub fn encodeWithSpansBounded(
+        self: *const BpeTokenizer,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        add_bos: bool,
+        max_tokens: ?usize,
+    ) ![]TokenSpan {
+        var out = SpanSink{ .max_tokens = max_tokens };
         errdefer out.deinit(allocator);
         if (add_bos) {
             if (self.bos_id) |bid| try out.append(allocator, .{ .id = bid, .start = 0, .end = 0 });
@@ -551,7 +577,7 @@ pub const BpeTokenizer = struct {
         if (text.len > span_start) {
             try self.encodeNormalSpan(allocator, text[span_start..], span_start, null, &out);
         }
-        return try out.toOwnedSlice(allocator);
+        return try out.list.toOwnedSlice(allocator);
     }
 
     fn encodeNormalSpan(
@@ -560,7 +586,7 @@ pub const BpeTokenizer = struct {
         span: []const u8,
         base_offset: usize,
         out: ?*std.ArrayList(u32),
-        out_spans: ?*std.ArrayList(TokenSpan),
+        out_spans: ?*SpanSink,
     ) !void {
         if (self.is_tekken) {
             try self.pretokTekken(allocator, span, base_offset, out, out_spans);
@@ -619,7 +645,7 @@ pub const BpeTokenizer = struct {
         text: []const u8,
         base_offset: usize,
         out: ?*std.ArrayList(u32),
-        out_spans: ?*std.ArrayList(TokenSpan),
+        out_spans: ?*SpanSink,
     ) !void {
         var i: usize = 0;
         while (i < text.len) {
@@ -766,7 +792,7 @@ pub const BpeTokenizer = struct {
         text: []const u8,
         base_offset: usize,
         out: ?*std.ArrayList(u32),
-        out_spans: ?*std.ArrayList(TokenSpan),
+        out_spans: ?*SpanSink,
     ) !void {
         var i: usize = 0;
         while (i < text.len) {
@@ -872,7 +898,7 @@ pub const BpeTokenizer = struct {
     fn emitChunkTok(
         allocator: std.mem.Allocator,
         out: ?*std.ArrayList(u32),
-        out_spans: ?*std.ArrayList(TokenSpan),
+        out_spans: ?*SpanSink,
         id: u32,
         start: usize,
         end: usize,
@@ -891,7 +917,7 @@ pub const BpeTokenizer = struct {
         chunk: []const u8,
         chunk_base_offset: usize,
         out: ?*std.ArrayList(u32),
-        out_spans: ?*std.ArrayList(TokenSpan),
+        out_spans: ?*SpanSink,
     ) !void {
         if (chunk.len == 0) return;
         if (chunk.len <= 128) {
@@ -1036,7 +1062,7 @@ pub const BpeTokenizer = struct {
         chunk: []const u8,
         chunk_base_offset: usize,
         out: ?*std.ArrayList(u32),
-        out_spans: ?*std.ArrayList(TokenSpan),
+        out_spans: ?*SpanSink,
     ) !void {
         if (chunk.len == 0) return;
 
@@ -1647,4 +1673,21 @@ test "BpeTokenizer encodeWithSpans covers ByteLevel text contiguously across lin
     }
     try std.testing.expectEqual(@as(u32, @intCast(text.len)), cursor);
     try std.testing.expectEqualStrings("\n", text[spans[3].start..spans[3].end]);
+
+    // Bounded span encoding aborts cleanly before materializing oversized low-merge inputs.
+    var long_buf: [4096]u8 = undefined;
+    for (&long_buf, 0..) |*ch, idx| {
+        ch.* = switch (idx % 4) {
+            0 => 'a',
+            1 => ' ',
+            2 => 'c',
+            else => 'd',
+        };
+    }
+    var scratch: [2048]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&scratch);
+    try std.testing.expectError(
+        error.SequenceTooLong,
+        tok.encodeWithSpansBounded(fba.allocator(), &long_buf, false, 16),
+    );
 }
