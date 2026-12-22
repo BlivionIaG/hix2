@@ -290,11 +290,11 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
 
         var tot: usize = 0;
         tot += m * 4 + 256; // ids
-        tot += m * hc * h * 2 + 256; // res
+        tot += m * hc * h * 4 + 256; // res (f32: avoids FP16 65504 overflow on BOS/outliers)
         tot += m * 24 * 4 * 2 + 512; // gates + prev_gates
         tot += m * 64 * 25 * 4 + 512; // mhc_part
         tot += m * mc.n_routed_experts * 4 * 2 + 512; // router scores + choices
-        tot += m * h * 2 * 4 + 1024; // layer_in, norm_out, delta, shared_out
+        tot += m * h * 4 + m * h * 2 * 3 + 1024; // layer_in (f32), norm_out, delta, shared_out
         tot += m * tk * max_k + 256; // x_i8
         tot += m * tk * 4 + 256; // x_sc
         tot += m * @max(mc.q_lora_rank, @max(inter, sh_inter)) + 256; // x_i8_alt
@@ -323,7 +323,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         const n_hash_cols: usize = (@max(mc.engram_max_ngram_size, 2) - 1) * @max(mc.engram_n_heads, 1);
         tot += m * n_hash_cols * @max(mc.engram_head_dim, 256) * 2 + 256; // engram_emb
         tot += m * (hc + 1) * h * 2 + 256; // engram_kv
-        tot += m * @max(@as(usize, mc.dspark_target_layer_ids_len), 1) * h * 2 + 256; // dspark_taps
+        tot += m * @max(@as(usize, mc.dspark_target_layer_ids_len), 1) * h * 4 + 256; // dspark_taps (f32)
         return tot + 4 * 1024 * 1024;
     }
 
@@ -377,13 +377,13 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         errdefer arena.deinit(device);
 
         const ids_s = try arena.alloc(m * 4, 256);
-        const res_va = (try arena.alloc(m * hc * h * 2, 256)).va;
+        const res_va = (try arena.alloc(m * hc * h * 4, 256)).va;
         const gates_va = (try arena.alloc(m * 24 * 4, 256)).va;
         const prev_gates_va = (try arena.alloc(m * 24 * 4, 256)).va;
         const mhc_part_va = (try arena.alloc(m * 64 * 25 * 4, 256)).va;
         const router_sc_va = (try arena.alloc(m * mc.n_routed_experts * 4, 256)).va;
         const router_ch_va = (try arena.alloc(m * mc.n_routed_experts * 4, 256)).va;
-        const layer_in_va = (try arena.alloc(m * h * 2, 256)).va;
+        const layer_in_va = (try arena.alloc(m * h * 4, 256)).va;
         const norm_out_va = (try arena.alloc(m * h * 2, 256)).va;
         const x_i8_va = (try arena.alloc(m * tk * max_k, 256)).va;
         const x_sc_va = (try arena.alloc(m * tk * 4, 256)).va;
@@ -423,7 +423,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
 
         var dspark_taps_va: u64 = 0;
         if (w.mtp) |*mw| {
-            dspark_taps_va = (try arena.alloc(m * mw.n_taps * h * 2, 256)).va;
+            dspark_taps_va = (try arena.alloc(m * mw.n_taps * h * 4, 256)).va;
         }
 
         var engram_arena: ?VramArena = null;
@@ -739,6 +739,22 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         const r = mat.desc.r_total;
         const k_cols = mat.desc.k_cols;
         if (m_tokens < self.rcfg.prefill_nax_min_m) {
+            if (m_tokens > 1 and m_tokens <= 8) {
+                try self.sub(self.k.v6_gemv_a8_sk16_m8, .{ (r + 15) / 16, 1, 1 }, .{ 512, 1, 1 }, abi.Hix2V5GemvA8Args{
+                    .x_i8_va = x_i8_va,
+                    .x_sc_va = x_sc_va,
+                    .desc_va = mat.desc_va,
+                    .router_ids_va = 0,
+                    .out_va = out_va,
+                    .m_tokens = m_tokens,
+                    .out_stride = r,
+                    .expert_mod = 1,
+                    .x_src_div = 1,
+                    .out_f32 = 0,
+                    .use_slc = 0,
+                });
+                return;
+            }
             try self.sub(self.k.v6_gemv_a8_sk16, .{ (r + 15) / 16, m_tokens, 1 }, .{ 512, 1, 1 }, abi.Hix2V5GemvA8Args{
                 .x_i8_va = x_i8_va,
                 .x_sc_va = x_sc_va,
@@ -918,6 +934,8 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             .hidden = h,
             .stream_count = hc,
             .embed_is_bf16 = @intFromBool(self.w.embed_is_bf16),
+            .out_is_f32 = 1,
+            .pad0 = 0,
         });
 
         var has_prev = false;
@@ -946,10 +964,11 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                         .m_tokens = m_tokens,
                         .hc_mult = hc,
                         .hidden = h,
+                        .res_is_f32 = 1,
                         .rms_eps = eps,
                         .clamp_value = 1e-6,
                         .inv_sqrt_dim = 1.0 / @sqrt(@as(f32, @floatFromInt(h))),
-                        .pad0 = 0,
+                        .pad1 = 0,
                     });
                 }
             }
@@ -963,6 +982,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                         .hidden = h,
                         .tap_idx = @intCast(tap_idx),
                         .n_taps = self.w.mtp.?.n_taps,
+                        .io_flags = 3,
                     });
                 }
             }
@@ -986,6 +1006,8 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 .sinkhorn_iters = mc.hc_sinkhorn_iters,
                 .hc_eps = mc.hc_eps,
                 .rms_eps = eps,
+                .res_is_f32 = 1,
+                .pad0 = 0,
             };
             try self.sub(self.k.mhc_gates_p1, .{ m_tokens, 64, 1 }, .{ 128, 1, 1 }, attn_mhc_args);
             try self.sub(self.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
@@ -996,7 +1018,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 .m_tokens = m_tokens,
                 .hidden = h,
                 .has_prev = @intFromBool(has_prev),
-                .pad0 = 0,
+                .io_flags = 3,
             });
             try self.sub(self.k.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
                 .x_va = self.layer_in_va,
@@ -1007,7 +1029,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 .in_stride = h,
                 .out_stride = h,
                 .w_is_bf16 = @intFromBool(lay.attn_norm_is_bf16),
-                .in_is_f32 = 0,
+                .in_is_f32 = 1,
                 .out_is_f32 = 0,
                 .eps = eps,
             });
@@ -1289,24 +1311,44 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                     const use_cand: u32 = if (mc.candidate_source_layer_id >= 0 and li > @as(usize, @intCast(mc.candidate_source_layer_id))) 1 else 0;
                     const is_cand_src: bool = (mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id)));
 
-                    try self.sub(self.k.indexer_score, .{ max_c_rows, m_tokens, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41IndexerScoreArgs{
-                        .q_idx_va = self.q_idx_va,
-                        .weights_va = self.w_idx_va,
-                        .k_idx_va = kv.index_k_vas[kv_owner],
-                        .cand_mask_va = if (use_cand != 0) kv.cand_mask_va else 0,
-                        .out_scores_va = self.scores_va,
-                        .m_tokens = m_tokens,
-                        .kv_len = max_c_rows,
-                        .max_kv_stride = max_c_rows,
-                        .n_heads = idx_heads,
-                        .head_dim = idx_dim,
-                        .use_cand_mask = use_cand,
-                        .start_pos = start_pos,
-                        .ratio = ratio,
-                        .weight_scale = idx_w_scale,
-                        .pad0 = 0,
-                    });
-                    try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score, .ratio = ratio });
+                    if (m_tokens >= 16 and idx_dim == 128) {
+                        try self.sub(self.k.indexer_score_nax, .{ (max_c_rows + 31) / 32, (m_tokens + 31) / 32, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerScoreArgs{
+                            .q_idx_va = self.q_idx_va,
+                            .weights_va = self.w_idx_va,
+                            .k_idx_va = kv.index_k_vas[kv_owner],
+                            .cand_mask_va = if (use_cand != 0) kv.cand_mask_va else 0,
+                            .out_scores_va = self.scores_va,
+                            .m_tokens = m_tokens,
+                            .kv_len = max_c_rows,
+                            .max_kv_stride = max_c_rows,
+                            .n_heads = idx_heads,
+                            .head_dim = idx_dim,
+                            .use_cand_mask = use_cand,
+                            .start_pos = start_pos,
+                            .ratio = ratio,
+                            .weight_scale = idx_w_scale,
+                            .pad0 = 0,
+                        });
+                    } else {
+                        try self.sub(self.k.indexer_score, .{ max_c_rows, m_tokens, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41IndexerScoreArgs{
+                            .q_idx_va = self.q_idx_va,
+                            .weights_va = self.w_idx_va,
+                            .k_idx_va = kv.index_k_vas[kv_owner],
+                            .cand_mask_va = if (use_cand != 0) kv.cand_mask_va else 0,
+                            .out_scores_va = self.scores_va,
+                            .m_tokens = m_tokens,
+                            .kv_len = max_c_rows,
+                            .max_kv_stride = max_c_rows,
+                            .n_heads = idx_heads,
+                            .head_dim = idx_dim,
+                            .use_cand_mask = use_cand,
+                            .start_pos = start_pos,
+                            .ratio = ratio,
+                            .weight_scale = idx_w_scale,
+                            .pad0 = 0,
+                        });
+                        try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score, .ratio = ratio });
+                    }
 
                     try self.sub(self.k.indexer_topk, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkArgs{
                         .scores_va = self.scores_va,
@@ -1434,6 +1476,8 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 .gates_va = self.gates_va,
                 .m_tokens = m_tokens,
                 .hidden = h,
+                .res_is_f32 = 1,
+                .pad0 = 0,
             });
             try self.sub(self.copy_rows_k, .{ (m_tokens * 48 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
                 .src_va = self.gates_va,
@@ -1457,6 +1501,8 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 .sinkhorn_iters = mc.hc_sinkhorn_iters,
                 .hc_eps = mc.hc_eps,
                 .rms_eps = eps,
+                .res_is_f32 = 1,
+                .pad0 = 0,
             };
             try self.sub(self.k.mhc_gates_p1, .{ m_tokens, 64, 1 }, .{ 128, 1, 1 }, ffn_mhc_args);
             try self.sub(self.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
@@ -1467,7 +1513,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 .m_tokens = m_tokens,
                 .hidden = h,
                 .has_prev = 1,
-                .pad0 = 0,
+                .io_flags = 3,
             });
             try self.sub(self.k.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
                 .x_va = self.layer_in_va,
@@ -1478,7 +1524,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 .in_stride = h,
                 .out_stride = h,
                 .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
-                .in_is_f32 = 0,
+                .in_is_f32 = 1,
                 .out_is_f32 = 0,
                 .eps = eps,
             });
@@ -1685,6 +1731,8 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 .gates_va = self.gates_va,
                 .m_tokens = m_tokens,
                 .hidden = h,
+                .res_is_f32 = 1,
+                .pad0 = 0,
             });
             try self.sub(self.copy_rows_k, .{ (m_tokens * 48 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
                 .src_va = self.gates_va,
@@ -1696,7 +1744,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
 
         // Collapse 4 streams (last token or all verify tokens) + final norm + LM head + greedy argmax
         const n_out: u32 = if (want_all_logits) m_tokens else 1;
-        const out_res_va = if (want_all_logits) self.res_va else self.res_va + @as(u64, m_tokens - 1) * hc * h * 2;
+        const out_res_va = if (want_all_logits) self.res_va else self.res_va + @as(u64, m_tokens - 1) * hc * h * 4;
         const out_pg_va = if (want_all_logits) self.prev_gates_va else self.prev_gates_va + @as(u64, m_tokens - 1) * 24 * 4;
         try self.sub(self.k.mhc_collapse, .{ n_out, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCollapseArgs{
             .res_va = out_res_va,
@@ -1708,9 +1756,10 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             .has_prev = @intFromBool(has_prev),
             .w_is_bf16 = @intFromBool(self.w.norm_is_bf16),
             .rms_eps = eps,
-            .pad0 = 0,
+            .res_is_f32 = 1,
         });
-        try self.sub(self.k.dense_bf16_gemv, .{ (mc.vocab_size + 3) / 4, n_out, 1 }, .{ 128, 1, 1 }, Hix2Ds41Bf16GemvArgs{
+        const lm_batched = (n_out > 1 and n_out <= 8);
+        try self.sub(self.k.dense_bf16_gemv, .{ (mc.vocab_size + 3) / 4, if (lm_batched) 1 else n_out, 1 }, .{ 128, 1, 1 }, Hix2Ds41Bf16GemvArgs{
             .x_va = self.hidden_last_va,
             .w_va = self.w.head_va,
             .out_va = self.logits_s.va,
@@ -1719,6 +1768,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
             .k_cols = h,
             .w_is_bf16 = @intFromBool(self.w.head_is_bf16),
             .out_f32 = 1,
+            .pad0 = if (lm_batched) 1 else 0,
         });
         try self.sub(self.argmax_k, .{ n_out, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ArgmaxArgs{
             .logits_va = self.logits_s.va,

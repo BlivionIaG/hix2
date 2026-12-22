@@ -14,11 +14,13 @@ extern "C" {
 struct Hix2Ds41EmbedArgs {
     uint64_t ids_va;       /* uint32_t[m_tokens] */
     uint64_t embed_va;     /* uint16_t[vocab, hidden] (f16 or bf16) */
-    uint64_t out_va;       /* uint16_t[m_tokens, stream_count, hidden] (f16) */
+    uint64_t out_va;       /* uint16_t/float[m_tokens, stream_count, hidden] */
     uint32_t m_tokens;
     uint32_t hidden;
     uint32_t stream_count; /* 1 or 4 (broadcasts token embedding to all streams) */
     uint32_t embed_is_bf16;
+    uint32_t out_is_f32;
+    uint32_t pad0;
 };
 
 struct Hix2Ds41RmsNormArgs {
@@ -36,7 +38,7 @@ struct Hix2Ds41RmsNormArgs {
 };
 
 struct Hix2Ds41MhcGatesArgs {
-    uint64_t res_va;       /* uint16_t[m_tokens, 4, hidden] (f16) */
+    uint64_t res_va;       /* f16 or f32[m_tokens, 4, hidden] */
     uint64_t fn_va;        /* float[24, 4 * hidden] */
     uint64_t base_va;      /* float[24] */
     uint64_t scale_va;     /* float[3] */
@@ -44,31 +46,33 @@ struct Hix2Ds41MhcGatesArgs {
     uint32_t m_tokens;
     uint32_t hidden;
     uint32_t sinkhorn_iters;
-    uint32_t pad0;
+    uint32_t res_is_f32;
     float hc_eps;
     float rms_eps;
 };
 
 struct Hix2Ds41MhcPreMixArgs {
-    uint64_t res_va;        /* uint16_t[m_tokens, 4, hidden] (f16) */
+    uint64_t res_va;        /* f16 or f32[m_tokens, 4, hidden] */
     uint64_t prev_gates_va; /* float[m_tokens, 24] or 0 (uses stream 0) */
-    uint64_t out_va;        /* uint16_t[m_tokens, hidden] (f16) */
+    uint64_t out_va;        /* f16 or f32[m_tokens, hidden] */
     uint32_t m_tokens;
     uint32_t hidden;
     uint32_t has_prev;
-    uint32_t pad0;
+    uint32_t io_flags;      /* bit0: res_is_f32, bit1: out_is_f32 */
 };
 
 struct Hix2Ds41MhcCombineArgs {
-    uint64_t res_va;   /* uint16_t[m_tokens, 4, hidden] updated in-place */
+    uint64_t res_va;   /* f16 or f32[m_tokens, 4, hidden] updated in-place */
     uint64_t delta_va; /* uint16_t[m_tokens, hidden] (f16) */
     uint64_t gates_va; /* float[m_tokens, 24] */
     uint32_t m_tokens;
     uint32_t hidden;
+    uint32_t res_is_f32;
+    uint32_t pad0;
 };
 
 struct Hix2Ds41MhcCollapseArgs {
-    uint64_t res_va;        /* uint16_t[m_tokens, 4, hidden] */
+    uint64_t res_va;        /* f16 or f32[m_tokens, 4, hidden] */
     uint64_t prev_gates_va; /* float[m_tokens, 24] or 0 */
     uint64_t norm_w_va;     /* uint16_t[hidden] (f16 or bf16) or 0 */
     uint64_t out_va;        /* uint16_t[m_tokens, hidden] */
@@ -77,7 +81,7 @@ struct Hix2Ds41MhcCollapseArgs {
     uint32_t has_prev;
     uint32_t w_is_bf16;
     float rms_eps;
-    uint32_t pad0;
+    uint32_t res_is_f32;
 };
 
 struct Hix2Ds41RopeArgs {
@@ -249,7 +253,7 @@ struct Hix2Ds41StridedCopy2dArgs {
 };
 
 struct Hix2Ds41MhcGatesSplitArgs {
-    uint64_t res_va;       /* uint16_t[m_tokens, 4, hidden] (f16) */
+    uint64_t res_va;       /* f16 or f32[m_tokens, 4, hidden] */
     uint64_t fn_va;        /* float[24, 4 * hidden] */
     uint64_t base_va;      /* float[24] */
     uint64_t scale_va;     /* float[3] */
@@ -261,6 +265,8 @@ struct Hix2Ds41MhcGatesSplitArgs {
     uint32_t sinkhorn_iters;
     float hc_eps;
     float rms_eps;
+    uint32_t res_is_f32;
+    uint32_t pad0;
 };
 
 struct Hix2Ds41RouterSplitArgs {
@@ -294,14 +300,14 @@ struct Hix2Ds41EngramDequantArgs {
 };
 
 struct Hix2Ds41EngramGateArgs {
-    uint64_t res_va;        /* uint16_t[m_tokens, hc_mult, hidden] f16 in-place */
+    uint64_t res_va;        /* f16 or f32[m_tokens, hc_mult, hidden] in-place */
     uint64_t kv_va;         /* uint16_t[m_tokens, (hc_mult + 1) * hidden] f16 */
     uint64_t qk_weight_va;  /* float[hc_mult, hidden] (q_weight * k_weight) */
     uint64_t token_mask_va; /* uint8_t[m_tokens] or 0 */
     uint32_t m_tokens;
     uint32_t hidden;        /* 5120 */
     uint32_t hc_mult;       /* 4 */
-    uint32_t pad0;
+    uint32_t res_is_f32;
     float rms_eps;          /* 1e-20 */
     float clamp_value;      /* 1e-6 */
     float inv_sqrt_dim;     /* 1 / sqrt(hidden) */
@@ -309,13 +315,22 @@ struct Hix2Ds41EngramGateArgs {
 };
 
 struct Hix2Ds41DsparkTapsArgs {
-    uint64_t res_va;   /* uint16_t[m_tokens, hc_mult, hidden] f16 */
-    uint64_t out_va;   /* uint16_t[m_tokens, n_taps * hidden] f16 */
+    uint64_t res_va;   /* f16 or f32[m_tokens, hc_mult, hidden] */
+    uint64_t out_va;   /* f16 or f32[m_tokens, n_taps * hidden] */
     uint32_t m_tokens;
     uint32_t hidden;   /* 5120 */
     uint32_t hc_mult;  /* 4 */
     uint32_t n_taps;   /* 3 */
     uint32_t tap_idx;  /* 0 .. n_taps - 1 */
+    uint32_t io_flags; /* bit0: res_is_f32, bit1: out_is_f32 */
+};
+
+struct Hix2Ds41SafeScaleF32ToF16Args {
+    uint64_t src_va;      /* float[m_tokens, row_elems] */
+    uint64_t dst_va;      /* uint16_t[m_tokens, row_elems] f16 */
+    uint32_t m_tokens;
+    uint32_t row_elems;
+    float max_abs_target; /* e.g. 16384.0f */
     uint32_t pad0;
 };
 
@@ -384,11 +399,11 @@ struct Hix2Ds41MxfpMoeSortArgs {
 #endif
 
 #if !defined(__METAL_VERSION__) && defined(__cplusplus)
-static_assert(sizeof(struct Hix2Ds41EmbedArgs) == 40, "Hix2Ds41EmbedArgs size");
+static_assert(sizeof(struct Hix2Ds41EmbedArgs) == 48, "Hix2Ds41EmbedArgs size");
 static_assert(sizeof(struct Hix2Ds41RmsNormArgs) == 56, "Hix2Ds41RmsNormArgs size");
 static_assert(sizeof(struct Hix2Ds41MhcGatesArgs) == 64, "Hix2Ds41MhcGatesArgs size");
 static_assert(sizeof(struct Hix2Ds41MhcPreMixArgs) == 40, "Hix2Ds41MhcPreMixArgs size");
-static_assert(sizeof(struct Hix2Ds41MhcCombineArgs) == 32, "Hix2Ds41MhcCombineArgs size");
+static_assert(sizeof(struct Hix2Ds41MhcCombineArgs) == 40, "Hix2Ds41MhcCombineArgs size");
 static_assert(sizeof(struct Hix2Ds41MhcCollapseArgs) == 56, "Hix2Ds41MhcCollapseArgs size");
 static_assert(sizeof(struct Hix2Ds41RopeArgs) == 64, "Hix2Ds41RopeArgs size");
 static_assert(sizeof(struct Hix2Ds41KvWindowStoreArgs) == 32, "Hix2Ds41KvWindowStoreArgs size");
@@ -401,11 +416,12 @@ static_assert(sizeof(struct Hix2Ds41ClampedSwigluArgs) == 48, "Hix2Ds41ClampedSw
 static_assert(sizeof(struct Hix2Ds41MoeAccumArgs) == 48, "Hix2Ds41MoeAccumArgs size");
 static_assert(sizeof(struct Hix2Ds41MoeBucketArgs) == 40, "Hix2Ds41MoeBucketArgs size");
 static_assert(sizeof(struct Hix2Ds41StridedCopy2dArgs) == 32, "Hix2Ds41StridedCopy2dArgs size");
-static_assert(sizeof(struct Hix2Ds41MhcGatesSplitArgs) == 72, "Hix2Ds41MhcGatesSplitArgs size");
+static_assert(sizeof(struct Hix2Ds41MhcGatesSplitArgs) == 80, "Hix2Ds41MhcGatesSplitArgs size");
 static_assert(sizeof(struct Hix2Ds41RouterSplitArgs) == 88, "Hix2Ds41RouterSplitArgs size");
 static_assert(sizeof(struct Hix2Ds41EngramDequantArgs) == 48, "Hix2Ds41EngramDequantArgs size");
 static_assert(sizeof(struct Hix2Ds41EngramGateArgs) == 64, "Hix2Ds41EngramGateArgs size");
 static_assert(sizeof(struct Hix2Ds41DsparkTapsArgs) == 40, "Hix2Ds41DsparkTapsArgs size");
+static_assert(sizeof(struct Hix2Ds41SafeScaleF32ToF16Args) == 32, "Hix2Ds41SafeScaleF32ToF16Args size");
 static_assert(sizeof(struct Hix2Ds41DsparkKvCommitArgs) == 32, "Hix2Ds41DsparkKvCommitArgs size");
 static_assert(sizeof(struct Hix2Ds41DsparkSparseAttnArgs) == 64, "Hix2Ds41DsparkSparseAttnArgs size");
 static_assert(sizeof(struct Hix2Ds41DsparkMarkovArgs) == 56, "Hix2Ds41DsparkMarkovArgs size");

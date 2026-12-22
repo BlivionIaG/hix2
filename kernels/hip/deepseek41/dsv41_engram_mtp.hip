@@ -60,7 +60,9 @@ void hix2_ds41_engram_gate_add(Hix2Ds41EngramGateArgs a) {
     const uint32_t lane = tid & 31u;
     const uint32_t kv_stride = (a.hc_mult + 1u) * a.hidden;
 
-    G_PTR(uint16_t) res_row = reinterpret_cast<G_PTR(uint16_t)>(a.res_va) +
+    G_PTR(uint16_t) res16 = reinterpret_cast<G_PTR(uint16_t)>(a.res_va) +
+        (static_cast<uint64_t>(m) * a.hc_mult + c) * a.hidden;
+    G_PTR(float) res32 = reinterpret_cast<G_PTR(float)>(a.res_va) +
         (static_cast<uint64_t>(m) * a.hc_mult + c) * a.hidden;
     G_CPTR(uint16_t) key_row = reinterpret_cast<G_CPTR(uint16_t)>(a.kv_va) +
         static_cast<uint64_t>(m) * kv_stride + static_cast<uint64_t>(c) * a.hidden;
@@ -77,7 +79,7 @@ void hix2_ds41_engram_gate_add(Hix2Ds41EngramGateArgs a) {
         float k_sq = 0.0f;
         float dot = 0.0f;
         for (uint32_t d = tid; d < a.hidden; d += 256u) {
-            const float hv = hix2_h_bits2f(res_row[d]);
+            const float hv = (a.res_is_f32 != 0u) ? res32[d] : hix2_h_bits2f(res16[d]);
             const float kv = hix2_h_bits2f(key_row[d]);
             const float wv = qkw[d];
             h_sq = fmaf(hv, hv, h_sq);
@@ -116,9 +118,11 @@ void hix2_ds41_engram_gate_add(Hix2Ds41EngramGateArgs a) {
     const float gate = s_gate;
     if (gate == 0.0f) return;
     for (uint32_t d = tid; d < a.hidden; d += 256u) {
-        const float hv = hix2_h_bits2f(res_row[d]);
+        const float hv = (a.res_is_f32 != 0u) ? res32[d] : hix2_h_bits2f(res16[d]);
         const float vv = hix2_h_bits2f(val_row[d]);
-        res_row[d] = hix2_f2h_bits(fmaf(gate, vv, hv));
+        const float outv = fmaf(gate, vv, hv);
+        if (a.res_is_f32 != 0u) res32[d] = outv;
+        else res16[d] = hix2_f2h_bits(outv);
     }
 }
 
@@ -129,16 +133,27 @@ void hix2_ds41_dspark_concat_taps(Hix2Ds41DsparkTapsArgs a) {
     const uint32_t m = static_cast<uint32_t>(blockIdx.x);
     const uint32_t d = static_cast<uint32_t>(blockIdx.y) * 256u + static_cast<uint32_t>(threadIdx.x);
     if (m >= a.m_tokens || d >= a.hidden) return;
-    G_CPTR(uint16_t) res = reinterpret_cast<G_CPTR(uint16_t)>(a.res_va) +
+    const bool res_f32 = (a.io_flags & 1u) != 0u;
+    const bool out_f32 = (a.io_flags & 2u) != 0u;
+    G_CPTR(uint16_t) res16 = reinterpret_cast<G_CPTR(uint16_t)>(a.res_va) +
+        static_cast<uint64_t>(m) * a.hc_mult * a.hidden;
+    G_CPTR(float) res32 = reinterpret_cast<G_CPTR(float)>(a.res_va) +
         static_cast<uint64_t>(m) * a.hc_mult * a.hidden;
     float sum = 0.0f;
     for (uint32_t c = 0u; c < a.hc_mult; ++c) {
-        sum += hix2_h_bits2f(res[static_cast<uint64_t>(c) * a.hidden + d]);
+        const uint64_t off = static_cast<uint64_t>(c) * a.hidden + d;
+        sum += res_f32 ? res32[off] : hix2_h_bits2f(res16[off]);
     }
     const float avg = sum / static_cast<float>(a.hc_mult);
-    G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(a.out_va) +
-        (static_cast<uint64_t>(m) * a.n_taps + a.tap_idx) * a.hidden;
-    out[d] = hix2_f2h_bits(avg);
+    if (out_f32) {
+        G_PTR(float) out32 = reinterpret_cast<G_PTR(float)>(a.out_va) +
+            (static_cast<uint64_t>(m) * a.n_taps + a.tap_idx) * a.hidden;
+        out32[d] = avg;
+    } else {
+        G_PTR(uint16_t) out16 = reinterpret_cast<G_PTR(uint16_t)>(a.out_va) +
+            (static_cast<uint64_t>(m) * a.n_taps + a.tap_idx) * a.hidden;
+        out16[d] = hix2_f2h_bits(avg);
+    }
 }
 
 // 4. Commit main_kv into DSpark SWA ring window_va[window_cap, head_dim]
@@ -388,5 +403,39 @@ void hix2_ds41_mxfp_moe_sort(Hix2Ds41MxfpMoeSortArgs a) {
         const uint32_t eid = static_cast<uint32_t>(eids[p]) % a.n_experts;
         const uint32_t slot = atomicAdd(&s_pos[eid], 1u);
         sorted_ids[s_start[eid] + slot] = static_cast<int32_t>(p);
+    }
+}
+
+// 9. Per-row safe f32 -> f16 scaling before pure-linear + RMSNorm.
+// Grid: (m_tokens, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_safe_scale_f32_to_f16(Hix2Ds41SafeScaleF32ToF16Args a) {
+    const uint32_t m = static_cast<uint32_t>(blockIdx.x);
+    if (m >= a.m_tokens) return;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    G_CPTR(float) src = reinterpret_cast<G_CPTR(float)>(a.src_va) + static_cast<uint64_t>(m) * a.row_elems;
+    G_PTR(uint16_t) dst = reinterpret_cast<G_PTR(uint16_t)>(a.dst_va) + static_cast<uint64_t>(m) * a.row_elems;
+
+    float local_max = 0.0f;
+    for (uint32_t d = tid; d < a.row_elems; d += 256u) {
+        local_max = fmaxf(local_max, fabsf(src[d]));
+    }
+    const float wmax = hix2_wave_max_f32(local_max);
+    __shared__ float s_max[8];
+    if (lane == 0u) s_max[wave] = wmax;
+    __syncthreads();
+    if (tid == 0u) {
+        float rmax = 0.0f;
+        for (uint32_t w = 0u; w < 8u; ++w) rmax = fmaxf(rmax, s_max[w]);
+        s_max[0] = (rmax > a.max_abs_target) ? (a.max_abs_target / rmax) : 1.0f;
+    }
+    __syncthreads();
+
+    const float sc = s_max[0];
+    for (uint32_t d = tid; d < a.row_elems; d += 256u) {
+        dst[d] = hix2_f2h_bits(src[d] * sc);
     }
 }

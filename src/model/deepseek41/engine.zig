@@ -529,7 +529,6 @@ pub const DeepSeek41Engine = struct {
                                 n_acc = vr.n_accepted;
                                 tail_tok = vr.bonus_or_fix_tok;
                             }
-
                             sl.spec_sched.observe(@intCast(n_acc), @intCast(eff_k));
                             self.total_mtp_drafted += eff_k;
                             self.total_mtp_accepted += n_acc;

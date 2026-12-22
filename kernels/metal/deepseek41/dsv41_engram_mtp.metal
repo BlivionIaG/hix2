@@ -59,7 +59,9 @@ kernel void hix2_ds41_engram_gate_add(
     const uint32_t lane = tid & 31u;
     const uint32_t kv_stride = (a.hc_mult + 1u) * a.hidden;
 
-    device uint16_t* res_row = reinterpret_cast<device uint16_t*>(a.res_va) +
+    device uint16_t* res16 = reinterpret_cast<device uint16_t*>(a.res_va) +
+        (uint64_t(m) * a.hc_mult + c) * a.hidden;
+    device float* res32 = reinterpret_cast<device float*>(a.res_va) +
         (uint64_t(m) * a.hc_mult + c) * a.hidden;
     device const uint16_t* key_row = reinterpret_cast<device const uint16_t*>(a.kv_va) +
         uint64_t(m) * kv_stride + uint64_t(c) * a.hidden;
@@ -76,7 +78,7 @@ kernel void hix2_ds41_engram_gate_add(
         float k_sq = 0.0f;
         float dot = 0.0f;
         for (uint32_t d = tid; d < a.hidden; d += 256u) {
-            const float hv = hix2_h_bits2f(res_row[d]);
+            const float hv = (a.res_is_f32 != 0u) ? res32[d] : hix2_h_bits2f(res16[d]);
             const float kv = hix2_h_bits2f(key_row[d]);
             const float wv = qkw[d];
             h_sq = fma(hv, hv, h_sq);
@@ -112,9 +114,11 @@ kernel void hix2_ds41_engram_gate_add(
     const float gate = s_red[0][3];
     if (gate == 0.0f) return;
     for (uint32_t d = tid; d < a.hidden; d += 256u) {
-        const float hv = hix2_h_bits2f(res_row[d]);
+        const float hv = (a.res_is_f32 != 0u) ? res32[d] : hix2_h_bits2f(res16[d]);
         const float vv = hix2_h_bits2f(val_row[d]);
-        res_row[d] = hix2_f2h_bits(fma(gate, vv, hv));
+        const float outv = fma(gate, vv, hv);
+        if (a.res_is_f32 != 0u) res32[d] = outv;
+        else res16[d] = hix2_f2h_bits(outv);
     }
 }
 
@@ -127,16 +131,27 @@ kernel void hix2_ds41_dspark_concat_taps(
     const uint32_t m = gid.x;
     const uint32_t d = gid.y * 256u + lid.x;
     if (m >= a.m_tokens || d >= a.hidden) return;
-    device const uint16_t* res = reinterpret_cast<device const uint16_t*>(a.res_va) +
+    const bool res_f32 = (a.io_flags & 1u) != 0u;
+    const bool out_f32 = (a.io_flags & 2u) != 0u;
+    device const uint16_t* res16 = reinterpret_cast<device const uint16_t*>(a.res_va) +
+        uint64_t(m) * a.hc_mult * a.hidden;
+    device const float* res32 = reinterpret_cast<device const float*>(a.res_va) +
         uint64_t(m) * a.hc_mult * a.hidden;
     float sum = 0.0f;
     for (uint32_t c = 0u; c < a.hc_mult; ++c) {
-        sum += hix2_h_bits2f(res[uint64_t(c) * a.hidden + d]);
+        const uint64_t off = uint64_t(c) * a.hidden + d;
+        sum += res_f32 ? res32[off] : hix2_h_bits2f(res16[off]);
     }
     const float avg = sum / float(a.hc_mult);
-    device uint16_t* out = reinterpret_cast<device uint16_t*>(a.out_va) +
-        (uint64_t(m) * a.n_taps + a.tap_idx) * a.hidden;
-    out[d] = hix2_f2h_bits(avg);
+    if (out_f32) {
+        device float* out32 = reinterpret_cast<device float*>(a.out_va) +
+            (uint64_t(m) * a.n_taps + a.tap_idx) * a.hidden;
+        out32[d] = avg;
+    } else {
+        device uint16_t* out16 = reinterpret_cast<device uint16_t*>(a.out_va) +
+            (uint64_t(m) * a.n_taps + a.tap_idx) * a.hidden;
+        out16[d] = hix2_f2h_bits(avg);
+    }
 }
 
 // 4. Commit main_kv into DSpark SWA ring window_va[window_cap, head_dim]
@@ -373,5 +388,42 @@ kernel void hix2_ds41_mxfp_moe_sort(
         const uint32_t eid = static_cast<uint32_t>(eids[p]) % a.n_experts;
         const uint32_t slot = atomic_fetch_add_explicit(&s_pos[eid], 1u, memory_order_relaxed);
         sorted_ids[s_start[eid] + slot] = int32_t(p);
+    }
+}
+
+// 9. Per-row safe f32 -> f16 scaling (preserves exact values when max_abs <= max_abs_target;
+//    scales down uniformly before pure-linear + RMSNorm when residual channels > 65504).
+// Grid: (m_tokens, 1, 1), Block: (256, 1, 1)
+kernel void hix2_ds41_safe_scale_f32_to_f16(
+    constant Hix2Ds41SafeScaleF32ToF16Args& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t m = gid.x;
+    if (m >= a.m_tokens) return;
+    const uint32_t tid = lid.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    device const float* src = reinterpret_cast<device const float*>(a.src_va) + uint64_t(m) * a.row_elems;
+    device uint16_t* dst = reinterpret_cast<device uint16_t*>(a.dst_va) + uint64_t(m) * a.row_elems;
+
+    float local_max = 0.0f;
+    for (uint32_t d = tid; d < a.row_elems; d += 256u) {
+        local_max = fmax(local_max, fabs(src[d]));
+    }
+    const float wmax = simd_max(local_max);
+    threadgroup float s_max[8];
+    if (lane == 0u) s_max[wave] = wmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float rmax = 0.0f;
+        for (uint32_t w = 0u; w < 8u; ++w) rmax = fmax(rmax, s_max[w]);
+        s_max[0] = (rmax > a.max_abs_target) ? (a.max_abs_target / rmax) : 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float sc = s_max[0];
+    for (uint32_t d = tid; d < a.row_elems; d += 256u) {
+        dst[d] = hix2_f2h_bits(src[d] * sc);
     }
 }

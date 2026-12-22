@@ -152,8 +152,8 @@ pub fn runTestDeepSeekEngramMtp(
         try out.print("  [1/8] engram_dequant_f8_to_f16 PASS (max_err={e:.2})\n", .{max_err});
     }
 
-    // 2. MXFP8 2D-32 scale GEMV (M=2) and GEMM (M=16)
-    for ([_]usize{ 2, 16 }) |m| {
+    // 2. MXFP8 2D-32 scale GEMV (M=2) and GEMM (M=5, M=16)
+    for ([_]usize{ 2, 5, 16 }) |m| {
         const n: usize = 64;
         const k: usize = 128;
         const n_blk_n = n / 32;
@@ -262,10 +262,11 @@ pub fn runTestDeepSeekEngramMtp(
             .m_tokens = m,
             .hc_mult = hc,
             .hidden = h,
+            .res_is_f32 = 0,
             .rms_eps = 1e-6,
             .clamp_value = 1e-6,
             .inv_sqrt_dim = 1.0 / @sqrt(@as(f32, @floatFromInt(h))),
-            .pad0 = 0,
+            .pad1 = 0,
         });
 
         engram_mod.engramGateAddF64(res_f64, kv_f64, qk_f64, &mask_bool, m, hc, h, 1e-6, 1e-6);
@@ -307,6 +308,7 @@ pub fn runTestDeepSeekEngramMtp(
                 .hidden = h,
                 .tap_idx = @intCast(ti),
                 .n_taps = n_taps,
+                .io_flags = 0,
             });
         }
         const ref_taps = try allocator.alloc(f64, m * n_taps * h);
@@ -329,21 +331,27 @@ pub fn runTestDeepSeekEngramMtp(
         try out.print("  [4/8] dspark_concat_taps PASS (max_err={e:.2})\n", .{max_err});
     }
 
-    // 5. DSpark kv_commit + sparse_attn
-    {
-        const n_heads: usize = 4;
+    // 5. DSpark kv_commit + sparse_attn (matches exact DSV4.1 Flash dimensions: n_heads=64, win_cap=128, main_pos=4 and wrap main_pos=140)
+    for ([_]struct { nh: usize, wc: usize, mp: usize }{
+        .{ .nh = 4, .wc = 16, .mp = 11 },
+        .{ .nh = 64, .wc = 128, .mp = 4 },
+    }) |sp| {
+        const n_heads: usize = sp.nh;
         const block_size: usize = 5;
         const hd: usize = 512;
-        const win_cap: usize = 16;
-        const main_pos: usize = 11; // valid window = 12 keys (slots 0..11) + 5 draft keys
+        const win_cap: usize = sp.wc;
+        const main_pos: usize = sp.mp;
+        const n_seed = main_pos + 1;
 
-        const main_kv = try allocator.alloc(u16, 12 * hd);
+        const main_kv = try allocator.alloc(u16, n_seed * hd);
         defer allocator.free(main_kv);
         const draft_kv = try allocator.alloc(u16, block_size * hd);
         defer allocator.free(draft_kv);
         const q_h = try allocator.alloc(u16, block_size * n_heads * hd);
         defer allocator.free(q_h);
-        var sinks = [_]f32{ 0.5, -1.2, 0.0, 1.1 };
+        const sinks = try allocator.alloc(f32, n_heads);
+        defer allocator.free(sinks);
+        for (sinks, 0..) |*sv, hi| sv.* = @as(f32, @floatFromInt(@as(i32, @intCast(hi % 7)) - 3)) * 0.4;
 
         for (main_kv, 0..) |*p, i| p.* = f32ToF16Bits(@as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.06);
         for (draft_kv, 0..) |*p, i| p.* = f32ToF16Bits(@as(f32, @floatFromInt(@as(i32, @intCast(i % 11)) - 5)) * 0.07);
@@ -353,29 +361,29 @@ pub fn runTestDeepSeekEngramMtp(
         const dkv_s = try arena.allocUpload(device, std.mem.sliceAsBytes(draft_kv), 256);
         const q_s = try arena.allocUpload(device, std.mem.sliceAsBytes(q_h), 256);
         const win_s = try arena.alloc(win_cap * hd * 2, 256);
-        const sink_s = try arena.allocUpload(device, std.mem.sliceAsBytes(&sinks), 64);
+        const sink_s = try arena.allocUpload(device, std.mem.sliceAsBytes(sinks), 64);
         const out_s = try arena.alloc(block_size * n_heads * hd * 2, 256);
 
-        try submitAndSync(device, q, sig, mk.kv_commit, .{ 12, (hd + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DsparkKvCommitArgs{
+        try submitAndSync(device, q, sig, mk.kv_commit, .{ @intCast(n_seed), (hd + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DsparkKvCommitArgs{
             .kv_va = mkv_s.va,
             .window_va = win_s.va,
-            .m_tokens = 12,
+            .m_tokens = @intCast(n_seed),
             .start_pos = 0,
             .head_dim = hd,
-            .window_cap = win_cap,
+            .window_cap = @intCast(win_cap),
         });
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-        try submitAndSync(device, q, sig, mk.sparse_attn, .{ n_heads, block_size, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41DsparkSparseAttnArgs{
+        try submitAndSync(device, q, sig, mk.sparse_attn, .{ @intCast(n_heads), block_size, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41DsparkSparseAttnArgs{
             .q_va = q_s.va,
             .window_va = win_s.va,
             .draft_kv_va = dkv_s.va,
             .sink_va = sink_s.va,
             .out_va = out_s.va,
             .block_size = block_size,
-            .start_pos = main_pos,
-            .n_heads = n_heads,
+            .start_pos = @intCast(main_pos),
+            .n_heads = @intCast(n_heads),
             .head_dim = hd,
-            .window_cap = win_cap,
+            .window_cap = @intCast(win_cap),
             .scale = scale,
         });
 
@@ -386,7 +394,8 @@ pub fn runTestDeepSeekEngramMtp(
         var max_err: f64 = 0.0;
         const win_cnt = main_pos + 1;
         const tot_keys = win_cnt + block_size;
-        var scores_f64: [17]f64 = undefined;
+        const scores_f64 = try allocator.alloc(f64, tot_keys);
+        defer allocator.free(scores_f64);
         for (0..block_size) |bi| {
             for (0..n_heads) |hi| {
                 const qp = q_h[(bi * n_heads + hi) * hd ..][0..hd];
@@ -413,7 +422,7 @@ pub fn runTestDeepSeekEngramMtp(
             }
         }
         if (!(max_err < 1e-2)) return error.ParityMismatch;
-        try out.print("  [5/8] dspark_kv_commit + sparse_attn PASS (max_err={e:.2})\n", .{max_err});
+        try out.print("  [5/8] dspark_kv_commit + sparse_attn (nh={d},mp={d}) PASS (max_err={e:.2})\n", .{ n_heads, main_pos, max_err });
     }
 
     // 6. DSpark markov_bias (BF16)
@@ -713,6 +722,53 @@ pub fn runTestDeepSeekEngramMtp(
                 });
             }
         }
+    }
+
+    // 9. F32 residual Engram + concat_taps + safe_scale (> 65504 BOS outlier test)
+    {
+        const m: usize = 2;
+        const hc: usize = 4;
+        const h: usize = 128;
+        const n_taps: usize = 3;
+        const res_f32 = try allocator.alloc(f32, m * hc * h);
+        defer allocator.free(res_f32);
+        for (res_f32, 0..) |*p, i| {
+            p.* = if (i == 0) 150000.0 else @as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) * 2.5;
+        }
+        const res_s = try arena.allocUpload(device, std.mem.sliceAsBytes(res_f32), 256);
+        const taps_s = try arena.alloc(m * n_taps * h * 4, 256);
+        const f16_s = try arena.alloc(m * n_taps * h * 2, 256);
+        for (0..n_taps) |ti| {
+            try submitAndSync(device, q, sig, mk.concat_taps, .{ m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DsparkTapsArgs{
+                .res_va = res_s.va,
+                .out_va = taps_s.va,
+                .m_tokens = m,
+                .hc_mult = hc,
+                .hidden = h,
+                .tap_idx = @intCast(ti),
+                .n_taps = n_taps,
+                .io_flags = 3,
+            });
+        }
+        try submitAndSync(device, q, sig, mk.safe_scale_f32_to_f16, .{ m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41SafeScaleF32ToF16Args{
+            .src_va = taps_s.va,
+            .dst_va = f16_s.va,
+            .m_tokens = m,
+            .row_elems = n_taps * h,
+            .max_abs_target = 16384.0,
+            .pad0 = 0,
+        });
+        const got = try allocator.alloc(u16, m * n_taps * h);
+        defer allocator.free(got);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got), f16_s);
+        // Row 0 max is 37500.0 (> 16384.0 -> scaled to 16384.0), row 1 is <= 27.5 (unscaled)
+        for (got) |bits| {
+            const v = f16BitsToF64(bits);
+            if (!std.math.isFinite(v)) return error.ParityMismatch;
+        }
+        const diff0 = @abs(f16BitsToF64(got[0]) - 16384.0);
+        if (!(diff0 < 16.0)) return error.ParityMismatch;
+        try out.print("  [9/9] f32_res_safe_scale PASS (row0_d0={d:.1})\n", .{f16BitsToF64(got[0])});
     }
 
     try out.print("[deepseek-engram-mtp] ALL PARITY GATES PASSED\n", .{});

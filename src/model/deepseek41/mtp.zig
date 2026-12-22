@@ -518,6 +518,7 @@ pub const MtpKernels = struct {
     markov_bias: hal.KernelDesc,
     confidence: hal.KernelDesc,
     mxfp_moe_sort: hal.KernelDesc,
+    safe_scale_f32_to_f16: hal.KernelDesc,
 
     pub fn load(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceHAL, hsaco_dir: []const u8) !MtpKernels {
         const mxfp_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "mxfp_gemm.hsaco");
@@ -533,6 +534,7 @@ pub const MtpKernels = struct {
             .markov_bias = try device.getKernel(em_mod, "hix2_ds41_dspark_markov_bias"),
             .confidence = try device.getKernel(em_mod, "hix2_ds41_dspark_confidence"),
             .mxfp_moe_sort = try device.getKernel(em_mod, "hix2_ds41_mxfp_moe_sort"),
+            .safe_scale_f32_to_f16 = try device.getKernel(em_mod, "hix2_ds41_safe_scale_f32_to_f16"),
         };
     }
 };
@@ -621,6 +623,7 @@ pub const MtpRuntime = struct {
 
     scratch: VramArena,
     ids_s: arena_mod.VramSlice,
+    taps_f16_va: u64,
     main_x_va: u64,
     res_va: u64,
     gates_va: u64,
@@ -687,11 +690,12 @@ pub const MtpRuntime = struct {
 
         var tot: usize = 0;
         tot += b * 4 + 256; // ids
+        tot += max_m * mw.n_taps * h * 2 + 256; // taps_f16
         tot += max_m * h * 2 + 256; // main_x
-        tot += b * hc * h * 2 + 256; // res
+        tot += b * hc * h * 4 + 256; // res (f32)
         tot += b * 24 * 4 * 2 + 512; // gates + prev_gates
         tot += b * 64 * 25 * 4 + 256; // mhc_part
-        tot += max_m * h * 2 * 3 + 1024; // layer_in, norm_out, delta
+        tot += max_m * h * 4 + max_m * h * 2 * 2 + 1024; // layer_in (f32), norm_out, delta
         tot += b * mc.q_lora_rank * 2 + 256;
         tot += b * n_heads * hd * 2 * 2 + 512; // q, o
         tot += max_m * hd * 2 + b * hd * 2 + 512; // kv (main), draft_kv
@@ -724,12 +728,13 @@ pub const MtpRuntime = struct {
             .mk = mk,
             .bk = bk,
             .ids_s = try scratch.alloc(b * 4, 256),
+            .taps_f16_va = (try scratch.alloc(max_m * mw.n_taps * h * 2, 256)).va,
             .main_x_va = (try scratch.alloc(max_m * h * 2, 256)).va,
-            .res_va = (try scratch.alloc(b * hc * h * 2, 256)).va,
+            .res_va = (try scratch.alloc(b * hc * h * 4, 256)).va,
             .gates_va = (try scratch.alloc(b * 24 * 4, 256)).va,
             .prev_gates_va = (try scratch.alloc(b * 24 * 4, 256)).va,
             .mhc_part_va = (try scratch.alloc(b * 64 * 25 * 4, 256)).va,
-            .layer_in_va = (try scratch.alloc(max_m * h * 2, 256)).va,
+            .layer_in_va = (try scratch.alloc(max_m * h * 4, 256)).va,
             .norm_out_va = (try scratch.alloc(max_m * h * 2, 256)).va,
             .qr_va = (try scratch.alloc(b * mc.q_lora_rank * 2, 256)).va,
             .q_va = (try scratch.alloc(b * n_heads * hd * 2, 256)).va,
@@ -778,9 +783,17 @@ pub const MtpRuntime = struct {
         const h = self.mc.hidden_size;
         const hd = self.mc.head_dim;
         const eps = self.mc.rms_norm_eps;
+        try self.sub(self.mk.safe_scale_f32_to_f16, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41SafeScaleF32ToF16Args{
+            .src_va = taps_va,
+            .dst_va = self.taps_f16_va,
+            .m_tokens = m_tokens,
+            .row_elems = m_kv.taps_elems,
+            .max_abs_target = 16384.0,
+            .pad0 = 0,
+        });
         const last_off = @as(u64, m_tokens - 1) * m_kv.taps_elems * 2;
         try self.sub(self.bk.copy_rows, .{ (m_kv.taps_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
-            .src_va = taps_va + last_off,
+            .src_va = self.taps_f16_va + last_off,
             .dst_va = m_kv.last_main_hidden_va,
             .n_elems = m_kv.taps_elems,
             .pad0 = 0,
@@ -788,7 +801,7 @@ pub const MtpRuntime = struct {
         m_kv.next_main_pos = start_pos + m_tokens - 1;
         m_kv.has_seeded = true;
 
-        try launchMxfp8Matmul(self.device, self.q, &self.mk, self.mw.main_proj, taps_va, m_tokens, self.main_x_va);
+        try launchMxfp8Matmul(self.device, self.q, &self.mk, self.mw.main_proj, self.taps_f16_va, m_tokens, self.main_x_va);
         try self.sub(self.bk.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
             .x_va = self.main_x_va,
             .w_va = self.mw.main_norm_va,
@@ -909,6 +922,8 @@ pub const MtpRuntime = struct {
             .hidden = h,
             .stream_count = hc,
             .embed_is_bf16 = @intFromBool(body_embed_is_bf16),
+            .out_is_f32 = 1,
+            .pad0 = 0,
         });
 
         var has_prev = false;
@@ -928,6 +943,8 @@ pub const MtpRuntime = struct {
                 .sinkhorn_iters = self.mc.hc_sinkhorn_iters,
                 .hc_eps = self.mc.hc_eps,
                 .rms_eps = eps,
+                .res_is_f32 = 1,
+                .pad0 = 0,
             };
             try self.sub(self.bk.mhc_gates_p1, .{ b, 64, 1 }, .{ 128, 1, 1 }, attn_mhc);
             try self.sub(self.bk.mhc_gates_p2, .{ b, 1, 1 }, .{ 32, 1, 1 }, attn_mhc);
@@ -938,7 +955,7 @@ pub const MtpRuntime = struct {
                 .m_tokens = b,
                 .hidden = h,
                 .has_prev = @intFromBool(has_prev),
-                .pad0 = 0,
+                .io_flags = 3,
             });
             try self.sub(self.bk.rmsnorm, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
                 .x_va = self.layer_in_va,
@@ -949,7 +966,7 @@ pub const MtpRuntime = struct {
                 .in_stride = h,
                 .out_stride = h,
                 .w_is_bf16 = @intFromBool(st_w.attn_norm_is_bf16),
-                .in_is_f32 = 0,
+                .in_is_f32 = 1,
                 .out_is_f32 = 0,
                 .eps = eps,
             });
@@ -1129,6 +1146,8 @@ pub const MtpRuntime = struct {
                 .gates_va = self.gates_va,
                 .m_tokens = b,
                 .hidden = h,
+                .res_is_f32 = 1,
+                .pad0 = 0,
             });
             try self.sub(self.bk.copy_rows, .{ (b * 48 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
                 .src_va = self.gates_va,
@@ -1152,6 +1171,8 @@ pub const MtpRuntime = struct {
                 .sinkhorn_iters = self.mc.hc_sinkhorn_iters,
                 .hc_eps = self.mc.hc_eps,
                 .rms_eps = eps,
+                .res_is_f32 = 1,
+                .pad0 = 0,
             };
             try self.sub(self.bk.mhc_gates_p1, .{ b, 64, 1 }, .{ 128, 1, 1 }, ffn_mhc);
             try self.sub(self.bk.mhc_gates_p2, .{ b, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc);
@@ -1162,7 +1183,7 @@ pub const MtpRuntime = struct {
                 .m_tokens = b,
                 .hidden = h,
                 .has_prev = 1,
-                .pad0 = 0,
+                .io_flags = 3,
             });
             try self.sub(self.bk.rmsnorm, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
                 .x_va = self.layer_in_va,
@@ -1173,7 +1194,7 @@ pub const MtpRuntime = struct {
                 .in_stride = h,
                 .out_stride = h,
                 .w_is_bf16 = @intFromBool(st_w.ffn_norm_is_bf16),
-                .in_is_f32 = 0,
+                .in_is_f32 = 1,
                 .out_is_f32 = 0,
                 .eps = eps,
             });
@@ -1308,6 +1329,8 @@ pub const MtpRuntime = struct {
                 .gates_va = self.gates_va,
                 .m_tokens = b,
                 .hidden = h,
+                .res_is_f32 = 1,
+                .pad0 = 0,
             });
             try self.sub(self.bk.copy_rows, .{ (b * 48 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
                 .src_va = self.gates_va,
@@ -1328,7 +1351,7 @@ pub const MtpRuntime = struct {
             .has_prev = 1,
             .w_is_bf16 = 0,
             .rms_eps = eps,
-            .pad0 = 0,
+            .res_is_f32 = 1,
         });
         try self.sub(self.bk.rmsnorm, .{ b, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
             .x_va = self.hidden_pre_va,
@@ -1343,7 +1366,8 @@ pub const MtpRuntime = struct {
             .out_is_f32 = 0,
             .eps = eps,
         });
-        try self.sub(self.bk.dense_bf16_gemv, .{ (self.mc.vocab_size + 3) / 4, b, 1 }, .{ 128, 1, 1 }, Hix2Ds41Bf16GemvArgs{
+        const lm_batched = (b > 1 and b <= 8);
+        try self.sub(self.bk.dense_bf16_gemv, .{ (self.mc.vocab_size + 3) / 4, if (lm_batched) 1 else b, 1 }, .{ 128, 1, 1 }, Hix2Ds41Bf16GemvArgs{
             .x_va = self.hidden_norm_va,
             .w_va = body_head_va,
             .out_va = self.logits_s.va,
@@ -1352,6 +1376,7 @@ pub const MtpRuntime = struct {
             .k_cols = h,
             .w_is_bf16 = @intFromBool(body_head_is_bf16),
             .out_f32 = 1,
+            .pad0 = if (lm_batched) 1 else 0,
         });
 
         // Sequential markov_head loop i = 0..b-1

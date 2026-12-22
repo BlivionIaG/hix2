@@ -626,6 +626,7 @@ const LayerNvmeTable = struct {
     cache_tags: []u64,
     cache_q: []u8,
     cache_sc: []u8,
+    batch_miss_pos: []i32,
     cache_hits: u64 = 0,
     cache_misses: u64 = 0,
 
@@ -705,6 +706,9 @@ const LayerNvmeTable = struct {
         errdefer allocator.free(cache_q);
         const cache_sc = try allocator.alloc(u8, CACHE_BUCKETS * n_scales);
         errdefer allocator.free(cache_sc);
+        const batch_miss_pos = try allocator.alloc(i32, CACHE_BUCKETS);
+        errdefer allocator.free(batch_miss_pos);
+        @memset(batch_miss_pos, -1);
 
         return .{
             .allocator = allocator,
@@ -719,10 +723,12 @@ const LayerNvmeTable = struct {
             .cache_tags = cache_tags,
             .cache_q = cache_q,
             .cache_sc = cache_sc,
+            .batch_miss_pos = batch_miss_pos,
         };
     }
 
     fn deinit(self: *LayerNvmeTable) void {
+        self.allocator.free(self.batch_miss_pos);
         self.allocator.free(self.cache_tags);
         self.allocator.free(self.cache_q);
         self.allocator.free(self.cache_sc);
@@ -735,26 +741,124 @@ const LayerNvmeTable = struct {
         const ns: usize = self.n_scales;
         if (out_q.len != row_ids.len * hd or out_sc.len != row_ids.len * ns) return error.LengthMismatch;
 
+        const Miss = struct { idx: usize, rid: u64, slot: usize };
+        const Dup = struct { dst_idx: usize, src_idx: usize };
+        var misses_buf: [6144]Miss = undefined;
+        var dups_buf: [6144]Dup = undefined;
+        var miss_slice: []Miss = &misses_buf;
+        var dup_slice: []Dup = &dups_buf;
+        var heap_misses: ?[]Miss = null;
+        var heap_dups: ?[]Dup = null;
+        defer if (heap_misses) |hm| self.allocator.free(hm);
+        defer if (heap_dups) |hdp| self.allocator.free(hdp);
+        if (row_ids.len > misses_buf.len) {
+            heap_misses = try self.allocator.alloc(Miss, row_ids.len);
+            heap_dups = try self.allocator.alloc(Dup, row_ids.len);
+            miss_slice = heap_misses.?;
+            dup_slice = heap_dups.?;
+        }
+        var n_misses: usize = 0;
+        var n_dups: usize = 0;
+
         for (row_ids, 0..) |rid, i| {
             if (rid >= self.total_rows) return error.IndexOutOfRange;
             const slot: usize = @intCast((rid *% 0x9e3779b97f4a7c15) & (CACHE_BUCKETS - 1));
             const dst_q = out_q[i * hd ..][0..hd];
             const dst_sc = out_sc[i * ns ..][0..ns];
-            const c_q = self.cache_q[slot * hd ..][0..hd];
-            const c_sc = self.cache_sc[slot * ns ..][0..ns];
 
             if (self.cache_tags[slot] == rid) {
-                @memcpy(dst_q, c_q);
-                @memcpy(dst_sc, c_sc);
+                @memcpy(dst_q, self.cache_q[slot * hd ..][0..hd]);
+                @memcpy(dst_sc, self.cache_sc[slot * ns ..][0..ns]);
                 self.cache_hits += 1;
             } else {
-                try preadExact(self.w_fd, c_q, self.w_file_off + rid * hd);
-                try preadExact(self.s_fd, c_sc, self.s_file_off + rid * ns);
-                self.cache_tags[slot] = rid;
-                @memcpy(dst_q, c_q);
-                @memcpy(dst_sc, c_sc);
-                self.cache_misses += 1;
+                const prev = self.batch_miss_pos[slot];
+                if (prev >= 0) {
+                    const p_ms = miss_slice[@intCast(prev)];
+                    if (p_ms.rid == rid) {
+                        dup_slice[n_dups] = .{ .dst_idx = i, .src_idx = p_ms.idx };
+                        n_dups += 1;
+                        self.cache_hits += 1;
+                        continue;
+                    }
+                }
+                if (prev < 0) self.batch_miss_pos[slot] = @intCast(n_misses);
+                miss_slice[n_misses] = .{ .idx = i, .rid = rid, .slot = slot };
+                n_misses += 1;
             }
+        }
+        if (n_misses == 0) return;
+        errdefer for (miss_slice[0..n_misses]) |ms| {
+            self.batch_miss_pos[ms.slot] = -1;
+        };
+
+        const WorkerCtx = struct {
+            tbl: *const LayerNvmeTable,
+            misses: []const Miss,
+            out_q: []u8,
+            out_sc: []u8,
+            hd: usize,
+            ns: usize,
+            failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+            fn run(ctx: *@This(), start: usize, end: usize) void {
+                for (ctx.misses[start..end]) |ms| {
+                    const dq = ctx.out_q[ms.idx * ctx.hd ..][0..ctx.hd];
+                    const dsc = ctx.out_sc[ms.idx * ctx.ns ..][0..ctx.ns];
+                    preadExact(ctx.tbl.w_fd, dq, ctx.tbl.w_file_off + ms.rid * ctx.hd) catch {
+                        ctx.failed.store(true, .release);
+                        return;
+                    };
+                    preadExact(ctx.tbl.s_fd, dsc, ctx.tbl.s_file_off + ms.rid * ctx.ns) catch {
+                        ctx.failed.store(true, .release);
+                        return;
+                    };
+                }
+            }
+        };
+
+        var wctx = WorkerCtx{
+            .tbl = self,
+            .misses = miss_slice[0..n_misses],
+            .out_q = out_q,
+            .out_sc = out_sc,
+            .hd = hd,
+            .ns = ns,
+        };
+        const max_workers: usize = 8;
+        if (n_misses >= 32) {
+            const nw = @min(max_workers, n_misses / 8);
+            var threads: [max_workers - 1]std.Thread = undefined;
+            var spawned: usize = 0;
+            const chunk = (n_misses + nw - 1) / nw;
+            for (1..nw) |wi| {
+                const s = wi * chunk;
+                if (s >= n_misses) break;
+                const e = @min(s + chunk, n_misses);
+                threads[spawned] = std.Thread.spawn(.{}, WorkerCtx.run, .{ &wctx, s, e }) catch {
+                    wctx.run(s, e);
+                    continue;
+                };
+                spawned += 1;
+            }
+            wctx.run(0, @min(chunk, n_misses));
+            for (threads[0..spawned]) |th| th.join();
+        } else {
+            wctx.run(0, n_misses);
+        }
+        if (wctx.failed.load(.acquire)) return error.ReadFailed;
+
+        for (miss_slice[0..n_misses]) |ms| {
+            self.batch_miss_pos[ms.slot] = -1;
+            const dq = out_q[ms.idx * hd ..][0..hd];
+            const dsc = out_sc[ms.idx * ns ..][0..ns];
+            @memcpy(self.cache_q[ms.slot * hd ..][0..hd], dq);
+            @memcpy(self.cache_sc[ms.slot * ns ..][0..ns], dsc);
+            self.cache_tags[ms.slot] = ms.rid;
+            self.cache_misses += 1;
+        }
+        for (dup_slice[0..n_dups]) |dp| {
+            @memcpy(out_q[dp.dst_idx * hd ..][0..hd], out_q[dp.src_idx * hd ..][0..hd]);
+            @memcpy(out_sc[dp.dst_idx * ns ..][0..ns], out_sc[dp.src_idx * ns ..][0..ns]);
         }
     }
 };

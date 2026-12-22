@@ -1700,7 +1700,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 262_144), c.active_model_cfg.max_position_embeddings));
     const ecfg = ds41_engine.EngineConfig{
         .max_seq_len = max_seq,
-        .max_chunk = 256,
+        .max_chunk = 512,
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, ds41_engine.max_batch_slots),
         .allow_no_engram = c.allow_no_engram,
         .tokenizer_path = c.tokenizer_path,
