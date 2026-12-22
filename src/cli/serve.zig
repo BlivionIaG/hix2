@@ -106,6 +106,8 @@ pub const ServingSizingInput = struct {
     moe_offload_vram_mb: usize = 0,
     extra_prefill_scratch_bytes: u64 = 0,
     model_cfg: model_config.ModelConfig = .{},
+    weights_per_rank_override: ?u64 = null,
+    dspark_max_reqs: ?usize = null,
 };
 
 pub const ServingSizingResult = struct {
@@ -150,12 +152,15 @@ pub fn resolveServingSeqAndKvBlocks(in: ServingSizingInput) ServingSizingResult 
     else
         ((2_000 * @as(u64, 1024 * 1024)) / w + 200 * @as(u64, 1024 * 1024));
     const runtime_headroom: u64 = computeInkling2RuntimeHeadroom(mc, in.kv_mode, in.tp_world, in.max_active_seqs, in.vision_max_cells) +| in.extra_prefill_scratch_bytes;
-    const static_est = pack_per_rank + moe_pool_vram + dense_i8_est + runtime_headroom;
+    const static_est = if (in.weights_per_rank_override) |w_ov|
+        w_ov + moe_pool_vram + runtime_headroom
+    else
+        pack_per_rank + moe_pool_vram + dense_i8_est + runtime_headroom;
     const avail_kv_bytes: u64 = if (budget_bytes > static_est) budget_bytes - static_est else 256 * @as(u64, 1024 * 1024);
 
     const use_dspark = in.pack_has_dspark and (in.speculator_mode != .none);
     const mtp_nkv_local: usize = @max(@as(usize, 1), @as(usize, mc.mtp_num_key_value_heads));
-    const dspark_reqs: u64 = @intCast(@min(in.max_active_seqs, 8));
+    const dspark_reqs: u64 = @intCast(in.dspark_max_reqs orelse @min(in.max_active_seqs, 8));
     const dspark_blk_bytes: u64 = if (use_dspark)
         dspark_reqs * @as(u64, mtp_nkv_local) * 2 * kv_conv_pager.BLOCK_SIZE * @as(u64, mc.mtp_head_dim) * @sizeOf(u16)
     else
@@ -2977,29 +2982,246 @@ pub const Inkling2ServeOpts = struct {
     dk_s: dspark.DsparkKernels,
 };
 
+pub const Inkling2PackSizing = struct {
+    has_pack: bool = false,
+    payload_bytes: u64 = 0,
+    vis_bytes: u64 = 0,
+    mtp_bytes: u64 = 0,
+    embed_bytes: u64 = 0,
+    lm_head_bytes: u64 = 0,
+    sharded_dense_bytes: u64 = 0,
+    replicated_other_bytes: u64 = 0,
+    hi2_bytes: u64 = 0,
+    dense_i8_bytes: u64 = 0,
+    has_dspark: bool = false,
+    is_single_copy: bool = false,
+};
+
+pub const Inkling2PlacementPlan = struct {
+    offload: AutoOffloadPlan,
+    sizing: ServingSizingResult,
+    host_embed: bool,
+    auto_host_embed: bool,
+    dspark_max_reqs: usize,
+    full_weights_per_rank: u64,
+    offloaded_per_rank: u64,
+    active_weights_per_rank: u64,
+};
+
+fn computeInkling2Rank0Weights(
+    pack: Inkling2PackSizing,
+    tp_world: u32,
+    no_vision: bool,
+    use_dspark: bool,
+    host_embed: bool,
+) struct { full: u64, offloaded: u64 } {
+    const w64: u64 = @max(@as(u64, 1), tp_world);
+    const sharded_bytes = pack.sharded_dense_bytes +| pack.lm_head_bytes;
+    const sharded_per_rank = (sharded_bytes + w64 - 1) / w64;
+    const emb_bytes: u64 = if (host_embed) 0 else pack.embed_bytes;
+    const rank0_extra: u64 = (if (no_vision) @as(u64, 0) else pack.vis_bytes) +
+        (if (use_dspark) pack.mtp_bytes else @as(u64, 0));
+    const dense_est: u64 = if (pack.has_pack and pack.dense_i8_bytes > 0)
+        pack.dense_i8_bytes
+    else if (pack.has_pack)
+        ((2_000 * @as(u64, 1024 * 1024)) / w64 + 200 * @as(u64, 1024 * 1024))
+    else
+        0;
+    const offloaded = sharded_per_rank +| pack.replicated_other_bytes +| emb_bytes +| dense_est +| rank0_extra;
+    const eff_hi2: u64 = if (pack.has_pack and !pack.is_single_copy and pack.hi2_bytes > 0)
+        (pack.hi2_bytes * 54) / 100
+    else
+        pack.hi2_bytes;
+    const hi2_per_rank = (eff_hi2 + w64 - 1) / w64;
+    return .{
+        .full = offloaded +| hi2_per_rank,
+        .offloaded = offloaded,
+    };
+}
+
+pub fn resolveInkling2PlacementPlan(
+    pack: Inkling2PackSizing,
+    mc: model_config.ModelConfig,
+    tp_world: u32,
+    rank0_vram_bytes: u64,
+    gpu_mem_util: f64,
+    kv_mode: kv_conv_pager.KvCacheMode,
+    speculator_mode: continuous_batch.SpeculatorMode,
+    max_active_seqs: usize,
+    explicit_max_seq_len: ?usize,
+    no_vision: bool,
+    host_embed_opt: ?bool,
+    moe_offload_pct: ?u8,
+    per_rank_ram_mb: usize,
+) Inkling2PlacementPlan {
+    const util = std.math.clamp(gpu_mem_util, 0.10, 0.98);
+    const vram_eff: u64 = if (rank0_vram_bytes > 0) rank0_vram_bytes else 32 * @as(u64, 1024 * 1024 * 1024);
+    const avail_budget: u64 = @intFromFloat(@as(f64, @floatFromInt(vram_eff)) * util);
+    const vis_cells_budget: ?usize = if (no_vision) 0 else null;
+    const use_dspark = pack.has_dspark and (speculator_mode != .none);
+    const base_headroom = computeInkling2RuntimeHeadroom(mc, kv_mode, tp_world, max_active_seqs, vis_cells_budget) + 256 * 1024 * 1024;
+    const w64: u64 = @max(@as(u64, 1), tp_world);
+    const nkv_local: usize = @max(@as(usize, 1), @as(usize, mc.num_key_value_heads) / @as(usize, @intCast(w64)));
+    const full_visits: usize = @max(@as(usize, 1), @as(usize, mc.fullAttnVisits()));
+    const full_blk_bytes_total: u64 = @intCast(full_visits * kv_conv_pager.bytesPerBlock(kv_mode, nkv_local, mc.head_dim, kv_conv_pager.BLOCK_SIZE));
+
+    const tryHostEmbed = struct {
+        fn run(
+            p: Inkling2PackSizing,
+            mcfg: model_config.ModelConfig,
+            tw: u32,
+            rv: u64,
+            gutil: f64,
+            avail_b: u64,
+            base_hr: u64,
+            full_blk_b: u64,
+            kvm: kv_conv_pager.KvCacheMode,
+            spm: continuous_batch.SpeculatorMode,
+            mas: usize,
+            exp_seq: ?usize,
+            no_vis: bool,
+            use_ds: bool,
+            he: bool,
+            pct_opt: ?u8,
+            ram_mb: usize,
+            vis_cells: ?usize,
+        ) Inkling2PlacementPlan {
+            const w_pair = computeInkling2Rank0Weights(p, tw, no_vis, use_ds, he);
+            const target_seq: usize = exp_seq orelse @min(mcfg.max_position_embeddings, 262_144);
+            const target_blks: u64 = @intCast((target_seq + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE + 16);
+            const tight_vram = avail_b <= 12 * @as(u64, 1024 * 1024 * 1024);
+            const max_ds_req: usize = if (!use_ds) 0 else if (tight_vram) @min(mas, 3) else @min(mas, 8);
+            const mtp_nkv: u64 = @max(@as(u64, 1), @as(u64, mcfg.mtp_num_key_value_heads));
+            const per_req_ds_blk: u64 = mtp_nkv * 2 * kv_conv_pager.BLOCK_SIZE * @as(u64, mcfg.mtp_head_dim) * @sizeOf(u16);
+
+            var chosen_ds_reqs: usize = max_ds_req;
+            var chosen_offload = AutoOffloadPlan{ .can_fit = false };
+            const min_kv_floor: u64 = target_blks * full_blk_b;
+            const dspark_min_reqs: usize = if (!use_ds) 0 else 1;
+            var ds_cand: usize = max_ds_req;
+            while (true) {
+                const ds_kv_bytes: u64 = @as(u64, ds_cand) * target_blks * per_req_ds_blk;
+                const fixed_ovh = base_hr +| min_kv_floor +| ds_kv_bytes;
+                const off_cand: AutoOffloadPlan = if (p.has_pack and p.hi2_bytes > 0) blk_o: {
+                    if (pct_opt) |pct| {
+                        const moe_total = w_pair.full -| w_pair.offloaded;
+                        const res_bytes = (moe_total * (100 - @min(@as(u64, pct), 100))) / 100;
+                        const res_mb: usize = if (pct == 0) 0 else @intCast(@max(@as(u64, 512), res_bytes / (1024 * 1024)));
+                        break :blk_o resolveExplicitMoeOffload(avail_b, w_pair.full, w_pair.offloaded, fixed_ovh, ram_mb, res_mb);
+                    }
+                    break :blk_o resolveAutoOffload(avail_b, w_pair.full, w_pair.offloaded, fixed_ovh, ram_mb);
+                } else .{ .can_fit = (w_pair.full +| fixed_ovh <= avail_b), .kv_offload_ram_mb = ram_mb };
+
+                if (off_cand.can_fit) {
+                    if (ds_cand > 1 and off_cand.moe_offload_vram_mb > 0 and chosen_offload.can_fit == false) {
+                        // Prefer 100% resident MoE over multiple DSpark slots if trimming DSpark slots unlocks megakernel.
+                        const ds1_kv = @as(u64, 1) * target_blks * per_req_ds_blk;
+                        if (w_pair.full +| base_hr +| min_kv_floor +| ds1_kv <= avail_b) {
+                            ds_cand -= 1;
+                            continue;
+                        }
+                    }
+                    chosen_ds_reqs = ds_cand;
+                    chosen_offload = off_cand;
+                    break;
+                }
+                if (ds_cand <= dspark_min_reqs) {
+                    chosen_ds_reqs = ds_cand;
+                    chosen_offload = off_cand;
+                    break;
+                }
+                ds_cand -= 1;
+            }
+            if (!chosen_offload.can_fit and p.has_pack and p.hi2_bytes > 0 and exp_seq == null) {
+                const ds_min_kv: u64 = @as(u64, chosen_ds_reqs) * ((4096 + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE + 16) * per_req_ds_blk;
+                const min_fixed = base_hr +| ds_min_kv;
+                chosen_offload = if (pct_opt) |pct| blk_fb: {
+                    const moe_total = w_pair.full -| w_pair.offloaded;
+                    const res_bytes = (moe_total * (100 - @min(@as(u64, pct), 100))) / 100;
+                    const res_mb: usize = if (pct == 0) 0 else @intCast(@max(@as(u64, 512), res_bytes / (1024 * 1024)));
+                    break :blk_fb resolveExplicitMoeOffload(avail_b, w_pair.full, w_pair.offloaded, min_fixed, ram_mb, res_mb);
+                } else resolveAutoOffload(avail_b, w_pair.full, w_pair.offloaded, min_fixed, ram_mb);
+            }
+            const active_w = if (chosen_offload.moe_offload_vram_mb > 0)
+                w_pair.offloaded +| @as(u64, chosen_offload.moe_offload_vram_mb) * 1024 * 1024
+            else
+                w_pair.full;
+            const sizing = resolveServingSeqAndKvBlocks(.{
+                .has_pack = p.has_pack,
+                .pack_payload_bytes = p.payload_bytes,
+                .pack_hi2_bytes = p.hi2_bytes,
+                .pack_dense_i8_bytes = p.dense_i8_bytes,
+                .pack_has_dspark = p.has_dspark,
+                .pack_is_single_copy = p.is_single_copy,
+                .tp_world = tw,
+                .rank0_vram_bytes = rv,
+                .gpu_mem_utilization = gutil,
+                .kv_mode = kvm,
+                .speculator_mode = spm,
+                .max_active_seqs = mas,
+                .vision_max_cells = vis_cells,
+                .explicit_max_seq_len = exp_seq,
+                .moe_offload_vram_mb = chosen_offload.moe_offload_vram_mb,
+                .model_cfg = mcfg,
+                .weights_per_rank_override = w_pair.offloaded,
+                .dspark_max_reqs = chosen_ds_reqs,
+            });
+            return .{
+                .offload = chosen_offload,
+                .sizing = sizing,
+                .host_embed = he,
+                .auto_host_embed = false,
+                .dspark_max_reqs = chosen_ds_reqs,
+                .full_weights_per_rank = w_pair.full,
+                .offloaded_per_rank = w_pair.offloaded,
+                .active_weights_per_rank = active_w,
+            };
+        }
+    }.run;
+
+    if (host_embed_opt) |exp| {
+        return tryHostEmbed(pack, mc, tp_world, rank0_vram_bytes, gpu_mem_util, avail_budget, base_headroom, full_blk_bytes_total, kv_mode, speculator_mode, max_active_seqs, explicit_max_seq_len, no_vision, use_dspark, exp, moe_offload_pct, per_rank_ram_mb, vis_cells_budget);
+    }
+    const dev_plan = tryHostEmbed(pack, mc, tp_world, rank0_vram_bytes, gpu_mem_util, avail_budget, base_headroom, full_blk_bytes_total, kv_mode, speculator_mode, max_active_seqs, explicit_max_seq_len, no_vision, use_dspark, false, moe_offload_pct, per_rank_ram_mb, vis_cells_budget);
+    if (pack.embed_bytes == 0) return dev_plan;
+
+    const host_plan = tryHostEmbed(pack, mc, tp_world, rank0_vram_bytes, gpu_mem_util, avail_budget, base_headroom, full_blk_bytes_total, kv_mode, speculator_mode, max_active_seqs, explicit_max_seq_len, no_vision, use_dspark, true, moe_offload_pct, per_rank_ram_mb, vis_cells_budget);
+    const should_auto_host = host_plan.offload.can_fit and (!dev_plan.offload.can_fit or
+        (dev_plan.offload.moe_offload_vram_mb > 0 and host_plan.offload.moe_offload_vram_mb == 0) or
+        host_plan.sizing.max_seq_len > dev_plan.sizing.max_seq_len or
+        (dev_plan.offload.moe_offload_vram_mb > 0 and host_plan.offload.moe_offload_vram_mb > dev_plan.offload.moe_offload_vram_mb));
+    if (should_auto_host) {
+        var out_plan = host_plan;
+        out_plan.auto_host_embed = true;
+        return out_plan;
+    }
+    return dev_plan;
+}
+
 pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(false, c.mtp_steps_explicit, out);
     try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
-    var pack_payload_bytes: u64 = 0;
-    var pack_vis_bytes: u64 = 0;
-    var pack_hi2_bytes: u64 = 0;
-    var pack_dense_i8_bytes: u64 = 0;
-    var pack_has_dspark = false;
-    var pack_is_single_copy = false;
+    var pack = Inkling2PackSizing{};
     if (c.pack_file_path) |pfp| {
         var stream = try hix2pack.Hix2PackStream.open(c.allocator, pfp, true, false);
         defer stream.deinit();
-        pack_payload_bytes = stream.header.payload_bytes;
-        pack_has_dspark = (stream.header.meta.flags & 2) != 0;
-        pack_is_single_copy = (stream.header.meta.flags & hix2pack.PACK_FLAG_SINGLE_COPY_MOE) != 0;
+        pack.has_pack = true;
+        pack.payload_bytes = stream.header.payload_bytes;
+        pack.has_dspark = (stream.header.meta.flags & 2) != 0;
+        pack.is_single_copy = (stream.header.meta.flags & hix2pack.PACK_FLAG_SINGLE_COPY_MOE) != 0;
         for (stream.entries) |ent| {
             if (std.mem.startsWith(u8, ent.name, "vis.")) {
-                pack_vis_bytes += ent.byte_len;
-            }
-            if (std.mem.endsWith(u8, ent.name, ".hi2blob")) {
-                pack_hi2_bytes += ent.byte_len;
-            } else if (!std.mem.startsWith(u8, ent.name, "vis.") and !std.mem.startsWith(u8, ent.name, "mtp.")) {
+                pack.vis_bytes += ent.byte_len;
+            } else if (std.mem.startsWith(u8, ent.name, "mtp.")) {
+                pack.mtp_bytes += ent.byte_len;
+            } else if (std.mem.eql(u8, ent.name, "embed_tokens.weight")) {
+                pack.embed_bytes += ent.byte_len;
+            } else if (std.mem.eql(u8, ent.name, "lm_head.weight")) {
+                pack.lm_head_bytes += ent.byte_len;
+            } else if (std.mem.endsWith(u8, ent.name, ".hi2blob")) {
+                pack.hi2_bytes += ent.byte_len;
+            } else {
                 const is_sharded_dense =
                     std.mem.endsWith(u8, ent.name, ".w_q") or
                     std.mem.endsWith(u8, ent.name, ".w_k") or
@@ -3014,6 +3236,16 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
                     std.mem.endsWith(u8, ent.name, "_msg_wd") or
                     std.mem.endsWith(u8, ent.name, "_msg_wf") or
                     std.mem.endsWith(u8, ent.name, "_msg_wg");
+                if (is_sharded_dense or
+                    std.mem.endsWith(u8, ent.name, ".q_scale") or
+                    std.mem.endsWith(u8, ent.name, ".rel_scale") or
+                    std.mem.endsWith(u8, ent.name, ".k_conv_w") or
+                    std.mem.endsWith(u8, ent.name, ".v_conv_w"))
+                {
+                    pack.sharded_dense_bytes += ent.byte_len;
+                } else {
+                    pack.replicated_other_bytes += ent.byte_len;
+                }
                 if (is_sharded_dense or is_msg_dense) {
                     const rows: u64 = if (ent.ndim >= 2)
                         (if (ent.ndim == 3) ent.shape[0] * ent.shape[1] else ent.shape[0])
@@ -3021,15 +3253,15 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
                         1;
                     const cols: u64 = if (ent.ndim >= 2) ent.shape[ent.ndim - 1] else 1;
                     const tot_i8 = std.mem.alignForward(u64, rows * cols, 64) + std.mem.alignForward(u64, rows * @sizeOf(f32), 64) + 128;
-                    pack_dense_i8_bytes += if (is_sharded_dense) ((tot_i8 + c.tp_world - 1) / c.tp_world + 4096) else tot_i8;
+                    pack.dense_i8_bytes += if (is_sharded_dense) ((tot_i8 + c.tp_world - 1) / c.tp_world + 4096) else tot_i8;
                 } else if (std.mem.endsWith(u8, ent.name, ".w_router")) {
-                    pack_dense_i8_bytes += std.mem.alignForward(u64, ent.byte_len / 2, 64) + 64;
+                    pack.dense_i8_bytes += std.mem.alignForward(u64, ent.byte_len / 2, 64) + 64;
                 }
             }
         }
     }
     if (c.no_vision) {
-        pack_payload_bytes -|= pack_vis_bytes;
+        pack.payload_bytes -|= pack.vis_bytes;
     }
     const vis_cells_budget: ?usize = if (c.no_vision) 0 else null;
     const active_gpus = @min(@as(usize, c.topo.num_gpus), c.topo.gpus.len);
@@ -3042,38 +3274,44 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
 
     const avail_budget: u64 = @intFromFloat(@as(f64, @floatFromInt(if (min_vram_bytes > 0) min_vram_bytes else 32 * @as(u64, 1024 * 1024 * 1024))) * std.math.clamp(c.gpu_mem_util, 0.10, 0.98));
     const w64: u64 = @max(@as(u64, 1), c.tp_world);
-    const saved_hi2: u64 = if (c.pack_file_path != null and !pack_is_single_copy)
-        (if (pack_hi2_bytes > 0) (pack_hi2_bytes * 46) / 100 else (pack_payload_bytes * 38) / 100)
-    else
-        0;
-    const effective_full_pack = pack_payload_bytes -| saved_hi2;
-    const dense_est: u64 = if (c.pack_file_path != null and pack_dense_i8_bytes > 0)
-        pack_dense_i8_bytes
-    else if (c.pack_file_path != null)
-        ((2_000 * @as(u64, 1024 * 1024)) / w64 + 200 * @as(u64, 1024 * 1024))
-    else
-        0;
-    const full_weights_per_rank = (effective_full_pack + w64 - 1) / w64 + dense_est;
-    const offloaded_per_rank = ((pack_payload_bytes -| pack_hi2_bytes) + w64 - 1) / w64 + dense_est;
     const min_runtime_and_kv: u64 = computeInkling2RuntimeHeadroom(c.active_model_cfg, opts.kv_cache_mode, c.tp_world, c.max_active_seqs, vis_cells_budget) + 256 * 1024 * 1024;
     if (c.ram_budget_mb > 0 and c.ram_budget_mb < c.tp_world) {
         try out.print("Error: --ram-budget-mb ({d}) must be >= TP world size ({d})\n", .{ c.ram_budget_mb, c.tp_world });
         return error.InvalidArgs;
     }
     const per_rank_ram_mb = perRankRamBudgetMb(c.ram_budget_mb, c.tp_world);
-    const offload_plan: AutoOffloadPlan = if (c.pack_file_path != null and pack_hi2_bytes > 0)
-        resolveAutoOffload(avail_budget, full_weights_per_rank, offloaded_per_rank, min_runtime_and_kv, per_rank_ram_mb)
-    else
-        .{ .can_fit = true, .kv_offload_ram_mb = per_rank_ram_mb };
+    const placement = resolveInkling2PlacementPlan(
+        pack,
+        c.active_model_cfg,
+        c.tp_world,
+        min_vram_bytes,
+        c.gpu_mem_util,
+        opts.kv_cache_mode,
+        c.speculator_mode,
+        c.max_active_seqs,
+        c.max_seq_len_opt,
+        c.no_vision,
+        c.host_embed_opt,
+        c.moe_offload_pct,
+        per_rank_ram_mb,
+    );
+    const offload_plan = placement.offload;
     if (!offload_plan.can_fit) {
         try out.print(
-            "Error: insufficient VRAM for Inkling2 (need >= {d} MiB/GPU, budget={d} MiB at util={d:.2}); reduce --max-active-seqs or increase --gpu-memory-utilization\n",
-            .{ (offloaded_per_rank +| min_runtime_and_kv +| (512 * 1024 * 1024)) / (1024 * 1024), avail_budget / (1024 * 1024), c.gpu_mem_util },
+            "Error: insufficient VRAM for Inkling2 (need >= {d} MiB/GPU, budget={d} MiB at util={d:.2}); reduce --max-active-seqs, try --host-embed / --kv-cache int8 / --no-vision, or increase --gpu-memory-utilization\n",
+            .{ (placement.offloaded_per_rank +| min_runtime_and_kv +| (512 * 1024 * 1024)) / (1024 * 1024), avail_budget / (1024 * 1024), c.gpu_mem_util },
         );
         return error.OutOfMemory;
     }
+    if (placement.auto_host_embed) {
+        try out.print("[hix2-serve] auto-enabled --host-embed for Inkling2 on tight VRAM ({d} MiB freed/rank, moe_offload_vram_mb={d}, max_seq_len={d})\n", .{
+            pack.embed_bytes / (1024 * 1024),
+            offload_plan.moe_offload_vram_mb,
+            placement.sizing.max_seq_len,
+        });
+    }
     if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null) {
-        const offloaded_experts = full_weights_per_rank -| offloaded_per_rank;
+        const offloaded_experts = placement.full_weights_per_rank -| placement.offloaded_per_rank;
         const ink_min_slots = (expert_pager.MoeOffloadConfig{}).min_slots_per_layer;
         const non_inc = util_mod.env.isMoeNonInclusiveEnabled();
         const measured_cold = if (c.pack_file_path) |pfp| blk_ink_m: {
@@ -3133,7 +3371,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         0;
     const ink_extra_scratch: u64 = if (ink_extra_req > 0 and ink_extra_req <= avail_budget / 10) ink_extra_req else 0;
 
-    const sizing = resolveServingSeqAndKvBlocks(.{
+    const sizing = if (ink_extra_scratch > 0) resolveServingSeqAndKvBlocks(.{
         .has_pack = (c.pack_file_path != null),
         .pack_payload_bytes = pack_payload_bytes,
         .pack_hi2_bytes = pack_hi2_bytes,
@@ -3146,11 +3384,14 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .kv_mode = opts.kv_cache_mode,
         .speculator_mode = c.speculator_mode,
         .max_active_seqs = c.max_active_seqs,
+        .vision_max_cells = vis_cells_budget,
         .explicit_max_seq_len = c.max_seq_len_opt,
         .moe_offload_vram_mb = offload_plan.moe_offload_vram_mb,
         .extra_prefill_scratch_bytes = ink_extra_scratch,
         .model_cfg = c.active_model_cfg,
-    });
+        .weights_per_rank_override = placement.offloaded_per_rank,
+        .dspark_max_reqs = placement.dspark_max_reqs,
+    }) else placement.sizing;
     var opt_tok: ?tokenizer.BpeTokenizer = if (c.tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(c.allocator, tp) else null;
     defer if (opt_tok) |*t| t.deinit();
     const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
@@ -3160,10 +3401,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         @max(@as(u32, 1), c.topo.gpus[0].simd_count / 2)
     else
         72;
-    const ink_weights_active = if (offload_plan.moe_offload_vram_mb > 0)
-        offloaded_per_rank + @as(u64, offload_plan.moe_offload_vram_mb) * 1024 * 1024
-    else
-        full_weights_per_rank;
+    const ink_weights_active = placement.active_weights_per_rank;
     const ink_nkv_loc: u64 = @max(@as(u64, 1), @as(u64, ink_mc.num_key_value_heads) / w64);
     const ink_full_visits: u64 = @max(@as(u64, 1), @as(u64, ink_mc.fullAttnVisits()));
     const ink_kv_bytes: u64 = @as(u64, sizing.blocks_per_visit) * ink_full_visits *
@@ -3207,6 +3445,8 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .moe_offload_ram_mb = offload_plan.moe_offload_ram_mb,
         .moe_offload_disk_path = if (offload_plan.moe_offload_vram_mb > 0) spill.moe_path else null,
         .moe_lookahead = true,
+        .host_embed = placement.host_embed,
+        .dspark_max_reqs = placement.dspark_max_reqs,
         .no_vision = c.no_vision,
         .image_token_id = resolved_image_tok_id,
     };
@@ -3264,7 +3504,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
                 const active_moe_act: []const u8 = if (eng_ptr.m.moe_prefill_fp16) "a16" else "a8";
                 const vcn_active = if (eng_ptr.vcn_ctx) |vc| vc.hasHardwareJpeg() else false;
                 try w.print(
-                    "[hix2-serve] model={s} tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} moe_act={s} max_seqs={d} chunk={d} megakernel={} mega_ctas={d} speculator={s} draft_vocab={d} vcn={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}",
+                    "[hix2-serve] model={s} tp={d} max_seq_len={d} kv_blocks={d} kv={s} dense={s} moe_act={s} max_seqs={d} chunk={d} host_embed={} moe_offload_vram_mb={d} megakernel={} mega_ctas={d} speculator={s} draft_vocab={d} vcn={} memlock_unlimited={} compact_unevictable={} evicted_ms={d}",
                     .{
                         cmn.served_model_name,
                         cmn.tp_world,
@@ -3275,6 +3515,8 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
                         active_moe_act,
                         cmn.max_active_seqs,
                         eng_ptr.prefill_chunk,
+                        eng_ptr.m.host_embed,
+                        if (eng_ptr.m.expert_pager) |*ep| ep.cfg.vram_budget_mb else @as(usize, 0),
                         eng_ptr.enable_megakernel,
                         eng_ptr.m.mega_ctas,
                         active_spec,
@@ -4446,6 +4688,55 @@ test "selectInkling2RuntimePrefillChunk fits 1024 when budgeted and clamps clean
     try std.testing.expectEqual(@as(usize, 1024), selectInkling2RuntimePrefillChunk(96, 1, target_ws, ws_per_tok, 400_000, true, 1024));
     try std.testing.expectEqual(@as(usize, 64), selectInkling2RuntimePrefillChunk(96, 1, 0, ws_per_tok, 400_000, true, 1024));
     try std.testing.expectEqual(@as(usize, 64), selectInkling2RuntimePrefillChunk(96, 1, 16 * 1024 * 1024, ws_per_tok, 400_000, true, 1024));
+}
+
+test "resolveInkling2PlacementPlan fits 8GiB TP=4 resident and TP=2 offload with auto host_embed" {
+    const mib: u64 = 1024 * 1024;
+    const gib: u64 = 1024 * 1024 * 1024;
+    const mc = model_config.ModelConfig.forInkling2Defaults();
+    const pack = Inkling2PackSizing{
+        .has_pack = true,
+        .payload_bytes = 14652 * mib,
+        .vis_bytes = 610 * mib,
+        .mtp_bytes = 606 * mib,
+        .embed_bytes = 883 * mib,
+        .lm_head_bytes = 879 * mib,
+        .sharded_dense_bytes = 1233 * mib,
+        .replicated_other_bytes = 112 * mib,
+        .hi2_bytes = 10328 * mib,
+        .dense_i8_bytes = 230 * mib,
+        .has_dspark = true,
+        .is_single_copy = true,
+    };
+
+    // 1. Ample 32 GiB GPUs (V620 TP=4): keeps embed in VRAM, 100% resident MoE, 262K+ ctx.
+    const big = resolveInkling2PlacementPlan(pack, mc, 4, 32 * gib, 0.90, .int8_per32, .auto, 8, 262_144, false, null, null, 0);
+    try std.testing.expect(big.offload.can_fit);
+    try std.testing.expect(!big.host_embed);
+    try std.testing.expectEqual(@as(usize, 0), big.offload.moe_offload_vram_mb);
+    try std.testing.expectEqual(@as(usize, 262_144), big.sizing.max_seq_len);
+
+    // 2. 8 GiB GPUs (gfx1011 V520 TP=4) with vision ON: auto-enables host_embed to fit 100% resident MoE + 262K + vision.
+    const r1_tp4_vis = resolveInkling2PlacementPlan(pack, mc, 4, 8176 * mib, 0.90, .int8_per32, .auto, 8, 262_144, false, null, null, 0);
+    try std.testing.expect(r1_tp4_vis.offload.can_fit);
+    try std.testing.expect(r1_tp4_vis.host_embed);
+    try std.testing.expect(r1_tp4_vis.auto_host_embed);
+    try std.testing.expectEqual(@as(usize, 0), r1_tp4_vis.offload.moe_offload_vram_mb);
+    try std.testing.expectEqual(@as(usize, 262_144), r1_tp4_vis.sizing.max_seq_len);
+
+    // 3. 8 GiB GPUs (gfx1011 V520 TP=2) --no-vision: auto-enables host_embed for larger MoE VRAM pool + 262K.
+    var pack_tp2 = pack;
+    pack_tp2.dense_i8_bytes = 385 * mib;
+    const r1_tp2 = resolveInkling2PlacementPlan(pack_tp2, mc, 2, 8176 * mib, 0.90, .int8_per32, .auto, 8, 262_144, true, null, null, 0);
+    try std.testing.expect(r1_tp2.offload.can_fit);
+    try std.testing.expect(r1_tp2.host_embed);
+    try std.testing.expect(r1_tp2.offload.moe_offload_vram_mb >= 512);
+    try std.testing.expectEqual(@as(usize, 262_144), r1_tp2.sizing.max_seq_len);
+
+    // 4. Explicit --no-host-embed is honored.
+    const forced_dev = resolveInkling2PlacementPlan(pack, mc, 4, 8176 * mib, 0.90, .int8_per32, .auto, 1, 262_144, true, false, null, 0);
+    try std.testing.expect(!forced_dev.host_embed);
+    try std.testing.expect(!forced_dev.auto_host_embed);
 }
 
 test {
