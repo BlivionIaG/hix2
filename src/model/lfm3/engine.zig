@@ -1148,7 +1148,8 @@ pub const Lfm3Engine = struct {
             return error.InvalidSpotlightRequest;
         }
         for (req.queries) |q| {
-            if (q.tokens.len == 0 or q.probe_start >= q.tokens.len or prefix_len + q.tokens.len > self.cfg.max_seq_len) {
+            const q_end = q.resolvedEnd();
+            if (q.tokens.len == 0 or q.probe_start >= q_end or q_end > q.tokens.len or prefix_len + q.tokens.len > self.cfg.max_seq_len) {
                 return error.InvalidSpotlightRequest;
             }
         }
@@ -1325,9 +1326,10 @@ pub const Lfm3Engine = struct {
             }
 
             @memset(out_host_bytes[0..out_bytes], 0);
+            const q_end = q_item.resolvedEnd();
             capture.query_start = @intCast(prefix_len + q_item.probe_start);
-            capture.query_end = @intCast(prefix_len + q_item.tokens.len);
-            capture.inv_q_total = 1.0 / @as(f32, @floatFromInt(q_item.tokens.len - q_item.probe_start));
+            capture.query_end = @intCast(prefix_len + q_end);
+            capture.inv_q_total = 1.0 / @as(f32, @floatFromInt(q_end - q_item.probe_start));
 
             var q_off: usize = 0;
             while (q_off < q_item.tokens.len) {

@@ -16,6 +16,12 @@ pub const SpotlightHeadWeight = struct {
 pub const SpotlightQuerySlice = struct {
     tokens: []const u32,
     probe_start: usize = 0,
+    /// Exclusive end index within `tokens` (`0` = `tokens.len`).
+    probe_end: usize = 0,
+
+    pub fn resolvedEnd(self: SpotlightQuerySlice) usize {
+        return if (self.probe_end == 0) self.tokens.len else self.probe_end;
+    }
 };
 
 pub const SpotlightRequest = struct {

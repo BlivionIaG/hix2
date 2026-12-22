@@ -305,6 +305,7 @@ pub const LineSpanMap = struct {
 pub const OwnedQuerySlice = struct {
     tokens: []u32,
     probe_start: usize,
+    probe_end: usize,
 };
 
 pub const BuiltPrompt = struct {
@@ -958,6 +959,7 @@ pub fn buildSpotlightPromptWithMaxSeqLen(
         }
         const probe_byte_start = q_buf.items.len;
         try q_buf.appendSlice(allocator, q_item.probe);
+        const probe_byte_end = q_buf.items.len;
         if (req.use_chat_template) {
             try appendPromptBoilerplate(allocator, &q_buf, template, false);
         }
@@ -973,16 +975,21 @@ pub fn buildSpotlightPromptWithMaxSeqLen(
         errdefer allocator.free(q_ids);
 
         var probe_start: usize = q_spans.len;
+        var probe_end: usize = 0;
         for (q_spans, 0..) |sp, i| {
             q_ids[i] = sp.id;
-            if (sp.end > probe_byte_start and i < probe_start) {
-                probe_start = i;
+            if (sp.end > probe_byte_start and sp.start < probe_byte_end) {
+                if (i < probe_start) probe_start = i;
+                probe_end = i + 1;
             }
         }
-        if (probe_start >= q_ids.len) probe_start = 0;
+        if (probe_start >= probe_end) {
+            probe_start = 0;
+            probe_end = q_ids.len;
+        }
 
-        queries[qi] = .{ .tokens = q_ids, .probe_start = probe_start };
-        query_slices[qi] = .{ .tokens = q_ids, .probe_start = probe_start };
+        queries[qi] = .{ .tokens = q_ids, .probe_start = probe_start, .probe_end = probe_end };
+        query_slices[qi] = .{ .tokens = q_ids, .probe_start = probe_start, .probe_end = probe_end };
         total_input_tokens += q_ids.len;
         q_done += 1;
     }
@@ -1328,6 +1335,15 @@ test "parseSpotlightRequest parses canonical Stencil schema and enforces constra
         error.InvalidSpotlightRequest,
         buildSpotlightPromptWithMaxSeqLen(a, null, &st_per_head, .chatml, 16),
     );
+
+    // Probe span excludes both preceding question header and trailing assistant boilerplate.
+    var built_tpl = try buildSpotlightPrompt(a, null, &st_per_head, .lfm3);
+    defer built_tpl.deinit();
+    const qs0 = built_tpl.query_slices[0];
+    try std.testing.expect(qs0.probe_start > 0);
+    try std.testing.expect(qs0.probe_end < qs0.tokens.len);
+    try std.testing.expectEqual(@as(usize, 1), qs0.probe_end - qs0.probe_start);
+    try std.testing.expectEqual(@as(u32, 'x'), qs0.tokens[qs0.probe_start]);
 }
 
 test "decodeSpotlightBody supports zstd, gzip, corrupt error, and 32 MiB size limit" {
