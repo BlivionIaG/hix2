@@ -52,10 +52,39 @@ fn bf16BytesFitFp16(bytes: []const u8) bool {
     var i: usize = 0;
     while (i + 1 < bytes.len) : (i += 2) {
         const bits = std.mem.readInt(u16, bytes[i..][0..2], .little);
-        // BF16 magnitude 0x477f = 65280.0 <= 65504.0; 0x4780 = 65536.0 > 65504.0; >= 0x7f80 = Inf/NaN.
-        if ((bits & 0x7fff) > 0x477f) return false;
+        const mag = bits & 0x7fff;
+        // Reject BF16 magnitudes that overflow FP16 (> 65504 / Inf / NaN: mag > 0x477f)
+        // or underflow below FP16's smallest nonzero representable subnormal (2^-24: mag < 0x3380).
+        if (mag > 0x477f or (mag != 0 and mag < 0x3380)) return false;
     }
     return true;
+}
+
+fn isMxfp8WeightTensor(
+    w_dtype: st.DType,
+    n_rows: u32,
+    raw_cols: u32,
+    s_shape0: u64,
+    s_shape1: u64,
+    quant_format: model_config.QuantFormat,
+) bool {
+    if (w_dtype == .f8_e4m3) return true;
+    if (w_dtype != .u8) return false;
+    if (quant_format == .mxfp8) return true;
+    if (quant_format == .mxfp4) return false;
+    const tiled_rows = (n_rows + 31) / 32;
+    return raw_cols >= 32 and (s_shape0 == n_rows or s_shape0 == tiled_rows) and s_shape1 == raw_cols / 32;
+}
+
+fn sliceDenseWoAGroup(m: DenseFloatMatrixGpu, g: usize, o_rank: u32, o_grp_in: u32) MatrixGpu {
+    const row_bytes: u64 = @as(u64, o_rank) * o_grp_in * 2;
+    return .{ .dense = .{
+        .va = m.va + g * row_bytes,
+        .n_rows = o_rank,
+        .k_cols = o_grp_in,
+        .is_bf16 = m.is_bf16,
+        .fp16_range_safe = m.fp16_range_safe,
+    } };
 }
 
 pub const MatrixGpu = union(enum) {
@@ -735,7 +764,7 @@ fn loadMatrixFromDir(
     if (s_res.meta.dtype != .f8_e8m0 and s_res.meta.dtype != .u8) return error.InvalidScaleDType;
     if (s_res.meta.ndim != 2) return error.InvalidScaleShape;
 
-    if (w_res.meta.dtype == .f8_e4m3) {
+    if (isMxfp8WeightTensor(w_res.meta.dtype, n_rows, raw_cols, s_res.meta.shape[0], s_res.meta.shape[1], mc.quant_format)) {
         const tiled_rows = (n_rows + 31) / 32;
         const scale_2d32 = (s_res.meta.shape[0] == tiled_rows and n_rows != tiled_rows);
         if (!scale_2d32 and s_res.meta.shape[0] != n_rows) return error.InvalidScaleShape;
@@ -1260,14 +1289,8 @@ pub fn loadFromDirWithOptions(
                     }
                 },
                 .dense => |m| {
-                    const row_bytes: u64 = @as(u64, o_rank) * o_grp_in * 2;
                     for (0..o_groups) |g| {
-                        wo_a_groups[g] = .{ .dense = .{
-                            .va = m.va + g * row_bytes,
-                            .n_rows = o_rank,
-                            .k_cols = o_grp_in,
-                            .is_bf16 = m.is_bf16,
-                        } };
+                        wo_a_groups[g] = sliceDenseWoAGroup(m, g, o_rank, o_grp_in);
                     }
                 },
                 else => return error.InvalidWeightDType,
@@ -1757,11 +1780,38 @@ test "deepseek41 MxfpNvmeExpertPool caches hits, preserves pinned slots, and pre
     }
 }
 
-test "bf16BytesFitFp16 detects >65504 and Inf/NaN" {
-    const safe = [_]u8{ 0x80, 0x3f, 0x7f, 0x47, 0x7f, 0xc7 }; // 1.0, +65280.0, -65280.0
+test "bf16BytesFitFp16 detects overflow, Inf/NaN, and subnormal underflow + grouped propagation" {
+    const safe = [_]u8{ 0x00, 0x00, 0x80, 0x33, 0x80, 0x3f, 0x7f, 0x47, 0x7f, 0xc7 }; // 0, 2^-24, 1.0, +65280, -65280
     try std.testing.expect(bf16BytesFitFp16(&safe));
     const over = [_]u8{ 0x80, 0x3f, 0x80, 0x47 }; // 1.0, 65536.0
     try std.testing.expect(!bf16BytesFitFp16(&over));
+    const tiny = [_]u8{ 0x80, 0x3f, 0x80, 0x32 }; // 1.0, 2^-26 (narrows to zero in FP16)
+    try std.testing.expect(!bf16BytesFitFp16(&tiny));
     const inf_val = [_]u8{ 0x80, 0x7f }; // +Inf
     try std.testing.expect(!bf16BytesFitFp16(&inf_val));
+
+    const parent_dense = DenseFloatMatrixGpu{
+        .va = 0x1000,
+        .n_rows = 128,
+        .k_cols = 64,
+        .is_bf16 = true,
+        .fp16_range_safe = bf16BytesFitFp16(&tiny),
+    };
+    const grp = sliceDenseWoAGroup(parent_dense, 1, 64, 64);
+    try std.testing.expect(!grp.dense.fp16_range_safe);
+    try std.testing.expectEqual(@as(u64, 0x1000 + 64 * 64 * 2), grp.dense.va);
+}
+
+test "isMxfp8WeightTensor classifies U8 MXFP8 vs packed MXFP4 accurately" {
+    // U8 under mxfp8 checkpoint -> MXFP8 even with [N, K/32]
+    try std.testing.expect(isMxfp8WeightTensor(.u8, 64, 128, 64, 4, .mxfp8));
+    // U8 under mixed mxfp4_mxfp8 with [N, K/32] -> MXFP8
+    try std.testing.expect(isMxfp8WeightTensor(.u8, 64, 128, 64, 4, .mxfp4_mxfp8));
+    // U8 under mixed mxfp4_mxfp8 with [N, (2*raw_cols)/32 = raw_cols/16] -> MXFP4
+    try std.testing.expect(!isMxfp8WeightTensor(.u8, 64, 64, 64, 4, .mxfp4_mxfp8));
+    // U8 under mxfp4 checkpoint -> MXFP4
+    try std.testing.expect(!isMxfp8WeightTensor(.u8, 64, 64, 64, 4, .mxfp4));
+    // f8_e4m3 always MXFP8, i8 always MXFP4
+    try std.testing.expect(isMxfp8WeightTensor(.f8_e4m3, 64, 128, 64, 4, .mxfp4_mxfp8));
+    try std.testing.expect(!isMxfp8WeightTensor(.i8, 64, 64, 64, 4, .mxfp4_mxfp8));
 }

@@ -1439,6 +1439,37 @@ pub fn runTestDeepSeek41(
         try arena.copyOut(device, std.mem.sliceAsBytes(got_h), o_got_d);
         for (ref_h, ref64) |v, *d| d.* = util.common.f16BitsToF64(v);
         try report(out, "dsv41_dense_bf16_gemm_bf16_65x65x96", util.common.compareF16VsF64(got_h, ref64), 1e-3);
+
+        // Verify small-value (<2^-24, 0x3280=2^-26) and >65504 BF16 fallback on dense_bf16_gemv vs CPU f64.
+        const x_extreme_h = try allocator.alloc(u16, bm * bk);
+        defer allocator.free(x_extreme_h);
+        @memset(x_extreme_h, 0);
+        @memset(w_bf_h, 0);
+        for (0..bm) |mi| {
+            if ((mi & 1) == 0) {
+                // Even rows: x = 65504.0 (0x7bff) * w = 2^-26 (0x3280) -> ~0.000976 (non-zero iff not flushed to FP16 zero)
+                x_extreme_h[mi * bk + 0] = 0x7bff;
+            } else {
+                // Odd rows: x = 2^-14 (0x0400) * w = 65536.0 (0x4780) -> 4.0 (Inf if narrowed to FP16)
+                x_extreme_h[mi * bk + 1] = 0x0400;
+            }
+        }
+        for (0..bn) |ni| {
+            w_bf_h[ni * bk + 0] = 0x3280;
+            w_bf_h[ni * bk + 1] = 0x4780;
+        }
+        const x_ext_d = try arena.allocUpload(device, std.mem.sliceAsBytes(x_extreme_h), 256);
+        const w_ext_d = try arena.allocUpload(device, std.mem.sliceAsBytes(w_bf_h), 256);
+        const ext_gv_args = Hix2Ds41Bf16GemvArgs{ .x_va = x_ext_d.va, .w_va = w_ext_d.va, .out_va = o_got_d.va, .m_tokens = bm, .n_rows = bn, .k_cols = bk, .w_is_bf16 = 1, .out_f32 = 0, .pad0 = 0 };
+        try launch(c, c.k.dense_bf16_gemv, .{ (bn + 3) / 4, bm, 1 }, .{ 128, 1, 1 }, ext_gv_args);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_h), o_got_d);
+        const exp_small: f64 = 65504.0 * std.math.ldexp(@as(f64, 1.0), -26);
+        const exp_large: f64 = std.math.ldexp(@as(f64, 1.0), -14) * 65536.0;
+        for (0..bm) |mi| {
+            const v = if ((mi & 1) == 0) exp_small else exp_large;
+            @memset(ref64[mi * bn .. (mi + 1) * bn], v);
+        }
+        try report(out, "dsv41_dense_bf16_gemv_subnormal_overflow_65x65x96", util.common.compareF16VsF64(got_h, ref64), 1e-3);
     }
     try out.print("[PASS] deepseek41: all HI2 v6.2 + mHC + Sparse MLA + MoE Metal parity tests passed\n", .{});
 }
