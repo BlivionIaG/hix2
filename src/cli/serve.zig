@@ -3516,7 +3516,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
                         cmn.max_active_seqs,
                         eng_ptr.prefill_chunk,
                         eng_ptr.m.host_embed,
-                        if (eng_ptr.m.expert_pager) |*ep| ep.cfg.vram_budget_mb else @as(usize, 0),
+                        if (eng_ptr.m.expert_pager) |*ep| ep.core.cfg.vram_budget_mb else @as(usize, 0),
                         eng_ptr.enable_megakernel,
                         eng_ptr.m.mega_ctas,
                         active_spec,
