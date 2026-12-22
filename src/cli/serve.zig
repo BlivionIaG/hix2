@@ -802,6 +802,34 @@ pub fn computeQwen4StreamSizing(
     };
 }
 
+pub const Qwen4StreamHostFit = struct {
+    allow: bool,
+    max_slots: usize,
+};
+
+pub fn resolveQwen4StreamHostFit(
+    mem_avail_bytes: ?u64,
+    ple_ram_bytes: u64,
+    host_embed_bytes: u64,
+    moe_host_bytes: u64,
+    kv_host_tokens: usize,
+    per_slot_mirror_bytes: u64,
+    headroom_bytes: u64,
+    req_slots: usize,
+) Qwen4StreamHostFit {
+    const cap_req = @max(@as(usize, 1), req_slots);
+    if (kv_host_tokens > 0 or per_slot_mirror_bytes == 0) {
+        return .{ .allow = true, .max_slots = cap_req };
+    }
+    const avail = mem_avail_bytes orelse return .{ .allow = true, .max_slots = cap_req };
+    const reserved = ple_ram_bytes +| host_embed_bytes +| moe_host_bytes +| headroom_bytes;
+    if (avail < reserved +| per_slot_mirror_bytes) {
+        return .{ .allow = false, .max_slots = 0 };
+    }
+    const fit_slots: usize = @intCast((avail -| reserved) / per_slot_mirror_bytes);
+    return .{ .allow = true, .max_slots = @min(cap_req, @max(@as(usize, 1), fit_slots)) };
+}
+
 pub fn computeQwen4MaxSlots(
     mc: *const model_config.ModelConfig,
     est_per_slot_bytes: u64,
@@ -1356,8 +1384,19 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         .hc_shard_opt = q4_hc_shard_override,
         .explicit_moe_mb = explicit_moe_mb,
     });
+    const q4_mem_avail = qwen4_runner.qsa_kvstream.readLinuxMemAvailableBytes();
+    const q4_stream_headroom: u64 = (qwen4_runner.qsa_kvstream.Config{
+        .num_qsa_layers = 1,
+        .n_host_blocks = 1,
+        .n_ring_slots = 64,
+        .stage_cap_blocks = 1,
+        .block_bytes = 64,
+        .max_items = 64,
+    }).host_headroom_bytes;
+
     // On tight VRAM (e.g. 8 GiB TP=4 at 262K), All-VRAM QSA KV forces MoE offload or OOM;
-    // auto-enable qsa_kvstream (16K resident ring + host mirror) when it unlocks full fit/residency.
+    // auto-enable qsa_kvstream (16K resident ring + host mirror) only when it unlocks full
+    // residency or prevents MoE-offload OOM AND host MemAvailable can fit at least 1 mirror slot.
     if (eff_kv_resident_tokens == 0 and qwen4_runner.weights.countLayerKinds(&pack_info.mc).qsa > 0 and
         placement.full_weights_bytes +| placement.fixed_overhead_bytes > q4_avail_vram)
     {
@@ -1382,7 +1421,41 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
                 .hc_shard_opt = q4_hc_shard_override,
                 .explicit_moe_mb = explicit_moe_mb,
             });
-            if (auto_pl.full_weights_bytes +| auto_pl.fixed_overhead_bytes <= q4_avail_vram or auto_ovh < fixed_overflow_state) {
+            const auto_full_fits = (auto_pl.full_weights_bytes +| auto_pl.fixed_overhead_bytes <= q4_avail_vram);
+            const auto_moe_host: u64 = if (auto_full_fits) 0 else (auto_pl.full_weights_bytes -| auto_pl.offloaded_weights_bytes);
+            const auto_host_emb: u64 = if (auto_pl.host_embed) pack_info.embed_bytes else 0;
+            const auto_ple_ram: u64 = qwen4_runner.weights.estimateAutoPleRamBytes(pack_info.ple_ngram_bytes, auto_moe_host);
+            const host_fit = resolveQwen4StreamHostFit(
+                q4_mem_avail,
+                auto_ple_ram,
+                auto_host_emb,
+                auto_moe_host,
+                c.kv_host_tokens,
+                ss_auto.host_mirror_bytes,
+                q4_stream_headroom,
+                1,
+            );
+            const base_off_can_fit = (explicit_moe_mb == null) and
+                resolveAutoOffloadExWithPct(
+                q4_avail_vram,
+                placement.full_weights_bytes,
+                placement.offloaded_weights_bytes,
+                placement.fixed_overhead_bytes,
+                perRankRamBudgetMb(c.ram_budget_mb, c.tp_world),
+                min_moe_pool,
+                60,
+            ).can_fit;
+            const auto_off_can_fit = (explicit_moe_mb == null) and
+                resolveAutoOffloadExWithPct(
+                q4_avail_vram,
+                auto_pl.full_weights_bytes,
+                auto_pl.offloaded_weights_bytes,
+                auto_pl.fixed_overhead_bytes,
+                perRankRamBudgetMb(c.ram_budget_mb, c.tp_world),
+                min_moe_pool,
+                85,
+            ).can_fit;
+            if (host_fit.allow and (auto_full_fits or (!base_off_can_fit and auto_off_can_fit))) {
                 eff_kv_resident_tokens = auto_res;
                 q4_stream_sizing = computeQwen4StreamSizing(&pack_info.mc, q4_max_seq, eff_kv_mode, c.tp_world, want_q4_mtp, eff_kv_resident_tokens, c.kv_host_tokens, c.max_active_seqs);
                 fixed_overflow_state = (q4_stream_sizing orelse ss_auto).vram_bytes +| q4_non_kv_est;
@@ -1487,7 +1560,7 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const q4_full_kv_per_slot: u64 = q4_full_kv_est;
     const q4_non_kv_per_slot: u64 = q4_non_kv_est;
     const q4_avail_state: u64 = q4_avail_vram -| q4_fixed;
-    const q4_max_seqs: usize = computeQwen4MaxSlots(
+    var q4_max_seqs: usize = computeQwen4MaxSlots(
         &pack_info.mc,
         q4_est_full.per_slot_bytes,
         q4_avail_state,
@@ -1499,6 +1572,26 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         c.kv_host_tokens,
         c.max_active_seqs,
     );
+    if (eff_kv_resident_tokens > 0 and c.kv_host_tokens == 0) {
+        if (computeQwen4StreamSizing(&pack_info.mc, q4_max_seq, eff_kv_mode, c.tp_world, want_q4_mtp, eff_kv_resident_tokens, 0, 1)) |ss_1| {
+            const final_moe_host: u64 = if (offload_plan.moe_offload_vram_mb > 0) (full_w -| off_weights) else 0;
+            const final_host_emb: u64 = if (placement.host_embed) pack_info.embed_bytes else 0;
+            const final_ple_ram: u64 = qwen4_runner.weights.estimateAutoPleRamBytes(pack_info.ple_ngram_bytes, final_moe_host);
+            const fit_host = resolveQwen4StreamHostFit(
+                q4_mem_avail,
+                final_ple_ram,
+                final_host_emb,
+                final_moe_host,
+                0,
+                ss_1.host_mirror_bytes,
+                q4_stream_headroom,
+                q4_max_seqs,
+            );
+            if (fit_host.allow) {
+                q4_max_seqs = @min(q4_max_seqs, fit_host.max_slots);
+            }
+        }
+    }
     q4_stream_sizing = computeQwen4StreamSizing(
         &pack_info.mc,
         q4_max_seq,
@@ -3667,6 +3760,28 @@ test "resolveGlimmerPlacement auto-enables host_embed on tight VRAM without over
         error.OutOfMemory,
         resolveGlimmerPlacement(&mc, w_dev, w_host, false, false, 0, ecfg, true, tight_budget, tight_budget),
     );
+}
+
+test "resolveQwen4StreamHostFit blocks kvstream OOM on 32GiB PLE hosts and clamps mirror slots" {
+    const giB: u64 = 1024 * 1024 * 1024;
+    const miB: u64 = 1024 * 1024;
+    const headroom = 8 * giB;
+    const slot_mirror = 2880 * miB;
+
+    // 32 GiB host (28 GiB MemAvailable) + 20 GiB host PLE: cannot fit 1 mirror slot + 8 GiB headroom -> block auto-enable.
+    const tight_host = resolveQwen4StreamHostFit(28 * giB, 20 * giB, 0, 0, 0, slot_mirror, headroom, 4);
+    try std.testing.expect(!tight_host.allow);
+    try std.testing.expectEqual(@as(usize, 0), tight_host.max_slots);
+
+    // 48 GiB host (44 GiB MemAvailable) + 20 GiB PLE + 2 GiB MoE host: ~14 GiB left for mirrors -> fits 4 slots, not 8.
+    const med_host = resolveQwen4StreamHostFit(44 * giB, 20 * giB, 0, 2 * giB, 0, slot_mirror, headroom, 8);
+    try std.testing.expect(med_host.allow);
+    try std.testing.expectEqual(@as(usize, 4), med_host.max_slots);
+
+    // Explicit --kv-host-tokens bypasses auto-clamp.
+    const explicit_host = resolveQwen4StreamHostFit(28 * giB, 20 * giB, 0, 0, 262_144, slot_mirror, headroom, 4);
+    try std.testing.expect(explicit_host.allow);
+    try std.testing.expectEqual(@as(usize, 4), explicit_host.max_slots);
 }
 
 test "resolveAutoOffloadEx adapts Mistral-5-Nano TP=1 2.625 bpw vs TP=4 3.9 bpw" {
