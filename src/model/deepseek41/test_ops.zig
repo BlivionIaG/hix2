@@ -873,6 +873,7 @@ fn testSparseMlaOps(c: Ctx, out: anytype) !void {
             if (std.math.isNegativeInf(r)) {
                 if (!std.math.isNegativeInf(g)) return error.VerificationFailed;
             } else {
+                if (!std.math.isFinite(g)) return error.VerificationFailed;
                 const e = @abs(@as(f64, g) - @as(f64, r));
                 if (e > max_err) max_err = e;
             }

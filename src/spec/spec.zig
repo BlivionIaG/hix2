@@ -143,12 +143,16 @@ pub fn applyTopKTopP(probs: []f64, top_k: u32, top_p: f64, tmp_idx: []usize) voi
         }
     }
 
+    var tot_k: f64 = 0.0;
+    for (0..k_lim) |i| tot_k += probs[tmp_idx[i]];
+    const target_p = top_p * tot_k;
+
     var keep: usize = 0;
     var cum: f64 = 0.0;
     while (keep < k_lim) {
         cum += probs[tmp_idx[keep]];
         keep += 1;
-        if (top_p < 1.0 and cum >= top_p) break;
+        if (top_p < 1.0 and cum >= target_p) break;
     }
     if (keep == 0) keep = 1;
 
@@ -899,4 +903,12 @@ test "spec verifyGreedy and verifyStochasticF32WithScratch preserve target distr
     try std.testing.expectEqual(MtpStepsMode.k3, try parseMtpStepsMode("3"));
     try std.testing.expectError(error.InvalidArgument, parseMtpStepsMode("4"));
     try std.testing.expectError(error.InvalidArgument, parseMtpStepsMode("bogus"));
+
+    // Top-k followed by top-p applies nucleus mass to the renormalized top-k mass.
+    var probs_kp = [_]f64{ 0.4, 0.25, 0.15, 0.1, 0.1 };
+    var idx_kp: [5]usize = undefined;
+    applyTopKTopP(&probs_kp, 2, 0.9, &idx_kp);
+    try std.testing.expect(probs_kp[0] > 0.0);
+    try std.testing.expect(probs_kp[1] > 0.0);
+    try std.testing.expectEqual(@as(f64, 0.0), probs_kp[2]);
 }

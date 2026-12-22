@@ -186,10 +186,11 @@ pub const DeepSeek41Engine = struct {
             }
         }
         for (slots, 0..) |*sl, i| {
-            const mtp_kv_opt: ?mtp_mod.MtpKvState = if (eng.w.mtp) |*mw|
+            var mtp_kv_opt: ?mtp_mod.MtpKvState = if (eng.w.mtp) |*mw|
                 try mtp_mod.MtpKvState.init(device, mem_kind, &eng.w.mc, mw.stages.len, mw.n_taps)
             else
                 null;
+            errdefer if (mtp_kv_opt) |*mk| mk.deinit(device);
             sl.* = .{
                 .slot_idx = i,
                 .kv = try ds41_runner.KvState.init(device, mem_kind, &eng.w.mc, rcfg),

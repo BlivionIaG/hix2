@@ -771,6 +771,11 @@ pub fn defaultsForArch(arch: ModelArch) ModelConfig {
             .norm_topk_prob = true,
             .routed_scaling_factor = 1.0,
             .mxfp_group_size = 32,
+            .engram_max_ngram_size = 4,
+            .engram_vocab_size = 16_000_000,
+            .engram_n_heads = 8,
+            .engram_head_dim = 256,
+            .engram_pad_token_id = 2,
         },
         .mistral5 => blk_m5: {
             var m5 = ModelConfig{
@@ -1571,10 +1576,9 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                 if (it == .integer and it.integer >= 0 and it.integer < 64) {
                     const lid: u32 = @intCast(it.integer);
                     mask |= (@as(u64, 1) << @intCast(lid));
-                    if (e_len < mc.engram_layer_ids.len) {
-                        mc.engram_layer_ids[e_len] = lid;
-                        e_len += 1;
-                    }
+                    if (e_len >= mc.engram_layer_ids.len) return error.UnsupportedModelDimensions;
+                    mc.engram_layer_ids[e_len] = lid;
+                    e_len += 1;
                 }
             }
             mc.engram_layer_mask = mask;
@@ -2763,4 +2767,15 @@ test "parseConfigJson extracts DeepSeek-V4.1-Flash HI2 v6.2 checkpoint schema" {
     ;
     const mc_no_hd = try parseConfigJson(std.testing.allocator, no_hd);
     try std.testing.expectEqual(@as(u32, 512), mc_no_hd.head_dim);
+    try std.testing.expectEqual(@as(u32, 4), mc.engram_max_ngram_size);
+    try std.testing.expectEqual(@as(u32, 8), mc.engram_n_heads);
+    try std.testing.expectEqual(@as(u32, 256), mc.engram_head_dim);
+    try std.testing.expectEqual(@as(u32, 16_000_000), mc.engram_vocab_size);
+    try std.testing.expectEqual(@as(u32, 2), mc.engram_pad_token_id);
+
+    const too_many_engrams =
+        \\{"architectures":["DeepseekV41ForCausalLM"],"hidden_size":5120,"num_hidden_layers":40,
+        \\ "num_attention_heads":64,"engram_layer_ids":[0,1,2,3,4,5,6,7,8]}
+    ;
+    try std.testing.expectError(error.UnsupportedModelDimensions, parseConfigJson(std.testing.allocator, too_many_engrams));
 }

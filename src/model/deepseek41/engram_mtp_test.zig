@@ -143,7 +143,9 @@ pub fn runTestDeepSeekEngramMtp(
                     engram_mod.dequantMxfp8RowF64(raw_q[r * hd ..][0..hd], raw_sc[r * n_sc ..][0..n_sc], &ref_row);
                 }
                 for (0..hd) |d| {
-                    const diff = @abs(f16BitsToF64(got[r * hd + d]) - ref_row[d]);
+                    const gv = f16BitsToF64(got[r * hd + d]);
+                    if (!std.math.isFinite(gv)) return error.ParityMismatch;
+                    const diff = @abs(gv - ref_row[d]);
                     if (diff > max_err) max_err = diff;
                 }
             }
@@ -206,7 +208,9 @@ pub fn runTestDeepSeekEngramMtp(
                     const wv = @as(f64, mxfp.fp8E4m3ToF32(w_q[ni * k + ki])) * sc;
                     ref += av * wv;
                 }
-                const diff = @abs(f16BitsToF64(got[mi * n + ni]) - ref);
+                const gv = f16BitsToF64(got[mi * n + ni]);
+                if (!std.math.isFinite(gv)) return error.ParityMismatch;
+                const diff = @abs(gv - ref);
                 if (diff > max_err) max_err = diff;
             }
         }
@@ -275,7 +279,9 @@ pub fn runTestDeepSeekEngramMtp(
         try arena.copyOut(device, std.mem.sliceAsBytes(got), res_s);
         var max_err: f64 = 0.0;
         for (got, res_f64) |g, r| {
-            const diff = @abs(f16BitsToF64(g) - r);
+            const gv = f16BitsToF64(g);
+            if (!std.math.isFinite(gv)) return error.ParityMismatch;
+            const diff = @abs(gv - r);
             if (diff > max_err) max_err = diff;
         }
         if (!(max_err < 1e-2)) return error.ParityMismatch;
@@ -324,7 +330,9 @@ pub fn runTestDeepSeekEngramMtp(
         try arena.copyOut(device, std.mem.sliceAsBytes(got), out_s);
         var max_err: f64 = 0.0;
         for (got, ref_taps) |g, r| {
-            const diff = @abs(f16BitsToF64(g) - r);
+            const gv = f16BitsToF64(g);
+            if (!std.math.isFinite(gv)) return error.ParityMismatch;
+            const diff = @abs(gv - r);
             if (diff > max_err) max_err = diff;
         }
         if (!(max_err < 5e-3)) return error.ParityMismatch;
@@ -416,7 +424,9 @@ pub fn runTestDeepSeekEngramMtp(
                         acc += @exp(scores_f64[ki] - mx) * f16BitsToF64(kp[d]);
                     }
                     const ref = acc / denom;
-                    const diff = @abs(f16BitsToF64(got[(bi * n_heads + hi) * hd + d]) - ref);
+                    const gv = f16BitsToF64(got[(bi * n_heads + hi) * hd + d]);
+                    if (!std.math.isFinite(gv)) return error.ParityMismatch;
+                    const diff = @abs(gv - ref);
                     if (diff > max_err) max_err = diff;
                 }
             }
@@ -482,6 +492,7 @@ pub fn runTestDeepSeekEngramMtp(
         try arena.copyOut(device, std.mem.sliceAsBytes(got_log), log_s);
         var max_err: f64 = 0.0;
         for (got_log, logits_f64) |g, r| {
+            if (!std.math.isFinite(g)) return error.ParityMismatch;
             const diff = @abs(@as(f64, g) - r);
             if (diff > max_err) max_err = diff;
         }
@@ -527,6 +538,7 @@ pub fn runTestDeepSeekEngramMtp(
             var ref: f64 = 0.0;
             for (0..h) |d| ref += f16BitsToF64(hid_h[bi * h + d]) * bf16BitsToF64(pw_bf[d]);
             for (0..r) |d| ref += f16BitsToF64(me_h[bi * r + d]) * bf16BitsToF64(pw_bf[h + d]);
+            if (!std.math.isFinite(got[bi])) return error.ParityMismatch;
             const diff = @abs(@as(f64, got[bi]) - ref);
             if (diff > max_err) max_err = diff;
         }
@@ -624,7 +636,9 @@ pub fn runTestDeepSeekEngramMtp(
                         const sc = @as(f64, mxfp.ue8m0OcpToF32(w_sc[@as(usize, eid) * s_stride + ni * (k / 32) + (ki / 32)]));
                         ref += f16BitsToF64(a_h[mi * k + ki]) * e2m1ToF64(nib) * sc;
                     }
-                    const diff = @abs(f16BitsToF64(got[p_idx * n + ni]) - ref);
+                    const gv = f16BitsToF64(got[p_idx * n + ni]);
+                    if (!std.math.isFinite(gv)) return error.ParityMismatch;
+                    const diff = @abs(gv - ref);
                     if (diff > max_err) max_err = diff;
                 }
             }
@@ -709,7 +723,9 @@ pub fn runTestDeepSeekEngramMtp(
                 for (0..row_ids.len) |ri| {
                     engram_mod.dequantMxfp8RowF64(rq[ri * hd ..][0..hd], rsc[ri * ns ..][0..ns], ref_row);
                     for (0..hd) |d| {
-                        const diff = @abs(f16BitsToF64(got[ri * hd + d]) - ref_row[d]);
+                        const gv = f16BitsToF64(got[ri * hd + d]);
+                        if (!std.math.isFinite(gv)) return error.ParityMismatch;
+                        const diff = @abs(gv - ref_row[d]);
                         if (diff > max_err) max_err = diff;
                     }
                 }

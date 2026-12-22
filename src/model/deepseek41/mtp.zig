@@ -57,6 +57,7 @@ pub const MtpStageWeights = struct {
     wo_a_group_k: u32,
     wo_a_q_stride: u64,
     wo_a_sc_stride: u64,
+    wo_a_scale_2d32: bool,
     wo_b: Mxfp8MatrixGpu,
 
     ffn_norm_va: u64,
@@ -162,6 +163,7 @@ pub const MtpWeights = struct {
 
         if (m_emb_res.meta.dtype != m_head_res.meta.dtype) return error.UnsupportedDType;
         if (m_emb_res.meta.dtype != .bf16 and m_emb_res.meta.dtype != .f16) return error.UnsupportedDType;
+        const markov_is_bf16 = (m_emb_res.meta.dtype == .bf16);
         const m_emb = try globals_arena.allocUpload(device, m_emb_res.bytes, 256);
         const m_head = try globals_arena.allocUpload(device, m_head_res.bytes, 256);
         const conf_w = try globals_arena.allocUpload(device, conf_res.bytes, 256);
@@ -213,7 +215,10 @@ pub const MtpWeights = struct {
 
             if (o_rank % 32 != 0 or o_grp_in % 32 != 0) return error.UnsupportedModelDimensions;
             const wo_a_q_stride = @as(u64, o_rank) * o_grp_in;
-            const wo_a_sc_stride = @as(u64, o_rank / 32) * (o_grp_in / 32);
+            const wo_a_sc_stride: u64 = if (wo_a.scale_2d32)
+                @as(u64, o_rank / 32) * (o_grp_in / 32)
+            else
+                @as(u64, o_rank) * (o_grp_in / 32);
 
             const ffn_norm = try uploadRawF16OrBf16(device, &s_arena, try reqMtpTensor(dir, try std.fmt.bufPrint(&nb, "mtp.{d}.ffn_norm.weight", .{s_u32})));
             const gate_w = try uploadRawF16OrBf16(device, &s_arena, try reqMtpTensor(dir, try std.fmt.bufPrint(&nb, "mtp.{d}.ffn.gate.weight", .{s_u32})));
@@ -253,6 +258,7 @@ pub const MtpWeights = struct {
                 .wo_a_group_k = o_grp_in,
                 .wo_a_q_stride = wo_a_q_stride,
                 .wo_a_sc_stride = wo_a_sc_stride,
+                .wo_a_scale_2d32 = wo_a.scale_2d32,
                 .wo_b = wo_b,
                 .ffn_norm_va = ffn_norm.va,
                 .ffn_norm_is_bf16 = ffn_norm.is_bf16,
@@ -300,7 +306,7 @@ pub const MtpWeights = struct {
             .norm_is_bf16 = final_norm.is_bf16,
             .markov_embed_va = m_emb.va,
             .markov_head_va = m_head.va,
-            .markov_is_bf16 = (m_emb_res.meta.dtype == .bf16),
+            .markov_is_bf16 = markov_is_bf16,
             .confidence_proj_va = conf_w.va,
             .confidence_w_dtype = conf_dtype,
             .total_vram_bytes = total_vram,
@@ -1128,7 +1134,7 @@ pub const MtpRuntime = struct {
                     .n_rows = st_w.wo_a_group_n,
                     .k_cols = st_w.wo_a_group_k,
                     .group_size = 32,
-                    .scale_2d32 = true,
+                    .scale_2d32 = st_w.wo_a_scale_2d32,
                 };
                 try launchMxfp8Matmul(self.device, self.q, &self.mk, gmat, self.wo_a_in_va, b, self.wo_a_out_va);
                 try self.sub(self.bk.strided_copy_2d, .{ (b * o_rank + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41StridedCopy2dArgs{

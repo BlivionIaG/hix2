@@ -40,8 +40,11 @@ pub const RunnerConfig = struct {
 pub fn validateEngramSupport(mc: *const model_config.ModelConfig, allow_no_engram: bool) !void {
     if (allow_no_engram) return;
     if (mc.engram_layer_mask != 0 or mc.engram_layer_ids_len > 0) {
-        if (mc.engram_max_ngram_size < 2 or mc.engram_n_heads == 0 or
-            mc.engram_head_dim == 0 or (mc.engram_head_dim % 32) != 0)
+        const max_ngram = if (mc.engram_max_ngram_size > 0) mc.engram_max_ngram_size else ds41_cfg.DeepSeek41Defaults.engram_max_ngram_size;
+        const n_heads = if (mc.engram_n_heads > 0) mc.engram_n_heads else ds41_cfg.DeepSeek41Defaults.engram_n_heads;
+        const head_dim = if (mc.engram_head_dim > 0) mc.engram_head_dim else ds41_cfg.DeepSeek41Defaults.engram_head_dim;
+        if (max_ngram < 2 or n_heads == 0 or
+            head_dim == 0 or (head_dim % 32) != 0)
         {
             return error.UnsupportedEngramLayers;
         }
@@ -455,10 +458,10 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
                 engram_raw_q_s[es] = try ea.alloc(m * n_cols * tbl.head_dim, 256);
                 engram_raw_sc_s[es] = try ea.alloc(m * n_cols * tbl.n_scales, 256);
             }
-            engram_arena = ea;
             engram_row_ids_host = try allocator.alloc(u64, m * max_cols);
             engram_emb_va = (try arena.alloc(m * max_wkv_k * 2, 256)).va;
             engram_kv_va = (try arena.alloc(m * (hc + 1) * h * 2, 256)).va;
+            engram_arena = ea;
         }
 
         return .{

@@ -983,7 +983,7 @@ pub fn main(init: std.process.Init) !void {
         );
     }
     if (cli.run_bench_deepseek41) {
-        try deepseek41_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, active_model_cfg, @intCast(cli.prefill_len), cli.iters, cli.allow_no_engram, out);
+        try deepseek41_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, tokenizer_path, active_model_cfg, @intCast(cli.prefill_len), cli.iters, cli.allow_no_engram, out);
     }
     if (cli.run_bench_deepseek41_kernels) {
         try deepseek41_test.runBenchDeepSeek41Kernels(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);

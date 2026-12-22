@@ -12,6 +12,7 @@ const model_config = @import("../../loader/model_config.zig");
 const tokenizer_mod = @import("../../loader/tokenizer.zig");
 const st = @import("../../loader/safetensors.zig");
 const mxfp = @import("../../quant/mxfp.zig");
+const ds41_cfg = @import("config.zig");
 const uni = @import("engram_unicode.zig");
 
 pub const DEAD_TOKEN: i32 = -1;
@@ -430,12 +431,13 @@ pub const EngramLayout = struct {
     n_layers: usize = 0,
 
     pub fn fromConfig(mc: *const model_config.ModelConfig, tmap: *const CompressedTokenMap) !EngramLayout {
-        const max_ngram = mc.engram_max_ngram_size;
-        const n_heads = mc.engram_n_heads;
-        const head_dim = mc.engram_head_dim;
+        const max_ngram = if (mc.engram_max_ngram_size > 0) mc.engram_max_ngram_size else ds41_cfg.DeepSeek41Defaults.engram_max_ngram_size;
+        const n_heads = if (mc.engram_n_heads > 0) mc.engram_n_heads else ds41_cfg.DeepSeek41Defaults.engram_n_heads;
+        const head_dim = if (mc.engram_head_dim > 0) mc.engram_head_dim else ds41_cfg.DeepSeek41Defaults.engram_head_dim;
+        const engram_vocab_size = if (mc.engram_vocab_size > 0) mc.engram_vocab_size else ds41_cfg.DeepSeek41Defaults.engram_vocab_size;
         if (max_ngram < 2 or max_ngram > MAX_NGRAM_SIZE) return error.UnsupportedModelDimensions;
         if (n_heads == 0 or n_heads > MAX_HEADS or head_dim == 0 or (head_dim % 32) != 0) return error.UnsupportedModelDimensions;
-        if (mc.engram_vocab_size < 2) return error.UnsupportedModelDimensions;
+        if (engram_vocab_size < 2) return error.UnsupportedModelDimensions;
         if (mc.engram_compressed_vocab_size != 0 and tmap.compressed_vocab_size != mc.engram_compressed_vocab_size) {
             return error.InvalidTokenizerCompressedVocab;
         }
@@ -488,7 +490,7 @@ pub const EngramLayout = struct {
             var col_idx: usize = 0;
             var running_off: u64 = 0;
             for (0..max_ngram - 1) |si| {
-                var cand: u64 = mc.engram_vocab_size - 1;
+                var cand: u64 = engram_vocab_size - 1;
                 for (0..n_heads) |hi| {
                     cand += 1;
                     while (!isPrimeU64(cand) or seen.contains(cand)) : (cand += 1) {}
@@ -1147,4 +1149,19 @@ test "deepseek41 EngramNvmeStore gathers exact MXFP8 weight and scale bytes with
     try std.testing.expectEqualSlices(u8, s_bytes[0..2], out_sc[2..4]);
     try std.testing.expectEqual(@as(u64, 2), store.tables[0].?.cache_misses);
     try std.testing.expectEqual(@as(u64, 1), store.tables[0].?.cache_hits);
+
+    var partial_mc = model_config.ModelConfig{};
+    partial_mc.engram_layer_mask = @as(u64, 1) << 1;
+    const tok_json2 =
+        \\{"version":"1.0","model":{"type":"BPE","vocab":{"<s>":0,"</s>":1,"<pad>":2},"merges":[]}}
+    ;
+    var tok2 = try tokenizer_mod.BpeTokenizer.loadFromSlice(allocator, tok_json2);
+    defer tok2.deinit();
+    var tmap2 = try buildCompressedTokenMap(allocator, &tok2);
+    defer tmap2.deinit(allocator);
+    const def_lay = try EngramLayout.fromConfig(&partial_mc, &tmap2);
+    try std.testing.expectEqual(ds41_cfg.DeepSeek41Defaults.engram_max_ngram_size, def_lay.max_ngram_size);
+    try std.testing.expectEqual(ds41_cfg.DeepSeek41Defaults.engram_n_heads, def_lay.n_heads);
+    try std.testing.expectEqual(ds41_cfg.DeepSeek41Defaults.engram_head_dim, def_lay.head_dim);
+    try std.testing.expect(def_lay.layers[0].primes[0][0] >= ds41_cfg.DeepSeek41Defaults.engram_vocab_size);
 }
