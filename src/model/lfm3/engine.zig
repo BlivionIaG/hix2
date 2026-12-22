@@ -59,6 +59,7 @@ pub const EngineConfig = struct {
     steer_allow_hook_mismatch: bool = false,
     steer_vram_bytes: usize = 0,
     spotlight_head_path: ?[]const u8 = null,
+    weights_bytes_override: usize = 0,
 };
 
 pub const image_token_id: u32 = 125030;
@@ -83,7 +84,8 @@ pub fn steerVramBytes(cfg: EngineConfig) usize {
 /// VRAM reserved inside `Lfm3Engine.arena`: weights + activations + one `SeqState` per slot.
 pub fn estimateArenaVramBytes(cfg: EngineConfig) usize {
     const vis: usize = (if (cfg.vision) vision_mod.Vision.weights_bytes + vision_mod.Vision.bytes(cfg.max_image_patches) else 0) + (if (cfg.audio) audio_mod.Audio.weights_bytes + audio_mod.Audio.bytes() else 0) + (if (cfg.vision or cfg.audio) cfg.max_active_seqs * (img_emb_bytes + 256) else 0) + (if (cfg.speech) speech_mod.Speech.weights_bytes + speech_mod.Speech.bytes() + 8192 + cfg.max_active_seqs * 4352 else 0);
-    return vis + weights_budget + runner.Runner.bytes(cfg.max_chunk, @intCast(cfg.max_active_seqs)) + @as(usize, cfg.max_chunk) * C.hidden * 2 +
+    const wb: usize = if (cfg.weights_bytes_override > 0) cfg.weights_bytes_override else weights_budget;
+    return vis + wb + runner.Runner.bytes(cfg.max_chunk, @intCast(cfg.max_active_seqs)) + @as(usize, cfg.max_chunk) * C.hidden * 2 +
         cfg.max_active_seqs * (runner.SeqState.bytes(cfg.max_seq_len) + snapCap(cfg) * runner.SeqState.conv_bytes + 1280) + 4 * 1024 * 1024;
 }
 
@@ -587,11 +589,14 @@ pub const Lfm3Engine = struct {
     fn copyKvPrefix(self: *Lfm3Engine, dst_sl: *const Slot, src_sl: *const Slot, tokens: u32, snap_k: usize, snap_idx: usize) !void {
         const dst = &dst_sl.state;
         const src = &src_sl.state;
-        const n = runner.SeqState.kvPrefixBytes(tokens);
+        const n_full = runner.SeqState.kvPrefixBytes(tokens);
+        const swa_cap: u32 = @intCast(runner.SeqState.swa_ring_pages * runner.page_size);
+        const n_swa = runner.SeqState.kvPrefixBytes(@min(tokens, swa_cap));
         var descs: [32]abi.Hix2BlitDesc = undefined;
         var nd: usize = 0;
         for (0..C.layers) |li| {
             if (src.k_cache[li] == 0) continue;
+            const n = if (C.kinds[li] == .sliding_attn) n_swa else n_full;
             descs[nd] = .{ .dst_va = dst.k_cache[li], .src_va = src.k_cache[li], .nbytes = n, .flags = 0 };
             nd += 1;
             descs[nd] = .{ .dst_va = dst.v_cache[li], .src_va = src.v_cache[li], .nbytes = n, .flags = 0 };

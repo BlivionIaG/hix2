@@ -1873,6 +1873,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     var lfm3_has_vision = c.active_model_cfg.arch != .lfm3;
     var lfm3_has_audio = c.active_model_cfg.arch != .lfm3;
     var lfm3_has_speech = c.active_model_cfg.arch != .lfm3;
+    var lfm3_weights_bytes: usize = 0;
     if (hix2pack.Hix2PackStream.open(c.allocator, pfp, false, false)) |pf_val| {
         var pf = pf_val;
         defer pf.deinit();
@@ -1880,6 +1881,16 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         lfm3_has_audio = pf.getEntry("model.audio_encoder.downsample.conv_in.weight") != null;
         lfm3_has_speech = pf.getEntry("model.depth_decoder.depth_linear.weight") != null and
             pf.getEntry("audio_tokenizer.decoder.lin.weight") != null;
+        var text_bytes: usize = 32 * 1024 * 1024;
+        for (pf.entries) |e| {
+            if (std.mem.startsWith(u8, e.name, "model.vision_tower.") or
+                std.mem.startsWith(u8, e.name, "model.audio_encoder.") or
+                std.mem.startsWith(u8, e.name, "model.depth_decoder.") or
+                std.mem.startsWith(u8, e.name, "audio_tokenizer.") or
+                std.mem.startsWith(u8, e.name, "model.multi_modal_projector.")) continue;
+            text_bytes += (@as(usize, @intCast(e.byte_len)) + 255) & ~@as(usize, 255);
+        }
+        if (text_bytes > 32 * 1024 * 1024) lfm3_weights_bytes = text_bytes;
     } else |_| {}
     const auto_sh_path = if (c.spotlight_head_path == null)
         try lfm3_loader.autoDetectSpotlightHeadPath(c.allocator, c.io, pfp)
@@ -1897,6 +1908,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         .audio = !c.spotlight and lfm3_has_audio,
         .speech = !c.spotlight and lfm3_has_speech,
         .enforce_zero_eager_decode = true,
+        .weights_bytes_override = lfm3_weights_bytes,
         .steer_file = c.steer_file,
         .steer_alpha = c.steer_alpha,
         .steer_layers = c.steer_layers,
@@ -1936,6 +1948,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         .tp_world = 1,
         .avail_scratch_vram = lfm3_rem,
         .scratch_bytes_per_tok = lfm3_per_tok,
+        .cu_tok_mult = if (lfm3_cu_count <= 40) 28 else 8,
     });
     const eng = try lfm3_engine.Lfm3Engine.initFromPack(c.allocator, c.io, c.device, c.q, opts.sig, c.hsaco_dir, c.mem_kind, pfp, ecfg);
     defer eng.deinit();
