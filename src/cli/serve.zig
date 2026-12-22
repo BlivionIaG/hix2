@@ -654,7 +654,6 @@ pub const CommonServeOpts = struct {
     gpu_ids: []const u32 = &.{0},
     gpu_mem_util: f64,
     max_seq_len_opt: ?usize,
-    prefill_chunk_opt: ?usize = null,
     max_active_seqs: usize,
     ram_budget_mb: usize = 0,
     moe_offload_pct: ?u8 = null,
@@ -3304,11 +3303,50 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         );
         return error.OutOfMemory;
     }
+    const ink_mc = c.active_model_cfg;
+    const ink_inter_loc: u64 = @max(@as(u64, 1), @as(u64, ink_mc.intermediate_size) / w64);
+    const ink_ws_per_tok: u64 = @as(u64, ink_mc.hidden_size) * 144 +
+        @as(u64, ink_mc.num_experts_per_tok) * (ink_inter_loc * 4 + @as(u64, ink_mc.hidden_size) * 5 + 12) +
+        @as(u64, ink_mc.num_attention_heads) * (@as(u64, ink_mc.head_dim) + 2) * 32 * 4;
+    // Inkling-2 prefill workspace & kernels are validated up to chunk=1024 (prefill_test M_max=1024;
+    // chunk=2048 corrupts 16K/64K needle output and drops offload KV below 128K).
+    // Reserve the full workspace delta above INKLING2_BASELINE_PREFILL_WS_BYTES (640 MiB inside
+    // computeInkling2RuntimeHeadroom) so no unbudgeted token credit is needed at selection time.
+    const ink_offload_target_chunk: u32 = if (offload_plan.moe_offload_vram_mb > 0) 1024 else 768;
+    const ink_target_ws_bytes: u64 = INKLING2_PREFILL_WS_BASE_BYTES + @as(u64, ink_offload_target_chunk) * ink_ws_per_tok;
+    const ink_extra_req: u64 = if (offload_plan.moe_offload_vram_mb > 0)
+        ink_target_ws_bytes -| INKLING2_BASELINE_PREFILL_WS_BYTES
+    else
+        0;
+    const ink_extra_scratch: u64 = if (ink_extra_req > 0 and ink_extra_req <= avail_budget / 10) ink_extra_req else 0;
+
+    const sizing = if (ink_extra_scratch > 0) resolveServingSeqAndKvBlocks(.{
+        .has_pack = pack.has_pack,
+        .pack_payload_bytes = pack.payload_bytes,
+        .pack_hi2_bytes = pack.hi2_bytes,
+        .pack_dense_i8_bytes = pack.dense_i8_bytes,
+        .pack_has_dspark = pack.has_dspark,
+        .pack_is_single_copy = pack.is_single_copy,
+        .tp_world = c.tp_world,
+        .rank0_vram_bytes = min_vram_bytes,
+        .gpu_mem_utilization = c.gpu_mem_util,
+        .kv_mode = opts.kv_cache_mode,
+        .speculator_mode = c.speculator_mode,
+        .max_active_seqs = c.max_active_seqs,
+        .vision_max_cells = vis_cells_budget,
+        .explicit_max_seq_len = c.max_seq_len_opt,
+        .moe_offload_vram_mb = offload_plan.moe_offload_vram_mb,
+        .extra_prefill_scratch_bytes = ink_extra_scratch,
+        .model_cfg = c.active_model_cfg,
+        .weights_per_rank_override = placement.offloaded_per_rank,
+        .dspark_max_reqs = placement.dspark_max_reqs,
+    }) else placement.sizing;
+
     if (placement.auto_host_embed) {
         try out.print("[hix2-serve] auto-enabled --host-embed for Inkling2 on tight VRAM ({d} MiB freed/rank, moe_offload_vram_mb={d}, max_seq_len={d})\n", .{
             pack.embed_bytes / (1024 * 1024),
             offload_plan.moe_offload_vram_mb,
-            placement.sizing.max_seq_len,
+            sizing.max_seq_len,
         });
     }
     if (offload_plan.moe_offload_vram_mb > 0 and offload_plan.moe_offload_ram_mb > 0 and c.spill_dir == null) {
@@ -3355,44 +3393,6 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         SpillPaths{ .allocator = c.allocator };
     defer spill.deinit();
 
-    const ink_mc = c.active_model_cfg;
-    const ink_inter_loc: u64 = @max(@as(u64, 1), @as(u64, ink_mc.intermediate_size) / w64);
-    const ink_ws_per_tok: u64 = @as(u64, ink_mc.hidden_size) * 144 +
-        @as(u64, ink_mc.num_experts_per_tok) * (ink_inter_loc * 4 + @as(u64, ink_mc.hidden_size) * 5 + 12) +
-        @as(u64, ink_mc.num_attention_heads) * (@as(u64, ink_mc.head_dim) + 2) * 32 * 4;
-    // Inkling-2 prefill workspace & kernels are validated up to chunk=1024 (prefill_test M_max=1024;
-    // chunk=2048 corrupts 16K/64K needle output and drops offload KV below 128K).
-    // Reserve the full workspace delta above INKLING2_BASELINE_PREFILL_WS_BYTES (640 MiB inside
-    // computeInkling2RuntimeHeadroom) so no unbudgeted token credit is needed at selection time.
-    const ink_offload_target_chunk: u32 = if (offload_plan.moe_offload_vram_mb > 0) 1024 else 768;
-    const ink_target_ws_bytes: u64 = INKLING2_PREFILL_WS_BASE_BYTES + @as(u64, ink_offload_target_chunk) * ink_ws_per_tok;
-    const ink_extra_req: u64 = if (offload_plan.moe_offload_vram_mb > 0)
-        ink_target_ws_bytes -| INKLING2_BASELINE_PREFILL_WS_BYTES
-    else
-        0;
-    const ink_extra_scratch: u64 = if (ink_extra_req > 0 and ink_extra_req <= avail_budget / 10) ink_extra_req else 0;
-
-    const sizing = if (ink_extra_scratch > 0) resolveServingSeqAndKvBlocks(.{
-        .has_pack = pack.has_pack,
-        .pack_payload_bytes = pack.payload_bytes,
-        .pack_hi2_bytes = pack.hi2_bytes,
-        .pack_dense_i8_bytes = pack.dense_i8_bytes,
-        .pack_has_dspark = pack.has_dspark,
-        .pack_is_single_copy = pack.is_single_copy,
-        .tp_world = c.tp_world,
-        .rank0_vram_bytes = min_vram_bytes,
-        .gpu_mem_utilization = c.gpu_mem_util,
-        .kv_mode = opts.kv_cache_mode,
-        .speculator_mode = c.speculator_mode,
-        .max_active_seqs = c.max_active_seqs,
-        .vision_max_cells = vis_cells_budget,
-        .explicit_max_seq_len = c.max_seq_len_opt,
-        .moe_offload_vram_mb = offload_plan.moe_offload_vram_mb,
-        .extra_prefill_scratch_bytes = ink_extra_scratch,
-        .model_cfg = c.active_model_cfg,
-        .weights_per_rank_override = placement.offloaded_per_rank,
-        .dspark_max_reqs = placement.dspark_max_reqs,
-    }) else placement.sizing;
     var opt_tok: ?tokenizer.BpeTokenizer = if (c.tokenizer_path) |tp| try tokenizer.BpeTokenizer.loadFromFile(c.allocator, tp) else null;
     defer if (opt_tok) |*t| t.deinit();
     const tok_ptr: ?*const tokenizer.BpeTokenizer = if (opt_tok) |*t| t else null;
@@ -3417,7 +3417,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const ink_per_tok_scratch: u64 = @as(u64, ink_mc.hidden_size) * 16 +
         @as(u64, ink_mc.num_experts_per_tok) * (ink_inter_loc * 4 + @as(u64, ink_mc.hidden_size) * 4) +
         @as(u64, ink_mc.num_attention_heads) * @as(u64, ink_mc.head_dim) * 16;
-    const ink_prefill_chunk: usize = c.prefill_chunk_opt orelse selectInkling2RuntimePrefillChunk(
+    const ink_prefill_chunk: usize = selectInkling2RuntimePrefillChunk(
         ink_cu_count,
         c.tp_world,
         ink_rem_vram,

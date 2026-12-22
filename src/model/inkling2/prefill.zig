@@ -1349,7 +1349,7 @@ fn submitVisitMoEA8PrefillCore(
         return;
     }
 
-    const use_bm16 = (count <= 96) and (k.moe_prefill_a8_bm16 != null);
+    const use_bm16 = (count <= 16 * @as(usize, emod)) and (k.moe_prefill_a8_bm16 != null);
     const tile_bm: u32 = if (use_bm16) 16 else 32;
     const moe_k: hal.KernelDesc = if (use_bm16) k.moe_prefill_a8_bm16.? else k.moe_prefill_a8_v8;
     const tiles_w13: u32 = ws.max_tiles_w13;
