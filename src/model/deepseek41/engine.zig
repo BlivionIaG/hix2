@@ -19,10 +19,10 @@ pub const max_batch_slots: usize = 8;
 
 pub const EngineConfig = struct {
     max_seq_len: u32 = 262_144,
-    max_chunk: u32 = 256,
+    max_chunk: u32 = 2048,
     max_active_seqs: usize = 4,
     prefill_nax_min_m: u32 = 16,
-    nax_row_chunk: u32 = 2048,
+    nax_row_chunk: u32 = 5120,
     served_model_name: []const u8 = "deepseek41",
 };
 

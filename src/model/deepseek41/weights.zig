@@ -60,6 +60,7 @@ pub const LayerWeights = struct {
     kv_norm_va: u64,
     kv_norm_is_bf16: bool,
     wo_a_groups: []Hi2MatrixGpu, // o_groups slices of [o_lora_rank, group_in]
+    wo_a_descs_va: u64, // Hix2Hi2V6Desc[o_groups]
     wo_b: Hi2MatrixGpu,
     attn_sink_va: u64, // float[num_attention_heads]
     compressor: ?CompressorGpu = null,
@@ -72,6 +73,7 @@ pub const LayerWeights = struct {
     gate_bias_va: u64,
     shared_w1: Hi2MatrixGpu,
     shared_w3: Hi2MatrixGpu,
+    shared_w13_descs_va: u64, // Hix2Hi2V6Desc[2] (w1, w3)
     shared_w2: Hi2MatrixGpu,
     w1_descs_va: u64, // Hix2Hi2V6Desc[n_routed_experts]
     w3_descs_va: u64,
@@ -348,6 +350,10 @@ pub fn loadFromDir(
                 wo_a_groups[g] = try uploadHi2MatrixFromBlob(device, &l_arena, sub_blob, true);
             }
         }
+        const wo_a_descs = try allocator.alloc(abi.Hix2Hi2V6Desc, o_groups);
+        defer allocator.free(wo_a_descs);
+        for (wo_a_groups, 0..) |g_mat, g| wo_a_descs[g] = g_mat.desc;
+        const wo_a_descs_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(wo_a_descs), 256)).va;
 
         const ratio = ds41_cfg.compressRatioAt(&mc, l);
         const is_kv_src = (ratio > 0) and ds41_cfg.isKvSourceLayer(&mc, l);
@@ -389,6 +395,8 @@ pub fn loadFromDir(
 
         const sh_w1 = try loadHi2MatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w1", .{l}), &mc, true);
         const sh_w3 = try loadHi2MatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w3", .{l}), &mc, true);
+        const sh_w13_descs = [2]abi.Hix2Hi2V6Desc{ sh_w1.desc, sh_w3.desc };
+        const shared_w13_descs_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(&sh_w13_descs), 256)).va;
         const sh_w2 = try loadHi2MatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w2", .{l}), &mc, true);
 
         const w1_descs = try allocator.alloc(abi.Hix2Hi2V6Desc, ne);
@@ -422,6 +430,7 @@ pub fn loadFromDir(
             .kv_norm_va = kv_norm.va,
             .kv_norm_is_bf16 = kv_norm.is_bf16,
             .wo_a_groups = wo_a_groups,
+            .wo_a_descs_va = wo_a_descs_va,
             .wo_b = wo_b,
             .attn_sink_va = attn_sink_va,
             .compressor = comp_opt,
@@ -433,6 +442,7 @@ pub fn loadFromDir(
             .gate_bias_va = gate_bias_va,
             .shared_w1 = sh_w1,
             .shared_w3 = sh_w3,
+            .shared_w13_descs_va = shared_w13_descs_va,
             .shared_w2 = sh_w2,
             .w1_descs_va = w1_descs_va,
             .w3_descs_va = w3_descs_va,

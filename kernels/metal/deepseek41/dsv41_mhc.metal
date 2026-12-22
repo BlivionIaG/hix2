@@ -147,6 +147,123 @@ kernel void hix2_ds41_mhc_gates(
     }
 }
 
+// Two-pass high-occupancy Delayed mHC gates across all GPU cores:
+//   p1: Grid (m_tokens, n_chunks, 1), Block (128, 1, 1) -> coalesced 64-way split of fn[24, 4*H]
+//   p2: Grid (m_tokens, 1, 1), Block (32, 1, 1) -> 1 SIMDgroup reduce + Sinkhorn-20
+kernel void hix2_ds41_mhc_gates_p1(
+    constant Hix2Ds41MhcGatesSplitArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t m = gid.x;
+    const uint32_t ch = gid.y;
+    if (m >= a.m_tokens || ch >= a.n_chunks) return;
+
+    const uint32_t tid = lid.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5;
+    const uint32_t dim4 = a.hidden * 4u;
+    const uint32_t c0 = static_cast<uint32_t>((uint64_t(dim4) * ch) / a.n_chunks);
+    const uint32_t c1 = static_cast<uint32_t>((uint64_t(dim4) * (ch + 1u)) / a.n_chunks);
+
+    device const uint16_t* res = reinterpret_cast<device const uint16_t*>(a.res_va) + uint64_t(m) * dim4;
+    device const float* fn = reinterpret_cast<device const float*>(a.fn_va);
+
+    threadgroup float s_red[4][25];
+    float sq = 0.0f;
+    float p[24];
+    for (int i = 0; i < 24; ++i) p[i] = 0.0f;
+
+    for (uint32_t c = c0 + tid; c < c1; c += 128u) {
+        const float v = hix2_h_bits2f(res[c]);
+        sq = fma(v, v, sq);
+        for (int r = 0; r < 24; ++r) {
+            p[r] = fma(v, fn[uint64_t(r) * dim4 + c], p[r]);
+        }
+    }
+
+    sq = simd_sum(sq);
+    if (lane == 0u) s_red[wave][24] = sq;
+    for (int r = 0; r < 24; ++r) {
+        const float s = simd_sum(p[r]);
+        if (lane == 0u) s_red[wave][r] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 25u) {
+        const float tot = (s_red[0][tid] + s_red[1][tid]) + (s_red[2][tid] + s_red[3][tid]);
+        reinterpret_cast<device float*>(a.part_va)[(uint64_t(m) * a.n_chunks + ch) * 25u + tid] = tot;
+    }
+}
+
+kernel void hix2_ds41_mhc_gates_p2(
+    constant Hix2Ds41MhcGatesSplitArgs& a [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t m = gid.x;
+    if (m >= a.m_tokens) return;
+    const uint32_t tid = lid.x;
+    const uint32_t dim4 = a.hidden * 4u;
+
+    device const float* part = reinterpret_cast<device const float*>(a.part_va) + uint64_t(m) * a.n_chunks * 25u;
+    threadgroup float s_proj[24];
+    threadgroup float s_inv;
+
+    if (tid < 25u) {
+        float tot = 0.0f;
+        for (uint32_t ch = 0u; ch < a.n_chunks; ++ch) {
+            tot += part[ch * 25u + tid];
+        }
+        if (tid == 24u) s_inv = rsqrt(tot / float(dim4) + a.rms_eps);
+        else s_proj[tid] = tot;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        device const float* base = reinterpret_cast<device const float*>(a.base_va);
+        device const float* scale = reinterpret_cast<device const float*>(a.scale_va);
+        const float r_inv = s_inv;
+        const float s0 = scale[0], s1 = scale[1], s2 = scale[2];
+        device float* out_g = reinterpret_cast<device float*>(a.out_gates_va) + uint64_t(m) * 24u;
+        for (int i = 0; i < 4; ++i) {
+            const float x0 = fma(s_proj[i] * r_inv, s0, base[i]);
+            out_g[i] = (1.0f / (1.0f + exp(-x0))) + a.hc_eps;
+            const float x1 = fma(s_proj[i + 4] * r_inv, s1, base[i + 4]);
+            out_g[i + 4] = 2.0f / (1.0f + exp(-x1));
+        }
+        float comb[16];
+        for (int i = 0; i < 4; ++i) {
+            float hi = -INFINITY;
+            for (int j = 0; j < 4; ++j) {
+                const int at = i * 4 + j;
+                const float v = fma(s_proj[at + 8] * r_inv, s2, base[at + 8]);
+                comb[at] = v;
+                hi = fmax(hi, v);
+            }
+            float denom = 0.0f;
+            for (int j = 0; j < 4; ++j) {
+                comb[i * 4 + j] = exp(comb[i * 4 + j] - hi);
+                denom += comb[i * 4 + j];
+            }
+            for (int j = 0; j < 4; ++j) {
+                comb[i * 4 + j] = comb[i * 4 + j] / denom + a.hc_eps;
+            }
+        }
+        for (uint32_t it = 0u; it < a.sinkhorn_iters; ++it) {
+            if (it != 0u) {
+                for (int i = 0; i < 4; ++i) {
+                    const float den = (comb[i * 4] + comb[i * 4 + 2]) + (comb[i * 4 + 1] + comb[i * 4 + 3]) + a.hc_eps;
+                    for (int j = 0; j < 4; ++j) comb[i * 4 + j] /= den;
+                }
+            }
+            for (int j = 0; j < 4; ++j) {
+                const float den = (comb[j] + comb[8 + j]) + (comb[4 + j] + comb[12 + j]) + a.hc_eps;
+                for (int i = 0; i < 4; ++i) comb[i * 4 + j] /= den;
+            }
+        }
+        for (int k = 0; k < 16; ++k) out_g[8 + k] = comb[k];
+    }
+}
+
 kernel void hix2_ds41_mhc_pre_mix(
     constant Hix2Ds41MhcPreMixArgs& a [[buffer(0)]],
     uint3 gid [[threadgroup_position_in_grid]],

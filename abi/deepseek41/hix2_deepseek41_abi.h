@@ -230,6 +230,57 @@ struct Hix2Ds41ArgmaxArgs {
     uint32_t vocab;
 };
 
+struct Hix2Ds41MoeBucketArgs {
+    uint64_t eids_va;         /* int32_t[pairs] */
+    uint64_t active_eids_va;  /* uint32_t[n_experts] */
+    uint64_t active_offs_va;  /* uint32_t[n_experts * 2] (start, len) */
+    uint64_t sorted_pairs_va; /* uint32_t[pairs] */
+    uint32_t pairs;
+    uint32_t n_experts;
+};
+
+struct Hix2Ds41StridedCopy2dArgs {
+    uint64_t src_va;
+    uint64_t dst_va;
+    uint32_t m_tokens;
+    uint32_t width;
+    uint32_t src_stride;
+    uint32_t dst_stride;
+};
+
+struct Hix2Ds41MhcGatesSplitArgs {
+    uint64_t res_va;       /* uint16_t[m_tokens, 4, hidden] (f16) */
+    uint64_t fn_va;        /* float[24, 4 * hidden] */
+    uint64_t base_va;      /* float[24] */
+    uint64_t scale_va;     /* float[3] */
+    uint64_t part_va;      /* float[m_tokens, n_chunks, 25] */
+    uint64_t out_gates_va; /* float[m_tokens, 24] */
+    uint32_t m_tokens;
+    uint32_t hidden;
+    uint32_t n_chunks;
+    uint32_t sinkhorn_iters;
+    float hc_eps;
+    float rms_eps;
+};
+
+struct Hix2Ds41RouterSplitArgs {
+    uint64_t x_va;         /* uint16_t[m_tokens, hidden] (f16) */
+    uint64_t gate_w_va;    /* uint16_t[n_experts, hidden] (f16 or bf16) */
+    uint64_t gate_bias_va; /* float[n_experts] or 0 */
+    uint64_t scores_va;    /* float[m_tokens, n_experts] */
+    uint64_t choices_va;   /* float[m_tokens, n_experts] */
+    uint64_t out_eids_va;  /* int32_t[m_tokens, top_k] */
+    uint64_t out_weights_va;/* float[m_tokens, top_k] */
+    uint32_t m_tokens;
+    uint32_t hidden;
+    uint32_t n_experts;
+    uint32_t top_k;
+    uint32_t w_is_bf16;
+    uint32_t scoring_sqrtsoftplus;
+    uint32_t norm_topk_prob;
+    float routed_scaling_factor;
+};
+
 #ifdef __cplusplus
 }
 #endif
@@ -250,6 +301,10 @@ static_assert(sizeof(struct Hix2Ds41SparseMlaArgs) == 96, "Hix2Ds41SparseMlaArgs
 static_assert(sizeof(struct Hix2Ds41RouterArgs) == 72, "Hix2Ds41RouterArgs size");
 static_assert(sizeof(struct Hix2Ds41ClampedSwigluArgs) == 48, "Hix2Ds41ClampedSwigluArgs size");
 static_assert(sizeof(struct Hix2Ds41MoeAccumArgs) == 48, "Hix2Ds41MoeAccumArgs size");
+static_assert(sizeof(struct Hix2Ds41MoeBucketArgs) == 40, "Hix2Ds41MoeBucketArgs size");
+static_assert(sizeof(struct Hix2Ds41StridedCopy2dArgs) == 32, "Hix2Ds41StridedCopy2dArgs size");
+static_assert(sizeof(struct Hix2Ds41MhcGatesSplitArgs) == 72, "Hix2Ds41MhcGatesSplitArgs size");
+static_assert(sizeof(struct Hix2Ds41RouterSplitArgs) == 88, "Hix2Ds41RouterSplitArgs size");
 #endif
 
 #endif /* HIX2_DEEPSEEK41_ABI_H */
