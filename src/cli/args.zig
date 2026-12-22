@@ -81,6 +81,7 @@ pub const CliConfig = struct {
     mtp_steps: spec.MtpStepsMode = .auto,
     mtp_steps_explicit: bool = false,
     no_vision: bool = false,
+    allow_no_engram: bool = false,
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
     solospec_adapter_spec: ?[]const u8 = null,
@@ -290,7 +291,7 @@ fn isKnownOption(s: []const u8) bool {
         "--moe-act",                   "--kv-resident",       "--kv-host-tokens",
         "--gpu-memory-utilization",    "--ram-budget-mb",     "--moe-offload-pct",
         "--spill-dir",                 "--speculator",        "--mtp-steps",
-        "--no-vision",                 "--mtp-model",         "--dflash2-model",
+        "--no-vision",                 "--allow-no-engram",    "--mtp-model",         "--dflash2-model",
         "--solospec-adapter",          "--prune-safetensors", "--iters",
         "--ref",                       "--prefill-len",       "--prefill-chunk",
         "--golden-dir",                "--vision-golden-dir", "--video-golden-dir",
@@ -636,6 +637,9 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
     } else if (std.mem.eql(u8, sp.flag, "--no-vision")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.no_vision = true;
+    } else if (std.mem.eql(u8, sp.flag, "--allow-no-engram")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.allow_no_engram = true;
     } else if (std.mem.eql(u8, sp.flag, "--mtp-model")) {
         c.mtp_model_spec = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--dflash2-model")) {
@@ -890,6 +894,9 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                 } else if (std.mem.eql(u8, sp.flag, "--profile")) {
                     if (sp.eq_val != null) return error.InvalidArgs;
                     c.bench_profile = true;
+                } else if (std.mem.eql(u8, sp.flag, "--allow-no-engram")) {
+                    if (sp.eq_val != null) return error.InvalidArgs;
+                    c.allow_no_engram = true;
                 } else if (std.mem.startsWith(u8, arg, "-")) {
                     try out.print("Unknown bench option: {s} (use hix2 bench --help)\n", .{arg});
                     return error.InvalidArgs;
@@ -1015,6 +1022,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\                                    Speculative decoding mode (default: auto)
             \\  --mtp-steps <auto|1|2|3>          MTP draft depth on mistral5 (auto = concurrency-adaptive K=1..3; 1/2/3 = fixed max K, default: auto)
             \\  --no-vision                       Skip loading vision encoder weights and vision scratch arena (text-only serve)
+            \\  --allow-no-engram                 Allow DeepSeek-V4.1 body-only execution when config sets engram_layer_ids
             \\  --mtp-model <dir|file>            Override/companion MTP weights (safetensors file or dir)
             \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)
             \\  --host-embed / --no-host-embed    Keep embeddings in host RAM vs VRAM (Muse-Glimmer / Qwen4)
@@ -1078,6 +1086,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --iters <n>                       Timed iterations (default: 200)
             \\  --prefill-len <n>                 Context / prefill length (default: 16384)
             \\  --profile                         Print per-op decode breakdown (bench lfm3)
+            \\  --allow-no-engram                 Allow DeepSeek-V4.1 body-only execution when config sets engram_layer_ids
             \\  -h, --help                        Show this help message
             \\
         , .{}),
@@ -1850,6 +1859,28 @@ test "applyArgs supports --speculator and --mtp-model and rejects invalid values
         const argv = [_][]const u8{ "serve", "/tmp/m5.hix2pack", "--no-vision=1" };
         var it = SliceArgIter{ .items = &argv };
         try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
+    }
+    {
+        var c = CliConfig{};
+        try std.testing.expect(!c.allow_no_engram);
+        const argv = [_][]const u8{ "serve", "/tmp/ds41", "--allow-no-engram" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expect(c.allow_no_engram);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/ds41", "--allow-no-engram=1" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "bench", "deepseek41", "--model", "/tmp/ds41", "--allow-no-engram" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expect(c.run_bench_deepseek41);
+        try std.testing.expect(c.allow_no_engram);
     }
 }
 

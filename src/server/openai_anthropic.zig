@@ -403,6 +403,7 @@ fn appendChatTurn(
             try prompt.appendSlice(allocator, "<｜System｜>");
             if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
         } else if (std.mem.eql(u8, role, "assistant")) {
+            try prompt.appendSlice(allocator, "<｜Assistant｜>");
             if (content_val) |cv| try appendContentValue(allocator, cv, prompt, images, opts);
             try prompt.appendSlice(allocator, "<｜end▁of▁sentence｜>");
         } else {
@@ -1765,4 +1766,21 @@ test "OpenAI chat/completions and Anthropic messages parse optional steer_alpha 
         const body = "{\"model\":\"qwen4\",\"steer_alpha\":\"bad\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
         try std.testing.expectError(error.InvalidJsonBody, parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", body, "qwen4", .chatml));
     }
+}
+
+test "deepseek41 chat template marks prior assistant turns with Assistant token" {
+    const allocator = std.testing.allocator;
+    const body =
+        "{\"model\":\"dsv41\",\"messages\":[" ++
+        "{\"role\":\"system\",\"content\":\"Be concise.\"}," ++
+        "{\"role\":\"user\",\"content\":\"Hi\"}," ++
+        "{\"role\":\"assistant\",\"content\":\"Hello!\"}," ++
+        "{\"role\":\"user\",\"content\":\"2+2?\"}" ++
+        "]}";
+    var req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", body, "dsv41", .deepseek41);
+    defer req.deinit();
+    try std.testing.expectEqualStrings(
+        "<｜begin▁of▁sentence｜><｜System｜>Be concise.<｜User｜>Hi<｜Assistant｜>Hello!<｜end▁of▁sentence｜><｜User｜>2+2?<｜Assistant｜><think>",
+        req.prompt_text,
+    );
 }

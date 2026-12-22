@@ -654,6 +654,7 @@ pub const CommonServeOpts = struct {
     mtp_steps: spec.MtpStepsMode = .auto,
     mtp_steps_explicit: bool = false,
     no_vision: bool = false,
+    allow_no_engram: bool = false,
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
     solospec_adapter_spec: ?[]const u8 = null,
@@ -1688,11 +1689,16 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         try out.print("Error: deepseek41 currently supports 1 GPU only\n", .{});
         return error.InvalidArgs;
     }
+    if (c.run_test_server and !c.run_serve) {
+        try out.print("Error: 'hix2 test server' is not yet implemented for deepseek41\n", .{});
+        return error.UnsupportedTestMode;
+    }
     const max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 262_144), c.active_model_cfg.max_position_embeddings));
     const ecfg = ds41_engine.EngineConfig{
         .max_seq_len = max_seq,
         .max_chunk = 256,
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, ds41_engine.max_batch_slots),
+        .allow_no_engram = c.allow_no_engram,
         .served_model_name = c.served_model_name,
     };
     const eng = try ds41_engine.DeepSeek41Engine.init(

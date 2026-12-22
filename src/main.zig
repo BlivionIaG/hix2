@@ -191,6 +191,7 @@ fn makeCommonServeOpts(
         .mtp_steps = cli.mtp_steps,
         .mtp_steps_explicit = cli.mtp_steps_explicit,
         .no_vision = cli.no_vision,
+        .allow_no_engram = cli.allow_no_engram,
         .mtp_model_spec = cli.mtp_model_spec,
         .dflash2_model_spec = cli.dflash2_model_spec,
         .solospec_adapter_spec = cli.solospec_adapter_spec,
@@ -380,6 +381,10 @@ pub fn main(init: std.process.Init) !void {
     if ((cli.run_test_server or cli.isServe()) and !is_mistral5_serve) {
         const reject_no_vision = cli.no_vision and is_glimmer_serve;
         try cli_serve.rejectMistral5OnlyServeOpts(reject_no_vision, cli.mtp_steps_explicit, out);
+    }
+    if (cli.allow_no_engram and (cli.run_test_server or cli.isServe()) and !is_deepseek41_serve) {
+        try out.print("Error: --allow-no-engram is only supported on deepseek41\n", .{});
+        return error.InvalidArgs;
     }
 
     if (!has_gpu_action and cli.run_test_vektor1) {
@@ -953,7 +958,7 @@ pub fn main(init: std.process.Init) !void {
         try deepseek41_test.runTestDeepSeek41(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
     if (cli.run_bench_deepseek41) {
-        try deepseek41_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, active_model_cfg, @intCast(cli.prefill_len), cli.iters, out);
+        try deepseek41_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, active_model_cfg, @intCast(cli.prefill_len), cli.iters, cli.allow_no_engram, out);
     }
     if (cli.run_bench_deepseek41_kernels) {
         try deepseek41_test.runBenchDeepSeek41Kernels(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);

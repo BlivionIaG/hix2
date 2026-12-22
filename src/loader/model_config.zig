@@ -520,7 +520,7 @@ pub const ModelConfig = struct {
                     self.num_hidden_layers > 256 or
                     self.num_attention_heads < 1 or
                     self.qk_rope_head_dim == 0 or
-                    self.n_routed_experts > 1024)
+                    self.n_routed_experts > 512)
                 {
                     return error.UnsupportedModelDimensions;
                 }
@@ -1160,8 +1160,10 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     if (text_obj.get("num_key_value_heads")) |v| if (jsonIntU32(v)) |x| {
         mc.num_key_value_heads = x;
     };
+    var has_head_dim = false;
     if (text_obj.get("head_dim")) |v| if (jsonIntU32(v)) |x| {
         mc.head_dim = x;
+        has_head_dim = true;
     };
     if (text_obj.get("d_rel")) |v| if (jsonIntU32(v)) |x| {
         mc.d_rel = x;
@@ -1632,7 +1634,7 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     }
 
     if (arch == .deepseek41) {
-        if (mc.head_dim == 0 and (mc.qk_nope_head_dim != 0 or mc.qk_rope_head_dim != 0)) {
+        if ((!has_head_dim or mc.head_dim == 0) and (mc.qk_nope_head_dim != 0 or mc.qk_rope_head_dim != 0)) {
             mc.head_dim = mc.qk_nope_head_dim + mc.qk_rope_head_dim;
         }
         if (mc.qk_nope_head_dim == 0 and mc.head_dim > mc.qk_rope_head_dim) {
@@ -2714,4 +2716,11 @@ test "parseConfigJson extracts DeepSeek-V4.1-Flash HI2 v6.2 checkpoint schema" {
     try std.testing.expectEqual(@as(u64, 500_000), mc.engram_num_embeddings_per_layer[1]);
     try std.testing.expectEqual(@as(f32, 16.0), mc.rope_compress_factor);
     try std.testing.expectEqual(@as(u32, 65536), mc.rope_compress_orig_max_pos);
+
+    const no_hd =
+        \\{"architectures":["DeepseekV41ForCausalLM"],"hidden_size":5120,"num_hidden_layers":40,
+        \\ "num_attention_heads":64,"qk_nope_head_dim":448,"qk_rope_head_dim":64}
+    ;
+    const mc_no_hd = try parseConfigJson(std.testing.allocator, no_hd);
+    try std.testing.expectEqual(@as(u32, 512), mc_no_hd.head_dim);
 }

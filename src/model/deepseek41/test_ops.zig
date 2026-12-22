@@ -766,6 +766,11 @@ fn testSparseMlaOps(c: Ctx, out: anytype) !void {
     }
     try report(out, "dsv41_indexer_score", util.common.compareF32(got_sc, ref_sc), 2e-3);
 
+    const nan_sc = try c.allocator.alloc(f32, KV_LEN);
+    defer c.allocator.free(nan_sc);
+    @memset(nan_sc, std.math.nan(f32));
+    try c.arena.copyIn(c.device, sc_d, std.mem.sliceAsBytes(nan_sc));
+
     try launch(c, c.k.indexer_score_b8, .{ (KV_LEN + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerScoreArgs{
         .q_idx_va = qi_d.va,
         .weights_va = wi_d.va,
@@ -804,11 +809,23 @@ fn testSparseMlaOps(c: Ctx, out: anytype) !void {
     const got_top = try c.allocator.alloc(i32, TOPK);
     defer c.allocator.free(got_top);
     try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_top), top_d);
+    if (got_top[0] < 0 or got_top[0] >= KV_LEN) return error.VerificationFailed;
     for (1..TOPK) |i| {
-        if (got_top[i] <= got_top[i - 1]) return error.VerificationFailed;
+        if (got_top[i] <= got_top[i - 1] or got_top[i] >= KV_LEN) return error.VerificationFailed;
     }
-    try out.print("[PASS] dsv41_indexer_topk: sorted top-{d} valid (first={d}, last={d})\n", .{
-        TOPK, got_top[0], got_top[TOPK - 1],
+    const sorted_sc = try c.allocator.dupe(f32, got_sc_b8);
+    defer c.allocator.free(sorted_sc);
+    std.mem.sort(f32, sorted_sc, {}, struct {
+        fn gt(_: void, a: f32, b: f32) bool {
+            return a > b;
+        }
+    }.gt);
+    const kth_thresh = sorted_sc[TOPK - 1];
+    for (got_top) |idx| {
+        if (got_sc_b8[@intCast(idx)] + 1e-4 < kth_thresh) return error.VerificationFailed;
+    }
+    try out.print("[PASS] dsv41_indexer_topk: sorted top-{d} valid (first={d}, last={d}, kth={e:.3})\n", .{
+        TOPK, got_top[0], got_top[TOPK - 1], kth_thresh,
     });
 
     // Regression: candidate_blocks binary search when nblocks > candidate_blocks (32K > 16K)
@@ -977,6 +994,8 @@ fn testMoeOps(c: Ctx, out: anytype) !void {
 
     const ref_w = try c.allocator.alloc(f32, M * TK);
     defer c.allocator.free(ref_w);
+    const ref_e = try c.allocator.alloc(i32, M * TK);
+    defer c.allocator.free(ref_e);
     var sc_cpu: [NE]f64 = undefined;
     var ch_cpu: [NE]f64 = undefined;
     var used: [NE]bool = undefined;
@@ -997,13 +1016,19 @@ fn testMoeOps(c: Ctx, out: anytype) !void {
                 if (!used[e] and ch_cpu[e] > ch_cpu[best]) best = e;
             }
             used[best] = true;
-            if (@as(usize, @intCast(got_e[m * TK + s])) != best) return error.VerificationFailed;
+            ref_e[m * TK + s] = @intCast(best);
+            if (got_e[m * TK + s] != ref_e[m * TK + s]) return error.VerificationFailed;
             ref_w[m * TK + s] = @floatCast(sc_cpu[best]);
             sum += sc_cpu[best];
         }
         for (0..TK) |s| ref_w[m * TK + s] = @floatCast(@as(f64, ref_w[m * TK + s]) * (1.5 / sum));
     }
     try report(out, "dsv41_router_384_top6", util.common.compareF32(got_w, ref_w), 2e-3);
+
+    @memset(got_e, -1);
+    @memset(got_w, std.math.nan(f32));
+    try c.arena.copyIn(c.device, eids_d, std.mem.sliceAsBytes(got_e));
+    try c.arena.copyIn(c.device, w_d, std.mem.sliceAsBytes(got_w));
 
     const rsc_d = try c.arena.alloc(M * NE * 4, 256);
     const rch_d = try c.arena.alloc(M * NE * 4, 256);
@@ -1028,6 +1053,9 @@ fn testMoeOps(c: Ctx, out: anytype) !void {
     try launch(c, c.k.router_p2, .{ M, 1, 1 }, .{ 256, 1, 1 }, rsp_args);
     try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_e), eids_d);
     try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_w), w_d);
+    for (got_e, ref_e) |ge, re| {
+        if (ge != re) return error.VerificationFailed;
+    }
     try report(out, "dsv41_router_split_384_top6", util.common.compareF32(got_w, ref_w), 2e-3);
 
     // 2. Clamped SwiGLU (limit=10.0) + BF16 GEMV
@@ -1150,6 +1178,9 @@ fn testMoeOps(c: Ctx, out: anytype) !void {
     defer c.allocator.free(b_ref64);
     for (got_b_ref, b_ref64) |v, *d| d.* = util.common.f16BitsToF64(v);
     try report(out, "dsv41_moe_bucketed_vs_sk8", util.common.compareF16VsF64(got_b_bkt, b_ref64), 1e-4);
+
+    @memset(got_b_bkt, 0x7E00);
+    try c.arena.copyIn(c.device, b_out_bkt, std.mem.sliceAsBytes(got_b_bkt));
 
     try launch(c, c.k.v6_moe_nax_bucketed, .{ (B_R + 63) / 64, B_NE, 1 }, .{ 256, 1, 1 }, abi.Hix2V6BucketGemvArgs{
         .x_i8_va = bx_i8_d.va,

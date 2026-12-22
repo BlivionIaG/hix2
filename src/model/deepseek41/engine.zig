@@ -23,6 +23,7 @@ pub const EngineConfig = struct {
     max_active_seqs: usize = 4,
     prefill_nax_min_m: u32 = 16,
     nax_row_chunk: u32 = 5120,
+    allow_no_engram: bool = false,
     served_model_name: []const u8 = "deepseek41",
 };
 
@@ -63,7 +64,9 @@ pub const DeepSeek41Engine = struct {
     deltas: std.ArrayList(backend_mod.TokenDelta) = .empty,
     next_req_id: u64 = 1,
     tick: u64 = 1,
+    pf_cursor: usize = 0,
     rr_cursor: usize = 0,
+    last_step_was_prefill: bool = false,
     eos: backend_mod.EosSet = .{},
 
     total_radix_hits: u64 = 0,
@@ -91,6 +94,14 @@ pub const DeepSeek41Engine = struct {
 
         var mc = mc_in;
         if (mc.arch != .deepseek41) return error.UnsupportedModelArchitecture;
+        ds41_runner.validateRunnerConfig(&mc, cfg.allow_no_engram) catch |err| {
+            if (err == error.UnsupportedEngramLayers) {
+                try out_log.print("Error: deepseek41 checkpoint sets engram_layer_mask=0x{x} (Engram layers unsupported in base Metal PR); pass --allow-no-engram to run body-only\n", .{mc.engram_layer_mask});
+            } else {
+                try out_log.print("Error: deepseek41 checkpoint geometry unsupported ({s})\n", .{@errorName(err)});
+            }
+            return err;
+        };
 
         var w = try ds41_weights.loadFromDir(allocator, io, device, mem_kind, model_dir, mc, out_log);
         errdefer w.deinit();
@@ -100,6 +111,7 @@ pub const DeepSeek41Engine = struct {
             .max_chunk = cfg.max_chunk,
             .prefill_nax_min_m = cfg.prefill_nax_min_m,
             .nax_row_chunk = cfg.nax_row_chunk,
+            .allow_no_engram = cfg.allow_no_engram,
         };
         var rn = try ds41_runner.Runner.init(allocator, io, device, q, sig, hsaco_dir, mem_kind, &w, rcfg);
         errdefer rn.deinit();
@@ -256,7 +268,10 @@ pub const DeepSeek41Engine = struct {
             sl.orig_prompt_len = wr.prompt_tokens.len;
             sl.generated_count = 0;
             sl.pending_first_tok = null;
-            sl.prng_state = if (wr.sampling.seed != 0) wr.sampling.seed else (0x517cc1b727220a95 ^ wr.req_id);
+            sl.prng_state = if (wr.sampling.seed != 0) blk: {
+                const mixed = util.common.splitmix64Mix(wr.sampling.seed);
+                break :blk if (mixed == wr.sampling.seed) (mixed ^ 0x9E3779B97F4A7C15) else mixed;
+            } else (0x517cc1b727220a95 ^ wr.req_id);
             self.tick += 1;
             sl.last_used = self.tick;
 
@@ -297,52 +312,13 @@ pub const DeepSeek41Engine = struct {
         });
     }
 
-    pub fn step(self: *DeepSeek41Engine) !bool {
-        try self.admitWaiting();
-
-        // Prioritize prefill slots first so incoming prompts drain quickly.
-        for (self.slots) |*sl| {
-            if (!sl.in_use or sl.processed_pos >= sl.orig_prompt_len) continue;
-            const rem = sl.orig_prompt_len - sl.processed_pos;
-            const chunk = @min(rem, self.cfg.max_chunk);
-            const toks = sl.history.items[sl.processed_pos .. sl.processed_pos + chunk];
-            const greedy = try self.rn.forwardStep(&sl.kv, toks, @intCast(sl.processed_pos));
-            sl.processed_pos += chunk;
-            self.total_prefill_tokens_computed += chunk;
-
-            if (sl.processed_pos == sl.orig_prompt_len) {
-                const tok = try self.pickNextToken(sl, greedy);
-                sl.generated_count = 1;
-                const is_eos = self.eos.contains(sl.eos_token_id, tok);
-                const max_hit = (sl.sampling.max_tokens > 0 and sl.generated_count >= sl.sampling.max_tokens) or
-                    (sl.processed_pos + 1 >= self.cfg.max_seq_len);
-                if (sl.sampling.max_tokens == 0) {
-                    try self.finishSlot(sl, tok, "length");
-                } else if (is_eos or max_hit) {
-                    try self.finishSlot(sl, tok, if (is_eos) "stop" else "length");
-                } else {
-                    try sl.history.append(self.allocator, tok);
-                    try self.deltas.append(self.allocator, .{
-                        .req_id = sl.req_id,
-                        .token_id = tok,
-                        .emit_text = true,
-                        .finished = false,
-                        .finish_reason = "",
-                        .prompt_tokens = sl.orig_prompt_len,
-                        .completion_tokens = sl.generated_count,
-                        .cached_prompt_tokens = sl.cached_prompt_tokens,
-                    });
-                }
-            }
-            return true;
-        }
-
-        // Round-robin single-token decode across active slots.
+    fn stepDecodeTurn(self: *DeepSeek41Engine) !bool {
         const n = self.slots.len;
         for (0..n) |off| {
             const idx = (self.rr_cursor + off) % n;
             const sl = &self.slots[idx];
             if (!sl.in_use) continue;
+            if (sl.processed_pos < sl.orig_prompt_len) continue;
             if (sl.processed_pos >= sl.history.items.len) continue;
 
             const in_tok = sl.history.items[sl.processed_pos .. sl.processed_pos + 1];
@@ -373,6 +349,76 @@ pub const DeepSeek41Engine = struct {
                 });
             }
             return true;
+        }
+        return false;
+    }
+
+    fn stepPrefillTurn(self: *DeepSeek41Engine) !bool {
+        const n = self.slots.len;
+        for (0..n) |off| {
+            const idx = (self.pf_cursor + off) % n;
+            const sl = &self.slots[idx];
+            if (!sl.in_use or sl.processed_pos >= sl.orig_prompt_len) continue;
+            const rem = sl.orig_prompt_len - sl.processed_pos;
+            const chunk = @min(rem, self.cfg.max_chunk);
+            const toks = sl.history.items[sl.processed_pos .. sl.processed_pos + chunk];
+            const greedy = try self.rn.forwardStep(&sl.kv, toks, @intCast(sl.processed_pos));
+            sl.processed_pos += chunk;
+            self.total_prefill_tokens_computed += chunk;
+            self.pf_cursor = (idx + 1) % n;
+
+            if (sl.processed_pos == sl.orig_prompt_len) {
+                const tok = try self.pickNextToken(sl, greedy);
+                sl.generated_count = 1;
+                const is_eos = self.eos.contains(sl.eos_token_id, tok);
+                const max_hit = (sl.sampling.max_tokens > 0 and sl.generated_count >= sl.sampling.max_tokens) or
+                    (sl.processed_pos + 1 >= self.cfg.max_seq_len);
+                if (sl.sampling.max_tokens == 0) {
+                    try self.finishSlot(sl, tok, "length");
+                } else if (is_eos or max_hit) {
+                    try self.finishSlot(sl, tok, if (is_eos) "stop" else "length");
+                } else {
+                    try sl.history.append(self.allocator, tok);
+                    try self.deltas.append(self.allocator, .{
+                        .req_id = sl.req_id,
+                        .token_id = tok,
+                        .emit_text = true,
+                        .finished = false,
+                        .finish_reason = "",
+                        .prompt_tokens = sl.orig_prompt_len,
+                        .completion_tokens = sl.generated_count,
+                        .cached_prompt_tokens = sl.cached_prompt_tokens,
+                    });
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    pub fn step(self: *DeepSeek41Engine) !bool {
+        try self.admitWaiting();
+
+        // Alternate prefill and decode turns when both exist so queued short requests
+        // cannot starve active decode slots or other prefill slots.
+        if (self.last_step_was_prefill) {
+            if (try self.stepDecodeTurn()) {
+                self.last_step_was_prefill = false;
+                return true;
+            }
+            if (try self.stepPrefillTurn()) {
+                self.last_step_was_prefill = true;
+                return true;
+            }
+        } else {
+            if (try self.stepPrefillTurn()) {
+                self.last_step_was_prefill = true;
+                return true;
+            }
+            if (try self.stepDecodeTurn()) {
+                self.last_step_was_prefill = false;
+                return true;
+            }
         }
 
         return false;

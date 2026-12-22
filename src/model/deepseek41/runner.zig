@@ -33,7 +33,28 @@ pub const RunnerConfig = struct {
     max_chunk: u32 = 2048,
     prefill_nax_min_m: u32 = 16,
     nax_row_chunk: u32 = 5120,
+    allow_no_engram: bool = false,
 };
+
+pub fn validateEngramSupport(mc: *const model_config.ModelConfig, allow_no_engram: bool) !void {
+    if (mc.engram_layer_mask != 0 and !allow_no_engram) {
+        return error.UnsupportedEngramLayers;
+    }
+}
+
+pub fn validateRunnerConfig(mc: *const model_config.ModelConfig, allow_no_engram: bool) !void {
+    try validateEngramSupport(mc, allow_no_engram);
+    if (mc.n_routed_experts > 512) {
+        return error.UnsupportedModelDimensions;
+    }
+    for (0..mc.num_hidden_layers) |li| {
+        const l: u32 = @intCast(li);
+        if (ds41_cfg.isKvSourceLayer(mc, l)) {
+            const r = ds41_cfg.compressRatioAt(mc, l);
+            if (r != 1 and r != 2) return error.UnsupportedModelDimensions;
+        }
+    }
+}
 
 pub const KvState = struct {
     arena: VramArena,
@@ -260,6 +281,7 @@ pub const Runner = struct {
         w: *const weights_mod.DeepSeek41Weights,
         rcfg: RunnerConfig,
     ) !Runner {
+        try validateRunnerConfig(&w.mc, rcfg.allow_no_engram);
         const k = try test_ops.MetalKernels.load(allocator, io, device, hsaco_dir);
         const moe_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "dsv41_moe.hsaco");
         const mla_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "dsv41_sparse_mla.hsaco");
@@ -962,11 +984,13 @@ pub const Runner = struct {
             });
             try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_pos });
 
-            try self.sub(self.k.kv_window_store, .{ m_tokens, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41KvWindowStoreArgs{
-                .kv_va = self.kv_va,
+            const win_rows = @min(m_tokens, kv.window_cap);
+            const win_skip = m_tokens - win_rows;
+            try self.sub(self.k.kv_window_store, .{ win_rows, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41KvWindowStoreArgs{
+                .kv_va = self.kv_va + @as(u64, win_skip) * head_dim * 2,
                 .window_va = win_layer_va,
-                .m_tokens = m_tokens,
-                .start_pos = start_pos,
+                .m_tokens = win_rows,
+                .start_pos = start_pos + win_skip,
                 .hidden = head_dim,
                 .window_cap = kv.window_cap,
             });
@@ -1053,7 +1077,7 @@ pub const Runner = struct {
             });
             has_prev = true;
 
-            // 6. FFN Delayed mHC + MoE (routed top_k + shared)
+            // 6. FFN Delayed mHC + MoE (routed top_k + shared; Engram layers gated by validateEngramSupport)
             const ffn_mhc_args = abi.Hix2Ds41MhcGatesSplitArgs{
                 .res_va = self.res_va,
                 .fn_va = lay.hc_ffn.fn_va,
@@ -1160,7 +1184,7 @@ pub const Runner = struct {
 
             // Routed experts w1 & w3 reuse x_i8_va quantized from norm_out_va above.
             const pairs = m_tokens * tk;
-            const use_moe_nax = (m_tokens >= 64 and mc.hi2_blk_k == 0 and (inter & 15) == 0 and (h & 63) == 0);
+            const use_moe_nax = (m_tokens >= 64 and mc.hi2_blk_k == 0 and !lay.moe_has_blk_scales and (inter & 15) == 0 and (h & 63) == 0);
             if (m_tokens > 1) {
                 const max_act_u = @min(pairs, ne);
                 try self.sub(self.k.moe_bucket, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeBucketArgs{
@@ -1392,3 +1416,30 @@ pub const Runner = struct {
         try self.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(out_logits), self.logits_s);
     }
 };
+
+test "deepseek41 validateEngramSupport rejects nonzero engram_layer_mask unless allow_no_engram" {
+    var mc = model_config.ModelConfig{};
+    mc.engram_layer_mask = 0;
+    try validateEngramSupport(&mc, false);
+    try validateEngramSupport(&mc, true);
+
+    mc.engram_layer_mask = ds41_cfg.DeepSeek41Defaults.engram_layer_mask;
+    try std.testing.expectError(error.UnsupportedEngramLayers, validateEngramSupport(&mc, false));
+    try validateEngramSupport(&mc, true);
+
+    mc.engram_layer_mask = 0;
+    mc.num_hidden_layers = 4;
+    mc.n_routed_experts = 513;
+    try std.testing.expectError(error.UnsupportedModelDimensions, validateRunnerConfig(&mc, true));
+
+    mc.n_routed_experts = 384;
+    mc.kv_source_layer_ids_len = 1;
+    mc.kv_source_layer_ids[0] = 2;
+    mc.compress_ratios_len = 4;
+    mc.compress_ratios = @splat(0);
+    mc.compress_ratios[2] = 4;
+    try std.testing.expectError(error.UnsupportedModelDimensions, validateRunnerConfig(&mc, true));
+
+    mc.compress_ratios[2] = 2;
+    try validateRunnerConfig(&mc, true);
+}

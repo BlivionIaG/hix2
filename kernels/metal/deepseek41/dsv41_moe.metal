@@ -2,7 +2,9 @@
 #include "../common/hix2_metal_common.h"
 
 static inline float ds41_softplus(float x) {
-    return (x > 20.0f) ? x : log(1.0f + exp(x));
+    if (x > 20.0f) return x;
+    if (x < -12.0f) return exp(x);
+    return log(1.0f + exp(x));
 }
 
 // Grid: (m_tokens, 1, 1), Block: (256, 1, 1) (8 SIMDgroups)
@@ -11,7 +13,7 @@ kernel void hix2_ds41_router(
     uint3 gid [[threadgroup_position_in_grid]],
     uint3 lid [[thread_position_in_threadgroup]]) {
     const uint32_t m = gid.x;
-    if (m >= a.m_tokens) return;
+    if (m >= a.m_tokens || a.n_experts > 512u) return;
     const uint32_t tid = lid.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -139,7 +141,7 @@ kernel void hix2_ds41_router_p2(
     uint3 gid [[threadgroup_position_in_grid]],
     uint3 lid [[thread_position_in_threadgroup]]) {
     const uint32_t m = gid.x;
-    if (m >= a.m_tokens) return;
+    if (m >= a.m_tokens || a.n_experts > 512u) return;
     const uint32_t tid = lid.x;
 
     device const float* sc_row = reinterpret_cast<device const float*>(a.scores_va) + uint64_t(m) * a.n_experts;
@@ -300,6 +302,7 @@ kernel void hix2_ds41_moe_bucket(
     constant Hix2Ds41MoeBucketArgs& a [[buffer(0)]],
     uint3 lid [[thread_position_in_threadgroup]]) {
     const uint32_t tid = lid.x;
+    if (a.n_experts > 512u) return;
     threadgroup atomic_uint s_cnt[512];
     threadgroup uint32_t s_start[512];
     threadgroup atomic_uint s_pos[512];

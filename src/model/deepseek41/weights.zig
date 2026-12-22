@@ -78,6 +78,7 @@ pub const LayerWeights = struct {
     w1_descs_va: u64, // Hix2Hi2V6Desc[n_routed_experts]
     w3_descs_va: u64,
     w2_descs_va: u64,
+    moe_has_blk_scales: bool = false,
     compress_ratio: u32,
     kv_source_slot: ?usize,
     index_source_slot: ?usize,
@@ -406,16 +407,28 @@ pub fn loadFromDir(
         const w2_descs = try allocator.alloc(abi.Hix2Hi2V6Desc, ne);
         defer allocator.free(w2_descs);
 
+        var layer_moe_has_blk_scales = false;
         for (0..ne) |ei| {
-            w1_descs[ei] = (try loadHi2MatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w1", .{ l, ei }), &mc, false)).desc;
-            w3_descs[ei] = (try loadHi2MatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w3", .{ l, ei }), &mc, false)).desc;
-            w2_descs[ei] = (try loadHi2MatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w2", .{ l, ei }), &mc, false)).desc;
+            const w1 = (try loadHi2MatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w1", .{ l, ei }), &mc, false)).desc;
+            const w3 = (try loadHi2MatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w3", .{ l, ei }), &mc, false)).desc;
+            const w2 = (try loadHi2MatrixFromDir(allocator, device, &l_arena, &dir, try std.fmt.bufPrint(&nb, "layers.{d}.ffn.experts.{d}.w2", .{ l, ei }), &mc, false)).desc;
+            w1_descs[ei] = w1;
+            w3_descs[ei] = w3;
+            w2_descs[ei] = w2;
+            if (w1.blk_k != 0 or w3.blk_k != 0 or w2.blk_k != 0) layer_moe_has_blk_scales = true;
         }
         const w1_descs_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(w1_descs), 256)).va;
         const w3_descs_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(w3_descs), 256)).va;
         const w2_descs_va = (try l_arena.allocUpload(device, std.mem.sliceAsBytes(w2_descs), 256)).va;
 
         total_vram += l_arena.usedBytes();
+        dir.releaseShards();
+        if ((l + 1) % 5 == 0 or l == 0 or l + 1 == mc.num_hidden_layers) {
+            try out_log.print("[dsv41-weights] loaded layer {d}/{d} (resident={d:.2} GiB)\n", .{
+                l + 1, mc.num_hidden_layers, @as(f64, @floatFromInt(total_vram)) / (1024.0 * 1024.0 * 1024.0),
+            });
+            try out_log.flush();
+        }
         layers[li] = .{
             .arena = l_arena,
             .hc_attn = hc_attn,
@@ -447,6 +460,7 @@ pub fn loadFromDir(
             .w1_descs_va = w1_descs_va,
             .w3_descs_va = w3_descs_va,
             .w2_descs_va = w2_descs_va,
+            .moe_has_blk_scales = layer_moe_has_blk_scales,
             .compress_ratio = ratio,
             .kv_source_slot = ds41_cfg.kvSourceSlotForLayer(&mc, l),
             .index_source_slot = ds41_cfg.indexSourceSlotForLayer(&mc, l),
@@ -454,14 +468,6 @@ pub fn loadFromDir(
             .is_index_source = is_idx_src,
         };
         initialized_layers += 1;
-        dir.releaseShards();
-
-        if ((l + 1) % 5 == 0 or l == 0 or l + 1 == mc.num_hidden_layers) {
-            try out_log.print("[dsv41-weights] loaded layer {d}/{d} (resident={d:.2} GiB)\n", .{
-                l + 1, mc.num_hidden_layers, @as(f64, @floatFromInt(total_vram)) / (1024.0 * 1024.0 * 1024.0),
-            });
-            try out_log.flush();
-        }
     }
 
     return .{

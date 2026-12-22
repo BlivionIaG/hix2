@@ -59,6 +59,7 @@ kernel void hix2_ds41_kv_window_store(
     const uint32_t m = gid.x;
     const uint32_t d = gid.y * 256u + lid.x;
     if (m >= a.m_tokens || d >= a.hidden) return;
+    if (a.m_tokens > a.window_cap && m < (a.m_tokens - a.window_cap)) return;
     const uint32_t slot = (a.start_pos + m) % a.window_cap;
     device const uint16_t* src = reinterpret_cast<device const uint16_t*>(a.kv_va) + uint64_t(m) * a.hidden;
     device uint16_t* dst = reinterpret_cast<device uint16_t*>(a.window_va) + uint64_t(slot) * a.hidden;
@@ -199,6 +200,7 @@ kernel void hix2_ds41_indexer_topk(
                 for (uint32_t w = 0u; w < 8u; ++w) mn = fmin(mn, s_red[w]);
                 s_lo = mn;
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             if ((tid & 31u) == 0u) s_red[tid >> 5] = b_hi;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid == 0u) {
@@ -274,6 +276,7 @@ kernel void hix2_ds41_indexer_topk(
         for (uint32_t w = 0u; w < 8u; ++w) mn = fmin(mn, s_red[w]);
         s_lo = mn;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if ((tid & 31u) == 0u) s_red[tid >> 5] = v_hi;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {

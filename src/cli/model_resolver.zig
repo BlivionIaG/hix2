@@ -817,9 +817,6 @@ pub fn resolveAndPrepareModel(
                 }
             }
 
-            if (try model_config.loadFromDir(allocator, io, snap_dir)) |cfg_info_pre| {
-                if (cfg_info_pre.arch == .deepseek41) return error.UnsupportedModelArchitecture;
-            }
             const pack_path = if (opts.pack_file_override) |pf|
                 try allocator.dupe(u8, pf)
             else

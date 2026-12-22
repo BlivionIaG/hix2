@@ -22,8 +22,17 @@ pub fn runBench(
     mc: model_config.ModelConfig,
     tokens: u32,
     iters: u32,
+    allow_no_engram: bool,
     out: *std.Io.Writer,
 ) !void {
+    ds41_runner.validateRunnerConfig(&mc, allow_no_engram) catch |err| {
+        if (err == error.UnsupportedEngramLayers) {
+            try out.print("Error: deepseek41 checkpoint sets engram_layer_mask=0x{x} (Engram layers unsupported in base Metal PR); pass --allow-no-engram to run body-only\n", .{mc.engram_layer_mask});
+        } else {
+            try out.print("Error: deepseek41 checkpoint geometry unsupported ({s})\n", .{@errorName(err)});
+        }
+        return err;
+    };
     var w = try ds41_weights.loadFromDir(allocator, io, device, mem_kind, model_dir, mc, out);
     defer w.deinit();
 
@@ -31,6 +40,7 @@ pub fn runBench(
     const rcfg = ds41_runner.RunnerConfig{
         .max_seq_len = max_seq,
         .max_chunk = 2048,
+        .allow_no_engram = allow_no_engram,
     };
     var rn = try ds41_runner.Runner.init(allocator, io, device, q, sig, hsaco_dir, mem_kind, &w, rcfg);
     defer rn.deinit();
