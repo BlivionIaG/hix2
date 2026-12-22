@@ -60,22 +60,6 @@ fn bf16BytesFitFp16(bytes: []const u8) bool {
     return true;
 }
 
-fn isMxfp8WeightTensor(
-    w_dtype: st.DType,
-    n_rows: u32,
-    raw_cols: u32,
-    s_shape0: u64,
-    s_shape1: u64,
-    quant_format: model_config.QuantFormat,
-) bool {
-    if (w_dtype == .f8_e4m3) return true;
-    if (w_dtype != .u8) return false;
-    if (quant_format == .mxfp8) return true;
-    if (quant_format == .mxfp4) return false;
-    const tiled_rows = (n_rows + 31) / 32;
-    return raw_cols >= 32 and (s_shape0 == n_rows or s_shape0 == tiled_rows) and s_shape1 == raw_cols / 32;
-}
-
 fn sliceDenseWoAGroup(m: DenseFloatMatrixGpu, g: usize, o_rank: u32, o_grp_in: u32) MatrixGpu {
     const row_bytes: u64 = @as(u64, o_rank) * o_grp_in * 2;
     return .{ .dense = .{
@@ -764,7 +748,7 @@ fn loadMatrixFromDir(
     if (s_res.meta.dtype != .f8_e8m0 and s_res.meta.dtype != .u8) return error.InvalidScaleDType;
     if (s_res.meta.ndim != 2) return error.InvalidScaleShape;
 
-    if (isMxfp8WeightTensor(w_res.meta.dtype, n_rows, raw_cols, s_res.meta.shape[0], s_res.meta.shape[1], mc.quant_format)) {
+    if (mtp_mod.isMxfp8WeightTensor(w_res.meta.dtype, n_rows, raw_cols, s_res.meta.shape[0], s_res.meta.shape[1], mc.quant_format)) {
         const tiled_rows = (n_rows + 31) / 32;
         const scale_2d32 = (s_res.meta.shape[0] == tiled_rows and n_rows != tiled_rows);
         if (!scale_2d32 and s_res.meta.shape[0] != n_rows) return error.InvalidScaleShape;
@@ -1804,14 +1788,14 @@ test "bf16BytesFitFp16 detects overflow, Inf/NaN, and subnormal underflow + grou
 
 test "isMxfp8WeightTensor classifies U8 MXFP8 vs packed MXFP4 accurately" {
     // U8 under mxfp8 checkpoint -> MXFP8 even with [N, K/32]
-    try std.testing.expect(isMxfp8WeightTensor(.u8, 64, 128, 64, 4, .mxfp8));
+    try std.testing.expect(mtp_mod.isMxfp8WeightTensor(.u8, 64, 128, 64, 4, .mxfp8));
     // U8 under mixed mxfp4_mxfp8 with [N, K/32] -> MXFP8
-    try std.testing.expect(isMxfp8WeightTensor(.u8, 64, 128, 64, 4, .mxfp4_mxfp8));
+    try std.testing.expect(mtp_mod.isMxfp8WeightTensor(.u8, 64, 128, 64, 4, .mxfp4_mxfp8));
     // U8 under mixed mxfp4_mxfp8 with [N, (2*raw_cols)/32 = raw_cols/16] -> MXFP4
-    try std.testing.expect(!isMxfp8WeightTensor(.u8, 64, 64, 64, 4, .mxfp4_mxfp8));
+    try std.testing.expect(!mtp_mod.isMxfp8WeightTensor(.u8, 64, 64, 64, 4, .mxfp4_mxfp8));
     // U8 under mxfp4 checkpoint -> MXFP4
-    try std.testing.expect(!isMxfp8WeightTensor(.u8, 64, 64, 64, 4, .mxfp4));
+    try std.testing.expect(!mtp_mod.isMxfp8WeightTensor(.u8, 64, 64, 64, 4, .mxfp4));
     // f8_e4m3 always MXFP8, i8 always MXFP4
-    try std.testing.expect(isMxfp8WeightTensor(.f8_e4m3, 64, 128, 64, 4, .mxfp4_mxfp8));
-    try std.testing.expect(!isMxfp8WeightTensor(.i8, 64, 64, 64, 4, .mxfp4_mxfp8));
+    try std.testing.expect(mtp_mod.isMxfp8WeightTensor(.f8_e4m3, 64, 128, 64, 4, .mxfp4_mxfp8));
+    try std.testing.expect(!mtp_mod.isMxfp8WeightTensor(.i8, 64, 64, 64, 4, .mxfp4_mxfp8));
 }
