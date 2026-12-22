@@ -93,6 +93,14 @@ const cli_serve = @import("cli/serve.zig");
 const cli_graphs_bench = @import("cli/graphs_bench.zig");
 const cli_quality = @import("cli/quality.zig");
 
+fn allowDeepSeek41OnBackend(cli: cli_args.CliConfig) bool {
+    if (cli.backend_kind == .metal) return true;
+    return cli.run_test_deepseek_engram_mtp and
+        !cli.isServe() and
+        !cli.run_test_server and
+        !cli.run_bench_deepseek41;
+}
+
 const nowNs = util_mod.common.nowNs;
 
 comptime {
@@ -347,7 +355,7 @@ pub fn main(init: std.process.Init) !void {
         if (tokenizer_path == null) tokenizer_path = rm.tokenizer_path;
         served_model_name = rm.served_model_name;
         active_model_cfg = rm.config;
-        if (active_model_cfg.arch == .deepseek41 and cli.backend_kind != .metal) return error.UnsupportedModelArchitecture;
+        if (active_model_cfg.arch == .deepseek41 and !allowDeepSeek41OnBackend(cli)) return error.UnsupportedModelArchitecture;
     }
     var resolved_df2_path: ?[]u8 = null;
     defer if (resolved_df2_path) |p| allocator.free(p);
@@ -1230,4 +1238,12 @@ test {
     _ = cli_args;
     _ = cli_suites;
     _ = cli_serve;
+}
+
+test "allowDeepSeek41OnBackend permits RDNA deepseek-engram-mtp --model while keeping full serve Metal-only" {
+    try std.testing.expect(allowDeepSeek41OnBackend(.{ .backend_kind = .metal, .command = .serve }));
+    try std.testing.expect(allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .@"test", .run_test_deepseek_engram_mtp = true }));
+    try std.testing.expect(!allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .serve }));
+    try std.testing.expect(!allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .bench, .run_bench_deepseek41 = true }));
+    try std.testing.expect(!allowDeepSeek41OnBackend(.{ .backend_kind = .kfd_aql, .command = .@"test", .run_test_deepseek_engram_mtp = true, .run_test_server = true }));
 }

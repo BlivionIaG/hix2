@@ -469,7 +469,7 @@ pub const DeepSeek41Engine = struct {
                         const cap_k: usize = @min(max_k_avail, want_k);
 
                         if (cap_k >= 1) {
-                            const greedy_req = sl.sampling.temperature <= 0.0 and sl.sampling.top_k <= 1 and sl.sampling.top_p >= 1.0;
+                            const greedy_req = util.sampling.isGreedy(sl.sampling);
                             const draft_out = try mr.draftBlock(
                                 mk,
                                 anchor_tok,
@@ -722,4 +722,11 @@ test "deepseek41 finishSlot emits zero-token completion when tok is null" {
     try std.testing.expectEqual(@as(u32, 0), eng.deltas.items[0].token_id);
     try std.testing.expectEqual(@as(usize, 0), eng.deltas.items[0].completion_tokens);
     try std.testing.expectEqualStrings("length", eng.deltas.items[0].finish_reason);
+}
+
+test "deepseek41 zero-temperature requests with top_p/top_k select greedy verification path" {
+    try std.testing.expect(util.sampling.isGreedy(.{ .temperature = 0.0, .top_p = 0.9, .top_k = 40 }));
+    try std.testing.expect(util.sampling.isGreedy(.{ .temperature = -0.1, .top_p = 0.5, .top_k = 0 }));
+    try std.testing.expect(util.sampling.isGreedy(.{ .temperature = 0.7, .top_p = 0.9, .top_k = 1 }));
+    try std.testing.expect(!util.sampling.isGreedy(.{ .temperature = 0.7, .top_p = 0.9, .top_k = 40 }));
 }

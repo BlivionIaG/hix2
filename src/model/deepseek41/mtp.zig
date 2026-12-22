@@ -1387,7 +1387,7 @@ pub const MtpRuntime = struct {
         };
         var cur_tok = anchor_tok;
         const v_sz = self.mc.vocab_size;
-        const greedy = sampling.temperature <= 0.0 and sampling.top_k <= 1 and sampling.top_p >= 1.0;
+        const greedy = util.sampling.isGreedy(sampling);
 
         for (0..b) |bi| {
             const lrow_va = self.logits_s.va + @as(u64, bi) * v_sz * 4;
