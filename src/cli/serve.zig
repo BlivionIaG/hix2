@@ -1861,9 +1861,17 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         return error.UnsupportedTestMode;
     }
     const max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 262_144), c.active_model_cfg.max_position_embeddings));
+    const gpu0 = c.device.gpuInfo(0);
+    const default_chunk: u32 = if (c.active_model_cfg.quant_format.isMxfp())
+        4096
+    else if (gpu0.arch == .metal and gpu0.vram_bytes >= 128 * 1024 * 1024 * 1024)
+        2048
+    else
+        512;
+    const dsv41_chunk: u32 = if (c.prefill_chunk_opt) |pc| @intCast(pc) else default_chunk;
     const ecfg = ds41_engine.EngineConfig{
         .max_seq_len = max_seq,
-        .max_chunk = if (c.active_model_cfg.quant_format.isMxfp()) 4096 else 512,
+        .max_chunk = dsv41_chunk,
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, ds41_engine.max_batch_slots),
         .allow_no_engram = c.allow_no_engram,
         .moe_offload_pct = c.moe_offload_pct,

@@ -24,14 +24,10 @@ static inline int32_t hix2_dot_i8x4(uint32_t w, uint32_t x, int32_t acc) {
                + int32_t(vw.w) * int32_t(vx.w);
 }
 
-// Native 16x16->32 multiply-add dot (no 32x32 int mul emulation; overflow-free for all int8 pairs).
+// Native 16x16->16 multiply + 32-bit accumulate (zero 32x32 int mul emulation; overflow-free for all int8 pairs).
 static inline int32_t hix2_dot_i8x4_s16(uint32_t w, uint32_t x, int32_t acc) {
-    const short4 sw = short4(as_type<char4>(w));
-    const short4 sx = short4(as_type<char4>(x));
-    return acc + int32_t(sw.x) * int32_t(sx.x)
-               + int32_t(sw.y) * int32_t(sx.y)
-               + int32_t(sw.z) * int32_t(sx.z)
-               + int32_t(sw.w) * int32_t(sx.w);
+    const short4 prod = short4(as_type<char4>(w)) * short4(as_type<char4>(x));
+    return acc + int32_t(prod.x) + int32_t(prod.y) + int32_t(prod.z) + int32_t(prod.w);
 }
 
 static inline uint16_t hix2_f2h_bits(float v) {

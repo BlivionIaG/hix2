@@ -91,7 +91,7 @@ static inline Hix2V6CodeMeta hix2_v6_code_meta(int cid) {
 }
 
 static inline uint32_t hix2_v6_umul24(uint32_t x, uint32_t k) {
-    return (x & 0xFFFFFFu) * (k & 0xFFFFFFu);
+    return mul24(x & 0xFFFFFFu, k & 0xFFFFFFu);
 }
 
 static inline uint32_t hix2_v6_swar_sub_bias_lt128(uint32_t u, uint32_t bias) {

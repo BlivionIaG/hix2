@@ -1769,6 +1769,12 @@ static inline void hix2_v6_decode_to_i8_impl(
     uint3 gid,
     uint3 lid) {
     device const Hix2Hi2V6Desc* desc = reinterpret_cast<device const Hix2Hi2V6Desc*>(a.desc_va);
+    const bool use_dsv41 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) == 0u;
+    threadgroup uint8_t s_p3[128];
+    if (use_dsv41) {
+        hix2_v6_init_p3_lds(lid.x, s_p3);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const uint32_t tile_global = gid.x * 8u + (lid.x >> 5);
     const uint32_t n_kt = a.n_kt;
     const uint32_t n_rt = a.ns >> 4;
@@ -1792,7 +1798,11 @@ static inline void hix2_v6_decode_to_i8_impl(
     const uint64_t stride = is_soa ? uint64_t(n_kt) : 1ull;
 
     uint32_t q0 = 0u, q1 = 0u;
-    hix2_v6_decode_tile_coop_w32(desc, tile_ptr, stride, cid, lane, q0, q1);
+    if (use_dsv41) {
+        hix2_v6_decode_tile_dsv41_w32_lds(tile_ptr, stride, cid, lane, s_p3, q0, q1);
+    } else {
+        hix2_v6_decode_tile_coop_w32(desc, tile_ptr, stride, cid, lane, q0, q1);
+    }
 
     const uint32_t K = n_kt * 16u;
     const uint32_t row_l = rt_local * 16u + (lane >> 1);
