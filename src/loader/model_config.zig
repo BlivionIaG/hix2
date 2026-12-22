@@ -234,6 +234,8 @@ pub const ModelConfig = struct {
     candidate_topk_blocks: u32 = 0,
     candidate_block_size: u32 = 0,
     engram_layer_mask: u64 = 0,
+    engram_layer_ids: [8]u32 = @splat(0),
+    engram_layer_ids_len: u8 = 0,
     engram_max_ngram_size: u32 = 0,
     engram_n_heads: u32 = 0,
     engram_head_dim: u32 = 0,
@@ -301,6 +303,11 @@ pub const ModelConfig = struct {
     mtp_sliding_window_size: u32 = cfg.sliding_window_size,
     mtp_rope_theta: f32 = 1_000_000.0,
     mtp_rms_norm_eps: f32 = cfg.rms_norm_eps,
+    dspark_noise_token_id: u32 = 128_799,
+    dspark_target_layer_ids: [8]u32 = @splat(0),
+    dspark_target_layer_ids_len: u8 = 0,
+    dspark_n_routed_experts: u32 = 0,
+    dspark_num_experts_per_tok: u32 = 0,
 
     // Vision encoder
     vis_hidden_size: u32 = 1024,
@@ -1559,12 +1566,19 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     if (text_obj.get("engram_layer_ids")) |ev| {
         if (ev == .array) {
             var mask: u64 = 0;
+            var e_len: u8 = 0;
             for (ev.array.items) |it| {
                 if (it == .integer and it.integer >= 0 and it.integer < 64) {
-                    mask |= (@as(u64, 1) << @intCast(it.integer));
+                    const lid: u32 = @intCast(it.integer);
+                    mask |= (@as(u64, 1) << @intCast(lid));
+                    if (e_len < mc.engram_layer_ids.len) {
+                        mc.engram_layer_ids[e_len] = lid;
+                        e_len += 1;
+                    }
                 }
             }
             mc.engram_layer_mask = mask;
+            mc.engram_layer_ids_len = e_len;
         }
     }
     if (text_obj.get("engram_max_ngram_size")) |v| if (jsonIntU32(v)) |x| {
@@ -1690,6 +1704,32 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     };
     if (text_obj.get("num_nextn_predict_layers")) |v| if (jsonIntU32(v)) |x| {
         mc.mtp_num_hidden_layers = x;
+    };
+    if (text_obj.get("dspark_block_size")) |v| if (jsonIntU32(v)) |x| {
+        mc.mtp_block_size = x;
+    };
+    if (text_obj.get("dspark_noise_token_id")) |v| if (jsonIntU32(v)) |x| {
+        mc.dspark_noise_token_id = x;
+    };
+    if (text_obj.get("dspark_markov_rank")) |v| if (jsonIntU32(v)) |x| {
+        mc.mtp_markov_rank = x;
+    };
+    if (text_obj.get("dspark_n_routed_experts")) |v| if (jsonIntU32(v)) |x| {
+        mc.dspark_n_routed_experts = x;
+    };
+    if (text_obj.get("dspark_num_experts_per_tok")) |v| if (jsonIntU32(v)) |x| {
+        mc.dspark_num_experts_per_tok = x;
+    };
+    if (text_obj.get("dspark_target_layer_ids")) |tv| if (tv == .array) {
+        var t_len: u8 = 0;
+        for (tv.array.items) |item| {
+            if (t_len >= mc.dspark_target_layer_ids.len) break;
+            if (jsonIntU32(item)) |lid| {
+                mc.dspark_target_layer_ids[t_len] = lid;
+                t_len += 1;
+            }
+        }
+        mc.dspark_target_layer_ids_len = t_len;
     };
 
     if (obj.get("vision_config")) |vv| {

@@ -41,7 +41,10 @@ pub fn runBench(
         }
         return err;
     };
-    var w = try ds41_weights.loadFromDir(allocator, io, device, mem_kind, model_dir, mc, out);
+    var w = try ds41_weights.loadFromDirWithOptions(allocator, io, device, mem_kind, model_dir, mc, .{
+        .allow_no_engram = allow_no_engram,
+        .speculator_mode = .none,
+    }, out);
     defer w.deinit();
 
     const max_seq: u32 = @max(tokens + iters + 64, 4096);
@@ -74,8 +77,8 @@ pub fn runBench(
 
     // Warmup 1 chunk + 2 decode tokens
     const w_chunk = @min(tokens, rcfg.max_chunk);
-    var last_tok = try rn.forwardStep(&kv, ids[0..w_chunk], 0);
-    _ = try rn.forwardStep(&kv, &.{last_tok}, w_chunk);
+    var last_tok = try rn.forwardStep(&kv, ids[0..w_chunk], 0, null, false);
+    _ = try rn.forwardStep(&kv, &.{last_tok}, w_chunk, null, false);
 
     // Measured synthetic prefill loop over `tokens`
     var pf_best: f64 = std.math.inf(f64);
@@ -86,7 +89,7 @@ pub fn runBench(
         var pos: u32 = 0;
         while (pos < tokens) {
             const c = @min(tokens - pos, rcfg.max_chunk);
-            last_tok = try rn.forwardStep(&kv, ids[pos .. pos + c], pos);
+            last_tok = try rn.forwardStep(&kv, ids[pos .. pos + c], pos, null, false);
             pos += c;
         }
         const dt = ms(io, t0);
@@ -109,7 +112,7 @@ pub fn runBench(
     var dec_best: f64 = std.math.inf(f64);
     for (0..n_dec_iters) |i| {
         const ti0 = std.Io.Timestamp.now(io, .awake);
-        last_tok = try rn.forwardStep(&kv, &.{last_tok}, tokens + @as(u32, @intCast(i)));
+        last_tok = try rn.forwardStep(&kv, &.{last_tok}, tokens + @as(u32, @intCast(i)), null, false);
         dec_best = @min(dec_best, ms(io, ti0));
     }
     const dec_total_ms = ms(io, t_dec0);

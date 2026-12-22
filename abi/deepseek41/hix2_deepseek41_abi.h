@@ -281,6 +281,104 @@ struct Hix2Ds41RouterSplitArgs {
     float routed_scaling_factor;
 };
 
+/* DeepSeek-V4.1 Engram & DSpark/MTP ABI */
+struct Hix2Ds41EngramDequantArgs {
+    uint64_t raw_q_va;      /* uint8_t[n_rows, head_dim] F8_E4M3 */
+    uint64_t raw_sc_va;     /* uint8_t[n_rows, head_dim / 32] F8_E8M0 */
+    uint64_t out_f16_va;    /* uint16_t[n_rows, head_dim] f16 */
+    uint64_t token_mask_va; /* uint8_t[m_tokens] or 0 */
+    uint32_t m_tokens;
+    uint32_t n_hash_cols;   /* e.g. 24 */
+    uint32_t head_dim;      /* 256 */
+    uint32_t pad0;
+};
+
+struct Hix2Ds41EngramGateArgs {
+    uint64_t res_va;        /* uint16_t[m_tokens, hc_mult, hidden] f16 in-place */
+    uint64_t kv_va;         /* uint16_t[m_tokens, (hc_mult + 1) * hidden] f16 */
+    uint64_t qk_weight_va;  /* float[hc_mult, hidden] (q_weight * k_weight) */
+    uint64_t token_mask_va; /* uint8_t[m_tokens] or 0 */
+    uint32_t m_tokens;
+    uint32_t hidden;        /* 5120 */
+    uint32_t hc_mult;       /* 4 */
+    uint32_t pad0;
+    float rms_eps;          /* 1e-20 */
+    float clamp_value;      /* 1e-6 */
+    float inv_sqrt_dim;     /* 1 / sqrt(hidden) */
+    uint32_t pad1;
+};
+
+struct Hix2Ds41DsparkTapsArgs {
+    uint64_t res_va;   /* uint16_t[m_tokens, hc_mult, hidden] f16 */
+    uint64_t out_va;   /* uint16_t[m_tokens, n_taps * hidden] f16 */
+    uint32_t m_tokens;
+    uint32_t hidden;   /* 5120 */
+    uint32_t hc_mult;  /* 4 */
+    uint32_t n_taps;   /* 3 */
+    uint32_t tap_idx;  /* 0 .. n_taps - 1 */
+    uint32_t pad0;
+};
+
+struct Hix2Ds41DsparkKvCommitArgs {
+    uint64_t kv_va;      /* uint16_t[m_tokens, head_dim] f16 */
+    uint64_t window_va;  /* uint16_t[window_cap, head_dim] f16 */
+    uint32_t m_tokens;
+    uint32_t start_pos;
+    uint32_t head_dim;   /* 512 */
+    uint32_t window_cap; /* 128 */
+};
+
+struct Hix2Ds41DsparkSparseAttnArgs {
+    uint64_t q_va;        /* uint16_t[block_size, n_heads, head_dim] f16 */
+    uint64_t window_va;   /* uint16_t[window_cap, head_dim] f16 */
+    uint64_t draft_kv_va; /* uint16_t[block_size, head_dim] f16 */
+    uint64_t sink_va;     /* float[n_heads] */
+    uint64_t out_va;      /* uint16_t[block_size, n_heads, head_dim] f16 */
+    uint32_t block_size;  /* 5 */
+    uint32_t start_pos;   /* > 0 */
+    uint32_t n_heads;     /* 64 */
+    uint32_t head_dim;    /* 512 */
+    uint32_t window_cap;  /* 128 */
+    float scale;          /* 1 / sqrt(head_dim) */
+};
+
+struct Hix2Ds41DsparkMarkovArgs {
+    uint64_t markov_embed_va; /* uint16_t[vocab, rank] bf16/f16 */
+    uint64_t markov_head_va;  /* uint16_t[vocab, rank] bf16/f16 */
+    uint64_t logits_va;       /* float[vocab] updated in-place (+= bias) */
+    uint64_t out_embed_va;    /* float[rank] or f16[rank] for confidence head */
+    uint32_t token_id;
+    uint32_t vocab;
+    uint32_t rank;            /* 256 */
+    uint32_t w_is_bf16;
+    uint32_t out_embed_f16;
+    uint32_t pad0;
+};
+
+struct Hix2Ds41DsparkConfidenceArgs {
+    uint64_t hidden_va;       /* uint16_t[block_size, hidden] f16 */
+    uint64_t markov_embed_va; /* uint16_t[block_size, rank] f16 */
+    uint64_t proj_w_va;       /* float[hidden + rank] or uint16_t[hidden + rank] */
+    uint64_t out_conf_va;     /* float[block_size] */
+    uint32_t block_size;      /* 5 */
+    uint32_t hidden;          /* 5120 */
+    uint32_t rank;            /* 256 */
+    uint32_t w_dtype;         /* 0=f16, 1=bf16, 2=f32 */
+};
+
+struct Hix2Ds41MxfpMoeSortArgs {
+    uint64_t eids_va;                 /* int32_t[size_m * top_k] */
+    uint64_t sorted_token_ids_va;     /* int32_t[max_padded] */
+    uint64_t expert_ids_va;           /* int32_t[max_blocks] */
+    uint64_t num_tokens_post_padded_va; /* int32_t[1] */
+    uint32_t size_m;
+    uint32_t top_k;
+    uint32_t n_experts;               /* <= 512 */
+    uint32_t block_m;                 /* 4 (GEMV) or 32 (GEMM) */
+    uint32_t identity_routes;         /* 1 => route slot is identity token row (w2 with top_k=1) */
+    uint32_t pad0;
+};
+
 #ifdef __cplusplus
 }
 #endif
@@ -305,6 +403,14 @@ static_assert(sizeof(struct Hix2Ds41MoeBucketArgs) == 40, "Hix2Ds41MoeBucketArgs
 static_assert(sizeof(struct Hix2Ds41StridedCopy2dArgs) == 32, "Hix2Ds41StridedCopy2dArgs size");
 static_assert(sizeof(struct Hix2Ds41MhcGatesSplitArgs) == 72, "Hix2Ds41MhcGatesSplitArgs size");
 static_assert(sizeof(struct Hix2Ds41RouterSplitArgs) == 88, "Hix2Ds41RouterSplitArgs size");
+static_assert(sizeof(struct Hix2Ds41EngramDequantArgs) == 48, "Hix2Ds41EngramDequantArgs size");
+static_assert(sizeof(struct Hix2Ds41EngramGateArgs) == 64, "Hix2Ds41EngramGateArgs size");
+static_assert(sizeof(struct Hix2Ds41DsparkTapsArgs) == 40, "Hix2Ds41DsparkTapsArgs size");
+static_assert(sizeof(struct Hix2Ds41DsparkKvCommitArgs) == 32, "Hix2Ds41DsparkKvCommitArgs size");
+static_assert(sizeof(struct Hix2Ds41DsparkSparseAttnArgs) == 64, "Hix2Ds41DsparkSparseAttnArgs size");
+static_assert(sizeof(struct Hix2Ds41DsparkMarkovArgs) == 56, "Hix2Ds41DsparkMarkovArgs size");
+static_assert(sizeof(struct Hix2Ds41DsparkConfidenceArgs) == 48, "Hix2Ds41DsparkConfidenceArgs size");
+static_assert(sizeof(struct Hix2Ds41MxfpMoeSortArgs) == 56, "Hix2Ds41MxfpMoeSortArgs size");
 #endif
 
 #endif /* HIX2_DEEPSEEK41_ABI_H */

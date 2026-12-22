@@ -1680,7 +1680,7 @@ pub const DeepSeek41ServeOpts = struct {
 pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectQwen4OnlyServeOpts(c.steer_file, c.moe_topk, c.moe_token_alpha_explicit, out);
-    try rejectMistral5OnlyServeOpts(c.no_vision, c.mtp_steps_explicit, out);
+    try rejectMistral5OnlyServeOpts(c.no_vision, false, out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: deepseek41 serving requires --model <dir|repo>\n", .{});
         return error.InvalidArgs;
@@ -1703,6 +1703,9 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .max_chunk = 256,
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, ds41_engine.max_batch_slots),
         .allow_no_engram = c.allow_no_engram,
+        .tokenizer_path = c.tokenizer_path,
+        .speculator_mode = c.speculator_mode,
+        .mtp_steps = c.mtp_steps,
         .served_model_name = c.served_model_name,
     };
     const eng = try ds41_engine.DeepSeek41Engine.init(
@@ -1729,11 +1732,13 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         struct {
             fn log(cmn: CommonServeOpts, eng_ptr: *ds41_engine.DeepSeek41Engine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
                 try w.print(
-                    "[hix2-serve] arch=deepseek41 model={s} quant={s} layers={d} max_seq_len={d} chunk={d} max_seqs={d} resident={d:.2}GiB",
+                    "[hix2-serve] arch=deepseek41 model={s} quant={s} layers={d} engram={s} mtp={s} max_seq_len={d} chunk={d} max_seqs={d} resident={d:.2}GiB",
                     .{
                         cmn.served_model_name,
                         @tagName(eng_ptr.w.mc.quant_format),
                         eng_ptr.w.layers.len,
+                        if (eng_ptr.w.engram != null) "nvme_mxfp8" else "off",
+                        if (eng_ptr.mtp_rt != null) "dspark_mxfp" else "off",
                         eng_ptr.cfg.max_seq_len,
                         eng_ptr.cfg.max_chunk,
                         eng_ptr.slots.len,
@@ -1968,7 +1973,7 @@ fn resolveGlimmerBudget(
 
 pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
     const c = opts.common;
-    try rejectMistral5OnlyServeOpts(c.no_vision, c.mtp_steps_explicit, out);
+    try rejectMistral5OnlyServeOpts(c.no_vision, false, out);
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
     const pfp = c.pack_file_path orelse {
         try out.print("Error: muse_glimmer serving requires --model <dir|repo|file>\n", .{});
