@@ -1165,12 +1165,22 @@ pub const Runner = struct {
         }
     }
 
+    pub fn layerMinVramSlotsAcrossRanks(self: *const Runner, moe_idx: u32) ?usize {
+        if (self.ranks[0].w.expert_pager == null) return null;
+        var min_slots: usize = std.math.maxInt(usize);
+        for (self.ranks) |*rk| {
+            const ep = &(rk.w.expert_pager orelse return null);
+            min_slots = @min(min_slots, ep.layerVramSlots(moe_idx));
+        }
+        return min_slots;
+    }
+
     pub fn minLayerVramSlots(self: *const Runner) ?usize {
         const ep = self.ranks[0].w.expert_pager orelse return null;
         if (ep.core.num_layers == 0) return null;
         var min_slots: usize = std.math.maxInt(usize);
         for (0..ep.core.num_layers) |li| {
-            min_slots = @min(min_slots, ep.layerVramSlots(li));
+            min_slots = @min(min_slots, self.layerMinVramSlotsAcrossRanks(@intCast(li)) orelse return null);
         }
         return min_slots;
     }
@@ -1948,7 +1958,7 @@ pub const Runner = struct {
             self.ranks[0].scratch.moe_ids.offset,
         );
         const uniq_n = dedupU32Into(self.host_rids[0..pairs], self.host_uniq_eids);
-        const slot_budget = self.ranks[0].w.expert_pager.?.layerVramSlots(moe_idx);
+        const slot_budget = self.layerMinVramSlotsAcrossRanks(moe_idx).?;
         if (uniq_n <= slot_budget) {
             const is_scan = (!is_decode) and (m_tokens > 4);
             for (self.ranks) |*rk| {
@@ -2382,7 +2392,7 @@ pub const Runner = struct {
         if (!is_mtp and self.ranks[0].w.expert_pager != null and !all_resident) {
             // Partition unique active experts into resident-first waves of <= slot_budget
             // so each expert is paged in at most once per chunk instead of token-order thrashing.
-            const slot_budget = self.ranks[0].w.expert_pager.?.layerVramSlots(moe_idx);
+            const slot_budget = self.layerMinVramSlotsAcrossRanks(moe_idx).?;
             const pairs: usize = @as(usize, m_tokens) * top_k;
             const n_exp = mc0.n_routed_experts;
             const uniq_n = dedupU32Into(self.host_rids[0..pairs], self.host_uniq_eids);
