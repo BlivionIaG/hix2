@@ -1233,7 +1233,9 @@ pub const IoUringHttpServer = struct {
                     self.handleSpotlightError(idx, err, req_id);
                     return;
                 };
-                errdefer sp_req.deinit();
+                var free_sp_req = true;
+                defer if (free_sp_req) sp_req.deinit();
+
                 var built = spotlight_mod.buildSpotlightPromptWithMaxSeqLen(
                     self.allocator,
                     self.tok,
@@ -1241,14 +1243,15 @@ pub const IoUringHttpServer = struct {
                     spotlight_mod.PromptTemplate.fromAny(self.chat_template),
                     self.model_info.max_seq_len,
                 ) catch |err| {
-                    sp_req.deinit();
                     self.handleSpotlightError(idx, err, req_id);
                     return;
                 };
-                errdefer built.deinit();
+                var free_built = true;
+                defer if (free_built) built.deinit();
 
                 if (self.worker_active) {
                     const pending = try self.allocator.create(spotlight_mod.PendingSpotlight);
+                    errdefer self.allocator.destroy(pending);
                     pending.* = .{
                         .allocator = self.allocator,
                         .req = sp_req,
@@ -1267,14 +1270,13 @@ pub const IoUringHttpServer = struct {
                     } }) catch |err| {
                         self.io_mu.unlock();
                         c.enqueue_pending = false;
-                        pending.destroy();
                         return err;
                     };
                     self.io_mu.unlock();
+                    free_sp_req = false;
+                    free_built = false;
                     self.worker_event.notify();
                 } else {
-                    defer built.deinit();
-                    defer sp_req.deinit();
                     var sp_res = self.engine.spotlightScore(self.allocator, .{
                         .prefix_tokens = built.prefix_ids,
                         .ctx_tok_start = built.ctx_tok_start,

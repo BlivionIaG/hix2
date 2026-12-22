@@ -449,6 +449,11 @@ pub fn parseSpotlightRequestWithMaxItems(
     );
 }
 
+fn parseU32JsonInt(v: std.json.Value) ?u32 {
+    if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(u32)) return null;
+    return @intCast(v.integer);
+}
+
 fn parseHeadsArray(allocator: std.mem.Allocator, hv_opt: ?std.json.Value) ![]backend.SpotlightHeadWeight {
     var heads_list = std.ArrayList(backend.SpotlightHeadWeight).empty;
     errdefer heads_list.deinit(allocator);
@@ -460,9 +465,8 @@ fn parseHeadsArray(allocator: std.mem.Allocator, hv_opt: ?std.json.Value) ![]bac
                     .object => |obj| {
                         const lv = obj.get("layer") orelse return error.InvalidSpotlightRequest;
                         const hdv = obj.get("head") orelse return error.InvalidSpotlightRequest;
-                        if (lv != .integer or lv.integer < 0 or hdv != .integer or hdv.integer < 0) {
-                            return error.InvalidSpotlightRequest;
-                        }
+                        const layer = parseU32JsonInt(lv) orelse return error.InvalidSpotlightRequest;
+                        const head = parseU32JsonInt(hdv) orelse return error.InvalidSpotlightRequest;
                         var w: f32 = 1.0;
                         if (obj.get("weight")) |wv| {
                             if (wv != .null) {
@@ -470,25 +474,22 @@ fn parseHeadsArray(allocator: std.mem.Allocator, hv_opt: ?std.json.Value) ![]bac
                             }
                         }
                         try heads_list.append(allocator, .{
-                            .layer = @intCast(lv.integer),
-                            .head = @intCast(hdv.integer),
+                            .layer = layer,
+                            .head = head,
                             .weight = w,
                         });
                     },
                     .array => |arr| {
                         if (arr.items.len < 2 or arr.items.len > 3) return error.InvalidSpotlightRequest;
-                        const lv = arr.items[0];
-                        const hdv = arr.items[1];
-                        if (lv != .integer or lv.integer < 0 or hdv != .integer or hdv.integer < 0) {
-                            return error.InvalidSpotlightRequest;
-                        }
+                        const layer = parseU32JsonInt(arr.items[0]) orelse return error.InvalidSpotlightRequest;
+                        const head = parseU32JsonInt(arr.items[1]) orelse return error.InvalidSpotlightRequest;
                         var w: f32 = 1.0;
                         if (arr.items.len == 3) {
                             w = jsonFloat(arr.items[2]) orelse return error.InvalidSpotlightRequest;
                         }
                         try heads_list.append(allocator, .{
-                            .layer = @intCast(lv.integer),
-                            .head = @intCast(hdv.integer),
+                            .layer = layer,
+                            .head = head,
                             .weight = w,
                         });
                     },
@@ -1362,6 +1363,32 @@ test "parseSpotlightRequest parses canonical Stencil schema and enforces constra
     try std.testing.expect(qs0.probe_end < qs0.tokens.len);
     try std.testing.expectEqual(@as(usize, 1), qs0.probe_end - qs0.probe_start);
     try std.testing.expectEqual(@as(u32, 'x'), qs0.tokens[qs0.probe_start]);
+
+    // Head layer/head indices > u32 max are rejected with InvalidSpotlightRequest without @intCast trap.
+    try std.testing.expectError(
+        error.InvalidSpotlightRequest,
+        parseSpotlightRequest(a, "{\"items\":[\"a\"],\"questions\":{\"q\":{\"probe\":\"x\"}},\"heads\":[{\"layer\":4294967296,\"head\":0}]}", "m"),
+    );
+    try std.testing.expectError(
+        error.InvalidSpotlightRequest,
+        parseSpotlightRequest(a, "{\"items\":[\"a\"],\"questions\":{\"q\":{\"probe\":\"x\"}},\"heads\":[{\"layer\":0,\"head\":4294967296}]}", "m"),
+    );
+    try std.testing.expectError(
+        error.InvalidSpotlightRequest,
+        parseSpotlightRequest(a, "{\"items\":[\"a\"],\"questions\":{\"q\":{\"probe\":\"x\"}},\"heads\":[[4294967296,0]]}", "m"),
+    );
+    try std.testing.expectError(
+        error.InvalidSpotlightRequest,
+        parseSpotlightRequest(a, "{\"items\":[\"a\"],\"questions\":{\"q\":{\"probe\":\"x\"}},\"heads\":[[0,4294967296]]}", "m"),
+    );
+    var max_u32_heads = try parseSpotlightRequest(
+        a,
+        "{\"items\":[\"a\"],\"questions\":{\"q\":{\"probe\":\"x\"}},\"heads\":[{\"layer\":4294967295,\"head\":4294967295}]}",
+        "m",
+    );
+    defer max_u32_heads.deinit();
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), max_u32_heads.heads[0].layer);
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), max_u32_heads.heads[0].head);
 }
 
 test "decodeSpotlightBody supports zstd, gzip, corrupt error, and 32 MiB size limit" {
