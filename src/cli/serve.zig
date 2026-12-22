@@ -644,6 +644,7 @@ pub const CommonServeOpts = struct {
     gpu_ids: []const u32 = &.{0},
     gpu_mem_util: f64,
     max_seq_len_opt: ?usize,
+    prefill_chunk_opt: ?usize = null,
     max_active_seqs: usize,
     ram_budget_mb: usize = 0,
     moe_offload_pct: ?u8 = null,
@@ -1864,7 +1865,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const gpu0 = c.device.gpuInfo(0);
     const default_chunk: u32 = if (c.active_model_cfg.quant_format.isMxfp())
         4096
-    else if (gpu0.arch == .metal and gpu0.vram_bytes >= 128 * 1024 * 1024 * 1024)
+    else if (gpu0.gfx_target == hal.METAL_GFX_TARGET and gpu0.vram_bytes >= 128 * 1024 * 1024 * 1024)
         2048
     else
         512;

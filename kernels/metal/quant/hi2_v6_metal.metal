@@ -1767,14 +1767,10 @@ kernel void hix2_v6_wo_a_tg_nax_64x64(
 static inline void hix2_v6_decode_to_i8_impl(
     constant Hix2V6DecodeToI8Args& a,
     uint3 gid,
-    uint3 lid) {
+    uint3 lid,
+    threadgroup const uint8_t* s_p3) {
     device const Hix2Hi2V6Desc* desc = reinterpret_cast<device const Hix2Hi2V6Desc*>(a.desc_va);
-    const bool use_dsv41 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) == 0u;
-    threadgroup uint8_t s_p3[128];
-    if (use_dsv41) {
-        hix2_v6_init_p3_lds(lid.x, s_p3);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    const bool no_cb3 = (desc->flags & HIX2_HI2V6_FLAG_HAS_CB3) == 0u;
     const uint32_t tile_global = gid.x * 8u + (lid.x >> 5);
     const uint32_t n_kt = a.n_kt;
     const uint32_t n_rt = a.ns >> 4;
@@ -1797,8 +1793,11 @@ static inline void hix2_v6_decode_to_i8_impl(
         : (codes + tile_off[tile_idx]);
     const uint64_t stride = is_soa ? uint64_t(n_kt) : 1ull;
 
+    const bool use_dsv41_tile = no_cb3 &&
+        (cid == 1 || cid == 2 || cid == 5 || cid == 6 ||
+         cid == 17 || cid == 23 || cid == 33 || cid == 38);
     uint32_t q0 = 0u, q1 = 0u;
-    if (use_dsv41) {
+    if (use_dsv41_tile) {
         hix2_v6_decode_tile_dsv41_w32_lds(tile_ptr, stride, cid, lane, s_p3, q0, q1);
     } else {
         hix2_v6_decode_tile_coop_w32(desc, tile_ptr, stride, cid, lane, q0, q1);
@@ -1816,14 +1815,20 @@ kernel void hix2_v6_decode_to_i8_nosoa(
     constant Hix2V6DecodeToI8Args& a [[buffer(0)]],
     uint3 gid [[threadgroup_position_in_grid]],
     uint3 lid [[thread_position_in_threadgroup]]) {
-    hix2_v6_decode_to_i8_impl(a, gid, lid);
+    threadgroup uint8_t s_p3[128];
+    hix2_v6_init_p3_lds(lid.x, s_p3);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    hix2_v6_decode_to_i8_impl(a, gid, lid, s_p3);
 }
 
 kernel void hix2_v6_decode_to_i8_soa(
     constant Hix2V6DecodeToI8Args& a [[buffer(0)]],
     uint3 gid [[threadgroup_position_in_grid]],
     uint3 lid [[thread_position_in_threadgroup]]) {
-    hix2_v6_decode_to_i8_impl(a, gid, lid);
+    threadgroup uint8_t s_p3[128];
+    hix2_v6_init_p3_lds(lid.x, s_p3);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    hix2_v6_decode_to_i8_impl(a, gid, lid, s_p3);
 }
 
 // ---------------------------------------------------------------------------
