@@ -407,9 +407,11 @@ fn dedupU32Into(src: []const u32, dst: []u32) usize {
 const Hi2MoeKernelPlan = struct {
     w1_blk: u32,
     w1_fast_cid: Hi2FastCid,
+    w1_bm_cid: Hi2FastCid,
     w1_cid18: bool,
     w2_blk: u32,
     w2_fast_cid: Hi2FastCid,
+    w2_bm_cid: Hi2FastCid,
     w2_cid18: bool,
     use_cid18_bn128: bool,
     use_bn128: bool,
@@ -491,9 +493,11 @@ fn planHi2MoeKernelsEx(
     return .{
         .w1_blk = if (eb.w1_all_soa) 128 else 256,
         .w1_fast_cid = w1_fast,
+        .w1_bm_cid = if (can_bn128) raw_w1_bm else .none,
         .w1_cid18 = w1_fast == .cid18,
         .w2_blk = if (eb.w2_all_soa) 128 else 256,
         .w2_fast_cid = w2_fast,
+        .w2_bm_cid = if (can_bn128) raw_w2_bm else .none,
         .w2_cid18 = w2_fast == .cid18,
         .use_cid18_bn128 = can_bn128 and raw_w1_bm == .cid18 and raw_w2_bm == .cid18,
         .use_bn128 = can_bn128,
@@ -2159,13 +2163,13 @@ pub const Runner = struct {
                         .split_k = 0,
                     };
                     const gk1 = if (use_bn128)
-                        selectV6Bm64Bn128Kernel(&rk.k, moe_plan.w1_fast_cid).?
+                        selectV6Bm64Bn128Kernel(&rk.k, moe_plan.w1_bm_cid).?
                     else if (tile_bm == 64)
                         rk.k.v6_gemm_a8_bm64.?
                     else
                         rk.k.v6_gemm_a8_bm16.?;
                     const gk2 = if (use_bn128)
-                        selectV6Bm64Bn128Kernel(&rk.k, moe_plan.w2_fast_cid).?
+                        selectV6Bm64Bn128Kernel(&rk.k, moe_plan.w2_bm_cid).?
                     else if (tile_bm == 64)
                         rk.k.v6_gemm_a8_bm64.?
                     else
@@ -4428,8 +4432,21 @@ test "mistral5 cid2 and cid5 uniform and mixed expert bank kernel planning" {
     }, true, true, full_avail, 512);
     try std.testing.expectEqual(Hi2FastCid.cid5, p_c5_c2.w1_fast_cid);
     try std.testing.expectEqual(Hi2FastCid.cid2, p_c5_c2.w2_fast_cid);
+    try std.testing.expectEqual(Hi2FastCid.cid5, p_c5_c2.w1_bm_cid);
+    try std.testing.expectEqual(Hi2FastCid.cid2, p_c5_c2.w2_bm_cid);
     try std.testing.expect(p_c5_c2.use_bn128);
     try std.testing.expect(!p_c5_c2.use_cid18_bn128);
+
+    // GEMV toggle disabled (HIX2_M5_CID18_GEMV=0) still preserves w*_bm_cid when BN128 prefill is enabled.
+    const p_nogemv = planHi2MoeKernelsEx(MockBankEx{
+        .w1_uniform_soa_cid = weights.hi2V6UniformSoaNoCb3Cid(&.{ d_cid5, d_cid5 }),
+        .w2_uniform_soa_cid = weights.hi2V6UniformSoaNoCb3Cid(&.{ d_cid2, d_cid2 }),
+    }, false, true, full_avail, 512);
+    try std.testing.expectEqual(Hi2FastCid.none, p_nogemv.w1_fast_cid);
+    try std.testing.expectEqual(Hi2FastCid.none, p_nogemv.w2_fast_cid);
+    try std.testing.expectEqual(Hi2FastCid.cid5, p_nogemv.w1_bm_cid);
+    try std.testing.expectEqual(Hi2FastCid.cid2, p_nogemv.w2_bm_cid);
+    try std.testing.expect(p_nogemv.use_bn128);
 
     // Mixed bank inside w1 (cid5 + cid2): falls back to generic grouped & bm64 prefill while w2 keeps cid2!
     const p_mix_w1 = planHi2MoeKernelsEx(MockBankEx{
