@@ -39,18 +39,23 @@ pub fn decodeSpotlightBody(
 }
 
 fn drainBoundedStream(allocator: std.mem.Allocator, reader: *std.Io.Reader, max_bytes: usize) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
 
+    var chunk: [16 * 1024]u8 = undefined;
     while (true) {
-        _ = reader.stream(&out.writer, .unlimited) catch |err| switch (err) {
-            error.EndOfStream => break,
+        const n = reader.readSliceShort(&chunk) catch |err| switch (err) {
             error.ReadFailed => return error.InvalidCompressedBody,
-            error.WriteFailed => return error.OutOfMemory,
         };
-        if (out.writer.end > max_bytes) return error.SpotlightPayloadTooLarge;
+        if (n == 0) break;
+        if (n > max_bytes -| out.items.len or out.items.len + n > max_bytes) {
+            return error.SpotlightPayloadTooLarge;
+        }
+        const grown = @min(std.ArrayList(u8).growCapacity(out.items.len + n), max_bytes);
+        try out.ensureTotalCapacityPrecise(allocator, grown);
+        out.appendSliceAssumeCapacity(chunk[0..n]);
     }
-    return try out.toOwnedSlice();
+    return try out.toOwnedSlice(allocator);
 }
 
 pub fn decodeSpotlightBodyWithLimit(
@@ -64,14 +69,18 @@ pub fn decodeSpotlightBodyWithLimit(
         .identity => return .{ .slice = raw_body, .owned = null },
         .unsupported => return error.UnsupportedContentEncoding,
         .zstd => {
+            const win_cap = std.compress.zstd.default_window_len + std.compress.zstd.block_size_max;
+            const window_buf = try allocator.alloc(u8, win_cap);
+            defer allocator.free(window_buf);
             var in: std.Io.Reader = .fixed(raw_body);
-            var stream: std.compress.zstd.Decompress = .init(&in, &.{}, .{});
+            var stream: std.compress.zstd.Decompress = .init(&in, window_buf, .{});
             const owned = try drainBoundedStream(allocator, &stream.reader, max_bytes);
             return .{ .slice = owned, .owned = owned };
         },
         .gzip => {
+            var window_buf: [std.compress.flate.max_window_len]u8 = undefined;
             var in: std.Io.Reader = .fixed(raw_body);
-            var stream: std.compress.flate.Decompress = .init(&in, .gzip, &.{});
+            var stream: std.compress.flate.Decompress = .init(&in, .gzip, &window_buf);
             const owned = try drainBoundedStream(allocator, &stream.reader, max_bytes);
             return .{ .slice = owned, .owned = owned };
         },
@@ -1292,6 +1301,94 @@ test "decodeSpotlightBody supports zstd, gzip, corrupt error, and 32 MiB size li
 
     // Corrupt zstd rejected cleanly.
     try std.testing.expectError(error.InvalidCompressedBody, decodeSpotlightBody(a, "not-zstd", .zstd));
+
+    // Compressed payloads expanding past max_bytes (1 MiB zstd / 128 KiB gzip) must abort
+    // cleanly without allocating an unbounded output buffer.
+    const zstd_bomb = [_]u8{
+        0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x68, 0x4c, 0x00, 0x00, 0x08, 0x00, 0x01, 0x00, 0xfc, 0xff, 0x39,
+        0x10, 0x02, 0x02, 0x00, 0x10, 0x00, 0x02, 0x00, 0x10, 0x00, 0x02, 0x00, 0x10, 0x00, 0x02, 0x00,
+        0x10, 0x00, 0x02, 0x00, 0x10, 0x00, 0x02, 0x00, 0x10, 0x00, 0x02, 0x00, 0x10, 0x00, 0x02, 0x00,
+        0x10, 0x00,
+    };
+    const gzip_bomb = [_]u8{
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xed, 0xc1, 0x31, 0x01, 0x00, 0x00,
+        0x00, 0xc2, 0xa0, 0xf5, 0x4f, 0xed, 0x61, 0x0d, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6e, 0xcd, 0xcd, 0xe8, 0x7e, 0x00, 0x00, 0x02,
+        0x00,
+    };
+    const TrackingAlloc = struct {
+        backing: std.mem.Allocator,
+        cur: usize = 0,
+        peak: usize = 0,
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.cur += len;
+            self.peak = @max(self.peak, self.cur);
+            return ptr;
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.backing.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            self.cur = self.cur - memory.len + new_len;
+            self.peak = @max(self.peak, self.cur);
+            return true;
+        }
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            self.cur = self.cur - memory.len + new_len;
+            self.peak = @max(self.peak, self.cur);
+            return ptr;
+        }
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+            self.cur -= memory.len;
+        }
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            } };
+        }
+    };
+    // Exact boundary passes; 1 byte tighter fails (zstd_payload expands past raw length).
+    var exact_z = try decodeSpotlightBodyWithLimit(a, &zstd_payload, .zstd, dec_z.slice.len);
+    exact_z.deinit(a);
+    try std.testing.expectError(
+        error.SpotlightPayloadTooLarge,
+        decodeSpotlightBodyWithLimit(a, &zstd_payload, .zstd, dec_z.slice.len - 1),
+    );
+    try std.testing.expectError(
+        error.SpotlightPayloadTooLarge,
+        decodeSpotlightBodyWithLimit(a, &gzip_payload, .gzip, dec_g.slice.len),
+    );
+
+    // Gzip bomb (128 KiB) with max_bytes=256 fails on first chunk with 0 heap output allocations.
+    var gz_scratch: [16 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&gz_scratch);
+    try std.testing.expectError(
+        error.SpotlightPayloadTooLarge,
+        decodeSpotlightBodyWithLimit(fba.allocator(), &gzip_bomb, .gzip, 256),
+    );
+    // Zstd bomb (1 MiB) with max_bytes=256 allocates only the fixed window buffer (0 output bytes).
+    var tr = TrackingAlloc{ .backing = a };
+    try std.testing.expectError(
+        error.SpotlightPayloadTooLarge,
+        decodeSpotlightBodyWithLimit(tr.allocator(), &zstd_bomb, .zstd, 256),
+    );
+    try std.testing.expectEqual(@as(usize, 0), tr.cur);
+    try std.testing.expectEqual(std.compress.zstd.default_window_len + std.compress.zstd.block_size_max, tr.peak);
 }
 
 test "Stencil multi-question shared prefill and response invariants" {

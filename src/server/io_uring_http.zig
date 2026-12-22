@@ -360,7 +360,7 @@ fn readFdSome(fd: Fd, buf: []u8) isize {
     if (comptime is_linux) {
         const rc = linux.read(fd, buf.ptr, buf.len);
         const err = linux.errno(rc);
-        if (err != .SUCCESS) return -@as(isize, @intFromEnum(err));
+        if (err != .SUCCESS) return -@as(isize, @backingInt(err));
         return @intCast(rc);
     } else {
         return std.c.read(fd, buf.ptr, buf.len);
@@ -674,7 +674,7 @@ pub const IoUringHttpServer = struct {
                 self.beginCloseConn(ci);
                 continue;
             };
-            if (!c.stream and c.in_use and !c.closing and !c.close_after_send and c.req_id == 0) {
+            if (!c.stream and c.in_use and !c.closing and !c.close_after_send and c.req_id == 0 and !c.enqueue_pending) {
                 if (c.rx_len > 0) {
                     self.processConnRxBytes(ci, 0);
                 } else {
@@ -1250,6 +1250,8 @@ pub const IoUringHttpServer = struct {
                         .req_id_str = req_id_buf,
                         .req_id_len = req_id_len,
                     };
+                    c.stream = false;
+                    c.enqueue_pending = true;
                     self.io_mu.lock();
                     self.inbox.append(self.allocator, .{ .spotlight = .{
                         .conn_idx = idx,
@@ -1257,6 +1259,7 @@ pub const IoUringHttpServer = struct {
                         .pending = pending,
                     } }) catch |err| {
                         self.io_mu.unlock();
+                        c.enqueue_pending = false;
                         pending.destroy();
                         return err;
                     };
@@ -1543,21 +1546,23 @@ pub const IoUringHttpServer = struct {
                 .spotlight_done => |sd| {
                     defer self.allocator.free(sd.json_body);
                     if (sd.conn_idx < self.conns.len) {
-                        const c = &self.conns[sd.conn_idx];
+                        var c = &self.conns[sd.conn_idx];
                         if (c.in_use and !c.closing and c.gen == sd.conn_gen) {
+                            c.enqueue_pending = false;
                             const req_id = sd.req_id_str[0..sd.req_id_len];
                             const resp = try formatStencilHttpResponse(self.allocator, "200 OK", sd.json_body, sd.keep_alive, req_id, true);
                             defer self.allocator.free(resp);
                             try c.tx_pending.appendSlice(self.allocator, resp);
                             c.close_after_send = !sd.keep_alive;
-                            try self.armSend(sd.conn_idx);
+                            try self.markDirty(sd.conn_idx);
                         }
                     }
                 },
                 .spotlight_err => |se| {
                     if (se.conn_idx < self.conns.len) {
-                        const c = &self.conns[se.conn_idx];
+                        var c = &self.conns[se.conn_idx];
                         if (c.in_use and !c.closing and c.gen == se.conn_gen) {
+                            c.enqueue_pending = false;
                             self.handleSpotlightError(se.conn_idx, se.err, se.req_id_str[0..se.req_id_len]);
                         }
                     }
@@ -2773,6 +2778,12 @@ test "io_uring http server GET /v1/spotlight 204, Stencil POST, zstd encoding, a
         }
         pub fn clearRadixCache(_: *@This()) void {}
         pub fn spotlightScore(_: *@This(), alloc: std.mem.Allocator, req: backend_mod.SpotlightRequest) !backend_mod.SpotlightResult {
+            // Brief deterministic delay when probe starts with "~" to verify pipelined HTTP/1.1 serialization.
+            if (req.queries.len > 0 and req.queries[0].probe_start < req.queries[0].tokens.len and
+                req.queries[0].tokens[req.queries[0].probe_start] == '~')
+            {
+                util.common.nanosleepNs(20_000_000);
+            }
             const n_ctx = req.ctx_tok_end - req.ctx_tok_start;
             const q_scores = try alloc.alloc(backend_mod.SpotlightQueryScores, req.queries.len);
             var q_done: usize = 0;
@@ -2846,7 +2857,24 @@ test "io_uring http server GET /v1/spotlight 204, Stencil POST, zstd encoding, a
             const z_resp = tcpExchange(alloc, c.port, z_req, "\"q1\":{\"scores\":[") catch return;
             defer alloc.free(z_resp);
 
-            // 4. Malformed Stencil JSON -> Stencil 400 error shape
+            // 4. Keep-alive pipelining: POST /v1/spotlight (delayed 20ms) + GET /health in one write
+            // must return the Spotlight 200 OK BEFORE the GET /health 200 OK.
+            const pipe_sp_body =
+                \\{"model":"whiskers-1.0.0","items":["alpha","~delay target"],"questions":{"q1":{"probe":"~delay"}}}
+            ;
+            const pipe_req = std.fmt.allocPrint(
+                alloc,
+                "POST /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                .{ pipe_sp_body.len, pipe_sp_body },
+            ) catch return;
+            defer alloc.free(pipe_req);
+            const pipe_resp = tcpExchange(alloc, c.port, pipe_req, "\"status\":\"ok\"") catch return;
+            defer alloc.free(pipe_resp);
+            const sp_pos = std.mem.indexOf(u8, pipe_resp, "\"answers\":{") orelse return;
+            const health_pos = std.mem.indexOf(u8, pipe_resp, "\"status\":\"ok\"") orelse return;
+            if (sp_pos >= health_pos) return;
+
+            // 5. Malformed Stencil JSON -> Stencil 400 error shape
             const bad_req = "POST /v1/spotlight HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
             const bad_resp = tcpExchange(alloc, c.port, bad_req, "{\"error\":\"invalid_request\"") catch return;
             defer alloc.free(bad_resp);
