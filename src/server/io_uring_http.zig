@@ -1237,6 +1237,10 @@ pub const IoUringHttpServer = struct {
                 var free_sp_req = true;
                 defer if (free_sp_req) sp_req.deinit();
 
+                if (self.model_info.arch == .modernbert) {
+                    sp_req.use_chat_template = false;
+                }
+
                 var built = spotlight_mod.buildSpotlightPromptWithMaxSeqLen(
                     self.allocator,
                     self.tok,

@@ -1433,7 +1433,10 @@ pub const ModernBertEngine = struct {
 
             const ctx_scores = try allocator.alloc(f32, n_ctx);
             @memcpy(ctx_scores, all_probs.items[req.ctx_tok_start..req.ctx_tok_end]);
-            q_scores[qi] = .{ .token_scores = ctx_scores };
+            q_scores[qi] = .{
+                .token_scores = ctx_scores,
+                .scores_are_probabilities = true,
+            };
             done += 1;
         }
 
