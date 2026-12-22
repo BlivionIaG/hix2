@@ -662,6 +662,9 @@ pub const DeepSeek41Engine = struct {
             .total_prefill_tokens_saved = self.total_prefill_tokens_saved,
             .total_prefill_tokens_computed = self.total_prefill_tokens_computed,
             .total_decode_steps = self.total_decode_steps,
+            .total_spec_steps = self.total_mtp_verify_steps,
+            .total_spec_proposed = self.total_mtp_drafted,
+            .total_spec_accepted = self.total_mtp_accepted,
             .total_requests_completed = self.total_requests_completed,
             .total_requests_cancelled = self.total_requests_cancelled,
         };
