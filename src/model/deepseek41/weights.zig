@@ -45,7 +45,18 @@ pub const DenseFloatMatrixGpu = struct {
     n_rows: u32,
     k_cols: u32,
     is_bf16: bool,
+    fp16_range_safe: bool = true,
 };
+
+fn bf16BytesFitFp16(bytes: []const u8) bool {
+    var i: usize = 0;
+    while (i + 1 < bytes.len) : (i += 2) {
+        const bits = std.mem.readInt(u16, bytes[i..][0..2], .little);
+        // BF16 magnitude 0x477f = 65280.0 <= 65504.0; 0x4780 = 65536.0 > 65504.0; >= 0x7f80 = Inf/NaN.
+        if ((bits & 0x7fff) > 0x477f) return false;
+    }
+    return true;
+}
 
 pub const MatrixGpu = union(enum) {
     hi2_v6: Hi2MatrixGpu,
@@ -443,16 +454,28 @@ pub const MxfpNvmeExpertPool = struct {
         if (missing_eids.len > 0) {
             const jobs = try self.allocator.alloc(FetchJob, missing_eids.len);
             defer self.allocator.free(jobs);
+            const PendingEntry = struct { eid: u32, slot: u32 };
+            const pending = try self.allocator.alloc(PendingEntry, missing_eids.len);
+            defer self.allocator.free(pending);
+            var allocated_n: usize = 0;
+            var committed = false;
+            errdefer if (!committed) {
+                for (pending[0..allocated_n]) |p| {
+                    self.entries[p.slot] = .{};
+                }
+            };
             const loc_base = @as(usize, pool_layer_idx) * self.n_experts;
             for (missing_eids, 0..) |eid, ji| {
                 const slot = try self.allocVictimSlot();
+                // Pin and reserve slot while loading slices without publishing to key_to_slot yet.
                 self.entries[slot] = .{
-                    .layer_idx = pool_layer_idx,
-                    .eid = eid,
-                    .ref_bit = true,
+                    .layer_idx = std.math.maxInt(u32),
+                    .eid = 0,
+                    .ref_bit = false,
                     .pinned_gen = self.gen,
                 };
-                try self.key_to_slot.put(keyFor(pool_layer_idx, eid), slot);
+                pending[ji] = .{ .eid = eid, .slot = slot };
+                allocated_n = ji + 1;
                 eid_to_slot[eid] = @intCast(slot);
                 jobs[ji] = .{ .slot = slot, .loc = self.locs[loc_base + eid] };
             }
@@ -489,6 +512,17 @@ pub const MxfpNvmeExpertPool = struct {
                 defer if (bounce) |b| self.allocator.free(b);
                 for (jobs) |job| try self.loadJobSlices(job, bounce);
             }
+            try self.key_to_slot.ensureUnusedCapacity(@intCast(pending.len));
+            for (pending) |p| {
+                self.key_to_slot.putAssumeCapacity(keyFor(pool_layer_idx, p.eid), p.slot);
+                self.entries[p.slot] = .{
+                    .layer_idx = pool_layer_idx,
+                    .eid = p.eid,
+                    .ref_bit = true,
+                    .pinned_gen = self.gen,
+                };
+            }
+            committed = true;
             const per_exp = self.w13_q_bytes * 2 + self.w13_sc_bytes * 2 + self.w2_q_bytes + self.w2_sc_bytes;
             self.misses += jobs.len;
             self.bytes_read += jobs.len * per_exp;
@@ -687,12 +721,14 @@ fn loadMatrixFromDir(
     const raw_cols: u32 = @intCast(w_res.meta.shape[1]);
 
     if (w_res.meta.dtype == .bf16 or w_res.meta.dtype == .f16) {
+        const is_bf16 = (w_res.meta.dtype == .bf16);
         const w_s = try arena.allocUpload(device, w_res.bytes, 256);
         return .{ .dense = .{
             .va = w_s.va,
             .n_rows = n_rows,
             .k_cols = raw_cols,
-            .is_bf16 = (w_res.meta.dtype == .bf16),
+            .is_bf16 = is_bf16,
+            .fp16_range_safe = if (is_bf16) bf16BytesFitFp16(w_res.bytes) else true,
         } };
     }
     const s_res = (try mtp_mod.MtpWeights.getScaleTensor(dir, prefix)) orelse return error.MissingQuantScale;
@@ -1105,18 +1141,20 @@ pub fn loadFromDirWithOptions(
             const default_slots: u32 = @min(@as(u32, 1280), @max(mc.n_routed_experts, total_off_exp));
             const pool_slots: u32 = opts.moe_pool_slots orelse default_slots;
             const pool_ptr = try allocator.create(MxfpNvmeExpertPool);
-            errdefer allocator.destroy(pool_ptr);
-            pool_ptr.* = try MxfpNvmeExpertPool.init(
-                allocator,
-                device,
-                mem_kind,
-                n_offloaded,
-                mc.n_routed_experts,
-                mc.intermediate_size,
-                mc.hidden_size,
-                moe_is_mxfp4,
-                pool_slots,
-            );
+            {
+                errdefer allocator.destroy(pool_ptr);
+                pool_ptr.* = try MxfpNvmeExpertPool.init(
+                    allocator,
+                    device,
+                    mem_kind,
+                    n_offloaded,
+                    mc.n_routed_experts,
+                    mc.intermediate_size,
+                    mc.hidden_size,
+                    moe_is_mxfp4,
+                    pool_slots,
+                );
+            }
             moe_pool_opt = pool_ptr;
             total_vram += pool_ptr.arena.usedBytes();
             try out_log.print("[dsv41-weights] hybrid MoE: resident_layers={d}/{d} offloaded={d} nvme_pool_slots={d} ({d:.2} GiB)\n", .{
@@ -1717,4 +1755,13 @@ test "deepseek41 MxfpNvmeExpertPool caches hits, preserves pinned slots, and pre
         try std.testing.expectEqual(@as(u8, @intCast(10 + ei)), hp[pool.w1_q_s.offset + s * q13_b]);
         try std.testing.expectEqual(@as(u8, @intCast(0x30 + ei)), hp[pool.w2_sc_s.offset + s * sc2_b + 1]);
     }
+}
+
+test "bf16BytesFitFp16 detects >65504 and Inf/NaN" {
+    const safe = [_]u8{ 0x80, 0x3f, 0x7f, 0x47, 0x7f, 0xc7 }; // 1.0, +65280.0, -65280.0
+    try std.testing.expect(bf16BytesFitFp16(&safe));
+    const over = [_]u8{ 0x80, 0x3f, 0x80, 0x47 }; // 1.0, 65536.0
+    try std.testing.expect(!bf16BytesFitFp16(&over));
+    const inf_val = [_]u8{ 0x80, 0x7f }; // +Inf
+    try std.testing.expect(!bf16BytesFitFp16(&inf_val));
 }

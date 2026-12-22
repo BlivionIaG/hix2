@@ -852,7 +852,7 @@ fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
         m_tokens: u32,
         out_va: u64,
     ) !void {
-        if (m_tokens >= self.rcfg.prefill_nax_min_m) {
+        if (m_tokens >= self.rcfg.prefill_nax_min_m and mat.fp16_range_safe) {
             if (self.dense_bf16_gemm) |gemm_k| {
                 try self.sub(gemm_k, .{ (mat.n_rows + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, Hix2Ds41Bf16GemvArgs{
                     .x_va = x_fp16_va,

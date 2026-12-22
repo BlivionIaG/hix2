@@ -1418,6 +1418,27 @@ pub fn runTestDeepSeek41(
         try arena.copyOut(device, std.mem.sliceAsBytes(got_h), o_got_d);
         for (ref_h, ref64) |v, *d| d.* = util.common.f16BitsToF64(v);
         try report(out, "dsv41_dense_bf16_gemm_65x65x96", util.common.compareF16VsF64(got_h, ref64), 1e-3);
+
+        // Also test w_is_bf16=1 parity path against CPU f64 reference.
+        const w_bf_h = try allocator.alloc(u16, bn * bk);
+        defer allocator.free(w_bf_h);
+        for (w_bf_h, 0..) |*dst, idx| {
+            const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((idx * 13 + 7) % 97)) - 48)) * 0.02;
+            dst.* = @intCast(@as(u32, @bitCast(v)) >> 16);
+        }
+        const w_bf_d = try arena.allocUpload(device, std.mem.sliceAsBytes(w_bf_h), 256);
+        var bf_gv_args = gv_args;
+        bf_gv_args.w_va = w_bf_d.va;
+        bf_gv_args.w_is_bf16 = 1;
+        var bf_gm_args = gm_args;
+        bf_gm_args.w_va = w_bf_d.va;
+        bf_gm_args.w_is_bf16 = 1;
+        try launch(c, c.k.dense_bf16_gemv, .{ (bn + 3) / 4, bm, 1 }, .{ 128, 1, 1 }, bf_gv_args);
+        try launch(c, bf_gemm_k, .{ (bn + 63) / 64, (bm + 63) / 64, 1 }, .{ 128, 1, 1 }, bf_gm_args);
+        try arena.copyOut(device, std.mem.sliceAsBytes(ref_h), o_ref_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(got_h), o_got_d);
+        for (ref_h, ref64) |v, *d| d.* = util.common.f16BitsToF64(v);
+        try report(out, "dsv41_dense_bf16_gemm_bf16_65x65x96", util.common.compareF16VsF64(got_h, ref64), 1e-3);
     }
     try out.print("[PASS] deepseek41: all HI2 v6.2 + mHC + Sparse MLA + MoE Metal parity tests passed\n", .{});
 }
@@ -2061,29 +2082,48 @@ pub fn runBenchDeepSeek41Kernels(
 
     // MXFP4 MoE M=1024 (384 experts, 2304x5120)
     const mb_tk: u32 = 6;
-    const mx4_sorted = mb_sp;
+    const mx4_sorted = try arena.alloc((mb_pairs + mb_ne * 32) * 4, 128);
     const mx4_eids_blk = mb_ae;
     const mx4_npad = try arena.alloc(64, 64);
+    const mx4_q_bytes_per_exp: usize = @as(usize, mb_r) * (K / 2);
+    const mx4_sc_bytes_per_exp: usize = @as(usize, mb_r) * (K / 32);
+    const mx4_n_exp_alloc: u32 = if (device.gpuInfo(0).vram_bytes >= 8 * 1024 * 1024 * 1024) mb_ne else 64;
+    var mx4_eids_buf = mb_eids;
+    if (mx4_n_exp_alloc < mb_ne) {
+        const clamped_h = try allocator.alloc(i32, mb_pairs);
+        defer allocator.free(clamped_h);
+        for (clamped_h, 0..) |*e, i| e.* = @intCast((i * 17 + 5) % mx4_n_exp_alloc);
+        mx4_eids_buf = try arena.allocUpload(device, std.mem.sliceAsBytes(clamped_h), 128);
+    }
+    var mx4_moe_arena = try arena_mod.VramArena.init(
+        device,
+        0,
+        @as(usize, mx4_n_exp_alloc) * (mx4_q_bytes_per_exp + mx4_sc_bytes_per_exp) + 1024 * 1024,
+        mem_kind,
+    );
+    defer mx4_moe_arena.deinit(device);
+    const mx4_moe_q = try mx4_moe_arena.alloc(@as(usize, mx4_n_exp_alloc) * mx4_q_bytes_per_exp, 256);
+    const mx4_moe_sc = try mx4_moe_arena.alloc(@as(usize, mx4_n_exp_alloc) * mx4_sc_bytes_per_exp, 256);
     try device.submitKernel(q, mk.mxfp_moe_sort, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&abi.Hix2Ds41MxfpMoeSortArgs{
-        .eids_va = mb_eids.va,
+        .eids_va = mx4_eids_buf.va,
         .sorted_token_ids_va = mx4_sorted.va,
         .expert_ids_va = mx4_eids_blk.va,
         .num_tokens_post_padded_va = mx4_npad.va,
         .size_m = mb_m,
         .top_k = mb_tk,
-        .n_experts = mb_ne,
+        .n_experts = mx4_n_exp_alloc,
         .block_m = 32,
         .identity_routes = 0,
         .pad0 = 0,
     }), sig);
     try device.waitSignal(q, sig, 5_000_000_000);
-    const mx4_moe_blocks: u32 = ((mb_pairs + mb_ne * 31) / 32) + 1;
+    const mx4_moe_blocks: u32 = ((mb_pairs + mx4_n_exp_alloc * 31) / 32) + 1;
     const mx4_moe_args = abi.Hix2Mxfp4MoeArgs{
         .a_va = o_mla.va,
         .a_scale_va = 0,
         .c_va = mb_out.va,
-        .b_q_va = lm_w.va,
-        .b_scale_va = mxfp_sc.va,
+        .b_q_va = mx4_moe_q.va,
+        .b_scale_va = mx4_moe_sc.va,
         .topk_weights_va = 0,
         .sorted_token_ids_va = mx4_sorted.va,
         .expert_ids_va = mx4_eids_blk.va,

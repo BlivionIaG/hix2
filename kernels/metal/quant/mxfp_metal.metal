@@ -316,7 +316,7 @@ static inline void mxfp4_gemm_f16_tiled(
         }
     }
 #else
-    _ = s_mem;
+    (void)s_mem;
     for (uint32_t idx = lid.x; idx < BM * BN; idx += 128u) {
         mxfp4_eval_tile(a, false, m0 + (idx >> 6), n0 + (idx & 63u));
     }

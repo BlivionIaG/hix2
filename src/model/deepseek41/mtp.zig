@@ -138,16 +138,10 @@ pub const MtpWeights = struct {
 
         var nb: [256]u8 = undefined;
         // Measure globals (main_proj, main_norm, final norm, markov_head, confidence_head)
-        const glob_names = [_][]const u8{
-            "mtp.0.main_proj.weight",
-            "mtp.0.main_proj.scale",
-            "mtp.0.main_norm.weight",
-        };
-        var glob_bytes: usize = 512 * 1024;
-        for (glob_names) |gn| {
-            const tr = (try dir.getTensor(gn)) orelse return error.MissingMtpWeights;
-            glob_bytes += tr.bytes.len + 512;
-        }
+        const main_proj_w = try reqMtpTensor(dir, "mtp.0.main_proj.weight");
+        const main_proj_s = (try getScaleTensor(dir, "mtp.0.main_proj")) orelse return error.MissingMtpWeights;
+        const main_norm_tr = try reqMtpTensor(dir, "mtp.0.main_norm.weight");
+        var glob_bytes: usize = 512 * 1024 + main_proj_w.bytes.len + main_proj_s.bytes.len + main_norm_tr.bytes.len + 3 * 512;
         const final_norm_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.norm.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
         const m_emb_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.markov_head.embed.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
         const m_head_res = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.markov_head.head.weight", .{last_stage}))) orelse return error.MissingMtpWeights;
@@ -329,8 +323,10 @@ pub const MtpWeights = struct {
             "ffn.shared_experts.w1", "ffn.shared_experts.w3", "ffn.shared_experts.w2",
         };
         for (dense_prefixes) |p| {
-            const w_tr = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.{s}.weight", .{ stage_idx, p }))) orelse return error.MissingMtpWeights;
-            const s_tr = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.{s}.scale", .{ stage_idx, p }))) orelse return error.MissingMtpWeights;
+            var pfx_buf: [256]u8 = undefined;
+            const pfx = try std.fmt.bufPrint(&pfx_buf, "mtp.{d}.{s}", .{ stage_idx, p });
+            const w_tr = (try dir.getTensor(try std.fmt.bufPrint(&nb, "{s}.weight", .{pfx}))) orelse return error.MissingMtpWeights;
+            const s_tr = (try getScaleTensor(dir, pfx)) orelse return error.MissingMtpWeights;
             total += w_tr.bytes.len + s_tr.bytes.len + 512;
         }
         const small_names = [_][]const u8{
@@ -346,8 +342,10 @@ pub const MtpWeights = struct {
         }
         for (0..n_experts) |ei| {
             inline for (.{ "w1", "w3", "w2" }) |part| {
-                const w_tr = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.ffn.experts.{d}.{s}.weight", .{ stage_idx, ei, part }))) orelse return error.MissingMtpWeights;
-                const s_tr = (try dir.getTensor(try std.fmt.bufPrint(&nb, "mtp.{d}.ffn.experts.{d}.{s}.scale", .{ stage_idx, ei, part }))) orelse return error.MissingMtpWeights;
+                var pfx_buf: [256]u8 = undefined;
+                const pfx = try std.fmt.bufPrint(&pfx_buf, "mtp.{d}.ffn.experts.{d}.{s}", .{ stage_idx, ei, part });
+                const w_tr = (try dir.getTensor(try std.fmt.bufPrint(&nb, "{s}.weight", .{pfx}))) orelse return error.MissingMtpWeights;
+                const s_tr = (try getScaleTensor(dir, pfx)) orelse return error.MissingMtpWeights;
                 total += w_tr.bytes.len + s_tr.bytes.len + 64;
             }
         }
