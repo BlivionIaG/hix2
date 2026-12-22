@@ -3,6 +3,8 @@
 //! and `GpuBuf.host_ptr == MTLBuffer.contents` with zero ABI changes across all HIX2 kernels.
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
+const has_metal_bridge = builtin.os.tag == .macos and build_options.build_metal;
 const abi = @import("abi");
 const hal = @import("hal.zig");
 const aql_graph = @import("aql_graph.zig");
@@ -112,7 +114,7 @@ pub const MetalHal = struct {
     };
 
     pub fn create(allocator: std.mem.Allocator) hal.Error!*MetalHal {
-        if (comptime builtin.os.tag != .macos) return error.Unsupported;
+        if (comptime !has_metal_bridge) return error.Unsupported;
         const self = allocator.create(MetalHal) catch return error.OutOfMemory;
         errdefer allocator.destroy(self);
 
@@ -185,9 +187,10 @@ pub const MetalHal = struct {
     }
 
     fn initDevices(ctx: *anyopaque, gpu_indices: []const u32) hal.Error!hal.TopologyInfo {
-        if (comptime builtin.os.tag != .macos) return error.Unsupported;
+        if (comptime !has_metal_bridge) return error.Unsupported;
         const self = fromCtx(ctx);
         if (gpu_indices.len > 1) return error.Unsupported;
+        if (gpu_indices.len == 1 and gpu_indices[0] != 0) return error.InvalidGpu;
         var topo: hal.TopologyInfo = .{
             .backend = .metal,
             .num_gpus = 1,
@@ -195,13 +198,12 @@ pub const MetalHal = struct {
         };
         @memset(&topo.gpus, std.mem.zeroes(hal.GpuInfo));
         topo.gpus[0] = self.info;
-        if (gpu_indices.len == 1) topo.gpus[0].dev_idx = gpu_indices[0];
         return topo;
     }
 
     fn deinit(ctx: *anyopaque) void {
         const self = fromCtx(ctx);
-        if (comptime builtin.os.tag == .macos) {
+        if (comptime has_metal_bridge) {
             if (self.ctx != null) {
                 c.hix2_metal_destroy(self.bridgeCtx());
                 self.ctx = null;
@@ -216,7 +218,7 @@ pub const MetalHal = struct {
     }
 
     fn allocMem(ctx: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
-        if (comptime builtin.os.tag != .macos) return error.Unsupported;
+        if (comptime !has_metal_bridge) return error.Unsupported;
         const self = fromCtx(ctx);
         if (dev != 0) return error.InvalidGpu;
         var out: c.Hix2MetalBuffer = undefined;
@@ -238,7 +240,7 @@ pub const MetalHal = struct {
     }
 
     fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
-        if (comptime builtin.os.tag != .macos) return;
+        if (comptime !has_metal_bridge) return;
         const self = fromCtx(ctx);
         if (buf.handle != 0) {
             c.hix2_metal_free_buffer(self.bridgeCtx(), buf.handle);
@@ -255,7 +257,7 @@ pub const MetalHal = struct {
     }
 
     fn loadHsaco(ctx: *anyopaque, dev: u32, elf_bytes: []const u8) hal.Error!hal.ModuleHandle {
-        if (comptime builtin.os.tag != .macos) return error.Unsupported;
+        if (comptime !has_metal_bridge) return error.Unsupported;
         const self = fromCtx(ctx);
         if (dev != 0) return error.InvalidGpu;
         if (elf_bytes.len == 0) return error.InvalidElf;
@@ -267,7 +269,7 @@ pub const MetalHal = struct {
     }
 
     fn getKernel(ctx: *anyopaque, mod: hal.ModuleHandle, symbol: [:0]const u8) hal.Error!hal.KernelDesc {
-        if (comptime builtin.os.tag != .macos) return error.Unsupported;
+        if (comptime !has_metal_bridge) return error.Unsupported;
         const self = fromCtx(ctx);
         var ki: c.Hix2MetalKernelInfo = undefined;
         if (c.hix2_metal_get_kernel(self.bridgeCtx(), @intCast(mod.idx), symbol.ptr, &ki) != 0) {
@@ -296,21 +298,23 @@ pub const MetalHal = struct {
     }
 
     fn createQueue(ctx: *anyopaque, dev: u32, priority: hal.QueuePriority) hal.Error!hal.QueueHandle {
-        if (comptime builtin.os.tag != .macos) return error.Unsupported;
+        if (comptime !has_metal_bridge) return error.Unsupported;
         const self = fromCtx(ctx);
         if (dev != 0) return error.InvalidGpu;
+        self.queues.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
+        self.capture_graphs.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
         var qh: u64 = 0;
         if (c.hix2_metal_create_queue(self.bridgeCtx(), @intFromEnum(priority), &qh) != 0) {
             return error.HipError;
         }
         const q_idx = self.queues.items.len;
-        self.queues.append(self.allocator, qh) catch return error.OutOfMemory;
-        self.capture_graphs.append(self.allocator, null) catch return error.OutOfMemory;
+        self.queues.appendAssumeCapacity(qh);
+        self.capture_graphs.appendAssumeCapacity(null);
         return .{ .dev_idx = dev, .idx = q_idx };
     }
 
     fn destroyQueue(ctx: *anyopaque, q: hal.QueueHandle) void {
-        if (comptime builtin.os.tag != .macos) return;
+        if (comptime !has_metal_bridge) return;
         const self = fromCtx(ctx);
         if (q.idx < self.queues.items.len and self.queues.items[q.idx] != 0) {
             c.hix2_metal_destroy_queue(self.bridgeCtx(), self.queues.items[q.idx]);
@@ -345,7 +349,7 @@ pub const MetalHal = struct {
         signal: ?*hal.Signal,
         opts: hal.DispatchOpts,
     ) hal.Error!void {
-        if (comptime builtin.os.tag != .macos) return error.Unsupported;
+        if (comptime !has_metal_bridge) return error.Unsupported;
         const self = fromCtx(ctx);
         if (q.idx >= self.queues.items.len or self.queues.items[q.idx] == 0) return error.InvalidGpu;
 
@@ -387,7 +391,7 @@ pub const MetalHal = struct {
     }
 
     fn flushQueue(ctx: *anyopaque, q: hal.QueueHandle) void {
-        if (comptime builtin.os.tag != .macos) return;
+        if (comptime !has_metal_bridge) return;
         const self = fromCtx(ctx);
         if (q.idx < self.queues.items.len and self.queues.items[q.idx] != 0) {
             _ = c.hix2_metal_flush_queue(self.bridgeCtx(), self.queues.items[q.idx], 0);
@@ -399,7 +403,7 @@ pub const MetalHal = struct {
     }
 
     fn submitBarrierEx(ctx: *anyopaque, q: hal.QueueHandle, deps: []const hal.Signal, signal: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {
-        if (comptime builtin.os.tag != .macos) return error.Unsupported;
+        if (comptime !has_metal_bridge) return error.Unsupported;
         const self = fromCtx(ctx);
         if (q.idx >= self.queues.items.len or self.queues.items[q.idx] == 0) return error.InvalidGpu;
 
@@ -429,16 +433,16 @@ pub const MetalHal = struct {
     }
 
     fn waitSignal(ctx: *anyopaque, q: hal.QueueHandle, sig: *hal.Signal, timeout_ns: u64) hal.Error!void {
-        if (comptime builtin.os.tag != .macos) return error.Unsupported;
+        if (comptime !has_metal_bridge) return error.Unsupported;
         const self = fromCtx(ctx);
         const qh: u64 = if (q.idx < self.queues.items.len) self.queues.items[q.idx] else 0;
-        if (c.hix2_metal_wait_signal(self.bridgeCtx(), qh, sig.handle_va, timeout_ns) != 0) {
-            return error.Timeout;
-        }
+        const rc = c.hix2_metal_wait_signal(self.bridgeCtx(), qh, sig.handle_va, timeout_ns);
+        if (rc == -3) return error.Timeout;
+        if (rc != 0) return error.HipError;
     }
 
     fn pollSignal(ctx: *anyopaque, sig: *const hal.Signal) bool {
-        if (comptime builtin.os.tag != .macos) return true;
+        if (comptime !has_metal_bridge) return true;
         const self = fromCtx(ctx);
         if (sig.handle_va == 0) return true;
         return c.hix2_metal_poll_signal(self.bridgeCtx(), sig.handle_va) != 0;
@@ -452,7 +456,7 @@ pub const MetalHal = struct {
         nbytes: usize,
         signal: ?*hal.Signal,
     ) hal.Error!void {
-        if (comptime builtin.os.tag != .macos) return error.Unsupported;
+        if (comptime !has_metal_bridge) return error.Unsupported;
         const self = fromCtx(ctx);
         if (q.idx >= self.queues.items.len or self.queues.items[q.idx] == 0) return error.InvalidGpu;
 
@@ -480,7 +484,7 @@ pub const MetalHal = struct {
         max_descs: u32,
         signal: ?*hal.Signal,
     ) hal.Error!void {
-        if (comptime builtin.os.tag != .macos) return error.Unsupported;
+        if (comptime !has_metal_bridge) return error.Unsupported;
         const self = fromCtx(ctx);
         if (q.idx >= self.queues.items.len or self.queues.items[q.idx] == 0) return error.InvalidGpu;
         if (max_descs == 0 or descs_va == 0) {
@@ -508,7 +512,7 @@ pub const MetalHal = struct {
     }
 
     fn copyH2D(ctx: *anyopaque, buf: hal.GpuBuf, offset: usize, src: []const u8) hal.Error!void {
-        if (comptime builtin.os.tag != .macos) return error.Unsupported;
+        if (comptime !has_metal_bridge) return error.Unsupported;
         const self = fromCtx(ctx);
         if (offset + src.len > buf.size) return error.OutOfMemory;
         if (self.queues.items.len > 0 and self.queues.items[0] != 0) {
@@ -520,7 +524,7 @@ pub const MetalHal = struct {
     }
 
     fn copyD2H(ctx: *anyopaque, dst: []u8, buf: hal.GpuBuf, offset: usize) hal.Error!void {
-        if (comptime builtin.os.tag != .macos) return error.Unsupported;
+        if (comptime !has_metal_bridge) return error.Unsupported;
         const self = fromCtx(ctx);
         if (offset + dst.len > buf.size) return error.OutOfMemory;
         if (self.queues.items.len > 0 and self.queues.items[0] != 0) {
@@ -532,7 +536,7 @@ pub const MetalHal = struct {
     }
 
     fn allocSignal(ctx: *anyopaque, dev: u32) hal.Error!hal.Signal {
-        if (comptime builtin.os.tag != .macos) return error.Unsupported;
+        if (comptime !has_metal_bridge) return error.Unsupported;
         const self = fromCtx(ctx);
         if (dev != 0) return error.InvalidGpu;
         var sh: u64 = 0;
@@ -541,7 +545,7 @@ pub const MetalHal = struct {
     }
 
     fn freeSignal(ctx: *anyopaque, _: u32, sig: hal.Signal) void {
-        if (comptime builtin.os.tag != .macos) return;
+        if (comptime !has_metal_bridge) return;
         const self = fromCtx(ctx);
         if (sig.handle_va != 0) c.hix2_metal_free_signal(self.bridgeCtx(), sig.handle_va);
     }
@@ -577,7 +581,7 @@ pub const MetalHal = struct {
     }
 
     fn replayGraph(ctx: *anyopaque, q: hal.QueueHandle, graph: *const aql_graph.AqlGraph, signal: ?*hal.Signal) hal.Error!void {
-        if (comptime builtin.os.tag != .macos) return error.Unsupported;
+        if (comptime !has_metal_bridge) return error.Unsupported;
         const self = fromCtx(ctx);
         if (q.idx >= self.queues.items.len or self.queues.items[q.idx] == 0) return error.InvalidGpu;
         const ops = graph.fallback_ops.items;
@@ -694,7 +698,7 @@ pub const MetalHal = struct {
 };
 
 test "metal_hal compiles and instantiates on macOS" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime !has_metal_bridge) return error.SkipZigTest;
     const m = try MetalHal.create(std.testing.allocator);
     const dev = m.halHandle();
     defer dev.deinit();
@@ -713,10 +717,11 @@ test "metal_hal compiles and instantiates on macOS" {
     try dev.submitBarrier(q, &.{}, &sig);
     try dev.waitSignal(q, &sig, hal.DEFAULT_WAIT_TIMEOUT_NS);
     try std.testing.expect(dev.pollSignal(&sig));
+    try std.testing.expectError(error.InvalidGpu, dev.initDevices(&.{1}));
 }
 
 test "metal_hal submitCopyBatchAsync copies descriptors with and without count_va" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (comptime !has_metal_bridge) return error.SkipZigTest;
     const m = try MetalHal.create(std.testing.allocator);
     const dev = m.halHandle();
     defer dev.deinit();

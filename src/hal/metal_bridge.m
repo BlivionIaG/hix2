@@ -4,14 +4,17 @@
 #include "metal_bridge.h"
 
 #include <dispatch/dispatch.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 typedef struct Hix2MetalSignalObj {
     atomic_int pending;
+    atomic_int err;
     pthread_mutex_t mu;
     pthread_cond_t cv;
     uint32_t active;
@@ -53,7 +56,7 @@ struct Hix2MetalContext {
     size_t num_queues;
     size_t cap_queues;
 
-    Hix2MetalSignalObj* signals;
+    Hix2MetalSignalObj** signals;
     size_t num_signals;
     size_t cap_signals;
     pthread_mutex_t lock;
@@ -168,11 +171,14 @@ static int resolve_mtl_buf(Hix2MetalContext* ctx, uint64_t va, uint64_t nbytes, 
 
 static void attach_signal_handler(Hix2MetalContext* ctx, id<MTLCommandBuffer> cmd, uint64_t sig_handle) {
     if (sig_handle == 0 || sig_handle > ctx->num_signals) return;
-    Hix2MetalSignalObj* s = &ctx->signals[sig_handle - 1];
-    if (!s->active) return;
+    Hix2MetalSignalObj* s = ctx->signals[sig_handle - 1];
+    if (!s || !s->active) return;
+    atomic_store_explicit(&s->err, 0, memory_order_release);
     atomic_store_explicit(&s->pending, 1, memory_order_release);
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completed) {
-        (void)completed;
+        if (completed.status == MTLCommandBufferStatusError) {
+            atomic_store_explicit(&s->err, 1, memory_order_release);
+        }
         pthread_mutex_lock(&s->mu);
         atomic_store_explicit(&s->pending, 0, memory_order_release);
         pthread_cond_broadcast(&s->cv);
@@ -207,8 +213,11 @@ static int commit_open_queue_locked(Hix2MetalContext* ctx, Hix2MetalQueueObj* q,
             release_cf_slot(&q->last_cmd_ref);
             q->last_cmd_ref = (void*)CFBridgingRetain(marker);
         } else if (sig_handle <= ctx->num_signals) {
-            Hix2MetalSignalObj* s = &ctx->signals[sig_handle - 1];
-            atomic_store_explicit(&s->pending, 0, memory_order_release);
+            Hix2MetalSignalObj* s = ctx->signals[sig_handle - 1];
+            if (s) {
+                atomic_store_explicit(&s->err, 0, memory_order_release);
+                atomic_store_explicit(&s->pending, 0, memory_order_release);
+            }
         }
     }
     return 0;
@@ -289,9 +298,11 @@ void hix2_metal_destroy(Hix2MetalContext* ctx) {
             }
         }
         for (size_t i = 0; i < ctx->num_signals; i++) {
-            if (ctx->signals[i].active) {
-                pthread_cond_destroy(&ctx->signals[i].cv);
-                pthread_mutex_destroy(&ctx->signals[i].mu);
+            Hix2MetalSignalObj* s = ctx->signals[i];
+            if (s) {
+                pthread_cond_destroy(&s->cv);
+                pthread_mutex_destroy(&s->mu);
+                free(s);
             }
         }
         for (size_t i = 0; i < ctx->num_psos; i++) release_cf_slot(&ctx->pso_refs[i]);
@@ -518,7 +529,8 @@ int32_t hix2_metal_alloc_signal(Hix2MetalContext* ctx, uint64_t* out_sig_handle)
     pthread_mutex_lock(&ctx->lock);
     size_t slot = ctx->num_signals;
     for (size_t i = 0; i < ctx->num_signals; i++) {
-        if (!ctx->signals[i].active) {
+        Hix2MetalSignalObj* cur = ctx->signals[i];
+        if (cur && !cur->active && atomic_load_explicit(&cur->pending, memory_order_acquire) == 0) {
             slot = i;
             break;
         }
@@ -526,21 +538,29 @@ int32_t hix2_metal_alloc_signal(Hix2MetalContext* ctx, uint64_t* out_sig_handle)
     if (slot == ctx->num_signals) {
         if (ctx->num_signals == ctx->cap_signals) {
             size_t nc = ctx->cap_signals ? ctx->cap_signals * 2 : 32;
-            Hix2MetalSignalObj* tmp = (Hix2MetalSignalObj*)realloc(ctx->signals, nc * sizeof(Hix2MetalSignalObj));
+            Hix2MetalSignalObj** tmp = (Hix2MetalSignalObj**)realloc(ctx->signals, nc * sizeof(Hix2MetalSignalObj*));
             if (!tmp) {
                 pthread_mutex_unlock(&ctx->lock);
                 return -2;
             }
-            memset(tmp + ctx->cap_signals, 0, (nc - ctx->cap_signals) * sizeof(Hix2MetalSignalObj));
+            memset(tmp + ctx->cap_signals, 0, (nc - ctx->cap_signals) * sizeof(Hix2MetalSignalObj*));
             ctx->signals = tmp;
             ctx->cap_signals = nc;
         }
+        Hix2MetalSignalObj* obj = (Hix2MetalSignalObj*)calloc(1, sizeof(Hix2MetalSignalObj));
+        if (!obj) {
+            pthread_mutex_unlock(&ctx->lock);
+            return -2;
+        }
+        pthread_mutex_init(&obj->mu, NULL);
+        pthread_cond_init(&obj->cv, NULL);
+        ctx->signals[slot] = obj;
         ctx->num_signals++;
     }
-    pthread_mutex_init(&ctx->signals[slot].mu, NULL);
-    pthread_cond_init(&ctx->signals[slot].cv, NULL);
-    atomic_store(&ctx->signals[slot].pending, 0);
-    ctx->signals[slot].active = 1;
+    Hix2MetalSignalObj* s = ctx->signals[slot];
+    atomic_store(&s->pending, 0);
+    atomic_store(&s->err, 0);
+    s->active = 1;
     pthread_mutex_unlock(&ctx->lock);
     *out_sig_handle = (uint64_t)(slot + 1);
     return 0;
@@ -550,23 +570,39 @@ void hix2_metal_free_signal(Hix2MetalContext* ctx, uint64_t sig_handle) {
     if (!ctx || sig_handle == 0) return;
     pthread_mutex_lock(&ctx->lock);
     size_t idx = (size_t)(sig_handle - 1);
-    if (idx < ctx->num_signals && ctx->signals[idx].active) {
-        ctx->signals[idx].active = 0;
-        pthread_cond_destroy(&ctx->signals[idx].cv);
-        pthread_mutex_destroy(&ctx->signals[idx].mu);
+    if (idx < ctx->num_signals && ctx->signals[idx]) {
+        ctx->signals[idx]->active = 0;
     }
     pthread_mutex_unlock(&ctx->lock);
 }
 
 int32_t hix2_metal_poll_signal(Hix2MetalContext* ctx, uint64_t sig_handle) {
     if (!ctx || sig_handle == 0 || sig_handle > ctx->num_signals) return 1;
-    Hix2MetalSignalObj* s = &ctx->signals[sig_handle - 1];
-    if (!s->active) return 1;
+    Hix2MetalSignalObj* s = ctx->signals[sig_handle - 1];
+    if (!s || !s->active) return 1;
     return atomic_load_explicit(&s->pending, memory_order_acquire) == 0 ? 1 : 0;
 }
 
+static void add_ns_to_timespec(struct timespec* ts, uint64_t timeout_ns) {
+    uint64_t add_sec = timeout_ns / 1000000000ull;
+    uint64_t add_nsec = timeout_ns % 1000000000ull;
+    uint64_t total_nsec = (uint64_t)ts->tv_nsec + add_nsec;
+    add_sec += total_nsec / 1000000000ull;
+    ts->tv_nsec = (long)(total_nsec % 1000000000ull);
+    if (add_sec > (uint64_t)(INT64_MAX - ts->tv_sec)) {
+        ts->tv_sec = INT64_MAX;
+    } else {
+        ts->tv_sec += (time_t)add_sec;
+    }
+}
+
+static int timespec_reached(const struct timespec* now, const struct timespec* deadline) {
+    if (now->tv_sec > deadline->tv_sec) return 1;
+    if (now->tv_sec < deadline->tv_sec) return 0;
+    return now->tv_nsec >= deadline->tv_nsec;
+}
+
 int32_t hix2_metal_wait_signal(Hix2MetalContext* ctx, uint64_t q_handle, uint64_t sig_handle, uint64_t timeout_ns) {
-    (void)timeout_ns;
     if (!ctx) return -1;
     @autoreleasepool {
         pthread_mutex_lock(&ctx->lock);
@@ -579,7 +615,20 @@ int32_t hix2_metal_wait_signal(Hix2MetalContext* ctx, uint64_t q_handle, uint64_
                 id<MTLCommandBuffer> wait_cmd = q->last_cmd_ref ? (__bridge id<MTLCommandBuffer>)q->last_cmd_ref : nil;
                 pthread_mutex_unlock(&ctx->lock);
                 if (wait_cmd != nil) {
-                    [wait_cmd waitUntilCompleted];
+                    if (timeout_ns == 0) {
+                        [wait_cmd waitUntilCompleted];
+                    } else {
+                        struct timespec deadline;
+                        clock_gettime(CLOCK_MONOTONIC, &deadline);
+                        add_ns_to_timespec(&deadline, timeout_ns);
+                        while (wait_cmd.status < MTLCommandBufferStatusCompleted) {
+                            struct timespec now;
+                            clock_gettime(CLOCK_MONOTONIC, &now);
+                            if (timespec_reached(&now, &deadline)) return -3;
+                            struct timespec sl = { .tv_sec = 0, .tv_nsec = 50000 };
+                            nanosleep(&sl, NULL);
+                        }
+                    }
                     if (wait_cmd.status == MTLCommandBufferStatusError) {
                         NSLog(@"[hix2-metal] command buffer error: %@", wait_cmd.error);
                         return -2;
@@ -591,13 +640,26 @@ int32_t hix2_metal_wait_signal(Hix2MetalContext* ctx, uint64_t q_handle, uint64_
         pthread_mutex_unlock(&ctx->lock);
 
         if (sig_handle > 0 && sig_handle <= ctx->num_signals) {
-            Hix2MetalSignalObj* s = &ctx->signals[sig_handle - 1];
-            if (!s->active) return 0;
+            Hix2MetalSignalObj* s = ctx->signals[sig_handle - 1];
+            if (!s || !s->active) return 0;
+            struct timespec deadline;
+            if (timeout_ns > 0) {
+                clock_gettime(CLOCK_REALTIME, &deadline);
+                add_ns_to_timespec(&deadline, timeout_ns);
+            }
             pthread_mutex_lock(&s->mu);
             while (atomic_load_explicit(&s->pending, memory_order_acquire) != 0) {
-                pthread_cond_wait(&s->cv, &s->mu);
+                if (timeout_ns == 0) {
+                    pthread_cond_wait(&s->cv, &s->mu);
+                } else {
+                    int rc = pthread_cond_timedwait(&s->cv, &s->mu, &deadline);
+                    if (rc == ETIMEDOUT) break;
+                }
             }
+            int still_pending = atomic_load_explicit(&s->pending, memory_order_acquire);
             pthread_mutex_unlock(&s->mu);
+            if (still_pending != 0) return -3;
+            if (atomic_load_explicit(&s->err, memory_order_acquire) != 0) return -2;
         }
         return 0;
     }

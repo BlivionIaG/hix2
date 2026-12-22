@@ -1589,12 +1589,25 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
         @max(@as(u32, 1), c.topo.gpus[0].simd_count / 2)
     else
         72;
+    var lfm3_has_vision = c.active_model_cfg.arch != .lfm3;
+    var lfm3_has_audio = c.active_model_cfg.arch != .lfm3;
+    var lfm3_has_speech = c.active_model_cfg.arch != .lfm3;
+    if (hix2pack.Hix2PackStream.open(c.allocator, pfp, false, false)) |pf_val| {
+        var pf = pf_val;
+        defer pf.deinit();
+        lfm3_has_vision = pf.getEntry("model.vision_tower.patchifier.weight") != null;
+        lfm3_has_audio = pf.getEntry("model.audio_encoder.downsample.conv_in.weight") != null;
+        lfm3_has_speech = pf.getEntry("model.depth_decoder.depth_linear.weight") != null and
+            pf.getEntry("audio_tokenizer.decoder.lin.weight") != null;
+    } else |_| {}
     var ecfg = lfm3_engine.EngineConfig{
         .max_seq_len = lfm3_max_seq,
         .max_chunk = 256,
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, lfm3_engine.max_batch_slots),
         .served_model_name = c.served_model_name,
-        .vision = !c.no_vision,
+        .vision = !c.no_vision and lfm3_has_vision,
+        .audio = lfm3_has_audio,
+        .speech = lfm3_has_speech,
         .enforce_zero_eager_decode = true,
         .steer_file = c.steer_file,
         .steer_alpha = c.steer_alpha,

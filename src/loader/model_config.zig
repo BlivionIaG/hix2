@@ -1846,7 +1846,7 @@ pub fn readSmallFilePosix(allocator: std.mem.Allocator, path: []const u8, max_by
         const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_bytes)) catch |err| switch (err) {
             error.FileNotFound => return null,
             error.StreamTooLong => return error.FileTooLarge,
-            else => return null,
+            else => return err,
         };
         return data;
     }

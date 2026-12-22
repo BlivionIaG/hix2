@@ -418,7 +418,7 @@ pub fn main(init: std.process.Init) !void {
             break :blk_hip (try hip_thin.HipThin.createWithArch(allocator, cli.gpu_arch_opt)).halHandle();
         },
         .metal => blk_metal: {
-            if (comptime builtin.os.tag != .macos) return error.UnsupportedBackend;
+            if (comptime builtin.os.tag != .macos or !build_options.build_metal) return error.UnsupportedBackend;
             const md = try metal_hal.MetalHal.create(allocator);
             metal_dev_opt = md;
             break :blk_metal md.halHandle();

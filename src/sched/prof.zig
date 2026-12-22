@@ -153,25 +153,7 @@ pub const PhaseId = enum(u8) {
     }
 };
 
-const FutexMutex = struct {
-    state: std.atomic.Value(u32) = .init(0),
-
-    fn lock(self: *FutexMutex) void {
-        if (comptime !is_linux) return;
-        if (self.state.cmpxchgWeak(0, 1, .acquire, .monotonic) == null) return;
-        while (true) {
-            if (self.state.swap(2, .acquire) == 0) return;
-            _ = linux.futex_4arg(&self.state.raw, .{ .cmd = .WAIT, .private = true }, 2, null);
-        }
-    }
-
-    fn unlock(self: *FutexMutex) void {
-        if (comptime !is_linux) return;
-        if (self.state.swap(0, .release) == 2) {
-            _ = linux.futex_3arg(&self.state.raw, .{ .cmd = .WAKE, .private = true }, 1);
-        }
-    }
-};
+const FutexMutex = util.common.FutexMutex;
 
 pub const EventKind = enum(u8) {
     req_enqueue = 1,

@@ -381,6 +381,7 @@ pub fn loadWeights(
 ) !Weights {
     const H: usize = C.hidden;
     var w: Weights = undefined;
+    w.has_hi4 = false;
     const prefix: []const u8 = if (pack.getEntry("model.language_model.embed_tokens.weight") != null)
         "model.language_model."
     else
@@ -1243,6 +1244,8 @@ pub const Runner = struct {
         }
         var row: u64 = 0;
         for (if (self.bat_conv) refs[0..0] else refs) |r| {
+            const tile_y: u32 = if (r.rows > 1) (r.rows + 63) / 64 else 1;
+            const split_commit = self.device.gfxTarget(0) == hal.METAL_GFX_TARGET and tile_y > 1;
             const ca = abi.Hix2Lfm3ShortConvArgs{
                 .bcx_va = self.bcx + row * 3 * C.hidden * 2,
                 .w_va = l.conv_w,
@@ -1251,13 +1254,17 @@ pub const Runner = struct {
                 .hidden = C.hidden,
                 .m_tokens = r.rows,
                 .ksize = C.conv_k,
-                .update_state = 1,
+                .update_state = if (split_commit) 0 else 1,
                 .desc_va = 0,
                 .layer = 0,
                 .pad = 0,
             };
-            const tile_y: u32 = if (r.rows > 1) (r.rows + 63) / 64 else 1;
             try self.submit(self.k.short_conv, .{ (C.hidden + 127) / 128, tile_y, 1 }, .{ 128, 1, 1 }, &ca);
+            if (split_commit) {
+                var ca_commit = ca;
+                ca_commit.update_state = 2;
+                try self.submit(self.k.short_conv, .{ (C.hidden + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, &ca_commit);
+            }
             row += r.rows;
         }
         try self.proj(self.t1, m, C.hidden, &.{.{ .w = l.out_proj, .out = self.ao, .n = C.hidden }});

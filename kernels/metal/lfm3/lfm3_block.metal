@@ -168,10 +168,21 @@ static inline void lfm3_short_conv_run(
     uint32_t update_state,
     uint32_t c) {
     constexpr uint32_t kHist = KSize - 1u;
+    const uint64_t row = 3ull * hidden;
+    if (update_state == 2u) {
+        if (m_tokens >= kHist) {
+            for (uint32_t k = 0u; k < kHist; ++k) {
+                const uint64_t base = uint64_t(m_tokens - kHist + k) * row;
+                const float bv = hix2_h_bits2f(bcx[base + c]);
+                const float xv = hix2_h_bits2f(bcx[base + 2ull * hidden + c]);
+                state[uint64_t(c) * kHist + k] = hix2_f2h_bits(hix2_round_f16_f(bv * xv));
+            }
+        }
+        return;
+    }
     float wk[KSize];
     float h[kHist];
     for (uint32_t k = 0u; k < KSize; ++k) wk[k] = hix2_h_bits2f(w[uint64_t(c) * KSize + k]);
-    const uint64_t row = 3ull * hidden;
     if (t0 == 0u) {
         for (uint32_t k = 0u; k < kHist; ++k) h[k] = hix2_h_bits2f(state[uint64_t(c) * kHist + k]);
     } else {

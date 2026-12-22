@@ -204,14 +204,17 @@ static inline void hix2_metal_dense_gemm_impl(
                     simdgroup_store(acc[mi][ni], Cs_wave, 8, ulong2(0, 0), false);
                     simdgroup_barrier(mem_flags::mem_threadgroup);
                     const uint32_t lane = tid & 31u;
-                    if (lane < 8u && (((uint64_t(C16_g + uint64_t(rm + int(lane)) * ldo + cn)) & 15ull) == 0ull)) {
-                        const uint4 v4 = uint4(
-                            hix2_pack_h2_bits(Cs_wave[lane * 8u + 0u], Cs_wave[lane * 8u + 1u]),
-                            hix2_pack_h2_bits(Cs_wave[lane * 8u + 2u], Cs_wave[lane * 8u + 3u]),
-                            hix2_pack_h2_bits(Cs_wave[lane * 8u + 4u], Cs_wave[lane * 8u + 5u]),
-                            hix2_pack_h2_bits(Cs_wave[lane * 8u + 6u], Cs_wave[lane * 8u + 7u]));
-                        *reinterpret_cast<device uint4*>(C16_g + uint64_t(rm + int(lane)) * ldo + cn) = v4;
-                    } else if (((uint64_t(C16_g + uint64_t(rm) * ldo + cn) & 15ull) != 0ull) || (ldo & 7) != 0) {
+                    const bool vec_ok = (((uint64_t(C16_g + uint64_t(rm) * ldo + cn)) & 15ull) == 0ull) && ((ldo & 7) == 0);
+                    if (vec_ok) {
+                        if (lane < 8u) {
+                            const uint4 v4 = uint4(
+                                hix2_pack_h2_bits(Cs_wave[lane * 8u + 0u], Cs_wave[lane * 8u + 1u]),
+                                hix2_pack_h2_bits(Cs_wave[lane * 8u + 2u], Cs_wave[lane * 8u + 3u]),
+                                hix2_pack_h2_bits(Cs_wave[lane * 8u + 4u], Cs_wave[lane * 8u + 5u]),
+                                hix2_pack_h2_bits(Cs_wave[lane * 8u + 6u], Cs_wave[lane * 8u + 7u]));
+                            *reinterpret_cast<device uint4*>(C16_g + uint64_t(rm + int(lane)) * ldo + cn) = v4;
+                        }
+                    } else {
                         for (uint32_t idx = lane; idx < 64u; idx += 32u) {
                             const uint32_t r = idx >> 3;
                             const uint32_t c = idx & 7u;

@@ -385,20 +385,21 @@ pub const IoUringHttpServer = struct {
         std.posix.sigaction(std.posix.SIG.PIPE, &sa_pipe, null);
 
         var lfd: Fd = -1;
+        errdefer if (lfd >= 0) util.common.closeFd(lfd);
         var wfd: Fd = -1;
+        errdefer if (wfd >= 0) util.common.closeFd(wfd);
         var wfd_wr: Fd = -1;
+        errdefer if (wfd_wr >= 0) util.common.closeFd(wfd_wr);
         var actual_port: u16 = 0;
 
         if (comptime is_linux) {
             const s_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, linux.IPPROTO.TCP);
             if (linux.errno(s_rc) != .SUCCESS) return error.SocketFailed;
             lfd = @intCast(s_rc);
-            errdefer _ = linux.close(lfd);
 
             const e_rc = linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC);
             if (linux.errno(e_rc) != .SUCCESS) return error.EventFdFailed;
             wfd = @intCast(e_rc);
-            errdefer _ = linux.close(wfd);
 
             const one: u32 = 1;
             _ = linux.setsockopt(lfd, linux.SOL.SOCKET, linux.SO.REUSEADDR, std.mem.asBytes(&one), @sizeOf(u32));
@@ -424,15 +425,12 @@ pub const IoUringHttpServer = struct {
             const s_rc = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, std.posix.IPPROTO.TCP);
             if (s_rc < 0) return error.SocketFailed;
             lfd = @intCast(s_rc);
-            errdefer util.common.closeFd(lfd);
             setFdNonBlockCloexec(lfd);
 
             var pipe_fds: [2]c_int = undefined;
             if (std.c.pipe(&pipe_fds) != 0) return error.EventFdFailed;
             wfd = @intCast(pipe_fds[0]);
             wfd_wr = @intCast(pipe_fds[1]);
-            errdefer util.common.closeFd(wfd);
-            errdefer util.common.closeFd(wfd_wr);
             setFdNonBlockCloexec(wfd);
             setFdNonBlockCloexec(wfd_wr);
 
@@ -1676,12 +1674,19 @@ pub const IoUringHttpServer = struct {
                                     c.recv_armed = true;
                                 }
                             } else if (c.poll_armed) {
-                                var eof_b: [1]u8 = undefined;
-                                const pr = std.c.recv(c.fd, &eof_b, 1, std.posix.MSG.PEEK);
-                                if (pr == 0 or (pr < 0 and std.c.errno(pr) != .AGAIN and std.c.errno(pr) != .INTR)) {
+                                if (c.rx_len < c.rx_buf.len) {
+                                    const pr = std.c.recv(c.fd, c.rx_buf[c.rx_len..].ptr, c.rx_buf.len - c.rx_len, 0);
+                                    if (pr > 0) {
+                                        c.rx_len += @intCast(pr);
+                                    } else if (pr == 0 or (std.c.errno(pr) != .AGAIN and std.c.errno(pr) != .INTR)) {
+                                        c.poll_armed = false;
+                                        self.beginCloseConn(ci);
+                                        continue;
+                                    }
+                                } else {
+                                    // RX buffer is full while request is in flight; disarm POLLIN so poll() won't spin.
+                                    // POLLHUP/POLLERR remain reported even with events = 0 when send_armed is false.
                                     c.poll_armed = false;
-                                    self.beginCloseConn(ci);
-                                    continue;
                                 }
                             }
                         }

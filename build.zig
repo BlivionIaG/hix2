@@ -1769,6 +1769,9 @@ fn buildMetalModule(
         "-c",
     });
     air_cmd.addFileArg(b.path(src_path));
+    air_cmd.addFileInput(b.path("abi/common/hix2_common_abi.h"));
+    air_cmd.addFileInput(b.path("abi/lfm3/hix2_lfm3_abi.h"));
+    air_cmd.addFileInput(b.path("kernels/metal/common/hix2_metal_common.h"));
     air_cmd.addArg("-o");
     const air_file = air_cmd.addOutputFileArg(b.fmt("{s}.air", .{stem}));
 
@@ -1821,6 +1824,7 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption([]const u8, "gpu_arch", gpu_arches[0]);
     options.addOption([]const []const u8, "gpu_arches", gpu_arches);
+    options.addOption(bool, "build_metal", build_metal);
     const build_options_mod = options.createModule();
 
     const kir_exe = buildHostKirTool(b);
