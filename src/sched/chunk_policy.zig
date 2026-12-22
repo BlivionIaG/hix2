@@ -45,6 +45,37 @@ pub fn selectPrefillChunk(in: PrefillChunkInput) u32 {
     return target_m;
 }
 
+/// Selects prefill chunk size, expanding cap/multiplier when MoE weight offload
+/// is active so layer-by-layer H2D expert transfers are amortized across more
+/// tokens while remaining bounded by `in.avail_scratch_vram`.
+pub fn selectOffloadPrefillChunk(
+    in: PrefillChunkInput,
+    offload_active: bool,
+    offload_cap: u32,
+    offload_mult: u32,
+) u32 {
+    var eff = in;
+    if (offload_active) {
+        eff.max_chunk_cap = @max(in.max_chunk_cap, offload_cap);
+        eff.cu_tok_mult = @max(in.cu_tok_mult, offload_mult);
+    }
+    return selectPrefillChunk(eff);
+}
+
+/// Halves `start_chunk` down to `min_chunk` until `fitsFn(ctx, chunk)` returns true.
+pub fn resolveChunkWithFallback(
+    start_chunk: u32,
+    min_chunk: u32,
+    ctx: anytype,
+    comptime fitsFn: fn (@TypeOf(ctx), u32) bool,
+) u32 {
+    var chunk = start_chunk;
+    while (chunk > min_chunk and !fitsFn(ctx, chunk)) {
+        chunk = @max(min_chunk, chunk / 2);
+    }
+    return chunk;
+}
+
 pub const MixedPolicyConfig = struct {
     cu_count: u32,
     tp_world: u32 = 1,
@@ -231,6 +262,37 @@ test "selectPrefillChunk scales by CU count and respects VRAM cap" {
     // Huge GPU (160 CUs) -> clamped to max_chunk_cap = 1024
     const big_gpu = selectPrefillChunk(.{ .cu_count = 160 });
     try std.testing.expectEqual(@as(u32, 1024), big_gpu);
+
+    // Offload-aware chunk expansion scales up to 2048 when scratch fits, stays bounded when tight
+    const off_xtx = selectOffloadPrefillChunk(.{
+        .cu_count = 96,
+        .avail_scratch_vram = 2 * 1024 * 1024 * 1024,
+        .scratch_base_bytes = 64 * 1024 * 1024,
+        .scratch_bytes_per_tok = 480 * 1024,
+        .max_chunk_cap = 768,
+        .cu_tok_mult = 11,
+    }, true, 2048, 29);
+    try std.testing.expectEqual(@as(u32, 2048), off_xtx);
+
+    const off_tight = selectOffloadPrefillChunk(.{
+        .cu_count = 96,
+        .avail_scratch_vram = 512 * 1024 * 1024,
+        .scratch_base_bytes = 64 * 1024 * 1024,
+        .scratch_bytes_per_tok = 480 * 1024,
+        .max_chunk_cap = 768,
+        .cu_tok_mult = 11,
+    }, true, 2048, 29);
+    try std.testing.expectEqual(@as(u32, 896), off_tight);
+
+    const Ctx = struct {
+        max_fit: u32,
+        fn fits(self: @This(), chunk: u32) bool {
+            return chunk <= self.max_fit;
+        }
+    };
+    try std.testing.expectEqual(@as(u32, 2048), resolveChunkWithFallback(2048, 512, Ctx{ .max_fit = 2048 }, Ctx.fits));
+    try std.testing.expectEqual(@as(u32, 1024), resolveChunkWithFallback(2048, 512, Ctx{ .max_fit = 1500 }, Ctx.fits));
+    try std.testing.expectEqual(@as(u32, 512), resolveChunkWithFallback(2048, 512, Ctx{ .max_fit = 256 }, Ctx.fits));
 }
 
 test "MixedBatchPolicy prevents BM=32 tile spill and adapts on EMA latency" {
