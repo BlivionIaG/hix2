@@ -534,9 +534,14 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
     const uint32_t n_rt_cta = (BM == 16u) ? ((n_rt + 1u) >> 1) : n_rt;
     if (rt >= n_rt_cta) return;
 
-    __shared__ __attribute__((aligned(16))) uint32_t x_lds[2][BM][12];
-    __shared__ float x_sc_lds[2][BM];
-    __shared__ float x_sum_lds[2][BM];
+#if defined(HIX2_RDNA3)
+    constexpr uint32_t STAGES = 2u;
+#else
+    constexpr uint32_t STAGES = 1u;
+#endif
+    __shared__ __attribute__((aligned(16))) uint32_t x_lds[STAGES][BM][12];
+    __shared__ float x_sc_lds[STAGES][BM];
+    __shared__ float x_sum_lds[STAGES][BM];
     __shared__ uint32_t out_pid_lds[BM];
     __shared__ uint32_t src_row_lds[BM];
 
@@ -620,6 +625,7 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
         }
     };
 
+#if defined(HIX2_RDNA3)
     const uint32_t k32_begin = kb_begin * SB;
     const uint32_t total_steps = (kb_end - kb_begin) * SB;
     uint32_t st = 0u;
@@ -650,7 +656,6 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
             }
         }
 
-#if defined(HIX2_RDNA3)
         const float w_sc0_p = hix2_shfl_xor_f32<16>(w_sc0);
         const float w_sc0_lo = (lane < 16u) ? w_sc0 : w_sc0_p;
         const float w_sc0_hi = (lane < 16u) ? w_sc0_p : w_sc0;
@@ -705,24 +710,47 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
                 }
             }
         }
-#else
-        #pragma unroll
-        for (int tm = 0; tm < 16; ++tm) {
-            const uint4 xv0 = *reinterpret_cast<const uint4*>(&x_lds[st][m_wave_off + tm][0]);
-            const uint4 xv1 = *reinterpret_cast<const uint4*>(&x_lds[st][m_wave_off + tm][4]);
-            const int32_t d_lo = ggml_dot16_u4(q_lo, xv0);
-            const int32_t d_hi = ggml_dot16_u4(q_hi, xv1);
-            const uint32_t m_loc = m_wave_off + static_cast<uint32_t>(tm);
-            acc[tm] = ggml_accum_sub32<Kind>(
-                acc[tm], d_lo, d_hi, w_sc0, w_sc1, w_mn, x_sc_lds[st][m_loc], x_sum_lds[st][m_loc]);
-            if ((tm & 1) == 1) __builtin_amdgcn_sched_barrier(0);
-        }
-#endif
         if (step + 1u < total_steps) {
             __syncthreads();
             st = next_st;
         }
     }
+#else
+    for (uint32_t kb = kb_begin; kb < kb_end; ++kb) {
+        const uint64_t blk_idx = rg_blk_base + kb;
+        #pragma unroll 1
+        for (uint32_t ib = 0u; ib < SB; ++ib) {
+            const uint32_t k32 = kb * SB + ib;
+            load_x_step(0u, k32);
+            __syncthreads();
+
+            uint32_t q_lo[4], q_hi[4];
+            float w_sc0 = 0.0f, w_sc1 = 0.0f, w_mn = 0.0f;
+            if (rg_valid) {
+                ggml_load_sub32<Kind, false>(qs_p, d32_p, d16_p, sc_p, aux_p, blk_idx, r64, ib, q_lo, q_hi, w_sc0, w_sc1, w_mn);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    q_lo[j] = 0u;
+                    q_hi[j] = 0u;
+                }
+            }
+
+            #pragma unroll
+            for (int tm = 0; tm < 16; ++tm) {
+                const uint4 xv0 = *reinterpret_cast<const uint4*>(&x_lds[0u][m_wave_off + tm][0]);
+                const uint4 xv1 = *reinterpret_cast<const uint4*>(&x_lds[0u][m_wave_off + tm][4]);
+                const int32_t d_lo = ggml_dot16_u4(q_lo, xv0);
+                const int32_t d_hi = ggml_dot16_u4(q_hi, xv1);
+                const uint32_t m_loc = m_wave_off + static_cast<uint32_t>(tm);
+                acc[tm] = ggml_accum_sub32<Kind>(
+                    acc[tm], d_lo, d_hi, w_sc0, w_sc1, w_mn, x_sc_lds[0u][m_loc], x_sum_lds[0u][m_loc]);
+                if ((tm & 1) == 1) __builtin_amdgcn_sched_barrier(0);
+            }
+            __syncthreads();
+        }
+    }
+#endif
 
     if (!rg_valid) return;
     const uint64_t plane_off = SplitK ? (static_cast<uint64_t>(z) * args.pairs * args.out_stride) : 0ull;
