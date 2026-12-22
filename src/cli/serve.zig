@@ -1159,11 +1159,18 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         std.math.clamp(std.fmt.parseInt(u32, std.mem.sliceTo(raw, 0), 10) catch 0, 256, 8192)
     else
         0;
-    const q4_target_chunk: u32 = if (q4_chunk_env > 0) q4_chunk_env else selectQwen4PrefillChunk(q4_eff_cu_count, c.tp_world, 0, 0, 0);
     const want_q4_solospec: bool = (c.speculator_mode == .solospec) or (c.speculator_mode == .auto and c.solospec_adapter_spec != null);
     const want_q4_df2: bool = (c.speculator_mode == .dflash2);
     const df2_spec_path: ?[]const u8 = c.dflash2_model_spec orelse c.mtp_model_spec;
     var pack_info = try qwen4_runner.weights.readPackVramInfoEx(c.allocator, pfp, c.tp_world, c.no_vision);
+    const q4_rdna1_tp2_offload_1k: bool = q4_is_rdna1 and c.tp_world == 2 and q4_chunk_env == 0 and
+        pack_info.offloaded_weights_bytes < pack_info.full_weights_bytes and c.no_vision;
+    const q4_target_chunk: u32 = if (q4_chunk_env > 0)
+        q4_chunk_env
+    else if (q4_rdna1_tp2_offload_1k)
+        1024
+    else
+        selectQwen4PrefillChunk(q4_eff_cu_count, c.tp_world, 0, 0, 0);
     pack_info.mc.moe_topk_override = c.moe_topk;
     pack_info.mc.moe_token_alpha = c.moe_token_alpha;
     pack_info.mc.validateMoeTopkOverride() catch {
@@ -1661,13 +1668,25 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         @as(u64, q4_max_seqs) * q4_est_full.per_slot_bytes;
     const q4_rem_vram: u64 = q4_avail_vram -| (q4_weights_active + q4_min_state_est);
     const q4_chunk: u32 = if (q4_chunk_env > 0)
-        @min(q4_chunk_env, selectQwen4PrefillChunk(
-            q4_eff_cu_count,
-            c.tp_world,
-            q4_rem_vram,
-            q4_base_scratch,
-            q4_per_tok_scratch,
-        ) * 2)
+        chunk_policy.selectPrefillChunk(.{
+            .cu_count = q4_eff_cu_count,
+            .tp_world = c.tp_world,
+            .avail_scratch_vram = q4_rem_vram,
+            .scratch_base_bytes = q4_base_scratch,
+            .scratch_bytes_per_tok = q4_per_tok_scratch,
+            .max_chunk_cap = q4_chunk_env,
+            .cu_tok_mult = 128,
+        })
+    else if (q4_rdna1_tp2_offload_1k and offload_plan.moe_offload_vram_mb > 0)
+        chunk_policy.selectPrefillChunk(.{
+            .cu_count = q4_eff_cu_count,
+            .tp_world = c.tp_world,
+            .avail_scratch_vram = q4_rem_vram,
+            .scratch_base_bytes = q4_base_scratch,
+            .scratch_bytes_per_tok = q4_per_tok_scratch,
+            .max_chunk_cap = 1024,
+            .cu_tok_mult = 29,
+        })
     else
         selectQwen4PrefillChunk(
             q4_eff_cu_count,
