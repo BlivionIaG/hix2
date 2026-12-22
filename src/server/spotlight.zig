@@ -4,6 +4,7 @@ const tokenizer_mod = @import("../loader/tokenizer.zig");
 
 pub const MAX_SPOTLIGHT_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_SPOTLIGHT_QUESTIONS: usize = 32;
+pub const MAX_SPOTLIGHT_ITEMS: usize = 262_144;
 
 pub const ContentEncoding = enum {
     identity,
@@ -351,6 +352,15 @@ pub fn parseSpotlightRequest(
     body: []const u8,
     default_model_name: []const u8,
 ) !ParsedSpotlightRequest {
+    return parseSpotlightRequestWithMaxItems(allocator, body, default_model_name, MAX_SPOTLIGHT_ITEMS);
+}
+
+pub fn parseSpotlightRequestWithMaxItems(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+    default_model_name: []const u8,
+    max_items_limit: usize,
+) !ParsedSpotlightRequest {
     if (body.len == 0) return error.InvalidJsonBody;
     if (body.len > MAX_SPOTLIGHT_BODY_BYTES) return error.SpotlightPayloadTooLarge;
 
@@ -412,6 +422,7 @@ pub fn parseSpotlightRequest(
     const heads = try parseHeadsArray(allocator, root.get("heads"));
     errdefer allocator.free(heads);
 
+    const max_items = @min(MAX_SPOTLIGHT_ITEMS, max_items_limit);
     const is_stencil = root.get("items") != null or root.get("questions") != null;
     if (is_stencil) {
         return parseStencilRequest(
@@ -419,9 +430,9 @@ pub fn parseSpotlightRequest(
             root,
             model_name,
             thinking,
-            per_head,
             use_chat_template,
             heads,
+            max_items,
         );
     }
 
@@ -433,6 +444,7 @@ pub fn parseSpotlightRequest(
         per_head,
         use_chat_template,
         heads,
+        max_items,
     );
 }
 
@@ -492,12 +504,14 @@ fn parseStencilRequest(
     root: std.json.ObjectMap,
     model_name: []u8,
     thinking: backend.SpotlightThinking,
-    per_head: bool,
     use_chat_template: bool,
     heads: []backend.SpotlightHeadWeight,
+    max_items: usize,
 ) !ParsedSpotlightRequest {
     const items_v = root.get("items") orelse return error.InvalidSpotlightRequest;
-    if (items_v != .array or items_v.array.items.len == 0) return error.InvalidSpotlightRequest;
+    if (items_v != .array or items_v.array.items.len == 0 or items_v.array.items.len > max_items) {
+        return error.InvalidSpotlightRequest;
+    }
 
     const qmap_v = root.get("questions") orelse return error.InvalidSpotlightRequest;
     if (qmap_v != .object) return error.InvalidSpotlightRequest;
@@ -586,6 +600,9 @@ fn parseStencilRequest(
     for (items_v.array.items, 0..) |item, i| {
         if (item != .string) return error.InvalidSpotlightRequest;
         const hdr = try std.fmt.bufPrint(&hdr_buf, "[{d}] ", .{i});
+        if (ctx_buf.items.len + hdr.len + item.string.len + 1 > MAX_SPOTLIGHT_BODY_BYTES) {
+            return error.SpotlightPayloadTooLarge;
+        }
         try ctx_buf.appendSlice(allocator, hdr);
         const start = ctx_buf.items.len;
         try ctx_buf.appendSlice(allocator, item.string);
@@ -609,7 +626,8 @@ fn parseStencilRequest(
         .context_text = try ctx_buf.toOwnedSlice(allocator),
         .lines = lines,
         .thinking = thinking,
-        .per_head = per_head,
+        // Stencil responses only emit aggregate scores; avoid per-head tensor allocations.
+        .per_head = false,
         .use_chat_template = use_chat_template,
         .heads = heads,
     };
@@ -623,6 +641,7 @@ fn parseLegacyRequest(
     per_head: bool,
     use_chat_template: bool,
     heads: []backend.SpotlightHeadWeight,
+    max_items: usize,
 ) !ParsedSpotlightRequest {
     const qv = root.get("query") orelse return error.InvalidSpotlightRequest;
     if (qv != .string or qv.string.len == 0) return error.InvalidSpotlightRequest;
@@ -638,10 +657,12 @@ fn parseLegacyRequest(
         if (tv != .string or tv.string.len == 0) return error.InvalidSpotlightRequest;
         context_text = try allocator.dupe(u8, tv.string);
         errdefer allocator.free(context_text);
-        lines = try splitTextLines(allocator, context_text);
+        lines = try splitTextLinesWithLimit(allocator, context_text, max_items);
     } else {
         const lv = root.get("lines").?;
-        if (lv != .array or lv.array.items.len == 0) return error.InvalidSpotlightRequest;
+        if (lv != .array or lv.array.items.len == 0 or lv.array.items.len > max_items) {
+            return error.InvalidSpotlightRequest;
+        }
         var buf = std.ArrayList(u8).empty;
         errdefer buf.deinit(allocator);
         const line_list = try allocator.alloc(LineSlice, lv.array.items.len);
@@ -737,6 +758,10 @@ fn jsonFloat(v: std.json.Value) ?f32 {
 }
 
 pub fn splitTextLines(allocator: std.mem.Allocator, text: []const u8) ![]LineSlice {
+    return splitTextLinesWithLimit(allocator, text, MAX_SPOTLIGHT_ITEMS);
+}
+
+pub fn splitTextLinesWithLimit(allocator: std.mem.Allocator, text: []const u8, max_lines: usize) ![]LineSlice {
     var out = std.ArrayList(LineSlice).empty;
     errdefer out.deinit(allocator);
     if (text.len == 0) return try out.toOwnedSlice(allocator);
@@ -744,6 +769,7 @@ pub fn splitTextLines(allocator: std.mem.Allocator, text: []const u8) ![]LineSli
     var pos: usize = 0;
     var line_num: usize = 1;
     while (pos < text.len) {
+        if (out.items.len >= max_lines) return error.InvalidSpotlightRequest;
         const nl_rel = std.mem.indexOfScalarPos(u8, text, pos, '\n');
         const line_end = nl_rel orelse text.len;
         var content_end = line_end;
@@ -855,6 +881,16 @@ pub fn buildSpotlightPrompt(
     req: *const ParsedSpotlightRequest,
     template: PromptTemplate,
 ) !BuiltPrompt {
+    return buildSpotlightPromptWithMaxSeqLen(allocator, tok_opt, req, template, null);
+}
+
+pub fn buildSpotlightPromptWithMaxSeqLen(
+    allocator: std.mem.Allocator,
+    tok_opt: ?*const tokenizer_mod.BpeTokenizer,
+    req: *const ParsedSpotlightRequest,
+    template: PromptTemplate,
+    max_seq_len_opt: ?usize,
+) !BuiltPrompt {
     var prefix_buf = std.ArrayList(u8).empty;
     defer prefix_buf.deinit(allocator);
 
@@ -868,6 +904,9 @@ pub fn buildSpotlightPrompt(
 
     const prefix_spans = try encodeWithSpansOrBytes(allocator, tok_opt, prefix_buf.items);
     defer allocator.free(prefix_spans);
+    if (max_seq_len_opt) |cap| {
+        if (prefix_spans.len >= cap) return error.InvalidSpotlightRequest;
+    }
 
     const prefix_ids = try allocator.alloc(u32, prefix_spans.len);
     errdefer allocator.free(prefix_ids);
@@ -926,6 +965,9 @@ pub fn buildSpotlightPrompt(
         const q_spans = try encodeWithSpansOrBytes(allocator, tok_opt, q_buf.items);
         defer allocator.free(q_spans);
         if (q_spans.len == 0) return error.EmptyQueryTokens;
+        if (max_seq_len_opt) |cap| {
+            if (prefix_ids.len + q_spans.len > cap) return error.InvalidSpotlightRequest;
+        }
 
         const q_ids = try allocator.alloc(u32, q_spans.len);
         errdefer allocator.free(q_ids);
@@ -1254,10 +1296,38 @@ test "parseSpotlightRequest parses canonical Stencil schema and enforces constra
     try std.testing.expectEqualStrings("q2", req.questions[1].id);
     try std.testing.expectEqual(backend.SpotlightThinking.low, req.thinking);
 
-    // Invalid cases: empty items, empty questions, invalid thinking
+    // Invalid cases: empty items, empty questions, invalid thinking, item count cap
     try std.testing.expectError(error.InvalidSpotlightRequest, parseSpotlightRequest(a, "{\"items\":[],\"questions\":{\"q\":{\"probe\":\"x\"}}}", "m"));
     try std.testing.expectError(error.InvalidSpotlightRequest, parseSpotlightRequest(a, "{\"items\":[\"a\"],\"questions\":{}}", "m"));
     try std.testing.expectError(error.InvalidSpotlightRequest, parseSpotlightRequest(a, "{\"items\":[\"a\"],\"questions\":{\"q\":{\"probe\":\"x\"}},\"thinking\":\"bogus\"}", "m"));
+    try std.testing.expectError(
+        error.InvalidSpotlightRequest,
+        parseSpotlightRequestWithMaxItems(a, "{\"items\":[\"a\",\"b\",\"c\"],\"questions\":{\"q\":{\"probe\":\"x\"}}}", "m", 2),
+    );
+    try std.testing.expectError(error.InvalidSpotlightRequest, splitTextLinesWithLimit(a, "a\nb\nc", 2));
+
+    // Stencil ignores per_head=true to prevent multi-GiB head tensor allocations when output omits head_scores.
+    var st_per_head = try parseSpotlightRequest(
+        a,
+        "{\"items\":[\"a\",\"b\"],\"questions\":{\"q\":{\"probe\":\"x\"}},\"per_head\":true}",
+        "m",
+    );
+    defer st_per_head.deinit();
+    try std.testing.expect(!st_per_head.per_head);
+
+    var legacy_per_head = try parseSpotlightRequest(
+        a,
+        "{\"query\":\"x\",\"lines\":[\"a\",\"b\"],\"per_head\":true}",
+        "m",
+    );
+    defer legacy_per_head.deinit();
+    try std.testing.expect(legacy_per_head.per_head);
+
+    // Oversize context rejected at sequence-length limit before allocating LineSpanMap/queries.
+    try std.testing.expectError(
+        error.InvalidSpotlightRequest,
+        buildSpotlightPromptWithMaxSeqLen(a, null, &st_per_head, .chatml, 16),
+    );
 }
 
 test "decodeSpotlightBody supports zstd, gzip, corrupt error, and 32 MiB size limit" {

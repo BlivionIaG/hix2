@@ -1223,16 +1223,23 @@ pub const IoUringHttpServer = struct {
                 };
                 defer decoded.deinit(self.allocator);
 
-                var sp_req = spotlight_mod.parseSpotlightRequest(self.allocator, decoded.slice, self.served_model_name) catch |err| {
+                const max_items = @min(spotlight_mod.MAX_SPOTLIGHT_ITEMS, self.model_info.max_seq_len);
+                var sp_req = spotlight_mod.parseSpotlightRequestWithMaxItems(
+                    self.allocator,
+                    decoded.slice,
+                    self.served_model_name,
+                    max_items,
+                ) catch |err| {
                     self.handleSpotlightError(idx, err, req_id);
                     return;
                 };
                 errdefer sp_req.deinit();
-                var built = spotlight_mod.buildSpotlightPrompt(
+                var built = spotlight_mod.buildSpotlightPromptWithMaxSeqLen(
                     self.allocator,
                     self.tok,
                     &sp_req,
                     spotlight_mod.PromptTemplate.fromAny(self.chat_template),
+                    self.model_info.max_seq_len,
                 ) catch |err| {
                     sp_req.deinit();
                     self.handleSpotlightError(idx, err, req_id);
